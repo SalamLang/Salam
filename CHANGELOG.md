@@ -8,23 +8,15 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.speech` can write speech to a wav file: `Synthesize(text, options, path)` runs `espeak-ng`, `espeak` or `piper` when one is on the PATH, `SynthEngine`, `CanSynthesize`, `SynthVoices` and `SynthVoicesFor("fa")` list the voices (piper voices are the `.onnx` files in `PIPER_VOICES`, picked by language). Checked here with piper and its Persian and Arabic voices (valid 22050 Hz wav, `rate = 2.0` shortens it) and with stand-in engine scripts in the tests; `espeak-ng` itself was not installed on the machine.
 - Pages on the site, in English and Persian, for `libc` (the C library of `--libc=salam`) and `baremetal` (with a kernel example that is checked for `i686-unknown-none`)
 - Pages on the site, in English and Persian, for the umbrella packages `device`, `video` and `ai`: what the family shares and a table of its packages
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
 - Pages on the site, in English and Persian, for `fs.meta` and `fs.watcher`, with examples that run
-=======
-=======
-=======
 - Site pages and examples (English and Persian) for `os.shell.open` and `os.winreg`. The examples that open windows or touch the registry are only compiled by the checker.
 - Site pages and examples (English and Persian) for `os.autostart`, `os.lockfile`, `os.power` and `os.service`. The members of `autostart.Scope` and `service.Kind` got Persian names (`کاربر`, `سیستم`, `عامل‌کاربر`, `سرویس‌سیستمی`); the English spellings still work.
 - Site pages in English and Persian for `gui.notify` and `gui.shortcut`, with examples and guides, and tests for both. The Persian name of `shortcut.Registration` is now `نتیجه‌ثبت`, because `ثبت` was also the name of `Register`. Showing real notifications and Windows hotkeys were not tried here; the tests cover the builders, the permission path and the tracked ids.
->>>>>>> origin/main
 - Site pages, examples and tests (English and Persian) for `os.applog`, `os.diagnostics`, `os.settings` and `os.updater`. Fixes found on the way: `os.settings` freed the text of a number or a section key it had just stored, so `SetInt`, `SetIntSection` and `SetBoolSection` wrote garbage into the file; and the Persian names of the diagnostic bundle (`گزینه‌های‌گزارش`, `نتیجه‌گزارش`, `ایجاد گزارش`) no longer contain the keyword `بسته`, which made them unusable in Persian code.
 - Site pages in English and Persian for `gui.clipboard`, `gui.drag` and `gui.drop`, with examples and guides, and a test for `gui.drop`. The drop handlers are checked without a window by sending events by hand; real drags, the clipboard helpers and drag helpers were not tried on a desktop here.
->>>>>>> origin/main
->>>>>>> origin/main
 - The playground shows a "Fix" button under a compile error when the compiler offers a repair, and applies it to the code in one click (`salam_web_fixes` in the Wasm bundle returns the compiler's own edits). Part of #1255.
 - The playground has an input box under the output: its lines answer the program's `input` calls, so programs that read from the keyboard can run in the browser (`salam_web_set_stdin`). The text is sent before the run, it is not a live stream. Part of #1253.
 - The playground has file tabs: add `util.salam` next to `main.salam` and `include "util.salam"` it. The files are kept in the browser, travel in Share links (`#w=`) and errors inside a second file open that tab. Part of #1256.

@@ -19,43 +19,42 @@ import mem
 import time
 import str
 
-mut _g_state := 0 as u64
-mut _g_seeded := 0
-mut _g_busy := mem.MustAllocateZeroed(8 as u64) as i64*
+mut _g_cells := mem.MustAllocateZeroed(16 as u64) as i64*
 
-func _lock():
-    until atomic_swap(_g_busy, 1 as i64) != (0 as i64):
-        continue
+func _g_seen(): i64*:
+    ret ((_g_cells as i64) + (8 as i64)) as i64*
+end
+
+func _advance(state: u64): u64:
+    ret state * (6364136223846793005 as u64) + (1442695040888963407 as u64)
+end
+
+func _seeded_state(s: i64): i64:
+    ret _advance((s as u64) + (1442695040888963407 as u64)) as i64
+end
+
+func _ensure_seeded():
+    if atomic_load(_g_seen()) == (0 as i64):
+        atomic_cas(_g_cells, 0 as i64, _seeded_state(time.Now()))
+        atomic_store(_g_seen(), 1 as i64)
     end
 end
 
-func _unlock():
-    atomic_store(_g_busy, 0 as i64)
-end
-
-func _pcg_step():
-    _g_state = _g_state * (6364136223846793005 as u64) + (1442695040888963407 as u64)
-end
-
-func _seed_locked(s: i64):
-    _g_state = (s as u64) + (1442695040888963407 as u64)
-    _pcg_step()
-    _g_seeded = 1
-end
-
 func _next(): u64:
-    _lock()
-    if _g_seeded == 0: _seed_locked(time.Now()) end
-    _pcg_step()
-    state := _g_state
-    _unlock()
+    _ensure_seeded()
+    mut state := 0 as u64
+    mut taken := false
+    until not taken:
+        old := atomic_load(_g_cells)
+        state = _advance(old as u64)
+        taken = atomic_cas(_g_cells, old, state as i64)
+    end
     ret state
 end
 
 func rand_seed(s: i64):
-    _lock()
-    _seed_locked(s)
-    _unlock()
+    atomic_store(_g_cells, _seeded_state(s))
+    atomic_store(_g_seen(), 1 as i64)
 end
 
 func rand_int32(): int:

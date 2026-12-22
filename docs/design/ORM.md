@@ -1,0 +1,435 @@
+# A built-in ORM for Salam
+
+Status: proposed design (2026-12-22). Nothing here is implemented yet. Builds on
+`API_SHAPE.md`.
+
+## Goal
+
+An API or console project describes its data once, as Salam structs. The
+compiler knows those structs, so it writes the SQL and the row mapping while
+building, and reports a wrong column, type or query as a build error.
+
+The choices behind this design:
+
+- Models are the source of truth. Migrations are written from them.
+- Common operations are generated. Every other query is written in a `.sql`
+  file and checked by the compiler.
+- SQLite, PostgreSQL and MySQL are supported from the first release.
+- There is no reflection at runtime and no generated file to commit.
+
+Not part of this design: a query builder, lazy loading, automatic joins over
+relations, and one query language for SQL and non-SQL stores.
+
+## Contents
+
+1. What exists today
+2. Turning it on
+3. Models
+4. Using it
+5. Queries in `.sql` files
+6. Column types
+7. Compile time checks
+8. Runtime
+9. Migrations
+10. Layers
+11. Non-SQL stores
+12. Risks
+13. Order of work
+14. Open points
+
+## 1. What exists today
+
+| piece                                  | where                                                          |
+| -------------------------------------- | -------------------------------------------------------------- |
+| drivers with bound parameters          | `std/db/sqlite`, `postgres`, `mysql`                           |
+| connection pool                        | `std/db/pool.salam`                                            |
+| SQL parser, checker and schema catalog | `std/db/sql`                                                   |
+| typed functions generated from queries | `std/db/sql/sql_gen.salam`, `salam sql generate`               |
+| `salam migrate up`, `down`, `status`   | `std/db/migrate.salam`, `compiler/driver/driver_migrate.salam` |
+| code derived from a type               | `compiler/semantic/sema_derive*.salam`                         |
+| validated types, `T?`                  | the language                                                   |
+
+What is missing: a struct is not tied to a table, rows are read by column
+index, migrations are written by hand and nothing compares them with the
+structs.
+
+## 2. Turning it on
+
+```toml
+# salam.toml, in an API or a console project
+[db]
+dialect = "postgres"      # sqlite | postgres | mysql
+```
+
+With `[db]`, the project has three folders:
+
+```
+models/        structs; those with a table are stored
+queries/       .sql files
+migrations/    001_users.sql, 001_users.down.sql, ...
+```
+
+A project has one dialect. Tests run on the same database kind as production,
+because the SQL in `queries/` is written for it.
+
+## 3. Models
+
+```salam
+// models/user.salam
+pub struct User:
+    table = "users"
+    pub id: UserId = 0
+    pub email: Email
+    pub name: Name
+    pub age: Age = 18
+    pub bio: str? = null
+    unique(email)
+    index(name, age)
+end
+```
+
+A struct with `table = "..."` is stored. Other structs in `models/` are left
+alone.
+
+| member                                | Persian (proposed) | meaning                         |
+| ------------------------------------- | ------------------ | ------------------------------- |
+| `table = "users"`                     | `جدول`             | the table of this struct        |
+| `key(...)`                            | `کلید`             | the primary key, see below      |
+| `unique(a, b)`                        | `یکتا`             | a unique constraint             |
+| `index(a, b)`                         | `نمایه`            | an index                        |
+| `references(author, User, "cascade")` | `ارجاع`            | a foreign key and its on delete |
+| `was(name, "full_name")`              | `پیشتر`            | the column was renamed          |
+
+These words mean something only inside a struct body, as `rule` and the
+settings of a validated type do. They stay legal names elsewhere.
+
+- A column has the name of its field. The field tag `@db "full_name"` gives
+  another name. The parser accepts the tag today and ignores it.
+- A field default is also the column default, except for a made key: its `0`
+  or `""` only means "not made yet" and is never written to the schema.
+- Generated SQL and migrations always quote table and column names for the
+  dialect, so a name that is an SQL keyword, or a Persian name, is safe.
+
+### Keys
+
+A key may be of any column type, have several columns, or not exist.
+
+| the table has                   | written as                       |
+| ------------------------------- | -------------------------------- |
+| an integer the database numbers | `pub id: UserId = 0`             |
+| a UUID made by the program      | `key(id, "uuid7")`, or `"uuid4"` |
+| a ULID made by the program      | `key(id, "ulid")`                |
+| a value the caller gives        | `key(code)`                      |
+| a key of several columns        | `key(user_id, group_id)`         |
+| no primary key                  | `key()`                          |
+
+```salam
+// types/ids.salam
+pub type OrderId: str
+    format = "uuid"
+end
+
+// models/order.salam
+pub struct Order:
+    table = "orders"
+    pub id: OrderId = ""
+    pub total: i64
+    key(id, "uuid7")
+end
+
+pub struct Membership:
+    table = "memberships"
+    pub user_id: UserId
+    pub group_id: GroupId
+    pub joined: i64
+    key(user_id, group_id)
+end
+
+pub struct AuditLine:
+    table = "audit_log"
+    pub at: i64
+    pub message: str
+    key()
+end
+```
+
+- Without `key(...)`, the key is the field `id`. A stored struct with neither
+  is a build error, so a key is never left out by accident: a table without one
+  says `key()`.
+- An integer key with the default `0` is numbered by the database. With no
+  default the caller gives it. The same holds for `id` without `key(...)`.
+- A `str` key with the default `""` needs a maker (`"uuid4"`, `"uuid7"` or
+  `"ulid"`), or an empty key could be stored: that is a build error. With no
+  default the caller gives it, such as a country code.
+- A made key is made when the field holds `0` or `""`, and kept when the caller
+  set it, so rows can be imported with their IDs. PostgreSQL columns are
+  `GENERATED BY DEFAULT AS IDENTITY` for this, and its sequence does not move
+  past imported numbers: reset it after an import, or later inserts collide.
+- A default is not validated, as with inputs.
+- UUID and ULID come from `std/encoding/uuid` and `std/encoding/ulid`.
+  `"uuid7"` and `"ulid"` sort by creation time, `"uuid4"` does not.
+- Every key column is written NOT NULL. SQLite would otherwise accept NULL in a
+  key that is not an integer.
+- `references` follows the key it points to, with its column types. A key of
+  several columns is written `references((user_id, group_id), Membership)`.
+  Pointing at a table with `key()` is a build error.
+
+## 4. Using it
+
+```salam
+// store/users.salam
+mut g_pool := db.NewPool(10)
+
+pub func Register(u: User): User throw:
+    c := try orm.Acquire(g_pool)
+    defer c.Release()
+    ret try orm.Insert(c, u)
+end
+
+pub func Find(c: dyn orm.Session, id: UserId): User? throw:
+    ret try orm.Get<User>(c, id)
+end
+```
+
+| call                            | result          | notes                        |
+| ------------------------------- | --------------- | ---------------------------- |
+| `orm.Insert(c, value)`          | `T`             | the stored row, with its key |
+| `orm.Get<T>(c, key...)`         | `T?`            | one argument per key column  |
+| `orm.Update(c, value)`          | `bool`          | all columns, found by key    |
+| `orm.Delete<T>(c, key...)`      | `bool`          |                              |
+| `orm.Page<T>(c, cursor, limit)` | `orm.PageOf<T>` | in key order, see below      |
+| `orm.Migrate(c)`                | `int`           | applies what is pending      |
+
+All of them throw. Calling one with a struct that has no table is a build
+error. The number and types of the key arguments are checked against the key:
+
+```salam
+order := try orm.Get<Order>(c, orderId)
+member := try orm.Get<Membership>(c, userId, groupId)
+```
+
+The number and types of those arguments depend on `T`, so these are not plain
+generic functions: the compiler resolves each call, as it does `jsonenc`.
+
+`orm.Page` takes a cursor, `""` for the first page, and returns `items` and
+`next`, the cursor of the page after (`""` at the end). The cursor is a string
+that holds every key column, so it works for UUID and composite keys, and an
+API handler passes `api.Paging.cursor` straight through.
+
+A table with `key()` has `Insert` only. `Get`, `Update`, `Delete` and `Page` on
+it are build errors, because no single row can be named; read and change it
+with queries.
+
+### Connections and transactions
+
+`orm.Session` is what a generated function runs on. A handler runs on its own
+thread, so no connection is shared:
+
+- `orm.Acquire(pool)` returns an `orm.Lease`, a `Session` that is given back
+  with `Release()`.
+- `orm.Begin(pool)` returns an `orm.Tx`, a `Session` that keeps one connection
+  until `Commit()` or `Rollback()`. A `Tx` that is released without a commit
+  rolls back.
+- A console program can use one connection as its `Session`.
+
+```salam
+pub func Transfer(source: AccountId, target: AccountId, amount: i64) throw:
+    tx := try orm.Begin(g_pool)
+    defer tx.Release()
+    try queries.Withdraw(tx, source, amount)
+    try queries.Deposit(tx, target, amount)
+    try tx.Commit()
+end
+```
+
+## 5. Queries in `.sql` files
+
+```sql
+-- queries/users.sql
+-- name: UserByEmail :one
+SELECT * FROM users WHERE email = :email;
+
+-- name: Adults :many
+SELECT id, name FROM users WHERE age >= :min_age ORDER BY name LIMIT :max_rows;
+```
+
+The compiler reads these files during the build and adds the functions to
+package `queries`:
+
+```salam
+found := try queries.UserByEmail(c, email)          // User?
+adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
+```
+
+| kind        | result                    |
+| ----------- | ------------------------- |
+| `:one`      | the row, or `null` (`T?`) |
+| `:many`     | `Vector<T>`               |
+| `:exec`     | nothing                   |
+| `:execrows` | changed rows, `i64`       |
+
+- When the result columns are exactly the columns of a model's table, the type
+  is that model. Otherwise it is `<Name>Row`.
+- A `:name` parameter becomes a function parameter of that name, in order of
+  first appearance. Its type comes from the column it is compared with. A name
+  used twice is one Salam parameter, bound twice where the dialect uses `?`.
+- A `::` cast and text inside a string are never parameters.
+- `:name` is new in `std/db/sql`. `$1` and `?` keep working where the dialect
+  has them.
+- `-- name:` headers are the ones `salam sql generate` reads today.
+
+## 6. Column types
+
+The diff writes these types and the build check accepts them.
+
+| Salam                | SQLite              | PostgreSQL       | MySQL               |
+| -------------------- | ------------------- | ---------------- | ------------------- |
+| `int`                | INTEGER             | INTEGER          | INT                 |
+| `i64`                | INTEGER             | BIGINT           | BIGINT              |
+| `f64`                | REAL                | DOUBLE PRECISION | DOUBLE              |
+| `bool`               | INTEGER             | BOOLEAN          | TINYINT(1)          |
+| `str`, enum          | TEXT                | TEXT             | TEXT, or VARCHAR(n) |
+| `str`, format `uuid` | TEXT                | UUID             | CHAR(36)            |
+| `str`, format `ulid` | TEXT                | CHAR(26)         | CHAR(26)            |
+| numbered key         | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT      |
+
+- A distinct or validated type has the column type of its base, unless its
+  `format` is `uuid` or `ulid`. `ulid` is a new built-in format.
+- A plain enum is stored as the name of its case.
+- `T?` is a nullable column. Every other field is NOT NULL.
+- `n` in `VARCHAR(n)` is the maximum `length` of the type. MySQL cannot put a
+  unique key or an index on plain TEXT, so there a unique, indexed or key
+  `str` with no maximum length is a build error. The same holds for a `str`
+  with a default other than NULL, because TEXT takes no plain default there.
+- The check compares the SQL type name, not only the broad kind of the
+  catalog, or `INT` would pass for an `i64`.
+- Time and blob columns come later. Store a time as `i64` until then.
+
+## 7. Compile time checks
+
+The compiler builds a schema catalog from `migrations/*.sql`, up files only,
+in number order. Then:
+
+| case                                                      | result      |
+| --------------------------------------------------------- | ----------- |
+| a model's table or column is in no migration              | build error |
+| a column type or nullability differs from the field       | build error |
+| a NOT NULL column without default that the model lacks    | build error |
+| a unique constraint of the model is missing               | build error |
+| the primary key of the table differs from the model's key | build error |
+| a query names an unknown table or column                  | build error |
+| a query compares a column with a value of another type    | build error |
+| a nullable or defaulted column that the model lacks       | allowed     |
+
+Errors point at the field or at the line of the `.sql` file, and say to run
+`salam migrate diff` when that is the fix. Diagnostic codes are assigned in the
+batch that adds them.
+
+## 8. Runtime
+
+- A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Session`,
+  `Lease`, `Tx` and the errors. The rest is derived per model.
+- `Session` is a new interface: `ExecArgs`, `QueryArgs`, `Changes`,
+  `LastInsertId`, `Error`. `ArgsTx` lacks the last three, so the transaction
+  types of the three drivers gain them.
+- Values are always bound, never put into the SQL text.
+- A unique violation has its own error kind, so "email taken" needs no query
+  before the insert, which two requests could both pass.
+- A validated type is checked again when a row is read, so an `Email` can
+  always be trusted. A bad row throws with the table, column and key.
+- Opening a driver that is not the project's `dialect` fails.
+
+## 9. Migrations
+
+```
+$ salam migrate diff add_bio
+wrote migrations/004_add_bio.sql
+wrote migrations/004_add_bio.down.sql
+```
+
+`diff` compares the models with the catalog of the existing migrations. It
+needs no database and applies nothing: you read the files, edit them if needed
+and run `salam migrate up`.
+
+- It loads the models without the checks of section 7 and without compiling
+  `queries/`, so it works when they disagree and in a new project.
+- Dropping a column is refused without `--allow-drop`.
+- A rename looks like a drop and an add. Write `was(new, "old")`, and remove it
+  once the migration exists.
+- A table that no model describes is listed and left alone. It is dropped only
+  when named: `--drop-table=old_logs`.
+- A new NOT NULL column with no default, on a table that may hold rows, is
+  refused with a hint to add a default.
+- What SQLite cannot `ALTER` becomes a table rebuild.
+- Hand written triggers, views and data fixes stay as they are.
+
+`orm.Migrate` applies the migrations that were embedded at build time, so a
+console tool ships as one program. The database URL comes from `--db`, then
+`DATABASE_URL`; API projects keep their current prefix and config.
+
+## 10. Layers
+
+In an API project, `orm` and `queries` are used in `store/` (W361 covers
+them). `services/` calls `store/`, and a transaction over several writes is one
+function of `store/`. A model is still never the result of a handler.
+
+## 11. Non-SQL stores
+
+Redis and the search engines have no common query language, and this design
+does not invent one. Later, each gets a typed adapter for get, put, delete and,
+where it applies, search, over the same structs and the JSON derive: Redis,
+Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has no MongoDB driver
+today.
+
+## 12. Risks
+
+- **Memory.** A list that a handler returns is not freed today, and an ORM makes
+  such a list on every list call. The compiler generates these rows, so it can
+  also derive their free function and hand them over to the API wrapper. This
+  comes before the ORM enters the API starter.
+- **Catalog gaps.** The catalog tracks columns and primary keys. It does not
+  track unique constraints, foreign keys or default text, and it ignores
+  `CREATE INDEX`. Until it does, `diff` would miss those changes.
+- **Bootstrap.** The compiler and the `std` it imports must still build with the
+  previous release.
+
+## 13. Order of work
+
+Each row is one pull request from `main`. None is stacked on another.
+
+| #   | work                                                                                                                                             |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | this document                                                                                                                                    |
+| 2   | `std/db/sql`: unique, index, composite keys, foreign key, default in the catalog; `:name`                                                        |
+| 3   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
+| 4   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
+| 5   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
+| 6   | compiler: `queries/`                                                                                                                             |
+| 7   | `salam migrate diff` and embedded migrations                                                                                                     |
+| 8   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
+| 9   | later: non-SQL adapters, time and blob columns                                                                                                   |
+
+Done means:
+
+- the generated SQL of each dialect has golden tests, and so has each
+  diagnostic;
+- a project goes from models to `diff`, `up`, every operation, a rolled back
+  transaction and `down`, with a numbered, a UUID, a ULID, a natural, a
+  composite and no key, on SQLite, PostgreSQL and MySQL;
+- `diff` run twice reports no change, and after `up` the columns, nullability
+  and unique keys of the live database match the models;
+- list and get handlers hold their memory in `tools/bash/test-api-rss.sh`, also
+  with AddressSanitizer;
+- `run-tests.sh api init` passes from a clean checkout.
+
+## 14. Open points
+
+- The Persian spellings in sections 3 and 8.
+- Whether the database should make UUIDs itself where it can, instead of the
+  program.
+- `Page` pages by key, so with `"uuid4"` or a natural key the order is stable
+  but not the order of creation. Ordering by another column is a query in
+  `queries/` unless that proves too common.
+- `Update` writes all columns. Writing only some is a query.
+- Whether the error kind for a unique violation is a new `ErrorKind` or a
+  function of `orm` that looks at the error.

@@ -4025,12 +4025,14 @@ ret out
 end
 package ml
 import matrix
+import mem
 import pool
 mut _km_x := matrix.Matrix {}
 mut _km_centers := matrix.Matrix {}
 mut _km_labels := Vector {} as Vector<int>
 mut _km_dist := Vector {} as Vector<f64>
 mut _km_k := 0
+mut _km_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 @en "KMeans"
 @fa "کی میانگین"
 pub struct KMeans:
@@ -4291,7 +4293,7 @@ workers: int
 k := centers.rows
 mut w := workers
 if w < 0: w = pool.CPUCount() as int end
-if w <= 1:
+if w <= 1 or atomic_swap(_km_busy, 1 as i64) != (0 as i64):
 repeat x.rows in i: _km_one(x, centers, labels, dist, i, k) end
 ret
 end
@@ -4305,6 +4307,9 @@ _km_x = matrix.Matrix {}
 _km_centers = matrix.Matrix {}
 _km_labels = Vector {} as Vector<int>
 _km_dist = Vector {} as Vector<f64>
+atomic_store(
+_km_busy, 0 as i64
+)
 end
 func _lloyd(
 x &: matrix.Matrix,
@@ -5331,17 +5336,15 @@ end
 end
 package ml
 import matrix
+import mem
 import pool
 mut _rf_x := matrix.Matrix {}
 mut _rf_y := matrix.Matrix {}
 mut _rf_trees := Vector {} as Vector<DecisionTree>
-mut _rf_criterion := 0
-mut _rf_depth := 16
-mut _rf_leaf := 1
-mut _rf_features := 0
+mut _rf_proto := DecisionTree {}
 mut _rf_bootstrap := true
 mut _rf_seed := 0 as i64
-mut _rf_classes := 0
+mut _rf_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 @en "RandomForest"
 @fa "جنگل تصادفی"
 pub struct RandomForest:
@@ -5396,27 +5399,35 @@ mf = _isqrt(x.cols)
 end
 if mf < 1: mf = 1 end
 end
-_rf_x = x
-_rf_y = y
-_rf_criterion = this.criterion
-_rf_depth = this.max_depth
-_rf_leaf = this.min_samples_leaf
-_rf_features = mf
-_rf_bootstrap = this.bootstrap
-_rf_seed = this.seed
-_rf_classes = 0
-if this.IsRegression() == false: _rf_classes = CountClasses(y) end
-_rf_trees = Vector {} as Vector<DecisionTree>
-repeat this.n_trees: _rf_trees.Push(DecisionTree {}) end
+mut classes := 0
+if this.IsRegression() == false: classes = CountClasses(y) end
+this.trees = Vector {} as Vector<DecisionTree>
+repeat this.n_trees: this.trees.Push(DecisionTree {}) end
+mut proto := DecisionTree {}
+proto.criterion = this.criterion
+proto.max_depth = this.max_depth
+proto.min_samples_leaf = this.min_samples_leaf
+proto.max_features = mf
+proto.n_classes_hint = classes
 mut w := this.workers
 if w < 0: w = pool.CPUCount() as int end
-if w <= 1:
-repeat this.n_trees in t: _rf_fit_one(t as i64) end
-else:
-pool.ParallelFor(this.n_trees as i64, w as i64, (i: i64): _rf_fit_one(i) end)
+if w <= 1 or atomic_swap(_rf_busy, 1 as i64) != (0 as i64):
+repeat this.n_trees in t:
+_rf_fit_one(t as i64, x, y, this.trees, proto, this.bootstrap, this.seed)
 end
-this.trees = _rf_trees
+else:
+_rf_x = x
+_rf_y = y
+_rf_trees = this.trees
+_rf_proto = proto
+_rf_bootstrap = this.bootstrap
+_rf_seed = this.seed
+pool.ParallelFor(this.n_trees as i64, w as i64, (i: i64): _rf_worker(i) end)
+_rf_x = matrix.Matrix {}
+_rf_y = matrix.Matrix {}
 _rf_trees = Vector {} as Vector<DecisionTree>
+atomic_store(_rf_busy, 0 as i64)
+end
 if this.IsRegression(): this.n_classes = 1
 else:
 this.n_classes = CountClasses(y)
@@ -5499,35 +5510,41 @@ end
 func _derive_seed(seed: i64, index: i64): i64:
 ret ((seed as u64) + (11400714819323198485 as u64) * ((index + (1 as i64)) as u64)) as i64
 end
-func _rf_fit_one(t: i64):
-n := _rf_x.rows
-seed := _derive_seed(_rf_seed, t)
+func _rf_fit_one(
+t: i64,
+x &: matrix.Matrix,
+y &: matrix.Matrix,
+trees &: Vector<DecisionTree>,
+proto: DecisionTree,
+bootstrap: bool,
+base_seed: i64
+):
+n := x.rows
+seed := _derive_seed(base_seed, t)
 mut g := matrix.NewRng(seed)
 mut xb := matrix.Matrix {}
 mut yb := matrix.Matrix {}
-if _rf_bootstrap:
-xb = matrix.Zeros(n, _rf_x.cols)
+if bootstrap:
+xb = matrix.Zeros(n, x.cols)
 yb = matrix.Zeros(n, 1)
 repeat n in i:
 src := (g.next_float() * (n as f64)) as int
-repeat _rf_x.cols in j: xb.Set(i, j, _rf_x.at(src, j)) end
-yb.Set(i, 0, _rf_y.at(src, 0))
+repeat x.cols in j: xb.Set(i, j, x.at(src, j)) end
+yb.Set(i, 0, y.at(src, 0))
 end
 else:
-xb = matrix.Clone(_rf_x)
-yb = matrix.Clone(_rf_y)
+xb = matrix.Clone(x)
+yb = matrix.Clone(y)
 end
-mut tree := DecisionTree {}
-tree.criterion = _rf_criterion
-tree.max_depth = _rf_depth
-tree.min_samples_leaf = _rf_leaf
-tree.max_features = _rf_features
+mut tree := proto
 tree.seed = seed + 1
-tree.n_classes_hint = _rf_classes
 tree.Fit(xb, yb)
-_rf_trees.Set(t as int, tree)
+trees.Set(t as int, tree)
 matrix.Free(xb)
 matrix.Free(yb)
+end
+func _rf_worker(t: i64):
+_rf_fit_one(t, _rf_x, _rf_y, _rf_trees, _rf_proto, _rf_bootstrap, _rf_seed)
 end
 package ml
 import math
@@ -5957,6 +5974,7 @@ hc.Free()
 end
 package ml
 import matrix
+import mem
 import pool
 import sort
 @en "KNN_BRUTE"
@@ -5974,6 +5992,7 @@ mut _knn_k := 5
 mut _knn_weighted := false
 mut _knn_classes := 0
 mut _knn_alg := 0
+mut _knn_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 @en "KDTree"
 @fa "درخت کی‌دی"
 pub struct KDTree:
@@ -6257,7 +6276,7 @@ workers: int
 ):
 mut w := workers
 if w < 0: w = pool.CPUCount() as int end
-if w <= 1:
+if w <= 1 or atomic_swap(_knn_busy, 1 as i64) != (0 as i64):
 repeat q.rows in i: _knn_one(q, xtrain, ytrain, tree, out, i, k, weighted, classes, alg) end
 ret
 end
@@ -6276,6 +6295,7 @@ _knn_xtrain = matrix.Matrix {}
 _knn_ytrain = matrix.Matrix {}
 _knn_tree = KDTree {}
 _knn_out = matrix.Matrix {}
+atomic_store(_knn_busy, 0 as i64)
 end
 @en "NewKDTree"
 @fa "درخت کی‌دی جدید"
@@ -13284,6 +13304,9 @@ import mem
 import os
 import os.dl
 import str
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 extern:
 func LoadLibraryA(name: str): void*
@@ -13331,10 +13354,18 @@ const _O_APPEND_PROVIDER := 216
 mut _n_lib := null as void*
 mut _n_table := null as size*
 mut _n_env := 0 as size
-mut _n_scratch := null as size*
 mut _n_state := 0
 mut _n_why := ""
 mut _n_ver := ""
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _n_mu := sync.NewMutex()
+func _n_lock(): sync.Lock(_n_mu) end
+func _n_unlock(): sync.Unlock(_n_mu) end
+else:
+mut _n_held := 0
+func _n_lock(): _n_held++ end
+func _n_unlock(): _n_held-- end
+end
 func _n_proc(lib: void*, name: str): void*:
 if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 ret GetProcAddress(lib, name)
@@ -13386,10 +13417,15 @@ func _n_check(status: size): str:
 if status == 0: ret "" end
 ret _n_message(status)
 end
-func _n_out(): size:
-ret _n_scratch as void* as size
+func _n_slots(): size*:
+ret mem.AllocateZeroed(256 as u64) as size*
+end
+func _n_out(slots: size*): size:
+ret slots as void* as size
 end
 func _n_init(): str:
+slots := _n_slots()
+defer mem.Free(slots as void*)
 if SALAM_OS_WINDOWS and size(size) == 4:
 ret "32-bit Windows is not supported (onnxruntime uses stdcall there)"
 end
@@ -13429,14 +13465,14 @@ end
 _n_ver = str.Clone(dl.Call(ver_fn, [0 as size][: 0]) as void* as str)
 _n_lib = lib
 _n_table = table as void* as size*
-_n_scratch = mem.AllocateZeroed(256 as u64) as size*
-st := _n_call(_O_CREATE_ENV, [3 as size, "salam" as void* as size, _n_out()])
+st := _n_call(_O_CREATE_ENV, [3 as size, "salam" as void* as size, _n_out(slots)])
 why := _n_check(st)
 if why != "": ret why end
-_n_env = _n_scratch[0]
+_n_env = slots[0]
 ret ""
 end
 func _n_ready(): str:
+_n_lock()
 if _n_state == 0:
 why := _n_init()
 if why == "":
@@ -13446,6 +13482,7 @@ _n_state = 2
 _n_why = why
 end
 end
+_n_unlock()
 if _n_state == 2: ret _n_why end
 ret ""
 end
@@ -13453,16 +13490,18 @@ func _n_version(): str:
 ret str.Clone(_n_ver)
 end
 func _n_providers(): Vector<str>:
+slots := _n_slots()
+defer mem.Free(slots as void*)
 mut out := Vector {} as Vector<str>
 cnt := mem.AllocateZeroed(16 as u64)
-arr_slot := _n_out()
+arr_slot := _n_out(slots)
 st := _n_call(_O_GET_AVAILABLE_PROVIDERS, [arr_slot, cnt as size])
 if st != 0:
 _r := _n_message(st)
 mem.Free(cnt)
 ret out
 end
-arr := _n_scratch[0] as void* as size*
+arr := slots[0] as void* as size*
 n := (cnt as i32*)[0]
 mut i := 0
 until i < n:
@@ -13513,38 +13552,40 @@ end
 ret path as void*
 end
 func _n_describe(sess: size, is_input: bool, i: int, info &: Info): str:
+slots := _n_slots()
+defer mem.Free(slots as void*)
 mut name_fn := _O_OUTPUT_NAME
 mut type_fn := _O_OUTPUT_TYPE_INFO
 if is_input:
 name_fn = _O_INPUT_NAME
 type_fn = _O_INPUT_TYPE_INFO
 end
-st := _n_call(_O_DEFAULT_ALLOCATOR, [_n_out()])
+st := _n_call(_O_DEFAULT_ALLOCATOR, [_n_out(slots)])
 why := _n_check(st)
 if why != "": ret why end
-alloc := _n_scratch[0]
-st1 := _n_call(name_fn, [sess, i as size, alloc, _n_out()])
+alloc := slots[0]
+st1 := _n_call(name_fn, [sess, i as size, alloc, _n_out(slots)])
 why1 := _n_check(st1)
 if why1 != "": ret why1 end
-namep := _n_scratch[0]
+namep := slots[0]
 info.name = str.Clone(namep as void* as str)
 _fr := _n_call(_O_ALLOCATOR_FREE, [alloc, namep])
-st2 := _n_call(type_fn, [sess, i as size, _n_out()])
+st2 := _n_call(type_fn, [sess, i as size, _n_out(slots)])
 why2 := _n_check(st2)
 if why2 != "": ret why2 end
-ti := _n_scratch[0]
-st3 := _n_call(_O_CAST_TYPE_INFO, [ti, _n_out()])
-tsi := _n_scratch[0]
+ti := slots[0]
+st3 := _n_call(_O_CAST_TYPE_INFO, [ti, _n_out(slots)])
+tsi := slots[0]
 if st3 != 0 or tsi == 0:
 if st3 != 0: _r := _n_message(st3) end
 info.dtype = 0
 _r2 := _n_call(_O_RELEASE_TYPE_INFO, [ti])
 ret ""
 end
-_s4 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out()])
-info.dtype = (_n_scratch as i32*)[0]
-_s5 := _n_call(_O_DIMS_COUNT, [tsi, _n_out()])
-rank := _n_scratch[0] as int
+_s4 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out(slots)])
+info.dtype = (slots as i32*)[0]
+_s5 := _n_call(_O_DIMS_COUNT, [tsi, _n_out(slots)])
+rank := slots[0] as int
 if rank > 0:
 dims := mem.AllocateZeroed((rank * 8) as u64) as i64*
 _s6 := _n_call(_O_GET_DIMS, [tsi, dims as void* as size, rank as size])
@@ -13559,12 +13600,14 @@ _r3 := _n_call(_O_RELEASE_TYPE_INFO, [ti])
 ret ""
 end
 func _n_append(opts: size, norm: str, device_id: int): str:
+slots := _n_slots()
+defer mem.Free(slots as void*)
 if norm == "cpu": ret "" end
 if norm == "cuda":
-st := _n_call(_O_CREATE_CUDA_OPTIONS, [_n_out()])
+st := _n_call(_O_CREATE_CUDA_OPTIONS, [_n_out(slots)])
 why := _n_check(st)
 if why != "": ret why end
-cuda := _n_scratch[0]
+cuda := slots[0]
 keys := mem.AllocateZeroed(16 as u64) as size*
 vals := mem.AllocateZeroed(16 as u64) as size*
 keys[0] = "device_id" as void* as size
@@ -13593,10 +13636,12 @@ _O_APPEND_PROVIDER, [opts, name as void* as size, 0 as size, 0 as size, 0 as siz
 ret _n_check(st3)
 end
 func _n_load(path: str, want: Vector<str>, device_id: int, threads: int): Session throw:
-st := _n_call(_O_CREATE_SESSION_OPTIONS, [_n_out()])
+slots := _n_slots()
+defer mem.Free(slots as void*)
+st := _n_call(_O_CREATE_SESSION_OPTIONS, [_n_out(slots)])
 why := _n_check(st)
 if why != "": throw _fail(why).OwnMessage() end
-opts := _n_scratch[0]
+opts := slots[0]
 if threads > 0:
 _t := _n_call(_O_SET_INTRA_THREADS, [opts, threads as size])
 end
@@ -13612,19 +13657,19 @@ _ro := _n_call(_O_RELEASE_SESSION_OPTIONS, [opts])
 throw _fail("cannot enable an execution provider: " + bad).OwnMessage()
 end
 wpath := _n_session_path(path)
-st2 := _n_call(_O_CREATE_SESSION, [_n_env, wpath as size, opts, _n_out()])
+st2 := _n_call(_O_CREATE_SESSION, [_n_env, wpath as size, opts, _n_out(slots)])
 if SALAM_OS_WINDOWS:
 mem.Free(wpath)
 end
 _ro2 := _n_call(_O_RELEASE_SESSION_OPTIONS, [opts])
 why2 := _n_check(st2)
 if why2 != "": throw _fail("cannot load " + path + ": " + why2).OwnMessage() end
-sess := _n_scratch[0]
+sess := slots[0]
 mut s := Session { handle = sess as void* }
-_c1 := _n_call(_O_INPUT_COUNT, [sess, _n_out()])
-ni := _n_scratch[0] as int
-_c2 := _n_call(_O_OUTPUT_COUNT, [sess, _n_out()])
-no := _n_scratch[0] as int
+_c1 := _n_call(_O_INPUT_COUNT, [sess, _n_out(slots)])
+ni := slots[0] as int
+_c2 := _n_call(_O_OUTPUT_COUNT, [sess, _n_out(slots)])
+no := slots[0] as int
 mut k := 0
 mut err := ""
 until k < ni and err == "":
@@ -13651,13 +13696,15 @@ end
 ret s
 end
 func _n_run(s &: Session, names: Vector<str>, inputs: Vector<Tensor>): Vector<Tensor> throw:
+slots := _n_slots()
+defer mem.Free(slots as void*)
 sess := s.handle as size
 n_in := inputs.Len()
 n_out := s.outputs.Len()
-st := _n_call(_O_CREATE_CPU_MEMORY_INFO, [1 as size, 0 as size, _n_out()])
+st := _n_call(_O_CREATE_CPU_MEMORY_INFO, [1 as size, 0 as size, _n_out(slots)])
 why := _n_check(st)
 if why != "": throw _fail(why).OwnMessage() end
-mem_info := _n_scratch[0]
+mem_info := slots[0]
 in_names := mem.AllocateZeroed(((n_in + 1) * 8) as u64) as size*
 in_vals := mem.AllocateZeroed(((n_in + 1) * 8) as u64) as size*
 out_names := mem.AllocateZeroed(((n_out + 1) * 8) as u64) as size*
@@ -13677,13 +13724,15 @@ st1 := _n_call(
 _O_CREATE_TENSOR_WITH_DATA,
 [
 mem_info, t.data as size, t.ByteSize() as size, shape as void* as size, t.shape.Len() as size, t.dtype as size,
-_n_out()
+_n_out(
+slots
+)
 ]
 )
 mem.Free(shape as void*)
 err = _n_check(st1)
 if err == "":
-in_vals[i] = _n_scratch[0]
+in_vals[i] = slots[0]
 end
 i++
 end
@@ -13748,14 +13797,16 @@ end
 ret outs
 end
 func _n_read_output(val: size, t &: Tensor): str:
-st := _n_call(_O_TYPE_AND_SHAPE, [val, _n_out()])
+slots := _n_slots()
+defer mem.Free(slots as void*)
+st := _n_call(_O_TYPE_AND_SHAPE, [val, _n_out(slots)])
 why := _n_check(st)
 if why != "": ret "an output is not a tensor: " + why end
-tsi := _n_scratch[0]
-_s1 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out()])
-dtype := (_n_scratch as i32*)[0]
-_s2 := _n_call(_O_DIMS_COUNT, [tsi, _n_out()])
-rank := _n_scratch[0] as int
+tsi := slots[0]
+_s1 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out(slots)])
+dtype := (slots as i32*)[0]
+_s2 := _n_call(_O_DIMS_COUNT, [tsi, _n_out(slots)])
+rank := slots[0] as int
 mut count := 1 as i64
 if rank > 0:
 dims := mem.AllocateZeroed((rank * 8) as u64) as i64*
@@ -13776,8 +13827,8 @@ t.count = count
 bytes := count * (size as i64)
 t.data = mem.AllocateZeroed((bytes > 0 ? bytes : 1) as u64)
 if bytes > 0:
-_s4 := _n_call(_O_GET_TENSOR_DATA, [val, _n_out()])
-mem.Copy(t.data, _n_scratch[0] as void*, bytes as u64)
+_s4 := _n_call(_O_GET_TENSOR_DATA, [val, _n_out(slots)])
+mem.Copy(t.data, slots[0] as void*, bytes as u64)
 end
 ret ""
 end
@@ -15853,11 +15904,13 @@ out = t
 name_out = name
 end
 package tensor
+import mem
 import pool
 const _EW_CHUNK := 65536
 const _EW_MIN := 262144
 const _GM_MIN_FLOPS := 32000000.0
 mut _tsr_threads := 0
+mut _par_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 mut _ew_pa := null as f32*
 mut _ew_pb := null as f32*
 mut _ew_pr := null as f32*
@@ -15906,8 +15959,14 @@ _bm_k,
 _bm_m
 )
 end
+func _par_claim(): bool:
+ret atomic_swap(_par_busy, 1 as i64) == (0 as i64)
+end
+func _par_release():
+atomic_store(_par_busy, 0 as i64)
+end
 func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
-if n < _EW_MIN or Threads() <= 1:
+if n < _EW_MIN or Threads() <= 1 or not _par_claim():
 _k_same(pa, pb, pr, n, op)
 ret
 end
@@ -15918,9 +15977,10 @@ _ew_n = n
 _ew_op = op
 chunks := (n + _EW_CHUNK - 1) / _EW_CHUNK
 pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_zip_worker(i) end)
+_par_release()
 end
 func _par_map(pa: f32*, pr: f32*, n: int, op: int):
-if n < _EW_MIN or Threads() <= 1:
+if n < _EW_MIN or Threads() <= 1 or not _par_claim():
 _u_range(pa, pr, n, op)
 ret
 end
@@ -15930,11 +15990,12 @@ _ew_n = n
 _ew_op = op
 chunks := (n + _EW_CHUNK - 1) / _EW_CHUNK
 pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_map_worker(i) end)
+_par_release()
 end
 func _par_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
 t := Threads()
 flops := 2.0 * (n as f64) * (kn as f64) * (m as f64)
-if t <= 1 or flops < _GM_MIN_FLOPS or n < 2 * _MR:
+if t <= 1 or flops < _GM_MIN_FLOPS or n < 2 * _MR or not _par_claim():
 _gemm_acc(px, py, pr, n, kn, m)
 ret
 end
@@ -15949,6 +16010,7 @@ _gm_k = kn
 _gm_m = m
 _gm_band = band
 pool.ParallelFor(bands as i64, t as i64, (i: i64): _gm_worker(i) end)
+_par_release()
 end
 func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: int):
 t := Threads()
@@ -15958,7 +16020,7 @@ _par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn
 end
 ret
 end
-if b < t:
+if b < t or not _par_claim():
 repeat b in i:
 _par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn, m)
 end
@@ -15971,6 +16033,7 @@ _bm_n = n
 _bm_k = kn
 _bm_m = m
 pool.ParallelFor(b as i64, t as i64, (i: i64): _bm_worker(i) end)
+_par_release()
 end
 @en "SetThreads"
 @fa "تنظیم نخ‌ها"
@@ -22887,7 +22950,7 @@ import mem
 import os
 import str
 import time
-mut _arc_tmp_seq := 0 as i64
+mut _arc_tmp_seq := mem.MustAllocateZeroed(8 as u64) as i64*
 if SALAM_OS_WINDOWS:
 func _rar_symlink(target: str, path: str): bool:
 ret false
@@ -22933,10 +22996,9 @@ ret fs.Chmod(path, mode & 0x1ff) == 0
 end
 end
 func _arc_tmp_tag(): str:
-_arc_tmp_seq++
 pid := str.FromInt(_arc_pid() as i64)
 now := str.FromInt(time.NowNanos())
-seq := str.FromInt(_arc_tmp_seq)
+seq := str.FromInt(atomic_add(_arc_tmp_seq, 1 as i64))
 tag := pid + "_" + now + "_" + seq
 mem.Free(pid as void*)
 mem.Free(now as void*)
@@ -80953,7 +81015,7 @@ const _XX_P2 := 0xC2B2AE3D27D4EB4F as u64
 const _XX_P3 := 0x165667B19E3779F9 as u64
 const _XX_P4 := 0x85EBCA77C2B2AE63 as u64
 const _XX_P5 := 0x27D4EB2F165667C5 as u64
-mut _crc_table := null as u32*
+mut _crc_table := _crc_build()
 inline func _xx_rotl(x: u64, r: int): u64:
 ret (x << r) | (x >> (64 - r))
 end
@@ -80969,10 +81031,7 @@ end
 inline func _xx_merge(acc: u64, val: u64): u64:
 ret (acc ^ _xx_round(0 as u64, val)) * _XX_P1 + _XX_P4
 end
-func _crc_init():
-if _crc_table != null:
-ret
-end
+func _crc_build(): u32*:
 t := mem.AllocateZeroed(1024 as u64) as u32*
 mut i := 0
 until i < 256:
@@ -80989,12 +81048,11 @@ end
 t[i] = c
 i++
 end
-_crc_table = t
+ret t
 end
 @en "CRC32Update"
 @fa "به‌روزرسانی چک جمع سی آر سی"
 pub func CRC32Update(state: u32, p: void*, n: int): u32:
-_crc_init()
 bp := p as u8*
 t := _crc_table
 mut crc := state ^ (0xFFFFFFFF as u32)
@@ -93465,7 +93523,7 @@ const LAUNCH_REFUSED := 2
 mut _jobs := Vector {} as Vector<_Job>
 mut _zone_name := "UTC"
 mut _zone_fallback := 0
-mut _stop := null as i64*
+mut _stop := mem.AllocateZeroed(8 as u64) as i64*
 mut _last_minute := 0 as i64
 mut _mu := sync.NewMutex()
 mut _gcell := mem.AllocateZeroed(16 as u64) as i64*
@@ -94126,9 +94184,6 @@ end
 @en "Run"
 @fa "اجرا"
 pub func Run():
-if _stop == null:
-_stop = mem.AllocateZeroed(8 as u64) as i64*
-end
 until atomic_load(_stop) == (0 as i64):
 now := time.Now()
 _fire_due(now, true)
@@ -94138,17 +94193,12 @@ end
 @en "RunBackground"
 @fa "اجرا در پس‌زمینه"
 pub func RunBackground(): bool:
-if _stop == null:
-_stop = mem.AllocateZeroed(8 as u64) as i64*
-end
 ret salam_cron_spawn(_cron_loop, 0 as i64)
 end
 @en "Stop"
 @fa "توقف"
 pub func Stop():
-if _stop != null:
 atomic_store(_stop, 1 as i64)
-end
 end
 @en "StopWait"
 @fa "توقف با انتظار"
@@ -98836,6 +98886,9 @@ end
 package db
 import str
 import mem
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 const _FRESH_SLOTS := 24
 @en "SQLITE"
 @fa "اس کیو لایت"
@@ -98875,6 +98928,11 @@ mut _fresh_kinds := [
 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64,
 0 as i64, 0 as i64, 0 as i64, 0 as i64
 ]
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _fresh_mu := sync.NewMutex()
+else:
+mut _fresh_held := 0
+end
 @en "Rows"
 @fa "ردیف ها"
 pub interface Rows:
@@ -99104,7 +99162,21 @@ kind := words[1] as i64
 mem.Free(cell)
 ret kind
 end
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _fresh_lock(): sync.Lock(_fresh_mu) end
+func _fresh_unlock(): sync.Unlock(_fresh_mu) end
+else:
+func _fresh_lock(): _fresh_held++ end
+func _fresh_unlock(): _fresh_held-- end
+end
+func _any_fresh(): bool:
+_fresh_lock()
+defer _fresh_unlock()
+ret _fresh_kinds[0] != 0 as i64
+end
 func _mark(kind: i64):
+_fresh_lock()
+defer _fresh_unlock()
 repeat _FRESH_SLOTS in i:
 if _fresh_kinds[i] == kind: ret end
 if _fresh_kinds[i] == 0 as i64:
@@ -99114,23 +99186,25 @@ end
 end
 end
 func _marked(kind: i64): bool:
+_fresh_lock()
+defer _fresh_unlock()
 repeat _FRESH_SLOTS in i:
 if _fresh_kinds[i] == kind: ret true end
 end
 ret false
 end
 func _release(r: dyn Rows):
-if _fresh_kinds[0] == 0 as i64: ret end
+if not _any_fresh(): ret end
 mut data := null as void*
 if _marked(_rows_parts(r, data)): mem.Free(data) end
 end
 func _release(t: dyn Tx):
-if _fresh_kinds[0] == 0 as i64: ret end
+if not _any_fresh(): ret end
 mut data := null as void*
 if _marked(_tx_parts(t, data)): mem.Free(data) end
 end
 func _release(t: dyn ArgsTx):
-if _fresh_kinds[0] == 0 as i64: ret end
+if not _any_fresh(): ret end
 mut data := null as void*
 if _marked(_atx_parts(t, data)): mem.Free(data) end
 end
@@ -108088,13 +108162,13 @@ import conv
 import mem
 import db
 import db.sql
-mut _connect_error := ""
 @en "Database"
 @fa "پایگاه داده"
 pub struct Database:
 @en "handle"
 @fa "دسته"
 pub handle: void* = null
+open_error: str = ""
 @en "Kind"
 @fa "نوع"
 pub func Kind(): str: ret db.MYSQL end
@@ -108236,6 +108310,9 @@ end
 @fa "خطا"
 pub func Error(): str:
 if this.handle == null:
+if this.open_error.Len() > 0:
+ret str.Clone(this.open_error)
+end
 ret "no connection"
 end
 ret str.Clone(_my_error(this.handle))
@@ -108648,11 +108725,10 @@ sock = socket as void*
 end
 res := _my_real_connect(conn, host, user, pass, dbname, port as u32, sock, flags)
 if res == null:
-_connect_error = str.Clone(_my_error(conn))
+why := str.Clone(_my_error(conn))
 _my_close(conn)
-ret Database { handle = null }
+ret Database { handle = null, open_error = why }
 end
-_connect_error = ""
 ret Database { handle = conn }
 end
 @en "Ok"
@@ -108701,13 +108777,7 @@ end
 @en "Error"
 @fa "خطا"
 pub func Error(db: Database): str:
-if db.handle == null:
-if _connect_error.Len() > 0:
-ret str.Clone(_connect_error)
-end
-ret "no connection"
-end
-ret str.Clone(_my_error(db.handle))
+ret db.Error()
 end
 @en "Errno"
 @fa "کدخطا"
@@ -125672,13 +125742,13 @@ func sqlite3_busy_timeout(db: void*, ms: int): int
 func sqlite3_libversion(): str
 end
 const _BUSY_MS := 5000
-mut _open_error := ""
 @en "Database"
 @fa "پایگاه داده"
 pub struct Database:
 @en "handle"
 @fa "دسته"
 pub handle: void* = null
+open_error: str = ""
 @en "Kind"
 @fa "نوع"
 pub func Kind(): str: ret db.SQLITE end
@@ -125798,7 +125868,7 @@ end
 @fa "خطا"
 pub func Error(): str:
 if this.handle == null:
-ret _open_failure()
+ret _open_failure(this.open_error)
 end
 ret str.Clone(sqlite3_errmsg(this.handle))
 end
@@ -126051,11 +126121,11 @@ ret 0
 end
 ret -1
 end
-func _open_failure(): str:
-if _open_error == "":
+func _open_failure(why: str): str:
+if why == "":
 ret "no database"
 end
-ret str.Clone(_open_error)
+ret str.Clone(why)
 end
 @en "Conn"
 @fa "اتصال"
@@ -126092,15 +126162,13 @@ end
 mut db := null as void*
 rc := sqlite3_open(p, db)
 if rc != 0:
+mut why := "out of memory"
 if db != null:
-_open_error = str.Clone(sqlite3_errmsg(db))
+why = str.Clone(sqlite3_errmsg(db))
 sqlite3_close(db)
-else:
-_open_error = "out of memory"
 end
-ret Database { handle = null }
+ret Database { handle = null, open_error = why }
 end
-_open_error = ""
 sqlite3_busy_timeout(db, _BUSY_MS)
 ret Database { handle = db }
 end
@@ -126146,10 +126214,7 @@ end
 @en "Error"
 @fa "خطا"
 pub func Error(db: Database): str:
-if db.handle == null:
-ret _open_failure()
-end
-ret str.Clone(sqlite3_errmsg(db.handle))
+ret db.Error()
 end
 @en "LastInsertId"
 @fa "شناسه آخرین درج"
@@ -129524,6 +129589,15 @@ mut _frames := Vector {} as Vector<str>
 mut _trace_enabled := false
 mut _timer_names := Vector {} as Vector<str>
 mut _timer_starts := Vector {} as Vector<i64>
+mut _cell := mem.MustAllocateZeroed(
+8 as u64
+) as i64*
+func _lock():
+until not atomic_cas(_cell, 0 as i64, 1 as i64):
+continue
+end
+end
+func _unlock(): atomic_store(_cell, 0 as i64) end
 func _find_timer(
 name: str
 ): int:
@@ -129546,32 +129620,43 @@ pub func AssertNotNil(p: void*, msg: str): Assert(p != null, msg) end
 @en "Enter"
 @fa "ورود"
 pub func Enter(frame: str):
+_lock()
 _frames.Push(frame)
+_unlock()
 if _trace_enabled: Trace("enter") end
 end
 @en "Exit"
 @fa "خروج"
 pub func Exit():
-n := _frames.Len()
-if n > 0:
+if Depth() > 0:
 if _trace_enabled: Trace("exit") end
-_frames.RemoveAt(n - 1)
 end
+_lock()
+n := _frames.Len()
+if n > 0: _frames.RemoveAt(n - 1) end
+_unlock()
 end
 @en "Stack"
 @fa "پشته"
 pub func Stack(): str:
 mut b := str.NewBuilder()
 defer str.BufFree(b)
+_lock()
 repeat _frames.Len() in i:
 if i > 0: str.BufAppend(b, " > ") end
 str.BufAppend(b, _frames.Get(i))
 end
+_unlock()
 ret str.BufStr(b)
 end
 @en "Depth"
 @fa "عمق"
-pub func Depth(): int: ret _frames.Len() end
+pub func Depth(): int:
+_lock()
+n := _frames.Len()
+_unlock()
+ret n
+end
 @en "EnableTrace"
 @fa "فعال‌سازی ردیابی"
 pub func EnableTrace(enabled: bool): _trace_enabled = enabled end
@@ -129591,6 +129676,7 @@ end
 @en "StartTimer"
 @fa "شروع تایمر"
 pub func StartTimer(name: str):
+_lock()
 idx := _find_timer(name)
 now := time.MonoNanos()
 if idx >= 0:
@@ -129599,13 +129685,17 @@ else:
 _timer_names.Push(name)
 _timer_starts.Push(now)
 end
+_unlock()
 end
 @en "StopTimer"
 @fa "پایان تایمر"
 pub func StopTimer(name: str): f64:
+_lock()
 idx := _find_timer(name)
+mut started := 0 as i64
+if idx >= 0: started = _timer_starts.Get(idx) end
+_unlock()
 if idx < 0: ret 0.0 end
-started := _timer_starts.Get(idx)
 now := time.MonoNanos()
 ret ((now - started) as f64) / 1000000.0
 end
@@ -166181,23 +166271,28 @@ end
 blocks.Free()
 end
 package markdown
+import mem
 import str
 const EMOJI_DATA := "smile=😄,smiley=😃,grinning=😀,grin=😁,laughing=😆,satisfied=😆,joy=😂,rofl=🤣,blush=😊,innocent=😇,wink=😉,heart_eyes=😍,kissing_heart=😘,yum=😋,stuck_out_tongue=😛,sunglasses=😎,thinking=🤔,neutral_face=😐,expressionless=😑,unamused=😒,sweat=😓,pensive=😔,confused=😕,disappointed=😞,worried=😟,angry=😠,rage=😡,cry=😢,sob=😭,scream=😱,fearful=😨,cold_sweat=😰,astonished=😲,flushed=😳,sleeping=😴,mask=😷,sleepy=😪,smirk=😏,relieved=😌,hugs=🤗,slightly_smiling_face=🙂,upside_down_face=🙃,roll_eyes=🙄,zipper_mouth_face=🤐,nerd_face=🤓,+1=👍,thumbsup=👍,-1=👎,thumbsdown=👎,clap=👏,wave=👋,ok_hand=👌,v=✌️,pray=🙏,muscle=💪,point_up=☝️,point_down=👇,point_left=👈,point_right=👉,raised_hands=🙌,handshake=🤝,fist=✊,punch=👊,eyes=👀,heart=❤️,blue_heart=💙,green_heart=💚,yellow_heart=💛,purple_heart=💜,broken_heart=💔,sparkling_heart=💖,star=⭐,star2=🌟,sparkles=✨,fire=🔥,boom=💥,zap=⚡,sunny=☀️,cloud=☁️,umbrella=☔,snowflake=❄️,rainbow=🌈,ocean=🌊,earth_africa=🌍,earth_americas=🌎,earth_asia=🌏,moon=🌙,sun_with_face=🌞,tada=🎉,confetti_ball=🎊,balloon=🎈,gift=🎁,birthday=🎂,trophy=🏆,medal=🏅,rocket=🚀,airplane=✈️,car=🚗,bike=🚲,ship=🚢,house=🏠,office=🏢,bulb=💡,bell=🔔,book=📖,books=📚,memo=📝,pencil2=✏️,email=📧,envelope=✉️,phone=☎️,computer=💻,keyboard=⌨️,iphone=📱,camera=📷,movie_camera=🎥,tv=📺,musical_note=🎵,notes=🎶,microphone=🎤,headphones=🎧,guitar=🎸,lock=🔒,unlock=🔓,key=🔑,hammer=🔨,wrench=🔧,gear=⚙️,link=🔗,paperclip=📎,scissors=✂️,pushpin=📌,mag=🔍,hourglass=⌛,watch=⌚,alarm_clock=⏰,calendar=📆,chart_with_upwards_trend=📈,chart_with_downwards_trend=📉,bar_chart=📊,moneybag=💰,dollar=💵,gem=💎,warning=⚠️,no_entry=⛔,x=❌,heavy_check_mark=✔️,white_check_mark=✅,check=✅,question=❓,exclamation=❗,heavy_plus_sign=➕,heavy_minus_sign=➖,arrow_right=➡️,arrow_left=⬅️,arrow_up=⬆️,arrow_down=⬇️,recycle=♻️,100=💯,bug=🐛,dog=🐶,cat=🐱,mouse=🐭,rabbit=🐰,fox_face=🦊,bear=🐻,panda_face=🐼,lion=🦁,tiger=🐯,cow=🐮,pig=🐷,frog=🐸,monkey=🐒,chicken=🐔,penguin=🐧,bird=🐦,snake=🐍,turtle=🐢,fish=🐟,whale=🐳,dolphin=🐬,octopus=🐙,bee=🐝,butterfly=🦋,tulip=🌷,rose=🌹,sunflower=🌻,tree=🌳,palm_tree=🌴,cactus=🌵,apple=🍎,green_apple=🍏,banana=🍌,grapes=🍇,strawberry=🍓,watermelon=🍉,lemon=🍋,peach=🍑,pizza=🍕,hamburger=🍔,fries=🍟,cake=🍰,coffee=☕,tea=🍵,beer=🍺,wine_glass=🍷,cocktail=🍸,soccer=⚽,basketball=🏀,football=🏈,tennis=🎾,video_game=🎮,dart=🎯,art=🎨,ghost=👻,skull=💀,alien=👽,robot=🤖,poop=💩,hankey=💩,see_no_evil=🙈,hear_no_evil=🙉,speak_no_evil=🙊,shrug=🤷,facepalm=🤦,flag_white=🏳️,checkered_flag=🏁,triangular_flag_on_post=🚩,construction=🚧,tm=™️,copyright=©️,registered=®️,salam=👋"
-mut emoji_tab := HashMap {} as HashMap<str, str>
 func _emoji(name: str): str:
-if emoji_tab.Size() == 0:
-parts := str.Split(EMOJI_DATA, ",")
-repeat parts.Len() in k:
-e := parts.Get(k)
-at := str.IndexOf(e, "=")
-if at > 0:
-emoji_tab.Put(e.Substr(0, at), e.Substr(at + 1, e.Len() - at - 1))
+key := name.Concat("=")
+entry := ",".Concat(key)
+mut at := 0
+if not EMOJI_DATA.StartsWith(key):
+found := str.IndexOf(EMOJI_DATA, entry)
+at = found < 0 ? -1 : found + 1
 end
+mem.Free(entry as void*)
+start := at + key.Len()
+mem.Free(key as void*)
+if at < 0: ret "" end
+bp := (EMOJI_DATA as void*) as u8*
+n := EMOJI_DATA.Len()
+mut stop := start
+until stop < n and bp[stop] != 44:
+stop++
 end
-parts.Free()
-end
-if emoji_tab.Has(name): ret emoji_tab.Get(name) end
-ret ""
+ret EMOJI_DATA.Substr(start, stop - start)
 end
 func _is_url_stop(c: int): bool:
 ret c <= 32 or c == 60
@@ -198517,6 +198612,7 @@ end
 package ftp
 import net.tcp
 import tls
+import sync
 import conv
 import mem
 import str
@@ -198531,6 +198627,7 @@ end
 const _GREETING_MS := 30000
 const _CLOSE_WAIT_MS := 30000
 mut _tls_slots := Vector {} as Vector<tls.Conn>
+mut _tls_mu := sync.NewMutex()
 struct DataConn:
 pub conn: tcp.Conn = tcp.Conn {}
 pub tc: tls.Conn = tls.Conn {}
@@ -198600,6 +198697,24 @@ pub prot_p: bool = false
 @en "tls_cfg"
 @fa "پیکربندی تی‌ال‌اس"
 pub tls_cfg: tls.Config = tls.Config {}
+end
+func _tls_store(tc: tls.Conn): int:
+sync.Lock(_tls_mu)
+_tls_slots.Push(tc)
+idx := _tls_slots.Len() - 1
+sync.Unlock(_tls_mu)
+ret idx
+end
+func _tls_get(idx: int): tls.Conn:
+sync.Lock(_tls_mu)
+tc := _tls_slots.Get(idx)
+sync.Unlock(_tls_mu)
+ret tc
+end
+func _tls_put(idx: int, tc: tls.Conn):
+sync.Lock(_tls_mu)
+_tls_slots.Set(idx, tc)
+sync.Unlock(_tls_mu)
 end
 func _bytes_new(cap: int): Bytes:
 mut b := Bytes {}
@@ -198680,9 +198795,9 @@ end
 func _fill(c &: Client): bool:
 mut chunk := ""
 if c.secure:
-mut tc := _tls_slots.Get(c.tls_idx)
+mut tc := _tls_get(c.tls_idx)
 chunk = tls.Read(tc, 4096)
-_tls_slots.Set(c.tls_idx, tc)
+_tls_put(c.tls_idx, tc)
 else:
 chunk = tcp.Read(c.conn, 4096)
 end
@@ -198755,9 +198870,9 @@ func _send(c &: Client, line: str): int:
 data := line + "\r\n"
 mut n := 0
 if c.secure:
-mut tc := _tls_slots.Get(c.tls_idx)
+mut tc := _tls_get(c.tls_idx)
 n = tls.Write(tc, data)
-_tls_slots.Set(c.tls_idx, tc)
+_tls_put(c.tls_idx, tc)
 else:
 n = tcp.Write(c.conn, data)
 end
@@ -199132,8 +199247,7 @@ tls.FreeError(dead)
 tls.Detach(dead)
 ret false
 end
-_tls_slots.Push(tc)
-c.tls_idx = _tls_slots.Len() - 1
+c.tls_idx = _tls_store(tc)
 c.secure = true
 _free_text(c.rxbuf)
 c.rxbuf = ""
@@ -199187,9 +199301,9 @@ pub func Quit(c &: Client):
 if tcp.ConnOk(c.conn):
 _bye := _cmd(c, "QUIT")
 if c.secure:
-mut tc := _tls_slots.Get(c.tls_idx)
+mut tc := _tls_get(c.tls_idx)
 tls.Close(tc)
-_tls_slots.Set(c.tls_idx, tc)
+_tls_put(c.tls_idx, tc)
 c.secure = false
 else:
 tcp.Close(c.conn)
@@ -201673,18 +201787,29 @@ package geocode
 if not defined(SALAM_JS):
 import net.http
 import str
+import mem
 import time
 end
-mut _last_ms := 0 as i64
+if not defined(SALAM_JS):
+mut _next := mem.MustAllocateZeroed(8 as u64) as i64*
+end
 if not defined(SALAM_JS):
 func _pace(gap: int):
-if gap > 0 and _last_ms > 0:
-wait := _last_ms + (gap as i64) - time.NowMillis()
-if wait > 0:
-time.Sleep(wait as int)
+mut now := 0 as i64
+mut at := 0 as i64
+mut claimed := false
+until not claimed:
+last := atomic_load(_next)
+now = time.NowMillis()
+at = now
+if gap > 0 and last > 0 and last + (gap as i64) > now:
+at = last + (gap as i64)
 end
+claimed = atomic_cas(_next, last, at)
 end
-_last_ms = time.NowMillis()
+if at > now:
+time.Sleep((at - now) as int)
+end
 end
 func _fetch(server: Server, url: str): str throw:
 mut headers := http.NewHeaders()
@@ -201711,9 +201836,7 @@ end
 end
 package geocode
 if defined(SALAM_JS):
-func _pace(_wait: int):
-_last_ms = 0 as i64
-end
+func _pace(_wait: int): end
 func _fetch(_server: Server, _url: str): str throw:
 throw "geocode: in a web build fetch SearchURL with web.browser and call ParseSearch"
 end
@@ -212088,37 +212211,59 @@ end
 ret str.BufStr(sb)
 end
 package graphql
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 import encoding.value
 mut _gql_slots := GqlSlotTable {}
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _rs_mu := sync.NewMutex()
+func _rs_lock(): sync.Lock(_rs_mu) end
+func _rs_unlock(): sync.Unlock(_rs_mu) end
+else:
+mut _rs_held := 0
+func _rs_lock(): _rs_held++ end
+func _rs_unlock(): _rs_held-- end
+end
 func _rs_at(id: i64): ResolverSlot:
 i := id as int
-if i < 0 or i >= _gql_slots.items.Len(): ret ResolverSlot {} end
-ret _gql_slots.items.Get(i)
+_rs_lock()
+mut s := ResolverSlot {}
+if i >= 0 and i < _gql_slots.items.Len(): s = _gql_slots.items.Get(i) end
+_rs_unlock()
+ret s
 end
 func _rs_store(id: i64, s: ResolverSlot):
 i := id as int
-if i < 0 or i >= _gql_slots.items.Len(): ret end
-_gql_slots.items.Set(i, s)
+_rs_lock()
+if i >= 0 and i < _gql_slots.items.Len(): _gql_slots.items.Set(i, s) end
+_rs_unlock()
 end
 func _rs_alloc(): int:
+mut s := ResolverSlot {}
+s.busy = true
+_rs_lock()
+mut slot := -1
 mut i := 0
 until i < _gql_slots.items.Len():
 if not _gql_slots.items.Get(i).busy:
-mut s := ResolverSlot {}
-s.busy = true
 _gql_slots.items.Set(i, s)
-ret i
+slot = i
+break
 end
 i++
 end
-mut s := ResolverSlot {}
-s.busy = true
+if slot < 0:
 _gql_slots.items.Push(s)
-ret _gql_slots.items.Len() - 1
+slot = _gql_slots.items.Len() - 1
+end
+_rs_unlock()
+ret slot
 end
 func _rs_release(id: int):
-if id < 0 or id >= _gql_slots.items.Len(): ret end
-_gql_slots.items.Set(id, ResolverSlot {})
+_rs_lock()
+if id >= 0 and id < _gql_slots.items.Len(): _gql_slots.items.Set(id, ResolverSlot {}) end
+_rs_unlock()
 end
 func _rs_prepare(
 id: int,
@@ -212260,8 +212405,10 @@ end
 @en "ResetSlots"
 @fa "بازنشانی شکاف‌ها"
 pub func ResetSlots():
+_rs_lock()
 _gql_slots.items.Free()
 _gql_slots = GqlSlotTable {}
+_rs_unlock()
 end
 package graphql
 import encoding.value
@@ -370858,7 +371005,7 @@ std/core/core.salam1
 217
 std/mem/mem.salam19
 std/conv/conv.salam2
-1121
+1221
 time_SecondsPerMinute34
 const time_SecondsPerMinute = 60;
 19
@@ -370867,6 +371014,9 @@ const time_SecondsPerHour = 3600;
 18
 time_SecondsPerDay34
 const time_SecondsPerDay = 86400;
+13
+time__tm_held66
+let time__tm_held = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
 15
 time__NS_PER_US31
 const time__NS_PER_US = 1000n;
@@ -370892,7 +371042,7 @@ const time__I64_MAX = 9223372036854775807n;
 time__I64_MIN47
 const time__I64_MIN = (-9223372036854775808n);
 3
-19815
+20015
 __salz_DateTime57
 function __salz_DateTime() {
     return { epoch: 0n };
@@ -370903,6 +371053,16 @@ function time_sleep_ms(ms) {
     if (ms > 0) {
         __salam_unsupported("usleep");
     }
+}
+13
+time__tm_lock88
+function time__tm_lock() {
+    ((a,b)=>{a[0]=a[0]+b;return a[0];})(time__tm_held,1n);
+}
+15
+time__tm_unlock93
+function time__tm_unlock() {
+    ((a,b)=>{a[0]=a[0]+b;return a[0];})(time__tm_held,(-1n));
 }
 13
 time_time_now97
@@ -370925,14 +371085,19 @@ function time__localtime(epoch) {
     return tm;
 }
 14
-time__tm_field211
+time__tm_field315
 function time__tm_field(epoch, idx) {
+    time__tm_lock();
     let tm = time__localtime(epoch);
+    let field = 0;
     if (tm === null) {
-        return time__gmFieldPure(epoch, idx);
+        field = time__gmFieldPure(epoch, idx);
+    } else {
+        let tm32 = __sal_parr(tm, 4, 3);
+        field = tm32[idx];
     }
-    let tm32 = __sal_parr(tm, 4, 3);
-    return tm32[idx];
+    time__tm_unlock();
+    return field;
 }
 14
 time_time_year90
@@ -387032,8 +387197,8 @@ const compress__XX_P4 = 9650029242287828579n;
 compress__XX_P546
 const compress__XX_P5 = 2870177450012600261n;
 19
-compress__crc_table32
-let compress__crc_table = null;
+compress__crc_table49
+let compress__crc_table = compress__crc_build();
 24
 compress__DEFLATE_WINDOW40
 const compress__DEFLATE_WINDOW = 32768;
@@ -391480,12 +391645,9 @@ compress__xx_merge166
 function compress__xx_merge(acc, val) {
     return BigInt.asUintN(64, BigInt.asUintN(64, (acc ^ compress__xx_round(0n, val)) * compress__XX_P1) + compress__XX_P4);
 }
-18
-compress__crc_init576
-function compress__crc_init() {
-    if (compress__crc_table !== null) {
-        return;
-    }
+19
+compress__crc_build500
+function compress__crc_build() {
     let t = __sal_parr(mem_AllocateZeroed(1024n), 4, 4);
     let i = 0;
     while (i < 256) {
@@ -391502,12 +391664,11 @@ function compress__crc_init() {
         t[i] = c;
         i = __sal_o32(i + 1);
     }
-    compress__crc_table = t;
+    return t;
 }
 20
-compress_CRC32Update382
+compress_CRC32Update356
 function compress_CRC32Update(state, p, n) {
-    compress__crc_init();
     let bp = p;
     let t = compress__crc_table;
     let crc = ((state ^ 4294967295) >>> 0);
@@ -399619,8 +399780,8 @@ const archive__RARF_HEADER_MAX = 2097152;
 archive__RARF_MEM_MAX42
 const archive__RARF_MEM_MAX = 1073741824;
 20
-archive__arc_tmp_seq31
-let archive__arc_tmp_seq = 0n;
+archive__arc_tmp_seq73
+let archive__arc_tmp_seq = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
 21
 archive__RAR4_SIG_LEN33
 const archive__RAR4_SIG_LEN = 7;
@@ -406077,12 +406238,11 @@ function archive__rar_set_mode(path, mode) {
     return fs_Chmod(path, ((mode & 511) | 0)) === 0;
 }
 20
-archive__arc_tmp_tag399
+archive__arc_tmp_tag374
 function archive__arc_tmp_tag() {
-    archive__arc_tmp_seq = __sal_o64(archive__arc_tmp_seq + 1n);
     let pid = str_FromInt(BigInt(archive__arc_pid()));
     let now = str_FromInt(time_NowNanos());
-    let seq = str_FromInt(archive__arc_tmp_seq);
+    let seq = str_FromInt(((a,b)=>{a[0]=a[0]+b;return a[0];})(archive__arc_tmp_seq,1n));
     let tag = `${pid}_${now}_${seq}`;
     mem_Free(__sal_bytes(pid));
     mem_Free(__sal_bytes(now));
@@ -431254,7 +431414,7 @@ std/os/error/error.salam0
 1
 117
 std/str/str.salam2
-1410
+1010
 error_None22
 const error_None = 0;
 18
@@ -431281,79 +431441,70 @@ const error_Timeout = 7;
 19
 error_ProcessFailed31
 const error_ProcessFailed = 8;
-16
-error__last_code26
-let error__last_code = 0;
-19
-error__last_message30
-let error__last_message = "";
-21
-error__last_operation32
-let error__last_operation = "";
-16
-error__last_path27
-let error__last_path = "";
-23
-error__last_system_code33
-let error__last_system_code = 0;
+11
+error__only86
+let error__only = { code: 0, message: "", operation: "", path: "", system__code: 0 };
 2
-1414
+1614
 __salz_OSError109
 function __salz_OSError() {
     return { code: 0, message: "", operation: "", path: "", system__code: 0 };
 }
-9
-error_Set243
-function error_Set(code, message, operation, path, system_code) {
-    error__last_code = code;
-    error__last_message = message;
-    error__last_operation = operation;
-    error__last_path = path;
-    error__last_system_code = system_code;
+12
+error__store131
+function error__store(e) {
+    e = __salc_error_2eOSError_1425010701(e);
+    error__only = __salc_error_2eOSError_1425010701(e);
 }
 11
-error_Clear184
+error__load51
+function error__load() {
+    return error__only;
+}
+9
+error_Set181
+function error_Set(code, message, operation, path, system_code) {
+    error__store({ code: code, message: message, operation: operation, path: path, system__code: system_code });
+}
+11
+error_Clear113
 function error_Clear() {
-    error__last_code = error_None;
-    error__last_message = "";
-    error__last_operation = "";
-    error__last_path = "";
-    error__last_system_code = 0;
+    error__store({ code: 0, message: "", operation: "", path: "", system__code: 0 });
 }
 10
-error_Last192
+error_Last52
 function error_Last() {
-    return { code: error__last_code, message: error__last_message, operation: error__last_operation, path: error__last_path, system__code: error__last_system_code };
+    return error__load();
 }
 14
-error_LastCode59
+error_LastCode61
 function error_LastCode() {
-    return error__last_code;
+    return error__load().code;
 }
 17
-error_LastMessage65
+error_LastMessage67
 function error_LastMessage() {
-    return error__last_message;
+    return error__load().message;
 }
 14
-error_HasError74
+error_HasError76
 function error_HasError() {
-    return error__last_code !== error_None;
+    return error__load().code !== error_None;
 }
 19
-error_LastOperation69
+error_LastOperation71
 function error_LastOperation() {
-    return error__last_operation;
+    return error__load().operation;
 }
 14
-error_LastPath59
+error_LastPath61
 function error_LastPath() {
-    return error__last_path;
+    return error__load().path;
 }
 20
-error_LastSystemCode72
+error_LastSystemCode75
 function error_LastSystemCode() {
-    return error__last_system_code;
+    return error__load().system__code;
 }
 10
 error_Name958
@@ -460928,10 +461079,13 @@ const ST_STACK_DEF := 200
 const ST_THREADED := 208
 const ST_TZ := 216
 const ST_TZ_LOCK := 224
+const ST_ENV_LOCK := 272
+const ST_ENV_CAP := 280
 const ST_TZ_OFF := 232
 const ST_KEY_LOCK := 240
 const ST_KEYS_USED := 248
 const ST_FRESH := 256
+const ST_EXIT_LOCK := 264
 const ST_KEYS := 4096
 const ST_BINS := 1024
 const ST_SCRATCH := 2048
@@ -460953,6 +461107,26 @@ ret p[0]
 end
 func _envp(): i64:
 ret environ as i64
+end
+func _env_value(name: u8*, n: i64): u8*:
+mut ep := _envp()
+if ep == 0:
+ret null
+end
+mut entry := _peek(ep)
+until entry != 0:
+e := entry as u8*
+mut i := 0 as i64
+until i < n and e[i] == name[i]:
+i++
+end
+if i == n and e[n] == 61:
+ret (entry + n + 1) as u8*
+end
+ep += 8
+entry = _peek(ep)
+end
+ret null
 end
 func _set_envp(v: i64):
 environ = v as void*
@@ -461071,19 +461245,32 @@ end
 end
 end
 func _run_exit_fns():
-until _get(ST_EXIT_N) > 0:
+mut f := 0 as i64
+mut arg := 0 as i64
+until _exit_pop(f, arg):
+__salam_call1(f as void*, arg as void*)
+end
+end
+func _exit_pop(f &: i64, arg &: i64): bool:
+_mlock(_st + ST_EXIT_LOCK)
 n := _get(ST_EXIT_N) - 1
+if n >= 0:
 _set(ST_EXIT_N, n)
 at := _get(ST_EXIT_FNS) + n * 16
-__salam_call1(_peek(at) as void*, _peek(at + 8) as void*)
+f = _peek(at)
+arg = _peek(at + 8)
 end
+_munlock(_st + ST_EXIT_LOCK)
+ret n >= 0
 end
 func _exit_hook(f: void*, arg: void*): int:
+_mlock(_st + ST_EXIT_LOCK)
 n := _get(ST_EXIT_N)
 if n == _get(ST_EXIT_CAP):
 cap := n == 0 ? 32 as i64 : n * 2
 grown := realloc(_get(ST_EXIT_FNS) as void*, (cap * 16) as u64)
 if grown == null:
+_munlock(_st + ST_EXIT_LOCK)
 ret -1
 end
 _set(ST_EXIT_FNS, grown as i64)
@@ -461093,6 +461280,7 @@ at := _get(ST_EXIT_FNS) + n * 16
 _poke(at, f as i64)
 _poke(at + 8, arg as i64)
 _set(ST_EXIT_N, n + 1)
+_munlock(_st + ST_EXIT_LOCK)
 ret 0
 end
 if SALAM_ARCH_RISCV64:
@@ -461201,22 +461389,13 @@ mut n := 0 as i64
 until name[n] != 0:
 n++
 end
-mut ep := _envp()
-if ep == 0:
-ret null
+mut value := _env_value(name, n)
+if value == null and _st != 0 and _get(ST_THREADED) != 0:
+_mlock(_st + ST_ENV_LOCK)
+value = _env_value(name, n)
+_munlock(_st + ST_ENV_LOCK)
 end
-until _peek(ep) != 0:
-e := _peek(ep) as u8*
-mut i := 0 as i64
-until i < n and e[i] == name[i]:
-i++
-end
-if i == n and e[n] == 61:
-ret ((e as i64) + n + 1) as u8*
-end
-ep += 8
-end
-ret null
+ret value
 end
 func mallopt(_param: int, _value: int): int:
 ret 1
@@ -466726,6 +466905,14 @@ i++
 end
 ret -1
 end
+func _env_publish(at: i64, v: i64):
+atomic_store(at as i64*, v)
+end
+func _env_adopt(arr: i64):
+owned := (_st + (ST_ENV_OWNED as i64)) as i64*
+atomic_store(owned, arr)
+_set_envp(atomic_load(owned))
+end
 func _env_own(): bool:
 if _get(ST_ENV_OWNED) == _envp() and _envp() != 0:
 ret true
@@ -466740,9 +466927,84 @@ repeat n in i:
 _poke(fresh + i * 8, _peek(ep + i * 8))
 end
 _poke(fresh + n * 8, 0)
-_set_envp(fresh)
-_set(ST_ENV_OWNED, fresh)
+_env_adopt(fresh)
+_set(ST_ENV_CAP, n + 1)
 ret true
+end
+func _env_append(entry: i64): bool:
+cnt := _env_count()
+if cnt + 2 > _get(ST_ENV_CAP):
+cap := (cnt + 2) * 2
+grown := _alloc(cap * 8)
+if grown == 0:
+ret false
+end
+ep := _envp()
+repeat cnt in i:
+_poke(grown + i * 8, _peek(ep + i * 8))
+end
+_poke(grown + cnt * 8, entry)
+repeat cnt + 1 to cap - 1 in i:
+_poke(grown + i * 8, 0)
+end
+_env_adopt(grown)
+_set(ST_ENV_CAP, cap)
+ret true
+end
+ep := _envp()
+_poke(ep + (cnt + 1) * 8, 0)
+_env_publish(ep + cnt * 8, entry)
+ret true
+end
+func _env_set(name: u8*, n: i64, value: u8*, overwrite: int): int:
+at := _env_find(name, n)
+if at >= 0 and overwrite == 0:
+ret 0
+end
+if not _env_own():
+ret -1
+end
+vn := _cstr_len(value as i64)
+e := _alloc(n + vn + 2)
+if e == 0:
+ret -1
+end
+_copy_fwd(e, name as i64, n)
+ep := e as u8*
+ep[n] = 61
+_copy_fwd(e + n + 1, value as i64, vn + 1)
+if at >= 0:
+_env_publish(_envp() + at * 8, e)
+ret 0
+end
+ret _env_append(e) ? 0 : -1
+end
+func _env_put(entry: u8*, n: i64): int:
+at := _env_find(entry, n)
+if not _env_own():
+ret -1
+end
+if at >= 0:
+_env_publish(_envp() + at * 8, entry as i64)
+ret 0
+end
+ret _env_append(entry as i64) ? 0 : -1
+end
+func _env_drop(name: u8*, n: i64): int:
+if not _env_own():
+ret -1
+end
+mut at := _env_find(name, n)
+until at >= 0:
+ep := _envp()
+mut i := at
+until _peek(ep + i * 8) != 0:
+_poke(ep + i * 8, _peek(ep + (i + 1) * 8))
+i++
+end
+at = _env_find(name, n)
+end
+ret 0
 end
 func _exec_path(file: u8*, argv: void*, envp: void*): int:
 mut slash := false
@@ -467138,36 +467400,10 @@ if n == 0 or memchr(name as void*, 61, n as u64) != null:
 _errno(EINVAL)
 ret -1
 end
-at := _env_find(name, n)
-if at >= 0 and overwrite == 0:
-ret 0
-end
-if not _env_own():
-ret -1
-end
-vn := _cstr_len(value as i64)
-e := _alloc(n + vn + 2)
-if e == 0:
-ret -1
-end
-_copy_fwd(e, name as i64, n)
-ep := e as u8*
-ep[n] = 61
-_copy_fwd(e + n + 1, value as i64, vn + 1)
-if at >= 0:
-_poke(_envp() + at * 8, e)
-ret 0
-end
-cnt := _env_count()
-grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
-if grown == 0:
-ret -1
-end
-_poke(grown + cnt * 8, e)
-_poke(grown + (cnt + 1) * 8, 0)
-_set_envp(grown)
-_set(ST_ENV_OWNED, grown)
-ret 0
+_mlock(_st + ST_ENV_LOCK)
+rc := _env_set(name, n, value, overwrite)
+_munlock(_st + ST_ENV_LOCK)
+ret rc
 end
 func putenv(entry: u8*): int:
 mut n := 0 as i64
@@ -467181,32 +467417,16 @@ if n == 0:
 _errno(EINVAL)
 ret -1
 end
-at := _env_find(entry, n)
-if not _env_own():
-ret -1
-end
-if at >= 0:
-_poke(_envp() + at * 8, entry as i64)
-ret 0
-end
-cnt := _env_count()
-grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
-if grown == 0:
-ret -1
-end
-_poke(grown + cnt * 8, entry as i64)
-_poke(grown + (cnt + 1) * 8, 0)
-_set_envp(grown)
-_set(ST_ENV_OWNED, grown)
-ret 0
+_mlock(_st + ST_ENV_LOCK)
+rc := _env_put(entry, n)
+_munlock(_st + ST_ENV_LOCK)
+ret rc
 end
 func clearenv(): int:
-owned := _get(ST_ENV_OWNED)
-if owned != 0 and owned == _envp():
-_release(owned)
-end
+_mlock(_st + ST_ENV_LOCK)
 _set(ST_ENV_OWNED, 0)
 _set_envp(0)
+_munlock(_st + ST_ENV_LOCK)
 ret 0
 end
 func unsetenv(name: u8*): int:
@@ -467215,20 +467435,10 @@ if n == 0:
 _errno(EINVAL)
 ret -1
 end
-if not _env_own():
-ret -1
-end
-mut at := _env_find(name, n)
-until at >= 0:
-ep := _envp()
-mut i := at
-until _peek(ep + i * 8) != 0:
-_poke(ep + i * 8, _peek(ep + (i + 1) * 8))
-i++
-end
-at = _env_find(name, n)
-end
-ret 0
+_mlock(_st + ST_ENV_LOCK)
+rc := _env_drop(name, n)
+_munlock(_st + ST_ENV_LOCK)
+ret rc
 end
 end
 package libc
@@ -469420,8 +469630,10 @@ _set(ST_HEAP_LOCK, 0)
 _set(ST_IO_LOCK, 0)
 _set(ST_IO_OWNER, 0)
 _set(ST_IO_DEPTH, 0)
+_set(ST_ENV_LOCK, 0)
 _set(ST_THREAD_LOCK, 0)
 _set(ST_KEY_LOCK, 0)
+_set(ST_EXIT_LOCK, 0)
 _set(ST_DEAD, 0)
 mut f := _get(ST_FILES)
 until f != 0:
@@ -483511,7 +483723,8 @@ mut _upload_limit := 10485760
 mut _enc_offer := ""
 mut _enc_min := 1024
 mut _metrics_on := false
-mut _mx_ready := false
+mut _mx_ready := atomic.NewFlag(false)
+mut _mx_mu := sync.NewMutex()
 mut _mx_req := metrics.Counter {}
 mut _mx_err := metrics.Counter {}
 mut _mx_dur := metrics.Histogram {}
@@ -483667,11 +483880,14 @@ http.Bytes(h, ct, p, n)
 _compress(c)
 end
 func _metrics_init():
-if _mx_ready: ret end
+if atomic.Get(_mx_ready): ret end
+sync.Lock(_mx_mu)
+defer sync.Unlock(_mx_mu)
+if atomic.Get(_mx_ready): ret end
 _mx_req = metrics.NewCounter("api_requests_total", "Calls answered, by method, route and status.")
 _mx_err = metrics.NewCounter("api_errors_total", "Calls answered with a status of 500 or more.")
 _mx_dur = metrics.NewHistogram("api_request_duration_seconds", "Time from the start of a call to its answer.")
-_mx_ready = true
+atomic.Set(_mx_ready, true)
 end
 func _metric_method(m: str): str:
 ret match m:
@@ -490312,7 +490528,7 @@ const _SRC_COOKIE := 3
 const _SRC_HOST := 4
 const _SRC_HEADER := 5
 mut _cfg := Settings {}
-mut _ready := false
+mut _ready := atomic.NewFlag(false)
 mut _ready_mu := sync.NewMutex()
 mut _langs := Vector {} as Vector<str>
 mut _detect_kind := Vector {} as Vector<int>
@@ -490321,7 +490537,9 @@ mut _body_limit := 1048576
 mut _rate_per_ms := 60000 as i64
 mut _msgs := HashMap {} as HashMap<str, str>
 mut _labels := HashMap {} as HashMap<str, str>
-mut _seq := atomic.NewI64(0 as i64)
+mut _seq := atomic.NewI64(
+0 as i64
+)
 mut _id_prefix := ""
 struct _Fault:
 pub field: str = ""
@@ -490532,12 +490750,12 @@ _rate_per_ms = _parse_ms(s.rate_limit.per)
 if _rate_per_ms <= 0: _rate_per_ms = 60000 as i64 end
 _id_prefix = _hex(sync.NowMs() % (4294967296 as i64)) + "-"
 _edge_apply(s)
-_ready = true
+atomic.Set(_ready, true)
 end
 func _ensure():
-if _ready: ret end
+if atomic.Get(_ready): ret end
 sync.Lock(_ready_mu)
-if not _ready:
+if not atomic.Get(_ready):
 _apply(Settings {})
 end
 sync.Unlock(_ready_mu)
@@ -496219,7 +496437,9 @@ import str
 import conv
 import net.tcp
 import tls
+import sync
 mut _imap_tls_slots := Vector {} as Vector<tls.Conn>
+mut _imap_tls_mu := sync.NewMutex()
 @en "IMAPClient"
 @fa "کارخواه آی‌مپ"
 pub struct IMAPClient:
@@ -496256,14 +496476,22 @@ pub status: str = ""
 pub lines: Vector<str> = Vector {}
 end
 func _imap_tls_store(tc: tls.Conn): int:
+sync.Lock(_imap_tls_mu)
 _imap_tls_slots.Push(tc)
-ret _imap_tls_slots.Len() - 1
+idx := _imap_tls_slots.Len() - 1
+sync.Unlock(_imap_tls_mu)
+ret idx
 end
 func _imap_tls_get(idx: int): tls.Conn:
-ret _imap_tls_slots.Get(idx)
+sync.Lock(_imap_tls_mu)
+tc := _imap_tls_slots.Get(idx)
+sync.Unlock(_imap_tls_mu)
+ret tc
 end
 func _imap_tls_put(idx: int, tc: tls.Conn):
+sync.Lock(_imap_tls_mu)
 _imap_tls_slots.Set(idx, tc)
+sync.Unlock(_imap_tls_mu)
 end
 func _imap_fill(c &: IMAPClient):
 mut chunk := ""
@@ -496490,7 +496718,9 @@ import mem
 import str
 import net.tcp
 import tls
+import sync
 mut _pop3_tls_slots := Vector {} as Vector<tls.Conn>
+mut _pop3_tls_mu := sync.NewMutex()
 @en "POP3Client"
 @fa "کارخواه پاپ۳"
 pub struct POP3Client:
@@ -496511,14 +496741,22 @@ pub ok: bool = false
 pub rxbuf: str = ""
 end
 func _pop3_tls_store(tc: tls.Conn): int:
+sync.Lock(_pop3_tls_mu)
 _pop3_tls_slots.Push(tc)
-ret _pop3_tls_slots.Len() - 1
+idx := _pop3_tls_slots.Len() - 1
+sync.Unlock(_pop3_tls_mu)
+ret idx
 end
 func _pop3_tls_get(idx: int): tls.Conn:
-ret _pop3_tls_slots.Get(idx)
+sync.Lock(_pop3_tls_mu)
+tc := _pop3_tls_slots.Get(idx)
+sync.Unlock(_pop3_tls_mu)
+ret tc
 end
 func _pop3_tls_put(idx: int, tc: tls.Conn):
+sync.Lock(_pop3_tls_mu)
 _pop3_tls_slots.Set(idx, tc)
+sync.Unlock(_pop3_tls_mu)
 end
 func _pop3_fill(c &: POP3Client):
 mut chunk := ""
@@ -496716,7 +496954,9 @@ import encoding
 import crypto
 import net.tcp
 import tls
+import sync
 mut _smtp_tls_slots := Vector {} as Vector<tls.Conn>
+mut _smtp_tls_mu := sync.NewMutex()
 @en "SMTPClient"
 @fa "کارخواه اس‌ام‌تی‌پی"
 pub struct SMTPClient:
@@ -496740,14 +496980,22 @@ pub rxbuf: str = ""
 pub last_reply: str = ""
 end
 func _smtp_tls_store(tc: tls.Conn): int:
+sync.Lock(_smtp_tls_mu)
 _smtp_tls_slots.Push(tc)
-ret _smtp_tls_slots.Len() - 1
+idx := _smtp_tls_slots.Len() - 1
+sync.Unlock(_smtp_tls_mu)
+ret idx
 end
 func _smtp_tls_get(idx: int): tls.Conn:
-ret _smtp_tls_slots.Get(idx)
+sync.Lock(_smtp_tls_mu)
+tc := _smtp_tls_slots.Get(idx)
+sync.Unlock(_smtp_tls_mu)
+ret tc
 end
 func _smtp_tls_put(idx: int, tc: tls.Conn):
+sync.Lock(_smtp_tls_mu)
 _smtp_tls_slots.Set(idx, tc)
+sync.Unlock(_smtp_tls_mu)
 end
 func _smtp_fill(c &: SMTPClient):
 mut chunk := ""
@@ -505578,9 +505826,11 @@ ret
 end
 _srv_tls.Set(slot, tls.NewServerConfig(cert_file, key_file))
 _srv_is_tls.Set(slot, true)
+sync.Lock(_srv_mu)
 if _tls_tab == (0 as i64):
 _tls_tab = _ev_table(_TLS_TAB_MAX)
 end
+sync.Unlock(_srv_mu)
 _accept_loop(_srv_pack(slot, lfd))
 end
 end
@@ -505744,8 +505994,8 @@ end
 @fa "ذخیره"
 pub func Save(s: Session):
 if this.Update(s): ret end
-data := this.conn.Quote(_encode_items(s.data.items))
 sync.Lock(this.lock)
+data := this.conn.Quote(_encode_items(s.data.items))
 this.conn.Exec(
 "INSERT INTO " + this.table + " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(s.id) + ", " + data + ", " + conv.FormatInt(
 s.created_at
@@ -505756,8 +506006,8 @@ end
 @en "Update"
 @fa "به روزرسانی"
 pub func Update(s: Session): bool:
-data := this.conn.Quote(_encode_items(s.data.items))
 sync.Lock(this.lock)
+data := this.conn.Quote(_encode_items(s.data.items))
 rc := this.conn.Exec(
 "UPDATE " + this.table + " SET data = " + data + ", created_at = " + conv.FormatInt(
 s.created_at
@@ -506165,12 +506415,12 @@ func _cleanup_expired(): int:
 ret _active().Cleanup(time.Now())
 end
 func _maybe_gc():
+sync.Lock(_store_mu)
 _gc_hits++
-if _gc_hits < 100:
-ret
-end
-_gc_hits = 0
-_cleanup_expired()
+due := _gc_hits >= 100
+if due: _gc_hits = 0 end
+sync.Unlock(_store_mu)
+if due: _cleanup_expired() end
 end
 func _cookie_for(id: str): http.Cookie:
 mut c := http.ExpiringCookie(_cookie_name, id, _max_age)
@@ -509477,6 +509727,7 @@ import compress
 import mem
 import net.internal.rawsock
 import tls
+import sync
 @en "H2_TRANSPORT_PLAIN"
 @fa "انتقال ساده"
 pub const H2_TRANSPORT_PLAIN := 0
@@ -509484,6 +509735,7 @@ pub const H2_TRANSPORT_PLAIN := 0
 @fa "انتقال امن"
 pub const H2_TRANSPORT_TLS := 1
 mut _tls_conns := TlsBox {}
+mut _tls_mu := sync.NewMutex()
 @en "Transport"
 @fa "ترابری"
 pub struct Transport:
@@ -509500,20 +509752,44 @@ pub sec_id: int = -1
 @fa "سالم"
 pub ok: bool = false
 end
+func _tls_add(c: tls.Conn): int:
+sync.Lock(_tls_mu)
+_tls_conns.items.Push(c)
+id := _tls_conns.items.Len() - 1
+sync.Unlock(_tls_mu)
+ret id
+end
+func _tls_count(): int:
+sync.Lock(_tls_mu)
+n := _tls_conns.items.Len()
+sync.Unlock(_tls_mu)
+ret n
+end
+func _tls_conn(id: int): tls.Conn:
+sync.Lock(_tls_mu)
+c := _tls_conns.items.Get(id)
+sync.Unlock(_tls_mu)
+ret c
+end
+func _tls_keep(id: int, c: tls.Conn):
+sync.Lock(_tls_mu)
+_tls_conns.items.Set(id, c)
+sync.Unlock(_tls_mu)
+end
 func _tx_send(t &: Transport, p: void*, n: int): int:
 if t.kind == H2_TRANSPORT_TLS:
-mut c := _tls_conns.items.Get(t.sec_id)
+mut c := _tls_conn(t.sec_id)
 r := tls.WriteBytes(c, p, n)
-_tls_conns.items.Set(t.sec_id, c)
+_tls_keep(t.sec_id, c)
 ret r
 end
 ret rawsock.SendBytes(rawsock.FromFd(t.fd), p, n)
 end
 func _tx_recv(t &: Transport, p: void*, n: int): int:
 if t.kind == H2_TRANSPORT_TLS:
-mut c := _tls_conns.items.Get(t.sec_id)
+mut c := _tls_conn(t.sec_id)
 r := tls.ReadBytes(c, p, n)
-_tls_conns.items.Set(t.sec_id, c)
+_tls_keep(t.sec_id, c)
 ret r
 end
 ret rawsock.RecvBytes(rawsock.FromFd(t.fd), p, n)
@@ -509579,8 +509855,7 @@ end
 pub func TLSTransport(c: tls.Conn): Transport:
 mut t := Transport {}
 t.kind = H2_TRANSPORT_TLS
-_tls_conns.items.Push(c)
-t.sec_id = _tls_conns.items.Len() - 1
+t.sec_id = _tls_add(c)
 t.ok = tls.ConnOk(c)
 ret t
 end
@@ -509588,10 +509863,10 @@ end
 @fa "بستن ترابری"
 pub func CloseTransport(t &: Transport):
 if t.kind == H2_TRANSPORT_TLS:
-if t.sec_id >= 0 and t.sec_id < _tls_conns.items.Len():
-mut c := _tls_conns.items.Get(t.sec_id)
+if t.sec_id >= 0 and t.sec_id < _tls_count():
+mut c := _tls_conn(t.sec_id)
 tls.Close(c)
-_tls_conns.items.Set(t.sec_id, c)
+_tls_keep(t.sec_id, c)
 end
 else:
 if t.fd >= 0: rawsock.Close(rawsock.FromFd(t.fd)) end
@@ -510372,6 +510647,8 @@ ret out
 end
 package http2
 import compress
+import sync
+import atomic
 const _HUF_MAX_BITS := 30
 const _HUF_CODE := [
 0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7
@@ -510444,8 +510721,13 @@ const _HUF_BITS := [
 30
 ]
 mut _huf := HufTables {}
+mut _huf_mu := sync.NewMutex()
+mut _huf_ready := atomic.NewFlag(false)
 func _huf_build():
-if _huf.ready: ret end
+if atomic.Get(_huf_ready): ret end
+sync.Lock(_huf_mu)
+defer sync.Unlock(_huf_mu)
+if atomic.Get(_huf_ready): ret end
 mut counts := Vector {} as Vector<int>
 mut first := Vector {} as Vector<int>
 mut syms := Vector {} as Vector<int>
@@ -510477,6 +510759,7 @@ _huf.counts = counts
 _huf.first = first
 _huf.syms = syms
 _huf.ready = true
+atomic.Set(_huf_ready, true)
 end
 func _byte_at(p: void*, i: int): int:
 bp := p as i8*
@@ -523041,6 +523324,7 @@ mut _line_labels := Vector {} as Vector<str>
 mut _index := HashMap {} as HashMap<str, int>
 mut _vals := Vector {} as Vector<i64>
 mut _proc_ready := false
+mut _proc_mu := sync.NewMutex()
 mut _proc_start := sync.NowMs()
 mut _proc_uptime := Gauge {}
 mut _proc_started := Gauge {}
@@ -523418,6 +523702,7 @@ end
 @fa "به‌روزرسانی سنجه‌های فرایند"
 pub func UpdateProcess():
 now := sync.NowMs()
+sync.Lock(_proc_mu)
 if not _proc_ready:
 _proc_uptime = NewGauge("process_uptime_seconds", "Seconds since the process started.")
 _proc_started = NewGauge("process_start_time_seconds", "Start time of the process as seconds since the Unix epoch.")
@@ -523430,6 +523715,7 @@ end
 GaugeSet(_proc_started, _proc_start / 1000)
 _proc_ready = true
 end
+sync.Unlock(_proc_mu)
 GaugeSet(_proc_uptime, (now - _proc_start) / 1000)
 text := io.ReadFile("/proc/self/status")
 defer mem.Free(text as void*)
@@ -551894,6 +552180,7 @@ pub const IRAN_DOMAINS := "# bundled Iran direct list\ndomain:ir\ndomain:xn--mgb
 mut _geosites := HashMap {} as HashMap<str, DomainSet>
 mut _geoips := HashMap {} as HashMap<str, IpSet>
 mut _geo_dir := ""
+mut _geo_mu := sync.NewMutex()
 struct _Pb:
 pub p: u8* = null
 pub stop: int = 0
@@ -551980,6 +552267,30 @@ if attrs[i] == name: has = true end
 end
 if negate: ret not has end
 ret has
+end
+func _cached_site(key: str, set &: DomainSet): bool:
+sync.Lock(_geo_mu)
+found := _geosites.Has(key)
+if found: set = _geosites.Get(key) end
+sync.Unlock(_geo_mu)
+ret found
+end
+func _cached_ip(key: str, set &: IpSet): bool:
+sync.Lock(_geo_mu)
+found := _geoips.Has(key)
+if found: set = _geoips.Get(key) end
+sync.Unlock(_geo_mu)
+ret found
+end
+func _keep_site(key: str, set: DomainSet):
+sync.Lock(_geo_mu)
+_geosites.Put(key, set)
+sync.Unlock(_geo_mu)
+end
+func _keep_ip(key: str, set: IpSet):
+sync.Lock(_geo_mu)
+_geoips.Put(key, set)
+sync.Unlock(_geo_mu)
 end
 func _geo_path(name: str): str:
 if _geo_dir.Len() == 0: ret name end
@@ -552328,19 +552639,21 @@ end
 @en "RegisterGeoSite"
 @fa "ثبت جی‌او‌سایت"
 pub func RegisterGeoSite(name: str, set: DomainSet):
-_geosites.Put(str.Lower(name), set)
+_keep_site(str.Lower(name), set)
 end
 @en "RegisterGeoIp"
 @fa "ثبت جی‌او‌آی‌پی"
 pub func RegisterGeoIp(name: str, set: IpSet):
-_geoips.Put(str.Lower(name), set)
+_keep_ip(str.Lower(name), set)
 end
 @en "ClearGeo"
 @fa "پاک کردن داده جغرافیایی"
 pub func ClearGeo():
+sync.Lock(_geo_mu)
 _geosites = HashMap {} as HashMap<str, DomainSet>
 _geoips = HashMap {} as HashMap<str, IpSet>
 _geo_dir = ""
+sync.Unlock(_geo_mu)
 end
 @en "LookupGeoSite"
 @fa "جستجوی جی‌او‌سایت"
@@ -552348,18 +552661,19 @@ pub func LookupGeoSite(spec: str): DomainSet:
 mut attr := ""
 key := str.Lower(_split_attr(str.Trim(spec), attr))
 full := attr.Len() > 0 ? key + "@" + attr : key.Copy()
-if _geosites.Has(full): ret _geosites.Get(full) end
+mut hit := NewDomainSet()
+if _cached_site(full, hit): ret hit end
 text := _site_text(key)
 if text.Len() > 0:
 s := ParseDomainList(text, attr)
-_geosites.Put(full, s)
+_keep_site(full, s)
 ret s
 end
 if attr.Len() == 0:
 bundled := _bundled_site(key)
 if bundled.Len() > 0:
 s := ParseDomainList(bundled, "")
-_geosites.Put(key, s)
+_keep_site(key, s)
 ret s
 end
 end
@@ -552374,12 +552688,13 @@ end
 @fa "جستجوی جی‌او‌آی‌پی"
 pub func LookupGeoIp(name: str): IpSet:
 key := str.Lower(str.Trim(name))
-if _geoips.Has(key): ret _geoips.Get(key) end
+mut hit := NewIpSet()
+if _cached_ip(key, hit): ret hit end
 text := _ip_text(key)
 if text.Len() > 0:
 s := ParseIpList(text)
 if s.count > 0:
-_geoips.Put(key, s)
+_keep_ip(key, s)
 ret s
 end
 end
@@ -572379,11 +572694,38 @@ ret PacketKind.Unknown
 end
 package websocket
 mut _clients := Vector {} as Vector<ClientSlot>
+func _ws_get(id: int): ClientSlot:
+_ws_lock()
+s := _clients.Get(id)
+_ws_unlock()
+ret s
+end
+func _ws_set(id: int, s: ClientSlot):
+_ws_lock()
+if _clients.Get(id).round == s.round: _clients.Set(id, s) end
+_ws_unlock()
+end
+func _ws_fetch(c: Client, s &: ClientSlot): bool:
+_ws_lock()
+mut ok := c.id >= 0 and c.id < _clients.Len()
+if ok:
+s = _clients.Get(c.id)
+ok = s.round == c.round
+end
+_ws_unlock()
+ret ok
+end
+func _ws_count(): int:
+_ws_lock()
+n := _clients.Len()
+_ws_unlock()
+ret n
+end
 func _slot_ok(c: Client): bool:
-ret c.id >= 0 and c.id < _clients.Len() and _clients.Get(c.id).round == c.round
+ret c.id >= 0 and c.id < _ws_count() and _ws_get(c.id).round == c.round
 end
 func _ws_same(id: int, round: int): bool:
-ret _clients.Get(id).round == round
+ret _ws_get(id).round == round
 end
 func _free_slot(): int:
 repeat _clients.Len() in i:
@@ -572448,29 +572790,29 @@ host = where
 ret host.Len() > 0
 end
 func _ws_opened(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 s.state = 1
 s.waiting = false
 s.code = 0
-_clients.Set(id, s)
+_ws_set(id, s)
 s.on_open()
 end
 func _ws_message(id: int, m: Message):
-s := _clients.Get(id)
+s := _ws_get(id)
 s.on_message(m)
 end
 func _ws_failed(id: int, why: str):
-s := _clients.Get(id)
+s := _ws_get(id)
 s.on_error(why)
 end
 func _ws_closed(id: int, code: int, reason: str):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 again := s.retry_ms > 0 and not s.by_user
 s.state = again ? 0 : 3
 s.waiting = again
-_clients.Set(id, s)
+_ws_set(id, s)
 s.on_close(code, reason)
-now := _clients.Get(id)
+now := _ws_get(id)
 if again and now.round == s.round and now.state == 0 and not now.by_user:
 _os_ws_retry(id, now.retry_ms)
 end
@@ -572490,6 +572832,7 @@ mut secure := false
 if not _ws_split(url, host, port, path, secure) or not _os_ws_supported():
 ret Client {}
 end
+_ws_lock()
 mut id := _free_slot()
 if id < 0:
 id = _clients.Len()
@@ -572509,16 +572852,18 @@ path = path,
 secure = secure,
 state = 0
 })
+_ws_unlock()
 _os_ws_open(id)
 ret Client { id = id, round = round }
 end
 @en "State"
 @fa "وضعیت"
 pub func State(c: Client): ClientState:
-if not _slot_ok(c):
+mut s := ClientSlot {}
+if not _ws_fetch(c, s):
 ret ClientState.Closed
 end
-ret match _clients.Get(c.id).state:
+ret match s.state:
 0: ClientState.Connecting end
 1: ClientState.Open end
 2: ClientState.Closing end
@@ -572528,43 +572873,44 @@ end
 @en "OnOpen"
 @fa "هنگام باز شدن"
 pub func OnOpen(c: Client, hook: func ()):
-if _slot_ok(c):
-mut s := _clients.Get(c.id)
+mut s := ClientSlot {}
+if _ws_fetch(c, s):
 s.on_open = hook
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 end
 end
 @en "OnMessage"
 @fa "هنگام پیام"
 pub func OnMessage(c: Client, hook: func (Message)):
-if _slot_ok(c):
-mut s := _clients.Get(c.id)
+mut s := ClientSlot {}
+if _ws_fetch(c, s):
 s.on_message = hook
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 end
 end
 @en "OnClose"
 @fa "هنگام قطع"
 pub func OnClose(c: Client, hook: func (int, str)):
-if _slot_ok(c):
-mut s := _clients.Get(c.id)
+mut s := ClientSlot {}
+if _ws_fetch(c, s):
 s.on_close = hook
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 end
 end
 @en "OnError"
 @fa "هنگام خطا"
 pub func OnError(c: Client, hook: func (str)):
-if _slot_ok(c):
-mut s := _clients.Get(c.id)
+mut s := ClientSlot {}
+if _ws_fetch(c, s):
 s.on_error = hook
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 end
 end
 @en "Send"
 @fa "فرستادن"
 pub func Send(c: Client, text: str): bool:
-if not _slot_ok(c) or _clients.Get(c.id).state != 1:
+mut s := ClientSlot {}
+if not _ws_fetch(c, s) or s.state != 1:
 ret false
 end
 ret _os_ws_send(c.id, text)
@@ -572572,7 +572918,8 @@ end
 @en "SendBytes"
 @fa "فرستادن بایت ها"
 pub func SendBytes(c: Client, data: void*, n: int): bool:
-if not _slot_ok(c) or _clients.Get(c.id).state != 1 or n < 0:
+mut s := ClientSlot {}
+if not _ws_fetch(c, s) or s.state != 1 or n < 0:
 ret false
 end
 ret _os_ws_send_bytes(c.id, data, n)
@@ -572580,10 +572927,10 @@ end
 @en "Disconnect"
 @fa "قطع اتصال"
 pub func Disconnect(c: Client, code: int, reason: str):
-if not _slot_ok(c):
+mut s := ClientSlot {}
+if not _ws_fetch(c, s):
 ret
 end
-mut s := _clients.Get(c.id)
 if s.by_user or s.state == 3:
 ret
 end
@@ -572591,21 +572938,21 @@ s.by_user = true
 if s.waiting:
 s.waiting = false
 s.state = 3
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 ret
 end
 s.code = (code == 1000 or (code >= 3000 and code <= 4999)) ? code : 1000
 s.reason = reason.Len() <= 120 ? reason : reason.Substr(0, 120)
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 _os_ws_close(c.id)
 end
 @en "Reconnect"
 @fa "اتصال دوباره"
 pub func Reconnect(c: Client, delay_ms: int):
-if _slot_ok(c):
-mut s := _clients.Get(c.id)
+mut s := ClientSlot {}
+if _ws_fetch(c, s):
 s.retry_ms = delay_ms > 0 ? delay_ms : 0
-_clients.Set(c.id, s)
+_ws_set(c.id, s)
 end
 end
 @en "Pump"
@@ -572629,6 +572976,10 @@ end
 end
 package websocket
 if not defined(SALAM_JS):
+import sync
+mut _ws_mu := sync.NewMutex()
+func _ws_lock(): sync.Lock(_ws_mu) end
+func _ws_unlock(): sync.Unlock(_ws_mu) end
 func _os_ws_supported(): bool:
 ret true
 end
@@ -572636,18 +572987,18 @@ func _os_ws_blocks(): bool:
 ret true
 end
 func _os_ws_open(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 s.dialed = false
-_clients.Set(id, s)
+_ws_set(id, s)
 end
 func _os_ws_retry(id: int, ms: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 s.retry_at = time.MonoMillis() + (ms as i64)
 s.dialed = false
-_clients.Set(id, s)
+_ws_set(id, s)
 end
 func _ws_dial(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 s.dialed = true
 s.waiting = false
 s.retry_at = 0
@@ -572656,25 +573007,25 @@ ok := s.conn.open
 if not ok:
 Close(s.conn)
 end
-_clients.Set(id, s)
+_ws_set(id, s)
 if ok:
 _ws_opened(id)
 ret
 end
 _ws_failed(id, "could not connect")
-if _ws_same(id, s.round) and _clients.Get(id).state != 3:
+if _ws_same(id, s.round) and _ws_get(id).state != 3:
 _ws_closed(id, 1006, "")
 end
 end
 func _ws_finish(id: int, code: int, reason: str):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 Close(s.conn)
 s.dialed = false
-_clients.Set(id, s)
+_ws_set(id, s)
 _ws_closed(id, code, reason)
 end
 func _ws_step(id: int, timeout_ms: int):
-s := _clients.Get(id)
+s := _ws_get(id)
 if s.state == 0 and not s.dialed:
 wait := s.retry_at - time.MonoMillis()
 if s.retry_at > 0 and wait > 0:
@@ -572693,13 +573044,13 @@ ret
 end
 mut conn := s.conn
 m := Poll(conn, timeout_ms)
-mut now := _clients.Get(id)
+mut now := _ws_get(id)
 now.conn = conn
-_clients.Set(id, now)
+_ws_set(id, now)
 if m.kind == TEXT or m.kind == BINARY:
 _ws_message(id, m)
 mem.Free(m.text as void*)
-now = _clients.Get(id)
+now = _ws_get(id)
 if now.round == s.round and now.state == 2 and time.MonoMillis() >= now.retry_at:
 _ws_finish(id, now.code, now.reason)
 end
@@ -572723,13 +573074,11 @@ _ws_finish(id, code, s.state == 2 ? s.reason : "")
 end
 func _os_ws_pump(id: int, timeout_ms: int): bool:
 _ws_step(id, timeout_ms)
-ret _clients.Get(id).state != 3
+ret _ws_get(id).state != 3
 end
 func _os_ws_close(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 if s.state != 1:
-s.state = 3
-_clients.Set(id, s)
 _ws_closed(id, s.code, s.reason)
 ret
 end
@@ -572742,14 +573091,14 @@ _send_reply(s.conn, 8, buf, n, _REPLY_MS)
 mem.Free(buf)
 s.state = 2
 s.retry_at = time.MonoMillis() + 2000
-_clients.Set(id, s)
+_ws_set(id, s)
 end
 func _os_ws_send(id: int, text: str): bool:
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 ret SendText(s.conn, text) >= 0
 end
 func _os_ws_send_bytes(id: int, data: void*, n: int): bool:
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 ret SendBinaryBytes(s.conn, data, n) >= 0
 end
 end
@@ -572810,6 +573159,9 @@ func salam_js_to_str(v: i64): str
 func salam_js_is_nullish(v: i64): bool
 func salam_js_typeof(v: i64): str
 end
+mut _ws_held := 0
+func _ws_lock(): _ws_held++ end
+func _ws_unlock(): _ws_held-- end
 func _os_ws_supported(): bool:
 ret not salam_js_is_nullish(dom.Global("WebSocket"))
 end
@@ -572817,7 +573169,7 @@ func _os_ws_blocks(): bool:
 ret false
 end
 func _os_ws_pump(id: int, _timeout_ms: int): bool:
-ret _clients.Get(id).state != 3
+ret _ws_get(id).state != 3
 end
 func _web_bind(hook: func (i64)): i64:
 binder := dom.Global("__salam_bind")
@@ -572830,7 +573182,7 @@ func _web_listen(ws: i64, name: str, hook: func (i64)):
 _r := salam_js_call(ws, "addEventListener", name, _web_bind(hook))
 end
 func _web_live(id: int, ws: i64): bool:
-ret _clients.Get(id).sock == ws
+ret _ws_get(id).sock == ws
 end
 func _web_message(id: int, ws: i64, ev: i64):
 if not _web_live(id, ws):
@@ -572856,9 +573208,9 @@ func _web_closed(id: int, ws: i64, ev: i64):
 if not _web_live(id, ws):
 ret
 end
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 s.sock = 0
-_clients.Set(id, s)
+_ws_set(id, s)
 _ws_closed(id, dom.GetNum(ev, "code") as int, dom.GetStr(ev, "reason"))
 end
 func _web_failed(id: int, ws: i64):
@@ -572872,42 +573224,42 @@ _ws_opened(id)
 end
 end
 func _os_ws_open(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 ws := salam_js_new(dom.Global("WebSocket"), s.url)
 dom.SetStr(ws, "binaryType", "arraybuffer")
 s.sock = ws
 s.state = 0
 s.waiting = false
-_clients.Set(id, s)
+_ws_set(id, s)
 _web_listen(ws, "open", (_ev: i64): _web_opened(id, ws) end)
 _web_listen(ws, "message", (ev: i64): _web_message(id, ws, ev) end)
 _web_listen(ws, "error", (_ev: i64): _web_failed(id, ws) end)
 _web_listen(ws, "close", (ev: i64): _web_closed(id, ws, ev) end)
 end
 func _web_retry(id: int, round: int):
-s := _clients.Get(id)
+s := _ws_get(id)
 if s.round == round and s.state == 0 and not s.by_user and s.sock == 0:
 _os_ws_open(id)
 end
 end
 func _os_ws_retry(id: int, ms: int):
-round := _clients.Get(id).round
+round := _ws_get(id).round
 _t := dom.SetTimeout((): _web_retry(id, round) end, ms as i64)
 end
 func _os_ws_close(id: int):
-mut s := _clients.Get(id)
+mut s := _ws_get(id)
 if s.sock == 0:
 s.state = 3
-_clients.Set(id, s)
+_ws_set(id, s)
 _ws_closed(id, s.code, s.reason)
 ret
 end
 s.state = 2
-_clients.Set(id, s)
+_ws_set(id, s)
 _r := salam_js_call(s.sock, "close", s.code, s.reason)
 end
 func _os_ws_send(id: int, text: str): bool:
-ws := _clients.Get(id).sock
+ws := _ws_get(id).sock
 if ws == 0 or dom.GetNum(ws, "readyState") != 1.0:
 ret false
 end
@@ -572915,7 +573267,7 @@ _r := dom.CallS1(ws, "send", text)
 ret true
 end
 func _os_ws_send_bytes(id: int, data: void*, n: int): bool:
-ws := _clients.Get(id).sock
+ws := _ws_get(id).sock
 if ws == 0 or dom.GetNum(ws, "readyState") != 1.0:
 ret false
 end
@@ -572934,6 +573286,7 @@ import str
 import encoding
 import crypto
 import tls
+import sync
 import time
 const _READ_SIZE := 16384
 const _HANDSHAKE_MS := 10000
@@ -572960,8 +573313,10 @@ pub const PONG := 10
 @en "TIMEOUT"
 @fa "مهلت"
 pub const TIMEOUT := 100
-mut _tls_slots := Vector {} as Vector<tls.Conn>
+mut _tls_slots := Vector {} as Vector<i64>
 mut _tls_free := Vector {} as Vector<int>
+mut _tls_writes := Vector {} as Vector<sync.Mutex>
+mut _tls_mu := sync.NewMutex()
 mut _wss_cfg := tls.ServerConfig {}
 @en "Server"
 @fa "سرور"
@@ -573065,26 +573420,39 @@ pub struct Hub:
 pub rooms: HashMap<str, RoomMembers> = HashMap {} as HashMap<str, RoomMembers>
 end
 func _tls_store(tc: tls.Conn): int:
+sync.Lock(_tls_mu)
+defer sync.Unlock(_tls_mu)
 if _tls_free.Len() > 0:
 idx := _tls_free.Get(_tls_free.Len() - 1)
 _tls_free.RemoveAt(_tls_free.Len() - 1)
-_tls_slots.Set(idx, tc)
+reused := _tls_slots.Get(idx) as tls.Conn*
+reused[0] = tc
 ret idx
 end
-_tls_slots.Push(tc)
+box := mem.AllocateZeroed(size(tls.Conn)) as tls.Conn*
+box[0] = tc
+_tls_slots.Push(box as i64)
+_tls_writes.Push(sync.NewMutex())
 ret _tls_slots.Len() - 1
 end
 func _tls_release(idx: int):
-if idx < 0 or idx >= _tls_slots.Len():
-ret
-end
+sync.Lock(_tls_mu)
+if idx >= 0 and idx < _tls_slots.Len():
 _tls_free.Push(idx)
 end
-func _tls_get(idx: int): tls.Conn:
-ret _tls_slots.Get(idx)
+sync.Unlock(_tls_mu)
 end
-func _tls_put(idx: int, tc: tls.Conn):
-_tls_slots.Set(idx, tc)
+func _tls_at(idx: int): tls.Conn*:
+sync.Lock(_tls_mu)
+box := _tls_slots.Get(idx) as tls.Conn*
+sync.Unlock(_tls_mu)
+ret box
+end
+func _tls_write_mu(idx: int): sync.Mutex:
+sync.Lock(_tls_mu)
+wmu := _tls_writes.Get(idx)
+sync.Unlock(_tls_mu)
+ret wmu
 end
 func _pow2(n: int): i64:
 mut r := 1 as i64
@@ -573172,9 +573540,8 @@ end
 dst := ((c.buf as i64) + (c.blen as i64)) as void*
 mut n := 0
 if c.secure:
-mut tc := _tls_get(c.tls_idx)
-n = tls.ReadBytes(tc, dst, space)
-_tls_put(c.tls_idx, tc)
+box := _tls_at(c.tls_idx)
+n = tls.ReadBytes(box[0], dst, space)
 else:
 n = rawsock.RecvBytes(rawsock.FromFd(c.fd), dst, space)
 end
@@ -573185,11 +573552,11 @@ ret n
 end
 func _readable(c &: Conn, timeout_ms: int): bool:
 if c.secure:
-tc := _tls_get(c.tls_idx)
-if tls.Readable(tc):
+box := _tls_at(c.tls_idx)
+if tls.Readable(box[0]):
 ret true
 end
-ret rawsock.WaitReadable(rawsock.FromFd(tls.Fd(tc)), timeout_ms)
+ret rawsock.WaitReadable(rawsock.FromFd(tls.Fd(box[0])), timeout_ms)
 end
 if c.fd < 0:
 ret false
@@ -573198,7 +573565,7 @@ ret rawsock.WaitReadable(rawsock.FromFd(c.fd), timeout_ms)
 end
 func _socket(c &: Conn): rawsock.Socket:
 if c.secure:
-ret rawsock.FromFd(c.tls_idx < 0 ? -1 as i64 : tls.Fd(_tls_get(c.tls_idx)))
+ret rawsock.FromFd(c.tls_idx < 0 ? -1 as i64 : tls.Fd(_tls_at(c.tls_idx)[0]))
 end
 ret rawsock.FromFd(c.fd)
 end
@@ -573259,21 +573626,21 @@ limit := _handshake_ms(handshake_timeout_ms)
 mut cfg := tls.NewConfig(host)
 cfg.insecure_skip_verify = insecure
 cfg.handshake_timeout_ms = limit
-mut tc := tls.WrapClient(rawsock.ConnectTimeout(host, port, limit).fd, cfg)
+tc := tls.WrapClient(rawsock.ConnectTimeout(host, port, limit).fd, cfg)
 mut c := _new_conn(-1, true)
 c.secure = true
 c.tls_idx = _tls_store(tc)
-if not tls.ConnOk(tc):
+box := _tls_at(c.tls_idx)
+if not tls.ConnOk(box[0]):
+tls.FreeError(box[0])
 _shutdown(c)
-tls.FreeError(tc)
 ret c
 end
 key := _new_key()
 defer mem.Free(key as void*)
 req := HandshakeRequestWith(host, path, key, extra)
-n := tls.Write(tc, req)
+n := tls.Write(box[0], req)
 mem.Free(req as void*)
-_tls_put(c.tls_idx, tc)
 if n <= 0:
 _shutdown(c)
 ret c
@@ -573330,11 +573697,14 @@ end
 func _shutdown(c &: Conn):
 if c.secure and c.tls_idx >= 0:
 _unblock(c)
-mut tc := _tls_get(c.tls_idx)
-tls.Close(tc)
-_tls_put(c.tls_idx, tc)
-_tls_release(c.tls_idx)
+idx := c.tls_idx
+box := _tls_at(idx)
+wmu := _tls_write_mu(idx)
+sync.Lock(wmu)
+tls.Close(box[0])
 c.tls_idx = -1
+sync.Unlock(wmu)
+_tls_release(idx)
 else c.secure:
 c.open = false
 else:
@@ -573540,12 +573910,17 @@ else:
 _copy_raw(buf, hlen, payload, plen)
 end
 mut sent := 0
-if c.secure and c.tls_idx < 0:
+idx := c.tls_idx
+if c.secure and idx < 0:
 ret -1
 else c.secure:
-mut tc := _tls_get(c.tls_idx)
-sent = tls.WriteBytes(tc, buf, total)
-_tls_put(c.tls_idx, tc)
+box := _tls_at(idx)
+wmu := _tls_write_mu(idx)
+sync.Lock(wmu)
+if c.tls_idx == idx and (c.open or opcode == 8):
+sent = tls.WriteBytes(box[0], buf, total)
+end
+sync.Unlock(wmu)
 else:
 sent = rawsock.SendBytes(rawsock.FromFd(c.fd), buf, total)
 end
@@ -573693,12 +574068,13 @@ _no_delay(t.fd)
 limit := _handshake_ms(srv.handshake_timeout_ms)
 mut cfg := _wss_cfg
 cfg.handshake_timeout_ms = limit
-mut tc := tls.WrapServer(t.fd, cfg)
+tc := tls.WrapServer(t.fd, cfg)
 c.secure = true
 c.tls_idx = _tls_store(tc)
-if not tls.ConnOk(tc):
+box := _tls_at(c.tls_idx)
+if not tls.ConnOk(box[0]):
+tls.FreeError(box[0])
 _shutdown(c)
-tls.FreeError(tc)
 ret c
 end
 hdr := _read_headers(c, limit)
@@ -573708,10 +574084,8 @@ if hdr.Len() > 0: mem.Free(hdr as void*) end
 _shutdown(c)
 ret c
 end
-mut tc2 := _tls_get(c.tls_idx)
-n := tls.Write(tc2, resp)
+n := tls.Write(box[0], resp)
 mem.Free(resp as void*)
-_tls_put(c.tls_idx, tc2)
 if n <= 0:
 if hdr.Len() > 0: mem.Free(hdr as void*) end
 _shutdown(c)
@@ -574017,9 +574391,12 @@ _send_reply(c, 8, null, 0, _REPLY_MS)
 end
 if c.secure and c.tls_idx >= 0:
 _unblock(c)
-mut tc := _tls_get(c.tls_idx)
-tls.Close(tc)
-_tls_put(c.tls_idx, tc)
+box := _tls_at(c.tls_idx)
+wmu := _tls_write_mu(c.tls_idx)
+sync.Lock(wmu)
+tls.Close(box[0])
+c.open = false
+sync.Unlock(wmu)
 else c.secure:
 c.open = false
 else:
@@ -586640,6 +587017,12 @@ end
 @fa "خطا"
 package error
 import str
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+extern:
+func pthread_self(): usize
+end
+end
 @en "None"
 @fa "بدون خطا"
 pub const None := 0
@@ -586667,11 +587050,12 @@ pub const Timeout := 7
 @en "ProcessFailed"
 @fa "فرآیند ناموفق"
 pub const ProcessFailed := 8
-mut _last_code := 0
-mut _last_message := ""
-mut _last_operation := ""
-mut _last_path := ""
-mut _last_system_code := 0
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _mu := sync.NewMutex()
+mut _by_thread := HashMap {} as HashMap<i64, OSError>
+else:
+mut _only := OSError {}
+end
 @en "OSError"
 @fa "خطای سیستم عامل"
 pub struct OSError:
@@ -586691,53 +587075,66 @@ pub path: str = ""
 @fa "کد سیستم"
 pub system_code: int = 0
 end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _tid(): i64: ret pthread_self() as i64 end
+func _store(e: OSError):
+sync.Lock(_mu)
+_by_thread.Put(_tid(), e)
+sync.Unlock(_mu)
+end
+func _load(): OSError:
+mut e := OSError {}
+sync.Lock(_mu)
+id := _tid()
+if _by_thread.Has(id): e = _by_thread.Get(id) end
+sync.Unlock(_mu)
+ret e
+end
+else:
+func _store(e: OSError): _only = e end
+func _load(): OSError: ret _only end
+end
 @en "Set"
 @fa "تنظیم خطا"
 pub func Set(code: int, message: str, operation: str, path: str, system_code: int):
-_last_code = code
-_last_message = message
-_last_operation = operation
-_last_path = path
-_last_system_code = system_code
+_store(
+OSError {
+code = code,
+message = message,
+operation = operation,
+path = path,
+system_code = system_code
+}
+)
 end
 @en "Clear"
 @fa "پاک کردن خطا"
 pub func Clear():
-_last_code = None
-_last_message = ""
-_last_operation = ""
-_last_path = ""
-_last_system_code = 0
+_store(OSError {})
 end
 @en "Last"
 @fa "آخرین خطا"
 pub func Last(): OSError:
-ret OSError {
-code = _last_code,
-message = _last_message,
-operation = _last_operation,
-path = _last_path,
-system_code = _last_system_code
-}
+ret _load()
 end
 @en "LastCode"
 @fa "کد آخرین خطا"
-pub func LastCode(): int: ret _last_code end
+pub func LastCode(): int: ret _load().code end
 @en "LastMessage"
 @fa "پیام آخرین خطا"
-pub func LastMessage(): str: ret _last_message end
+pub func LastMessage(): str: ret _load().message end
 @en "HasError"
 @fa "خطا دارد"
-pub func HasError(): bool: ret _last_code != None end
+pub func HasError(): bool: ret _load().code != None end
 @en "LastOperation"
 @fa "عملیات آخرین خطا"
-pub func LastOperation(): str: ret _last_operation end
+pub func LastOperation(): str: ret _load().operation end
 @en "LastPath"
 @fa "مسیر آخرین خطا"
-pub func LastPath(): str: ret _last_path end
+pub func LastPath(): str: ret _load().path end
 @en "LastSystemCode"
 @fa "کد سیستمی آخرین خطا"
-pub func LastSystemCode(): int: ret _last_system_code end
+pub func LastSystemCode(): int: ret _load().system_code end
 @en "Name"
 @fa "نام خطا"
 pub func Name(code: int): str:
@@ -590868,6 +591265,7 @@ import os.process
 import os.shell
 import str
 import conv
+import sync
 if SALAM_OS_WINDOWS:
 link dynamic "kernel32"
 link dynamic "powrprof"
@@ -590880,6 +591278,8 @@ const _ES_SYSTEM_REQUIRED := 0x00000001 as u32
 const _ES_AWAYMODE_REQUIRED := 0x00000040 as u32
 end
 mut _power_last_error := ""
+mut _error_mu := sync.NewMutex()
+mut _sleep_mu := sync.NewMutex()
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
 mut _inhibitor := process.Child {}
@@ -590910,11 +591310,40 @@ pub source: str = "unknown"
 pub status_text: str = ""
 end
 func _set_error(msg: str):
+sync.Lock(_error_mu)
 _power_last_error = msg
+sync.Unlock(_error_mu)
 end
 func _ok(): bool:
-_power_last_error = ""
+_set_error("")
 ret true
+end
+func _begin_prevent(): bool:
+_sleep_inhibit_refs++
+if _sleep_inhibited:
+ret _ok()
+end
+ok := PreventSleep()
+if not ok:
+_sleep_inhibit_refs--
+if _sleep_inhibit_refs < 0: _sleep_inhibit_refs = 0 end
+end
+ret ok
+end
+func _end_prevent(): bool:
+if _sleep_inhibit_refs > 0:
+_sleep_inhibit_refs--
+end
+if _sleep_inhibit_refs > 0:
+ret _ok()
+end
+ret AllowSleep()
+end
+func _refresh_inhibit(): bool:
+if _sleep_inhibit_refs <= 0 and _sleep_inhibited:
+ret AllowSleep()
+end
+ret _ok()
 end
 func _run_sh(script: str): shell.CmdResult:
 mut args := Vector {} as Vector<str>
@@ -590938,7 +591367,10 @@ end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
-ret _power_last_error
+sync.Lock(_error_mu)
+message := _power_last_error
+sync.Unlock(_error_mu)
+ret message
 end
 @en "IsSleepPrevented"
 @fa "جلوگیری از خواب فعال است"
@@ -590948,35 +591380,26 @@ end
 @en "BeginPreventSleep"
 @fa "شروع جلوگیری از خواب"
 pub func BeginPreventSleep(): bool:
-_sleep_inhibit_refs++
-if _sleep_inhibited:
-ret _ok()
-end
-ok := PreventSleep()
-if not ok:
-_sleep_inhibit_refs--
-if _sleep_inhibit_refs < 0: _sleep_inhibit_refs = 0 end
-end
+sync.Lock(_sleep_mu)
+ok := _begin_prevent()
+sync.Unlock(_sleep_mu)
 ret ok
 end
 @en "EndPreventSleep"
 @fa "پایان جلوگیری از خواب"
 pub func EndPreventSleep(): bool:
-if _sleep_inhibit_refs > 0:
-_sleep_inhibit_refs--
-end
-if _sleep_inhibit_refs > 0:
-ret _ok()
-end
-ret AllowSleep()
+sync.Lock(_sleep_mu)
+ok := _end_prevent()
+sync.Unlock(_sleep_mu)
+ret ok
 end
 @en "RefreshInhibitState"
 @fa "بازخوانی وضعیت جلوگیری"
 pub func RefreshInhibitState(): bool:
-if _sleep_inhibit_refs <= 0 and _sleep_inhibited:
-ret AllowSleep()
-end
-ret _ok()
+sync.Lock(_sleep_mu)
+ok := _refresh_inhibit()
+sync.Unlock(_sleep_mu)
+ret ok
 end
 @en "IsOnACPower"
 @fa "روی برق شهر است"
@@ -593675,6 +594098,7 @@ import str
 import os.error
 import os.internal.fdio
 import os.process
+import sync
 if SALAM_OS_WINDOWS:
 link dynamic "kernel32"
 else:
@@ -593708,6 +594132,9 @@ const _OPEN_FLAGS := 32770
 const _TIOCSWINSZ := 0x80087467
 const _TIOCGWINSZ := 0x40087468
 const _TIOCSCTTY := 0x20007461
+end
+if not SALAM_OS_WINDOWS:
+mut _ptsname_mu := sync.NewMutex()
 end
 @en "Size"
 @fa "اندازه پنجره"
@@ -593746,6 +594173,12 @@ p[0] = rows as u16
 p[1] = cols as u16
 ret ioctl(fd, _TIOCSWINSZ as usize, ws) == 0
 end
+func _slave_name(master: int): str:
+sync.Lock(_ptsname_mu)
+name := str.Clone(ptsname(master))
+sync.Unlock(_ptsname_mu)
+ret name
+end
 func _open_impl(c: process.Command, rows: int, cols: int): process.Child:
 if c.program.Len() == 0: ret _fail("no program given", c.program) end
 resolved := fdio.Resolve(c.program, c.env, c.clear_env)
@@ -593760,7 +594193,7 @@ ret _fail("cannot open a pseudo terminal", c.program)
 end
 _g := grantpt(master)
 _u := unlockpt(master)
-slave_name := str.Clone(ptsname(master))
+slave_name := _slave_name(master)
 _c := fcntl(master, 2, 1)
 mut r := rows
 mut w := cols
@@ -595441,7 +595874,9 @@ import mem
 import str
 import filepath
 import os.internal.tool
+import sync
 mut _open_last_error := ""
+mut _error_mu := sync.NewMutex()
 @en "TrashMetadata"
 @fa "فراداده سطل زباله"
 pub struct TrashMetadata:
@@ -595462,15 +595897,22 @@ pub supported: bool = false
 pub note: str = ""
 end
 func _set_err(msg: str):
+sync.Lock(_error_mu)
 _open_last_error = str.Clone(msg)
+sync.Unlock(_error_mu)
 end
 func _clear_err():
+sync.Lock(_error_mu)
 _open_last_error = ""
+sync.Unlock(_error_mu)
 end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
-ret str.Clone(_open_last_error)
+sync.Lock(_error_mu)
+copy := str.Clone(_open_last_error)
+sync.Unlock(_error_mu)
+ret copy
 end
 @en "OpenPath"
 @fa "باز کردن مسیر"
@@ -596767,19 +597209,29 @@ package user
 import os
 import mem
 import fs.path
+import sync
+import str
 if SALAM_OS_WINDOWS == false:
 extern:
 func getuid(): int
 func getgid(): int
 func getpwuid(uid: int): void*
 end
+mut _pw_mu := sync.NewMutex()
 func _pw_name(): str:
+sync.Lock(_pw_mu)
+mut name := str.Clone("")
 pw := getpwuid(getuid())
-if pw == null: ret "" end
+if pw != null:
 words := pw as i64*
-if words[0] == 0: ret "" end
+if words[0] != 0:
+mem.Free(name as void*)
 slots := pw as str*
-ret slots[0]
+name = str.Clone(slots[0])
+end
+end
+sync.Unlock(_pw_mu)
+ret name
 end
 end
 @en "Username"
@@ -601439,35 +601891,47 @@ end
 @en "rand"
 @fa "تصادفی"
 package rand
+import mem
 import time
 import str
-mut _g_state := 0 as u64
-mut _g_seeded := 0
-func _pcg_step():
-_g_state = _g_state * (6364136223846793005 as u64) + (1442695040888963407 as u64)
+mut _g_cells := mem.MustAllocateZeroed(16 as u64) as i64*
+func _g_seen(): i64*:
+ret ((_g_cells as i64) + (8 as i64)) as i64*
+end
+func _advance(state: u64): u64:
+ret state * (6364136223846793005 as u64) + (1442695040888963407 as u64)
+end
+func _seeded_state(s: i64): i64:
+ret _advance((s as u64) + (1442695040888963407 as u64)) as i64
 end
 func _ensure_seeded():
-if _g_seeded == 0:
-rand_seed(time.Now())
+if atomic_load(_g_seen()) == (0 as i64):
+atomic_cas(_g_cells, 0 as i64, _seeded_state(time.Now()))
+atomic_store(_g_seen(), 1 as i64)
 end
+end
+func _next(): u64:
+_ensure_seeded()
+mut state := 0 as u64
+mut taken := false
+until not taken:
+old := atomic_load(_g_cells)
+state = _advance(old as u64)
+taken = atomic_cas(_g_cells, old, state as i64)
+end
+ret state
 end
 func rand_seed(s: i64):
-_g_state = (s as u64) + (1442695040888963407 as u64)
-_pcg_step()
-_g_seeded = 1
+atomic_store(_g_cells, _seeded_state(s))
+atomic_store(_g_seen(), 1 as i64)
 end
 func rand_int32(): int:
-_ensure_seeded()
-_pcg_step()
-h := _g_state / (4294967296 as u64)
+h := _next() / (4294967296 as u64)
 ret (h % (2147483648 as u64)) as int
 end
 func rand_int64(): i64:
-_ensure_seeded()
-_pcg_step()
-hi := _g_state / (4294967296 as u64) % (2147483648 as u64)
-_pcg_step()
-lo := _g_state / (4294967296 as u64)
+hi := _next() / (4294967296 as u64) % (2147483648 as u64)
+lo := _next() / (4294967296 as u64)
 ret (hi * (4294967296 as u64) + lo) as i64
 end
 func rand_float64(): f64:
@@ -604421,9 +604885,21 @@ ok = true
 ret r
 end
 package rpc
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 import encoding.value
 mut _methods := MethodTable {}
 mut _slots := SlotTable {}
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _slot_mu := sync.NewMutex()
+func _slot_lock(): sync.Lock(_slot_mu) end
+func _slot_unlock(): sync.Unlock(_slot_mu) end
+else:
+mut _slot_held := 0
+func _slot_lock(): _slot_held++ end
+func _slot_unlock(): _slot_held-- end
+end
 func _find_method(name: str): int:
 n := _methods.items.Len()
 mut i := 0
@@ -604434,37 +604910,47 @@ end
 ret -1
 end
 func _alloc_slot(): int:
+mut s := CallSlot {}
+s.busy = true
+_slot_lock()
+mut slot := -1
 n := _slots.items.Len()
 mut i := 0
 until i < n:
 if not _slots.items.Get(i).busy:
-mut s := CallSlot {}
-s.busy = true
 _slots.items.Set(i, s)
-ret i
+slot = i
+break
 end
 i++
 end
-mut s := CallSlot {}
-s.busy = true
+if slot < 0:
 _slots.items.Push(s)
-ret n
+slot = n
+end
+_slot_unlock()
+ret slot
 end
 func _release_slot(id: int):
-if id < 0 or id >= _slots.items.Len(): ret end
 mut s := CallSlot {}
 s.busy = false
-_slots.items.Set(id, s)
+_slot_lock()
+if id >= 0 and id < _slots.items.Len(): _slots.items.Set(id, s) end
+_slot_unlock()
 end
 func _slot_at(id: i64): CallSlot:
 i := id as int
-if i < 0 or i >= _slots.items.Len(): ret CallSlot {} end
-ret _slots.items.Get(i)
+mut s := CallSlot {}
+_slot_lock()
+if i >= 0 and i < _slots.items.Len(): s = _slots.items.Get(i) end
+_slot_unlock()
+ret s
 end
 func _slot_store(id: i64, s: CallSlot):
 i := id as int
-if i < 0 or i >= _slots.items.Len(): ret end
-_slots.items.Set(i, s)
+_slot_lock()
+if i >= 0 and i < _slots.items.Len(): _slots.items.Set(i, s) end
+_slot_unlock()
 end
 @en "Register"
 @fa "ثبت متد"
@@ -604679,11 +605165,11 @@ resp.err = StdError(RPC_METHOD_NOT_FOUND)
 ret resp
 end
 slot := _alloc_slot()
-mut s := _slots.items.Get(slot)
+mut s := _slot_at(slot as i64)
 s.req = req
-_slots.items.Set(slot, s)
+_slot_store(slot as i64, s)
 callhandler(fn, slot as i64)
-out := _slots.items.Get(slot)
+out := _slot_at(slot as i64)
 _release_slot(slot)
 if not out.replied:
 resp.is_error = true
@@ -604921,15 +605407,14 @@ end
 @fa "زمان اجرا"
 package runtime
 import os.platform
+import mem
 import time
 import conv
 import str
-mut _start_ms := 0 as i64
-mut _start_set := false
+mut _start_ms := mem.MustAllocateZeroed(8 as u64) as i64*
 func _ensure_start():
-if _start_set == false:
-_start_ms = time.NowMillis()
-_start_set = true
+if atomic_load(_start_ms) == (0 as i64):
+atomic_cas(_start_ms, 0 as i64, time.NowMillis())
 end
 end
 @en "OS"
@@ -604962,7 +605447,7 @@ pub func MarkStart(): _ensure_start() end
 @fa "زمان فعالیت به میلی‌ثانیه"
 pub func UptimeMs(): i64:
 _ensure_start()
-ret time.NowMillis() - _start_ms
+ret time.NowMillis() - atomic_load(_start_ms)
 end
 @en "UptimeSeconds"
 @fa "زمان فعالیت به ثانیه"
@@ -624478,6 +624963,9 @@ end
 @en "time"
 @fa "زمان"
 package time
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 import mem
 import conv
 if SALAM_JS:
@@ -624535,6 +625023,11 @@ pub const SecondsPerHour := 3600
 @en "SecondsPerDay"
 @fa "ثانیه در روز"
 pub const SecondsPerDay := 86400
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _tm_mu := sync.NewMutex()
+else:
+mut _tm_held := mem.MustAllocateZeroed(8 as u64) as i64*
+end
 @en "DateTime"
 @fa "تاریخ زمان"
 pub struct DateTime:
@@ -624554,6 +625047,13 @@ if ms > 0:
 usleep((ms * 1000) as u32)
 end
 end
+end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _tm_lock(): sync.Lock(_tm_mu) end
+func _tm_unlock(): sync.Unlock(_tm_mu) end
+else:
+func _tm_lock(): atomic_add(_tm_held, 1 as i64) end
+func _tm_unlock(): atomic_add(_tm_held, -1 as i64) end
 end
 if SALAM_JS:
 func time_now(): i64: ret (salam_js_date_now() as i64) / 1000 end
@@ -624592,10 +625092,17 @@ mem.Free(tp)
 ret tm
 end
 func _tm_field(epoch: i64, idx: int): int:
+_tm_lock()
 tm := _localtime(epoch)
-if tm == null: ret _gmFieldPure(epoch, idx) end
+mut field := 0
+if tm == null:
+field = _gmFieldPure(epoch, idx)
+else:
 tm32 := tm as int*
-ret tm32[idx]
+field = tm32[idx]
+end
+_tm_unlock()
+ret field
 end
 func time_year(epoch: i64): int: ret _tm_field(epoch, 5) + 1900 end
 func time_month(epoch: i64): int: ret _tm_field(epoch, 4) + 1 end
@@ -638663,9 +639170,12 @@ const CA_PATH_8 := "C:/Program Files/Git/usr/ssl/certs/ca-bundle.crt"
 const CA_PATH_9 := "C:/msys64/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
 const CA_PATH_10 := "/usr/pkg/etc/openssl/certs/ca-certificates.crt"
 const CA_PATH_COUNT := 11
-mut _shared_roots := Roots {}
-mut _shared_key := ""
-mut _shared_ready := false
+mut _shared_mu := sync.NewMutex()
+mut _shared := Vector {} as Vector<_SharedRoots>
+struct _SharedRoots:
+pub key: str = ""
+pub roots: Roots = Roots {}
+end
 func _ca_path(i: int): str:
 if i == 0: ret CA_PATH_0 end
 if i == 1: ret CA_PATH_1 end
@@ -638828,16 +639338,21 @@ mem.Free(pem as void*)
 ret added
 end
 func _roots_shared(ca_file: str): Roots:
-if _shared_ready and _shared_key == ca_file:
-ret _shared_roots
+sync.Lock(_shared_mu)
+defer sync.Unlock(_shared_mu)
+repeat _shared.Len() in i:
+e := _shared.Get(i)
+if e.key == ca_file:
+ret e.roots
 end
-if _shared_ready:
-_roots_free(_shared_roots)
 end
-_shared_roots = _roots_load(ca_file)
-_shared_key = ca_file
-_shared_ready = true
-ret _shared_roots
+mut roots := _roots_load(ca_file)
+if roots.count == 0:
+_roots_free(roots)
+ret Roots {}
+end
+_shared.Push(_SharedRoots { key = str.Clone(ca_file), roots = roots })
+ret roots
 end
 func _roots_load(ca_file: str): Roots:
 mut r := _roots_new()
@@ -671522,11 +672037,19 @@ import str
 import conv.numfmt
 import gui.style
 import web.svgsafe
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
 mut g_web_color_names := HashMap {} as HashMap<str, int>
 mut g_web_color_rgb := HashMap {} as HashMap<int, str>
 mut g_web_colors_ready := false
 mut g_web_style_rules := Vector {} as Vector<str>
 mut g_web_style_seen := HashMap {} as HashMap<str, bool>
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut g_web_mu := sync.NewMutex()
+else:
+mut g_web_held := 0
+end
 @en "Url"
 @fa "نشانی وب"
 pub struct Url:
@@ -671598,6 +672121,13 @@ end
 pub pure func text(): str:
 ret this.Text()
 end
+end
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _w_lock(): sync.Lock(g_web_mu) end
+func _w_unlock(): sync.Unlock(g_web_mu) end
+else:
+func _w_lock(): g_web_held++ end
+func _w_unlock(): g_web_held-- end
 end
 inline pure func _wb(s: str, i: int): int:
 bp := (s as void*) as i8*
@@ -671702,10 +672232,11 @@ end
 ret v
 end
 func _w_init_colors():
+_w_lock()
+defer _w_unlock()
 if g_web_colors_ready:
 ret
 end
-g_web_colors_ready = true
 table := "aliceblue 0xf0f8ff antiquewhite 0xfaebd7 aqua 0x00ffff aquamarine 0x7fffd4 azure 0xf0ffff beige 0xf5f5dc bisque 0xffe4c4 black 0x000000 blanchedalmond 0xffebcd blue 0x0000ff blueviolet 0x8a2be2 brown 0xa52a2a burlywood 0xdeb887 cadetblue 0x5f9ea0 chartreuse 0x7fff00 chocolate 0xd2691e coral 0xff7f50 cornflowerblue 0x6495ed cornsilk 0xfff8dc crimson 0xdc143c cyan 0x00ffff darkblue 0x00008b darkcyan 0x008b8b darkgoldenrod 0xb8860b darkgray 0xa9a9a9 darkgreen 0x006400 darkgrey 0xa9a9a9 darkkhaki 0xbdb76b darkmagenta 0x8b008b darkolivegreen 0x556b2f darkorange 0xff8c00 darkorchid 0x9932cc darkred 0x8b0000 darksalmon 0xe9967a darkseagreen 0x8fbc8f darkslateblue 0x483d8b darkslategray 0x2f4f4f darkslategrey 0x2f4f4f darkturquoise 0x00ced1 darkviolet 0x9400d3 deeppink 0xff1493 deepskyblue 0x00bfff dimgray 0x696969 dimgrey 0x696969 dodgerblue 0x1e90ff firebrick 0xb22222 floralwhite 0xfffaf0 forestgreen 0x228b22 fuchsia 0xff00ff gainsboro 0xdcdcdc ghostwhite 0xf8f8ff gold 0xffd700 goldenrod 0xdaa520 gray 0x808080 green 0x008000 greenyellow 0xadff2f grey 0x808080 honeydew 0xf0fff0 hotpink 0xff69b4 indianred 0xcd5c5c indigo 0x4b0082 ivory 0xfffff0 khaki 0xf0e68c lavender 0xe6e6fa lavenderblush 0xfff0f5 lawngreen 0x7cfc00 lemonchiffon 0xfffacd lightblue 0xadd8e6 lightcoral 0xf08080 lightcyan 0xe0ffff lightgoldenrodyellow 0xfafad2 lightgray 0xd3d3d3 lightgreen 0x90ee90 lightgrey 0xd3d3d3 lightpink 0xffb6c1 lightsalmon 0xffa07a lightseagreen 0x20b2aa lightskyblue 0x87cefa lightslategray 0x778899 lightslategrey 0x778899 lightsteelblue 0xb0c4de lightyellow 0xffffe0 lime 0x00ff00 limegreen 0x32cd32 linen 0xfaf0e6 magenta 0xff00ff maroon 0x800000 mediumaquamarine 0x66cdaa mediumblue 0x0000cd mediumorchid 0xba55d3 mediumpurple 0x9370db mediumseagreen 0x3cb371 mediumslateblue 0x7b68ee mediumspringgreen 0x00fa9a mediumturquoise 0x48d1cc mediumvioletred 0xc71585 midnightblue 0x191970 mintcream 0xf5fffa mistyrose 0xffe4e1 moccasin 0xffe4b5 navajowhite 0xffdead navy 0x000080 oldlace 0xfdf5e6 olive 0x808000 olivedrab 0x6b8e23 orange 0xffa500 orangered 0xff4500 orchid 0xda70d6 palegoldenrod 0xeee8aa palegreen 0x98fb98 paleturquoise 0xafeeee palevioletred 0xdb7093 papayawhip 0xffefd5 peachpuff 0xffdab9 peru 0xcd853f pink 0xffc0cb plum 0xdda0dd powderblue 0xb0e0e6 purple 0x800080 rebeccapurple 0x663399 red 0xff0000 rosybrown 0xbc8f8f royalblue 0x4169e1 saddlebrown 0x8b4513 salmon 0xfa8072 sandybrown 0xf4a460 seagreen 0x2e8b57 seashell 0xfff5ee sienna 0xa0522d silver 0xc0c0c0 skyblue 0x87ceeb slateblue 0x6a5acd slategray 0x708090 slategrey 0x708090 snow 0xfffafa springgreen 0x00ff7f steelblue 0x4682b4 tan 0xd2b48c teal 0x008080 thistle 0xd8bfd8 tomato 0xff6347 turquoise 0x40e0d0 violet 0xee82ee wheat 0xf5deb3 white 0xffffff whitesmoke 0xf5f5f5 yellow 0xffff00 yellowgreen 0x9acd32"
 mut parts := str.Fields(table)
 mut i := 0
@@ -671719,6 +672250,7 @@ end
 i += 2
 end
 parts.Free()
+g_web_colors_ready = true
 end
 func _w_named_color_ok(s: str): bool:
 if not _w_word(s):
@@ -672146,8 +672678,11 @@ end
 pub func PageEnd(b &: str.StringBuilder): str:
 mut out := str.BufStr(b)
 str.BufFree(b)
-if g_web_style_rules.Len() > 0:
-css := str.Join(g_web_style_rules, "")
+_w_lock()
+mut css := ""
+if g_web_style_rules.Len() > 0: css = str.Join(g_web_style_rules, "") end
+_w_unlock()
+if css.Len() > 0:
 out += "<style>" + str.Replace(css, "</", "<\\/") + "</style>"
 end
 ret out
@@ -672201,10 +672736,12 @@ end
 name := "s" + _w_style_hash(
 str.FromInt(prop as i64) + "/" + str.FromInt(state as i64) + "/" + css
 )
+_w_lock()
 if not g_web_style_seen.Has(name):
 g_web_style_seen.Put(name, true)
 g_web_style_rules.Push("." + name + _w_style_suffix(state) + "{" + css + "}")
 end
+_w_unlock()
 str.BufAppend(b, name)
 end
 @en "PageStyle"

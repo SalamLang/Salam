@@ -1,0 +1,123 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import compress
+import crypto
+import mbtiles
+import mem
+import net.http
+import net.router
+import os
+import str
+
+mut raster := mbtiles.Tiles {}
+mut vector := mbtiles.Tiles {}
+
+func hex(data: compress.ByteBuf): str:
+    digest := mem.MustAllocateZeroed(32 as u64)
+    crypto.Sha256Bytes(data.data, data.len, digest)
+    bytes := digest as u8*
+    digits := "0123456789abcdef"
+    mut out := ""
+    repeat 32 in i:
+        b := bytes[i] as int
+        out = out + digits.Substr(b / 16, 1) + digits.Substr(b % 16, 1)
+    end
+    mem.Free(digest)
+    ret out
+end
+
+func show(label: str, t: mbtiles.Tiles, z: int, x: int, y: int):
+    mut data := mbtiles.Tile(t, z, x, y)
+    println label, data.len, mbtiles.Has(t, z, x, y), hex(data)
+    compress.BufFree(data)
+end
+
+func serve_raster(h: i64):
+    mbtiles.Serve(raster, http.Ctx(h))
+end
+
+func serve_vector(h: i64):
+    mbtiles.Serve(vector, http.Ctx(h))
+end
+
+func fetch(base: str, path: str):
+    headers := HashMap {} as HashMap<str, str>
+    mut r := http.GetBytesWith(base + path, headers)
+    head := r.head.Split("\r\n").Get(0)
+    println path, r.status, r.body.len, head.Includes("200") or head.Includes("404")
+    println "  type", r.head.Lower().Includes("content-type: image/png"), r.head.Lower().Includes("content-encoding: gzip"), hex(r.body)
+    http.FreeResponseText(r)
+    compress.BufFree(r.body)
+end
+
+func main:
+    try:
+        _a := try mbtiles.Open("tests/fixtures/mbtiles/none.mbtiles")
+    catch e:
+        println e.message
+    end
+    try:
+        _b := try mbtiles.Open("tests/fixtures/mbtiles/make.py")
+    catch e:
+        println e.message
+    end
+    try:
+        raster = try mbtiles.Open("tests/fixtures/mbtiles/raster.mbtiles")
+        vector = try mbtiles.Open("tests/fixtures/mbtiles/vector.mbtiles")
+        println mbtiles.Name(raster), mbtiles.Attribution(raster), mbtiles.Format(raster), mbtiles.MinZoom(raster), mbtiles.MaxZoom(raster), mbtiles.TileCount(raster)
+        println mbtiles.Metadata(raster, "format"), mbtiles.Metadata(raster, "missing").Len(), mbtiles.Metadata(vector, "name")
+        b := mbtiles.GetBounds(raster)
+        c := mbtiles.GetCenter(raster)
+        println b.west, b.south, b.east, b.north, c.longitude, c.latitude, c.zoom
+        println mbtiles.Name(vector), mbtiles.Format(vector), mbtiles.MinZoom(vector), mbtiles.MaxZoom(vector), mbtiles.Attribution(vector).Len()
+        println mbtiles.URLTemplate(raster, "/tiles/"), mbtiles.URLTemplate(vector, "/v")
+        println mbtiles.ContentType("png"), mbtiles.ContentType("jpeg"), mbtiles.ContentType("pbf"), mbtiles.ContentType("x")
+        show("z0", raster, 0, 0, 0)
+        show("z1 north west", raster, 1, 0, 0)
+        show("z1 south east", raster, 1, 1, 1)
+        show("z1 north east", raster, 1, 1, 0)
+        show("z2", raster, 2, 3, 2)
+        show("out of range", raster, 1, 2, 0)
+        show("bad zoom", raster, 31, 0, 0)
+        show("negative", raster, 1, -1, 0)
+        show("vector", vector, 3, 2, 5)
+        println mbtiles.IsGzip(mbtiles.Tile(vector, 3, 2, 6)), mbtiles.IsGzip(mbtiles.Tile(raster, 0, 0, 0))
+
+        mut r := router.NewRouter()
+        router.Get(r, "/tiles/:z/:x/:y", serve_raster)
+        router.Get(r, "/v/:z/:x/:y", serve_vector)
+        mut s := http.NewServer(0)
+        http.Use(s, r)
+        port := http.RunBackgroundPort(s)
+        base := "http://127.0.0.1:" + str.FromInt(port)
+        fetch(base, "/tiles/1/0/0.png")
+        fetch(base, "/tiles/2/3/2.png")
+        fetch(base, "/tiles/1/1/1")
+        fetch(base, "/tiles/1/2/0.png")
+        fetch(base, "/tiles/x/0/0.png")
+        fetch(base, "/v/3/2/5.pbf")
+
+        dir := "/tmp/salam_mbtiles_export"
+        os.RemoveAll(dir)
+        println try mbtiles.Export(raster, dir)
+        println os.Exists(dir + "/0/0/0.png"), os.Exists(dir + "/1/0/0.png"), os.Exists(dir + "/1/1/1.png"), os.Exists(dir + "/2/3/2.png"), os.Exists(dir + "/1/0/1.png")
+        println try mbtiles.Export(vector, dir + "/v")
+        println os.Exists(dir + "/v/3/2/5.pbf"), os.Exists(dir + "/v/3/2/6.pbf")
+        os.RemoveAll(dir)
+        mbtiles.Close(raster)
+        mbtiles.Close(vector)
+    catch e:
+        println "error", e.message
+    end
+end

@@ -21,6 +21,7 @@ import str
 import encoding
 import crypto
 import tls
+import sync
 import time
 
 const _READ_SIZE := 16384
@@ -56,9 +57,13 @@ pub const PONG := 10
 @fa "مهلت"
 pub const TIMEOUT := 100
 
-mut _tls_slots := Vector {} as Vector<tls.Conn>
+mut _tls_slots := Vector {} as Vector<i64>
 
 mut _tls_free := Vector {} as Vector<int>
+
+mut _tls_writes := Vector {} as Vector<sync.Mutex>
+
+mut _tls_mu := sync.NewMutex()
 
 mut _wss_cfg := tls.ServerConfig {}
 
@@ -169,29 +174,42 @@ pub struct Hub:
 end
 
 func _tls_store(tc: tls.Conn): int:
+    sync.Lock(_tls_mu)
+    defer sync.Unlock(_tls_mu)
     if _tls_free.Len() > 0:
         idx := _tls_free.Get(_tls_free.Len() - 1)
         _tls_free.RemoveAt(_tls_free.Len() - 1)
-        _tls_slots.Set(idx, tc)
+        reused := _tls_slots.Get(idx) as tls.Conn*
+        reused[0] = tc
         ret idx
     end
-    _tls_slots.Push(tc)
+    box := mem.AllocateZeroed(size(tls.Conn)) as tls.Conn*
+    box[0] = tc
+    _tls_slots.Push(box as i64)
+    _tls_writes.Push(sync.NewMutex())
     ret _tls_slots.Len() - 1
 end
 
 func _tls_release(idx: int):
-    if idx < 0 or idx >= _tls_slots.Len():
-        ret
+    sync.Lock(_tls_mu)
+    if idx >= 0 and idx < _tls_slots.Len():
+        _tls_free.Push(idx)
     end
-    _tls_free.Push(idx)
+    sync.Unlock(_tls_mu)
 end
 
-func _tls_get(idx: int): tls.Conn:
-    ret _tls_slots.Get(idx)
+func _tls_at(idx: int): tls.Conn*:
+    sync.Lock(_tls_mu)
+    box := _tls_slots.Get(idx) as tls.Conn*
+    sync.Unlock(_tls_mu)
+    ret box
 end
 
-func _tls_put(idx: int, tc: tls.Conn):
-    _tls_slots.Set(idx, tc)
+func _tls_write_mu(idx: int): sync.Mutex:
+    sync.Lock(_tls_mu)
+    wmu := _tls_writes.Get(idx)
+    sync.Unlock(_tls_mu)
+    ret wmu
 end
 
 func _pow2(n: int): i64:
@@ -290,9 +308,8 @@ func _fill(c &: Conn): int:
     dst := ((c.buf as i64) + (c.blen as i64)) as void*
     mut n := 0
     if c.secure:
-        mut tc := _tls_get(c.tls_idx)
-        n = tls.ReadBytes(tc, dst, space)
-        _tls_put(c.tls_idx, tc)
+        box := _tls_at(c.tls_idx)
+        n = tls.ReadBytes(box[0], dst, space)
     else:
         n = rawsock.RecvBytes(rawsock.FromFd(c.fd), dst, space)
     end
@@ -304,11 +321,11 @@ end
 
 func _readable(c &: Conn, timeout_ms: int): bool:
     if c.secure:
-        tc := _tls_get(c.tls_idx)
-        if tls.Readable(tc):
+        box := _tls_at(c.tls_idx)
+        if tls.Readable(box[0]):
             ret true
         end
-        ret rawsock.WaitReadable(rawsock.FromFd(tls.Fd(tc)), timeout_ms)
+        ret rawsock.WaitReadable(rawsock.FromFd(tls.Fd(box[0])), timeout_ms)
     end
     if c.fd < 0:
         ret false
@@ -318,7 +335,7 @@ end
 
 func _socket(c &: Conn): rawsock.Socket:
     if c.secure:
-        ret rawsock.FromFd(c.tls_idx < 0 ? -1 as i64 : tls.Fd(_tls_get(c.tls_idx)))
+        ret rawsock.FromFd(c.tls_idx < 0 ? -1 as i64 : tls.Fd(_tls_at(c.tls_idx)[0]))
     end
     ret rawsock.FromFd(c.fd)
 end
@@ -385,21 +402,21 @@ func _dial_wss(
     mut cfg := tls.NewConfig(host)
     cfg.insecure_skip_verify = insecure
     cfg.handshake_timeout_ms = limit
-    mut tc := tls.WrapClient(rawsock.ConnectTimeout(host, port, limit).fd, cfg)
+    tc := tls.WrapClient(rawsock.ConnectTimeout(host, port, limit).fd, cfg)
     mut c := _new_conn(-1, true)
     c.secure = true
     c.tls_idx = _tls_store(tc)
-    if not tls.ConnOk(tc):
+    box := _tls_at(c.tls_idx)
+    if not tls.ConnOk(box[0]):
+        tls.FreeError(box[0])
         _shutdown(c)
-        tls.FreeError(tc)
         ret c
     end
     key := _new_key()
     defer mem.Free(key as void*)
     req := HandshakeRequestWith(host, path, key, extra)
-    n := tls.Write(tc, req)
+    n := tls.Write(box[0], req)
     mem.Free(req as void*)
-    _tls_put(c.tls_idx, tc)
     if n <= 0:
         _shutdown(c)
         ret c
@@ -461,11 +478,14 @@ end
 func _shutdown(c &: Conn):
     if c.secure and c.tls_idx >= 0:
         _unblock(c)
-        mut tc := _tls_get(c.tls_idx)
-        tls.Close(tc)
-        _tls_put(c.tls_idx, tc)
-        _tls_release(c.tls_idx)
+        idx := c.tls_idx
+        box := _tls_at(idx)
+        wmu := _tls_write_mu(idx)
+        sync.Lock(wmu)
+        tls.Close(box[0])
         c.tls_idx = -1
+        sync.Unlock(wmu)
+        _tls_release(idx)
     else c.secure:
         c.open = false
     else:
@@ -678,12 +698,17 @@ func _send_frame_raw(c &: Conn, opcode: int, payload: void*, plen: int): int:
         _copy_raw(buf, hlen, payload, plen)
     end
     mut sent := 0
-    if c.secure and c.tls_idx < 0:
+    idx := c.tls_idx
+    if c.secure and idx < 0:
         ret -1
     else c.secure:
-        mut tc := _tls_get(c.tls_idx)
-        sent = tls.WriteBytes(tc, buf, total)
-        _tls_put(c.tls_idx, tc)
+        box := _tls_at(idx)
+        wmu := _tls_write_mu(idx)
+        sync.Lock(wmu)
+        if c.tls_idx == idx and (c.open or opcode == 8):
+            sent = tls.WriteBytes(box[0], buf, total)
+        end
+        sync.Unlock(wmu)
     else:
         sent = rawsock.SendBytes(rawsock.FromFd(c.fd), buf, total)
     end
@@ -848,12 +873,13 @@ pub func AcceptWSS(srv: Server): Conn:
     limit := _handshake_ms(srv.handshake_timeout_ms)
     mut cfg := _wss_cfg
     cfg.handshake_timeout_ms = limit
-    mut tc := tls.WrapServer(t.fd, cfg)
+    tc := tls.WrapServer(t.fd, cfg)
     c.secure = true
     c.tls_idx = _tls_store(tc)
-    if not tls.ConnOk(tc):
+    box := _tls_at(c.tls_idx)
+    if not tls.ConnOk(box[0]):
+        tls.FreeError(box[0])
         _shutdown(c)
-        tls.FreeError(tc)
         ret c
     end
     hdr := _read_headers(c, limit)
@@ -863,10 +889,8 @@ pub func AcceptWSS(srv: Server): Conn:
         _shutdown(c)
         ret c
     end
-    mut tc2 := _tls_get(c.tls_idx)
-    n := tls.Write(tc2, resp)
+    n := tls.Write(box[0], resp)
     mem.Free(resp as void*)
-    _tls_put(c.tls_idx, tc2)
     if n <= 0:
         if hdr.Len() > 0: mem.Free(hdr as void*) end
         _shutdown(c)
@@ -1192,9 +1216,12 @@ pub func Stop(c &: Conn):
     end
     if c.secure and c.tls_idx >= 0:
         _unblock(c)
-        mut tc := _tls_get(c.tls_idx)
-        tls.Close(tc)
-        _tls_put(c.tls_idx, tc)
+        box := _tls_at(c.tls_idx)
+        wmu := _tls_write_mu(c.tls_idx)
+        sync.Lock(wmu)
+        tls.Close(box[0])
+        c.open = false
+        sync.Unlock(wmu)
     else c.secure:
         c.open = false
     else:

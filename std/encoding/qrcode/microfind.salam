@@ -1,0 +1,315 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+import math
+
+const _MQ_TRIES := 12
+
+struct _MqFit:
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub x2: f64 = 0.0
+    pub y2: f64 = 0.0
+    pub x3: f64 = 0.0
+    pub y3: f64 = 0.0
+    pub dim: int = 0
+    pub score: f64 = 9999.0
+end
+
+func _mq_angle(s &: _Scan, c: _Center): f64:
+    r := (c.size * 4.0) as int + 1
+    cx := c.x as int
+    cy := c.y as int
+    mut re := 0.0
+    mut im := 0.0
+    mut y := cy - r
+    until y <= cy + r:
+        mut x := cx - r
+        until x <= cx + r:
+            if x >= 1 and y >= 1 and x < s.w - 1 and y < s.h - 1:
+                row := y * s.stride
+                up := row - s.stride
+                dn := row + s.stride
+                gx := (s.gray[up + x + 1] as f64) + 2.0 * (s.gray[row + x + 1] as f64) +
+                    (s.gray[dn + x + 1] as f64) - (s.gray[up + x - 1] as f64) -
+                    2.0 * (s.gray[row + x - 1] as f64) - (s.gray[dn + x - 1] as f64)
+                gy := (s.gray[dn + x - 1] as f64) + 2.0 * (s.gray[dn + x] as f64) +
+                    (s.gray[dn + x + 1] as f64) - (s.gray[up + x - 1] as f64) -
+                    2.0 * (s.gray[up + x] as f64) - (s.gray[up + x + 1] as f64)
+                m2 := gx * gx + gy * gy
+                if m2 > 0.0:
+                    k := 1.0 / (m2 * math.Sqrt(m2))
+                    a := gx * gx - gy * gy
+                    b := 2.0 * gx * gy
+                    re += (a * a - b * b) * k
+                    im += 2.0 * a * b * k
+                end
+            end
+            x++
+        end
+        y++
+    end
+    ret math.Atan2(im, re) / 4.0
+end
+
+func _mq_size(s &: _Scan, c: _Center, a: f64): f64:
+    mut sum := 0.0
+    mut n := 0
+    reach := c.size * 6.0
+    repeat 4 in k:
+        b := a + (k as f64) * 1.5707963267948966
+        d := _walk(s, c.x, c.y, c.x + math.Cos(b) * reach, c.y + math.Sin(b) * reach)
+        if d > 0.0:
+            sum += d / 3.5
+            n++
+        end
+    end
+    if n == 0: ret c.size * math.Cos(a) end
+    ret sum / (n as f64)
+end
+
+func _mq_cells(dim: int, out &: Vector<int>):
+    mut g := _grid_new(dim)
+    _mq_function_patterns(g)
+    out.Clear()
+    repeat dim * dim in i:
+        x := i % dim
+        y := i / dim
+        info := (x == 8 and y >= 1 and y <= 8) or (y == 8 and x >= 1 and x <= 8)
+        if g.fn.Get(i) != (0 as u8) and not info:
+            out.Push(i * 4 + (g.mods.Get(i) as int))
+        else:
+            out.Push(i * 4 + 2)
+        end
+    end
+    g.mods.Free()
+    g.fn.Free()
+end
+
+func _mq_xf(f: _MqFit): _Xform:
+    ret _xform_square(f.x0, f.y0, f.x1, f.y1, f.x2, f.y2, f.x3, f.y3)
+end
+
+func _mq_score(s &: _Scan, f: _MqFit, cells &: Vector<int>): f64:
+    t := _mq_xf(f)
+    d := f.dim as f64
+    mut bad := 0
+    mut known := 0
+    mut sum := 0.0
+    n := cells.Len()
+    repeat n in i:
+        c := cells.Get(i)
+        kind := c & 3
+        idx := c >> 2
+        fx := (((idx % f.dim) as f64) + 0.5) / d
+        fy := (((idx / f.dim) as f64) + 0.5) / d
+        den := t.a13 * fx + t.a23 * fy + t.a33
+        px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+        py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+        m := _margin(s, px, py)
+        if kind == 2:
+            sum += _fabs(m) * s.norm
+        else:
+            known++
+            v := if kind == 1: m else: -m end
+            if v < 0.0: bad++ end
+            sum += v * s.norm
+        end
+    end
+    ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
+end
+
+func _mq_start(c: _Center, a: f64, dim: int): _MqFit:
+    ux := math.Cos(a) * c.size
+    uy := math.Sin(a) * c.size
+    vx := -uy
+    vy := ux
+    d := dim as f64
+    ret _MqFit {
+        x0 = c.x - 3.5 * ux - 3.5 * vx,
+        y0 = c.y - 3.5 * uy - 3.5 * vy,
+        x1 = c.x + (d - 3.5) * ux - 3.5 * vx,
+        y1 = c.y + (d - 3.5) * uy - 3.5 * vy,
+        x2 = c.x + (d - 3.5) * ux + (d - 3.5) * vx,
+        y2 = c.y + (d - 3.5) * uy + (d - 3.5) * vy,
+        x3 = c.x - 3.5 * ux + (d - 3.5) * vx,
+        y3 = c.y - 3.5 * uy + (d - 3.5) * vy,
+        dim = dim
+    }
+end
+
+func _mq_move(f &: _MqFit, k: int, dx: f64, dy: f64):
+    if k == 0:
+        f.x0 += dx
+        f.y0 += dy
+    else k == 1:
+        f.x1 += dx
+        f.y1 += dy
+    else k == 2:
+        f.x2 += dx
+        f.y2 += dy
+    else:
+        f.x3 += dx
+        f.y3 += dy
+    end
+end
+
+func _mq_descend(s &: _Scan, f &: _MqFit, cells &: Vector<int>, k: int, step: f64): bool:
+    mut best := f
+    mut dy := -1
+    until dy <= 1:
+        mut dx := -1
+        until dx <= 1:
+            if dx != 0 or dy != 0:
+                mut c := f
+                _mq_move(c, k, (dx as f64) * step, (dy as f64) * step)
+                c.score = _mq_score(s, c, cells)
+                if c.score < best.score - 0.001: best = c end
+            end
+            dx++
+        end
+        dy++
+    end
+    better := best.score < f.score
+    f = best
+    ret better
+end
+
+func _mq_refine(s &: _Scan, f &: _MqFit, cells &: Vector<int>, ms: f64):
+    mut step := ms * 1.0
+    until step >= ms * 0.1:
+        mut moved := false
+        repeat 4 in k:
+            if _mq_descend(s, f, cells, k, step): moved = true end
+        end
+        if not moved: step /= 2.0 end
+    end
+end
+
+func _mq_fixes(version: int): int:
+    if version == 1: ret 0 end
+    if version == 2: ret 1 end
+    if version == 3: ret 2 end
+    ret 3
+end
+
+func _mq_try(s &: _Scan, f: _MqFit, out &: Decoded): bool:
+    if f.score > 40.0: ret false end
+    t := _mq_xf(f)
+    d := f.dim as f64
+    mut g := _grid_new(f.dim)
+    repeat f.dim in y:
+        fy := (((y as f64) + 0.5)) / d
+        repeat f.dim in x:
+            fx := (((x as f64) + 0.5)) / d
+            den := t.a13 * fx + t.a23 * fy + t.a33
+            px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+            py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+            g.mods.Set(y * f.dim + x, if _margin(s, px, py) >= 0.0: 1 as u8 else: 0 as u8 end)
+        end
+    end
+    mut mirrored := false
+    mut ok := _mq_decode(g, out)
+    if not ok:
+        _transpose(g)
+        mirrored = true
+        ok = _mq_decode(g, out)
+    end
+    if ok and out.corrected > _mq_fixes(out.version):
+        out = Decoded {}
+        ok = false
+    end
+    if ok:
+        out.top_left = _map_point(t, 0.0, 0.0)
+        out.top_right = _map_point(t, 1.0, 0.0)
+        out.bottom_right = _map_point(t, 1.0, 1.0)
+        out.bottom_left = _map_point(t, 0.0, 1.0)
+        if mirrored:
+            keep := out.top_right
+            out.top_right = out.bottom_left
+            out.bottom_left = keep
+        end
+    end
+    g.mods.Free()
+    g.fn.Free()
+    ret ok
+end
+
+func _mq_direct(s &: _Scan, c: _Center, base: f64, out &: Decoded): bool:
+    mut fits := Vector {} as Vector<_MqFit>
+    mut cells := Vector {} as Vector<int>
+    mut done := false
+    repeat 4 in di:
+        dim := 11 + di * 2
+        _mq_cells(dim, cells)
+        repeat 4 in r:
+            if not done:
+                mut f := _mq_start(c, base + (r as f64) * 1.5707963267948966, dim)
+                f.score = _mq_score(s, f, cells)
+                done = _mq_try(s, f, out)
+                if not done: fits.Push(f) end
+            end
+        end
+    end
+    mut round := 0
+    until not done and round < 6:
+        mut bi := -1
+        repeat fits.Len() in i:
+            sc := fits.Get(i).score
+            if sc < 400.0 and (bi < 0 or sc < fits.Get(bi).score): bi = i end
+        end
+        if bi < 0: break end
+        mut f := fits.Get(bi)
+        mut used := f
+        used.score = 9999.0
+        fits.Set(bi, used)
+        _mq_cells(f.dim, cells)
+        _mq_refine(s, f, cells, c.size)
+        f.score = _mq_score(s, f, cells)
+        done = _mq_try(s, f, out)
+        round++
+    end
+    cells.Free()
+    fits.Free()
+    ret done
+end
+
+func _mq_center(s &: _Scan, c0: _Center, out &: Decoded): bool:
+    base := _mq_angle(s, c0)
+    mut c := c0
+    c.size = _mq_size(s, c0, base)
+    ret _mq_direct(s, c, base, out)
+end
+
+func _detect_micro(s &: _Scan, out &: Decoded): bool:
+    n := s.centers.Len()
+    mut found := false
+    repeat _MQ_TRIES:
+        mut bi := -1
+        repeat n in i:
+            c := s.centers.Get(i)
+            if c.count > 0 and (bi < 0 or c.count > s.centers.Get(bi).count): bi = i end
+        end
+        if bi < 0 or found: break end
+        c := s.centers.Get(bi)
+        found = _mq_center(s, c, out)
+        mut mark := c
+        mark.count = -1
+        s.centers.Set(bi, mark)
+    end
+    ret found
+end

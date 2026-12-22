@@ -42,6 +42,7 @@ struct _Scan:
     pub gray: u8* = null
     pub stride: int = 0
     pub inv: bool = false
+    pub norm: f64 = 1.0
     pub sw: int = 0
     pub cut: Vector<int> = Vector {}
     pub bits: u8* = null
@@ -159,6 +160,88 @@ func _thresholds(s &: _Scan):
         end
     end
     avg.Free()
+end
+
+func _contrast(s &: _Scan):
+    mut hist := Vector {} as Vector<int>
+    repeat 256:
+        hist.Push(0)
+    end
+    mut step := s.h / 400
+    if step < 1: step = 1 end
+    mut total := 0
+    mut y := 0
+    until y < s.h:
+        repeat s.w in x:
+            v := s.gray[y * s.stride + x] as int
+            hist.Set(v, hist.Get(v) + 1)
+            total++
+        end
+        y += step
+    end
+    mut lo := 0
+    mut hi := 255
+    mut acc := 0
+    until acc * 100 < total and lo < 255:
+        acc += hist.Get(lo)
+        lo++
+    end
+    acc = 0
+    until acc * 100 < total and hi > 0:
+        acc += hist.Get(hi)
+        hi--
+    end
+    hist.Free()
+    mut spread := (hi - lo) as f64
+    if spread < 40.0: spread = 40.0 end
+    s.norm = 255.0 / spread
+    if s.norm < 1.0: s.norm = 1.0 end
+end
+
+func _global_cut(s &: _Scan):
+    mut hist := Vector {} as Vector<int>
+    repeat 256:
+        hist.Push(0)
+    end
+    mut step := s.h / 400
+    if step < 1: step = 1 end
+    mut total := 0
+    mut y := 0
+    until y < s.h:
+        repeat s.w in x:
+            v := s.gray[y * s.stride + x] as int
+            hist.Set(v, hist.Get(v) + 1)
+            total++
+        end
+        y += step
+    end
+    mut sum := 0.0
+    repeat 256 in i:
+        sum += (i as f64) * (hist.Get(i) as f64)
+    end
+    mut below := 0
+    mut below_sum := 0.0
+    mut best := 0.0
+    mut cut := 128
+    repeat 256 in i:
+        below += hist.Get(i)
+        below_sum += (i as f64) * (hist.Get(i) as f64)
+        above := total - below
+        if below > 0 and above > 0:
+            m1 := below_sum / (below as f64)
+            m2 := (sum - below_sum) / (above as f64)
+            spread := (below as f64) * (above as f64) * (m1 - m2) * (m1 - m2)
+            if spread > best:
+                best = spread
+                cut = i
+            end
+        end
+    end
+    hist.Free()
+    s.cut.Clear()
+    repeat s.sw * ((s.h + 7) / 8):
+        s.cut.Push(cut)
+    end
 end
 
 func _binarize(s &: _Scan):
@@ -611,12 +694,12 @@ func _fit_score(s &: _Scan, f: _Fit, cells &: Vector<int>): f64:
         py := (t.a12 * fx + t.a22 * fy + t.a32) / den
         m := _margin(s, px, py)
         if kind == 2:
-            sum += _fabs(m)
+            sum += _fabs(m) * s.norm
         else:
             known++
             v := if kind == 1: m else: -m end
             if v < 0.0: bad++ end
-            sum += v
+            sum += v * s.norm
         end
     end
     ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
@@ -893,9 +976,11 @@ func _try_triple(s &: _Scan, a: _Center, b: _Center, c: _Center, out &: Decoded)
                     if h.score < f.score: f = h end
                 end
             end
+            f0 := f
             _refine(s, f, cells, ms)
             if f.score < 30.0 and not done:
                 done = _decode_fit(s, f, out)
+                if not done and f0.score < 30.0: done = _decode_fit(s, f0, out) end
             else:
                 fits.Push(f)
             end
@@ -999,7 +1084,7 @@ end
 func _detect(s &: _Scan, out &: Decoded): bool:
     _find_centers(s)
     n := s.centers.Len()
-    if n < 3: ret false end
+    if n < 3: ret _detect_micro(s, out) end
     mut strong := 0
     repeat n in i:
         if s.centers.Get(i).count >= 2: strong++ end
@@ -1023,6 +1108,7 @@ func _detect(s &: _Scan, out &: Decoded): bool:
         s.centers.Set(p.i, c)
     end
     ids.Free()
+    if not found: found = _detect_micro(s, out) end
     ret found
 end
 
@@ -1045,11 +1131,22 @@ func _decode_luma(gray: u8*, width: int, height: int, stride: int): Decoded:
     s.bits = mem.Allocate((width * height) as u64) as u8*
     if s.bits == null: ret out end
     _thresholds(s)
+    _contrast(s)
     _binarize(s)
     if not _detect(s, out):
         s.inv = true
         _binarize(s)
         _detect(s, out)
+    end
+    if not out.found:
+        _global_cut(s)
+        s.inv = false
+        _binarize(s)
+        if not _detect(s, out):
+            s.inv = true
+            _binarize(s)
+            _detect(s, out)
+        end
     end
     _scan_free(s)
     ret out

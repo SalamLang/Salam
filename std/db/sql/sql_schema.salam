@@ -101,6 +101,12 @@ pub struct Index:
     @en "expression"
     @fa "عبارتی"
     pub expression: bool = false
+    @en "constraint"
+    @fa "قید"
+    pub constraint: bool = false
+    @en "reads"
+    @fa "می‌خواند"
+    pub reads: Vector<str> = Vector {}
 end
 
 @en "ForeignKey"
@@ -272,6 +278,8 @@ end
 func free_index(x: Index):
     mut cols := x.columns
     free_texts(cols)
+    mut reads := x.reads
+    free_texts(reads)
     mem.Free(x.name as void*)
 end
 
@@ -282,6 +290,7 @@ func free_foreign(x: ForeignKey):
     free_texts(refs)
     mem.Free(x.name as void*)
     mem.Free(x.table as void*)
+    mem.Free(x.on_delete as void*)
 end
 
 func names_of(p: Parser, items: Vector<int>): Vector<str>:
@@ -353,16 +362,70 @@ func cat_add_index(c &: Catalog, tid: int, x: Index):
     t.indexes.Push(x)
 end
 
+func spare_name(c: Catalog, tid: int, base: str): str:
+    if (c.d.id != MYSQL and c.d.id != MARIADB) or str.IsEmpty(base) or not has_index_named(c, tid, base):
+        ret base
+    end
+    mut n := 2
+    mut label := base + "_" + str.FromInt(n as i64)
+    until has_index_named(c, tid, label):
+        mem.Free(label as void*)
+        n++
+        label = base + "_" + str.FromInt(n as i64)
+    end
+    mem.Free(base as void*)
+    ret label
+end
+
 func cat_add_unique(c &: Catalog, tid: int, name: str, cols: Vector<str>, prefixed: bool):
     mut label := name
     if str.IsEmpty(label):
         mem.Free(label as void*)
-        label = default_name(c, tid, cols, "key")
+        label = spare_name(c, tid, default_name(c, tid, cols, "key"))
     end
-    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true, expression = prefixed })
+    cat_add_index(
+        c,
+        tid,
+        Index {
+            name = label,
+            columns = cols,
+            unique = true,
+            expression = prefixed,
+            constraint = true
+        }
+    )
 end
 
-func cat_add_primary(c &: Catalog, tid: int, name: str, cols: Vector<str>):
+func has_primary(c: Catalog, tid: int): bool:
+    t := c.tables.Get(tid)
+    mut i := 0
+    until i < t.indexes.Len():
+        if t.indexes.Get(i).primary:
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func cat_add_primary(p &: Parser, at: int, c &: Catalog, tid: int, name: str, cols: Vector<str>):
+    if has_primary(c, tid):
+        table := c.tables.Get(tid).name
+        p_err_at(
+            p,
+            at,
+            "SQL305",
+            lmsg(
+                "table \"" + table + "\" already has a primary key",
+                "جدول \"" + table + "\" از پیش کلید اصلی دارد"
+            ),
+            ""
+        )
+        mut spare := cols
+        free_texts(spare)
+        mem.Free(name as void*)
+        ret
+    end
     mut label := name
     if str.IsEmpty(label):
         mem.Free(label as void*)
@@ -373,7 +436,17 @@ func cat_add_primary(c &: Catalog, tid: int, name: str, cols: Vector<str>):
         cat_mark_primary(c, tid, cols.Get(i))
         i++
     end
-    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true, primary = true })
+    cat_add_index(
+        c,
+        tid,
+        Index {
+            name = label,
+            columns = cols,
+            unique = true,
+            primary = true,
+            constraint = true
+        }
+    )
 end
 
 func cat_mark_primary(c &: Catalog, tid: int, name: str):
@@ -426,20 +499,24 @@ func cat_add_foreign(p: Parser, c &: Catalog, tid: int, name: str, cols: Vector<
     t.foreign_keys.Push(fk)
 end
 
-func column_keys(p: Parser, c &: Catalog, tid: int, id: int, name: str):
+func column_keys(p &: Parser, c &: Catalog, tid: int, id: int, name: str):
     cd := p.ast.nodes.Get(id)
+    primary_named := (cd.flags & F_PRIMARY_NAMED) != 0
     if (cd.flags & F_PRIMARY) != 0:
-        cat_add_primary(c, tid, str.Clone(""), one_name(name))
+        label := given_name(p, primary_named ? cd.op : -1)
+        cat_add_primary(p, cd.tok, c, tid, label, one_name(name))
     end
     if (cd.flags & F_UNIQUE) != 0:
-        cat_add_unique(c, tid, str.Clone(""), one_name(name), false)
+        label := given_name(p, not primary_named and cd.op > 0 ? cd.op : -1)
+        cat_add_unique(c, tid, label, one_name(name), false)
     end
     if cd.c >= 0:
-        cat_add_foreign(p, c, tid, str.Clone(""), one_name(name), cd.c)
+        label := given_name(p, p.ast.nodes.Get(cd.c).t2)
+        cat_add_foreign(p, c, tid, label, one_name(name), cd.c)
     end
 end
 
-func apply_constraint(p: Parser, c &: Catalog, tid: int, id: int):
+func apply_constraint(p &: Parser, c &: Catalog, tid: int, id: int):
     cn := p.ast.nodes.Get(id)
     if cn.op == CON_CHECK:
         ret
@@ -447,7 +524,7 @@ func apply_constraint(p: Parser, c &: Catalog, tid: int, id: int):
     cols := names_of(p, cn.list)
     name := given_name(p, cn.t1)
     if cn.op == CON_PRIMARY:
-        cat_add_primary(c, tid, name, cols)
+        cat_add_primary(p, cn.tok, c, tid, name, cols)
         ret
     end
     if cn.op == CON_UNIQUE:
@@ -508,14 +585,49 @@ func cat_drop_index_named(c &: Catalog, tid: int, name: str): bool:
     ret false
 end
 
-func cat_drop_foreign_named(c &: Catalog, tid: int, name: str):
+func cat_drop_foreign_named(c &: Catalog, tid: int, name: str): bool:
     mut i := 0
     until i < c.tables.Get(tid).foreign_keys.Len():
         if str.EqualFold(c.tables.Get(tid).foreign_keys.Get(i).name, name):
             cat_drop_foreign_at(c, tid, i)
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func cat_drop_constraint_named(c &: Catalog, tid: int, name: str):
+    if cat_drop_foreign_named(c, tid, name):
+        ret
+    end
+    mut i := 0
+    until i < c.tables.Get(tid).indexes.Len():
+        x := c.tables.Get(tid).indexes.Get(i)
+        if x.constraint and str.EqualFold(x.name, name):
+            cat_drop_index_at(c, tid, i)
             ret
         end
         i++
+    end
+end
+
+func cat_drop_incoming(c &: Catalog, tid: int, column: str):
+    table := c.tables.Get(tid).name
+    at := tab_find(c.tables.Get(tid), column)
+    primary := at >= 0 and c.tables.Get(tid).columns.Get(at).primary
+    mut j := 0
+    until j < c.tables.Len():
+        mut i := c.tables.Get(j).foreign_keys.Len() - 1
+        until i >= 0:
+            f := c.tables.Get(j).foreign_keys.Get(i)
+            if str.EqualFold(f.table, table) and (str.IsEmpty(column) or lists_name(f.ref_columns, column) or
+                    (primary and f.ref_columns.Len() == 0)):
+                cat_drop_foreign_at(c, j, i)
+            end
+            i--
+        end
+        j++
     end
 end
 
@@ -534,7 +646,9 @@ func cat_forget_column(c &: Catalog, tid: int, name: str):
     mut i := c.tables.Get(tid).indexes.Len() - 1
     keeps := c.d.id == MYSQL or c.d.id == MARIADB
     until i >= 0:
-        if lists_name(c.tables.Get(tid).indexes.Get(i).columns, name):
+        if lists_name(c.tables.Get(tid).indexes.Get(i).reads, name):
+            cat_drop_index_at(c, tid, i)
+        else lists_name(c.tables.Get(tid).indexes.Get(i).columns, name):
             if keeps and c.tables.Get(tid).indexes.Get(i).columns.Len() > 1:
                 mut t := c.tables.Ref(tid)
                 mut x := t.indexes.Ref(i)
@@ -582,6 +696,7 @@ func cat_rename_column(c &: Catalog, tid: int, old: str, fresh: str):
     until i < t.indexes.Len():
         mut x := t.indexes.Ref(i)
         rename_in(x.columns, old, fresh)
+        rename_in(x.reads, old, fresh)
         i++
     end
     mut k := 0
@@ -933,6 +1048,9 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
                 )
             end
         else:
+            if (node.flags & F_CASCADE) != 0:
+                cat_drop_incoming(c, tid, old)
+            end
             cat_forget_column(c, tid, old)
             free_column(c.tables.Get(tid).columns.Get(oid))
             mut t := c.tables.Ref(tid)
@@ -988,11 +1106,11 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
         end
         name := tok_name(p.src, p.toks.Get(node.t1))
         if node.b == DROP_FOREIGN:
-            cat_drop_foreign_named(c, tid, name)
+            _key := cat_drop_foreign_named(c, tid, name)
         else node.b == DROP_INDEX:
-            _gone := cat_drop_index_named(c, tid, name)
-        else not cat_drop_index_named(c, tid, name):
-            cat_drop_foreign_named(c, tid, name)
+            _index := cat_drop_index_named(c, tid, name)
+        else:
+            cat_drop_constraint_named(c, tid, name)
         end
         mem.Free(name as void*)
         ret
@@ -1075,17 +1193,25 @@ func apply_alter(p &: Parser, c &: Catalog, id: int):
     end
 end
 
-func apply_create_index(p: Parser, c &: Catalog, id: int):
+func apply_create_index(p &: Parser, c &: Catalog, id: int):
     node := p.ast.nodes.Get(id)
     if node.t1 < 0 or node.tok < 0:
         ret
     end
     table := tok_name(p.src, p.toks.Get(node.t1))
     tid := cat_find(c, table)
-    mem.Free(table as void*)
     if tid < 0:
+        p_err_at(
+            p,
+            node.t1,
+            "SQL303",
+            lmsg("no table named \"" + table + "\"", "جدولی به نام \"" + table + "\" نیست"),
+            lmsg("the schema has no such table", "طرح چنین جدولی ندارد")
+        )
+        mem.Free(table as void*)
         ret
     end
+    mem.Free(table as void*)
     mut cols := Vector {} as Vector<str>
     mut expression := (node.flags & F_PREFIX) != 0
     mut i := 0
@@ -1104,6 +1230,11 @@ func apply_create_index(p: Parser, c &: Catalog, id: int):
         free_texts(cols)
         ret
     end
+    mut reads := Vector {} as Vector<str>
+    if expression or node.b >= 0:
+        reads_of(p, c, tid, node.t1 + 1, cols, reads)
+    end
+    mysql := c.d.id == MYSQL or c.d.id == MARIADB
     cat_add_index(
         c,
         tid,
@@ -1112,9 +1243,30 @@ func apply_create_index(p: Parser, c &: Catalog, id: int):
             columns = cols,
             unique = (node.flags & F_UNIQUE) != 0,
             partial = node.b >= 0,
-            expression = expression
+            expression = expression,
+            constraint = mysql and (node.flags & F_UNIQUE) != 0,
+            reads = reads
         }
     )
+end
+
+func reads_of(p: Parser, c: Catalog, tid: int, first: int, cols: Vector<str>, out &: Vector<str>):
+    mut i := first
+    until i < p.toks.Len():
+        t := p.toks.Get(i)
+        if t.kind == TK_EOF or tok_is_sym(p.src, t, ";"):
+            break
+        end
+        if t.kind == TK_IDENT or (t.kind == TK_KEYWORD and not tok_is_hard_kw(p.src, t)):
+            name := tok_name(p.src, t)
+            if tab_find(c.tables.Get(tid), name) >= 0 and not lists_name(cols, name) and not lists_name(out, name):
+                out.Push(name)
+            else:
+                mem.Free(name as void*)
+            end
+        end
+        i++
+    end
 end
 
 func has_index_named(c: Catalog, tid: int, name: str): bool:
@@ -1129,7 +1281,7 @@ func has_index_named(c: Catalog, tid: int, name: str): bool:
     ret false
 end
 
-func apply_drop_index(p: Parser, c &: Catalog, id: int):
+func apply_drop_index(p &: Parser, c &: Catalog, id: int):
     node := p.ast.nodes.Get(id)
     if node.tok < 0:
         ret
@@ -1139,6 +1291,15 @@ func apply_drop_index(p: Parser, c &: Catalog, id: int):
     if node.t1 >= 0:
         table := tok_name(p.src, p.toks.Get(node.t1))
         only = cat_find(c, table)
+        if only < 0 and (node.flags & F_IF_EXISTS) == 0:
+            p_err_at(
+                p,
+                node.t1,
+                "SQL303",
+                lmsg("no table named \"" + table + "\"", "جدولی به نام \"" + table + "\" نیست"),
+                lmsg("the schema has no such table", "طرح چنین جدولی ندارد")
+            )
+        end
         mem.Free(table as void*)
         if only < 0:
             mem.Free(name as void*)
@@ -1206,6 +1367,9 @@ func apply_stmt(p &: Parser, c &: Catalog, id: int):
                 )
             end
         else:
+            if (node.flags & F_CASCADE) != 0:
+                cat_drop_incoming(c, tid, "")
+            end
             cat_drop(c, tid)
         end
         mem.Free(name as void*)

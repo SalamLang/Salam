@@ -61,7 +61,7 @@ Because `page` names the window, it cannot be a variable, parameter or loop name
 
 ## Other CSS at-rules {#at-rules}
 
-Some at-rules have a typed form in the page language: `@media` is the `if page...` conditions above, `@keyframes` is `animation`, `@font-face` is `font`, and `@import` is a `head link` with `rel = "stylesheet"`. The others, `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope`, `@container` and `@font-palette-values`, have no typed form yet. Write them in a `style` element: the compiler adds its text to the page style sheet as it is, and the release build minifies it with the rest.
+Some at-rules have a typed form in the page language: `@media` is the `if page...` conditions above, `@keyframes` is `animation`, `@font-face` is `font`, `@font-palette-values` is `font palette`, `@counter-style` is `counter style`, `@namespace` is `namespace`, and `@import` is a `head link` with `rel = "stylesheet"`. The others, `@supports`, `@layer`, `@property`, `@page`, `@scope` and `@container`, have no typed form yet. Write them in a `style` element: the compiler adds its text to the page style sheet as it is, and the release build minifies it with the rest.
 
 ```salam
 page:

@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Page styles have `clip path` (Persian `مسیر برش`), `font palette` (`پالت قلم`) and `list style` (`سبک فهرست`). `clip path` takes a shape in quotes (`"circle(40%)"`, `inset`, `polygon`, `ellipse`, `rect`, `xywh`, `path`, `url(#id)`, with an optional box) and checks it at compile time, also with Persian shape names. The native window ignores all three. Part of #690.
+- New page elements `font palette` (`پالت قلم`), `counter style` (`سبک شمارنده`) and `namespace` (`فضای نام`) write `@font-palette-values`, `@counter-style` and `@namespace` rules from typed attributes, checked at compile time; `@namespace` is placed before every other rule. Part of #728, #708 and #817.
 - A new package `webhook` (Persian `وب‌هوک`) checks the signature of webhooks from payment providers: `VerifyHex` (GitHub style), `VerifyBase64` (Shopify style), `CheckStripe` and `CheckSlack` with a time limit against replays. Signatures are compared in constant time. Part of #5877.
 - A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
 - `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.

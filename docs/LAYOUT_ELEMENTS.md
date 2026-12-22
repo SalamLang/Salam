@@ -89,6 +89,7 @@ Every element works on the web. For the native target (`salam check --ui=native`
 | `context menu`             | `context menu`                        | منوی راست کلیک         | `<div>`        | normal  |                                                       |               |
 | `context menu content`     | `context menu content`                | محتوای منوی راست کلیک  | `<div>`        | normal  |                                                       |               |
 | `context menu trigger`     | `context menu trigger`                | ناحیه راست کلیک        | `<div>`        | normal  |                                                       |               |
+| `counter style`            | `counter style`                       | سبک شمارنده            | `@counter-style`| void    | `page`                                                | `name`        |
 | `data`                     | `data`                                | داده                   | `<data>`       | normal  |                                                       | `value`       |
 | `data list`                | `data list`, `datalist`               | فهرست پیشنهاد          | `<datalist>`   | normal  |                                                       |               |
 | `date picker`              | `date picker`                         | انتخابگر تاریخ         | `<div>`        | normal  |                                                       |               |
@@ -142,6 +143,7 @@ Every element works on the web. For the native target (`salam check --ui=native`
 | `figure`                   | `figure`                              | شکل                    | `<figure>`     | normal  |                                                       |               |
 | `figure caption`           | `figure caption`, `figcaption`        | زیرنویس شکل            | `<figcaption>` | normal  | `figure`                                              |               |
 | `font`                     | `font`                                | قلم                    | `@font-face`   | void    | `page`                                                | `name`, `url` |
+| `font palette`             | `font palette`                        | پالت قلم               | `@font-palette-values`| void    | `page`                                                | `name`, `family`|
 | `footer`                   | `footer`                              | پاورقی                 | `<footer>`     | normal  |                                                       |               |
 | `form`                     | `form`                                | فرم                    | `<form>`       | normal  |                                                       |               |
 | `global`                   | `global`, `global style`              | سراسری                 | (none)         | virtual |                                                       |               |
@@ -154,6 +156,7 @@ Every element works on the web. For the native target (`salam check --ui=native`
 | `hover card`               | `hover card`                          | کارت شناور             | `<div>`        | normal  |                                                       |               |
 | `hover card content`       | `hover card content`                  | محتوای کارت شناور      | `<div>`        | normal  |                                                       |               |
 | `hover card trigger`       | `hover card trigger`                  | دکمه کارت شناور        | `<div>`        | normal  |                                                       |               |
+| `namespace`                | `namespace`                           | فضای نام               | `@namespace`   | void    | `page`                                                | `uri`         |
 | `web view`                 | `iframe`                              | نمایش وب               | `<iframe>`     | normal  |                                                       |               |
 | `image`                    | `image`, `img`                        | تصویر                  | `<img>`        | void    |                                                       | `url`         |
 | `image map`                | `image map`, `map`                    | نقشه تصویر             | `<map>`        | normal  |                                                       | `name`        |

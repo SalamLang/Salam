@@ -1,0 +1,570 @@
+package semantic
+
+import str
+import gui.color
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+const AT_FONT_PALETTE := "font_palette"
+const AT_COUNTER_STYLE := "counter_style"
+const AT_NAMESPACE := "css_namespace"
+
+func lay_at_get(keys: Vector<str>, vals: Vector<str>, key: str): str:
+    repeat keys.Len() in i:
+        if str.Equals(keys.Get(i), key):
+            ret vals.Get(i)
+        end
+    end
+    ret ""
+end
+
+func lay_at_has(keys: Vector<str>, key: str): bool:
+    repeat keys.Len() in i:
+        if str.Equals(keys.Get(i), key):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lay_at_quote(s: str): str:
+    mut out := `"`
+    repeat str.Len(s) in i:
+        b := byte_at(s, i)
+        if b == 34 or b == 92:
+            out += "\\" + str.Substr(s, i, 1)
+        else b == 10 or b == 13 or b == 12:
+            out += "\\a "
+        else b == 60:
+            out += "\\3c "
+        else b == 62:
+            out += "\\3e "
+        else:
+            out += str.Substr(s, i, 1)
+        end
+    end
+    ret out + `"`
+end
+
+func lay_at_ident_ok(v: str): bool:
+    n := str.Len(v)
+    if n == 0:
+        ret false
+    end
+    repeat n in i:
+        b := byte_at(v, i)
+        letter := (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b >= 128 or b == 95
+        digit := b >= 48 and b <= 57
+        if not (letter or digit or b == 45):
+            ret false
+        end
+        if i == 0 and digit:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lay_at_reserved(v: str): bool:
+    w := str.Lower(v)
+    ret str.Equals(w, "none") or str.Equals(w, "inherit") or str.Equals(w, "initial") or
+        str.Equals(w, "unset") or str.Equals(w, "revert") or str.Equals(w, "revert-layer") or
+        str.Equals(w, "default")
+end
+
+func lay_at_int_ok(v: str): bool:
+    n := str.Len(v)
+    if n == 0 or n > 9:
+        ret false
+    end
+    repeat n in i:
+        b := byte_at(v, i)
+        if b < 48 or b > 57:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lay_at_signed_ok(v: str): bool:
+    if str.StartsWith(v, "-"):
+        ret lay_at_int_ok(str.Substr(v, 1, str.Len(v) - 1))
+    end
+    ret lay_at_int_ok(v)
+end
+
+func lay_at_norm(v: str): str:
+    fa := ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"]
+    ar := ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"]
+    mut t := str.Replace(v, "،", ",")
+    repeat 10 in d:
+        t = str.Replace(t, fa[d], str.FromInt(d as i64))
+        t = str.Replace(t, ar[d], str.FromInt(d as i64))
+    end
+    ret t
+end
+
+func lay_at_split(text: str, sep: int): Vector<str>:
+    v := str.Replace(text, "،", ",")
+    mut out := Vector {} as Vector<str>
+    mut depth := 0
+    mut quote := 0
+    mut start := 0
+    n := str.Len(v)
+    repeat n in i:
+        b := byte_at(v, i)
+        if quote != 0:
+            if b == quote:
+                quote = 0
+            end
+        else b == 34 or b == 39:
+            quote = b
+        else b == 40:
+            depth++
+        else b == 41 and depth > 0:
+            depth--
+        else b == sep and depth == 0:
+            out.Push(str.Trim(str.Substr(v, start, i - start)))
+            start = i + 1
+        end
+    end
+    out.Push(str.Trim(str.Substr(v, start, n - start)))
+    ret out
+end
+
+func lay_at_dyn(group: str, v: str): str:
+    mut m := lay_dyn_value(group, v)
+    if str.Len(m) == 0:
+        m = lay_dyn_value(group, i18.LayoutValue(v))
+    end
+    ret str.Len(m) > 0 ? m : v
+end
+
+func lay_at_pair(decls &: Vector<str>, prop: str, val: str):
+    decls.Push(str.Clone(prop))
+    decls.Push(str.Clone(val))
+end
+
+func lay_at_name(v: str, dashes: bool): str:
+    mut t := str.Trim(v)
+    if dashes and str.StartsWith(t, "--"):
+        t = str.Substr(t, 2, str.Len(t) - 2)
+    end
+    if not lay_at_ident_ok(t) or lay_at_reserved(t):
+        ret ""
+    end
+    ret t
+end
+
+func lay_at_override(ov: str, out &: str): bool:
+    mut parts := lay_at_split(ov, 44)
+    defer parts.Free()
+    mut list := ""
+    repeat parts.Len() in i:
+        p := parts.Get(i)
+        sp := str.IndexOf(p, " ")
+        mut c := color.Color {}
+        if sp <= 0:
+            ret false
+        end
+        head := lay_at_norm(str.Substr(p, 0, sp))
+        tail := str.Trim(str.Substr(p, sp, str.Len(p) - sp))
+        if not lay_at_int_ok(head) or not color.Parse(tail, c):
+            ret false
+        end
+        if i > 0:
+            list += ","
+        end
+        list += head + " " + color.Css(c)
+    end
+    out = list
+    ret true
+end
+
+func lay_at_range_part(p: str): str:
+    mut ends := str.Fields(p)
+    defer ends.Free()
+    if ends.Len() != 2:
+        ret ""
+    end
+    lo := ends.Get(0)
+    hi := ends.Get(1)
+    lo_inf := str.Equals(lo, "infinite")
+    hi_inf := str.Equals(hi, "infinite")
+    if not (lo_inf or lay_at_signed_ok(lo)) or not (hi_inf or lay_at_signed_ok(hi)):
+        ret ""
+    end
+    if not lo_inf and not hi_inf and str.ToInt(lo) > str.ToInt(hi):
+        ret ""
+    end
+    ret lo + " " + hi
+end
+
+func lay_at_range(rng: str, out &: str): bool:
+    mut parts := lay_at_split(rng, 44)
+    defer parts.Free()
+    mut list := ""
+    repeat parts.Len() in i:
+        one := lay_at_range_part(parts.Get(i))
+        if str.Len(one) == 0:
+            ret false
+        end
+        list += (i > 0 ? "," : "") + one
+    end
+    out = list
+    ret true
+end
+
+func lay_at_additive(add: str, out &: str): bool:
+    mut parts := lay_at_split(add, 44)
+    defer parts.Free()
+    mut list := ""
+    mut last := 1000000000
+    repeat parts.Len() in i:
+        p := parts.Get(i)
+        sp := str.IndexOf(p, " ")
+        if sp <= 0:
+            ret false
+        end
+        head := lay_at_norm(str.Substr(p, 0, sp))
+        tail := str.Trim(str.Substr(p, sp, str.Len(p) - sp))
+        if not lay_at_int_ok(head) or str.Len(tail) == 0:
+            ret false
+        end
+        w := str.ToInt(head)
+        if w >= last:
+            ret false
+        end
+        last = w
+        list += (i > 0 ? "," : "") + head + " " + lay_at_quote(tail)
+    end
+    out = list
+    ret true
+end
+
+func lay_at_symbols(v: str, least: int, most: int, out &: str): bool:
+    mut list := str.Fields(v)
+    defer list.Free()
+    if list.Len() < least or list.Len() > most:
+        ret false
+    end
+    mut text := ""
+    repeat list.Len() in i:
+        text += (i > 0 ? " " : "") + lay_at_quote(list.Get(i))
+    end
+    out = text
+    ret true
+end
+
+func lay_at_palette(
+    keys: Vector<str>, vals: Vector<str>, sel &: str, decls &: Vector<str>, err &: str, ekey &: str
+): bool:
+    nm := lay_at_name(lay_at_get(keys, vals, "name"), true)
+    if str.Len(nm) == 0:
+        ekey = "name"
+        err = i18.Tr("a name made of letters, digits, '-' and '_', not starting with a digit")
+        ret false
+    end
+    fam := str.Trim(lay_at_get(keys, vals, "family"))
+    if not lay_font_name_ok(fam):
+        ekey = "family"
+        err = i18.Tr("a font name (no quotes, backslashes, ';', '<', '>' or braces)")
+        ret false
+    end
+    sel = "@font-palette-values --" + nm
+    lay_at_pair(decls, "font-family", lay_at_quote(fam))
+    base := lay_at_norm(str.Trim(lay_at_get(keys, vals, "base palette")))
+    if str.Len(base) > 0:
+        w := lay_at_dyn("palette_base", base)
+        if not (str.Equals(w, "light") or str.Equals(w, "dark") or lay_at_int_ok(w)):
+            ekey = "base palette"
+            err = i18.Tr("light, dark or a palette number")
+            ret false
+        end
+        lay_at_pair(decls, "base-palette", w)
+    end
+    ov := str.Trim(lay_at_get(keys, vals, "override colors"))
+    if str.Len(ov) > 0:
+        mut list := ""
+        if not lay_at_override(ov, list):
+            ekey = "override colors"
+            err = i18.Tr("colour overrides like '0 red, 1 #0000ff'")
+            ret false
+        end
+        lay_at_pair(decls, "override-colors", list)
+    end
+    ret true
+end
+
+func lay_at_counter_extra(
+    keys: Vector<str>, vals: Vector<str>, decls &: Vector<str>, err &: str, ekey &: str
+): bool:
+    neg := lay_at_get(keys, vals, "negative")
+    if str.Len(neg) > 0:
+        mut list := ""
+        if not lay_at_symbols(neg, 1, 2, list):
+            ekey = "negative"
+            err = i18.Tr("one or two symbols")
+            ret false
+        end
+        lay_at_pair(decls, "negative", list)
+    end
+    pre := lay_at_get(keys, vals, "prefix")
+    if lay_at_has(keys, "prefix"):
+        lay_at_pair(decls, "prefix", lay_at_quote(pre))
+    end
+    suf := lay_at_get(keys, vals, "suffix")
+    if lay_at_has(keys, "suffix"):
+        lay_at_pair(decls, "suffix", lay_at_quote(suf))
+    end
+    rng := lay_at_norm(str.Trim(lay_at_get(keys, vals, "range")))
+    if str.Len(rng) > 0:
+        mut list := "auto"
+        if not str.Equals(rng, "auto") and not lay_at_range(rng, list):
+            ekey = "range"
+            err = i18.Tr("a range like '1 9' or '1 infinite', separated by commas, or auto")
+            ret false
+        end
+        lay_at_pair(decls, "range", list)
+    end
+    pad := str.Trim(lay_at_get(keys, vals, "pad"))
+    if str.Len(pad) > 0:
+        sp := str.IndexOf(pad, " ")
+        if sp <= 0:
+            ekey = "pad"
+            err = i18.Tr("a length and a symbol, like '3 0'")
+            ret false
+        end
+        head := lay_at_norm(str.Substr(pad, 0, sp))
+        tail := str.Trim(str.Substr(pad, sp, str.Len(pad) - sp))
+        if not lay_at_int_ok(head) or str.Len(tail) == 0:
+            ekey = "pad"
+            err = i18.Tr("a length and a symbol, like '3 0'")
+            ret false
+        end
+        lay_at_pair(decls, "pad", head + " " + lay_at_quote(tail))
+    end
+    fb := str.Trim(lay_at_get(keys, vals, "fallback"))
+    if str.Len(fb) > 0:
+        if str.Len(lay_at_name(fb, false)) == 0:
+            ekey = "fallback"
+            err = i18.Tr("a name made of letters, digits, '-' and '_', not starting with a digit")
+            ret false
+        end
+        lay_at_pair(decls, "fallback", fb)
+    end
+    ret true
+end
+
+func lay_at_counter_symbols(
+    keys: Vector<str>, vals: Vector<str>, sys: str, decls &: Vector<str>, err &: str, ekey &: str
+): bool:
+    sym := str.Trim(lay_at_get(keys, vals, "symbols"))
+    add := str.Trim(lay_at_get(keys, vals, "additive symbols"))
+    ext := str.Trim(lay_at_get(keys, vals, "extends"))
+    if str.Len(ext) > 0 and (str.Len(sym) > 0 or str.Len(add) > 0 or lay_at_has(keys, "system")):
+        ekey = "extends"
+        err = i18.Tr("a counter style that extends another one, without system or symbols")
+        ret false
+    end
+    if str.Len(ext) == 0 and str.Len(sym) == 0 and str.Len(add) == 0:
+        ekey = "symbols"
+        err = i18.Tr("a counter style with symbols, additive symbols or extends")
+        ret false
+    end
+    if str.Equals(sys, "additive") != (str.Len(add) > 0):
+        ekey = str.Len(add) > 0 ? "additive symbols" : "system"
+        err = i18.Tr("additive symbols together with the additive system, and not otherwise")
+        ret false
+    end
+    if str.Len(sym) > 0:
+        need := (str.Equals(sys, "numeric") or str.Equals(sys, "alphabetic")) ? 2 : 1
+        mut out := ""
+        if not lay_at_symbols(sym, need, 100000, out):
+            ekey = "symbols"
+            err = i18.Tr("enough symbols for the counter system (two for numeric and alphabetic)")
+            ret false
+        end
+        lay_at_pair(decls, "symbols", out)
+    end
+    if str.Len(add) > 0:
+        mut out := ""
+        if not lay_at_additive(add, out):
+            ekey = "additive symbols"
+            err = i18.Tr("additive symbols like '10 X, 5 V, 1 I' with falling weights")
+            ret false
+        end
+        lay_at_pair(decls, "additive-symbols", out)
+    end
+    ret true
+end
+
+func lay_at_counter(
+    keys: Vector<str>, vals: Vector<str>, sel &: str, decls &: Vector<str>, err &: str, ekey &: str
+): bool:
+    nm := lay_at_name(lay_at_get(keys, vals, "name"), false)
+    if str.Len(nm) == 0:
+        ekey = "name"
+        err = i18.Tr("a name made of letters, digits, '-' and '_', not starting with a digit")
+        ret false
+    end
+    sel = "@counter-style " + nm
+    mut sys := ""
+    if lay_at_has(keys, "system"):
+        sys = lay_at_dyn("counter_system", str.Trim(lay_at_get(keys, vals, "system")))
+    end
+    ext := str.Trim(lay_at_get(keys, vals, "extends"))
+    st := lay_at_norm(str.Trim(lay_at_get(keys, vals, "first")))
+    if str.Len(st) > 0 and (not str.Equals(sys, "fixed") or not lay_at_signed_ok(st)):
+        ekey = "first"
+        err = i18.Tr("a whole number, only with the fixed system")
+        ret false
+    end
+    if str.Len(ext) > 0 and str.Len(lay_at_name(ext, false)) == 0:
+        ekey = "extends"
+        err = i18.Tr("a name made of letters, digits, '-' and '_', not starting with a digit")
+        ret false
+    end
+    if str.Len(ext) > 0:
+        lay_at_pair(decls, "system", "extends " + ext)
+    else str.Equals(sys, "fixed") and str.Len(st) > 0:
+        lay_at_pair(decls, "system", "fixed " + st)
+    else str.Len(sys) > 0:
+        lay_at_pair(decls, "system", sys)
+    end
+    if not lay_at_counter_extra(keys, vals, decls, err, ekey):
+        ret false
+    end
+    if not lay_at_counter_symbols(keys, vals, sys, decls, err, ekey):
+        ret false
+    end
+    sp := str.Trim(lay_at_get(keys, vals, "speak as"))
+    if str.Len(sp) > 0:
+        w := lay_at_dyn("speak_as", sp)
+        if str.Len(lay_at_name(w, false)) == 0:
+            ekey = "speak as"
+            err = i18.Tr("auto, bullets, numbers, words, spell-out or a counter style name")
+            ret false
+        end
+        lay_at_pair(decls, "speak-as", w)
+    end
+    ret true
+end
+
+func lay_at_namespace(
+    keys: Vector<str>, vals: Vector<str>, sel &: str, err &: str, ekey &: str
+): bool:
+    pre := str.Trim(lay_at_get(keys, vals, "prefix"))
+    if str.Len(pre) > 0 and str.Len(lay_at_name(pre, false)) == 0:
+        ekey = "prefix"
+        err = i18.Tr("a name made of letters, digits, '-' and '_', not starting with a digit")
+        ret false
+    end
+    uri := str.Trim(lay_at_get(keys, vals, "uri"))
+    mut ok := str.Len(uri) > 0
+    repeat str.Len(uri) in i:
+        b := byte_at(uri, i)
+        if b <= 32 or b == 127 or b == 34 or b == 39 or b == 92 or b == 59 or b == 60 or b == 62 or
+            b == 123 or b == 125:
+            ok = false
+        end
+    end
+    if not ok:
+        ekey = "uri"
+        err = i18.Tr("a namespace address (no spaces, quotes, backslashes, ';', '<', '>' or braces)")
+        ret false
+    end
+    sel = "@namespace " + (str.Len(pre) > 0 ? pre + " " : "") + "url(" + lay_at_quote(uri) + ")"
+    ret true
+end
+
+func lay_at_build(
+    gen: str, keys: Vector<str>, vals: Vector<str>, sel &: str, decls &: Vector<str>, err &: str, ekey &: str
+): bool:
+    if str.Equals(gen, AT_FONT_PALETTE):
+        ret lay_at_palette(keys, vals, sel, decls, err, ekey)
+    end
+    if str.Equals(gen, AT_COUNTER_STYLE):
+        ret lay_at_counter(keys, vals, sel, decls, err, ekey)
+    end
+    ret lay_at_namespace(keys, vals, sel, err, ekey)
+end
+
+func lay_at_keys(gen: str): Vector<str>:
+    if str.Equals(gen, AT_FONT_PALETTE):
+        ret str.Split("name,family,base palette,override colors", ",")
+    end
+    if str.Equals(gen, AT_COUNTER_STYLE):
+        ret str.Split(
+            "name,system,first,extends,symbols,additive symbols,negative,prefix,suffix,range,pad,fallback,speak as",
+            ","
+        )
+    end
+    ret str.Split("prefix,uri", ",")
+end
+
+func lay_check_at_rule(s &: Sema, a &: at.Ast, el: int, gen: str):
+    mut want := lay_at_keys(gen)
+    defer want.Free()
+    mut keys := Vector {} as Vector<str>
+    mut vals := Vector {} as Vector<str>
+    mut nodes := Vector {} as Vector<int>
+    defer keys.Free()
+    defer vals.Free()
+    defer nodes.Free()
+    repeat want.Len() in i:
+        mut v := ""
+        nid := lay_font_attr_value(a, el, want.Get(i), v)
+        if nid != 0:
+            keys.Push(want.Get(i))
+            vals.Push(v)
+            nodes.Push(nid)
+        end
+    end
+    mut sel := ""
+    mut decls := Vector {} as Vector<str>
+    defer decls.Free()
+    mut err := ""
+    mut ekey := ""
+    if lay_at_build(gen, keys, vals, sel, decls, err, ekey):
+        ret
+    end
+    mut node := el
+    mut shown := ""
+    repeat keys.Len() in i:
+        if str.Equals(keys.Get(i), ekey):
+            node = nodes.Get(i)
+            shown = vals.Get(i)
+        end
+    end
+    if node == el and (str.Equals(ekey, "name") or str.Equals(ekey, "family") or str.Equals(ekey, "uri")):
+        ret
+    end
+    if node == el:
+        serr(
+            s,
+            18,
+            span_of(a, el),
+            co.Format2(
+                i18.Tr("invalid value for '%s': %s"), co.ArgStr(lay_attr_display(ekey)), co.ArgStr(err)
+            )
+        )
+        ret
+    end
+    lay_font_invalid(s, a, node, ekey, shown, err)
+end
+
+pub func LayoutAtRuleGenerator(gen: str): bool:
+    ret str.Equals(gen, AT_FONT_PALETTE) or str.Equals(gen, AT_COUNTER_STYLE) or str.Equals(gen, AT_NAMESPACE)
+end
+
+pub func LayoutAtRule(
+    gen: str, keys: Vector<str>, vals: Vector<str>, sel &: str, decls &: Vector<str>
+): bool:
+    lay_ensure()
+    mut err := ""
+    mut ekey := ""
+    ret lay_at_build(gen, keys, vals, sel, decls, err, ekey)
+end

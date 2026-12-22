@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages in English and Persian for `gui.paint`, with fourteen examples and two guide examples that run headless and print pixel values. Everything was run on the Linux software painter only.
 - Site pages in English and Persian for `gui.reactive`, with examples that run without a window (properties, bindings, links, trackers, handlers, list models, easing and animation on the manual clock). The package already had tests in both languages.
 - Site pages in English and Persian for `gui.typeset`: fonts, collections, shaping, paragraph layout, glyph masks and caret editing. Only the bidirectional example runs without a font file; the others are checked to compile and the package tests run them.
 - `salam init --type=api` also writes a `fly.toml` (deploy with `fly deploy`, builds the same Dockerfile, keeps `/data` on a volume) and `deploy/api.service`, a hardened systemd unit for the built server. Part of #1311.

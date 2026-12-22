@@ -63,6 +63,16 @@ func _env_find(name: u8*, n: i64): i64:
     ret -1
 end
 
+func _env_publish(at: i64, v: i64):
+    atomic_store(at as i64*, v)
+end
+
+func _env_adopt(arr: i64):
+    owned := (_st + (ST_ENV_OWNED as i64)) as i64*
+    atomic_store(owned, arr)
+    _set_envp(atomic_load(owned))
+end
+
 func _env_own(): bool:
     if _get(ST_ENV_OWNED) == _envp() and _envp() != 0:
         ret true
@@ -77,9 +87,88 @@ func _env_own(): bool:
         _poke(fresh + i * 8, _peek(ep + i * 8))
     end
     _poke(fresh + n * 8, 0)
-    _set_envp(fresh)
-    _set(ST_ENV_OWNED, fresh)
+    _env_adopt(fresh)
+    _set(ST_ENV_CAP, n + 1)
     ret true
+end
+
+func _env_append(entry: i64): bool:
+    cnt := _env_count()
+    if cnt + 2 > _get(ST_ENV_CAP):
+        cap := (cnt + 2) * 2
+        grown := _alloc(cap * 8)
+        if grown == 0:
+            ret false
+        end
+        ep := _envp()
+        repeat cnt in i:
+            _poke(grown + i * 8, _peek(ep + i * 8))
+        end
+        _poke(grown + cnt * 8, entry)
+        repeat cnt + 1 to cap - 1 in i:
+            _poke(grown + i * 8, 0)
+        end
+        _env_adopt(grown)
+        _set(ST_ENV_CAP, cap)
+        ret true
+    end
+    ep := _envp()
+    _poke(ep + (cnt + 1) * 8, 0)
+    _env_publish(ep + cnt * 8, entry)
+    ret true
+end
+
+func _env_set(name: u8*, n: i64, value: u8*, overwrite: int): int:
+    at := _env_find(name, n)
+    if at >= 0 and overwrite == 0:
+        ret 0
+    end
+    if not _env_own():
+        ret -1
+    end
+    vn := _cstr_len(value as i64)
+    e := _alloc(n + vn + 2)
+    if e == 0:
+        ret -1
+    end
+    _copy_fwd(e, name as i64, n)
+    ep := e as u8*
+    ep[n] = 61
+    _copy_fwd(e + n + 1, value as i64, vn + 1)
+    if at >= 0:
+        _env_publish(_envp() + at * 8, e)
+        ret 0
+    end
+    ret _env_append(e) ? 0 : -1
+end
+
+func _env_put(entry: u8*, n: i64): int:
+    at := _env_find(entry, n)
+    if not _env_own():
+        ret -1
+    end
+    if at >= 0:
+        _env_publish(_envp() + at * 8, entry as i64)
+        ret 0
+    end
+    ret _env_append(entry as i64) ? 0 : -1
+end
+
+func _env_drop(name: u8*, n: i64): int:
+    if not _env_own():
+        ret -1
+    end
+    mut at := _env_find(name, n)
+    until at >= 0:
+        ep := _envp()
+        mut i := at
+        until _peek(ep + i * 8) != 0:
+            _poke(ep + i * 8, _peek(ep + (i + 1) * 8))
+            i++
+        end
+        at = _env_find(name, n)
+    end
+    ret 0
 end
 
 func _exec_path(file: u8*, argv: void*, envp: void*): int:
@@ -530,36 +619,10 @@ export:
             _errno(EINVAL)
             ret -1
         end
-        at := _env_find(name, n)
-        if at >= 0 and overwrite == 0:
-            ret 0
-        end
-        if not _env_own():
-            ret -1
-        end
-        vn := _cstr_len(value as i64)
-        e := _alloc(n + vn + 2)
-        if e == 0:
-            ret -1
-        end
-        _copy_fwd(e, name as i64, n)
-        ep := e as u8*
-        ep[n] = 61
-        _copy_fwd(e + n + 1, value as i64, vn + 1)
-        if at >= 0:
-            _poke(_envp() + at * 8, e)
-            ret 0
-        end
-        cnt := _env_count()
-        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
-        if grown == 0:
-            ret -1
-        end
-        _poke(grown + cnt * 8, e)
-        _poke(grown + (cnt + 1) * 8, 0)
-        _set_envp(grown)
-        _set(ST_ENV_OWNED, grown)
-        ret 0
+        _mlock(_st + ST_ENV_LOCK)
+        rc := _env_set(name, n, value, overwrite)
+        _munlock(_st + ST_ENV_LOCK)
+        ret rc
     end
 
     func putenv(entry: u8*): int:
@@ -574,33 +637,17 @@ export:
             _errno(EINVAL)
             ret -1
         end
-        at := _env_find(entry, n)
-        if not _env_own():
-            ret -1
-        end
-        if at >= 0:
-            _poke(_envp() + at * 8, entry as i64)
-            ret 0
-        end
-        cnt := _env_count()
-        grown := realloc(_envp() as void*, ((cnt + 2) * 8) as u64) as i64
-        if grown == 0:
-            ret -1
-        end
-        _poke(grown + cnt * 8, entry as i64)
-        _poke(grown + (cnt + 1) * 8, 0)
-        _set_envp(grown)
-        _set(ST_ENV_OWNED, grown)
-        ret 0
+        _mlock(_st + ST_ENV_LOCK)
+        rc := _env_put(entry, n)
+        _munlock(_st + ST_ENV_LOCK)
+        ret rc
     end
 
     func clearenv(): int:
-        owned := _get(ST_ENV_OWNED)
-        if owned != 0 and owned == _envp():
-            _release(owned)
-        end
+        _mlock(_st + ST_ENV_LOCK)
         _set(ST_ENV_OWNED, 0)
         _set_envp(0)
+        _munlock(_st + ST_ENV_LOCK)
         ret 0
     end
 
@@ -610,19 +657,9 @@ export:
             _errno(EINVAL)
             ret -1
         end
-        if not _env_own():
-            ret -1
-        end
-        mut at := _env_find(name, n)
-        until at >= 0:
-            ep := _envp()
-            mut i := at
-            until _peek(ep + i * 8) != 0:
-                _poke(ep + i * 8, _peek(ep + (i + 1) * 8))
-                i++
-            end
-            at = _env_find(name, n)
-        end
-        ret 0
+        _mlock(_st + ST_ENV_LOCK)
+        rc := _env_drop(name, n)
+        _munlock(_st + ST_ENV_LOCK)
+        ret rc
     end
 end

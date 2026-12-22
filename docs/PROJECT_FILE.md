@@ -47,19 +47,20 @@ These keys shape what a page server (`web = "ssr"`) sends and what the build wri
 explained in [design/ROUTING.md](design/ROUTING.md) and in the lesson on
 [server rendering](https://www.salamlang.ir/learn/layout/server-rendering/#settings).
 
-| key               | meaning                                                                                                                        |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
-| `sitemap_paths`   | a `server func` that returns `Vector<str>`; a page server adds these paths to `sitemap.xml`, for parameter routes              |
-| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to `sitemap.xml`; `og updated time` on a route wins               |
-| `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
-| `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
-| `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |
-| `security`        | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                           |
-| `server_header`   | `false` removes `Server` and `X-Powered-By`                                                                                    |
-| `cors`            | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                        |
-| `long_cache`      | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                        |
-| `[web.headers]`   | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                    |
+| key               | meaning                                                                                                                                                                                                                                                     |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                                                                                                                                                    |
+| `sitemap_paths`   | a `server func` that returns `Vector<str>`; a page server adds these paths to `sitemap.xml`, for parameter routes                                                                                                                                           |
+| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to `sitemap.xml`; `og updated time` on a route wins                                                                                                                                            |
+| `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced                                                                                                                              |
+| `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                                                                                                                                                      |
+| `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                                                                                                                                               |
+| `security`        | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                                                                                                                                                        |
+| `server_header`   | `false` removes `Server` and `X-Powered-By`                                                                                                                                                                                                                 |
+| `cors`            | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                                                                                                                                                     |
+| `long_cache`      | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                                                                                                                                                     |
+| `isolated`        | `true` sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (`salam serve DIR`, which then runs the reloading dev server, and the `_headers` of `--ssr`), so `crossOriginIsolated` and `SharedArrayBuffer` work |
+| `[web.headers]`   | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                                                                                                                                                 |
 
 `mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
 `router`, the build stops with E264.
@@ -293,7 +294,25 @@ commerce = ["routes/shop/", "migrations/002_orders.sql"]
 
 A path is a file or a folder (ends in `/`) relative to the folder of `salam.toml`. A listed file is part of the project when at least one feature that lists it is on; otherwise the compiler does not read it, so it adds no route, type, function or page, and `salam migrate` does not see a listed migration. A file that no list names is always part of the project. A key that is not a feature, a path that does not exist and a path outside the project are errors. `salam routes` and `salam migrate` take `--profile` and `--features` like the build commands.
 
-Not done yet: an `include` of a file that is off is not reported, a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last. Optional dependencies are not part of this yet (issue #5876, RFC 0001).
+Not done yet: an `include` of a file that is off is not reported, a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last (issue #5876, RFC 0001).
+
+### Optional dependencies
+
+```toml
+[dependencies]
+"github.com/me/log" = "v1.0.0"
+"github.com/me/pay" = { version = "v1.0.0", optional = true }
+
+[features]
+default = []
+commerce = ["dep:github.com/me/pay"]
+```
+
+- `optional = true` marks a dependency that is used only when a feature asks for it, and `dep:PATH` in the list of a feature does that. `dep:` can only name an entry of `[dependencies]` with `optional = true`, and every optional dependency must be named by at least one feature; both are errors otherwise. A feature name cannot contain `:`.
+- `salam.lock` records every dependency, optional or not (`salam add` and `salam update` download all of them to get the checksums), so every profile uses the same versions and checksums. The optional dependencies of a package that you depend on are not followed.
+- `salam deps` downloads the required dependencies and the optional ones of the features that are on. It takes `--features`, `--no-default-features`, `--profile` and `--all-features`; `--all-features` turns on every feature of the project, and with it every optional dependency. Dependencies that are off are listed as `(optional, off)`.
+- Importing an optional dependency whose feature is off is an error that names the features that would turn it on.
+- `salam deps audit` skips an optional dependency that is off and was not downloaded.
 
 ## [serve]: the dev server
 

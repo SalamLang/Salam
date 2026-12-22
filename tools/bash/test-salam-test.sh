@@ -317,6 +317,9 @@ stepb test benchmem --benchmem --benchtime=5ms --backend=c
 stepb test benchmem --benchmem --benchtime=5ms --run=bench_two --format=teamcity
 step test benchmem --benchmem --backend=vm
 step test benchmem --benchmem --leaks
+mkdir leaks
+printf 'func test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >leaks/one_test.salam
+step test leaks --leaks
 printf '// FLAGS: --backend=vm\nfunc bench_one():\n    testing.AssertTrue(true)\nend\n' >benchmem/vm_test.salam
 step test benchmem/vm_test.salam --benchmem
 mkdir prop
@@ -402,6 +405,9 @@ step test cover --cover --cover-out=cover.lcov
 echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
+step test cover --cover --backend=tree --cover-out=cover_tree.lcov
+echo "== lcov tree"
+cat cover_tree.lcov
 step test cover --cover --bench
 mkdir coverlines
 cat >coverlines/checks.salam <<'EOT'
@@ -537,6 +543,9 @@ cd "$work/fa" || exit 1
 step test
 step test math_test.salam --format=json
 step test math_test.salam --skip=جمع
+mkdir leaks
+printf '// زبان: فارسی\nتابع آزمون یک():\n    آزمایش.ادعای برابری عدد(۱، ۱)\nپایان\n' >leaks/یک_test.salam
+step test leaks --leaks
 mkdir inline
 cp "$root/tests/fa/basics/inline_tests.salam" inline/برنامه.salam
 printf '\nتابع آماده سازی():\n    سرچاپ "آماده"\nپایان\n' >>inline/برنامه.salam
@@ -598,6 +607,7 @@ cat >cover/calc_test.salam <<'EOT'
 پایان
 EOT
 step test cover --cover --error-lang=fa
+step test cover --cover --backend=vm --error-lang=fa
 mkdir -p coverpkg/شکل
 cat >coverpkg/شکل/شکل.salam <<'EOT'
 // زبان: فارسی

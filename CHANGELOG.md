@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages in English and Persian for `gui.reactive`, with examples that run without a window (properties, bindings, links, trackers, handlers, list models, easing and animation on the manual clock). The package already had tests in both languages.
 - Site pages in English and Persian for `gui.window`, with examples that run on headless windows, and Persian twins of the window tests plus a diagnostics test. Native windows were not opened on every system for this.
 - `device.speech` can write speech to a wav file: `Synthesize(text, options, path)` runs `espeak-ng`, `espeak` or `piper` when one is on the PATH, `SynthEngine`, `CanSynthesize`, `SynthVoices` and `SynthVoicesFor("fa")` list the voices (piper voices are the `.onnx` files in `PIPER_VOICES`, picked by language). Checked here with piper and its Persian and Arabic voices (valid 22050 Hz wav, `rate = 2.0` shortens it) and with stand-in engine scripts in the tests; `espeak-ng` itself was not installed on the machine.
 - Pages on the site, in English and Persian, for `libc` (the C library of `--libc=salam`) and `baremetal` (with a kernel example that is checked for `i686-unknown-none`)

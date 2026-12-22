@@ -1,0 +1,135 @@
+package main
+
+import compress
+import mem
+import net.http
+import net.ipp
+import net.router
+import str
+
+func describe(request: ipp.Message, length: int):
+    operation := request.GroupOf(ipp.GroupTag.Operation)
+    println "got",
+        request.code,
+        request.request_id,
+        operation.Str("requesting-user-name"),
+        length - request.data_start
+    each g in request.groups:
+        each a in g.attributes:
+            if a.name != "printer-uri":
+                println "  ",
+                    g.tag,
+                    a.name,
+                    a.values.Len(),
+                    a.values.Get(0).text,
+                    a.values.Get(0).number
+            end
+        end
+    end
+end
+
+func printer(h: i64):
+    try:
+        mut request := try ipp.Decode(http.BodyBytes(h), http.BodyLen(h))
+        describe(request, http.BodyLen(h))
+        status := if request.Is(ipp.Operation.CancelJob): ipp.Status.NotPossible else: ipp.Status.Ok end
+        mut reply := ipp.Response(request, status)
+        reply.AddGroup(ipp.GroupTag.Job)
+        reply.Add("job-id", ipp.Integer(42))
+        reply.Add("job-state", ipp.Enum(ipp.JobState.Pending as int))
+        mut bytes := try ipp.Encode(reply)
+        http.Bytes(h, "application/ipp", bytes.data, bytes.len)
+        compress.BufFree(bytes)
+        ipp.Free(reply)
+        ipp.Free(request)
+    catch e:
+        println "bad request", e.message
+        http.SetStatus(h, 400)
+        http.Text(h, "bad request")
+    end
+end
+
+func locked(h: i64):
+    http.SetStatus(h, 401)
+    http.Text(h, "who are you")
+end
+
+func junk(h: i64):
+    http.Text(h, "not ipp")
+end
+
+func show(reply &: ipp.Message):
+    job := reply.GroupOf(ipp.GroupTag.Job)
+    println "answer",
+        ipp.StatusText(reply.code),
+        reply.Succeeded(),
+        reply.request_id,
+        job.Int("job-id"),
+        job.Int("job-state")
+    ipp.Free(reply)
+end
+
+func talk(address: str) throw:
+    target := address + "/ipp/print"
+    defer mem.Free(target as void*)
+    mut client := ipp.Client {
+        uri = target,
+        user = "ali",
+        headers = "X-Test: 1\r\n",
+        idle_ms = 5000,
+        timeout_ms = 10000
+    }
+    mut a := try client.Attributes("printer-name,printer-state")
+    show(a)
+    mut b := try client.Validate("text/plain", "check")
+    show(b)
+    doc := "label data"
+    mut c := try client.Print(doc as void*, doc.Len(), "text/plain", "one")
+    show(c)
+    mut d := try client.Jobs()
+    show(d)
+    mut e := try client.Job(42, "job-state")
+    show(e)
+    mut f := try client.Cancel(42)
+    show(f)
+    mut request := client.Prepare(ipp.Operation.CreateJob)
+    mut g := try client.Send(request)
+    show(g)
+    ipp.Free(request)
+end
+
+func expect(label: str, base: str, path: str):
+    address := base + path
+    defer mem.Free(address as void*)
+    mut client := ipp.Client { uri = address }
+    try:
+        mut reply := try client.Attributes()
+        println label, "answered"
+        ipp.Free(reply)
+    catch e:
+        println label, e.kind
+    end
+end
+
+func main:
+    mut r := router.NewRouter()
+    router.Post(r, "/ipp/print", printer)
+    router.Post(r, "/locked", locked)
+    router.Post(r, "/junk", junk)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    address := "ipp://127.0.0.1:" + str.FromInt(port)
+    try:
+        try talk(address)
+    catch e:
+        println e.ToStr()
+    end
+    plain := "http://127.0.0.1:" + str.FromInt(port)
+    expect("plain http", plain, "/ipp/print")
+    expect("locked", address, "/locked")
+    expect("missing", address, "/nowhere")
+    expect("junk", address, "/junk")
+    expect("no scheme", "127.0.0.1", "")
+    expect("no host", "ipp://", "/printers/a")
+end

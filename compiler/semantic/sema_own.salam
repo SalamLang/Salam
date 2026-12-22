@@ -95,6 +95,8 @@ pub struct Ow:
     pub mode: int = 1
     pub lsn: int = 0
     pub lsk: int = -1
+    pub dvn: int = 0
+    pub dvk: int = -1
 end
 
 func ow_has(v: Vector<int>, x: int): bool:
@@ -2060,6 +2062,10 @@ func ow_alias_result(
         path.Free()
         chain = ""
     end
+    if str.Len(chain) == 0:
+        o.dvn = call
+        o.dvk = key
+    end
     mut cur := Vector {} as Vector<int>
     ow_toks(o, st, key, cur)
     if str.Len(chain) > 0:
@@ -2393,6 +2399,8 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
             ow_elem_bind(s, o, a, st, nid, rkey, out)
         else str.Equals(su_method_key(mname), "iter"):
             ow_toks(o, st, eff, out)
+            o.dvn = nid
+            o.dvk = eff
         else str.Equals(su_method_key(mname), "ref"):
             mut bufs := Vector {} as Vector<int>
             ow_toks(o, st, eff, bufs)
@@ -2402,6 +2410,8 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
                 _ae := ow_add(out, el)
             end
             bufs.Free()
+            o.dvn = nid
+            o.dvk = eff
         end
     else:
         ow_unfree_under(o, st, rkey)
@@ -2581,6 +2591,36 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     ret out
 end
 
+func ow_derived_flags(o &: Ow, a &: at.Ast, st &: OwSt, key: int, init: int):
+    if o.dvn == 0 or o.dvn != ow_strip_cast(a, init):
+        ret
+    end
+    repeat st.pk.Len() in i:
+        if st.pk.Get(i) != key or st.pf.Get(i) != OW_MOVED:
+            continue
+        end
+        t := st.pt.Get(i)
+        mut base := t
+        if o.tkind.Get(t) == OW_TK_FIELD and str.Equals(o.tname.Get(t), "[]"):
+            base = o.targ.Get(t)
+        end
+        mut seen := false
+        mut stale := false
+        repeat st.pk.Len() in j:
+            if st.pk.Get(j) == o.dvk and (st.pt.Get(j) == t or st.pt.Get(j) == base):
+                seen = true
+                f := st.pf.Get(j)
+                if f != 0 and f != OW_WEAK:
+                    stale = true
+                end
+            end
+        end
+        if seen and not stale:
+            st.pf.Set(i, 0)
+        end
+    end
+end
+
 func ow_scalar_ts(ts: str): bool:
     ret str.Equals(ts, "int") or str.Equals(ts, "i64") or str.Equals(ts, "i32") or
         str.Equals(ts, "bool") or str.Equals(ts, "u8") or str.Equals(ts, "u64") or
@@ -2619,6 +2659,7 @@ func ow_decl(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
         ow_write(o, st, key, ts)
     end
     ts.Free()
+    ow_derived_flags(o, a, st, key, init)
     ow_copy_sub(o, st, a, init, key)
     if o.lsn != 0 and o.lsn == ow_strip_cast(a, init) and o.lsk >= 0:
         ow_copy_sub_key(o, st, o.lsk, key)
@@ -2683,6 +2724,7 @@ func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     end
     ts.Free()
     if op == tok.TK_ASSIGN:
+        ow_derived_flags(o, a, st, key, rhs)
         ow_copy_sub(o, st, a, rhs, key)
         if o.lsn != 0 and o.lsn == ow_strip_cast(a, rhs) and o.lsk >= 0:
             ow_copy_sub_key(o, st, o.lsk, key)

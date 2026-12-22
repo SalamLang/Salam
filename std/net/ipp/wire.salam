@@ -1,0 +1,445 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ipp
+
+import mem
+import compress
+
+const _MAX_DEPTH := 16
+
+const _MAX_ITEMS := 100000
+
+const _MAX_FIELD := 32767
+
+struct _Reader:
+    pub data: u8* = null
+    pub n: int = 0
+    pub pos: int = 0
+    pub items: int = 0
+    pub at: int = 0
+    pub size: int = 0
+end
+
+func _short(): Error:
+    ret Error.New(ErrorKind.UnexpectedEnd, "the message is cut short").Wrap("ipp")
+end
+
+func _wrong(why: str): Error:
+    ret Error.New(ErrorKind.Syntax, why).Wrap("ipp")
+end
+
+func _limit(why: str): Error:
+    ret Error.New(ErrorKind.OutOfRange, why).Wrap("ipp")
+end
+
+func _field(r &: _Reader) throw:
+    if r.pos + 2 > r.n:
+        throw _short()
+    end
+    size := (r.data[r.pos] as int) * 256 + (r.data[r.pos + 1] as int)
+    r.pos += 2
+    if size > _MAX_FIELD:
+        throw _wrong("a length is negative")
+    end
+    if size > r.n - r.pos:
+        throw _short()
+    end
+    r.at = r.pos
+    r.size = size
+    r.pos += size
+end
+
+func _count(r &: _Reader) throw:
+    r.items++
+    if r.items > _MAX_ITEMS:
+        throw _limit("the message holds too many values")
+    end
+end
+
+func _string(r &: _Reader, message &: Message, at: int, size: int): str throw:
+    if size == 0:
+        ret ""
+    end
+    repeat size in i:
+        if r.data[at + i] == 0:
+            throw _wrong("a string holds a NUL byte")
+        end
+    end
+    out := mem.Allocate((size + 1) as u64) as u8*
+    repeat size in i:
+        out[i] = r.data[at + i]
+    end
+    out[size] = 0 as u8
+    message._owned.Push(out as str)
+    ret out as str
+end
+
+func _number(r &: _Reader, at: int): int:
+    mut v := 0 as u32
+    repeat 4 in i:
+        v = (v << 8) | (r.data[at + i] as u32)
+    end
+    ret v as i32
+end
+
+func _sized(r &: _Reader, size: int) throw:
+    if r.size != size:
+        throw _wrong("a value has the wrong size")
+    end
+end
+
+func _raw(r &: _Reader): Vector<u8>:
+    ret _bytes((r.data as usize + r.at as usize) as void*, r.size)
+end
+
+func _with_language(r &: _Reader, message &: Message, v &: Value) throw:
+    stop := r.at + r.size
+    mut p := r.at
+    repeat 2 in part:
+        if p + 2 > stop:
+            throw _wrong("a value with a language is malformed")
+        end
+        size := (r.data[p] as int) * 256 + (r.data[p + 1] as int)
+        p += 2
+        if size > stop - p:
+            throw _wrong("a value with a language is malformed")
+        end
+        text := try _string(r, message, p, size)
+        if part == 0:
+            v.language = text
+        else:
+            v.text = text
+        end
+        p += size
+    end
+    if p != stop:
+        throw _wrong("a value with a language is malformed")
+    end
+end
+
+func _scalar(r &: _Reader, message &: Message, tag: int): Value throw:
+    mut v := Value { tag = tag }
+    switch tag:
+        0x21, 0x23:
+            try _sized(r, 4)
+            v.number = _number(r, r.at)
+            break
+        end
+        0x22:
+            try _sized(r, 1)
+            v.number = r.data[r.at] as int
+            if v.number > 1:
+                throw _wrong("a boolean is neither 0 nor 1")
+            end
+            break
+        end
+        0x31:
+            try _sized(r, 11)
+            v.data = _raw(r)
+            break
+        end
+        0x32:
+            try _sized(r, 9)
+            v.number = _number(r, r.at)
+            v.upper = _number(r, r.at + 4)
+            v.units = r.data[r.at + 8] as int
+            break
+        end
+        0x33:
+            try _sized(r, 8)
+            v.number = _number(r, r.at)
+            v.upper = _number(r, r.at + 4)
+            break
+        end
+        0x35, 0x36:
+            try _with_language(r, message, v)
+            break
+        end
+        0x41, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49:
+            v.text = try _string(r, message, r.at, r.size)
+            break
+        end
+        else:
+            if tag >= 0x20:
+                v.data = _raw(r)
+            end
+        end
+    end
+    ret v
+end
+
+func _members(r &: _Reader, message &: Message, out &: Value, depth: int) throw:
+    if depth > _MAX_DEPTH:
+        throw _limit("collections are nested too deeply")
+    end
+    mut name := ""
+    mut filled := true
+    until true:
+        if r.pos >= r.n:
+            throw _short()
+        end
+        tag := r.data[r.pos] as int
+        r.pos++
+        if tag < 0x10:
+            throw _wrong("a collection is not closed")
+        end
+        try _field(r)
+        if r.size != 0:
+            throw _wrong("an attribute name inside a collection")
+        end
+        try _field(r)
+        if (tag == 0x37 or tag == 0x4A) and not filled:
+            throw _wrong("a collection member has no value")
+        end
+        if tag == 0x37:
+            break
+        end
+        try _count(r)
+        if tag == 0x4A:
+            name = try _string(r, message, r.at, r.size)
+            if name.Len() == 0:
+                throw _wrong("a collection member has no name")
+            end
+            filled = false
+            continue
+        end
+        if name.Len() == 0:
+            throw _wrong("a collection value has no member name")
+        end
+        if tag == 0x34:
+            mut inner := Value { tag = tag }
+            try:
+                try _members(r, message, inner, depth + 1)
+            catch e:
+                _free_value(inner)
+                throw e
+            end
+            _append(out.members, name, inner)
+        else:
+            v := try _scalar(r, message, tag)
+            _append(out.members, name, v)
+        end
+        filled = true
+    end
+end
+
+func _read(r &: _Reader, message &: Message) throw:
+    if r.n < 8:
+        throw _short()
+    end
+    message.major = r.data[0] as int
+    message.minor = r.data[1] as int
+    message.code = (r.data[2] as int) * 256 + (r.data[3] as int)
+    message.request_id = _number(r, 4)
+    r.pos = 8
+    until true:
+        if r.pos >= r.n:
+            throw _short()
+        end
+        tag := r.data[r.pos] as int
+        r.pos++
+        if tag == 0x03:
+            break
+        end
+        try _count(r)
+        if tag < 0x10:
+            if tag == 0:
+                throw _wrong("a reserved delimiter")
+            end
+            message.groups.Push(Group { tag = tag })
+            continue
+        end
+        if message.groups.Len() == 0:
+            throw _wrong("a value outside of a group")
+        end
+        if tag == 0x37 or tag == 0x4A:
+            throw _wrong("a collection part outside of a collection")
+        end
+        try _field(r)
+        mut name := ""
+        if r.size > 0:
+            name = try _string(r, message, r.at, r.size)
+        end
+        last := message.groups.Len() - 1
+        if name.Len() == 0 and message.groups.Get(last).attributes.Len() == 0:
+            throw _wrong("a value without an attribute")
+        end
+        try _field(r)
+        mut v := Value { tag = tag }
+        if tag == 0x34:
+            try:
+                try _members(r, message, v, 1)
+            catch e:
+                _free_value(v)
+                throw e
+            end
+        else:
+            v = try _scalar(r, message, tag)
+        end
+        g := message.groups.Ref(last)
+        if name.Len() > 0:
+            g.attributes.Push(Attribute { name = name })
+        end
+        g.attributes.Ref(g.attributes.Len() - 1)[0].values.Push(v)
+    end
+    message.data_start = r.pos
+end
+
+func _put16(b &: compress.ByteBuf, v: int):
+    compress.BufPush(b, (v >> 8) & 255)
+    compress.BufPush(b, v & 255)
+end
+
+func _put32(b &: compress.ByteBuf, v: int):
+    _put16(b, (v >> 16) & 65535)
+    _put16(b, v & 65535)
+end
+
+func _put_length(b &: compress.ByteBuf, n: int) throw:
+    if n > _MAX_FIELD:
+        throw _limit("a name or value is longer than 32767 bytes")
+    end
+    _put16(b, n)
+end
+
+func _put_string(b &: compress.ByteBuf, s: str) throw:
+    try _put_length(b, s.Len())
+    compress.BufPushBytes(b, s as void*, s.Len())
+end
+
+func _put_data(b &: compress.ByteBuf, data: Vector<u8>) throw:
+    try _put_length(b, data.Len())
+    each v in data:
+        compress.BufPush(b, v as int)
+    end
+end
+
+func _put_value(b &: compress.ByteBuf, name: str, v: Value, depth: int) throw:
+    if v.tag < 0x10 or v.tag > 0xFF or v.tag == 0x37 or v.tag == 0x4A:
+        throw _wrong("a value has a tag that cannot be sent")
+    end
+    compress.BufPush(b, v.tag)
+    try _put_string(b, name)
+    switch v.tag:
+        0x21, 0x23:
+            _put16(b, 4)
+            _put32(b, v.number)
+            break
+        end
+        0x22:
+            _put16(b, 1)
+            compress.BufPush(b, v.number != 0 ? 1 : 0)
+            break
+        end
+        0x32:
+            _put16(b, 9)
+            _put32(b, v.number)
+            _put32(b, v.upper)
+            compress.BufPush(b, v.units & 255)
+            break
+        end
+        0x33:
+            _put16(b, 8)
+            _put32(b, v.number)
+            _put32(b, v.upper)
+            break
+        end
+        0x34:
+            if depth > _MAX_DEPTH:
+                throw _limit("collections are nested too deeply")
+            end
+            _put16(b, 0)
+            each member in v.members:
+                if member.name.Len() == 0 or member.values.Len() == 0:
+                    throw _wrong("a collection member needs a name and a value")
+                end
+                compress.BufPush(b, 0x4A)
+                _put16(b, 0)
+                try _put_string(b, member.name)
+                each inner in member.values:
+                    try _put_value(b, "", inner, depth + 1)
+                end
+            end
+            compress.BufPush(b, 0x37)
+            _put16(b, 0)
+            _put16(b, 0)
+            break
+        end
+        0x35, 0x36:
+            try _put_length(b, v.language.Len() + v.text.Len() + 4)
+            try _put_string(b, v.language)
+            try _put_string(b, v.text)
+            break
+        end
+        0x41, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49:
+            try _put_string(b, v.text)
+            break
+        end
+        else:
+            try _put_data(b, v.data)
+        end
+    end
+end
+
+func _write(b &: compress.ByteBuf, message: Message) throw:
+    if message.code < 0 or message.code > 0xFFFF:
+        throw _limit("the code does not fit in two bytes")
+    end
+    compress.BufPush(b, message.major & 255)
+    compress.BufPush(b, message.minor & 255)
+    _put16(b, message.code)
+    _put32(b, message.request_id)
+    each group in message.groups:
+        if group.tag < 1 or group.tag > 0x0F or group.tag == 0x03:
+            throw _wrong("a group has a tag that cannot be sent")
+        end
+        compress.BufPush(b, group.tag)
+        each a in group.attributes:
+            if a.name.Len() == 0 or a.values.Len() == 0:
+                throw _wrong("an attribute needs a name and a value")
+            end
+            repeat a.values.Len() in i:
+                try _put_value(b, i == 0 ? a.name : "", a.values.Get(i), 1)
+            end
+        end
+    end
+    compress.BufPush(b, 0x03)
+end
+
+@en "Decode"
+@fa "رمزگشایی"
+pub func Decode(data: void*, length: int): Message throw:
+    mut message := Message {}
+    mut r := _Reader { data = data as u8*, n = data == null ? 0 : length }
+    try:
+        try _read(r, message)
+    catch e:
+        Free(message)
+        throw e
+    end
+    ret message
+end
+
+@en "Encode"
+@fa "رمزگذاری"
+pub func Encode(message: Message): compress.ByteBuf throw:
+    mut b := compress.NewByteBuf()
+    try:
+        try _write(b, message)
+    catch e:
+        compress.BufFree(b)
+        throw e
+    end
+    ret b
+end

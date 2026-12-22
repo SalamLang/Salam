@@ -27,6 +27,20 @@ if SALAM_OS_LINUX:
         func sysconf(name: int): size
         func poll(fds: void *, nfds: usize, timeout: int): int
     end
+else SALAM_OS_MAC:
+    extern:
+        func kqueue(): int
+        func kevent(
+            kq: int,
+            changelist: void *,
+            nchanges: int,
+            eventlist: void *,
+            nevents: int,
+            timeout: void *
+        ): int
+        func sysconf(name: int): size
+        func poll(fds: void *, nfds: usize, timeout: int): int
+    end
 end
 
 const _EV_MAX := 65536
@@ -163,6 +177,65 @@ if SALAM_OS_LINUX:
         else:
             n = sysconf(84) as int
         end
+        if n < 2: ret 2 end
+        if n > 64: ret 64 end
+        ret n
+    end
+else SALAM_OS_MAC:
+    func _ev_supported(): bool:
+        ret os.Env("SALAM_HTTP_EVENTS") == "1"
+    end
+
+    func _ev_size(): int: ret 32 end
+
+    func _ev_off(): int: ret 24 end
+
+    func _ep_create(): int: ret kqueue() end
+
+    func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
+        if op != 1: ret -1 end
+        kp := buf as i64 *
+        kp[0] = fd
+        kp[1] = (65535 | (33 << 16)) as i64
+        kp[2] = 0 as i64
+        kp[3] = cid as i64
+        if kevent(epfd, buf, 1, null, 0, null) != 0: ret -1 end
+        ret 0
+    end
+
+    func _ep_wait(epfd: int, buf: void *, max: int, timeout: int): int:
+        ts := mem.Allocate(16 as u64)
+        tp := ts as i64 *
+        tp[0] = (timeout / 1000) as i64
+        tp[1] = ((timeout % 1000) * 1000000) as i64
+        n := kevent(epfd, null, 0, buf, max, ts)
+        mem.Free(ts)
+        ret n
+    end
+
+    func _ev_readable(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 1 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_writable(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 4 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_hung_up(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 0 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_cpus(): int:
+        n := sysconf(58) as int
         if n < 2: ret 2 end
         if n > 64: ret 64 end
         ret n
@@ -435,7 +508,7 @@ func _ev_worker(_unused: i64):
     esz := _ev_size()
     eoff := _ev_off()
     ev := mem.AllocateZeroed((esz * _EV_BATCH) as u64)
-    ctl := mem.AllocateZeroed(16 as u64)
+    ctl := mem.AllocateZeroed(64 as u64)
     busy := _evp(_ev_busy, 0)
     workers := _evp(_ev_workers, 0)
     until 1 == 1:
@@ -464,7 +537,7 @@ func _ev_worker(_unused: i64):
 end
 
 func _ev_sweeper(_unused: i64):
-    probe := mem.AllocateZeroed(16 as u64)
+    probe := mem.AllocateZeroed(64 as u64)
     until 1 == 1:
         sync.SleepMs(1000)
         now := sync.NowMs()

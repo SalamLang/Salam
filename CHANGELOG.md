@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Converting between `str` and `f64` is safe from several threads: each conversion has its own scratch buffer, where one shared buffer gave wrong values and crashes. Fixes #6508.
 - Sockets and poll descriptors are no longer inherited by child processes. Fixes #6505.
+- Android apps no longer crash at start on Android 4.0 to 5.1; the screen reader tree needs Android 4.1.
 - Programs that import `os.dbus` together with `os.process` (or other packages that use `fcntl`) failed to build with `--backend=c` with `conflicting types for fcntl`. `os.dbus` now declares `fcntl` the same variadic way as the other packages.
 - The `pdf` font subsetter kept no component of a composite glyph (letters such as accented ones and many Arabic letters were missing in the embedded font), padded tables the wrong way round and wrote a wrong sfnt search range, because three `until` conditions were inverted (#5672).
 - A page with many different texts in its attributes (titles, links, alt texts) no longer uses all the memory of the build: reading a text that is not a listed layout value (#6428) made a copy of every listed spelling for each text. The website server build was killed on the CI runner at about 35 seconds because of it. A page of 3000 different titles built in 0.9 GB before #6428, ran out of 12 GB after it, and builds again in the same memory as before.

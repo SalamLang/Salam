@@ -1,0 +1,231 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package pdf
+
+import str
+import gui.typeset
+
+func _flip_y(doc: Document, y: f64): f64:
+    ret doc.cur_h - y
+end
+
+@en "PushState"
+@fa "ذخیره حالت"
+pub func PushState(doc &: Document):
+    _emit(doc, "q\n")
+end
+
+@en "PopState"
+@fa "بازگرداندن حالت"
+pub func PopState(doc &: Document):
+    _emit(doc, "Q\n")
+end
+
+@en "Concat"
+@fa "ضرب ماتریس"
+pub func Concat(doc &: Document, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64):
+    h := doc.cur_h
+    _emit(
+        doc,
+        _num(a) + " " + _num(-b) + " " + _num(-c) + " " + _num(d) + " " + _num(e + c * h) + " " +
+            _num(h * (1.0 - d) - f) + " cm\n"
+    )
+end
+
+@en "MoveTo"
+@fa "رفتن به"
+pub func MoveTo(doc &: Document, x: f64, y: f64):
+    _emit(doc, _num(x) + " " + _num(_flip_y(doc, y)) + " m\n")
+end
+
+@en "LineTo"
+@fa "خط به"
+pub func LineTo(doc &: Document, x: f64, y: f64):
+    _emit(doc, _num(x) + " " + _num(_flip_y(doc, y)) + " l\n")
+end
+
+@en "CurveTo"
+@fa "منحنی به"
+pub func CurveTo(doc &: Document, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64):
+    _emit(
+        doc,
+        _num(x1) + " " + _num(_flip_y(doc, y1)) + " " + _num(x2) + " " + _num(_flip_y(doc, y2)) +
+            " " + _num(x) + " " + _num(_flip_y(doc, y)) + " c\n"
+    )
+end
+
+@en "ClosePath"
+@fa "بستن مسیر"
+pub func ClosePath(doc &: Document):
+    _emit(doc, "h\n")
+end
+
+@en "PaintPath"
+@fa "رنگ کردن مسیر"
+pub func PaintPath(doc &: Document, mode: int):
+    _paint(doc, mode)
+end
+
+@en "ClipPath"
+@fa "برش با مسیر"
+pub func ClipPath(doc &: Document):
+    _emit(doc, "W n\n")
+end
+
+@en "SetAlpha"
+@fa "تنظیم شفافیت"
+pub func SetAlpha(doc &: Document, fill: f64, stroke: f64):
+    mut f := fill
+    mut s := stroke
+    if f < 0.0:
+        f = 0.0
+    end
+    if f > 1.0:
+        f = 1.0
+    end
+    if s < 0.0:
+        s = 0.0
+    end
+    if s > 1.0:
+        s = 1.0
+    end
+    key := ((f * 255.0 + 0.5) as int) * 256 + ((s * 255.0 + 0.5) as int)
+    mut at := -1
+    repeat doc.alphas.Len() in i:
+        if doc.alphas.Get(i) == key:
+            at = i
+        end
+    end
+    if at < 0:
+        doc.alphas.Push(key)
+        at = doc.alphas.Len() - 1
+    end
+    _emit(doc, "/GS" + str.FromInt(at as i64) + " gs\n")
+end
+
+@en "AddFontFace"
+@fa "افزودن چهره قلم"
+pub func AddFontFace(doc &: Document, face: typeset.Font): int:
+    if not typeset.FontValid(face) or face.data == null:
+        doc.error = "not a TrueType font"
+        ret -1
+    end
+    repeat doc.fonts.Len() in i:
+        f := doc.fonts.Get(i)
+        if f.kind == 1 and f.tt.data == face.data and f.tt.index == face.index:
+            ret i
+        end
+    end
+    if typeset.IsCFFFont(face.data, face.size):
+        doc.error = "only TrueType outlines can be embedded"
+        ret -1
+    end
+    mut f := FontRes {}
+    f.kind = 1
+    f.tt = face
+    f.name = _ps_name(face)
+    f.shared = true
+    doc.fonts.Push(f)
+    ret doc.fonts.Len() - 1
+end
+
+@en "DrawGlyphs"
+@fa "کشیدن گلیف‌ها"
+pub func DrawGlyphs(
+    doc &: Document,
+    id: int,
+    size: f64,
+    ids: Vector<int>,
+    xs: Vector<f64>,
+    ys: Vector<f64>,
+    texts: Vector<str>
+):
+    if id < 0 or id >= doc.fonts.Len() or not doc.cur_open or size <= 0.0:
+        ret
+    end
+    f := doc.fonts.Get(id)
+    if f.kind != 1:
+        ret
+    end
+    n := ids.Len()
+    sc := size / (f.tt.units_per_em as f64)
+    mut body := "BT\n/F" + str.FromInt(id as i64) + " " + _num(size) + " Tf\n"
+    mut open := false
+    mut pdf_x := 0.0
+    mut open_y := 0.0
+    mut k := 0
+    until k < n:
+        gid := ids.Get(k)
+        x := xs.Get(k)
+        y := _flip_y(doc, ys.Get(k))
+        mut text := ""
+        if k < texts.Len():
+            text = texts.Get(k)
+        end
+        _note_glyph(doc, id, gid, text)
+        hex := "<" + _hex16(gid) + ">"
+        if open and y == open_y:
+            adj := (pdf_x - x) * 1000.0 / size
+            if adj > 0.5 or adj < -0.5:
+                body += _num(adj)
+            end
+        else:
+            if open:
+                body += "] TJ\n"
+            end
+            body += "1 0 0 1 " + _num(x) + " " + _num(y) + " Tm ["
+            open = true
+            open_y = y
+        end
+        body += hex
+        pdf_x = x + (typeset.GlyphAdvance(f.tt, gid) as f64) * sc
+        k++
+    end
+    if open:
+        body += "] TJ\n"
+    end
+    _emit(doc, body + "ET\n")
+end
+
+@en "AddLink"
+@fa "افزودن پیوند"
+pub func AddLink(doc &: Document, x: f64, y: f64, w: f64, h: f64, url: str):
+    if not doc.cur_open:
+        ret
+    end
+    doc.annot_page.Push(doc.page_data.Len())
+    doc.annot_rect.Push(x)
+    doc.annot_rect.Push(y)
+    doc.annot_rect.Push(w)
+    doc.annot_rect.Push(h)
+    doc.annot_url.Push(str.Clone(url))
+    doc.annot_dest.Push(-1)
+    doc.annot_top.Push(0.0)
+end
+
+@en "AddPageLink"
+@fa "افزودن پیوند صفحه"
+pub func AddPageLink(doc &: Document, x: f64, y: f64, w: f64, h: f64, page: int, top: f64):
+    if not doc.cur_open:
+        ret
+    end
+    doc.annot_page.Push(doc.page_data.Len())
+    doc.annot_rect.Push(x)
+    doc.annot_rect.Push(y)
+    doc.annot_rect.Push(w)
+    doc.annot_rect.Push(h)
+    doc.annot_url.Push("")
+    doc.annot_dest.Push(page)
+    doc.annot_top.Push(top)
+end

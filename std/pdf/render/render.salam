@@ -1,0 +1,875 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "render"
+@fa "خروجی صفحه"
+package render
+
+import math
+import str
+import pdf
+import image
+import gui.paint
+import gui.ui
+
+const _PX := 0.75
+const _KAPPA := 0.5522847498
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "page_width"
+    @fa "عرض صفحه"
+    pub page_width: f64 = 595.28
+    @en "page_height"
+    @fa "ارتفاع صفحه"
+    pub page_height: f64 = 841.89
+    @en "margin"
+    @fa "حاشیه"
+    pub margin: f64 = 36.0
+    @en "title"
+    @fa "عنوان"
+    pub title: str = ""
+    @en "author"
+    @fa "نویسنده"
+    pub author: str = ""
+end
+
+struct _St:
+    pub alphas: Vector<f64> = Vector {}
+    pub depth: int = 0
+    pub y0: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub keys: Vector<i64> = Vector {}
+    pub ids: Vector<int> = Vector {}
+    pub starts: Vector<f64> = Vector {}
+    pub margin: f64 = 0.0
+    pub page: int = 0
+    pub anchors: Vector<str> = Vector {}
+    pub anchor_y: Vector<f64> = Vector {}
+    pub skipped: int = 0
+end
+
+func _alpha(st: _St): f64:
+    mut a := 1.0
+    each v in st.alphas:
+        a *= v
+    end
+    ret a
+end
+
+func _paint_rgb(doc &: pdf.Document, c: paint.Color, stroke: bool):
+    if stroke:
+        pdf.SetStrokeColor(doc, c.r, c.g, c.b)
+    else:
+        pdf.SetFillColor(doc, c.r, c.g, c.b)
+    end
+end
+
+func _begin_alpha(doc &: pdf.Document, st: _St, c: paint.Color): bool:
+    a := _alpha(st) * (c.a as f64) / 255.0
+    if a >= 0.998:
+        ret false
+    end
+    pdf.PushState(doc)
+    pdf.SetAlpha(doc, a, a)
+    ret true
+end
+
+func _end_alpha(doc &: pdf.Document, pushed: bool):
+    if pushed:
+        pdf.PopState(doc)
+    end
+end
+
+func _rr(doc &: pdf.Document, x: f64, y: f64, w: f64, h: f64, r: paint.Radii, ccw: bool):
+    k := _KAPPA
+    tlx := r.top_left_x
+    tly := r.top_left_y
+    trx := r.top_right_x
+    tr_y := r.top_right_y
+    brx := r.bottom_right_x
+    bry := r.bottom_right_y
+    blx := r.bottom_left_x
+    bly := r.bottom_left_y
+    if not ccw:
+        pdf.MoveTo(doc, x + tlx, y)
+        pdf.LineTo(doc, x + w - trx, y)
+        if trx > 0.0 and tr_y > 0.0:
+            pdf.CurveTo(doc, x + w - trx + k * trx, y, x + w, y + tr_y - k * tr_y, x + w, y + tr_y)
+        end
+        pdf.LineTo(doc, x + w, y + h - bry)
+        if brx > 0.0 and bry > 0.0:
+            pdf.CurveTo(
+                doc, x + w, y + h - bry + k * bry, x + w - brx + k * brx, y + h, x + w - brx, y + h
+            )
+        end
+        pdf.LineTo(doc, x + blx, y + h)
+        if blx > 0.0 and bly > 0.0:
+            pdf.CurveTo(doc, x + blx - k * blx, y + h, x, y + h - bly + k * bly, x, y + h - bly)
+        end
+        pdf.LineTo(doc, x, y + tly)
+        if tlx > 0.0 and tly > 0.0:
+            pdf.CurveTo(doc, x, y + tly - k * tly, x + tlx - k * tlx, y, x + tlx, y)
+        end
+    else:
+        pdf.MoveTo(doc, x + tlx, y)
+        if tlx > 0.0 and tly > 0.0:
+            pdf.CurveTo(doc, x + tlx - k * tlx, y, x, y + tly - k * tly, x, y + tly)
+        end
+        pdf.LineTo(doc, x, y + h - bly)
+        if blx > 0.0 and bly > 0.0:
+            pdf.CurveTo(doc, x, y + h - bly + k * bly, x + blx - k * blx, y + h, x + blx, y + h)
+        end
+        pdf.LineTo(doc, x + w - brx, y + h)
+        if brx > 0.0 and bry > 0.0:
+            pdf.CurveTo(
+                doc, x + w - brx + k * brx, y + h, x + w, y + h - bry + k * bry, x + w, y + h - bry
+            )
+        end
+        pdf.LineTo(doc, x + w, y + tr_y)
+        if trx > 0.0 and tr_y > 0.0:
+            pdf.CurveTo(doc, x + w, y + tr_y - k * tr_y, x + w - trx + k * trx, y, x + w - trx, y)
+        end
+    end
+    pdf.ClosePath(doc)
+end
+
+func _has_round(r: paint.Radii): bool:
+    ret r.top_left_x > 0.0 or r.top_right_x > 0.0 or r.bottom_right_x > 0.0 or
+        r.bottom_left_x > 0.0
+end
+
+func _fill(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    pushed := _begin_alpha(doc, st, op.color)
+    _paint_rgb(doc, op.color, false)
+    _rr(doc, op.x, op.y, op.w, op.h, op.radii, false)
+    pdf.PaintPath(doc, pdf.Fill)
+    _end_alpha(doc, pushed)
+end
+
+func _ring(
+    doc &: pdf.Document,
+    st: _St,
+    c: paint.Color,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: paint.Radii,
+    tw: f64,
+    rw: f64,
+    bw: f64,
+    lw: f64
+):
+    pushed := _begin_alpha(doc, st, c)
+    _paint_rgb(doc, c, false)
+    _rr(doc, x, y, w, h, r, false)
+    iw := w - lw - rw
+    ih := h - tw - bw
+    if iw > 0.0 and ih > 0.0:
+        ir := paint.Radii {
+            top_left_x = math.Max(0.0, r.top_left_x - lw),
+            top_left_y = math.Max(0.0, r.top_left_y - tw),
+            top_right_x = math.Max(0.0, r.top_right_x - rw),
+            top_right_y = math.Max(0.0, r.top_right_y - tw),
+            bottom_right_x = math.Max(0.0, r.bottom_right_x - rw),
+            bottom_right_y = math.Max(0.0, r.bottom_right_y - bw),
+            bottom_left_x = math.Max(0.0, r.bottom_left_x - lw),
+            bottom_left_y = math.Max(0.0, r.bottom_left_y - bw)
+        }
+        _rr(doc, x + lw, y + tw, iw, ih, ir, true)
+    end
+    pdf.PaintPath(doc, pdf.Fill)
+    _end_alpha(doc, pushed)
+end
+
+func _same(a: paint.Color, b: paint.Color): bool:
+    ret a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a
+end
+
+func _quad(
+    doc &: pdf.Document,
+    st: _St,
+    c: paint.Color,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x3: f64,
+    y3: f64
+):
+    pushed := _begin_alpha(doc, st, c)
+    _paint_rgb(doc, c, false)
+    pdf.MoveTo(doc, x0, y0)
+    pdf.LineTo(doc, x1, y1)
+    pdf.LineTo(doc, x2, y2)
+    pdf.LineTo(doc, x3, y3)
+    pdf.ClosePath(doc)
+    pdf.PaintPath(doc, pdf.Fill)
+    _end_alpha(doc, pushed)
+end
+
+func _dashed_side(
+    doc &: pdf.Document,
+    st: _St,
+    c: paint.Color,
+    width: f64,
+    dotted: bool,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64
+):
+    pushed := _begin_alpha(doc, st, c)
+    _paint_rgb(doc, c, true)
+    pdf.SetLineWidth(doc, width)
+    if dotted:
+        pdf.SetDash(doc, width, width)
+    else:
+        pdf.SetDash(doc, width * 3.0, width * 2.0)
+    end
+    pdf.MoveTo(doc, x0, y0)
+    pdf.LineTo(doc, x1, y1)
+    pdf.PaintPath(doc, pdf.Stroke)
+    _end_alpha(doc, pushed)
+end
+
+func _border(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    b := op.border
+    x := op.x
+    y := op.y
+    w := op.w
+    h := op.h
+    tw := b.top_width
+    rw := b.right_width
+    bw := b.bottom_width
+    lw := b.left_width
+    mut allsolid := true
+    if (tw > 0.0 and b.top_style != paint.BorderStyle.Solid) or
+        (rw > 0.0 and b.right_style != paint.BorderStyle.Solid) or
+        (bw > 0.0 and b.bottom_style != paint.BorderStyle.Solid) or
+        (lw > 0.0 and b.left_style != paint.BorderStyle.Solid):
+        allsolid = false
+    end
+    uniform := _same(b.top_color, b.right_color) and _same(b.top_color, b.bottom_color) and
+        _same(b.top_color, b.left_color)
+    if allsolid and (uniform or _has_round(op.radii)):
+        mut col := b.top_color
+        if tw <= 0.0:
+            col = b.left_color
+        end
+        _ring(doc, st, col, x, y, w, h, op.radii, tw, rw, bw, lw)
+        ret
+    end
+    ox1 := x + w
+    oy1 := y + h
+    ix0 := x + lw
+    yi0 := y + tw
+    ix1 := ox1 - rw
+    yi1 := oy1 - bw
+    if tw > 0.0:
+        if b.top_style == paint.BorderStyle.Solid:
+            _quad(doc, st, b.top_color, x, y, ox1, y, ix1, yi0, ix0, yi0)
+        else b.top_style != paint.BorderStyle.None:
+            _dashed_side(
+                doc, st, b.top_color, tw, b.top_style == paint.BorderStyle.Dotted, x, y + tw / 2.0, ox1, y + tw / 2.0
+            )
+        end
+    end
+    if rw > 0.0:
+        if b.right_style == paint.BorderStyle.Solid:
+            _quad(doc, st, b.right_color, ox1, y, ox1, oy1, ix1, yi1, ix1, yi0)
+        else b.right_style != paint.BorderStyle.None:
+            _dashed_side(
+                doc, st, b.right_color, rw, b.right_style == paint.BorderStyle.Dotted, ox1 - rw / 2.0, y, ox1 - rw / 2.0, oy1
+            )
+        end
+    end
+    if bw > 0.0:
+        if b.bottom_style == paint.BorderStyle.Solid:
+            _quad(doc, st, b.bottom_color, ox1, oy1, x, oy1, ix0, yi1, ix1, yi1)
+        else b.bottom_style != paint.BorderStyle.None:
+            _dashed_side(
+                doc, st, b.bottom_color, bw, b.bottom_style == paint.BorderStyle.Dotted, x, oy1 - bw / 2.0, ox1, oy1 - bw / 2.0
+            )
+        end
+    end
+    if lw > 0.0:
+        if b.left_style == paint.BorderStyle.Solid:
+            _quad(doc, st, b.left_color, x, oy1, x, y, ix0, yi0, ix0, yi1)
+        else b.left_style != paint.BorderStyle.None:
+            _dashed_side(
+                doc, st, b.left_color, lw, b.left_style == paint.BorderStyle.Dotted, x + lw / 2.0, y, x + lw / 2.0, oy1
+            )
+        end
+    end
+end
+
+func _outline(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    wd := op.width
+    off := op.offset
+    if wd <= 0.0:
+        ret
+    end
+    e := off + wd
+    r := op.radii
+    gr := paint.Radii {
+        top_left_x = r.top_left_x > 0.0 ? r.top_left_x + e : 0.0,
+        top_left_y = r.top_left_y > 0.0 ? r.top_left_y + e : 0.0,
+        top_right_x = r.top_right_x > 0.0 ? r.top_right_x + e : 0.0,
+        top_right_y = r.top_right_y > 0.0 ? r.top_right_y + e : 0.0,
+        bottom_right_x = r.bottom_right_x > 0.0 ? r.bottom_right_x + e : 0.0,
+        bottom_right_y = r.bottom_right_y > 0.0 ? r.bottom_right_y + e : 0.0,
+        bottom_left_x = r.bottom_left_x > 0.0 ? r.bottom_left_x + e : 0.0,
+        bottom_left_y = r.bottom_left_y > 0.0 ? r.bottom_left_y + e : 0.0
+    }
+    _ring(doc, st, op.color, op.x - e, op.y - e, op.w + 2.0 * e, op.h + 2.0 * e, gr, wd, wd, wd, wd)
+end
+
+func _shadow(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    sh := op.shadow
+    if sh.inset or sh.color.a <= 0:
+        ret
+    end
+    layers := sh.blur > 0.5 ? 6 : 1
+    repeat layers in i:
+        mut grow := sh.spread
+        if layers > 1:
+            grow = sh.spread + sh.blur * (((i as f64) + 0.5) / (layers as f64) - 0.5)
+        end
+        part := paint.Color {
+            r = sh.color.r,
+            g = sh.color.g,
+            b = sh.color.b,
+            a = layers > 1 ? sh.color.a / 4 : sh.color.a
+        }
+        r := op.radii
+        gr := paint.Radii {
+            top_left_x = r.top_left_x > 0.0 ? math.Max(0.0, r.top_left_x + grow) : 0.0,
+            top_left_y = r.top_left_y > 0.0 ? math.Max(0.0, r.top_left_y + grow) : 0.0,
+            top_right_x = r.top_right_x > 0.0 ? math.Max(0.0, r.top_right_x + grow) : 0.0,
+            top_right_y = r.top_right_y > 0.0 ? math.Max(0.0, r.top_right_y + grow) : 0.0,
+            bottom_right_x = r.bottom_right_x > 0.0 ? math.Max(0.0, r.bottom_right_x + grow) : 0.0,
+            bottom_right_y = r.bottom_right_y > 0.0 ? math.Max(0.0, r.bottom_right_y + grow) : 0.0,
+            bottom_left_x = r.bottom_left_x > 0.0 ? math.Max(0.0, r.bottom_left_x + grow) : 0.0,
+            bottom_left_y = r.bottom_left_y > 0.0 ? math.Max(0.0, r.bottom_left_y + grow) : 0.0
+        }
+        w := op.w + 2.0 * grow
+        h := op.h + 2.0 * grow
+        if w <= 0.0 or h <= 0.0:
+            continue
+        end
+        pushed := _begin_alpha(doc, st, part)
+        _paint_rgb(doc, part, false)
+        _rr(doc, op.x + sh.offset_x - grow, op.y + sh.offset_y - grow, w, h, gr, false)
+        pdf.PaintPath(doc, pdf.Fill)
+        _end_alpha(doc, pushed)
+    end
+end
+
+func _lerp(a: paint.Color, b: paint.Color, t: f64): paint.Color:
+    ret paint.Color {
+        r = (a.r as f64 + ((b.r - a.r) as f64) * t) as int,
+        g = (a.g as f64 + ((b.g - a.g) as f64) * t) as int,
+        b = (a.b as f64 + ((b.b - a.b) as f64) * t) as int,
+        a = (a.a as f64 + ((b.a - a.a) as f64) * t) as int
+    }
+end
+
+func _stop_at(g: paint.Gradient, t: f64): paint.Color:
+    n := g.stops.Len()
+    if n == 0:
+        ret paint.Color {}
+    end
+    mut pos := Vector {} as Vector<f64>
+    repeat n in i:
+        mut p := g.stops[i].pos
+        if p < 0.0:
+            p = n > 1 ? (i as f64) / ((n - 1) as f64) : 0.0
+        end
+        if i > 0 and p < pos[i - 1]:
+            p = pos[i - 1]
+        end
+        pos.Push(p)
+    end
+    mut out := g.stops[n - 1].color
+    if t <= pos[0]:
+        out = g.stops[0].color
+    else t < pos[n - 1]:
+        mut i := 1
+        until i < n and pos[i] < t:
+            i++
+        end
+        span := pos[i] - pos[i - 1]
+        f := span > 0.0001 ? (t - pos[i - 1]) / span : 1.0
+        out = _lerp(g.stops[i - 1].color, g.stops[i].color, f)
+    end
+    pos.Free()
+    ret out
+end
+
+func _gradient(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    g := op.gradient
+    if g.stops.Len() == 0 or op.w <= 0.0 or op.h <= 0.0:
+        ret
+    end
+    pdf.PushState(doc)
+    _rr(doc, op.x, op.y, op.w, op.h, op.radii, false)
+    pdf.ClipPath(doc)
+    steps := 48
+    if g.kind == paint.GradientKind.Linear:
+        rad := g.angle * math.PI / 180.0
+        dx := math.Sin(rad)
+        dy := -math.Cos(rad)
+        length := math.Abs(op.w * dx) + math.Abs(op.h * dy)
+        cx := op.x + op.w / 2.0
+        cy := op.y + op.h / 2.0
+        big := op.w + op.h
+        repeat steps in i:
+            t0 := (i as f64) / (steps as f64)
+            t1 := ((i + 1) as f64) / (steps as f64)
+            s0 := (t0 - 0.5) * length
+            s1 := (t1 - 0.5) * length + (i + 1 < steps ? 0.6 : 0.0)
+            c := _stop_at(g, (t0 + t1) / 2.0)
+            px := -dy
+            py := dx
+            _quad(
+                doc,
+                st,
+                c,
+                cx + dx * s0 + px * big,
+                cy + dy * s0 + py * big,
+                cx + dx * s1 + px * big,
+                cy + dy * s1 + py * big,
+                cx + dx * s1 - px * big,
+                cy + dy * s1 - py * big,
+                cx + dx * s0 - px * big,
+                cy + dy * s0 - py * big
+            )
+        end
+    else g.kind == paint.GradientKind.Radial:
+        rx := math.Max(1.0, g.rx)
+        ry := math.Max(1.0, g.ry)
+        cx := op.x + g.cx
+        cy := op.y + g.cy
+        _quad(
+            doc, st, _stop_at(g, 1.0), op.x, op.y, op.x + op.w, op.y, op.x + op.w, op.y + op.h, op.x, op.y + op.h
+        )
+        mut i := steps - 1
+        until i >= 0:
+            f := ((i + 1) as f64) / (steps as f64)
+            c := _stop_at(g, (i as f64 + 0.5) / (steps as f64))
+            pushed := _begin_alpha(doc, st, c)
+            _paint_rgb(doc, c, false)
+            pdf.MoveTo(doc, cx + rx * f, cy)
+            pdf.CurveTo(doc, cx + rx * f, cy + ry * f * _KAPPA, cx + rx * f * _KAPPA, cy + ry * f, cx, cy + ry * f)
+            pdf.CurveTo(doc, cx - rx * f * _KAPPA, cy + ry * f, cx - rx * f, cy + ry * f * _KAPPA, cx - rx * f, cy)
+            pdf.CurveTo(doc, cx - rx * f, cy - ry * f * _KAPPA, cx - rx * f * _KAPPA, cy - ry * f, cx, cy - ry * f)
+            pdf.CurveTo(doc, cx + rx * f * _KAPPA, cy - ry * f, cx + rx * f, cy - ry * f * _KAPPA, cx + rx * f, cy)
+            pdf.ClosePath(doc)
+            pdf.PaintPath(doc, pdf.Fill)
+            _end_alpha(doc, pushed)
+            i--
+        end
+    else:
+        c := _stop_at(g, 0.5)
+        _quad(doc, st, c, op.x, op.y, op.x + op.w, op.y, op.x + op.w, op.y + op.h, op.x, op.y + op.h)
+    end
+    pdf.PopState(doc)
+end
+
+func _image_id(doc &: pdf.Document, st &: _St, cv: paint.Canvas): int:
+    key := (cv.pixels as i64) ^ ((cv.width as i64) << 48) ^ ((cv.height as i64) << 56)
+    repeat st.keys.Len() in i:
+        if st.keys.Get(i) == key:
+            ret st.ids.Get(i)
+        end
+    end
+    mut img := paint.ToImage(cv)
+    id := pdf.AddImage(doc, img)
+    image.Free(img)
+    st.keys.Push(key)
+    st.ids.Push(id)
+    ret id
+end
+
+func _draw_image(doc &: pdf.Document, st &: _St, op: ui.PaintOp):
+    if op.image.pixels == null or op.w <= 0.0 or op.h <= 0.0:
+        ret
+    end
+    id := _image_id(doc, st, op.image)
+    if id < 0:
+        ret
+    end
+    a := _alpha(st) * op.opacity
+    if a < 0.998:
+        pdf.PushState(doc)
+        pdf.SetAlpha(doc, a, a)
+    end
+    if op.kind == ui.OpImage:
+        pdf.DrawImage(doc, id, op.x, op.y, op.w, op.h)
+    else:
+        pdf.PushState(doc)
+        pdf.MoveTo(doc, op.x, op.y)
+        pdf.LineTo(doc, op.x + op.w, op.y)
+        pdf.LineTo(doc, op.x + op.w, op.y + op.h)
+        pdf.LineTo(doc, op.x, op.y + op.h)
+        pdf.ClosePath(doc)
+        pdf.ClipPath(doc)
+        mut y := op.tile_y
+        until y < op.y + op.h:
+            mut x := op.tile_x
+            until x < op.x + op.w:
+                pdf.DrawImage(doc, id, x, y, op.tile_w, op.tile_h)
+                x += op.tile_w
+            end
+            y += op.tile_h
+        end
+        pdf.PopState(doc)
+    end
+    if a < 0.998:
+        pdf.PopState(doc)
+    end
+end
+
+func _path(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    pushed := _begin_alpha(doc, st, op.color)
+    _paint_rgb(doc, op.color, not op.fill)
+    mut pi := 0
+    mut cx := 0.0
+    mut cy := 0.0
+    repeat op.verbs.Len() in vi:
+        v := op.verbs[vi]
+        if v == 0:
+            cx = op.points[pi]
+            cy = op.points[pi + 1]
+            pdf.MoveTo(doc, cx, cy)
+            pi += 2
+        else v == 1:
+            cx = op.points[pi]
+            cy = op.points[pi + 1]
+            pdf.LineTo(doc, cx, cy)
+            pi += 2
+        else v == 2:
+            qx := op.points[pi]
+            qy := op.points[pi + 1]
+            ex := op.points[pi + 2]
+            ey := op.points[pi + 3]
+            pdf.CurveTo(
+                doc,
+                cx + (qx - cx) * 2.0 / 3.0,
+                cy + (qy - cy) * 2.0 / 3.0,
+                ex + (qx - ex) * 2.0 / 3.0,
+                ey + (qy - ey) * 2.0 / 3.0,
+                ex,
+                ey
+            )
+            cx = ex
+            cy = ey
+            pi += 4
+        else v == 3:
+            pdf.CurveTo(
+                doc,
+                op.points[pi],
+                op.points[pi + 1],
+                op.points[pi + 2],
+                op.points[pi + 3],
+                op.points[pi + 4],
+                op.points[pi + 5]
+            )
+            cx = op.points[pi + 4]
+            cy = op.points[pi + 5]
+            pi += 6
+        else:
+            pdf.ClosePath(doc)
+        end
+    end
+    if op.fill:
+        pdf.PaintPath(doc, pdf.Fill)
+    else:
+        pdf.SetLineWidth(doc, op.stroke.width)
+        if op.stroke.dash > 0.0:
+            pdf.SetDash(doc, op.stroke.dash, op.stroke.gap)
+        end
+        pdf.PaintPath(doc, pdf.Stroke)
+    end
+    _end_alpha(doc, pushed)
+end
+
+func _glyphs(doc &: pdf.Document, st &: _St, op: ui.PaintOp):
+    id := pdf.AddFontFace(doc, op.font)
+    if id < 0:
+        st.skipped++
+        ret
+    end
+    pushed := _begin_alpha(doc, st, op.color)
+    _paint_rgb(doc, op.color, false)
+    pdf.DrawGlyphs(doc, id, op.size, op.ids, op.xs, op.ys, op.texts)
+    _end_alpha(doc, pushed)
+end
+
+func _span(op: ui.PaintOp, lo &: f64, hi &: f64): bool:
+    switch op.kind:
+        ui.OpFill, ui.OpBorder, ui.OpGradient, ui.OpImage, ui.OpImageTiled, ui.OpLink:
+            lo = op.y
+            hi = op.y + op.h
+            ret true
+        end
+        ui.OpOutline, ui.OpShadow:
+            lo = op.y - 4096.0
+            hi = op.y + op.h + 4096.0
+            ret false
+        end
+        ui.OpGlyphs:
+            lo = 1.0e30
+            hi = -1.0e30
+            each y in op.ys:
+                if y < lo:
+                    lo = y
+                end
+                if y > hi:
+                    hi = y
+                end
+            end
+            lo -= op.size * 1.5
+            hi += op.size * 0.6
+            ret true
+        end
+    end
+    ret false
+end
+
+func _visible(st: _St, op: ui.PaintOp): bool:
+    if st.depth > 0:
+        ret true
+    end
+    mut lo := 0.0
+    mut hi := 0.0
+    if not _span(op, lo, hi):
+        if op.kind == ui.OpOutline or op.kind == ui.OpShadow:
+            ret op.y - 400.0 < st.y1 and op.y + op.h + 400.0 > st.y0
+        end
+        ret true
+    end
+    ret hi >= st.y0 - 1.0 and lo <= st.y1 + 1.0
+end
+
+func _page_of(st: _St, y: f64): int:
+    mut p := 0
+    repeat st.starts.Len() in i:
+        if st.starts[i] <= y + 0.01:
+            p = i
+        end
+    end
+    ret p
+end
+
+func _link(doc &: pdf.Document, st: _St, op: ui.PaintOp):
+    top := op.y
+    bottom := op.y + op.h
+    if bottom <= st.y0 or top >= st.y1:
+        ret
+    end
+    t := math.Max(top, st.y0)
+    b := math.Min(bottom, st.y1)
+    x := st.margin + op.x * _PX
+    y := st.margin + (t - st.y0) * _PX
+    w := op.w * _PX
+    h := (b - t) * _PX
+    target := op.text
+    if target.Len() > 0 and target.Substr(0, 1) == "#":
+        name := target.Substr(1, target.Len() - 1)
+        repeat st.anchors.Len() in i:
+            if st.anchors[i] == name:
+                ay := st.anchor_y[i]
+                pg := _page_of(st, ay)
+                pdf.AddPageLink(doc, x, y, w, h, pg, st.margin + (ay - st.starts[pg]) * _PX)
+                ret
+            end
+        end
+        ret
+    end
+    pdf.AddLink(doc, x, y, w, h, target)
+end
+
+func _choose_breaks(rec: ui.PageRecord, page_px: f64, starts &: Vector<f64>):
+    starts.Push(0.0)
+    mut y0 := 0.0
+    mut guard := 0
+    until y0 + page_px < rec.height - 0.5 and guard < 5000:
+        guard++
+        mut cut := y0 + page_px
+        mut moved := true
+        mut rounds := 0
+        until moved and rounds < 64:
+            moved = false
+            rounds++
+            each op in rec.ops:
+                if op.kind != ui.OpKeep:
+                    continue
+                end
+                if op.y > y0 + 1.0 and op.y < cut - 0.01 and op.y + op.h > cut + 0.01:
+                    cut = op.y
+                    moved = true
+                end
+            end
+        end
+        if cut <= y0 + page_px * 0.1:
+            cut = y0 + page_px
+        end
+        starts.Push(cut)
+        y0 = cut
+    end
+end
+
+func _clip_op(doc &: pdf.Document, op: ui.PaintOp):
+    pdf.PushState(doc)
+    _rr(doc, op.x, op.y, op.w, op.h, op.radii, false)
+    pdf.ClipPath(doc)
+end
+
+func _run_page(doc &: pdf.Document, st &: _St, rec: ui.PageRecord, opts: Options):
+    pdf.PushState(doc)
+    aw := opts.page_width - 2.0 * opts.margin
+    pdf.MoveTo(doc, opts.margin, opts.margin)
+    pdf.LineTo(doc, opts.margin + aw, opts.margin)
+    pdf.LineTo(doc, opts.margin + aw, opts.margin + (st.y1 - st.y0) * _PX)
+    pdf.LineTo(doc, opts.margin, opts.margin + (st.y1 - st.y0) * _PX)
+    pdf.ClosePath(doc)
+    pdf.ClipPath(doc)
+    pdf.Concat(doc, _PX, 0.0, 0.0, _PX, opts.margin, opts.margin - st.y0 * _PX)
+    st.depth = 0
+    st.alphas = Vector {} as Vector<f64>
+    each op in rec.ops:
+        switch op.kind:
+            ui.OpClip:
+                _clip_op(doc, op)
+                break
+            end
+            ui.OpClipEnd:
+                pdf.PopState(doc)
+                break
+            end
+            ui.OpTransform:
+                pdf.PushState(doc)
+                t := op.transform
+                pdf.Concat(doc, t.a, t.b, t.c, t.d, t.e, t.f)
+                st.depth++
+                break
+            end
+            ui.OpTransformEnd:
+                pdf.PopState(doc)
+                st.depth--
+                break
+            end
+            ui.OpLayer:
+                st.alphas.Push(op.opacity)
+                break
+            end
+            ui.OpLayerEnd:
+                if st.alphas.Len() > 0:
+                    st.alphas.Pop()
+                end
+                break
+            end
+            else:
+                if not _visible(st, op):
+                    break
+                end
+                switch op.kind:
+                    ui.OpFill: _fill(doc, st, op) break end
+                    ui.OpBorder: _border(doc, st, op) break end
+                    ui.OpOutline: _outline(doc, st, op) break end
+                    ui.OpShadow: _shadow(doc, st, op) break end
+                    ui.OpGradient: _gradient(doc, st, op) break end
+                    ui.OpImage, ui.OpImageTiled: _draw_image(doc, st, op) break end
+                    ui.OpPath: _path(doc, st, op) break end
+                    ui.OpGlyphs: _glyphs(doc, st, op) break end
+                    ui.OpLink: break end
+                    else: break end
+                end
+                break
+            end
+        end
+    end
+    pdf.PopState(doc)
+    each op in rec.ops:
+        if op.kind == ui.OpLink:
+            _link(doc, st, op)
+        end
+    end
+end
+
+@en "FromRecord"
+@fa "از ثبت صفحه"
+pub func FromRecord(rec: ui.PageRecord, opts: Options): pdf.Document:
+    mut doc := pdf.NewDocument()
+    if opts.title.Len() > 0:
+        pdf.SetTitle(doc, opts.title)
+    end
+    if opts.author.Len() > 0:
+        pdf.SetAuthor(doc, opts.author)
+    end
+    pdf.SetCreator(doc, "Salam pdf.render")
+    if not rec.ok:
+        doc.error = "the page could not be laid out"
+        ret doc
+    end
+    mut st := _St {}
+    st.margin = opts.margin
+    each op in rec.ops:
+        if op.kind == ui.OpAnchor:
+            st.anchors.Push(op.text)
+            st.anchor_y.Push(op.y)
+        end
+    end
+    ch := opts.page_height - 2.0 * opts.margin
+    page_px := ch / _PX
+    _choose_breaks(rec, page_px, st.starts)
+    n := st.starts.Len()
+    repeat n in i:
+        st.y0 = st.starts[i]
+        st.y1 = i + 1 < n ? st.starts[i + 1] : math.Max(rec.height, st.y0 + 1.0)
+        st.page = i
+        _ := pdf.AddPage(doc, opts.page_width, opts.page_height)
+        _run_page(doc, st, rec, opts)
+    end
+    ret doc
+end
+
+@en "FromPage"
+@fa "از صفحه"
+pub func FromPage(
+    patches: func () Vector<ui.Patch>, view: func (ui.Builder), opts: Options
+): pdf.Document:
+    aw := opts.page_width - 2.0 * opts.margin
+    ch := opts.page_height - 2.0 * opts.margin
+    width := math.MaxI(64, math.Floor(aw / _PX) as int)
+    height := math.MaxI(64, math.Floor(ch / _PX) as int)
+    rec := ui.RecordPage(patches, view, width, height)
+    ret FromRecord(rec, opts)
+end
+
+@en "SavePage"
+@fa "ذخیره صفحه"
+pub func SavePage(
+    path: str, patches: func () Vector<ui.Patch>, view: func (ui.Builder), opts: Options
+): bool:
+    mut doc := FromPage(patches, view, opts)
+    ok := pdf.Save(doc, path)
+    pdf.Free(doc)
+    ret ok
+end

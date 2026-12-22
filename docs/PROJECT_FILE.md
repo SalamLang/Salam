@@ -94,6 +94,13 @@ orientation and category come from `[app]`.
 | `precache`         | more files or folders of the output to save for offline use                   |
 | `offline`          | a path to show when a page that was not saved is opened offline               |
 | `maskable_icon`    | a second PNG icon, with a margin, that the system may crop to its own shape   |
+| `icons`            | PNG files for the manifest, such as `["icon-96.png", "icon-512.png"]`         |
+
+With no `icons`, a square PNG `icon` in `[app]` of 512 pixels or more is
+shrunk by area averaging to 48, 72, 96, 128, 144, 152, 192, 256, 384 and 512
+pixels (a size above the source is never made), and `maskable_icon` to 192
+and 512. With `icons`, the build copies exactly those files, one entry for each
+size, and makes none. Every icon is kept by the service worker for offline use.
 
 The worker saves the pages, scripts and styles of the build. With a connection
 every page still comes from the network, so a visitor never gets an old page

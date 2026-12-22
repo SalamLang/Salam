@@ -61,6 +61,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _scan_until := 0 as i64
     mut _scan_serial := 0 as u32
     mut _scan_path := ""
+    mut _scan_filter := ""
     mut _adapters := Vector {} as Vector<_Adapter>
     mut _devices := Vector {} as Vector<_Device>
     mut _services := Vector {} as Vector<_Node>
@@ -82,6 +83,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         pub rssi: int = 0
         pub near: bool = false
         pub paired: bool = false
+        pub uuids: str = ""
         pub connected: bool = false
         pub resolved: bool = false
         pub closing: bool = false
@@ -581,8 +583,27 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _gone()
     end
 
+    func _wanted(d: _Device): bool:
+        if _scan_filter == "":
+            ret true
+        end
+        wanted := _scan_filter.Split("|")
+        defer wanted.FreeAll()
+        each w in wanted:
+            if w != "":
+                needle := "|" + w + "|"
+                hit := str.Contains(d.uuids, needle)
+                mem.Free(needle as void*)
+                if hit:
+                    ret true
+                end
+            end
+        end
+        ret false
+    end
+
     func _remember(d: _Device):
-        if _scan_until == 0:
+        if _scan_until == 0 or not _wanted(d):
             ret
         end
         repeat _found.Len() in i:
@@ -846,6 +867,24 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _settle(i)
     end
 
+    func _uuid_list(v: dbus.Value): str:
+        mut b := str.NewBuilder()
+        str.BufAppend(b, "|")
+        mut count := 0
+        each u in v.items:
+            if count < 64 and u.sig == "s" and u.s.Len() <= 36:
+                low := u.s.Lower()
+                str.BufAppend(b, low)
+                mem.Free(low as void*)
+                str.BufAppend(b, "|")
+                count++
+            end
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
     func _read_device(path: str, props: dbus.Value, fresh: bool):
         mut at := _device_at(path)
         if at < 0:
@@ -867,6 +906,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         if _prop(props, "Paired", "b", v):
             d.paired = v.n != 0
+        end
+        if _prop(props, "UUIDs", "as", v):
+            _drop(d.uuids)
+            d.uuids = _uuid_list(v)
         end
         heard := _prop(props, "RSSI", "n", v)
         if heard:
@@ -1286,9 +1329,17 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Scan"
     @fa "جستجو"
     pub func Scan(seconds: int): bool:
+        ret ScanFor("", seconds)
+    end
+
+    @en "ScanFor"
+    @fa "جستجوی ویژه"
+    pub func ScanFor(filter: str, seconds: int): bool:
         if State() != 3:
             ret false
         end
+        _drop(_scan_filter)
+        _scan_filter = filter == "" ? "" : str.Clone(filter)
         if _scan_until != 0:
             _stop()
         end
@@ -1309,6 +1360,18 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         mut filter := dbus.Dict("s", "v")
         filter.Put(dbus.String("Transport"), dbus.Variant(dbus.String("le")))
+        if _scan_filter != "":
+            mut wanted := Vector {} as Vector<str>
+            parts := _scan_filter.Split("|")
+            each w in parts:
+                if w != "":
+                    wanted.Push(w)
+                end
+            end
+            filter.Put(dbus.String("UUIDs"), dbus.Variant(dbus.StringArray(wanted)))
+            wanted.Free()
+            parts.FreeAll()
+        end
         mut args := _none()
         args.Push(filter)
         _n := _send(a.path, _adapter_iface, "SetDiscoveryFilter", args, _op_ms, (_a: dbus.Answer): end)

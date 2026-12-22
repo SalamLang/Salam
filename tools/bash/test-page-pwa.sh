@@ -43,6 +43,9 @@ sed -i.bak 's/"#0a7d4f"/"#0a7d50"/; s/"#ffffff"/"#fffffe"/' site/salam.toml
 build two sw.js manifest.webmanifest
 sed -i.bak 's/^pwa = true/pwa = false/' site/salam.toml
 build off sw.js
+cp one/app-icon-96.png site/small.png
+sed -i.bak 's/^pwa = false/pwa = true\nicons = ["small.png", "icon.png"]/' site/salam.toml
+build icons sw.js manifest.webmanifest app-icon-96.png app-icon-512.png
 sed -i.bak '/^\[web\]/,$d' site/salam.toml
 build plain
 

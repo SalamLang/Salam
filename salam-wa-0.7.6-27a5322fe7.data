@@ -145054,6 +145054,199 @@ end
 pub func Feed(text: str, final: bool):
 _heard(text, final)
 end
+@en "SynthEngine"
+@fa "موتور ساخت صدا"
+pub func SynthEngine(): str:
+ret _os_synth_engine()
+end
+@en "CanSynthesize"
+@fa "توان ساخت صدا"
+pub func CanSynthesize(): bool:
+ret _os_synth_engine().Len() > 0
+end
+@en "SynthVoices"
+@fa "گویندگان موتور ساخت صدا"
+pub func SynthVoices(): Vector<Voice>:
+ret _os_synth_voices()
+end
+@en "SynthVoicesFor"
+@fa "گویندگان ساخت صدا برای زبان"
+pub func SynthVoicesFor(language: str): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+each v in _os_synth_voices():
+if MatchesLanguage(v.language, language):
+out.Push(v)
+end
+end
+ret out
+end
+@en "Synthesize"
+@fa "ساخت صدا"
+pub func Synthesize(text: str, options: Options, path: str): bool:
+if str.Trim(text).Len() == 0 or path.Len() == 0:
+ret false
+end
+ret _os_synth(text, Options {
+language = _dashed(options.language),
+voice = options.voice,
+rate = _clamp(options.rate, 0.1, 10.0),
+pitch = _clamp(options.pitch, 0.0, 2.0),
+volume = _clamp(options.volume, 0.0, 1.0)
+}, path)
+end
+package speech
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS):
+import mem
+import os
+import os.process
+import str
+func _program(name: str): str:
+sep := SALAM_OS_WINDOWS ? ";" : ":"
+tail := SALAM_OS_WINDOWS ? ".exe" : ""
+each folder in os.Env("PATH").Split(sep):
+path := folder + "/" + name + tail
+if folder.Len() > 0 and os.Exists(path):
+ret path
+end
+end
+ret ""
+end
+func _engine_path(): str:
+mut found := _program("espeak-ng")
+if found.Len() == 0:
+found = _program("espeak")
+end
+if found.Len() == 0:
+found = _program("piper")
+end
+ret found
+end
+func _is_piper(path: str): bool:
+ret path.EndsWith("piper") or path.EndsWith("piper.exe")
+end
+func _tag_stem(language: str): str:
+tag := _tag(language)
+n := _stem(tag)
+out := tag.Substr(0, n)
+mem.Free(tag as void*)
+ret out
+end
+func _os_synth_engine(): str:
+path := _engine_path()
+if path.Len() == 0:
+ret ""
+end
+if _is_piper(path):
+ret "piper"
+end
+ret path.EndsWith("espeak") or path.EndsWith("espeak.exe") ? "espeak" : "espeak-ng"
+end
+func _models(): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+folder := os.Env("PIPER_VOICES")
+if folder.Len() == 0:
+ret out
+end
+each name in os.ListDir(folder):
+if name.EndsWith(".onnx"):
+id := name.Substr(0, name.Len() - 5)
+at := id.Find("-")
+lang := at > 0 ? id.Substr(0, at) : id.Copy()
+out.Push(Voice { id = folder + "/" + name, name = id, language = str.Replace(lang, "_", "-") })
+end
+end
+ret out
+end
+func _os_synth_voices(): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+path := _engine_path()
+if path.Len() == 0:
+ret out
+end
+if _is_piper(path):
+ret _models()
+end
+mut args := Vector {} as Vector<str>
+args.Push("--voices")
+r := process.RunTimeout(path, args, "", 8000)
+args.Free()
+if r.started and r.status.Success():
+mut first := true
+each line in r.stdout.Split("\n"):
+f := str.Fields(line)
+if first:
+first = false
+else f.Len() >= 5:
+out.Push(Voice { id = f.Get(4), name = f.Get(3), language = f.Get(1) })
+end
+end
+end
+r.Free()
+ret out
+end
+func _os_synth(text: str, o: Options, path: str): bool:
+engine := _engine_path()
+if engine.Len() == 0:
+ret false
+end
+_gone := os.Remove(path)
+mut args := Vector {} as Vector<str>
+mut feed := ""
+if _is_piper(engine):
+mut model := o.voice.Len() > 0 ? o.voice : os.Env("PIPER_MODEL")
+if model.Len() == 0:
+each m in _models():
+if model.Len() == 0 and MatchesLanguage(m.language, o.language):
+model = m.id
+end
+end
+end
+if model.Len() == 0:
+args.Free()
+ret false
+end
+args.Push("--model")
+args.Push(model)
+args.Push("--output_file")
+args.Push(path)
+args.Push("--length_scale")
+args.Push(str.FromFloat(1.0 / o.rate))
+feed = text
+else:
+voice := o.voice.Len() > 0 ? o.voice : _tag_stem(o.language)
+if voice.Len() > 0:
+args.Push("-v")
+args.Push(voice)
+end
+args.Push("-s")
+args.Push(str.FromInt((175.0 * o.rate) as int))
+args.Push("-p")
+args.Push(str.FromInt((50.0 * o.pitch) as int))
+args.Push("-a")
+args.Push(str.FromInt((100.0 * o.volume) as int))
+args.Push("-w")
+args.Push(path)
+args.Push("--")
+args.Push(text)
+end
+r := process.RunTimeout(engine, args, feed, 120000)
+args.Free()
+ok := r.started and r.status.Success() and os.Exists(path)
+r.Free()
+ret ok
+end
+end
+if defined(SALAM_JS) or SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+func _os_synth_engine(): str:
+ret ""
+end
+func _os_synth_voices(): Vector<Voice>:
+ret Vector {} as Vector<Voice>
+end
+func _os_synth(_text: str, _o: Options, _path: str): bool:
+ret false
+end
+end
 package speech
 if defined(SALAM_JS):
 import dom
@@ -237307,7 +237500,7 @@ pub meta: bool = false
 pub valid: bool = false
 end
 @en "Registration"
-@fa "ثبت"
+@fa "نتیجه‌ثبت"
 pub struct Registration:
 @en "id"
 @fa "شناسه"
@@ -491695,6 +491888,20 @@ func epoll_wait(epfd: int, events: void *, maxevents: int, timeout: int): int
 func sysconf(name: int): size
 func poll(fds: void *, nfds: usize, timeout: int): int
 end
+else SALAM_OS_MAC:
+extern:
+func kqueue(): int
+func kevent(
+kq: int,
+changelist: void *,
+nchanges: int,
+eventlist: void *,
+nevents: int,
+timeout: void *
+): int
+func sysconf(name: int): size
+func poll(fds: void *, nfds: usize, timeout: int): int
+end
 end
 const _EV_MAX := 65536
 const _EV_MAX_WORKERS := 1024
@@ -491785,6 +491992,56 @@ n = sysconf(97) as int
 else:
 n = sysconf(84) as int
 end
+if n < 2: ret 2 end
+if n > 64: ret 64 end
+ret n
+end
+else SALAM_OS_MAC:
+func _ev_supported(): bool:
+ret os.Env("SALAM_HTTP_EVENTS") == "1"
+end
+func _ev_size(): int: ret 32 end
+func _ev_off(): int: ret 24 end
+func _ep_create(): int: ret kqueue() end
+func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
+if op != 1: ret -1 end
+kp := buf as i64 *
+kp[0] = fd
+kp[1] = (65535 | (33 << 16)) as i64
+kp[2] = 0 as i64
+kp[3] = cid as i64
+if kevent(epfd, buf, 1, null, 0, null) != 0: ret -1 end
+ret 0
+end
+func _ep_wait(epfd: int, buf: void *, max: int, timeout: int): int:
+ts := mem.Allocate(16 as u64)
+tp := ts as i64 *
+tp[0] = (timeout / 1000) as i64
+tp[1] = ((timeout % 1000) * 1000000) as i64
+n := kevent(epfd, null, 0, buf, max, ts)
+mem.Free(ts)
+ret n
+end
+func _ev_readable(fd: i64, buf: void *): bool:
+pf := buf as i32 *
+pf[0] = fd as i32
+pf[1] = 1 as i32
+ret poll(buf, 1 as usize, 0) > 0
+end
+func _ev_writable(fd: i64, buf: void *): bool:
+pf := buf as i32 *
+pf[0] = fd as i32
+pf[1] = 4 as i32
+ret poll(buf, 1 as usize, 0) > 0
+end
+func _ev_hung_up(fd: i64, buf: void *): bool:
+pf := buf as i32 *
+pf[0] = fd as i32
+pf[1] = 0 as i32
+ret poll(buf, 1 as usize, 0) > 0
+end
+func _ev_cpus(): int:
+n := sysconf(58) as int
 if n < 2: ret 2 end
 if n > 64: ret 64 end
 ret n
@@ -492027,7 +492284,7 @@ scratch := mem.Allocate((_RD_CHUNK + 1) as u64)
 esz := _ev_size()
 eoff := _ev_off()
 ev := mem.AllocateZeroed((esz * _EV_BATCH) as u64)
-ctl := mem.AllocateZeroed(16 as u64)
+ctl := mem.AllocateZeroed(64 as u64)
 busy := _evp(_ev_busy, 0)
 workers := _evp(_ev_workers, 0)
 until 1 == 1:
@@ -492055,7 +492312,7 @@ end
 end
 end
 func _ev_sweeper(_unused: i64):
-probe := mem.AllocateZeroed(16 as u64)
+probe := mem.AllocateZeroed(64 as u64)
 until 1 == 1:
 sync.SleepMs(1000)
 now := sync.NowMs()
@@ -494844,7 +495101,7 @@ func _accept_loop(packed: i64):
 slot := _srv_slot_of(packed)
 lfd := _srv_fd_of(packed)
 events := _ev_start()
-ctl := mem.AllocateZeroed(16 as u64)
+ctl := mem.AllocateZeroed(64 as u64)
 until 1 == 1:
 cfd := _net_accept(lfd)
 if cfd >= 0:
@@ -565971,7 +566228,11 @@ end
 @en "Scope"
 @fa "دامنه"
 pub enum Scope:
+@en "User"
+@fa "کاربر"
 User
+@en "System"
+@fa "سیستم"
 System
 end
 @en "Entry"
@@ -581595,7 +581856,11 @@ end
 @en "Kind"
 @fa "نوع"
 pub enum Kind:
+@en "UserAgent"
+@fa "عامل‌کاربر"
 UserAgent
+@en "SystemService"
+@fa "سرویس‌سیستمی"
 SystemService
 end
 @en "Spec"
@@ -584910,6 +585175,1588 @@ if kind == REG_BINARY: ret "REG_BINARY" end
 if kind == REG_DWORD: ret "REG_DWORD" end
 if kind == REG_QWORD: ret "REG_QWORD" end
 ret "REG_UNKNOWN"
+end
+package pdf
+import str
+import mem
+import fs
+import compress
+import gui.typeset
+import bidi
+const _SFNT_TTF := 0x00010000
+const _SFNT_TRUE := 0x74727565
+struct _Glyph:
+pub gid: int = 0
+pub xa: int = 0
+pub xo: int = 0
+pub yo: int = 0
+pub text: str = ""
+end
+func _stdw(list: str): Vector<int>:
+mut out := Vector {} as Vector<int>
+parts := list.Split(" ")
+each p in parts:
+out.Push(str.ToInt(p) as int)
+end
+parts.Free()
+ret out
+end
+func _std_widths(name: str): Vector<int>:
+if name == "Helvetica" or name == "Helvetica-Oblique":
+ret _stdw(
+"278 278 355 556 556 889 667 222 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 222 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584",
+)
+else name == "Helvetica-Bold" or name == "Helvetica-BoldOblique":
+ret _stdw(
+"278 333 474 556 556 889 722 278 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 584 584 584 611 975 722 722 722 722 667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 667 667 611 333 278 333 584 556 278 556 611 556 611 556 333 611 611 278 278 556 278 889 611 611 611 611 389 556 333 611 556 778 556 556 500 389 280 389 584",
+)
+else name == "Times-Roman":
+ret _stdw(
+"250 333 408 500 500 833 778 333 333 333 500 564 250 333 250 278 500 500 500 500 500 500 500 500 500 500 278 278 564 564 564 444 921 722 667 667 722 611 556 722 722 333 389 722 611 889 722 722 556 722 667 556 611 722 722 944 722 722 611 333 278 333 469 500 333 444 500 444 500 444 333 500 500 278 278 500 278 778 500 500 500 500 333 389 278 500 500 722 500 500 444 480 200 480 541",
+)
+else name == "Times-Bold":
+ret _stdw(
+"250 333 555 500 500 1000 833 333 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 570 570 500 930 722 667 722 722 667 611 778 778 389 500 778 667 944 722 778 611 778 722 556 667 722 722 1000 722 722 667 333 278 333 581 500 333 500 556 444 556 444 333 500 556 278 333 556 278 833 556 500 556 556 444 389 333 556 500 722 500 500 444 394 220 394 520",
+)
+else name == "Courier" or name == "Courier-Bold" or name == "Courier-Oblique" or name == "Courier-BoldOblique":
+mut out := Vector {} as Vector<int>
+repeat 95:
+out.Push(600)
+end
+ret out
+end
+ret Vector {}
+end
+func _ps_name(tt: typeset.Font): str:
+fam := typeset.FamilyName(tt)
+mut sb := str.NewBuilder()
+cps := str.CodePoints(fam)
+each cp in cps:
+if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122):
+str.BufAppendChar(sb, cp)
+end
+end
+cps.Free()
+mut name := str.BufStr(sb)
+str.BufFree(sb)
+if name.Len() == 0:
+name = "Font"
+end
+ret name
+end
+inline func _u8at(p: u8*, o: int): int:
+ret p[o] as int
+end
+func _be16(p: u8*, o: int): int:
+ret (_u8at(p, o) << 8) | _u8at(p, o + 1)
+end
+func _be32(p: u8*, o: int): int:
+ret (_be16(p, o) << 16) | _be16(p, o + 2)
+end
+func _se16(p: u8*, o: int): int:
+v := _be16(p, o)
+if v >= 32768:
+ret v - 65536
+end
+ret v
+end
+func _find_table(p: u8*, n: int, tag: str, len &: int): int:
+count := _be16(p, 4)
+tb := tag as u8*
+mut i := 0
+until i < count:
+rec := 12 + i * 16
+if rec + 16 > n:
+break
+end
+if p[rec] == tb[0] and p[rec + 1] == tb[1] and p[rec + 2] == tb[2] and p[rec + 3] == tb[3]:
+off := _be32(p, rec + 8)
+len = _be32(p, rec + 12)
+if off < 0 or len < 0 or off + len > n:
+ret -1
+end
+ret off
+end
+i++
+end
+len = 0
+ret -1
+end
+func _push16(b &: compress.ByteBuf, v: int):
+compress.BufPush(b, (v >> 8) & 255)
+compress.BufPush(b, v & 255)
+end
+func _push32(b &: compress.ByteBuf, v: int):
+compress.BufPushU32(b, v)
+end
+func _copy_table(p: u8*, off: int, len: int): compress.ByteBuf:
+mut b := compress.NewByteBuf()
+compress.BufPushBytes(b, (p as i64 + off as i64) as void*, len)
+ret b
+end
+func _pad4(b &: compress.ByteBuf):
+until b.len % 4 == 0:
+compress.BufPush(b, 0)
+end
+end
+func _checksum(b: compress.ByteBuf): int:
+mut sum := 0 as i64
+mut i := 0
+until i < b.len:
+mut w := 0 as i64
+repeat 4 in k:
+w = (w << 8) | (compress.BufGet(b, i + k) as i64)
+end
+sum = (sum + w) & (0xFFFFFFFF as i64)
+i += 4
+end
+ret sum as int
+end
+func _glyph_range(p: u8*, loca: int, fmt: int, glyf_len: int, g: int, start &: int, end_ &: int):
+if fmt == 0:
+start = _be16(p, loca + g * 2) * 2
+end_ = _be16(p, loca + g * 2 + 2) * 2
+else:
+start = _be32(p, loca + g * 4)
+end_ = _be32(p, loca + g * 4 + 4)
+end
+if start < 0 or end_ < start or end_ > glyf_len:
+start = 0
+end_ = 0
+end
+end
+func _subset_ttf(tt: typeset.Font, gids: Vector<int>): compress.ByteBuf:
+mut empty := compress.NewByteBuf()
+p := tt.data as u8*
+n := tt.size
+mut hl := 0
+mut ll := 0
+mut gl := 0
+mut ml := 0
+mut hh := 0
+mut hm := 0
+head := _find_table(p, n, "head", hl)
+hhea := _find_table(p, n, "hhea", hh)
+maxp := _find_table(p, n, "maxp", ml)
+hmtx := _find_table(p, n, "hmtx", hm)
+loca := _find_table(p, n, "loca", ll)
+glyf := _find_table(p, n, "glyf", gl)
+if head < 0 or hhea < 0 or maxp < 0 or hmtx < 0 or loca < 0 or glyf < 0 or hl < 54:
+ret empty
+end
+sfnt := _be32(p, 0)
+if sfnt != _SFNT_TTF and sfnt != _SFNT_TRUE:
+ret empty
+end
+ng := _be16(p, maxp + 4)
+fmt := _se16(p, head + 50)
+if ng <= 0 or (fmt == 0 and ll < (ng + 1) * 2) or (fmt != 0 and ll < (ng + 1) * 4):
+ret empty
+end
+mut keep := Vector {} as Vector<bool>
+repeat ng:
+keep.Push(false)
+end
+mut stack := Vector {} as Vector<int>
+keep.Set(0, true)
+stack.Push(0)
+each g in gids:
+if g > 0 and g < ng and not keep.Get(g):
+keep.Set(g, true)
+stack.Push(g)
+end
+end
+until stack.Len() == 0:
+g := stack.Get(stack.Len() - 1)
+stack.Pop()
+mut s := 0
+mut e := 0
+_glyph_range(p, loca, fmt, gl, g, s, e)
+if e - s >= 10 and _se16(p, glyf + s) < 0:
+mut o := glyf + s + 10
+until true:
+if o + 4 > glyf + e:
+break
+end
+flags := _be16(p, o)
+sub := _be16(p, o + 2)
+if sub < ng and not keep.Get(sub):
+keep.Set(sub, true)
+stack.Push(sub)
+end
+o += 4
+if (flags & 1) != 0:
+o += 4
+else:
+o += 2
+end
+if (flags & 8) != 0:
+o += 2
+else (flags & 0x40) != 0:
+o += 4
+else (flags & 0x80) != 0:
+o += 8
+end
+if (flags & 0x20) == 0:
+break
+end
+end
+end
+end
+stack.Free()
+mut nglyf := compress.NewByteBuf()
+mut nloca := compress.NewByteBuf()
+repeat ng in g:
+_push32(nloca, nglyf.len)
+if keep.Get(g):
+mut s := 0
+mut e := 0
+_glyph_range(p, loca, fmt, gl, g, s, e)
+if e > s:
+compress.BufPushBytes(nglyf, (p as i64 + (glyf + s) as i64) as void*, e - s)
+_pad4(nglyf)
+end
+end
+end
+_push32(nloca, nglyf.len)
+keep.Free()
+mut nhead := _copy_table(p, head, hl)
+compress.BufSet(nhead, 8, 0)
+compress.BufSet(nhead, 9, 0)
+compress.BufSet(nhead, 10, 0)
+compress.BufSet(nhead, 11, 0)
+compress.BufSet(nhead, 50, 0)
+compress.BufSet(nhead, 51, 1)
+mut tags := Vector {} as Vector<str>
+mut bufs := Vector {} as Vector<compress.ByteBuf>
+names := [
+"cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"
+]
+each tag in names:
+mut b := compress.NewByteBuf()
+mut tl := 0
+mut have := true
+if tag == "glyf":
+b = nglyf
+else tag == "head":
+b = nhead
+else tag == "loca":
+b = nloca
+else:
+off := _find_table(p, n, tag, tl)
+if off < 0:
+have = false
+else:
+b = _copy_table(p, off, tl)
+end
+end
+if have:
+tags.Push(tag)
+bufs.Push(b)
+end
+end
+count := tags.Len()
+mut out := compress.NewByteBuf()
+_push32(out, _SFNT_TTF)
+_push16(out, count)
+mut pw := 1
+mut lg := 0
+until pw * 2 > count:
+pw *= 2
+lg++
+end
+_push16(out, pw * 16)
+_push16(out, lg)
+_push16(out, count * 16 - pw * 16)
+mut pos := 12 + count * 16
+mut head_pos := 0
+repeat count in i:
+mut b := bufs.Get(i)
+_pad4(b)
+bufs.Set(i, b)
+tg := tags.Get(i) as u8*
+repeat 4 in k:
+compress.BufPush(out, tg[k] as int)
+end
+_push32(out, _checksum(b))
+_push32(out, pos)
+mut real := b.len
+if tags.Get(i) == "glyf":
+real = nglyf.len
+else tags.Get(i) == "head":
+real = hl
+else tags.Get(i) == "loca":
+real = nloca.len
+else:
+mut tl2 := 0
+if _find_table(p, n, tags.Get(i), tl2) >= 0:
+real = tl2
+end
+end
+_push32(out, real)
+if tags.Get(i) == "head":
+head_pos = pos
+end
+pos += b.len
+end
+repeat count in i:
+b := bufs.Get(i)
+compress.BufPushBuf(out, b)
+end
+whole := _checksum(out)
+adj := ((0xB1B0AFBA as i64) - (whole as i64)) & (0xFFFFFFFF as i64)
+compress.BufSet(out, head_pos + 8, ((adj >> 24) & 255) as int)
+compress.BufSet(out, head_pos + 9, ((adj >> 16) & 255) as int)
+compress.BufSet(out, head_pos + 10, ((adj >> 8) & 255) as int)
+compress.BufSet(out, head_pos + 11, (adj & 255) as int)
+each b in bufs:
+mut c := b
+compress.BufFree(c)
+end
+bufs.Free()
+tags.Free()
+compress.BufFree(empty)
+ret out
+end
+func _sort_ints(v &: Vector<int>):
+mut i := 1
+until i < v.Len():
+x := v.Get(i)
+mut j := i - 1
+until j >= 0:
+if v.Get(j) <= x:
+break
+end
+v.Set(j + 1, v.Get(j))
+j--
+end
+v.Set(j + 1, x)
+i++
+end
+end
+func _scaled(v: int, upem: int): int:
+if v < 0:
+ret -(((-v) * 1000 + upem / 2) / upem)
+end
+ret (v * 1000 + upem / 2) / upem
+end
+func _write_font(doc: Document, out &: compress.ByteBuf, offsets &: Vector<int>, fi: int, id: int):
+f := doc.fonts.Get(fi)
+if f.kind == 0:
+_begin(
+out, offsets, id,
+)
+_put(
+out,
+"<< /Type /Font /Subtype /Type1 /BaseFont /" + f.name + " /Encoding /WinAnsiEncoding >>\nendobj\n",
+)
+ret
+end
+mut gids := Vector {} as Vector<int>
+each key in doc.glyph_keys:
+if (key >> 32) as int == fi:
+gids.Push((key & (0xFFFFFFFF as i64)) as int)
+end
+end
+_sort_ints(gids)
+upem := f.tt.units_per_em
+tag := "SALA" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Substr(fi % 26, 1) + "A"
+base := tag + "+" + f.name
+p := f.tt.data as u8*
+mut hl := 0
+head := _find_table(p, f.tt.size, "head", hl)
+mut bbox := "0 0 1000 1000"
+if head >= 0 and hl >= 44:
+bbox = str.FromInt(
+_scaled(_se16(p, head + 36), upem) as i64
+) + " " + str.FromInt(
+_scaled(_se16(p, head + 38), upem) as i64
+) + " " + str.FromInt(
+_scaled(_se16(p, head + 40), upem) as i64
+) + " " + str.FromInt(_scaled(_se16(p, head + 42), upem) as i64)
+end
+mut w := "["
+each g in gids:
+w += " " + str.FromInt(g as i64) + " [" + str.FromInt(
+_scaled(typeset.GlyphAdvance(f.tt, g), upem) as i64
+) + "]"
+end
+w += " ]"
+_begin(out, offsets, id)
+_put(
+out,
+"<< /Type /Font /Subtype /Type0 /BaseFont /" + base + " /Encoding /Identity-H /DescendantFonts [" + str.FromInt(
+(id + 1) as i64
+) + " 0 R] /ToUnicode " + str.FromInt((id + 4) as i64) + " 0 R >>\nendobj\n",
+)
+_begin(out, offsets, id + 1)
+_put(
+out,
+"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /" + base + " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor " + str.FromInt(
+(id + 2) as i64
+) + " 0 R /DW 0 /W " + w + " /CIDToGIDMap /Identity >>\nendobj\n",
+)
+_begin(out, offsets, id + 2)
+_put(
+out,
+"<< /Type /FontDescriptor /FontName /" + base + " /Flags 4 /FontBBox [" + bbox + "] /ItalicAngle 0 /Ascent " + str.FromInt(
+_scaled(f.tt.ascent, upem) as i64
+) + " /Descent " + str.FromInt(
+_scaled(f.tt.descent, upem) as i64
+) + " /CapHeight " + str.FromInt(
+_scaled(f.tt.ascent, upem) as i64
+) + " /StemV 80 /FontFile2 " + str.FromInt((id + 3) as i64) + " 0 R >>\nendobj\n",
+)
+mut sub := _subset_ttf(f.tt, gids)
+_stream_obj(out, offsets, id + 3, "/Length1 " + str.FromInt(sub.len as i64), sub, doc.compress)
+compress.BufFree(sub)
+mut cm := compress.NewByteBuf()
+_put(
+cm,
+"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+)
+mut pairs := Vector {} as Vector<str>
+each g in gids:
+key := ((fi as i64) << 32) | (g as i64)
+if doc.glyph_text.Has(key):
+t := doc.glyph_text.Get(key)
+if t.Len() > 0:
+pairs.Push("<" + _hex16(g) + "> <" + _utf16_body(t) + ">\n")
+end
+end
+end
+mut at := 0
+until at < pairs.Len():
+mut take := pairs.Len() - at
+if take > 100:
+take = 100
+end
+_put(cm, str.FromInt(take as i64) + " beginbfchar\n")
+repeat take in k:
+_put(cm, pairs.Get(at + k))
+end
+_put(cm, "endbfchar\n")
+at += take
+end
+_put(cm, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+_stream_obj(out, offsets, id + 4, "", cm, doc.compress)
+compress.BufFree(cm)
+pairs.Free()
+gids.Free()
+end
+func _utf16_body(t: str): str:
+h := _utf16_hex(t)
+ret h.Substr(4, h.Len() - 4)
+end
+func _note_glyph(doc &: Document, fi: int, gid: int, text: str):
+key := ((fi as i64) << 32) | (gid as i64)
+if not doc.glyph_text.Has(key):
+doc.glyph_text.Put(key, str.Clone(text))
+doc.glyph_keys.Push(key)
+else text.Len() > 0 and doc.glyph_text.Get(key).Len() == 0:
+doc.glyph_text.Put(key, str.Clone(text))
+end
+end
+func _sub_cps(cps: Vector<int>, from: int, to_: int): str:
+mut part := Vector {} as Vector<int>
+mut i := from
+until i < to_:
+part.Push(cps.Get(i))
+i++
+end
+s := str.FromCodePoints(part)
+part.Free()
+ret s
+end
+func _reverse_cps(t: str): str:
+cps := str.CodePoints(t)
+if cps.Len() < 2:
+cps.Free()
+ret str.Clone(t)
+end
+mut r := Vector {} as Vector<int>
+mut i := cps.Len() - 1
+until i >= 0:
+r.Push(cps.Get(i))
+i--
+end
+out := str.FromCodePoints(r)
+r.Free()
+cps.Free()
+ret out
+end
+func _layout_ttf(f: FontRes, text: str, out &: Vector<_Glyph>): bool:
+mut any_rtl := false
+cps := str.CodePoints(text)
+levels := bidi.Levels(text, bidi.DirAuto)
+para := bidi.ParagraphLevel(text, bidi.DirAuto)
+mut run_text := Vector {} as Vector<str>
+mut run_level := Vector {} as Vector<int>
+mut i := 0
+until i < cps.Len():
+lv := levels.Get(i)
+if lv < 0:
+i++
+continue
+end
+mut j := i
+until j < cps.Len() and (levels.Get(j) == lv or levels.Get(j) < 0):
+j++
+end
+run_text.Push(_sub_cps(cps, i, j))
+run_level.Push(lv)
+i = j
+end
+n := run_text.Len()
+mut k := 0
+until k < n:
+mut r := k
+if para % 2 == 1:
+r = n - 1 - k
+end
+rtl := run_level.Get(r) % 2 == 1
+if rtl:
+any_rtl = true
+end
+sub := run_text.Get(r)
+mut lang := ""
+if rtl:
+lang = "fa"
+end
+gs := typeset.ShapeText(f.tt, sub, rtl, "", lang)
+mut starts := Vector {} as Vector<int>
+each g in gs:
+starts.Push(g.cluster)
+end
+_sort_ints(starts)
+mut seen := Vector {} as Vector<int>
+each g in gs:
+mut limit := sub.Len()
+each s in starts:
+if s > g.cluster:
+limit = s
+break
+end
+end
+mut done := false
+each c in seen:
+if c == g.cluster:
+done = true
+end
+end
+mut gl := _Glyph {}
+gl.gid = g.id
+gl.xa = g.x_advance
+gl.xo = g.x_offset
+gl.yo = g.y_offset
+if not done:
+gl.text = sub.Substr(g.cluster, limit - g.cluster)
+if rtl:
+gl.text = _reverse_cps(gl.text)
+end
+seen.Push(g.cluster)
+end
+out.Push(gl)
+end
+gs.Free()
+starts.Free()
+seen.Free()
+k++
+end
+cps.Free()
+levels.Free()
+run_text.Free()
+run_level.Free()
+ret any_rtl
+end
+func _std_code(cp: int): int:
+if cp >= 32 and cp <= 126:
+ret cp
+end
+ret 63
+end
+func _std_width(f: FontRes, text: str, size: f64): f64:
+cps := str.CodePoints(text)
+mut total := 0
+each cp in cps:
+total += f.widths.Get(_std_code(cp) - 32)
+end
+cps.Free()
+ret (total as f64) * size / 1000.0
+end
+func _escape(text: str): str:
+cps := str.CodePoints(text)
+mut sb := str.NewBuilder()
+each cp in cps:
+c := _std_code(cp)
+if c == 40 or c == 41 or c == 92:
+str.BufAppendChar(sb, 92)
+end
+str.BufAppendChar(sb, c)
+end
+cps.Free()
+s := str.BufStr(sb)
+str.BufFree(sb)
+ret s
+end
+func _split_words(text: str): Vector<str>:
+ret text.Split(" ")
+end
+@en "AddStandardFont"
+@fa "افزودن قلم استاندارد"
+pub func AddStandardFont(doc &: Document, name: str): int:
+w := _std_widths(name)
+if w.Len() == 0:
+doc.error = "unknown standard font " + name
+ret -1
+end
+mut f := FontRes {}
+f.kind = 0
+f.name = str.Clone(name)
+f.widths = w
+doc.fonts.Push(f)
+ret doc.fonts.Len() - 1
+end
+@en "AddFontBytes"
+@fa "افزودن قلم بایتی"
+pub func AddFontBytes(doc &: Document, p: void*, n: int): int:
+if typeset.IsCFFFont(p, n):
+doc.error = "only TrueType outlines can be embedded"
+ret -1
+end
+mut ok := false
+tt := typeset.ParseFont(p, n, ok)
+if not ok or not typeset.FontValid(tt):
+doc.error = "not a TrueType font"
+ret -1
+end
+mut f := FontRes {}
+f.kind = 1
+f.tt = tt
+f.name = _ps_name(tt)
+doc.fonts.Push(f)
+ret doc.fonts.Len() - 1
+end
+@en "AddFont"
+@fa "افزودن قلم"
+pub func AddFont(doc &: Document, path: str): int:
+data := fs.ReadAllBytes(path)
+n := data.Len()
+if n < 12:
+doc.error = "cannot read the font " + path
+data.Free()
+ret -1
+end
+buf := mem.Allocate(n as u64)
+bp := buf as u8*
+repeat n in i:
+bp[i] = data.Get(i)
+end
+data.Free()
+id := AddFontBytes(doc, buf, n)
+mem.Free(buf)
+ret id
+end
+@en "SetFont"
+@fa "تنظیم قلم"
+pub func SetFont(doc &: Document, id: int, size: f64):
+doc.font = id
+doc.size = size
+end
+@en "TextWidth"
+@fa "پهنای متن"
+pub func TextWidth(doc: Document, text: str): f64:
+if doc.font < 0 or doc.font >= doc.fonts.Len():
+ret 0.0
+end
+f := doc.fonts.Get(doc.font)
+if f.kind == 0:
+ret _std_width(f, text, doc.size)
+end
+mut gl := Vector {} as Vector<_Glyph>
+_layout_ttf(f, text, gl)
+mut total := 0
+each g in gl:
+total += g.xa
+end
+gl.Free()
+ret (total as f64) * doc.size / (f.tt.units_per_em as f64)
+end
+@en "DrawText"
+@fa "نوشتن متن"
+pub func DrawText(doc &: Document, x: f64, y: f64, text: str, align: int):
+if doc.font < 0 or doc.font >= doc.fonts.Len() or not doc.cur_open:
+ret
+end
+fi := doc.font
+f := doc.fonts.Get(fi)
+size := doc.size
+width := TextWidth(doc, text)
+mut x0 := x
+if align == AlignRight:
+x0 = x - width
+else align == AlignCenter:
+x0 = x - width / 2.0
+end
+base := doc.cur_h - y
+fname := "/F" + str.FromInt(fi as i64) + " " + _num(size) + " Tf\n"
+if f.kind == 0:
+_emit(
+doc,
+"BT\n" + fname + "1 0 0 1 " + _num(x0) + " " + _num(base) + " Tm (" + _escape(text) + ") Tj\nET\n"
+)
+ret
+end
+mut gl := Vector {} as Vector<_Glyph>
+_layout_ttf(f, text, gl)
+sc := size / (f.tt.units_per_em as f64)
+mut body := ""
+mut pen := x0
+mut pdf_x := 0.0
+mut open := false
+each g in gl:
+if g.gid == 0:
+pen += (g.xa as f64) * sc
+continue
+end
+_note_glyph(doc, fi, g.gid, g.text)
+hex := "<" + _hex16(g.gid) + ">"
+if g.xo != 0 or g.yo != 0:
+if open:
+body += "] TJ\n"
+open = false
+end
+body += "1 0 0 1 " + _num(pen + (g.xo as f64) * sc) + " " + _num(
+base + (g.yo as f64) * sc
+) + " Tm " + hex + " Tj\n"
+else:
+if not open:
+body += "1 0 0 1 " + _num(pen) + " " + _num(base) + " Tm ["
+open = true
+pdf_x = pen
+else:
+adj := (pdf_x - pen) * 1000.0 / size
+if adj > 0.5 or adj < -0.5:
+body += _num(adj)
+end
+pdf_x = pen
+end
+body += hex
+pdf_x += (typeset.GlyphAdvance(f.tt, g.gid) as f64) * sc
+end
+pen += (g.xa as f64) * sc
+end
+if open:
+body += "] TJ\n"
+end
+_emit(doc, "BT\n" + fname + body + "ET\n")
+gl.Free()
+end
+@en "WrapText"
+@fa "شکستن متن"
+pub func WrapText(doc: Document, text: str, width: f64): Vector<str>:
+mut lines := Vector {} as Vector<str>
+paras := text.Split("\n")
+each para in paras:
+words := _split_words(para)
+mut line := ""
+each w in words:
+if w.Len() == 0:
+continue
+end
+mut cand := w
+if line.Len() > 0:
+cand = line + " " + w
+end
+if line.Len() > 0 and TextWidth(doc, cand) > width:
+lines.Push(line)
+line = str.Clone(w)
+else:
+line = cand
+end
+end
+lines.Push(line)
+words.Free()
+end
+paras.Free()
+ret lines
+end
+@en "DrawParagraph"
+@fa "نوشتن بند"
+pub func DrawParagraph(
+doc &: Document, x: f64, y: f64, width: f64, line_height: f64, text: str, align: int
+): f64:
+lines := WrapText(doc, text, width)
+mut cy := y
+each line in lines:
+if align == AlignRight:
+DrawText(doc, x + width, cy, line, AlignRight)
+else align == AlignCenter:
+DrawText(doc, x + width / 2.0, cy, line, AlignCenter)
+else:
+DrawText(doc, x, cy, line, AlignLeft)
+end
+cy += line_height
+end
+lines.Free()
+ret cy
+end
+package pdf
+import str
+import mem
+import fs
+import compress
+import image
+func _jpeg_info(p: u8*, n: int, w &: int, h &: int, comps &: int): bool:
+if n < 4 or p[0] != 0xFF or p[1] != 0xD8:
+ret false
+end
+mut i := 2
+until i + 9 < n:
+if p[i] != 0xFF:
+i++
+continue
+end
+m := p[i + 1] as int
+if m == 0xFF:
+i++
+continue
+end
+if m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7):
+i += 2
+continue
+end
+seglen := ((p[i + 2] as int) << 8) | (p[i + 3] as int)
+if m >= 0xC0 and m <= 0xCF and m != 0xC4 and m != 0xC8 and m != 0xCC:
+if m != 0xC0 and m != 0xC1 and m != 0xC2:
+ret false
+end
+if (p[i + 4] as int) != 8:
+ret false
+end
+h = ((p[i + 5] as int) << 8) | (p[i + 6] as int)
+w = ((p[i + 7] as int) << 8) | (p[i + 8] as int)
+comps = p[i + 9] as int
+ret w > 0 and h > 0 and (comps == 1 or comps == 3)
+end
+i += 2 + seglen
+end
+ret false
+end
+func _write_image(out &: compress.ByteBuf, offsets &: Vector<int>, im: ImageRes, id: int):
+mut cs := "/DeviceRGB"
+if im.comps == 1:
+cs = "/DeviceGray"
+end
+mut dict := "/Type /XObject /Subtype /Image /Width " + str.FromInt(
+im.width as i64
+) + " /Height " + str.FromInt(
+im.height as i64
+) + " /ColorSpace " + cs + " /BitsPerComponent 8"
+if im.jpeg:
+dict += " /Filter /DCTDecode"
+else:
+dict += " /Filter /FlateDecode"
+end
+if im.has_mask:
+dict += " /SMask " + str.FromInt((id + 1) as i64) + " 0 R"
+end
+_stream_obj(out, offsets, id, dict, im.data, false)
+if im.has_mask:
+mdict := "/Type /XObject /Subtype /Image /Width " + str.FromInt(
+im.width as i64
+) + " /Height " + str.FromInt(
+im.height as i64
+) + " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+_stream_obj(out, offsets, id + 1, mdict, im.mask, false)
+end
+end
+@en "AddImageBytes"
+@fa "افزودن تصویر بایتی"
+pub func AddImageBytes(doc &: Document, p: void*, n: int): int:
+mut jw := 0
+mut jh := 0
+mut jc := 0
+if _jpeg_info(p as u8*, n, jw, jh, jc):
+mut r := ImageRes {}
+r.width = jw
+r.height = jh
+r.jpeg = true
+r.comps = jc
+r.data = compress.NewByteBuf()
+compress.BufPushBytes(r.data, p, n)
+doc.images.Push(r)
+ret doc.images.Len() - 1
+end
+mut ok := false
+mut img := image.Decode(p, n, ok)
+if not ok:
+doc.error = "cannot read the image"
+ret -1
+end
+id := AddImage(doc, img)
+image.Free(img)
+ret id
+end
+@en "AddImage"
+@fa "افزودن تصویر"
+pub func AddImage(doc &: Document, img: image.Image): int:
+if img.pixels == null or img.width <= 0 or img.height <= 0:
+doc.error = "empty image"
+ret -1
+end
+count := img.width * img.height
+px := img.pixels as u8*
+mut rgb := compress.NewByteBufCap(count * 3)
+mut alpha := compress.NewByteBufCap(count)
+mut has_alpha := false
+repeat count in i:
+compress.BufPush(rgb, px[i * 4] as int)
+compress.BufPush(rgb, px[i * 4 + 1] as int)
+compress.BufPush(rgb, px[i * 4 + 2] as int)
+a := px[i * 4 + 3] as int
+compress.BufPush(alpha, a)
+if a != 255:
+has_alpha = true
+end
+end
+mut r := ImageRes {}
+r.width = img.width
+r.height = img.height
+r.comps = 3
+r.data = _zlib(rgb.data, rgb.len)
+compress.BufFree(rgb)
+if has_alpha:
+r.has_mask = true
+r.mask = _zlib(alpha.data, alpha.len)
+end
+compress.BufFree(alpha)
+doc.images.Push(r)
+ret doc.images.Len() - 1
+end
+@en "AddImageFile"
+@fa "افزودن پرونده تصویر"
+pub func AddImageFile(doc &: Document, path: str): int:
+data := fs.ReadAllBytes(path)
+n := data.Len()
+if n < 8:
+doc.error = "cannot read the image " + path
+data.Free()
+ret -1
+end
+buf := mem.Allocate(n as u64)
+bp := buf as u8*
+repeat n in i:
+bp[i] = data.Get(i)
+end
+data.Free()
+id := AddImageBytes(doc, buf, n)
+mem.Free(buf)
+ret id
+end
+@en "pdf"
+@fa "پی دی اف"
+package pdf
+import str
+import mem
+import fs
+import compress
+import gui.typeset
+import image
+import os
+import device.printer
+@en "PageWidthA4"
+@fa "عرض آ۴"
+pub const PageWidthA4 := 595.28
+@en "PageHeightA4"
+@fa "ارتفاع آ۴"
+pub const PageHeightA4 := 841.89
+@en "PageWidthLetter"
+@fa "عرض لتر"
+pub const PageWidthLetter := 612.0
+@en "PageHeightLetter"
+@fa "ارتفاع لتر"
+pub const PageHeightLetter := 792.0
+@en "Stroke"
+@fa "خط دور"
+pub const Stroke := 0
+@en "Fill"
+@fa "پر"
+pub const Fill := 1
+@en "FillStroke"
+@fa "پر با خط دور"
+pub const FillStroke := 2
+@en "AlignLeft"
+@fa "چپ"
+pub const AlignLeft := 0
+@en "AlignRight"
+@fa "راست"
+pub const AlignRight := 1
+@en "AlignCenter"
+@fa "وسط"
+pub const AlignCenter := 2
+@en "FontRes"
+@fa "منبع قلم"
+pub struct FontRes:
+@en "kind"
+@fa "نوع"
+pub kind: int = 0
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "widths"
+@fa "پهناها"
+pub widths: Vector<int> = Vector {}
+@en "tt"
+@fa "قلم ترو تایپ"
+pub tt: typeset.Font = typeset.Font {}
+@en "lang"
+@fa "زبان قلم"
+pub lang: str = ""
+end
+@en "ImageRes"
+@fa "منبع تصویر"
+pub struct ImageRes:
+@en "width"
+@fa "عرض"
+pub width: int = 0
+@en "height"
+@fa "ارتفاع"
+pub height: int = 0
+@en "jpeg"
+@fa "جی پگ"
+pub jpeg: bool = false
+@en "comps"
+@fa "کانال‌ها"
+pub comps: int = 3
+@en "data"
+@fa "داده"
+pub data: compress.ByteBuf = compress.ByteBuf {}
+@en "mask"
+@fa "پوشش"
+pub mask: compress.ByteBuf = compress.ByteBuf {}
+@en "has_mask"
+@fa "پوشش دارد"
+pub has_mask: bool = false
+end
+@en "Document"
+@fa "سند"
+pub struct Document:
+@en "page_w"
+@fa "عرض صفحه‌ها"
+pub page_w: Vector<f64> = Vector {}
+@en "page_h"
+@fa "ارتفاع صفحه‌ها"
+pub page_h: Vector<f64> = Vector {}
+@en "page_data"
+@fa "داده صفحه‌ها"
+pub page_data: Vector<compress.ByteBuf> = Vector {}
+@en "cur"
+@fa "صفحه جاری"
+pub cur: compress.ByteBuf = compress.ByteBuf {}
+@en "cur_open"
+@fa "صفحه باز است"
+pub cur_open: bool = false
+@en "cur_w"
+@fa "عرض جاری"
+pub cur_w: f64 = 0.0
+@en "cur_h"
+@fa "ارتفاع جاری"
+pub cur_h: f64 = 0.0
+@en "fonts"
+@fa "قلم‌ها"
+pub fonts: Vector<FontRes> = Vector {}
+@en "images"
+@fa "تصویرها"
+pub images: Vector<ImageRes> = Vector {}
+@en "font"
+@fa "قلم جاری"
+pub font: int = -1
+@en "size"
+@fa "اندازه جاری"
+pub size: f64 = 12.0
+@en "glyph_text"
+@fa "متن گلیف‌ها"
+pub glyph_text: HashMap<i64, str> = HashMap {}
+@en "glyph_keys"
+@fa "کلید گلیف‌ها"
+pub glyph_keys: Vector<i64> = Vector {}
+@en "info_keys"
+@fa "کلیدهای اطلاعات"
+pub info_keys: Vector<str> = Vector {}
+@en "info_vals"
+@fa "مقدارهای اطلاعات"
+pub info_vals: Vector<str> = Vector {}
+@en "compress"
+@fa "فشرده"
+pub compress: bool = true
+@en "error"
+@fa "خطا"
+pub error: str = ""
+end
+func _put(b &: compress.ByteBuf, s: str):
+if s.Len() > 0:
+compress.BufPushBytes(b, s as void*, s.Len())
+end
+end
+func _put_int(b &: compress.ByteBuf, v: int):
+_put(b, str.FromInt(v as i64))
+end
+func _num(v: f64): str:
+mut x := v
+mut neg := false
+if x < 0.0:
+neg = true
+x = -x
+end
+scaled := (x * 1000.0 + 0.5) as i64
+whole := scaled / (1000 as i64)
+frac := (scaled % (1000 as i64)) as int
+mut out := str.FromInt(whole)
+if frac > 0:
+mut digits := str.FromInt(frac as i64)
+until digits.Len() < 3:
+digits = "0" + digits
+end
+mut e := digits.Len()
+until e > 0 and digits.Substr(e - 1, 1) == "0":
+e--
+end
+out += "." + digits.Substr(0, e)
+end
+if neg and scaled > 0:
+out = "-" + out
+end
+ret out
+end
+func _emit(doc &: Document, s: str):
+_put(doc.cur, s)
+end
+func _flush_page(doc &: Document):
+if not doc.cur_open:
+ret
+end
+doc.page_w.Push(doc.cur_w)
+doc.page_h.Push(doc.cur_h)
+doc.page_data.Push(doc.cur)
+doc.cur = compress.NewByteBuf()
+doc.cur_open = false
+end
+func _set_info(doc &: Document, key: str, value: str):
+mut i := 0
+until i < doc.info_keys.Len():
+if doc.info_keys.Get(i) == key:
+doc.info_vals.Set(i, str.Clone(value))
+ret
+end
+i++
+end
+doc.info_keys.Push(str.Clone(key))
+doc.info_vals.Push(str.Clone(value))
+end
+func _byte(v: f64): str:
+mut x := v
+if x < 0.0:
+x = 0.0
+end
+if x > 255.0:
+x = 255.0
+end
+ret _num(x / 255.0)
+end
+func _paint(doc &: Document, mode: int):
+if mode == Fill:
+_emit(doc, "f\n")
+else mode == FillStroke:
+_emit(doc, "B\n")
+else:
+_emit(doc, "S\n")
+end
+end
+func _zlib(p: void*, n: int): compress.ByteBuf:
+mut out := compress.NewByteBuf()
+compress.BufPush(out, 0x78)
+compress.BufPush(out, 0x9C)
+mut deflated := compress.RawDeflate(p, n)
+compress.BufPushBuf(out, deflated)
+compress.BufFree(deflated)
+compress.BufPushU32(out, compress.Adler32(p, n) as int)
+ret out
+end
+func _hex16(v: int): str:
+digits := "0123456789ABCDEF"
+ret digits.Substr(
+(v >> 12) & 15, 1
+) + digits.Substr((v >> 8) & 15, 1) + digits.Substr((v >> 4) & 15, 1) + digits.Substr(v & 15, 1)
+end
+func _utf16_hex(text: str): str:
+cps := str.CodePoints(text)
+mut out := "FEFF"
+each cp in cps:
+if cp >= 0x10000:
+v := cp - 0x10000
+out += _hex16(0xD800 + (v >> 10)) + _hex16(0xDC00 + (v & 0x3FF))
+else:
+out += _hex16(cp)
+end
+end
+cps.Free()
+ret out
+end
+func _pdf_text(text: str): str:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "<")
+str.BufAppend(sb, _utf16_hex(text))
+str.BufAppend(sb, ">")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _begin(out &: compress.ByteBuf, offsets &: Vector<int>, id: int):
+offsets.Set(id, out.len)
+_put(out, str.FromInt(id as i64) + " 0 obj\n")
+end
+func _stream_obj(
+out &: compress.ByteBuf,
+offsets &: Vector<int>,
+id: int,
+dict: str,
+body: compress.ByteBuf,
+packed_wanted: bool
+):
+_begin(out, offsets, id)
+mut data := body
+mut packed := false
+if packed_wanted and body.len > 0:
+data = _zlib(body.data, body.len)
+packed = true
+end
+mut head := "<< " + dict
+if packed:
+head += " /Filter /FlateDecode"
+end
+_put(out, head + " /Length " + str.FromInt(data.len as i64) + " >>\nstream\n")
+compress.BufPushBuf(out, data)
+_put(out, "\nendstream\nendobj\n")
+if packed:
+compress.BufFree(data)
+end
+end
+@en "NewDocument"
+@fa "سند تازه"
+pub func NewDocument(): Document:
+mut d := Document {}
+d.cur = compress.NewByteBuf()
+d.glyph_text = HashMap {} as HashMap<i64, str>
+ret d
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(doc &: Document):
+compress.BufFree(doc.cur)
+each b in doc.page_data:
+mut c := b
+compress.BufFree(c)
+end
+each f in doc.fonts:
+mut t := f.tt
+typeset.FreeFont(t)
+end
+each im in doc.images:
+mut a := im.data
+mut m := im.mask
+compress.BufFree(a)
+compress.BufFree(m)
+end
+doc.page_data = Vector {} as Vector<compress.ByteBuf>
+doc.fonts = Vector {} as Vector<FontRes>
+doc.images = Vector {} as Vector<ImageRes>
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(doc: Document): str:
+ret str.Clone(doc.error)
+end
+@en "AddPage"
+@fa "افزودن صفحه"
+pub func AddPage(doc &: Document, width: f64, height: f64): int:
+_flush_page(doc)
+doc.cur_open = true
+doc.cur_w = width
+doc.cur_h = height
+ret doc.page_data.Len()
+end
+@en "AddPageA4"
+@fa "افزودن صفحه آ۴"
+pub func AddPageA4(doc &: Document): int:
+ret AddPage(doc, PageWidthA4, PageHeightA4)
+end
+@en "PageCount"
+@fa "شمار صفحه‌ها"
+pub func PageCount(doc: Document): int:
+mut n := doc.page_data.Len()
+if doc.cur_open:
+n++
+end
+ret n
+end
+@en "PageWidth"
+@fa "عرض صفحه"
+pub func PageWidth(doc: Document): f64:
+ret doc.cur_w
+end
+@en "PageHeight"
+@fa "ارتفاع صفحه"
+pub func PageHeight(doc: Document): f64:
+ret doc.cur_h
+end
+@en "SetTitle"
+@fa "تنظیم عنوان"
+pub func SetTitle(doc &: Document, value: str):
+_set_info(doc, "Title", value)
+end
+@en "SetAuthor"
+@fa "تنظیم نویسنده"
+pub func SetAuthor(doc &: Document, value: str):
+_set_info(doc, "Author", value)
+end
+@en "SetSubject"
+@fa "تنظیم موضوع"
+pub func SetSubject(doc &: Document, value: str):
+_set_info(doc, "Subject", value)
+end
+@en "SetKeywords"
+@fa "تنظیم کلیدواژه‌ها"
+pub func SetKeywords(doc &: Document, value: str):
+_set_info(doc, "Keywords", value)
+end
+@en "SetCreator"
+@fa "تنظیم سازنده"
+pub func SetCreator(doc &: Document, value: str):
+_set_info(doc, "Creator", value)
+end
+@en "SetCreationDate"
+@fa "تنظیم تاریخ ساخت"
+pub func SetCreationDate(doc &: Document, value: str):
+_set_info(doc, "CreationDate", value)
+end
+@en "SetCompress"
+@fa "تنظیم فشرده‌سازی"
+pub func SetCompress(doc &: Document, enabled: bool):
+doc.compress = enabled
+end
+@en "SetFillColor"
+@fa "تنظیم رنگ پر"
+pub func SetFillColor(doc &: Document, r: int, g: int, b: int):
+_emit(doc, _byte(r as f64) + " " + _byte(g as f64) + " " + _byte(b as f64) + " rg\n")
+end
+@en "SetStrokeColor"
+@fa "تنظیم رنگ خط"
+pub func SetStrokeColor(doc &: Document, r: int, g: int, b: int):
+_emit(doc, _byte(r as f64) + " " + _byte(g as f64) + " " + _byte(b as f64) + " RG\n")
+end
+@en "SetLineWidth"
+@fa "تنظیم ضخامت خط"
+pub func SetLineWidth(doc &: Document, width: f64):
+_emit(doc, _num(width) + " w\n")
+end
+@en "SetDash"
+@fa "تنظیم خط‌چین"
+pub func SetDash(doc &: Document, dash: f64, gap: f64):
+if dash <= 0.0:
+_emit(doc, "[] 0 d\n")
+else:
+_emit(doc, "[" + _num(dash) + " " + _num(gap) + "] 0 d\n")
+end
+end
+@en "Line"
+@fa "خط"
+pub func Line(doc &: Document, x1: f64, y1: f64, x2: f64, y2: f64):
+h := doc.cur_h
+_emit(doc, _num(x1) + " " + _num(h - y1) + " m " + _num(x2) + " " + _num(h - y2) + " l S\n")
+end
+@en "Rect"
+@fa "مستطیل"
+pub func Rect(doc &: Document, x: f64, y: f64, w: f64, h: f64, mode: int):
+top := doc.cur_h - y - h
+_emit(doc, _num(x) + " " + _num(top) + " " + _num(w) + " " + _num(h) + " re ")
+_paint(doc, mode)
+end
+@en "Ellipse"
+@fa "بیضی"
+pub func Ellipse(doc &: Document, cx: f64, cy: f64, rx: f64, ry: f64, mode: int):
+k := 0.5522847498
+y := doc.cur_h - cy
+ox := rx * k
+oy := ry * k
+mut s := _num(cx + rx) + " " + _num(y) + " m "
+s += _num(cx + rx) + " " + _num(y + oy) + " " + _num(cx + ox) + " " + _num(y + ry) + " " + _num(cx) + " " + _num(y + ry) + " c "
+s += _num(cx - ox) + " " + _num(y + ry) + " " + _num(cx - rx) + " " + _num(y + oy) + " " + _num(cx - rx) + " " + _num(y) + " c "
+s += _num(cx - rx) + " " + _num(y - oy) + " " + _num(cx - ox) + " " + _num(y - ry) + " " + _num(cx) + " " + _num(y - ry) + " c "
+s += _num(cx + ox) + " " + _num(y - ry) + " " + _num(cx + rx) + " " + _num(y - oy) + " " + _num(cx + rx) + " " + _num(y) + " c h "
+_emit(doc, s)
+_paint(doc, mode)
+end
+@en "DrawImage"
+@fa "کشیدن تصویر"
+pub func DrawImage(doc &: Document, id: int, x: f64, y: f64, w: f64, h: f64):
+if id < 0 or id >= doc.images.Len():
+ret
+end
+top := doc.cur_h - y - h
+_emit(
+doc,
+"q " + _num(w) + " 0 0 " + _num(h) + " " + _num(x) + " " + _num(top) + " cm /Im" + str.FromInt(id as i64) + " Do Q\n",
+)
+end
+@en "Build"
+@fa "ساخت"
+pub func Build(doc &: Document): compress.ByteBuf:
+_flush_page(doc)
+mut out := compress.NewByteBuf()
+_put(out, "%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")
+mut offsets := Vector {} as Vector<int>
+mut next := 4
+mut font_ids := Vector {} as Vector<int>
+each f in doc.fonts:
+font_ids.Push(next)
+if f.kind == 0:
+next++
+else:
+next += 5
+end
+end
+mut image_ids := Vector {} as Vector<int>
+each im in doc.images:
+image_ids.Push(next)
+next++
+if im.has_mask:
+next++
+end
+end
+pages := doc.page_data.Len()
+first_page := next
+total := first_page + pages * 2
+repeat total:
+offsets.Push(0)
+end
+_begin(out, offsets, 1)
+_put(out, "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+mut fi := 0
+until fi < doc.fonts.Len():
+_write_font(doc, out, offsets, fi, font_ids.Get(fi))
+fi++
+end
+mut ii := 0
+until ii < doc.images.Len():
+_write_image(out, offsets, doc.images.Get(ii), image_ids.Get(ii))
+ii++
+end
+mut res := "<< /ProcSet [/PDF /Text /ImageB /ImageC]"
+if doc.fonts.Len() > 0:
+res += " /Font <<"
+repeat doc.fonts.Len() in k:
+res += " /F" + str.FromInt(k as i64) + " " + str.FromInt(
+font_ids.Get(k) as i64
+) + " 0 R"
+end
+res += " >>"
+end
+if doc.images.Len() > 0:
+res += " /XObject <<"
+repeat doc.images.Len() in k:
+res += " /Im" + str.FromInt(k as i64) + " " + str.FromInt(
+image_ids.Get(k) as i64
+) + " 0 R"
+end
+res += " >>"
+end
+res += " >>"
+mut kids := ""
+repeat pages in p:
+pid := first_page + p * 2
+cid := pid + 1
+kids += str.FromInt(pid as i64) + " 0 R "
+_begin(out, offsets, pid)
+_put(
+out,
+"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + _num(
+doc.page_w.Get(p)
+) + " " + _num(
+doc.page_h.Get(p)
+) + "] /Resources " + res + " /Contents " + str.FromInt(cid as i64) + " 0 R >>\nendobj\n",
+)
+_stream_obj(out, offsets, cid, "", doc.page_data.Get(p), doc.compress)
+end
+_begin(out, offsets, 2)
+_put(
+out,
+"<< /Type /Pages /Kids [" + kids + "] /Count " + str.FromInt(pages as i64) + " >>\nendobj\n"
+)
+_begin(out, offsets, 3)
+mut info := "<<"
+repeat doc.info_keys.Len() in k:
+key := doc.info_keys.Get(k)
+val := doc.info_vals.Get(k)
+if key == "CreationDate":
+info += " /" + key + " (" + val + ")"
+else:
+info += " /" + key + " " + _pdf_text(val)
+end
+end
+_put(out, info + " /Producer " + _pdf_text("Salam pdf") + " >>\nendobj\n")
+xref := out.len
+_put(out, "xref\n0 " + str.FromInt(total as i64) + "\n0000000000 65535 f \n")
+mut id := 1
+until id < total:
+mut off := str.FromInt(offsets.Get(id) as i64)
+until off.Len() < 10:
+off = "0" + off
+end
+_put(out, off + " 00000 n \n")
+id++
+end
+_put(
+out,
+"trailer\n<< /Size " + str.FromInt(
+total as i64
+) + " /Root 1 0 R /Info 3 0 R >>\nstartxref\n" + str.FromInt(xref as i64) + "\n%%EOF\n",
+)
+ret out
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(doc &: Document, path: str): bool:
+mut buf := Build(doc)
+mut data := Vector {} as Vector<u8>
+bp := buf.data as u8*
+repeat buf.len in i:
+data.Push(bp[i])
+end
+compress.BufFree(buf)
+ok := fs.WriteAllBytes(path, data) >= 0
+data.Free()
+if not ok:
+doc.error = "cannot write the file"
+end
+ret ok
+end
+@en "Print"
+@fa "چاپ"
+pub func Print(doc &: Document, job: printer.Job): bool:
+doc.error = ""
+path := os.TempDir() + "/salam-print-" + str.FromInt(os.Pid() as i64) + ".pdf"
+if not Save(doc, path):
+ret false
+end
+ok := printer.PrintFile(path, job)
+if not ok:
+doc.error = printer.LastError()
+end
+if not SALAM_OS_WINDOWS:
+os.Remove(path)
+end
+ret ok
 end
 @en "pool"
 @fa "استخر"

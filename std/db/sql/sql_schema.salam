@@ -98,6 +98,9 @@ pub struct Index:
     @en "partial"
     @fa "جزئی"
     pub partial: bool = false
+    @en "expression"
+    @fa "عبارتی"
+    pub expression: bool = false
 end
 
 @en "ForeignKey"
@@ -350,13 +353,13 @@ func cat_add_index(c &: Catalog, tid: int, x: Index):
     t.indexes.Push(x)
 end
 
-func cat_add_unique(c &: Catalog, tid: int, name: str, cols: Vector<str>):
+func cat_add_unique(c &: Catalog, tid: int, name: str, cols: Vector<str>, prefixed: bool):
     mut label := name
     if str.IsEmpty(label):
         mem.Free(label as void*)
         label = default_name(c, tid, cols, "key")
     end
-    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true })
+    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true, expression = prefixed })
 end
 
 func cat_add_primary(c &: Catalog, tid: int, name: str, cols: Vector<str>):
@@ -429,7 +432,7 @@ func column_keys(p: Parser, c &: Catalog, tid: int, id: int, name: str):
         cat_add_primary(c, tid, str.Clone(""), one_name(name))
     end
     if (cd.flags & F_UNIQUE) != 0:
-        cat_add_unique(c, tid, str.Clone(""), one_name(name))
+        cat_add_unique(c, tid, str.Clone(""), one_name(name), false)
     end
     if cd.c >= 0:
         cat_add_foreign(p, c, tid, str.Clone(""), one_name(name), cd.c)
@@ -448,7 +451,7 @@ func apply_constraint(p: Parser, c &: Catalog, tid: int, id: int):
         ret
     end
     if cn.op == CON_UNIQUE:
-        cat_add_unique(c, tid, name, cols)
+        cat_add_unique(c, tid, name, cols, (cn.flags & F_PREFIX) != 0)
         ret
     end
     if cn.op == CON_FOREIGN and cn.c >= 0:
@@ -461,7 +464,7 @@ func apply_constraint(p: Parser, c &: Catalog, tid: int, id: int):
             mem.Free(label as void*)
             label = default_name(c, tid, cols, "idx")
         end
-        cat_add_index(c, tid, Index { name = label, columns = cols })
+        cat_add_index(c, tid, Index { name = label, columns = cols, expression = (cn.flags & F_PREFIX) != 0 })
         ret
     end
     mut spare := cols
@@ -529,9 +532,16 @@ end
 
 func cat_forget_column(c &: Catalog, tid: int, name: str):
     mut i := c.tables.Get(tid).indexes.Len() - 1
+    keeps := c.d.id == MYSQL or c.d.id == MARIADB
     until i >= 0:
         if lists_name(c.tables.Get(tid).indexes.Get(i).columns, name):
-            cat_drop_index_at(c, tid, i)
+            if keeps and c.tables.Get(tid).indexes.Get(i).columns.Len() > 1:
+                mut t := c.tables.Ref(tid)
+                mut x := t.indexes.Ref(i)
+                remove_name(x.columns, name)
+            else:
+                cat_drop_index_at(c, tid, i)
+            end
         end
         i--
     end
@@ -541,6 +551,17 @@ func cat_forget_column(c &: Catalog, tid: int, name: str):
             cat_drop_foreign_at(c, tid, k)
         end
         k--
+    end
+end
+
+func remove_name(v &: Vector<str>, name: str):
+    mut i := v.Len() - 1
+    until i >= 0:
+        if str.EqualFold(v.Get(i), name):
+            mem.Free(v.Get(i) as void*)
+            v.RemoveAt(i)
+        end
+        i--
     end
 end
 
@@ -1066,14 +1087,15 @@ func apply_create_index(p: Parser, c &: Catalog, id: int):
         ret
     end
     mut cols := Vector {} as Vector<str>
+    mut expression := (node.flags & F_PREFIX) != 0
     mut i := 0
     until i < node.list.Len():
         item := p.ast.nodes.Get(node.list.Get(i))
-        if item.kind != N_COLUMN_REF:
-            free_texts(cols)
-            ret
+        if item.kind == N_COLUMN_REF:
+            cols.Push(tok_name(p.src, p.toks.Get(item.tok)))
+        else:
+            expression = true
         end
-        cols.Push(tok_name(p.src, p.toks.Get(item.tok)))
         i++
     end
     name := tok_name(p.src, p.toks.Get(node.tok))
@@ -1089,7 +1111,8 @@ func apply_create_index(p: Parser, c &: Catalog, id: int):
             name = name,
             columns = cols,
             unique = (node.flags & F_UNIQUE) != 0,
-            partial = node.b >= 0
+            partial = node.b >= 0,
+            expression = expression
         }
     )
 end
@@ -1112,9 +1135,19 @@ func apply_drop_index(p: Parser, c &: Catalog, id: int):
         ret
     end
     name := tok_name(p.src, p.toks.Get(node.tok))
+    mut only := -1
+    if node.t1 >= 0:
+        table := tok_name(p.src, p.toks.Get(node.t1))
+        only = cat_find(c, table)
+        mem.Free(table as void*)
+        if only < 0:
+            mem.Free(name as void*)
+            ret
+        end
+    end
     mut i := 0
     until i < c.tables.Len():
-        if cat_drop_index_named(c, i, name):
+        if (only < 0 or i == only) and cat_drop_index_named(c, i, name):
             break
         end
         i++

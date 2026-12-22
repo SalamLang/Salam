@@ -1,7 +1,6 @@
 # A built-in ORM for Salam
 
-Status: proposed design (2026-12-22). Nothing here is implemented yet. Builds on
-`API_SHAPE.md`.
+Status: accepted design (2026-12-22), being implemented in the order of section 13. Row 2 is done. Builds on `API_SHAPE.md`.
 
 ## Goal
 
@@ -339,8 +338,13 @@ end
   an index on plain TEXT, so there a unique, indexed or key `str` with no
   maximum length is a build error. The same holds for a `str` with a default
   other than NULL, because TEXT takes no plain default there.
-- The check compares the SQL type name, not only the broad kind of the
-  catalog, or `INT` would pass for an `i64`.
+- `diff` writes the type of the table above. The build check is wider: it takes
+  any column of the same kind that can hold every value, so `INTEGER` passes
+  for a `Percent` and `VARCHAR(255)` for a maximum length of 254, but `INT`
+  fails for an `i64`. It reads the SQL type name, not only the broad kind of the
+  catalog.
+- `diff` always writes foreign keys as table constraints: MySQL ignores a
+  `REFERENCES` written on a column.
 - Time and blob columns come later. Store a time as `i64` until then.
 
 ## 7. Compile time checks
@@ -351,7 +355,7 @@ in number order. Then:
 | case                                                      | result      |
 | --------------------------------------------------------- | ----------- |
 | a model's table or column is in no migration              | build error |
-| a column type or nullability differs from the field       | build error |
+| a column cannot hold the field, or nullability differs    | build error |
 | a NOT NULL column without default that the model lacks    | build error |
 | a unique constraint of the model is missing               | build error |
 | the primary key of the table differs from the model's key | build error |
@@ -435,14 +439,15 @@ Each row is one pull request from `main`. None is stacked on another.
 | #   | work                                                                                                                                             |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | this document                                                                                                                                    |
-| 2   | `std/db/sql`: unique, index, composite keys, foreign key, default in the catalog; `:name`                                                        |
-| 3   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
-| 4   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
-| 5   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
-| 6   | compiler: `queries/`                                                                                                                             |
-| 7   | `salam migrate diff` and embedded migrations                                                                                                     |
-| 8   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
-| 9   | later: non-SQL adapters, time and blob columns                                                                                                   |
+| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                    |
+| 3   | `std/db/sql`: `:name` parameters                                                                                                                 |
+| 4   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
+| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
+| 7   | compiler: `queries/`                                                                                                                             |
+| 8   | `salam migrate diff` and embedded migrations                                                                                                     |
+| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
+| 10  | later: non-SQL adapters, time and blob columns                                                                                                   |
 
 Done means:
 

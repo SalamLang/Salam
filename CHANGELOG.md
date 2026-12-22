@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.sql`: the schema catalog now records primary keys, unique constraints, indices (`CREATE INDEX`, MySQL `KEY`), foreign keys with their `ON DELETE` action and the text of column defaults (`IndexCount`, `IndexAt`, `ForeignKeyCount`, `ForeignKeyAt`, `Column.default_text`). It also follows PostgreSQL `ALTER COLUMN`, `DROP CONSTRAINT`, `DROP INDEX`, `DROP PRIMARY KEY` and `DROP FOREIGN KEY`, which were ignored or misread before, and `salam sql check` no longer reports a missing table for `DROP INDEX`. First step of the built-in ORM.
+
 - `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
 
 - ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.

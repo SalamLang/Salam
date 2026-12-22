@@ -282,25 +282,63 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 
 The diff writes these types and the build check accepts them.
 
-| Salam                | SQLite              | PostgreSQL       | MySQL               |
-| -------------------- | ------------------- | ---------------- | ------------------- |
-| `int`                | INTEGER             | INTEGER          | INT                 |
-| `i64`                | INTEGER             | BIGINT           | BIGINT              |
-| `f64`                | REAL                | DOUBLE PRECISION | DOUBLE              |
-| `bool`               | INTEGER             | BOOLEAN          | TINYINT(1)          |
-| `str`, enum          | TEXT                | TEXT             | TEXT, or VARCHAR(n) |
-| `str`, format `uuid` | TEXT                | UUID             | CHAR(36)            |
-| `str`, format `ulid` | TEXT                | CHAR(26)         | CHAR(26)            |
-| numbered key         | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT      |
+| Salam                       | SQLite              | PostgreSQL       | MySQL          |
+| --------------------------- | ------------------- | ---------------- | -------------- |
+| `i8`, `i16`, `u8`           | INTEGER             | SMALLINT         | SMALLINT       |
+| `int`, `u16`                | INTEGER             | INTEGER          | INT            |
+| `i64`, `u32`                | INTEGER             | BIGINT           | BIGINT         |
+| `f64`                       | REAL                | DOUBLE PRECISION | DOUBLE         |
+| `bool`                      | INTEGER             | BOOLEAN          | TINYINT(1)     |
+| `str` with a maximum length | TEXT                | VARCHAR(n)       | VARCHAR(n)     |
+| `str` without one, enum     | TEXT                | TEXT             | TEXT           |
+| `str`, format `uuid`        | TEXT                | UUID             | CHAR(36)       |
+| `str`, format `ulid`        | TEXT                | CHAR(26)         | CHAR(26)       |
+| numbered key                | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT |
 
-- A distinct or validated type has the column type of its base, unless its
-  `format` is `uuid` or `ulid`. `ulid` is a new built-in format.
+### Custom types
+
+A short text, a big counter or a percentage is a validated type, which Salam
+already has. No new type system is needed: the ORM reads the base type and the
+settings.
+
+```salam
+pub type ShortText: str
+    length = 0 to 255
+end
+
+pub type Percent: int
+    range = 0 to 100
+end
+
+pub type ViewCount: i64
+    range = 0 to 9000000000000
+end
+```
+
+| type        | column in PostgreSQL | from                             |
+| ----------- | -------------------- | -------------------------------- |
+| `ShortText` | VARCHAR(255)         | the maximum of `length`          |
+| `Percent`   | SMALLINT             | an `int` range that fits 16 bits |
+| `ViewCount` | BIGINT               | the base `i64`                   |
+
+- `length`, `range`, `values`, `pattern` and `check` are enforced by the type
+  itself, when a value is built and when a row is read.
+- Changing a setting that changes the column type, such as a longer `length`,
+  shows up in `salam migrate diff`.
+- Database `CHECK` constraints for `range` and `values` are written only with
+  `checks = true` under `[db]`. They protect against other programs writing
+  the same tables, at the price of a migration whenever a setting changes.
+- An `int` range narrows the column, an `i64` range does not.
+- `u64` is refused, because a bound value is at most an `i64`. Numbers beyond
+  that, and exact decimals for money, come later as NUMERIC.
+- A distinct or validated type without these settings has the column type of
+  its base. `ulid` is a new built-in format.
 - A plain enum is stored as the name of its case.
 - `T?` is a nullable column. Every other field is NOT NULL.
-- `n` in `VARCHAR(n)` is the maximum `length` of the type. MySQL cannot put a
-  unique key or an index on plain TEXT, so there a unique, indexed or key
-  `str` with no maximum length is a build error. The same holds for a `str`
-  with a default other than NULL, because TEXT takes no plain default there.
+- `n` in `VARCHAR(n)` is the maximum `length`. MySQL cannot put a unique key or
+  an index on plain TEXT, so there a unique, indexed or key `str` with no
+  maximum length is a build error. The same holds for a `str` with a default
+  other than NULL, because TEXT takes no plain default there.
 - The check compares the SQL type name, not only the broad kind of the
   catalog, or `INT` would pass for an `i64`.
 - Time and blob columns come later. Store a time as `i64` until then.
@@ -387,9 +425,6 @@ today.
   such a list on every list call. The compiler generates these rows, so it can
   also derive their free function and hand them over to the API wrapper. This
   comes before the ORM enters the API starter.
-- **Catalog gaps.** The catalog tracks columns and primary keys. It does not
-  track unique constraints, foreign keys or default text, and it ignores
-  `CREATE INDEX`. Until it does, `diff` would miss those changes.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

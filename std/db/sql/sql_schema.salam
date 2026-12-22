@@ -75,6 +75,49 @@ pub struct Column:
     @en "generated"
     @fa "محاسبه‌شده"
     pub generated: bool = false
+    @en "default_text"
+    @fa "متن پیش‌فرض"
+    pub default_text: str = ""
+end
+
+@en "Index"
+@fa "نمایه"
+pub struct Index:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "columns"
+    @fa "ستون‌ها"
+    pub columns: Vector<str> = Vector {}
+    @en "unique"
+    @fa "یکتا"
+    pub unique: bool = false
+    @en "primary"
+    @fa "کلید اصلی"
+    pub primary: bool = false
+    @en "partial"
+    @fa "جزئی"
+    pub partial: bool = false
+end
+
+@en "ForeignKey"
+@fa "کلید خارجی"
+pub struct ForeignKey:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "columns"
+    @fa "ستون‌ها"
+    pub columns: Vector<str> = Vector {}
+    @en "table"
+    @fa "جدول"
+    pub table: str = ""
+    @en "ref_columns"
+    @fa "ستون‌های مقصد"
+    pub ref_columns: Vector<str> = Vector {}
+    @en "on_delete"
+    @fa "هنگام حذف"
+    pub on_delete: str = ""
 end
 
 @en "Table"
@@ -92,6 +135,12 @@ pub struct Table:
     @en "columns"
     @fa "ستون‌ها"
     pub columns: Vector<Column> = Vector {}
+    @en "indexes"
+    @fa "نمایه‌ها"
+    pub indexes: Vector<Index> = Vector {}
+    @en "foreign_keys"
+    @fa "کلیدهای خارجی"
+    pub foreign_keys: Vector<ForeignKey> = Vector {}
 end
 
 @en "Catalog"
@@ -202,6 +251,128 @@ func cat_add_col(c &: Catalog, tid: int, col: Column):
     t.columns.Push(col)
 end
 
+func free_texts(v &: Vector<str>):
+    mut i := 0
+    until i < v.Len():
+        mem.Free(v.Get(i) as void*)
+        i++
+    end
+    v.Free()
+end
+
+func free_column(col: Column):
+    mem.Free(col.name as void*)
+    mem.Free(col.type_name as void*)
+    mem.Free(col.default_text as void*)
+end
+
+func free_index(x: Index):
+    mut cols := x.columns
+    free_texts(cols)
+    mem.Free(x.name as void*)
+end
+
+func free_foreign(x: ForeignKey):
+    mut cols := x.columns
+    free_texts(cols)
+    mut refs := x.ref_columns
+    free_texts(refs)
+    mem.Free(x.name as void*)
+    mem.Free(x.table as void*)
+end
+
+func names_of(p: Parser, items: Vector<int>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 0
+    until i < items.Len():
+        out.Push(tok_name(p.src, p.toks.Get(p.ast.nodes.Get(items.Get(i)).tok)))
+        i++
+    end
+    ret out
+end
+
+func one_name(name: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    out.Push(str.Clone(name))
+    ret out
+end
+
+func lists_name(v: Vector<str>, name: str): bool:
+    mut i := 0
+    until i < v.Len():
+        if str.EqualFold(v.Get(i), name):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func default_name(c: Catalog, tid: int, cols: Vector<str>, suffix: str): str:
+    if c.d.id == MYSQL or c.d.id == MARIADB:
+        if str.Equals(suffix, "pkey"):
+            ret str.Clone("PRIMARY")
+        end
+        if str.Equals(suffix, "fkey") or cols.Len() == 0:
+            ret str.Clone("")
+        end
+        ret str.Clone(cols.Get(0))
+    end
+    if c.d.id != POSTGRES:
+        ret str.Clone("")
+    end
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, c.tables.Get(tid).name)
+    if not str.Equals(suffix, "pkey"):
+        mut i := 0
+        until i < cols.Len():
+            str.BufAppend(sb, "_")
+            str.BufAppend(sb, cols.Get(i))
+            i++
+        end
+    end
+    str.BufAppend(sb, "_")
+    str.BufAppend(sb, suffix)
+    out := str.Clone(str.BufStr(sb))
+    str.BufFree(sb)
+    ret out
+end
+
+func given_name(p: Parser, tk: int): str:
+    if tk < 0:
+        ret str.Clone("")
+    end
+    ret tok_name(p.src, p.toks.Get(tk))
+end
+
+func cat_add_index(c &: Catalog, tid: int, x: Index):
+    mut t := c.tables.Ref(tid)
+    t.indexes.Push(x)
+end
+
+func cat_add_unique(c &: Catalog, tid: int, name: str, cols: Vector<str>):
+    mut label := name
+    if str.IsEmpty(label):
+        mem.Free(label as void*)
+        label = default_name(c, tid, cols, "key")
+    end
+    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true })
+end
+
+func cat_add_primary(c &: Catalog, tid: int, name: str, cols: Vector<str>):
+    mut label := name
+    if str.IsEmpty(label):
+        mem.Free(label as void*)
+        label = default_name(c, tid, cols, "pkey")
+    end
+    mut i := 0
+    until i < cols.Len():
+        cat_mark_primary(c, tid, cols.Get(i))
+        i++
+    end
+    cat_add_index(c, tid, Index { name = label, columns = cols, unique = true, primary = true })
+end
+
 func cat_mark_primary(c &: Catalog, tid: int, name: str):
     idx := tab_find(c.tables.Get(tid), name)
     if idx < 0:
@@ -218,18 +389,251 @@ func cat_mark_primary(c &: Catalog, tid: int, name: str):
     end
 end
 
+func fk_action_name(op: int): str:
+    if op == FK_CASCADE:
+        ret "cascade"
+    end
+    if op == FK_RESTRICT:
+        ret "restrict"
+    end
+    if op == FK_SET_NULL:
+        ret "set null"
+    end
+    if op == FK_SET_DEFAULT:
+        ret "set default"
+    end
+    ret ""
+end
+
+func cat_add_foreign(p: Parser, c &: Catalog, tid: int, name: str, cols: Vector<str>, ref: int):
+    node := p.ast.nodes.Get(ref)
+    mut label := name
+    if str.IsEmpty(label):
+        mem.Free(label as void*)
+        label = default_name(c, tid, cols, "fkey")
+    end
+    fk := ForeignKey {
+        name = label,
+        columns = cols,
+        table = given_name(p, node.tok),
+        ref_columns = names_of(p, node.list),
+        on_delete = str.Clone(fk_action_name(node.op))
+    }
+    mut t := c.tables.Ref(tid)
+    t.foreign_keys.Push(fk)
+end
+
+func column_keys(p: Parser, c &: Catalog, tid: int, id: int, name: str):
+    cd := p.ast.nodes.Get(id)
+    if (cd.flags & F_PRIMARY) != 0:
+        cat_add_primary(c, tid, str.Clone(""), one_name(name))
+    end
+    if (cd.flags & F_UNIQUE) != 0:
+        cat_add_unique(c, tid, str.Clone(""), one_name(name))
+    end
+    if cd.c >= 0:
+        cat_add_foreign(p, c, tid, str.Clone(""), one_name(name), cd.c)
+    end
+end
+
+func apply_constraint(p: Parser, c &: Catalog, tid: int, id: int):
+    cn := p.ast.nodes.Get(id)
+    if cn.op == CON_CHECK:
+        ret
+    end
+    cols := names_of(p, cn.list)
+    name := given_name(p, cn.t1)
+    if cn.op == CON_PRIMARY:
+        cat_add_primary(c, tid, name, cols)
+        ret
+    end
+    if cn.op == CON_UNIQUE:
+        cat_add_unique(c, tid, name, cols)
+        ret
+    end
+    if cn.op == CON_FOREIGN and cn.c >= 0:
+        cat_add_foreign(p, c, tid, name, cols, cn.c)
+        ret
+    end
+    if cn.op == CON_INDEX:
+        mut label := name
+        if str.IsEmpty(label):
+            mem.Free(label as void*)
+            label = default_name(c, tid, cols, "idx")
+        end
+        cat_add_index(c, tid, Index { name = label, columns = cols })
+        ret
+    end
+    mut spare := cols
+    free_texts(spare)
+    mem.Free(name as void*)
+end
+
+func cat_drop_index_at(c &: Catalog, tid: int, i: int):
+    mut t := c.tables.Ref(tid)
+    x := t.indexes.Get(i)
+    if x.primary:
+        mut k := 0
+        until k < x.columns.Len():
+            at := tab_find(c.tables.Get(tid), x.columns.Get(k))
+            if at >= 0:
+                mut col := t.columns.Ref(at)
+                col.primary = false
+            end
+            k++
+        end
+    end
+    free_index(x)
+    t.indexes.RemoveAt(i)
+end
+
+func cat_drop_foreign_at(c &: Catalog, tid: int, i: int):
+    mut t := c.tables.Ref(tid)
+    free_foreign(t.foreign_keys.Get(i))
+    t.foreign_keys.RemoveAt(i)
+end
+
+func cat_drop_index_named(c &: Catalog, tid: int, name: str): bool:
+    mut i := 0
+    until i < c.tables.Get(tid).indexes.Len():
+        if str.EqualFold(c.tables.Get(tid).indexes.Get(i).name, name):
+            cat_drop_index_at(c, tid, i)
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func cat_drop_foreign_named(c &: Catalog, tid: int, name: str):
+    mut i := 0
+    until i < c.tables.Get(tid).foreign_keys.Len():
+        if str.EqualFold(c.tables.Get(tid).foreign_keys.Get(i).name, name):
+            cat_drop_foreign_at(c, tid, i)
+            ret
+        end
+        i++
+    end
+end
+
+func cat_drop_primary(c &: Catalog, tid: int):
+    mut i := 0
+    until i < c.tables.Get(tid).indexes.Len():
+        if c.tables.Get(tid).indexes.Get(i).primary:
+            cat_drop_index_at(c, tid, i)
+            ret
+        end
+        i++
+    end
+end
+
+func cat_forget_column(c &: Catalog, tid: int, name: str):
+    mut i := c.tables.Get(tid).indexes.Len() - 1
+    until i >= 0:
+        if lists_name(c.tables.Get(tid).indexes.Get(i).columns, name):
+            cat_drop_index_at(c, tid, i)
+        end
+        i--
+    end
+    mut k := c.tables.Get(tid).foreign_keys.Len() - 1
+    until k >= 0:
+        if lists_name(c.tables.Get(tid).foreign_keys.Get(k).columns, name):
+            cat_drop_foreign_at(c, tid, k)
+        end
+        k--
+    end
+end
+
+func rename_in(v &: Vector<str>, old: str, fresh: str):
+    mut i := 0
+    until i < v.Len():
+        if str.EqualFold(v.Get(i), old):
+            mem.Free(v.Get(i) as void*)
+            v.Set(i, str.Clone(fresh))
+        end
+        i++
+    end
+end
+
+func cat_rename_column(c &: Catalog, tid: int, old: str, fresh: str):
+    mut t := c.tables.Ref(tid)
+    mut i := 0
+    until i < t.indexes.Len():
+        mut x := t.indexes.Ref(i)
+        rename_in(x.columns, old, fresh)
+        i++
+    end
+    mut k := 0
+    until k < t.foreign_keys.Len():
+        mut f := t.foreign_keys.Ref(k)
+        rename_in(f.columns, old, fresh)
+        k++
+    end
+    table := t.name
+    mut j := 0
+    until j < c.tables.Len():
+        mut other := c.tables.Ref(j)
+        mut n := 0
+        until n < other.foreign_keys.Len():
+            mut f := other.foreign_keys.Ref(n)
+            if str.EqualFold(f.table, table):
+                rename_in(f.ref_columns, old, fresh)
+            end
+            n++
+        end
+        j++
+    end
+end
+
+func cat_rename_targets(c &: Catalog, old: str, fresh: str):
+    mut j := 0
+    until j < c.tables.Len():
+        mut t := c.tables.Ref(j)
+        mut n := 0
+        until n < t.foreign_keys.Len():
+            mut f := t.foreign_keys.Ref(n)
+            if str.EqualFold(f.table, old):
+                mem.Free(f.table as void*)
+                f.table = str.Clone(fresh)
+            end
+            n++
+        end
+        j++
+    end
+end
+
 func cat_drop(c &: Catalog, tid: int):
     mut t := c.tables.Ref(tid)
     mem.Free(t.name as void*)
     mut i := 0
     until i < t.columns.Len():
-        col := t.columns.Get(i)
-        mem.Free(col.name as void*)
-        mem.Free(col.type_name as void*)
+        free_column(t.columns.Get(i))
         i++
     end
     t.columns.Free()
+    mut k := 0
+    until k < t.indexes.Len():
+        free_index(t.indexes.Get(k))
+        k++
+    end
+    t.indexes.Free()
+    mut f := 0
+    until f < t.foreign_keys.Len():
+        free_foreign(t.foreign_keys.Get(f))
+        f++
+    end
+    t.foreign_keys.Free()
     c.tables.RemoveAt(tid)
+end
+
+func default_of(p: Parser, id: int): str:
+    n := p.ast.nodes.Get(id)
+    if (n.flags & F_HAS_DEFAULT) == 0 or n.list.Len() < 2:
+        ret str.Clone("")
+    end
+    a := p.toks.Get(n.list.Get(0))
+    b := p.toks.Get(n.list.Get(1))
+    ret p.src.Substr(a.off, b.off + b.len - a.off)
 end
 
 func type_text(p: Parser, id: int): str:
@@ -306,9 +710,11 @@ func apply_create_table(p &: Parser, c &: Catalog, id: int):
                         has_default = (cd.flags & F_HAS_DEFAULT) != 0 or auto,
                         primary = prim,
                         auto = auto,
-                        generated = (cd.flags & F_GENERATED) != 0
+                        generated = (cd.flags & F_GENERATED) != 0,
+                        default_text = default_of(p, list.Get(i))
                     }
                 )
+                column_keys(p, c, tid, list.Get(i), cname)
             end
             i++
         end
@@ -318,16 +724,7 @@ func apply_create_table(p &: Parser, c &: Catalog, id: int):
         clist := p.ast.nodes.Get(cons).list
         mut j := 0
         until j < clist.Len():
-            cn := p.ast.nodes.Get(clist.Get(j))
-            if cn.op == CON_PRIMARY:
-                mut k := 0
-                until k < cn.list.Len():
-                    nm := tok_name(p.src, p.toks.Get(p.ast.nodes.Get(cn.list.Get(k)).tok))
-                    cat_mark_primary(c, tid, nm)
-                    mem.Free(nm as void*)
-                    k++
-                end
-            end
+            apply_constraint(p, c, tid, clist.Get(j))
             j++
         end
     end
@@ -340,7 +737,7 @@ func view_columns(p &: Parser, c &: Catalog, tid: int, id: int):
         until i < node.list.Len():
             nm := tok_name(p.src, p.toks.Get(p.ast.nodes.Get(node.list.Get(i)).tok))
             cat_add_col(
-                c, tid, Column { name = nm, type_name = str.Clone(""), kind = TYPE_UNKNOWN }
+                c, tid, Column { name = nm, type_name = str.Clone(""), kind = TYPE_UNKNOWN, default_text = str.Clone("") }
             )
             i++
         end
@@ -376,7 +773,7 @@ func view_columns(p &: Parser, c &: Catalog, tid: int, id: int):
             ret
         end
         nm := tok_name(p.src, p.toks.Get(tk))
-        cat_add_col(c, tid, Column { name = nm, type_name = str.Clone(""), kind = TYPE_UNKNOWN })
+        cat_add_col(c, tid, Column { name = nm, type_name = str.Clone(""), kind = TYPE_UNKNOWN, default_text = str.Clone("") })
         i++
     end
 end
@@ -393,14 +790,13 @@ func col_from_def(p: Parser, node: int, name: str, type_name: str): Column:
         has_default = (cd.flags & F_HAS_DEFAULT) != 0 or auto,
         primary = prim,
         auto = auto,
-        generated = (cd.flags & F_GENERATED) != 0
+        generated = (cd.flags & F_GENERATED) != 0,
+        default_text = default_of(p, node)
     }
 end
 
 func cat_replace_col(c &: Catalog, tid: int, idx: int, col: Column):
-    old := c.tables.Get(tid).columns.Get(idx)
-    mem.Free(old.name as void*)
-    mem.Free(old.type_name as void*)
+    free_column(c.tables.Get(tid).columns.Get(idx))
     mut t := c.tables.Ref(tid)
     t.columns.Set(idx, col)
 end
@@ -408,6 +804,10 @@ end
 func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
     node := p.ast.nodes.Get(id)
     if node.op == ALT_ADD:
+        if node.b >= 0:
+            apply_constraint(p, c, tid, node.b)
+            ret
+        end
         if node.a < 0:
             ret
         end
@@ -438,6 +838,7 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
             col.not_null = true
         end
         cat_add_col(c, tid, col)
+        column_keys(p, c, tid, node.a, cname)
         ret
     end
     if node.op == ALT_MODIFY:
@@ -479,7 +880,19 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
             ret
         end
         tname := type_text(p, node.a)
-        cat_replace_col(c, tid, target, col_from_def(p, node.a, cname, tname))
+        before := c.tables.Get(tid).columns.Get(target)
+        was := str.Clone(before.name)
+        mut col := col_from_def(p, node.a, cname, tname)
+        if before.primary:
+            col.primary = true
+            col.not_null = true
+        end
+        if not str.Equals(was, cname):
+            cat_rename_column(c, tid, was, cname)
+        end
+        cat_replace_col(c, tid, target, col)
+        column_keys(p, c, tid, node.a, cname)
+        mem.Free(was as void*)
         ret
     end
     if node.op == ALT_DROP:
@@ -499,9 +912,8 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
                 )
             end
         else:
-            col := c.tables.Get(tid).columns.Get(oid)
-            mem.Free(col.name as void*)
-            mem.Free(col.type_name as void*)
+            cat_forget_column(c, tid, old)
+            free_column(c.tables.Get(tid).columns.Get(oid))
             mut t := c.tables.Ref(tid)
             t.columns.RemoveAt(oid)
         end
@@ -525,6 +937,7 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
             )
             mem.Free(fresh as void*)
         else:
+            cat_rename_column(c, tid, old, fresh)
             mut t := c.tables.Ref(tid)
             mut col := t.columns.Ref(oid)
             mem.Free(col.name as void*)
@@ -538,9 +951,81 @@ func apply_alter_action(p &: Parser, c &: Catalog, tid: int, id: int):
             ret
         end
         fresh := tok_name(p.src, p.toks.Get(node.t2))
+        cat_rename_targets(c, c.tables.Get(tid).name, fresh)
         mut t := c.tables.Ref(tid)
         mem.Free(t.name as void*)
         t.name = fresh
+        ret
+    end
+    if node.op == ALT_DROP_CON:
+        if node.b == DROP_PRIMARY:
+            cat_drop_primary(c, tid)
+            ret
+        end
+        if node.t1 < 0:
+            ret
+        end
+        name := tok_name(p.src, p.toks.Get(node.t1))
+        if node.b == DROP_FOREIGN:
+            cat_drop_foreign_named(c, tid, name)
+        else node.b == DROP_INDEX:
+            _gone := cat_drop_index_named(c, tid, name)
+        else not cat_drop_index_named(c, tid, name):
+            cat_drop_foreign_named(c, tid, name)
+        end
+        mem.Free(name as void*)
+        ret
+    end
+    if node.op == ALT_COLUMN:
+        alter_column(p, c, tid, id)
+    end
+end
+
+func alter_column(p &: Parser, c &: Catalog, tid: int, id: int):
+    node := p.ast.nodes.Get(id)
+    if node.t1 < 0:
+        ret
+    end
+    name := tok_name(p.src, p.toks.Get(node.t1))
+    at := tab_find(c.tables.Get(tid), name)
+    if at < 0:
+        p_err_at(
+            p,
+            node.t1,
+            "SQL304",
+            lmsg("no column named \"" + name + "\"", "ستونی به نام \"" + name + "\" نیست"),
+            ""
+        )
+        mem.Free(name as void*)
+        ret
+    end
+    mem.Free(name as void*)
+    mut t := c.tables.Ref(tid)
+    mut col := t.columns.Ref(at)
+    if node.b == SET_NOT_NULL:
+        col.not_null = true
+    else node.b == DROP_NOT_NULL:
+        col.not_null = false
+    else node.b == SET_DEFAULT:
+        mem.Free(col.default_text as void*)
+        span := node.list
+        if span.Len() >= 2:
+            a := p.toks.Get(span.Get(0))
+            b := p.toks.Get(span.Get(1))
+            col.default_text = p.src.Substr(a.off, b.off + b.len - a.off)
+        else:
+            col.default_text = str.Clone("")
+        end
+        col.has_default = true
+    else node.b == DROP_DEFAULT:
+        mem.Free(col.default_text as void*)
+        col.default_text = str.Clone("")
+        col.has_default = false
+    else node.b == SET_TYPE and node.a >= 0:
+        tname := type_text(p, node.a)
+        mem.Free(col.type_name as void*)
+        col.kind = kind_from_type(tname)
+        col.type_name = tname
     end
 end
 
@@ -569,6 +1054,74 @@ func apply_alter(p &: Parser, c &: Catalog, id: int):
     end
 end
 
+func apply_create_index(p: Parser, c &: Catalog, id: int):
+    node := p.ast.nodes.Get(id)
+    if node.t1 < 0 or node.tok < 0:
+        ret
+    end
+    table := tok_name(p.src, p.toks.Get(node.t1))
+    tid := cat_find(c, table)
+    mem.Free(table as void*)
+    if tid < 0:
+        ret
+    end
+    mut cols := Vector {} as Vector<str>
+    mut i := 0
+    until i < node.list.Len():
+        item := p.ast.nodes.Get(node.list.Get(i))
+        if item.kind != N_COLUMN_REF:
+            free_texts(cols)
+            ret
+        end
+        cols.Push(tok_name(p.src, p.toks.Get(item.tok)))
+        i++
+    end
+    name := tok_name(p.src, p.toks.Get(node.tok))
+    if (node.flags & F_IF_EXISTS) != 0 and has_index_named(c, tid, name):
+        mem.Free(name as void*)
+        free_texts(cols)
+        ret
+    end
+    cat_add_index(
+        c,
+        tid,
+        Index {
+            name = name,
+            columns = cols,
+            unique = (node.flags & F_UNIQUE) != 0,
+            partial = node.b >= 0
+        }
+    )
+end
+
+func has_index_named(c: Catalog, tid: int, name: str): bool:
+    t := c.tables.Get(tid)
+    mut i := 0
+    until i < t.indexes.Len():
+        if str.EqualFold(t.indexes.Get(i).name, name):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func apply_drop_index(p: Parser, c &: Catalog, id: int):
+    node := p.ast.nodes.Get(id)
+    if node.tok < 0:
+        ret
+    end
+    name := tok_name(p.src, p.toks.Get(node.tok))
+    mut i := 0
+    until i < c.tables.Len():
+        if cat_drop_index_named(c, i, name):
+            break
+        end
+        i++
+    end
+    mem.Free(name as void*)
+end
+
 func apply_stmt(p &: Parser, c &: Catalog, id: int):
     k := nd_kind(p.ast, id)
     if k == N_CREATE_TABLE:
@@ -591,8 +1144,16 @@ func apply_stmt(p &: Parser, c &: Catalog, id: int):
         apply_alter(p, c, id)
         ret
     end
+    if k == N_CREATE_INDEX:
+        apply_create_index(p, c, id)
+        ret
+    end
     if k == N_DROP:
         node := p.ast.nodes.Get(id)
+        if node.op == N_CREATE_INDEX:
+            apply_drop_index(p, c, id)
+            ret
+        end
         if node.op != N_CREATE_TABLE and node.op != N_CREATE_VIEW:
             ret
         end
@@ -701,6 +1262,54 @@ pub func HasColumn(c: Catalog, table: str, column: str): bool:
         ret false
     end
     ret tab_find(c.tables.Get(tid), column) >= 0
+end
+
+@en "IndexCount"
+@fa "شمار نمایه"
+pub func IndexCount(c: Catalog, table: str): int:
+    tid := cat_find(c, table)
+    if tid < 0:
+        ret 0
+    end
+    ret c.tables.Get(tid).indexes.Len()
+end
+
+@en "IndexAt"
+@fa "نمایه شماره"
+pub func IndexAt(c: Catalog, table: str, i: int): Index:
+    tid := cat_find(c, table)
+    if tid < 0:
+        ret Index {}
+    end
+    t := c.tables.Get(tid)
+    if i < 0 or i >= t.indexes.Len():
+        ret Index {}
+    end
+    ret t.indexes.Get(i)
+end
+
+@en "ForeignKeyCount"
+@fa "شمار کلید خارجی"
+pub func ForeignKeyCount(c: Catalog, table: str): int:
+    tid := cat_find(c, table)
+    if tid < 0:
+        ret 0
+    end
+    ret c.tables.Get(tid).foreign_keys.Len()
+end
+
+@en "ForeignKeyAt"
+@fa "کلید خارجی شماره"
+pub func ForeignKeyAt(c: Catalog, table: str, i: int): ForeignKey:
+    tid := cat_find(c, table)
+    if tid < 0:
+        ret ForeignKey {}
+    end
+    t := c.tables.Get(tid)
+    if i < 0 or i >= t.foreign_keys.Len():
+        ret ForeignKey {}
+    end
+    ret t.foreign_keys.Get(i)
 end
 
 @en "KindName"

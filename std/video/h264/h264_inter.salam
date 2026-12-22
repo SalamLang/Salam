@@ -1,0 +1,381 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+const _H_CBP_INTER := [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44,
+    33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41
+]
+
+func _h_cbp_code(cbp: int): int:
+    repeat 48 in i:
+        if _H_CBP_INTER[i] == cbp:
+            ret i
+        end
+    end
+    ret 0
+end
+
+func _h_median(a: int, b: int, c: int): int:
+    mx := a > b ? a : b
+    mn := a > b ? b : a
+    if c > mx:
+        ret mx
+    end
+    ret c < mn ? mn : c
+end
+
+func _h_ref_of(s &: _H264State, at: int): int:
+    ret s.mbi[at] == 1 ? -1 : 0
+end
+
+func _h_mvp(s &: _H264State, mbx: int, mby: int):
+    w := s.mbw
+    at := mby * w + mbx
+    mut ra := -2
+    mut rb := -2
+    mut rc := -2
+    mut ax := 0
+    mut ay := 0
+    mut bx := 0
+    mut byy := 0
+    mut cx := 0
+    mut cy := 0
+    if mbx > 0:
+        ra = _h_ref_of(s, at - 1)
+        ax = s.mvx[at - 1]
+        ay = s.mvy[at - 1]
+    end
+    if mby > 0:
+        rb = _h_ref_of(s, at - w)
+        bx = s.mvx[at - w]
+        byy = s.mvy[at - w]
+        if mbx < w - 1:
+            rc = _h_ref_of(s, at - w + 1)
+            cx = s.mvx[at - w + 1]
+            cy = s.mvy[at - w + 1]
+        else mbx > 0:
+            rc = _h_ref_of(s, at - w - 1)
+            cx = s.mvx[at - w - 1]
+            cy = s.mvy[at - w - 1]
+        end
+    end
+    if rb == -2 and rc == -2 and ra != -2:
+        s.pmx = ax
+        s.pmy = ay
+        ret
+    end
+    mut same := 0
+    if ra == 0:
+        same++
+    end
+    if rb == 0:
+        same++
+    end
+    if rc == 0:
+        same++
+    end
+    if same == 1:
+        if ra == 0:
+            s.pmx = ax
+            s.pmy = ay
+        else rb == 0:
+            s.pmx = bx
+            s.pmy = byy
+        else:
+            s.pmx = cx
+            s.pmy = cy
+        end
+        ret
+    end
+    s.pmx = _h_median(ax, bx, cx)
+    s.pmy = _h_median(ay, byy, cy)
+end
+
+func _h_skip_mv(s &: _H264State, mbx: int, mby: int):
+    w := s.mbw
+    at := mby * w + mbx
+    s.smx = 0
+    s.smy = 0
+    if mbx == 0 or mby == 0:
+        ret
+    end
+    left := at - 1
+    top := at - w
+    if (s.mbi[left] == 0 and s.mvx[left] == 0 and s.mvy[left] == 0) or
+        (s.mbi[top] == 0 and s.mvx[top] == 0 and s.mvy[top] == 0):
+        ret
+    end
+    _h_mvp(s, mbx, mby)
+    s.smx = s.pmx
+    s.smy = s.pmy
+end
+
+func _h_mv_ok(s &: _H264State, mbx: int, mby: int, mx: int, my: int): bool:
+    x0 := mbx * 16 + mx
+    y0 := mby * 16 + my
+    ret x0 >= 0 and y0 >= 0 and x0 + 16 <= s.ys and y0 + 16 <= s.mbh * 16
+end
+
+func _h_bits_of(v: int): int:
+    mut n := 1
+    mut t := _h_abs(v)
+    until t > 0:
+        n += 2
+        t >>= 1
+    end
+    ret n
+end
+
+func _h_mv_cost(s &: _H264State, mx: int, my: int): int:
+    ret s.lam * (_h_bits_of(mx * 4 - s.pmx) + _h_bits_of(my * 4 - s.pmy))
+end
+
+func _h_sad_mv(s &: _H264State, mbx: int, mby: int, mx: int, my: int, limit: int): int:
+    mut sum := 0
+    x0 := mbx * 16
+    y0 := mby * 16
+    repeat 16 in y:
+        so := (y0 + y) * s.ys + x0
+        ro := (y0 + y + my) * s.ys + x0 + mx
+        repeat 16 in x:
+            sum += _h_abs((s.sy[so + x] as int) - (s.rfy[ro + x] as int))
+        end
+        if sum >= limit:
+            ret sum
+        end
+    end
+    ret sum
+end
+
+func _h_try(s &: _H264State, mbx: int, mby: int, mx: int, my: int): bool:
+    if not _h_mv_ok(s, mbx, mby, mx, my):
+        ret false
+    end
+    if mx < -32 or mx > 32 or my < -32 or my > 32:
+        ret false
+    end
+    cost := _h_mv_cost(s, mx, my)
+    if cost >= s.bcost:
+        ret false
+    end
+    sad := _h_sad_mv(s, mbx, mby, mx, my, s.bcost - cost)
+    if sad + cost < s.bcost:
+        s.bcost = sad + cost
+        s.bmx = mx
+        s.bmy = my
+        ret true
+    end
+    ret false
+end
+
+func _h_search(s &: _H264State, mbx: int, mby: int):
+    s.bcost = 1000000000
+    s.bmx = 0
+    s.bmy = 0
+    w := s.mbw
+    at := mby * w + mbx
+    _h_try(s, mbx, mby, 0, 0)
+    _h_try(s, mbx, mby, s.smx / 4, s.smy / 4)
+    _h_try(s, mbx, mby, s.pmx / 4, s.pmy / 4)
+    if mbx > 0 and s.mbi[at - 1] == 0:
+        _h_try(s, mbx, mby, s.mvx[at - 1] / 4, s.mvy[at - 1] / 4)
+    end
+    if mby > 0 and s.mbi[at - w] == 0:
+        _h_try(s, mbx, mby, s.mvx[at - w] / 4, s.mvy[at - w] / 4)
+    end
+    mut step := 8
+    until step > 0:
+        mut moved := true
+        mut rounds := 0
+        until moved and rounds < 12:
+            moved = false
+            cx := s.bmx
+            cy := s.bmy
+            repeat 8 in d:
+                dx := d == 0 or d == 3 or d == 5 ? -step : (d == 2 or d == 4 or d == 7 ? step : 0)
+                dy := d < 3 ? -step : (d > 4 ? step : 0)
+                if _h_try(s, mbx, mby, cx + dx, cy + dy):
+                    moved = true
+                end
+            end
+            rounds++
+        end
+        step >>= 1
+    end
+end
+
+func _h_clampi(v: int, hi: int): int:
+    if v < 0:
+        ret 0
+    end
+    ret v > hi ? hi : v
+end
+
+func _h_mc_chroma(s &: _H264State, plane: u8*, comp: int, mbx: int, mby: int, mx: int, my: int):
+    fx := (mx & 1) * 4
+    fy := (my & 1) * 4
+    x0 := mbx * 8 + (mx >> 1)
+    y0 := mby * 8 + (my >> 1)
+    hi_x := s.cs - 1
+    hi_y := s.mbh * 8 - 1
+    repeat 8 in y:
+        ra := _h_clampi(y0 + y, hi_y) * s.cs
+        rb := _h_clampi(y0 + y + 1, hi_y) * s.cs
+        repeat 8 in x:
+            xa := _h_clampi(x0 + x, hi_x)
+            xb := _h_clampi(x0 + x + 1, hi_x)
+            a := plane[ra + xa] as int
+            b := plane[ra + xb] as int
+            c := plane[rb + xa] as int
+            d := plane[rb + xb] as int
+            s.pc[comp * 64 + y * 8 + x] = ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32) >> 6
+        end
+    end
+end
+
+func _h_quant_all(c: int*, at: int, qp: int): int:
+    qb := 15 + qp / 6
+    f := (1 << qb) / 6
+    qm := qp % 6
+    mut count := 0
+    repeat 16 in k:
+        c[at + k] = _h_level_of(c[at + k], _H_QUANT[qm * 3 + _H_CLASS[k]], f, qb)
+        if c[at + k] != 0:
+            count++
+        end
+    end
+    ret count
+end
+
+func _h_inter_luma(s &: _H264State, mbx: int, mby: int, mx: int, my: int, any &: bool): int:
+    qp := s.qp
+    ro := (mby * 16 + my) * s.ys + mbx * 16 + mx
+    repeat 256 in i:
+        s.pred[i] = s.rfy[ro + (i >> 4) * s.ys + (i & 15)] as int
+    end
+    mut cbp := 0
+    any = false
+    repeat 16 in br:
+        bx := br & 3
+        yb := br >> 2
+        repeat 16 in k:
+            s.co[br * 16 + k] = _h_px(s.sy, s.ys, mbx * 16 + bx * 4 + (k & 3), mby * 16 + yb * 4 + (k >> 2)) -
+                s.pred[(yb * 4 + (k >> 2)) * 16 + bx * 4 + (k & 3)]
+        end
+        _h_fwd(s.co, br * 16)
+        if _h_quant_all(s.co, br * 16, qp) > 0:
+            cbp |= 1 << ((yb >> 1) * 2 + (bx >> 1))
+            any = true
+        end
+    end
+    ret cbp
+end
+
+func _h_inter_recon(s &: _H264State, mbx: int, mby: int, cbp: int):
+    q6 := s.qp / 6
+    qm := s.qp % 6
+    repeat 16 in br:
+        bx := br & 3
+        yb := br >> 2
+        coded := (cbp & (1 << ((yb >> 1) * 2 + (bx >> 1)))) != 0
+        repeat 16 in k:
+            s.tmp[k] = coded ? ((s.co[br * 16 + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+        end
+        _h_inv(s.tmp, 0)
+        repeat 16 in k:
+            x := (k & 3) + bx * 4
+            y := (k >> 2) + yb * 4
+            s.ry[(mby * 16 + y) * s.ys + mbx * 16 + x] = _h_clip(s.pred[y * 16 + x] + s.tmp[k]) as u8
+        end
+    end
+end
+
+func _h_inter_write(s &: _H264State, mbx: int, mby: int, cbp: int, cbpc: int):
+    w4 := s.mbw * 4
+    repeat 4 in b8:
+        if (cbp & (1 << b8)) != 0:
+            repeat 4 in sub:
+                gx := mbx * 4 + (b8 & 1) * 2 + (sub & 1)
+                gy := mby * 4 + (b8 >> 1) * 2 + (sub >> 1)
+                br := (gy - mby * 4) * 4 + gx - mbx * 4
+                repeat 16 in j:
+                    s.sc[j] = s.co[br * 16 + _H_ZIGZAG[j]]
+                end
+                s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 16, _h_nc(s.nzy, 0, w4, gx, gy))
+            end
+        end
+    end
+    _h_chroma_write(s, mbx, mby, cbpc)
+end
+
+func _h_intra_sad(s &: _H264State, mbx: int, mby: int): int:
+    mut best := 1000000000
+    repeat 4 in m:
+        if _h_luma_pred(s, mbx, mby, m):
+            cost := _h_sad_luma(s, mbx, mby)
+            if cost < best:
+                best = cost
+            end
+        end
+    end
+    ret best
+end
+
+func _h_pmb(s &: _H264State, mbx: int, mby: int):
+    at := mby * s.mbw + mbx
+    _h_skip_mv(s, mbx, mby)
+    _h_mvp(s, mbx, mby)
+    _h_search(s, mbx, mby)
+    mut mx := s.bmx
+    mut my := s.bmy
+    sad := s.bcost - _h_mv_cost(s, mx, my)
+    if _h_mv_ok(s, mbx, mby, s.smx / 4, s.smy / 4) and (s.smx & 3) == 0 and (s.smy & 3) == 0:
+        skip_cost := _h_sad_mv(s, mbx, mby, s.smx / 4, s.smy / 4, 1000000000)
+        if skip_cost <= sad + s.lam * 4:
+            mx = s.smx / 4
+            my = s.smy / 4
+        end
+    end
+    if sad > 512 and _h_intra_sad(s, mbx, mby) + 8 * s.lam < sad:
+        _h_macroblock(s, mbx, mby)
+        ret
+    end
+    s.fdiv = 6
+    mut any := false
+    cbp := _h_inter_luma(s, mbx, mby, mx, my, any)
+    _h_mc_chroma(s, s.rfu, 0, mbx, mby, mx, my)
+    _h_mc_chroma(s, s.rfv, 1, mbx, mby, mx, my)
+    cbpc := _h_chroma_mb(s, mbx, mby)
+    s.mbi[at] = 0
+    is_skip := cbp == 0 and cbpc == 0 and mx * 4 == s.smx and my * 4 == s.smy
+    s.mvx[at] = mx * 4
+    s.mvy[at] = my * 4
+    _h_inter_recon(s, mbx, mby, cbp)
+    _h_chroma_recon(s, mbx, mby, cbpc)
+    if is_skip:
+        s.run++
+        ret
+    end
+    _h_flush_run(s)
+    _h_golomb(s, 0)
+    _h_sgolomb(s, mx * 4 - s.pmx)
+    _h_sgolomb(s, my * 4 - s.pmy)
+    _h_golomb(s, _h_cbp_code(cbp + cbpc * 16))
+    if cbp > 0 or cbpc > 0:
+        _h_sgolomb(s, 0)
+    end
+    _h_inter_write(s, mbx, mby, cbp, cbpc)
+end

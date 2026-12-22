@@ -134,6 +134,8 @@ func _bit_len(mode: int, n: int, version: int, eci: bool): int:
         if n % 3 == 2: bits += 7 end
     else mode == 2:
         bits += (n / 2) * 11 + (n % 2) * 6
+    else mode == 8:
+        bits += n * 13
     else:
         bits += n * 8
     end
@@ -149,8 +151,9 @@ func _put(bits &: Vector<u8>, v: int, n: int):
     end
 end
 
-func _write_data(bits &: Vector<u8>, text: str, mode: int, version: int, eci: bool):
-    n := text.Len()
+func _write_data(bits &: Vector<u8>, text: str, kv: Vector<int>, mode: int, version: int, eci: bool):
+    mut n := text.Len()
+    if mode == 8: n = kv.Len() end
     if n == 0: ret end
     if eci:
         _put(bits, 7, 4)
@@ -177,6 +180,10 @@ func _write_data(bits &: Vector<u8>, text: str, mode: int, version: int, eci: bo
             i += 2
         end
         if i < n: _put(bits, _alnum_value(_byte(text, i)), 6) end
+    else mode == 8:
+        repeat n in i:
+            _put(bits, kv.Get(i), 13)
+        end
     else:
         repeat n in i:
             _put(bits, _byte(text, i), 8)
@@ -184,11 +191,11 @@ func _write_data(bits &: Vector<u8>, text: str, mode: int, version: int, eci: bo
     end
 end
 
-func _codewords(text: str, mode: int, version: int, lvl: int, eci: bool, out &: Vector<int>):
+func _codewords(text: str, kv: Vector<int>, mode: int, version: int, lvl: int, eci: bool, out &: Vector<int>):
     cap := _data_codewords(version, lvl) * 8
     mut bits := Vector {} as Vector<u8>
     bits.Reserve(cap)
-    _write_data(bits, text, mode, version, eci)
+    _write_data(bits, text, kv, mode, version, eci)
     mut term := cap - bits.Len()
     if term > 4: term = 4 end
     _put(bits, 0, term)
@@ -269,14 +276,18 @@ pub func EncodeWith(text: str, opts: Options): Code throw:
     if opts.mask < -1 or opts.mask > 7:
         throw _fail("mask must be -1 or 0 to 7")
     end
-    n := text.Len()
-    mode := _pick_mode(text)
+    mut kv := Vector {} as Vector<int>
+    mut mode := _pick_mode(text)
+    if mode == 4 and _kanji_values(text, kv): mode = 8 end
+    mut n := text.Len()
+    if mode == 8: n = kv.Len() end
     eci := opts.eci and mode == 4 and _has_high(text)
     mut lvl := _lvl(opts.level)
     mut version := opts.min_version
     mut used := _bit_len(mode, n, version, eci)
     until used < 0 or used > _data_codewords(version, lvl) * 8:
         if version >= opts.max_version:
+            kv.Free()
             throw _fail("text is too long for a QR code")
         end
         version++
@@ -290,7 +301,8 @@ pub func EncodeWith(text: str, opts: Options): Code throw:
         end
     end
     mut data := Vector {} as Vector<int>
-    _codewords(text, mode, version, lvl, eci, data)
+    _codewords(text, kv, mode, version, lvl, eci, data)
+    kv.Free()
     mut all := Vector {} as Vector<int>
     _interleave(data, version, lvl, all)
     data.Free()

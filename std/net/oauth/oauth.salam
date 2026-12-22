@@ -14,3 +14,318 @@
 @en "oauth"
 @fa "اوآث"
 package oauth
+
+import crypto
+import encoding
+import encoding.json
+import mem
+import net.http
+import net.oauth.pkce
+import str
+
+@en "Request"
+@fa "درخواست ورود"
+pub struct Request:
+    @en "url"
+    @fa "نشانی"
+    pub url: str = ""
+    @en "state"
+    @fa "حالت"
+    pub state: str = ""
+    @en "verifier"
+    @fa "تاییدگر"
+    pub verifier: str = ""
+end
+
+@en "Token"
+@fa "توکن"
+pub struct Token:
+    @en "access_token"
+    @fa "توکن دسترسی"
+    pub access_token: str = ""
+    @en "token_type"
+    @fa "نوع توکن"
+    pub token_type: str = ""
+    @en "refresh_token"
+    @fa "توکن تازه سازی"
+    pub refresh_token: str = ""
+    @en "id_token"
+    @fa "توکن هویت"
+    pub id_token: str = ""
+    @en "scope"
+    @fa "دامنه"
+    pub scope: str = ""
+    @en "expires_in"
+    @fa "اعتبار ثانیه"
+    pub expires_in: int = 0
+end
+
+struct _Fields:
+    pub state: str = ""
+    pub code: str = ""
+    pub error: str = ""
+    pub states: int = 0
+    pub codes: int = 0
+    pub errors: int = 0
+end
+
+func _fail(kind: ErrorKind, code: str, message: str): Error:
+    ret Error.New(kind, message).WithCode(code)
+end
+
+func _plain(s: str): bool:
+    n := s.Len()
+    bytes := (s as void*) as u8*
+    repeat n in i:
+        c := bytes[i] as int
+        if c <= 32 or c == 127: ret false end
+    end
+    ret true
+end
+
+func _authority(url: str, skip: int): str:
+    n := url.Len()
+    bytes := (url as void*) as u8*
+    mut end_at := skip
+    until end_at < n:
+        c := bytes[end_at] as int
+        if c == 47 or c == 63 or c == 35: break end
+        end_at++
+    end
+    ret str.Substr(url, skip, end_at - skip)
+end
+
+func _digits(s: str): bool:
+    if s.Len() > 5: ret false end
+    bytes := (s as void*) as u8*
+    repeat s.Len() in i:
+        c := bytes[i] as int
+        if c < 48 or c > 57: ret false end
+    end
+    ret true
+end
+
+func _https(url: str): bool:
+    if url.Len() <= 8 or url.Len() > 8192 or not str.StartsWithFold(url, "https://") or not _plain(url):
+        ret false
+    end
+    authority := _authority(url, 8)
+    ok := authority.Len() > 0 and not str.Contains(authority, "@") and not str.StartsWith(authority, ":")
+    mem.Free(authority as void*)
+    ret ok
+end
+
+func _loopback(url: str): bool:
+    if not _plain(url) or not str.StartsWithFold(url, "http://"):
+        ret false
+    end
+    authority := _authority(url, 7)
+    colon := str.Find(authority, ":")
+    host := colon < 0 ? str.Clone(authority) : str.Substr(authority, 0, colon)
+    port := colon < 0 ? str.Clone("") : str.Substr(authority, colon + 1, authority.Len() - colon - 1)
+    lower := str.Lower(host)
+    ok := (lower == "127.0.0.1" or lower == "localhost") and _digits(port)
+    mem.Free(lower as void*)
+    mem.Free(port as void*)
+    mem.Free(host as void*)
+    mem.Free(authority as void*)
+    ret ok
+end
+
+func _same(a: str, b: str): bool:
+    if a.Len() != b.Len(): ret false end
+    pa := (a as void*) as u8*
+    pb := (b as void*) as u8*
+    mut diff := 0
+    repeat a.Len() in i:
+        diff |= (pa[i] as int) ^ (pb[i] as int)
+    end
+    ret diff == 0
+end
+
+func _append(out &: str, name: str, value: str):
+    escaped := encoding.URLEncode(value)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, out)
+    str.BufAppend(sb, "&")
+    str.BufAppend(sb, name)
+    str.BufAppend(sb, "=")
+    str.BufAppend(sb, escaped)
+    mem.Free(escaped as void*)
+    mem.Free(out as void*)
+    out = str.BufStr(sb)
+end
+
+func _query(url: str): str:
+    q := str.Find(url, "?")
+    h := str.Find(url, "#")
+    if q < 0 or (h >= 0 and h < q): ret str.Clone("") end
+    n := h > q ? h - q - 1 : url.Len() - q - 1
+    ret str.Substr(url, q + 1, n)
+end
+
+func _decode(raw: str, ok &: bool): str:
+    try:
+        ret encoding.URLDecode(raw)
+    catch e:
+        e.Release()
+        ok = false
+    end
+    ret str.Clone("")
+end
+
+func _free(s: str):
+    if s.Len() > 0: mem.Free(s as void*) end
+end
+
+func _drop(f: _Fields):
+    _free(f.state)
+    _free(f.code)
+    _free(f.error)
+end
+
+func _fields(query: str, ok &: bool): _Fields:
+    ok = true
+    mut f := _Fields {}
+    if query.Len() == 0: ret f end
+    parts := query.Split("&")
+    each part in parts:
+        at := str.Find(part, "=")
+        raw_key := at < 0 ? str.Clone(part) : str.Substr(part, 0, at)
+        raw_value := at < 0 ? str.Clone("") : str.Substr(part, at + 1, part.Len() - at - 1)
+        key := _decode(raw_key, ok)
+        value := _decode(raw_value, ok)
+        mem.Free(raw_key as void*)
+        mem.Free(raw_value as void*)
+        mut kept := false
+        if key == "state":
+            f.states++
+            if f.states == 1:
+                f.state = value
+                kept = true
+            end
+        else key == "code":
+            f.codes++
+            if f.codes == 1:
+                f.code = value
+                kept = true
+            end
+        else key == "error":
+            f.errors++
+            if f.errors == 1:
+                f.error = value
+                kept = true
+            end
+        end
+        if not kept: mem.Free(value as void*) end
+        mem.Free(key as void*)
+        mem.Free(part as void*)
+    end
+    parts.Free()
+    ret f
+end
+
+func _refusal(f: _Fields, state: str): str:
+    if f.states != 1 or f.state.Len() == 0: ret "oauth.missing_state" end
+    if not _same(f.state, state): ret "oauth.state_mismatch" end
+    if f.errors > 0: ret "oauth.provider_error" end
+    if f.codes != 1 or f.code.Len() == 0: ret "oauth.missing_code" end
+    ret ""
+end
+
+@en "AuthorizeURL"
+@fa "نشانی ورود"
+pub func AuthorizeURL(endpoint: str, client_id: str, redirect_uri: str, scope: str): Request throw:
+    if not _https(endpoint) or str.Contains(endpoint, "#"):
+        throw _fail(ErrorKind.InvalidArgument, "oauth.bad_endpoint", "the authorization endpoint must be an https address without a fragment")
+    end
+    if client_id.Len() == 0 or redirect_uri.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "oauth.missing_argument", "client_id and redirect_uri are required")
+    end
+    state := crypto.RandomHex(32)
+    verifier := pkce.GenerateVerifier()
+    challenge := try pkce.S256Challenge(verifier)
+    mut url := endpoint + (str.Contains(endpoint, "?") ? "&" : "?") + "response_type=code"
+    _append(url, "client_id", client_id)
+    _append(url, "redirect_uri", redirect_uri)
+    if scope.Len() > 0:
+        _append(url, "scope", scope)
+    end
+    _append(url, "state", state)
+    _append(url, "code_challenge", challenge)
+    _append(url, "code_challenge_method", "S256")
+    mem.Free(challenge as void*)
+    ret Request { url = url, state = state, verifier = verifier }
+end
+
+@en "ParseCallback"
+@fa "تجزیه بازگشت"
+pub func ParseCallback(redirect: str, state: str): str throw:
+    if state.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "oauth.no_state", "no state was kept for this sign-in")
+    end
+    query := _query(redirect)
+    mut ok := true
+    f := _fields(query, ok)
+    mem.Free(query as void*)
+    if not ok:
+        _drop(f)
+        throw _fail(ErrorKind.Syntax, "oauth.bad_redirect", "the redirect has a broken percent escape")
+    end
+    why := _refusal(f, state)
+    if why == "":
+        _free(f.state)
+        _free(f.error)
+        ret f.code
+    end
+    message := why == "oauth.missing_state" ? "the redirect has no single state" : (why == "oauth.state_mismatch" ? "the state of the redirect does not match" : (why == "oauth.provider_error" ? "the provider refused: " + f.error : "the redirect has no single code"))
+    _drop(f)
+    kind := why == "oauth.missing_code" ? ErrorKind.NotFound : ErrorKind.PermissionDenied
+    throw _fail(kind, why, message)
+end
+
+@en "ExchangeCode"
+@fa "تبادل کد"
+pub func ExchangeCode(token_url: str, client_id: str, redirect_uri: str, code: str, verifier: str): Token throw:
+    if not _https(token_url) and not _loopback(token_url):
+        throw _fail(ErrorKind.InvalidArgument, "oauth.bad_endpoint", "the token endpoint must be an https address")
+    end
+    if code.Len() == 0 or verifier.Len() == 0 or client_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "oauth.missing_argument", "client_id, code and verifier are required")
+    end
+    mut body := str.Clone("grant_type=authorization_code")
+    _append(body, "code", code)
+    _append(body, "redirect_uri", redirect_uri)
+    _append(body, "client_id", client_id)
+    _append(body, "code_verifier", verifier)
+    mut headers := http.NewHeaders()
+    defer headers.Free()
+    headers.Put("Content-Type", "application/x-www-form-urlencoded")
+    headers.Put("Accept", "application/json")
+    response := http.PostWith(token_url, body, headers)
+    mem.Free(body as void*)
+    text := http.Body(response)
+    if not http.Ok(response):
+        reason := json.Get(text, "error")
+        if reason.Len() == 0:
+            throw _fail(ErrorKind.Unavailable, "oauth.token_failed", "the token endpoint answered " + str.FromInt(http.Status(response) as i64))
+        end
+        throw _fail(ErrorKind.PermissionDenied, "oauth.token_refused", "the token endpoint refused: " + reason)
+    end
+    raw := json.GetRaw(text, "access_token")
+    quoted := str.StartsWith(raw, "\"")
+    mem.Free(raw as void*)
+    access := quoted ? json.Get(text, "access_token") : str.Clone("")
+    if access.Len() == 0:
+        throw _fail(ErrorKind.Unavailable, "oauth.no_token", "the token endpoint sent no access_token")
+    end
+    ret Token {
+        access_token = access,
+        token_type = json.Get(text, "token_type"),
+        refresh_token = json.Get(text, "refresh_token"),
+        id_token = json.Get(text, "id_token"),
+        scope = json.Get(text, "scope"),
+        expires_in = json.GetInt(text, "expires_in")
+    }
+end

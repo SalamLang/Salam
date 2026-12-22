@@ -1,0 +1,178 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+    import conv
+    import mem
+    import str
+
+    extern:
+        func salam_host_midi_supported(): int
+        func salam_host_midi_start(): int
+        func salam_host_midi_stop(): int
+        func salam_host_midi_poll(): int
+        func salam_host_midi_ports(): str
+        func salam_host_midi_open(id: str): int
+        func salam_host_midi_close(id: str): int
+        func salam_host_midi_is_open(id: str): int
+        func salam_host_midi_take(): str
+        func salam_host_midi_send(id: str, bytes: u8*, count: int): int
+    end
+
+    mut _host_on := false
+    mut _host_failed := false
+    mut _host_kept := Vector {} as Vector<str>
+    mut _host_ids := Vector {} as Vector<str>
+    mut _host_parsers := Vector {} as Vector<Parser>
+
+    func _host_parser(id: str): int:
+        each i, one in _host_ids:
+            if one == id:
+                ret i
+            end
+        end
+        _host_ids.Push(str.Clone(id))
+        _host_parsers.Push(Parser {})
+        ret _host_ids.Len() - 1
+    end
+
+    func _host_reset(id: str):
+        at := _host_parser(id)
+        mut old := _host_parsers.Get(at)
+        old._data.Free()
+        _host_parsers.Set(at, Parser {})
+    end
+
+    func _host_pending(): Vector<str>:
+        mut out := _host_kept
+        _host_kept = Vector {} as Vector<str>
+        fresh := str.Clone(salam_host_midi_take())
+        if fresh.Len() > 0:
+            more := fresh.Split("\x1e")
+            each record in more:
+                out.Push(record)
+            end
+            more.Free()
+        end
+        mem.Free(fresh as void*)
+        ret out
+    end
+
+    func _nibble(c: int): int:
+        ret c >= 97 ? c - 87 : c - 48
+    end
+
+    func _os_supported(): bool:
+        ret salam_host_midi_supported() != 0
+    end
+
+    func _os_request(_long: bool): int:
+        if not _host_on:
+            _host_failed = false
+            _host_on = salam_host_midi_start() != 0
+        end
+        ret _host_on ? 2 : 4
+    end
+
+    func _os_state(): int:
+        ret _host_failed ? 4 : _host_on ? 2 : 0
+    end
+
+    func _os_end():
+        _host_on = false
+        _host_failed = false
+        _host_kept.FreeAll()
+        _host_ids.Clear()
+        _host_parsers.Clear()
+        _ok := salam_host_midi_stop()
+    end
+
+    func _os_poll(): int:
+        flags := salam_host_midi_poll()
+        if (flags & 4) != 0:
+            _host_on = false
+            _host_failed = true
+            ret (flags & 3) | 2
+        end
+        ret flags
+    end
+
+    func _os_ports(): str:
+        ret str.Clone(salam_host_midi_ports())
+    end
+
+    func _os_open(id: str): bool:
+        was := salam_host_midi_is_open(id) != 0
+        if salam_host_midi_open(id) == 0:
+            ret false
+        end
+        if not was:
+            _host_reset(id)
+        end
+        ret true
+    end
+
+    func _os_close(id: str):
+        _ok := salam_host_midi_close(id)
+        _host_reset(id)
+        all := _host_pending()
+        mut keep := Vector {} as Vector<str>
+        each record in all:
+            if record.StartsWith(id + "\x1f"):
+                mem.Free(record as void*)
+            else:
+                keep.Push(record)
+            end
+        end
+        all.Free()
+        _host_kept = keep
+    end
+
+    func _os_is_open(id: str): bool:
+        ret salam_host_midi_is_open(id) != 0
+    end
+
+    func _os_take(): Vector<Message>:
+        mut out := Vector {} as Vector<Message>
+        records := _host_pending()
+        defer records.FreeAll()
+        each record in records:
+            f := record.Split("\x1f")
+            if f.Len() == 3:
+                at := _host_parser(f[0])
+                mut p := _host_parsers.Get(at)
+                raw := f[2] as u8*
+                repeat f[2].Len() / 2 in k:
+                    byte := _nibble(raw[k * 2] as int) * 16 + _nibble(raw[k * 2 + 1] as int)
+                    _feed(p, byte, _host_ids[at], conv.ParseFloatOr(f[1], 0.0), out)
+                end
+                _host_parsers.Set(at, p)
+            end
+            f.FreeAll()
+        end
+        ret out
+    end
+
+    func _os_send(id: str, bytes: Vector<u8>): bool:
+        raw := mem.AllocateZeroed(bytes.Len() as u64) as u8*
+        each i, x in bytes:
+            raw[i] = x
+        end
+        ok := salam_host_midi_send(id, raw, bytes.Len()) != 0
+        mem.Free(raw as void*)
+        ret ok
+    end
+end

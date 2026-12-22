@@ -1539,7 +1539,7 @@ seed gives the same result on every machine at any thread count). The deep
 learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
 `std/matrix`. Shape errors return the empty tensor / `0x0` matrix.
 
-- **`ai.tensor`**: n-d `f32` arrays, contiguous row-major, no views. `Tensor {data: Vector<f32>, shape: Vector<int>}` with `rank numel dim at SetAt at2 SetAt2 Reshape free`; build `Zeros(shape) Zeros1..4 Ones Full Scalar FromArray Arange Clone CopyInto Shape1..4`. `Add Sub Mul Div` broadcast
+- **`ai.tensor`**: n-d `f32` arrays, contiguous row-major, no views. `Tensor {data: Vector<f32>, shape: Vector<int>}` with `rank numel dim at SetAt at2 SetAt2 Reshape free`; build `Zeros(shape) Zeros1..4 Ones Full Scalar FromArray Arange Clone CopyFromto Shape1..4`. `Add Sub Mul Div` broadcast
   (equal, scalar, trailing `[N,D]+[D]`, `[N,1]`; `BroadcastShape Expand` for
   the general case), plus `AddScalar Scale Neg Exp Log Tanh Sigmoid Relu Gelu Sqrt Square PowScalar Clip` and `*InPlace`/`*Into` forms; shape `Reshape Permute SliceAxis0 Narrow Concat2 Stack2 Pad2D`; reduce `SumAll MeanAll MaxAll ArgMaxAll SumAxis MeanAxis ArgMaxAxis Softmax LogSoftmax`; products
   `MatMul MatMulInto BatchMatMul MatVec Dot Transpose2D`; conv
@@ -1565,10 +1565,10 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
   `PredictProba`, `transform`, `score`, `free`, hyperparameters as fields
   (`ml.KMeans { k = 3, seed = 7 }`). Preprocessing `StandardScaler MinMaxScaler LabelEncoder OneHotEncoder SimpleImputer PolynomialFeatures`;
   models `LinearReg Ridge Lasso NewElasticNet LogisticRegression KNNClassifier KNNRegressor GaussianNB MultinomialNB DecisionTree RandomForest AdaBoost GradientBoosting HistGradientBoosting LinearSVM SVC LDA QDA KMeans MiniBatchKMeans DBSCAN Agglomerative GaussianMixture PCA TruncatedSVD TSNE` (+ `KDTree`, `workers` on KNN/KMeans); metrics
-  `Accuracy ConfusionMatrix Precision Recall F1 RocAuc RocCurve LogLoss MSE MAE RMSE R2Score SilhouetteScore ...`; selection `TrainTestSplit KFold StratifiedKFold CrossValScore GridSearch`. Labels are a one-column matrix of
+  `Accuracy ConfusionMatrix Precision Recall F1 RocAuc RocCurve LogLoss MSE MAE RMSE R2Score SilhouetteScore ...`; selection `TrainTestSplit KFold StratifiedKFold CrossValScore GridSearch`; seeded toy data `MakeBlobs MakeMoons MakeCircles MakeRegression MakeClassification` (also forwarded by `data`, deprecated). Labels are a one-column matrix of
   0, 1, 2...; `fit` returns false on bad shapes; fit scalers on the training
   rows only.
-- **`data`**: `MakeBlobs MakeMoons MakeCircles MakeRegression MakeClassification` (seeded), `LoadCsv LoadCsvFile` → `Table` (`kinds ToMatrix SplitXy cat_levels`), `MatrixDataset.batches` → `BatchIter`
+- **`data`**: `LoadCsv LoadCsvFile` → `Table` (`kinds ToMatrix SplitXy cat_levels`), `MatrixDataset.batches` → `BatchIter`
   (`next next_tensor reset`), `LoadIdx LoadMnist ParseIdx`, `LoadImageFolder`,
   `XTensor YLabels`. `LoadCsv LoadCsvFile LoadIdx LoadMnist ParseIdx` are `throw`.
 - **`npy`**: `ReadNpy ReadNpyFile WriteNpy WriteNpyFile ToMatrix FromMatrix NpzList NpzRead NpzWrite`;
@@ -1633,11 +1633,11 @@ process.Child` runs a program on a pseudo terminal (POSIX only; type
   `\r` for Enter), `Resize GetSize Supported`.
   **`os.signal`** (POSIX signals; Windows has safe stubs): block, then
   wait. `NewSet AddSignal DelSignal IsSignal FillSet Block Unblock SetMask
-  CurrentMask` (sets are `void*`, `mem.Free` them), `WaitSignal(set)`
+CurrentMask` (sets are `void*`, `mem.Free` them), `WaitSignal(set)`
   returns the number, `Wait`/`WaitTimeout(set, out, ms)` return
   `WaitArrived WaitTimedOut WaitInvalid WaitFailed WaitBusy`, `Raise`,
   `Install(sig, handler)`/`Restore(sig, snapshot)`, and `SigInt SigTerm
-  SigHup SigUsr1 SigWinch` etc. (USR1/USR2/CHLD/CONT/STOP/TSTP differ by OS).
+SigHup SigUsr1 SigWinch` etc. (USR1/USR2/CHLD/CONT/STOP/TSTP differ by OS).
   Block in `main` **before** spawning threads, which inherit the mask; one
   waiter per process; `WaitTimeout` needs an `Install` first. SIGWINCH:
   `InstallWinchHandler NewWinchSet WaitWinch WakeWinch WinchSupported`.
@@ -1951,10 +1951,11 @@ end
   buffer) / `HmacSha256Raw/HmacSha384Raw/HmacSha512Raw` (pointer+length, for
   binary keys), `HashPassword VerifyPassword Pbkdf2HmacSha256Hex`,
   `RandomHex RandomToken RandomBytes SecretEquals`. **`HashPassword` uses
-  only 1000 PBKDF2 rounds**; for new systems build the
-  `pbkdf2-sha256$<rounds>$<salt>$<hex>` string yourself with
-  `Pbkdf2HmacSha256Hex` and 600000 rounds (`VerifyPassword` reads the rounds
-  from the string). Compare secrets with `SecretEquals`, never `==`.
+  600000 PBKDF2 rounds** (about half a second); `NeedsRehash` finds older,
+  weaker hashes and `HashPasswordRounds(pw, 1000)` keeps tests fast
+  (`VerifyPassword` reads the rounds from the string). Password hashing does
+  not work in a `--platform=js` build.
+  Compare secrets with `SecretEquals`, never `==`.
   `Sha256Hex` of a `str` hashes only up to the first NUL. `HashStr HashBytes HashInt` are hash-table hashes, not cryptographic.
 
 ### Time, memory, testing
@@ -2117,7 +2118,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   headers (`NewHeader HeaderAdd HeaderGet HeaderValues`), and JetStream basics
   (`AddStream StreamInfo JSPublish AddConsumer Fetch Ack Nak`), push consumers
   (`AddPushConsumer NextPush`) and key value buckets (`KVCreate KVPut KVGet
-  KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
+KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   never give up) with `opts.servers`, `reconnect_wait_ms`, `reconnect_buffer`;
   subscriptions are re-sent and publishes are held while the link is down.
   Nothing runs in the background: messages are read, and reconnects happen,
@@ -2135,7 +2136,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   (`NewBot SendMessage SendPhoto Poll SetWebhook InlineKeyboardMarkup ...`;
   every call is a GET, so no local file upload, and `Poll` never returns),
   **`webpush`** (`GenerateKeys KeysFrom Send`; new keys break every
-  subscription), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
+  subscription), **`webhook`** (`VerifyHex VerifyBase64 CheckStripe CheckSlack`; check the raw body before parsing, `CheckStripe` takes `now` and a tolerance and returns a `Verdict`; it cannot spot a repeated event, keep the event id), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
   your loads), **`grpc`** (`Dial UnaryCall NewServer RegisterMethod Serve`;
   the server is h2c only, one call at a time), **`rpc`** (JSON-RPC 2.0 and
   MessagePack-RPC: `Register NewServer HandleText Call DialClient`).
@@ -2170,9 +2171,12 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au, FLAC and Opus.
   8-, 16- and 24-bit PCM round-trip a `Clip` bit for bit; a true 32-bit integer source loses its low 8 bits to the f32 significand.
   Free every `Clip` with `audio.Free` and every `ByteBuf` with `compress.BufFree`; `Blocks`, `Headers`, `Notes`, `Scale` and friends return vectors the caller frees.
-- Video: **`video.vp8`** decodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
+- Video: **`video.vp8`** decodes and encodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
+- Video files: **`video.webm`** writes VP8 frames and Opus packets into a WebM file: `CreateFile(path, Settings { width, height, audio_channels }): Writer` or `NewWriter(settings)` in memory, then `Video(p, n, time_ms, key)`, `Audio(p, n, time_ms)`, `Close()`, `Free()`.
+- **`video.mp4`** writes H.264 frames (Annex B) and AAC or Opus into an MP4 file with the same calls: `Settings { width, height, rotation, audio_channels, aac, audio_rate, audio_delay }`. No H.264 encoder is included, and `Close()` is required for a playable file.
   A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
-  `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only. There is no video encoder yet.
+  `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only.
+  Sending: `NewEncoder(EncoderSettings { width, height, frame_rate, bitrate or quality, max_frame })` then `Encode(nv12, stride, ok): Packet` (`data size key quantizer`, valid until the next call) and `Ready RequestKeyFrame SetBitrate SetFrameRate SetMaxFrame MinMaxFrame Reset Free`. No frame is larger than `max_frame`, key frames included; after a lost or unsent frame call `RequestKeyFrame`. `Splitter { picture = 100 }` cuts a packet into RTP payloads: `Split(packet)` returns the count, `Payload(i)` a vector you free, marker on the last.
 - Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (needs the
   `salam_opencv_shim` library and OpenCV 4; `Color` is RGB while a `Mat` is
   BGR; free every `Mat`), **`graph`** (`Dijkstra ShortestPath PageRank Components ...`; unreachable is `GRAPH_INF`, and `Dijkstra` returns false
@@ -2258,14 +2262,14 @@ Each driver keeps its own full surface, and `Conn(d)` boxes one as a
 
 - **`db.sqlite`**:
   `Available Version Open Ok Exec Query Next Text Int Int64 Float IsNull Finish Prepare BindText BindInt BindFloat BindNull Reset LastInsertId Changes QueryInt QueryText Close Conn`. One `Database` is one connection: give each writing thread its own `Open`. There is no BLOB bind (store hex or base64), and `QueryInt`/`QueryText` take no parameters, so use them only on SQL you wrote.
-- **`db.postgres`** (native wire protocol, no libpq; TCP only, SCRAM/MD5/password auth, TLS via `sslmode`): `Available ClientVersion ServerVersion Open OpenFull Ok Ping Reset Close Error Exec ExecCount Query Quote QueryInt QueryText DatabaseName UserName HostName Port Conn`. Placeholders are `$1, $2`, not `?`. There is **no last insert id** - use `INSERT ... RETURNING id`; `LastInsertId()` goes through `lastval()` and is 0 when the session has used no sequence. Results are materialised, so every `Rows` must be closed (page large tables with `LIMIT`). No `COPY FROM STDIN`. `Commit` returns -1 when the server rolled the transaction back. `ServerVersion` is major \* 10000 + minor.
-- **`db.mysql`** (MariaDB/MySQL, native protocol, no libmysqlclient; TCP only, native_password and caching_sha2 auth, TLS when the server offers it, `SALAM_MYSQL_SSL_MODE` = DISABLED/REQUIRED/VERIFY_IDENTITY): `Open Ok Close Ping Error Errno Exec Query QueryOk Next Finish Text Int Int64 Float IsNull ColumnCount RowCount ColumnName AffectedRows LastInsertId Begin Commit Rollback Autocommit Escape SetCharset SelectDB QueryInt QueryText Conn`. This API hands every value over as text, so `ColumnType` answers `TYPE_TEXT` where the others report the column's own type; DDL commits implicitly, so `Tx.Rollback()` cannot undo it. **Threading**: a connection
+- **`db.postgres`** (native wire protocol, no libpq; TCP only, SCRAM/MD5/password auth, TLS via `sslmode`): `Available ClientVersion ServerVersion Open OpenFull Ok Ping Reset Close Error Exec ExecCount Query Quote QueryInt QueryText DatabaseName UserName HostName Port Conn`. **Values go in as parameters, not in the text:** `sql.NewArgs()` + `AddInt AddFloat AddText AddBool AddNull`, then `ExecArgs(sql, args)` / `QueryArgs(sql, args)` (extended protocol: the server gets the values apart from the SQL; placeholders are `$1, $2`, not `?`), also inside a transaction through `BeginArgs`, and `SetTimeout(ms)` limits every read and write of the connection. `Quote` is only for the rare case a statement cannot take a parameter. There is **no last insert id** - use `INSERT ... RETURNING id`; `LastInsertId()` goes through `lastval()` and is 0 when the session has used no sequence. `Query`/`QueryArgs` results are materialised, so every `Rows` must be closed. For large results use `StreamArgs(sql, args)` (on `Database` and `Txn`): a `dyn db.Rows` that reads one row per `Next()`; the connection is busy (every other call on it fails) until the last row was read or the rows were closed, `Close` reads away what is left, an error in the middle shows as `Failed()`, and only `Ok()` false means the statement never returned rows. Bulk rows: `CopyFrom(db, "COPY t FROM STDIN", data): i64` (COPY text or CSV, -1 on failure) and `CopyTo(db, "COPY t TO STDOUT", ok): str`; both keep the whole data in memory. `Commit` returns -1 when the server rolled the transaction back. `ServerVersion` is major \* 10000 + minor.
+- **`db.mysql`** (MariaDB/MySQL, native protocol, no libmysqlclient; TCP only, native_password and caching_sha2 auth, TLS when the server offers it, `SALAM_MYSQL_SSL_MODE` = DISABLED/REQUIRED/VERIFY_IDENTITY): `Open Ok Close Ping Error Errno Exec Query QueryOk Next Finish Text Int Int64 Float IsNull ColumnCount RowCount ColumnName AffectedRows LastInsertId Begin Commit Rollback Autocommit Escape SetCharset SelectDB QueryInt QueryText Conn`. For large results `StreamArgs(sql, args)` (on `Database` and `Txn`) gives a `dyn db.Rows` that reads one row per `Next()`; the connection is busy (every other call fails with errno 2014) until the last row was read or the rows were closed, and `Failed()` tells of an error in a later row. This API hands every value over as text, so `ColumnType` answers `TYPE_TEXT` where the others report the column's own type; DDL commits implicitly, so `Tx.Rollback()` cannot undo it. **Threading**: a connection
   cannot be used by two threads at once (it segfaults, it does not error), so
   a threaded server gives each request its own connection. Call
   `LibraryInit()` once from `main` before any thread starts, and `ThreadInit()`
   from each thread before its first query - `tests/en/apps/*api/_store.salam`
   is the worked example.
-- **`db.sql`** (read and check SQL without a database, the sqlc idea with your own DDL as the schema): `DialectOf DialectNamed` give a `Dialect` for `SQLITE MYSQL MARIADB POSTGRES`; `Lint(sql, d)` parses one statement or a whole `;` separated script and returns a `Report` of `Diag` values (`code message help line col offset length`, rendered by `ReportText`/`DiagText`); `ParamCount`/`Placeholders` count and list the placeholders. With a schema: `NewCatalog(d)` then `Apply(cat, ddl)` reads `CREATE TABLE`, `ALTER TABLE`, `DROP` and `CREATE VIEW` into a `Catalog` (so the migrations are the schema), `TableCount TableName HasTable ColumnCount ColumnAt HasColumn` look around it, and `Check(sql, cat)` resolves names: unknown table or column with the nearest real name offered, ambiguous column, INSERT arity, a NOT NULL column with no default left out, a write with no WHERE. `Analyze(sql, cat)` adds what the query takes and returns - `Param { marker ordinal table column kind not_null }` and `ResultCol { name table kind nullable }`, with outer joins making a whole side nullable - and `SalamType(kind, not_null)` names the Salam type to read it into (`T?` when it can be null). Codes: `SQL0xx` lexical, `SQL1xx` syntax, `SQL2xx` a dialect rule (`?` in postgres, `AUTO_INCREMENT` in sqlite, `ILIKE` outside postgres, `::` outside postgres, `LIMIT a, b` in postgres, `ON DUPLICATE KEY` outside mysql, `TRUNCATE`/`PRAGMA` in the wrong engine), `SQL3xx` the schema. Messages are English in both language modes; match on `code`. Free with `FreeReport`, `FreeCatalog`, `FreeAnalysis`. Putting values in: the three drivers do not all prepare and bind (only `db.sqlite` has `Prepare`/`Bind*`), so `NewArgs` + `AddInt AddFloat AddText AddBool AddNull` + `Fill(query, args, d, err)` writes the values into the SQL properly - the query is lexed first, so a `?` inside a string literal is left alone, the count has to match (`SQL400`), quotes are doubled, backslashes are doubled on MySQL, and a boolean is `TRUE`/`FALSE` on postgres and `1`/`0` elsewhere. It is substitution, not a prepared statement; `ArgCount` and `FreeArgs` round it out. Code generation, the sqlc half: annotate a `.sql` file with `-- name: GetUser :one` (`:one :many :exec :execrows`), then `ParseQueries(src, err)` and `Generate(pkg, queries, cat, err)` write a row struct and a typed function per query - parameters named and typed from the column each placeholder binds against, nullable columns as `T?` read through `IsNull`, every query analysed against the catalog first so a typo stops generation with the query's name. One `dyn db.Connection` signature serves all three engines. The command is `salam sql generate queries --schema=db --output=gen/store.salam --package=store`. The `salam sql check` command runs the same checks over `.sql` files and over every SQL string literal in `.salam` files (`--schema=` a file or a directory; without `--dialect=` each file is read with the engine it imports); a literal assembled from pieces (glued with `+` or `.concat`, or one that simply stops mid-statement) is a fragment, so it is counted in the summary and skipped instead of reported.
+- **`db.sql`** (read and check SQL without a database, the sqlc idea with your own DDL as the schema): `DialectOf DialectNamed` give a `Dialect` for `SQLITE MYSQL MARIADB POSTGRES`; `Lint(sql, d)` parses one statement or a whole `;` separated script and returns a `Report` of `Diag` values (`code message help line col offset length`, rendered by `ReportText`/`DiagText`); `ParamCount`/`Placeholders` count and list the placeholders. With a schema: `NewCatalog(d)` then `Apply(cat, ddl)` reads `CREATE TABLE`, `ALTER TABLE`, `DROP` and `CREATE VIEW` into a `Catalog` (so the migrations are the schema), `TableCount TableName HasTable ColumnCount ColumnAt HasColumn` look around it, and `Check(sql, cat)` resolves names: unknown table or column with the nearest real name offered, ambiguous column, INSERT arity, a NOT NULL column with no default left out, a write with no WHERE. `Analyze(sql, cat)` adds what the query takes and returns - `Param { marker ordinal table column kind not_null }` and `ResultCol { name table kind nullable }`, with outer joins making a whole side nullable - and `SalamType(kind, not_null)` names the Salam type to read it into (`T?` when it can be null). Codes: `SQL0xx` lexical, `SQL1xx` syntax, `SQL2xx` a dialect rule (`?` in postgres, `AUTO_INCREMENT` in sqlite, `ILIKE` outside postgres, `::` outside postgres, `LIMIT a, b` in postgres, `ON DUPLICATE KEY` outside mysql, `TRUNCATE`/`PRAGMA` in the wrong engine), `SQL3xx` the schema. Messages are English in both language modes; match on `code`. Free with `FreeReport`, `FreeCatalog`, `FreeAnalysis`. Putting values in: prefer `ExecArgs`/`QueryArgs` on `db.ArgsConnection` (`sqlite.ArgsConn(d)`, `mysql.ArgsConn(d)`, `postgres.ArgsConn(d)`; the values are bound on all three; MySQL prepares, executes and closes on every call), so one function serves the three engines, with `?` on SQLite and MySQL and `$1` on PostgreSQL. A `db.Pool` binds too when it is built with `db.NewPoolOpenBound(limit, open)`, where `open` returns a `dyn db.BoundConnection` (`sqlite.BoundConn(d)`, `mysql.BoundConn(d)`, `postgres.BoundConn(d)`), or filled with `db.AddBound(pool, c)`: `db.ArgsConn(pool, lease)` is then the leased connection with bound values, and `db.Conn(pool, lease)` is the same connection for everything else. For a lease without binding `db.ArgsConn` returns a value whose `Ok()` is false. For the other cases `NewArgs` + `AddInt AddFloat AddText AddBool AddNull` + `Fill(query, args, d, err)` writes the values into the SQL properly - the query is lexed first, so a `?` inside a string literal is left alone, the count has to match (`SQL400`), quotes are doubled, backslashes are doubled on MySQL, and a boolean is `TRUE`/`FALSE` on postgres and `1`/`0` elsewhere. It is substitution, not a prepared statement; `ArgCount` and `FreeArgs` round it out. Code generation, the sqlc half: annotate a `.sql` file with `-- name: GetUser :one` (`:one :many :exec :execrows`), then `ParseQueries(src, err)` and `Generate(pkg, queries, cat, err)` write a row struct and a typed function per query - parameters named and typed from the column each placeholder binds against, nullable columns as `T?` read through `IsNull`, every query analysed against the catalog first so a typo stops generation with the query's name. One `dyn db.Connection` signature serves all three engines. The command is `salam sql generate queries --schema=db --output=gen/store.salam --package=store`. The `salam sql check` command runs the same checks over `.sql` files and over every SQL string literal in `.salam` files (`--schema=` a file or a directory; without `--dialect=` each file is read with the engine it imports); a literal assembled from pieces (glued with `+` or `.concat`, or one that simply stops mid-statement) is a fragment, so it is counted in the summary and skipped instead of reported.
 - **The whole library is in `std/`** and ships with Salam, so no `salam add` is needed for any of it: `db.sqlite db.postgres db.mysql db.redis db.meilisearch db.elasticsearch db.typesense db.opensearch`, `audio` and every `audio.*`, `ai.tensor ai.autograd ai.nn ai.optim ai.ml ai.gguf ai.llm ai.onnx image data npy`, `net.http.swagger net.http.middleware net.http.session net.http.validate net.http2 net.websocket net.socketio net.email net.proxy`, `grpc rpc graphql ftp ssh aws google webpush telegram.bot`, `gui.webview opencv excel`. `salam add` is only for packages from GitHub and other hosts. Their API notes below still apply.
 - **`db.redis`** (RESP over TCP): `Connect Ok Error Close Ping Auth Select Set SetEx Get Exists Del Expire TTL Incr IncrBy Decr Append Keys HSet HGet HDel HExists HGetAll LPush RPush LPop RPop LLen LRange SAdd SRem SIsMember SMembers Publish`, anything else via `Command` and `Reply*`. Failures come
   back as empty values (`""`, 0, false); `Command` shows the server's
@@ -2475,6 +2479,11 @@ types must match the C struct. The same holds for `extern func (...)` pointers, 
 `export:` functions, and for `&fn` handed to C as a callback, on every backend. A
 function in an extern block may be `pub`, carry `@en`/`@fa`, and then be called as
 `pkg.Name`; the C symbol is always the declared name.
+
+A `func (...)` value (a lambda, or a variable that holds one) is not a C code
+address, so passing it to a `func (...)` parameter of a C function is a compile
+error. For a C callback declare the parameter `void*` and pass `&name` of a
+function. Externs of the JavaScript and Wasm runtimes take function values.
 
 **Exporting Salam functions to C (`export:`):** `extern:` only _declares_
 symbols defined elsewhere (no bodies). A Salam function that C code, a C
@@ -4005,7 +4014,7 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
 `audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`),
-`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`).
+`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`), `video/webm` `وب ام` (`ویدیو.وب ام`), `video/mp4` `ام‌پی‌فور` (`ویدیو.ام‌پی‌فور`).
 
 A few function names, to show the style: `str.Len` `طول`, `str.Split`
 `تفکیک کردن`, `str.Join` `بپیوند`, `str.Trim` `پیرایش`, `str.Replace`

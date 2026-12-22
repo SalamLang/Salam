@@ -19,11 +19,14 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.metrics
+import log
 import net.internal.rendergate
 import io
 import encoding.json
 import crypto
 import sync
+import thread
 import time
 import conv
 import str
@@ -54,6 +57,14 @@ const _GZIP_MIN := 1024
 
 const _GZIP_CACHE_MAX := 16777216
 
+const _CACHE_MAX_BYTES := 33554432
+
+const _CACHE_MAX_ENTRIES := 512
+
+const _SM_LIMIT := 50000
+
+const _CACHE_MAX_TTL := 3600
+
 mut _px_prefix := Vector {} as Vector<str>
 mut _px_target := Vector {} as Vector<str>
 mut _px_strip := false
@@ -63,6 +74,32 @@ mut _names := Vector {} as Vector<str>
 
 mut _fns := Vector {} as Vector<i64>
 
+mut _form_h := Vector {} as Vector<i64>
+
+mut _form_err := Vector {} as Vector<str>
+
+mut _form_st := Vector {} as Vector<int>
+
+mut _form_fe := Vector {} as Vector<str>
+
+mut _form_vals := Vector {} as Vector<str>
+
+mut _form_parts := Vector {} as Vector<i64>
+
+mut _vw_h := Vector {} as Vector<i64>
+
+mut _vw_path := Vector {} as Vector<str>
+
+mut _vw_query := Vector {} as Vector<str>
+
+mut _vw_act := Vector {} as Vector<str>
+
+mut _vw_fe := Vector {} as Vector<str>
+
+mut _vw_vals := Vector {} as Vector<str>
+
+mut _vw_state := Vector {} as Vector<int>
+
 mut _cur_tid := Vector {} as Vector<i64>
 
 mut _cur_h := Vector {} as Vector<i64>
@@ -71,6 +108,10 @@ mut _cur_done := Vector {} as Vector<bool>
 
 mut _cur_args := Vector {} as Vector<str>
 
+mut _tr_tid := Vector {} as Vector<i64>
+
+mut _tr_head := Vector {} as Vector<str>
+
 mut _secret := ""
 
 mut _max_body := _DEFAULT_MAX_BODY
@@ -78,8 +119,18 @@ mut _max_body := _DEFAULT_MAX_BODY
 mut _ttl := _DEFAULT_TTL
 
 mut _static_dir := ""
+
+mut _sm_mu := sync.NewMutex()
+
+mut _sm_h := 0 as i64
+
+mut _sm_value := ""
+
+mut _sm_got := false
 mut _hdr_names := Vector {} as Vector<str>
 mut _hdr_values := Vector {} as Vector<str>
+mut _hdr_paths := Vector {} as Vector<str>
+mut _tokens_dropped := false
 
 mut _render_fn := 0 as i64
 
@@ -102,6 +153,135 @@ mut _gz_data := Vector {} as Vector<i64>
 mut _gz_len := Vector {} as Vector<int>
 
 mut _gz_bytes := 0
+
+mut _pc_mu := sync.NewMutex()
+
+mut _pc_log := ""
+
+mut _pc_log_read := false
+
+mut _pc_log_seen := 0
+
+mut _pc_pat := Vector {} as Vector<str>
+
+mut _pc_ttl := Vector {} as Vector<int>
+
+mut _pc_stale := Vector {} as Vector<int>
+
+mut _pc_rtags := Vector {} as Vector<str>
+
+mut _pc_tags := Vector {} as Vector<str>
+
+mut _pc_key := Vector {} as Vector<str>
+
+mut _pc_body := Vector {} as Vector<str>
+
+mut _pc_etag := Vector {} as Vector<str>
+
+mut _pc_fresh := Vector {} as Vector<i64>
+
+mut _pc_keep := Vector {} as Vector<i64>
+
+mut _pc_ttls := Vector {} as Vector<int>
+
+mut _pc_bytes := 0
+
+mut _pc_limit := _CACHE_MAX_BYTES
+
+mut _pc_cap_h := Vector {} as Vector<i64>
+
+mut _pc_cap_body := Vector {} as Vector<str>
+
+mut _pc_cap_bad := Vector {} as Vector<bool>
+
+mut _pc_cap_tags := Vector {} as Vector<str>
+
+mut _pc_cap_key := Vector {} as Vector<str>
+
+mut _pc_cap_gone := Vector {} as Vector<str>
+
+mut _pc_bg_busy := false
+
+mut _pc_bg_thread := thread.Thread {}
+
+mut _pc_bg_path := ""
+
+mut _pc_bg_query := ""
+
+mut _pc_bg_host := ""
+
+mut _pc_bg_lang := ""
+
+mut _pc_bg_key := ""
+
+mut _pc_bg_rule := 0
+
+mut _st_pat := Vector {} as Vector<str>
+
+mut _st_head := ""
+
+mut _mx_on := false
+
+mut _access_log := false
+
+mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
+
+mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
+
+@en "FormUpload"
+@fa "بارگذاری فرم"
+pub struct FormUpload:
+    @en "field"
+    @fa "نام ورودی"
+    pub field: str = ""
+    @en "filename"
+    @fa "نام پرونده"
+    pub filename: str = ""
+    @en "content_type"
+    @fa "نوع محتوا"
+    pub content_type: str = ""
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+
+    @en "Found"
+    @fa "رسیده است"
+    pub func Found(): bool: ret this.filename.Len() > 0 end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(): str:
+        parts := _form_held()
+        at := _part_at(parts, this.field)
+        if at < 0: ret str.Clone("") end
+        box := (parts as void*) as mime.MultipartParts*
+        part := box[0].items.Get(at)
+        if part.path.Len() > 0: ret os.ReadFile(part.path) end
+        n := part.body.len
+        out := mem.Allocate((n + 1) as u64)
+        if n > 0: mem.Copy(out, part.body.data, n as u64) end
+        (out as u8*)[n] = 0 as u8
+        ret out as str
+    end
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(path: str): bool:
+        parts := _form_held()
+        at := _part_at(parts, this.field)
+        if at < 0: ret false end
+        box := (parts as void*) as mime.MultipartParts*
+        part := box[0].items.Get(at)
+        if part.path.Len() > 0: ret os.Copy(part.path, path) == 0 end
+        mut sink := compress.SinkOpen(path, part.body.len as i64)
+        mut ok := not sink.failed
+        if ok and part.body.len > 0:
+            ok = compress.SinkWrite(sink, part.body.data, part.body.len)
+        end
+        closed := compress.SinkClose(sink)
+        ret ok and closed
+    end
+end
 
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
@@ -441,7 +621,7 @@ func _hidden_or_bad(rel: str): bool:
     mut k := 0
     until k < segs.Len():
         s := segs.Get(k)
-        if s == ".." or s == "_headers": bad = true end
+        if s == ".." or s == "_headers" or s == "_cache" or s == "_stream": bad = true end
         if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
         k++
     end
@@ -809,15 +989,17 @@ func _serve_static(c: i64): bool:
     else:
         http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
     end
+    _apply_headers(c, path)
     if _etag_matches(http.Header(c, "If-None-Match"), etag):
         http.SetStatus(c, 304)
         http.Text(c, "")
         _free(target)
         ret true
     end
-    if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
+    if (str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf")) and not _hdr_off(path, "Access-Control-Allow-Origin"):
         http.SetHeader(c, "Access-Control-Allow-Origin", "*")
     end
+    _apply_headers(c, path)
     stamp := http.Own(c, time.FormatHTTPDate(fs.ModTime(target)))
     http.SetHeader(c, "Last-Modified", stamp)
     if not use_gz:
@@ -845,6 +1027,147 @@ func _serve_static(c: i64): bool:
     sent := http.File(c, target, ct)
     _free(target)
     ret sent
+end
+
+func _sm_call(c: i64, fn: i64, out &: str): bool:
+    sync.Lock(_sm_mu)
+    _sm_h = c
+    _sm_got = false
+    _enter(c, "{}")
+    callhandler(fn, c)
+    _done := _leave()
+    got := _sm_got
+    if got: out = _sm_value end
+    _sm_h = 0 as i64
+    sync.Unlock(_sm_mu)
+    ret got
+end
+
+func _sm_hex(sb &: str.StringBuilder, d: int):
+    str.BufAppendChar(sb, d < 10 ? 48 + d : 55 + d)
+end
+
+func _sm_text(s: str): str:
+    p := (s as void*) as i8*
+    n := str.ByteLen(s)
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        b := (p[i] as int) & 255
+        if b == 38:
+            str.BufAppend(sb, "&amp;")
+        else b > 127 or b <= 32 or b == 34 or b == 60 or b == 62:
+            str.BufAppendChar(sb, 37)
+            _sm_hex(sb, b / 16)
+            _sm_hex(sb, b % 16)
+        else:
+            str.BufAppendChar(sb, b)
+        end
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _sm_merge(xml: str, close: int, site: str, lastmod: str, list: str): str:
+    mut room := _SM_LIMIT
+    mut at := str.IndexOf(xml, "<url>")
+    until at >= 0 and room > 0:
+        room--
+        at = str.IndexFrom(xml, "<url>", at + 5)
+    end
+    mut sb := str.NewBuilder()
+    head := xml.Substr(0, close)
+    str.BufAppend(sb, head)
+    _free(head)
+    mut items := json.Items(list)
+    mut i := 0
+    until i < items.Len() and room > 0:
+        path := json.Unquote(items.Get(i))
+        if str.StartsWith(path, "/"):
+            esc := _sm_text(path)
+            loc := _cat3("<loc>", site, esc)
+            whole := _cat3(loc, "</loc>", "")
+            if str.IndexOf(xml, whole) < 0:
+                str.BufAppend(sb, "  <url>\n    ")
+                str.BufAppend(sb, whole)
+                str.BufAppend(sb, "\n")
+                if lastmod.Len() > 0:
+                    str.BufAppend(sb, "    <lastmod>")
+                    str.BufAppend(sb, lastmod)
+                    str.BufAppend(sb, "</lastmod>\n")
+                end
+                str.BufAppend(sb, "  </url>\n")
+                room--
+            end
+            _free(whole)
+            _free(loc)
+            _free(esc)
+        end
+        _free(path)
+        i++
+    end
+    _free_all(items)
+    str.BufAppend(sb, "</urlset>\n")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _sm_serve(c: i64): bool:
+    if _static_dir.Len() == 0: ret false end
+    mark := filepath.Join(_static_dir, ".sitemap-paths")
+    if not os.Exists(mark):
+        _free(mark)
+        ret false
+    end
+    text := io.ReadFile(mark)
+    _free(mark)
+    mut lines := text.Split("\n")
+    _free(text)
+    file := filepath.Join(_static_dir, "sitemap.xml")
+    if lines.Len() < 3 or not os.Exists(file):
+        _free(file)
+        _free_all(lines)
+        ret false
+    end
+    xml := io.ReadFile(file)
+    _free(file)
+    close := str.IndexOf(xml, "</urlset>")
+    if close < 0:
+        _free(xml)
+        _free_all(lines)
+        ret false
+    end
+    name := lines.Get(0)
+    fn := _lookup(name)
+    mut list := ""
+    mut got := false
+    if fn != (0 as i64): got = _sm_call(c, fn, list) end
+    if got and str.StartsWith(list, "["):
+        body := _sm_merge(xml, close, lines.Get(1), lines.Get(2), list)
+        http.SetStatus(c, 200)
+        http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+        _apply_headers(c, "/sitemap.xml")
+        http.Bytes(c, "application/xml", (body as void*), str.ByteLen(body))
+        if _gzip_on:
+            http.VaryAcceptEncoding(c)
+            _gz := http.GzipBody(c, _gzip_min)
+        end
+        _free(body)
+    else:
+        why := _cat3("ssr: sitemap_paths: server func ", name, fn == (0 as i64) ? " does not exist" : " gave no list of paths")
+        io.EPrintln(why)
+        _free(why)
+        http.SetStatus(c, 503)
+        http.SetHeader(c, "Cache-Control", "no-store")
+        http.Text(c, "sitemap unavailable")
+    end
+    if got: _free(list) end
+    _free(xml)
+    _free_all(lines)
+    ret true
 end
 
 func _px_find(path: str): int:
@@ -875,12 +1198,608 @@ func _px_serve(c: i64, hit: int, path: str):
     end
 end
 
-func _apply_headers(c: i64):
+func _hdr_flat(path: str): str:
+    if not str.Contains(path, "//"): ret str.Clone(path) end
+    mut sb := str.NewBuilder()
+    mut prev := false
     mut i := 0
-    until i < _hdr_names.Len():
-        http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+    until i < path.Len():
+        ch := path.Substr(i, 1)
+        if not (prev and ch == "/"): str.BufAppend(sb, ch) end
+        prev = ch == "/"
+        _free(ch)
         i++
     end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _hdr_match(pat: str, raw: str): bool:
+    path := _hdr_flat(raw)
+    ok := _hdr_match_flat(pat, path)
+    _free(path)
+    ret ok
+end
+
+func _hdr_match_flat(pat: str, path: str): bool:
+    if pat == "/*" or pat == "*": ret true end
+    if str.EndsWith(pat, "/*"):
+        ret str.StartsWith(path, pat.Substr(0, pat.Len() - 1))
+    end
+    if str.StartsWith(pat, "*"):
+        ret str.EndsWith(path, pat.Substr(1, pat.Len() - 1))
+    end
+    ret pat == path
+end
+
+func _hdr_off(path: str, name: str): bool:
+    mut off := false
+    mut i := 0
+    until i < _hdr_names.Len():
+        pat := _hdr_paths.Get(i)
+        if (pat.Len() == 0 or _hdr_match(pat, path)) and str.EqualFold(_hdr_names.Get(i), name):
+            off = _hdr_values.Get(i) == "none"
+        end
+        i++
+    end
+    ret off
+end
+
+func _apply_headers(c: i64, path: str):
+    mut round := 0
+    until round < 2:
+        mut i := 0
+        until i < _hdr_names.Len():
+            pat := _hdr_paths.Get(i)
+            is_global := pat.Len() == 0
+            if (round == 0) == is_global and (is_global or _hdr_match(pat, path)):
+                if _hdr_values.Get(i) != "none":
+                    http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+                end
+            end
+            i++
+        end
+        round++
+    end
+end
+
+func _pc_rule(path: str): int:
+    mut hit := -1
+    mut i := 0
+    until i < _pc_pat.Len():
+        if _hdr_match(_pc_pat.Get(i), path): hit = i end
+        i++
+    end
+    if hit >= 0 and _pc_ttl.Get(hit) <= 0: ret -1 end
+    ret hit
+end
+
+func _pc_key_of(c: i64, path: str): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, path)
+    str.BufAppend(sb, "?")
+    str.BufAppend(sb, http.RawQuery(c))
+    str.BufAppend(sb, "\n")
+    str.BufAppend(sb, http.Header(c, "Host"))
+    str.BufAppend(sb, "\n")
+    str.BufAppend(sb, http.Header(c, "Accept-Language"))
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _pc_find(key: str): int:
+    mut i := 0
+    until i < _pc_key.Len():
+        if _pc_key.Get(i) == key: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _pc_drop(i: int):
+    _pc_bytes -= _pc_body.Get(i).Len()
+    _free(_pc_key.Get(i))
+    _free(_pc_body.Get(i))
+    _free(_pc_etag.Get(i))
+    _free(_pc_tags.Get(i))
+    _pc_key.RemoveAt(i)
+    _pc_body.RemoveAt(i)
+    _pc_etag.RemoveAt(i)
+    _pc_tags.RemoveAt(i)
+    _pc_fresh.RemoveAt(i)
+    _pc_keep.RemoveAt(i)
+    _pc_ttls.RemoveAt(i)
+end
+
+func _pc_oldest(): int:
+    mut best := 0
+    mut i := 1
+    until i < _pc_fresh.Len():
+        if _pc_fresh.Get(i) < _pc_fresh.Get(best): best = i end
+        i++
+    end
+    ret best
+end
+
+func _pc_has_tag(list: str, tag: str): bool:
+    needle := _cat3(",", tag, ",")
+    ok := list.Includes(needle)
+    _free(needle)
+    ret ok
+end
+
+func _pc_tag_ok(tag: str): bool:
+    n := tag.Len()
+    if n == 0 or n > 64: ret false end
+    p := (tag as void*) as i8*
+    mut i := 0
+    until i < n:
+        ch := (p[i] as int) & 255
+        if ch <= 32 or ch == 44 or ch >= 127: ret false end
+        i++
+    end
+    ret true
+end
+
+func _pc_add_tags(out: str, list: str): str:
+    if list.Len() == 0: ret out end
+    mut parts := list.Split(",")
+    mut cur := out
+    mut i := 0
+    until i < parts.Len():
+        one := parts.Get(i)
+        if one.Len() > 0 and not _pc_has_tag(cur, one):
+            next := _cat3(cur, one, ",")
+            _free(cur)
+            cur = next
+        end
+        i++
+    end
+    _free_all(parts)
+    ret cur
+end
+
+func _pc_join_tags(a: str, b: str): str:
+    first := _pc_add_tags(str.Clone(","), a)
+    ret _pc_add_tags(first, b)
+end
+
+func _pc_set_rule_tags(rule: int, text: str):
+    mut parts := text.Split(",")
+    mut out := str.Clone("")
+    mut i := 0
+    until i < parts.Len():
+        one := str.Trim(parts.Get(i))
+        wrapped := _cat3(",", out, "")
+        if _pc_tag_ok(one) and not _pc_has_tag(wrapped, one):
+            next := _cat3(out, one, ",")
+            _free(out)
+            out = next
+        end
+        _free(wrapped)
+        _free(one)
+        i++
+    end
+    _free_all(parts)
+    _free(_pc_rtags.Get(rule))
+    _pc_rtags.Set(rule, out)
+end
+
+func _pc_cache_control(ttl: int): str:
+    t := conv.FormatInt(ttl as i64)
+    out := _cat3("public, max-age=0, s-maxage=", t, ", must-revalidate")
+    _free(t)
+    ret out
+end
+
+func _pc_send(c: i64, status: int, body: str, etag: str, ttl: int, how: str):
+    cc := _pc_cache_control(ttl)
+    http.SetHeader(c, "ETag", etag)
+    http.SetHeader(c, "Cache-Control", cc)
+    http.SetHeader(c, "X-Salam-Cache", how)
+    _free(cc)
+    if _etag_matches(http.Header(c, "If-None-Match"), etag):
+        http.SetStatus(c, 304)
+        http.Text(c, "")
+    else:
+        http.SetStatus(c, status)
+        http.Html(c, body)
+    end
+end
+
+func _pc_drop_prefix(prefix: str): int:
+    mut n := 0
+    _pc_spoil(prefix)
+    mut i := 0
+    until i < _pc_key.Len():
+        if str.StartsWith(_pc_key.Get(i), prefix):
+            _pc_drop(i)
+            n++
+        else:
+            i++
+        end
+    end
+    ret n
+end
+
+func _pc_drop_tag(tag: str): int:
+    mut n := 0
+    _pc_spoil_tag(tag)
+    mut i := 0
+    until i < _pc_key.Len():
+        if _pc_has_tag(_pc_tags.Get(i), tag):
+            _pc_drop(i)
+            n++
+        else:
+            i++
+        end
+    end
+    ret n
+end
+
+func _pc_log_path(): str:
+    if not _pc_log_read:
+        _pc_log = env.Get("SALAM_SSR_PURGE_LOG")
+        _pc_log_read = true
+    end
+    ret _pc_log
+end
+
+func _pc_catch_up():
+    path := _pc_log_path()
+    if path.Len() == 0 or fs.Size(path) <= (_pc_log_seen as i64): ret end
+    text := fs.ReadText(path)
+    mut start := _pc_log_seen
+    mut i := start
+    n := text.Len()
+    until i < n:
+        if text[i] == '\n':
+            line := text.Substr(start, i - start)
+            if str.StartsWith(line, "p ") or str.StartsWith(line, "t "):
+                what := line.Substr(2, line.Len() - 2)
+                if str.StartsWith(line, "p "):
+                    _ := _pc_drop_prefix(what)
+                else:
+                    _ := _pc_drop_tag(what)
+                end
+                _free(what)
+            end
+            _free(line)
+            start = i + 1
+        end
+        i++
+    end
+    _pc_log_seen = start
+    _free(text)
+end
+
+func _pc_tell(kind: str, what: str):
+    path := _pc_log_path()
+    if path.Len() == 0 or what.Find("\n") >= 0: ret end
+    line := _cat3(kind, what, "\n")
+    _ := fs.Append(path, line)
+    _free(line)
+end
+
+func _pc_serve(c: i64, key: str, stale_ok: bool, swr &: bool): bool:
+    now := sync.NowMs()
+    sync.Lock(_pc_mu)
+    _pc_catch_up()
+    i := _pc_find(key)
+    if i < 0:
+        sync.Unlock(_pc_mu)
+        ret false
+    end
+    fresh := now < _pc_fresh.Get(i)
+    if not fresh and not (stale_ok and now < _pc_keep.Get(i)):
+        if now >= _pc_keep.Get(i): _pc_drop(i) end
+        sync.Unlock(_pc_mu)
+        ret false
+    end
+    body := str.Clone(_pc_body.Get(i))
+    etag := str.Clone(_pc_etag.Get(i))
+    ttl := _pc_ttls.Get(i)
+    sync.Unlock(_pc_mu)
+    mut how := "hit"
+    if not fresh:
+        how = "stale"
+        swr = true
+    end
+    _pc_send(c, 200, body, etag, ttl, how)
+    _free(body)
+    _free(etag)
+    ret true
+end
+
+func _pc_begin(c: i64, key: str):
+    sync.Lock(_pc_mu)
+    _pc_cap_h.Push(c)
+    _pc_cap_body.Push("")
+    _pc_cap_bad.Push(false)
+    _pc_cap_tags.Push("")
+    _pc_cap_key.Push(str.Clone(key))
+    _pc_cap_gone.Push(str.Clone(","))
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_taint():
+    h := _current()
+    if h == (0 as i64): ret end
+    sync.Lock(_pc_mu)
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == h: _pc_cap_bad.Set(i, true) end
+        i++
+    end
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_capture(c: i64, status: int, html: str):
+    sync.Lock(_pc_mu)
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == c:
+            old := _pc_cap_body.Get(i)
+            if old.Len() > 0: _free(old) end
+            if status == 200:
+                _pc_cap_body.Set(i, str.Clone(html))
+            else:
+                _pc_cap_body.Set(i, "")
+                _pc_cap_bad.Set(i, true)
+            end
+        end
+        i++
+    end
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_spoil(prefix: str):
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if str.StartsWith(_pc_cap_key.Get(i), prefix): _pc_cap_bad.Set(i, true) end
+        i++
+    end
+end
+
+func _pc_spoil_tag(tag: str):
+    if not _pc_tag_ok(tag): ret end
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        old := _pc_cap_gone.Get(i)
+        if not _pc_has_tag(old, tag):
+            _pc_cap_gone.Set(i, _cat3(old, tag, ","))
+            _free(old)
+        end
+        i++
+    end
+end
+
+func _pc_any_tag(tags: str, gone: str): bool:
+    mut parts := gone.Split(",")
+    mut found := false
+    mut i := 0
+    until i < parts.Len():
+        one := parts.Get(i)
+        if one.Len() > 0 and _pc_has_tag(tags, one): found = true end
+        i++
+    end
+    _free_all(parts)
+    ret found
+end
+
+func _pc_end(c: i64): bool:
+    mut stale := false
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == c:
+            if _pc_cap_bad.Get(i): stale = true end
+            _free(_pc_cap_key.Get(i))
+            _free(_pc_cap_gone.Get(i))
+            _r1 := _pc_cap_h.RemoveAt(i)
+            _r2 := _pc_cap_body.RemoveAt(i)
+            _r3 := _pc_cap_bad.RemoveAt(i)
+            _r4 := _pc_cap_tags.RemoveAt(i)
+            _r5 := _pc_cap_key.RemoveAt(i)
+            _r6 := _pc_cap_gone.RemoveAt(i)
+        else:
+            i++
+        end
+    end
+    ret stale
+end
+
+func _pc_store(c: i64, key: str, body: str, etag: str, ttl: int, stale: int, tags: str): bool:
+    now := sync.NowMs()
+    sync.Lock(_pc_mu)
+    _pc_catch_up()
+    mut purged := false
+    mut k := 0
+    until k < _pc_cap_h.Len():
+        if _pc_cap_h.Get(k) == c and _pc_any_tag(tags, _pc_cap_gone.Get(k)): purged = true end
+        k++
+    end
+    if _pc_end(c) or purged:
+        sync.Unlock(_pc_mu)
+        ret false
+    end
+    i := _pc_find(key)
+    if i >= 0: _pc_drop(i) end
+    until _pc_key.Len() > 0 and (_pc_key.Len() >= _CACHE_MAX_ENTRIES or _pc_bytes + body.Len() > _pc_limit):
+        _pc_drop(_pc_oldest())
+    end
+    if body.Len() <= _pc_limit:
+        _pc_key.Push(str.Clone(key))
+        _pc_body.Push(str.Clone(body))
+        _pc_etag.Push(str.Clone(etag))
+        _pc_tags.Push(str.Clone(tags))
+        _pc_fresh.Push(now + (ttl as i64) * (1000 as i64))
+        _pc_keep.Push(now + ((ttl + stale) as i64) * (1000 as i64))
+        _pc_ttls.Push(ttl)
+        _pc_bytes += body.Len()
+    end
+    sync.Unlock(_pc_mu)
+    ret true
+end
+
+func _pc_finish(c: i64, key: str, rule: int, done: bool):
+    sync.Lock(_pc_mu)
+    mut body := ""
+    mut bad := true
+    mut ctags := ""
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == c:
+            body = _pc_cap_body.Get(i)
+            bad = _pc_cap_bad.Get(i)
+            ctags = _pc_cap_tags.Get(i)
+            _pc_cap_body.Set(i, "")
+            _pc_cap_tags.Set(i, "")
+        end
+        i++
+    end
+    sync.Unlock(_pc_mu)
+    ok := done and not bad and body.Len() > 0 and http.Status(c) == 200 and
+        http.ResponseHeader(c, "Set-Cookie").Len() == 0 and
+        http.ResponseHeader(c, "Location").Len() == 0
+    if not ok:
+        sync.Lock(_pc_mu)
+        _gone := _pc_end(c)
+        sync.Unlock(_pc_mu)
+        if body.Len() > 0: _free(body) end
+        if ctags.Len() > 0: _free(ctags) end
+        ret
+    end
+    mut ttl := _pc_ttl.Get(rule)
+    if ttl > _CACHE_MAX_TTL: ttl = _CACHE_MAX_TTL end
+    sum := crypto.HmacSha256Hex("salam-page-cache", body)
+    etag := _cat3("W/\"", sum.Substr(0, 32), "\"")
+    tags := _pc_join_tags(_pc_rtags.Get(rule), ctags)
+    if _pc_store(c, key, body, etag, ttl, _pc_stale.Get(rule), tags):
+        _pc_send(c, 200, body, etag, ttl, "miss")
+    end
+    _free(tags)
+    if ctags.Len() > 0: _free(ctags) end
+    _free(sum)
+    _free(etag)
+    _free(body)
+end
+
+func _pc_bg_free():
+    _free(_pc_bg_path)
+    _free(_pc_bg_query)
+    _free(_pc_bg_host)
+    _free(_pc_bg_lang)
+    _free(_pc_bg_key)
+end
+
+func _pc_drop_expired(key: str):
+    sync.Lock(_pc_mu)
+    i := _pc_find(key)
+    if i >= 0 and sync.NowMs() >= _pc_fresh.Get(i): _pc_drop(i) end
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_bg_main(_arg: void*):
+    budget := rendergate.Budget()
+    if rendergate.Enter(budget):
+        mut target := _pc_bg_path
+        if _pc_bg_query.Len() > 0: target = _cat3(_pc_bg_path, "?", _pc_bg_query) end
+        h := http.NewLocal("GET", target, "")
+        if _pc_bg_query.Len() > 0: _free(target) end
+        http.LocalHeader(h, "Host", _pc_bg_host)
+        http.LocalHeader(h, "Accept-Language", _pc_bg_lang)
+        _pc_begin(h, _pc_bg_key)
+        _enter(h, "{}")
+        callhandler(_render_fn, h)
+        done := _leave()
+        rendergate.Leave()
+        _pc_finish(h, _pc_bg_key, _pc_bg_rule, done)
+        http.FreeLocal(h)
+        _pc_drop_expired(_pc_bg_key)
+    end
+    _pc_bg_free()
+    sync.Lock(_pc_mu)
+    _pc_bg_busy = false
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_refresh(c: i64, path: str, key: str, rule: int):
+    sync.Lock(_pc_mu)
+    if _pc_bg_busy:
+        sync.Unlock(_pc_mu)
+        ret
+    end
+    if thread.Valid(_pc_bg_thread): thread.Join(_pc_bg_thread) end
+    _pc_bg_busy = true
+    _pc_bg_path = str.Clone(path)
+    _pc_bg_query = str.Clone(http.RawQuery(c))
+    _pc_bg_host = str.Clone(http.Header(c, "Host"))
+    _pc_bg_lang = str.Clone(http.Header(c, "Accept-Language"))
+    _pc_bg_key = str.Clone(key)
+    _pc_bg_rule = rule
+    _pc_bg_thread = thread.SpawnStack(_pc_bg_main, null, 0 as u64)
+    if not thread.Valid(_pc_bg_thread):
+        _pc_bg_free()
+        _pc_bg_busy = false
+    end
+    sync.Unlock(_pc_mu)
+end
+
+func _cache_endpoint(c: i64):
+    want := env.Get("SALAM_SSR_PURGE_TOKEN")
+    if want.Len() < 16 or not _same(want, http.Header(c, "X-Salam-Purge")):
+        _reject(c, 403, "forbidden")
+        ret
+    end
+    prefix := http.Query(c, "prefix")
+    tag := http.Query(c, "tag")
+    mut n := 0
+    if tag.Len() > 0:
+        n = CachePurgeTag(tag)
+    else prefix.Len() == 0:
+        n = CacheClear()
+    else:
+        n = CachePurge(prefix)
+    end
+    t := conv.FormatInt(n as i64)
+    body := _cat3("{\"purged\":", t, "}")
+    _free(t)
+    _reply(c, 200, body)
+end
+
+func _st_start(c: i64, path: str):
+    if _st_pat.Len() == 0 or _st_head.Len() == 0 or devreload.Enabled(): ret end
+    mut i := 0
+    until i < _st_pat.Len() and not _hdr_match(_st_pat.Get(i), path):
+        i++
+    end
+    if i >= _st_pat.Len() or http.Method(c) != "GET": ret end
+    http.SetHeader(c, "Content-Type", "text/html; charset=utf-8")
+    http.SetHeader(c, "Cache-Control", "no-cache")
+    http.SetHeader(c, "X-Accel-Buffering", "no")
+    _sent := http._StreamHead(c, _st_head)
+end
+
+func _st_rest(c: i64, status: int, html: str, redirect: str):
+    mut sb := str.NewBuilder()
+    if redirect.Len() > 0:
+        safe := _html_text(redirect)
+        str.BufAppend(sb, "<meta http-equiv=\"refresh\" content=\"0;url=")
+        str.BufAppend(sb, safe)
+        str.BufAppend(sb, "\">")
+        _free(safe)
+    else:
+        if status != 200: str.BufAppend(sb, "<meta name=\"robots\" content=\"noindex\">") end
+        skip := str.StartsWith(html, "<!doctype html>") ? 15 : 0
+        rest := html.Substr(skip, html.Len() - skip)
+        str.BufAppend(sb, rest)
+        _free(rest)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    http.Html(c, http.Own(c, out))
 end
 
 func _fallback(c: i64):
@@ -896,26 +1815,66 @@ func _fallback(c: i64):
         http.Text(c, "not found")
         ret
     end
+    if method == "POST" and _form_literal(c, path): ret end
     if method == "GET" or method == "HEAD":
-        _apply_headers(c)
+        if path == "/sitemap.xml" and _sm_serve(c): ret end
+        _apply_headers(c, path)
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
+            mut crule := -1
+            mut ckey := ""
+            if method == "GET" and _pc_pat.Len() > 0 and not devreload.Enabled() and
+                http.Header(c, "Authorization").Len() == 0:
+                crule = _pc_rule(path)
+            end
+            if crule >= 0:
+                ckey = _pc_key_of(c, path)
+                mut swr := false
+                if _pc_serve(c, ckey, _pc_stale.Get(crule) > 0, swr):
+                    if swr: _pc_refresh(c, path, ckey, crule) end
+                    _free(ckey)
+                    if _gzip_on:
+                        _gz_hit := http.GzipBody(c, _gzip_min)
+                    end
+                    ret
+                end
+            end
             budget := rendergate.Budget()
             if not rendergate.Enter(budget):
+                mut swr2 := false
+                if crule >= 0 and _pc_serve(c, ckey, true, swr2):
+                    _free(ckey)
+                    ret
+                end
+                if crule >= 0: _free(ckey) end
                 http.SetHeader(c, "Retry-After", "1")
                 http.SetStatus(c, 503)
                 http.Text(c, "busy")
                 ret
             end
+            mut swr3 := false
+            if crule >= 0 and _pc_serve(c, ckey, false, swr3):
+                rendergate.Leave()
+                _free(ckey)
+                if _gzip_on:
+                    _gz_hit2 := http.GzipBody(c, _gzip_min)
+                end
+                ret
+            end
+            if crule >= 0: _pc_begin(c, ckey) else: _st_start(c, path) end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
             rendergate.Leave()
+            if crule >= 0:
+                _pc_finish(c, ckey, crule, done)
+                _free(ckey)
+            end
             if not done:
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")
             end
-            if _gzip_on:
+            if _gzip_on and not http._Streamed(c):
                 _gz_ok := http.GzipBody(c, _gzip_min)
             end
             ret
@@ -923,6 +1882,1447 @@ func _fallback(c: i64):
     end
     http.SetStatus(c, 404)
     http.Text(c, "not found")
+end
+
+func _html_text(s: str): str:
+    mut sb := str.NewBuilder()
+    n := str.ByteLen(s)
+    p := (s as void*) as i8*
+    mut i := 0
+    until i < n:
+        code := (p[i] as int) & 255
+        if code == 38:
+            str.BufAppend(sb, "&amp;")
+        else code == 60:
+            str.BufAppend(sb, "&lt;")
+        else code == 62:
+            str.BufAppend(sb, "&gt;")
+        else code == 34:
+            str.BufAppend(sb, "&quot;")
+        else code == 39:
+            str.BufAppend(sb, "&#x27;")
+        else:
+            str.BufAppendChar(sb, code)
+        end
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _form_find(h: i64): int:
+    n := _form_h.Len()
+    mut i := 0
+    until i < n:
+        if _form_h.Get(i) == h: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _form_active(h: i64): bool:
+    sync.Lock(_mu)
+    i := _form_find(h)
+    live := i >= 0 and _form_st.Get(i) == 0
+    sync.Unlock(_mu)
+    ret live
+end
+
+func _form_begin(h: i64, parts: i64):
+    sync.Lock(_mu)
+    _form_parts.Push(parts)
+    _form_h.Push(h)
+    _form_err.Push(str.Clone(""))
+    _form_st.Push(0)
+    _form_fe.Push(str.Clone(""))
+    _form_vals.Push(str.Clone(""))
+    sync.Unlock(_mu)
+end
+
+func _form_end(h: i64):
+    _form_flush(h)
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        last := _form_h.Len() - 1
+        old := _form_err.Get(i)
+        olde := _form_fe.Get(i)
+        oldv := _form_vals.Get(i)
+        _form_h.Set(i, _form_h.Get(last))
+        _form_err.Set(i, _form_err.Get(last))
+        _form_st.Set(i, _form_st.Get(last))
+        _form_fe.Set(i, _form_fe.Get(last))
+        _form_vals.Set(i, _form_vals.Get(last))
+        _form_parts.Set(i, _form_parts.Get(last))
+        _form_parts.Pop()
+        _form_h.Pop()
+        _form_err.Pop()
+        _form_st.Pop()
+        _form_fe.Pop()
+        _form_vals.Pop()
+        _free(old)
+        _free(olde)
+        _free(oldv)
+    end
+    sync.Unlock(_mu)
+end
+
+func _form_held(): i64:
+    h := _current()
+    mut held := 0 as i64
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0: held = _form_parts.Get(i) end
+    sync.Unlock(_mu)
+    ret held
+end
+
+func _base_name(name: str): str:
+    mut start := 0
+    n := str.ByteLen(name)
+    p := (name as void*) as i8*
+    mut i := 0
+    until i < n:
+        ch := (p[i] as int) & 255
+        if ch == 47 or ch == 92: start = i + 1 end
+        i++
+    end
+    out := name.Substr(start, n - start)
+    if out == "." or out == "..":
+        _free(out)
+        ret str.Clone("")
+    end
+    ret out
+end
+
+func _part_at(held: i64, field: str): int:
+    if held == (0 as i64): ret -1 end
+    box := (held as void*) as mime.MultipartParts*
+    parts := box[0]
+    n := parts.items.Len()
+    mut i := 0
+    until i < n:
+        part := parts.items.Get(i)
+        if part.name == field and part.filename.Len() > 0: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _form_errors(h: i64): str:
+    mut out := str.Clone("")
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        _free(out)
+        out = str.Clone(_form_err.Get(i))
+    end
+    sync.Unlock(_mu)
+    ret out
+end
+
+func _auth_of(url: str): str:
+    rest := _authority(url)
+    mut cut := rest.Len()
+    mut i := 0
+    until i < rest.Len():
+        ch := rest.Substr(i, 1)
+        if ch == "/" or ch == "?" or ch == "#":
+            cut = i
+            _free(ch)
+            break
+        end
+        _free(ch)
+        i++
+    end
+    out := rest.Substr(0, cut)
+    _free(rest)
+    ret out
+end
+
+func _form_origin(c: i64): bool:
+    site := http.Header(c, "Sec-Fetch-Site")
+    if site.Len() > 0 and site != "same-origin": ret false end
+    host := http.Header(c, "Host")
+    mut from := http.Header(c, "Origin")
+    if from.Len() == 0: from = http.Header(c, "Referer") end
+    if from.Len() == 0: ret true end
+    auth := _auth_of(from)
+    same := auth.Len() > 0 and host.Len() > 0 and str.EqualFold(auth, host)
+    _free(auth)
+    ret same
+end
+
+func _safe_target(t: str): bool:
+    n := str.ByteLen(t)
+    if n == 0: ret false end
+    p := (t as void*) as i8*
+    if (p[0] as int) != 47: ret false end
+    if n > 1 and ((p[1] as int) == 47 or (p[1] as int) == 92): ret false end
+    mut i := 0
+    until i < n:
+        code := (p[i] as int) & 255
+        if code < 32 or code == 127: ret false end
+        i++
+    end
+    ret true
+end
+
+func _form_back(c: i64): str:
+    ref := http.Header(c, "Referer")
+    host := http.Header(c, "Host")
+    if ref.Len() > 0:
+        auth := _auth_of(ref)
+        same := auth.Len() > 0 and host.Len() > 0 and str.EqualFold(auth, host)
+        if same:
+            rest := _authority(ref)
+            slash := rest.Find("/")
+            if slash >= 0:
+                tail := rest.Substr(slash, rest.Len() - slash)
+                _free(rest)
+                _free(auth)
+                if _safe_target(tail): ret tail end
+                _free(tail)
+                ret str.Clone("/")
+            end
+            _free(rest)
+        end
+        _free(auth)
+    end
+    ret str.Clone("/")
+end
+
+func _form_page(c: i64, status: int, title: str, items: str):
+    t := _html_text(title)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "<!doctype html><html><head><meta charset=\"utf-8\">")
+    str.BufAppend(sb, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    str.BufAppend(sb, "<title>")
+    str.BufAppend(sb, t)
+    str.BufAppend(sb, "</title></head><body><h1>")
+    str.BufAppend(sb, t)
+    str.BufAppend(sb, "</h1>")
+    if items.Len() > 0:
+        str.BufAppend(sb, "<ul>")
+        str.BufAppend(sb, items)
+        str.BufAppend(sb, "</ul>")
+    end
+    back := _form_back(c)
+    bt := _html_text(back)
+    str.BufAppend(sb, "<p><a href=\"")
+    str.BufAppend(sb, bt)
+    str.BufAppend(sb, "\">Go back</a></p></body></html>")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    _free(back)
+    _free(bt)
+    _free(t)
+    http.SetStatus(c, status)
+    http.SetHeader(c, "Cache-Control", "no-store")
+    http.SetHeader(c, "X-Content-Type-Options", "nosniff")
+    http.Html(c, http.Own(c, body))
+end
+
+func _app(sb &: str.StringBuilder, s: str, a: int, b: int):
+    if b <= a: ret end
+    part := s.Substr(a, b - a)
+    str.BufAppend(sb, part)
+    _free(part)
+end
+
+func _ci_find(p: i8*, n: int, from: int, lit: str): int:
+    mut i := from
+    until i < n:
+        if ((p[i] as int) & 255) == 60 and _ci_at(p, n, i, lit): ret i end
+        i++
+    end
+    ret -1
+end
+
+func _ci_at(p: i8*, n: int, i: int, lit: str): bool:
+    ln := str.ByteLen(lit)
+    if i + ln > n: ret false end
+    lp := (lit as void*) as i8*
+    mut k := 0
+    until k < ln:
+        mut a := (p[i + k] as int) & 255
+        b := (lp[k] as int) & 255
+        if a >= 65 and a <= 90: a += 32 end
+        if a != b: ret false end
+        k++
+    end
+    ret true
+end
+
+func _is_ws(ch: int): bool:
+    ret ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
+end
+
+func _tag_end(p: i8*, n: int, i: int): int:
+    mut q := 0
+    mut k := i + 1
+    until k < n:
+        ch := (p[k] as int) & 255
+        if q != 0:
+            if ch == q: q = 0 end
+        else ch == 34 or ch == 39:
+            q = ch
+        else ch == 62:
+            ret k
+        end
+        k++
+    end
+    ret -1
+end
+
+func _attr_at(tag: str, name: str, span &: Vector<int>): bool:
+    n := str.ByteLen(tag)
+    p := (tag as void*) as i8*
+    mut i := 1
+    until i < n:
+        ch := (p[i] as int) & 255
+        if _is_ws(ch) or ch == 62 or ch == 47: break end
+        i++
+    end
+    until i < n:
+        ws0 := i
+        until i < n and _is_ws((p[i] as int) & 255):
+            i++
+        end
+        if i >= n: ret false end
+        c0 := (p[i] as int) & 255
+        if c0 == 62: ret false end
+        if c0 == 47 and i + 1 < n and ((p[i + 1] as int) & 255) == 62: ret false end
+        ns := i
+        until i < n:
+            cc := (p[i] as int) & 255
+            if _is_ws(cc) or cc == 61 or cc == 62 or cc == 47: break end
+            i++
+        end
+        if i == ns:
+            i++
+            continue
+        end
+        nm := tag.Substr(ns, i - ns)
+        mut vs := i
+        mut ve := i
+        mut stop := i
+        mut j := i
+        until j < n and _is_ws((p[j] as int) & 255):
+            j++
+        end
+        if j < n and ((p[j] as int) & 255) == 61:
+            j++
+            until j < n and _is_ws((p[j] as int) & 255):
+                j++
+            end
+            if j < n and (((p[j] as int) & 255) == 34 or ((p[j] as int) & 255) == 39):
+                q := (p[j] as int) & 255
+                vs = j + 1
+                ve = vs
+                until ve < n and ((p[ve] as int) & 255) != q:
+                    ve++
+                end
+                stop = ve + 1
+                if ve >= n: stop = n end
+            else:
+                vs = j
+                ve = j
+                until ve < n:
+                    cv := (p[ve] as int) & 255
+                    if _is_ws(cv) or cv == 62: break end
+                    ve++
+                end
+                stop = ve
+            end
+            i = stop
+        end
+        if str.EqualFold(nm, name):
+            _free(nm)
+            span.Push(ws0)
+            span.Push(stop)
+            span.Push(vs)
+            span.Push(ve)
+            ret true
+        end
+        _free(nm)
+    end
+    ret false
+end
+
+func _attr_value(tag: str, name: str): str:
+    mut sp := Vector {} as Vector<int>
+    mut out := str.Clone("")
+    if _attr_at(tag, name, sp):
+        _free(out)
+        out = tag.Substr(sp.Get(2), sp.Get(3) - sp.Get(2))
+    end
+    sp.Free()
+    ret out
+end
+
+func _tag_set(tag: str, name: str, extra: str): str:
+    mut sp := Vector {} as Vector<int>
+    mut base := str.Clone(tag)
+    if _attr_at(tag, name, sp):
+        a := tag.Substr(0, sp.Get(0))
+        b := tag.Substr(sp.Get(1), tag.Len() - sp.Get(1))
+        _free(base)
+        base = _cat3(a, b, "")
+        _free(a)
+        _free(b)
+    end
+    sp.Free()
+    mut cut := base.Len() - 1
+    if str.EndsWith(base, "/>"): cut = base.Len() - 2 end
+    head := base.Substr(0, cut)
+    tail := base.Substr(cut, base.Len() - cut)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, head)
+    if extra.Len() > 0:
+        str.BufAppend(sb, " ")
+        str.BufAppend(sb, extra)
+    end
+    str.BufAppend(sb, tail)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _free(base)
+    _free(head)
+    _free(tail)
+    ret out
+end
+
+func _fe_parse(fe: str, fields &: Vector<str>, messages &: Vector<str>):
+    n := str.ByteLen(fe)
+    p := (fe as void*) as i8*
+    mut start := 0
+    mut sep := -1
+    mut i := 0
+    until i < n:
+        ch := (p[i] as int) & 255
+        if ch == 31 and sep < 0:
+            sep = i
+        else ch == 30:
+            if sep >= 0:
+                fields.Push(fe.Substr(start, sep - start))
+                messages.Push(fe.Substr(sep + 1, i - sep - 1))
+            end
+            start = i + 1
+            sep = -1
+        end
+        i++
+    end
+end
+
+func _form_clean(s: str): str:
+    n := str.ByteLen(s)
+    p := (s as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        mut code := (p[i] as int) & 255
+        if code == 30 or code == 31: code = 32 end
+        str.BufAppendChar(sb, code)
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _err_span(sb &: str.StringBuilder, message: str):
+    m := _html_text(message)
+    str.BufAppend(sb, "<span class=\"field-error\" role=\"alert\">")
+    str.BufAppend(sb, m)
+    str.BufAppend(sb, "</span>")
+    _free(m)
+end
+
+func _err_after(sb &: str.StringBuilder, name: str, fields: Vector<str>, messages: Vector<str>, placed &: Vector<bool>):
+    if name.Len() == 0: ret end
+    mut k := 0
+    until k < fields.Len():
+        if fields.Get(k) == name:
+            _err_span(sb, messages.Get(k))
+            placed.Set(k, true)
+        end
+        k++
+    end
+end
+
+func _err_rest(sb &: str.StringBuilder, fields: Vector<str>, messages: Vector<str>, placed &: Vector<bool>):
+    mut opened := false
+    mut k := 0
+    until k < fields.Len():
+        if not placed.Get(k):
+            if not opened:
+                str.BufAppend(sb, "<ul class=\"form-errors\" role=\"alert\">")
+                opened = true
+            end
+            f := _html_text(fields.Get(k))
+            m := _html_text(messages.Get(k))
+            str.BufAppend(sb, "<li>")
+            if f.Len() > 0:
+                str.BufAppend(sb, "<strong>")
+                str.BufAppend(sb, f)
+                str.BufAppend(sb, "</strong>: ")
+            end
+            str.BufAppend(sb, m)
+            str.BufAppend(sb, "</li>")
+            _free(f)
+            _free(m)
+            placed.Set(k, true)
+        end
+        k++
+    end
+    if opened: str.BufAppend(sb, "</ul>") end
+end
+
+func _field_tag(tag: str, name: str, kind: str, vals: str, fields: Vector<str>): str:
+    mut out := str.Clone(tag)
+    mut bad := false
+    mut k := 0
+    until k < fields.Len():
+        if name.Len() > 0 and fields.Get(k) == name: bad = true end
+        k++
+    end
+    if bad:
+        next := _tag_set(out, "aria-invalid", "aria-invalid=\"true\"")
+        _free(out)
+        out = next
+    end
+    has := name.Len() > 0 and json.Has(vals, name)
+    if not has and (kind == "checkbox" or kind == "radio") and name.Len() > 0 and vals.Len() > 2:
+        next := _tag_set(out, "checked", "")
+        _free(out)
+        out = next
+    end
+    if not has: ret out end
+    value := json.Get(vals, name)
+    if kind == "checkbox" or kind == "radio":
+        mut mine := _attr_value(tag, "value")
+        if mine.Len() == 0:
+            _free(mine)
+            mine = str.Clone("on")
+        end
+        mut extra := ""
+        plain := _unescape(mine)
+        if plain == value: extra = "checked" end
+        next := _tag_set(out, "checked", extra)
+        _free(out)
+        out = next
+        _free(mine)
+        _free(plain)
+    else:
+        e := _html_text(value)
+        attr := _cat3("value=\"", e, "\"")
+        next := _tag_set(out, "value", attr)
+        _free(out)
+        out = next
+        _free(e)
+        _free(attr)
+    end
+    _free(value)
+    ret out
+end
+
+func _unescape(s: str): str:
+    n := str.ByteLen(s)
+    p := (s as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        mut code := (p[i] as int) & 255
+        mut step := 1
+        if code == 38:
+            if _ci_at(p, n, i, "&amp;"): step = 5
+            else _ci_at(p, n, i, "&lt;"):
+                code = 60
+                step = 4
+            else _ci_at(p, n, i, "&gt;"):
+                code = 62
+                step = 4
+            else _ci_at(p, n, i, "&quot;"):
+                code = 34
+                step = 6
+            else _ci_at(p, n, i, "&#x27;"):
+                code = 39
+                step = 6
+            else _ci_at(p, n, i, "&#39;"):
+                code = 39
+                step = 5
+            end
+        end
+        str.BufAppendChar(sb, code)
+        i += step
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _option_is(html: str, tag: str, from: int, stop: int, value: str): bool:
+    p := (html as void*) as i8*
+    mut sp := Vector {} as Vector<int>
+    mut raw := str.Clone("")
+    if _attr_at(tag, "value", sp):
+        _free(raw)
+        raw = tag.Substr(sp.Get(2), sp.Get(3) - sp.Get(2))
+    else:
+        mut close := _ci_find(p, stop, from, "<")
+        if close < 0: close = stop end
+        text := html.Substr(from, close - from)
+        _free(raw)
+        raw = str.Trim(text)
+        _free(text)
+    end
+    sp.Free()
+    got := _unescape(raw)
+    same := got == value
+    _free(raw)
+    _free(got)
+    ret same
+end
+
+func _options_pick(html: str, from: int, stop: int, value: str): str:
+    p := (html as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut copied := from
+    mut picked := false
+    mut i := _ci_find(p, stop, from, "<option")
+    until i >= 0:
+        mut after := 0
+        if i + 7 < stop: after = (p[i + 7] as int) & 255 end
+        e := _tag_end(p, stop, i)
+        if e < 0: break end
+        if _is_ws(after) or after == 62 or after == 47:
+            tag := html.Substr(i, e - i + 1)
+            mut extra := ""
+            if not picked and _option_is(html, tag, e + 1, stop, value):
+                extra = "selected"
+                picked = true
+            end
+            next := _tag_set(tag, "selected", extra)
+            _app(sb, html, copied, i)
+            str.BufAppend(sb, next)
+            copied = e + 1
+            _free(next)
+            _free(tag)
+        end
+        i = _ci_find(p, stop, e + 1, "<option")
+    end
+    _app(sb, html, copied, stop)
+    mut out := str.BufStr(sb)
+    str.BufFree(sb)
+    if not picked:
+        _free(out)
+        out = html.Substr(from, stop - from)
+    end
+    ret out
+end
+
+func _drop_scripts(html: str): str:
+    n := str.ByteLen(html)
+    p := (html as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut copied := 0
+    mut i := _ci_find(p, n, 0, "<script")
+    until i >= 0:
+        e := _tag_end(p, n, i)
+        if e < 0: break end
+        close := _ci_find(p, n, e + 1, "</script")
+        if close < 0: break end
+        ce := _tag_end(p, n, close)
+        if ce < 0: break end
+        tag := html.Substr(i, e - i + 1)
+        kind := _attr_value(tag, "type")
+        if kind.Len() == 0 or str.EqualFold(kind, "module") or str.EqualFold(kind, "text/javascript"):
+            _app(sb, html, copied, i)
+            copied = ce + 1
+        end
+        _free(kind)
+        _free(tag)
+        i = _ci_find(p, n, ce + 1, "<script")
+    end
+    _app(sb, html, copied, n)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _form_decorate(source: str, act: str, fe: str, vals: str): str:
+    mut fields := Vector {} as Vector<str>
+    mut messages := Vector {} as Vector<str>
+    _fe_parse(fe, fields, messages)
+    mut placed := Vector {} as Vector<bool>
+    mut pi := 0
+    until pi < fields.Len():
+        placed.Push(false)
+        pi++
+    end
+    html := _drop_scripts(source)
+    n := str.ByteLen(html)
+    p := (html as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut copied := 0
+    mut found := false
+    mut inform := false
+    mut i := 0
+    until i < n:
+        if ((p[i] as int) & 255) != 60:
+            i++
+            continue
+        end
+        if inform and _ci_at(p, n, i, "</form"):
+            _app(sb, html, copied, i)
+            copied = i
+            _err_rest(sb, fields, messages, placed)
+            inform = false
+            i += 6
+            continue
+        end
+        if _ci_at(p, n, i, "<form") and i + 5 < n and (_is_ws((p[i + 5] as int) & 255) or ((p[i + 5] as int) & 255) == 62):
+            e := _tag_end(p, n, i)
+            if e < 0: break end
+            tag := html.Substr(i, e - i + 1)
+            raw := _attr_value(tag, "action")
+            got := _decode_segment(raw)
+            if got == act:
+                inform = true
+                found = true
+            end
+            _free(raw)
+            _free(got)
+            _free(tag)
+            i = e + 1
+            continue
+        end
+        if inform and (_ci_at(p, n, i, "<input") or _ci_at(p, n, i, "<textarea") or _ci_at(p, n, i, "<select")):
+            mut kind := "input"
+            mut tlen := 6
+            if _ci_at(p, n, i, "<textarea"):
+                kind = "textarea"
+                tlen = 9
+            else _ci_at(p, n, i, "<select"):
+                kind = "select"
+                tlen = 7
+            end
+            if i + tlen >= n or not (_is_ws((p[i + tlen] as int) & 255) or ((p[i + tlen] as int) & 255) == 62 or ((p[i + tlen] as int) & 255) == 47):
+                i++
+                continue
+            end
+            e := _tag_end(p, n, i)
+            if e < 0: break end
+            tag := html.Substr(i, e - i + 1)
+            name := _attr_value(tag, "name")
+            tyraw := _attr_value(tag, "type")
+            mut ty := str.Lower(tyraw)
+            _free(tyraw)
+            if ty.Len() == 0:
+                _free(ty)
+                ty = str.Clone("text")
+            end
+            skip := ty == "password" or ty == "file" or ty == "submit" or ty == "button" or ty == "reset" or ty == "image" or ty == "hidden"
+            _app(sb, html, copied, i)
+            mut after := e + 1
+            if kind == "input":
+                if skip:
+                    str.BufAppend(sb, tag)
+                else:
+                    nt := _field_tag(tag, name, ty, vals, fields)
+                    str.BufAppend(sb, nt)
+                    _free(nt)
+                end
+                if not skip: _err_after(sb, name, fields, messages, placed) end
+            else kind == "textarea":
+                close := _ci_find(p, n, e + 1, "</textarea")
+                if close < 0:
+                    str.BufAppend(sb, tag)
+                else:
+                    mut ce := _tag_end(p, n, close)
+                    if ce < 0: ce = close end
+                    nt := _field_tag(tag, name, "textarea", "{}", fields)
+                    str.BufAppend(sb, nt)
+                    _free(nt)
+                    if name.Len() > 0 and json.Has(vals, name):
+                        v := json.Get(vals, name)
+                        ev := _html_text(v)
+                        str.BufAppend(sb, ev)
+                        _free(v)
+                        _free(ev)
+                    else:
+                        _app(sb, html, e + 1, close)
+                    end
+                    _app(sb, html, close, ce + 1)
+                    _err_after(sb, name, fields, messages, placed)
+                    after = ce + 1
+                end
+            else:
+                nt := _field_tag(tag, name, "select", "{}", fields)
+                str.BufAppend(sb, nt)
+                _free(nt)
+                close := _ci_find(p, n, e + 1, "</select")
+                if close >= 0:
+                    mut ce := _tag_end(p, n, close)
+                    if ce < 0: ce = close end
+                    mut many := Vector {} as Vector<int>
+                    multiple := _attr_at(tag, "multiple", many)
+                    many.Free()
+                    if not multiple and name.Len() > 0 and json.Has(vals, name):
+                        v := json.Get(vals, name)
+                        options := _options_pick(html, e + 1, close, v)
+                        str.BufAppend(sb, options)
+                        _free(v)
+                        _free(options)
+                        _app(sb, html, close, ce + 1)
+                    else:
+                        _app(sb, html, e + 1, ce + 1)
+                    end
+                    after = ce + 1
+                end
+                _err_after(sb, name, fields, messages, placed)
+            end
+            copied = after
+            i = after
+            _free(name)
+            _free(ty)
+            _free(tag)
+            continue
+        end
+        i++
+    end
+    _app(sb, html, copied, n)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _free_all(fields)
+    _free_all(messages)
+    placed.Free()
+    _free(html)
+    if not found:
+        _free(out)
+        ret str.Clone("")
+    end
+    ret out
+end
+
+func _view_find(h: i64): int:
+    n := _vw_h.Len()
+    mut i := 0
+    until i < n:
+        if _vw_h.Get(i) == h: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _view_active(h: i64): bool:
+    sync.Lock(_mu)
+    i := _view_find(h)
+    live := i >= 0 and _vw_state.Get(i) == 0
+    sync.Unlock(_mu)
+    ret live
+end
+
+func _view_drop(h: i64): int:
+    mut st := 2
+    sync.Lock(_mu)
+    i := _view_find(h)
+    if i >= 0:
+        st = _vw_state.Get(i)
+        last := _vw_h.Len() - 1
+        a := _vw_path.Get(i)
+        b := _vw_query.Get(i)
+        c := _vw_act.Get(i)
+        d := _vw_fe.Get(i)
+        e := _vw_vals.Get(i)
+        _vw_h.Set(i, _vw_h.Get(last))
+        _vw_path.Set(i, _vw_path.Get(last))
+        _vw_query.Set(i, _vw_query.Get(last))
+        _vw_act.Set(i, _vw_act.Get(last))
+        _vw_fe.Set(i, _vw_fe.Get(last))
+        _vw_vals.Set(i, _vw_vals.Get(last))
+        _vw_state.Set(i, _vw_state.Get(last))
+        _vw_h.Pop()
+        _vw_path.Pop()
+        _vw_query.Pop()
+        _vw_act.Pop()
+        _vw_fe.Pop()
+        _vw_vals.Pop()
+        _vw_state.Pop()
+        _free(a)
+        _free(b)
+        _free(c)
+        _free(d)
+        _free(e)
+    end
+    sync.Unlock(_mu)
+    ret st
+end
+
+func _view_respond(c: i64, status: int, html: str, redirect: str):
+    mut act := str.Clone("")
+    mut fe := str.Clone("")
+    mut vals := str.Clone("")
+    sync.Lock(_mu)
+    i := _view_find(c)
+    if i >= 0:
+        _free(act)
+        _free(fe)
+        _free(vals)
+        act = str.Clone(_vw_act.Get(i))
+        fe = str.Clone(_vw_fe.Get(i))
+        vals = str.Clone(_vw_vals.Get(i))
+    end
+    sync.Unlock(_mu)
+    mut ok := false
+    if redirect.Len() == 0 and status == 200 and i >= 0:
+        page := _form_decorate(html, act, fe, vals)
+        if page.Len() > 0:
+            http.SetStatus(c, 422)
+            http.SetHeader(c, "Cache-Control", "no-store")
+            http.SetHeader(c, "X-Content-Type-Options", "nosniff")
+            http.Html(c, http.Own(c, page))
+            ok = true
+        else:
+            _free(page)
+        end
+    end
+    sync.Lock(_mu)
+    j := _view_find(c)
+    if j >= 0: _vw_state.Set(j, ok ? 1 : 2) end
+    sync.Unlock(_mu)
+    _free(act)
+    _free(fe)
+    _free(vals)
+end
+
+func _form_rerender(c: i64, fe: str, vals: str): bool:
+    if _render_fn == (0 as i64): ret false end
+    ref := http.Header(c, "Referer")
+    if ref.Len() == 0: ret false end
+    back := _form_back(c)
+    mut vpath := str.Clone(back)
+    mut vquery := str.Clone("")
+    at := back.Find("?")
+    if at >= 0:
+        _free(vpath)
+        _free(vquery)
+        vpath = back.Substr(0, at)
+        vquery = back.Substr(at + 1, back.Len() - at - 1)
+    end
+    _free(back)
+    act := _decode_segment(http.Path(c))
+    sync.Lock(_mu)
+    _vw_h.Push(c)
+    _vw_path.Push(vpath)
+    _vw_query.Push(vquery)
+    _vw_act.Push(act)
+    _vw_fe.Push(str.Clone(fe))
+    _vw_vals.Push(str.Clone(vals))
+    _vw_state.Push(0)
+    sync.Unlock(_mu)
+    mut ran := false
+    budget := rendergate.Budget()
+    if rendergate.Enter(budget):
+        _enter(c, "{}")
+        callhandler(_render_fn, c)
+        _leave()
+        rendergate.Leave()
+        ran = true
+    end
+    st := _view_drop(c)
+    ret ran and st == 1
+end
+
+func _form_hold(c: i64):
+    args := str.Clone(Args(c))
+    sync.Lock(_mu)
+    i := _form_find(c)
+    if i >= 0:
+        old := _form_vals.Get(i)
+        _form_vals.Set(i, args)
+        _form_st.Set(i, 1)
+        _free(old)
+    else:
+        _free(args)
+    end
+    sync.Unlock(_mu)
+end
+
+func _form_flush(c: i64):
+    mut hold := false
+    mut fe := str.Clone("")
+    mut vals := str.Clone("")
+    sync.Lock(_mu)
+    i := _form_find(c)
+    if i >= 0 and _form_st.Get(i) == 1:
+        hold = true
+        _form_st.Set(i, 2)
+        _free(fe)
+        _free(vals)
+        fe = str.Clone(_form_fe.Get(i))
+        vals = str.Clone(_form_vals.Get(i))
+    end
+    sync.Unlock(_mu)
+    if hold:
+        errs := _form_errors(c)
+        if not _form_rerender(c, fe, vals):
+            _form_page(c, 422, "The form was not accepted", errs)
+        end
+        _free(errs)
+    end
+    _free(fe)
+    _free(vals)
+end
+
+func _form_ok(c: i64, value: str):
+    errs := _form_errors(c)
+    if errs.Len() > 0:
+        _form_hold(c)
+        _free(errs)
+        ret
+    end
+    _free(errs)
+    mut target := str.Clone("")
+    if str.StartsWith(value, "\""):
+        try:
+            json.Unmarshal(value, target)
+        catch _e:
+            target = str.Clone("")
+        end
+    end
+    if not _safe_target(target):
+        _free(target)
+        target = _form_back(c)
+    end
+    http.Redirect(c, http.Own(c, target))
+    http.SetStatus(c, 303)
+    http.SetHeader(c, "Cache-Control", "no-store")
+end
+
+func _form_args(body: str): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{")
+    mut seen := HashMap {} as HashMap<str, bool>
+    mut pairs := body.Split("&")
+    mut first := true
+    mut i := 0
+    until i < pairs.Len():
+        pair := pairs.Get(i)
+        at := pair.Find("=")
+        if at > 0:
+            kraw := pair.Substr(0, at)
+            vraw := pair.Substr(at + 1, pair.Len() - at - 1)
+            key := http.UrlDecode(kraw)
+            val := http.UrlDecode(vraw)
+            if not seen.Has(key) and key.Len() > 0:
+                if not first: str.BufAppend(sb, ",") end
+                first = false
+                qk := json.Str(key)
+                qv := json.Str(val)
+                str.BufAppend(sb, qk)
+                str.BufAppend(sb, ":")
+                str.BufAppend(sb, qv)
+                _free(qk)
+                _free(qv)
+                seen.Put(key, true)
+            else:
+                _free(key)
+            end
+            _free(kraw)
+            _free(vraw)
+            _free(val)
+        end
+        i++
+    end
+    str.BufAppend(sb, "}")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _free_all(pairs)
+    it := seen.Iter()
+    until it.HasNext():
+        _free(it.Key())
+        it.Next()
+    end
+    seen.Free()
+    ret out
+end
+
+func _form_kind(c: i64): int:
+    header := http.Header(c, "Content-Type")
+    semi := header.Find(";")
+    mut n := header.Len()
+    if semi >= 0: n = semi end
+    part := header.Substr(0, n)
+    kind := str.Trim(part)
+    mut out := 0
+    if str.EqualFold(kind, "application/x-www-form-urlencoded"):
+        out = 1
+    else str.EqualFold(kind, "multipart/form-data"):
+        out = 2
+    end
+    _free(part)
+    _free(kind)
+    ret out
+end
+
+func _parts_read(c: i64): i64:
+    box := mem.AllocateZeroed(size(mime.MultipartParts)) as mime.MultipartParts*
+    box[0] = http.Multipart(c)
+    ret (box as void*) as i64
+end
+
+func _parts_drop(held: i64):
+    if held == (0 as i64): ret end
+    box := (held as void*) as mime.MultipartParts*
+    mime.FreeMultipart(box[0])
+    mem.Free(box as void*)
+end
+
+func _form_args_parts(held: i64): str:
+    box := (held as void*) as mime.MultipartParts*
+    parts := box[0]
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{")
+    mut first := true
+    n := parts.items.Len()
+    mut i := 0
+    until i < n:
+        part := parts.items.Get(i)
+        if part.filename.Len() == 0 and part.name.Len() > 0 and mime.PartIndex(parts, part.name) == i:
+            val := mime.PartValue(parts, part.name)
+            if not first: str.BufAppend(sb, ",") end
+            first = false
+            qk := json.Str(part.name)
+            qv := json.Str(val)
+            str.BufAppend(sb, qk)
+            str.BufAppend(sb, ":")
+            str.BufAppend(sb, qv)
+            _free(qk)
+            _free(qv)
+            _free(val)
+        end
+        i++
+    end
+    str.BufAppend(sb, "}")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _lookup_fold(name: str): i64:
+    exact := _lookup(name)
+    if exact != (0 as i64): ret exact end
+    mut found := 0 as i64
+    mut count := 0
+    sync.Lock(_mu)
+    n := _names.Len()
+    mut i := 0
+    until i < n:
+        if str.EqualFold(_names.Get(i), name):
+            found = _fns.Get(i)
+            count++
+        end
+        i++
+    end
+    sync.Unlock(_mu)
+    if count != 1: ret 0 end
+    ret found
+end
+
+func _form_run(c: i64, fn: i64):
+    kind := _form_kind(c)
+    if kind == 0:
+        _form_page(c, 415, "Unsupported form encoding", "")
+        ret
+    end
+    if http.BodyLen(c) > _max_body:
+        _form_page(c, 413, "The form is too large", "")
+        ret
+    end
+    mut held := 0 as i64
+    mut args := ""
+    if kind == 2:
+        held = _parts_read(c)
+        args = _form_args_parts(held)
+    else:
+        args = _form_args(http.Body(c))
+    end
+    _form_begin(c, held)
+    _enter(c, args)
+    callhandler(fn, c)
+    done := _leave()
+    _form_end(c)
+    _parts_drop(held)
+    _free(args)
+    if not done:
+        _form_page(c, 500, "Internal error", "")
+    end
+end
+
+func _form_endpoint(c: i64):
+    if not _form_origin(c):
+        _form_page(c, 403, "Forbidden", "")
+        ret
+    end
+    name := _decode_segment(http.Param(c, "name"))
+    mut fn := 0 as i64
+    if name.Len() > 0: fn = _lookup(name) end
+    _free(name)
+    if fn == (0 as i64):
+        _form_page(c, 404, "Not found", "")
+        ret
+    end
+    _form_run(c, fn)
+end
+
+func _form_literal(c: i64, path: str): bool:
+    n := path.Len()
+    if n < 2 or not str.StartsWith(path, "/"): ret false end
+    mut stop := n
+    if str.EndsWith(path, "/"): stop = n - 1 end
+    mut start := stop
+    until start > 1 and _log_byte(path, start - 1) != 47: start-- end
+    raw := path.Substr(start, stop - start)
+    if raw.Len() == 0:
+        _free(raw)
+        ret false
+    end
+    name := _decode_segment(raw)
+    _free(raw)
+    mut fn := 0 as i64
+    if name.Len() > 0: fn = _lookup_fold(name) end
+    _free(name)
+    if fn == (0 as i64): ret false end
+    if not _form_origin(c):
+        _form_page(c, 403, "Forbidden", "")
+        ret true
+    end
+    _form_run(c, fn)
+    ret true
+end
+
+func _mx_method(m: str): str:
+    ret match m:
+        "GET": "GET" end
+        "HEAD": "HEAD" end
+        "POST": "POST" end
+        "PUT": "PUT" end
+        "DELETE": "DELETE" end
+        "PATCH": "PATCH" end
+        "OPTIONS": "OPTIONS" end
+        else: "other" end
+    end
+end
+
+func _log_byte(s: str, i: int): int:
+    p := s as u8*
+    ret p[i] as int
+end
+
+func _log_path(path: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat path.Len() in i:
+        ch := _log_byte(path, i)
+        if ch < 32 or ch == 127:
+            str.BufAppend(b, "?")
+        else:
+            str.BufAppendChar(b, ch)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _trace_find(tid: i64): int:
+    n := _tr_tid.Len()
+    mut i := 0
+    until i < n:
+        if _tr_tid.Get(i) == tid: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _is_trace(header: str): bool:
+    id := http.TraceIdOf(header)
+    good := id.Len() > 0
+    if good: _free(id) end
+    ret good
+end
+
+func _trace_make(trace: str, flags: str): str:
+    span := crypto.RandomHex(8)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "00-")
+    str.BufAppend(b, trace)
+    str.BufAppend(b, "-")
+    str.BufAppend(b, span)
+    str.BufAppend(b, "-")
+    str.BufAppend(b, flags)
+    _free(span)
+    ret str.BufStr(b)
+end
+
+func _trace_begin(c: i64):
+    if not _access_log or _is_trace(http.Header(c, "traceparent")): ret end
+    trace := crypto.RandomHex(16)
+    head := _trace_make(trace, "01")
+    _free(trace)
+    tid := _tid()
+    sync.Lock(_mu)
+    _tr_tid.Push(tid)
+    _tr_head.Push(head)
+    sync.Unlock(_mu)
+end
+
+func _trace_end():
+    tid := _tid()
+    sync.Lock(_mu)
+    i := _trace_find(tid)
+    if i >= 0:
+        _free(_tr_head.Get(i))
+        last := _tr_tid.Len() - 1
+        _tr_tid.Set(i, _tr_tid.Get(last))
+        _tr_head.Set(i, _tr_head.Get(last))
+        _tr_tid.Pop()
+        _tr_head.Pop()
+    end
+    sync.Unlock(_mu)
+end
+
+func _trace_of(c: i64): str:
+    tid := _tid()
+    mut head := ""
+    sync.Lock(_mu)
+    i := _trace_find(tid)
+    if i >= 0: head = _tr_head.Get(i) end
+    sync.Unlock(_mu)
+    if head.Len() > 0 or c == (0 as i64): ret head end
+    ret http.Header(c, "traceparent")
+end
+
+func _outbound_headers(headers: HashMap<str, str>, trace: str): HashMap<str, str>:
+    out := HashMap {} as HashMap<str, str>
+    mut given := false
+    it := headers.Iter()
+    until it.HasNext():
+        key := it.Key()
+        low := key.Lower()
+        if low == "traceparent": given = true end
+        _free(low)
+        out.Put(key, it.Value())
+        it.Next()
+    end
+    if not given: out.Put("traceparent", trace) end
+    ret out
+end
+
+func _outbound(method: str, url: str, body: str, headers: HashMap<str, str>): http.Response:
+    trace := TraceParent()
+    if trace.Len() == 0: ret http.Do(method, url, headers, body, OutboundOptions()) end
+    mut sent := _outbound_headers(headers, trace)
+    r := http.Do(method, url, sent, body, OutboundOptions())
+    sent.Free()
+    _free(trace)
+    ret r
+end
+
+func _log_request(c: i64, kind: str, ms: i64):
+    mut keys := Vector {} as Vector<str>
+    mut vals := Vector {} as Vector<str>
+    defer keys.Free()
+    defer vals.Free()
+    path := _log_path(http.Path(c))
+    status := conv.FormatInt(http.Status(c) as i64)
+    took := conv.FormatInt(ms)
+    trace := http.TraceIdOf(_trace_of(c))
+    keys.Push("method")
+    vals.Push(_mx_method(http.Method(c)))
+    keys.Push("path")
+    vals.Push(path)
+    keys.Push("kind")
+    vals.Push(kind)
+    keys.Push("status")
+    vals.Push(status)
+    keys.Push("ms")
+    vals.Push(took)
+    if trace.Len() > 0:
+        keys.Push("trace")
+        vals.Push(trace)
+    end
+    log.InfoKV("ssr", keys, vals)
+    _free(path)
+    _free(status)
+    _free(took)
+    if trace.Len() > 0: _free(trace) end
+end
+
+func _mx_done(c: i64, kind: str, began: i64):
+    ms := sync.NowMs() - began
+    if _access_log:
+        _log_request(c, kind, ms)
+        _trace_end()
+    end
+    if not _mx_on: ret end
+    m := metrics.Label("method", _mx_method(http.Method(c)))
+    k := metrics.Label("kind", kind)
+    s := metrics.Label("status", conv.FormatInt(http.Status(c) as i64))
+    labels := m + "," + k + "," + s
+    metrics.IncLabels(_mx_req, labels)
+    metrics.ObserveLabels(_mx_time, k, ms)
+    _free(m)
+    _free(k)
+    _free(s)
+    _free(labels)
+end
+
+func _mx_fallback(c: i64):
+    if not _mx_on and not _access_log:
+        _fallback(c)
+        ret
+    end
+    began := sync.NowMs()
+    _trace_begin(c)
+    _fallback(c)
+    _mx_done(c, "page", began)
+end
+
+func _mx_fn(c: i64):
+    if not _mx_on and not _access_log:
+        _fn_endpoint(c)
+        ret
+    end
+    began := sync.NowMs()
+    _trace_begin(c)
+    _fn_endpoint(c)
+    _mx_done(c, "function", began)
+end
+
+func _mx_form(c: i64):
+    if not _mx_on and not _access_log:
+        _form_endpoint(c)
+        ret
+    end
+    began := sync.NowMs()
+    _trace_begin(c)
+    _form_endpoint(c)
+    _mx_done(c, "form", began)
+end
+
+func _mx_endpoint(c: i64):
+    want := env.Get("SALAM_SSR_METRICS_TOKEN")
+    if want.Len() > 0:
+        given := http.Header(c, "Authorization")
+        if not str.StartsWith(given, "Bearer ") or not _same(want, given.Substr(7, given.Len() - 7)):
+            _reject(c, 403, "forbidden")
+            ret
+        end
+    end
+    metrics.UpdateProcess()
+    metrics.Handler(c)
 end
 
 @en "SetDevProxy"
@@ -954,6 +3354,7 @@ end
 @fa "درخواست جاری"
 pub func Request(): RequestInfo:
     h := _current()
+    if _pc_pat.Len() > 0: _pc_taint() end
     ret RequestInfo { h = h, active = h != (0 as i64) }
 end
 
@@ -1052,24 +3453,43 @@ end
 @fa "تنظیم سرصفحه ها"
 pub func SetHeaders(text: str):
     mut lines := text.Split("\n")
+    mut cur := ""
     mut i := 0
     until i < lines.Len():
-        line := lines.Get(i).Trim()
+        raw := lines.Get(i)
+        line := raw.Trim()
+        indented := raw.Len() > 0 and (raw.Substr(0, 1) == " " or raw.Substr(0, 1) == "\t")
         at := line.Find(":")
-        if line.Len() > 0 and not str.StartsWith(line, "#") and at > 0:
-            name := line.Substr(0, at).Trim()
-            value := line.Substr(at + 1, line.Len() - at - 1).Trim()
-            if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
-                _hdr_names.Push(str.Clone(name))
-                _hdr_values.Push(str.Clone(value))
+        if line.Len() > 0 and not str.StartsWith(line, "#"):
+            if not indented and (str.StartsWith(line, "/") or str.StartsWith(line, "*")) and at < 0:
+                cur = str.Clone(line)
+            else at > 0:
+                if not indented: cur = "" end
+                name := line.Substr(0, at).Trim()
+                value := line.Substr(at + 1, line.Len() - at - 1).Trim()
+                if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
+                    if cur.Len() == 0 and value == "none" and (str.EqualFold(name, "Server") or str.EqualFold(name, "X-Powered-By")):
+                        _tokens_dropped = true
+                    else:
+                        _hdr_names.Push(str.Clone(name))
+                        _hdr_values.Push(str.Clone(value))
+                        _hdr_paths.Push(str.Clone(cur))
+                    end
+                end
+                _free(name)
+                _free(value)
             end
-            _free(name)
-            _free(value)
         end
         _free(line)
         i++
     end
     _free_all(lines)
+end
+
+@en "TokensDropped"
+@fa "توکن ها حذف شده"
+pub func TokensDropped(): bool:
+    ret _tokens_dropped
 end
 
 @en "LoadHeaders"
@@ -1106,6 +3526,7 @@ end
 @en "NewToken"
 @fa "توکن جدید"
 pub func NewToken(): str:
+    if _pc_pat.Len() > 0: _pc_taint() end
     stamp := conv.FormatInt(time.Now())
     nonce := crypto.RandomHex(16)
     mac := _mac(stamp, nonce)
@@ -1161,6 +3582,17 @@ end
 @en "Ok"
 @fa "پاسخ موفق"
 pub func Ok(c: i64, value: str):
+    if c == _sm_h:
+        _sm_value = str.Clone(value)
+        _sm_got = true
+        _mark_done(c)
+        ret
+    end
+    if _form_active(c):
+        _form_ok(c, value)
+        _mark_done(c)
+        ret
+    end
     mut v := value
     if v.Len() == 0: v = "null" end
     if not json.Valid(v):
@@ -1175,6 +3607,18 @@ end
 @en "Fail"
 @fa "پاسخ خطا"
 pub func Fail(c: i64, message: str):
+    if c == _sm_h:
+        why := _cat3("ssr: sitemap_paths: ", message, "")
+        io.EPrintln(why)
+        _free(why)
+        _mark_done(c)
+        ret
+    end
+    if _form_active(c):
+        _form_page(c, 500, "The form could not be processed", "")
+        _mark_done(c)
+        ret
+    end
     _reply(c, 200, _error_body(message))
     _mark_done(c)
 end
@@ -1182,6 +3626,15 @@ end
 @en "Reject"
 @fa "رد درخواست"
 pub func Reject(c: i64, status: int, message: str):
+    if _form_active(c):
+        item := _html_text(message)
+        li := _cat3("<li>", item, "</li>")
+        _form_page(c, status, "The form could not be processed", li)
+        _free(item)
+        _free(li)
+        _mark_done(c)
+        ret
+    end
     _reply(c, status, _error_body(message))
     _mark_done(c)
 end
@@ -1189,30 +3642,264 @@ end
 @en "Respond"
 @fa "پاسخ صفحه"
 pub func Respond(c: i64, status: int, html: str, redirect: str):
-    if redirect.Len() > 0:
+    if _view_active(c):
+        _view_respond(c, status, html, redirect)
+        _mark_done(c)
+        ret
+    end
+    if http._Streamed(c):
+        http.SetStatus(c, status)
+        _st_rest(c, status, html, redirect)
+    else redirect.Len() > 0:
         http.Redirect(c, http.Own(c, str.Clone(redirect)))
         if status >= 300 and status < 400: http.SetStatus(c, status) end
     else:
         http.SetStatus(c, status)
         http.SetHeader(c, "Cache-Control", "no-cache")
         http.Html(c, http.Own(c, str.Clone(html)))
+        if _pc_pat.Len() > 0: _pc_capture(c, status, html) end
     end
     _mark_done(c)
+end
+
+@en "FormError"
+@fa "خطای فرم"
+pub func FormError(field: str, message: str):
+    h := _current()
+    f := _html_text(field)
+    m := _html_text(message)
+    mut ib := str.NewBuilder()
+    str.BufAppend(ib, "<li>")
+    if f.Len() > 0:
+        str.BufAppend(ib, "<strong>")
+        str.BufAppend(ib, f)
+        str.BufAppend(ib, "</strong>: ")
+    end
+    str.BufAppend(ib, m)
+    str.BufAppend(ib, "</li>")
+    item := str.BufStr(ib)
+    str.BufFree(ib)
+    _free(f)
+    _free(m)
+    fc := _form_clean(field)
+    mc := _form_clean(message)
+    mut rb := str.NewBuilder()
+    str.BufAppend(rb, fc)
+    str.BufAppendChar(rb, 31)
+    str.BufAppend(rb, mc)
+    str.BufAppendChar(rb, 30)
+    rec := str.BufStr(rb)
+    str.BufFree(rb)
+    _free(fc)
+    _free(mc)
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        old := _form_err.Get(i)
+        _form_err.Set(i, _cat3(old, item, ""))
+        _free(old)
+        olde := _form_fe.Get(i)
+        _form_fe.Set(i, _cat3(olde, rec, ""))
+        _free(olde)
+    end
+    sync.Unlock(_mu)
+    _free(rec)
+    _free(item)
+end
+
+@en "FormFile"
+@fa "پرونده فرم"
+pub func FormFile(field: str): FormUpload:
+    mut out := FormUpload {}
+    parts := _form_held()
+    at := _part_at(parts, field)
+    if at < 0: ret out end
+    box := (parts as void*) as mime.MultipartParts*
+    part := box[0].items.Get(at)
+    c := _current()
+    out.field = http.Own(c, str.Clone(field))
+    out.filename = http.Own(c, _base_name(part.filename))
+    out.content_type = http.Own(c, str.Clone(part.content_type))
+    out.size = part.path.Len() > 0 ? part.size : part.body.len
+    ret out
 end
 
 @en "PagePath"
 @fa "مسیر صفحه"
 pub func PagePath(c: i64): str:
-    ret http.Path(c)
+    ret _ViewPath(c)
+end
+
+pub func _ViewPath(c: i64): str:
+    mut out := http.Path(c)
+    sync.Lock(_mu)
+    i := _view_find(c)
+    if i >= 0: out = http.Own(c, str.Clone(_vw_path.Get(i))) end
+    sync.Unlock(_mu)
+    ret out
+end
+
+pub func _ViewQuery(c: i64): str:
+    mut out := http.RawQuery(c)
+    sync.Lock(_mu)
+    i := _view_find(c)
+    if i >= 0: out = http.Own(c, str.Clone(_vw_query.Get(i))) end
+    sync.Unlock(_mu)
+    ret out
 end
 
 @en "Mount"
 @fa "نصب"
 pub func Mount(r &: router.Router):
     SetGzipFromEnv()
-    router.Post(r, "/_salam/fn/:name", _fn_endpoint)
+    _access_log = env.Get("SALAM_SSR_ACCESS_LOG") == "1"
+    path := env.Get("SALAM_SSR_METRICS")
+    if str.StartsWith(path, "/") and not str.StartsWith(path, "/_salam/"):
+        _mx_on = true
+        router.Get(r, path, _mx_endpoint)
+    end
+    router.Post(r, "/_salam/fn/:name", _mx_fn)
+    router.Post(r, "/_salam/form/:name", _mx_form)
     router.Get(r, "/_salam/session", _session_endpoint)
-    router.SetFallback(r, _fallback)
+    router.Post(r, "/_salam/cache/purge", _cache_endpoint)
+    router.SetFallback(r, _mx_fallback)
+end
+
+@en "_LoadStream"
+@fa "_بارگذاری جریان"
+pub func _LoadStream(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "/") or str.StartsWith(line, "*"):
+            _st_pat.Push(str.Clone(line))
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+    _free(text)
+    ret true
+end
+
+@en "_SetStreamHead"
+@fa "_تنظیم سر جریان"
+pub func _SetStreamHead(html: str):
+    _st_head = str.Clone(html)
+end
+
+@en "SetCache"
+@fa "تنظیم حافظه نهان"
+pub func SetCache(text: str):
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        at := line.Find(":")
+        if line.Len() > 0 and not str.StartsWith(line, "#"):
+            if (str.StartsWith(line, "/") or str.StartsWith(line, "*")) and at < 0:
+                _pc_pat.Push(str.Clone(line))
+                _pc_ttl.Push(0)
+                _pc_stale.Push(0)
+                _pc_rtags.Push(str.Clone(""))
+            else at > 0 and _pc_pat.Len() > 0:
+                name := str.Lower(line.Substr(0, at).Trim())
+                mut value := conv.ParseIntOr(line.Substr(at + 1, line.Len() - at - 1).Trim(), 0) as int
+                last := _pc_pat.Len() - 1
+                if value < 0: value = 0 end
+                if name == "ttl": _pc_ttl.Set(last, value) end
+                if name == "stale": _pc_stale.Set(last, value) end
+                if name == "tags":
+                    rest := line.Substr(at + 1, line.Len() - at - 1)
+                    _pc_set_rule_tags(last, rest)
+                    _free(rest)
+                end
+            end
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+end
+
+@en "LoadCache"
+@fa "بارگذاری حافظه نهان"
+pub func LoadCache(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    SetCache(text)
+    _free(text)
+    ret true
+end
+
+@en "SetCacheLimit"
+@fa "تنظیم سقف حافظه نهان"
+pub func SetCacheLimit(bytes: int):
+    if bytes > 0: _pc_limit = bytes end
+end
+
+@en "CachePurge"
+@fa "پاکسازی حافظه نهان"
+pub func CachePurge(prefix: str): int:
+    sync.Lock(_pc_mu)
+    _pc_catch_up()
+    n := _pc_drop_prefix(prefix)
+    _pc_tell("p ", prefix)
+    sync.Unlock(_pc_mu)
+    ret n
+end
+
+@en "CacheTag"
+@fa "برچسب حافظه نهان"
+pub func CacheTag(tag: str):
+    h := _current()
+    if h == (0 as i64) or not _pc_tag_ok(tag): ret end
+    sync.Lock(_pc_mu)
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == h:
+            old := _pc_cap_tags.Get(i)
+            wrapped := _cat3(",", old, "")
+            if not _pc_has_tag(wrapped, tag):
+                next := _cat3(old, tag, ",")
+                if old.Len() > 0: _free(old) end
+                _pc_cap_tags.Set(i, next)
+            end
+            _free(wrapped)
+        end
+        i++
+    end
+    sync.Unlock(_pc_mu)
+end
+
+@en "CachePurgeTag"
+@fa "پاکسازی حافظه نهان با برچسب"
+pub func CachePurgeTag(tag: str): int:
+    sync.Lock(_pc_mu)
+    _pc_catch_up()
+    n := _pc_drop_tag(tag)
+    _pc_tell("t ", tag)
+    sync.Unlock(_pc_mu)
+    ret n
+end
+
+@en "CacheClear"
+@fa "پاکسازی کل حافظه نهان"
+pub func CacheClear(): int:
+    ret CachePurge("")
+end
+
+@en "CacheCount"
+@fa "شمار حافظه نهان"
+pub func CacheCount(): int:
+    sync.Lock(_pc_mu)
+    _pc_catch_up()
+    n := _pc_key.Len()
+    sync.Unlock(_pc_mu)
+    ret n
 end
 
 @en "SetGzip"
@@ -1225,6 +3912,8 @@ end
 @en "SetGzipFromEnv"
 @fa "تنظیم جی زیپ از محیط"
 pub func SetGzipFromEnv():
+    mb := conv.AtoiOr(env.Get("SALAM_SSR_CACHE_MB"), 0)
+    if mb > 0: _pc_limit = mb * 1048576 end
     mode := env.Get("SALAM_GZIP")
     if mode == "0" or mode == "off" or mode == "false":
         _gzip_on = false
@@ -1233,6 +3922,19 @@ pub func SetGzipFromEnv():
     if _gzip_min <= 0:
         _gzip_min = _GZIP_MIN
     end
+end
+
+@en "TraceParent"
+@fa "سرصفحه ردیابی"
+pub func TraceParent(): str:
+    head := _trace_of(_current())
+    id := http.TraceIdOf(head)
+    if id.Len() == 0: ret "" end
+    flags := head.Substr(53, 2)
+    out := _trace_make(id, flags)
+    _free(id)
+    _free(flags)
+    ret out
 end
 
 @en "OutboundOptions"
@@ -1244,11 +3946,11 @@ end
 @en "OutboundGet"
 @fa "دریافت بیرونی"
 pub func OutboundGet(url: str, headers: HashMap<str, str>): http.Response:
-    ret http.Do("GET", url, headers, "", OutboundOptions())
+    ret _outbound("GET", url, "", headers)
 end
 
 @en "OutboundPost"
 @fa "ارسال بیرونی"
 pub func OutboundPost(url: str, body: str, headers: HashMap<str, str>): http.Response:
-    ret http.Do("POST", url, headers, body, OutboundOptions())
+    ret _outbound("POST", url, body, headers)
 end

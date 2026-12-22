@@ -73,7 +73,7 @@ PASS: 2 tests in 1 files
 
 Line 10 returns `"fail"` for a low score, and no test asks for a low score. That is the use of the number: not to reach 100, but to find what you forgot.
 
-It counts the files that tests bring in with `include`. Files reached only through `import`, and the tests themselves, are not counted. `--cover-out=cover.info` also writes an lcov file for other tools. It needs a compiled backend, so not `vm` or `tree`.
+It counts the files that tests bring in with `include` or a local `import`, with the other files of their package directory, but not the tests themselves, the standard library or downloaded packages. It also lists functions that were never called and the lines of an `if` or `switch` where an arm never ran. `--cover-min=80` fails the run when fewer than 80 percent of the lines ran. `--cover-out=cover.info` also writes an lcov file with line, function and branch records for other tools. It works the same under `vm` and `tree`.
 
 ## Memory leaks {#leaks}
 

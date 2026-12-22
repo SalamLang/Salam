@@ -57,9 +57,19 @@ mut g_style_attr_state := Vector {} as Vector<int>
 
 mut g_style_attr_css := Vector {} as Vector<str>
 
+mut g_style_attr_last := HashMap {} as HashMap<int, int>
+
+mut g_style_attr_prev := Vector {} as Vector<int>
+
+mut g_style_dyn_last := HashMap {} as HashMap<int, int>
+
+mut g_style_dyn_prev := Vector {} as Vector<int>
+
 mut g_style_quote_strs := false
 mut g_style_prefix_fa := false
 mut g_style_rel := 0
+mut g_style_named := HashMap {} as HashMap<str, int>
+mut g_style_named_vals := Vector {} as Vector<StyleNamed>
 mut g_style_quote_prop := -1
 
 mut g_style_src_path := ""
@@ -74,6 +84,13 @@ mut g_style_dyn_prop := Vector {} as Vector<int>
 
 mut g_style_dyn_state := Vector {} as Vector<int>
 
+struct StyleNamed:
+    pub prop: int = 0
+    pub state: int = STYLE_STATE_BASE
+    pub rel: int = 0
+    pub fa: bool = false
+end
+
 pub struct StyleAttr:
     pub ok: bool = false
     pub prop: int = 0
@@ -86,6 +103,8 @@ pub struct StyleAttr:
 end
 
 func style_attr_remember(a &: at.Ast, attr: int, prop: int, state: int, css: str):
+    g_style_attr_prev.Push(g_style_attr_last.GetOr(attr, -1))
+    g_style_attr_last.Put(attr, g_style_attr_node.Len())
     g_style_attr_ast.Push(a.uid)
     g_style_attr_node.Push(attr)
     g_style_attr_prop.Push(prop)
@@ -93,7 +112,21 @@ func style_attr_remember(a &: at.Ast, attr: int, prop: int, state: int, css: str
     g_style_attr_css.Push(css)
 end
 
+func style_attr_find(a &: at.Ast, attr: int): int:
+    mut found := -1
+    mut i := g_style_attr_last.GetOr(attr, -1)
+    until i >= 0:
+        if g_style_attr_ast[i] == a.uid:
+            found = i
+        end
+        i = g_style_attr_prev[i]
+    end
+    ret found
+end
+
 func style_attr_remember_dyn(a &: at.Ast, attr: int, prop: int, state: int):
+    g_style_dyn_prev.Push(g_style_dyn_last.GetOr(attr, -1))
+    g_style_dyn_last.Put(attr, g_style_dyn_node.Len())
     g_style_dyn_ast.Push(a.uid)
     g_style_dyn_node.Push(attr)
     g_style_dyn_prop.Push(prop)
@@ -521,6 +554,10 @@ end
 
 pub func StyleReset():
     g_style_attr_css.Clear()
+    g_style_attr_last.Free()
+    g_style_attr_prev.Clear()
+    g_style_dyn_last.Free()
+    g_style_dyn_prev.Clear()
     g_style_attr_ast.Clear()
     g_style_attr_node.Clear()
     g_style_attr_prop.Clear()
@@ -534,14 +571,13 @@ pub func StyleReset():
 end
 
 pub func StyleAttrOf(a &: at.Ast, attr: int, prop &: int, state &: int): bool:
-    repeat g_style_attr_node.Len() in i:
-        if g_style_attr_node[i] == attr and g_style_attr_ast[i] == a.uid:
-            prop = g_style_attr_prop[i]
-            state = g_style_attr_state[i]
-            ret true
-        end
+    i := style_attr_find(a, attr)
+    if i < 0:
+        ret false
     end
-    ret false
+    prop = g_style_attr_prop[i]
+    state = g_style_attr_state[i]
+    ret true
 end
 
 pub func StyleAttrTextFor(a &: at.Ast, vid: int, prop: int): str:
@@ -566,14 +602,27 @@ end
 
 pub func ResolveStyleAttr(name: str): StyleAttr:
     mut sa := StyleAttr {}
-    mut rest := ""
-    sa.state = style_state_prefix(name, rest)
-    sa.rel = g_style_rel
-    sa.prop = style.PropByName(rest)
-    if sa.prop < 0:
-        sa.prop = style_prop_loose(rest)
+    mut named := StyleNamed {}
+    if g_style_named.Has(name):
+        named = g_style_named_vals.Get(g_style_named.Get(name))
+        g_style_rel = named.rel
+        g_style_prefix_fa = named.fa
+    else:
+        mut rest := ""
+        named.state = style_state_prefix(name, rest)
+        named.rel = g_style_rel
+        named.fa = g_style_prefix_fa
+        named.prop = style.PropByName(rest)
+        if named.prop < 0:
+            named.prop = style_prop_loose(rest)
+        end
+        g_style_named.Put(str.Clone(name), g_style_named_vals.Len())
+        g_style_named_vals.Push(named)
     end
-    sa.ok = sa.prop >= 0
+    sa.state = named.state
+    sa.rel = named.rel
+    sa.prop = named.prop
+    sa.ok = named.prop >= 0
     ret sa
 end
 
@@ -583,6 +632,19 @@ end
 
 pub func StyleAttrError(prop: int, text: str): str:
     ret style.Error(prop, text)
+end
+
+pub func StyleAttrErrorDetail(prop: int, text: str): str:
+    err := style.Error(prop, text)
+    cut := str.IndexOf(err, ": ")
+    if cut <= 0 or cut > 40:
+        ret err
+    end
+    detail := str.Substr(err, cut + 2, str.Len(err) - cut - 2)
+    if str.StartsWith(detail, "'"):
+        ret detail
+    end
+    ret "'" + text + "': " + detail
 end
 
 pub func StyleStandardHint(key: str, value: str): str:
@@ -630,23 +692,25 @@ pub func StyleStandardHint(key: str, value: str): str:
 end
 
 pub func StyleAttrCss(a &: at.Ast, attr: int): str:
-    repeat g_style_attr_node.Len() in i:
-        if g_style_attr_node[i] == attr and g_style_attr_ast[i] == a.uid:
-            ret g_style_attr_css[i]
-        end
-    end
-    ret ""
+    i := style_attr_find(a, attr)
+    ret i < 0 ? "" : g_style_attr_css[i]
 end
 
 pub func StyleAttrDynOf(a &: at.Ast, attr: int, prop &: int, state &: int): bool:
-    repeat g_style_dyn_node.Len() in i:
-        if g_style_dyn_node[i] == attr and g_style_dyn_ast[i] == a.uid:
-            prop = g_style_dyn_prop[i]
-            state = g_style_dyn_state[i]
-            ret true
+    mut found := -1
+    mut i := g_style_dyn_last.GetOr(attr, -1)
+    until i >= 0:
+        if g_style_dyn_ast[i] == a.uid:
+            found = i
         end
+        i = g_style_dyn_prev[i]
     end
-    ret false
+    if found < 0:
+        ret false
+    end
+    prop = g_style_dyn_prop[found]
+    state = g_style_dyn_state[found]
+    ret true
 end
 
 pub func StyleTextIsRuntime(text: str): bool:

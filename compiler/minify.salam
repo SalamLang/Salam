@@ -14,6 +14,7 @@
 package minify
 
 import str
+import mem
 
 include co "sal_core.salam"
 
@@ -21,6 +22,17 @@ g_mn_pairs := "++--+=-=*=/=%===!=<=>=&&||**=><<>>???..."
 g_mn_css_drop_prev := "{}:;,>+~("
 g_mn_css_drop_next := "{}:;,>+~)!"
 g_mn_html_block := "|html|head|body|title|meta|link|style|script|base|noscript|template|div|p|ul|ol|li|dl|dt|dd|section|header|footer|nav|main|article|aside|h1|h2|h3|h4|h5|h6|table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|form|fieldset|legend|hr|br|blockquote|figure|figcaption|details|summary|dialog|option|optgroup|select|!doctype|"
+mut g_rn_names := Vector {} as Vector<str>
+mut g_rn_count := Vector {} as Vector<int>
+mut g_rn_bad := Vector {} as Vector<int>
+mut g_rn_tstart := Vector {} as Vector<int>
+mut g_rn_tend := Vector {} as Vector<int>
+mut g_rn_tname := Vector {} as Vector<int>
+mut g_rn_span_from := Vector {} as Vector<int>
+mut g_rn_span_to := Vector {} as Vector<int>
+mut g_rn_index := HashMap {} as HashMap<str, int>
+mut g_rn_used := HashMap {} as HashMap<str, int>
+mut g_rn_unsafe := false
 g_mn_html_raw := "|script|style|textarea|pre|title|"
 
 func byte_at(s: str, i: int): int:
@@ -468,8 +480,115 @@ func html_next_is_block(s: str, j: int, n: int): bool:
     ret word_in_set(g_mn_html_block, s, st, k - st)
 end
 
-pub func Js(src: str): str:
-    mut out := co.SbNew()
+func rn_note_span(out &: str.StringBuilder, from: int):
+    g_rn_span_from.Push(from)
+    g_rn_span_to.Push(sb_len(out))
+end
+
+func rn_has(t: str, i: int, j: int, prefix: str): bool:
+    pl := prefix.Len()
+    if j - i < pl:
+        ret false
+    end
+    mut k := 0
+    until k < pl:
+        if byte_at(t, i + k) != byte_at(prefix, k):
+            ret false
+        end
+        k++
+    end
+    ret true
+end
+
+func rn_prefixed(t: str, i: int, j: int): bool:
+    ret rn_has(t, i, j, "__salam_") or rn_has(t, i, j, "__sal_") or rn_has(t, i, j, "__salc_")
+end
+
+func rn_is_one(t: str, i: int, j: int, word: str): bool:
+    if j - i != word.Len():
+        ret false
+    end
+    ret rn_has(t, i, j, word)
+end
+
+func rn_ident_byte(c: int): bool:
+    ret js_word_char(c) or c >= 128
+end
+
+func rn_slice(t: str, i: int, j: int): str:
+    mut sb := co.SbNew()
+    mut k := i
+    until k < j:
+        co.SbPutc(sb, byte_at(t, k))
+        k++
+    end
+    res := co.Strdup(co.SbCstr(sb))
+    co.SbFree(sb)
+    ret res
+end
+
+func rn_lookup(t: str, i: int, j: int): int:
+    w := rn_slice(t, i, j)
+    defer mem.Free(w as void*)
+    if g_rn_index.Has(w):
+        ret g_rn_index.Get(w)
+    end
+    ret -1
+end
+
+func rn_intern(t: str, i: int, j: int): int:
+    at := rn_lookup(t, i, j)
+    if at >= 0:
+        ret at
+    end
+    g_rn_names.Push(rn_slice(t, i, j))
+    g_rn_count.Push(0)
+    g_rn_bad.Push(0)
+    at2 := g_rn_names.Len() - 1
+    g_rn_index.Put(g_rn_names.Get(at2), at2)
+    ret at2
+end
+
+func rn_token(out &: str.StringBuilder, src: str, i: int, j: int, n: int):
+    if rn_is_one(src, i, j, "eval") or rn_is_one(src, i, j, "Function") or rn_is_one(
+        src, i, j, "with"
+    ):
+        g_rn_unsafe = true
+    end
+    if not rn_prefixed(src, i, j):
+        ret
+    end
+    mut k := sb_len(out)
+    if k > 0 and sb_byte(out, k - 1) == 32:
+        k--
+    end
+    pc := k > 0 ? sb_byte(out, k - 1) : 0
+    mut q := j
+    until q < n and is_space(byte_at(src, q)):
+        q++
+    end
+    mut nc := q < n ? byte_at(src, q) : 0
+    if nc == 47 and q + 1 < n and (byte_at(src, q + 1) == 47 or byte_at(src, q + 1) == 42):
+        nc = 58
+    end
+    mut bad := pc == 46 or nc == 58
+    if (pc == 123 or pc == 44) and (nc == 125 or nc == 44 or nc == 61):
+        bad = true
+    end
+    if k > 0 and (js_ends_with_word(out, k, "get") or js_ends_with_word(out, k, "set")):
+        bad = true
+    end
+    at := rn_intern(src, i, j)
+    g_rn_count.Set(at, g_rn_count.Get(at) + 1)
+    if bad:
+        g_rn_bad.Set(at, 1)
+    end
+    g_rn_tstart.Push(sb_len(out))
+    g_rn_tend.Push(sb_len(out) + (j - i))
+    g_rn_tname.Push(at)
+end
+
+func js_scan(out &: str.StringBuilder, src: str, rec: bool):
     n := src.Len()
     mut i := 0
     until i < n:
@@ -486,15 +605,53 @@ pub func Js(src: str): str:
             continue
         end
         if c == 34 or c == 39:
+            from := sb_len(out)
             i = js_copy_string(out, src, i, n)
+            if rec:
+                rn_note_span(out, from)
+            end
             continue
         end
         if c == 96:
+            from := sb_len(out)
             i = js_copy_template(out, src, i, n)
+            if rec:
+                rn_note_span(out, from)
+            end
             continue
         end
         if c == 47 and js_regex_allowed(out):
+            from := sb_len(out)
             i = js_copy_regex(out, src, i, n)
+            if rec:
+                rn_note_span(out, from)
+            end
+            continue
+        end
+        if rec and c == 92:
+            g_rn_unsafe = true
+        end
+        if rec and (is_alpha(c) or c == 95 or c == 36 or c >= 128):
+            mut j := i + 1
+            until j < n and rn_ident_byte(byte_at(src, j)):
+                j++
+            end
+            rn_token(out, src, i, j, n)
+            until i < j:
+                co.SbPutc(out, byte_at(src, i))
+                i++
+            end
+            continue
+        end
+        if rec and is_digit(c):
+            mut j := i + 1
+            until j < n and (rn_ident_byte(byte_at(src, j)) or byte_at(src, j) == 46):
+                j++
+            end
+            until i < j:
+                co.SbPutc(out, byte_at(src, i))
+                i++
+            end
             continue
         end
         if is_space(c):
@@ -514,8 +671,177 @@ pub func Js(src: str): str:
         i++
     end
     sb_trim_ws(out)
+end
+
+func rn_mark_words(t: str, from: int, upto: int, used: bool):
+    mut i := from
+    until i < upto:
+        if not rn_ident_byte(byte_at(t, i)):
+            i++
+            continue
+        end
+        mut j := i + 1
+        until j < upto and rn_ident_byte(byte_at(t, j)):
+            j++
+        end
+        if used:
+            if byte_at(t, i) == 95 and j - i <= 4:
+                w := rn_slice(t, i, j)
+                g_rn_used.Put(w, 1)
+            end
+        else rn_prefixed(t, i, j):
+            at := rn_lookup(t, i, j)
+            if at >= 0:
+                g_rn_bad.Set(at, 1)
+            end
+        end
+        i = j
+    end
+end
+
+func rn_letter(k: int): int:
+    if k < 26:
+        ret 97 + k
+    end
+    if k < 52:
+        ret 65 + k - 26
+    end
+    ret 48 + k - 52
+end
+
+func rn_make(k: int): str:
+    mut sb := co.SbNew()
+    co.SbPutc(sb, 95)
+    if k < 52:
+        co.SbPutc(sb, rn_letter(k))
+    else k < 52 + 52 * 62:
+        k2 := k - 52
+        co.SbPutc(sb, rn_letter(k2 / 62))
+        co.SbPutc(sb, rn_letter(k2 % 62))
+    else:
+        k3 := k - 52 - 52 * 62
+        co.SbPutc(sb, rn_letter(k3 / (62 * 62) % 52))
+        co.SbPutc(sb, rn_letter(k3 / 62 % 62))
+        co.SbPutc(sb, rn_letter(k3 % 62))
+    end
+    res := co.Strdup(co.SbCstr(sb))
+    co.SbFree(sb)
+    ret res
+end
+
+func rn_weight(i: int): int:
+    ret (g_rn_names.Get(i).Len() - 2) * g_rn_count.Get(i)
+end
+
+func rn_free_all():
+    each w in g_rn_names:
+        mem.Free(w as void*)
+    end
+    g_rn_names.Clear()
+    g_rn_count.Clear()
+    g_rn_bad.Clear()
+    g_rn_tstart.Clear()
+    g_rn_tend.Clear()
+    g_rn_tname.Clear()
+    g_rn_span_from.Clear()
+    g_rn_span_to.Clear()
+    g_rn_index = HashMap {} as HashMap<str, int>
+    g_rn_used = HashMap {} as HashMap<str, int>
+    g_rn_unsafe = false
+end
+
+pub func Js(src: str): str:
+    mut out := co.SbNew()
+    js_scan(out, src, false)
     res := co.Strdup(co.SbCstr(out))
     co.SbFree(out)
+    ret res
+end
+
+pub func JsRename(src: str, outside: str): str:
+    rn_free_all()
+    mut out := co.SbNew()
+    js_scan(out, src, true)
+    text := co.SbCstr(out)
+    n := sb_len(out)
+    if g_rn_unsafe or g_rn_names.Len() == 0:
+        res0 := co.Strdup(text)
+        co.SbFree(out)
+        rn_free_all()
+        ret res0
+    end
+    repeat g_rn_span_from.Len() in si:
+        rn_mark_words(text, g_rn_span_from.Get(si), g_rn_span_to.Get(si), false)
+    end
+    rn_mark_words(outside, 0, outside.Len(), false)
+    rn_mark_words(text, 0, n, true)
+    rn_mark_words(outside, 0, outside.Len(), true)
+    mut order := Vector {} as Vector<int>
+    repeat g_rn_names.Len() in ci:
+        if g_rn_bad.Get(ci) == 0:
+            order.Push(ci)
+        end
+    end
+    mut a := 1
+    until a < order.Len():
+        key := order.Get(a)
+        kw := rn_weight(key)
+        mut b := a - 1
+        until b >= 0 and rn_weight(order.Get(b)) < kw:
+            order.Set(b + 1, order.Get(b))
+            b--
+        end
+        order.Set(b + 1, key)
+        a++
+    end
+    mut renamed := Vector {} as Vector<str>
+    repeat g_rn_names.Len():
+        renamed.Push("")
+    end
+    mut next := 0
+    mut any := false
+    each ci2 in order:
+        mut nm := rn_make(next)
+        until g_rn_used.Has(nm):
+            next++
+            nm = rn_make(next)
+        end
+        if nm.Len() >= g_rn_names.Get(ci2).Len():
+            continue
+        end
+        next++
+        renamed.Set(ci2, nm)
+        any = true
+    end
+    if not any:
+        res1 := co.Strdup(text)
+        co.SbFree(out)
+        rn_free_all()
+        ret res1
+    end
+    mut fin := co.SbNew()
+    mut at := 0
+    repeat g_rn_tstart.Len() in ti:
+        repl := renamed.Get(g_rn_tname.Get(ti))
+        if repl.Len() == 0:
+            continue
+        end
+        from := g_rn_tstart.Get(ti)
+        until at < from:
+            co.SbPutc(fin, byte_at(text, at))
+            at++
+        end
+        co.SbPuts(fin, repl)
+        at = g_rn_tend.Get(ti)
+    end
+    until at < n:
+        co.SbPutc(fin, byte_at(text, at))
+        at++
+    end
+    res := co.Strdup(co.SbCstr(fin))
+    co.SbFree(fin)
+    co.SbFree(out)
+    rn_free_all()
     ret res
 end
 

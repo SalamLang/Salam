@@ -1,0 +1,185 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import encoding.qrcode
+import math
+import str
+import gui.paint
+import gui.style
+
+const _QR_SIDE := 200.0
+const _QR_KEEP := 8
+const _MAP_LIMIT := 85.05112878
+
+mut _qr_keys := Vector {} as Vector<str>
+mut _qr_codes := Vector {} as Vector<qrcode.Code>
+mut _qr_next := 0
+
+func _qr_level(name: str): qrcode.Level:
+    if name == "L" or name == "l": ret qrcode.Level.L end
+    if name == "Q" or name == "q": ret qrcode.Level.Q end
+    if name == "H" or name == "h": ret qrcode.Level.H end
+    ret qrcode.Level.M
+end
+
+func _qr_of(node: int): int:
+    text := _attr(_e.dom, node, "data-value")
+    if text.Len() == 0:
+        ret -1
+    end
+    level := _attr(_e.dom, node, "data-level")
+    key := level + ":" + text
+    repeat _qr_keys.Len() in i:
+        if _qr_keys[i] == key:
+            _sfree(key)
+            ret i
+        end
+    end
+    mut code := qrcode.Code {}
+    try:
+        code = try qrcode.Encode(text, _qr_level(level))
+    catch e:
+        println "ui: qr code:", e.message
+    end
+    if _qr_keys.Len() < _QR_KEEP:
+        _qr_keys.Push(key)
+        _qr_codes.Push(code)
+        ret _qr_keys.Len() - 1
+    end
+    at := _qr_next
+    _qr_next = (at + 1) % _QR_KEEP
+    _sfree(_qr_keys[at])
+    qrcode.Free(_qr_codes.Ref(at))
+    _qr_keys[at] = key
+    _qr_codes[at] = code
+    ret at
+end
+
+func _paint_qr(cv &: paint.Canvas, node: int, c: _Box):
+    k := _qr_of(node)
+    if k < 0 or _qr_codes[k].size == 0:
+        ret
+    end
+    code := _qr_codes[k]
+    sc := _e.scale
+    modules := code.size + 8
+    room := math.Min(c.w, c.h) * sc
+    if room <= 0.0:
+        ret
+    end
+    mut m := math.Floor(room / (modules as f64))
+    if m < 1.0:
+        m = room / (modules as f64)
+    end
+    side := m * (modules as f64)
+    ox := math.Floor(c.x * sc + (c.w * sc - side) / 2.0)
+    oy := math.Floor(c.y * sc + (c.h * sc - side) / 2.0)
+    black := paint.Color { a = 255 }
+    _px_fill_rect(cv, paint.Rect {
+        x = ox,
+        y = oy,
+        width = side,
+        height = side
+    }, _grey(255))
+    repeat code.size in y:
+        mut x := 0
+        until x < code.size:
+            mut len := 0
+            until code.Get(x + len, y):
+                len++
+            end
+            if len > 0:
+                _px_fill_rect(cv, paint.Rect {
+                    x = ox + ((x + 4) as f64) * m,
+                    y = oy + ((y + 4) as f64) * m,
+                    width = (len as f64) * m,
+                    height = m
+                }, black)
+            end
+            x += len + 1
+        end
+    end
+end
+
+func _ua(s &: style.Style, name: str, text: str):
+    prop := style.PropByName(name)
+    if prop < 0:
+        ret
+    end
+    key := prop + ":" + text
+    if _style_texts.Has(key):
+        _set_style(s, prop, _style_texts.Get(key))
+        _sfree(key)
+        ret
+    end
+    mut v := style.Value {}
+    if style.Parse(prop, text, v):
+        _style_texts.Put(key, v)
+        _set_style(s, prop, v)
+    else:
+        _sfree(key)
+    end
+end
+
+func _map_x(lon: f64, world: f64): f64:
+    ret (lon + 180.0) / 360.0 * world
+end
+
+func _map_y(lat: f64, world: f64): f64:
+    r := math.Max(-_MAP_LIMIT, math.Min(_MAP_LIMIT, lat)) * math.PI / 180.0
+    ret (1.0 - math.Log(math.Tan(r) + 1.0 / math.Cos(r)) / math.PI) / 2.0 * world
+end
+
+func _map_offset(node: int, map: int, dx &: f64, dy &: f64):
+    zoom := math.Max(0.0, math.Min(19.0, math.Round(_attr_f(map, "data-zoom", 2.0))))
+    world := 256.0 * math.Pow(2.0, zoom)
+    lat := _attr_f(node, "data-lat", 0.0)
+    lon := _attr_f(node, "data-lon", 0.0)
+    dx = _map_x(lon, world) - _map_x(_attr_f(map, "data-lon", 0.0), world)
+    dx -= math.Round(dx / world) * world
+    dy = _map_y(lat, world) - _map_y(_attr_f(map, "data-lat", 0.0), world)
+end
+
+func _part_style(node: int, s &: style.Style):
+    nd := _e.dom.nodes[node]
+    if nd.kind == "map view":
+        _ua(s, "position", "normal")
+        _ua(s, "height", "320")
+        _ua(s, "shrink", "0")
+        _ua(s, "overflow", "hidden")
+        _ua(s, "background", "#e8eef2")
+    else nd.kind == "map line" or nd.kind == "map polygon":
+        _ua(s, "display", "none")
+    else nd.kind == "map marker" and nd.parent >= 0 and _e.dom.nodes[nd.parent].kind == "map view":
+        mut dx := 0.0
+        mut dy := 0.0
+        _map_offset(node, nd.parent, dx, dy)
+        _ua(s, "position", "absolute")
+        _ua(s, "left", "50%")
+        _ua(s, "top", "50%")
+        x := (math.Round(dx) as int) - 8
+        y := (math.Round(dy) as int) - 8
+        mx := "" + x
+        my := "" + y
+        _ua(s, "margin left", mx)
+        _ua(s, "margin top", my)
+        _ua(s, "width", "16")
+        _ua(s, "height", "16")
+        _ua(s, "radius", "8")
+        _ua(s, "background", "#dc2626")
+        _sfree(mx)
+        _sfree(my)
+    end
+end

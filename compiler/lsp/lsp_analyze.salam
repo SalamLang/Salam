@@ -76,6 +76,8 @@ struct Req:
     pub overlay_paths: Vector<str> = Vector {}
     pub overlay_texts: Vector<str> = Vector {}
     pub defines: Vector<str> = Vector {}
+    pub profile: str = ""
+    pub features: Vector<str> = Vector {}
     pub light: bool = false
     pub targets: Vector<str> = Vector {}
     pub refactor: bool = false
@@ -141,6 +143,7 @@ struct An:
     pub lis: HashMap<str, int> = HashMap {}
     pub li_list: Vector<LineIndex> = Vector {}
     pub is_virtual: bool = false
+    pub api_entry: bool = false
     pub entry_path: str = ""
     pub scope: int = 0
     pub messages: str = "en"
@@ -214,6 +217,8 @@ func read_req(path: str, r &: Req): bool:
     req_strs(v, "overlay_paths", r.overlay_paths)
     req_strs(v, "overlay_texts", r.overlay_texts)
     req_strs(v, "defines", r.defines)
+    r.profile = vstr(v, "profile")
+    req_strs(v, "features", r.features)
     r.light = vbool(v, "light")
     r.refactor = vbool(v, "refactor")
     req_strs(v, "over_paths", r.over_paths)
@@ -1890,7 +1895,7 @@ func emit_diags(an &: An, j &: Json):
         mut file := an.target
         if str.Len(r.file) > 0:
             file = filepath.Clean(r.file)
-        else an.is_virtual:
+        else an.is_virtual or an.api_entry:
             continue
         end
         if not str.Equals(file, an.target):
@@ -2206,6 +2211,7 @@ func target_an(base: An, lgr: lg.Logger, fallback: int, target: str, text: str):
     an.std_root = base.std_root
     an.entry_path = base.entry_path
     an.is_virtual = base.is_virtual
+    an.api_entry = base.api_entry
     an.scope = base.scope
     an.records = base.records
     an.fixes = base.fixes
@@ -2283,6 +2289,33 @@ func emit_one(an &: An, refn: Vector<int>, refs: Vector<int>, light: bool, with_
     ret jw_done(j)
 end
 
+func project_features(r: Req, target: str, defines &: Vector<str>, consts &: Vector<str>):
+    root := pm.FindProjectRoot(pth.PathDir(target))
+    if str.Len(root) == 0:
+        ret
+    end
+    mut asked := Vector {} as Vector<str>
+    defer asked.Free()
+    mut no_default := false
+    mut why := ""
+    if str.Len(r.profile) > 0:
+        mut prof := pm.ProfileInfo {}
+        if pm.ReadProfile(root, r.profile, prof, why):
+            each f in prof.features:
+                asked.Push(f)
+            end
+            no_default = not prof.default_features
+        end
+    end
+    each f in r.features:
+        asked.Push(f)
+    end
+    if not pm.ApplyFeatures(root, asked, no_default, defines, consts, why):
+        asked.Clear()
+        _ok := pm.ApplyFeatures(root, asked, false, defines, consts, why)
+    end
+end
+
 func analyze(r: Req): str:
     i18.SetLang(str.Equals(r.messages, "fa") ? "fa" : "en")
     sm.SetStdlibRoot(r.stdlib)
@@ -2321,9 +2354,19 @@ func analyze(r: Req): str:
     if str.Len(root) > 0:
         dir := pth.PathDir(root)
         bname := pth.PathBase(dir)
+        mem.Free(entry as void*)
         entry = filepath.Clean(pth.PathJoin(pth.PathDir(dir), VIRTUAL_ENTRY))
         src.SetOverlay(entry, "include " + VIRTUAL_PKG + " \"" + bname + "/" + bname + ".salam\"\n")
         base.is_virtual = true
+    end
+    api_home := api_root_of(target)
+    if str.Len(api_home) > 0 and not base.is_virtual:
+        api_main := filepath.Clean(pth.PathJoin(api_home, "main.salam"))
+        if not str.Equals(api_main, target):
+            mem.Free(entry as void*)
+            entry = api_main
+            base.api_entry = true
+        end
     end
     base.entry_path = entry
     mut fallback := lp.Load(str.Len(r.lang) > 0 ? r.lang : "en")
@@ -2351,14 +2394,15 @@ func analyze(r: Req): str:
     mut consts := Vector {} as Vector<str>
     defer consts.Free()
     pcfg.Read(target, defines, consts)
+    project_features(r, target, defines, consts)
     sm.SetConsts(consts)
     mut table := cc.TableBuild("", defines)
     cc.TableSetPack(table, modpack)
     _cc := cc.PruneProgram(a, lgr, entry, table, prog)
     mut member := false
     if not base.is_virtual:
-        lo.PrepareAnalysis(modpack, table, a, prog, pth.PathDir(target))
-        member = lower_routes_for(lgr, modpack, table, a, prog, target)
+        lo.PrepareAnalysis(modpack, table, a, prog, pth.PathDir(entry))
+        member = lower_routes_for(lgr, modpack, table, a, prog, base.api_entry ? entry : target)
     end
     if str.Len(project) > 0:
         sm.SetProjectRootFrom(pth.PathJoin(project, "main.salam"))

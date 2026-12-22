@@ -1288,6 +1288,25 @@ func sf_callee_ok(s &: Sema, a &: at.Ast, callee: int, level: int): bool:
     ret sf_is_pkg_ident(s, a, obj) or (level == 1 and sf_local_ident(s, a, obj))
 end
 
+func sf_unwrap_node(a &: at.Ast, nid: int): bool:
+    ret nid != 0 and at.KindOf(a, nid) == at.AST_MATCH and at.At(a, nid).synthetic
+end
+
+func sf_join_unwrap(a &: at.Ast, nid: int): bool:
+    if not sf_is_concat(a, nid):
+        ret false
+    end
+    n := at.At(a, nid)
+    ret sf_unwrap_node(a, n.a) or sf_unwrap_node(a, n.b)
+end
+
+func sf_cmp_side(s &: Sema, a &: at.Ast, body: int, bin: int, t: int): bool:
+    if sf_is_concat(a, bin) and not sf_unwrap_node(a, t):
+        ret false
+    end
+    ret sf_cmp_operand(s, a, body, t)
+end
+
 func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
     if nid == 0:
         ret
@@ -1312,7 +1331,7 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     if k == at.AST_BINARY:
-        if sf_compare_op(n.op):
+        if sf_compare_op(n.op) or sf_join_unwrap(a, nid):
             out.Push(nid)
         end
         sf_tmp_cands(a, n.a, out)
@@ -1399,9 +1418,9 @@ func sf_has_tmp(s &: Sema, a &: at.Ast, body: int, e: int): bool:
     repeat calls.Len() in i:
         c := calls.Get(i)
         if at.KindOf(a, c) == at.AST_BINARY:
-            if sf_owned_expr(
-                s, a, body, at.At(a, c).a, 0
-            ) or sf_owned_expr(s, a, body, at.At(a, c).b, 0):
+            if sf_cmp_side(s, a, body, c, at.At(a, c).a) or sf_cmp_side(
+                s, a, body, c, at.At(a, c).b
+            ):
                 found = true
             end
             continue
@@ -1662,7 +1681,20 @@ func sf_passed_recv(s &: Sema, a &: at.Ast, member: int, t: int): bool:
     ret false
 end
 
+func sf_ok_payload(a &: at.Ast, st: int): int:
+    if st == 0 or at.KindOf(a, st) != at.AST_RETURN:
+        ret 0
+    end
+    rn := at.At(a, st)
+    if not rn.synthetic or rn.is_throws or rn.a == 0:
+        ret 0
+    end
+    pl := su_ret_payload(a, rn.a)
+    ret pl != rn.a ? pl : 0
+end
+
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
+    jump := sf_ok_payload(a, st)
     mut strict := 0
     if not sf_expr_pure(s, a, t):
         strict = sf_has_unsafe(a, t) ? 2 : 1
@@ -1671,6 +1703,9 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
     mut steps := 0
     until steps < 64:
         steps++
+        if jump != 0 and cur == jump:
+            cur = at.At(a, st).a
+        end
         p := su_parent(pm, cur)
         if p == 0:
             ret false
@@ -1945,7 +1980,11 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     if spilled > 0:
         ret spilled + sf_tmp_hoist(s, a, body, blk, idx + spilled)
     end
-    root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    mut root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    wrapped := sf_ok_payload(a, st)
+    if wrapped != 0:
+        root = wrapped
+    end
     mut calls := Vector {} as Vector<int>
     sf_tmp_cands(a, root, calls)
     mut cands := Vector {} as Vector<int>
@@ -1953,11 +1992,11 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     repeat calls.Len() in ci:
         call := calls.Get(ci)
         if at.KindOf(a, call) == at.AST_BINARY:
-            if sf_cmp_operand(s, a, body, at.At(a, call).a):
+            if sf_cmp_side(s, a, body, call, at.At(a, call).a):
                 cands.Push(call)
                 cslot.Push(-2)
             end
-            if sf_cmp_operand(s, a, body, at.At(a, call).b):
+            if sf_cmp_side(s, a, body, call, at.At(a, call).b):
                 cands.Push(call)
                 cslot.Push(-3)
             end
@@ -2433,6 +2472,12 @@ func sf_clear_flags(
     end
 end
 
+func sf_try_stmt(a &: at.Ast, st: int, call: int): bool:
+    n := at.At(a, st)
+    ret n.kind == at.AST_VAR_DECL and n.a == call and at.At(a, call).is_throws and
+        str.StartsWith(n.name, "__tt")
+end
+
 func sf_out_arg_ok(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, name: str
 ): bool:
@@ -2443,7 +2488,8 @@ func sf_out_arg_ok(
     end
     st := su_parent(pm, call)
     blk := st == 0 ? 0 : su_parent(pm, st)
-    if blk == 0 or at.KindOf(a, st) != at.AST_EXPR_STMT or at.KindOf(a, blk) != at.AST_BLOCK:
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or
+        (at.KindOf(a, st) != at.AST_EXPR_STMT and not sf_try_stmt(a, st, call)):
         ret false
     end
     up := su_parent(pm, blk)
@@ -3133,12 +3179,33 @@ end
 // result, or a container that had owned values put into it. std/ files
 // and the compiler's own sources in compiler/ are left alone, like the
 // rest of the leak pass leaves std/ alone (issue #5507).
+func sf_name_counts(a &: at.Ast, decls &: Vector<int>): HashMap<str, int>:
+    mut counts := HashMap {} as HashMap<str, int>
+    each d in decls:
+        nm := at.At(a, d).name
+        if counts.Has(nm):
+            counts.Put(nm, counts.Get(nm) + 1)
+        else:
+            counts.Put(nm, 1)
+        end
+    end
+    ret counts
+end
+
+func sf_name_count(counts &: HashMap<str, int>, name: str): int:
+    if not counts.Has(name):
+        ret 0
+    end
+    ret counts.Get(name)
+end
+
 func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
         ret
     end
     mut decls := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut counts := sf_name_counts(a, decls)
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, pm)
     repeat decls.Len() in di:
@@ -3147,12 +3214,7 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
         name := dn.name
         init := dn.a
         kind := init == 0 ? 0 : sf_cont_kind(at.At(a, init).type_str)
-        mut same := 0
-        repeat decls.Len() in dj:
-            if str.Equals(at.At(a, decls.Get(dj)).name, name):
-                same++
-            end
-        end
+        same := sf_name_count(counts, name)
         if init != 0 and kind != 0 and not dn.synthetic and str.Len(name) > 0 and
             not str.Equals(name, "_") and not str.StartsWith(name, "__") and same == 1 and
             not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind):
@@ -3186,6 +3248,7 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
         end
     end
     pm.Free()
+    counts.Free()
     decls.Free()
 end
 
@@ -3256,6 +3319,7 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
     end
     mut decls := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut counts := sf_name_counts(a, decls)
     mut skip := Vector {} as Vector<str>
     lk_skip_names(a, body, skip)
     mut pm := HashMap {} as HashMap<int, int>
@@ -3266,12 +3330,7 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
         name := dn.name
         init := dn.a
         kind := init == 0 ? 0 : sf_cont_kind(at.At(a, init).type_str)
-        mut same := 0
-        repeat decls.Len() in dj:
-            if str.Equals(at.At(a, decls.Get(dj)).name, name):
-                same++
-            end
-        end
+        same := sf_name_count(counts, name)
         if init != 0 and kind != 0 and not dn.synthetic and str.Len(name) > 0 and
             not str.StartsWith(name, "_") and same == 1 and not ow_str_in(skip, name) and
             not lk_acc_managed(a, decls, d) and not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind) and
@@ -3298,6 +3357,7 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
     end
     skip.Free()
     pm.Free()
+    counts.Free()
     decls.Free()
 end
 
@@ -3336,6 +3396,7 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
         decls.Free()
         ret
     end
+    mut counts := sf_name_counts(a, decls)
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, pm)
     repeat decls.Len() in di:
@@ -3353,12 +3414,7 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
             continue
         end
         name := at.At(a, d).name
-        mut same := 0
-        repeat decls.Len() in dj:
-            if str.Equals(at.At(a, decls.Get(dj)).name, name):
-                same++
-            end
-        end
+        same := sf_name_count(counts, name)
         if same != 1:
             continue
         end
@@ -3423,6 +3479,7 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
         parts.Free()
     end
     pm.Free()
+    counts.Free()
     decls.Free()
 end
 
@@ -3536,6 +3593,77 @@ func sf_dup(s &: Sema, a &: at.Ast, e: int): int:
     bv.sema_type = sema_ty(s, TY_STR)
     at.Put(a, bn, bv)
     ret bn
+end
+
+func sf_joined_value(a &: at.Ast, body: int, e: int): bool:
+    if at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret at.WasJoined(a, e)
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    mut ok := false
+    if decls.Len() == 1:
+        d := decls.Get(0)
+        ok = not at.At(a, d).is_mut and at.WasJoined(a, at.At(a, d).a)
+    end
+    decls.Free()
+    ret ok
+end
+
+func sf_keeps_arg(name: str, kind: int): bool:
+    key := su_method_key(name)
+    if str.Equals(key, "insert"):
+        ret true
+    end
+    if kind == 2:
+        ret str.Equals(key, "put")
+    end
+    ret str.Equals(key, "push") or str.Equals(key, "set") or str.Equals(key, "resize_set") or
+        str.Equals(key, "operator_index_set")
+end
+
+func sf_dup_joined(s &: Sema, a &: at.Ast, body: int):
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_CALL, calls)
+    repeat calls.Len() in i:
+        call := calls.Get(i)
+        callee := at.At(a, call).a
+        if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or at.At(a, callee).a == 0:
+            continue
+        end
+        kind := sf_cont_kind(at.At(a, at.At(a, callee).a).type_str)
+        if kind == 0 or not sf_keeps_arg(at.At(a, callee).name, kind):
+            continue
+        end
+        repeat at.ChildCount(a, call) in j:
+            arg := at.Child(a, call, j)
+            if arg != 0 and str.Equals(at.At(a, arg).type_str, "str") and
+                sf_joined_value(a, body, arg):
+                mut cv := at.Get(a, call)
+                cv.list.Set(j, sf_dup(s, a, arg))
+                at.Put(a, call, cv)
+            end
+        end
+    end
+    calls.Free()
+    mut sets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_ASSIGN, sets)
+    repeat sets.Len() in k:
+        set := sets.Get(k)
+        ix := at.At(a, set).a
+        val := at.At(a, set).b
+        if at.At(a, set).op != tok.TK_ASSIGN or ix == 0 or val == 0 or
+            at.KindOf(a, ix) != at.AST_INDEX or at.At(a, ix).a == 0 or
+            sf_cont_kind(at.At(a, at.At(a, ix).a).type_str) == 0:
+            continue
+        end
+        if str.Equals(at.At(a, val).type_str, "str") and sf_joined_value(a, body, val):
+            mut av := at.Get(a, set)
+            av.b = sf_dup(s, a, val)
+            at.Put(a, set, av)
+        end
+    end
+    sets.Free()
 end
 
 func sf_borrowed_expr(a &: at.Ast, e: int): bool:
@@ -4026,6 +4154,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     repeat dup.Len() in d:
         sf_kill(cs, dup.Get(d))
     end
+    su_cache_begin()
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, pm)
     mut mvd := Vector {} as Vector<int>
@@ -4097,6 +4226,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             cs.Set(ci, c)
         end
     end
+    su_cache_end()
     mut armdone := Vector {} as Vector<int>
     mut i := cs.Len()
     until i > 0:
@@ -4149,16 +4279,21 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
         ret
     end
     SuElemDup(s, a, fnid, body)
+    sf_dup_joined(s, a, body)
     sf_wrap_chain(s, a, body)
+    su_cache_begin()
     sf_report_discarded(s, a, body)
     sf_report_shallow_frees(s, a, fnid, body)
     sf_report_owned_structs(s, a, body)
     sf_report_dropped_structs(s, a, body)
     of_report_overwritten(s, a, body)
     of_report_containers(s, a, body)
+    su_cache_end()
     SuWide(true)
     sf_run(s, a, fnid, fnid, body)
+    su_cache_begin()
     sf_report_unfreed(s, a, fnid, body)
+    su_cache_end()
     mut lams := Vector {} as Vector<int>
     sf_lambdas(a, body, lams)
     repeat lams.Len() in li:

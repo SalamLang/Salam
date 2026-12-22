@@ -55,6 +55,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$VERSION" in
+*[!0-9A-Za-z._-]*) die "invalid version: $VERSION" ;;
+esac
+
 API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
 fetch_to_stdout() {
@@ -102,6 +106,32 @@ fetch_to_file() {
     else
         die "need curl or wget to install Salam"
     fi
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        return 1
+    fi
+}
+
+verify_archive() {
+    want="$(fetch_to_stdout "$1.sha256" 2>/dev/null | awk 'NF {print $1; exit}' | tr 'A-F' 'a-f' || true)"
+    case "$want" in
+    *[!0-9a-f]* | "")
+        log "warning: no checksum is published for $2; the archive was not verified"
+        return 0
+        ;;
+    esac
+    [ "${#want}" = 64 ] || die "the checksum published for $2 is malformed"
+    got="$(sha256_of "$archive")" || die "need sha256sum, shasum or openssl to verify $2"
+    [ "$got" = "$want" ] || die "the checksum of $2 does not match the published one"
+    log "sha256 verified: $got"
 }
 
 os="$(uname -s)"
@@ -182,6 +212,8 @@ else
     log "Installing Salam ${VERSION} (${platform}) from:"
     log "  $URL"
 fi
+
+verify_archive "$URL" "$ASSET"
 
 extract_dir="$workdir/extracted"
 mkdir -p "$extract_dir"

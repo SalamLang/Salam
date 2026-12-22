@@ -20,6 +20,13 @@ import str
 import conv
 import encoding
 
+if defined(SALAM_JS):
+    extern:
+        func salam_js_global(name: str): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+    end
+end
+
 if SALAM_OS_WINDOWS:
     extern:
         func rand_s(out: void*): int
@@ -44,8 +51,6 @@ const POW2 := [
     65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608
     16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648
 ]
-
-const PBKDF2_DEFAULT_ITERATIONS := 1000
 
 const SHA256_K := [
     1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221
@@ -330,39 +335,53 @@ noret func _crypto_fatal():
     abort()
 end
 
-func _os_random_fill(buf: void*, n: int):
-    if SALAM_OS_WINDOWS:
-        tmp := mem.Allocate(4 as u64)
-        defer mem.Free(tmp)
-        mut filled := 0
-        until filled < n:
-            rc := rand_s(tmp)
-            if rc != 0:
-                _crypto_fatal()
-            end
-            mut k := 0
-            until k < 4 and filled < n:
-                _bput(buf, filled, _bget(tmp, k))
-                filled++
-                k++
-            end
-        end
-    else:
-        f := fopen("/dev/urandom", "rb")
-        if f == null:
-            _crypto_fatal()
-        end
+if defined(SALAM_JS):
+    func _os_random_fill(buf: void*, n: int):
         mut total := 0
         until total < n:
-            dst := ((buf as i64) + total) as void*
-            got := fread(dst, 1 as u64, (n - total) as u64, f)
-            if got == (0 as u64):
-                fclose(f)
+            take := n - total < 65536 ? n - total : 65536
+            chunk := mem.Allocate(take as u64)
+            salam_js_call(salam_js_global("crypto"), "getRandomValues", chunk)
+            mem.Copy(((buf as i64) + total) as void*, chunk, take as u64)
+            mem.Free(chunk)
+            total += take
+        end
+    end
+else:
+    func _os_random_fill(buf: void*, n: int):
+        if SALAM_OS_WINDOWS:
+            tmp := mem.Allocate(4 as u64)
+            defer mem.Free(tmp)
+            mut filled := 0
+            until filled < n:
+                rc := rand_s(tmp)
+                if rc != 0:
+                    _crypto_fatal()
+                end
+                mut k := 0
+                until k < 4 and filled < n:
+                    _bput(buf, filled, _bget(tmp, k))
+                    filled++
+                    k++
+                end
+            end
+        else:
+            f := fopen("/dev/urandom", "rb")
+            if f == null:
                 _crypto_fatal()
             end
-            total += got as int
+            mut total := 0
+            until total < n:
+                dst := ((buf as i64) + total) as void*
+                got := fread(dst, 1 as u64, (n - total) as u64, f)
+                if got == (0 as u64):
+                    fclose(f)
+                    _crypto_fatal()
+                end
+                total += got as int
+            end
+            fclose(f)
         end
-        fclose(f)
     end
 end
 
@@ -645,25 +664,6 @@ func _hmac_sha256_apply(ipad: void*, opad: void*, msg: void*, mlen: int, outp: v
     _sha256_core(outer_buf, 96, outp)
 end
 
-func _hmac_fixed96_block2_init(blk2: void*):
-    _bput(blk2, 32, 128)
-    repeat 33 to 61 in z:
-        _bput(blk2, z, 0)
-    end
-    _bput(blk2, 62, 3)
-    _bput(blk2, 63, 0)
-end
-
-func _hmac_sha256_apply32_fast(
-    mid_ipad: Sha256State, mid_opad: Sha256State, blk2: void*, msg32: void*, outp: void*
-):
-    mem.Copy(blk2, msg32, 32 as u64)
-    inner_final := _sha256_compress_block(mid_ipad, blk2)
-    _sha256_write_state(inner_final, blk2)
-    outer_final := _sha256_compress_block(mid_opad, blk2)
-    _sha256_write_state(outer_final, outp)
-end
-
 func _pbkdf2_hmac_sha256_core(
     password: void*, plen: int, salt: void*, slen: int, iterations: int, outp: void*, dklen: int
 ):
@@ -672,11 +672,6 @@ func _pbkdf2_hmac_sha256_core(
     opad := mem.Allocate(64 as u64)
     defer mem.Free(opad)
     _hmac_sha256_prep(password, plen, ipad, opad)
-    mid_ipad := _sha256_compress_block(_sha256_iv(), ipad)
-    mid_opad := _sha256_compress_block(_sha256_iv(), opad)
-    blk2 := mem.Allocate(64 as u64)
-    defer mem.Free(blk2)
-    _hmac_fixed96_block2_init(blk2)
     block_salt := mem.Allocate((slen + 4) as u64)
     defer mem.Free(block_salt)
     mem.Copy(block_salt, salt, slen as u64)
@@ -695,14 +690,7 @@ func _pbkdf2_hmac_sha256_core(
         repeat 32 in ci:
             _bput(acc, ci, _bget(u, ci))
         end
-        mut iter := 1
-        until iter < iterations:
-            _hmac_sha256_apply32_fast(mid_ipad, mid_opad, blk2, u, u)
-            repeat 32 in cj:
-                _bput(acc, cj, _xor8(_bget(acc, cj), _bget(u, cj)))
-            end
-            iter++
-        end
+        _pbkdf2_sha256_rounds(ipad, opad, u, acc, iterations - 1)
         mut take := 32
         if dklen - produced < 32:
             take = dklen - produced

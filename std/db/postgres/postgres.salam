@@ -19,6 +19,7 @@ import str
 import conv
 import mem
 import db
+import db.sql
 
 const CONNECTION_OK := 0
 
@@ -56,6 +57,31 @@ pub struct Database:
             ret false
         end
         ret _pq_status(this.handle) == CONNECTION_OK
+    end
+
+    @en "SetTimeout"
+    @fa "تنظیم مهلت"
+    pub func SetTimeout(ms: int):
+        if this.handle != null:
+            _pq_set_timeout(this.handle, ms)
+        end
+    end
+
+    @en "SetStatementCache"
+    @fa "تنظیم حافظه دستورها"
+    pub func SetStatementCache(limit: int):
+        if this.handle != null:
+            _pq_set_stmt_cache(this.handle, limit)
+        end
+    end
+
+    @en "StatementCacheSize"
+    @fa "اندازه حافظه دستورها"
+    pub func StatementCacheSize(): int:
+        if this.handle == null:
+            ret 0
+        end
+        ret _pq_stmt_cache_size(this.handle)
     end
 
     @en "Ping"
@@ -119,6 +145,89 @@ pub struct Database:
         ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        this.affected = 0
+        if this.handle == null:
+            ret -1
+        end
+        res := _run_args(this.handle, query, args)
+        if res == null:
+            ret -1
+        end
+        st := _pq_result_status(res)
+        if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK:
+            n := str.Clone(_pq_cmd_tuples(res))
+            if n != "":
+                this.affected = conv.ParseIntOr(n, 0)
+            end
+            mem.Free(n as void*)
+        end
+        _pq_clear(res)
+        if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK or st == PGRES_EMPTY_QUERY:
+            ret 0
+        end
+        ret -1
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Rows { handle = null })
+        end
+        res := _run_args(this.handle, query, args)
+        if res == null:
+            ret db.FreshRows(Rows { handle = null })
+        end
+        if _pq_result_status(res) != PGRES_TUPLES_OK:
+            _pq_clear(res)
+            ret db.FreshRows(Rows { handle = null })
+        end
+        ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
+    end
+
+    @en "StreamArgs"
+    @fa "پرسمان جریانی با مقدارها"
+    pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Stream { handle = null })
+        end
+        mut values := Vector {} as Vector<str>
+        mut nulls := Vector {} as Vector<bool>
+        _split_args(args, values, nulls)
+        open := _pq_stream_open(this.handle, query, values, nulls)
+        _free_split(values, nulls)
+        ret db.FreshRows(Stream { handle = open })
+    end
+
+    @en "ExecArgsTimeout"
+    @fa "اجرای مهلت دار با مقدارها"
+    pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
+        if this.handle == null:
+            ret -1
+        end
+        before := _pq_get_timeout(this.handle)
+        _pq_set_timeout(this.handle, ms)
+        rc := this.ExecArgs(query, args)
+        _pq_set_timeout(this.handle, before)
+        ret rc
+    end
+
+    @en "QueryArgsTimeout"
+    @fa "پرسمان مهلت دار با مقدارها"
+    pub func QueryArgsTimeout(query: str, args: sql.Args, ms: int): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Rows { handle = null })
+        end
+        before := _pq_get_timeout(this.handle)
+        _pq_set_timeout(this.handle, ms)
+        r := this.QueryArgs(query, args)
+        _pq_set_timeout(this.handle, before)
+        ret r
+    end
+
     @en "Begin"
     @fa "شروع تراکنش"
     pub func Begin(): dyn db.Tx:
@@ -126,6 +235,15 @@ pub struct Database:
             ret db.FreshTx(Txn { handle = null })
         end
         ret db.FreshTx(Txn { handle = this.handle })
+    end
+
+    @en "BeginArgs"
+    @fa "شروع تراکنش مقداردار"
+    pub func BeginArgs(): dyn db.ArgsTx:
+        if this.Exec("BEGIN") != 0:
+            ret db.FreshArgsTx(Txn { handle = null })
+        end
+        ret db.FreshArgsTx(Txn { handle = this.handle })
     end
 
     @en "LastInsertId"
@@ -215,6 +333,12 @@ pub struct Rows:
             this.row++
             ret true
         end
+        ret false
+    end
+
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
         ret false
     end
 
@@ -331,6 +455,103 @@ pub struct Rows:
     end
 end
 
+@en "Stream"
+@fa "ردیف های جریانی"
+pub struct Stream:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Ok"
+    @fa "معتبر"
+    pub func Ok(): bool: ret this.handle != null end
+
+    @en "Next"
+    @fa "بعدی"
+    pub func Next(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret _pq_stream_next(this.handle)
+    end
+
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret _pq_stream_failed(this.handle)
+    end
+
+    @en "ColumnCount"
+    @fa "تعداد ستون"
+    pub func ColumnCount(): int:
+        row := _stream_view(this.handle)
+        ret row.ColumnCount()
+    end
+
+    @en "ColumnName"
+    @fa "نام ستون"
+    pub func ColumnName(col: int): str:
+        row := _stream_view(this.handle)
+        ret row.ColumnName(col)
+    end
+
+    @en "ColumnType"
+    @fa "نوع ستون"
+    pub func ColumnType(col: int): int:
+        row := _stream_view(this.handle)
+        ret row.ColumnType(col)
+    end
+
+    @en "IsNull"
+    @fa "خالی است"
+    pub func IsNull(col: int): bool:
+        row := _stream_view(this.handle)
+        ret row.IsNull(col)
+    end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(col: int): str:
+        row := _stream_view(this.handle)
+        ret row.Text(col)
+    end
+
+    @en "Int"
+    @fa "عدد صحیح"
+    pub func Int(col: int): int:
+        row := _stream_view(this.handle)
+        ret row.Int(col)
+    end
+
+    @en "Int64"
+    @fa "عدد صحیح۶۴"
+    pub func Int64(col: int): i64:
+        row := _stream_view(this.handle)
+        ret row.Int64(col)
+    end
+
+    @en "Float"
+    @fa "عدد اعشار"
+    pub func Float(col: int): f64:
+        row := _stream_view(this.handle)
+        ret row.Float(col)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(): int:
+        if this.handle == null:
+            ret -1
+        end
+        _pq_stream_close(this.handle)
+        this.handle = null
+        ret 0
+    end
+end
+
 @en "Txn"
 @fa "تراکنش"
 pub struct Txn:
@@ -354,6 +575,27 @@ pub struct Txn:
     pub func Query(sql: str): dyn db.Rows:
         d := Database { handle = this.handle }
         ret d.Query(sql)
+    end
+
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        d := Database { handle = this.handle }
+        ret d.ExecArgs(query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        d := Database { handle = this.handle }
+        ret d.QueryArgs(query, args)
+    end
+
+    @en "StreamArgs"
+    @fa "پرسمان جریانی با مقدارها"
+    pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+        d := Database { handle = this.handle }
+        ret d.StreamArgs(query, args)
     end
 
     @en "Commit"
@@ -382,11 +624,74 @@ pub struct Txn:
     end
 end
 
+func _stream_view(handle: void*): Rows:
+    if handle == null:
+        ret Rows { handle = null }
+    end
+    at := _pq_stream_row(handle)
+    ret Rows { handle = _pq_stream_result(handle), row = at, count = at + 1 }
+end
+
+func _split_args(a: sql.Args, values &: Vector<str>, nulls &: Vector<bool>):
+    mut i := 0
+    until i < a.kinds.Len():
+        kind := a.kinds.Get(i)
+        nulls.Push(kind == 0)
+        if kind == 1:
+            values.Push(str.FromInt(a.ints.Get(i)))
+        else kind == 2:
+            values.Push(str.FromFloat(a.floats.Get(i)))
+        else kind == 3:
+            values.Push(str.Clone(a.texts.Get(i)))
+        else kind == 4:
+            values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
+        else:
+            values.Push(str.Clone(""))
+        end
+        i++
+    end
+end
+
+func _free_split(values &: Vector<str>, nulls &: Vector<bool>):
+    each v in values:
+        mem.Free(v as void*)
+    end
+    values.Free()
+    nulls.Free()
+end
+
+func _run_args(handle: void*, query: str, a: sql.Args): void*:
+    mut values := Vector {} as Vector<str>
+    mut nulls := Vector {} as Vector<bool>
+    _split_args(a, values, nulls)
+    res := _pq_exec_cached(handle, query, values, nulls)
+    _free_split(values, nulls)
+    ret res
+end
+
 func _pg_int(s: str): i64:
     whole := conv.ParseIntOr(s, 0)
     if whole != 0: ret whole end
     if conv.ParseIntOr(s, 1) == 0: ret 0 end
     ret conv.ParseFloatOr(s, 0.0) as i64
+end
+
+func _conn_value(v: str): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "'")
+    mut i := 0
+    until i < v.Len():
+        c := v[i]
+        if c == '\'' or c == '\\':
+            str.BufAppend(sb, "\\")
+        end
+        str.BufAppendChar(sb, c as int)
+        i++
+    end
+    str.BufAppend(sb, "'")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
 end
 
 @en "Available"
@@ -417,19 +722,23 @@ end
 pub func OpenFull(host: str, port: int, user: str, pass: str, dbname: str): Database:
     mut ci := ""
     if host != "":
-        ci = ci + "host=" + host + " "
+        q := _conn_value(host)
+        ci = ci + "host=" + q + " "
     end
     if port > 0:
         ci = ci + "port=" + conv.FormatInt(port as i64) + " "
     end
     if user != "":
-        ci = ci + "user=" + user + " "
+        q := _conn_value(user)
+        ci = ci + "user=" + q + " "
     end
     if pass != "":
-        ci = ci + "password=" + pass + " "
+        q := _conn_value(pass)
+        ci = ci + "password=" + q + " "
     end
     if dbname != "":
-        ci = ci + "dbname=" + dbname
+        q := _conn_value(dbname)
+        ci = ci + "dbname=" + q
     end
     ret Open(ci)
 end
@@ -441,6 +750,34 @@ pub func Ok(d: Database): bool: ret d.Ok() end
 @en "Ping"
 @fa "پینگ"
 pub func Ping(d: Database): bool: ret d.Ping() end
+
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(d: Database, ms: int):
+    d.SetTimeout(ms)
+end
+
+@en "SetStatementCache"
+@fa "تنظیم حافظه دستورها"
+pub func SetStatementCache(d: Database, limit: int):
+    d.SetStatementCache(limit)
+end
+
+@en "StatementCacheSize"
+@fa "اندازه حافظه دستورها"
+pub func StatementCacheSize(d: Database): int: ret d.StatementCacheSize() end
+
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): int:
+    ret d.ExecArgsTimeout(query, args, ms)
+end
+
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): dyn db.Rows:
+    ret d.QueryArgsTimeout(query, args, ms)
+end
 
 @en "Reset"
 @fa "بازنشانی"
@@ -461,6 +798,53 @@ pub func Error(d: Database): str: ret d.Error() end
 @en "Exec"
 @fa "اجرا"
 pub func Exec(d: Database, sql: str): int: ret d.Exec(sql) end
+
+@en "CopyFrom"
+@fa "کپی ورودی"
+pub func CopyFrom(d: Database, sql: str, data: str): i64:
+    if d.handle == null:
+        ret -1
+    end
+    res := _pq_copy_in(d.handle, sql, data)
+    st := _pq_result_status(res)
+    if st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK:
+        _pq_clear(res)
+        ret -1
+    end
+    if not _pq_copy_seen(d.handle):
+        _pq_copy_missing(d.handle)
+        _pq_clear(res)
+        ret -1
+    end
+    n := str.Clone(_pq_cmd_tuples(res))
+    defer mem.Free(n as void*)
+    _pq_clear(res)
+    ret conv.ParseIntOr(n, 0)
+end
+
+@en "CopyTo"
+@fa "کپی خروجی"
+pub func CopyTo(d: Database, sql: str, ok &: bool): str:
+    ok = false
+    if d.handle == null:
+        ret ""
+    end
+    res := _pq_copy_out(d.handle, sql)
+    st := _pq_result_status(res)
+    _pq_clear(res)
+    text := _pq_copy_take(d.handle)
+    if st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK:
+        mem.Free(text as void*)
+        ret ""
+    end
+    if not _pq_copy_seen(d.handle):
+        _pq_copy_missing(d.handle)
+        mem.Free(text as void*)
+        ret ""
+    end
+    ok = true
+    ret text
+end
 
 @en "ExecCount"
 @fa "اجرا با شمارش"
@@ -502,6 +886,22 @@ pub func Query(d: Database, sql: str): Rows:
         ret Rows { handle = null }
     end
     ret Rows { handle = res, row = -1, count = _pq_ntuples(res) }
+end
+
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(query, args) end
+
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+    ret d.QueryArgs(query, args)
+end
+
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+    ret d.StreamArgs(query, args)
 end
 
 @en "Quote"
@@ -575,5 +975,17 @@ end
 @en "Conn"
 @fa "اتصال"
 pub func Conn(d: Database): dyn db.Connection:
+    ret d
+end
+
+@en "ArgsConn"
+@fa "اتصال_مقداردار"
+pub func ArgsConn(d: Database): dyn db.ArgsConnection:
+    ret d
+end
+
+@en "BoundConn"
+@fa "اتصال پارامتردار"
+pub func BoundConn(d: Database): dyn db.BoundConnection:
     ret d
 end

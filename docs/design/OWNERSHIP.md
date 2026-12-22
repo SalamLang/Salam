@@ -217,17 +217,46 @@ Then
   the arguments that `run` hands to its callback. Another call that passes a
   lambda which only reads is not affected;
 - inside the function, where the lambda depends on the caller, `f(v, n)` counts
-  as growth or as a read only when all the lambdas agree.
+  as growth or as a read only when all the lambdas agree;
+- `run(fill, grid.Get(0))`, where the lambda only reads or grows the row and
+  `run` does not keep it, is E258 like growth of any other temporary that
+  shares storage.
 
-A callback in a struct field is followed when the struct is a local without
-`mut`, built from a literal that gives the field a lambda, and is only used to
-read fields and to call them. Containers that such a lambda captures are not
+A callback in a struct field is followed when the struct is a local built from
+a literal that gives the field a lambda, and is only used to read fields, to
+call them and, for a `mut` struct, to assign other fields. Assigning the struct
+again or assigning the callback field ends this. Containers that such a lambda captures are not
 followed in either case.
 
+A lambda written as an argument of a call to a function declared in the program
+is also checked for the containers it captures: when its body grows a captured
+Vector or HashMap (`visit((k: int): row.Push(k) end, 1000)`), what that
+container points into is treated as moved at the call, as for a local callback
+called directly. Lambdas bound to a name first, and calls through methods, are
+not covered by this rule.
+
+Growth is also followed when the lambda is known at the call but the function is
+not one of those above, for a row bound to a name (`row := grid.Get(0)`, then
+`run(fill, row)`). The call passes a lambda or a name bound once to one, and
+the function, or a function it hands the callback and the row on to (four calls
+deep at most), passes the row to that callback. The function may be public,
+generic, `throw` or a method here, because only the lambda of this call is
+used. This only reports growth; it never turns a kept argument into a read. A
+temporary such as `grid.Get(0)` passed this way is E258 too, when every
+callback it reaches only reads and grows the row.
+
+The lambda of the handing call may also be a parameter of the calling function,
+as in `apply(f, row)` where `f` was passed in. That function must be private,
+not generic, not a method and not `throw`, only called directly, every call must
+pass a lambda or a name bound once to one for `f`, and `f` may only be called or
+passed by value to a declared function. The growth is reported when every one of
+those lambdas grows the row.
+
 Not covered: growth through any other function value (a parameter or a field
-outside these two cases, a `mut` or reassigned variable, a callback that is
-handed on to another function) is not summarized, because the callee is not
-known, so passing a row to one is treated as a read.
+outside these cases, a `mut` or reassigned variable, a lambda handed on through
+two or more callers' parameters) is not
+summarized, because the callee is not known, so passing a row to one is treated
+as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -558,6 +587,13 @@ statement and then freed by the rules above. That happens only when:
   in it may pass a variable by reference, build a lambda or hold a `match`
   (then only literals may come before it).
 
+In a function that throws, a plain `ret f(x + "a")` hands its value to the caller inside an `Ok` result.
+The hoisting looks through that wrapper, so `ret size("p" + i)` and `ret size(try fresh(i))` free their
+temporaries like they do in a function that does not throw. A `try` call whose result is a new `str`,
+used as one side of a join (`size(try fresh(i) + "x")`), is hoisted into a local the same way.
+A function value (a parameter or a field of type `func (..) str`) that is called in an argument position
+is still not freed: the callee is unknown, and a lambda may return a text it does not own.
+
 Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
 results are not `mem.Free` blocks.
@@ -680,14 +716,16 @@ out = __io40
 The contract only holds when every call site follows it, so a function joins
 the class only when all of these are proven, and otherwise nothing changes:
 
-- it is a private function of user code, not a method, `throw`, server or
-  generic function, and its name appears nowhere except as the callee of calls
+- it is a private function of user code, not a method, server or generic
+  function (a `throw` function may be one: every exit leaves the variable with
+  a buffer the caller owns, the old one or the new one), and its name appears nowhere except as the callee of calls
   the compiler resolved (no `&name`, no function value, no generic body);
 - in the callee, the parameter is only read, assigned in a plain statement, or
   passed on to a function of the same class. Copying it to another name,
   storing or returning it, capturing it, or an `each`, `switch` or `match` over
   it turns the class off, and so does assigning another local to it;
-- each call is a statement of its own that names the argument once, outside
+- each call is a statement of its own (or the hidden statement that `try` makes
+  of a throwing call) that names the argument once, outside
   lambdas and `match` arms, and the argument is a managed `mut` local (see
   "Reassigned string locals") or the caller's own parameter of this class.
 
@@ -749,6 +787,12 @@ compiler joins all but the last text itself (`e.Wrap("b: a").Wrap("c")`), so no
 middle context is built. A middle context is still dropped, and leaks, when the
 error already had a context before the chain or a text is not a literal.
 
+`e.Wrap(what)` where `what` is a local made as `what := "a" + b`, never reassigned, named nowhere
+else in the function and not inside a loop or a lambda, hands the text to the error as `Wrap` of a
+join does: the error owns it and `Release()` frees it. A local with any other use (read again,
+passed on, built by a call) keeps the old behaviour: the context borrows the text and nothing
+frees it.
+
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
 `csv`, `toml`, `serde`, `msgpack`, `protobuf`, `xml`, `xpath` and `onnx` build at
 runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
@@ -791,8 +835,9 @@ fresh, when the compiler can see after type checking that the thrown expression 
 
 A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
 function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
-their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
-`OwnMessage()` is not owned, so it leaks as before.
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` (also
+`Error.At`) is a join built at the `throw`, so it is handed to the error with `OwnMessage()` like `throw "a" + b`.
+A message that is a variable, or a join inside a longer chain such as `.WithCode(3)`, is not owned and stays as it was.
 
 An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
 `catch:` has no name, release the error where the failed call hands it over, when every call in the
@@ -801,8 +846,12 @@ tried code is proven to throw fresh errors by the rules above. One call that can
 
 In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
 or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
-rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
-still leaks on that path, and so is a body that declares another variable with the name of the error.
+rethrows on its other paths. A `ret` that reads `e` is handled when its value is a number or a bool that cannot refer to the
+error's texts: `ret e.message.Len()`, `ret e.message.StartsWith("x")`, `ret e.Is(kind)`, `ret e.kind`,
+`ret e.line`, or a comparison or `and`/`or` of such values. The compiler evaluates the value into a local,
+releases the error and returns the local. Any other `ret` that reads `e` (`ret e.message`, `ret e.ToStr()`)
+is left alone and still leaks on that path, and so is a body that declares another variable with the name of
+the error.
 
 Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built
@@ -975,6 +1024,16 @@ whole call graph:
   it, which may move that buffer;
 - **returns an alias** of parameter _i_: for example
   `At(a, id): Node* ... ret a.nodes.Ref(id)`.
+
+- **fresh lists in the result** (`sema_apiown.salam`): every `ret` hands back
+  a `Vector` or `HashMap` that the function made, or a struct whose list
+  fields are all made there: a literal whose lists are fresh, a call that has
+  the fact, or a local that is only read, grown and returned. A list held by
+  `store/` or a global, passed to a function that keeps it, assigned into a
+  field from something not fresh, captured by a lambda or copied into another
+  name has no fact. The only user is the wrapper of an API handler, which
+  frees `items` of an `api.Page<T>` or the `Vector<T>` it got after the
+  answer is sent, when the fact holds (`docs/design/API_SHAPE.md`, section 12).
 
 Sema records the resolved target of every call, so overloads, methods, package
 functions and generic instances all map to the right summary. Interface (`dyn`)

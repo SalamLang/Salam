@@ -1,0 +1,268 @@
+import mem
+import net.webrtc.ice
+import net.webrtc.stun
+import net.webrtc.turn
+
+const RELAY_HOST := "192.0.2.15"
+const RELAY_PORT := 49152
+const HOST_B := "192.0.2.2"
+const PORT_B := 4002
+
+struct Server:
+    pub hosts: Vector<str> = Vector {}
+    pub out: Vector<Vector<u8>> = Vector {}
+    pub to_b: Vector<Vector<u8>> = Vector {}
+    pub sent: int = 0
+    pub carried: int = 0
+    pub dropped: int = 0
+end
+
+func bytes(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        out.Push(text[i] as u8)
+    end
+    ret out
+end
+
+func free_all(v &: Vector<Vector<u8>>):
+    repeat v.Len() in i:
+        mut one := v.Get(i)
+        one.Free()
+    end
+    v.Free()
+end
+
+func free_server(s &: Server):
+    each h in s.hosts:
+        mem.Free(h as void*)
+    end
+    s.hosts.Free()
+    free_all(s.out)
+    free_all(s.to_b)
+end
+
+func allowed(s: Server, host: str): bool:
+    each h in s.hosts:
+        if h == host:
+            ret true
+        end
+    end
+    ret false
+end
+
+func answer(s &: Server, m: stun.Message) throw:
+    mut back := stun.NewReply(m, true)
+    defer back.Free()
+    if m.method == 3:
+        try back.AddAddress(0x0016, stun.Address { host = RELAY_HOST, port = RELAY_PORT })
+        try back.AddAddress(
+            stun.XOR_MAPPED_ADDRESS, stun.Address { host = "203.0.113.4", port = 1234 }
+        )
+        back.AddNumber(0x000D, 600 as u32)
+    else m.method == 4:
+        back.AddNumber(0x000D, 600 as u32)
+    else m.method == 8:
+        peer := try m.GetAddress(0x0012)
+        if allowed(s, peer.host):
+            mem.Free(peer.host as void*)
+        else:
+            s.hosts.Push(peer.host)
+        end
+    end
+    mut none := Vector {} as Vector<u8>
+    s.out.Push(try back.Encode(none, false))
+    none.Free()
+end
+
+func from_client(s &: Server, d: Vector<u8>) throw:
+    mut m := try stun.Decode(d)
+    defer m.Free()
+    if m.class == stun.Class.Request:
+        try answer(s, m)
+    else m.method == 6:
+        peer := try m.GetAddress(0x0012)
+        if peer.host == HOST_B and peer.port == PORT_B and allowed(s, peer.host):
+            s.to_b.Push(m.Bytes(0x0013).Copy())
+            s.carried++
+        else:
+            s.dropped++
+        end
+        mem.Free(peer.host as void*)
+    end
+end
+
+func from_b(s &: Server, data: Vector<u8>) throw:
+    if not allowed(s, HOST_B):
+        s.dropped++
+        ret
+    end
+    mut m := stun.NewIndication(7)
+    defer m.Free()
+    try m.AddAddress(0x0012, stun.Address { host = HOST_B, port = PORT_B })
+    m.AddBytes(0x0013, data)
+    mut none := Vector {} as Vector<u8>
+    s.out.Push(try m.Encode(none, false))
+    none.Free()
+    s.carried++
+end
+
+func step(a &: ice.Agent, b &: ice.Agent, c &: turn.Client, s &: Server, now: i64) throw:
+    a.Tick(now)
+    b.Tick(now)
+    c.Tick(now)
+    mut one := a.Poll()
+    until one.data.Len() > 0:
+        s.sent++
+        try:
+            try c.Send(stun.Address { host = one.host, port = one.port }, one.data, now)
+        catch e:
+            s.dropped += e.kind == ErrorKind.Unavailable ? 1 : 100
+        end
+        one.Free()
+        one = a.Poll()
+    end
+    one.Free()
+    mut p := c.Poll()
+    until p.Len() > 0:
+        try from_client(s, p)
+        p.Free()
+        p = c.Poll()
+    end
+    p.Free()
+    until s.to_b.Len() > 0:
+        mut d := s.to_b.RemoveAt(0)
+        b.Feed(0, RELAY_HOST, RELAY_PORT, d, now)
+        d.Free()
+    end
+    mut two := b.Poll()
+    until two.data.Len() > 0:
+        if two.host == RELAY_HOST and two.port == RELAY_PORT:
+            try from_b(s, two.data)
+        else:
+            s.dropped++
+        end
+        two.Free()
+        two = b.Poll()
+    end
+    two.Free()
+    until s.out.Len() > 0:
+        mut d := s.out.RemoveAt(0)
+        c.Feed(d, now)
+        d.Free()
+    end
+    mut e := c.Read()
+    until e.kind != turn.EventKind.Nothing:
+        if e.kind == turn.EventKind.Data:
+            a.Feed(0, e.peer.host, e.peer.port, e.data, now)
+        end
+        e.Free()
+        e = c.Read()
+    end
+    e.Free()
+end
+
+func run(a &: ice.Agent, b &: ice.Agent, c &: turn.Client, s &: Server, now: i64, millis: int): i64 throw:
+    mut at := now
+    last := now + (millis as i64)
+    until at < last and not (a.Status() == ice.State.Connected and b.Status() == ice.State.Connected):
+        try step(a, b, c, s, at)
+        at += 10
+    end
+    ret at
+end
+
+func carry(src &: ice.Agent, dst &: ice.Agent, a &: ice.Agent, b &: ice.Agent, c &: turn.Client, s &: Server, now: i64): int throw:
+    mut hello := bytes("salam")
+    try src.Send(hello)
+    hello.Free()
+    repeat 3 in i:
+        try step(a, b, c, s, now + (i as i64))
+    end
+    mut got := dst.Read()
+    n := got.Len()
+    got.Free()
+    ret n
+end
+
+func relay() throw:
+    mut s := Server {}
+    mut c := try turn.NewClient(turn.Settings { username = "user", password = "secret" })
+    mut now := 1000 as i64
+    try c.Start(now)
+    try step_turn(c, s, now)
+    relayed := c.Relayed()
+    println "relay", c.Status(), relayed.host, relayed.port
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    at := try a.AddRelay(relayed.host, relayed.port)
+    again := try a.AddRelay(relayed.host, relayed.port)
+    println "number", at, again, a.LocalCount()
+    mine := try a.Local(at)
+    println "kind", mine.kind, mine.priority < (16777216 as u32), mine.related_host == ""
+    line := mine.Text()
+    println "line", line
+    mem.Free(line as void*)
+    try:
+        try a.Gather(at, "192.0.2.9", 3478, now)
+        println "gathered through a relay"
+    catch e:
+        println "gather", e.kind
+    end
+    try b.AddSocket(HOST_B, PORT_B)
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    try c.Allow(HOST_B, now)
+    try a.AddRemote(try b.Local(0))
+    try b.AddRemote(mine)
+    now = try run(a, b, c, s, now, 5000)
+    println "connected", a.Status(), b.Status()
+    println "chosen", a.SelectedLocal(), a.SelectedHost(), a.SelectedPort()
+    println "seen", b.SelectedHost(), b.SelectedPort()
+    println "carried", try carry(a, b, a, b, c, s, now), try carry(b, a, a, b, c, s, now)
+    println "through relay", s.carried > 0, s.dropped
+    a.Free()
+    b.Free()
+    c.Free()
+    free_server(s)
+end
+
+func step_turn(c &: turn.Client, s &: Server, now: i64) throw:
+    repeat 4:
+        c.Tick(now)
+        mut p := c.Poll()
+        until p.Len() > 0:
+            try from_client(s, p)
+            p.Free()
+            p = c.Poll()
+        end
+        p.Free()
+        until s.out.Len() > 0:
+            mut d := s.out.RemoveAt(0)
+            c.Feed(d, now)
+            d.Free()
+        end
+    end
+end
+
+func refused() throw:
+    mut a := ice.NewAgent(true)
+    try:
+        try a.AddRelay("relay.example.org", 3478)
+        println "took a name"
+    catch e:
+        println "name", e.kind
+    end
+    try:
+        try a.AddRelay(RELAY_HOST, 0)
+        println "took port 0"
+    catch e:
+        println "port", e.kind
+    end
+    a.Free()
+end
+
+func main throw:
+    try relay()
+    try refused()
+end

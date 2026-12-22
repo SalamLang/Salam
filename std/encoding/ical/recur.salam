@@ -1,0 +1,635 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ical
+
+import str
+import calendar
+
+const _SECONDLY := 1
+const _MINUTELY := 2
+const _HOURLY := 3
+const _DAILY := 4
+const _WEEKLY := 5
+const _MONTHLY := 6
+const _YEARLY := 7
+const _MAX_PERIODS := 3000000
+
+struct _Rule:
+    pub freq: int = 0
+    pub interval: int = 1
+    pub count: int = -1
+    pub has_until: bool = false
+    pub end_at: Time = Time {}
+    pub wkst: int = 1
+    pub bymonth: Vector<int> = Vector {}
+    pub bymonthday: Vector<int> = Vector {}
+    pub byday_n: Vector<int> = Vector {}
+    pub byday_d: Vector<int> = Vector {}
+    pub bysetpos: Vector<int> = Vector {}
+    pub byhour: Vector<int> = Vector {}
+    pub byminute: Vector<int> = Vector {}
+    pub bysecond: Vector<int> = Vector {}
+end
+
+struct _Ctx:
+    pub zone: calendar.Zone = calendar.Zone {}
+    pub use_zone: bool = false
+    pub from_i: i64 = 0
+    pub until_i: i64 = 0
+    pub limit: int = 0
+    pub start: Time = Time {}
+    pub ex_inst: Vector<i64> = Vector {}
+    pub ex_days: Vector<i64> = Vector {}
+    pub times: Vector<Time> = Vector {}
+    pub insts: Vector<i64> = Vector {}
+end
+
+func _rule_free(r &: _Rule):
+    r.bymonth.Free()
+    r.bymonthday.Free()
+    r.byday_n.Free()
+    r.byday_d.Free()
+    r.bysetpos.Free()
+    r.byhour.Free()
+    r.byminute.Free()
+    r.bysecond.Free()
+end
+
+func _pieces(text: str, sep: int): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    n := text.Len()
+    mut from_pos := 0
+    mut i := 0
+    until i <= n:
+        mut cut := i == n
+        if i < n and (text[i] as int) == sep: cut = true end
+        if cut:
+            out.Push(str.Substr(text, from_pos, i - from_pos))
+            from_pos = i + 1
+        end
+        i++
+    end
+    ret out
+end
+
+func _atoi(s: str, ok &: bool): int:
+    n := s.Len()
+    mut i := 0
+    mut sign := 1
+    if i < n and ((s[i] as int) == 43 or (s[i] as int) == 45):
+        if (s[i] as int) == 45: sign = -1 end
+        i++
+    end
+    if i >= n or n - i > 9:
+        ok = false
+        ret 0
+    end
+    mut v := 0
+    until i < n:
+        c := s[i] as int
+        if c < 48 or c > 57:
+            ok = false
+            ret 0
+        end
+        v = v * 10 + c - 48
+        i++
+    end
+    ret v * sign
+end
+
+func _ints(value: str, out &: Vector<int>, low: int, high: int, name: str) throw:
+    mut items := _pieces(value, 44)
+    defer _release_all(items)
+    each item in items:
+        mut ok := true
+        v := _atoi(item, ok)
+        if not ok or v == 0 and low > 0 or v < low or v > high:
+            throw _fail("bad " + name + " in RRULE").OwnMessage()
+        end
+        out.Push(v)
+    end
+end
+
+func _weekday(code: str): int:
+    if code == "SU": ret 0 end
+    if code == "MO": ret 1 end
+    if code == "TU": ret 2 end
+    if code == "WE": ret 3 end
+    if code == "TH": ret 4 end
+    if code == "FR": ret 5 end
+    if code == "SA": ret 6 end
+    ret -1
+end
+
+func _days(value: str, r &: _Rule) throw:
+    mut items := _pieces(value, 44)
+    defer _release_all(items)
+    each item in items:
+        n := item.Len()
+        if n < 2: throw _fail("bad BYDAY in RRULE") end
+        code := str.Substr(item, n - 2, 2)
+        dw := _weekday(str.Upper(code))
+        _release(code)
+        mut ord := 0
+        if n > 2:
+            head := str.Substr(item, 0, n - 2)
+            mut ok := true
+            ord = _atoi(head, ok)
+            _release(head)
+            if not ok or ord == 0 or ord > 53 or ord < -53: throw _fail("bad BYDAY in RRULE") end
+        end
+        if dw < 0: throw _fail("bad BYDAY in RRULE") end
+        r.byday_n.Push(ord)
+        r.byday_d.Push(dw)
+    end
+end
+
+func _freq(value: str): int:
+    if value == "SECONDLY": ret _SECONDLY end
+    if value == "MINUTELY": ret _MINUTELY end
+    if value == "HOURLY": ret _HOURLY end
+    if value == "DAILY": ret _DAILY end
+    if value == "WEEKLY": ret _WEEKLY end
+    if value == "MONTHLY": ret _MONTHLY end
+    if value == "YEARLY": ret _YEARLY end
+    ret 0
+end
+
+func _part(key: str, value: str, r &: _Rule) throw:
+    mut ok := true
+    if key == "FREQ":
+        r.freq = _freq(str.Upper(value))
+        if r.freq == 0: throw _fail("bad FREQ in RRULE") end
+    else key == "INTERVAL":
+        r.interval = _atoi(value, ok)
+        if not ok or r.interval < 1: throw _fail("bad INTERVAL in RRULE") end
+    else key == "COUNT":
+        r.count = _atoi(value, ok)
+        if not ok or r.count < 1: throw _fail("bad COUNT in RRULE") end
+    else key == "UNTIL":
+        mut owned := Vector {} as Vector<str>
+        r.end_at = try _time(_Line { name = "UNTIL", value = value, date_only = value.Len() == 8 }, owned)
+        owned.Free()
+        r.has_until = true
+    else key == "WKST":
+        r.wkst = _weekday(str.Upper(value))
+        if r.wkst < 0: throw _fail("bad WKST in RRULE") end
+    else key == "BYMONTH":
+        try _ints(value, r.bymonth, 1, 12, "BYMONTH")
+    else key == "BYMONTHDAY":
+        try _ints(value, r.bymonthday, -31, 31, "BYMONTHDAY")
+    else key == "BYSETPOS":
+        try _ints(value, r.bysetpos, -366, 366, "BYSETPOS")
+    else key == "BYHOUR":
+        try _ints(value, r.byhour, 0, 23, "BYHOUR")
+    else key == "BYMINUTE":
+        try _ints(value, r.byminute, 0, 59, "BYMINUTE")
+    else key == "BYSECOND":
+        try _ints(value, r.bysecond, 0, 59, "BYSECOND")
+    else key == "BYDAY":
+        try _days(value, r)
+    else key == "BYYEARDAY" or key == "BYWEEKNO" or key == "RSCALE" or key == "SKIP":
+        throw _fail("unsupported RRULE part " + key).OwnMessage()
+    end
+end
+
+func _parse_rule(text: str, r &: _Rule) throw:
+    mut parts := _pieces(text, 59)
+    defer _release_all(parts)
+    each part in parts:
+        sign_at := str.Find(part, "=")
+        if part != "" and sign_at > 0:
+            key := str.Upper(str.Substr(part, 0, sign_at))
+            value := str.Substr(part, sign_at + 1, part.Len() - sign_at - 1)
+            try:
+                try _part(key, value, r)
+            catch err:
+                _release(key)
+                _release(value)
+                throw err
+            end
+            _release(key)
+            _release(value)
+        end
+    end
+    if r.freq == 0: throw _fail("RRULE has no FREQ") end
+    if r.freq < _DAILY and (r.byhour.Len() > 0 or r.byminute.Len() > 0 or r.bysecond.Len() > 0):
+        throw _fail("BYHOUR, BYMINUTE and BYSECOND need FREQ=DAILY or longer")
+    end
+end
+
+func _jdn(y: int, m: int, d: int): i64:
+    ret calendar.GregorianToJDN(calendar.GregorianDate { year = y, month = m, day = d })
+end
+
+func _pseudo(jdn: i64, tod: int): i64:
+    ret (jdn - (_EPOCH_DAY as i64)) * (86400 as i64) + (tod as i64)
+end
+
+func _day_of(p: i64): i64:
+    mut d := p / (86400 as i64)
+    if p % (86400 as i64) < (0 as i64): d-- end
+    ret d + (_EPOCH_DAY as i64)
+end
+
+func _inst(p: i64, z: calendar.Zone, use: bool): i64:
+    if not use: ret p end
+    day := 86400 as i64
+    before := calendar.ZoneOffsetSeconds(z, p - day) as i64
+    after := calendar.ZoneOffsetSeconds(z, p + day) as i64
+    first := p - before
+    if before == after: ret first end
+    second := p - after
+    first_ok := (calendar.ZoneOffsetSeconds(z, first) as i64) == before
+    second_ok := (calendar.ZoneOffsetSeconds(z, second) as i64) == after
+    if first_ok and second_ok: ret first < second ? first : second end
+    if second_ok: ret second end
+    ret first
+end
+
+func _has(v &: Vector<int>, x: int): bool:
+    each y in v:
+        if y == x: ret true end
+    end
+    ret false
+end
+
+func _has64(v &: Vector<i64>, x: i64): bool:
+    each y in v:
+        if y == x: ret true end
+    end
+    ret false
+end
+
+func _sort64(v &: Vector<i64>):
+    mut out := Vector {} as Vector<i64>
+    each x in v:
+        mut at := out.Len()
+        mut seen := false
+        until at > 0 and not seen and out.Get(at - 1) >= x:
+            if out.Get(at - 1) == x: seen = true end
+            at--
+        end
+        if not seen: out.Insert(at, x) end
+    end
+    v.Clear()
+    each x in out:
+        v.Push(x)
+    end
+    out.Free()
+end
+
+func _ordinal_ok(r &: _Rule, d: i64, g: calendar.GregorianDate, n: int, dim: int): bool:
+    if n == 0: ret true end
+    mut first := d
+    mut last := d
+    if r.freq == _MONTHLY or (r.freq == _YEARLY and r.bymonth.Len() > 0):
+        first = d - ((g.day - 1) as i64)
+        last = first + ((dim - 1) as i64)
+    else r.freq == _YEARLY:
+        first = _jdn(g.year, 1, 1)
+        last = _jdn(g.year, 12, 31)
+    else:
+        ret true
+    end
+    if n > 0: ret (((d - first) / (7 as i64)) as int) + 1 == n end
+    ret -(((last - d) / (7 as i64)) as int) - 1 == n
+end
+
+func _day_ok(r &: _Rule, d: i64, start_day: calendar.GregorianDate, start_wd: int, defaults: bool): bool:
+    g := calendar.JDNToGregorian(d)
+    dim := calendar.DaysInGregorianMonth(g.year, g.month)
+    wd := calendar.Weekday(d)
+    if r.bymonth.Len() > 0 and not _has(r.bymonth, g.month): ret false end
+    if r.bymonthday.Len() > 0:
+        mut hit := false
+        each v in r.bymonthday:
+            if (v > 0 and g.day == v) or (v < 0 and g.day == dim + 1 + v): hit = true end
+        end
+        if not hit: ret false end
+    end
+    if r.byday_d.Len() > 0:
+        mut hit := false
+        each i, dw in r.byday_d:
+            if dw == wd and _ordinal_ok(r, d, g, r.byday_n.Get(i), dim): hit = true end
+        end
+        if not hit: ret false end
+    end
+    if defaults and r.bymonthday.Len() == 0 and r.byday_d.Len() == 0:
+        if r.freq == _WEEKLY: ret wd == start_wd end
+        if r.freq == _MONTHLY: ret g.day == start_day.day end
+        if r.freq == _YEARLY:
+            ret g.day == start_day.day and (r.bymonth.Len() > 0 or g.month == start_day.month)
+        end
+    end
+    ret true
+end
+
+func _period(r &: _Rule, k: int, sd: calendar.GregorianDate, start_jdn: i64, start_wd: int, days &: Vector<i64>): bool:
+    days.Clear()
+    step := (k as i64) * (r.interval as i64)
+    if r.freq == _DAILY:
+        days.Push(start_jdn + step)
+    else r.freq == _WEEKLY:
+        week := start_jdn - (((start_wd - r.wkst + 7) % 7) as i64)
+        base := week + step * (7 as i64)
+        repeat 7 in i:
+            days.Push(base + (i as i64))
+        end
+    else r.freq == _MONTHLY:
+        total := (sd.year as i64) * (12 as i64) + ((sd.month - 1) as i64) + step
+        y := (total / (12 as i64)) as int
+        if y > 9999: ret false end
+        m := ((total % (12 as i64)) as int) + 1
+        first := _jdn(y, m, 1)
+        repeat calendar.DaysInGregorianMonth(y, m) in i:
+            days.Push(first + (i as i64))
+        end
+    else:
+        y64 := (sd.year as i64) + step
+        if y64 > (9999 as i64): ret false end
+        y := y64 as int
+        first := _jdn(y, 1, 1)
+        repeat calendar.DaysInGregorianYear(y) in i:
+            days.Push(first + (i as i64))
+        end
+    end
+    ret true
+end
+
+func _tods(r &: _Rule, start_tod: int, out &: Vector<i64>):
+    mut hs := Vector {} as Vector<int>
+    mut ms := Vector {} as Vector<int>
+    mut ss := Vector {} as Vector<int>
+    if r.byhour.Len() == 0: hs.Push(start_tod / 3600) else: each v in r.byhour: hs.Push(v) end end
+    if r.byminute.Len() == 0: ms.Push((start_tod / 60) % 60) else: each v in r.byminute: ms.Push(v) end end
+    if r.bysecond.Len() == 0: ss.Push(start_tod % 60) else: each v in r.bysecond: ss.Push(v) end end
+    each h in hs:
+        each m in ms:
+            each s in ss:
+                out.Push(((h * 3600 + m * 60 + s) as i64))
+            end
+        end
+    end
+    hs.Free()
+    ms.Free()
+    ss.Free()
+    _sort64(out)
+end
+
+func _stamp(c &: _Ctx, p: i64): Time:
+    mut t := FromUnix(p)
+    t.utc = c.start.utc
+    t.date_only = c.start.date_only
+    t.zone = c.start.zone
+    ret t
+end
+
+func _add(c &: _Ctx, t: Time, inst: i64):
+    mut at := c.insts.Len()
+    until at > 0 and c.insts.Get(at - 1) >= inst:
+        if c.insts.Get(at - 1) == inst: ret end
+        at--
+    end
+    c.insts.Insert(at, inst)
+    c.times.Insert(at, t)
+end
+
+func _excluded(c &: _Ctx, inst: i64, p: i64): bool:
+    ret _has64(c.ex_inst, inst) or _has64(c.ex_days, _day_of(p))
+end
+
+func _consider(c &: _Ctx, p: i64): bool:
+    if c.limit > 0 and c.times.Len() >= c.limit: ret true end
+    inst := _inst(p, c.zone, c.use_zone)
+    if inst >= c.until_i: ret true end
+    if inst < c.from_i or _excluded(c, inst, p): ret false end
+    _add(c, _stamp(c, p), inst)
+    ret false
+end
+
+func _past_until(r &: _Rule, c &: _Ctx, p: i64): bool:
+    if not r.has_until: ret false end
+    u := r.end_at
+    if u.date_only: ret _day_of(p) > _jdn(u.year, u.month, u.day) end
+    up := ToUnix(u)
+    if u.utc: ret _inst(p, c.zone, c.use_zone) > up end
+    ret p > up
+end
+
+func _expand(r &: _Rule, c &: _Ctx) throw:
+    s := c.start
+    sd := calendar.GregorianDate { year = s.year, month = s.month, day = s.day }
+    start_jdn := _jdn(s.year, s.month, s.day)
+    start_tod := s.hour * 3600 + s.minute * 60 + s.second
+    start_p := _pseudo(start_jdn, start_tod)
+    start_wd := calendar.Weekday(start_jdn)
+    mut produced := 0
+    mut stop := false
+    mut k := 0
+    if r.freq < _DAILY:
+        mut unit := 1
+        if r.freq == _MINUTELY: unit = 60 end
+        if r.freq == _HOURLY: unit = 3600 end
+        step := (unit as i64) * (r.interval as i64)
+        until k < _MAX_PERIODS and not stop:
+            p := start_p + (k as i64) * step
+            if _day_ok(r, _day_of(p), sd, start_wd, false):
+                produced++
+                if r.count >= 0 and produced > r.count: stop = true end
+                if not stop and _past_until(r, c, p): stop = true end
+                if not stop: stop = _consider(c, p) end
+            end
+            if not stop and _inst(p, c.zone, c.use_zone) >= c.until_i: stop = true end
+            k++
+        end
+        ret
+    end
+    mut days := Vector {} as Vector<i64>
+    mut tods := Vector {} as Vector<i64>
+    mut cands := Vector {} as Vector<i64>
+    mut picked := Vector {} as Vector<i64>
+    _tods(r, start_tod, tods)
+    until k < _MAX_PERIODS and not stop:
+        if not _period(r, k, sd, start_jdn, start_wd, days):
+            stop = true
+        else _pseudo(days.Get(0), 0) > c.until_i + (172800 as i64):
+            stop = true
+        else:
+            cands.Clear()
+            each d in days:
+                if _day_ok(r, d, sd, start_wd, true):
+                    each t in tods:
+                        cands.Push(_pseudo(d, 0) + t)
+                    end
+                end
+            end
+            if r.bysetpos.Len() > 0:
+                picked.Clear()
+                each v in r.bysetpos:
+                    at := v > 0 ? v - 1 : cands.Len() + v
+                    if at >= 0 and at < cands.Len(): picked.Push(cands.Get(at)) end
+                end
+                _sort64(picked)
+                cands.Clear()
+                each p in picked:
+                    cands.Push(p)
+                end
+            end
+            each p in cands:
+                if not stop and p >= start_p:
+                    produced++
+                    if r.count >= 0 and produced > r.count: stop = true end
+                    if not stop and _past_until(r, c, p): stop = true end
+                    if not stop: stop = _consider(c, p) end
+                end
+            end
+        end
+        k++
+    end
+    days.Free()
+    tods.Free()
+    cands.Free()
+    picked.Free()
+end
+
+func _free_zone(z &: calendar.Zone):
+    each a in z.type_abbrev:
+        _release(a)
+    end
+    calendar.FreeZone(z)
+end
+
+func _ctx_free(c &: _Ctx):
+    _free_zone(c.zone)
+    c.ex_inst.Free()
+    c.ex_days.Free()
+    c.times.Free()
+    c.insts.Free()
+end
+
+func _zone_of(t: Time): calendar.Zone throw:
+    mut z := calendar.LoadZone(t.zone)
+    if not z.ok:
+        _free_zone(z)
+        throw _fail("unknown time zone " + t.zone).OwnMessage()
+    end
+    ret z
+end
+
+func _zoned(t: Time): bool:
+    ret not t.utc and not t.date_only and t.zone != ""
+end
+
+func _setup(e: Event, from: Time, end_at: Time, limit: int, c &: _Ctx) throw:
+    if not e.start.IsSet(): throw _fail("the event has no start") end
+    if not end_at.IsSet(): throw _fail("Occurrences needs the end of the range") end
+    c.start = e.start
+    c.limit = limit
+    c.until_i = try Instant(end_at)
+    c.from_i = (0 as i64) - (1000000000000 as i64)
+    if from.IsSet(): c.from_i = try Instant(from) end
+    c.use_zone = _zoned(e.start)
+    if c.use_zone: c.zone = try _zone_of(e.start) end
+    each x in e.exdates:
+        if x.date_only:
+            c.ex_days.Push(_jdn(x.year, x.month, x.day))
+        else:
+            c.ex_inst.Push(try Instant(x))
+        end
+    end
+end
+
+func _run(e: Event, from: Time, end_at: Time, limit: int, c &: _Ctx) throw:
+    try _setup(e, from, end_at, limit, c)
+    s := e.start
+    start_p := ToUnix(s)
+    if e.rrule == "":
+        _stop := _consider(c, start_p)
+    else:
+        mut r := _Rule {}
+        try:
+            try _parse_rule(e.rrule, r)
+            try _expand(r, c)
+        catch err:
+            _rule_free(r)
+            throw err
+        end
+        _rule_free(r)
+    end
+    each x in e.rdates:
+        inst := try Instant(x)
+        if inst >= c.from_i and inst < c.until_i and not _excluded(c, inst, ToUnix(x)):
+            _add(c, x, inst)
+        end
+    end
+    until c.limit > 0 and c.times.Len() > c.limit:
+        _dropped := c.times.Pop()
+        _gone := c.insts.Pop()
+    end
+end
+
+@en "Instant"
+@fa "لحظه"
+pub func Instant(t: Time): i64 throw:
+    p := ToUnix(t)
+    if not _zoned(t): ret p end
+    mut c := _Ctx {}
+    c.zone = try _zone_of(t)
+    r := _inst(p, c.zone, true)
+    _free_zone(c.zone)
+    ret r
+end
+
+@en "ToZone"
+@fa "به منطقه زمانی"
+pub func ToZone(t: Time, zone: str): Time throw:
+    at := try Instant(t)
+    mut out := FromUnix(at)
+    if zone == "" or zone == "UTC" or zone == "Z": ret out end
+    mut z := calendar.LoadZone(zone)
+    if not z.ok:
+        _free_zone(z)
+        throw _fail("unknown time zone " + zone).OwnMessage()
+    end
+    out = FromUnix(at + (calendar.ZoneOffsetSeconds(z, at) as i64))
+    _free_zone(z)
+    out.utc = false
+    out.zone = zone
+    ret out
+end
+
+@en "ToUtc"
+@fa "به زمان جهانی"
+pub func ToUtc(t: Time): Time throw:
+    ret FromUnix(try Instant(t))
+end
+
+@en "Occurrences"
+@fa "تکرارها"
+pub func Occurrences(e: Event, from: Time, end_at: Time, limit: int): Vector<Time> throw:
+    mut c := _Ctx {}
+    try:
+        try _run(e, from, end_at, limit, c)
+    catch err:
+        _ctx_free(c)
+        throw err
+    end
+    mut out := Vector {} as Vector<Time>
+    each t in c.times:
+        out.Push(t)
+    end
+    _ctx_free(c)
+    ret out
+end

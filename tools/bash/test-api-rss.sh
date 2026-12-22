@@ -3,8 +3,10 @@
 # of each kind and compares the resident set size. With ASAN=1 the server is
 # built with the address sanitizer, so reading or freeing memory twice fails;
 # sizes are not compared then.
-# A list that a handler makes and returns is not freed (API_SHAPE.md, section
-# 12); "list" and "handler grows it" stay under the limit with it.
+# A list that a handler makes and returns in its output is freed when the call
+# ends if the compiler can show the call made it (API_SHAPE.md, section 12); the
+# routes of tests/<lang>/api/output_lists send lists of 40 items that would grow
+# the resident set past the limit if they stayed, and some that the store keeps.
 #   usage: SALAM_TEST_LANG=fa test-api-rss.sh [salam] [calls] [limit-kb]
 
 set -u
@@ -150,6 +152,74 @@ big "{\"$mail_key\":\"bad\",\"$word_key\":\"x\",\"$name_key\":\"" '"}'
 kind "large refused body" 422 POST /users "@" 40
 expect='"Sara"'
 kind "kept user" 200 GET /users/1 ""
+stop
+
+cp -R "$root/tests/$lang/api/output_lists" "$work/lists"
+start lists "$work/lists"
+expect="39"
+kind "fresh page" 200 GET /fresh ""
+expect="39"
+kind "page made in the handler" 200 GET /direct ""
+expect="39"
+kind "fresh list" 200 GET /vec ""
+expect="39"
+kind "page of the list store keeps" 200 GET /kept ""
+expect="39"
+kind "list store keeps" 200 GET /kept_vec ""
+expect="39"
+kind "page of a list store keeps a copy of" 200 GET /stored ""
+expect="39"
+kind "page that gets the list of the store" 200 GET /assigned ""
+expect="39"
+kind "output with fresh lists" 200 GET /report ""
+expect="39"
+kind "output with a list store keeps" 200 GET /report_kept ""
+expect="39"
+kind "nested output with fresh lists" 200 GET /nested ""
+expect="39"
+kind "nested output with a list store keeps" 200 GET /nested_kept ""
+expect="39"
+kind "two nested outputs, one not proven" 200 GET /nested_mixed ""
+expect="39"
+kind "output kept in a local" 200 GET /bound ""
+expect="39"
+kind "nested output kept in a local" 200 GET /bound_nested ""
+expect="39"
+kind "output two structs deep" 200 GET /deep ""
+expect="39"
+kind "deep output with a list store keeps" 200 GET /deep_kept ""
+expect="39"
+kind "output that stores a list in a method" 200 GET /taken ""
+expect="39"
+kind "output copied to a second name" 200 GET /copied ""
+expect="39"
+kind "output handed to a function that keeps its list" 200 GET /handed ""
+expect="39"
+kind "output changed by a method that keeps nothing" 200 GET /counted ""
+expect="39"
+kind "output changed by a method that keeps a list" 200 GET /counted_kept ""
+expect="39"
+kind "struct local read more than once" 200 GET /reused ""
+expect="39"
+kind "output nine structs deep" 200 GET /taller ""
+expect="39"
+kind "deep output with a list store keeps" 200 GET /taller_kept ""
+expect="39"
+kind "list of owned texts" 200 GET /names ""
+expect="39"
+kind "list of literal texts" 200 GET /names_lit ""
+expect="39"
+kind "list of texts store keeps" 200 GET /names_kept ""
+expect="39"
+kind "same list in two structs" 200 GET /pair ""
+expect="39"
+kind "two structs with a list store keeps" 200 GET /pair_kept ""
+expect="39"
+kind "same list in the output and a struct in it" 200 GET /pair_top ""
+expect="39"
+kind "list from a std function" 200 GET /points ""
+expect="39"
+kind "std function list in a struct" 200 GET /points_struct ""
 stop
 
 start inputs "$work/inputs"

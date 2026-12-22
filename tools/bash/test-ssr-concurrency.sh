@@ -101,7 +101,9 @@ under() {
     fi
 }
 
-r=$(curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' "$url/index.js")
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
+r=$(curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' "$url/$jsname")
 echo "static file: ${r%% *}"
 under "static file" "${r##* }" 1
 r=$(curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' "$url/_salam/session")

@@ -17,12 +17,27 @@ import net.internal.rawsock
 import sync
 import mem
 import os
+import tls
 
 if SALAM_OS_LINUX:
     extern:
         func epoll_create1(flags: int): int
         func epoll_ctl(epfd: int, op: int, fd: int, event: void *): int
         func epoll_wait(epfd: int, events: void *, maxevents: int, timeout: int): int
+        func sysconf(name: int): size
+        func poll(fds: void *, nfds: usize, timeout: int): int
+    end
+else SALAM_OS_MAC:
+    extern:
+        func kqueue(): int
+        func kevent(
+            kq: int,
+            changelist: void *,
+            nchanges: int,
+            eventlist: void *,
+            nevents: int,
+            timeout: void *
+        ): int
         func sysconf(name: int): size
         func poll(fds: void *, nfds: usize, timeout: int): int
     end
@@ -44,7 +59,11 @@ const _EV_PENDING := 5
 
 const _EV_GRACE_MS := 1000
 
+const _EV_HEAD_MS := 20000
+
 const _EV_BATCH := 8
+
+const _EV_PARK_BYTES := 268435456 as i64
 
 mut _ev_ready := false
 
@@ -63,6 +82,24 @@ mut _ev_served := 0 as i64
 mut _ev_state := 0 as i64
 
 mut _ev_last := 0 as i64
+
+mut _ev_hstart := 0 as i64
+
+mut _ev_bneed := 0 as i64
+
+mut _ev_bcap := 0 as i64
+
+mut _ev_bfrom := 0 as i64
+
+mut _ev_bsince := 0 as i64
+mut _ev_bfile := 0 as i64
+mut _ev_bpath := 0 as i64
+mut _ev_bdone := 0 as i64
+mut _ev_bextra := 0 as i64
+
+mut _ev_held := 0 as i64
+
+mut _ev_total := 0 as i64
 
 mut _ev_owner := 0 as i64
 
@@ -119,6 +156,20 @@ if SALAM_OS_LINUX:
         ret poll(buf, 1 as usize, 0) > 0
     end
 
+    func _ev_writable(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 4 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_hung_up(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 8192 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
     func _ev_cpus(): int:
         mut n := 0
         if SALAM_OS_ANDROID:
@@ -126,6 +177,60 @@ if SALAM_OS_LINUX:
         else:
             n = sysconf(84) as int
         end
+        if n < 2: ret 2 end
+        if n > 64: ret 64 end
+        ret n
+    end
+else SALAM_OS_MAC:
+    func _ev_supported(): bool:
+        ret os.Env("SALAM_HTTP_EVENTS") == "1"
+    end
+
+    func _ev_size(): int: ret 32 end
+
+    func _ev_off(): int: ret 24 end
+
+    func _ep_create(): int: ret kqueue() end
+
+    func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
+        if op != 1: ret -1 end
+        kp := buf as i64 *
+        kp[0] = fd
+        kp[1] = (65535 | (33 << 16)) as i64
+        kp[2] = 0 as i64
+        kp[3] = cid as i64
+        if kevent(epfd, buf, 1, null, 0, null) != 0: ret -1 end
+        ret 0
+    end
+
+    func _ep_wait(epfd: int, buf: void *, max: int, timeout: int): int:
+        ts := mem.Allocate(16 as u64)
+        tp := ts as i64 *
+        tp[0] = (timeout / 1000) as i64
+        tp[1] = ((timeout % 1000) * 1000000) as i64
+        n := kevent(epfd, null, 0, buf, max, ts)
+        mem.Free(ts)
+        ret n
+    end
+
+    func _ev_readable(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 1 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_writable(fd: i64, buf: void *): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 4 as i32
+        ret poll(buf, 1 as usize, 0) > 0
+    end
+
+    func _ev_hung_up(_fd: i64, _buf: void *): bool: ret false end
+
+    func _ev_cpus(): int:
+        n := sysconf(58) as int
         if n < 2: ret 2 end
         if n > 64: ret 64 end
         ret n
@@ -151,6 +256,14 @@ else:
 
     func _ev_readable(fd: i64, buf: void *): bool:
         ret fd >= (0 as i64) and buf != null
+    end
+
+    func _ev_writable(fd: i64, buf: void *): bool:
+        ret fd >= (0 as i64) and buf != null
+    end
+
+    func _ev_hung_up(fd: i64, buf: void *): bool:
+        ret fd < (0 as i64) and buf != null
     end
 
     func _ev_cpus(): int: ret 2 end
@@ -183,6 +296,17 @@ func _ev_init():
         _ev_served = _ev_table(_EV_MAX)
         _ev_state = _ev_table(_EV_MAX)
         _ev_last = _ev_table(_EV_MAX)
+        _ev_hstart = _ev_table(_EV_MAX)
+        _ev_bneed = _ev_table(_EV_MAX)
+        _ev_bcap = _ev_table(_EV_MAX)
+        _ev_bfrom = _ev_table(_EV_MAX)
+        _ev_bsince = _ev_table(_EV_MAX)
+        _ev_bfile = _ev_table(_EV_MAX)
+        _ev_bpath = _ev_table(_EV_MAX)
+        _ev_bdone = _ev_table(_EV_MAX)
+        _ev_bextra = _ev_table(_EV_MAX)
+        _ev_held = _ev_table(_EV_MAX)
+        _ev_total = _ev_table(1)
         _ev_owner = _ev_table(_EV_MAX)
         _ev_dead = _ev_table(_EV_MAX)
         _ev_free = _ev_table(_EV_MAX)
@@ -217,7 +341,52 @@ func _ev_release(cid: int):
     sync.Unlock(_ev_mu)
 end
 
+// Parked bodies are counted so that together they stay within a fixed budget;
+// past it a body is read by the worker, as on a blocking server.
+func _ev_room(n: int): bool:
+    ret atomic_load(_evp(_ev_total, 0)) + (n as i64) <= _EV_PARK_BYTES
+end
+
+func _ev_hold(cid: int, n: int):
+    _t := atomic_add(_evp(_ev_total, 0), (n as i64) - _evg(_ev_held, cid))
+    _evs(_ev_held, cid, n as i64)
+end
+
+func _ev_keep_body(cid: int, body &: _BodyRead):
+    _evs(_ev_bneed, cid, body.need as i64)
+    _evs(_ev_bcap, cid, body.cap as i64)
+    _evs(_ev_bfrom, cid, body.from as i64)
+    _evs(_ev_bsince, cid, body.since)
+    _evs(_ev_bfile, cid, body.file as i64)
+    mut path := 0 as i64
+    if body.file != null: path = (body.path as void *) as i64 end
+    _evs(_ev_bpath, cid, path)
+    _evs(_ev_bdone, cid, body.done as i64)
+    _evs(_ev_bextra, cid, _io_unread(_evg(_ev_fd, cid)) as i64)
+    mut held := 0
+    if body.need > 0: held = body.cap end
+    _ev_hold(cid, held)
+end
+
+// True when a parked body has arrived too slowly, or not at all for as long as
+// an idle connection is kept.
+func _ev_body_late(cid: int, now: i64, idle: i64): bool:
+    if _evg(_ev_bneed, cid) == (0 as i64): ret false end
+    mut arrived := _evg(_ev_plen, cid)
+    if _evg(_ev_bfile, cid) != (0 as i64): arrived = _evg(_ev_bdone, cid) end
+    got := arrived - _evg(_ev_bfrom, cid) + _evg(_ev_bextra, cid)
+    if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
+    ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
+end
+
 func _ev_drop(cid: int):
+    _ev_hold(cid, 0)
+    _evs(_ev_bneed, cid, 0 as i64)
+    file := _evg(_ev_bfile, cid)
+    if file != (0 as i64):
+        _spool_drop(file as void *, (_evg(_ev_bpath, cid) as void *) as str)
+        _evs(_ev_bfile, cid, 0 as i64)
+    end
     plen := _evg(_ev_plen, cid)
     if plen > (0 as i64): mem.Free(_evg(_ev_pend, cid) as void *) end
     _evs(_ev_plen, cid, 0 as i64)
@@ -241,12 +410,33 @@ func _ev_claim(cid: int): bool:
 end
 
 func _ev_park(cid: int, fd: i64, buf: void *): bool:
+    if _ev_hung_up(fd, buf): ret false end
     cell := _evp(_ev_state, cid)
     until 1 == 1:
         if atomic_cas(cell, _EV_BUSY as i64, _EV_IDLE as i64): ret true end
         atomic_store(cell, _EV_BUSY as i64)
         if _ev_readable(fd, buf): ret false end
     end
+end
+
+func _ev_handshake(cid: int, slot: int, fd: i64, ctl: void *, ok &: bool): bool:
+    ok = false
+    if _tls_conn(fd) == null and not _tls_open(slot, fd, true): ret true end
+    c := _tls_conn(fd)
+    mut waited := false
+    until 1 == 1:
+        step := tls.ServerStep(c[0], _srv_tls.Get(slot))
+        if step < 0: ret true end
+        if step > 0: break end
+        waited = true
+        now := sync.NowMs()
+        _evs(_ev_last, cid, now)
+        if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
+        if _ev_park(cid, fd, ctl): ret false end
+    end
+    ok = true
+    if waited: _evs(_ev_hstart, cid, 0 as i64) end
+    ret true
 end
 
 func _ev_serve(cid: int, scratch: void *, ctl: void *):
@@ -257,28 +447,51 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
     mut pending := ""
     if pending_len > 0: pending = (_evg(_ev_pend, cid) as void *) as str end
     mut served := _evg(_ev_served, cid) as int
+    mut body := _BodyRead {
+        need = _evg(_ev_bneed, cid) as int,
+        cap = _evg(_ev_bcap, cid) as int,
+        from = _evg(_ev_bfrom, cid) as int,
+        since = _evg(_ev_bsince, cid),
+        file = _evg(_ev_bfile, cid) as void *,
+        done = _evg(_ev_bdone, cid) as int
+    }
+    if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
     mut more := true
-    if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot) and _tls_conn(fd) == null:
-        if not _tls_begin(slot, fd):
-            more = false
-        else not _io_buffered(fd):
-            _evs(_ev_last, cid, sync.NowMs())
-            if _ev_park(cid, fd, ctl): ret end
-        end
+    if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot):
+        if not _ev_handshake(cid, slot, fd, ctl, more): ret end
     end
     until more:
-        if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+        mut parked := false
+        if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, true, parked, body):
             more = false
-        else pending_len == 0 and not _io_buffered(fd):
+        else parked:
+            now := sync.NowMs()
             _evs(_ev_served, cid, served as i64)
-            _evs(_ev_plen, cid, 0 as i64)
-            _evs(_ev_last, cid, sync.NowMs())
+            _evs(_ev_plen, cid, pending_len as i64)
+            _evs(_ev_pend, cid, (pending as void *) as i64)
+            _evs(_ev_last, cid, now)
+            _ev_keep_body(cid, body)
+            if body.need > 0:
+                _evs(_ev_hstart, cid, 0 as i64)
+            else _evg(_ev_hstart, cid) == (0 as i64) and pending_len + _io_unread(fd) > 0:
+                _evs(_ev_hstart, cid, now)
+            end
             if _ev_park(cid, fd, ctl): ret end
+        else:
+            _evs(_ev_hstart, cid, 0 as i64)
+            if pending_len == 0 and not _io_buffered(fd):
+                _evs(_ev_served, cid, served as i64)
+                _evs(_ev_plen, cid, 0 as i64)
+                _ev_keep_body(cid, body)
+                _evs(_ev_last, cid, sync.NowMs())
+                if _ev_park(cid, fd, ctl): ret end
+            end
         end
     end
     _evs(_ev_served, cid, served as i64)
     _evs(_ev_plen, cid, pending_len as i64)
     if pending_len > 0: _evs(_ev_pend, cid, (pending as void *) as i64) end
+    _ev_keep_body(cid, body)
     _ev_drop(cid)
     atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
     _ev_release(cid)
@@ -290,7 +503,7 @@ func _ev_worker(_unused: i64):
     esz := _ev_size()
     eoff := _ev_off()
     ev := mem.AllocateZeroed((esz * _EV_BATCH) as u64)
-    ctl := mem.AllocateZeroed(16 as u64)
+    ctl := mem.AllocateZeroed(64 as u64)
     busy := _evp(_ev_busy, 0)
     workers := _evp(_ev_workers, 0)
     until 1 == 1:
@@ -319,7 +532,7 @@ func _ev_worker(_unused: i64):
 end
 
 func _ev_sweeper(_unused: i64):
-    probe := mem.AllocateZeroed(16 as u64)
+    probe := mem.AllocateZeroed(64 as u64)
     until 1 == 1:
         sync.SleepMs(1000)
         now := sync.NowMs()
@@ -329,7 +542,27 @@ func _ev_sweeper(_unused: i64):
         sync.Unlock(_ev_mu)
         repeat hi in cid:
             st := atomic_load(_evp(_ev_state, cid))
-            if st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
+            if st == (_EV_IDLE as i64) and _evg(_ev_hstart, cid) != (0 as i64) and now - _evg(
+                _ev_hstart, cid
+            ) > (_EV_HEAD_MS as i64):
+                if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
+                    _ev_drop(cid)
+                    atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
+                end
+            else st == (_EV_IDLE as i64) and _ev_body_late(cid, now, idle) and not _ev_readable(
+                _evg(_ev_fd, cid), probe
+            ):
+                if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
+                    if _ev_writable(_evg(_ev_fd, cid), probe):
+                        _net_send_all(
+                            _evg(_ev_fd, cid),
+                            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    end
+                    _ev_drop(cid)
+                    atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
+                end
+            else st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
                 _ev_last, cid
             ) > idle and not _ev_readable(
                 _evg(_ev_fd, cid), probe
@@ -389,6 +622,8 @@ func _ev_adopt(slot: int, fd: i64, ctl: void *): bool:
     _evs(_ev_served, cid, 0 as i64)
     _evs(_ev_owner, cid, slot as i64)
     _evs(_ev_last, cid, sync.NowMs())
+    _evs(_ev_hstart, cid, 0 as i64)
+    _evs(_ev_bneed, cid, 0 as i64)
     atomic_store(_evp(_ev_state, cid), _EV_IDLE as i64)
     if _ep_ctl(_ev_epfd, 1, fd, cid, ctl) != 0:
         salam_ctx_free(_evg(_ev_ctx, cid))

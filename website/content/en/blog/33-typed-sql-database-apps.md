@@ -290,7 +290,7 @@ Compared with an ORM such as Django's or Entity Framework, Salam keeps you in SQ
 The limits are worth stating:
 
 - **Static analysis has edges.** A table whose columns are unknown, such as one created with `CREATE TABLE ... AS SELECT`, is left open and its columns are never reported as missing. Fix syntax errors first, because name checks run only on statements that parse.
-- **No prepared statements on MySQL and PostgreSQL** through the shared interface yet; values are quoted into the SQL.
+- **Prepared statements are per driver.** `db.ArgsConnection` (`ExecArgs`, `QueryArgs`, `BeginArgs`) takes values apart from the SQL on SQLite, MySQL and PostgreSQL (MySQL prepares and closes on every call). There is no `Prepare` on the shared `db.Connection`.
 - **Rows are fetched whole on PostgreSQL**, so `RowCount` is known up front, but a huge result is held in memory at once.
 - **Young drivers.** They are written in Salam and tested against real MySQL and PostgreSQL servers in the project's release builds, but they have far less production mileage than libpq or the official MySQL connectors.
 

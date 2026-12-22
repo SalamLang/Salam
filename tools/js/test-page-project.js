@@ -59,8 +59,8 @@ let total = 0;
     execFileSync(
       salam,
       [
-        "page",
         "build",
+        "--platform=web",
         path.join(root, "tests", lang, "page", "projects", name, "main.salam"),
         "--inline",
         "--no-minify",

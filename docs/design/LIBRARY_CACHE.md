@@ -49,6 +49,90 @@ function bodies, the ownership summaries and LLVM IR text generation. A cache
 has to skip those to matter. A hello world build is about 1.1 billion
 instructions of almost nothing but library code, and #4460 did not change it.
 
+### Server rebuild under `salam serve --render`
+
+Measured on `tests/en/ssr/site` with callgrind (21.9 billion instructions), the
+server build (`build --ssr-server`, development, unit cache warm: 41 of 42
+modules cached) of a rebuild after a page edit. Wall time was 4.8, 6.1 and 4.8 s
+and user CPU 3.9, 4.6 and 4.2 s on a machine with a load average of 10. The
+compiler's own time report puts 2.3 s in semantic analysis, 1.0 s in code
+generation and 0.7 s elsewhere.
+
+| Part                                                  | Share of instructions |
+| ----------------------------------------------------- | --------------------- |
+| lexing and parsing about 60 std packages              | 18%                   |
+| semantic analysis of function bodies                  | 18%                   |
+| ownership summaries, rewrites and automatic frees     | 10%                   |
+| LLVM IR text for every reached function (12.8 MB)     | 14%                   |
+| SHA-256 of that IR to name the package objects        | 4.5%                  |
+| native code generation of the one module that changed | 5.5%                  |
+| layout expansion and server page preparation          | 11%                   |
+| the rest, spread over string and hash lookups         | about 20%             |
+
+What this says about the cheap caches:
+
+- Skipping the ownership and range diagnostics for std is already done:
+  `s.lints` is false for std sources (`IsStdSource`), so those passes only run
+  on the program. The remaining range and ownership checks measured here are
+  the program's own code.
+- Package objects are already reused (stages 2 and 3). A page edit changes the
+  program's module (the page text is compiled into the server), so one module is
+  rebuilt and the other 41 are not; what is left is the work that produces the
+  text those objects are keyed on.
+- A parse cache could save at most the 18% for lexing and parsing, minus the
+  cost of rebuilding the tree. The syntax tree is one arena shared by all
+  packages with global node ids, so a stored package needs its ids relocated
+  and its side tables (aliases, rules, extensions) stored too. That is a large
+  format for a gain below 0.5 s of a 4 s build.
+- No function is expensive on its own: the largest single one is `strcmp` at
+  4.5% (about 43 million string compares). Every remaining step feeds code
+  generation, so a sound skip needs stage 4 or stage 5, not a cache in front
+  of them.
+
+Saving more than about 10% needs the analysis and IR text of an unchanged
+package to be reused, which is the key and interface work of stages 4 and 5.
+
+### What a first slice of stage 4 would have to key on
+
+Looked at after the measurements above, to see whether a small sound slice
+exists (skip the IR text of a library package that has not changed, keep the
+analysis). Programs `a` (prints and calls `fs.Exists`) and `b` (the same plus
+`pool.Go`, so output locking and threads are on) were built with the native
+backend and `--keep-temp`, and the 800 functions both emit were compared:
+
+- the text of a package module is the same in both programs when the same
+  functions are reached (the `fs` module is byte identical), because each module
+  is cut out with its own literals;
+- only 3 of the 800 shared functions differ: `main`, `salam_out_lock` and
+  `salam_out_unlock`, the whole-program choices of stage 4 step 2;
+- program `b` reaches 34 more functions (834 against 800), so the reached set is
+  part of the key.
+
+So the text of a package is a function of its sources, its reached functions,
+its generic instances and the build settings, as the design says. A key built
+from those cannot be computed before the analysis: the reached set comes from
+analysing the program, the ownership and string release summaries that decide
+which frees the IR contains come from analysing the bodies of every package a
+function calls, and a callee's signature and layout are part of a caller's text.
+Skipping the IR text alone is also circular today, because the key of a package
+object is the hash of that text. What a slice could save is the IR text of the
+unchanged packages (14%) and its hash (4.5%), and only behind a key that covers
+all of the above; nothing before the IR text gets cheaper without stage 5. The
+experiment that skips analysis (`wip/lazy-std-analysis`) adds only the part of
+`semantic` that stage 5 has to replace: code generation asks for functions the
+analysis never resolved.
+
+Current profile, same server build as above on a compiler built from main
+(18.52 billion instructions): analysis `Run` 64%, of which ownership and string
+release 22% (`ow_solve` 7%, automatic frees 6.8%, summaries 3.7%) and body
+checking 22%; layout and server page preparation 13.6%; lexing and parsing
+about 18%; unit text and hashing 13.8% of which SHA-256 4.6%. Each remaining
+function is below 6%. The ownership passes rebuild a parent map per function
+(`su_par_build`, about 2% of a hello world build); sharing one map between them
+was not done because the string release pass (`sf_run`, `sf_hoist`,
+`sf_obj_hoist`) rewrites function bodies between them, and a stale map gives a
+wrong free; it was not proven that no rewrite comes between two users of one map.
+
 ### Skipping unused std bodies
 
 `check`, the JavaScript backend and page sources already analyse a std function
@@ -120,6 +204,11 @@ programs share it only when they use the same part of the package; calls
 between modules are not inlined; macOS, Windows, other architectures,
 shared and static libraries, cross builds and debug builds build whole.
 
+The page server of `salam build --platform=web --ssr` is built whole. The
+server builds of `salam serve --render` use the package objects: the dev loop
+sets `SALAM_SSR_DEV=1` for its builds, because it rebuilds on every save and
+does not ship the result.
+
 ### Stage 4: output that does not depend on the program
 
 To name an object from the library's sources, and skip generating it, the
@@ -165,3 +254,28 @@ build of the compiler fills and ships it (`std/js.cache`), and nothing there
 checks that an entry matches the sources, because both come from one build.
 A user wide cache needs the key of stage 4, and release builds must keep tree
 shaking over the assembled functions.
+
+A native web build (`--platform=web`, `--ssr`) now has a user wide
+cache of its own for this: after a std module is compiled to JavaScript, its
+functions, globals, imports and the minified names it created are written to
+`<cache>/salam/pkgcache/js` (so `salam deps clean-build` and
+`SALAM_PKG_CACHE_MAX_MB` cover it), and a later build splices them in. The key
+of a module is the digest of the compiler build (version, commit, executable
+path, size and time), of every `.salam`, `.toml` and `.json` file under the std
+folder (so any std edit drops every entry), of the language, the ui target, the
+name and whitespace minify switches, the safe switch and the defines, of the
+module's path and whether it is the analysis entry, and of the name table the
+minifier holds when the module starts. The last part keeps minified names
+identical to a build without the cache: the generated names depend on the order
+in which names were first used, so a module is reused only from the same
+starting table, and it puts the names it created back. A page build does not
+minify names, so its table is always empty and std modules are reused whatever
+the program is; a script bundle with minified names reuses a module only while
+the program before it creates the same names. Each module and setting has four
+slots, picked by the digest of the starting table, so a program that changes
+every run replaces entries instead of piling them up. An entry is a file with
+its own key and a digest of its body; one that does not read back whole is
+ignored and rebuilt. `SALAM_NO_JS_CACHE=1` turns it off. The editor build keeps
+its shipped `std/js.cache`. Release builds still shake the assembled functions,
+because only per module output is cached. Hashing the std folder costs about
+0.1 s of CPU per script bundle. The test is `tools/bash/test-js-cache.sh`.

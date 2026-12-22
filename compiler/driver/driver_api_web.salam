@@ -1,6 +1,7 @@
 package driver
 
 import os
+import io
 import mem
 import str
 import time
@@ -23,7 +24,14 @@ include co "../sal_core.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 const k_ssr_shell := ".shell.html"
+const k_ns_list := ".noscript"
+const k_sitemap_mark := "<!-- written by salam -->"
+const k_robots_mark := "# written by salam"
 const k_embed_js := `(function(){if(typeof window==="undefined"||window.parent===window)return;var last=0;function size(){var d=document.documentElement,b=document.body,c=getComputedStyle(b),h=Math.ceil(b.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0));if(d.scrollHeight>window.innerHeight)h=Math.max(h,d.scrollHeight);if(h===last)return;last=h;window.parent.postMessage({salamPreview:1,n:window.name,h:h},"*")}addEventListener("load",size);addEventListener("resize",size);if(window.ResizeObserver)new ResizeObserver(size).observe(document.body);size();document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(a&&a.getAttribute("href").charAt(0)!=="#")e.preventDefault()},true);document.addEventListener("submit",function(e){e.preventDefault()},true)})();`
+
+mut g_dr_sitemap := ""
+mut g_dr_sitemap_paths := ""
+mut g_dr_sitemap_lastmod := ""
 
 func embed_font_css(address: str): str:
     if str.Contains(address, "\"") or str.Contains(address, "<") or str.Contains(address, "\\"):
@@ -85,30 +93,257 @@ func write_fallback_page(lgr &: lg.Logger, root: str, html: str): bool:
     ret write_file(lgr, nf, html)
 end
 
+func ns_report(lgr &: lg.Logger, route: str, why: str):
+    if not g_dr_static_pages:
+        ret
+    end
+    if str.Len(why) == 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "static page " + route + ": no script")
+    else:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "static page " + route + ": ships script, " + why)
+    end
+end
+
 func write_ssr_pages(lgr &: lg.Logger, shell_path: str): bool:
     html := io.ReadFile(shell_path)
     pats := lo.RoutesStatic()
     mut ok := true
+    mut plain := ""
     if str.Contains(html, co.ROUTER_HISTORY_META):
         ok = write_fallback_page(lgr, ".", html)
     end
     repeat pats.Len() in i:
         rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
         pdir := join_path2(".", rel)
-        if os.MkdirAll(pdir) != 0 or not write_file(
-            lgr,
-            join_path2(pdir, "index.html"),
-            route_page(html, i)
-        ):
+        mut doc := route_page(html, i)
+        if str.Equals(lo.RoutesStaticPattern(i), pats.Get(i)):
+            bare := ns_page(doc, pats.Get(i), lo.RoutesBase())
+            if str.Len(bare) > 0:
+                doc = bare
+                plain += pats.Get(i) + "\n"
+                ns_report(lgr, pats.Get(i), "")
+            else:
+                ns_report(lgr, pats.Get(i), g_dr_ns_why)
+            end
+        else:
+            ns_report(
+                lgr,
+                pats.Get(i),
+                "a path of a prerender list keeps the script, only routes without parameters are checked"
+            )
+        end
+        if os.MkdirAll(pdir) != 0 or not write_file(lgr, join_path2(pdir, "index.html"), doc):
             ok = false
         end
     end
-    if (lo.RoutesHomeStatic() or prerender_any()) and not write_file(
-        lgr, "index.html", home_page(html)
-    ):
-        ok = false
+    if lo.RoutesHomeStatic() or prerender_any():
+        mut home := home_page(html)
+        if lo.RoutesHomeStatic():
+            bare := ns_page(home, "/", lo.RoutesBase())
+            if str.Len(bare) > 0:
+                home = bare
+                plain += "/\n"
+                ns_report(lgr, "/", "")
+            else:
+                ns_report(lgr, "/", g_dr_ns_why)
+            end
+        end
+        if not write_file(lgr, "index.html", home):
+            ok = false
+        end
     end
+    each pat in lo.RoutesAtRunTime():
+        ns_report(lgr, pat, "the route is rendered at run time by the server")
+    end
+    mark := join_path2(".", k_ns_list)
+    if str.Len(plain) > 0:
+        if not write_file(lgr, mark, plain):
+            ok = false
+        end
+    else os.Exists(mark):
+        _gone := os.Remove(mark)
+    end
+    write_sitemap(lgr, ".", html)
+    write_sitemap_paths(lgr, ".")
     ret ok
+end
+
+func sitemap_text(s: str): str:
+    ret str.Replace(
+        str.Replace(str.Replace(str.Replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"),
+        "\"",
+        "&quot;"
+    )
+end
+
+func sitemap_path(path: str): str:
+    hex := "0123456789ABCDEF"
+    mut out := ""
+    repeat str.ByteLen(path) in i:
+        b := byte_at(path, i)
+        if b > 127 or b <= 32 or b == 34 or b == 60 or b == 62:
+            out += "%" + str.Substr(hex, b / 16, 1) + str.Substr(hex, b % 16, 1)
+        else:
+            out += str.Substr(path, i, 1)
+        end
+    end
+    ret out
+end
+
+func sitemap_tags(html: str, lead: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut at_ := 0
+    until at_ >= 0:
+        k := str.IndexFrom(html, lead, at_)
+        if k < 0:
+            break
+        end
+        e := str.IndexFrom(html, ">", k)
+        if e < 0:
+            break
+        end
+        out.Push(str.Substr(html, k, e - k))
+        at_ = e
+    end
+    ret out
+end
+
+func sitemap_date_ok(v: str): bool:
+    n := str.ByteLen(v)
+    if n < 10:
+        ret false
+    end
+    repeat 10 in i:
+        b := byte_at(v, i)
+        if i == 4 or i == 7:
+            if b != 45:
+                ret false
+            end
+        else b < 48 or b > 57:
+            ret false
+        end
+    end
+    ret n == 10 or byte_at(v, 10) == 84
+end
+
+func sitemap_entry(lgr &: lg.Logger, path: str, html: str): str:
+    each tag in sitemap_tags(html, "<meta name=\"robots\""):
+        if str.Contains(head_attr(tag, "content"), "noindex"):
+            ret ""
+        end
+    end
+    mut loc := sitemap_text(g_dr_sitemap + sitemap_path(path))
+    each tag in sitemap_tags(html, "<link rel=\"canonical\""):
+        if str.Len(head_attr(tag, "href")) > 0:
+            loc = head_attr(tag, "href")
+        end
+    end
+    mut e := "  <url>\n    <loc>" + loc + "</loc>\n"
+    mut lastmod := g_dr_sitemap_lastmod
+    each tag in sitemap_tags(html, "<meta property=\"og:updated_time\""):
+        v := head_attr(tag, "content")
+        if sitemap_date_ok(v):
+            lastmod = v
+        else:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                "og updated time of " + path + " is not a date such as 2026-12-21; sitemap.xml does not use it"
+            )
+        end
+    end
+    if str.Len(lastmod) > 0:
+        e += "    <lastmod>" + sitemap_text(lastmod) + "</lastmod>\n"
+    end
+    each tag in sitemap_tags(html, "<link rel=\"alternate\" hreflang="):
+        lang := head_attr(tag, "hreflang")
+        href := head_attr(tag, "href")
+        if str.Len(lang) > 0 and str.Len(href) > 0:
+            e += "    <xhtml:link rel=\"alternate\" hreflang=\"" + lang + "\" href=\"" + href + "\"/>\n"
+        end
+    end
+    ret e + "  </url>\n"
+end
+
+func sitemap_free_to_write(path: str, mark: str): bool:
+    if not os.Exists(path) or os.IsDir(path):
+        ret true
+    end
+    ret str.Contains(io.ReadFile(path), mark)
+end
+
+func sitemap_lastmod_prepare(lgr &: lg.Logger):
+    mut v := str.Trim(g_dr_sitemap_lastmod)
+    if str.Equals(v, "build"):
+        v = time.FormatDate(time.Now())
+    end
+    if str.Len(v) > 0 and not sitemap_date_ok(v):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            "sitemap_lastmod must be \"build\" or a date such as 2026-12-21; no lastmod is written"
+        )
+        v = ""
+    end
+    g_dr_sitemap_lastmod = v
+end
+
+func write_sitemap(lgr &: lg.Logger, root: str, html: str):
+    if str.Len(g_dr_sitemap) == 0 or not lo.RoutesActive() or lo.RoutesHash():
+        ret
+    end
+    sitemap_lastmod_prepare(lgr)
+    mut body := ""
+    if lo.RoutesHomeStatic() or prerender_any():
+        body += sitemap_entry(lgr, "/", home_page(html))
+    end
+    pats := lo.RoutesStatic()
+    repeat pats.Len() in i:
+        body += sitemap_entry(lgr, pats.Get(i), route_page(html, i))
+    end
+    target := join_path2(root, "sitemap.xml")
+    if sitemap_free_to_write(target, k_sitemap_mark):
+        _w := write_file(
+            lgr,
+            target,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + k_sitemap_mark +
+                "\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n" +
+                body + "</urlset>\n"
+        )
+    end
+    robots := join_path2(root, "robots.txt")
+    if sitemap_free_to_write(robots, k_robots_mark):
+        _r := write_file(
+            lgr,
+            robots,
+            k_robots_mark + "\nUser-agent: *\nAllow: /\n\nSitemap: " + g_dr_sitemap + "/sitemap.xml\n"
+        )
+    end
+end
+
+func write_sitemap_paths(lgr &: lg.Logger, root: str):
+    mark := join_path2(root, ".sitemap-paths")
+    target := join_path2(root, "sitemap.xml")
+    if str.Len(g_dr_sitemap_paths) == 0 or str.Len(g_dr_sitemap) == 0 or not os.Exists(target) or
+        os.IsDir(target) or not str.Contains(io.ReadFile(target), k_sitemap_mark):
+        if str.Len(g_dr_sitemap_paths) > 0:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                "sitemap_paths needs sitemap, history routes and no sitemap.xml in public/; it is not used"
+            )
+        end
+        if os.Exists(mark):
+            _gone := os.Remove(mark)
+        end
+        ret
+    end
+    _w := write_file(
+        lgr, mark, g_dr_sitemap_paths + "\n" + sitemap_text(g_dr_sitemap) + "\n" + g_dr_sitemap_lastmod + "\n"
+    )
 end
 
 func route_title_copy(html: str, title: str): str:
@@ -157,6 +392,7 @@ func write_route_pages(lgr &: lg.Logger, html_path: str):
     if prerender_any():
         _wi := write_file(lgr, html_path, home_page(html))
     end
+    write_sitemap(lgr, root, html)
 end
 
 func write_spa_files(lgr &: lg.Logger, html_path: str): bool:
@@ -196,6 +432,29 @@ func serve_index_wants_spa(dir: str): bool:
     end
     text := io.ReadFile(idx)
     ret str.Contains(text, co.ROUTER_HISTORY_META)
+end
+
+func add_file_diag_sources(lgr &: lg.Logger, main_path: str):
+    paths := src.LoadedPaths()
+    each p in paths:
+        if str.Equals(p, main_path):
+            continue
+        end
+        text := src.SharedText(p)
+        if str.Len(text) > 0:
+            lg.AddDiagSource(lgr, p, text, str.Len(text))
+        end
+    end
+end
+
+func asset_hash(text: str): str:
+    h := str.Substr(ns_short_hash(text), 0, 10)
+    each d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]:
+        if str.Find(h, d) >= 0:
+            ret h
+        end
+    end
+    ret "0" + str.Substr(h, 1, 9)
 end
 
 func page_html_path(opt: Dr, mod: str, multi: bool): str:
@@ -367,6 +626,7 @@ pub func LayoutBuild(opt &: Dr): int:
         _ws := lo.PrepareWebState(lgr, modpack, a, prog, path)
         view_before := lo.ExpandErrors()
         _vw := lo.PrepareViews(lgr, modpack, table, a, prog, path)
+        add_file_diag_sources(lgr, path)
         view_errors := lo.ExpandErrors() - view_before
         lo.LazyScan(a, prog)
         if view_errors > 0:
@@ -374,6 +634,9 @@ pub func LayoutBuild(opt &: Dr): int:
             nerr += view_errors
         end
         mut s := sm.New(lgr, path, lp.Code(modpack))
+        if opt.check_only:
+            sm.SetSkipStdBodies(s, not check_std_bodies(opt))
+        end
         sm.SetCc(s, table)
         each wid in lo.WebStateIds():
             s.layout_ids.Push(wid)
@@ -415,6 +678,7 @@ pub func LayoutBuild(opt &: Dr): int:
         spl_begin(false)
         mut r := lo.Generate(lgr, diag, path, a, lb, minify_ws, lp.Code(modpack))
         r.css += lo.WebStateCss()
+        layout_js_empty := str.Len(r.js) == 0
         if lo.ExpandErrors() > gen_before:
             rc = 1
             nerr += lo.ExpandErrors() - gen_before
@@ -459,7 +723,7 @@ pub func LayoutBuild(opt &: Dr): int:
                 lo.PruneCss(r)
                 r.js = g_dr_chunk_texts.Len() > 0 ? spl_with_loader(main_js) : main_js
             end
-            lo.Minify(r, true)
+            lo.MinifyNames(r, g_dr_chunk_texts.Len() == 0)
         end
         if opt.embed:
             if str.Len(opt.embed_font) > 0 and str.Equals(r.dir, "rtl"):
@@ -468,6 +732,31 @@ pub func LayoutBuild(opt &: Dr): int:
             r.js = str.Len(r.js) > 0 ? r.js + "\n;" + k_embed_js : k_embed_js
         end
         r.js = store_wrap(opt, r.js, minify_ws)
+        g_dr_ns_ok = g_dr_static_pages and opt.ssr and not multi and layout_js_empty and
+            lo.RoutesActive() and not lo.RoutesHash() and lo.HookCount() == 0 and
+            not lo.PruneOpen() and pwa_mode(opt, multi) == 0 and
+            not str.Contains(r.js, "__salam_store") and not str.Contains(r.html, "<script") and
+            not str.Contains(r.head, "<script")
+        g_dr_ns_gate = ""
+        if g_dr_static_pages and not g_dr_ns_ok:
+            if not layout_js_empty:
+                g_dr_ns_gate = "the page block or a layout has script of its own (theme, store or handlers)"
+            else lo.HookCount() > 0:
+                g_dr_ns_gate = "the project has route guards or hooks"
+            else lo.RoutesHash():
+                g_dr_ns_gate = "the router uses hash routing"
+            else pwa_mode(opt, multi) != 0:
+                g_dr_ns_gate = "the project registers a service worker (pwa)"
+            else lo.PruneOpen():
+                g_dr_ns_gate = "the page has a region that cannot be pruned"
+            else str.Contains(r.js, "__salam_store"):
+                g_dr_ns_gate = "the page uses a store"
+            else str.Contains(r.html, "<script") or str.Contains(r.head, "<script"):
+                g_dr_ns_gate = "the page or its head carries a script tag"
+            else:
+                g_dr_ns_gate = "the project is not an ssr project with a router"
+            end
+        end
         modules.Push(page_stem_of(path))
         htmls.Push(r.html)
         csss.Push(r.css)
@@ -557,10 +846,10 @@ pub func LayoutBuild(opt &: Dr): int:
             mut css_href := ""
             mut js_href := ""
             if str.Len(r.css) > 0:
-                css_href = mod + ".css"
+                css_href = mod + (opt.ssr ? "." + asset_hash(r.css) : "") + ".css"
             end
             if str.Len(r.js) > 0:
-                js_href = mod + ".js"
+                js_href = mod + (opt.ssr ? "." + asset_hash(r.js) : "") + ".js"
             end
             mut doc_css := css_href
             mut doc_js := js_href
@@ -585,18 +874,19 @@ pub func LayoutBuild(opt &: Dr): int:
                     pwa_root = asset_dir
                 end
             end
+            asset_out := str.Len(asset_dir) > 0 ? asset_dir : pwa_folder(html_path)
             if not write_file(
                 lgr, html_path, lo.Document(r, false, doc_css, doc_js, minify_ws)
             ):
                 rc = 2
             end
             if str.Len(css_href) > 0 and not write_file(
-                lgr, join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", css_href), r.css
+                lgr, join_path2(asset_out, css_href), r.css
             ):
                 rc = 2
             end
             if str.Len(js_href) > 0 and not write_file(
-                lgr, join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", js_href), r.js
+                lgr, join_path2(asset_out, js_href), r.js
             ):
                 rc = 2
             end
@@ -609,7 +899,7 @@ pub func LayoutBuild(opt &: Dr): int:
                 pwa_built.Push(join_path2(pwa_root, g_dr_chunk_names.Get(ci2)))
                 if not write_file(
                     lgr,
-                    join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", g_dr_chunk_names.Get(ci2)),
+                    join_path2(asset_out, g_dr_chunk_names.Get(ci2)),
                     g_dr_chunk_texts.Get(ci2)
                 ):
                     rc = 2
@@ -743,6 +1033,7 @@ pub func Web(opt &: Dr): int:
     _ws := lo.PrepareWebState(lgr, modpack, a, prog, path)
     view_before := lo.ExpandErrors()
     _vw := lo.PrepareViews(lgr, modpack, table, a, prog, path)
+    add_file_diag_sources(lgr, path)
     if lo.ExpandErrors() > view_before:
         rc = 1
     end
@@ -825,7 +1116,7 @@ pub func Web(opt &: Dr): int:
         if str.Len(bundles) == 0:
             lo.PruneCss(r)
         end
-        lo.Minify(r, true)
+        lo.MinifyNames(r, true)
     end
     if rc == 0:
         r.js = store_wrap(opt, r.js, minify_ws)
@@ -979,7 +1270,7 @@ pub func Serve(opt &: Dr): int:
     if str.Len(dir) == 0:
         dir = "."
     end
-    if opt.serve_watch and os.IsDir(dir):
+    if (opt.serve_watch or pm.WebIsolated(dir)) and os.IsDir(dir):
         mut whost := opt.serve_host
         if str.Len(whost) == 0:
             whost = "127.0.0.1"
@@ -1066,4 +1357,28 @@ end
 
 pub func ApplyProjectLint(elements: int, depth: int, handler: int, props: int):
     lo.SetProjectLint(elements, depth, handler, props)
+end
+
+pub func ApplyProjectCsp(mode: str):
+    lo.SetProjectCsp(mode)
+end
+
+pub func ApplyProjectStaticPages(enable: bool):
+    g_dr_static_pages = enable
+end
+
+pub func ApplyProjectSitemapLastmod(v: str):
+    g_dr_sitemap_lastmod = v
+end
+
+pub func ApplyProjectSitemapPaths(name: str):
+    g_dr_sitemap_paths = str.Trim(str.Replace(name, "\u200c", " "))
+end
+
+pub func ApplyProjectSitemap(url: str):
+    mut base := str.Trim(url)
+    until str.EndsWith(base, "/"):
+        base = str.Substr(base, 0, str.Len(base) - 1)
+    end
+    g_dr_sitemap = base
 end

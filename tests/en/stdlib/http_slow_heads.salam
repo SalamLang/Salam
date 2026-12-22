@@ -1,0 +1,59 @@
+package main
+
+import net.http
+import net.router
+import net.tcp
+import sync
+
+func hello(ctx: i64):
+    http.Text(ctx, "hello")
+end
+
+func first_line(text: str): str:
+    cut := text.Find("\r\n")
+    if cut < 0: ret "(" + text.Len() + " bytes, no line)" end
+    ret text.Substr(0, cut)
+end
+
+func probe(port: int): str:
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 3000)
+    tcp.Write(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    line := first_line(tcp.Read(c, 4096))
+    tcp.Close(c)
+    ret line
+end
+
+func main:
+    mut r := router.NewRouter()
+    router.Get(r, "/", hello)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    println "before:", probe(port)
+    mut slow := Vector {} as Vector<tcp.Conn>
+    defer slow.Free()
+    repeat 100:
+        slow.Push(tcp.Dial("127.0.0.1", port))
+    end
+    each c in slow:
+        tcp.Write(c, "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+    end
+    repeat 3 in round:
+        sync.SleepMs(500)
+        each c in slow:
+            tcp.Write(c, "a")
+        end
+        println "round " + round + " with 100 slow heads:", probe(port)
+    end
+    each c in slow:
+        tcp.Write(c, "a\r\nConnection: close\r\n\r\n")
+    end
+    mut done := 0
+    each c in slow:
+        tcp.SetReadDeadline(c, 3000)
+        if first_line(tcp.Read(c, 4096)) == "HTTP/1.1 200 OK": done++ end
+        tcp.Close(c)
+    end
+    println "finished after the rest arrived:", done
+end

@@ -110,7 +110,7 @@ end
 func test_installable_app_settings():
     dir := write_project(
         "pwa",
-        "[app]\nname = \"Shop\"\nicon = \"a.png\"\nsplash_color = \"#ffffff\"\n\n[web]\npwa = true\nstorage = \"indexeddb\"\ntheme_color = \"#123456\"\ndisplay = \"fullscreen\"\nprecache = [\"img\", \"a.json\"]\nshortcuts = { New = \"/new\" }\n"
+        "[app]\nname = \"Shop\"\nicon = \"a.png\"\nsplash_color = \"#ffffff\"\n\n[web]\npwa = true\nstorage = \"indexeddb\"\ntheme_color = \"#123456\"\ndisplay = \"fullscreen\"\nprecache = [\"img\", \"a.json\"]\nshortcuts = { New = \"/new\", Old = \"/old\" }\nshare_target = \"/new\"\nshare_files = [\"image/*\", \".pdf\"]\n"
     )
     mut issues := Vector {} as Vector<str>
     pm.ProjectIssues(dir, issues)
@@ -127,6 +127,10 @@ func test_installable_app_settings():
     testing.AssertEqInt(pwa.precache.Len(), 2)
     testing.AssertEqStr(pwa.shortcut_names.Get(0), "New")
     testing.AssertEqStr(pwa.shortcut_paths.Get(0), "/new")
+    testing.AssertEqStr(pwa.shortcut_names.Get(1), "Old")
+    testing.AssertEqStr(pwa.share_target, "/new")
+    testing.AssertEqInt(pwa.share_files.Len(), 2)
+    testing.AssertEqStr(pwa.share_files.Get(1), ".pdf")
     _rm := os.RemoveAll(dir)
 end
 
@@ -151,6 +155,212 @@ func test_installable_app_is_opt_in():
     _rm2 := os.RemoveAll(dir2)
 end
 
+func test_web_headers_and_preset():
+    dir := write_project(
+        "hdrs",
+        "[web]\nsecurity = \"strict\"\n\n[web.headers]\nPermissions-Policy = \"camera=()\"\nReferrer-Policy = \"no-referrer\"\nBad = \"a\\nb\"\n"
+    )
+    mut lines := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ReadWebHeaders(dir, "x-frame-options: SAMEORIGIN\n", lines))
+    testing.AssertEqInt(lines.Len(), 4)
+    testing.AssertEqStr(lines.Get(0), "Permissions-Policy: camera=()")
+    testing.AssertEqStr(lines.Get(1), "Referrer-Policy: no-referrer")
+    testing.AssertEqStr(lines.Get(2), "X-Content-Type-Options: nosniff")
+    testing.AssertEqStr(lines.Get(3), "Content-Security-Policy: frame-ancestors 'none'")
+    mut issues := Vector {} as Vector<str>
+    pm.ProjectIssues(dir, issues)
+    testing.AssertEqInt(issues.Len(), 0)
+    _rm := os.RemoveAll(dir)
+    dir2 := write_project("hdrs_none", "[web]\nrouter = \"hash\"\n")
+    mut none := Vector {} as Vector<str>
+    testing.AssertFalse(pm.ReadWebHeaders(dir2, "", none))
+    _rm2 := os.RemoveAll(dir2)
+end
+
+func test_web_isolated():
+    dir := write_project("iso", "[web]\nisolated = true\n\n[web.headers]\nCross-Origin-Embedder-Policy = \"credentialless\"\n")
+    testing.AssertTrue(pm.WebIsolated(dir))
+    mut lines := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ReadWebHeaders(dir, "", lines))
+    testing.AssertEqInt(lines.Len(), 2)
+    testing.AssertEqStr(lines.Get(0), "Cross-Origin-Embedder-Policy: credentialless")
+    testing.AssertEqStr(lines.Get(1), "Cross-Origin-Opener-Policy: same-origin")
+    mut issues := Vector {} as Vector<str>
+    pm.ProjectIssues(dir, issues)
+    testing.AssertEqInt(issues.Len(), 0)
+    _rm := os.RemoveAll(dir)
+    dir2 := write_project("iso_off", "[web]\nrouter = \"hash\"\n")
+    testing.AssertFalse(pm.WebIsolated(dir2))
+    _rm2 := os.RemoveAll(dir2)
+end
+
+func test_web_route_headers_and_switches():
+    dir := write_project(
+        "hdrs_route",
+        "[web]\nserver_header = false\ncors = \"https://a.example\"\nlong_cache = [\"fonts\", \"/img/*\"]\n\n[web.headers]\nX-All = \"1\"\n\n[web.headers.\"/admin/*\"]\nX-Robots-Tag = \"noindex\"\nBad = \"a\\nb\"\n\n[web.headers.\"nope\"]\nX-No = \"1\"\n"
+    )
+    mut lines := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ReadWebHeaders(dir, "", lines))
+    mut text := ""
+    each line in lines:
+        text += line + "|"
+    end
+    testing.AssertEqStr(
+        text,
+        "X-All: 1|Server: none|X-Powered-By: none|/assets/*|  Access-Control-Allow-Origin: https://a.example|*.woff2|  Access-Control-Allow-Origin: https://a.example|*.woff|  Access-Control-Allow-Origin: https://a.example|*.ttf|  Access-Control-Allow-Origin: https://a.example|/fonts/*|  Cache-Control: public, max-age=31536000, immutable|/img/*|  Cache-Control: public, max-age=31536000, immutable|/admin/*|  X-Robots-Tag: noindex|"
+    )
+    mut issues := Vector {} as Vector<str>
+    pm.ProjectIssues(dir, issues)
+    testing.AssertEqInt(issues.Len(), 0)
+    _rm := os.RemoveAll(dir)
+end
+
+func joined(v: Vector<str>): str:
+    mut out := ""
+    each x in v:
+        out += x + ","
+    end
+    ret out
+end
+
+func test_features_default_requirements_and_flags():
+    dir := write_project(
+        "features",
+        "[features]\ndefault = [\"catalog\"]\ncatalog = []\ncommerce = [\"catalog\"]\nsms = []\norder_sms = [\"commerce\", \"sms\"]\n"
+    )
+    mut why := ""
+    mut out := Vector {} as Vector<str>
+    none := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ResolveFeatures(dir, none, false, out, why))
+    testing.AssertEqStr(joined(out), "catalog,")
+    mut out2 := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ResolveFeatures(dir, none, true, out2, why))
+    testing.AssertEqInt(out2.Len(), 0)
+    mut want := Vector {} as Vector<str>
+    want.Push("order_sms")
+    mut out3 := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ResolveFeatures(dir, want, true, out3, why))
+    testing.AssertEqStr(joined(out3), "order_sms,commerce,catalog,sms,")
+    mut bad := Vector {} as Vector<str>
+    bad.Push("nope")
+    mut out4 := Vector {} as Vector<str>
+    testing.AssertTrue(not pm.ResolveFeatures(dir, bad, false, out4, why))
+    testing.AssertTrue(str.Contains(why, "unknown feature 'nope'"))
+    _rm := os.RemoveAll(dir)
+end
+
+func test_optional_dependencies_follow_features():
+    dir := write_project(
+        "optdeps",
+        "[dependencies]\n\"github.com/me/pay\" = { version = \"v1.0.0\", optional = true }\n\"github.com/me/log\" = \"v1.0.0\"\n\n[features]\ndefault = []\ncommerce = [\"dep:github.com/me/pay\"]\nshop = [\"commerce\"]\n"
+    )
+    mut why := ""
+    none := Vector {} as Vector<str>
+    mut ison := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ResolveFeatures(dir, none, false, ison, why))
+    testing.AssertEqInt(ison.Len(), 0)
+    mut mods := Vector {} as Vector<str>
+    mut feats := Vector {} as Vector<str>
+    testing.AssertTrue(pm.OffDependencies(dir, ison, mods, feats, why))
+    testing.AssertEqStr(joined(mods), "github.com/me/pay,")
+    testing.AssertEqStr(joined(feats), "commerce,")
+    mut want := Vector {} as Vector<str>
+    want.Push("shop")
+    mut ison2 := Vector {} as Vector<str>
+    testing.AssertTrue(pm.ResolveFeatures(dir, want, false, ison2, why))
+    testing.AssertEqStr(joined(ison2), "shop,commerce,")
+    mut mods2 := Vector {} as Vector<str>
+    mut feats2 := Vector {} as Vector<str>
+    testing.AssertTrue(pm.OffDependencies(dir, ison2, mods2, feats2, why))
+    testing.AssertEqInt(mods2.Len(), 0)
+    mut deps := Vector {} as Vector<pm.Dep>
+    testing.AssertTrue(pm.ReadManifest(dir, deps))
+    testing.AssertEqInt(deps.Len(), 2)
+    testing.AssertTrue(deps.Get(0).optional)
+    testing.AssertTrue(not deps.Get(1).optional)
+    _rm := os.RemoveAll(dir)
+end
+
+func test_optional_dependency_errors():
+    none := Vector {} as Vector<str>
+    mut out := Vector {} as Vector<str>
+    mut why := ""
+    d1 := write_project(
+        "optdeps_req",
+        "[dependencies]\n\"github.com/me/log\" = \"v1.0.0\"\n\n[features]\nlogs = [\"dep:github.com/me/log\"]\n"
+    )
+    testing.AssertTrue(not pm.ResolveFeatures(d1, none, false, out, why))
+    testing.AssertTrue(str.Contains(why, "no entry 'github.com/me/log' with optional = true"))
+    d2 := write_project(
+        "optdeps_missing",
+        "[features]\nlogs = [\"dep:github.com/me/none\"]\n"
+    )
+    testing.AssertTrue(not pm.ResolveFeatures(d2, none, false, out, why))
+    testing.AssertTrue(str.Contains(why, "'dep:github.com/me/none'"))
+    d3 := write_project(
+        "optdeps_orphan",
+        "[dependencies]\n\"github.com/me/pay\" = { version = \"v1.0.0\", optional = true }\n\n[features]\nother = []\n"
+    )
+    mut why3 := ""
+    mut mods := Vector {} as Vector<str>
+    mut feats := Vector {} as Vector<str>
+    testing.AssertTrue(not pm.OffDependencies(d3, out, mods, feats, why3))
+    testing.AssertTrue(str.Contains(why3, "is optional, but no feature lists 'dep:github.com/me/pay'"))
+    _rm := os.RemoveAll(d1)
+    _rm2 := os.RemoveAll(d2)
+    _rm3 := os.RemoveAll(d3)
+end
+
+func test_features_errors_in_the_project_file():
+    dir := write_project("features_bad", "[features]\ndefault = [\"x\"]\nx = [\"y\"]\n")
+    mut why := ""
+    none := Vector {} as Vector<str>
+    mut out := Vector {} as Vector<str>
+    testing.AssertTrue(not pm.ResolveFeatures(dir, none, false, out, why))
+    testing.AssertTrue(str.Contains(why, "feature 'x' needs 'y', which is not a feature"))
+    dir2 := write_project("features_name", "[features]\n\"a-b\" = []\n")
+    mut why2 := ""
+    testing.AssertTrue(not pm.ResolveFeatures(dir2, none, false, out, why2))
+    testing.AssertTrue(str.Contains(why2, "'a-b' is not a usable feature name"))
+    dir3 := write_project("features_none", "[package]\nname = \"x\"\n")
+    mut why3 := ""
+    testing.AssertTrue(pm.ResolveFeatures(dir3, none, false, out, why3))
+    mut one := Vector {} as Vector<str>
+    one.Push("a")
+    testing.AssertTrue(not pm.ResolveFeatures(dir3, one, false, out, why3))
+    _rm := os.RemoveAll(dir)
+    _rm2 := os.RemoveAll(dir2)
+    _rm3 := os.RemoveAll(dir3)
+end
+
+func test_profile_keys_and_errors():
+    dir := write_project(
+        "profile",
+        "[features]\nsms = []\n\n[profile.lean]\nfeatures = [\"sms\"]\ndefault_features = false\ndebug = false\noptimize = \"s\"\nbackend = \"c\"\n\n[profile.low]\noptimize = 1\n\n[profile.bad]\ncolour = 1\n\n[profile.worse]\noptimize = 9\n"
+    )
+    mut why := ""
+    mut info := pm.ProfileInfo {}
+    testing.AssertTrue(pm.ReadProfile(dir, "lean", info, why))
+    testing.AssertEqStr(joined(info.features), "sms,")
+    testing.AssertTrue(not info.default_features)
+    testing.AssertTrue(info.release)
+    testing.AssertEqStr(info.optimize, "s")
+    testing.AssertEqStr(info.backend, "c")
+    mut low := pm.ProfileInfo {}
+    testing.AssertTrue(pm.ReadProfile(dir, "low", low, why))
+    testing.AssertEqStr(low.optimize, "1")
+    testing.AssertTrue(low.default_features)
+    mut x := pm.ProfileInfo {}
+    testing.AssertTrue(not pm.ReadProfile(dir, "nothere", x, why))
+    testing.AssertTrue(str.Contains(why, "unknown profile 'nothere'"))
+    testing.AssertTrue(str.Contains(why, "lean"))
+    testing.AssertTrue(not pm.ReadProfile(dir, "bad", x, why))
+    testing.AssertTrue(str.Contains(why, "unknown key 'colour'"))
+    testing.AssertTrue(not pm.ReadProfile(dir, "worse", x, why))
+    testing.AssertTrue(str.Contains(why, "optimize must be"))
+    _rm := os.RemoveAll(dir)
+end
+
 func main(): int:
     test_clean_file_has_no_issues()
     test_unknown_wrong_type_and_secret_keys()
@@ -158,5 +368,11 @@ func main(): int:
     test_serve_proxy_rules_from_the_project_file()
     test_installable_app_settings()
     test_installable_app_is_opt_in()
+    test_web_headers_and_preset()
+    test_web_isolated()
+    test_web_route_headers_and_switches()
+    test_features_default_requirements_and_flags()
+    test_features_errors_in_the_project_file()
+    test_profile_keys_and_errors()
     ret testing.Summary()
 end

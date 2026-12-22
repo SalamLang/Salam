@@ -22,6 +22,7 @@ struct Relay:
     pub open: bool = false
     pub refuse: int = 0
     pub refuse_code: int = 403
+    pub ignore: int = 0
     pub nonce: int = 1
     pub nonce_ms: i64 = 3600000
     pub nonce_at: i64 = 0
@@ -195,6 +196,9 @@ end
 
 func handle_request(r &: Relay, m: stun.Message, now: i64) throw:
     r.asked.Push(m.method)
+    if r.ignore == m.method:
+        ret
+    end
     if now - r.nonce_at >= r.nonce_ms:
         r.nonce++
         r.nonce_at = now
@@ -749,6 +753,119 @@ func lost_server() throw:
     end
 end
 
+func bind_again() throw:
+    each answered in [true, false]:
+        mut r := new_relay(false)
+        mut w := Wire {}
+        mut t := Tally {}
+        mut c := try turn.NewClient(login(false))
+        try c.Start(0 as i64)
+        mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+        try c.Bind(peer_a(), now)
+        now = try wait_for(c, r, w, t, now, 2000 as i64)
+        r.refuse = answered ? 8 : 0
+        r.ignore = answered ? 0 : 8
+        now = try wait_for(c, r, w, t, now, 300000 as i64)
+        println "renewal answered", answered, "refused", t.refused, t.code
+        r.refuse = 0
+        r.ignore = 0
+        before := r.asked.Len()
+        try c.Bind(peer_a(), now)
+        try c.Bind(peer_a(), now)
+        now = try wait_for(c, r, w, t, now, now + (100 as i64))
+        mut text := bytes("hello")
+        try c.Send(peer_a(), text, now)
+        now = try wait_for(c, r, w, t, now, now + (100 as i64))
+        text.Free()
+        println "  bound again", r.asked.Len() - before, t.bound, r.framed, t.data
+        c.Free()
+        free_relay(r)
+    end
+end
+
+func not_heard() throw:
+    each method in [8, 9]:
+        mut r := new_relay(false)
+        mut w := Wire {}
+        mut t := Tally {}
+        mut c := try turn.NewClient(login(false))
+        try c.Start(0 as i64)
+        mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+        try c.Bind(peer_a(), now)
+        if method == 8:
+            now = try wait_for(c, r, w, t, now, 2000 as i64)
+            println "bound hears", data_from(c, DATA), data_from(c, "4000000161")
+        end
+        r.refuse = method
+        now = try wait_for(c, r, w, t, now, 250000 as i64)
+        println "refused", method, t.refused, data_from(c, DATA), data_from(c, "4000000161")
+        c.Free()
+        free_relay(r)
+    end
+    mut c := try ready(false)
+    c.Close(0 as i64)
+    println "closing", c.Status(), data_from(c, DATA), data_from(c, "4000000161")
+    c.Free()
+end
+
+func slow_caller() throw:
+    mut r := new_relay(false)
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+    r.ignore = 8
+    try c.Allow(HOST_A, now)
+    try c.Bind(peer_a(), now)
+    try pump(c, r, w, now)
+    mut late := 0
+    now = 250000
+    until now < (400000 as i64):
+        try pump(c, r, w, now)
+        late += c.Deadline() >= (0 as i64) and c.Deadline() <= now ? 1 : 0
+        now += 10 as i64
+    end
+    println "deadlines in the past", late, c.Status()
+    c.Free()
+    free_relay(r)
+end
+
+func same_realm() throw:
+    mut r := new_relay(false)
+    mut w := Wire {}
+    mut c := try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    try pump(c, r, w, 0 as i64)
+    try c.Allow(HOST_A, 0 as i64)
+    try c.Allow(HOST_B, 0 as i64)
+    mut first := try first_request(c)
+    mut second := try first_request(c)
+    mut none := Vector {} as Vector<u8>
+    mut reply := stun.NewReply(first, false)
+    reply.AddError(438, "stale")
+    reply.AddText(stun.REALM, "example.net")
+    reply.AddText(stun.NONCE, "fresh")
+    try give(c, reply, none)
+    first.Free()
+    first = try first_request(c)
+    realm := hex(first.Bytes(stun.REALM))
+    nonce := hex(first.Bytes(stun.NONCE))
+    println "realm and nonce", realm, nonce, first.CheckIntegrity(r.key)
+    mem.Free(realm as void*)
+    mem.Free(nonce as void*)
+    reply = stun.NewReply(second, true)
+    try give(c, reply, r.key)
+    mut t := Tally {}
+    collect(c, t)
+    println "second answer counts", t.allowed
+    none.Free()
+    first.Free()
+    second.Free()
+    c.Free()
+    free_relay(r)
+end
+
 func family() throw:
     mut none := Vector {} as Vector<u8>
     defer none.Free()
@@ -994,6 +1111,10 @@ func main throw:
     try forged()
     try answers()
     try lost_server()
+    try bind_again()
+    try not_heard()
+    try slow_caller()
+    try same_realm()
     try family()
     try backlog()
     try broken()

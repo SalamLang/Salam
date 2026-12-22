@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "geocode"
+@fa "نشانی یاب"
+package geocode
+
+import conv
+import encoding
+import encoding.json
+import mem
+import str
+
+@en "Server"
+@fa "کارساز"
+pub struct Server:
+    @en "url"
+    @fa "نشانی"
+    pub url: str = "https://nominatim.openstreetmap.org"
+    @en "agent"
+    @fa "معرف برنامه"
+    pub agent: str = ""
+    @en "language"
+    @fa "زبان"
+    pub language: str = ""
+    @en "timeout_ms"
+    @fa "مهلت"
+    pub timeout_ms: int = 10000
+    @en "interval_ms"
+    @fa "فاصله"
+    pub interval_ms: int = -1
+end
+
+@en "Place"
+@fa "جا"
+pub struct Place:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "latitude"
+    @fa "عرض جغرافیایی"
+    pub latitude: f64 = 0.0
+    @en "longitude"
+    @fa "طول جغرافیایی"
+    pub longitude: f64 = 0.0
+    @en "kind"
+    @fa "گونه"
+    pub kind: str = ""
+    @en "house"
+    @fa "پلاک"
+    pub house: str = ""
+    @en "street"
+    @fa "خیابان"
+    pub street: str = ""
+    @en "city"
+    @fa "شهر"
+    pub city: str = ""
+    @en "region"
+    @fa "استان"
+    pub region: str = ""
+    @en "country"
+    @fa "کشور"
+    pub country: str = ""
+    @en "country_code"
+    @fa "کد کشور"
+    pub country_code: str = ""
+    @en "postcode"
+    @fa "کد پستی"
+    pub postcode: str = ""
+end
+
+func _public(server: Server): bool:
+    ret server.url.Includes("//nominatim.openstreetmap.org")
+end
+
+func _gap(server: Server): int:
+    if server.interval_ms >= 0:
+        ret server.interval_ms
+    end
+    if _public(server):
+        ret 1000
+    end
+    ret 0
+end
+
+func _prepare(server: Server) throw:
+    if _public(server) and server.agent.Len() == 0:
+        throw "geocode: the public server needs an agent, set Server.agent to the name of your program"
+    end
+    _pace(_gap(server))
+end
+
+func _address(json_text: str, key: str, other: str, last: str): str:
+    mut out := json.Get(json_text, key)
+    if out.Len() == 0 and other.Len() > 0:
+        mem.Free(out as void*)
+        out = json.Get(json_text, other)
+    end
+    if out.Len() == 0 and last.Len() > 0:
+        mem.Free(out as void*)
+        out = json.Get(json_text, last)
+    end
+    ret out
+end
+
+func _degrees(object: str, key: str, limit: f64, ok &: bool): f64:
+    text := json.Get(object, key)
+    value := conv.ParseFloatOr(text, 1000.0)
+    ok = text.Len() > 0 and value >= -limit and value <= limit
+    mem.Free(text as void*)
+    ret value
+end
+
+func _place(object: str, out &: Place): bool:
+    mut lat_ok := false
+    mut lon_ok := false
+    latitude := _degrees(object, "lat", 90.0, lat_ok)
+    longitude := _degrees(object, "lon", 180.0, lon_ok)
+    if not lat_ok or not lon_ok:
+        ret false
+    end
+    address := json.Get(object, "address")
+    out = Place {
+        name = json.Get(object, "display_name"),
+        latitude = latitude,
+        longitude = longitude,
+        kind = json.Get(object, "type"),
+        house = _address(address, "house_number", "", ""),
+        street = _address(address, "road", "pedestrian", ""),
+        city = _address(address, "city", "town", "village"),
+        region = _address(address, "state", "province", ""),
+        country = _address(address, "country", "", ""),
+        country_code = _address(address, "country_code", "", ""),
+        postcode = _address(address, "postcode", "", "")
+    }
+    mem.Free(address as void*)
+    ret true
+end
+
+func _base(server: Server, path: str): str:
+    mut url := server.url
+    if url.EndsWith("/"):
+        ret url.Substr(0, url.Len() - 1) + path
+    end
+    ret url + path
+end
+
+func _tail(server: Server): str:
+    if server.language.Len() == 0:
+        ret str.Clone("")
+    end
+    ret "&accept-language=" + encoding.URLEncode(server.language)
+end
+
+@en "SearchURL"
+@fa "نشانی جستجو"
+pub func SearchURL(server: Server, query: str, limit: int): str:
+    count := limit < 1 ? 1 : (limit > 40 ? 40 : limit)
+    ret _base(server, "/search?format=jsonv2&addressdetails=1&limit=") + str.FromInt(count) + _tail(server) +
+        "&q=" + encoding.URLEncode(query)
+end
+
+@en "ReverseURL"
+@fa "نشانی جستجوی وارون"
+pub func ReverseURL(server: Server, latitude: f64, longitude: f64): str:
+    ret _base(server, "/reverse?format=jsonv2&addressdetails=1&lat=") +
+        conv.FormatFloatPrec(latitude, 7) +
+        "&lon=" +
+        conv.FormatFloatPrec(longitude, 7) +
+        _tail(server)
+end
+
+@en "ParseSearch"
+@fa "خواندن نتیجه جستجو"
+pub func ParseSearch(body: str): Vector<Place> throw:
+    trimmed := str.Trim(body)
+    list := trimmed.StartsWith("[") and json.Valid(trimmed)
+    mem.Free(trimmed as void*)
+    if not list:
+        throw "geocode: the answer is not a list of places"
+    end
+    mut out := Vector {} as Vector<Place>
+    items := json.Items(body)
+    each item in items:
+        mut place := Place {}
+        if _place(item, place):
+            out.Push(place)
+        end
+    end
+    items.FreeAll()
+    ret out
+end
+
+@en "ParseReverse"
+@fa "خواندن نتیجه وارون"
+pub func ParseReverse(body: str): Place throw:
+    mut place := Place {}
+    if not json.Valid(body) or not _place(body, place):
+        throw "geocode: there is no place in the answer"
+    end
+    ret place
+end
+
+@en "Search"
+@fa "جستجو"
+pub func Search(server: Server, query: str, limit: int): Vector<Place> throw:
+    url := SearchURL(server, query, limit)
+    defer mem.Free(url as void*)
+    try _prepare(server)
+    body := try _fetch(server, url)
+    defer mem.Free(body as void*)
+    ret try ParseSearch(body)
+end
+
+@en "Reverse"
+@fa "جستجوی وارون"
+pub func Reverse(server: Server, latitude: f64, longitude: f64): Place throw:
+    url := ReverseURL(server, latitude, longitude)
+    defer mem.Free(url as void*)
+    try _prepare(server)
+    body := try _fetch(server, url)
+    defer mem.Free(body as void*)
+    ret try ParseReverse(body)
+end

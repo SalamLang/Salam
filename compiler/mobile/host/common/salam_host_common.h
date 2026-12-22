@@ -1,7 +1,7 @@
 #ifndef SALAM_HOST_COMMON_H
 #define SALAM_HOST_COMMON_H
 
-#define SALAM_HOST_NV 8
+#define SALAM_HOST_NV 12
 #define SALAM_HOST_TCAP 512
 
 enum {
@@ -17,6 +17,7 @@ enum {
 };
 
 void salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text);
+void salam_host_post_pen(double action, double id, double x, double y, double flags, double pressure, double tilt_x, double tilt_y, double twist);
 void salam_host_set_surface(int w, int h, double density);
 
 int salam_host_poll(double *out);

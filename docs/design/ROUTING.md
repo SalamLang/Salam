@@ -157,8 +157,116 @@ the setting.
 A page server (`web = "ssr"`) reads `public/_headers` when it starts. Each line is `Name: value`; empty lines
 and lines that start with `#` are skipped. These headers are added to every page, static file and 404
 answer (HSTS, a Content-Security-Policy, `X-Frame-Options`, `Referrer-Policy` and so on). The file itself is
-never served. `Server` and `X-Powered-By` name only `Salam`, without the version. A `[web.headers]` table
-in `salam.toml` and a per route override are not there yet.
+never served. `Server` and `X-Powered-By` name only `Salam`, without the version.
+
+The `[web.headers]` table of `salam.toml` adds more, one `Name = "value"` per header, and `security = "strict"`
+in `[web]` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: strict-origin-when-cross-origin` and `Content-Security-Policy: frame-ancestors 'none'`.
+The build writes them into `_headers` of the output next to the lines of `public/_headers`. A name that
+`public/_headers` already has wins over the table, and a name in the table wins over the preset, so a project
+can loosen one line of the preset.
+
+### Headers for some paths
+
+A line of `_headers` that starts with `/` or `*` and has no colon opens a route block. The indented
+`Name: value` lines under it are sent only for paths that match it, after the headers for every path, so they win:
+
+```
+/admin/*
+  X-Robots-Tag: noindex
+*.woff2
+  Access-Control-Allow-Origin: https://example.com
+/app.js
+  Cache-Control: public, max-age=60
+```
+
+`/prefix/*` matches a path that starts with the prefix, `*.ext` a path that ends with it, `/*` every path and
+anything else one exact path. The block applies to pages, static files and 404 answers, and it also replaces the
+`Cache-Control` and the `Access-Control-Allow-Origin` that the server picks for a static file. In `salam.toml` a
+sub table of `[web.headers]` is such a block: `[web.headers."/admin/*"]` with `X-Robots-Tag = "noindex"`.
+
+The value `none` keeps a header off. `Access-Control-Allow-Origin: none` removes the `*` that font files get,
+and `Server: none` together with `X-Powered-By: none` leaves both name headers out of every answer, also the
+fast path of files sent from a static folder (`http.DropTokens`, `ssr.TokensDropped`). In `salam.toml`:
+
+| Setting in `[web]` | Writes |
+| --- | --- |
+| `server_header = false` | `Server: none` and `X-Powered-By: none` |
+| `cors = "https://example.com"` (or `"*"`, `"none"`) | a block with `Access-Control-Allow-Origin` for `/assets/*`, `*.woff2`, `*.woff` and `*.ttf` |
+| `long_cache = ["fonts", "/img/"]` | a block with `Cache-Control: public, max-age=31536000, immutable` per folder (`/fonts/*`, `/img/*`) |
+
+`long_cache` is for folders whose files never change under one name; `/assets/` and names with a hash already
+get that lifetime. A block written by hand in `public/_headers` or a sub table of `[web.headers]` comes later in
+the file than these three and wins over them.
+
+## Asset names of a page server
+
+`salam build --platform=web --ssr` writes the script and the style sheet as `index.<hash>.js` and
+`index.<hash>.css`, where the hash is ten hex digits of the file content, and the page shell points at them.
+The server gives a file with a hash in the name a year of caching (`immutable`), so a rebuild with changed
+code is a new address and nothing stale is served. Files of `public/` keep their names. The static, single file and
+`spa` builds keep `index.js` and `index.css`. The lazy chunks of a split build (`--minify` with many route pages)
+are named `index.r1.<hash>.js`, where the hash is the one the chunk registers itself with (eight hex digits, at
+least one a digit), and the loader requests that name, so every chunk is cached for a year by the page server and
+a changed chunk is a new address.
+
+## sitemap.xml and robots.txt
+
+`sitemap = "https://example.com"` in the `[web]` table of `salam.toml` makes the build of a page project
+(`web = "ssr"` or `"static"` with history routes) write `sitemap.xml` from the pages it writes: the home
+page when it is static, every static route and every path of a `prerender` list. A page with a `canonical`
+is listed under that address, `alternate` values become `xhtml:link` alternates, and a page with
+`robots = "noindex"` is left out. Guarded routes and parameter routes without a list are not known at build
+time and are not listed (see `sitemap_paths` below). It also writes a `robots.txt` that allows everything and names the sitemap. A
+`sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
+have no pages and get no sitemap.
+
+`sitemap_lastmod` in the same table adds a `<lastmod>` to every entry: a date such as `"2026-12-01"` (a
+full date time starting with the date is fine too) or `"build"` for the day of the build. Another value
+gives a warning and no `lastmod`.
+
+A route component can set its own date with `og updated time = "2026-11-05"` (the `og:updated_time`
+meta tag). It replaces the `sitemap_lastmod` value for that route, and for every prerendered path of it.
+The value must be known at build time; a value that is not a date gives a warning.
+
+`sitemap_paths = "PostPaths"` in the same table names a `server func` that takes nothing and returns
+`Vector<str>`, the paths the build cannot know, such as `/post/hello` for `post/[slug]`. The build does not
+run it. A page server (`web = "ssr"`) calls it each time it answers `/sitemap.xml` and adds one entry per
+path after the entries the build wrote. A path starts with `/`, others are skipped, and a path already in
+the file is not repeated. Non ASCII letters, spaces and markup characters are encoded. An added entry gets
+the `sitemap_lastmod` value, but no `alternate` links and no check of the page's `robots`. The file has at
+most 50000 entries. A function that is missing, throws or has another result type gives status 503, and
+the server writes the reason to its error output. The name is the English one if the function has an
+`@en` name. Like every server func it can also be called by the browser, so it returns only public
+paths. A `sitemap.xml` in `public/` still wins, and a static build ignores the setting.
+
+## Content-Security-Policy
+
+By default a handler (`click = ...`) is written as an inline attribute such as `onclick="__sl_ev_1()"`, which a
+policy without `'unsafe-inline'` blocks. `csp = "strict"` in the `[web]` table of `salam.toml` writes it as
+`data-salam-on-click="__sl_ev_1()"` instead (the key of a table of handlers in the page script) and the script
+runs it from one `document` listener per event type. The HTML then has no inline handler attribute, also
+in server rendered pages and in parts the script renders later. Handlers of a component used more than once
+keep their own state: the server adds `data-salam-at` with the instance numbers.
+
+With `csp = "strict"` these headers are enough for a page that uses no inline script or style of its own:
+
+```toml
+[web.headers]
+Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+```
+
+What the output needs, and the limits:
+
+- `script-src 'self'` for `index.js` (`web = "ssr"` and `"static"` write it as a file). A build with
+  `--inline` puts the script and the style in the HTML itself and needs a nonce or a hash: a strict policy
+  does not fit it.
+- `style-src 'self'` for `index.css`. The test page (a state value shown in a paragraph) needs nothing
+  more; a `style` attribute written by hand in HTML is not covered.
+- The state block `<script type="application/json" id="__salam">` is data, not code, and needs nothing.
+- The offline page of a PWA still has one inline `onclick` (reload button) and is not covered.
+- A handler written as a text (`click = "alert(1)"`) is run from the table too, so it needs no `unsafe-inline`
+  either, but it still needs `script-src` to allow the script file.
 
 ## Diagnostics
 
@@ -288,6 +396,8 @@ lists links to the same page in other languages, each item a language code, a
 space and an address. A value, like `title`, may use the path parameters,
 the values of the component and what a server func returned.
 
+Settings of the `page:` block that belong to the whole page (`favicon`, `refresh`, `charset`, `viewport`, `theme key`, `paper size`, `paper margin`, `layer order` and `server`) have no effect in a route. The build reports each one it finds there as `W374` and says to set it in `main.salam`.
+
 ```salam
 pub component Article(slug: str):
     post := LoadPost(slug) as Post
@@ -372,6 +482,42 @@ that address, once. Builds without `--ssr` keep every route in the script.
 
 Each such route still costs a few hundred bytes of script for its pattern,
 title and hash.
+
+## Pages that need no script
+
+`static_pages = true` in the `[web]` table of `salam.toml` lets a `--ssr` build leave `index.js` and the
+hydration state block (`<script type="application/json" id="__salam">`) out of a route that needs neither.
+It is off by default, because every link of such a page is then a normal navigation: a full load of the next
+page, with no client router, no kept scroll position and no page cache. The build writes the page without
+the two tags into the route's `index.html`, and lists its pattern in `public/.noscript`. The generated server
+answers a listed pattern with that file; every other request is drawn as before.
+
+The build prints one line per route at the `info` log level, which is shown unless `--log-level` is higher, `static page /counter: ships script, <why>` or
+`static page /about: no script`, so a route that still ships script is not a guess. The reason names the
+check that failed (an event handler, state or server calls, a region drawn in the browser, a link to the page
+inside such a region, a route drawn at runtime by the server, a path of a prerender list) or the whole-build check (a layout script, a
+hook, hash routing, a PWA, a store).
+
+The proof is a chain of checks, and any doubt keeps the script:
+
+- the whole build: history routes, no PWA, no `<script` in the page or the head, no script of the design
+  system or the theme (the generated layout script is empty), no hook (`mount`, window and key events), no
+  `window.__salam_store`, and page code that does not reach the DOM through `salam_js`, `document.` or
+  `innerHTML`;
+- the route: its pattern has no parameter, neither it nor a layout has a `page.Guard`, and it is plain markup
+  (the rule of the section above). Its pre-rendered page must have every region marked by `salam-page`, so a
+  frame outside `Outlet` that has state, a computed text or anything drawn again on its own keeps the script
+  of all routes;
+- the final page: no `on...=` attribute (a handler, even one without state, is in the script), no `data-salam`
+  or `data-key` attribute, no `contenteditable`, `javascript:`, `<template>` or `<iframe>`, and exactly one
+  script tag (the bundle) next to at most one empty state block;
+- the server: it also needs a 200 status and no server func call while drawing the page.
+
+`_404`, the shell, parameter routes and `prerender` paths are never listed. The router marks the link of the
+current page with `aria-current="page"` when the script runs; the build writes the same attribute into the
+page for each link whose address is the route. A matching link inside a region would change the hash that
+other pages check, so such a page keeps its script. The markers `<!--salam:N-->` and `<!--salam-page:...-->`
+stay, because the client router of another page fetches this file and takes the content between them.
 
 ## Decisions
 

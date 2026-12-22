@@ -1,0 +1,820 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aac
+
+import math
+
+const _PCM_SCALE := 0.000030517578125
+
+func _bit(b &: _Bits): int:
+    if b.pos >= b.size:
+        b.over = true
+        ret 0
+    end
+    v := ((b.p[b.pos >> 3] as int) >> (7 - (b.pos & 7))) & 1
+    b.pos++
+    ret v
+end
+
+func _bits(b &: _Bits, n: int): int:
+    mut v := 0
+    repeat n:
+        v = (v << 1) | _bit(b)
+    end
+    ret v
+end
+
+func _skip(b &: _Bits, n: int):
+    b.pos += n
+    if b.pos > b.size:
+        b.pos = b.size
+        b.over = true
+    end
+end
+
+func _align(b &: _Bits):
+    b.pos = (b.pos + 7) & -8
+    if b.pos > b.size:
+        b.pos = b.size
+        b.over = true
+    end
+end
+
+func _huff(s &: _AacState, b &: _Bits, book: int): int:
+    mut node := s.roots[book]
+    mut guard := 0
+    until guard < 24:
+        nxt := s.tree[2 * node + _bit(b)]
+        if nxt < 0:
+            ret -nxt - 1
+        end
+        if nxt == 0 or b.over:
+            s.err = true
+            ret -1
+        end
+        node = nxt
+        guard++
+    end
+    s.err = true
+    ret -1
+end
+
+func _nswb(s &: _AacState, seq: int): int:
+    r := s.rate_index
+    if seq == 2:
+        ret _SWB_SHORT_AT[r + 1] - _SWB_SHORT_AT[r] - 1
+    end
+    ret _SWB_LONG_AT[r + 1] - _SWB_LONG_AT[r] - 1
+end
+
+func _off(s &: _AacState, seq: int, i: int): int:
+    r := s.rate_index
+    if seq == 2:
+        ret _SWB_SHORT[_SWB_SHORT_AT[r] + i]
+    end
+    ret _SWB_LONG[_SWB_LONG_AT[r] + i]
+end
+
+func _read_ics_info(s &: _AacState, b &: _Bits, c &: _Chan):
+    _skip(b, 1)
+    c.seq = _bits(b, 2)
+    c.shape = _bits(b, 1)
+    c.ngroups = 1
+    c.glen[0] = 1
+    if c.seq == 2:
+        c.max_sfb = _bits(b, 4)
+        grouping := _bits(b, 7)
+        repeat 7 in i:
+            if ((grouping >> (6 - i)) & 1) != 0:
+                c.glen[c.ngroups - 1]++
+            else:
+                c.glen[c.ngroups] = 1
+                c.ngroups++
+            end
+        end
+    else:
+        c.max_sfb = _bits(b, 6)
+        if _bit(b) != 0:
+            s.err = true
+        end
+    end
+    if c.max_sfb > _nswb(s, c.seq):
+        s.err = true
+    end
+end
+
+func _read_sections(s &: _AacState, b &: _Bits, c &: _Chan):
+    short := c.seq == 2
+    mut width := 5
+    mut esc := 31
+    if short:
+        width = 3
+        esc = 7
+    end
+    repeat c.ngroups in g:
+        mut k := 0
+        until k < c.max_sfb:
+            cbv := _bits(b, 4)
+            mut len := 0
+            mut inc := _bits(b, width)
+            until inc == esc and not b.over:
+                len += inc
+                inc = _bits(b, width)
+            end
+            len += inc
+            if len == 0 or k + len > c.max_sfb or cbv == 12 or b.over:
+                s.err = true
+                ret
+            end
+            repeat len in i:
+                c.cb[g * 64 + k + i] = cbv
+            end
+            k += len
+        end
+    end
+end
+
+func _read_scalefactors(s &: _AacState, b &: _Bits, c &: _Chan):
+    mut sf := c.gain
+    mut noise := c.gain - 90
+    mut ipos := 0
+    mut first := true
+    repeat c.ngroups in g:
+        repeat c.max_sfb in k:
+            cbv := c.cb[g * 64 + k]
+            at := g * 64 + k
+            if cbv == 0:
+                c.sfv[at] = 0
+            else cbv >= 14:
+                ipos += _huff(s, b, 11) - 60
+                c.sfv[at] = ipos
+            else cbv == 13:
+                if first:
+                    first = false
+                    noise += _bits(b, 9) - 256
+                else:
+                    noise += _huff(s, b, 11) - 60
+                end
+                c.sfv[at] = noise
+            else:
+                sf += _huff(s, b, 11) - 60
+                if sf < 0 or sf > 255:
+                    s.err = true
+                end
+                c.sfv[at] = sf
+            end
+            if s.err or b.over:
+                s.err = true
+                ret
+            end
+        end
+    end
+end
+
+func _read_tns(s &: _AacState, b &: _Bits, c &: _Chan):
+    short := c.seq == 2
+    mut nwin := 1
+    mut nbits := 2
+    mut lbits := 6
+    mut obits := 5
+    if short:
+        nwin = 8
+        nbits = 1
+        lbits = 4
+        obits = 3
+    end
+    repeat nwin in w:
+        n := _bits(b, nbits)
+        c.tns_n[w] = n
+        if n > 0:
+            res := _bits(b, 1)
+            repeat n in f:
+                at := w * 3 + f
+                c.tns_len[at] = _bits(b, lbits)
+                order := _bits(b, obits)
+                c.tns_ord[at] = order
+                if order > 20:
+                    s.err = true
+                    ret
+                end
+                if order > 0:
+                    c.tns_dir[at] = _bits(b, 1)
+                    compress := _bits(b, 1)
+                    coef_bits := res + 3 - compress
+                    map := compress * 2 + res
+                    repeat order in i:
+                        c.tns_coef[at * 24 + i] = _TNS_MAP[_TNS_MAP_AT[map] + _bits(b, coef_bits)]
+                    end
+                end
+            end
+        end
+    end
+end
+
+func _unsigned_signs(b &: _Bits, q: int*, at: int, n: int):
+    repeat n in i:
+        if q[at + i] != 0 and _bit(b) != 0:
+            q[at + i] = -q[at + i]
+        end
+    end
+end
+
+func _escape(s &: _AacState, b &: _Bits): int:
+    mut n := 4
+    until _bit(b) == 1:
+        n++
+        if n > 12 or b.over:
+            s.err = true
+            ret 0
+        end
+    end
+    ret (1 << n) + _bits(b, n)
+end
+
+func _tuple(s &: _AacState, b &: _Bits, cbv: int, q: int*, at: int):
+    sym := _huff(s, b, cbv - 1)
+    if sym < 0:
+        ret
+    end
+    if cbv <= 2:
+        q[at] = sym / 27 - 1
+        q[at + 1] = (sym / 9) % 3 - 1
+        q[at + 2] = (sym / 3) % 3 - 1
+        q[at + 3] = sym % 3 - 1
+    else cbv <= 4:
+        q[at] = sym / 27
+        q[at + 1] = (sym / 9) % 3
+        q[at + 2] = (sym / 3) % 3
+        q[at + 3] = sym % 3
+        _unsigned_signs(b, q, at, 4)
+    else cbv <= 6:
+        q[at] = sym / 9 - 4
+        q[at + 1] = sym % 9 - 4
+    else cbv <= 8:
+        q[at] = sym / 8
+        q[at + 1] = sym % 8
+        _unsigned_signs(b, q, at, 2)
+    else cbv <= 10:
+        q[at] = sym / 13
+        q[at + 1] = sym % 13
+        _unsigned_signs(b, q, at, 2)
+    else:
+        mut x := sym / 17
+        mut y := sym % 17
+        neg0 := x != 0 and _bit(b) != 0
+        neg1 := y != 0 and _bit(b) != 0
+        if x == 16:
+            x = _escape(s, b)
+        end
+        if y == 16:
+            y = _escape(s, b)
+        end
+        if neg0:
+            x = -x
+        end
+        if neg1:
+            y = -y
+        end
+        q[at] = x
+        q[at + 1] = y
+    end
+end
+
+func _lcg(s &: _AacState): int:
+    s.noise = (s.noise * (1664525 as i64) + (1013904223 as i64)) & (4294967295 as i64)
+    mut v := s.noise
+    if v >= (2147483648 as i64):
+        v -= 4294967296 as i64
+    end
+    ret v as int
+end
+
+func _read_spectrum(s &: _AacState, b &: _Bits, c &: _Chan):
+    repeat 1024 in i:
+        c.q[i] = 0
+        c.spec[i] = 0.0
+    end
+    mut win0 := 0
+    repeat c.ngroups in g:
+        repeat c.max_sfb in k:
+            cbv := c.cb[g * 64 + k]
+            if cbv >= 1 and cbv <= 11:
+                lo := _off(s, c.seq, k)
+                hi := _off(s, c.seq, k + 1)
+                mut dim := 2
+                if cbv <= 4:
+                    dim = 4
+                end
+                repeat c.glen[g] in w:
+                    base := (win0 + w) * 128
+                    mut i := lo
+                    until i < hi:
+                        _tuple(s, b, cbv, c.q, base + i)
+                        i += dim
+                    end
+                    if s.err or b.over:
+                        s.err = true
+                        ret
+                    end
+                end
+            end
+        end
+        win0 += c.glen[g]
+    end
+    if c.pulse_n > 0:
+        mut pos := _off(s, c.seq, c.pulse_start)
+        repeat c.pulse_n in i:
+            pos += c.pulse_off[i]
+            if pos >= 1024:
+                s.err = true
+                ret
+            end
+            if c.q[pos] > 0:
+                c.q[pos] += c.pulse_amp[i]
+            else:
+                c.q[pos] -= c.pulse_amp[i]
+            end
+        end
+    end
+    win0 = 0
+    repeat c.ngroups in g:
+        repeat c.max_sfb in k:
+            cbv := c.cb[g * 64 + k]
+            sfv := c.sfv[g * 64 + k]
+            lo := _off(s, c.seq, k)
+            hi := _off(s, c.seq, k + 1)
+            repeat c.glen[g] in w:
+                base := (win0 + w) * 128
+                if cbv >= 1 and cbv <= 11:
+                    gain := math.Pow(2.0, ((sfv - 100) as f64) / 4.0)
+                    mut i := lo
+                    until i < hi:
+                        v := c.q[base + i]
+                        mut m := v
+                        if m < 0:
+                            m = -m
+                        end
+                        if m >= _MAX_Q:
+                            s.err = true
+                            ret
+                        end
+                        mut x := s.pow43[m] * gain
+                        if v < 0:
+                            x = -x
+                        end
+                        c.spec[base + i] = x
+                        i++
+                    end
+                else cbv == 13:
+                    mut energy := 0.0
+                    mut i := lo
+                    until i < hi:
+                        r := (_lcg(s)) as f64
+                        c.spec[base + i] = r
+                        energy += r * r
+                        i++
+                    end
+                    if energy > 0.0:
+                        scale := math.Pow(2.0, (sfv as f64) / 4.0) / math.Sqrt(energy)
+                        i = lo
+                        until i < hi:
+                            c.spec[base + i] *= scale
+                            i++
+                        end
+                    end
+                end
+            end
+        end
+        win0 += c.glen[g]
+    end
+end
+
+func _read_ics(s &: _AacState, b &: _Bits, c &: _Chan, common: bool):
+    c.gain = _bits(b, 8)
+    c.pulse_n = 0
+    c.tns_on = false
+    repeat 8 in i:
+        c.tns_n[i] = 0
+    end
+    repeat 512 in i:
+        c.cb[i] = 0
+        c.sfv[i] = 0
+    end
+    if not common:
+        _read_ics_info(s, b, c)
+        if s.err:
+            ret
+        end
+    end
+    _read_sections(s, b, c)
+    if s.err:
+        ret
+    end
+    _read_scalefactors(s, b, c)
+    if s.err:
+        ret
+    end
+    if _bit(b) != 0:
+        if c.seq == 2:
+            s.err = true
+            ret
+        end
+        c.pulse_n = _bits(b, 2) + 1
+        c.pulse_start = _bits(b, 6)
+        if c.pulse_start >= _nswb(s, c.seq):
+            s.err = true
+            ret
+        end
+        repeat c.pulse_n in i:
+            c.pulse_off[i] = _bits(b, 5)
+            c.pulse_amp[i] = _bits(b, 4)
+        end
+    end
+    if _bit(b) != 0:
+        c.tns_on = true
+        _read_tns(s, b, c)
+        if s.err:
+            ret
+        end
+    end
+    if _bit(b) != 0:
+        s.err = true
+        ret
+    end
+    _read_spectrum(s, b, c)
+end
+
+func _apply_ms(s &: _AacState, a &: _Chan, d &: _Chan):
+    mut win0 := 0
+    repeat a.ngroups in g:
+        repeat a.max_sfb in k:
+            if s.ms[g * 64 + k] != 0 and a.cb[g * 64 + k] < 13 and d.cb[g * 64 + k] < 13:
+                lo := _off(s, a.seq, k)
+                hi := _off(s, a.seq, k + 1)
+                repeat a.glen[g] in w:
+                    base := (win0 + w) * 128
+                    mut i := base + lo
+                    until i < base + hi:
+                        m := a.spec[i]
+                        sd := d.spec[i]
+                        a.spec[i] = m + sd
+                        d.spec[i] = m - sd
+                        i++
+                    end
+                end
+            end
+        end
+        win0 += a.glen[g]
+    end
+end
+
+func _apply_intensity(s &: _AacState, a &: _Chan, d &: _Chan):
+    mut win0 := 0
+    repeat a.ngroups in g:
+        repeat a.max_sfb in k:
+            cbv := d.cb[g * 64 + k]
+            if cbv >= 14:
+                mut sign := 1.0
+                if cbv == 14:
+                    sign = -1.0
+                end
+                if s.ms_mode != 0 and s.ms[g * 64 + k] != 0:
+                    sign = -sign
+                end
+                scale := sign * math.Pow(2.0, -((d.sfv[g * 64 + k]) as f64) / 4.0)
+                lo := _off(s, a.seq, k)
+                hi := _off(s, a.seq, k + 1)
+                repeat a.glen[g] in w:
+                    base := (win0 + w) * 128
+                    mut i := base + lo
+                    until i < base + hi:
+                        d.spec[i] = a.spec[i] * scale
+                        i++
+                    end
+                end
+            end
+        end
+        win0 += a.glen[g]
+    end
+end
+
+func _apply_tns(s &: _AacState, c &: _Chan):
+    mut nwin := 1
+    mut maxb := _TNS_MAX_LONG[s.rate_index]
+    if c.seq == 2:
+        nwin = 8
+        maxb = _TNS_MAX_SHORT[s.rate_index]
+    end
+    mmm := math.MinI(maxb, c.max_sfb)
+    nswb := _nswb(s, c.seq)
+    lpc := _f64s(24)
+    repeat nwin in w:
+        mut bottom := nswb
+        repeat c.tns_n[w] in f:
+            at := w * 3 + f
+            top := bottom
+            bottom = math.MaxI(0, top - c.tns_len[at])
+            order := c.tns_ord[at]
+            if order > 0:
+                repeat order in i:
+                    r := -c.tns_coef[at * 24 + i]
+                    lpc[i] = r
+                    repeat ((i + 1) >> 1) in j:
+                        fv := lpc[j]
+                        bv := lpc[i - 1 - j]
+                        lpc[j] = fv + r * bv
+                        lpc[i - 1 - j] = bv + r * fv
+                    end
+                end
+                mut start := _off(s, c.seq, math.MinI(bottom, mmm))
+                stop := _off(s, c.seq, math.MinI(top, mmm))
+                size := stop - start
+                if size > 0:
+                    mut inc := 1
+                    if c.tns_dir[at] != 0:
+                        inc = -1
+                        start = stop - 1
+                    end
+                    start += w * 128
+                    repeat size in m:
+                        n := math.MinI(m, order)
+                        mut i := 1
+                        until i <= n:
+                            c.spec[start + m * inc] -= c.spec[start + (m - i) * inc] * lpc[i - 1]
+                            i++
+                        end
+                    end
+                end
+            end
+        end
+    end
+    _drop(lpc as void*)
+end
+
+func _wrise(s &: _AacState, shape: int, short: bool): f64*:
+    if short:
+        if shape == 1:
+            ret s.ks
+        end
+        ret s.ws
+    end
+    if shape == 1:
+        ret s.kl
+    end
+    ret s.wl
+end
+
+func _perm(config: int, slot: int): int:
+    if config == 3 or config == 4 or config == 5:
+        if slot == 0:
+            ret 2
+        else slot == 1:
+            ret 0
+        else slot == 2:
+            ret 1
+        end
+    else config == 6:
+        if slot == 0:
+            ret 2
+        else slot == 1:
+            ret 0
+        else slot == 2:
+            ret 1
+        else slot == 3:
+            ret 4
+        else slot == 4:
+            ret 5
+        else slot == 5:
+            ret 3
+        end
+    end
+    ret slot
+end
+
+func _synth(s &: _AacState, c &: _Chan, slot: int, out: f32*, oat: int, stride: int):
+    buf := s.buf
+    repeat 2048 in i:
+        buf[i] = 0.0
+    end
+    prev := s.prev_shape[slot]
+    if c.seq == 2:
+        wp := _wrise(s, prev, true)
+        wc := _wrise(s, c.shape, true)
+        repeat 8 in w:
+            _imdct(s.ds, c.spec, w * 128, s.tmp)
+            repeat 256 in n:
+                mut wv := 0.0
+                if n < 128:
+                    if w == 0:
+                        wv = wp[n]
+                    else:
+                        wv = wc[n]
+                    end
+                else:
+                    wv = wc[255 - n]
+                end
+                buf[448 + w * 128 + n] += s.tmp[n] * wv
+            end
+        end
+    else:
+        _imdct(s.dl, c.spec, 0, s.tmp)
+        lp := _wrise(s, prev, false)
+        lc := _wrise(s, c.shape, false)
+        sp := _wrise(s, prev, true)
+        sc := _wrise(s, c.shape, true)
+        repeat 1024 in n:
+            mut lv := lp[n]
+            if c.seq == 3:
+                if n < 448:
+                    lv = 0.0
+                else n < 576:
+                    lv = sp[n - 448]
+                else:
+                    lv = 1.0
+                end
+            end
+            buf[n] = s.tmp[n] * lv
+            mut rv := lc[1023 - n]
+            if c.seq == 1:
+                if n < 448:
+                    rv = 1.0
+                else n < 576:
+                    rv = sc[127 - (n - 448)]
+                else:
+                    rv = 0.0
+                end
+            end
+            buf[1024 + n] = s.tmp[1024 + n] * rv
+        end
+    end
+    ochan := _perm(s.config, slot)
+    at := slot * 1024
+    repeat 1024 in i:
+        out[(oat + i) * stride + ochan] = ((buf[i] + s.overlap[at + i]) * _PCM_SCALE) as f32
+        s.overlap[at + i] = buf[1024 + i]
+    end
+    s.prev_shape[slot] = c.shape
+end
+
+func _copy_info(a &: _Chan, d &: _Chan):
+    d.seq = a.seq
+    d.shape = a.shape
+    d.max_sfb = a.max_sfb
+    d.ngroups = a.ngroups
+    repeat 8 in i:
+        d.glen[i] = a.glen[i]
+    end
+end
+
+func _element(s &: _AacState, b &: _Bits, id: int, slot: int, out: f32*, oat: int, stride: int): int:
+    _skip(b, 4)
+    if id == 1:
+        if slot + 2 > s.channels:
+            s.err = true
+            ret 0
+        end
+        common := _bit(b) != 0
+        s.ms_mode = 0
+        repeat 512 in i:
+            s.ms[i] = 0
+        end
+        if common:
+            _read_ics_info(s, b, s.c0)
+            if s.err:
+                ret 0
+            end
+            _copy_info(s.c0, s.c1)
+            s.ms_mode = _bits(b, 2)
+            if s.ms_mode == 1:
+                repeat s.c0.ngroups in g:
+                    repeat s.c0.max_sfb in k:
+                        s.ms[g * 64 + k] = _bit(b)
+                    end
+                end
+            else s.ms_mode == 2:
+                repeat 512 in i:
+                    s.ms[i] = 1
+                end
+            else s.ms_mode == 3:
+                s.err = true
+                ret 0
+            end
+        end
+        _read_ics(s, b, s.c0, common)
+        if s.err:
+            ret 0
+        end
+        _read_ics(s, b, s.c1, common)
+        if s.err:
+            ret 0
+        end
+        if common and s.ms_mode != 0:
+            _apply_ms(s, s.c0, s.c1)
+        end
+        if common:
+            _apply_intensity(s, s.c0, s.c1)
+        end
+        if s.c0.tns_on:
+            _apply_tns(s, s.c0)
+        end
+        if s.c1.tns_on:
+            _apply_tns(s, s.c1)
+        end
+        _synth(s, s.c0, slot, out, oat, stride)
+        _synth(s, s.c1, slot + 1, out, oat, stride)
+        ret 2
+    end
+    if slot + 1 > s.channels:
+        s.err = true
+        ret 0
+    end
+    _read_ics(s, b, s.c0, false)
+    if s.err:
+        ret 0
+    end
+    if s.c0.tns_on:
+        _apply_tns(s, s.c0)
+    end
+    _synth(s, s.c0, slot, out, oat, stride)
+    ret 1
+end
+
+func _skip_pce(b &: _Bits):
+    _skip(b, 10)
+    nf := _bits(b, 4)
+    ns := _bits(b, 4)
+    nb := _bits(b, 4)
+    nl := _bits(b, 2)
+    na := _bits(b, 3)
+    nc := _bits(b, 4)
+    if _bit(b) != 0:
+        _skip(b, 4)
+    end
+    if _bit(b) != 0:
+        _skip(b, 4)
+    end
+    if _bit(b) != 0:
+        _skip(b, 3)
+    end
+    _skip(b, (nf + ns + nb) * 5 + nl * 4 + na * 4 + nc * 5)
+    _align(b)
+    count := _bits(b, 8)
+    _skip(b, count * 8)
+end
+
+func _block(s &: _AacState, p: u8*, at: int, size: int, out: f32*, oat: int, stride: int): bool:
+    mut b := _Bits { p = p, pos = at * 8, size = (at + size) * 8 }
+    mut slot := 0
+    s.err = false
+    mut fine := false
+    until not fine and not b.over:
+        id := _bits(b, 3)
+        if b.over:
+            s.err = true
+            ret false
+        end
+        if id == 0 or id == 1 or id == 3:
+            used := _element(s, b, id, slot, out, oat, stride)
+            if s.err:
+                ret false
+            end
+            slot += used
+        else id == 4:
+            _skip(b, 4)
+            align := _bit(b)
+            mut count := _bits(b, 8)
+            if count == 255:
+                count += _bits(b, 8)
+            end
+            if align != 0:
+                _align(b)
+            end
+            _skip(b, count * 8)
+        else id == 5:
+            _skip_pce(b)
+        else id == 6:
+            mut count := _bits(b, 4)
+            if count == 15:
+                count += _bits(b, 8) - 1
+            end
+            _skip(b, count * 8)
+        else id == 7:
+            fine = true
+            break
+        else:
+            ret false
+        end
+    end
+    ret fine and slot == s.channels and not b.over
+end

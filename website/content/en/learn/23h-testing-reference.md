@@ -192,6 +192,7 @@ Two folders belong to unit tests: `testdata/name.golden` for `AssertGolden`, and
 | `--update`                    | writes golden files and `EXPECT` lines from the real output                                                      |
 | `--cover`                     | line coverage of the included files                                                                              |
 | `--cover-out=FILE`            | also writes an lcov file                                                                                         |
+| `--cover-min=PERCENT`         | fails the run when line coverage is lower                                                                        |
 | `--leaks`                     | fails a test that leaks memory (Linux, with gcc or clang)                                                        |
 | `--bench`                     | runs the benchmarks instead of the tests                                                                         |
 | `--benchmem`                  | also counts the memory of each round                                                                             |
@@ -244,8 +245,8 @@ With `--format=json` each line is one object, and `event` is one of these:
 ## Limits {#limits}
 
 - `--leaks` works on Linux only, with gcc or clang, and can miss a leak in the last test of a file.
-- `--cover`, `--benchmem` and `--leaks` need a compiled backend, so not `vm` or `tree`.
+- `--benchmem` and `--leaks` need a compiled backend, so not `vm` or `tree`.
 - Tests cannot run on the `js` backend.
-- Coverage counts files that come in through `include`, not through `import`.
+- Coverage does not count the standard library or downloaded packages.
 - `setup` and `teardown` run once for a file. There is no version for every test; call a helper and `Cleanup` instead.
 - `AssertEq` does not take structs, enums or lists.

@@ -1,0 +1,442 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import str
+    import time
+
+    link framework "CoreMIDI"
+    link framework "CoreFoundation"
+
+    extern:
+        func MIDIClientCreate(name: void*, notify: void*, user: void*, out: void*): i32
+        func MIDIClientDispose(client: u32): i32
+        func MIDIInputPortCreate(client: u32, name: void*, hear: void*, user: void*, out: void*): i32
+        func MIDIOutputPortCreate(client: u32, name: void*, out: void*): i32
+        func MIDIGetNumberOfSources(): usize
+        func MIDIGetSource(index: usize): u32
+        func MIDIGetNumberOfDestinations(): usize
+        func MIDIGetDestination(index: usize): u32
+        func MIDIPortConnectSource(port: u32, source: u32, user: void*): i32
+        func MIDIPortDisconnectSource(port: u32, source: u32): i32
+        func MIDIObjectGetIntegerProperty(item: u32, name: void*, out: void*): i32
+        func MIDIObjectGetStringProperty(item: u32, name: void*, out: void*): i32
+        func MIDISend(port: u32, target: u32, list: void*): i32
+        func CFStringCreateWithCString(allocator: void*, text: str, encoding: u32): void*
+        func CFStringGetCString(value: void*, out: void*, room: size, encoding: u32): u8
+        func CFRelease(value: void*)
+        func mach_absolute_time(): u64
+        func mach_timebase_info(out: void*): int
+        func pipe(fds: void*): int
+        func fcntl(fd: int, what: int, ...): int
+        func read(fd: int, into: void*, count: usize): size
+        func write(fd: int, from: void*, count: usize): size
+        func close(fd: int): int
+    end
+
+    const _UTF8 := 0x08000100
+    const _PIECE := 240
+    const _HEAD := 16
+
+    mut _cm_client := 0 as u32
+    mut _cm_in := 0 as u32
+    mut _cm_out := 0 as u32
+    mut _cm_read := -1
+    mut _cm_write := -1
+    mut _cm_cell := null as u8*
+    mut _cm_tick := 0.0
+    mut _cm_watch := 0
+    mut _cm_flags := 0
+    mut _cm_gap := false
+
+    mut _cm_next := 0 as i64
+    mut _cm_tags := 0
+    mut _cm_rows := ""
+    mut _cm_files := Vector {} as Vector<_CmFile>
+    mut _cm_ready := Vector {} as Vector<Message>
+
+    struct _CmFile:
+        pub id: str = ""
+        pub item: u32 = 0 as u32
+        pub tag: int = 0
+        pub incoming: bool = false
+        pub parser: Parser = Parser {}
+    end
+
+    export:
+        func salam_midi_mac_hear(list: void*, _user: void*, source: void*):
+            _cm_hear(list as u8*, source as i64)
+        end
+    end
+
+    func _cm_hear(list: u8*, tag: i64):
+        mut p := (list as i64) + (4 as i64)
+        head := _cm_cell as i64*
+        repeat (list as u32*)[0] as int:
+            packet := p as u8*
+            count := (packet[8] as int) | ((packet[9] as int) << 8)
+            mut at := 0
+            until at < count:
+                n := count - at > _PIECE ? _PIECE : count - at
+                head[0] = (tag << 16) | (n as i64) | (_cm_gap ? 0x8000 as i64 : 0 as i64)
+                head[1] = (packet as i64*)[0]
+                repeat n in k:
+                    _cm_cell[_HEAD + k] = packet[10 + at + k]
+                end
+                _cm_gap = (write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize) as int) != _HEAD + n
+                at += n
+            end
+            p += (10 + count) as i64
+            if SALAM_ARCH_ARM64:
+                p = (p + (3 as i64)) & (-4 as i64)
+            end
+        end
+    end
+
+    func _cm_name(text: str): void*:
+        ret CFStringCreateWithCString(null, text, _UTF8 as u32)
+    end
+
+    func _cm_title(item: u32): str:
+        key := _cm_name("displayName")
+        cell := mem.AllocateZeroed(8 as u64) as void**
+        mut out := ""
+        if MIDIObjectGetStringProperty(item, key, cell as void*) == 0 and cell[0] != null:
+            text := mem.AllocateZeroed(512 as u64) as u8*
+            if (CFStringGetCString(cell[0], text as void*, 511 as size, _UTF8 as u32) as int) != 0:
+                mut i := 0
+                until (text[i] as int) != 0:
+                    if (text[i] as int) < 32:
+                        text[i] = 32 as u8
+                    end
+                    i++
+                end
+                out = str.Clone(text as str)
+            end
+            mem.Free(text as void*)
+            CFRelease(cell[0])
+        end
+        mem.Free(cell as void*)
+        CFRelease(key)
+        ret out.Len() > 0 ? out : str.Clone("MIDI")
+    end
+
+    func _cm_uid(item: u32): int:
+        key := _cm_name("uniqueID")
+        cell := mem.AllocateZeroed(8 as u64) as i32*
+        ok := MIDIObjectGetIntegerProperty(item, key, cell as void*) == 0
+        out := ok ? cell[0] : 0
+        mem.Free(cell as void*)
+        CFRelease(key)
+        ret out
+    end
+
+    func _cm_total(incoming: bool): int:
+        ret incoming ? MIDIGetNumberOfSources() as int : MIDIGetNumberOfDestinations() as int
+    end
+
+    func _cm_item(incoming: bool, i: int): u32:
+        ret incoming ? MIDIGetSource(i as usize) : MIDIGetDestination(i as usize)
+    end
+
+    func _cm_scan(): str:
+        mut out := ""
+        repeat 2 in side:
+            incoming := side == 0
+            repeat _cm_total(incoming) in i:
+                item := _cm_item(incoming, i)
+                title := _cm_title(item)
+                out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) +
+                    "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
+                mem.Free(title as void*)
+            end
+        end
+        ret out
+    end
+
+    func _cm_look(id: str): u32:
+        incoming := id.StartsWith("in:")
+        repeat _cm_total(incoming) in i:
+            item := _cm_item(incoming, i)
+            if (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) == id:
+                ret item
+            end
+        end
+        ret 0
+    end
+
+    func _cm_find(id: str): int:
+        repeat _cm_files.Len() in i:
+            if _cm_files[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _cm_drop(i: int):
+        if _cm_files[i].incoming:
+            _d := MIDIPortDisconnectSource(_cm_in, _cm_files[i].item)
+        end
+        _cm_files.RemoveAt(i)
+    end
+
+    func _cm_give(tag: int, bytes: u8*, count: int, stamp: u64):
+        repeat _cm_files.Len() in i:
+            if _cm_files[i].tag == tag:
+                mut f := _cm_files.Get(i)
+                at := stamp == (0 as u64) ? mach_absolute_time() : stamp
+                repeat count in k:
+                    _feed(f.parser, bytes[k] as int, f.id, (at as f64) * _cm_tick, _cm_ready)
+                end
+                _cm_files.Set(i, f)
+                break
+            end
+        end
+        if _cm_ready.Len() > 0:
+            _cm_flags |= 1
+        end
+    end
+
+    func _cm_forget_partial():
+        repeat _cm_files.Len() in i:
+            mut f := _cm_files.Get(i)
+            f.parser._data.Free()
+            f.parser = Parser {}
+            _cm_files.Set(i, f)
+        end
+    end
+
+    func _cm_drain():
+        cell := mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
+        until (read(_cm_read, cell as void*, _HEAD as usize) as int) == _HEAD:
+            word := (cell as i64*)[0]
+            n := (word & (0x7fff as i64)) as int
+            got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as usize) as int
+            if (word & (0x8000 as i64)) != (0 as i64):
+                _cm_forget_partial()
+            end
+            if got == n:
+                _cm_give((word >> 16) as int, ((cell as i64) + (_HEAD as i64)) as u8*, n, (cell as u64*)[1])
+            end
+        end
+        mem.Free(cell as void*)
+    end
+
+    func _cm_rescan():
+        now := time.MonoMillis()
+        if now < _cm_next:
+            ret
+        end
+        _cm_next = now + (500 as i64)
+        rows := _cm_scan()
+        if rows == _cm_rows:
+            ret
+        end
+        _cm_rows = rows
+        _cm_flags |= 2
+        mut i := _cm_files.Len() - 1
+        until i >= 0:
+            if _cm_look(_cm_files[i].id) == (0 as u32):
+                _cm_drop(i)
+            end
+            i--
+        end
+    end
+
+    func _pump():
+        _cm_drain()
+        _cm_rescan()
+    end
+
+    func _cm_pipe(): bool:
+        if _cm_read >= 0:
+            ret true
+        end
+        cell := mem.AllocateZeroed(8 as u64) as i32*
+        ok := pipe(cell as void*) == 0
+        if ok:
+            _cm_read = cell[0]
+            _cm_write = cell[1]
+            each fd in [_cm_read, _cm_write]:
+                _a := fcntl(fd, 4, 4)
+                _b := fcntl(fd, 2, 1)
+            end
+            _cm_cell = mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
+            base := mem.AllocateZeroed(8 as u64) as u32*
+            _t := mach_timebase_info(base as void*)
+            _cm_tick = (base[0] as f64) / (base[1] as f64) / 1000000000.0
+            mem.Free(base as void*)
+        end
+        mem.Free(cell as void*)
+        ret ok
+    end
+
+    func _cm_start(): bool:
+        if _cm_client != (0 as u32):
+            ret true
+        end
+        if not _cm_pipe():
+            ret false
+        end
+        name := _cm_name("Salam")
+        cell := mem.AllocateZeroed(8 as u64) as u32*
+        mut ok := MIDIClientCreate(name, null, null, cell as void*) == 0
+        if ok:
+            _cm_client = cell[0]
+            ok = MIDIInputPortCreate(_cm_client, name, &salam_midi_mac_hear, null, cell as void*) == 0
+            _cm_in = cell[0]
+        end
+        if ok:
+            ok = MIDIOutputPortCreate(_cm_client, name, cell as void*) == 0
+            _cm_out = cell[0]
+        end
+        if not ok and _cm_client != (0 as u32):
+            _d := MIDIClientDispose(_cm_client)
+            _cm_client = 0 as u32
+        end
+        mem.Free(cell as void*)
+        CFRelease(name)
+        ret ok
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_request(_long: bool): int:
+        if _cm_watch != 0:
+            ret 2
+        end
+        if not _cm_start():
+            ret 4
+        end
+        _cm_drain()
+        _cm_next = 0 as i64
+        _cm_rows = ""
+        _cm_flags = 2
+        _cm_watch = device.Watch(8, ():
+            _pump()
+            ret _cm_flags != 0
+        end)
+        ret 2
+    end
+
+    func _os_state(): int:
+        ret _cm_watch != 0 ? 2 : 0
+    end
+
+    func _os_end():
+        if _cm_watch != 0:
+            device.Unwatch(_cm_watch)
+            _cm_watch = 0
+        end
+        until _cm_files.Len() > 0:
+            _cm_drop(_cm_files.Len() - 1)
+        end
+        _cm_ready.Clear()
+        _cm_flags = 0
+    end
+
+    func _os_poll(): int:
+        _pump()
+        flags := _cm_flags
+        _cm_flags = 0
+        ret flags
+    end
+
+    func _os_ports(): str:
+        ret _cm_scan()
+    end
+
+    func _os_is_open(id: str): bool:
+        ret _cm_find(id) >= 0
+    end
+
+    func _os_open(id: str): bool:
+        if _cm_find(id) >= 0:
+            ret true
+        end
+        item := _cm_look(id)
+        if item == (0 as u32):
+            ret false
+        end
+        _cm_tags++
+        incoming := id.StartsWith("in:")
+        if incoming and MIDIPortConnectSource(_cm_in, item, _cm_tags as i64 as void*) != 0:
+            ret false
+        end
+        _cm_files.Push(_CmFile { id = str.Clone(id), item = item, tag = _cm_tags, incoming = incoming })
+        ret true
+    end
+
+    func _os_close(id: str):
+        i := _cm_find(id)
+        if i >= 0:
+            _cm_drop(i)
+        end
+    end
+
+    func _os_take(): Vector<Message>:
+        mut out := Vector {} as Vector<Message>
+        each m in _cm_ready:
+            out.Push(m)
+        end
+        _cm_ready.Clear()
+        ret out
+    end
+
+    func _cm_packet(list: u8*, item: u32, bytes: Vector<u8>, at: int, n: int): bool:
+        (list as u32*)[0] = 1 as u32
+        list[12] = (n & 255) as u8
+        list[13] = (n >> 8) as u8
+        repeat n in k:
+            list[14 + k] = bytes[at + k]
+        end
+        ret MIDISend(_cm_out, item, list as void*) == 0
+    end
+
+    func _os_send(id: str, bytes: Vector<u8>): bool:
+        i := _cm_find(id)
+        if i < 0 or _cm_files[i].incoming:
+            ret false
+        end
+        list := mem.AllocateZeroed(1088 as u64) as u8*
+        item := _cm_files[i].item
+        mut at := 0
+        mut ok := true
+        until ok and at < bytes.Len():
+            mut stop := _msg_end(bytes, at)
+            if (bytes[at] as int) == 0xf0:
+                until ok and at < stop:
+                    n := stop - at > 1024 ? 1024 : stop - at
+                    ok = _cm_packet(list, item, bytes, at, n)
+                    at += n
+                end
+            else:
+                until stop < bytes.Len() and (bytes[stop] as int) != 0xf0 and _msg_end(bytes, stop) - at <= 1024:
+                    stop = _msg_end(bytes, stop)
+                end
+                ok = _cm_packet(list, item, bytes, at, stop - at)
+                at = stop
+            end
+        end
+        mem.Free(list as void*)
+        ret ok
+    end
+end

@@ -324,7 +324,7 @@ func _parse_basic_multiline(s: str, n: int, i: int, endpos &: int, err &: Error)
             p++
             continue
         end
-        if c < 32 and c != 9:
+        if (c < 32 and c != 9) or c == 127:
             _fail(
                 err,
                 ErrorKind.Syntax,
@@ -418,6 +418,16 @@ func _parse_basic_string(s: str, n: int, i: int, endpos &: int, err &: Error): s
             ret str.BufStr(sb)
         end
         if c == 10 or c == 13: break end
+        if (c < 32 and c != 9) or c == 127:
+            _fail(
+                err,
+                ErrorKind.Syntax,
+                "a control character is not allowed in a string",
+                p,
+                "toml.invalid_string"
+            )
+            ret ""
+        end
         if c == 92:
             if p + 1 >= n:
                 p = n
@@ -469,6 +479,16 @@ func _parse_literal_string(s: str, n: int, i: int, endpos &: int, err &: Error):
             ret _tsub(s, start, p - start)
         end
         if c == 10 or c == 13: break end
+        if (c < 32 and c != 9) or c == 127:
+            _fail(
+                err,
+                ErrorKind.Syntax,
+                "a control character is not allowed in a string",
+                p,
+                "toml.invalid_string"
+            )
+            ret ""
+        end
         p++
     end
     _unterminated(err, n, i, p)
@@ -575,6 +595,70 @@ func _looks_datetime(tok: str): bool:
         end
     end
     ret true
+end
+
+func _two_digits(bp: i8*, n: int, i: int): int:
+    if i + 1 >= n: ret -1 end
+    a := _ub(bp, i)
+    b := _ub(bp, i + 1)
+    if not _is_digit(a) or not _is_digit(b): ret -1 end
+    ret (a - 48) * 10 + (b - 48)
+end
+
+func _days_in(year: int, month: int): int:
+    if month == 2:
+        if (year % 4 == 0 and year % 100 != 0) or year % 400 == 0: ret 29 end
+        ret 28
+    end
+    if month == 4 or month == 6 or month == 9 or month == 11: ret 30 end
+    ret 31
+end
+
+func _datetime_ok(t: str): bool:
+    n := t.Len()
+    bp := _bp(t)
+    mut i := 0
+    mut has_date := false
+    if n >= 10 and _ub(bp, 4) == 45:
+        hi := _two_digits(bp, n, 0)
+        lo := _two_digits(bp, n, 2)
+        month := _two_digits(bp, n, 5)
+        day := _two_digits(bp, n, 8)
+        if hi < 0 or lo < 0 or month < 1 or month > 12 or _ub(bp, 7) != 45: ret false end
+        if day < 1 or day > _days_in(hi * 100 + lo, month): ret false end
+        has_date = true
+        i = 10
+        if i == n: ret true end
+        sep := _ub(bp, i)
+        if sep != 84 and sep != 116 and sep != 32: ret false end
+        i++
+    end
+    hour := _two_digits(bp, n, i)
+    minute := _two_digits(bp, n, i + 3)
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or i + 2 >= n or _ub(bp, i + 2) != 58:
+        ret false
+    end
+    i += 5
+    if i < n and _ub(bp, i) == 58:
+        sec := _two_digits(bp, n, i + 1)
+        if sec < 0 or sec > 60: ret false end
+        i += 3
+        if i < n and _ub(bp, i) == 46:
+            i++
+            start := i
+            until i < n and _is_digit(_ub(bp, i)): i++ end
+            if i == start: ret false end
+        end
+    end
+    if i == n: ret true end
+    if not has_date: ret false end
+    c := _ub(bp, i)
+    if (c == 90 or c == 122) and i + 1 == n: ret true end
+    if c != 43 and c != 45: ret false end
+    oh := _two_digits(bp, n, i + 1)
+    om := _two_digits(bp, n, i + 4)
+    if oh < 0 or oh > 23 or om < 0 or om > 59 or i + 3 >= n or _ub(bp, i + 3) != 58: ret false end
+    ret i + 6 == n
 end
 
 func _digits_ok(s: str, lo: int, hi: int, base: int): bool:
@@ -742,7 +826,23 @@ func _parse_value_d(s: str, n: int, i: int, endpos &: int, err &: Error, depth: 
             joined := tok + " " + clock
             mem.Free(tok as void*)
             mem.Free(clock as void*)
+            if not _datetime_ok(joined):
+                _fail_owned(
+                    err, ErrorKind.Syntax, "invalid date or time '" + joined + "'", p0,
+                    "toml.invalid_datetime"
+                )
+                mem.Free(joined as void*)
+                ret value.ValueNull()
+            end
             ret value.ValueString(joined)
+        end
+        if not _datetime_ok(tok):
+            _fail_owned(
+                err, ErrorKind.Syntax, "invalid date or time '" + tok + "'", p0,
+                "toml.invalid_datetime"
+            )
+            mem.Free(tok as void*)
+            ret value.ValueNull()
         end
         ret value.ValueString(tok)
     end
@@ -1002,11 +1102,12 @@ func _open_table(
     ret true
 end
 
-func _path_key(path: Vector<str>): str:
+func _pkey(path: Vector<str>, count: int, tag: int): str:
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    str.BufAppendChar(sb, tag)
     mut i := 0
-    until i < path.Len():
+    until i < count:
         k := path.Get(i)
         size_text := conv.FormatInt(k.Len() as i64)
         str.BufAppend(sb, size_text)
@@ -1017,6 +1118,22 @@ func _path_key(path: Vector<str>): str:
         i++
     end
     ret str.BufStr(sb)
+end
+
+func _mark(marks &: HashMap<str, bool>, path: Vector<str>, count: int, tag: int):
+    key := _pkey(path, count, tag)
+    if marks.Has(key):
+        mem.Free(key as void*)
+        ret
+    end
+    marks.Put(key, true)
+end
+
+func _marked(marks: HashMap<str, bool>, path: Vector<str>, count: int, tag: int): bool:
+    key := _pkey(path, count, tag)
+    found := marks.Has(key)
+    mem.Free(key as void*)
+    ret found
 end
 
 func _forget_below(defined &: HashMap<str, bool>, prefix: str):
@@ -1065,13 +1182,48 @@ func _header_closed(
     ret _end_of_line(s, n, q, "the table header", err)
 end
 
+func _reopen_fail(path: Vector<str>, what: str, start: int, err &: Error):
+    name := _dotted(path, path.Len())
+    _fail_owned(
+        err,
+        ErrorKind.AlreadyExists,
+        "the table [" + name + "] cannot be defined again: it is " + what,
+        start,
+        "toml.duplicate_table"
+    )
+    mem.Free(name as void*)
+end
+
 func _define_table(
-    defined &: HashMap<str, bool>, path: Vector<str>, is_array: bool, start: int, err &: Error
+    defined &: HashMap<str, bool>,
+    marks &: HashMap<str, bool>,
+    path: Vector<str>,
+    is_array: bool,
+    start: int,
+    err &: Error
 ): bool:
-    key := _path_key(path)
+    mut j := 1
+    until j <= path.Len():
+        if _marked(marks, path, j, 102):
+            _reopen_fail(path, "inside an inline table or a static array", start, err)
+            ret false
+        end
+        j++
+    end
+    if _marked(marks, path, path.Len(), 115):
+        _reopen_fail(path, "already defined by dotted keys", start, err)
+        ret false
+    end
+    key := _pkey(path, path.Len(), 100)
     if is_array:
         _forget_below(defined, key)
         mem.Free(key as void*)
+        skey := _pkey(path, path.Len(), 115)
+        _forget_below(marks, skey)
+        mem.Free(skey as void*)
+        fkey := _pkey(path, path.Len(), 102)
+        _forget_below(marks, fkey)
+        mem.Free(fkey as void*)
         ret true
     end
     if defined.Has(key):
@@ -1098,6 +1250,7 @@ func _read_header(
     start: int,
     defined &: HashMap<str,
     bool>,
+    marks &: HashMap<str, bool>,
     cur_path &: Vector<str>,
     err &: Error
 ): int:
@@ -1114,7 +1267,7 @@ func _read_header(
     if err.message != "" or not _header_closed(
         s, n, start, hend, is_array, q, err
     ) or not _define_table(
-        defined, path, is_array, start, err
+        defined, marks, path, is_array, start, err
     ) or not _open_table(
         root, path, 0, is_array, start, err
     ):
@@ -1127,7 +1280,13 @@ func _read_header(
 end
 
 func _read_pair(
-    root &: value.Value, text: str, n: int, p &: int, cur_path: Vector<str>, err &: Error
+    root &: value.Value,
+    text: str,
+    n: int,
+    p &: int,
+    cur_path: Vector<str>,
+    marks &: HashMap<str, bool>,
+    err &: Error
 ): bool:
     bp := _bp(text)
     kstart := p
@@ -1162,10 +1321,17 @@ func _read_pair(
     each seg in keypath:
         full.Push(seg)
     end
+    container := value.IsObject(v) or value.IsArray(v)
     if not _end_of_line(text, n, vend, "the value", err) or not _put(root, full, 0, v, kstart, err):
         _drop_tree(v)
         ret false
     end
+    mut depth := cur_path.Len() + 1
+    until depth < full.Len():
+        _mark(marks, full, depth, 115)
+        depth++
+    end
+    if container: _mark(marks, full, full.Len(), 102) end
     p = _skip_loose(text, n, vend)
     ret true
 end
@@ -1179,20 +1345,25 @@ func _decode(text: str, err &: Error): value.Value:
     mut p := _skip_loose(text, n, start)
     mut cur_path := Vector {} as Vector<str>
     mut defined := HashMap {} as HashMap<str, bool>
+    mut marks := HashMap {} as HashMap<str, bool>
     until p < n:
         if _ub(bp, p) == 91:
-            q := _read_header(root, text, n, p, defined, cur_path, err)
+            q := _read_header(root, text, n, p, defined, marks, cur_path, err)
             if err.message != "": break end
             p = _skip_loose(text, n, q)
             continue
         end
-        if not _read_pair(root, text, n, p, cur_path, err): break end
+        if not _read_pair(root, text, n, p, cur_path, marks, err): break end
     end
     _drop_path(cur_path)
     each k, _ in defined:
         mem.Free(k as void*)
     end
     defined.Free()
+    each k, _ in marks:
+        mem.Free(k as void*)
+    end
+    marks.Free()
     if err.message != "":
         _drop_tree(root)
         ret value.ValueNull()

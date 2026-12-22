@@ -45,6 +45,10 @@ extern int sqlite3_column_count(sqlite3_stmt *);
 extern const unsigned char *sqlite3_column_text(sqlite3_stmt *, int);
 extern const char *sqlite3_column_name(sqlite3_stmt *, int);
 extern int sqlite3_column_type(sqlite3_stmt *, int);
+extern int sqlite3_bind_parameter_count(sqlite3_stmt *);
+extern const char *sqlite3_bind_parameter_name(sqlite3_stmt *, int);
+extern int sqlite3_bind_text(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+extern int sqlite3_bind_null(sqlite3_stmt *, int);
 extern int sqlite3_changes(sqlite3 *);
 extern long long sqlite3_last_insert_rowid(sqlite3 *);
 extern const char *sqlite3_errmsg(sqlite3 *);
@@ -148,7 +152,8 @@ const char *PQerrorMessage(void *conn)
     return c ? c->errbuf : "";
 }
 
-void *PQexec(void *conn, const char *query)
+static void *mock_run(void *conn, const char *query, int count, const char *const *vals,
+                      const unsigned char *nulls)
 {
     PgConn *c = (PgConn *)conn;
     sqlite3_stmt *st = 0;
@@ -164,6 +169,23 @@ void *PQexec(void *conn, const char *query)
         r = mock_result_new(PGRES_FATAL_ERROR);
         if (r) snprintf(r->errbuf, sizeof(r->errbuf), "%s", c->errbuf);
         return r;
+    }
+
+    if (vals) {
+        int np = sqlite3_bind_parameter_count(st), k;
+        for (k = 1; k <= np; k++) {
+            const char *nm = sqlite3_bind_parameter_name(st, k);
+            int at = (nm && nm[0] == '$') ? atoi(nm + 1) - 1 : k - 1;
+            if (at < 0 || at >= count) {
+                snprintf(c->errbuf, sizeof(c->errbuf), "bind parameter out of range");
+                sqlite3_finalize(st);
+                r = mock_result_new(PGRES_FATAL_ERROR);
+                if (r) snprintf(r->errbuf, sizeof(r->errbuf), "%s", c->errbuf);
+                return r;
+            }
+            if (nulls[at]) sqlite3_bind_null(st, k);
+            else sqlite3_bind_text(st, k, vals[at], -1, (void (*)(void *))-1);
+        }
     }
 
     ncols = sqlite3_column_count(st);
@@ -213,6 +235,17 @@ void *PQexec(void *conn, const char *query)
     sqlite3_finalize(st);
     snprintf(r->cmdtuples, sizeof(r->cmdtuples), "%d", r->ntuples);
     return r;
+}
+
+void *PQexec(void *conn, const char *query)
+{
+    return mock_run(conn, query, 0, 0, 0);
+}
+
+void *PQexecArgs(void *conn, const char *query, int count, const char *const *vals,
+                 const unsigned char *nulls)
+{
+    return mock_run(conn, query, count, vals, nulls);
 }
 
 int PQresultStatus(void *res)

@@ -14,7 +14,7 @@ include lp "../langpack.salam"
 
 mut g_lay_sp_comps := Vector {} as Vector<str>
 mut g_lay_known_comps := Vector {} as Vector<str>
-mut g_lay_res_comps := Vector {} as Vector<str>
+mut g_lay_res_comps := HashMap {} as HashMap<str, bool>
 mut g_lay_res_on := false
 
 mut g_lay_pkg_names := Vector {} as Vector<str>
@@ -438,26 +438,22 @@ func lay_resolve_walk(a &: at.Ast, nid: int, stack &: Vector<int>):
 end
 
 func lay_res_is_comp(name: str): bool:
-    each c in g_lay_res_comps:
-        if str.Equals(c, name):
-            ret true
-        end
-    end
-    ret false
+    ret g_lay_res_comps.Has(name)
 end
 
 func lay_res_collect_comps(a &: at.Ast):
-    g_lay_res_comps.Clear()
+    g_lay_res_comps.Free()
+    g_lay_res_comps = HashMap {} as HashMap<str, bool>
     if not g_lay_res_on:
         ret
     end
-    repeat at.Count(a) in i:
-        if at.KindOf(a, i) == at.AST_LAYOUT_COMPONENT:
-            g_lay_res_comps.Push(at.Get(a, i).name)
+    each id in a.components:
+        if at.IsComponent(a, id):
+            g_lay_res_comps.Put(at.Get(a, id).name, true)
         end
     end
     each kn in g_lay_known_comps:
-        g_lay_res_comps.Push(kn)
+        g_lay_res_comps.Put(kn, true)
     end
 end
 
@@ -952,6 +948,14 @@ func lay_size_token(t: str): bool:
     ) or css_is_dim(t, "%") or (lay_is_float(t) and not str.Equals(t, ""))
 end
 
+func lay_text_style_kind(prop: int): bool:
+    if prop < 0:
+        ret false
+    end
+    k := style.Info(prop).kind
+    ret k == style.KIND_SHAPE or k == style.KIND_NAME
+end
+
 func lay_quoted_size(text: str): bool:
     vt := str.Trim(text)
     if lay_size_token(vt):
@@ -1156,7 +1160,7 @@ func lay_check_style_attr(
     if lay_native_target() and str.IndexOf(text, char_from_code(2)) >= 0:
         ret true
     end
-    if quoted and lay_quoted_size(text):
+    if quoted and lay_quoted_size(text) and not lay_text_style_kind(sa.prop):
         serr(
             s,
             18,
@@ -1208,11 +1212,10 @@ func lay_check_style_attr(
             s,
             18,
             span_of(a, vid),
-            co.Format3(
-                i18.Tr("invalid value for '%s': '%s' is not %s"),
+            co.Format2(
+                i18.Tr("invalid value for '%s': %s"),
                 co.ArgStr(name),
-                co.ArgStr(text),
-                co.ArgStr(style.Error(sa.prop, text))
+                co.ArgStr(StyleAttrErrorDetail(sa.prop, text))
             )
         )
         ret true
@@ -1554,6 +1557,12 @@ func lay_check_attr_text(
     s &: Sema, a &: at.Ast, aid: int, ei: int, ai: int, key: str, v: str
 ): bool:
     av := g_lay_attrs.Get(ai)
+    if (av.vtype == VT_URL or av.vtype == VT_ABS_URL) and str.Len(v) == 0:
+        vn := at.Get(a, at.Get(a, aid).a)
+        if vn.kind == at.AST_LITERAL and vn.synthetic:
+            ret true
+        end
+    end
     if (av.vtype == VT_URL or av.vtype == VT_ABS_URL) and lay_url_runs_code(v):
         serr(
             s,
@@ -1990,8 +1999,8 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             )
         )
     end
-    if str.Len(klass) > 0 and decls.Len() > 0 and not str.Equals(
-        e.generator, "media"
+    if str.Len(klass) > 0 and decls.Len() > 0 and not lay_wrap_generator(
+        e.generator
     ) and not str.Equals(
         e.generator, "global"
     ):
@@ -2274,6 +2283,10 @@ func lay_check_children(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         lay_check_attrs(s, a, cid, ei, ck)
         if str.Equals(e.generator, "font_face"):
             lay_check_font(s, a, cid)
+        end
+        lay_check_at_rule(s, a, cid, ei, e.generator)
+        if LayoutAtRuleGenerator(e.generator):
+            lay_check_typed_rule(s, a, cid, e.generator)
         end
         lay_check_repeat(s, a, cid, lay_elem_display(ei))
         if str.Equals(e.unique, "parent"):

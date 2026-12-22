@@ -56,6 +56,16 @@ func feature_line(name: str): str:
     ret `    <uses-feature android:name="android.hardware.` + name + `" android:required="false" />`
 end
 
+func speech_queries(): str:
+    ret `    <queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>` +
+        `<intent><action android:name="android.speech.RecognitionService" /></intent></queries>`
+end
+
+func player_service(): str:
+    ret `        <service android:name="ir.salamlang.host.PlayerService" android:exported="false" ` +
+        `android:foregroundServiceType="mediaPlayback" />`
+end
+
 func declare(m &: Manifest, name: str, extra: str = ""):
     if not m.Has("permission." + name + `"`):
         m.Insert(PERMISSION + "INTERNET", permission_line(name, extra), true)
@@ -78,14 +88,31 @@ func declare_used(m &: Manifest, calls: Calls):
     if calls.Uses("location_request") or calls.Uses("location_watch"):
         declare_location(m)
     end
-    if calls.Uses("auth_request"):
+    if calls.Uses("auth_request") or calls.UsesAny("keystore_create keystore_sign keystore_can_confirm"):
         declare(m, "USE_BIOMETRIC")
     end
-    if calls.Uses("network"):
+    if calls.Uses("transfer_upload"):
+        declare(m, "RECEIVE_BOOT_COMPLETED")
+        declare(m, "RUN_USER_INITIATED_JOBS")
+    end
+    if calls.Uses("network") or calls.Uses("system_read"):
         declare(m, "ACCESS_NETWORK_STATE")
     end
     if calls.Uses("notify"):
         declare(m, "POST_NOTIFICATIONS")
+    end
+    if calls.Uses("telephony_sims_request") or calls.Uses("telephony_calls_start"):
+        declare(m, "READ_PHONE_STATE")
+    end
+    if calls.Uses("telephony_send_sms"):
+        declare(m, "SEND_SMS")
+    end
+    if calls.Uses("telephony_ussd"):
+        declare(m, "CALL_PHONE")
+    end
+    if (calls.Uses("telephony_send_sms") or calls.Uses("telephony_ussd")) and
+        not m.Has(`android.hardware.telephony"`):
+        m.Insert(PERMISSION + "INTERNET", feature_line("telephony"), true)
     end
     if calls.Uses("contacts"):
         declare(m, "READ_CONTACTS")
@@ -106,11 +133,20 @@ func declare_used(m &: Manifest, calls: Calls):
             m.Insert(PERMISSION + `NFC"`, feature_line("nfc"), true)
         end
     end
-    if calls.Uses("audio_capture_start"):
+    if calls.Uses("audio_capture_start") or calls.Uses("speech_listen"):
         declare(m, "RECORD_AUDIO")
+    end
+    if calls.Uses("speech_info") or calls.Uses("speech_speak") or calls.Uses("speech_listen") or calls.Uses("speech_text"):
+        m.Insert("<application", speech_queries(), false)
     end
     if calls.Uses("audio_capture_start") or calls.Uses("audio_play_start"):
         declare(m, "MODIFY_AUDIO_SETTINGS")
+    end
+    if calls.Uses("session_start"):
+        declare(m, "WAKE_LOCK")
+        declare(m, "FOREGROUND_SERVICE")
+        declare(m, "FOREGROUND_SERVICE_MEDIA_PLAYBACK")
+        m.Insert("</application>", player_service(), false)
     end
     if calls.Uses("files_gallery"):
         declare(m, "WRITE_EXTERNAL_STORAGE", ` android:maxSdkVersion="28"`)
@@ -175,6 +211,35 @@ func link_filters(job: Job): str:
     ret out
 end
 
+func share_filter(action: str, types: Vector<str>): str:
+    mut out := `<intent-filter><action android:name="android.intent.action.` + action +
+        `" /><category android:name="android.intent.category.DEFAULT" />`
+    each name in types:
+        out += `<data android:mimeType="` + name + `" />`
+    end
+    ret out + "</intent-filter>"
+end
+
+func declare_tv(m &: Manifest, job: Job):
+    m.Insert(
+        "android.intent.category.LAUNCHER",
+        `                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />`,
+        true
+    )
+    m.Insert(
+        PERMISSION + "INTERNET",
+        `    <uses-feature android:name="android.software.leanback" android:required="false" />` + "\n" +
+            `    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />`,
+        true
+    )
+    if job.Has("icon"):
+        m.Replace(
+            `android:label="@string/app_name"`,
+            `android:label="@string/app_name" android:banner="@mipmap/ic_launcher"`
+        )
+    end
+end
+
 func EditManifest(job: Job, path: str, calls: Calls):
     mut m := Manifest { lines = str.Replace(os.ReadFile(path), "\r", "").Split("\n") }
     orient := job.Get("orientation")
@@ -194,6 +259,13 @@ func EditManifest(job: Job, path: str, calls: Calls):
     filters := link_filters(job)
     if filters.Len() > 0:
         m.Insert("</activity>", filters, false)
+    end
+    if job.shares.Len() > 0:
+        shares := share_filter("SEND", job.shares) + share_filter("SEND_MULTIPLE", job.shares)
+        m.Insert("</activity>", shares, false)
+    end
+    if job.Has("tv") and job.Get("tv") != "false":
+        declare_tv(m, job)
     end
     declare_used(m, calls)
     declare_asked(m, job.perms)

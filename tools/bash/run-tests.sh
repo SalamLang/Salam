@@ -305,6 +305,22 @@ EOF_AMSGS
                 return
             fi
         done
+        case "$name" in
+        api | apirpc)
+            for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
+                if [ ! -f "$proj/$need" ]; then
+                    echo "FAIL $label (init wrote no $need)"
+                    rm -rf "$jobdir"
+                    return
+                fi
+            done
+            if ! grep -q 'HOST=0.0.0.0' "$proj/Dockerfile" || ! grep -q 'docker compose up' "$proj/README.md"; then
+                echo "FAIL $label (Dockerfile does not bind 0.0.0.0 or README does not name docker compose)"
+                rm -rf "$jobdir"
+                return
+            fi
+            ;;
+        esac
         mkdir -p "$jobdir/kept/.git"
         : >"$jobdir/kept/readme.txt"
         : >"$jobdir/kept/LICENSE"
@@ -874,8 +890,10 @@ EOF_LNOTS
             pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
+            prn=
+            grep -qE '^// NO-RENAME' "$f" && prn=1
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            SALAM_NO_RENAME="$prn" "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
@@ -1253,7 +1271,11 @@ if want api; then
         if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then
             add_job script "api/$lang/memory" "tools/bash/test-api-rss.sh" "$lang" "tests/$lang/api/memory.out"
         fi
+        if [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d std/net/api ]; then
+            add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
+        fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
+        [ -d std/net/api ] && add_job script "api/$lang/fields" "tools/bash/test-api-fields.sh" "$lang" "tests/$lang/api/fields.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .out)
@@ -1295,11 +1317,20 @@ if want testcmd; then
 fi
 
 if want tools; then
+    add_job script "tools/en/authsession-web" "tools/bash/test-authsession-web.sh" "en" "tests/en/webauth/flow.out"
+    add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
+    add_job script "tools/en/diag-hints" "tools/bash/test-diag-hints.sh" "en" "tests/en/tools/diag_hints.out"
+    add_job script "tools/fa/diag-hints" "tools/bash/test-diag-hints.sh" "fa" "tests/fa/tools/diag_hints.out"
+    add_job script "tools/en/many-locals" "tools/bash/test-many-locals.sh" "en" "tests/en/tools/many_locals.out"
+    add_job script "tools/fa/many-locals" "tools/bash/test-many-locals.sh" "fa" "tests/fa/tools/many_locals.out"
+    add_job script "tools/en/many-arms" "tools/bash/test-many-arms.sh" "en" "tests/en/tools/many_arms.out"
+    add_job script "tools/fa/many-arms" "tools/bash/test-many-arms.sh" "fa" "tests/fa/tools/many_arms.out"
+    add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"
@@ -1321,6 +1352,8 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/build-busy" "tools/bash/test-build-busy.sh" "en" "tests/en/tools/build_busy.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/fa/build-busy" "tools/bash/test-build-busy.sh" "fa" "tests/fa/tools/build_busy.out"
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"
     add_job script "tools/en/bind" "tools/bash/test-bind.sh" "en" "tests/en/tools/bind.out"
     add_job script "tools/en/build-cache" "tools/bash/test-build-cache.sh" "en" "tests/en/tools/build_cache.out"
@@ -1336,6 +1369,12 @@ if want tools; then
     fi
     add_job script "tools/en/platform-entry" "tools/bash/test-platform-entry.sh" "en" "tests/en/tools/platform_entry.out"
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
+    add_job script "tools/en/project-features" "tools/bash/test-project-features.sh" "en" "tests/en/tools/project_features.out"
+    add_job script "tools/fa/project-features" "tools/bash/test-project-features.sh" "fa" "tests/fa/tools/project_features.out"
+    add_job script "tools/en/project-feature-files" "tools/bash/test-project-feature-files.sh" "en" "tests/en/tools/project_feature_files.out"
+    add_job script "tools/fa/project-feature-files" "tools/bash/test-project-feature-files.sh" "fa" "tests/fa/tools/project_feature_files.out"
+    add_job script "tools/en/optional-deps" "tools/bash/test-optional-deps.sh" "en" "tests/en/tools/optional_deps.out"
+    add_job script "tools/fa/optional-deps" "tools/bash/test-optional-deps.sh" "fa" "tests/fa/tools/optional_deps.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     case "$(uname -s 2>/dev/null)" in
     Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;
@@ -1360,12 +1399,40 @@ if want crash && [ "$(uname -s 2>/dev/null)" = Linux ] && command -v python3 >/d
     esac
 fi
 
+if want ssr; then
+    for lang in $LANGS; do
+        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
+    done
+fi
+
 if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
+        add_job script "ssr/$lang/static" "tools/bash/test-ssr-static.sh" "$lang" "tests/$lang/ssr/static.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
+        add_job script "ssr/$lang/forms" "tools/bash/test-ssr-forms.sh" "$lang" "tests/$lang/ssr/forms.out"
+        add_job script "ssr/$lang/sitemap" "tools/bash/test-ssr-sitemap.sh" "$lang" "tests/$lang/ssr/sitemap.out"
+        add_job script "ssr/$lang/routes" "tools/bash/test-ssr-routes.sh" "$lang" "tests/$lang/ssr/routes.out"
+        add_job script "ssr/$lang/assets" "tools/bash/test-ssr-assets.sh" "$lang" "tests/$lang/ssr/assets.out"
+        add_job script "ssr/$lang/headers" "tools/bash/test-ssr-headers.sh" "$lang" "tests/$lang/ssr/headers.out"
+        add_job script "ssr/$lang/csp" "tools/bash/test-ssr-csp.sh" "$lang" "tests/$lang/ssr/csp.out"
+        add_job script "ssr/$lang/cache" "tools/bash/test-ssr-cache.sh" "$lang" "tests/$lang/ssr/cache.out"
+        add_job script "ssr/$lang/stream" "tools/bash/test-ssr-stream.sh" "$lang" "tests/$lang/ssr/stream.out"
+        add_job script "ssr/$lang/early" "tools/bash/test-ssr-early.sh" "$lang" "tests/$lang/ssr/early.out"
+        if [ -n "${SALAM_PW:-}" ] && [ -x "${SALAM_CHROME:-}" ] && command -v node >/dev/null 2>&1; then
+            add_job script "ssr/$lang/csp-browser" "tools/bash/test-ssr-csp-browser.sh" "$lang" "tests/$lang/ssr/csp_browser.out"
+        fi
+        add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+        add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
+        add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
+        add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"
+        add_job script "ssr/$lang/layout-value-memory" "tools/bash/test-layout-value-memory.sh" "$lang" "tests/$lang/ssr/layout_value_memory.out"
+        if command -v python3 >/dev/null 2>&1; then
+            add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"
+            add_job script "ssr/$lang/serve-render-public" "tools/bash/test-serve-render-public.sh" "$lang" "tests/$lang/ssr/serve_render_public.out"
+        fi
     done
     add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
     add_job script "ssr/en/range" "tools/bash/test-ssr-range.sh" "en" "tests/en/ssr/range.out"
@@ -1408,7 +1475,9 @@ fi
 if want ui && [ "$HOST_OS" = linux ]; then
     case "$HOST_ARCH:$LANGS" in
     x64:*en*)
+        add_job script "ui/en/web_diag_source" "tools/bash/test-web-diag-source.sh" "en" "tests/en/ui/web_diag_source.out"
         add_job script "ui/en/web_build_time" "tools/bash/test-web-build-time.sh" "en" "tests/en/ui/web_build_time.out"
+        add_job script "ui/en/web_output_dir" "tools/bash/test-web-output-dir.sh" "en" "tests/en/ui/web_output_dir.out"
         ;;
     esac
 fi
@@ -1471,8 +1540,8 @@ x11_available() {
 
 alsa_available() {
     [ "$HOST_OS" = linux ] || return 1
-    for dir in /sbin /usr/sbin ""; do
-        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    for ldir in /sbin /usr/sbin ""; do
+        "${ldir:+$ldir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
     done
     return 1
 }
@@ -1573,7 +1642,7 @@ if want general; then
             fi
             add_job build "general/$lang/$name" "$f" "$lang" "$exp" "${def:--}"
             case "$HOST_OS:$name" in
-            linux:operand_order* | linux:zeroed_str*)
+            linux:operand_order* | linux:zeroed_str* | linux:pkg_array_const* | linux:pkg_name_shadow*)
                 if command -v clang >/dev/null 2>&1; then
                     add_job build "general/$lang/$name/clang" "$f" "$lang" "$exp" "${def:+$def }--backend=c --cc=clang"
                 fi

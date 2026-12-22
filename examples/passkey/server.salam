@@ -1,0 +1,248 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import conv
+import crypto
+import encoding.json
+import fs
+import mem
+import net.http
+import net.http.session
+import net.router
+import net.webauthn
+import os
+import str
+import sync
+import time
+
+const APP_CALLBACK := "salampasskey://signed-in"
+
+mut cfg := webauthn.Config {}
+mut accounts := Vector {} as Vector<Account>
+mut codes := Vector {} as Vector<AppCode>
+mut lock := sync.Mutex {}
+mut site := ""
+
+struct Account:
+    pub name: str = ""
+    pub passkey: webauthn.Credential = webauthn.Credential {}
+end
+
+struct AppCode:
+    pub code: str = ""
+    pub proof: str = ""
+    pub name: str = ""
+    pub expires: i64 = 0
+end
+
+func env(name: str, fallback: str): str:
+    value := os.Env(name)
+    ret value == "" ? fallback : value
+end
+
+func find_name(name: str): int:
+    each i, account in accounts:
+        if account.name == name:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func find_passkey(id: str): int:
+    each i, account in accounts:
+        if account.passkey.id == id:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func refuse(h: i64, status: int, why: str):
+    http.SetStatus(h, status)
+    http.Json(h, "{" + json.Member("error", why) + "}")
+end
+
+func signed_in(h: i64, name: str):
+    mut s := session.Start(h)
+    session.Regenerate(h, s)
+    session.SetValue(s, "user", str.Clone(name))
+    session.Save(s)
+    http.Json(h, "{" + json.Member("name", name) + "}")
+end
+
+func home(h: i64):
+    http.Html(h, site)
+end
+
+func register_options(h: i64):
+    name := http.Query(h, "name")
+    if name.Len() < 1 or name.Len() > 40:
+        refuse(h, 400, "give a name of 1 to 40 bytes")
+        ret
+    end
+    sync.Lock(lock)
+    taken := find_name(name) >= 0
+    sync.Unlock(lock)
+    if taken:
+        refuse(h, 409, "this name is taken")
+        ret
+    end
+    challenge := webauthn.NewChallenge()
+    user := webauthn.User { id = crypto.RandomHex(16), name = name }
+    try:
+        options := try webauthn.RegistrationOptions(cfg, user, challenge, Vector {} as Vector<str>)
+        mut s := session.Start(h)
+        session.SetValue(s, "register", challenge)
+        session.SetValue(s, "name", str.Clone(name))
+        session.Save(s)
+        http.Json(h, options)
+    catch e:
+        refuse(h, 500, e.message)
+    end
+end
+
+func register(h: i64):
+    mut s := session.Start(h)
+    challenge := session.Value(s, "register")
+    name := session.Value(s, "name")
+    session.DeleteValue(s, "register")
+    session.Save(s)
+    try:
+        passkey := try webauthn.VerifyRegistration(cfg, challenge, http.Body(h))
+        sync.Lock(lock)
+        free := find_name(name) < 0 and find_passkey(passkey.id) < 0
+        if free:
+            accounts.Push(Account { name = str.Clone(name), passkey = passkey })
+        end
+        sync.Unlock(lock)
+        if free:
+            signed_in(h, name)
+        else:
+            refuse(h, 409, "this name is taken")
+        end
+    catch e:
+        refuse(h, 400, e.message)
+    end
+end
+
+func sign_in_options(h: i64):
+    challenge := webauthn.NewChallenge()
+    try:
+        options := try webauthn.SignInOptions(cfg, challenge, Vector {} as Vector<str>)
+        mut s := session.Start(h)
+        session.SetValue(s, "sign_in", challenge)
+        session.Save(s)
+        http.Json(h, options)
+    catch e:
+        refuse(h, 500, e.message)
+    end
+end
+
+func sign_in(h: i64):
+    mut s := session.Start(h)
+    challenge := session.Value(s, "sign_in")
+    session.DeleteValue(s, "sign_in")
+    session.Save(s)
+    try:
+        id := try webauthn.CredentialIdOf(http.Body(h))
+        sync.Lock(lock)
+        at := find_passkey(id)
+        mut account := Account {}
+        if at >= 0:
+            account = accounts[at]
+        end
+        sync.Unlock(lock)
+        if at < 0:
+            refuse(h, 400, "this passkey is not registered here")
+            ret
+        end
+        done := try webauthn.VerifySignIn(cfg, challenge, account.passkey, http.Body(h))
+        sync.Lock(lock)
+        accounts[at].passkey.sign_count = done.sign_count
+        accounts[at].passkey.backed_up = done.backed_up
+        sync.Unlock(lock)
+        signed_in(h, account.name)
+    catch e:
+        refuse(h, 400, e.message)
+    end
+end
+
+func app_code(h: i64):
+    s := session.Start(h)
+    name := session.Value(s, "user")
+    proof := json.Get(http.Body(h), "proof")
+    defer mem.Free(proof as void*)
+    if name == "" or proof.Len() != 64:
+        refuse(h, 403, "sign in first")
+        ret
+    end
+    code := crypto.RandomHex(16)
+    sync.Lock(lock)
+    codes.Push(AppCode { code = code, proof = str.Clone(proof), name = str.Clone(name), expires = time.MonoMillis() + (60000 as i64) })
+    sync.Unlock(lock)
+    http.Json(h, "{" + json.Member("url", APP_CALLBACK + "?code=" + code) + "}")
+end
+
+func app_exchange(h: i64):
+    code := json.Get(http.Body(h), "code")
+    proof := crypto.Sha256Hex(json.Get(http.Body(h), "verifier"))
+    mut name := ""
+    sync.Lock(lock)
+    mut i := 0
+    until i < codes.Len():
+        found := codes[i].code == code
+        if found and codes[i].proof == proof and time.MonoMillis() < codes[i].expires:
+            name = codes[i].name
+        end
+        if found or time.MonoMillis() >= codes[i].expires:
+            codes.RemoveAt(i)
+        else:
+            i++
+        end
+    end
+    sync.Unlock(lock)
+    if name == "":
+        refuse(h, 403, "the code is not valid")
+        ret
+    end
+    http.Json(h, "{" + json.Member("name", name) + "}")
+end
+
+func main:
+    port := conv.AtoiOr(env("PORT", "8080"), 8080)
+    origin := env("ORIGIN", "http://localhost:" + port)
+    cfg = webauthn.Config { rp_id = env("RP_ID", "localhost"), rp_name = "Salam passkey example" }
+    cfg.origins.Push(origin)
+    site = fs.ReadText("web.html")
+    if site == "":
+        println "build the page first: salam build --platform=web --inline web.salam --output=web.html"
+        ret 1
+    end
+    lock = sync.NewMutex()
+    session.Configure("sid", 3600, origin.StartsWith("https://"), "Lax")
+    mut r := router.NewRouter()
+    router.Get(r, "/", home)
+    router.Get(r, "/passkey/register/options", register_options)
+    router.Post(r, "/passkey/register", register)
+    router.Get(r, "/passkey/sign-in/options", sign_in_options)
+    router.Post(r, "/passkey/sign-in", sign_in)
+    router.Post(r, "/app/code", app_code)
+    router.Post(r, "/app/exchange", app_exchange)
+    mut server := http.NewServer(port)
+    http.SetHost(server, "127.0.0.1")
+    http.SetMaxBodyBytes(65536)
+    http.Use(server, r)
+    println "open " + origin
+    http.Run(server)
+end

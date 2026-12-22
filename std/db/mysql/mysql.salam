@@ -19,6 +19,7 @@ import str
 import conv
 import mem
 import db
+import db.sql
 
 mut _connect_error := ""
 
@@ -44,6 +45,14 @@ pub struct Database:
             ret false
         end
         ret _my_ping(this.handle) == 0
+    end
+
+    @en "SetTimeout"
+    @fa "تنظیم مهلت"
+    pub func SetTimeout(ms: int):
+        if this.handle != null:
+            _my_set_timeout(this.handle, ms)
+        end
     end
 
     @en "Exec"
@@ -74,6 +83,69 @@ pub struct Database:
         ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        if this.handle == null:
+            ret -1
+        end
+        if _my_query_args(this.handle, query, args) != 0:
+            ret -1
+        end
+        res := _my_store_result(this.handle)
+        if res != null:
+            _my_free_result(res)
+        end
+        ret 0
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Result { handle = null })
+        end
+        if _my_query_args(this.handle, query, args) != 0:
+            ret db.FreshRows(Result { handle = null })
+        end
+        ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
+    end
+
+    @en "StreamArgs"
+    @fa "پرسمان جریانی با مقدارها"
+    pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Stream { handle = null })
+        end
+        ret db.FreshRows(Stream { handle = _my_stream_open(this.handle, query, args) })
+    end
+
+    @en "ExecArgsTimeout"
+    @fa "اجرای مهلت دار با مقدارها"
+    pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
+        if this.handle == null:
+            ret -1
+        end
+        before := _my_get_timeout(this.handle)
+        _my_set_timeout(this.handle, ms)
+        rc := this.ExecArgs(query, args)
+        _my_set_timeout(this.handle, before)
+        ret rc
+    end
+
+    @en "QueryArgsTimeout"
+    @fa "پرسمان مهلت دار با مقدارها"
+    pub func QueryArgsTimeout(query: str, args: sql.Args, ms: int): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Result { handle = null })
+        end
+        before := _my_get_timeout(this.handle)
+        _my_set_timeout(this.handle, ms)
+        r := this.QueryArgs(query, args)
+        _my_set_timeout(this.handle, before)
+        ret r
+    end
+
     @en "Begin"
     @fa "شروع تراکنش"
     pub func Begin(): dyn db.Tx:
@@ -81,6 +153,15 @@ pub struct Database:
             ret db.FreshTx(Txn { handle = null })
         end
         ret db.FreshTx(Txn { handle = this.handle })
+    end
+
+    @en "BeginArgs"
+    @fa "شروع تراکنش مقداردار"
+    pub func BeginArgs(): dyn db.ArgsTx:
+        if this.Exec("START TRANSACTION") != 0:
+            ret db.FreshArgsTx(Txn { handle = null })
+        end
+        ret db.FreshArgsTx(Txn { handle = this.handle })
     end
 
     @en "LastInsertId"
@@ -151,6 +232,12 @@ pub struct Result:
         ret this.row != null
     end
 
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
+        ret false
+    end
+
     @en "ColumnCount"
     @fa "تعداد ستون"
     pub func ColumnCount(): int:
@@ -214,8 +301,22 @@ pub struct Result:
         if cell == 0:
             ret 0
         end
-        ret _my_int(cell as void* as str)
+        ret _my_int(this.handle, cell as void* as str)
     end
+
+    @en "UInt64"
+    @fa "طبیعی۶۴"
+    pub func UInt64(col: int): u64:
+        cell := _cell(Result { handle = this.handle, row = this.row }, col)
+        if cell == 0:
+            ret 0
+        end
+        ret _my_uint(this.handle, cell as void* as str)
+    end
+
+    @en "Overflowed"
+    @fa "سرریز شده"
+    pub func Overflowed(): bool: ret _my_res_overflowed(this.handle) end
 
     @en "Float"
     @fa "عدد اعشار"
@@ -235,6 +336,103 @@ pub struct Result:
             ret -1
         end
         _my_free_result(this.handle)
+        this.handle = null
+        ret 0
+    end
+end
+
+@en "Stream"
+@fa "ردیف های جریانی"
+pub struct Stream:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Ok"
+    @fa "معتبر"
+    pub func Ok(): bool: ret this.handle != null end
+
+    @en "Next"
+    @fa "بعدی"
+    pub func Next(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret _my_stream_next(this.handle)
+    end
+
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret _my_stream_failed(this.handle)
+    end
+
+    @en "ColumnCount"
+    @fa "تعداد ستون"
+    pub func ColumnCount(): int:
+        row := _stream_view(this.handle)
+        ret row.ColumnCount()
+    end
+
+    @en "ColumnName"
+    @fa "نام ستون"
+    pub func ColumnName(col: int): str:
+        row := _stream_view(this.handle)
+        ret row.ColumnName(col)
+    end
+
+    @en "ColumnType"
+    @fa "نوع ستون"
+    pub func ColumnType(col: int): int:
+        row := _stream_view(this.handle)
+        ret row.ColumnType(col)
+    end
+
+    @en "IsNull"
+    @fa "خالی است"
+    pub func IsNull(col: int): bool:
+        row := _stream_view(this.handle)
+        ret row.IsNull(col)
+    end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(col: int): str:
+        row := _stream_view(this.handle)
+        ret row.Text(col)
+    end
+
+    @en "Int"
+    @fa "عدد صحیح"
+    pub func Int(col: int): int:
+        row := _stream_view(this.handle)
+        ret row.Int(col)
+    end
+
+    @en "Int64"
+    @fa "عدد صحیح۶۴"
+    pub func Int64(col: int): i64:
+        row := _stream_view(this.handle)
+        ret row.Int64(col)
+    end
+
+    @en "Float"
+    @fa "عدد اعشار"
+    pub func Float(col: int): f64:
+        row := _stream_view(this.handle)
+        ret row.Float(col)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(): int:
+        if this.handle == null:
+            ret -1
+        end
+        _my_stream_close(this.handle)
         this.handle = null
         ret 0
     end
@@ -265,6 +463,27 @@ pub struct Txn:
         ret d.Query(sql)
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        d := Database { handle = this.handle }
+        ret d.ExecArgs(query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        d := Database { handle = this.handle }
+        ret d.QueryArgs(query, args)
+    end
+
+    @en "StreamArgs"
+    @fa "پرسمان جریانی با مقدارها"
+    pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+        d := Database { handle = this.handle }
+        ret d.StreamArgs(query, args)
+    end
+
     @en "Commit"
     @fa "ثبت تراکنش"
     pub func Commit(): int:
@@ -286,12 +505,63 @@ pub struct Txn:
     end
 end
 
-func _my_int(s: str): i64:
+func _stream_view(handle: void*): Result:
+    if handle == null:
+        ret Result { handle = null }
+    end
+    ret Result { handle = _my_stream_result(handle), row = _my_stream_row(handle) }
+end
+
+func _my_whole(s: str): bool:
+    n := s.Len()
+    mut i := 0
+    if n > 0 and s[0] == '-':
+        i = 1
+    end
+    if i >= n:
+        ret false
+    end
+    until i < n:
+        if s[i] < '0' or s[i] > '9':
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func _my_int(res: void*, s: str): i64:
     try:
         ret conv.ParseInt(s)
     catch:
+        if _my_whole(s):
+            _my_res_mark(res)
+            if s[0] == '-':
+                ret -9223372036854775807 - 1
+            end
+            ret 9223372036854775807
+        end
         ret conv.ParseFloatOr(s, 0.0) as i64
     end
+end
+
+func _my_uint(res: void*, s: str): u64:
+    n := s.Len()
+    if n == 0 or s[0] == '-' or not _my_whole(s):
+        ret conv.ParseFloatOr(s, 0.0) as u64
+    end
+    mut v := 0 as u64
+    mut i := 0
+    until i < n:
+        d := ((s[i] as int) - 48) as u64
+        if v > ((18446744073709551615 as u64) - d) / (10 as u64):
+            _my_res_mark(res)
+            ret 18446744073709551615
+        end
+        v = v * (10 as u64) + d
+        i++
+    end
+    ret v
 end
 
 func _cell(res: Result, col: int): i64:
@@ -410,6 +680,12 @@ pub func Ping(db: Database): bool:
         ret false
     end
     ret _my_ping(db.handle) == 0
+end
+
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(db: Database, ms: int):
+    db.SetTimeout(ms)
 end
 
 @en "SelectDB"
@@ -542,6 +818,34 @@ pub func Query(db: Database, sql: str): Result:
     ret Result { handle = res, row = null }
 end
 
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(query, args) end
+
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+    ret d.QueryArgs(query, args)
+end
+
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): int:
+    ret d.ExecArgsTimeout(query, args, ms)
+end
+
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): dyn db.Rows:
+    ret d.QueryArgsTimeout(query, args, ms)
+end
+
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+    ret d.StreamArgs(query, args)
+end
+
 @en "QueryOk"
 @fa "پرسمان معتبر"
 pub func QueryOk(res: Result): bool:
@@ -651,7 +955,24 @@ pub func Int64(res: Result, col: int): i64:
         ret 0
     end
     s := cell as void* as str
-    ret _my_int(s)
+    ret _my_int(res.handle, s)
+end
+
+@en "UInt64"
+@fa "طبیعی۶۴"
+pub func UInt64(res: Result, col: int): u64:
+    cell := _cell(res, col)
+    if cell == 0:
+        ret 0
+    end
+    s := cell as void* as str
+    ret _my_uint(res.handle, s)
+end
+
+@en "Overflowed"
+@fa "سرریز شده"
+pub func Overflowed(res: Result): bool:
+    ret _my_res_overflowed(res.handle)
 end
 
 @en "Float"
@@ -739,5 +1060,17 @@ end
 @en "Conn"
 @fa "اتصال"
 pub func Conn(d: Database): dyn db.Connection:
+    ret d
+end
+
+@en "ArgsConn"
+@fa "اتصال_مقداردار"
+pub func ArgsConn(d: Database): dyn db.ArgsConnection:
+    ret d
+end
+
+@en "BoundConn"
+@fa "اتصال پارامتردار"
+pub func BoundConn(d: Database): dyn db.BoundConnection:
     ret d
 end

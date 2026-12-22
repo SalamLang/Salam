@@ -1,0 +1,299 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import device.transfer
+import env
+import fs
+import mem
+import net.tcp
+import os
+import os.shell
+import os.temp
+import str
+import sync
+import time
+
+const SIZE := 3000000
+
+mut port := 0
+mut ready := sync.NewWaitGroup()
+mut gate := sync.NewSemaphore(0 as i64)
+mut busy_once := 0
+mut stalls := 0
+mut held := tcp.Conn {}
+
+func check(label: str, ok: bool):
+    println label, ok ? "ok" : "FAIL"
+end
+
+func byte_at(i: int): int:
+    ret (i * 31 + 7) % 256
+end
+
+func number_after(text: str, key: str): int:
+    at := text.Find(key)
+    if at < 0:
+        ret -1
+    end
+    from := at + key.Len()
+    mut n := 0
+    mut i := from
+    until i < text.Len():
+        c := (text[i] as u8) as int
+        if c < 48 or c > 57:
+            break
+        end
+        n = n * 10 + (c - 48)
+        i++
+    end
+    ret n
+end
+
+func send_range(c: tcp.Conn, from: int, asked: int):
+    to_at := asked >= SIZE ? SIZE - 1 : asked
+    count := to_at - from + 1
+    head := "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes " + from + "-" + to_at + "/" +
+        SIZE + "\r\nContent-Length: " + count + "\r\nConnection: close\r\n\r\n"
+    _h := tcp.Write(c, head)
+    buf := mem.Allocate(count as u64)
+    bytes := buf as u8*
+    repeat count in i:
+        bytes[i] = byte_at(from + i) as u8
+    end
+    mut sent := 0
+    until sent < count:
+        w := tcp.WriteBytes(c, ((buf as u64) + sent as u64) as void*, count - sent)
+        if w <= 0:
+            break
+        end
+        sent += w
+    end
+    mem.Free(buf)
+end
+
+func handle(c: tcp.Conn): bool:
+    buf := mem.AllocateZeroed(65536 as u64)
+    mut have := 0
+    mut head_end := -1
+    mut length := 0
+    until have < 65535:
+        n := tcp.ReadBytes(c, ((buf as u64) + have as u64) as void*, 65535 - have)
+        if n <= 0:
+            break
+        end
+        have += n
+        if head_end < 0:
+            at := (buf as str).Find("\r\n\r\n")
+            if at >= 0:
+                head_end = at + 4
+                found := number_after(buf as str, "Content-Length: ")
+                length = found < 0 ? 0 : found
+            end
+        end
+        if head_end >= 0 and have >= head_end + length:
+            break
+        end
+    end
+    request := buf as str
+    if request.Find("GET ") == 0:
+        from := number_after(request, "Range: bytes=")
+        if request.Find("GET /slow ") == 0 and from > 0:
+            sync.Acquire(gate)
+        end
+        if request.Find("GET /stall ") == 0 and from > 0:
+            stalls++
+            if stalls == 1:
+                held = c
+                mem.Free(buf)
+                ret true
+            end
+        end
+        if request.Find("GET /missing ") == 0:
+            _m := tcp.Write(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        else:
+            send_range(c, from, number_after(request, "Range: bytes=" + from + "-"))
+        end
+        mem.Free(buf)
+        ret false
+    end
+    busy := request.Find("PUT /busy ") == 0
+    if busy:
+        busy_once++
+    end
+    bytes := buf as u8*
+    mut sum := 0
+    repeat length in i:
+        sum += bytes[head_end + i] as int
+    end
+    mut status := "201 Created"
+    if busy and busy_once == 1:
+        status = "503 Service Unavailable"
+    else request.Find("PUT /refused ") == 0:
+        status = "403 Forbidden"
+    end
+    println "server got", request.Substr(0, request.Find(" HTTP")), "bytes", length, "sum", sum,
+        "token", request.Find("\r\nX-Token: abc\r\n") > 0
+    _h := tcp.Write(c, "HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    mem.Free(buf)
+    ret false
+end
+
+func serve():
+    l := tcp.Bind(0)
+    port = tcp.Port(l)
+    sync.Done(ready)
+    until true:
+        c := tcp.Accept(l)
+        if not handle(c):
+            tcp.Close(c)
+        end
+    end
+end
+
+func url(name: str): str:
+    ret "http://127.0.0.1:" + port + "/" + name
+end
+
+func wait_for(id: str, wanted: transfer.State): transfer.Transfer:
+    repeat 2000:
+        t := transfer.Get(id)
+        if t.state == wanted or t.state == transfer.State.Failed:
+            ret t
+        end
+        time.Sleep(10)
+    end
+    ret transfer.Get(id)
+end
+
+func wait_bytes(id: str, at_least: i64):
+    repeat 2000:
+        if transfer.Get(id).done_bytes >= at_least:
+            ret
+        end
+        time.Sleep(10)
+    end
+end
+
+func whole(path: str): bool:
+    data := fs.ReadAllBytes(path)
+    if data.Len() != SIZE:
+        ret false
+    end
+    repeat SIZE in i:
+        if (data.Get(i) as int) != byte_at(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func case_download():
+    id := transfer.Download(url("file"), "maps/city.bin")
+    check("an id comes back", id.Len() > 0)
+    t := wait_for(id, transfer.State.Done)
+    println t.state, t.done_bytes, t.total_bytes, t.Percent(), "upload", t.upload
+    check("the file is whole", whole(t.File()))
+    check("listed", transfer.List().Len() == 1)
+    check("forgotten", transfer.Forget(id) and transfer.List().Len() == 0)
+    check("the file stays", whole(t.File()))
+end
+
+func case_pause_and_cancel():
+    id := transfer.Download(url("slow"), "slow.bin")
+    wait_bytes(id, 1048576 as i64)
+    check("a busy path is refused", transfer.Download(url("file"), "slow.bin").Len() == 0)
+    check("paused", transfer.Pause(id) and transfer.Get(id).state == transfer.State.Paused)
+    sync.Release(gate)
+    time.Sleep(200)
+    check("stays paused", transfer.Get(id).state == transfer.State.Paused)
+    part := transfer.Get(id).File() + ".part"
+    check("keeps what it has", os.Exists(part))
+    sync.Release(gate)
+    check("resumed", transfer.Resume(id))
+    t := wait_for(id, transfer.State.Done)
+    check("finished after the pause", t.state == transfer.State.Done and whole(t.File()))
+    second := transfer.Download(url("slow"), "gone.bin")
+    wait_bytes(second, 1048576 as i64)
+    check("cancelled", transfer.Cancel(second))
+    sync.Release(gate)
+    gone := transfer.Get(second)
+    repeat 500:
+        if not os.Exists(gone.File() + ".part"):
+            break
+        end
+        time.Sleep(10)
+    end
+    println gone.state
+    check("nothing is left", not os.Exists(gone.File()) and not os.Exists(gone.File() + ".part"))
+end
+
+func case_restart(program: str):
+    mut args := Vector {} as Vector<str>
+    args.Push("start")
+    args.Push(url("stall"))
+    check("the first run ends early", shell.Run(program, args).code == 0)
+    all := transfer.List()
+    check("the next run finds it", all.Len() == 1)
+    id := str.Clone(all.Get(0).id)
+    t := wait_for(id, transfer.State.Done)
+    check("and finishes it", t.state == transfer.State.Done and whole(t.File()))
+    _f := transfer.Forget(id)
+end
+
+func case_failed():
+    id := transfer.Download(url("missing"), "none.bin")
+    t := wait_for(id, transfer.State.Failed)
+    println t.state, t.error
+end
+
+func case_upload():
+    mut bytes := Vector {} as Vector<u8>
+    repeat 1000 in i:
+        bytes.Push((i % 5) as u8)
+    end
+    _n := fs.WriteAllBytes(transfer.Transfer { path = "up.bin" }.File(), bytes)
+    options := transfer.Options { headers = "X-Token: abc" }
+    one := wait_for(transfer.Upload("up.bin", url("up"), options), transfer.State.Done)
+    println one.state, one.done_bytes, one.total_bytes, "upload", one.upload
+    two := wait_for(transfer.Upload("up.bin", url("busy"), options), transfer.State.Done)
+    println two.state
+    three := wait_for(transfer.Upload("up.bin", url("refused"), options), transfer.State.Done)
+    println three.state, three.error
+    check("a missing file is refused", transfer.Upload("nothing.bin", url("up")).Len() == 0)
+    waiting := transfer.Download(url("missing"), "later.bin")
+    check("an unfinished one can be forgotten", transfer.Forget(waiting) and transfer.Get(waiting).id.Len() == 0)
+end
+
+func main:
+    args := os.Args()
+    if args.Len() > 2:
+        id := transfer.Download(args.Get(2), "restart.bin")
+        wait_bytes(id, 1048576 as i64)
+        ret 0
+    end
+    folder := temp.Directory()
+    _a := env.Set("XDG_DATA_HOME", folder)
+    _b := env.Set("HOME", folder)
+    _c := env.Set("APPDATA", folder)
+    sync.Add(ready, 1 as i64)
+    _server := spawn(serve)
+    sync.Wait(ready)
+    println "supported", transfer.IsSupported(), transfer.CanPause()
+    case_download()
+    case_restart(str.Clone(args.Get(0)))
+    case_pause_and_cancel()
+    case_failed()
+    case_upload()
+    _d := os.RemoveAll(folder)
+    ret 0
+end

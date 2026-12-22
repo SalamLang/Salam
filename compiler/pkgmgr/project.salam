@@ -9,14 +9,15 @@ import encoding.value
 
 include pth "../sal_path.salam"
 include co "../sal_core.salam"
+include fo "../sal_featoff.salam"
 
 const INSTALLED_FILE := "installed.txt"
 
 const SUMS_FILE := "sums.txt"
 
-const PF_APP := "id:s name:s version:v build:i description:s author:s publisher:s copyright:s icon:s icon_bg:s splash_color:s splash_icon:s orientation:s category:s permissions:l permission:l fonts:s assets:s scheme:l link_host:l main:s engine:s runtime:s "
+const PF_APP := "id:s name:s version:v build:i description:s author:s publisher:s copyright:s icon:s icon_bg:s splash_color:s splash_icon:s orientation:s category:s permissions:l permission:l fonts:s assets:s scheme:l link_host:l share_types:l main:s engine:s runtime:s "
 
-const PF_ANDROID := "min_sdk:i target_sdk:i abi:s keystore:s key_alias:s "
+const PF_ANDROID := "min_sdk:i target_sdk:i abi:s keystore:s key_alias:s tv:b "
 
 const PF_IOS := "min_ios:v team:s profile:s sign_identity:s ipa:b "
 
@@ -28,11 +29,15 @@ const PF_LINUX := "gpg_key:s "
 
 const PF_SERVE := "proxy:m proxy_strip:b "
 
-const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s precache:l offline:s storage:s "
+const PF_WEB := "router:s base:s server:s pwa:b maskable_icon:s icons:l short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s share_files:l precache:l offline:s storage:s headers:m security:s sitemap:s sitemap_lastmod:s sitemap_paths:s static_pages:b csp:s server_header:b cors:s long_cache:l isolated:b "
 
 const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i max_routes:i max_func:i "
 
 const PF_TEST := "dirs:l exclude:l backend:s flags:l "
+
+const PF_PACKAGE_KEYS := "name version salam kind description authors author license repository homepage readme keywords export_pub publish "
+
+const PF_TABLES := "package project dependencies api app web windows macos linux android ios serve lint test native lib rpc middleware publisher design "
 
 const PF_SECRETS := " keystore_pass keystore_password key_pass key_password password storepass sign_pass sign_password pfx_password cert_password certificate_password notary_password apple_password app_password sign_token "
 
@@ -55,6 +60,11 @@ pub struct PkgInfo:
     pub web_base: str = ""
     pub web_server: str = ""
     pub web_storage: str = ""
+    pub web_sitemap: str = ""
+    pub web_sitemap_lastmod: str = ""
+    pub web_sitemap_paths: str = ""
+    pub web_csp: str = ""
+    pub web_static_pages: bool = false
     pub lint_elements: int = 0
     pub lint_depth: int = 0
     pub lint_handler: int = 0
@@ -67,6 +77,14 @@ pub struct PkgInfo:
     pub app_author: str = ""
     pub app_copyright: str = ""
     pub app_icon: str = ""
+end
+
+pub struct ProfileInfo:
+    pub features: Vector<str> = Vector {}
+    pub default_features: bool = true
+    pub optimize: str = ""
+    pub release: bool = false
+    pub backend: str = ""
 end
 
 pub struct SignInfo:
@@ -96,6 +114,8 @@ pub struct PwaInfo:
     pub short_name: str = ""
     pub description: str = ""
     pub icon: str = ""
+    pub maskable_icon: str = ""
+    pub icons: Vector<str> = Vector {}
     pub orientation: str = ""
     pub category: str = ""
     pub theme_color: str = ""
@@ -104,6 +124,7 @@ pub struct PwaInfo:
     pub share_target: str = ""
     pub offline: str = ""
     pub precache: Vector<str> = Vector {}
+    pub share_files: Vector<str> = Vector {}
     pub shortcut_names: Vector<str> = Vector {}
     pub shortcut_paths: Vector<str> = Vector {}
 end
@@ -173,6 +194,73 @@ func pf_type_ok(v: value.Value, t: str): bool:
     ret value.IsArray(v) or value.IsString(v)
 end
 
+func pf_spec_keys(spec: str): Vector<str>:
+    mut keys := Vector {} as Vector<str>
+    parts := str.Split(spec, " ")
+    defer parts.Free()
+    each part in parts:
+        colon := str.IndexOf(part, ":")
+        if colon > 0:
+            keys.Push(str.Substr(part, 0, colon))
+        end
+    end
+    ret keys
+end
+
+func pf_near_key(spec: str, key: str): str:
+    keys := pf_spec_keys(spec)
+    defer keys.Free()
+    ret co.NearestName(key, keys, key.Len() >= 6 ? 2 : 1)
+end
+
+func pf_words(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    parts := str.Split(text, " ")
+    defer parts.Free()
+    each part in parts:
+        if part.Len() > 0:
+            out.Push(part)
+        end
+    end
+    ret out
+end
+
+func pf_check_names(doc: value.Value, out &: Vector<str>):
+    tables := pf_words(PF_TABLES)
+    defer tables.Free()
+    top := value.ObjectKeys(doc)
+    defer top.Free()
+    each key in top:
+        if not value.IsObject(value.ObjectGet(doc, key)) or PF_TABLES.Find(" " + key + " ") >= 0 or
+            str.StartsWith(PF_TABLES, key + " "):
+            continue
+        end
+        near := co.NearestName(key, tables, key.Len() >= 6 ? 2 : 1)
+        if near.Len() > 0:
+            out.Push("table\t" + key + "\t" + key + "\t" + near)
+        end
+    end
+    mut ok := false
+    pkg := value.ObjectGetOk(doc, "package", ok)
+    if not ok or not value.IsObject(pkg):
+        ret
+    end
+    known := pf_words(PF_PACKAGE_KEYS)
+    defer known.Free()
+    pkeys := value.ObjectKeys(pkg)
+    defer pkeys.Free()
+    each pk in pkeys:
+        if value.IsObject(value.ObjectGet(pkg, pk)) or PF_PACKAGE_KEYS.Find(" " + pk + " ") >= 0 or
+            str.StartsWith(PF_PACKAGE_KEYS, pk + " "):
+            continue
+        end
+        near := co.NearestName(pk, known, pk.Len() >= 6 ? 2 : 1)
+        if near.Len() > 0:
+            out.Push("unknown\tpackage\t" + pk + "\t\t" + near)
+        end
+    end
+end
+
 func pf_check_table(name: str, tbl: value.Value, out &: Vector<str>):
     spec := pf_spec(name)
     if spec == "":
@@ -191,7 +279,8 @@ func pf_check_table(name: str, tbl: value.Value, out &: Vector<str>):
         end
         t := pf_type_of(spec, key)
         if t == "":
-            out.Push("unknown\t" + name + "\t" + key + "\t")
+            near := pf_near_key(spec, key)
+            out.Push("unknown\t" + name + "\t" + key + "\t" + (near.Len() > 0 ? "\t" + near : ""))
         else not pf_type_ok(item, t):
             out.Push("type\t" + name + "\t" + key + "\t" + t)
         end
@@ -254,6 +343,76 @@ func pf_shortcuts(wt: value.Value, out &: PwaInfo):
             out.shortcut_paths.Push(value.AsString(path))
         end
     end
+end
+
+func pf_header_name_ok(name: str): bool:
+    if name.Len() == 0:
+        ret false
+    end
+    each ch in [" ", ":", "\n", "\r", "\t"]:
+        if name.Find(ch) >= 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func pf_header_value_ok(v: str): bool:
+    ret v.Trim().Len() > 0 and v.Find("\n") < 0 and v.Find("\r") < 0
+end
+
+func pf_text_has_header(text: str, lname: str): bool:
+    lines := text.Split("\n")
+    defer lines.Free()
+    each line in lines:
+        at := line.Find(":")
+        if str.StartsWith(line, " ") or str.StartsWith(line, "\t"):
+            continue
+        end
+        if at > 0 and str.Lower(line.Substr(0, at).Trim()) == lname:
+            ret true
+        end
+    end
+    ret false
+end
+
+func pf_route_ok(path: str): bool:
+    if not (str.StartsWith(path, "/") or str.StartsWith(path, "*")):
+        ret false
+    end
+    each ch in [" ", ":", "\n", "\r", "\t"]:
+        if path.Find(ch) >= 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func pf_route_block(path: str, names: Vector<str>, values: Vector<str>, out &: Vector<str>):
+    if names.Len() == 0:
+        ret
+    end
+    out.Push(path)
+    repeat names.Len() in i:
+        out.Push("  " + names.Get(i) + ": " + values.Get(i))
+    end
+end
+
+func pf_long_cache_path(dir: str): str:
+    mut d := dir.Trim()
+    if str.EndsWith(d, "*"):
+        d = d.Substr(0, d.Len() - 1)
+    end
+    if not str.EndsWith(d, "/"):
+        d += "/"
+    end
+    if not str.StartsWith(d, "/"):
+        d = "/" + d
+    end
+    if d.Len() < 2:
+        ret ""
+    end
+    ret d + "*"
 end
 
 func pf_app_info(doc: value.Value, out &: PkgInfo):
@@ -322,6 +481,256 @@ func sums_path(): str:
     ret pth.PathJoin(PkgRoot(), SUMS_FILE)
 end
 
+func feat_name_ok(name: str): bool:
+    n := str.Len(name)
+    if n == 0:
+        ret false
+    end
+    repeat n in i:
+        c := co.ByteAt(name, i)
+        letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+        digit := c >= 48 and c <= 57
+        if not letter and not (digit and i > 0):
+            ret false
+        end
+    end
+    ret true
+end
+
+func feat_has(list: Vector<str>, name: str): bool:
+    each x in list:
+        if str.Equals(x, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func feat_list(known: Vector<str>): str:
+    mut out := ""
+    each k in known:
+        if str.Len(out) > 0:
+            out += ", "
+        end
+        out += k
+    end
+    ret str.Len(out) == 0 ? "none" : out
+end
+
+func feat_enable(
+    doc: value.Value, known: Vector<str>, name: str, src: str, enabled &: Vector<str>, why &: str
+): bool:
+    if feat_has(enabled, name):
+        ret true
+    end
+    if not feat_has(known, name):
+        if str.Len(src) == 0:
+            why = "unknown feature '" + name + "' (the features of this project: " +
+                feat_list(known) + ")"
+        else:
+            why = "salam.toml: " + src + " lists '" + name +
+                "', which is not a feature (the features of this project: " + feat_list(known) +
+                ")"
+        end
+        ret false
+    end
+    enabled.Push(name)
+    mut ok := false
+    arr := value.ObjectGetOk(doc, name, ok)
+    repeat value.ArrayLen(arr) in i:
+        item := value.ArrayGet(arr, i)
+        if not value.IsString(item):
+            why = "salam.toml: feature '" + name + "' must list feature names as strings"
+            ret false
+        end
+        if str.StartsWith(value.AsString(item), "dep:"):
+            continue
+        end
+        if not feat_enable(doc, known, value.AsString(item), "feature '" + name + "'", enabled, why):
+            ret false
+        end
+    end
+    ret true
+end
+
+func optional_dep(deps: value.Value, have: bool, name: str): bool:
+    if not have or not value.IsObject(deps):
+        ret false
+    end
+    mut ok := false
+    entry := value.ObjectGetOk(deps, name, ok)
+    if not ok or not value.IsObject(entry):
+        ret false
+    end
+    flag := value.ObjectGetOk(entry, "optional", ok)
+    ret ok and value.IsBool(flag) and value.AsBool(flag)
+end
+
+func feat_deps(dir: str, enabled: Vector<str>, why &: str): bool:
+    mut mods := Vector {} as Vector<str>
+    defer mods.Free()
+    mut feats := Vector {} as Vector<str>
+    defer feats.Free()
+    if not OffDependencies(dir, enabled, mods, feats, why):
+        ret false
+    end
+    SetOffDeps(mods, feats)
+    ret true
+end
+
+func prof_names(prof: value.Value): str:
+    keys := value.ObjectKeys(prof)
+    defer keys.Free()
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    each k in keys:
+        names.Push(k)
+    end
+    ret feat_list(names)
+end
+
+func feat_const(name: str, items: Vector<str>, consts &: Vector<str>):
+    if items.Len() == 0:
+        ret
+    end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, name)
+    str.BufAppend(b, "=\"")
+    repeat items.Len() in i:
+        if i > 0:
+            str.BufAppend(b, ",")
+        end
+        str.BufAppend(b, items.Get(i))
+    end
+    str.BufAppend(b, "\"")
+    consts.Push(str.BufStr(b))
+    str.BufFree(b)
+end
+
+func feat_files(dir: str, known: Vector<str>, enabled: Vector<str>, why &: str): bool:
+    mut none := Vector {} as Vector<str>
+    defer none.Free()
+    fo.FeatureFilesSet("", none, none, none)
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret true
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret true
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "feature_files", ok)
+    if not ok:
+        ret true
+    end
+    if not value.IsObject(tbl):
+        why = "salam.toml: [feature_files] must be a table"
+        ret false
+    end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    mut off := Vector {} as Vector<str>
+    defer off.Free()
+    mut owners := Vector {} as Vector<str>
+    defer owners.Free()
+    keys := value.ObjectKeys(tbl)
+    defer keys.Free()
+    each key in keys:
+        if not feat_has(known, key):
+            why = "salam.toml: [feature_files] names '" + key + "', which is not a feature (the features of this project: " +
+                feat_list(known) + ")"
+            ret false
+        end
+        list := value.ObjectGet(tbl, key)
+        if not value.IsArray(list):
+            why = "salam.toml: [feature_files] '" + key + "' must be a list of paths"
+            ret false
+        end
+        is_kept := feat_has(enabled, key)
+        repeat value.ArrayLen(list) in i:
+            item := value.ArrayGet(list, i)
+            if not value.IsString(item):
+                why = "salam.toml: [feature_files] '" + key + "' must list paths as strings"
+                ret false
+            end
+            entry := value.AsString(item)
+            if str.Len(entry) == 0 or str.StartsWith(entry, "/") or str.Contains(entry, "..") or
+                str.Contains(entry, "\\"):
+                why = "salam.toml: [feature_files] '" + key + "': '" + entry +
+                    "' is not a path inside the project"
+                ret false
+            end
+            if not os.Exists(pth.PathJoin(dir, entry)):
+                why = "salam.toml: [feature_files] '" + key + "': '" + entry + "' does not exist"
+                ret false
+            end
+            if is_kept:
+                kept.Push(entry)
+            else:
+                off.Push(entry)
+                owners.Push(key)
+            end
+        end
+    end
+    fo.FeatureFilesSet(dir, kept, off, owners)
+    ret true
+end
+
+@en "ProfileNames"
+@fa "نام نمایه ها"
+pub func ProfileNames(dir: str, out &: Vector<str>):
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret
+    end
+    mut ok := false
+    profs := value.ObjectGetOk(doc, "profile", ok)
+    if not ok or not value.IsObject(profs):
+        ret
+    end
+    keys := value.ObjectKeys(profs)
+    defer keys.Free()
+    each k in keys:
+        out.Push(k)
+    end
+end
+
+@en "FeatureNames"
+@fa "نام ویژگی ها"
+pub func FeatureNames(dir: str, out &: Vector<str>):
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "features", ok)
+    if not ok or not value.IsObject(tbl):
+        ret
+    end
+    keys := value.ObjectKeys(tbl)
+    defer keys.Free()
+    each k in keys:
+        if not str.Equals(k, "default"):
+            out.Push(k)
+        end
+    end
+end
+
 @en "ProjectIssues"
 @fa "مشکلات پروژه"
 pub func ProjectIssues(dir: str, out &: Vector<str>):
@@ -335,6 +744,7 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
     catch:
         ret
     end
+    pf_check_names(doc, out)
     mut ok := false
     prj := value.ObjectGetOk(doc, "project", ok)
     if ok and value.IsObject(prj):
@@ -358,6 +768,14 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
         if storage.Len() > 0 and storage != "localstorage" and storage != "indexeddb":
             out.Push("choice\tweb\tstorage\tlocalstorage, indexeddb")
         end
+        sec := toml_str(wt, "security")
+        if sec.Len() > 0 and sec != "strict":
+            out.Push("choice\tweb\tsecurity\tstrict")
+        end
+        csp := toml_str(wt, "csp")
+        if csp.Len() > 0 and csp != "strict":
+            out.Push("choice\tweb\tcsp\tstrict")
+        end
         display := toml_str(wt, "display")
         if display.Len() > 0 and not pf_is_display(display):
             out.Push("choice\tweb\tdisplay\tstandalone, fullscreen, minimal-ui, browser")
@@ -379,6 +797,288 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
             end
         end
     end
+end
+
+@en "ResolveFeatures"
+@fa "حل ویژگی ها"
+pub func ResolveFeatures(
+    dir: str, requested: Vector<str>, no_default: bool, out &: Vector<str>, why &: str
+): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    mut doc := value.NewValueObject()
+    mut have := false
+    if str.Len(dir) > 0 and os.Exists(path):
+        try:
+            doc = toml.Decode(os.ReadFile(path))
+        catch:
+            doc = value.NewValueObject()
+        end
+        have = true
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "features", ok)
+    if not have or not ok:
+        if requested.Len() > 0:
+            why = "unknown feature '" + requested.Get(0) + "': this project has no [features] table"
+            ret false
+        end
+        ret true
+    end
+    if not value.IsObject(tbl):
+        why = "salam.toml: [features] must be a table"
+        ret false
+    end
+    keys := value.ObjectKeys(tbl)
+    defer keys.Free()
+    mut known := Vector {} as Vector<str>
+    defer known.Free()
+    each key in keys:
+        item := value.ObjectGet(tbl, key)
+        if not value.IsArray(item):
+            why = "salam.toml: feature '" + key + "' must be a list of feature names"
+            ret false
+        end
+        if str.Equals(key, "default"):
+            continue
+        end
+        if not feat_name_ok(key):
+            why = "salam.toml: '" + key +
+                "' is not a usable feature name (use letters, digits and '_'; it becomes the name tested with 'if')"
+            ret false
+        end
+        known.Push(key)
+    end
+    mut deps_ok := false
+    deps_tbl := value.ObjectGetOk(doc, "dependencies", deps_ok)
+    each key in known:
+        reqs := value.ObjectGet(tbl, key)
+        repeat value.ArrayLen(reqs) in i:
+            item := value.ArrayGet(reqs, i)
+            if not value.IsString(item):
+                why = "salam.toml: feature '" + key + "' must list feature names as strings"
+                ret false
+            end
+            if str.StartsWith(value.AsString(item), "dep:"):
+                dname := str.Substr(value.AsString(item), 4, str.Len(value.AsString(item)) - 4)
+                if not optional_dep(deps_tbl, deps_ok, dname):
+                    why = "salam.toml: feature '" + key + "' lists '" + value.AsString(item) +
+                        "', but [dependencies] has no entry '" + dname +
+                        "' with optional = true"
+                    ret false
+                end
+                continue
+            end
+            if not feat_has(known, value.AsString(item)):
+                why = "salam.toml: feature '" + key + "' needs '" + value.AsString(item) +
+                    "', which is not a feature (the features of this project: " + feat_list(known) +
+                    ")"
+                ret false
+            end
+        end
+    end
+    mut enabled := Vector {} as Vector<str>
+    defer enabled.Free()
+    if not no_default:
+        mut dok := false
+        darr := value.ObjectGetOk(tbl, "default", dok)
+        if dok:
+            repeat value.ArrayLen(darr) in i:
+                item := value.ArrayGet(darr, i)
+                if not value.IsString(item):
+                    why = "salam.toml: 'default' must list feature names as strings"
+                    ret false
+                end
+                if not feat_enable(tbl, known, value.AsString(item), "'default'", enabled, why):
+                    ret false
+                end
+            end
+        end
+    end
+    each name in requested:
+        if str.Equals(name, "default"):
+            why = "'default' is not a feature; it is enabled unless --no-default-features is given"
+            ret false
+        end
+        if not feat_enable(tbl, known, name, "", enabled, why):
+            ret false
+        end
+    end
+    each name in enabled:
+        out.Push(name)
+    end
+    ret true
+end
+
+@en "ApplyFeatures"
+@fa "اعمال ویژگی ها"
+pub func ApplyFeatures(
+    dir: str, requested: Vector<str>, no_default: bool, defines &: Vector<str>,
+    consts &: Vector<str>, why &: str
+): bool:
+    mut enabled := Vector {} as Vector<str>
+    defer enabled.Free()
+    if not ResolveFeatures(dir, requested, no_default, enabled, why):
+        ret false
+    end
+    each name in enabled:
+        defines.Push(name)
+    end
+    mut known := Vector {} as Vector<str>
+    defer known.Free()
+    FeatureNames(dir, known)
+    feat_const("SALAM_FEATURES", enabled, consts)
+    feat_const("SALAM_KNOWN_FEATURES", known, consts)
+    if not feat_deps(dir, enabled, why):
+        ret false
+    end
+    ret feat_files(dir, known, enabled, why)
+end
+
+@en "OffDependencies"
+@fa "وابستگی های خاموش"
+pub func OffDependencies(dir: str, enabled: Vector<str>, mods &: Vector<str>, feats &: Vector<str>, why &: str): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret true
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret true
+    end
+    mut ok := false
+    deps := value.ObjectGetOk(doc, "dependencies", ok)
+    if not ok or not value.IsObject(deps):
+        ret true
+    end
+    tbl := value.ObjectGetOk(doc, "features", ok)
+    mut ftbl := value.NewValueObject()
+    if ok and value.IsObject(tbl):
+        ftbl = tbl
+    end
+    fkeys := value.ObjectKeys(ftbl)
+    defer fkeys.Free()
+    dkeys := value.ObjectKeys(deps)
+    defer dkeys.Free()
+    each dep in dkeys:
+        if not optional_dep(deps, true, dep):
+            continue
+        end
+        mut owners := ""
+        mut turned := false
+        each f in fkeys:
+            list := value.ObjectGet(ftbl, f)
+            if not value.IsArray(list):
+                continue
+            end
+            repeat value.ArrayLen(list) in i:
+                item := value.ArrayGet(list, i)
+                if value.IsString(item) and str.Equals(value.AsString(item), "dep:" + dep):
+                    if str.Len(owners) > 0:
+                        owners += ", "
+                    end
+                    owners += f
+                    if feat_has(enabled, f):
+                        turned = true
+                    end
+                end
+            end
+        end
+        if str.Len(owners) == 0:
+            why = "salam.toml: dependency '" + dep +
+                "' is optional, but no feature lists 'dep:" + dep + "'"
+            ret false
+        end
+        if not turned:
+            mods.Push(dep)
+            feats.Push(owners)
+        end
+    end
+    ret true
+end
+
+
+@en "ReadProfile"
+@fa "خواندن پیکربندی ساخت"
+pub func ReadProfile(dir: str, name: str, out &: ProfileInfo, why &: str): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    mut doc := value.NewValueObject()
+    if str.Len(dir) > 0 and os.Exists(path):
+        try:
+            doc = toml.Decode(os.ReadFile(path))
+        catch:
+            doc = value.NewValueObject()
+        end
+    end
+    mut ok := false
+    profs := value.ObjectGetOk(doc, "profile", ok)
+    if not ok or not value.IsObject(profs):
+        why = "unknown profile '" + name + "': this project has no [profile] tables"
+        ret false
+    end
+    prof := value.ObjectGetOk(profs, name, ok)
+    if not ok or not value.IsObject(prof):
+        why = "unknown profile '" + name + "' (the profiles of this project: " + prof_names(profs) +
+            ")"
+        ret false
+    end
+    keys := value.ObjectKeys(prof)
+    defer keys.Free()
+    each key in keys:
+        item := value.ObjectGet(prof, key)
+        if str.Equals(key, "features"):
+            if not value.IsArray(item):
+                why = "salam.toml: [profile." + name + "] features must be a list of feature names"
+                ret false
+            end
+            repeat value.ArrayLen(item) in i:
+                f := value.ArrayGet(item, i)
+                if not value.IsString(f):
+                    why = "salam.toml: [profile." + name + "] features must be a list of feature names"
+                    ret false
+                end
+                out.features.Push(value.AsString(f))
+            end
+        else str.Equals(key, "default_features"):
+            if not value.IsBool(item):
+                why = "salam.toml: [profile." + name + "] default_features must be true or false"
+                ret false
+            end
+            out.default_features = value.AsBool(item)
+        else str.Equals(key, "debug"):
+            if not value.IsBool(item):
+                why = "salam.toml: [profile." + name + "] debug must be true or false"
+                ret false
+            end
+            out.release = not value.AsBool(item)
+        else str.Equals(key, "optimize"):
+            mut level := ""
+            if value.IsInt(item):
+                level = str.FromInt(value.AsInt(item) as int)
+            else value.IsString(item):
+                level = value.AsString(item)
+            end
+            if not (level == "0" or level == "1" or level == "2" or level == "3" or level == "s" or
+                level == "z"):
+                why = "salam.toml: [profile." + name + "] optimize must be 0, 1, 2, 3, \"s\" or \"z\""
+                ret false
+            end
+            out.optimize = level
+        else str.Equals(key, "backend"):
+            be := value.IsString(item) ? value.AsString(item) : ""
+            if not (be == "auto" or be == "c" or be == "llvm" or be == "native"):
+                why = "salam.toml: [profile." + name + "] backend must be auto, c, llvm or native"
+                ret false
+            end
+            out.backend = be
+        else:
+            why = "salam.toml: unknown key '" + key + "' in [profile." + name +
+                "] (features, default_features, debug, optimize, backend)"
+            ret false
+        end
+    end
+    ret true
 end
 
 @en "ReadTestSection"
@@ -449,6 +1149,121 @@ pub func ReadServeProxy(dir: str, rules &: Vector<str>, strip &: bool): bool:
     ret true
 end
 
+pub func WebIsolated(dir: str): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if not os.Exists(path):
+        ret false
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret false
+    end
+    ret pf_bool(pf_table(doc, "web"), "isolated", false)
+end
+
+pub func ReadWebHeaders(dir: str, existing: str, out &: Vector<str>): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if not os.Exists(path):
+        ret false
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret false
+    end
+    web := pf_table(doc, "web")
+    mut seen := "|"
+    mut ok := false
+    tbl := value.ObjectGetOk(web, "headers", ok)
+    if ok and value.IsObject(tbl):
+        names := value.ObjectKeys(tbl)
+        defer names.Free()
+        each name in names:
+            v := value.ObjectGet(tbl, name)
+            if not value.IsString(v) or not pf_header_name_ok(name):
+                continue
+            end
+            text := value.AsString(v)
+            ln := str.Lower(name)
+            if pf_header_value_ok(text) and not pf_text_has_header(existing, ln):
+                out.Push(name + ": " + text.Trim())
+                seen += ln + "|"
+            end
+        end
+    end
+    if pf_bool(web, "isolated", false):
+        each line in [
+            "Cross-Origin-Opener-Policy: same-origin",
+            "Cross-Origin-Embedder-Policy: require-corp"
+        ]:
+            ln := str.Lower(line.Substr(0, line.Find(":")))
+            if seen.Find("|" + ln + "|") < 0 and not pf_text_has_header(existing, ln):
+                out.Push(line)
+            end
+        end
+    end
+    if toml_str(web, "security") == "strict":
+        presets := [
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: strict-origin-when-cross-origin",
+            "Content-Security-Policy: frame-ancestors 'none'"
+        ]
+        each line in presets:
+            ln := str.Lower(line.Substr(0, line.Find(":")))
+            if seen.Find("|" + ln + "|") < 0 and not pf_text_has_header(existing, ln):
+                out.Push(line)
+            end
+        end
+    end
+    if not pf_bool(web, "server_header", true) and not pf_text_has_header(existing, "server"):
+        out.Push("Server: none")
+        out.Push("X-Powered-By: none")
+    end
+    cors := toml_str(web, "cors").Trim()
+    if cors.Len() > 0 and pf_header_value_ok(cors):
+        each pat in ["/assets/*", "*.woff2", "*.woff", "*.ttf"]:
+            out.Push(pat)
+            out.Push("  Access-Control-Allow-Origin: " + cors)
+        end
+    end
+    mut dirs := Vector {} as Vector<str>
+    pf_strs(web, "long_cache", dirs)
+    each dir in dirs:
+        pat := pf_long_cache_path(dir)
+        if pat.Len() > 0 and pf_route_ok(pat):
+            out.Push(pat)
+            out.Push("  Cache-Control: public, max-age=31536000, immutable")
+        end
+    end
+    if ok and value.IsObject(tbl):
+        rnames := value.ObjectKeys(tbl)
+        defer rnames.Free()
+        each rname in rnames:
+            rv := value.ObjectGet(tbl, rname)
+            if not value.IsObject(rv) or not pf_route_ok(rname):
+                continue
+            end
+            mut hn := Vector {} as Vector<str>
+            mut hv := Vector {} as Vector<str>
+            hkeys := value.ObjectKeys(rv)
+            each hk in hkeys:
+                hx := value.ObjectGet(rv, hk)
+                if value.IsString(hx) and pf_header_name_ok(hk) and pf_header_value_ok(value.AsString(hx)):
+                    hn.Push(hk)
+                    hv.Push(value.AsString(hx).Trim())
+                end
+            end
+            pf_route_block(rname, hn, hv, out)
+            hkeys.Free()
+        end
+    end
+    ret out.Len() > 0
+end
+
 pub func ReadPackageInfo(dir: str, out &: PkgInfo): bool:
     path := pth.PathJoin(dir, MANIFEST_FILE)
     if not os.Exists(path):
@@ -468,6 +1283,11 @@ pub func ReadPackageInfo(dir: str, out &: PkgInfo): bool:
         out.web_base = toml_str(wt, "base")
         out.web_server = toml_str(wt, "server")
         out.web_storage = toml_str(wt, "storage")
+        out.web_sitemap = toml_str(wt, "sitemap")
+        out.web_sitemap_lastmod = toml_str(wt, "sitemap_lastmod")
+        out.web_sitemap_paths = toml_str(wt, "sitemap_paths")
+        out.web_csp = toml_str(wt, "csp")
+        out.web_static_pages = pf_bool(wt, "static_pages", false)
     end
     lint_tbl := value.ObjectGetOk(doc, "lint", ok)
     if ok and value.IsObject(lint_tbl):
@@ -528,6 +1348,8 @@ pub func ReadPwaInfo(dir: str, out &: PwaInfo): bool:
     out.icon = toml_str(app, "icon")
     out.orientation = toml_str(app, "orientation")
     out.category = toml_str(app, "category")
+    out.maskable_icon = toml_str(web, "maskable_icon")
+    pf_strs(web, "icons", out.icons)
     out.short_name = toml_str(web, "short_name")
     out.theme_color = toml_str(web, "theme_color")
     out.background_color = toml_str(web, "background_color")
@@ -541,6 +1363,7 @@ pub func ReadPwaInfo(dir: str, out &: PwaInfo): bool:
     out.share_target = toml_str(web, "share_target")
     out.offline = toml_str(web, "offline")
     pf_strs(web, "precache", out.precache)
+    pf_strs(web, "share_files", out.share_files)
     pf_shortcuts(web, out)
     ret true
 end

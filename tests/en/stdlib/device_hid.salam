@@ -1,0 +1,156 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import device.hid
+
+mut passed := 0
+
+func check(name: str, fine: bool):
+    if fine:
+        passed++
+    else:
+        println "FAILED", name
+    end
+end
+
+func digit(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func parse(hex: str): hid.Descriptor:
+    mut bytes := Vector {} as Vector<u8>
+    defer bytes.Free()
+    raw := hex as u8*
+    repeat hex.Len() / 3 + 1 in i:
+        if i * 3 + 1 < hex.Len():
+            bytes.Push((digit(raw[i * 3] as int) * 16 + digit(raw[i * 3 + 1] as int)) as u8)
+        end
+    end
+    ret hid.ParseDescriptor(bytes)
+end
+
+func has(d: hid.Descriptor, kind: hid.ReportKind, id: int, size: int): bool:
+    each one in d.reports:
+        if one.kind == kind and one.id == id:
+            ret one.size == size
+        end
+    end
+    ret false
+end
+
+func good():
+    mut pad := parse("05 01 09 05 a1 01 75 08 95 02 81 02 95 04 91 02 c0")
+    check("pad", pad.valid and pad.usage_page == 1 and pad.usage == 5 and pad.reports.Len() == 2)
+    check("pad input", has(pad, hid.ReportKind.Input, 0, 2))
+    check("pad output", has(pad, hid.ReportKind.Output, 0, 4))
+    check("pad feature", not has(pad, hid.ReportKind.Feature, 0, 0))
+    mut ids := parse("06 00 ff 09 01 a1 01 85 01 75 01 95 03 81 02 75 05 95 01 81 03 85 02 75 08 96 00 01 b1 02 c0")
+    check("ids", ids.valid and ids.usage_page == 0xff00 and ids.usage == 1 and ids.reports.Len() == 2)
+    check("bits become bytes", has(ids, hid.ReportKind.Input, 1, 1))
+    check("two byte count", has(ids, hid.ReportKind.Feature, 2, 256))
+    mut saved := parse("05 01 a1 01 75 08 95 01 a4 95 06 81 02 b4 91 02 c0")
+    check("push and pop", has(saved, hid.ReportKind.Input, 0, 6) and has(saved, hid.ReportKind.Output, 0, 1))
+    mut wide := parse("0b 21 00 0c 00 a1 01 a1 00 75 08 95 01 81 02 c0 c0")
+    check("usage with its page", wide.valid and wide.usage_page == 12 and wide.usage == 0x21)
+    mut maker := parse("0b 01 00 00 ff a1 01 75 08 95 01 81 02 c0")
+    check("maker page in a usage", maker.valid and maker.usage_page == 0xff00 and maker.usage == 1)
+    maker.reports.Free()
+    mut long := parse("05 01 fe 02 09 07 07 a1 01 75 08 95 03 81 02 c0")
+    check("long item", long.valid and has(long, hid.ReportKind.Input, 0, 3))
+    pad.reports.Free()
+    ids.reports.Free()
+    saved.reports.Free()
+    wide.reports.Free()
+    long.reports.Free()
+end
+
+func refused(name: str, hex: str):
+    d := parse(hex)
+    check(name, not d.valid and d.reports.Len() == 0)
+end
+
+func bad():
+    refused("empty", "")
+    refused("no collection", "05 01 75 08 95 01 81 02")
+    refused("open collection", "a1 01 75 08 95 01 81 02")
+    refused("end without start", "c0")
+    refused("one end too many", "a1 01 c0 c0")
+    refused("cut item", "a1 01 c0 27 01 02")
+    refused("cut long item", "a1 01 c0 fe c8 01")
+    refused("cut long head", "a1 01 c0 fe")
+    refused("report zero", "a1 01 85 00 c0")
+    refused("report above 255", "a1 01 86 00 01 c0")
+    refused("wide field", "a1 01 76 01 01 95 01 81 02 c0")
+    refused("huge count", "a1 01 75 08 97 ff ff ff ff 81 02 c0")
+    refused("huge report", "a1 01 75 08 96 ff 0f 81 02 81 02 c0")
+    refused("pop without push", "a1 01 b4 c0")
+    mut many := "a4"
+    repeat 400:
+        many += " a4"
+    end
+    refused("too many pushes", many)
+end
+
+func noise():
+    mut seed := 7
+    mut seen := 0
+    repeat 3000 in n:
+        mut bytes := Vector {} as Vector<u8>
+        repeat n % 60:
+            seed = (seed * 1103 + 12345) % 1000003
+            bytes.Push((seed & 255) as u8)
+        end
+        mut d := hid.ParseDescriptor(bytes)
+        each one in d.reports:
+            if one.size < 1 or one.size > 4096 or one.id < 0 or one.id > 255:
+                check("noise", false)
+            end
+        end
+        seen++
+        d.reports.Free()
+        bytes.Free()
+    end
+    check("noise", seen == 3000)
+end
+
+func closed():
+    mut data := Vector {} as Vector<u8>
+    data.Push(1 as u8)
+    check("no devices", hid.Devices().Len() == 0)
+    check("no access", hid.AccessStatus() == hid.AccessState.Idle and not hid.Update())
+    check("no open", not hid.Open("hid1") and not hid.IsOpen("hid1"))
+    check("closed", hid.OpenStatus("hid1") == hid.OpenState.Closed)
+    check("no send", not hid.Send("hid1", 0, data) and not hid.SendFeature("hid1", 0, data))
+    check("send idle", hid.SendStatus("hid1") == hid.AccessState.Idle)
+    check("no feature", not hid.RequestFeature("hid1", 1) and hid.FeatureStatus() == hid.AccessState.Idle)
+    check("feature empty", hid.Feature().data.Len() == 0)
+    check("no last", hid.LastReport("hid1").data.Len() == 0 and hid.Dropped("hid1") == 0)
+    check("no shape", not hid.Describe("hid1").valid)
+    check("bad vendor", not hid.RequestAccess(-1, 0) and not hid.RequestAccess(0x10000, 0))
+    check("bad product", not hid.RequestAccess(0, 5) and not hid.RequestAccess(1, 0x10000))
+    check("system", hid.IsSupported() or not hid.RequestAccess(0x1234, 1))
+    hid.Close("hid1")
+    hid.EndAccess()
+    check("still idle", hid.AccessStatus() == hid.AccessState.Idle)
+    data.Free()
+end
+
+func main:
+    good()
+    bad()
+    noise()
+    closed()
+    println passed, "checks passed"
+end

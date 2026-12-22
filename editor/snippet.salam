@@ -42,9 +42,34 @@ func part_value(frag: str, first: int, last: int, prefix: str): str:
     ret ""
 end
 
-pub func Decode(s: str): str:
+func b64_char(v: int): int:
+    if v < 26: ret 65 + v end
+    if v < 52: ret 71 + v end
+    if v < 62: ret v - 4 end
+    if v == 62: ret 45 end
+    ret 95
+end
+
+func bytes_of(s: str): Vector<int>:
+    mut v := Vector {} as Vector<int>
+    repeat s.Len() in i:
+        v.Push((s[i] as int) % 256)
+    end
+    ret v
+end
+
+func str_of(v: Vector<int>): str:
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    repeat v.Len() in i:
+        str.BufAppendChar(sb, v.Get(i))
+    end
+    out := str.BufStr(sb)
+    ret out
+end
+
+func b64_decode(s: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
     mut acc := 0
     mut bits := 0
     repeat s.Len() in i:
@@ -55,13 +80,157 @@ pub func Decode(s: str): str:
             if bits >= 8:
                 bits -= 8
                 p := 1 << bits
-                str.BufAppendChar(sb, (acc / p) % 256)
+                out.Push((acc / p) % 256)
                 acc %= p
             end
         end
     end
+    ret out
+end
+
+func b64_encode(v: Vector<int>): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut acc := 0
+    mut bits := 0
+    repeat v.Len() in i:
+        acc = acc * 256 + (v.Get(i) % 256)
+        bits += 8
+        until bits >= 6:
+            bits -= 6
+            p := 1 << bits
+            str.BufAppendChar(sb, b64_char((acc / p) % 64))
+            acc %= p
+        end
+    end
+    if bits > 0:
+        str.BufAppendChar(sb, b64_char((acc * (1 << (6 - bits))) % 64))
+    end
     out := str.BufStr(sb)
     ret out
+end
+
+func name_char(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+        c == 45 or c == 46
+end
+
+func flush_literals(out: Vector<int>, src: Vector<int>, first: int, last: int): Vector<int>:
+    mut at := first
+    until at < last:
+        mut n := last - at
+        if n > 128: n = 128 end
+        out.Push(n - 1)
+        repeat n in k:
+            out.Push(src.Get(at + k))
+        end
+        at += n
+    end
+    ret out
+end
+
+func hash3(src: Vector<int>, i: int): int:
+    ret (src.Get(i) * 63001 + src.Get(i + 1) * 251 + src.Get(i + 2)) % 4096
+end
+
+pub func Decode(s: str): str:
+    ret str_of(b64_decode(s))
+end
+
+pub func MaxHash(): int: ret 200000 end
+
+pub func MaxLink(): int: ret 32768 end
+
+pub func MaxExpanded(): int: ret 1000000 end
+
+pub func Fits(frag: str): bool:
+    ret frag.Len() <= MaxHash()
+end
+
+pub func Encode(s: str): str:
+    ret b64_encode(bytes_of(s))
+end
+
+pub func Pack(code: str): str:
+    src := bytes_of(code)
+    n := src.Len()
+    mut out := Vector {} as Vector<int>
+    mut table := Vector {} as Vector<int>
+    repeat 4096:
+        table.Push(-1)
+    end
+    mut i := 0
+    mut lit := 0
+    until i < n:
+        mut best := 0
+        mut dist := 0
+        if i + 3 <= n:
+            h := hash3(src, i)
+            cand := table.Get(h)
+            table.Set(h, i)
+            if cand >= 0 and i - cand <= 65535:
+                mut l := 0
+                until l < 130 and i + l < n and src.Get(cand + l) == src.Get(i + l):
+                    l++
+                end
+                if l >= 3:
+                    best = l
+                    dist = i - cand
+                end
+            end
+        end
+        if best >= 3:
+            out = flush_literals(out, src, lit, i)
+            out.Push(128 + best - 3)
+            out.Push(dist / 256)
+            out.Push(dist % 256)
+            i += best
+            lit = i
+        else:
+            i++
+        end
+    end
+    out = flush_literals(out, src, lit, n)
+    ret b64_encode(out)
+end
+
+pub func Unpack(z: str): str:
+    data := b64_decode(z)
+    n := data.Len()
+    mut out := Vector {} as Vector<int>
+    mut i := 0
+    until i < n:
+        tag := data.Get(i)
+        i++
+        if tag < 128:
+            cnt := tag + 1
+            if i + cnt > n: ret "" end
+            repeat cnt in k:
+                out.Push(data.Get(i + k))
+            end
+            i += cnt
+        else:
+            len := tag - 128 + 3
+            if i + 2 > n: ret "" end
+            dist := data.Get(i) * 256 + data.Get(i + 1)
+            i += 2
+            if dist < 1 or dist > out.Len(): ret "" end
+            repeat len:
+                out.Push(out.Get(out.Len() - dist))
+            end
+        end
+        if out.Len() > MaxExpanded(): ret "" end
+    end
+    ret str_of(out)
+end
+
+pub func Link(base: str, code: str, lang: str, mode: str): str:
+    plain := Encode(code)
+    packed := Pack(code)
+    if packed.Len() < plain.Len():
+        ret base + "#z=" + packed + "&lang=" + lang + "&mode=" + mode
+    end
+    ret base + "#code=" + plain + "&lang=" + lang + "&mode=" + mode
 end
 
 pub func Param(frag: str, key: str): str:
@@ -77,6 +246,71 @@ pub func Param(frag: str, key: str): str:
         end
     end
     ret part_value(frag, start, frag.Len(), prefix)
+end
+
+pub func MaxFiles(): int: ret 8 end
+
+pub func ValidName(n: str): bool:
+    if n.Len() < 7 or n.Len() > 40: ret false end
+    if not n.EndsWith(".salam"): ret false end
+    if n.StartsWith(".") or n.Find("..") >= 0: ret false end
+    repeat n.Len() in i:
+        if not name_char(n[i] as int): ret false end
+    end
+    ret true
+end
+
+pub func Serialize(files: Vector<str>): str:
+    mut out := ""
+    mut i := 0
+    until i + 1 < files.Len():
+        out += files.Get(i) + "\n" + str.FromInt(
+            files.Get(i + 1).Len() as i64
+        ) + "\n" + files.Get(i + 1)
+        i += 2
+    end
+    ret out
+end
+
+pub func Parse(s: str): Vector<str>:
+    mut files := Vector {} as Vector<str>
+    mut at := 0
+    until at < s.Len():
+        e1 := str.IndexFrom(s, "\n", at)
+        if e1 < 0: ret Vector {} end
+        name := s.Substr(at, e1 - at)
+        e2 := str.IndexFrom(s, "\n", e1 + 1)
+        if e2 < 0: ret Vector {} end
+        size := s.Substr(e1 + 1, e2 - e1 - 1).ToInt()
+        if size < 0 or e2 + 1 + size > s.Len(): ret Vector {} end
+        if not ValidName(name) or files.Len() >= MaxFiles() * 2: ret Vector {} end
+        files.Push(name)
+        files.Push(s.Substr(e2 + 1, size))
+        at = e2 + 1 + size
+    end
+    ret files
+end
+
+pub func WorkspaceLink(base: str, files: Vector<str>, lang: str, mode: str): str:
+    ret base + "#w=" + Pack(Serialize(files)) + "&lang=" + lang + "&mode=" + mode
+end
+
+pub func Workspace(frag: str): Vector<str>:
+    w := Param(frag, "w")
+    if w == "": ret Vector {} end
+    ret Parse(Unpack(w))
+end
+
+pub func Code(frag: str): str:
+    ws := Workspace(frag)
+    if ws.Len() >= 2:
+        ret ws.Get(1)
+    end
+    z := Param(frag, "z")
+    if z != "":
+        ret Unpack(z)
+    end
+    ret Decode(Param(frag, "code"))
 end
 
 pub func Body(frag: str): str:

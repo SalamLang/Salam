@@ -1,0 +1,229 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package iap
+
+import encoding.json
+import google
+import mem
+import net.http
+import str
+import time
+
+const PLAY_API := "https://androidpublisher.googleapis.com"
+const PLAY_SCOPE := "https://www.googleapis.com/auth/androidpublisher"
+const PLAY_REPLY_MAX := 1048576
+
+@en "PlayConfig"
+@fa "پیکربندی گوگل پلی"
+pub struct PlayConfig:
+    @en "package_name"
+    @fa "نام برنامه"
+    pub package_name: str = ""
+    @en "account"
+    @fa "حساب سرویس"
+    pub account: google.ServiceAccount = google.ServiceAccount {}
+    @en "api_base"
+    @fa "نشانی رابط"
+    pub api_base: str = "https://androidpublisher.googleapis.com"
+    @en "at"
+    @fa "زمان"
+    pub at: i64 = 0
+end
+
+func _play_path(cfg: PlayConfig, tail: str): str:
+    ret cfg.api_base + "/androidpublisher/v3/applications/" + _url_part(cfg.package_name) + "/" + tail
+end
+
+func _play_check(cfg: PlayConfig, token: str) throw:
+    if cfg.package_name.Len() == 0 or not cfg.account.ok:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "package_name and a service account are required")
+    end
+    if token.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "the purchase token is required")
+    end
+end
+
+func _play_call(cfg: PlayConfig, method: str, url: str, body: str): str throw:
+    mut attempt := 0
+    until attempt < 2:
+        mut ok := false
+        access := google.AccessToken(cfg.account, PLAY_SCOPE, ok)
+        if not ok:
+            throw _fail(ErrorKind.Unavailable, "iap.unauthorized", "no access token could be minted for the service account")
+        end
+        mut headers := http.NewHeaders()
+        defer headers.Free()
+        headers.Put("Authorization", google.Authorization(access))
+        headers.Put("Accept", "application/json")
+        if body.Len() > 0: headers.Put("Content-Type", "application/json") end
+        response := http.Do(method, url, headers, body, http.RequestOptions { timeout_ms = 30000, max_body = PLAY_REPLY_MAX })
+        status := http.Status(response)
+        text := str.Clone(http.Body(response))
+        http.FreeResponse(response)
+        if status == 401 and attempt == 0:
+            google.Forget(cfg.account)
+            attempt++
+            continue
+        end
+        if status == 404 or status == 410:
+            throw _fail(ErrorKind.NotFound, "iap.not_found", "Google Play has no such purchase")
+        end
+        if status == 401 or status == 403:
+            throw _fail(ErrorKind.PermissionDenied, "iap.unauthorized", "Google Play refused the service account")
+        end
+        if status < 200 or status >= 300:
+            throw _fail(ErrorKind.Unavailable, "iap.unavailable", "Google Play answered " + str.FromInt(status as i64))
+        end
+        ret text
+    end
+    throw _fail(ErrorKind.Unavailable, "iap.unauthorized", "Google Play refused the service account")
+end
+
+func _play_millis(doc: str, key: str): i64:
+    ret _field_number(doc, key)
+end
+
+func _play_time(doc: str, key: str): i64:
+    text := json.Get(doc, key)
+    if text.Len() == 0: ret 0 end
+    ret time.ParseISOOr(text, 0 as i64) * (1000 as i64)
+end
+
+func _play_product(doc: str, product_id: str, token: str, cfg: PlayConfig): Purchase:
+    mut p := Purchase {
+        store = "google",
+        kind = "product",
+        product_id = product_id,
+        token = token,
+        order_id = json.Get(doc, "orderId"),
+        account_id = json.Get(doc, "obfuscatedExternalAccountId"),
+        environment = json.Has(doc, "purchaseType") ? "test" : "production",
+        purchased_ms = _play_millis(doc, "purchaseTimeMillis"),
+        quantity = json.GetInt(doc, "quantity"),
+        acknowledged = json.GetInt(doc, "acknowledgementState") == 1,
+        raw = doc
+    }
+    if p.quantity <= 0: p.quantity = 1 end
+    p.transaction_id = p.order_id
+    state := json.Get(doc, "purchaseState")
+    if state == "0":
+        p.state = State.Purchased
+    else state == "1":
+        p.state = State.Revoked
+        p.revoked_ms = p.purchased_ms
+    else state == "2":
+        p.state = State.Pending
+    end
+    p.entitled = Entitled(p, cfg.at)
+    ret p
+end
+
+func _play_state(name: str): State:
+    switch name:
+        "SUBSCRIPTION_STATE_ACTIVE": ret State.Active end
+        "SUBSCRIPTION_STATE_IN_GRACE_PERIOD": ret State.GracePeriod end
+        "SUBSCRIPTION_STATE_ON_HOLD": ret State.OnHold end
+        "SUBSCRIPTION_STATE_PAUSED": ret State.Paused end
+        "SUBSCRIPTION_STATE_CANCELED": ret State.Canceled end
+        "SUBSCRIPTION_STATE_EXPIRED": ret State.Expired end
+        "SUBSCRIPTION_STATE_PENDING", "SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED":
+            ret State.Pending
+        end
+        else: ret State.Unknown end
+    end
+    ret State.Unknown
+end
+
+func _play_subscription(doc: str, token: str, cfg: PlayConfig): Purchase throw:
+    lines := json.Items(json.GetRaw(doc, "lineItems"))
+    if lines.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the subscription has no line items")
+    end
+    mut line := lines.Get(0)
+    mut expires := 0 as i64
+    each item in lines:
+        until_ms := _play_time(item, "expiryTime")
+        if until_ms > expires:
+            expires = until_ms
+            line = item
+        end
+    end
+    ids := json.Get(doc, "externalAccountIdentifiers")
+    mut p := Purchase {
+        store = "google",
+        kind = "subscription",
+        product_id = json.Get(line, "productId"),
+        token = token,
+        order_id = json.Get(doc, "latestOrderId"),
+        account_id = json.Get(ids, "obfuscatedExternalAccountId"),
+        environment = json.Has(doc, "testPurchase") ? "test" : "production",
+        purchased_ms = _play_time(doc, "startTime"),
+        expires_ms = expires,
+        acknowledged = json.Get(doc, "acknowledgementState") == "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+        auto_renewing = json.Get(json.Get(line, "autoRenewingPlan"), "autoRenewEnabled") == "true",
+        state = _play_state(json.Get(doc, "subscriptionState")),
+        raw = doc
+    }
+    p.transaction_id = p.order_id
+    if p.state == State.Unknown or p.product_id.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the subscription has no known state or product")
+    end
+    p.entitled = Entitled(p, cfg.at)
+    ret p
+end
+
+@en "VerifyProduct"
+@fa "تایید محصول گوگل"
+pub func VerifyProduct(cfg: PlayConfig, product_id: str, token: str): Purchase throw:
+    try _play_check(cfg, token)
+    if product_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "product_id is required")
+    end
+    url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token))
+    doc := try _play_call(cfg, "GET", url, "")
+    ret _play_product(doc, product_id, token, cfg)
+end
+
+@en "VerifySubscription"
+@fa "تایید اشتراک گوگل"
+pub func VerifySubscription(cfg: PlayConfig, token: str): Purchase throw:
+    try _play_check(cfg, token)
+    url := _play_path(cfg, "purchases/subscriptionsv2/tokens/" + _url_part(token))
+    doc := try _play_call(cfg, "GET", url, "")
+    ret try _play_subscription(doc, token, cfg)
+end
+
+@en "AcknowledgeProduct"
+@fa "تایید دریافت محصول گوگل"
+pub func AcknowledgeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
+    try _play_check(cfg, token)
+    url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":acknowledge")
+    _reply := try _play_call(cfg, "POST", url, "{}")
+end
+
+@en "AcknowledgeSubscription"
+@fa "تایید دریافت اشتراک گوگل"
+pub func AcknowledgeSubscription(cfg: PlayConfig, subscription_id: str, token: str) throw:
+    try _play_check(cfg, token)
+    url := _play_path(cfg, "purchases/subscriptions/" + _url_part(subscription_id) + "/tokens/" + _url_part(token) + ":acknowledge")
+    _reply := try _play_call(cfg, "POST", url, "{}")
+end
+
+@en "ConsumeProduct"
+@fa "مصرف محصول گوگل"
+pub func ConsumeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
+    try _play_check(cfg, token)
+    url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":consume")
+    _reply := try _play_call(cfg, "POST", url, "{}")
+end

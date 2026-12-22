@@ -865,6 +865,46 @@ else
     diff sd_sys.out sd_own.out
 fi
 
+echo "== malloc_trim gives freed blocks back"
+cat >trim.salam <<'EOS'
+import io
+
+extern:
+    func malloc(n: u64): void*
+    func free(p: void*)
+    func malloc_trim(pad: u64): int
+end
+
+func rss_kb(): int:
+    data := io.ReadFile("/proc/self/status")
+    at := data.Find("VmRSS:")
+    rest := data.Substr(at + 6, data.Len() - at - 6).Trim()
+    ret rest.Split(" ").Get(0).ToInt()
+end
+
+func main:
+    mut ptrs := Vector {} as Vector<void*>
+    repeat 1500 in i:
+        n := (30000 + (i % 7) * 4096) as u64
+        p := malloc(n) as u8*
+        p[0] = 1
+        p[n - 1] = 1
+        ptrs.Push(p as void*)
+    end
+    each p in ptrs:
+        free(p)
+    end
+    before := rss_kb()
+    t := malloc_trim(0 as u64)
+    after := rss_kb()
+    q := malloc(30000) as u8*
+    q[29999] = 7
+    println t, before - after > before / 4, q[29999]
+end
+EOS
+build trim.salam --libc=salam -o trim_own
+./trim_own
+
 echo "== cross builds need no sysroot"
 for t in aarch64-linux-gnu riscv64-linux-gnu; do
     build app.salam --libc=salam --target=$t -o app_$t

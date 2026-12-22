@@ -1,0 +1,82 @@
+import device.cast
+import net.tcp
+import thread
+import str
+import time
+
+mut server := tcp.Server {}
+mut last := ""
+mut sent := ""
+
+func fake(_arg: void*):
+    repeat 11:
+        conn := tcp.Accept(server)
+        mut req := tcp.Read(conn, 8192)
+        if req.Find("POST ") == 0 and req.Find("</s:Envelope>") < 0:
+            req += tcp.Read(conn, 8192)
+        end
+        last = str.Clone(req)
+        if req.Find("SetAVTransportURI") >= 0:
+            sent = str.Clone(req)
+        end
+        mut body := ""
+        if req.Find("GET /desc.xml") == 0:
+            body = "<root><device><friendlyName>Living &amp; TV</friendlyName><serviceList>" +
+                "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/avt</controlURL></service>" +
+                "<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>rc</controlURL></service>" +
+                "</serviceList></device></root>"
+        else req.Find("GetPositionInfo") >= 0:
+            body = "<s:Envelope><s:Body><u:R><RelTime>0:01:05</RelTime><TrackDuration>01:00:00.000</TrackDuration></u:R></s:Body></s:Envelope>"
+        else req.Find("GetVolume") >= 0:
+            body = "<a><CurrentVolume>40</CurrentVolume></a>"
+        else req.Find("#Pause") >= 0:
+            body = "<a><errorCode>701</errorCode></a>"
+        else:
+            body = "<a>ok</a>"
+        end
+        status := req.Find("#Pause") >= 0 ? "500 Error" : "200 OK"
+        _ := tcp.Write(conn, "HTTP/1.1 " + status + "\r\nContent-Length: " + str.FromInt(body.Len()) + "\r\nConnection: close\r\n\r\n" + body)
+        tcp.Close(conn)
+    end
+end
+
+func has(text: str): bool:
+    ret last.Find(text) >= 0
+end
+
+func main:
+    println cast.IsSupported()
+    println cast.FormatTime(3725), cast.ParseTime("01:02:05"), cast.ParseTime("0:00:07.500"), cast.ParseTime("bad")
+    println cast.LocationOf("HTTP/1.1 200 OK\r\nLocation: http://10.0.0.5:80/d.xml\r\n\r\n", "10.0.0.5")
+    println "[" + cast.LocationOf("HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.9/d.xml\r\n\r\n", "10.0.0.5") + "]"
+    bad := "<root><URLBase>http://evil/</URLBase><service><serviceType>x:service:AVTransport:1</serviceType><controlURL>http://10.0.0.1/c</controlURL></service></root>"
+    println cast.ParseDescription(bad, "http://10.0.0.5/d.xml").Ok()
+    mut many := str.NewBuilder()
+    repeat 40000:
+        str.BufAppend(many, "<service></service>")
+    end
+    started := time.MonoMillis()
+    println cast.ParseDescription(str.BufStr(many), "http://10.0.0.5/d.xml").Ok()
+    println time.MonoMillis() - started < 15000 as i64
+    server = tcp.Bind(0)
+    t := thread.SpawnStack(fake, null, 0 as u64)
+    base := "http://127.0.0.1:" + str.FromInt(tcp.Port(server))
+    r := cast.Open(base + "/desc.xml")
+    println r.Ok(), r.name, r.control_url == base + "/avt", r.volume_url == base + "/rc"
+    println cast.Play(r, "http://10.0.0.2/a.mp4?x=1&y=2", "Tom <1>")
+    println sent.Find("Tom &amp;lt;1&amp;gt;") >= 0
+    println has("SOAPAction: \"urn:schemas-upnp-org:service:AVTransport:1#Play\""), has("<Speed>1</Speed>")
+    p := cast.Position(r)
+    println p.seconds, p.duration
+    println cast.Volume(r)
+    println cast.SetVolume(r, 130), has("<DesiredVolume>100</DesiredVolume>")
+    println cast.Pause(r), cast.LastError()
+    println cast.Seek(r, 90), has("<Target>00:01:30</Target>")
+    println cast.Resume(r), cast.Stop(r), cast.State(r) == cast.CastState.Unknown
+    println cast.StateFrom("PLAYING") == cast.CastState.Playing, cast.StateFrom("x") == cast.CastState.Unknown
+    if cast.LastError() == "search the network":
+        println cast.Find(100).Len()
+    end
+    thread.Join(t)
+    tcp.CloseServer(server)
+end

@@ -1,0 +1,224 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package authsession
+
+if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM_OS_WINDOWS or (SALAM_OS_MAC and not defined(SALAM_OS_IOS))):
+    import net.internal.rawsock
+    import os.desktop.launch
+    import time
+
+    const _DK_MAX_REQUEST := 8192
+
+    mut _dk_sock := rawsock.Socket {}
+    mut _dk_port := 0
+    mut _dk_uri := ""
+    mut _dk_path := ""
+    mut _dk_state := 0
+    mut _dk_result := ""
+    mut _dk_error := ""
+    mut _dk_deadline := 0 as i64
+    mut _dk_watch := 0
+
+    func _dk_close():
+        if _dk_sock.fd >= 0:
+            rawsock.Close(_dk_sock)
+            _dk_sock = rawsock.Socket {}
+        end
+        if _dk_watch > 0:
+            device.Unwatch(_dk_watch)
+            _dk_watch = 0
+        end
+    end
+
+    func _dk_end(state: int, error: str):
+        _dk_state = state
+        _keep(_dk_error, error)
+        _dk_close()
+    end
+
+    func _dk_read(c: rawsock.Socket): str:
+        mut got := str.Clone("")
+        until got.Len() < _DK_MAX_REQUEST and not str.Contains(got, "\r\n\r\n"):
+            part := rawsock.Recv(c, 4096)
+            if part.Len() == 0:
+                mem.Free(part as void*)
+                break
+            end
+            next := got + part
+            mem.Free(got as void*)
+            mem.Free(part as void*)
+            got = next
+        end
+        ret got
+    end
+
+    func _dk_host_ok(value: str): bool:
+        port := str.FromInt(_dk_port as i64)
+        defer mem.Free(port as void*)
+        a := "127.0.0.1:" + port
+        b := "localhost:" + port
+        low := str.Lower(value)
+        ok := low == a or low == b
+        mem.Free(a as void*)
+        mem.Free(b as void*)
+        mem.Free(low as void*)
+        ret ok
+    end
+
+    func _dk_check(request: str): str:
+        first_end := str.Find(request, "\r\n")
+        if first_end < 0 or not str.Contains(request, "\r\n\r\n"):
+            ret str.Clone("")
+        end
+        line := str.Substr(request, 0, first_end)
+        defer mem.Free(line as void*)
+        if not str.StartsWith(line, "GET /") or not (line.EndsWith(" HTTP/1.1") or line.EndsWith(" HTTP/1.0")):
+            ret str.Clone("")
+        end
+        target := str.Substr(line, 4, line.Len() - 13)
+        path := str.Substr(target, 0, _cut(target, "?#"))
+        good_target := _plain(target) and path == _dk_path
+        mem.Free(path as void*)
+        if not good_target:
+            mem.Free(target as void*)
+            ret str.Clone("")
+        end
+        head := str.Substr(request, first_end + 2, str.Find(request, "\r\n\r\n") - first_end - 2)
+        defer mem.Free(head as void*)
+        lines := head.Split("\r\n")
+        defer lines.FreeAll()
+        mut hosts := 0
+        mut host_ok := false
+        each h in lines:
+            if str.StartsWithFold(h, "host:"):
+                hosts++
+                raw := str.Substr(h, 5, h.Len() - 5)
+                value := str.Trim(raw)
+                host_ok = _dk_host_ok(value)
+                mem.Free(raw as void*)
+                mem.Free(value as void*)
+            end
+        end
+        if hosts != 1 or not host_ok:
+            mem.Free(target as void*)
+            ret str.Clone("")
+        end
+        ret target
+    end
+
+    func _dk_poll(): bool:
+        if _dk_state != 1:
+            ret false
+        end
+        if time.NowMillis() > _dk_deadline:
+            _dk_end(4, "no answer came back before the timeout")
+            ret true
+        end
+        c := rawsock.Accept(_dk_sock)
+        if c.fd < 0:
+            ret false
+        end
+        rawsock.SetNonBlocking(c, false)
+        rawsock.SetTimeout(c, 500)
+        request := _dk_read(c)
+        target := _dk_check(request)
+        mem.Free(request as void*)
+        if target.Len() == 0:
+            _sent := rawsock.Send(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            rawsock.Close(c)
+            mem.Free(target as void*)
+            ret false
+        end
+        page := "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title></head><body><p>The sign-in is finished. You can close this tab.</p></body></html>"
+        size := str.FromInt(page.Len() as i64)
+        reply := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " + size + "\r\n\r\n" + page
+        _sent := rawsock.Send(c, reply)
+        mem.Free(size as void*)
+        mem.Free(reply as void*)
+        rawsock.Close(c)
+        port := str.FromInt(_dk_port as i64)
+        whole := "http://127.0.0.1:" + port + target
+        _keep(_dk_result, whole)
+        mem.Free(port as void*)
+        mem.Free(whole as void*)
+        mem.Free(target as void*)
+        _dk_end(2, "")
+        ret true
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_callback_ok(callback: str): bool:
+        ret _dk_sock.fd >= 0 and _dk_uri.Len() > 0 and callback == _dk_uri
+    end
+
+    func _os_loopback(path: str): str:
+        if _dk_state == 1:
+            ret str.Clone("")
+        end
+        _dk_close()
+        s := rawsock.ListenOn("127.0.0.1", 0, rawsock.SOCK_STREAM)
+        if s.fd < 0:
+            ret str.Clone("")
+        end
+        rawsock.SetNonBlocking(s, true)
+        _dk_sock = s
+        _dk_port = rawsock.LocalPort(s)
+        port := str.FromInt(_dk_port as i64)
+        uri := "http://127.0.0.1:" + port + path
+        _keep(_dk_uri, uri)
+        _keep(_dk_path, path)
+        mem.Free(port as void*)
+        _dk_state = 0
+        ret uri
+    end
+
+    func _os_start(url: str, _callback: str, _ephemeral: bool, timeout: int): bool:
+        _keep(_dk_result, "")
+        _keep(_dk_error, "")
+        if not launch.OpenURL(url):
+            _dk_end(4, "no browser could be opened")
+            ret false
+        end
+        _dk_state = 1
+        _dk_deadline = time.NowMillis() + (timeout as i64) * 1000
+        _dk_watch = device.Watch(100, (): ret _dk_poll() end)
+        ret true
+    end
+
+    func _os_status(): int:
+        ret _dk_state
+    end
+
+    func _os_result(): str:
+        ret str.Clone(_dk_result)
+    end
+
+    func _os_error(): str:
+        ret str.Clone(_dk_error)
+    end
+
+    func _os_cancel(): bool:
+        _dk_end(3, "")
+        ret true
+    end
+
+    func _os_release(): bool:
+        open := _dk_sock.fd >= 0
+        _dk_close()
+        ret open
+    end
+end

@@ -317,6 +317,9 @@ stepb test benchmem --benchmem --benchtime=5ms --backend=c
 stepb test benchmem --benchmem --benchtime=5ms --run=bench_two --format=teamcity
 step test benchmem --benchmem --backend=vm
 step test benchmem --benchmem --leaks
+mkdir leaks
+printf 'func test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >leaks/one_test.salam
+step test leaks --leaks
 printf '// FLAGS: --backend=vm\nfunc bench_one():\n    testing.AssertTrue(true)\nend\n' >benchmem/vm_test.salam
 step test benchmem/vm_test.salam --benchmem
 mkdir prop
@@ -402,6 +405,9 @@ step test cover --cover --cover-out=cover.lcov
 echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
+step test cover --cover --backend=tree --cover-out=cover_tree.lcov
+echo "== lcov tree"
+cat cover_tree.lcov
 step test cover --cover --bench
 mkdir coverlines
 cat >coverlines/checks.salam <<'EOT'
@@ -443,6 +449,79 @@ printf 'pub func half(n: int): int:\n    if n == 0: ret 0 end\n    a := [1, 2]\n
 printf 'include half "%s/elsewhere/half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.half(0), 0)\n    testing.AssertEqInt(half.half(1), 0)\nend\n' \
     "$work" >coverabs/abs_test.salam
 step test coverabs --cover
+mkdir -p coverpkg/shapes
+cat >coverpkg/shapes/shapes.salam <<'EOT'
+package shapes
+
+pub struct Box:
+    pub side: int = 0
+
+    pub func area(): int:
+        ret this.side * this.side
+    end
+end
+
+pub func grade(n: int): str:
+    if n > 10:
+        ret "big"
+    else n > 5:
+        ret "medium"
+    else:
+        ret "small"
+    end
+end
+
+pub func sign(n: int): int:
+    if n < 0: ret -1 end
+    ret 1
+end
+
+pub func name(n: int): str:
+    switch n:
+        1:
+            ret "one"
+        end
+        2: ret "two" end
+        else:
+            ret "many"
+        end
+    end
+    ret ""
+end
+EOT
+cat >coverpkg/shapes/extra.salam <<'EOT'
+package shapes
+
+@fa "بی‌استفاده"
+pub func unused(n: int): int:
+    ret n + 1
+end
+EOT
+cat >coverpkg/shapes_test.salam <<'EOT'
+include shapes "shapes/shapes.salam"
+
+func test_shapes():
+    b := shapes.Box { side = 3 }
+    testing.AssertEqInt(b.area(), 9)
+    testing.AssertEqStr(shapes.grade(20), "big")
+    testing.AssertEqStr(shapes.grade(7), "medium")
+    testing.AssertEqInt(shapes.sign(4), 1)
+    testing.AssertEqStr(shapes.name(2), "two")
+end
+EOT
+step test coverpkg --cover --cover-out=pkg.lcov
+echo "== lcov"
+cat pkg.lcov
+step test coverpkg --cover-min=50
+step test coverpkg --cover-min=90
+step test coverpkg --cover-min=90 --format=json
+step test coverpkg --cover-min=101
+step test coverpkg --cover-min=half
+mkdir -p coverdep/lib coverdep/app
+printf 'package lib\n\npub func double(n: int): int:\n    if n == 0:\n        ret 0\n    end\n    ret n * 2\nend\n' >coverdep/lib/lib.salam
+printf '[package]\nname = "app"\n\n[dependencies]\n"example.com/me/lib" = { path = "../lib" }\n' >coverdep/app/salam.toml
+printf 'import "example.com/me/lib"\n\nfunc test_double():\n    testing.AssertEqInt(lib.double(2), 4)\nend\n' >coverdep/app/app_test.salam
+step test coverdep/app --cover
 mkdir -p proj/tests/slow
 printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\nflags = ["--define=EXTRA"]\n' >proj/salam.toml
 printf 'func test_a():\n    testing.AssertEqInt(1, 1)\nend\n' >proj/tests/a_test.salam
@@ -464,6 +543,9 @@ cd "$work/fa" || exit 1
 step test
 step test math_test.salam --format=json
 step test math_test.salam --skip=جمع
+mkdir leaks
+printf '// زبان: فارسی\nتابع آزمون یک():\n    آزمایش.ادعای برابری عدد(۱، ۱)\nپایان\n' >leaks/یک_test.salam
+step test leaks --leaks
 mkdir inline
 cp "$root/tests/fa/basics/inline_tests.salam" inline/برنامه.salam
 printf '\nتابع آماده سازی():\n    سرچاپ "آماده"\nپایان\n' >>inline/برنامه.salam
@@ -525,6 +607,44 @@ cat >cover/calc_test.salam <<'EOT'
 پایان
 EOT
 step test cover --cover --error-lang=fa
+step test cover --cover --backend=vm --error-lang=fa
+mkdir -p coverpkg/شکل
+cat >coverpkg/شکل/شکل.salam <<'EOT'
+// زبان: فارسی
+بسته شکل
+
+همگانی تابع رتبه(عدد: صحیح): رشته:
+    اگر عدد بزرگتر 10:
+        برگشت "بزرگ"
+    وگرنه عدد بزرگتر 5:
+        برگشت "میانه"
+    وگرنه:
+        برگشت "کوچک"
+    پایان
+پایان
+EOT
+cat >coverpkg/شکل/دیگر.salam <<'EOT'
+// زبان: فارسی
+بسته شکل
+
+همگانی تابع بی‌استفاده(عدد: صحیح): صحیح:
+    برگشت عدد + 1
+پایان
+EOT
+cat >coverpkg/شکل_test.salam <<'EOT'
+// زبان: فارسی
+فراخوانی شکل "شکل/شکل.salam"
+
+تابع آزمون رتبه():
+    آزمایش.ادعای برابری رشته(شکل.رتبه(20)، "بزرگ")
+    آزمایش.ادعای برابری رشته(شکل.رتبه(7)، "میانه")
+پایان
+EOT
+step test coverpkg --cover --cover-out=pkg.lcov --error-lang=fa
+echo "== lcov"
+cat pkg.lcov
+step test coverpkg --cover-min=90 --error-lang=fa
+step test coverpkg --cover-min=بد --error-lang=fa
 mkdir bench
 cat >bench/جمع_test.salam <<'EOT'
 // زبان: فارسی

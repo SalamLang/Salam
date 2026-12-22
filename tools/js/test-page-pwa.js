@@ -1,5 +1,6 @@
 // Usage: node test-page-pwa.js DIR
-// DIR holds the folders one, two, off, plain and split written by
+// DIR holds the folders one, two, off, plain, split, share, shareget,
+// sharegethash and sharehash written by
 // tools/bash/test-page-pwa.sh.
 const fs = require("fs");
 const http = require("http");
@@ -54,7 +55,7 @@ function serve() {
   const site = { dir: "one", asked: [] };
   const server = http.createServer((req, res) => {
     const name = decodeURIComponent(req.url.split("?")[0]);
-    site.asked.push(name);
+    site.asked.push(req.method === "GET" ? name : req.method + " " + name);
     const dir = path.join(root, site.dir);
     let file = path.join(dir, name);
     if (fs.existsSync(file) && fs.statSync(file).isDirectory())
@@ -132,9 +133,43 @@ function built() {
       manifest.start_url === "./" &&
       manifest.scope === "./" &&
       manifest.display === "standalone" &&
-      manifest.icons[0].sizes === "512x512" &&
+      manifest.icons
+        .filter((i) => !i.purpose)
+        .map((i) => i.sizes)
+        .join() ===
+        "48x48,72x72,96x96,128x128,144x144,152x152,192x192,256x256,384x384,512x512" &&
+      manifest.icons
+        .filter((i) => i.purpose === "maskable")
+        .map((i) => i.sizes)
+        .join() === "192x192,512x512" &&
       manifest.shortcuts[0].url === "./about",
     JSON.stringify(manifest),
+  );
+  const sizeOf = (dir, name) => {
+    const file = path.join(root, dir, name);
+    const head = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+    return head.length > 24 && head.readUInt32BE(1) === 0x504e470d
+      ? head.readUInt32BE(16) + "x" + head.readUInt32BE(20)
+      : "";
+  };
+  check(
+    "every icon of the manifest is a PNG of the size it names",
+    manifest.icons.every((i) => sizeOf("one", i.src) === i.sizes),
+    JSON.stringify(manifest.icons),
+  );
+  check(
+    "the worker keeps every icon for offline",
+    manifest.icons.every((i) =>
+      read("one", "sw.js").includes('"' + i.src + '"'),
+    ),
+  );
+  const given = JSON.parse(read("icons", "manifest.webmanifest")).icons;
+  check(
+    "icons = [...] lists the given files and makes none of its own",
+    given.map((i) => i.sizes + (i.purpose || "")).join() ===
+      "96x96,512x512,192x192maskable,512x512maskable" &&
+      given.every((i) => sizeOf("icons", i.src) === i.sizes),
+    JSON.stringify(given),
   );
   const again = read("one", "sw.js");
   check(
@@ -156,6 +191,20 @@ async function installable(browser, site) {
   await page.goto(site.base + "/");
   check("the worker gets ready", await until(page, "seen", "ready"));
   check("one worker", (await workers(page)) === "1 0", await workers(page));
+  const cdp = await context.newCDPSession(page);
+  const found = await cdp.send("Page.getInstallabilityErrors");
+  check(
+    "Chromium finds no installability error (a test context is always incognito)",
+    found.installabilityErrors.filter((e) => e.errorId !== "in-incognito")
+      .length === 0,
+    JSON.stringify(found.installabilityErrors),
+  );
+  const app = await cdp.send("Page.getAppManifest");
+  check(
+    "Chromium reads the manifest without a parse error",
+    app.errors.length === 0 && JSON.parse(app.data).icons.length === 12,
+    JSON.stringify(app.errors),
+  );
 
   await context.setOffline(true);
   await page.reload();
@@ -221,6 +270,64 @@ async function installable(browser, site) {
   }
   check("Remove takes the offline copy away", left === "0 0 ", left);
   check("no page errors", errors.length === 0, errors.join(" | "));
+  await context.close();
+}
+
+async function push(browser, site) {
+  site.dir = "one";
+  const context = await browser.newContext();
+  await context.grantPermissions(["notifications"], { origin: site.base });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  let registration = "";
+  cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
+    for (const one of e.registrations)
+      if (!one.isDeleted) registration = one.registrationId;
+  });
+  await cdp.send("ServiceWorker.enable");
+  await page.goto(site.base + "/");
+  await until(page, "seen", "ready");
+  for (let i = 0; i < 50 && !registration; i++) await page.waitForTimeout(100);
+  const deliver = async (data) => {
+    await cdp.send("ServiceWorker.deliverPushMessage", {
+      origin: site.base,
+      registrationId: registration,
+      data,
+    });
+  };
+  const notices = () =>
+    page.evaluate(async () => {
+      const made = await (
+        await navigator.serviceWorker.ready
+      ).getNotifications();
+      return made
+        .map((n) => [n.title, n.body, n.tag, n.data.url].join(","))
+        .sort();
+    });
+  await deliver(
+    JSON.stringify({ title: "New", body: "Order", tag: "a", url: "./about" }),
+  );
+  await deliver("plain words");
+  let seen = [];
+  for (let i = 0; i < 50 && seen.length < 2; i++) {
+    seen = await notices();
+    await page.waitForTimeout(100);
+  }
+  const app = seen.find((n) => n.includes("plain words")) || "";
+  check(
+    "a push message is shown",
+    seen.includes("New,Order,a,./about"),
+    seen.join(" | "),
+  );
+  check(
+    "a push of plain text takes the app name",
+    app.endsWith(",plain words,,") && app.length > 14,
+    seen.join(" | "),
+  );
+  const gone = await page.evaluate(
+    () => new Promise((done) => window.__salam_pwa.unsubscribe(done)),
+  );
+  check("nothing to unsubscribe", gone === false, gone);
   await context.close();
 }
 
@@ -419,7 +526,7 @@ async function split(browser, site) {
   site.dir = "split";
   const parts = fs
     .readdirSync(path.join(root, "split"))
-    .filter((f) => /^index\.r\d+\.js$/.test(f));
+    .filter((f) => /^index\.r\d+\.[0-9a-f]{8}\.js$/.test(f));
   const worker = fs.readFileSync(path.join(root, "split", "sw.js"), "utf8");
   check("the page has route scripts", parts.length >= 3, parts.length);
   check(
@@ -451,7 +558,7 @@ async function split(browser, site) {
   const from = await page.evaluate(() =>
     Array.from(document.querySelectorAll("script"), (s) =>
       s.getAttribute("src"),
-    ).filter((src) => /index\.r\d+\.js/.test(src || "")),
+    ).filter((src) => /index\.r\d+\.[0-9a-f]{8}\.js/.test(src || "")),
   );
   check(
     "route scripts load from the folder of the main script",
@@ -465,6 +572,349 @@ async function split(browser, site) {
   await context.close();
 }
 
+const fresh = process.env.SALAM_TEST_LANG === "fa" ? "تازه" : "New";
+const manifestOf = (dir) =>
+  JSON.parse(
+    fs.readFileSync(path.join(root, dir, "manifest.webmanifest"), "utf8"),
+  );
+
+async function sharePage(browser, site, dir) {
+  site.dir = dir;
+  const context = await browser.newContext();
+  await context.addInitScript(() => {
+    window.badges = [];
+    const set = (n) => {
+      window.badges.push(n);
+      return n === 3 ? Promise.reject(new Error("no")) : Promise.resolve();
+    };
+    Navigator.prototype.setAppBadge = set;
+  });
+  const page = await context.newPage();
+  page.errors = [];
+  page.on("pageerror", (e) => page.errors.push(e.message));
+  await page.goto(site.base + "/");
+  await page.evaluate(() =>
+    navigator.serviceWorker.ready
+      .then(
+        () =>
+          navigator.serviceWorker.controller ||
+          new Promise((done) =>
+            navigator.serviceWorker.addEventListener("controllerchange", done),
+          ),
+      )
+      .then(() => true),
+  );
+  return page;
+}
+
+// what a browser does when the user picks the app in its share sheet
+async function send(page, words, files) {
+  await Promise.all([
+    page.waitForNavigation(),
+    page.evaluate(
+      ([fields, list]) => {
+        const form = document.createElement("form");
+        form.method = "post";
+        form.enctype = "multipart/form-data";
+        form.action = new URL(
+          "./salam-share",
+          new URL("/", location.href),
+        ).href;
+        for (const [name, value] of Object.entries(fields)) {
+          const box = document.createElement("textarea");
+          box.name = name;
+          box.value = value;
+          form.append(box);
+        }
+        const all = new DataTransfer();
+        for (const [name, type, body] of list)
+          all.items.add(
+            new File(
+              [typeof body === "number" ? new Uint8Array(body) : body],
+              name,
+              { type },
+            ),
+          );
+        const input = document.createElement("input");
+        input.type = "file";
+        input.multiple = true;
+        input.name = "files";
+        input.files = all.files;
+        form.append(input);
+        document.body.append(form);
+        form.submit();
+      },
+      [words, files],
+    ),
+  ]);
+}
+
+const shareCaches = (page) =>
+  page.evaluate(async () => {
+    let n = 0;
+    for (const name of await window.caches.keys())
+      if (name.startsWith("salam-share "))
+        n += (await (await window.caches.open(name)).keys()).length;
+    return n;
+  });
+
+async function shared(browser, site) {
+  const manifest = manifestOf("share");
+  check(
+    "the manifest asks for files",
+    manifest.share_target.method === "POST" &&
+      manifest.share_target.params.files[0].accept.join() ===
+        "image/*,text/html,.txt",
+    JSON.stringify(manifest.share_target),
+  );
+  check(
+    "only shortcuts inside the app are in the manifest",
+    manifest.shortcuts.map((s) => s.url).join() ===
+      "./new?salam-shortcut=0,./?salam-shortcut=1",
+    JSON.stringify(manifest.shortcuts),
+  );
+  const page = await sharePage(browser, site, "share");
+  check(
+    "the page knows what it was built with",
+    await until(page, "can", "receives shortcuts"),
+    await text(page, "can"),
+  );
+  check("nothing came yet", (await text(page, "came")) === "0");
+
+  await send(
+    page,
+    { title: "A\ntitle", text: "some text", url: "javascript:alert(1)" },
+    [
+      ["../../p.png", "image/png", "abc"],
+      ["x.html", "text/html", "<script>parent.hacked = 1</script>"],
+      ["note.TXT", "", "words"],
+      ["run.exe", "application/x-msdownload", "MZ"],
+    ],
+  );
+  check("a share arrives", await until(page, "came", "1"));
+  check(
+    "on the page that receives shares",
+    (await text(page, "where")) === fresh && page.url() === site.base + "/new",
+    page.url(),
+  );
+  check(
+    "with its title and text",
+    /^A\s+title$/.test(await text(page, "title")) &&
+      (await text(page, "text")) === "some text",
+    await text(page, "title"),
+  );
+  check(
+    "a script address is no link",
+    (await text(page, "link")) === "",
+    await text(page, "link"),
+  );
+  check(
+    "the files it asked for, with safe names",
+    (await text(page, "names")) ===
+      "p.png image/png 3;x.html text/html 34;note.TXT application/octet-stream 5;",
+    await text(page, "names"),
+  );
+  check("the other one is counted", (await text(page, "skipped")) === "1");
+  const places = await page.$$eval(".place", (all) =>
+    all.map((one) => one.textContent),
+  );
+  const read = (list) =>
+    page.evaluate(
+      (urls) =>
+        Promise.all(
+          urls.map((url) =>
+            fetch(url)
+              .then((res) => res.blob())
+              .then(async (b) => b.type + " " + (await b.text()).slice(0, 8))
+              .catch(() => "gone"),
+          ),
+        ).then((all) => all.join("|")),
+      list,
+    );
+  const bodies = await read(places);
+  check(
+    "the files can be read, and html is not html any more",
+    bodies ===
+      "image/png abc|application/octet-stream <script>|application/octet-stream words",
+    bodies,
+  );
+  check(
+    "nothing of it went to the server",
+    !site.asked.some((name) => name.startsWith("POST")),
+  );
+  check("nothing is left in the browser", (await shareCaches(page)) === 0);
+  await page.click("#clear");
+  check("ClearShare forgets it", await until(page, "names", ""));
+  const after = await read(places);
+  check("and frees the files", after === "gone|gone|gone", after);
+  await page.reload();
+  await page.waitForTimeout(300);
+  check("a reload brings nothing back", (await text(page, "came")) === "0");
+
+  await send(
+    page,
+    { title: "", text: "Look https://example.com/a.", url: "" },
+    Array.from({ length: 22 }, (_, i) => ["n" + i + ".png", "image/png", "x"]),
+  );
+  await until(page, "came", "1");
+  check(
+    "a link in the text is found",
+    (await text(page, "link")) === "https://example.com/a",
+    await text(page, "link"),
+  );
+  check(
+    "at most 20 files",
+    (await page.$$(".place")).length === 20 &&
+      (await text(page, "skipped")) === "2",
+    await text(page, "skipped"),
+  );
+  await send(page, { title: "big" }, [
+    ["big.png", "image/png", 101 * 1024 * 1024],
+  ]);
+  check("a share that is too large arrives", await until(page, "came", "1"));
+  check(
+    "without its file",
+    (await text(page, "names")) === "" &&
+      (await text(page, "skipped")) === "1" &&
+      (await shareCaches(page)) === 0,
+    await text(page, "names"),
+  );
+
+  for (const [query, opened, came] of [
+    ["salam-shortcut=0", "/new", "0"],
+    ["salam-shortcut=2", "none", "0"],
+    ["salam-shortcut=3", "none", "0"],
+    ["salam-shortcut=4", "none", "0"],
+    ["salam-shortcut=99", "none", "0"],
+    ["salam-shortcut=length", "none", "0"],
+    ["salam-share=abc", "none", "0"],
+  ]) {
+    await page.goto(site.base + "/new?" + query + "&keep=a%20b");
+    await page.waitForTimeout(200);
+    check(
+      "the address " + query,
+      (await text(page, "opened")) === opened &&
+        (await text(page, "came")) === came &&
+        (await text(page, "where")) === fresh &&
+        !page.url().includes("salam-") &&
+        page.url().includes("keep="),
+      (await text(page, "opened")) + " " + page.url(),
+    );
+  }
+  await page.goto(site.base + "/new?keep=a%20b");
+  check(
+    "an address without a mark stays as it is",
+    page.url() === site.base + "/new?keep=a%20b",
+    page.url(),
+  );
+
+  await page.click("#three");
+  check("the badge is set", await until(page, "badge", "set"));
+  await page.click("#zero");
+  check("the badge is cleared", await until(page, "badge", "cleared"));
+  const badges = await page.evaluate(() => window.badges.join());
+  check("the browser got both", badges === "3,0", badges);
+
+  const scope = await page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    const box = await window.caches.open("salam-share " + reg.scope);
+    await box.put(reg.scope + "salam-share/a", new Response("{}"));
+    window.__salam_pwa.remove();
+    return reg.scope;
+  });
+  let left = "";
+  for (let i = 0; i < 50; i++) {
+    left = (await workers(page)) + " " + (await caches(page));
+    if (left === "0 0 ") break;
+    await page.waitForTimeout(100);
+  }
+  check("removing the app removes shares of " + scope, left === "0 0 ", left);
+  check("no page errors", page.errors.length === 0, page.errors.join(" | "));
+  await page.context().close();
+}
+
+async function sharedText(browser, site) {
+  const target = manifestOf("shareget").share_target;
+  check(
+    "without share_files a share is a plain address",
+    target.method === "GET" && target.action === "./new",
+    JSON.stringify(target),
+  );
+  const page = await sharePage(browser, site, "shareget");
+  await page.goto(
+    site.base +
+      "/new?title=Hi&text=see+https%3A%2F%2Fexample.com%2Fx%21&url=&keep=1",
+  );
+  check("its text arrives", await until(page, "title", "Hi"));
+  check(
+    "its link too, and the address is clean",
+    (await text(page, "link")) === "https://example.com/x" &&
+      (await text(page, "came")) === "1" &&
+      page.url() === site.base + "/new?keep=1",
+    page.url(),
+  );
+  await page.goto(site.base + "/?title=Hi");
+  await page.waitForTimeout(200);
+  check(
+    "another page leaves its own address alone",
+    (await text(page, "came")) === "0" && page.url().endsWith("/?title=Hi"),
+    page.url(),
+  );
+  check("no page errors here", page.errors.length === 0, page.errors.join());
+  await page.context().close();
+}
+
+async function sharedTextHash(browser, site) {
+  const page = await sharePage(browser, site, "sharegethash");
+  await page.goto(site.base + "/?title=Draft#/");
+  await page.waitForTimeout(200);
+  check(
+    "another hash route leaves its own address alone",
+    (await text(page, "came")) === "0" &&
+      page.url() === site.base + "/?title=Draft#/",
+    page.url(),
+  );
+  await page.goto(site.base + "/?title=Hi#/new");
+  check(
+    "a plain share reaches its hash route",
+    (await until(page, "title", "Hi")) &&
+      (await text(page, "where")) === fresh &&
+      page.url() === site.base + "/#/new",
+    page.url(),
+  );
+  check("and no errors there", page.errors.length === 0, page.errors.join());
+  await page.context().close();
+}
+
+async function sharedHash(browser, site) {
+  const manifest = manifestOf("sharehash");
+  check(
+    "with the hash router the mark comes before the hash",
+    manifest.shortcuts[0].url === "./?salam-shortcut=0#/new",
+    JSON.stringify(manifest.shortcuts),
+  );
+  const page = await sharePage(browser, site, "sharehash");
+  await page.goto(site.base + "/?salam-shortcut=0#/new");
+  check(
+    "a shortcut opens its page",
+    (await until(page, "opened", "/new")) &&
+      (await text(page, "where")) === fresh &&
+      page.url() === site.base + "/#/new",
+    page.url(),
+  );
+  await send(page, { title: "Hash" }, [["a.bin", "", "1"]]);
+  check(
+    "a share opens its page",
+    (await until(page, "title", "Hash")) &&
+      (await text(page, "where")) === fresh &&
+      page.url() === site.base + "/#/new" &&
+      (await text(page, "names")) === "a.bin application/octet-stream 1;",
+    page.url() + " " + (await text(page, "names")),
+  );
+  check("and no errors", page.errors.length === 0, page.errors.join(" | "));
+  await page.context().close();
+}
+
 (async () => {
   const site = await serve();
   const browser = await chromium.launch({ executablePath: browserPath() });
@@ -472,8 +922,13 @@ async function split(browser, site) {
     built();
     await offlineOnly(browser, site);
     await installable(browser, site);
+    await push(browser, site);
     await storage(browser, site);
     await split(browser, site);
+    await shared(browser, site);
+    await sharedText(browser, site);
+    await sharedTextHash(browser, site);
+    await sharedHash(browser, site);
   } finally {
     await browser.close();
     site.close();

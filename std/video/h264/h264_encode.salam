@@ -1,0 +1,923 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed yb Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+import compress
+import mem
+
+func _h_abs(v: int): int:
+    ret v < 0 ? -v : v
+end
+
+func _h_clip(v: int): int:
+    if v < 0:
+        ret 0
+    end
+    ret v > 255 ? 255 : v
+end
+
+func _h_put(s &: _H264State, v: int, n: int):
+    if n <= 0:
+        ret
+    end
+    s.acc = (s.acc << n) | (v & ((1 << n) - 1))
+    s.nbits += n
+    until s.nbits >= 8:
+        s.nbits -= 8
+        compress.BufPush(s.rbsp, (s.acc >> s.nbits) & 255)
+    end
+    s.acc &= (1 << s.nbits) - 1
+end
+
+func _h_golomb(s &: _H264State, v: int):
+    x := v + 1
+    mut n := 0
+    mut t := x
+    until t > 1:
+        t >>= 1
+        n++
+    end
+    _h_put(s, 0, n)
+    _h_put(s, x, n + 1)
+end
+
+func _h_sgolomb(s &: _H264State, v: int):
+    _h_golomb(s, v > 0 ? 2 * v - 1 : -2 * v)
+end
+
+func _h_trail(s &: _H264State):
+    _h_put(s, 1, 1)
+    if s.nbits > 0:
+        _h_put(s, 0, 8 - s.nbits)
+    end
+end
+
+func _h_nal(s &: _H264State, ref_idc: int, kind: int):
+    compress.BufPush(s.out, 0)
+    compress.BufPush(s.out, 0)
+    compress.BufPush(s.out, 0)
+    compress.BufPush(s.out, 1)
+    compress.BufPush(s.out, (ref_idc << 5) | kind)
+    data := s.rbsp.data as u8*
+    mut zeros := 0
+    repeat s.rbsp.len in i:
+        b := data[i] as int
+        if zeros >= 2 and b <= 3:
+            compress.BufPush(s.out, 3)
+            zeros = 0
+        end
+        compress.BufPush(s.out, b)
+        zeros = b == 0 ? zeros + 1 : 0
+    end
+    s.rbsp.len = 0
+end
+
+func _h_level(mbs: int): int:
+    if mbs <= 396:
+        ret 20
+    else mbs <= 792:
+        ret 21
+    else mbs <= 1620:
+        ret 30
+    else mbs <= 3600:
+        ret 31
+    else mbs <= 8192:
+        ret 40
+    else mbs <= 22080:
+        ret 50
+    end
+    ret 51
+end
+
+func _h_headers(s &: _H264State):
+    _h_put(s, 66, 8)
+    _h_put(s, 192, 8)
+    _h_put(s, _h_level(s.mbw * s.mbh), 8)
+    _h_golomb(s, 0)
+    _h_golomb(s, 0)
+    _h_golomb(s, 2)
+    _h_golomb(s, 1)
+    _h_put(s, 0, 1)
+    _h_golomb(s, s.mbw - 1)
+    _h_golomb(s, s.mbh - 1)
+    _h_put(s, 1, 1)
+    _h_put(s, 1, 1)
+    right := (s.ys - s.width) >> 1
+    bottom := (s.mbh * 16 - s.height) >> 1
+    if right > 0 or bottom > 0:
+        _h_put(s, 1, 1)
+        _h_golomb(s, 0)
+        _h_golomb(s, right)
+        _h_golomb(s, 0)
+        _h_golomb(s, bottom)
+    else:
+        _h_put(s, 0, 1)
+    end
+    _h_put(s, 0, 1)
+    _h_trail(s)
+    _h_nal(s, 3, 7)
+    _h_golomb(s, 0)
+    _h_golomb(s, 0)
+    _h_put(s, 0, 1)
+    _h_put(s, 0, 1)
+    _h_golomb(s, 0)
+    _h_golomb(s, 0)
+    _h_golomb(s, 0)
+    _h_put(s, 0, 1)
+    _h_put(s, 0, 2)
+    _h_sgolomb(s, 0)
+    _h_sgolomb(s, 0)
+    _h_sgolomb(s, 0)
+    _h_put(s, 1, 1)
+    _h_put(s, 0, 1)
+    _h_put(s, 0, 1)
+    _h_trail(s)
+    _h_nal(s, 3, 8)
+end
+
+func _h_slice_head(s &: _H264State):
+    if s.ptype:
+        _h_golomb(s, 0)
+        _h_golomb(s, 5)
+        _h_golomb(s, 0)
+        _h_put(s, s.frame_num, 4)
+        _h_put(s, 0, 1)
+        _h_put(s, 0, 1)
+        _h_put(s, 0, 1)
+        _h_sgolomb(s, s.qp - 26)
+        _h_golomb(s, 1)
+        ret
+    end
+    _h_golomb(s, 0)
+    _h_golomb(s, 7)
+    _h_golomb(s, 0)
+    _h_put(s, 0, 4)
+    _h_golomb(s, s.idr_id)
+    _h_put(s, 0, 1)
+    _h_put(s, 0, 1)
+    _h_sgolomb(s, s.qp - 26)
+    if s.deblock and s.gop <= 1:
+        _h_golomb(s, 0)
+        _h_sgolomb(s, 0)
+        _h_sgolomb(s, 0)
+    else:
+        _h_golomb(s, 1)
+    end
+end
+
+func _h_block(s &: _H264State, c: int*, count: int, nc: int): int:
+    t := s.tmp
+    mut total := 0
+    mut top := -1
+    repeat count in q:
+        if c[q] != 0:
+            total++
+            top = q
+        end
+    end
+    mut n := 0
+    mut i := count - 1
+    until i >= 0:
+        if c[i] != 0:
+            t[n] = c[i]
+            mut j := i - 1
+            until j >= 0 and c[j] == 0:
+                j--
+            end
+            t[32 + n] = i - 1 - j
+            n++
+        end
+        i--
+    end
+    mut ones := 0
+    until ones < total and ones < 3 and _h_abs(t[ones]) == 1:
+        ones++
+    end
+    idx := total * 4 + ones
+    if nc < 0:
+        _h_put(s, _H_DC_BITS[idx], _H_DC_LEN[idx])
+    else:
+        table := nc < 2 ? 0 : (nc < 4 ? 1 : (nc < 8 ? 2 : 3))
+        _h_put(s, _H_TOKEN_BITS[table * 68 + idx], _H_TOKEN_LEN[table * 68 + idx])
+    end
+    if total == 0:
+        ret 0
+    end
+    repeat ones in k:
+        _h_put(s, t[k] < 0 ? 1 : 0, 1)
+    end
+    mut suffix := (total > 10 and ones < 3) ? 1 : 0
+    mut k := ones
+    until k < total:
+        level := t[k]
+        mut code := level > 0 ? 2 * level - 2 : -2 * level - 1
+        if k == ones and ones < 3:
+            code -= 2
+        end
+        if suffix == 0:
+            if code < 14:
+                _h_put(s, 1, code + 1)
+            else code < 30:
+                _h_put(s, 1, 15)
+                _h_put(s, code - 14, 4)
+            else:
+                _h_put(s, 1, 16)
+                _h_put(s, code - 30, 12)
+            end
+        else:
+            if code < (15 << suffix):
+                _h_put(s, 1, (code >> suffix) + 1)
+                _h_put(s, code & ((1 << suffix) - 1), suffix)
+            else:
+                _h_put(s, 1, 16)
+                _h_put(s, code - (15 << suffix), 12)
+            end
+        end
+        if suffix == 0:
+            suffix = 1
+        end
+        if _h_abs(level) > (3 << (suffix - 1)) and suffix < 6:
+            suffix++
+        end
+        k++
+    end
+    mut left := top + 1 - total
+    if total < count:
+        if count == 4:
+            at := (total - 1) * 4 + left
+            _h_put(s, _H_DCZ_BITS[at], _H_DCZ_LEN[at])
+        else:
+            at := (total - 1) * 16 + left
+            _h_put(s, _H_ZERO_BITS[at], _H_ZERO_LEN[at])
+        end
+    end
+    mut r := 0
+    until r < total - 1 and left > 0:
+        run := t[32 + r]
+        row := (left > 7 ? 7 : left) - 1
+        _h_put(s, _H_RUN_BITS[row * 16 + run], _H_RUN_LEN[row * 16 + run])
+        left -= run
+        r++
+    end
+    ret total
+end
+
+func _h_fwd(c: int*, at: int):
+    repeat 4 in i:
+        o := at + i * 4
+        a := c[o] + c[o + 3]
+        b := c[o + 1] + c[o + 2]
+        m := c[o + 1] - c[o + 2]
+        d := c[o] - c[o + 3]
+        c[o] = a + b
+        c[o + 1] = 2 * d + m
+        c[o + 2] = a - b
+        c[o + 3] = d - 2 * m
+    end
+    repeat 4 in j:
+        o := at + j
+        a := c[o] + c[o + 12]
+        b := c[o + 4] + c[o + 8]
+        m := c[o + 4] - c[o + 8]
+        d := c[o] - c[o + 12]
+        c[o] = a + b
+        c[o + 4] = 2 * d + m
+        c[o + 8] = a - b
+        c[o + 12] = d - 2 * m
+    end
+end
+
+func _h_inv(c: int*, at: int):
+    repeat 4 in i:
+        o := at + i * 4
+        e0 := c[o] + c[o + 2]
+        e1 := c[o] - c[o + 2]
+        e2 := (c[o + 1] >> 1) - c[o + 3]
+        e3 := c[o + 1] + (c[o + 3] >> 1)
+        c[o] = e0 + e3
+        c[o + 1] = e1 + e2
+        c[o + 2] = e1 - e2
+        c[o + 3] = e0 - e3
+    end
+    repeat 4 in j:
+        o := at + j
+        e0 := c[o] + c[o + 8]
+        e1 := c[o] - c[o + 8]
+        e2 := (c[o + 4] >> 1) - c[o + 12]
+        e3 := c[o + 4] + (c[o + 12] >> 1)
+        c[o] = (e0 + e3 + 32) >> 6
+        c[o + 4] = (e1 + e2 + 32) >> 6
+        c[o + 8] = (e1 - e2 + 32) >> 6
+        c[o + 12] = (e0 - e3 + 32) >> 6
+    end
+end
+
+func _h_had4(c: int*):
+    repeat 4 in i:
+        o := i * 4
+        a := c[o]
+        b := c[o + 1]
+        m := c[o + 2]
+        d := c[o + 3]
+        c[o] = a + b + m + d
+        c[o + 1] = a + b - m - d
+        c[o + 2] = a - b - m + d
+        c[o + 3] = a - b + m - d
+    end
+    repeat 4 in j:
+        a := c[j]
+        b := c[j + 4]
+        m := c[j + 8]
+        d := c[j + 12]
+        c[j] = a + b + m + d
+        c[j + 4] = a + b - m - d
+        c[j + 8] = a - b - m + d
+        c[j + 12] = a - b + m - d
+    end
+end
+
+func _h_had2(c: int*, at: int):
+    a := c[at]
+    b := c[at + 1]
+    m := c[at + 2]
+    d := c[at + 3]
+    c[at] = a + b + m + d
+    c[at + 1] = a - b + m - d
+    c[at + 2] = a + b - m - d
+    c[at + 3] = a - b - m + d
+end
+
+func _h_level_of(v: int, mf: int, round: int, shift: int): int:
+    n := (_h_abs(v) * mf + round) >> shift
+    m := n > _H_MAX_LEVEL ? _H_MAX_LEVEL : n
+    ret v < 0 ? -m : m
+end
+
+func _h_quant_ac(c: int*, at: int, qp: int, div: int): int:
+    qb := 15 + qp / 6
+    f := (1 << qb) / div
+    qm := _h_abs(qp) % 6
+    mut count := 0
+    c[at] = 0
+    repeat 15 in n:
+        k := n + 1
+        c[at + k] = _h_level_of(c[at + k], _H_QUANT[qm * 3 + _H_CLASS[k]], f, qb)
+        if c[at + k] != 0:
+            count++
+        end
+    end
+    ret count
+end
+
+func _h_q0(qm: int): int:
+    if qm < 0:
+        ret 0
+    end
+    ret _H_QUANT[(qm % 6) * 3]
+end
+
+func _h_v0(qm: int): int:
+    if qm < 0:
+        ret 0
+    end
+    ret _H_SCALE[(qm % 6) * 3]
+end
+
+func _h_px(p: u8*, stride: int, x: int, y: int): int:
+    ret p[y * stride + x] as int
+end
+
+func _h_luma_pred(s &: _H264State, mbx: int, mby: int, mode: int): bool:
+    x0 := mbx * 16
+    y0 := mby * 16
+    st := s.ys
+    top := mby > 0
+    left := mbx > 0
+    p := s.pred
+    if mode == 0:
+        if not top:
+            ret false
+        end
+        repeat 16 in y:
+            repeat 16 in x:
+                p[y * 16 + x] = _h_px(s.ry, st, x0 + x, y0 - 1)
+            end
+        end
+    else mode == 1:
+        if not left:
+            ret false
+        end
+        repeat 16 in y:
+            v := _h_px(s.ry, st, x0 - 1, y0 + y)
+            repeat 16 in x:
+                p[y * 16 + x] = v
+            end
+        end
+    else mode == 2:
+        mut sum := 0
+        if top:
+            repeat 16 in x:
+                sum += _h_px(s.ry, st, x0 + x, y0 - 1)
+            end
+        end
+        if left:
+            repeat 16 in y:
+                sum += _h_px(s.ry, st, x0 - 1, y0 + y)
+            end
+        end
+        mut v := 128
+        if top and left:
+            v = (sum + 16) >> 5
+        else top or left:
+            v = (sum + 8) >> 4
+        end
+        repeat 256 in i:
+            p[i] = v
+        end
+    else:
+        if not (top and left):
+            ret false
+        end
+        mut hh := 0
+        mut vv := 0
+        repeat 8 in k:
+            hh += (k + 1) * (_h_px(s.ry, st, x0 + 8 + k, y0 - 1) - _h_px(s.ry, st, x0 + 6 - k, y0 - 1))
+            vv += (k + 1) * (_h_px(s.ry, st, x0 - 1, y0 + 8 + k) - _h_px(s.ry, st, x0 - 1, y0 + 6 - k))
+        end
+        a := 16 * (_h_px(s.ry, st, x0 - 1, y0 + 15) + _h_px(s.ry, st, x0 + 15, y0 - 1))
+        b := (5 * hh + 32) >> 6
+        c := (5 * vv + 32) >> 6
+        repeat 16 in y:
+            repeat 16 in x:
+                p[y * 16 + x] = _h_clip((a + b * (x - 7) + c * (y - 7) + 16) >> 5)
+            end
+        end
+    end
+    ret true
+end
+
+func _h_chroma_pred(s &: _H264State, plane: u8*, comp: int, mbx: int, mby: int, mode: int): bool:
+    x0 := mbx * 8
+    y0 := mby * 8
+    st := s.cs
+    top := mby > 0
+    left := mbx > 0
+    p := s.pc
+    base := comp * 64
+    if mode == 2:
+        if not top:
+            ret false
+        end
+        repeat 8 in y:
+            repeat 8 in x:
+                p[base + y * 8 + x] = _h_px(plane, st, x0 + x, y0 - 1)
+            end
+        end
+    else mode == 1:
+        if not left:
+            ret false
+        end
+        repeat 8 in y:
+            v := _h_px(plane, st, x0 - 1, y0 + y)
+            repeat 8 in x:
+                p[base + y * 8 + x] = v
+            end
+        end
+    else mode == 0:
+        repeat 4 in b:
+            bx := (b & 1) * 4
+            yb := (b >> 1) * 4
+            mut ts := 0
+            mut ls := 0
+            if top:
+                repeat 4 in x:
+                    ts += _h_px(plane, st, x0 + bx + x, y0 - 1)
+                end
+            end
+            if left:
+                repeat 4 in y:
+                    ls += _h_px(plane, st, x0 - 1, y0 + yb + y)
+                end
+            end
+            mut v := 128
+            if b == 0 or b == 3:
+                if top and left:
+                    v = (ts + ls + 4) >> 3
+                else top:
+                    v = (ts + 2) >> 2
+                else left:
+                    v = (ls + 2) >> 2
+                end
+            else b == 1:
+                if top:
+                    v = (ts + 2) >> 2
+                else left:
+                    v = (ls + 2) >> 2
+                end
+            else:
+                if left:
+                    v = (ls + 2) >> 2
+                else top:
+                    v = (ts + 2) >> 2
+                end
+            end
+            repeat 4 in y:
+                repeat 4 in x:
+                    p[base + (yb + y) * 8 + bx + x] = v
+                end
+            end
+        end
+    else:
+        if not (top and left):
+            ret false
+        end
+        mut hh := 0
+        mut vv := 0
+        repeat 4 in k:
+            hh += (k + 1) * (_h_px(plane, st, x0 + 4 + k, y0 - 1) - _h_px(plane, st, x0 + 2 - k, y0 - 1))
+            vv += (k + 1) * (_h_px(plane, st, x0 - 1, y0 + 4 + k) - _h_px(plane, st, x0 - 1, y0 + 2 - k))
+        end
+        a := 16 * (_h_px(plane, st, x0 - 1, y0 + 7) + _h_px(plane, st, x0 + 7, y0 - 1))
+        b := (34 * hh + 32) >> 6
+        c := (34 * vv + 32) >> 6
+        repeat 8 in y:
+            repeat 8 in x:
+                p[base + y * 8 + x] = _h_clip((a + b * (x - 3) + c * (y - 3) + 16) >> 5)
+            end
+        end
+    end
+    ret true
+end
+
+func _h_sad_luma(s &: _H264State, mbx: int, mby: int): int:
+    mut sum := 0
+    repeat 16 in y:
+        repeat 16 in x:
+            sum += _h_abs(_h_px(s.sy, s.ys, mbx * 16 + x, mby * 16 + y) - s.pred[y * 16 + x])
+        end
+    end
+    ret sum
+end
+
+func _h_sad_chroma(s &: _H264State, mbx: int, mby: int): int:
+    mut sum := 0
+    repeat 8 in y:
+        repeat 8 in x:
+            sum += _h_abs(_h_px(s.su, s.cs, mbx * 8 + x, mby * 8 + y) - s.pc[y * 8 + x])
+            sum += _h_abs(_h_px(s.sv, s.cs, mbx * 8 + x, mby * 8 + y) - s.pc[64 + y * 8 + x])
+        end
+    end
+    ret sum
+end
+
+func _h_nc(nz: int*, base: int, w: int, gx: int, gy: int): int:
+    a := gx > 0
+    b := gy > 0
+    na := a ? nz[base + gy * w + gx - 1] : 0
+    nb := b ? nz[base + (gy - 1) * w + gx] : 0
+    if a and b:
+        ret (na + nb + 1) >> 1
+    else a:
+        ret na
+    else b:
+        ret nb
+    end
+    ret 0
+end
+
+func _h_qpc(qp: int): int:
+    ret qp < 30 ? qp : _H_QPC[qp - 30]
+end
+
+func _h_chroma_mb(s &: _H264State, mbx: int, mby: int): int:
+    qpc := _h_qpc(s.qp)
+    qb := 15 + qpc / 6
+    f := (1 << qb) / s.fdiv
+    qm := _h_abs(qpc) % 6
+    mut any_dc := false
+    mut any_ac := false
+    repeat 2 in comp:
+        src := comp == 0 ? s.su : s.sv
+        repeat 4 in b:
+            at := comp * 64 + b * 16
+            bx := (b & 1) * 4
+            yb := (b >> 1) * 4
+            repeat 16 in k:
+                s.cc[at + k] = _h_px(src, s.cs, mbx * 8 + bx + (k & 3), mby * 8 + yb + (k >> 2)) -
+                    s.pc[comp * 64 + (yb + (k >> 2)) * 8 + bx + (k & 3)]
+            end
+            _h_fwd(s.cc, at)
+            s.cdc[comp * 4 + b] = s.cc[at]
+            if _h_quant_ac(s.cc, at, qpc, s.fdiv) > 0:
+                any_ac = true
+            end
+        end
+        _h_had2(s.cdc, comp * 4)
+        repeat 4 in i:
+            s.cdc[comp * 4 + i] = _h_level_of(s.cdc[comp * 4 + i], _h_q0(qm), 2 * f, qb + 1)
+            if s.cdc[comp * 4 + i] != 0:
+                any_dc = true
+            end
+        end
+    end
+    if any_ac:
+        ret 2
+    end
+    ret any_dc ? 1 : 0
+end
+
+func _h_chroma_recon(s &: _H264State, mbx: int, mby: int, cbp: int):
+    qpc := _h_qpc(s.qp)
+    q6 := qpc / 6
+    qm := _h_abs(qpc) % 6
+    repeat 2 in comp:
+        plane := comp == 0 ? s.ru : s.rv
+        repeat 4 in i:
+            s.sc[i] = cbp > 0 ? s.cdc[comp * 4 + i] : 0
+        end
+        _h_had2(s.sc, 0)
+        repeat 4 in b:
+            at := comp * 64 + b * 16
+            repeat 16 in k:
+                if k == 0:
+                    s.tmp[k] = ((s.sc[b] * _h_v0(qm)) << q6) >> 1
+                else:
+                    s.tmp[k] = cbp == 2 ? ((s.cc[at + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+                end
+            end
+            _h_inv(s.tmp, 0)
+            bx := (b & 1) * 4
+            yb := (b >> 1) * 4
+            repeat 16 in k:
+                x := mbx * 8 + bx + (k & 3)
+                y := mby * 8 + yb + (k >> 2)
+                plane[y * s.cs + x] = _h_clip(s.pc[comp * 64 + (yb + (k >> 2)) * 8 + bx + (k & 3)] + s.tmp[k]) as u8
+            end
+        end
+    end
+end
+
+func _h_luma_recon(s &: _H264State, mbx: int, mby: int, with_ac: bool):
+    q6 := s.qp / 6
+    qm := _h_abs(s.qp) % 6
+    repeat 16 in i:
+        s.sc[i] = s.dc[i]
+    end
+    _h_had4(s.sc)
+    repeat 16 in br:
+        bx := br & 3
+        yb := br >> 2
+        repeat 16 in k:
+            if k == 0:
+                s.tmp[k] = (((s.sc[br] * _h_v0(qm)) << q6) + 2) >> 2
+            else:
+                s.tmp[k] = with_ac ? ((s.co[br * 16 + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+            end
+        end
+        _h_inv(s.tmp, 0)
+        repeat 16 in k:
+            x := (k & 3) + bx * 4
+            y := (k >> 2) + yb * 4
+            s.ry[(mby * 16 + y) * s.ys + mbx * 16 + x] = _h_clip(s.pred[y * 16 + x] + s.tmp[k]) as u8
+        end
+    end
+end
+
+func _h_chroma_write(s &: _H264State, mbx: int, mby: int, cbpc: int):
+    if cbpc > 0:
+        repeat 2 in comp:
+            repeat 4 in i:
+                s.sc[i] = s.cdc[comp * 4 + i]
+            end
+            _h_block(s, s.sc, 4, -1)
+        end
+    end
+    if cbpc == 2:
+        w2 := s.mbw * 2
+        size := w2 * s.mbh * 2
+        repeat 2 in comp:
+            repeat 4 in b:
+                gx := mbx * 2 + (b & 1)
+                gy := mby * 2 + (b >> 1)
+                repeat 15 in j:
+                    s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
+                end
+                s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
+            end
+        end
+    end
+end
+
+func _h_macroblock(s &: _H264State, mbx: int, mby: int):
+    s.fdiv = 3
+    s.mbi[mby * s.mbw + mbx] = 1
+    s.mvx[mby * s.mbw + mbx] = 0
+    s.mvy[mby * s.mbw + mbx] = 0
+    mut lmode := 2
+    mut best := 1000000000
+    repeat 4 in m:
+        if _h_luma_pred(s, mbx, mby, m):
+            cost := _h_sad_luma(s, mbx, mby)
+            if cost < best:
+                best = cost
+                lmode = m
+            end
+        end
+    end
+    _h_luma_pred(s, mbx, mby, lmode)
+    mut cmode := 0
+    best = 1000000000
+    repeat 4 in m:
+        ok := _h_chroma_pred(s, s.ru, 0, mbx, mby, m) and _h_chroma_pred(s, s.rv, 1, mbx, mby, m)
+        if ok:
+            cost := _h_sad_chroma(s, mbx, mby)
+            if cost < best:
+                best = cost
+                cmode = m
+            end
+        end
+    end
+    _h_chroma_pred(s, s.ru, 0, mbx, mby, cmode)
+    _h_chroma_pred(s, s.rv, 1, mbx, mby, cmode)
+    qb := 15 + s.qp / 6
+    f := (1 << qb) / 3
+    qm := _h_abs(s.qp) % 6
+    mut ac := 0
+    repeat 16 in br:
+        bx := br & 3
+        yb := br >> 2
+        repeat 16 in k:
+            s.co[br * 16 + k] = _h_px(s.sy, s.ys, mbx * 16 + bx * 4 + (k & 3), mby * 16 + yb * 4 + (k >> 2)) -
+                s.pred[(yb * 4 + (k >> 2)) * 16 + bx * 4 + (k & 3)]
+        end
+        _h_fwd(s.co, br * 16)
+        s.dc[br] = s.co[br * 16]
+        ac += _h_quant_ac(s.co, br * 16, s.qp, 3)
+    end
+    _h_had4(s.dc)
+    repeat 16 in i:
+        s.dc[i] = _h_level_of(s.dc[i], _h_q0(qm), 4 * f, qb + 2)
+    end
+    cbpl := ac > 0
+    cbpc := _h_chroma_mb(s, mbx, mby)
+    _h_luma_recon(s, mbx, mby, cbpl)
+    _h_chroma_recon(s, mbx, mby, cbpc)
+    _h_flush_run(s)
+    _h_golomb(s, s.mbbase + 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
+    _h_golomb(s, cmode)
+    _h_sgolomb(s, 0)
+    repeat 16 in k:
+        s.sc[k] = s.dc[_H_ZIGZAG[k]]
+    end
+    w4 := s.mbw * 4
+    _h_block(s, s.sc, 16, _h_nc(s.nzy, 0, w4, mbx * 4, mby * 4))
+    if cbpl:
+        repeat 16 in k:
+            gx := mbx * 4 + (k & 1) + ((k >> 2) & 1) * 2
+            gy := mby * 4 + ((k >> 1) & 1) + ((k >> 3) & 1) * 2
+            br := (gy - mby * 4) * 4 + gx - mbx * 4
+            repeat 15 in j:
+                s.sc[j] = s.co[br * 16 + _H_ZIGZAG[j + 1]]
+            end
+            s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzy, 0, w4, gx, gy))
+        end
+    end
+    _h_chroma_write(s, mbx, mby, cbpc)
+end
+
+func _h_load(s &: _H264State, pixels: u8*, stride: int):
+    w := s.width
+    h := s.height
+    repeat s.mbh * 16 in y:
+        sy := y < h ? y : h - 1
+        repeat s.ys in x:
+            s.sy[y * s.ys + x] = pixels[sy * stride + (x < w ? x : w - 1)]
+        end
+    end
+    cw := (w + 1) >> 1
+    ch := (h + 1) >> 1
+    repeat s.mbh * 8 in y:
+        sy := h + (y < ch ? y : ch - 1)
+        repeat s.cs in x:
+            i := (x < cw ? x : cw - 1) * 2
+            s.su[y * s.cs + x] = pixels[sy * stride + i]
+            s.sv[y * s.cs + x] = pixels[sy * stride + i + 1]
+        end
+    end
+end
+
+func _h_encode_at(s &: _H264State, qp: int):
+    s.qp = qp
+    s.out.len = 0
+    s.rbsp.len = 0
+    s.acc = 0
+    s.nbits = 0
+    repeat s.mbw * s.mbh * 16 in i:
+        s.nzy[i] = 0
+    end
+    repeat s.mbw * s.mbh * 8 in i:
+        s.nzc[i] = 0
+    end
+    s.run = 0
+    s.mbbase = s.ptype ? 5 : 0
+    s.lam = 1 + (qp * qp) / 100
+    if not s.ptype:
+        _h_headers(s)
+    end
+    _h_slice_head(s)
+    repeat s.mbh in mby:
+        repeat s.mbw in mbx:
+            if s.ptype:
+                _h_pmb(s, mbx, mby)
+            else:
+                _h_macroblock(s, mbx, mby)
+            end
+        end
+    end
+    _h_flush_run(s)
+    _h_trail(s)
+    if s.ptype:
+        _h_nal(s, 2, 1)
+    else:
+        _h_nal(s, 3, 5)
+        s.idr_id = (s.idr_id + 1) & 1
+    end
+end
+
+func _h_flush_run(s &: _H264State):
+    if s.ptype:
+        _h_golomb(s, s.run)
+        s.run = 0
+    end
+end
+
+func _h_finish(s &: _H264State):
+    if s.gop > 1:
+        mem.Copy(s.rfy as void*, s.ry as void*, (s.ys * s.mbh * 16) as u64)
+        mem.Copy(s.rfu as void*, s.ru as void*, (s.cs * s.mbh * 8) as u64)
+        mem.Copy(s.rfv as void*, s.rv as void*, (s.cs * s.mbh * 8) as u64)
+        s.have_ref = true
+        if s.ptype:
+            s.frame_no++
+            s.frame_num = (s.frame_num + 1) & 15
+        else:
+            s.frame_no = 1
+            s.frame_num = 1
+        end
+    end
+    s.force = false
+end
+
+func _h_frame(s &: _H264State):
+    mut qp := s.qp
+    _h_encode_at(s, qp)
+    if s.target <= 0:
+        ret
+    end
+    mut tries := 0
+    until tries < 4:
+        ratio := (s.out.len as i64) * (100 as i64) / (s.target as i64)
+        mut next := qp
+        if ratio > 100:
+            step := ratio > 400 ? 12 : (ratio > 200 ? 6 : (ratio > 130 ? 3 : 1))
+            next = qp + step
+        else ratio < 70:
+            step := ratio < 25 ? 8 : (ratio < 40 ? 4 : (ratio < 55 ? 2 : 1))
+            next = qp - step
+        end
+        next = next < 10 ? 10 : (next > 51 ? 51 : next)
+        if next == qp:
+            break
+        end
+        qp = next
+        _h_encode_at(s, qp)
+        tries++
+    end
+end
+
+func _h_recon(s &: _H264State, pixels: u8*, stride: int):
+    repeat s.height in y:
+        repeat s.width in x:
+            pixels[y * stride + x] = s.ry[y * s.ys + x]
+        end
+    end
+    cw := (s.width + 1) >> 1
+    repeat (s.height + 1) >> 1 in y:
+        repeat cw in x:
+            pixels[(s.height + y) * stride + x * 2] = s.ru[y * s.cs + x]
+            pixels[(s.height + y) * stride + x * 2 + 1] = s.rv[y * s.cs + x]
+        end
+    end
+end

@@ -25,6 +25,7 @@ import filepath
 import os
 import io
 import env
+import crypto
 import time
 import conv
 import net.router
@@ -48,6 +49,8 @@ end
 
 const _SHELL_FILE := ".shell.html"
 
+const _NOSCRIPT_FILE := ".noscript"
+
 const _STATE_OPEN := "<script type=\"application/json\" id=\"__salam\">"
 
 const _PG_STYLE_CAP := 512
@@ -62,11 +65,17 @@ mut _pg_start := 0 as i64
 
 mut _pg_shell := ""
 
+mut _pg_ns_pat := Vector {} as Vector<str>
+
+mut _pg_ns_doc := Vector {} as Vector<str>
+
 mut _pg_base := ""
 
 mut _pg_title := ""
 
 mut _pg_title_heap := false
+
+mut _pg_early := ""
 
 mut _pg_write := ""
 
@@ -123,6 +132,8 @@ func _pg_clear_text():
     _pg_write = ""
     _pg_title_heap = false
     _pg_write_heap = false
+    if _pg_early.Len() > 0: mem.Free(_pg_early as void*) end
+    _pg_early = ""
 end
 
 func _pg_free_temps():
@@ -182,6 +193,20 @@ end
 func _pg_byte(s: str, i: int): int:
     p := (s as void*) as u8*
     ret p[i] as int
+end
+
+func _pg_data_image(t: str): bool:
+    kinds := ["png", "jpeg", "gif", "webp", "avif"]
+    each k in kinds:
+        p := "data:image/" + k
+        if str.StartsWith(t, p) and t.Len() > p.Len():
+            c := _pg_byte(t, p.Len())
+            if c == 59 or c == 44:
+                ret true
+            end
+        end
+    end
+    ret false
 end
 
 func _pg_style_hash(text: str): str:
@@ -436,7 +461,57 @@ func _pg_join(parts: Vector<str>): str:
     ret out
 end
 
+func _pg_head_html(head: str, name: str, value: str): str:
+    open := head.Find("<html")
+    if open < 0: ret str.Clone(head) end
+    close := str.IndexFrom(head, ">", open)
+    if close < 0: ret str.Clone(head) end
+    front := head.Substr(0, open)
+    tag := head.Substr(open, close - open)
+    back := head.Substr(close, head.Len() - close)
+    lead := str.Concat(" ", name)
+    key := str.Concat(lead, "=\"")
+    from := tag.Find(key)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, front)
+    if from < 0:
+        str.BufAppend(sb, tag)
+        str.BufAppend(sb, key)
+        str.BufAppend(sb, value)
+        str.BufAppend(sb, "\"")
+    else:
+        start := from + key.Len()
+        stop := str.IndexFrom(tag, "\"", start)
+        if stop < 0:
+            str.BufAppend(sb, tag)
+        else:
+            cut := tag.Substr(0, start)
+            tail := tag.Substr(stop, tag.Len() - stop)
+            str.BufAppend(sb, cut)
+            str.BufAppend(sb, value)
+            str.BufAppend(sb, tail)
+            mem.Free(cut as void*)
+            mem.Free(tail as void*)
+        end
+    end
+    str.BufAppend(sb, back)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    mem.Free(front as void*)
+    mem.Free(tag as void*)
+    mem.Free(back as void*)
+    mem.Free(lead as void*)
+    mem.Free(key as void*)
+    ret out
+end
+
 func _pg_head_put(head: str, kind: str, value: str): str:
+    if kind.StartsWith("html:"):
+        attr := kind.Substr(5, kind.Len() - 5)
+        out := _pg_head_html(head, attr, value)
+        mem.Free(attr as void*)
+        ret out
+    end
     link := kind.StartsWith("link:")
     name := kind.Substr(5, kind.Len() - 5)
     keyed := link ? "rel" : (kind.StartsWith("prop:") ? "property" : "name")
@@ -711,6 +786,36 @@ func _pg_functions_dir(): str:
     ret "dist/public"
 end
 
+func _pg_preload(sb &: str.StringBuilder, lead: str, kind: str):
+    from := _pg_shell.Find(lead)
+    if from < 0: ret end
+    start := from + lead.Len()
+    stop := str.IndexFrom(_pg_shell, "\"", start)
+    if stop <= start: ret end
+    url := _pg_shell.Substr(start, stop - start)
+    str.BufAppend(sb, "<link rel=\"preload\" href=\"")
+    str.BufAppend(sb, url)
+    str.BufAppend(sb, "\" as=\"")
+    str.BufAppend(sb, kind)
+    str.BufAppend(sb, "\">")
+    mem.Free(url as void*)
+end
+
+func _pg_stream_setup():
+    file := filepath.Join(_pg_public_dir(), "_stream")
+    if ssr._LoadStream(file):
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, "<!doctype html><meta charset=\"utf-8\">")
+        _pg_preload(sb, "<link rel=\"stylesheet\" href=\"", "style")
+        _pg_preload(sb, "<script src=\"", "script")
+        head := str.BufStr(sb)
+        str.BufFree(sb)
+        ssr._SetStreamHead(head)
+        mem.Free(head as void*)
+    end
+    mem.Free(file as void*)
+end
+
 func _pg_run(render: i64):
     ssr.SetRender(render)
     mut r := router.NewRouter()
@@ -722,6 +827,10 @@ func _pg_run(render: i64):
     hdrs := filepath.Join(_pg_public_dir(), "_headers")
     ssr.LoadHeaders(hdrs)
     mem.Free(hdrs as void*)
+    cache_file := filepath.Join(_pg_public_dir(), "_cache")
+    ssr.LoadCache(cache_file)
+    mem.Free(cache_file as void*)
+    _pg_stream_setup()
     mut host := env.Get("HOST")
     if host.Len() == 0: host = "127.0.0.1" end
     port_text := env.Get("PORT")
@@ -730,6 +839,7 @@ func _pg_run(render: i64):
     mut s := http.NewServer(want)
     http.SetHost(s, host)
     http.HideTokens(s)
+    if ssr.TokensDropped(): http.DropTokens(s) end
     http.Use(s, r)
     mut workers := 1
     wtext := env.Get("SALAM_SSR_WORKERS")
@@ -739,6 +849,7 @@ func _pg_run(render: i64):
         if workers > 64: workers = 64 end
     end
     ssr.PrimeSecret()
+    if workers > 1: _pg_share_purges() end
     port := http.RunBackgroundWorkers(s, workers)
     if port <= 0:
         io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
@@ -753,6 +864,64 @@ func _pg_run(render: i64):
     end
 end
 
+func _pg_share_purges():
+    if env.Has("SALAM_SSR_PURGE_LOG"): ret end
+    dir := os.TempDir()
+    rnd := crypto.RandomHex(8)
+    path := filepath.Join(dir, "salam-purge-" + rnd)
+    fs.WriteText(path, "")
+    if fs.Chmod(path, 384) == 0:
+        _ := env.Set("SALAM_SSR_PURGE_LOG", path)
+    end
+    mem.Free(rnd as void*)
+    mem.Free(path as void*)
+    mem.Free(dir as void*)
+end
+
+func _pg_ns_load(dir: str):
+    list := filepath.Join(dir, _NOSCRIPT_FILE)
+    if not os.Exists(list):
+        mem.Free(list as void*)
+        ret
+    end
+    text := fs.ReadText(list)
+    mem.Free(list as void*)
+    lines := str.Split(text, "\n")
+    each line in lines:
+        pat := str.Trim(line)
+        if pat.Len() == 0 or not str.StartsWith(pat, "/"):
+            mem.Free(pat as void*)
+            continue
+        end
+        rel := pat.Substr(1, pat.Len() - 1)
+        folder := filepath.Join(dir, rel)
+        file := filepath.Join(folder, "index.html")
+        if os.Exists(file) and not os.IsDir(file):
+            _pg_ns_pat.Push(pat)
+            _pg_ns_doc.Push(fs.ReadText(file))
+        else:
+            mem.Free(pat as void*)
+        end
+        mem.Free(rel as void*)
+        mem.Free(folder as void*)
+        mem.Free(file as void*)
+    end
+    mem.Free(text as void*)
+    each dead in lines:
+        mem.Free(dead as void*)
+    end
+    lines.Free()
+end
+
+func _pg_ns_find(pattern: str): int:
+    repeat _pg_ns_pat.Len() in i:
+        if _pg_ns_pat.Get(i) == pattern:
+            ret i
+        end
+    end
+    ret -1
+end
+
 @en "PageInit"
 @fa "آماده سازی صفحه"
 pub func PageInit(dir: str, base: str): bool:
@@ -763,6 +932,7 @@ pub func PageInit(dir: str, base: str): bool:
     end
     _pg_shell = fs.ReadText(shell)
     mem.Free(shell as void*)
+    _pg_ns_load(dir)
     if str.EndsWith(base, "/"):
         _pg_base = base.Substr(0, base.Len() - 1)
     else:
@@ -896,7 +1066,7 @@ end
 @en "PageUrl"
 @fa "نشانی صفحه"
 pub func PageUrl(c: i64): str:
-    path := http.Path(c)
+    path := ssr._ViewPath(c)
     mut rel := path
     mut cut := ""
     mut cut_owned := false
@@ -911,7 +1081,7 @@ pub func PageUrl(c: i64): str:
             rel = cut
         end
     end
-    q := http.RawQuery(c)
+    q := ssr._ViewQuery(c)
     mut out := ""
     if q.Len() > 0:
         mut sb := str.NewBuilder()
@@ -1070,7 +1240,7 @@ pub func PageUrlAttr(s: str): str:
     mem.Free(joined as void*)
     bad := str.StartsWith(
         t, "javascript:"
-    ) or str.StartsWith(t, "vbscript:") or str.StartsWith(t, "data:")
+    ) or str.StartsWith(t, "vbscript:") or (str.StartsWith(t, "data:") and not _pg_data_image(t))
     mem.Free(t as void*)
     if bad:
         ret str.Clone("#")
@@ -1267,6 +1437,36 @@ pub func PageAfter(at: int, num: int, inner: str): int:
     ret at + 27 + digits * 2 + inner.Len()
 end
 
+@en "PageEarly"
+@fa "ارسال زودهنگام"
+pub func PageEarly(c: i64, pattern: str):
+    if not http._Streamed(c) or pattern == "" or pattern == "*" or _pg_ns_find(pattern) >= 0: ret end
+    mark := _pg_shell.Find("<!--salam:")
+    if mark < 0: ret end
+    mut lead := _pg_shell.Substr(0, mark)
+    if lead.Find("<script src=") >= 0 or lead.Find("<body") < 0:
+        mem.Free(lead as void*)
+        ret
+    end
+    if str.StartsWith(lead, "<!doctype html>"):
+        rest := lead.Substr(15, lead.Len() - 15)
+        mem.Free(lead as void*)
+        lead = rest
+    end
+    mut part := lead
+    if _pg_title.Len() > 0 and lead.Find("</title>") > 0:
+        ht := PageHtml(_pg_title)
+        part = _pg_head_title(lead, ht)
+        mem.Free(ht as void*)
+        mem.Free(lead as void*)
+    end
+    if http._StreamChunk(c, part):
+        _pg_early = part
+    else:
+        mem.Free(part as void*)
+    end
+end
+
 @en "PageRespond"
 @fa "پاسخ صفحه کامل"
 pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
@@ -1290,6 +1490,20 @@ pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
     mut status := 200
     if pattern == "" or pattern == "*": status = 404 end
     status = _pg_status(doc, status)
+    if status == 200 and (calls.Len() == 0 or calls == "{}"):
+        k := _pg_ns_find(pattern)
+        if k >= 0:
+            fixed := _pg_ns_doc.Get(k)
+            if devreload.Enabled():
+                shown := devreload.Inject(fixed)
+                ssr.Respond(c, 200, shown, "")
+                mem.Free(shown as void*)
+            else:
+                ssr.Respond(c, 200, fixed, "")
+            end
+            ret
+        end
+    end
     mut cj := calls
     if cj.Len() == 0 or not json.Valid(cj): cj = "{}" end
     pj := _pg_json_text(path)
@@ -1343,6 +1557,16 @@ pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
         shown := devreload.Inject(out)
         ssr.Respond(c, status, shown, "")
         mem.Free(shown as void*)
+    else _pg_early.Len() > 0:
+        skip := str.StartsWith(out, "<!doctype html>") ? 15 : 0
+        if str.IndexFrom(out, _pg_early, skip) == skip:
+            tail := out.Substr(skip + _pg_early.Len(), out.Len() - skip - _pg_early.Len())
+            ssr.Respond(c, status, tail, "")
+            mem.Free(tail as void*)
+        else:
+            io.EPrintln("salam: early head differs from the final page")
+            ssr.Respond(c, status, out, "")
+        end
     else:
         ssr.Respond(c, status, out, "")
     end

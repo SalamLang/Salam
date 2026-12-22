@@ -94,6 +94,19 @@ Salam asks for a fixed order of the top-level definitions in every file, so that
 
 The whole library is installed with the compiler, including the database clients such as `db.sqlite`, `db.postgres` and `db.redis`, machine learning (`tensor`, `nn`, `llm`), audio, network services such as `grpc`, `ssh` and `net.websocket`, and `gui.webview`, `opencv` and `excel`. They are imported like any other library with nothing to add first. A library that needs a system library, such as `db.sqlite`, builds or finds it the first time you compile a program that imports it.
 
+## Files that Salam writes {#generated}
+
+Everything the `salam` command creates can be deleted; it is written again the next time it is needed. The ones you meet first:
+
+- `<name>` (`<name>.exe` for a Windows target) is the program, next to the source. `-o FILE` or `--output=FILE` picks another path.
+- `.salam-build/` is a scratch folder with the object cache and temporary files. `SALAM_BUILD_DIR` moves it. Builds of different entry files in one folder get their own subfolder.
+- `index.html` and `index.css` come from `salam build --platform=web`, `dist/server` and `dist/public` from `--ssr`, and `build/<platform>/` from an app target such as `--platform=android`.
+- `salam.lock` records the exact versions and checksums of the packages a project uses (see below). Commit it.
+- Downloaded packages are in `~/.salam/pkg` (`SALAM_PKG` moves the folder) and programs built by `salam install` in `~/.salam/bin`.
+- Add `.salam-build/` and `dist/` to `.gitignore`; `salam init` and `salam new` write that file for you. `salam deps clean` empties the package folder, and deleting `.salam-build/` or `dist/` is always safe.
+
+The complete list, with the option that writes each file, is [docs/GENERATED_FILES.md](https://github.com/SalamLang/Salam/blob/main/docs/GENERATED_FILES.md).
+
 ## Packages from GitHub {#remote}
 
 Packages written by other people live in their own repositories. A package that is not in the standard library is named by its repository and imported with a string: `import "github.com/owner/repo"` binds `repo`, and `import "github.com/owner/repo/sub"` reaches the package in that repository's `sub` folder. Such an import only works inside a project, because the project's `salam.toml` says which version to use and `salam.lock` records exactly what was downloaded, so every machine builds the same code.

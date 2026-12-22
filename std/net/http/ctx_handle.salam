@@ -47,8 +47,26 @@ pub func Multipart(h: i64): mime.MultipartParts:
     if boundary.Len() == 0:
         ret mime.MultipartParts {}
     end
+    c := _rc(h)
+    if c.body_file.Len() > 0 and salam_ctx_kv_get(h, 0, "Content-Encoding").Len() == 0:
+        parts := mime.ParseMultipartFile(c.body_file, boundary, c.body_file)
+        each p in parts.items:
+            if p.path.Len() > 0: c.part_files++ end
+        end
+        ret parts
+    end
     ret mime.ParseMultipart(BodyBytes(h), BodyLen(h), boundary)
 end
+
+// True when the body was written to a file because it was above SetSpoolThreshold.
+@en "Spooled"
+@fa "ذخیره شده در پرونده"
+pub func Spooled(h: i64): bool: ret _rc(h).body_file.Len() > 0 end
+
+// Path of the spooled body file, or empty. It is removed when the request ends.
+@en "BodyFile"
+@fa "پرونده بدنه"
+pub func BodyFile(h: i64): str: ret _rc(h).body_file end
 
 @en "Query"
 @fa "پرسمان"
@@ -64,6 +82,10 @@ pub func RawQuery(h: i64): str: ret salam_ctx_get(h, 2) end
 @fa "سرصفحه"
 pub func Header(h: i64, name: str): str: ret salam_ctx_kv_get(h, 0, name) end
 
+@en "ResponseHeader"
+@fa "سرصفحه پاسخ"
+pub func ResponseHeader(h: i64, name: str): str: ret salam_ctx_kv_get(h, 2, name) end
+
 @en "Param"
 @fa "پارامتر"
 pub func Param(h: i64, name: str): str: ret salam_ctx_kv_get(h, 1, name) end
@@ -72,6 +94,10 @@ pub func Param(h: i64, name: str): str: ret salam_ctx_kv_get(h, 1, name) end
 @fa "فرم"
 pub func Form(h: i64, field: str): str:
     ret _ctx_own(h, _query_parse(salam_ctx_get(h, 3), field))
+end
+
+pub func _free_with_request(h: i64, s: str):
+    _owned := _ctx_own(h, s)
 end
 
 @en "SetStatus"
@@ -131,11 +157,55 @@ else:
     @en "ClientAddr"
     @fa "نشانی کارخواه"
     pub func ClientAddr(h: i64): str:
+        if _rc(h).fd < 0: ret _rc(h).peer end
         a := rawsock.PeerHost(rawsock.FromFd(_rc(h).fd))
         if a.Len() == 0: ret "" end
         ret _ctx_own(h, a)
     end
 end
+
+@en "_StreamHead"
+@fa "_آغاز جریان"
+pub func _StreamHead(h: i64, first: str): bool:
+    c := _rc(h)
+    if c.fd < 0 or c.streamed or c.method != "GET" or c.hdr_pos < 10 or not _eq_at(c.raw, c.hdr_pos - 10, "HTTP/1.1"):
+        ret false
+    end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+    if not c.keep_alive: str.BufAppend(b, "Connection: close\r\n") end
+    repeat salam_ctx_kv_n(h, 2) in i:
+        k := _hdr_clean(salam_ctx_kv_key(h, 2, i))
+        v := _hdr_clean(salam_ctx_kv_val(h, 2, i))
+        str.BufAppend(b, k)
+        str.BufAppend(b, ": ")
+        str.BufAppend(b, v)
+        str.BufAppend(b, "\r\n")
+        mem.Free(k as void *)
+        mem.Free(v as void *)
+    end
+    str.BufAppend(b, "\r\n")
+    _io_send(c.fd, b.data, b.len as int)
+    str.BufFree(b)
+    _chunk_send(c.fd, first as void *, first.Len())
+    _io_flush(c.fd)
+    c.streamed = true
+    ret true
+end
+
+@en "_StreamChunk"
+@fa "_تکه جریان"
+pub func _StreamChunk(h: i64, part: str): bool:
+    c := _rc(h)
+    if c.fd < 0 or not c.streamed: ret false end
+    _chunk_send(c.fd, part as void *, part.Len())
+    _io_flush(c.fd)
+    ret true
+end
+
+@en "_Streamed"
+@fa "_جریانی"
+pub func _Streamed(h: i64): bool: ret _rc(h).streamed end
 
 @en "Own"
 @fa "مالکیت"

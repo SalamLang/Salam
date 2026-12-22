@@ -1,0 +1,84 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import fs
+import os
+import env
+import str
+import log
+import net.http
+import net.router
+import net.ssr
+
+mut upstream := ""
+mut passed := ""
+
+func record(c: i64):
+    seen := http.Header(c, "traceparent")
+    log.Info("api " + http.Path(c) + " trace=" + http.TraceIdOf(seen))
+    http.Text(c, seen)
+end
+
+func render(c: i64):
+    mut mine := http.NewHeaders()
+    if http.Path(c) == "/own": mine.Put("Traceparent", "00-11111111111111111111111111111111-2222222222222222-00") end
+    r := ssr.OutboundGet(upstream + "/api", mine)
+    passed = http.Body(r).Concat("")
+    println "caller headers", mine.Size()
+    ssr.Respond(c, 200, "<p>ok</p>", "")
+end
+
+func part(text: str, from: int, n: int): str: ret str.Substr(text, from, n)
+end
+
+func main:
+    dir := "ssr_forward_" + os.Pid()
+    os.Mkdir(dir)
+    ssr.SetStaticDir(dir)
+    log.ShowTime(false)
+    _file := log.ToFile(dir + "/both.log")
+    _ok := env.Set("SALAM_SSR_ACCESS_LOG", "1")
+    mut apiRoutes := router.NewRouter()
+    router.Get(apiRoutes, "/api", record)
+    mut api := http.NewServer(0)
+    http.Use(api, apiRoutes)
+    upstream = "http://127.0.0.1:" + http.RunBackgroundPort(api)
+    ssr.SetRender(render)
+    mut r := router.NewRouter()
+    ssr.Mount(r)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    base := "http://127.0.0.1:" + http.RunBackgroundPort(s)
+    mut c := http.NewClient()
+    _set := c.SetTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    a := c.Get(base + "/a")
+    println "status", http.Status(a)
+    println "same trace", part(passed, 3, 32) == "4bf92f3577b34da6a3ce929d0e0e4736"
+    println "new span", part(passed, 36, 16) != "00f067aa0ba902b7", "flags", part(passed, 53, 2)
+    _set2 := c.SetTraceParent("")
+    b := c.Get(base + "/b")
+    println "status", http.Status(b)
+    started := http.TraceIdOf(passed)
+    println "started", started.Len()
+    written := fs.ReadText(dir + "/both.log")
+    println "page and api share it", str.Count(written, "trace=" + started)
+    own := c.Get(base + "/own")
+    println "status", http.Status(own)
+    println "caller header wins", passed
+    println "outside a request", ssr.TraceParent().Len()
+    c.Free()
+    os.RemoveAll(dir)
+    ret 0
+end

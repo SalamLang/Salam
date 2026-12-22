@@ -1,0 +1,474 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "webm"
+@fa "وب ام"
+package webm
+
+import compress
+import io
+import mem
+
+extern:
+    func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+    func fflush(stream: void*): int
+    func salam_open(path: str, mode: str): File*
+end
+
+const _CLUSTER_BYTES := 4194304
+const _MAX_DIMENSION := 16383
+
+@en "Settings"
+@fa "تنظیمات‌وب‌ام"
+pub struct Settings:
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+    @en "audio_channels"
+    @fa "کانال صدا"
+    pub audio_channels: int = 0
+    @en "audio_delay"
+    @fa "تأخیر صدا"
+    pub audio_delay: int = 312
+end
+
+struct _Cue:
+    pub time: i64 = 0
+    pub track: int = 1
+    pub at: i64 = 0
+end
+
+struct _State:
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+    pub cluster: compress.ByteBuf = compress.ByteBuf {}
+    pub cues: Vector<_Cue> = Vector {}
+    pub file: File* = null
+    pub open: bool = false
+    pub failed: bool = false
+    pub video: bool = false
+    pub audio: bool = false
+    pub written: i64 = 0
+    pub segment: i64 = 0
+    pub seek_cues: i64 = 0
+    pub duration_at: i64 = 0
+    pub cluster_time: i64 = -1
+    pub video_time: i64 = -1
+    pub audio_time: i64 = -1
+    pub video_step: i64 = 33
+    pub end_time: i64 = 0
+end
+
+@en "Writer"
+@fa "نویسنده‌وب‌ام"
+pub struct Writer:
+    @en "state"
+    @fa "وضعیت"
+    pub state: _State = _State {}
+
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.open and not this.state.failed
+    end
+
+    @en "Video"
+    @fa "افزودن تصویر"
+    pub func Video(data: u8*, size: int, time_ms: i64, key: bool): bool:
+        ret _block(this.state, 1, data, size, time_ms, key)
+    end
+
+    @en "Audio"
+    @fa "افزودن صدا"
+    pub func Audio(data: u8*, size: int, time_ms: i64): bool:
+        ret _block(this.state, 2, data, size, time_ms, true)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(): bool:
+        ret _finish(this.state)
+    end
+
+    @en "Data"
+    @fa "داده"
+    pub func Data(): u8*:
+        ret this.state.out.data as u8*
+    end
+
+    @en "Size"
+    @fa "اندازه"
+    pub func Size(): int:
+        ret this.state.out.len
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _done := _finish(this.state)
+        compress.BufFree(this.state.out)
+        compress.BufFree(this.state.cluster)
+        this.state.cues.Free()
+        this.state.cues = Vector {} as Vector<_Cue>
+    end
+end
+
+func _id(b &: compress.ByteBuf, id: int):
+    if id > 0xffffff:
+        compress.BufPush(b, (id >> 24) & 255)
+    end
+    if id > 0xffff:
+        compress.BufPush(b, (id >> 16) & 255)
+    end
+    if id > 0xff:
+        compress.BufPush(b, (id >> 8) & 255)
+    end
+    compress.BufPush(b, id & 255)
+end
+
+func _be(b &: compress.ByteBuf, v: i64, count: int):
+    repeat count in i:
+        compress.BufPush(b, ((v >> ((count - 1 - i) * 8) as i64) & 255) as int)
+    end
+end
+
+func _length(b &: compress.ByteBuf, n: i64):
+    mut count := 1
+    until count < 8 and n >= ((1 as i64) << (count * 7) as i64) - 1:
+        count++
+    end
+    _be(b, n | ((1 as i64) << (count * 7) as i64), count)
+end
+
+func _uint(b &: compress.ByteBuf, id: int, v: i64):
+    mut count := 1
+    until count < 8 and (v >> (count * 8) as i64) != 0:
+        count++
+    end
+    _id(b, id)
+    _length(b, count as i64)
+    _be(b, v, count)
+end
+
+func _float(b &: compress.ByteBuf, id: int, v: f64):
+    bits := mem.Allocate(8 as u64) as f64*
+    bits[0] = v
+    _id(b, id)
+    _length(b, 8)
+    _be(b, (bits as i64*)[0], 8)
+    mem.Free(bits as void*)
+end
+
+func _bytes(b &: compress.ByteBuf, id: int, p: void*, n: int):
+    _id(b, id)
+    _length(b, n as i64)
+    compress.BufPushBytes(b, p, n)
+end
+
+func _text(b &: compress.ByteBuf, id: int, s: str):
+    _bytes(b, id, s as void*, s.Len())
+end
+
+func _element(b &: compress.ByteBuf, id: int, body &: compress.ByteBuf):
+    _bytes(b, id, body.data, body.len)
+    compress.BufFree(body)
+end
+
+func _at(s &: _State): i64:
+    ret s.written + s.out.len as i64
+end
+
+func _flush(s &: _State):
+    if s.file == null or s.out.len == 0:
+        ret
+    end
+    n := s.out.len as u64
+    if fwrite(s.out.data, 1 as u64, n, s.file as void*) != n:
+        s.failed = true
+    end
+    s.written += s.out.len as i64
+    compress.BufReset(s.out)
+end
+
+func _patch(s &: _State, at: i64, part: compress.ByteBuf):
+    if s.file == null:
+        mem.Copy(((s.out.data as u8*) as i64 + at) as void*, part.data, part.len as u64)
+        ret
+    end
+    if io.Seek(s.file, at, 0) != 0:
+        s.failed = true
+        ret
+    end
+    n := part.len as u64
+    if fwrite(part.data, 1 as u64, n, s.file as void*) != n:
+        s.failed = true
+    end
+end
+
+func _seek_entry(b &: compress.ByteBuf, id: int, position: i64): int:
+    mut e := compress.NewByteBuf()
+    mut target := compress.NewByteBuf()
+    _id(target, id)
+    _element(e, 0x53ab, target)
+    _id(e, 0x53ac)
+    _length(e, 8)
+    _be(e, position, 8)
+    _element(b, 0x4dbb, e)
+    ret b.len - 8
+end
+
+func _video_track(tracks &: compress.ByteBuf, settings: Settings):
+    mut t := compress.NewByteBuf()
+    _uint(t, 0xd7, 1)
+    _uint(t, 0x73c5, 1)
+    _uint(t, 0x83, 1)
+    _uint(t, 0x9c, 0)
+    _text(t, 0x86, "V_VP8")
+    mut v := compress.NewByteBuf()
+    _uint(v, 0xb0, settings.width as i64)
+    _uint(v, 0xba, settings.height as i64)
+    _element(t, 0xe0, v)
+    _element(tracks, 0xae, t)
+end
+
+func _audio_track(tracks &: compress.ByteBuf, settings: Settings):
+    mut head := compress.NewByteBuf()
+    compress.BufPushBytes(head, "OpusHead" as void*, 8)
+    compress.BufPush(head, 1)
+    compress.BufPush(head, settings.audio_channels)
+    compress.BufPush(head, settings.audio_delay & 255)
+    compress.BufPush(head, (settings.audio_delay >> 8) & 255)
+    compress.BufPush(head, 0x80)
+    compress.BufPush(head, 0xbb)
+    repeat 5:
+        compress.BufPush(head, 0)
+    end
+    mut t := compress.NewByteBuf()
+    _uint(t, 0xd7, 2)
+    _uint(t, 0x73c5, 2)
+    _uint(t, 0x83, 2)
+    _uint(t, 0x9c, 0)
+    _text(t, 0x86, "A_OPUS")
+    _element(t, 0x63a2, head)
+    _uint(t, 0x56aa, (settings.audio_delay as i64) * 1000000 / 48)
+    _uint(t, 0x56bb, 80000000)
+    mut a := compress.NewByteBuf()
+    _float(a, 0xb5, 48000.0)
+    _uint(a, 0x9f, settings.audio_channels as i64)
+    _element(t, 0xe1, a)
+    _element(tracks, 0xae, t)
+end
+
+func _start(s &: _State, settings: Settings):
+    mut head := compress.NewByteBuf()
+    _uint(head, 0x4286, 1)
+    _uint(head, 0x42f7, 1)
+    _uint(head, 0x42f2, 4)
+    _uint(head, 0x42f3, 8)
+    _text(head, 0x4282, "webm")
+    _uint(head, 0x4287, 4)
+    _uint(head, 0x4285, 2)
+    _element(s.out, 0x1a45dfa3, head)
+    _id(s.out, 0x18538067)
+    compress.BufPush(s.out, 1)
+    repeat 7:
+        compress.BufPush(s.out, 255)
+    end
+    s.segment = _at(s)
+
+    mut info := compress.NewByteBuf()
+    _uint(info, 0x2ad7b1, 1000000)
+    _text(info, 0x4d80, "Salam")
+    _text(info, 0x5741, "Salam")
+    _float(info, 0x4489, 0.0)
+    duration_in_info := info.len - 8
+
+    mut tracks := compress.NewByteBuf()
+    if s.video:
+        _video_track(tracks, settings)
+    end
+    if s.audio:
+        _audio_track(tracks, settings)
+    end
+
+    seek_size := 4 + 1 + 3 * 21
+    info_size := 4 + 1 + info.len
+    mut seeks := compress.NewByteBuf()
+    _a := _seek_entry(seeks, 0x1549a966, seek_size as i64)
+    _b := _seek_entry(seeks, 0x1654ae6b, (seek_size + info_size) as i64)
+    cues_in_seeks := _seek_entry(seeks, 0x1c53bb6b, 0)
+    head_len := seeks.len
+    _element(s.out, 0x114d9b74, seeks)
+    s.seek_cues = _at(s) - head_len as i64 + cues_in_seeks as i64
+
+    s.duration_at = _at(s) + 5 + duration_in_info as i64
+    _element(s.out, 0x1549a966, info)
+    _element(s.out, 0x1654ae6b, tracks)
+    _flush(s)
+end
+
+func _new(settings: Settings, file: File*): Writer:
+    mut w := Writer {}
+    video := settings.width != 0 or settings.height != 0
+    audio := settings.audio_channels != 0
+    fine := settings.width > 0 and settings.height > 0 and settings.width <= _MAX_DIMENSION and settings.height <= _MAX_DIMENSION
+    heard := (settings.audio_channels == 1 or settings.audio_channels == 2) and settings.audio_delay >= 0 and settings.audio_delay <= 65535
+    if (video and not fine) or (audio and not heard) or not (video or audio):
+        ret w
+    end
+    w.state.video = video
+    w.state.audio = audio
+    w.state.file = file
+    w.state.open = true
+    w.state.cues = Vector {} as Vector<_Cue>
+    _start(w.state, settings)
+    ret w
+end
+
+func _end_cluster(s &: _State):
+    if s.cluster.len == 0:
+        ret
+    end
+    _bytes(s.out, 0x1f43b675, s.cluster.data, s.cluster.len)
+    compress.BufReset(s.cluster)
+    _flush(s)
+end
+
+func _block(s &: _State, track: int, data: u8*, size: int, time_ms: i64, key: bool): bool:
+    if not s.open or s.failed or data == null or size <= 0 or size > 0x4000000 or time_ms < 0:
+        ret false
+    end
+    last := track == 1 ? s.video_time : s.audio_time
+    there := track == 1 ? s.video : s.audio
+    if not there or time_ms < last or (track == 1 and last < 0 and not key):
+        ret false
+    end
+    mut split := s.cluster.len == 0 or time_ms - s.cluster_time > 30000 or s.cluster.len > _CLUSTER_BYTES
+    if not split and s.video:
+        split = track == 1 and key and time_ms >= s.cluster_time
+    else not split:
+        split = time_ms - s.cluster_time >= 5000
+    end
+    if not split and time_ms - s.cluster_time < -30000:
+        ret false
+    end
+    if split:
+        _end_cluster(s)
+        s.cluster_time = time_ms
+        if (track == 1 and key) or not s.video:
+            s.cues.Push(_Cue { time = time_ms, track = track, at = _at(s) - s.segment })
+        end
+        _uint(s.cluster, 0xe7, time_ms)
+    end
+    _id(s.cluster, 0xa3)
+    _length(s.cluster, size as i64 + 4)
+    compress.BufPush(s.cluster, 0x80 | track)
+    _be(s.cluster, time_ms - s.cluster_time, 2)
+    compress.BufPush(s.cluster, key ? 0x80 : 0)
+    compress.BufPushBytes(s.cluster, data as void*, size)
+    mut step := 20 as i64
+    if track == 1:
+        if last >= 0 and time_ms > last:
+            s.video_step = time_ms - last
+        end
+        step = s.video_step
+        s.video_time = time_ms
+    else:
+        s.audio_time = time_ms
+    end
+    if time_ms + step > s.end_time:
+        s.end_time = time_ms + step
+    end
+    ret not s.failed
+end
+
+func _finish(s &: _State): bool:
+    if not s.open:
+        ret false
+    end
+    s.open = false
+    _end_cluster(s)
+    cues_at := _at(s) - s.segment
+    if s.cues.Len() > 0:
+        mut all := compress.NewByteBuf()
+        each cue in s.cues:
+            mut point := compress.NewByteBuf()
+            _uint(point, 0xb3, cue.time)
+            mut where := compress.NewByteBuf()
+            _uint(where, 0xf7, cue.track as i64)
+            _uint(where, 0xf1, cue.at)
+            _element(point, 0xb7, where)
+            _element(all, 0xbb, point)
+        end
+        _element(s.out, 0x1c53bb6b, all)
+        _flush(s)
+    end
+    total := _at(s)
+
+    mut part := compress.NewByteBuf()
+    compress.BufPush(part, 1)
+    _be(part, total - s.segment, 7)
+    _patch(s, s.segment - 8, part)
+
+    compress.BufReset(part)
+    bits := mem.Allocate(8 as u64) as f64*
+    bits[0] = s.end_time as f64
+    _be(part, (bits as i64*)[0], 8)
+    mem.Free(bits as void*)
+    _patch(s, s.duration_at, part)
+
+    compress.BufReset(part)
+    if s.cues.Len() > 0:
+        _be(part, cues_at, 8)
+        _patch(s, s.seek_cues, part)
+    else:
+        compress.BufPush(part, 0xec)
+        compress.BufPush(part, 0x80 | 19)
+        repeat 19:
+            compress.BufPush(part, 0)
+        end
+        _patch(s, s.seek_cues - 13, part)
+    end
+    compress.BufFree(part)
+
+    if s.file != null:
+        if fflush(s.file as void*) != 0:
+            s.failed = true
+        end
+        io.Close(s.file)
+        s.file = null
+    end
+    ret not s.failed
+end
+
+@en "NewWriter"
+@fa "نویسنده تازه وب ام"
+pub func NewWriter(settings: Settings): Writer:
+    ret _new(settings, null)
+end
+
+@en "CreateFile"
+@fa "ساخت پرونده وب ام"
+pub func CreateFile(path: str, settings: Settings): Writer:
+    f := salam_open(path, "wb")
+    if f == null:
+        ret Writer {}
+    end
+    w := _new(settings, f)
+    if not w.state.open:
+        io.Close(f)
+    end
+    ret w
+end

@@ -145,6 +145,11 @@ object Media {
         }
     }
 
+    // A running session of device.mediasession lets the players go on in the background.
+    fun sessionChanged() {
+        handler.post { for (p in players.values) p.apply() }
+    }
+
     private class Player(val id: Int, val video: Boolean) {
         private val mp = MediaPlayer()
         private var pictures: Pictures? = null
@@ -256,12 +261,12 @@ object Media {
             if (heard()) takeFocus() else dropFocus()
         }
 
-        // Plays only while the page wants it, the app is in front and no other app holds the sound.
+        // Plays only while the page wants it, the app is in front or has a session, and no other app holds the sound.
         fun apply() {
             if (!ready || broken) return
             handler.removeCallbacks(tick)
             try {
-                if (wanted && !held && !background) {
+                if (wanted && !held && (!background || Session.running)) {
                     if (volume > 0f) takeFocus()
                     mp.start()
                     handler.postDelayed(tick, TICK_MS)

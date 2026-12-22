@@ -1,0 +1,315 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package device
+
+if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    import mem
+    import os.dbus
+    import str
+    import time
+
+    const _fp_name := "net.reactivated.Fprint"
+    const _fp_manager := "/net/reactivated/Fprint/Manager"
+    const _fp_manager_iface := "net.reactivated.Fprint.Manager"
+    const _fp_device_iface := "net.reactivated.Fprint.Device"
+    const _fp_bus_name := "org.freedesktop.DBus"
+    const _fp_bus_path := "/org/freedesktop/DBus"
+    const _fp_wait_ms := 30000
+    const _fp_cache_ms := 5000
+
+    mut _fp_bus := dbus.Bus {}
+    mut _fp_dev := ""
+    mut _fp_owner := ""
+    mut _fp_found := -1
+    mut _fp_found_at := 0 as i64
+    mut _fp_state := 0
+    mut _fp_until := 0 as i64
+    mut _fp_call := 0 as u32
+    mut _fp_claimed := false
+    mut _fp_verifying := false
+    mut _fp_poll := 0
+    mut _fp_news := false
+
+    func _fp_none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func _fp_one(text: str): Vector<dbus.Value>:
+        mut args := Vector {} as Vector<dbus.Value>
+        args.Push(dbus.String(text))
+        ret args
+    end
+
+    func _fp_clear(): str:
+        ret ""
+    end
+
+    func _fp_drop():
+        if _fp_dev != "":
+            mem.Free(_fp_dev as void*)
+        end
+        if _fp_owner != "":
+            mem.Free(_fp_owner as void*)
+        end
+        _fp_dev = _fp_clear()
+        _fp_owner = _fp_clear()
+        _fp_claimed = false
+        _fp_verifying = false
+        _fp_call = 0 as u32
+    end
+
+    func _fp_live(): bool:
+        if _fp_bus.IsOpen():
+            ret true
+        end
+        _fp_drop()
+        try:
+            _fp_bus = try dbus.SystemBus()
+            _fp_bus.timeout_ms = 5000
+            rule := dbus.SignalRule(_fp_name, "", _fp_device_iface, "VerifyStatus")
+            defer mem.Free(rule as void*)
+            try _fp_bus.AddMatch(rule)
+            _fp_bus.OnSignal(_fp_device_iface, "VerifyStatus", (m: dbus.Message): _fp_status(m) end)
+            ret true
+        catch e:
+            e.Release()
+            _fp_bus.Close()
+            ret false
+        end
+    end
+
+    func _fp_device(): int:
+        try:
+            out := try _fp_bus.Call(_fp_name, _fp_manager, _fp_manager_iface, "GetDefaultDevice", _fp_none())
+            defer dbus.FreeValues(out)
+            if out.Len() != 1 or out.Get(0).sig != "o" or not dbus.ValidObjectPath(out.Get(0).s):
+                ret -1
+            end
+            if _fp_dev != "":
+                mem.Free(_fp_dev as void*)
+            end
+            _fp_dev = str.Clone(out.Get(0).s)
+            ret 1
+        catch e:
+            gone := e.code.EndsWith(".NoSuchDevice") or e.code.EndsWith(".ServiceUnknown")
+            e.Release()
+            ret gone ? 0 : -1
+        end
+    end
+
+    func _fp_enrolled(): int:
+        args := _fp_one("")
+        defer dbus.FreeValues(args)
+        try:
+            out := try _fp_bus.Call(_fp_name, _fp_dev, _fp_device_iface, "ListEnrolledFingers", args)
+            defer dbus.FreeValues(out)
+            if out.Len() != 1:
+                ret -1
+            end
+            fingers := out.Get(0).Strings()
+            n := fingers.Len()
+            fingers.Free()
+            ret n > 0 ? 1 : 0
+        catch e:
+            none := e.code.EndsWith(".NoEnrolledPrints")
+            e.Release()
+            ret none ? 0 : -1
+        end
+    end
+
+    func _fp_whose(): bool:
+        args := _fp_one(_fp_name)
+        defer dbus.FreeValues(args)
+        try:
+            out := try _fp_bus.Call(_fp_bus_name, _fp_bus_path, _fp_bus_name, "GetNameOwner", args)
+            defer dbus.FreeValues(out)
+            if out.Len() != 1 or out.Get(0).sig != "s" or not out.Get(0).s.StartsWith(":"):
+                ret false
+            end
+            if _fp_owner != "":
+                mem.Free(_fp_owner as void*)
+            end
+            _fp_owner = str.Clone(out.Get(0).s)
+            ret true
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    func _fp_check(): int:
+        if not _fp_live():
+            ret -1
+        end
+        found := _fp_device()
+        if found != 1:
+            ret found
+        end
+        ret _fp_enrolled()
+    end
+
+    func _fp_ready(): bool:
+        if _fp_found != -1 and time.MonoMillis() < _fp_found_at + (_fp_cache_ms as i64):
+            ret _fp_found == 1
+        end
+        found := _fp_check()
+        if found != -1:
+            _fp_found = found
+            _fp_found_at = time.MonoMillis()
+        end
+        ret found == 1
+    end
+
+    func _fp_quiet(member: str):
+        try:
+            dbus.FreeValues(try _fp_bus.Call(_fp_name, _fp_dev, _fp_device_iface, member, _fp_none()))
+        catch e:
+            e.Release()
+        end
+    end
+
+    func _fp_finish(state: int):
+        if _fp_state != 1:
+            ret
+        end
+        if _fp_bus.IsOpen() and _fp_dev != "":
+            if _fp_verifying:
+                _fp_quiet("VerifyStop")
+            end
+            if _fp_claimed or _fp_call != (0 as u32):
+                _fp_quiet("Release")
+            end
+        end
+        _fp_claimed = false
+        _fp_verifying = false
+        _fp_call = 0 as u32
+        _fp_state = state
+        _fp_news = true
+        _fp_follow()
+    end
+
+    func _fp_started(a: dbus.Answer):
+        if a.serial != _fp_call or _fp_state != 1:
+            ret
+        end
+        _fp_call = 0 as u32
+        if not a.ok:
+            _fp_finish(3)
+            ret
+        end
+        _fp_verifying = true
+    end
+
+    func _fp_taken(a: dbus.Answer):
+        if a.serial != _fp_call or _fp_state != 1:
+            ret
+        end
+        _fp_call = 0 as u32
+        if not a.ok:
+            _fp_finish(3)
+            ret
+        end
+        _fp_claimed = true
+        args := _fp_one("any")
+        defer dbus.FreeValues(args)
+        try:
+            _fp_call = try _fp_bus.CallLater(
+                _fp_name, _fp_dev, _fp_device_iface, "VerifyStart", args, 5000, (b: dbus.Answer): _fp_started(b) end
+            )
+        catch e:
+            e.Release()
+            _fp_finish(3)
+        end
+    end
+
+    func _fp_status(m: dbus.Message):
+        if _fp_state != 1 or not _fp_verifying or _fp_owner == "" or m.sender != _fp_owner or m.path != _fp_dev:
+            ret
+        end
+        try:
+            result := try (try m.Arg(0)).Str()
+            done := try (try m.Arg(1)).Bool()
+            if result == "verify-disconnected" or result == "verify-unknown-error":
+                _fp_finish(3)
+            else done:
+                _fp_finish(result == "verify-match" ? 2 : 3)
+            end
+        catch e:
+            e.Release()
+            _fp_finish(3)
+        end
+    end
+
+    func _fp_due(): bool:
+        _fp_news = false
+        if _fp_state == 1:
+            try:
+                _n := try _fp_bus.Dispatch(0)
+            catch e:
+                e.Release()
+                _fp_bus.Close()
+                _fp_finish(3)
+                _fp_drop()
+            end
+        end
+        if _fp_state == 1 and time.MonoMillis() > _fp_until:
+            _fp_finish(3)
+        end
+        _fp_follow()
+        ret _fp_news
+    end
+
+    func _fp_follow():
+        if _fp_state == 1 and _fp_poll == 0:
+            _fp_poll = Watch(100, (): ret _fp_due() end)
+        else _fp_state != 1 and _fp_poll != 0:
+            Unwatch(_fp_poll)
+            _fp_poll = 0
+        end
+    end
+
+    func _dk_auth_available(): bool:
+        ret _fp_ready()
+    end
+
+    func _dk_auth_request(_reason: str): bool:
+        if _fp_state == 1:
+            ret true
+        end
+        _fp_state = 1
+        if not _fp_live() or _fp_device() != 1 or not _fp_whose():
+            _fp_finish(3)
+            ret false
+        end
+        _fp_until = time.MonoMillis() + (_fp_wait_ms as i64)
+        args := _fp_one("")
+        defer dbus.FreeValues(args)
+        try:
+            _fp_call = try _fp_bus.CallLater(
+                _fp_name, _fp_dev, _fp_device_iface, "Claim", args, 5000, (a: dbus.Answer): _fp_taken(a) end
+            )
+        catch e:
+            e.Release()
+            _fp_call = 0 as u32
+            _fp_finish(3)
+            ret false
+        end
+        _fp_follow()
+        ret true
+    end
+
+    func _dk_auth_state(): int:
+        ret _fp_state
+    end
+end

@@ -15,6 +15,7 @@ include src "../source.salam"
 include lx "../lexer/lexer.salam"
 include ps "../parser/parser.salam"
 include pth "../sal_path.salam"
+include fo "../sal_featoff.salam"
 
 func unit_package_of(path: str): str:
     key := co.Share(pth.PathNormalize(path))
@@ -93,6 +94,11 @@ func pkg_in_stdlib(path: str): bool:
         g_sm_std_norm = pth.PathNormalize(joined)
         g_sm_std_norm_of = co.Share(str.Clone(g_sm_stdlib_root))
         mem.Free(joined as void*)
+        g_sm_std_member.Free()
+        g_sm_std_member = HashMap {} as HashMap<str, bool>
+    end
+    if g_sm_std_member.Has(path):
+        ret g_sm_std_member.Get(path)
     end
     root := g_sm_std_norm
     mine := pth.PathNormalize(path)
@@ -100,6 +106,7 @@ func pkg_in_stdlib(path: str): bool:
         mine, str.Len(root)
     ) == 47
     mem.Free(mine as void*)
+    g_sm_std_member.Put(co.Share(str.Clone(path)), found)
     ret found
 end
 
@@ -709,6 +716,14 @@ func report_package_import(s &: Sema, sp: co.SrcSpan, spec: str, path: str, code
             co.ArgStr(spec),
             co.ArgStr(spec)
         )
+    else code == pm.RES_OPTIONAL_OFF:
+        msg = co.Format2(
+            i18.Tr(
+                "package '%s' is an optional dependency that is off; turn on one of these features: %s"
+            ),
+            co.ArgStr(spec),
+            co.ArgStr(pm.OffDepFeatures(spec))
+        )
     else code == pm.RES_NOT_FETCHED:
         msg = co.Format1(
             i18.Tr("package '%s' is not downloaded yet; run: salam deps"), co.ArgStr(spec)
@@ -782,6 +797,22 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
         )
         ret
     end
+    if is_file and not src.HasOverlay(path):
+        owners := fo.IncludeOwners(path)
+        if str.Len(owners) > 0:
+            serr(
+                s,
+                8,
+                sp,
+                co.Format2(
+                    i18.Tr("included file '%s' belongs to a feature that is off; turn on: %s"),
+                    co.ArgStr(spec),
+                    co.ArgStr(owners)
+                )
+            )
+            ret
+        end
+    end
     if is_file and not src.HasOverlay(path) and os.IsDir(path):
         serr(
             s,
@@ -792,10 +823,11 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
         ret
     end
     if str.Len(path) == 0:
+        near_pkg := std_package_near(spec)
         serr(
             s, 8, sp, co.Format1(
                 i18.Tr("standard library package '%s' not found"), co.ArgStr(spec)
-            )
+            ) + (str.Len(near_pkg) > 0 ? co.Format1(i18.Tr("; did you mean %s?"), co.ArgStr("'" + near_pkg + "'")) : "")
         )
         ret
     end
@@ -898,6 +930,38 @@ func std_package_path(name: str): str:
         end
     end
     ret ""
+end
+
+func std_package_near(spec: str): str:
+    root := get_stdlib_root()
+    if str.Len(root) == 0 or str.Len(spec) < 3 or str.IndexOf(spec, " ") >= 0:
+        ret ""
+    end
+    base := pth.PathJoin(root, "std")
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut dirs := os.ListDir(base)
+    defer dirs.Free()
+    each d in dirs:
+        if str.StartsWith(d, "_") or str.StartsWith(d, "."):
+            continue
+        end
+        top := pth.PathJoin(base, d)
+        if os.Exists(pth.PathJoin(top, d + ".salam")):
+            names.Push(d)
+        end
+        if str.IndexOf(spec, ".") < 0:
+            continue
+        end
+        mut subs := os.ListDir(top)
+        defer subs.Free()
+        each e in subs:
+            if os.Exists(pth.PathJoin(pth.PathJoin(top, e), e + ".salam")):
+                names.Push(d + "." + e)
+            end
+        end
+    end
+    ret co.NearestName(spec, names, str.Len(spec) >= 6 ? 2 : 1)
 end
 
 func queue_import_fix(s &: Sema, a &: at.Ast, name: str):

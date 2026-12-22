@@ -1,0 +1,303 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+func _d_vlc_len(which: int, i: int): int:
+    if which == 0:
+        ret _H_DCZ_LEN[i]
+    else which == 1:
+        ret _H_ZERO_LEN[i]
+    end
+    ret _H_RUN_LEN[i]
+end
+
+func _d_vlc_bits(which: int, i: int): int:
+    if which == 0:
+        ret _H_DCZ_BITS[i]
+    else which == 1:
+        ret _H_ZERO_BITS[i]
+    end
+    ret _H_RUN_BITS[i]
+end
+
+func _d_find_code(d &: _D264, which: int, at: int, count: int): int:
+    repeat count in z:
+        len := _d_vlc_len(which, at + z)
+        if len > 0 and _d_peek(d, len) == _d_vlc_bits(which, at + z):
+            _d_skip(d, len)
+            ret z
+        end
+    end
+    ret -1
+end
+
+func _d_block(d &: _D264, nc: int, maxc: int): int:
+    sc := d.sc
+    lv := d.lv
+    repeat maxc in i:
+        sc[i] = 0
+    end
+    mut table := 4
+    if nc >= 0:
+        table = nc < 2 ? 0 : (nc < 4 ? 1 : (nc < 8 ? 2 : 3))
+    end
+    e := d.lut[table * _D_LUT + _d_peek(d, 16)]
+    len := e >> 8
+    if len == 0:
+        d.over = true
+        ret -1
+    end
+    _d_skip(d, len)
+    idx := e & 255
+    total := idx >> 2
+    ones := idx & 3
+    if total == 0:
+        ret 0
+    end
+    if total > maxc or ones > total:
+        d.over = true
+        ret -1
+    end
+    repeat ones in i:
+        lv[i] = _d_bit(d) == 1 ? -1 : 1
+    end
+    mut suffix := (total > 10 and ones < 3) ? 1 : 0
+    mut i := ones
+    until i < total:
+        mut prefix := 0
+        until _d_peek(d, 1) == 0:
+            prefix++
+            _d_skip(d, 1)
+            if prefix > 28 or d.over:
+                d.over = true
+                ret -1
+            end
+        end
+        _d_skip(d, 1)
+        mut code := (prefix < 15 ? prefix : 15) << suffix
+        if suffix > 0 or prefix >= 14:
+            mut size := suffix
+            if prefix == 14 and suffix == 0:
+                size = 4
+            else prefix >= 15:
+                size = prefix - 3
+            end
+            if size > 0:
+                code += _d_u(d, size)
+            end
+        end
+        if prefix >= 15 and suffix == 0:
+            code += 15
+        end
+        if prefix >= 16:
+            code += (1 << (prefix - 3)) - 4096
+        end
+        if i == ones and ones < 3:
+            code += 2
+        end
+        level := (code & 1) == 0 ? (code + 2) >> 1 : (-code - 1) >> 1
+        lv[i] = level
+        if suffix == 0:
+            suffix = 1
+        end
+        if _h_abs(level) > (3 << (suffix - 1)) and suffix < 6:
+            suffix++
+        end
+        i++
+    end
+    mut zeros := 0
+    if total < maxc:
+        if maxc == 4:
+            zeros = _d_find_code(d, 0, (total - 1) * 4, 4)
+        else:
+            zeros = _d_find_code(d, 1, (total - 1) * 16, 16)
+        end
+        if zeros < 0:
+            d.over = true
+            ret -1
+        end
+    end
+    if total + zeros > maxc:
+        d.over = true
+        ret -1
+    end
+    mut left := zeros
+    repeat total - 1 in r:
+        mut run := 0
+        if left > 0:
+            row := (left > 7 ? 7 : left) - 1
+            run = _d_find_code(d, 2, row * 16, left > 14 ? 15 : left + 1)
+            if run < 0:
+                d.over = true
+                ret -1
+            end
+        end
+        lv[32 + r] = run
+        left -= run
+    end
+    if left < 0:
+        d.over = true
+        ret -1
+    end
+    lv[32 + total - 1] = left
+    mut pos := -1
+    mut k := total - 1
+    until k >= 0:
+        pos += lv[32 + k] + 1
+        sc[pos] = lv[k]
+        k--
+    end
+    ret total
+end
+
+func _d_nz_at(d &: _D264, gx: int, gy: int): int:
+    if gx < 0 or gy < 0:
+        ret -1
+    end
+    w4 := d.mbw * 4
+    m := (gy >> 2) * d.mbw + (gx >> 2)
+    if m != d.addr and d.mbs[m] != d.sid:
+        ret -1
+    end
+    ret d.nz[gy * w4 + gx]
+end
+
+func _d_nzc_at(d &: _D264, comp: int, gx: int, gy: int): int:
+    if gx < 0 or gy < 0:
+        ret -1
+    end
+    w2 := d.mbw * 2
+    m := (gy >> 1) * d.mbw + (gx >> 1)
+    if m != d.addr and d.mbs[m] != d.sid:
+        ret -1
+    end
+    ret d.nzc[comp * w2 * d.mbh * 2 + gy * w2 + gx]
+end
+
+func _d_nc_join(a: int, b: int): int:
+    if a >= 0 and b >= 0:
+        ret (a + b + 1) >> 1
+    else a >= 0:
+        ret a
+    else b >= 0:
+        ret b
+    end
+    ret 0
+end
+
+func _d_residual(d &: _D264, i16: bool, cbp: int): bool:
+    qp := d.qp
+    q6 := qp / 6
+    qm := qp % 6
+    repeat 256 in i:
+        d.lc[i] = 0
+    end
+    repeat 16 in i:
+        d.ldc[i] = 0
+    end
+    repeat 128 in i:
+        d.cc[i] = 0
+    end
+    repeat 8 in i:
+        d.cdc[i] = 0
+    end
+    gx0 := d.mbx * 4
+    gy0 := d.mby * 4
+    w4 := d.mbw * 4
+    if i16:
+        nc := _d_nc_join(_d_nz_at(d, gx0 - 1, gy0), _d_nz_at(d, gx0, gy0 - 1))
+        if _d_block(d, nc, 16) < 0:
+            ret false
+        end
+        repeat 16 in k:
+            d.ldc[_H_ZIGZAG[k]] = d.sc[k]
+        end
+    end
+    repeat 4 in b8:
+        if (cbp & (1 << b8)) != 0:
+            repeat 4 in sub:
+                bx := (b8 & 1) * 2 + (sub & 1)
+                byy := (b8 >> 1) * 2 + (sub >> 1)
+                gx := gx0 + bx
+                gy := gy0 + byy
+                nc := _d_nc_join(_d_nz_at(d, gx - 1, gy), _d_nz_at(d, gx, gy - 1))
+                maxc := i16 ? 15 : 16
+                total := _d_block(d, nc, maxc)
+                if total < 0:
+                    ret false
+                end
+                d.nz[gy * w4 + gx] = total
+                if total > 0:
+                    start := i16 ? 1 : 0
+                    repeat maxc in k:
+                        if d.sc[k] != 0:
+                            pos := _H_ZIGZAG[k + start]
+                            d.lc[(byy * 4 + bx) * 16 + pos] = (d.sc[k] * _H_SCALE[qm * 3 + _H_CLASS[pos]]) << q6
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if (cbp >> 4) != 0:
+        repeat 2 in comp:
+            if _d_block(d, -1, 4) < 0:
+                ret false
+            end
+            repeat 4 in k:
+                d.cdc[comp * 4 + k] = d.sc[k]
+            end
+        end
+    end
+    if (cbp >> 4) == 2:
+        qpc := _d_qpc(d, qp)
+        cq6 := qpc / 6
+        cqm := qpc % 6
+        w2 := d.mbw * 2
+        size := w2 * d.mbh * 2
+        repeat 2 in comp:
+            repeat 4 in b:
+                gx := d.mbx * 2 + (b & 1)
+                gy := d.mby * 2 + (b >> 1)
+                nc := _d_nc_join(_d_nzc_at(d, comp, gx - 1, gy), _d_nzc_at(d, comp, gx, gy - 1))
+                total := _d_block(d, nc, 15)
+                if total < 0:
+                    ret false
+                end
+                d.nzc[comp * size + gy * w2 + gx] = total
+                if total > 0:
+                    repeat 15 in k:
+                        if d.sc[k] != 0:
+                            pos := _H_ZIGZAG[k + 1]
+                            d.cc[comp * 64 + b * 16 + pos] = (d.sc[k] * _H_SCALE[cqm * 3 + _H_CLASS[pos]]) << cq6
+                        end
+                    end
+                end
+            end
+        end
+    end
+    ret true
+end
+
+func _d_qpc(d &: _D264, qp: int): int:
+    mut q := qp + d.cqpoff
+    if q < 0:
+        q = 0
+    end
+    if q > 51:
+        q = 51
+    end
+    ret _h_qpc(q)
+end

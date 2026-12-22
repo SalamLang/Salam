@@ -1,0 +1,242 @@
+@en "scanner"
+@fa "اسکنر"
+package scanner
+
+import device.camera
+import encoding.barcode
+import encoding.qrcode
+import gui.ui
+import mem
+import time
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+const _REST := 250000000
+
+mut _canvas := ""
+mut _options := Options {}
+mut _hook := (_r: Result): ret end
+mut _running := false
+mut _next := 0 as i64
+mut _seen := 0 as i64
+mut _gone := 0 as i64
+mut _last := Result {}
+
+@en "Kind"
+@fa "نوع‌کد"
+pub enum Kind:
+    @en "QRCode"
+    @fa "کیوآر"
+    QRCode, @en "Barcode"
+    @fa "بارکد"
+    Barcode
+end
+
+@en "Result"
+@fa "نتیجه‌اسکن"
+pub struct Result:
+    @en "found"
+    @fa "یافت شد"
+    pub found: bool = false
+    @en "kind"
+    @fa "نوع"
+    pub kind: Kind = Kind.QRCode
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "format"
+    @fa "قالب"
+    pub format: barcode.Format = barcode.Format.Code128
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "facing"
+    @fa "سمت"
+    pub facing: camera.Facing = camera.Facing.Back
+    @en "qr_codes"
+    @fa "کیوآرها"
+    pub qr_codes: bool = true
+    @en "barcodes"
+    @fa "بارکدها"
+    pub barcodes: bool = true
+    @en "keep_open"
+    @fa "باز بماند"
+    pub keep_open: bool = false
+    @en "guide"
+    @fa "راهنما"
+    pub guide: bool = true
+end
+
+func _rect(f: camera.Frame, x: int, y: int, w: int, h: int, lit: bool):
+    red := (lit ? 34 : 255) as u8
+    green := (lit ? 197 : 255) as u8
+    blue := (lit ? 94 : 255) as u8
+    repeat h in j:
+        row := (y + j) * f.stride + x * 4
+        repeat w in i:
+            f.pixels[row + i * 4] = red
+            f.pixels[row + i * 4 + 1] = green
+            f.pixels[row + i * 4 + 2] = blue
+        end
+    end
+end
+
+func _corners(f: camera.Frame, lit: bool):
+    least := f.width < f.height ? f.width : f.height
+    side := least * 5 / 8
+    thick := least / 90 + 2
+    arm := side / 6 + thick
+    if side < arm * 2:
+        ret
+    end
+    left := (f.width - side) / 2
+    top := (f.height - side) / 2
+    right := left + side
+    bottom := top + side
+    _rect(f, left, top, arm, thick, lit)
+    _rect(f, left, top, thick, arm, lit)
+    _rect(f, right - arm, top, arm, thick, lit)
+    _rect(f, right - thick, top, thick, arm, lit)
+    _rect(f, left, bottom - thick, arm, thick, lit)
+    _rect(f, left, bottom - arm, thick, arm, lit)
+    _rect(f, right - arm, bottom - thick, arm, thick, lit)
+    _rect(f, right - thick, bottom - arm, thick, arm, lit)
+end
+
+func _drop(r: Result):
+    if r.found:
+        mem.Free(r.text as void*)
+    end
+end
+
+func _decode(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
+    if f.pixels == null or f.format != camera.PixelFormat.RGBA:
+        ret Result {}
+    end
+    if qr_codes:
+        code := qrcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
+        if code.found:
+            ret Result { found = true, kind = Kind.QRCode, text = code.text }
+        end
+    end
+    if barcodes:
+        bar := barcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
+        if bar.found:
+            ret Result { found = true, kind = Kind.Barcode, text = bar.text, format = bar.format }
+        end
+    end
+    ret Result {}
+end
+
+func _search(f: camera.Frame): bool:
+    from := time.MonoNanos()
+    r := _decode(f, _options.qr_codes, _options.barcodes)
+    cost := (time.MonoNanos() - from) * 2
+    _next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+    if not r.found:
+        if _gone == 0:
+            _gone = f.timestamp
+        end
+        ret false
+    end
+    stayed := _gone == 0 or f.timestamp - _gone < 2000000000
+    again := stayed and _last.found and _last.kind == r.kind and _last.text == r.text
+    _seen = f.timestamp
+    _gone = 0
+    if again:
+        _drop(r)
+        ret false
+    end
+    _drop(_last)
+    _last = r
+    ret true
+end
+
+func _look(f: camera.Frame):
+    if not _running:
+        ret
+    end
+    fresh := f.timestamp >= _next ? _search(f) : false
+    if _options.guide:
+        _corners(f, _last.found and f.timestamp - _seen < 600000000)
+    end
+    _shown := ui.ById(_canvas).ShowFrame(ui.VideoFrame {
+        pixels = f.pixels,
+        width = f.width,
+        height = f.height,
+        stride = f.stride,
+        rotation = f.rotation,
+        mirror = _options.facing == camera.Facing.Front
+    })
+    if fresh:
+        if not _options.keep_open:
+            _running = false
+            camera.Close()
+        end
+        _hook(_last)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret camera.IsSupported()
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(canvas: str, hook: func (Result), options: Options = Options {}): bool:
+    _drop(_last)
+    _last = Result {}
+    _canvas = canvas
+    _hook = hook
+    _options = options
+    _next = 0
+    _seen = 0
+    _gone = 0
+    camera.OnFrame((f: camera.Frame): _look(f) end)
+    _running = camera.Open(options.facing, 1280, 720, 30)
+    ret _running
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    _running = false
+    camera.Close()
+    if _canvas != "":
+        ui.ById(_canvas).ClearFrame()
+    end
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(): camera.CameraState:
+    ret camera.State()
+end
+
+@en "Read"
+@fa "خواندن"
+pub func Read(frame: camera.Frame): Result:
+    ret _decode(frame, true, true)
+end
+
+@en "Free"
+@fa "آزادسازی"
+pub func Free(result &: Result):
+    _drop(result)
+    result = Result {}
+end

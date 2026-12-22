@@ -19,6 +19,7 @@ import str
 import mem
 import sync
 import atomic
+import crypto
 
 const _L_FAIL := -73601
 
@@ -81,6 +82,9 @@ struct _Call:
     pub lang_header: bool = false
     pub raw: bool = false
     pub id: str = ""
+    pub trace: str = ""
+    pub span: str = ""
+    pub flags: str = ""
     pub input: str = ""
     pub embeds: Vector<str> = Vector {}
     pub faults: Vector<_Fault> = Vector {}
@@ -381,6 +385,49 @@ func _free_call(c: _Call*):
     mem.Free(c as void*)
 end
 
+func _hex_lower(s: str, from: int, n: int): bool:
+    mut zero := true
+    repeat n in i:
+        ch := _byte(s, from + i)
+        ok := (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)
+        if not ok: ret false end
+        if ch != 48: zero = false end
+    end
+    ret not zero
+end
+
+func _traceparent_ok(s: str): bool:
+    if s.Len() != 55: ret false end
+    if _byte(s, 2) != 45 or _byte(s, 35) != 45 or _byte(s, 52) != 45: ret false end
+    if _byte(s, 0) != 48 or _byte(s, 1) != 48: ret false end
+    if not _hex_lower(s, 3, 32): ret false end
+    if not _hex_lower(s, 36, 16): ret false end
+    repeat 2 in i:
+        ch := _byte(s, 53 + i)
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)): ret false end
+    end
+    ret true
+end
+
+func _traceparent_out(c: _Call*): str:
+    if c.trace.Len() == 0: ret "" end
+    ret _own(c, "00-" + c.trace + "-" + c.span + "-" + c.flags)
+end
+
+func _trace_begin(c: _Call*, ctx: i64):
+    given := http.Header(ctx, "traceparent")
+    if _traceparent_ok(given):
+        c.trace = _own(c, given.Substr(3, 32))
+        c.flags = _own(c, given.Substr(53, 2))
+    else _cfg.request_id:
+        c.trace = _own(c, crypto.RandomHex(16))
+        c.flags = _own(c, str.Clone("01"))
+    else:
+        ret
+    end
+    c.span = _own(c, crypto.RandomHex(8))
+end
+
 @en "Configure"
 @fa "پیکربندی"
 pub func Configure(s: Settings):
@@ -420,6 +467,7 @@ pub func Begin(ctx: i64, method: str, pattern: str): Request:
         end
         http.SetHeader(ctx, "X-Request-Id", c.id)
     end
+    _trace_begin(c, ctx)
     origin := http.Header(ctx, "Origin")
     if _origin_ok(origin):
         http.SetHeader(ctx, "Access-Control-Allow-Origin", origin)

@@ -1,0 +1,282 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+const _VP8E_SAD := 2400
+
+const _VP8E_REACH := 112
+
+const _VP8E_WORST := 1 << 30
+
+func _vp8e_sad16(a: u8*, b: u8*, st: int, stop: int): int:
+    mut s := 0
+    repeat 16 in y:
+        p := _vp8_at(a, y * st)
+        r := _vp8_at(b, y * st)
+        repeat 16 in x:
+            d := (p[x] as int) - (r[x] as int)
+            s += d < 0 ? -d : d
+        end
+        if s >= stop:
+            ret s
+        end
+    end
+    ret s
+end
+
+func _vp8e_sad8(a: u8*, b: u8*, st: int): int:
+    mut s := 0
+    repeat 8 in y:
+        p := _vp8_at(a, y * st)
+        r := _vp8_at(b, y * st)
+        repeat 8 in x:
+            d := (p[x] as int) - (r[x] as int)
+            s += d < 0 ? -d : d
+        end
+    end
+    ret s
+end
+
+func _vp8e_sad4(a: u8*, b: u8*, d: int, st: int): int:
+    mut s := 0
+    repeat 4 in y:
+        repeat 4 in x:
+            i := d + y * st + x
+            s += _vp8_abs((a[i] as int) - (b[i] as int))
+        end
+    end
+    ret s
+end
+
+func _vp8e_mv_part(w &: _Vp8Bw, at: int, v: int):
+    x := v < 0 ? -v : v
+    base := 1056 + at
+    if x < 8:
+        _vp8w_tok(w, 0, base)
+        _vp8w_tok(w, x >> 2, base + 2)
+        if x < 4:
+            _vp8w_tok(w, x >> 1, base + 3)
+            _vp8w_tok(w, x & 1, base + 4 + (x >> 1))
+        else:
+            _vp8w_tok(w, (x >> 1) & 1, base + 6)
+            _vp8w_tok(w, x & 1, base + 7 + ((x >> 1) & 1))
+        end
+    else:
+        _vp8w_tok(w, 1, base)
+        repeat 3 in i:
+            _vp8w_tok(w, (x >> i) & 1, base + 9 + i)
+        end
+        repeat 9 to 4 in i:
+            _vp8w_tok(w, (x >> i) & 1, base + 9 + i)
+        end
+        if x > 15:
+            _vp8w_tok(w, (x >> 3) & 1, base + 12)
+        end
+    end
+    if x != 0:
+        _vp8w_tok(w, v < 0 ? 1 : 0, base + 1)
+    end
+end
+
+func _vp8e_mv(w &: _Vp8Bw, mv: int, best: int):
+    _vp8e_mv_part(w, 0, ((mv >> 16) - (best >> 16)) / 2)
+    _vp8e_mv_part(w, 19, (_vp8_i16(mv) - _vp8_i16(best)) / 2)
+end
+
+func _vp8e_mv_costs(e &: _Vp8Enc):
+    repeat 2 in way:
+        repeat 2048 in i:
+            e.dry.bits = 0
+            if i > 0:
+                _vp8e_mv_part(e.dry, way * 19, i - 1024)
+            end
+            e.costs[way * 2048 + i] = e.dry.bits
+        end
+    end
+end
+
+func _vp8e_score(e &: _Vp8Enc, sad: int, bits: int): int:
+    ret sad * _VP8E_SAD + bits * e.st.dq[1]
+end
+
+func _vp8e_mv_bits(e &: _Vp8Enc, mv: int, best: int): int:
+    row := ((mv >> 16) - (best >> 16)) / 2
+    col := (_vp8_i16(mv) - _vp8_i16(best)) / 2
+    ret e.costs[1024 + row] + e.costs[3072 + col]
+end
+
+func _vp8e_try(e &: _Vp8Enc, mx: int, my: int, mv: int, stop: int): int:
+    ys := e.st.ys
+    at := e.st.yat + my * 16 * ys + mx * 16
+    row := mv >> 16
+    col := _vp8_i16(mv)
+    x := mx * 16 + (col >> 3)
+    y := my * 16 + (row >> 3)
+    pw := e.st.mbw * 16
+    ph := e.st.mbh * 16
+    ref := _vp8_buffer(e.st, e.st.last)
+    src := _vp8_at(e.src, at)
+    if ((row | col) & 7) == 0 and x >= 0 and y >= 0 and x + 16 <= pw and y + 16 <= ph:
+        ret _vp8e_sad16(src, _vp8_at(ref, e.st.yat + y * ys + x), ys, stop)
+    end
+    _vp8_move(e.st, ref, e.st.yat, ys, pw, ph, mx * 16, my * 16, 16, mv)
+    ret _vp8e_sad16(src, _vp8_at(e.st.frame, at), ys, stop)
+end
+
+func _vp8e_step(
+    e &: _Vp8Enc, mx: int, my: int, row: int, col: int, best: int, extra: int
+): bool:
+    mv := _vp8_pack(row, col)
+    bits := extra + _vp8e_mv_bits(e, mv, best)
+    room := e.found - bits * e.st.dq[1]
+    if room <= 0:
+        ret false
+    end
+    score := _vp8e_score(e, _vp8e_try(e, mx, my, mv, room / _VP8E_SAD + 1), bits)
+    if score >= e.found:
+        ret false
+    end
+    e.found = score
+    e.found_mv = mv
+    ret true
+end
+
+func _vp8e_search(e &: _Vp8Enc, mx: int, my: int, from: int, best: int, extra: int):
+    reach := _VP8E_REACH
+    top := _vp8_imax(-my * 16, -reach) * 8
+    left := _vp8_imax(-mx * 16, -reach) * 8
+    down := _vp8_sclip((e.st.mbh - 1 - my) * 16, 0, reach) * 8
+    right := _vp8_sclip((e.st.mbw - 1 - mx) * 16, 0, reach) * 8
+    mut row := _vp8_sclip(((from >> 16) + 4) & -8, top, down)
+    mut col := _vp8_sclip((_vp8_i16(from) + 4) & -8, left, right)
+    e.found = _VP8E_WORST
+    _ := _vp8e_step(e, mx, my, row, col, best, extra)
+    mut step := 64
+    until step >= 8:
+        mut again := true
+        mut turns := 0
+        until again and turns < 8:
+            again = false
+            turns++
+            r := row
+            c := col
+            repeat 4 in k:
+                nr := r + (k == 0 ? -step : (k == 1 ? step : 0))
+                nc := c + (k == 2 ? -step : (k == 3 ? step : 0))
+                if nr >= top and nr <= down and nc >= left and nc <= right:
+                    if _vp8e_step(e, mx, my, nr, nc, best, extra):
+                        row = nr
+                        col = nc
+                        again = true
+                    end
+                end
+            end
+        end
+        step >>= 1
+    end
+    until step >= 2:
+        r := row
+        c := col
+        mut down_way := 0
+        mut side_way := 0
+        repeat 2 in k:
+            way := k == 0 ? -step : step
+            if down_way == 0 and _vp8e_step(e, mx, my, r + way, c, best, extra):
+                down_way = way
+            end
+        end
+        repeat 2 in k:
+            way := k == 0 ? -step : step
+            if side_way == 0 and _vp8e_step(e, mx, my, r + down_way, c + way, best, extra):
+                side_way = way
+            end
+        end
+        row = r + down_way
+        col = c + side_way
+        step >>= 1
+    end
+end
+
+func _vp8e_color_change(e &: _Vp8Enc, mx: int, my: int): int:
+    ref := _vp8_buffer(e.st, e.st.last)
+    at := my * 8 * e.st.cs + mx * 8
+    u := e.st.uat + at
+    v := e.st.vat + at
+    ret _vp8e_sad8(
+        _vp8_at(e.src, u), _vp8_at(ref, u), e.st.cs
+    ) + _vp8e_sad8(_vp8_at(e.src, v), _vp8_at(ref, v), e.st.cs)
+end
+
+func _vp8e_motion(e &: _Vp8Enc, mx: int, my: int, at: int, k: int): bool:
+    old := e.st.mvs[at]
+    _vp8_near(e.st, at, 1)
+    near := e.st.near
+    p0 := _VP8_MODE_CTX[near[0] * 4]
+    p1 := _VP8_MODE_CTX[near[1] * 4 + 1]
+    p2 := _VP8_MODE_CTX[near[2] * 4 + 2]
+    zero := _vp8e_try(e, mx, my, 0, _VP8E_WORST)
+    whole := zero + _vp8e_color_change(e, mx, my)
+    mut win := _vp8e_score(e, zero, _VP8_COST[p0])
+    mut mv := 0
+    calm := whole <= e.calm[k]
+    e.gap = whole
+    if not calm:
+        e.calm[k] = 0
+    end
+    if not calm and zero > e.quiet:
+        ones := _VP8_COST[256 - p0] + _VP8_COST[256 - p1]
+        first := _vp8_bound_mv(e.st, near[5], mx, my)
+        second := _vp8_bound_mv(e.st, near[6], mx, my)
+        best := _vp8_bound_mv(e.st, near[4], mx, my)
+        mut full := _vp8_imax(zero, 1) * _VP8E_SAD
+        mut from := 0
+        repeat 3 in i:
+            c := i == 0 ? first : (i == 1 ? second : old)
+            if c == 0:
+                continue
+            end
+            sad := _vp8e_try(e, mx, my, c, _VP8E_WORST)
+            if i < 2:
+                bits := _VP8_COST[256 - p0] +
+                    (i == 0 ? _VP8_COST[p1] : _VP8_COST[256 - p1] + _VP8_COST[p2])
+                s := _vp8e_score(e, sad, bits)
+                if s < win:
+                    win = s
+                    mv = c
+                end
+            end
+            if sad * _VP8E_SAD < full:
+                full = sad * _VP8E_SAD
+                from = c
+            end
+        end
+        if win > e.quiet * _VP8E_SAD:
+            _vp8e_search(
+                e, mx, my, from, best, ones + _VP8_COST[256 - p2] + _VP8_COST[143]
+            )
+            if e.found < win:
+                win = e.found
+                mv = e.found_mv
+            end
+        end
+    end
+    e.found = win
+    e.st.mvs[at] = mv
+    e.st.modes[at] = (mv == 0 ? _VP8_ZERO : _VP8_NEAR) as u8
+    e.st.refs[at] = 1 as u8
+    if mv == 0 and not calm:
+        e.calm[k] = whole + (whole >> 4) + 24
+    end
+    ret calm
+end

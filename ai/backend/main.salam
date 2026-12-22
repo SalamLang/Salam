@@ -58,7 +58,7 @@ include ailangfuse "langfuse.salam"
 include aicampaign "campaign.salam"
 include airegister "register.salam"
 
-if SALAM_OS_LINUX and not SALAM_LIBC_SALAM:
+if SALAM_OS_LINUX:
     extern:
         func malloc_trim(pad: u64): int
     end
@@ -2087,13 +2087,16 @@ func send_message(ctx: i64):
     if text.Len() > MAX_MESSAGE:
         mut problem := ""
         if not aifiles.AdoptText(text, "pasted-message.txt", files, problem, aiweb.English(ctx)):
+            aifiles.Drop(files)
             fail(ctx, 400, "too_long", problem)
             ret
         end
+        mem.Free(text as void*)
         text = ""
     end
     owned := own_chat(uid, id)
     if owned.Len() == 0:
+        aifiles.Drop(files)
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
         ret
     end
@@ -2117,8 +2120,13 @@ func send_message(ctx: i64):
         message,
         out
     ):
+        aifiles.Drop(files)
         fail(ctx, status, code, message)
         ret
+    end
+    aifiles.Drop(files)
+    if text.Len() > 0:
+        mem.Free(text as void*)
     end
     reply(ctx, 201, out)
 end
@@ -2345,6 +2353,9 @@ func launch_turn(
         code = "engine"
         message = "دستیار در دسترس نیست. چند لحظه بعد دوباره تلاش کنید."
         mem.Free(prompt as void*)
+        if parts.Len() > 0:
+            mem.Free(parts as void*)
+        end
         ret false
     end
     mut m := Vector {} as Vector<str>
@@ -2363,6 +2374,9 @@ func launch_turn(
     m.Push(json.Member("title", new_title))
     out = json.Object(m)
     mem.Free(prompt as void*)
+    if parts.Len() > 0:
+        mem.Free(parts as void*)
+    end
     ret true
 end
 
@@ -3100,18 +3114,22 @@ func enqueue_message(ctx: i64):
     end
     if text.Len() == 0 and files.Len() == 0:
         fail(ctx, 400, "empty", "پیام خالی است.")
+        aifiles.Drop(files)
         ret
     end
     if text.Len() > MAX_MESSAGE:
         mut problem := ""
         if not aifiles.AdoptText(text, "pasted-message.txt", files, problem, aiweb.English(ctx)):
             fail(ctx, 400, "too_long", problem)
+            aifiles.Drop(files)
             ret
         end
+        mem.Free(text as void*)
         text = ""
     end
     if own_chat(uid, id).Len() == 0:
         fail(ctx, 404, "not_found", "این گفت‌وگو پیدا نشد.")
+        aifiles.Drop(files)
         ret
     end
     aistore.Lock()
@@ -3122,6 +3140,7 @@ func enqueue_message(ctx: i64):
     aistore.Unlock()
     if device_chat != "0":
         fail(ctx, 403, "shared_device", "این گفت‌وگو به رایانه یا محیط ابری سازنده‌ی گفت‌وگو وصل است و فقط خودش می‌تواند در آن پیام بفرستد. شما می‌توانید در همین پروژه یک گفت‌وگوی تازه با دستگاه یا حساب خودتان بسازید؛ اعتبار پیام‌ها هم از حساب خودتان کم می‌شود.")
+        aifiles.Drop(files)
         ret
     end
     aistore.Lock()
@@ -3134,10 +3153,12 @@ func enqueue_message(ctx: i64):
             "queue_full",
             "صف این گفت‌وگو پر است. صبر کنید تا چند پیام اجرا شود یا بعضی را حذف کنید."
         )
+        aifiles.Drop(files)
         ret
     end
     if files.Len() > 0 and not aifiles.Store(files, aistore.Now()):
         fail(ctx, 500, "file", "ذخیره‌ی فایل‌ها ناموفق بود. دوباره تلاش کنید.")
+        aifiles.Drop(files)
         ret
     end
     project := json.Get(body, "project")
@@ -3160,8 +3181,10 @@ func enqueue_message(ctx: i64):
         fail(ctx, 500, "server", "افزودن به صف ناموفق بود. دوباره تلاش کنید.")
         mem.Free(project as void*)
         mem.Free(qid as void*)
+        aifiles.Drop(files)
         ret
     end
+    aifiles.Drop(files)
     queue_reply(ctx, 201, id, `"added": ` + qid)
     mem.Free(qid as void*)
 end
@@ -3315,10 +3338,12 @@ func queue_step(id: str, launched &: str): bool:
     if quser.Len() > 0 and quser != "0":
         payer = quser
     end
-    if launch_turn(
+    ran := launch_turn(
         payer.ToInt(), id, sid, text, files, note, body, qid, "0", "", status, code, message,
         launched
-    ):
+    )
+    aifiles.Drop(files)
+    if ran:
         ret true
     end
     if status == 500:
@@ -3623,7 +3648,9 @@ func wr_all(c: tcp.Conn, data: str): bool:
     mut off := 0
     mut tries := 0
     until off < data.Len():
-        got := tcp.Write(c, data.Substr(off, data.Len() - off))
+        rest := data.Substr(off, data.Len() - off)
+        got := tcp.Write(c, rest)
+        mem.Free(rest as void*)
         if got > 0:
             off += got
             tries = 0
@@ -3718,7 +3745,7 @@ func pending_turns(): int:
     ret count
 end
 
-if SALAM_OS_LINUX and not SALAM_LIBC_SALAM:
+if SALAM_OS_LINUX:
     func release_free_heap(): int:
         ret malloc_trim(0 as u64)
     end

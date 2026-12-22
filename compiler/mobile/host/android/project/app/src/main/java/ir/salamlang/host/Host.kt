@@ -25,11 +25,25 @@ object Host {
 
     @JvmStatic external fun nativePointer(action: Int, id: Int, x: Float, y: Float)
 
+    @JvmStatic external fun nativePen(
+        action: Int,
+        id: Int,
+        x: Float,
+        y: Float,
+        flags: Int,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        twist: Float
+    )
+
     @JvmStatic external fun nativeKey(down: Int, code: Int, meta: Int)
 
     @JvmStatic external fun nativeText(text: String)
 
     @JvmStatic external fun nativeCommit(text: String)
+
+    @JvmStatic external fun nativeReplace(text: String, config: Int)
 
     @JvmStatic external fun nativePreedit(text: String, cursor: Int)
 
@@ -638,6 +652,9 @@ object Host {
     private fun androidPermissions(name: String): List<String> =
         when (name) {
             "contacts" -> listOf("android.permission.READ_CONTACTS")
+            "phone" -> listOf("android.permission.READ_PHONE_STATE")
+            "sms" -> listOf("android.permission.SEND_SMS")
+            "ussd" -> listOf("android.permission.CALL_PHONE")
             "bluetooth" -> if (android.os.Build.VERSION.SDK_INT >= 31) {
                 listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT")
             } else {
@@ -820,16 +837,15 @@ object Host {
             }
         }
 
-    @Volatile
-    private var pending = ""
+    private val pending = java.util.concurrent.ConcurrentHashMap<Int, String>()
 
     @JvmStatic
-    fun permResult() {
+    fun permResult(code: Int) {
         val a = activity
-        if (a != null && pending.isNotEmpty()) {
-            asked(a).edit().putBoolean(pending, true).apply()
+        val name = pending.remove(code)
+        if (a != null && name != null) {
+            asked(a).edit().putBoolean(name, true).apply()
         }
-        pending = ""
         nativeDevice(1)
     }
 
@@ -847,7 +863,9 @@ object Host {
     }
 
     @JvmStatic
-    fun permRequest(name: String): Boolean {
+    fun permRequest(name: String): Boolean = permRequest(name, 4242)
+
+    fun permRequest(name: String, code: Int): Boolean {
         val a = activity ?: return false
         val perms = androidPermissions(name)
         if (perms.isEmpty() || android.os.Build.VERSION.SDK_INT < 23) {
@@ -858,8 +876,8 @@ object Host {
             nativeDevice(1)
             return true
         }
-        pending = name
-        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), 4242) }
+        pending[code] = name
+        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), code) }
         return true
     }
 
@@ -884,6 +902,9 @@ object Host {
     @Volatile
     var imeCfg = 0
 
+    @Volatile
+    var imeShown = false
+
     @JvmStatic
     fun setImeConfig(config: Int) {
         val a = activity ?: return
@@ -897,12 +918,14 @@ object Host {
             if (imm.isActive(target)) {
                 imm.restartInput(target)
             }
+            if (imeShown) (target as? SalamView)?.autofillField(config)
         }
     }
 
     @JvmStatic
     fun showIme(show: Boolean) {
         val a = activity ?: return
+        imeShown = show
         a.runOnUiThread {
             val v = a.window.decorView.findViewById<android.view.View>(android.R.id.content) ?: return@runOnUiThread
             val target = (v as? android.view.ViewGroup)?.getChildAt(0) ?: v
@@ -913,6 +936,7 @@ object Host {
             } else {
                 imm.hideSoftInputFromWindow(target.windowToken, 0)
             }
+            (target as? SalamView)?.autofillField(if (show) imeCfg else 0)
         }
     }
 

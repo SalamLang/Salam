@@ -110,11 +110,24 @@ static void audio_teardown(void)
     audio_source = nil;
 }
 
+int salam_ios_audio_running(void)
+{
+    return audio_cap_on || audio_play_on;
+}
+
+void salam_ios_audio_session(void)
+{
+    audio_session_setup();
+}
+
 /* Runs on the main thread. Builds a new engine for whatever is switched on. */
 static BOOL audio_rebuild(void)
 {
     audio_teardown();
     if (!audio_cap_on && !audio_play_on) {
+        if (salam_ios_speech_running()) {
+            return YES;
+        }
         [[AVAudioSession sharedInstance] setActive:NO
                                        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                              error:nil];

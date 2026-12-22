@@ -3,6 +3,8 @@ package semantic
 import str
 
 include at "../ast.salam"
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
 
 func dce_key(pkg: str, fn: str): str:
     ret pkg + "::" + fn
@@ -27,6 +29,9 @@ func dce_mark_root(pkg: str, fn: str):
         ret
     end
     k := dce_key(pkg, fn)
+    if not g_sm_dce_weak_now:
+        g_sm_dce_strong.Put(k, true)
+    end
     if not g_sm_dce_root_set.Has(k):
         g_sm_dce_root_set.Put(k, true)
         g_sm_dce_roots.Push(k)
@@ -57,15 +62,138 @@ func dce_caller_rooted(s &: Sema, a &: at.Ast): bool:
     ret false
 end
 
-func dce_note(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str):
+func dce_site_in_std(file: str): bool:
+    root := get_stdlib_root()
+    ret str.Len(root) > 0 and str.StartsWith(file, root + "/std/")
+end
+
+func dce_weak_caller(s &: Sema, a &: at.Ast): bool:
+    if s.lam.Len() > 0:
+        ret true
+    end
+    if s.cur_func == 0 or not dce_caller_rooted(s, a):
+        ret false
+    end
+    d := sig_at(s, s.cur_func).decl
+    ret d == 0 or not str.StartsWith(at.At(a, d).name, "__salam_")
+end
+
+func dce_site(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int):
+    if not g_sm_dce_site_on or str.Equals(callee_pkg, s.pkg) or node == 0:
+        ret
+    end
+    nd := at.Get(a, node)
+    mut file := nd.src_file
+    if str.Len(file) == 0:
+        file = s.file
+    end
+    if dce_site_in_std(file) or dce_weak_caller(s, a):
+        ret
+    end
+    mut caller := ""
+    if not dce_caller_rooted(s, a):
+        caller = dce_key(s.pkg, at.Get(a, sig_at(s, s.cur_func).decl).name)
+    end
+    g_sm_dce_site_caller.Push(caller)
+    g_sm_dce_site_callee.Push(dce_key(callee_pkg, callee_fn))
+    g_sm_dce_site_name.Push(callee_pkg + "." + callee_fn)
+    g_sm_dce_site_where.Push(file + ":" + str.FromInt(nd.begin_line as i64) + ":" + str.FromInt(nd.begin_col as i64))
+end
+
+func dce_note(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int):
+    dce_site(s, a, callee_pkg, callee_fn, node)
     if not g_sm_dce_enabled:
         ret
     end
     if dce_caller_rooted(s, a):
+        g_sm_dce_weak_now = dce_weak_caller(s, a)
         dce_mark_root(callee_pkg, callee_fn)
+        g_sm_dce_weak_now = false
         ret
     end
     dce_note_call(
         s.pkg, at.Get(a, sig_at(s, s.cur_func).decl).name, callee_pkg, callee_fn
     )
+end
+
+func dce_browser_only_set(): HashMap<str, bool>:
+    mut b := HashMap {} as HashMap<str, bool>
+    each dst in g_sm_dce_edge_to:
+        if str.Contains(dst, "::salam_js_"):
+            b.Put(dst, true)
+        end
+    end
+    mut changed := true
+    until changed:
+        changed = false
+        repeat g_sm_dce_edge_from.Len() in e:
+            from := g_sm_dce_edge_from.Get(e)
+            if b.Has(g_sm_dce_edge_to.Get(e)) and not b.Has(from):
+                b.Put(from, true)
+                changed = true
+            end
+        end
+    end
+    ret b
+end
+
+func dce_server_reach(): HashMap<str, bool>:
+    mut r := HashMap {} as HashMap<str, bool>
+    each root in g_sm_dce_roots:
+        if g_sm_dce_strong.Has(root):
+            r.Put(root, true)
+        end
+    end
+    mut changed := true
+    until changed:
+        changed = false
+        repeat g_sm_dce_edge_from.Len() in e:
+            dst := g_sm_dce_edge_to.Get(e)
+            if r.Has(g_sm_dce_edge_from.Get(e)) and not r.Has(dst):
+                r.Put(dst, true)
+                changed = true
+            end
+        end
+    end
+    ret r
+end
+
+pub func DceBrowserOnlyErrors(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if not g_sm_dce_site_on:
+        ret out
+    end
+    mut b := dce_browser_only_set()
+    mut reach := dce_server_reach()
+    mut seen := HashMap {} as HashMap<str, bool>
+    repeat g_sm_dce_site_callee.Len() in i:
+        if not b.Has(g_sm_dce_site_callee.Get(i)):
+            continue
+        end
+        caller := g_sm_dce_site_caller.Get(i)
+        if str.Len(caller) > 0 and not reach.Has(caller):
+            continue
+        end
+        loc := g_sm_dce_site_where.Get(i)
+        if seen.Has(loc):
+            continue
+        end
+        seen.Put(loc, true)
+        out.Push(
+            co.Format1(
+                i18.Tr(
+                    "'%s' only works in the browser, but this call can run in the server of a --ssr build; call it from an event handler or a client side action instead"
+                ),
+                co.ArgStr(g_sm_dce_site_name.Get(i))
+            ) + " (" + loc + ")"
+        )
+    end
+    seen.Free()
+    b.Free()
+    reach.Free()
+    ret out
+end
+
+pub func DceBrowserOnlyCheck(enabled: bool):
+    g_sm_dce_site_on = enabled
 end

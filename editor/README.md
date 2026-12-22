@@ -103,6 +103,15 @@ fps, remembered in `localStorage`), a loop toggle, and **Raw**, which drops
 back to the whole unanimated text. Copy always copies the whole output, not
 just the frame on screen.
 
+## Errors and timing
+
+When a console program fails to compile, a line above the output gives the line
+and column of the first error, the compiler's message and its fix text. Click
+it to select the failing name in the editor; the line number in the gutter is
+marked red until the next run. The status line ends with the time of the last
+run in milliseconds, measured around the whole call into the compiler (it
+includes the worker round trip, and compile and run are not told apart).
+
 ## ↩️ Undo and redo
 
 A textarea keeps an undo stack of its own, but the browser throws it away the
@@ -180,6 +189,14 @@ and keeps the current program. If the editor is already open, following another
 link replaces the program in the same way. The site puts a "Try it" button
 on every code block that is a whole program or page; The decoder is `snippet.salam`, and `tests/*/features/editor_snippet_hash.salam`
 and `tools/js/test-editor-page.js` cover it.
+
+The **Share** button above the editor makes such a link from the current program, language and mode, copies it and shows it in the address bar until the code is edited (`snippet.Pack`, `snippet.Encode`, `snippet.Link`). The code is stored compressed (`#z=`) when that is shorter than plain base64url (`#code=`); both forms open. A program whose link would be longer than 32768 characters is not shared and the button says so; a fragment longer than 200000 characters in an opened link is ignored. `tools/js/test-editor-share.js` runs the button and the link in a browser.
+
+**Fix button.** When the compiler offers a repair for the first error (a misspelt name, a missing `mut`, an unused name), a button under the error line says what it will do and applies it in one click, as one undo step. The edits come from the compiler itself (`salam_web_fixes` in `compiler/sal_web.salam`, the same records the language server turns into quick fixes). Errors that only carry advice text still show the text. `tools/js/test-editor-run.js` covers it.
+
+**Program input.** The box under the output feeds the program's `input` calls, one line each; the text is sent to the interpreter before the run (`salam_web_set_stdin`), so it is not a live stream: a program cannot wait for you to type while it runs. An empty box answers every `input` with an empty line. The text is kept in the browser.
+
+**Files.** In app mode the tab bar next to the editor adds files (`util.salam`) beside `main.salam`; `include util "util.salam"` finds them because the files are written into the Wasm file system before each run (`tools/js/test-editor-files.js`). At most 8 files, names of letters, digits, `_`, `-`, `.` ending in `.salam`. An error inside another file opens that tab. Share links with more than one file use `#w=` (`snippet.WorkspaceLink`). Picking an example drops the extra files; switching the interface language translates only the open file.
 
 ## Caching the compiler
 

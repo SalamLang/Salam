@@ -378,7 +378,7 @@ The formatter runs automatically on staged C files via the `clang-format` prek h
 We use [`prek`](https://prek.j178.dev) for repository hooks. Salam currently has four hook modes:
 
 - **Standard hooks**: the default checks in `prek.toml` that run for installed Git hook stages (currently `pre-commit` and `pre-push`).
-- **Manual hooks**: hooks in `prek.toml` that are marked for the `manual` stage and run only when requested.
+- **Manual hooks**: hooks in `prek.toml` that are marked for the `manual` stage and run only when requested (`prek run --hook-stage manual`). Hooks that run through shell scripts, such as `stdlib-index`, `check-fa-names` and `check-i18n`, are manual because Windows has no shell by default. CI runs them in the manual workflow.
 - **Audit hooks**: security-focused hooks in `prek-audit.toml` that run separately from the standard set.
 - **Infra hooks**: infrastructure and package audit checks in `prek-infra.toml` that run separately from the standard set.
 

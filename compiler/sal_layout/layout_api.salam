@@ -2,6 +2,7 @@ package layout
 
 import str
 import mem
+import os
 import gui.style
 
 include pth "../sal_path.salam"
@@ -193,6 +194,15 @@ func lo_page_meta_spec(key: str): str:
     if str.Equals(key, "theme_key"):
         ret "themekey:"
     end
+    if str.Equals(key, "paper_size"):
+        ret "paper:size"
+    end
+    if str.Equals(key, "paper_margin"):
+        ret "paper:margin"
+    end
+    if str.Equals(key, "layer_order"):
+        ret "layers:order"
+    end
     if str.StartsWith(key, "og_"):
         ret "prop:og:" + str.Substr(key, 3, str.Len(key) - 3)
     end
@@ -281,6 +291,68 @@ func lo_storage_key(raw: str): str:
     ret str.Clone(str.BufStr(out))
 end
 
+func lo_paper_value(raw: str): str:
+    v := str.Replace(str.Replace(raw, "افقی", "landscape"), "عمودی", "portrait")
+    repeat str.Len(v) in i:
+        b := byte_at(v, i)
+        if not lo_name_byte(b) and b != 32 and b != 37 and b != 45 and b != 46:
+            ret ""
+        end
+    end
+    ret v
+end
+
+func lo_layer_names(raw: str): str:
+    mut parts := str.Split(raw, ",")
+    defer parts.Free()
+    mut out := ""
+    repeat parts.Len() in i:
+        p := str.Trim(parts.Get(i))
+        if not css_is_ident(p):
+            ret ""
+        end
+        if str.Len(out) > 0:
+            out += ", "
+        end
+        out += p
+    end
+    ret out
+end
+
+func lo_layer_css(cx &: LoCtx, css: str): str:
+    if not cx.layers_used and str.Len(cx.layer_order) == 0:
+        ret css
+    end
+    mut names := "salam-base"
+    if str.Len(cx.layer_order) > 0:
+        names += ", " + cx.layer_order
+    end
+    base := lo_base_css()
+    mut rest := css
+    mut wrapped := ""
+    if str.Len(base) > 0 and str.StartsWith(css, base):
+        wrapped = cx.compact ? "@layer salam-base{" + base + "}" : "@layer salam-base {\n" + base +
+            "}\n"
+        rest = str.Substr(css, str.Len(base), str.Len(css) - str.Len(base))
+    end
+    head := cx.compact ? "@layer " + str.Replace(names, ", ", ",") + ";" : "@layer " + names + ";\n"
+    ret head + wrapped + rest
+end
+
+func lo_paper_rule(cx &: LoCtx): str:
+    mut decl := ""
+    if str.Len(cx.paper_size) > 0:
+        decl += "size:" + cx.paper_size + ";"
+    end
+    if str.Len(cx.paper_margin) > 0:
+        decl += "margin:" + cx.paper_margin + ";"
+    end
+    if str.Len(decl) == 0:
+        ret ""
+    end
+    ret cx.compact ? "@page{" + decl + "}" : "@page { " + decl + " }\n"
+end
+
 func lo_page_head(cx &: LoCtx, page_ei: int, name: str, v: str):
     mut key := sm.LayoutAttrKey(name)
     if str.Len(key) == 0:
@@ -308,6 +380,18 @@ func lo_page_head(cx &: LoCtx, page_ei: int, name: str, v: str):
         lo_head_add(cx, `<meta property="` + tail + `" content="` + val + `">`)
     else str.Equals(kind, "link"):
         lo_head_add(cx, `<link rel="` + tail + `" href="` + val + `">`)
+    else str.Equals(kind, "paper"):
+        if not is_dyn(v):
+            if str.Equals(tail, "size"):
+                cx.paper_size = lo_paper_value(raw)
+            else:
+                cx.paper_margin = lo_paper_value(raw)
+            end
+        end
+    else str.Equals(kind, "layers"):
+        if not is_dyn(v):
+            cx.layer_order = lo_layer_names(raw)
+        end
     else str.Equals(kind, "themekey"):
         cx.theme_key = lo_storage_key(raw)
     else str.Equals(kind, "equiv"):
@@ -411,6 +495,10 @@ pub func ExpandPage(
 ): int:
     g_lo_wi_mark.Clear()
     g_lo_split_ids.Clear()
+    g_lo_ws_shared.Clear()
+    g_lo_ws_alias.Clear()
+    g_lo_ws_alias_of.Clear()
+    g_lo_ws_moves.Clear()
     g_lo_ws_inst.Clear()
     g_lo_ws_decl.Clear()
     g_lo_ws_css = ""
@@ -691,7 +779,11 @@ pub func Generate(
     gen_std_finish(cx, diag, a)
     mut r := Result {}
     r.html = cx.html
-    r.css = str.Replace(cx.css, "</", "<\\/")
+    paper := lo_paper_rule(cx)
+    if str.Len(paper) > 0:
+        cx.css += paper
+    end
+    r.css = lo_namespace_css(cx, lo_layer_css(cx, str.Replace(cx.css, "</", "<\\/")))
     r.js = cx.js
     if str.Len(cx.css) > 0 and (cx.css as void*) != (g_lo_base_css as void*):
         mem.Free(cx.css as void*)
@@ -747,6 +839,17 @@ pub func Minify(r &: Result, js: bool):
     if js:
         r.js = mn.Js(r.js)
     end
+end
+
+pub func MinifyNames(r &: Result, allow: bool):
+    if not allow or LazyActive() or str.Len(os.Env("SALAM_NO_RENAME")) > 0:
+        Minify(r, true)
+        ret
+    end
+    r.html = mn.Html(r.html)
+    r.head = mn.Html(r.head)
+    r.css = MergeCss(mn.Css(r.css))
+    r.js = mn.JsRename(r.js, r.html + r.head)
 end
 
 pub func Document(

@@ -91,6 +91,16 @@ static void media_take_sound(void)
               by:^(NSNotification *note) {
                   [me apply];
               }];
+    [self watch:UIApplicationDidEnterBackgroundNotification
+              of:nil
+              by:^(NSNotification *note) {
+                  [me apply];
+              }];
+    [self watch:SALAM_IOS_SESSION_CHANGED
+              of:nil
+              by:^(NSNotification *note) {
+                  [me apply];
+              }];
     [self watch:AVAudioSessionInterruptionNotification
               of:nil
               by:^(NSNotification *note) {
@@ -248,12 +258,14 @@ static void media_take_sound(void)
     [self apply];
 }
 
+/* The app may play in the background, but only while a session of device.mediasession runs. */
 - (void)apply
 {
     if (!ready || broken) {
         return;
     }
-    if (wanted) {
+    BOOL away = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
+    if (wanted && (!away || salam_ios_session_running())) {
         if (player.volume > 0) {
             media_take_sound();
         }
@@ -378,5 +390,15 @@ int salam_host_media_info(int number, double *out)
 int salam_host_media_read(int number, unsigned char *out, int cap, double *info)
 {
     return media_read(number, out, cap, info);
+}
+
+int salam_ios_media_built(void)
+{
+    return 1;
+}
+#else
+int salam_ios_media_built(void)
+{
+    return 0;
 }
 #endif

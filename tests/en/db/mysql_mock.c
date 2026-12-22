@@ -33,6 +33,9 @@ extern const char *sqlite3_column_name(sqlite3_stmt *, int);
 extern int sqlite3_changes(sqlite3 *);
 extern long long sqlite3_last_insert_rowid(sqlite3 *);
 extern const char *sqlite3_errmsg(sqlite3 *);
+extern int sqlite3_bind_parameter_count(sqlite3_stmt *);
+extern int sqlite3_bind_text(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+extern int sqlite3_bind_null(sqlite3_stmt *, int);
 extern int sqlite3_exec(sqlite3 *, const char *, void *, void *, char **);
 
 #define MOCK_SQLITE_ROW 100
@@ -106,7 +109,8 @@ int32_t mysql_set_character_set(void *conn, const char *cs)
     return 0;
 }
 
-int32_t mysql_query(void *conn, const char *stmt)
+static int32_t mock_run(void *conn, const char *stmt, int count, const char *const *vals,
+                        const unsigned char *nulls)
 {
     MockConn *c = (MockConn *)conn;
     if (!c || !c->db) return 1;
@@ -123,6 +127,19 @@ int32_t mysql_query(void *conn, const char *stmt)
         if (st) sqlite3_finalize(st);
         return 1;
     }
+    if (vals) {
+        int np = sqlite3_bind_parameter_count(st), k;
+        if (np != count) {
+            c->err = 1;
+            snprintf(c->errbuf, sizeof(c->errbuf), "Invalid parameter number");
+            sqlite3_finalize(st);
+            return 1;
+        }
+        for (k = 0; k < np; k++) {
+            if (nulls[k]) sqlite3_bind_null(st, k + 1);
+            else sqlite3_bind_text(st, k + 1, vals[k], -1, (void (*)(void *))-1);
+        }
+    }
     c->err = 0;
     c->errbuf[0] = 0;
     int ncols = sqlite3_column_count(st);
@@ -136,6 +153,17 @@ int32_t mysql_query(void *conn, const char *stmt)
     c->pending = st;
     c->pending_ncols = ncols;
     return 0;
+}
+
+int32_t mysql_query(void *conn, const char *stmt)
+{
+    return mock_run(conn, stmt, 0, 0, 0);
+}
+
+int32_t mysql_query_args(void *conn, const char *stmt, int count, const char *const *vals,
+                         const unsigned char *nulls)
+{
+    return mock_run(conn, stmt, count, vals, nulls);
 }
 
 void *mysql_store_result(void *conn)

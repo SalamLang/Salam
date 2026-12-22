@@ -1,5 +1,8 @@
 #include "salam_host_ios.h"
 
+#include <math.h>
+#include <objc/message.h>
+
 #ifdef SALAM_NATIVE_PROGRAM
 extern int salam_app_main(int argc, char **argv) __asm__("_main");
 #else
@@ -148,6 +151,38 @@ static int touch_slot(UITouch *t, int create)
     return -1;
 }
 
+static int g_pen_hover;
+
+static void pen_tilt(double altitude, double azimuth, double *tilt_x, double *tilt_y)
+{
+    double lean = M_PI_2 - altitude;
+    if (lean < 0) {
+        lean = 0;
+    }
+    double r = sin(lean);
+    double z = cos(lean);
+    *tilt_x = atan2(cos(azimuth) * r, z) * 180.0 / M_PI;
+    *tilt_y = atan2(sin(azimuth) * r, z) * 180.0 / M_PI;
+}
+
+static double pen_number(id obj, NSString *name, double fallback)
+{
+    SEL sel = NSSelectorFromString(name);
+    if (![obj respondsToSelector:sel]) {
+        return fallback;
+    }
+    return ((CGFloat(*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static double pen_azimuth(id obj, UIView *view)
+{
+    SEL sel = NSSelectorFromString(@"azimuthAngleInView:");
+    if (![obj respondsToSelector:sel]) {
+        return 0;
+    }
+    return ((CGFloat(*)(id, SEL, UIView *))objc_msgSend)(obj, sel, view);
+}
+
 static void run_script(id view, NSString *script, CGFloat scale);
 
 @interface SalamView : UIView <UITextInput>
@@ -167,8 +202,57 @@ static void run_script(id view, NSString *script, CGFloat scale);
         self.multipleTouchEnabled = YES;
         self.opaque = YES;
         self.contentScaleFactor = UIScreen.mainScreen.scale;
+        if (@available(iOS 13.0, *)) {
+            UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(penHover:)];
+            hover.cancelsTouchesInView = NO;
+            [self addGestureRecognizer:hover];
+        }
     }
     return self;
+}
+
+- (void)penHover:(UIGestureRecognizer *)h
+{
+    int action;
+    switch (h.state) {
+    case UIGestureRecognizerStateBegan:
+        action = 5;
+        break;
+    case UIGestureRecognizerStateChanged:
+        action = 3;
+        break;
+    case UIGestureRecognizerStateEnded:
+    case UIGestureRecognizerStateCancelled:
+    case UIGestureRecognizerStateFailed:
+        action = 4;
+        break;
+    default:
+        return;
+    }
+    if (action == 4) {
+        if (!g_pen_hover) {
+            return;
+        }
+        g_pen_hover = 0;
+    } else {
+        if (pen_number(h, @"zOffset", 0) <= 0) {
+            if (g_pen_hover) {
+                g_pen_hover = 0;
+                action = 4;
+            } else {
+                return;
+            }
+        } else if (!g_pen_hover) {
+            g_pen_hover = 1;
+            action = 5;
+        }
+    }
+    CGFloat s = self.contentScaleFactor;
+    CGPoint p = [h locationInView:self];
+    double tx = 0;
+    double ty = 0;
+    pen_tilt(pen_number(h, @"altitudeAngle", M_PI_2), pen_azimuth(h, self), &tx, &ty);
+    salam_host_post_pen(action, 16, p.x * s, p.y * s, 1, 0, tx, ty, 0);
 }
 
 - (BOOL)canBecomeFirstResponder
@@ -555,6 +639,12 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
         return UITextContentTypeTelephoneNumber;
     case 7:
         return UITextContentTypeName;
+    case 8:
+        return UITextContentTypeCreditCardNumber;
+    case 13:
+        return UITextContentTypePostalCode;
+    case 14:
+        return UITextContentTypeFullStreetAddress;
     default:
         return nil;
     }
@@ -569,7 +659,19 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
             continue;
         }
         CGPoint p = [t locationInView:self];
-        salam_host_post(SALAM_EV_POINTER, action, slot, p.x * s, p.y * s, 0, NULL);
+        if (t.type == UITouchTypePencil) {
+            double tx = 0;
+            double ty = 0;
+            pen_tilt(t.altitudeAngle, [t azimuthAngleInView:self], &tx, &ty);
+            double force = t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0.5;
+            force = action == 1 ? 0 : (force < 0 ? 0 : (force > 1 ? 1 : force));
+            double roll = pen_number(t, @"rollAngle", 0) * 180.0 / M_PI;
+            double twist = fmod(fmod(roll, 360.0) + 360.0, 360.0);
+            g_pen_hover = 0;
+            salam_host_post_pen(action, slot, p.x * s, p.y * s, 1, force, tx, ty, twist);
+        } else {
+            salam_host_post(SALAM_EV_POINTER, action, slot, p.x * s, p.y * s, 0, NULL);
+        }
         if (action == 1) {
             g_touch_refs[slot] = nil;
         }
@@ -917,9 +1019,15 @@ API_AVAILABLE(ios(13.0))
             url_store(a.webpageURL, 1);
         }
     }
+    salam_ios_shortcut(options.shortcutItem, 1);
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = [SalamController new];
     [self.window makeKeyAndVisible];
+}
+
+- (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done
+{
+    done(salam_ios_shortcut(item, 0));
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
@@ -1097,6 +1205,7 @@ static void crash_show_last(NSString *docs)
     crash_install(docs);
     crash_show_last(docs);
     salam_device_init();
+    BOOL opened = NO;
     if (NSBundle.mainBundle.infoDictionary[@"UIApplicationSceneManifest"] == nil) {
         NSURL *u = options[UIApplicationLaunchOptionsURLKey];
         if (u != nil) {
@@ -1108,11 +1217,24 @@ static void crash_show_last(NSString *docs)
             url_store(act.webpageURL, 1);
         }
         self.coldActivity = ad != nil;
+        opened = salam_ios_shortcut(options[UIApplicationLaunchOptionsShortcutItemKey], 1);
         self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         self.window.rootViewController = [SalamController new];
         [self.window makeKeyAndVisible];
     }
-    return YES;
+    return !opened;
+}
+
+- (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done
+{
+    done(salam_ios_shortcut(item, 0));
+}
+
+- (void)application:(UIApplication *)application
+    handleEventsForBackgroundURLSession:(NSString *)identifier
+                      completionHandler:(void (^)(void))completionHandler
+{
+    salam_host_transfer_events(identifier, completionHandler);
 }
 
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options

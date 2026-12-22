@@ -1,0 +1,889 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package pdf
+
+import str
+import mem
+import fs
+import compress
+import gui.typeset
+import bidi
+
+const _SFNT_TTF := 0x00010000
+const _SFNT_TRUE := 0x74727565
+
+struct _Glyph:
+    pub gid: int = 0
+    pub xa: int = 0
+    pub xo: int = 0
+    pub yo: int = 0
+    pub text: str = ""
+end
+
+func _stdw(list: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    parts := list.Split(" ")
+    each p in parts:
+        out.Push(str.ToInt(p) as int)
+    end
+    parts.Free()
+    ret out
+end
+
+func _std_widths(name: str): Vector<int>:
+    if name == "Helvetica" or name == "Helvetica-Oblique":
+        ret _stdw(
+            "278 278 355 556 556 889 667 222 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 222 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584",
+        )
+    else name == "Helvetica-Bold" or name == "Helvetica-BoldOblique":
+        ret _stdw(
+            "278 333 474 556 556 889 722 278 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 584 584 584 611 975 722 722 722 722 667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 667 667 611 333 278 333 584 556 278 556 611 556 611 556 333 611 611 278 278 556 278 889 611 611 611 611 389 556 333 611 556 778 556 556 500 389 280 389 584",
+        )
+    else name == "Times-Roman":
+        ret _stdw(
+            "250 333 408 500 500 833 778 333 333 333 500 564 250 333 250 278 500 500 500 500 500 500 500 500 500 500 278 278 564 564 564 444 921 722 667 667 722 611 556 722 722 333 389 722 611 889 722 722 556 722 667 556 611 722 722 944 722 722 611 333 278 333 469 500 333 444 500 444 500 444 333 500 500 278 278 500 278 778 500 500 500 500 333 389 278 500 500 722 500 500 444 480 200 480 541",
+        )
+    else name == "Times-Bold":
+        ret _stdw(
+            "250 333 555 500 500 1000 833 333 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 570 570 500 930 722 667 722 722 667 611 778 778 389 500 778 667 944 722 778 611 778 722 556 667 722 722 1000 722 722 667 333 278 333 581 500 333 500 556 444 556 444 333 500 556 278 333 556 278 833 556 500 556 556 444 389 333 556 500 722 500 500 444 394 220 394 520",
+        )
+    else name == "Courier" or name == "Courier-Bold" or name == "Courier-Oblique" or
+        name == "Courier-BoldOblique":
+        mut out := Vector {} as Vector<int>
+        repeat 95:
+            out.Push(600)
+        end
+        ret out
+    end
+    ret Vector {}
+end
+
+func _ps_name(tt: typeset.Font): str:
+    fam := typeset.FamilyName(tt)
+    mut sb := str.NewBuilder()
+    cps := str.CodePoints(fam)
+    each cp in cps:
+        if (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122):
+            str.BufAppendChar(sb, cp)
+        end
+    end
+    cps.Free()
+    mut name := str.BufStr(sb)
+    str.BufFree(sb)
+    if name.Len() == 0:
+        name = "Font"
+    end
+    ret name
+end
+
+inline func _u8at(p: u8*, o: int): int:
+    ret p[o] as int
+end
+
+func _be16(p: u8*, o: int): int:
+    ret (_u8at(p, o) << 8) | _u8at(p, o + 1)
+end
+
+func _be32(p: u8*, o: int): int:
+    ret (_be16(p, o) << 16) | _be16(p, o + 2)
+end
+
+func _se16(p: u8*, o: int): int:
+    v := _be16(p, o)
+    if v >= 32768:
+        ret v - 65536
+    end
+    ret v
+end
+
+func _find_table(p: u8*, n: int, tag: str, len &: int): int:
+    count := _be16(p, 4)
+    tb := tag as u8*
+    mut i := 0
+    until i < count:
+        rec := 12 + i * 16
+        if rec + 16 > n:
+            break
+        end
+        if p[rec] == tb[0] and p[rec + 1] == tb[1] and p[rec + 2] == tb[2] and p[rec + 3] == tb[3]:
+            off := _be32(p, rec + 8)
+            len = _be32(p, rec + 12)
+            if off < 0 or len < 0 or off + len > n:
+                ret -1
+            end
+            ret off
+        end
+        i++
+    end
+    len = 0
+    ret -1
+end
+
+func _push16(b &: compress.ByteBuf, v: int):
+    compress.BufPush(b, (v >> 8) & 255)
+    compress.BufPush(b, v & 255)
+end
+
+func _push32(b &: compress.ByteBuf, v: int):
+    compress.BufPushU32(b, v)
+end
+
+func _copy_table(p: u8*, off: int, len: int): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    compress.BufPushBytes(b, (p as i64 + off as i64) as void*, len)
+    ret b
+end
+
+func _pad4(b &: compress.ByteBuf):
+    until b.len % 4 != 0:
+        compress.BufPush(b, 0)
+    end
+end
+
+func _checksum(b: compress.ByteBuf): int:
+    mut sum := 0 as i64
+    mut i := 0
+    until i < b.len:
+        mut w := 0 as i64
+        repeat 4 in k:
+            w = (w << 8) | (compress.BufGet(b, i + k) as i64)
+        end
+        sum = (sum + w) & (0xFFFFFFFF as i64)
+        i += 4
+    end
+    ret sum as int
+end
+
+func _glyph_range(p: u8*, loca: int, fmt: int, glyf_len: int, g: int, start &: int, end_ &: int):
+    if fmt == 0:
+        start = _be16(p, loca + g * 2) * 2
+        end_ = _be16(p, loca + g * 2 + 2) * 2
+    else:
+        start = _be32(p, loca + g * 4)
+        end_ = _be32(p, loca + g * 4 + 4)
+    end
+    if start < 0 or end_ < start or end_ > glyf_len:
+        start = 0
+        end_ = 0
+    end
+end
+
+func _subset_ttf(tt: typeset.Font, gids: Vector<int>): compress.ByteBuf:
+    mut empty := compress.NewByteBuf()
+    p := tt.data as u8*
+    n := tt.size
+    mut hl := 0
+    mut ll := 0
+    mut gl := 0
+    mut ml := 0
+    mut hh := 0
+    mut hm := 0
+    head := _find_table(p, n, "head", hl)
+    hhea := _find_table(p, n, "hhea", hh)
+    maxp := _find_table(p, n, "maxp", ml)
+    hmtx := _find_table(p, n, "hmtx", hm)
+    loca := _find_table(p, n, "loca", ll)
+    glyf := _find_table(p, n, "glyf", gl)
+    if head < 0 or hhea < 0 or maxp < 0 or hmtx < 0 or loca < 0 or glyf < 0 or hl < 54:
+        ret empty
+    end
+    sfnt := _be32(p, 0)
+    if sfnt != _SFNT_TTF and sfnt != _SFNT_TRUE:
+        ret empty
+    end
+    ng := _be16(p, maxp + 4)
+    fmt := _se16(p, head + 50)
+    if ng <= 0 or (fmt == 0 and ll < (ng + 1) * 2) or (fmt != 0 and ll < (ng + 1) * 4):
+        ret empty
+    end
+    mut keep := Vector {} as Vector<bool>
+    repeat ng:
+        keep.Push(false)
+    end
+    mut stack := Vector {} as Vector<int>
+    keep.Set(0, true)
+    stack.Push(0)
+    each g in gids:
+        if g > 0 and g < ng and not keep.Get(g):
+            keep.Set(g, true)
+            stack.Push(g)
+        end
+    end
+    until stack.Len() > 0:
+        g := stack.Get(stack.Len() - 1)
+        stack.Pop()
+        mut s := 0
+        mut e := 0
+        _glyph_range(p, loca, fmt, gl, g, s, e)
+        if e - s >= 10 and _se16(p, glyf + s) < 0:
+            mut o := glyf + s + 10
+            until true:
+                if o + 4 > glyf + e:
+                    break
+                end
+                flags := _be16(p, o)
+                sub := _be16(p, o + 2)
+                if sub < ng and not keep.Get(sub):
+                    keep.Set(sub, true)
+                    stack.Push(sub)
+                end
+                o += 4
+                if (flags & 1) != 0:
+                    o += 4
+                else:
+                    o += 2
+                end
+                if (flags & 8) != 0:
+                    o += 2
+                else (flags & 0x40) != 0:
+                    o += 4
+                else (flags & 0x80) != 0:
+                    o += 8
+                end
+                if (flags & 0x20) == 0:
+                    break
+                end
+            end
+        end
+    end
+    stack.Free()
+
+    mut nglyf := compress.NewByteBuf()
+    mut nloca := compress.NewByteBuf()
+    repeat ng in g:
+        _push32(nloca, nglyf.len)
+        if keep.Get(g):
+            mut s := 0
+            mut e := 0
+            _glyph_range(p, loca, fmt, gl, g, s, e)
+            if e > s:
+                compress.BufPushBytes(nglyf, (p as i64 + (glyf + s) as i64) as void*, e - s)
+                _pad4(nglyf)
+            end
+        end
+    end
+    _push32(nloca, nglyf.len)
+    keep.Free()
+
+    mut nhead := _copy_table(p, head, hl)
+    compress.BufSet(nhead, 8, 0)
+    compress.BufSet(nhead, 9, 0)
+    compress.BufSet(nhead, 10, 0)
+    compress.BufSet(nhead, 11, 0)
+    compress.BufSet(nhead, 50, 0)
+    compress.BufSet(nhead, 51, 1)
+
+    mut tags := Vector {} as Vector<str>
+    mut bufs := Vector {} as Vector<compress.ByteBuf>
+    names := [
+        "cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"
+    ]
+    each tag in names:
+        mut b := compress.NewByteBuf()
+        mut tl := 0
+        mut have := true
+        if tag == "glyf":
+            b = nglyf
+        else tag == "head":
+            b = nhead
+        else tag == "loca":
+            b = nloca
+        else:
+            off := _find_table(p, n, tag, tl)
+            if off < 0:
+                have = false
+            else:
+                b = _copy_table(p, off, tl)
+            end
+        end
+        if have:
+            tags.Push(tag)
+            bufs.Push(b)
+        end
+    end
+
+    count := tags.Len()
+    mut out := compress.NewByteBuf()
+    _push32(out, _SFNT_TTF)
+    _push16(out, count)
+    mut pw := 1
+    mut lg := 0
+    until pw * 2 <= count:
+        pw *= 2
+        lg++
+    end
+    _push16(out, pw * 16)
+    _push16(out, lg)
+    _push16(out, count * 16 - pw * 16)
+    mut pos := 12 + count * 16
+    mut head_pos := 0
+    repeat count in i:
+        mut b := bufs.Get(i)
+        _pad4(b)
+        bufs.Set(i, b)
+        tg := tags.Get(i) as u8*
+        repeat 4 in k:
+            compress.BufPush(out, tg[k] as int)
+        end
+        _push32(out, _checksum(b))
+        _push32(out, pos)
+        mut real := b.len
+        if tags.Get(i) == "glyf":
+            real = nglyf.len
+        else tags.Get(i) == "head":
+            real = hl
+        else tags.Get(i) == "loca":
+            real = nloca.len
+        else:
+            mut tl2 := 0
+            if _find_table(p, n, tags.Get(i), tl2) >= 0:
+                real = tl2
+            end
+        end
+        _push32(out, real)
+        if tags.Get(i) == "head":
+            head_pos = pos
+        end
+        pos += b.len
+    end
+    repeat count in i:
+        b := bufs.Get(i)
+        compress.BufPushBuf(out, b)
+    end
+    whole := _checksum(out)
+    adj := ((0xB1B0AFBA as i64) - (whole as i64)) & (0xFFFFFFFF as i64)
+    compress.BufSet(out, head_pos + 8, ((adj >> 24) & 255) as int)
+    compress.BufSet(out, head_pos + 9, ((adj >> 16) & 255) as int)
+    compress.BufSet(out, head_pos + 10, ((adj >> 8) & 255) as int)
+    compress.BufSet(out, head_pos + 11, (adj & 255) as int)
+    each b in bufs:
+        mut c := b
+        compress.BufFree(c)
+    end
+    bufs.Free()
+    tags.Free()
+    compress.BufFree(empty)
+    ret out
+end
+
+func _sort_ints(v &: Vector<int>):
+    mut i := 1
+    until i < v.Len():
+        x := v.Get(i)
+        mut j := i - 1
+        until j >= 0:
+            if v.Get(j) <= x:
+                break
+            end
+            v.Set(j + 1, v.Get(j))
+            j--
+        end
+        v.Set(j + 1, x)
+        i++
+    end
+end
+
+func _scaled(v: int, upem: int): int:
+    if v < 0:
+        ret -(((-v) * 1000 + upem / 2) / upem)
+    end
+    ret (v * 1000 + upem / 2) / upem
+end
+
+func _write_font(doc: Document, out &: compress.ByteBuf, offsets &: Vector<int>, fi: int, id: int):
+    f := doc.fonts.Get(fi)
+    if f.kind == 0:
+        _begin(
+            out, offsets, id,
+        )
+        _put(
+            out,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /" + f.name +
+                " /Encoding /WinAnsiEncoding >>\nendobj\n",
+        )
+        ret
+    end
+    mut gids := Vector {} as Vector<int>
+    each key in doc.glyph_keys:
+        if (key >> 32) as int == fi:
+            gids.Push((key & (0xFFFFFFFF as i64)) as int)
+        end
+    end
+    _sort_ints(gids)
+    upem := f.tt.units_per_em
+    tag := "SALA" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Substr(fi % 26, 1) + "A"
+    base := tag + "+" + f.name
+    p := f.tt.data as u8*
+    mut hl := 0
+    head := _find_table(p, f.tt.size, "head", hl)
+    mut bbox := "0 0 1000 1000"
+    if head >= 0 and hl >= 44:
+        bbox = str.FromInt(
+            _scaled(_se16(p, head + 36), upem) as i64
+        ) + " " + str.FromInt(
+            _scaled(_se16(p, head + 38), upem) as i64
+        ) + " " + str.FromInt(
+            _scaled(_se16(p, head + 40), upem) as i64
+        ) + " " + str.FromInt(_scaled(_se16(p, head + 42), upem) as i64)
+    end
+    mut w := "["
+    each g in gids:
+        w += " " + str.FromInt(g as i64) + " [" + str.FromInt(
+            _scaled(typeset.GlyphAdvance(f.tt, g), upem) as i64
+        ) + "]"
+    end
+    w += " ]"
+
+    _begin(out, offsets, id)
+    _put(
+        out,
+        "<< /Type /Font /Subtype /Type0 /BaseFont /" + base +
+            " /Encoding /Identity-H /DescendantFonts [" + str.FromInt(
+                (id + 1) as i64
+        ) + " 0 R] /ToUnicode " + str.FromInt((id + 4) as i64) + " 0 R >>\nendobj\n",
+    )
+    _begin(out, offsets, id + 1)
+    _put(
+        out,
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /" + base +
+            " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor " +
+            str.FromInt(
+                (id + 2) as i64
+        ) + " 0 R /DW 0 /W " + w + " /CIDToGIDMap /Identity >>\nendobj\n",
+    )
+    _begin(out, offsets, id + 2)
+    _put(
+        out,
+        "<< /Type /FontDescriptor /FontName /" + base + " /Flags 4 /FontBBox [" + bbox +
+            "] /ItalicAngle 0 /Ascent " + str.FromInt(
+                _scaled(f.tt.ascent, upem) as i64
+        ) + " /Descent " + str.FromInt(
+            _scaled(f.tt.descent, upem) as i64
+        ) + " /CapHeight " + str.FromInt(
+            _scaled(f.tt.ascent, upem) as i64
+        ) + " /StemV 80 /FontFile2 " + str.FromInt((id + 3) as i64) + " 0 R >>\nendobj\n",
+    )
+    mut sub := _subset_ttf(f.tt, gids)
+    _stream_obj(out, offsets, id + 3, "/Length1 " + str.FromInt(sub.len as i64), sub, doc.compress)
+    compress.BufFree(sub)
+
+    mut cm := compress.NewByteBuf()
+    _put(
+        cm,
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    )
+    mut pairs := Vector {} as Vector<str>
+    each g in gids:
+        key := ((fi as i64) << 32) | (g as i64)
+        if doc.glyph_text.Has(key):
+            t := doc.glyph_text.Get(key)
+            if t.Len() > 0:
+                pairs.Push("<" + _hex16(g) + "> <" + _utf16_body(t) + ">\n")
+            end
+        end
+    end
+    mut at := 0
+    until at < pairs.Len():
+        mut take := pairs.Len() - at
+        if take > 100:
+            take = 100
+        end
+        _put(cm, str.FromInt(take as i64) + " beginbfchar\n")
+        repeat take in k:
+            _put(cm, pairs.Get(at + k))
+        end
+        _put(cm, "endbfchar\n")
+        at += take
+    end
+    _put(cm, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    _stream_obj(out, offsets, id + 4, "", cm, doc.compress)
+    compress.BufFree(cm)
+    pairs.Free()
+    gids.Free()
+end
+
+func _utf16_body(t: str): str:
+    h := _utf16_hex(t)
+    ret h.Substr(4, h.Len() - 4)
+end
+
+func _note_glyph(doc &: Document, fi: int, gid: int, text: str):
+    key := ((fi as i64) << 32) | (gid as i64)
+    if not doc.glyph_text.Has(key):
+        doc.glyph_text.Put(key, str.Clone(text))
+        doc.glyph_keys.Push(key)
+    else text.Len() > 0 and doc.glyph_text.Get(key).Len() == 0:
+        doc.glyph_text.Put(key, str.Clone(text))
+    end
+end
+
+func _sub_cps(cps: Vector<int>, from: int, to_: int): str:
+    mut part := Vector {} as Vector<int>
+    mut i := from
+    until i < to_:
+        part.Push(cps.Get(i))
+        i++
+    end
+    s := str.FromCodePoints(part)
+    part.Free()
+    ret s
+end
+
+func _reverse_cps(t: str): str:
+    cps := str.CodePoints(t)
+    if cps.Len() < 2:
+        cps.Free()
+        ret str.Clone(t)
+    end
+    mut r := Vector {} as Vector<int>
+    mut i := cps.Len() - 1
+    until i >= 0:
+        r.Push(cps.Get(i))
+        i--
+    end
+    out := str.FromCodePoints(r)
+    r.Free()
+    cps.Free()
+    ret out
+end
+
+func _layout_ttf(f: FontRes, text: str, out &: Vector<_Glyph>): bool:
+    mut any_rtl := false
+    cps := str.CodePoints(text)
+    levels := bidi.Levels(text, bidi.DirAuto)
+    para := bidi.ParagraphLevel(text, bidi.DirAuto)
+    mut run_text := Vector {} as Vector<str>
+    mut run_level := Vector {} as Vector<int>
+    mut i := 0
+    until i < cps.Len():
+        lv := levels.Get(i)
+        if lv < 0:
+            i++
+            continue
+        end
+        mut j := i
+        until j < cps.Len() and (levels.Get(j) == lv or levels.Get(j) < 0):
+            j++
+        end
+        run_text.Push(_sub_cps(cps, i, j))
+        run_level.Push(lv)
+        i = j
+    end
+    n := run_text.Len()
+    mut k := 0
+    until k < n:
+        mut r := k
+        if para % 2 == 1:
+            r = n - 1 - k
+        end
+        rtl := run_level.Get(r) % 2 == 1
+        if rtl:
+            any_rtl = true
+        end
+        sub := run_text.Get(r)
+        mut lang := ""
+        if rtl:
+            lang = "fa"
+        end
+        gs := typeset.ShapeText(f.tt, sub, rtl, "", lang)
+        mut starts := Vector {} as Vector<int>
+        each g in gs:
+            starts.Push(g.cluster)
+        end
+        _sort_ints(starts)
+        mut seen := Vector {} as Vector<int>
+        each g in gs:
+            mut limit := sub.Len()
+            each s in starts:
+                if s > g.cluster:
+                    limit = s
+                    break
+                end
+            end
+            mut done := false
+            each c in seen:
+                if c == g.cluster:
+                    done = true
+                end
+            end
+            mut gl := _Glyph {}
+            gl.gid = g.id
+            gl.xa = g.x_advance
+            gl.xo = g.x_offset
+            gl.yo = g.y_offset
+            if not done:
+                gl.text = sub.Substr(g.cluster, limit - g.cluster)
+                if rtl:
+                    gl.text = _reverse_cps(gl.text)
+                end
+                seen.Push(g.cluster)
+            end
+            out.Push(gl)
+        end
+        gs.Free()
+        starts.Free()
+        seen.Free()
+        k++
+    end
+    cps.Free()
+    levels.Free()
+    run_text.Free()
+    run_level.Free()
+    ret any_rtl
+end
+
+func _std_code(cp: int): int:
+    if cp >= 32 and cp <= 126:
+        ret cp
+    end
+    ret 63
+end
+
+func _std_width(f: FontRes, text: str, size: f64): f64:
+    cps := str.CodePoints(text)
+    mut total := 0
+    each cp in cps:
+        total += f.widths.Get(_std_code(cp) - 32)
+    end
+    cps.Free()
+    ret (total as f64) * size / 1000.0
+end
+
+func _escape(text: str): str:
+    cps := str.CodePoints(text)
+    mut sb := str.NewBuilder()
+    each cp in cps:
+        c := _std_code(cp)
+        if c == 40 or c == 41 or c == 92:
+            str.BufAppendChar(sb, 92)
+        end
+        str.BufAppendChar(sb, c)
+    end
+    cps.Free()
+    s := str.BufStr(sb)
+    str.BufFree(sb)
+    ret s
+end
+
+func _split_words(text: str): Vector<str>:
+    ret text.Split(" ")
+end
+
+@en "AddStandardFont"
+@fa "افزودن قلم استاندارد"
+pub func AddStandardFont(doc &: Document, name: str): int:
+    w := _std_widths(name)
+    if w.Len() == 0:
+        doc.error = "unknown standard font " + name
+        ret -1
+    end
+    mut f := FontRes {}
+    f.kind = 0
+    f.name = str.Clone(name)
+    f.widths = w
+    doc.fonts.Push(f)
+    ret doc.fonts.Len() - 1
+end
+
+@en "AddFontBytes"
+@fa "افزودن قلم بایتی"
+pub func AddFontBytes(doc &: Document, p: void*, n: int): int:
+    if typeset.IsCFFFont(p, n):
+        doc.error = "only TrueType outlines can be embedded"
+        ret -1
+    end
+    mut ok := false
+    tt := typeset.ParseFont(p, n, ok)
+    if not ok or not typeset.FontValid(tt):
+        doc.error = "not a TrueType font"
+        ret -1
+    end
+    mut f := FontRes {}
+    f.kind = 1
+    f.tt = tt
+    f.name = _ps_name(tt)
+    doc.fonts.Push(f)
+    ret doc.fonts.Len() - 1
+end
+
+@en "AddFont"
+@fa "افزودن قلم"
+pub func AddFont(doc &: Document, path: str): int:
+    data := fs.ReadAllBytes(path)
+    n := data.Len()
+    if n < 12:
+        doc.error = "cannot read the font " + path
+        data.Free()
+        ret -1
+    end
+    buf := mem.Allocate(n as u64)
+    bp := buf as u8*
+    repeat n in i:
+        bp[i] = data.Get(i)
+    end
+    data.Free()
+    id := AddFontBytes(doc, buf, n)
+    mem.Free(buf)
+    ret id
+end
+
+@en "SetFont"
+@fa "تنظیم قلم"
+pub func SetFont(doc &: Document, id: int, size: f64):
+    doc.font = id
+    doc.size = size
+end
+
+@en "TextWidth"
+@fa "پهنای متن"
+pub func TextWidth(doc: Document, text: str): f64:
+    if doc.font < 0 or doc.font >= doc.fonts.Len():
+        ret 0.0
+    end
+    f := doc.fonts.Get(doc.font)
+    if f.kind == 0:
+        ret _std_width(f, text, doc.size)
+    end
+    mut gl := Vector {} as Vector<_Glyph>
+    _layout_ttf(f, text, gl)
+    mut total := 0
+    each g in gl:
+        total += g.xa
+    end
+    gl.Free()
+    ret (total as f64) * doc.size / (f.tt.units_per_em as f64)
+end
+
+@en "DrawText"
+@fa "نوشتن متن"
+pub func DrawText(doc &: Document, x: f64, y: f64, text: str, align: int):
+    if doc.font < 0 or doc.font >= doc.fonts.Len() or not doc.cur_open:
+        ret
+    end
+    fi := doc.font
+    f := doc.fonts.Get(fi)
+    size := doc.size
+    width := TextWidth(doc, text)
+    mut x0 := x
+    if align == AlignRight:
+        x0 = x - width
+    else align == AlignCenter:
+        x0 = x - width / 2.0
+    end
+    base := doc.cur_h - y
+    fname := "/F" + str.FromInt(fi as i64) + " " + _num(size) + " Tf\n"
+    if f.kind == 0:
+        _emit(
+            doc,
+            "BT\n" + fname + "1 0 0 1 " + _num(x0) + " " + _num(base) + " Tm (" + _escape(text) +
+                ") Tj\nET\n"
+        )
+        ret
+    end
+    mut gl := Vector {} as Vector<_Glyph>
+    _layout_ttf(f, text, gl)
+    sc := size / (f.tt.units_per_em as f64)
+    mut body := ""
+    mut pen := x0
+    mut pdf_x := 0.0
+    mut open := false
+    each g in gl:
+        if g.gid == 0:
+            pen += (g.xa as f64) * sc
+            continue
+        end
+        _note_glyph(doc, fi, g.gid, g.text)
+        hex := "<" + _hex16(g.gid) + ">"
+        if g.xo != 0 or g.yo != 0:
+            if open:
+                body += "] TJ\n"
+                open = false
+            end
+            body += "1 0 0 1 " + _num(pen + (g.xo as f64) * sc) + " " + _num(
+                base + (g.yo as f64) * sc
+            ) + " Tm " + hex + " Tj\n"
+        else:
+            if not open:
+                body += "1 0 0 1 " + _num(pen) + " " + _num(base) + " Tm ["
+                open = true
+                pdf_x = pen
+            else:
+                adj := (pdf_x - pen) * 1000.0 / size
+                if adj > 0.5 or adj < -0.5:
+                    body += _num(adj)
+                end
+                pdf_x = pen
+            end
+            body += hex
+            pdf_x += (typeset.GlyphAdvance(f.tt, g.gid) as f64) * sc
+        end
+        pen += (g.xa as f64) * sc
+    end
+    if open:
+        body += "] TJ\n"
+    end
+    _emit(doc, "BT\n" + fname + body + "ET\n")
+    gl.Free()
+end
+
+@en "WrapText"
+@fa "شکستن متن"
+pub func WrapText(doc: Document, text: str, width: f64): Vector<str>:
+    mut lines := Vector {} as Vector<str>
+    paras := text.Split("\n")
+    each para in paras:
+        words := _split_words(para)
+        mut line := ""
+        each w in words:
+            if w.Len() == 0:
+                continue
+            end
+            mut cand := w
+            if line.Len() > 0:
+                cand = line + " " + w
+            end
+            if line.Len() > 0 and TextWidth(doc, cand) > width:
+                lines.Push(line)
+                line = str.Clone(w)
+            else:
+                line = cand
+            end
+        end
+        lines.Push(line)
+        words.Free()
+    end
+    paras.Free()
+    ret lines
+end
+
+@en "DrawParagraph"
+@fa "نوشتن بند"
+pub func DrawParagraph(
+    doc &: Document, x: f64, y: f64, width: f64, line_height: f64, text: str, align: int
+): f64:
+    lines := WrapText(doc, text, width)
+    mut cy := y
+    each line in lines:
+        if align == AlignRight:
+            DrawText(doc, x + width, cy, line, AlignRight)
+        else align == AlignCenter:
+            DrawText(doc, x + width / 2.0, cy, line, AlignCenter)
+        else:
+            DrawText(doc, x, cy, line, AlignLeft)
+        end
+        cy += line_height
+    end
+    lines.Free()
+    ret cy
+end

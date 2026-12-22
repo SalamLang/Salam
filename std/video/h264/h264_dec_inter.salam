@@ -1,0 +1,298 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+func _d_clamp(v: int, lo: int, hi: int): int:
+    if v < lo:
+        ret lo
+    end
+    ret v > hi ? hi : v
+end
+
+func _d_nb(d &: _D264, gx: int, gy: int):
+    w4 := d.mbw * 4
+    d.nbr = -2
+    d.nbx = 0
+    d.nby = 0
+    if gx < 0 or gy < 0 or gx >= w4 or gy >= d.mbh * 4:
+        ret
+    end
+    m := (gy >> 2) * d.mbw + (gx >> 2)
+    if d.mbs[m] != d.sid:
+        ret
+    end
+    g := gy * w4 + gx
+    r := d.rf[g]
+    if r == -2:
+        ret
+    end
+    d.nbr = r
+    if r >= 0:
+        d.nbx = d.mv[g * 2]
+        d.nby = d.mv[g * 2 + 1]
+    end
+end
+
+func _d_median(a: int, b: int, c: int): int:
+    mx := a > b ? a : b
+    mn := a > b ? b : a
+    if c > mx:
+        ret mx
+    end
+    ret c < mn ? mn : c
+end
+
+func _d_mvp(d &: _D264, gx: int, gy: int, w: int, ref: int, shape: int):
+    _d_nb(d, gx - 1, gy)
+    ra := d.nbr
+    ax := d.nbx
+    ay := d.nby
+    _d_nb(d, gx, gy - 1)
+    rb := d.nbr
+    bx := d.nbx
+    byy := d.nby
+    _d_nb(d, gx + w, gy - 1)
+    if d.nbr == -2:
+        _d_nb(d, gx - 1, gy - 1)
+    end
+    rc := d.nbr
+    cx := d.nbx
+    cy := d.nby
+    if shape == 1 and rb == ref:
+        d.mpx = bx
+        d.mpy = byy
+        ret
+    end
+    if shape == 2 and ra == ref:
+        d.mpx = ax
+        d.mpy = ay
+        ret
+    end
+    if shape == 3 and ra == ref:
+        d.mpx = ax
+        d.mpy = ay
+        ret
+    end
+    if shape == 4 and rc == ref:
+        d.mpx = cx
+        d.mpy = cy
+        ret
+    end
+    if rb == -2 and rc == -2 and ra != -2:
+        d.mpx = ax
+        d.mpy = ay
+        ret
+    end
+    mut same := 0
+    if ra == ref:
+        same++
+    end
+    if rb == ref:
+        same++
+    end
+    if rc == ref:
+        same++
+    end
+    if same == 1:
+        if ra == ref:
+            d.mpx = ax
+            d.mpy = ay
+        else rb == ref:
+            d.mpx = bx
+            d.mpy = byy
+        else:
+            d.mpx = cx
+            d.mpy = cy
+        end
+        ret
+    end
+    d.mpx = _d_median(ax, bx, cx)
+    d.mpy = _d_median(ay, byy, cy)
+end
+
+func _d_setblk(d &: _D264, gx: int, gy: int, w: int, h: int, ref: int, mvx: int, mvy: int):
+    w4 := d.mbw * 4
+    id := ref >= 0 ? d.fid[d.rl[ref]] : -1
+    repeat h in j:
+        repeat w in i:
+            g := (gy + j) * w4 + gx + i
+            d.rf[g] = ref
+            d.rp[g] = id
+            d.mv[g * 2] = mvx
+            d.mv[g * 2 + 1] = mvy
+        end
+    end
+end
+
+func _d_hsum(w: int*, i: int, j: int): int:
+    b := (j + 2) * _D_WIN + i + 2
+    ret w[b - 2] - 5 * w[b - 1] + 20 * w[b] + 20 * w[b + 1] - 5 * w[b + 2] + w[b + 3]
+end
+
+func _d_vsum(w: int*, i: int, j: int): int:
+    b := (j + 2) * _D_WIN + i + 2
+    s := _D_WIN
+    ret w[b - 2 * s] - 5 * w[b - s] + 20 * w[b] + 20 * w[b + s] - 5 * w[b + 2 * s] + w[b + 3 * s]
+end
+
+func _d_hb(w: int*, i: int, j: int): int:
+    ret _h_clip((_d_hsum(w, i, j) + 16) >> 5)
+end
+
+func _d_vb(w: int*, i: int, j: int): int:
+    ret _h_clip((_d_vsum(w, i, j) + 16) >> 5)
+end
+
+func _d_jb(w: int*, i: int, j: int): int:
+    t := _d_hsum(w, i, j - 2) - 5 * _d_hsum(w, i, j - 1) + 20 * _d_hsum(w, i, j) +
+        20 * _d_hsum(w, i, j + 1) - 5 * _d_hsum(w, i, j + 2) + _d_hsum(w, i, j + 3)
+    ret _h_clip((t + 512) >> 10)
+end
+
+func _d_g(w: int*, i: int, j: int): int:
+    ret w[(j + 2) * _D_WIN + i + 2]
+end
+
+func _d_qpel(w: int*, i: int, j: int, fx: int, fy: int): int:
+    k := fy * 4 + fx
+    if k == 0:
+        ret _d_g(w, i, j)
+    else k == 1:
+        ret (_d_g(w, i, j) + _d_hb(w, i, j) + 1) >> 1
+    else k == 2:
+        ret _d_hb(w, i, j)
+    else k == 3:
+        ret (_d_g(w, i + 1, j) + _d_hb(w, i, j) + 1) >> 1
+    else k == 4:
+        ret (_d_g(w, i, j) + _d_vb(w, i, j) + 1) >> 1
+    else k == 5:
+        ret (_d_hb(w, i, j) + _d_vb(w, i, j) + 1) >> 1
+    else k == 6:
+        ret (_d_hb(w, i, j) + _d_jb(w, i, j) + 1) >> 1
+    else k == 7:
+        ret (_d_hb(w, i, j) + _d_vb(w, i + 1, j) + 1) >> 1
+    else k == 8:
+        ret _d_vb(w, i, j)
+    else k == 9:
+        ret (_d_vb(w, i, j) + _d_jb(w, i, j) + 1) >> 1
+    else k == 10:
+        ret _d_jb(w, i, j)
+    else k == 11:
+        ret (_d_jb(w, i, j) + _d_vb(w, i + 1, j) + 1) >> 1
+    else k == 12:
+        ret (_d_g(w, i, j + 1) + _d_vb(w, i, j) + 1) >> 1
+    else k == 13:
+        ret (_d_vb(w, i, j) + _d_hb(w, i, j + 1) + 1) >> 1
+    else k == 14:
+        ret (_d_jb(w, i, j) + _d_hb(w, i, j + 1) + 1) >> 1
+    end
+    ret (_d_vb(w, i + 1, j) + _d_hb(w, i, j + 1) + 1) >> 1
+end
+
+func _d_mc_luma(d &: _D264, ref: u8*, bx: int, byy: int, w: int, h: int, mvx: int, mvy: int):
+    fx := mvx & 3
+    fy := mvy & 3
+    x0 := bx + (mvx >> 2)
+    y0 := byy + (mvy >> 2)
+    ww := d.ys
+    hh := d.mbh * 16
+    win := d.win
+    repeat h + 5 in j:
+        row := _d_clamp(y0 - 2 + j, 0, hh - 1) * ww
+        repeat w + 5 in i:
+            win[j * _D_WIN + i] = ref[row + _d_clamp(x0 - 2 + i, 0, ww - 1)] as int
+        end
+    end
+    repeat h in j:
+        repeat w in i:
+            d.py[(byy + j) * ww + bx + i] = _d_qpel(win, i, j, fx, fy) as u8
+        end
+    end
+end
+
+func _d_mc_chroma(d &: _D264, ref: u8*, dst: u8*, bx: int, byy: int, w: int, h: int, mvx: int, mvy: int):
+    fx := mvx & 7
+    fy := mvy & 7
+    x0 := bx + (mvx >> 3)
+    y0 := byy + (mvy >> 3)
+    ww := d.cs
+    hh := d.mbh * 8
+    repeat h in j:
+        ya := _d_clamp(y0 + j, 0, hh - 1) * ww
+        yb := _d_clamp(y0 + j + 1, 0, hh - 1) * ww
+        repeat w in i:
+            xa := _d_clamp(x0 + i, 0, ww - 1)
+            xb := _d_clamp(x0 + i + 1, 0, ww - 1)
+            a := ref[ya + xa] as int
+            b := ref[ya + xb] as int
+            c := ref[yb + xa] as int
+            e := ref[yb + xb] as int
+            v := ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * e + 32) >> 6
+            dst[(byy + j) * ww + bx + i] = v as u8
+        end
+    end
+end
+
+func _d_mc(d &: _D264, ref: int, gx: int, gy: int, w: int, h: int, mvx: int, mvy: int):
+    slot := d.rl[ref]
+    base := _d_off(d.pool, slot * d.fsize)
+    ru := _d_off(base, d.ysize)
+    rv := _d_off(ru, d.csize)
+    _d_mc_luma(d, base, gx * 4, gy * 4, w * 4, h * 4, mvx, mvy)
+    _d_mc_chroma(d, ru, d.pu, gx * 2, gy * 2, w * 2, h * 2, mvx, mvy)
+    _d_mc_chroma(d, rv, d.pv, gx * 2, gy * 2, w * 2, h * 2, mvx, mvy)
+end
+
+func _d_part(d &: _D264, gx: int, gy: int, w: int, h: int, ref: int, shape: int): bool:
+    if ref < 0 or ref >= d.nref or d.rl[ref] < 0:
+        ret _d_fail(d, "missing reference picture")
+    end
+    _d_mvp(d, gx, gy, w, ref, shape)
+    mvx := d.mpx + _d_svlc(d)
+    mvy := d.mpy + _d_svlc(d)
+    if mvx < -32768 or mvx > 32767 or mvy < -32768 or mvy > 32767 or d.over:
+        ret _d_fail(d, "bad motion vector")
+    end
+    _d_setblk(d, gx, gy, w, h, ref, mvx, mvy)
+    _d_mc(d, ref, gx, gy, w, h, mvx, mvy)
+    ret true
+end
+
+func _d_pskip(d &: _D264): bool:
+    gx := d.mbx * 4
+    gy := d.mby * 4
+    if d.rl[0] < 0:
+        ret _d_fail(d, "missing reference picture")
+    end
+    _d_nb(d, gx - 1, gy)
+    ra := d.nbr
+    ax := d.nbx
+    ay := d.nby
+    _d_nb(d, gx, gy - 1)
+    rb := d.nbr
+    bx := d.nbx
+    byy := d.nby
+    mut mvx := 0
+    mut mvy := 0
+    zero := ra == -2 or rb == -2 or (ra == 0 and ax == 0 and ay == 0) or (rb == 0 and bx == 0 and byy == 0)
+    if not zero:
+        _d_mvp(d, gx, gy, 4, 0, 0)
+        mvx = d.mpx
+        mvy = d.mpy
+    end
+    _d_setblk(d, gx, gy, 4, 4, 0, mvx, mvy)
+    _d_mc(d, 0, gx, gy, 4, 4, mvx, mvy)
+    ret true
+end

@@ -27,15 +27,15 @@ lead: موبایل به‌جای کلیک ماوس لمس می‌فرستد، ص
 
 ویژگی‌های ورودی را بگذارید تا گوشی صفحه‌کلید درست را نشان دهد:
 
-| ویژگی                                         | مقدارها                                                                                |
-| --------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `type`                                        | `email`، `url`، `tel`، `number`، `password`، `search`                                  |
-| `inputmode`                                   | `text`، `numeric`، `decimal`، `tel`، `email`، `url`، `search`، `none` (بدون صفحه‌کلید) |
-| `enterkeyhint`                                | `enter`، `done`، `go`، `next`، `previous`، `search`، `send`                            |
-| `autocapitalize`، `autocorrect`، `spellcheck` | مثل وب                                                                                 |
-| `autocomplete`                                | `username`، `password`، `new-password`، `one-time-code`، `email`، `tel`، `name`        |
+| ویژگی                                         | مقدارها                                                                                                                                                                          |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                                        | `email`، `url`، `tel`، `number`، `password`، `search`                                                                                                                            |
+| `inputmode`                                   | `text`، `numeric`، `decimal`، `tel`، `email`، `url`، `search`، `none` (بدون صفحه‌کلید)                                                                                           |
+| `enterkeyhint`                                | `enter`، `done`، `go`، `next`، `previous`، `search`، `send`                                                                                                                      |
+| `autocapitalize`، `autocorrect`، `spellcheck` | مثل وب                                                                                                                                                                           |
+| `autocomplete`                                | `username`، `password`، `new-password`، `one-time-code`، `email`، `tel`، `name`، `cc-number`، `cc-exp`، `cc-exp-month`، `cc-exp-year`، `cc-csc`، `postal-code`، `street-address` |
 
-این‌ها `inputType` و `imeOptions` اندروید و نوع صفحه‌کلید، کلید بازگشت، حروف بزرگ، تصحیح، ورود امن و نوع محتوای iOS را برمی‌گزینند. مقدارهای `autocomplete` فقط نوع محتوای iOS را عوض می‌کنند؛ در اندروید مقدار `password` صفحه‌کلید رمز را به کار می‌برد.
+این‌ها `inputType` و `imeOptions` اندروید و نوع صفحه‌کلید، کلید بازگشت، حروف بزرگ، تصحیح، ورود امن و نوع محتوای iOS را برمی‌گزینند. `autocomplete` نوع محتوای iOS را تعیین می‌کند (برای تاریخ انقضا و کد امنیتی کارت، iOS نوعی نمی‌گیرد). در اندروید ۸ و تازه‌تر به ورودی فعال یک راهنمای پرکردن خودکار هم می‌دهد تا مدیر رمز بتواند آن را پر کند، هر بار یک ورودی؛ مقدار `password` یا `new-password` فقط روی ورودی `type = "password"` بدون `inputmode` پیشنهاد می‌شود که پوشیده می‌ماند. `one-time-code` به صفحه‌کلید اجازه می‌دهد کد پیامک را، هرجا گوشی پشتیبانی کند، بی هیچ مجوزی پیشنهاد دهد. اندروید هنوز پیشنهاد «ذخیره‌ی رمز» نشان نمی‌دهد.
 
 Enter در ورودی تک‌خطی راهنمایش را اجرا می‌کند: `next` و `previous` کانون را جابه‌جا می‌کنند، `done` صفحه‌کلید را می‌بندد، هر چیز دیگر فرم را ارسال می‌کند. textarea Enter را برای سطر تازه نگه می‌دارد.
 

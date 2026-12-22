@@ -114,6 +114,30 @@ response  {"ok": true,  "value": {...}}
 - Only functions marked `server func` are registered. The name list is
   generated at build time; nothing is looked up by string at run time.
 
+### Plain form posts
+
+A form without JavaScript posts to `POST /_salam/form/<Name>` with
+`Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
+fields; a file never fills a parameter; any other type answers 415). A
+form may also post to a literal path: `POST /contact` reaches the server func
+`Contact` when no router route answers the POST (a page at that path keeps answering GET) (the name is the last segment of the path, so `POST /en/contact` works too, matched
+exactly or, when that finds nothing, without regard to letter case and only if
+one func fits). The fields become the arguments of the server func of that name, so its
+parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a
+returned `str` that is a path on the site becomes a 303 `Location`, no result
+goes back to the `Referer` page (or `/`), and `ssr.FormError(field, message)`
+makes the answer a 422 page that lists the problems. There is no token (a plain
+form cannot fetch one); the guard is stricter on origin instead: a
+`Sec-Fetch-Site` other than `same-origin`, or an `Origin` (else `Referer`) that
+does not match `Host`, answers 403. Requests with none of those headers are not
+browsers and pass. When the `Referer` names a page of the site that holds the form (its `action` is the path that was posted), the 422 answer is that page rendered again: each problem follows its field in `<span class="field-error" role="alert">`, a problem for no field of the form is listed before `</form>`, the posted values go back into text inputs, textareas, checkboxes and radios (never password or file), and a field with a problem gets `aria-invalid="true"`. Its scripts are left out: the client would route on the posted path and render over the errors. The page is rendered under the posted path with the path and query of the `Referer`. With no such page the answer is the small list page. The chosen option of a `select` is put back too; a `multiple` select is left as the page wrote it, since a func gets one value per field.
+
+A file sent with a multipart form is read inside the server func with `ssr.FormFile(field)`: `Found()`,
+`filename` (folders removed), `content_type` (as sent, not checked), `size`, `Text()` and `Save(path)`. It
+reads only the parts of the post being handled, so a JSON call to the same func finds nothing and a client
+cannot name a file on the server. The file is gone when the func returns. The body limit is the one of
+`ssr.SetMaxBody` (1 MiB by default, 413 above it). The form needs `enctype = "multipart/form-data"`.
+
 ## Server rendering
 
 1. Match the path with `nav.Match` against the route table (`ROUTING.md`).
@@ -194,7 +218,131 @@ Not freed:
 when the resident set grows by more than 1 MB; it is not part of the default
 runner.
 
-Streaming and incremental regeneration are out of the first version.
+Incremental regeneration is out of the first version. Streaming has a first step, see Streamed routes.
+
+### Render cache
+
+A route can keep its rendered page for a while (`net/ssr` `SetCache`, `public/_cache`). The file uses the layout of
+`_headers`: a line that starts with `/` or `*` and has no colon opens a rule (`/shop/*`), and the indented lines
+under it are `ttl: seconds` (at most 3600), `stale: seconds` and `tags: a, b`. A route with no rule, or `ttl: 0`, is never cached;
+the cache is off when the file has no rule. `salam.toml` has no setting for it yet.
+
+What is stored: the body of a GET answer with status 200. The key is the path, the query string, `Host` and
+`Accept-Language`. Nothing is stored, and nothing is served from the cache, when the request has an `Authorization`
+header. Nothing is stored when the render called `ssr.Request()` (cookies, headers and the session are only
+reachable through it) or `ssr.NewToken()` (a form token must not be shared), when the answer set a cookie or a
+`Location`, or when it is not 200 (a 404 page, a redirect, a render that failed). A page that reads the request is
+therefore never given to another visitor, however the route is configured.
+
+A cached answer carries a weak `ETag` of its body, `Cache-Control: public, max-age=0, s-maxage=ttl,
+must-revalidate` and `X-Salam-Cache: miss|hit|stale`. `If-None-Match` gets a 304. After the render gate is taken the
+cache is looked at once more, so visitors that queued for the same page render it once. `stale: n` means the old
+page is sent at once for `n` more seconds after the ttl (`X-Salam-Cache: stale`) while one background thread renders
+it again (stale while revalidate). One refresh runs at a time, it renders with only `Host` and `Accept-Language` (no
+cookie, no session), and when the new render cannot be stored (not 200, or it read the request) the old page is
+dropped.
+
+The cache keeps at most 512 pages and 32 MiB of text (`SALAM_SSR_CACHE_MB`, `ssr.SetCacheLimit`); the page that
+expires first leaves when a new one does not fit. A page gets tags from
+its rule (`tags:`) and from `ssr.CacheTag(name)` called while it renders (at most 64 bytes, no space or comma);
+`ssr.CachePurgeTag(name)` and `POST /_salam/cache/purge?tag=name` drop every page with that tag.
+A page that is still rendering when one of these purges it is sent to its visitor but not stored.
+`ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
+server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
+when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that
+variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has its own cache. With more than one
+worker the server writes every purge to a small private file in the temporary folder (`SALAM_SSR_PURGE_LOG`), which
+each worker reads before it serves or stores a page, so a purge reaches all of them; the number it returns counts
+only the pages of the process that made it. A render that reads state other than the request (a clock, a counter, a row that
+changes) is served as it was for `ttl` seconds: that is what the setting is for.
+
+### Streamed routes
+
+A route listed in `public/_stream` (one pattern per line, `/slow/*`, same matching as `_headers`) sends the start of
+its answer before the render. The file is off by default and is not served. The first chunk is `<!doctype html>`,
+the charset and a `rel="preload"` link for the style sheet and the script of the page, so the browser fetches both
+while the server functions of the page run. The second chunk is the page as it would be sent without streaming,
+minus its doctype.
+
+When nothing in the program can change the head during the render, the head and the layout up to the first server
+region are sent as a chunk of their own before the render. That holds when no page sets its title, meta or status from
+a server call or a local value (no head markers) and no standard style is rendered on the server (the style block
+is added to the head after the render). The route title of a literal or of a route parameter is already known at that
+point. A route with a prerendered no-state page, and the 404 page, are not flushed early. If the final head ever differs from
+what was sent, the page is sent whole after it and the server logs `early head differs from the final page`. Load
+regions are not streamed one by one: `load(...)` has no streaming yet.
+
+The status line and the headers leave before the render, so a streamed route has these limits:
+
+- The status is always `200`. A page that sets another status gets `<meta name="robots" content="noindex">`. Metrics
+  and the access log still record the status of the render.
+- A redirect asked for during the render becomes `<meta http-equiv="refresh">`, not `Location`.
+- A header or cookie set during the render is lost. Do not list such a route.
+- The page is not compressed.
+- A render over its budget sends the 504 page under status `200`.
+
+A request is answered without streaming when it is not an HTTP/1.1 `GET`, when the route has a render cache rule, or
+under the development server. A proxy that buffers answers hides the gain; `X-Accel-Buffering: no` is sent for nginx.
+Measured on one machine over loopback with a server function that sleeps one second, five requests each: time to
+first byte 0.5 to 10 ms streamed, 1001 to 1008 ms not streamed; total time about 1.00 s for both; 880 bytes against
+743.
+
+#### Flushing the head and layout (design, not built)
+
+Only the preload links leave early today. Sending the head and the layout as well needs an answer to three questions,
+and one condition that the server cannot check at run time.
+
+The condition: after the render, `_pg_head_apply` rewrites `<title>`, the `<meta>` and `<link>` entries, `lang` and the
+alternate links of the shell from the `data-salam-meta` markers that the page body produced, and those values often come
+from server functions (`title = "slow " + n`). A head sent before the render is therefore right only when the route, its
+layout chain and every component they call contain no head statement that can run. Guessing at run time (for example
+from the previous render of the route) is not sound, because bytes that left cannot be taken back and the next request
+may take another branch. Only the compiler can prove it, from the call graph of the route.
+
+The design that stays sound:
+
+- The compiler writes the list of routes it proved head-static next to `public/_stream`. A route with any head
+  statement in its closure, or a call it cannot follow, is not on the list.
+- `public/_stream` gets an opt-in word per pattern (`/about/* head`). The head is flushed only for a route that matches
+  the pattern and is on the proven list. Every other route keeps today's behaviour (preload links only).
+- As a guard, the server compares the head of the finished render with the flushed one. A difference is a compiler bug,
+  so it is logged and counted in the metrics, and the test run fails on it.
+
+The three questions:
+
+- Status and headers: the same limits as for a streamed route. The status is `200` and no later header or cookie
+  reaches the client, so a route that can fail, redirect or set a cookie stays off the list of streamed routes. A
+  static head does not change that.
+- Hydration: nothing changes. The head and the layout are plain HTML that the page already has, and the client takes
+  over after the whole page is there. A region that arrives late (per `load` streaming) needs the language to have
+  `load(...)`, which it has not, so that part waits for the language.
+- A browser without JavaScript: it sees the same HTML in the same order, only earlier; nothing in it depends on a
+  script. A late region must carry its content in the HTML, not in a script that inserts it.
+
+Not built: the compiler analysis, the list file and the `head` word.
+
+### Metrics
+
+`SALAM_SSR_METRICS=/metrics` in the environment of the generated server makes it answer that path with the
+numbers of `net.metrics` in the Prometheus text format (`GET`; a path under `/_salam/` is ignored). The server
+counts every request in `ssr_requests_total` (labels `method`, `kind` and `status`) and times it in
+`ssr_request_duration_seconds` (label `kind`). `kind` is `page` for pages, files and 404 answers, `function`
+for `/_salam/fn/<Name>` and `form` for `/_salam/form/<Name>`; a method outside the standard list is written
+as `other`, so a client cannot grow the label set. Server code can register its own counters, gauges and
+histograms with `net.metrics` and they appear in the same answer. `SALAM_SSR_METRICS_TOKEN` makes the path
+need `Authorization: Bearer <token>`; without it the path is open, so keep it off a public listener (block it
+in the reverse proxy). Metrics are off unless the variable is set. The same answer carries the process numbers
+of `metrics.UpdateProcess()` (uptime, start time, resident memory, threads).
+
+### Access log and trace context
+
+`SALAM_SSR_ACCESS_LOG=1` makes the generated server write one `log` line per request it counts: method, path
+(control bytes replaced), kind, status and time in milliseconds. When the request carries a valid W3C
+`traceparent` header the line also has its trace id as `trace`. An outgoing call does not send the header by
+itself. A server function passes it on explicitly:
+`client.SetTraceParent(ssr.Header(ssr.Request(), "traceparent"))`. `SetTraceParent` copies the value, returns
+false for a value that is not a `traceparent` (the header is then left out) and removes the header for `""`.
+The header stays on the client until it is changed, so use one client per request, not a shared one.
 
 ## Generated server
 

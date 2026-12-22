@@ -47,7 +47,9 @@ done
     exit 1
 }
 
-file=dist/public/index.js
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
+file=dist/public/$jsname
 size=$(wc -c <"$file" | tr -d ' ')
 echo "size ok: $([ "$size" -gt 2000 ] && echo yes || echo no)"
 
@@ -61,7 +63,7 @@ part() {
     label=$1
     want=$2
     shift 2
-    code=$(curl -s -o got.out -w '%{http_code}' "$@" "$url/index.js")
+    code=$(curl -s -o got.out -w '%{http_code}' "$@" "$url/$jsname")
     if [ "$want" = none ]; then
         echo "$label: $code"
     elif cmp -s got.out want.out; then
@@ -72,30 +74,30 @@ part() {
 }
 
 echo "== whole file"
-hdr Accept-Ranges "$url/index.js"
-last=$(hdr Last-Modified "$url/index.js" | sed 's/^  //')
+hdr Accept-Ranges "$url/$jsname"
+last=$(hdr Last-Modified "$url/$jsname" | sed 's/^  //')
 [ -n "$last" ] && echo "has Last-Modified" || echo "no Last-Modified"
 
 echo "== ranges"
 head -c 10 "$file" >want.out
 part "first ten bytes" want -H 'Range: bytes=0-9'
-hdr Content-Range -H 'Range: bytes=0-9' "$url/index.js" | sed "s|/$size|/SIZE|"
+hdr Content-Range -H 'Range: bytes=0-9' "$url/$jsname" | sed "s|/$size|/SIZE|"
 head -c 100 "$file" | tail -c 50 >want.out
 part "middle" want -H 'Range: bytes=50-99'
 tail -c 5 "$file" >want.out
 part "suffix" want -H 'Range: bytes=-5'
-hdr Content-Range -H 'Range: bytes=-5' "$url/index.js" | sed "s|$((size - 5))-$((size - 1))/$size|LAST5/SIZE|"
+hdr Content-Range -H 'Range: bytes=-5' "$url/$jsname" | sed "s|$((size - 5))-$((size - 1))/$size|LAST5/SIZE|"
 tail -c +101 "$file" >want.out
 part "open ended" want -H 'Range: bytes=100-'
 cp "$file" want.out
 part "end past the file" want -H "Range: bytes=0-$((size + 1000))"
-hdr Content-Range -H "Range: bytes=$((size - 3))-$((size + 50))" "$url/index.js" | sed "s|$((size - 3))-$((size - 1))/$size|LAST3/SIZE|"
+hdr Content-Range -H "Range: bytes=$((size - 3))-$((size + 50))" "$url/$jsname" | sed "s|$((size - 3))-$((size - 1))/$size|LAST3/SIZE|"
 head -c 20 "$file" >want.out
 part "twenty bytes" want -H 'Range: bytes=0-19'
 
 echo "== unsatisfiable"
 part "start past the end" none -H "Range: bytes=$size-"
-hdr Content-Range -H "Range: bytes=$size-" "$url/index.js" | sed "s|/$size|/SIZE|"
+hdr Content-Range -H "Range: bytes=$size-" "$url/$jsname" | sed "s|/$size|/SIZE|"
 part "zero suffix" none -H 'Range: bytes=-0'
 
 echo "== ignored"
@@ -115,9 +117,9 @@ part "entity tag" want -H 'Range: bytes=0-9' -H 'If-Range: "abc"'
 echo "== compression"
 head -c 10 "$file" >want.out
 part "range with gzip accepted" want -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9'
-hdr Content-Encoding -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9' "$url/index.js"
+hdr Content-Encoding -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9' "$url/$jsname"
 echo "== head"
-hdr Content-Range -X HEAD -H 'Range: bytes=0-9' "$url/index.js" | sed "s|/$size|/SIZE|"
+hdr Content-Range -X HEAD -H 'Range: bytes=0-9' "$url/$jsname" | sed "s|/$size|/SIZE|"
 echo "== page"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-9' "$url/")
 echo "page with Range: $code"

@@ -54,14 +54,28 @@ run migrate status
 unset DEMO_DATABASE_URL
 [ -f env.db ] && echo "env.db exists"
 run migrate sideways
-run migrate status --database=mysql://u@h/db
-run migrate status --database=mysql://u:hidden@h/db
+run migrate status --database=oracle://u@h/db
+run migrate status --database=oracle://u:hidden@h/db
+run migrate status --database=mysql://u:hidden@127.0.0.1:1/db
 run check .
 rm -f migrations/001_users.down.sql
 run migrate up
 run migrate down
 run migrate down
 run migrate down
+
+mkdir "$work/held"
+mv migrations/002_* migrations/003_* "$work/held"
+printf 'CREATE TABLE tail_t (id INTEGER);\n' >migrations/004_tail.sql
+printf 'DROP TABLE tail_t;\n' >migrations/004_tail.down.sql
+run migrate up --database=sqlite:late.db
+mv "$work/held"/* migrations
+run migrate status --database=sqlite:late.db
+run migrate up --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate status --database=sqlite:late.db
 
 cp -R "$root/tests/$lang/api/_tools" "$work/bare"
 cd "$work/bare" || exit 1

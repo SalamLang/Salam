@@ -1371,6 +1371,8 @@ if want tools; then
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
     add_job script "tools/en/project-features" "tools/bash/test-project-features.sh" "en" "tests/en/tools/project_features.out"
     add_job script "tools/fa/project-features" "tools/bash/test-project-features.sh" "fa" "tests/fa/tools/project_features.out"
+    add_job script "tools/en/project-feature-files" "tools/bash/test-project-feature-files.sh" "en" "tests/en/tools/project_feature_files.out"
+    add_job script "tools/fa/project-feature-files" "tools/bash/test-project-feature-files.sh" "fa" "tests/fa/tools/project_feature_files.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     case "$(uname -s 2>/dev/null)" in
     Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;

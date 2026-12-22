@@ -1,0 +1,425 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import env
+import mem
+import net.http
+import net.router
+import net.tcp
+import os
+import str
+import sync
+import tls
+
+mut plain_tls_port := 0
+mut left_open := Vector {} as Vector<Peer>
+
+struct Peer:
+    pub secure: bool = false
+    pub plain: tcp.Conn = tcp.Conn {}
+    pub sealed: tls.Conn = tls.Conn {}
+end
+
+func size(ctx: i64):
+    n := http.BodyLen(ctx)
+    p := http.BodyBytes(ctx) as u8 *
+    mut sum := 0
+    repeat n in i:
+        sum = (sum * 31 + p[i] as int) % 1000003
+    end
+    http.Text(
+        ctx,
+        "len=" + n + " sum=" + sum + " spooled=" + http.Spooled(ctx) + " cl=" + http.Header(
+            ctx, "Content-Length"
+        ) + " te=" + http.Header(
+            ctx, "Transfer-Encoding"
+        ) + "."
+    )
+end
+
+func router_of(): router.Router:
+    mut r := router.NewRouter()
+    router.Post(r, "/size", size)
+    router.Post(r, "/tiny", size)
+    router.Get(r, "/size", size)
+    ret r
+end
+
+func serve_tls():
+    mut s := http.NewServer(plain_tls_port)
+    http.Use(s, router_of())
+    http.RunTLS(s, "tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+end
+
+func dial(secure: bool, port: int): Peer:
+    mut p := Peer { secure = secure }
+    if secure:
+        mut cfg := tls.NewConfig("localhost")
+        cfg.insecure_skip_verify = true
+        p.sealed = tls.Dial("127.0.0.1", port, cfg)
+        tcp.SetReadDeadline(tcp.ConnFromFd(tls.Fd(p.sealed)), 9000)
+    else:
+        p.plain = tcp.Dial("127.0.0.1", port)
+        tcp.SetReadDeadline(p.plain, 9000)
+    end
+    ret p
+end
+
+func send(p &: Peer, data: str):
+    if p.secure:
+        tls.Write(p.sealed, data)
+    else:
+        tcp.Write(p.plain, data)
+    end
+end
+
+func send_bytes(p &: Peer, data: void *, n: int):
+    if p.secure:
+        tls.WriteBytes(p.sealed, data, n)
+    else:
+        tcp.WriteBytes(p.plain, data, n)
+    end
+end
+
+func receive(p &: Peer): str:
+    if p.secure: ret tls.Read(p.sealed, 4096) end
+    ret tcp.Read(p.plain, 4096)
+end
+
+func hang_up(p &: Peer):
+    if p.secure:
+        tls.Close(p.sealed)
+    else:
+        tcp.Close(p.plain)
+    end
+end
+
+func read_all(p &: Peer): str:
+    mut all := ""
+    repeat 50:
+        part := receive(p)
+        if part.Len() == 0: break end
+        all += part
+    end
+    ret all
+end
+
+func read_until(p &: Peer, want: str): str:
+    mut all := ""
+    until not all.Includes(want):
+        part := receive(p)
+        if part.Len() == 0: break end
+        all += part
+    end
+    ret all
+end
+
+func summary(reply: str): str:
+    mut out := ""
+    mut at := str.IndexFrom(reply, "HTTP/1.1 ", 0)
+    until at >= 0:
+        if out.Len() > 0: out += " | " end
+        out += reply.Substr(at + 9, 3)
+        body := str.IndexFrom(reply, "\r\n\r\n", at)
+        next := str.IndexFrom(reply, "HTTP/1.1 ", at + 9)
+        if body >= 0:
+            stop := next >= 0 ? next : reply.Len()
+            if stop > body + 4: out += " " + reply.Substr(body + 4, stop - body - 4) end
+        end
+        at = next
+    end
+    if out.Len() == 0: ret "no response" end
+    ret out
+end
+
+func exchange(secure: bool, port: int, data: str): str:
+    mut p := dial(secure, port)
+    send(p, data)
+    out := summary(read_all(p))
+    hang_up(p)
+    ret out
+end
+
+func head(path: str): str:
+    ret "POST " + path + " HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+end
+
+func once(path: str): str:
+    ret head(path) + "Connection: close\r\n\r\n"
+end
+
+func repeated(what: str, times: int): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat times:
+        str.BufAppend(sb, what)
+    end
+    ret str.Clone(str.BufStr(sb))
+end
+
+func good(secure: bool, port: int):
+    println "one chunk:", exchange(secure, port, once("/size") + "5\r\nhello\r\n0\r\n\r\n")
+    println "many chunks:",
+        exchange(
+            secure,
+            port,
+            once("/size") +
+                "3;name=value\r\nhel\r\n2\r\nlo\r\n00A\r\n 0123456 \n\r\n0;last\r\nX-Sum: 1\r\nContent-Length: 99\r\n\r\n"
+        )
+    println "empty:", exchange(secure, port, once("/size") + "0\r\n\r\n")
+    println "value case:",
+        exchange(
+            secure,
+            port,
+            "POST /size HTTP/1.1\r\nHost: x\r\ntransfer-ENCODING: \t Chunked \r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n"
+        )
+
+    mut p := dial(secure, port)
+    send(p, once("/size") + "4\r\n")
+    zeros := mem.AllocateZeroed(4 as u64) as u8 *
+    zeros[0] = 97 as u8
+    zeros[2] = 98 as u8
+    send_bytes(p, zeros as void *, 4)
+    mem.Free(zeros as void *)
+    send(p, "\r\n0\r\n\r\n")
+    println "nul bytes:", summary(read_all(p))
+    hang_up(p)
+
+    mut slow := dial(secure, port)
+    text := once("/size") + "5;e=1\r\nhello\r\n1\r\n!\r\n0\r\nT: 1\r\n\r\n"
+    repeat text.Len() in i:
+        piece := text.Substr(i, 1)
+        send(slow, piece)
+        if i % 8 == 0: sync.SleepMs(2) end
+    end
+    println "byte by byte:", summary(read_all(slow))
+    hang_up(slow)
+
+    mut two := dial(secure, port)
+    send(
+        two,
+        head("/size") + "\r\n3\r\nabc\r\n0\r\n\r\nGET /size HTTP/1.1\r\nHost: x\r\n\r\n" +
+            head("/size") + "\r\n2\r\nxy\r\n0\r\n\r\n"
+    )
+    mut all := ""
+    until not all.Includes("len=2 "):
+        part := receive(two)
+        if part.Len() == 0: break end
+        all += part
+    end
+    println "pipelined:", summary(all)
+    send(
+        two, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlast"
+    )
+    println "same connection:", summary(read_all(two))
+    hang_up(two)
+
+    mut big := dial(secure, port)
+    send(big, once("/size"))
+    block := repeated("0123456789", 700)
+    repeat 40 in i:
+        send(big, "1b58\r\n" + block + "\r\n")
+        if i % 9 == 0: sync.SleepMs(20) end
+    end
+    send(big, "0\r\n\r\n")
+    println "large:", summary(read_all(big))
+    hang_up(big)
+    println "same bytes by length:",
+        exchange(
+            secure,
+            port,
+            "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 280000\r\nConnection: close\r\n\r\n" +
+                repeated(block, 40)
+        )
+
+    println "at the limit:",
+        exchange(secure, port, once("/tiny") + "6\r\nabcdef\r\n4\r\nghij\r\n0\r\n\r\n")
+    println "wire over, body under:",
+        exchange(
+            secure,
+            port,
+            once("/tiny") + "000000000000001;padding=yes\r\na\r\n1\r\nb\r\n0\r\nX: " +
+                repeated("y", 100) + "\r\n\r\n"
+        )
+    println "one over:", exchange(secure, port, once("/tiny") + "b\r\n")
+    println "over in two:", exchange(secure, port, once("/tiny") + "6\r\nabcdef\r\n5\r\n")
+
+    mut wait := dial(secure, port)
+    send(wait, head("/size") + "Expect: 100-continue\r\nConnection: close\r\n\r\n")
+    println "expect:", summary(read_until(wait, "100 Continue\r\n\r\n"))
+    send(wait, "2\r\nok\r\n0\r\n\r\n")
+    println "after it:", summary(read_all(wait))
+    hang_up(wait)
+end
+
+func refused(secure: bool, port: int, name: str, request: str):
+    println name, exchange(secure, port, request + "GET /size HTTP/1.1\r\nHost: x\r\n\r\n")
+end
+
+func bad(secure: bool, port: int):
+    start := "POST /size HTTP/1.1\r\nHost: x\r\n"
+    done := "\r\n\r\n0\r\n\r\n"
+    refused(secure, port, "length after coding:", head("/size") + "Content-Length: 5" + done)
+    refused(
+        secure,
+        port,
+        "length before coding:",
+        start + "Content-Length: 0\r\nTransfer-Encoding: chunked" + done
+    )
+    refused(secure, port, "huge length too:", head("/size") + "Content-Length: 999999999999" + done)
+    refused(secure, port, "gzip, chunked:", start + "Transfer-Encoding: gzip, chunked" + done)
+    refused(secure, port, "chunked twice:", start + "Transfer-Encoding: chunked, chunked" + done)
+    refused(secure, port, "two headers:", head("/size") + "Transfer-Encoding: chunked" + done)
+    refused(secure, port, "identity:", start + "Transfer-Encoding: identity" + done)
+    refused(secure, port, "no value:", start + "Transfer-Encoding:" + done)
+    refused(
+        secure,
+        port,
+        "http 1.0:",
+        "POST /size HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked" + done
+    )
+    refused(secure, port, "space before colon:", start + "Transfer-Encoding : chunked" + done)
+    refused(secure, port, "folded:", head("/size") + " X: 1" + done)
+    refused(secure, port, "bare newline in head:", head("/size") + "X: a\nContent-Length: 5" + done)
+    refused(secure, port, "no colon:", head("/size") + "garbage" + done)
+    refused(secure, port, "not hex:", once("/size") + "g\r\n")
+    refused(secure, port, "no digits:", once("/size") + "\r\n\r\n")
+    refused(secure, port, "signed:", once("/size") + "-1\r\n")
+    refused(secure, port, "0x:", once("/size") + "0x5\r\nhello\r\n0\r\n\r\n")
+    refused(secure, port, "leading space:", once("/size") + " 5\r\nhello\r\n0\r\n\r\n")
+    refused(secure, port, "trailing space:", once("/size") + "5 \r\nhello\r\n0\r\n\r\n")
+    refused(secure, port, "bare newline after size:", once("/size") + "5\nhello\r\n0\r\n\r\n")
+    refused(
+        secure, port, "bare newline in extension:", once("/size") + "5;a\nb\r\nhello\r\n0\r\n\r\n"
+    )
+    refused(secure, port, "data too long:", once("/size") + "3\r\nhello\r\n0\r\n\r\n")
+    refused(secure, port, "newline after data:", once("/size") + "5\r\nhello\n0\r\n\r\n")
+    refused(secure, port, "sixteen digits:", once("/size") + "0000000000000001\r\na\r\n0\r\n\r\n")
+    refused(secure, port, "overflow:", once("/size") + "ffffffffffffffffff\r\n")
+    refused(secure, port, "huge chunk:", once("/size") + "fffffffffffffff\r\n")
+    refused(secure, port, "long size line:", once("/size") + "1;" + repeated("a", 5000) + "\r\n")
+    refused(
+        secure,
+        port,
+        "extension flood:",
+        once("/size") + repeated(
+            "1;" + repeated("a", 4000) + "\r\nz\r\n", 16
+        ) + "1;" + repeated("a", 1600) + "\r\n"
+    )
+    refused(
+        secure,
+        port,
+        "long trailers:",
+        once("/size") + "0\r\n" + repeated("X-A: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n", 250)
+    )
+    refused(secure, port, "bad trailer:", once("/size") + "0\r\nbad trailer\r\n\r\n")
+    refused(secure, port, "folded trailer:", once("/size") + "0\r\nX: 1\r\n 2\r\n\r\n")
+    refused(secure, port, "bare newline at end:", once("/size") + "0\r\n\n")
+end
+
+func abandoned(secure: bool, port: int):
+    mut p := dial(secure, port)
+    send(p, once("/size") + "2000\r\n" + repeated("z", 6000))
+    sync.SleepMs(300)
+    hang_up(p)
+    mut q := dial(secure, port)
+    send(q, once("/size") + "5\r\nab")
+    hang_up(q)
+end
+
+func stalled(secure: bool, port: int):
+    mut slow := Vector {} as Vector<Peer>
+    defer slow.Free()
+    repeat secure ? 4 : 16:
+        mut p := dial(secure, port)
+        send(p, once("/size") + "8\r\n1")
+        slow.Push(p)
+    end
+    sync.SleepMs(300)
+    println "with open bodies:", exchange(secure, port, once("/size") + "1\r\nq\r\n0\r\n\r\n")
+    mut done := 0
+    repeat slow.Len() in i:
+        mut p := slow.Get(i)
+        send(p, "1111111\r\n0\r\n\r\n")
+        slow.Set(i, p)
+    end
+    repeat slow.Len() in i:
+        mut p := slow.Get(i)
+        if read_all(p).Includes("len=8 "): done++ end
+        hang_up(p)
+    end
+    println "all finished:", done == slow.Len()
+
+    mut last := dial(secure, port)
+    send(last, once("/size") + "2000\r\n" + repeated("z", 6000))
+    left_open.Push(last)
+end
+
+func run(name: str, secure: bool, port: int):
+    println "== " + name
+    good(secure, port)
+    bad(secure, port)
+    abandoned(secure, port)
+    stalled(secure, port)
+end
+
+func start_tls(): int:
+    plain_tls_port = tcp.FreePort()
+    _ := spawn(serve_tls)
+    println "tls up:", tcp.WaitListening("127.0.0.1", plain_tls_port, 5000)
+    println exchange(
+        true, plain_tls_port, "GET /size HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    ret plain_tls_port
+end
+
+func start_plain(): int:
+    mut s := http.NewServer(0)
+    http.Use(s, router_of())
+    port := http.RunBackgroundPort(s)
+    println "plain up:", port > 0
+    println exchange(false, port, "GET /size HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    ret port
+end
+
+func main:
+    dir := os.TempDir() + "/salam_http_chunked_en"
+    os.RemoveAll(dir)
+    os.MkdirAll(dir)
+    http.SetSpoolDir(dir)
+    http.SetSpoolThreshold(4096)
+    http.SetRouteMaxBody("/tiny", 10)
+    http.SetKeepAliveIdle(4000)
+
+    events := start_plain()
+    events_tls := start_tls()
+    env.Set("SALAM_HTTP_EVENTS", "0")
+    blocking := start_plain()
+    blocking_tls := start_tls()
+
+    run("events", false, events)
+    run("events tls", true, events_tls)
+    run("blocking", false, blocking)
+    run("blocking tls", true, blocking_tls)
+    repeat left_open.Len() in i:
+        mut p := left_open.Get(i)
+        line := summary(read_all(p))
+        println "stalled body is ended:", line == "408" or line == "no response"
+        hang_up(p)
+    end
+    left_open.Free()
+    sync.SleepMs(1000)
+    println "files left:", os.ListDir(dir).Len()
+    os.RemoveAll(dir)
+    ret 0
+end

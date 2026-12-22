@@ -1,0 +1,69 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import mem
+import graphql
+import rpc
+import str
+import encoding.value
+
+const THREADS := 6
+const ROUNDS := 300
+
+mut bad := null as i64*
+mut schema := graphql.Schema {}
+
+func echo(slot: i64):
+    graphql.ResolveInt(slot, graphql.ArgInt(slot, "n"))
+end
+
+func double(slot: i64):
+    rpc.ReplyInt(slot, rpc.CallParamInt(slot, "n", 0) * 2)
+end
+
+func worker(arg: i64*):
+    t := arg[0]
+    repeat ROUNDS in i:
+        n := t * 100000 + (i as i64)
+        mut p := value.NewValueObject()
+        value.ObjectSet(p, "n", value.ValueInt(n))
+        resp := rpc.Invoke(rpc.NewRequest("double", p, n))
+        if resp.is_error or value.AsInt(resp.result) != n * 2: atomic_add(bad, 1 as i64) end
+        query := "{ echo(n: " + str.FromInt(n) + ") }"
+        out := graphql.ResultToJSON(graphql.Run(schema, query))
+        want := "{\"data\": {\"echo\": " + str.FromInt(n) + "}}"
+        if out != want: atomic_add(bad, 1 as i64) end
+    end
+end
+
+func main:
+    bad = mem.AllocateZeroed(8 as u64) as i64*
+    mut err := graphql.NewError(graphql.ERR_SYNTAX, "")
+    schema = graphql.ParseSchema("type Query { echo(n: Int!): Int! }", err)
+    _ := graphql.SetResolver(schema, "Query", "echo", echo)
+    rpc.Register("double", double)
+    args := mem.Allocate((THREADS * 8) as u64) as i64*
+    mut hs := Vector {} as Vector<i64>
+    repeat THREADS in t:
+        args[t] = t as i64
+        hs.Push(spawn(worker, ((args as i64) + (t * 8) as i64) as i64*))
+    end
+    repeat THREADS in t:
+        join(hs.Get(t))
+    end
+    println "threads:", THREADS, "wrong results:", atomic_load(bad)
+    mem.Free(bad as void*)
+    mem.Free(args as void*)
+end

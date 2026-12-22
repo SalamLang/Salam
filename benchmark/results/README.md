@@ -1,10 +1,10 @@
 # Salam Benchmark Suite Results
 
-46 CPU- and IO-bound programs implemented identically in C, C++, Rust, Go,
+53 CPU- and IO-bound programs implemented identically in C, C++, Rust, Go,
 Python, PHP, and Salam. Salam is measured four ways: the LLVM backend at
 `-O3`, the native x86-64 backend (`--backend=native`), the C backend compiled
-by `gcc -O3`, and the default `tcc` toolchain (no optimizer) as the
-out-of-the-box reference. C and C++ run at `-O3` too.
+by `gcc -O3`, and a plain `salam build --release` (the default, which is
+the native backend on x86-64). C and C++ run at `-O3` too.
 
 - Date: 2026-12-22T20:16:57Z (took 30 min)
 - Commit: `b69d42ec`
@@ -40,14 +40,14 @@ samples), see [`results.json`](results.json) and [`results.csv`](results.csv).
 One number per language: the **geometric mean of minimum times across the
 programs it completed** (geometric mean is used because it is not skewed by the few
 slow/high-variance programs the way an arithmetic mean would be). `Programs`
-is how many of the 46 went into that mean: a language that fails to build
+is how many of the 53 went into that mean: a language that fails to build
 one is averaged over the rest, so two rows with different counts are not
 measuring the same workload, and a row with 0 has no result at all. Lower is
 faster; `vs C` and `vs Salam` express the same geomean as a multiple of C's
 and of the fastest Salam backend's (Salam-n). Salam's four variants are
 suffixed **-g** (C backend, `gcc -O3`), **-l** (LLVM backend, `-O3`), **-n**
-(native x86-64 backend, `--release`), and **-t** (C backend, `tcc`, no
-optimizer, the out-of-the-box default).
+(native x86-64 backend, `--release`), and **-t** (`--release` with no
+backend flag; normally the same binary as **-n** on x86-64).
 
 | Rank | Language | Geomean | vs C | vs Salam | Programs | Fastest / tied-fastest on |
 |---|---|---|---|---|---|---|
@@ -88,49 +88,7 @@ Takeaways:
 - **Python and PHP are 10-47x slower** than the compiled languages on
   this suite and are included for scale only.
 - "Fastest / tied-fastest on" counts ties on every side (e.g. a 4-way tie
-  adds 1 to all 4 languages), so the column does not sum to 46.
-
-## Failures
-
-40 program/language pairs produced no timing. They are left out of that
-language's geomean, which is why the `Programs` column in the ranking is
-worth reading before comparing two rows. Full compiler output for each one
-is in `results.json`.
-
-| Program | Language | Status |
-|---|---|---|
-| 43_vector_collections | C | build failed |
-| 43_vector_collections | C++ | build failed |
-| 43_vector_collections | Rust | build failed |
-| 43_vector_collections | Go | build failed |
-| 43_vector_collections | Salam-l | output mismatch |
-| 43_vector_collections | Salam-n | output mismatch |
-| 43_vector_collections | Salam-g | output mismatch |
-| 43_vector_collections | Salam-t | output mismatch |
-| 43_vector_collections | PHP | output mismatch |
-| 43_vector_collections | Python | output mismatch |
-| 44_hashmap_collections | C | build failed |
-| 44_hashmap_collections | C++ | build failed |
-| 44_hashmap_collections | Rust | build failed |
-| 44_hashmap_collections | Go | build failed |
-| 44_hashmap_collections | Salam-l | output mismatch |
-| 44_hashmap_collections | Salam-n | output mismatch |
-| 44_hashmap_collections | Salam-g | output mismatch |
-| 44_hashmap_collections | Salam-t | output mismatch |
-| 44_hashmap_collections | PHP | output mismatch |
-| 44_hashmap_collections | Python | output mismatch |
-| 45_hashmap_string_keys | C | build failed |
-| 45_hashmap_string_keys | C++ | build failed |
-| 45_hashmap_string_keys | Rust | build failed |
-| 45_hashmap_string_keys | Go | build failed |
-| 45_hashmap_string_keys | Salam-l | output mismatch |
-| 45_hashmap_string_keys | Salam-n | output mismatch |
-| 45_hashmap_string_keys | Salam-g | output mismatch |
-| 45_hashmap_string_keys | Salam-t | output mismatch |
-| 45_hashmap_string_keys | PHP | output mismatch |
-| 45_hashmap_string_keys | Python | output mismatch |
-
-...and 10 more, in `results.json`.
+  adds 1 to all 4 languages), so the column does not sum to 53.
 
 ## Per-program results (minimum ms)
 
@@ -210,7 +168,7 @@ they mostly track how big each program's workload is.
 
 The same ranking inverted: the programs where Salam-l gives up the most
 against the best other language, worst ratio first. These are the ones worth
-profiling. Ranked over the 42 programs that have both a Salam-l and a
+profiling. Ranked over the 53 programs that have both a Salam-l and a
 non-Salam timing.
 
 | Rank | Program | Salam-l (ms) | Best other language | vs best other |

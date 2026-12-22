@@ -105868,9 +105868,9 @@ mut stmts := SplitStatementsFor(c.Kind(), step.up)
 defer _FreeStatements(stmts)
 n := stmts.Len()
 stmts.Push(
-"INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
+"INSERT INTO " + m.table + " (version, name, applied_at, seq) SELECT " + conv.FormatInt(
 step.version as i64
-) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
+) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP, COALESCE(MAX(seq), 0) + 1 FROM " + m.table
 )
 ret _RunGuarded(m, c, step, stmts, n)
 end
@@ -105924,6 +105924,12 @@ end
 _release(r)
 ret out
 end
+func _LastApplied(m: Migrator, c: dyn Connection, above: int): int:
+ret QueryInt(
+c,
+"SELECT version FROM " + m.table + " WHERE version > " + conv.FormatInt(above as i64) + " ORDER BY seq DESC, version DESC LIMIT 1"
+)
+end
 func _Has(v: Vector<int>, x: int): bool:
 repeat v.Len() in i:
 if v.Get(i) == x:
@@ -105931,6 +105937,26 @@ ret true
 end
 end
 ret false
+end
+func _RollbackVersion(m: Migrator, c: dyn Connection, at: int): bool:
+mut i := m.items.Len() - 1
+until i >= 0:
+step := m.items.Get(i)
+if step.version == at:
+ret _ApplyDown(m, c, step)
+end
+i--
+end
+ret false
+end
+func _HasSeq(m: Migrator, c: dyn Connection): bool:
+r := c.Query("SELECT seq FROM " + m.table + " WHERE 1 = 0")
+ok := r.Ok()
+if ok:
+r.Close()
+end
+_release(r)
+ret ok
 end
 func _LockName(m: Migrator): str:
 ret "salam_migrate_" + m.table
@@ -106005,13 +106031,13 @@ end
 moved++
 idx = _NextUp(m, c, target)
 end
-mut at := SchemaVersion(m, c)
+mut at := _LastApplied(m, c, target)
 until at > target:
-if not Rollback(m, c):
+if not _RollbackVersion(m, c, at):
 ret moved
 end
 moved++
-at = SchemaVersion(m, c)
+at = _LastApplied(m, c, target)
 end
 ret moved
 end
@@ -106144,9 +106170,15 @@ end
 @en "EnsureTable"
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
-rc := c.Exec(
-"CREATE TABLE IF NOT EXISTS " + m.table + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+mut rc := c.Exec(
+"CREATE TABLE IF NOT EXISTS " + m.table + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL, seq INTEGER)"
 )
+if rc == 0 and not _HasSeq(m, c):
+rc = c.Exec("ALTER TABLE " + m.table + " ADD COLUMN seq INTEGER")
+if rc == 0:
+rc = c.Exec("UPDATE " + m.table + " SET seq = version WHERE seq IS NULL")
+end
+end
 if rc == 0 and c.Kind() == MYSQL:
 ret c.Exec(
 "CREATE TABLE IF NOT EXISTS " + _StartedTable(m) + " (version INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, started_at VARCHAR(40) NOT NULL)"
@@ -106180,6 +106212,12 @@ pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
 pub func SchemaVersion(m: Migrator, c: dyn Connection): int:
 EnsureTable(m, c)
 ret QueryInt(c, "SELECT COALESCE(MAX(version), 0) FROM " + m.table)
+end
+@en "LastApplied"
+@fa "آخرین اعمال شده"
+pub func LastApplied(m: Migrator, c: dyn Connection): int:
+EnsureTable(m, c)
+ret _LastApplied(m, c, 0)
 end
 @en "IsApplied"
 @fa "اعمال شده"
@@ -106221,19 +106259,11 @@ end
 @en "Rollback"
 @fa "بازگردانی"
 pub func Rollback(m: Migrator, c: dyn Connection): bool:
-at := SchemaVersion(m, c)
+at := LastApplied(m, c)
 if at == 0:
 ret false
 end
-mut i := m.items.Len() - 1
-until i >= 0:
-step := m.items.Get(i)
-if step.version == at:
-ret _ApplyDown(m, c, step)
-end
-i--
-end
-ret false
+ret _RollbackVersion(m, c, at)
 end
 @en "MigrateTo"
 @fa "مهاجرت به"
@@ -151221,6 +151251,7 @@ func objc_msgSend(receiver: void*, selector: void*): void*
 func mach_absolute_time(): u64
 func mach_continuous_time(): u64
 func mach_timebase_info(info: void*): int
+func sysctlbyname(name: str, oldp: void*, oldlenp: void*, newp: void*, newlen: usize): int
 end
 mut _mac_watch := 0
 mut _mac_flags := 0
@@ -151265,7 +151296,7 @@ if slept > _mac_slept + (1500 as i64):
 _mac_flags |= _SLEEP | _WAKE
 end
 _mac_slept = slept
-_mac_flags |= _POWER | _THERMAL | _DISPLAYS | _DRIVES
+_mac_flags |= _POWER | _THERMAL | _DISPLAYS | _DRIVES | _MEMORY | _LOCALE | _ZONE
 end
 func _os_supported(): bool:
 ret true
@@ -151278,6 +151309,9 @@ Topic.Displays: _mac_screen_lib != null end
 Topic.Sleep: true end
 Topic.Wake: true end
 Topic.Drives: true end
+Topic.Memory: _os_memory() != MemoryPressure.Unknown end
+Topic.Locale: true end
+Topic.TimeZone: true end
 else: false end
 end
 end
@@ -151392,16 +151426,46 @@ func _os_seat(): int:
 ret -1
 end
 func _os_memory(): MemoryPressure:
-ret MemoryPressure.Unknown
+cell := mem.AllocateZeroed(8 as u64) as i32*
+size := mem.AllocateZeroed(8 as u64) as usize*
+size[0] = 4 as usize
+mut level := 0
+if sysctlbyname("kern.memorystatus_vm_pressure_level", cell as void*, size as void*, null, 0 as usize) == 0:
+level = cell[0]
+end
+mem.Free(cell as void*)
+mem.Free(size as void*)
+ret match level:
+1: MemoryPressure.Normal end
+2: MemoryPressure.Warning end
+4: MemoryPressure.Critical end
+else: MemoryPressure.Unknown end
+end
 end
 func _os_network(): int:
 ret -1
 end
 func _os_locale(): str:
+kind := objc_getClass("NSLocale")
+if kind == null:
 ret str.Clone("")
 end
-func _os_zone(): str:
+send := (&objc_msgSend) as extern func (void*, void*) void* current := send(kind, sel_registerName("autoupdatingCurrentLocale"))
+if current == null:
 ret str.Clone("")
+end
+ident := send(current, sel_registerName("localeIdentifier"))
+if ident == null:
+ret str.Clone("")
+end
+raw := send(ident, sel_registerName("UTF8String"))
+if raw == null:
+ret str.Clone("")
+end
+ret str.Clone(raw as str)
+end
+func _os_zone(): str:
+ret os.RealPath("/etc/localtime")
 end
 end
 package system

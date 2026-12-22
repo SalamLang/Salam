@@ -59,6 +59,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut events := 0
     mut closes := 0
     mut busy := false
+    mut filter_sent := ""
 end
 
 func check(name: str, ok: bool):
@@ -192,6 +193,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         prop(d, "Name", dbus.String(name))
         prop(d, "Paired", dbus.Bool(paired))
         prop(d, "Connected", dbus.Bool(false))
+        mut kinds := none()
+        kinds.Push(dbus.String(address == strap ? "0000180D" + base : "0000180f" + base))
+        prop(d, "UUIDs", dbus.Array("s", kinds))
         if rssi != 0:
             prop(d, "RSSI", dbus.Int16(rssi as i16))
         end
@@ -359,6 +363,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 reply(fd, m, none())
                 break
             end
+            "SetDiscoveryFilter":
+                if m.body.Get(0).Has("UUIDs"):
+                    try:
+                        wanted := try m.body.Get(0).Get("UUIDs")
+                        list := wanted.Strings()
+                        if list.Len() == 1:
+                            filter_sent = str.Clone(list.Get(0))
+                        end
+                        list.Free()
+                    catch e:
+                        println "FAIL filter", e.message
+                    end
+                end
+                reply(fd, m, none())
+                break
+            end
             "Get": reply(fd, m, one(dbus.Variant(dbus.Uint16(185 as u16)))) break end
             "ReadValue": read_value(fd, m) break end
             "WriteValue": written(fd, m) break end
@@ -491,6 +511,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         all.Free()
     end
 
+    func services(text: str): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        if text != "":
+            out.Push(text)
+        end
+        ret out
+    end
+
     func seen(): int:
         all := device.BluetoothDevices()
         n := all.Len()
@@ -516,6 +544,15 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         free_devices(found)
         check("stop", device.StopBluetoothScan() and not device.IsScanningBluetooth())
+        check("bad filters", not ble.ScanServices(services(""), 5) and not ble.ScanServices(services("zz"), 5) and not ble.ScanServices(services("180d"), 0))
+        check("filtered scan", ble.ScanServices(services("180d"), 30) and device.IsScanningBluetooth())
+        _one := settle((): ret seen() >= 1 end)
+        time.Sleep(60)
+        only := device.BluetoothDevices()
+        check("one found", only.Len() == 1 and only.Get(0).id == strap)
+        free_devices(only)
+        check("filter sent", filter_sent == "0000180d" + base)
+        check("stop filtered", device.StopBluetoothScan() and not device.IsScanningBluetooth())
         check("short scan", device.ScanBluetooth(1))
         check("scan ends by itself", settle((): ret not device.IsScanningBluetooth() end))
     end
@@ -633,7 +670,7 @@ func main:
         close(listener)
         check("bus lost", settle((): ret device.BluetoothStatus() == device.BluetoothState.Unsupported end))
         mem.Free(address as void*)
-        check("count", passed == 79)
+        check("count", passed == 84)
     end
     check("no such id", not ble.Connect("") and ble.State("x") == ble.ConnectionState.Disconnected)
     println passed > 0 ? "ble ok" : "nothing ran"

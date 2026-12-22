@@ -1,0 +1,541 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ort
+
+import mem
+import os
+import os.dl
+import str
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+end
+
+const _O_CREATE_ENV := 3
+const _O_CREATE_SESSION := 7
+const _O_RUN := 9
+const _O_CREATE_SESSION_OPTIONS := 10
+const _O_SET_GRAPH_OPT := 23
+const _O_SET_INTRA_THREADS := 24
+const _O_INPUT_COUNT := 30
+const _O_OUTPUT_COUNT := 31
+const _O_INPUT_TYPE_INFO := 33
+const _O_OUTPUT_TYPE_INFO := 34
+const _O_INPUT_NAME := 36
+const _O_OUTPUT_NAME := 37
+const _O_CREATE_TENSOR_WITH_DATA := 49
+const _O_GET_TENSOR_DATA := 51
+const _O_CAST_TYPE_INFO := 55
+const _O_ELEMENT_TYPE := 60
+const _O_DIMS_COUNT := 61
+const _O_GET_DIMS := 62
+const _O_TYPE_AND_SHAPE := 65
+const _O_CREATE_CPU_MEMORY_INFO := 69
+const _O_ALLOCATOR_FREE := 76
+const _O_DEFAULT_ALLOCATOR := 78
+const _O_RELEASE_ENV := 92
+const _O_RELEASE_STATUS := 93
+const _O_RELEASE_MEMORY_INFO := 94
+const _O_RELEASE_SESSION := 95
+const _O_RELEASE_VALUE := 96
+const _O_RELEASE_TYPE_INFO := 98
+const _O_RELEASE_SHAPE_INFO := 99
+const _O_RELEASE_SESSION_OPTIONS := 100
+const _O_GET_ERROR_MESSAGE := 2
+const _O_GET_AVAILABLE_PROVIDERS := 125
+const _O_RELEASE_AVAILABLE_PROVIDERS := 126
+const _O_CUDA_V2 := 204
+const _O_CREATE_CUDA_OPTIONS := 205
+const _O_UPDATE_CUDA_OPTIONS := 206
+const _O_RELEASE_CUDA_OPTIONS := 208
+const _O_APPEND_PROVIDER := 216
+
+mut _n_lib := null as void*
+mut _n_table := null as size*
+mut _n_env := 0 as size
+mut _n_scratch := null as size*
+mut _n_state := 0
+mut _n_why := ""
+mut _n_ver := ""
+
+func _n_proc(lib: void*, name: str): void*:
+    if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+        ret GetProcAddress(lib, name)
+    else:
+        ret dl.Sym(lib, name)
+    end
+end
+
+func _n_open(name: str): void*:
+    if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+        ret LoadLibraryA(name)
+    else:
+        ret dl.Open(name)
+    end
+end
+
+func _n_candidates(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    set := os.Env("SALAM_ONNXRUNTIME")
+    if set.Len() > 0:
+        out.Push(set)
+    else:
+        mem.Free(set as void*)
+    end
+    if SALAM_OS_MAC:
+        out.Push(str.Clone("libonnxruntime.dylib"))
+    else SALAM_OS_WINDOWS:
+        out.Push(str.Clone("onnxruntime.dll"))
+    else:
+        out.Push(str.Clone("libonnxruntime.so.1"))
+        out.Push(str.Clone("libonnxruntime.so"))
+    end
+    ret out
+end
+
+func _n_fn(i: int): void*:
+    ret _n_table[i] as void*
+end
+
+func _n_call(i: int, args: size[]): size:
+    ret dl.Call(_n_fn(i), args)
+end
+
+func _n_ptr(p: void*): size:
+    ret p as size
+end
+
+func _n_message(status: size): str:
+    msg := dl.Call(_n_fn(_O_GET_ERROR_MESSAGE), [status])
+    text := str.Clone(msg as void* as str)
+    _r := dl.Call(_n_fn(_O_RELEASE_STATUS), [status])
+    ret text
+end
+
+func _n_check(status: size): str:
+    if status == 0: ret "" end
+    ret _n_message(status)
+end
+
+func _n_out(): size:
+    ret _n_scratch as void* as size
+end
+
+func _n_init(): str:
+    if SALAM_OS_WINDOWS and size(size) == 4:
+        ret "32-bit Windows is not supported (onnxruntime uses stdcall there)"
+    end
+    if not SALAM_OS_WINDOWS and not dl.Supported():
+        ret "dynamic loading is not available in this build"
+    end
+    mut cands := _n_candidates()
+    mut lib := null as void*
+    each c in cands:
+        if lib == null:
+            lib = _n_open(c)
+        end
+    end
+    each c in cands:
+        mem.Free(c as void*)
+    end
+    cands.Free()
+    if lib == null:
+        ret "onnxruntime is not installed (set SALAM_ONNXRUNTIME to the path of libonnxruntime)"
+    end
+    base_fn := _n_proc(lib, "OrtGetApiBase")
+    if base_fn == null:
+        ret "the library has no OrtGetApiBase, it is not onnxruntime"
+    end
+    base := dl.Call(base_fn, [0 as size][: 0]) as void* as size*
+    get_api := base[0] as void*
+    ver_fn := base[1] as void*
+    mut level := 20
+    mut table := 0 as size
+    until level >= 17 and table == 0:
+        table = dl.Call(get_api, [level as size])
+        if table == 0: level-- end
+    end
+    if table == 0:
+        ret "this onnxruntime is older than 1.17"
+    end
+    _n_ver = str.Clone(dl.Call(ver_fn, [0 as size][: 0]) as void* as str)
+    _n_lib = lib
+    _n_table = table as void* as size*
+    _n_scratch = mem.AllocateZeroed(256 as u64) as size*
+    st := _n_call(_O_CREATE_ENV, [3 as size, "salam" as void* as size, _n_out()])
+    why := _n_check(st)
+    if why != "": ret why end
+    _n_env = _n_scratch[0]
+    ret ""
+end
+
+func _n_ready(): str:
+    if _n_state == 0:
+        why := _n_init()
+        if why == "":
+            _n_state = 1
+        else:
+            _n_state = 2
+            _n_why = why
+        end
+    end
+    if _n_state == 2: ret _n_why end
+    ret ""
+end
+
+func _n_version(): str:
+    ret str.Clone(_n_ver)
+end
+
+func _n_providers(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    cnt := mem.AllocateZeroed(16 as u64)
+    arr_slot := _n_out()
+    st := _n_call(_O_GET_AVAILABLE_PROVIDERS, [arr_slot, cnt as size])
+    if st != 0:
+        _r := _n_message(st)
+        mem.Free(cnt)
+        ret out
+    end
+    arr := _n_scratch[0] as void* as size*
+    n := (cnt as i32*)[0]
+    mut i := 0
+    until i < n:
+        out.Push(str.Clone(arr[i] as void* as str))
+        i++
+    end
+    _r2 := _n_call(_O_RELEASE_AVAILABLE_PROVIDERS, [arr as void* as size, n as size])
+    mem.Free(cnt)
+    ret out
+end
+
+func _n_session_free(handle: void*):
+    if handle != null and _n_state == 1:
+        _r := _n_call(_O_RELEASE_SESSION, [handle as size])
+    end
+end
+
+func _n_session_path(path: str): void*:
+    if SALAM_OS_WINDOWS:
+        n := path.Len()
+        wide := mem.AllocateZeroed(((n + 1) * 4) as u64) as u16*
+        mut i := 0
+        mut k := 0
+        until i < n:
+            c := path[i] as int
+            mut cp := c
+            if c >= 240 and i + 3 < n:
+                cp = ((c & 7) << 18) | ((path[i + 1] as int & 63) << 12) | ((path[i +
+                    2] as int & 63) << 6) | (path[i +
+                    3] as int & 63)
+                i += 3
+            else c >= 224 and i + 2 < n:
+                cp = ((c & 15) << 12) | ((path[i + 1] as int & 63) << 6) | (path[i + 2] as int & 63)
+                i += 2
+            else c >= 192 and i + 1 < n:
+                cp = ((c & 31) << 6) | (path[i + 1] as int & 63)
+                i++
+            end
+            if cp >= 65536:
+                v := cp - 65536
+                wide[k] = (55296 + (v >> 10)) as u16
+                wide[k + 1] = (56320 + (v & 1023)) as u16
+                k += 2
+            else:
+                wide[k] = cp as u16
+                k++
+            end
+            i++
+        end
+        ret wide as void*
+    end
+    ret path as void*
+end
+
+func _n_describe(sess: size, is_input: bool, i: int, info &: Info): str:
+    mut name_fn := _O_OUTPUT_NAME
+    mut type_fn := _O_OUTPUT_TYPE_INFO
+    if is_input:
+        name_fn = _O_INPUT_NAME
+        type_fn = _O_INPUT_TYPE_INFO
+    end
+    st := _n_call(_O_DEFAULT_ALLOCATOR, [_n_out()])
+    why := _n_check(st)
+    if why != "": ret why end
+    alloc := _n_scratch[0]
+    st1 := _n_call(name_fn, [sess, i as size, alloc, _n_out()])
+    why1 := _n_check(st1)
+    if why1 != "": ret why1 end
+    namep := _n_scratch[0]
+    info.name = str.Clone(namep as void* as str)
+    _fr := _n_call(_O_ALLOCATOR_FREE, [alloc, namep])
+    st2 := _n_call(type_fn, [sess, i as size, _n_out()])
+    why2 := _n_check(st2)
+    if why2 != "": ret why2 end
+    ti := _n_scratch[0]
+    st3 := _n_call(_O_CAST_TYPE_INFO, [ti, _n_out()])
+    tsi := _n_scratch[0]
+    if st3 != 0 or tsi == 0:
+        if st3 != 0: _r := _n_message(st3) end
+        info.dtype = 0
+        _r2 := _n_call(_O_RELEASE_TYPE_INFO, [ti])
+        ret ""
+    end
+    _s4 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out()])
+    info.dtype = (_n_scratch as i32*)[0]
+    _s5 := _n_call(_O_DIMS_COUNT, [tsi, _n_out()])
+    rank := _n_scratch[0] as int
+    if rank > 0:
+        dims := mem.AllocateZeroed((rank * 8) as u64) as i64*
+        _s6 := _n_call(_O_GET_DIMS, [tsi, dims as void* as size, rank as size])
+        mut d := 0
+        until d < rank:
+            info.shape.Push(dims[d])
+            d++
+        end
+        mem.Free(dims as void*)
+    end
+    _r3 := _n_call(_O_RELEASE_TYPE_INFO, [ti])
+    ret ""
+end
+
+func _n_append(opts: size, norm: str, device_id: int): str:
+    if norm == "cpu": ret "" end
+    if norm == "cuda":
+        st := _n_call(_O_CREATE_CUDA_OPTIONS, [_n_out()])
+        why := _n_check(st)
+        if why != "": ret why end
+        cuda := _n_scratch[0]
+        keys := mem.AllocateZeroed(16 as u64) as size*
+        vals := mem.AllocateZeroed(16 as u64) as size*
+        keys[0] = "device_id" as void* as size
+        id_text := str.FromInt(device_id as i64)
+        vals[0] = id_text as void* as size
+        _u := _n_call(
+            _O_UPDATE_CUDA_OPTIONS, [cuda, keys as void* as size, vals as void* as size, 1 as size]
+        )
+        st2 := _n_call(_O_CUDA_V2, [opts, cuda])
+        _rl := _n_call(_O_RELEASE_CUDA_OPTIONS, [cuda])
+        mem.Free(keys as void*)
+        mem.Free(vals as void*)
+        mem.Free(id_text as void*)
+        ret _n_check(st2)
+    end
+    mut name := ""
+    if norm == "coreml": name = "CoreML" end
+    if norm == "nnapi": name = "NNAPI" end
+    if norm == "directml": name = "DML" end
+    if norm == "openvino": name = "OpenVINO" end
+    if norm == "qnn": name = "QNN" end
+    if norm == "xnnpack": name = "XNNPACK" end
+    st3 := _n_call(
+        _O_APPEND_PROVIDER, [opts, name as void* as size, 0 as size, 0 as size, 0 as size]
+    )
+    ret _n_check(st3)
+end
+
+func _n_load(path: str, want: Vector<str>, device_id: int, threads: int): Session throw:
+    st := _n_call(_O_CREATE_SESSION_OPTIONS, [_n_out()])
+    why := _n_check(st)
+    if why != "": throw _fail(why).OwnMessage() end
+    opts := _n_scratch[0]
+    if threads > 0:
+        _t := _n_call(_O_SET_INTRA_THREADS, [opts, threads as size])
+    end
+    _g := _n_call(_O_SET_GRAPH_OPT, [opts, 99 as size])
+    mut bad := ""
+    each w in want:
+        if bad == "":
+            bad = _n_append(opts, w, device_id)
+        end
+    end
+    if bad != "":
+        _ro := _n_call(_O_RELEASE_SESSION_OPTIONS, [opts])
+        throw _fail("cannot enable an execution provider: " + bad).OwnMessage()
+    end
+    wpath := _n_session_path(path)
+    st2 := _n_call(_O_CREATE_SESSION, [_n_env, wpath as size, opts, _n_out()])
+    if SALAM_OS_WINDOWS:
+        mem.Free(wpath)
+    end
+    _ro2 := _n_call(_O_RELEASE_SESSION_OPTIONS, [opts])
+    why2 := _n_check(st2)
+    if why2 != "": throw _fail("cannot load " + path + ": " + why2).OwnMessage() end
+    sess := _n_scratch[0]
+    mut s := Session { handle = sess as void* }
+    _c1 := _n_call(_O_INPUT_COUNT, [sess, _n_out()])
+    ni := _n_scratch[0] as int
+    _c2 := _n_call(_O_OUTPUT_COUNT, [sess, _n_out()])
+    no := _n_scratch[0] as int
+    mut k := 0
+    mut err := ""
+    until k < ni and err == "":
+        mut info := Info {}
+        err = _n_describe(sess, true, k, info)
+        s.inputs.Push(info)
+        k++
+    end
+    k = 0
+    until k < no and err == "":
+        mut info := Info {}
+        err = _n_describe(sess, false, k, info)
+        s.outputs.Push(info)
+        k++
+    end
+    if err != "":
+        s.Free()
+        throw _fail("cannot read the model signature: " + err).OwnMessage()
+    end
+    s.providers.Push(str.Clone("cpu"))
+    each w in want:
+        if w != "cpu": s.providers.Push(str.Clone(w)) end
+    end
+    ret s
+end
+
+func _n_run(s &: Session, names: Vector<str>, inputs: Vector<Tensor>): Vector<Tensor> throw:
+    sess := s.handle as size
+    n_in := inputs.Len()
+    n_out := s.outputs.Len()
+    st := _n_call(_O_CREATE_CPU_MEMORY_INFO, [1 as size, 0 as size, _n_out()])
+    why := _n_check(st)
+    if why != "": throw _fail(why).OwnMessage() end
+    mem_info := _n_scratch[0]
+    in_names := mem.AllocateZeroed(((n_in + 1) * 8) as u64) as size*
+    in_vals := mem.AllocateZeroed(((n_in + 1) * 8) as u64) as size*
+    out_names := mem.AllocateZeroed(((n_out + 1) * 8) as u64) as size*
+    out_vals := mem.AllocateZeroed(((n_out + 1) * 8) as u64) as size*
+    mut i := 0
+    mut err := ""
+    until i < n_in and err == "":
+        t := inputs.Get(i)
+        in_names[i] = names.Get(i) as void* as size
+        shape := mem.AllocateZeroed(((t.shape.Len() + 1) * 8) as u64) as i64*
+        mut d := 0
+        until d < t.shape.Len():
+            shape[d] = t.shape.Get(d)
+            d++
+        end
+        st1 := _n_call(
+            _O_CREATE_TENSOR_WITH_DATA,
+            [
+                mem_info, t.data as size, t.ByteSize() as size, shape as void* as size, t.shape.Len() as size,
+                t.dtype as size, _n_out()
+            ]
+        )
+        mem.Free(shape as void*)
+        err = _n_check(st1)
+        if err == "":
+            in_vals[i] = _n_scratch[0]
+        end
+        i++
+    end
+    mut outs := Vector {} as Vector<Tensor>
+    mut ran := false
+    if err == "":
+        mut j := 0
+        until j < n_out:
+            out_names[j] = s.outputs.Get(j).name as void* as size
+            j++
+        end
+        st2 := _n_call(
+            _O_RUN,
+            [
+                sess, 0 as size, in_names as void* as size, in_vals as void* as size, n_in as size,
+                out_names as void* as size, n_out as size, out_vals as void* as size
+            ]
+        )
+        err = _n_check(st2)
+        ran = err == ""
+    end
+    if ran:
+        mut j := 0
+        until j < n_out and err == "":
+            val := out_vals[j]
+            mut t := Tensor {}
+            err = _n_read_output(val, t)
+            if err == "":
+                outs.Push(t)
+            else:
+                t.Free()
+            end
+            j++
+        end
+    end
+    mut r := 0
+    until r < n_out:
+        if out_vals[r] != 0:
+            _rv := _n_call(_O_RELEASE_VALUE, [out_vals[r]])
+        end
+        r++
+    end
+    r = 0
+    until r < n_in:
+        if in_vals[r] != 0:
+            _rv2 := _n_call(_O_RELEASE_VALUE, [in_vals[r]])
+        end
+        r++
+    end
+    _rm := _n_call(_O_RELEASE_MEMORY_INFO, [mem_info])
+    mem.Free(in_names as void*)
+    mem.Free(in_vals as void*)
+    mem.Free(out_names as void*)
+    mem.Free(out_vals as void*)
+    if err != "":
+        each o in outs:
+            o.Free()
+        end
+        outs.Free()
+        throw _fail(err).OwnMessage()
+    end
+    ret outs
+end
+
+func _n_read_output(val: size, t &: Tensor): str:
+    st := _n_call(_O_TYPE_AND_SHAPE, [val, _n_out()])
+    why := _n_check(st)
+    if why != "": ret "an output is not a tensor: " + why end
+    tsi := _n_scratch[0]
+    _s1 := _n_call(_O_ELEMENT_TYPE, [tsi, _n_out()])
+    dtype := (_n_scratch as i32*)[0]
+    _s2 := _n_call(_O_DIMS_COUNT, [tsi, _n_out()])
+    rank := _n_scratch[0] as int
+    mut count := 1 as i64
+    if rank > 0:
+        dims := mem.AllocateZeroed((rank * 8) as u64) as i64*
+        _s3 := _n_call(_O_GET_DIMS, [tsi, dims as void* as size, rank as size])
+        mut d := 0
+        until d < rank:
+            t.shape.Push(dims[d])
+            count *= dims[d]
+            d++
+        end
+        mem.Free(dims as void*)
+    end
+    _rs := _n_call(_O_RELEASE_SHAPE_INFO, [tsi])
+    size := _elem_size(dtype)
+    if size == 0: ret "an output has the unsupported " + _dtype_name(dtype) + " type" end
+    t.dtype = dtype
+    t.count = count
+    bytes := count * (size as i64)
+    t.data = mem.AllocateZeroed((bytes > 0 ? bytes : 1) as u64)
+    if bytes > 0:
+        _s4 := _n_call(_O_GET_TENSOR_DATA, [val, _n_out()])
+        mem.Copy(t.data, _n_scratch[0] as void*, bytes as u64)
+    end
+    ret ""
+end

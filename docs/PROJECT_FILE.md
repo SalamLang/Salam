@@ -301,7 +301,9 @@ commerce = ["routes/shop/", "migrations/002_orders.sql"]
 
 A path is a file or a folder (ends in `/`) relative to the folder of `salam.toml`. A listed file is part of the project when at least one feature that lists it is on; otherwise the compiler does not read it, so it adds no route, type, function or page, and `salam migrate` does not see a listed migration. A file that no list names is always part of the project. A key that is not a feature, a path that does not exist and a path outside the project are errors. `salam routes` and `salam migrate` take `--profile` and `--features` like the build commands.
 
-Not done yet: an `include` of a file that is off is not reported, a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last (issue #5876, RFC 0001).
+An `include` of a file that is off is an error that names the features to turn on.
+
+Not done yet: a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last (issue #5876, RFC 0001).
 
 ### Optional dependencies
 

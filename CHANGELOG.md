@@ -7,6 +7,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ## Unreleased (after 0.7.4)
 
 ### Added
+- An `include` of a file that a `[feature_files]` entry hides (its feature is off) is now an error that names the features to turn on, in English and Persian. Part of #5876.
 
 - `video.h264` makes P frames: `EncoderSettings.key_interval` (`فاصله کلیدی`) above 1 gives a key frame every that many frames and, between them, P frames with skipped macroblocks, 16 by 16 blocks with a whole-pixel motion vector, or intra macroblocks. `Encoder.ForceKey` and `SetKeyInterval` change the cadence, and `Packet.key` is false for P frames. Output matches ffmpeg's decode byte for byte; the loop filter is off in the stream in this mode. Part of #5652.
 - `video.h264` has a decoder, `NewDecoder` (Persian `کدگشای نو`): H.264 Constrained Baseline in Annex B form (I and P slices, CAVLC, several slices and reference pictures, long-term references and list reordering, I_PCM, the loop filter) to NV12 or I420 pictures, written in Salam. Every frame of x264 streams at sizes from 16 by 16 to 1280 by 720 (with cropping, slices, up to 16 references, loop filter offsets, constrained intra, intra refresh) and of generated streams that use every reference marking command is the same as ffmpeg's decode, byte for byte. Streams with B slices, CABAC, interlacing, FMO or weighted prediction are refused with a reason. Part of #5652.

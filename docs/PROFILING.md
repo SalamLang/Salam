@@ -711,7 +711,7 @@ noise)" and never trips `--fail-under`.
 ```json
 {
   "schema": "salam.bench.v1",
-  "salam_version": "0.7.6",
+  "salam_version": "0.7.7",
   "backend": "llvm",
   "flags": "-O2",
   "host": { "os": "windows", "arch": "x86_64", "cpu": "...", "cores": 16 },

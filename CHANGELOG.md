@@ -190,7 +190,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `gui.device` picks photos on Linux through the desktop portal: `PickPhoto` opens a file chooser for pictures and keeps a copy in the app cache folder.
 - `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
-- WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
+- WebRTC building blocks in pure Salam: `net.webrtc.stun`, `turn` (a client for relay servers), `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
 - Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder and encoder).
 - `encoding.qrcode` and `encoding.barcode` make and read QR codes, Code 128, Code 39 and EAN, from pictures and camera frames.
 - Passkeys: `web.passkey` in the page and `net.webauthn` on the server. `web.pwa` and `web.storage` make web builds installable and keep data in IndexedDB.

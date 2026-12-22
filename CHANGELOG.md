@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Installable web apps list one icon for each size: a square PNG `icon` is shrunk to 48, 72, 96, 128, 144, 152, 192, 256, 384 and 512 pixels, `maskable_icon` to 192 and 512, and `icons = [...]` in `[web]` takes your own files instead. The service worker keeps every icon for offline use. Part of #5679.
 - `salam test --cover` works under `--backend=vm` and `tree` too, with the same line, function and branch counts as the compiled backends. The runner starts the interpreter child with `--cover` and the file the counts go to; before, the instrumented source never reached the child and every count was 0. Part of #376.
 - Page styles have `clip path` (Persian `مسیر برش`), `font palette` (`پالت قلم`) and `list style` (`سبک فهرست`). `clip path` takes a shape in quotes (`"circle(40%)"`, `inset`, `polygon`, `ellipse`, `rect`, `xywh`, `path`, `url(#id)`, with an optional box) and checks it at compile time, also with Persian shape names. The native window ignores all three. Part of #690.
 - New page elements `font palette` (`پالت قلم`), `counter style` (`سبک شمارنده`) and `namespace` (`فضای نام`) write `@font-palette-values`, `@counter-style` and `@namespace` rules from typed attributes, checked at compile time; `@namespace` is placed before every other rule. Part of #728, #708 and #817.

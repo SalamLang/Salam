@@ -133,10 +133,43 @@ function built() {
       manifest.start_url === "./" &&
       manifest.scope === "./" &&
       manifest.display === "standalone" &&
-      manifest.icons[0].sizes === "512x512" &&
-      manifest.icons[1].purpose === "maskable" &&
+      manifest.icons
+        .filter((i) => !i.purpose)
+        .map((i) => i.sizes)
+        .join() ===
+        "48x48,72x72,96x96,128x128,144x144,152x152,192x192,256x256,384x384,512x512" &&
+      manifest.icons
+        .filter((i) => i.purpose === "maskable")
+        .map((i) => i.sizes)
+        .join() === "192x192,512x512" &&
       manifest.shortcuts[0].url === "./about",
     JSON.stringify(manifest),
+  );
+  const sizeOf = (dir, name) => {
+    const file = path.join(root, dir, name);
+    const head = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+    return head.length > 24 && head.readUInt32BE(1) === 0x504e470d
+      ? head.readUInt32BE(16) + "x" + head.readUInt32BE(20)
+      : "";
+  };
+  check(
+    "every icon of the manifest is a PNG of the size it names",
+    manifest.icons.every((i) => sizeOf("one", i.src) === i.sizes),
+    JSON.stringify(manifest.icons),
+  );
+  check(
+    "the worker keeps every icon for offline",
+    manifest.icons.every((i) =>
+      read("one", "sw.js").includes('"' + i.src + '"'),
+    ),
+  );
+  const given = JSON.parse(read("icons", "manifest.webmanifest")).icons;
+  check(
+    "icons = [...] lists the given files and makes none of its own",
+    given.map((i) => i.sizes + (i.purpose || "")).join() ===
+      "96x96,512x512,192x192maskable,512x512maskable" &&
+      given.every((i) => sizeOf("icons", i.src) === i.sizes),
+    JSON.stringify(given),
   );
   const again = read("one", "sw.js");
   check(
@@ -158,6 +191,20 @@ async function installable(browser, site) {
   await page.goto(site.base + "/");
   check("the worker gets ready", await until(page, "seen", "ready"));
   check("one worker", (await workers(page)) === "1 0", await workers(page));
+  const cdp = await context.newCDPSession(page);
+  const found = await cdp.send("Page.getInstallabilityErrors");
+  check(
+    "Chromium finds no installability error (a test context is always incognito)",
+    found.installabilityErrors.filter((e) => e.errorId !== "in-incognito")
+      .length === 0,
+    JSON.stringify(found.installabilityErrors),
+  );
+  const app = await cdp.send("Page.getAppManifest");
+  check(
+    "Chromium reads the manifest without a parse error",
+    app.errors.length === 0 && JSON.parse(app.data).icons.length === 12,
+    JSON.stringify(app.errors),
+  );
 
   await context.setOffline(true);
   await page.reload();

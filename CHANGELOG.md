@@ -223,6 +223,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `Vector.FreeAll()` and `HashMap.FreeAll()` (Persian `آزادسازی همه`): free every element and then the container, for containers whose elements are heap pointers the container owns (`str` pieces from `Split`, `Substr`, `Trim`, `Clone` and the like, or `T*` values). `Free()` still releases only the backing arrays (#5507).
 - Site pages, in English and Persian, for `os.desktop.paths`, `os.desktop.recent`, `os.desktop.associations` and `os.desktop.launch`, with examples that run without a desktop.
 - Site pages, in English and Persian, for `os.desktop.accessibility`, `os.desktop.appearance`, `os.desktop.display` and `os.desktop.sysinfo`, with examples that run without a desktop.
+- Site pages, in English and Persian, for `os.desktop` and `os.desktop.capabilities`, with examples that run without a desktop.
 
 ### Changed
 

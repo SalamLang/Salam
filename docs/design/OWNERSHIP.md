@@ -228,6 +228,13 @@ call them and, for a `mut` struct, to assign other fields. Assigning the struct
 again or assigning the callback field ends this. Containers that such a lambda captures are not
 followed in either case.
 
+A lambda written as an argument of a call to a function declared in the program
+is also checked for the containers it captures: when its body grows a captured
+Vector or HashMap (`visit((k: int): row.Push(k) end, 1000)`), what that
+container points into is treated as moved at the call, as for a local callback
+called directly. Lambdas bound to a name first, and calls through methods, are
+not covered by this rule.
+
 Growth is also followed when the lambda is known at the call but the function is
 not one of those above, for a row bound to a name (`row := grid.Get(0)`, then
 `run(fill, row)`). The call passes a lambda or a name bound once to one, and

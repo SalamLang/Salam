@@ -10,9 +10,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 - Pages on the site, in English and Persian, for `fs.meta` and `fs.watcher`, with examples that run
 =======
 =======
+=======
+- Site pages and examples (English and Persian) for `os.shell.open` and `os.winreg`. The examples that open windows or touch the registry are only compiled by the checker.
+>>>>>>> origin/main
 - Site pages and examples (English and Persian) for `os.autostart`, `os.lockfile`, `os.power` and `os.service`. The members of `autostart.Scope` and `service.Kind` got Persian names (`کاربر`, `سیستم`, `عامل‌کاربر`, `سرویس‌سیستمی`); the English spellings still work.
 >>>>>>> origin/main
 - Site pages in English and Persian for `gui.notify` and `gui.shortcut`, with examples and guides, and tests for both. The Persian name of `shortcut.Registration` is now `نتیجه‌ثبت`, because `ثبت` was also the name of `Register`. Showing real notifications and Windows hotkeys were not tried here; the tests cover the builders, the permission path and the tracked ids.

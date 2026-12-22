@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Sessions created on several threads at once no longer race on the counter that starts the cleanup of expired sessions, a `SqlStore` quotes values under its lock, and two TLS servers started together create their connection table once.
 - `regex` can be used from several threads at once, for example in an HTTP server: its compile and match state is now behind a lock, so threads no longer crash or get wrong results. The threads take turns, so matching does not run in parallel. The cache of the last pattern also keeps its own copy of the text now: before, a new pattern made in the memory of a freed one could run the old program.
 - A named function now works as a callback argument of an overloaded function, method or package function; before, the call failed with E012. Fixes #6512.
 

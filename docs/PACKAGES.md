@@ -23,6 +23,7 @@ kind = "bin"              # "bin" (default) or "lib"
 [dependencies]
 "github.com/owner/repo" = "v1.2.0"           # a GitHub package, pinned to a tag
 "example.com/me/lib" = { path = "../lib" }    # a local folder standing in for a package
+"github.com/owner/pay" = { version = "v1.0.0", optional = true }   # only with a feature, see below
 
 [native.sqlite3]          # only in packages that wrap a C library
 link = "sqlite3"
@@ -152,6 +153,7 @@ exists, so a subgroup is not mistaken for a folder.
 | `salam update [pkg...]`                 | move to the newest release **with the same major version**; it says when a new major is out |
 | `salam update <pkg>@latest`             | move across a major version                                                                 |
 | `salam deps`                            | download everything `salam.lock` lists and verify each sum; run it after a clone            |
+| `salam deps --all-features`             | the same, and also the optional dependencies of every feature (see PROJECT_FILE.md)         |
 | `salam deps clean`                      | empty the download cache                                                                    |
 | `salam deps sums`                       | print `module@version sum` lines for `registry/sums.txt`                                    |
 | `salam deps audit`                      | check every locked package without changing anything; exit 1 on a mismatch                  |

@@ -1649,6 +1649,15 @@ if want general; then
                 fi
                 ;;
             esac
+            case "$name" in
+            ref_field_place)
+                add_job build "general/$lang/$name/c" "$f" "$lang" "$exp" "--backend=c"
+                add_job exec "general/$lang/$name/interp" "$f" "$lang" "$exp"
+                if command -v node >/dev/null 2>&1; then
+                    add_job js "general/$lang/$name/js" "$f" "$lang" "$exp"
+                fi
+                ;;
+            esac
         done
     done
 fi

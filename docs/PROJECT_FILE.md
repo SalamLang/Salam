@@ -47,19 +47,20 @@ These keys shape what a page server (`web = "ssr"`) sends and what the build wri
 explained in [design/ROUTING.md](design/ROUTING.md) and in the lesson on
 [server rendering](https://www.salamlang.ir/learn/layout/server-rendering/#settings).
 
-| key               | meaning                                                                                                                        |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
-| `sitemap_paths`   | a `server func` that returns `Vector<str>`; a page server adds these paths to `sitemap.xml`, for parameter routes              |
-| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to `sitemap.xml`; `og updated time` on a route wins               |
-| `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
-| `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
-| `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |
-| `security`        | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                           |
-| `server_header`   | `false` removes `Server` and `X-Powered-By`                                                                                    |
-| `cors`            | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                        |
-| `long_cache`      | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                        |
-| `[web.headers]`   | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                    |
+| key               | meaning                                                                                                                                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                                                                                              |
+| `sitemap_paths`   | a `server func` that returns `Vector<str>`; a page server adds these paths to `sitemap.xml`, for parameter routes                                                                                     |
+| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to `sitemap.xml`; `og updated time` on a route wins                                                                                      |
+| `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced                                                                        |
+| `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                                                                                                |
+| `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                                                                                         |
+| `security`        | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                                                                                                  |
+| `server_header`   | `false` removes `Server` and `X-Powered-By`                                                                                                                                                           |
+| `cors`            | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                                                                                               |
+| `long_cache`      | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                                                                                               |
+| `isolated`        | `true` sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (`salam serve`, `_headers` of `--ssr`), so `crossOriginIsolated` and `SharedArrayBuffer` work |
+| `[web.headers]`   | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                                                                                           |
 
 `mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
 `router`, the build stops with E264.

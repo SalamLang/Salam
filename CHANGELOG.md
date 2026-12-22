@@ -254,6 +254,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `build --platform=web --ssr` run through a relative compiler path (`./salam`, `../bin/salam`) no longer misses the std script cache on every output folder: the compiler identity was read after the build changed folder, so it named a file that does not exist. Part of #6020.
 - `salam test --leaks` no longer aborts with `free(): double free detected in tcache 2` when the test run printed a leak report: the trimmed text of each report line is now made once and released once per line. A new step in `tools/bash/test-salam-test.sh` runs `salam test --leaks` on a one test file in English and in Persian. Fixes #6408.
 - A Persian layout value written with a zero width non joiner instead of a space, such as `نوع = «ناحیه‌متن»` which `salam translate fa` writes, is read as the listed spelling `ناحیه متن`, so a textarea input is multiline again. Fixes #6373.
 - `net.http`: macOS has an event loop on kqueue, the same one Linux has on epoll, so a client that sends a head or body slowly no longer holds a worker there. It is off unless `SALAM_HTTP_EVENTS=1` is set, because it has only been cross compiled so far, not run on a Mac. Windows still serves one thread per connection (#6115).

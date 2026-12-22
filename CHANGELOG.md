@@ -269,6 +269,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page with many different texts in its attributes (titles, links, alt texts) no longer uses all the memory of the build: reading a text that is not a listed layout value (#6428) made a copy of every listed spelling for each text. The website server build was killed on the CI runner at about 35 seconds because of it. A page of 3000 different titles built in 0.9 GB before #6428, ran out of 12 GB after it, and builds again in the same memory as before.
 - `build --platform=web --ssr` run through a relative compiler path (`./salam`, `../bin/salam`) no longer misses the std script cache on every output folder: the compiler identity was read after the build changed folder, so it named a file that does not exist. Part of #6020.
 - `salam test --leaks` no longer aborts with `free(): double free detected in tcache 2` when the test run printed a leak report: the trimmed text of each report line is now made once and released once per line. A new step in `tools/bash/test-salam-test.sh` runs `salam test --leaks` on a one test file in English and in Persian. Fixes #6408.
 - A Persian layout value written with a zero width non joiner instead of a space, such as `نوع = «ناحیه‌متن»` which `salam translate fa` writes, is read as the listed spelling `ناحیه متن`, so a textarea input is multiline again. Fixes #6373.

@@ -1,0 +1,305 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ort
+
+import mem
+import os
+import str
+
+mut _mock_list := Vector {} as Vector<str>
+mut _mock_set := false
+
+func _mock_reset():
+    each p in _mock_list:
+        mem.Free(p as void*)
+    end
+    _mock_list.Free()
+    _mock_list = Vector {} as Vector<str>
+    _mock_set = false
+end
+
+func _mock_providers(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if not _mock_set:
+        out.Push(str.Clone("CPUExecutionProvider"))
+        ret out
+    end
+    each p in _mock_list:
+        out.Push(str.Clone(p))
+    end
+    ret out
+end
+
+func _mock_free(s &: Session):
+    s.handle = null
+end
+
+func _mock_dtype(name: str): int:
+    if name == "f32": ret 1 end
+    if name == "u8": ret 2 end
+    if name == "i32": ret 6 end
+    if name == "i64": ret 7 end
+    if name == "f64": ret 11 end
+    ret 0
+end
+
+func _mock_parse(text: str, s &: Session): str:
+    mut lines := str.Split(text, "\n")
+    mut first := true
+    mut err := ""
+    each raw in lines:
+        line := str.Trim(raw)
+        if first:
+            first = false
+            if line != "mock-ort 1": err = "not a mock model" end
+        else line.Len() > 0 and err == "":
+            mut parts := str.Split(line, " ")
+            kind := parts.Get(0)
+            if kind == "input" and parts.Len() >= 3:
+                mut info := Info {
+                    name = str.Clone(parts.Get(1)), dtype = _mock_dtype(parts.Get(2))
+                }
+                mut k := 3
+                until k < parts.Len():
+                    info.shape.Push(str.ToInt(parts.Get(k)))
+                    k++
+                end
+                s.inputs.Push(info)
+            else kind == "output" and parts.Len() >= 2:
+                info := Info { name = str.Clone(parts.Get(1)) }
+                s.outputs.Push(info)
+            else kind == "op" and parts.Len() >= 3:
+                s.mock_ops.Push(str.Clone(line))
+            else:
+                err = "bad mock model line: " + line
+            end
+            each p in parts:
+                mem.Free(p as void*)
+            end
+            parts.Free()
+        end
+        mem.Free(line as void*)
+    end
+    each l in lines:
+        mem.Free(l as void*)
+    end
+    lines.Free()
+    ret err
+end
+
+func _mock_load(path: str, want: Vector<str>): Session throw:
+    if not os.Exists(path): throw _fail("cannot load " + path + ": no such file").OwnMessage() end
+    text := os.ReadFile(path)
+    mut s := Session { mock = true }
+    err := _mock_parse(text, s)
+    mem.Free(text as void*)
+    if err != "":
+        s.Free()
+        throw _fail_copy("cannot load " + path + ": " + err)
+    end
+    s.providers.Push(str.Clone("cpu"))
+    each w in want:
+        if w != "cpu": s.providers.Push(str.Clone(w)) end
+    end
+    ret s
+end
+
+func _mock_find(names: Vector<str>, name: str): int:
+    mut i := 0
+    until i < names.Len():
+        if names.Get(i) == name: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _mock_same_shape(a: Tensor, b: Tensor): bool:
+    if a.shape.Len() != b.shape.Len(): ret false end
+    mut i := 0
+    until i < a.shape.Len():
+        if a.shape.Get(i) != b.shape.Get(i): ret false end
+        i++
+    end
+    ret true
+end
+
+func _mock_run(s &: Session, names: Vector<str>, inputs: Vector<Tensor>): Vector<Tensor> throw:
+    mut k := 0
+    until k < s.inputs.Len():
+        info := s.inputs.Get(k)
+        idx := _mock_find(names, info.name)
+        if idx < 0: throw _fail("input " + info.name + " is missing").OwnMessage() end
+        t := inputs.Get(idx)
+        if t.dtype != info.dtype:
+            throw _fail(
+                "input " + info.name + " has the wrong type: expected " + _dtype_name(info.dtype) +
+                    " got " + _dtype_name(t.dtype)
+            ).OwnMessage()
+        end
+        if t.shape.Len() != info.shape.Len(): throw _fail("input " + info.name + " has the wrong rank").OwnMessage() end
+        mut d := 0
+        until d < info.shape.Len():
+            want := info.shape.Get(d)
+            if want >= 0 and want != t.shape.Get(d):
+                throw _fail(
+                    "input " + info.name + " has the wrong shape at dimension " +
+                        str.FromInt(d as i64)
+                ).OwnMessage()
+            end
+            d++
+        end
+        k++
+    end
+    mut env_names := Vector {} as Vector<str>
+    mut env_vals := Vector {} as Vector<Tensor>
+    mut owned := Vector {} as Vector<bool>
+    mut i := 0
+    until i < inputs.Len():
+        env_names.Push(names.Get(i))
+        env_vals.Push(inputs.Get(i))
+        owned.Push(false)
+        i++
+    end
+    mut err := ""
+    each op in s.mock_ops:
+        if err == "":
+            mut parts := str.Split(op, " ")
+            err = _mock_apply(parts, env_names, env_vals, owned)
+            each p in parts:
+                mem.Free(p as void*)
+            end
+            parts.Free()
+        end
+    end
+    mut outs := Vector {} as Vector<Tensor>
+    if err == "":
+        each o in s.outputs:
+            idx := _mock_find(env_names, o.name)
+            if idx < 0:
+                err = "output " + o.name + " is never produced"
+            else err == "":
+                src := env_vals.Get(idx)
+                copy := _alloc(src.dtype, src.shape, src.count)
+                mem.Copy(copy.data, src.data, src.ByteSize() as u64)
+                outs.Push(copy)
+            end
+        end
+    end
+    mut j := 0
+    until j < env_vals.Len():
+        if owned.Get(j):
+            mut t := env_vals.Get(j)
+            t.Free()
+            mem.Free(env_names.Get(j) as void*)
+        end
+        j++
+    end
+    env_names.Free()
+    env_vals.Free()
+    owned.Free()
+    if err != "":
+        each o in outs:
+            o.Free()
+        end
+        outs.Free()
+        throw _fail_copy(err)
+    end
+    ret outs
+end
+
+func _mock_apply(
+    parts: Vector<str>, names &: Vector<str>, vals &: Vector<Tensor>, owned &: Vector<bool>
+): str:
+    kind := parts.Get(1)
+    if kind == "add" or kind == "mul":
+        if parts.Len() < 5: ret "bad op line" end
+        ia := _mock_find(names, parts.Get(2))
+        ib := _mock_find(names, parts.Get(3))
+        if ia < 0 or ib < 0: ret "an operand of " + kind + " is unknown" end
+        a := vals.Get(ia)
+        b := vals.Get(ib)
+        if a.dtype != b.dtype or not _mock_same_shape(a, b): ret kind + " needs two tensors of one type and shape" end
+        mut r := _alloc(a.dtype, a.shape, a.count)
+        mut i := 0 as i64
+        until i < r.count:
+            if kind == "add":
+                r.Set(i, a.Get(i) + b.Get(i))
+            else:
+                r.Set(i, a.Get(i) * b.Get(i))
+            end
+            i++
+        end
+        names.Push(str.Clone(parts.Get(4)))
+        vals.Push(r)
+        owned.Push(true)
+        ret ""
+    end
+    if kind == "relu":
+        if parts.Len() < 4: ret "bad op line" end
+        ia := _mock_find(names, parts.Get(2))
+        if ia < 0: ret "an operand of relu is unknown" end
+        a := vals.Get(ia)
+        mut r := _alloc(a.dtype, a.shape, a.count)
+        mut i := 0 as i64
+        until i < r.count:
+            v := a.Get(i)
+            r.Set(i, v > 0.0 ? v : 0.0)
+            i++
+        end
+        names.Push(str.Clone(parts.Get(3)))
+        vals.Push(r)
+        owned.Push(true)
+        ret ""
+    end
+    if kind == "matmul":
+        if parts.Len() < 5: ret "bad op line" end
+        ia := _mock_find(names, parts.Get(2))
+        ib := _mock_find(names, parts.Get(3))
+        if ia < 0 or ib < 0: ret "an operand of matmul is unknown" end
+        a := vals.Get(ia)
+        b := vals.Get(ib)
+        if a.dtype != b.dtype or a.shape.Len() != 2 or b.shape.Len() != 2 or
+            a.shape.Get(1) != b.shape.Get(0):
+            ret "matmul needs two matrices of one type with matching inner size"
+        end
+        m := a.shape.Get(0)
+        kk := a.shape.Get(1)
+        n := b.shape.Get(1)
+        mut shape := Vector {} as Vector<i64>
+        shape.Push(m)
+        shape.Push(n)
+        mut r := _alloc(a.dtype, shape, m * n)
+        shape.Free()
+        mut row := 0 as i64
+        until row < m:
+            mut col := 0 as i64
+            until col < n:
+                mut acc := 0.0
+                mut x := 0 as i64
+                until x < kk:
+                    acc += a.Get(row * kk + x) * b.Get(x * n + col)
+                    x++
+                end
+                r.Set(row * n + col, acc)
+                col++
+            end
+            row++
+        end
+        names.Push(str.Clone(parts.Get(4)))
+        vals.Push(r)
+        owned.Push(true)
+        ret ""
+    end
+    ret "unknown mock op " + kind
+end

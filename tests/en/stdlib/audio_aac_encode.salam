@@ -1,0 +1,139 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import audio
+import audio.aac
+import compress
+import filepath
+import math
+import mem
+import os
+import testing
+
+func make(rate: int, channels: int, frames: int): audio.Clip:
+    c := audio.New(rate, channels, frames)
+    s := audio.Data(c)
+    repeat frames in i:
+        t := (i as f64) / (rate as f64)
+        repeat channels in ch:
+            f := 330.0 + 220.0 * (ch as f64)
+            v := 0.35 * math.Sin(6.283185307179586 * f * t) + 0.2 * math.Sin(6.283185307179586 * 1870.0 * t * (1.0 + 0.1 * t)) + 0.05 * math.Sin(6.283185307179586 * 4400.0 * t)
+            s[i * channels + ch] = v as f32
+        end
+    end
+    ret c
+end
+
+func snr(a: audio.Clip, b: audio.Clip, delay: int): f64:
+    x := audio.Data(a)
+    y := audio.Data(b)
+    mut signal := 0.0
+    mut noise := 0.0
+    repeat a.frames * a.channels in i:
+        j := i + delay * a.channels
+        if j < b.frames * b.channels:
+            d := (x[i] as f64) - (y[j] as f64)
+            signal += (x[i] as f64) * (x[i] as f64)
+            noise += d * d
+        end
+    end
+    if noise <= 0.0:
+        ret 200.0
+    end
+    ret 10.0 * math.Log10(signal / noise)
+end
+
+func round_trip(label: str, channels: int, bitrate: int):
+    mut src := make(44100, channels, 30000)
+    mut data := aac.EncodeADTSBitrate(src, bitrate)
+    mut ok := false
+    info := aac.ProbeADTS(data.data, data.len, ok)
+    println label, "probe", ok, info.rate, info.channels, info.frames
+    mut back := aac.DecodeADTS(data.data, data.len, ok)
+    testing.AssertTrue(ok)
+    quality := snr(src, back, 1024)
+    seconds := (src.frames as f64) / 44100.0
+    kbps := (data.len as f64) * 8.0 / seconds / 1000.0
+    target := (bitrate as f64) / 1000.0
+    println label, "bitrate near", kbps > target * 0.8 and kbps <= target * 1.1, "snr over 20", quality > 20.0, "snr over 30", quality > 30.0
+    audio.Free(back)
+    audio.Free(src)
+    compress.BufFree(data)
+end
+
+func main:
+    round_trip("mono 96k", 1, 96000)
+    round_trip("stereo 128k", 2, 128000)
+    round_trip("stereo 64k", 2, 64000)
+
+    mut tone := make(44100, 2, 20000)
+    mut low := aac.EncodeADTSBitrate(tone, 48000)
+    mut high := aac.EncodeADTSBitrate(tone, 160000)
+    println "more bits, more bytes", high.len > low.len * 2
+    compress.BufFree(low)
+    compress.BufFree(high)
+    audio.Free(tone)
+
+    println "rate 12345", aac.NewEncoder(aac.EncoderSettings { rate = 12345 }).Ready()
+    println "three channels", aac.NewEncoder(aac.EncoderSettings { channels = 3 }).Ready()
+    println "negative bitrate", aac.NewEncoder(aac.EncoderSettings { bitrate = -1 }).Ready()
+    mut empty := aac.EncodeADTS(audio.Clip {})
+    println "empty clip", empty.len
+    compress.BufFree(empty)
+
+    mut src := make(48000, 2, 5000)
+    mut e := aac.NewEncoder(aac.EncoderSettings { rate = 48000, channels = 2, bitrate = 96000, adts = false })
+    println "encoder", e.Ready(), "config", e.Config()
+    mut d := aac.NewDecoder(48000, 2)
+    mut ok := false
+    mut at := 0
+    mut got := 0
+    mut sum := 0
+    until at < 6144:
+        mut count := math.MinI(1024, 5000 - at)
+        count = math.MaxI(count, 0)
+        packet := e.EncodeAt(audio.Data(src), at, count, ok)
+        testing.AssertTrue(ok)
+        testing.AssertTrue(packet.size > 2)
+        sum += packet.size
+        mut pcm := d.Decode(packet.data, packet.size, ok)
+        testing.AssertTrue(ok)
+        got += pcm.frames
+        audio.Free(pcm)
+        at += 1024
+    end
+    println "raw frames", got, "no header", sum > 0
+    mut bad := false
+    e.Encode(audio.Data(src), 1025, bad)
+    println "too long", bad
+    e.Encode(null, 5, bad)
+    println "no samples", bad
+    println "set bitrate", e.SetBitrate(64000), e.SetBitrate(-4)
+    e.Free()
+    println "freed", e.Ready()
+    d.Free()
+
+    folder := os.TempDir()
+    path := filepath.Join(folder, "salam_audio_aac_encode_test.aac")
+    println "saved", aac.SaveADTSBitrate(src, path, 128000), aac.SaveADTS(audio.Clip {}, path)
+    mut opened := aac.OpenADTS(path, ok)
+    println "opened", ok, opened.rate, opened.channels, opened.frames
+    audio.Free(opened)
+    os.Remove(path)
+    mem.Free(path as void*)
+    mem.Free(folder as void*)
+    audio.Free(src)
+    ret 0
+end

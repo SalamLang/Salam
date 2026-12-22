@@ -251,6 +251,7 @@ interface.
 | `audio.midi`        | experimental | added 2026-10-19                                                              |
 | `audio.mp3`         | experimental | added 2026-10-19                                                              |
 | `audio.music`       | experimental | added 2026-10-19                                                              |
+| `audio.aac`         | experimental | added 2026-12-22                                                              |
 | `audio.opus`        | experimental | added 2026-12-18                                                              |
 | `audio.synth`       | experimental | added 2026-10-19                                                              |
 | `audio.tag`         | experimental | added 2026-10-19                                                              |

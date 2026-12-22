@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `encoding.bson`: a new package for BSON, the data format of MongoDB: documents and arrays that keep field order, every BSON type including ObjectId, Decimal128 and dates, validation of raw bytes, and canonical and relaxed Extended JSON.
+
 - `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
 
 - ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.

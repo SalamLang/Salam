@@ -251,6 +251,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Persian layout value written with a zero width non joiner instead of a space, such as `نوع = «ناحیه‌متن»` which `salam translate fa` writes, is read as the listed spelling `ناحیه متن`, so a textarea input is multiline again. Fixes #6373.
 - `net.http`: macOS has an event loop on kqueue, the same one Linux has on epoll, so a client that sends a head or body slowly no longer holds a worker there. It is off unless `SALAM_HTTP_EVENTS=1` is set, because it has only been cross compiled so far, not run on a Mac. Windows still serves one thread per connection (#6115).
 - The playground Share button now puts the link in the address bar as well as on the clipboard, and drops it again when you edit the code. Longer programs are shared compressed (`#z=`, a small LZ coding of the text, about 60% shorter for repetitive code); older `#code=` links still open. Part of #1257.
 - In `salam cli`, the Up key brings back the whole block that was typed at that step (a `func` with its body and `end`), not only its first line. Enter runs the recalled block again; Backspace and typing edit its end.

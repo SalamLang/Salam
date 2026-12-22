@@ -1,0 +1,446 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+func _d_picnum(d &: _D264, slot: int): int:
+    n := d.fnum[slot]
+    ret n > d.pic_fn ? n - d.maxfn : n
+end
+
+func _d_find_short(d &: _D264, pn: int): int:
+    repeat d.nslots in s:
+        if d.fmark[s] == 1 and _d_picnum(d, s) == pn:
+            ret s
+        end
+    end
+    ret -1
+end
+
+func _d_find_long(d &: _D264, idx: int): int:
+    repeat d.nslots in s:
+        if d.fmark[s] == 2 and d.flong[s] == idx:
+            ret s
+        end
+    end
+    ret -1
+end
+
+func _d_reflist(d &: _D264): bool:
+    mut n := 0
+    mut taken := 0
+    until n < d.nslots:
+        mut best := -1
+        repeat d.nslots in s:
+            if d.fmark[s] == 1 and (taken & (1 << s)) == 0:
+                if best < 0 or _d_picnum(d, s) > _d_picnum(d, best):
+                    best = s
+                end
+            end
+        end
+        if best < 0:
+            break
+        end
+        taken |= 1 << best
+        d.rl[n] = best
+        n++
+    end
+    mut longs := 0
+    until longs < d.nslots:
+        mut best := -1
+        repeat d.nslots in s:
+            if d.fmark[s] == 2 and (taken & (1 << s)) == 0:
+                if best < 0 or d.flong[s] < d.flong[best]:
+                    best = s
+                end
+            end
+        end
+        if best < 0:
+            break
+        end
+        taken |= 1 << best
+        d.rl[n] = best
+        n++
+        longs++
+    end
+    if n > d.nref:
+        n = d.nref
+    end
+    repeat d.nref + 1 - n in k:
+        d.rl[n + k] = -1
+    end
+    mut idx := 0
+    mut pred := d.slice_fn
+    repeat d.nro in i:
+        idc := d.ro[i * 2]
+        v := d.ro[i * 2 + 1]
+        mut slot := -1
+        if idc < 2:
+            if idc == 0:
+                pred -= v + 1
+                if pred < 0:
+                    pred += d.maxfn
+                end
+            else:
+                pred += v + 1
+                if pred >= d.maxfn:
+                    pred -= d.maxfn
+                end
+            end
+            slot = _d_find_short(d, pred > d.slice_fn ? pred - d.maxfn : pred)
+        else:
+            slot = _d_find_long(d, v)
+        end
+        if slot < 0 or idx >= d.nref:
+            ret _d_fail(d, "bad reference list change")
+        end
+        mut c := d.nref
+        until c > idx:
+            d.rl[c] = d.rl[c - 1]
+            c--
+        end
+        d.rl[idx] = slot
+        idx++
+        mut w := idx
+        c = idx
+        until c <= d.nref:
+            if d.rl[c] != slot:
+                d.rl[w] = d.rl[c]
+                w++
+            end
+            c++
+        end
+    end
+    ret true
+end
+
+func _d_pic_begin(d &: _D264, idr: bool, ref_idc: int): bool:
+    if idr:
+        repeat d.nslots in s:
+            d.fmark[s] = 0
+        end
+        d.maxlong = -1
+    end
+    d.cur = -1
+    repeat d.nslots in s:
+        if d.cur < 0 and d.fmark[s] == 0:
+            d.cur = s
+        end
+    end
+    if d.cur < 0:
+        ret _d_fail(d, "no free picture buffer")
+    end
+    base := _d_off(d.pool, d.cur * d.fsize)
+    d.py = base
+    d.pu = _d_off(base, d.ysize)
+    d.pv = _d_off(d.pu, d.csize)
+    total := d.mbw * d.mbh
+    _d_fill(d.mbs, total, -1)
+    _d_fill(d.rf, total * 16, -2)
+    _d_fill(d.rp, total * 16, -1)
+    d.pic_idr = idr
+    d.pic_ref = ref_idc
+    d.pic_fn = d.slice_fn
+    d.pic_mbs = 0
+    d.pic_sid = 0
+    d.active = true
+    d.pic_key = idr
+    ret true
+end
+
+func _d_unmark_oldest(d &: _D264): bool:
+    mut best := -1
+    repeat d.nslots in s:
+        if d.fmark[s] == 1 and (best < 0 or _d_picnum(d, s) < _d_picnum(d, best)):
+            best = s
+        end
+    end
+    if best < 0:
+        ret false
+    end
+    d.fmark[best] = 0
+    ret true
+end
+
+func _d_marked(d &: _D264): int:
+    mut n := 0
+    repeat d.nslots in s:
+        if d.fmark[s] != 0 and s != d.cur:
+            n++
+        end
+    end
+    ret n
+end
+
+func _d_mark(d &: _D264):
+    if d.pic_ref == 0:
+        ret
+    end
+    cur := d.cur
+    d.fid[cur] = d.nextid
+    d.nextid++
+    d.fnum[cur] = d.pic_fn
+    if d.pic_idr:
+        if d.longref:
+            d.fmark[cur] = 2
+            d.flong[cur] = 0
+            d.maxlong = 0
+        else:
+            d.fmark[cur] = 1
+        end
+        ret
+    end
+    mut as_long := false
+    if d.adaptive:
+        repeat d.nmm in i:
+            op := d.mm[i * 3]
+            a := d.mm[i * 3 + 1]
+            b := d.mm[i * 3 + 2]
+            if op == 1:
+                s := _d_find_short(d, d.pic_fn - (a + 1))
+                if s >= 0:
+                    d.fmark[s] = 0
+                end
+            else op == 2:
+                s := _d_find_long(d, a)
+                if s >= 0:
+                    d.fmark[s] = 0
+                end
+            else op == 3:
+                s := _d_find_short(d, d.pic_fn - (a + 1))
+                old := _d_find_long(d, b)
+                if old >= 0:
+                    d.fmark[old] = 0
+                end
+                if s >= 0:
+                    d.fmark[s] = 2
+                    d.flong[s] = b
+                end
+            else op == 4:
+                repeat d.nslots in s:
+                    if d.fmark[s] == 2 and d.flong[s] >= a:
+                        d.fmark[s] = 0
+                    end
+                end
+                d.maxlong = a - 1
+            else op == 5:
+                repeat d.nslots in s:
+                    if s != cur:
+                        d.fmark[s] = 0
+                    end
+                end
+                d.maxlong = -1
+                d.fnum[cur] = 0
+                d.pic_fn = 0
+            else op == 6:
+                old := _d_find_long(d, b)
+                if old >= 0 and old != cur:
+                    d.fmark[old] = 0
+                end
+                d.fmark[cur] = 2
+                d.flong[cur] = b
+                as_long = true
+            end
+        end
+    else:
+        limit := d.maxrefs < 1 ? 1 : d.maxrefs
+        until _d_marked(d) >= limit:
+            if not _d_unmark_oldest(d):
+                break
+            end
+        end
+    end
+    if not as_long:
+        d.fmark[cur] = 1
+    end
+end
+
+func _d_pic_end(d &: _D264):
+    _d_deblock(d)
+    _d_mark(d)
+    d.last = d.cur
+    d.active = false
+end
+
+func _d_slice(d &: _D264, ref_idc: int, idr: bool): int:
+    if not _d_header(d, ref_idc, idr):
+        ret 0
+    end
+    total := d.mbw * d.mbh
+    if d.first_mb >= total:
+        _d_fail(d, "bad first macroblock")
+        ret 0
+    end
+    if d.active and (d.slice_fn != d.pic_fn or idr != d.pic_idr or d.first_mb == 0):
+        d.active = false
+    end
+    if not d.active:
+        if not _d_pic_begin(d, idr, ref_idc):
+            ret 0
+        end
+    end
+    d.sid = d.pic_sid
+    d.pic_sid++
+    if d.st == 0:
+        if not _d_reflist(d):
+            ret 0
+        end
+    end
+    if not _d_slice_data(d):
+        d.active = false
+        ret 0
+    end
+    if d.pic_mbs >= total:
+        _d_pic_end(d)
+        ret 2
+    end
+    ret 1
+end
+
+func _d_slice_data(d &: _D264): bool:
+    total := d.mbw * d.mbh
+    mut addr := d.first_mb
+    d.qp = d.slice_qp
+    mut go := true
+    until go:
+        if d.st == 0:
+            run := _d_uvlc(d)
+            if d.over or run > total - addr:
+                ret _d_fail(d, "bad skip run")
+            end
+            repeat run:
+                if not _d_skip_mb(d, addr):
+                    ret false
+                end
+                addr++
+            end
+            if run > 0 and not _d_more(d):
+                go = false
+            end
+        end
+        if go:
+            if addr >= total:
+                ret _d_fail(d, "slice runs past the picture")
+            end
+            if not _d_mb(d, addr):
+                ret false
+            end
+            addr++
+            if not _d_more(d):
+                go = false
+            end
+        end
+    end
+    if d.over:
+        ret _d_fail(d, "truncated picture data")
+    end
+    ret true
+end
+
+func _d_find_start(data: u8*, size: int, from: int): int:
+    mut i := from
+    until i + 3 <= size:
+        if (data[i + 2] as int) > 1:
+            i += 3
+        else:
+            if (data[i] as int) == 0 and (data[i + 1] as int) == 0 and (data[i + 2] as int) == 1:
+                ret i
+            end
+            i++
+        end
+    end
+    ret -1
+end
+
+func _d_feed(d &: _D264, data: u8*, size: int, off &: int): bool:
+    mut pos := off
+    mut result := false
+    mut busy := true
+    until busy:
+        s := _d_find_start(data, size, pos)
+        if s < 0:
+            pos = size
+            busy = false
+        else:
+            start := s + 3
+            nxt := _d_find_start(data, size, start)
+            mut fin := nxt < 0 ? size : nxt
+            until fin > start and (data[fin - 1] as int) == 0:
+                fin--
+            end
+            pos = nxt < 0 ? size : nxt
+            if fin > start:
+                head := data[start] as int
+                kind := head & 31
+                ref_idc := (head >> 5) & 3
+                if (head & 128) == 0 and (kind == 1 or kind == 5 or kind == 7 or kind == 8):
+                    if _d_load(d, data, start + 1, fin):
+                        if kind == 7:
+                            _d_sps(d)
+                        else kind == 8:
+                            _d_pps(d)
+                        else:
+                            if _d_slice(d, ref_idc, kind == 5) == 2:
+                                result = true
+                                busy = false
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    off = pos
+    ret result
+end
+
+func _d_output(d &: _D264, pixels: u8*, stride: int, format: int): bool:
+    if not d.fresh or d.last < 0 or pixels == null or stride < d.width or (format != 0 and format != 1):
+        ret false
+    end
+    base := _d_off(d.pool, d.last * d.fsize)
+    ru := _d_off(base, d.ysize)
+    rv := _d_off(ru, d.csize)
+    w := d.width
+    h := d.height
+    cw := w >> 1
+    ch := h >> 1
+    repeat h in y:
+        row := (d.cropt + y) * d.ys + d.cropl
+        repeat w in x:
+            pixels[y * stride + x] = base[row + x]
+        end
+    end
+    cx := d.cropl >> 1
+    cy := d.cropt >> 1
+    if format == 0:
+        repeat ch in y:
+            row := (cy + y) * d.cs + cx
+            repeat cw in x:
+                pixels[(h + y) * stride + x * 2] = ru[row + x]
+                pixels[(h + y) * stride + x * 2 + 1] = rv[row + x]
+            end
+        end
+    else:
+        cstride := (stride + 1) >> 1
+        repeat ch in y:
+            row := (cy + y) * d.cs + cx
+            repeat cw in x:
+                pixels[h * stride + y * cstride + x] = ru[row + x]
+                pixels[h * stride + ch * cstride + y * cstride + x] = rv[row + x]
+            end
+        end
+    end
+    ret true
+end

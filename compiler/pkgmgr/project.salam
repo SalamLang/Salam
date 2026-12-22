@@ -542,10 +542,38 @@ func feat_enable(
             why = "salam.toml: feature '" + name + "' must list feature names as strings"
             ret false
         end
+        if str.StartsWith(value.AsString(item), "dep:"):
+            continue
+        end
         if not feat_enable(doc, known, value.AsString(item), "feature '" + name + "'", enabled, why):
             ret false
         end
     end
+    ret true
+end
+
+func optional_dep(deps: value.Value, have: bool, name: str): bool:
+    if not have or not value.IsObject(deps):
+        ret false
+    end
+    mut ok := false
+    entry := value.ObjectGetOk(deps, name, ok)
+    if not ok or not value.IsObject(entry):
+        ret false
+    end
+    flag := value.ObjectGetOk(entry, "optional", ok)
+    ret ok and value.IsBool(flag) and value.AsBool(flag)
+end
+
+func feat_deps(dir: str, enabled: Vector<str>, why &: str): bool:
+    mut mods := Vector {} as Vector<str>
+    defer mods.Free()
+    mut feats := Vector {} as Vector<str>
+    defer feats.Free()
+    if not OffDependencies(dir, enabled, mods, feats, why):
+        ret false
+    end
+    SetOffDeps(mods, feats)
     ret true
 end
 
@@ -816,6 +844,8 @@ pub func ResolveFeatures(
         end
         known.Push(key)
     end
+    mut deps_ok := false
+    deps_tbl := value.ObjectGetOk(doc, "dependencies", deps_ok)
     each key in known:
         reqs := value.ObjectGet(tbl, key)
         repeat value.ArrayLen(reqs) in i:
@@ -823,6 +853,16 @@ pub func ResolveFeatures(
             if not value.IsString(item):
                 why = "salam.toml: feature '" + key + "' must list feature names as strings"
                 ret false
+            end
+            if str.StartsWith(value.AsString(item), "dep:"):
+                dname := str.Substr(value.AsString(item), 4, str.Len(value.AsString(item)) - 4)
+                if not optional_dep(deps_tbl, deps_ok, dname):
+                    why = "salam.toml: feature '" + key + "' lists '" + value.AsString(item) +
+                        "', but [dependencies] has no entry '" + dname +
+                        "' with optional = true"
+                    ret false
+                end
+                continue
             end
             if not feat_has(known, value.AsString(item)):
                 why = "salam.toml: feature '" + key + "' needs '" + value.AsString(item) +
@@ -884,8 +924,76 @@ pub func ApplyFeatures(
     FeatureNames(dir, known)
     feat_const("SALAM_FEATURES", enabled, consts)
     feat_const("SALAM_KNOWN_FEATURES", known, consts)
+    if not feat_deps(dir, enabled, why):
+        ret false
+    end
     ret feat_files(dir, known, enabled, why)
 end
+
+@en "OffDependencies"
+@fa "وابستگی های خاموش"
+pub func OffDependencies(dir: str, enabled: Vector<str>, mods &: Vector<str>, feats &: Vector<str>, why &: str): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret true
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret true
+    end
+    mut ok := false
+    deps := value.ObjectGetOk(doc, "dependencies", ok)
+    if not ok or not value.IsObject(deps):
+        ret true
+    end
+    tbl := value.ObjectGetOk(doc, "features", ok)
+    mut ftbl := value.NewValueObject()
+    if ok and value.IsObject(tbl):
+        ftbl = tbl
+    end
+    fkeys := value.ObjectKeys(ftbl)
+    defer fkeys.Free()
+    dkeys := value.ObjectKeys(deps)
+    defer dkeys.Free()
+    each dep in dkeys:
+        if not optional_dep(deps, true, dep):
+            continue
+        end
+        mut owners := ""
+        mut turned := false
+        each f in fkeys:
+            list := value.ObjectGet(ftbl, f)
+            if not value.IsArray(list):
+                continue
+            end
+            repeat value.ArrayLen(list) in i:
+                item := value.ArrayGet(list, i)
+                if value.IsString(item) and str.Equals(value.AsString(item), "dep:" + dep):
+                    if str.Len(owners) > 0:
+                        owners += ", "
+                    end
+                    owners += f
+                    if feat_has(enabled, f):
+                        turned = true
+                    end
+                end
+            end
+        end
+        if str.Len(owners) == 0:
+            why = "salam.toml: dependency '" + dep +
+                "' is optional, but no feature lists 'dep:" + dep + "'"
+            ret false
+        end
+        if not turned:
+            mods.Push(dep)
+            feats.Push(owners)
+        end
+    end
+    ret true
+end
+
 
 @en "ReadProfile"
 @fa "خواندن پیکربندی ساخت"

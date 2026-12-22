@@ -307,7 +307,7 @@ EOF_AMSGS
         done
         case "$name" in
         api | apirpc)
-            for need in Dockerfile compose.yaml .dockerignore; do
+            for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
                 if [ ! -f "$proj/$need" ]; then
                     echo "FAIL $label (init wrote no $need)"
                     rm -rf "$jobdir"
@@ -1373,6 +1373,8 @@ if want tools; then
     add_job script "tools/fa/project-features" "tools/bash/test-project-features.sh" "fa" "tests/fa/tools/project_features.out"
     add_job script "tools/en/project-feature-files" "tools/bash/test-project-feature-files.sh" "en" "tests/en/tools/project_feature_files.out"
     add_job script "tools/fa/project-feature-files" "tools/bash/test-project-feature-files.sh" "fa" "tests/fa/tools/project_feature_files.out"
+    add_job script "tools/en/optional-deps" "tools/bash/test-optional-deps.sh" "en" "tests/en/tools/optional_deps.out"
+    add_job script "tools/fa/optional-deps" "tools/bash/test-optional-deps.sh" "fa" "tests/fa/tools/optional_deps.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     case "$(uname -s 2>/dev/null)" in
     Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;
@@ -1423,6 +1425,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
         add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
+        add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"
         if command -v python3 >/dev/null 2>&1; then
             add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"

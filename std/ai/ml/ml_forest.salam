@@ -14,18 +14,16 @@
 package ml
 
 import matrix
+import mem
 import pool
 
 mut _rf_x := matrix.Matrix {}
 mut _rf_y := matrix.Matrix {}
 mut _rf_trees := Vector {} as Vector<DecisionTree>
-mut _rf_criterion := 0
-mut _rf_depth := 16
-mut _rf_leaf := 1
-mut _rf_features := 0
+mut _rf_proto := DecisionTree {}
 mut _rf_bootstrap := true
 mut _rf_seed := 0 as i64
-mut _rf_classes := 0
+mut _rf_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 
 @en "RandomForest"
 @fa "جنگل تصادفی"
@@ -83,27 +81,35 @@ pub struct RandomForest:
             end
             if mf < 1: mf = 1 end
         end
-        _rf_x = x
-        _rf_y = y
-        _rf_criterion = this.criterion
-        _rf_depth = this.max_depth
-        _rf_leaf = this.min_samples_leaf
-        _rf_features = mf
-        _rf_bootstrap = this.bootstrap
-        _rf_seed = this.seed
-        _rf_classes = 0
-        if this.IsRegression() == false: _rf_classes = CountClasses(y) end
-        _rf_trees = Vector {} as Vector<DecisionTree>
-        repeat this.n_trees: _rf_trees.Push(DecisionTree {}) end
+        mut classes := 0
+        if this.IsRegression() == false: classes = CountClasses(y) end
+        this.trees = Vector {} as Vector<DecisionTree>
+        repeat this.n_trees: this.trees.Push(DecisionTree {}) end
+        mut proto := DecisionTree {}
+        proto.criterion = this.criterion
+        proto.max_depth = this.max_depth
+        proto.min_samples_leaf = this.min_samples_leaf
+        proto.max_features = mf
+        proto.n_classes_hint = classes
         mut w := this.workers
         if w < 0: w = pool.CPUCount() as int end
-        if w <= 1:
-            repeat this.n_trees in t: _rf_fit_one(t as i64) end
+        if w <= 1 or atomic_swap(_rf_busy, 1 as i64) != (0 as i64):
+            repeat this.n_trees in t:
+                _rf_fit_one(t as i64, x, y, this.trees, proto, this.bootstrap, this.seed)
+            end
         else:
-            pool.ParallelFor(this.n_trees as i64, w as i64, (i: i64): _rf_fit_one(i) end)
+            _rf_x = x
+            _rf_y = y
+            _rf_trees = this.trees
+            _rf_proto = proto
+            _rf_bootstrap = this.bootstrap
+            _rf_seed = this.seed
+            pool.ParallelFor(this.n_trees as i64, w as i64, (i: i64): _rf_worker(i) end)
+            _rf_x = matrix.Matrix {}
+            _rf_y = matrix.Matrix {}
+            _rf_trees = Vector {} as Vector<DecisionTree>
+            atomic_store(_rf_busy, 0 as i64)
         end
-        this.trees = _rf_trees
-        _rf_trees = Vector {} as Vector<DecisionTree>
         if this.IsRegression(): this.n_classes = 1
         else:
             this.n_classes = CountClasses(y)
@@ -194,33 +200,40 @@ func _derive_seed(seed: i64, index: i64): i64:
     ret ((seed as u64) + (11400714819323198485 as u64) * ((index + (1 as i64)) as u64)) as i64
 end
 
-func _rf_fit_one(t: i64):
-    n := _rf_x.rows
-    seed := _derive_seed(_rf_seed, t)
+func _rf_fit_one(
+    t: i64,
+    x &: matrix.Matrix,
+    y &: matrix.Matrix,
+    trees &: Vector<DecisionTree>,
+    proto: DecisionTree,
+    bootstrap: bool,
+    base_seed: i64
+):
+    n := x.rows
+    seed := _derive_seed(base_seed, t)
     mut g := matrix.NewRng(seed)
     mut xb := matrix.Matrix {}
     mut yb := matrix.Matrix {}
-    if _rf_bootstrap:
-        xb = matrix.Zeros(n, _rf_x.cols)
+    if bootstrap:
+        xb = matrix.Zeros(n, x.cols)
         yb = matrix.Zeros(n, 1)
         repeat n in i:
             src := (g.next_float() * (n as f64)) as int
-            repeat _rf_x.cols in j: xb.Set(i, j, _rf_x.at(src, j)) end
-            yb.Set(i, 0, _rf_y.at(src, 0))
+            repeat x.cols in j: xb.Set(i, j, x.at(src, j)) end
+            yb.Set(i, 0, y.at(src, 0))
         end
     else:
-        xb = matrix.Clone(_rf_x)
-        yb = matrix.Clone(_rf_y)
+        xb = matrix.Clone(x)
+        yb = matrix.Clone(y)
     end
-    mut tree := DecisionTree {}
-    tree.criterion = _rf_criterion
-    tree.max_depth = _rf_depth
-    tree.min_samples_leaf = _rf_leaf
-    tree.max_features = _rf_features
+    mut tree := proto
     tree.seed = seed + 1
-    tree.n_classes_hint = _rf_classes
     tree.Fit(xb, yb)
-    _rf_trees.Set(t as int, tree)
+    trees.Set(t as int, tree)
     matrix.Free(xb)
     matrix.Free(yb)
+end
+
+func _rf_worker(t: i64):
+    _rf_fit_one(t, _rf_x, _rf_y, _rf_trees, _rf_proto, _rf_bootstrap, _rf_seed)
 end

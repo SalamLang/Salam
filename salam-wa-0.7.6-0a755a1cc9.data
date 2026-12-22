@@ -157749,6 +157749,690 @@ end
 end
 ret img
 end
+package datamatrix
+import image
+import math
+import mem
+const _MOST_BYTES := 2147483647
+const _MOST_SIDE := 65535
+const _MOST_TRIES := 24
+struct _Pic:
+pub w: int = 0
+pub h: int = 0
+pub gray: u8* = null
+pub stride: int = 0
+pub inv: bool = false
+pub norm: f64 = 1.0
+pub sw: int = 0
+pub cut: Vector<int> = Vector {}
+pub bits: u8* = null
+end
+struct _Xform:
+pub a11: f64 = 0.0
+pub a21: f64 = 0.0
+pub a31: f64 = 0.0
+pub a12: f64 = 0.0
+pub a22: f64 = 0.0
+pub a32: f64 = 0.0
+pub a13: f64 = 0.0
+pub a23: f64 = 0.0
+pub a33: f64 = 1.0
+end
+struct _Quad:
+pub x0: f64 = 0.0
+pub y0: f64 = 0.0
+pub x1: f64 = 0.0
+pub y1: f64 = 0.0
+pub x2: f64 = 0.0
+pub y2: f64 = 0.0
+pub x3: f64 = 0.0
+pub y3: f64 = 0.0
+pub n: int = 0
+pub score: f64 = 9999.0
+end
+func _dm_clamp(v: int, lo: int, hi: int): int:
+if v < lo: ret lo end
+if v > hi: ret hi end
+ret v
+end
+func _dm_thresholds(s &: _Pic):
+w := s.w
+h := s.h
+sw := (w + 7) / 8
+sh := (h + 7) / 8
+s.sw = sw
+s.cut.Clear()
+s.cut.Reserve(sw * sh)
+if sw < 5 or sh < 5:
+mut lo := 255
+mut hi := 0
+repeat h in y:
+repeat w in x:
+p := s.gray[y * s.stride + x] as int
+if p < lo: lo = p end
+if p > hi: hi = p end
+end
+end
+repeat sw * sh:
+s.cut.Push((lo + hi) / 2)
+end
+ret
+end
+mut avg := Vector {} as Vector<int>
+avg.Reserve(sw * sh)
+repeat sh in row:
+y0 := _dm_clamp(row * 8, 0, h - 8)
+repeat sw in col:
+x0 := _dm_clamp(col * 8, 0, w - 8)
+mut sum := 0
+mut lo := 255
+mut hi := 0
+repeat 8 in yy:
+base := (y0 + yy) * s.stride + x0
+repeat 8 in xx:
+p := s.gray[base + xx] as int
+sum += p
+if p < lo: lo = p end
+if p > hi: hi = p end
+end
+end
+mut a := sum / 64
+if hi - lo <= 24:
+a = lo / 2
+if row > 0 and col > 0:
+up := avg.Get((row - 1) * sw + col)
+left := avg.Get(row * sw + col - 1)
+diag := avg.Get((row - 1) * sw + col - 1)
+n := (up + 2 * left + diag) / 4
+if lo < n: a = n end
+end
+end
+avg.Push(a)
+end
+end
+repeat sh in row:
+top := _dm_clamp(row, 2, sh - 3)
+repeat sw in col:
+left := _dm_clamp(col, 2, sw - 3)
+mut sum := 0
+mut dy := -2
+until dy <= 2:
+at := (top + dy) * sw + left
+sum += avg.Get(at - 2) + avg.Get(at - 1) + avg.Get(at)
+sum += avg.Get(at + 1) + avg.Get(at + 2)
+dy++
+end
+s.cut.Push(sum / 25)
+end
+end
+avg.Free()
+end
+func _dm_contrast(s &: _Pic):
+mut hist := Vector {} as Vector<int>
+repeat 256:
+hist.Push(0)
+end
+mut step := s.h / 400
+if step < 1: step = 1 end
+mut total := 0
+mut y := 0
+until y < s.h:
+repeat s.w in x:
+v := s.gray[y * s.stride + x] as int
+hist.Set(v, hist.Get(v) + 1)
+total++
+end
+y += step
+end
+mut lo := 0
+mut hi := 255
+mut acc := 0
+until acc * 100 < total and lo < 255:
+acc += hist.Get(lo)
+lo++
+end
+acc = 0
+until acc * 100 < total and hi > 0:
+acc += hist.Get(hi)
+hi--
+end
+hist.Free()
+mut spread := (hi - lo) as f64
+if spread < 40.0: spread = 40.0 end
+s.norm = 255.0 / spread
+if s.norm < 1.0: s.norm = 1.0 end
+end
+func _dm_global_cut(s &: _Pic):
+mut hist := Vector {} as Vector<int>
+repeat 256:
+hist.Push(0)
+end
+mut step := s.h / 400
+if step < 1: step = 1 end
+mut total := 0
+mut y := 0
+until y < s.h:
+repeat s.w in x:
+v := s.gray[y * s.stride + x] as int
+hist.Set(v, hist.Get(v) + 1)
+total++
+end
+y += step
+end
+mut sum := 0.0
+repeat 256 in i:
+sum += (i as f64) * (hist.Get(i) as f64)
+end
+mut below := 0
+mut below_sum := 0.0
+mut best := 0.0
+mut cut := 128
+repeat 256 in i:
+below += hist.Get(i)
+below_sum += (i as f64) * (hist.Get(i) as f64)
+above := total - below
+if below > 0 and above > 0:
+m1 := below_sum / (below as f64)
+m2 := (sum - below_sum) / (above as f64)
+spread := (below as f64) * (above as f64) * (m1 - m2) * (m1 - m2)
+if spread > best:
+best = spread
+cut = i
+end
+end
+end
+hist.Free()
+s.cut.Clear()
+repeat s.sw * ((s.h + 7) / 8):
+s.cut.Push(cut)
+end
+end
+func _dm_binarize(s &: _Pic):
+w := s.w
+repeat s.h in y:
+trow := (y / 8) * s.sw
+src := y * s.stride
+dst := y * w
+repeat s.sw in col:
+t := s.cut.Get(trow + col)
+x0 := col * 8
+mut x1 := x0 + 8
+if x1 > w: x1 = w end
+mut x := x0
+until x < x1:
+dark := ((s.gray[src + x] as int) <= t) != s.inv
+s.bits[dst + x] = if dark: 1 as u8 else: 0 as u8 end
+x++
+end
+end
+end
+end
+func _dm_margin(s &: _Pic, px: f64, py: f64): f64:
+if px < 0.0 or py < 0.0 or px >= (s.w as f64) or py >= (s.h as f64): ret -1.0 end
+fx := px - 0.5
+fy := py - 0.5
+mut x0 := fx as int
+mut y0 := fy as int
+if fx < 0.0: x0 = 0 end
+if fy < 0.0: y0 = 0 end
+mut x1 := x0 + 1
+mut y1 := y0 + 1
+if x1 >= s.w: x1 = s.w - 1 end
+if y1 >= s.h: y1 = s.h - 1 end
+mut ax := fx - (x0 as f64)
+mut ay := fy - (y0 as f64)
+if ax < 0.0: ax = 0.0 end
+if ay < 0.0: ay = 0.0 end
+r0 := y0 * s.stride
+r1 := y1 * s.stride
+v0 := (s.gray[r0 + x0] as f64) * (1.0 - ax) + (s.gray[r0 + x1] as f64) * ax
+v1 := (s.gray[r1 + x0] as f64) * (1.0 - ax) + (s.gray[r1 + x1] as f64) * ax
+v := v0 * (1.0 - ay) + v1 * ay
+t := s.cut.Get((py as int) / 8 * s.sw + (px as int) / 8)
+m := (t as f64) + 0.5 - v
+ret if s.inv: -m else: m end
+end
+func _dm_fabs(v: f64): f64:
+if v < 0.0: ret -v end
+ret v
+end
+func _dm_xform_square(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64): _Xform:
+dx3 := x0 - x1 + x2 - x3
+dy3 := y0 - y1 + y2 - y3
+if dx3 == 0.0 and dy3 == 0.0:
+ret _Xform {
+a11 = x1 - x0,
+a21 = x2 - x1,
+a31 = x0,
+a12 = y1 - y0,
+a22 = y2 - y1,
+a32 = y0,
+a13 = 0.0,
+a23 = 0.0,
+a33 = 1.0
+}
+end
+dx1 := x1 - x2
+dx2 := x3 - x2
+dy1 := y1 - y2
+dy2 := y3 - y2
+den := dx1 * dy2 - dx2 * dy1
+a13 := (dx3 * dy2 - dx2 * dy3) / den
+a23 := (dx1 * dy3 - dx3 * dy1) / den
+ret _Xform {
+a11 = x1 - x0 + a13 * x1,
+a21 = x3 - x0 + a23 * x3,
+a31 = x0,
+a12 = y1 - y0 + a13 * y1,
+a22 = y3 - y0 + a23 * y3,
+a32 = y0,
+a13 = a13,
+a23 = a23,
+a33 = 1.0
+}
+end
+func _dm_xf(q: _Quad): _Xform:
+ret _dm_xform_square(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3)
+end
+func _dm_cells(n: int, budget: int, out &: Vector<int>):
+out.Clear()
+mut regions := 1
+repeat _SYMBOLS in k:
+if _SIZE[k] == n: regions = _REGIONS[k] end
+end
+r := n / regions
+every := (n * n) / budget + 1
+mut q := 0
+repeat n * n in i:
+rx := (i % n) % r
+ry := (i / n) % r
+if rx == 0 or ry == r - 1:
+out.Push(i * 4 + 1)
+else ry == 0:
+out.Push(i * 4 + (if rx % 2 == 0: 1 else: 0 end))
+else rx == r - 1:
+out.Push(i * 4 + (if (r - 1 - ry) % 2 == 0: 1 else: 0 end))
+else:
+q++
+if q % every == 0: out.Push(i * 4 + 2) end
+end
+end
+end
+func _dm_at(s &: _Pic, t: _Xform, fx: f64, fy: f64): f64:
+den := t.a13 * fx + t.a23 * fy + t.a33
+px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+ret _dm_margin(s, px, py)
+end
+func _dm_soft(s &: _Pic, t: _Xform, fx: f64, fy: f64, e: f64): f64:
+ret (_dm_at(s, t, fx, fy) * 2.0 + _dm_at(s, t, fx + e, fy) + _dm_at(s, t, fx - e, fy) + _dm_at(s, t, fx, fy + e) + _dm_at(s, t, fx, fy - e)) / 6.0
+end
+func _dm_score(s &: _Pic, q: _Quad, cells &: Vector<int>, soft: bool): f64:
+t := _dm_xf(q)
+d := q.n as f64
+e := 0.3 / d
+mut bad := 0
+mut known := 0
+mut sum := 0.0
+n := cells.Len()
+repeat n in i:
+c := cells.Get(i)
+kind := c & 3
+idx := c >> 2
+fx := (((idx % q.n) as f64) + 0.5) / d
+fy := (((idx / q.n) as f64) + 0.5) / d
+m := if soft: _dm_soft(s, t, fx, fy, e) else: _dm_at(s, t, fx, fy) end
+if kind == 2:
+sum += _dm_fabs(m) * s.norm
+else:
+known++
+v := if kind == 1: m else: -m end
+if v < 0.0: bad++ end
+sum += v * s.norm
+end
+end
+if known == 0: ret 9999.0 end
+ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
+end
+func _dm_move(q &: _Quad, k: int, dx: f64, dy: f64):
+if k == 0:
+q.x0 += dx
+q.y0 += dy
+else k == 1:
+q.x1 += dx
+q.y1 += dy
+else k == 2:
+q.x2 += dx
+q.y2 += dy
+else:
+q.x3 += dx
+q.y3 += dy
+end
+end
+func _dm_descend(s &: _Pic, q &: _Quad, cells &: Vector<int>, k: int, step: f64): bool:
+mut best := q
+mut dy := -1
+until dy <= 1:
+mut dx := -1
+until dx <= 1:
+if dx != 0 or dy != 0:
+mut c := q
+_dm_move(c, k, (dx as f64) * step, (dy as f64) * step)
+c.score = _dm_score(s, c, cells, true)
+if c.score < best.score - 0.001: best = c end
+end
+dx++
+end
+dy++
+end
+better := best.score < q.score
+q = best
+ret better
+end
+func _dm_refine(s &: _Pic, q &: _Quad, cells &: Vector<int>, ms: f64):
+mut step := ms * 0.5
+until step >= ms * 0.08:
+mut moved := false
+repeat 4 in k:
+if _dm_descend(s, q, cells, k, step): moved = true end
+end
+if not moved: step /= 2.0 end
+end
+end
+func _dm_sample(s &: _Pic, q: _Quad): Code:
+t := _dm_xf(q)
+d := q.n as f64
+mut code := Code { size = q.n }
+repeat q.n in y:
+fy := ((y as f64) + 0.5) / d
+repeat q.n in x:
+fx := ((x as f64) + 0.5) / d
+den := t.a13 * fx + t.a23 * fy + t.a33
+px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+code.modules.Push(if _dm_margin(s, px, py) >= 0.0: 1 as u8 else: 0 as u8 end)
+end
+end
+ret code
+end
+func _dm_extent(pix &: Vector<int>, w: int, step: int, ang: f64, ext &: Vector<f64>):
+c := math.Cos(ang)
+sn := math.Sin(ang)
+mut umin := 1.0e300
+mut umax := -1.0e300
+mut vmin := 1.0e300
+mut vmax := -1.0e300
+mut i := 0
+until i < pix.Len():
+p := pix.Get(i)
+x := (p % w) as f64
+y := (p / w) as f64
+u := x * c + y * sn
+v := y * c - x * sn
+if u < umin: umin = u end
+if u > umax: umax = u end
+if v < vmin: vmin = v end
+if v > vmax: vmax = v end
+i += step
+end
+ext.Set(0, umin)
+ext.Set(1, umax)
+ext.Set(2, vmin)
+ext.Set(3, vmax)
+end
+func _dm_angle(pix &: Vector<int>, w: int, ext &: Vector<f64>): f64:
+step := pix.Len() / 3000 + 1
+mut best := 0.0
+mut area := 1.0e300
+mut a := 0.0
+until a < 1.5707963267948966:
+_dm_extent(pix, w, step, a, ext)
+v := (ext.Get(1) - ext.Get(0)) * (ext.Get(3) - ext.Get(2))
+if v < area:
+area = v
+best = a
+end
+a += 0.05
+end
+mut fine := best - 0.05
+until fine <= best + 0.05:
+_dm_extent(pix, w, step, fine, ext)
+v := (ext.Get(1) - ext.Get(0)) * (ext.Get(3) - ext.Get(2))
+if v < area:
+area = v
+best = fine
+end
+fine += 0.008
+end
+_dm_extent(pix, w, step, best, ext)
+ret best
+end
+func _dm_corner(ang: f64, u: f64, v: f64, xs: bool): f64:
+if xs: ret u * math.Cos(ang) - v * math.Sin(ang) end
+ret u * math.Sin(ang) + v * math.Cos(ang)
+end
+func _dm_corners(ang: f64, ext: Vector<f64>, r: int, n: int): _Quad:
+mut xs := Vector {} as Vector<f64>
+mut ys := Vector {} as Vector<f64>
+repeat 4 in k:
+u := if k == 0 or k == 3: ext.Get(0) else: ext.Get(1) end
+v := if k < 2: ext.Get(2) else: ext.Get(3) end
+xs.Push(_dm_corner(ang, u, v, true))
+ys.Push(_dm_corner(ang, u, v, false))
+end
+q := _Quad {
+x0 = xs.Get(r % 4),
+y0 = ys.Get(r % 4),
+x1 = xs.Get((r + 1) % 4),
+y1 = ys.Get((r + 1) % 4),
+x2 = xs.Get((r + 2) % 4),
+y2 = ys.Get((r + 2) % 4),
+x3 = xs.Get((r + 3) % 4),
+y3 = ys.Get((r + 3) % 4),
+n = n
+}
+xs.Free()
+ys.Free()
+ret q
+end
+func _dm_try_quad(s &: _Pic, q0: _Quad, ms: f64, out &: Decoded): bool:
+mut q := q0
+mut cells := Vector {} as Vector<int>
+_dm_cells(q.n, 1500, cells)
+_dm_refine(s, q, cells, ms)
+cells.Free()
+if q.score > 40.0: ret false end
+code := _dm_sample(s, q)
+d := Decode(code)
+code.modules.Free()
+mut room := 0
+repeat _SYMBOLS in k:
+if _SIZE[k] == q.n: room = _ECC[k] / 4 end
+end
+if d.found and d.corrected <= room:
+out = d
+ret true
+end
+ret false
+end
+func _dm_try(s &: _Pic, pix &: Vector<int>, out &: Decoded): bool:
+mut ext := Vector {} as Vector<f64>
+repeat 4:
+ext.Push(0.0)
+end
+ang := _dm_angle(pix, s.w, ext)
+du := ext.Get(1) - ext.Get(0)
+dv := ext.Get(3) - ext.Get(2)
+mut found := false
+if du > 0.0 and dv > 0.0 and du < dv * 1.4 and dv < du * 1.4:
+side := (du + dv) / 2.0
+mut rank := Vector {} as Vector<f64>
+mut cells := Vector {} as Vector<int>
+repeat _SYMBOLS in k:
+n := _SIZE[k]
+_dm_cells(n, 250, cells)
+repeat 4 in r:
+q := _dm_corners(ang, ext, r, n)
+if side / (n as f64) < 2.0:
+rank.Push(9999.0)
+else:
+rank.Push(_dm_score(s, q, cells, true))
+end
+end
+end
+cells.Free()
+repeat 4:
+mut bi := -1
+repeat rank.Len() in i:
+if rank.Get(i) < 300.0 and (bi < 0 or rank.Get(i) < rank.Get(bi)): bi = i end
+end
+if bi >= 0 and not found:
+rank.Set(bi, 9999.0)
+n := _SIZE[bi / 4]
+found = _dm_try_quad(s, _dm_corners(ang, ext, bi % 4, n), side / (n as f64), out)
+end
+end
+rank.Free()
+end
+ext.Free()
+ret found
+end
+func _dm_find(s &: _Pic, out &: Decoded): bool:
+w := s.w
+h := s.h
+seen := mem.AllocateZeroed((w * h) as u64) as u8*
+if seen == null: ret false end
+mut stack := Vector {} as Vector<int>
+mut pix := Vector {} as Vector<int>
+mut found := false
+mut tried := 0
+mut y := 0
+until y < h and not found and tried < _MOST_TRIES:
+repeat w in x:
+i := y * w + x
+if not found and s.bits[i] != (0 as u8) and seen[i] == (0 as u8):
+stack.Clear()
+pix.Clear()
+stack.Push(i)
+seen[i] = 1 as u8
+mut minx := x
+mut maxx := x
+mut miny := y
+mut maxy := y
+until stack.Len() > 0:
+cur := stack.Pop()
+pix.Push(cur)
+cx := cur % w
+cy := cur / w
+if cx < minx: minx = cx end
+if cx > maxx: maxx = cx end
+if cy < miny: miny = cy end
+if cy > maxy: maxy = cy end
+mut dy := -1
+until dy <= 1:
+mut dx := -1
+until dx <= 1:
+nx := cx + dx
+ny := cy + dy
+if nx >= 0 and ny >= 0 and nx < w and ny < h:
+j := ny * w + nx
+if s.bits[j] != (0 as u8) and seen[j] == (0 as u8):
+seen[j] = 1 as u8
+stack.Push(j)
+end
+end
+dx++
+end
+dy++
+end
+end
+bw := maxx - minx + 1
+bh := maxy - miny + 1
+fill := pix.Len() * 100 / (bw * bh)
+big := bw * 50 >= w * 49 or bh * 50 >= h * 49
+if tried < _MOST_TRIES and bw >= 14 and bh >= 14 and pix.Len() >= 60 and not big and fill >= 10 and fill <= 96 and bw * 2 >= bh and bh * 2 >= bw:
+tried++
+found = _dm_try(s, pix, out)
+end
+end
+end
+y++
+end
+stack.Free()
+pix.Free()
+mem.Free(seen as void*)
+ret found
+end
+func _dm_decode_luma(gray: u8*, width: int, height: int, stride: int): Decoded:
+mut out := Decoded {}
+mut s := _Pic {
+w = width,
+h = height,
+gray = gray,
+stride = stride
+}
+s.bits = mem.Allocate((width * height) as u64) as u8*
+if s.bits == null: ret out end
+_dm_thresholds(s)
+_dm_contrast(s)
+_dm_binarize(s)
+mut pass := 0
+until pass < 4 and not out.found:
+if pass == 1 or pass == 3: s.inv = not s.inv end
+if pass == 2:
+_dm_global_cut(s)
+s.inv = false
+end
+if pass > 0: _dm_binarize(s) end
+_dm_find(s, out)
+pass++
+end
+mem.Free(s.bits as void*)
+s.cut.Free()
+ret out
+end
+func _dm_side(n: int): bool:
+ret n >= 10 and n <= _MOST_SIDE
+end
+@en "DecodeLuma"
+@fa "خواندن روشنایی"
+pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
+if pixels == null or not _dm_side(width) or not _dm_side(height) or stride < width: ret Decoded {} end
+if stride > _MOST_BYTES / height: ret Decoded {} end
+ret _dm_decode_luma(pixels, width, height, stride)
+end
+@en "DecodeRGBA"
+@fa "خواندن آر جی بی ای"
+pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
+if pixels == null or not _dm_side(width) or not _dm_side(height): ret Decoded {} end
+if stride < width * 4: ret Decoded {} end
+if stride > _MOST_BYTES / height: ret Decoded {} end
+buf := mem.Allocate((width * height) as u64)
+if buf == null: ret Decoded {} end
+gray := buf as u8*
+repeat height in y:
+row := y * stride
+repeat width in x:
+off := row + x * 4
+r := pixels[off] as int
+g := pixels[off + 1] as int
+b := pixels[off + 2] as int
+a := pixels[off + 3] as int
+mut v := (r * 77 + g * 150 + b * 29) >> 8
+if a < 255: v = (v * a + 255 * (255 - a)) / 255 end
+gray[y * width + x] = v as u8
+end
+end
+out := _dm_decode_luma(gray, width, height, width)
+mem.Free(buf)
+ret out
+end
+@en "Decode"
+@fa "خواندن"
+pub func Decode(img: image.Image): Decoded:
+if image.IsEmpty(img) or not _dm_side(img.width): ret Decoded {} end
+ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
+end
 @en "encoding"
 @fa "کدگذاری"
 package encoding
@@ -171839,6 +172523,7 @@ pub h: int = 0
 pub gray: u8* = null
 pub stride: int = 0
 pub inv: bool = false
+pub norm: f64 = 1.0
 pub sw: int = 0
 pub cut: Vector<int> = Vector {}
 pub bits: u8* = null
@@ -171950,6 +172635,86 @@ s.cut.Push(sum / 25)
 end
 end
 avg.Free()
+end
+func _contrast(s &: _Scan):
+mut hist := Vector {} as Vector<int>
+repeat 256:
+hist.Push(0)
+end
+mut step := s.h / 400
+if step < 1: step = 1 end
+mut total := 0
+mut y := 0
+until y < s.h:
+repeat s.w in x:
+v := s.gray[y * s.stride + x] as int
+hist.Set(v, hist.Get(v) + 1)
+total++
+end
+y += step
+end
+mut lo := 0
+mut hi := 255
+mut acc := 0
+until acc * 100 < total and lo < 255:
+acc += hist.Get(lo)
+lo++
+end
+acc = 0
+until acc * 100 < total and hi > 0:
+acc += hist.Get(hi)
+hi--
+end
+hist.Free()
+mut spread := (hi - lo) as f64
+if spread < 40.0: spread = 40.0 end
+s.norm = 255.0 / spread
+if s.norm < 1.0: s.norm = 1.0 end
+end
+func _global_cut(s &: _Scan):
+mut hist := Vector {} as Vector<int>
+repeat 256:
+hist.Push(0)
+end
+mut step := s.h / 400
+if step < 1: step = 1 end
+mut total := 0
+mut y := 0
+until y < s.h:
+repeat s.w in x:
+v := s.gray[y * s.stride + x] as int
+hist.Set(v, hist.Get(v) + 1)
+total++
+end
+y += step
+end
+mut sum := 0.0
+repeat 256 in i:
+sum += (i as f64) * (hist.Get(i) as f64)
+end
+mut below := 0
+mut below_sum := 0.0
+mut best := 0.0
+mut cut := 128
+repeat 256 in i:
+below += hist.Get(i)
+below_sum += (i as f64) * (hist.Get(i) as f64)
+above := total - below
+if below > 0 and above > 0:
+m1 := below_sum / (below as f64)
+m2 := (sum - below_sum) / (above as f64)
+spread := (below as f64) * (above as f64) * (m1 - m2) * (m1 - m2)
+if spread > best:
+best = spread
+cut = i
+end
+end
+end
+hist.Free()
+s.cut.Clear()
+repeat s.sw * ((s.h + 7) / 8):
+s.cut.Push(cut)
+end
 end
 func _binarize(s &: _Scan):
 w := s.w
@@ -172382,12 +173147,12 @@ px := (t.a11 * fx + t.a21 * fy + t.a31) / den
 py := (t.a12 * fx + t.a22 * fy + t.a32) / den
 m := _margin(s, px, py)
 if kind == 2:
-sum += _fabs(m)
+sum += _fabs(m) * s.norm
 else:
 known++
 v := if kind == 1: m else: -m end
 if v < 0.0: bad++ end
-sum += v
+sum += v * s.norm
 end
 end
 ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
@@ -172652,9 +173417,11 @@ h.score = _fit_score(s, h, cells)
 if h.score < f.score: f = h end
 end
 end
+f0 := f
 _refine(s, f, cells, ms)
 if f.score < 30.0 and not done:
 done = _decode_fit(s, f, out)
+if not done and f0.score < 30.0: done = _decode_fit(s, f0, out) end
 else:
 fits.Push(f)
 end
@@ -172754,7 +173521,7 @@ end
 func _detect(s &: _Scan, out &: Decoded): bool:
 _find_centers(s)
 n := s.centers.Len()
-if n < 3: ret false end
+if n < 3: ret _detect_micro(s, out) end
 mut strong := 0
 repeat n in i:
 if s.centers.Get(i).count >= 2: strong++ end
@@ -172778,6 +173545,7 @@ c.count = -1
 s.centers.Set(p.i, c)
 end
 ids.Free()
+if not found: found = _detect_micro(s, out) end
 ret found
 end
 func _scan_free(s &: _Scan):
@@ -172798,11 +173566,22 @@ stride = stride
 s.bits = mem.Allocate((width * height) as u64) as u8*
 if s.bits == null: ret out end
 _thresholds(s)
+_contrast(s)
 _binarize(s)
 if not _detect(s, out):
 s.inv = true
 _binarize(s)
 _detect(s, out)
+end
+if not out.found:
+_global_cut(s)
+s.inv = false
+_binarize(s)
+if not _detect(s, out):
+s.inv = true
+_binarize(s)
+_detect(s, out)
+end
 end
 _scan_free(s)
 ret out
@@ -173386,6 +174165,341 @@ mask = best
 }
 code.modules = g.mods
 ret code
+end
+package qrcode
+import math
+const _MQ_TRIES := 6
+struct _MqFit:
+pub x0: f64 = 0.0
+pub y0: f64 = 0.0
+pub x1: f64 = 0.0
+pub y1: f64 = 0.0
+pub x2: f64 = 0.0
+pub y2: f64 = 0.0
+pub x3: f64 = 0.0
+pub y3: f64 = 0.0
+pub dim: int = 0
+pub score: f64 = 9999.0
+end
+func _mq_angle(s &: _Scan, c: _Center): f64:
+r := (c.size * 4.0) as int + 1
+cx := c.x as int
+cy := c.y as int
+mut re := 0.0
+mut im := 0.0
+mut y := cy - r
+until y <= cy + r:
+mut x := cx - r
+until x <= cx + r:
+if x >= 1 and y >= 1 and x < s.w - 1 and y < s.h - 1:
+row := y * s.stride
+up := row - s.stride
+dn := row + s.stride
+gx := (s.gray[up + x + 1] as f64) + 2.0 * (s.gray[row + x + 1] as f64) + (s.gray[dn + x + 1] as f64) - (s.gray[up + x - 1] as f64) - 2.0 * (s.gray[row + x - 1] as f64) - (s.gray[dn + x - 1] as f64)
+gy := (s.gray[dn + x - 1] as f64) + 2.0 * (s.gray[dn + x] as f64) + (s.gray[dn + x + 1] as f64) - (s.gray[up + x - 1] as f64) - 2.0 * (s.gray[up + x] as f64) - (s.gray[up + x + 1] as f64)
+m2 := gx * gx + gy * gy
+if m2 > 0.0:
+k := 1.0 / (m2 * math.Sqrt(m2))
+a := gx * gx - gy * gy
+b := 2.0 * gx * gy
+re += (a * a - b * b) * k
+im += 2.0 * a * b * k
+end
+end
+x++
+end
+y++
+end
+ret math.Atan2(im, re) / 4.0
+end
+func _mq_size(s &: _Scan, c: _Center, a: f64): f64:
+mut sum := 0.0
+mut n := 0
+reach := c.size * 6.0
+repeat 4 in k:
+b := a + (k as f64) * 1.5707963267948966
+d := _walk(s, c.x, c.y, c.x + math.Cos(b) * reach, c.y + math.Sin(b) * reach)
+if d > 0.0:
+sum += d / 3.5
+n++
+end
+end
+if n == 0: ret c.size * math.Cos(a) end
+ret sum / (n as f64)
+end
+func _mq_cells(dim: int, out &: Vector<int>):
+out.Clear()
+if dim < 9:
+repeat dim * dim in i:
+dx := (i % dim) - 3
+dy := (i / dim) - 3
+mut d := _abs(dx)
+if _abs(dy) > d: d = _abs(dy) end
+out.Push(i * 4 + (if d != 2: 1 else: 0 end))
+end
+ret
+end
+mut g := _grid_new(dim)
+_mq_function_patterns(g)
+repeat dim * dim in i:
+x := i % dim
+y := i / dim
+info := (x == 8 and y >= 1 and y <= 8) or (y == 8 and x >= 1 and x <= 8)
+if g.fn.Get(i) != (0 as u8) and not info:
+out.Push(i * 4 + (g.mods.Get(i) as int))
+else:
+out.Push(i * 4 + 2)
+end
+end
+g.mods.Free()
+g.fn.Free()
+end
+func _mq_xf(f: _MqFit): _Xform:
+ret _xform_square(f.x0, f.y0, f.x1, f.y1, f.x2, f.y2, f.x3, f.y3)
+end
+func _mq_score(s &: _Scan, f: _MqFit, cells &: Vector<int>): f64:
+t := _mq_xf(f)
+d := f.dim as f64
+mut bad := 0
+mut known := 0
+mut sum := 0.0
+n := cells.Len()
+repeat n in i:
+c := cells.Get(i)
+kind := c & 3
+idx := c >> 2
+fx := (((idx % f.dim) as f64) + 0.5) / d
+fy := (((idx / f.dim) as f64) + 0.5) / d
+den := t.a13 * fx + t.a23 * fy + t.a33
+px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+m := _margin(s, px, py)
+if kind == 2:
+sum += _fabs(m) * s.norm
+else:
+known++
+v := if kind == 1: m else: -m end
+if v < 0.0: bad++ end
+sum += v * s.norm
+end
+end
+ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
+end
+func _mq_start(c: _Center, a: f64, dim: int): _MqFit:
+ux := math.Cos(a) * c.size
+uy := math.Sin(a) * c.size
+vx := -uy
+vy := ux
+d := dim as f64
+ret _MqFit {
+x0 = c.x - 3.5 * ux - 3.5 * vx,
+y0 = c.y - 3.5 * uy - 3.5 * vy,
+x1 = c.x + (d - 3.5) * ux - 3.5 * vx,
+y1 = c.y + (d - 3.5) * uy - 3.5 * vy,
+x2 = c.x + (d - 3.5) * ux + (d - 3.5) * vx,
+y2 = c.y + (d - 3.5) * uy + (d - 3.5) * vy,
+x3 = c.x - 3.5 * ux + (d - 3.5) * vx,
+y3 = c.y - 3.5 * uy + (d - 3.5) * vy,
+dim = dim
+}
+end
+func _mq_move(f &: _MqFit, k: int, dx: f64, dy: f64):
+if k == 0:
+f.x0 += dx
+f.y0 += dy
+else k == 1:
+f.x1 += dx
+f.y1 += dy
+else k == 2:
+f.x2 += dx
+f.y2 += dy
+else:
+f.x3 += dx
+f.y3 += dy
+end
+end
+func _mq_descend(s &: _Scan, f &: _MqFit, cells &: Vector<int>, k: int, step: f64): bool:
+mut best := f
+mut dy := -1
+until dy <= 1:
+mut dx := -1
+until dx <= 1:
+if dx != 0 or dy != 0:
+mut c := f
+_mq_move(c, k, (dx as f64) * step, (dy as f64) * step)
+c.score = _mq_score(s, c, cells)
+if c.score < best.score - 0.001: best = c end
+end
+dx++
+end
+dy++
+end
+better := best.score < f.score
+f = best
+ret better
+end
+func _mq_refine(s &: _Scan, f &: _MqFit, cells &: Vector<int>, ms: f64):
+mut step := ms * 1.0
+until step >= ms * 0.1:
+mut moved := false
+repeat 4 in k:
+if _mq_descend(s, f, cells, k, step): moved = true end
+end
+if not moved: step /= 2.0 end
+end
+end
+func _mq_fixes(version: int): int:
+if version == 1: ret 0 end
+if version == 2: ret 1 end
+if version == 3: ret 2 end
+ret 3
+end
+func _mq_try(s &: _Scan, f: _MqFit, out &: Decoded): bool:
+if f.score > 40.0: ret false end
+t := _mq_xf(f)
+d := f.dim as f64
+mut g := _grid_new(f.dim)
+repeat f.dim in y:
+fy := (((y as f64) + 0.5)) / d
+repeat f.dim in x:
+fx := (((x as f64) + 0.5)) / d
+den := t.a13 * fx + t.a23 * fy + t.a33
+px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+g.mods.Set(y * f.dim + x, if _margin(s, px, py) >= 0.0: 1 as u8 else: 0 as u8 end)
+end
+end
+mut mirrored := false
+mut ok := _mq_decode(g, out)
+if not ok:
+_transpose(g)
+mirrored = true
+ok = _mq_decode(g, out)
+end
+if ok and out.corrected > _mq_fixes(out.version):
+out = Decoded {}
+ok = false
+end
+if ok:
+out.top_left = _map_point(t, 0.0, 0.0)
+out.top_right = _map_point(t, 1.0, 0.0)
+out.bottom_right = _map_point(t, 1.0, 1.0)
+out.bottom_left = _map_point(t, 0.0, 1.0)
+if mirrored:
+keep := out.top_right
+out.top_right = out.bottom_left
+out.bottom_left = keep
+end
+end
+g.mods.Free()
+g.fn.Free()
+ret ok
+end
+func _mq_direct(s &: _Scan, c: _Center, base: f64, out &: Decoded): bool:
+mut fits := Vector {} as Vector<_MqFit>
+mut cells := Vector {} as Vector<int>
+mut done := false
+repeat 4 in di:
+dim := 11 + di * 2
+_mq_cells(dim, cells)
+repeat 4 in r:
+if not done:
+mut f := _mq_start(c, base + (r as f64) * 1.5707963267948966, dim)
+f.score = _mq_score(s, f, cells)
+done = _mq_try(s, f, out)
+if not done: fits.Push(f) end
+end
+end
+end
+mut round := 0
+until not done and round < 6:
+mut bi := -1
+repeat fits.Len() in i:
+sc := fits.Get(i).score
+if sc < 400.0 and (bi < 0 or sc < fits.Get(bi).score): bi = i end
+end
+if bi < 0: break end
+mut f := fits.Get(bi)
+mut used := f
+used.score = 9999.0
+fits.Set(bi, used)
+_mq_cells(f.dim, cells)
+_mq_refine(s, f, cells, c.size)
+f.score = _mq_score(s, f, cells)
+done = _mq_try(s, f, out)
+round++
+end
+cells.Free()
+fits.Free()
+ret done
+end
+func _mq_extend(f: _MqFit, n: int): _MqFit:
+t := _mq_xf(f)
+k := (n as f64) / (f.dim as f64)
+p1 := _map_point(t, k, 0.0)
+p2 := _map_point(t, k, k)
+p3 := _map_point(t, 0.0, k)
+ret _MqFit {
+x0 = f.x0,
+y0 = f.y0,
+x1 = p1.x,
+y1 = p1.y,
+x2 = p2.x,
+y2 = p2.y,
+x3 = p3.x,
+y3 = p3.y,
+dim = n
+}
+end
+func _mq_chain(s &: _Scan, c: _Center, a: f64, out &: Decoded): bool:
+mut cells := Vector {} as Vector<int>
+mut f := _mq_start(c, a, 7)
+_mq_cells(7, cells)
+_mq_refine(s, f, cells, c.size)
+mut done := false
+mut n := 9
+until n <= 17 and not done:
+f = _mq_extend(f, n)
+_mq_cells(n, cells)
+_mq_refine(s, f, cells, c.size)
+if n >= 11:
+f.score = _mq_score(s, f, cells)
+done = _mq_try(s, f, out)
+end
+n += 2
+end
+cells.Free()
+ret done
+end
+func _mq_center(s &: _Scan, c0: _Center, chain: bool, out &: Decoded): bool:
+base := _mq_angle(s, c0)
+mut c := c0
+c.size = _mq_size(s, c0, base)
+mut done := _mq_direct(s, c, base, out)
+repeat 4 in r:
+if not done and chain: done = _mq_chain(s, c, base + (r as f64) * 1.5707963267948966, out) end
+end
+ret done
+end
+func _detect_micro(s &: _Scan, out &: Decoded): bool:
+n := s.centers.Len()
+mut found := false
+mut tried := 0
+repeat _MQ_TRIES:
+mut bi := -1
+repeat n in i:
+c := s.centers.Get(i)
+if c.count > 1 and (bi < 0 or c.count > s.centers.Get(bi).count): bi = i end
+end
+if bi < 0 or found: break end
+c := s.centers.Get(bi)
+found = _mq_center(s, c, tried < 3 and c.count >= 4, out)
+tried++
+mut mark := c
+mark.count = -1
+s.centers.Set(bi, mark)
+end
+ret found
 end
 @en "qrcode"
 @fa "کیو‌آر‌کد"
@@ -374734,7 +375848,7 @@ std/str/str.salam21
 std/image/image.salam19
 std/math/math.salam17
 std/mem/mem.salam2
-2211
+2311
 qrcode__ANY23
 const qrcode__ANY = 0;
 13
@@ -374785,6 +375899,9 @@ const qrcode__MQ_BITS = [20, 40, 32, 84, 68, 128, 112, 80];
 14
 qrcode__MQ_ECC51
 const qrcode__MQ_ECC = [2, 5, 6, 6, 8, 8, 10, 14];
+16
+qrcode__MQ_TRIES28
+const qrcode__MQ_TRIES = 6;
 17
 qrcode__MOST_WIDE33
 const qrcode__MOST_WIDE = 23170;
@@ -374801,7 +375918,7 @@ const qrcode__NUM_BLOCKS = [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6
 qrcode__ALNUM71
 const qrcode__ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 3
-16014
+18014
 __salz_Options126
 function __salz_Options() {
     return { level: 1, min__version: 1, max__version: 40, mask: (-1), boost: true, eci: true };
@@ -376081,9 +377198,9 @@ function __salz___Center() {
     return { x: 0, y: 0, size: 0, count: 0 };
 }
 13
-__salz___Scan142
+__salz___Scan151
 function __salz___Scan() {
-    return { w: 0, h: 0, gray: null, stride: 0, inv: false, sw: 0, cut: [], bits: null, centers: [], runs: [] };
+    return { w: 0, h: 0, gray: null, stride: 0, inv: false, norm: 1, sw: 0, cut: [], bits: null, centers: [], runs: [] };
 }
 14
 __salz___Xform117
@@ -376199,6 +377316,98 @@ function qrcode__thresholds(s) {
         }
     }
     avg, undefined;
+}
+16
+qrcode__contrast1137
+function qrcode__contrast(s) {
+    let hist = [];
+    for (let i = 0; i < 256; i++) {
+        hist.push(0);
+    }
+    let step = ((Math.trunc(s[0].h / 400)) | 0);
+    if (step < 1) {
+        step = 1;
+    }
+    let total = 0;
+    let y = 0;
+    while (y < s[0].h) {
+        for (let x = 0, count = s[0].w; x < count; x++) {
+            let v = ((s[0].gray[__sal_o32(__sal_o32(y * s[0].stride, 2) + x)]) | 0);
+            __sal_vput(hist, v, __sal_o32(__sal_vget(hist, v) + 1));
+            total = __sal_o32(total + 1);
+        }
+        y = __sal_o32(y + step);
+    }
+    let lo = 0;
+    let hi = 255;
+    let acc = 0;
+    while (__sal_o32(acc * 100, 2) < total && lo < 255) {
+        acc = __sal_o32(acc + __sal_vget(hist, lo));
+        lo = __sal_o32(lo + 1);
+    }
+    acc = 0;
+    while (__sal_o32(acc * 100, 2) < total && hi > 0) {
+        acc = __sal_o32(acc + __sal_vget(hist, hi));
+        hi = __sal_o32(hi - 1, 1);
+    }
+    hist, undefined;
+    let spread = Number(__sal_o32(hi - lo, 1));
+    if (spread < 40) {
+        spread = 40;
+    }
+    s[0].norm = 255 / spread;
+    if (s[0].norm < 1) {
+        s[0].norm = 1;
+    }
+}
+18
+qrcode__global_cut1516
+function qrcode__global_cut(s) {
+    let hist = [];
+    for (let i = 0; i < 256; i++) {
+        hist.push(0);
+    }
+    let step = ((Math.trunc(s[0].h / 400)) | 0);
+    if (step < 1) {
+        step = 1;
+    }
+    let total = 0;
+    let y = 0;
+    while (y < s[0].h) {
+        for (let x = 0, count = s[0].w; x < count; x++) {
+            let v = ((s[0].gray[__sal_o32(__sal_o32(y * s[0].stride, 2) + x)]) | 0);
+            __sal_vput(hist, v, __sal_o32(__sal_vget(hist, v) + 1));
+            total = __sal_o32(total + 1);
+        }
+        y = __sal_o32(y + step);
+    }
+    let sum = 0;
+    for (let i = 0; i < 256; i++) {
+        sum += Number(i) * Number(__sal_vget(hist, i));
+    }
+    let below = 0;
+    let below_sum = 0;
+    let best = 0;
+    let cut = 128;
+    for (let i = 0; i < 256; i++) {
+        below = __sal_o32(below + __sal_vget(hist, i));
+        below_sum += Number(i) * Number(__sal_vget(hist, i));
+        let above = __sal_o32(total - below, 1);
+        if (below > 0 && above > 0) {
+            let m1 = below_sum / Number(below);
+            let m2 = (sum - below_sum) / Number(above);
+            let spread = Number(below) * Number(above) * (m1 - m2) * (m1 - m2);
+            if (spread > best) {
+                best = spread;
+                cut = i;
+            }
+        }
+    }
+    hist, undefined;
+    __sal_vclear(s[0].cut);
+    for (let i2 = 0, count2 = __sal_o32(s[0].sw * ((Math.trunc(__sal_o32(s[0].h + 7) / 8)) | 0), 2); i2 < count2; i2++) {
+        s[0].cut.push(cut);
+    }
 }
 16
 qrcode__binarize812
@@ -376690,7 +377899,7 @@ function qrcode__fit_xform(f) {
     return qrcode__xform_times(to_img, qrcode__xform_adjoint(qrcode__xform_square(3.5, 3.5, d3, 3.5, sbr, sbr, 3.5, d3)));
 }
 17
-qrcode__fit_score1129
+qrcode__fit_score1153
 function qrcode__fit_score(s, f, cells) {
     f = __salc_qrcode_2e__Fit_989957370(f);
     let t = __salc_qrcode_2e__Xform_1417269742(qrcode__fit_xform(f));
@@ -376709,14 +377918,14 @@ function qrcode__fit_score(s, f, cells) {
         let py = (t.a12 * fx + t.a22 * fy + t.a32) / den;
         let m = qrcode__margin(s, px, py);
         if (kind === 2) {
-            sum += qrcode__fabs(m);
+            sum += qrcode__fabs(m) * s[0].norm;
         } else {
             known = __sal_o32(known + 1);
             let v = kind === 1 ? m : -m;
             if (v < 0) {
                 bad = __sal_o32(bad + 1);
             }
-            sum += v;
+            sum += v * s[0].norm;
         }
     }
     return Number(bad) * 1000 / Number(known) - sum * 0.59999999999999998 / Number(n);
@@ -376975,7 +378184,7 @@ function qrcode__decode_fit(s, f, out) {
     return ok;
 }
 18
-qrcode__try_triple4623
+qrcode__try_triple4803
 function qrcode__try_triple(s, a, b, c, out) {
     a = __salc_qrcode_2e__Center_1024232068(a);
     b = __salc_qrcode_2e__Center_1024232068(b);
@@ -377046,9 +378255,13 @@ function qrcode__try_triple(s, a, b, c, out) {
                     }
                 }
             }
+            let f0 = __salc_qrcode_2e__Fit_989957370(f);
             (() => { const __ref5 = [f]; const __ref6 = [cells]; const __r6 = qrcode__refine(s, __ref5, __ref6, ms); f = __ref5[0]; cells = __ref6[0]; return __r6; })();
             if (f.score < 30 && !done) {
                 done = qrcode__decode_fit(s, f, out);
+                if (!done && f0.score < 30) {
+                    done = qrcode__decode_fit(s, f0, out);
+                }
             } else {
                 fits.push(f);
             }
@@ -377157,12 +378370,12 @@ function qrcode__best_triple(s, ids) {
     return p;
 }
 14
-qrcode__detect1389
+qrcode__detect1482
 function qrcode__detect(s, out) {
     qrcode__find_centers(s);
     let n = __sal_len(s[0].centers);
     if (n < 3) {
-        return false;
+        return qrcode__detect_micro(s, out);
     }
     let strong = 0;
     for (let i = 0; i < n; i++) {
@@ -377180,11 +378393,11 @@ function qrcode__detect(s, out) {
                 ids.push(i2);
             }
         }
-        let p = __salc_qrcode_2e__Pick_115782379((() => { const __ref = [ids]; const __r2 = qrcode__best_triple(s, __ref); ids = __ref[0]; return __r2; })());
+        let p = __salc_qrcode_2e__Pick_115782379((() => { const __ref = [ids]; const __r3 = qrcode__best_triple(s, __ref); ids = __ref[0]; return __r3; })());
         if (p.score < 0 || p.i < 0 || p.j < 0 || p.k < 0) {
             break;
         }
-        if ((() => { const __a = __sal_vget(s[0].centers, p.i); const __a2 = __sal_vget(s[0].centers, p.j); const __a3 = __sal_vget(s[0].centers, p.k); const __r3 = qrcode__try_triple(s, __a, __a2, __a3, out); return __r3; })()) {
+        if ((() => { const __a = __sal_vget(s[0].centers, p.i); const __a2 = __sal_vget(s[0].centers, p.j); const __a3 = __sal_vget(s[0].centers, p.k); const __r4 = qrcode__try_triple(s, __a, __a2, __a3, out); return __r4; })()) {
             found = true;
             break;
         }
@@ -377193,6 +378406,9 @@ function qrcode__detect(s, out) {
         __sal_vput(s[0].centers, p.i, c);
     }
     ids, undefined;
+    if (!found) {
+        found = qrcode__detect_micro(s, out);
+    }
     return found;
 }
 17
@@ -377205,22 +378421,33 @@ function qrcode__scan_free(s) {
     s[0].runs, undefined;
 }
 19
-qrcode__decode_luma1326
+qrcode__decode_luma2212
 function qrcode__decode_luma(gray, width, height, stride) {
     let out = { found: false, text: "", version: 0, level: 1, mask: 0, corrected: 0, top__left: { x: 0, y: 0 }, top__right: { x: 0, y: 0 }, bottom__right: { x: 0, y: 0 }, bottom__left: { x: 0, y: 0 } };
-    let s = { w: width, h: height, gray: gray, stride: stride, inv: false, sw: 0, cut: [], bits: null, centers: [], runs: [] };
+    let s = { w: width, h: height, gray: gray, stride: stride, inv: false, norm: 1, sw: 0, cut: [], bits: null, centers: [], runs: [] };
     s.bits = new Uint8Array(__sal_hn(BigInt.asUintN(64, BigInt(__sal_o32(width * height, 2)))));
     if (s.bits === null) {
         return out;
     }
     (() => { const __ref = [s]; const __r = qrcode__thresholds(__ref); s = __ref[0]; return __r; })();
-    (() => { const __ref2 = [s]; const __r2 = qrcode__binarize(__ref2); s = __ref2[0]; return __r2; })();
-    if (!(() => { const __ref3 = [s]; const __ref4 = [out]; const __r3 = qrcode__detect(__ref3, __ref4); s = __ref3[0]; out = __ref4[0]; return __r3; })()) {
+    (() => { const __ref2 = [s]; const __r2 = qrcode__contrast(__ref2); s = __ref2[0]; return __r2; })();
+    (() => { const __ref3 = [s]; const __r3 = qrcode__binarize(__ref3); s = __ref3[0]; return __r3; })();
+    if (!(() => { const __ref4 = [s]; const __ref5 = [out]; const __r4 = qrcode__detect(__ref4, __ref5); s = __ref4[0]; out = __ref5[0]; return __r4; })()) {
         s.inv = true;
-        (() => { const __ref5 = [s]; const __r4 = qrcode__binarize(__ref5); s = __ref5[0]; return __r4; })();
-        (() => { const __ref6 = [s]; const __ref7 = [out]; const __r5 = qrcode__detect(__ref6, __ref7); s = __ref6[0]; out = __ref7[0]; return __r5; })();
+        (() => { const __ref6 = [s]; const __r5 = qrcode__binarize(__ref6); s = __ref6[0]; return __r5; })();
+        (() => { const __ref7 = [s]; const __ref8 = [out]; const __r6 = qrcode__detect(__ref7, __ref8); s = __ref7[0]; out = __ref8[0]; return __r6; })();
     }
-    (() => { const __ref8 = [s]; const __r6 = qrcode__scan_free(__ref8); s = __ref8[0]; return __r6; })();
+    if (!out.found) {
+        (() => { const __ref9 = [s]; const __r7 = qrcode__global_cut(__ref9); s = __ref9[0]; return __r7; })();
+        s.inv = false;
+        (() => { const __ref10 = [s]; const __r8 = qrcode__binarize(__ref10); s = __ref10[0]; return __r8; })();
+        if (!(() => { const __ref11 = [s]; const __ref12 = [out]; const __r9 = qrcode__detect(__ref11, __ref12); s = __ref11[0]; out = __ref12[0]; return __r9; })()) {
+            s.inv = true;
+            (() => { const __ref13 = [s]; const __r10 = qrcode__binarize(__ref13); s = __ref13[0]; return __r10; })();
+            (() => { const __ref14 = [s]; const __ref15 = [out]; const __r11 = qrcode__detect(__ref14, __ref15); s = __ref14[0]; out = __ref15[0]; return __r11; })();
+        }
+    }
+    (() => { const __ref16 = [s]; const __r12 = qrcode__scan_free(__ref16); s = __ref16[0]; return __r12; })();
     return out;
 }
 12
@@ -377488,9 +378715,9 @@ function qrcode__mq_sites(g, out) {
         right = __sal_o32(right - 2, 1);
     }
 }
-16
-qrcode__mq_score676
-function qrcode__mq_score(g) {
+41
+_Salam_qrcode___mq__score_qrcode_2e__Grid701
+function _Salam_qrcode___mq__score_qrcode_2e__Grid(g) {
     let s = g[0].size;
     let right = 0;
     let bottom = 0;
@@ -377779,7 +379006,7 @@ function qrcode__mq_decode(g, out) {
     return ok;
 }
 18
-qrcode_EncodeMicro4564
+qrcode_EncodeMicro4589
 function qrcode_EncodeMicro(text, level) {
     let lvl = qrcode__lvl(level);
     if (lvl === 3) {
@@ -377851,7 +379078,7 @@ function qrcode_EncodeMicro(text, level) {
     let best_score = (-1);
     for (let mk = 0; mk < 4; mk++) {
         (() => { const __ref14 = [g]; const __r9 = qrcode__mq_apply_mask(__ref14, mk); g = __ref14[0]; return __r9; })();
-        let sc = (() => { const __ref15 = [g]; const __r10 = qrcode__mq_score(__ref15); g = __ref15[0]; return __r10; })();
+        let sc = (() => { const __ref15 = [g]; const __r10 = _Salam_qrcode___mq__score_qrcode_2e__Grid(__ref15); g = __ref15[0]; return __r10; })();
         if (sc > best_score) {
             best_score = sc;
             best = mk;
@@ -377864,6 +379091,387 @@ function qrcode_EncodeMicro(text, level) {
     let code = { size: g.size, version: qrcode__MQ_VER[idx], level: qrcode__level_of(lvl), mask: best, modules: [] };
     code.modules = g.mods;
     return ({ tag: 0, value: { value: __salc_qrcode_2eCode_1320050466(code) } });
+}
+14
+__salz___MqFit122
+function __salz___MqFit() {
+    return { x0: 0, y0: 0, x1: 0, y1: 0, x2: 0, y2: 0, x3: 0, y3: 0, dim: 0, score: 9999 };
+}
+16
+qrcode__mq_angle1937
+function qrcode__mq_angle(s, c) {
+    c = __salc_qrcode_2e__Center_1024232068(c);
+    let r = __sal_o32(Math.min(Math.max(Math.trunc(c.size * 4) || 0, -2147483648), 2147483647) + 1);
+    let cx = Math.min(Math.max(Math.trunc(c.x) || 0, -2147483648), 2147483647);
+    let cy = Math.min(Math.max(Math.trunc(c.y) || 0, -2147483648), 2147483647);
+    let re = 0;
+    let im = 0;
+    let y = __sal_o32(cy - r, 1);
+    while (y <= __sal_o32(cy + r)) {
+        let x = __sal_o32(cx - r, 1);
+        while (x <= __sal_o32(cx + r)) {
+            if (x >= 1 && y >= 1 && x < __sal_o32(s[0].w - 1, 1) && y < __sal_o32(s[0].h - 1, 1)) {
+                let row = __sal_o32(y * s[0].stride, 2);
+                let up = __sal_o32(row - s[0].stride, 1);
+                let dn = __sal_o32(row + s[0].stride);
+                let gx = Number(s[0].gray[__sal_o32(__sal_o32(up + x) + 1)]) + 2 * Number(s[0].gray[__sal_o32(__sal_o32(row + x) + 1)]) + Number(s[0].gray[__sal_o32(__sal_o32(dn + x) + 1)]) - Number(s[0].gray[__sal_o32(__sal_o32(up + x) - 1, 1)]) - 2 * Number(s[0].gray[__sal_o32(__sal_o32(row + x) - 1, 1)]) - Number(s[0].gray[__sal_o32(__sal_o32(dn + x) - 1, 1)]);
+                let gy = Number(s[0].gray[__sal_o32(__sal_o32(dn + x) - 1, 1)]) + 2 * Number(s[0].gray[__sal_o32(dn + x)]) + Number(s[0].gray[__sal_o32(__sal_o32(dn + x) + 1)]) - Number(s[0].gray[__sal_o32(__sal_o32(up + x) - 1, 1)]) - 2 * Number(s[0].gray[__sal_o32(up + x)]) - Number(s[0].gray[__sal_o32(__sal_o32(up + x) + 1)]);
+                let m2 = gx * gx + gy * gy;
+                if (m2 > 0) {
+                    let k = 1 / (m2 * sqrt(m2));
+                    let a = gx * gx - gy * gy;
+                    let b = 2 * gx * gy;
+                    re += (a * a - b * b) * k;
+                    im += 2 * a * b * k;
+                }
+            }
+            x = __sal_o32(x + 1);
+        }
+        y = __sal_o32(y + 1);
+    }
+    return atan2(im, re) / 4;
+}
+15
+qrcode__mq_size616
+function qrcode__mq_size(s, c, a) {
+    c = __salc_qrcode_2e__Center_1024232068(c);
+    let sum = 0;
+    let n = 0;
+    let reach = c.size * 6;
+    for (let k = 0; k < 4; k++) {
+        let b = a + Number(k) * 1.5707963267948966;
+        let d = (() => { const __a = c.x; const __a2 = c.y; const __a3 = c.x + cos(b) * reach; const __a4 = c.y + sin(b) * reach; const __r = qrcode__walk(s, __a, __a2, __a3, __a4); return __r; })();
+        if (d > 0) {
+            sum += d / 3.5;
+            n = __sal_o32(n + 1);
+        }
+    }
+    if (n === 0) {
+        return c.size * cos(a);
+    }
+    return sum / Number(n);
+}
+16
+qrcode__mq_cells1305
+function qrcode__mq_cells(dim, out) {
+    __sal_vclear(out[0]);
+    if (dim < 9) {
+        for (let i = 0, count = __sal_o32(dim * dim, 2); i < count; i++) {
+            let dx = __sal_o32(__sal_omod(i, __sal_nz(dim, 1), -2147483648) - 3, 1);
+            let dy = __sal_o32(__sal_o32(Math.trunc(i / __sal_nz(dim, 0)), 4) - 3, 1);
+            let d = qrcode__abs(dx);
+            if (qrcode__abs(dy) > d) {
+                d = qrcode__abs(dy);
+            }
+            out[0].push(__sal_o32(__sal_o32(i * 4, 2) + (d !== 2 ? 1 : 0)));
+        }
+        return;
+    }
+    let g = __salc_qrcode_2e__Grid_908059710(qrcode__grid_new(dim));
+    (() => { const __ref = [g]; const __r = qrcode__mq_function_patterns(__ref); g = __ref[0]; return __r; })();
+    for (let i = 0, count2 = __sal_o32(dim * dim, 2); i < count2; i++) {
+        let x = __sal_omod(i, __sal_nz(dim, 1), -2147483648);
+        let y = __sal_o32(Math.trunc(i / __sal_nz(dim, 0)), 4);
+        let info = x === 8 && y >= 1 && y <= 8 || y === 8 && x >= 1 && x <= 8;
+        if (__sal_vget(g.fn, i) !== 0 && !info) {
+            out[0].push(__sal_o32(__sal_o32(i * 4, 2) + ((__sal_vget(g.mods, i)) | 0)));
+        } else {
+            out[0].push(__sal_o32(__sal_o32(i * 4, 2) + 2));
+        }
+    }
+    g.mods, undefined;
+    g.fn, undefined;
+}
+13
+qrcode__mq_xf158
+function qrcode__mq_xf(f) {
+    f = __salc_qrcode_2e__MqFit_1526053841(f);
+    return qrcode__xform_square(f.x0, f.y0, f.x1, f.y1, f.x2, f.y2, f.x3, f.y3);
+}
+70
+_Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i321244
+function _Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i32(s, f, cells) {
+    f = __salc_qrcode_2e__MqFit_1526053841(f);
+    let t = __salc_qrcode_2e__Xform_1417269742(qrcode__mq_xf(f));
+    let d = Number(f.dim);
+    let bad = 0;
+    let known = 0;
+    let sum = 0;
+    let n = __sal_len(cells[0]);
+    for (let i = 0; i < n; i++) {
+        let c = __sal_vget(cells[0], i);
+        let kind = ((c & 3) | 0);
+        let idx = ((c >> 2) | 0);
+        let fx = (Number(__sal_omod(idx, __sal_nz(f.dim, 1), -2147483648)) + 0.5) / d;
+        let fy = (Number(__sal_o32(Math.trunc(idx / __sal_nz(f.dim, 0)), 4)) + 0.5) / d;
+        let den = t.a13 * fx + t.a23 * fy + t.a33;
+        let px = (t.a11 * fx + t.a21 * fy + t.a31) / den;
+        let py = (t.a12 * fx + t.a22 * fy + t.a32) / den;
+        let m = qrcode__margin(s, px, py);
+        if (kind === 2) {
+            sum += qrcode__fabs(m) * s[0].norm;
+        } else {
+            known = __sal_o32(known + 1);
+            let v = kind === 1 ? m : -m;
+            if (v < 0) {
+                bad = __sal_o32(bad + 1);
+            }
+            sum += v * s[0].norm;
+        }
+    }
+    return Number(bad) * 1000 / Number(known) - sum * 0.59999999999999998 / Number(n);
+}
+16
+qrcode__mq_start543
+function qrcode__mq_start(c, a, dim) {
+    c = __salc_qrcode_2e__Center_1024232068(c);
+    let ux = cos(a) * c.size;
+    let uy = sin(a) * c.size;
+    let vx = -uy;
+    let vy = ux;
+    let d = Number(dim);
+    return { x0: c.x - 3.5 * ux - 3.5 * vx, y0: c.y - 3.5 * uy - 3.5 * vy, x1: c.x + (d - 3.5) * ux - 3.5 * vx, y1: c.y + (d - 3.5) * uy - 3.5 * vy, x2: c.x + (d - 3.5) * ux + (d - 3.5) * vx, y2: c.y + (d - 3.5) * uy + (d - 3.5) * vy, x3: c.x - 3.5 * ux + (d - 3.5) * vx, y3: c.y - 3.5 * uy + (d - 3.5) * vy, dim: dim, score: 9999 };
+}
+15
+qrcode__mq_move357
+function qrcode__mq_move(f, k, dx, dy) {
+    if (k === 0) {
+        f[0].x0 += dx;
+        f[0].y0 += dy;
+    } else if (k === 1) {
+        f[0].x1 += dx;
+        f[0].y1 += dy;
+    } else {
+        if (k === 2) {
+            f[0].x2 += dx;
+            f[0].y2 += dy;
+        } else {
+            f[0].x3 += dx;
+            f[0].y3 += dy;
+        }
+    }
+}
+18
+qrcode__mq_descend955
+function qrcode__mq_descend(s, f, cells, k, step) {
+    let best = __salc_qrcode_2e__MqFit_1526053841(f[0]);
+    let dy = (-1);
+    while (dy <= 1) {
+        let dx = (-1);
+        while (dx <= 1) {
+            if (dx !== 0 || dy !== 0) {
+                let c = __salc_qrcode_2e__MqFit_1526053841(f[0]);
+                (() => { const __ref = [c]; const __a = Number(dx) * step; const __a2 = Number(dy) * step; const __r = qrcode__mq_move(__ref, k, __a, __a2); c = __ref[0]; return __r; })();
+                c.score = _Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i32(s, c, cells);
+                if (c.score < best.score - 0.001) {
+                    best = __salc_qrcode_2e__MqFit_1526053841(c);
+                }
+            }
+            dx = __sal_o32(dx + 1);
+        }
+        dy = __sal_o32(dy + 1);
+    }
+    let better = best.score < f[0].score;
+    f[0] = __salc_qrcode_2e__MqFit_1526053841(best);
+    return better;
+}
+17
+qrcode__mq_refine358
+function qrcode__mq_refine(s, f, cells, ms) {
+    let step = ms * 1;
+    while (step >= ms * 0.10000000000000001) {
+        let moved = false;
+        for (let k = 0; k < 4; k++) {
+            if (qrcode__mq_descend(s, f, cells, k, step)) {
+                moved = true;
+            }
+        }
+        if (!moved) {
+            step /= 2;
+        }
+    }
+}
+16
+qrcode__mq_fixes200
+function qrcode__mq_fixes(version) {
+    if (version === 1) {
+        return 0;
+    }
+    if (version === 2) {
+        return 1;
+    }
+    if (version === 3) {
+        return 2;
+    }
+    return 3;
+}
+14
+qrcode__mq_try2235
+function qrcode__mq_try(s, f, out) {
+    f = __salc_qrcode_2e__MqFit_1526053841(f);
+    if (f.score > 40) {
+        return false;
+    }
+    let t = __salc_qrcode_2e__Xform_1417269742(qrcode__mq_xf(f));
+    let d = Number(f.dim);
+    let g = __salc_qrcode_2e__Grid_908059710(qrcode__grid_new(f.dim));
+    for (let y = 0, count = f.dim; y < count; y++) {
+        let fy = (Number(y) + 0.5) / d;
+        for (let x = 0, count2 = f.dim; x < count2; x++) {
+            let fx = (Number(x) + 0.5) / d;
+            let den = t.a13 * fx + t.a23 * fy + t.a33;
+            let px = (t.a11 * fx + t.a21 * fy + t.a31) / den;
+            let py = (t.a12 * fx + t.a22 * fy + t.a32) / den;
+            __sal_vput(g.mods, __sal_o32(__sal_o32(y * f.dim, 2) + x), qrcode__margin(s, px, py) >= 0 ? 1 : 0);
+        }
+    }
+    let mirrored = false;
+    let ok = (() => { const __ref = [g]; const __r2 = qrcode__mq_decode(__ref, out); g = __ref[0]; return __r2; })();
+    if (!ok) {
+        (() => { const __ref2 = [g]; const __r3 = qrcode__transpose(__ref2); g = __ref2[0]; return __r3; })();
+        mirrored = true;
+        ok = (() => { const __ref3 = [g]; const __r4 = qrcode__mq_decode(__ref3, out); g = __ref3[0]; return __r4; })();
+    }
+    if (ok && out[0].corrected > qrcode__mq_fixes(out[0].version)) {
+        out[0] = { found: false, text: "", version: 0, level: 1, mask: 0, corrected: 0, top__left: { x: 0, y: 0 }, top__right: { x: 0, y: 0 }, bottom__right: { x: 0, y: 0 }, bottom__left: { x: 0, y: 0 } };
+        ok = false;
+    }
+    if (ok) {
+        out[0].top__left = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, 0, 0));
+        out[0].top__right = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, 1, 0));
+        out[0].bottom__right = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, 1, 1));
+        out[0].bottom__left = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, 0, 1));
+        if (mirrored) {
+            let keep = __salc_qrcode_2ePoint_951012204(out[0].top__right);
+            out[0].top__right = __salc_qrcode_2ePoint_951012204(out[0].bottom__left);
+            out[0].bottom__left = __salc_qrcode_2ePoint_951012204(keep);
+        }
+    }
+    g.mods, undefined;
+    g.fn, undefined;
+    return ok;
+}
+17
+qrcode__mq_direct2108
+function qrcode__mq_direct(s, c, base, out) {
+    c = __salc_qrcode_2e__Center_1024232068(c);
+    let fits = [];
+    let cells = [];
+    let done = false;
+    for (let di = 0; di < 4; di++) {
+        let dim = __sal_o32(11 + __sal_o32(di * 2, 2));
+        (() => { const __ref = [cells]; const __r = qrcode__mq_cells(dim, __ref); cells = __ref[0]; return __r; })();
+        for (let r = 0; r < 4; r++) {
+            if (!done) {
+                let f = __salc_qrcode_2e__MqFit_1526053841(qrcode__mq_start(c, base + Number(r) * 1.5707963267948966, dim));
+                f.score = (() => { const __ref2 = [cells]; const __r2 = _Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i32(s, f, __ref2); cells = __ref2[0]; return __r2; })();
+                done = qrcode__mq_try(s, f, out);
+                if (!done) {
+                    fits.push(f);
+                }
+            }
+        }
+    }
+    let round_ = 0;
+    while (!done && round_ < 6) {
+        let bi = (-1);
+        for (let i = 0, count = __sal_len(fits); i < count; i++) {
+            let sc = __sal_vget(fits, i).score;
+            if (sc < 400 && (bi < 0 || sc < __sal_vget(fits, bi).score)) {
+                bi = i;
+            }
+        }
+        if (bi < 0) {
+            break;
+        }
+        let f = __salc_qrcode_2e__MqFit_1526053841(__sal_vget(fits, bi));
+        let used = __salc_qrcode_2e__MqFit_1526053841(f);
+        used.score = 9999;
+        __sal_vput(fits, bi, used);
+        (() => { const __ref3 = [cells]; const __r4 = qrcode__mq_cells(f.dim, __ref3); cells = __ref3[0]; return __r4; })();
+        (() => { const __ref4 = [f]; const __ref5 = [cells]; const __r5 = qrcode__mq_refine(s, __ref4, __ref5, c.size); f = __ref4[0]; cells = __ref5[0]; return __r5; })();
+        f.score = (() => { const __ref6 = [cells]; const __r6 = _Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i32(s, f, __ref6); cells = __ref6[0]; return __r6; })();
+        done = qrcode__mq_try(s, f, out);
+        round_ = __sal_o32(round_ + 1);
+    }
+    cells, undefined;
+    fits, undefined;
+    return done;
+}
+17
+qrcode__mq_extend527
+function qrcode__mq_extend(f, n) {
+    f = __salc_qrcode_2e__MqFit_1526053841(f);
+    let t = __salc_qrcode_2e__Xform_1417269742(qrcode__mq_xf(f));
+    let k = Number(n) / Number(f.dim);
+    let p1 = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, k, 0));
+    let p2 = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, k, k));
+    let p3 = __salc_qrcode_2ePoint_951012204(qrcode__map_point(t, 0, k));
+    return { x0: f.x0, y0: f.y0, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, x3: p3.x, y3: p3.y, dim: n, score: 9999 };
+}
+16
+qrcode__mq_chain1249
+function qrcode__mq_chain(s, c, a, out) {
+    c = __salc_qrcode_2e__Center_1024232068(c);
+    let cells = [];
+    let f = __salc_qrcode_2e__MqFit_1526053841(qrcode__mq_start(c, a, 7));
+    (() => { const __ref = [cells]; const __r = qrcode__mq_cells(7, __ref); cells = __ref[0]; return __r; })();
+    (() => { const __ref2 = [f]; const __ref3 = [cells]; const __r2 = qrcode__mq_refine(s, __ref2, __ref3, c.size); f = __ref2[0]; cells = __ref3[0]; return __r2; })();
+    let done = false;
+    let n = 9;
+    while (n <= 17 && !done) {
+        f = __salc_qrcode_2e__MqFit_1526053841(qrcode__mq_extend(f, n));
+        (() => { const __ref4 = [cells]; const __r3 = qrcode__mq_cells(n, __ref4); cells = __ref4[0]; return __r3; })();
+        (() => { const __ref5 = [f]; const __ref6 = [cells]; const __r4 = qrcode__mq_refine(s, __ref5, __ref6, c.size); f = __ref5[0]; cells = __ref6[0]; return __r4; })();
+        if (n >= 11) {
+            f.score = (() => { const __ref7 = [cells]; const __r5 = _Salam_qrcode___mq__score_qrcode_2e__Scan_qrcode_2e__MqFit_Vector__i32(s, f, __ref7); cells = __ref7[0]; return __r5; })();
+            done = qrcode__mq_try(s, f, out);
+        }
+        n = __sal_o32(n + 2);
+    }
+    cells, undefined;
+    return done;
+}
+17
+qrcode__mq_center529
+function qrcode__mq_center(s, c0, chain, out) {
+    c0 = __salc_qrcode_2e__Center_1024232068(c0);
+    let base = qrcode__mq_angle(s, c0);
+    let c = __salc_qrcode_2e__Center_1024232068(c0);
+    c.size = qrcode__mq_size(s, c0, base);
+    let done = qrcode__mq_direct(s, c, base, out);
+    for (let r = 0; r < 4; r++) {
+        if (!done && chain) {
+            done = (() => { const __a = base + Number(r) * 1.5707963267948966; const __r4 = qrcode__mq_chain(s, c, __a, out); return __r4; })();
+        }
+    }
+    return done;
+}
+20
+qrcode__detect_micro925
+function qrcode__detect_micro(s, out) {
+    let n = __sal_len(s[0].centers);
+    let found = false;
+    let tried = 0;
+    for (let i = 0; i < qrcode__MQ_TRIES; i++) {
+        let bi = (-1);
+        for (let i2 = 0; i2 < n; i2++) {
+            let c = __salc_qrcode_2e__Center_1024232068(__sal_vget(s[0].centers, i2));
+            if (c.count > 1 && (bi < 0 || c.count > __sal_vget(s[0].centers, bi).count)) {
+                bi = i2;
+            }
+        }
+        if (bi < 0 || found) {
+            break;
+        }
+        let c = __salc_qrcode_2e__Center_1024232068(__sal_vget(s[0].centers, bi));
+        found = (() => { const __a = tried < 3 && c.count >= 4; const __r = qrcode__mq_center(s, c, __a, out); return __r; })();
+        tried = __sal_o32(tried + 1);
+        let mark = __salc_qrcode_2e__Center_1024232068(c);
+        mark.count = (-1);
+        __sal_vput(s[0].centers, bi, mark);
+    }
+    return found;
 }
 18
 qrcode__full_width280
@@ -378486,6 +380094,11 @@ function __salc_qrcode_2eDecoded_1843732515(o) {
 __salc_image_2eImage_953159192114
 function __salc_image_2eImage_953159192(o) {
     return { width: o.width, height: o.height, pixels: o.pixels };
+}
+34
+__salc_qrcode_2e__MqFit_1526053841174
+function __salc_qrcode_2e__MqFit_1526053841(o) {
+    return { x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1, x2: o.x2, y2: o.y2, x3: o.x3, y3: o.y3, dim: o.dim, score: o.score };
 }
 27
 std/gui/device/device.salam19
@@ -577088,7 +578701,7 @@ func close(fd: int): int
 func poll(fds: void*, nfds: usize, timeout: int): int
 func getuid(): int
 func __errno_location(): void*
-func fcntl(fd: int, cmd: int, arg: int): int
+func fcntl(fd: int, cmd: int, ...): int
 end
 extern:
 func send(fd: int, buf: void*, n: usize, flags: int): int
@@ -655327,6 +656940,9 @@ pub quantizer: int = 28
 @en "deblock"
 @fa "صاف‌سازی لبه"
 pub deblock: bool = true
+@en "key_interval"
+@fa "فاصله کلیدی"
+pub key_interval: int = 0
 end
 @en "Packet"
 @fa "بسته"
@@ -655362,14 +656978,34 @@ ok = this.state.ready and pixels != null and stride >= this.state.width
 if not ok:
 ret Packet {}
 end
+this.state.ptype = this.state.gop > 1 and this.state.have_ref and not this.state.force and this.state.frame_no < this.state.gop
 _h_load(this.state, pixels, stride)
 _h_frame(this.state)
+key := not this.state.ptype
+_h_finish(this.state)
 ret Packet {
 data = this.state.out.data as u8*,
 size = this.state.out.len,
-key = true,
+key = key,
 quantizer = this.state.qp
 }
+end
+@en "ForceKey"
+@fa "اجبار کلید"
+pub func ForceKey():
+this.state.force = true
+end
+@en "SetKeyInterval"
+@fa "تنظیم فاصله کلیدی"
+pub func SetKeyInterval(frames: int): bool:
+if frames < 0 or frames > 65535:
+ret false
+end
+this.state.gop = frames
+if frames <= 1:
+this.state.have_ref = false
+end
+ret true
 end
 @en "SetBitrate"
 @fa "تنظیم نرخ بیت"
@@ -655409,7 +657045,7 @@ end
 @fa "کدگذار نو"
 pub func NewEncoder(settings: EncoderSettings): Encoder:
 mut e := Encoder {}
-if settings.width < 2 or settings.height < 2 or settings.width > MaxSize or settings.height > MaxSize or (settings.width & 1) != 0 or (settings.height & 1) != 0 or settings.bitrate < 0 or settings.frame_rate < 1 or settings.frame_rate > 240 or settings.quantizer < MinQuantizer or settings.quantizer > MaxQuantizer:
+if settings.width < 2 or settings.height < 2 or settings.width > MaxSize or settings.height > MaxSize or (settings.width & 1) != 0 or (settings.height & 1) != 0 or settings.bitrate < 0 or settings.frame_rate < 1 or settings.frame_rate > 240 or settings.quantizer < MinQuantizer or settings.quantizer > MaxQuantizer or settings.key_interval < 0 or settings.key_interval > 65535:
 ret e
 end
 if not _h_setup(e.state, settings.width, settings.height):
@@ -655417,12 +657053,2669 @@ ret e
 end
 e.state.qp = settings.quantizer
 e.state.deblock = settings.deblock
+e.state.gop = settings.key_interval
 e.state.target = settings.bitrate / 8 / settings.frame_rate
 e.state.ready = true
 ret e
 end
 package h264
+func _d_peek(d &: _D264, n: int): int:
+p := d.bpos >> 3
+sh := d.bpos & 7
+if p + 4 >= d.rbcap:
+ret 0
+end
+w := (((d.rb[p] as i64) << 32) | ((d.rb[p + 1] as i64) << 24) | ((d.rb[p + 2] as i64) << 16) | ((d.rb[p + 3] as i64) << 8) | (d.rb[p + 4] as i64))
+ret ((w >> (40 - sh - n)) & (((1 as i64) << n) - (1 as i64))) as int
+end
+func _d_skip(d &: _D264, n: int):
+d.bpos += n
+if d.bpos > d.bend:
+d.over = true
+d.bpos = d.bend
+end
+end
+func _d_u(d &: _D264, n: int): int:
+if n <= 0:
+ret 0
+end
+if n > 24:
+hi := _d_u(d, n - 16)
+lo := _d_u(d, 16)
+ret (hi << 16) | lo
+end
+v := _d_peek(d, n)
+_d_skip(d, n)
+ret v
+end
+func _d_bit(d &: _D264): int:
+ret _d_u(d, 1)
+end
+func _d_uvlc(d &: _D264): int:
+mut zeros := 0
+until _d_peek(d, 1) == 0:
+zeros++
+_d_skip(d, 1)
+if zeros > 31 or d.over:
+d.over = true
+ret 0
+end
+end
+_d_skip(d, 1)
+if zeros == 0:
+ret 0
+end
+rest := _d_u(d, zeros)
+if zeros == 31:
+ret 2147483647
+end
+ret (1 << zeros) - 1 + rest
+end
+func _d_svlc(d &: _D264): int:
+k := _d_uvlc(d)
+if (k & 1) == 1:
+ret (k + 1) >> 1
+end
+ret -(k >> 1)
+end
+func _d_more(d &: _D264): bool:
+ret not d.over and d.bpos < d.stop
+end
+func _d_load(d &: _D264, data: u8*, start: int, fin: int): bool:
+need := fin - start + 16
+if need > d.rbcap:
+_h_drop(d.rb as void*)
+d.rb = _h_bytes(need)
+if d.rb == null:
+d.rbcap = 0
+ret false
+end
+d.rbcap = need
+end
+mut n := 0
+mut zeros := 0
+mut i := start
+until i < fin:
+b := data[i] as int
+if zeros >= 2 and b == 3:
+zeros = 0
+else:
+d.rb[n] = b as u8
+n++
+zeros = b == 0 ? zeros + 1 : 0
+end
+i++
+end
+repeat 16 in k:
+d.rb[n + k] = 0 as u8
+end
+d.bpos = 0
+d.bend = n * 8
+d.over = false
+mut last := n - 1
+until last >= 0 and (d.rb[last] as int) == 0:
+last--
+end
+if last < 0:
+d.stop = 0
+ret true
+end
+mut low := 0
+until (((d.rb[last] as int) >> low) & 1) == 0:
+low++
+end
+d.stop = last * 8 + 7 - low
+ret true
+end
+package h264
+func _d_vlc_len(which: int, i: int): int:
+if which == 0:
+ret _H_DCZ_LEN[i]
+else which == 1:
+ret _H_ZERO_LEN[i]
+end
+ret _H_RUN_LEN[i]
+end
+func _d_vlc_bits(which: int, i: int): int:
+if which == 0:
+ret _H_DCZ_BITS[i]
+else which == 1:
+ret _H_ZERO_BITS[i]
+end
+ret _H_RUN_BITS[i]
+end
+func _d_find_code(d &: _D264, which: int, at: int, count: int): int:
+repeat count in z:
+len := _d_vlc_len(which, at + z)
+if len > 0 and _d_peek(d, len) == _d_vlc_bits(which, at + z):
+_d_skip(d, len)
+ret z
+end
+end
+ret -1
+end
+func _d_block(d &: _D264, nc: int, maxc: int): int:
+sc := d.sc
+lv := d.lv
+repeat maxc in i:
+sc[i] = 0
+end
+mut table := 4
+if nc >= 0:
+table = nc < 2 ? 0 : (nc < 4 ? 1 : (nc < 8 ? 2 : 3))
+end
+e := d.lut[table * _D_LUT + _d_peek(d, 16)]
+len := e >> 8
+if len == 0:
+d.over = true
+ret -1
+end
+_d_skip(d, len)
+idx := e & 255
+total := idx >> 2
+ones := idx & 3
+if total == 0:
+ret 0
+end
+if total > maxc or ones > total:
+d.over = true
+ret -1
+end
+repeat ones in i:
+lv[i] = _d_bit(d) == 1 ? -1 : 1
+end
+mut suffix := (total > 10 and ones < 3) ? 1 : 0
+mut i := ones
+until i < total:
+mut prefix := 0
+until _d_peek(d, 1) == 0:
+prefix++
+_d_skip(d, 1)
+if prefix > 28 or d.over:
+d.over = true
+ret -1
+end
+end
+_d_skip(d, 1)
+mut code := (prefix < 15 ? prefix : 15) << suffix
+if suffix > 0 or prefix >= 14:
+mut size := suffix
+if prefix == 14 and suffix == 0:
+size = 4
+else prefix >= 15:
+size = prefix - 3
+end
+if size > 0:
+code += _d_u(d, size)
+end
+end
+if prefix >= 15 and suffix == 0:
+code += 15
+end
+if prefix >= 16:
+code += (1 << (prefix - 3)) - 4096
+end
+if i == ones and ones < 3:
+code += 2
+end
+level := (code & 1) == 0 ? (code + 2) >> 1 : (-code - 1) >> 1
+lv[i] = level
+if suffix == 0:
+suffix = 1
+end
+if _h_abs(level) > (3 << (suffix - 1)) and suffix < 6:
+suffix++
+end
+i++
+end
+mut zeros := 0
+if total < maxc:
+if maxc == 4:
+zeros = _d_find_code(d, 0, (total - 1) * 4, 4)
+else:
+zeros = _d_find_code(d, 1, (total - 1) * 16, 16)
+end
+if zeros < 0:
+d.over = true
+ret -1
+end
+end
+if total + zeros > maxc:
+d.over = true
+ret -1
+end
+mut left := zeros
+repeat total - 1 in r:
+mut run := 0
+if left > 0:
+row := (left > 7 ? 7 : left) - 1
+run = _d_find_code(d, 2, row * 16, left > 14 ? 15 : left + 1)
+if run < 0:
+d.over = true
+ret -1
+end
+end
+lv[32 + r] = run
+left -= run
+end
+if left < 0:
+d.over = true
+ret -1
+end
+lv[32 + total - 1] = left
+mut pos := -1
+mut k := total - 1
+until k >= 0:
+pos += lv[32 + k] + 1
+sc[pos] = lv[k]
+k--
+end
+ret total
+end
+func _d_nz_at(d &: _D264, gx: int, gy: int): int:
+if gx < 0 or gy < 0:
+ret -1
+end
+w4 := d.mbw * 4
+m := (gy >> 2) * d.mbw + (gx >> 2)
+if m != d.addr and d.mbs[m] != d.sid:
+ret -1
+end
+ret d.nz[gy * w4 + gx]
+end
+func _d_nzc_at(d &: _D264, comp: int, gx: int, gy: int): int:
+if gx < 0 or gy < 0:
+ret -1
+end
+w2 := d.mbw * 2
+m := (gy >> 1) * d.mbw + (gx >> 1)
+if m != d.addr and d.mbs[m] != d.sid:
+ret -1
+end
+ret d.nzc[comp * w2 * d.mbh * 2 + gy * w2 + gx]
+end
+func _d_nc_join(a: int, b: int): int:
+if a >= 0 and b >= 0:
+ret (a + b + 1) >> 1
+else a >= 0:
+ret a
+else b >= 0:
+ret b
+end
+ret 0
+end
+func _d_residual(d &: _D264, i16: bool, cbp: int): bool:
+qp := d.qp
+q6 := qp / 6
+qm := qp % 6
+repeat 256 in i:
+d.lc[i] = 0
+end
+repeat 16 in i:
+d.ldc[i] = 0
+end
+repeat 128 in i:
+d.cc[i] = 0
+end
+repeat 8 in i:
+d.cdc[i] = 0
+end
+gx0 := d.mbx * 4
+gy0 := d.mby * 4
+w4 := d.mbw * 4
+if i16:
+nc := _d_nc_join(_d_nz_at(d, gx0 - 1, gy0), _d_nz_at(d, gx0, gy0 - 1))
+if _d_block(d, nc, 16) < 0:
+ret false
+end
+repeat 16 in k:
+d.ldc[_H_ZIGZAG[k]] = d.sc[k]
+end
+end
+repeat 4 in b8:
+if (cbp & (1 << b8)) != 0:
+repeat 4 in sub:
+bx := (b8 & 1) * 2 + (sub & 1)
+byy := (b8 >> 1) * 2 + (sub >> 1)
+gx := gx0 + bx
+gy := gy0 + byy
+nc := _d_nc_join(_d_nz_at(d, gx - 1, gy), _d_nz_at(d, gx, gy - 1))
+maxc := i16 ? 15 : 16
+total := _d_block(d, nc, maxc)
+if total < 0:
+ret false
+end
+d.nz[gy * w4 + gx] = total
+if total > 0:
+start := i16 ? 1 : 0
+repeat maxc in k:
+if d.sc[k] != 0:
+pos := _H_ZIGZAG[k + start]
+d.lc[(byy * 4 + bx) * 16 + pos] = (d.sc[k] * _H_SCALE[qm * 3 + _H_CLASS[pos]]) << q6
+end
+end
+end
+end
+end
+end
+if (cbp >> 4) != 0:
+repeat 2 in comp:
+if _d_block(d, -1, 4) < 0:
+ret false
+end
+repeat 4 in k:
+d.cdc[comp * 4 + k] = d.sc[k]
+end
+end
+end
+if (cbp >> 4) == 2:
+qpc := _d_qpc(d, qp)
+cq6 := qpc / 6
+cqm := qpc % 6
+w2 := d.mbw * 2
+size := w2 * d.mbh * 2
+repeat 2 in comp:
+repeat 4 in b:
+gx := d.mbx * 2 + (b & 1)
+gy := d.mby * 2 + (b >> 1)
+nc := _d_nc_join(_d_nzc_at(d, comp, gx - 1, gy), _d_nzc_at(d, comp, gx, gy - 1))
+total := _d_block(d, nc, 15)
+if total < 0:
+ret false
+end
+d.nzc[comp * size + gy * w2 + gx] = total
+if total > 0:
+repeat 15 in k:
+if d.sc[k] != 0:
+pos := _H_ZIGZAG[k + 1]
+d.cc[comp * 64 + b * 16 + pos] = (d.sc[k] * _H_SCALE[cqm * 3 + _H_CLASS[pos]]) << cq6
+end
+end
+end
+end
+end
+end
+ret true
+end
+func _d_qpc(d &: _D264, qp: int): int:
+mut q := qp + d.cqpoff
+if q < 0:
+q = 0
+end
+if q > 51:
+q = 51
+end
+ret _h_qpc(q)
+end
+package h264
+const _D_ALPHA := [
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25,
+28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255
+]
+const _D_BETA := [
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9,
+9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18
+]
+const _D_TC0 := [
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 1,
+0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 2, 3, 1, 2, 3,
+2, 2, 3, 2, 2, 4, 2, 3, 4, 2, 3, 4, 3, 3, 5, 3, 4, 6, 3, 4, 6, 4, 5, 7, 4, 5, 8, 4, 6, 9, 5, 7, 10,
+6, 8, 11, 6, 8, 13, 7, 10, 14, 8, 11, 16, 9, 12, 18, 10, 13, 20, 11, 15, 23, 13, 17, 25
+]
+func _d_bs(d &: _D264, gpx: int, gpy: int, gqx: int, gqy: int, edge: bool): int:
+w4 := d.mbw * 4
+mp := (gpy >> 2) * d.mbw + (gpx >> 2)
+mq := (gqy >> 2) * d.mbw + (gqx >> 2)
+if d.mbi[mp] == 1 or d.mbi[mq] == 1:
+ret edge ? 4 : 3
+end
+p := gpy * w4 + gpx
+q := gqy * w4 + gqx
+if d.nz[p] != 0 or d.nz[q] != 0:
+ret 2
+end
+if d.rp[p] != d.rp[q]:
+ret 1
+end
+if _h_abs(d.mv[p * 2] - d.mv[q * 2]) >= 4 or _h_abs(d.mv[p * 2 + 1] - d.mv[q * 2 + 1]) >= 4:
+ret 1
+end
+ret 0
+end
+func _d_line(plane: u8*, at: int, step: int, bs: int, alpha: int, beta: int, tc0: int, chroma: bool):
+p0 := plane[at - step] as int
+p1 := plane[at - 2 * step] as int
+q0 := plane[at] as int
+q1 := plane[at + step] as int
+if _h_abs(p0 - q0) >= alpha or _h_abs(p1 - p0) >= beta or _h_abs(q1 - q0) >= beta:
+ret
+end
+if chroma:
+if bs < 4:
+tc := tc0 + 1
+delta := _d_clamp((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -tc, tc)
+plane[at - step] = _h_clip(p0 + delta) as u8
+plane[at] = _h_clip(q0 - delta) as u8
+else:
+plane[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8
+plane[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8
+end
+ret
+end
+p2 := plane[at - 3 * step] as int
+q2 := plane[at + 2 * step] as int
+ap := _h_abs(p2 - p0)
+aq := _h_abs(q2 - q0)
+if bs < 4:
+tc := tc0 + (ap < beta ? 1 : 0) + (aq < beta ? 1 : 0)
+delta := _d_clamp((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, -tc, tc)
+plane[at - step] = _h_clip(p0 + delta) as u8
+plane[at] = _h_clip(q0 - delta) as u8
+if ap < beta:
+plane[at - 2 * step] = (p1 + _d_clamp((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1, -tc0, tc0)) as u8
+end
+if aq < beta:
+plane[at + step] = (q1 + _d_clamp((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1, -tc0, tc0)) as u8
+end
+ret
+end
+small := _h_abs(p0 - q0) < ((alpha >> 2) + 2)
+if ap < beta and small:
+p3 := plane[at - 4 * step] as int
+plane[at - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8
+plane[at - 2 * step] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8
+plane[at - 3 * step] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8
+else:
+plane[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8
+end
+if aq < beta and small:
+q3 := plane[at + 3 * step] as int
+plane[at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8
+plane[at + step] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8
+plane[at + 2 * step] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8
+else:
+plane[at] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8
+end
+end
+func _d_edge_luma(d &: _D264, addr: int, mp: int, x: int, y: int, vertical: bool, k: int, bs: int):
+if bs == 0:
+ret
+end
+qav := (d.mbq[mp] + d.mbq[addr] + 1) >> 1
+ia := _d_clamp(qav + d.mba[addr], 0, 51)
+ib := _d_clamp(qav + d.mbb[addr], 0, 51)
+alpha := _D_ALPHA[ia]
+beta := _D_BETA[ib]
+tc0 := bs < 4 ? _D_TC0[ia * 3 + bs - 1] : 0
+step := vertical ? 1 : d.ys
+repeat 4 in i:
+_d_line(d.py, (y + (vertical ? k * 4 + i : 0)) * d.ys + x + (vertical ? 0 : k * 4 + i), step, bs, alpha, beta, tc0, false)
+end
+end
+func _d_edge_chroma(d &: _D264, addr: int, mp: int, x: int, y: int, vertical: bool, bsrow: int*, base: int):
+qpp := _d_qpc(d, d.mbq[mp])
+qpq := _d_qpc(d, d.mbq[addr])
+qav := (qpp + qpq + 1) >> 1
+ia := _d_clamp(qav + d.mba[addr], 0, 51)
+ib := _d_clamp(qav + d.mbb[addr], 0, 51)
+alpha := _D_ALPHA[ia]
+beta := _D_BETA[ib]
+step := vertical ? 1 : d.cs
+repeat 8 in i:
+bs := bsrow[base + (i >> 1)]
+if bs > 0:
+tc0 := bs < 4 ? _D_TC0[ia * 3 + bs - 1] : 0
+at := vertical ? (y + i) * d.cs + x : y * d.cs + x + i
+_d_line(d.pu, at, step, bs, alpha, beta, tc0, true)
+_d_line(d.pv, at, step, bs, alpha, beta, tc0, true)
+end
+end
+end
+func _d_deblock_mb(d &: _D264, mbx: int, mby: int):
+addr := mby * d.mbw + mbx
+idc := d.mbd[addr]
+if idc == 1:
+ret
+end
+left := mbx > 0 and not (idc == 2 and d.mbs[addr - 1] != d.mbs[addr])
+top := mby > 0 and not (idc == 2 and d.mbs[addr - d.mbw] != d.mbs[addr])
+gx0 := mbx * 4
+gy0 := mby * 4
+bsv := d.sc
+repeat 4 in e:
+repeat 4 in k:
+bsv[e * 4 + k] = 0
+bsv[16 + e * 4 + k] = 0
+if e > 0 or left:
+bsv[e * 4 + k] = _d_bs(d, gx0 + e - 1, gy0 + k, gx0 + e, gy0 + k, e == 0)
+end
+if e > 0 or top:
+bsv[16 + e * 4 + k] = _d_bs(d, gx0 + k, gy0 + e - 1, gx0 + k, gy0 + e, e == 0)
+end
+end
+end
+mpl := left ? addr - 1 : addr
+mpt := top ? addr - d.mbw : addr
+repeat 4 in e:
+repeat 4 in k:
+_d_edge_luma(d, addr, e == 0 ? mpl : addr, mbx * 16 + e * 4, mby * 16, true, k, bsv[e * 4 + k])
+end
+end
+repeat 4 in e:
+repeat 4 in k:
+_d_edge_luma(d, addr, e == 0 ? mpt : addr, mbx * 16, mby * 16 + e * 4, false, k, bsv[16 + e * 4 + k])
+end
+end
+repeat 2 in e:
+if e > 0 or left:
+_d_edge_chroma(d, addr, e == 0 ? mpl : addr, mbx * 8 + e * 4, mby * 8, true, bsv, e * 8)
+end
+end
+repeat 2 in e:
+if e > 0 or top:
+_d_edge_chroma(d, addr, e == 0 ? mpt : addr, mbx * 8, mby * 8 + e * 4, false, bsv, 16 + e * 8)
+end
+end
+end
+func _d_deblock(d &: _D264):
+repeat d.mbh in mby:
+repeat d.mbw in mbx:
+_d_deblock_mb(d, mbx, mby)
+end
+end
+end
+package h264
+func _d_picnum(d &: _D264, slot: int): int:
+n := d.fnum[slot]
+ret n > d.pic_fn ? n - d.maxfn : n
+end
+func _d_find_short(d &: _D264, pn: int): int:
+repeat d.nslots in s:
+if d.fmark[s] == 1 and _d_picnum(d, s) == pn:
+ret s
+end
+end
+ret -1
+end
+func _d_find_long(d &: _D264, idx: int): int:
+repeat d.nslots in s:
+if d.fmark[s] == 2 and d.flong[s] == idx:
+ret s
+end
+end
+ret -1
+end
+func _d_reflist(d &: _D264): bool:
+mut n := 0
+mut taken := 0
+until n < d.nslots:
+mut best := -1
+repeat d.nslots in s:
+if d.fmark[s] == 1 and (taken & (1 << s)) == 0:
+if best < 0 or _d_picnum(d, s) > _d_picnum(d, best):
+best = s
+end
+end
+end
+if best < 0:
+break
+end
+taken |= 1 << best
+d.rl[n] = best
+n++
+end
+mut longs := 0
+until longs < d.nslots:
+mut best := -1
+repeat d.nslots in s:
+if d.fmark[s] == 2 and (taken & (1 << s)) == 0:
+if best < 0 or d.flong[s] < d.flong[best]:
+best = s
+end
+end
+end
+if best < 0:
+break
+end
+taken |= 1 << best
+d.rl[n] = best
+n++
+longs++
+end
+if n > d.nref:
+n = d.nref
+end
+repeat d.nref + 1 - n in k:
+d.rl[n + k] = -1
+end
+mut idx := 0
+mut pred := d.slice_fn
+repeat d.nro in i:
+idc := d.ro[i * 2]
+v := d.ro[i * 2 + 1]
+mut slot := -1
+if idc < 2:
+if idc == 0:
+pred -= v + 1
+if pred < 0:
+pred += d.maxfn
+end
+else:
+pred += v + 1
+if pred >= d.maxfn:
+pred -= d.maxfn
+end
+end
+slot = _d_find_short(d, pred > d.slice_fn ? pred - d.maxfn : pred)
+else:
+slot = _d_find_long(d, v)
+end
+if slot < 0 or idx >= d.nref:
+ret _d_fail(d, "bad reference list change")
+end
+mut c := d.nref
+until c > idx:
+d.rl[c] = d.rl[c - 1]
+c--
+end
+d.rl[idx] = slot
+idx++
+mut w := idx
+c = idx
+until c <= d.nref:
+if d.rl[c] != slot:
+d.rl[w] = d.rl[c]
+w++
+end
+c++
+end
+end
+ret true
+end
+func _d_pic_begin(d &: _D264, idr: bool, ref_idc: int): bool:
+if idr:
+repeat d.nslots in s:
+d.fmark[s] = 0
+end
+d.maxlong = -1
+end
+d.cur = -1
+repeat d.nslots in s:
+if d.cur < 0 and d.fmark[s] == 0:
+d.cur = s
+end
+end
+if d.cur < 0:
+ret _d_fail(d, "no free picture buffer")
+end
+base := _d_off(d.pool, d.cur * d.fsize)
+d.py = base
+d.pu = _d_off(base, d.ysize)
+d.pv = _d_off(d.pu, d.csize)
+total := d.mbw * d.mbh
+_d_fill(d.mbs, total, -1)
+_d_fill(d.rf, total * 16, -2)
+_d_fill(d.rp, total * 16, -1)
+d.pic_idr = idr
+d.pic_ref = ref_idc
+d.pic_fn = d.slice_fn
+d.pic_mbs = 0
+d.pic_sid = 0
+d.active = true
+d.pic_key = idr
+ret true
+end
+func _d_unmark_oldest(d &: _D264): bool:
+mut best := -1
+repeat d.nslots in s:
+if d.fmark[s] == 1 and (best < 0 or _d_picnum(d, s) < _d_picnum(d, best)):
+best = s
+end
+end
+if best < 0:
+ret false
+end
+d.fmark[best] = 0
+ret true
+end
+func _d_marked(d &: _D264): int:
+mut n := 0
+repeat d.nslots in s:
+if d.fmark[s] != 0 and s != d.cur:
+n++
+end
+end
+ret n
+end
+func _d_mark(d &: _D264):
+if d.pic_ref == 0:
+ret
+end
+cur := d.cur
+d.fid[cur] = d.nextid
+d.nextid++
+d.fnum[cur] = d.pic_fn
+if d.pic_idr:
+if d.longref:
+d.fmark[cur] = 2
+d.flong[cur] = 0
+d.maxlong = 0
+else:
+d.fmark[cur] = 1
+end
+ret
+end
+mut as_long := false
+if d.adaptive:
+repeat d.nmm in i:
+op := d.mm[i * 3]
+a := d.mm[i * 3 + 1]
+b := d.mm[i * 3 + 2]
+if op == 1:
+s := _d_find_short(d, d.pic_fn - (a + 1))
+if s >= 0:
+d.fmark[s] = 0
+end
+else op == 2:
+s := _d_find_long(d, a)
+if s >= 0:
+d.fmark[s] = 0
+end
+else op == 3:
+s := _d_find_short(d, d.pic_fn - (a + 1))
+old := _d_find_long(d, b)
+if old >= 0:
+d.fmark[old] = 0
+end
+if s >= 0:
+d.fmark[s] = 2
+d.flong[s] = b
+end
+else op == 4:
+repeat d.nslots in s:
+if d.fmark[s] == 2 and d.flong[s] >= a:
+d.fmark[s] = 0
+end
+end
+d.maxlong = a - 1
+else op == 5:
+repeat d.nslots in s:
+if s != cur:
+d.fmark[s] = 0
+end
+end
+d.maxlong = -1
+d.fnum[cur] = 0
+d.pic_fn = 0
+else op == 6:
+old := _d_find_long(d, b)
+if old >= 0 and old != cur:
+d.fmark[old] = 0
+end
+d.fmark[cur] = 2
+d.flong[cur] = b
+as_long = true
+end
+end
+else:
+limit := d.maxrefs < 1 ? 1 : d.maxrefs
+until _d_marked(d) >= limit:
+if not _d_unmark_oldest(d):
+break
+end
+end
+end
+if not as_long:
+d.fmark[cur] = 1
+end
+end
+func _d_pic_end(d &: _D264):
+_d_deblock(d)
+_d_mark(d)
+d.last = d.cur
+d.active = false
+end
+func _d_slice(d &: _D264, ref_idc: int, idr: bool): int:
+if not _d_header(d, ref_idc, idr):
+ret 0
+end
+total := d.mbw * d.mbh
+if d.first_mb >= total:
+_d_fail(d, "bad first macroblock")
+ret 0
+end
+if d.active and (d.slice_fn != d.pic_fn or idr != d.pic_idr or d.first_mb == 0):
+d.active = false
+end
+if not d.active:
+if not _d_pic_begin(d, idr, ref_idc):
+ret 0
+end
+end
+d.sid = d.pic_sid
+d.pic_sid++
+if d.st == 0:
+if not _d_reflist(d):
+ret 0
+end
+end
+if not _d_slice_data(d):
+d.active = false
+ret 0
+end
+if d.pic_mbs >= total:
+_d_pic_end(d)
+ret 2
+end
+ret 1
+end
+func _d_slice_data(d &: _D264): bool:
+total := d.mbw * d.mbh
+mut addr := d.first_mb
+d.qp = d.slice_qp
+mut go := true
+until go:
+if d.st == 0:
+run := _d_uvlc(d)
+if d.over or run > total - addr:
+ret _d_fail(d, "bad skip run")
+end
+repeat run:
+if not _d_skip_mb(d, addr):
+ret false
+end
+addr++
+end
+if run > 0 and not _d_more(d):
+go = false
+end
+end
+if go:
+if addr >= total:
+ret _d_fail(d, "slice runs past the picture")
+end
+if not _d_mb(d, addr):
+ret false
+end
+addr++
+if not _d_more(d):
+go = false
+end
+end
+end
+if d.over:
+ret _d_fail(d, "truncated picture data")
+end
+ret true
+end
+func _d_find_start(data: u8*, size: int, from: int): int:
+mut i := from
+until i + 3 <= size:
+if (data[i + 2] as int) > 1:
+i += 3
+else:
+if (data[i] as int) == 0 and (data[i + 1] as int) == 0 and (data[i + 2] as int) == 1:
+ret i
+end
+i++
+end
+end
+ret -1
+end
+func _d_feed(d &: _D264, data: u8*, size: int, off &: int): bool:
+mut pos := off
+mut result := false
+mut busy := true
+until busy:
+s := _d_find_start(data, size, pos)
+if s < 0:
+pos = size
+busy = false
+else:
+start := s + 3
+nxt := _d_find_start(data, size, start)
+mut fin := nxt < 0 ? size : nxt
+until fin > start and (data[fin - 1] as int) == 0:
+fin--
+end
+pos = nxt < 0 ? size : nxt
+if fin > start:
+head := data[start] as int
+kind := head & 31
+ref_idc := (head >> 5) & 3
+if (head & 128) == 0 and (kind == 1 or kind == 5 or kind == 7 or kind == 8):
+if _d_load(d, data, start + 1, fin):
+if kind == 7:
+_d_sps(d)
+else kind == 8:
+_d_pps(d)
+else:
+if _d_slice(d, ref_idc, kind == 5) == 2:
+result = true
+busy = false
+end
+end
+end
+end
+end
+end
+end
+off = pos
+ret result
+end
+func _d_output(d &: _D264, pixels: u8*, stride: int, format: int): bool:
+if not d.fresh or d.last < 0 or pixels == null or stride < d.width or (format != 0 and format != 1):
+ret false
+end
+base := _d_off(d.pool, d.last * d.fsize)
+ru := _d_off(base, d.ysize)
+rv := _d_off(ru, d.csize)
+w := d.width
+h := d.height
+cw := w >> 1
+ch := h >> 1
+repeat h in y:
+row := (d.cropt + y) * d.ys + d.cropl
+repeat w in x:
+pixels[y * stride + x] = base[row + x]
+end
+end
+cx := d.cropl >> 1
+cy := d.cropt >> 1
+if format == 0:
+repeat ch in y:
+row := (cy + y) * d.cs + cx
+repeat cw in x:
+pixels[(h + y) * stride + x * 2] = ru[row + x]
+pixels[(h + y) * stride + x * 2 + 1] = rv[row + x]
+end
+end
+else:
+cstride := (stride + 1) >> 1
+repeat ch in y:
+row := (cy + y) * d.cs + cx
+repeat cw in x:
+pixels[h * stride + y * cstride + x] = ru[row + x]
+pixels[h * stride + ch * cstride + y * cstride + x] = rv[row + x]
+end
+end
+end
+ret true
+end
+package h264
+func _d_clamp(v: int, lo: int, hi: int): int:
+if v < lo:
+ret lo
+end
+ret v > hi ? hi : v
+end
+func _d_nb(d &: _D264, gx: int, gy: int):
+w4 := d.mbw * 4
+d.nbr = -2
+d.nbx = 0
+d.nby = 0
+if gx < 0 or gy < 0 or gx >= w4 or gy >= d.mbh * 4:
+ret
+end
+m := (gy >> 2) * d.mbw + (gx >> 2)
+if d.mbs[m] != d.sid:
+ret
+end
+g := gy * w4 + gx
+r := d.rf[g]
+if r == -2:
+ret
+end
+d.nbr = r
+if r >= 0:
+d.nbx = d.mv[g * 2]
+d.nby = d.mv[g * 2 + 1]
+end
+end
+func _d_median(a: int, b: int, c: int): int:
+mx := a > b ? a : b
+mn := a > b ? b : a
+if c > mx:
+ret mx
+end
+ret c < mn ? mn : c
+end
+func _d_mvp(d &: _D264, gx: int, gy: int, w: int, ref: int, shape: int):
+_d_nb(d, gx - 1, gy)
+ra := d.nbr
+ax := d.nbx
+ay := d.nby
+_d_nb(d, gx, gy - 1)
+rb := d.nbr
+bx := d.nbx
+byy := d.nby
+_d_nb(d, gx + w, gy - 1)
+if d.nbr == -2:
+_d_nb(d, gx - 1, gy - 1)
+end
+rc := d.nbr
+cx := d.nbx
+cy := d.nby
+if shape == 1 and rb == ref:
+d.mpx = bx
+d.mpy = byy
+ret
+end
+if shape == 2 and ra == ref:
+d.mpx = ax
+d.mpy = ay
+ret
+end
+if shape == 3 and ra == ref:
+d.mpx = ax
+d.mpy = ay
+ret
+end
+if shape == 4 and rc == ref:
+d.mpx = cx
+d.mpy = cy
+ret
+end
+if rb == -2 and rc == -2 and ra != -2:
+d.mpx = ax
+d.mpy = ay
+ret
+end
+mut same := 0
+if ra == ref:
+same++
+end
+if rb == ref:
+same++
+end
+if rc == ref:
+same++
+end
+if same == 1:
+if ra == ref:
+d.mpx = ax
+d.mpy = ay
+else rb == ref:
+d.mpx = bx
+d.mpy = byy
+else:
+d.mpx = cx
+d.mpy = cy
+end
+ret
+end
+d.mpx = _d_median(ax, bx, cx)
+d.mpy = _d_median(ay, byy, cy)
+end
+func _d_setblk(d &: _D264, gx: int, gy: int, w: int, h: int, ref: int, mvx: int, mvy: int):
+w4 := d.mbw * 4
+id := ref >= 0 ? d.fid[d.rl[ref]] : -1
+repeat h in j:
+repeat w in i:
+g := (gy + j) * w4 + gx + i
+d.rf[g] = ref
+d.rp[g] = id
+d.mv[g * 2] = mvx
+d.mv[g * 2 + 1] = mvy
+end
+end
+end
+func _d_hsum(w: int*, i: int, j: int): int:
+b := (j + 2) * _D_WIN + i + 2
+ret w[b - 2] - 5 * w[b - 1] + 20 * w[b] + 20 * w[b + 1] - 5 * w[b + 2] + w[b + 3]
+end
+func _d_vsum(w: int*, i: int, j: int): int:
+b := (j + 2) * _D_WIN + i + 2
+s := _D_WIN
+ret w[b - 2 * s] - 5 * w[b - s] + 20 * w[b] + 20 * w[b + s] - 5 * w[b + 2 * s] + w[b + 3 * s]
+end
+func _d_hb(w: int*, i: int, j: int): int:
+ret _h_clip((_d_hsum(w, i, j) + 16) >> 5)
+end
+func _d_vb(w: int*, i: int, j: int): int:
+ret _h_clip((_d_vsum(w, i, j) + 16) >> 5)
+end
+func _d_jb(w: int*, i: int, j: int): int:
+t := _d_hsum(w, i, j - 2) - 5 * _d_hsum(w, i, j - 1) + 20 * _d_hsum(w, i, j) + 20 * _d_hsum(w, i, j + 1) - 5 * _d_hsum(w, i, j + 2) + _d_hsum(w, i, j + 3)
+ret _h_clip((t + 512) >> 10)
+end
+func _d_g(w: int*, i: int, j: int): int:
+ret w[(j + 2) * _D_WIN + i + 2]
+end
+func _d_qpel(w: int*, i: int, j: int, fx: int, fy: int): int:
+k := fy * 4 + fx
+if k == 0:
+ret _d_g(w, i, j)
+else k == 1:
+ret (_d_g(w, i, j) + _d_hb(w, i, j) + 1) >> 1
+else k == 2:
+ret _d_hb(w, i, j)
+else k == 3:
+ret (_d_g(w, i + 1, j) + _d_hb(w, i, j) + 1) >> 1
+else k == 4:
+ret (_d_g(w, i, j) + _d_vb(w, i, j) + 1) >> 1
+else k == 5:
+ret (_d_hb(w, i, j) + _d_vb(w, i, j) + 1) >> 1
+else k == 6:
+ret (_d_hb(w, i, j) + _d_jb(w, i, j) + 1) >> 1
+else k == 7:
+ret (_d_hb(w, i, j) + _d_vb(w, i + 1, j) + 1) >> 1
+else k == 8:
+ret _d_vb(w, i, j)
+else k == 9:
+ret (_d_vb(w, i, j) + _d_jb(w, i, j) + 1) >> 1
+else k == 10:
+ret _d_jb(w, i, j)
+else k == 11:
+ret (_d_jb(w, i, j) + _d_vb(w, i + 1, j) + 1) >> 1
+else k == 12:
+ret (_d_g(w, i, j + 1) + _d_vb(w, i, j) + 1) >> 1
+else k == 13:
+ret (_d_vb(w, i, j) + _d_hb(w, i, j + 1) + 1) >> 1
+else k == 14:
+ret (_d_jb(w, i, j) + _d_hb(w, i, j + 1) + 1) >> 1
+end
+ret (_d_vb(w, i + 1, j) + _d_hb(w, i, j + 1) + 1) >> 1
+end
+func _d_mc_luma(d &: _D264, ref: u8*, bx: int, byy: int, w: int, h: int, mvx: int, mvy: int):
+fx := mvx & 3
+fy := mvy & 3
+x0 := bx + (mvx >> 2)
+y0 := byy + (mvy >> 2)
+ww := d.ys
+hh := d.mbh * 16
+win := d.win
+repeat h + 5 in j:
+row := _d_clamp(y0 - 2 + j, 0, hh - 1) * ww
+repeat w + 5 in i:
+win[j * _D_WIN + i] = ref[row + _d_clamp(x0 - 2 + i, 0, ww - 1)] as int
+end
+end
+repeat h in j:
+repeat w in i:
+d.py[(byy + j) * ww + bx + i] = _d_qpel(win, i, j, fx, fy) as u8
+end
+end
+end
+func _d_mc_chroma(d &: _D264, ref: u8*, dst: u8*, bx: int, byy: int, w: int, h: int, mvx: int, mvy: int):
+fx := mvx & 7
+fy := mvy & 7
+x0 := bx + (mvx >> 3)
+y0 := byy + (mvy >> 3)
+ww := d.cs
+hh := d.mbh * 8
+repeat h in j:
+ya := _d_clamp(y0 + j, 0, hh - 1) * ww
+yb := _d_clamp(y0 + j + 1, 0, hh - 1) * ww
+repeat w in i:
+xa := _d_clamp(x0 + i, 0, ww - 1)
+xb := _d_clamp(x0 + i + 1, 0, ww - 1)
+a := ref[ya + xa] as int
+b := ref[ya + xb] as int
+c := ref[yb + xa] as int
+e := ref[yb + xb] as int
+v := ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * e + 32) >> 6
+dst[(byy + j) * ww + bx + i] = v as u8
+end
+end
+end
+func _d_mc(d &: _D264, ref: int, gx: int, gy: int, w: int, h: int, mvx: int, mvy: int):
+slot := d.rl[ref]
+base := _d_off(d.pool, slot * d.fsize)
+ru := _d_off(base, d.ysize)
+rv := _d_off(ru, d.csize)
+_d_mc_luma(d, base, gx * 4, gy * 4, w * 4, h * 4, mvx, mvy)
+_d_mc_chroma(d, ru, d.pu, gx * 2, gy * 2, w * 2, h * 2, mvx, mvy)
+_d_mc_chroma(d, rv, d.pv, gx * 2, gy * 2, w * 2, h * 2, mvx, mvy)
+end
+func _d_part(d &: _D264, gx: int, gy: int, w: int, h: int, ref: int, shape: int): bool:
+if ref < 0 or ref >= d.nref or d.rl[ref] < 0:
+ret _d_fail(d, "missing reference picture")
+end
+_d_mvp(d, gx, gy, w, ref, shape)
+mvx := d.mpx + _d_svlc(d)
+mvy := d.mpy + _d_svlc(d)
+if mvx < -32768 or mvx > 32767 or mvy < -32768 or mvy > 32767 or d.over:
+ret _d_fail(d, "bad motion vector")
+end
+_d_setblk(d, gx, gy, w, h, ref, mvx, mvy)
+_d_mc(d, ref, gx, gy, w, h, mvx, mvy)
+ret true
+end
+func _d_pskip(d &: _D264): bool:
+gx := d.mbx * 4
+gy := d.mby * 4
+if d.rl[0] < 0:
+ret _d_fail(d, "missing reference picture")
+end
+_d_nb(d, gx - 1, gy)
+ra := d.nbr
+ax := d.nbx
+ay := d.nby
+_d_nb(d, gx, gy - 1)
+rb := d.nbr
+bx := d.nbx
+byy := d.nby
+mut mvx := 0
+mut mvy := 0
+zero := ra == -2 or rb == -2 or (ra == 0 and ax == 0 and ay == 0) or (rb == 0 and bx == 0 and byy == 0)
+if not zero:
+_d_mvp(d, gx, gy, 4, 0, 0)
+mvx = d.mpx
+mvy = d.mpy
+end
+_d_setblk(d, gx, gy, 4, 4, 0, mvx, mvy)
+_d_mc(d, 0, gx, gy, 4, 4, mvx, mvy)
+ret true
+end
+package h264
+func _d_add4(plane: u8*, stride: int, x: int, y: int, c: int*, at: int):
+mut any := false
+repeat 16 in k:
+if c[at + k] != 0:
+any = true
+end
+end
+if not any:
+ret
+end
+_h_inv(c, at)
+repeat 4 in j:
+repeat 4 in i:
+p := (y + j) * stride + x + i
+plane[p] = _h_clip((plane[p] as int) + c[at + j * 4 + i]) as u8
+end
+end
+end
+func _d_pix(plane: u8*, stride: int, x: int, y: int): int:
+ret plane[y * stride + x] as int
+end
+func _d_luma_dc(d &: _D264):
+qp := d.qp
+q6 := qp / 6
+v0 := _H_SCALE[(qp % 6) * 3]
+repeat 16 in i:
+d.sc[i] = d.ldc[i]
+end
+_h_had4(d.sc)
+repeat 16 in b:
+d.lc[b * 16] = (((d.sc[b] * v0) << q6) + 2) >> 2
+end
+end
+func _d_chroma_dc(d &: _D264, qpc: int):
+q6 := qpc / 6
+v0 := _H_SCALE[(qpc % 6) * 3]
+repeat 2 in comp:
+repeat 4 in i:
+d.sc[i] = d.cdc[comp * 4 + i]
+end
+_h_had2(d.sc, 0)
+repeat 4 in b:
+d.cc[comp * 64 + b * 16] = ((d.sc[b] * v0) << q6) >> 1
+end
+end
+end
+func _d_chroma_resid(d &: _D264):
+repeat 2 in comp:
+plane := comp == 0 ? d.pu : d.pv
+repeat 4 in b:
+x := d.mbx * 8 + (b & 1) * 4
+y := d.mby * 8 + (b >> 1) * 4
+_d_add4(plane, d.cs, x, y, d.cc, comp * 64 + b * 16)
+end
+end
+end
+func _d_luma_resid(d &: _D264):
+repeat 16 in b:
+x := d.mbx * 16 + (b & 3) * 4
+y := d.mby * 16 + (b >> 2) * 4
+_d_add4(d.py, d.ys, x, y, d.lc, b * 16)
+end
+end
+func _d_pred16(d &: _D264, mode: int): bool:
+x0 := d.mbx * 16
+y0 := d.mby * 16
+st := d.ys
+p := d.py
+if mode == 0:
+if not d.iT:
+ret false
+end
+repeat 16 in y:
+repeat 16 in x:
+p[(y0 + y) * st + x0 + x] = p[(y0 - 1) * st + x0 + x]
+end
+end
+else mode == 1:
+if not d.iL:
+ret false
+end
+repeat 16 in y:
+v := p[(y0 + y) * st + x0 - 1]
+repeat 16 in x:
+p[(y0 + y) * st + x0 + x] = v
+end
+end
+else mode == 2:
+mut sum := 0
+if d.iT:
+repeat 16 in x:
+sum += _d_pix(p, st, x0 + x, y0 - 1)
+end
+end
+if d.iL:
+repeat 16 in y:
+sum += _d_pix(p, st, x0 - 1, y0 + y)
+end
+end
+mut v := 128
+if d.iT and d.iL:
+v = (sum + 16) >> 5
+else d.iT or d.iL:
+v = (sum + 8) >> 4
+end
+repeat 16 in y:
+repeat 16 in x:
+p[(y0 + y) * st + x0 + x] = v as u8
+end
+end
+else mode == 3:
+if not (d.iT and d.iL and d.iTL):
+ret false
+end
+mut hh := 0
+mut vv := 0
+repeat 8 in k:
+hh += (k + 1) * (_d_pix(p, st, x0 + 8 + k, y0 - 1) - _d_pix(p, st, x0 + 6 - k, y0 - 1))
+vv += (k + 1) * (_d_pix(p, st, x0 - 1, y0 + 8 + k) - _d_pix(p, st, x0 - 1, y0 + 6 - k))
+end
+a := 16 * (_d_pix(p, st, x0 - 1, y0 + 15) + _d_pix(p, st, x0 + 15, y0 - 1))
+b := (5 * hh + 32) >> 6
+c := (5 * vv + 32) >> 6
+repeat 16 in y:
+repeat 16 in x:
+p[(y0 + y) * st + x0 + x] = _h_clip((a + b * (x - 7) + c * (y - 7) + 16) >> 5) as u8
+end
+end
+else:
+ret false
+end
+ret true
+end
+func _d_pred_chroma(d &: _D264, plane: u8*, mode: int): bool:
+x0 := d.mbx * 8
+y0 := d.mby * 8
+st := d.cs
+if mode == 0:
+repeat 4 in b:
+bx := (b & 1) * 4
+yb := (b >> 1) * 4
+mut ts := 0
+mut ls := 0
+if d.iT:
+repeat 4 in x:
+ts += _d_pix(plane, st, x0 + bx + x, y0 - 1)
+end
+end
+if d.iL:
+repeat 4 in y:
+ls += _d_pix(plane, st, x0 - 1, y0 + yb + y)
+end
+end
+mut v := 128
+if b == 0 or b == 3:
+if d.iT and d.iL:
+v = (ts + ls + 4) >> 3
+else d.iT:
+v = (ts + 2) >> 2
+else d.iL:
+v = (ls + 2) >> 2
+end
+else b == 1:
+if d.iT:
+v = (ts + 2) >> 2
+else d.iL:
+v = (ls + 2) >> 2
+end
+else:
+if d.iL:
+v = (ls + 2) >> 2
+else d.iT:
+v = (ts + 2) >> 2
+end
+end
+repeat 4 in y:
+repeat 4 in x:
+plane[(y0 + yb + y) * st + x0 + bx + x] = v as u8
+end
+end
+end
+else mode == 1:
+if not d.iL:
+ret false
+end
+repeat 8 in y:
+v := plane[(y0 + y) * st + x0 - 1]
+repeat 8 in x:
+plane[(y0 + y) * st + x0 + x] = v
+end
+end
+else mode == 2:
+if not d.iT:
+ret false
+end
+repeat 8 in y:
+repeat 8 in x:
+plane[(y0 + y) * st + x0 + x] = plane[(y0 - 1) * st + x0 + x]
+end
+end
+else mode == 3:
+if not (d.iT and d.iL and d.iTL):
+ret false
+end
+mut hh := 0
+mut vv := 0
+repeat 4 in k:
+hh += (k + 1) * (_d_pix(plane, st, x0 + 4 + k, y0 - 1) - _d_pix(plane, st, x0 + 2 - k, y0 - 1))
+vv += (k + 1) * (_d_pix(plane, st, x0 - 1, y0 + 4 + k) - _d_pix(plane, st, x0 - 1, y0 + 2 - k))
+end
+a := 16 * (_d_pix(plane, st, x0 - 1, y0 + 7) + _d_pix(plane, st, x0 + 7, y0 - 1))
+b := (34 * hh + 32) >> 6
+c := (34 * vv + 32) >> 6
+repeat 8 in y:
+repeat 8 in x:
+plane[(y0 + y) * st + x0 + x] = _h_clip((a + b * (x - 3) + c * (y - 3) + 16) >> 5) as u8
+end
+end
+else:
+ret false
+end
+ret true
+end
+func _d_edge(e: int*, x: int, y: int): int:
+if y < 0:
+ret e[5 + x]
+end
+ret e[3 - y]
+end
+func _d_i4pix(e: int*, mode: int, x: int, y: int): int:
+if mode == 0:
+ret _d_edge(e, x, -1)
+else mode == 1:
+ret _d_edge(e, -1, y)
+else mode == 3:
+if x == 3 and y == 3:
+ret (_d_edge(e, 6, -1) + 3 * _d_edge(e, 7, -1) + 2) >> 2
+end
+ret (_d_edge(e, x + y, -1) + 2 * _d_edge(e, x + y + 1, -1) + _d_edge(e, x + y + 2, -1) + 2) >> 2
+else mode == 4:
+if x > y:
+ret (_d_edge(e, x - y - 2, -1) + 2 * _d_edge(e, x - y - 1, -1) + _d_edge(e, x - y, -1) + 2) >> 2
+else x < y:
+ret (_d_edge(e, -1, y - x - 2) + 2 * _d_edge(e, -1, y - x - 1) + _d_edge(e, -1, y - x) + 2) >> 2
+end
+ret (_d_edge(e, 0, -1) + 2 * _d_edge(e, -1, -1) + _d_edge(e, -1, 0) + 2) >> 2
+else mode == 5:
+z := 2 * x - y
+if z >= 0 and (z & 1) == 0:
+ret (_d_edge(e, x - (y >> 1) - 1, -1) + _d_edge(e, x - (y >> 1), -1) + 1) >> 1
+else z >= 0:
+ret (_d_edge(e, x - (y >> 1) - 2, -1) + 2 * _d_edge(e, x - (y >> 1) - 1, -1) + _d_edge(e, x - (y >> 1), -1) + 2) >> 2
+else z == -1:
+ret (_d_edge(e, -1, 0) + 2 * _d_edge(e, -1, -1) + _d_edge(e, 0, -1) + 2) >> 2
+end
+ret (_d_edge(e, -1, y - 1) + 2 * _d_edge(e, -1, y - 2) + _d_edge(e, -1, y - 3) + 2) >> 2
+else mode == 6:
+z := 2 * y - x
+if z >= 0 and (z & 1) == 0:
+ret (_d_edge(e, -1, y - (x >> 1) - 1) + _d_edge(e, -1, y - (x >> 1)) + 1) >> 1
+else z >= 0:
+ret (_d_edge(e, -1, y - (x >> 1) - 2) + 2 * _d_edge(e, -1, y - (x >> 1) - 1) + _d_edge(e, -1, y - (x >> 1)) + 2) >> 2
+else z == -1:
+ret (_d_edge(e, -1, 0) + 2 * _d_edge(e, -1, -1) + _d_edge(e, 0, -1) + 2) >> 2
+end
+ret (_d_edge(e, x - 1, -1) + 2 * _d_edge(e, x - 2, -1) + _d_edge(e, x - 3, -1) + 2) >> 2
+else mode == 7:
+if (y & 1) == 0:
+ret (_d_edge(e, x + (y >> 1), -1) + _d_edge(e, x + (y >> 1) + 1, -1) + 1) >> 1
+end
+ret (_d_edge(e, x + (y >> 1), -1) + 2 * _d_edge(e, x + (y >> 1) + 1, -1) + _d_edge(e, x + (y >> 1) + 2, -1) + 2) >> 2
+end
+z := x + 2 * y
+if z > 5:
+ret _d_edge(e, -1, 3)
+else z == 5:
+ret (_d_edge(e, -1, 2) + 3 * _d_edge(e, -1, 3) + 2) >> 2
+else (z & 1) == 0:
+ret (_d_edge(e, -1, y + (x >> 1)) + _d_edge(e, -1, y + (x >> 1) + 1) + 1) >> 1
+end
+ret (_d_edge(e, -1, y + (x >> 1)) + 2 * _d_edge(e, -1, y + (x >> 1) + 1) + _d_edge(e, -1, y + (x >> 1) + 2) + 2) >> 2
+end
+func _d_tr_ready(bx: int, byy: int): bool:
+if bx == 3:
+ret false
+end
+mine := ((byy >> 1) * 2 + (bx >> 1)) * 4 + (byy & 1) * 2 + (bx & 1)
+nbx := bx + 1
+nby := byy - 1
+other := ((nby >> 1) * 2 + (nbx >> 1)) * 4 + (nby & 1) * 2 + (nbx & 1)
+ret other < mine
+end
+func _d_pred4(d &: _D264, bx: int, byy: int, mode: int): bool:
+x := d.mbx * 16 + bx * 4
+y := d.mby * 16 + byy * 4
+st := d.ys
+p := d.py
+mut left := d.iL
+mut top := d.iT
+mut tl := d.iTL
+mut tr := d.iTR
+if bx > 0:
+left = true
+end
+if byy > 0:
+top = true
+end
+if bx > 0 and byy > 0:
+tl = true
+else bx > 0:
+tl = d.iT
+else byy > 0:
+tl = d.iL
+end
+if byy > 0:
+tr = _d_tr_ready(bx, byy)
+else bx < 3:
+tr = d.iT
+end
+e := d.tmp
+repeat 13 in i:
+e[i] = 128
+end
+if left:
+repeat 4 in i:
+e[3 - i] = _d_pix(p, st, x - 1, y + i)
+end
+end
+if top:
+repeat 4 in i:
+e[5 + i] = _d_pix(p, st, x + i, y - 1)
+end
+if tr:
+repeat 4 in i:
+e[9 + i] = _d_pix(p, st, x + 4 + i, y - 1)
+end
+else:
+repeat 4 in i:
+e[9 + i] = e[8]
+end
+end
+end
+if tl:
+e[4] = _d_pix(p, st, x - 1, y - 1)
+end
+if mode == 0 and not top:
+ret false
+end
+if mode == 1 and not left:
+ret false
+end
+if mode == 3 or mode == 7:
+if not top:
+ret false
+end
+end
+if mode >= 4 and mode <= 6:
+if not (top and left and tl):
+ret false
+end
+end
+if mode == 8 and not left:
+ret false
+end
+if mode > 8 or mode < 0:
+ret false
+end
+if mode == 2:
+mut sum := 0
+if top:
+repeat 4 in i:
+sum += e[5 + i]
+end
+end
+if left:
+repeat 4 in i:
+sum += e[i]
+end
+end
+mut v := 128
+if top and left:
+v = (sum + 4) >> 3
+else top or left:
+v = (sum + 2) >> 2
+end
+repeat 4 in j:
+repeat 4 in i:
+p[(y + j) * st + x + i] = v as u8
+end
+end
+ret true
+end
+repeat 4 in j:
+repeat 4 in i:
+d.sc[j * 4 + i] = _d_i4pix(e, mode, i, j)
+end
+end
+repeat 4 in j:
+repeat 4 in i:
+p[(y + j) * st + x + i] = d.sc[j * 4 + i] as u8
+end
+end
+ret true
+end
+package h264
+const _D_CBP_INTRA := [
+47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35,
+37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41
+]
+const _D_CBP_INTER := [
+0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36,
+40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41
+]
+func _d_mb_begin(d &: _D264, addr: int):
+d.addr = addr
+d.mbx = addr % d.mbw
+d.mby = addr / d.mbw
+d.mbs[addr] = d.sid
+w4 := d.mbw * 4
+gx0 := d.mbx * 4
+gy0 := d.mby * 4
+repeat 4 in j:
+repeat 4 in i:
+d.nz[(gy0 + j) * w4 + gx0 + i] = 0
+d.ipm[(gy0 + j) * w4 + gx0 + i] = 2
+end
+end
+w2 := d.mbw * 2
+size := w2 * d.mbh * 2
+repeat 2 in comp:
+repeat 2 in j:
+repeat 2 in i:
+d.nzc[comp * size + (d.mby * 2 + j) * w2 + d.mbx * 2 + i] = 0
+end
+end
+end
+d.aL = d.mbx > 0 and d.mbs[addr - 1] == d.sid
+d.aT = d.mby > 0 and d.mbs[addr - d.mbw] == d.sid
+d.aTL = d.mbx > 0 and d.mby > 0 and d.mbs[addr - d.mbw - 1] == d.sid
+d.aTR = d.mby > 0 and d.mbx < d.mbw - 1 and d.mbs[addr - d.mbw + 1] == d.sid
+d.iL = d.aL and (not d.constr or d.mbi[addr - 1] == 1)
+d.iT = d.aT and (not d.constr or d.mbi[addr - d.mbw] == 1)
+d.iTL = d.aTL and (not d.constr or d.mbi[addr - d.mbw - 1] == 1)
+d.iTR = d.aTR and (not d.constr or d.mbi[addr - d.mbw + 1] == 1)
+end
+func _d_mb_end(d &: _D264, intra: bool, qpd: int):
+a := d.addr
+d.mbi[a] = intra ? 1 : 0
+d.mbq[a] = qpd
+d.mbd[a] = d.dbidc
+d.mba[a] = d.dba
+d.mbb[a] = d.dbb
+if intra:
+_d_setblk_intra(d)
+end
+d.pic_mbs++
+end
+func _d_setblk_intra(d &: _D264):
+w4 := d.mbw * 4
+repeat 4 in j:
+repeat 4 in i:
+g := (d.mby * 4 + j) * w4 + d.mbx * 4 + i
+d.rf[g] = -1
+d.rp[g] = -1
+d.mv[g * 2] = 0
+d.mv[g * 2 + 1] = 0
+end
+end
+end
+func _d_set_qp(d &: _D264): bool:
+delta := _d_svlc(d)
+if delta < -26 or delta > 25 or d.over:
+ret _d_fail(d, "bad quantizer change")
+end
+d.qp = (d.qp + delta + 52) % 52
+ret true
+end
+func _d_chroma_all(d &: _D264, cmode: int): bool:
+if not _d_pred_chroma(d, d.pu, cmode) or not _d_pred_chroma(d, d.pv, cmode):
+ret _d_fail(d, "bad chroma prediction")
+end
+ret true
+end
+func _d_ipm_nb(d &: _D264, gx: int, gy: int): int:
+if gx < 0 or gy < 0:
+ret -1
+end
+m := (gy >> 2) * d.mbw + (gx >> 2)
+if m != d.addr:
+if d.mbs[m] != d.sid:
+ret -1
+end
+if d.mbi[m] == 0 and d.constr:
+ret -1
+end
+end
+ret d.ipm[gy * d.mbw * 4 + gx]
+end
+func _d_mb_pcm(d &: _D264): bool:
+d.bpos = (d.bpos + 7) & -8
+if d.bpos + 3072 > d.bend:
+ret _d_fail(d, "truncated picture data")
+end
+mut at := d.bpos >> 3
+repeat 16 in y:
+repeat 16 in x:
+d.py[(d.mby * 16 + y) * d.ys + d.mbx * 16 + x] = d.rb[at]
+at++
+end
+end
+repeat 2 in comp:
+plane := comp == 0 ? d.pu : d.pv
+repeat 8 in y:
+repeat 8 in x:
+plane[(d.mby * 8 + y) * d.cs + d.mbx * 8 + x] = d.rb[at]
+at++
+end
+end
+end
+d.bpos = at * 8
+w4 := d.mbw * 4
+repeat 4 in j:
+repeat 4 in i:
+d.nz[(d.mby * 4 + j) * w4 + d.mbx * 4 + i] = 16
+end
+end
+w2 := d.mbw * 2
+size := w2 * d.mbh * 2
+repeat 2 in comp:
+repeat 2 in j:
+repeat 2 in i:
+d.nzc[comp * size + (d.mby * 2 + j) * w2 + d.mbx * 2 + i] = 16
+end
+end
+end
+ret true
+end
+func _d_mb_intra(d &: _D264, it: int): bool:
+if it == 25:
+if not _d_mb_pcm(d):
+ret false
+end
+_d_mb_end(d, true, 0)
+ret true
+end
+if it == 0:
+repeat 16 in blk:
+bx := (blk & 1) + ((blk >> 2) & 1) * 2
+byy := ((blk >> 1) & 1) + ((blk >> 3) & 1) * 2
+gx := d.mbx * 4 + bx
+gy := d.mby * 4 + byy
+a := _d_ipm_nb(d, gx - 1, gy)
+b := _d_ipm_nb(d, gx, gy - 1)
+mut pred := 2
+if a >= 0 and b >= 0:
+pred = a < b ? a : b
+end
+mut mode := pred
+if _d_bit(d) == 0:
+rem := _d_u(d, 3)
+mode = rem < pred ? rem : rem + 1
+end
+d.ipm[gy * d.mbw * 4 + gx] = mode
+end
+end
+mut pmode := 0
+mut cbp := 0
+if it > 0:
+t := it - 1
+pmode = t & 3
+cbp = ((t >> 2) % 3) << 4
+if t >= 12:
+cbp |= 15
+end
+end
+cmode := _d_uvlc(d)
+if cmode > 3 or d.over:
+ret _d_fail(d, "bad chroma prediction mode")
+end
+if it == 0:
+code := _d_uvlc(d)
+if code > 47 or d.over:
+ret _d_fail(d, "bad coded block pattern")
+end
+cbp = _D_CBP_INTRA[code]
+end
+if cbp > 0 or it > 0:
+if not _d_set_qp(d):
+ret false
+end
+end
+if not _d_residual(d, it > 0, cbp):
+ret _d_fail(d, "bad residual data")
+end
+if it == 0:
+repeat 16 in blk:
+bx := (blk & 1) + ((blk >> 2) & 1) * 2
+byy := ((blk >> 1) & 1) + ((blk >> 3) & 1) * 2
+gx := d.mbx * 4 + bx
+gy := d.mby * 4 + byy
+if not _d_pred4(d, bx, byy, d.ipm[gy * d.mbw * 4 + gx]):
+ret _d_fail(d, "bad intra prediction")
+end
+_d_add4(d.py, d.ys, d.mbx * 16 + bx * 4, d.mby * 16 + byy * 4, d.lc, (byy * 4 + bx) * 16)
+end
+else:
+if not _d_pred16(d, pmode):
+ret _d_fail(d, "bad intra prediction")
+end
+_d_luma_dc(d)
+_d_luma_resid(d)
+end
+if not _d_chroma_all(d, cmode):
+ret false
+end
+_d_chroma_dc(d, _d_qpc(d, d.qp))
+_d_chroma_resid(d)
+_d_mb_end(d, true, d.qp)
+ret true
+end
+func _d_ref_idx(d &: _D264): int:
+if d.nref <= 1:
+ret 0
+end
+mut r := 0
+if d.nref == 2:
+r = 1 - _d_bit(d)
+else:
+r = _d_uvlc(d)
+end
+ret r
+end
+func _d_sub(d &: _D264, gx: int, gy: int, sub: int, ref: int): bool:
+if sub == 0:
+ret _d_part(d, gx, gy, 2, 2, ref, 0)
+else sub == 1:
+ret _d_part(d, gx, gy, 2, 1, ref, 0) and _d_part(d, gx, gy + 1, 2, 1, ref, 0)
+else sub == 2:
+ret _d_part(d, gx, gy, 1, 2, ref, 0) and _d_part(d, gx + 1, gy, 1, 2, ref, 0)
+end
+ret _d_part(d, gx, gy, 1, 1, ref, 0) and _d_part(d, gx + 1, gy, 1, 1, ref, 0) and _d_part(d, gx, gy + 1, 1, 1, ref, 0) and _d_part(d, gx + 1, gy + 1, 1, 1, ref, 0)
+end
+func _d_mb_inter(d &: _D264, mt: int): bool:
+gx := d.mbx * 4
+gy := d.mby * 4
+if mt == 0:
+r := _d_ref_idx(d)
+if not _d_part(d, gx, gy, 4, 4, r, 0):
+ret false
+end
+else mt == 1:
+r0 := _d_ref_idx(d)
+r1 := _d_ref_idx(d)
+if not (_d_part(d, gx, gy, 4, 2, r0, 1) and _d_part(d, gx, gy + 2, 4, 2, r1, 2)):
+ret false
+end
+else mt == 2:
+r0 := _d_ref_idx(d)
+r1 := _d_ref_idx(d)
+if not (_d_part(d, gx, gy, 2, 4, r0, 3) and _d_part(d, gx + 2, gy, 2, 4, r1, 4)):
+ret false
+end
+else:
+s0 := _d_uvlc(d)
+s1 := _d_uvlc(d)
+s2 := _d_uvlc(d)
+s3 := _d_uvlc(d)
+if s0 > 3 or s1 > 3 or s2 > 3 or s3 > 3:
+ret _d_fail(d, "bad sub macroblock type")
+end
+r0 := mt == 4 ? 0 : _d_ref_idx(d)
+r1 := mt == 4 ? 0 : _d_ref_idx(d)
+r2 := mt == 4 ? 0 : _d_ref_idx(d)
+r3 := mt == 4 ? 0 : _d_ref_idx(d)
+ok := _d_sub(d, gx, gy, s0, r0) and _d_sub(d, gx + 2, gy, s1, r1) and _d_sub(d, gx, gy + 2, s2, r2) and _d_sub(d, gx + 2, gy + 2, s3, r3)
+if not ok:
+ret false
+end
+end
+code := _d_uvlc(d)
+if code > 47 or d.over:
+ret _d_fail(d, "bad coded block pattern")
+end
+cbp := _D_CBP_INTER[code]
+if cbp > 0:
+if not _d_set_qp(d):
+ret false
+end
+end
+if not _d_residual(d, false, cbp):
+ret _d_fail(d, "bad residual data")
+end
+_d_luma_resid(d)
+_d_chroma_dc(d, _d_qpc(d, d.qp))
+_d_chroma_resid(d)
+_d_mb_end(d, false, d.qp)
+ret true
+end
+func _d_mb(d &: _D264, addr: int): bool:
+_d_mb_begin(d, addr)
+mut mt := _d_uvlc(d)
+if d.over:
+ret _d_fail(d, "truncated picture data")
+end
+if d.st == 0:
+if mt < 5:
+ret _d_mb_inter(d, mt)
+end
+mt -= 5
+end
+if mt > 25:
+ret _d_fail(d, "bad macroblock type")
+end
+ret _d_mb_intra(d, mt)
+end
+func _d_skip_mb(d &: _D264, addr: int): bool:
+_d_mb_begin(d, addr)
+if not _d_pskip(d):
+ret false
+end
+_d_mb_end(d, false, d.qp)
+ret true
+end
+package h264
+func _d_sps(d &: _D264): bool:
+profile := _d_u(d, 8)
+_d_u(d, 8)
+_d_u(d, 8)
+id := _d_uvlc(d)
+if id > 31:
+ret _d_fail(d, "sps id")
+end
+mut high := false
+if profile == 100 or profile == 110 or profile == 122 or profile == 244 or profile == 44 or profile == 83 or profile == 86 or profile == 118 or profile == 128:
+high = true
+end
+if high:
+chroma := _d_uvlc(d)
+if chroma != 1:
+ret _d_fail(d, "only 4:2:0 is supported")
+end
+if _d_uvlc(d) != 0 or _d_uvlc(d) != 0:
+ret _d_fail(d, "only 8 bit video is supported")
+end
+_d_bit(d)
+if _d_bit(d) == 1:
+ret _d_fail(d, "scaling matrices are not supported")
+end
+end
+log2fn := _d_uvlc(d) + 4
+poctype := _d_uvlc(d)
+mut log2poc := 0
+mut poczero := 0
+if poctype == 0:
+log2poc = _d_uvlc(d) + 4
+else poctype == 1:
+poczero = _d_bit(d)
+_d_svlc(d)
+_d_svlc(d)
+cycle := _d_uvlc(d)
+if cycle > 255:
+ret _d_fail(d, "sps")
+end
+repeat cycle:
+_d_svlc(d)
+end
+end
+refs := _d_uvlc(d)
+_d_bit(d)
+mbw := _d_uvlc(d) + 1
+mbh := _d_uvlc(d) + 1
+only := _d_bit(d)
+if d.over or log2fn > 16 or poctype > 2 or log2poc > 16 or refs > 16:
+ret _d_fail(d, "bad sps")
+end
+if only == 0:
+ret _d_fail(d, "interlaced video is not supported")
+end
+if mbw * 16 > MaxSize or mbh * 16 > MaxSize:
+ret _d_fail(d, "the picture is too large")
+end
+_d_bit(d)
+mut cl := 0
+mut cr := 0
+mut ct := 0
+mut cb := 0
+if _d_bit(d) == 1:
+cl = _d_uvlc(d) * 2
+cr = _d_uvlc(d) * 2
+ct = _d_uvlc(d) * 2
+cb = _d_uvlc(d) * 2
+end
+if d.over or cl + cr >= mbw * 16 or ct + cb >= mbh * 16 or cl > 8192 or cr > 8192 or ct > 8192 or cb > 8192:
+ret _d_fail(d, "bad sps")
+end
+at := id * _DS_SIZE
+d.sps[at + _DS_VALID] = 1
+d.sps[at + _DS_PROFILE] = profile
+d.sps[at + _DS_LOG2FN] = log2fn
+d.sps[at + _DS_POCTYPE] = poctype
+d.sps[at + _DS_LOG2POC] = log2poc
+d.sps[at + _DS_POCZERO] = poczero
+d.sps[at + _DS_REFS] = refs
+d.sps[at + _DS_MBW] = mbw
+d.sps[at + _DS_MBH] = mbh
+d.sps[at + _DS_CROPL] = cl
+d.sps[at + _DS_CROPR] = cr
+d.sps[at + _DS_CROPT] = ct
+d.sps[at + _DS_CROPB] = cb
+ret true
+end
+func _d_pps(d &: _D264): bool:
+id := _d_uvlc(d)
+sps := _d_uvlc(d)
+if id > 255 or sps > 31:
+ret _d_fail(d, "pps id")
+end
+if _d_bit(d) == 1:
+ret _d_fail(d, "CABAC is not supported")
+end
+bottom := _d_bit(d)
+if _d_uvlc(d) != 0:
+ret _d_fail(d, "slice groups are not supported")
+end
+nref := _d_uvlc(d) + 1
+_d_uvlc(d)
+if _d_bit(d) == 1 or _d_u(d, 2) != 0:
+ret _d_fail(d, "weighted prediction is not supported")
+end
+qp := 26 + _d_svlc(d)
+_d_svlc(d)
+cqp := _d_svlc(d)
+dbctrl := _d_bit(d)
+constr := _d_bit(d)
+redund := _d_bit(d)
+if d.over or nref > 32 or qp < 0 or qp > 51 or cqp < -12 or cqp > 12:
+ret _d_fail(d, "bad pps")
+end
+if _d_more(d):
+if _d_bit(d) == 1:
+ret _d_fail(d, "the 8 byy 8 transform is not supported")
+end
+if _d_bit(d) == 1:
+ret _d_fail(d, "scaling matrices are not supported")
+end
+second := _d_svlc(d)
+if second != cqp:
+ret _d_fail(d, "a second chroma offset is not supported")
+end
+end
+at := id * _DP_SIZE
+d.pps[at + _DP_VALID] = 1
+d.pps[at + _DP_SPS] = sps
+d.pps[at + _DP_BOTTOM] = bottom
+d.pps[at + _DP_NREF] = nref
+d.pps[at + _DP_QP] = qp
+d.pps[at + _DP_CQP] = cqp
+d.pps[at + _DP_DBCTRL] = dbctrl
+d.pps[at + _DP_CONSTR] = constr
+d.pps[at + _DP_REDUND] = redund
+ret true
+end
+func _d_activate(d &: _D264, id: int): bool:
+pa := id * _DP_SIZE
+sa := d.pps[pa + _DP_SPS] * _DS_SIZE
+mbw := d.sps[sa + _DS_MBW]
+mbh := d.sps[sa + _DS_MBH]
+mut refs := d.sps[sa + _DS_REFS]
+if refs < 1:
+refs = 1
+end
+if mbw != d.mbw or mbh != d.mbh or refs != d.maxrefs or d.pool == null:
+if not _d_alloc(d, mbw, mbh, refs):
+ret _d_fail(d, "out of memory")
+end
+end
+d.cropl = d.sps[sa + _DS_CROPL]
+d.cropr = d.sps[sa + _DS_CROPR]
+d.cropt = d.sps[sa + _DS_CROPT]
+d.cropb = d.sps[sa + _DS_CROPB]
+d.width = mbw * 16 - d.cropl - d.cropr
+d.height = mbh * 16 - d.cropt - d.cropb
+d.log2fn = d.sps[sa + _DS_LOG2FN]
+d.maxfn = 1 << d.log2fn
+d.cqpoff = d.pps[pa + _DP_CQP]
+d.constr = d.pps[pa + _DP_CONSTR] == 1
+ret true
+end
+func _d_header(d &: _D264, ref_idc: int, idr: bool): bool:
+d.first_mb = _d_uvlc(d)
+st := _d_uvlc(d)
+d.pps_id = _d_uvlc(d)
+if d.pps_id > 255 or d.pps[d.pps_id * _DP_SIZE + _DP_VALID] != 1:
+ret _d_fail(d, "slice without a picture parameter set")
+end
+pa := d.pps_id * _DP_SIZE
+sa := d.pps[pa + _DP_SPS] * _DS_SIZE
+if d.sps[sa + _DS_VALID] != 1:
+ret _d_fail(d, "slice without a sequence parameter set")
+end
+if st > 9:
+ret _d_fail(d, "bad slice type")
+end
+d.st = st % 5
+if d.st != 0 and d.st != 2:
+ret _d_fail(d, "only I and P slices are supported")
+end
+if not _d_activate(d, d.pps_id):
+ret false
+end
+fnum := _d_u(d, d.log2fn)
+if idr:
+_d_uvlc(d)
+end
+poctype := d.sps[sa + _DS_POCTYPE]
+if poctype == 0:
+_d_u(d, d.sps[sa + _DS_LOG2POC])
+if d.pps[pa + _DP_BOTTOM] == 1:
+_d_svlc(d)
+end
+else poctype == 1 and d.sps[sa + _DS_POCZERO] == 0:
+_d_svlc(d)
+if d.pps[pa + _DP_BOTTOM] == 1:
+_d_svlc(d)
+end
+end
+if d.pps[pa + _DP_REDUND] == 1:
+if _d_uvlc(d) != 0:
+ret _d_fail(d, "redundant slices are not supported")
+end
+end
+d.nref = d.pps[pa + _DP_NREF]
+if d.st == 0:
+if _d_bit(d) == 1:
+d.nref = _d_uvlc(d) + 1
+end
+if d.nref > 32:
+ret _d_fail(d, "too many reference pictures")
+end
+if not _d_reorder_parse(d):
+ret false
+end
+end
+d.adaptive = false
+d.longref = false
+d.nmm = 0
+if ref_idc != 0:
+if idr:
+_d_bit(d)
+d.longref = _d_bit(d) == 1
+else:
+d.adaptive = _d_bit(d) == 1
+if d.adaptive:
+until d.nmm < 32:
+op := _d_uvlc(d)
+if op == 0 or d.over or op > 6:
+break
+end
+d.mm[d.nmm * 3] = op
+d.mm[d.nmm * 3 + 1] = 0
+d.mm[d.nmm * 3 + 2] = 0
+if op == 1 or op == 3:
+d.mm[d.nmm * 3 + 1] = _d_uvlc(d)
+else op == 2:
+d.mm[d.nmm * 3 + 1] = _d_uvlc(d)
+end
+if op == 3 or op == 6:
+d.mm[d.nmm * 3 + 2] = _d_uvlc(d)
+else op == 4:
+d.mm[d.nmm * 3 + 1] = _d_uvlc(d)
+end
+d.nmm++
+end
+end
+end
+end
+d.slice_qp = d.pps[pa + _DP_QP] + _d_svlc(d)
+d.dbidc = 0
+d.dba = 0
+d.dbb = 0
+if d.pps[pa + _DP_DBCTRL] == 1:
+d.dbidc = _d_uvlc(d)
+if d.dbidc > 2:
+ret _d_fail(d, "bad deblocking mode")
+end
+if d.dbidc != 1:
+d.dba = _d_svlc(d) * 2
+d.dbb = _d_svlc(d) * 2
+end
+end
+if d.over or d.slice_qp < 0 or d.slice_qp > 51 or d.dba < -12 or d.dba > 12 or d.dbb < -12 or d.dbb > 12:
+ret _d_fail(d, "bad slice header")
+end
+d.slice_fn = fnum
+ret true
+end
+func _d_reorder_parse(d &: _D264): bool:
+d.nro = 0
+if _d_bit(d) == 0:
+ret true
+end
+mut more := true
+until more:
+idc := _d_uvlc(d)
+if idc == 3:
+more = false
+else:
+if idc > 2 or d.over or d.nro >= 33:
+ret _d_fail(d, "bad reference list change")
+end
+d.ro[d.nro * 2] = idc
+d.ro[d.nro * 2 + 1] = _d_uvlc(d)
+d.nro++
+end
+end
+ret true
+end
+package h264
+import mem
+const _DS_VALID := 0
+const _DS_PROFILE := 1
+const _DS_LOG2FN := 2
+const _DS_POCTYPE := 3
+const _DS_LOG2POC := 4
+const _DS_POCZERO := 5
+const _DS_REFS := 6
+const _DS_MBW := 7
+const _DS_MBH := 8
+const _DS_CROPL := 9
+const _DS_CROPR := 10
+const _DS_CROPT := 11
+const _DS_CROPB := 12
+const _DS_SIZE := 16
+const _DP_VALID := 0
+const _DP_SPS := 1
+const _DP_BOTTOM := 2
+const _DP_NREF := 3
+const _DP_QP := 4
+const _DP_CQP := 5
+const _DP_DBCTRL := 6
+const _DP_CONSTR := 7
+const _DP_REDUND := 8
+const _DP_SIZE := 12
+const _D_TABLES := 5
+const _D_LUT := 65536
+const _D_WIN := 24
+struct _D264:
+pub ok: bool = false
+pub fresh: bool = false
+pub err: str = ""
+pub rb: u8* = null
+pub rbcap: int = 0
+pub bpos: int = 0
+pub bend: int = 0
+pub stop: int = 0
+pub over: bool = false
+pub sps: int* = null
+pub pps: int* = null
+pub lut: int* = null
+pub width: int = 0
+pub height: int = 0
+pub mbw: int = 0
+pub mbh: int = 0
+pub ys: int = 0
+pub cs: int = 0
+pub cropl: int = 0
+pub cropr: int = 0
+pub cropt: int = 0
+pub cropb: int = 0
+pub log2fn: int = 4
+pub maxfn: int = 16
+pub maxrefs: int = 1
+pub nslots: int = 0
+pub fsize: int = 0
+pub ysize: int = 0
+pub csize: int = 0
+pub pool: u8* = null
+pub fmark: int* = null
+pub fnum: int* = null
+pub flong: int* = null
+pub fid: int* = null
+pub nextid: int = 1
+pub maxlong: int = -1
+pub cur: int = -1
+pub last: int = -1
+pub active: bool = false
+pub pic_idr: bool = false
+pub pic_ref: int = 0
+pub pic_fn: int = 0
+pub slice_fn: int = 0
+pub pic_key: bool = false
+pub pic_mbs: int = 0
+pub pic_sid: int = 0
+pub sid: int = 0
+pub py: u8* = null
+pub pu: u8* = null
+pub pv: u8* = null
+pub mbs: int* = null
+pub mbi: int* = null
+pub mbq: int* = null
+pub mbd: int* = null
+pub mba: int* = null
+pub mbb: int* = null
+pub nz: int* = null
+pub nzc: int* = null
+pub rf: int* = null
+pub rp: int* = null
+pub mv: int* = null
+pub ipm: int* = null
+pub lc: int* = null
+pub ldc: int* = null
+pub cc: int* = null
+pub cdc: int* = null
+pub sc: int* = null
+pub lv: int* = null
+pub tmp: int* = null
+pub win: int* = null
+pub rl: int* = null
+pub mm: int* = null
+pub ro: int* = null
+pub nro: int = 0
+pub st: int = 2
+pub first_mb: int = 0
+pub pps_id: int = 0
+pub nref: int = 1
+pub slice_qp: int = 26
+pub dbidc: int = 0
+pub dba: int = 0
+pub dbb: int = 0
+pub cqpoff: int = 0
+pub constr: bool = false
+pub qp: int = 26
+pub mbx: int = 0
+pub mby: int = 0
+pub addr: int = 0
+pub aL: bool = false
+pub aT: bool = false
+pub aTL: bool = false
+pub aTR: bool = false
+pub iL: bool = false
+pub iT: bool = false
+pub iTL: bool = false
+pub iTR: bool = false
+pub nbr: int = 0
+pub nbx: int = 0
+pub nby: int = 0
+pub mpx: int = 0
+pub mpy: int = 0
+pub nmm: int = 0
+pub adaptive: bool = false
+pub longref: bool = false
+pub mmco5: bool = false
+end
+func _d_off(p: u8*, n: int): u8*:
+ret ((p as u64) + (n as u64)) as u8*
+end
+func _d_ints(n: int): int*:
+ret mem.AllocateZeroed((n as u64) * (4 as u64)) as int*
+end
+func _d_fill(p: int*, n: int, v: int):
+repeat n in i:
+p[i] = v
+end
+end
+func _d_release(d &: _D264):
+_h_drop(d.pool as void*)
+_h_drop(d.fmark as void*)
+_h_drop(d.fnum as void*)
+_h_drop(d.flong as void*)
+_h_drop(d.fid as void*)
+_h_drop(d.mbs as void*)
+_h_drop(d.mbi as void*)
+_h_drop(d.mbq as void*)
+_h_drop(d.mbd as void*)
+_h_drop(d.mba as void*)
+_h_drop(d.mbb as void*)
+_h_drop(d.nz as void*)
+_h_drop(d.nzc as void*)
+_h_drop(d.rf as void*)
+_h_drop(d.rp as void*)
+_h_drop(d.mv as void*)
+_h_drop(d.ipm as void*)
+d.pool = null
+d.fmark = null
+d.fnum = null
+d.flong = null
+d.fid = null
+d.mbs = null
+d.mbi = null
+d.mbq = null
+d.mbd = null
+d.mba = null
+d.mbb = null
+d.nz = null
+d.nzc = null
+d.rf = null
+d.rp = null
+d.mv = null
+d.ipm = null
+d.nslots = 0
+d.width = 0
+d.height = 0
+d.mbw = 0
+d.mbh = 0
+d.cur = -1
+d.last = -1
+d.active = false
+end
+func _d_free(d &: _D264):
+_d_release(d)
+_h_drop(d.rb as void*)
+_h_drop(d.sps as void*)
+_h_drop(d.pps as void*)
+_h_drop(d.lut as void*)
+_h_drop(d.lc as void*)
+_h_drop(d.ldc as void*)
+_h_drop(d.cc as void*)
+_h_drop(d.cdc as void*)
+_h_drop(d.sc as void*)
+_h_drop(d.lv as void*)
+_h_drop(d.tmp as void*)
+_h_drop(d.win as void*)
+_h_drop(d.rl as void*)
+_h_drop(d.mm as void*)
+_h_drop(d.ro as void*)
+d.rb = null
+d.sps = null
+d.pps = null
+d.lut = null
+d.lc = null
+d.ldc = null
+d.cc = null
+d.cdc = null
+d.sc = null
+d.lv = null
+d.tmp = null
+d.win = null
+d.rl = null
+d.mm = null
+d.ro = null
+d.rbcap = 0
+d.ok = false
+end
+func _d_build_lut(d &: _D264):
+repeat 5 in t:
+count := t == 4 ? 20 : 68
+repeat count in i:
+mut len := 0
+mut bits := 0
+if t == 4:
+len = _H_DC_LEN[i]
+bits = _H_DC_BITS[i]
+else:
+len = _H_TOKEN_LEN[t * 68 + i]
+bits = _H_TOKEN_BITS[t * 68 + i]
+end
+if len > 0:
+base := bits << (16 - len)
+repeat 1 << (16 - len) in k:
+d.lut[t * _D_LUT + base + k] = (len << 8) | i
+end
+end
+end
+end
+end
+func _d_setup(d &: _D264): bool:
+d.sps = _d_ints(32 * _DS_SIZE)
+d.pps = _d_ints(256 * _DP_SIZE)
+d.lut = _d_ints(_D_TABLES * _D_LUT)
+d.lc = _d_ints(256)
+d.ldc = _d_ints(16)
+d.cc = _d_ints(128)
+d.cdc = _d_ints(8)
+d.sc = _d_ints(32)
+d.lv = _d_ints(64)
+d.tmp = _d_ints(32)
+d.win = _d_ints(_D_WIN * _D_WIN)
+d.rl = _d_ints(40)
+d.mm = _d_ints(100)
+d.ro = _d_ints(80)
+d.rb = _h_bytes(4096)
+d.rbcap = 4096
+good := d.sps != null and d.pps != null and d.lut != null and d.lc != null and d.ldc != null and d.cc != null and d.cdc != null and d.sc != null and d.lv != null and d.tmp != null and d.win != null and d.rl != null and d.mm != null and d.ro != null and d.rb != null
+if not good:
+_d_free(d)
+ret false
+end
+_d_build_lut(d)
+d.ok = true
+ret true
+end
+func _d_fail(d &: _D264, why: str): bool:
+if d.err == "":
+d.err = why
+end
+ret false
+end
+func _d_alloc(d &: _D264, mbw: int, mbh: int, refs: int): bool:
+_d_release(d)
+d.mbw = mbw
+d.mbh = mbh
+d.ys = mbw * 16
+d.cs = mbw * 8
+d.ysize = d.ys * mbh * 16
+d.csize = d.cs * mbh * 8
+d.fsize = d.ysize + 2 * d.csize
+d.maxrefs = refs
+d.nslots = refs + 1
+total := mbw * mbh
+d.pool = _h_bytes(d.fsize * d.nslots)
+d.fmark = _d_ints(d.nslots)
+d.fnum = _d_ints(d.nslots)
+d.flong = _d_ints(d.nslots)
+d.fid = _d_ints(d.nslots)
+d.mbs = _d_ints(total)
+d.mbi = _d_ints(total)
+d.mbq = _d_ints(total)
+d.mbd = _d_ints(total)
+d.mba = _d_ints(total)
+d.mbb = _d_ints(total)
+d.nz = _d_ints(total * 16)
+d.nzc = _d_ints(total * 8)
+d.rf = _d_ints(total * 16)
+d.rp = _d_ints(total * 16)
+d.mv = _d_ints(total * 32)
+d.ipm = _d_ints(total * 16)
+good := d.pool != null and d.fmark != null and d.fnum != null and d.flong != null and d.fid != null and d.mbs != null and d.mbi != null and d.mbq != null and d.mbd != null and d.mba != null and d.mbb != null and d.nz != null and d.nzc != null and d.rf != null and d.rp != null and d.mv != null and d.ipm != null
+if not good:
+_d_release(d)
+ret false
+end
+d.maxlong = -1
+ret true
+end
+package h264
+@en "nv12"
+@fa "ان وی دوازده"
+pub const nv12 := 0
+@en "i420"
+@fa "آی چهارصد بیست"
+pub const i420 := 1
+@en "Decoder"
+@fa "کدگشا"
+pub struct Decoder:
+@en "state"
+@fa "وضعیت"
+pub state: _D264 = _D264 {}
+@en "Ready"
+@fa "آماده است"
+pub func Ready(): bool:
+ret this.state.ok
+end
+@en "Decode"
+@fa "کدگشایی"
+pub func Decode(data: u8*, size: int, offset &: int): bool:
+this.state.err = ""
+this.state.fresh = false
+if not this.state.ok or data == null or offset < 0 or offset > size:
+ret false
+end
+done := _d_feed(this.state, data, size, offset)
+this.state.fresh = done
+ret done
+end
+@en "Frame"
+@fa "قاب"
+pub func Frame(pixels: u8*, stride: int, format: int): bool:
+ret _d_output(this.state, pixels, stride, format)
+end
+@en "Width"
+@fa "پهنا"
+pub func Width(): int:
+ret this.state.fresh ? this.state.width : 0
+end
+@en "Height"
+@fa "بلندی"
+pub func Height(): int:
+ret this.state.fresh ? this.state.height : 0
+end
+@en "Key"
+@fa "کلیدی"
+pub func Key(): bool:
+ret this.state.fresh and this.state.pic_key
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+ret this.state.err
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_d_free(this.state)
+this.state.fresh = false
+end
+end
+@en "NewDecoder"
+@fa "کدگشای نو"
+pub func NewDecoder(): Decoder:
+mut d := Decoder {}
+_ := _d_setup(d.state)
+ret d
+end
+package h264
 import compress
+import mem
 func _h_abs(v: int): int:
 ret v < 0 ? -v : v
 end
@@ -655545,6 +659838,18 @@ _h_trail(s)
 _h_nal(s, 3, 8)
 end
 func _h_slice_head(s &: _H264State):
+if s.ptype:
+_h_golomb(s, 0)
+_h_golomb(s, 5)
+_h_golomb(s, 0)
+_h_put(s, s.frame_num, 4)
+_h_put(s, 0, 1)
+_h_put(s, 0, 1)
+_h_put(s, 0, 1)
+_h_sgolomb(s, s.qp - 26)
+_h_golomb(s, 1)
+ret
+end
 _h_golomb(s, 0)
 _h_golomb(s, 7)
 _h_golomb(s, 0)
@@ -655553,7 +659858,7 @@ _h_golomb(s, s.idr_id)
 _h_put(s, 0, 1)
 _h_put(s, 0, 1)
 _h_sgolomb(s, s.qp - 26)
-if s.deblock:
+if s.deblock and s.gop <= 1:
 _h_golomb(s, 0)
 _h_sgolomb(s, 0)
 _h_sgolomb(s, 0)
@@ -655743,9 +660048,9 @@ n := (_h_abs(v) * mf + round) >> shift
 m := n > _H_MAX_LEVEL ? _H_MAX_LEVEL : n
 ret v < 0 ? -m : m
 end
-func _h_quant_ac(c: int*, at: int, qp: int): int:
+func _h_quant_ac(c: int*, at: int, qp: int, div: int): int:
 qb := 15 + qp / 6
-f := (1 << qb) / 3
+f := (1 << qb) / div
 qm := _h_abs(qp) % 6
 mut count := 0
 c[at] = 0
@@ -655972,7 +660277,7 @@ end
 func _h_chroma_mb(s &: _H264State, mbx: int, mby: int): int:
 qpc := _h_qpc(s.qp)
 qb := 15 + qpc / 6
-f := (1 << qb) / 3
+f := (1 << qb) / s.fdiv
 qm := _h_abs(qpc) % 6
 mut any_dc := false
 mut any_ac := false
@@ -655987,7 +660292,7 @@ s.cc[at + k] = _h_px(src, s.cs, mbx * 8 + bx + (k & 3), mby * 8 + yb + (k >> 2))
 end
 _h_fwd(s.cc, at)
 s.cdc[comp * 4 + b] = s.cc[at]
-if _h_quant_ac(s.cc, at, qpc) > 0:
+if _h_quant_ac(s.cc, at, qpc, s.fdiv) > 0:
 any_ac = true
 end
 end
@@ -656059,7 +660364,35 @@ s.ry[(mby * 16 + y) * s.ys + mbx * 16 + x] = _h_clip(s.pred[y * 16 + x] + s.tmp[
 end
 end
 end
+func _h_chroma_write(s &: _H264State, mbx: int, mby: int, cbpc: int):
+if cbpc > 0:
+repeat 2 in comp:
+repeat 4 in i:
+s.sc[i] = s.cdc[comp * 4 + i]
+end
+_h_block(s, s.sc, 4, -1)
+end
+end
+if cbpc == 2:
+w2 := s.mbw * 2
+size := w2 * s.mbh * 2
+repeat 2 in comp:
+repeat 4 in b:
+gx := mbx * 2 + (b & 1)
+gy := mby * 2 + (b >> 1)
+repeat 15 in j:
+s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
+end
+s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
+end
+end
+end
+end
 func _h_macroblock(s &: _H264State, mbx: int, mby: int):
+s.fdiv = 3
+s.mbi[mby * s.mbw + mbx] = 1
+s.mvx[mby * s.mbw + mbx] = 0
+s.mvy[mby * s.mbw + mbx] = 0
 mut lmode := 2
 mut best := 1000000000
 repeat 4 in m:
@@ -656098,7 +660431,7 @@ s.co[br * 16 + k] = _h_px(s.sy, s.ys, mbx * 16 + bx * 4 + (k & 3), mby * 16 + yb
 end
 _h_fwd(s.co, br * 16)
 s.dc[br] = s.co[br * 16]
-ac += _h_quant_ac(s.co, br * 16, s.qp)
+ac += _h_quant_ac(s.co, br * 16, s.qp, 3)
 end
 _h_had4(s.dc)
 repeat 16 in i:
@@ -656108,7 +660441,8 @@ cbpl := ac > 0
 cbpc := _h_chroma_mb(s, mbx, mby)
 _h_luma_recon(s, mbx, mby, cbpl)
 _h_chroma_recon(s, mbx, mby, cbpc)
-_h_golomb(s, 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
+_h_flush_run(s)
+_h_golomb(s, s.mbbase + 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
 _h_golomb(s, cmode)
 _h_sgolomb(s, 0)
 repeat 16 in k:
@@ -656127,28 +660461,7 @@ end
 s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzy, 0, w4, gx, gy))
 end
 end
-if cbpc > 0:
-repeat 2 in comp:
-repeat 4 in i:
-s.sc[i] = s.cdc[comp * 4 + i]
-end
-_h_block(s, s.sc, 4, -1)
-end
-end
-if cbpc == 2:
-w2 := s.mbw * 2
-size := w2 * s.mbh * 2
-repeat 2 in comp:
-repeat 4 in b:
-gx := mbx * 2 + (b & 1)
-gy := mby * 2 + (b >> 1)
-repeat 15 in j:
-s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
-end
-s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
-end
-end
-end
+_h_chroma_write(s, mbx, mby, cbpc)
 end
 func _h_load(s &: _H264State, pixels: u8*, stride: int):
 w := s.width
@@ -656182,16 +660495,52 @@ end
 repeat s.mbw * s.mbh * 8 in i:
 s.nzc[i] = 0
 end
+s.run = 0
+s.mbbase = s.ptype ? 5 : 0
+s.lam = 1 + (qp * qp) / 100
+if not s.ptype:
 _h_headers(s)
+end
 _h_slice_head(s)
 repeat s.mbh in mby:
 repeat s.mbw in mbx:
+if s.ptype:
+_h_pmb(s, mbx, mby)
+else:
 _h_macroblock(s, mbx, mby)
 end
 end
+end
+_h_flush_run(s)
 _h_trail(s)
+if s.ptype:
+_h_nal(s, 2, 1)
+else:
 _h_nal(s, 3, 5)
 s.idr_id = (s.idr_id + 1) & 1
+end
+end
+func _h_flush_run(s &: _H264State):
+if s.ptype:
+_h_golomb(s, s.run)
+s.run = 0
+end
+end
+func _h_finish(s &: _H264State):
+if s.gop > 1:
+mem.Copy(s.rfy as void*, s.ry as void*, (s.ys * s.mbh * 16) as u64)
+mem.Copy(s.rfu as void*, s.ru as void*, (s.cs * s.mbh * 8) as u64)
+mem.Copy(s.rfv as void*, s.rv as void*, (s.cs * s.mbh * 8) as u64)
+s.have_ref = true
+if s.ptype:
+s.frame_no++
+s.frame_num = (s.frame_num + 1) & 15
+else:
+s.frame_no = 1
+s.frame_num = 1
+end
+end
+s.force = false
 end
 func _h_frame(s &: _H264State):
 mut qp := s.qp
@@ -656234,6 +660583,351 @@ end
 end
 end
 package h264
+const _H_CBP_INTER := [
+0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36,
+40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41
+]
+func _h_cbp_code(cbp: int): int:
+repeat 48 in i:
+if _H_CBP_INTER[i] == cbp:
+ret i
+end
+end
+ret 0
+end
+func _h_median(a: int, b: int, c: int): int:
+mx := a > b ? a : b
+mn := a > b ? b : a
+if c > mx:
+ret mx
+end
+ret c < mn ? mn : c
+end
+func _h_ref_of(s &: _H264State, at: int): int:
+ret s.mbi[at] == 1 ? -1 : 0
+end
+func _h_mvp(s &: _H264State, mbx: int, mby: int):
+w := s.mbw
+at := mby * w + mbx
+mut ra := -2
+mut rb := -2
+mut rc := -2
+mut ax := 0
+mut ay := 0
+mut bx := 0
+mut byy := 0
+mut cx := 0
+mut cy := 0
+if mbx > 0:
+ra = _h_ref_of(s, at - 1)
+ax = s.mvx[at - 1]
+ay = s.mvy[at - 1]
+end
+if mby > 0:
+rb = _h_ref_of(s, at - w)
+bx = s.mvx[at - w]
+byy = s.mvy[at - w]
+if mbx < w - 1:
+rc = _h_ref_of(s, at - w + 1)
+cx = s.mvx[at - w + 1]
+cy = s.mvy[at - w + 1]
+else mbx > 0:
+rc = _h_ref_of(s, at - w - 1)
+cx = s.mvx[at - w - 1]
+cy = s.mvy[at - w - 1]
+end
+end
+if rb == -2 and rc == -2 and ra != -2:
+s.pmx = ax
+s.pmy = ay
+ret
+end
+mut same := 0
+if ra == 0:
+same++
+end
+if rb == 0:
+same++
+end
+if rc == 0:
+same++
+end
+if same == 1:
+if ra == 0:
+s.pmx = ax
+s.pmy = ay
+else rb == 0:
+s.pmx = bx
+s.pmy = byy
+else:
+s.pmx = cx
+s.pmy = cy
+end
+ret
+end
+s.pmx = _h_median(ax, bx, cx)
+s.pmy = _h_median(ay, byy, cy)
+end
+func _h_skip_mv(s &: _H264State, mbx: int, mby: int):
+w := s.mbw
+at := mby * w + mbx
+s.smx = 0
+s.smy = 0
+if mbx == 0 or mby == 0:
+ret
+end
+left := at - 1
+top := at - w
+if (s.mbi[left] == 0 and s.mvx[left] == 0 and s.mvy[left] == 0) or (s.mbi[top] == 0 and s.mvx[top] == 0 and s.mvy[top] == 0):
+ret
+end
+_h_mvp(s, mbx, mby)
+s.smx = s.pmx
+s.smy = s.pmy
+end
+func _h_mv_ok(s &: _H264State, mbx: int, mby: int, mx: int, my: int): bool:
+x0 := mbx * 16 + mx
+y0 := mby * 16 + my
+ret x0 >= 0 and y0 >= 0 and x0 + 16 <= s.ys and y0 + 16 <= s.mbh * 16
+end
+func _h_bits_of(v: int): int:
+mut n := 1
+mut t := _h_abs(v)
+until t > 0:
+n += 2
+t >>= 1
+end
+ret n
+end
+func _h_mv_cost(s &: _H264State, mx: int, my: int): int:
+ret s.lam * (_h_bits_of(mx * 4 - s.pmx) + _h_bits_of(my * 4 - s.pmy))
+end
+func _h_sad_mv(s &: _H264State, mbx: int, mby: int, mx: int, my: int, limit: int): int:
+mut sum := 0
+x0 := mbx * 16
+y0 := mby * 16
+repeat 16 in y:
+so := (y0 + y) * s.ys + x0
+ro := (y0 + y + my) * s.ys + x0 + mx
+repeat 16 in x:
+sum += _h_abs((s.sy[so + x] as int) - (s.rfy[ro + x] as int))
+end
+if sum >= limit:
+ret sum
+end
+end
+ret sum
+end
+func _h_try(s &: _H264State, mbx: int, mby: int, mx: int, my: int): bool:
+if not _h_mv_ok(s, mbx, mby, mx, my):
+ret false
+end
+if mx < -32 or mx > 32 or my < -32 or my > 32:
+ret false
+end
+cost := _h_mv_cost(s, mx, my)
+if cost >= s.bcost:
+ret false
+end
+sad := _h_sad_mv(s, mbx, mby, mx, my, s.bcost - cost)
+if sad + cost < s.bcost:
+s.bcost = sad + cost
+s.bmx = mx
+s.bmy = my
+ret true
+end
+ret false
+end
+func _h_search(s &: _H264State, mbx: int, mby: int):
+s.bcost = 1000000000
+s.bmx = 0
+s.bmy = 0
+w := s.mbw
+at := mby * w + mbx
+_h_try(s, mbx, mby, 0, 0)
+_h_try(s, mbx, mby, s.smx / 4, s.smy / 4)
+_h_try(s, mbx, mby, s.pmx / 4, s.pmy / 4)
+if mbx > 0 and s.mbi[at - 1] == 0:
+_h_try(s, mbx, mby, s.mvx[at - 1] / 4, s.mvy[at - 1] / 4)
+end
+if mby > 0 and s.mbi[at - w] == 0:
+_h_try(s, mbx, mby, s.mvx[at - w] / 4, s.mvy[at - w] / 4)
+end
+mut step := 8
+until step > 0:
+mut moved := true
+mut rounds := 0
+until moved and rounds < 12:
+moved = false
+cx := s.bmx
+cy := s.bmy
+repeat 8 in d:
+dx := d == 0 or d == 3 or d == 5 ? -step : (d == 2 or d == 4 or d == 7 ? step : 0)
+dy := d < 3 ? -step : (d > 4 ? step : 0)
+if _h_try(s, mbx, mby, cx + dx, cy + dy):
+moved = true
+end
+end
+rounds++
+end
+step >>= 1
+end
+end
+func _h_clampi(v: int, hi: int): int:
+if v < 0:
+ret 0
+end
+ret v > hi ? hi : v
+end
+func _h_mc_chroma(s &: _H264State, plane: u8*, comp: int, mbx: int, mby: int, mx: int, my: int):
+fx := (mx & 1) * 4
+fy := (my & 1) * 4
+x0 := mbx * 8 + (mx >> 1)
+y0 := mby * 8 + (my >> 1)
+hi_x := s.cs - 1
+hi_y := s.mbh * 8 - 1
+repeat 8 in y:
+ra := _h_clampi(y0 + y, hi_y) * s.cs
+rb := _h_clampi(y0 + y + 1, hi_y) * s.cs
+repeat 8 in x:
+xa := _h_clampi(x0 + x, hi_x)
+xb := _h_clampi(x0 + x + 1, hi_x)
+a := plane[ra + xa] as int
+b := plane[ra + xb] as int
+c := plane[rb + xa] as int
+d := plane[rb + xb] as int
+s.pc[comp * 64 + y * 8 + x] = ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32) >> 6
+end
+end
+end
+func _h_quant_all(c: int*, at: int, qp: int): int:
+qb := 15 + qp / 6
+f := (1 << qb) / 6
+qm := qp % 6
+mut count := 0
+repeat 16 in k:
+c[at + k] = _h_level_of(c[at + k], _H_QUANT[qm * 3 + _H_CLASS[k]], f, qb)
+if c[at + k] != 0:
+count++
+end
+end
+ret count
+end
+func _h_inter_luma(s &: _H264State, mbx: int, mby: int, mx: int, my: int, any &: bool): int:
+qp := s.qp
+ro := (mby * 16 + my) * s.ys + mbx * 16 + mx
+repeat 256 in i:
+s.pred[i] = s.rfy[ro + (i >> 4) * s.ys + (i & 15)] as int
+end
+mut cbp := 0
+any = false
+repeat 16 in br:
+bx := br & 3
+yb := br >> 2
+repeat 16 in k:
+s.co[br * 16 + k] = _h_px(s.sy, s.ys, mbx * 16 + bx * 4 + (k & 3), mby * 16 + yb * 4 + (k >> 2)) - s.pred[(yb * 4 + (k >> 2)) * 16 + bx * 4 + (k & 3)]
+end
+_h_fwd(s.co, br * 16)
+if _h_quant_all(s.co, br * 16, qp) > 0:
+cbp |= 1 << ((yb >> 1) * 2 + (bx >> 1))
+any = true
+end
+end
+ret cbp
+end
+func _h_inter_recon(s &: _H264State, mbx: int, mby: int, cbp: int):
+q6 := s.qp / 6
+qm := s.qp % 6
+repeat 16 in br:
+bx := br & 3
+yb := br >> 2
+coded := (cbp & (1 << ((yb >> 1) * 2 + (bx >> 1)))) != 0
+repeat 16 in k:
+s.tmp[k] = coded ? ((s.co[br * 16 + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+end
+_h_inv(s.tmp, 0)
+repeat 16 in k:
+x := (k & 3) + bx * 4
+y := (k >> 2) + yb * 4
+s.ry[(mby * 16 + y) * s.ys + mbx * 16 + x] = _h_clip(s.pred[y * 16 + x] + s.tmp[k]) as u8
+end
+end
+end
+func _h_inter_write(s &: _H264State, mbx: int, mby: int, cbp: int, cbpc: int):
+w4 := s.mbw * 4
+repeat 4 in b8:
+if (cbp & (1 << b8)) != 0:
+repeat 4 in sub:
+gx := mbx * 4 + (b8 & 1) * 2 + (sub & 1)
+gy := mby * 4 + (b8 >> 1) * 2 + (sub >> 1)
+br := (gy - mby * 4) * 4 + gx - mbx * 4
+repeat 16 in j:
+s.sc[j] = s.co[br * 16 + _H_ZIGZAG[j]]
+end
+s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 16, _h_nc(s.nzy, 0, w4, gx, gy))
+end
+end
+end
+_h_chroma_write(s, mbx, mby, cbpc)
+end
+func _h_intra_sad(s &: _H264State, mbx: int, mby: int): int:
+mut best := 1000000000
+repeat 4 in m:
+if _h_luma_pred(s, mbx, mby, m):
+cost := _h_sad_luma(s, mbx, mby)
+if cost < best:
+best = cost
+end
+end
+end
+ret best
+end
+func _h_pmb(s &: _H264State, mbx: int, mby: int):
+at := mby * s.mbw + mbx
+_h_skip_mv(s, mbx, mby)
+_h_mvp(s, mbx, mby)
+_h_search(s, mbx, mby)
+mut mx := s.bmx
+mut my := s.bmy
+sad := s.bcost - _h_mv_cost(s, mx, my)
+if _h_mv_ok(s, mbx, mby, s.smx / 4, s.smy / 4) and (s.smx & 3) == 0 and (s.smy & 3) == 0:
+skip_cost := _h_sad_mv(s, mbx, mby, s.smx / 4, s.smy / 4, 1000000000)
+if skip_cost <= sad + s.lam * 4:
+mx = s.smx / 4
+my = s.smy / 4
+end
+end
+if sad > 512 and _h_intra_sad(s, mbx, mby) + 8 * s.lam < sad:
+_h_macroblock(s, mbx, mby)
+ret
+end
+s.fdiv = 6
+mut any := false
+cbp := _h_inter_luma(s, mbx, mby, mx, my, any)
+_h_mc_chroma(s, s.rfu, 0, mbx, mby, mx, my)
+_h_mc_chroma(s, s.rfv, 1, mbx, mby, mx, my)
+cbpc := _h_chroma_mb(s, mbx, mby)
+s.mbi[at] = 0
+is_skip := cbp == 0 and cbpc == 0 and mx * 4 == s.smx and my * 4 == s.smy
+s.mvx[at] = mx * 4
+s.mvy[at] = my * 4
+_h_inter_recon(s, mbx, mby, cbp)
+_h_chroma_recon(s, mbx, mby, cbpc)
+if is_skip:
+s.run++
+ret
+end
+_h_flush_run(s)
+_h_golomb(s, 0)
+_h_sgolomb(s, mx * 4 - s.pmx)
+_h_sgolomb(s, my * 4 - s.pmy)
+_h_golomb(s, _h_cbp_code(cbp + cbpc * 16))
+if cbp > 0 or cbpc > 0:
+_h_sgolomb(s, 0)
+end
+_h_inter_write(s, mbx, mby, cbp, cbpc)
+end
+package h264
 import compress
 import mem
 const _H_CLASS := [0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1]
@@ -656266,6 +660960,29 @@ pub dc: int* = null
 pub cdc: int* = null
 pub tmp: int* = null
 pub sc: int* = null
+pub gop: int = 0
+pub frame_no: int = 0
+pub frame_num: int = 0
+pub force: bool = false
+pub ptype: bool = false
+pub have_ref: bool = false
+pub run: int = 0
+pub fdiv: int = 3
+pub mbbase: int = 0
+pub rfy: u8* = null
+pub rfu: u8* = null
+pub rfv: u8* = null
+pub mvx: int* = null
+pub mvy: int* = null
+pub mbi: int* = null
+pub pmx: int = 0
+pub pmy: int = 0
+pub smx: int = 0
+pub smy: int = 0
+pub bmx: int = 0
+pub bmy: int = 0
+pub bcost: int = 0
+pub lam: int = 1
 pub acc: int = 0
 pub nbits: int = 0
 pub rbsp: compress.ByteBuf = compress.ByteBuf {}
@@ -656299,6 +661016,19 @@ _h_drop(s.dc as void*)
 _h_drop(s.cdc as void*)
 _h_drop(s.tmp as void*)
 _h_drop(s.sc as void*)
+_h_drop(s.rfy as void*)
+_h_drop(s.rfu as void*)
+_h_drop(s.rfv as void*)
+_h_drop(s.mvx as void*)
+_h_drop(s.mvy as void*)
+_h_drop(s.mbi as void*)
+s.rfy = null
+s.rfu = null
+s.rfv = null
+s.mvx = null
+s.mvy = null
+s.mbi = null
+s.have_ref = false
 s.sy = null
 s.su = null
 s.sv = null
@@ -656345,9 +661075,15 @@ s.dc = _h_ints(16)
 s.cdc = _h_ints(8)
 s.tmp = _h_ints(64)
 s.sc = _h_ints(32)
+s.rfy = _h_bytes(ysize)
+s.rfu = _h_bytes(csize)
+s.rfv = _h_bytes(csize)
+s.mvx = _h_ints(s.mbw * s.mbh)
+s.mvy = _h_ints(s.mbw * s.mbh)
+s.mbi = _h_ints(s.mbw * s.mbh)
 s.rbsp = compress.NewByteBufCap(4096)
 s.out = compress.NewByteBufCap(4096)
-ok := s.sy != null and s.su != null and s.sv != null and s.ry != null and s.ru != null and s.rv != null and s.nzy != null and s.nzc != null and s.pred != null and s.pc != null and s.co != null and s.cc != null and s.dc != null and s.cdc != null and s.tmp != null and s.sc != null
+ok := s.sy != null and s.su != null and s.sv != null and s.ry != null and s.ru != null and s.rv != null and s.nzy != null and s.nzc != null and s.pred != null and s.pc != null and s.co != null and s.cc != null and s.dc != null and s.cdc != null and s.tmp != null and s.sc != null and s.rfy != null and s.rfu != null and s.rfv != null and s.mvx != null and s.mvy != null and s.mbi != null
 if not ok:
 _h_free(s)
 end

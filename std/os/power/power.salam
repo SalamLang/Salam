@@ -23,6 +23,7 @@ import os.process
 import os.shell
 import str
 import conv
+import sync
 
 if SALAM_OS_WINDOWS:
     link dynamic "kernel32"
@@ -47,6 +48,8 @@ end
  */
 
 mut _power_last_error := ""
+mut _error_mu := sync.NewMutex()
+mut _sleep_mu := sync.NewMutex()
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
 mut _inhibitor := process.Child {}
@@ -79,12 +82,44 @@ pub struct PowerStatus:
 end
 
 func _set_error(msg: str):
+    sync.Lock(_error_mu)
     _power_last_error = msg
+    sync.Unlock(_error_mu)
 end
 
 func _ok(): bool:
-    _power_last_error = ""
+    _set_error("")
     ret true
+end
+
+func _begin_prevent(): bool:
+    _sleep_inhibit_refs++
+    if _sleep_inhibited:
+        ret _ok()
+    end
+    ok := PreventSleep()
+    if not ok:
+        _sleep_inhibit_refs--
+        if _sleep_inhibit_refs < 0: _sleep_inhibit_refs = 0 end
+    end
+    ret ok
+end
+
+func _end_prevent(): bool:
+    if _sleep_inhibit_refs > 0:
+        _sleep_inhibit_refs--
+    end
+    if _sleep_inhibit_refs > 0:
+        ret _ok()
+    end
+    ret AllowSleep()
+end
+
+func _refresh_inhibit(): bool:
+    if _sleep_inhibit_refs <= 0 and _sleep_inhibited:
+        ret AllowSleep()
+    end
+    ret _ok()
 end
 
 func _run_sh(script: str): shell.CmdResult:
@@ -111,7 +146,10 @@ end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
-    ret _power_last_error
+    sync.Lock(_error_mu)
+    message := _power_last_error
+    sync.Unlock(_error_mu)
+    ret message
 end
 
 @en "IsSleepPrevented"
@@ -123,37 +161,28 @@ end
 @en "BeginPreventSleep"
 @fa "شروع جلوگیری از خواب"
 pub func BeginPreventSleep(): bool:
-    _sleep_inhibit_refs++
-    if _sleep_inhibited:
-        ret _ok()
-    end
-    ok := PreventSleep()
-    if not ok:
-        _sleep_inhibit_refs--
-        if _sleep_inhibit_refs < 0: _sleep_inhibit_refs = 0 end
-    end
+    sync.Lock(_sleep_mu)
+    ok := _begin_prevent()
+    sync.Unlock(_sleep_mu)
     ret ok
 end
 
 @en "EndPreventSleep"
 @fa "پایان جلوگیری از خواب"
 pub func EndPreventSleep(): bool:
-    if _sleep_inhibit_refs > 0:
-        _sleep_inhibit_refs--
-    end
-    if _sleep_inhibit_refs > 0:
-        ret _ok()
-    end
-    ret AllowSleep()
+    sync.Lock(_sleep_mu)
+    ok := _end_prevent()
+    sync.Unlock(_sleep_mu)
+    ret ok
 end
 
 @en "RefreshInhibitState"
 @fa "بازخوانی وضعیت جلوگیری"
 pub func RefreshInhibitState(): bool:
-    if _sleep_inhibit_refs <= 0 and _sleep_inhibited:
-        ret AllowSleep()
-    end
-    ret _ok()
+    sync.Lock(_sleep_mu)
+    ok := _refresh_inhibit()
+    sync.Unlock(_sleep_mu)
+    ret ok
 end
 
 @en "IsOnACPower"

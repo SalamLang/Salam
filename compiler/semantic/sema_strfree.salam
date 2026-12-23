@@ -2279,7 +2279,37 @@ func sf_hoist(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, nid: i
     end
 end
 
-func sf_insert(a &: at.Ast, c: SfCand):
+func sf_only_measured(a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, name, refs)
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        p := su_parent(pm, r)
+        k := p == 0 ? 0 : at.KindOf(a, p)
+        if k == at.AST_MEMBER:
+            call := su_parent(pm, p)
+            if not (str.Equals(
+                at.At(a, p).name, "Len"
+            ) or str.Equals(
+                at.At(a, p).name, "len"
+            )) or call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).a != p:
+                ret false
+            end
+        else k == at.AST_CALL:
+            if at.At(a, p).a == r or not sf_is_print(a, at.At(a, p).a):
+                ret false
+            end
+        else k != at.AST_BINARY:
+            ret false
+        end
+    end
+    ret true
+end
+
+func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: SfCand):
+    number := c.kind == 0 and str.Len(SfNumberText(s, a, at.At(a, c.decl).a)) > 0
+    fixed := number and sf_only_measured(a, pm, body, c.name)
     useid := c.use
     idn := at.NewNode(a, at.AST_IDENTIFIER)
     mut iv := at.Get(a, useid)
@@ -2328,9 +2358,10 @@ func sf_insert(a &: at.Ast, c: SfCand):
         bv.list.Insert(pos, df)
     end
     at.Put(a, c.blk, bv)
-    if is_lam:
+    if is_lam or number:
         mut dl := at.Get(a, c.decl)
         dl.stack_env = true
+        dl.fixed_text = fixed
         at.Put(a, c.decl, dl)
     end
 end
@@ -4453,7 +4484,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.drop:
                     sf_insert_drop(s, a, c)
                 else:
-                    sf_insert(a, c)
+                    sf_insert(s, a, pm, body, c)
                     sf_fb_after(s, a, at.At(a, c.decl).a)
                 end
             end
@@ -4520,4 +4551,31 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     end
     lams.Free()
     SuWide(false)
+end
+
+pub func SfNumberText(s &: Sema, a &: at.Ast, call: int): str:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.ChildCount(a, call) != 1:
+        ret ""
+    end
+    d := su_call_decl(s, call)
+    fi := su_fn_idx(s, d)
+    if fi < 0:
+        ret ""
+    end
+    path := s.own_file.Get(fi)
+    if not pkg_in_stdlib(path) or not (
+        str.EndsWith(
+            path, "/conv/numfmt/numfmt.salam"
+        ) or str.EndsWith(path, "/conv/conv.salam") or str.EndsWith(path, "/str/basic.salam")
+    ):
+        ret ""
+    end
+    name := at.At(a, d).name
+    if str.Equals(name, "FormatInt") or str.Equals(name, "FromInt"):
+        ret "i64"
+    end
+    if str.Equals(name, "FormatUint"):
+        ret "u64"
+    end
+    ret (str.Equals(name, "FormatFloat") or str.Equals(name, "FromFloat")) ? "f64" : ""
 end

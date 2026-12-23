@@ -8,6 +8,37 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include irb "../irb/irb.salam"
 
+func lv_number_text(v &: Lv, s &: sm.Sema, a &: at.Ast, call: int, used &: str): str:
+    if v.mem_tracked or v.in_derive:
+        ret ""
+    end
+    ts := sm.SfNumberText(s, a, call)
+    if str.Len(ts) == 0:
+        ret ""
+    end
+    name := "salam_fmt_" + ts + "_into"
+    mut pk := 0
+    sig := runtime_fn(s, name, pk)
+    if sig == 0 or sm.SigAt(s, sig).decl == 0:
+        ret ""
+    end
+    touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
+    ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
+    val := conv(v, s, a, lv_expr(v, s, a, at.Child(a, call, 0)), ts)
+    buf := new_tmp(v)
+    irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
+    n := new_tmp(v)
+    irb.Call(
+        v.ib,
+        n,
+        "i32",
+        gsym(name),
+        irb.Args2(str.Equals(ts, "f64") ? "double" : "i64", val, "ptr", buf)
+    )
+    used = n
+    ret buf
+end
+
 func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     node := at.Get(a, n)
     ts := str.Len(node.type_str) > 0 ? node.type_str : "i32"
@@ -15,7 +46,22 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     v.ib.tmp++
     irb.Alloca(v.ib, slot, ty_of(v, s, a, ts), "")
     local_add(v, node.name, slot, ts)
+    at_local := v.locals.Len() - 1
     debug_declare(v, s, a, node.name, slot, ts, node.begin_line as int, 0)
+    if node.stack_env and node.a != 0 and str.Equals(ts, "str"):
+        mut used := ""
+        text := lv_number_text(v, s, a, node.a, used)
+        if str.Len(text) > 0:
+            irb.Store(v.ib, "ptr", text, slot, "")
+            mut lvv := v.locals.Get(at_local)
+            lvv.in_frame = true
+            if node.fixed_text:
+                lvv.text_len = used
+            end
+            v.locals.Set(at_local, lvv)
+            ret
+        end
+    end
     if node.a != 0:
         mut init_val := conv(v, s, a, lv_expr(v, s, a, node.a), ts)
         if v.in_derive and str.Equals(ts, "str") and not lv_dv_owned(s, a, node.a):
@@ -195,6 +241,9 @@ func lv_compound_value(
     bin_node.begin_line = node.begin_line
     bin_node.src_file = node.src_file
     at.Put(a, bin, bin_node)
+    if v.nw.Has(n):
+        v.nw.Put(bin, v.nw.Get(n))
+    end
     r := conv(v, s, a, lv_binary(v, s, a, bin), want_ts)
     _drop_node := v.ovr_node.Pop()
     _drop_ref := v.ovr_ref.Pop()
@@ -253,6 +302,7 @@ func lv_index_update(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, out2 &: Llv): b
         recv = lv_addr_of(v, s, a, idxn.a).ptr
         ix = lv_expr(v, s, a, idxn.b)
     end
+    recv = hd_recv(v, recv, "operator_index")
     sg := sm.SigAt(s, sig)
     p0 := sm.ToString(s, sg.params.Get(0))
     p1 := sm.ToString(s, sg.params.Get(1))
@@ -746,6 +796,12 @@ func lv_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     ) or str.Equals(
         node.name, sm.SF_MARK_LAM
     )):
+        if at.KindOf(a, node.a) == at.AST_IDENTIFIER:
+            li := local_find(v, at.At(a, node.a).name)
+            if li >= 0 and v.locals.Get(li).in_frame:
+                ret
+            end
+        end
         fv := lv_expr(v, s, a, node.a)
         lv_free(v, fv.ref)
         ret

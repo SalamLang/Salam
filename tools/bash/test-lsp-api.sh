@@ -60,5 +60,13 @@ for lang in en fa; do
     esac
 done
 
+# a function compiled from queries/*.sql has a signature to show
+cp -R "$root/tests/en/api/placement_queries" "$work/queries"
+count "$work/queries" services/peek.salam >/dev/null
+if ! grep -qF 'func AllItems(c: orm.Session): Vector<Item> throw' "$work/out.json"; then
+    echo "FAIL queries: AllItems has no signature"
+    fail=1
+fi
+
 [ "$fail" = 0 ] && echo "lsp api: ok"
 exit "$fail"

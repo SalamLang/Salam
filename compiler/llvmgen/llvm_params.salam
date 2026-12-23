@@ -1,0 +1,248 @@
+package llvmgen
+
+import str
+
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+
+const NP_CALLERS := 4
+const NP_ROUNDS := 16
+const NP_SITES := 32
+
+pub struct NwSites:
+    pub ready: bool = false
+    pub head: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub next: Vector<int> = Vector {}
+    pub call: Vector<int> = Vector {}
+    pub fn: Vector<int> = Vector {}
+    pub names: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub unread: HashMap<str, int> = HashMap {} as HashMap<str, int>
+end
+
+func np_dir(path: str): str:
+    mut n := str.Len(path)
+    until n > 0 and str.CharAt(path, n - 1) != "/" and str.CharAt(path, n - 1) != "\\":
+        n--
+    end
+    ret str.Substr(path, 0, n)
+end
+
+func np_walk(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, n: int):
+    if n == 0:
+        ret
+    end
+    nn := at.At(a, n)
+    if nn.kind == at.AST_CALL and s.call_decl.Has(n):
+        d := s.call_decl.Get(n)
+        v.sites.next.Push(v.sites.head.GetOr(d, -1))
+        v.sites.head.Put(d, v.sites.call.Len())
+        v.sites.call.Push(n)
+        v.sites.fn.Push(fn)
+    end
+    np_walk(v, s, a, fn, nn.a)
+    np_walk(v, s, a, fn, nn.b)
+    np_walk(v, s, a, fn, nn.c)
+    np_walk(v, s, a, fn, nn.d)
+    each c in nn.list:
+        np_walk(v, s, a, fn, c)
+    end
+end
+
+func np_index(v &: Lv, s &: sm.Sema, a &: at.Ast):
+    if v.sites.ready:
+        ret
+    end
+    v.sites.ready = true
+    each u in a.unread_at:
+        if not u.done:
+            v.sites.unread.Put(np_dir(u.file), 1)
+        end
+    end
+    repeat 1 to at.Count(a) - 1 in i:
+        nn := at.At(a, i)
+        if nn.kind == at.AST_FUNC_DEF and nn.a != 0:
+            np_walk(v, s, a, i, nn.a)
+        end
+        if str.Len(nn.name) > 0:
+            v.sites.names.Put(nn.name, v.sites.names.GetOr(nn.name, 0) + 1)
+        end
+    end
+end
+
+func np_open(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int): bool:
+    f := at.At(a, fn)
+    if f.kind != at.AST_FUNC_DEF or f.is_pub or f.is_extern or f.is_variadic or f.is_server or
+        f.a == 0 or str.Equals(
+            f.name, "main"
+        ):
+        ret true
+    end
+    np_index(v, s, a)
+    if v.sites.unread.Has(np_dir(f.src_file)):
+        ret true
+    end
+    mut found := 1
+    mut i := v.sites.head.GetOr(fn, -1)
+    until i >= 0:
+        call := at.At(a, v.sites.call.Get(i))
+        if call.a == 0 or at.At(a, call.a).kind != at.AST_IDENTIFIER or not str.Equals(
+            at.At(a, call.a).name, f.name
+        ) or call.list.Len() != f.list.Len():
+            ret true
+        end
+        found++
+        i = v.sites.next.Get(i)
+    end
+    ret found > NP_SITES or v.sites.names.GetOr(f.name, 0) != found
+end
+
+func np_note(
+    v &: Lv, s &: sm.Sema, g &: Nw, e &: NwEnv, n: int, k: int, x: NwIv
+):
+    if g.watch == 0 or e.dead or not s.call_decl.Has(n) or s.call_decl.Get(n) != g.watch or
+        k >= g.args.Len():
+        ret
+    end
+    r := nw_conv(v, x, g.args.Get(k))
+    lo := r.known ? r.lo : NW_MIN
+    hi := r.known ? r.hi : NW_MAX
+    if not g.seen.Has(n) and g.seen.Size() == 0 and g.got.lo.Len() == k:
+        g.got.lo.Push(lo)
+        g.got.hi.Push(hi)
+    else:
+        if lo < g.got.lo.Get(k):
+            g.got.lo.Set(k, lo)
+        end
+        if hi > g.got.hi.Get(k):
+            g.got.hi.Set(k, hi)
+        end
+    end
+    if k == g.args.Len() - 1:
+        g.seen.Put(n, 1)
+        g.got.dead = false
+    end
+end
+
+func np_run(
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    fn: int,
+    owner: int,
+    types &: Vector<str>,
+    seed &: NwEnv,
+    got &: NwEnv
+): bool:
+    mut g := Nw {}
+    g.watch = fn
+    g.record = false
+    each t in types:
+        g.args.Push(t)
+    end
+    g.got.dead = true
+    mut loops := 0
+    nw_enter(v, s, a, g, owner, types, fn == owner, loops)
+    mut e := nw_env(g.n, false)
+    if fn == owner:
+        nw_seed(g, a, e, fn, seed)
+    end
+    nw_block(v, s, a, g, e, at.At(a, owner).a)
+    nw_drop(e)
+    mut ok := g.work <= NW_BUDGET
+    mut i := v.sites.head.GetOr(fn, -1)
+    until ok and i >= 0:
+        if v.sites.fn.Get(i) == owner and not g.seen.Has(v.sites.call.Get(i)):
+            ok = false
+        end
+        i = v.sites.next.Get(i)
+    end
+    if ok:
+        nw_join_new(got, g.got)
+    end
+    nw_close(g)
+    g.ok.Free()
+    ret ok
+end
+
+func nw_join_new(e &: NwEnv, x &: NwEnv):
+    if x.dead:
+        ret
+    end
+    if e.lo.Len() == 0:
+        each lo in x.lo:
+            e.lo.Push(lo)
+        end
+        each hi in x.hi:
+            e.hi.Push(hi)
+        end
+        e.dead = false
+        ret
+    end
+    nw_join(e, x)
+end
+
+func nw_seed(g &: Nw, a &: at.Ast, e &: NwEnv, fn: int, seed &: NwEnv):
+    each i, p in at.At(a, fn).list:
+        name := at.At(a, p).name
+        if i < seed.lo.Len() and g.slot.Has(name) and g.slot.Get(name) >= 0:
+            e.lo.Set(g.slot.Get(name), seed.lo.Get(i))
+            e.hi.Set(g.slot.Get(name), seed.hi.Get(i))
+        end
+    end
+end
+
+func np_params(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, types &: Vector<str>): NwEnv:
+    mut r := NwEnv { dead = true }
+    mut none := NwEnv { dead = true }
+    if types.Len() == 0 or np_open(v, s, a, fn):
+        ret none
+    end
+    mut callers := Vector {} as Vector<int>
+    mut i := v.sites.head.GetOr(fn, -1)
+    until i >= 0:
+        c := v.sites.fn.Get(i)
+        mut had := c == fn
+        each x in callers:
+            had = had or x == c
+        end
+        if not had:
+            callers.Push(c)
+        end
+        i = v.sites.next.Get(i)
+    end
+    mut ok := callers.Len() > 0 and callers.Len() <= NP_CALLERS
+    each c in callers:
+        ok = ok and np_run(v, s, a, fn, c, types, none, r)
+    end
+    callers.Free()
+    mut m := Nw {}
+    mut round := 0
+    until ok and not r.dead:
+        repeat r.lo.Len() in q:
+            nw_mark_near(m, r.lo.Get(q))
+            nw_mark_near(m, r.hi.Get(q))
+        end
+        mut back := NwEnv { dead = true }
+        ok = np_run(v, s, a, fn, fn, types, r, back)
+        done := not ok or back.dead or nw_inside(back, r)
+        if not done:
+            round++
+            ok = round <= NP_ROUNDS
+            if round < 3:
+                nw_join(r, back)
+            else:
+                nw_widen(m, r, back)
+            end
+        end
+        nw_drop(back)
+        if done:
+            break
+        end
+    end
+    m.marks.Free()
+    if not ok:
+        nw_drop(r)
+        ret none
+    end
+    ret r
+end

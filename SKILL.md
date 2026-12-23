@@ -22,8 +22,7 @@ Salam is a statically typed, compiled, general-purpose systems language. The
 **general language transpiles to C** and builds to a native executable; embedded
 **`page:`** blocks describe a user interface once and compile to two targets, a web
 page (HTML, CSS and JS) or a native desktop window. It can also be run with an
-interpreter (`salam run --backend=vm`, pure compute only; Salam 0.7.3 and
-older: `salam exec`) that compiles each function to register bytecode on first
+interpreter (`salam run --backend=vm`, pure compute only) that compiles each function to register bytecode on first
 call (`--backend=tree` selects the plain tree-walker), and cross-compiled via LLVM. Source can be written in English or Persian, with the same grammar and
 the same compiler rules in both.
 

@@ -1,0 +1,167 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut balancing := false
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func answer(command: str, asked: bool): bson.Doc:
+    reply := bson.New()
+    if command == "hello" or command == "isMaster":
+        reply.Add("isWritablePrimary", true).Add("msg", "isdbgrid").Add("maxWireVersion", 25)
+        if asked and balancing:
+            reply.Add("serviceId", bson.ParseObjectId("0123456789abcdef01234567", balancing))
+        end
+    end
+    if command == "find":
+        reply.Open("cursor").OpenArray("firstBatch").OpenItem().Add("_id", 1).Close().Close()
+        reply.Add("id", 42 as i64).Add("ns", "shop.books").Close()
+    end
+    if command == "getMore":
+        reply.Open("cursor").OpenArray("nextBatch").OpenItem().Add("_id", 2).Close().Close()
+        reply.Add("id", 0 as i64).Add("ns", "shop.books").Close()
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "hangup": break end
+        if command == "plain": balancing = false end
+        send(c, get32(header, 4), answer(command, request.Has("loadBalanced")))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func refused(uri: str):
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Error()
+end
+
+func run(c: mongodb.Client, name: str):
+    document := bson.New().Add(name, 1)
+    defer document.Free()
+    reply := c.RunCommand("admin", document)
+    reply.Free()
+end
+
+func balanced(uri: str):
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Ping()
+    books := c.DB("shop").Coll("books")
+    all := bson.New()
+    defer all.Free()
+
+    mut whole := books.Find(all)
+    println whole.Next(), whole.Next(), whole.Next(), whole.Ok()
+    whole.Close()
+
+    mut cut := books.Find(all)
+    println cut.Next()
+    run(c, "hangup")
+    println c.Ok(), c.Ping()
+    println cut.Next(), cut.Ok(), cut.Error()
+    cut.Close()
+
+    run(c, "plain")
+    run(c, "hangup")
+    println c.Ping(), c.Error()
+end
+
+func main:
+    refused("mongodb://a,b/?loadBalanced=true")
+    refused("mongodb://localhost/?loadBalanced=true&replicaSet=rs0")
+    refused("mongodb://localhost/?loadBalanced=true&directConnection=true")
+
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    uri := "mongodb://127.0.0.1:" + PORT + "/?loadBalanced=true&connectTimeoutMS=3000&serverSelectionTimeoutMS=300"
+    refused(uri)
+    balancing = true
+    balanced(uri)
+    last := mongodb.Connect("mongodb://127.0.0.1:" + PORT + "/?connectTimeoutMS=3000")
+    run(last, "shutdown")
+    last.Close()
+    join(t)
+end

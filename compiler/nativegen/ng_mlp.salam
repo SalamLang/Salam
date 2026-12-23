@@ -84,6 +84,23 @@ func mlp_clobber(g &: Ng, i: int, a: int, lsz: int): bool:
     ret true
 end
 
+func mlp_global(g &: Ng, a: int): bool:
+    mut v := a
+    repeat 4:
+        if v < 0:
+            ret false
+        end
+        if g.v_kind[v] == VK_GLB:
+            ret true
+        end
+        if g.v_kind[v] != VK_INS or g.i_op[g.v_def[v]] != OP_ADDR:
+            ret false
+        end
+        v = g.i_a[g.v_def[v]]
+    end
+    ret false
+end
+
 func mlp_avail(g &: Ng, b: int, a: int, ty: int, depth: int): int:
     mut i := g.b_last[b]
     until i >= 0:
@@ -107,6 +124,13 @@ func mlp_avail(g &: Ng, b: int, a: int, ty: int, depth: int): int:
         end
         i = g.i_prev[i]
     end
+    if g.arch == NG_ARCH_X64 and not g.off_jmiss and mlp_global(g, a):
+        repeat g.mlp_blk.Len() in k:
+            if g.mlp_blk[k] == b and g.v_ty[g.mlp_phi[k]] == ty and same_addr(g, g.mlp_adr[k], a):
+                ret g.mlp_phi[k]
+            end
+        end
+    end
     if depth < 4 and g.b_npred[b] == 1:
         ret mlp_avail(g, g.b_pred[g.b_ps[b]], a, ty, depth + 1)
     end
@@ -125,11 +149,33 @@ func mlp_deref(g &: Ng, a: int, t: int): bool:
     ret lpro_safe(g, a, t)
 end
 
+func mlp_calls(g &: Ng, b: int, depth: int): bool:
+    mut i := g.b_first[b]
+    until i >= 0:
+        if g.i_op[i] == OP_CALL:
+            ret true
+        end
+        i = g.i_next[i]
+    end
+    if depth <= 0 or g.b_npred[b] < 1:
+        ret false
+    end
+    repeat g.b_npred[b] in q:
+        if not mlp_calls(g, g.b_pred[g.b_ps[b] + q], depth - 1):
+            ret false
+        end
+    end
+    ret true
+end
+
 func merge_load_phis(g &: Ng): bool:
     build_dom(g)
     repl_grow(g)
     mut changed := false
     mut vals := Vector {} as Vector<int>
+    g.mlp_blk.Clear()
+    g.mlp_phi.Clear()
+    g.mlp_adr.Clear()
     each b in g.b_rpo:
         np := g.b_npred[b]
         if np < 2 or np > 4:
@@ -158,12 +204,15 @@ func merge_load_phis(g &: Ng): bool:
                 ) and g.i_blk[g.v_def[a]] != b)
                 vals.Clear()
                 mut miss := -1
+                mut hits := 0
+                many := g.arch == NG_ARCH_X64 and not g.off_jmiss
                 if ok:
                     repeat np in q:
                         pb := g.b_pred[g.b_ps[b] + q]
                         v := mlp_avail(g, pb, a, g.i_ty[i], 0)
                         if v < 0:
-                            if miss >= 0 or g.off_lpre or g.b_last[pb] < 0 or
+                            if (miss >= 0 and not (many and mlp_calls(g, pb, 3))) or g.off_lpre or
+                                g.b_last[pb] < 0 or
                                 (g.b_sn[pb] != 1 and not mlp_deref(
                                     g, a, g.i_ty[i]
                                 )):
@@ -171,19 +220,29 @@ func merge_load_phis(g &: Ng): bool:
                                 break
                             end
                             miss = q
+                        else:
+                            hits++
                         end
                         vals.Push(v)
                     end
                 end
+                if hits == 0:
+                    ok = false
+                end
                 if ok and miss >= 0:
-                    mb := g.b_pred[g.b_ps[b] + miss]
-                    nl := ins_new(g, OP_LOAD, g.i_ty[i])
-                    g.i_a[nl] = a
-                    g.i_c[nl] = g.i_c[i]
-                    g.i_f[nl] = g.i_f[i]
-                    nv := new_res(g, nl)
-                    ins_before(g, g.b_last[mb], nl)
-                    vals[miss] = nv
+                    repeat np in qm:
+                        if vals[qm] >= 0:
+                            continue
+                        end
+                        mb := g.b_pred[g.b_ps[b] + qm]
+                        nl := ins_new(g, OP_LOAD, g.i_ty[i])
+                        g.i_a[nl] = a
+                        g.i_c[nl] = g.i_c[i]
+                        g.i_f[nl] = g.i_f[i]
+                        nv := new_res(g, nl)
+                        ins_before(g, g.b_last[mb], nl)
+                        vals[qm] = nv
+                    end
                 end
                 if ok:
                     ph := ins_new(g, OP_PHI, g.i_ty[i])
@@ -197,6 +256,9 @@ func merge_load_phis(g &: Ng): bool:
                     ins_before(g, g.b_first[b], ph)
                     repl_grow(g)
                     g.v_repl[g.i_res[i]] = pv
+                    g.mlp_blk.Push(b)
+                    g.mlp_phi.Push(pv)
+                    g.mlp_adr.Push(a)
                     ins_unlink(g, i)
                     changed = true
                 end
@@ -363,6 +425,34 @@ func llp_try(g &: Ng, h: int, ld: int, dry: bool, phi: int, stored: bool): bool:
     ret ok
 end
 
+func llp_in_loop(g &: Ng, h: int, b: int): bool:
+    mut seen := Vector {} as Vector<bool>
+    repeat g.b_first.Len():
+        seen.Push(false)
+    end
+    mut work := Vector {} as Vector<int>
+    mut succ := Vector {} as Vector<int>
+    work.Push(b)
+    seen[b] = true
+    mut hit := false
+    until work.Len() > 0 and not hit:
+        x := work.Pop()
+        blk_succs(g, x, succ)
+        each y in succ:
+            if y == h:
+                hit = true
+            else not seen[y] and dominates(g, h, y):
+                seen[y] = true
+                work.Push(y)
+            end
+        end
+    end
+    seen.Free()
+    work.Free()
+    succ.Free()
+    ret hit
+end
+
 func llp_promote(g &: Ng, h: int, ld: int, stored: bool): bool:
     a := g.i_a[ld]
     if a < 0 or (g.v_kind[a] == VK_INS and dominates(
@@ -379,14 +469,38 @@ func llp_promote(g &: Ng, h: int, ld: int, stored: bool): bool:
     pv := new_res(g, ph)
     ins_before(g, g.b_first[h], ph)
     _ok := llp_try(g, h, ld, false, pv, stored)
+    g.llp_phi.Push(pv)
+    g.llp_adr.Push(a)
     repl_grow(g)
     g.v_repl[g.i_res[ld]] = pv
     ins_unlink(g, ld)
     ret true
 end
 
+func llp_reuse(g &: Ng, h: int, ld: int): bool:
+    if g.off_phdup or g.arch != NG_ARCH_X64:
+        ret false
+    end
+    a := g.i_a[ld]
+    mut i := g.b_first[h]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        r := g.i_res[i]
+        repeat g.llp_phi.Len() in k:
+            if g.llp_phi[k] == r and g.v_ty[r] == g.i_ty[ld] and same_addr(g, g.llp_adr[k], a):
+                repl_grow(g)
+                g.v_repl[g.i_res[ld]] = r
+                ins_unlink(g, ld)
+                ret true
+            end
+        end
+        i = g.i_next[i]
+    end
+    ret false
+end
+
 func llp_more_in(g &: Ng, h: int, b: int): bool:
     mut changed := false
+    out := not g.off_phdup and g.arch == NG_ARCH_X64 and b != h and not llp_in_loop(g, h, b)
     mut i := g.b_first[b]
     until i >= 0:
         op := g.i_op[i]
@@ -396,7 +510,8 @@ func llp_more_in(g &: Ng, h: int, b: int): bool:
                 break
             end
             if g.i_res[i] >= 0 and not is_agg(g, g.i_ty[i]) and not is_vec(g, g.i_ty[i]) and
-                g.i_a[i] >= 0 and g.v_repl[g.i_a[i]] < 0 and llp_promote(g, h, i, true):
+                g.i_a[i] >= 0 and g.v_repl[g.i_a[i]] < 0 and
+                (llp_reuse(g, h, i) or (not out and llp_promote(g, h, i, true))):
                 changed = true
             end
         else op == OP_STORE or mlp_clobber(g, i, -1, 0):
@@ -433,6 +548,8 @@ func loop_load_phis(g &: Ng): bool:
     build_dom(g)
     repl_grow(g)
     mut changed := false
+    g.llp_phi.Clear()
+    g.llp_adr.Clear()
     each h in g.b_rpo:
         np := g.b_npred[h]
         if np < 2 or np > 8:
@@ -465,7 +582,7 @@ func loop_load_phis(g &: Ng): bool:
                             end
                             k = g.i_next[k]
                         end
-                        if onlyh:
+                        if onlyh and (g.off_phdup or g.arch != NG_ARCH_X64 or llp_in_loop(g, h, sb)):
                             ld = llp_find_load(g, sb)
                         end
                     end

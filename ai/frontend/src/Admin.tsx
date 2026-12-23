@@ -3205,6 +3205,7 @@ export function Uploads({ picked, notify }: { picked: Picked; notify?: (msg: str
             { id: "image", label: t("تصویر", "Image") },
             { id: "text", label: t("متن و کد", "Text and code") },
             { id: "archive", label: "ZIP" },
+            { id: "file", label: t("سایر", "Other") },
           ]}
           value={kind}
           onChange={setKind}

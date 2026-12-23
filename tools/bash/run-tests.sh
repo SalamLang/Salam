@@ -1325,6 +1325,7 @@ if want tools; then
     add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/migrate-diff" "tools/bash/test-migrate-diff.sh" "en" "tests/en/tools/migrate_diff.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"

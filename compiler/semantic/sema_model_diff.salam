@@ -1,0 +1,1008 @@
+package semantic
+
+import str
+import os
+import io
+import conv
+import db.sql
+import sort
+
+include src "../source.salam"
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include pth "../sal_path.salam"
+include tok "../token.salam"
+
+mut g_models_only := false
+mut g_diff_tables := Vector {} as Vector<DiffTable>
+
+struct DiffColumn:
+    pub name: str = ""
+    pub kind: str = ""
+    pub maxlen: int = 0
+    pub nullable: bool = false
+    pub fallback: str = ""
+    pub was: str = ""
+end
+
+struct DiffLink:
+    pub columns: Vector<str> = Vector {}
+    pub table: str = ""
+    pub targets: Vector<str> = Vector {}
+    pub action: str = ""
+end
+
+struct DiffTable:
+    pub root: str = ""
+    pub name: str = ""
+    pub dialect: int = -1
+    pub numbered: bool = false
+    pub keys: Vector<str> = Vector {}
+    pub columns: Vector<DiffColumn> = Vector {}
+    pub uniques: Vector<str> = Vector {}
+    pub indexes: Vector<str> = Vector {}
+    pub links: Vector<DiffLink> = Vector {}
+end
+
+struct DiffPlan:
+    pub dialect: int = 0
+    pub up: Vector<str> = Vector {}
+    pub down: Vector<str> = Vector {}
+    pub notes: Vector<str> = Vector {}
+    pub errors: Vector<str> = Vector {}
+    pub one_way: bool = false
+end
+
+pub struct SchemaDiff:
+    pub up: str = ""
+    pub down: str = ""
+    pub notes: Vector<str> = Vector {}
+    pub errors: Vector<str> = Vector {}
+end
+
+func diff_skips(s &: Sema): bool:
+    ret g_models_only and not (s.in_pkg and pkg_in_stdlib(s.file))
+end
+
+func diff_join(x: Vector<str>): str:
+    mut t := ""
+    repeat x.Len() in i:
+        t += (i > 0 ? "," : "") + x.Get(i).Lower()
+    end
+    ret t
+end
+
+func diff_literal(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS:
+        inner := diff_literal(a, n.a)
+        ret inner.Len() > 0 ? "-" + inner : ""
+    end
+    if n.kind == at.AST_MEMBER:
+        ret "'" + str.Replace(n.name, "'", "''") + "'"
+    end
+    if n.kind != at.AST_LITERAL:
+        ret ""
+    end
+    if n.op == tok.TK_STRING:
+        ret "'" + str.Replace(n.value_str, "'", "''") + "'"
+    end
+    if n.op == tok.TK_INT:
+        ret str.FromInt(n.value_int as i64)
+    end
+    if n.op == tok.TK_FLOAT:
+        ret conv.FormatFloat(n.value_float)
+    end
+    if n.op == tok.TK_KW_TRUE:
+        ret "TRUE"
+    end
+    if n.op == tok.TK_KW_FALSE:
+        ret "FALSE"
+    end
+    ret ""
+end
+
+func diff_link(s &: Sema, a &: at.Ast, m: SemaModel, node: at.Node, t &: DiffTable):
+    named := at.Get(a, node.list.Get(1)).name
+    dot := str.LastIndex(named, ".")
+    want := dot < 0 ? named : str.Substr(named, dot + 1, named.Len() - dot - 1)
+    root := model_root(m.file)
+    mut link := DiffLink {}
+    each other in s.models:
+        if str.Equals(other.name, want) and str.Equals(model_root(other.file), root):
+            link.table = other.table.Copy()
+            link.targets = other.keys.Copy()
+        end
+    end
+    if link.table.Len() == 0:
+        ret
+    end
+    mut names := Vector {} as Vector<int>
+    defer names.Free()
+    _ok := model_names(a, node.list.Get(0), names)
+    each n in names:
+        link.columns.Push(model_column_of(m, at.Get(a, n).name))
+    end
+    if node.list.Len() == 3:
+        _text := model_text(a, node.list.Get(2), link.action)
+    end
+    t.links.Push(link)
+end
+
+func model_diff_capture(s &: Sema, a &: at.Ast):
+    each m in s.models:
+        root := model_root(m.file)
+        if root.Len() == 0:
+            continue
+        end
+        mut t := DiffTable {
+            root = pth.PathNormalize(root), name = m.table.Copy(), numbered = m.numbered
+        }
+        t.dialect = model_read_dialect(s, a, root, m)
+        if t.dialect < 0:
+            continue
+        end
+        if t.dialect == sql.MYSQL:
+            model_mysql_text(s, a, m)
+        end
+        each k in m.keys:
+            t.keys.Push(k.Copy())
+        end
+        each c in m.columns:
+            mut col := DiffColumn {
+                name = c.name.Copy(), kind = c.kind.Copy(), maxlen = c.maxlen, nullable = c.nullable
+            }
+            if c.defaulted:
+                col.fallback = diff_literal(a, model_default_node(a, c.node))
+            end
+            t.columns.Push(col)
+        end
+        list := at.Models(a, at.Get(a, m.decl).ext)
+        repeat list.Len() in i:
+            node := at.Get(a, list.Get(i))
+            if str.Equals(node.name, "references"):
+                diff_link(s, a, m, node, t)
+            else str.Equals(node.name, "was"):
+                mine := model_column_of(m, at.Get(a, node.list.Get(0)).name)
+                mut old := ""
+                _text := model_text(a, node.list.Get(1), old)
+                repeat t.columns.Len() in j:
+                    mut col := t.columns.Get(j)
+                    if str.Equals(col.name, mine):
+                        col.was = old.Copy()
+                        t.columns.Set(j, col)
+                    end
+                end
+            else str.Equals(node.name, "unique") or str.Equals(node.name, "index"):
+                mut cols := Vector {} as Vector<str>
+                repeat node.list.Len() in j:
+                    cols.Push(model_column_of(m, at.Get(a, node.list.Get(j)).name))
+                end
+                if str.Equals(node.name, "unique"):
+                    t.uniques.Push(diff_join(cols))
+                else:
+                    t.indexes.Push(diff_join(cols))
+                end
+                cols.Free()
+            end
+        end
+        g_diff_tables.Push(t)
+    end
+end
+
+func diff_models_only(s &: Sema, a &: at.Ast, program: int): bool:
+    save_file := s.file
+    save_lang := s.lang
+    save_cur := s.cur
+    s.cur = s.global
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or d.is_embedded or d.kind != at.AST_STRUCT_DEF:
+            continue
+        end
+        _file := sema_use_decl_file(s, a, did)
+        sema_use_decl_lang(s, a, did, save_lang)
+        struct_rules_validate(s, a, did)
+        model_validate(s, a, did)
+    end
+    s.cur = save_cur
+    s.file = save_file
+    s.lang = save_lang
+    if not s.in_pkg:
+        model_diff_capture(s, a)
+        server_state_reset()
+    end
+    ret dg.ErrorCount(s.diag) == 0 and not s.pkg_source_failed
+end
+
+func diff_type(dialect: int, c: DiffColumn): str:
+    pg := dialect == sql.POSTGRES
+    my := dialect == sql.MYSQL
+    lite := dialect == sql.SQLITE
+    if str.Equals(c.kind, "i16"):
+        ret lite ? "INTEGER" : "SMALLINT"
+    end
+    if str.Equals(c.kind, "i32"):
+        ret my ? "INT" : "INTEGER"
+    end
+    if str.Equals(c.kind, "i64"):
+        ret lite ? "INTEGER" : "BIGINT"
+    end
+    if str.Equals(c.kind, "f64"):
+        ret lite ? "REAL" : (pg ? "DOUBLE PRECISION" : "DOUBLE")
+    end
+    if str.Equals(c.kind, "bool"):
+        ret lite ? "INTEGER" : (pg ? "BOOLEAN" : "TINYINT(1)")
+    end
+    if lite:
+        ret "TEXT"
+    end
+    if str.Equals(c.kind, "uuid"):
+        ret pg ? "UUID" : "CHAR(36)"
+    end
+    if str.Equals(c.kind, "ulid"):
+        ret "CHAR(26)"
+    end
+    ret c.maxlen > 0 ? "VARCHAR(" + str.FromInt(c.maxlen) + ")" : "TEXT"
+end
+
+func diff_value(dialect: int, c: DiffColumn): str:
+    if str.Equals(c.fallback, "TRUE"):
+        ret dialect == sql.POSTGRES ? "TRUE" : "1"
+    end
+    if str.Equals(c.fallback, "FALSE"):
+        ret dialect == sql.POSTGRES ? "FALSE" : "0"
+    end
+    ret c.fallback.Copy()
+end
+
+func diff_q(dialect: int, name: str): str:
+    ret crud_quote(dialect, name)
+end
+
+func diff_list(dialect: int, joined: str): str:
+    parts := str.Split(joined, ",")
+    defer parts.Free()
+    mut t := ""
+    repeat parts.Len() in i:
+        t += (i > 0 ? ", " : "") + diff_q(dialect, parts.Get(i))
+    end
+    ret t
+end
+
+func diff_index_name(prefix: str, table: str, joined: str): str:
+    name := prefix + table.Lower() + "_" + str.Replace(joined, ",", "_")
+    if name.Len() <= 60:
+        ret name
+    end
+    mut h := 5381 as i64
+    repeat name.Len() in i:
+        h = (h * 33 + (name[i] as i64)) % 1000000007
+    end
+    mut cut := 40
+    until cut > 0 and (name[cut] as int) >= 128 and (name[cut] as int) < 192:
+        cut--
+    end
+    ret str.Substr(name, 0, cut) + "_" + str.FromInt(h)
+end
+
+func diff_column_sql(dialect: int, t: DiffTable, c: DiffColumn, inline_key: bool): str:
+    mut line := diff_q(dialect, c.name) + " " + diff_type(dialect, c)
+    auto := t.numbered and t.keys.Len() == 1 and str.Equals(t.keys.Get(0), c.name)
+    if auto and inline_key:
+        if dialect == sql.SQLITE:
+            ret line + " PRIMARY KEY"
+        end
+        if dialect == sql.POSTGRES:
+            ret line + " GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+        end
+        ret line + " NOT NULL AUTO_INCREMENT PRIMARY KEY"
+    end
+    if not c.nullable:
+        line += " NOT NULL"
+    end
+    value := diff_value(dialect, c)
+    if value.Len() > 0:
+        line += " DEFAULT " + value
+    end
+    ret line
+end
+
+func diff_link_sql(dialect: int, table: str, link: DiffLink): str:
+    mine := diff_join(link.columns)
+    mut t := "CONSTRAINT " + diff_q(dialect, diff_index_name("fk_", table, mine))
+    t += " FOREIGN KEY (" + diff_list(dialect, str.Join(link.columns, ",")) + ") REFERENCES "
+    t += diff_q(dialect, link.table) + " (" + diff_list(dialect, str.Join(link.targets, ",")) + ")"
+    if link.action.Len() > 0:
+        t += " ON DELETE " + link.action.Upper()
+    end
+    ret t
+end
+
+func diff_create_index(dialect: int, table: str, joined: str, unique: bool): str:
+    name := diff_index_name(unique ? "uq_" : "ix_", table, joined)
+    ret (unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") + diff_q(dialect, name) + " ON " +
+        diff_q(dialect, table) + " (" + diff_list(dialect, joined) + ")"
+end
+
+func diff_drop_index(dialect: int, table: str, name: str): str:
+    if dialect == sql.MYSQL:
+        ret "DROP INDEX " + diff_q(dialect, name) + " ON " + diff_q(dialect, table)
+    end
+    ret "DROP INDEX " + diff_q(dialect, name)
+end
+
+func diff_step(p &: DiffPlan, up: str, down: str):
+    p.up.Push(up.Copy())
+    if down.Len() == 0:
+        p.one_way = true
+    else:
+        p.down.Insert(0, down.Copy())
+    end
+end
+
+func diff_refuse(p &: DiffPlan, table: str, what: str):
+    p.errors.Push(
+        co.Format2(
+            i18.Tr("table '%s': %s cannot be written for you; write this migration by hand"),
+            co.ArgStr(table),
+            co.ArgStr(what)
+        )
+    )
+end
+
+func diff_create(p &: DiffPlan, t: DiffTable, made: Vector<str>, later &: Vector<str>):
+    d := t.dialect
+    mut lines := Vector {} as Vector<str>
+    defer lines.Free()
+    inline_key := t.keys.Len() == 1
+    each c in t.columns:
+        lines.Push(diff_column_sql(d, t, c, inline_key and t.numbered))
+    end
+    if t.keys.Len() > 0 and not (inline_key and t.numbered):
+        lines.Push("PRIMARY KEY (" + diff_list(d, str.Join(t.keys, ",")) + ")")
+    end
+    each link in t.links:
+        target := link.table.Lower()
+        mut ready := d == sql.SQLITE or str.Equals(target, t.name.Lower())
+        each name in made:
+            if str.Equals(name, target):
+                ready = true
+            end
+        end
+        if ready:
+            lines.Push(diff_link_sql(d, t.name, link))
+        else:
+            later.Push("ALTER TABLE " + diff_q(d, t.name) + " ADD " + diff_link_sql(d, t.name, link))
+        end
+    end
+    diff_step(
+        p,
+        "CREATE TABLE " + diff_q(d, t.name) + " (\n    " + str.Join(lines, ",\n    ") + "\n)",
+        "DROP TABLE " + diff_q(d, t.name)
+    )
+    each u in t.uniques:
+        p.up.Push(diff_create_index(d, t.name, u, true))
+    end
+    each x in t.indexes:
+        p.up.Push(diff_create_index(d, t.name, x, false))
+    end
+end
+
+func diff_find_column(t: sql.Table, name: str): int:
+    ret model_db_column(t, name)
+end
+
+func diff_old_column_sql(dialect: int, col: sql.Column): str:
+    mut line := diff_q(dialect, col.name) + " " + col.type_name
+    if col.not_null:
+        line += " NOT NULL"
+    end
+    if col.has_default and col.default_text.Len() > 0:
+        line += " DEFAULT " + col.default_text
+    end
+    ret line
+end
+
+func diff_in_index(t: sql.Table, column: str, names &: Vector<str>, blocked &: bool):
+    low := column.Lower()
+    each ix in t.indexes:
+        mut holds := false
+        each c in ix.columns:
+            if str.Equals(c.Lower(), low):
+                holds = true
+            end
+        end
+        each c in ix.reads:
+            if str.Equals(c.Lower(), low):
+                holds = true
+            end
+        end
+        if not holds:
+            continue
+        end
+        if ix.primary or ix.constraint or ix.partial or ix.expression:
+            blocked = true
+        else:
+            names.Push(ix.name.Copy())
+        end
+    end
+    each fk in t.foreign_keys:
+        each c in fk.columns:
+            if str.Equals(c.Lower(), low):
+                blocked = true
+            end
+        end
+    end
+end
+
+func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Column):
+    d := t.dialect
+    fits := model_sql_fits(d, col, c.kind, c.maxlen)
+    nulls := c.nullable == col.not_null
+    if fits and not nulls:
+        ret
+    end
+    where := co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name))
+    if d == sql.SQLITE or col.primary:
+        diff_refuse(p, t.name, where)
+        ret
+    end
+    table := "ALTER TABLE " + diff_q(d, t.name)
+    name := diff_q(d, col.name)
+    if d == sql.MYSQL:
+        if col.auto or col.generated:
+            diff_refuse(p, t.name, where)
+            ret
+        end
+        mut next := c
+        next.name = col.name.Copy()
+        mut line := table + " MODIFY COLUMN " + name + " " + (fits ? col.type_name : diff_type(d, c))
+        line += c.nullable ? " NULL" : " NOT NULL"
+        value := diff_value(d, next)
+        if value.Len() > 0:
+            line += " DEFAULT " + value
+        end
+        back := table + " MODIFY COLUMN " + diff_old_column_sql(d, col) + (col.not_null ? "" : " NULL")
+        diff_step(p, line, back)
+        ret
+    end
+    if not fits:
+        diff_step(
+            p,
+            table + " ALTER COLUMN " + name + " TYPE " + diff_type(d, c),
+            table + " ALTER COLUMN " + name + " TYPE " + col.type_name
+        )
+    end
+    if nulls:
+        set := table + " ALTER COLUMN " + name + " SET NOT NULL"
+        unset := table + " ALTER COLUMN " + name + " DROP NOT NULL"
+        diff_step(p, c.nullable ? unset : set, c.nullable ? set : unset)
+    end
+end
+
+func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
+    d := t.dialect
+    table := "ALTER TABLE " + diff_q(d, old.name)
+    mut primary := Vector {} as Vector<str>
+    defer primary.Free()
+    each col in old.columns:
+        if col.primary:
+            primary.Push(col.name)
+        end
+    end
+    mut renamed := Vector {} as Vector<str>
+    defer renamed.Free()
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    each c in t.columns:
+        mut at_i := diff_find_column(old, c.name)
+        if at_i < 0 and c.was.Len() > 0:
+            at_i = diff_find_column(old, c.was)
+            if at_i >= 0:
+                prev := old.columns.Get(at_i).name
+                diff_step(
+                    p,
+                    table + " RENAME COLUMN " + diff_q(d, prev) + " TO " + diff_q(d, c.name),
+                    table + " RENAME COLUMN " + diff_q(d, c.name) + " TO " + diff_q(d, prev)
+                )
+                renamed.Push(prev.Lower() + "," + c.name.Lower())
+            end
+        end
+        if at_i >= 0:
+            col := old.columns.Get(at_i)
+            kept.Push(col.name.Lower())
+            diff_alter_column(p, t, c, col)
+            continue
+        end
+        if not c.nullable and c.fallback.Len() == 0:
+            p.errors.Push(
+                co.Format2(
+                    i18.Tr(
+                        "table '%s': new column '%s' needs a default or an optional type, since the table may hold rows"
+                    ),
+                    co.ArgStr(t.name),
+                    co.ArgStr(c.name)
+                )
+            )
+            continue
+        end
+        diff_step(
+            p,
+            table + " ADD COLUMN " + diff_column_sql(d, t, c, false),
+            table + " DROP COLUMN " + diff_q(d, c.name)
+        )
+    end
+
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    each k in primary:
+        mut now := k.Lower()
+        each r in renamed:
+            if str.StartsWith(r, now + ","):
+                now = str.Substr(r, now.Len() + 1, r.Len() - now.Len() - 1)
+            end
+        end
+        keys.Push(now)
+    end
+    mut wanted := Vector {} as Vector<str>
+    defer wanted.Free()
+    each k in t.keys:
+        wanted.Push(k.Lower())
+    end
+    if not model_same_set(wanted, keys):
+        diff_refuse(p, t.name, i18.Tr("a change of the primary key"))
+    end
+
+    each col in old.columns:
+        low := col.name.Lower()
+        mut used := false
+        each k in kept:
+            if str.Equals(k, low):
+                used = true
+            end
+        end
+        if used:
+            continue
+        end
+        if not allow_drop:
+            if col.not_null and not col.has_default and not col.auto and not col.generated:
+                p.errors.Push(
+                    co.Format2(
+                        i18.Tr(
+                            "table '%s': column '%s' has no field and is NOT NULL; write was(...) if it was renamed, or pass --allow-drop"
+                        ),
+                        co.ArgStr(t.name),
+                        co.ArgStr(col.name)
+                    )
+                )
+            else:
+                p.notes.Push(
+                    co.Format2(
+                        i18.Tr("table '%s': column '%s' has no field and is kept (--allow-drop drops it)"),
+                        co.ArgStr(t.name),
+                        co.ArgStr(col.name)
+                    )
+                )
+            end
+            continue
+        end
+        mut indexes := Vector {} as Vector<str>
+        mut blocked := false
+        diff_in_index(old, col.name, indexes, blocked)
+        if col.primary or (d == sql.SQLITE and blocked):
+            diff_refuse(p, t.name, co.Format1(i18.Tr("dropping column '%s'"), co.ArgStr(col.name)))
+            indexes.Free()
+            continue
+        end
+        if d == sql.SQLITE:
+            each ix in indexes:
+                p.up.Push(diff_drop_index(d, old.name, ix))
+                p.one_way = true
+            end
+        end
+        indexes.Free()
+        restorable := not col.not_null or (col.has_default and col.default_text.Len() > 0)
+        diff_step(
+            p,
+            table + " DROP COLUMN " + diff_q(d, col.name),
+            restorable ? table + " ADD COLUMN " + diff_old_column_sql(d, col) : ""
+        )
+    end
+
+    diff_indexes(p, t, old, renamed)
+    diff_links(p, t, old, renamed)
+end
+
+func diff_renamed(joined: str, renamed: Vector<str>): str:
+    parts := str.Split(joined, ",")
+    defer parts.Free()
+    mut t := ""
+    repeat parts.Len() in i:
+        mut now := parts.Get(i).Copy()
+        each r in renamed:
+            if str.StartsWith(r, now + ","):
+                now = str.Substr(r, parts.Get(i).Len() + 1, r.Len() - parts.Get(i).Len() - 1)
+            end
+        end
+        t += (i > 0 ? "," : "") + now
+    end
+    ret t
+end
+
+func diff_indexes(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str>):
+    d := t.dialect
+    mut have := Vector {} as Vector<str>
+    defer have.Free()
+    mut unique_have := Vector {} as Vector<str>
+    defer unique_have.Free()
+    each ix in old.indexes:
+        if ix.partial or ix.expression:
+            continue
+        end
+        cols := diff_renamed(diff_join(ix.columns), renamed)
+        have.Push(cols.Copy())
+        if ix.unique or ix.primary:
+            unique_have.Push(cols.Copy())
+        end
+        low := ix.name.Lower()
+        ours_u := str.StartsWith(low, "uq_" + old.name.Lower() + "_")
+        ours_x := str.StartsWith(low, "ix_" + old.name.Lower() + "_")
+        if not ours_u and not ours_x:
+            continue
+        end
+        mut wanted := false
+        each w in ours_u ? t.uniques : t.indexes:
+            if str.Equals(w, cols):
+                wanted = true
+            end
+        end
+        if not wanted:
+            diff_step(
+                p,
+                diff_drop_index(d, old.name, ix.name),
+                diff_create_index(d, old.name, diff_join(ix.columns), ours_u)
+            )
+        end
+    end
+    each u in t.uniques:
+        mut found := false
+        each h in unique_have:
+            x := str.Split(h, ",")
+            y := str.Split(u, ",")
+            if model_same_set(x, y):
+                found = true
+            end
+            x.Free()
+            y.Free()
+        end
+        if not found:
+            diff_step(
+                p,
+                diff_create_index(d, old.name, u, true),
+                diff_drop_index(d, old.name, diff_index_name("uq_", old.name, u))
+            )
+        end
+    end
+    each want in t.indexes:
+        mut found := false
+        each h in have:
+            if str.Equals(h, want):
+                found = true
+            end
+        end
+        if not found:
+            diff_step(
+                p,
+                diff_create_index(d, old.name, want, false),
+                diff_drop_index(d, old.name, diff_index_name("ix_", old.name, want))
+            )
+        end
+    end
+end
+
+func diff_links(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str>):
+    d := t.dialect
+    each link in t.links:
+        mine := diff_join(link.columns)
+        mut found := false
+        each fk in old.foreign_keys:
+            if str.Equals(diff_renamed(diff_join(fk.columns), renamed), mine) and
+                str.Equals(fk.table.Lower(), link.table.Lower()) and
+                str.Equals(fk.on_delete.Lower(), link.action.Lower()):
+                found = true
+            end
+        end
+        if found:
+            continue
+        end
+        if d == sql.SQLITE:
+            diff_refuse(p, t.name, i18.Tr("a new or changed foreign key"))
+            continue
+        end
+        name := diff_index_name("fk_", old.name, mine)
+        drop := "ALTER TABLE " + diff_q(d, old.name) +
+            (d == sql.MYSQL ? " DROP FOREIGN KEY " : " DROP CONSTRAINT ") + diff_q(d, name)
+        diff_step(
+            p, "ALTER TABLE " + diff_q(d, old.name) + " ADD " + diff_link_sql(d, old.name, link), drop
+        )
+    end
+end
+
+func diff_placed(done: Vector<int>, i: int): bool:
+    each x in done:
+        if x == i:
+            ret true
+        end
+    end
+    ret false
+end
+
+func diff_waits(
+    tables: Vector<DiffTable>, fresh: Vector<int>, out: Vector<int>, me: int
+): bool:
+    t := tables.Get(me)
+    each link in t.links:
+        each other in fresh:
+            name := tables.Get(other).name.Lower()
+            if other != me and str.Equals(name, link.table.Lower()) and not diff_placed(out, other):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func diff_order(tables: Vector<DiffTable>, fresh: Vector<int>, out &: Vector<int>):
+    mut moved := true
+    until not moved:
+        moved = false
+        each i in fresh:
+            if not diff_placed(out, i) and not diff_waits(tables, fresh, out, i):
+                out.Push(i)
+                moved = true
+            end
+        end
+    end
+    each i in fresh:
+        if not diff_placed(out, i):
+            out.Push(i)
+        end
+    end
+end
+
+func diff_plan(
+    tables: Vector<DiffTable>,
+    cat: sql.Catalog,
+    dialect: int,
+    allow_drop: bool,
+    dropped: Vector<str>,
+    p &: DiffPlan
+):
+    mut fresh := Vector {} as Vector<int>
+    defer fresh.Free()
+    mut made := Vector {} as Vector<str>
+    defer made.Free()
+    each old in cat.tables:
+        made.Push(old.name.Lower())
+    end
+    repeat tables.Len() in i:
+        if model_db_table(cat, tables.Get(i).name) < 0:
+            fresh.Push(i)
+        end
+    end
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    diff_order(tables, fresh, order)
+    mut later := Vector {} as Vector<str>
+    defer later.Free()
+    each i in order:
+        t := tables.Get(i)
+        diff_create(p, t, made, later)
+        made.Push(t.name.Lower())
+    end
+    each line in later:
+        p.up.Push(line)
+    end
+    each t in tables:
+        tid := model_db_table(cat, t.name)
+        if tid >= 0:
+            diff_table(p, t, cat.tables.Get(tid), allow_drop)
+        end
+    end
+    each old in cat.tables:
+        if old.is_view:
+            continue
+        end
+        mut mapped := false
+        each t in tables:
+            if str.Equals(t.name.Lower(), old.name.Lower()):
+                mapped = true
+            end
+        end
+        if mapped:
+            continue
+        end
+        mut gone := false
+        each name in dropped:
+            if str.Equals(name.Lower(), old.name.Lower()):
+                gone = true
+            end
+        end
+        if gone:
+            diff_step(p, "DROP TABLE " + diff_q(dialect, old.name), "")
+        else:
+            p.notes.Push(
+                co.Format2(
+                    i18.Tr("table '%s' has no model and is kept (--drop-table=%s drops it)"),
+                    co.ArgStr(old.name),
+                    co.ArgStr(old.name)
+                )
+            )
+        end
+    end
+end
+
+func diff_shape(cat: sql.Catalog): str:
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    each t in cat.tables:
+        name := t.name.Lower()
+        each c in t.columns:
+            parts.Push(name + " c " + c.name.Lower() + " " + c.type_name.Upper() + (c.not_null ? " !" : ""))
+        end
+        each ix in t.indexes:
+            parts.Push(name + " i " + diff_join(ix.columns) + (ix.unique ? " u" : ""))
+        end
+        each fk in t.foreign_keys:
+            parts.Push(name + " f " + diff_join(fk.columns) + " " + fk.table.Lower())
+        end
+    end
+    sort.Sort(parts)
+    ret str.Join(parts, "\n")
+end
+
+func diff_apply(cat &: sql.Catalog, statements: Vector<str>): str:
+    mut report := sql.Apply(cat, str.Join(statements, ";\n") + ";\n")
+    mut failed := ""
+    each item in report.items:
+        if item.severity == sql.ERROR and failed.Len() == 0:
+            failed = item.message.Copy()
+        end
+    end
+    sql.FreeReport(report)
+    ret failed
+end
+
+func diff_catalog(root: str, dialect: int, cat &: sql.Catalog, errors &: Vector<str>): bool:
+    dir := pth.PathJoin(root, "migrations")
+    cat = sql.NewCatalog(sql.DialectOf(dialect))
+    if not os.IsDir(dir):
+        ret true
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    mut numbers := Vector {} as Vector<int>
+    defer numbers.Free()
+    each e in entries:
+        if not str.EndsWith(e, ".sql") or str.EndsWith(e, ".down.sql"):
+            continue
+        end
+        number := model_migration_number(e)
+        mut at_i := files.Len()
+        until at_i > 0 and numbers.Get(at_i - 1) > number:
+            at_i--
+        end
+        files.Insert(at_i, e)
+        numbers.Insert(at_i, number)
+    end
+    each f in files:
+        mut report := sql.Apply(cat, io.ReadFile(pth.PathJoin(dir, f)))
+        each item in report.items:
+            if item.severity == sql.ERROR:
+                errors.Push("migrations/" + f + ":" + item.line + ": " + item.message)
+                break
+            end
+        end
+        sql.FreeReport(report)
+    end
+    ret errors.Len() == 0
+end
+
+func diff_verify(
+    root: str, tables: Vector<DiffTable>, dialect: int, plan: DiffPlan, dropped: Vector<str>
+): str:
+    mut cat := sql.Catalog {}
+    mut errors := Vector {} as Vector<str>
+    defer errors.Free()
+    if not diff_catalog(root, dialect, cat, errors):
+        sql.FreeCatalog(cat)
+        ret errors.Get(0).Copy()
+    end
+    before := diff_shape(cat)
+    mut failed := diff_apply(cat, plan.up)
+    if failed.Len() == 0:
+        mut again := DiffPlan {}
+        diff_plan(tables, cat, dialect, false, dropped, again)
+        if again.up.Len() > 0:
+            failed = again.up.Get(0).Copy()
+        else again.errors.Len() > 0:
+            failed = again.errors.Get(0).Copy()
+        end
+    end
+    if failed.Len() == 0 and not plan.one_way:
+        failed = diff_apply(cat, plan.down)
+        if failed.Len() == 0 and not str.Equals(before, diff_shape(cat)):
+            failed = i18.Tr("the down migration does not restore the schema")
+        end
+    end
+    sql.FreeCatalog(cat)
+    ret failed
+end
+
+pub func ModelsOnly(active: bool):
+    g_models_only = active
+    if active:
+        g_diff_tables = Vector {} as Vector<DiffTable>
+    end
+end
+
+pub func DiffSchema(root: str, allow_drop: bool, dropped: Vector<str>): SchemaDiff:
+    mut out := SchemaDiff {}
+    here := pth.PathNormalize(root)
+    mut tables := Vector {} as Vector<DiffTable>
+    defer tables.Free()
+    each t in g_diff_tables:
+        if str.Equals(t.root, here):
+            tables.Push(t)
+        end
+    end
+    if tables.Len() == 0:
+        out.errors.Push(
+            i18.Tr(`no stored struct was loaded; add 'table = "..."' to a struct the program includes`)
+        )
+        ret out
+    end
+    dialect := tables.Get(0).dialect
+    mut cat := sql.Catalog {}
+    if not diff_catalog(root, dialect, cat, out.errors):
+        sql.FreeCatalog(cat)
+        ret out
+    end
+    mut plan := DiffPlan { dialect = dialect }
+    diff_plan(tables, cat, dialect, allow_drop, dropped, plan)
+    sql.FreeCatalog(cat)
+    each n in plan.notes:
+        out.notes.Push(n.Copy())
+    end
+    each e in plan.errors:
+        out.errors.Push(e.Copy())
+    end
+    if out.errors.Len() > 0 or plan.up.Len() == 0:
+        ret out
+    end
+    failed := diff_verify(root, tables, dialect, plan, dropped)
+    if failed.Len() > 0:
+        out.errors.Push(
+            co.Format1(
+                i18.Tr("the generated migration does not check out, so nothing was written: %s"),
+                co.ArgStr(failed)
+            )
+        )
+        ret out
+    end
+    out.up = str.Join(plan.up, ";\n\n") + ";\n"
+    if plan.one_way:
+        out.notes.Push(i18.Tr("this change cannot be undone, so no down file is written"))
+    else:
+        out.down = str.Join(plan.down, ";\n\n") + ";\n"
+    end
+    ret out
+end

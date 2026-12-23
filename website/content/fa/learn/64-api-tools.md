@@ -386,7 +386,7 @@ salam migrate: 2 گام اعمال شد
 $ salam migrate down --database=sqlite:shop.db
 برگردانده شد: 002_add_invoices
 $ salam migrate sideways
-salam migrate: بگویید چه کند: up، down یا status
+salam migrate: بگویید چه کند: up، down، status یا diff
 ```
 
 - `up` هر گام مانده را در تراکنش خودش اعمال می‌کند. `down` آخرین گام اعمال‌شده را برمی‌گرداند. `status` هر دو دسته را فهرست می‌کند. پوشه همین‌جاست یا آرگومان است (`salam migrate status shop`).
@@ -396,6 +396,12 @@ salam migrate: بگویید چه کند: up، down یا status
 - گام پایین بی پرونده‌ی `.down.sql` رد می‌شود: `001_users has no down step; write migrations/001_users.down.sql`. گامی که شماره‌اش از آخرین اعمال‌شده کمتر باشد رد شده گزارش می‌شود.
 - MySQL و MariaDB نمی‌توانند `CREATE`، `ALTER` یا `DROP` را برگردانند: هر کدام همان لحظه ثبت می‌شود. پس `salam migrate` پیش از نخستین دستور هر گام آن را «آغازشده» نشان می‌کند (جدول `schema_migrations_started`) و وقتی گام تمام شد نشان برداشته می‌شود. اگر دستوری بعدی پس از ثبت دستور پیشین شکست بخورد، نشان می‌ماند: خطا می‌گوید چند دستور اعمال شده، هیچ گامی اجرا نمی‌شود و `salam migrate: migration 2 was started and did not finish; check the database by hand, then delete its row from schema_migrations_started` چاپ می‌شود (با `status` هم، با وضعیت خروج ۱). پایگاه داده را درست کنید و بعد ردیف را پاک کنید. گامی که بیش از یک `CREATE`، `ALTER` یا `DROP` داشته باشد هنگام اجرا `salam migrate: warning: ...` چاپ می‌کند، چون به‌تنهایی برگردانده نمی‌شود. در برنامه‌ی خودتان همین‌ها `db.StartedVersion`، `db.ClearStarted` و `db.MigrationWarning` هستند (به [db](/std/db/) نگاه کنید).
 - `store/` آغازین داده را در حافظه نگه می‌دارد، پس بی پایگاه داده ساخته می‌شود. انباری روی پایگاه داده همین پرونده‌ها را در `آغاز` با `std/db/migrate` اجرا می‌کند (برای هر جفت `db.AddMigration` و بعد `db.MigrateUp`).
+
+### گام‌ها از روی مدل‌ها {#migrate-diff}
+
+وقتی `salam.toml` در بخش `[db]` یک `dialect` دارد و ساختارها `table = "..."` دارند، `salam migrate diff add_bio` آن‌ها را با طرح‌واره‌ای که مهاجرت‌ها می‌سازند مقایسه می‌کند و `migrations/NNN_add_bio.sql` را با `.down.sql` آن می‌نویسد. هیچ پایگاه داده‌ای باز نمی‌شود و چیزی اعمال نمی‌شود: پرونده‌ها را بخوانید و بعد `salam migrate up` را اجرا کنید. پوشه همین‌جاست یا آرگومان دوم است.
+
+ستون تازه‌ی NOT NULL پیش‌فرض لازم دارد. تغییر نام `was(new, "old")` می‌خواهد. ستونی که فیلدی ندارد نگه داشته می‌شود مگر `--allow-drop` بدهید، و جدولی که مدلی ندارد نگه داشته می‌شود مگر با `--drop-table=NAME` نامش را بیاورید. تغییری که نتوان بی‌خطر نوشت، مانند گونه‌ی تازه‌ی ستون در SQLite یا کلید اصلی دیگر، رد می‌شود و آن گام را خودتان می‌نویسید.
 
 ## بردن بک‌اند قدیمی: salam fix --structure {#fix}
 

@@ -21,6 +21,7 @@ import mem
 import os.process
 
 include pth "../sal_path.salam"
+include sm "../semantic/semantic.salam"
 include fo "../sal_featoff.salam"
 include i18 "../i18n.salam"
 include co "../sal_core.salam"
@@ -411,10 +412,119 @@ func mig_report(action: str, out: str, steps: Vector<MigStep>, shown_url: str): 
     ret rc
 end
 
+func mig_name_ok(name: str): bool:
+    if name.Len() == 0 or name.Len() > 80:
+        ret false
+    end
+    repeat name.Len() in i:
+        c := byte_at(name, i)
+        if c < 128 and c != 95 and not (c >= 48 and c <= 57) and not (c >= 65 and c <= 90) and
+            not (c >= 97 and c <= 122):
+            ret false
+        end
+    end
+    ret true
+end
+
+func mig_next_file(mdir: str, name: str): str:
+    mut last := 0
+    mut width := 3
+    if os.IsDir(mdir):
+        entries := os.ListDir(mdir)
+        defer entries.Free()
+        each e in entries:
+            mut version := 0
+            mut ignored := ""
+            if mig_number(e, version, ignored) and version > last:
+                last = version
+                mut digits := 0
+                until digits < e.Len() and byte_at(e, digits) != 95:
+                    digits++
+                end
+                width = digits
+            end
+        end
+    end
+    mut number := str.FromInt(last + 1)
+    until number.Len() < width:
+        number = "0" + number
+    end
+    ret number + "_" + name
+end
+
+func mig_diff(opt &: Dr): int:
+    name := opt.inputs.Len() > 1 ? opt.inputs.Get(1) : ""
+    if not mig_name_ok(name):
+        ret mig_err(i18.Tr("salam migrate: name the change, as in salam migrate diff add_bio"))
+    end
+    given := opt.inputs.Len() > 2 ? opt.inputs.Get(2) : "."
+    mut entry := given.Copy()
+    mut root := given.Copy()
+    if str.EndsWith(given, ".salam"):
+        root = pth.PathDir(given)
+    else not lo.ApiProject(given):
+        entry = pth.PathJoin(given, "main.salam")
+    end
+    if root.Len() == 0:
+        root = "."
+    end
+    if not os.Exists(entry):
+        ret mig_err(co.Format1(i18.Tr("salam migrate: '%s' does not exist"), co.ArgStr(entry)))
+    end
+    mut child := opt
+    child.input = entry.Copy()
+    child.inputs = Vector {} as Vector<str>
+    child.inputs.Push(entry)
+    child.command = CMD_INSPECT
+    child.check_only = true
+    child.quiet_ok = true
+    sm.ModelsOnly(true)
+    loaded := Inspect(child)
+    sm.ModelsOnly(false)
+    if loaded != 0:
+        ret mig_err(i18.Tr("salam migrate: the models did not load"))
+    end
+    result := sm.DiffSchema(root, opt.migrate_allow_drop, opt.migrate_drop_tables)
+    each note in result.notes:
+        println "salam migrate: " + note
+    end
+    if result.errors.Len() > 0:
+        each e in result.errors:
+            io.EPrintln("salam migrate: " + e)
+        end
+        ret 1
+    end
+    if result.up.Len() == 0:
+        println i18.Tr("salam migrate: the migrations already match the models")
+        ret 0
+    end
+    mdir := pth.PathJoin(root, "migrations")
+    if not os.IsDir(mdir) and os.Mkdir(mdir) != 0:
+        ret mig_err(co.Format1(i18.Tr("salam migrate: could not write '%s'"), co.ArgStr(mdir)))
+    end
+    stem := mig_next_file(mdir, name)
+    up_path := pth.PathJoin(mdir, stem + ".sql")
+    if io.WriteFile(up_path, result.up) < 0:
+        ret mig_err(co.Format1(i18.Tr("salam migrate: could not write '%s'"), co.ArgStr(up_path)))
+    end
+    println co.Format1(i18.Tr("wrote %s"), co.ArgStr(up_path))
+    if result.down.Len() > 0:
+        down_path := pth.PathJoin(mdir, stem + ".down.sql")
+        if io.WriteFile(down_path, result.down) < 0:
+            ret mig_err(co.Format1(i18.Tr("salam migrate: could not write '%s'"), co.ArgStr(down_path)))
+        end
+        println co.Format1(i18.Tr("wrote %s"), co.ArgStr(down_path))
+    end
+    ret 0
+end
+
 pub func Migrate(opt &: Dr): int:
     action := opt.inputs.Len() > 0 ? opt.inputs.Get(0) : ""
+    if str.Equals(action, "diff"):
+        ret mig_diff(opt)
+    end
     if not str.Equals(action, "up") and not str.Equals(action, "down") and not str.Equals(action, "status"):
-        ret mig_err(i18.Tr("salam migrate: say what to do: up, down or status"))
+        ret mig_err(i18.Tr("salam migrate: say what to do: up, down, status or diff"))
     end
     mut dir := opt.inputs.Len() > 1 ? opt.inputs.Get(1) : "."
     if dir.Len() == 0:

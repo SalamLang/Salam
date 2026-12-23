@@ -389,7 +389,7 @@ salam migrate: 2 applied, 0 pending
 $ salam migrate down --database=sqlite:shop.db
 undone 002_add_invoices
 $ salam migrate sideways
-salam migrate: say what to do: up, down or status
+salam migrate: say what to do: up, down, status or diff
 ```
 
 - `up` applies every pending step, each in its own transaction. `down` undoes the last applied one. `status` lists both kinds. The folder is the current one or an argument (`salam migrate status shop`).
@@ -399,6 +399,12 @@ salam migrate: say what to do: up, down or status
 - A down step with no `.down.sql` file is refused: `001_users has no down step; write migrations/001_users.down.sql`..
 - MySQL and MariaDB cannot roll back a `CREATE`, `ALTER` or `DROP`: each one commits at once. So `salam migrate` marks a step as started (table `schema_migrations_started`) before its first statement, and the mark goes away when the step finishes. When a later statement fails after an earlier one was committed, the mark stays: the error says how many statements were applied, no step runs, and `salam migrate: migration 2 was started and did not finish; check the database by hand, then delete its row from schema_migrations_started` is printed (by `status` as well, with exit status 1). Repair the database, then delete the row. A step with more than one `CREATE`, `ALTER` or `DROP` prints `salam migrate: warning: ...` when it runs, because it cannot be undone as a whole. In your own program the same are `db.StartedVersion`, `db.ClearStarted` and `db.MigrationWarning` (see [db](/std/db/)).
 - The starter's `store/` keeps its data in memory, so it builds with no database. A store on a database runs the same files in `Start` with `std/db/migrate` (`db.AddMigration` for each pair, then `db.MigrateUp`).
+
+### Steps from your models {#migrate-diff}
+
+When `salam.toml` has a `[db]` `dialect` and structs carry `table = "..."`, `salam migrate diff add_bio` compares them with the schema your migrations build and writes `migrations/NNN_add_bio.sql` with its `.down.sql`. It opens no database and applies nothing: read the files, then run `salam migrate up`. The folder is the current one or a second argument.
+
+A new NOT NULL column needs a default. A rename needs `was(new, "old")`. A column with no field is kept unless you pass `--allow-drop`, and a table with no model is kept unless you name it with `--drop-table=NAME`. A change that cannot be written safely, such as a new column type on SQLite or another primary key, is refused and you write that step yourself.
 
 ## Moving an old backend: salam fix --structure {#fix}
 

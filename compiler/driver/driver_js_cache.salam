@@ -25,11 +25,14 @@ include sm "../semantic/semantic.salam"
 include jg "../jsgen/jsgen.salam"
 include co "../sal_core.salam"
 include lg "../logger.salam"
+include dk "../diskcache.salam"
 
 const K_DR_JSC_MAGIC := "salam-js-cache-3"
-const K_DR_JSD_MAGIC := "salam-js-disk-1"
+const K_DR_JSD_MAGIC := "salam-js-disk-2"
 const K_DR_JSD_WAYS := 4
 
+mut g_dr_std_digest := ""
+mut g_dr_std_digest_root := ""
 mut g_dr_jsd_on := false
 mut g_dr_jsd_seed := ""
 mut g_dr_jsd_dir := ""
@@ -70,13 +73,6 @@ struct JsDiskEntry:
     pub mv: Vector<str> = Vector {}
 end
 
-struct JsCacheReader:
-    pub text: str = ""
-    pub len: int = 0
-    pub pos: int = 0
-    pub bad: bool = false
-end
-
 func jsc_add(key: str, entry: JsCached):
     if g_dr_jsc_ix.Has(key):
         ret
@@ -87,86 +83,25 @@ func jsc_add(key: str, entry: JsCached):
     g_dr_jsc_vals.Push(entry)
 end
 
-func jsc_put(b &: str.StringBuilder, field: str):
-    str.BufAppend(b, str.FromInt(str.Len(field) as i64))
-    str.BufAppendChar(b, 10)
-    str.BufAppend(b, field)
-end
-
-func jsc_take(r &: JsCacheReader): str:
-    mut n := 0
-    mut digits := 0
-    until r.pos < r.len:
-        c := byte_at(r.text, r.pos)
-        if c < 48 or c > 57 or digits > 8:
-            break
-        end
-        n = n * 10 + (c - 48)
-        digits++
-        r.pos++
-    end
-    if digits == 0 or r.pos >= r.len or byte_at(r.text, r.pos) != 10 or n > r.len - r.pos - 1:
-        r.bad = true
-        r.pos = r.len
-        ret ""
-    end
-    r.pos++
-    out := mem.MustAllocateZeroed((n + 1) as u64)
-    from := (r.text as void*) as i64 + r.pos as i64
-    mem.Copy(out, from as void*, n as u64)
-    r.pos += n
-    ret out as str
-end
-
-func jsc_take_count(r &: JsCacheReader): int:
-    field := jsc_take(r)
-    limit := (r.len - r.pos) / 2
-    digits := str.Len(field)
-    mut n := 0
-    mut ok := digits > 0
-    mut i := 0
-    until ok and i < digits:
-        d := byte_at(field, i) - 48
-        if d < 0 or d > 9 or d > limit or n > (limit - d) / 10:
-            ok = false
-        else:
-            n = n * 10 + d
-            i++
-        end
-    end
-    if not ok:
-        r.bad = true
-        r.pos = r.len
-        ret 0
-    end
-    ret n
-end
-
-func jsc_take_list(r &: JsCacheReader, out &: Vector<str>):
-    repeat jsc_take_count(r):
-        out.Push(jsc_take(r))
-    end
-end
-
-func jsc_take_pairs(r &: JsCacheReader, names &: Vector<str>, texts &: Vector<str>):
-    repeat jsc_take_count(r):
-        names.Push(jsc_take(r))
-        texts.Push(jsc_take(r))
+func jsc_take_pairs(r &: dk.Reader, names &: Vector<str>, texts &: Vector<str>):
+    repeat dk.TakeCount(r):
+        names.Push(dk.TakeField(r))
+        texts.Push(dk.TakeField(r))
     end
 end
 
 func jsc_parse(text: str, keys &: Vector<str>, vals &: Vector<JsCached>): bool:
-    mut r := JsCacheReader {}
+    mut r := dk.Reader {}
     r.text = text
     r.len = str.Len(text)
-    if not str.Equals(jsc_take(r), K_DR_JSC_MAGIC):
+    if not str.Equals(dk.TakeField(r), K_DR_JSC_MAGIC):
         ret false
     end
     until r.pos < r.len:
-        key := jsc_take(r)
+        key := dk.TakeField(r)
         mut e := JsCached {}
-        e.core = jsc_take(r)
-        jsc_take_list(r, e.deps)
+        e.core = dk.TakeField(r)
+        dk.TakeList(r, e.deps)
         jsc_take_pairs(r, e.global_names, e.global_texts)
         jsc_take_pairs(r, e.names, e.texts)
         if r.bad:
@@ -267,28 +202,24 @@ func jsc_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output):
     jsc_add(path, e)
 end
 
-func jsc_put_count(b &: str.StringBuilder, n: int):
-    jsc_put(b, str.FromInt(n as i64))
-end
-
 func jsc_put_pairs(b &: str.StringBuilder, names: Vector<str>, texts: Vector<str>):
-    jsc_put_count(b, names.Len())
+    dk.PutInt(b, names.Len())
     repeat names.Len() in i:
-        jsc_put(b, names.Get(i))
-        jsc_put(b, texts.Get(i))
+        dk.PutField(b, names.Get(i))
+        dk.PutField(b, texts.Get(i))
     end
 end
 
 func jsc_serialize(keys: Vector<str>, vals: Vector<JsCached>): str:
     mut b := str.NewBuilder()
-    jsc_put(b, K_DR_JSC_MAGIC)
+    dk.PutField(b, K_DR_JSC_MAGIC)
     repeat vals.Len() in i:
         e := vals.Get(i)
-        jsc_put(b, keys.Get(i))
-        jsc_put(b, e.core)
-        jsc_put_count(b, e.deps.Len())
+        dk.PutField(b, keys.Get(i))
+        dk.PutField(b, e.core)
+        dk.PutInt(b, e.deps.Len())
         each dep in e.deps:
-            jsc_put(b, dep)
+            dk.PutField(b, dep)
         end
         jsc_put_pairs(b, e.global_names, e.global_texts)
         jsc_put_pairs(b, e.names, e.texts)
@@ -316,7 +247,15 @@ func jsd_std_file(f: str): bool:
     ret str.EndsWith(f, ".salam") or str.EndsWith(f, ".toml") or str.EndsWith(f, ".json")
 end
 
-func jsd_std_digest(root: str): str:
+func std_digest(root: str): str:
+    if str.Len(g_dr_std_digest) == 0 or not str.Equals(root, g_dr_std_digest_root):
+        g_dr_std_digest = std_digest_read(root)
+        g_dr_std_digest_root = str.Clone(root)
+    end
+    ret g_dr_std_digest
+end
+
+func std_digest_read(root: str): str:
     base := pth.PathJoin(root, "std")
     if str.Len(root) == 0 or not os.IsDir(base):
         ret ""
@@ -329,18 +268,17 @@ func jsd_std_digest(root: str): str:
         end
     end
     sort.SortBy(files, (a: str, b: str): ret str.Compare(a, b) < 0 end)
-    mut h := crypto.Sha256New()
+    mut h := dk.Hash {}
     mut ok := files.Len() > 0
     each f in files:
         text := os.ReadFile(f)
-        n := str.ByteLen(text)
-        if n as i64 != os.FileSize(f):
+        if str.ByteLen(text) == 0 and os.FileSize(f) != (0 as i64):
             ok = false
             mem.Free(text as void*)
             break
         end
-        jsd_feed(h, str.Substr(f, str.Len(base), str.Len(f) - str.Len(base)))
-        jsd_feed(h, text)
+        dk.Feed(h, str.Substr(f, str.Len(base), str.Len(f) - str.Len(base)))
+        dk.Feed(h, text)
         mem.Free(text as void*)
     end
     files.Free()
@@ -348,7 +286,43 @@ func jsd_std_digest(root: str): str:
         mem.Free(f as void*)
     end
     all.Free()
-    ret ok ? pkg_hex(h) : ""
+    ret ok ? dk.Hex(h) : ""
+end
+
+func page_cache_open(opt &: Dr):
+    dk.Close()
+    if not pkg_cache_wanted(opt):
+        ret
+    end
+    dir := pkg_cache_dir()
+    id := compiler_identity()
+    root := sm.GetStdlibRoot()
+    if str.Len(dir) == 0 or str.Len(id) == 0:
+        ret
+    end
+    std := std_digest(root)
+    if str.Len(std) == 0:
+        ret
+    end
+    dk.Open(
+        pth.PathJoin(dir, "page"), co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY + "|" + id + "|" + std, root
+    )
+end
+
+func page_cache_report(lgr &: lg.Logger):
+    if not dk.Active():
+        ret
+    end
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        "page cache: " + str.FromInt(dk.Hits() as i64) + " reused, " + str.FromInt(dk.Misses() as i64) +
+            " made"
+    )
+    if dk.Stored():
+        pkg_trim_if_due(pkg_cache_dir(), false)
+    end
 end
 
 func jsd_begin(opt &: Dr, minify_names: bool, minify_ws: bool):
@@ -362,7 +336,7 @@ func jsd_begin(opt &: Dr, minify_names: bool, minify_ws: bool):
     end
     root := pkg_cache_dir()
     id := compiler_identity()
-    std := jsd_std_digest(sm.GetStdlibRoot())
+    std := std_digest(sm.GetStdlibRoot())
     if str.Len(root) == 0 or str.Len(id) == 0 or str.Len(std) == 0:
         ret
     end
@@ -410,32 +384,32 @@ func jsd_slot_file(slot: str, state: str): str:
 end
 
 func jsd_body_sum(body: str): str:
-    mut h := crypto.Sha256New()
-    pkg_feed(h, body, 0, str.ByteLen(body))
-    ret pkg_hex(h)
+    mut h := dk.Hash {}
+    dk.Feed(h, body)
+    ret dk.Hex(h)
 end
 
 func jsd_parse(text: str, key: str, e &: JsDiskEntry): bool:
-    mut r := JsCacheReader {}
+    mut r := dk.Reader {}
     r.text = text
     r.len = str.Len(text)
-    if not str.Equals(jsc_take(r), K_DR_JSD_MAGIC) or not str.Equals(jsc_take(r), key):
+    if not str.Equals(dk.TakeField(r), K_DR_JSD_MAGIC) or not str.Equals(dk.TakeField(r), key):
         ret false
     end
-    sum := jsc_take(r)
-    body := jsc_take(r)
+    sum := dk.TakeField(r)
+    body := dk.TakeField(r)
     if r.bad or r.pos != r.len or not str.Equals(sum, jsd_body_sum(body)):
         ret false
     end
-    mut b := JsCacheReader {}
+    mut b := dk.Reader {}
     b.text = body
     b.len = str.Len(body)
-    e.core = jsc_take(b)
-    jsc_take_list(b, e.deps)
-    e.globals_src = jsc_take(b)
+    e.core = dk.TakeField(b)
+    dk.TakeList(b, e.deps)
+    e.globals_src = dk.TakeField(b)
     jsc_take_pairs(b, e.global_names, e.global_texts)
     jsc_take_pairs(b, e.names, e.texts)
-    e.last = jsc_take(b)
+    e.last = dk.TakeField(b)
     jsc_take_pairs(b, e.mk, e.mv)
     ret not b.bad and b.pos == b.len
 end
@@ -511,33 +485,33 @@ func jsd_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output, mods &:
     end
     g_dr_jsd_path = ""
     mut body := str.NewBuilder()
-    jsc_put(body, core)
-    jsc_put_count(body, deps.Len())
+    dk.PutField(body, core)
+    dk.PutInt(body, deps.Len())
     each dep in deps:
-        jsc_put(body, dep)
+        dk.PutField(body, dep)
     end
-    jsc_put(body, out.globals_src)
+    dk.PutField(body, out.globals_src)
     jsc_put_pairs(body, out.global_names, out.global_texts)
     jsc_put_pairs(body, out.fn_names, out.fn_texts)
-    jsc_put(body, mods.ml)
-    mut dk := Vector {} as Vector<str>
+    dk.PutField(body, mods.ml)
+    mut dkeys := Vector {} as Vector<str>
     mut dv := Vector {} as Vector<str>
     mut i := g_dr_jsd_keys0
     until i < mods.mk.Len():
-        dk.Push(mods.mk.Get(i))
+        dkeys.Push(mods.mk.Get(i))
         dv.Push(mods.mv.Get(i))
         i++
     end
-    jsc_put_pairs(body, dk, dv)
-    dk.Free()
+    jsc_put_pairs(body, dkeys, dv)
+    dkeys.Free()
     dv.Free()
     text := str.BufStr(body)
     str.BufFree(body)
     mut file := str.NewBuilder()
-    jsc_put(file, K_DR_JSD_MAGIC)
-    jsc_put(file, g_dr_jsd_key)
-    jsc_put(file, jsd_body_sum(text))
-    jsc_put(file, text)
+    dk.PutField(file, K_DR_JSD_MAGIC)
+    dk.PutField(file, g_dr_jsd_key)
+    dk.PutField(file, jsd_body_sum(text))
+    dk.PutField(file, text)
     whole := str.BufStr(file)
     str.BufFree(file)
     mem.Free(text as void*)

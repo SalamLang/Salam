@@ -65,6 +65,11 @@ salam run
   shop/migrations/001_users.sql
   shop/migrations/001_users.down.sql
   shop/tests/users_test.salam
+  shop/Dockerfile
+  shop/compose.yaml
+  shop/.dockerignore
+  shop/fly.toml
+  shop/deploy/api.service
   shop/salam.toml
   shop/.gitignore
   shop/README.md
@@ -97,7 +102,7 @@ transports = ["jsonrpc", "grpc"]
 
 | مسیر           | چه چیزی را نگه می‌دارد                                                                                    |
 | -------------- | --------------------------------------------------------------------------------------------------------- |
-| `salam.toml`   | `type = "api"` و تنظیم‌ها: `[api]`، `[rpc]`، `[middleware]`، `[api.i18n]`، `[lint]`                       |
+| `salam.toml`   | `type = "api"` و تنظیم‌ها: `[api]`، `[db]`، `[rpc]`، `[middleware]`، `[api.i18n]`، `[lint]`               |
 | `main.salam`   | فقط `Start`، `Ready` و `Stop`، هرگز کنترل‌کننده                                                           |
 | `config.salam` | `pub struct Config`: تنظیم‌های گونه‌دار که از محیط خوانده می‌شوند                                         |
 | `types/`       | گونه‌های مقدار سنجیده، مثل `Email` و `UserId`                                                             |
@@ -118,6 +123,7 @@ transports = ["jsonrpc", "grpc"]
 - اعلان‌های `types/`، `inputs/`، `outputs/` و `models/` به برنامه‌ی ورودی می‌پیوندند. کد `CreateUser` و `Email` می‌نویسد، نه `inputs.CreateUser`. نامی که در این پوشه‌ها دو بار بیاید خطاست (`E001: redefinition of 'Plain'`).
 - `services/` یک بسته‌ی `services` است و `store/` یک بسته‌ی `store`، که میان فایل‌هایشان پخش شده‌اند. فایل این پوشه‌ها خط `package` ندارد؛ پوشه تعیینش می‌کند. فراخوانی‌ها `services.Find(id)` و `store.Open()` نوشته می‌شوند. تابع بدون `pub` خصوصی همان پوشه است.
 - نام پوشه‌ها در پروژه‌ی فارسی هم ASCII می‌ماند.
+- با `[db]` و یک `dialect` در `salam.toml` (پروژه‌ی آغازین `sqlite` دارد)، ساختاری با `جدول = "users"`، `کلید(...)` و `یکتا(...)`، مانند `کاربر` در `models/user.salam`، ساختار ذخیره‌شده است و ساخت آن را با `migrations/*.sql` می‌سنجد (E465 تا E470). برای این بررسی پایگاه داده لازم نیست.
 - `net/api` بدون خط `import` در هر فایل این پوشه‌ها وارد می‌شود. سه گونه‌ای که کنترل‌کننده نام می‌برد، یعنی `Request`، `Response` و `Problem`، بدون نام بسته نوشته می‌شوند؛ بقیه‌ی چیزها نام بسته را نگه می‌دارند (`api.Fail`، `api.Page`).
 - اینکه کدام پوشه می‌تواند از کدام استفاده کند به‌صورت هشدار (W360 تا W373) بررسی می‌شود؛ [درس لایه‌ها](/learn/api-layers/) فهرستشان را دارد.
 
@@ -302,11 +308,14 @@ DELETE /users/:id    ارجاع کاربر    -> -                              
 [package]
 name = "shop"
 version = "0.1.0"
-salam = ">=0.7.6"
+salam = ">=0.7.7"
 
 [project]
 type = "api"
 platforms = ["linux", "macos", "windows"]
+
+[db]
+dialect = "sqlite"
 
 [api]
 port = 8080

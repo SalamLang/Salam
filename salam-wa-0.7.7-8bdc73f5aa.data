@@ -107698,6 +107698,7 @@ pub coll: str = ""
 pub settings: bson.Doc = bson.Doc {}
 pub signature: str = ""
 pub session: void* = null
+pub indexed: bool = false
 end
 struct _Client:
 pub opts: _Options = _Options {}
@@ -107718,6 +107719,7 @@ pub transaction: i64 = 0
 pub max_election: str = ""
 pub max_set: i64 = -1
 pub last_scan: i64 = 0
+pub await_ms: int = 0
 end
 @en "Client"
 @fa "کارخواه"
@@ -107776,6 +107778,18 @@ pub func UseServerApi(version: str):
 client := this.handle as _Client*
 _drop(client[0].api_version)
 client[0].api_version = _keep(version)
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc): ChangeStream:
+ns := _cell(this.handle as _Client*, "admin", "", bson.Doc {}, null) as _Ns*
+ret _watch(ns, true, pipeline, bson.Doc {})
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc, options: bson.Doc): ChangeStream:
+ns := _cell(this.handle as _Client*, "admin", "", bson.Doc {}, null) as _Ns*
+ret _watch(ns, true, pipeline, options)
 end
 @en "DB"
 @fa "پایگاه"
@@ -108268,6 +108282,16 @@ end
 @fa "تجمیع"
 pub func Aggregate(pipeline: bson.Doc, options: bson.Doc): Cursor:
 ret _aggregate(this.handle as _Ns*, pipeline, options)
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc): ChangeStream:
+ret _watch(this.handle as _Ns*, false, pipeline, bson.Doc {})
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc, options: bson.Doc): ChangeStream:
+ret _watch(this.handle as _Ns*, false, pipeline, options)
 end
 @en "CreateIndex"
 @fa "ساخت نمایه"
@@ -108817,6 +108841,7 @@ import mem
 import str
 import conv
 import crypto
+import net.internal.rawsock
 import encoding.bson
 func _is_mode(mode: str): bool:
 ret mode == "primary" or mode == "primaryPreferred" or mode == "secondary" or mode == "secondaryPreferred" or mode == "nearest"
@@ -109053,6 +109078,10 @@ name := command.KeyAt(0)
 defer mem.Free(name as void*)
 writing := _is_write(name, command)
 reading := _is_read(name, command)
+if _setting(client, "refused").Exists():
+_fail(client[0].fault, "the bucket options are not valid")
+ret false
+end
 if not _resume(client, session): ret false end
 inside := session != null and (session[0].state == _STARTING or session[0].state == _IN_PROGRESS)
 chosen := _mode(client)
@@ -109235,9 +109264,16 @@ _gossip(client, s, command)
 mut empty := _no_docs()
 defer empty.Free()
 mut reply := bson.Doc {}
+waiting := client[0].await_ms > 0 and client[0].opts.socket_ms > 0
+if waiting:
+rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms + client[0].await_ms)
+end
 delivered := _round_trip(
 c, db, command, "", empty, 0, 0, reply, client[0].fault
 )
+if waiting and c[0].open:
+rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms)
+end
 client[0].reply = reply
 _observe(client, session, reply)
 lost := not delivered and not c[0].open
@@ -109250,6 +109286,767 @@ end
 done := delivered and not client[0].fault.failed
 if not done: _fail_transaction(client, session, transaction) end
 ret done
+end
+package mongodb
+import mem
+import str
+import io
+import os
+import time
+import encoding.bson
+extern:
+func ferror(stream: void*): int
+func fflush(stream: void*): int
+func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+end
+const _CHUNK_SIZE := 261120
+const _LARGEST_CHUNK := 16000000
+const _FILE_PIECE := 65536
+const _NO_FILE := "there is no such file in the bucket"
+struct _Upload:
+pub ns: void* = null
+pub key: bson.Doc = bson.Doc {}
+pub name: str = ""
+pub options: bson.Doc = bson.Doc {}
+pub buffer: u8* = null
+pub size: int = 0
+pub used: int = 0
+pub n: int = 0
+pub length: i64 = 0
+pub stored: bool = false
+pub fault: _Fault = _Fault {}
+end
+struct _Download:
+pub info: bson.Doc = bson.Doc {}
+pub length: i64 = 0
+pub size: i64 = 0
+pub count: i64 = 0
+pub n: i64 = 0
+pub cursor: Cursor = Cursor {}
+pub data: bson.Binary = bson.Binary {}
+pub at: int = 0
+pub fault: _Fault = _Fault {}
+end
+@en "Bucket"
+@fa "مخزن"
+pub struct Bucket:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "OpenUpload"
+@fa "بازکردن بارگذاری"
+pub func OpenUpload(name: str): Upload:
+ret _open_upload(this.handle as _Ns*, name, bson.Doc {})
+end
+@en "OpenUpload"
+@fa "بازکردن بارگذاری"
+pub func OpenUpload(name: str, options: bson.Doc): Upload:
+ret _open_upload(this.handle as _Ns*, name, options)
+end
+@en "UploadFile"
+@fa "بارگذاری پرونده"
+pub func UploadFile(name: str, path: str): Result:
+ret _upload_file(this.handle as _Ns*, name, path, bson.Doc {})
+end
+@en "UploadFile"
+@fa "بارگذاری پرونده"
+pub func UploadFile(name: str, path: str, options: bson.Doc): Result:
+ret _upload_file(this.handle as _Ns*, name, path, options)
+end
+@en "OpenDownload"
+@fa "بازکردن دریافت"
+pub func OpenDownload(id: bson.ObjectId): Download:
+key := bson.New().Add("_id", id)
+defer key.Free()
+ret _open_download(this.handle as _Ns*, key.Get("_id"))
+end
+@en "OpenDownload"
+@fa "بازکردن دریافت"
+pub func OpenDownload(id: bson.Value): Download:
+ret _open_download(this.handle as _Ns*, id)
+end
+@en "OpenDownloadByName"
+@fa "بازکردن دریافت با نام"
+pub func OpenDownloadByName(name: str): Download:
+ret _open_named(this.handle as _Ns*, name, -1)
+end
+@en "OpenDownloadByName"
+@fa "بازکردن دریافت با نام"
+pub func OpenDownloadByName(name: str, revision: int): Download:
+ret _open_named(this.handle as _Ns*, name, revision)
+end
+@en "DownloadFile"
+@fa "دریافت پرونده"
+pub func DownloadFile(id: bson.ObjectId, path: str): bool:
+ret _save(this.OpenDownload(id), this.handle as _Ns*, path)
+end
+@en "DownloadFile"
+@fa "دریافت پرونده"
+pub func DownloadFile(id: bson.Value, path: str): bool:
+ret _save(this.OpenDownload(id), this.handle as _Ns*, path)
+end
+@en "DownloadFileByName"
+@fa "دریافت پرونده با نام"
+pub func DownloadFileByName(name: str, path: str): bool:
+ret _save(this.OpenDownloadByName(name), this.handle as _Ns*, path)
+end
+@en "DownloadFileByName"
+@fa "دریافت پرونده با نام"
+pub func DownloadFileByName(name: str, path: str, revision: int): bool:
+ret _save(
+this.OpenDownloadByName(name, revision), this.handle as _Ns*, path
+)
+end
+@en "Find"
+@fa "بیاب"
+pub func Find(filter: bson.Doc): Cursor:
+ret _find_command(this.handle as _Ns*, filter, bson.Doc {})
+end
+@en "Find"
+@fa "بیاب"
+pub func Find(filter: bson.Doc, options: bson.Doc): Cursor:
+ret _find_command(this.handle as _Ns*, filter, options)
+end
+@en "Delete"
+@fa "پاک کردن"
+pub func Delete(id: bson.ObjectId): bool:
+key := bson.New().Add("_id", id)
+defer key.Free()
+ret _remove_file(this.handle as _Ns*, key.Get("_id"))
+end
+@en "Delete"
+@fa "پاک کردن"
+pub func Delete(id: bson.Value): bool:
+ret _remove_file(this.handle as _Ns*, id)
+end
+@en "Rename"
+@fa "تغییر نام"
+pub func Rename(id: bson.ObjectId, name: str): bool:
+key := bson.New().Add("_id", id)
+defer key.Free()
+ret _rename_file(this.handle as _Ns*, key.Get("_id"), name)
+end
+@en "Rename"
+@fa "تغییر نام"
+pub func Rename(id: bson.Value, name: str): bool:
+ret _rename_file(this.handle as _Ns*, id, name)
+end
+@en "Drop"
+@fa "حذف"
+pub func Drop(): bool:
+ns := this.handle as _Ns*
+_forget_indexes(ns)
+files := Collection { handle = ns as void* }
+chunks := _chunks(ns)
+if not files.Drop(): ret false end
+ret chunks.Drop()
+end
+end
+@en "Upload"
+@fa "بارگذاری"
+pub struct Upload:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "id"
+@fa "شناسه"
+pub id: bson.ObjectId = bson.ObjectId {}
+@en "Write"
+@fa "نوشتن"
+pub func Write(data: void*, length: int): bool:
+upload := this.handle as _Upload*
+if upload == null or upload[0].fault.failed: ret false end
+ret _append(upload, data as u8*, length)
+end
+@en "Write"
+@fa "نوشتن"
+pub func Write(text: str): bool:
+ret this.Write(text as void*, text.Len())
+end
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+upload := this.handle as _Upload*
+ret upload != null and not upload[0].fault.failed
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+upload := this.handle as _Upload*
+if upload == null: ret str.Clone("the upload is closed") end
+ret str.Clone(upload[0].fault.message)
+end
+@en "Close"
+@fa "بستن"
+pub func Close(): bool:
+upload := this.handle as _Upload*
+if upload == null: ret false end
+done := not upload[0].fault.failed and _finish(upload)
+if not done:
+client := (upload[0].ns as _Ns*)[0].client as _Client*
+_copy_fault(client[0].fault, upload[0].fault)
+end
+_free_upload(upload)
+this.handle = null
+ret done
+end
+@en "Abort"
+@fa "انصراف"
+pub func Abort(): bool:
+upload := this.handle as _Upload*
+if upload == null: ret false end
+mut done := true
+if upload[0].stored:
+done = _remove_chunks(upload[0].ns as _Ns*, upload[0].key.Get("_id"))
+end
+_free_upload(upload)
+this.handle = null
+ret done
+end
+end
+@en "Download"
+@fa "دریافت"
+pub struct Download:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Read"
+@fa "خواندن"
+pub func Read(buffer: void*, max: int): int:
+download := this.handle as _Download*
+if download == null or download[0].fault.failed: ret -1 end
+ret _read_file(download, buffer as u8*, max)
+end
+@en "Length"
+@fa "طول"
+pub func Length(): i64:
+download := this.handle as _Download*
+if download == null: ret 0 end
+ret download[0].length
+end
+@en "Info"
+@fa "مشخصات"
+pub func Info(): bson.Doc:
+download := this.handle as _Download*
+if download == null or download[0].info.handle == null: ret bson.New() end
+ret download[0].info.Clone()
+end
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+download := this.handle as _Download*
+ret download != null and not download[0].fault.failed
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+download := this.handle as _Download*
+if download == null: ret str.Clone("the download is closed") end
+ret str.Clone(download[0].fault.message)
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+download := this.handle as _Download*
+if download == null: ret end
+download[0].cursor.Close()
+download[0].info.Free()
+download[0].data.Free()
+_clear_fault(download[0].fault)
+mem.Free(this.handle)
+this.handle = null
+end
+end
+func _forget_in(names &: Vector<void*>, db: str, coll: str):
+each p in names:
+cell := p as _Ns*
+if cell[0].db == db and cell[0].coll == coll: cell[0].indexed = false end
+end
+end
+func _forget_indexes(ns: _Ns*):
+client := ns[0].client as _Client*
+_forget_in(client[0].names, ns[0].db, ns[0].coll)
+each p in client[0].sessions:
+session := p as _Session*
+_forget_in(session[0].names, ns[0].db, ns[0].coll)
+end
+end
+func _is_bucket_setting(key: str): bool:
+ret key == "readConcern" or key == "writeConcern" or key == "readPreference" or key == "readPreferenceTags" or key == "maxStalenessSeconds"
+end
+func _bucket(client: _Client*, db: str, session: void*, options: bson.Doc): Bucket:
+mut name := "fs"
+mut size := _CHUNK_SIZE as i64
+kept := bson.New()
+defer kept.Free()
+mut refused := options.handle != null and not _usable(client, options, "options")
+if options.handle != null and not refused:
+mut fields := options.Walk()
+until fields.Next():
+key := fields.Key()
+if key == "bucketName":
+name = fields.Current().AsString()
+if name.Len() == 0: refused = true end
+else key == "chunkSizeBytes":
+size = fields.Current().AsLong()
+else _is_bucket_setting(key):
+kept.Add(key, fields.Current())
+else:
+refused = true
+end
+_drop(key)
+end
+if refused: _fail(client[0].fault, "the bucket options are not valid") end
+end
+if refused: kept.Add("refused", true) end
+kept.Add("chunkSizeBytes", size)
+files := name + ".files"
+cell := _cell(client, db, files, kept, session)
+ret Bucket { handle = cell }
+end
+func _chunks(ns: _Ns*): Collection:
+base := ns[0].coll.Substr(0, ns[0].coll.Len() - 6)
+name := base + ".chunks"
+cell := _cell(
+ns[0].client as _Client*, ns[0].db, name, ns[0].settings, ns[0].session
+)
+mem.Free(base as void*)
+mem.Free(name as void*)
+ret Collection { handle = cell }
+end
+func _matching(field: str, id: bson.Value): bson.Doc:
+filter := bson.New()
+filter.Open(field).Add("$eq", id).Close()
+ret filter
+end
+func _missing(client: _Client*):
+_fail(client[0].fault, _NO_FILE)
+end
+func _transacting(ns: _Ns*): bool:
+session := ns[0].session as _Session*
+ret session != null and (session[0].state == _STARTING or session[0].state == _IN_PROGRESS)
+end
+func _same_keys(index: bson.Value, first: str, second: str): bool:
+mut fields := index.Walk()
+mut seen := 0
+until fields.Next():
+key := fields.Key()
+expected := seen == 0 ? first : second
+same := key == expected and seen < 2 and fields.Current().AsDouble() == 1.0
+_drop(key)
+if not same: ret false end
+seen++
+end
+ret seen == 2
+end
+func _ensure_index(
+target: Collection, first: str, second: str, unique: bool
+): bool:
+ns := target.handle as _Ns*
+mut listed := target.ListIndexes()
+mut found := false
+until listed.Next():
+index := listed.Current()
+if _same_keys(
+index.Get("key"), first, second
+) and (not unique or index.Get("unique").AsBool()):
+found = true
+end
+end
+listed.Close()
+if found: ret true end
+client := ns[0].client as _Client*
+if client[0].fault.failed and client[0].fault.code != 26: ret false end
+keys := bson.New().Add(first, 1).Add(second, 1)
+defer keys.Free()
+options := bson.New()
+defer options.Free()
+if unique: options.Add("unique", true) end
+ret target.CreateIndex(keys, options)
+end
+func _prepare(ns: _Ns*): bool:
+if ns[0].indexed or _transacting(ns): ret true end
+client := ns[0].client as _Client*
+primary := bson.Parse(`{"readPreference":"primary"}`)
+defer primary.Free()
+files := Collection { handle = _cell(
+client, ns[0].db, ns[0].coll, primary, ns[0].session
+) }
+chunks := _chunks(files.handle as _Ns*)
+any := bson.New()
+defer any.Free()
+only := bson.Parse(`{"projection":{"_id":1}}`)
+defer only.Free()
+first := files.FindOne(any, only)
+defer first.Free()
+if client[0].fault.failed: ret false end
+if first.Len() == 0:
+if not _ensure_index(files, "filename", "uploadDate", false): ret false end
+if not _ensure_index(chunks, "files_id", "n", true): ret false end
+end
+ns[0].indexed = true
+ret true
+end
+func _open_upload(ns: _Ns*, name: str, options: bson.Doc): Upload:
+upload := mem.AllocateZeroed(size(_Upload) as u64) as _Upload*
+upload[0] = _Upload { ns = ns as void*, name = str.Clone(name) }
+mut out := Upload { handle = upload as void* }
+client := _client_of(ns)
+mut chunk := ns[0].settings.Get("chunkSizeBytes").AsLong()
+given := options.handle != null
+if ns[0].settings.Has("refused"):
+_fail(upload[0].fault, "the bucket options are not valid")
+ret out
+end
+if given and not _usable(client, options, "options"):
+_copy_fault(upload[0].fault, client[0].fault)
+ret out
+end
+if given:
+upload[0].options = options.Clone()
+if options.Has("chunkSizeBytes"): chunk = options.Get("chunkSizeBytes").AsLong() end
+end
+if chunk < 1 or chunk > _LARGEST_CHUNK:
+_fail(upload[0].fault, "chunkSizeBytes must be from 1 to 16000000")
+ret out
+end
+if given and options.Has("_id"):
+upload[0].key = bson.New().Add("_id", options.Get("_id"))
+out.id = options.Get("_id").AsObjectId()
+else:
+out.id = bson.NewObjectId()
+upload[0].key = bson.New().Add("_id", out.id)
+end
+upload[0].size = chunk as int
+upload[0].buffer = mem.Allocate(chunk as u64) as u8*
+if not _prepare(ns): _copy_fault(upload[0].fault, client[0].fault) end
+ret out
+end
+func _free_upload(upload: _Upload*):
+upload[0].key.Free()
+upload[0].options.Free()
+_drop(upload[0].name)
+if upload[0].buffer != null: mem.Free(upload[0].buffer as void*) end
+_clear_fault(upload[0].fault)
+mem.Free(upload as void*)
+end
+func _flush_chunk(upload: _Upload*): bool:
+ns := upload[0].ns as _Ns*
+document := bson.New().Add("_id", bson.NewObjectId())
+defer document.Free()
+document.Add("files_id", upload[0].key.Get("_id")).Add("n", upload[0].n)
+document.Add(
+"data", bson.Binary { data = upload[0].buffer as void*, len = upload[0].used }
+)
+chunks := _chunks(ns)
+if not chunks.InsertOne(document).ok:
+client := ns[0].client as _Client*
+if client[0].fault.code != 11000: upload[0].stored = true end
+_copy_fault(upload[0].fault, client[0].fault)
+ret false
+end
+upload[0].stored = true
+upload[0].n++
+upload[0].used = 0
+ret true
+end
+func _append(upload: _Upload*, data: u8*, length: int): bool:
+mut done := 0
+until done < length:
+mut piece := length - done
+if piece > upload[0].size - upload[0].used: piece = upload[0].size - upload[0].used end
+mem.Copy(
+(upload[0].buffer as i64 + upload[0].used as i64) as void*,
+(data as i64 + done as i64) as void*,
+piece as u64
+)
+upload[0].used += piece
+upload[0].length += piece as i64
+done += piece
+if upload[0].used == upload[0].size and not _flush_chunk(upload): ret false end
+end
+ret true
+end
+func _finish(upload: _Upload*): bool:
+if upload[0].used > 0 and not _flush_chunk(upload): ret false end
+ns := upload[0].ns as _Ns*
+document := bson.New().Add("_id", upload[0].key.Get("_id"))
+defer document.Free()
+document.Add("length", upload[0].length).Add("chunkSize", upload[0].size)
+document.Add("uploadDate", bson.Date { ms = time.NowMillis() })
+document.Add("filename", upload[0].name)
+if upload[0].options.handle != null:
+each key in ["contentType", "aliases", "metadata"]:
+if upload[0].options.Has(key):
+document.Add(key, upload[0].options.Get(key))
+end
+end
+end
+files := Collection { handle = ns as void* }
+if files.InsertOne(document).ok: ret true end
+client := ns[0].client as _Client*
+_copy_fault(upload[0].fault, client[0].fault)
+ret false
+end
+func _upload_file(ns: _Ns*, name: str, path: str, options: bson.Doc): Result:
+mut result := Result {}
+client := _client_of(ns)
+file := os.Open(path, "rb")
+if file == null:
+_fail(client[0].fault, "cannot open the file to upload")
+ret result
+end
+defer io.Close(file)
+mut upload := _open_upload(ns, name, options)
+buffer := mem.Allocate(_FILE_PIECE as u64)
+defer mem.Free(buffer)
+until true:
+got := fread(
+buffer, 1 as u64, _FILE_PIECE as u64, file as void*
+)
+if got == 0 as u64: break end
+if not upload.Write(buffer, got as int): break end
+end
+if upload.Ok() and ferror(file as void*) != 0:
+upload.Abort()
+_fail(client[0].fault, "could not read the file to upload")
+ret result
+end
+result.id = upload.id
+result.ok = upload.Close()
+ret result
+end
+func _new_download(): _Download*:
+download := mem.AllocateZeroed(size(_Download) as u64) as _Download*
+download[0] = _Download {}
+ret download
+end
+func _cursor_failed(download: _Download*, otherwise: str):
+if download[0].cursor.Ok():
+_fail(download[0].fault, otherwise)
+ret
+end
+why := download[0].cursor.Error()
+_fail(download[0].fault, why)
+_drop(why)
+end
+func _start_download(ns: _Ns*, download: _Download*, info: bson.Doc):
+client := ns[0].client as _Client*
+download[0].info = info
+if client[0].fault.failed:
+_copy_fault(download[0].fault, client[0].fault)
+ret
+end
+if info.Len() == 0:
+_missing(client)
+_copy_fault(download[0].fault, client[0].fault)
+ret
+end
+if not info.Get("length").IsNumber():
+_fail(download[0].fault, "the files document of this file is not valid")
+ret
+end
+download[0].length = info.Get("length").AsLong()
+download[0].size = info.Get("chunkSize").AsLong()
+if download[0].length == 0: ret end
+if download[0].length < 0 or download[0].size < 1:
+_fail(download[0].fault, "the files document of this file is not valid")
+ret
+end
+download[0].count = (download[0].length - 1) / download[0].size + 1
+filter := _matching("files_id", info.Get("_id"))
+defer filter.Free()
+order := bson.Parse(`{"sort":{"n":1}}`)
+defer order.Free()
+chunks := _chunks(ns)
+download[0].cursor = chunks.Find(filter, order)
+if not download[0].cursor.Ok(): _cursor_failed(download, "") end
+end
+func _open_download(ns: _Ns*, id: bson.Value): Download:
+download := _new_download()
+filter := _matching("_id", id)
+defer filter.Free()
+files := Collection { handle = ns as void* }
+_start_download(
+ns, download, files.FindOne(filter)
+)
+ret Download { handle = download as void* }
+end
+func _open_named(ns: _Ns*, name: str, revision: int): Download:
+download := _new_download()
+filter := bson.New().Add("filename", name)
+defer filter.Free()
+options := bson.New()
+defer options.Free()
+options.Open("sort").Add("uploadDate", revision < 0 ? -1 : 1).Close()
+options.Add("skip", revision < 0 ? -1 - revision : revision)
+files := Collection { handle = ns as void* }
+_start_download(
+ns, download, files.FindOne(filter, options)
+)
+if revision != -1 and download[0].fault.message == _NO_FILE:
+named := files.FindOne(filter)
+defer named.Free()
+client := ns[0].client as _Client*
+if not client[0].fault.failed:
+_fail(
+client[0].fault, named.Len() > 0 ? "there is no such revision of the file" : _NO_FILE
+)
+_copy_fault(download[0].fault, client[0].fault)
+end
+end
+ret Download { handle = download as void* }
+end
+func _next_chunk(download: _Download*): bool:
+if not download[0].cursor.Next():
+_cursor_failed(download, "a chunk of the file is missing")
+ret false
+end
+chunk := download[0].cursor.Current()
+if chunk.Get("n").AsLong() != download[0].n:
+_fail(download[0].fault, "a chunk of the file is missing")
+ret false
+end
+download[0].data.Free()
+download[0].data = chunk.Get("data").AsBinary()
+download[0].at = 0
+download[0].n++
+mut expected := download[0].size
+if download[0].n == download[0].count:
+expected = download[0].length - (download[0].count - 1) * download[0].size
+end
+if download[0].data.len as i64 != expected:
+_fail(download[0].fault, "a chunk of the file has the wrong size")
+ret false
+end
+if download[0].n < download[0].count: ret true end
+if download[0].cursor.Next():
+_fail(download[0].fault, "the file has more chunks than its length needs")
+ret false
+end
+if download[0].cursor.Ok(): ret true end
+_cursor_failed(download, "")
+ret false
+end
+func _read_file(download: _Download*, buffer: u8*, max: int): int:
+mut copied := 0
+until copied < max:
+if download[0].at >= download[0].data.len:
+if download[0].n >= download[0].count: break end
+if not _next_chunk(download): ret -1 end
+end
+mut piece := download[0].data.len - download[0].at
+if piece > max - copied: piece = max - copied end
+mem.Copy(
+(buffer as i64 + copied as i64) as void*,
+(download[0].data.data as i64 + download[0].at as i64) as void*,
+piece as u64
+)
+download[0].at += piece
+copied += piece
+end
+ret copied
+end
+func _write_to(download: Download, path: str, f &: _Fault): bool:
+file := os.Open(path, "wb")
+if file == null:
+_fail(f, "cannot create the downloaded file")
+ret false
+end
+state := download.handle as _Download*
+buffer := mem.Allocate(_FILE_PIECE as u64)
+defer mem.Free(buffer)
+mut done := false
+until true:
+got := download.Read(buffer, _FILE_PIECE)
+if got < 0:
+_copy_fault(f, state[0].fault)
+break
+end
+if got == 0:
+done = fflush(file as void*) == 0
+if not done: _fail(f, "could not write the downloaded file") end
+break
+end
+if fwrite(
+buffer, 1 as u64, got as u64, file as void*
+) != got as u64:
+_fail(f, "could not write the downloaded file")
+break
+end
+end
+io.Close(file)
+if not done: os.Remove(path) end
+ret done
+end
+func _replace(part: str, path: str): bool:
+if os.Move(part, path) == 0: ret true end
+if SALAM_OS_WINDOWS:
+os.Remove(path)
+if os.Move(part, path) == 0: ret true end
+end
+os.Remove(part)
+ret false
+end
+func _save(found: Download, ns: _Ns*, path: str): bool:
+mut download := found
+client := ns[0].client as _Client*
+mut failure := _Fault {}
+defer _clear_fault(failure)
+mut done := false
+if download.Ok():
+unique := bson.NewObjectId()
+suffix := unique.Hex()
+part := path + ".part-" + suffix
+done = _write_to(download, part, failure)
+if done and not _replace(part, path):
+_fail(failure, "cannot create the downloaded file")
+done = false
+end
+mem.Free(suffix as void*)
+mem.Free(part as void*)
+else:
+state := download.handle as _Download*
+_copy_fault(failure, state[0].fault)
+end
+download.Close()
+if not done: _copy_fault(client[0].fault, failure) end
+ret done
+end
+func _remove_chunks(ns: _Ns*, id: bson.Value): bool:
+filter := _matching("files_id", id)
+defer filter.Free()
+chunks := _chunks(ns)
+ret chunks.DeleteMany(filter).ok
+end
+func _remove_file(ns: _Ns*, id: bson.Value): bool:
+filter := _matching("_id", id)
+defer filter.Free()
+files := Collection { handle = ns as void* }
+removed := files.DeleteOne(filter)
+if not removed.ok: ret false end
+if not _remove_chunks(ns, id): ret false end
+if removed.deleted == 0:
+_missing(ns[0].client as _Client*)
+ret false
+end
+ret true
+end
+func _rename_file(ns: _Ns*, id: bson.Value, name: str): bool:
+filter := _matching("_id", id)
+defer filter.Free()
+change := bson.New()
+defer change.Free()
+change.Open("$set").Add("filename", name).Close()
+files := Collection { handle = ns as void* }
+renamed := files.UpdateOne(filter, change)
+if not renamed.ok: ret false end
+if renamed.matched == 0:
+_missing(ns[0].client as _Client*)
+ret false
+end
+ret true
 end
 @en "mongodb"
 @fa "مونگو"
@@ -109277,6 +110074,32 @@ handle = _cell(
 ns[0].client as _Client*, ns[0].db, name, bson.Doc {}, ns[0].session
 )
 }
+end
+@en "Bucket"
+@fa "مخزن"
+pub func Bucket(): Bucket:
+ns := this.handle as _Ns*
+ret _bucket(
+_client_of(ns), ns[0].db, ns[0].session, bson.Doc {}
+)
+end
+@en "Bucket"
+@fa "مخزن"
+pub func Bucket(options: bson.Doc): Bucket:
+ns := this.handle as _Ns*
+ret _bucket(
+_client_of(ns), ns[0].db, ns[0].session, options
+)
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc): ChangeStream:
+ret _watch(this.handle as _Ns*, false, pipeline, bson.Doc {})
+end
+@en "Watch"
+@fa "پایش"
+pub func Watch(pipeline: bson.Doc, options: bson.Doc): ChangeStream:
+ret _watch(this.handle as _Ns*, false, pipeline, options)
 end
 @en "RunCommand"
 @fa "اجرای فرمان"
@@ -109842,6 +110665,356 @@ if not again: ret false end
 end
 _copy_fault(client[0].fault, session[0].fault)
 ret false
+end
+package mongodb
+import mem
+import str
+import encoding.bson
+struct _Stream:
+pub ns: void* = null
+pub cluster: bool = false
+pub pipeline: bson.Doc = bson.Doc {}
+pub options: bson.Doc = bson.Doc {}
+pub server: void* = null
+pub session: void* = null
+pub wire: int = 0
+pub source: str = ""
+pub id: i64 = 0
+pub reply: bson.Doc = bson.Doc {}
+pub items: bson.Walker = bson.Walker {}
+pub count: int = 0
+pub taken: int = 0
+pub current: bson.Value = bson.Value {}
+pub token: bson.Doc = bson.Doc {}
+pub after: bool = false
+pub from_time: bool = false
+pub time: bson.Timestamp = bson.Timestamp {}
+pub over: bool = false
+pub fault: _Fault = _Fault {}
+end
+@en "ChangeStream"
+@fa "جریان تغییرها"
+pub struct ChangeStream:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Next"
+@fa "بعدی"
+pub func Next(): bool:
+stream := this.handle as _Stream*
+if stream == null: ret false end
+until not stream[0].over:
+if _advance(stream): ret true end
+end
+ret false
+end
+@en "TryNext"
+@fa "بعدی بی‌درنگ"
+pub func TryNext(): bool:
+stream := this.handle as _Stream*
+if stream == null or stream[0].over: ret false end
+ret _advance(stream)
+end
+@en "Current"
+@fa "جاری"
+pub func Current(): bson.Value:
+stream := this.handle as _Stream*
+if stream == null: ret bson.Value {} end
+ret stream[0].current
+end
+@en "ResumeToken"
+@fa "نشانه ازسرگیری"
+pub func ResumeToken(): bson.Doc:
+stream := this.handle as _Stream*
+if stream == null or stream[0].token.handle == null: ret bson.New() end
+ret stream[0].token.Clone()
+end
+@en "IsOpen"
+@fa "باز است"
+pub func IsOpen(): bool:
+stream := this.handle as _Stream*
+ret stream != null and not stream[0].over and (stream[0].id != 0 or stream[0].taken < stream[0].count)
+end
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+stream := this.handle as _Stream*
+ret stream != null and not stream[0].fault.failed
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+stream := this.handle as _Stream*
+if stream == null: ret str.Clone("the change stream is closed") end
+ret str.Clone(stream[0].fault.message)
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+stream := this.handle as _Stream*
+if stream == null: ret end
+_kill_stream(stream)
+stream[0].pipeline.Free()
+stream[0].options.Free()
+stream[0].reply.Free()
+stream[0].token.Free()
+_drop(stream[0].source)
+_clear_fault(stream[0].fault)
+mem.Free(this.handle)
+this.handle = null
+end
+end
+func _is_stage_option(key: str): bool:
+ret key == "fullDocument" or key == "fullDocumentBeforeChange" or key == "resumeAfter" or key == "startAfter" or key == "startAtOperationTime" or key == "showExpandedEvents"
+end
+func _is_start(key: str): bool:
+ret key == "resumeAfter" or key == "startAfter" or key == "startAtOperationTime"
+end
+func _stream_option(stream: _Stream*, key: str): bson.Value:
+if stream[0].options.handle == null: ret bson.Value {} end
+ret stream[0].options.Get(key)
+end
+func _stage(stream: _Stream*, resuming: bool): bson.Doc:
+stage := bson.New()
+stage.Open("$changeStream")
+if stream[0].cluster: stage.Add("allChangesForCluster", true) end
+placed := resuming and (stream[0].token.handle != null or stream[0].from_time)
+if stream[0].options.handle != null:
+mut fields := stream[0].options.Walk()
+until fields.Next():
+key := fields.Key()
+if _is_stage_option(key) and not (placed and _is_start(key)):
+stage.Add(key, fields.Current())
+end
+_drop(key)
+end
+end
+if placed:
+if stream[0].token.handle != null:
+stage.Add(stream[0].after ? "startAfter" : "resumeAfter", stream[0].token)
+else:
+stage.Add("startAtOperationTime", stream[0].time)
+end
+end
+stage.Close()
+ret stage
+end
+func _stream_command(stream: _Stream*, resuming: bool): bson.Doc:
+ns := stream[0].ns as _Ns*
+command := bson.New()
+if ns[0].coll.Len() > 0:
+command.Add("aggregate", ns[0].coll)
+else:
+command.Add("aggregate", 1)
+end
+stage := _stage(stream, resuming)
+defer stage.Free()
+command.OpenArray("pipeline").Push(stage)
+mut stages := stream[0].pipeline.Walk()
+until stages.Next():
+command.Push(stages.Current())
+end
+command.Close()
+if stream[0].options.handle != null:
+mut fields := stream[0].options.Walk()
+until fields.Next():
+key := fields.Key()
+if not _is_stage_option(key) and key != "batchSize" and key != "maxAwaitTimeMS":
+command.Add(key, fields.Current())
+end
+_drop(key)
+end
+end
+command.Open("cursor")
+batch := _stream_option(stream, "batchSize")
+if batch.Exists(): command.Add("batchSize", batch) end
+command.Close()
+ret command
+end
+func _keep_token(stream: _Stream*, token: bson.Value):
+kept := token.AsDoc()
+stream[0].token.Free()
+stream[0].token = kept
+end
+func _stream_batch(stream: _Stream*, field: str):
+client := (stream[0].ns as _Ns*)[0].client as _Client*
+stream[0].reply.Free()
+stream[0].reply = _answer(client)
+stream[0].id = stream[0].reply.Get("cursor.id").AsLong()
+batch := stream[0].reply.Get(field)
+stream[0].count = batch.Len()
+stream[0].taken = 0
+stream[0].items = batch.Walk()
+stream[0].current = bson.Value {}
+last := stream[0].reply.Get("cursor.postBatchResumeToken")
+if stream[0].count == 0 and last.Exists(): _keep_token(stream, last) end
+end
+func _open_stream(stream: _Stream*, resuming: bool): bool:
+ns := stream[0].ns as _Ns*
+command := _stream_command(stream, resuming)
+client := _client_of(ns)
+if not _run(client, ns[0].db, command):
+_copy_fault(stream[0].fault, client[0].fault)
+stream[0].id = 0
+stream[0].over = true
+ret false
+end
+stream[0].server = client[0].used
+stream[0].session = client[0].active
+s := stream[0].server as _Server*
+stream[0].wire = s[0].conn != null ? (s[0].conn as _Conn*)[0].wire : 0
+_stream_batch(stream, "cursor.firstBatch")
+full := stream[0].reply.Get("cursor.ns").AsString()
+dot := str.IndexOf(full, ".")
+_drop(stream[0].source)
+stream[0].source = _keep(full.Substr(dot + 1, full.Len() - dot - 1))
+mem.Free(full as void*)
+if not resuming and stream[0].count == 0 and not stream[0].reply.Has(
+"cursor.postBatchResumeToken"
+) and not _stream_option(stream, "resumeAfter").Exists() and not _stream_option(
+stream, "startAfter"
+).Exists() and not _stream_option(stream, "startAtOperationTime").Exists():
+when := stream[0].reply.Get("operationTime")
+if when.Exists():
+stream[0].time = when.AsTimestamp()
+stream[0].from_time = true
+end
+end
+ret true
+end
+func _kill_stream(stream: _Stream*):
+if stream[0].id == 0: ret end
+client := (stream[0].ns as _Ns*)[0].client as _Client*
+command := bson.New().Add("killCursors", stream[0].source)
+command.OpenArray("cursors").Push(stream[0].id).Close()
+mut before := _Fault {}
+defer _clear_fault(before)
+_copy_fault(before, client[0].fault)
+_send_to(
+client,
+stream[0].server,
+(stream[0].ns as _Ns*)[0].db,
+command,
+stream[0].session as _Session*,
+0 as i64,
+false
+)
+_copy_fault(client[0].fault, before)
+stream[0].id = 0
+end
+func _resumable_code(code: int): bool:
+ret code == 6 or code == 7 or code == 89 or code == 91 or code == 189 or code == 262 or code == 9001 or code == 10107 or code == 11600 or code == 11602 or code == 13435 or code == 13436 or code == 63 or code == 150 or code == 13388 or code == 234 or code == 133
+end
+func _can_resume(stream: _Stream*, client: _Client*): bool:
+reply := client[0].reply
+if reply.handle == null or reply.Get("ok").AsDouble() == 1.0: ret reply.handle == null end
+code := client[0].fault.code
+if code == 43: ret true end
+if stream[0].wire >= 9: ret _labelled(client, "ResumableChangeStreamError") end
+ret _resumable_code(code)
+end
+func _more_changes(stream: _Stream*): bool:
+ns := stream[0].ns as _Ns*
+client := _client_of(ns)
+session := stream[0].session as _Session*
+if session != null and session[0].ended:
+_fail(stream[0].fault, "the session has ended")
+stream[0].id = 0
+stream[0].over = true
+ret false
+end
+command := bson.New().Add("getMore", stream[0].id).Add("collection", stream[0].source)
+batch := _stream_option(stream, "batchSize")
+if batch.Exists(): command.Add("batchSize", batch) end
+wait := _stream_option(stream, "maxAwaitTimeMS").AsLong()
+if wait > 0: command.Add("maxTimeMS", wait) end
+comment := _stream_option(stream, "comment")
+if comment.Exists() and stream[0].wire >= 9: command.Add("comment", comment) end
+client[0].await_ms = wait > 1000 ? wait as int : 1000
+sent := _send_to(
+client, stream[0].server, ns[0].db, command, session, 0 as i64, true
+)
+client[0].await_ms = 0
+if sent:
+_stream_batch(stream, "cursor.nextBatch")
+ret true
+end
+_copy_fault(stream[0].fault, client[0].fault)
+busy := session != null and (session[0].state == _STARTING or session[0].state == _IN_PROGRESS)
+if busy or not _can_resume(stream, client):
+_kill_stream(stream)
+stream[0].over = true
+ret false
+end
+if _changed_role(_server_code(client[0].reply)):
+s := stream[0].server as _Server*
+s[0].kind = _UNKNOWN
+end
+client[0].last_scan = 0
+_kill_stream(stream)
+if not _open_stream(stream, true): ret false end
+_clear_fault(stream[0].fault)
+_clear_fault(client[0].fault)
+ret true
+end
+func _advance(stream: _Stream*): bool:
+mut asked := false
+until true:
+if stream[0].items.Next():
+event := stream[0].items.Current()
+stream[0].taken++
+id := event.Get("_id")
+if not id.Exists():
+_fail(
+stream[0].fault, "cannot resume the change stream: the event has no _id"
+)
+client := (stream[0].ns as _Ns*)[0].client as _Client*
+_copy_fault(client[0].fault, stream[0].fault)
+_kill_stream(stream)
+stream[0].current = bson.Value {}
+stream[0].over = true
+ret false
+end
+last := stream[0].reply.Get("cursor.postBatchResumeToken")
+if stream[0].taken == stream[0].count and last.Exists():
+_keep_token(stream, last)
+else:
+_keep_token(stream, id)
+end
+stream[0].after = false
+stream[0].current = event
+ret true
+end
+if stream[0].id == 0:
+stream[0].over = true
+break
+end
+if asked: break end
+asked = true
+if not _more_changes(stream): break end
+end
+stream[0].current = bson.Value {}
+ret false
+end
+func _watch(ns: _Ns*, cluster: bool, pipeline: bson.Doc, options: bson.Doc): ChangeStream:
+stream := mem.AllocateZeroed(size(_Stream) as u64) as _Stream*
+stream[0] = _Stream { ns = ns as void*, cluster = cluster }
+client := _client_of(ns)
+if not _usable(client, pipeline, "pipeline") or not _usable_options(client, options):
+_copy_fault(stream[0].fault, client[0].fault)
+stream[0].over = true
+ret ChangeStream { handle = stream as void* }
+end
+stream[0].pipeline = pipeline.Clone()
+if options.handle != null:
+stream[0].options = options.Clone()
+mut token := options.Get("startAfter")
+if token.Exists(): stream[0].after = true end
+if not token.Exists(): token = options.Get("resumeAfter") end
+if token.Exists(): stream[0].token = token.AsDoc() end
+end
+_open_stream(stream, false)
+ret ChangeStream { handle = stream as void* }
 end
 package mongodb
 import mem

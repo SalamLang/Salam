@@ -1,0 +1,150 @@
+package lexer
+
+include tok "../token.salam"
+
+func head_line_end(L &: Lx, from: int): int:
+    mut i := from
+    until i < L.n and byte_at(L.s, i) != 10:
+        i++
+    end
+    ret i
+end
+
+func head_owner(L &: Lx): bool:
+    mut p := L.pos
+    if lx_eq_at(L, p, "pub "):
+        p += 4
+    end
+    if not lx_eq_at(L, p, "struct ") and not lx_eq_at(L, p, "impl "):
+        ret false
+    end
+    stop := head_line_end(L, p)
+    until p < stop:
+        if byte_at(L.s, p) == 60:
+            ret false
+        end
+        p++
+    end
+    ret true
+end
+
+// head_begin notes that the next token starts a function whose body may be
+// left out: at the margin or directly in a plain struct or impl, not generic.
+func head_begin(L &: Lx):
+    if L.fn_on and L.last == tok.TK_STMT_END:
+        L.fn_on = false
+    end
+    if (L.col != 1 and L.col != 5) or L.group_depth != 0:
+        ret
+    end
+    if L.col == 1:
+        L.fn_owner = head_owner(L)
+    else not L.fn_owner or not lx_eq_at(L, L.pos - 4, "    "):
+        ret
+    end
+    mut p := L.pos
+    if lx_eq_at(L, p, "pub "):
+        p += 4
+    end
+    if not lx_eq_at(L, p, "func "):
+        ret
+    end
+    p += 5
+    if p >= L.n or not is_ident_start(byte_at(L.s, p)):
+        ret
+    end
+    until p < L.n and is_ident_cont(byte_at(L.s, p)):
+        p++
+    end
+    if p >= L.n or (byte_at(L.s, p) != 40 and byte_at(L.s, p) != 58):
+        ret
+    end
+    L.fn_on = true
+    L.fn_typed = false
+    L.fn_indent = L.col - 1
+end
+
+// head_returns reports a 'ret' with a value in one line of a body. A function
+// that names no result type gets one from it, so its body has to be read.
+func head_returns(L &: Lx, from: int, stop: int): bool:
+    mut i := from
+    until i + 3 < stop:
+        if byte_at(L.s, i) == 114 and lx_eq_at(L, i, "ret") and not is_ident_cont(byte_at(L.s, i - 1)) and
+            not is_ident_cont(byte_at(L.s, i + 3)):
+            mut j := i + 3
+            until j < stop and (byte_at(L.s, j) == 32 or byte_at(L.s, j) == 13):
+                j++
+            end
+            if j < stop and not lx_eq_at(L, j, "end") and not lx_eq_at(L, j, "else"):
+                ret true
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+// head_stop finds the line with the 'end' of the body, or -1 when a line
+// stands further out than the body should, so the layout says nothing.
+func head_stop(L &: Lx, from: int, lines &: int): int:
+    mut p := head_line_end(L, from) + 1
+    lines = 1
+    until p < L.n:
+        stop := head_line_end(L, p)
+        mut q := p
+        until q < stop and byte_at(L.s, q) == 32:
+            q++
+        end
+        blank := q == stop or byte_at(L.s, q) == 13
+        if not blank and q - p <= L.fn_indent:
+            if q - p == L.fn_indent and lx_eq_at(L, q, "end") and
+                (q + 3 >= L.n or not is_ident_cont(byte_at(L.s, q + 3))):
+                ret p
+            end
+            ret -1
+        end
+        if not blank and (byte_at(L.s, q) == 9 or (not L.fn_typed and head_returns(L, q, stop))):
+            ret -1
+        end
+        p = stop + 1
+        lines++
+    end
+    ret -1
+end
+
+// head_colon jumps over the body when the last token was the ':' before it.
+// That is the first ':' outside brackets when the line ends there, else the
+// second one, after the result type. Code on the same line is lexed as usual.
+func head_colon(L &: Lx):
+    if not L.fn_on or L.group_depth != 0:
+        ret
+    end
+    if L.last != tok.TK_COLON:
+        if L.fn_typed and tok.IsKeyword(L.last) and L.last != tok.TK_KW_FUNC and
+            L.last != tok.TK_KW_THROW:
+            L.fn_on = false
+        end
+        ret
+    end
+    mut p := L.pos
+    until p < L.n and (byte_at(L.s, p) == 32 or byte_at(L.s, p) == 13):
+        p++
+    end
+    if p < L.n and byte_at(L.s, p) != 10:
+        L.fn_on = not L.fn_typed
+        L.fn_typed = true
+        ret
+    end
+    L.fn_on = false
+    mut lines := 0
+    stop := head_stop(L, L.pos, lines)
+    if stop < 0:
+        ret
+    end
+    L.skipped.Push(tok.SkippedBody {
+        at = L.toks.Len() - 1, off = L.pos, line = L.line, col = L.col, stop = stop
+    })
+    L.pos = stop
+    L.line += lines
+    L.col = 1
+end

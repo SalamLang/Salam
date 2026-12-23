@@ -1,0 +1,762 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include lp "../langpack.salam"
+
+const RX_WIDEN := 4
+const RX_LOG_MAX := 100000
+
+mut g_rx := Rx {}
+
+pub struct Rx:
+    pub on: bool = false
+    pub quiet: bool = false
+    pub cur: int = -1
+    pub idx: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub decl: Vector<int> = Vector {}
+    pub own: Vector<int> = Vector {}
+    pub sig: Vector<int> = Vector {}
+    pub inside: Vector<bool> = Vector {}
+    pub called: Vector<bool> = Vector {}
+    pub top: Vector<bool> = Vector {}
+    pub ups: Vector<int> = Vector {}
+    pub off: Vector<int> = Vector {}
+    pub np: Vector<int> = Vector {}
+    pub base: Vector<RgV> = Vector {}
+    pub moff: Vector<int> = Vector {}
+    pub mat: Vector<RgV> = Vector {}
+    pub gives: Vector<bool> = Vector {}
+    pub out: Vector<RgV> = Vector {}
+    pub outs: Vector<int> = Vector {}
+    pub lost: Vector<bool> = Vector {}
+    pub fixed: Vector<int> = Vector {}
+    pub outm: Vector<RgV> = Vector {}
+    pub queue: Vector<int> = Vector {}
+    pub queued: Vector<bool> = Vector {}
+    pub edges: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
+    pub from: Vector<int> = Vector {}
+    pub to: Vector<int> = Vector {}
+    pub seen: HashMap<int, bool> = HashMap {} as HashMap<int, bool>
+    pub log: Vector<int> = Vector {}
+    pub depth: int = 0
+    pub spilled: bool = false
+end
+
+func rx_active(): bool:
+    ret g_rx.on
+end
+
+func rx_quiet(): bool:
+    ret g_rx.on and g_rx.quiet
+end
+
+func rx_killed(c: int):
+    if not g_rx.on or g_rx.depth == 0:
+        ret
+    end
+    if g_rx.log.Len() >= RX_LOG_MAX:
+        g_rx.spilled = true
+        ret
+    end
+    g_rx.log.Push(c)
+end
+
+func rx_enter(): int:
+    if not g_rx.on:
+        ret 0
+    end
+    if g_rx.depth == 0:
+        g_rx.log.Clear()
+        g_rx.spilled = false
+    end
+    g_rx.depth++
+    ret g_rx.log.Len()
+end
+
+func rx_leave():
+    if g_rx.on:
+        g_rx.depth--
+    end
+end
+
+func rx_was_killed(c: int, from: int): bool:
+    if g_rx.spilled:
+        ret true
+    end
+    repeat g_rx.log.Len() in i:
+        if i >= from and g_rx.log.Get(i) == c:
+            ret true
+        end
+    end
+    ret false
+end
+
+func rx_add(k: int):
+    if not g_rx.queued.Get(k):
+        g_rx.queued.Set(k, true)
+        g_rx.queue.Push(k)
+    end
+end
+
+func rx_plain(v: RgV): RgV:
+    mut w := RgV {}
+    if v.big == 0:
+        w.lo = v.lo
+        w.hlo = v.hlo
+        w.hi = v.hi
+        w.hhi = v.hhi
+    end
+    ret w
+end
+
+func rx_known(ts: str): bool:
+    ret rg_int_ts(ts) or (rg_lenful_ts(ts) and rg_arr_len(ts) < 0)
+end
+
+func rx_size(v: RgV): RgV:
+    mut w := RgV {}
+    if not v.bytes:
+        w.nlo = v.nlo
+        w.hnlo = v.hnlo
+        w.nhi = v.nhi
+        w.hnhi = v.hnhi
+    end
+    ret w
+end
+
+func rx_soften(o: RgV, nw: RgV): RgV:
+    mut v := rg_widen(o, nw)
+    if not v.hlo and o.hlo and nw.hlo and o.lo > 0 and nw.lo >= 0:
+        v.lo = 0 as i64
+        v.hlo = true
+    end
+    if not v.hnlo and o.hnlo and nw.hnlo and o.nlo > 1 and nw.nlo >= 1:
+        v.nlo = 1 as i64
+        v.hnlo = true
+    end
+    if v.hs < 0 and o.hs >= 0 and o.hs == nw.hs and o.hoff < nw.hoff and nw.hoff <= 0:
+        v.hs = nw.hs
+        v.hoff = nw.hoff < 0 ? -1 as i64 : 0 as i64
+    end
+    if v.ls < 0 and o.ls >= 0 and o.ls == nw.ls and o.loff > nw.loff and nw.loff >= 0:
+        v.ls = nw.ls
+        v.loff = 0 as i64
+    end
+    ret v
+end
+
+func rx_merge(old: RgV, nw: RgV, ups: int): RgV:
+    j := rg_join(old, nw)
+    ret ups >= RX_WIDEN ? rx_soften(old, j) : j
+end
+
+func rx_fits(from: str, into: str): bool:
+    mut flo := 0 as i64
+    mut fhi := 0 as i64
+    mut tlo := 0 as i64
+    mut top_hi := 0 as i64
+    ret cv_int_range(from, flo, fhi) and cv_int_range(into, tlo, top_hi) and flo >= tlo and fhi <= top_hi
+end
+
+func rx_pair(iv: RgV, slot: int, size: RgV): RgV:
+    mut m := RgV {}
+    if iv.big != 0:
+        ret m
+    end
+    if slot >= 0 and iv.hs == slot:
+        m.hs = 0
+        m.hoff = iv.hoff
+    end
+    low := size.hnlo ? size.nlo : 0 as i64
+    if iv.hhi and sub_ok(iv.hi, low) and (m.hs < 0 or iv.hi - low < m.hoff):
+        m.hs = 0
+        m.hoff = iv.hi - low
+    end
+    if slot >= 0 and iv.ls == slot:
+        m.ls = 0
+        m.loff = iv.loff
+    end
+    if iv.hlo and size.hnhi and sub_ok(iv.lo, size.nhi) and (m.ls < 0 or iv.lo - size.nhi > m.loff):
+        m.ls = 0
+        m.loff = iv.lo - size.nhi
+    end
+    ret m
+end
+
+func rx_param_ts(s &: Sema, k: int, i: int): str:
+    sid := g_rx.sig.Get(k)
+    if sid == 0 or i >= sig_at(s, sid).params.Len():
+        ret ""
+    end
+    ret type_to_string(s, sig_at(s, sid).params.Get(i))
+end
+
+func rx_spoil(k: int):
+    if g_rx.inside.Get(k) and not g_rx.top.Get(k):
+        g_rx.top.Set(k, true)
+        rx_add(k)
+    end
+end
+
+func rx_arg_size(r &: Rg, a &: at.Ast, arg: int, v: RgV, from: int): RgV:
+    alen := rg_arr_len(at.At(a, arg).type_str)
+    if alen >= 0:
+        ret rg_len_exact(alen)
+    end
+    k := rg_node_slot(r, a, arg)
+    if k < 0 and (at.At(a, arg).ref_arg or at.KindOf(a, arg) == at.AST_MEMBER or at.KindOf(a, arg) == at.AST_IDENTIFIER):
+        ret RgV {}
+    end
+    if k >= 0 and rx_was_killed(k, from):
+        ret RgV {}
+    end
+    ret rx_size(v)
+end
+
+func rx_arg_slot(r &: Rg, a &: at.Ast, arg: int, from: int): int:
+    k := rg_node_slot(r, a, arg)
+    ret k >= 0 and not rx_was_killed(k, from) ? k : -1
+end
+
+func rx_site(
+    s &: Sema, r &: Rg, a &: at.Ast, nid: int, av &: Vector<RgV>, from: int
+):
+    if not g_rx.on or g_rx.cur < 0:
+        ret
+    end
+    d := su_call_decl(s, nid)
+    if d == 0 or not g_rx.idx.Has(d):
+        ret
+    end
+    k := g_rx.idx.Get(d)
+    if g_rx.sig.Get(k) != 0 and rx_known(at.At(a, nid).type_str):
+        key := co.Share(str.FromInt(k as i64) + "," + str.FromInt(g_rx.cur as i64))
+        if not g_rx.edges.Has(key):
+            g_rx.edges.Put(key, true)
+            g_rx.from.Push(g_rx.cur)
+            g_rx.to.Push(k)
+        end
+    end
+    g_rx.seen.Put(nid, true)
+    if not g_rx.inside.Get(k) or g_rx.top.Get(k):
+        ret
+    end
+    np := g_rx.np.Get(k)
+    if av.Len() != np:
+        rx_spoil(k)
+        ret
+    end
+    first := not g_rx.called.Get(k)
+    ups := g_rx.ups.Get(k)
+    mut changed := first
+    repeat np in i:
+        arg := at.Child(a, nid, i)
+        p := rg_param_at(a, d, i)
+        ats := at.At(a, arg).type_str
+        mut b := RgV {}
+        mut good := false
+        if rg_int_ts(ats) and not at.At(a, p).is_ref and rx_fits(ats, rx_param_ts(s, k, i)):
+            b = rx_plain(av.Get(i))
+            good = true
+        else rg_lenful_ts(ats):
+            b = rx_arg_size(r, a, arg, av.Get(i), from)
+            b.nul = 0
+            b.why = 0
+        end
+        at0 := g_rx.off.Get(k) + i
+        old := g_rx.base.Get(at0)
+        nw := first ? b : rx_merge(old, b, ups)
+        if first or not rg_same(old, nw):
+            changed = true
+            g_rx.base.Set(at0, nw)
+        end
+        repeat np in j:
+            mut m := RgV {}
+            if good and i != j:
+                other := at.Child(a, nid, j)
+                if rg_lenful_ts(at.At(a, other).type_str):
+                    m = rx_pair(
+                        av.Get(i), rx_arg_slot(r, a, other, from), rx_arg_size(r, a, other, av.Get(j), from)
+                    )
+                end
+            end
+            at1 := g_rx.moff.Get(k) + i * np + j
+            old1 := g_rx.mat.Get(at1)
+            nw1 := first ? m : rx_merge(old1, m, ups)
+            if first or not rg_same(old1, nw1):
+                changed = true
+                g_rx.mat.Set(at1, nw1)
+            end
+        end
+    end
+    if changed:
+        g_rx.called.Set(k, true)
+        g_rx.ups.Set(k, ups + 1)
+        rx_add(k)
+    end
+end
+
+func rx_named(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if k == at.AST_IDENTIFIER and n.ref_arg and str.Equals(n.name, name):
+        ret true
+    end
+    if (k == at.AST_ASSIGN or k == at.AST_INCDEC) and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, n.a).name, name):
+        ret true
+    end
+    if k != at.AST_IDENTIFIER and k != at.AST_MEMBER and k != at.AST_CALL and k != at.AST_LITERAL and
+        k != at.AST_FIELD_INIT and k != at.AST_TYPE and str.Equals(n.name, name):
+        ret true
+    end
+    if k == at.AST_EACH and n.c != 0 and str.Equals(at.At(a, n.c).name, name):
+        ret true
+    end
+    if rx_named(a, n.a, name) or rx_named(a, n.b, name) or rx_named(a, n.c, name) or rx_named(a, n.d, name):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if rx_named(a, at.Child(a, nid, i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rx_fixed_text(s &: Sema, a &: at.Ast, k: int, j: int): bool:
+    at0 := g_rx.off.Get(k) + j
+    if g_rx.fixed.Get(at0) < 0:
+        d := g_rx.decl.Get(k)
+        p := rg_param_at(a, d, j)
+        same := p != 0 and not at.At(a, p).is_ref and str.Equals(rx_param_ts(s, k, j), "str") and
+            not rx_named(a, at.At(a, d).a, at.At(a, p).name)
+        g_rx.fixed.Set(at0, same ? 1 : 0)
+    end
+    ret g_rx.fixed.Get(at0) == 1
+end
+
+func rx_return(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, v: RgV):
+    if not g_rx.on or g_rx.cur < 0:
+        ret
+    end
+    k := g_rx.cur
+    if g_rx.lost.Get(k):
+        ret
+    end
+    first := not g_rx.gives.Get(k)
+    ups := g_rx.outs.Get(k)
+    mut changed := first
+    mut b := rx_plain(v)
+    size := rx_size(v)
+    b.nlo = size.nlo
+    b.hnlo = size.hnlo
+    b.nhi = size.nhi
+    b.hnhi = size.hnhi
+    old := g_rx.out.Get(k)
+    nw := first ? b : rx_merge(old, b, ups)
+    if first or not rg_same(old, nw):
+        changed = true
+        g_rx.out.Set(k, nw)
+    end
+    repeat g_rx.np.Get(k) in j:
+        mut m := RgV {}
+        if rx_fixed_text(s, a, k, j):
+            sl := rg_slot(r, at.At(a, rg_param_at(a, g_rx.decl.Get(k), j)).name)
+            m = rx_pair(v, sl, sl >= 0 ? rx_size(st.v.Get(sl)) : RgV {})
+        end
+        at0 := g_rx.off.Get(k) + j
+        old1 := g_rx.outm.Get(at0)
+        nw1 := first ? m : rx_merge(old1, m, ups)
+        if first or not rg_same(old1, nw1):
+            changed = true
+            g_rx.outm.Set(at0, nw1)
+        end
+    end
+    if changed:
+        g_rx.gives.Set(k, true)
+        g_rx.outs.Set(k, ups + 1)
+        repeat g_rx.to.Len() in e:
+            if g_rx.to.Get(e) == k:
+                rx_add(g_rx.from.Get(e))
+            end
+        end
+    end
+end
+
+func rx_result(
+    s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int, res: RgV, from: int
+): RgV:
+    if not g_rx.on or not st.live or not rx_known(at.At(a, nid).type_str):
+        ret res
+    end
+    d := su_call_decl(s, nid)
+    if d == 0 or not g_rx.idx.Has(d):
+        ret res
+    end
+    k := g_rx.idx.Get(d)
+    owner := vf_receiver(s, a, nid)
+    if g_rx.sig.Get(k) == 0 or (owner != 0 and str.StartsWith(at.At(a, owner).type_str, "dyn ")):
+        ret res
+    end
+    if not g_rx.gives.Get(k):
+        st.live = false
+        ret res
+    end
+    mut v := g_rx.out.Get(k)
+    v.nul = res.nul
+    v.why = res.why
+    if res.hnlo and not res.bytes and (not v.hnlo or res.nlo > v.nlo):
+        v.nlo = res.nlo
+        v.hnlo = true
+    end
+    if res.hnhi and not res.bytes and (not v.hnhi or res.nhi < v.nhi):
+        v.nhi = res.nhi
+        v.hnhi = true
+    end
+    if g_rx.np.Get(k) != at.ChildCount(a, nid):
+        ret v
+    end
+    repeat g_rx.np.Get(k) in j:
+        m := g_rx.outm.Get(g_rx.off.Get(k) + j)
+        sl := m.hs >= 0 or m.ls >= 0 ? rx_arg_slot(r, a, at.Child(a, nid, j), from) : -1
+        if sl >= 0 and m.hs >= 0 and (v.hs < 0 or m.hoff < v.hoff):
+            v.hs = sl
+            v.hoff = m.hoff
+        end
+        if sl >= 0 and m.ls >= 0 and (v.ls < 0 or m.loff > v.loff):
+            v.ls = sl
+            v.loff = m.loff
+        end
+    end
+    ret v
+end
+
+func rx_entry(r &: Rg, a &: at.Ast, st &: RgSt, k: int):
+    if not g_rx.inside.Get(k) or g_rx.top.Get(k):
+        ret
+    end
+    d := g_rx.decl.Get(k)
+    np := g_rx.np.Get(k)
+    repeat np in i:
+        sl := rg_slot(r, at.At(a, rg_param_at(a, d, i)).name)
+        if sl < 0:
+            continue
+        end
+        mut v := g_rx.base.Get(g_rx.off.Get(k) + i)
+        repeat np in j:
+            m := g_rx.mat.Get(g_rx.moff.Get(k) + i * np + j)
+            sj := rg_slot(r, at.At(a, rg_param_at(a, d, j)).name)
+            if sj >= 0 and m.hs >= 0 and (v.hs < 0 or m.hoff < v.hoff):
+                v.hs = sj
+                v.hoff = m.hoff
+            end
+            if sj >= 0 and m.ls >= 0 and (v.ls < 0 or m.loff > v.loff):
+                v.ls = sj
+                v.loff = m.loff
+            end
+        end
+        st.v.Set(sl, v)
+    end
+end
+
+func rx_unknown_result(k: int):
+    if g_rx.lost.Get(k):
+        ret
+    end
+    g_rx.lost.Set(k, true)
+    g_rx.gives.Set(k, true)
+    g_rx.out.Set(k, RgV {})
+    repeat g_rx.np.Get(k) in j:
+        g_rx.outm.Set(g_rx.off.Get(k) + j, RgV {})
+    end
+    repeat g_rx.to.Len() in e:
+        if g_rx.to.Get(e) == k:
+            rx_add(g_rx.from.Get(e))
+        end
+    end
+end
+
+func rx_go(s &: Sema, a &: at.Ast, k: int): bool:
+    d := g_rx.decl.Get(k)
+    i := g_rx.own.Get(k)
+    s.file = s.own_file.Get(i)
+    s.global = s.own_glob.Get(i)
+    s.in_derive = s.own_derive.Get(i)
+    mut r := Rg {}
+    if not rg_setup(s, r, a, d):
+        rg_free_ctx(r)
+        ret false
+    end
+    mut st := rg_st_new(r.names.Len(), true)
+    rx_entry(r, a, st, k)
+    r.report = true
+    r.certain = false
+    r.mute = true
+    g_rx.cur = k
+    g_rx.depth = 0
+    rg_stmt(s, r, a, st, at.At(a, d).a)
+    if st.live:
+        rx_unknown_result(k)
+    end
+    g_rx.cur = -1
+    done := r.budget > 0
+    rg_st_free(st)
+    rg_free_ctx(r)
+    ret done
+end
+
+func rx_sites(s &: Sema, a &: at.Ast, nid: int, k: int, calls &: Vector<int>, owners &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_CALL:
+        d := su_call_decl(s, nid)
+        if d != 0 and g_rx.idx.Has(d):
+            calls.Push(nid)
+            owners.Push(k)
+        end
+    end
+    rx_sites(s, a, n.a, k, calls, owners)
+    rx_sites(s, a, n.b, k, calls, owners)
+    rx_sites(s, a, n.c, k, calls, owners)
+    rx_sites(s, a, n.d, k, calls, owners)
+    repeat at.ChildCount(a, nid) in i:
+        rx_sites(s, a, at.Child(a, nid, i), k, calls, owners)
+    end
+end
+
+func rx_nodes(a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    if g_rg_ix.Has(nid):
+        out.Push(nid)
+    end
+    n := at.At(a, nid)
+    rx_nodes(a, n.a, out)
+    rx_nodes(a, n.b, out)
+    rx_nodes(a, n.c, out)
+    rx_nodes(a, n.d, out)
+    repeat at.ChildCount(a, nid) in i:
+        rx_nodes(a, at.Child(a, nid, i), out)
+    end
+end
+
+func rx_private(s &: Sema, a &: at.Ast, fnid: int): bool:
+    n := at.At(a, fnid)
+    if n.is_pub or n.is_extern or n.is_variadic or n.synthetic or str.Len(n.name) == 0:
+        ret false
+    end
+    if str.Equals(n.name, "main") or str.Equals(n.name, lp.EntryFor(s.lang)):
+        ret false
+    end
+    sym := scope_lookup_local(s, s.global, n.name)
+    if sym == 0 or sym_at(s, sym).kind != SYM_FUNC or sym_at(s, sym).decl != fnid or sym_at(s, sym).is_pub:
+        ret false
+    end
+    ret at.TestFuncKind(a, fnid) == 0 and not sema_is_test_hook(a, fnid) and
+        not sema_is_component_name(s, a, n.name)
+end
+
+func rx_register(s &: Sema, a &: at.Ast, i: int):
+    fnid := s.own_fns.Get(i)
+    if at.At(a, fnid).a == 0 or g_rx.idx.Has(fnid):
+        ret
+    end
+    k := g_rx.decl.Len()
+    np := rg_param_count(a, fnid)
+    g_rx.idx.Put(fnid, k)
+    g_rx.decl.Push(fnid)
+    g_rx.own.Push(i)
+    g_rx.sig.Push(0)
+    s.global = s.own_glob.Get(i)
+    g_rx.inside.Push(np > 0 and rx_private(s, a, fnid))
+    g_rx.called.Push(false)
+    g_rx.top.Push(false)
+    g_rx.ups.Push(0)
+    g_rx.off.Push(g_rx.base.Len())
+    g_rx.np.Push(np)
+    g_rx.moff.Push(g_rx.mat.Len())
+    g_rx.gives.Push(false)
+    g_rx.out.Push(RgV {})
+    g_rx.outs.Push(0)
+    g_rx.lost.Push(false)
+    g_rx.queued.Push(false)
+    repeat np:
+        g_rx.base.Push(RgV {})
+        g_rx.outm.Push(RgV {})
+        g_rx.fixed.Push(-1)
+    end
+    repeat np * np:
+        g_rx.mat.Push(RgV {})
+    end
+end
+
+func rx_taint_names(a &: at.Ast, calls &: Vector<int>):
+    mut names := HashMap {} as HashMap<str, int>
+    repeat g_rx.decl.Len() in k:
+        if g_rx.inside.Get(k):
+            name := at.At(a, g_rx.decl.Get(k)).name
+            if names.Has(name):
+                rx_spoil(k)
+                rx_spoil(names.Get(name))
+            else:
+                names.Put(name, k)
+            end
+        end
+    end
+    mut known := HashMap {} as HashMap<int, bool>
+    each c in calls:
+        known.Put(at.At(a, c).a, true)
+    end
+    mut last := ""
+    mut last_std := false
+    repeat at.Count(a) in nid:
+        if nid > 0:
+            n := at.At(a, nid)
+            if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_FUNC_ADDR or n.kind == at.AST_MEMBER) and
+                str.Len(n.name) > 0 and names.Has(n.name) and not known.Has(nid):
+                if not str.Equals(n.src_file, last):
+                    last = n.src_file
+                    last_std = str.Len(last) > 0 and pkg_in_stdlib(last)
+                end
+                if not last_std:
+                    rx_spoil(names.Get(n.name))
+                end
+            end
+        end
+    end
+    names.Free()
+    known.Free()
+end
+
+func rx_solve(s &: Sema, a &: at.Ast, calls &: Vector<int>, owners &: Vector<int>): bool:
+    mut left := 60 * g_rx.decl.Len() + 200
+    mut busy := true
+    until busy:
+        mut head := 0
+        until head < g_rx.queue.Len():
+            k := g_rx.queue.Get(head)
+            head++
+            g_rx.queued.Set(k, false)
+            left--
+            if left <= 0:
+                ret false
+            end
+            if not rx_go(s, a, k):
+                rx_unknown_result(k)
+                repeat owners.Len() in i:
+                    if owners.Get(i) == k:
+                        rx_spoil(g_rx.idx.Get(su_call_decl(s, calls.Get(i))))
+                    end
+                end
+            end
+        end
+        g_rx.queue.Clear()
+        repeat calls.Len() in c:
+            if not g_rx.seen.Has(calls.Get(c)):
+                rx_spoil(g_rx.idx.Get(su_call_decl(s, calls.Get(c))))
+            end
+        end
+        repeat g_rx.decl.Len() in d:
+            if g_rx.inside.Get(d) and not g_rx.called.Get(d):
+                rx_spoil(d)
+            end
+        end
+        busy = g_rx.queue.Len() > 0
+    end
+    ret true
+end
+
+func rx_settle(s &: Sema, a &: at.Ast, k: int):
+    mut nodes := Vector {} as Vector<int>
+    mut was := Vector {} as Vector<int>
+    rx_nodes(a, at.At(a, g_rx.decl.Get(k)).a, nodes)
+    mut open := false
+    each nid in nodes:
+        m := g_rg_ix.Get(nid)
+        was.Push(m)
+        open = open or m != 0
+    end
+    if open:
+        each nid in nodes:
+            g_rg_ix.Remove(nid)
+        end
+        whole := rx_go(s, a, k)
+        repeat nodes.Len() in i:
+            nid := nodes.Get(i)
+            now := g_rg_ix.Has(nid) ? g_rg_ix.Get(nid) : (whole ? 0 : 3)
+            g_rg_ix.Put(nid, now & was.Get(i))
+        end
+    end
+    nodes.Free()
+    was.Free()
+end
+
+pub func SemaCallFacts(s &: Sema, a &: at.Ast, start: int, total: int):
+    if g_sm_strict == 0 or g_sm_ranges == 0 or not s.lints:
+        ret
+    end
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    g_rx = Rx {}
+    repeat total - start in i:
+        if not pkg_in_stdlib(s.own_file.Get(start + i)):
+            rx_register(s, a, start + i)
+        end
+    end
+    repeat s.sigs.Len() in g:
+        d := sig_at(s, g).decl
+        if g > 0 and d != 0 and g_rx.idx.Has(d):
+            g_rx.sig.Set(g_rx.idx.Get(d), g)
+        end
+    end
+    mut calls := Vector {} as Vector<int>
+    mut owners := Vector {} as Vector<int>
+    repeat g_rx.decl.Len() in k:
+        rx_sites(s, a, at.At(a, g_rx.decl.Get(k)).a, k, calls, owners)
+    end
+    rx_taint_names(a, calls)
+    repeat g_rx.decl.Len() in k:
+        if not g_rx.inside.Get(k):
+            rx_add(k)
+        end
+    end
+    g_rx.on = true
+    g_rx.quiet = true
+    if rx_solve(s, a, calls, owners):
+        g_rx.quiet = false
+        repeat g_rx.decl.Len() in k:
+            rx_settle(s, a, k)
+        end
+    end
+    g_rx.on = false
+    g_rx = Rx {}
+    calls.Free()
+    owners.Free()
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+end

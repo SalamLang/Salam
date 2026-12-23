@@ -16,6 +16,7 @@ package mongodb
 import str
 import conv
 import encoding
+import encoding.bson
 
 struct _Options:
     pub hosts: Vector<str> = Vector {} as Vector<str>
@@ -35,6 +36,10 @@ struct _Options:
     pub socket_ms: int = 0
     pub selection_ms: int = 30000
     pub read_preference: str = ""
+    pub tags: bson.Doc = bson.Doc {}
+    pub tag_sets: Vector<str> = Vector {} as Vector<str>
+    pub local_ms: int = 15
+    pub max_staleness: int = 0
     pub read_concern: str = ""
     pub write_w: str = ""
     pub journal: str = ""
@@ -144,6 +149,18 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
             o.read_preference = str.Clone(value)
             break
         end
+        "readpreferencetags":
+            o.tag_sets.Push(str.Clone(value))
+            break
+        end
+        "localthresholdms":
+            o.local_ms = _parse_ms(value, key, problem)
+            break
+        end
+        "maxstalenessseconds":
+            o.max_staleness = value == "-1" ? 0 : _parse_ms(value, key, problem)
+            break
+        end
         "readconcernlevel":
             o.read_concern = str.Clone(value)
             break
@@ -204,6 +221,26 @@ func _parse_query(o &: _Options, query: str, problem &: str):
     end
 end
 
+func _collect_tags(o &: _Options, problem &: str):
+    if o.tag_sets.Len() == 0: ret end
+    o.tags = bson.New()
+    o.tags.OpenArray("sets")
+    each text in o.tag_sets:
+        o.tags.OpenItem()
+        pairs := text.Split(",")
+        each pair in pairs:
+            colon := _find(pair, ":", 0)
+            if colon > 0:
+                o.tags.Add(pair.Substr(0, colon), pair.Substr(colon + 1, pair.Len() - colon - 1))
+            else pair.Len() > 0:
+                problem = "readPreferenceTags needs name:value pairs"
+            end
+        end
+        o.tags.Close()
+    end
+    o.tags.Close()
+end
+
 func _parse_uri(uri: str, o &: _Options, problem &: str):
     mut prefix := "mongodb://"
     if str.StartsWith(uri, "mongodb+srv://"):
@@ -254,5 +291,15 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
     if o.mechanism.Len() > 0 and o.user.Len() == 0:
         problem = "authMechanism needs a user name in the connection string"
     end
+    mode := o.read_preference
+    plain := mode.Len() == 0 or mode == "primary"
+    if mode.Len() > 0 and not _is_mode(mode): problem = "unknown read preference: " + mode end
+    if plain and (o.tag_sets.Len() > 0 or o.max_staleness > 0):
+        problem = "readPreference primary takes no tags and no maxStalenessSeconds"
+    end
+    if o.max_staleness > 0 and o.max_staleness < 90:
+        problem = "maxStalenessSeconds must be at least 90"
+    end
+    _collect_tags(o, problem)
     if o.direct and o.hosts.Len() > 1: problem = "directConnection needs exactly one host" end
 end

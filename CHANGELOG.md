@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
+- Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
+
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
 - Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.

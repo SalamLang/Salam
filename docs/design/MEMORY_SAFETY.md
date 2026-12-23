@@ -98,6 +98,27 @@ These forms are proven: `each`, `repeat v.Len() in i`, a guard such as
 `i - 1` after its own guard, and `n % k` with a known sign. `v.GetOr(i, x)`
 needs no proof.
 
+Facts also cross calls (`compiler/semantic/sema_callfacts.salam`). A private
+function can only be called from places the compiler sees, so its parameters may
+assume what holds at every one of those calls: the range of a number, the least
+length of a container, and how a number relates to the length of another
+argument. `func at(s: str, i: int): int: ret s[i] as int end` is accepted when
+each caller passes an index it has checked. A `pub` function, a function used as
+a value and a function called from code that is not analysed get no such facts,
+so they need their own guard. A returned number carries its range back, and for
+a `str` parameter also its relation to the length, so a helper that skips blanks
+or finds a character can be used directly. The facts start from "not called" and
+grow until nothing changes, which covers recursion; if that takes too long, all
+of them are dropped.
+
+A returned container carries its least length back, `Split` always gives at least
+one part, and a helper that only adds to a `&:` container keeps what the caller
+knew about it.
+
+Not proven, even when it is correct: two containers that always have the same
+length, the number of parts after `Split`, and an index kept in a field or a
+global. Use a guard, `GetOr`, or one container of structs.
+
 A guard has to be in the function that reads the element. The compiler does not
 yet infer what a private function requires from its callers.
 

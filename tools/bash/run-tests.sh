@@ -1735,6 +1735,22 @@ if want db; then
                     fi
                     continue
                     ;;
+                mongolive_auth)
+                    if [ -z "${SALAM_TEST_MONGODB_AUTH:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_AUTH to the connection string of an administrator of a MongoDB server with authentication)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_transaction | mongolive_replica)
+                    if [ -z "${SALAM_TEST_MONGODB_REPLICA:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_REPLICA to the connection string of a MongoDB replica set started with enableTestCommands=1)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
                 mongolive_*)
                     if [ -z "${SALAM_TEST_MONGODB:-}" ]; then
                         note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB to a MongoDB connection string)" "db/$lang/$name"

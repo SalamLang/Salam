@@ -13,6 +13,8 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 [ -n "$salam" ] || salam="$root/salam"
 case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
 
+exe=$(basename "$salam")
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 mkdir "$work/made"
@@ -25,7 +27,7 @@ installed=
 build() {
     if [ -n "$installed" ]; then
         unset SALAM_STD
-        run="$work/$2/salam"
+        run="$work/$2/$exe"
     else
         export SALAM_STD="$work/$2/std"
         run=$salam
@@ -51,7 +53,7 @@ sh "$root/tools/bash/make-ready-cache.sh" "$salam" "$work/made/std" >make.log 2>
 mv made moved
 build with moved empty2
 same without with
-cp "$salam" "$work/moved/salam"
+cp "$salam" "$work/moved/$exe"
 installed=yes
 build installed moved empty5
 installed=

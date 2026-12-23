@@ -51,6 +51,7 @@ struct _Client:
     pub srv_next: i64 = 0
     pub children: int = 0
     pub closed: bool = false
+    pub destroyed: bool = false
 end
 
 @en "Client"
@@ -117,6 +118,7 @@ pub struct Client:
     @fa "نسخه واسط کارساز"
     pub func UseServerApi(version: str):
         client := this.handle as _Client*
+        if client[0].closed: ret end
         _drop(client[0].api_version)
         client[0].api_version = _keep(version)
     end
@@ -199,14 +201,13 @@ pub struct Client:
     @fa "بستن"
     pub func Close():
         client := this.handle as _Client*
-        if client == null: ret end
+        if client == null or client[0].closed: ret end
         _end_all_sessions(client)
         _aws_forget(client[0].opts)
         client[0].closed = true
         each p in client[0].servers:
             _forget(p as _Server*)
         end
-        this.handle = null
         if client[0].children == 0: _destroy(client) end
     end
 end
@@ -221,33 +222,38 @@ func _disown(client: _Client*):
 end
 
 func _destroy(client: _Client*):
+    if client[0].destroyed: ret end
+    client[0].destroyed = true
     each p in client[0].servers:
         _free_server(p as _Server*)
     end
     client[0].servers.Free()
-    each p in client[0].names:
-        _free_cell(p as _Ns*)
-    end
-    client[0].names.Free()
+    client[0].servers = Vector {} as Vector<void*>
     each p in client[0].sessions:
-        _free_session(p as _Session*)
+        _shut_session(p as _Session*)
     end
-    client[0].sessions.Free()
     each p in client[0].pool:
         entry := p as _Lsid*
         mem.Free(entry[0].id as void*)
         mem.Free(p)
     end
     client[0].pool.Free()
+    client[0].pool = Vector {} as Vector<void*>
     client[0].cluster.Free()
+    client[0].cluster = bson.Doc {}
     _free_options(client[0].opts)
+    client[0].opts = _Options {}
     client[0].reply.Free()
-    _clear_fault(client[0].fault)
+    client[0].reply = bson.Doc {}
+    client[0].used = null
+    client[0].active = null
     _clear_fault(client[0].invalid)
     _drop(client[0].max_election)
+    client[0].max_election = ""
     _drop(client[0].api_version)
+    client[0].api_version = ""
     if client[0].session != null: mem.Free(client[0].session as void*) end
-    mem.Free(client as void*)
+    client[0].session = null
 end
 
 func _end_all_sessions(client: _Client*):
@@ -334,14 +340,6 @@ func _client_of(ns: _Ns*): _Client*:
     client[0].settings = ns[0].settings
     client[0].active = ns[0].session
     ret client
-end
-
-func _free_cell(ns: _Ns*):
-    _drop(ns[0].db)
-    _drop(ns[0].coll)
-    _drop(ns[0].signature)
-    ns[0].settings.Free()
-    mem.Free(ns as void*)
 end
 
 func _known_cell(

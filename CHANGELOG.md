@@ -37,6 +37,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
+- Numbers become text and text becomes numbers faster again in `conv`: eight digits are handled at a time on 64-bit x86 and ARM, and values below 2.2e-308 no longer take a path that was thousands of times slower. The string returned by `conv.FormatFloat` and strings passed straight to the parse functions are now freed; they used to leak. The results and error messages are the same.
+
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
 
 - `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. The output is the same.

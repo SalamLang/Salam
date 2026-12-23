@@ -2227,3 +2227,28 @@ C++ formats into a stack buffer and reads from it, while `conv.FormatInt` and
 | Salam native |                                  79 |                                  31 |
 | Salam LLVM   |                                  51 |                                  25 |
 | C++          |                                  65 |                                  18 |
+
+### After the eight digits at a time version
+
+The same programs later that day, on x86-64, with `std/conv/numfmt/word.salam`
+and `scan.salam` and the shorter small block path in the libc allocator.
+Minimum user+sys milliseconds of 25 alternating runs, output to `/dev/null`,
+load 10 to 13, so differences of a few percent mean nothing. "Before" is the
+standard library before both changes, measured in the same runs.
+
+| Program                          | LLVM before | LLVM | native before | native | C++ | Rust |   C |
+| -------------------------------- | ----------: | ---: | ------------: | -----: | --: | ---: | --: |
+| 56                               |         141 |   67 |           158 |     86 | 114 |  180 | 549 |
+| long                             |         103 |   67 |           131 |     79 |  80 |  176 | 618 |
+| 1M long floats into a buffer     |          48 |   43 |            57 |     47 |  58 |      |     |
+| parse 500k floats, 500k integers |          19 |   13 |            28 |     18 |  19 |      |     |
+| 3M integers to text and length   |          84 |   61 |            85 |     72 |  38 |      |     |
+
+Salam still loses the last row: C++ writes into a stack buffer and knows the
+length, while `conv.FormatInt` allocates a string and `Len` counts its bytes.
+Native against C++ on `long` and on parsing is a tie within the noise.
+
+Checked against glibc: 1.89M inputs parse to the same bits as `strtod`,
+including halfway cases, subnormals and overflow, and 3M random doubles, a
+third of them subnormal, read back to the same value. The text is the shortest
+one except for some exact powers of two, which keep 17 digits as before.

@@ -106,6 +106,35 @@ db.getSiblingDB("$external").runCommand({
 <p>The keys are found the way other AWS tools find them, in this order: <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code> and <code>AWS_SESSION_TOKEN</code>; a web identity token (<code>AWS_WEB_IDENTITY_TOKEN_FILE</code> and <code>AWS_ROLE_ARN</code>); the container credentials address (ECS and EKS); and the EC2 instance role. Keys in the connection string are refused. Temporary keys that were fetched are kept until five minutes before they expire. The secret key is never sent: the server gets a signed request that it checks with AWS. A temporary session token is sent to the server, so use TLS. MongoDB 4.4 or newer is needed. Only the first source that is configured is used: if it fails, the login fails.</p>
 <p>The community server has no AWS login, so this part was tested against a test server that checks the signature, not against Atlas.</p>
 
+<h2 id="guide-oidc">Guide: log in with an identity provider (OIDC)</h2>
+<p>With <code>authMechanism=MONGODB-OIDC</code> the program signs in with a short-lived access token from an identity provider, so it holds no database password. MongoDB Atlas and MongoDB Enterprise accept this; the community server does not. It is meant for programs and services: the login that opens a browser for a person is not part of this driver.</p>
+<p>On a cloud or a cluster, <code>authMechanismProperties</code> says where the token comes from:</p>
+<pre class="code" dir="ltr"><code>mongodb+srv://cluster0.example.mongodb.net/shop?authMechanism=MONGODB-OIDC&amp;authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:api://my-app</code></pre>
+<ul>
+<li><code>ENVIRONMENT:azure</code> asks the Azure instance metadata service for a managed identity token. It needs <code>TOKEN_RESOURCE</code>. A user name in the address is sent as the client ID.</li>
+<li><code>ENVIRONMENT:gcp</code> asks the Google Cloud metadata server. It needs <code>TOKEN_RESOURCE</code>, the audience of the token.</li>
+<li><code>ENVIRONMENT:k8s</code> reads the Kubernetes service account token: the file named by <code>AZURE_FEDERATED_TOKEN_FILE</code> or <code>AWS_WEB_IDENTITY_TOKEN_FILE</code>, else the standard service account file.</li>
+<li><code>ENVIRONMENT:test</code> reads the file named by <code>OIDC_TOKEN_FILE</code>.</li>
+</ul>
+<p>A <code>TOKEN_RESOURCE</code> may contain colons, but not a comma. Percent-encode characters that have a meaning in an address, such as <code>&amp;</code> and <code>%</code>.</p>
+<p>For any other provider, give <code>Connect</code> or <code>NewPool</code> a function that returns the access token, and leave <code>ENVIRONMENT</code> out:</p>
+<pre class="code" dir="ltr"><code>import db.mongodb
+import io
+
+func token(request: mongodb.OidcRequest): str:
+    println "a token is needed, within", request.timeout_ms, "ms"
+    ret io.ReadFile("/run/secrets/token")
+end
+
+func main:
+    client := mongodb.Connect("mongodb://db.example.com/shop?tls=true&amp;authMechanism=MONGODB-OIDC", token)
+    defer client.Close()
+    println client.Ok(), client.Error()
+end</code></pre>
+<p><code>request.user</code> is the user name from the address, which may be empty. Return an empty string when there is no token, and the login fails. The driver cannot stop a function that takes too long, so keep to <code>request.timeout_ms</code>. A pool calls the function from whichever thread is connecting, so it may run on several threads at once.</p>
+<p>Each client keeps its token and uses it again when it has to reconnect. When the server no longer takes that token, or answers that it has expired, the client asks for a new one, signs in again on the same connection and sends the command once more. This also works inside a transaction. A token is a password while it lasts, so use TLS.</p>
+<p>This part was tested against a test server and a stand-in for the Azure and Google metadata services. It has not been run against MongoDB Enterprise or Atlas.</p>
+
 <h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
 <p>Hosted servers such as Atlas give one name instead of a list:</p>
 <pre class="code" dir="ltr"><code>mongodb+srv://user:password@cluster0.example.mongodb.net/bookshop</code></pre>
@@ -156,11 +185,14 @@ defer pool.Release(client)</code></pre>
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>This release has no OIDC login. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
+<p>OIDC login has no browser flow and was not run against a real server. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
-doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
-doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet.
+doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>. A second argument is a function that returns an OIDC access token.
+doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet. A third argument is a function that returns an OIDC access token.
+doc.OidcRequest = What the driver passes to your OIDC sign-in function.
+doc.OidcRequest.user = The user name from the connection string, which may be empty.
+doc.OidcRequest.timeout_ms = How long the function has to return a token, in milliseconds.
 doc.Pool = Clients shared by many threads, each lent to one thread at a time.
 doc.Pool.handle = The pool's memory. You never need to touch it.
 doc.Pool.Acquire = Borrows a client, waiting while all are lent. Takes a time limit in milliseconds, 30 seconds by default. Check <code>Ok</code>.
@@ -296,6 +328,9 @@ doc.Download.Error = What went wrong.
 doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
 ex.NewPool = db-mongodb-Pool
+ex.OidcRequest = db-mongodb-OidcRequest
+ex.OidcRequest.user = db-mongodb-OidcRequest
+ex.OidcRequest.timeout_ms = db-mongodb-OidcRequest
 ex.Pool = db-mongodb-Pool
 ex.Pool.handle = db-mongodb-Pool
 ex.Pool.Acquire = db-mongodb-Pool

@@ -439,18 +439,18 @@ but no MongoDB driver today.
 
 Each row is one pull request from `main`. None is stacked on another.
 
-| #   | work                                                                                                                                             |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | this document                                                                                                                                    |
-| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                    |
-| 3   | `std/db/sql`: `:name` parameters                                                                                                                 |
+| #   | work                                                                                                                                            |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | this document                                                                                                                                   |
+| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                   |
+| 3   | `std/db/sql`: `:name` parameters                                                                                                                |
 | 4   | `std/db/orm`: `Session`, pools, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
-| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
-| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
-| 7   | compiler: `queries/`                                                                                                                             |
-| 8   | `salam migrate diff` and embedded migrations                                                                                                     |
-| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
-| 10  | later: non-SQL adapters, time and blob columns                                                                                                   |
+| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                    |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                           |
+| 7   | compiler: `queries/`                                                                                                                            |
+| 8   | `salam migrate diff` and embedded migrations                                                                                                    |
+| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |
+| 10  | later: non-SQL adapters, time and blob columns                                                                                                  |
 
 Done means:
 

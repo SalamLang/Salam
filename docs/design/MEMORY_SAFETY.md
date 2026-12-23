@@ -216,7 +216,9 @@ places with `Swap`.
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in
 it is a literal, is borrowed, or was put there by a function that got the container
-through `&:`.
+through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through a local
+that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
+use of `s` after it. Storing the same `s` twice is refused.
 
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
@@ -250,8 +252,6 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
-- the same text stored twice in one container and then freed with `FreeAll()`, which is
-  an invalid free, not only a leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
 - a global of another package that is written as `pkg.Name`, and what a function

@@ -23,6 +23,14 @@ const RG_UNROLL := 64
 const RG_BUDGET := 60000
 const RG_ROUNDS := 8
 const RG_MAX_SLOTS := 600
+const RG_STRICT_SCALE := 10
+
+const RG_K_WILD := 1
+const RG_K_PTR := 2
+const RG_K_LOCAL_INT := 4
+const RG_K_MEM := 8
+
+mut g_rg_ix := HashMap {} as HashMap<int, int>
 
 pub struct RgV:
     pub lo: i64 = 0 as i64
@@ -82,6 +90,9 @@ pub struct Rg:
     pub lnames: HashMap<str, int> = HashMap {} as HashMap<str, int>
     pub nullc: HashMap<int, int> = HashMap {} as HashMap<int, int>
     pub lang: str = ""
+    pub mute: bool = false
+    pub kinds: Vector<int> = Vector {}
+    pub tys: Vector<str> = Vector {}
 end
 
 func rg_min(x: i64, y: i64): i64:
@@ -378,6 +389,8 @@ func rg_add_slot(r &: Rg, name: str, par: int): int:
     r.fname.Push("")
     r.off.Push(false)
     r.fpar.Push(par)
+    r.kinds.Push(0)
+    r.tys.Push("")
     ret k
 end
 
@@ -430,6 +443,9 @@ func rg_root_slot(r &: Rg, a &: at.Ast, nid: int): int:
         if k == at.AST_IDENTIFIER:
             ret rg_slot(r, at.At(a, cur).name)
         end
+        if k == at.AST_THIS and g_sm_strict != 0:
+            ret rg_slot(r, "this")
+        end
         if k != at.AST_MEMBER and k != at.AST_INDEX and k != at.AST_SLICE and k != at.AST_CAST:
             ret -1
         end
@@ -466,6 +482,7 @@ func rg_havoc(r &: Rg, st &: RgSt, k: int):
     repeat r.fpar.Len() in i:
         if r.fpar.Get(i) == k:
             st.v.Set(i, RgV {})
+            rg_kill_sym(st, i)
         end
     end
 end
@@ -486,7 +503,124 @@ func rg_put(r &: Rg, st &: RgSt, k: int, v: RgV):
     repeat r.fpar.Len() in i:
         if r.fpar.Get(i) == k:
             st.v.Set(i, RgV {})
+            rg_kill_sym(st, i)
         end
+    end
+end
+
+func rg_havoc_kind(r &: Rg, st &: RgSt, bits: int):
+    repeat r.kinds.Len() in i:
+        if (r.kinds.Get(i) & bits) != 0:
+            rg_havoc(r, st, i)
+        end
+    end
+end
+
+func rg_bare_ts(ts: str): str:
+    ret rg_ptr_ts(ts) ? str.SubstrIn(ts, 0, str.Len(ts) - 1) : ts + ""
+end
+
+func rg_note_ts(r &: Rg, k: int, ts: str):
+    bare := rg_bare_ts(ts)
+    old := r.tys.Get(k)
+    if str.Len(old) == 0:
+        r.tys.Set(k, co.Share(bare + ""))
+    else not str.Equals(old, bare):
+        r.tys.Set(k, "?")
+    end
+end
+
+func rg_same_ts(r &: Rg, k: int, ts: str): bool:
+    old := r.tys.Get(k)
+    if str.Len(old) == 0 or str.Equals(old, "?") or str.Len(ts) == 0:
+        ret true
+    end
+    bare := rg_bare_ts(ts)
+    ret str.Equals(old, bare) or not (rg_int_ts(bare) or rg_lenful_ts(bare))
+end
+
+func rg_havoc_calls(r &: Rg, st &: RgSt):
+    repeat r.kinds.Len() in i:
+        par := r.fpar.Get(i)
+        held := par >= 0 and ((r.kinds.Get(par) & (RG_K_WILD | RG_K_PTR)) != 0 or str.Equals(
+            r.names.Get(par), "this"
+        ))
+        if held or (r.kinds.Get(i) & (RG_K_WILD | RG_K_PTR)) != 0:
+            st.v.Set(i, RgV {})
+            rg_kill_sym(st, i)
+        end
+    end
+end
+
+func rg_havoc_mem(r &: Rg, st &: RgSt, keep: int, ts: str):
+    repeat r.kinds.Len() in i:
+        if i != keep and r.kinds.Get(i) != RG_K_LOCAL_INT and rg_same_ts(r, i, ts):
+            st.v.Set(i, RgV {})
+            rg_kill_sym(st, i)
+        end
+    end
+end
+
+func rg_through_ptr(a &: at.Ast, nid: int): bool:
+    mut cur := nid
+    until cur != 0:
+        n := at.At(a, cur)
+        if n.kind == at.AST_IDENTIFIER:
+            ret rg_ptr_ts(n.type_str)
+        end
+        if n.kind == at.AST_THIS:
+            ret false
+        end
+        if n.kind != at.AST_MEMBER or rg_ptr_ts(n.type_str):
+            ret true
+        end
+        cur = n.a
+    end
+    ret true
+end
+
+func rg_changed(r &: Rg, a &: at.Ast, st &: RgSt, target: int, keep: int):
+    if g_sm_strict == 0:
+        ret
+    end
+    if rg_through_ptr(a, target):
+        rg_havoc_mem(r, st, keep, at.At(a, target).type_str)
+        ret
+    end
+    path := vf_path(a, target)
+    head := path + "."
+    repeat r.names.Len() in i:
+        if i != keep and ((r.kinds.Get(i) & RG_K_PTR) != 0 or str.StartsWith(r.names.Get(i), head)):
+            rg_havoc(r, st, i)
+        end
+    end
+end
+
+func rg_prove(r &: Rg, a &: at.Ast, nid: int, cnode: int, cv: RgV, iv: RgV, incl: bool):
+    if g_sm_strict == 0 or not r.report or cnode == 0:
+        ret
+    end
+    alen := rg_arr_len(at.At(a, cnode).type_str)
+    cs := rg_node_slot(r, a, cnode)
+    extra := incl ? 1 : 0
+    low := iv.big == 0 and ((iv.hlo and iv.lo >= 0) or (iv.ls >= 0 and iv.loff >= 0))
+    mut high := cs >= 0 and iv.big == 0 and iv.hs == cs and iv.hoff < extra
+    if alen >= 0:
+        high = high or (iv.big == 0 and iv.hhi and iv.hi < alen + extra)
+    else cv.hnlo and not cv.bytes:
+        high = high or (iv.big == 0 and iv.hhi and iv.hi < cv.nlo + extra)
+    end
+    rg_verdict(nid, (low ? 0 : 1) + (high ? 0 : 2))
+end
+
+func rg_verdict(nid: int, miss: int):
+    old := g_rg_ix.Has(nid) ? g_rg_ix.Get(nid) : 0
+    g_rg_ix.Put(nid, old | miss)
+end
+
+func rg_nonempty(r &: Rg, nid: int, cv: RgV):
+    if g_sm_strict != 0 and r.report:
+        rg_verdict(nid, cv.hnlo and not cv.bytes and cv.nlo >= 1 ? 0 : 2)
     end
 end
 
@@ -643,7 +777,7 @@ func rg_desc(v: RgV): str:
 end
 
 func rg_diag(r &: Rg, sev: int, code: int, nid: int, msg: str, help: str):
-    if not r.report or nid == 0:
+    if not r.report or nid == 0 or r.mute:
         ret
     end
     if sev == RG_WARN and not r.warn_ok:
@@ -723,7 +857,7 @@ func rg_repeat_hint(r &: Rg, help: str): str:
 end
 
 func rg_will(r &: Rg, sev: int): bool:
-    ret r.report and (sev == RG_ERR or r.warn_ok)
+    ret r.report and not r.mute and (sev == RG_ERR or r.warn_ok)
 end
 
 func rg_check_index(
@@ -736,6 +870,7 @@ func rg_check_index(
     if ow_is_map(cts):
         ret
     end
+    rg_prove(r, a, nid, cnode, cv, iv, incl)
     isptr := rg_ptr_ts(cts)
     alen := rg_arr_len(cts)
     if not isptr and alen < 0 and not rg_lenful_ts(cts):
@@ -1549,7 +1684,7 @@ func rg_len_of(r &: Rg, a &: at.Ast, st &: RgSt, recv: int): RgV:
             end
         end
     end
-    k2 := at.KindOf(a, recv) == at.AST_IDENTIFIER ? rg_slot(r, at.At(a, recv).name) : -1
+    k2 := at.KindOf(a, recv) == at.AST_IDENTIFIER ? rg_slot(r, at.At(a, recv).name) : (g_sm_strict != 0 ? rg_node_slot(r, a, recv) : -1)
     if k2 >= 0:
         v.ls = k2
         v.hs = k2
@@ -1609,6 +1744,194 @@ func rg_reader_method(name: str): bool:
     ) or str.Equals(name, "sum") or str.Equals(name, "min") or str.Equals(name, "max")
 end
 
+func rg_grow_len(st &: RgSt, k: int, grown: RgV, old: RgV):
+    mut cv := st.v.Get(k)
+    cv.nlo = grown.lo
+    cv.hnlo = grown.hlo and old.hnlo
+    cv.nhi = grown.hi
+    cv.hnhi = grown.hhi and old.hnhi
+    cv.bytes = false
+    cv.nul = RG_NUL_SET
+    st.v.Set(k, cv)
+    repeat st.v.Len() in i:
+        mut w := st.v.Get(i)
+        if w.ls == k:
+            w.ls = -1
+            st.v.Set(i, w)
+        end
+    end
+end
+
+func rg_call_effects(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
+    callee := at.At(a, nid).a
+    if callee == 0:
+        ret
+    end
+    mut runs_value := vf_func(at.At(a, callee).type_str) and su_call_decl(s, nid) == 0
+    mut gives_ptr := false
+    repeat at.ChildCount(a, nid) in i:
+        arg := at.Child(a, nid, i)
+        if arg != 0 and at.KindOf(a, arg) != at.AST_TYPE:
+            ts := at.At(a, arg).type_str
+            runs_value = runs_value or vf_func(ts) or str.StartsWith(ts, "dyn ") or at.KindOf(a, arg) == at.AST_LAMBDA
+            gives_ptr = gives_ptr or (rg_ptr_ts(ts) and not ow_is_null(a, arg))
+        end
+    end
+    if gives_ptr:
+        rg_havoc_mem(r, st, -1, "")
+        ret
+    end
+    if runs_value:
+        rg_havoc_calls(r, st)
+        ret
+    end
+    recv := vf_receiver(s, a, nid)
+    if recv != 0:
+        rts := at.At(a, recv).type_str
+        if str.Equals(rts, "str"):
+            ret
+        end
+        if ow_is_container(rts) or rg_lenful_ts(rts):
+            key := su_method_key(at.At(a, callee).name)
+            simple := not ow_is_map(rts) and (str.Equals(key, "len") or str.Equals(key, "get") or
+                str.Equals(key, "set") or str.Equals(key, "ref") or str.Equals(key, "push") or
+                str.Equals(key, "pop") or str.Equals(key, "clear") or str.Equals(key, "first") or
+                str.Equals(key, "last") or str.Equals(key, "reserve") or str.Equals(key, "get_or"))
+            if not simple and not rg_plain_elems(rts):
+                rg_havoc_calls(r, st)
+            end
+            ret
+        end
+    end
+    d := su_call_decl(s, nid)
+    if d == 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER:
+        ret
+    end
+    if d != 0 and pkg_in_stdlib(at.At(a, d).src_file):
+        ret
+    end
+    rg_havoc_kind(r, st, RG_K_WILD)
+end
+
+func rg_lambda_dirty(r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        rg_havoc(r, st, rg_root_slot(r, a, n.a))
+    end
+    if n.kind == at.AST_PARAM or n.kind == at.AST_VAR_DECL:
+        rg_havoc(r, st, rg_slot(r, n.name))
+    end
+    if n.kind == at.AST_CALL:
+        repeat at.ChildCount(a, nid) in j:
+            arg := at.Child(a, nid, j)
+            if arg != 0 and at.At(a, arg).ref_arg:
+                rg_havoc(r, st, rg_root_slot(r, a, arg))
+            end
+        end
+        if n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and not vf_reader(
+            su_method_key(at.At(a, n.a).name)
+        ):
+            rg_havoc(r, st, rg_root_slot(r, a, at.At(a, n.a).a))
+        end
+    end
+    rg_lambda_dirty(r, a, st, n.a)
+    rg_lambda_dirty(r, a, st, n.b)
+    rg_lambda_dirty(r, a, st, n.c)
+    rg_lambda_dirty(r, a, st, n.d)
+    repeat at.ChildCount(a, nid) in i:
+        rg_lambda_dirty(r, a, st, at.Child(a, nid, i))
+    end
+end
+
+func rg_later_body(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int, lambda: bool):
+    if g_sm_strict == 0 or not r.report:
+        ret
+    end
+    mut own := rg_st_clone(st)
+    if lambda:
+        rg_havoc_kind(r, own, RG_K_WILD | RG_K_PTR)
+        rg_havoc(r, own, rg_slot(r, "this"))
+        rg_lambda_dirty(r, a, own, nid)
+    else:
+        repeat own.v.Len() in i:
+            own.v.Set(i, RgV {})
+        end
+    end
+    saved_mute := r.mute
+    saved_cert := r.certain
+    r.mute = true
+    r.certain = false
+    rg_push_frame(r, own.v.Len(), false)
+    rg_stmt(s, r, a, own, at.At(a, nid).a)
+    rg_pop_frame(r)
+    r.mute = saved_mute
+    r.certain = saved_cert
+    rg_st_free(own)
+end
+
+func rg_slice_call(s &: Sema, a &: at.Ast, nid: int): bool:
+    d := su_call_decl(s, nid)
+    if d == 0 or at.ChildCount(a, nid) < 2:
+        ret false
+    end
+    name := at.At(a, d).name
+    ret (str.StartsWith(name, "SliceStr") or str.StartsWith(name, "SliceVec")) and pkg_in_stdlib(
+        at.At(a, d).src_file
+    )
+end
+
+func rg_prove_slice(
+    s &: Sema, r &: Rg, a &: at.Ast, nid: int, av &: Vector<RgV>
+):
+    if g_sm_strict == 0 or not r.report or not rg_slice_call(s, a, nid):
+        ret
+    end
+    repeat av.Len() in i:
+        if i > 0:
+            rg_prove(r, a, nid, at.Child(a, nid, 0), av.Get(0), av.Get(i), true)
+        end
+    end
+    if av.Len() == 3:
+        rg_verdict(nid, rg_ordered(av.Get(1), av.Get(2)) ? 0 : 1)
+    end
+end
+
+func rg_ordered(lo: RgV, hi: RgV): bool:
+    if lo.hhi and hi.hlo and lo.hi <= hi.lo and lo.big == 0 and hi.big == 0:
+        ret true
+    end
+    ret lo.hs >= 0 and lo.hs == hi.ls and lo.hoff <= hi.loff and lo.big == 0 and hi.big == 0
+end
+
+func rg_plain_elems(ts: str): bool:
+    from := str.IndexOf(ts, "<")
+    if from < 0:
+        ret true
+    end
+    inner := str.SubstrIn(ts, from + 1, str.Len(ts) - from - 2)
+    parts := str.Split(inner, ",")
+    mut plain := true
+    each p in parts:
+        one := str.Trim(p)
+        plain = plain and (su_prim_ts(one) or str.Equals(one, "str"))
+    end
+    ret plain
+end
+
+func rg_user_op(r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
+    if g_sm_strict == 0 or nid == 0:
+        ret
+    end
+    ts := at.At(a, nid).type_str
+    if su_prim_ts(ts) or str.Equals(ts, "str") or rg_ptr_ts(ts) or (rg_lenful_ts(ts) and rg_plain_elems(ts)):
+        ret
+    end
+    rg_havoc_calls(r, st)
+end
+
 func rg_call(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
     n := at.At(a, nid)
     callee := n.a
@@ -1644,6 +1967,10 @@ func rg_call(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         end
         rk := rg_node_slot(r, a, recv)
         mname := su_method_key(m.name)
+        if g_sm_strict != 0 and r.report and nargs >= 1 and ow_is_vec(rts) and str.Equals(mname, "resize_set"):
+            at0 := av.Get(0)
+            rg_verdict(nid, at0.big == 0 and ((at0.hlo and at0.lo >= 0) or (at0.ls >= 0 and at0.loff >= 0)) ? 0 : 1)
+        end
         if rg_lenful_ts(rts) or ow_is_map(rts):
             if str.Equals(mname, "len") or (str.Equals(mname, "size") and not ow_is_map(rts)):
                 res = rg_len_of(r, a, st, recv)
@@ -1661,9 +1988,16 @@ func rg_call(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
                 one.hlo = cv.hnlo
                 one.hhi = cv.hnhi
                 grown := rg_addv(one, rg_exact(1 as i64), false)
-                rg_set_len(st, rk, grown.lo, grown.hlo and cv.hnlo, grown.hi, grown.hhi and cv.hnhi)
+                if g_sm_strict != 0:
+                    rg_grow_len(st, rk, grown, cv)
+                    rg_changed(r, a, st, recv, rk)
+                else:
+                    rg_set_len(st, rk, grown.lo, grown.hlo and cv.hnlo, grown.hi, grown.hhi and cv.hnhi)
+                end
             else str.Equals(mname, "pop") and rk >= 0 and ow_is_vec(rts):
                 cv2 := st.v.Get(rk)
+                rg_nonempty(r, nid, cv2)
+                rg_changed(r, a, st, recv, rk)
                 rg_set_len(
                     st,
                     rk,
@@ -1673,16 +2007,41 @@ func rg_call(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
                     cv2.hnhi and cv2.nhi > 0
                 )
             else str.Equals(mname, "clear") and rk >= 0 and ow_is_vec(rts):
+                rg_changed(r, a, st, recv, rk)
                 rg_set_len(st, rk, 0 as i64, true, 0 as i64, true)
             else str.Equals(mname, "insert") and nargs >= 2 and ow_is_vec(rts):
                 rg_check_index(r, a, nid, recv, rv, at.Child(a, nid, 0), av.Get(0), true)
+                rg_changed(r, a, st, recv, rk)
                 rg_havoc(r, st, rk)
-            else not rg_reader_method(mname) and not str.Equals(rts, "str"):
+            else g_sm_strict != 0 and str.Equals(mname, "remove_at") and nargs >= 1 and ow_is_vec(rts):
+                rg_prove(r, a, nid, recv, rv, av.Get(0), false)
+                rg_changed(r, a, st, recv, rk)
+                if rk >= 0:
+                    cv3 := st.v.Get(rk)
+                    rg_set_len(
+                        st,
+                        rk,
+                        rg_max(cv3.nlo - 1, 0 as i64),
+                        cv3.hnlo,
+                        cv3.nhi - 1,
+                        cv3.hnhi and cv3.nhi > 0
+                    )
+                end
+            else g_sm_strict != 0 and str.Equals(mname, "reserve"):
+                rg_changed(r, a, st, recv, rk)
+            else not rg_reader_method(mname) and not str.Equals(rts, "str") and
+                not (g_sm_strict != 0 and vf_reader(mname)):
+                rg_changed(r, a, st, recv, rk)
                 rg_havoc(r, st, rk)
+            else str.Equals(mname, "first") or str.Equals(mname, "last"):
+                rg_nonempty(r, nid, rv)
             end
         else not rg_ptr_ts(rts):
             rg_havoc(r, st, rk)
             rg_havoc(r, st, rg_root_slot(r, a, recv))
+            rg_changed(r, a, st, recv, -1)
+        else g_sm_strict != 0:
+            rg_havoc_mem(r, st, -1, "")
         end
     else callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and str.Equals(
         at.At(a, callee).name, "len"
@@ -1699,7 +2058,12 @@ func rg_call(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         if arg != 0 and at.At(a, arg).ref_arg:
             rk2 := rg_root_slot(r, a, arg)
             rg_havoc(r, st, rk2)
+            rg_changed(r, a, st, arg, -1)
         end
+    end
+    if g_sm_strict != 0:
+        rg_prove_slice(s, r, a, nid, av)
+        rg_call_effects(s, r, a, st, nid)
     end
     if r.report:
         rg_call_index(s, r, a, nid, av)
@@ -2061,6 +2425,7 @@ func rg_eval(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
     end
     if k == at.AST_UNARY:
         uv := rg_eval(s, r, a, st, n.a)
+        rg_user_op(r, a, st, n.a)
         if n.op == tok.TK_MINUS and rg_int_ts(n.type_str):
             ret rg_fit(r, a, nid, rg_addv(rg_exact(0 as i64), uv, true), n.type_str)
         end
@@ -2075,6 +2440,7 @@ func rg_eval(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         end
         xa := rg_eval(s, r, a, st, n.a)
         xb := rg_eval(s, r, a, st, n.b)
+        rg_user_op(r, a, st, n.a)
         if str.Equals(n.type_str, "str") and n.op == tok.TK_PLUS:
             if xa.hnlo and xb.hnlo and xa.hnhi and xb.hnhi and not xa.bytes and not xb.bytes:
                 mut sv := rg_len_exact(xa.nlo + xb.nlo)
@@ -2120,6 +2486,9 @@ func rg_eval(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         cv := rg_eval(s, r, a, st, n.a)
         iv := rg_eval(s, r, a, st, n.b)
         cts := at.At(a, n.a).type_str
+        if not rg_lenful_ts(cts):
+            rg_user_op(r, a, st, n.a)
+        end
         if rg_ptr_ts(cts):
             rg_check_null(r, a, nid, n.a, cv)
         end
@@ -2138,10 +2507,16 @@ func rg_eval(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         if n.c != 0:
             rg_check_index(r, a, nid, n.a, scv, n.c, shi, true)
         end
+        if n.b != 0 and n.c != 0 and g_sm_strict != 0 and r.report:
+            rg_verdict(nid, rg_ordered(slo, shi) ? 0 : 1)
+        end
         ret RgV {}
     end
     if k == at.AST_MATCH:
         ret rg_match_expr(s, r, a, st, nid)
+    end
+    if k == at.AST_LAMBDA:
+        rg_later_body(s, r, a, st, nid, true)
     end
     if k == at.AST_LAMBDA or k == at.AST_FUNC_ADDR or k == at.AST_TYPE:
         mut fv := RgV {}
@@ -2198,6 +2573,9 @@ func rg_incdec(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         rg_put(r, st, k, nv)
     else:
         rg_havoc(r, st, rg_root_slot(r, a, n.a))
+    end
+    if at.KindOf(a, n.a) != at.AST_IDENTIFIER:
+        rg_changed(r, a, st, n.a, k)
     end
     ret n.is_prefix ? nv : old
 end
@@ -2554,6 +2932,7 @@ func rg_assign(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
         if lk == at.AST_MEMBER:
             ov := rg_eval(s, r, a, st, at.At(a, lhs).a)
             rg_check_null(r, a, lhs, at.At(a, lhs).a, ov)
+            rg_changed(r, a, st, lhs, k)
         end
         if n.op == tok.TK_ASSIGN:
             mut v := rv
@@ -2573,6 +2952,16 @@ func rg_assign(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
         ret
     end
     _lv := rg_eval(s, r, a, st, lhs)
+    if lk != at.AST_IDENTIFIER and g_sm_strict != 0:
+        base := lk == at.AST_INDEX ? at.At(a, lhs).a : 0
+        if base != 0 and at.KindOf(a, base) == at.AST_IDENTIFIER and not rg_ptr_ts(
+            at.At(a, base).type_str
+        ):
+            rg_havoc_kind(r, st, RG_K_PTR)
+        else:
+            rg_changed(r, a, st, lhs, -1)
+        end
+    end
     if n.op != tok.TK_ASSIGN and lk == at.AST_INDEX and rg_int_ts(at.At(a, lhs).type_str):
         _cv := rg_arith(r, a, nid, n.op, RgV {}, rv, at.At(a, lhs).type_str, n.b)
     end
@@ -2761,6 +3150,17 @@ func rg_jump(r &: Rg, st &: RgSt, is_brk: bool):
     st.live = false
 end
 
+func rg_leave_levels(r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
+    if g_sm_strict == 0 or at.BreakLevels(a, nid) <= 1:
+        ret
+    end
+    repeat r.brk.Len() in i:
+        mut b := r.brk.Get(i)
+        rg_st_join(b, st)
+        r.brk.Set(i, b)
+    end
+end
+
 func rg_take_cont(r &: Rg, st &: RgSt):
     top := r.brk.Len() - 1
     mut c := r.cont.Get(top)
@@ -2790,7 +3190,8 @@ func rg_body_pass(
     var_k: int,
     var_v: RgV,
     body: int,
-    post: int
+    post: int,
+    tied: bool
 ):
     if cond != 0:
         _vc := rg_eval(s, r, a, st, cond)
@@ -2799,7 +3200,17 @@ func rg_body_pass(
     if not st.live:
         ret
     end
-    rg_set_var(st, var_k, var_v)
+    mut now := var_v
+    if tied and var_k >= 0:
+        had := st.v.Get(var_k)
+        if had.hs != now.hs:
+            now.hs = -1
+        end
+        if had.ls != now.ls:
+            now.ls = -1
+        end
+    end
+    rg_set_var(st, var_k, now)
     rg_stmt(s, r, a, st, body)
     rg_take_cont(r, st)
     if post != 0:
@@ -2833,6 +3244,10 @@ func rg_loop(
     saved_pass := r.ctx_pass
     rg_push_frame(r, n0, false)
     mut head := rg_st_clone(st)
+    tied := g_sm_strict != 0
+    if tied:
+        rg_set_var(head, var_k, var_v)
+    end
     r.report = false
     mut rounds := 0
     until rounds < RG_ROUNDS and r.budget > 0:
@@ -2840,7 +3255,7 @@ func rg_loop(
         rg_frame_reset(r)
         mut bst := rg_st_clone(head)
         r.certain = false
-        rg_body_pass(s, r, a, bst, cond, var_k, var_v, body, post)
+        rg_body_pass(s, r, a, bst, cond, var_k, var_v, body, post, tied)
         mut nw := rg_st_clone(head)
         rg_st_join(nw, bst)
         rg_st_free(bst)
@@ -2864,7 +3279,7 @@ func rg_loop(
     r.report = saved_report
     r.certain = false
     mut fin := rg_st_clone(head)
-    rg_body_pass(s, r, a, fin, cond, var_k, var_v, body, post)
+    rg_body_pass(s, r, a, fin, cond, var_k, var_v, body, post, tied)
     rg_st_free(fin)
     mut out := rg_st_clone(head)
     if cond != 0:
@@ -2883,7 +3298,7 @@ func rg_loop(
             r.ctx_line = line
             rg_frame_reset(r)
             mut p1 := rg_st_clone(st)
-            rg_body_pass(s, r, a, p1, cond, pin_k, first, body, 0)
+            rg_body_pass(s, r, a, p1, cond, pin_k, first, body, 0, false)
             rg_st_free(p1)
         end
         if rg_is_exact(last) or (last.ls >= 0 and last.ls == last.hs and last.loff == last.hoff):
@@ -2892,7 +3307,7 @@ func rg_loop(
             r.ctx_line = line
             rg_frame_reset(r)
             mut p2 := rg_st_clone(head)
-            rg_body_pass(s, r, a, p2, cond, pin_k, last, body, 0)
+            rg_body_pass(s, r, a, p2, cond, pin_k, last, body, 0, false)
             rg_st_free(p2)
         end
     end
@@ -3231,6 +3646,9 @@ func rg_try_block(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
     saved := r.certain
     rg_stmt(s, r, a, st, n.a)
     r.certain = false
+    if g_sm_strict != 0:
+        rg_havoc_mem(r, entry, -1, "")
+    end
     rg_stmt(s, r, a, entry, n.b)
     r.certain = saved
     rg_st_join(st, entry)
@@ -3269,10 +3687,12 @@ func rg_stmt(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
         _vr := rg_eval(s, r, a, st, at.At(a, nid).a)
         st.live = false
     else k == at.AST_BREAK:
+        rg_leave_levels(r, a, st, nid)
         rg_jump(r, st, true)
     else k == at.AST_CONTINUE:
         rg_jump(r, st, false)
     else k == at.AST_DEFER:
+        rg_later_body(s, r, a, st, nid, false)
         ret
     else k == at.AST_EXPR_STMT:
         e := at.At(a, nid).a
@@ -3360,9 +3780,12 @@ func rg_collect(r &: Rg, a &: at.Ast, nid: int):
     end
     n := at.At(a, nid)
     k := n.kind
-    if k == at.AST_LAMBDA:
+    if k == at.AST_LAMBDA and g_sm_strict == 0:
         rg_mark_names(r, a, nid)
         ret
+    end
+    if k == at.AST_PARAM:
+        _kl0 := rg_add_slot(r, n.name, -1)
     end
     if (k == at.AST_DEFER and not rg_top_child(a, r.fbody, nid)) or k == at.AST_TRY_BLOCK:
         rg_mark_written(r, a, nid)
@@ -3413,6 +3836,8 @@ func rg_collect(r &: Rg, a &: at.Ast, nid: int):
                 r.fname.Push(n.name)
                 r.off.Push(false)
                 r.fpar.Push(par)
+                r.kinds.Push(0)
+                r.tys.Push("?")
             end
             r.fslot.Put(nid, kf)
         end
@@ -3426,7 +3851,75 @@ func rg_collect(r &: Rg, a &: at.Ast, nid: int):
     end
 end
 
+func rg_strict_slots(s &: Sema, r &: Rg, a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    counted := rg_int_ts(n.type_str) or rg_lenful_ts(n.type_str)
+    if n.kind == at.AST_IDENTIFIER and str.Len(n.name) > 0:
+        if r.slot.Has(n.name):
+            k := r.slot.Get(n.name)
+            rg_note_ts(r, k, n.type_str)
+            if rg_ptr_ts(n.type_str):
+                r.kinds.Set(k, r.kinds.Get(k) | RG_K_PTR)
+            else rg_int_ts(n.type_str) and (r.kinds.Get(k) & RG_K_WILD) == 0:
+                r.kinds.Set(k, r.kinds.Get(k) | RG_K_LOCAL_INT)
+            else:
+                r.kinds.Set(k, r.kinds.Get(k) | RG_K_MEM)
+            end
+        else counted and not r.lnames.Has(n.name):
+            rg_note_ts(r, rg_global_slot(s, r, n.name), n.type_str)
+        end
+    end
+    if n.kind == at.AST_MEMBER and counted and not ow_is_pkg_obj(s, a, n.a):
+        path := vf_path(a, nid)
+        mut root := n.a
+        mut plain := str.Len(path) > 0
+        until root != 0 and at.KindOf(a, root) == at.AST_MEMBER:
+            plain = plain and not rg_ptr_ts(at.At(a, root).type_str)
+            root = at.At(a, root).a
+        end
+        if plain and root != 0:
+            rname := at.KindOf(a, root) == at.AST_THIS ? "this" : at.At(a, root).name
+            mut par := -1
+            if r.slot.Has(rname):
+                par = r.slot.Get(rname)
+            else at.KindOf(a, root) == at.AST_THIS or r.lnames.Has(rname):
+                par = rg_add_slot(r, rname, -1)
+            else:
+                par = rg_global_slot(s, r, rname)
+            end
+            if rg_ptr_ts(at.At(a, root).type_str) and at.KindOf(a, root) != at.AST_THIS:
+                r.kinds.Set(par, r.kinds.Get(par) | RG_K_PTR)
+            end
+            kf := rg_add_slot(r, co.Share(path), par)
+            r.fname.Set(kf, n.a == root ? n.name : "")
+            rg_note_ts(r, kf, n.type_str)
+            r.fslot.Put(nid, kf)
+        end
+    end
+    rg_strict_slots(s, r, a, n.a)
+    rg_strict_slots(s, r, a, n.b)
+    rg_strict_slots(s, r, a, n.c)
+    rg_strict_slots(s, r, a, n.d)
+    repeat at.ChildCount(a, nid) in i:
+        rg_strict_slots(s, r, a, at.Child(a, nid, i))
+    end
+end
+
+func rg_global_slot(s &: Sema, r &: Rg, name: str): int:
+    k := rg_add_slot(r, name, -1)
+    sym := scope_lookup_local(s, s.global, name)
+    if sym == 0 or sym_at(s, sym).kind != SYM_VAR or sym_at(s, sym).is_mut:
+        r.kinds.Set(k, RG_K_WILD)
+    end
+    ret k
+end
+
 func rg_free_ctx(r &: Rg):
+    r.kinds.Free()
+    r.tys.Free()
     r.names.Free()
     r.slot.Free()
     r.off.Free()
@@ -3632,7 +4125,11 @@ pub func SemaCheckRanges(s &: Sema, a &: at.Ast, fnid: int):
     end
     r.fbody = body
     rg_collect(r, a, body)
-    if r.names.Len() > RG_MAX_SLOTS:
+    if g_sm_strict != 0:
+        r.budget = RG_BUDGET * RG_STRICT_SCALE
+        rg_strict_slots(s, r, a, body)
+    end
+    if r.names.Len() > RG_MAX_SLOTS * (g_sm_strict != 0 ? RG_STRICT_SCALE : 1):
         rg_free_ctx(r)
         ret
     end
@@ -3651,4 +4148,13 @@ pub func SemaCheckRanges(s &: Sema, a &: at.Ast, fnid: int):
         end
     end
     rg_free_ctx(r)
+end
+
+pub func RangeProof(nid: int): int:
+    ret g_rg_ix.Has(nid) ? g_rg_ix.Get(nid) : 3
+end
+
+pub func RangeProofReset():
+    g_rg_ix.Free()
+    g_rg_ix = HashMap {} as HashMap<int, int>
 end

@@ -1,0 +1,127 @@
+lesson.title = Tables from structs: the built-in ORM
+lesson.part = API projects
+lesson.summary = A struct with table = "..." is a table: migrations written for you, Insert, Get, Update, Delete and pages, your own SQL checked while the program is built, and transactions
+lesson.seo_title = Salam ORM: structs as tables, migrate diff, typed SQL queries | Lesson
+lesson.description = Store Salam structs in SQLite, PostgreSQL or MySQL: [db] in salam.toml, salam migrate diff, orm.Migrate, orm.Insert, Get, Update, Delete and Page, queries/*.sql checked at build time, and transactions.
+lesson.lead = You describe a table once, as a struct. The compiler writes the SQL for it, and refuses to build a program whose structs or queries disagree with the database. This lesson builds a small console program that does all of it. Every command here was run, and the output shown is what it printed.
+lesson.body <<
+<h2 id="model">A struct is a table</h2>
+<p>The ORM is turned on by a <code dir="ltr">[db]</code> section in <code dir="ltr">salam.toml</code>. The dialect is <code dir="ltr">sqlite</code>, <code dir="ltr">postgres</code> or <code dir="ltr">mysql</code>.</p>
+<pre class="code" dir="ltr"><code>[package]
+name = "shop"
+version = "0.1.0"
+
+[db]
+dialect = "sqlite"</code></pre>
+<p><code dir="ltr">salam new model user</code> writes <code dir="ltr">models/user.salam</code>. Fill it in:</p>
+<pre class="code" dir="ltr"><code>pub type Email: str
+    length = 3 to 120
+end
+
+pub struct User:
+    table = "users"
+    pub id: int = 0
+    pub email: Email = "a@b.c"
+    pub name: str = ""
+    pub age: int = 18
+    unique(email)
+end</code></pre>
+<p>A struct with <code dir="ltr">table</code> is stored; other structs are left alone. <code dir="ltr">id</code> is the key, and an integer key is numbered by the database. A validated type such as <code dir="ltr">Email</code> is checked again when a row is read, and <code dir="ltr">unique(email)</code> becomes a unique index. A console program includes its model files itself.</p>
+<h2 id="migrate">The migration is written for you</h2>
+<p>Make the folder for your own queries first, then compare the structs with what the migrations build so far:</p>
+<pre class="code" dir="ltr"><code>salam new query users
+salam migrate diff create_users</code></pre>
+<p>It opens no database. It writes <code dir="ltr">migrations/001_create_users.sql</code> and the matching <code dir="ltr">.down.sql</code> for you to read:</p>
+<pre class="code" dir="ltr"><code>CREATE TABLE "users" (
+    "id" INTEGER PRIMARY KEY,
+    "email" TEXT NOT NULL DEFAULT 'a@b.c',
+    "name" TEXT NOT NULL DEFAULT '',
+    "age" INTEGER NOT NULL DEFAULT 18
+);
+
+CREATE UNIQUE INDEX "uq_users_email" ON "users" ("email");</code></pre>
+<h2 id="queries">Your own SQL</h2>
+<p>Simple reads and writes need no SQL. For the rest, write it in <code dir="ltr">queries/users.sql</code>. A name line makes the statement a function:</p>
+<pre class="code" dir="ltr"><code>-- name: Adults :many
+SELECT * FROM users WHERE age &gt;= :age ORDER BY name;</code></pre>
+<p><code dir="ltr">queries.Adults(c, age)</code> returns a list of <code dir="ltr">User</code>, because <code dir="ltr">SELECT *</code> covers the whole struct. <code dir="ltr">:one</code> returns one row or nothing, and <code dir="ltr">:exec</code> only runs. The statement is checked against the migrations while the program is built, so a misspelled column stops the build at the line of the <code dir="ltr">.sql</code> file:</p>
+<pre class="code" dir="ltr"><code>error[E470]: queries/users.sql:8: no column named "agee" in this statement</code></pre>
+<h2 id="program">The program</h2>
+<p>This is all of <code dir="ltr">main.salam</code>:</p>
+<pre class="code" dir="ltr"><code>import db
+import db.sqlite
+import db.orm
+import queries
+
+include user_model "models/user.salam"
+
+func open(): dyn db.BoundConnection:
+    ret sqlite.Open("shop.db")
+end
+
+func work(c: orm.Session) throw:
+    println "applied", try orm.Migrate(c)
+
+    ann := try orm.Insert(c, user_model.User { email = "ann@example.com" as user_model.Email, name = "Ann", age = 31 })
+    _bob := try orm.Insert(c, user_model.User { email = "bob@example.com" as user_model.Email, name = "Bob", age = 17 })
+    println "added", ann.id, ann.name
+
+    mut found := (try orm.Get&lt;user_model.User&gt;(c, ann.id)).Unwrap()
+    found.age = 32
+    println "updated", try orm.Update(c, found)
+
+    adults := try queries.Adults(c, 18)
+    each u in adults:
+        println "adult", u.name, u.age
+    end
+
+    page := try orm.Page&lt;user_model.User&gt;(c, "", 1)
+    println "first page", page.items.Len(), "more", page.next != ""
+
+    try:
+        _again := try orm.Insert(c, user_model.User { email = "ann@example.com" as user_model.Email })
+    catch e:
+        println "taken", e.kind == ErrorKind.AlreadyExists
+    end
+
+    println "deleted", try orm.Delete&lt;user_model.User&gt;(c, ann.id)
+end
+
+func both(p: orm.Pool) throw:
+    t := try orm.Begin(p)
+    defer t.Release()
+    _c := try orm.Insert(t, user_model.User { email = "cid@example.com" as user_model.Email, name = "Cid" })
+    try t.Commit()
+end
+
+func main:
+    mut p := orm.NewPool(2, open)
+    try:
+        c := try orm.Acquire(p)
+        defer c.Release()
+        try work(c)
+        try both(p)
+    catch e:
+        println "failed", e.message
+    end
+    orm.Close(p)
+end</code></pre>
+<p><code dir="ltr">orm.Migrate</code> applies the migrations, which were put into the program while it was built. A pool gives each caller its own connection, and <code dir="ltr">defer c.Release()</code> returns it even when something throws. Writes between <code dir="ltr">orm.Begin</code> and <code dir="ltr">Commit</code> happen together or not at all.</p>
+<pre class="code" dir="ltr"><code>salam run main.salam</code></pre>
+<pre class="code" dir="ltr"><code>applied 1
+added 1 Ann
+updated true
+adult Ann 32
+first page 1 more true
+taken true
+deleted true</code></pre>
+<p>Run it a second time and it stops at the first insert, because <code dir="ltr">ann</code> and <code dir="ltr">bob</code> are already there; delete <code dir="ltr">shop.db</code> to start over. A broken unique rule is its own error kind, <code dir="ltr">AlreadyExists</code>, so there is no need to look first.</p>
+<h2 id="change">When the struct changes</h2>
+<p>Add a field to <code dir="ltr">User</code>:</p>
+<pre class="code" dir="ltr"><code>pub bio: str? = null</code></pre>
+<p>The build now stops, because the database has no such column:</p>
+<pre class="code" dir="ltr"><code>error[E465]: column 'bio' of table 'users' is in no migration; add it with a migration</code></pre>
+<p><code dir="ltr">salam migrate diff add_bio</code> writes the step, and <code dir="ltr">salam run</code> applies it. A rename needs <code dir="ltr">was(new, "old")</code> in the struct, so that the data is kept. See <a href="/learn/api-tools/#migrate-diff">the tools lesson</a> for what <code dir="ltr">diff</code> refuses to do.</p>
+<h2 id="api">In an API project</h2>
+<p>The same structs, migrations and queries work in an API project, where <code dir="ltr">orm</code> and <code dir="ltr">queries</code> belong in <code dir="ltr">store/</code>; <code dir="ltr">salam check</code> warns (W361) when another layer imports them. One thing to know today: the rows a handler returns are not freed after the answer is sent, so a list route grows the memory of a long running server.</p>
+>>

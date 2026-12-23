@@ -1,0 +1,240 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aitgfile
+
+import net.tcp
+import tls
+import encoding.json
+import crypto
+import str
+import sync
+import mem
+
+const SEND_MS := 120000
+const PIECE := 65536
+const MAX_PER_TURN := 10
+
+mut TOKEN := ""
+mut HOST := ""
+mut PORT := 443
+mut SECURE := true
+mut PREFIX := ""
+mut LOCK := sync.Mutex {}
+mut TARGETS := HashMap {} as HashMap<str, str>
+mut COUNTS := HashMap {} as HashMap<str, int>
+
+func spot(
+    p: void*, at: int
+): void*:
+    ret ((p as i64) + (at as i64)) as void*
+end
+
+func copy_text(buf: void*, at: int, s: str): int:
+    mem.Copy(spot(buf, at), s as void*, s.Len() as u64)
+    ret at + s.Len()
+end
+
+func complete(raw: str): bool:
+    he := raw.Find("\r\n\r\n")
+    if he < 0:
+        ret false
+    end
+    head := str.Lower(raw.Substr(0, he))
+    cl := head.Find("content-length:")
+    if cl < 0:
+        ret false
+    end
+    tail := head.Substr(cl + 15, head.Len() - cl - 15)
+    le := tail.Find("\r\n")
+    want := str.Trim(le >= 0 ? tail.Substr(0, le) : tail).ToInt()
+    ret raw.Len() - he - 4 >= want
+end
+
+func body_of(raw: str): str:
+    open := raw.Find("\r\n\r\n")
+    if open < 0:
+        ret ""
+    end
+    rest := raw.Substr(open + 4, raw.Len() - open - 4)
+    first := rest.Find("{")
+    if first < 0:
+        ret ""
+    end
+    ret rest.Substr(first, rest.Len() - first)
+end
+
+func post(buf: void*, n: int): str:
+    mut raw := ""
+    mut off := 0
+    if SECURE:
+        mut c := tls.Dial(HOST, PORT, tls.NewConfig(HOST))
+        if not tls.ConnOk(c):
+            tls.Close(c)
+            ret ""
+        end
+        tcp.SetDeadline(tcp.ConnFromFd(tls.Fd(c)), SEND_MS)
+        until off < n:
+            size := n - off < PIECE ? n - off : PIECE
+            got := tls.WriteBytes(c, spot(buf, off), size)
+            if got <= 0:
+                break
+            end
+            off += got
+        end
+        until off >= n and not complete(raw):
+            got := tls.Read(c, PIECE)
+            if got.Len() == 0:
+                break
+            end
+            raw += got
+        end
+        tls.Close(c)
+    else:
+        c := tcp.Dial(HOST, PORT)
+        if not tcp.ConnOk(c):
+            tcp.Close(c)
+            ret ""
+        end
+        tcp.SetDeadline(c, SEND_MS)
+        until off < n:
+            size := n - off < PIECE ? n - off : PIECE
+            got := tcp.WriteBytes(c, spot(buf, off), size)
+            if got <= 0:
+                break
+            end
+            off += got
+        end
+        until off >= n and not complete(raw):
+            got := tcp.Read(c, PIECE)
+            if got.Len() == 0:
+                break
+            end
+            raw += got
+        end
+        tcp.Close(c)
+    end
+    ret body_of(raw)
+end
+
+func field(edge: str, name: str, value: str): str:
+    ret "--" + edge + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value +
+        "\r\n"
+end
+
+func file_label(name: str): str:
+    mut t := str.Replace(str.Replace(name, "\r", " "), "\n", " ")
+    t = str.Replace(str.Replace(t, "\"", "'"), "\\", "_")
+    ret t.Len() > 0 ? t : "file"
+end
+
+func upload(chat: str, name: str, caption: str, data: void*, n: int): str:
+    edge := "salam" + crypto.RandomHex(16)
+    mut head := field(edge, "chat_id", chat)
+    if caption.Len() > 0:
+        head += field(edge, "caption", caption)
+    end
+    head += "--" + edge + "\r\nContent-Disposition: form-data; name=\"document\"; filename=\"" +
+        file_label(name) + "\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    foot := "\r\n--" + edge + "--\r\n"
+    size := head.Len() + n + foot.Len()
+    top := "POST " + PREFIX + "/bot" + TOKEN + "/sendDocument HTTP/1.1\r\nHost: " + HOST +
+        "\r\nUser-Agent: salam-ai\r\nAccept: application/json\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=" +
+        edge + "\r\nContent-Length: " + size + "\r\n\r\n"
+    buf := mem.Allocate((top.Len() + size + 1) as u64)
+    mut at := copy_text(buf, 0, top)
+    at = copy_text(buf, at, head)
+    mem.Copy(spot(buf, at), data, n as u64)
+    at = copy_text(buf, at + n, foot)
+    resp := post(buf, at)
+    mem.Free(buf)
+    ret resp
+end
+
+pub func Configure(token: str, host: str, port: int, secure: bool, prefix: str):
+    TOKEN = token
+    HOST = host
+    PORT = port
+    SECURE = secure
+    PREFIX = prefix
+    LOCK = sync.NewMutex()
+end
+
+pub func Begin(session: str, chat: str, turn: str):
+    if TOKEN.Len() == 0 or session.Len() == 0:
+        ret
+    end
+    _l := sync.Lock(LOCK)
+    TARGETS.Put(session, turn + "|" + chat)
+    COUNTS.Put(session, 0)
+    _u := sync.Unlock(LOCK)
+end
+
+pub func End(session: str, turn: str):
+    if TOKEN.Len() == 0 or session.Len() == 0:
+        ret
+    end
+    _l := sync.Lock(LOCK)
+    if TARGETS.Has(session) and str.StartsWith(TARGETS.Get(session), turn + "|"):
+        _t := TARGETS.Remove(session)
+        _c := COUNTS.Remove(session)
+    end
+    _u := sync.Unlock(LOCK)
+end
+
+pub func Target(session: str): str:
+    if TOKEN.Len() == 0:
+        ret ""
+    end
+    mut chat := ""
+    _l := sync.Lock(LOCK)
+    if TARGETS.Has(session):
+        v := TARGETS.Get(session)
+        bar := v.Find("|")
+        chat = v.Substr(bar + 1, v.Len() - bar - 1)
+    end
+    _u := sync.Unlock(LOCK)
+    ret chat
+end
+
+pub func Allow(session: str): bool:
+    mut ok := false
+    _l := sync.Lock(LOCK)
+    if COUNTS.Has(session):
+        used := COUNTS.Get(session)
+        ok = used < MAX_PER_TURN
+        if ok:
+            COUNTS.Put(session, used + 1)
+        end
+    end
+    _u := sync.Unlock(LOCK)
+    ret ok
+end
+
+pub func Send(chat: str, name: str, caption: str, data: void*, n: int): str:
+    mut resp := upload(chat, name, caption, data, n)
+    if json.Get(resp, "error_code") == "429":
+        mut wait := json.GetPath(resp, "parameters.retry_after").ToInt()
+        if wait <= 0 or wait > 20:
+            wait = 3
+        end
+        sync.SleepMs(wait * 1000 + 200)
+        resp = upload(chat, name, caption, data, n)
+    end
+    if json.Get(resp, "ok") == "true":
+        ret ""
+    end
+    why := json.Get(resp, "description")
+    println "salam-ai telegram: sendDocument failed:", why
+    ret why.Len() > 0 ? why : "Telegram did not answer"
+end

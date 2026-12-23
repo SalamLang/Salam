@@ -374,6 +374,19 @@ in Persian and English and starts answering.
   are kept balanced. Private chats only. At most 5 Telegram accounts per Salam
   account. Voice messages and audio files are converted to text first (see Voice
   messages in the Telegram bot above).
+- **Files from the user.** A linked user can send photos and documents, alone or as an
+  album (up to 10 items, 12 MB together); an album is one message with one answer.
+  Images, text, code and ZIP files reach the model as they do from the site, the files
+  are stored and listed in the chat history, and in a cloud chat every file, whatever
+  its type, is also saved in the sandbox under `/work/uploads`. There, an audio or video
+  file sent with a caption, or several together, is a file to work on and is not
+  transcribed. In a chat without a
+  sandbox only the types the site accepts work. Guests are asked to sign in.
+- **Files to the user.** The assistant calls `send_file` with a path in the sandbox and
+  the file arrives in the same Telegram chat as a document (20 MB each, 10 per answer).
+  The API reads it from the sandbox and uploads it itself, so the bot token never enters
+  the sandbox. The tool only works while an answer to a Telegram message is being
+  written.
 
 | Method and path            | Purpose                                                |
 | -------------------------- | ------------------------------------------------------ |
@@ -384,7 +397,8 @@ in Persian and English and starts answering.
 | `DELETE /telegram/:id`     | disconnect one Telegram account                        |
 
 `node ai/backend/tests/telegram_flow.mjs` tests it against a running API with
-`ai/backend/tests/telegram_mock.mjs` standing in for Telegram (`AI_TELEGRAM_API`);
+`ai/backend/tests/telegram_mock.mjs` standing in for Telegram (`AI_TELEGRAM_API`)
+(`SECTION=files` or `SECTION=voice` runs only that part);
 `salam run ai/backend/tests/tgmd_test.salam --backend=vm` tests the Markdown converter, and
 `salam run ai/backend/tests/policy_test.salam --backend=vm` tests the language detection of the Salam-only rule.
 
@@ -410,7 +424,7 @@ App configured.
 A chat can be a cloud chat (`chats.cloud = 1`): it has a private Linux container
 (see `sandbox/`) and, through the same bridge MCP server the desktop agent uses, the
 tools `shell`, `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`,
-`run_tests` and `browser`, plus `github_api`, `github_mcp`, `github_git`, `figma_api` and `figma_export`. The
+`run_tests` and `browser`, plus `github_api`, `github_mcp`, `github_git`, `figma_api`, `figma_export` and `send_file` (Telegram only). The
 chat's random `bridge_token` is the session id the engine passes in every call, as
 for a desktop chat, so the engine needs no new configuration. Calls run on worker
 threads, are recorded in `bridge_calls` (the site shows them as command boxes) and,

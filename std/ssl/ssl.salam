@@ -16,7 +16,19 @@ package ssl
  */
 
 import mem
+import str
 import tls
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    import sync
+end
+
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    extern:
+        func pthread_self(): usize
+    end
+end
 
 @en "VERIFY_NONE"
 @fa "بدون تایید"
@@ -50,7 +62,14 @@ const _ERROR_SSL := 1
 const _ERROR_SYSCALL := 5
 const _ERROR_ZERO_RETURN := 6
 
-mut _last_error := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    mut _errors_mu := sync.NewMutex()
+else:
+    mut _errors_held := 0
+end
 
 @en "Context"
 @fa "زمینه"
@@ -88,6 +107,41 @@ struct _Session:
     pub err: str = ""
 end
 
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    func _who(): i64: ret pthread_self() as i64 end
+else:
+    func _who(): i64: ret 0 end
+end
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    func _errors_lock(): sync.Lock(_errors_mu) end
+
+    func _errors_unlock(): sync.Unlock(_errors_mu) end
+else:
+    func _errors_lock(): _errors_held++ end
+
+    func _errors_unlock(): _errors_held-- end
+end
+
+func _set_error(msg: str):
+    _errors_lock()
+    defer _errors_unlock()
+    id := _who()
+    if _errors.Has(id): mem.Free(_errors.Get(id) as void*) end
+    _errors.Put(id, str.Clone(msg))
+end
+
+func _take_error(): str:
+    _errors_lock()
+    defer _errors_unlock()
+    id := _who()
+    if not _errors.Has(id): ret str.Clone("") end
+    msg := _errors.Get(id)
+    _errors.Remove(id)
+    ret msg
+end
+
 func _ctx_of(ctx: Context): _Ctx*:
     ret ctx.handle as _Ctx*
 end
@@ -98,7 +152,7 @@ end
 
 func _fail(s: _Session*, msg: str): bool:
     s[0].err = msg
-    _last_error = msg
+    _set_error(msg)
     ret false
 end
 

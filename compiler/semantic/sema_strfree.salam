@@ -21,6 +21,7 @@ pub struct SfScan:
     pub full: bool = false
     pub efreed: bool = false
     pub handed: bool = false
+    pub loose: bool = false
 end
 
 pub struct SfCand:
@@ -2940,6 +2941,69 @@ func sf_shallow_insert_owned(
     ret false
 end
 
+func sf_loose_arg(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    ret e != 0 and str.Equals(at.At(a, e).type_str, "str") and
+        not sf_owned_expr(s, a, body, e, 0)
+end
+
+func sf_loose_init(s &: Sema, a &: at.Ast, body: int, init: int): bool:
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    ret e != 0 and at.KindOf(a, e) != at.AST_STRUCT_LIT and
+        not sf_shallow_init_owned(s, a, body, e)
+end
+
+// True when this use of the container can leave in it a str it does not
+// own, such as a literal or a borrowed string, which FreeAll() or a
+// per element mem.Free would crash on. It only picks the advice of a
+// report and never decides whether there is one.
+func sf_loose_use(
+    s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, r: int, kind: int
+): bool:
+    p := su_parent(pm, r)
+    if p == 0:
+        ret false
+    end
+    if at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r:
+        ret sf_loose_init(s, a, body, at.At(a, p).b)
+    end
+    if at.KindOf(a, p) == at.AST_INDEX and at.At(a, p).a == r:
+        g := su_parent(pm, p)
+        ret g != 0 and at.KindOf(a, g) == at.AST_ASSIGN and at.At(a, g).a == p and
+            sf_loose_arg(s, a, body, at.At(a, g).b)
+    end
+    if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r:
+        d := su_call_decl(s, p)
+        repeat at.ChildCount(a, p) in i:
+            if d != 0 and at.Child(a, p, i) == r and i < at.ChildCount(a, d) and
+                at.At(a, at.Child(a, d, i)).is_ref:
+                ret true
+            end
+        end
+        ret false
+    end
+    call := sf_recv_call(a, pm, r)
+    if call == 0:
+        ret false
+    end
+    key := su_method_key(at.At(a, at.At(a, call).a).name)
+    if str.Equals(key, "push"):
+        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 0))
+    end
+    if str.Equals(key, "put") or (kind != 1 and str.Equals(key, "insert")):
+        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 0)) or
+            sf_loose_arg(s, a, body, sf_call_child(a, call, 1))
+    end
+    if str.Equals(key, "insert") or str.Equals(key, "set") or str.Equals(
+        key, "resize_set"
+    ) or str.Equals(key, "operator_index_set"):
+        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 1))
+    end
+    ret false
+end
+
 // True when node sits inside a loop (each, until/while or repeat) in
 // this body: freeing elements one by one only disposes of all of them
 // when the free runs per element, so a single direct free outside a
@@ -3150,9 +3214,13 @@ func sf_scan_container(
     mut full := false
     mut efreed := false
     mut handed := false
+    mut loose := sf_loose_init(s, a, body, init)
     repeat refs.Len() in ri:
         r := refs.Get(ri)
         p0 := su_parent(pm, r)
+        if sf_loose_use(s, a, body, pm, r, kind):
+            loose = true
+        end
         if su_in_lambda(a, pm, r):
             handed = true
         end
@@ -3227,7 +3295,14 @@ func sf_scan_container(
         end
     end
     refs.Free()
-    ret SfScan { owned = owned, shallow = shallow, full = full, efreed = efreed, handed = handed }
+    ret SfScan {
+        owned = owned,
+        shallow = shallow,
+        full = full,
+        efreed = efreed,
+        handed = handed,
+        loose = loose
+    }
 end
 
 // A fresh Vector or HashMap whose elements are themselves owned (the
@@ -3304,7 +3379,15 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
                 mut help := i18.Tr(
                     "call FreeAll() instead of Free() to release the owned elements too, or free each element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container"
                 )
-                if not sf_freeall_ok(s, a, init, kind):
+                if sc.loose and not sf_freeall_ok(s, a, init, kind):
+                    help = i18.Tr(
+                        "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
+                    )
+                else sc.loose:
+                    help = i18.Tr(
+                        "some elements may be string literals or borrowed text, which crash when freed, so do not free every element as it is: put a str.Clone() of each of those into the container instead, and then call FreeAll()"
+                    )
+                else not sf_freeall_ok(s, a, init, kind):
                     help = i18.Tr(
                         "free each owned element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container; call FreeAll() only when every element, and for a map every key and value, is an owned heap pointer such as str"
                     )
@@ -3362,7 +3445,7 @@ func sf_user_frees(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, n
     ret hit
 end
 
-func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand):
+func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand, loose: bool):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak") or
         c.dup or c.moved:
         ret
@@ -3373,9 +3456,14 @@ func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand):
         ),
         co.ArgStr(c.name)
     )
-    help := i18.Tr(
+    mut help := i18.Tr(
         "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
     )
+    if loose:
+        help = i18.Tr(
+            "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
+        )
+    end
     if g_sm_leak_strict:
         serr_help(s, 345, span_of(a, c.decl), msg, help)
     else:
@@ -3414,9 +3502,18 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
                     ),
                     co.ArgStr(name)
                 )
-                help := i18.Tr(
+                mut help := i18.Tr(
                     "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run"
                 )
+                if sc.loose and not sf_freeall_ok(s, a, init, kind):
+                    help = i18.Tr(
+                        "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
+                    )
+                else sc.loose:
+                    help = i18.Tr(
+                        "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the elements you keep with str.Clone() too, and then call FreeAll() on it, or return or store the container, or mark the function with @leak when it is meant to live for the whole run"
+                    )
+                end
                 if g_sm_leak_strict:
                     serr_help(s, 345, span_of(a, d), msg, help)
                 else:
@@ -4271,7 +4368,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if sc.shallow == 0 and not sc.full and not sc.efreed and
                     moves == 0 and not sf_user_frees(s, a, pm, body, c.name) and
                     not sf_copied(a, pm, body, c.name):
-                    sf_report_handed_out(s, a, fnid, c)
+                    sf_report_handed_out(s, a, fnid, c, sc.loose)
                 end
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
                 c.kind = 4

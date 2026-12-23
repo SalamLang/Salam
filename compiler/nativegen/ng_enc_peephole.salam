@@ -559,6 +559,58 @@ func xor_zero(g &: Ng):
     end
 end
 
+func writes_low32(g &: Ng, j: int, r: int): bool:
+    op := g.mc.op[j]
+    if g.mc.sz[j] != 4 or g.mc.r0[j] != r:
+        ret false
+    end
+    cc := g.mc.cc[j]
+    if op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM:
+        ret cc == ALU_ADD or cc == ALU_SUB or cc == ALU_AND or cc == ALU_OR or cc == ALU_XOR
+    end
+    ret op == M_IMUL_RRI or op == M_IMUL_RR or op == M_LD or op == M_MOV_RR
+end
+
+func drop_rezero(g &: Ng):
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    repeat g.mc.op.Len() in i:
+        r := g.mc.r0[i]
+        if g.mc.op[i] != M_MOV_RR or g.mc.sz[i] != 4 or r < 0 or r >= 16 or g.mc.r1[i] != r:
+            continue
+        end
+        mut j := i - 1
+        mut steps := 0
+        until j >= 0 and steps < 8:
+            op := g.mc.op[j]
+            if op == M_NOP or op == M_COPY:
+                j--
+                continue
+            end
+            if op == M_JCC:
+                j--
+                steps++
+                continue
+            end
+            if not sf_known(op):
+                break
+            end
+            if writes_low32(g, j, r):
+                g.mc.op[i] = M_NOP
+                break
+            end
+            mi_regs(g, j, uses, defs)
+            if sf_has(defs, r):
+                break
+            end
+            j--
+            steps++
+        end
+    end
+    uses.Free()
+    defs.Free()
+end
+
 func dup_test(g &: Ng):
     mut refs := Vector {} as Vector<int>
     mut lpos := Vector {} as Vector<int>
@@ -609,6 +661,60 @@ func dup_test(g &: Ng):
     end
     refs.Free()
     lpos.Free()
+end
+
+func dc_flags(g &: Ng, i: int): bool:
+    op := g.mc.op[i]
+    if op == M_TEST_RR:
+        ret g.mc.mk[i] == MK_NONE
+    end
+    ret (op == M_ALU_RR or op == M_ALU_RI) and g.mc.cc[i] == ALU_CMP and g.mc.mk[i] == MK_NONE
+end
+
+func dc_same(g &: Ng, x: int, y: int): bool:
+    ret g.mc.op[x] == g.mc.op[y] and g.mc.sz[x] == g.mc.sz[y] and g.mc.r0[x] == g.mc.r0[y] and
+        g.mc.r1[x] == g.mc.r1[y] and g.mc.imm[x] == g.mc.imm[y]
+end
+
+func dup_cmp(g &: Ng):
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    jump_refs(
+        g, refs, lpos
+    )
+    mut c := -1
+    repeat g.mc.op.Len() in i:
+        op := g.mc.op[i]
+        if op == M_NOP or op == M_COPY or (op == M_LABEL and refs[g.mc.tgt[i]] == 0):
+            continue
+        end
+        if dc_flags(g, i):
+            if c >= 0 and dc_same(g, c, i):
+                g.mc.op[i] = M_NOP
+            else:
+                c = i
+            end
+            continue
+        end
+        if c < 0:
+            continue
+        end
+        if op != M_MOV_RR and op != M_MOVZX_RR and op != M_LEA and op != M_CMOV and
+            op != M_SETCC and op != M_MOV_RI and op != M_ST and op != M_LD:
+            c = -1
+            continue
+        end
+        mi_regs(g, i, uses, defs)
+        if sf_has(defs, g.mc.r0[c]) or (g.mc.r1[c] >= 0 and sf_has(defs, g.mc.r1[c])):
+            c = -1
+        end
+    end
+    refs.Free()
+    lpos.Free()
+    uses.Free()
+    defs.Free()
 end
 
 func share_epilogue(g &: Ng):

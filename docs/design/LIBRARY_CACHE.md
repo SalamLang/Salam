@@ -167,6 +167,13 @@ pays only for the page itself.
   began with into the note, and the helper loads those when they changed.
 - After an answer the helper prepares itself and then says `ready`. A save that
   comes before that is built the usual way.
+- `salam serve --render` also compiles a server for each save. The helper starts a
+  second one for that, with std loaded for the native target. Its requests carry
+  a tag and its answers start with it, because a build whose page failed does not
+  wait for its server.
+- The note also lists the std functions the build reached, each after a `+`. The
+  helper checks their bodies in advance, so a save checks only the code of the
+  project.
 - Before each build the helper compares the size and time of every std file with
   what it loaded. If one differs, or was written in the last two seconds, it
   answers `again` and ends, and the server starts a new one.
@@ -174,8 +181,8 @@ pays only for the page itself.
   server builds the usual way from then on. `SALAM_NO_WARM=1` does the same from
   the start. Windows has no `fork` and always builds the usual way.
 
-The output has to be the same as that of a build of its own. The test is
-`tools/bash/test-dev-warm.sh`.
+The output has to be the same as that of a build of its own, byte for byte, for
+pages and for servers. The test is `tools/bash/test-dev-warm.sh`.
 
 ## Unused code today
 

@@ -1,0 +1,205 @@
+package nativegen
+
+const BM_ARM_MAX := 6
+
+func bm_store(g &: Ng, t: int, b: int, j: int): int:
+    if g.b_npred[t] != 1 or g.b_pred[g.b_ps[t]] != b:
+        ret -1
+    end
+    mut st := -1
+    mut n := 0
+    mut i := g.b_first[t]
+    until i >= 0:
+        op := g.i_op[i]
+        if op == OP_BR:
+            ret g.i_b[i] == j ? st : -1
+        end
+        if op == OP_STORE:
+            if st >= 0 or (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                ret -1
+            end
+            st = i
+        else not spec_ok(op):
+            ret -1
+        end
+        n++
+        if n > BM_ARM_MAX:
+            ret -1
+        end
+        i = g.i_next[i]
+    end
+    ret -1
+end
+
+func bm_same_addr(g &: Ng, p: int, q: int): bool:
+    if p == q:
+        ret true
+    end
+    if p < 0 or q < 0 or g.v_kind[p] != VK_INS or g.v_kind[q] != VK_INS:
+        ret false
+    end
+    x := g.v_def[p]
+    y := g.v_def[q]
+    ret g.i_op[x] == OP_ADDR and g.i_op[y] == OP_ADDR and g.i_a[x] == g.i_a[y] and
+        g.i_b[x] == g.i_b[y] and g.i_x[x] == g.i_x[y] and g.i_d[x] == g.i_d[y]
+end
+
+func bm_load_in(g &: Ng, v: int, b: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    ret g.i_op[d] == OP_LOAD and g.i_blk[d] == b
+end
+
+func bm_step(g &: Ng, v1: int, v0: int): int:
+    if v1 < 0 or g.v_kind[v1] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[v1]
+    if g.i_op[d] != OP_ADD or g.i_a[d] != v0 or not is_cint(g, g.i_b[d]) or
+        g.v_i[g.i_b[d]] != (1 as i64) or (g.i_ty[d] != T_I32 and g.i_ty[d] != T_I64):
+        ret -1
+    end
+    ret d
+end
+
+func bm_phis_ok(g &: Ng, j: int, tb: int, fb: int): bool:
+    mut nt := 0
+    mut nf := 0
+    mut i := g.b_first[j]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        tv := phi_val_for(g, i, tb)
+        fv := phi_val_for(g, i, fb)
+        if tv != fv:
+            if bm_step(g, tv, fv) >= 0:
+                nt++
+            else bm_step(g, fv, tv) >= 0:
+                nf++
+            else:
+                ret false
+            end
+        end
+        i = g.i_next[i]
+    end
+    ret nt == 1 and nf == 1
+end
+
+func bm_copy(g &: Ng, op: int, ty: int, x: int, a: int, b: int, term: int): int:
+    n := ins_new(g, op, ty)
+    g.i_x[n] = x
+    g.i_a[n] = a
+    g.i_b[n] = b
+    v := new_res(g, n)
+    ins_before(g, term, n)
+    ret v
+end
+
+func branch_merge_block(g &: Ng, b: int, inl &: Vector<bool>): bool:
+    term := g.b_last[b]
+    if term < 0 or g.i_op[term] != OP_CBR or not inl[b]:
+        ret false
+    end
+    c := g.i_a[term]
+    tb := g.i_b[term]
+    fb := g.i_c[term]
+    if tb == fb or c < 0 or g.v_kind[c] != VK_INS or g.v_uses[c] != 1:
+        ret false
+    end
+    cd := g.v_def[c]
+    x := g.i_a[cd]
+    y := g.i_b[cd]
+    if g.i_op[cd] != OP_ICMP or not bm_load_in(g, x, b) or not bm_load_in(g, y, b) or
+        (g.v_ty[x] != T_I32 and g.v_ty[x] != T_I64):
+        ret false
+    end
+    tl := g.b_last[tb]
+    if tl < 0 or g.i_op[tl] != OP_BR:
+        ret false
+    end
+    j := g.i_b[tl]
+    if j == b or j == tb or j == fb or g.b_npred[j] != 2:
+        ret false
+    end
+    ts := bm_store(g, tb, b, j)
+    fs := bm_store(g, fb, b, j)
+    if ts < 0 or fs < 0 or not bm_same_addr(g, g.i_b[ts], g.i_b[fs]):
+        ret false
+    end
+    tv := g.i_a[ts]
+    fv := g.i_a[fs]
+    if not ((tv == x and fv == y) or (tv == y and fv == x)) or not bm_phis_ok(g, j, tb, fb):
+        ret false
+    end
+    ptr := g.i_b[ts]
+    z := bm_copy(g, OP_ZEXT, T_I32, T_I1, c, -1, term)
+    c2 := bm_copy(g, OP_ICMP, T_I1, g.i_x[cd], x, y, term)
+    sel := ins_new(g, OP_SELECT, g.v_ty[x])
+    g.i_a[sel] = c2
+    g.i_b[sel] = tv
+    g.i_c[sel] = fv
+    sv := new_res(g, sel)
+    ins_before(g, term, sel)
+    ins_unlink(g, fs)
+    ins_unlink(g, ts)
+    hoist_block(g, tb, term)
+    hoist_block(g, fb, term)
+    st := ins_new(g, OP_STORE, g.i_ty[ts])
+    g.i_x[st] = g.i_x[ts]
+    g.i_f[st] = g.i_f[ts]
+    g.i_a[st] = sv
+    g.i_b[st] = ptr
+    ins_before(g, term, st)
+    repl_grow(g)
+    mut i := g.b_first[j]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        nx := g.i_next[i]
+        pt := phi_val_for(g, i, tb)
+        pf := phi_val_for(g, i, fb)
+        mut r := pt
+        if pt != pf:
+            up := bm_step(g, pt, pf)
+            d := up >= 0 ? up : bm_step(g, pf, pt)
+            ty := g.i_ty[d]
+            mut inc := z
+            if ty == T_I64:
+                inc = bm_copy(g, OP_ZEXT, T_I64, T_I32, inc, -1, term)
+            end
+            if up >= 0:
+                r = bm_copy(g, OP_ADD, ty, 0, g.i_a[d], inc, term)
+            else:
+                r = bm_copy(g, OP_SUB, ty, 0, g.i_res[d], inc, term)
+            end
+            g.i_f[g.v_def[r]] = g.i_f[d] & IF_NSW
+        end
+        repl_grow(g)
+        replace_res(g, i, r)
+        i = nx
+    end
+    g.i_op[term] = OP_BR
+    g.i_a[term] = -1
+    g.i_b[term] = j
+    g.i_c[term] = -1
+    ret true
+end
+
+func branch_merge(g &: Ng): bool:
+    count_uses(g)
+    mut inl := Vector {} as Vector<bool>
+    mark_loops(g, inl)
+    mut changed := false
+    each b in g.b_rpo:
+        if g.b_first[b] >= 0 and branch_merge_block(g, b, inl):
+            changed = true
+        end
+    end
+    inl.Free()
+    if changed:
+        remap_all(g)
+        build_cfg(g)
+        simplify_phis(g)
+        dce(g)
+        count_uses(g)
+    end
+    ret changed
+end

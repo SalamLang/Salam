@@ -497,107 +497,29 @@ pub func RunOpts(
     src_path: str
 ): Output:
     mut v := new_lv0()
-    v.log = lgr
-    v.module = module_name
-    v.entry = str.Len(entry) > 0 ? entry : "main"
-    v.ok = true
-    v.ib.debug = opts.debug_info
-    v.dwarf_version = opts.dwarf_version == 4 ? 4 : 5
-    v.safe = not opts.release
-    v.triple = opts.target_triple
-    v.div_check = v.safe or not div_traps(v.triple)
-    v.freestanding = TargetIsFreestanding(v.triple)
-    v.lib_mode = opts.lib_mode
-    v.protect = opts.protect and not v.freestanding
-    v.exports = opts.exports
-    v.libc_salam = str.Equals(opts.libc, "salam")
-    v.libc_glibc = resolve_glibc(v.triple) and not v.libc_salam
-    v.ptr_bits = target_ptr_bits_of(v.triple)
-    v.usize = v.ptr_bits == 32 ? "i32" : "i64"
-    v.optsize = opts.opt_level == LV_OPT_OS or opts.opt_level == LV_OPT_OZ
-    v.minsize = opts.opt_level == LV_OPT_OZ
-    v.cold_size = opts.cold_size
-    v.fp_contract = opts.fp_contract
-    v.fast_math = opts.fast_math
-    v.mark_units = opts.mark_units
+    lv_setup(v, lgr, module_name, entry, opts)
     v.single_threaded = cg.ModuleSingleThreaded(a, program) and not target_is_windows_of(v.triple)
     v.out_locked = not v.single_threaded or cg.ProgramMayThread(s, a, program)
-    v.jit = opts.output_mode == LV_OUT_JIT
-    v.hw_on = not opts.no_hw
-    mut mtriple := v.triple
-    if str.Len(mtriple) == 0:
-        mtriple = host_module_triple()
-    end
-    g_lv_inode64 = target_is_macos_x64(crash_triple(v))
-    g_lv_own_syms.Clear()
-    repeat at.Count(a) - 1 in ni:
-        n := at.Get(a, ni + 1)
-        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0 and co.IsDarwinInode64(n.name):
-            g_lv_own_syms.Push(n.name)
+    lv_darwin_syms(v, a)
+    plan := ready_plan(v, s, opts)
+    ready := ready_take(v, a, plan)
+    if ready:
+        emit_struct_types(v, s, a, program)
+    else:
+        lv_header(v)
+        if v.ib.debug:
+            debug_init(v, src_path)
         end
-    end
-    irb.ModuleHeader(v.ib, module_name, mtriple, datalayout(v.triple))
-    if v.ib.debug:
-        debug_init(v, src_path)
-    end
-    rename_shadowed_libc_exports(s, a, program)
-    emit_prologue(v, a)
-    if sm.MemDebug(s) or sm.BenchMem(s):
-        lv_use_tracked_mem(v, s, a)
-    end
-    emit_struct_types(v, s, a, program)
-    mut core_pk := 0
-    mut p := 0
-    until p < sm.PackageCount(s) and core_pk == 0:
-        pk := sm.PackageAt(s, p)
-        if pk != 0:
-            py := sm.SymAt(s, pk)
-            if py.kind == sm.SYM_PACKAGE and str.Equals(py.name, "core"):
-                core_pk = pk
-            end
+        rename_shadowed_libc_exports(s, a, program)
+        emit_prologue(v, a)
+        if sm.MemDebug(s) or sm.BenchMem(s):
+            lv_use_tracked_mem(v, s, a)
         end
-        p++
-    end
-    if core_pk != 0 and s.prelude_err != 0:
-        touch_pkg(v, s, a, core_pk)
-    end
-    if core_pk != 0 and sm.SymAt(s, core_pk).members != 0:
-        cmembers := sm.SymAt(s, core_pk).members
-        repeat (v.safe or co.KeepsOvf() ? 10 : 4) in ri:
-            fs := sm.LookupLocal(s, cmembers, k_lv_rt_essentials[ri])
-            if fs != 0:
-                fsym := sm.SymAt(s, fs)
-                if fsym.kind == sm.SYM_FUNC and fsym.overloads.Len() > 0:
-                    sigid := fsym.overloads.Get(0)
-                    d := sm.SigAt(s, sigid).decl
-                    mut skip := false
-                    if d != 0:
-                        dn := at.Get(a, d)
-                        if dn.is_extern and dn.a == 0:
-                            skip = true
-                        end
-                    end
-                    if not skip:
-                        ensure_fn(v, s, a, d, 0, cmembers)
-                    end
-                end
-            end
-        end
-    end
-    repeat k_lv_prologue_externs.Len() in pe:
-        mut pe_owner := 0
-        pe_sig := body_sig_for(s, a, k_lv_prologue_externs[pe], pe_owner)
-        if pe_sig >= 0:
-            ensure_fn(v, s, a, sm.SigAt(s, pe_sig).decl, 0, sm.SymAt(s, pe_owner).members)
-        end
-    end
-    if v.libc_salam:
-        root_libc(v, s, a)
+        emit_struct_types(v, s, a, program)
+        lv_essentials(v, s, a)
     end
     emit_externs(v, s, a)
-    main_g0 := v.gdefer.Len()
     emit_globals(v, s, a, program)
-    main_g1 := v.gdefer.Len()
     repeat sm.PackageCount(s) in pi:
         pkid := sm.PackageAt(s, pi)
         pky := sm.SymAt(s, pkid)
@@ -616,19 +538,7 @@ pub func RunOpts(
             end
         end
     end
-    if main_g1 > main_g0 and v.gdefer.Len() > main_g1:
-        mut moved := Vector {} as Vector<int>
-        repeat main_g1 - main_g0 in mi:
-            moved.Push(v.gdefer.Get(main_g0 + mi))
-        end
-        repeat v.gdefer.Len() - main_g1 in ti:
-            v.gdefer.Set(main_g0 + ti, v.gdefer.Get(main_g1 + ti))
-        end
-        repeat moved.Len() in mi:
-            v.gdefer.Set(v.gdefer.Len() - moved.Len() + mi, moved.Get(mi))
-        end
-        moved.Free()
-    end
+    globals_in_load_order(v, s)
     emit_impls(v, s, a)
     lg.Log(
         lgr,
@@ -659,6 +569,8 @@ pub func RunOpts(
     o.ok = v.ok
     o.error = v.first_error
     o.unchecked = v.unchecked
+    o.plan = plan
+    o.std_made = ready_names(v)
     lg.Log(
         lgr,
         lg.PH_CODEGEN,

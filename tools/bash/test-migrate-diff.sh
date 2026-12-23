@@ -117,7 +117,7 @@ printf '[db]\ndialect = "sqlite"\n' >salam.toml
 "$salam" new model blog_post --no-color --log-level=error 2>&1
 "$salam" new query blog_posts --no-color --log-level=error 2>&1
 show models/blog_post.salam queries/blog_posts.sql
-printf 'include models "models/blog_post.salam"\n\nfunc main:\n    _p := models.BlogPost {}\nend\n' >main.salam
+printf 'include blog_post_model "models/blog_post.salam"\n\nfunc main:\n    _p := blog_post_model.BlogPost {}\nend\n' >main.salam
 diff_run create .
 printf '[package]\nname = "x"\n' >salam.toml
 "$salam" new query other --no-color --log-level=error 2>&1

@@ -2198,8 +2198,8 @@ alternating runs, load 15 to 20.
 
 The last two rows are Salam programs written like the hand written C one: their
 own buffer, two decimals, bytes copied one at a time. They are slower than
-`println`. A statement that holds a `str`, an `f32` or a 128 bit value is still
-written piece by piece.
+`println`. A statement that holds an `f32` or a 128 bit value is still written
+piece by piece.
 
 ## Number conversion, measured 2026-12-23
 

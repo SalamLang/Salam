@@ -21,6 +21,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `collections.Slab<T>` (Persian `جایگاه‌ها`) holds elements that refer to each other, such as trees with parents and graphs. `Add` gives a handle to store in place of a pointer, and a handle to a removed element is recognised even after its place is used again.
 - With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
 - Validated types take `format = "ulid"`.
+- `orm.Page<User>(c, cursor, limit)` (Persian `برگه`) reads one page in key order and returns `items` and `next`, a cursor that is safe in a URL and works for composite and text keys.
 - `db.orm` writes the single row queries for a struct with `table`: `orm.Insert`, `orm.Get<User>`, `orm.Update` and `orm.Delete<User>` (Persian `درج`, `یافتن`, `به‌روزرسانی`, `حذف`). The compiler builds the SQL for the project's `[db]` dialect (E471 and E472 when it cannot), values are always bound, composite, `uuid4`, `uuid7`, `ulid` and database numbered keys work, and validated types and enums are checked again when a row is read. Fifth step of the ORM.
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
@@ -43,7 +44,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
 
-- `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. The output is the same.
+- `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. `str` values are copied into the same buffer after one length read, and `mem.Copy` with a size written as a number is copied in place instead of calling a function. The output is the same.
 
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 

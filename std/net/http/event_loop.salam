@@ -27,7 +27,7 @@ if SALAM_OS_LINUX:
         func sysconf(name: int): size
         func poll(fds: void *, nfds: usize, timeout: int): int
     end
-else SALAM_OS_MAC:
+else SALAM_OS_MAC or SALAM_OS_FREEBSD:
     extern:
         func kqueue(): int
         func kevent(
@@ -40,6 +40,28 @@ else SALAM_OS_MAC:
         ): int
         func sysconf(name: int): size
         func poll(fds: void *, nfds: usize, timeout: int): int
+    end
+else SALAM_OS_WINDOWS:
+    if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+        link dynamic "kernel32"
+        link dynamic "ws2_32"
+        extern:
+            func CreateIoCompletionPort(h: usize, port: usize, key: usize, threads: u32): usize
+            func GetQueuedCompletionStatus(
+                port: usize, bytes: void *, key: void *, overlapped: void *, ms: u32
+            ): int
+            func WSARecv(
+                s: usize,
+                bufs: void *,
+                count: u32,
+                got: void *,
+                flags: void *,
+                overlapped: void *,
+                done: void *
+            ): int
+            func WSAGetLastError(): int
+            func GetActiveProcessorCount(group: u16): u32
+        end
     end
 end
 
@@ -64,6 +86,8 @@ const _EV_HEAD_MS := 20000
 const _EV_BATCH := 8
 
 const _EV_LINGER_MS := 1
+
+const _EV_OV_BYTES := 40
 
 const _EV_PARK_BYTES := 268435456 as i64
 
@@ -126,6 +150,10 @@ mut _ev_lingering := 0 as i64
 mut _ev_spin_max := 0 as i64
 
 mut _ev_eager := 0 as i64
+
+mut _ev_port := 0 as usize
+
+mut _ev_ov := 0 as i64
 
 if SALAM_OS_LINUX:
     if defined(SALAM_CC_TCC):
@@ -192,12 +220,20 @@ if SALAM_OS_LINUX:
         if n > 64: ret 64 end
         ret n
     end
-else SALAM_OS_MAC:
-    func _ev_supported(): bool:
-        ret os.Env("SALAM_HTTP_EVENTS") == "1"
+else SALAM_OS_MAC or SALAM_OS_FREEBSD:
+    if SALAM_OS_MAC:
+        func _ev_supported(): bool: ret true end
+    else:
+        func _ev_supported(): bool:
+            ret os.Env("SALAM_HTTP_EVENTS") == "1"
+        end
     end
 
-    func _ev_size(): int: ret 32 end
+    if SALAM_OS_FREEBSD:
+        func _ev_size(): int: ret 64 end
+    else:
+        func _ev_size(): int: ret 32 end
+    end
 
     func _ev_off(): int: ret 24 end
 
@@ -209,6 +245,12 @@ else SALAM_OS_MAC:
         kp[1] = (65535 | (17 << 16)) as i64
         kp[2] = 0 as i64
         kp[3] = cid as i64
+        if SALAM_OS_FREEBSD:
+            kp[4] = 0 as i64
+            kp[5] = 0 as i64
+            kp[6] = 0 as i64
+            kp[7] = 0 as i64
+        end
         if kevent(epfd, buf, 1, null, 0, null) != 0: ret -1 end
         ret 0
     end
@@ -249,6 +291,128 @@ else SALAM_OS_MAC:
         if n < 2: ret 2 end
         if n > 64: ret 64 end
         ret n
+    end
+else SALAM_OS_WINDOWS:
+    if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+        if SALAM_ARCH_X64:
+            func _ev_supported(): bool: ret true end
+        else:
+            func _ev_supported(): bool:
+                ret os.Env("SALAM_HTTP_EVENTS") == "1"
+            end
+        end
+
+        func _ev_size(): int: ret 16 end
+
+        func _ev_off(): int: ret 8 end
+
+        func _ep_create(): int:
+            _ev_ov = mem.AllocateZeroed((_EV_MAX * _EV_OV_BYTES) as u64) as i64
+            _ev_port = CreateIoCompletionPort(-(1 as usize), 0 as usize, 0 as usize, 0 as u32)
+            if _ev_port == (0 as usize): ret -1 end
+            ret 0
+        end
+
+        func _ev_armed(cid: int): i64 *:
+            ret ((_ev_ov + (cid as i64) * (_EV_OV_BYTES as i64) + (32 as i64)) as void *) as i64 *
+        end
+
+        func _ep_arm(epfd: int, first: bool, fd: i64, cid: int, buf: void *): int:
+            if epfd < 0: ret -1 end
+            if first and CreateIoCompletionPort(
+                fd as usize, _ev_port, cid as usize, 0 as u32
+            ) == (0 as usize):
+                ret -1
+            end
+            armed := _ev_armed(cid)
+            if not atomic_cas(armed, 0 as i64, 1 as i64): ret 0 end
+            ov := (_ev_ov + (cid as i64) * (_EV_OV_BYTES as i64)) as void *
+            op := ov as i64 *
+            repeat 4 in i:
+                op[i] = 0 as i64
+            end
+            wp := buf as i64 *
+            wp[0] = 0 as i64
+            wp[1] = 0 as i64
+            wp[2] = 0 as i64
+            flags := ((buf as i64) + (16 as i64)) as void *
+            if WSARecv(fd as usize, buf, 1 as u32, null, flags, ov, null) == 0: ret 0 end
+            if WSAGetLastError() == 997: ret 0 end
+            atomic_store(armed, 0 as i64)
+            ret -1
+        end
+
+        func _ep_wait(epfd: int, buf: void *, max: int, timeout: int): int:
+            if epfd < 0 or max < 1: ret 0 end
+            base := buf as i64
+            key := (base + (40 as i64)) as i64 *
+            ov := (base + (48 as i64)) as i64 *
+            ov[0] = 0 as i64
+            _ok := GetQueuedCompletionStatus(
+                _ev_port,
+                (base + (32 as i64)) as void *,
+                key as void *,
+                ov as void *,
+                timeout as u32
+            )
+            if ov[0] == (0 as i64): ret 0 end
+            cid := key[0] as int
+            atomic_store(_ev_armed(cid), 0 as i64)
+            out := (base + (_ev_off() as i64)) as i64 *
+            out[0] = cid as i64
+            ret 1
+        end
+
+        func _ev_readable(fd: i64, buf: void *): bool:
+            ret buf != null and rawsock.WaitReadable(rawsock.FromFd(fd), 0)
+        end
+
+        func _ev_writable(fd: i64, buf: void *): bool:
+            ret buf != null and rawsock.WaitWritable(rawsock.FromFd(fd), 0)
+        end
+
+        func _ev_arrives(fd: i64, buf: void *, ms: int): bool:
+            ret buf != null and rawsock.WaitReadable(rawsock.FromFd(fd), ms)
+        end
+
+        func _ev_cpus(): int:
+            n := GetActiveProcessorCount(65535 as u16) as int
+            if n < 2: ret 2 end
+            if n > 64: ret 64 end
+            ret n
+        end
+    else:
+        func _ev_supported(): bool: ret false end
+
+        func _ev_size(): int: ret 16 end
+
+        func _ev_off(): int: ret 8 end
+
+        func _ep_create(): int: ret -1 end
+
+        func _ep_arm(epfd: int, first: bool, fd: i64, cid: int, buf: void *): int:
+            if first and (epfd < 0 or fd < (0 as i64) or cid < 0 or buf == null): ret -1 end
+            ret -1
+        end
+
+        func _ep_wait(epfd: int, buf: void *, max: int, timeout: int): int:
+            if epfd < 0 or buf == null or max < 0: ret timeout end
+            ret -1
+        end
+
+        func _ev_readable(fd: i64, buf: void *): bool:
+            ret fd >= (0 as i64) and buf != null
+        end
+
+        func _ev_writable(fd: i64, buf: void *): bool:
+            ret fd >= (0 as i64) and buf != null
+        end
+
+        func _ev_arrives(fd: i64, buf: void *, ms: int): bool:
+            ret fd >= (0 as i64) and buf != null and ms < 0
+        end
+
+        func _ev_cpus(): int: ret 2 end
     end
 else:
     func _ev_supported(): bool: ret false end
@@ -446,6 +610,7 @@ func _ev_park(cid: int, fd: i64, buf: void *): bool:
 end
 
 func _ev_linger(cid: int, fd: i64, buf: void *): bool:
+    if SALAM_OS_FREEBSD: ret false end
     if _evg(_ev_eager, cid) == (0 as i64): ret false end
     spare := atomic_load(_evp(_ev_workers, 0)) - atomic_load(_evp(_ev_busy, 0))
     if spare < (1 as i64): ret false end
@@ -505,6 +670,11 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *, last: bool):
     end
     if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot):
         if not _ev_handshake(cid, slot, fd, ctl, more): ret end
+    end
+    if SALAM_OS_WINDOWS:
+        until more and not _io_buffered(fd) and not _io_ready(fd, ctl):
+            if _ev_park(cid, fd, ctl): ret end
+        end
     end
     until more:
         mut parked := false

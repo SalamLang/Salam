@@ -31,8 +31,8 @@ bad  (headers)
 package store
 
 import db
+import db.orm
 import db.sql
-import mem
 
 pub struct GetUserRow:
     pub id: i64 = 0 as i64
@@ -41,33 +41,13 @@ pub struct GetUserRow:
     pub age: i64? = null
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
-    mut rep := sql.Report {}
-    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
-    if rep.errors > 0:
-        mem.Free(out as void*)
-        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
-        sql.FreeReport(rep)
-        throw e
-    end
-    sql.FreeReport(rep)
-    ret out
-end
-
-pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow throw:
+pub func GetUser(c: orm.Session, email: str, ok &: bool): GetUserRow throw:
     mut a := sql.NewArgs()
     defer sql.FreeArgs(a)
     sql.AddText(a, email)
-    q := try fill_query(c, "SELECT id, email, name, age FROM users WHERE email = ?", a)
-    defer mem.Free(q as void*)
     mut out := GetUserRow {}
     ok = false
-    r := c.Query(q)
-    if not r.Ok():
-        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()
-        db.FreeRows(r)
-        throw e
-    end
+    r := try orm.Query(c, "SELECT id, email, name, age FROM users WHERE email = ?", a)
     if r.Next():
         out.id = r.Int64(0)
         out.email = r.Text(1)
@@ -83,34 +63,30 @@ pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow throw
         end
         ok = true
     end
+    if r.Failed():
+        failure := orm.Failure(c)
+        db.FreeRows(r)
+        throw failure
+    end
     db.FreeRows(r)
     ret out
 end
 
-pub func AddUser(c: dyn db.Connection, email: str, name: str): bool throw:
+pub func AddUser(c: orm.Session, email: str, name: str): bool throw:
     mut a := sql.NewArgs()
     defer sql.FreeArgs(a)
     sql.AddText(a, email)
     sql.AddText(a, name)
-    q := try fill_query(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
-    defer mem.Free(q as void*)
-    if c.Exec(q) != 0:
-        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
-    end
+    try orm.Exec(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
     ret true
 end
 
-pub func TouchUser(c: dyn db.Connection, name: str, id: i64): i64 throw:
+pub func TouchUser(c: orm.Session, name: str, id: i64): i64 throw:
     mut a := sql.NewArgs()
     defer sql.FreeArgs(a)
     sql.AddText(a, name)
     sql.AddInt(a, id)
-    q := try fill_query(c, "UPDATE users SET name = ? WHERE id = ?", a)
-    defer mem.Free(q as void*)
-    if c.Exec(q) != 0:
-        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
-    end
-    ret c.Changes()
+    ret try orm.Exec(c, "UPDATE users SET name = ? WHERE id = ?", a)
 end
 
 -- پرسمانی که طرح نمی پذیرد
@@ -122,8 +98,8 @@ bad  (generate)
 package store
 
 import db
+import db.orm
 import db.sql
-import mem
 
 pub struct InCityRow:
     pub id: i64 = 0 as i64
@@ -135,61 +111,45 @@ pub struct FindUserRow:
     pub name: str = ""
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
-    mut rep := sql.Report {}
-    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
-    if rep.errors > 0:
-        mem.Free(out as void*)
-        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
-        sql.FreeReport(rep)
-        throw e
-    end
-    sql.FreeReport(rep)
-    ret out
-end
-
-pub func InCity(c: dyn db.Connection, name: str, city: str): Vector<InCityRow> throw:
+pub func InCity(c: orm.Session, name: str, city: str): Vector<InCityRow> throw:
     mut a := sql.NewArgs()
     defer sql.FreeArgs(a)
     sql.AddText(a, name)
     sql.AddText(a, city)
-    q := try fill_query(c, "SELECT id, name FROM users WHERE city = $2 AND name = $1", a)
-    defer mem.Free(q as void*)
+    r := try orm.Query(c, "SELECT id, name FROM users WHERE city = $2 AND name = $1", a)
     mut rows := Vector {} as Vector<InCityRow>
-    r := c.Query(q)
-    if not r.Ok():
-        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()
-        db.FreeRows(r)
-        throw e
-    end
     until r.Next():
         mut out := InCityRow {}
         out.id = r.Int64(0)
         out.name = r.Text(1)
         rows.Push(out)
     end
+    if r.Failed():
+        failure := orm.Failure(c)
+        db.FreeRows(r)
+        rows.Free()
+        throw failure
+    end
     db.FreeRows(r)
     ret rows
 end
 
-pub func FindUser(c: dyn db.Connection, name: str, ok &: bool): FindUserRow throw:
+pub func FindUser(c: orm.Session, name: str, ok &: bool): FindUserRow throw:
     mut a := sql.NewArgs()
     defer sql.FreeArgs(a)
     sql.AddText(a, name)
-    q := try fill_query(c, "SELECT id, name FROM users WHERE name = $1 OR city = $1", a)
-    defer mem.Free(q as void*)
     mut out := FindUserRow {}
     ok = false
-    r := c.Query(q)
-    if not r.Ok():
-        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()
-        db.FreeRows(r)
-        throw e
-    end
+    r := try orm.Query(c, "SELECT id, name FROM users WHERE name = $1 OR city = $1", a)
     if r.Next():
         out.id = r.Int64(0)
         out.name = r.Text(1)
         ok = true
+    end
+    if r.Failed():
+        failure := orm.Failure(c)
+        db.FreeRows(r)
+        throw failure
     end
     db.FreeRows(r)
     ret out

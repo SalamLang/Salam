@@ -150,6 +150,33 @@ sound for code generation:
 `SALAM_CHECK_STD=1` turns the skipping off. Other C, LLVM and native builds
 still analyse every body.
 
+The lexer jumps over a skipped body in these builds, and the body is read when
+something asks for it. The generators of design system elements (`layoutgen`)
+run in the interpreter in the same mode. The interpreter stops at a function
+whose body was not analysed, and the generators then run again with all of std.
+
+### Keeping std loaded between saves
+
+`salam serve` starts a second process of the compiler, `salam __warm`, and gives
+it each build (`driver_warm.salam`). The helper loads the std packages of the
+last build and the generator package once, and forks for every build, so a save
+pays only for the page itself.
+
+- A request is one line with the folder, the log file, a note file and the
+  command line. The answer is the exit code. The build writes the std packages it
+  began with into the note, and the helper loads those when they changed.
+- After an answer the helper prepares itself and then says `ready`. A save that
+  comes before that is built the usual way.
+- Before each build the helper compares the size and time of every std file with
+  what it loaded. If one differs, or was written in the last two seconds, it
+  answers `again` and ends, and the server starts a new one.
+- A build that crashes the helper, or a helper that is gone, ends its use: the
+  server builds the usual way from then on. `SALAM_NO_WARM=1` does the same from
+  the start. Windows has no `fork` and always builds the usual way.
+
+The output has to be the same as that of a build of its own. The test is
+`tools/bash/test-dev-warm.sh`.
+
 ## Unused code today
 
 | Backend | Development build                                                | `--release`                                               |

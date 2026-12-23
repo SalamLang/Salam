@@ -29,6 +29,7 @@ struct _Options:
     pub tls: bool = false
     pub ca_file: str = ""
     pub key_file: str = ""
+    pub key_password: str = ""
     pub insecure: bool = false
     pub any_host_name: bool = false
     pub app_name: str = ""
@@ -97,6 +98,7 @@ func _free_options(o &: _Options):
     _drop(o.mechanism)
     _drop(o.ca_file)
     _drop(o.key_file)
+    _drop(o.key_password)
     _drop(o.app_name)
     _drop(o.replica_set)
     _drop(o.read_preference)
@@ -236,7 +238,7 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
             break
         end
         "tlscertificatekeyfilepassword":
-            _complain(problem, "encrypted client keys are not supported, so remove tlsCertificateKeyFilePassword")
+            _put(o.key_password, value)
             break
         end
         "tlsinsecure":
@@ -358,9 +360,31 @@ func _add_compressors(o &: _Options, value: str):
     names.FreeAll()
 end
 
+func _is_socket_path(host: str): bool:
+    ret str.StartsWith(host, "/")
+end
+
+func _add_socket(o &: _Options, host: str, problem &: str):
+    path := _decode(host, problem)
+    defer _drop(path)
+    if not _is_socket_path(path) or not str.EndsWith(path, ".sock"):
+        _complain(problem, "a Unix socket must be a percent-encoded path that starts with %2F and ends with .sock")
+        ret
+    end
+    if SALAM_OS_WINDOWS:
+        _complain(problem, "Unix sockets are not supported on Windows")
+        ret
+    end
+    o.hosts.Push(str.Clone(path))
+end
+
 func _add_host(o &: _Options, host: str, problem &: str):
     if host.Len() == 0:
         _complain(problem, "empty host name in the connection string")
+        ret
+    end
+    if str.Contains(host, "%2F") or str.Contains(host, "%2f") or str.EndsWith(host, ".sock"):
+        _add_socket(o, host, problem)
         ret
     end
     colon := _find_last(host, ":")
@@ -483,6 +507,9 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
     if o.sign_in.Len() > 0 and o.mechanism != _OIDC:
         _complain(problem, "a sign-in function needs authMechanism=MONGODB-OIDC")
     end
+    if o.key_password.Len() > 0 and o.key_file.Len() == 0:
+        _complain(problem, "tlsCertificateKeyFilePassword needs tlsCertificateKeyFile")
+    end
     mode := o.read_preference
     plain := mode.Len() == 0 or mode == "primary"
     if mode.Len() > 0 and not _is_mode(mode): _complain(problem, "unknown read preference: " + mode) end
@@ -494,4 +521,7 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
     end
     _collect_tags(o, problem)
     if o.direct and o.hosts.Len() > 1: _complain(problem, "directConnection needs exactly one host") end
+    each host in o.hosts:
+        if o.tls and _is_socket_path(host): _complain(problem, "TLS cannot be used on a Unix socket") end
+    end
 end

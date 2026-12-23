@@ -82,21 +82,126 @@ func crud_fail(s &: Sema, code: int, sp: co.SrcSpan, msg: str): int:
     ret 0
 end
 
-func crud_stored(dialect: int, root: str, name: str): str:
-    low := name.Lower()
-    if dialect != sql.POSTGRES or str.Equals(name, low):
-        ret name
+func crud_sql_words(text: str, out &: Vector<str>):
+    n := str.Len(text)
+    mut i := 0
+    mut word := ""
+    until i < n:
+        b := byte_at(text, i)
+        if b == 45 and i + 1 < n and byte_at(text, i + 1) == 45:
+            until i < n and byte_at(text, i) != 10:
+                i++
+            end
+            continue
+        end
+        if b == 47 and i + 1 < n and byte_at(text, i + 1) == 42:
+            end_at := str.IndexFrom(text, "*/", i + 2)
+            i = end_at < 0 ? n : end_at + 2
+            continue
+        end
+        if b == 39 or b == 34:
+            mut j := i + 1
+            until j < n and byte_at(text, j) != b:
+                j++
+            end
+            if b == 34:
+                out.Push("\"" + text.Substr(i + 1, j - i - 1))
+            end
+            i = j + 1
+            continue
+        end
+        if b <= 32 or b == 40 or b == 41 or b == 44 or b == 59:
+            if str.Len(word) > 0:
+                out.Push(word)
+                word = ""
+            end
+            if b > 32:
+                out.Push(text.Substr(i, 1))
+            end
+        else:
+            word += text.Substr(i, 1)
+        end
+        i++
     end
-    dir := pth.PathJoin(root, "migrations")
-    if os.IsDir(dir):
-        entries := os.ListDir(dir)
-        defer entries.Free()
-        each e in entries:
-            if str.EndsWith(e, ".sql") and
-                str.Contains(io.ReadFile(pth.PathJoin(dir, e)), "\"" + name + "\""):
-                ret name
+    if str.Len(word) > 0:
+        out.Push(word)
+    end
+end
+
+func crud_word_is(word: str, name: str): bool:
+    bare := str.StartsWith(word, "\"") ? word.Substr(1, str.Len(word) - 1) : word
+    ret str.Equals(bare.Lower(), name.Lower())
+end
+
+func crud_statement_table(words: Vector<str>, from: int, stop: int): str:
+    mut i := from
+    until i < stop and not crud_word_is(words.Get(i), "table"):
+        i++
+    end
+    i++
+    until i < stop and (crud_word_is(words.Get(i), "if") or crud_word_is(words.Get(i), "not") or
+        crud_word_is(words.Get(i), "exists") or crud_word_is(words.Get(i), "only")):
+        i++
+    end
+    ret i < stop ? words.Get(i) : ""
+end
+
+func crud_quoted_in(words: Vector<str>, table: str, column: str): bool:
+    exact := "\"" + (str.Len(column) > 0 ? column : table)
+    mut from := 0
+    repeat words.Len() + 1 in end_at:
+        if end_at < words.Len() and not str.Equals(words.Get(end_at), ";"):
+            continue
+        end
+        owner := crud_statement_table(words, from, end_at)
+        if str.Len(owner) > 0 and crud_word_is(owner, table):
+            if str.Len(column) == 0 and str.Equals(owner, exact):
+                ret true
+            end
+            repeat from + 1 to end_at - 1 in i:
+                if str.Len(column) == 0 or not str.Equals(words.Get(i), exact):
+                    continue
+                end
+                before := words.Get(i - 1)
+                if str.Equals(before, "(") or str.Equals(before, ",") or
+                    crud_word_is(before, "column") or crud_word_is(before, "add") or
+                    crud_word_is(before, "to"):
+                    ret true
+                end
             end
         end
+        from = end_at + 1
+    end
+    ret false
+end
+
+func crud_declared_quoted(root: str, table: str, column: str): bool:
+    dir := pth.PathJoin(root, "migrations")
+    if not os.IsDir(dir):
+        ret false
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    each e in entries:
+        if not str.EndsWith(e, ".sql") or str.EndsWith(e, ".down.sql"):
+            continue
+        end
+        mut words := Vector {} as Vector<str>
+        defer words.Free()
+        crud_sql_words(io.ReadFile(pth.PathJoin(dir, e)), words)
+        if crud_quoted_in(words, table, column):
+            ret true
+        end
+    end
+    ret false
+end
+
+func crud_stored(dialect: int, root: str, table: str, column: str): str:
+    name := str.Len(column) > 0 ? column : table
+    low := name.Lower()
+    if dialect != sql.POSTGRES or str.Equals(name, low) or
+        crud_declared_quoted(root, table, column):
+        ret name
     end
     ret low
 end
@@ -224,7 +329,8 @@ func crud_model(
         ret false
     end
     out.engine = out.dialect == sql.SQLITE ? "sqlite" : (out.dialect == sql.MYSQL ? "mysql" : "postgres")
-    out.table = crud_stored(out.dialect, root, out.table)
+    declared := out.table
+    out.table = crud_stored(out.dialect, root, declared, "")
     mut key_fields := Vector {} as Vector<str>
     defer key_fields.Free()
     if not model_key(a, did, key_fields, out.maker):
@@ -265,7 +371,7 @@ func crud_model(
         if not crud_column(s, a, v.decl, mc, is_key, home, sp, col):
             ret false
         end
-        col.name = crud_stored(out.dialect, root, col.name)
+        col.name = crud_stored(out.dialect, root, declared, col.name)
         out.cols.Push(col)
     end
     each k in key_fields:
@@ -351,10 +457,41 @@ func crud_getter(c: CrudCol, i: int): str:
     if c.base == TY_F64:
         ret "r.Float" + at_i
     end
-    if c.base == TY_I64 or c.base == TY_U32:
-        ret "r.Int64" + at_i
+    ret "r.Int64" + at_i
+end
+
+func crud_narrow(base: int, lo &: str, hi &: str): str:
+    if base == TY_I8:
+        lo = "-128"
+        hi = "127"
+        ret "i8"
     end
-    ret "r.Int" + at_i
+    if base == TY_U8:
+        lo = "0"
+        hi = "255"
+        ret "u8"
+    end
+    if base == TY_I16:
+        lo = "-32768"
+        hi = "32767"
+        ret "i16"
+    end
+    if base == TY_U16:
+        lo = "0"
+        hi = "65535"
+        ret "u16"
+    end
+    if base == TY_I32:
+        lo = "-2147483648"
+        hi = "2147483647"
+        ret "i32"
+    end
+    if base == TY_U32:
+        lo = "0"
+        hi = "4294967295"
+        ret "u32"
+    end
+    ret ""
 end
 
 func crud_plain_base(base: int): str:
@@ -370,10 +507,9 @@ func crud_plain_base(base: int): str:
     if base == TY_I64:
         ret "i64"
     end
-    if base == TY_I32:
-        ret "int"
-    end
-    ret ""
+    mut lo := ""
+    mut hi := ""
+    ret crud_narrow(base, lo, hi)
 end
 
 func crud_convert(c: CrudCol, value: str): str:
@@ -390,6 +526,22 @@ func crud_local(i: int): str:
     ret "v" + str.FromInt(i)
 end
 
+func crud_value(m: CrudModel, i: int, pad: str, before &: str): str:
+    c := m.cols.Get(i)
+    mut lo := ""
+    mut hi := ""
+    narrow := crud_narrow(c.base, lo, hi)
+    if str.Len(narrow) == 0:
+        ret crud_convert(c, crud_getter(c, i))
+    end
+    wide := "t" + str.FromInt(i)
+    small := "w" + str.FromInt(i)
+    before = pad + wide + " := try _fit(" + crud_getter(c, i) + ", " + lo + ", " + hi + ", " +
+        jd_quote(m.table + "." + c.name) + ")\n" + pad + small + " := " + wide + " as " + narrow +
+        "\n"
+    ret crud_convert(c, small)
+end
+
 func crud_read_one(m: CrudModel, i: int, pad: str, target: str): str:
     c := m.cols.Get(i)
     if c.cases.Len() > 0:
@@ -403,7 +555,9 @@ func crud_read_one(m: CrudModel, i: int, pad: str, target: str): str:
         ret out + pad + "else:\n" + pad + "    throw _unknown(" +
             jd_quote(m.table + "." + c.name) + ", " + name + ")\n" + pad + "end\n"
     end
-    ret pad + target + " = " + crud_convert(c, crud_getter(c, i)) + "\n"
+    mut before := ""
+    value := crud_value(m, i, pad, before)
+    ret before + pad + target + " = " + value + "\n"
 end
 
 func crud_reader(m: CrudModel, fname: str): str:
@@ -420,7 +574,9 @@ func crud_reader(m: CrudModel, fname: str): str:
             out += "    mut " + local + " := " + c.spelling + "." + c.cases.Get(0) + "\n" +
                 crud_read_one(m, i, "    ", local)
         else:
-            out += "    " + local + " := " + crud_convert(c, crud_getter(c, i)) + "\n"
+            mut before := ""
+            value := crud_value(m, i, "    ", before)
+            out += before + "    " + local + " := " + value + "\n"
         end
     end
     ret out + "    ret " + m.spelling + " { " + fields + " }\nend\n"

@@ -369,6 +369,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- The native backend multiplies 32-bit vector lanes by constants such as 3, 5, 7, 12 or 16 with shifts and adds instead of a multiply sequence on x86-64. `SALAM_NG_OFF=vmulk` turns it off.
 - `strlen` in Salam libc is faster: strings up to 15 bytes take two loads with no loop, and longer ones are read 16 bytes at a time.
 - `HashMap`: a slot of a `str` or 8 byte key now keeps 7 bits of the key hash, so a probe reads the key only when they match. Lookups in large string maps are about a third faster. Hashes and iteration order are unchanged; the `state` array of such a map holds the tags after its `cap` state bytes.
 - `conv.numfmt`: float formatting and parsing are now done with integer fast paths (Schubfach for shortest text, Eisel-Lemire for parsing). Text and bits are unchanged, and the old exact code stays as the fallback. Printing or parsing a float is many times faster.

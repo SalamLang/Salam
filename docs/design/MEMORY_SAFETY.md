@@ -90,7 +90,9 @@ Not checked yet, so a program that strict mode accepts can still have these:
 - indices that are not proven, which still panic at runtime, or go unchecked
   with `--release` (phase 4);
 - raw memory in the initializer of a global;
-- `std/`, which is trusted, and the frees that the compiler inserts itself.
+- `std/`, which is trusted, and the frees that the compiler inserts itself;
+- the code generated for pages, which is recognised by the names `salamWs*` and
+  `__salam_ro_*`, so user code should not use those names.
 
 ## Phases
 

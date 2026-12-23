@@ -44,6 +44,7 @@ pub struct Vf:
     pub par: Vector<int> = Vector {}
     pub lamb: Vector<int> = Vector {}
     pub seen: HashMap<int, bool> = HashMap {} as HashMap<int, bool>
+    pub from: int = 0
 end
 
 func vf_ptr(ts: str): bool:
@@ -388,7 +389,16 @@ func vf_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     end
     if d == 0:
         callee := at.At(a, call).a
-        ret callee != 0 and vf_func(at.At(a, callee).type_str) ? VF_UNKNOWN : VF_READ
+        if callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and
+            not vf_func(at.At(a, callee).type_str):
+            ret VF_READ
+        end
+        owner := vf_receiver(s, a, call)
+        if owner == 0:
+            ret VF_UNKNOWN
+        end
+        ots := at.At(a, owner).type_str
+        ret str.Equals(ots, "str") or ow_is_container(ots) ? VF_READ : VF_UNKNOWN
     end
     e := su_arg_effect(s, a, call, slot)
     if e == SU_READ:
@@ -580,8 +590,30 @@ func vf_captured(v &: Vf, a &: at.Ast, name: str): bool:
     ret false
 end
 
-func vf_bad(e: int, value: bool): bool:
-    ret value ? e == VF_FREE or e == VF_UNKNOWN : e != VF_READ
+func vf_grows_copy(v &: Vf, a &: at.Ast, recv: int, root: str): bool:
+    if v.from == 0 or str.Equals(at.At(a, v.from).type_str, "str"):
+        ret false
+    end
+    if recv == 0:
+        ret true
+    end
+    grown := vf_path(a, recv)
+    named := vf_root_text(root)
+    if str.Len(grown) == 0 or not (str.Equals(grown, named) or str.StartsWith(grown, named + ".")):
+        ret true
+    end
+    read := vf_path(a, v.from)
+    ret str.Len(read) > 0 and vf_same_path(grown, read)
+end
+
+func vf_bad(v &: Vf, a &: at.Ast, e: int, value: bool, recv: int, root: str): bool:
+    if not value:
+        ret e != VF_READ
+    end
+    if e == VF_GROW:
+        ret vf_grows_copy(v, a, recv, root)
+    end
+    ret e == VF_FREE or e == VF_UNKNOWN
 end
 
 func vf_calls_value(a &: at.Ast, s &: Sema, call: int): bool:
@@ -615,14 +647,16 @@ func vf_breaks(
         ret false
     end
     recv := vf_receiver(s, a, nid)
-    if recv != 0 and not vf_base_is(a, recv, name) and vf_bad(vf_effect(s, a, nid, 0), value) and
+    direct := recv != 0 and ow_is_container(at.At(a, recv).type_str) ? recv : 0
+    if recv != 0 and not vf_base_is(a, recv, name) and
+        vf_bad(v, a, vf_effect(s, a, nid, 0), value, direct, root) and
         vf_has_root(s, v, a, recv, root):
         ret true
     end
     repeat at.ChildCount(a, nid) in i:
         c := at.Child(a, nid, i)
         if c != 0 and not vf_scalar(s, at.At(a, c).type_str) and not vf_base_is(a, c, name) and
-            vf_bad(vf_effect(s, a, nid, i + 1), value) and vf_has_root(s, v, a, c, root):
+            vf_bad(v, a, vf_effect(s, a, nid, i + 1), value, 0, root) and vf_has_root(s, v, a, c, root):
             if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
                 ret true
             end
@@ -732,6 +766,7 @@ func vf_check_live(
             ret
         end
     end
+    v.from = init
     last := vf_last_use(s, v, a, d, 0)
     late := vf_defer_uses(v, a, name, from, last)
     mut i := from
@@ -792,6 +827,7 @@ func vf_return(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     end
     mut r := Vector {} as Vector<str>
     vf_roots(s, v, a, e, r, 0)
+    v.from = e
     mut hit := false
     repeat v.order.Len() in i:
         d := v.order.Get(i)
@@ -1074,7 +1110,7 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     if k == at.AST_VAR_DECL:
         init := at.At(a, nid).a
         if init != 0 and str.Len(at.At(a, nid).name) > 0 and
-            not str.StartsWith(at.At(a, nid).name, "__salam_"):
+            not str.StartsWith(at.At(a, nid).name, "__salam_ro_"):
             its := at.At(a, init).type_str
             if vf_ptr(its) and at.KindOf(a, init) != at.AST_CAST:
                 vf_check_live(s, v, a, nid, at.At(a, nid).name, init, v.fin.Get(v.pos.Get(nid)) + 1, false)

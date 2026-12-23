@@ -287,6 +287,9 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
   listed in `IN (...)` or written to it. Anywhere else, such as inside `LIKE`,
   it has the plain type.
 - `?` and `$1` are build errors: every parameter needs a name.
+- PostgreSQL must be able to work out each parameter's type. Where it cannot,
+  such as an argument of `CONCAT`, the query builds but fails when it runs; write
+  `:part::text`, or join with `||`.
 - A `::` cast and text inside a string are never parameters.
 - `-- name:` headers are the ones `salam sql generate` reads today.
 - `SELECT *` on one table is sent to the database with the columns named, so a

@@ -13,6 +13,9 @@ SELECT * FROM users WHERE email LIKE '%' || :part || '%' OR (:part IS NULL) ORDE
 -- name: Among :many
 SELECT * FROM users WHERE age IN (:first, :second) ORDER BY id;
 
+-- name: Span :many
+SELECT * FROM users WHERE id BETWEEN :low AND :high ORDER BY id;
+
 -- name: SetBio :execrows
 UPDATE users SET bio = :bio, state = :state WHERE id = :id;
 

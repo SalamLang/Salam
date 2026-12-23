@@ -182,13 +182,23 @@ client := pool.Acquire()
 defer pool.Release(client)</code></pre>
 <p><code>Acquire</code> makes a client when none is idle and fewer than the limit exist. At the limit it waits, 30 seconds unless you give a number of milliseconds, and then returns a client whose <code>Ok</code> is false. Close cursors, change streams, uploads and downloads, and end sessions, before <code>Release</code>: a client with any of them left open is closed instead of being lent again. Do not use a client, or anything made from it, after you have released it.</p>
 
+<h2 id="guide-encryption">Guide: field level encryption</h2>
+<p>A field can be encrypted before it leaves your program, so the server only ever holds ciphertext. <strong>Nothing is encrypted automatically</strong>: you call <code>Encrypt</code> for each value you want protected, and a value you insert without it is stored as plain text.</p>
+<pre class="code" dir="ltr"><code>enc := mongodb.NewEncryption(client, "encryption", "__keyVault", providers)
+_id := enc.CreateDataKey(bson.Parse(`{"keyAltNames": ["patients"]}`))
+options := bson.New().Add("algorithm", "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic").Add("keyAltName", "patients")
+ssn := enc.Encrypt(form.Get("ssn"), options)
+_saved := patients.InsertOne(bson.New().Add("ssn", ssn))
+plain := enc.DecryptDoc(patients.FindOne(bson.New().Add("ssn", ssn)))</code></pre>
+<p>Each value is encrypted with a data key. The data keys are kept in a collection, the key vault, and are themselves encrypted with your master key, 96 random bytes that you keep outside the database. Lose the master key and the data cannot be read. The <code>Deterministic</code> algorithm gives the same ciphertext for the same value, so you can still search for it by equality, which also shows which records share a value; <code>Random</code> does not allow searching and leaks less. Deterministic encryption refuses documents, arrays, booleans, doubles and decimals. <code>DecryptDoc</code> decrypts what you read back. The format is the one other MongoDB drivers use, so they can read these values with the same master key.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>OIDC login has no browser flow and was not run against a real server. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
+<p>OIDC login has no browser flow and was not run against a real server. Kerberos is not supported. Field level encryption is explicit only, with a local master key: there is no automatic encryption, no Queryable Encryption and no cloud key service. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>. A second argument is a function that returns an OIDC access token.
@@ -196,6 +206,22 @@ doc.NewPool = A pool of clients for one connection string, with the largest numb
 doc.OidcRequest = What the driver passes to your OIDC sign-in function.
 doc.OidcRequest.user = The user name from the connection string, which may be empty.
 doc.OidcRequest.timeout_ms = How long the function has to return a token, in milliseconds.
+doc.NewEncryption = Makes the object that encrypts and decrypts fields. It takes a client, the database and collection that hold the data keys, and the key providers: <code>local.key</code>, 96 bytes.
+doc.Encryption = Encrypts and decrypts single values with client-side field level encryption.
+doc.Encryption.handle = The memory of the object. You never need to touch it.
+doc.Encryption.Ok = Whether the last call succeeded.
+doc.Encryption.Error = What went wrong in the last call.
+doc.Encryption.CreateDataKey = Makes a data key, stores it encrypted in the key vault and returns its id. Options: <code>keyAltNames</code> and <code>keyMaterial</code>.
+doc.Encryption.Encrypt = Encrypts one value. Options: <code>algorithm</code>, and one of <code>keyId</code> and <code>keyAltName</code>. Returns a binary of subtype 6, empty on failure.
+doc.Encryption.Decrypt = Decrypts one encrypted binary into a document whose field <code>v</code> is the value.
+doc.Encryption.DecryptDoc = Returns a copy of a document with every encrypted value in it decrypted, nested ones included.
+doc.Encryption.GetKey = The key vault document of a data key id; empty when there is none.
+doc.Encryption.GetKeyByAltName = The key vault document that has this name; empty when there is none.
+doc.Encryption.GetKeys = A cursor over all data keys.
+doc.Encryption.DeleteKey = Deletes a data key. Values encrypted with it can no longer be read.
+doc.Encryption.AddKeyAltName = Gives a data key another name. A name belongs to one key only.
+doc.Encryption.RemoveKeyAltName = Takes a name from a data key.
+doc.Encryption.Close = Frees the object and wipes the keys from memory.
 doc.Pool = Clients shared by many threads, each lent to one thread at a time.
 doc.Pool.handle = The pool's memory. You never need to touch it.
 doc.Pool.Acquire = Borrows a client, waiting while all are lent. Takes a time limit in milliseconds, 30 seconds by default. Check <code>Ok</code>.
@@ -334,6 +360,22 @@ ex.NewPool = db-mongodb-Pool
 ex.OidcRequest = db-mongodb-OidcRequest
 ex.OidcRequest.user = db-mongodb-OidcRequest
 ex.OidcRequest.timeout_ms = db-mongodb-OidcRequest
+ex.NewEncryption = db-mongodb-Encryption
+ex.Encryption = db-mongodb-Encryption
+ex.Encryption.handle = db-mongodb-Encryption
+ex.Encryption.Ok = db-mongodb-Encryption
+ex.Encryption.Error = db-mongodb-Encryption
+ex.Encryption.CreateDataKey = db-mongodb-Encryption
+ex.Encryption.Encrypt = db-mongodb-Encryption
+ex.Encryption.Decrypt = db-mongodb-Encryption
+ex.Encryption.DecryptDoc = db-mongodb-Encryption
+ex.Encryption.GetKey = db-mongodb-Encryption
+ex.Encryption.GetKeyByAltName = db-mongodb-Encryption
+ex.Encryption.GetKeys = db-mongodb-Encryption
+ex.Encryption.DeleteKey = db-mongodb-Encryption
+ex.Encryption.AddKeyAltName = db-mongodb-Encryption
+ex.Encryption.RemoveKeyAltName = db-mongodb-Encryption
+ex.Encryption.Close = db-mongodb-Encryption
 ex.Pool = db-mongodb-Pool
 ex.Pool.handle = db-mongodb-Pool
 ex.Pool.Acquire = db-mongodb-Pool

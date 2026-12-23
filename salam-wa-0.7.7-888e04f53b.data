@@ -528718,6 +528718,8 @@ func getaddrinfo(node: str, service: str, hints: void*, res: void*): int
 func freeaddrinfo(res: void*)
 func gethostbyname(name: str): void*
 func WSAPoll(fds: void*, nfds: u32, timeout: int): int
+func GetLastError(): int
+func getsockopt(s: usize, level: int, optname: int, optval: void*, optlen: void*): int
 func SetHandleInformation(h: void*, mask: u32, flags: u32): int
 end
 else:
@@ -528741,6 +528743,16 @@ func getaddrinfo(node: str, service: str, hints: void*, res: void*): int
 func freeaddrinfo(res: void*)
 func gethostbyname(name: str): void*
 func poll(fds: void*, nfds: usize, timeout: int): int
+func getsockopt(s: int, level: int, optname: int, optval: void*, optlen: void*): int
+end
+end
+if SALAM_OS_MAC or SALAM_OS_FREEBSD:
+extern:
+func __error(): int*
+end
+else SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
+extern:
+func __errno(): int*
 end
 end
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
@@ -529562,14 +529574,105 @@ first.Free()
 second.Free()
 ret out
 end
-if SALAM_OS_LINUX:
-func _connected(fd: int): bool:
-slot := mem.AllocateZeroed(136 as u64)
-defer mem.Free(slot)
+if SALAM_OS_WINDOWS:
+func _start_connect(fd: i64, sa: void*, alen: int): int:
+if connect(_sk(fd), sa, alen) == 0:
+ret 1
+end
+ret GetLastError() == 10035 ? 0 : -1
+end
+else SALAM_OS_MAC or SALAM_OS_FREEBSD:
+func _start_connect(fd: i64, sa: void*, alen: int): int:
+if connect(fd as int, sa, alen) == 0:
+ret 1
+end
+code := __error()[0]
+ret code == 36 or code == 4 ? 0 : -1
+end
+else SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
+func _start_connect(fd: i64, sa: void*, alen: int): int:
+if connect(fd as int, sa, alen) == 0:
+ret 1
+end
+code := __errno()[0]
+ret code == 36 or code == 4 ? 0 : -1
+end
+else:
+func _start_connect(fd: i64, sa: void*, alen: int): int:
+if connect(fd as int, sa, alen) == 0:
+ret 1
+end
+ret 0
+end
+end
+func _sock_error(fd: i64): int:
+val := mem.AllocateZeroed(4 as u64)
+defer mem.Free(val)
 lenp := mem.AllocateZeroed(8 as u64)
 defer mem.Free(lenp)
-(lenp as int*)[0] = 128
-ret getpeername(fd, slot, lenp) == 0
+(lenp as int*)[0] = 4
+mut rc := 0
+if SALAM_OS_WINDOWS:
+rc = getsockopt(_sk(fd), 65535, 4103, val, lenp)
+else SALAM_OS_MAC or SALAM_OS_BSD:
+rc = getsockopt(fd as int, 65535, 4103, val, lenp)
+else:
+rc = getsockopt(fd as int, 1, 4, val, lenp)
+end
+if rc != 0:
+ret -1
+end
+ret (val as int*)[0]
+end
+func _connected(fd: i64): bool:
+if _sock_error(fd) != 0:
+ret false
+end
+mut port := 0
+ret _name_of(fd, true, port).Len() > 0
+end
+if SALAM_OS_WINDOWS:
+func _wait_writable(fds &: Vector<i64>, wait: int, ready &: Vector<int>):
+m := fds.Len()
+width := 16 as i64
+if size(void*) == 4:
+pfds32 := mem.AllocateZeroed((m * 8) as u64)
+defer mem.Free(pfds32)
+repeat m in j:
+((pfds32 as i64 + (j * 8) as i64) as usize*)[0] = _sk(fds.Get(j))
+((pfds32 as i64 + (j * 8 + 4) as i64) as i16*)[0] = 16 as i16
+end
+WSAPoll(pfds32, m as u32, wait < 50 ? wait : 50)
+repeat m in j:
+ready.Push(((pfds32 as i64 + (j * 8 + 6) as i64) as i16*)[0] as int)
+end
+ret
+end
+pfds := mem.AllocateZeroed(((m as i64) * width) as u64)
+defer mem.Free(pfds)
+repeat m in j:
+((pfds as i64 + (j as i64) * width) as usize*)[0] = _sk(fds.Get(j))
+((pfds as i64 + (j as i64) * width + 8) as i16*)[0] = 16 as i16
+end
+WSAPoll(pfds, m as u32, wait < 50 ? wait : 50)
+repeat m in j:
+ready.Push(((pfds as i64 + (j as i64) * width + 10) as i16*)[0] as int)
+end
+end
+else:
+func _wait_writable(fds &: Vector<i64>, wait: int, ready &: Vector<int>):
+m := fds.Len()
+pfds := mem.AllocateZeroed((m * 8) as u64)
+defer mem.Free(pfds)
+repeat m in j:
+((pfds as i64 + (j * 8) as i64) as i32*)[0] = fds.Get(j) as i32
+((pfds as i64 + (j * 8 + 4) as i64) as i16*)[0] = 4 as i16
+end
+poll(pfds, m as usize, wait)
+repeat m in j:
+ready.Push(((pfds as i64 + (j * 8 + 6) as i64) as i16*)[0] as int)
+end
+end
 end
 func _race_connect(
 addrs &: Vector<i64>,
@@ -529580,8 +529683,10 @@ millis: int
 ): Socket:
 n := order.Len()
 deadline := sync.NowMs() + (millis as i64)
-mut pend := Vector {} as Vector<int>
-mut win := -1
+mut pend := Vector {} as Vector<i64>
+mut pend_fam := Vector {} as Vector<int>
+mut win := -1 as i64
+mut win_fam := AF_INET
 mut next := 0
 mut next_at := sync.NowMs()
 mut active := true
@@ -529593,25 +529698,25 @@ else next < n and (pend.Len() == 0 or now >= next_at):
 k := order.Get(next)
 next++
 next_at = now + 250
-fd := _socket(fams.Get(k), SOCK_STREAM, 0)
+fd := _s_open(fams.Get(k), SOCK_STREAM)
 if fd >= 0:
-SetNonBlocking(Socket { fd = fd as i64, family = fams.Get(k) }, true)
-if connect(fd, addrs.Get(k) as void*, lens.Get(k)) == 0:
+SetNonBlocking(Socket { fd = fd, family = fams.Get(k) }, true)
+state := _start_connect(fd, addrs.Get(k) as void*, lens.Get(k))
+if state > 0:
 win = fd
+win_fam = fams.Get(k)
 active = false
-else:
+else state == 0:
 pend.Push(fd)
+pend_fam.Push(fams.Get(k))
+else:
+_s_close(fd)
+next_at = now
 end
 end
 else pend.Len() == 0:
 active = false
 else:
-m := pend.Len()
-pfds := mem.AllocateZeroed((m * 8) as u64)
-repeat m in j:
-((pfds as i64 + (j * 8) as i64) as i32*)[0] = pend.Get(j)
-((pfds as i64 + (j * 8 + 4) as i64) as i16*)[0] = 4 as i16
-end
 mut wait := (deadline - now) as int
 if next < n:
 gap := (next_at - now) as int
@@ -529622,39 +529727,48 @@ end
 if wait < 1:
 wait = 1
 end
-poll(pfds, m as usize, wait)
-mut j := m - 1
+mut ready := Vector {} as Vector<int>
+_wait_writable(pend, wait, ready)
+mut j := pend.Len() - 1
 until j >= 0:
-rev := ((pfds as i64 + (j * 8 + 6) as i64) as i16*)[0] as int
-if rev != 0:
 fd := pend.Get(j)
+mut done := false
+if ready.Get(j) != 0:
+done = true
 if win < 0 and _connected(fd):
 win = fd
+win_fam = pend_fam.Get(j)
 else:
-close(fd)
+_s_close(fd)
 end
+else SALAM_OS_WINDOWS and _sock_error(fd) != 0:
+done = true
+_s_close(fd)
+end
+if done:
 pend.RemoveAt(j)
+pend_fam.RemoveAt(j)
 end
 j--
 end
-mem.Free(pfds)
+ready.Free()
 if win >= 0:
 active = false
 end
 end
 end
 repeat pend.Len() in q:
-close(pend.Get(q))
+_s_close(pend.Get(q))
 end
 pend.Free()
+pend_fam.Free()
 if win < 0:
 ret Socket { fd = -1, family = AF_INET }
 end
-sock := Socket { fd = win as i64, family = AF_INET }
+sock := Socket { fd = win, family = win_fam }
 SetNonBlocking(sock, false)
-_no_sigpipe(win as i64)
+_no_sigpipe(win)
 ret sock
-end
 end
 @en "FromFd"
 @fa "سوکت از توصیف‌گر"
@@ -529684,8 +529798,11 @@ end
 @en "ConnectTimeout"
 @fa "اتصال با مهلت"
 pub func ConnectTimeout(host: str, port: int, millis: int): Socket:
-if millis <= 0 or not SALAM_OS_LINUX:
+if millis <= 0:
 ret Connect(host, port)
+end
+if SALAM_OS_WINDOWS:
+_net_init()
 end
 mut addrs := Vector {} as Vector<i64>
 mut lens := Vector {} as Vector<int>
@@ -529694,10 +529811,7 @@ _resolve_all(
 host, port, 0, SOCK_STREAM, addrs, lens, fams
 )
 mut order := _interleave(fams)
-mut out := Socket { fd = -1, family = AF_INET }
-if SALAM_OS_LINUX:
-out = _race_connect(addrs, lens, fams, order, millis)
-end
+out := _race_connect(addrs, lens, fams, order, millis)
 repeat addrs.Len() in i:
 mem.Free(addrs.Get(i) as void*)
 end
@@ -529726,21 +529840,11 @@ fams.Push(_sa_family(sa))
 end
 end
 mut order := _interleave(fams)
-mut out := Socket { fd = -1, family = AF_INET }
-if SALAM_OS_LINUX:
 mut wait := millis
 if wait <= 0:
 wait = 10000
 end
-out = _race_connect(addrs, lens, fams, order, wait)
-else:
-repeat order.Len() in j:
-if out.fd < 0:
-k := order.Get(j)
-out = _try_connect(addrs.Get(k) as void*, lens.Get(k), fams.Get(k), SOCK_STREAM)
-end
-end
-end
+out := _race_connect(addrs, lens, fams, order, wait)
 repeat addrs.Len() in i:
 mem.Free(addrs.Get(i) as void*)
 end
@@ -641256,7 +641360,7 @@ a[0].chain = LoadCertChainFile(cert_file)
 if a[0].chain.count == 0:
 problem = "no certificate in the client certificate file"
 else:
-key_path := if key_file.Len() > 0: key_file else: cert_file end
+key_path := key_file.Len() > 0 ? key_file : cert_file
 problem = _read_key_file(key_path, a[0].key)
 if problem.Len() == 0 and not _key_matches_leaf(a[0].key, a[0].chain):
 problem = "client key does not match the client certificate"
@@ -641286,10 +641390,10 @@ ret false
 end
 func _pick_client_scheme(k: PrivateKey, list: Reader, tls13: bool): int:
 if k.pk_alg == PK_EC_P256:
-ret if _offered(list, SA_ECDSA_P256_SHA256): SA_ECDSA_P256_SHA256 else: 0 end
+ret _offered(list, SA_ECDSA_P256_SHA256) ? SA_ECDSA_P256_SHA256 : 0
 end
 if k.pk_alg == PK_EC_P384:
-ret if _offered(list, SA_ECDSA_P384_SHA384): SA_ECDSA_P384_SHA384 else: 0 end
+ret _offered(list, SA_ECDSA_P384_SHA384) ? SA_ECDSA_P384_SHA384 : 0
 end
 if _offered(list, SA_RSA_PSS_RSAE_SHA256): ret SA_RSA_PSS_RSAE_SHA256 end
 if _offered(list, SA_RSA_PSS_RSAE_SHA384): ret SA_RSA_PSS_RSAE_SHA384 end

@@ -436,7 +436,8 @@ and run `salam migrate up`.
 `orm.Migrate(c)` applies the migrations that were put into the program at
 build time, so a console tool ships as one file. It returns how many ran,
 refuses to run inside a transaction and shares its history with
-`salam migrate`. The command takes its database URL from `--database`.
+`salam migrate`. The program applies them on the session it is given; the
+command takes its database URL from `--database` or the environment.
 
 ## 10. Layers
 

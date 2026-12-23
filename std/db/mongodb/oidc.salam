@@ -1,0 +1,244 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import encoding
+import encoding.bson
+import env
+import io
+import mem
+import net.http
+import str
+import sync
+
+const _OIDC := "MONGODB-OIDC"
+const _OIDC_WAIT_MS := 60000
+const _OIDC_PAUSE_MS := 100
+const _REAUTH_CODE := 391
+const _AUTH_FAILED_CODE := 18
+const _AZURE_HOST := "http://169.254.169.254"
+const _GCP_HOST := "http://metadata"
+const _K8S_TOKEN := "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+@en "OidcRequest"
+@fa "درخواست ورود"
+pub struct OidcRequest:
+    @en "user"
+    @fa "کاربر"
+    pub user: str = ""
+    @en "timeout_ms"
+    @fa "مهلت"
+    pub timeout_ms: int = 0
+end
+
+func _oidc_forget(o &: _Options):
+    _drop(o.token)
+    o.token = ""
+end
+
+func _check_oidc(o &: _Options, problem &: str):
+    if o.password.Len() > 0: _complain(problem, "MONGODB-OIDC takes no password") end
+    if o.auth_source != "$external": _complain(problem, "MONGODB-OIDC needs authSource=$external") end
+    kind := o.environment
+    if kind.Len() == 0:
+        if o.sign_in.Len() == 0: _complain(problem, "MONGODB-OIDC needs ENVIRONMENT or a sign-in function") end
+    else o.sign_in.Len() > 0:
+        _complain(problem, "MONGODB-OIDC takes ENVIRONMENT or a sign-in function, not both")
+    else kind != "test" and kind != "azure" and kind != "gcp" and kind != "k8s":
+        _complain(problem, "MONGODB-OIDC ENVIRONMENT must be test, azure, gcp or k8s")
+    end
+    hosted := kind == "azure" or kind == "gcp"
+    if hosted and o.token_resource.Len() == 0:
+        _complain(problem, "MONGODB-OIDC needs TOKEN_RESOURCE with azure and gcp")
+    end
+    if not hosted and o.token_resource.Len() > 0:
+        _complain(problem, "MONGODB-OIDC takes TOKEN_RESOURCE only with azure and gcp")
+    end
+    if kind == "test" and o.user.Len() > 0:
+        _complain(problem, "MONGODB-OIDC with ENVIRONMENT:test takes no user name")
+    end
+    if o.extra_property == "ALLOWED_HOSTS":
+        _complain(problem, "ALLOWED_HOSTS belongs to the browser login flow, which this driver does not have")
+    else o.extra_property.Len() > 0:
+        _complain(problem, "unsupported MONGODB-OIDC property: " + o.extra_property)
+    end
+end
+
+func _variable(name: str): str:
+    if not env.Has(name): ret "" end
+    ret env.Get(name)
+end
+
+func _oidc_file(path: str, f &: _Fault): str:
+    text := io.ReadFile(path)
+    if text.Len() == 0: _fail(f, "could not read the OIDC token file: " + path) end
+    ret text
+end
+
+func _oidc_from_file(variable: str, f &: _Fault): str:
+    path := _variable(variable)
+    if path.Len() == 0:
+        _fail(f, "MONGODB-OIDC needs the environment variable " + variable)
+        ret ""
+    end
+    defer _drop(path)
+    ret _oidc_file(path, f)
+end
+
+func _oidc_from_cluster(f &: _Fault): str:
+    mut path := _variable("AZURE_FEDERATED_TOKEN_FILE")
+    if path.Len() == 0: path = _variable("AWS_WEB_IDENTITY_TOKEN_FILE") end
+    if path.Len() == 0: ret _oidc_file(_K8S_TOKEN, f) end
+    defer _drop(path)
+    ret _oidc_file(path, f)
+end
+
+func _oidc_http(host: str, path: str, header: str, f &: _Fault): str:
+    ep := http.ParseEndpoint(host)
+    if not ep.ok:
+        _fail(f, "could not reach the OIDC token service")
+        ret ""
+    end
+    head := "GET " + path + " HTTP/1.1\r\nHost: " + ep.host + "\r\n" + header +
+        "Connection: close\r\n\r\n"
+    mut raw := http.SendRawTimeout(ep, head, null, 0, _OIDC_WAIT_MS)
+    defer http.FreeRaw(raw)
+    mem.Free(head as void*)
+    mem.Free(ep.host as void*)
+    if raw.head.Len() > 0: mem.Free(raw.head as void*) end
+    mut body := ""
+    if raw.error.Len() == 0 and raw.data != null and raw.len > 0: body = http.RawText(raw) end
+    if raw.status != 200:
+        said := "the OIDC token service answered " + raw.status + ": " + body
+        _fail(f, said)
+        mem.Free(said as void*)
+        _drop(body)
+        ret ""
+    end
+    ret body
+end
+
+func _oidc_azure(o &: _Options, f &: _Fault): str:
+    resource := encoding.URLEncode(o.token_resource)
+    defer mem.Free(resource as void*)
+    mut path := "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=" + resource
+    if o.user.Len() > 0:
+        client := encoding.URLEncode(o.user)
+        path += "&client_id=" + client
+        mem.Free(client as void*)
+    end
+    defer mem.Free(path as void*)
+    body := _oidc_http(
+        _AZURE_HOST, path, "Accept: application/json\r\nMetadata: true\r\n", f
+    )
+    if body.Len() == 0: ret "" end
+    defer _drop(body)
+    parsed := bson.Parse(body)
+    defer parsed.Free()
+    token := parsed.Get("access_token").AsString()
+    if token.Len() == 0: _fail(f, "the OIDC token service sent no access_token") end
+    ret token
+end
+
+func _oidc_gcp(o &: _Options, f &: _Fault): str:
+    resource := encoding.URLEncode(o.token_resource)
+    defer mem.Free(resource as void*)
+    path := "/computeMetadata/v1/instance/service-accounts/default/identity?audience=" + resource
+    defer mem.Free(path as void*)
+    ret _oidc_http(_GCP_HOST, path, "Metadata-Flavor: Google\r\n", f)
+end
+
+func _oidc_ask(o &: _Options, f &: _Fault): str:
+    switch o.environment:
+        "test":
+            ret _oidc_from_file("OIDC_TOKEN_FILE", f)
+        end
+        "k8s":
+            ret _oidc_from_cluster(f)
+        end
+        "azure":
+            ret _oidc_azure(o, f)
+        end
+        "gcp":
+            ret _oidc_gcp(o, f)
+        end
+    end
+    sign_in := o.sign_in.Get(0)
+    answer := sign_in(OidcRequest { user = o.user, timeout_ms = _OIDC_WAIT_MS })
+    ret str.Clone(answer)
+end
+
+func _oidc_fetch(o &: _Options, f &: _Fault): bool:
+    since := sync.NowMs() - o.asked_at
+    if o.asked_at > 0 as i64 and since < _OIDC_PAUSE_MS as i64:
+        sync.SleepMs(_OIDC_PAUSE_MS - since as int)
+    end
+    _clear_fault(f)
+    answer := _oidc_ask(o, f)
+    o.asked_at = sync.NowMs()
+    defer _drop(answer)
+    if f.failed: ret false end
+    token := str.Trim(answer)
+    if token.Len() == 0:
+        _fail(f, "MONGODB-OIDC got an empty token")
+        ret false
+    end
+    o.token = token
+    o.token_round++
+    ret true
+end
+
+func _oidc_say(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    wrapped := bson.New().Add("jwt", o.token)
+    defer wrapped.Free()
+    start := bson.New().Add("saslStart", 1).Add("mechanism", _OIDC)
+    start.Add("payload", bson.Binary { data = wrapped.Data(), len = wrapped.Size(), subtype = 0 })
+    c[0].token_round = o.token_round
+    mut reply := bson.Doc {}
+    defer reply.Free()
+    if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+    if not reply.Get("done").AsBool():
+        _fail(f, "the server did not finish the OIDC login")
+        ret false
+    end
+    ret true
+end
+
+func _oidc_login(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    if o.token.Len() > 0:
+        if _oidc_say(c, o, f): ret true end
+        if f.code != _AUTH_FAILED_CODE: ret false end
+        _oidc_forget(o)
+    end
+    if not _oidc_fetch(o, f): ret false end
+    if _oidc_say(c, o, f): ret true end
+    if f.code == _AUTH_FAILED_CODE: _oidc_forget(o) end
+    ret false
+end
+
+func _expired(reply: bson.Doc): bool:
+    ret reply.Get("ok").AsDouble() != 1.0 and reply.Get("code").AsInt() == _REAUTH_CODE
+end
+
+func _reauthenticate(c: _Conn*, f &: _Fault): bool:
+    client := c[0].login as _Client*
+    c[0].login = null
+    if c[0].token_round == client[0].opts.token_round: _oidc_forget(client[0].opts) end
+    if not _oidc_login(c, client[0].opts, f):
+        _broken(c, f.message)
+        ret false
+    end
+    c[0].login = client as void*
+    ret true
+end

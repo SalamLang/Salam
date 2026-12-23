@@ -37,6 +37,7 @@ pub const VF_LEAK_CODE := 496
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
 mut g_vf_lent := HashMap {} as HashMap<int, int>
+mut g_vf_enums := HashMap {} as HashMap<str, bool>
 
 pub struct Vf:
     pub fnid: int = 0
@@ -61,6 +62,26 @@ func vf_func(ts: str): bool:
     ret str.StartsWith(ts, "func") or str.StartsWith(ts, "extern func")
 end
 
+func vf_plain_enum(s &: Sema, ts: str): bool:
+    if g_vf_enums.Has(ts):
+        ret g_vf_enums.Get(ts)
+    end
+    mut plain := false
+    repeat s.syms.Len() in i:
+        k := s.syms.Ref(i).kind
+        ty := s.syms.Ref(i).ty
+        if (k != SYM_STRUCT and k != SYM_ENUM) or ty < 0 or not str.Equals(type_to_string(s, ty), ts):
+            continue
+        end
+        plain = k == SYM_ENUM and not s.syms.Ref(i).enum_data and ty_at(s, ty).enum_val_kind == tok.TV_INT
+        if not plain:
+            break
+        end
+    end
+    g_vf_enums.Put(co.Share(ts + ""), plain)
+    ret plain
+end
+
 func vf_scalar(s &: Sema, ts: str): bool:
     if str.Len(ts) == 0 or str.Equals(ts, "void"):
         ret true
@@ -68,7 +89,7 @@ func vf_scalar(s &: Sema, ts: str): bool:
     if vf_ptr(ts) or str.Equals(ts, "str") or ow_is_container(ts) or vf_func(ts):
         ret false
     end
-    ret su_prim_ts(ts) or (s.global != 0 and str.StartsWith(ts, "range"))
+    ret su_prim_ts(ts) or (s.global != 0 and str.StartsWith(ts, "range")) or vf_plain_enum(s, ts)
 end
 
 func vf_index(v &: Vf, a &: at.Ast, nid: int, parent: int, lam: int):
@@ -647,9 +668,6 @@ func vf_calls_value(a &: at.Ast, s &: Sema, call: int): bool:
 end
 
 func vf_item_of(v &: Vf, a &: at.Ast, nid: int, name: str): bool:
-    if not str.StartsWith(name, "__ea"):
-        ret false
-    end
     mut root := nid
     until root != 0 and at.KindOf(a, root) == at.AST_MEMBER:
         root = at.At(a, root).a
@@ -663,7 +681,10 @@ func vf_item_of(v &: Vf, a &: at.Ast, nid: int, name: str): bool:
         ret false
     end
     callee := at.At(a, init).a
-    ret at.KindOf(a, callee) == at.AST_MEMBER and vf_base_is(a, at.At(a, callee).a, name)
+    if at.KindOf(a, callee) != at.AST_MEMBER or not vf_base_is(a, at.At(a, callee).a, name):
+        ret false
+    end
+    ret str.StartsWith(name, "__ea") or ow_is_container(at.At(a, at.At(a, callee).a).type_str)
 end
 
 func vf_breaks(
@@ -1758,6 +1779,7 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
             vf_node(s, v, a, nid)
             p++
         end
+        sl_check(s, v, a)
         if not has_marker(a, fnid, "leak"):
             vl_function(s, v, a)
         end
@@ -1766,6 +1788,8 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
     RangeProofReset()
     g_vl_paths.Free()
     g_vl_paths = HashMap {} as HashMap<str, str>
+    g_vf_enums.Free()
+    g_vf_enums = HashMap {} as HashMap<str, bool>
     g_vl_types.Free()
     g_vl_types = HashMap {} as HashMap<str, int>
     g_vl_typed = 0

@@ -22,6 +22,7 @@ pub struct SfScan:
     pub efreed: bool = false
     pub handed: bool = false
     pub loose: bool = false
+    pub every: int = 0
 end
 
 pub struct SfCand:
@@ -3280,6 +3281,7 @@ func sf_scan_container(
     mut owned := sf_shallow_init_owned(s, a, body, init)
     mut shallow := 0
     mut full := false
+    mut every := 0
     mut efreed := false
     mut handed := false
     mut loose := sf_loose_init(s, a, body, init)
@@ -3320,6 +3322,7 @@ func sf_scan_container(
             end
         end
         if str.Equals(key, "free_all"):
+            every = call
             if sf_unconditional(a, pm, body, call):
                 full = true
             end
@@ -3371,7 +3374,8 @@ func sf_scan_container(
         full = full,
         efreed = efreed,
         handed = handed,
-        loose = loose
+        loose = loose,
+        every = every
     }
 end
 
@@ -3415,6 +3419,23 @@ func sf_name_count(counts &: HashMap<str, int>, name: str): int:
     ret counts.Get(name)
 end
 
+func sf_free_all_proof(s &: Sema, a &: at.Ast, fnid: int, sc: SfScan, name: str):
+    if g_sm_strict == 0 or sc.every == 0 or not sc.loose or has_marker(a, fnid, "trusted"):
+        ret
+    end
+    msg := co.Format1(
+        i18.Tr("FreeAll() frees every text in '%s', but not all of them are proven to be owned by it"), co.ArgStr(name)
+    )
+    help := co.Format1(
+        i18.Tr("put a str.Clone() of literals and borrowed text into '%s', or fill it in this function"), co.ArgStr(name)
+    )
+    if g_sm_strict == 2:
+        swarn_help(s, VF_RAW_CODE, span_of(a, sc.every), msg, help)
+        ret
+    end
+    serr_help(s, VF_RAW_CODE, span_of(a, sc.every), msg, help)
+end
+
 func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
         ret
@@ -3432,9 +3453,13 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
         kind := init == 0 ? 0 : sf_cont_kind(at.At(a, init).type_str)
         same := sf_name_count(counts, name)
         if init != 0 and kind != 0 and not dn.synthetic and str.Len(name) > 0 and
-            not str.Equals(name, "_") and not str.StartsWith(name, "__") and same == 1 and
+            not str.Equals(name, "_") and not str.StartsWith(name, "__") and (same == 1 or g_sm_strict != 0) and
             not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind):
             sc := sf_scan_container(s, a, pm, body, name, init, kind)
+            sf_free_all_proof(s, a, fnid, sc, name)
+            if same != 1:
+                continue
+            end
             owned := sc.owned
             shallow := sc.shallow
             full := sc.full

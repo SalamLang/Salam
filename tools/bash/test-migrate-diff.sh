@@ -1,0 +1,110 @@
+#!/bin/sh
+set -u
+
+salam=${1:-}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+export SALAM_STD="$root/std"
+fixture="$root/tests/en/tools/_migrate_diff"
+cd "$work" || exit 1
+
+diff_run() {
+    "$salam" migrate diff "$@" --no-color --log-level=error 2>&1
+    echo "exit $?"
+}
+
+show() {
+    for f in "$@"; do
+        echo "-- $f"
+        cat "$f"
+    done
+}
+
+for dialect in sqlite postgres mysql; do
+    echo "== $dialect"
+    mkdir -p "$dialect/models"
+    printf '[db]\ndialect = "%s"\n' "$dialect" >"$dialect/salam.toml"
+    cp "$fixture/main.salam" "$dialect/main.salam"
+    cp "$fixture/before.salam" "$dialect/models/user.salam"
+    if [ "$dialect" = mysql ]; then
+        sed -i.bak 's/pub state: State = State.New/pub state: State? = null/; s/pub title: str = ""/pub title: str? = null/' "$dialect/models/user.salam"
+    fi
+    diff_run init "$dialect"
+    show "$dialect"/migrations/001_init.sql "$dialect"/migrations/001_init.down.sql
+    cp "$fixture/after.salam" "$dialect/models/user.salam"
+    if [ "$dialect" = mysql ]; then
+        sed -i.bak 's/pub state: State = State.New/pub state: State? = null/; s/pub title: str = ""/pub title: str? = null/' "$dialect/models/user.salam"
+    fi
+    diff_run change "$dialect"
+    show "$dialect"/migrations/002_change.sql "$dialect"/migrations/002_change.down.sql
+    diff_run again "$dialect"
+    diff_run dropit "$dialect" --allow-drop
+    show "$dialect"/migrations/003_dropit.sql
+done
+
+echo "== refused"
+sed -i.bak 's/pub age: int = 18/pub age: str = "18"/' sqlite/models/user.salam
+diff_run retype sqlite
+sed -i.bak 's/pub age: str = "18"/pub age: int = 18/; s/pub views: i64? = null/pub views: i64? = null\
+    pub words: int = 0\
+    pub slug: str/' sqlite/models/user.salam
+diff_run slug sqlite
+ls sqlite/migrations
+
+echo "== drop table"
+printf 'CREATE TABLE "old_logs" ("id" INTEGER PRIMARY KEY);\n' >postgres/migrations/004_logs.sql
+diff_run keep postgres
+diff_run gone postgres --drop-table=old_logs
+show postgres/migrations/005_gone.sql
+
+models() {
+    mkdir -p "$1/models"
+    printf '[db]\ndialect = "%s"\n' "$2" >"$1/salam.toml"
+    printf 'include models "models/all.salam"\n\nfunc main:\n    a := models.Node {}\n    b := models.Leaf {}\n    println a.id, b.id\nend\n' >"$1/main.salam"
+    {
+        printf 'package models\n\n'
+        printf 'pub struct %s:\n    table = "%s"\n    pub id: int = 0\n%s\nend\n\n' Node nodes "$3" Leaf leaves "$4"
+    } >"$1/models/all.salam"
+}
+
+nl='
+'
+for dialect in postgres mysql sqlite; do
+    echo "== edges $dialect"
+    d="edge_$dialect"
+    one="    pub leaf: int? = null${nl}    pub tag: int? = null${nl}    references(leaf, Leaf)${nl}    index(tag)"
+    two="    pub node: int? = null${nl}    references(node, Node, \"cascade\")"
+    models "$d" "$dialect" "$one" "$two"
+    diff_run init "$d"
+    show "$d"/migrations/001_init.down.sql
+    two="    pub node: int? = null${nl}    references(node, Node, \"set null\")"
+    one="    pub leaf: int? = null${nl}    references(leaf, Leaf)"
+    models "$d" "$dialect" "$one" "$two"
+    diff_run action "$d" --allow-drop
+    cat "$d"/migrations/002_action.sql 2>/dev/null
+    models "$d" "$dialect" "$one" "    pub node: int? = null"
+    diff_run unlink "$d"
+    cat "$d"/migrations/00*_unlink.sql 2>/dev/null
+done
+
+echo "== rename and require"
+models ren postgres "    pub bio: str? = null" "    pub n: int = 0"
+diff_run init ren
+models ren postgres "    pub about: str = \"\"${nl}    was(about, \"bio\")" "    pub n: int = 0"
+diff_run about ren
+show ren/migrations/002_about.sql ren/migrations/002_about.down.sql
+
+echo "== bad history"
+printf 'SELECT 1;\n' >ren/migrations/schema.sql
+diff_run bad ren
+
+echo "== indexed column"
+models idx sqlite "    pub tag: int? = null${nl}    index(tag)" "    pub n: int = 0"
+diff_run init idx
+models idx sqlite "    pub other: int? = null" "    pub n: int = 0"
+diff_run drop idx --allow-drop
+show idx/migrations/002_drop.sql idx/migrations/002_drop.down.sql

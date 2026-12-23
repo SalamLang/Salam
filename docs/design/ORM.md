@@ -411,17 +411,29 @@ and run `salam migrate up`.
 
 - It loads the models without the checks of section 7 and without compiling
   `queries/`, so it works when they disagree and in a new project.
-- Dropping a column is refused without `--allow-drop`.
+- A column that no field names is kept and reported. It is dropped only with
+  `--allow-drop`. A NOT NULL one with no default stops `diff`, because the
+  build check would fail.
 - A rename looks like a drop and an add. Write `was(new, "old")`, and remove it
   once the migration exists.
 - A table that no model describes is listed and left alone. It is dropped only
   when named: `--drop-table=old_logs`.
 - A new NOT NULL column with no default, on a table that may hold rows, is
   refused with a hint to add a default.
-- What SQLite cannot `ALTER` becomes a table rebuild.
+- What SQLite cannot `ALTER` (a column type, nullability, a foreign key) is
+  refused and written by hand. A table rebuild comes later.
+- A change of the primary key is refused on every database.
+- Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
+  plus the table and columns. Only those names are dropped again.
+- Defaults are written when a table or column is created. A later change of a
+  default is not noticed.
+- An enum is written as `VARCHAR` of its longest case on PostgreSQL and MySQL.
+- Before writing, the SQL is applied to the catalog: a second `diff` must find
+  nothing, and a down file, when there is one, must restore the old shape. A
+  change that cannot be undone gets no down file.
 - Hand written triggers, views and data fixes stay as they are.
 
-`orm.Migrate` applies the migrations that were embedded at build time, so a
+`orm.Migrate` (not written yet) applies the migrations that were embedded at build time, so a
 console tool ships as one program. The database URL comes from `--db`, then
 `DATABASE_URL`; API projects keep their current prefix and config.
 

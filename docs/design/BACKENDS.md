@@ -17,7 +17,7 @@ and a change is announced in the CHANGELOG.
 | LLVM       | `--backend=llvm` (default when the compiler has LLVM linked in and native cannot be used) | Emits LLVM IR and links with lld. See [LLVM_DEFAULT_BACKEND.md](../LLVM_DEFAULT_BACKEND.md)                             |
 | C          | `--backend=c`, or `--cc=gcc`                                                              | Emits C and lets tcc, gcc or clang compile it. The C backend is the reference the test expectations are written against |
 | JavaScript | `salam build --platform=js` or `--platform=web`                                           | Emits JavaScript for browsers                                                                                           |
-| VM         | `salam run --backend=vm`, `salam exec`, `salam test --backend=vm`                         | The bytecode interpreter. `SALAM_VM=trace` traces it                                                                    |
+| VM         | `salam run --backend=vm`, `salam test --backend=vm`                                       | The bytecode interpreter. `SALAM_VM=trace` traces it                                                                    |
 | tree       | `salam run --backend=tree`, or `SALAM_VM=0`                                               | The tree walking interpreter                                                                                            |
 
 Which one a plain `salam build` uses is described in

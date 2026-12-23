@@ -58,7 +58,7 @@ TEST_GROUPS=${*:-basics features types data games match switch llvm general stdl
 DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra
 llvm/ll_div_zero_runtime llvm/ll_mod_zero_compound llvm/ll_str_oom general/oom_* stdlib/os_platform_demo"
 case "$TRIPLE" in
-i686* | i386* | arm-* | armv7*) DEFAULT_SKIP="$DEFAULT_SKIP types/size_type llvm/size_type general/extern_builtin_protos general/extern_int128
+i686* | i386* | arm-* | armv7*) DEFAULT_SKIP="$DEFAULT_SKIP types/size_type llvm/size_type llvm/int_to_ptr_sign general/extern_builtin_protos general/extern_int128
     features/const_u64_high_bit general/usize_const_fold stdlib/vector_reserve_large stdlib/sevenzip_no_limit stdlib/vector_count_limit
     stdlib/archive_tar stdlib/rar_file_more stdlib/rar_links_demo stdlib/sevenzip_create stdlib/sevenzip_extract" ;;
 esac

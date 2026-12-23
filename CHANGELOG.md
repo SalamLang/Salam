@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.
 - `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
 - Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
@@ -48,6 +49,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster `collections.Counter`: `Add` and `AddN` look the key up once instead of twice.
 
 - Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
+
+- `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 

@@ -81,7 +81,7 @@ What this says about the cheap caches:
   text those objects are keyed on.
 - A parse cache could save at most the 18% for lexing and parsing, minus the
   cost of rebuilding the tree. The syntax tree is one arena shared by all
-  packages with global node ids, so a stored package needs its ids relocated
+  packages with global node IDs, so a stored package needs its IDs relocated
   and its side tables (aliases, rules, extensions) stored too. That is a large
   format for a gain below 0.5 s of a 4 s build.
 - No function is expensive on its own: the largest single one is `strcmp` at

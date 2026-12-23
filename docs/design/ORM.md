@@ -1,7 +1,6 @@
 # A built-in ORM for Salam
 
-Status: proposed design (2026-12-22). Nothing here is implemented yet. Builds on
-`API_SHAPE.md`.
+Status: accepted design (2026-12-22), being implemented in the order of section 13. Row 2 is done. Builds on `API_SHAPE.md`.
 
 ## Goal
 
@@ -282,27 +281,70 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 
 The diff writes these types and the build check accepts them.
 
-| Salam                | SQLite              | PostgreSQL       | MySQL               |
-| -------------------- | ------------------- | ---------------- | ------------------- |
-| `int`                | INTEGER             | INTEGER          | INT                 |
-| `i64`                | INTEGER             | BIGINT           | BIGINT              |
-| `f64`                | REAL                | DOUBLE PRECISION | DOUBLE              |
-| `bool`               | INTEGER             | BOOLEAN          | TINYINT(1)          |
-| `str`, enum          | TEXT                | TEXT             | TEXT, or VARCHAR(n) |
-| `str`, format `uuid` | TEXT                | UUID             | CHAR(36)            |
-| `str`, format `ulid` | TEXT                | CHAR(26)         | CHAR(26)            |
-| numbered key         | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT      |
+| Salam                       | SQLite              | PostgreSQL       | MySQL          |
+| --------------------------- | ------------------- | ---------------- | -------------- |
+| `i8`, `i16`, `u8`           | INTEGER             | SMALLINT         | SMALLINT       |
+| `int`, `u16`                | INTEGER             | INTEGER          | INT            |
+| `i64`, `u32`                | INTEGER             | BIGINT           | BIGINT         |
+| `f64`                       | REAL                | DOUBLE PRECISION | DOUBLE         |
+| `bool`                      | INTEGER             | BOOLEAN          | TINYINT(1)     |
+| `str` with a maximum length | TEXT                | VARCHAR(n)       | VARCHAR(n)     |
+| `str` without one, enum     | TEXT                | TEXT             | TEXT           |
+| `str`, format `uuid`        | TEXT                | UUID             | CHAR(36)       |
+| `str`, format `ulid`        | TEXT                | CHAR(26)         | CHAR(26)       |
+| numbered key                | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT |
 
-- A distinct or validated type has the column type of its base, unless its
-  `format` is `uuid` or `ulid`. `ulid` is a new built-in format.
+### Custom types
+
+A short text, a big counter or a percentage is a validated type, which Salam
+already has. No new type system is needed: the ORM reads the base type and the
+settings.
+
+```salam
+pub type ShortText: str
+    length = 0 to 255
+end
+
+pub type Percent: int
+    range = 0 to 100
+end
+
+pub type ViewCount: i64
+    range = 0 to 9000000000000
+end
+```
+
+| type        | column in PostgreSQL | from                             |
+| ----------- | -------------------- | -------------------------------- |
+| `ShortText` | VARCHAR(255)         | the maximum of `length`          |
+| `Percent`   | SMALLINT             | an `int` range that fits 16 bits |
+| `ViewCount` | BIGINT               | the base `i64`                   |
+
+- `length`, `range`, `values`, `pattern` and `check` are enforced by the type
+  itself, when a value is built and when a row is read.
+- Changing a setting that changes the column type, such as a longer `length`,
+  shows up in `salam migrate diff`.
+- Database `CHECK` constraints for `range` and `values` are written only with
+  `checks = true` under `[db]`. They protect against other programs writing
+  the same tables, at the price of a migration whenever a setting changes.
+- An `int` range narrows the column, an `i64` range does not.
+- `u64` is refused, because a bound value is at most an `i64`. Numbers beyond
+  that, and exact decimals for money, come later as NUMERIC.
+- A distinct or validated type without these settings has the column type of
+  its base. `ulid` is a new built-in format.
 - A plain enum is stored as the name of its case.
 - `T?` is a nullable column. Every other field is NOT NULL.
-- `n` in `VARCHAR(n)` is the maximum `length` of the type. MySQL cannot put a
-  unique key or an index on plain TEXT, so there a unique, indexed or key
-  `str` with no maximum length is a build error. The same holds for a `str`
-  with a default other than NULL, because TEXT takes no plain default there.
-- The check compares the SQL type name, not only the broad kind of the
-  catalog, or `INT` would pass for an `i64`.
+- `n` in `VARCHAR(n)` is the maximum `length`. MySQL cannot put a unique key or
+  an index on plain TEXT, so there a unique, indexed or key `str` with no
+  maximum length is a build error. The same holds for a `str` with a default
+  other than NULL, because TEXT takes no plain default there.
+- `diff` writes the type of the table above. The build check is wider: it takes
+  any column of the same kind that can hold every value, so `INTEGER` passes
+  for a `Percent` and `VARCHAR(255)` for a maximum length of 254, but `INT`
+  fails for an `i64`. It reads the SQL type name, not only the broad kind of the
+  catalog.
+- `diff` always writes foreign keys as table constraints: MySQL ignores a
+  `REFERENCES` written on a column.
 - Time and blob columns come later. Store a time as `i64` until then.
 
 ## 7. Compile time checks
@@ -313,7 +355,7 @@ in number order. Then:
 | case                                                      | result      |
 | --------------------------------------------------------- | ----------- |
 | a model's table or column is in no migration              | build error |
-| a column type or nullability differs from the field       | build error |
+| a column cannot hold the field, or nullability differs    | build error |
 | a NOT NULL column without default that the model lacks    | build error |
 | a unique constraint of the model is missing               | build error |
 | the primary key of the table differs from the model's key | build error |
@@ -378,8 +420,8 @@ function of `store/`. A model is still never the result of a handler.
 Redis and the search engines have no common query language, and this design
 does not invent one. Later, each gets a typed adapter for get, put, delete and,
 where it applies, search, over the same structs and the JSON derive: Redis,
-Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has no MongoDB driver
-today.
+Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has `encoding.bson`
+but no MongoDB driver today.
 
 ## 12. Risks
 
@@ -387,9 +429,6 @@ today.
   such a list on every list call. The compiler generates these rows, so it can
   also derive their free function and hand them over to the API wrapper. This
   comes before the ORM enters the API starter.
-- **Catalog gaps.** The catalog tracks columns and primary keys. It does not
-  track unique constraints, foreign keys or default text, and it ignores
-  `CREATE INDEX`. Until it does, `diff` would miss those changes.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 
@@ -400,14 +439,15 @@ Each row is one pull request from `main`. None is stacked on another.
 | #   | work                                                                                                                                             |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | this document                                                                                                                                    |
-| 2   | `std/db/sql`: unique, index, composite keys, foreign key, default in the catalog; `:name`                                                        |
-| 3   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
-| 4   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
-| 5   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
-| 6   | compiler: `queries/`                                                                                                                             |
-| 7   | `salam migrate diff` and embedded migrations                                                                                                     |
-| 8   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
-| 9   | later: non-SQL adapters, time and blob columns                                                                                                   |
+| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                    |
+| 3   | `std/db/sql`: `:name` parameters                                                                                                                 |
+| 4   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
+| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
+| 7   | compiler: `queries/`                                                                                                                             |
+| 8   | `salam migrate diff` and embedded migrations                                                                                                     |
+| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
+| 10  | later: non-SQL adapters, time and blob columns                                                                                                   |
 
 Done means:
 

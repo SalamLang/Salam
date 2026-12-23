@@ -382,6 +382,38 @@ func parse_name_items(p &: Parser, items &: Vector<int>):
     end
 end
 
+func key_prefix_here(p: Parser): bool:
+    if p.i + 3 >= p.toks.Len() or not p_name_here(p):
+        ret false
+    end
+    ret tok_is_sym(p.src, p.toks.Get(p.i + 1), "(") and p.toks.Get(p.i + 2).kind == TK_NUMBER and
+        tok_is_sym(p.src, p.toks.Get(p.i + 3), ")")
+end
+
+func parse_key_items(p &: Parser, items &: Vector<int>): bool:
+    mut prefixed := false
+    until true:
+        if p.failed:
+            break
+        end
+        nm := p_take_name(p)
+        if nm < 0:
+            break
+        end
+        items.Push(nd_new(p.ast, N_NAME, nm))
+        if p_is_sym(p, "("):
+            skip_balanced(p)
+            prefixed = true
+        end
+        p_skip_kw(p, "ASC")
+        p_skip_kw(p, "DESC")
+        if not p_eat_sym(p, ","):
+            break
+        end
+    end
+    ret prefixed
+end
+
 func parse_func(p &: Parser, name_tok: int): int:
     id := nd_new(p.ast, N_FUNC, name_tok)
     p_next(p)
@@ -1794,27 +1826,37 @@ func check_autoinc(p &: Parser, id: int):
     end
 end
 
-func parse_fk_actions(p &: Parser):
+func parse_fk_actions(p &: Parser): int:
+    mut on_delete := FK_UNSET
     until p.failed == false and (p_is_kw(p, "ON") or p_is_kw(p, "MATCH")):
         if p_eat_kw(p, "MATCH"):
             _mn := p_take_name(p)
             continue
         end
         p_next(p)
-        if not p_eat_kw(p, "DELETE"):
+        deletes := p_eat_kw(p, "DELETE")
+        if not deletes:
             p_expect_kw(p, "UPDATE", "after ON")
         end
+        mut action := FK_UNSET
         if p_eat_kw(p, "SET"):
+            action = FK_SET_NULL
             if not p_eat_kw(p, "NULL"):
                 p_expect_kw(p, "DEFAULT", "after SET")
+                action = FK_SET_DEFAULT
             end
-            continue
-        end
-        if p_eat_kw(p, "NO"):
+        else p_eat_kw(p, "NO"):
             p_expect_kw(p, "ACTION", "after NO")
-            continue
+            action = FK_NO_ACTION
+        else p_eat_kw(p, "CASCADE"):
+            action = FK_CASCADE
+        else p_eat_kw(p, "RESTRICT"):
+            action = FK_RESTRICT
         end
-        if p_eat_kw(p, "CASCADE") or p_eat_kw(p, "RESTRICT"):
+        if action != FK_UNSET:
+            if deletes:
+                on_delete = action
+            end
             continue
         end
         p_err(
@@ -1840,6 +1882,27 @@ func parse_fk_actions(p &: Parser):
             p_expect_kw(p, "IMMEDIATE", "after INITIALLY")
         end
     end
+    ret on_delete
+end
+
+func set_span(p &: Parser, id: int, first: int):
+    if p.i <= first:
+        ret
+    end
+    mut span := Vector {} as Vector<int>
+    span.Push(first)
+    span.Push(p.i - 1)
+    nd_set_list(p.ast, id, span)
+end
+
+func parse_default(p &: Parser, id: int):
+    first := p.i
+    if p_is_sym(p, "("):
+        skip_balanced(p)
+    else:
+        nd_set_a(p.ast, id, parse_expr(p))
+    end
+    set_span(p, id, first)
 end
 
 func parse_references(p &: Parser): int:
@@ -1862,7 +1925,7 @@ func parse_references(p &: Parser): int:
         nd_set_list(p.ast, id, cols)
         p_expect_sym(p, ")", "after the referenced columns")
     end
-    parse_fk_actions(p)
+    nd_set_op(p.ast, id, parse_fk_actions(p))
     ret id
 end
 
@@ -1873,9 +1936,10 @@ func parse_column_def(p &: Parser): int:
     end
     id := nd_new(p.ast, N_COLUMN_DEF, nm)
     parse_type_name(p, id)
+    mut named := -1
     until p.failed == false:
         if p_eat_kw(p, "CONSTRAINT"):
-            _cn := p_take_name(p)
+            named = p_take_name(p)
             continue
         end
         if p_is_kw(p, "NOT") and p_kw_at(p, 1, "NULL"):
@@ -1891,6 +1955,11 @@ func parse_column_def(p &: Parser): int:
         if p_eat_kw(p, "PRIMARY"):
             p_expect_kw(p, "KEY", "after PRIMARY")
             nd_add_flag(p.ast, id, F_PRIMARY)
+            if named >= 0:
+                nd_set_op(p.ast, id, named)
+                nd_add_flag(p.ast, id, F_PRIMARY_NAMED)
+                named = -1
+            end
             p_skip_kw(p, "ASC")
             p_skip_kw(p, "DESC")
             check_autoinc(p, id)
@@ -1899,6 +1968,10 @@ func parse_column_def(p &: Parser): int:
         if p_eat_kw(p, "UNIQUE"):
             p_skip_kw(p, "KEY")
             nd_add_flag(p.ast, id, F_UNIQUE)
+            if named >= 0:
+                nd_set_op(p.ast, id, named)
+                named = -1
+            end
             continue
         end
         if p_eat_kw(p, "CHECK"):
@@ -1909,11 +1982,7 @@ func parse_column_def(p &: Parser): int:
         end
         if p_eat_kw(p, "DEFAULT"):
             nd_add_flag(p.ast, id, F_HAS_DEFAULT)
-            if p_is_sym(p, "("):
-                skip_balanced(p)
-            else:
-                nd_set_a(p.ast, id, parse_expr(p))
-            end
+            parse_default(p, id)
             continue
         end
         if p_eat_kw(p, "COLLATE"):
@@ -1921,7 +1990,10 @@ func parse_column_def(p &: Parser): int:
             continue
         end
         if p_is_kw(p, "REFERENCES"):
-            nd_set_c(p.ast, id, parse_references(p))
+            refs := parse_references(p)
+            nd_set_t2(p.ast, refs, named)
+            named = -1
+            nd_set_c(p.ast, id, refs)
             continue
         end
         if p_eat_kw(p, "GENERATED"):
@@ -2011,8 +2083,11 @@ end
 
 func parse_table_constraint(p &: Parser): int:
     tk := p.i
+    mut name := -1
     if p_eat_kw(p, "CONSTRAINT"):
-        if p_name_here(p):
+        if p_name_here(p) and not p_is_kw(p, "PRIMARY") and not p_is_kw(p, "UNIQUE") and
+                not p_is_kw(p, "FOREIGN") and not p_is_kw(p, "CHECK"):
+            name = p.i
             p_next(p)
         end
     end
@@ -2025,6 +2100,7 @@ func parse_table_constraint(p &: Parser): int:
         p_skip_kw(p, "INDEX")
         nd_set_op(p.ast, id, CON_UNIQUE)
         if p_name_here(p):
+            name = p.i
             p_next(p)
         end
     else p_eat_kw(p, "CHECK"):
@@ -2039,14 +2115,18 @@ func parse_table_constraint(p &: Parser): int:
     else:
         p_skip_kw(p, "KEY")
         p_skip_kw(p, "INDEX")
-        nd_set_op(p.ast, id, CON_UNIQUE)
+        nd_set_op(p.ast, id, CON_INDEX)
         if p_name_here(p):
+            name = p.i
             p_next(p)
         end
     end
+    nd_set_t1(p.ast, id, name)
     p_expect_sym(p, "(", "before the constrained columns")
     mut cols := Vector {} as Vector<int>
-    parse_name_items(p, cols)
+    if parse_key_items(p, cols):
+        nd_add_flag(p.ast, id, F_PREFIX)
+    end
     nd_set_list(p.ast, id, cols)
     p_expect_sym(p, ")", "after the constrained columns")
     if p.ast.nodes.Get(id).op == CON_FOREIGN:
@@ -2159,7 +2239,28 @@ func parse_create_index(p &: Parser, tk: int, unique: bool): int:
     end
     p_expect_sym(p, "(", "before the indexed columns")
     mut items := Vector {} as Vector<int>
-    parse_expr_items(p, items)
+    until true:
+        if p.failed:
+            break
+        end
+        mut e := -1
+        if (p.d.id == MYSQL or p.d.id == MARIADB) and key_prefix_here(p):
+            e = nd_new(p.ast, N_COLUMN_REF, p.i)
+            p_next(p)
+            skip_balanced(p)
+            nd_add_flag(p.ast, id, F_PREFIX)
+        else:
+            e = parse_expr(p)
+        end
+        if e >= 0:
+            items.Push(e)
+        end
+        p_skip_kw(p, "ASC")
+        p_skip_kw(p, "DESC")
+        if not p_eat_sym(p, ","):
+            break
+        end
+    end
     nd_set_list(p.ast, id, items)
     p_expect_sym(p, ")", "after the indexed columns")
     if p_eat_kw(p, "WHERE"):
@@ -2241,6 +2342,120 @@ func parse_create(p &: Parser): int:
     ret parse_other(p)
 end
 
+func skip_action(p &: Parser):
+    until p_kind(p) != TK_EOF and not p_is_sym(p, ";") and not p_is_sym(p, ","):
+        if p_is_sym(p, "("):
+            skip_balanced(p)
+            continue
+        end
+        p_next(p)
+    end
+end
+
+func p_is_word(p: Parser, w: str): bool:
+    t := p.toks.Get(p.i)
+    if t.kind == TK_KEYWORD:
+        ret tok_is_kw(p.src, t, w)
+    end
+    ret t.kind == TK_IDENT and t.quote == CH_NUL and range_eq_fold(p.src, t.off, t.len, w)
+end
+
+func name_follows(p: Parser): bool:
+    j := p.i + 1
+    if j >= p.toks.Len():
+        ret false
+    end
+    t := p.toks.Get(j)
+    if t.kind == TK_IDENT:
+        ret true
+    end
+    if t.kind != TK_KEYWORD:
+        ret false
+    end
+    ret not p_kw_at(p, 1, "CASCADE") and not p_kw_at(p, 1, "RESTRICT")
+end
+
+func parse_drop_constraint(p &: Parser, id: int): bool:
+    mut kind := 0
+    if p_is_kw(p, "PRIMARY") and p_kw_at(p, 1, "KEY"):
+        p_next(p)
+        p_next(p)
+        nd_set_op(p.ast, id, ALT_DROP_CON)
+        nd_set_b(p.ast, id, DROP_PRIMARY)
+        ret true
+    end
+    if p_is_kw(p, "FOREIGN") and p_kw_at(p, 1, "KEY"):
+        p_next(p)
+        kind = DROP_FOREIGN
+    else p_is_kw(p, "CONSTRAINT") and name_follows(p):
+        kind = DROP_NAMED
+    else (p_is_kw(p, "INDEX") or p_is_kw(p, "KEY")) and name_follows(p):
+        kind = DROP_INDEX
+    else:
+        ret false
+    end
+    p_next(p)
+    nd_set_op(p.ast, id, ALT_DROP_CON)
+    nd_set_b(p.ast, id, kind)
+    if p_eat_kw(p, "IF"):
+        p_expect_kw(p, "EXISTS", "after IF")
+        nd_add_flag(p.ast, id, F_IF_EXISTS)
+    end
+    nd_set_t1(p.ast, id, p_take_name(p))
+    p_skip_kw(p, "CASCADE")
+    p_skip_kw(p, "RESTRICT")
+    ret true
+end
+
+func parse_alter_column(p &: Parser, id: int):
+    p_skip_kw(p, "COLUMN")
+    nd_set_op(p.ast, id, ALT_COLUMN)
+    nm := p_take_name(p)
+    nd_set_t1(p.ast, id, nm)
+    if nm < 0:
+        ret
+    end
+    if p_eat_kw(p, "SET"):
+        if p_is_kw(p, "NOT") and p_kw_at(p, 1, "NULL"):
+            p_next(p)
+            p_next(p)
+            nd_set_b(p.ast, id, SET_NOT_NULL)
+            ret
+        end
+        if p_eat_kw(p, "DEFAULT"):
+            nd_set_b(p.ast, id, SET_DEFAULT)
+            parse_default(p, id)
+            ret
+        end
+        if not p_is_word(p, "DATA"):
+            skip_action(p)
+            ret
+        end
+        p_next(p)
+    else p_eat_kw(p, "DROP"):
+        if p_is_kw(p, "NOT") and p_kw_at(p, 1, "NULL"):
+            p_next(p)
+            p_next(p)
+            nd_set_b(p.ast, id, DROP_NOT_NULL)
+            ret
+        end
+        if p_eat_kw(p, "DEFAULT"):
+            nd_set_b(p.ast, id, DROP_DEFAULT)
+            ret
+        end
+        skip_action(p)
+        ret
+    end
+    if p_is_word(p, "TYPE"):
+        p_next(p)
+        holder := nd_new(p.ast, N_COLUMN_DEF, nm)
+        parse_type_name(p, holder)
+        nd_set_b(p.ast, id, SET_TYPE)
+        nd_set_a(p.ast, id, holder)
+    end
+    skip_action(p)
+end
+
 func parse_alter_action(p &: Parser): int:
     tk := p.i
     id := nd_new(p.ast, N_ALTER_ACTION, tk)
@@ -2261,6 +2476,9 @@ func parse_alter_action(p &: Parser): int:
         ret id
     end
     if p_eat_kw(p, "DROP"):
+        if parse_drop_constraint(p, id):
+            ret id
+        end
         p_skip_kw(p, "COLUMN")
         if p_eat_kw(p, "IF"):
             p_expect_kw(p, "EXISTS", "after IF")
@@ -2269,8 +2487,15 @@ func parse_alter_action(p &: Parser): int:
         p_skip_kw(p, "COLUMN")
         nd_set_op(p.ast, id, ALT_DROP)
         nd_set_t1(p.ast, id, p_take_name(p))
-        p_skip_kw(p, "CASCADE")
+        if p_eat_kw(p, "CASCADE"):
+            nd_add_flag(p.ast, id, F_CASCADE)
+        end
         p_skip_kw(p, "RESTRICT")
+        ret id
+    end
+    if p_is_kw(p, "ALTER") and not p_kw_at(p, 1, "INDEX") and not p_kw_at(p, 1, "CONSTRAINT"):
+        p_next(p)
+        parse_alter_column(p, id)
         ret id
     end
     if p_eat_kw(p, "RENAME"):
@@ -2299,13 +2524,7 @@ func parse_alter_action(p &: Parser): int:
         ret id
     end
     nd_set_op(p.ast, id, ALT_OTHER)
-    until p_kind(p) != TK_EOF and not p_is_sym(p, ";") and not p_is_sym(p, ","):
-        if p_is_sym(p, "("):
-            skip_balanced(p)
-            continue
-        end
-        p_next(p)
-    end
+    skip_action(p)
     ret id
 end
 
@@ -2368,7 +2587,12 @@ func parse_drop(p &: Parser): int:
         p_next(p)
         nd_set_tok(p.ast, id, p_take_name(p))
     end
-    p_skip_kw(p, "CASCADE")
+    if kind == N_CREATE_INDEX and p_eat_kw(p, "ON"):
+        nd_set_t1(p.ast, id, p_take_name(p))
+    end
+    if p_eat_kw(p, "CASCADE"):
+        nd_add_flag(p.ast, id, F_CASCADE)
+    end
     p_skip_kw(p, "RESTRICT")
     ret id
 end

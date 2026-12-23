@@ -8,11 +8,22 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.sql`: the schema catalog now records primary keys, unique constraints, indices (`CREATE INDEX`, MySQL `KEY`), foreign keys with their `ON DELETE` action and the text of column defaults (`IndexCount`, `IndexAt`, `ForeignKeyCount`, `ForeignKeyAt`, `Column.default_text`). It also follows PostgreSQL `ALTER COLUMN`, `DROP CONSTRAINT`, `DROP INDEX`, `DROP PRIMARY KEY` and `DROP FOREIGN KEY`, which were ignored or misread before, and `salam sql check` no longer reports a missing table for `DROP INDEX`. First step of the built-in ORM.
+
 - `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
+
+- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers`, `_cache` or `_stream` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
+
+- `db.mongodb`: a MongoDB driver in pure Salam (no `libmongoc`): `mongodb://` strings, SCRAM-SHA-256, SCRAM-SHA-1 and PLAIN logins, TLS, inserts, queries with cursors, updates, deletes, `findOneAndX`, counts, distinct, aggregation, indices, bulk writes, any server command and the Stable API. It needs MongoDB 4.2 or newer; replica set failover, transactions, change streams and GridFS are not there yet.
+- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
+
+- `encoding.bson`: a new package for BSON, the data format of MongoDB: documents and arrays that keep field order, every BSON type including ObjectId, Decimal128 and dates, validation of raw bytes, and canonical and relaxed Extended JSON.
 
 - `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
 
 - ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.
+
+- `salam serve --render` rebuilds the server with less work: the lints that only report (ownership, ranges, growth of captured values) are no longer run again on std functions. Generic instances and your own code are still checked, and the built server is the same byte for byte. `salam build` is not changed. Part of #6020.
 
 - API handlers: a handler that returns a fresh `Vector<str>` without throwing no longer fails to build with E345: the wrapper frees the list and its texts with `FreeAll`. A local list that is named in two different structs of the output is now freed once instead of kept. Part of #5873.
 

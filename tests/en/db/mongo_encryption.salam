@@ -1,0 +1,263 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import db.mongodb
+import encoding.bson
+import mem
+import net.tcp
+import str
+import sync
+
+const KEY_RECORD := `{"_id": {"$binary": {"base64": "NrrjSk+XThSfQ+eT9cs/yA==", "subType": "04"}}, "keyAltNames": ["vector"], "keyMaterial": {"$binary": {"base64": "UhoLrpWEl1mCGTEZi58HEkGGRKOvl4cPXaRISniSC3/S4yb3EevvnuyZtaQru/MCcLYFJm3ocDZ32x7NX5Bx+dr6NW13AqewMkLNVqJiuMiQvLTtl5Bxd+SWhiP0lWyyS2H02nE8UamBJ1aUZvhSAZDLwiSQwbmQaVbgJlCeklMTkPhElOor0bmCzXyagP5E4WJuxXWYvYZ/cISQLqPH7w==", "subType": "00"}}, "status": 0, "masterKey": {"provider": "local"}}`
+const TEXT := "ATa640pPl04Un0Pnk/XLP8gCOn804XCoPkXlbtk5q6XetgilVS9IgAc1tePATqjrYo5bTZ68F11KPU5hmpjcdW3n9plgfXOO5I4TUsrR8bVv26EmU+GWB9thQh6ja812uT0="
+const NUMBER := "ATa640pPl04Un0Pnk/XLP8gQoNZv84RkmHkByZlMtEBBfVlG51xzjZgRLjJspHsHOQs+CAIQr65bn2kglaqbBInGXlDManTDmglje75YZkyxvw=="
+const DOCUMENT := "Aja640pPl04Un0Pnk/XLP8gD5ESxVZHUwGY4/zrwM1kPS1HrAgUpQqgfcttJ3cmoNjLGe6008cSiHAlVR6a1MhCki2670CqiOvODeNJJu23U4TMw2cv0IP4b17QauBhgHRo="
+const DET := "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+const RANDOM := "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
+
+mut port := 0
+mut wg := sync.NewWaitGroup()
+mut stored := bson.Doc {}
+mut present := true
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func matches(filter: bson.Doc): bool:
+    if not present: ret false end
+    if filter.Len() == 0: ret true end
+    if filter.Has("_id"):
+        ret bson.New().Add("v", filter.Get("_id")).Equals(bson.New().Add("v", stored.Get("_id")))
+    end
+    wanted := filter.Get("keyAltNames").AsString()
+    ret stored.Get("keyAltNames.0").AsString() == wanted
+end
+
+func answer(request: bson.Doc, body: u8*, rest: int): bson.Doc:
+    command := request.KeyAt(0)
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+    end
+    if command == "find":
+        reply.Open("cursor").Add("id", 0 as i64).Add("ns", "vault.keys")
+        reply.OpenArray("firstBatch")
+        if matches(request.Get("filter").AsDoc()): reply.Push(stored) end
+        reply.Close().Close()
+    end
+    if command == "createIndexes": println "  server got createIndexes" end
+    if command == "insert":
+        start := 5 + get32(body, 5)
+        if start < rest and body[start] == (1 as u8):
+            at := start + 5 + 10
+            stored = bson.FromBytes((body as i64 + at) as void*, get32(body, at))
+        else:
+            stored = request.Get("documents.0").AsDoc()
+        end
+        present = true
+        println "  server got insert", stored.Get("masterKey.provider").AsString()
+        reply.Add("n", 1)
+    end
+    if command == "delete":
+        reply.Add("n", present ? 1 : 0)
+        present = false
+    end
+    if command == "update": reply.Add("n", 1).Add("nModified", 1) end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        if request.KeyAt(0) == "shutdown": ret false end
+        send(c, get32(header, 4), answer(request, body, rest))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    port = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func master(shift: int): bson.Doc:
+    p := mem.Allocate(96 as u64) as u8*
+    defer mem.Free(p as void*)
+    repeat 96 in i:
+        p[i] = ((i + shift) % 256) as u8
+    end
+    providers := bson.New()
+    providers.Open("local").Add("key", bson.Binary { data = p as void*, len = 96 }).Close()
+    ret providers
+end
+
+func reference(text: str): bson.Binary:
+    holder := bson.Parse(`{"v": {"$binary": {"base64": "` + text + `", "subType": "06"}}}`)
+    ret holder.Get("v").AsBinary()
+end
+
+func same(a: bson.Binary, b: bson.Binary): bool:
+    if a.len == 0: ret false end
+    ret bson.New().Add("v", a).Equals(bson.New().Add("v", b))
+end
+
+func options(algorithm: str): bson.Doc:
+    ret bson.New().Add("algorithm", algorithm)
+end
+
+func show(label: str, result: bson.Doc, enc: mongodb.Encryption):
+    if result.handle == null:
+        println label, "failed:", enc.Error()
+    else:
+        println label, result.ToJson()
+    end
+end
+
+func refused(label: str, result: bson.Binary, enc: mongodb.Encryption):
+    println label, result.len, enc.Error()
+end
+
+func main:
+    stored = bson.Parse(KEY_RECORD)
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    c := mongodb.Connect("mongodb://127.0.0.1:" + port + "/?directConnection=true")
+    println c.Ok()
+
+    none := mongodb.NewEncryption(c, "vault", "keys", bson.New())
+    println none.Ok(), none.Error()
+    println none.CreateDataKey().len
+    none.Close()
+
+    enc := mongodb.NewEncryption(c, "vault", "keys", master(7))
+    println enc.Ok()
+    id := stored.Get("_id").AsBinary()
+    println "lookups", enc.GetKey(id).Has("keyMaterial"), enc.GetKeyByAltName("vector").Has("keyMaterial"), enc.GetKeyByAltName("nobody").Has("_id")
+    keys := enc.GetKeys()
+    mut count := 0
+    until keys.Next():
+        count++
+    end
+    keys.Close()
+    println "keys", count
+
+    show("text", enc.Decrypt(reference(TEXT)), enc)
+    show("number", enc.Decrypt(reference(NUMBER)), enc)
+    show("document", enc.Decrypt(reference(DOCUMENT)), enc)
+
+    values := bson.Parse(`{"text": "123-45-6789", "number": 42, "flag": true, "nothing": null, "list": [1, 2]}`)
+    println "same text", same(enc.Encrypt(values.Get("text"), options(DET).Add("keyId", id)), reference(TEXT))
+    println "same number", same(enc.Encrypt(values.Get("number"), options(DET).Add("keyAltName", "vector")), reference(NUMBER))
+    one := enc.Encrypt(values.Get("flag"), options(RANDOM).Add("keyId", id))
+    two := enc.Encrypt(values.Get("flag"), options(RANDOM).Add("keyId", id))
+    println "random differs", one.len > 0, not same(one, two)
+    show("flag", enc.Decrypt(two), enc)
+
+    record := bson.New().Add("name", "Sara").Add("ssn", reference(TEXT))
+    record.OpenArray("more").Push(reference(NUMBER)).OpenItem().Add("inner", reference(DOCUMENT)).Close().Close()
+    record.Add("plain", bson.Binary { data = id.data, len = 3, subtype = 6 })
+    show("record", enc.DecryptDoc(record), enc)
+
+    refused("algorithm", enc.Encrypt(values.Get("text"), options("AES").Add("keyId", id)), enc)
+    refused("two keys", enc.Encrypt(values.Get("text"), options(DET).Add("keyId", id).Add("keyAltName", "vector")), enc)
+    refused("no key", enc.Encrypt(values.Get("text"), options(DET)), enc)
+    refused("deterministic bool", enc.Encrypt(values.Get("flag"), options(DET).Add("keyId", id)), enc)
+    refused("deterministic list", enc.Encrypt(values.Get("list"), options(DET).Add("keyId", id)), enc)
+    refused("null", enc.Encrypt(values.Get("nothing"), options(RANDOM).Add("keyId", id)), enc)
+    refused("twice", enc.Encrypt(record.Get("ssn"), options(RANDOM).Add("keyId", id)), enc)
+    refused("short id", enc.Encrypt(values.Get("text"), options(DET).Add("keyId", bson.Binary { data = id.data, len = 8, subtype = 4 })), enc)
+    refused("unknown name", enc.Encrypt(values.Get("text"), options(DET).Add("keyAltName", "nobody")), enc)
+
+    broken := reference(TEXT)
+    bytes := broken.data as u8*
+    bytes[broken.len - 1] = ((bytes[broken.len - 1] as int) ^ 1) as u8
+    show("tampered", enc.Decrypt(broken), enc)
+    show("truncated", enc.Decrypt(bson.Binary { data = broken.data, len = 40, subtype = 6 }), enc)
+    show("other subtype", enc.Decrypt(id), enc)
+    show("bad field", enc.DecryptDoc(bson.New().Add("ssn", broken)), enc)
+
+    wrong := mongodb.NewEncryption(c, "vault", "keys", master(8))
+    show("wrong master", wrong.Decrypt(reference(TEXT)), wrong)
+    wrong.Close()
+
+    println "deleted", enc.DeleteKey(id), enc.DeleteKey(id)
+    show("after delete", enc.Decrypt(reference(TEXT)), enc)
+
+    made := enc.CreateDataKey(bson.Parse(`{"keyAltNames": ["mine"]}`))
+    println "created", made.len, made.subtype, enc.Error()
+    mine := enc.Encrypt(values.Get("text"), options(DET).Add("keyAltName", "mine"))
+    show("new key", enc.Decrypt(mine), enc)
+    println "names", enc.AddKeyAltName(made, "second"), enc.RemoveKeyAltName(made, "mine")
+    refused("short material", enc.CreateDataKey(bson.New().Add("keyMaterial", id)), enc)
+
+    pointer := bson.Parse(`{"p": {"$dbPointer": {"$ref": "db.books", "$id": {"$oid": "0123456789abcdef01234567"}}}}`)
+    println pointer.ToCanonicalJson()
+
+    enc.Close()
+    println enc.Ok(), enc.Error()
+    stop := c.RunCommand("admin", bson.New().Add("shutdown", 1))
+    stop.Free()
+    c.Close()
+    join(t)
+end

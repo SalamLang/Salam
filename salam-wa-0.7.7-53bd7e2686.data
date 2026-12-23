@@ -106459,11 +106459,24 @@ package db
 import conv
 import mem
 import str
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+extern:
+func pthread_self(): usize
+end
+end
 @en "MIGRATION_TABLE"
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
-mut _migration_error := ""
-mut _migration_warning := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+mut _warnings := HashMap {} as HashMap<i64, str>
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _report_mu := sync.NewMutex()
+else:
+mut _report_held := 0
+end
 @en "Migration"
 @fa "مهاجرت"
 pub struct Migration:
@@ -106490,6 +106503,36 @@ pub items: Vector<Migration>
 @fa "جدول"
 pub table: str = ""
 end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _who(): i64: ret pthread_self() as i64 end
+else:
+func _who(): i64: ret 0 end
+end
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _report_lock(): sync.Lock(_report_mu) end
+func _report_unlock(): sync.Unlock(_report_mu) end
+else:
+func _report_lock(): _report_held++ end
+func _report_unlock(): _report_held-- end
+end
+func _put_report(reports &: HashMap<i64, str>, text: str):
+_report_lock()
+defer _report_unlock()
+id := _who()
+if reports.Has(id):
+mem.Free(reports.Get(id) as void*)
+reports.Remove(id)
+end
+if str.Len(text) > 0: reports.Put(id, str.Clone(text)) end
+end
+func _report_of(reports &: HashMap<i64, str>): str:
+_report_lock()
+defer _report_unlock()
+id := _who()
+if not reports.Has(id): ret str.Clone("") end
+ret str.Clone(reports.Get(id))
+end
+func _set_error(text: str): _put_report(_errors, text) end
 func _TrimSpace(s: str): str:
 mut start := 0
 mut stop := len(s)
@@ -106668,10 +106711,12 @@ end
 ret n
 end
 func _Warn(text: str):
-if _migration_warning != "":
-_migration_warning += "\n"
+mut all := _report_of(_warnings)
+if all != "":
+all += "\n"
 end
-_migration_warning += text
+all += text
+_put_report(_warnings, all)
 end
 func _Blocked(m: Migrator, c: dyn Connection): bool:
 if c.Kind() != MYSQL:
@@ -106679,9 +106724,9 @@ ret false
 end
 v := StartedVersion(m, c)
 if v > 0:
-_migration_error = "migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+_set_error("migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
 v as i64
-) + ")"
+) + ")")
 ret true
 end
 ret false
@@ -106709,7 +106754,7 @@ step.name
 ) + ", CURRENT_TIMESTAMP)"
 )
 if marker != 0:
-_migration_error = c.Error()
+_set_error(c.Error())
 ret false
 end
 mut run := Vector {} as Vector<str>
@@ -106724,18 +106769,18 @@ ok := _RunTxAt(c, run, failed)
 if ok:
 ret true
 end
-msg := str.Clone(_migration_error)
+msg := _report_of(_errors)
 defer mem.Free(msg as void*)
 done := failed > 0 ? _SchemaCount(stmts, failed < steps ? failed : steps) : 0
 if done > 0:
-_migration_error = msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
+_set_error(msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
 step.version as i64
 ) + " stays marked as started. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
 step.version as i64
-) + ")"
+) + ")")
 else:
 c.Exec("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
-_migration_error = msg
+_set_error(msg)
 end
 ret false
 end
@@ -106764,16 +106809,16 @@ func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
 failed = -1
 t := c.Begin()
 if not t.Ok():
-_migration_error = c.Error()
+_set_error(c.Error())
 _release(t)
 ret false
 end
 mut i := 0
 until i < stmts.Len():
 if t.Exec(stmts.Get(i)) != 0:
-_migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
+_set_error("statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
 i
-)
+))
 failed = i
 t.Rollback()
 _release(t)
@@ -106783,7 +106828,7 @@ i++
 end
 done := t.Commit() == 0
 if not done:
-_migration_error = c.Error()
+_set_error(c.Error())
 end
 _release(t)
 ret done
@@ -106850,7 +106895,7 @@ if kind == POSTGRES:
 QueryInt(c, "SELECT pg_advisory_lock(" + conv.FormatInt(_LockKey(m)) + ")")
 else kind == MYSQL:
 if QueryInt(c, "SELECT GET_LOCK(" + c.Quote(_LockName(m)) + ", 60)") != 1:
-_migration_error = "could not get the migration lock"
+_set_error("could not get the migration lock")
 ret false
 end
 end
@@ -106919,7 +106964,7 @@ ret moved
 end
 @en "MigrationError"
 @fa "خطای مهاجرت"
-pub func MigrationError(): str: ret str.Clone(_migration_error) end
+pub func MigrationError(): str: ret _report_of(_errors) end
 @en "NewMigrator"
 @fa "مهاجرت گر جدید"
 pub func NewMigrator(): Migrator:
@@ -107082,7 +107127,7 @@ ret c.Exec("DELETE FROM " + _StartedTable(m) + " WHERE version = " + conv.Format
 end
 @en "MigrationWarning"
 @fa "هشدار مهاجرت"
-pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
+pub func MigrationWarning(): str: ret _report_of(_warnings) end
 @en "SchemaVersion"
 @fa "نسخه طرح‌واره"
 pub func SchemaVersion(m: Migrator, c: dyn Connection): int:
@@ -107122,8 +107167,8 @@ end
 @en "MigrateUp"
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
-_migration_error = ""
-_migration_warning = ""
+_set_error("")
+_put_report(_warnings, "")
 EnsureTable(m, c)
 if not _Lock(m, c):
 ret 0
@@ -107144,8 +107189,8 @@ end
 @en "MigrateTo"
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
-_migration_error = ""
-_migration_warning = ""
+_set_error("")
+_put_report(_warnings, "")
 EnsureTable(m, c)
 if not _Lock(m, c):
 ret 0
@@ -523144,8 +523189,10 @@ import str
 import os
 import io
 import time
+import atomic
 import net.http
 import net.router
+mut _stopping := atomic.NewFlag(false)
 @en "LoadFile"
 @fa "بارگذاری پرونده"
 pub func LoadFile(path: str): bool:
@@ -523168,8 +523215,9 @@ printerrln "configuration is not valid"
 ret 1
 end
 mut seen := HashMap {} as HashMap<str, int>
-repeat _cfg.listens.Len() in i:
-l := _cfg.listens.Get(i)
+cfg := _last_loaded()[0].cfg
+repeat cfg.listens.Len() in i:
+l := cfg.listens.Get(i)
 seen.Put(l.host + ":" + str.FromInt(l.port as i64), 1)
 end
 println "configuration is ok:", SiteCount(), "site(s),", seen.Size(), "listener(s)"
@@ -523179,20 +523227,21 @@ end
 @en "Run"
 @fa "اجرا"
 pub func Run(): int:
-if _cfg.sites.Len() == 0 or _cfg.problems.Len() > 0:
+cfg := _last_loaded()[0].cfg
+if cfg.sites.Len() == 0 or cfg.problems.Len() > 0:
 printerrln "salam serve: load a valid configuration before running"
 ret 2
 end
-if not _open_log(_cfg.access_log):
-printerrln "salam serve: cannot open the access log " + _cfg.access_log
+if not _open_log(cfg.access_log):
+printerrln "salam serve: cannot open the access log " + cfg.access_log
 ret 2
 end
 mut r := router.NewRouter()
 router.SetFallback(r, _handle)
 mut started := HashMap {} as HashMap<str, int>
 defer started.Free()
-repeat _cfg.listens.Len() in i:
-l := _cfg.listens.Get(i)
+repeat cfg.listens.Len() in i:
+l := cfg.listens.Get(i)
 key := l.host + ":" + str.FromInt(l.port as i64)
 if not started.Has(key):
 started.Put(key, 1)
@@ -523205,72 +523254,97 @@ ret 2
 end
 end
 end
-_serving = true
-until _serving:
+until not atomic.Get(_stopping):
 time.Sleep(200)
 end
+atomic.Set(_stopping, false)
 ret 0
 end
 @en "Stop"
 @fa "توقف"
 pub func Stop():
-_serving = false
+atomic.Set(_stopping, true)
 end
 package httpd
 import str
 import mem
 import regex
-mut _cfg := Config {}
-mut _exact := HashMap {} as HashMap<str, int>
-mut _wild_port := Vector {} as Vector<int>
-mut _wild_suffix := Vector {} as Vector<str>
-mut _wild_site := Vector {} as Vector<int>
-mut _default_by_port := HashMap {} as HashMap<str, int>
-mut _multi_port := false
-mut _only_port := 80
-mut _serving := false
+import sync
+mut _loaded := _new_live()
+mut _live := _new_live()
+mut _cfg_mu := sync.NewMutex()
+struct _Live:
+pub cfg: Config = Config {}
+pub exact: HashMap<str, int> = HashMap {}
+pub wild_port: Vector<int> = Vector {}
+pub wild_suffix: Vector<str> = Vector {}
+pub wild_site: Vector<int> = Vector {}
+pub default_by_port: HashMap<str, int> = HashMap {}
+pub multi_port: bool = false
+pub only_port: int = 80
+end
+func _new_live(): _Live*:
+p := mem.AllocateZeroed(size(_Live) as u64) as _Live*
+p[0] = _Live {}
+ret p
+end
 func _port_key(port: int): str:
 ret str.FromInt(port as i64)
 end
-func _index_sites(cfg: Config):
-_exact = HashMap {} as HashMap<str, int>
-_default_by_port = HashMap {} as HashMap<str, int>
-_wild_port = Vector {} as Vector<int>
-_wild_suffix = Vector {} as Vector<str>
-_wild_site = Vector {} as Vector<int>
-_multi_port = false
+func _index_sites(live: _Live*):
+cfg := live[0].cfg
 if cfg.listens.Len() > 0:
-_only_port = cfg.listens.Get(0).port
+live[0].only_port = cfg.listens.Get(0).port
 end
 repeat cfg.listens.Len() in li:
 l := cfg.listens.Get(li)
-if l.port != _only_port: _multi_port = true end
+if l.port != live[0].only_port: live[0].multi_port = true end
 s := cfg.sites.Get(l.site)
 names := str.Fields(s.names)
 repeat names.Len() in ni:
 nm := names.Get(ni)
 if str.StartsWith(nm, "*."):
-_wild_port.Push(l.port)
-_wild_suffix.Push(nm.Substr(1, nm.Len() - 1))
-_wild_site.Push(l.site)
+live[0].wild_port.Push(l.port)
+live[0].wild_suffix.Push(nm.Substr(1, nm.Len() - 1))
+live[0].wild_site.Push(l.site)
 else:
-_exact.Put(_port_key(l.port) + "|" + nm, l.site)
+live[0].exact.Put(_port_key(l.port) + "|" + nm, l.site)
 end
 end
 names.Free()
 pk := _port_key(l.port)
-missing := not _default_by_port.Has(pk)
+missing := not live[0].default_by_port.Has(pk)
 mem.Free(pk as void*)
 if s.is_default or missing:
-_default_by_port.Put(_port_key(l.port), l.site)
+live[0].default_by_port.Put(_port_key(l.port), l.site)
 end
 end
 end
 func _publish(cfg: Config):
-_cfg = cfg
-if cfg.problems.Len() == 0:
-_index_sites(cfg)
+live := _new_live()
+live[0].cfg = cfg
+good := cfg.problems.Len() == 0
+if good:
+_index_sites(live)
 end
+sync.Lock(_cfg_mu)
+_loaded = live
+if good:
+_live = live
+end
+sync.Unlock(_cfg_mu)
+end
+func _last_loaded(): _Live*:
+sync.Lock(_cfg_mu)
+live := _loaded
+sync.Unlock(_cfg_mu)
+ret live
+end
+func _serving_config(): _Live*:
+sync.Lock(_cfg_mu)
+live := _live
+sync.Unlock(_cfg_mu)
+ret live
 end
 func _normalize_host(raw: str): str:
 t := str.Trim(raw)
@@ -523333,26 +523407,24 @@ mem.Free(pat as void *)
 mem.Free(low as void *)
 ret hit
 end
-@en "SiteFor"
-@fa "سایت برای"
-pub func SiteFor(host: str, port: int): int:
+func _site_for(live: _Live*, host: str, port: int): int:
 h := _normalize_host(host)
 pk := _port_key(port)
 key := pk + "|" + h
 mut found := -1
-if _exact.Has(key):
-found = _exact.Get(key)
+if live[0].exact.Has(key):
+found = live[0].exact.Get(key)
 else:
 mut best_len := 0
-repeat _wild_suffix.Len() in i:
-suf := _wild_suffix.Get(i)
-if _wild_port.Get(i) == port and h.Len() > suf.Len() and str.EndsWith(h, suf) and suf.Len() > best_len:
-found = _wild_site.Get(i)
+repeat live[0].wild_suffix.Len() in i:
+suf := live[0].wild_suffix.Get(i)
+if live[0].wild_port.Get(i) == port and h.Len() > suf.Len() and str.EndsWith(h, suf) and suf.Len() > best_len:
+found = live[0].wild_site.Get(i)
 best_len = suf.Len()
 end
 end
-if found < 0 and _default_by_port.Has(pk):
-found = _default_by_port.Get(pk)
+if found < 0 and live[0].default_by_port.Has(pk):
+found = live[0].default_by_port.Get(pk)
 end
 end
 mem.Free(key as void *)
@@ -523360,16 +523432,15 @@ mem.Free(pk as void *)
 mem.Free(h as void *)
 ret found
 end
-@en "LocationFor"
-@fa "مسیر برای"
-pub func LocationFor(site: int, path: str): int:
-s := _cfg.sites.Get(site)
+func _location_for(live: _Live*, site: int, path: str): int:
+if site < 0 or site >= live[0].cfg.sites.Len(): ret -1 end
+s := live[0].cfg.sites.Get(site)
 mut best := -1
 mut best_len := -1
 mut best_blocks_regex := false
 repeat s.loc_count in k:
 i := s.loc_first + k
-l := _cfg.locations.Get(i)
+l := live[0].cfg.locations.Get(i)
 if l.kind == LOC_EXACT:
 if str.Equals(path, l.pattern): ret i end
 else l.kind == LOC_PREFIX or l.kind == LOC_NOREGEX:
@@ -523383,37 +523454,51 @@ end
 if best_blocks_regex: ret best end
 repeat s.loc_count in k:
 i := s.loc_first + k
-l := _cfg.locations.Get(i)
+l := live[0].cfg.locations.Get(i)
 if (l.kind == LOC_REGEX or l.kind == LOC_REGEX_I) and _regex_hit(l, path):
 ret i
 end
 end
 ret best
 end
+@en "SiteFor"
+@fa "سایت برای"
+pub func SiteFor(host: str, port: int): int:
+ret _site_for(_serving_config(), host, port)
+end
+@en "LocationFor"
+@fa "مسیر برای"
+pub func LocationFor(site: int, path: str): int:
+ret _location_for(_serving_config(), site, path)
+end
 @en "SiteCount"
 @fa "شمار سایت ها"
 pub func SiteCount(): int:
-ret _cfg.sites.Len()
+ret _last_loaded()[0].cfg.sites.Len()
 end
 @en "SiteNames"
 @fa "نام های سایت"
 pub func SiteNames(site: int): str:
-ret _cfg.sites.Get(site).names
+live := _serving_config()
+if site < 0 or site >= live[0].cfg.sites.Len(): ret "" end
+ret live[0].cfg.sites.Get(site).names
 end
 @en "LocationPattern"
 @fa "الگوی مسیر"
 pub func LocationPattern(loc: int): str:
-ret _cfg.locations.Get(loc).pattern
+live := _serving_config()
+if loc < 0 or loc >= live[0].cfg.locations.Len(): ret "" end
+ret live[0].cfg.locations.Get(loc).pattern
 end
 @en "ProblemCount"
 @fa "شمار مشکل ها"
 pub func ProblemCount(): int:
-ret _cfg.problems.Len()
+ret _last_loaded()[0].cfg.problems.Len()
 end
 @en "ProblemAt"
 @fa "مشکل شماره"
 pub func ProblemAt(i: int): str:
-ret _cfg.problems.Get(i)
+ret _last_loaded()[0].cfg.problems.Get(i)
 end
 package httpd
 import str
@@ -523439,6 +523524,8 @@ end
 mut _log_fp := null as void *
 mut _log_mu := sync.NewMutex()
 func _open_log(path: str): bool:
+sync.Lock(_log_mu)
+defer sync.Unlock(_log_mu)
 if path.Len() == 0:
 _log_fp = null
 ret true
@@ -523452,8 +523539,13 @@ _log_fp = fopen(path, "ab")
 end
 ret _log_fp != null
 end
+func _logging(): bool:
+sync.Lock(_log_mu)
+defer sync.Unlock(_log_mu)
+ret _log_fp != null
+end
 func _log_line(host: str, method: str, path: str, status: int):
-if _log_fp == null: ret end
+if not _logging(): ret end
 mut sb := str.NewBuilder()
 stamp := time.FormatISOUTC(time.Now())
 code := str.FromInt(status as i64)
@@ -523469,8 +523561,10 @@ str.BufAppend(sb, code)
 str.BufAppend(sb, "\n")
 line := str.BufStr(sb)
 sync.Lock(_log_mu)
+if _log_fp != null:
 fputs(line, _log_fp)
 fflush(_log_fp)
+end
 sync.Unlock(_log_mu)
 mem.Free(line as void *)
 mem.Free(stamp as void *)
@@ -523500,9 +523594,9 @@ func _reply(ctx: i64, code: int, body: str):
 http.SetStatus(ctx, code)
 http.Text(ctx, body)
 end
-func _apply_headers(ctx: i64, site: int, loc: int):
-repeat _cfg.headers.Len() in i:
-h := _cfg.headers.Get(i)
+func _apply_headers(live: _Live*, ctx: i64, site: int, loc: int):
+repeat live[0].cfg.headers.Len() in i:
+h := live[0].cfg.headers.Get(i)
 if h.site == site and (h.loc == -1 or h.loc == loc):
 http.SetHeader(ctx, h.name, h.value)
 end
@@ -523594,10 +523688,10 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
-func _page_for(site: int, loc: int, code: int): str:
+func _page_for(live: _Live*, site: int, loc: int, code: int): str:
 mut found := ""
-repeat _cfg.pages.Len() in i:
-p := _cfg.pages.Get(i)
+repeat live[0].cfg.pages.Len() in i:
+p := live[0].cfg.pages.Get(i)
 if p.site == site and p.code == code:
 if p.loc == loc: ret p.path end
 if p.loc == -1: found = p.path end
@@ -523605,8 +523699,8 @@ end
 end
 ret found
 end
-func _fail(ctx: i64, site: int, loc: int, root: str, code: int, text: str):
-page := _page_for(site, loc, code)
+func _fail(live: _Live*, ctx: i64, site: int, loc: int, root: str, code: int, text: str):
+page := _page_for(live, site, loc, code)
 if page.Len() > 0 and root.Len() > 0:
 rel := "/" + page
 clean := _norm_path(rel)
@@ -523624,21 +523718,21 @@ mem.Free(target as void *)
 end
 _reply(ctx, code, text)
 end
-func _effective_root(site: int, loc: int): str:
-if loc >= 0 and _cfg.locations.Get(loc).rule.root.Len() > 0:
-ret _cfg.locations.Get(loc).rule.root
+func _effective_root(live: _Live*, site: int, loc: int): str:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.root.Len() > 0:
+ret live[0].cfg.locations.Get(loc).rule.root
 end
-ret _cfg.sites.Get(site).rule.root
+ret live[0].cfg.sites.Get(site).rule.root
 end
-func _effective_alias(loc: int): str:
+func _effective_alias(live: _Live*, loc: int): str:
 if loc < 0: ret "" end
-ret _cfg.locations.Get(loc).rule.alias
+ret live[0].cfg.locations.Get(loc).rule.alias
 end
-func _effective_fallback(site: int, loc: int): str:
-if loc >= 0 and _cfg.locations.Get(loc).rule.fallback.Len() > 0:
-ret _cfg.locations.Get(loc).rule.fallback
+func _effective_fallback(live: _Live*, site: int, loc: int): str:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fallback.Len() > 0:
+ret live[0].cfg.locations.Get(loc).rule.fallback
 end
-ret _cfg.sites.Get(site).rule.fallback
+ret live[0].cfg.sites.Get(site).rule.fallback
 end
 func _page_request(method: str, path: str, accept: str): bool:
 if not str.Equals(method, "GET") and not str.Equals(method, "HEAD"):
@@ -523650,17 +523744,17 @@ end
 slash := str.LastIndex(path, "/")
 ret str.IndexFrom(path, ".", slash + 1) < 0
 end
-func _effective_index(site: int, loc: int): str:
-if loc >= 0 and _cfg.locations.Get(loc).rule.index.Len() > 0:
-ret _cfg.locations.Get(loc).rule.index
+func _effective_index(live: _Live*, site: int, loc: int): str:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.index.Len() > 0:
+ret live[0].cfg.locations.Get(loc).rule.index
 end
-ret _cfg.sites.Get(site).rule.index
+ret live[0].cfg.sites.Get(site).rule.index
 end
-func _effective_cache(site: int, loc: int): i64:
-if loc >= 0 and _cfg.locations.Get(loc).rule.cache >= 0:
-ret _cfg.locations.Get(loc).rule.cache
+func _effective_cache(live: _Live*, site: int, loc: int): i64:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.cache >= 0:
+ret live[0].cfg.locations.Get(loc).rule.cache
 end
-ret _cfg.sites.Get(site).rule.cache
+ret live[0].cfg.sites.Get(site).rule.cache
 end
 func _send_rule(ctx: i64, rule: Rule, host: str, path: str, query: str): bool:
 if rule.redirect.Len() > 0:
@@ -523683,7 +523777,9 @@ mem.Free(v.Get(i) as void *)
 end
 v.Free()
 end
-func _serve_file(ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str): int:
+func _serve_file(
+live: _Live*, ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str
+): int:
 mut target := http.Own(ctx, root + rel)
 if os.IsDir(target):
 if not str.EndsWith(path, "/"):
@@ -523700,7 +523796,7 @@ http.SetHeader(ctx, "Location", http.Own(ctx, dest))
 http.Text(ctx, "")
 ret 301
 end
-names := str.Fields(_effective_index(site, loc))
+names := str.Fields(_effective_index(live, site, loc))
 mut found := ""
 repeat names.Len() in i:
 cand := filepath.Join(target, names.Get(i))
@@ -523716,7 +523812,7 @@ target = found
 else not os.Exists(target):
 ret 404
 end
-ret _send_target(ctx, site, loc, target)
+ret _send_target(live, ctx, site, loc, target)
 end
 func _etag_of(mt: i64, size: i64): str:
 a := conv.FormatHex(mt as u64)
@@ -523812,7 +523908,7 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
-func _send_target(ctx: i64, site: int, loc: int, target: str): int:
+func _send_target(live: _Live*, ctx: i64, site: int, loc: int, target: str): int:
 ct := mime.MimeType(target)
 mut size := 0 as i64
 mut mt := 0 as i64
@@ -523823,7 +523919,7 @@ if mt > 0:
 http.SetHeader(ctx, "Last-Modified", http.Own(ctx, time.FormatHTTPDate(mt)))
 end
 http.SetHeader(ctx, "Accept-Ranges", "bytes")
-cache := _effective_cache(site, loc)
+cache := _effective_cache(live, site, loc)
 if cache >= 0:
 secs := str.FromInt(cache)
 http.SetHeader(ctx, "Cache-Control", http.Own(ctx, _cat3("public, max-age=", secs, "")))
@@ -523858,27 +523954,27 @@ end
 if not http.File(ctx, target, ct): ret 404 end
 ret 200
 end
-func _effective_fastcgi(site: int, loc: int): str:
-if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi.Len() > 0:
-ret _cfg.locations.Get(loc).rule.fastcgi
+func _effective_fastcgi(live: _Live*, site: int, loc: int): str:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi.Len() > 0:
+ret live[0].cfg.locations.Get(loc).rule.fastcgi
 end
-ret _cfg.sites.Get(site).rule.fastcgi
+ret live[0].cfg.sites.Get(site).rule.fastcgi
 end
-func _effective_fcgi_index(site: int, loc: int): str:
-if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi_index.Len() > 0:
-ret _cfg.locations.Get(loc).rule.fastcgi_index
+func _effective_fcgi_index(live: _Live*, site: int, loc: int): str:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi_index.Len() > 0:
+ret live[0].cfg.locations.Get(loc).rule.fastcgi_index
 end
-if _cfg.sites.Get(site).rule.fastcgi_index.Len() > 0:
-ret _cfg.sites.Get(site).rule.fastcgi_index
+if live[0].cfg.sites.Get(site).rule.fastcgi_index.Len() > 0:
+ret live[0].cfg.sites.Get(site).rule.fastcgi_index
 end
 ret "index.php"
 end
-func _effective_fcgi_timeout(site: int, loc: int): int:
-if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi_timeout > 0:
-ret _cfg.locations.Get(loc).rule.fastcgi_timeout
+func _effective_fcgi_timeout(live: _Live*, site: int, loc: int): int:
+if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi_timeout > 0:
+ret live[0].cfg.locations.Get(loc).rule.fastcgi_timeout
 end
-if _cfg.sites.Get(site).rule.fastcgi_timeout > 0:
-ret _cfg.sites.Get(site).rule.fastcgi_timeout
+if live[0].cfg.sites.Get(site).rule.fastcgi_timeout > 0:
+ret live[0].cfg.sites.Get(site).rule.fastcgi_timeout
 end
 ret 30000
 end
@@ -523950,17 +524046,26 @@ out = _swap(out, "$root", root)
 ret out
 end
 func _serve_fastcgi(
-ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str, host: str, port: int
+live: _Live*,
+ctx: i64,
+site: int,
+loc: int,
+root: str,
+rel: str,
+path: str,
+query: str,
+host: str,
+port: int
 ): int:
-addr := _effective_fastcgi(site, loc)
+addr := _effective_fastcgi(live, site, loc)
 colon := addr.indexOf(":")
 if colon <= 0: ret 502 end
 fhost := addr.Substr(0, colon)
 fpstr := addr.Substr(colon + 1, addr.Len() - colon - 1)
 fport := fpstr.ToInt()
 mem.Free(fpstr as void *)
-timeout := _effective_fcgi_timeout(site, loc)
-index := _effective_fcgi_index(site, loc)
+timeout := _effective_fcgi_timeout(live, site, loc)
+index := _effective_fcgi_index(live, site, loc)
 mut script_rel := rel
 if str.EndsWith(rel, "/"):
 script_rel = _cat3(rel, index, "")
@@ -524062,8 +524167,8 @@ mem.Free(key as void *)
 end
 end
 hdrs.Free()
-repeat _cfg.fcgi.Len() in i:
-fp := _cfg.fcgi.Get(i)
+repeat live[0].cfg.fcgi.Len() in i:
+fp := live[0].cfg.fcgi.Get(i)
 if fp.site == site and (fp.loc == -1 or fp.loc == loc):
 val := _expand_param(
 ctx, fp.value, hname, path, query, root, script_name, port, "127.0.0.1"
@@ -524132,13 +524237,14 @@ mem.Free(rest as void *)
 ret http.Own(ctx, out)
 end
 func _handle(ctx: i64):
+live := _serving_config()
 host := http.Header(ctx, "Host")
-mut port := _only_port
-if _multi_port: port = http.LocalPort(ctx) end
+mut port := live[0].only_port
+if live[0].multi_port: port = http.LocalPort(ctx) end
 method := http.Method(ctx)
 raw := http.Path(ctx)
 query := http.RawQuery(ctx)
-site := SiteFor(host, port)
+site := _site_for(live, host, port)
 if site < 0:
 _reply(ctx, 404, "no site is configured for this host")
 _log_line(host, method, raw, 404)
@@ -524155,56 +524261,56 @@ mem.Free(dec as void *)
 mut status := 200
 mut loc := -1
 if path.Len() == 0 or _blocked_segment(path):
-_fail(ctx, site, -1, _effective_root(site, -1), 404, "404 Not Found")
+_fail(live, ctx, site, -1, _effective_root(live, site, -1), 404, "404 Not Found")
 _log_line(host, method, raw, 404)
 ret
 end
-_apply_headers(ctx, site, -1)
-if _send_rule(ctx, _cfg.sites.Get(site).rule, host, path, query):
+_apply_headers(live, ctx, site, -1)
+if _send_rule(ctx, live[0].cfg.sites.Get(site).rule, host, path, query):
 _log_line(host, method, raw, http.Status(ctx))
 ret
 end
-loc = LocationFor(site, path)
+loc = _location_for(live, site, path)
 if loc >= 0:
-_apply_headers(ctx, site, loc)
-if _send_rule(ctx, _cfg.locations.Get(loc).rule, host, path, query):
+_apply_headers(live, ctx, site, loc)
+if _send_rule(ctx, live[0].cfg.locations.Get(loc).rule, host, path, query):
 _log_line(host, method, raw, http.Status(ctx))
 ret
 end
 end
-mut root := _effective_root(site, loc)
+mut root := _effective_root(live, site, loc)
 mut rel := path
-alias := _effective_alias(loc)
+alias := _effective_alias(live, loc)
 if alias.Len() > 0:
 root = alias
-cut := _cfg.locations.Get(loc).pattern.Len()
+cut := live[0].cfg.locations.Get(loc).pattern.Len()
 tail := path.Substr(cut, path.Len() - cut)
 rel = http.Own(ctx, _cat3("/", tail, ""))
 mem.Free(tail as void *)
 end
-if _effective_fastcgi(site, loc).Len() > 0:
-status = _serve_fastcgi(ctx, site, loc, root, rel, path, query, host, port)
+if _effective_fastcgi(live, site, loc).Len() > 0:
+status = _serve_fastcgi(live, ctx, site, loc, root, rel, path, query, host, port)
 else root.Len() == 0:
 status = 404
 else not (str.Equals(method, "GET") or str.Equals(method, "HEAD")):
 http.SetHeader(ctx, "Allow", "GET, HEAD")
 status = 405
 else:
-status = _serve_file(ctx, site, loc, root, rel, path, query)
-fb := _effective_fallback(site, loc)
+status = _serve_file(live, ctx, site, loc, root, rel, path, query)
+fb := _effective_fallback(live, site, loc)
 if status == 404 and fb.Len() > 0 and _page_request(
 method, path, http.Header(ctx, "Accept")
 ):
 target := http.Own(ctx, root + fb)
 if os.Exists(target) and not os.IsDir(target):
-status = _send_target(ctx, site, loc, target)
+status = _send_target(live, ctx, site, loc, target)
 end
 end
 end
 if status == 404:
-_fail(ctx, site, loc, root, 404, "404 Not Found")
+_fail(live, ctx, site, loc, root, 404, "404 Not Found")
 else status == 405:
-_fail(ctx, site, loc, root, 405, "405 Method Not Allowed")
+_fail(live, ctx, site, loc, root, 405, "405 Method Not Allowed")
 end
 _log_line(host, method, raw, http.Status(ctx))
 end
@@ -530007,13 +530113,50 @@ import encoding.json
 import env
 import str
 import web.load
+import mem
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+extern:
+func pthread_self(): usize
+end
+end
 mut _server := ""
 mut _token := ""
-mut _failed := false
-mut _error := ""
+mut _token_base := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _client_mu := sync.NewMutex()
+else:
+mut _client_held := 0
+end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _who(): i64: ret pthread_self() as i64 end
+else:
+func _who(): i64: ret 0 end
+end
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _client_lock(): sync.Lock(_client_mu) end
+func _client_unlock(): sync.Unlock(_client_mu) end
+else:
+func _client_lock(): _client_held++ end
+func _client_unlock(): _client_held-- end
+end
+func _forget_error():
+_client_lock()
+defer _client_unlock()
+id := _who()
+if _errors.Has(id):
+mem.Free(_errors.Get(id) as void*)
+_errors.Remove(id)
+end
+end
 func _fail(message: str): str:
-_failed = true
-_error = str.Clone(message)
+_forget_error()
+_client_lock()
+_errors.Put(_who(), str.Clone(message))
+_client_unlock()
 load.Fail(message)
 ret ""
 end
@@ -530024,13 +530167,23 @@ b = b.Substr(0, b.Len() - 1)
 end
 ret b
 end
-func _session(base: str): bool:
+func _known_token(base: str): str:
+_client_lock()
+defer _client_unlock()
+if not str.Equals(_token_base, base): ret str.Clone("") end
+ret str.Clone(_token)
+end
+func _session(base: str): str:
 r := http.Get(base + "/_salam/session")
 if http.Status(r) != 200:
-ret false
+ret str.Clone("")
 end
-_token = str.Clone(json.Get(http.Body(r), "token"))
-ret _token.Len() > 0
+token := str.Clone(json.Get(http.Body(r), "token"))
+_client_lock()
+_token = str.Clone(token)
+_token_base = str.Clone(base)
+_client_unlock()
+ret token
 end
 func _unreserved(c: int): bool:
 if c >= 48 and c <= 57: ret true end
@@ -530054,10 +530207,10 @@ i++
 end
 ret out
 end
-func _post(base: str, name: str, args: str): http.Response:
+func _post(base: str, token: str, name: str, args: str): http.Response:
 mut h := http.NewHeaders()
 h.Insert("Content-Type", "application/json")
-h.Insert("X-Salam-Token", _token)
+h.Insert("X-Salam-Token", token)
 url := base + "/_salam/fn/" + _segment(name)
 ret http.PostWith(url, "{\"args\":" + args + "}", h)
 end
@@ -530065,21 +530218,25 @@ end
 @fa "فراخوانی"
 pub func Call(name: str, args: str): str:
 _later := load.Async()
-_failed = false
-_error = ""
+_forget_error()
 base := _base()
 if base.Len() == 0:
 ret _fail("no server is set: use the server setting or SALAM_SERVER")
 end
-if _token.Len() == 0 and not _session(base):
+mut token := _known_token(base)
+if token.Len() == 0:
+token = _session(base)
+end
+if token.Len() == 0:
 ret _fail("cannot reach the server")
 end
-mut r := _post(base, name, args)
+mut r := _post(base, token, name, args)
 if http.Status(r) == 403:
-if not _session(base):
+token = _session(base)
+if token.Len() == 0:
 ret _fail("cannot reach the server")
 end
-r = _post(base, name, args)
+r = _post(base, token, name, args)
 end
 status := http.Status(r)
 text := http.Body(r)
@@ -530098,26 +530255,38 @@ end
 @en "SetServer"
 @fa "تنظیم سرور"
 pub func SetServer(url: str):
+_client_lock()
+defer _client_unlock()
 _server = str.Clone(url)
 _token = ""
+_token_base = ""
 end
 @en "Server"
 @fa "سرور"
 pub func Server(): str:
-if _server.Len() > 0:
-ret _server
+_client_lock()
+url := str.Clone(_server)
+_client_unlock()
+if url.Len() > 0:
+ret url
 end
 ret env.Get("SALAM_SERVER")
 end
 @en "Failed"
 @fa "ناموفق"
 pub func Failed(): bool:
-ret _failed
+_client_lock()
+defer _client_unlock()
+ret _errors.Has(_who())
 end
 @en "ErrorText"
 @fa "متن خطا"
 pub func ErrorText(): str:
-ret _error
+_client_lock()
+defer _client_unlock()
+id := _who()
+if not _errors.Has(id): ret str.Clone("") end
+ret str.Clone(_errors.Get(id))
 end
 @en "net/internal/ssrpage"
 @fa "برگه رندر"
@@ -558316,6 +558485,7 @@ package tun
 import io
 import mem
 import str
+import sync
 import os
 import os.shell
 import net.internal.rawsock
@@ -558715,6 +558885,7 @@ mut _wt_recv := null as void*
 mut _wt_release := null as void*
 mut _wt_alloc := null as void*
 mut _wt_send := null as void*
+mut _wt_mu := sync.NewMutex()
 func _platform(): str:
 ret "windows"
 end
@@ -558730,7 +558901,7 @@ m := LoadLibraryW(wide)
 mem.Free(wide)
 ret m
 end
-func _wt_load(): bool:
+func _wt_load_locked(): bool:
 if _wt_lib != null:
 ret true
 end
@@ -558752,6 +558923,12 @@ ret false
 end
 _wt_lib = lib
 ret true
+end
+func _wt_load(): bool:
+sync.Lock(_wt_mu)
+ok := _wt_load_locked()
+sync.Unlock(_wt_mu)
+ret ok
 end
 func _is_admin(): bool:
 lib := _w_lib("shell32.dll")
@@ -560462,6 +560639,8 @@ import net.udprelay
 mut _cur := null as void*
 mut _cur_gw := Gateway {}
 mut _last_error := ""
+mut _life_mu := sync.NewMutex()
+mut _state_mu := sync.NewMutex()
 struct _Stack:
 pub dev: Device = Device {}
 pub nat: Nat = Nat {}
@@ -560800,64 +560979,59 @@ ips.Free()
 end
 ret out
 end
+func _set_last_error(msg: str):
+sync.Lock(_state_mu)
+_last_error = str.Clone(msg)
+sync.Unlock(_state_mu)
+end
+func _current(): _Stack*:
+sync.Lock(_state_mu)
+sp := _cur as _Stack*
+sync.Unlock(_state_mu)
+ret sp
+end
+func _set_current(sp: void*, gw: Gateway):
+sync.Lock(_state_mu)
+_cur = sp
+_cur_gw = gw
+sync.Unlock(_state_mu)
+end
 func _fail(msg: str): Session:
-_last_error = msg
+_set_last_error(msg)
 ret Session { error = msg }
 end
-@en "Available"
-@fa "در‌دسترس بودن"
-pub func Available(): Availability:
-ret _available()
+func _stop_locked(s: Session):
+if _cur == null or not s.ok:
+ret
 end
-@en "Platform"
-@fa "سکو"
-pub func Platform(): str:
-ret _platform()
+sp := _cur as _Stack*
+atomic.Set(sp[0].running, false)
+host := sp[0].address
+port := tcp.Port(sp[0].listener)
+tcp.WakeServer(host, port)
+tcp.CloseServer(sp[0].listener)
+mut waited := 0
+until waited < 5000 and not (atomic.Get(sp[0].loop_done) and atomic.Get(
+sp[0].accept_done
+) and atomic.Get(sp[0].udp_done)):
+sync.SleepMs(20)
+waited += 20
 end
-@en "DefaultGateway"
-@fa "دروازه پیش‌فرض"
-pub func DefaultGateway(): Gateway:
-if _cur != null:
-ret _cur_gw
+if sp[0].relays_udp and atomic.Get(sp[0].udp_done):
+sp[0].udp.Close()
 end
-ret _gateway()
+_run_down(sp[0].plan)
+sp[0].dev.Close()
+if atomic.Get(sp[0].loop_done) and atomic.Get(sp[0].accept_done):
+if pool.Pending(sp[0].workers) == (0 as i64) and pool.Running(sp[0].workers) == (0 as i64):
+_release_workers(sp)
+else:
+_t := spawn(_release_workers, sp)
 end
-@en "SystemResolvers"
-@fa "نام‌یاب‌های سامانه"
-pub func SystemResolvers(): Vector<str>:
-ret _resolvers()
 end
-@en "NewBypassDialer"
-@fa "شماره‌گیر دورزن تازه"
-pub func NewBypassDialer(): BypassDialer:
-ret BypassDialer { gateway = DefaultGateway() }
+_set_current(null, Gateway {})
 end
-@en "Bypass"
-@fa "دورزن"
-pub func Bypass(): dyn tunnel.Dialer:
-ret NewBypassDialer()
-end
-@en "OpenDevice"
-@fa "باز کردن دستگاه"
-pub func OpenDevice(name: str, mtu: int): Device:
-if name.Len() > 0 and not ValidName(name):
-ret Device { error = "invalid interface name: use 1 to 15 letters, digits, '-' or '_'" }
-end
-ret _dev_open(name, mtu > 0 ? mtu : 1500)
-end
-@en "Running"
-@fa "در‌حال اجرا"
-pub func Running(): bool:
-ret _cur != null
-end
-@en "LastError"
-@fa "آخرین خطا"
-pub func LastError(): str:
-ret _last_error
-end
-@en "Start"
-@fa "آغاز"
-pub func Start(opts: Options): Session:
+func _start_locked(opts: Options): Session:
 if _cur != null:
 ret _fail("a tun session is already running")
 end
@@ -560950,8 +561124,7 @@ mtu = opts.mtu > 0 ? opts.mtu : 1500,
 c_udp_out = atomic.NewI64(0 as i64),
 c_udp_in = atomic.NewI64(0 as i64)
 }
-_cur = sp as void*
-_cur_gw = gw
+_set_current(sp as void*, gw)
 mut udp_up := true
 if opts.relay_udp:
 udp_up = spawn(_udp_loop, sp) != 0
@@ -560972,10 +561145,10 @@ end
 if not udp_up:
 atomic.Set(sp[0].udp_done, true)
 end
-Stop(Session { ok = true })
+_stop_locked(Session { ok = true })
 ret _fail("cannot start the tun session threads")
 end
-_last_error = ""
+_set_last_error("")
 ret Session {
 ok = true,
 name = dev.name,
@@ -560984,13 +561157,70 @@ dns = str.Clone(next),
 id = 1
 }
 end
+@en "Available"
+@fa "در‌دسترس بودن"
+pub func Available(): Availability:
+ret _available()
+end
+@en "Platform"
+@fa "سکو"
+pub func Platform(): str:
+ret _platform()
+end
+@en "DefaultGateway"
+@fa "دروازه پیش‌فرض"
+pub func DefaultGateway(): Gateway:
+sync.Lock(_state_mu)
+running := _cur != null
+gw := _cur_gw
+sync.Unlock(_state_mu)
+if running:
+ret gw
+end
+ret _gateway()
+end
+@en "SystemResolvers"
+@fa "نام‌یاب‌های سامانه"
+pub func SystemResolvers(): Vector<str>:
+ret _resolvers()
+end
+@en "NewBypassDialer"
+@fa "شماره‌گیر دورزن تازه"
+pub func NewBypassDialer(): BypassDialer:
+ret BypassDialer { gateway = DefaultGateway() }
+end
+@en "Bypass"
+@fa "دورزن"
+pub func Bypass(): dyn tunnel.Dialer:
+ret NewBypassDialer()
+end
+@en "OpenDevice"
+@fa "باز کردن دستگاه"
+pub func OpenDevice(name: str, mtu: int): Device:
+if name.Len() > 0 and not ValidName(name):
+ret Device { error = "invalid interface name: use 1 to 15 letters, digits, '-' or '_'" }
+end
+ret _dev_open(name, mtu > 0 ? mtu : 1500)
+end
+@en "Running"
+@fa "در‌حال اجرا"
+pub func Running(): bool:
+ret _current() != null
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+sync.Lock(_state_mu)
+defer sync.Unlock(_state_mu)
+ret str.Clone(_last_error)
+end
 @en "SessionStats"
 @fa "آمار نشست"
 pub func SessionStats(s: Session): Stats:
-if _cur == null or not s.ok:
+sp := _current()
+if sp == null or not s.ok:
 ret Stats {}
 end
-sp := _cur as _Stack*
 ret Stats {
 packets_in = atomic.Load(sp[0].c_in),
 packets_out = atomic.Load(sp[0].c_out),
@@ -561006,39 +561236,19 @@ udp_sent = atomic.Load(sp[0].c_udp_out),
 udp_received = atomic.Load(sp[0].c_udp_in)
 }
 end
+@en "Start"
+@fa "آغاز"
+pub func Start(opts: Options): Session:
+sync.Lock(_life_mu)
+defer sync.Unlock(_life_mu)
+ret _start_locked(opts)
+end
 @en "Stop"
 @fa "توقف"
 pub func Stop(s: Session):
-if _cur == null or not s.ok:
-ret
-end
-sp := _cur as _Stack*
-atomic.Set(sp[0].running, false)
-host := sp[0].address
-port := tcp.Port(sp[0].listener)
-tcp.WakeServer(host, port)
-tcp.CloseServer(sp[0].listener)
-mut waited := 0
-until waited < 5000 and not (atomic.Get(sp[0].loop_done) and atomic.Get(
-sp[0].accept_done
-) and atomic.Get(sp[0].udp_done)):
-sync.SleepMs(20)
-waited += 20
-end
-if sp[0].relays_udp and atomic.Get(sp[0].udp_done):
-sp[0].udp.Close()
-end
-_run_down(sp[0].plan)
-sp[0].dev.Close()
-if atomic.Get(sp[0].loop_done) and atomic.Get(sp[0].accept_done):
-if pool.Pending(sp[0].workers) == (0 as i64) and pool.Running(sp[0].workers) == (0 as i64):
-_release_workers(sp)
-else:
-_t := spawn(_release_workers, sp)
-end
-end
-_cur = null
-_cur_gw = Gateway {}
+sync.Lock(_life_mu)
+defer sync.Unlock(_life_mu)
+_stop_locked(s)
 end
 @en "net/tun"
 @fa "تون"
@@ -562116,8 +562326,10 @@ package tunnel
 import str
 import io
 import encoding.json
+import sync
 mut _out_registry := Vector {} as Vector<dyn OutboundMaker>
 mut _in_registry := Vector {} as Vector<dyn InboundMaker>
+mut _registry_mu := sync.NewMutex()
 @en "InboundConfig"
 @fa "پیکربندی درون‌سو"
 pub struct InboundConfig:
@@ -562271,6 +562483,8 @@ end
 @fa "ثبت خروجی"
 pub func RegisterOutbound(m: dyn OutboundMaker):
 name := m.Protocol()
+sync.Lock(_registry_mu)
+defer sync.Unlock(_registry_mu)
 repeat _out_registry.Len() in i:
 if _out_registry[i].Protocol() == name:
 _out_registry[i] = m
@@ -562283,6 +562497,8 @@ end
 @fa "ثبت درون‌سو"
 pub func RegisterInbound(m: dyn InboundMaker):
 name := m.Protocol()
+sync.Lock(_registry_mu)
+defer sync.Unlock(_registry_mu)
 repeat _in_registry.Len() in i:
 if _in_registry[i].Protocol() == name:
 _in_registry[i] = m
@@ -562295,6 +562511,8 @@ end
 @fa "خروجی ثبت شده"
 pub func HasOutbound(name: str): bool:
 if name == "freedom" or name == "direct" or name == "blackhole" or name == "block": ret true end
+sync.Lock(_registry_mu)
+defer sync.Unlock(_registry_mu)
 repeat _out_registry.Len() in i:
 if _out_registry[i].Protocol() == name: ret true end
 end
@@ -562303,6 +562521,8 @@ end
 @en "HasInbound"
 @fa "درون‌سو ثبت شده"
 pub func HasInbound(name: str): bool:
+sync.Lock(_registry_mu)
+defer sync.Unlock(_registry_mu)
 repeat _in_registry.Len() in i:
 if _in_registry[i].Protocol() == name: ret true end
 end
@@ -562312,22 +562532,40 @@ end
 @fa "ساخت خروجی"
 pub func CreateOutbound(cfg: OutboundConfig): dyn Dialer:
 if cfg.protocol == "freedom" or cfg.protocol == "direct": ret DirectDialer {} end
+sync.Lock(_registry_mu)
+mut at := -1
 repeat _out_registry.Len() in i:
 if _out_registry[i].Protocol() == cfg.protocol:
-ret _out_registry[i].Make(cfg)
+at = i
+break
 end
 end
+if at < 0:
+sync.Unlock(_registry_mu)
 ret BlockDialer {}
+end
+maker := _out_registry[at]
+sync.Unlock(_registry_mu)
+ret maker.Make(cfg)
 end
 @en "CreateInbound"
 @fa "ساخت درون‌سو"
 pub func CreateInbound(cfg: InboundConfig): dyn InboundProtocol:
+sync.Lock(_registry_mu)
+mut at := -1
 repeat _in_registry.Len() in i:
 if _in_registry[i].Protocol() == cfg.protocol:
-ret _in_registry[i].Make(cfg)
+at = i
+break
 end
 end
+if at < 0:
+sync.Unlock(_registry_mu)
 ret NullProtocol {}
+end
+maker := _in_registry[at]
+sync.Unlock(_registry_mu)
+ret maker.Make(cfg)
 end
 @en "ParseConfig"
 @fa "تجزیه پیکربندی"
@@ -563160,10 +563398,17 @@ sync.Lock(_geo_mu)
 _geoips.Put(key, set)
 sync.Unlock(_geo_mu)
 end
+func _data_dir(): str:
+sync.Lock(_geo_mu)
+dir := _geo_dir
+sync.Unlock(_geo_mu)
+ret dir
+end
 func _geo_path(name: str): str:
-if _geo_dir.Len() == 0: ret name end
-if _geo_dir.EndsWith("/"): ret _geo_dir + name end
-ret _geo_dir + "/" + name
+dir := _data_dir()
+if dir.Len() == 0: ret name end
+if dir.EndsWith("/"): ret dir + name end
+ret dir + "/" + name
 end
 func _read_first(paths: Vector<str>): str:
 repeat paths.Len() in i:
@@ -563173,7 +563418,7 @@ end
 ret ""
 end
 func _site_text(name: str): str:
-if _geo_dir.Len() == 0: ret "" end
+if _data_dir().Len() == 0: ret "" end
 mut p := Vector {} as Vector<str>
 defer p.Free()
 p.Push("geosite/" + name + ".txt")
@@ -563184,7 +563429,7 @@ p.Push(name)
 ret _read_first(p)
 end
 func _ip_text(name: str): str:
-if _geo_dir.Len() == 0: ret "" end
+if _data_dir().Len() == 0: ret "" end
 mut p := Vector {} as Vector<str>
 defer p.Free()
 p.Push("geoip/" + name + ".txt")
@@ -563502,7 +563747,9 @@ end
 @en "SetGeoDir"
 @fa "تنظیم پوشه داده جغرافیایی"
 pub func SetGeoDir(dir: str):
-_geo_dir = dir
+sync.Lock(_geo_mu)
+_geo_dir = str.Clone(dir)
+sync.Unlock(_geo_mu)
 end
 @en "RegisterGeoSite"
 @fa "ثبت جی‌او‌سایت"
@@ -563616,10 +563863,10 @@ end
 attrs.Free()
 end
 key := str.Lower(code)
-_geosites.Put(key, set)
+_keep_site(key, set)
 mut ai := by_attr.Iter()
 until ai.HasNext():
-_geosites.Put(key + "@" + ai.Key(), ai.Value())
+_keep_site(key + "@" + ai.Key(), ai.Value())
 ai.Next()
 end
 loaded++
@@ -563656,7 +563903,7 @@ end
 if prefix >= 0: IpSetAddNet(set, ip, prefix) end
 ip.Free()
 end
-_geoips.Put(str.Lower(code), set)
+_keep_ip(str.Lower(code), set)
 loaded++
 end
 ret loaded
@@ -571644,7 +571891,8 @@ allow.Free()
 deny.Free()
 dallow.Free()
 ddeny.Free()
-if _opts.use_doh: tunnel.PolicySetResolver(p, DohResolver { resolver = _opts.resolver }) end
+o := _options()
+if o.use_doh: tunnel.PolicySetResolver(p, DohResolver { resolver = o.resolver }) end
 ret tunnel.PolicyForBind(p, host)
 end
 @en "Start"
@@ -571739,7 +571987,9 @@ import net.vmess
 import net.shadowsocks
 import net.transport
 import net.tunnel
+import sync
 mut _opts := Options {}
+mut _opts_mu := sync.NewMutex()
 @en "Options"
 @fa "گزینه‌ها"
 pub struct Options:
@@ -572078,9 +572328,16 @@ tunnel.MixedSetHttp(m, httpproxy.NewInbound(httpproxy.ServerConfig {}))
 ret m
 end
 end
+func _options(): Options:
+sync.Lock(_opts_mu)
+o := _opts
+sync.Unlock(_opts_mu)
+ret o
+end
 func _resolve(host: str): str:
-if not _opts.use_doh or tunnel.IsIP(host): ret host end
-ips := doh.LookupHost(_opts.resolver, host)
+o := _options()
+if not o.use_doh or tunnel.IsIP(host): ret host end
+ips := doh.LookupHost(o.resolver, host)
 defer ips.Free()
 if ips.Len() == 0: ret host end
 ret ips[0]
@@ -572096,14 +572353,14 @@ if method == "none": ret vmess.SecNone end
 if method == "zero": ret vmess.SecZero end
 ret vmess.SecAES128GCM
 end
-func _fragment_into(s &: transport.Settings):
+func _fragment_into(s &: transport.Settings, o: Options):
 s.fragment = true
-s.fragment_min = _opts.fragment_min
-s.fragment_max = _opts.fragment_max
-s.fragment_delay_ms = _opts.fragment_delay_ms
-s.fragment_mode = _opts.fragment_mode
-s.fragment_sni = _opts.fragment_sni
-s.fragment_writes = _opts.fragment_writes
+s.fragment_min = o.fragment_min
+s.fragment_max = o.fragment_max
+s.fragment_delay_ms = o.fragment_delay_ms
+s.fragment_mode = o.fragment_mode
+s.fragment_sni = o.fragment_sni
+s.fragment_writes = o.fragment_writes
 end
 @en "StreamSettings"
 @fa "تنظیمات جریان"
@@ -572170,7 +572427,7 @@ s.write_timeout_ms = json.Get(tmo, "write").ToInt()
 end
 frag := json.Get(raw, "fragment")
 if frag.Len() > 0 and (s.tls or s.security == "reality"):
-_fragment_into(s)
+_fragment_into(s, _options())
 mode := json.Get(frag, "mode")
 if mode.Len() > 0: s.fragment_mode = mode end
 if json.Get(frag, "sni") == "true": s.fragment_sni = true end
@@ -572215,10 +572472,11 @@ s.reality.spider_x = n.spider_x
 if n.fingerprint.Len() > 0: s.reality.fingerprint = n.fingerprint end
 s.reality.alpn = n.alpn
 end
-s.read_timeout_ms = _opts.read_timeout_ms
-s.write_timeout_ms = _opts.write_timeout_ms
-if (s.tls or s.security == "reality") and _opts.fragment:
-_fragment_into(s)
+o := _options()
+s.read_timeout_ms = o.read_timeout_ms
+s.write_timeout_ms = o.write_timeout_ms
+if (s.tls or s.security == "reality") and o.fragment:
+_fragment_into(s, o)
 end
 ret s
 end
@@ -572255,7 +572513,9 @@ end
 @en "RegisterWith"
 @fa "ثبت با گزینه‌ها"
 pub func RegisterWith(o: Options):
+sync.Lock(_opts_mu)
 _opts = o
+sync.Unlock(_opts_mu)
 each p in ["vless", "vmess", "trojan", "shadowsocks", "ss", "socks", "http"]:
 tunnel.RegisterOutbound(OutMaker { proto = p })
 end
@@ -572272,8 +572532,9 @@ end
 @fa "ساخت شماره‌گیر"
 pub func BuildDialer(c: tunnel.Config): tunnel.RouterDialer:
 mut rd := tunnel.BuildDialer(c)
-if _opts.use_doh:
-tunnel.SetResolver(rd.router, DohResolver { resolver = _opts.resolver }, 300000 as i64)
+o := _options()
+if o.use_doh:
+tunnel.SetResolver(rd.router, DohResolver { resolver = o.resolver }, 300000 as i64)
 end
 ret rd
 end
@@ -626593,7 +626854,7 @@ mut scfg := tls.NewServerConfig(cert_file, key_file)
 if not scfg.ok:
 tls.FreeRoots(scfg.chain)
 tls.FreePrivateKey(scfg.key)
-_last_error = "could not load the certificate or key file"
+_set_error("could not load the certificate or key file")
 ret Context { handle = null }
 end
 ctx := _new_ctx(true)
@@ -626625,7 +626886,7 @@ mut roots := tls.LoadRoots(path)
 n := tls.RootCount(roots)
 tls.FreeRoots(roots)
 if n == 0:
-_last_error = "no certificates found in " + path
+_set_error("no certificates found in " + path)
 ret false
 end
 p := _ctx_of(ctx)
@@ -626693,15 +626954,22 @@ end
 @en "LastErrorString"
 @fa "آخرین متن خطا"
 pub func LastErrorString(): str:
-msg := _last_error
-_last_error = ""
-ret msg
+ret _take_error()
 end
 @en "ssl"
 @fa "اس اس ال"
 package ssl
 import mem
+import str
 import tls
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+extern:
+func pthread_self(): usize
+end
+end
 @en "VERIFY_NONE"
 @fa "بدون تایید"
 pub const VERIFY_NONE := 0
@@ -626726,7 +626994,12 @@ const _ERROR_NONE := 0
 const _ERROR_SSL := 1
 const _ERROR_SYSCALL := 5
 const _ERROR_ZERO_RETURN := 6
-mut _last_error := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _errors_mu := sync.NewMutex()
+else:
+mut _errors_held := 0
+end
 @en "Context"
 @fa "زمینه"
 pub struct Context:
@@ -626759,6 +627032,34 @@ pub closed: bool = false
 pub verify_result: i64 = -1
 pub err: str = ""
 end
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _who(): i64: ret pthread_self() as i64 end
+else:
+func _who(): i64: ret 0 end
+end
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+func _errors_lock(): sync.Lock(_errors_mu) end
+func _errors_unlock(): sync.Unlock(_errors_mu) end
+else:
+func _errors_lock(): _errors_held++ end
+func _errors_unlock(): _errors_held-- end
+end
+func _set_error(msg: str):
+_errors_lock()
+defer _errors_unlock()
+id := _who()
+if _errors.Has(id): mem.Free(_errors.Get(id) as void*) end
+_errors.Put(id, str.Clone(msg))
+end
+func _take_error(): str:
+_errors_lock()
+defer _errors_unlock()
+id := _who()
+if not _errors.Has(id): ret str.Clone("") end
+msg := _errors.Get(id)
+_errors.Remove(id)
+ret msg
+end
 func _ctx_of(ctx: Context): _Ctx*:
 ret ctx.handle as _Ctx*
 end
@@ -626767,7 +627068,7 @@ ret c.handle as _Session*
 end
 func _fail(s: _Session*, msg: str): bool:
 s[0].err = msg
-_last_error = msg
+_set_error(msg)
 ret false
 end
 func _release(s: _Session*):

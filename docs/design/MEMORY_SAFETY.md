@@ -174,6 +174,15 @@ owner, so changes to `s` do not touch it. In the same way
 A function that copies a parameter and frees or stores the copy has released the
 parameter, unless one of the two gets a new container in between.
 
+A global lives until the program ends, so it needs no free at the end. Giving it a new
+value is different: `current = load()` loses the old memory unless `current.Free()` runs
+first, the old value is kept (`mut old := current`, and then `old` is freed), or it was
+moved to another place. Every function starts with the assumption that the globals it uses
+hold memory. In `main` the initial value counts instead, so the first assignment there
+needs no free; in other functions the extra `Free()` on an empty container does nothing.
+A call is followed into the functions it reaches, to see whether they free or fill the
+global. `rows.Free()` on a global whose elements own memory needs the elements freed first.
+
 The plan was to insert these frees. For now a missing one is an error, because an
 inserted free is only right when it is certain that nothing else frees the same
 storage. The compiler still frees simple local containers by itself.
@@ -241,8 +250,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
   same text stored twice: both are an invalid free, not only a leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- containers in globals, and what a function value or `dyn` method does with a
-  container it is given;
+- a global of another package that is written as `pkg.Name`, and what a function
+  value or `dyn` method does with a container it is given;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);

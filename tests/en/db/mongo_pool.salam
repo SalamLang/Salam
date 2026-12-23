@@ -1,0 +1,180 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import sync
+import thread
+
+const WORKERS := 8
+const EACH := 50
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut lock := sync.NewMutex()
+mut accepted := 0
+mut pings := 0
+mut pool := mongodb.Pool {}
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func answer(command: str): bson.Doc:
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+        reply.Add("logicalSessionTimeoutMinutes", 30)
+    end
+    if command == "find":
+        reply.Open("cursor").OpenArray("firstBatch").OpenItem().Add("_id", 1).Close().Close()
+        reply.Add("id", 0 as i64).Add("ns", "shop.books").Close()
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(arg: void*):
+    c := tcp.Conn { fd = arg as i64 }
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        send(c, get32(header, 4), answer(command))
+    end
+    tcp.Close(c)
+end
+
+func serve(_arg: void*):
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    until tcp.Ok(srv):
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        sync.Lock(lock)
+        accepted++
+        sync.Unlock(lock)
+        _worker := thread.SpawnStack(serve_one, c.fd as void*, (1024 * 1024) as u64)
+    end
+end
+
+func work(_arg: void*):
+    repeat EACH:
+        c := pool.Acquire()
+        if c.Ping():
+            sync.Lock(lock)
+            pings++
+            sync.Unlock(lock)
+        end
+        pool.Release(c)
+    end
+end
+
+func shared(uri: str):
+    pool = mongodb.NewPool(uri, 4)
+    mut threads := Vector {} as Vector<thread.Thread>
+    repeat WORKERS:
+        threads.Push(thread.SpawnStack(work, null, (1024 * 1024) as u64))
+    end
+    thread.JoinAll(threads)
+    println pings, accepted >= 1 and accepted <= 4
+    pool.Close()
+end
+
+func leftovers(uri: str):
+    one := mongodb.NewPool(uri, 1)
+    before := accepted
+    first := one.Acquire()
+    println first.Ping()
+    late := one.Acquire(50)
+    println late.Ok(), late.Error()
+    one.Release(late)
+    first.UseServerApi("1")
+    one.Release(first)
+    one.Release(first)
+    again := one.Acquire()
+    println again.Ping(), accepted - before
+
+    session := again.StartSession()
+    one.Release(again)
+    println again.Ping(), again.Error(), session.InTransaction()
+
+    third := one.Acquire()
+    println third.Ping(), accepted - before
+    books := third.DB("shop").Coll("books")
+    all := bson.New()
+    defer all.Free()
+    mut cur := books.Find(all)
+    one.Release(third)
+    println third.Ping(), third.Error()
+    cur.Close()
+
+    fourth := one.Acquire()
+    println fourth.Ping(), accepted - before
+    one.Close()
+    one.Close()
+    refused := one.Acquire()
+    println refused.Ok(), refused.Error()
+    println fourth.Ping()
+    one.Release(fourth)
+    println fourth.Ping(), fourth.Error()
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    _server := thread.SpawnStack(serve, null, (1024 * 1024) as u64)
+    sync.Wait(wg)
+    uri := "mongodb://127.0.0.1:" + PORT + "/?connectTimeoutMS=3000"
+    shared(uri)
+    leftovers(uri)
+end

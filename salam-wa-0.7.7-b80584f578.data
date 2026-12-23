@@ -91710,6 +91710,15 @@ if b: ret "true" end
 ret "false"
 end
 if not SALAM_JS:
+@en "FormatUintInto"
+@fa "نوشتن عدد بی علامت در بافر"
+pub func FormatUintInto(x: u64, buf: void*): int: ret _write_mag(x, false, buf as u64) end
+@en "FormatIntInto"
+@fa "نوشتن عدد در بافر"
+pub func FormatIntInto(n: i64, buf: void*): int:
+if n >= 0: ret _write_mag(n as u64, false, buf as u64) end
+ret _write_mag((0 as u64) - (n as u64), true, buf as u64)
+end
 @en "FormatFloatInto"
 @fa "نوشتن اعشار در بافر"
 pub func FormatFloatInto(x: f64, buf: void*): int:
@@ -92368,17 +92377,18 @@ end
 inline pure func _spill(w: u64, sign: u64): u64:
 ret (w >> (1 as u64)) >> ((63 as u64) - sign)
 end
-func _format_mag(x: u64, neg: bool): str:
+func _write_mag(x: u64, neg: bool, at: u64): int:
 q := x / (100000000 as u64)
 tail := _bcd8((x - (q * (100000000 as u64))) as u32)
 sign := neg ? 8 as u64 : 0 as u64
 dash := neg ? 45 as u64 : 0 as u64
-wide := x >= (SHORT_MAX as u64)
+mut n := 8 as u64
 mut w0 := 0 as u64
 mut w1 := 0 as u64
 mut w2 := 0 as u64
 if q == (0 as u64):
 skip := _low_bytes(tail | ((1 as u64) << (56 as u64))) * (8 as u64)
+n -= skip >> (3 as u64)
 w0 = (tail | (ZEROS8 as u64)) >> skip
 else q < (100000000 as u64):
 h := _bcd8(q as u32)
@@ -92386,6 +92396,7 @@ z := tail | (ZEROS8 as u64)
 skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
 w0 = ((h | (ZEROS8 as u64)) >> skip) | ((z << ((56 as u64) - skip)) << (8 as u64))
 w1 = z >> skip
+n = (16 as u64) - (skip >> (3 as u64))
 else:
 top := q / (100000000 as u64)
 mid := _bcd8((q - (top * (100000000 as u64))) as u32) | (ZEROS8 as u64)
@@ -92396,14 +92407,18 @@ room := (64 as u64) - skip
 w0 = ((h | (ZEROS8 as u64)) >> skip) | (mid << room)
 w1 = (mid >> skip) | (z << room)
 w2 = z >> skip
+n = (24 as u64) - (skip >> (3 as u64))
 end
-buf := mem.MustAllocate(wide ? 24 as u64 : 16 as u64) as str
-at := (buf as void*) as u64
 _put8(at, (w0 << sign) | dash)
 _put8(at + (8 as u64), (w1 << sign) | _spill(w0, sign))
-if wide:
+if x >= (SHORT_MAX as u64):
 _put8(at + (16 as u64), (w2 << sign) | _spill(w1, sign))
 end
+ret (n + (sign >> (3 as u64))) as int
+end
+func _format_mag(x: u64, neg: bool): str:
+buf := mem.MustAllocate(x >= (SHORT_MAX as u64) ? 24 as u64 : 16 as u64) as str
+_write_mag(x, neg, (buf as void*) as u64)
 ret buf
 end
 func _put_text(p: u8*, neg: bool, w0: u64, w1: u64, w2: u64, n: int): int:
@@ -92742,15 +92757,20 @@ n++
 end
 ret n
 end
-func _format_mag(x: u64, neg: bool): str:
+func _write_mag(x: u64, neg: bool, at: u64): int:
 lead := neg ? 1 : 0
 ndigits := _count_digits(x)
 total := ndigits + lead
-buf := mem.MustAllocate((total + 1) as u64) as str
-p := buf as i8*
+p := (at as void*) as i8*
 p[total] = 0 as i8
 if neg: p[0] = 45 as i8 end
-_put_digits((((p as u64) + (lead as u64)) as void*) as u8*, x, ndigits)
+_put_digits(((at + (lead as u64)) as void*) as u8*, x, ndigits)
+ret total
+end
+func _format_mag(x: u64, neg: bool): str:
+lead := neg ? 1 : 0
+buf := mem.MustAllocate((_count_digits(x) + lead + 1) as u64) as str
+_write_mag(x, neg, (buf as void*) as u64)
 ret buf
 end
 end
@@ -113227,7 +113247,7 @@ repeat 3 in n:
 mut items := reply.Get(names[n]).Walk()
 until items.Next():
 host := items.Current().AsString()
-_add_server(client, host)
+if not _is_socket_path(host): _add_server(client, host) end
 mem.Free(host as void*)
 end
 end
@@ -113693,8 +113713,13 @@ c := mem.AllocateZeroed(size(_Conn) as u64) as _Conn*
 c[0] = _Conn {}
 mut host := ""
 mut port := 0
+local := _is_socket_path(address)
+if local:
+host = str.Clone(address)
+else:
 _split_host(address, host, port)
-sock := rawsock.ConnectTimeout(host, port, o.connect_ms)
+end
+sock := local ? rawsock.ConnectUnix(address) : rawsock.ConnectTimeout(host, port, o.connect_ms)
 if not rawsock.Ok(sock):
 c[0].err = "could not connect to " + address
 mem.Free(host as void*)
@@ -114225,9 +114250,29 @@ if id != 0: o.compressors.Push(id) end
 end
 names.FreeAll()
 end
+func _is_socket_path(host: str): bool:
+ret str.StartsWith(host, "/")
+end
+func _add_socket(o &: _Options, host: str, problem &: str):
+path := _decode(host, problem)
+defer _drop(path)
+if not _is_socket_path(path) or not str.EndsWith(path, ".sock"):
+_complain(problem, "a Unix socket must be a percent-encoded path that starts with %2F and ends with .sock")
+ret
+end
+if SALAM_OS_WINDOWS:
+_complain(problem, "Unix sockets are not supported on Windows")
+ret
+end
+o.hosts.Push(str.Clone(path))
+end
 func _add_host(o &: _Options, host: str, problem &: str):
 if host.Len() == 0:
 _complain(problem, "empty host name in the connection string")
+ret
+end
+if str.Contains(host, "%2F") or str.Contains(host, "%2f") or str.EndsWith(host, ".sock"):
+_add_socket(o, host, problem)
 ret
 end
 colon := _find_last(host, ":")
@@ -114361,6 +114406,9 @@ _complain(problem, "maxStalenessSeconds must be at least 90")
 end
 _collect_tags(o, problem)
 if o.direct and o.hosts.Len() > 1: _complain(problem, "directConnection needs exactly one host") end
+each host in o.hosts:
+if o.tls and _is_socket_path(host): _complain(problem, "TLS cannot be used on a Unix socket") end
+end
 end
 package mysql
 if SALAM_DB_MOCK:
@@ -431150,7 +431198,7 @@ const numfmt__POW5 = [17218479456385750618n, 1242899115359157055n, 1076154966024
 numfmt_DIGIT_PAIRS231
 const numfmt_DIGIT_PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 2
-8110
+8210
 numfmt__bp54
 function numfmt__bp(s) {
     return __sal_bytes(s);
@@ -432919,19 +432967,26 @@ function numfmt__lead_zeros(v) {
     }
     return n;
 }
-18
-numfmt__format_mag446
-function numfmt__format_mag(x, neg) {
+17
+numfmt__write_mag344
+function numfmt__write_mag(x, neg, at) {
     let lead = neg ? 1 : 0;
     let ndigits = numfmt__count_digits(x);
     let total = __sal_o32(ndigits + lead);
-    let buf = __sal_str(mem_MustAllocate(BigInt.asUintN(64, BigInt(__sal_o32(total + 1)))));
-    let p = __sal_bytes(buf);
+    let p = at;
     p[total] = 0;
     if (neg) {
         p[0] = 45;
     }
-    numfmt__put_digits(__sal_ptradd(p, Number(BigInt.asUintN(64, BigInt(lead)))), x, ndigits);
+    numfmt__put_digits(BigInt.asUintN(64, at + BigInt.asUintN(64, BigInt(lead))), x, ndigits);
+    return total;
+}
+18
+numfmt__format_mag272
+function numfmt__format_mag(x, neg) {
+    let lead = neg ? 1 : 0;
+    let buf = __sal_str(mem_MustAllocate(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(numfmt__count_digits(x) + lead) + 1)))));
+    numfmt__write_mag(x, neg, __sal_hb(__sal_bytes(buf)));
     return buf;
 }
 23
@@ -530887,6 +530942,7 @@ pub const ShutWr := 1
 pub const ShutRdWr := 2
 const _SHUT_BOTH := 2
 const _IPPROTO_IPV6 := 41
+const _AF_UNIX := 1
 if SALAM_OS_LINUX:
 const _IPV6_V6ONLY := 26
 else:
@@ -530910,6 +530966,29 @@ mem.Free(wsa)
 _rawsock_wsa_init = 1
 end
 end
+end
+func _unix_address(path: str, length &: int): u8*:
+mut room := 108
+mut counted := false
+if SALAM_OS_MAC or SALAM_OS_FREEBSD:
+room = 104
+counted = true
+else SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
+room = 104
+counted = true
+end
+n := path.Len()
+if n == 0 or n >= room: ret null end
+address := mem.AllocateZeroed((room + 2) as u64) as u8*
+length = 2 + n + 1
+if counted:
+address[0] = length as u8
+address[1] = _AF_UNIX as u8
+else:
+(address as i16*)[0] = _AF_UNIX as i16
+end
+mem.Copy(((address as i64) + 2) as void*, path as void*, n as u64)
+ret address
 end
 func _sk(fd: i64): usize:
 ret fd as usize
@@ -532002,6 +532081,46 @@ end
 @fa "شنود"
 pub func Listen(port: int): Socket:
 ret ListenOn("", port, SOCK_STREAM)
+end
+@en "ConnectUnix"
+@fa "اتصال یونیکس"
+pub func ConnectUnix(path: str): Socket:
+closed := Socket { fd = -1, family = _AF_UNIX }
+if SALAM_OS_WINDOWS:
+ret closed
+else:
+mut length := 0
+address := _unix_address(path, length)
+if address == null: ret closed end
+defer mem.Free(address as void*)
+sock := Open(_AF_UNIX, SOCK_STREAM)
+if sock.fd < 0: ret closed end
+if connect(sock.fd as int, address as void*, length) != 0:
+Close(sock)
+ret closed
+end
+ret sock
+end
+end
+@en "ListenUnix"
+@fa "شنود یونیکس"
+pub func ListenUnix(path: str): Socket:
+closed := Socket { fd = -1, family = _AF_UNIX }
+if SALAM_OS_WINDOWS:
+ret closed
+else:
+mut length := 0
+address := _unix_address(path, length)
+if address == null: ret closed end
+defer mem.Free(address as void*)
+sock := Open(_AF_UNIX, SOCK_STREAM)
+if sock.fd < 0: ret closed end
+if bind(sock.fd as int, address as void*, length) != 0 or listen(sock.fd as int, 64) != 0:
+Close(sock)
+ret closed
+end
+ret sock
+end
 end
 @en "LocalPort"
 @fa "درگاه محلی"
@@ -637284,6 +637403,12 @@ ret fast as str
 end
 func salam_fmt_f64_into(v: f64, buf: void*): int:
 ret numfmt.FormatFloatInto(v, buf)
+end
+func salam_fmt_i64_into(v: i64, buf: void*): int:
+ret numfmt.FormatIntInto(v, buf)
+end
+func salam_fmt_u64_into(v: u64, buf: void*): int:
+ret numfmt.FormatUintInto(v, buf)
 end
 end
 end

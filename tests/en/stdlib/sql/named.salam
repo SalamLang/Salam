@@ -1,0 +1,104 @@
+package main
+
+import str
+import mem
+import db.sql
+
+include h "_harness.salam"
+
+func bind(src: str, id: int):
+    mut r := sql.Report {}
+    mut q := sql.BindNames(src, sql.DialectOf(id), r)
+    mut order := str.Clone("")
+    mut i := 0
+    until i < q.names.Len():
+        order += " " + q.names.Get(i)
+        i++
+    end
+    println sql.DialectOf(id).name + ": " + q.text + " |" + order
+    mem.Free(order as void*)
+    h.Show("(bind)", r)
+    sql.FreeNamedQuery(q)
+    sql.FreeReport(r)
+end
+
+func emit(src: str, c: sql.Catalog):
+    mut r := sql.Report {}
+    mut qs := sql.ParseQueries(src, r)
+    code := sql.Generate("store", qs, c, r)
+    if r.errors > 0:
+        h.Show("(generate)", r)
+    else:
+        print code
+    end
+    sql.FreeQueries(qs)
+    sql.FreeReport(r)
+end
+
+func main:
+    query := "SELECT id::text, ':skip' FROM t WHERE a = :min AND b = :name OR c = :min -- :no"
+    bind(query, sql.POSTGRES)
+    bind(query, sql.SQLITE)
+    bind(query, sql.MYSQL)
+    bind("SELECT id FROM t WHERE a = :a AND b = ?", sql.SQLITE)
+
+    bind("SELECT id FROM t WHERE a = :a AND b = 'open", sql.POSTGRES)
+
+    mark := sql.MarkNames(
+        "SELECT id FROM t WHERE email = :email AND x = 1", sql.DialectOf(sql.POSTGRES)
+    )
+    println mark
+    mem.Free(mark as void*)
+
+    ddl := "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, age INTEGER NOT NULL);"
+    mut lite := h.Schema(ddl, sql.DialectOf(sql.SQLITE))
+    mut pg := h.Schema(ddl, sql.DialectOf(sql.POSTGRES))
+
+    println ""
+    println "-- a name used twice, and names that the function body uses"
+    emit("""
+-- name: Find :many
+SELECT id, email FROM users WHERE age >= :q AND age <= :c AND email <> :out AND id <> :q;
+""", lite)
+
+    println ""
+    println "-- postgres numbers each name once"
+    emit("""
+-- name: Older :execrows
+UPDATE users SET age = :age WHERE age < :age AND email = :email;
+""", pg)
+
+    println ""
+    println "-- a name first seen where nothing types it, and a limit"
+    emit("""
+-- name: Maybe :many
+SELECT id FROM users WHERE (:age IS NULL OR age = :age) LIMIT :max_rows OFFSET :skip_rows;
+""", pg)
+
+    println ""
+    println "-- mistakes"
+    emit("""
+-- name: TwoTypesNumbered :exec
+DELETE FROM users WHERE id = :value OR email = :value;
+""", pg)
+    emit("""
+-- name: Mixed :exec
+DELETE FROM users WHERE id = :id AND age = ?;
+""", lite)
+    emit("""
+-- name: Reserved :exec
+DELETE FROM users WHERE id = :type;
+""", lite)
+    emit("""
+-- name: TwoTypes :exec
+DELETE FROM users WHERE id = :value OR email = :value;
+""", lite)
+    emit("""
+-- name: Missing :exec
+DELETE FROM users WHERE idd = :id;
+""", pg)
+
+    sql.FreeCatalog(lite)
+    sql.FreeCatalog(pg)
+    ret 0
+end

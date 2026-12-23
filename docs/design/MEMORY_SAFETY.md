@@ -155,6 +155,12 @@ down works, and so does popping until the container is empty. `Len() / 2`,
 `i < v.Len() - 1`, a second condition that stops early, an `if` around the free
 that is not always true, or a call in the loop that changes the length is refused.
 
+`rows.Set(i, x)`, `rows[i] = x`, `rows.RemoveAt(i)` and a `rows.Pop()` whose result
+is not used drop one element. When that element owns memory, a statement before it
+in the same block has to free it (`rows.Ref(i).Free()`) or keep it
+(`mut old := rows.Get(i)`, and then `old` has to be freed). A loop that fills a new
+container for the first time drops nothing.
+
 A container taken out of a field and put back is not a leak: `old := s.list`, then
 `s.list = Vector {}`, then `s.list = old`. Between the last two, `old` is the only
 owner, so changes to `s` do not touch it. In the same way
@@ -194,8 +200,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
-- an element that owns a container and is replaced by `Set` or removed by
-  `RemoveAt` or `Truncate`;
+- an element of a `HashMap` that owns a container and is replaced by `Put` or
+  removed by `Remove`;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
 - containers in globals, and what a function value or `dyn` method does with a

@@ -20,6 +20,12 @@ struct BigFnInfo:
     pub byval: Vector<str> = Vector {}
 end
 
+struct BigFnAt:
+    pub from: int = 0
+    pub stop: int = 0
+    pub maybe: bool = false
+end
+
 struct BigFnIx:
     pub built: bool = false
     pub allocas: HashMap<str, int> = HashMap {}
@@ -1249,6 +1255,108 @@ func ba_copy(src: str, from: int, n: int): str:
     ret r as str
 end
 
+func ba_line_at(src: str, from: int, total: int): str:
+    mut eol := from
+    until eol < total and byte_at(src, eol) != 10:
+        eol++
+    end
+    ret ba_copy(src, from, eol - from)
+end
+
+func ba_is(p: u8*, from: int, stop: int, word: str): bool:
+    n := str.ByteLen(word)
+    if from + n > stop:
+        ret false
+    end
+    w := (word as void*) as u8*
+    repeat n in k:
+        if p[from + k] != w[k]:
+            ret false
+        end
+    end
+    ret true
+end
+
+func ba_name_hash(p: u8*, from: int, stop: int): u64:
+    mut h := 1469598103934665603 as u64
+    mut i := from
+    until i < stop:
+        h = (h ^ (p[i] as u64)) * (1099511628211 as u64)
+        i++
+    end
+    ret h
+end
+
+// ba_scan looks at the text once and marks the functions that ba_function may
+// change: they name a function in 'names', or handle a large value. 'near' gets
+// the lines that name one. All other functions can be copied as they are.
+func ba_scan(
+    src: str, total: int, at_fns &: Vector<BigFnAt>, names: HashMap<u64, bool>, near &: Vector<str>
+):
+    p := (src as void*) as u8*
+    none := HashMap {} as HashMap<str, int>
+    any_name := names.Size() > 0
+    mut line := 0
+    mut noted := -1
+    mut k := 0
+    mut i := 0
+    until i < total:
+        c := p[i] as int
+        i++
+        mut hit := false
+        mut test := false
+        if c == 10:
+            line = i
+            continue
+        else c == 64 and any_name:
+            mut e := i
+            if e < total and p[e] as int == 34:
+                e++
+                until e < total and p[e] as int != 34 and p[e] as int != 10:
+                    e++
+                end
+                e += e < total and p[e] as int == 34 ? 1 : 0
+            else:
+                until e < total and ba_ident(p[e] as int):
+                    e++
+                end
+            end
+            hit = names.Has(ba_name_hash(p, i - 1, e))
+            i = e
+        else c == 32 and i < total and p[i] as int == 61:
+            mut ty := 0
+            if ba_is(p, i, total, "= load "):
+                ty = i + 7
+            else ba_is(p, i, total, "= insertvalue "):
+                ty = i + 14
+            end
+            test = ty > 0 and ty < total and (p[ty] as int == 37 or p[ty] as int == 91)
+        else c == 32 and i < total and p[i] as int == 122:
+            test = ba_is(p, i, total, "zeroinitializer, ptr ")
+        else c == 44 and i < total and p[i] as int == 32:
+            test = ba_is(p, i, total, " !dbg !")
+        end
+        if not hit and not test:
+            continue
+        end
+        if hit and noted != line:
+            near.Push(ba_line_at(src, line, total))
+            noted = line
+        end
+        until k < at_fns.Len() and at_fns.Get(k).stop <= line:
+            k++
+        end
+        if k >= at_fns.Len() or at_fns.Get(k).from > line or at_fns.Get(k).maybe:
+            continue
+        end
+        if hit or c == 44 or ba_line_touched(ba_line_at(src, line, total), none, false):
+            mut f := at_fns.Get(k)
+            f.maybe = true
+            at_fns.Set(k, f)
+        end
+    end
+end
+
 func BigAggrRewrite(src: str, native: bool): str:
     if ba_find(src, " = type ", 0) < 0:
         ret src
@@ -1261,6 +1369,9 @@ func BigAggrRewrite(src: str, native: bool): str:
     total := str.Len(
         src
     )
+    mut heads := Vector {} as Vector<int>
+    mut at_fns := Vector {} as Vector<BigFnAt>
+    mut open_fn := -1
     mut pos := 0
     until pos < total:
         mut eol := pos
@@ -1280,6 +1391,15 @@ func BigAggrRewrite(src: str, native: bool): str:
                 g_ba_memo.Push(-1 as i64)
             end
         end
+        if byte_at(src, pos) == 100 and str.StartsWith(ba_copy(src, pos, eol - pos < 7 ? eol - pos : 7), "define "):
+            heads.Push(pos)
+            if open_fn < 0 and byte_at(src, eol - 1) == 123:
+                open_fn = pos
+            end
+        else open_fn >= 0 and eol == pos + 1 and byte_at(src, pos) == 125:
+            at_fns.Push(BigFnAt { from = open_fn, stop = pos })
+            open_fn = -1
+        end
         pos = eol + 1
     end
     mut any_big := false
@@ -1291,19 +1411,18 @@ func BigAggrRewrite(src: str, native: bool): str:
     if not any_big:
         ret src
     end
-    mut lines := src.Split("\n")
     mut found := Vector {} as Vector<BigFnInfo>
     mut cand := HashMap {} as HashMap<str, int>
-    repeat lines.Len() in i:
+    mut cand_hash := HashMap {} as HashMap<u64, bool>
+    repeat heads.Len() in i:
+        head := ba_line_at(src, heads.Get(i), total)
         mut dret := ""
         mut dname := ""
         mut dparams := ""
         mut dpre := ""
         mut dpost := ""
-        if ba_parse_define(lines.Get(i), dret, dname, dparams, dpre, dpost):
-            limit := str.StartsWith(
-                lines.Get(i), "define internal "
-            ) ? g_ba_min : BA_ABI_MIN_BYTES
+        if ba_parse_define(head, dret, dname, dparams, dpre, dpost):
+            limit := str.StartsWith(head, "define internal ") ? g_ba_min : BA_ABI_MIN_BYTES
             mut fi := BigFnInfo { name = dname }
             mut want := false
             if ba_big_at(dret, limit):
@@ -1323,12 +1442,17 @@ func BigAggrRewrite(src: str, native: bool): str:
             ps.Free()
             if want:
                 cand.Put(dname, found.Len())
+                cand_hash.Put(
+                    ba_name_hash((dname as void*) as u8*, 0, str.ByteLen(dname)), true
+                )
                 found.Push(fi)
             end
         end
     end
+    mut near := Vector {} as Vector<str>
+    ba_scan(src, total, at_fns, cand_hash, near)
     mut bad := HashMap {} as HashMap<str, int>
-    ba_unsafe_names(lines, cand, bad)
+    ba_unsafe_names(near, cand, bad)
     mut fns := Vector {} as Vector<BigFnInfo>
     mut fidx := HashMap {} as HashMap<str, int>
     repeat found.Len() in i:
@@ -1339,31 +1463,21 @@ func BigAggrRewrite(src: str, native: bool): str:
         end
     end
     mut out := str.NewBuilder()
-    mut fbuf := Vector {} as Vector<str>
-    mut in_fn := false
-    repeat lines.Len() in i:
-        l := lines.Get(i)
-        if not in_fn and str.StartsWith(l, "define ") and str.EndsWith(l, "{"):
-            in_fn = true
-            fbuf.Push(l)
+    mut copied := 0
+    repeat at_fns.Len() in i:
+        f := at_fns.Get(i)
+        if not f.maybe:
             continue
         end
-        if in_fn:
-            if str.Equals(l, "}"):
-                ba_function(fbuf, fns, fidx, out)
-                str.BufAppend(out, "}\n")
-                fbuf.Free()
-                fbuf = Vector {} as Vector<str>
-                in_fn = false
-            else:
-                fbuf.Push(l)
-            end
-            continue
-        end
-        str.BufAppend(out, l)
-        if i + 1 < lines.Len():
-            str.BufAppend(out, "\n")
-        end
+        str.BufAppend(out, ba_copy(src, copied, f.from - copied))
+        mut fbuf := ba_copy(src, f.from, f.stop - f.from - 1).Split("\n")
+        ba_function(fbuf, fns, fidx, out)
+        fbuf.Free()
+        copied = f.stop
+    end
+    str.BufAppend(out, ba_copy(src, copied, total - copied))
+    if total > 1 and byte_at(src, total - 1) == 125 and byte_at(src, total - 2) == 10:
+        str.BufAppend(out, "\n")
     end
     if ba_find(src, "declare void @llvm.memcpy.p0.p0.i64(", 0) < 0:
         str.BufAppend(out, "\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n")
@@ -1376,13 +1490,15 @@ func BigAggrRewrite(src: str, native: bool): str:
     end
     r := str.BufStr(out)
     str.BufFree(out)
-    fbuf.Free()
+    near.Free()
+    heads.Free()
+    at_fns.Free()
+    cand_hash.Free()
     fns.Free()
     found.Free()
     cand.Free()
     bad.Free()
     fidx.Free()
     names.Free()
-    lines.Free()
     ret r
 end

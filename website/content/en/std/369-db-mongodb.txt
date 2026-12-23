@@ -9,7 +9,7 @@ pkg.intro <<
 <p>This package talks to MongoDB directly: it implements the MongoDB wire protocol in Salam itself, so it needs no <code>libmongoc</code> or any other outside library. Documents are built and read with <a href="/std/encoding/bson/"><code>encoding.bson</code></a>.</p>
 <p>Documents returned to you, such as by <code>FindOne</code>, are yours to <code>Free</code>. Databases and collections are only names and need no freeing.</p>
 
-<h2 id="tutorial">Tutorial: a bookshop in ten steps</h2>
+<h2 id="tutorial">Tutorial: a bookshop in eleven steps</h2>
 <p>The steps below keep the books of a small shop. Each step is a complete program, and the output under it is what it printed against a real MongoDB 8.0. Run them in order, because each step uses the data the earlier ones left behind.</p>
 <p>First start a server. With Docker that is one command:</p>
 <pre class="code" dir="ltr"><code>docker run -d --name bookshop-mongo -p 27017:27017 mongo:8.0</code></pre>
@@ -65,6 +65,10 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <p>Name one or more members in the connection string and add <code>replicaSet</code>; the client finds the rest and follows the primary. It then connects by the names the set itself uses, so those names must be reachable from your machine; to talk to just one server whatever it calls itself, use <code>directConnection=true</code>. <code>Topology</code> shows what it found. <code>With</code> gives the same collection other settings, here reading from a secondary. <code>w=3</code> makes each write wait for all three members, so the read right after it can already see it.</p>
 {{example.db-mongodb-replica}}
 
+<h2 id="transaction">11. Transactions</h2>
+<p>A <em>transaction</em> makes several writes happen together or not at all. Here an order is recorded and a book is taken from the stock; when there is no book left, the order must disappear too. <code>WithTransaction</code> runs a function inside a transaction: return <code>true</code> to commit and <code>false</code> to abort. Transactions need the replica set of the previous step.</p>
+{{example.db-mongodb-transaction}}
+
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
@@ -78,13 +82,20 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <p><strong>Not losing writes.</strong> Before MongoDB 5.0 a write was confirmed by the primary alone, and could be lost when that server died. Add <code>w=majority</code> to the connection string for data that matters. With a member down, creating an index on 4.4 or newer waits until it is back.</p>
 <p><strong>Sharding.</strong> Connect to one or more <code>mongos</code> routers as you would to a single server. The client picks one with a short round trip.</p>
 
+<h2 id="guide-transaction">Guide: sessions and transactions</h2>
+<p><strong>What belongs to a transaction.</strong> Only operations on the databases taken from the session with <code>DB</code>. A collection taken from the client at the same time works outside the transaction and does not see its changes before the commit.</p>
+<p><strong>The function given to <code>WithTransaction</code></strong> may run several times, so it should do nothing that cannot be repeated, such as sending an e-mail. It gets copies of the variables around it, so changing a number inside it does not change the one outside. Check every operation and return <code>false</code> when one fails. It retries for at most two minutes.</p>
+<p><strong>By hand.</strong> With <code>StartTransaction</code> and <code>CommitTransaction</code>, look at the labels of a failure: <code>HasErrorLabel("TransientTransactionError")</code> means the whole transaction can be run again, and <code>UnknownTransactionCommitResult</code> means the commit can be called again. A commit is never applied twice.</p>
+<p><strong>Rules of the server.</strong> A transaction reads from the primary only. Read and write concerns are given to the transaction, not to single operations. A duplicate key or any other refused write ends the transaction. On MongoDB 4.2 a collection must exist before a transaction writes to it. A transaction that changes a document which another open transaction has changed fails at once and can be retried.</p>
+<p><strong>Reading your own writes.</strong> A session is causally consistent unless started with <code>{"causalConsistency": false}</code>: a read through it sees what it wrote before, even from a secondary. That guarantee holds through a failover only with majority read concern and majority write concern (<code>readConcernLevel=majority&amp;w=majority</code> in the address); with weaker ones, a write that the set rolls back can be missing from a later read. A client and its sessions are not safe to share between threads.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
-<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing and failover were also tested on 4.2, 4.4, 6.0 and 7.0.</p>
-<p>This release has no transactions, change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
+<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0.</p>
+<p>This release has no change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
@@ -104,6 +115,16 @@ doc.Client.DB = The database with this name. Nothing is sent to the server, and 
 doc.Client.DefaultDB = The database named in the connection string, or <code>test</code>.
 doc.Client.ListDatabaseNames = The names of all databases. The vector and its strings are yours to free.
 doc.Client.Close = Closes the connection and frees the client, its databases and collections.
+doc.Client.StartSession = Starts a session, for transactions and for reading your own writes. Options: <code>causalConsistency</code>, and the defaults of its transactions.
+doc.Session = A sequence of operations that belong together. Only what is done through its <code>DB</code> is part of it.
+doc.Session.handle = Where the session is remembered inside its client.
+doc.Session.DB = A database whose operations are part of this session and of its transaction.
+doc.Session.StartTransaction = Starts a transaction. Options: <code>readConcern</code>, <code>writeConcern</code>, <code>readPreference</code> and <code>maxCommitTimeMS</code>.
+doc.Session.CommitTransaction = Makes the transaction's changes visible to everyone, all at once. It may be called again when the outcome is unknown.
+doc.Session.AbortTransaction = Throws the transaction's changes away.
+doc.Session.InTransaction = True between the start of a transaction and its end.
+doc.Session.WithTransaction = Runs your function inside a transaction, commits when it returns <code>true</code> and aborts when it returns <code>false</code>, and starts over after a passing failure. The function may run more than once.
+doc.Session.End = Ends the session, aborting a transaction still open. Operations on its databases and collections fail afterwards. End sessions before closing the client.
 doc.Database = One database of the server.
 doc.Database.handle = Where the database is remembered inside its client.
 doc.Database.Name = The database's name. The string is yours to free.
@@ -181,6 +202,16 @@ ex.Client.DB = db-mongodb-Client
 ex.Client.DefaultDB = db-mongodb-Client
 ex.Client.ListDatabaseNames = db-mongodb-Client
 ex.Client.Close = db-mongodb-Client
+ex.Client.StartSession = db-mongodb-Session
+ex.Session = db-mongodb-Session
+ex.Session.handle = db-mongodb-Session
+ex.Session.DB = db-mongodb-Session
+ex.Session.StartTransaction = db-mongodb-Session
+ex.Session.CommitTransaction = db-mongodb-Session
+ex.Session.AbortTransaction = db-mongodb-Session
+ex.Session.InTransaction = db-mongodb-Session
+ex.Session.WithTransaction = db-mongodb-Session
+ex.Session.End = db-mongodb-Session
 ex.Database = db-mongodb-Database
 ex.Database.handle = db-mongodb-Database
 ex.Database.Name = db-mongodb-Database

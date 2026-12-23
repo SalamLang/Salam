@@ -439,21 +439,27 @@ can describe that library in a `salam.toml` beside its source:
 ```toml
 [native.sqlite3]
 pkg-config = "sqlite3"
-source-url = "https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip"
-source-sha256 = "77823cb1..."
-sources = ["sqlite-amalgamation-3460100/sqlite3.c"]
+source-url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip"
+source-sha256 = "1e71ddf9..."
+sources = ["sqlite-amalgamation-3530400/sqlite3.c"]
 cflags = ["-O2", "-DSQLITE_THREADSAFE=1"]
 apt = "libsqlite3-dev"
 brew = "sqlite"
 ```
 
-When a build meets that `link` line it uses the system library if
-pkg-config or the C compiler can find it. Otherwise it downloads the listed
-sources, checks the sha256, compiles them once per compiler and caches the
-objects under `~/.salam/pkg/native/`. With no sources it stops and prints the
-install command for this OS. `salam add db.sqlite` prints that library's status up front
-(it adds nothing to `salam.toml`, since the package is part of the standard library).
-`SALAM_NATIVE=source` or `SALAM_NATIVE=system` forces one way.
+When a build meets that `link` line it links the library statically, so the
+program needs nothing installed where it runs. It takes the first of these that
+works: the copy the compiler carries for that target, the prebuilt archive for
+the target's platform (downloaded from `cdn.salamlang.ir` or GitHub and checked
+against its sha256), or the listed sources compiled once per compiler. Both are
+cached under `~/.salam/pkg/native/`. The system library is the last resort.
+It is the first choice with `prefer = "system"` in the entry, with
+`SALAM_NATIVE=system`, and on the systems listed in `system-on`: SQLite says
+`system-on = ["macos"]`, since every Mac has it. With none of these it stops and prints the install
+command for this OS. `salam add db.sqlite` prints that library's status up
+front (it adds nothing to `salam.toml`, since the package is part of the
+standard library). `SALAM_NATIVE=source` skips the prebuilt archives and
+`SALAM_NATIVE=offline` never downloads.
 
 ### 📚 Building a library
 

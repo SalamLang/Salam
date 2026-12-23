@@ -109492,6 +109492,7 @@ import encoding.bson
 struct _Cursor:
 pub client: void* = null
 pub server: void* = null
+pub dials: i64 = 0
 pub session: void* = null
 pub transaction: i64 = 0
 pub db: str = ""
@@ -109551,7 +109552,7 @@ end
 pub func Close():
 state := this.handle as _Cursor*
 if state == null: ret end
-if state[0].id != 0:
+if state[0].id != 0 and _same_link(state[0].client as _Client*, state[0].server, state[0].dials):
 command := bson.New().Add("killCursors", state[0].coll)
 command.OpenArray("cursors").Push(state[0].id).Close()
 _send_to(
@@ -109595,6 +109596,8 @@ batch_size = batch_size
 _adopt(client)
 if _run(client, db, command):
 state[0].server = client[0].used
+used := client[0].used as _Server*
+if used != null: state[0].dials = used[0].dials end
 state[0].session = client[0].active
 session := client[0].active as _Session*
 if session != null and session[0].state == _IN_PROGRESS:
@@ -109611,6 +109614,11 @@ client := state[0].client as _Client*
 session := state[0].session as _Session*
 if session != null and session[0].ended:
 _fail(state[0].fault, "the session has ended")
+state[0].id = 0
+ret false
+end
+if not _same_link(client, state[0].server, state[0].dials):
+_fail(state[0].fault, "the connection of this cursor was lost")
 state[0].id = 0
 ret false
 end
@@ -111387,7 +111395,8 @@ if client[0].closed or session == null or session[0].pinned == null:
 ret _select(client, mode, tags, staleness)
 end
 s := session[0].pinned as _Server*
-if s[0].conn == null or not (s[0].conn as _Conn*)[0].open: _probe(client, s) end
+stale := client[0].opts.load_balanced and s[0].kind == _UNKNOWN
+if s[0].conn == null or not (s[0].conn as _Conn*)[0].open or stale: _probe(client, s) end
 if s[0].conn == null or s[0].kind == _UNKNOWN:
 session[0].pinned = null
 _fail(client[0].fault, "the mongos of this transaction cannot be reached")
@@ -111938,7 +111947,7 @@ end
 ret true
 end
 func _rescan_srv(client: _Client*):
-if not client[0].opts.srv or sync.NowMs() < client[0].srv_next: ret end
+if not client[0].opts.srv or client[0].opts.load_balanced or sync.NowMs() < client[0].srv_next: ret end
 if not _is_sharded(client): ret end
 mut problem := ""
 suffix := _srv_suffix(client[0].opts, client[0].opts.srv_name, problem)
@@ -112008,6 +112017,7 @@ pub cluster: bool = false
 pub pipeline: bson.Doc = bson.Doc {}
 pub options: bson.Doc = bson.Doc {}
 pub server: void* = null
+pub dials: i64 = 0
 pub session: void* = null
 pub wire: int = 0
 pub source: str = ""
@@ -112197,6 +112207,7 @@ stream[0].server = client[0].used
 stream[0].session = client[0].active
 s := stream[0].server as _Server*
 stream[0].wire = s[0].conn != null ? (s[0].conn as _Conn*)[0].wire : 0
+stream[0].dials = s[0].dials
 _stream_batch(stream, "cursor.firstBatch")
 full := stream[0].reply.Get("cursor.ns").AsString()
 dot := str.IndexOf(full, ".")
@@ -112219,6 +112230,10 @@ end
 func _kill_stream(stream: _Stream*):
 if stream[0].id == 0: ret end
 client := (stream[0].ns as _Ns*)[0].client as _Client*
+if not _same_link(client, stream[0].server, stream[0].dials):
+stream[0].id = 0
+ret
+end
 command := bson.New().Add("killCursors", stream[0].source)
 command.OpenArray("cursors").Push(stream[0].id).Close()
 mut before := _Fault {}
@@ -112256,6 +112271,13 @@ _fail(stream[0].fault, "the session has ended")
 stream[0].id = 0
 stream[0].over = true
 ret false
+end
+if not _same_link(client, stream[0].server, stream[0].dials):
+stream[0].id = 0
+if not _open_stream(stream, true): ret false end
+_clear_fault(stream[0].fault)
+_clear_fault(client[0].fault)
+ret true
 end
 command := bson.New().Add("getMore", stream[0].id).Add("collection", stream[0].source)
 batch := _stream_option(stream, "batchSize")
@@ -112378,6 +112400,7 @@ pub mechanisms: bson.Doc = bson.Doc {}
 pub authenticated: bool = false
 pub sessions: bool = false
 pub removed: bool = false
+pub dials: i64 = 0
 pub rtt: i64 = -1
 pub last_write: i64 = 0
 pub last_update: i64 = 0
@@ -112421,8 +112444,9 @@ if SALAM_OS_MAC: ret "Darwin" end
 ret "Linux"
 end
 func _hello_command(o &: _Options, first: bool): bson.Doc:
-hello := bson.New().Add("isMaster", 1).Add("helloOk", true)
+hello := bson.New().Add(o.load_balanced ? "hello" : "isMaster", 1).Add("helloOk", true)
 if not first: ret hello end
+if o.load_balanced: hello.Add("loadBalanced", true) end
 hello.Open("client")
 if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close() end
 hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.1").Close()
@@ -112577,6 +112601,12 @@ mem.Free(name as void*)
 end
 end
 end
+func _same_link(client: _Client*, server: void*, dials: i64): bool:
+if not client[0].opts.load_balanced: ret true end
+s := server as _Server*
+if s == null or s[0].conn == null: ret false end
+ret s[0].dials == dials and (s[0].conn as _Conn*)[0].open
+end
 func _probe(client: _Client*, s: _Server*):
 s[0].retry_after = sync.NowMs() + _BACKOFF_MS as i64
 fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
@@ -112589,7 +112619,12 @@ _hang_up(dialled)
 ret
 end
 s[0].conn = dialled as void*
+s[0].dials++
 s[0].rtt = -1
+else client[0].opts.load_balanced:
+s[0].kind = _MONGOS
+s[0].retry_after = 0
+ret
 end
 c := s[0].conn as _Conn*
 rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.connect_ms)
@@ -112619,6 +112654,16 @@ end
 s[0].retry_after = 0
 _describe(s, reply)
 if fresh: _negotiate(c, client[0].opts, reply) end
+if client[0].opts.load_balanced:
+if not reply.Has("serviceId"):
+_fail(s[0].fault, "the server does not support load balancing mode")
+_forget(s)
+ret
+end
+s[0].kind = _MONGOS
+s[0].sessions = true
+ret
+end
 wanted := client[0].opts.replica_set
 if wanted.Len() > 0 and s[0].set_name != wanted:
 _fail(s[0].fault, s[0].address + " is not a member of replica set " + wanted)
@@ -113499,7 +113544,11 @@ end
 end
 _parse_query(o, query, problem)
 if problem.Len() == 0: _finish_srv(o, problem) end
-if o.load_balanced: _complain(problem, "loadBalanced is not supported") end
+if o.load_balanced:
+if o.hosts.Len() > 1: _complain(problem, "loadBalanced needs exactly one host") end
+if o.replica_set.Len() > 0: _complain(problem, "replicaSet cannot be used with loadBalanced") end
+if o.direct: _complain(problem, "directConnection=true cannot be used with loadBalanced") end
+end
 if o.auth_source.Len() == 0:
 external := _is_external(o.mechanism)
 mut source := o.database

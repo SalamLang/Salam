@@ -8,6 +8,23 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include irb "../irb/irb.salam"
 
+// unit_of_lambda gives the file a lambda belongs to. One that is the value of a
+// field or a global is written outside the function that asks for it first.
+func unit_of_lambda(v &: Lv, a &: at.Ast, n: int): str:
+    if not v.mark_units:
+        ret ""
+    end
+    file := at.At(a, n).src_file
+    line := at.At(a, n).begin_line
+    f := at.Get(a, v.fn_node)
+    if v.fn_node != 0 and str.Equals(f.src_file, file) and line >= f.begin_line and (
+        line <= f.end_line or f.end_line == (0 as u32)
+    ):
+        ret v.cur_unit
+    end
+    ret file
+end
+
 func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     node := at.Get(a, n)
     if str.Len(node.name) > 0:
@@ -18,6 +35,9 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     name := "salam_lambda_" + co.I64Toa(idx as i64)
     envty := "%lam." + co.I64Toa(idx as i64) + ".env"
     at.SetName(a, n, name)
+    v.lam_nodes.Push(n)
+    saved_unit := v.cur_unit
+    v.cur_unit = unit_of_lambda(v, a, n)
     rts := func_ret(node.type_str)
     ncap := at.Captures(a, node.ext).Len()
 
@@ -175,6 +195,7 @@ func emit_lambda(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     v.match_result_ptr = saved_mres
     v.match_result_ts = saved_mts
     v.match_merge_block = saved_mmerge
+    v.cur_unit = saved_unit
 end
 
 func fp_text(vtext: str): str:
@@ -435,8 +456,10 @@ func emit_globals(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int):
                 if dn.a != 0:
                     gv.init = dn.a
                     v.gdefer.Push(v.globals.Len())
+                    v.gdefer_of.Push(program)
                 else dn.kind == at.AST_VAR_DECL and lv_needs_str_fill(v, s, a, ts, 0):
                     v.gdefer.Push(v.globals.Len())
+                    v.gdefer_of.Push(program)
                 end
             end
             irb.GlobalDef(
@@ -729,6 +752,34 @@ func touch_pkg_named(v &: Lv, s &: sm.Sema, a &: at.Ast, pkgname: str):
             ret
         end
     end
+end
+
+// globals_in_load_order puts the globals that get their value at the start in
+// the order their packages were loaded, which is imports first, and those of
+// the program itself last. Code generation reaches packages in another order.
+func globals_in_load_order(v &: Lv, s &: sm.Sema):
+    mut taken := Vector {} as Vector<bool>
+    repeat v.gdefer.Len():
+        taken.Push(false)
+    end
+    mut out := Vector {} as Vector<int>
+    repeat sm.PackageCount(s) + 1 in p:
+        last := p == sm.PackageCount(s)
+        pk := last ? 0 : sm.PackageAt(s, p)
+        if pk == 0 and not last:
+            continue
+        end
+        decl := last ? 0 : sm.SymAt(s, pk).decl
+        each i, gi in v.gdefer:
+            if not taken.Get(i) and (last or v.gdefer_of.Get(i) == decl):
+                taken.Set(i, true)
+                out.Push(gi)
+            end
+        end
+    end
+    taken.Free()
+    v.gdefer.Free()
+    v.gdefer = out
 end
 
 func emit_global_inits(v &: Lv, s &: sm.Sema, a &: at.Ast):

@@ -1,0 +1,320 @@
+package llvmgen
+
+import str
+
+include co "../sal_core.salam"
+include irb "../irb/irb.salam"
+include at "../ast.salam"
+include lg "../logger.salam"
+include sm "../semantic/semantic.salam"
+
+// A dev server compiles the same std functions on every save. Its helper
+// generates them once, and each build forked from it goes on from there.
+
+const READY_PARTS := 15
+
+mut g_ready := Lv {}
+mut g_ready_plan := ""
+mut g_ready_nodes := 0
+mut g_ready_on := false
+
+func lv_setup(v &: Lv, lgr: lg.Logger, module_name: str, entry: str, opts: Options):
+    v.log = lgr
+    v.module = module_name
+    v.entry = str.Len(entry) > 0 ? entry : "main"
+    v.ok = true
+    v.ib.debug = opts.debug_info
+    v.dwarf_version = opts.dwarf_version == 4 ? 4 : 5
+    v.safe = not opts.release
+    v.triple = opts.target_triple
+    v.div_check = v.safe or not div_traps(v.triple)
+    v.freestanding = TargetIsFreestanding(v.triple)
+    v.lib_mode = opts.lib_mode
+    v.protect = opts.protect and not v.freestanding
+    v.exports = opts.exports
+    v.libc_salam = str.Equals(opts.libc, "salam")
+    v.libc_glibc = resolve_glibc(v.triple) and not v.libc_salam
+    v.ptr_bits = target_ptr_bits_of(v.triple)
+    v.usize = v.ptr_bits == 32 ? "i32" : "i64"
+    v.optsize = opts.opt_level == LV_OPT_OS or opts.opt_level == LV_OPT_OZ
+    v.minsize = opts.opt_level == LV_OPT_OZ
+    v.cold_size = opts.cold_size
+    v.fp_contract = opts.fp_contract
+    v.fast_math = opts.fast_math
+    v.mark_units = opts.mark_units
+    v.jit = opts.output_mode == LV_OUT_JIT
+    v.hw_on = not opts.no_hw
+end
+
+func lv_header(v &: Lv):
+    mut mtriple := v.triple
+    if str.Len(mtriple) == 0:
+        mtriple = host_module_triple()
+    end
+    irb.ModuleHeader(v.ib, v.module, mtriple, datalayout(v.triple))
+end
+
+// lv_essentials generates what every program has: core and the C library.
+func lv_essentials(v &: Lv, s &: sm.Sema, a &: at.Ast):
+    mut core_pk := 0
+    mut p := 0
+    until p < sm.PackageCount(s) and core_pk == 0:
+        pk := sm.PackageAt(s, p)
+        if pk != 0:
+            py := sm.SymAt(s, pk)
+            if py.kind == sm.SYM_PACKAGE and str.Equals(py.name, "core"):
+                core_pk = pk
+            end
+        end
+        p++
+    end
+    if core_pk != 0 and s.prelude_err != 0:
+        touch_pkg(v, s, a, core_pk)
+    end
+    if core_pk != 0 and sm.SymAt(s, core_pk).members != 0:
+        cmembers := sm.SymAt(s, core_pk).members
+        repeat (v.safe or co.KeepsOvf() ? 10 : 4) in ri:
+            fs := sm.LookupLocal(s, cmembers, k_lv_rt_essentials[ri])
+            if fs != 0:
+                fsym := sm.SymAt(s, fs)
+                if fsym.kind == sm.SYM_FUNC and fsym.overloads.Len() > 0:
+                    sigid := fsym.overloads.Get(0)
+                    d := sm.SigAt(s, sigid).decl
+                    mut skip := false
+                    if d != 0:
+                        dn := at.Get(a, d)
+                        if dn.is_extern and dn.a == 0:
+                            skip = true
+                        end
+                    end
+                    if not skip:
+                        ensure_fn(v, s, a, d, 0, cmembers)
+                    end
+                end
+            end
+        end
+    end
+    repeat k_lv_prologue_externs.Len() in pe:
+        mut pe_owner := 0
+        pe_sig := body_sig_for(s, a, k_lv_prologue_externs[pe], pe_owner)
+        if pe_sig >= 0:
+            ensure_fn(v, s, a, sm.SigAt(s, pe_sig).decl, 0, sm.SymAt(s, pe_owner).members)
+        end
+    end
+    if v.libc_salam:
+        root_libc(v, s, a)
+    end
+end
+
+func lv_darwin_syms(v &: Lv, a &: at.Ast):
+    g_lv_inode64 = target_is_macos_x64(crash_triple(v))
+    g_lv_own_syms.Clear()
+    repeat at.Count(a) - 1 in ni:
+        n := at.Get(a, ni + 1)
+        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0 and co.IsDarwinInode64(n.name):
+            g_lv_own_syms.Push(n.name)
+        end
+    end
+end
+
+// ready_call notes that the function being generated needs this one.
+func ready_call(v &: Lv, needed: int):
+    if v.mark_units and v.fn_at >= 0:
+        v.call_from.Push(v.fn_at)
+        v.call_to.Push(needed)
+    end
+end
+
+// ready_names lists the std functions that can be generated without the program.
+// One made for a type, such as a JSON decoder, takes its package from the code
+// that asks for it first, so what needs one of those has to wait for a build.
+func ready_names(v &: Lv): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if v.std_made.Len() == 0:
+        ret out
+    end
+    mut waits := Vector {} as Vector<bool>
+    repeat v.emitted.names.Len():
+        waits.Push(false)
+    end
+    each d in v.derived:
+        waits.Set(d, true)
+    end
+    mut more := v.derived.Len() > 0
+    until more:
+        more = false
+        each i, needed in v.call_to:
+            from := v.call_from.Get(i)
+            if waits.Get(needed) and not waits.Get(from):
+                waits.Set(from, true)
+                more = true
+            end
+        end
+    end
+    each m in v.std_made:
+        if not waits.Get(m):
+            out.Push(v.emitted.names.Get(m))
+        end
+    end
+    waits.Free()
+    ret out
+end
+
+func ready_flag(b: bool): str:
+    ret b ? "\t1" : "\t0"
+end
+
+// ready_plan names all that std code depends on besides std itself. It is empty
+// for a build that never starts from generated code.
+func ready_plan(v &: Lv, s &: sm.Sema, opts: Options): str:
+    if not v.mark_units or v.ib.debug or v.lib_mode or v.protect or v.jit or v.freestanding or
+        v.exports.Len() > 0 or sm.MemDebug(s) or sm.BenchMem(s) or opts.output_mode != LV_OUT_EXEC:
+        ret ""
+    end
+    ret co.ShortBaseOf(sm.GetStdlibRoot() + "/core") + "\t" + v.module + "\t" + v.entry + "\t" + v.triple + "\t" + opts.libc + "\t" + opts.opt_level +
+        ready_flag(opts.release) + ready_flag(opts.cold_size) + ready_flag(opts.fp_contract) +
+        ready_flag(opts.fast_math) + ready_flag(opts.no_hw) + ready_flag(v.single_threaded) +
+        ready_flag(v.out_locked) + ready_flag(co.NoOvf()) + ready_flag(co.KeepsOvf())
+end
+
+// ready_fits reports a module that can start from the generated std. A program
+// with a C symbol of its own can replace one that std calls, so it cannot.
+func ready_fits(a &: at.Ast, plan: str): bool:
+    if str.Len(plan) == 0 or not str.Equals(plan, g_ready_plan):
+        ret false
+    end
+    repeat at.Count(a) - g_ready_nodes in i:
+        n := at.At(a, g_ready_nodes + i)
+        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+// ready_take starts a module from the generated std. If that does not fit, the
+// lambdas in std lose the names they got, or they count as generated already.
+func ready_take(v &: Lv, a &: at.Ast, plan: str): bool:
+    if not g_ready_on or str.Len(g_ready_plan) == 0:
+        ret false
+    end
+    if not ready_fits(a, plan):
+        each n in g_ready.lam_nodes:
+            at.SetName(a, n, "")
+        end
+        ret false
+    end
+    log := v.log
+    v = g_ready
+    v.log = log
+    v.sites = NwSites {}
+    v.plain_found = LvFound {}
+    v.mangled_found = LvFound {}
+    v.scope_ix = HashMap {} as HashMap<int, int>
+    v.sig_ix = Vector {} as Vector<int>
+    ret true
+end
+
+// ready_make_in generates the wanted functions of one scope of a std package.
+// The globals of the package come first, or a name finds those of another one.
+func ready_make_in(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, pk: int, sc: int, owner: int, wanted: HashMap<str, bool>
+):
+    home := sm.SymAt(s, pk).members
+    each id in sm.ScopeAt(s, sc).symbols:
+        sy := sm.SymAt(s, id)
+        if sy.kind != sm.SYM_FUNC and sy.kind != sm.SYM_METHOD:
+            if owner == 0 and sy.kind == sm.SYM_STRUCT and sy.members != 0:
+                ready_make_in(v, s, a, pk, sy.members, id, wanted)
+            end
+            continue
+        end
+        each sig in sy.overloads:
+            d := sm.SigAt(s, sig).decl
+            if d == 0 or at.At(a, d).kind != at.AST_FUNC_DEF or at.At(a, d).a == 0 or
+                sm.BodySkipped(s, d):
+                continue
+            end
+            saved := v.pkg_scope
+            v.pkg_scope = home
+            name := at.At(a, d).is_extern ? sy.name : mangle(
+                v, s, owner != 0 ? owner_key(s, owner) : "", sy.name, sig
+            )
+            v.pkg_scope = saved
+            if wanted.Has(name):
+                touch_pkg(v, s, a, pk)
+                ensure_fn(v, s, a, d, owner, home)
+            end
+        end
+    end
+end
+
+func ready_make(
+    s &: sm.Sema, a &: at.Ast, plan: str, parts: Vector<str>, wanted: HashMap<str, bool>
+):
+    mut o := OptionsDefault()
+    o.target_triple = parts.Get(3)
+    o.libc = parts.Get(4)
+    o.opt_level = str.ToInt(parts.Get(5))
+    o.release = str.Equals(parts.Get(6), "1")
+    o.cold_size = str.Equals(parts.Get(7), "1")
+    o.fp_contract = str.Equals(parts.Get(8), "1")
+    o.fast_math = str.Equals(parts.Get(9), "1")
+    o.no_hw = str.Equals(parts.Get(10), "1")
+    o.output_mode = LV_OUT_EXEC
+    o.mark_units = true
+    mut v := new_lv0()
+    lv_setup(v, lg.New(lg.LOG_ERROR, false), parts.Get(1), parts.Get(2), o)
+    v.single_threaded = str.Equals(parts.Get(11), "1")
+    v.out_locked = str.Equals(parts.Get(12), "1")
+    lv_darwin_syms(v, a)
+    if not str.Equals(ready_plan(v, s, o), plan):
+        free_lv(v)
+        ret
+    end
+    lv_header(v)
+    emit_prologue(v, a)
+    lv_essentials(v, s, a)
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk != 0 and sm.SymAt(s, pk).members != 0:
+            ready_make_in(v, s, a, pk, sm.SymAt(s, pk).members, 0, wanted)
+        end
+    end
+    if not v.ok or str.Len(v.unchecked) > 0 or v.derived.Len() > 0:
+        each n in v.lam_nodes:
+            at.SetName(a, n, "")
+        end
+        free_lv(v)
+        ret
+    end
+    g_ready = v
+    g_ready_plan = plan
+    g_ready_nodes = at.Count(a)
+end
+
+pub func ReadyFree():
+    if str.Len(g_ready_plan) > 0:
+        free_lv(g_ready)
+    end
+    g_ready_plan = ""
+    g_ready_on = false
+end
+
+// ReadyUse tells the next module whether it is built on the tree that the
+// generated std belongs to.
+pub func ReadyUse(wanted: bool):
+    g_ready_on = wanted
+end
+
+// ReadyMake generates the std functions the last build had, for the next one.
+// File names in std are cut as that build cut them: it ran in another folder.
+pub func ReadyMake(s &: sm.Sema, a &: at.Ast, plan: str, wanted: HashMap<str, bool>):
+    parts := str.Split(plan, "\t")
+    if parts.Len() != READY_PARTS:
+        ret
+    end
+    co.SetShortBase(parts.Get(0))
+    ready_make(s, a, plan, parts, wanted)
+    co.ForgetShortBase()
+end

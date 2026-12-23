@@ -4541,6 +4541,86 @@ func sf_wrap_chain(s &: Sema, a &: at.Ast, nid: int):
     end
 end
 
+func sf_handed_piece(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int): bool:
+    name := at.At(a, r).name
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, name, decls)
+    mut decl := 0
+    each d in decls:
+        if su_in_scope(a, pm, d, r):
+            decl = decl == 0 ? d : -1
+        end
+    end
+    decls.Free()
+    if decl <= 0 or at.At(a, decl).is_mut or not sf_fresh_init(s, a, body, at.At(a, decl).a):
+        ret false
+    end
+    home := su_parent(pm, decl)
+    if sf_declared(a, home, name) != 1:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, home, name, refs)
+    mut ok := true
+    each q in refs:
+        if su_in_lambda(a, pm, q) or (q != r and su_classify(s, a, pm, q) != SU_READ):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func sf_only_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    each r in refs:
+        c := su_classify(s, a, pm, r)
+        if su_in_lambda(a, pm, r) or (c != SU_READ and c != SU_RET):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func sf_dup_handed(s &: Sema, a &: at.Ast, body: int):
+    mut sets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_ASSIGN, sets)
+    mut hits := Vector {} as Vector<int>
+    each st in sets:
+        n := at.At(a, st)
+        if n.op != tok.TK_ASSIGN or n.a == 0 or n.b == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER or
+            at.KindOf(a, n.b) != at.AST_IDENTIFIER or not str.Equals(at.At(a, n.a).type_str, "str") or
+            not str.Equals(at.At(a, n.b).type_str, "str"):
+            continue
+        end
+        if su_local_init(a, body, at.At(a, n.a).name) != 0:
+            hits.Push(st)
+        end
+    end
+    sets.Free()
+    if hits.Len() > 0:
+        mut pm := HashMap {} as HashMap<int, int>
+        su_par_build(a, body, 0, pm)
+        each h in hits:
+            rhs := at.At(a, h).b
+            if sf_only_read(s, a, pm, body, at.At(a, at.At(a, h).a).name) and
+                sf_handed_piece(s, a, pm, body, rhs):
+                copy := sf_dup(s, a, rhs)
+                mut hv := at.Get(a, h)
+                hv.b = copy
+                at.Put(a, h, hv)
+            end
+        end
+        pm.Free()
+    end
+    hits.Free()
+end
+
 func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     g_sf_refs.Clear()
     repeat at.ChildCount(a, owner) in p:
@@ -4700,6 +4780,10 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     if body == 0:
         ret
     end
+    SuSoft(true)
+    SuGrownDup(s, a, fnid, body)
+    sf_dup_handed(s, a, body)
+    SuSoft(false)
     SuElemDup(s, a, fnid, body)
     sf_dup_joined(s, a, body)
     sf_wrap_chain(s, a, body)
@@ -4712,7 +4796,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     of_report_containers(s, a, body)
     su_cache_end()
     SuWide(true)
+    SuSoft(true)
     sf_run(s, a, fnid, fnid, body)
+    SuSoft(false)
     su_cache_begin()
     sf_report_unfreed(s, a, fnid, body)
     su_cache_end()
@@ -4726,7 +4812,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
         s.sf_lams.Put(lam, 1)
         lb := at.At(a, lam).a
         if lb != 0 and at.KindOf(a, lb) == at.AST_BLOCK:
+            SuSoft(true)
             sf_run(s, a, fnid, lam, lb)
+            SuSoft(false)
         end
     end
     lams.Free()

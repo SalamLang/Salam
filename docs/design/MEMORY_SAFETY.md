@@ -1,7 +1,7 @@
 # Strict memory safety
 
-Status: **phase 1, opt-in**. `--ownership=strict` enforces rules 3, 4 and 8
-below, and `--ownership=strict-report` shows the same findings as warnings.
+Status: **phases 1, 3 and 4, opt-in**. `--ownership=strict` enforces rules 3, 4,
+6, 7 and 8 below, and `--ownership=strict-report` shows the same findings as warnings.
 The promise in this document is the goal of all phases together. Strict mode
 does not give it yet; see [What strict mode does today](#what-strict-mode-does-today).
 [OWNERSHIP.md](OWNERSHIP.md) describes the checks that always run.
@@ -80,19 +80,52 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 | E491 | a reference that is stored, captured, or returned from the wrong place |
 | E492 | a reference or element used after its container may change or free it |
 | E493 | one value given twice to a call that changes it |
+| E494 | an index, slice, `Pop`, `First` or `Last` that may be out of range |
+| E495 | state that a task and other code can use at the same time |
+
+### Indices
+
+The proof comes from the value ranges in `compiler/semantic/sema_range.salam`.
+The same pass also gives the ordinary range warnings, where a wrong guess only
+costs a missed warning. In strict mode it has to be right, so there it also
+forgets what it knows when a call, a write through a pointer, a lambda or a
+global may have changed the container. When it gives up on a function, every
+index in that function is rejected.
+
+These forms are proven: `each`, `repeat v.Len() in i`, a guard such as
+`if i >= 0 and i < v.Len()`, an early return for the opposite case, `i + 1` or
+`i - 1` after its own guard, and `n % k` with a known sign. `v.GetOr(i, x)`
+needs no proof.
+
+A guard has to be in the function that reads the element. The compiler does not
+yet infer what a private function requires from its callers.
+
+The checks inside `std` containers also stay on with `--release`, because `std`
+is trusted code. The checks in your own code are left out there, since they are
+proven. That includes your own `@trusted` functions.
+
+The signed overflow traps stay on with `--release`, and
+`--no-overflow-trap` is refused, because a proof about `i + 1` is false once the
+sum wraps.
+
+### Tasks
+
+A task is a lambda or function given to `spawn` or to a function in `std/pool`
+or `std/thread`. It may not reach a global that can change, and what it captures
+may not change until `pool.GoWait()` or a similar wait. A call that waits by
+itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
 - leaks, and two struct copies that free the same field (phase 2);
 - an element stored in a field, a global or a new struct, and used after its
   container is freed (phase 2);
-- data races (phase 3);
-- indices that are not proven, which still panic at runtime, or go unchecked
-  with `--release` (phase 4);
+- a function value or `dyn` method that keeps its argument (rest of phase 3);
+- data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;
 - `std/`, which is trusted, and the frees that the compiler inserts itself;
-- the code generated for pages, which is recognised by the names `salamWs*` and
-  `__salam_ro_*`, so user code should not use those names.
+- the code generated for pages, which is recognised by the names `salamWs*`,
+  `__salam_ws_*` and `__salam_ro_*`, so user code should not use those names.
 
 ## Phases
 

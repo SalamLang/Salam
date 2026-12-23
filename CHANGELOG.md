@@ -27,7 +27,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The C backend no longer fails with `redefinition of ...` when a function declares a local with the same name as one of its parameters, which broke `device.transfer` desktop builds on Linux.
 
-- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once.
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops.
 
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 

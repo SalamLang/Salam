@@ -17,12 +17,29 @@ import conv
 import mem
 import str
 
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    import sync
+end
+
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    extern:
+        func pthread_self(): usize
+    end
+end
+
 @en "MIGRATION_TABLE"
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
 
-mut _migration_error := ""
-mut _migration_warning := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+mut _warnings := HashMap {} as HashMap<i64, str>
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    mut _report_mu := sync.NewMutex()
+else:
+    mut _report_held := 0
+end
 
 @en "Migration"
 @fa "مهاجرت"
@@ -51,6 +68,44 @@ pub struct Migrator:
     @fa "جدول"
     pub table: str = ""
 end
+
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    func _who(): i64: ret pthread_self() as i64 end
+else:
+    func _who(): i64: ret 0 end
+end
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    func _report_lock(): sync.Lock(_report_mu) end
+
+    func _report_unlock(): sync.Unlock(_report_mu) end
+else:
+    func _report_lock(): _report_held++ end
+
+    func _report_unlock(): _report_held-- end
+end
+
+func _put_report(reports &: HashMap<i64, str>, text: str):
+    _report_lock()
+    defer _report_unlock()
+    id := _who()
+    if reports.Has(id):
+        mem.Free(reports.Get(id) as void*)
+        reports.Remove(id)
+    end
+    if str.Len(text) > 0: reports.Put(id, str.Clone(text)) end
+end
+
+func _report_of(reports &: HashMap<i64, str>): str:
+    _report_lock()
+    defer _report_unlock()
+    id := _who()
+    if not reports.Has(id): ret str.Clone("") end
+    ret str.Clone(reports.Get(id))
+end
+
+func _set_error(text: str): _put_report(_errors, text) end
 
 func _TrimSpace(s: str): str:
     mut start := 0
@@ -247,10 +302,12 @@ func _SchemaCount(stmts: Vector<str>, upto: int): int:
 end
 
 func _Warn(text: str):
-    if _migration_warning != "":
-        _migration_warning += "\n"
+    mut all := _report_of(_warnings)
+    if all != "":
+        all += "\n"
     end
-    _migration_warning += text
+    all += text
+    _put_report(_warnings, all)
 end
 
 func _Blocked(m: Migrator, c: dyn Connection): bool:
@@ -259,9 +316,9 @@ func _Blocked(m: Migrator, c: dyn Connection): bool:
     end
     v := StartedVersion(m, c)
     if v > 0:
-        _migration_error = "migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+        _set_error("migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
             v as i64
-        ) + ")"
+        ) + ")")
         ret true
     end
     ret false
@@ -290,7 +347,7 @@ func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<
         ) + ", CURRENT_TIMESTAMP)"
     )
     if marker != 0:
-        _migration_error = c.Error()
+        _set_error(c.Error())
         ret false
     end
     mut run := Vector {} as Vector<str>
@@ -305,18 +362,18 @@ func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<
     if ok:
         ret true
     end
-    msg := str.Clone(_migration_error)
+    msg := _report_of(_errors)
     defer mem.Free(msg as void*)
     done := failed > 0 ? _SchemaCount(stmts, failed < steps ? failed : steps) : 0
     if done > 0:
-        _migration_error = msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
+        _set_error(msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
             step.version as i64
         ) + " stays marked as started. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
             step.version as i64
-        ) + ")"
+        ) + ")")
     else:
         c.Exec("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
-        _migration_error = msg
+        _set_error(msg)
     end
     ret false
 end
@@ -348,16 +405,16 @@ func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
     failed = -1
     t := c.Begin()
     if not t.Ok():
-        _migration_error = c.Error()
+        _set_error(c.Error())
         _release(t)
         ret false
     end
     mut i := 0
     until i < stmts.Len():
         if t.Exec(stmts.Get(i)) != 0:
-            _migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
+            _set_error("statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
                 i
-            )
+            ))
             failed = i
             t.Rollback()
             _release(t)
@@ -367,7 +424,7 @@ func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
     end
     done := t.Commit() == 0
     if not done:
-        _migration_error = c.Error()
+        _set_error(c.Error())
     end
     _release(t)
     ret done
@@ -442,7 +499,7 @@ func _Lock(m: Migrator, c: dyn Connection): bool:
         QueryInt(c, "SELECT pg_advisory_lock(" + conv.FormatInt(_LockKey(m)) + ")")
     else kind == MYSQL:
         if QueryInt(c, "SELECT GET_LOCK(" + c.Quote(_LockName(m)) + ", 60)") != 1:
-            _migration_error = "could not get the migration lock"
+            _set_error("could not get the migration lock")
             ret false
         end
     end
@@ -516,7 +573,7 @@ end
 
 @en "MigrationError"
 @fa "خطای مهاجرت"
-pub func MigrationError(): str: ret str.Clone(_migration_error) end
+pub func MigrationError(): str: ret _report_of(_errors) end
 
 @en "NewMigrator"
 @fa "مهاجرت گر جدید"
@@ -692,7 +749,7 @@ end
 
 @en "MigrationWarning"
 @fa "هشدار مهاجرت"
-pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
+pub func MigrationWarning(): str: ret _report_of(_warnings) end
 
 @en "SchemaVersion"
 @fa "نسخه طرح‌واره"
@@ -737,8 +794,8 @@ end
 @en "MigrateUp"
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
-    _migration_error = ""
-    _migration_warning = ""
+    _set_error("")
+    _put_report(_warnings, "")
     EnsureTable(m, c)
     if not _Lock(m, c):
         ret 0
@@ -761,8 +818,8 @@ end
 @en "MigrateTo"
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
-    _migration_error = ""
-    _migration_warning = ""
+    _set_error("")
+    _put_report(_warnings, "")
     EnsureTable(m, c)
     if not _Lock(m, c):
         ret 0

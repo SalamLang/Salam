@@ -402,7 +402,7 @@ salam migrate: say what to do: up, down, status or diff
 
 ### Steps from your models {#migrate-diff}
 
-When `salam.toml` has a `[db]` `dialect` and structs carry `table = "..."`, `salam migrate diff add_bio` compares them with the schema your migrations build and writes `migrations/NNN_add_bio.sql` with its `.down.sql`. It opens no database and applies nothing: read the files, then run `salam migrate up`. A change that cannot be undone, such as a dropped table, gets no `.down.sql`. The folder is the current one or a second argument.
+When `salam.toml` has a `[db]` `dialect` and structs carry `table = "..."`, `salam migrate diff add_bio` compares them with the schema your migrations build and writes `migrations/NNN_add_bio.sql` with its `.down.sql`. It opens no database and applies nothing: read the files, then run `salam migrate up`. A change that cannot be undone, such as a dropped table, gets no `.down.sql`. The folder is the current one or a second argument. On SQLite, a change that needs the table to be rebuilt keeps its rows, and `diff` refuses it when the migrations hold a trigger, view or `CHECK` that would be lost.
 
 In such a project `salam new model Order` writes `models/order.salam` with a table, and `salam new query orders` writes an empty `queries/orders.sql` to fill in. A console program includes its model files itself; the command prints the line.
 

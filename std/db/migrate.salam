@@ -32,6 +32,8 @@ end
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
 
+const REBUILD_MARK := "-- salam: rebuild"
+
 mut _errors := HashMap {} as HashMap<i64, str>
 mut _warnings := HashMap {} as HashMap<i64, str>
 
@@ -324,10 +326,64 @@ func _Blocked(m: Migrator, c: dyn Connection): bool:
     ret false
 end
 
-func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<str>, steps: int): bool:
+func _WantsRebuild(text: str): bool:
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    each line in lines:
+        if str.Equals(_TrimSpace(line), REBUILD_MARK):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _Violations(c: dyn Connection): int:
+    r := c.Query("PRAGMA foreign_key_check")
+    mut n := -1
+    if r.Ok():
+        n = 0
+        until r.Next():
+            n++
+        end
+        r.Close()
+    end
+    _release(r)
+    ret n
+end
+
+func _RunRebuild(c: dyn Connection, stmts: Vector<str>): bool:
+    enforced := QueryInt(c, "PRAGMA foreign_keys") == 1
+    mut limit := -1
+    if enforced:
+        c.Exec("PRAGMA foreign_keys = OFF")
+        if QueryInt(c, "PRAGMA foreign_keys") != 0:
+            _set_error("a migration that rebuilds a table cannot run inside a transaction")
+            ret false
+        end
+        limit = _Violations(c)
+    end
+    mut failed := -1
+    ok := _RunTxAt(c, stmts, failed, limit)
+    if enforced:
+        c.Exec("PRAGMA foreign_keys = ON")
+    end
+    ret ok
+end
+
+func _RunGuarded(
+    m: Migrator,
+    c: dyn Connection,
+    step: Migration,
+    stmts: Vector<str>,
+    steps: int,
+    rebuild: bool
+): bool:
+    if c.Kind() == SQLITE and rebuild:
+        ret _RunRebuild(c, stmts)
+    end
     if c.Kind() != MYSQL:
         mut failed := -1
-        ret _RunTxAt(c, stmts, failed)
+        ret _RunTxAt(c, stmts, failed, -1)
     end
     if _Blocked(m, c):
         ret false
@@ -358,7 +414,7 @@ func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<
     run.Push("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
     run.Push(stmts.Get(steps))
     mut failed := -1
-    ok := _RunTxAt(c, run, failed)
+    ok := _RunTxAt(c, run, failed, -1)
     if ok:
         ret true
     end
@@ -387,7 +443,7 @@ func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
             step.version as i64
         ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP, COALESCE(MAX(seq), 0) + 1 FROM " + m.table
     )
-    ret _RunGuarded(m, c, step, stmts, n)
+    ret _RunGuarded(m, c, step, stmts, n, _WantsRebuild(step.up))
 end
 
 func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
@@ -398,10 +454,10 @@ func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     defer _FreeStatements(stmts)
     n := stmts.Len()
     stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
-    ret _RunGuarded(m, c, step, stmts, n)
+    ret _RunGuarded(m, c, step, stmts, n, _WantsRebuild(step.down))
 end
 
-func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
+func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int, limit: int): bool:
     failed = -1
     t := c.Begin()
     if not t.Ok():
@@ -421,6 +477,15 @@ func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
             ret false
         end
         i++
+    end
+    if limit >= 0:
+        after := _Violations(c)
+        if after < 0 or after > limit:
+            _set_error("the rebuilt tables would leave rows that break a foreign key")
+            t.Rollback()
+            _release(t)
+            ret false
+        end
     end
     done := t.Commit() == 0
     if not done:

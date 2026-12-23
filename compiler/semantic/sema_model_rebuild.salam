@@ -1,0 +1,599 @@
+package semantic
+
+import str
+import db.sql
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+
+const REBUILD_MARK := "-- salam: rebuild"
+
+struct DiffRebuild:
+    pub source: Vector<str> = Vector {}
+    pub target: Vector<str> = Vector {}
+    pub next: Vector<str> = Vector {}
+    pub prior: Vector<str> = Vector {}
+    pub next_indexes: Vector<str> = Vector {}
+    pub prior_indexes: Vector<str> = Vector {}
+    pub dropped: Vector<str> = Vector {}
+    pub one_way: bool = false
+end
+
+func rebuild_has(v: Vector<str>, x: str): bool:
+    each item in v:
+        if str.Equals(item, x):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rebuild_field(t: DiffTable, col: str): int:
+    low := col.Lower()
+    repeat t.columns.Len() in i:
+        if str.Equals(t.columns.Get(i).name.Lower(), low):
+            ret i
+        end
+    end
+    repeat t.columns.Len() in i:
+        if str.Equals(t.columns.Get(i).was.Lower(), low):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func rebuild_old_link(t: DiffTable, fk: sql.ForeignKey, renamed: Vector<str>): int:
+    mine := diff_renamed(diff_join(fk.columns), renamed)
+    mut replaced := false
+    each link in t.links:
+        if diff_same_link(link, fk, renamed):
+            ret 1
+        end
+        if str.Equals(diff_join(link.columns), mine):
+            replaced = true
+        end
+    end
+    ret replaced ? 2 : 0
+end
+
+func rebuild_needed(t: DiffTable, old: sql.Table, renamed: Vector<str>, allow_drop: bool): bool:
+    d := t.dialect
+    each col in old.columns:
+        at_i := rebuild_field(t, col.name)
+        if at_i < 0:
+            mut indexes := Vector {} as Vector<str>
+            mut blocked := false
+            diff_in_index(old, col.name, indexes, blocked)
+            indexes.Free()
+            if allow_drop and blocked and not col.primary:
+                ret true
+            end
+            continue
+        end
+        c := t.columns.Get(at_i)
+        if col.primary:
+            continue
+        end
+        if not model_sql_fits(d, col, c.kind, c.maxlen) or c.nullable == col.not_null:
+            ret true
+        end
+    end
+    each link in t.links:
+        mut found := false
+        each fk in old.foreign_keys:
+            if diff_same_link(link, fk, renamed):
+                found = true
+            end
+        end
+        if not found:
+            ret true
+        end
+    end
+    each fk in old.foreign_keys:
+        state := rebuild_old_link(t, fk, renamed)
+        ours := str.StartsWith(fk.name.Lower(), "fk_" + old.name.Lower() + "_")
+        if state == 2 or (state == 0 and ours):
+            ret true
+        end
+    end
+    ret false
+end
+
+func rebuild_words(text: str, out &: Vector<str>):
+    n := len(text)
+    mut i := 0
+    until i < n:
+        c := text[i] as int
+        next := i + 1 < n ? text[i + 1] as int : 0
+        if c == 45 and next == 45:
+            until i < n and text[i] != '\n':
+                i++
+            end
+            continue
+        end
+        if c == 47 and next == 42:
+            i += 2
+            until i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                i++
+            end
+            i += 2
+            continue
+        end
+        if c == 39 or c == 34 or c == 96 or c == 91:
+            closer := c == 91 ? 93 : c
+            mut stop := i + 1
+            until stop < n and (text[stop] as int) != closer:
+                stop++
+            end
+            if c != 39:
+                out.Push("\"" + str.Substr(text, i + 1, stop - i - 1).Lower())
+            end
+            i = stop + 1
+            continue
+        end
+        if c == 59:
+            out.Push(";")
+            i++
+            continue
+        end
+        mut stop := i
+        until stop < n and rebuild_word_byte(text[stop] as int):
+            stop++
+        end
+        if stop == i:
+            i++
+            continue
+        end
+        out.Push(str.Substr(text, i, stop - i).Lower())
+        i = stop
+    end
+end
+
+func rebuild_word_byte(c: int): bool:
+    ret c == 95 or c >= 128 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or
+        (c >= 97 and c <= 122)
+end
+
+func rebuild_bare(word: str): str:
+    if str.StartsWith(word, "\""):
+        ret str.Substr(word, 1, word.Len() - 1)
+    end
+    ret word.Copy()
+end
+
+func rebuild_risky(word: str): bool:
+    list := str.Split(
+        "check,collate,autoincrement,without,strict,generated,deferrable,conflict,virtual,desc,as", ","
+    )
+    defer list.Free()
+    ret rebuild_has(list, word)
+end
+
+func rebuild_lost(history: str, table: str): bool:
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    rebuild_words(history, words)
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    names.Push(table.Lower())
+    mut i := words.Len() - 1
+    until i >= 1:
+        if str.Equals(words.Get(i), "rename") and i + 2 < words.Len() and
+            str.Equals(words.Get(i + 1), "to") and
+            rebuild_has(names, rebuild_bare(words.Get(i + 2))):
+            names.Push(rebuild_bare(words.Get(i - 1)))
+        end
+        i--
+    end
+    mut start := 0
+    repeat words.Len() + 1 in k:
+        if k < words.Len() and not str.Equals(words.Get(k), ";"):
+            continue
+        end
+        if rebuild_statement_lost(words, start, k, names):
+            ret true
+        end
+        start = k + 1
+    end
+    ret false
+end
+
+func rebuild_statement_lost(
+    words: Vector<str>, start: int, stop: int, names: Vector<str>
+): bool:
+    if start >= stop:
+        ret false
+    end
+    first := words.Get(start)
+    mut mentions := false
+    mut risky := false
+    mut i := start
+    until i < stop:
+        word := words.Get(i)
+        if str.Equals(first, "create") and i <= start + 2 and
+            (str.Equals(word, "trigger") or str.Equals(word, "view")):
+            ret true
+        end
+        if rebuild_has(names, rebuild_bare(word)):
+            mentions = true
+        end
+        if rebuild_risky(word) or
+            (str.Equals(word, "on") and i + 1 < stop and str.Equals(words.Get(i + 1), "update")):
+            risky = true
+        end
+        i++
+    end
+    ret mentions and risky and (str.Equals(first, "create") or str.Equals(first, "alter"))
+end
+
+func rebuild_default(text: str): str:
+    if text.Len() == 0:
+        ret ""
+    end
+    first := text[0] as int
+    last := text[text.Len() - 1] as int
+    up := text.Upper()
+    plain := (first >= 48 and first <= 57) or first == 45 or (first == 39 and last == 39) or
+        (first == 40 and last == 41) or str.Equals(up, "NULL") or str.Equals(up, "TRUE") or
+        str.Equals(up, "FALSE") or str.StartsWith(up, "CURRENT_")
+    ret plain ? text.Copy() : "(" + text + ")"
+end
+
+func rebuild_column(name: str, type_name: str, not_null: bool, value: str): str:
+    mut line := diff_q(sql.SQLITE, name)
+    if type_name.Len() > 0:
+        line += " " + type_name
+    end
+    if not_null:
+        line += " NOT NULL"
+    end
+    if value.Len() > 0:
+        line += " DEFAULT " + value
+    end
+    ret line
+end
+
+func rebuild_primary(old: sql.Table, out &: Vector<str>):
+    each ix in old.indexes:
+        if ix.primary:
+            each c in ix.columns:
+                out.Push(c.Lower())
+            end
+            ret
+        end
+    end
+end
+
+func rebuild_foreign(
+    name: str, columns: str, table: str, targets: str, action: str
+): str:
+    d := sql.SQLITE
+    mut line := "CONSTRAINT " + diff_q(d, name) + " FOREIGN KEY (" + diff_list(d, columns) +
+        ") REFERENCES " + diff_q(d, table)
+    if targets.Len() > 0:
+        line += " (" + diff_list(d, targets) + ")"
+    end
+    if action.Len() > 0:
+        line += " ON DELETE " + action.Upper()
+    end
+    ret line
+end
+
+func rebuild_columns(
+    p &: DiffPlan,
+    t: DiffTable,
+    old: sql.Table,
+    allow_drop: bool,
+    primary: Vector<str>,
+    r &: DiffRebuild
+): bool:
+    d := t.dialect
+    mut fine := true
+    each col in old.columns:
+        low := col.name.Lower()
+        keyed := primary.Len() == 1 and str.Equals(primary.Get(0), low) and
+            str.Equals(col.type_name.Upper(), "INTEGER")
+        before := rebuild_column(
+            col.name, col.type_name, col.not_null and not keyed, rebuild_default(col.default_text)
+        )
+        at_i := rebuild_field(t, col.name)
+        if at_i < 0:
+            if not allow_drop:
+                if col.not_null and not col.has_default and not col.auto and not col.generated:
+                    p.errors.Push(
+                        co.Format2(
+                            i18.Tr(
+                                "table '%s': column '%s' has no field and is NOT NULL; write was(...) if it was renamed, or pass --allow-drop"
+                            ),
+                            co.ArgStr(t.name),
+                            co.ArgStr(col.name)
+                        )
+                    )
+                    fine = false
+                    continue
+                end
+                p.notes.Push(
+                    co.Format2(
+                        i18.Tr("table '%s': column '%s' has no field and is kept (--allow-drop drops it)"),
+                        co.ArgStr(t.name),
+                        co.ArgStr(col.name)
+                    )
+                )
+                r.source.Push(low.Copy())
+                r.target.Push(low.Copy())
+                r.next.Push(before.Copy())
+                r.prior.Push(before.Copy())
+                continue
+            end
+            if col.primary:
+                diff_refuse(p, t.name, co.Format1(i18.Tr("dropping column '%s'"), co.ArgStr(col.name)))
+                fine = false
+                continue
+            end
+            r.dropped.Push(low.Copy())
+            r.prior.Push(before.Copy())
+            if col.not_null and not (col.has_default and col.default_text.Len() > 0):
+                r.one_way = true
+            end
+            continue
+        end
+        c := t.columns.Get(at_i)
+        fits := model_sql_fits(d, col, c.kind, c.maxlen)
+        textual := str.Equals(c.kind, "str") or str.Equals(c.kind, "uuid") or str.Equals(c.kind, "ulid")
+        widens := str.Equals(c.kind, "f64") and
+            (col.kind == sql.TYPE_INT or col.kind == sql.TYPE_BOOL)
+        if not fits and
+            (col.primary or col.kind == sql.TYPE_BLOB or not (textual or widens)):
+            diff_refuse(p, t.name, co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name)))
+            fine = false
+            continue
+        end
+        mut value := diff_value(d, c)
+        if value.Len() == 0:
+            value = rebuild_default(col.default_text)
+        end
+        not_null := col.primary ? col.not_null and not keyed : not c.nullable
+        r.source.Push(low.Copy())
+        r.target.Push(c.name.Lower())
+        r.next.Push(rebuild_column(c.name, fits ? col.type_name : diff_type(d, c), not_null, value))
+        r.prior.Push(before.Copy())
+    end
+    each c in t.columns:
+        if rebuild_has(r.target, c.name.Lower()):
+            continue
+        end
+        if diff_find_column(old, c.name) >= 0 or (c.was.Len() > 0 and diff_find_column(old, c.was) >= 0):
+            continue
+        end
+        if not c.nullable and c.fallback.Len() == 0:
+            p.errors.Push(
+                co.Format2(
+                    i18.Tr(
+                        "table '%s': new column '%s' needs a default or an optional type, since the table may hold rows"
+                    ),
+                    co.ArgStr(t.name),
+                    co.ArgStr(c.name)
+                )
+            )
+            fine = false
+            continue
+        end
+        r.next.Push(diff_column_sql(d, t, c, false))
+    end
+    ret fine
+end
+
+func rebuild_mapped(
+    columns: Vector<str>, renamed: Vector<str>, dropped: Vector<str>, out &: str
+): bool:
+    each c in columns:
+        if rebuild_has(dropped, c.Lower()):
+            ret false
+        end
+    end
+    out = diff_renamed(diff_join(columns), renamed)
+    ret true
+end
+
+func rebuild_keys(t: DiffTable, old: sql.Table, renamed: Vector<str>, r &: DiffRebuild):
+    d := sql.SQLITE
+    mut primary := Vector {} as Vector<str>
+    defer primary.Free()
+    rebuild_primary(old, primary)
+    if primary.Len() > 0:
+        was := str.Join(primary, ",")
+        r.prior.Push("PRIMARY KEY (" + diff_list(d, was) + ")")
+        r.next.Push("PRIMARY KEY (" + diff_list(d, diff_renamed(was, renamed)) + ")")
+    end
+    mut uniques := Vector {} as Vector<str>
+    defer uniques.Free()
+    mut indexes := Vector {} as Vector<str>
+    defer indexes.Free()
+    each ix in old.indexes:
+        if ix.primary:
+            continue
+        end
+        mut now := ""
+        kept := rebuild_mapped(ix.columns, renamed, r.dropped, now)
+        if ix.constraint:
+            head := "CONSTRAINT " + diff_q(d, ix.name) + " UNIQUE ("
+            r.prior.Push(head + diff_list(d, diff_join(ix.columns)) + ")")
+            if kept:
+                r.next.Push(head + diff_list(d, now) + ")")
+                uniques.Push(now.Copy())
+            end
+            continue
+        end
+        r.prior_indexes.Push(diff_restore_index(d, old.name, ix))
+        if not kept:
+            continue
+        end
+        low := ix.name.Lower()
+        ours_u := str.StartsWith(low, "uq_" + old.name.Lower() + "_")
+        ours_x := str.StartsWith(low, "ix_" + old.name.Lower() + "_")
+        if (ours_u and not rebuild_has(t.uniques, now)) or
+            (ours_x and not rebuild_has(t.indexes, now)):
+            continue
+        end
+        r.next_indexes.Push(
+            (ix.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") + diff_q(d, ix.name) + " ON " +
+                diff_q(d, old.name) + " (" + diff_list(d, now) + ")"
+        )
+        if ix.unique:
+            uniques.Push(now.Copy())
+        end
+        indexes.Push(now.Copy())
+    end
+    each u in t.uniques:
+        if not rebuild_has(uniques, u):
+            r.next_indexes.Push(diff_create_index(d, old.name, u, true))
+        end
+    end
+    each x in t.indexes:
+        if not rebuild_has(indexes, x):
+            r.next_indexes.Push(diff_create_index(d, old.name, x, false))
+        end
+    end
+    each fk in old.foreign_keys:
+        was := rebuild_foreign(
+            fk.name, diff_join(fk.columns), fk.table, diff_join(fk.ref_columns), fk.on_delete
+        )
+        r.prior.Push(was.Copy())
+        mut now := ""
+        ours := str.StartsWith(fk.name.Lower(), "fk_" + old.name.Lower() + "_")
+        if rebuild_old_link(t, fk, renamed) == 0 and not ours and
+            rebuild_mapped(fk.columns, renamed, r.dropped, now):
+            r.next.Push(
+                rebuild_foreign(fk.name, now, fk.table, diff_join(fk.ref_columns), fk.on_delete)
+            )
+        end
+    end
+    each link in t.links:
+        r.next.Push(diff_link_sql(d, old.name, link))
+    end
+end
+
+func rebuild_referenced(
+    p &: DiffPlan,
+    t: DiffTable,
+    cat: sql.Catalog,
+    old: sql.Table,
+    r: DiffRebuild
+): bool:
+    low := old.name.Lower()
+    each other in cat.tables:
+        each fk in other.foreign_keys:
+            if not str.Equals(fk.table.Lower(), low):
+                continue
+            end
+            each name in fk.ref_columns:
+                mut moved := rebuild_has(r.dropped, name.Lower())
+                repeat r.source.Len() in i:
+                    if str.Equals(r.source.Get(i), name.Lower()) and
+                        not str.Equals(r.source.Get(i), r.target.Get(i)):
+                        moved = true
+                    end
+                end
+                if moved:
+                    diff_refuse(
+                        p,
+                        t.name,
+                        co.Format1(
+                            i18.Tr("renaming or dropping column '%s', which a foreign key points at"),
+                            co.ArgStr(name)
+                        )
+                    )
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
+end
+
+func rebuild_block(
+    table: str,
+    temp: str,
+    lines: Vector<str>,
+    into_cols: Vector<str>,
+    from_cols: Vector<str>,
+    indexes: Vector<str>
+): str:
+    d := sql.SQLITE
+    mut out := Vector {} as Vector<str>
+    defer out.Free()
+    out.Push(
+        REBUILD_MARK + "\nCREATE TABLE " + diff_q(d, temp) + " (\n    " +
+            str.Join(lines, ",\n    ") + "\n)"
+    )
+    out.Push(
+        "INSERT INTO " + diff_q(d, temp) + " (" + diff_list(d, str.Join(into_cols, ",")) +
+            ")\nSELECT " + diff_list(d, str.Join(from_cols, ",")) + " FROM " + diff_q(d, table)
+    )
+    out.Push("DROP TABLE " + diff_q(d, table))
+    out.Push("ALTER TABLE " + diff_q(d, temp) + " RENAME TO " + diff_q(d, table))
+    each x in indexes:
+        out.Push(x.Copy())
+    end
+    ret str.Join(out, ";\n\n")
+end
+
+func diff_rebuild(
+    p &: DiffPlan,
+    t: DiffTable,
+    cat: sql.Catalog,
+    old: sql.Table,
+    renamed: Vector<str>,
+    allow_drop: bool
+):
+    mut primary := Vector {} as Vector<str>
+    defer primary.Free()
+    rebuild_primary(old, primary)
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    each k in primary:
+        keys.Push(diff_renamed(k, renamed))
+    end
+    mut wanted := Vector {} as Vector<str>
+    defer wanted.Free()
+    each k in t.keys:
+        wanted.Push(k.Lower())
+    end
+    if not model_same_set(wanted, keys):
+        diff_refuse(p, t.name, i18.Tr("a change of the primary key"))
+        ret
+    end
+    mut generated := old.open
+    each col in old.columns:
+        generated = generated or col.generated
+    end
+    each ix in old.indexes:
+        generated = generated or ix.partial or ix.expression
+    end
+    if generated or rebuild_lost(p.history, old.name):
+        diff_refuse(
+            p,
+            t.name,
+            i18.Tr(
+                "rebuilding it, which would lose a trigger, view, CHECK or similar rule in the migrations,"
+            )
+        )
+        ret
+    end
+    mut r := DiffRebuild {}
+    if not rebuild_columns(p, t, old, allow_drop, primary, r):
+        ret
+    end
+    if rebuild_referenced(p, t, cat, old, r):
+        ret
+    end
+    rebuild_keys(t, old, renamed, r)
+    mut temp := "salam_new_" + old.name
+    until model_db_table(cat, temp) >= 0:
+        temp += "_"
+    end
+    up := rebuild_block(old.name, temp, r.next, r.target, r.source, r.next_indexes)
+    down := r.one_way ? "" : rebuild_block(old.name, temp, r.prior, r.source, r.target, r.prior_indexes)
+    diff_step(p, up, down)
+end

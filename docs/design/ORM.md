@@ -421,7 +421,18 @@ and run `salam migrate up`.
 - A new NOT NULL column with no default, on a table that may hold rows, is
   refused with a hint to add a default.
 - What SQLite cannot `ALTER` (a column type, nullability, a foreign key) is
-  refused and written by hand. A table rebuild comes later.
+  written as a table rebuild: a new table, a copy of the rows, a drop and a
+  rename, with the indices made again. A column that no field names is carried
+  over. The file is marked `-- salam: rebuild`, and the migrator then turns
+  foreign keys off for that step, so dropping the old table does not delete
+  child rows, checks them before committing and turns them on again. Keep the
+  mark when you edit the file, and do not run such a file with another tool
+  while foreign keys are on.
+- A rebuild is refused when it could lose something the catalog does not hold:
+  any trigger or view in the migrations, and `CHECK`, `COLLATE`, generated
+  columns, `AUTOINCREMENT`, `WITHOUT ROWID`, `STRICT`, `ON UPDATE`, partial or
+  expression indices on the table. A type change that could lose data, such as
+  text to a number, is refused too.
 - A change of the primary key is refused on every database.
 - Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
   plus the table and columns. Only those names are dropped again.

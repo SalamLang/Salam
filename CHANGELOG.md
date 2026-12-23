@@ -34,6 +34,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
 
+- `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. The output is the same.
+
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 
 - Faster hashing of `str` map keys in the LLVM and native backends: four bytes at a time instead of one. The hash values are the same.

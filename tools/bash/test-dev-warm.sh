@@ -101,19 +101,21 @@ compare "back again"
 stop
 
 # The server of a page: a request with a tag, whose answer has it in front.
+# A macOS file is signed with its own name, so both servers have the same one.
 server() {
-    rm -f "$work/warm.bin" "$work/cold.bin"
+    mkdir -p "$work/warm.d" "$work/cold.d"
+    rm -f "$work/warm.d/server" "$work/cold.d/server"
     args="--ssr-server --no-color --log-level=error"
-    line="build '$work/site/page.salam' $args --output='$work/warm.bin'"
+    line="build '$work/site/page.salam' $args --output='$work/warm.d/server'"
     printf '%s\n' "$work/site$tab$work/warm.log$tab$work/note$tab""0$tab$line$tab""T$2" >&8
     read -r code <&9
     # shellcheck disable=SC2086
     (cd "$work/site" && "$salam" build "$work/site/page.salam" $args \
-        --output="$work/cold.bin" >"$work/cold.log" 2>&1)
+        --output="$work/cold.d/server" >"$work/cold.log" 2>&1)
     echo "$1: answer $code, code $?"
-    if [ ! -e "$work/warm.bin" ] && [ ! -e "$work/cold.bin" ]; then
+    if [ ! -e "$work/warm.d/server" ] && [ ! -e "$work/cold.d/server" ]; then
         echo "$1: no server"
-    elif cmp -s "$work/warm.bin" "$work/cold.bin"; then
+    elif cmp -s "$work/warm.d/server" "$work/cold.d/server"; then
         echo "$1: same server"
     else
         echo "$1: SERVER DIFFERS"

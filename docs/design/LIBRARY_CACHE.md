@@ -329,12 +329,14 @@ A server is stored only when it was built with the unit cache and the Salam
 libc (so no library of the system is in it), and does not use
 `SALAM_BUILD_DATE`, and when the project did not change during the build. Projects with more than 4000 files or
 64 MB are built each time. Eight servers are kept for each project and
-settings. A new environment variable that changes a server must be added to
+settings, and the oldest is dropped. A new environment variable that changes a server must be added to
 `srv_settings`. The test is `tools/bash/test-server-reuse.sh`.
 
 Page builds and page server builds also skip the report-only range and
-ownership checks in std function bodies, and a page that needs no script skips
-the std function bodies. A page whose tree holds only page blocks, components,
+ownership checks in std function bodies. The std function bodies themselves are
+analysed only for a page that is drawn at build time (one with routes, built with
+`--ssr`, `--prerender` or `--inline`): the script of each std package is compiled
+and cached on its own, so a page's script does not need them. A page whose tree holds only page blocks, components,
 elements, attributes and literals (`page_is_plain`) cannot name anything from
 std, so the built-in packages are not loaded for it at all. `SALAM_LEAK_STD=1`, `SALAM_CHECK_STD=1` and a page
 inside the std or compiler folder keep them.

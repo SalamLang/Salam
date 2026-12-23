@@ -12,6 +12,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
 
+- A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
+
 - A page without any code (only elements, components and fixed values) builds without loading the built-in packages.
 
 - Fixed: a page server build reported an included file with a Persian name as unused when a page used only its constants.

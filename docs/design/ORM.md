@@ -411,19 +411,33 @@ and run `salam migrate up`.
 
 - It loads the models without the checks of section 7 and without compiling
   `queries/`, so it works when they disagree and in a new project.
-- Dropping a column is refused without `--allow-drop`.
+- A column that no field names is kept and reported. It is dropped only with
+  `--allow-drop`. A NOT NULL one with no default stops `diff`, because the
+  build check would fail.
 - A rename looks like a drop and an add. Write `was(new, "old")`, and remove it
   once the migration exists.
 - A table that no model describes is listed and left alone. It is dropped only
   when named: `--drop-table=old_logs`.
 - A new NOT NULL column with no default, on a table that may hold rows, is
   refused with a hint to add a default.
-- What SQLite cannot `ALTER` becomes a table rebuild.
+- What SQLite cannot `ALTER` (a column type, nullability, a foreign key) is
+  refused and written by hand. A table rebuild comes later.
+- A change of the primary key is refused on every database.
+- Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
+  plus the table and columns. Only those names are dropped again.
+- Defaults are written when a table or column is created. A later change of a
+  default is not noticed.
+- An enum is written as `VARCHAR` of its longest case on PostgreSQL and MySQL.
+- Before writing, the SQL is applied to the catalog: a second `diff` must find
+  nothing, and a down file, when there is one, must restore the old shape. A
+  change that cannot be undone gets no down file.
 - Hand written triggers, views and data fixes stay as they are.
 
-`orm.Migrate` applies the migrations that were embedded at build time, so a
-console tool ships as one program. The database URL comes from `--db`, then
-`DATABASE_URL`; API projects keep their current prefix and config.
+`orm.Migrate(c)` applies the migrations that were put into the program at
+build time, so a console tool ships as one file. It returns how many ran,
+refuses to run inside a transaction and shares its history with
+`salam migrate`. The program applies them on the session it is given; the
+command takes its database URL from `--database` or the environment.
 
 ## 10. Layers
 
@@ -441,10 +455,14 @@ but no MongoDB driver today.
 
 ## 12. Risks
 
-- **Memory.** A list that a handler returns is not freed today, and an ORM makes
-  such a list on every list call. The compiler generates these rows, so it can
-  also derive their free function and hand them over to the API wrapper. This
-  comes before the ORM enters the API starter.
+- **Memory.** The rows a handler returns are not freed: neither the list nor
+  the texts in it. Measured with 40 rows of two texts each, a list or page call
+  keeps about 8.5 kB. A row reader is given a `Session` and nothing else, and
+  Salam has no per-thread storage, so it cannot reach the list the API wrapper
+  frees after a call. Handing the rows over needs either proof at compile time
+  that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
+  section 12) or a rule that a row lives only as long as its call. Until then
+  the ORM stays out of the API starter.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

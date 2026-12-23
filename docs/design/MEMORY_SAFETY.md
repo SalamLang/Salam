@@ -182,6 +182,8 @@ hold memory. In `main` the initial value counts instead, so the first assignment
 needs no free; in other functions the extra `Free()` on an empty container does nothing.
 A call is followed into the functions it reaches, to see whether they free or fill the
 global. `rows.Free()` on a global whose elements own memory needs the elements freed first.
+A global of another package, `store.rows`, follows the same rules, except in packages of
+`std`.
 
 The plan was to insert these frees. For now a missing one is an error, because an
 inserted free is only right when it is certain that nothing else frees the same
@@ -216,7 +218,13 @@ places with `Swap`.
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in
 it is a literal, is borrowed, or was put there by a function that got the container
-through `&:`.
+through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through a local
+that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
+use of `s` after it. Storing the same `s` twice is refused.
+
+Only a local that the function fills, or gets from a call that hands over owned text, can
+be proven. On a global, a field, a parameter or an element of another container it is
+refused too: call it where the container is filled, or in a small `@trusted` function.
 
 ### The memory report
 
@@ -246,12 +254,9 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
-- `FreeAll()` on a parameter, a field or a global, which may hold a literal, and the
-  same text stored twice: both are an invalid free, not only a leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- a global of another package that is written as `pkg.Name`, and what a function
-  value or `dyn` method does with a container it is given;
+- what a function value or `dyn` method does with a container it is given;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);

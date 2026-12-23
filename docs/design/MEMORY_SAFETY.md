@@ -148,6 +148,20 @@ frees, so a function that frees only under a condition does not count. A loop
 counts as freeing the elements when it visits all of them, without `break`,
 `continue`, `ret` or `throw`, and frees every owned field of each.
 
+The loop has to reach every element exactly once. The compiler reads the start,
+the condition, the step (`++` or `--`) and the index as sums of the loop variable,
+`Len()` and a number, and checks that the index covers `0` to `Len() - 1`. Counting
+down works, and so does popping until the container is empty. `Len() / 2`,
+`i < v.Len() - 1`, a second condition that stops early, an `if` around the free
+that is not always true, or a call in the loop that changes the length is refused.
+
+A container taken out of a field and put back is not a leak: `old := s.list`, then
+`s.list = Vector {}`, then `s.list = old`. Between the last two, `old` is the only
+owner, so changes to `s` do not touch it. In the same way
+`mut one := s.log`, a change to `one`, and `s.log = one` hands the memory back.
+A function that copies a parameter and frees or stores the copy has released the
+parameter, unless one of the two gets a new container in between.
+
 The plan was to insert these frees. For now a missing one is an error, because an
 inserted free is only right when it is certain that nothing else frees the same
 storage. The compiler still frees simple local containers by itself.

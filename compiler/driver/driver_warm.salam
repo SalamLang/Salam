@@ -1,0 +1,264 @@
+package driver
+
+import os
+import str
+import io
+import os.process
+
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include dg "../diag.salam"
+include at "../ast.salam"
+include lp "../langpack.salam"
+include cc "../condcomp.salam"
+include sm "../semantic/semantic.salam"
+
+// A dev server builds the same page again on every save, and most of a build
+// is loading std. The helper started here loads the std packages of the last
+// build once and forks for each new one, so a build starts with them loaded.
+
+if SALAM_OS_LINUX or SALAM_OS_MAC:
+    extern:
+        func setenv(name: str, value: str, overwrite: int): int
+        func dup2(from_fd: int, to_fd: int): int
+    end
+end
+
+const K_WARM_CMD := "__warm"
+
+mut g_warm_note := ""
+mut g_warm_ready := false
+mut g_warm_wants := ""
+mut g_warm_std := ""
+mut g_warm_ast := at.NewAst()
+mut g_warm_sema := sm.Sema {}
+
+mut g_warm_child := process.Child {}
+mut g_warm_state := 0
+
+// warm_settings names what a loaded std depends on besides its sources.
+func warm_settings(opt &: Dr, skip: bool, quick: bool): str:
+    mut out := (skip ? "skip" : "full") + (quick ? "\tquick" : "\tslow")
+    each d in opt.defines:
+        out += "\t" + d
+    end
+    ret out + "\n"
+end
+
+func warm_fits(opt &: Dr, skip: bool, quick: bool): bool:
+    ret g_warm_ready and str.StartsWith(g_warm_wants, warm_settings(opt, skip, quick))
+end
+
+// warm_ast gives the tree a page is parsed into: the one with std in it when
+// this build was forked from the helper.
+func warm_ast(): at.Ast:
+    ret g_warm_ready ? g_warm_ast : at.NewAst()
+end
+
+func warm_sema(
+    lgr: lg.Logger, opt &: Dr, skip: bool, quick: bool, path: str, lang: str, floor: int
+): sm.Sema:
+    if not warm_fits(opt, skip, quick):
+        mut fresh := sm.New(lgr, path, lang)
+        sm.SetNodeFloor(fresh, floor)
+        ret fresh
+    end
+    mut s := g_warm_sema
+    s.log = lgr
+    _g := sm.Rebind(s, path, lang)
+    sm.SetNodeFloor(s, floor)
+    ret s
+end
+
+// warm_wrote tells the helper which std packages this build began with.
+func warm_wrote(opt &: Dr, a &: at.Ast, prog: int, path: str, lang: str, skip: bool, quick: bool):
+    if str.Len(g_warm_note) == 0:
+        ret
+    end
+    mut paths := Vector {} as Vector<str>
+    defer paths.Free()
+    js_import_paths(a, prog, dir_of(path), lang, paths)
+    mut text := warm_settings(opt, skip, quick)
+    each p in paths:
+        if sm.IsStdSource(p):
+            text += p + "\n"
+        end
+    end
+    _w := io.WriteFile(g_warm_note, text)
+    g_warm_note = ""
+end
+
+func warm_load(wants: str):
+    g_warm_wants = wants
+    g_warm_ready = false
+    lines := str.Split(wants, "\n")
+    head := str.Split(lines.Get(0), "\t")
+    if head.Len() < 2 or lines.Len() < 2:
+        ret
+    end
+    mut defines := Vector {} as Vector<str>
+    repeat head.Len() - 2 in i:
+        defines.Push(head.Get(i + 2))
+    end
+    lgr := lg.New(lg.LOG_ERROR, false)
+    g_warm_ast = at.NewAst()
+    g_warm_sema = sm.New(lgr, "<std>", "en")
+    sm.SetCc(g_warm_sema, cc.TableBuild(cc.JS_TARGET, defines))
+    sm.SetSkipStdBodies(g_warm_sema, str.Equals(head.Get(0), "skip"))
+    sm.SetStdQuick(str.Equals(head.Get(1), "quick"))
+    sm.SetServerMode(1)
+    mut paths := Vector {} as Vector<str>
+    repeat lines.Len() - 1 in j:
+        if str.Len(lines.Get(j + 1)) > 0:
+            paths.Push(lines.Get(j + 1))
+        end
+    end
+    g_warm_ready = sm.Preload(g_warm_sema, g_warm_ast, paths)
+    paths.Free()
+end
+
+func warm_words(line: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut word := ""
+    mut quoted := false
+    mut open_word := false
+    n := str.Len(line)
+    mut i := 0
+    until i < n:
+        c := str.Substr(line, i, 1)
+        if str.Equals(c, "'"):
+            quoted = not quoted
+            open_word = true
+        else not quoted and str.Equals(c, "\\") and i + 1 < n:
+            i++
+            word += str.Substr(line, i, 1)
+            open_word = true
+        else not quoted and str.Equals(c, " "):
+            if open_word:
+                out.Push(word)
+            end
+            word = ""
+            open_word = false
+        else:
+            word += c
+            open_word = true
+        end
+        i++
+    end
+    if open_word:
+        out.Push(word)
+    end
+    ret out
+end
+
+func warm_child(dir: str, log: str, hmr: bool, line: str, run: func (Vector<str>) int): int:
+    if SALAM_OS_LINUX or SALAM_OS_MAC:
+        mut flags := 577
+        if SALAM_OS_MAC:
+            flags = 1537
+        end
+        fd := open(log, flags, 420)
+        if fd < 0 or dup2(fd, 1) < 0 or dup2(fd, 2) < 0:
+            ret 2
+        end
+        if hmr and setenv("SALAM_DEV_HMR", "1", 1) != 0:
+            ret 2
+        end
+    end
+    if str.Len(dir) > 0 and os.Chdir(dir) != 0:
+        ret 2
+    end
+    mut args := warm_words(line)
+    args.Insert(0, "salam")
+    ret run(args)
+end
+
+func warm_stop():
+    if g_warm_state == 1:
+        g_warm_child.CloseStdin()
+        _k := g_warm_child.Kill()
+        _w := g_warm_child.Wait(1000)
+        g_warm_child.Close()
+    end
+    g_warm_state = 2
+end
+
+// warm_run builds through the helper. It gives -1 when there is none, and the
+// caller then runs the command itself.
+func warm_run(exe: str, dir: str, line: str, log: str, hmr: bool): int:
+    if SALAM_OS_WINDOWS or g_warm_state == 2 or str.Equals(os.Env("SALAM_NO_WARM"), "1"):
+        ret -1
+    end
+    if str.Contains(line + dir + log, "\n") or str.Contains(line + dir + log, "\t"):
+        ret -1
+    end
+    if g_warm_state == 0:
+        mut c := process.NewCommand(exe)
+        c.Arg(K_WARM_CMD)
+        c.Piped()
+        g_warm_child = process.Launch(c)
+        c.Free()
+        g_warm_state = g_warm_child.ok ? 1 : 2
+        if g_warm_state == 2:
+            ret -1
+        end
+    end
+    ask := dir + "\t" + log + "\t" + log + ".std\t" + (hmr ? "1" : "0") + "\t" + line + "\n"
+    if not g_warm_child.Write(ask):
+        warm_stop()
+        ret -1
+    end
+    got := g_warm_child.ReadLine(-1)
+    text := str.Trim(got.data)
+    if str.Len(text) == 0 or str.Equals(text, "-1"):
+        warm_stop()
+        ret -1
+    end
+    rc := str.ToInt(text)
+    if rc > 127:
+        warm_stop()
+        ret -1
+    end
+    ret rc
+end
+
+// WarmLoop is the helper. A request is one line: the folder, the log file, the
+// note file, whether the page updates in place, and the command line, with
+// tabs between them. The answer is the exit code.
+pub func WarmLoop(run: func (Vector<str>) int): int:
+    until true:
+        line := io.Input()
+        parts := str.Split(line, "\t")
+        if parts.Len() != 5:
+            break
+        end
+        note := parts.Get(2)
+        std := std_digest(sm.GetStdlibRoot())
+        if g_warm_ready and not str.Equals(std, g_warm_std):
+            g_warm_ready = false
+            g_warm_wants = ""
+        end
+        io.Flush()
+        pid := process.Fork()
+        if pid == 0:
+            g_warm_note = note
+            rc := warm_child(
+                parts.Get(0), parts.Get(1), str.Equals(parts.Get(3), "1"), parts.Get(4), run
+            )
+            io.Flush()
+            process.ExitNow(rc)
+        end
+        println pid > 0 ? process.WaitPid(pid) : -1
+        io.Flush()
+        wants := os.Exists(note) ? io.ReadFile(note) : ""
+        if str.Len(wants) > 0 and not str.Equals(wants, g_warm_wants):
+            if str.Len(g_warm_wants) > 0:
+                sm.Free(g_warm_sema)
+                at.FreeAst(g_warm_ast)
+            end
+            g_warm_std = std
+            warm_load(wants)
+        end
+    end
+    ret 0
+end

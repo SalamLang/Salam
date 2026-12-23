@@ -23,6 +23,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
+- `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
+
+- A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
+
+- A page without any code (only elements, components and fixed values) builds without loading the built-in packages.
+
+- Fixed: a page server build reported an included file with a Persian name as unused when a page used only its constants.
+
 - `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.
 
 - Linux programs that use Salam's own libc (the default) search text much faster: `strstr`, which `str.Find` and `str.Includes` call, now jumps to the next possible match eight bytes at a time, and `strlen` finds the end without a byte loop. Searching a 2.6 KB line 200,000 times drops from 476 ms to 122 ms.

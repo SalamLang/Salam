@@ -265,7 +265,7 @@ of a module is the digest of the compiler build (version, commit, executable
 path, size and time), of every `.salam`, `.toml` and `.json` file under the std
 folder (so any std edit drops every entry), of the language, the ui target, the
 name and whitespace minify switches, the safe switch and the defines, of the
-module's path and whether it is the analysis entry, and of the name table the
+module's path, and of the name table the
 minifier holds when the module starts. The last part keeps minified names
 identical to a build without the cache: the generated names depend on the order
 in which names were first used, so a module is reused only from the same
@@ -280,6 +280,38 @@ ignored and rebuilt. `SALAM_NO_JS_CACHE=1` turns it off. The editor build keeps
 its shipped `std/js.cache`. Release builds still shake the assembled functions,
 because only per module output is cached. Hashing the std folder costs about
 0.1 s of CPU per script bundle. The test is `tools/bash/test-js-cache.sh`.
+
+### One analysis for all std scripts
+
+A cold script bundle compiles about 40 std modules. Each one used to start its
+own analysis, which loaded and collected the same packages again. Now the std
+modules of a build share one semantic state (`js_shares`), as `check` already
+did. The program's own modules never share it, so nothing of a program reaches a
+stored script. A module records whether it needs `core` itself
+(`prelude_err_asked`) and not whether the shared state has loaded it: the
+modules it imports are queued as well and record their own need. Because of that
+an entry does not depend on the order in which the modules were compiled.
+
+### The ready cache of a release
+
+`tools/bash/make-ready-cache.sh <salam> <std folder>` builds one small page in
+English and one in Persian with `SALAM_READY_CACHE_OUT` set, and stores the page
+cache and script cache entries they make in `std/.ready`. The release workflow
+runs it for the packages whose compiler runs on the build machine (Linux
+x86-64, musl and arm64, macOS, Windows x86-64); in the others the folder is
+missing and the first build is slower. A compiler looks in the user's cache
+first and then in `std/.ready`.
+
+The seed of a ready entry has the platform where the seed of a local entry has
+the path, size and time of the compiler, so that an installed package can use
+it. Version, commit and the digest of the std sources still have to match, and
+paths below the std folder are stored relative to it. An edited std or another
+compiler therefore never uses a ready entry. The test is
+`tools/bash/test-ready-cache.sh`.
+
+Only page scripts and the page cache are ready made. A native, LLVM or C object
+of a package holds the functions one program reaches, so an object made at
+install time would rarely fit another program; that needs stage 4.
 
 ### The page cache
 

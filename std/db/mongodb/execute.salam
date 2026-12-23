@@ -211,14 +211,16 @@ func _execute(
     done := _dispatch(
         client, session, db, command, sequence, docs, first, count, raw
     )
-    if not done and session != null:
-        _copy_fault(session[0].fault, client[0].fault)
-        if _fault_has(session[0].fault, "TransientTransactionError"):
-            session[0].transient = true
-            session[0].pinned = null
-        end
-    end
+    if not done and session != null: _mark_failed(client, session) end
     ret done
+end
+
+func _mark_failed(client: _Client*, session: _Session*):
+    _copy_fault(session[0].fault, client[0].fault)
+    if _fault_has(session[0].fault, "TransientTransactionError"):
+        session[0].transient = true
+        session[0].pinned = null
+    end
 end
 
 func _resume(client: _Client*, session: _Session*): bool:
@@ -387,9 +389,9 @@ func _dispatch(
             c, db, sent, sequence, docs, first, count, reply, client[0].fault
         )
         client[0].reply = reply
-        if inside: session[0].state = _IN_PROGRESS end
-        _observe(client, session, reply)
         lost := not delivered and not c[0].open
+        if inside and (delivered or lost): session[0].state = _IN_PROGRESS end
+        _observe(client, session, reply)
         if delivered and not client[0].fault.failed: ret true end
         if lost:
             _forget(s)
@@ -400,7 +402,7 @@ func _dispatch(
             client[0].last_scan = 0
         end
         if inside:
-            if not delivered: _add_label(client[0].fault, "TransientTransactionError") end
+            if lost: _add_label(client[0].fault, "TransientTransactionError") end
             ret false
         end
         if attempt > 0:
@@ -464,13 +466,17 @@ func _send_to(
     )
     client[0].reply = reply
     _observe(client, session, reply)
-    if not delivered:
+    lost := not delivered and not c[0].open
+    if lost:
         if transaction > 0: _add_label(client[0].fault, "TransientTransactionError") end
         if session != null: session[0].dirty = true end
-    end
-    if not delivered and not c[0].open:
         _forget(s)
         client[0].last_scan = 0
     end
-    ret delivered and not client[0].fault.failed
+    done := delivered and not client[0].fault.failed
+    if not done and transaction > 0 and session != null and session[0].state == _IN_PROGRESS and
+        session[0].number == transaction:
+        _mark_failed(client, session)
+    end
+    ret done
 end

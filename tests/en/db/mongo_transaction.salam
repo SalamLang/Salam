@@ -159,6 +159,14 @@ func serve_one(c: tcp.Conn): bool:
             send(c, get32(header, 4), answered(refuse(112, "TransientTransactionError")))
             continue
         end
+        if command == "insert" and request.Get("insert").AsString() == "taken":
+            taken := bson.New().Add("n", 0)
+            taken.OpenArray("writeErrors").OpenItem().Add("index", 0).Add("code", 11000)
+            taken.Add("errmsg", "duplicate key").Close().Close()
+            taken.Add("ok", 1.0)
+            send(c, get32(header, 4), answered(taken))
+            continue
+        end
         if command == "abortTransaction":
             send(c, get32(header, 4), answered(refuse(251, "")))
             continue
@@ -311,6 +319,29 @@ func automatic(c: mongodb.Client):
     s.End()
 end
 
+func leftovers(c: mongodb.Client):
+    one := bson.New()
+    defer one.Free()
+    first := c.StartSession()
+    old := first.DB("shop").Coll("books")
+    mut twin := first
+    first.End()
+    second := c.StartSession()
+    println "an ended session"
+    println second.StartTransaction()
+    println old.InsertOne(one).ok, c.Error()
+    println twin.DB("shop").Coll("books").DeleteOne(one).deleted, twin.StartTransaction()
+    twin.End()
+    println second.InTransaction()
+
+    println "unordered bulk"
+    writes := second.DB("shop").Coll("taken").Batch()
+    defer writes.Free()
+    println writes.Unordered().Insert(one).DeleteOne(one).Execute().ok, c.ErrorCode()
+    println second.AbortTransaction()
+    second.End()
+end
+
 func main:
     sync.Add(wg, 1 as i64)
     t := spawn(serve)
@@ -320,6 +351,7 @@ func main:
     manual(c)
     misuse(c)
     automatic(c)
+    leftovers(c)
     c.Close()
     last := mongodb.Connect("mongodb://" + address() + "/?directConnection=true")
     down := bson.New().Add("shutdown", 1)

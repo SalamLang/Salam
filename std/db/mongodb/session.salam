@@ -28,10 +28,19 @@ const _ABORTED := 4
 
 const _WITH_TRANSACTION_MS := 120000
 
+struct _Lsid:
+    pub id: u8* = null
+    pub number: i64 = 0
+    pub dirty: bool = true
+    pub busy: bool = false
+end
+
 struct _Session:
     pub client: void* = null
     pub lsid: u8* = null
     pub number: i64 = 0
+    pub slot: int = 0
+    pub names: Vector<void*> = Vector {} as Vector<void*>
     pub state: int = 0
     pub ended: bool = false
     pub dirty: bool = false
@@ -58,6 +67,7 @@ pub struct Session:
     @fa "پایگاه"
     pub func DB(name: str): Database:
         session := this.handle as _Session*
+        if session == null: ret Database {} end
         ret Database {
             handle = _cell(
                 session[0].client as _Client*, name, "", bson.Doc {}, this.handle
@@ -113,13 +123,11 @@ pub struct Session:
     @fa "خاتمه"
     pub func End():
         session := this.handle as _Session*
-        if session == null: ret end
+        if session == null or session[0].ended: ret end
         if session[0].state == _STARTING or session[0].state == _IN_PROGRESS:
             _done := _abort(session)
         end
-        session[0].ended = true
-        session[0].pinned = null
-        this.handle = null
+        _end_session(session)
     end
 end
 
@@ -135,49 +143,75 @@ func _lsid(command: bson.Doc, id: u8*):
     command.Close()
 end
 
+func _borrow_id(client: _Client*): int:
+    repeat client[0].pool.Len() in i:
+        entry := client[0].pool.Get(i) as _Lsid*
+        if not entry[0].busy: ret i end
+    end
+    entry := mem.AllocateZeroed(size(_Lsid) as u64) as _Lsid*
+    entry[0] = _Lsid {}
+    entry[0].id = mem.AllocateZeroed(16 as u64) as u8*
+    client[0].pool.Push(entry as void*)
+    ret client[0].pool.Len() - 1
+end
+
 func _start_session(client: _Client*, options: bson.Doc): Session:
-    mut session := null as _Session*
-    each p in client[0].sessions:
-        old := p as _Session*
-        if old[0].ended:
-            session = old
-            break
-        end
+    session := mem.AllocateZeroed(size(_Session) as u64) as _Session*
+    session[0] = _Session { client = client as void* }
+    session[0].slot = _borrow_id(client)
+    entry := client[0].pool.Get(session[0].slot) as _Lsid*
+    if entry[0].dirty:
+        _new_id(entry[0].id)
+        entry[0].number = 0
+        entry[0].dirty = false
     end
-    if session == null:
-        session = mem.AllocateZeroed(size(_Session) as u64) as _Session*
-        session[0] = _Session { client = client as void* }
-        session[0].lsid = mem.AllocateZeroed(16 as u64) as u8*
-        session[0].dirty = true
-        client[0].sessions.Push(session as void*)
-    end
-    if session[0].dirty:
-        _new_id(session[0].lsid)
-        session[0].number = 0
-        session[0].dirty = false
-    end
-    session[0].ended = false
-    session[0].state = _NO_TRANSACTION
-    session[0].transient = false
-    session[0].time_t = 0
-    session[0].time_i = 0
-    session[0].pinned = null
-    _clear_fault(session[0].fault)
-    session[0].defaults.Free()
+    entry[0].busy = true
+    session[0].number = entry[0].number
+    session[0].lsid = mem.AllocateZeroed(16 as u64) as u8*
+    mem.Copy(session[0].lsid as void*, entry[0].id as void*, 16 as u64)
     session[0].defaults = options.handle == null ? bson.New() : options.Clone()
     session[0].causal = not session[0].defaults.Has(
         "causalConsistency"
     ) or session[0].defaults.Get("causalConsistency").AsBool()
+    client[0].sessions.Push(session as void*)
     ret Session { handle = session as void* }
 end
 
-func _free_session(session: _Session*):
-    mem.Free(session[0].lsid as void*)
+func _release(session: _Session*):
     session[0].defaults.Free()
     session[0].options.Free()
     session[0].token.Free()
+    session[0].defaults = bson.Doc {}
+    session[0].options = bson.Doc {}
+    session[0].token = bson.Doc {}
     _clear_fault(session[0].fault)
+end
+
+func _end_session(session: _Session*):
+    client := session[0].client as _Client*
+    entry := client[0].pool.Get(session[0].slot) as _Lsid*
+    entry[0].number = session[0].number
+    entry[0].dirty = session[0].dirty
+    entry[0].busy = false
+    session[0].ended = true
+    session[0].pinned = null
+    _release(session)
+end
+
+func _free_session(session: _Session*):
+    _release(session)
+    each p in session[0].names:
+        _free_cell(p as _Ns*)
+    end
+    session[0].names.Free()
+    mem.Free(session[0].lsid as void*)
     mem.Free(session as void*)
+end
+
+func _ended(client: _Client*, session: _Session*): bool:
+    if not session[0].ended: ret false end
+    _fail(client[0].fault, "the session has ended")
+    ret true
 end
 
 func _add_label(f &: _Fault, label: str):
@@ -280,10 +314,7 @@ func _start_transaction(session: _Session*, options: bson.Doc): bool:
     if session == null: ret false end
     client := _root(session[0].client as _Client*)
     _clear_fault(client[0].fault)
-    if session[0].ended:
-        _fail(client[0].fault, "the session has ended")
-        ret false
-    end
+    if _ended(client, session): ret false end
     if session[0].state == _STARTING or session[0].state == _IN_PROGRESS:
         _fail(client[0].fault, "Transaction already in progress")
         ret false
@@ -433,6 +464,7 @@ func _commit(session: _Session*): bool:
     if session == null: ret false end
     client := _root(session[0].client as _Client*)
     _clear_fault(client[0].fault)
+    if _ended(client, session): ret false end
     if session[0].state == _NO_TRANSACTION:
         _fail(client[0].fault, "No transaction started")
         ret false
@@ -459,6 +491,7 @@ end
 func _abort(session: _Session*): bool:
     if session == null: ret false end
     client := _root(session[0].client as _Client*)
+    if _ended(client, session): ret false end
     mut refused := ""
     if session[0].state == _NO_TRANSACTION:
         refused = "No transaction started"
@@ -494,7 +527,7 @@ end
 
 func _with_transaction(handle: Session, body: func (Session) bool, options: bson.Doc): bool:
     session := handle.handle as _Session*
-    if session == null: ret false end
+    if session == null or _ended(session[0].client as _Client*, session): ret false end
     client := session[0].client as _Client*
     deadline := sync.NowMs() + _WITH_TRANSACTION_MS as i64
     mut attempt := 0
@@ -525,6 +558,7 @@ func _with_transaction(handle: Session, body: func (Session) bool, options: bson
             if _labelled(
                 client, "UnknownTransactionCommitResult"
             ) and _server_code(client[0].reply) != 50 and not late:
+                if client[0].reply.handle == null: sync.SleepMs(500) end
                 continue
             end
             again = _labelled(client, "TransientTransactionError") and not late

@@ -39,6 +39,7 @@ struct _Client:
     pub used: void* = null
     pub session: u8* = null
     pub sessions: Vector<void*> = Vector {} as Vector<void*>
+    pub pool: Vector<void*> = Vector {} as Vector<void*>
     pub active: void* = null
     pub cluster: bson.Doc = bson.Doc {}
     pub transaction: i64 = 0
@@ -186,18 +187,19 @@ pub struct Client:
         end
         client[0].servers.Free()
         each p in client[0].names:
-            ns := p as _Ns*
-            _drop(ns[0].db)
-            _drop(ns[0].coll)
-            _drop(ns[0].signature)
-            ns[0].settings.Free()
-            mem.Free(p)
+            _free_cell(p as _Ns*)
         end
         client[0].names.Free()
         each p in client[0].sessions:
             _free_session(p as _Session*)
         end
         client[0].sessions.Free()
+        each p in client[0].pool:
+            entry := p as _Lsid*
+            mem.Free(entry[0].id as void*)
+            mem.Free(p)
+        end
+        client[0].pool.Free()
         client[0].cluster.Free()
         client[0].opts.hosts.Free()
         client[0].opts.tags.Free()
@@ -218,7 +220,7 @@ func _end_all_sessions(client: _Client*):
         s := p as _Session*
         if s[0].state == _IN_PROGRESS: _done := _abort(s) end
     end
-    if client[0].session == null and client[0].sessions.Len() == 0: ret end
+    if client[0].session == null and client[0].pool.Len() == 0: ret end
     server := _root(client)[0].used
     if server == null or (server as _Server*)[0].conn == null: ret end
     goodbye := bson.New()
@@ -228,10 +230,10 @@ func _end_all_sessions(client: _Client*):
         goodbye.Add("id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 })
         goodbye.Close()
     end
-    each p in client[0].sessions:
-        s := p as _Session*
+    each p in client[0].pool:
+        entry := p as _Lsid*
         goodbye.OpenItem()
-        goodbye.Add("id", bson.Binary { data = s[0].lsid as void*, len = 16, subtype = 4 })
+        goodbye.Add("id", bson.Binary { data = entry[0].id as void*, len = 16, subtype = 4 })
         goodbye.Close()
     end
     goodbye.Close()
@@ -299,25 +301,49 @@ func _client_of(ns: _Ns*): _Client*:
     ret client
 end
 
+func _free_cell(ns: _Ns*):
+    _drop(ns[0].db)
+    _drop(ns[0].coll)
+    _drop(ns[0].signature)
+    ns[0].settings.Free()
+    mem.Free(ns as void*)
+end
+
+func _known_cell(
+    names &: Vector<void*>, db: str, coll: str, signature: str
+): void*:
+    each p in names:
+        known := p as _Ns*
+        if known[0].db == db and known[0].coll == coll and known[0].signature == signature: ret p end
+    end
+    ret null
+end
+
 func _cell(
     client: _Client*, db: str, coll: str, settings: bson.Doc, session: void*
 ): void*:
     mut signature := ""
     if settings.handle != null: signature = settings.ToCanonicalJson() end
-    each p in client[0].names:
-        known := p as _Ns*
-        if known[0].db == db and known[0].coll == coll and known[0].signature == signature and
-            known[0].session == session:
-            _drop(signature)
-            ret p
-        end
+    owner := session as _Session*
+    found := session == null ? _known_cell(
+        client[0].names, db, coll, signature
+    ) : _known_cell(
+        owner[0].names, db, coll, signature
+    )
+    if found != null:
+        _drop(signature)
+        ret found
     end
     ns := mem.AllocateZeroed(size(_Ns) as u64) as _Ns*
     ns[0] = _Ns { client = client as void*, db = _keep(db), coll = _keep(coll) }
     ns[0].signature = signature
     ns[0].session = session
     if settings.handle != null: ns[0].settings = settings.Clone() end
-    client[0].names.Push(ns as void*)
+    if session == null:
+        client[0].names.Push(ns as void*)
+    else:
+        owner[0].names.Push(ns as void*)
+    end
     ret ns as void*
 end
 

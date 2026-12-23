@@ -294,6 +294,7 @@ EOF_AMSGS
         http) flags="--type=http --platforms=linux,macos,windows" ;;
         api) flags="--type=api --platforms=linux,macos,windows" ;;
         apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
+        apidb) flags="--type=api --db=sqlite --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
@@ -310,7 +311,7 @@ EOF_AMSGS
             fi
         done
         case "$name" in
-        api | apirpc)
+        api | apirpc | apidb)
             for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
                 if [ ! -f "$proj/$need" ]; then
                     echo "FAIL $label (init wrote no $need)"
@@ -356,7 +357,7 @@ EOF_AMSGS
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http | api | apirpc)
+        http | api | apirpc | apidb)
             if [ -d std/net/api ] && [ "$name" != http ]; then
                 (cd "$proj" && "$SALAM_ABS" check . --no-color) >"$jobdir/check.log" 2>&1
                 ok=$?

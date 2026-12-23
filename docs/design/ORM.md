@@ -1,6 +1,6 @@
 # A built-in ORM for Salam
 
-Status: accepted design (2026-12-22), being implemented in the order of section 13. Rows 2 and 3 are done. Builds on `API_SHAPE.md`.
+Status: accepted design (2026-12-22), being implemented in the order of section 13. Rows 2 to 4 are done. Builds on `API_SHAPE.md`.
 
 ## Goal
 
@@ -177,7 +177,7 @@ end
 
 ```salam
 // store/users.salam
-mut g_pool := db.NewPool(10)
+mut g_pool := orm.NewPool(10, openDatabase)
 
 pub func Register(u: User): User throw:
     c := try orm.Acquire(g_pool)
@@ -224,11 +224,13 @@ with queries.
 `orm.Session` is what a generated function runs on. A handler runs on its own
 thread, so no connection is shared:
 
+- `orm.NewPool(limit, open)` makes an `orm.Pool`. It owns a `db.Pool`, because
+  a lease has to reach the pool it came from.
 - `orm.Acquire(pool)` returns an `orm.Lease`, a `Session` that is given back
   with `Release()`.
 - `orm.Begin(pool)` returns an `orm.Tx`, a `Session` that keeps one connection
-  until `Commit()` or `Rollback()`. A `Tx` that is released without a commit
-  rolls back.
+  until `Commit()` or `Rollback()`, which give it back. A `Tx` that is released
+  without a commit rolls back.
 - A console program can use one connection as its `Session`.
 
 ```salam
@@ -371,12 +373,11 @@ batch that adds them.
 
 - A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Session`,
   `Lease`, `Tx` and the errors. The rest is derived per model.
-- `Session` is a new interface: `ExecArgs`, `QueryArgs`, `Changes`,
-  `LastInsertId`, `Error`. `ArgsTx` lacks the last three, so the transaction
-  types of the three drivers gain them.
+- `Session` is a new interface: `Kind`, `ExecArgs`, `QueryArgs`, `Changes`,
+  `LastInsertId`, `Error`. `db.ArgsTx` gained the last three.
 - Values are always bound, never put into the SQL text.
-- A unique violation has its own error kind, so "email taken" needs no query
-  before the insert, which two requests could both pass.
+- A unique violation has the error kind `AlreadyExists`, so "email taken" needs
+  no query before the insert, which two requests could both pass.
 - A validated type is checked again when a row is read, so an `Email` can
   always be trusted. A bad row throws with the table, column and key.
 - Opening a driver that is not the project's `dialect` fails.
@@ -471,5 +472,3 @@ Done means:
   but not the order of creation. Ordering by another column is a query in
   `queries/` unless that proves too common.
 - `Update` writes all columns. Writing only some is a query.
-- Whether the error kind for a unique violation is a new `ErrorKind` or a
-  function of `orm` that looks at the error.

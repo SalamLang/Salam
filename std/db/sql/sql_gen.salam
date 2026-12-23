@@ -238,6 +238,17 @@ func name_marker(src: str, t: Token): bool:
     ret t.kind == TK_PARAM and t.len > 1 and src[t.off] == ':'
 end
 
+func holds(list: Vector<int>, value: int): bool:
+    mut i := 0
+    until i < list.Len():
+        if list.Get(i) == value:
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
 func rewrite_names(
     query: str,
     d: Dialect,
@@ -271,6 +282,7 @@ func rewrite_names(
         ret str.Clone(query)
     end
     mut sb := str.NewBuilder()
+    mut only := Vector {} as Vector<int>
     mut pos := 0
     mut k := 0
     until k < l.toks.Len():
@@ -280,11 +292,14 @@ func rewrite_names(
             str.BufAppend(sb, piece)
             mem.Free(piece as void*)
             name := query.Substr(t.off + 1, t.len - 1)
+            tested := ld.numbered_param and not single and k + 1 < l.toks.Len() and tok_is_kw(
+                query, l.toks.Get(k + 1), "IS"
+            )
             mut at := -1
-            if ld.numbered_param:
+            if ld.numbered_param and not tested:
                 mut j := 0
                 until j < names.Len():
-                    if str.Equals(names.Get(j), name):
+                    if str.Equals(names.Get(j), name) and not holds(only, j):
                         at = j
                         break
                     end
@@ -294,6 +309,9 @@ func rewrite_names(
             if at < 0:
                 at = names.Len()
                 names.Push(str.Clone(name))
+                if tested:
+                    only.Push(at)
+                end
             end
             mem.Free(name as void*)
             mut mark := str.Clone("?")
@@ -302,6 +320,9 @@ func rewrite_names(
                 mark = "$" + str.FromInt((single ? 1 : at + 1) as i64)
             end
             str.BufAppend(sb, mark)
+            if tested and not pad:
+                str.BufAppend(sb, "::text")
+            end
             if pad:
                 mut w := mark.Len()
                 until w < t.len:
@@ -319,6 +340,7 @@ func rewrite_names(
     mem.Free(tail as void*)
     out := str.BufStr(sb)
     str.BufFree(sb)
+    only.Free()
     l.toks.Free()
     ret out
 end
@@ -433,6 +455,15 @@ func arg_plan(a: Analysis): Vector<int>:
     ret plan
 end
 
+func emit_read_failure(sb &: str.StringBuilder, cleanup: str):
+    str.BufAppend(sb, "    if r.Failed():\n")
+    str.BufAppend(sb, "        failure := orm.Failure(c)\n")
+    str.BufAppend(sb, "        db.FreeRows(r)\n")
+    str.BufAppend(sb, cleanup)
+    str.BufAppend(sb, "        throw failure\n")
+    str.BufAppend(sb, "    end\n")
+end
+
 func emit_args(sb &: str.StringBuilder, names: Vector<str>, kinds: Vector<int>):
     str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
     str.BufAppend(sb, "    defer sql.FreeArgs(a)\n")
@@ -511,6 +542,8 @@ func named_plan(
     taken.Push("db")
     taken.Push("sql")
     taken.Push("mem")
+    taken.Push("orm")
+    taken.Push("failure")
     mut seen := Vector {} as Vector<str>
     mut safe := Vector {} as Vector<str>
     mut types := Vector {} as Vector<int>
@@ -802,9 +835,20 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
     end
     mut sb := str.NewBuilder()
     str.BufAppend(sb, "package " + pkg + "\n\n")
-    str.BufAppend(sb, "import db\n")
+    mut reads := false
+    mut x := 0
+    until x < queries.Len():
+        kind := queries.Get(x).kind
+        if kind == Q_ONE or kind == Q_MANY:
+            reads = true
+        end
+        x++
+    end
+    if reads:
+        str.BufAppend(sb, "import db\n")
+    end
+    str.BufAppend(sb, "import db.orm\n")
     str.BufAppend(sb, "import db.sql\n")
-    str.BufAppend(sb, "import mem\n")
     str.BufAppend(sb, "\n")
     mut k := 0
     until k < queries.Len():
@@ -837,25 +881,6 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         end
         k++
     end
-    if queries.Len() > 0:
-        str.BufAppend(
-            sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n"
-        )
-        str.BufAppend(sb, "    mut rep := sql.Report {}\n")
-        str.BufAppend(sb, "    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)\n")
-        str.BufAppend(sb, "    if rep.errors > 0:\n")
-        str.BufAppend(sb, "        mem.Free(out as void*)\n")
-        str.BufAppend(
-            sb,
-            "        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n"
-        )
-        str.BufAppend(sb, "        sql.FreeReport(rep)\n")
-        str.BufAppend(sb, "        throw e\n")
-        str.BufAppend(sb, "    end\n")
-        str.BufAppend(sb, "    sql.FreeReport(rep)\n")
-        str.BufAppend(sb, "    ret out\n")
-        str.BufAppend(sb, "end\n\n")
-    end
     mut m := 0
     until m < queries.Len():
         q := queries.Get(m)
@@ -877,7 +902,7 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         end
         mut fields := name_set(a, true, "col", noplan)
         plist := param_list(pnames, kinds)
-        sig := "pub func " + q.name + "(c: dyn db.Connection" + plist
+        sig := "pub func " + q.name + "(c: dyn orm.Session" + plist
         if q.kind == Q_ONE:
             str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row throw:\n")
         else q.kind == Q_MANY:
@@ -889,49 +914,36 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         end
         mem.Free(plist as void*)
         emit_args(sb, pnames, kinds)
-        str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(text) + ", a)\n")
-        str.BufAppend(sb, "    defer mem.Free(q as void*)\n")
+        literal := salam_string(text)
         if q.kind == Q_ONE:
             str.BufAppend(sb, "    mut out := " + q.name + "Row {}\n")
             str.BufAppend(sb, "    ok = false\n")
-            str.BufAppend(sb, "    r := c.Query(q)\n")
-            str.BufAppend(sb, "    if not r.Ok():\n")
-            str.BufAppend(sb, "        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-            str.BufAppend(sb, "        db.FreeRows(r)\n")
-            str.BufAppend(sb, "        throw e\n")
-            str.BufAppend(sb, "    end\n")
+            str.BufAppend(sb, "    r := try orm.Query(c, " + literal + ", a)\n")
             str.BufAppend(sb, "    if r.Next():\n")
             emit_reads(sb, a, fields, "        ")
             str.BufAppend(sb, "        ok = true\n")
             str.BufAppend(sb, "    end\n")
+            emit_read_failure(sb, "")
             str.BufAppend(sb, "    db.FreeRows(r)\n")
             str.BufAppend(sb, "    ret out\n")
         else q.kind == Q_MANY:
+            str.BufAppend(sb, "    r := try orm.Query(c, " + literal + ", a)\n")
             str.BufAppend(sb, "    mut rows := Vector {} as Vector<" + q.name + "Row>\n")
-            str.BufAppend(sb, "    r := c.Query(q)\n")
-            str.BufAppend(sb, "    if not r.Ok():\n")
-            str.BufAppend(sb, "        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-            str.BufAppend(sb, "        db.FreeRows(r)\n")
-            str.BufAppend(sb, "        throw e\n")
-            str.BufAppend(sb, "    end\n")
             str.BufAppend(sb, "    until r.Next():\n")
             str.BufAppend(sb, "        mut out := " + q.name + "Row {}\n")
             emit_reads(sb, a, fields, "        ")
             str.BufAppend(sb, "        rows.Push(out)\n")
             str.BufAppend(sb, "    end\n")
+            emit_read_failure(sb, "        rows.Free()\n")
             str.BufAppend(sb, "    db.FreeRows(r)\n")
             str.BufAppend(sb, "    ret rows\n")
         else q.kind == Q_EXECROWS:
-            str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
-            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-            str.BufAppend(sb, "    end\n")
-            str.BufAppend(sb, "    ret c.Changes()\n")
+            str.BufAppend(sb, "    ret try orm.Exec(c, " + literal + ", a)\n")
         else:
-            str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
-            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-            str.BufAppend(sb, "    end\n")
+            str.BufAppend(sb, "    try orm.Exec(c, " + literal + ", a)\n")
             str.BufAppend(sb, "    ret true\n")
         end
+        mem.Free(literal as void*)
         str.BufAppend(sb, "end\n")
         if m + 1 < queries.Len():
             str.BufAppend(sb, "\n")

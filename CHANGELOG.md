@@ -8,6 +8,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.orm`: a new package for database code. `Session` is what a query function runs on, `Pool`, `Lease` and `Tx` give each request its own connection or transaction, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
+
+- Behaviour change: the functions written by `salam sql generate` take a `dyn orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a driver connection, a lease or a transaction.
+
+- Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.

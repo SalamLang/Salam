@@ -1,0 +1,354 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "orm"
+@fa "نگاشت"
+package orm
+
+import str
+import mem
+import db
+
+const _WAIT_MS := 5000
+
+@en "Session"
+@fa "نشست"
+pub interface Session:
+    @en "Kind"
+    @fa "نوع"
+    func Kind(): str
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    func ExecArgs(query: str, args: db.Args): int
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    func QueryArgs(query: str, args: db.Args): dyn db.Rows
+    @en "Changes"
+    @fa "تعداد تغییرات"
+    func Changes(): i64
+    @en "LastInsertId"
+    @fa "شناسه آخرین درج"
+    func LastInsertId(): i64
+    @en "Error"
+    @fa "خطا"
+    func Error(): str
+end
+
+@en "Pool"
+@fa "استخر"
+pub struct Pool:
+    @en "cell"
+    @fa "خانه"
+    pub cell: Vector<db.Pool> = Vector {}
+    @en "wait_ms"
+    @fa "مهلت انتظار"
+    pub wait_ms: int = _WAIT_MS
+end
+
+@en "Lease"
+@fa "اجاره"
+pub struct Lease:
+    @en "pool"
+    @fa "استخر"
+    pub pool: db.Pool* = null
+    @en "id"
+    @fa "شماره"
+    pub id: int = -1
+    @en "conn"
+    @fa "اتصال"
+    pub conn: dyn db.Connection
+    @en "bound"
+    @fa "اتصال مقداردار"
+    pub bound: dyn db.ArgsConnection
+
+    @en "Kind"
+    @fa "نوع"
+    pub func Kind(): str: ret this.conn.Kind() end
+
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: db.Args): int:
+        if this.id < 0:
+            ret -1
+        end
+        ret this.bound.ExecArgs(query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
+        if this.id < 0:
+            ret _nothing(this.pool).QueryArgs(query, args)
+        end
+        ret this.bound.QueryArgs(query, args)
+    end
+
+    @en "Changes"
+    @fa "تعداد تغییرات"
+    pub func Changes(): i64:
+        if this.id < 0:
+            ret 0
+        end
+        ret this.conn.Changes()
+    end
+
+    @en "LastInsertId"
+    @fa "شناسه آخرین درج"
+    pub func LastInsertId(): i64:
+        if this.id < 0:
+            ret 0
+        end
+        ret this.conn.LastInsertId()
+    end
+
+    @en "Error"
+    @fa "خطا"
+    pub func Error(): str:
+        if this.id < 0:
+            ret "the connection was released"
+        end
+        ret this.conn.Error()
+    end
+
+    @en "Release"
+    @fa "آزادسازی"
+    pub func Release():
+        if this.id < 0:
+            ret
+        end
+        db.Release(this.pool[0], this.id)
+        this.id = -1
+    end
+end
+
+@en "Tx"
+@fa "تراکنش"
+pub struct Tx:
+    @en "pool"
+    @fa "استخر"
+    pub pool: db.Pool* = null
+    @en "id"
+    @fa "شماره"
+    pub id: int = -1
+    @en "conn"
+    @fa "اتصال"
+    pub conn: dyn db.Connection
+    @en "tx"
+    @fa "تراکنش"
+    pub tx: dyn db.ArgsTx
+    @en "open"
+    @fa "باز"
+    pub open: bool = false
+
+    @en "Kind"
+    @fa "نوع"
+    pub func Kind(): str: ret this.conn.Kind() end
+
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: db.Args): int:
+        if not this.open:
+            ret -1
+        end
+        ret this.tx.ExecArgs(query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
+        if not this.open:
+            ret _nothing(this.pool).QueryArgs(query, args)
+        end
+        ret this.tx.QueryArgs(query, args)
+    end
+
+    @en "Changes"
+    @fa "تعداد تغییرات"
+    pub func Changes(): i64:
+        if not this.open:
+            ret 0
+        end
+        ret this.tx.Changes()
+    end
+
+    @en "LastInsertId"
+    @fa "شناسه آخرین درج"
+    pub func LastInsertId(): i64:
+        if not this.open:
+            ret 0
+        end
+        ret this.tx.LastInsertId()
+    end
+
+    @en "Error"
+    @fa "خطا"
+    pub func Error(): str:
+        if not this.open:
+            ret "the transaction has ended"
+        end
+        ret this.tx.Error()
+    end
+
+    @en "Commit"
+    @fa "ثبت تراکنش"
+    pub func Commit() throw:
+        if not this.open:
+            throw _ended()
+        end
+        if this.tx.Commit() != 0:
+            failure := _failure(this.tx.Error())
+            this.Release()
+            throw failure
+        end
+        this.open = false
+        this.Release()
+    end
+
+    @en "Rollback"
+    @fa "بازگردانی"
+    pub func Rollback() throw:
+        if not this.open:
+            throw _ended()
+        end
+        if this.tx.Rollback() != 0:
+            failure := _failure(this.tx.Error())
+            this.open = false
+            this.Release()
+            throw failure
+        end
+        this.open = false
+        this.Release()
+    end
+
+    @en "Release"
+    @fa "آزادسازی"
+    pub func Release():
+        if this.id < 0:
+            ret
+        end
+        if this.open:
+            this.tx.Rollback()
+            this.open = false
+        end
+        db.FreeArgsTx(this.tx)
+        db.Release(this.pool[0], this.id)
+        this.id = -1
+    end
+end
+
+func _nothing(pool: db.Pool*): dyn db.ArgsConnection:
+    ret db.ArgsConn(pool[0], db.NO_LEASE)
+end
+
+func _ended(): Error:
+    ret Error.New(ErrorKind.InvalidArgument, "the transaction has ended")
+end
+
+func _failure(message: str): Error:
+    if message.Len() == 0:
+        ret Error.New(ErrorKind.Io, "the database refused the statement")
+    end
+    low := message.Lower()
+    mut kind := ErrorKind.Io
+    if str.Contains(low, "unique constraint") or str.Contains(low, "duplicate entry") or str.Contains(
+        low, "must be unique"
+    ):
+        kind = ErrorKind.AlreadyExists
+    end
+    mem.Free(low as void*)
+    ret Error.New(kind, message).OwnMessage()
+end
+
+@en "NewPool"
+@fa "استخر تازه"
+pub func NewPool(limit: int, open: func () dyn db.BoundConnection): Pool:
+    mut cell := Vector {} as Vector<db.Pool>
+    cell.Push(db.NewPoolOpenBound(limit, open))
+    ret Pool { cell = cell }
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close(p &: Pool):
+    if p.cell.Len() == 0:
+        ret
+    end
+    db.Free(p.cell.Ref(0)[0])
+    p.cell.Free()
+end
+
+@en "Acquire"
+@fa "گرفتن"
+pub func Acquire(p: Pool): Lease throw:
+    if p.cell.Len() == 0:
+        throw Error.New(ErrorKind.Unavailable, "the pool is not open")
+    end
+    inner := p.cell.Ref(0)
+    id := db.AcquireTimeout(inner[0], p.wait_ms)
+    if not db.Leased(id):
+        throw Error.New(ErrorKind.Unavailable, "no database connection is free")
+    end
+    ret Lease {
+        pool = inner,
+        id = id,
+        conn = db.Conn(inner[0], id),
+        bound = db.ArgsConn(inner[0], id)
+    }
+end
+
+@en "Begin"
+@fa "آغاز"
+pub func Begin(p: Pool): Tx throw:
+    mut lease := try Acquire(p)
+    tx := db.FreshArgsTx(lease.bound.BeginArgs())
+    if not tx.Ok():
+        failure := _failure(lease.conn.Error())
+        db.FreeArgsTx(tx)
+        lease.Release()
+        throw failure
+    end
+    ret Tx {
+        pool = lease.pool,
+        id = lease.id,
+        conn = lease.conn,
+        tx = tx,
+        open = true
+    }
+end
+
+@en "Failure"
+@fa "خطای پایگاه"
+pub func Failure(c: dyn Session): Error:
+    ret _failure(c.Error())
+end
+
+@en "Exec"
+@fa "اجرا"
+pub func Exec(c: dyn Session, query: str, args: db.Args): i64 throw:
+    if c.ExecArgs(query, args) != 0:
+        throw Failure(c)
+    end
+    ret c.Changes()
+end
+
+@en "Query"
+@fa "پرسمان"
+pub func Query(c: dyn Session, query: str, args: db.Args): dyn db.Rows throw:
+    rows := c.QueryArgs(query, args)
+    if not rows.Ok():
+        failure := Failure(c)
+        db.FreeRows(rows)
+        throw failure
+    end
+    ret rows
+end

@@ -219,6 +219,7 @@ interface.
 | `db.clickhouse`     | experimental | added 2026-11-04                                                              |
 | `db.elasticsearch`  | experimental | added 2026-10-17                                                              |
 | `db.meilisearch`    | experimental | added 2026-10-16                                                              |
+| `db.mongodb`        | experimental | added 2026-12-22                                                              |
 | `db.mysql`          | stable       | 43 test programs, page, in the tree since 2026-06-26                          |
 | `db.opensearch`     | experimental | added 2026-10-17                                                              |
 | `db.postgres`       | stable       | 7 test programs, page, in the tree since 2026-08-18                           |

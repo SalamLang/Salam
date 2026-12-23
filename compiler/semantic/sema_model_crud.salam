@@ -1,11 +1,14 @@
 package semantic
 
 import str
+import os
+import io
 import db.sql
 
 include co "../sal_core.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
+include pth "../sal_path.salam"
 
 struct CrudCol:
     pub name: str = ""
@@ -56,9 +59,46 @@ func crud_name(name: str): str:
     ret str.Replace(str.Replace(derive_key(name), DV_ZWNJ, "_z"), " ", "_s")
 end
 
+func crud_taken(s &: Sema, home: int, spelling: str, sp: co.SrcSpan): bool:
+    if str.Contains(spelling, ".") or scope_lookup_local(s, home, spelling) == 0:
+        ret false
+    end
+    serr(
+        s,
+        471,
+        sp,
+        co.Format1(
+            i18.Tr(
+                "db.orm already has something named '%s'; rename this type or declare it in its own package"
+            ),
+            co.ArgStr(spelling)
+        )
+    )
+    ret true
+end
+
 func crud_fail(s &: Sema, code: int, sp: co.SrcSpan, msg: str): int:
     serr(s, code, sp, msg)
     ret 0
+end
+
+func crud_stored(dialect: int, root: str, name: str): str:
+    low := name.Lower()
+    if dialect != sql.POSTGRES or str.Equals(name, low):
+        ret name
+    end
+    dir := pth.PathJoin(root, "migrations")
+    if os.IsDir(dir):
+        entries := os.ListDir(dir)
+        defer entries.Free()
+        each e in entries:
+            if str.EndsWith(e, ".sql") and
+                str.Contains(io.ReadFile(pth.PathJoin(dir, e)), "\"" + name + "\""):
+                ret name
+            end
+        end
+    end
+    ret low
 end
 
 func crud_quote(dialect: int, name: str): str:
@@ -84,7 +124,14 @@ func crud_enum_cases(s &: Sema, a &: at.Ast, t: int, out &: Vector<str>):
 end
 
 func crud_column(
-    s &: Sema, a &: at.Ast, ssym: int, c: ModelColumn, key: bool, sp: co.SrcSpan, out &: CrudCol
+    s &: Sema,
+    a &: at.Ast,
+    ssym: int,
+    c: ModelColumn,
+    key: bool,
+    home: int,
+    sp: co.SrcSpan,
+    out &: CrudCol
 ): bool:
     t := model_field_type(s, ssym, c.field)
     if t < 0 or type_is_error(s, t):
@@ -114,6 +161,9 @@ func crud_column(
     out.base = ty_at(s, base).kind
     out.checked = v.distinct != 0 and vt_is_validated(s, a, v.distinct)
     out.spelling = derive_type_spelling(s, inner)
+    if (v.distinct != 0 or out.base == TY_ENUM) and crud_taken(s, home, out.spelling, sp):
+        ret false
+    end
     if out.base == TY_ENUM and v.distinct == 0:
         crud_enum_cases(s, a, base, out.cases)
     end
@@ -133,7 +183,7 @@ func crud_column(
 end
 
 func crud_model(
-    s &: Sema, a &: at.Ast, t: int, op: str, sp: co.SrcSpan, out &: CrudModel
+    s &: Sema, a &: at.Ast, t: int, op: str, home: int, sp: co.SrcSpan, out &: CrudModel
 ): bool:
     v := ty_at(s, t)
     mut did := 0
@@ -150,6 +200,10 @@ func crud_model(
                 co.ArgStr(type_to_string(s, t))
             )
         )
+        ret false
+    end
+    out.spelling = derive_type_spelling(s, t)
+    if crud_taken(s, home, out.spelling, sp):
         ret false
     end
     file := at.Get(a, did).src_file
@@ -170,7 +224,7 @@ func crud_model(
         ret false
     end
     out.engine = out.dialect == sql.SQLITE ? "sqlite" : (out.dialect == sql.MYSQL ? "mysql" : "postgres")
-    out.spelling = derive_type_spelling(s, t)
+    out.table = crud_stored(out.dialect, root, out.table)
     mut key_fields := Vector {} as Vector<str>
     defer key_fields.Free()
     if not model_key(a, did, key_fields, out.maker):
@@ -208,9 +262,10 @@ func crud_model(
             is_key = false
         end
         mut col := CrudCol {}
-        if not crud_column(s, a, v.decl, mc, is_key, sp, col):
+        if not crud_column(s, a, v.decl, mc, is_key, home, sp, col):
             ret false
         end
+        col.name = crud_stored(out.dialect, root, col.name)
         out.cols.Push(col)
     end
     each k in key_fields:
@@ -546,7 +601,7 @@ func crud_update(m: CrudModel, fname: str): str:
     find := "SELECT 1 FROM " + crud_quote(m.dialect, m.table) + crud_where(m, 1)
     out += "    if changed > 0 as i64:\n        ret true\n    end\n    mut b := _args()\n    defer _free(b)\n"
     ret out + crud_into_b(keys) + "    r := try Query(c, " + jd_quote(find) +
-        ", b)\n    defer db.FreeRows(r)\n    ret r.Next()\nend\n"
+        ", b)\n    defer db.FreeRows(r)\n    found := r.Next()\n    if r.Failed():\n        throw Failure(c)\n    end\n    ret found\nend\n"
 end
 
 func model_crud(
@@ -585,7 +640,7 @@ func model_crud(
         ret known
     end
     mut m := CrudModel {}
-    if not crud_model(s, a, t, op, sp, m):
+    if not crud_model(s, a, t, op, home, sp, m):
         ret 0
     end
     reader := fname + "_row"

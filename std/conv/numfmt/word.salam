@@ -1,0 +1,457 @@
+package numfmt
+
+import mem
+
+if (SALAM_ARCH_X64 or SALAM_ARCH_ARM64) and not defined(SALAM_JS):
+    const ZEROS8 := 0x3030303030303030
+    const SHORT_MAX := 100000000000000
+    const ONES8 := 0x0101010101010101
+    const TENS := [
+        1 as u64, 10 as u64, 100 as u64, 1000 as u64, 10000 as u64, 100000 as u64, 1000000 as u64,
+        10000000 as u64, 100000000 as u64
+    ]
+
+    pure func _mulhi(a: u64, b: u64): u64:
+        ret (((a as u128) * (b as u128)) >> 64) as u64
+    end
+
+    inline func _put8(at: u64, w: u64):
+        p := (at as void*) as u64*
+        p[0] = w
+    end
+
+    inline func _put1(at: u64, c: u8):
+        p := (at as void*) as u8*
+        p[0] = c
+    end
+
+    inline pure func _bcd8(v: u32): u64:
+        high := v / (10000 as u32)
+        low := v - (high * (10000 as u32))
+        x := (high as u64) | ((low as u64) << (32 as u64))
+        q := ((x * (10486 as u64)) >> (20 as u64)) & (0x7F0000007F as u64)
+        y := (x << (16 as u64)) - (q * (6553599 as u64))
+        t := ((y * (103 as u64)) >> (10 as u64)) & (0xF000F000F000F as u64)
+        ret (y << (8 as u64)) - (t * (2559 as u64))
+    end
+
+    inline pure func _low_bytes(x: u64): u64:
+        below := (x & ((0 as u64) - x)) - (1 as u64)
+        full := (below >> (7 as u64)) & (ONES8 as u64)
+        ret (full * (ONES8 as u64)) >> (56 as u64)
+    end
+
+    inline pure func _used_bytes(digits: u64): u64:
+        mut m := ((digits + (0x7F7F7F7F7F7F7F7F as u64)) >> (7 as u64)) & (ONES8 as u64)
+        m |= m >> (8 as u64)
+        m |= m >> (16 as u64)
+        m |= m >> (32 as u64)
+        ret (m * (ONES8 as u64)) >> (56 as u64)
+    end
+
+    inline pure func _keep(w: u64, n: u64): u64:
+        ret w & (((1 as u64) << (n * (8 as u64))) - (1 as u64))
+    end
+
+    inline pure func _spill(w: u64, sign: u64): u64:
+        ret (w >> (1 as u64)) >> ((63 as u64) - sign)
+    end
+
+    func _format_mag(x: u64, neg: bool): str:
+        q := x / (100000000 as u64)
+        tail := _bcd8((x - (q * (100000000 as u64))) as u32)
+        sign := neg ? 8 as u64 : 0 as u64
+        dash := neg ? 45 as u64 : 0 as u64
+        wide := x >= (SHORT_MAX as u64)
+        mut w0 := 0 as u64
+        mut w1 := 0 as u64
+        mut w2 := 0 as u64
+        if q == (0 as u64):
+            skip := _low_bytes(tail | ((1 as u64) << (56 as u64))) * (8 as u64)
+            w0 = (tail | (ZEROS8 as u64)) >> skip
+        else q < (100000000 as u64):
+            h := _bcd8(q as u32)
+            z := tail | (ZEROS8 as u64)
+            skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
+            w0 = ((h | (ZEROS8 as u64)) >> skip) | ((z << ((56 as u64) - skip)) << (8 as u64))
+            w1 = z >> skip
+        else:
+            top := q / (100000000 as u64)
+            mid := _bcd8((q - (top * (100000000 as u64))) as u32) | (ZEROS8 as u64)
+            h := _bcd8(top as u32)
+            z := tail | (ZEROS8 as u64)
+            skip := _low_bytes(h | ((1 as u64) << (56 as u64))) * (8 as u64)
+            room := (64 as u64) - skip
+            w0 = ((h | (ZEROS8 as u64)) >> skip) | (mid << room)
+            w1 = (mid >> skip) | (z << room)
+            w2 = z >> skip
+        end
+        buf := mem.MustAllocate(wide ? 24 as u64 : 16 as u64) as str
+        at := (buf as void*) as u64
+        _put8(at, (w0 << sign) | dash)
+        _put8(at + (8 as u64), (w1 << sign) | _spill(w0, sign))
+        if wide:
+            _put8(at + (16 as u64), (w2 << sign) | _spill(w1, sign))
+        end
+        ret buf
+    end
+
+    func _put_text(p: u8*, neg: bool, w0: u64, w1: u64, w2: u64, n: int): int:
+        mut a := w0
+        mut b := w1
+        mut c := w2
+        used := n as u64
+        if used < (8 as u64):
+            a = _keep(w0, used)
+            b = 0 as u64
+            c = 0 as u64
+        else used < (16 as u64):
+            b = _keep(w1, used - (8 as u64))
+            c = 0 as u64
+        else:
+            c = _keep(w2, used - (16 as u64))
+        end
+        lead := neg ? 1 as u64 : 0 as u64
+        sign := lead * (8 as u64)
+        at := p as u64
+        _put8(at, (a << sign) | (lead * (45 as u64)))
+        _put8(at + (8 as u64), (b << sign) | _spill(a, sign))
+        _put8(at + (16 as u64), (c << sign) | _spill(b, sign))
+        ret n + (lead as int)
+    end
+
+    func _put_science(p: u8*, neg: bool, w0: u64, w1: u64, w2: u64, n: int, x: int): int:
+        base := p as u64
+        mut k := neg ? 1 as u64 : 0 as u64
+        _put1(base, 45 as u8)
+        _put1(base + k, w0 as u8)
+        _put1(base + k + (1 as u64), 46 as u8)
+        _put8(base + k + (2 as u64), (w0 >> (8 as u64)) | (w1 << (56 as u64)))
+        _put8(base + k + (10 as u64), (w1 >> (8 as u64)) | (w2 << (56 as u64)))
+        k += (n > 1 ? n + 1 : 1) as u64
+        _put1(base + k, 101 as u8)
+        _put1(base + k + (1 as u64), (x < 0 ? 45 : 43) as u8)
+        k += 2 as u64
+        ax := x < 0 ? -x : x
+        if ax >= 100:
+            _put1(base + k, (48 + (ax / 100)) as u8)
+            k++
+        end
+        _put1(base + k, (48 + ((ax / 10) % 10)) as u8)
+        _put1(base + k + (1 as u64), (48 + (ax % 10)) as u8)
+        _put1(base + k + (2 as u64), 0 as u8)
+        ret (k as int) + 2
+    end
+
+    func _render(p: u8*, neg: bool, digits: u64, k: int, prec_floor: int): int:
+        mut n := 17
+        mut d := digits
+        if d < (10000000000000000 as u64):
+            if d >= (1000000000000000 as u64):
+                n = 16
+                d *= 10 as u64
+            else:
+                n = _count_digits(d)
+                d *= n < 9 ? TENS[9 - n] * TENS[8] : TENS[17 - n]
+            end
+        end
+        x := (n - 1) + k
+        q := d / (100000000 as u64)
+        lead := q / (100000000 as u64)
+        a := _bcd8((q - (lead * (100000000 as u64))) as u32)
+        b := _bcd8((d - (q * (100000000 as u64))) as u32)
+        n = 1 + (b != (0 as u64) ? _used_bytes(b) + (8 as u64) : _used_bytes(a)) as int
+        za := a | (ZEROS8 as u64)
+        zb := b | (ZEROS8 as u64)
+        w0 := (lead | (48 as u64)) | (za << (8 as u64))
+        w1 := (za >> (56 as u64)) | (zb << (8 as u64))
+        w2 := zb >> (56 as u64)
+        prec := n > prec_floor ? n : prec_floor
+        if x < -4 or x >= prec:
+            ret _put_science(p, neg, w0, w1, w2, n, x)
+        end
+        if x < 0:
+            up := ((1 - x) * 8) as u64
+            down := (64 as u64) - up
+            ret _put_text(
+                p,
+                neg,
+                _keep(0x30303030302E30 as u64, (1 - x) as u64) | (w0 << up),
+                (w0 >> down) | (w1 << up),
+                (w1 >> down) | (w2 << up),
+                n + 1 - x
+            )
+        end
+        if x >= (n - 1):
+            ret _put_text(p, neg, w0, w1, w2, x + 1)
+        end
+        if x < 7:
+            unit := (1 as u64) << (((x + 1) * 8) as u64)
+            below := w0 & (unit - (1 as u64))
+            ret _put_text(
+                p,
+                neg,
+                below | (unit * (46 as u64)) | ((w0 - below) << (8 as u64)),
+                (w0 >> (56 as u64)) | (w1 << (8 as u64)),
+                (w1 >> (56 as u64)) | (w2 << (8 as u64)),
+                n + 1
+            )
+        end
+        if x == 15:
+            ret _put_text(p, neg, w0, w1, (46 as u64) | (w2 << (8 as u64)), n + 1)
+        end
+        unit := (1 as u64) << (((x - 7) * 8) as u64)
+        below := w1 & (unit - (1 as u64))
+        ret _put_text(
+            p,
+            neg,
+            w0,
+            below | (unit * (46 as u64)) | ((w1 - below) << (8 as u64)),
+            (w1 >> (56 as u64)) | (w2 << (8 as u64)),
+            n + 1
+        )
+    end
+
+    func _short_decimal(a: f64, neg: bool, p: u8*): int:
+        if not (a < 1e7):
+            m := a < 1e11 ? (a * 1e4 + 0.5) as i64 : 0 as i64
+            if m != (0 as i64) and (m as f64) / 1e4 == a:
+                ret _render(p, neg, m as u64, -4, 15)
+            end
+            exact := a < 1e15 ? a as i64 : 0 as i64
+            if exact != (0 as i64) and (exact as f64) == a:
+                ret _render(p, neg, exact as u64, 0, 15)
+            end
+            ret 0
+        end
+        m := (a * 1e8 + 0.5) as i64
+        if m < (10000 as i64) or (m as f64) / 1e8 != a:
+            ret 0
+        end
+        whole := (m as u64) / (100000000 as u64)
+        frac := ((m as u64) - (whole * (100000000 as u64))) as u32
+        h := _bcd8(whole as u32)
+        skip := _low_bytes(h | ((1 as u64) << (56 as u64)))
+        n := (8 as u64) - skip
+        w := (h | (ZEROS8 as u64)) >> (skip * (8 as u64))
+        if frac == (0 as u32):
+            ret _put_text(p, neg, w, 0 as u64, 0 as u64, n as int)
+        end
+        f := _bcd8(frac)
+        z := f | (ZEROS8 as u64)
+        up := n * (8 as u64)
+        ret _put_text(
+            p,
+            neg,
+            w | ((((z << (8 as u64)) | (46 as u64)) << up)),
+            z >> ((56 as u64) - up),
+            0 as u64,
+            (n + _used_bytes(f) + (1 as u64)) as int
+        )
+    end
+
+    func _lead_zeros(v: u64): int:
+        high := v >> (11 as u64)
+        if high != (0 as u64):
+            ret 1075 - ((_f64_bits((high as i64) as f64) >> (52 as u64)) as int)
+        end
+        ret 1086 - ((_f64_bits((v as i64) as f64) >> (52 as u64)) as int)
+    end
+else:
+    const DIGIT_PAIRS := "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+    pure func _mulhi(a: u64, b: u64): u64:
+        al := a & (LOW32 as u64)
+        ah := a >> (32 as u64)
+        bl := b & (LOW32 as u64)
+        bh := b >> (32 as u64)
+        t := (ah * bl) + ((al * bl) >> (32 as u64))
+        u := (al * bh) + (t & (LOW32 as u64))
+        ret (ah * bh) + (t >> (32 as u64)) + (u >> (32 as u64))
+    end
+
+    inline func _put_pair(p: u8*, at: u64, pairs: i8*, v: u32):
+        j := (v as u64) * (2 as u64)
+        p[at] = pairs[j] as u8
+        p[at + (1 as u64)] = pairs[j + (1 as u64)] as u8
+    end
+
+    func _put_digits(p: u8*, v: u64, n: int):
+        pairs := _bp(DIGIT_PAIRS)
+        mut t := v
+        mut i := n as u64
+        until t >= (100000000 as u64):
+            q := t / (100000000 as u64)
+            r := (t - (q * (100000000 as u64))) as u32
+            t = q
+            high := r / (10000 as u32)
+            low := r % (10000 as u32)
+            i -= (8 as u64)
+            _put_pair(p, i, pairs, high / (100 as u32))
+            _put_pair(p, i + (2 as u64), pairs, high % (100 as u32))
+            _put_pair(p, i + (4 as u64), pairs, low / (100 as u32))
+            _put_pair(p, i + (6 as u64), pairs, low % (100 as u32))
+        end
+        mut rest := t as u32
+        until i >= (2 as u64):
+            i -= (2 as u64)
+            _put_pair(p, i, pairs, rest % (100 as u32))
+            rest /= (100 as u32)
+        end
+        if i == (1 as u64):
+            p[0] = (48 + (rest as int)) as u8
+        end
+    end
+
+    func _render(p: u8*, neg: bool, digits: u64, k: int, prec_floor: int): int:
+        mut d := digits
+        mut e := k
+        until (d % (10 as u64)) == (0 as u64):
+            d /= (10 as u64)
+            e++
+        end
+        n := _count_digits(d)
+        x := (n - 1) + e
+        prec := n > prec_floor ? n : prec_floor
+        mut at := 0
+        if neg:
+            p[0] = 45 as u8
+            at = 1
+        end
+        if x < -4 or x >= prec:
+            _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+            if n > 1:
+                mut i := n
+                until i > 1:
+                    p[at + i] = p[(at + i) - 1]
+                    i--
+                end
+                p[at + 1] = 46 as u8
+                at += n + 1
+            else:
+                at++
+            end
+            p[at] = 101 as u8
+            p[at + 1] = (x < 0 ? 45 : 43) as u8
+            at += 2
+            ax := x < 0 ? -x : x
+            en := ax < 100 ? 2 : 3
+            if ax >= 100:
+                p[at] = (48 + (ax / 100)) as u8
+            end
+            p[(at + en) - 2] = (48 + ((ax / 10) % 10)) as u8
+            p[(at + en) - 1] = (48 + (ax % 10)) as u8
+            at += en
+        else x < 0:
+            p[at] = 48 as u8
+            p[at + 1] = 46 as u8
+            at += 2
+            repeat (-x) - 1:
+                p[at] = 48 as u8
+                at++
+            end
+            _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+            at += n
+        else x >= (n - 1):
+            _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+            at += n
+            repeat (x + 1) - n:
+                p[at] = 48 as u8
+                at++
+            end
+        else:
+            _put_digits((((p as u64) + (at as u64) + (1 as u64)) as void*) as u8*, d, n)
+            repeat x + 1 in j:
+                p[at + j] = p[at + j + 1]
+            end
+            p[(at + x) + 1] = 46 as u8
+            at += n + 1
+        end
+        p[at] = 0 as u8
+        ret at
+    end
+
+    func _short_decimal(a: f64, neg: bool, p: u8*): int:
+        scaled := a * 10000.0
+        mut whole := 0 as u64
+        mut frac := 0 as u32
+        if scaled < 1e15:
+            m := (scaled + 0.5) as i64
+            if m == (0 as i64) or (m as f64) / 10000.0 != a:
+                ret 0
+            end
+            whole = (m as u64) / (10000 as u64)
+            frac = ((m as u64) - (whole * (10000 as u64))) as u32
+        else:
+            if not (a < 1e15):
+                ret 0
+            end
+            exact := a as i64
+            whole = exact as u64
+            if (exact as f64) != a:
+                ret 0
+            end
+        end
+        mut at := 0 as u64
+        if neg:
+            p[0] = 45 as u8
+            at = 1 as u64
+        end
+        n := _count_digits(whole)
+        _put_digits(((p as u64) + at) as void* as u8*, whole, n)
+        at += n as u64
+        if frac != (0 as u32):
+            pairs := _bp(DIGIT_PAIRS)
+            p[at] = 46 as u8
+            _put_pair(p, at + (1 as u64), pairs, frac / (100 as u32))
+            _put_pair(p, at + (3 as u64), pairs, frac % (100 as u32))
+            at += 5 as u64
+            until p[at - (1 as u64)] as int == 48:
+                at--
+            end
+        end
+        p[at] = 0 as u8
+        ret at as int
+    end
+
+    pure func _lead_zeros(v: u64): int:
+        mut n := 0
+        mut t := v
+        if (t >> (32 as u64)) == (0 as u64):
+            n += 32
+            t <<= (32 as u64)
+        end
+        if (t >> (48 as u64)) == (0 as u64):
+            n += 16
+            t <<= (16 as u64)
+        end
+        if (t >> (56 as u64)) == (0 as u64):
+            n += 8
+            t <<= (8 as u64)
+        end
+        if (t >> (60 as u64)) == (0 as u64):
+            n += 4
+            t <<= (4 as u64)
+        end
+        if (t >> (62 as u64)) == (0 as u64):
+            n += 2
+            t <<= (2 as u64)
+        end
+        if (t >> (63 as u64)) == (0 as u64):
+            n++
+        end
+        ret n
+    end
+
+    func _format_mag(x: u64, neg: bool): str:
+        lead := neg ? 1 : 0
+        ndigits := _count_digits(x)
+        total := ndigits + lead
+        buf := mem.MustAllocate((total + 1) as u64) as str
+        p := buf as i8*
+        p[total] = 0 as i8
+        if neg: p[0] = 45 as i8 end
+        _put_digits((((p as u64) + (lead as u64)) as void*) as u8*, x, ndigits)
+        ret buf
+    end
+end

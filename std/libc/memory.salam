@@ -20,6 +20,7 @@ const SMALL_MAX := 1024
 const CLASS_MAX := 262144
 const COPY_BULK := 512
 const FILL_BULK := 4096
+const SPARE_MAX := 67108864
 
 if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
     const ANY_OVERLAP_MAX := 32
@@ -75,6 +76,54 @@ func _carve(need: i64): i64:
     ret cur
 end
 
+func _take_spare(total: i64): i64:
+    m := _get(ST_BIG_SPARE)
+    if m == 0 or _peek(m) + HDR < total:
+        ret 0
+    end
+    if _peek(m) + HDR > total * 2:
+        if _get(ST_BIG_LENT) != 0:
+            ret 0
+        end
+        _set(ST_BIG_LENT, m)
+    end
+    _set(ST_BIG_SPARE, 0)
+    _set(ST_FRESH, 0)
+    ret m + HDR
+end
+
+func _drop_spare(): i64:
+    m := _get(ST_BIG_SPARE)
+    if m == 0:
+        ret 0
+    end
+    len := _peek(m) + HDR
+    _set(ST_BIG_SPARE, 0)
+    _sys(SYS_MUNMAP, m, len, 0)
+    ret len
+end
+
+func _return_loan(m: i64):
+    if _get(ST_BIG_LENT) == m:
+        _set(ST_BIG_LENT, 0)
+    end
+end
+
+func _unmap_big(p: i64):
+    m := p - HDR
+    _return_loan(m)
+    len := _peek(m) + HDR
+    if len <= SPARE_MAX:
+        old := _get(ST_BIG_SPARE)
+        if old == 0 or _peek(old) + HDR < len:
+            _drop_spare()
+            _set(ST_BIG_SPARE, m)
+            ret
+        end
+    end
+    _sys(SYS_MUNMAP, m, len, 0)
+end
+
 func _alloc_u(n: i64): i64:
     _set(ST_FRESH, 1)
     if n < 0 or n > (1 as i64) << 47:
@@ -83,7 +132,14 @@ func _alloc_u(n: i64): i64:
     end
     if n > CLASS_MAX:
         total := (n + HDR + PAGE - 1) & -(PAGE as i64)
-        m := _map(total)
+        spare := _take_spare(total)
+        if spare != 0:
+            ret spare
+        end
+        mut m := _map(total)
+        if m == 0 and _drop_spare() != 0:
+            m = _map(total)
+        end
         if m == 0:
             _errno(ENOMEM)
             ret 0
@@ -137,7 +193,7 @@ func _release_u(p: i64):
     end
     c := _peek(p - 8)
     if c == BIG_CLASS:
-        _sys(SYS_MUNMAP, p - HDR, _peek(p - HDR) + HDR, 0)
+        _unmap_big(p)
         ret
     end
     bin := _st + ST_BINS + c * 8
@@ -146,7 +202,7 @@ func _release_u(p: i64):
 end
 
 func _trim_u(): i64:
-    mut freed := 0 as i64
+    mut freed := _drop_spare()
     mut c := 0
     until c < BIG_CLASS:
         size := _class_size(c)
@@ -374,6 +430,14 @@ export:
         want := n as i64
         if _peek(o - 8) == BIG_CLASS and want > CLASS_MAX and want <= (1 as i64) << 47:
             total := (want + HDR + PAGE - 1) & -(PAGE as i64)
+            threaded := _get(ST_THREADED) != 0
+            if threaded:
+                _mlock(_st + ST_HEAP_LOCK)
+            end
+            _return_loan(o - HDR)
+            if threaded:
+                _munlock(_st + ST_HEAP_LOCK)
+            end
             r := _sys6(SYS_MREMAP, o - HDR, have + HDR, total, 1, 0, 0)
             if not _fail(r):
                 _poke(r, total - HDR)

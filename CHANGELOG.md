@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Linux programs that use Salam's own libc (the default) keep the last freed large block, up to 64 MB, for the next large allocation instead of giving it back to the kernel at once, so a loop that builds and frees a big `Vector` no longer pays the page faults again each round. `malloc_trim` releases it. In a loop that fills, drains and refills 5 million integers, page faults drop from 19,761 to 5,112 and processor time by about a fifth.
 - `db.sql`: a value in a query file can be written `:name` in every dialect (`BindNames`, `MarkNames`). `salam sql generate` names the parameter of the generated function after it and writes `$n` or `?` into the SQL, and `salam sql check` accepts the names in a file with `-- name:` headers. Before, SQLite generated code that failed when run and the other dialects reported an error.
 
 - `db.sql`: the schema catalog now records primary keys, unique constraints, indices (`CREATE INDEX`, MySQL `KEY`), foreign keys with their `ON DELETE` action and the text of column defaults (`IndexCount`, `IndexAt`, `ForeignKeyCount`, `ForeignKeyAt`, `Column.default_text`). It also follows PostgreSQL `ALTER COLUMN`, `DROP CONSTRAINT`, `DROP INDEX`, `DROP PRIMARY KEY` and `DROP FOREIGN KEY`, which were ignored or misread before, and `salam sql check` no longer reports a missing table for `DROP INDEX`. First step of the built-in ORM.

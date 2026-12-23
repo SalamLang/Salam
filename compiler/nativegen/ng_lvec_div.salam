@@ -1,0 +1,67 @@
+package nativegen
+
+func lv_vdiv_ok(g &: Ng, r &: Lv, i: int): bool:
+    op := g.i_op[i]
+    b := g.i_b[i]
+    if g.arch != NG_ARCH_X64 or g.off_vdivk or g.i_ty[i] != T_I32 or not is_cint(g, b):
+        ret false
+    end
+    mut d := norm_int(g, T_I32, g.v_i[b])
+    if (op == OP_SDIV or op == OP_SREM) and d < (0 as i64):
+        d = (0 as i64) - d
+    end
+    ret d >= (2 as i64) and d <= (0x7FFFFFFF as i64) and lv_data_ok(g, r, g.i_a[i])
+end
+
+func lv_vdiv_emit(g &: Ng, r &: Lv, ck: int, vb: int, i: int): int:
+    op := g.i_op[i]
+    vt := lv_nvt(r, g.i_ty[i])
+    d := norm_int(g, T_I32, g.v_i[g.i_b[i]])
+    signed := op == OP_SDIV or op == OP_SREM
+    ad := signed and d < (0 as i64) ? (0 as i64) - d : d
+    x := lv_vget(g, r, ck, g.i_a[i], vt)
+    mut q := signed ? lv_vdiv_signed(g, r, ck, vb, x, ad, vt) : lv_vdiv_unsigned(
+        g, r, ck, vb, x, ad, vt
+    )
+    if op == OP_SDIV and d < (0 as i64):
+        zero := lv_bcast(g, r, ck, const_int(g, T_I32, 0 as i64), vt)
+        q = lv_emit(g, vb, OP_SUB, vt, zero, q)
+    end
+    if op == OP_SDIV or op == OP_UDIV:
+        ret q
+    end
+    dv := lv_bcast(g, r, ck, const_int(g, T_I32, ad), vt)
+    ret lv_emit(g, vb, OP_SUB, vt, x, lv_emit(g, vb, OP_MUL, vt, q, dv))
+end
+
+func lv_vdiv_signed(g &: Ng, r &: Lv, ck: int, vb: int, x: int, d: i64, vt: int): int:
+    mut magic := 0 as i64
+    mut sh := 0
+    smagic32(d, magic, sh)
+    m := lv_bcast(g, r, ck, const_int(g, T_I32, magic), vt)
+    sign := lv_emit(g, vb, OP_ASHR, vt, x, const_int(g, T_I32, 31 as i64))
+    hi := lv_emit(g, vb, OP_MULHU, vt, x, m)
+    fix := lv_emit(g, vb, OP_AND, vt, sign, m)
+    mut q := lv_emit(g, vb, OP_SUB, vt, hi, fix)
+    if sh > 0:
+        q = lv_emit(g, vb, OP_ASHR, vt, q, const_int(g, T_I32, sh as i64))
+    end
+    ret lv_emit(g, vb, OP_SUB, vt, q, sign)
+end
+
+func lv_vdiv_unsigned(g &: Ng, r &: Lv, ck: int, vb: int, x: int, d: i64, vt: int): int:
+    mut l := 1
+    until ((1 as i64) << (l as i64)) < d:
+        l++
+    end
+    magic := (((((1 as i64) << (l as i64)) - d) as u64) << (32 as u64)) / (d as u64) + (1 as u64)
+    m := lv_bcast(g, r, ck, const_int(g, T_I32, magic as i64), vt)
+    hi := lv_emit(g, vb, OP_MULHU, vt, x, m)
+    mut q := lv_emit(g, vb, OP_SUB, vt, x, hi)
+    q = lv_emit(g, vb, OP_LSHR, vt, q, const_int(g, T_I32, 1 as i64))
+    q = lv_emit(g, vb, OP_ADD, vt, q, hi)
+    if l > 1:
+        q = lv_emit(g, vb, OP_LSHR, vt, q, const_int(g, T_I32, (l - 1) as i64))
+    end
+    ret q
+end

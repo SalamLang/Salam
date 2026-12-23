@@ -410,6 +410,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- W361 now also warns when `routes/`, `services/` or `lib/` of an API project import `queries` (Persian `پرسمان ها`).
 - The LLVM backend now builds `orm.Insert` and the other generated table calls when they are used inside an included package.
 - LLVM backend: casting a negative `int`, `i16` or `i8` to a pointer now keeps its value, as the C backend does. It was zero extended, so `-1 as void*` became `0xffffffff`, and binding text to SQLite crashed.
 - Printing a null `str` in JavaScript output prints an empty string, as the other backends do, instead of throwing.

@@ -1,0 +1,794 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package bson
+
+import mem
+import str
+import conv
+import time
+import encoding
+
+const _ISO_LIMIT := 253402300800000 as i64
+
+struct _Json:
+    pub text: u8* = null
+    pub total: int = 0
+    pub at: int = 0
+    pub err: str = ""
+    pub failed: bool = false
+end
+
+func _quote(out &: str.StringBuilder, p: u8*, n: i64):
+    digits := "0123456789abcdef"
+    d := digits as void* as u8*
+    str.BufAppend(out, "\"")
+    mut i := 0 as i64
+    until i < n:
+        c := p[i] as int
+        if c == 34: str.BufAppend(out, "\\\"")
+        else c == 92: str.BufAppend(out, "\\\\")
+        else c == 10: str.BufAppend(out, "\\n")
+        else c == 13: str.BufAppend(out, "\\r")
+        else c == 9: str.BufAppend(out, "\\t")
+        else c == 8: str.BufAppend(out, "\\b")
+        else c == 12: str.BufAppend(out, "\\f")
+        else c < 32:
+            str.BufAppend(out, "\\u00")
+            str.BufAppendChar(out, d[c >> 4] as int)
+            str.BufAppendChar(out, d[c & 15] as int)
+        else:
+            str.BufAppendChar(out, c)
+        end
+        i++
+    end
+    str.BufAppend(out, "\"")
+end
+
+func _quote_str(out &: str.StringBuilder, s: str):
+    _quote(out, s as void* as u8*, s.Len() as i64)
+end
+
+func _wrap_text(out &: str.StringBuilder, name: str, value: str):
+    str.BufAppend(out, "{\"")
+    str.BufAppend(out, name)
+    str.BufAppend(out, "\":")
+    _quote_str(out, value)
+    str.BufAppend(out, "}")
+end
+
+func _wrap_int(out &: str.StringBuilder, name: str, v: i64, canonical: bool):
+    if not canonical:
+        str.BufAppendInt(out, v)
+        ret
+    end
+    text := str.FromInt(v)
+    _wrap_text(out, name, text)
+    mem.Free(text as void*)
+end
+
+func _double_text(v: f64): str:
+    if v != v: ret str.Clone("NaN") end
+    if v != 0.0 and v / 2.0 == v: ret str.Clone(v > 0.0 ? "Infinity" : "-Infinity") end
+    text := conv.FormatFloat(v)
+    if str.Contains(text, ".") or str.Contains(text, "e"): ret text end
+    out := text + ".0"
+    mem.Free(text as void*)
+    ret out
+end
+
+func _write_double(out &: str.StringBuilder, v: f64, canonical: bool):
+    text := _double_text(v)
+    finite := v == v and (v == 0.0 or v / 2.0 != v)
+    if canonical or not finite:
+        _wrap_text(out, "$numberDouble", text)
+    else:
+        str.BufAppend(out, text)
+    end
+    mem.Free(text as void*)
+end
+
+func _write_date(out &: str.StringBuilder, ms: i64, canonical: bool):
+    str.BufAppend(out, "{\"$date\":")
+    if canonical or ms < 0 or ms >= _ISO_LIMIT:
+        _wrap_int(out, "$numberLong", ms, true)
+    else:
+        iso := time.FormatISOUTC(ms / 1000)
+        head := str.SubstrIn(iso, 0, iso.Len() - 1)
+        str.BufAppend(out, "\"")
+        str.BufAppend(out, head)
+        mem.Free(head as void*)
+        mem.Free(iso as void*)
+        fraction := (ms % 1000) as int
+        if fraction != 0:
+            str.BufAppend(out, ".")
+            str.BufAppendChar(out, '0' as int + fraction / 100)
+            str.BufAppendChar(out, '0' as int + fraction / 10 % 10)
+            str.BufAppendChar(out, '0' as int + fraction % 10)
+        end
+        str.BufAppend(out, "Z\"")
+    end
+    str.BufAppend(out, "}")
+end
+
+func _write_oid(out &: str.StringBuilder, p: u8*):
+    id := _oid_from_bytes(p)
+    hex := id.Hex()
+    _wrap_text(out, "$oid", hex)
+    mem.Free(hex as void*)
+end
+
+func _write_binary(out &: str.StringBuilder, p: u8*):
+    n := _i32(p, 0)
+    encoded := encoding.Base64EncodeBytes((p as i64 + 5) as void*, n as int)
+    subtype := p[4] as int
+    digits := "0123456789abcdef"
+    d := digits as void* as u8*
+    str.BufAppend(out, "{\"$binary\":{\"base64\":")
+    _quote_str(out, encoded)
+    str.BufAppend(out, ",\"subType\":\"")
+    str.BufAppendChar(out, d[subtype >> 4] as int)
+    str.BufAppendChar(out, d[subtype & 15] as int)
+    str.BufAppend(out, "\"}}")
+    mem.Free(encoded as void*)
+end
+
+func _write_value(out &: str.StringBuilder, kind: int, p: u8*, canonical: bool):
+    switch kind:
+        1:
+            _write_double(out, _f64(p, 0), canonical)
+            break
+        end
+        2:
+            _quote(out, (p as i64 + 4) as u8*, _i32(p, 0) - 1)
+            break
+        end
+        3, 4:
+            _write_doc(out, p, kind == 4, canonical)
+            break
+        end
+        5:
+            _write_binary(out, p)
+            break
+        end
+        6:
+            str.BufAppend(out, "{\"$undefined\":true}")
+            break
+        end
+        7:
+            _write_oid(out, p)
+            break
+        end
+        8:
+            str.BufAppend(out, p[0] != (0 as u8) ? "true" : "false")
+            break
+        end
+        9:
+            _write_date(out, _i64(p, 0), canonical)
+            break
+        end
+        10:
+            str.BufAppend(out, "null")
+            break
+        end
+        11:
+            str.BufAppend(out, "{\"$regularExpression\":{\"pattern\":")
+            pattern := p as void* as str
+            _quote_str(out, pattern)
+            str.BufAppend(out, ",\"options\":")
+            _quote_str(out, (p as i64 + pattern.Len() + 1) as void* as str)
+            str.BufAppend(out, "}}")
+            break
+        end
+        12:
+            n := _i32(p, 0)
+            str.BufAppend(out, "{\"$dbPointer\":{\"$ref\":")
+            _quote(out, (p as i64 + 4) as u8*, n - 1)
+            str.BufAppend(out, ",\"$id\":")
+            _write_oid(out, (p as i64 + 4 + n) as u8*)
+            str.BufAppend(out, "}}")
+            break
+        end
+        13, 14:
+            str.BufAppend(out, kind == 13 ? "{\"$code\":" : "{\"$symbol\":")
+            _quote(out, (p as i64 + 4) as u8*, _i32(p, 0) - 1)
+            str.BufAppend(out, "}")
+            break
+        end
+        15:
+            n := _i32(p, 4)
+            str.BufAppend(out, "{\"$code\":")
+            _quote(out, (p as i64 + 8) as u8*, n - 1)
+            str.BufAppend(out, ",\"$scope\":")
+            _write_doc(out, (p as i64 + 8 + n) as u8*, false, canonical)
+            str.BufAppend(out, "}")
+            break
+        end
+        16:
+            _wrap_int(out, "$numberInt", _i32(p, 0), canonical)
+            break
+        end
+        17:
+            str.BufAppend(out, "{\"$timestamp\":{\"t\":")
+            str.BufAppendInt(out, _u32(p, 4))
+            str.BufAppend(out, ",\"i\":")
+            str.BufAppendInt(out, _u32(p, 0))
+            str.BufAppend(out, "}}")
+            break
+        end
+        18:
+            _wrap_int(out, "$numberLong", _i64(p, 0), canonical)
+            break
+        end
+        19:
+            text := _dec_to_str(_i64(p, 8), _i64(p, 0))
+            _wrap_text(out, "$numberDecimal", text)
+            mem.Free(text as void*)
+            break
+        end
+        127:
+            str.BufAppend(out, "{\"$maxKey\":1}")
+            break
+        end
+        255:
+            str.BufAppend(out, "{\"$minKey\":1}")
+            break
+        end
+    end
+end
+
+func _write_doc(out &: str.StringBuilder, p: u8*, array: bool, canonical: bool):
+    str.BufAppend(out, array ? "[" : "{")
+    mut at := 4 as i64
+    until p[at] != (0 as u8):
+        if at != 4: str.BufAppend(out, ",") end
+        start := _value_start(p, at)
+        if not array:
+            _quote(out, (p as i64 + at + 1) as u8*, start - at - 2)
+            str.BufAppend(out, ":")
+        end
+        _write_value(out, p[at] as int, (p as i64 + start) as u8*, canonical)
+        at = _next_element(p, at)
+    end
+    str.BufAppend(out, array ? "]" : "}")
+end
+
+func _to_json(p: u8*, array: bool, canonical: bool): str:
+    if p == null: ret str.Clone("") end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    _write_doc(out, p, array, canonical)
+    ret str.Clone(str.BufStr(out))
+end
+
+func _bad(j &: _Json, message: str):
+    if j.failed: ret end
+    j.failed = true
+    j.err = "invalid JSON at byte " + j.at + ": " + message
+end
+
+func _peek(j &: _Json): int:
+    until j.at < j.total:
+        c := j.text[j.at] as int
+        if c != 32 and c != 9 and c != 10 and c != 13: ret c end
+        j.at++
+    end
+    ret -1
+end
+
+func _take(j &: _Json, c: int): bool:
+    if _peek(j) != c: ret false end
+    j.at++
+    ret true
+end
+
+func _expect(j &: _Json, c: int, what: str):
+    if not _take(j, c): _bad(j, what) end
+end
+
+func _hex4(j &: _Json): int:
+    mut v := 0
+    repeat 4:
+        if j.at >= j.total:
+            _bad(j, "short \\u escape")
+            ret 0
+        end
+        h := _hex_digit(j.text[j.at] as int)
+        if h < 0:
+            _bad(j, "bad \\u escape")
+            ret 0
+        end
+        v = v * 16 + h
+        j.at++
+    end
+    ret v
+end
+
+func _escape(j &: _Json, out &: str.StringBuilder):
+    if j.at >= j.total:
+        _bad(j, "unfinished escape")
+        ret
+    end
+    c := j.text[j.at] as int
+    j.at++
+    switch c:
+        34, 47, 92:
+            str.BufAppendChar(out, c)
+            break
+        end
+        98:
+            str.BufAppendChar(out, 8)
+            break
+        end
+        102:
+            str.BufAppendChar(out, 12)
+            break
+        end
+        110:
+            str.BufAppendChar(out, 10)
+            break
+        end
+        114:
+            str.BufAppendChar(out, 13)
+            break
+        end
+        116:
+            str.BufAppendChar(out, 9)
+            break
+        end
+        117:
+            mut cp := _hex4(j)
+            if cp >= 0xD800 and cp < 0xDC00 and j.at + 1 < j.total and
+                j.text[j.at] == (92 as u8) and j.text[j.at + 1] == (117 as u8):
+                j.at += 2
+                low := _hex4(j)
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+            end
+            if cp == 0:
+                _bad(j, "\\u0000 is not supported in JSON text")
+                ret
+            end
+            str.BufAppendCp(out, cp)
+            break
+        end
+        else:
+            _bad(j, "unknown escape")
+        end
+    end
+end
+
+func _string(j &: _Json): str:
+    if not _take(j, 34):
+        _bad(j, "expected a string")
+        ret str.Clone("")
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    until j.at < j.total and not j.failed:
+        c := j.text[j.at] as int
+        j.at++
+        if c == 34: ret str.Clone(str.BufStr(out)) end
+        if c == 92:
+            _escape(j, out)
+        else c < 32:
+            _bad(j, "control byte in a string")
+        else:
+            str.BufAppendChar(out, c)
+        end
+    end
+    _bad(j, "unterminated string")
+    ret str.Clone("")
+end
+
+func _digits(j &: _Json): int:
+    start := j.at
+    until j.at < j.total and j.text[j.at] >= ('0' as u8) and j.text[j.at] <= ('9' as u8):
+        j.at++
+    end
+    ret j.at - start
+end
+
+func _number(j &: _Json, h: void*, key: str, keyed: bool):
+    start := j.at
+    mut whole := true
+    if j.text[j.at] == ('-' as u8): j.at++ end
+    first := j.at
+    n := _digits(j)
+    if n == 0 or (n > 1 and j.text[first] == ('0' as u8)):
+        _bad(j, "bad number")
+        ret
+    end
+    if j.at < j.total and j.text[j.at] == ('.' as u8):
+        whole = false
+        j.at++
+        if _digits(j) == 0: _bad(j, "bad number") end
+    end
+    if j.at < j.total and (j.text[j.at] == ('e' as u8) or j.text[j.at] == ('E' as u8)):
+        whole = false
+        j.at++
+        if j.at < j.total and (j.text[j.at] == ('+' as u8) or j.text[j.at] == ('-' as u8)): j.at++ end
+        if _digits(j) == 0: _bad(j, "bad number") end
+    end
+    text := _copy_text((j.text as i64 + start) as void*, (j.at - start) as i64)
+    defer mem.Free(text as void*)
+    if whole:
+        value := conv.ParseIntOr(text, 0 as i64)
+        if value == conv.ParseIntOr(text, 1 as i64):
+            small := value >= -2147483648 and value <= 2147483647
+            b := _begin_any(h, key, keyed, small ? 16 : 18)
+            if b != null:
+                if small: _put32(b, value) else:
+                    _put64(b, value)
+                end
+                _end(b)
+            end
+            ret
+        end
+    end
+    _emit_double(h, key, keyed, conv.ParseFloatOr(text, 0.0))
+end
+
+func _emit_double(h: void*, key: str, keyed: bool, v: f64):
+    b := _begin_any(h, key, keyed, 1)
+    if b == null: ret end
+    _put_double(b, v)
+    _end(b)
+end
+
+func _emit_text(h: void*, key: str, keyed: bool, kind: int, v: str):
+    b := _begin_any(h, key, keyed, kind)
+    if b == null: ret end
+    _put_string(b, v)
+    _end(b)
+end
+
+func _emit_int(h: void*, key: str, keyed: bool, kind: int, v: i64):
+    b := _begin_any(h, key, keyed, kind)
+    if b == null: ret end
+    if kind == 16: _put32(b, v)
+    else kind == 8: _put(b, v != 0 ? 1 : 0)
+    else kind == 18 or kind == 9 or kind == 17: _put64(b, v)
+    end
+    _end(b)
+end
+
+func _word(j &: _Json, word: str): bool:
+    n := word.Len()
+    w := word as void* as u8*
+    if j.at + n > j.total: ret false end
+    repeat n in i:
+        if j.text[j.at + i] != w[i]: ret false end
+    end
+    j.at += n
+    ret true
+end
+
+func _value(j &: _Json, h: void*, key: str, keyed: bool, depth: int):
+    if j.failed: ret end
+    if depth > _MAX_DEPTH:
+        _bad(j, "nested too deeply")
+        ret
+    end
+    c := _peek(j)
+    if c == 34:
+        text := _string(j)
+        if not j.failed: _emit_text(h, key, keyed, 2, text) end
+        mem.Free(text as void*)
+    else c == '{' as int:
+        _object(j, h, key, keyed, depth)
+    else c == '[' as int:
+        _open(h, key, keyed, true)
+        _array(j, h, depth)
+        _close(h)
+    else c == '-' as int or (c >= '0' as int and c <= '9' as int):
+        _number(j, h, key, keyed)
+    else _word(j, "true"):
+        _emit_int(h, key, keyed, 8, 1)
+    else _word(j, "false"):
+        _emit_int(h, key, keyed, 8, 0)
+    else _word(j, "null"):
+        _emit_int(h, key, keyed, 10, 0)
+    else:
+        _bad(j, "expected a value")
+    end
+end
+
+func _array(j &: _Json, h: void*, depth: int):
+    j.at++
+    if _take(j, ']' as int): ret end
+    until not j.failed:
+        _value(j, h, "", false, depth + 1)
+        if _take(j, ']' as int): ret end
+        _expect(j, ',' as int, "expected , or ]")
+    end
+end
+
+func _is_wrapper(key: str): bool:
+    ret key == "$oid" or key == "$symbol" or key == "$numberInt" or key == "$numberLong" or
+        key == "$numberDouble" or key == "$numberDecimal" or key == "$binary" or key == "$code" or
+        key == "$timestamp" or key == "$regularExpression" or key == "$date" or key == "$minKey" or
+        key == "$maxKey" or key == "$undefined"
+end
+
+func _object(j &: _Json, h: void*, key: str, keyed: bool, depth: int):
+    j.at++
+    if _take(j, '}' as int):
+        _open(h, key, keyed, false)
+        _close(h)
+        ret
+    end
+    name := _string(j)
+    _expect(j, ':' as int, "expected :")
+    if not j.failed and _is_wrapper(name):
+        _wrapper(j, h, key, keyed, name, depth)
+        mem.Free(name as void*)
+        ret
+    end
+    _open(h, key, keyed, false)
+    _members(j, h, name, depth)
+    _close(h)
+end
+
+func _members(j &: _Json, h: void*, first: str, depth: int):
+    mut name := first
+    until not j.failed:
+        _value(j, h, name, true, depth + 1)
+        mem.Free(name as void*)
+        if _take(j, '}' as int): ret end
+        _expect(j, ',' as int, "expected , or }")
+        if j.failed: ret end
+        name = _string(j)
+        _expect(j, ':' as int, "expected :")
+    end
+    mem.Free(name as void*)
+end
+
+func _wrapper(j &: _Json, h: void*, key: str, keyed: bool, name: str, depth: int):
+    temp := New()
+    scope := New()
+    defer temp.Free()
+    defer scope.Free()
+    _value(j, temp.handle, "v", true, depth + 1)
+    mut scoped := false
+    if name == "$code" and _take(j, ',' as int):
+        label := _string(j)
+        if label != "$scope": _bad(j, "expected $scope") end
+        mem.Free(label as void*)
+        _expect(j, ':' as int, "expected :")
+        _value(j, scope.handle, "s", true, depth + 1)
+        scoped = true
+    end
+    _expect(j, '}' as int, "expected }")
+    if j.failed: ret end
+    v := temp.Get("v")
+    if scoped:
+        _emit_scoped(j, h, key, keyed, v, scope.Get("s"))
+    else:
+        _emit_wrapper(j, h, key, keyed, name, v)
+    end
+end
+
+func _emit_scoped(j &: _Json, h: void*, key: str, keyed: bool, code: Value, scope: Value):
+    if code.kind != 2 or scope.kind != 3:
+        _bad(j, "bad $code with $scope")
+        ret
+    end
+    text := code.AsString()
+    defer mem.Free(text as void*)
+    doc := scope.handle as u8*
+    size := _i32(doc, 0)
+    b := _begin_any(h, key, keyed, 15)
+    if b == null: ret end
+    _put32(b, 4 + 4 + text.Len() as i64 + 1 + size)
+    _put_string(b, text)
+    _put_raw(b, doc as void*, size)
+    _end(b)
+end
+
+func _date_ms(j &: _Json, v: Value): i64:
+    if v.kind == 18 or v.kind == 16: ret v.AsLong() end
+    text := v.AsString()
+    defer mem.Free(text as void*)
+    mut nanos := 0 as i64
+    mut good := true
+    try:
+        nanos = try time.ParseISONanos(text)
+    catch _problem:
+        good = false
+    end
+    if not good: _bad(j, "bad $date") end
+    ms := nanos / 1000000
+    if nanos < 0 and nanos % 1000000 != 0: ret ms - 1 end
+    ret ms
+end
+
+func _integer_text(j &: _Json, v: Value): i64:
+    text := v.AsString()
+    defer mem.Free(text as void*)
+    out := conv.ParseIntOr(text, 0 as i64)
+    if v.kind != 2 or out != conv.ParseIntOr(text, 1 as i64): _bad(j, "bad number in a $number value") end
+    ret out
+end
+
+func _emit_wrapper(j &: _Json, h: void*, key: str, keyed: bool, name: str, v: Value):
+    switch name:
+        "$oid":
+            text := v.AsString()
+            mut ok := false
+            id := ParseObjectId(text, ok)
+            mem.Free(text as void*)
+            if not ok:
+                _bad(j, "bad $oid")
+                ret
+            end
+            b := _begin_any(h, key, keyed, 7)
+            if b != null:
+                _put_oid(b, id)
+                _end(b)
+            end
+            break
+        end
+        "$symbol", "$code":
+            if v.kind != 2:
+                _bad(j, "expected a string")
+                ret
+            end
+            text := v.AsString()
+            _emit_text(h, key, keyed, name == "$code" ? 13 : 14, text)
+            mem.Free(text as void*)
+            break
+        end
+        "$numberInt":
+            _emit_int(h, key, keyed, 16, _integer_text(j, v))
+            break
+        end
+        "$numberLong":
+            _emit_int(h, key, keyed, 18, _integer_text(j, v))
+            break
+        end
+        "$numberDouble":
+            _emit_special_double(j, h, key, keyed, v)
+            break
+        end
+        "$numberDecimal":
+            _emit_decimal(j, h, key, keyed, v)
+            break
+        end
+        "$date":
+            _emit_int(h, key, keyed, 9, _date_ms(j, v))
+            break
+        end
+        "$timestamp":
+            t := v.Get("t").AsLong()
+            i := v.Get("i").AsLong()
+            _emit_int(h, key, keyed, 17, (t << 32) | (i & 4294967295))
+            break
+        end
+        "$binary":
+            _emit_binary(j, h, key, keyed, v)
+            break
+        end
+        "$regularExpression":
+            pattern := v.Get("pattern").AsString()
+            options := v.Get("options").AsString()
+            b := _begin_any(h, key, keyed, 11)
+            if b != null:
+                _put_cstr(b, pattern)
+                _put_cstr(b, options)
+                _end(b)
+            end
+            mem.Free(pattern as void*)
+            mem.Free(options as void*)
+            break
+        end
+        "$minKey":
+            _emit_int(h, key, keyed, 255, 0)
+            break
+        end
+        "$maxKey":
+            _emit_int(h, key, keyed, 127, 0)
+            break
+        end
+        "$undefined":
+            _emit_int(h, key, keyed, 6, 0)
+            break
+        end
+    end
+end
+
+func _emit_special_double(j &: _Json, h: void*, key: str, keyed: bool, v: Value):
+    text := v.AsString()
+    defer mem.Free(text as void*)
+    mut out := 0.0
+    zero := 0.0
+    if text == "Infinity": out = 1.0 / zero
+    else text == "-Infinity": out = -1.0 / zero
+    else text == "NaN": out = zero / zero
+    else:
+        out = conv.ParseFloatOr(text, 0.0)
+        if out != conv.ParseFloatOr(text, 1.0): _bad(j, "bad $numberDouble") end
+    end
+    _emit_double(h, key, keyed, out)
+end
+
+func _emit_decimal(j &: _Json, h: void*, key: str, keyed: bool, v: Value):
+    text := v.AsString()
+    mut ok := false
+    d := ParseDecimal128(text, ok)
+    mem.Free(text as void*)
+    if not ok:
+        _bad(j, "bad $numberDecimal")
+        ret
+    end
+    b := _begin_any(h, key, keyed, 19)
+    if b == null: ret end
+    _put64(b, d.lo)
+    _put64(b, d.hi)
+    _end(b)
+end
+
+func _emit_binary(j &: _Json, h: void*, key: str, keyed: bool, v: Value):
+    data := v.Get("base64").AsString()
+    subtype := v.Get("subType").AsString()
+    defer mem.Free(data as void*)
+    defer mem.Free(subtype as void*)
+    out := mem.Allocate((data.Len() + 4) as u64)
+    defer mem.Free(out)
+    mut n := 0
+    mut good := true
+    try:
+        n = try encoding.Base64DecodeBytes(data, out, data.Len() + 4)
+    catch _problem:
+        good = false
+    end
+    code := conv.ParseHexOr(subtype, -1 as i64)
+    if not good or code < 0 or code > 255:
+        _bad(j, "bad $binary")
+        ret
+    end
+    b := _begin_any(h, key, keyed, 5)
+    if b == null: ret end
+    _put32(b, n as i64)
+    _put(b, code as int)
+    _put_raw(b, out, n as i64)
+    _end(b)
+end
+
+func _top(j &: _Json, h: void*, array: bool):
+    if array:
+        _array(j, h, 0)
+        ret
+    end
+    j.at++
+    if _take(j, '}' as int): ret end
+    name := _string(j)
+    _expect(j, ':' as int, "expected :")
+    _members(j, h, name, 0)
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(json: str): Doc:
+    mut j := _Json { text = json as void* as u8*, total = json.Len() }
+    c := _peek(j)
+    if c != '{' as int and c != '[' as int: ret _failed_doc("invalid JSON: expected { or [", false) end
+    array := c == '[' as int
+    out := array ? NewArray() : New()
+    _top(j, out.handle, array)
+    if not j.failed and _peek(j) != -1: _bad(j, "unexpected text after the value") end
+    if j.failed:
+        _fail(out.handle as _Buf*, j.err)
+        mem.Free(j.err as void*)
+    end
+    ret out
+end

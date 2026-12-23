@@ -219,6 +219,7 @@ interface.
 | `db.clickhouse`     | experimental | added 2026-11-04                                                              |
 | `db.elasticsearch`  | experimental | added 2026-10-17                                                              |
 | `db.meilisearch`    | experimental | added 2026-10-16                                                              |
+| `db.mongodb`        | experimental | added 2026-12-22                                                              |
 | `db.mysql`          | stable       | 43 test programs, page, in the tree since 2026-06-26                          |
 | `db.opensearch`     | experimental | added 2026-10-17                                                              |
 | `db.postgres`       | stable       | 7 test programs, page, in the tree since 2026-08-18                           |
@@ -263,6 +264,7 @@ interface.
 | `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `video.webm`        | experimental | added 2026-12-21                                                              |
 | `encoding.binary`   | stable       | 16 test programs, page, in the tree since 2026-08-06                          |
+| `encoding.bson`     | experimental | added 2026-12-22                                                              |
 | `encoding.csv`      | stable       | 7 test programs, page, in the tree since 2026-08-06                           |
 | `encoding.envfile`  | stable       | 4 test programs, page, in the tree since 2026-08-18                           |
 | `encoding.html`     | experimental | 2 test programs import it; added 2026-11-05                                   |

@@ -1,0 +1,261 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import conv
+import crypto
+import encoding
+import encoding.bson
+
+func _hmac(sha256: bool, key: void*, klen: int, msg: void*, mlen: int, out: void*):
+    if sha256:
+        crypto.HmacSha256Raw(key, klen, msg, mlen, out)
+    else:
+        crypto.HmacSha1Raw(key, klen, msg, mlen, out)
+    end
+end
+
+func _xor_into(target: u8*, other: u8*, n: int):
+    repeat n in i:
+        target[i] = ((target[i] as int) ^ (other[i] as int)) as u8
+    end
+end
+
+func _salted_password(
+    sha256: bool, password: str, salt: void*, salt_len: int, rounds: int, out: u8*
+):
+    size := sha256 ? 32 : 20
+    block := mem.Allocate((salt_len + 4) as u64) as u8*
+    defer mem.Free(block as void*)
+    mem.Copy(block as void*, salt, salt_len as u64)
+    block[salt_len] = 0 as u8
+    block[salt_len + 1] = 0 as u8
+    block[salt_len + 2] = 0 as u8
+    block[salt_len + 3] = 1 as u8
+    step := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(step as void*)
+    _hmac(
+        sha256, password as void*, password.Len(), block as void*, salt_len + 4, step as void*
+    )
+    mem.Copy(out as void*, step as void*, size as u64)
+    mut k := 1
+    until k < rounds:
+        _hmac(
+            sha256, password as void*, password.Len(), step as void*, size, step as void*
+        )
+        _xor_into(out, step, size)
+        k++
+    end
+end
+
+func _attribute(message: str, key: str): str:
+    mut parts := message.Split(",")
+    mut found := ""
+    prefix := key + "="
+    each part in parts:
+        if found.Len() == 0 and str.StartsWith(part, prefix):
+            found = part.Substr(prefix.Len(), part.Len() - prefix.Len())
+        end
+    end
+    parts.FreeAll()
+    mem.Free(prefix as void*)
+    ret found
+end
+
+func _sasl_name(user: str): str:
+    ret str.Replace(str.Replace(user, "=", "=3D"), ",", "=2C")
+end
+
+func _bytes_of(text: str): bson.Binary:
+    ret bson.Binary { data = text as void*, len = text.Len(), subtype = 0 }
+end
+
+func _payload_text(reply: bson.Doc): str:
+    payload := reply.Get("payload").AsBinary()
+    defer payload.Free()
+    out := mem.Allocate((payload.len + 1) as u64) as u8*
+    if payload.len > 0: mem.Copy(out as void*, payload.data, payload.len as u64) end
+    out[payload.len] = 0 as u8
+    ret out as str
+end
+
+func _auth_step(c: _Conn*, source: str, command: bson.Doc, reply &: bson.Doc, f &: _Fault): bool:
+    mut empty := _no_docs()
+    defer empty.Free()
+    defer command.Free()
+    reply.Free()
+    reply = bson.Doc {}
+    if not _round_trip(
+        c, source, command, "", empty, 0, 0, reply, f
+    ):
+        ret false
+    end
+    ret not f.failed
+end
+
+func _scram(c: _Conn*, o &: _Options, mechanism: str, f &: _Fault): bool:
+    sha256 := mechanism == "SCRAM-SHA-256"
+    size := sha256 ? 32 : 20
+    mut password := str.Clone(o.password)
+    if not sha256:
+        mem.Free(password as void*)
+        keyed := o.user + ":mongo:" + o.password
+        password = crypto.Md5Hex(keyed)
+        mem.Free(keyed as void*)
+    end
+    nonce := crypto.RandomHex(24)
+    name := _sasl_name(o.user)
+    first_bare := "n=" + name + ",r=" + nonce
+    opening := "n,," + first_bare
+    mem.Free(name as void*)
+    defer mem.Free(nonce as void*)
+    defer mem.Free(first_bare as void*)
+    defer mem.Free(opening as void*)
+    defer mem.Free(password as void*)
+    start := bson.New().Add("saslStart", 1).Add("mechanism", mechanism)
+    start.Add("payload", _bytes_of(opening)).Add("autoAuthorize", 1)
+    start.Open("options").Add("skipEmptyExchange", true).Close()
+    mut reply := bson.Doc {}
+    if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+    defer reply.Free()
+    conversation := reply.Get("conversationId").AsInt()
+    server_first := _payload_text(reply)
+    defer mem.Free(server_first as void*)
+    server_nonce := _attribute(server_first, "r")
+    salt_text := _attribute(server_first, "s")
+    defer _drop(server_nonce)
+    defer _drop(salt_text)
+    count := _attribute(server_first, "i")
+    rounds := conv.ParseIntOr(count, 0 as i64) as int
+    _drop(count)
+    if not str.StartsWith(server_nonce, nonce) or salt_text.Len() == 0 or rounds < 4096:
+        _fail(f, "authentication failed: the server's challenge is not valid")
+        ret false
+    end
+    salt := mem.Allocate((salt_text.Len() + 8) as u64)
+    defer mem.Free(salt)
+    mut salt_len := 0
+    try:
+        salt_len = encoding.Base64DecodeBytes(salt_text, salt, salt_text.Len())
+    catch _error:
+        _fail(f, "authentication failed: the server's salt is not valid base64")
+        ret false
+    end
+    salted := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(salted as void*)
+    _salted_password(
+        sha256, password, salt, salt_len, rounds, salted
+    )
+    client_key := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(client_key as void*)
+    stored_key := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(stored_key as void*)
+    signature := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(signature as void*)
+    server_key := mem.Allocate(32 as u64) as u8*
+    defer mem.Free(server_key as void*)
+    client_label := "Client Key"
+    server_label := "Server Key"
+    _hmac(
+        sha256,
+        salted as void*,
+        size,
+        client_label as void*,
+        client_label.Len(),
+        client_key as void*
+    )
+    if sha256:
+        crypto.Sha256Bytes(client_key as void*, size, stored_key as void*)
+    else:
+        crypto.Sha1Bytes(client_key as void*, size, stored_key as void*)
+    end
+    without_proof := "c=biws,r=" + server_nonce
+    message := first_bare + "," + server_first + "," + without_proof
+    defer mem.Free(without_proof as void*)
+    defer mem.Free(message as void*)
+    _hmac(
+        sha256, stored_key as void*, size, message as void*, message.Len(), signature as void*
+    )
+    _xor_into(client_key, signature, size)
+    final_message := without_proof + ",p=" + encoding.Base64EncodeBytes(client_key as void*, size)
+    _hmac(
+        sha256,
+        salted as void*,
+        size,
+        server_label as void*,
+        server_label.Len(),
+        server_key as void*
+    )
+    _hmac(
+        sha256, server_key as void*, size, message as void*, message.Len(), signature as void*
+    )
+    next := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+    next.Add("payload", _bytes_of(final_message))
+    if not _auth_step(c, o.auth_source, next, reply, f): ret false end
+    expected := encoding.Base64EncodeBytes(signature as void*, size)
+    answered := _payload_text(reply)
+    verifier := _attribute(answered, "v")
+    proven := verifier == expected
+    mem.Free(answered as void*)
+    mem.Free(expected as void*)
+    _drop(verifier)
+    if not proven:
+        _fail(f, "authentication failed: the server could not prove it knows the password")
+        ret false
+    end
+    if reply.Get("done").AsBool(): ret true end
+    last := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+    last.Add("payload", _bytes_of(""))
+    ret _auth_step(c, o.auth_source, last, reply, f)
+end
+
+func _plain(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    n := o.user.Len() + o.password.Len() + 2
+    raw := mem.AllocateZeroed((n + 1) as u64) as u8*
+    defer mem.Free(raw as void*)
+    mem.Copy((raw as i64 + 1) as void*, o.user as void*, o.user.Len() as u64)
+    mem.Copy(
+        (raw as i64 + o.user.Len() + 2) as void*, o.password as void*, o.password.Len() as u64
+    )
+    start := bson.New().Add("saslStart", 1).Add("mechanism", "PLAIN")
+    start.Add("payload", bson.Binary { data = raw as void*, len = n, subtype = 0 })
+    start.Add("autoAuthorize", 1)
+    mut reply := bson.Doc {}
+    if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+    reply.Free()
+    ret true
+end
+
+func _authenticate(c: _Conn*, o &: _Options, offered: bson.Value, f &: _Fault): bool:
+    mut mechanism := str.Clone(o.mechanism)
+    if mechanism.Len() == 0:
+        mechanism = "SCRAM-SHA-1"
+        mut items := offered.Walk()
+        until items.Next():
+            if items.Current().AsString() == "SCRAM-SHA-256": mechanism = "SCRAM-SHA-256" end
+        end
+    end
+    switch mechanism:
+        "SCRAM-SHA-256", "SCRAM-SHA-1":
+            ret _scram(c, o, mechanism, f)
+        end
+        "PLAIN":
+            ret _plain(c, o, f)
+        end
+    end
+    _fail(f, "unsupported authentication mechanism: " + mechanism)
+    ret false
+end

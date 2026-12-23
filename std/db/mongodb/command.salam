@@ -1,0 +1,151 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import encoding.bson
+
+struct _Fault:
+    pub failed: bool = false
+    pub code: int = 0
+    pub message: str = ""
+    pub name: str = ""
+    pub labels: str = ""
+end
+
+func _no_docs(): Vector<bson.Doc>:
+    ret Vector {}
+end
+
+func _keep(text: str): str:
+    if text.Len() == 0: ret "" end
+    ret str.Clone(text)
+end
+
+func _taken(text: str): str:
+    if text.Len() > 0: ret text end
+    mem.Free(text as void*)
+    ret ""
+end
+
+func _drop(text: str):
+    if text.Len() > 0: mem.Free(text as void*) end
+end
+
+func _clear_fault(f &: _Fault):
+    _drop(f.message)
+    _drop(f.name)
+    _drop(f.labels)
+    f.failed = false
+    f.code = 0
+    f.message = ""
+    f.name = ""
+    f.labels = ""
+end
+
+func _copy_fault(target &: _Fault, from &: _Fault):
+    message := _keep(from.message)
+    name := _keep(from.name)
+    labels := _keep(from.labels)
+    failed := from.failed
+    code := from.code
+    _clear_fault(target)
+    target.failed = failed
+    target.code = code
+    target.message = message
+    target.name = name
+    target.labels = labels
+end
+
+func _fail(f &: _Fault, message: str):
+    kept := _keep(message)
+    _clear_fault(f)
+    f.failed = true
+    f.message = kept
+end
+
+func _join_labels(list: bson.Value): str:
+    mut out := ""
+    mut items := list.Walk()
+    until items.Next():
+        label := items.Current().AsString()
+        joined := out + "," + label
+        _drop(label)
+        _drop(out)
+        out = joined
+    end
+    if out.Len() == 0: ret "" end
+    closed := out + ","
+    _drop(out)
+    ret closed
+end
+
+func _take_fault(f &: _Fault, detail: bson.Value):
+    f.failed = true
+    f.code = detail.Get("code").AsInt()
+    f.message = _taken(detail.Get("errmsg").AsString())
+    f.name = _taken(detail.Get("codeName").AsString())
+end
+
+func _inspect(reply: bson.Doc, f &: _Fault):
+    _clear_fault(f)
+    f.labels = _join_labels(reply.Get("errorLabels"))
+    if reply.Get("ok").AsDouble() != 1.0:
+        f.failed = true
+        f.code = reply.Get("code").AsInt()
+        f.message = _taken(reply.Get("errmsg").AsString())
+        f.name = _taken(reply.Get("codeName").AsString())
+        ret
+    end
+    rejected := reply.Get("writeErrors.0")
+    if rejected.Exists():
+        _take_fault(f, rejected)
+        ret
+    end
+    concern := reply.Get("writeConcernError")
+    if concern.Exists(): _take_fault(f, concern) end
+end
+
+func _round_trip(
+    c: _Conn*,
+    db: str,
+    command: bson.Doc,
+    sequence: str,
+    docs &: Vector<bson.Doc>,
+    first: int,
+    count: int,
+    reply &: bson.Doc,
+    f &: _Fault
+): bool:
+    command.Add("$db", db)
+    if not command.Ok():
+        why := command.Error()
+        _fail(f, why)
+        _drop(why)
+        ret false
+    end
+    if not _send(
+        c, command, sequence, docs, first, count
+    ):
+        _fail(f, c[0].err)
+        ret false
+    end
+    if not _receive(c, reply):
+        _fail(f, c[0].err)
+        ret false
+    end
+    _inspect(reply, f)
+    ret true
+end

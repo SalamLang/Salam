@@ -1732,6 +1732,14 @@ if want db; then
                     fi
                     continue
                     ;;
+                mongolive_*)
+                    if [ -z "${SALAM_TEST_MONGODB:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB to a MongoDB connection string)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
                 tslive_*)
                     if [ -z "${SALAM_TEST_TYPESENSE:-}" ]; then
                         note_result "SKIP db/$lang/$name (set SALAM_TEST_TYPESENSE to \"url api-key\")" "db/$lang/$name"

@@ -47,7 +47,7 @@ instead of pasting them in.</p>
 <p>Every diagnostic carries a code. <code>SQL0xx</code> is lexical, <code>SQL1xx</code> is syntax, <code>SQL2xx</code> is a dialect rule, <code>SQL3xx</code> is a name or a count that does not match the schema. Match on the code when you want to allow one particular thing; never match on the message.</p>
 
 <h2 id="guide-catalog">Your migrations are the schema</h2>
-<p><code>Apply</code> runs DDL into a <code>Catalog</code>: <code>CREATE TABLE</code> adds a table with its columns, their types, their NOT NULL and PRIMARY KEY, <code>ALTER TABLE</code> adds, drops and renames, <code>DROP</code> removes, and <code>CREATE VIEW</code> records the view's columns. Feed it the same strings you give <code>db.AddMigration</code> and the catalog is the schema the program really has.</p>
+<p><code>Apply</code> runs DDL into a <code>Catalog</code>: <code>CREATE TABLE</code> adds a table with its columns, their types, their NOT NULL and PRIMARY KEY, <code>ALTER TABLE</code> adds, drops, renames and alters, <code>DROP</code> removes, keys, unique constraints, indexes and foreign keys are recorded too, and <code>CREATE VIEW</code> records the view's columns. Feed it the same strings you give <code>db.AddMigration</code> and the catalog is the schema the program really has.</p>
 {{example.db-sql-guide-catalog}}
 <p>With a catalog, <code>Check</code> resolves names: an unknown column or table is an error with the closest real name offered, a column that two joined tables both have is an error until you qualify it, an INSERT is checked against the column list and against the columns that are NOT NULL with no default, and an UPDATE or DELETE with no WHERE is a warning, because that is almost never what was meant.</p>
 <p>It also reads the types it has: comparing a numeric column with a quoted value that is not a number is a warning on SQLite and MySQL, where it silently never matches or silently becomes zero, and an error on PostgreSQL, which refuses it; a column in the result list of a GROUP BY query that is neither grouped nor aggregated is an error on PostgreSQL and a warning elsewhere, with the same exception those engines make - grouping by a table's whole primary key determines the rest of that table's columns, so they are allowed unqualified; and <code>USING (col)</code> is checked on both sides of the join. A subquery that returns
@@ -61,6 +61,9 @@ statement returns two columns, a <code>LIMIT</code> that is not a number, an agg
 {{example.db-sql-guide-fill}}
 <p>A text value is wrapped in single quotes with every quote doubled, and on MySQL a backslash is doubled as well, because MySQL reads backslashes as escapes and the other two do not. A boolean is <code>1</code> or <code>0</code> on SQLite and MySQL and <code>TRUE</code> or <code>FALSE</code> on PostgreSQL; a null is <code>NULL</code>; numbers are written plainly. The <code>'?'</code> in the fourth query stays as it was, which a search-and-replace over the string would have got wrong.</p>
 <p>This is substitution, not a prepared statement: the database still parses one complete statement, and there is no plan reuse. Where the driver can prepare and bind, as sqlite can, that is still the better tool. Where it cannot, this is the safe way to get the values in, and it is one audited function rather than a quoting rule repeated at every call site.</p>
+
+<h2 id="guide-names">Parameters with names</h2>
+<p>In a query file a value can be written as <code>:name</code> in every dialect. <code>salam sql generate</code> gives the generated function a parameter of that name (with a number added, as in <code>q_2</code>, when the function already uses it), takes its type from the column it is compared with, and writes <code>$n</code> or <code>?</code> into the SQL. A name used twice is one parameter. <code>salam sql check</code> accepts the same names in a file that has <code>-- name:</code> headers. Outside the generator, <code>BindNames</code> does the rewriting and tells you the order to bind in.</p>
 
 <h2 id="guide-analyze">The type of every placeholder</h2>
 <p><code>Analyze</code> does everything <code>Check</code> does and also hands back what the query takes and what it returns. Each <code>Param</code> says which column it was compared with, in which table, and the type that column has; each <code>ResultCol</code> says the name the column comes back under, its type, and whether it can be null. <code>SalamType</code> turns that into the Salam type to read it into, so a LEFT JOIN gives you <code>i64?</code> where an inner join gives you <code>i64</code>.</p>
@@ -215,6 +218,12 @@ doc.ReportText = A whole report as text, one diagnostic per block.
 doc.Lint = Parse the SQL and report what is wrong with it, without a schema. Lexical, syntax and dialect problems only.
 doc.ParamCount = How many placeholders the SQL binds.
 doc.Placeholders = Every placeholder as written, in order. You own the vector and the strings in it.
+doc.NamedQuery = A query with its <code>:name</code> parameters rewritten for one dialect, and the names in the order to bind them.
+doc.NamedQuery.text = The SQL with <code>$n</code> or <code>?</code> where the names were.
+doc.NamedQuery.names = One name for each value to bind: once per name on PostgreSQL, once per use where the dialect has <code>?</code>.
+doc.BindNames = Rewrite <code>:name</code> parameters for a dialect. A <code>::</code> cast and text in a string or comment are left alone, and mixing names with <code>?</code> or <code>$1</code> is an error.
+doc.FreeNamedQuery = Release the text and the names of a <code>NamedQuery</code>.
+doc.MarkNames = Replace each <code>:name</code> with a placeholder of the dialect and keep lines and columns, so <code>Check</code> reports the right place. The result is for checking, not for running.
 doc.NewCatalog = An empty catalog that reads DDL and queries with this dialect.
 doc.Apply = Run DDL into the catalog and report what was wrong with it. Call it once per migration, in order.
 doc.FreeCatalog = Release a catalog and every name in it.
@@ -224,6 +233,28 @@ doc.HasTable = Whether the catalog has a table or view of this name, ignoring ca
 doc.ColumnCount = How many columns a table has, or 0 when there is no such table.
 doc.ColumnAt = The column at this position of a table, or an empty <code>Column</code>.
 doc.HasColumn = Whether a table has a column of this name, ignoring case.
+doc.Column.default_text = The text of its <code>DEFAULT</code>, as the DDL writes it, or <code>""</code>.
+doc.Table.indexes = Its primary key, unique constraints and indexes.
+doc.Table.foreign_keys = Its foreign keys.
+doc.Index = A primary key, unique constraint or index of a table.
+doc.Index.name = Its name. An unnamed one gets the name PostgreSQL or MySQL would give it, and is <code>""</code> in SQLite.
+doc.Index.columns = Its columns, in key order.
+doc.Index.unique = True when no two rows may share its values.
+doc.Index.primary = True when it is the primary key.
+doc.Index.partial = True when it covers only the rows of a <code>WHERE</code>.
+doc.Index.expression = True when a part is an expression or a prefix, so <code>columns</code> does not say all of it.
+doc.Index.constraint = True when a constraint made it, so <code>DROP CONSTRAINT</code> can name it.
+doc.Index.reads = Columns that an expression or a <code>WHERE</code> of the index reads, besides <code>columns</code>.
+doc.ForeignKey = A foreign key of a table.
+doc.ForeignKey.name = The constraint name. PostgreSQL's default is filled in when the DDL gives none; otherwise it is <code>""</code>.
+doc.ForeignKey.columns = The columns of this table.
+doc.ForeignKey.table = The table it points to.
+doc.ForeignKey.ref_columns = The columns it points to, empty when the DDL leaves them out.
+doc.ForeignKey.on_delete = <code>"cascade"</code>, <code>"restrict"</code>, <code>"set null"</code>, <code>"set default"</code>, or <code>""</code> for no action.
+doc.IndexCount = How many keys and indexes a table has.
+doc.IndexAt = The index at this position of a table, or an empty <code>Index</code>.
+doc.ForeignKeyCount = How many foreign keys a table has.
+doc.ForeignKeyAt = The foreign key at this position of a table, or an empty <code>ForeignKey</code>.
 doc.KindName = The name of a <code>TYPE_*</code> kind: <code>"int"</code>, <code>"text"</code>, and so on.
 doc.SalamType = The Salam type that reads a column of this kind: <code>i64</code>, <code>f64</code>, <code>bool</code> or <code>str</code>, made optional with <code>?</code> when the value can be null.
 doc.Check = Parse the SQL and resolve it against a catalog: unknown tables and columns, ambiguous columns, INSERT arity and required columns, and the writes that have no WHERE.
@@ -250,6 +281,12 @@ ex.ReportText = db-sql-Methods
 ex.Lint = db-sql-Methods
 ex.ParamCount = db-sql-Methods
 ex.Placeholders = db-sql-Methods
+ex.NamedQuery = db-sql-Methods
+ex.NamedQuery.text = db-sql-Methods
+ex.NamedQuery.names = db-sql-Methods
+ex.BindNames = db-sql-Methods
+ex.FreeNamedQuery = db-sql-Methods
+ex.MarkNames = db-sql-Methods
 ex.STMT_UNKNOWN = db-sql-Methods
 ex.STMT_SELECT = db-sql-Methods
 ex.STMT_INSERT = db-sql-Methods
@@ -301,5 +338,27 @@ ex.HasTable = db-sql-Methods
 ex.ColumnCount = db-sql-Methods
 ex.ColumnAt = db-sql-Methods
 ex.HasColumn = db-sql-Methods
+ex.Column.default_text = db-sql-Methods
+ex.Table.indexes = db-sql-Methods
+ex.Table.foreign_keys = db-sql-Methods
+ex.Index = db-sql-Methods
+ex.Index.name = db-sql-Methods
+ex.Index.columns = db-sql-Methods
+ex.Index.unique = db-sql-Methods
+ex.Index.primary = db-sql-Methods
+ex.Index.partial = db-sql-Methods
+ex.Index.expression = db-sql-Methods
+ex.Index.constraint = db-sql-Methods
+ex.Index.reads = db-sql-Methods
+ex.ForeignKey = db-sql-Methods
+ex.ForeignKey.name = db-sql-Methods
+ex.ForeignKey.columns = db-sql-Methods
+ex.ForeignKey.table = db-sql-Methods
+ex.ForeignKey.ref_columns = db-sql-Methods
+ex.ForeignKey.on_delete = db-sql-Methods
+ex.IndexCount = db-sql-Methods
+ex.IndexAt = db-sql-Methods
+ex.ForeignKeyCount = db-sql-Methods
+ex.ForeignKeyAt = db-sql-Methods
 ex.KindName = db-sql-Methods
 ex.SalamType = db-sql-Methods

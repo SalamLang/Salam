@@ -215,6 +215,13 @@ shape of the others may be read until they are freed. `DeepCopy()` shares nothin
 `rows.Ref(i)` changes the element in place and needs none of this. Two elements change
 places with `Swap`.
 
+The same rule covers a whole container. When a function frees or grows the copy it got,
+as in `drop(rows)`, or when `mut copy := box.items` is freed or grown, the name that was
+copied still points to the old memory. It is an error (E492) unless that name gets a new
+value next, or is a local that is not used again. A global, or a field reached through
+`this` or `&:`, always needs the new value. `defer drop(rows)` runs last, so uses after
+that line are fine.
+
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in
 it is a literal, is borrowed, or was put there by a function that got the container

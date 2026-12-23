@@ -37,6 +37,12 @@ pub struct Nw:
     pub work: int = 0
     pub depth: int = 0
     pub index: int = 0
+    pub fn: int = 0
+    pub watch: int = 0
+    pub self_calls: int = 0
+    pub args: Vector<str> = Vector {}
+    pub got: NwEnv = NwEnv {}
+    pub seen: HashMap<int, int> = HashMap {} as HashMap<int, int>
 end
 
 func nw_env(n: int, dead: bool): NwEnv:
@@ -309,6 +315,9 @@ func nw_scan(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, n: int, loops &: int):
     end
     if k == at.AST_CALL:
         known := s.call_decl.Has(n)
+        if known and s.call_decl.Get(n) == g.fn:
+            g.self_calls++
+        end
         callee := nn.a
         if callee != 0 and at.At(a, callee).kind == at.AST_MEMBER:
             obj := at.At(a, callee).a
@@ -541,8 +550,9 @@ func nw_call(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int): N
     if access:
         g.index = nn.list.Get(0)
     end
-    each c in nn.list:
-        _c := nw_eval(v, s, a, g, e, c)
+    each i, c in nn.list:
+        x := nw_eval(v, s, a, g, e, c)
+        np_note(v, s, g, e, n, i, x)
     end
     if not vec:
         ret top
@@ -1131,36 +1141,70 @@ func nw_flag(v &: Lv, n: int, op: int, ts: str): str:
     ret is_signed_ts(ts) ? " nsw" : " nuw"
 end
 
-func nw_analyze(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int): HashMap<int, int>:
-    mut g := Nw {}
-    none := HashMap {} as HashMap<int, int>
-    fnode := at.Get(a, fn)
-    if v.safe or fnode.a == 0:
-        ret none
-    end
-    mut loops := 0
-    repeat fnode.list.Len() in i:
-        p := at.At(a, fnode.list.Get(i))
-        if p.kind == at.AST_PARAM and not p.is_ref and i < sm.SigAt(s, sig).params.Len():
-            nw_add_slot(v, g, p.name, sm.ToString(s, sm.SigAt(s, sig).params.Get(i)))
+func nw_enter(
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    g &: Nw,
+    fn: int,
+    types &: Vector<str>,
+    typed: bool,
+    loops &: int
+):
+    fnode := at.At(a, fn)
+    g.fn = fn
+    each i, n in fnode.list:
+        p := at.At(a, n)
+        if typed and p.kind == at.AST_PARAM and not p.is_ref and i < types.Len():
+            nw_add_slot(v, g, p.name, types.Get(i))
         else:
             g.slot.Put(p.name, -1)
         end
     end
     nw_scan(v, s, a, g, fnode.a, loops)
-    if loops > 0:
-        nw_mark_near(g, 0 as i64)
-        nw_mark_near(g, 2147483647 as i64)
-        nw_mark_near(g, -2147483648 as i64)
-        mut e := nw_env(g.n, false)
-        nw_block(v, s, a, g, e, fnode.a)
-        nw_drop(e)
-    end
-    over := g.work > NW_BUDGET
+    nw_mark_near(g, 0 as i64)
+    nw_mark_near(g, 2147483647 as i64)
+    nw_mark_near(g, -2147483648 as i64)
+end
+
+func nw_close(g &: Nw):
     g.slot.Free()
     g.marks.Free()
     g.brk.Free()
     g.cont.Free()
+    g.args.Free()
+    g.seen.Free()
+    nw_drop(g.got)
+end
+
+func nw_analyze(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int): HashMap<int, int>:
+    mut g := Nw {}
+    none := HashMap {} as HashMap<int, int>
+    if v.safe or at.At(a, fn).a == 0:
+        ret none
+    end
+    mut types := Vector {} as Vector<str>
+    repeat sm.SigAt(s, sig).params.Len() in i:
+        types.Push(sm.ToString(s, sm.SigAt(s, sig).params.Get(i)))
+    end
+    mut loops := 0
+    nw_enter(v, s, a, g, fn, types, true, loops)
+    mut seed := NwEnv { dead = true }
+    if g.self_calls > 0 and g.n > 0:
+        seed = np_params(v, s, a, fn, types)
+    end
+    if loops > 0 or not seed.dead:
+        mut e := nw_env(g.n, false)
+        if not seed.dead:
+            nw_seed(g, a, e, fn, seed)
+        end
+        nw_block(v, s, a, g, e, at.At(a, fn).a)
+        nw_drop(e)
+    end
+    over := g.work > NW_BUDGET
+    nw_drop(seed)
+    types.Free()
+    nw_close(g)
     if over:
         g.ok.Free()
         ret none

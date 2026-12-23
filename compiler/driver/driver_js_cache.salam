@@ -26,9 +26,10 @@ include jg "../jsgen/jsgen.salam"
 include co "../sal_core.salam"
 include lg "../logger.salam"
 include dk "../diskcache.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 
 const K_DR_JSC_MAGIC := "salam-js-cache-3"
-const K_DR_JSD_MAGIC := "salam-js-disk-2"
+const K_DR_JSD_MAGIC := "salam-js-disk-3"
 const K_DR_JSD_WAYS := 4
 
 mut g_dr_std_digest := ""
@@ -36,6 +37,9 @@ mut g_dr_std_digest_root := ""
 mut g_dr_jsd_on := false
 mut g_dr_jsd_seed := ""
 mut g_dr_jsd_dir := ""
+mut g_dr_jsd_base := ""
+mut g_dr_jsd_ready_seed := ""
+mut g_dr_jsd_ready_dir := ""
 mut g_dr_jsd_path := ""
 mut g_dr_jsd_slot := ""
 mut g_dr_jsd_key := ""
@@ -255,21 +259,34 @@ func std_digest(root: str): str:
     ret g_dr_std_digest
 end
 
+func std_files(dir: str, files &: Vector<str>, depth: int): bool:
+    if depth > 16:
+        ret false
+    end
+    mut whole := true
+    mut names := os.ListDir(dir)
+    each name in names:
+        full := pth.PathJoin(dir, name)
+        if jsd_std_file(name):
+            files.Push(full)
+        else os.IsDir(full):
+            whole = std_files(full, files, depth + 1) and whole
+        end
+    end
+    pkg_free_names(names)
+    ret whole
+end
+
 func std_digest_read(root: str): str:
     base := pth.PathJoin(root, "std")
     if str.Len(root) == 0 or not os.IsDir(base):
         ret ""
     end
-    all := os.Walk(base)
     mut files := Vector {} as Vector<str>
-    each f in all:
-        if jsd_std_file(f):
-            files.Push(f)
-        end
-    end
+    whole := std_files(base, files, 0)
     sort.SortBy(files, (a: str, b: str): ret str.Compare(a, b) < 0 end)
     mut h := dk.Hash {}
-    mut ok := files.Len() > 0
+    mut ok := whole and files.Len() > 0
     each f in files:
         text := os.ReadFile(f)
         if str.ByteLen(text) == 0 and os.FileSize(f) != (0 as i64):
@@ -281,12 +298,25 @@ func std_digest_read(root: str): str:
         dk.Feed(h, text)
         mem.Free(text as void*)
     end
-    files.Free()
-    each f in all:
-        mem.Free(f as void*)
-    end
-    all.Free()
+    pkg_free_names(files)
     ret ok ? dk.Hex(h) : ""
+end
+
+func ready_making(): str:
+    ret os.Env("SALAM_READY_CACHE_OUT")
+end
+
+func ready_identity(): str:
+    ret "ready|" + pm.HostPlatform()
+end
+
+func ready_folder(kind: str): str:
+    dir := pth.PathJoin(sm.GetStdlibRoot(), "std/.ready/" + kind)
+    ret os.IsDir(dir) ? dir : ""
+end
+
+func page_cache_seed(id: str, std: str): str:
+    ret co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY + "|" + id + "|" + std
 end
 
 func page_cache_open(opt &: Dr):
@@ -304,9 +334,13 @@ func page_cache_open(opt &: Dr):
     if str.Len(std) == 0:
         ret
     end
-    dk.Open(
-        pth.PathJoin(dir, "page"), co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY + "|" + id + "|" + std, root
-    )
+    making := ready_making()
+    if str.Len(making) > 0:
+        dk.Open(pth.PathJoin(making, "page"), page_cache_seed(ready_identity(), std), root)
+        ret
+    end
+    dk.Open(pth.PathJoin(dir, "page"), page_cache_seed(id, std), root)
+    dk.OpenReady(ready_folder("page"), page_cache_seed(ready_identity(), std))
 end
 
 func page_cache_report(lgr &: lg.Logger):
@@ -325,6 +359,37 @@ func page_cache_report(lgr &: lg.Logger):
     end
 end
 
+func jsd_seed(opt &: Dr, id: str, std: str, minify_names: bool, minify_ws: bool): str:
+    mut h := crypto.Sha256New()
+    jsd_feed(h, K_DR_JSD_MAGIC)
+    jsd_feed(h, co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY)
+    jsd_feed(h, id)
+    jsd_feed(h, std)
+    jsd_feed(h, opt.lang)
+    jsd_feed(h, str.FromInt(opt.ui_target as i64))
+    jsd_feed(h, minify_names ? "names" : "keep")
+    jsd_feed(h, minify_ws ? "min" : "pretty")
+    jsd_feed(h, opt.safe ? "safe" : "fast")
+    each d in opt.defines:
+        jsd_feed(h, d)
+    end
+    ret pkg_hex(h)
+end
+
+func jsd_short(path: str): str:
+    if str.StartsWith(path, g_dr_jsd_base):
+        ret "@" + str.Substr(path, str.Len(g_dr_jsd_base), str.Len(path) - str.Len(g_dr_jsd_base))
+    end
+    ret path
+end
+
+func jsd_long(path: str): str:
+    if str.StartsWith(path, "@"):
+        ret g_dr_jsd_base + str.Substr(path, 1, str.Len(path) - 1)
+    end
+    ret path
+end
+
 func jsd_begin(opt &: Dr, minify_names: bool, minify_ws: bool):
     g_dr_jsd_on = false
     g_dr_jsd_path = ""
@@ -340,21 +405,19 @@ func jsd_begin(opt &: Dr, minify_names: bool, minify_ws: bool):
     if str.Len(root) == 0 or str.Len(id) == 0 or str.Len(std) == 0:
         ret
     end
-    mut h := crypto.Sha256New()
-    jsd_feed(h, K_DR_JSD_MAGIC)
-    jsd_feed(h, co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY)
-    jsd_feed(h, id)
-    jsd_feed(h, std)
-    jsd_feed(h, opt.lang)
-    jsd_feed(h, str.FromInt(opt.ui_target as i64))
-    jsd_feed(h, minify_names ? "names" : "keep")
-    jsd_feed(h, minify_ws ? "min" : "pretty")
-    jsd_feed(h, opt.safe ? "safe" : "fast")
-    each d in opt.defines:
-        jsd_feed(h, d)
+    g_dr_jsd_base = pth.PathDir(pth.PathNormalize(pth.PathJoin(sm.GetStdlibRoot(), "std"))) + "/"
+    ready := jsd_seed(opt, ready_identity(), std, minify_names, minify_ws)
+    making := ready_making()
+    if str.Len(making) > 0:
+        g_dr_jsd_seed = ready.Copy()
+        g_dr_jsd_dir = pth.PathJoin(making, "js")
+        g_dr_jsd_ready_dir = ""
+    else:
+        g_dr_jsd_seed = jsd_seed(opt, id, std, minify_names, minify_ws)
+        g_dr_jsd_dir = pth.PathJoin(root, "js")
+        g_dr_jsd_ready_dir = ready_folder("js")
     end
-    g_dr_jsd_seed = pkg_hex(h)
-    g_dr_jsd_dir = pth.PathJoin(root, "js")
+    g_dr_jsd_ready_seed = ready
     g_dr_jsd_on = true
 end
 
@@ -376,10 +439,24 @@ func jsd_applies(path: str): bool:
     ret g_dr_jsd_on and sm.IsStdSource(path)
 end
 
-func jsd_slot_file(slot: str, state: str): str:
+func jsd_slot(seed: str, path: str): str:
+    mut h := crypto.Sha256New()
+    jsd_feed(h, seed)
+    jsd_feed(h, jsd_short(path))
+    ret pkg_hex(h)
+end
+
+func jsd_key(slot: str, state: str): str:
+    mut h := crypto.Sha256New()
+    jsd_feed(h, slot)
+    jsd_feed(h, state)
+    ret pkg_hex(h)
+end
+
+func jsd_slot_file(dir: str, slot: str, state: str): str:
     way := jsd_hex_value(byte_at(state, 0)) % K_DR_JSD_WAYS
     ret pth.PathJoin(
-        pth.PathJoin(g_dr_jsd_dir, str.Substr(slot, 0, 2)), slot + "-" + str.FromInt(way as i64) + ".o"
+        pth.PathJoin(dir, str.Substr(slot, 0, 2)), slot + "-" + str.FromInt(way as i64) + ".o"
     )
 end
 
@@ -414,14 +491,28 @@ func jsd_parse(text: str, key: str, e &: JsDiskEntry): bool:
     ret not b.bad and b.pos == b.len
 end
 
+func jsd_load(dir: str, slot: str, state: str, e &: JsDiskEntry): bool:
+    if str.Len(dir) == 0:
+        ret false
+    end
+    file := jsd_slot_file(dir, slot, state)
+    if not os.Exists(file):
+        ret false
+    end
+    text := os.ReadFile(file)
+    good := str.Len(text) > 0 and jsd_parse(text, jsd_key(slot, state), e)
+    mem.Free(text as void*)
+    ret good
+end
+
 func jsd_apply(path: str, work &: Vector<str>, mods &: JsMods, e &: JsDiskEntry):
     if str.Len(mods.first_module) == 0:
         mods.first_module = module_of(path)
     end
     each dep in e.deps:
-        jsc_queue(dep, work)
+        jsc_queue(jsd_long(dep), work)
     end
-    jsc_queue(e.core, work)
+    jsc_queue(jsd_long(e.core), work)
     mods.globals.Push(e.globals_src)
     repeat e.global_names.Len() in g:
         mods.global_names.Push(e.global_names.Get(g))
@@ -445,30 +536,20 @@ func jsd_use(path: str, work &: Vector<str>, mods &: JsMods): bool:
     if not jsd_applies(path):
         ret false
     end
-    mut h := crypto.Sha256New()
-    jsd_feed(h, g_dr_jsd_seed)
-    jsd_feed(h, path)
-    jsd_feed(h, work.Len() > 0 and str.Equals(work.Get(0), path) ? "entry" : "library")
-    slot := pkg_hex(h)
+    slot := jsd_slot(g_dr_jsd_seed, path)
     state := jsd_state(mods)
-    mut k := crypto.Sha256New()
-    jsd_feed(k, slot)
-    jsd_feed(k, state)
-    key := pkg_hex(k)
     g_dr_jsd_path = path
     g_dr_jsd_slot = slot.Copy()
     g_dr_jsd_state = state.Copy()
-    g_dr_jsd_key = key.Copy()
+    g_dr_jsd_key = jsd_key(slot, state)
     g_dr_jsd_keys0 = mods.mk.Len()
-    file := jsd_slot_file(slot, state)
-    if not os.Exists(file):
-        g_dr_jsd_misses++
-        ret false
-    end
-    text := os.ReadFile(file)
     mut e := JsDiskEntry {}
-    good := str.Len(text) > 0 and jsd_parse(text, key, e)
-    mem.Free(text as void*)
+    mut good := jsd_load(g_dr_jsd_dir, slot, state, e)
+    if not good and str.Len(g_dr_jsd_ready_dir) > 0:
+        mut again := JsDiskEntry {}
+        good = jsd_load(g_dr_jsd_ready_dir, jsd_slot(g_dr_jsd_ready_seed, path), state, again)
+        e = again
+    end
     if not good:
         g_dr_jsd_misses++
         ret false
@@ -485,10 +566,10 @@ func jsd_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output, mods &:
     end
     g_dr_jsd_path = ""
     mut body := str.NewBuilder()
-    dk.PutField(body, core)
+    dk.PutField(body, jsd_short(core))
     dk.PutInt(body, deps.Len())
     each dep in deps:
-        dk.PutField(body, dep)
+        dk.PutField(body, jsd_short(dep))
     end
     dk.PutField(body, out.globals_src)
     jsc_put_pairs(body, out.global_names, out.global_texts)
@@ -507,6 +588,10 @@ func jsd_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output, mods &:
     dv.Free()
     text := str.BufStr(body)
     str.BufFree(body)
+    if str.Len(ready_making()) > 0 and str.Contains(text, g_dr_jsd_base):
+        mem.Free(text as void*)
+        ret
+    end
     mut file := str.NewBuilder()
     dk.PutField(file, K_DR_JSD_MAGIC)
     dk.PutField(file, g_dr_jsd_key)
@@ -515,7 +600,7 @@ func jsd_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output, mods &:
     whole := str.BufStr(file)
     str.BufFree(file)
     mem.Free(text as void*)
-    target := jsd_slot_file(g_dr_jsd_slot, g_dr_jsd_state)
+    target := jsd_slot_file(g_dr_jsd_dir, g_dr_jsd_slot, g_dr_jsd_state)
     if os.MkdirAll(pth.PathDir(target)) == 0:
         tmp := target + pkg_temp_suffix()
         wrote := os.WriteFile(tmp, whole) >= 0

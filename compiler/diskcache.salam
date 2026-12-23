@@ -23,6 +23,8 @@ const K_DK_FORMAT := "salam-diskcache-1"
 mut g_dk_dir := ""
 mut g_dk_seed := ""
 mut g_dk_root := ""
+mut g_dk_ready_dir := ""
+mut g_dk_ready_seed := ""
 mut g_dk_seq := 0
 mut g_dk_hits := 0
 mut g_dk_misses := 0
@@ -62,13 +64,36 @@ func dk_hex16(sb &: str.StringBuilder, v: u64):
     end
 end
 
-func dk_file(kind: str, key: str): str:
+func dk_file(dir: str, seed: str, kind: str, key: str): str:
     mut h := Hash {}
     Feed(h, K_DK_FORMAT)
-    Feed(h, g_dk_seed)
+    Feed(h, seed)
     Feed(h, kind)
     Feed(h, key)
-    ret g_dk_dir + "/" + kind + "-" + Hex(h) + ".o"
+    ret dir + "/" + kind + "-" + Hex(h) + ".o"
+end
+
+func dk_read(dir: str, seed: str, kind: str, key: str, body &: str): bool:
+    if str.Len(dir) == 0:
+        ret false
+    end
+    file := dk_file(dir, seed, kind, key)
+    if not os.Exists(file):
+        ret false
+    end
+    text := os.ReadFile(file)
+    mut r := NewReader(text)
+    if not str.Equals(TakeField(r), K_DK_FORMAT) or not str.Equals(TakeField(r), seed) or
+        not str.Equals(TakeField(r), key):
+        ret false
+    end
+    sum := TakeField(r)
+    data := TakeField(r)
+    if r.bad or r.pos != r.len or not str.Equals(sum, dk_sum(data)):
+        ret false
+    end
+    body = data
+    ret true
 end
 
 func dk_sum(body: str): str:
@@ -217,15 +242,24 @@ pub func Open(dir: str, seed: str, root: str):
     g_dk_dir = str.Clone(dir)
     g_dk_seed = str.Clone(seed)
     g_dk_root = str.Clone(root)
+    g_dk_ready_dir = ""
+    g_dk_ready_seed = ""
     g_dk_hits = 0
     g_dk_misses = 0
     g_dk_stored = false
+end
+
+pub func OpenReady(dir: str, seed: str):
+    g_dk_ready_dir = str.Clone(dir)
+    g_dk_ready_seed = str.Clone(seed)
 end
 
 pub func Close():
     g_dk_dir = ""
     g_dk_seed = ""
     g_dk_root = ""
+    g_dk_ready_dir = ""
+    g_dk_ready_seed = ""
 end
 
 pub func Active(): bool:
@@ -252,21 +286,11 @@ pub func Load(kind: str, key: str, body &: str): bool:
     if not Active():
         ret false
     end
-    file := dk_file(kind, key)
-    if os.Exists(file):
-        text := os.ReadFile(file)
-        mut r := NewReader(text)
-        good := str.Equals(TakeField(r), K_DK_FORMAT) and str.Equals(TakeField(r), g_dk_seed) and
-            str.Equals(TakeField(r), key)
-        if good:
-            sum := TakeField(r)
-            data := TakeField(r)
-            if not r.bad and r.pos == r.len and str.Equals(sum, dk_sum(data)):
-                body = data
-                g_dk_hits++
-                ret true
-            end
-        end
+    if dk_read(g_dk_dir, g_dk_seed, kind, key, body) or dk_read(
+        g_dk_ready_dir, g_dk_ready_seed, kind, key, body
+    ):
+        g_dk_hits++
+        ret true
     end
     g_dk_misses++
     ret false
@@ -284,7 +308,7 @@ pub func Store(kind: str, key: str, body: str):
     PutField(b, body)
     text := str.BufStr(b)
     str.BufFree(b)
-    file := dk_file(kind, key)
+    file := dk_file(g_dk_dir, g_dk_seed, kind, key)
     g_dk_seq++
     tmp := file + ".tmp-" + str.FromInt(os.Pid() as i64) + "-" + str.FromInt(time.NowNanos()) +
         "-" + str.FromInt(g_dk_seq as i64)

@@ -2180,6 +2180,27 @@ runs, load 9):
 The last row is the hand written C program with the float formatted by
 `std::to_chars`, which handles every number as Salam does.
 
+Measured again after `print` and `println` reserve the buffer once for each
+statement and write integers and short floats straight into it. The programs
+have 10 times the lines of `54` and `55`. Minimum user+sys milliseconds of 31
+alternating runs, load 15 to 20.
+
+| Variant                                    |  54 |  55 |
+| ------------------------------------------ | --: | --: |
+| Salam LLVM                                 |  72 |  84 |
+| Salam native                               |  86 |  93 |
+| C, hand formatting, clang -O3              |  86 |  94 |
+| C, hand formatting, gcc -O3                | 226 | 298 |
+| Rust, hand formatting, 64 KB buffer        | 147 | 153 |
+| C++, hand buffer with `to_chars`           | 231 |     |
+| Salam, hand formatting, own buffer, LLVM   | 126 |  99 |
+| Salam, hand formatting, own buffer, native | 183 | 186 |
+
+The last two rows are Salam programs written like the hand written C one: their
+own buffer, two decimals, bytes copied one at a time. They are slower than
+`println`. A statement that holds a `str`, an `f32` or a 128 bit value is still
+written piece by piece.
+
 ## Number conversion, measured 2026-12-23
 
 `56_number_convert` turns 1M integers and 1M short floats into text and reads

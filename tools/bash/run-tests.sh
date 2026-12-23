@@ -89,6 +89,10 @@ if [ "${1:-}" = "--worker" ]; then
         cerrs=$(chk_errors "$jobdir/c.err")
         [ -z "$cerrs" ] || got="$got
 $cerrs"
+        case " $cflags " in
+            *" --memory "*) got="$got
+$(tr -d '\r' <"$jobdir/c.out")" ;;
+        esac
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
         if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then
@@ -1730,6 +1734,22 @@ if want db; then
                 pglive_*)
                     if [ -z "${SALAM_TEST_PG:-}" ]; then
                         note_result "SKIP db/$lang/$name (set SALAM_TEST_PG to a PostgreSQL connection string)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_auth)
+                    if [ -z "${SALAM_TEST_MONGODB_AUTH:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_AUTH to the connection string of an administrator of a MongoDB server with authentication)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_transaction | mongolive_replica)
+                    if [ -z "${SALAM_TEST_MONGODB_REPLICA:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_REPLICA to the connection string of a MongoDB replica set started with enableTestCommands=1)" "db/$lang/$name"
                     else
                         add_job build "db/$lang/$name" "$f" "$lang" "$exp"
                     fi

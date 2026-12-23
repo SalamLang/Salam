@@ -8,14 +8,19 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.
+- `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
+- Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
 - Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
-- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It also rejects an index, slice, `Pop`, `First` or `Last` that may be out of range (E494) and state shared with a running task (E495), and it keeps the signed overflow traps with `--release`. It does not cover leaks yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
+- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It also rejects an index, slice, `Pop`, `First` or `Last` that may be out of range (E494) and state shared with a running task (E495), and it keeps the signed overflow traps with `--release`. A container that a local owns must be freed, returned or moved on every path, including its fields, the elements it holds and a `throw` in between (E496). `docs/design/MEMORY_SAFETY.md` lists what is not checked yet.
+- `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.
 - `Vector.GetOr(i, def)` (Persian `دریافت با پیش فرض`) reads an element, or gives `def` when the index is out of range.
 
 - `collections.Slab<T>` (Persian `جایگاه‌ها`) holds elements that refer to each other, such as trees with parents and graphs. `Add` gives a handle to store in place of a pointer, and a handle to a removed element is recognised even after its place is used again.
 - With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
 - Validated types take `format = "ulid"`.
+- `db.orm` writes the single row queries for a struct with `table`: `orm.Insert`, `orm.Get<User>`, `orm.Update` and `orm.Delete<User>` (Persian `درج`, `یافتن`, `به‌روزرسانی`, `حذف`). The compiler builds the SQL for the project's `[db]` dialect (E471 and E472 when it cannot), values are always bound, composite, `uuid4`, `uuid7`, `ulid` and database numbered keys work, and validated types and enums are checked again when a row is read. Fifth step of the ORM.
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
@@ -29,13 +34,23 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops.
 
+- Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
+
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
 
+- `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. The output is the same.
+
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 
+- Faster hashing of `str` map keys in the LLVM and native backends: four bytes at a time instead of one. The hash values are the same.
+
 - Faster `collections.Counter`: `Add` and `AddN` look the key up once instead of twice.
+
+- Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
+
+- `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
@@ -369,6 +384,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The package cache keys of split library units use a word at a time hash instead of SHA-256. On the same 2.3 MB of text the hash costs 36 M instructions instead of 313 M (callgrind), which is about 5% of the instructions of a hello world build with the Salam libc (part of #5160). Old cache entries are not reused once.
 
 ### Fixed
+
+- `hash(x)` gives the same number in `salam run --backend=vm` and `--backend=tree` as in a compiled program. The interpreter cleared the top bit, and hashed a float with a whole value, such as `2.0`, as an integer.
 
 - `net.tcp` `DialTimeout` and `DialAnyTimeout`, the DNS query over TCP and the WebSocket client now keep their connect timeout on Windows, macOS and the BSDs. Before, only Linux did; elsewhere the connect blocked for as long as the system wanted (35 seconds under Wine for an address that does not answer). Name resolution is still not part of the timeout.
 - macOS: a program with threads could hang for good once it both wrote to a file through C stdio and opened or closed files on other threads, for example a server receiving several large uploads that go to temporary files. The generated flush no longer walks every open stream there; threaded programs on macOS flush only standard output and standard error, so a `FILE` of your own written with an `extern` call needs its own `fflush` or `fclose`.

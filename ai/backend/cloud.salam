@@ -31,6 +31,7 @@ include aistore "store.salam"
 include aiweb "web.salam"
 include airemote "remote.salam"
 include aibilling "billing.salam"
+include aitgfile "tgfile.salam"
 
 const CALL_MS := 30000
 const MAX_OUTPUT := 120000
@@ -42,6 +43,11 @@ const MCP_VERSION := "2025-06-18"
 const GITHUB_MCP_READ := ",get_me,get_file_contents,search_repositories,search_code,search_issues,search_pull_requests,search_users,list_issues,issue_read,get_issue,get_issue_comments,list_pull_requests,pull_request_read,get_pull_request,get_pull_request_files,get_pull_request_diff,get_pull_request_comments,get_pull_request_reviews,get_pull_request_status,list_commits,get_commit,list_branches,list_tags,get_tag,list_releases,get_latest_release,list_workflows,list_workflow_runs,get_workflow_run,list_notifications,list_discussions,get_discussion,list_gists,get_gist,get_label,list_issue_types,"
 const GITHUB_MCP_WRITE := ",issue_write,add_issue_comment,create_pull_request,create_branch,"
 const WORKERS := 24
+const SEND_MAX := 20971520
+const SEND_PIECE := 294912
+const SAVE_PIECE := 1500000
+const SEND_CHECK := "f=\"$SBX_PATH\"; if [ -d \"$f\" ]; then echo \"$f is a directory; zip it and send the archive\"; exit 2; fi; if [ ! -f \"$f\" ]; then echo \"no such file: $f\"; exit 2; fi; n=$(wc -c < \"$f\") || exit 2; if [ \"$n\" -eq 0 ]; then echo \"$f is empty; Telegram does not accept empty files\"; exit 2; fi; if [ \"$n\" -gt \"$SBX_MAX\" ]; then echo \"$f is $n bytes; the limit is $SBX_MAX\"; exit 2; fi; cp -- \"$f\" \"$SBX_TEMP\" && wc -c < \"$SBX_TEMP\""
+const SAVE_SCRIPT := "t=\"$SBX_TEMP\"; if [ \"$(wc -c < \"$t\")\" -ne \"$SBX_SIZE\" ]; then rm -f \"$t\"; echo 'the upload is incomplete'; exit 2; fi; mkdir -p uploads || exit 2; b=\"$SBX_NAME\"; case \"$b\" in *.*) s=\"${b%.*}\"; e=\".${b##*.}\";; *) s=\"$b\"; e=;; esac; f=\"uploads/$b\"; i=2; while [ -e \"$f\" ]; do f=\"uploads/$s-$i$e\"; i=$((i+1)); done; mv \"$t\" \"$f\" && echo \"$f\""
 const STATE_SECONDS := 900
 const MCP := "figma-mcp"
 const MCP_SCOPE := "mcp:connect"
@@ -443,6 +449,22 @@ func sandbox_on(): bool:
     ret SANDBOX_HOST.Len() > 0
 end
 
+func spot(p: void*, at: int): void*:
+    ret ((p as i64) + (at as i64)) as void*
+end
+
+func write_all(c: tcp.Conn, data: str): bool:
+    mut off := 0
+    until off < data.Len():
+        got := tcp.WriteBytes(c, spot(data as void*, off), data.Len() - off)
+        if got <= 0:
+            ret false
+        end
+        off += got
+    end
+    ret true
+end
+
 func sandbox_call(path: str, body: str, wait_ms: int): Reply:
     mut out := Reply {}
     if not sandbox_on():
@@ -454,11 +476,11 @@ func sandbox_call(path: str, body: str, wait_ms: int): Reply:
         ret out
     end
     tcp.SetDeadline(c, wait_ms)
-    req := "POST " + path + " HTTP/1.1\r\nHost: " + SANDBOX_HOST +
+    head := "POST " + path + " HTTP/1.1\r\nHost: " + SANDBOX_HOST +
         "\r\nUser-Agent: salam-ai\r\nAuthorization: Bearer " + SANDBOX_SECRET +
         "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + body.Len() +
-        "\r\n\r\n" + body
-    if tcp.Write(c, req) <= 0:
+        "\r\n\r\n"
+    if not write_all(c, head) or not write_all(c, body):
         tcp.Close(c)
         ret out
     end
@@ -521,7 +543,10 @@ func sbx_exec(session: str, cmd: str, cwd: str, timeout: int, stdin: str, env: V
     m.Push(json.MemberInt("timeout", timeout as i64))
     m.Push(json.Member("stdin", stdin))
     m.Push(json.MemberRaw("env", json.Object(e)))
-    r := sandbox_call("/v1/exec", json.Object(m), (timeout + 40) * 1000)
+    body := json.Object(m)
+    drop_strs(m)
+    r := sandbox_call("/v1/exec", body, (timeout + 40) * 1000)
+    mem.Free(body as void*)
     if r.status == 0:
         res.out = "The sandbox did not answer. Try again in a moment."
         ret res
@@ -540,6 +565,9 @@ func sbx_exec(session: str, cmd: str, cwd: str, timeout: int, stdin: str, env: V
     res.code = json.Get(r.body, "exit").ToInt()
     res.out = json.Get(r.body, "output")
     res.timed_out = json.Get(r.body, "timed_out") == "true"
+    if r.body.Len() > 0:
+        mem.Free(r.body as void*)
+    end
     ret res
 end
 
@@ -1791,6 +1819,100 @@ func tool_write(session: str, args: str): Outcome:
     ret o
 end
 
+func drop_temp(session: str, temp: str):
+    _r := sbx_exec(session, "rm -f " + temp, "/work", 30, "", Vector {} as Vector<str>)
+end
+
+func read_temp(session: str, temp: str, buf: void*, size: int): bool:
+    mut at := 0
+    until at < size:
+        res := sbx_exec(
+            session,
+            "tail -c +" + (at + 1) + " " + temp + " | head -c " + SEND_PIECE + " | base64 -w0",
+            "/work",
+            60,
+            "",
+            Vector {} as Vector<str>
+        )
+        if not res.ok or res.code != 0 or res.timed_out:
+            ret false
+        end
+        mut got := 0
+        try:
+            got = encoding.Base64DecodeBytes(res.out, spot(buf, at), size - at)
+        catch:
+            got = 0
+        end
+        if res.out.Len() > 0:
+            mem.Free(res.out as void*)
+        end
+        if got <= 0:
+            ret false
+        end
+        at += got
+    end
+    ret at == size
+end
+
+func tool_send_file(session: str, args: str): Outcome:
+    mut o := Outcome { kind = "read" }
+    mut path := str.Trim(json.Get(args, "path"))
+    if str.StartsWith(path, "/work/"):
+        path = path.Substr(6, path.Len() - 6)
+    end
+    o.summary = "Send " + path
+    o.detail = path.Copy()
+    o.ok = false
+    if path.Len() == 0:
+        o.text = "path is required."
+        ret o
+    end
+    chat := aitgfile.Target(session)
+    if chat.Len() == 0:
+        o.text = "send_file only works while the user is writing from Telegram. Show the content in your answer instead."
+        ret o
+    end
+    if not aitgfile.Allow(session):
+        o.text = "Too many files were sent in this answer. Zip the rest into one file and send it in the next one."
+        ret o
+    end
+    temp := "/tmp/salam-send-" + crypto.RandomHex(8)
+    mut env := Vector {} as Vector<str>
+    env.Push("SBX_PATH")
+    env.Push(path)
+    env.Push("SBX_TEMP")
+    env.Push(temp)
+    env.Push("SBX_MAX")
+    env.Push("" + SEND_MAX)
+    res := sbx_exec(session, SEND_CHECK, "/work", 60, "", env)
+    size := str.Trim(res.out).ToInt()
+    if not res.ok or res.code != 0 or size <= 0 or size > SEND_MAX:
+        o.text = finish_exec(res, true)
+        ret o
+    end
+    buf := mem.Allocate((size + 16) as u64)
+    whole := read_temp(session, temp, buf, size)
+    drop_temp(session, temp)
+    if not whole:
+        mem.Free(buf)
+        o.text = "Reading the file from the sandbox failed. Try again."
+        ret o
+    end
+    parts := path.Split("/")
+    name := parts.Get(parts.Len() - 1)
+    why := aitgfile.Send(
+        chat, name, str.CharSubstr(json.Get(args, "caption"), 0, 1000), buf, size
+    )
+    mem.Free(buf)
+    if why.Len() > 0:
+        o.text = "Telegram did not accept the file: " + why
+        ret o
+    end
+    o.ok = true
+    o.text = "sent " + path + " (" + size + " bytes) to the user in Telegram"
+    ret o
+end
+
 func tool_edit(session: str, args: str): Outcome:
     mut o := Outcome {}
     o.kind = "write"
@@ -2172,6 +2294,9 @@ func run_tool(session: str, uid: str, tool: str, args: str): Outcome:
         end
         "browser":
             ret tool_browser(session, args)
+        end
+        "send_file":
+            ret tool_send_file(session, args)
         end
     end
     o.ok = false
@@ -3548,6 +3673,44 @@ pub func Destroy(session: str):
         ret
     end
     _r := sandbox_call("/v1/destroy", `{"session": ` + json.Str(session) + "}", 20000)
+end
+
+pub func SaveFile(session: str, name: str, data: void*, n: int): str:
+    temp := "/tmp/salam-save-" + crypto.RandomHex(8)
+    mut at := 0
+    until at < n:
+        size := n - at < SAVE_PIECE ? n - at : SAVE_PIECE
+        piece := encoding.Base64EncodeBytes(spot(data, at), size)
+        res := sbx_exec(
+            session,
+            "base64 -d >> " + temp,
+            "/work",
+            60,
+            piece,
+            Vector {} as Vector<str>
+        )
+        mem.Free(piece as void*)
+        if not res.ok or res.code != 0:
+            println "salam-ai cloud: saving an upload failed:", clip(res.out, 200)
+            drop_temp(session, temp)
+            ret ""
+        end
+        at += size
+    end
+    mut env := Vector {} as Vector<str>
+    env.Push("SBX_TEMP")
+    env.Push(temp)
+    env.Push("SBX_SIZE")
+    env.Push("" + n)
+    env.Push("SBX_NAME")
+    env.Push(name)
+    done := sbx_exec(session, SAVE_SCRIPT, "/work", 60, "", env)
+    if not done.ok or done.code != 0:
+        println "salam-ai cloud: saving an upload failed:", clip(done.out, 200)
+        drop_temp(session, temp)
+        ret ""
+    end
+    ret str.Trim(done.out)
 end
 
 pub func StoreToken(uid: str, provider: str, token: str, login &: str): int:

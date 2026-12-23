@@ -9,6 +9,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
+- `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
+
+- Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.
+
+- Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.
@@ -328,6 +334,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- macOS: a program with threads could hang for good once it both wrote to a file through C stdio and opened or closed files on other threads, for example a server receiving several large uploads that go to temporary files. The generated flush no longer walks every open stream there; threaded programs on macOS flush only standard output and standard error, so a `FILE` of your own written with an `extern` call needs its own `fflush` or `fclose`.
+
+- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a `defer mem.Free` on each new string.
+- `vm` and `tree` backends: a null written as an argument, as in `system((null as void*) as str)`, reaches `system` as a null pointer again. It arrived as an empty string.
+- JavaScript: a method called through `Ref()` on a `Vector<Vector<T>>` or a `Vector<HashMap<K, V>>`, as in `rows.Ref(0).Push(1)`, no longer stops with a TypeError.
+- The location that a `Vector` panic prints is now kept with atomic loads and stores where the compiler and target provide them (64-bit targets with the LLVM and native backends; not with TinyCC), so threads that index vectors at the same time no longer race on it.
 - `==` and `!=` between two struct pointers compare the addresses on every backend. Before, `==` was true and `!=` false for any two pointers of the same struct that were not the literal `null`, even when one of them held a null pointer. A struct with its own `==` also accepts `pointer == null` now.
 - `net.http`: a client that sends a head or body slowly no longer holds a worker thread on macOS and on 64-bit x86 Windows either: the event loop (kqueue, and a new I/O completion port loop) is now the default there, and `SALAM_HTTP_EVENTS=0` turns it off. FreeBSD and Windows on Arm have it too, but only with `SALAM_HTTP_EVENTS=1`. Measured on GitHub runners with keep-alive clients on loopback: 200 slow senders used 6 to 9 server threads instead of about 200, and throughput was about 85 to 100 percent of a thread per connection. On FreeBSD 14.4 the loop served 1 and 8 clients at only 51 to 70 percent of it, so it stays opt-in there. Part of #6115.
 - With the C backend (also used by `--asan`), changing a field reached through a pointer returned by a call, such as `list.Ref(i).values.Push(1)`, `.Put`, `.Pop`, `.Clear` or a mutating method, changed a temporary copy and was silently lost (#6521).

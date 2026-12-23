@@ -73,12 +73,7 @@ export type ChatStart = {
 };
 export type ShareKind = "view" | "collab";
 export type ShareState =
-  | "ok"
-  | "paused"
-  | "limit"
-  | "expired"
-  | "cap"
-  | "daily";
+  "ok" | "paused" | "limit" | "expired" | "cap" | "daily";
 export type Share = {
   kind: ShareKind;
   state: ShareState;
@@ -133,7 +128,7 @@ export type PublicShare = {
 export type FileMeta = {
   id: number;
   name: string;
-  kind: "image" | "text" | "pdf" | "archive";
+  kind: "image" | "text" | "pdf" | "archive" | "file";
   mime: string;
   size: number;
   url?: string;
@@ -313,12 +308,7 @@ export type AdminSession = {
   user: { id: number; name: string; email: string };
 };
 export type PlatformId =
-  | "windows"
-  | "macos"
-  | "linux"
-  | "other"
-  | "telegram"
-  | "unknown";
+  "windows" | "macos" | "linux" | "other" | "telegram" | "unknown";
 export type AdminPlatforms = {
   days: number;
   total: number;
@@ -859,12 +849,7 @@ export type MemoryOverview = {
   chats: MemoryChat[];
 };
 export type ChatgptImportStatus =
-  | "uploading"
-  | "queued"
-  | "running"
-  | "done"
-  | "failed"
-  | "canceled";
+  "uploading" | "queued" | "running" | "done" | "failed" | "canceled";
 export type ChatgptImport = {
   id: number;
   status: ChatgptImportStatus;

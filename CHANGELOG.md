@@ -34,6 +34,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Fixes small memory leaks each time a `clip path` or a style name such as a font palette is read by the native UI.
 - Fixes a memory leak in `os.TempDir`: when `TEMP`, `TMP` or `TMPDIR` is set, the text it returned was never freed.
 - Fixes a memory leak in ordinary calls: text made for one argument was never freed when an earlier argument of the same call was a function call or a changing value, for example `println count(), name()`. Arguments are still evaluated from left to right.
+- Fixes memory leaks in ordinary text code. `each c in text` never freed the characters it made. Text kept in a local was never freed when the same name was declared again elsewhere in the function. Text that a `switch`, a `match`, a `repeat` count, `len(...)` or an index such as `f(x)[0]` starts from was lost too. `each c in word`, where `word` comes from `Split`, is no longer refused with E345.
 - The compiler frees memory that it kept until exit, such as parsed `salam.toml` files, the rules of validated types and the numbers written to its cache.
 - `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.
 - `Vector.GetOr(i, def)` (Persian `دریافت با پیش فرض`) reads an element, or gives `def` when the index is out of range.

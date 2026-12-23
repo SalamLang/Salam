@@ -152,6 +152,7 @@ func emit_prologue(v &: Lv, a &: at.Ast):
     declare_libc(v, "memcpy", "declare ptr @memcpy(ptr, ptr, " + u + ") nounwind\n")
     declare_libc(v, "memmove", "declare ptr @memmove(ptr, ptr, " + u + ") nounwind\n")
     out_g(v, "declare void @llvm.memset.p0." + u + "(ptr, i8, " + u + ", i1) nounwind\n")
+    out_g(v, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n")
     declare_libc(v, "abort", "declare void @abort() noreturn nounwind cold\n")
     declare_libc(v, "exit", "declare void @exit(i32) noreturn nounwind\n")
     declare_libc(v, "atexit", "declare i32 @atexit(ptr) nounwind\n")
@@ -1144,6 +1145,87 @@ func outbuf_extra(v &: Lv): str:
         "  call void @salam_out_write(ptr %b, i64 1)\n" + "  ret void\n" + "}\n"
 end
 
+func outbuf_batch_str(u: str): str:
+    mut slen := "  %n = zext " + u + " %len to i64\n"
+    if str.Equals(u, "i64"):
+        slen = "  %n = add i64 %len, 0\n"
+    end
+    ret "define internal i64 @salam_out_put_str(i64 %at, ptr %s0, i64 %rest) nounwind {\n" +
+        "entry:\n" +
+        "  %isnull = icmp eq ptr %s0, null\n" +
+        "  %s = select i1 %isnull, ptr @salam_ob_null, ptr %s0\n" +
+        "  %len = call " + u + " @strlen(ptr %s)\n" + slen +
+        "  %huge = icmp uge i64 %n, 65536\n" +
+        "  br i1 %huge, label %slow, label %fit\n" +
+        "fit:\n" +
+        "  %new = add i64 %at, %n\n" +
+        "  %end = add i64 %new, %rest\n" +
+        "  %over = icmp ugt i64 %end, 65536\n" +
+        "  br i1 %over, label %slow, label %copy\n" +
+        "copy:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  %long = icmp ugt i64 %n, 32\n" +
+        "  br i1 %long, label %call, label %upto32\n" +
+        "call:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 %n, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto32:\n" +
+        "  %gt16 = icmp ugt i64 %n, 16\n" +
+        "  br i1 %gt16, label %two16, label %upto16\n" +
+        "two16:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 16, i1 false)\n" +
+        "  %back16 = sub i64 %n, 16\n" +
+        "  %sp16 = getelementptr inbounds i8, ptr %s, i64 %back16\n" +
+        "  %dp16 = getelementptr inbounds i8, ptr %dst, i64 %back16\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp16, ptr %sp16, i64 16, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto16:\n" +
+        "  %ge8 = icmp uge i64 %n, 8\n" +
+        "  br i1 %ge8, label %two8, label %upto7\n" +
+        "two8:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 8, i1 false)\n" +
+        "  %back8 = sub i64 %n, 8\n" +
+        "  %sp8 = getelementptr inbounds i8, ptr %s, i64 %back8\n" +
+        "  %dp8 = getelementptr inbounds i8, ptr %dst, i64 %back8\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp8, ptr %sp8, i64 8, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto7:\n" +
+        "  %ge4 = icmp uge i64 %n, 4\n" +
+        "  br i1 %ge4, label %two4, label %upto3\n" +
+        "two4:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 4, i1 false)\n" +
+        "  %back4 = sub i64 %n, 4\n" +
+        "  %sp4 = getelementptr inbounds i8, ptr %s, i64 %back4\n" +
+        "  %dp4 = getelementptr inbounds i8, ptr %dst, i64 %back4\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp4, ptr %sp4, i64 4, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto3:\n" +
+        "  %none = icmp eq i64 %n, 0\n" +
+        "  br i1 %none, label %done, label %bytes\n" +
+        "bytes:\n" +
+        "  %c0 = load i8, ptr %s\n" +
+        "  store i8 %c0, ptr %dst\n" +
+        "  %mid = lshr i64 %n, 1\n" +
+        "  %smid = getelementptr inbounds i8, ptr %s, i64 %mid\n" +
+        "  %dmid = getelementptr inbounds i8, ptr %dst, i64 %mid\n" +
+        "  %c1 = load i8, ptr %smid\n" +
+        "  store i8 %c1, ptr %dmid\n" +
+        "  %last = sub i64 %n, 1\n" +
+        "  %slast = getelementptr inbounds i8, ptr %s, i64 %last\n" +
+        "  %dlast = getelementptr inbounds i8, ptr %dst, i64 %last\n" +
+        "  %c2 = load i8, ptr %slast\n" +
+        "  store i8 %c2, ptr %dlast\n" +
+        "  br label %done\n" +
+        "done:\n" +
+        "  ret i64 %new\n" +
+        "slow:\n" +
+        "  store i64 %at, ptr @salam_obn\n" +
+        "  call void @salam_out_write(ptr %s, i64 %n)\n" +
+        "  %back = call i64 @salam_out_reserve(i64 %rest)\n" +
+        "  ret i64 %back\n" +
+        "}\n"
+end
+
 func outbuf_batch(): str:
     ret "define internal i64 @salam_out_reserve(i64 %bound) alwaysinline nounwind {\n" +
         "entry:\n" +
@@ -1431,7 +1513,6 @@ func emit_outbuf(v &: Lv):
         v,
         "@salam_ob = internal global [65536 x i8] zeroinitializer\n" +
             "@salam_obn = internal global i64 0\n" +
-            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n" +
             "define internal void @salam_out_flush_l() " + slow + " {\n" + "entry:\n" +
             "  call void @salam_out_flush_fd_l(i32 1)\n" + "  ret void\n" + "}\n" + outbuf_lock(v) +
             "define internal void @salam_out_flush() nounwind {\n" + "entry:\n" +
@@ -1454,7 +1535,7 @@ func emit_outbuf(v &: Lv):
             "entry:\n" + stdio_sync_call(v) + "  call void @salam_out_raw(i32 1, ptr %s, i64 %n)\n" +
             "  ret void\n" + "}\n" + "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] " +
             "[{ i32, ptr, ptr } { i32 65535, ptr @salam_out_flush, ptr null }]\n" +
-            outbuf_raw(v) + outbuf_extra(v) + outbuf_batch() + "\n"
+            outbuf_raw(v) + outbuf_extra(v) + outbuf_batch() + outbuf_batch_str(v.usize) + "\n"
     )
 end
 

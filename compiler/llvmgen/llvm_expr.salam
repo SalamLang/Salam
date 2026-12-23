@@ -1118,7 +1118,7 @@ func print_batch_kinds(a &: at.Ast, segs &: Vector<cg.PfSeg>): bool:
         sg := segs.Get(i)
         if sg.kind == cg.PF_LIT:
             text += str.Len(sg.text)
-        else sg.kind == cg.PF_STR or sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
+        else sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
             ret false
         else sg.kind == cg.PF_F64 and str.Equals(at.Get(a, sg.expr).type_str, "f32"):
             ret false
@@ -1127,20 +1127,31 @@ func print_batch_kinds(a &: at.Ast, segs &: Vector<cg.PfSeg>): bool:
     ret text <= 2000
 end
 
+func print_piece_bound(sg: cg.PfSeg, used: str): int:
+    if sg.kind == cg.PF_LIT:
+        ret str.Len(sg.text)
+    end
+    if str.Len(used) > 0:
+        ret 32
+    end
+    if sg.kind == cg.PF_STR:
+        ret 0
+    end
+    if sg.kind == cg.PF_F64 or sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
+        ret -1
+    end
+    ret 32
+end
+
 func print_batch_bound(segs &: Vector<cg.PfSeg>, lens &: Vector<str>): int:
     mut bound := 0
     repeat segs.Len() in i:
         sg := segs.Get(i)
-        if sg.kind == cg.PF_LIT:
-            bound += str.Len(sg.text)
-        else str.Len(lens.Get(i)) > 0:
-            bound += 32
-        else sg.kind == cg.PF_STR or sg.kind == cg.PF_F64 or sg.kind == cg.PF_I128 or
-            sg.kind == cg.PF_U128:
+        one := print_piece_bound(sg, lens.Get(i))
+        if one < 0:
             ret -1
-        else:
-            bound += 32
         end
+        bound += one
     end
     ret bound <= 4096 ? bound : -1
 end
@@ -1157,9 +1168,11 @@ func lower_print_batch(
     irb.Call(
         v.ib, pos, "i64", "@salam_out_reserve", irb.Args1("i64", co.I64Toa(bound as i64))
     )
+    mut rest := bound
     repeat segs.Len() in j:
         sg := segs.Get(j)
         r := refs.Get(j)
+        rest -= print_piece_bound(sg, lens.Get(j))
         if sg.kind == cg.PF_LIT:
             tn := str.Len(sg.text)
             if tn > 0:
@@ -1191,6 +1204,14 @@ func lower_print_batch(
                 "i64",
                 "@salam_out_put_slot",
                 irb.Args3("i64", pos, "ptr", r, "i64", lens.Get(j))
+            )
+        else sg.kind == cg.PF_STR:
+            irb.Call(
+                v.ib,
+                nx,
+                "i64",
+                "@salam_out_put_str",
+                irb.Args3("i64", pos, "ptr", r, "i64", co.I64Toa(rest as i64))
             )
         else sg.kind == cg.PF_BOOL:
             sp := new_tmp(v)

@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
+- `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.
 - `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
 - Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
@@ -31,7 +33,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The C backend no longer fails with `redefinition of ...` when a function declares a local with the same name as one of its parameters, which broke `device.transfer` desktop builds on Linux.
 
-- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once.
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops.
 
 - Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
 

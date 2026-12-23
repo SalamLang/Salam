@@ -120,6 +120,10 @@ db.getSiblingDB("$external").runCommand({
 <p><strong>Not losing writes.</strong> Before MongoDB 5.0 a write was confirmed by the primary alone, and could be lost when that server died. Add <code>w=majority</code> to the connection string for data that matters. With a member down, creating an index on 4.4 or newer waits until it is back.</p>
 <p><strong>Sharding.</strong> Connect to one or more <code>mongos</code> routers as you would to a single server. The client picks one with a short round trip.</p>
 
+<h2 id="guide-loadbalancer">Guide: behind a load balancer</h2>
+<p>When MongoDB is reached through a load balancer, such as a serverless service or HAProxy in front of <code>mongos</code>, add <code>loadBalanced=true</code> to the connection string. It needs one host, and no <code>replicaSet</code> or <code>directConnection=true</code>. The server must be told about the balancer (<code>mongos</code> uses <code>loadBalancerPort</code>); otherwise connecting fails and says that it does not support this mode.</p>
+<p>The client keeps one connection and does not check the servers in the background. A cursor lives on the connection that made it: if that connection drops, <code>Next</code> returns false and <code>Error</code> says the connection was lost, so run the query again. A change stream resumes by itself.</p>
+
 <h2 id="guide-transaction">Guide: sessions and transactions</h2>
 <p><strong>What belongs to a transaction.</strong> Only operations on the databases taken from the session with <code>DB</code>. A collection taken from the client at the same time works outside the transaction and does not see its changes before the commit.</p>
 <p><strong>The function given to <code>WithTransaction</code></strong> may run several times, so it should do nothing that cannot be repeated, such as sending an e-mail. It gets copies of the variables around it, so changing a number inside it does not change the one outside. Check every operation and return <code>false</code> when one fails. It retries for at most two minutes.</p>
@@ -139,16 +143,29 @@ db.getSiblingDB("$external").runCommand({
 <p><strong>When something fails</strong> during an upload, the file does not appear. The chunks already written stay in the collection. When <code>Write</code> returned false, call <code>Abort</code> instead of <code>Close</code> to remove them. When <code>Close</code> itself failed, <code>Delete(upload.id)</code> removes them and returns false, since there is no file; do that only for an id the driver made, never for your own <code>_id</code>. A download checks that every chunk is there and has the right size, and fails instead of returning a shortened file.</p>
 <p><strong>Indexes</strong> on the two collections are made before the first upload when the bucket is empty. A bucket from a session's database takes part in its transaction; transactions are limited in size and time, so keep such files small.</p>
 
+<h2 id="guide-pool">Guide: many threads, one pool</h2>
+<p>A <code>Client</code> belongs to one thread at a time. A server with many threads makes one pool, and each thread borrows a client for the piece of work it has and gives it back.</p>
+<pre class="code" dir="ltr"><code>pool := mongodb.NewPool("mongodb://localhost:27017/shop", 16)
+client := pool.Acquire()
+defer pool.Release(client)</code></pre>
+<p><code>Acquire</code> makes a client when none is idle and fewer than the limit exist. At the limit it waits, 30 seconds unless you give a number of milliseconds, and then returns a client whose <code>Ok</code> is false. Close cursors, change streams, uploads and downloads, and end sessions, before <code>Release</code>: a client with any of them left open is closed instead of being lent again. Do not use a client, or anything made from it, after you have released it.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>This release has no OIDC login and no <code>loadBalanced</code> mode. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
+<p>This release has no OIDC login. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
+doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet.
+doc.Pool = Clients shared by many threads, each lent to one thread at a time.
+doc.Pool.handle = The pool's memory. You never need to touch it.
+doc.Pool.Acquire = Borrows a client, waiting while all are lent. Takes a time limit in milliseconds, 30 seconds by default. Check <code>Ok</code>.
+doc.Pool.Release = Gives a borrowed client back. A client with a cursor, stream, upload or session still open is closed instead.
+doc.Pool.Close = Closes the idle clients; lent ones are closed when they are released.
 doc.Client = A connection to a MongoDB server. Use one client per thread.
 doc.Client.handle = The client's memory. You never need to touch it.
 doc.Client.Ok = False when the last operation failed.
@@ -278,6 +295,12 @@ doc.Download.Ok = False when the file was not found or is damaged.
 doc.Download.Error = What went wrong.
 doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
+ex.NewPool = db-mongodb-Pool
+ex.Pool = db-mongodb-Pool
+ex.Pool.handle = db-mongodb-Pool
+ex.Pool.Acquire = db-mongodb-Pool
+ex.Pool.Release = db-mongodb-Pool
+ex.Pool.Close = db-mongodb-Pool
 ex.Client = db-mongodb-Client
 ex.Client.handle = db-mongodb-Client
 ex.Client.Ok = db-mongodb-Client

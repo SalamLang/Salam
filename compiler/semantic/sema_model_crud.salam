@@ -5,6 +5,8 @@ import os
 import io
 import db.sql
 
+include fo "../sal_featoff.salam"
+include src "../source.salam"
 include co "../sal_core.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
@@ -46,7 +48,8 @@ func model_crud_op(a &: at.Ast, pkg: str, decl: int, name: str): str:
     if not str.Equals(pkg, "orm") or decl == 0:
         ret ""
     end
-    if not str.EndsWith(at.Get(a, decl).src_file, "orm.salam"):
+    src_path := at.Get(a, decl).src_file
+    if not str.EndsWith(src_path, "db/orm/orm.salam") and not str.EndsWith(src_path, "db\\orm\\orm.salam"):
         ret ""
     end
     if str.Equals(name, "Insert"):
@@ -63,6 +66,9 @@ func model_crud_op(a &: at.Ast, pkg: str, decl: int, name: str): str:
     end
     if str.Equals(name, "Page"):
         ret "page"
+    end
+    if str.Equals(name, "Migrate"):
+        ret "migrate"
     end
     ret ""
 end
@@ -825,6 +831,109 @@ func crud_page(m: CrudModel, fname: str, reader: str): str:
         "\n    end\n    ret out\nend\n"
 end
 
+func crud_install(s &: Sema, a &: at.Ast, text: str, fname: str, home: int): int:
+    prog := derive_parse(s, a, text, "<derived>")
+    if prog == 0 or derive_install_all(s, a, prog, fname, home) == 0:
+        ret 0
+    end
+    fsym := scope_lookup_local(s, s.global, fname)
+    if fsym != 0:
+        mut fv := sym_at(s, fsym)
+        fv.is_pub = true
+        fv.used = true
+        fv.pkgname = s.pkg
+        sym_put(s, fsym, fv)
+    end
+    dce_mark_root(s.pkg, fname)
+    ret fsym
+end
+
+func crud_lines(text: str): str:
+    quoted := jd_quote(text)
+    lines := str.Replace(quoted, "\n", "\\n")
+    ret str.Replace(str.Replace(lines, "\r", "\\r"), "\t", "\\t")
+end
+
+func crud_migration_steps(s &: Sema, root: str, sp: co.SrcSpan, out &: str): bool:
+    dir := pth.PathJoin(root, "migrations")
+    src.NoteInput(dir)
+    if not os.IsDir(dir):
+        ret true
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    mut numbers := Vector {} as Vector<int>
+    defer numbers.Free()
+    each e in entries:
+        if not str.EndsWith(e, ".sql") or str.EndsWith(e, ".down.sql") or
+            fo.FeatureFileOff("migrations/" + e):
+            continue
+        end
+        number := model_migration_number(e)
+        mut taken := false
+        each n in numbers:
+            if n == number:
+                taken = true
+            end
+        end
+        if number <= 0 or taken:
+            serr(
+                s,
+                470,
+                sp,
+                co.Format1(
+                    i18.Tr("'migrations/%s' is not named like 001_name.sql"), co.ArgStr(e)
+                )
+            )
+            ret false
+        end
+        mut at_i := files.Len()
+        until at_i > 0 and numbers.Get(at_i - 1) > number:
+            at_i--
+        end
+        files.Insert(at_i, e)
+        numbers.Insert(at_i, number)
+    end
+    repeat files.Len() in i:
+        file := files.Get(i)
+        under := str.Find(file, "_")
+        name := str.Substr(file, under + 1, file.Len() - under - 5)
+        text := io.ReadFile(pth.PathJoin(dir, file))
+        out += "    db.AddMigration(m, " + str.FromInt(numbers.Get(i)) + ", " + jd_quote(name) +
+            ", " + crud_lines(text) + ", \"\")\n"
+    end
+    ret true
+end
+
+func crud_migrate(s &: Sema, a &: at.Ast, home: int, sp: co.SrcSpan): int:
+    fname := "_orm_migrate_" + crud_name(s.pkg)
+    known := scope_lookup_local(s, s.global, fname)
+    if known != 0:
+        ret known
+    end
+    root := model_root(s.file)
+    mut dialect := -1
+    if root.Len() > 0:
+        dialect = model_read_dialect(s, a, root, SemaModel { file = s.file })
+    end
+    if dialect < 0:
+        ret crud_fail(
+            s, 471, sp, i18.Tr("orm.Migrate needs [db] with a 'dialect' in salam.toml")
+        )
+    end
+    mut steps := ""
+    if not crud_migration_steps(s, root, sp, steps):
+        ret 0
+    end
+    want := dialect == sql.SQLITE ? "sqlite" : (dialect == sql.POSTGRES ? "postgres" : "mysql")
+    text := "func " + fname + "(c: Session): int throw:\n    try _dialect(c, \"" + want +
+        "\")\n    mut m := db.NewMigrator()\n    defer db.FreeMigrator(m)\n" + steps +
+        "    ret try _migrate(c, m)\nend\n"
+    ret crud_install(s, a, text, fname, home)
+end
+
 func model_crud(
     s &: Sema,
     a &: at.Ast,
@@ -834,6 +943,9 @@ func model_crud(
     home: int,
     sp: co.SrcSpan
 ): int:
+    if str.Equals(op, "migrate"):
+        ret crud_migrate(s, a, home, sp)
+    end
     mut t := TYPE_NONE
     if targs.Len() == 1:
         t = sema_resolve_type(s, a, targs.Get(0))
@@ -890,18 +1002,5 @@ func model_crud(
     else:
         text = crud_delete(m, fname)
     end
-    prog := derive_parse(s, a, text, "<derived>")
-    if prog == 0 or derive_install_all(s, a, prog, fname, home) == 0:
-        ret 0
-    end
-    fsym := scope_lookup_local(s, s.global, fname)
-    if fsym != 0:
-        mut fv := sym_at(s, fsym)
-        fv.is_pub = true
-        fv.used = true
-        fv.pkgname = s.pkg
-        sym_put(s, fsym, fv)
-    end
-    dce_mark_root(s.pkg, fname)
-    ret fsym
+    ret crud_install(s, a, text, fname, home)
 end

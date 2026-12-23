@@ -294,11 +294,31 @@ func model_text_column(s &: Sema, a &: at.Ast, dsym: int): str:
     _ok := vt_read(s, a, dsym, false, rules, msg)
     repeat rules.Len() in i:
         r := rules.Get(i)
-        if str.Equals(r.kind, "format") and str.Equals(r.text, "uuid"):
-            ret "uuid"
+        if str.Equals(r.kind, "format") and
+            (str.Equals(r.text, "uuid") or str.Equals(r.text, "ulid")):
+            ret str.Clone(r.text)
         end
     end
     ret "str"
+end
+
+func model_max_length(s &: Sema, a &: at.Ast, t: int): int:
+    opt := opt_inner(s, t)
+    dsym := ty_at(s, opt != TYPE_NONE ? opt : t).distinct
+    if dsym == 0:
+        ret 0
+    end
+    mut rules := Vector {} as Vector<VtRule>
+    defer rules.Free()
+    mut msg := ""
+    _ok := vt_read(s, a, dsym, false, rules, msg)
+    repeat rules.Len() in i:
+        r := rules.Get(i)
+        if str.Equals(r.kind, "length") and str.Len(r.hi) > 0:
+            ret r.hi_v as int
+        end
+    end
+    ret 0
 end
 
 func model_column(s &: Sema, a &: at.Ast, t: int): str:
@@ -386,7 +406,18 @@ func model_column_name(a &: at.Ast, field: int): str:
     ret f.name
 end
 
-func model_check_columns(s &: Sema, a &: at.Ast, did: int, ssym: int):
+func model_has_default(a &: at.Ast, field: int): bool:
+    f := at.Get(a, field)
+    if f.a == 0:
+        ret false
+    end
+    n := at.Get(a, f.a)
+    ret not n.synthetic and (n.kind != at.AST_LITERAL or n.op != tok.TK_KW_NULL)
+end
+
+func model_check_columns(
+    s &: Sema, a &: at.Ast, did: int, ssym: int, out &: Vector<ModelColumn>
+):
     d := at.Get(a, did)
     mut cols := Vector {} as Vector<str>
     defer cols.Free()
@@ -436,6 +467,19 @@ func model_check_columns(s &: Sema, a &: at.Ast, did: int, ssym: int):
         end
         cols.Push(low)
         owners.Push(f.name)
+        if t >= 0 and not type_is_error(s, t):
+            out.Push(
+                ModelColumn {
+                    name = col,
+                    field = f.name,
+                    kind = model_column(s, a, t),
+                    maxlen = model_max_length(s, a, t),
+                    nullable = opt_inner(s, t) != TYPE_NONE,
+                    defaulted = model_has_default(a, fid),
+                    node = fid
+                }
+            )
+        end
     end
 end
 
@@ -455,13 +499,51 @@ func model_maker_error(maker: str, count: int, column: str): str:
     if count != 1:
         ret co.Format1(i18.Tr("'%s' needs a key of one field"), co.ArgStr(maker))
     end
-    if not str.Equals(column, "str") and (not uuid or not str.Equals(column, "uuid")):
+    own := uuid ? "uuid" : "ulid"
+    if not str.Equals(column, "str") and not str.Equals(column, own):
         ret co.Format1(i18.Tr("'%s' does not fit the type of the key field"), co.ArgStr(maker))
     end
     ret ""
 end
 
-func model_check_key(s &: Sema, a &: at.Ast, did: int, ssym: int):
+func model_zero_default(a &: at.Ast, field: int): bool:
+    f := at.Get(a, field)
+    if f.a == 0:
+        ret false
+    end
+    n := at.Get(a, f.a)
+    ret n.kind == at.AST_LITERAL and n.op == tok.TK_INT and n.value_int == 0 as u64
+end
+
+func model_int_kind(kind: str): bool:
+    ret str.Equals(kind, "i16") or str.Equals(kind, "i32") or str.Equals(kind, "i64")
+end
+
+func model_keys_done(a &: at.Ast, did: int, fields: Vector<str>, maker: str, m &: SemaModel):
+    repeat fields.Len() in i:
+        fid := rule_field_node(a, did, fields.Get(i))
+        if fid == 0:
+            continue
+        end
+        m.keys.Push(model_column_name(a, fid))
+        repeat m.columns.Len() in j:
+            c := m.columns.Ref(j)
+            if c.node != fid:
+                continue
+            end
+            made := str.Len(maker) > 0 and model_empty_text_default(a, fid)
+            zero := fields.Len() == 1 and model_int_kind(c.kind) and model_zero_default(a, fid)
+            if zero:
+                m.numbered = true
+            end
+            if made or zero:
+                c.defaulted = false
+            end
+        end
+    end
+end
+
+func model_check_key(s &: Sema, a &: at.Ast, did: int, ssym: int, m &: SemaModel):
     d := at.Get(a, did)
     mut fields := Vector {} as Vector<str>
     defer fields.Free()
@@ -517,6 +599,7 @@ func model_check_key(s &: Sema, a &: at.Ast, did: int, ssym: int):
             )
         end
     end
+    model_keys_done(a, did, fields, maker, m)
     if str.Len(maker) == 0:
         ret
     end
@@ -629,7 +712,7 @@ func model_validate(s &: Sema, a &: at.Ast, did: int):
     end
     mut table := ""
     if model_text(a, at.Get(a, tid).a, table):
-        low := table.Lower()
+        low := model_root(s.file) + "|" + table.Lower()
         if not s.model_tables.Has(low):
             s.model_tables.Put(low, did)
         else s.model_tables.Get(low) != did:
@@ -647,8 +730,12 @@ func model_validate(s &: Sema, a &: at.Ast, did: int):
             )
         end
     end
-    model_check_columns(s, a, did, ssym)
-    model_check_key(s, a, did, ssym)
+    mut m := SemaModel {
+        decl = did, name = d.name, table = table, file = s.file, table_node = tid
+    }
+    model_check_columns(s, a, did, ssym, m.columns)
+    model_check_key(s, a, did, ssym, m)
+    s.models.Push(m)
     list := at.Models(a, d.ext)
     repeat list.Len() in i:
         if str.Equals(at.Get(a, list.Get(i)).name, "references"):

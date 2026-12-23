@@ -8,8 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E470), and a reference cannot be stored, captured or returned from the wrong place (E471), used after its container may have changed (E472) or overlap in one call (E473). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
+- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
 
+- With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
+- Validated types take `format = "ulid"`.
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
@@ -17,9 +19,19 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
 
+- On macOS `io.Flush` and `term.Flush` flush only the printed streams, stdout and stderr, so they can no longer hang while another thread opens or closes a file. A file you write to is still flushed when you close it.
+
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
+
+- `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
+
+- A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
+
+- A page without any code (only elements, components and fixed values) builds without loading the built-in packages.
+
+- Fixed: a page server build reported an included file with a Persian name as unused when a page used only its constants.
 
 - `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.
 

@@ -76,10 +76,10 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 
 | Code | Rejects |
 | --- | --- |
-| E470 | raw memory outside a `@trusted` function |
-| E471 | a reference that is stored, captured, or returned from the wrong place |
-| E472 | a reference or element used after its container may change or free it |
-| E473 | one value given twice to a call that changes it |
+| E490 | raw memory outside a `@trusted` function |
+| E491 | a reference that is stored, captured, or returned from the wrong place |
+| E492 | a reference or element used after its container may change or free it |
+| E493 | one value given twice to a call that changes it |
 
 Not checked yet, so a program that strict mode accepts can still have these:
 

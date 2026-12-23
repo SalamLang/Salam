@@ -1,0 +1,386 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package driver
+
+import os
+import str
+import mem
+import fs
+import sort
+
+include pth "../sal_path.salam"
+include sm "../semantic/semantic.salam"
+include src "../source.salam"
+include lg "../logger.salam"
+include dk "../diskcache.salam"
+include lv "../llvmgen/llvmgen.salam"
+
+const K_SRV_FORMAT := "salam-server-1"
+const K_SRV_FILES := 4000
+const K_SRV_BYTES := 67108864
+const K_SRV_DEPTH := 16
+const K_SRV_KEPT := 8
+
+mut g_srv_tree := ""
+mut g_srv_slot := ""
+mut g_srv_unit := false
+mut g_srv_skipped := Vector {} as Vector<str>
+
+struct SrvTree:
+    pub h: dk.Hash = dk.Hash {}
+    pub files: int = 0
+    pub bytes: i64 = 0 as i64
+    pub ok: bool = true
+    pub skipped: Vector<str> = Vector {}
+end
+
+func srv_note_unit(clean: bool):
+    g_srv_unit = clean
+end
+
+func srv_wanted(opt &: Dr): bool:
+    if not opt.ssr_server or opt.log_level != lg.LOG_ERROR or opt.force or opt.keep_temp:
+        ret false
+    end
+    if str.Len(opt.output) == 0 or not pkg_cache_wanted(opt) or native_cache_switched():
+        ret false
+    end
+    each name in [
+        "SALAM_SSR_DUMP", "SALAM_ROUTES_DUMP", "SALAM_SERVER_DUMP", "SALAM_NATIVE_DUMP", "SALAM_API_DUMP"
+    ]:
+        if str.Len(os.Env(name)) > 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func srv_stat(t &: SrvTree, path: str):
+    dk.Feed(t.h, path)
+    dk.Feed(t.h, str.FromInt(os.FileSize(path)) + ":" + str.FromInt(fs.ModTime(path)))
+end
+
+func srv_file(t &: SrvTree, path: str):
+    size := os.FileSize(path)
+    t.files++
+    t.bytes += size
+    if t.files > K_SRV_FILES or t.bytes > K_SRV_BYTES as i64:
+        t.ok = false
+        ret
+    end
+    if size <= 0 as i64:
+        srv_stat(t, path)
+        ret
+    end
+    text := os.ReadFile(path)
+    if str.ByteLen(text) as i64 == size:
+        dk.Feed(t.h, path)
+        dk.Feed(t.h, text)
+    else:
+        srv_stat(t, path)
+    end
+    mem.Free(text as void*)
+end
+
+func srv_is_skipped(t: SrvTree, dir: str): bool:
+    each name in t.skipped:
+        if str.Equals(name, dir):
+            ret true
+        end
+    end
+    ret false
+end
+
+func srv_walk(t &: SrvTree, dir: str, assets: bool, depth: int):
+    if depth > K_SRV_DEPTH:
+        t.ok = false
+    end
+    if not t.ok:
+        ret
+    end
+    mut names := os.ListDir(dir)
+    sort.SortBy(names, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+    each name in names:
+        if str.StartsWith(name, ".") or str.Equals(name, "node_modules"):
+            continue
+        end
+        full := pth.PathJoin(dir, name)
+        if os.IsDir(full):
+            if not srv_is_skipped(t, full):
+                dk.Feed(t.h, full + "/")
+                srv_walk(t, full, assets or (depth == 0 and str.Equals(name, "public")), depth + 1)
+            end
+        else assets:
+            t.files++
+            t.ok = t.ok and t.files <= K_SRV_FILES
+            srv_stat(t, full)
+        else:
+            srv_file(t, full)
+        end
+        if not t.ok:
+            break
+        end
+    end
+    pkg_free_names(names)
+end
+
+func srv_above(t &: SrvTree, root: str):
+    mut dir := root
+    until true:
+        each name in ["salam.toml", "salam.lock", "salam.cfg", "design.toml"]:
+            path := pth.PathJoin(dir, name)
+            if os.Exists(path) and not os.IsDir(path):
+                srv_file(t, path)
+            end
+        end
+        parent := pth.PathDir(dir)
+        if str.Len(parent) == 0 or str.Equals(parent, dir):
+            break
+        end
+        dir = parent
+    end
+end
+
+func srv_settings(opt &: Dr, entry: str): str:
+    mut h := dk.Hash {}
+    dk.Feed(h, K_SRV_FORMAT)
+    mut o := lv.OptionsDefault()
+    o.opt_level = opt.llvm_opt_level
+    o.release = not opt.safe
+    o.cpu = opt.cpu
+    o.libc = opt.libc
+    seed := unit_cache_seed(
+        lg.New(opt.log_level, false), opt, o, opt.llvm_target, compiler_identity()
+    )
+    if str.Len(seed) == 0:
+        ret ""
+    end
+    dk.Feed(h, seed)
+    dk.Feed(h, sm.GetStdlibRoot())
+    dk.Feed(h, entry)
+    dk.Feed(h, opt.backend)
+    each i, arg in os.Args():
+        if i > 0 and not str.StartsWith(arg, "--output="):
+            dk.Feed(h, arg)
+        end
+    end
+    each d in opt.defines:
+        dk.Feed(h, "define " + d)
+    end
+    each c in opt.consts:
+        dk.Feed(h, "const " + c)
+    end
+    each name in [
+        "SALAM_SPA_SERVER", "SALAM_DEV_HMR", "SALAM_UI_TRACE", "SALAM_NO_RENAME", "SALAM_NO_FLAT",
+        "SALAM_DESIGN", "SALAM_LIBC", "SALAM_LINKER", "SALAM_NATIVE_CPU", "SALAM_CHECK_STD",
+        "SALAM_LEAK_STD", "SALAM_PKG", "SALAM_NATIVE", "SALAM_SYSROOTS", "SALAM_GLIBC_SYSROOT",
+        "SALAM_MUSL_SYSROOT", "SOURCE_DATE_EPOCH", "SALAM_CACHE", "XDG_CACHE_HOME", "HOME", "PATH"
+    ]:
+        dk.Feed(h, name + "=" + os.Env(name))
+    end
+    ret dk.Hex(h)
+end
+
+func srv_tree_sum(opt &: Dr, slot: str): str:
+    mut t := SrvTree {}
+    out_dir := pth.PathDir(abs_of(opt.output))
+    final := str.EndsWith(out_dir, ".tmp") ? str.Substr(out_dir, 0, str.Len(out_dir) - 4) : out_dir.Copy()
+    t.skipped.Push(out_dir)
+    t.skipped.Push(final)
+    t.skipped.Push(final + ".lock")
+    t.skipped.Push(final + ".old")
+    g_srv_skipped.Clear()
+    each dir in t.skipped:
+        g_srv_skipped.Push(str.Clone(dir))
+    end
+    root := pth.PathDir(abs_of(opt.input))
+    dk.Feed(t.h, slot)
+    srv_above(t, root)
+    design := os.Env("SALAM_DESIGN")
+    if str.Len(design) > 0 and os.Exists(design) and not os.IsDir(design):
+        srv_file(t, design)
+    end
+    if not str.Equals(root, t.skipped.Get(0)):
+        srv_walk(t, root, false, 0)
+    else:
+        t.ok = false
+    end
+    ret t.ok ? dk.Hex(t.h) : ""
+end
+
+func srv_dir_sum(dir: str): str:
+    mut names := os.ListDir(dir)
+    sort.SortBy(names, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+    mut h := dk.Hash {}
+    each name in names:
+        if str.EndsWith(name, ".salam") or str.EndsWith(name, ".toml") or str.EndsWith(name, ".cfg"):
+            dk.Feed(h, name)
+        end
+    end
+    pkg_free_names(names)
+    ret dk.Hex(h)
+end
+
+func srv_source_sum(path: str): str:
+    if not os.Exists(path) or os.IsDir(path):
+        ret "-"
+    end
+    text := os.ReadFile(path)
+    sum := str.ByteLen(text) as i64 == os.FileSize(path) ? src.DigestText(text) : "-"
+    mem.Free(text as void*)
+    ret sum
+end
+
+func srv_folder(): str:
+    ret pth.PathJoin(pth.PathJoin(pkg_cache_dir(), "server"), str.Substr(g_srv_slot, 0, 16))
+end
+
+func srv_binary(): str:
+    ret pth.PathJoin(srv_folder(), g_srv_tree + ".o")
+end
+
+func srv_drop_old():
+    dir := srv_folder()
+    mut names := os.ListDir(dir)
+    until true:
+        mut count := 0
+        mut oldest := -1
+        mut age := 0 as i64
+        each i, name in names:
+            path := pth.PathJoin(dir, name)
+            if not str.EndsWith(name, ".o") or not os.Exists(path):
+                continue
+            end
+            count++
+            at := fs.ModTime(path)
+            if not str.Equals(path, srv_binary()) and (oldest < 0 or at < age):
+                oldest = i
+                age = at
+            end
+        end
+        if count <= K_SRV_KEPT or oldest < 0 or os.Remove(pth.PathJoin(dir, names.Get(oldest))) != 0:
+            break
+        end
+    end
+    pkg_free_names(names)
+end
+
+func srv_reuse(opt &: Dr): bool:
+    g_srv_tree = ""
+    g_srv_unit = false
+    if not srv_wanted(opt):
+        ret false
+    end
+    page_cache_open(opt)
+    if not dk.Active():
+        ret false
+    end
+    g_srv_slot = srv_settings(opt, abs_of(opt.input))
+    if str.Len(g_srv_slot) == 0:
+        ret false
+    end
+    g_srv_tree = srv_tree_sum(opt, g_srv_slot)
+    mut body := ""
+    if str.Len(g_srv_tree) == 0 or not dk.Load("server", g_srv_tree, body):
+        ret false
+    end
+    mut r := dk.NewReader(body)
+    sum := dk.TakeField(r)
+    mut same := true
+    repeat dk.TakeCount(r):
+        path := dk.TakeField(r)
+        want := dk.TakeField(r)
+        same = same and not r.bad and str.Equals(
+            str.EndsWith(path, "/") ? srv_dir_sum(path) : srv_source_sum(path), want
+        )
+    end
+    stored := srv_binary()
+    if not same or r.bad or r.pos != r.len or not os.Exists(stored):
+        ret false
+    end
+    if os.Copy(stored, opt.output) != 0 or not str.Equals(digest_file(opt.output), sum) or
+        fs.Chmod(opt.output, 493) != 0:
+        _rm := os.Remove(opt.output)
+        ret false
+    end
+    println "salam: server reused"
+    ret true
+end
+
+func srv_in_tree(path: str, home: str): bool:
+    if not str.StartsWith(path, home) or str.Contains(path, "/.") or str.Contains(path, "/node_modules/"):
+        ret false
+    end
+    each dir in g_srv_skipped:
+        if str.StartsWith(path, dir + "/"):
+            ret false
+        end
+    end
+    ret true
+end
+
+func srv_keep(opt &: Dr):
+    if str.Len(g_srv_tree) == 0 or not g_srv_unit or sm.UsesBuildDate():
+        ret
+    end
+    paths := src.LoadedPaths()
+    sums := src.LoadedDigests()
+    if paths.Len() != sums.Len() or not str.Equals(srv_tree_sum(opt, g_srv_slot), g_srv_tree):
+        ret
+    end
+    home := pth.PathDir(abs_of(opt.input)) + "/"
+    mut seen := HashMap {} as HashMap<str, int>
+    mut keys := Vector {} as Vector<str>
+    mut vals := Vector {} as Vector<str>
+    repeat paths.Len() in i:
+        path := abs_of(paths.Get(i))
+        if srv_in_tree(path, home) or sm.IsStdSource(path) or seen.Has(path):
+            continue
+        end
+        if str.Equals(sums.Get(i), "-"):
+            ret
+        end
+        seen.Put(path, 1)
+        keys.Push(path)
+        vals.Push(sums.Get(i))
+        dir := pth.PathDir(path) + "/"
+        if not seen.Has(dir):
+            seen.Put(dir, 1)
+            keys.Push(dir)
+            vals.Push(srv_dir_sum(dir))
+        end
+    end
+    target := srv_binary()
+    if os.MkdirAll(pth.PathDir(target)) != 0:
+        ret
+    end
+    sum := digest_file(opt.output)
+    tmp := target + pkg_temp_suffix()
+    copied := os.Copy(opt.output, tmp) == 0 and str.Equals(digest_file(tmp), sum)
+    pkg_publish(tmp, target, copied)
+    if not copied:
+        ret
+    end
+    mut b := str.NewBuilder()
+    dk.PutField(b, sum)
+    dk.PutInt(b, keys.Len())
+    repeat keys.Len() in i:
+        dk.PutField(b, keys.Get(i))
+        dk.PutField(b, vals.Get(i))
+    end
+    body := str.BufStr(b)
+    str.BufFree(b)
+    dk.Store("server", g_srv_tree, body)
+    srv_drop_old()
+    pkg_trim_if_due(pkg_cache_dir(), false)
+end

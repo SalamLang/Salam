@@ -9,9 +9,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
+- Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
 - Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
 - `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It also rejects an index, slice, `Pop`, `First` or `Last` that may be out of range (E494) and state shared with a running task (E495), and it keeps the signed overflow traps with `--release`. A container that a local owns must be freed, returned or moved on every path, including its fields, the elements it holds and a `throw` in between (E496). `docs/design/MEMORY_SAFETY.md` lists what is not checked yet.
+- `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.
 - `Vector.GetOr(i, def)` (Persian `دریافت با پیش فرض`) reads an element, or gives `def` when the index is out of range.
 
 - `collections.Slab<T>` (Persian `جایگاه‌ها`) holds elements that refer to each other, such as trees with parents and graphs. `Add` gives a handle to store in place of a pointer, and a handle to a removed element is recognised even after its place is used again.
@@ -33,6 +35,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
+
+- `print` and `println` reserve the output buffer once for each statement and write integers, and floats with up to four decimals, straight into it, on the LLVM and native backends. The output is the same.
 
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 

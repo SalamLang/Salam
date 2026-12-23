@@ -127,6 +127,23 @@ The plan was to insert these frees. For now a missing one is an error, because a
 inserted free is only right when it is certain that nothing else frees the same
 storage. The compiler still frees simple local containers by itself.
 
+### The memory report
+
+`salam check main.salam --memory` prints, for each function of the program:
+
+- every container that a local owns, with its fields;
+- whether it can grow: a fixed number of additions, the loop that adds to it, or
+  the call that fills it;
+- who releases it: the compiler, a `defer`, a line that frees, returns or moves
+  it, or `no free found`;
+- a call to itself, because then the stack has no fixed limit.
+
+It also lists the containers in globals and every `@trusted` function with its
+reason, which is the code that has to be read by a person. The report works
+without strict mode and does not change the result of the check. It describes the
+source and does not count bytes. A container listed with a free may still miss it
+on some path; strict mode (E496) is the check for that.
+
 ### Tasks
 
 A task is a lambda or function given to `spawn` or to a function in `std/pool`
@@ -140,6 +157,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
   checks find the leak;
 - an element that owns a container and is replaced by `Set` or removed by
   `RemoveAt` or `Truncate`;
+- elements that own a container inside a `std` type other than `Vector` and
+  `HashMap`, such as `Slab`: only the outer value is followed;
 - containers in globals, and what a function value or `dyn` method does with a
   container it is given;
 - an element stored in a field, a global or a new struct, and used after its

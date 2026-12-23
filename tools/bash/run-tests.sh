@@ -89,6 +89,10 @@ if [ "${1:-}" = "--worker" ]; then
         cerrs=$(chk_errors "$jobdir/c.err")
         [ -z "$cerrs" ] || got="$got
 $cerrs"
+        case " $cflags " in
+            *" --memory "*) got="$got
+$(tr -d '\r' <"$jobdir/c.out")" ;;
+        esac
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
         if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then

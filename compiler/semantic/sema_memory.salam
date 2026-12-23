@@ -1,0 +1,348 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+const VM_PAD := 22
+
+mut g_vm_on := false
+mut g_vm_text := ""
+mut g_vm_owned := 0
+mut g_vm_open := 0
+mut g_vm_trusted := 0
+
+func vm_line(a &: at.Ast, nid: int): int:
+    ret at.At(a, nid).begin_line as int
+end
+
+func vm_at(msg: str, line: int): str:
+    ret co.Format1(msg, co.ArgInt(line as i64))
+end
+
+func vm_pad(text: str): str:
+    mut out := text + ""
+    until out.CharCount() < VM_PAD:
+        out += " "
+    end
+    ret out
+end
+
+func vm_loop_of(v &: Vf, a &: at.Ast, nid: int, decl: int): int:
+    blk := vf_block_of(v, a, decl)
+    mut p := vf_parent(v, nid)
+    until p != 0 and p != blk:
+        k := at.KindOf(a, p)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            ret p
+        end
+        p = vf_parent(v, p)
+    end
+    ret 0
+end
+
+func vm_fills(s &: Sema, a &: at.Ast, nid: int, path: str): bool:
+    d := su_call_decl(s, nid)
+    if not vl_user_fn(a, d):
+        ret false
+    end
+    recv := vf_receiver(s, a, nid)
+    rp := recv != 0 ? vf_path(a, recv) : ""
+    if str.Len(rp) > 0 and vl_under(path, rp) and vm_grows(s, a, d, 0, recv, vl_tail(path, rp)):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in j:
+        arg := at.Child(a, nid, j)
+        ap := vf_path(a, arg)
+        if str.Len(ap) > 0 and vl_under(path, ap) and vm_grows(s, a, d, j + 1, arg, vl_tail(path, ap)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vm_grows(s &: Sema, a &: at.Ast, d: int, slot: int, arg: int, tail: str): bool:
+    ret (vl_effect_of(s, a, d, slot, at.At(a, arg).type_str, VL_STORE, tail) / VL_GROWS) % 2 == 1
+end
+
+func vm_growth(s &: Sema, v &: Vf, a &: at.Ast, decl: int, path: str): str:
+    mut once := 0
+    mut looped := 0
+    mut filled := 0
+    mut i := v.fin.Get(v.pos.Get(decl)) + 1
+    until i < v.order.Len():
+        nid := v.order.Get(i)
+        i++
+        if at.KindOf(a, nid) != at.AST_CALL:
+            continue
+        end
+        recv := vf_receiver(s, a, nid)
+        if recv != 0 and str.Equals(vf_path(a, recv), path) and vl_keeps_arg(vf_method(a, nid)) and
+            vf_decl_of(v, a, vl_root(path), recv) == decl:
+            if str.Equals(vf_method(a, nid), "set"):
+                continue
+            end
+            lp := vm_loop_of(v, a, nid, decl)
+            if lp != 0:
+                looped = lp
+            else:
+                once++
+            end
+            continue
+        end
+        if vm_inside(v, a, nid, at.AST_DEFER) == 0 and vm_fills(s, a, nid, path):
+            filled = nid
+        end
+    end
+    if looped != 0:
+        if at.KindOf(a, looped) == at.AST_UNTIL:
+            ret vm_at(i18.Tr("grows as long as the loop on line %d runs"), vm_line(a, looped))
+        end
+        ret vm_at(i18.Tr("grows with the loop on line %d"), vm_line(a, looped))
+    end
+    if filled != 0:
+        ret vm_at(i18.Tr("filled by the call on line %d"), vm_line(a, filled))
+    end
+    if at.KindOf(a, at.At(a, decl).a) == at.AST_CALL:
+        ret i18.Tr("size set by the function that makes it")
+    end
+    ret co.Format1(i18.Tr("fixed, %d added"), co.ArgInt(once as i64))
+end
+
+func vl_root(path: str): str:
+    dot := str.IndexOf(path, ".")
+    ret dot < 0 ? path + "" : str.SubstrIn(path, 0, dot)
+end
+
+func vm_inside(v &: Vf, a &: at.Ast, nid: int, kind: int): int:
+    mut p := nid
+    until p != 0:
+        if at.KindOf(a, p) == kind:
+            ret p
+        end
+        p = vf_parent(v, p)
+    end
+    ret 0
+end
+
+func vf_own_flag(a &: at.Ast, nid: int): bool:
+    c := at.At(a, nid).a
+    ret at.KindOf(a, c) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, c).name, "__own")
+end
+
+func vm_release(s &: Sema, v &: Vf, a &: at.Ast, decl: int, path: str): str:
+    root := vl_root(path)
+    mut i := v.fin.Get(v.pos.Get(decl)) + 1
+    mut moved := 0
+    mut kept := false
+    until i < v.order.Len():
+        nid := v.order.Get(i)
+        i++
+        k := at.KindOf(a, nid)
+        if k == at.AST_EXPR_STMT and str.StartsWith(at.At(a, nid).name, SF_MARK) and str.Equals(
+            vf_path(a, at.At(a, nid).a), path
+        ):
+            up := vm_inside(v, a, nid, at.AST_IF)
+            if up == 0 or not vf_own_flag(a, up):
+                ret i18.Tr("freed by the compiler")
+            end
+            kept = true
+        end
+        if k == at.AST_CALL and vl_frees_path_here(s, a, nid, path):
+            late := vm_inside(v, a, nid, at.AST_DEFER)
+            if late != 0:
+                ret vm_at(i18.Tr("freed by the 'defer' on line %d"), vm_line(a, late))
+            end
+            ret vm_at(i18.Tr("freed on line %d"), vm_line(a, nid))
+        end
+        if k != at.AST_IDENTIFIER or not str.Equals(at.At(a, nid).name, root) or
+            vf_decl_of(v, a, root, nid) != decl:
+            continue
+        end
+        p := vf_parent(v, nid)
+        pk := at.KindOf(a, p)
+        if pk == at.AST_RETURN:
+            ret vm_at(i18.Tr("returned on line %d"), vm_line(a, nid))
+        end
+        if pk == at.AST_VAR_DECL or pk == at.AST_FIELD_INIT or pk == at.AST_ARRAY_LIT or (
+            pk == at.AST_ASSIGN and at.At(a, p).b == nid
+        ):
+            moved = nid
+        end
+        if pk == at.AST_CALL and at.At(a, p).a != nid and vf_receiver(s, a, p) != 0 and
+            vl_keeps_arg(vf_method(a, p)):
+            moved = nid
+        end
+    end
+    if moved != 0:
+        ret vm_at(i18.Tr("moved on line %d"), vm_line(a, moved))
+    end
+    ret kept ? i18.Tr("freed by the compiler") : ""
+end
+
+func vl_arg_freed(s &: Sema, a &: at.Ast, nid: int, slot: int, arg: int, tail: str): bool:
+    d := su_call_decl(s, nid)
+    if vl_user_fn(a, d):
+        ret vl_effect_of(s, a, d, slot, at.At(a, arg).type_str, VL_STORE, tail) % 2 == 0
+    end
+    ret vl_std_frees(s, a, nid, slot)
+end
+
+func vl_frees_path_here(s &: Sema, a &: at.Ast, nid: int, path: str): bool:
+    recv := vf_receiver(s, a, nid)
+    rp := recv != 0 ? vf_path(a, recv) : ""
+    if str.Len(rp) > 0 and vl_under(path, rp):
+        if ow_is_container(at.At(a, recv).type_str):
+            ret str.StartsWith(vf_method(a, nid), "free")
+        end
+        if vl_arg_freed(s, a, nid, 0, recv, vl_tail(path, rp)):
+            ret true
+        end
+    end
+    repeat at.ChildCount(a, nid) in j:
+        arg := at.Child(a, nid, j)
+        ap := vf_path(a, arg)
+        if str.Len(ap) > 0 and vl_under(path, ap) and vl_arg_freed(s, a, nid, j + 1, arg, vl_tail(path, ap)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vm_marker(a &: at.Ast, did: int, want: str): str:
+    al := at.Aliases(a, at.Get(a, did).ext)
+    mut i := 0
+    until i + 1 < al.Len():
+        if str.Equals(al.Get(i), want):
+            ret al.Get(i + 1) + ""
+        end
+        i += 2
+    end
+    ret ""
+end
+
+func vm_calls_itself(s &: Sema, v &: Vf, a &: at.Ast): int:
+    each nid in v.order:
+        if at.KindOf(a, nid) == at.AST_CALL and su_call_decl(s, nid) == v.fnid:
+            ret nid
+        end
+    end
+    ret 0
+end
+
+func vm_function(s &: Sema, a &: at.Ast, fnid: int):
+    name := at.At(a, fnid).name
+    head := co.Format2(i18.Tr("%s, line %d"), co.ArgStr(name), co.ArgInt(vm_line(a, fnid) as i64))
+    if has_marker(a, fnid, "trusted"):
+        g_vm_trusted++
+        g_vm_text += head + "\n  " + co.Format1(
+            i18.Tr("trusted, not checked: %s"), co.ArgStr(vm_marker(a, fnid, "trusted"))
+        ) + "\n"
+        ret
+    end
+    mut v := Vf {}
+    v.fnid = fnid
+    v.body = at.At(a, fnid).a
+    vf_index(v, a, v.body, 0, 0)
+    mut l := Vl {}
+    vl_collect(s, l, a, v.body)
+    mut rows := ""
+    repeat l.paths.Len() in i:
+        if l.kinds.Get(i) != VL_STORE:
+            continue
+        end
+        d := l.decls.Get(i)
+        init := at.At(a, d).a
+        k := at.KindOf(a, init)
+        path := l.paths.Get(i)
+        if vf_borrows(s, v, a, init) and k != at.AST_IDENTIFIER:
+            continue
+        end
+        end_text := vm_release(s, v, a, d, path)
+        g_vm_owned++
+        if str.Len(end_text) == 0:
+            g_vm_open++
+        end
+        rows += "  " + vm_pad(path) + " " + co.Format2(
+            i18.Tr("%s; %s"),
+            co.ArgStr(vm_growth(s, v, a, d, path)),
+            co.ArgStr(str.Len(end_text) == 0 ? i18.Tr("no free found") : end_text)
+        ) + "\n"
+    end
+    again := vm_calls_itself(s, v, a)
+    if again != 0:
+        rows += "  " + vm_at(i18.Tr("calls itself on line %d, so its stack use has no fixed limit"), vm_line(a, again)) + "\n"
+    end
+    if str.Len(rows) > 0:
+        g_vm_text += head + "\n" + rows
+    end
+    vl_free(l)
+    vf_free(v)
+end
+
+func vm_globals(s &: Sema, a &: at.Ast, sc: int):
+    n := s.scopes.Ref(sc).symbols.Len()
+    repeat n in i:
+        sid := s.scopes.Ref(sc).symbols.Get(i)
+        if sid == 0 or sym_at(s, sid).kind != SYM_VAR or sym_at(s, sid).decl == 0:
+            continue
+        end
+        if str.StartsWith(sym_at(s, sid).name, "__") or pkg_in_stdlib(at.At(a, sym_at(s, sid).decl).src_file):
+            continue
+        end
+        if str.Len(vl_type_paths(s, a, type_to_string(s, sym_at(s, sid).ty), 0)) > 0:
+            g_vm_text += co.Format1(i18.Tr("global %s: lives until the program ends"), co.ArgStr(sym_at(s, sid).name)) + "\n"
+        end
+    end
+end
+
+pub func SetMemoryReport(want: bool):
+    g_vm_on = want
+end
+
+pub func SemaMemory(s &: Sema, a &: at.Ast, start: int, total: int):
+    if not g_vm_on:
+        ret
+    end
+    mut scopes := Vector {} as Vector<int>
+    repeat total - start in k:
+        i := start + k
+        fnid := s.own_fns.Get(i)
+        file := s.own_file.Get(i)
+        if pkg_in_stdlib(file) or s.own_derive.Get(i) or at.At(a, fnid).synthetic:
+            continue
+        end
+        s.file = file
+        s.global = s.own_glob.Get(i)
+        if not ow_has(scopes, s.global):
+            scopes.Push(s.global)
+            vm_globals(s, a, s.global)
+        end
+        vm_function(s, a, fnid)
+    end
+    scopes.Free()
+end
+
+pub func MemoryText(): str:
+    ret g_vm_text + co.Format3(
+        i18.Tr("containers: %d, without a free: %d, trusted functions: %d"),
+        co.ArgInt(g_vm_owned as i64),
+        co.ArgInt(g_vm_open as i64),
+        co.ArgInt(g_vm_trusted as i64)
+    ) + "\n"
+end

@@ -139,8 +139,75 @@ func _selftest_ecdsa_sign_one(cv: Curve, kind: int, der_hex: str, name: str):
     FreePrivateKey(k)
 end
 
+func _selftest_client_auth():
+    mut list := _newbuf(16)
+    defer _buf_free(list)
+    _put16(list, SA_RSA_PKCS1_SHA256)
+    _put16(list, SA_RSA_PSS_RSAE_SHA256)
+    _put16(list, SA_ECDSA_P256_SHA256)
+    mut der := _hexbuf(T_SIGN_RSA1024_DER)
+    defer _buf_free(der)
+    mut k := PrivateKey {}
+    if not _parse_rsa_pkcs1_body(_newreader(der.p, der.len), k):
+        _ck(false, "client auth: key parses")
+        ret
+    end
+    offered := _readerof(list)
+    _ck(
+        _pick_client_scheme(k, offered, true) == SA_RSA_PSS_RSAE_SHA256,
+        "client auth: rsa signs with pss"
+    )
+    only_pkcs1 := _newreader(list.p, 2)
+    _ck(
+        _pick_client_scheme(k, only_pkcs1, false) == SA_RSA_PKCS1_SHA256,
+        "client auth: tls 1.2 may use pkcs1"
+    )
+    _ck(_pick_client_scheme(k, only_pkcs1, true) == 0, "client auth: tls 1.3 refuses pkcs1")
+
+    mut th := _newbuf(32)
+    defer _buf_free(th)
+    _putzeros(th, 32)
+    mut content := _newbuf(192)
+    defer _buf_free(content)
+    _client_cv_content13(th, content)
+    mut msg := _newbuf(600)
+    defer _buf_free(msg)
+    signed := _sign_certificate_verify(k, SA_RSA_PSS_RSAE_SHA256, content, msg)
+    _ck(signed, "client auth: certificate verify signs")
+    if signed:
+        mut digest := _newbuf(32)
+        defer _buf_free(digest)
+        _putzeros(digest, 32)
+        _hash_oneshot(HASH_SHA256, content.p, content.len, digest.p)
+        mut r := _newreader(_bufptr(msg, 4), msg.len - 4)
+        scheme := _rd16(r)
+        sig := _rdvec16(r)
+        _ck(
+            _bufat(msg, 0) == HS_CERTIFICATE_VERIFY and scheme == SA_RSA_PSS_RSAE_SHA256 and
+                _rdleft(r) == 0,
+            "client auth: certificate verify framing"
+        )
+        _ck(
+            _rsa_verify_pss(
+                HASH_SHA256, digest.p, k.rsa_n.p, k.rsa_n.len, k.rsa_e.p, k.rsa_e.len, sig.p,
+                sig.len, 32
+            ),
+            "client auth: certificate verify signature"
+        )
+    end
+    FreePrivateKey(k)
+
+    mut empty := _newbuf(16)
+    defer _buf_free(empty)
+    _build_client_certificate(null, true, empty)
+    _ck(empty.len == 8, "client auth: no certificate is an empty tls 1.3 list")
+    _build_client_certificate(null, false, empty)
+    _ck(empty.len == 7, "client auth: no certificate is an empty tls 1.2 list")
+end
+
 func _selftest_sign():
     _selftest_rsa_sign_one(HASH_SHA256, "rsa1024/sha256")
+    _selftest_client_auth()
     _selftest_ecdsa_sign_one(_curve_p256(), HASH_SHA256, T_SIGN_EC256_DER, "ecdsa-p256/sha256")
     _selftest_ecdsa_sign_one(_curve_p384(), HASH_SHA384, T_SIGN_EC384_DER, "ecdsa-p384/sha384")
 end

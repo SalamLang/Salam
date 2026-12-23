@@ -1,0 +1,407 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+import os
+
+mut PORT := 0
+mut WIRE := 25
+mut wg := sync.NewWaitGroup()
+mut files := Vector {} as Vector<bson.Doc>
+mut chunks := Vector {} as Vector<bson.Doc>
+mut indexes := ""
+mut damage := ""
+mut refuse_chunk := 0
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func address(): str:
+    ret "127.0.0.1:" + str.FromInt(PORT as i64)
+end
+
+func hello(): bson.Doc:
+    reply := bson.New()
+    reply.Add("setName", "rs").Add("me", address())
+    reply.OpenArray("hosts").Push(address()).Close()
+    reply.Add("isWritablePrimary", true).Add("maxWireVersion", WIRE).Add("maxWriteBatchSize", 2)
+    reply.Add("logicalSessionTimeoutMinutes", 30).Add("ok", 1.0)
+    ret reply
+end
+
+func matches(document: bson.Doc, filter: bson.Doc): bool:
+    mut fields := filter.Walk()
+    until fields.Next():
+        key := fields.Key()
+        mut wanted := fields.Current()
+        if wanted.Get("$eq").Exists(): wanted = wanted.Get("$eq") end
+        one := bson.New().Add("v", wanted)
+        defer one.Free()
+        two := bson.New().Add("v", document.Get(key))
+        defer two.Free()
+        if not one.Equals(two): ret false end
+    end
+    ret true
+end
+
+func shelf(name: str): bool:
+    ret str.EndsWith(name, ".chunks")
+end
+
+func found(request: bson.Doc): bson.Doc:
+    name := request.Get("find").AsString()
+    filter := request.Get("filter").AsDoc()
+    defer filter.Free()
+    picked := Vector {} as Vector<bson.Doc>
+    each document in (shelf(name) ? chunks : files):
+        if matches(document, filter): picked.Push(document) end
+    end
+    backwards := request.Get("sort.uploadDate").AsInt() < 0
+    mut skip := request.Get("skip").AsInt()
+    mut limit := request.Get("limit").AsInt()
+    reply := bson.New()
+    reply.Open("cursor").OpenArray("firstBatch")
+    repeat picked.Len() in i:
+        mut at := backwards ? picked.Len() - 1 - i : i
+        if skip > 0:
+            skip--
+            continue
+        end
+        mut document := picked.Get(at)
+        if shelf(name) and damage == "order" and i == 0: at = 1 end
+        if shelf(name) and damage == "order" and i == 0: document = picked.Get(at) end
+        if shelf(name) and damage == "missing" and i == picked.Len() - 1: continue end
+        if shelf(name) and damage == "short" and i == 0:
+            short := bson.New().Add("n", 0)
+            short.Add("data", bson.Binary { data = "x" as void*, len = 1 })
+            reply.Push(short)
+            short.Free()
+        else:
+            reply.Push(document)
+        end
+        if shelf(name) and damage == "extra" and i == picked.Len() - 1: reply.Push(document) end
+        limit--
+        if limit == 0: break end
+    end
+    reply.Close()
+    reply.Add("id", 0 as i64).Add("ns", "shop." + name).Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func removed(request: bson.Doc, statement: bson.Value): int:
+    name := request.Get("delete").AsString()
+    filter := statement.Get("q").AsDoc()
+    defer filter.Free()
+    mut count := 0
+    mut kept := Vector {} as Vector<bson.Doc>
+    each document in (shelf(name) ? chunks : files):
+        if matches(document, filter):
+            document.Free()
+            count++
+        else:
+            kept.Push(document)
+        end
+    end
+    if shelf(name):
+        chunks = kept
+    else:
+        files = kept
+    end
+    ret count
+end
+
+func answer(request: bson.Doc, sequence: Vector<bson.Doc>): bson.Doc:
+    command := request.KeyAt(0)
+    if command == "find": ret found(request) end
+    if command == "insert":
+        name := request.Get("insert").AsString()
+        if shelf(name) and refuse_chunk > 0:
+            refuse_chunk--
+            ret bson.Parse(`{"ok":0,"code":8,"errmsg":"refused"}`)
+        end
+        each document in sequence:
+            if shelf(name):
+                chunks.Push(document.Clone())
+            else:
+                files.Push(document.Clone())
+            end
+        end
+        ret bson.New().Add("n", sequence.Len()).Add("ok", 1.0)
+    end
+    if command == "delete":
+        mut count := 0
+        mut statements := request.Get("deletes").Walk()
+        until statements.Next():
+            count += removed(request, statements.Current())
+        end
+        ret bson.New().Add("n", count).Add("ok", 1.0)
+    end
+    if command == "update":
+        mut count := 0
+        mut statements := request.Get("updates").Walk()
+        until statements.Next():
+            statement := statements.Current()
+            filter := statement.Get("q").AsDoc()
+            defer filter.Free()
+            repeat files.Len() in i:
+                old := files.Get(i)
+                if not matches(old, filter): continue end
+                changed := bson.New().Add("_id", old.Get("_id")).Add("length", old.Get("length"))
+                changed.Add("chunkSize", old.Get("chunkSize")).Add(
+                    "uploadDate", old.Get("uploadDate")
+                )
+                changed.Add("filename", statement.Get("u.$set.filename"))
+                files.Set(i, changed)
+                old.Free()
+                count++
+            end
+        end
+        ret bson.New().Add("n", count).Add("nModified", count).Add("ok", 1.0)
+    end
+    if command == "listIndexes":
+        ret bson.Parse(
+            `{"ok":1,"cursor":{"id":0,"ns":"shop.x","firstBatch":[{"key":{"_id":1},"name":"_id_"}]}}`
+        )
+    end
+    if command == "createIndexes":
+        indexes += " " + request.Get("indexes.0.name").AsString()
+        if request.Get("indexes.0.unique").AsBool(): indexes += "(unique)" end
+    end
+    if command == "drop":
+        if shelf(request.Get("drop").AsString()):
+            chunks.Clear()
+        else:
+            files.Clear()
+        end
+    end
+    ret bson.New().Add("ok", 1.0)
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        size := get32(body, 5)
+        request := bson.FromBytes((body as i64 + 5) as void*, size)
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "isMaster" or command == "hello" or command == "endSessions":
+            send(c, get32(header, 4), hello())
+            continue
+        end
+        sequence := Vector {} as Vector<bson.Doc>
+        mut at := 5 + size
+        if at < rest:
+            at += 5
+            until body[at] != 0 as u8:
+                at++
+            end
+            at++
+            until at < rest:
+                one := get32(body, at)
+                sequence.Push(bson.FromBytes((body as i64 + at as i64) as void*, one))
+                at += one
+            end
+        end
+        send(c, get32(header, 4), answer(request, sequence))
+        each document in sequence:
+            document.Free()
+        end
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func pattern(n: int): u8*:
+    data := mem.Allocate((n + 1) as u64) as u8*
+    repeat n in i:
+        data[i] = (i % 7) as u8
+    end
+    data[n] = 0 as u8
+    ret data
+end
+
+func store(bucket: mongodb.Bucket, name: str, n: int): bson.ObjectId:
+    data := pattern(n)
+    defer mem.Free(data as void*)
+    mut upload := bucket.OpenUpload(name)
+    mut at := 0
+    until at < n:
+        piece := n - at < 3 ? n - at : 3
+        upload.Write((data as i64 + at as i64) as void*, piece)
+        at += piece
+    end
+    id := upload.id
+    println "stored", n, upload.Ok(), upload.Close(), "chunks", chunks.Len()
+    ret id
+end
+
+func check(bucket: mongodb.Bucket, id: bson.ObjectId, piece: int):
+    mut download := bucket.OpenDownload(id)
+    defer download.Close()
+    buffer := mem.Allocate(piece as u64) as u8*
+    defer mem.Free(buffer as void*)
+    mut total := 0
+    mut right := true
+    mut got := 1
+    until got > 0:
+        got = download.Read(buffer as void*, piece)
+        repeat got > 0 ? got : 0 in i:
+            if buffer[i] != ((total + i) % 7) as u8: right = false end
+        end
+        if got > 0: total += got end
+    end
+    println "read", total, "of", download.Length(), "same", right, "end", got, download.Ok()
+    if not download.Ok(): println "  error:", download.Error() end
+end
+
+func sizes(c: mongodb.Client):
+    bucket := c.DB("shop").Bucket(bson.Parse(`{"chunkSizeBytes":8}`))
+    println "-- sizes around the chunk size"
+    empty := store(bucket, "empty", 0)
+    println "indexes:", indexes
+    one := store(bucket, "one", 8)
+    more := store(bucket, "more", 9)
+    check(bucket, empty, 4)
+    check(bucket, one, 3)
+    check(bucket, more, 64)
+
+    println "-- damaged files"
+    each how in ["order", "missing", "short", "extra"]:
+        damage = how
+        println how
+        check(bucket, more, 64)
+    end
+    damage = ""
+
+    println "-- not found"
+    nothing := bson.NewObjectId()
+    mut download := bucket.OpenDownload(nothing)
+    println download.Ok(), download.Error(), download.Read(null, 0)
+    download.Close()
+    println download.Ok(), download.Error(), c.Error()
+    println bucket.Delete(nothing), c.Error()
+    println bucket.Rename(nothing, "new"), c.Error()
+
+    println "-- rename, revisions and delete"
+    println bucket.Rename(more, "one"), c.Ok()
+    mut newest := bucket.OpenDownloadByName("one")
+    println newest.Length()
+    newest.Close()
+    mut first := bucket.OpenDownloadByName("one", 0)
+    println first.Length()
+    first.Close()
+    println bucket.Delete(one), "files", files.Len(), "chunks", chunks.Len()
+
+    println "-- a refused chunk"
+    refuse_chunk = 1
+    mut upload := bucket.OpenUpload("broken")
+    println upload.Write("0123456789"), upload.Write("more"), upload.Error()
+    println upload.Close(), c.Error(), "files", files.Len()
+    mut dropped := bucket.OpenUpload("dropped")
+    dropped.Write("0123456789")
+    println "chunks", chunks.Len()
+    println dropped.Abort(), "chunks", chunks.Len(), dropped.Write("x"), dropped.Error()
+end
+
+func paths(c: mongodb.Client):
+    println "-- files on disk"
+    bucket := c.DB("shop").Bucket()
+    source := "mongo_gridfs_source.tmp"
+    target := "mongo_gridfs_target.tmp"
+    data := pattern(200000)
+    defer mem.Free(data as void*)
+    mut upload := bucket.OpenUpload("first")
+    upload.Write(data as void*, 200000)
+    upload.Close()
+    println bucket.DownloadFile(upload.id, source), os.FileSize(source)
+    saved := bucket.UploadFile("copy", source)
+    println saved.ok, bucket.DownloadFileByName("copy", target), os.FileSize(target)
+    check(bucket, saved.id, 1000)
+    println bucket.UploadFile("none", "mongo_gridfs_missing.tmp").ok, c.Error()
+    println bucket.DownloadFileByName("nobody", target), c.Error(), os.FileSize(target)
+    os.Remove(source)
+    os.Remove(target)
+    println bucket.Drop(), files.Len(), chunks.Len()
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    server := spawn(serve)
+    sync.Wait(wg)
+    uri := "mongodb://" + address() + "/?directConnection=true"
+    c := mongodb.Connect(uri)
+    sizes(c)
+    paths(c)
+    c.RunCommand("admin", bson.New().Add("shutdown", 1))
+    c.Close()
+    join(server)
+    mem.Free(uri as void*)
+end

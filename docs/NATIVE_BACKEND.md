@@ -1220,7 +1220,9 @@ then goes through:
     math library), and `malloc`/`calloc`, do not invalidate loads, so a
     vector's data pointer stays in a register across a `strcmp` loop. Two
     such calls with the same arguments and no write between them are one
-    call, so `strlen(s)` computed twice runs once. Known values survive a
+    call, so `strlen(s)` computed twice runs once. The Salam libc defines
+    `strlen` in the program itself, so it is inlined only after these passes
+    have merged and hoisted the calls (`SALAM_NG_OFF=strlate`). Known values survive a
     join when no block between it and its dominator writes memory and that
     region has no loop (or when the function writes no memory at all), so
     `L.pos` read before an `if` is not read again after it. A division or
@@ -1719,7 +1721,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2027,6 +2029,16 @@ Not there yet:
   no outside tool beyond the C runtime files. It keeps `.debug_*` sections
   and writes `.eh_frame_hdr`.
 
+## Loop values around cold calls
+
+A loop such as a vector push has a call only on its grow path, so values that
+live around the loop cannot sit in caller-saved registers and are spilled. On
+x86-64 `ng_chot` gives such a slot a free caller-saved register along the
+call-free cycle of the loop: every store still writes the slot, loads read the
+register, and the register is reloaded on each edge that enters from the rest
+of the loop (`SALAM_NG_OFF=chot`). The stores stay, so the instruction count
+rises slightly; the gain is the removed store-to-load forwarding delay.
+
 ## Constant tables in locals
 
 A local array of integer constants that is read through a variable index
@@ -2154,23 +2166,43 @@ floats cost more than this table shows. On a terminal Salam writes after every
 `print`, while C and Rust wait for the newline, so `55` is many times slower
 there than both.
 
+Measured again after the faster number formatting in `conv` (15 alternating
+runs, load 9):
+
+| Variant                             |  54 |  55 |
+| ----------------------------------- | --: | --: |
+| Salam native                        |  13 |  12 |
+| Salam LLVM                          |  11 |  10 |
+| C, hand formatting, clang -O3       |   9 |  10 |
+| Rust, hand formatting, 64 KB buffer |  13 |  16 |
+| C++, hand buffer with `to_chars`    |  26 |     |
+
+The last row is the hand written C program with the float formatted by
+`std::to_chars`, which handles every number as Salam does.
+
 ## Number conversion, measured 2026-12-23
 
 `56_number_convert` turns 1M integers and 1M short floats into text and reads
 them back. `long` does the same with 1M floats of 15 to 17 significant digits,
 and `long print` prints 1M such floats. Minimum user+sys milliseconds of 11
-alternating runs, output to `/dev/null`, load 14 to 15.
+alternating runs, output to `/dev/null`, load 9.
 
 | Variant                        |  56 | long | long print |
 | ------------------------------ | --: | ---: | ---------: |
-| Salam native                   | 244 |  161 |         97 |
-| Salam native before            | 517 |  502 |        138 |
-| Salam LLVM                     | 175 |  143 |         65 |
-| Salam LLVM before              | 367 |  301 |         73 |
-| C++, `to_chars` / `from_chars` | 140 |   86 |         65 |
-| Rust                           | 191 |  189 |        140 |
-| C, `snprintf` / `strtod`       | 607 |  661 |        558 |
+| Salam native                   | 218 |  154 |         96 |
+| Salam LLVM                     | 164 |  130 |         55 |
+| C++, `to_chars` / `from_chars` | 131 |   90 |         62 |
+| Rust                           | 179 |  194 |        133 |
 
-C++ formats into a stack buffer, while `conv.FormatInt` and `conv.FormatFloat`
-allocate the string they return. The C program prints `%.17g`, which is not the
-shortest text.
+Before this work Salam took 517, 502 and 138 native, and 367, 301 and 73 LLVM,
+in an earlier run of the same programs. C with `snprintf` and `strtod` takes
+about 600, 660 and 560.
+
+C++ formats into a stack buffer and reads from it, while `conv.FormatInt` and
+`conv.FormatFloat` allocate the string they return. The two halves apart:
+
+| Variant      | format 1M long floats into a buffer | parse 500k floats and 500k integers |
+| ------------ | ----------------------------------: | ----------------------------------: |
+| Salam native |                                  79 |                                  31 |
+| Salam LLVM   |                                  51 |                                  25 |
+| C++          |                                  65 |                                  18 |

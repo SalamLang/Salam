@@ -378,6 +378,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `hash(x)` gives the same number in `salam run --backend=vm` and `--backend=tree` as in a compiled program. The interpreter cleared the top bit, and hashed a float with a whole value, such as `2.0`, as an integer.
+
 - `net.tcp` `DialTimeout` and `DialAnyTimeout`, the DNS query over TCP and the WebSocket client now keep their connect timeout on Windows, macOS and the BSDs. Before, only Linux did; elsewhere the connect blocked for as long as the system wanted (35 seconds under Wine for an address that does not answer). Name resolution is still not part of the timeout.
 - macOS: a program with threads could hang for good once it both wrote to a file through C stdio and opened or closed files on other threads, for example a server receiving several large uploads that go to temporary files. The generated flush no longer walks every open stream there; threaded programs on macOS flush only standard output and standard error, so a `FILE` of your own written with an `extern` call needs its own `fflush` or `fclose`.
 

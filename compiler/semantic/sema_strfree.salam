@@ -938,6 +938,76 @@ func sf_is_print(a &: at.Ast, callee: int): bool:
     )
 end
 
+func sf_flat_side(ts: str): bool:
+    ret su_prim_ts(ts) or str.Equals(ts, "str") or str.Equals(ts, "uchar")
+end
+
+func sf_flat_concat(a &: at.Ast, nid: int): bool:
+    if nid == 0 or at.KindOf(a, nid) != at.AST_BINARY:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.op != tok.TK_PLUS or n.a == 0 or n.b == 0:
+        ret false
+    end
+    if not str.Equals(n.type_str, "str") and not str.Equals(n.type_str, "uchar"):
+        ret false
+    end
+    ta := at.At(a, n.a).type_str
+    tb := at.At(a, n.b).type_str
+    if not sf_flat_side(ta) or not sf_flat_side(tb):
+        ret false
+    end
+    ret str.Equals(ta, "str") or str.Equals(ta, "uchar") or str.Equals(tb, "str") or
+        str.Equals(tb, "uchar")
+end
+
+func sf_flat_leaves(a &: at.Ast, nid: int, calls &: bool, borrows &: bool):
+    if nid == 0:
+        ret
+    end
+    if sf_flat_concat(a, nid):
+        sf_flat_leaves(a, at.At(a, nid).a, calls, borrows)
+        sf_flat_leaves(a, at.At(a, nid).b, calls, borrows)
+        ret
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_LITERAL:
+        ret
+    end
+    n := at.At(a, nid)
+    if str.Equals(n.type_str, "str") or str.Equals(n.type_str, "uchar"):
+        if k == at.AST_IDENTIFIER or (k == at.AST_MEMBER and at.KindOf(a, n.a) == at.AST_IDENTIFIER):
+            borrows = true
+        else:
+            calls = true
+            borrows = true
+        end
+        ret
+    end
+    if k == at.AST_IDENTIFIER:
+        ret
+    end
+    if k == at.AST_BINARY or k == at.AST_UNARY or k == at.AST_CAST or k == at.AST_MEMBER:
+        sf_flat_leaves(a, n.a, calls, borrows)
+        if k == at.AST_BINARY:
+            sf_flat_leaves(a, n.b, calls, borrows)
+        end
+        ret
+    end
+    calls = true
+end
+
+func sf_print_flattens(a &: at.Ast, nid: int): bool:
+    if not sf_flat_concat(a, nid):
+        ret false
+    end
+    mut calls := false
+    mut borrows := false
+    sf_flat_leaves(a, nid, calls, borrows)
+    ret not (calls and borrows)
+end
+
 func sf_assigned(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     mut cur := r
     until true:
@@ -1353,7 +1423,7 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
         ret false
     end
     if sf_is_print(a, at.At(a, call).a):
-        ret true
+        ret not sf_print_flattens(a, t)
     end
     eff := su_arg_effect(s, a, call, ai + 1)
     if eff == SU_READ:

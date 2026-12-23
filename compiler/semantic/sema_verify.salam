@@ -32,6 +32,7 @@ pub const VF_STALE_CODE := 492
 pub const VF_OVERLAP_CODE := 493
 pub const VF_INDEX_CODE := 494
 pub const VF_TASK_CODE := 495
+pub const VF_LEAK_CODE := 496
 
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
@@ -47,6 +48,7 @@ pub struct Vf:
     pub lamb: Vector<int> = Vector {}
     pub seen: HashMap<int, bool> = HashMap {} as HashMap<int, bool>
     pub from: int = 0
+    pub in_defer: bool = false
 end
 
 func vf_ptr(ts: str): bool:
@@ -540,7 +542,7 @@ func vf_diag(s &: Sema, v &: Vf, a &: at.Ast, code: int, nid: int, msg: str, hel
     end
     v.seen.Put(key, true)
     if g_sm_strict == 2:
-        until g_vf_count.Len() < 6:
+        until g_vf_count.Len() < 7:
             g_vf_count.Push(0)
         end
         c := code - VF_RAW_CODE
@@ -632,6 +634,26 @@ func vf_calls_value(a &: at.Ast, s &: Sema, call: int): bool:
     ret false
 end
 
+func vf_item_of(v &: Vf, a &: at.Ast, nid: int, name: str): bool:
+    if not str.StartsWith(name, "__ea"):
+        ret false
+    end
+    mut root := nid
+    until root != 0 and at.KindOf(a, root) == at.AST_MEMBER:
+        root = at.At(a, root).a
+    end
+    if root == 0 or at.KindOf(a, root) != at.AST_IDENTIFIER:
+        ret false
+    end
+    d := vf_decl_of(v, a, at.At(a, root).name, root)
+    init := d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL ? 0 : at.At(a, d).a
+    if init == 0 or at.KindOf(a, init) != at.AST_CALL or at.At(a, init).a == 0:
+        ret false
+    end
+    callee := at.At(a, init).a
+    ret at.KindOf(a, callee) == at.AST_MEMBER and vf_base_is(a, at.At(a, callee).a, name)
+end
+
 func vf_breaks(
     s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str, root: str, value: bool
 ): bool:
@@ -650,7 +672,7 @@ func vf_breaks(
     end
     recv := vf_receiver(s, a, nid)
     direct := recv != 0 and ow_is_container(at.At(a, recv).type_str) ? recv : 0
-    if recv != 0 and not vf_base_is(a, recv, name) and
+    if recv != 0 and not vf_base_is(a, recv, name) and not vf_item_of(v, a, recv, name) and
         vf_bad(v, a, vf_effect(s, a, nid, 0), value, direct, root) and
         vf_has_root(s, v, a, recv, root):
         ret true
@@ -658,6 +680,7 @@ func vf_breaks(
     repeat at.ChildCount(a, nid) in i:
         c := at.Child(a, nid, i)
         if c != 0 and not vf_scalar(s, at.At(a, c).type_str) and not vf_base_is(a, c, name) and
+            not vf_item_of(v, a, c, name) and
             vf_bad(v, a, vf_effect(s, a, nid, i + 1), value, 0, root) and vf_has_root(s, v, a, c, root):
             if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
                 ret true
@@ -1641,7 +1664,17 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
             vf_node(s, v, a, nid)
             p++
         end
+        if not has_marker(a, fnid, "leak"):
+            vl_function(s, v, a)
+        end
         vf_free(v)
     end
     RangeProofReset()
+    g_vl_paths.Free()
+    g_vl_paths = HashMap {} as HashMap<str, str>
+    g_vl_types.Free()
+    g_vl_types = HashMap {} as HashMap<str, int>
+    g_vl_typed = 0
+    g_vl_sum.Free()
+    g_vl_sum = HashMap {} as HashMap<str, int>
 end

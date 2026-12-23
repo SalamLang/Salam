@@ -135,17 +135,20 @@ wrong free; it was not proven that no rewrite comes between two users of one map
 
 ### Skipping unused std bodies
 
-`check`, the JavaScript backend and page sources already analyse a std function
-body only when something asks for it (`skip_std`). C, LLVM and native builds
-analyse every body. Turning the same switch on for the LLVM path does not work
-yet: code generation emits functions that analysis never asked for, because
-calls the generator inserts itself (in `core`, `str`, `mem` and elsewhere) do
-not go through overload resolution. With `core`, `str` and `mem` still analysed
-in full, hello world gave identical IR and 6% fewer instructions, and
-`authapi` failed in code generation. The experiment is on the branch
-`wip/lazy-std-analysis`. To finish it, code generation has to be able to demand
-a body (with its ownership pass) or semantic analysis has to record every
-function the generator can call.
+`check`, the JavaScript backend and page sources analyse a std function body
+only when something asks for it (`skip_std`). Page server builds
+(`--ssr-server`) now do the same (`SetSkipUnreachedStd`). Three things make that
+sound for code generation:
+
+- a function used as a value (stored, passed, given to `spawn`) asks for the
+  body of every overload (`lazy_demand_value`), because no call resolves it;
+- functions with an external name are always analysed;
+- code generation records the first function it reaches whose body was not
+  analysed (`BodySkipped`). The driver then runs the same build again with
+  `SALAM_CHECK_STD=1`, which analyses every body, and logs the name.
+
+`SALAM_CHECK_STD=1` turns the skipping off. Other C, LLVM and native builds
+still analyse every body.
 
 ## Unused code today
 
@@ -302,7 +305,36 @@ The generators may read files only through `std/layoutgen/design_config.salam`.
 Another file they read must be added to `gen_std_disk_key`. The test
 `tools/bash/test-page-cache.sh` checks this and the rest of the rules above.
 
+### Reusing a whole page server
+
+`build --platform=web --ssr` builds the server in a child process. When nothing
+the server depends on has changed, the child copies the server of an earlier
+build instead (`driver_srvcache.salam`, stored in
+`<cache>/salam/pkgcache/server`). The name of an entry is a digest of:
+
+- the seed of the page cache (compiler and std) and the seed of the unit cache;
+- the arguments, `--define` and `--const` values, and the environment variables
+  that reach a build (the list in `srv_settings`);
+- every file below the folder of the entry file, except hidden ones,
+  `node_modules` and the output folder. Files under `public/` count by name,
+  size and time, the others by content;
+- `salam.toml`, `salam.lock`, `salam.cfg` and `design.toml` in the folders
+  above.
+
+An entry also lists the sources read from other folders (included files,
+packages) with their digests, and the names in those folders. All must match,
+and the copied server must have the stored digest.
+
+A server is stored only when it was built with the unit cache and the Salam
+libc (so no library of the system is in it), and does not use
+`SALAM_BUILD_DATE`, and when the project did not change during the build. Projects with more than 4000 files or
+64 MB are built each time. Eight servers are kept for each project and
+settings. A new environment variable that changes a server must be added to
+`srv_settings`. The test is `tools/bash/test-server-reuse.sh`.
+
 Page builds and page server builds also skip the report-only range and
 ownership checks in std function bodies, and a page that needs no script skips
-the std function bodies. `SALAM_LEAK_STD=1`, `SALAM_CHECK_STD=1` and a page
+the std function bodies. A page whose tree holds only page blocks, components,
+elements, attributes and literals (`page_is_plain`) cannot name anything from
+std, so the built-in packages are not loaded for it at all. `SALAM_LEAK_STD=1`, `SALAM_CHECK_STD=1` and a page
 inside the std or compiler folder keep them.

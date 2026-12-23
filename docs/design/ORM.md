@@ -449,7 +449,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 3   | `std/db/sql`: `:name` parameters                                                                                                                |
 | 4   | `std/db/orm`: `Session`, pools, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
 | 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                    |
-| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                           |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, then `Page` on its own                                                                           |
 | 7   | compiler: `queries/`                                                                                                                            |
 | 8   | `salam migrate diff` and embedded migrations                                                                                                    |
 | 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |

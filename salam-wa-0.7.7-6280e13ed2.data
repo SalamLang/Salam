@@ -69786,6 +69786,7 @@ end
 end
 package collections
 const _LENT := 268435456
+const _TAG_SHIFT := 57
 @en "HashMap"
 @fa "نگاشت درهم"
 pub struct HashMap<K, V>:
@@ -69815,18 +69816,22 @@ h := hash(k)
 mut idx := (h as int) & mask
 step := size(K) < size(void*) ? 1 : (((h >> 32) as int) | 1) & mask
 mut firstdel := -1
+tagged := size(K) >= size(void*)
+tag := (h >> (_TAG_SHIFT as u64)) as i8
+tags := this.cap
 kp := this.keys
 stp := this.state
 go := true
 until go:
 st := stp[idx]
 if st == (1 as i8):
-if kp[idx] == k: ret idx end
+if (not tagged or stp[tags + idx] == tag) and kp[idx] == k: ret idx end
 else st == (0 as i8):
 n := this._nan_slot(k)
 if n >= 0: ret n end
-if firstdel >= 0: ret firstdel end
-ret idx
+slot := firstdel >= 0 ? firstdel : idx
+if tagged: stp[tags + slot] = tag end
+ret slot
 else:
 if firstdel < 0: firstdel = idx end
 end
@@ -69839,13 +69844,16 @@ mask := this.mask
 h := hash(k)
 mut idx := (h as int) & mask
 step := size(K) < size(void*) ? 1 : (((h >> 32) as int) | 1) & mask
+tagged := size(K) >= size(void*)
+tag := (h >> (_TAG_SHIFT as u64)) as i8
+tags := this.cap
 kp := this.keys
 stp := this.state
 go := true
 until go:
 st := stp[idx]
 if st == (1 as i8):
-if kp[idx] == k: ret idx end
+if (not tagged or stp[tags + idx] == tag) and kp[idx] == k: ret idx end
 else st == (0 as i8):
 ret this._nan_slot(k)
 end
@@ -69873,7 +69881,9 @@ os := this.state
 oc := this.cap
 nk := mem.MustAllocate((newcap as u64) * size(K)) as K*
 nv := mem.MustAllocate((newcap as u64) * size(V)) as V*
-ns := mem.MustAllocateZeroed(newcap as u64) as i8*
+tagged := size(K) >= size(void*)
+slots := tagged ? (newcap as u64) * (2 as u64) : newcap as u64
+ns := mem.MustAllocateZeroed(slots) as i8*
 mask := newcap - 1
 okp := ok
 ovp := ov
@@ -69887,6 +69897,7 @@ until ns[idx] != (0 as i8):
 idx = (idx + step) & mask
 end
 ns[idx] = 1 as i8
+if tagged: ns[newcap + idx] = (h >> (_TAG_SHIFT as u64)) as i8 end
 nk[idx] = k
 nv[idx] = ovp[i]
 end
@@ -89448,7 +89459,9 @@ hex := "0123456789ABCDEF"
 ret "byte 0x" + hex.Substr(c / 16, 1) + hex.Substr(c % 16, 1)
 end
 func _bad_char(s: str, bp: i8*, i: int, n: int): Error:
-ret _conv_err(s, ErrorKind.Syntax, "invalid " + _char_desc(s, bp, i, n), i, "conv.invalid_char").OwnMessage()
+ret _conv_err(
+s, ErrorKind.Syntax, "invalid " + _char_desc(s, bp, i, n), i, "conv.invalid_char"
+).OwnMessage()
 end
 func _empty_err(s: str, at: int): Error:
 ret _conv_err(s, ErrorKind.Syntax, "empty input", at, "conv.empty")
@@ -89492,6 +89505,7 @@ neg = c0 == 45
 i++
 end
 lim := neg ? -max_pos - 1 : -max_pos
+cut := lim / 10
 mut v := 0 as i64
 mut any := false
 until i < e:
@@ -89507,7 +89521,7 @@ end
 if d < 0:
 throw quiet ? _quiet_err() : _bad_char(s, bp, i, n)
 end
-if v < (lim + (d as i64)) / 10:
+if v <= cut and v < (lim + (d as i64)) / 10:
 if quiet: throw _quiet_err() end
 throw _conv_err(
 s, ErrorKind.OutOfRange, "number does not fit in " + bits, start, "conv.overflow"
@@ -90949,7 +90963,27 @@ end
 _scratch_free(sc)
 ret n
 end
+func _parse_fast(s: str, endp: void*, v &: f64): bool:
+if (s as void*) as u64 == (0 as u64):
+ret false
+end
+mut used := 0
+mut bits := 0 as u64
+if not _fast_parse(_bp(s), used, bits):
+ret false
+end
+if (endp as u64) != (0 as u64):
+e := (endp as u64) as u64*
+e[0] = ((s as void*) as u64) + (used as u64)
+end
+v = _bits_f64(bits)
+ret true
+end
 func _dtoa_parse(s: str, endp: void*): f64:
+mut fast := 0.0
+if _parse_fast(s, endp, fast):
+ret fast
+end
 sc := _scratch_new()
 v := _parse_in(sc, s, endp, (sc + ((OFF_PUN + 8) as u64)) as u64*)
 _scratch_free(sc)
@@ -90957,6 +90991,12 @@ ret v
 end
 export:
 func salam_strtod(s: str, endp: void*, inexact: void*): f64:
+mut fast := 0.0
+if _parse_fast(s, endp, fast):
+out := (inexact as u64) as u64*
+out[0] = 1 as u64
+ret fast
+end
 sc := _scratch_new()
 v := _parse_in(sc, s, endp, (inexact as u64) as u64*)
 _scratch_free(sc)
@@ -90968,6 +91008,404 @@ n := _format_in(sc, bits, prec, kind, out, cap)
 _scratch_free(sc)
 ret n
 end
+end
+package numfmt
+import mem
+const _F10 := [
+1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+1e18, 1e19, 1e20, 1e21, 1e22
+]
+const POW5_MIN := -342
+const POW5_MAX := 324
+const LOW32 := 0xFFFFFFFF
+const FRAC_MASK := 0xFFFFFFFFFFFFF
+const HIDDEN_BIT := 0x10000000000000
+pure func _mulhi(a: u64, b: u64): u64:
+al := a & (LOW32 as u64)
+ah := a >> (32 as u64)
+bl := b & (LOW32 as u64)
+bh := b >> (32 as u64)
+t := (ah * bl) + ((al * bl) >> (32 as u64))
+u := (al * bh) + (t & (LOW32 as u64))
+ret (ah * bh) + (t >> (32 as u64)) + (u >> (32 as u64))
+end
+pure func _pow5_hi(e: int): u64:
+ret _POW5[(e - POW5_MIN) * 2]
+end
+pure func _pow5_lo(e: int): u64:
+ret _POW5[((e - POW5_MIN) * 2) + 1]
+end
+func _round_odd(ghi: u64, glo: u64, cp: u64): u64:
+xhi := _mulhi(glo, cp)
+ylo := ghi * cp
+y0 := ylo + xhi
+mut y1 := _mulhi(ghi, cp)
+if y0 < ylo:
+y1++
+end
+ret y0 > (1 as u64) ? y1 | (1 as u64) : y1
+end
+func _shortest(c: u64, q: int, closer: bool, k10 &: int): u64:
+even := (c & (1 as u64)) == (0 as u64)
+cb := c << (2 as u64)
+cbl := cb - (closer ? (1 as u64) : (2 as u64))
+cbr := cb + (2 as u64)
+k := closer ? ((q * 1262611) - 524031) >> 22 : (q * 1262611) >> 22
+e := -k
+h := (q + ((e * 1741647) >> 19) + 1) as u64
+mut glo := _pow5_lo(e)
+mut ghi := _pow5_hi(e)
+if e < 0 or e > 55:
+glo++
+if glo == (0 as u64):
+ghi++
+end
+end
+vbl := _round_odd(ghi, glo, cbl << h)
+vb := _round_odd(ghi, glo, cb << h)
+vbr := _round_odd(ghi, glo, cbr << h)
+lower := even ? vbl : vbl + (1 as u64)
+upper := even ? vbr : vbr - (1 as u64)
+s := vb >> (2 as u64)
+if s >= (10 as u64):
+sp := s / (10 as u64)
+up_in := lower <= (sp * (40 as u64))
+wp_in := ((sp * (40 as u64)) + (40 as u64)) <= upper
+if up_in != wp_in:
+k10 = k + 1
+ret wp_in ? sp + (1 as u64) : sp
+end
+end
+k10 = k
+u_in := lower <= (s << (2 as u64))
+w_in := ((s << (2 as u64)) + (4 as u64)) <= upper
+if u_in != w_in:
+ret w_in ? s + (1 as u64) : s
+end
+mid := (s << (2 as u64)) + (2 as u64)
+up := vb > mid or (vb == mid and (s & (1 as u64)) != (0 as u64))
+ret up ? s + (1 as u64) : s
+end
+pure func _count_digits(v: u64): int:
+mut n := 1
+mut t := v
+until t >= (10000 as u64):
+t /= (10000 as u64)
+n += 4
+end
+until t >= (10 as u64):
+t /= (10 as u64)
+n++
+end
+ret n
+end
+func _put_digits(p: u8*, v: u64, n: int):
+mut t := v
+mut i := n
+until i >= 2:
+r := (t % (100 as u64)) as int
+t /= (100 as u64)
+i -= 2
+p[i] = (48 + (r / 10)) as u8
+p[i + 1] = (48 + (r % 10)) as u8
+end
+if i == 1:
+p[0] = (48 + (t as int)) as u8
+end
+end
+func _render(p: u8*, neg: bool, digits: u64, k: int, prec_floor: int): int:
+mut d := digits
+mut e := k
+until (d % (10 as u64)) == (0 as u64):
+d /= (10 as u64)
+e++
+end
+n := _count_digits(d)
+x := (n - 1) + e
+prec := n > prec_floor ? n : prec_floor
+mut at := 0
+if neg:
+p[0] = 45 as u8
+at = 1
+end
+if x < -4 or x >= prec:
+_put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+if n > 1:
+mut i := n
+until i > 1:
+p[at + i] = p[(at + i) - 1]
+i--
+end
+p[at + 1] = 46 as u8
+at += n + 1
+else:
+at++
+end
+p[at] = 101 as u8
+p[at + 1] = (x < 0 ? 45 : 43) as u8
+at += 2
+ax := x < 0 ? -x : x
+en := ax < 100 ? 2 : 3
+if ax >= 100:
+p[at] = (48 + (ax / 100)) as u8
+end
+p[(at + en) - 2] = (48 + ((ax / 10) % 10)) as u8
+p[(at + en) - 1] = (48 + (ax % 10)) as u8
+at += en
+else x < 0:
+p[at] = 48 as u8
+p[at + 1] = 46 as u8
+at += 2
+repeat (-x) - 1:
+p[at] = 48 as u8
+at++
+end
+_put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+at += n
+else x >= (n - 1):
+_put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+at += n
+repeat (x + 1) - n:
+p[at] = 48 as u8
+at++
+end
+else:
+_put_digits((((p as u64) + (at as u64) + (1 as u64)) as void*) as u8*, d, n)
+repeat x + 1 in j:
+p[at + j] = p[at + j + 1]
+end
+p[(at + x) + 1] = 46 as u8
+at += n + 1
+end
+p[at] = 0 as u8
+ret at
+end
+func _f64_bits(v: f64): u64:
+mut cell := [v]
+cell[0] = v
+p := (cell as void*) as u64*
+ret p[0]
+end
+func _bits_f64(b: u64): f64:
+mut cell := [b]
+cell[0] = b
+p := (cell as void*) as f64*
+ret p[0]
+end
+func _fast_fmt64(v: f64, p: u8*): int:
+bits := _f64_bits(v)
+neg := (bits >> (63 as u64)) != (0 as u64)
+be := ((bits >> (52 as u64)) & (0x7FF as u64)) as int
+frac := bits & (FRAC_MASK as u64)
+if be == 0 or be == 0x7FF:
+if be == 0 and frac == (0 as u64):
+ret _put_zero(p, neg)
+end
+ret -1
+end
+mut k := 0
+closer := frac == (0 as u64) and be > 1
+d := _shortest(frac | (HIDDEN_BIT as u64), be - 1075, closer, k)
+if closer and d >= (1000000000000000 as u64):
+ret -1
+end
+ret _render(p, neg, d, k, 15)
+end
+func _fast_fmt32(v: f32, p: u8*): int:
+wide := _f64_bits(v as f64)
+neg := (wide >> (63 as u64)) != (0 as u64)
+if (wide << (1 as u64)) == (0 as u64):
+ret _put_zero(p, neg)
+end
+be := (((wide >> (52 as u64)) & (0x7FF as u64)) as int) - 896
+if be <= 0 or be >= 0xFF:
+ret -1
+end
+frac := (wide & (FRAC_MASK as u64)) >> (29 as u64)
+mut k := 0
+closer := frac == (0 as u64) and be > 1
+d := _shortest(frac | (0x800000 as u64), be - 150, closer, k)
+if closer and d >= (1000000 as u64):
+ret -1
+end
+ret _render(p, neg, d, k, 15)
+end
+func _put_zero(p: u8*, neg: bool): int:
+mut at := 0
+if neg:
+p[0] = 45 as u8
+at = 1
+end
+p[at] = 48 as u8
+p[at + 1] = 0 as u8
+ret at + 1
+end
+pure func _lead_zeros(v: u64): int:
+mut n := 0
+mut t := v
+if (t >> (32 as u64)) == (0 as u64):
+n += 32
+t <<= (32 as u64)
+end
+if (t >> (48 as u64)) == (0 as u64):
+n += 16
+t <<= (16 as u64)
+end
+if (t >> (56 as u64)) == (0 as u64):
+n += 8
+t <<= (8 as u64)
+end
+if (t >> (60 as u64)) == (0 as u64):
+n += 4
+t <<= (4 as u64)
+end
+if (t >> (62 as u64)) == (0 as u64):
+n += 2
+t <<= (2 as u64)
+end
+if (t >> (63 as u64)) == (0 as u64):
+n++
+end
+ret n
+end
+func _eisel_lemire(man: u64, exp10: int, out &: u64): bool:
+if exp10 < POW5_MIN or exp10 > POW5_MAX:
+ret false
+end
+clz := _lead_zeros(man)
+w := man << (clz as u64)
+mut ex := (((217706 * exp10) >> 16) + 1087) - clz
+ghi := _pow5_hi(exp10)
+mut xhi := _mulhi(w, ghi)
+mut xlo := w * ghi
+if (xhi & (0x1FF as u64)) == (0x1FF as u64) and (xlo + w) < w:
+glo := _pow5_lo(exp10)
+yhi := _mulhi(w, glo)
+ylo := w * glo
+lo := xlo + yhi
+mut hi := xhi
+if lo < xlo:
+hi++
+end
+if (hi & (0x1FF as u64)) == (0x1FF as u64) and (lo + (1 as u64)) == (0 as u64) and (ylo + w) < w:
+ret false
+end
+xhi = hi
+xlo = lo
+end
+msb := (xhi >> (63 as u64)) as int
+mut m := xhi >> ((msb + 9) as u64)
+ex -= 1 - msb
+if xlo == (0 as u64) and (xhi & (0x1FF as u64)) == (0 as u64) and (m & (3 as u64)) == (1 as u64):
+ret false
+end
+m += m & (1 as u64)
+m >>= (1 as u64)
+if (m >> (53 as u64)) > (0 as u64):
+m >>= (1 as u64)
+ex++
+end
+if ex < 1 or ex >= 0x7FF:
+ret false
+end
+out = ((ex as u64) << (52 as u64)) | (m & (FRAC_MASK as u64))
+ret true
+end
+func _fast_parse(sp: i8*, used &: int, out &: u64): bool:
+mut i := 0
+mut c := _byte(sp, i)
+until c == 32 or (c >= 9 and c <= 13):
+i++
+c = _byte(sp, i)
+end
+mut neg := false
+if c == 43 or c == 45:
+neg = c == 45
+i++
+c = _byte(sp, i)
+end
+mut man := 0 as u64
+mut nd := 0
+mut dexp := 0
+mut any := false
+mut point := false
+mut trunc := false
+until _is_digit(c) or (c == 46 and not point) or (
+c == 95 and any and _is_digit(_byte(sp, i + 1)) and _is_digit(_byte(sp, i - 1))
+):
+if c == 46:
+point = true
+else c != 95:
+any = true
+v := c - 48
+if nd < 19:
+if nd > 0 or v != 0:
+man = (man * (10 as u64)) + (v as u64)
+nd++
+end
+if point:
+dexp--
+end
+else:
+if v != 0:
+trunc = true
+end
+if not point:
+dexp++
+end
+end
+end
+i++
+c = _byte(sp, i)
+end
+if not any:
+ret false
+end
+if c == 101 or c == 69:
+mut j := i + 1
+mut esign := 1
+ec := _byte(sp, j)
+if ec == 43 or ec == 45:
+if ec == 45:
+esign = -1
+end
+j++
+end
+if _is_digit(_byte(sp, j)):
+mut ev := 0
+until _is_digit(_byte(sp, j)) or (
+_byte(sp, j) == 95 and _is_digit(_byte(sp, j + 1))
+):
+if _byte(sp, j) != 95 and ev < 100000:
+ev = (ev * 10) + (_byte(sp, j) - 48)
+end
+j++
+end
+dexp += esign * ev
+i = j
+end
+end
+mut bits := 0 as u64
+if size(void*) == (8 as u64) and not trunc and man <= (HIDDEN_BIT as u64) << (1 as u64) and dexp >= -22 and dexp <= 22:
+exact := man as f64
+bits = _f64_bits(dexp < 0 ? exact / _F10[-dexp] : exact * _F10[dexp])
+else man != (0 as u64):
+if not _eisel_lemire(man, dexp, bits):
+ret false
+end
+if trunc:
+mut above := 0 as u64
+if not _eisel_lemire(man + (1 as u64), dexp, above) or above != bits:
+ret false
+end
+end
+end
+if neg:
+bits |= (1 as u64) << (63 as u64)
+end
+used = i
+out = bits
+ret true
 end
 @en "numfmt"
 @fa "قالب عددی"
@@ -90982,28 +91420,15 @@ mut v := bp[i] as int
 if v < 0: v += 256 end
 ret v
 end
-func _fill_mag(p: i8*, x: u64, neg: bool, total: int, lead: int):
-p[total] = 0 as i8
-if neg: p[0] = 45 as i8 end
-mut v := x
-mut i := total - 1
-until i >= lead:
-p[i] = ((v % (10 as u64)) as int + 48) as i8
-v /= (10 as u64)
-i--
-end
-end
 func _format_mag(x: u64, neg: bool): str:
 lead := neg ? 1 : 0
-mut ndigits := 1
-mut t := x
-until t >= (10 as u64):
-t /= (10 as u64)
-ndigits++
-end
+ndigits := _count_digits(x)
 total := ndigits + lead
 buf := mem.MustAllocate((total + 1) as u64) as str
-_fill_mag(buf as i8*, x, neg, total, lead)
+p := buf as i8*
+p[total] = 0 as i8
+if neg: p[0] = 45 as i8 end
+_put_digits((((p as u64) + (lead as u64)) as void*) as u8*, x, ndigits)
 ret buf
 end
 pure func _native_digit(bp: i8*, i: int, n: int): int:
@@ -91095,6 +91520,21 @@ i++
 j++
 end
 end
+func _format_slow(x: f64): str:
+cap := 64 as u64
+tmp := mem.MustAllocate(cap)
+n := _dtoa_shortest(x, tmp, cap as int)
+if n <= 0 or n >= (cap as int):
+_set_nul(tmp as i8*)
+else:
+_fix_exp(tmp as i8*)
+end
+ln := _cstr_len(tmp as i8*)
+r := mem.MustAllocateZeroed((ln + 1) as u64)
+mem.Copy(r, tmp, ln as u64)
+mem.Free(tmp)
+ret r as str
+end
 @en "FormatUint"
 @fa "قالب عدد بی علامت"
 pub func FormatUint(x: u64): str: ret _format_mag(x, false) end
@@ -91110,22 +91550,30 @@ pub inline pure func FormatBool(b: bool): str:
 if b: ret "true" end
 ret "false"
 end
+if not SALAM_JS:
+@en "FormatFloatInto"
+@fa "نوشتن اعشار در بافر"
+pub func FormatFloatInto(x: f64, buf: void*): int:
+n := _fast_fmt64(x, buf as u8*)
+if n >= 0:
+ret n
+end
+t := _format_slow(x)
+ln := _cstr_len(t as i8*)
+mem.Copy(buf, t as void*, (ln + 1) as u64)
+mem.Free(t as void*)
+ret ln
+end
+end
 @en "FormatFloat"
 @fa "قالب اعشار"
 pub func FormatFloat(x: f64): str:
-cap := 64 as u64
-tmp := mem.MustAllocate(cap)
-n := _dtoa_shortest(x, tmp, cap as int)
-if n <= 0 or n >= (cap as int):
-_set_nul(tmp as i8*)
-else:
-_fix_exp(tmp as i8*)
-end
-ln := _cstr_len(tmp as i8*)
-r := mem.MustAllocateZeroed((ln + 1) as u64)
-mem.Copy(r, tmp, ln as u64)
-mem.Free(tmp)
+r := mem.MustAllocate(32 as u64)
+if _fast_fmt64(x, r as u8*) >= 0:
 ret r as str
+end
+mem.Free(r)
+ret _format_slow(x)
 end
 @en "FormatFloat32"
 @fa "قالب اعشار۳۲"
@@ -91133,6 +91581,11 @@ pub func FormatFloat32(x: f32): str:
 if x != x:
 ret FormatFloat(x as f64)
 end
+r := mem.MustAllocate(32 as u64)
+if _fast_fmt32(x, r as u8*) >= 0:
+ret r as str
+end
+mem.Free(r)
 cap := 64 as u64
 tmp := mem.MustAllocate(cap)
 n := _dtoa_shortest32(x, tmp, cap as int)
@@ -91153,6 +91606,343 @@ mem.Free(t as void*)
 end
 ret v
 end
+package numfmt
+const _POW5 := [
+0xeef453d6923bd65a as u64, 0x113faa2906a13b3f as u64, 0x9558b4661b6565f8 as u64, 0x4ac7ca59a424c507 as u64,
+0xbaaee17fa23ebf76 as u64, 0x5d79bcf00d2df649 as u64, 0xe95a99df8ace6f53 as u64, 0xf4d82c2c107973dc as u64,
+0x91d8a02bb6c10594 as u64, 0x79071b9b8a4be869 as u64, 0xb64ec836a47146f9 as u64, 0x9748e2826cdee284 as u64,
+0xe3e27a444d8d98b7 as u64, 0xfd1b1b2308169b25 as u64, 0x8e6d8c6ab0787f72 as u64, 0xfe30f0f5e50e20f7 as u64,
+0xb208ef855c969f4f as u64, 0xbdbd2d335e51a935 as u64, 0xde8b2b66b3bc4723 as u64, 0xad2c788035e61382 as u64,
+0x8b16fb203055ac76 as u64, 0x4c3bcb5021afcc31 as u64, 0xaddcb9e83c6b1793 as u64, 0xdf4abe242a1bbf3d as u64,
+0xd953e8624b85dd78 as u64, 0xd71d6dad34a2af0d as u64, 0x87d4713d6f33aa6b as u64, 0x8672648c40e5ad68 as u64,
+0xa9c98d8ccb009506 as u64, 0x680efdaf511f18c2 as u64, 0xd43bf0effdc0ba48 as u64, 0x0212bd1b2566def2 as u64,
+0x84a57695fe98746d as u64, 0x014bb630f7604b57 as u64, 0xa5ced43b7e3e9188 as u64, 0x419ea3bd35385e2d as u64,
+0xcf42894a5dce35ea as u64, 0x52064cac828675b9 as u64, 0x818995ce7aa0e1b2 as u64, 0x7343efebd1940993 as u64,
+0xa1ebfb4219491a1f as u64, 0x1014ebe6c5f90bf8 as u64, 0xca66fa129f9b60a6 as u64, 0xd41a26e077774ef6 as u64,
+0xfd00b897478238d0 as u64, 0x8920b098955522b4 as u64, 0x9e20735e8cb16382 as u64, 0x55b46e5f5d5535b0 as u64,
+0xc5a890362fddbc62 as u64, 0xeb2189f734aa831d as u64, 0xf712b443bbd52b7b as u64, 0xa5e9ec7501d523e4 as u64,
+0x9a6bb0aa55653b2d as u64, 0x47b233c92125366e as u64, 0xc1069cd4eabe89f8 as u64, 0x999ec0bb696e840a as u64,
+0xf148440a256e2c76 as u64, 0xc00670ea43ca250d as u64, 0x96cd2a865764dbca as u64, 0x380406926a5e5728 as u64,
+0xbc807527ed3e12bc as u64, 0xc605083704f5ecf2 as u64, 0xeba09271e88d976b as u64, 0xf7864a44c633682e as u64,
+0x93445b8731587ea3 as u64, 0x7ab3ee6afbe0211d as u64, 0xb8157268fdae9e4c as u64, 0x5960ea05bad82964 as u64,
+0xe61acf033d1a45df as u64, 0x6fb92487298e33bd as u64, 0x8fd0c16206306bab as u64, 0xa5d3b6d479f8e056 as u64,
+0xb3c4f1ba87bc8696 as u64, 0x8f48a4899877186c as u64, 0xe0b62e2929aba83c as u64, 0x331acdabfe94de87 as u64,
+0x8c71dcd9ba0b4925 as u64, 0x9ff0c08b7f1d0b14 as u64, 0xaf8e5410288e1b6f as u64, 0x07ecf0ae5ee44dd9 as u64,
+0xdb71e91432b1a24a as u64, 0xc9e82cd9f69d6150 as u64, 0x892731ac9faf056e as u64, 0xbe311c083a225cd2 as u64,
+0xab70fe17c79ac6ca as u64, 0x6dbd630a48aaf406 as u64, 0xd64d3d9db981787d as u64, 0x092cbbccdad5b108 as u64,
+0x85f0468293f0eb4e as u64, 0x25bbf56008c58ea5 as u64, 0xa76c582338ed2621 as u64, 0xaf2af2b80af6f24e as u64,
+0xd1476e2c07286faa as u64, 0x1af5af660db4aee1 as u64, 0x82cca4db847945ca as u64, 0x50d98d9fc890ed4d as u64,
+0xa37fce126597973c as u64, 0xe50ff107bab528a0 as u64, 0xcc5fc196fefd7d0c as u64, 0x1e53ed49a96272c8 as u64,
+0xff77b1fcbebcdc4f as u64, 0x25e8e89c13bb0f7a as u64, 0x9faacf3df73609b1 as u64, 0x77b191618c54e9ac as u64,
+0xc795830d75038c1d as u64, 0xd59df5b9ef6a2417 as u64, 0xf97ae3d0d2446f25 as u64, 0x4b0573286b44ad1d as u64,
+0x9becce62836ac577 as u64, 0x4ee367f9430aec32 as u64, 0xc2e801fb244576d5 as u64, 0x229c41f793cda73f as u64,
+0xf3a20279ed56d48a as u64, 0x6b43527578c1110f as u64, 0x9845418c345644d6 as u64, 0x830a13896b78aaa9 as u64,
+0xbe5691ef416bd60c as u64, 0x23cc986bc656d553 as u64, 0xedec366b11c6cb8f as u64, 0x2cbfbe86b7ec8aa8 as u64,
+0x94b3a202eb1c3f39 as u64, 0x7bf7d71432f3d6a9 as u64, 0xb9e08a83a5e34f07 as u64, 0xdaf5ccd93fb0cc53 as u64,
+0xe858ad248f5c22c9 as u64, 0xd1b3400f8f9cff68 as u64, 0x91376c36d99995be as u64, 0x23100809b9c21fa1 as u64,
+0xb58547448ffffb2d as u64, 0xabd40a0c2832a78a as u64, 0xe2e69915b3fff9f9 as u64, 0x16c90c8f323f516c as u64,
+0x8dd01fad907ffc3b as u64, 0xae3da7d97f6792e3 as u64, 0xb1442798f49ffb4a as u64, 0x99cd11cfdf41779c as u64,
+0xdd95317f31c7fa1d as u64, 0x40405643d711d583 as u64, 0x8a7d3eef7f1cfc52 as u64, 0x482835ea666b2572 as u64,
+0xad1c8eab5ee43b66 as u64, 0xda3243650005eecf as u64, 0xd863b256369d4a40 as u64, 0x90bed43e40076a82 as u64,
+0x873e4f75e2224e68 as u64, 0x5a7744a6e804a291 as u64, 0xa90de3535aaae202 as u64, 0x711515d0a205cb36 as u64,
+0xd3515c2831559a83 as u64, 0x0d5a5b44ca873e03 as u64, 0x8412d9991ed58091 as u64, 0xe858790afe9486c2 as u64,
+0xa5178fff668ae0b6 as u64, 0x626e974dbe39a872 as u64, 0xce5d73ff402d98e3 as u64, 0xfb0a3d212dc8128f as u64,
+0x80fa687f881c7f8e as u64, 0x7ce66634bc9d0b99 as u64, 0xa139029f6a239f72 as u64, 0x1c1fffc1ebc44e80 as u64,
+0xc987434744ac874e as u64, 0xa327ffb266b56220 as u64, 0xfbe9141915d7a922 as u64, 0x4bf1ff9f0062baa8 as u64,
+0x9d71ac8fada6c9b5 as u64, 0x6f773fc3603db4a9 as u64, 0xc4ce17b399107c22 as u64, 0xcb550fb4384d21d3 as u64,
+0xf6019da07f549b2b as u64, 0x7e2a53a146606a48 as u64, 0x99c102844f94e0fb as u64, 0x2eda7444cbfc426d as u64,
+0xc0314325637a1939 as u64, 0xfa911155fefb5308 as u64, 0xf03d93eebc589f88 as u64, 0x793555ab7eba27ca as u64,
+0x96267c7535b763b5 as u64, 0x4bc1558b2f3458de as u64, 0xbbb01b9283253ca2 as u64, 0x9eb1aaedfb016f16 as u64,
+0xea9c227723ee8bcb as u64, 0x465e15a979c1cadc as u64, 0x92a1958a7675175f as u64, 0x0bfacd89ec191ec9 as u64,
+0xb749faed14125d36 as u64, 0xcef980ec671f667b as u64, 0xe51c79a85916f484 as u64, 0x82b7e12780e7401a as u64,
+0x8f31cc0937ae58d2 as u64, 0xd1b2ecb8b0908810 as u64, 0xb2fe3f0b8599ef07 as u64, 0x861fa7e6dcb4aa15 as u64,
+0xdfbdcece67006ac9 as u64, 0x67a791e093e1d49a as u64, 0x8bd6a141006042bd as u64, 0xe0c8bb2c5c6d24e0 as u64,
+0xaecc49914078536d as u64, 0x58fae9f773886e18 as u64, 0xda7f5bf590966848 as u64, 0xaf39a475506a899e as u64,
+0x888f99797a5e012d as u64, 0x6d8406c952429603 as u64, 0xaab37fd7d8f58178 as u64, 0xc8e5087ba6d33b83 as u64,
+0xd5605fcdcf32e1d6 as u64, 0xfb1e4a9a90880a64 as u64, 0x855c3be0a17fcd26 as u64, 0x5cf2eea09a55067f as u64,
+0xa6b34ad8c9dfc06f as u64, 0xf42faa48c0ea481e as u64, 0xd0601d8efc57b08b as u64, 0xf13b94daf124da26 as u64,
+0x823c12795db6ce57 as u64, 0x76c53d08d6b70858 as u64, 0xa2cb1717b52481ed as u64, 0x54768c4b0c64ca6e as u64,
+0xcb7ddcdda26da268 as u64, 0xa9942f5dcf7dfd09 as u64, 0xfe5d54150b090b02 as u64, 0xd3f93b35435d7c4c as u64,
+0x9efa548d26e5a6e1 as u64, 0xc47bc5014a1a6daf as u64, 0xc6b8e9b0709f109a as u64, 0x359ab6419ca1091b as u64,
+0xf867241c8cc6d4c0 as u64, 0xc30163d203c94b62 as u64, 0x9b407691d7fc44f8 as u64, 0x79e0de63425dcf1d as u64,
+0xc21094364dfb5636 as u64, 0x985915fc12f542e4 as u64, 0xf294b943e17a2bc4 as u64, 0x3e6f5b7b17b2939d as u64,
+0x979cf3ca6cec5b5a as u64, 0xa705992ceecf9c42 as u64, 0xbd8430bd08277231 as u64, 0x50c6ff782a838353 as u64,
+0xece53cec4a314ebd as u64, 0xa4f8bf5635246428 as u64, 0x940f4613ae5ed136 as u64, 0x871b7795e136be99 as u64,
+0xb913179899f68584 as u64, 0x28e2557b59846e3f as u64, 0xe757dd7ec07426e5 as u64, 0x331aeada2fe589cf as u64,
+0x9096ea6f3848984f as u64, 0x3ff0d2c85def7621 as u64, 0xb4bca50b065abe63 as u64, 0x0fed077a756b53a9 as u64,
+0xe1ebce4dc7f16dfb as u64, 0xd3e8495912c62894 as u64, 0x8d3360f09cf6e4bd as u64, 0x64712dd7abbbd95c as u64,
+0xb080392cc4349dec as u64, 0xbd8d794d96aacfb3 as u64, 0xdca04777f541c567 as u64, 0xecf0d7a0fc5583a0 as u64,
+0x89e42caaf9491b60 as u64, 0xf41686c49db57244 as u64, 0xac5d37d5b79b6239 as u64, 0x311c2875c522ced5 as u64,
+0xd77485cb25823ac7 as u64, 0x7d633293366b828b as u64, 0x86a8d39ef77164bc as u64, 0xae5dff9c02033197 as u64,
+0xa8530886b54dbdeb as u64, 0xd9f57f830283fdfc as u64, 0xd267caa862a12d66 as u64, 0xd072df63c324fd7b as u64,
+0x8380dea93da4bc60 as u64, 0x4247cb9e59f71e6d as u64, 0xa46116538d0deb78 as u64, 0x52d9be85f074e608 as u64,
+0xcd795be870516656 as u64, 0x67902e276c921f8b as u64, 0x806bd9714632dff6 as u64, 0x00ba1cd8a3db53b6 as u64,
+0xa086cfcd97bf97f3 as u64, 0x80e8a40eccd228a4 as u64, 0xc8a883c0fdaf7df0 as u64, 0x6122cd128006b2cd as u64,
+0xfad2a4b13d1b5d6c as u64, 0x796b805720085f81 as u64, 0x9cc3a6eec6311a63 as u64, 0xcbe3303674053bb0 as u64,
+0xc3f490aa77bd60fc as u64, 0xbedbfc4411068a9c as u64, 0xf4f1b4d515acb93b as u64, 0xee92fb5515482d44 as u64,
+0x991711052d8bf3c5 as u64, 0x751bdd152d4d1c4a as u64, 0xbf5cd54678eef0b6 as u64, 0xd262d45a78a0635d as u64,
+0xef340a98172aace4 as u64, 0x86fb897116c87c34 as u64, 0x9580869f0e7aac0e as u64, 0xd45d35e6ae3d4da0 as u64,
+0xbae0a846d2195712 as u64, 0x8974836059cca109 as u64, 0xe998d258869facd7 as u64, 0x2bd1a438703fc94b as u64,
+0x91ff83775423cc06 as u64, 0x7b6306a34627ddcf as u64, 0xb67f6455292cbf08 as u64, 0x1a3bc84c17b1d542 as u64,
+0xe41f3d6a7377eeca as u64, 0x20caba5f1d9e4a93 as u64, 0x8e938662882af53e as u64, 0x547eb47b7282ee9c as u64,
+0xb23867fb2a35b28d as u64, 0xe99e619a4f23aa43 as u64, 0xdec681f9f4c31f31 as u64, 0x6405fa00e2ec94d4 as u64,
+0x8b3c113c38f9f37e as u64, 0xde83bc408dd3dd04 as u64, 0xae0b158b4738705e as u64, 0x9624ab50b148d445 as u64,
+0xd98ddaee19068c76 as u64, 0x3badd624dd9b0957 as u64, 0x87f8a8d4cfa417c9 as u64, 0xe54ca5d70a80e5d6 as u64,
+0xa9f6d30a038d1dbc as u64, 0x5e9fcf4ccd211f4c as u64, 0xd47487cc8470652b as u64, 0x7647c3200069671f as u64,
+0x84c8d4dfd2c63f3b as u64, 0x29ecd9f40041e073 as u64, 0xa5fb0a17c777cf09 as u64, 0xf468107100525890 as u64,
+0xcf79cc9db955c2cc as u64, 0x7182148d4066eeb4 as u64, 0x81ac1fe293d599bf as u64, 0xc6f14cd848405530 as u64,
+0xa21727db38cb002f as u64, 0xb8ada00e5a506a7c as u64, 0xca9cf1d206fdc03b as u64, 0xa6d90811f0e4851c as u64,
+0xfd442e4688bd304a as u64, 0x908f4a166d1da663 as u64, 0x9e4a9cec15763e2e as u64, 0x9a598e4e043287fe as u64,
+0xc5dd44271ad3cdba as u64, 0x40eff1e1853f29fd as u64, 0xf7549530e188c128 as u64, 0xd12bee59e68ef47c as u64,
+0x9a94dd3e8cf578b9 as u64, 0x82bb74f8301958ce as u64, 0xc13a148e3032d6e7 as u64, 0xe36a52363c1faf01 as u64,
+0xf18899b1bc3f8ca1 as u64, 0xdc44e6c3cb279ac1 as u64, 0x96f5600f15a7b7e5 as u64, 0x29ab103a5ef8c0b9 as u64,
+0xbcb2b812db11a5de as u64, 0x7415d448f6b6f0e7 as u64, 0xebdf661791d60f56 as u64, 0x111b495b3464ad21 as u64,
+0x936b9fcebb25c995 as u64, 0xcab10dd900beec34 as u64, 0xb84687c269ef3bfb as u64, 0x3d5d514f40eea742 as u64,
+0xe65829b3046b0afa as u64, 0x0cb4a5a3112a5112 as u64, 0x8ff71a0fe2c2e6dc as u64, 0x47f0e785eaba72ab as u64,
+0xb3f4e093db73a093 as u64, 0x59ed216765690f56 as u64, 0xe0f218b8d25088b8 as u64, 0x306869c13ec3532c as u64,
+0x8c974f7383725573 as u64, 0x1e414218c73a13fb as u64, 0xafbd2350644eeacf as u64, 0xe5d1929ef90898fa as u64,
+0xdbac6c247d62a583 as u64, 0xdf45f746b74abf39 as u64, 0x894bc396ce5da772 as u64, 0x6b8bba8c328eb783 as u64,
+0xab9eb47c81f5114f as u64, 0x066ea92f3f326564 as u64, 0xd686619ba27255a2 as u64, 0xc80a537b0efefebd as u64,
+0x8613fd0145877585 as u64, 0xbd06742ce95f5f36 as u64, 0xa798fc4196e952e7 as u64, 0x2c48113823b73704 as u64,
+0xd17f3b51fca3a7a0 as u64, 0xf75a15862ca504c5 as u64, 0x82ef85133de648c4 as u64, 0x9a984d73dbe722fb as u64,
+0xa3ab66580d5fdaf5 as u64, 0xc13e60d0d2e0ebba as u64, 0xcc963fee10b7d1b3 as u64, 0x318df905079926a8 as u64,
+0xffbbcfe994e5c61f as u64, 0xfdf17746497f7052 as u64, 0x9fd561f1fd0f9bd3 as u64, 0xfeb6ea8bedefa633 as u64,
+0xc7caba6e7c5382c8 as u64, 0xfe64a52ee96b8fc0 as u64, 0xf9bd690a1b68637b as u64, 0x3dfdce7aa3c673b0 as u64,
+0x9c1661a651213e2d as u64, 0x06bea10ca65c084e as u64, 0xc31bfa0fe5698db8 as u64, 0x486e494fcff30a62 as u64,
+0xf3e2f893dec3f126 as u64, 0x5a89dba3c3efccfa as u64, 0x986ddb5c6b3a76b7 as u64, 0xf89629465a75e01c as u64,
+0xbe89523386091465 as u64, 0xf6bbb397f1135823 as u64, 0xee2ba6c0678b597f as u64, 0x746aa07ded582e2c as u64,
+0x94db483840b717ef as u64, 0xa8c2a44eb4571cdc as u64, 0xba121a4650e4ddeb as u64, 0x92f34d62616ce413 as u64,
+0xe896a0d7e51e1566 as u64, 0x77b020baf9c81d17 as u64, 0x915e2486ef32cd60 as u64, 0x0ace1474dc1d122e as u64,
+0xb5b5ada8aaff80b8 as u64, 0x0d819992132456ba as u64, 0xe3231912d5bf60e6 as u64, 0x10e1fff697ed6c69 as u64,
+0x8df5efabc5979c8f as u64, 0xca8d3ffa1ef463c1 as u64, 0xb1736b96b6fd83b3 as u64, 0xbd308ff8a6b17cb2 as u64,
+0xddd0467c64bce4a0 as u64, 0xac7cb3f6d05ddbde as u64, 0x8aa22c0dbef60ee4 as u64, 0x6bcdf07a423aa96b as u64,
+0xad4ab7112eb3929d as u64, 0x86c16c98d2c953c6 as u64, 0xd89d64d57a607744 as u64, 0xe871c7bf077ba8b7 as u64,
+0x87625f056c7c4a8b as u64, 0x11471cd764ad4972 as u64, 0xa93af6c6c79b5d2d as u64, 0xd598e40d3dd89bcf as u64,
+0xd389b47879823479 as u64, 0x4aff1d108d4ec2c3 as u64, 0x843610cb4bf160cb as u64, 0xcedf722a585139ba as u64,
+0xa54394fe1eedb8fe as u64, 0xc2974eb4ee658828 as u64, 0xce947a3da6a9273e as u64, 0x733d226229feea32 as u64,
+0x811ccc668829b887 as u64, 0x0806357d5a3f525f as u64, 0xa163ff802a3426a8 as u64, 0xca07c2dcb0cf26f7 as u64,
+0xc9bcff6034c13052 as u64, 0xfc89b393dd02f0b5 as u64, 0xfc2c3f3841f17c67 as u64, 0xbbac2078d443ace2 as u64,
+0x9d9ba7832936edc0 as u64, 0xd54b944b84aa4c0d as u64, 0xc5029163f384a931 as u64, 0x0a9e795e65d4df11 as u64,
+0xf64335bcf065d37d as u64, 0x4d4617b5ff4a16d5 as u64, 0x99ea0196163fa42e as u64, 0x504bced1bf8e4e45 as u64,
+0xc06481fb9bcf8d39 as u64, 0xe45ec2862f71e1d6 as u64, 0xf07da27a82c37088 as u64, 0x5d767327bb4e5a4c as u64,
+0x964e858c91ba2655 as u64, 0x3a6a07f8d510f86f as u64, 0xbbe226efb628afea as u64, 0x890489f70a55368b as u64,
+0xeadab0aba3b2dbe5 as u64, 0x2b45ac74ccea842e as u64, 0x92c8ae6b464fc96f as u64, 0x3b0b8bc90012929d as u64,
+0xb77ada0617e3bbcb as u64, 0x09ce6ebb40173744 as u64, 0xe55990879ddcaabd as u64, 0xcc420a6a101d0515 as u64,
+0x8f57fa54c2a9eab6 as u64, 0x9fa946824a12232d as u64, 0xb32df8e9f3546564 as u64, 0x47939822dc96abf9 as u64,
+0xdff9772470297ebd as u64, 0x59787e2b93bc56f7 as u64, 0x8bfbea76c619ef36 as u64, 0x57eb4edb3c55b65a as u64,
+0xaefae51477a06b03 as u64, 0xede622920b6b23f1 as u64, 0xdab99e59958885c4 as u64, 0xe95fab368e45eced as u64,
+0x88b402f7fd75539b as u64, 0x11dbcb0218ebb414 as u64, 0xaae103b5fcd2a881 as u64, 0xd652bdc29f26a119 as u64,
+0xd59944a37c0752a2 as u64, 0x4be76d3346f0495f as u64, 0x857fcae62d8493a5 as u64, 0x6f70a4400c562ddb as u64,
+0xa6dfbd9fb8e5b88e as u64, 0xcb4ccd500f6bb952 as u64, 0xd097ad07a71f26b2 as u64, 0x7e2000a41346a7a7 as u64,
+0x825ecc24c873782f as u64, 0x8ed400668c0c28c8 as u64, 0xa2f67f2dfa90563b as u64, 0x728900802f0f32fa as u64,
+0xcbb41ef979346bca as u64, 0x4f2b40a03ad2ffb9 as u64, 0xfea126b7d78186bc as u64, 0xe2f610c84987bfa8 as u64,
+0x9f24b832e6b0f436 as u64, 0x0dd9ca7d2df4d7c9 as u64, 0xc6ede63fa05d3143 as u64, 0x91503d1c79720dbb as u64,
+0xf8a95fcf88747d94 as u64, 0x75a44c6397ce912a as u64, 0x9b69dbe1b548ce7c as u64, 0xc986afbe3ee11aba as u64,
+0xc24452da229b021b as u64, 0xfbe85badce996168 as u64, 0xf2d56790ab41c2a2 as u64, 0xfae27299423fb9c3 as u64,
+0x97c560ba6b0919a5 as u64, 0xdccd879fc967d41a as u64, 0xbdb6b8e905cb600f as u64, 0x5400e987bbc1c920 as u64,
+0xed246723473e3813 as u64, 0x290123e9aab23b68 as u64, 0x9436c0760c86e30b as u64, 0xf9a0b6720aaf6521 as u64,
+0xb94470938fa89bce as u64, 0xf808e40e8d5b3e69 as u64, 0xe7958cb87392c2c2 as u64, 0xb60b1d1230b20e04 as u64,
+0x90bd77f3483bb9b9 as u64, 0xb1c6f22b5e6f48c2 as u64, 0xb4ecd5f01a4aa828 as u64, 0x1e38aeb6360b1af3 as u64,
+0xe2280b6c20dd5232 as u64, 0x25c6da63c38de1b0 as u64, 0x8d590723948a535f as u64, 0x579c487e5a38ad0e as u64,
+0xb0af48ec79ace837 as u64, 0x2d835a9df0c6d851 as u64, 0xdcdb1b2798182244 as u64, 0xf8e431456cf88e65 as u64,
+0x8a08f0f8bf0f156b as u64, 0x1b8e9ecb641b58ff as u64, 0xac8b2d36eed2dac5 as u64, 0xe272467e3d222f3f as u64,
+0xd7adf884aa879177 as u64, 0x5b0ed81dcc6abb0f as u64, 0x86ccbb52ea94baea as u64, 0x98e947129fc2b4e9 as u64,
+0xa87fea27a539e9a5 as u64, 0x3f2398d747b36224 as u64, 0xd29fe4b18e88640e as u64, 0x8eec7f0d19a03aad as u64,
+0x83a3eeeef9153e89 as u64, 0x1953cf68300424ac as u64, 0xa48ceaaab75a8e2b as u64, 0x5fa8c3423c052dd7 as u64,
+0xcdb02555653131b6 as u64, 0x3792f412cb06794d as u64, 0x808e17555f3ebf11 as u64, 0xe2bbd88bbee40bd0 as u64,
+0xa0b19d2ab70e6ed6 as u64, 0x5b6aceaeae9d0ec4 as u64, 0xc8de047564d20a8b as u64, 0xf245825a5a445275 as u64,
+0xfb158592be068d2e as u64, 0xeed6e2f0f0d56712 as u64, 0x9ced737bb6c4183d as u64, 0x55464dd69685606b as u64,
+0xc428d05aa4751e4c as u64, 0xaa97e14c3c26b886 as u64, 0xf53304714d9265df as u64, 0xd53dd99f4b3066a8 as u64,
+0x993fe2c6d07b7fab as u64, 0xe546a8038efe4029 as u64, 0xbf8fdb78849a5f96 as u64, 0xde98520472bdd033 as u64,
+0xef73d256a5c0f77c as u64, 0x963e66858f6d4440 as u64, 0x95a8637627989aad as u64, 0xdde7001379a44aa8 as u64,
+0xbb127c53b17ec159 as u64, 0x5560c018580d5d52 as u64, 0xe9d71b689dde71af as u64, 0xaab8f01e6e10b4a6 as u64,
+0x9226712162ab070d as u64, 0xcab3961304ca70e8 as u64, 0xb6b00d69bb55c8d1 as u64, 0x3d607b97c5fd0d22 as u64,
+0xe45c10c42a2b3b05 as u64, 0x8cb89a7db77c506a as u64, 0x8eb98a7a9a5b04e3 as u64, 0x77f3608e92adb242 as u64,
+0xb267ed1940f1c61c as u64, 0x55f038b237591ed3 as u64, 0xdf01e85f912e37a3 as u64, 0x6b6c46dec52f6688 as u64,
+0x8b61313bbabce2c6 as u64, 0x2323ac4b3b3da015 as u64, 0xae397d8aa96c1b77 as u64, 0xabec975e0a0d081a as u64,
+0xd9c7dced53c72255 as u64, 0x96e7bd358c904a21 as u64, 0x881cea14545c7575 as u64, 0x7e50d64177da2e54 as u64,
+0xaa242499697392d2 as u64, 0xdde50bd1d5d0b9e9 as u64, 0xd4ad2dbfc3d07787 as u64, 0x955e4ec64b44e864 as u64,
+0x84ec3c97da624ab4 as u64, 0xbd5af13bef0b113e as u64, 0xa6274bbdd0fadd61 as u64, 0xecb1ad8aeacdd58e as u64,
+0xcfb11ead453994ba as u64, 0x67de18eda5814af2 as u64, 0x81ceb32c4b43fcf4 as u64, 0x80eacf948770ced7 as u64,
+0xa2425ff75e14fc31 as u64, 0xa1258379a94d028d as u64, 0xcad2f7f5359a3b3e as u64, 0x096ee45813a04330 as u64,
+0xfd87b5f28300ca0d as u64, 0x8bca9d6e188853fc as u64, 0x9e74d1b791e07e48 as u64, 0x775ea264cf55347d as u64,
+0xc612062576589dda as u64, 0x95364afe032a819d as u64, 0xf79687aed3eec551 as u64, 0x3a83ddbd83f52204 as u64,
+0x9abe14cd44753b52 as u64, 0xc4926a9672793542 as u64, 0xc16d9a0095928a27 as u64, 0x75b7053c0f178293 as u64,
+0xf1c90080baf72cb1 as u64, 0x5324c68b12dd6338 as u64, 0x971da05074da7bee as u64, 0xd3f6fc16ebca5e03 as u64,
+0xbce5086492111aea as u64, 0x88f4bb1ca6bcf584 as u64, 0xec1e4a7db69561a5 as u64, 0x2b31e9e3d06c32e5 as u64,
+0x9392ee8e921d5d07 as u64, 0x3aff322e62439fcf as u64, 0xb877aa3236a4b449 as u64, 0x09befeb9fad487c2 as u64,
+0xe69594bec44de15b as u64, 0x4c2ebe687989a9b3 as u64, 0x901d7cf73ab0acd9 as u64, 0x0f9d37014bf60a10 as u64,
+0xb424dc35095cd80f as u64, 0x538484c19ef38c94 as u64, 0xe12e13424bb40e13 as u64, 0x2865a5f206b06fb9 as u64,
+0x8cbccc096f5088cb as u64, 0xf93f87b7442e45d3 as u64, 0xafebff0bcb24aafe as u64, 0xf78f69a51539d748 as u64,
+0xdbe6fecebdedd5be as u64, 0xb573440e5a884d1b as u64, 0x89705f4136b4a597 as u64, 0x31680a88f8953030 as u64,
+0xabcc77118461cefc as u64, 0xfdc20d2b36ba7c3d as u64, 0xd6bf94d5e57a42bc as u64, 0x3d32907604691b4c as u64,
+0x8637bd05af6c69b5 as u64, 0xa63f9a49c2c1b10f as u64, 0xa7c5ac471b478423 as u64, 0x0fcf80dc33721d53 as u64,
+0xd1b71758e219652b as u64, 0xd3c36113404ea4a8 as u64, 0x83126e978d4fdf3b as u64, 0x645a1cac083126e9 as u64,
+0xa3d70a3d70a3d70a as u64, 0x3d70a3d70a3d70a3 as u64, 0xcccccccccccccccc as u64, 0xcccccccccccccccc as u64,
+0x8000000000000000 as u64, 0x0000000000000000 as u64, 0xa000000000000000 as u64, 0x0000000000000000 as u64,
+0xc800000000000000 as u64, 0x0000000000000000 as u64, 0xfa00000000000000 as u64, 0x0000000000000000 as u64,
+0x9c40000000000000 as u64, 0x0000000000000000 as u64, 0xc350000000000000 as u64, 0x0000000000000000 as u64,
+0xf424000000000000 as u64, 0x0000000000000000 as u64, 0x9896800000000000 as u64, 0x0000000000000000 as u64,
+0xbebc200000000000 as u64, 0x0000000000000000 as u64, 0xee6b280000000000 as u64, 0x0000000000000000 as u64,
+0x9502f90000000000 as u64, 0x0000000000000000 as u64, 0xba43b74000000000 as u64, 0x0000000000000000 as u64,
+0xe8d4a51000000000 as u64, 0x0000000000000000 as u64, 0x9184e72a00000000 as u64, 0x0000000000000000 as u64,
+0xb5e620f480000000 as u64, 0x0000000000000000 as u64, 0xe35fa931a0000000 as u64, 0x0000000000000000 as u64,
+0x8e1bc9bf04000000 as u64, 0x0000000000000000 as u64, 0xb1a2bc2ec5000000 as u64, 0x0000000000000000 as u64,
+0xde0b6b3a76400000 as u64, 0x0000000000000000 as u64, 0x8ac7230489e80000 as u64, 0x0000000000000000 as u64,
+0xad78ebc5ac620000 as u64, 0x0000000000000000 as u64, 0xd8d726b7177a8000 as u64, 0x0000000000000000 as u64,
+0x878678326eac9000 as u64, 0x0000000000000000 as u64, 0xa968163f0a57b400 as u64, 0x0000000000000000 as u64,
+0xd3c21bcecceda100 as u64, 0x0000000000000000 as u64, 0x84595161401484a0 as u64, 0x0000000000000000 as u64,
+0xa56fa5b99019a5c8 as u64, 0x0000000000000000 as u64, 0xcecb8f27f4200f3a as u64, 0x0000000000000000 as u64,
+0x813f3978f8940984 as u64, 0x4000000000000000 as u64, 0xa18f07d736b90be5 as u64, 0x5000000000000000 as u64,
+0xc9f2c9cd04674ede as u64, 0xa400000000000000 as u64, 0xfc6f7c4045812296 as u64, 0x4d00000000000000 as u64,
+0x9dc5ada82b70b59d as u64, 0xf020000000000000 as u64, 0xc5371912364ce305 as u64, 0x6c28000000000000 as u64,
+0xf684df56c3e01bc6 as u64, 0xc732000000000000 as u64, 0x9a130b963a6c115c as u64, 0x3c7f400000000000 as u64,
+0xc097ce7bc90715b3 as u64, 0x4b9f100000000000 as u64, 0xf0bdc21abb48db20 as u64, 0x1e86d40000000000 as u64,
+0x96769950b50d88f4 as u64, 0x1314448000000000 as u64, 0xbc143fa4e250eb31 as u64, 0x17d955a000000000 as u64,
+0xeb194f8e1ae525fd as u64, 0x5dcfab0800000000 as u64, 0x92efd1b8d0cf37be as u64, 0x5aa1cae500000000 as u64,
+0xb7abc627050305ad as u64, 0xf14a3d9e40000000 as u64, 0xe596b7b0c643c719 as u64, 0x6d9ccd05d0000000 as u64,
+0x8f7e32ce7bea5c6f as u64, 0xe4820023a2000000 as u64, 0xb35dbf821ae4f38b as u64, 0xdda2802c8a800000 as u64,
+0xe0352f62a19e306e as u64, 0xd50b2037ad200000 as u64, 0x8c213d9da502de45 as u64, 0x4526f422cc340000 as u64,
+0xaf298d050e4395d6 as u64, 0x9670b12b7f410000 as u64, 0xdaf3f04651d47b4c as u64, 0x3c0cdd765f114000 as u64,
+0x88d8762bf324cd0f as u64, 0xa5880a69fb6ac800 as u64, 0xab0e93b6efee0053 as u64, 0x8eea0d047a457a00 as u64,
+0xd5d238a4abe98068 as u64, 0x72a4904598d6d880 as u64, 0x85a36366eb71f041 as u64, 0x47a6da2b7f864750 as u64,
+0xa70c3c40a64e6c51 as u64, 0x999090b65f67d924 as u64, 0xd0cf4b50cfe20765 as u64, 0xfff4b4e3f741cf6d as u64,
+0x82818f1281ed449f as u64, 0xbff8f10e7a8921a4 as u64, 0xa321f2d7226895c7 as u64, 0xaff72d52192b6a0d as u64,
+0xcbea6f8ceb02bb39 as u64, 0x9bf4f8a69f764490 as u64, 0xfee50b7025c36a08 as u64, 0x02f236d04753d5b4 as u64,
+0x9f4f2726179a2245 as u64, 0x01d762422c946590 as u64, 0xc722f0ef9d80aad6 as u64, 0x424d3ad2b7b97ef5 as u64,
+0xf8ebad2b84e0d58b as u64, 0xd2e0898765a7deb2 as u64, 0x9b934c3b330c8577 as u64, 0x63cc55f49f88eb2f as u64,
+0xc2781f49ffcfa6d5 as u64, 0x3cbf6b71c76b25fb as u64, 0xf316271c7fc3908a as u64, 0x8bef464e3945ef7a as u64,
+0x97edd871cfda3a56 as u64, 0x97758bf0e3cbb5ac as u64, 0xbde94e8e43d0c8ec as u64, 0x3d52eeed1cbea317 as u64,
+0xed63a231d4c4fb27 as u64, 0x4ca7aaa863ee4bdd as u64, 0x945e455f24fb1cf8 as u64, 0x8fe8caa93e74ef6a as u64,
+0xb975d6b6ee39e436 as u64, 0xb3e2fd538e122b44 as u64, 0xe7d34c64a9c85d44 as u64, 0x60dbbca87196b616 as u64,
+0x90e40fbeea1d3a4a as u64, 0xbc8955e946fe31cd as u64, 0xb51d13aea4a488dd as u64, 0x6babab6398bdbe41 as u64,
+0xe264589a4dcdab14 as u64, 0xc696963c7eed2dd1 as u64, 0x8d7eb76070a08aec as u64, 0xfc1e1de5cf543ca2 as u64,
+0xb0de65388cc8ada8 as u64, 0x3b25a55f43294bcb as u64, 0xdd15fe86affad912 as u64, 0x49ef0eb713f39ebe as u64,
+0x8a2dbf142dfcc7ab as u64, 0x6e3569326c784337 as u64, 0xacb92ed9397bf996 as u64, 0x49c2c37f07965404 as u64,
+0xd7e77a8f87daf7fb as u64, 0xdc33745ec97be906 as u64, 0x86f0ac99b4e8dafd as u64, 0x69a028bb3ded71a3 as u64,
+0xa8acd7c0222311bc as u64, 0xc40832ea0d68ce0c as u64, 0xd2d80db02aabd62b as u64, 0xf50a3fa490c30190 as u64,
+0x83c7088e1aab65db as u64, 0x792667c6da79e0fa as u64, 0xa4b8cab1a1563f52 as u64, 0x577001b891185938 as u64,
+0xcde6fd5e09abcf26 as u64, 0xed4c0226b55e6f86 as u64, 0x80b05e5ac60b6178 as u64, 0x544f8158315b05b4 as u64,
+0xa0dc75f1778e39d6 as u64, 0x696361ae3db1c721 as u64, 0xc913936dd571c84c as u64, 0x03bc3a19cd1e38e9 as u64,
+0xfb5878494ace3a5f as u64, 0x04ab48a04065c723 as u64, 0x9d174b2dcec0e47b as u64, 0x62eb0d64283f9c76 as u64,
+0xc45d1df942711d9a as u64, 0x3ba5d0bd324f8394 as u64, 0xf5746577930d6500 as u64, 0xca8f44ec7ee36479 as u64,
+0x9968bf6abbe85f20 as u64, 0x7e998b13cf4e1ecb as u64, 0xbfc2ef456ae276e8 as u64, 0x9e3fedd8c321a67e as u64,
+0xefb3ab16c59b14a2 as u64, 0xc5cfe94ef3ea101e as u64, 0x95d04aee3b80ece5 as u64, 0xbba1f1d158724a12 as u64,
+0xbb445da9ca61281f as u64, 0x2a8a6e45ae8edc97 as u64, 0xea1575143cf97226 as u64, 0xf52d09d71a3293bd as u64,
+0x924d692ca61be758 as u64, 0x593c2626705f9c56 as u64, 0xb6e0c377cfa2e12e as u64, 0x6f8b2fb00c77836c as u64,
+0xe498f455c38b997a as u64, 0x0b6dfb9c0f956447 as u64, 0x8edf98b59a373fec as u64, 0x4724bd4189bd5eac as u64,
+0xb2977ee300c50fe7 as u64, 0x58edec91ec2cb657 as u64, 0xdf3d5e9bc0f653e1 as u64, 0x2f2967b66737e3ed as u64,
+0x8b865b215899f46c as u64, 0xbd79e0d20082ee74 as u64, 0xae67f1e9aec07187 as u64, 0xecd8590680a3aa11 as u64,
+0xda01ee641a708de9 as u64, 0xe80e6f4820cc9495 as u64, 0x884134fe908658b2 as u64, 0x3109058d147fdcdd as u64,
+0xaa51823e34a7eede as u64, 0xbd4b46f0599fd415 as u64, 0xd4e5e2cdc1d1ea96 as u64, 0x6c9e18ac7007c91a as u64,
+0x850fadc09923329e as u64, 0x03e2cf6bc604ddb0 as u64, 0xa6539930bf6bff45 as u64, 0x84db8346b786151c as u64,
+0xcfe87f7cef46ff16 as u64, 0xe612641865679a63 as u64, 0x81f14fae158c5f6e as u64, 0x4fcb7e8f3f60c07e as u64,
+0xa26da3999aef7749 as u64, 0xe3be5e330f38f09d as u64, 0xcb090c8001ab551c as u64, 0x5cadf5bfd3072cc5 as u64,
+0xfdcb4fa002162a63 as u64, 0x73d9732fc7c8f7f6 as u64, 0x9e9f11c4014dda7e as u64, 0x2867e7fddcdd9afa as u64,
+0xc646d63501a1511d as u64, 0xb281e1fd541501b8 as u64, 0xf7d88bc24209a565 as u64, 0x1f225a7ca91a4226 as u64,
+0x9ae757596946075f as u64, 0x3375788de9b06958 as u64, 0xc1a12d2fc3978937 as u64, 0x0052d6b1641c83ae as u64,
+0xf209787bb47d6b84 as u64, 0xc0678c5dbd23a49a as u64, 0x9745eb4d50ce6332 as u64, 0xf840b7ba963646e0 as u64,
+0xbd176620a501fbff as u64, 0xb650e5a93bc3d898 as u64, 0xec5d3fa8ce427aff as u64, 0xa3e51f138ab4cebe as u64,
+0x93ba47c980e98cdf as u64, 0xc66f336c36b10137 as u64, 0xb8a8d9bbe123f017 as u64, 0xb80b0047445d4184 as u64,
+0xe6d3102ad96cec1d as u64, 0xa60dc059157491e5 as u64, 0x9043ea1ac7e41392 as u64, 0x87c89837ad68db2f as u64,
+0xb454e4a179dd1877 as u64, 0x29babe4598c311fb as u64, 0xe16a1dc9d8545e94 as u64, 0xf4296dd6fef3d67a as u64,
+0x8ce2529e2734bb1d as u64, 0x1899e4a65f58660c as u64, 0xb01ae745b101e9e4 as u64, 0x5ec05dcff72e7f8f as u64,
+0xdc21a1171d42645d as u64, 0x76707543f4fa1f73 as u64, 0x899504ae72497eba as u64, 0x6a06494a791c53a8 as u64,
+0xabfa45da0edbde69 as u64, 0x0487db9d17636892 as u64, 0xd6f8d7509292d603 as u64, 0x45a9d2845d3c42b6 as u64,
+0x865b86925b9bc5c2 as u64, 0x0b8a2392ba45a9b2 as u64, 0xa7f26836f282b732 as u64, 0x8e6cac7768d7141e as u64,
+0xd1ef0244af2364ff as u64, 0x3207d795430cd926 as u64, 0x8335616aed761f1f as u64, 0x7f44e6bd49e807b8 as u64,
+0xa402b9c5a8d3a6e7 as u64, 0x5f16206c9c6209a6 as u64, 0xcd036837130890a1 as u64, 0x36dba887c37a8c0f as u64,
+0x802221226be55a64 as u64, 0xc2494954da2c9789 as u64, 0xa02aa96b06deb0fd as u64, 0xf2db9baa10b7bd6c as u64,
+0xc83553c5c8965d3d as u64, 0x6f92829494e5acc7 as u64, 0xfa42a8b73abbf48c as u64, 0xcb772339ba1f17f9 as u64,
+0x9c69a97284b578d7 as u64, 0xff2a760414536efb as u64, 0xc38413cf25e2d70d as u64, 0xfef5138519684aba as u64,
+0xf46518c2ef5b8cd1 as u64, 0x7eb258665fc25d69 as u64, 0x98bf2f79d5993802 as u64, 0xef2f773ffbd97a61 as u64,
+0xbeeefb584aff8603 as u64, 0xaafb550ffacfd8fa as u64, 0xeeaaba2e5dbf6784 as u64, 0x95ba2a53f983cf38 as u64,
+0x952ab45cfa97a0b2 as u64, 0xdd945a747bf26183 as u64, 0xba756174393d88df as u64, 0x94f971119aeef9e4 as u64,
+0xe912b9d1478ceb17 as u64, 0x7a37cd5601aab85d as u64, 0x91abb422ccb812ee as u64, 0xac62e055c10ab33a as u64,
+0xb616a12b7fe617aa as u64, 0x577b986b314d6009 as u64, 0xe39c49765fdf9d94 as u64, 0xed5a7e85fda0b80b as u64,
+0x8e41ade9fbebc27d as u64, 0x14588f13be847307 as u64, 0xb1d219647ae6b31c as u64, 0x596eb2d8ae258fc8 as u64,
+0xde469fbd99a05fe3 as u64, 0x6fca5f8ed9aef3bb as u64, 0x8aec23d680043bee as u64, 0x25de7bb9480d5854 as u64,
+0xada72ccc20054ae9 as u64, 0xaf561aa79a10ae6a as u64, 0xd910f7ff28069da4 as u64, 0x1b2ba1518094da04 as u64,
+0x87aa9aff79042286 as u64, 0x90fb44d2f05d0842 as u64, 0xa99541bf57452b28 as u64, 0x353a1607ac744a53 as u64,
+0xd3fa922f2d1675f2 as u64, 0x42889b8997915ce8 as u64, 0x847c9b5d7c2e09b7 as u64, 0x69956135febada11 as u64,
+0xa59bc234db398c25 as u64, 0x43fab9837e699095 as u64, 0xcf02b2c21207ef2e as u64, 0x94f967e45e03f4bb as u64,
+0x8161afb94b44f57d as u64, 0x1d1be0eebac278f5 as u64, 0xa1ba1ba79e1632dc as u64, 0x6462d92a69731732 as u64,
+0xca28a291859bbf93 as u64, 0x7d7b8f7503cfdcfe as u64, 0xfcb2cb35e702af78 as u64, 0x5cda735244c3d43e as u64,
+0x9defbf01b061adab as u64, 0x3a0888136afa64a7 as u64, 0xc56baec21c7a1916 as u64, 0x088aaa1845b8fdd0 as u64,
+0xf6c69a72a3989f5b as u64, 0x8aad549e57273d45 as u64, 0x9a3c2087a63f6399 as u64, 0x36ac54e2f678864b as u64,
+0xc0cb28a98fcf3c7f as u64, 0x84576a1bb416a7dd as u64, 0xf0fdf2d3f3c30b9f as u64, 0x656d44a2a11c51d5 as u64,
+0x969eb7c47859e743 as u64, 0x9f644ae5a4b1b325 as u64, 0xbc4665b596706114 as u64, 0x873d5d9f0dde1fee as u64,
+0xeb57ff22fc0c7959 as u64, 0xa90cb506d155a7ea as u64, 0x9316ff75dd87cbd8 as u64, 0x09a7f12442d588f2 as u64,
+0xb7dcbf5354e9bece as u64, 0x0c11ed6d538aeb2f as u64, 0xe5d3ef282a242e81 as u64, 0x8f1668c8a86da5fa as u64,
+0x8fa475791a569d10 as u64, 0xf96e017d694487bc as u64, 0xb38d92d760ec4455 as u64, 0x37c981dcc395a9ac as u64,
+0xe070f78d3927556a as u64, 0x85bbe253f47b1417 as u64, 0x8c469ab843b89562 as u64, 0x93956d7478ccec8e as u64,
+0xaf58416654a6babb as u64, 0x387ac8d1970027b2 as u64, 0xdb2e51bfe9d0696a as u64, 0x06997b05fcc0319e as u64,
+0x88fcf317f22241e2 as u64, 0x441fece3bdf81f03 as u64, 0xab3c2fddeeaad25a as u64, 0xd527e81cad7626c3 as u64,
+0xd60b3bd56a5586f1 as u64, 0x8a71e223d8d3b074 as u64, 0x85c7056562757456 as u64, 0xf6872d5667844e49 as u64,
+0xa738c6bebb12d16c as u64, 0xb428f8ac016561db as u64, 0xd106f86e69d785c7 as u64, 0xe13336d701beba52 as u64,
+0x82a45b450226b39c as u64, 0xecc0024661173473 as u64, 0xa34d721642b06084 as u64, 0x27f002d7f95d0190 as u64,
+0xcc20ce9bd35c78a5 as u64, 0x31ec038df7b441f4 as u64, 0xff290242c83396ce as u64, 0x7e67047175a15271 as u64,
+0x9f79a169bd203e41 as u64, 0x0f0062c6e984d386 as u64, 0xc75809c42c684dd1 as u64, 0x52c07b78a3e60868 as u64,
+0xf92e0c3537826145 as u64, 0xa7709a56ccdf8a82 as u64, 0x9bbcc7a142b17ccb as u64, 0x88a66076400bb691 as u64,
+0xc2abf989935ddbfe as u64, 0x6acff893d00ea435 as u64, 0xf356f7ebf83552fe as u64, 0x0583f6b8c4124d43 as u64,
+0x98165af37b2153de as u64, 0xc3727a337a8b704a as u64, 0xbe1bf1b059e9a8d6 as u64, 0x744f18c0592e4c5c as u64,
+0xeda2ee1c7064130c as u64, 0x1162def06f79df73 as u64, 0x9485d4d1c63e8be7 as u64, 0x8addcb5645ac2ba8 as u64,
+0xb9a74a0637ce2ee1 as u64, 0x6d953e2bd7173692 as u64, 0xe8111c87c5c1ba99 as u64, 0xc8fa8db6ccdd0437 as u64,
+0x910ab1d4db9914a0 as u64, 0x1d9c9892400a22a2 as u64, 0xb54d5e4a127f59c8 as u64, 0x2503beb6d00cab4b as u64,
+0xe2a0b5dc971f303a as u64, 0x2e44ae64840fd61d as u64, 0x8da471a9de737e24 as u64, 0x5ceaecfed289e5d2 as u64,
+0xb10d8e1456105dad as u64, 0x7425a83e872c5f47 as u64, 0xdd50f1996b947518 as u64, 0xd12f124e28f77719 as u64,
+0x8a5296ffe33cc92f as u64, 0x82bd6b70d99aaa6f as u64, 0xace73cbfdc0bfb7b as u64, 0x636cc64d1001550b as u64,
+0xd8210befd30efa5a as u64, 0x3c47f7e05401aa4e as u64, 0x8714a775e3e95c78 as u64, 0x65acfaec34810a71 as u64,
+0xa8d9d1535ce3b396 as u64, 0x7f1839a741a14d0d as u64, 0xd31045a8341ca07c as u64, 0x1ede48111209a050 as u64,
+0x83ea2b892091e44d as u64, 0x934aed0aab460432 as u64, 0xa4e4b66b68b65d60 as u64, 0xf81da84d5617853f as u64,
+0xce1de40642e3f4b9 as u64, 0x36251260ab9d668e as u64, 0x80d2ae83e9ce78f3 as u64, 0xc1d72b7c6b426019 as u64,
+0xa1075a24e4421730 as u64, 0xb24cf65b8612f81f as u64, 0xc94930ae1d529cfc as u64, 0xdee033f26797b627 as u64,
+0xfb9b7cd9a4a7443c as u64, 0x169840ef017da3b1 as u64, 0x9d412e0806e88aa5 as u64, 0x8e1f289560ee864e as u64,
+0xc491798a08a2ad4e as u64, 0xf1a6f2bab92a27e2 as u64, 0xf5b5d7ec8acb58a2 as u64, 0xae10af696774b1db as u64,
+0x9991a6f3d6bf1765 as u64, 0xacca6da1e0a8ef29 as u64, 0xbff610b0cc6edd3f as u64, 0x17fd090a58d32af3 as u64,
+0xeff394dcff8a948e as u64, 0xddfc4b4cef07f5b0 as u64, 0x95f83d0a1fb69cd9 as u64, 0x4abdaf101564f98e as u64,
+0xbb764c4ca7a4440f as u64, 0x9d6d1ad41abe37f1 as u64, 0xea53df5fd18d5513 as u64, 0x84c86189216dc5ed as u64,
+0x92746b9be2f8552c as u64, 0x32fd3cf5b4e49bb4 as u64, 0xb7118682dbb66a77 as u64, 0x3fbc8c33221dc2a1 as u64,
+0xe4d5e82392a40515 as u64, 0x0fabaf3feaa5334a as u64, 0x8f05b1163ba6832d as u64, 0x29cb4d87f2a7400e as u64,
+0xb2c71d5bca9023f8 as u64, 0x743e20e9ef511012 as u64, 0xdf78e4b2bd342cf6 as u64, 0x914da9246b255416 as u64,
+0x8bab8eefb6409c1a as u64, 0x1ad089b6c2f7548e as u64, 0xae9672aba3d0c320 as u64, 0xa184ac2473b529b1 as u64,
+0xda3c0f568cc4f3e8 as u64, 0xc9e5d72d90a2741e as u64, 0x8865899617fb1871 as u64, 0x7e2fa67c7a658892 as u64,
+0xaa7eebfb9df9de8d as u64, 0xddbb901b98feeab7 as u64, 0xd51ea6fa85785631 as u64, 0x552a74227f3ea565 as u64,
+0x8533285c936b35de as u64, 0xd53a88958f87275f as u64, 0xa67ff273b8460356 as u64, 0x8a892abaf368f137 as u64,
+0xd01fef10a657842c as u64, 0x2d2b7569b0432d85 as u64, 0x8213f56a67f6b29b as u64, 0x9c3b29620e29fc73 as u64,
+0xa298f2c501f45f42 as u64, 0x8349f3ba91b47b8f as u64, 0xcb3f2f7642717713 as u64, 0x241c70a936219a73 as u64,
+0xfe0efb53d30dd4d7 as u64, 0xed238cd383aa0110 as u64, 0x9ec95d1463e8a506 as u64, 0xf4363804324a40aa as u64,
+0xc67bb4597ce2ce48 as u64, 0xb143c6053edcd0d5 as u64, 0xf81aa16fdc1b81da as u64, 0xdd94b7868e94050a as u64,
+0x9b10a4e5e9913128 as u64, 0xca7cf2b4191c8326 as u64, 0xc1d4ce1f63f57d72 as u64, 0xfd1c2f611f63a3f0 as u64,
+0xf24a01a73cf2dccf as u64, 0xbc633b39673c8cec as u64, 0x976e41088617ca01 as u64, 0xd5be0503e085d813 as u64,
+0xbd49d14aa79dbc82 as u64, 0x4b2d8644d8a74e18 as u64, 0xec9c459d51852ba2 as u64, 0xddf8e7d60ed1219e as u64,
+0x93e1ab8252f33b45 as u64, 0xcabb90e5c942b503 as u64, 0xb8da1662e7b00a17 as u64, 0x3d6a751f3b936243 as u64,
+0xe7109bfba19c0c9d as u64, 0x0cc512670a783ad4 as u64, 0x906a617d450187e2 as u64, 0x27fb2b80668b24c5 as u64,
+0xb484f9dc9641e9da as u64, 0xb1f9f660802dedf6 as u64, 0xe1a63853bbd26451 as u64, 0x5e7873f8a0396973 as u64,
+0x8d07e33455637eb2 as u64, 0xdb0b487b6423e1e8 as u64, 0xb049dc016abc5e5f as u64, 0x91ce1a9a3d2cda62 as u64,
+0xdc5c5301c56b75f7 as u64, 0x7641a140cc7810fb as u64, 0x89b9b3e11b6329ba as u64, 0xa9e904c87fcb0a9d as u64,
+0xac2820d9623bf429 as u64, 0x546345fa9fbdcd44 as u64, 0xd732290fbacaf133 as u64, 0xa97c177947ad4095 as u64,
+0x867f59a9d4bed6c0 as u64, 0x49ed8eabcccc485d as u64, 0xa81f301449ee8c70 as u64, 0x5c68f256bfff5a74 as u64,
+0xd226fc195c6a2f8c as u64, 0x73832eec6fff3111 as u64, 0x83585d8fd9c25db7 as u64, 0xc831fd53c5ff7eab as u64,
+0xa42e74f3d032f525 as u64, 0xba3e7ca8b77f5e55 as u64, 0xcd3a1230c43fb26f as u64, 0x28ce1bd2e55f35eb as u64,
+0x80444b5e7aa7cf85 as u64, 0x7980d163cf5b81b3 as u64, 0xa0555e361951c366 as u64, 0xd7e105bcc332621f as u64,
+0xc86ab5c39fa63440 as u64, 0x8dd9472bf3fefaa7 as u64, 0xfa856334878fc150 as u64, 0xb14f98f6f0feb951 as u64,
+0x9c935e00d4b9d8d2 as u64, 0x6ed1bf9a569f33d3 as u64, 0xc3b8358109e84f07 as u64, 0x0a862f80ec4700c8 as u64,
+0xf4a642e14c6262c8 as u64, 0xcd27bb612758c0fa as u64, 0x98e7e9cccfbd7dbd as u64, 0x8038d51cb897789c as u64,
+0xbf21e44003acdd2c as u64, 0xe0470a63e6bd56c3 as u64, 0xeeea5d5004981478 as u64, 0x1858ccfce06cac74 as u64,
+0x95527a5202df0ccb as u64, 0x0f37801e0c43ebc8 as u64, 0xbaa718e68396cffd as u64, 0xd30560258f54e6ba as u64,
+0xe950df20247c83fd as u64, 0x47c6b82ef32a2069 as u64, 0x91d28b7416cdd27e as u64, 0x4cdc331d57fa5441 as u64,
+0xb6472e511c81471d as u64, 0xe0133fe4adf8e952 as u64, 0xe3d8f9e563a198e5 as u64, 0x58180fddd97723a6 as u64,
+0x8e679c2f5e44ff8f as u64, 0x570f09eaa7ea7648 as u64, 0xb201833b35d63f73 as u64, 0x2cd2cc6551e513da as u64,
+0xde81e40a034bcf4f as u64, 0xf8077f7ea65e58d1 as u64, 0x8b112e86420f6191 as u64, 0xfb04afaf27faf782 as u64,
+0xadd57a27d29339f6 as u64, 0x79c5db9af1f9b563 as u64, 0xd94ad8b1c7380874 as u64, 0x18375281ae7822bc as u64,
+0x87cec76f1c830548 as u64, 0x8f2293910d0b15b5 as u64, 0xa9c2794ae3a3c69a as u64, 0xb2eb3875504ddb22 as u64,
+0xd433179d9c8cb841 as u64, 0x5fa60692a46151eb as u64, 0x849feec281d7f328 as u64, 0xdbc7c41ba6bcd333 as u64,
+0xa5c7ea73224deff3 as u64, 0x12b9b522906c0800 as u64, 0xcf39e50feae16bef as u64, 0xd768226b34870a00 as u64,
+0x81842f29f2cce375 as u64, 0xe6a1158300d46640 as u64, 0xa1e53af46f801c53 as u64, 0x60495ae3c1097fd0 as u64,
+0xca5e89b18b602368 as u64, 0x385bb19cb14bdfc4 as u64, 0xfcf62c1dee382c42 as u64, 0x46729e03dd9ed7b5 as u64,
+0x9e19db92b4e31ba9 as u64, 0x6c07a2c26a8346d1 as u64
+]
 @en "core"
 @fa "هسته"
 package core
@@ -424638,7 +425428,7 @@ std/conv/numfmt/numfmt.salam0
 1
 117
 std/mem/mem.salam2
-1713
+2413
 numfmt_BN_CAP27
 const numfmt_BN_CAP = 264;
 15
@@ -424689,8 +425479,29 @@ const numfmt_TWO52 = 4503599627370496n;
 12
 numfmt_TWO5340
 const numfmt_TWO53 = 9007199254740992n;
+11
+numfmt__F10251
+const numfmt__F10 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 1e+17, 1e+18, 1e+19, 1e+20, 1e+21, 1e+22];
+15
+numfmt_POW5_MIN32
+const numfmt_POW5_MIN = (-342);
+15
+numfmt_POW5_MAX29
+const numfmt_POW5_MAX = 324;
+12
+numfmt_LOW3234
+const numfmt_LOW32 = 4294967295n;
+16
+numfmt_FRAC_MASK44
+const numfmt_FRAC_MASK = 4503599627370495n;
+17
+numfmt_HIDDEN_BIT45
+const numfmt_HIDDEN_BIT = 4503599627370496n;
+12
+numfmt__POW529699
+const numfmt__POW5 = [17218479456385750618n, 1242899115359157055n, 10761549660241094136n, 5388497965526861063n, 13451937075301367670n, 6735622456908576329n, 16814921344126709587n, 17642900107990496220n, 10509325840079193492n, 8720969558280366185n, 13136657300098991865n, 10901211947850457732n, 16420821625123739831n, 18238200953240460069n, 10263013515702337394n, 18316404623416369399n, 12828766894627921743n, 13672133742415685941n, 16035958618284902179n, 12478481159592219522n, 10022474136428063862n, 5493207715531443249n, 12528092670535079827n, 16089881681269079869n, 15660115838168849784n, 15500666083158961933n, 9787572398855531115n, 9687916301974351208n, 12234465498569413894n, 7498209359040551106n, 15293081873211767368n, 149389661945913074n, 9558176170757354605n, 93368538716195671n, 11947720213446693256n, 4728396691822632493n, 14934650266808366570n, 5910495864778290617n, 9334156416755229106n, 8305745933913819539n, 11667695520944036383n, 1158810380537498616n, 14584619401180045478n, 15283571030954036982n, 18230774251475056848n, 9881091751837770420n, 11394233907171910530n, 6175682344898606512n, 14242792383964888162n, 16942974967978033949n, 17803490479956110203n, 11955346673117766628n, 11127181549972568877n, 5166248661484910190n, 13908976937465711096n, 11069496845283525642n, 17386221171832138870n, 13836871056604407053n, 10866388232395086794n, 4036358391950366504n, 13582985290493858492n, 14268820026792733938n, 16978731613117323115n, 17836025033490917422n, 10611707258198326947n, 8841672636718129437n, 13264634072747908684n, 6440404777470273892n, 16580792590934885855n, 8050505971837842365n, 10362995369334303659n, 11949095260039733334n, 12953744211667879574n, 10324683056622278764n, 16192180264584849468n, 3682481783923072647n, 10120112665365530917n, 11524923151806696212n, 12650140831706913647n, 571095884476206553n, 15812676039633642058n, 14548927910877421904n, 9882922524771026286n, 13704765962725776594n, 12353653155963782858n, 7907585416552444934n, 15442066444954728573n, 661109733835780360n, 9651291528096705358n, 2719036592861056677n, 12064114410120881697n, 12622167777931096654n, 15080143012651102122n, 1942651667131707105n, 9425089382906938826n, 5825843310384704845n, 11781361728633673532n, 16505676174835656864n, 14726702160792091916n, 2185351144835019464n, 18408377700990114895n, 2731688931043774330n, 11505236063118821809n, 8624834609543440812n, 14381545078898527261n, 15392729280356688919n, 17976931348623159077n, 5405853545163697437n, 11235582092889474423n, 5684501474941004850n, 14044477616111843029n, 2493940825248868159n, 17555597020139803786n, 7729112049988473103n, 10972248137587377366n, 9442381049670183593n, 13715310171984221708n, 2579604275232953683n, 17144137714980277135n, 3224505344041192104n, 10715086071862673209n, 8932844867666826921n, 13393857589828341511n, 15777742103010921555n, 16742321987285426889n, 15110491610336264040n, 10463951242053391806n, 2526528228819083169n, 13079939052566739757n, 12381532322878629770n, 16349923815708424697n, 1641857348316123500n, 10218702384817765435n, 12555375888766046947n, 12773377981022206794n, 11082533842530170780n, 15966722476277758493n, 4629795266307937667n, 9979201547673599058n, 5199465050656154994n, 12474001934591998822n, 15722703350174969551n, 15592502418239998528n, 10430007150863936130n, 9745314011399999080n, 6518754469289960081n, 12181642514249998850n, 8148443086612450102n, 15227053142812498563n, 962181821410786819n, 9516908214257811601n, 16742264702877599426n, 11896135267822264502n, 7092772823314835570n, 14870169084777830627n, 18089338065998320271n, 9293855677986144142n, 8999993282035256217n, 11617319597482680178n, 2026619565689294464n, 14521649496853350222n, 11756646493966393888n, 18152061871066687778n, 5472436080603216552n, 11345038669416679861n, 8031958568804398249n, 14181298336770849826n, 14651634229432885715n, 17726622920963562283n, 9091170749936331336n, 11079139325602226427n, 3376138709496513133n, 13848924157002783033n, 18055231442152805128n, 17311155196253478792n, 8733981247408842698n, 10819471997658424245n, 5458738279630526686n, 13524339997073030306n, 11435108867965546262n, 16905424996341287883n, 5070514048102157020n, 10565890622713304927n, 863228270850154185n, 13207363278391631158n, 14914093393844856443n, 16509204097989538948n, 9419244705451294746n, 10318252561243461842n, 15110399977761835024n, 12897815701554327303n, 9664627935347517973n, 16122269626942909129n, 7469098900757009562n, 10076418516839318205n, 16197401859041600736n, 12595523146049147757n, 6411694268519837208n, 15744403932561434696n, 12626303854077184414n, 9840252457850896685n, 7891439908798240259n, 12300315572313620856n, 14475985904425188227n, 15375394465392026070n, 18094982380531485284n, 9609621540870016294n, 6697677969404790399n, 12012026926087520367n, 17595469498610763806n, 15015033657609400459n, 17382650854836066854n, 9384396036005875287n, 8558313775058847832n, 11730495045007344109n, 6086206200396171886n, 14663118806259180136n, 12219443768922602761n, 18328898507823975170n, 15274304711153253452n, 11455561567389984481n, 14158126462898171311n, 14319451959237480602n, 3862600023340550427n, 17899314949046850752n, 14051622066030463842n, 11187071843154281720n, 8782263791269039901n, 13983839803942852150n, 10977829739086299876n, 17479799754928565188n, 4498915137003099037n, 10924874846830353242n, 12035193997481712706n, 13656093558537941553n, 5820620459997365075n, 17070116948172426941n, 11887461593424094248n, 10668823092607766838n, 9735506505103752857n, 13336028865759708548n, 2946011094524915263n, 16670036082199635685n, 3682513868156144079n, 10418772551374772303n, 4607414176811284001n, 13023465689218465379n, 1147581702586717097n, 16279332111523081723n, 15269535183515560084n, 10174582569701926077n, 7237616480483531100n, 12718228212127407596n, 13658706619031801779n, 15897785265159259495n, 17073383273789752224n, 9936115790724537184n, 17588393573759676996n, 12420144738405671481n, 3538747893490044629n, 15525180923007089351n, 9035120885289943691n, 9703238076879430844n, 12564479580947296663n, 12129047596099288555n, 15705599476184120828n, 15161309495124110694n, 15020313326802763131n, 9475818434452569184n, 4776009810824339053n, 11844773043065711480n, 5970012263530423816n, 14805966303832139350n, 7462515329413029771n, 9253728939895087094n, 52386062455755702n, 11567161174868858867n, 9288854614924470436n, 14458951468586073584n, 6999382250228200141n, 18073689335732591980n, 8749227812785250177n, 11296055834832869987n, 14691639419845557168n, 14120069793541087484n, 13752863256379558556n, 17650087241926359355n, 17191079070474448196n, 11031304526203974597n, 8438581409832836170n, 13789130657754968246n, 15159912780718433117n, 17236413322193710308n, 9726518939043265588n, 10772758326371068942n, 15302446373756816800n, 13465947907963836178n, 9904685930341245193n, 16832434884954795223n, 3157485376071780683n, 10520271803096747014n, 8890957387685944783n, 13150339753870933768n, 1890324697752655170n, 16437924692338667210n, 2362905872190818963n, 10273702932711667006n, 6088502188546649756n, 12842128665889583757n, 16833999772538088003n, 16052660832361979697n, 7207441660390446292n, 10032913020226237310n, 16033866083812498692n, 12541141275282796638n, 10818960567910847557n, 15676426594103495798n, 4300328673033783639n, 9797766621314684873n, 16522763475928278486n, 12247208276643356092n, 6818396289628184396n, 15309010345804195115n, 8522995362035230495n, 9568131466127621947n, 3021029092058325107n, 11960164332659527433n, 17611344420355070096n, 14950205415824409292n, 8179122470161673908n, 9343878384890255807n, 14335323580705822000n, 11679847981112819759n, 13307468457454889596n, 14599809976391024699n, 12022649553391224092n, 18249762470488780874n, 10416625923311642211n, 11406101544055488046n, 11122077220497164286n, 14257626930069360058n, 4679224488766679549n, 17822033662586700072n, 15072402647813125244n, 11138771039116687545n, 9420251654883203278n, 13923463798895859431n, 16387000587031392001n, 17404329748619824289n, 15872064715361852097n, 10877706092887390181n, 3002511419460075705n, 13597132616109237726n, 8364825292752482535n, 16996415770136547158n, 1232659579085827361n, 10622759856335341973n, 14605470292210805812n, 13278449820419177467n, 4421779809981343554n, 16598062275523971834n, 915538744049291538n, 10373788922202482396n, 5183897733458195115n, 12967236152753102995n, 6479872166822743894n, 16209045190941378744n, 3488154190101041964n, 10130653244338361715n, 2180096368813151227n, 12663316555422952143n, 16560178516298602746n, 15829145694278690179n, 16088537126945865529n, 9893216058924181362n, 7749492695127472003n, 12366520073655226703n, 463493832054564196n, 15458150092069033378n, 14414425345350368957n, 9661343807543145861n, 13620701859271368502n, 12076679759428932327n, 3190819268807046916n, 15095849699286165408n, 17823582141290972357n, 9434906062053853380n, 11139738838306857723n, 11793632577567316725n, 13924673547883572154n, 14742040721959145907n, 3570783879572301480n, 18427550902448932383n, 18298537904747540562n, 11517219314030582739n, 18354115218108294707n, 14396524142538228424n, 18330958004207980480n, 17995655178172785531n, 4466953431550423984n, 11247284486357990957n, 486002885505321038n, 14059105607947488696n, 5219189625309039202n, 17573882009934360870n, 6523987031636299002n, 10983676256208975543n, 17912549950054850588n, 13729595320261219429n, 17779001419141175331n, 17161994150326524287n, 8388693718644305452n, 10726246343954077679n, 12160462601793772764n, 13407807929942597099n, 10588892233814828051n, 16759759912428246374n, 8624429273841147159n, 10474849945267653984n, 778582277723329070n, 13093562431584567480n, 973227847154161338n, 16366953039480709350n, 1216534808942701673n, 10229345649675443343n, 14595392310871352257n, 12786682062094304179n, 13632554370161802418n, 15983352577617880224n, 12429006944274865118n, 9989595361011175140n, 7768129340171790699n, 12486994201263968925n, 9710161675214738374n, 15608742751579961156n, 16749388112445810871n, 9755464219737475723n, 1244995533423855986n, 12194330274671844653n, 15391302472061983695n, 15242912843339805817n, 5404070034795315907n, 9526820527087378635n, 14906758817815542202n, 11908525658859223294n, 14021762503842039848n, 14885657073574029118n, 8303831092947774002n, 9303535670983768199n, 578208414664970847n, 11629419588729710248n, 14557818573613377271n, 14536774485912137810n, 18197273217016721589n, 18170968107390172263n, 13523219484416126178n, 11356855067118857664n, 15369541205401160717n, 14196068833898572081n, 765182433041899281n, 17745086042373215101n, 5568164059729762005n, 11090678776483259438n, 5785945546544795205n, 13863348470604074297n, 16455803970035769814n, 17329185588255092872n, 6734696907262548556n, 10830740992659433045n, 4209185567039092847n, 13538426240824291306n, 9873167977226253963n, 16923032801030364133n, 3118087934678041646n, 10576895500643977583n, 4254647968387469981n, 13221119375804971979n, 706623942056949572n, 16526399219756214973n, 14718337982853350677n, 10328999512347634358n, 11504804248497038125n, 12911249390434542948n, 5157633273766521849n, 16139061738043178685n, 6447041592208152311n, 10086913586276986678n, 6335244004343789146n, 12608641982846233347n, 17142427042284512241n, 15760802478557791684n, 16816347784428252397n, 9850501549098619803n, 1286845328412881940n, 12313126936373274753n, 15443614715798266137n, 15391408670466593442n, 5469460339465668959n, 9619630419041620901n, 8030098730593431003n, 12024538023802026126n, 14649309431669176658n, 15030672529752532658n, 9088264752731695015n, 9394170331095332911n, 10291851488884697288n, 11742712913869166139n, 8253128342678483706n, 14678391142336457674n, 5704724409920716729n, 18347988927920572092n, 16354277549255671720n, 11467493079950357558n, 998051431430019017n, 14334366349937946947n, 10470936326142299579n, 17917957937422433684n, 8476984389250486570n, 11198723710889021052n, 14521487280136329914n, 13998404638611276315n, 18151859100170412392n, 17498005798264095394n, 18078137856785627587n, 10936253623915059621n, 15910522178918405146n, 13670317029893824527n, 6053094668365842720n, 17087896287367280659n, 2954682317029915496n, 10679935179604550411n, 17987577512639554849n, 13349918974505688014n, 17872785872372055657n, 16687398718132110018n, 13117610303610293764n, 10429624198832568761n, 12810192458183821506n, 13037030248540710952n, 2177682517447613171n, 16296287810675888690n, 2722103146809516464n, 10185179881672430431n, 6313000485183335694n, 12731474852090538039n, 3279564588051781713n, 15914343565113172548n, 17934513790346890853n, 9946464728195732843n, 1985699082112030975n, 12433080910244666053n, 16317181907922202431n, 15541351137805832567n, 6561419329620589327n, 9713344461128645354n, 11018416108653950185n, 12141680576410806693n, 4549648098962661924n, 15177100720513508366n, 10298746142130715309n, 9485687950320942729n, 1825030320404309164n, 11857109937901178411n, 6892973918932774359n, 14821387422376473014n, 4004531380238580045n, 9263367138985295633n, 16337890167931276240n, 11579208923731619542n, 6587304654631931588n, 14474011154664524427n, 17457502855144690293n, 18092513943330655534n, 17210192550503474962n, 11307821214581659709n, 6144684325637283947n, 14134776518227074636n, 12292541425473992838n, 17668470647783843295n, 15365676781842491048n, 11042794154864902059n, 16521077016292638761n, 13803492693581127574n, 16039660251938410547n, 17254365866976409468n, 10826203278068237376n, 10783978666860255917n, 15989749085647424168n, 13479973333575319897n, 6152128301777116498n, 16849966666969149871n, 12301846395648783526n, 10531229166855718669n, 14606183024921571560n, 13164036458569648337n, 4422670725869800738n, 16455045573212060421n, 10140024425764638826n, 10284403483257537763n, 8643358275316593218n, 12855504354071922204n, 6192511825718353619n, 16069380442589902755n, 7740639782147942024n, 10043362776618689222n, 2532056854628769813n, 12554203470773361527n, 12388443105140738074n, 15692754338466701909n, 10873867862998534689n, 9807971461541688693n, 9102010423587778132n, 12259964326927110866n, 15989199047912110569n, 15324955408658888583n, 10763126773035362404n, 9578097130411805364n, 13644483260788183358n, 11972621413014756705n, 17055604075985229198n, 14965776766268445882n, 7484447039699372786n, 9353610478917778676n, 9289465418239495895n, 11692013098647223345n, 11611831772799369869n, 14615016373309029182n, 679731660717048624n, 18268770466636286477n, 10073036612751086588n, 11417981541647679048n, 8601490892183123069n, 14272476927059598810n, 10751863615228903837n, 17840596158824498513n, 4216457482181353988n, 11150372599265311570n, 14164500972431816002n, 13937965749081639463n, 8482254178684994195n, 17422457186352049329n, 5991131704928854840n, 10889035741470030830n, 15273672361649004035n, 13611294676837538538n, 9868718415206479236n, 17014118346046923173n, 3112525982153323237n, 10633823966279326983n, 4251171748059520975n, 13292279957849158729n, 702278666647013314n, 16615349947311448411n, 5489534351736154547n, 10384593717069655257n, 1125115960621402640n, 12980742146337069071n, 6018080969204141204n, 16225927682921336339n, 2910915193077788601n, 10141204801825835211n, 17960223060169475539n, 12676506002282294014n, 17838592806784456520n, 15845632502852867518n, 13074868971625794843n, 9903520314283042199n, 3560107088838733872n, 12379400392853802748n, 18285191916330581053n, 15474250491067253436n, 4409745821703674700n, 9671406556917033397n, 11979463175419572495n, 12089258196146291747n, 1139270913992301907n, 15111572745182864683n, 15259146697772541096n, 9444732965739290427n, 7231123676894144233n, 11805916207174113034n, 4427218577690292387n, 14757395258967641292n, 14757395258967641292n, 9223372036854775808n, 0n, 11529215046068469760n, 0n, 14411518807585587200n, 0n, 18014398509481984000n, 0n, 11258999068426240000n, 0n, 14073748835532800000n, 0n, 17592186044416000000n, 0n, 10995116277760000000n, 0n, 13743895347200000000n, 0n, 17179869184000000000n, 0n, 10737418240000000000n, 0n, 13421772800000000000n, 0n, 16777216000000000000n, 0n, 10485760000000000000n, 0n, 13107200000000000000n, 0n, 16384000000000000000n, 0n, 10240000000000000000n, 0n, 12800000000000000000n, 0n, 16000000000000000000n, 0n, 10000000000000000000n, 0n, 12500000000000000000n, 0n, 15625000000000000000n, 0n, 9765625000000000000n, 0n, 12207031250000000000n, 0n, 15258789062500000000n, 0n, 9536743164062500000n, 0n, 11920928955078125000n, 0n, 14901161193847656250n, 0n, 9313225746154785156n, 4611686018427387904n, 11641532182693481445n, 5764607523034234880n, 14551915228366851806n, 11817445422220181504n, 18189894035458564758n, 5548434740920451072n, 11368683772161602973n, 17302829768357445632n, 14210854715202003717n, 7793479155164643328n, 17763568394002504646n, 14353534962383192064n, 11102230246251565404n, 4359273333062107136n, 13877787807814456755n, 5449091666327633920n, 17347234759768070944n, 2199678564482154496n, 10842021724855044340n, 1374799102801346560n, 13552527156068805425n, 1718498878501683200n, 16940658945086006781n, 6759809616554491904n, 10587911840678754238n, 6530724019560251392n, 13234889800848442797n, 17386777061305090048n, 16543612251060553497n, 7898413271349198848n, 10339757656912845935n, 16465723340661719040n, 12924697071141057419n, 15970468157399760896n, 16155871338926321774n, 15351399178322313216n, 10097419586828951109n, 4982938468024057856n, 12621774483536188886n, 10840359103457460224n, 15777218104420236108n, 4327076842467049472n, 9860761315262647567n, 11927795063396681728n, 12325951644078309459n, 10298057810818464256n, 15407439555097886824n, 8260886245095692416n, 9629649721936179265n, 5163053903184807760n, 12037062152420224081n, 11065503397408397604n, 15046327690525280101n, 18443565265187884909n, 9403954806578300063n, 13833071299956122020n, 11754943508222875079n, 12679653106517764621n, 14693679385278593849n, 11237880364719817872n, 18367099231598242312n, 212292400617608628n, 11479437019748901445n, 132682750386005392n, 14349296274686126806n, 4777539456409894645n, 17936620343357658507n, 15195296357367144114n, 11210387714598536567n, 7191217214140771119n, 14012984643248170709n, 4377335499248575995n, 17516230804060213386n, 10083355392488107898n, 10947644252537633366n, 10913783138732455340n, 13684555315672041708n, 4418856886560793367n, 17105694144590052135n, 5523571108200991709n, 10691058840368782584n, 10369760970266701674n, 13363823550460978230n, 12962201212833377092n, 16704779438076222788n, 6979379479186945558n, 10440487148797639242n, 13585484211346616781n, 13050608935997049053n, 7758483227328495169n, 16313261169996311316n, 14309790052588006865n, 10195788231247694572n, 18166990819722280098n, 12744735289059618216n, 4261994450943298507n, 15930919111324522770n, 5327493063679123134n, 9956824444577826731n, 7941369183226839863n, 12446030555722283414n, 5315025460606161924n, 15557538194652854267n, 15867153862612478214n, 9723461371658033917n, 7611128154919104931n, 12154326714572542396n, 14125596212076269068n, 15192908393215677995n, 17656995265095336336n, 9495567745759798747n, 8729779031470891258n, 11869459682199748434n, 6300537770911226168n, 14836824602749685542n, 17099044250493808518n, 9273015376718553464n, 6075216638131242420n, 11591269220898191830n, 7594020797664053025n, 14489086526122739788n, 269153960225290473n, 18111358157653424735n, 336442450281613091n, 11319598848533390459n, 7127805559067090038n, 14149498560666738074n, 4298070930406474644n, 17686873200833422592n, 14595960699862869113n, 11054295750520889120n, 9122475437414293195n, 13817869688151111400n, 11403094296767866494n, 17272337110188889250n, 14253867870959833118n, 10795210693868055781n, 13520353437777283602n, 13494013367335069727n, 3065383741939440791n, 16867516709168837158n, 17666787732706464701n, 10542197943230523224n, 6430056314514152534n, 13177747429038154030n, 8037570393142690668n, 16472184286297692538n, 823590954573587527n, 10295115178936057836n, 5126430365035880108n, 12868893973670072295n, 6408037956294850135n, 16086117467087590369n, 3398361426941174765n, 10053823416929743980n, 13653190937906703988n, 12567279271162179975n, 17066488672383379985n, 15709099088952724969n, 16721424822051837077n, 9818186930595453106n, 3533361486141316317n, 12272733663244316382n, 13640073894531421205n, 15340917079055395478n, 7826720331309500698n, 9588073174409622174n, 280014188641050032n, 11985091468012027717n, 9573389772656088348n, 14981364335015034646n, 16578423234247498339n, 9363352709384396654n, 5749828502977298558n, 11704190886730495817n, 16410657665576399005n, 14630238608413119772n, 6678264026688335045n, 18287798260516399715n, 8347830033360418806n, 11429873912822749822n, 2911550761636567802n, 14287342391028437277n, 12862810488900485560n, 17859177988785546597n, 2243455055843443238n, 11161986242990966623n, 3708002419115845976n, 13952482803738708279n, 23317005467419566n, 17440603504673385348n, 13864204312116438170n, 10900377190420865842n, 17888499731927549664n, 13625471488026082303n, 13137252628054661272n, 17031839360032602879n, 11809879766640938686n, 10644899600020376799n, 14298703881791668535n, 13306124500025470999n, 13261693833812197764n, 16632655625031838749n, 11965431273837859301n, 10395409765644899218n, 9784237555362356015n, 12994262207056124023n, 3006924907348169211n, 16242827758820155028n, 17593714189467375226n, 10151767349262596893n, 1772699331562333708n, 12689709186578246116n, 6827560182880305039n, 15862136483222807645n, 8534450228600381299n, 9913835302014254778n, 7639874402088932264n, 12392294127517818473n, 326470965756389522n, 15490367659397273091n, 5019774725622874806n, 9681479787123295682n, 831516194300602802n, 12101849733904119602n, 10262767279730529310n, 15127312167380149503n, 3605087062808385830n, 9454570104612593439n, 9170708441896323000n, 11818212630765741799n, 6851699533943015846n, 14772765788457177249n, 3952938399001381903n, 9232978617785735780n, 13999801545444333449n, 11541223272232169725n, 17499751931805416812n, 14426529090290212157n, 8039631859474607303n, 18033161362862765196n, 14661225842770647033n, 11270725851789228247n, 18386638188586430203n, 14088407314736535309n, 18371611717305649850n, 17610509143420669137n, 9129456591349898601n, 11006568214637918210n, 17235125415662156385n, 13758210268297397763n, 12320534732722919674n, 17197762835371747204n, 10788982397476261688n, 10748601772107342002n, 15966486035277439363n, 13435752215134177503n, 10734735507242023396n, 16794690268917721879n, 8806733365625141341n, 10496681418073576174n, 12421737381156795194n, 13120851772591970218n, 6303799689591218185n, 16401064715739962772n, 17103121648843798539n, 10250665447337476733n, 1466078993672598279n, 12813331809171845916n, 6444284760518135752n, 16016664761464807395n, 8055355950647669691n, 10010415475915504622n, 2728754459941099604n, 12513019344894380777n, 12634315111781150314n, 15641274181117975972n, 1957835834444274180n, 9775796363198734982n, 10447019433382447170n, 12219745453998418728n, 3835402254873283155n, 15274681817498023410n, 4794252818591603944n, 9546676135936264631n, 7608094030047140369n, 11933345169920330789n, 4898431519131537557n, 14916681462400413486n, 10734725417341809851n, 9322925914000258429n, 2097517367411243253n, 11653657392500323036n, 7233582727691441970n, 14567071740625403795n, 9041978409614302462n, 18208839675781754744n, 6690786993590490174n, 11380524797363596715n, 4181741870994056359n, 14225655996704495894n, 615491320315182544n, 17782069995880619867n, 9992736187248753989n, 11113793747425387417n, 3939617107816777291n, 13892242184281734271n, 9536207403198359517n, 17365302730352167839n, 7308573235570561493n, 10853314206470104899n, 11485387299872682789n, 13566642758087631124n, 9745048106413465582n, 16958303447609538905n, 12181310133016831978n, 10598939654755961816n, 695789805494438130n, 13248674568444952270n, 869737256868047663n, 16560843210556190337n, 10310543607939835386n, 10350527006597618960n, 17973304801030866876n, 12938158758247023701n, 4019886927579031980n, 16172698447808779626n, 9636544677901177879n, 10107936529880487266n, 10634526442115624078n, 12634920662350609083n, 4069786015789754290n, 15793650827938261354n, 475546501309804958n, 9871031767461413346n, 4908902581746016003n, 12338789709326766682n, 15359500264037295811n, 15423487136658458353n, 9976003293191843956n, 9639679460411536470n, 17764217104313372233n, 12049599325514420588n, 12981899343536939483n, 15061999156893025735n, 16227374179421174354n, 9413749473058141084n, 17059637889779315827n, 11767186841322676356n, 2877803288514593168n, 14708983551653345445n, 3597254110643241460n, 18386229439566681806n, 9108253656731439729n, 11491393399729176129n, 1080972517029761926n, 14364241749661470161n, 5962901664714590312n, 17955302187076837701n, 12065313099320625794n, 11222063866923023563n, 9846663696289085073n, 14027579833653779454n, 7696643601933968437n, 17534474792067224318n, 397432465562684739n, 10959046745042015198n, 14083453346258841674n, 13698808431302518998n, 8380944645968776284n, 17123510539128148748n, 1252808770606194547n, 10702194086955092967n, 10006377518483647400n, 13377742608693866209n, 7896285879677171346n, 16722178260867332761n, 14482043368023852087n, 10451361413042082976n, 2133748077373825698n, 13064201766302603720n, 2667185096717282123n, 16330252207878254650n, 3333981370896602653n, 10206407629923909156n, 6695424375237764562n, 12758009537404886445n, 8369280469047205703n, 15947511921756108056n, 15073286604736395033n, 9967194951097567535n, 9420804127960246895n, 12458993688871959419n, 7164319141522920715n, 15573742111089949274n, 4343712908476262990n, 9733588819431218296n, 7326506586225052273n, 12166986024289022870n, 9158133232781315341n, 15208732530361278588n, 2224294504121868368n, 9505457831475799117n, 10613556101930943538n, 11881822289344748896n, 17878631145841067327n, 14852277861680936121n, 3901544858591782542n, 9282673663550585075n, 13967680582688333849n, 11603342079438231344n, 12847914709933029407n, 14504177599297789180n, 16059893387416286759n, 18130221999122236476n, 1628122660560806833n, 11331388749451397797n, 10240948699705280078n, 14164235936814247246n, 17412871893058988002n, 17705294921017809058n, 12542717829468959195n, 11065809325636130661n, 12450884661845487401n, 13832261657045163327n, 1728547772024695539n, 17290327071306454158n, 15995742770313033136n, 10806454419566533849n, 5385653213018257806n, 13508068024458167311n, 11343752534700210161n, 16885085030572709139n, 9568004649947874797n, 10553178144107943212n, 3674159897003727796n, 13191472680134929015n, 4592699871254659745n, 16489340850168661269n, 1129188820640936778n, 10305838031355413293n, 3011586022114279438n, 12882297539194266616n, 8376168546070237202n, 16102871923992833270n, 10470210682587796502n, 10064294952495520794n, 1932195658189984910n, 12580368690619400992n, 11638616609592256945n, 15725460863274251240n, 14548270761990321182n, 9828413039546407025n, 9092669226243950738n, 12285516299433008781n, 15977522551232326327n, 15356895374291260977n, 6136845133758244197n, 9598059608932038110n, 15364743254667372383n, 11997574511165047638n, 9982557031479439671n, 14996968138956309548n, 3254824252494523781n, 9373105086847693467n, 11257637194663853171n, 11716381358559616834n, 9460360474902428559n, 14645476698199521043n, 2602078556773259891n, 18306845872749401303n, 17087656251248738576n, 11441778670468375814n, 17597314184671543466n, 14302223338085469768n, 12773270693984653525n, 17877779172606837210n, 15966588367480816906n, 11173611982879273256n, 14590803748102898470n, 13967014978599091570n, 18238504685128623088n, 17458768723248864463n, 13574758819556003052n, 10911730452030540289n, 15401753289863583763n, 13639663065038175362n, 5417133557047315992n, 17049578831297719202n, 15994788983163920798n, 10655986769561074501n, 14608429132904838403n, 13319983461951343127n, 4425478360848884291n, 16649979327439178909n, 920161932633717460n, 10406237079649486818n, 2880944217109767365n, 13007796349561858522n, 12824552308241985014n, 16259745436952323153n, 6807318348447705459n, 10162340898095201970n, 15783789013848285672n, 12702926122619002463n, 10506364230455581282n, 15878657653273753079n, 8521269269642088699n, 9924161033296095674n, 12243322321167387293n, 12405201291620119593n, 6080780864604458308n, 15506501614525149491n, 12212662099182960789n, 9691563509078218432n, 5327070802775656541n, 12114454386347773040n, 6658838503469570676n, 15143067982934716300n, 8323548129336963345n, 9464417489334197687n, 14425589617690377899n, 11830521861667747109n, 13420301003685584469n, 14788152327084683887n, 2940318199324816875n, 9242595204427927429n, 8755227902219092403n, 11553244005534909286n, 15555720896201253407n, 14441555006918636608n, 10221279083396790951n, 18051943758648295760n, 12776598854245988689n, 11282464849155184850n, 7985374283903742931n, 14103081061443981063n, 758345818024902856n, 17628851326804976328n, 14782990327813292282n, 11018032079253110205n, 9239368954883307676n, 13772540099066387756n, 16160897212031522499n, 17215675123832984696n, 1754377441329851508n, 10759796952395615435n, 1096485900831157192n, 13449746190494519293n, 15205665431321110202n, 16812182738118149117n, 5172023733869224041n, 10507614211323843198n, 5538357842881958977n, 13134517764154803997n, 16146319340457224530n, 16418147205193504997n, 6347841120289366950n, 10261342003245940623n, 6273243709394548296n, 12826677504057425779n, 3229868618315797466n, 16033346880071782223n, 17872393828176910545n, 10020841800044863889n, 18087775170251650946n, 12526052250056079862n, 8774660907532399971n, 15657565312570099828n, 1744954097560724156n, 9785978320356312392n, 10313968347830228405n, 12232472900445390490n, 12892460434787785506n, 15290591125556738113n, 6892203506629956075n, 9556619453472961320n, 15836842237712192307n, 11945774316841201651n, 1349308723430688768n, 14932217896051502063n, 15521693959570524672n, 9332636185032188789n, 16618587752372659776n, 11665795231290235987n, 6938176635183661008n, 14582244039112794984n, 4061034775552188356n, 18227805048890993730n, 5076293469440235445n, 11392378155556871081n, 7784369436827535057n];
 2
-5810
+7510
 numfmt__bp54
 function numfmt__bp(s) {
     return __sal_bytes(s);
@@ -424704,34 +425515,19 @@ function numfmt__ub(bp, i) {
     }
     return v;
 }
-16
-numfmt__fill_mag351
-function numfmt__fill_mag(p, x, neg, total, lead) {
+18
+numfmt__format_mag446
+function numfmt__format_mag(x, neg) {
+    let lead = neg ? 1 : 0;
+    let ndigits = numfmt__count_digits(x);
+    let total = __sal_o32(ndigits + lead);
+    let buf = __sal_str(mem_MustAllocate(BigInt.asUintN(64, BigInt(__sal_o32(total + 1)))));
+    let p = __sal_bytes(buf);
     p[total] = 0;
     if (neg) {
         p[0] = 45;
     }
-    let v = x;
-    let i = __sal_o32(total - 1, 1);
-    while (i >= lead) {
-        p[i] = ((__sal_o32(Number(BigInt.asIntN(32, v % 10n)) + 48)) << 24 >> 24);
-        v = BigInt.asUintN(64, v / 10n);
-        i = __sal_o32(i - 1, 1);
-    }
-}
-18
-numfmt__format_mag431
-function numfmt__format_mag(x, neg) {
-    let lead = neg ? 1 : 0;
-    let ndigits = 1;
-    let t = x;
-    while ((t >= 10n)) {
-        t = BigInt.asUintN(64, t / 10n);
-        ndigits = __sal_o32(ndigits + 1);
-    }
-    let total = __sal_o32(ndigits + lead);
-    let buf = __sal_str(mem_MustAllocate(BigInt.asUintN(64, BigInt(__sal_o32(total + 1)))));
-    numfmt__fill_mag(__sal_bytes(buf), x, neg, total, lead);
+    numfmt__put_digits(__sal_ptradd(p, Number(BigInt.asUintN(64, BigInt(lead)))), x, ndigits);
     return buf;
 }
 20
@@ -424836,6 +425632,23 @@ function numfmt__fix_exp(p) {
         i = __sal_o32(i + 1);
         j = __sal_o32(j + 1);
     }
+}
+19
+numfmt__format_slow520
+function numfmt__format_slow(x) {
+    let cap = 64n;
+    let tmp = mem_MustAllocate(cap);
+    let n = numfmt__dtoa_shortest(x, tmp, Number(BigInt.asIntN(32, cap)));
+    if (n <= 0 || n >= Number(BigInt.asIntN(32, cap))) {
+        numfmt__set_nul(tmp);
+    } else {
+        numfmt__fix_exp(tmp);
+    }
+    let ln = numfmt__cstr_len(tmp);
+    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(ln + 1))));
+    mem_Copy(r, tmp, BigInt.asUintN(64, BigInt(ln)));
+    mem_Free(tmp);
+    return __sal_str(r);
 }
 17
 numfmt_FormatBool96
@@ -425834,16 +426647,44 @@ function numfmt__dtoa_shortest32(v, out, cap) {
     return n;
 }
 18
-numfmt__dtoa_parse196
+numfmt__parse_fast600
+function numfmt__parse_fast(s, endp, v) {
+    if ((__sal_hb(__sal_bytes(s)) === 0n)) {
+        return false;
+    }
+    let used = 0;
+    let bits = 0n;
+    if (!(() => { const __a = numfmt__bp(s); const __ref = [used]; const __ref2 = [bits]; const __r = numfmt__fast_parse(__a, __ref, __ref2); used = __ref[0]; bits = __ref2[0]; return __r; })()) {
+        return false;
+    }
+    if ((__sal_hb(endp) !== 0n)) {
+        let e = __sal_hb(endp);
+        e[0] = BigInt.asUintN(64, __sal_hb(__sal_bytes(s)) + BigInt.asUintN(64, BigInt(used)));
+    }
+    v[0] = numfmt__bits_f64(bits);
+    return true;
+}
+18
+numfmt__dtoa_parse365
 function numfmt__dtoa_parse(s, endp) {
+    let fast = 0;
+    if ((() => { const __ref = [fast]; const __r = numfmt__parse_fast(s, endp, __ref); fast = __ref[0]; return __r; })()) {
+        return fast;
+    }
     let sc = numfmt__scratch_new();
     let v = numfmt__parse_in(sc, s, endp, BigInt.asUintN(64, sc + 8656n));
     numfmt__scratch_free(sc);
     return v;
 }
 13
-salam__strtod187
+salam__strtod414
 function salam__strtod(s, endp, inexact) {
+    let fast = 0;
+    if ((() => { const __ref = [fast]; const __r = numfmt__parse_fast(s, endp, __ref); fast = __ref[0]; return __r; })()) {
+        let out = __sal_hb(inexact);
+        out[0] = 1n;
+        return fast;
+    }
     let sc = numfmt__scratch_new();
     let v = numfmt__parse_in(sc, s, endp, __sal_hb(inexact));
     numfmt__scratch_free(sc);
@@ -425856,6 +426697,423 @@ function salam__dtoa__fmt(bits, prec, kind, out, cap) {
     let n = numfmt__format_in(sc, bits, prec, kind, out, cap);
     numfmt__scratch_free(sc);
     return n;
+}
+13
+numfmt__mulhi499
+function numfmt__mulhi(a, b) {
+    let al = (a & 4294967295n);
+    let ah = (a >> __sal_wsh(32, 6));
+    let bl = (b & 4294967295n);
+    let bh = (b >> __sal_wsh(32, 6));
+    let t = BigInt.asUintN(64, BigInt.asUintN(64, ah * bl) + (BigInt.asUintN(64, al * bl) >> __sal_wsh(32, 6)));
+    let u = BigInt.asUintN(64, BigInt.asUintN(64, al * bh) + (t & 4294967295n));
+    return BigInt.asUintN(64, BigInt.asUintN(64, BigInt.asUintN(64, ah * bh) + (t >> __sal_wsh(32, 6))) + (u >> __sal_wsh(32, 6)));
+}
+15
+numfmt__pow5_hi110
+function numfmt__pow5_hi(e) {
+    return numfmt__POW5[__sal_o32(__sal_o32(e - numfmt_POW5_MIN, 1) * 2, 2)];
+}
+15
+numfmt__pow5_lo125
+function numfmt__pow5_lo(e) {
+    return numfmt__POW5[__sal_o32(__sal_o32(__sal_o32(e - numfmt_POW5_MIN, 1) * 2, 2) + 1)];
+}
+17
+numfmt__round_odd317
+function numfmt__round_odd(ghi, glo, cp) {
+    let xhi = numfmt__mulhi(glo, cp);
+    let ylo = BigInt.asUintN(64, ghi * cp);
+    let y0 = BigInt.asUintN(64, ylo + xhi);
+    let y1 = numfmt__mulhi(ghi, cp);
+    if ((y0 < ylo)) {
+        y1 = BigInt.asUintN(64, y1 + 1n);
+    }
+    return (y0 > 1n) ? (y1 | 1n) : y1;
+}
+16
+numfmt__shortest2050
+function numfmt__shortest(c, q, closer, k10) {
+    let even = ((c & 1n) === 0n);
+    let cb = BigInt.asUintN(64, c << __sal_wsh(2, 6));
+    let cbl = BigInt.asUintN(64, cb - (closer ? 1n : 2n));
+    let cbr = BigInt.asUintN(64, cb + 2n);
+    let k = closer ? ((__sal_o32(__sal_o32(q * 1262611, 2) - 524031, 1) >> 22) | 0) : ((__sal_o32(q * 1262611, 2) >> 22) | 0);
+    let e = __sal_o32(-k, 3);
+    let h = BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(q + ((__sal_o32(e * 1741647, 2) >> 19) | 0)) + 1)));
+    let glo = numfmt__pow5_lo(e);
+    let ghi = numfmt__pow5_hi(e);
+    if (e < 0 || e > 55) {
+        glo = BigInt.asUintN(64, glo + 1n);
+        if ((glo === 0n)) {
+            ghi = BigInt.asUintN(64, ghi + 1n);
+        }
+    }
+    let vbl = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbl << __sal_wsh(Number(BigInt.asIntN(32, h)), 6)));
+    let vb = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cb << __sal_wsh(Number(BigInt.asIntN(32, h)), 6)));
+    let vbr = numfmt__round_odd(ghi, glo, BigInt.asUintN(64, cbr << __sal_wsh(Number(BigInt.asIntN(32, h)), 6)));
+    let lower = even ? vbl : BigInt.asUintN(64, vbl + 1n);
+    let upper = even ? vbr : BigInt.asUintN(64, vbr - 1n);
+    let s = (vb >> __sal_wsh(2, 6));
+    if ((s >= 10n)) {
+        let sp = BigInt.asUintN(64, s / 10n);
+        let up_in = (lower <= BigInt.asUintN(64, sp * 40n));
+        let wp_in = (BigInt.asUintN(64, BigInt.asUintN(64, sp * 40n) + 40n) <= upper);
+        if (up_in !== wp_in) {
+            k10[0] = __sal_o32(k + 1);
+            return wp_in ? BigInt.asUintN(64, sp + 1n) : sp;
+        }
+    }
+    k10[0] = k;
+    let u_in = (lower <= BigInt.asUintN(64, s << __sal_wsh(2, 6)));
+    let w_in = (BigInt.asUintN(64, BigInt.asUintN(64, s << __sal_wsh(2, 6)) + 4n) <= upper);
+    if (u_in !== w_in) {
+        return w_in ? BigInt.asUintN(64, s + 1n) : s;
+    }
+    let mid = BigInt.asUintN(64, BigInt.asUintN(64, s << __sal_wsh(2, 6)) + 2n);
+    let up = (vb > mid) || (vb === mid) && ((s & 1n) !== 0n);
+    return up ? BigInt.asUintN(64, s + 1n) : s;
+}
+20
+numfmt__count_digits291
+function numfmt__count_digits(v) {
+    let n = 1;
+    let t = v;
+    while ((t >= 10000n)) {
+        t = BigInt.asUintN(64, t / 10000n);
+        n = __sal_o32(n + 4);
+    }
+    while ((t >= 10n)) {
+        t = BigInt.asUintN(64, t / 10n);
+        n = __sal_o32(n + 1);
+    }
+    return n;
+}
+18
+numfmt__put_digits463
+function numfmt__put_digits(p, v, n) {
+    let t = v;
+    let i = n;
+    while (i >= 2) {
+        let r = Number(BigInt.asIntN(32, t % 100n));
+        t = BigInt.asUintN(64, t / 100n);
+        i = __sal_o32(i - 2, 1);
+        p[i] = ((__sal_o32(48 + ((Math.trunc(r / 10)) | 0))) & 255);
+        p[__sal_o32(i + 1)] = ((__sal_o32(48 + ((r % 10) | 0))) & 255);
+    }
+    if (i === 1) {
+        p[0] = ((__sal_o32(48 + Number(BigInt.asIntN(32, t)))) & 255);
+    }
+}
+14
+numfmt__render2652
+function numfmt__render(p, neg, digits, k, prec_floor) {
+    let d = digits;
+    let e = k;
+    while (((d % 10n) === 0n)) {
+        d = BigInt.asUintN(64, d / 10n);
+        e = __sal_o32(e + 1);
+    }
+    let n = numfmt__count_digits(d);
+    let x = __sal_o32(__sal_o32(n - 1, 1) + e);
+    let prec = n > prec_floor ? n : prec_floor;
+    let at = 0;
+    if (neg) {
+        p[0] = 45;
+        at = 1;
+    }
+    if (x < (-4) || x >= prec) {
+        numfmt__put_digits(__sal_ptradd(p, Number(BigInt.asUintN(64, BigInt(at)))), d, n);
+        if (n > 1) {
+            let i = n;
+            while (i > 1) {
+                p[__sal_o32(at + i)] = p[__sal_o32(__sal_o32(at + i) - 1, 1)];
+                i = __sal_o32(i - 1, 1);
+            }
+            p[__sal_o32(at + 1)] = 46;
+            at = __sal_o32(at + __sal_o32(n + 1));
+        } else {
+            at = __sal_o32(at + 1);
+        }
+        p[at] = 101;
+        p[__sal_o32(at + 1)] = ((x < 0 ? 45 : 43) & 255);
+        at = __sal_o32(at + 2);
+        let ax = x < 0 ? __sal_o32(-x, 3) : x;
+        let en = ax < 100 ? 2 : 3;
+        if (ax >= 100) {
+            p[at] = ((__sal_o32(48 + ((Math.trunc(ax / 100)) | 0))) & 255);
+        }
+        p[__sal_o32(__sal_o32(at + en) - 2, 1)] = ((__sal_o32(48 + ((((Math.trunc(ax / 10)) | 0) % 10) | 0))) & 255);
+        p[__sal_o32(__sal_o32(at + en) - 1, 1)] = ((__sal_o32(48 + ((ax % 10) | 0))) & 255);
+        at = __sal_o32(at + en);
+    } else if (x < 0) {
+        p[at] = 48;
+        p[__sal_o32(at + 1)] = 46;
+        at = __sal_o32(at + 2);
+        for (let i = 0, count = __sal_o32(__sal_o32(-x, 3) - 1, 1); i < count; i++) {
+            p[at] = 48;
+            at = __sal_o32(at + 1);
+        }
+        numfmt__put_digits(__sal_ptradd(p, Number(BigInt.asUintN(64, BigInt(at)))), d, n);
+        at = __sal_o32(at + n);
+    } else {
+        if (x >= __sal_o32(n - 1, 1)) {
+            numfmt__put_digits(__sal_ptradd(p, Number(BigInt.asUintN(64, BigInt(at)))), d, n);
+            at = __sal_o32(at + n);
+            for (let i2 = 0, count2 = __sal_o32(__sal_o32(x + 1) - n, 1); i2 < count2; i2++) {
+                p[at] = 48;
+                at = __sal_o32(at + 1);
+            }
+        } else {
+            numfmt__put_digits(BigInt.asUintN(64, BigInt.asUintN(64, __sal_hb(p) + BigInt.asUintN(64, BigInt(at))) + 1n), d, n);
+            for (let j = 0, count3 = __sal_o32(x + 1); j < count3; j++) {
+                p[__sal_o32(at + j)] = p[__sal_o32(__sal_o32(at + j) + 1)];
+            }
+            p[__sal_o32(__sal_o32(at + x) + 1)] = 46;
+            at = __sal_o32(at + __sal_o32(n + 1));
+        }
+    }
+    p[at] = 0;
+    return at;
+}
+16
+numfmt__f64_bits123
+function numfmt__f64_bits(v) {
+    let cell = [v];
+    cell[0] = v;
+    let p = __sal_parr(cell, 8, 8);
+    return p[0];
+}
+16
+numfmt__bits_f64123
+function numfmt__bits_f64(b) {
+    let cell = [b];
+    cell[0] = b;
+    let p = __sal_parr(cell, 8, 6);
+    return p[0];
+}
+18
+numfmt__fast_fmt64785
+function numfmt__fast_fmt64(v, p) {
+    let bits = numfmt__f64_bits(v);
+    let neg = ((bits >> __sal_wsh(63, 6)) !== 0n);
+    let be = Number(BigInt.asIntN(32, ((bits >> __sal_wsh(52, 6)) & 2047n)));
+    let frac = (bits & 4503599627370495n);
+    if (be === 0 || be === 2047) {
+        if (be === 0 && (frac === 0n)) {
+            return numfmt__put_zero(p, neg);
+        }
+        return (-1);
+    }
+    let k = 0;
+    let closer = (frac === 0n) && be > 1;
+    let d = (() => { const __a = (frac | 4503599627370496n); const __a2 = __sal_o32(be - 1075, 1); const __ref = [k]; const __r = numfmt__shortest(__a, __a2, closer, __ref); k = __ref[0]; return __r; })();
+    if (closer && (d >= 1000000000000000n)) {
+        return (-1);
+    }
+    return numfmt__render(p, neg, d, k, 15);
+}
+18
+numfmt__fast_fmt32828
+function numfmt__fast_fmt32(v, p) {
+    let wide = numfmt__f64_bits(Number(v));
+    let neg = ((wide >> __sal_wsh(63, 6)) !== 0n);
+    if ((BigInt.asUintN(64, wide << __sal_wsh(1, 6)) === 0n)) {
+        return numfmt__put_zero(p, neg);
+    }
+    let be = __sal_o32(Number(BigInt.asIntN(32, ((wide >> __sal_wsh(52, 6)) & 2047n))) - 896, 1);
+    if (be <= 0 || be >= 255) {
+        return (-1);
+    }
+    let frac = ((wide & 4503599627370495n) >> __sal_wsh(29, 6));
+    let k = 0;
+    let closer = (frac === 0n) && be > 1;
+    let d = (() => { const __a = (frac | 8388608n); const __a2 = __sal_o32(be - 150, 1); const __ref = [k]; const __r = numfmt__shortest(__a, __a2, closer, __ref); k = __ref[0]; return __r; })();
+    if (closer && (d >= 1000000n)) {
+        return (-1);
+    }
+    return numfmt__render(p, neg, d, k, 15);
+}
+16
+numfmt__put_zero186
+function numfmt__put_zero(p, neg) {
+    let at = 0;
+    if (neg) {
+        p[0] = 45;
+        at = 1;
+    }
+    p[at] = 48;
+    p[__sal_o32(at + 1)] = 0;
+    return __sal_o32(at + 1);
+}
+18
+numfmt__lead_zeros833
+function numfmt__lead_zeros(v) {
+    let n = 0;
+    let t = v;
+    if (((t >> __sal_wsh(32, 6)) === 0n)) {
+        n = __sal_o32(n + 32);
+        t = BigInt.asUintN(64, t << __sal_wsh(32, 6));
+    }
+    if (((t >> __sal_wsh(48, 6)) === 0n)) {
+        n = __sal_o32(n + 16);
+        t = BigInt.asUintN(64, t << __sal_wsh(16, 6));
+    }
+    if (((t >> __sal_wsh(56, 6)) === 0n)) {
+        n = __sal_o32(n + 8);
+        t = BigInt.asUintN(64, t << __sal_wsh(8, 6));
+    }
+    if (((t >> __sal_wsh(60, 6)) === 0n)) {
+        n = __sal_o32(n + 4);
+        t = BigInt.asUintN(64, t << __sal_wsh(4, 6));
+    }
+    if (((t >> __sal_wsh(62, 6)) === 0n)) {
+        n = __sal_o32(n + 2);
+        t = BigInt.asUintN(64, t << __sal_wsh(2, 6));
+    }
+    if (((t >> __sal_wsh(63, 6)) === 0n)) {
+        n = __sal_o32(n + 1);
+    }
+    return n;
+}
+20
+numfmt__eisel_lemire1760
+function numfmt__eisel_lemire(man, exp10, out) {
+    if (exp10 < numfmt_POW5_MIN || exp10 > numfmt_POW5_MAX) {
+        return false;
+    }
+    let clz = numfmt__lead_zeros(man);
+    let w = BigInt.asUintN(64, man << __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(clz)))), 6));
+    let ex = __sal_o32(__sal_o32(((__sal_o32(217706 * exp10, 2) >> 16) | 0) + 1087) - clz, 1);
+    let ghi = numfmt__pow5_hi(exp10);
+    let xhi = numfmt__mulhi(w, ghi);
+    let xlo = BigInt.asUintN(64, w * ghi);
+    if (((xhi & 511n) === 511n) && (BigInt.asUintN(64, xlo + w) < w)) {
+        let glo = numfmt__pow5_lo(exp10);
+        let yhi = numfmt__mulhi(w, glo);
+        let ylo = BigInt.asUintN(64, w * glo);
+        let lo = BigInt.asUintN(64, xlo + yhi);
+        let hi = xhi;
+        if ((lo < xlo)) {
+            hi = BigInt.asUintN(64, hi + 1n);
+        }
+        if (((hi & 511n) === 511n) && (BigInt.asUintN(64, lo + 1n) === 0n) && (BigInt.asUintN(64, ylo + w) < w)) {
+            return false;
+        }
+        xhi = hi;
+        xlo = lo;
+    }
+    let msb = Number(BigInt.asIntN(32, (xhi >> __sal_wsh(63, 6))));
+    let m = (xhi >> __sal_wsh(Number(BigInt.asIntN(32, BigInt.asUintN(64, BigInt(__sal_o32(msb + 9))))), 6));
+    ex = __sal_o32(ex - __sal_o32(1 - msb, 1), 1);
+    if ((xlo === 0n) && ((xhi & 511n) === 0n) && ((m & 3n) === 1n)) {
+        return false;
+    }
+    m = BigInt.asUintN(64, m + (m & 1n));
+    m = (m >> __sal_wsh(1, 6));
+    if (((m >> __sal_wsh(53, 6)) > 0n)) {
+        m = (m >> __sal_wsh(1, 6));
+        ex = __sal_o32(ex + 1);
+    }
+    if (ex < 1 || ex >= 2047) {
+        return false;
+    }
+    out[0] = (BigInt.asUintN(64, BigInt.asUintN(64, BigInt(ex)) << __sal_wsh(52, 6)) | (m & 4503599627370495n));
+    return true;
+}
+18
+numfmt__fast_parse3218
+function numfmt__fast_parse(sp, used, out) {
+    let i = 0;
+    let c = numfmt__byte(sp, i);
+    while (c === 32 || c >= 9 && c <= 13) {
+        i = __sal_o32(i + 1);
+        c = numfmt__byte(sp, i);
+    }
+    let neg = false;
+    if (c === 43 || c === 45) {
+        neg = c === 45;
+        i = __sal_o32(i + 1);
+        c = numfmt__byte(sp, i);
+    }
+    let man = 0n;
+    let nd = 0;
+    let dexp = 0;
+    let any = false;
+    let point = false;
+    let trunc_ = false;
+    while (numfmt__is_digit(c) || c === 46 && !point || c === 95 && any && numfmt__is_digit(numfmt__byte(sp, __sal_o32(i + 1))) && numfmt__is_digit(numfmt__byte(sp, __sal_o32(i - 1, 1)))) {
+        if (c === 46) {
+            point = true;
+        } else if (c !== 95) {
+            any = true;
+            let v = __sal_o32(c - 48, 1);
+            if (nd < 19) {
+                if (nd > 0 || v !== 0) {
+                    man = BigInt.asUintN(64, BigInt.asUintN(64, man * 10n) + BigInt.asUintN(64, BigInt(v)));
+                    nd = __sal_o32(nd + 1);
+                }
+                if (point) {
+                    dexp = __sal_o32(dexp - 1, 1);
+                }
+            } else {
+                if (v !== 0) {
+                    trunc_ = true;
+                }
+                if (!point) {
+                    dexp = __sal_o32(dexp + 1);
+                }
+            }
+        }
+        i = __sal_o32(i + 1);
+        c = numfmt__byte(sp, i);
+    }
+    if (!any) {
+        return false;
+    }
+    if (c === 101 || c === 69) {
+        let j = __sal_o32(i + 1);
+        let esign = 1;
+        let ec = numfmt__byte(sp, j);
+        if (ec === 43 || ec === 45) {
+            if (ec === 45) {
+                esign = (-1);
+            }
+            j = __sal_o32(j + 1);
+        }
+        if (numfmt__is_digit(numfmt__byte(sp, j))) {
+            let ev = 0;
+            while (numfmt__is_digit(numfmt__byte(sp, j)) || numfmt__byte(sp, j) === 95 && numfmt__is_digit(numfmt__byte(sp, __sal_o32(j + 1)))) {
+                if (numfmt__byte(sp, j) !== 95 && ev < 100000) {
+                    ev = __sal_o32(__sal_o32(ev * 10, 2) + __sal_o32(numfmt__byte(sp, j) - 48, 1));
+                }
+                j = __sal_o32(j + 1);
+            }
+            dexp = __sal_o32(dexp + __sal_o32(esign * ev, 2));
+            i = j;
+        }
+    }
+    let bits = 0n;
+    if (8 === 8 && !trunc_ && (man <= 9007199254740992n) && dexp >= (-22) && dexp <= 22) {
+        let exact = Number(man);
+        bits = numfmt__f64_bits(dexp < 0 ? exact / numfmt__F10[__sal_o32(-dexp, 3)] : exact * numfmt__F10[dexp]);
+    } else if ((man !== 0n)) {
+        if (!(() => { const __ref = [bits]; const __r = numfmt__eisel_lemire(man, dexp, __ref); bits = __ref[0]; return __r; })()) {
+            return false;
+        }
+        if (trunc_) {
+            let above = 0n;
+            if (!(() => { const __a = BigInt.asUintN(64, man + 1n); const __ref2 = [above]; const __r2 = numfmt__eisel_lemire(__a, dexp, __ref2); above = __ref2[0]; return __r2; })() || (above !== bits)) {
+                return false;
+            }
+        }
+    }
+    if (neg) {
+        bits = (bits | 9223372036854775808n);
+    }
+    used[0] = i;
+    out[0] = bits;
+    return true;
 }
 23
 std/video/vp8/vp8.salam19
@@ -430952,7 +432210,7 @@ function conv__parse_bool(s, quiet) {
     return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
 }
 15
-conv__parse_int2456
+conv__parse_int2514
 function conv__parse_int(s, max_pos, bits, quiet) {
     let n = __sal_len(s);
     let bp = conv__bp(s);
@@ -430970,6 +432228,7 @@ function conv__parse_int(s, max_pos, bits, quiet) {
         i = __sal_o32(i + 1);
     }
     let lim = neg ? __sal_o64(__sal_o64(-max_pos, 3) - 1n, 1) : __sal_o64(-max_pos, 3);
+    let cut = BigInt.asIntN(64, lim / 10n);
     let v = 0n;
     let any = false;
     while (i < e) {
@@ -430986,7 +432245,7 @@ function conv__parse_int(s, max_pos, bits, quiet) {
             let i2 = __salc_core_2eError_1781453041(quiet ? conv__quiet_err() : conv__bad_char(s, bp, i, n));
             return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
         }
-        if ((v < BigInt.asIntN(64, __sal_o64(lim + BigInt(d)) / 10n))) {
+        if ((v <= cut) && (v < BigInt.asIntN(64, __sal_o64(lim + BigInt(d)) / 10n))) {
             if (quiet) {
                 let i3 = __salc_core_2eError_1781453041(conv__quiet_err());
                 return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
@@ -437922,9 +439181,12 @@ std/collections/collections.salam0
 1
 117
 std/mem/mem.salam1
-117
+217
 collections__LENT37
 const collections__LENT = 268435456;
+22
+collections__TAG_SHIFT35
+const collections__TAG_SHIFT = 57;
 2
 2017
 __salz_OrderedMap84
@@ -466918,6 +468180,8 @@ const ST_TZ := 216
 const ST_TZ_LOCK := 224
 const ST_ENV_LOCK := 272
 const ST_ENV_CAP := 280
+const ST_BIG_SPARE := 288
+const ST_BIG_LENT := 296
 const ST_TZ_OFF := 232
 const ST_KEY_LOCK := 240
 const ST_KEYS_USED := 248
@@ -469053,6 +470317,7 @@ const SMALL_MAX := 1024
 const CLASS_MAX := 262144
 const COPY_BULK := 512
 const FILL_BULK := 4096
+const SPARE_MAX := 67108864
 if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
 const ANY_OVERLAP_MAX := 32
 else:
@@ -469103,6 +470368,50 @@ end
 _set(ST_HEAP_CUR, cur + need)
 ret cur
 end
+func _take_spare(total: i64): i64:
+m := _get(ST_BIG_SPARE)
+if m == 0 or _peek(m) + HDR < total:
+ret 0
+end
+if _peek(m) + HDR > total * 2:
+if _get(ST_BIG_LENT) != 0:
+ret 0
+end
+_set(ST_BIG_LENT, m)
+end
+_set(ST_BIG_SPARE, 0)
+_set(ST_FRESH, 0)
+ret m + HDR
+end
+func _drop_spare(): i64:
+m := _get(ST_BIG_SPARE)
+if m == 0:
+ret 0
+end
+len := _peek(m) + HDR
+_set(ST_BIG_SPARE, 0)
+_sys(SYS_MUNMAP, m, len, 0)
+ret len
+end
+func _return_loan(m: i64):
+if _get(ST_BIG_LENT) == m:
+_set(ST_BIG_LENT, 0)
+end
+end
+func _unmap_big(p: i64):
+m := p - HDR
+_return_loan(m)
+len := _peek(m) + HDR
+if len <= SPARE_MAX:
+old := _get(ST_BIG_SPARE)
+if old == 0 or _peek(old) + HDR < len:
+_drop_spare()
+_set(ST_BIG_SPARE, m)
+ret
+end
+end
+_sys(SYS_MUNMAP, m, len, 0)
+end
 func _alloc_u(n: i64): i64:
 _set(ST_FRESH, 1)
 if n < 0 or n > (1 as i64) << 47:
@@ -469111,7 +470420,14 @@ ret 0
 end
 if n > CLASS_MAX:
 total := (n + HDR + PAGE - 1) & -(PAGE as i64)
-m := _map(total)
+spare := _take_spare(total)
+if spare != 0:
+ret spare
+end
+mut m := _map(total)
+if m == 0 and _drop_spare() != 0:
+m = _map(total)
+end
 if m == 0:
 _errno(ENOMEM)
 ret 0
@@ -469162,7 +470478,7 @@ ret
 end
 c := _peek(p - 8)
 if c == BIG_CLASS:
-_sys(SYS_MUNMAP, p - HDR, _peek(p - HDR) + HDR, 0)
+_unmap_big(p)
 ret
 end
 bin := _st + ST_BINS + c * 8
@@ -469170,7 +470486,7 @@ _poke(p, _peek(bin))
 _poke(bin, p)
 end
 func _trim_u(): i64:
-mut freed := 0 as i64
+mut freed := _drop_spare()
 mut c := 0
 until c < BIG_CLASS:
 size := _class_size(c)
@@ -469345,8 +470661,23 @@ low := x & -x
 mask := low | (low - 1)
 ret ((w & mask) as u64) < ((v & mask) as u64) ? -1 : 1
 end
+func _zero_marks(w: i64): i64:
+ret (w - 0x0101010101010101) & ~w & -0x7F7F7F7F7F7F7F80
+end
 func _zero_byte(w: i64): bool:
-ret ((w - 0x0101010101010101) & ~w & -0x7F7F7F7F7F7F7F80) != 0
+ret _zero_marks(w) != 0
+end
+func _bytes_below(marks: i64): i64:
+low := marks & -marks
+ret ((((low - 1) >> 7) & 0x0101010101010101) * 0x0101010101010101) >> 56
+end
+func _follows(at: i64, n: u8*): bool:
+h := at as u8*
+mut j := 1 as i64
+until n[j] != 0 and h[j] == n[j]:
+j++
+end
+ret n[j] == 0
 end
 export:
 func malloc(n: u64): void*:
@@ -469384,6 +470715,14 @@ end
 want := n as i64
 if _peek(o - 8) == BIG_CLASS and want > CLASS_MAX and want <= (1 as i64) << 47:
 total := (want + HDR + PAGE - 1) & -(PAGE as i64)
+threaded := _get(ST_THREADED) != 0
+if threaded:
+_mlock(_st + ST_HEAP_LOCK)
+end
+_return_loan(o - HDR)
+if threaded:
+_munlock(_st + ST_HEAP_LOCK)
+end
 r := _sys6(SYS_MREMAP, o - HDR, have + HDR, total, 1, 0, 0)
 if not _fail(r):
 _poke(r, total - HDR)
@@ -469485,20 +470824,14 @@ ret null
 end
 func strlen(s: u8*): u64:
 a := s as i64
-mut p := a
-until (p & 7) != 0:
-if (p as u8*)[0] == 0:
-ret (p - a) as u64
-end
-p++
-end
-until not _zero_byte(_peek(p)):
+off := a & 7
+mut p := a - off
+mut m := _zero_marks(_peek(p) | (((1 as i64) << (off * 8)) - 1))
+until m == 0:
 p += 8
+m = _zero_marks(_peek(p))
 end
-until (p as u8*)[0] != 0:
-p++
-end
-ret (p - a) as u64
+ret (p - a + _bytes_below(m)) as u64
 end
 func strnlen(s: u8*, max: u64): u64:
 mut n := 0 as u64
@@ -469572,19 +470905,31 @@ end
 ret last
 end
 func strstr(h: u8*, n: u8*): u8*:
-if n[0] == 0:
+first := n[0]
+if first == 0:
 ret h
 end
-mut i := 0 as i64
-until h[i] != 0:
-mut j := 0 as i64
-until n[j] != 0 and h[i + j] == n[j]:
-j++
+marks := (first as i64) * 0x0101010101010101
+from := h as i64
+mut p := from - (from & 7)
+mut live := -(1 as i64) << ((from & 7) * 8)
+go := true
+until go:
+w := _peek(p)
+mut m := (_zero_marks(w) | _zero_marks(w ^ marks)) & live
+until m != 0:
+at := p + _bytes_below(m)
+c := (at as u8*)[0]
+if c == 0:
+ret null
 end
-if n[j] == 0:
-ret ((h as i64) + i) as u8*
+if c == first and _follows(at, n):
+ret at as u8*
 end
-i++
+m &= m - 1
+end
+p += 8
+live = -1
 end
 ret null
 end
@@ -629272,6 +630617,7 @@ inline pure func _strptr(s: str): i64:
 v := s as void*
 ret v as i64
 end
+if SALAM_JS:
 export:
 func salam_fmt_f64(v: f64): str:
 t := numfmt.FormatFloat(v)
@@ -629284,6 +630630,20 @@ mem.Copy(r, t as void*, n + (1 as u64))
 mem.Free(t as void*)
 ret r as str
 end
+end
+else:
+export:
+func salam_fmt_f64(v: f64): str:
+fast := malloc(32 as u64)
+if fast == null:
+mem.OutOfMemory()
+end
+numfmt.FormatFloatInto(v, fast)
+ret fast as str
+end
+end
+end
+export:
 func salam_fmt_f32(v: f32): str:
 t := numfmt.FormatFloat32(v)
 n := t.Len() as u64

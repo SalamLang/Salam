@@ -1,0 +1,323 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+import crypto
+import encoding
+import mem
+import str
+
+const _KEY_SHA1 := 1
+const _KEY_SHA256 := 2
+const _KEY_SHA384 := 3
+const _KEY_SHA512 := 4
+const _KEY_MAX_ROUNDS := 10000000
+const _WRONG_PASSWORD := "wrong password for the private key"
+const _BAD_ENCRYPTED := "the encrypted private key is malformed"
+
+const OID_PBES2 := "2a864886f70d01050d"
+const OID_PBKDF2 := "2a864886f70d01050c"
+const OID_SCRYPT := "2b06010401da47040b"
+const OID_HMAC_SHA1 := "2a864886f70d0207"
+const OID_HMAC_SHA256 := "2a864886f70d0209"
+const OID_HMAC_SHA384 := "2a864886f70d020a"
+const OID_HMAC_SHA512 := "2a864886f70d020b"
+const OID_AES128_CBC := "608648016503040102"
+const OID_AES192_CBC := "608648016503040116"
+const OID_AES256_CBC := "60864801650304012a"
+
+func _key_hash_len(hash: int): int:
+    switch hash:
+        1: ret 20 end
+        2: ret 32 end
+        3: ret 48 end
+    end
+    ret 64
+end
+
+func _key_hmac(hash: int, key: str, msg: void*, n: int, out: void*):
+    switch hash:
+        1:
+            crypto.HmacSha1Raw(key as void*, key.Len(), msg, n, out)
+            break
+        end
+        2:
+            crypto.HmacSha256Raw(key as void*, key.Len(), msg, n, out)
+            break
+        end
+        3:
+            crypto.HmacSha384Raw(key as void*, key.Len(), msg, n, out)
+            break
+        end
+        else:
+            crypto.HmacSha512Raw(key as void*, key.Len(), msg, n, out)
+        end
+    end
+end
+
+func _key_pbkdf2(
+    hash: int, password: str, salt: Reader, rounds: int, out: u8*, outlen: int
+):
+    size := _key_hash_len(hash)
+    block := mem.AllocateZeroed((salt.len + 4) as u64) as u8*
+    defer mem.Free(block as void*)
+    mem.Copy(block as void*, salt.p, salt.len as u64)
+    u := mem.AllocateZeroed(64 as u64) as u8*
+    sum := mem.AllocateZeroed(64 as u64) as u8*
+    defer mem.Free(u as void*)
+    defer mem.Free(sum as void*)
+    mut made := 0
+    mut index := 1
+    until made < outlen:
+        block[salt.len + 3] = index as u8
+        _key_hmac(hash, password, block as void*, salt.len + 4, u as void*)
+        mem.Copy(sum as void*, u as void*, size as u64)
+        repeat rounds - 1:
+            _key_hmac(hash, password, u as void*, size, u as void*)
+            repeat size in i:
+                sum[i] = ((sum[i] as int) ^ (u[i] as int)) as u8
+            end
+        end
+        take := outlen - made < size ? outlen - made : size
+        mem.Copy(((out as i64) + made as i64) as void*, sum as void*, take as u64)
+        made += take
+        index++
+    end
+    _wipe(u as void*, 64)
+    _wipe(sum as void*, 64)
+end
+
+func _key_small_int(r: Reader): int:
+    if r.bad or r.len == 0 or r.len > 4: ret -1 end
+    mut v := 0
+    repeat r.len in i:
+        v = (v << 8) | _rdat(r, i)
+    end
+    ret v
+end
+
+func _key_prf(oid: Reader): int:
+    if _oid_is(oid, OID_HMAC_SHA1): ret _KEY_SHA1 end
+    if _oid_is(oid, OID_HMAC_SHA256): ret _KEY_SHA256 end
+    if _oid_is(oid, OID_HMAC_SHA384): ret _KEY_SHA384 end
+    if _oid_is(oid, OID_HMAC_SHA512): ret _KEY_SHA512 end
+    ret 0
+end
+
+func _key_aes_length(oid: Reader): int:
+    if _oid_is(oid, OID_AES128_CBC): ret 16 end
+    if _oid_is(oid, OID_AES192_CBC): ret 24 end
+    if _oid_is(oid, OID_AES256_CBC): ret 32 end
+    ret 0
+end
+
+func _key_unpad(p: u8*, n: int): int:
+    pad := p[n - 1] as int
+    if pad < 1 or pad > 16 or pad > n: ret -1 end
+    mut wrong := 0
+    repeat pad in i:
+        wrong |= (p[n - 1 - i] as int) ^ pad
+    end
+    ret wrong == 0 ? n - pad : -1
+end
+
+func _key_open(
+    key: u8*, keylen: int, iv: void*, data: void*, n: int, kind: int, k &: PrivateKey
+): str:
+    if n <= 0 or n % 16 != 0: ret _BAD_ENCRYPTED end
+    mut plain := _newbuf(n)
+    defer _buf_wipe(plain)
+    if plain.bad: ret _BAD_ENCRYPTED end
+    if not AesCbcDecrypt(key as void*, keylen, iv, data, n, plain.p): ret _BAD_ENCRYPTED end
+    size := _key_unpad(plain.p as u8*, n)
+    if size <= 0: ret _WRONG_PASSWORD end
+    rd := _newreader(plain.p, size)
+    if kind == 0:
+        _parse_rsa_pkcs1_body(rd, k)
+    else kind == 1:
+        _parse_ec_sec1_body(rd, PK_UNKNOWN, k)
+    else:
+        _parse_pkcs8_body(rd, k)
+    end
+    ret k.ok ? "" : _WRONG_PASSWORD
+end
+
+func _key_pkcs8(der: Buf, password: str, k &: PrivateKey): str:
+    mut all := _readerof(der)
+    mut info := _der_seq(all)
+    mut algorithm := _der_seq(info)
+    data := _der_octetstring(info)
+    scheme := _der_oid(algorithm)
+    if info.bad or algorithm.bad: ret _BAD_ENCRYPTED end
+    if not _oid_is(scheme, OID_PBES2): ret "unsupported private key encryption: use PBES2 with AES-CBC" end
+    mut params := _der_seq(algorithm)
+    mut kdf := _der_seq(params)
+    mut cipher := _der_seq(params)
+    kdf_name := _der_oid(kdf)
+    if params.bad or kdf.bad or cipher.bad: ret _BAD_ENCRYPTED end
+    if _oid_is(kdf_name, OID_SCRYPT): ret "private keys encrypted with scrypt are not supported" end
+    if not _oid_is(kdf_name, OID_PBKDF2): ret "unsupported private key derivation function" end
+    mut settings := _der_seq(kdf)
+    salt := _der_octetstring(settings)
+    rounds := _key_small_int(_der_uint(settings))
+    if _der_is(settings, ASN1_INTEGER): _der_skip(settings) end
+    mut hash := _KEY_SHA1
+    if _der_is(settings, ASN1_SEQUENCE):
+        mut prf := _der_seq(settings)
+        hash = _key_prf(_der_oid(prf))
+    end
+    cipher_name := _der_oid(cipher)
+    iv := _der_octetstring(cipher)
+    if settings.bad or cipher.bad: ret _BAD_ENCRYPTED end
+    keylen := _key_aes_length(cipher_name)
+    if keylen == 0: ret "unsupported private key cipher: use AES-CBC" end
+    if hash == 0: ret "unsupported private key derivation hash" end
+    if rounds < 1 or rounds > _KEY_MAX_ROUNDS or iv.len != 16: ret _BAD_ENCRYPTED end
+    key := mem.AllocateZeroed(32 as u64) as u8*
+    defer mem.Free(key as void*)
+    _key_pbkdf2(
+        hash, password, salt, rounds, key, keylen
+    )
+    problem := _key_open(
+        key, keylen, iv.p, data.p, data.len, 2, k
+    )
+    _wipe(key as void*, 32)
+    ret problem
+end
+
+func _key_openssl(
+    password: str, salt: void*, out: u8*, outlen: int
+):
+    n := password.Len()
+    block := mem.AllocateZeroed((16 + n + 8) as u64) as u8*
+    sum := mem.AllocateZeroed(16 as u64) as u8*
+    mut made := 0
+    until made < outlen:
+        mut at := 0
+        if made > 0:
+            mem.Copy(block as void*, sum as void*, 16 as u64)
+            at = 16
+        end
+        mem.Copy(((block as i64) + at as i64) as void*, password as void*, n as u64)
+        mem.Copy(((block as i64) + (at + n) as i64) as void*, salt, 8 as u64)
+        crypto.Md5Bytes(block as void*, at + n + 8, sum as void*)
+        take := outlen - made < 16 ? outlen - made : 16
+        mem.Copy(((out as i64) + made as i64) as void*, sum as void*, take as u64)
+        made += take
+    end
+    _wipe(block as void*, 16 + n + 8)
+    mem.Free(block as void*)
+    _wipe(sum as void*, 16)
+    mem.Free(sum as void*)
+end
+
+func _key_cipher_length(name: str): int:
+    if name == "AES-128-CBC": ret 16 end
+    if name == "AES-192-CBC": ret 24 end
+    if name == "AES-256-CBC": ret 32 end
+    ret 0
+end
+
+func _key_traditional(text: str, kind: int, password: str, k &: PrivateKey): str:
+    at := text.Find("DEK-Info:")
+    if at < 0: ret _BAD_ENCRYPTED end
+    stop := str.IndexFrom(text, "\n", at)
+    if stop < 0: ret _BAD_ENCRYPTED end
+    line := text.Substr(at + 9, stop - at - 9)
+    defer mem.Free(line as void*)
+    comma := line.Find(",")
+    if comma < 0: ret _BAD_ENCRYPTED end
+    name_part := line.Substr(0, comma)
+    name := str.Trim(name_part)
+    defer mem.Free(name_part as void*)
+    defer mem.Free(name as void*)
+    keylen := _key_cipher_length(name)
+    if keylen == 0: ret "unsupported private key cipher: use AES-CBC" end
+    hex_part := line.Substr(comma + 1, line.Len() - comma - 1)
+    hex := str.Trim(hex_part)
+    defer mem.Free(hex_part as void*)
+    defer mem.Free(hex as void*)
+    if hex.Len() != 32: ret _BAD_ENCRYPTED end
+    mut iv := _hexbuf(hex)
+    defer _buf_free(iv)
+    if iv.len != 16: ret _BAD_ENCRYPTED end
+    body := text.Substr(stop + 1, text.Len() - stop - 1)
+    defer mem.Free(body as void*)
+    room := body.Len() / 4 * 3 + 8
+    mut data := _newbuf(room)
+    defer _buf_free(data)
+    if data.bad: ret _BAD_ENCRYPTED end
+    mut got := 0
+    try:
+        got = encoding.Base64DecodeBytes(body, data.p, room)
+    catch:
+        got = 0
+    end
+    if got <= 0: ret _BAD_ENCRYPTED end
+    key := mem.AllocateZeroed(32 as u64) as u8*
+    defer mem.Free(key as void*)
+    _key_openssl(password, iv.p, key, keylen)
+    problem := _key_open(
+        key, keylen, iv.p, data.p, got, kind, k
+    )
+    _wipe(key as void*, 32)
+    ret problem
+end
+
+func _key_is_encrypted(pem: str): bool:
+    if pem.Find("-----BEGIN ENCRYPTED PRIVATE KEY-----") >= 0: ret true end
+    ret pem.Find("Proc-Type: 4,ENCRYPTED") >= 0
+end
+
+func _key_between(pem: str, marker: str): str:
+    begintag := "-----BEGIN " + marker + "-----"
+    endtag := "-----END " + marker + "-----"
+    defer mem.Free(begintag as void*)
+    defer mem.Free(endtag as void*)
+    b := pem.Find(begintag)
+    if b < 0: ret str.Clone("") end
+    from := b + begintag.Len()
+    e := str.IndexFrom(pem, endtag, from)
+    if e < 0: ret str.Clone("") end
+    ret pem.Substr(from, e - from)
+end
+
+func _key_decrypt(pem: str, password: str, k &: PrivateKey): str:
+    if password.Len() == 0: ret "the private key is encrypted and no password was given" end
+    text := _key_between(pem, "ENCRYPTED PRIVATE KEY")
+    if text.Len() > 0:
+        defer mem.Free(text as void*)
+        room := text.Len() / 4 * 3 + 8
+        mut der := _newbuf(room)
+        defer _buf_free(der)
+        if der.bad: ret _BAD_ENCRYPTED end
+        mut got := 0
+        try:
+            got = encoding.Base64DecodeBytes(text, der.p, room)
+        catch:
+            got = 0
+        end
+        if got <= 0: ret _BAD_ENCRYPTED end
+        der.len = got
+        ret _key_pkcs8(der, password, k)
+    end
+    mem.Free(text as void*)
+    rsa := _key_between(pem, "RSA PRIVATE KEY")
+    defer mem.Free(rsa as void*)
+    if rsa.Len() > 0: ret _key_traditional(rsa, 0, password, k) end
+    ec := _key_between(pem, "EC PRIVATE KEY")
+    defer mem.Free(ec as void*)
+    if ec.Len() > 0: ret _key_traditional(ec, 1, password, k) end
+    ret _BAD_ENCRYPTED
+end

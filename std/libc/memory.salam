@@ -425,8 +425,39 @@ func _zero_byte(w: i64): bool:
 end
 
 func _bytes_below(marks: i64): i64:
-    low := marks & -marks
-    ret ((((low - 1) >> 7) & 0x0101010101010101) * 0x0101010101010101) >> 56
+    low := (marks & -marks) as u64
+    ret (((low >> 7) * (0x0001020304050607 as u64)) >> 56) as i64
+end
+
+noinline func _strlen_blocks(a: i64, from: i64): u64:
+    mut p := from
+    mut w := _peek(p)
+    mut v := _peek(p + 8)
+    until ((0x0101010101010100 - w) | w) & ((0x0101010101010100 - v) | v) &
+        -0x7F7F7F7F7F7F7F80 == -0x7F7F7F7F7F7F7F80:
+        p += 16
+        w = _peek(p)
+        v = _peek(p + 8)
+    end
+    mut m := _zero_marks(w)
+    if m == 0:
+        p += 8
+        m = _zero_marks(v)
+    end
+    ret (p - a + _bytes_below(m)) as u64
+end
+
+noinline func _strlen_head(a: i64): u64:
+    mut p := a & -8
+    mut m := _zero_marks(_peek(p) | (((1 as i64) << ((a & 7) * 8)) - 1))
+    if m != 0: ret (p - a + _bytes_below(m)) as u64 end
+    p += 8
+    if (p & 15) != 0:
+        m = _zero_marks(_peek(p))
+        if m != 0: ret (p - a + _bytes_below(m)) as u64 end
+        p += 8
+    end
+    ret _strlen_blocks(a, p)
 end
 
 func _follows(at: i64, n: u8*): bool:
@@ -595,14 +626,19 @@ export:
 
     func strlen(s: u8*): u64:
         a := s as i64
-        off := a & 7
-        mut p := a - off
-        mut m := _zero_marks(_peek(p) | (((1 as i64) << (off * 8)) - 1))
-        until m == 0:
-            p += 8
-            m = _zero_marks(_peek(p))
+        if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+            if (a & 4095) <= 4080:
+                mut skip := 0 as i64
+                mut m := _zero_marks(_peek(a))
+                if m == 0:
+                    skip = 8
+                    m = _zero_marks(_peek(a + 8))
+                    if m == 0: ret _strlen_blocks(a, (a + 16) & -16) end
+                end
+                ret (skip + _bytes_below(m)) as u64
+            end
         end
-        ret (p - a + _bytes_below(m)) as u64
+        ret _strlen_head(a)
     end
 
     func strnlen(s: u8*, max: u64): u64:

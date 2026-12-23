@@ -90,9 +90,12 @@ end
 
 func _is_host_label(label: str): bool:
     if label.Len() == 0 or label.Len() > 63: ret false end
+    bytes := label as u8*
     repeat label.Len() in i:
-        c := label.Substr(i, 1)
-        if not str.Contains("abcdefghijklmnopqrstuvwxyz0123456789-_", c): ret false end
+        c := bytes[i] as int
+        letter := c >= 97 and c <= 122
+        digit := c >= 48 and c <= 57
+        if not letter and not digit and c != 45 and c != 95: ret false end
     end
     ret true
 end
@@ -117,24 +120,33 @@ end
 
 func _srv_suffix(o &: _Options, host: str, problem &: str): str:
     if o.srv_suffix.Len() > 0:
-        mut wanted := str.Lower(o.srv_suffix)
-        until str.StartsWith(wanted, "."):
-            wanted = wanted.Substr(1, wanted.Len() - 1)
+        lower := str.Lower(o.srv_suffix)
+        defer _drop(lower)
+        bytes := lower as u8*
+        mut first := 0
+        mut last := lower.Len()
+        until first < last and bytes[first] == 46 as u8:
+            first++
         end
-        until str.EndsWith(wanted, "."):
-            wanted = wanted.Substr(0, wanted.Len() - 1)
+        until last > first and bytes[last - 1] == 46 as u8:
+            last--
         end
+        wanted := lower.Substr(first, last - first)
+        defer _drop(wanted)
         single := "|test|localhost|invalid|example|local|internal|corp|home|mail|"
-        if not _is_host_name(wanted) or (_label_count(wanted) < 2 and not str.Contains(
-            single, "|" + wanted + "|"
-        )):
-            problem = "srvAllowedHostsSuffix must be a domain with at least two parts"
+        mut good := _is_host_name(wanted)
+        if good and _label_count(wanted) < 2:
+            boxed := "|" + wanted + "|"
+            good = str.Contains(single, boxed)
+            _drop(boxed)
         end
+        if not good: problem = "srvAllowedHostsSuffix must be a domain with at least two parts" end
         ret "." + wanted
     end
     if _label_count(host) < 3: ret "." + host end
+    bytes := host as u8*
     mut dot := 0
-    until dot < host.Len() and host.Substr(dot, 1) != ".":
+    until dot < host.Len() and bytes[dot] != 46 as u8:
         dot++
     end
     ret host.Substr(dot, host.Len() - dot)
@@ -189,15 +201,21 @@ func _txt_option(o &: _Options, pair: str, problem &: str):
         problem = "the TXT record is not a list of options"
         ret
     end
-    key := str.Lower(pair.Substr(0, sep))
-    value := _decode(pair.Substr(sep + 1, pair.Len() - sep - 1), problem)
+    name := pair.Substr(0, sep)
+    key := str.Lower(name)
+    _drop(name)
+    defer _drop(key)
+    raw := pair.Substr(sep + 1, pair.Len() - sep - 1)
+    value := _decode(raw, problem)
+    _drop(raw)
+    defer _drop(value)
     switch key:
         "authsource":
-            if o.auth_source.Len() == 0: o.auth_source = value end
+            if o.auth_source.Len() == 0: o.auth_source = str.Clone(value) end
             break
         end
         "replicaset":
-            if o.replica_set.Len() == 0: o.replica_set = value end
+            if o.replica_set.Len() == 0: o.replica_set = str.Clone(value) end
             break
         end
         "loadbalanced":
@@ -242,7 +260,10 @@ end
 func _pick(hosts &: Vector<str>, most: int):
     if most <= 0: ret end
     until hosts.Len() > most:
-        hosts.RemoveAt(_random_below(hosts.Len()))
+        at := _random_below(hosts.Len())
+        dropped := hosts.Get(at)
+        hosts.RemoveAt(at)
+        _drop(dropped)
     end
 end
 
@@ -259,15 +280,19 @@ func _finish_srv(o &: _Options, problem &: str):
         problem = "directConnection cannot be used with mongodb+srv"
         ret
     end
-    o.srv_name = _normal_name(o.srv_name)
+    written := o.srv_name
+    o.srv_name = _normal_name(written)
+    _drop(written)
     if not _is_host_name(o.srv_name):
         problem = "mongodb+srv needs a host name in ASCII letters"
         ret
     end
     if o.srv_service.Len() == 0: o.srv_service = str.Clone("mongodb") end
     suffix := _srv_suffix(o, o.srv_name, problem)
+    defer _drop(suffix)
     if problem.Len() > 0: ret end
     query := "_" + o.srv_service + "._tcp." + o.srv_name
+    defer _drop(query)
     mut ttl := -1
     if not _srv_targets(o.srv_server, query, suffix, o.hosts, false, ttl, problem): ret end
     o.srv_ttl = ttl
@@ -302,6 +327,7 @@ func _rescan_srv(client: _Client*):
     suffix := _srv_suffix(client[0].opts, client[0].opts.srv_name, problem)
     query := "_" + client[0].opts.srv_service + "._tcp." + client[0].opts.srv_name
     defer _drop(suffix)
+    defer _drop(problem)
     defer _drop(query)
     mut found := Vector {} as Vector<str>
     mut ttl := -1

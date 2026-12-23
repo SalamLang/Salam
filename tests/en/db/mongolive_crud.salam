@@ -1,0 +1,174 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import os
+import str
+
+func show(c: mongodb.Client, what: str, r: mongodb.Result):
+    println what, r.ok, r.inserted, r.matched, r.modified, r.deleted, r.upserted
+    if not r.ok: println c.ErrorCode(), c.Error() end
+end
+
+func filled(json: str): bson.Doc:
+    ret bson.Parse(json)
+end
+
+func seed(c: mongodb.Client, books: mongodb.Collection):
+    mut docs := Vector {} as Vector<bson.Doc>
+    defer docs.Free()
+    repeat 250 in i:
+        docs.Push(
+            bson.New().Add("_id", i).Add("title", "book " + str.FromInt(i)).Add("group", i % 5)
+        )
+    end
+    show(c, "many", books.InsertMany(docs))
+    each d in docs:
+        d.Free()
+    end
+    show(c, "again", books.InsertOne(filled(`{"_id":1,"title":"twice"}`)))
+    one := books.InsertOne(filled(`{"title":"Dune","stock":3}`))
+    show(c, "one", one)
+    println one.id.Hex().Len()
+end
+
+func reads(books: mongodb.Collection):
+    println books.CountDocuments(bson.New()),
+        books.CountDocuments(filled(`{"group":2}`)),
+        books.EstimatedCount()
+
+    all := books.Find(bson.New(), filled(`{"batchSize":20,"sort":{"_id":1}}`))
+    mut seen := 0
+    until all.Next():
+        seen++
+    end
+    println "read", seen, all.Ok()
+    all.Close()
+
+    few := books.Find(
+        filled(`{"group":1}`),
+        filled(`{"sort":{"_id":-1},"limit":3,"projection":{"_id":0,"title":1}}`)
+    )
+    defer few.Close()
+    until few.Next():
+        println few.Current().Get("title").AsString()
+    end
+
+    dune := books.FindOne(filled(`{"title":"Dune"}`))
+    defer dune.Free()
+    println dune.Get("stock").AsInt()
+    nothing := books.FindOne(filled(`{"title":"missing"}`))
+    defer nothing.Free()
+    println nothing.Len()
+
+    groups := books.Distinct("group", filled(`{"group":{"$gte":3}}`))
+    defer groups.Free()
+    println groups.ToJson()
+
+    top := books.Aggregate(
+        filled(
+            `[{"$match":{"group":{"$exists":true}}},{"$group":{"_id":"$group","n":{"$sum":1}}},{"$sort":{"_id":1}},{"$limit":2}]`
+        ),
+        filled(`{"batchSize":1}`)
+    )
+    defer top.Close()
+    until top.Next():
+        println top.Current().Get("_id").AsInt(), top.Current().Get("n").AsInt()
+    end
+end
+
+func writes(c: mongodb.Client, books: mongodb.Collection):
+    show(c, "update", books.UpdateOne(filled(`{"title":"Dune"}`), filled(`{"$inc":{"stock":-1}}`)))
+    show(c, "updates", books.UpdateMany(filled(`{"group":0}`), filled(`{"$set":{"sold":true}}`)))
+    show(
+        c,
+        "upsert",
+        books.UpdateOne(
+            filled(`{"_id":999}`), filled(`{"$set":{"title":"new"}}`), filled(`{"upsert":true}`)
+        )
+    )
+    show(c, "replace", books.ReplaceOne(filled(`{"_id":999}`), filled(`{"title":"replaced"}`)))
+    show(
+        c,
+        "pipeline",
+        books.UpdateOne(filled(`{"_id":999}`), filled(`[{"$set":{"size":{"$strLenCP":"$title"}}}]`))
+    )
+
+    before := books.FindOneAndUpdate(filled(`{"_id":999}`), filled(`{"$set":{"title":"changed"}}`))
+    defer before.Free()
+    println before.ToJson()
+    after := books.FindOneAndUpdate(
+        filled(`{"_id":999}`), filled(`{"$set":{"title":"last"}}`), filled(`{"new":true}`)
+    )
+    defer after.Free()
+    println after.ToJson()
+    gone := books.FindOneAndDelete(filled(`{"_id":999}`))
+    defer gone.Free()
+    println gone.Get("title").AsString()
+
+    show(c, "delete", books.DeleteOne(filled(`{"group":4}`)))
+    show(c, "deletes", books.DeleteMany(filled(`{"group":3}`)))
+
+    batch := books.Batch()
+    defer batch.Free()
+    batch.Insert(filled(`{"_id":"a"}`)).Insert(filled(`{"_id":"b"}`))
+    batch.UpdateOne(
+        filled(`{"_id":"a"}`), filled(`{"$set":{"n":1}}`)
+    ).DeleteOne(filled(`{"_id":"b"}`))
+    show(c, "batch", batch.Execute())
+    batch.Insert(filled(`{"_id":"a"}`)).Insert(filled(`{"_id":"c"}`)).Unordered()
+    show(c, "unordered", batch.Execute())
+end
+
+func catalog(c: mongodb.Client, books: mongodb.Collection):
+    println books.CreateIndex(filled(`{"title":1}`), filled(`{"unique":true,"sparse":true}`))
+    show(c, "unique", books.InsertOne(filled(`{"title":"Dune"}`)))
+    println c.ErrorCode(), c.ErrorName().Len() >= 0, c.Ok()
+    indexes := books.ListIndexes()
+    until indexes.Next():
+        println indexes.Current().Get("name").AsString()
+    end
+    indexes.Close()
+    println books.DropIndex("title_1")
+    println books.DropIndex("nothing"), c.ErrorName()
+
+    println books.Rename("novels")
+    names := c.DB("salam_live").ListCollectionNames()
+    println names.Len()
+    reply := c.DB("salam_live").RunCommand(filled(`{"collStats":"novels"}`))
+    defer reply.Free()
+    println reply.Get("ns").AsString()
+    version := c.RunCommand("admin", filled(`{"buildInfo":1}`))
+    defer version.Free()
+    println version.Get("version").AsString().Len() > 0
+    println c.DB("salam_live").Drop()
+end
+
+func main:
+    uri := os.Env("SALAM_TEST_MONGODB")
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Ping()
+    if not c.Ok():
+        println c.Error()
+        ret
+    end
+    store := c.DB("salam_live")
+    println store.Drop()
+    books := store.Coll("books")
+    seed(c, books)
+    reads(books)
+    writes(c, books)
+    catalog(c, books)
+end

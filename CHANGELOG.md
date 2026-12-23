@@ -8,7 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
+- `db.mongodb` connects through a Unix socket on Linux, macOS and Windows, written as a percent-encoded path in the connection string.
+- Fixes `connectTimeoutMS` not applying to a Unix socket: on Linux, connecting to a `db.mongodb` socket whose server had stopped accepting waited for ever.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.

@@ -145,6 +145,7 @@ emulator and starts it. Other options:
 | `--splash-icon logo.png` | launch screen icon (default: `--icon`) |
 | `--release --key key.pem --cert cert.pem` | release APK signed with your key |
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
+| `--keep` | keep the build files: `out/project` (the Android project) and `out/work` (generated C and object files). Without it, and without `--no-apk` or Gradle, only the APK or bundle is left |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab --key key.pem --cert cert.pem` | signed App Bundle for Google Play, `out/app.aab` |
 | `--new-key DIR` | only make a new `key.pem` and `cert.pem` in `DIR`; `--name` is the name in the certificate |
@@ -169,7 +170,8 @@ measured with the NDK 30.0.16248370, sizes in bytes:
 `--size` makes this APK about 8 percent smaller than the default. With `--abi all`
 and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 `--split` the APKs are 1,552,112 (arm64-v8a), 1,558,420 (armeabi-v7a) and
-1,553,156 (x86_64) bytes. Check what a library was built for with
+1,553,156 (x86_64) bytes. Build with `--keep`
+to see what a library was built for:
 `file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
 
 ## Version, identity and salam.toml

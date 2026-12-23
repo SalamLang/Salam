@@ -12,6 +12,11 @@ include dg "../diag.salam"
 include cc "../condcomp.salam"
 include x "../xml.salam"
 
+func body_place(a &: at.Ast, decl: int): str:
+    d := at.At(a, decl)
+    ret d.src_file + ":" + d.begin_line
+end
+
 pub func New(lgr: lg.Logger, file: str, lang: str): Sema:
     mut s := Sema {}
     s.log = lgr
@@ -955,8 +960,33 @@ pub func Run(sm &: Sema, a &: at.Ast, program: int): bool:
     ret dg.ErrorCount(sm.diag) == 0 and not sm.pkg_source_failed
 end
 
-// Preload loads std packages into a Sema before any program is given to it.
-pub func Preload(sm &: Sema, a &: at.Ast, paths: Vector<str>): bool:
+// StdPaths lists the std packages a program loaded, each after those it needs.
+pub func StdPaths(sm &: Sema): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each path in sm.pkg_cache_paths:
+        if pkg_in_stdlib(path):
+            out.Push(path)
+        end
+    end
+    ret out
+end
+
+// StdReached lists where the std functions are whose bodies were checked.
+pub func StdReached(sm &: Sema, a &: at.Ast): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    repeat sm.lazy_decl.Len() in i:
+        if not sm.lazy_inst.Get(i) and sig_at(sm, sm.lazy_sig.Get(i)).checked:
+            out.Push(body_place(a, sm.lazy_decl.Get(i)))
+        end
+    end
+    ret out
+end
+
+// Preload loads std packages into a Sema before any program is given to it, and
+// checks the bodies of the functions at the places in 'reached'.
+pub func Preload(
+    sm &: Sema, a &: at.Ast, paths: Vector<str>, reached: HashMap<str, bool>
+): bool:
     prog := at.NewNode(a, at.AST_PROGRAM)
     at.SetName(a, prog, "main")
     sm.program = prog
@@ -966,6 +996,13 @@ pub func Preload(sm &: Sema, a &: at.Ast, paths: Vector<str>): bool:
             ret false
         end
     end
+    repeat sm.lazy_decl.Len() in i:
+        decl := sm.lazy_decl.Get(i)
+        if reached.Size() > 0 and reached.Has(body_place(a, decl)):
+            lazy_demand(sm, a, decl)
+        end
+    end
+    lazy_drain(sm, a)
     SemaOwnPost(sm, a)
     ret dg.ErrorCount(sm.diag) == 0 and not sm.pkg_source_failed
 end

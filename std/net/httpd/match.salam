@@ -16,69 +16,92 @@ package httpd
 import str
 import mem
 import regex
+import sync
 
-mut _cfg := Config {}
+mut _loaded := _new_live()
 
-mut _exact := HashMap {} as HashMap<str, int>
+mut _live := _new_live()
 
-mut _wild_port := Vector {} as Vector<int>
+mut _cfg_mu := sync.NewMutex()
 
-mut _wild_suffix := Vector {} as Vector<str>
+struct _Live:
+    pub cfg: Config = Config {}
+    pub exact: HashMap<str, int> = HashMap {}
+    pub wild_port: Vector<int> = Vector {}
+    pub wild_suffix: Vector<str> = Vector {}
+    pub wild_site: Vector<int> = Vector {}
+    pub default_by_port: HashMap<str, int> = HashMap {}
+    pub multi_port: bool = false
+    pub only_port: int = 80
+end
 
-mut _wild_site := Vector {} as Vector<int>
-
-mut _default_by_port := HashMap {} as HashMap<str, int>
-
-mut _multi_port := false
-
-mut _only_port := 80
-
-mut _serving := false
+func _new_live(): _Live*:
+    p := mem.AllocateZeroed(size(_Live) as u64) as _Live*
+    p[0] = _Live {}
+    ret p
+end
 
 func _port_key(port: int): str:
     ret str.FromInt(port as i64)
 end
 
-func _index_sites(cfg: Config):
-    _exact = HashMap {} as HashMap<str, int>
-    _default_by_port = HashMap {} as HashMap<str, int>
-    _wild_port = Vector {} as Vector<int>
-    _wild_suffix = Vector {} as Vector<str>
-    _wild_site = Vector {} as Vector<int>
-    _multi_port = false
+func _index_sites(live: _Live*):
+    cfg := live[0].cfg
     if cfg.listens.Len() > 0:
-        _only_port = cfg.listens.Get(0).port
+        live[0].only_port = cfg.listens.Get(0).port
     end
     repeat cfg.listens.Len() in li:
         l := cfg.listens.Get(li)
-        if l.port != _only_port: _multi_port = true end
+        if l.port != live[0].only_port: live[0].multi_port = true end
         s := cfg.sites.Get(l.site)
         names := str.Fields(s.names)
         repeat names.Len() in ni:
             nm := names.Get(ni)
             if str.StartsWith(nm, "*."):
-                _wild_port.Push(l.port)
-                _wild_suffix.Push(nm.Substr(1, nm.Len() - 1))
-                _wild_site.Push(l.site)
+                live[0].wild_port.Push(l.port)
+                live[0].wild_suffix.Push(nm.Substr(1, nm.Len() - 1))
+                live[0].wild_site.Push(l.site)
             else:
-                _exact.Put(_port_key(l.port) + "|" + nm, l.site)
+                live[0].exact.Put(_port_key(l.port) + "|" + nm, l.site)
             end
         end
         names.Free()
         pk := _port_key(l.port)
-        missing := not _default_by_port.Has(pk)
+        missing := not live[0].default_by_port.Has(pk)
         mem.Free(pk as void*)
         if s.is_default or missing:
-            _default_by_port.Put(_port_key(l.port), l.site)
+            live[0].default_by_port.Put(_port_key(l.port), l.site)
         end
     end
 end
 
 func _publish(cfg: Config):
-    _cfg = cfg
-    if cfg.problems.Len() == 0:
-        _index_sites(cfg)
+    live := _new_live()
+    live[0].cfg = cfg
+    good := cfg.problems.Len() == 0
+    if good:
+        _index_sites(live)
     end
+    sync.Lock(_cfg_mu)
+    _loaded = live
+    if good:
+        _live = live
+    end
+    sync.Unlock(_cfg_mu)
+end
+
+func _last_loaded(): _Live*:
+    sync.Lock(_cfg_mu)
+    live := _loaded
+    sync.Unlock(_cfg_mu)
+    ret live
+end
+
+func _serving_config(): _Live*:
+    sync.Lock(_cfg_mu)
+    live := _live
+    sync.Unlock(_cfg_mu)
+    ret live
 end
 
 func _normalize_host(raw: str): str:
@@ -146,27 +169,25 @@ func _regex_hit(l: Location, path: str): bool:
     ret hit
 end
 
-@en "SiteFor"
-@fa "سایت برای"
-pub func SiteFor(host: str, port: int): int:
+func _site_for(live: _Live*, host: str, port: int): int:
     h := _normalize_host(host)
     pk := _port_key(port)
     key := pk + "|" + h
     mut found := -1
-    if _exact.Has(key):
-        found = _exact.Get(key)
+    if live[0].exact.Has(key):
+        found = live[0].exact.Get(key)
     else:
         mut best_len := 0
-        repeat _wild_suffix.Len() in i:
-            suf := _wild_suffix.Get(i)
-            if _wild_port.Get(i) == port and h.Len() > suf.Len() and str.EndsWith(h, suf) and
+        repeat live[0].wild_suffix.Len() in i:
+            suf := live[0].wild_suffix.Get(i)
+            if live[0].wild_port.Get(i) == port and h.Len() > suf.Len() and str.EndsWith(h, suf) and
                 suf.Len() > best_len:
-                found = _wild_site.Get(i)
+                found = live[0].wild_site.Get(i)
                 best_len = suf.Len()
             end
         end
-        if found < 0 and _default_by_port.Has(pk):
-            found = _default_by_port.Get(pk)
+        if found < 0 and live[0].default_by_port.Has(pk):
+            found = live[0].default_by_port.Get(pk)
         end
     end
     mem.Free(key as void *)
@@ -175,16 +196,15 @@ pub func SiteFor(host: str, port: int): int:
     ret found
 end
 
-@en "LocationFor"
-@fa "مسیر برای"
-pub func LocationFor(site: int, path: str): int:
-    s := _cfg.sites.Get(site)
+func _location_for(live: _Live*, site: int, path: str): int:
+    if site < 0 or site >= live[0].cfg.sites.Len(): ret -1 end
+    s := live[0].cfg.sites.Get(site)
     mut best := -1
     mut best_len := -1
     mut best_blocks_regex := false
     repeat s.loc_count in k:
         i := s.loc_first + k
-        l := _cfg.locations.Get(i)
+        l := live[0].cfg.locations.Get(i)
         if l.kind == LOC_EXACT:
             if str.Equals(path, l.pattern): ret i end
         else l.kind == LOC_PREFIX or l.kind == LOC_NOREGEX:
@@ -198,7 +218,7 @@ pub func LocationFor(site: int, path: str): int:
     if best_blocks_regex: ret best end
     repeat s.loc_count in k:
         i := s.loc_first + k
-        l := _cfg.locations.Get(i)
+        l := live[0].cfg.locations.Get(i)
         if (l.kind == LOC_REGEX or l.kind == LOC_REGEX_I) and _regex_hit(l, path):
             ret i
         end
@@ -206,32 +226,48 @@ pub func LocationFor(site: int, path: str): int:
     ret best
 end
 
+@en "SiteFor"
+@fa "سایت برای"
+pub func SiteFor(host: str, port: int): int:
+    ret _site_for(_serving_config(), host, port)
+end
+
+@en "LocationFor"
+@fa "مسیر برای"
+pub func LocationFor(site: int, path: str): int:
+    ret _location_for(_serving_config(), site, path)
+end
+
 @en "SiteCount"
 @fa "شمار سایت ها"
 pub func SiteCount(): int:
-    ret _cfg.sites.Len()
+    ret _last_loaded()[0].cfg.sites.Len()
 end
 
 @en "SiteNames"
 @fa "نام های سایت"
 pub func SiteNames(site: int): str:
-    ret _cfg.sites.Get(site).names
+    live := _serving_config()
+    if site < 0 or site >= live[0].cfg.sites.Len(): ret "" end
+    ret live[0].cfg.sites.Get(site).names
 end
 
 @en "LocationPattern"
 @fa "الگوی مسیر"
 pub func LocationPattern(loc: int): str:
-    ret _cfg.locations.Get(loc).pattern
+    live := _serving_config()
+    if loc < 0 or loc >= live[0].cfg.locations.Len(): ret "" end
+    ret live[0].cfg.locations.Get(loc).pattern
 end
 
 @en "ProblemCount"
 @fa "شمار مشکل ها"
 pub func ProblemCount(): int:
-    ret _cfg.problems.Len()
+    ret _last_loaded()[0].cfg.problems.Len()
 end
 
 @en "ProblemAt"
 @fa "مشکل شماره"
 pub func ProblemAt(i: int): str:
-    ret _cfg.problems.Get(i)
+    ret _last_loaded()[0].cfg.problems.Get(i)
 end

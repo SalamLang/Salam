@@ -27,6 +27,8 @@ import net.udprelay
 mut _cur := null as void*
 mut _cur_gw := Gateway {}
 mut _last_error := ""
+mut _life_mu := sync.NewMutex()
+mut _state_mu := sync.NewMutex()
 
 struct _Stack:
     pub dev: Device = Device {}
@@ -382,74 +384,64 @@ func _resolve_hosts(names: Vector<str>): Vector<str>:
     ret out
 end
 
+func _set_last_error(msg: str):
+    sync.Lock(_state_mu)
+    _last_error = str.Clone(msg)
+    sync.Unlock(_state_mu)
+end
+
+func _current(): _Stack*:
+    sync.Lock(_state_mu)
+    sp := _cur as _Stack*
+    sync.Unlock(_state_mu)
+    ret sp
+end
+
+func _set_current(sp: void*, gw: Gateway):
+    sync.Lock(_state_mu)
+    _cur = sp
+    _cur_gw = gw
+    sync.Unlock(_state_mu)
+end
+
 func _fail(msg: str): Session:
-    _last_error = msg
+    _set_last_error(msg)
     ret Session { error = msg }
 end
 
-@en "Available"
-@fa "در‌دسترس بودن"
-pub func Available(): Availability:
-    ret _available()
-end
-
-@en "Platform"
-@fa "سکو"
-pub func Platform(): str:
-    ret _platform()
-end
-
-@en "DefaultGateway"
-@fa "دروازه پیش‌فرض"
-pub func DefaultGateway(): Gateway:
-    if _cur != null:
-        ret _cur_gw
+func _stop_locked(s: Session):
+    if _cur == null or not s.ok:
+        ret
     end
-    ret _gateway()
-end
-
-@en "SystemResolvers"
-@fa "نام‌یاب‌های سامانه"
-pub func SystemResolvers(): Vector<str>:
-    ret _resolvers()
-end
-
-@en "NewBypassDialer"
-@fa "شماره‌گیر دورزن تازه"
-pub func NewBypassDialer(): BypassDialer:
-    ret BypassDialer { gateway = DefaultGateway() }
-end
-
-@en "Bypass"
-@fa "دورزن"
-pub func Bypass(): dyn tunnel.Dialer:
-    ret NewBypassDialer()
-end
-
-@en "OpenDevice"
-@fa "باز کردن دستگاه"
-pub func OpenDevice(name: str, mtu: int): Device:
-    if name.Len() > 0 and not ValidName(name):
-        ret Device { error = "invalid interface name: use 1 to 15 letters, digits, '-' or '_'" }
+    sp := _cur as _Stack*
+    atomic.Set(sp[0].running, false)
+    host := sp[0].address
+    port := tcp.Port(sp[0].listener)
+    tcp.WakeServer(host, port)
+    tcp.CloseServer(sp[0].listener)
+    mut waited := 0
+    until waited < 5000 and not (atomic.Get(sp[0].loop_done) and atomic.Get(
+        sp[0].accept_done
+    ) and atomic.Get(sp[0].udp_done)):
+        sync.SleepMs(20)
+        waited += 20
     end
-    ret _dev_open(name, mtu > 0 ? mtu : 1500)
+    if sp[0].relays_udp and atomic.Get(sp[0].udp_done):
+        sp[0].udp.Close()
+    end
+    _run_down(sp[0].plan)
+    sp[0].dev.Close()
+    if atomic.Get(sp[0].loop_done) and atomic.Get(sp[0].accept_done):
+        if pool.Pending(sp[0].workers) == (0 as i64) and pool.Running(sp[0].workers) == (0 as i64):
+            _release_workers(sp)
+        else:
+            _t := spawn(_release_workers, sp)
+        end
+    end
+    _set_current(null, Gateway {})
 end
 
-@en "Running"
-@fa "در‌حال اجرا"
-pub func Running(): bool:
-    ret _cur != null
-end
-
-@en "LastError"
-@fa "آخرین خطا"
-pub func LastError(): str:
-    ret _last_error
-end
-
-@en "Start"
-@fa "آغاز"
-pub func Start(opts: Options): Session:
+func _start_locked(opts: Options): Session:
     if _cur != null:
         ret _fail("a tun session is already running")
     end
@@ -542,8 +534,7 @@ pub func Start(opts: Options): Session:
         c_udp_out = atomic.NewI64(0 as i64),
         c_udp_in = atomic.NewI64(0 as i64)
     }
-    _cur = sp as void*
-    _cur_gw = gw
+    _set_current(sp as void*, gw)
     mut udp_up := true
     if opts.relay_udp:
         udp_up = spawn(_udp_loop, sp) != 0
@@ -564,10 +555,10 @@ pub func Start(opts: Options): Session:
         if not udp_up:
             atomic.Set(sp[0].udp_done, true)
         end
-        Stop(Session { ok = true })
+        _stop_locked(Session { ok = true })
         ret _fail("cannot start the tun session threads")
     end
-    _last_error = ""
+    _set_last_error("")
     ret Session {
         ok = true,
         name = dev.name,
@@ -577,13 +568,79 @@ pub func Start(opts: Options): Session:
     }
 end
 
+@en "Available"
+@fa "در‌دسترس بودن"
+pub func Available(): Availability:
+    ret _available()
+end
+
+@en "Platform"
+@fa "سکو"
+pub func Platform(): str:
+    ret _platform()
+end
+
+@en "DefaultGateway"
+@fa "دروازه پیش‌فرض"
+pub func DefaultGateway(): Gateway:
+    sync.Lock(_state_mu)
+    running := _cur != null
+    gw := _cur_gw
+    sync.Unlock(_state_mu)
+    if running:
+        ret gw
+    end
+    ret _gateway()
+end
+
+@en "SystemResolvers"
+@fa "نام‌یاب‌های سامانه"
+pub func SystemResolvers(): Vector<str>:
+    ret _resolvers()
+end
+
+@en "NewBypassDialer"
+@fa "شماره‌گیر دورزن تازه"
+pub func NewBypassDialer(): BypassDialer:
+    ret BypassDialer { gateway = DefaultGateway() }
+end
+
+@en "Bypass"
+@fa "دورزن"
+pub func Bypass(): dyn tunnel.Dialer:
+    ret NewBypassDialer()
+end
+
+@en "OpenDevice"
+@fa "باز کردن دستگاه"
+pub func OpenDevice(name: str, mtu: int): Device:
+    if name.Len() > 0 and not ValidName(name):
+        ret Device { error = "invalid interface name: use 1 to 15 letters, digits, '-' or '_'" }
+    end
+    ret _dev_open(name, mtu > 0 ? mtu : 1500)
+end
+
+@en "Running"
+@fa "در‌حال اجرا"
+pub func Running(): bool:
+    ret _current() != null
+end
+
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+    sync.Lock(_state_mu)
+    defer sync.Unlock(_state_mu)
+    ret str.Clone(_last_error)
+end
+
 @en "SessionStats"
 @fa "آمار نشست"
 pub func SessionStats(s: Session): Stats:
-    if _cur == null or not s.ok:
+    sp := _current()
+    if sp == null or not s.ok:
         ret Stats {}
     end
-    sp := _cur as _Stack*
     ret Stats {
         packets_in = atomic.Load(sp[0].c_in),
         packets_out = atomic.Load(sp[0].c_out),
@@ -600,37 +657,18 @@ pub func SessionStats(s: Session): Stats:
     }
 end
 
+@en "Start"
+@fa "آغاز"
+pub func Start(opts: Options): Session:
+    sync.Lock(_life_mu)
+    defer sync.Unlock(_life_mu)
+    ret _start_locked(opts)
+end
+
 @en "Stop"
 @fa "توقف"
 pub func Stop(s: Session):
-    if _cur == null or not s.ok:
-        ret
-    end
-    sp := _cur as _Stack*
-    atomic.Set(sp[0].running, false)
-    host := sp[0].address
-    port := tcp.Port(sp[0].listener)
-    tcp.WakeServer(host, port)
-    tcp.CloseServer(sp[0].listener)
-    mut waited := 0
-    until waited < 5000 and not (atomic.Get(sp[0].loop_done) and atomic.Get(
-        sp[0].accept_done
-    ) and atomic.Get(sp[0].udp_done)):
-        sync.SleepMs(20)
-        waited += 20
-    end
-    if sp[0].relays_udp and atomic.Get(sp[0].udp_done):
-        sp[0].udp.Close()
-    end
-    _run_down(sp[0].plan)
-    sp[0].dev.Close()
-    if atomic.Get(sp[0].loop_done) and atomic.Get(sp[0].accept_done):
-        if pool.Pending(sp[0].workers) == (0 as i64) and pool.Running(sp[0].workers) == (0 as i64):
-            _release_workers(sp)
-        else:
-            _t := spawn(_release_workers, sp)
-        end
-    end
-    _cur = null
-    _cur_gw = Gateway {}
+    sync.Lock(_life_mu)
+    defer sync.Unlock(_life_mu)
+    _stop_locked(s)
 end

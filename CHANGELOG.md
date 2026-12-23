@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E459), and a reference cannot be stored, captured or returned from the wrong place (E460), used after its container may have changed (E461) or overlap in one call (E462). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
+
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
 - Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.
@@ -697,6 +699,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.
 - `net.http`: on macOS and 64-bit x86 Windows a server now serves its connections from a pool of worker threads, as on Linux, not one thread per connection. A worker may take several ready connections and serve them one after another, so a request can wait for another handler that blocks for long. Start such a server with `SALAM_HTTP_EVENTS=0` (#6115).
 - `data.MakeBlobs`, `MakeMoons`, `MakeCircles`, `MakeRegression` and `MakeClassification` moved to `ai.ml` with the same names and arguments. The `data` functions stay and forward to `ai.ml`, and are deprecated: remove them in the next minor release and call `ml.MakeBlobs` and the others. Part of #6386.

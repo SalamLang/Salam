@@ -1,0 +1,1169 @@
+package llvmgen
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include sm "../semantic/semantic.salam"
+
+const NW_MIN := (-9223372036854775807 as i64) - (1 as i64)
+const NW_MAX := 9223372036854775807 as i64
+const NW_BUDGET := 40000
+const NW_ROUNDS := 24
+const NW_DEPTH := 4
+const NW_SLOTS := 48
+
+pub struct NwEnv:
+    pub dead: bool = false
+    pub lo: Vector<i64> = Vector {}
+    pub hi: Vector<i64> = Vector {}
+end
+
+pub struct NwIv:
+    pub known: bool = false
+    pub lo: i64 = 0 as i64
+    pub hi: i64 = 0 as i64
+end
+
+pub struct Nw:
+    pub slot: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub n: int = 0
+    pub marks: Vector<i64> = Vector {}
+    pub brk: Vector<NwEnv> = Vector {}
+    pub cont: Vector<NwEnv> = Vector {}
+    pub ok: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub record: bool = true
+    pub work: int = 0
+    pub depth: int = 0
+    pub index: int = 0
+end
+
+func nw_env(n: int, dead: bool): NwEnv:
+    mut e := NwEnv { dead = dead }
+    repeat n:
+        e.lo.Push(NW_MIN)
+        e.hi.Push(NW_MAX)
+    end
+    ret e
+end
+
+func nw_dup(e &: NwEnv): NwEnv:
+    mut r := NwEnv { dead = e.dead }
+    r.lo.Reserve(e.lo.Len())
+    r.hi.Reserve(e.hi.Len())
+    each x in e.lo:
+        r.lo.Push(x)
+    end
+    each y in e.hi:
+        r.hi.Push(y)
+    end
+    ret r
+end
+
+func nw_drop(e &: NwEnv):
+    e.lo.Free()
+    e.hi.Free()
+end
+
+func nw_put(e &: NwEnv, x &: NwEnv):
+    e.dead = x.dead
+    repeat x.lo.Len() in i:
+        e.lo.Set(i, x.lo.Get(i))
+        e.hi.Set(i, x.hi.Get(i))
+    end
+end
+
+func nw_join(e &: NwEnv, x &: NwEnv):
+    if x.dead:
+        ret
+    end
+    if e.dead:
+        nw_put(e, x)
+        ret
+    end
+    repeat x.lo.Len() in i:
+        if x.lo.Get(i) < e.lo.Get(i):
+            e.lo.Set(i, x.lo.Get(i))
+        end
+        if x.hi.Get(i) > e.hi.Get(i):
+            e.hi.Set(i, x.hi.Get(i))
+        end
+    end
+end
+
+func nw_inside(x &: NwEnv, e &: NwEnv): bool:
+    if x.dead:
+        ret true
+    end
+    if e.dead:
+        ret false
+    end
+    repeat x.lo.Len() in i:
+        if x.lo.Get(i) < e.lo.Get(i) or x.hi.Get(i) > e.hi.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func nw_mark(g &: Nw, x: i64):
+    mut at_ix := 0
+    until at_ix < g.marks.Len():
+        cur := g.marks.Get(at_ix)
+        if cur == x:
+            ret
+        end
+        if cur > x:
+            break
+        end
+        at_ix++
+    end
+    if g.marks.Len() < 200:
+        g.marks.Insert(at_ix, x)
+    end
+end
+
+func nw_mark_near(g &: Nw, x: i64):
+    if x <= NW_MIN + (1 as i64) or x >= NW_MAX - (1 as i64):
+        ret
+    end
+    nw_mark(g, x - (1 as i64))
+    nw_mark(g, x)
+    nw_mark(g, x + (1 as i64))
+end
+
+func nw_widen(g &: Nw, e &: NwEnv, x &: NwEnv):
+    if e.dead:
+        nw_put(e, x)
+        ret
+    end
+    repeat x.lo.Len() in i:
+        if x.lo.Get(i) < e.lo.Get(i):
+            mut lo := NW_MIN
+            each m in g.marks:
+                if m <= x.lo.Get(i):
+                    lo = m
+                end
+            end
+            e.lo.Set(i, lo)
+        end
+        if x.hi.Get(i) > e.hi.Get(i):
+            mut hi := NW_MAX
+            mut k := g.marks.Len() - 1
+            until k >= 0 and g.marks.Get(k) >= x.hi.Get(i):
+                hi = g.marks.Get(k)
+                k--
+            end
+            e.hi.Set(i, hi)
+        end
+    end
+end
+
+func nw_type(v &: Lv, ts: str, lo &: i64, hi &: i64): bool:
+    if not is_int_ts(ts) or is_wide_ts(ts) or str.Equals(ts, "bool") or str.Equals(ts, "char"):
+        ret false
+    end
+    bits := int_bits(v, ts)
+    if is_signed_ts(ts):
+        if bits >= 64:
+            lo = NW_MIN
+            hi = NW_MAX
+            ret true
+        end
+        hi = ((1 as i64) << ((bits - 1) as i64)) - (1 as i64)
+        lo = -hi - (1 as i64)
+        ret true
+    end
+    if bits >= 64:
+        ret false
+    end
+    lo = 0 as i64
+    hi = ((1 as i64) << (bits as i64)) - (1 as i64)
+    ret true
+end
+
+func nw_top(v &: Lv, ts: str): NwIv:
+    mut r := NwIv {}
+    r.known = nw_type(v, ts, r.lo, r.hi)
+    ret r
+end
+
+func nw_conv(v &: Lv, x: NwIv, ts: str): NwIv:
+    top := nw_top(v, ts)
+    if not top.known or not x.known or x.lo < top.lo or x.hi > top.hi:
+        ret top
+    end
+    ret x
+end
+
+func nw_slot(g &: Nw, a &: at.Ast, n: int): int:
+    if n == 0:
+        ret -1
+    end
+    nn := at.At(a, n)
+    if nn.kind != at.AST_IDENTIFIER or not g.slot.Has(nn.name):
+        ret -1
+    end
+    ret g.slot.Get(nn.name)
+end
+
+func nw_forget(g &: Nw, e &: NwEnv, name: str):
+    if g.slot.Has(name):
+        k := g.slot.Get(name)
+        if k >= 0:
+            e.lo.Set(k, NW_MIN)
+            e.hi.Set(k, NW_MAX)
+        end
+    end
+end
+
+func nw_forget_all(g &: Nw, a &: at.Ast, e &: NwEnv, n: int):
+    if n == 0:
+        ret
+    end
+    nn := at.At(a, n)
+    if str.Len(nn.name) > 0:
+        nw_forget(g, e, nn.name)
+    end
+    nw_forget_all(g, a, e, nn.a)
+    nw_forget_all(g, a, e, nn.b)
+    nw_forget_all(g, a, e, nn.c)
+    nw_forget_all(g, a, e, nn.d)
+    each c in nn.list:
+        nw_forget_all(g, a, e, c)
+    end
+end
+
+func nw_ban(g &: Nw, a &: at.Ast, n: int):
+    if n == 0:
+        ret
+    end
+    nn := at.At(a, n)
+    if str.Len(nn.name) > 0:
+        g.slot.Put(nn.name, -1)
+    end
+    if nn.kind == at.AST_LAMBDA and nn.ext != 0:
+        repeat at.Captures(a, nn.ext).Len() in ci:
+            g.slot.Put(at.At(a, at.Captures(a, nn.ext).Get(ci)).name, -1)
+        end
+    end
+    nw_ban(g, a, nn.a)
+    nw_ban(g, a, nn.b)
+    nw_ban(g, a, nn.c)
+    nw_ban(g, a, nn.d)
+    each c in nn.list:
+        nw_ban(g, a, c)
+    end
+end
+
+func nw_add_slot(v &: Lv, g &: Nw, name: str, ts: str):
+    if str.Len(name) == 0 or g.slot.Has(name) or g.n >= NW_SLOTS:
+        ret
+    end
+    if not nw_top(v, ts).known:
+        ret
+    end
+    g.slot.Put(name, g.n)
+    g.n++
+end
+
+func nw_takes_ref(a &: at.Ast, decl: int): bool:
+    if decl == 0:
+        ret true
+    end
+    each p in at.At(a, decl).list:
+        if p != 0 and at.At(a, p).kind == at.AST_PARAM and at.At(a, p).is_ref:
+            ret true
+        end
+    end
+    ret false
+end
+
+func nw_scan(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, n: int, loops &: int):
+    if n == 0:
+        ret
+    end
+    nn := at.At(a, n)
+    k := nn.kind
+    if k == at.AST_LAMBDA or k == at.AST_DEFER or k == at.AST_FUNC_ADDR or nn.ref_arg or
+        nn.ref_arg_ptr or (k == at.AST_UNARY and nn.op == tok.TK_AMP):
+        nw_ban(g, a, n)
+        ret
+    end
+    if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT:
+        loops++
+    end
+    if k == at.AST_VAR_DECL or k == at.AST_REPEAT:
+        nw_add_slot(v, g, nn.name, str.Len(nn.type_str) > 0 ? nn.type_str : "i32")
+    end
+    if k == at.AST_LITERAL and nn.op == tok.TK_INT and nn.value_hi == (0 as u64):
+        nw_mark_near(g, nn.value_int as i64)
+    end
+    if (k == at.AST_BINARY or k == at.AST_UNARY or k == at.AST_INDEX or k == at.AST_ASSIGN) and
+        nn.ovl_decl != 0 and nw_takes_ref(
+            a, nn.ovl_decl
+        ):
+        nw_ban(g, a, n)
+        ret
+    end
+    if k == at.AST_CALL:
+        known := s.call_decl.Has(n)
+        callee := nn.a
+        if callee != 0 and at.At(a, callee).kind == at.AST_MEMBER:
+            obj := at.At(a, callee).a
+            if obj != 0 and at.At(a, obj).kind == at.AST_IDENTIFIER:
+                g.slot.Put(at.At(a, obj).name, -1)
+            end
+        end
+        each c in nn.list:
+            if c != 0 and at.At(a, c).kind == at.AST_IDENTIFIER and not known:
+                g.slot.Put(at.At(a, c).name, -1)
+            end
+        end
+    end
+    nw_scan(v, s, a, g, nn.a, loops)
+    nw_scan(v, s, a, g, nn.b, loops)
+    nw_scan(v, s, a, g, nn.c, loops)
+    nw_scan(v, s, a, g, nn.d, loops)
+    each c in nn.list:
+        nw_scan(v, s, a, g, c, loops)
+    end
+end
+
+func nw_writes(a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    nn := at.At(a, n)
+    if nn.kind == at.AST_INCDEC or nn.kind == at.AST_ASSIGN or nn.kind == at.AST_BLOCK:
+        ret true
+    end
+    if nw_writes(a, nn.a) or nw_writes(a, nn.b) or nw_writes(a, nn.c) or nw_writes(a, nn.d):
+        ret true
+    end
+    each c in nn.list:
+        if nw_writes(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+func nw_jumps(a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    nn := at.At(a, n)
+    if nn.kind == at.AST_BREAK or nn.kind == at.AST_CONTINUE:
+        ret true
+    end
+    if nw_jumps(a, nn.a) or nw_jumps(a, nn.b) or nw_jumps(a, nn.c) or nw_jumps(a, nn.d):
+        ret true
+    end
+    each c in nn.list:
+        if nw_jumps(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+func nw_skip(g &: Nw, a &: at.Ast, e &: NwEnv, n: int):
+    nw_forget_all(g, a, e, n)
+    if g.brk.Len() > 0 and nw_jumps(a, n):
+        repeat g.brk.Len() in i:
+            mut b := g.brk.Get(i)
+            nw_join(b, e)
+            g.brk.Set(i, b)
+            mut c := g.cont.Get(i)
+            nw_join(c, e)
+            g.cont.Set(i, c)
+        end
+    end
+end
+
+func nw_proved(g &: Nw, n: int, ok: bool):
+    if not g.record:
+        ret
+    end
+    if not ok:
+        g.ok.Put(n, 0)
+    else not g.ok.Has(n):
+        g.ok.Put(n, 1)
+    end
+end
+
+func nw_add(x: i64, y: i64, over &: bool): i64:
+    if (y > (0 as i64) and x > NW_MAX - y) or (y < (0 as i64) and x < NW_MIN - y):
+        over = true
+        ret 0
+    end
+    ret x + y
+end
+
+func nw_sub(x: i64, y: i64, over &: bool): i64:
+    if (y < (0 as i64) and x > NW_MAX + y) or (y > (0 as i64) and x < NW_MIN + y):
+        over = true
+        ret 0
+    end
+    ret x - y
+end
+
+func nw_small(x: NwIv): bool:
+    lim := 2147483648 as i64
+    ret x.lo >= -lim and x.hi <= lim
+end
+
+func nw_mul(x: NwIv, y: NwIv): NwIv:
+    p1 := x.lo * y.lo
+    p2 := x.lo * y.hi
+    p3 := x.hi * y.lo
+    p4 := x.hi * y.hi
+    mut r := NwIv { known = true, lo = p1, hi = p1 }
+    each p in [p2, p3, p4]:
+        if p < r.lo:
+            r.lo = p
+        end
+        if p > r.hi:
+            r.hi = p
+        end
+    end
+    ret r
+end
+
+func nw_arith(v &: Lv, g &: Nw, n: int, op: int, x0: NwIv, y0: NwIv, ts: str): NwIv:
+    top := nw_top(v, ts)
+    if not top.known:
+        ret top
+    end
+    x := nw_conv(v, x0, ts)
+    y := nw_conv(v, y0, ts)
+    mut r := NwIv { known = true }
+    if op == tok.TK_PLUS or op == tok.TK_MINUS or op == tok.TK_STAR:
+        mut over := false
+        if op == tok.TK_PLUS:
+            r.lo = nw_add(x.lo, y.lo, over)
+            r.hi = nw_add(x.hi, y.hi, over)
+        else op == tok.TK_MINUS:
+            r.lo = nw_sub(x.lo, y.hi, over)
+            r.hi = nw_sub(x.hi, y.lo, over)
+        else nw_small(x) and nw_small(y):
+            r = nw_mul(x, y)
+        else:
+            over = true
+        end
+        ok := not over and r.lo >= top.lo and r.hi <= top.hi
+        as_index := n == g.index and not over and str.Equals(ts, "i32") and r.lo >= top.lo and
+            r.hi <= (4294967295 as i64)
+        nw_proved(g, n, ok or as_index)
+        ret ok ? r : top
+    end
+    if op == tok.TK_SLASH and y.lo == y.hi and y.lo > (0 as i64):
+        r.lo = x.lo / y.lo
+        r.hi = x.hi / y.lo
+        ret r
+    end
+    if op == tok.TK_PERCENT and y.lo > (0 as i64):
+        m := y.hi - (1 as i64)
+        r.hi = x.hi < (0 as i64) ? (0 as i64) : (x.hi < m ? x.hi : m)
+        r.lo = x.lo >= (0 as i64) ? (0 as i64) : (x.lo > -m ? x.lo : -m)
+        ret r
+    end
+    if op == tok.TK_AMP and (x.lo >= (0 as i64) or y.lo >= (0 as i64)):
+        r.lo = 0 as i64
+        r.hi = NW_MAX
+        if x.lo >= (0 as i64):
+            r.hi = x.hi
+        end
+        if y.lo >= (0 as i64) and y.hi < r.hi:
+            r.hi = y.hi
+        end
+        ret r
+    end
+    if op == tok.TK_SHR and y.lo == y.hi and y.lo >= (0 as i64) and y.lo < (int_bits(v, ts) as i64):
+        r.lo = x.lo >> y.lo
+        r.hi = x.hi >> y.lo
+        ret r
+    end
+    ret top
+end
+
+func nw_store(v &: Lv, g &: Nw, a &: at.Ast, e &: NwEnv, target: int, x: NwIv):
+    k := nw_slot(g, a, target)
+    if k < 0:
+        ret
+    end
+    r := nw_conv(v, x, at.At(a, target).type_str)
+    e.lo.Set(k, r.known ? r.lo : NW_MIN)
+    e.hi.Set(k, r.known ? r.hi : NW_MAX)
+end
+
+func nw_std_vector(v &: Lv, s &: sm.Sema, a &: at.Ast, obj: int): bool:
+    ts := at.At(a, obj).type_str
+    if not str.StartsWith(ts, "Vector<") and not str.StartsWith(ts, "Vector_"):
+        ret false
+    end
+    mut sname := ""
+    ss := op_struct(v, s, a, ts, sname)
+    ret ss != 0 and str.Equals(pkg_of_scope(s, sm.SymAt(s, ss).home), "collections")
+end
+
+func nw_indexed(g &: Nw, a &: at.Ast, e &: NwEnv, ix: int):
+    k := nw_slot(g, a, ix)
+    if k < 0 or e.dead or not str.Equals(at.At(a, ix).type_str, "i32"):
+        ret
+    end
+    if e.lo.Get(k) < (0 as i64):
+        e.lo.Set(k, 0 as i64)
+    end
+    if e.hi.Get(k) > (2147483646 as i64):
+        e.hi.Set(k, 2147483646 as i64)
+    end
+    if e.lo.Get(k) > e.hi.Get(k):
+        e.dead = true
+    end
+end
+
+func nw_call(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int): NwIv:
+    nn := at.At(a, n)
+    callee := nn.a
+    mut top := nw_top(v, nn.type_str)
+    mut meth := ""
+    mut obj := 0
+    if callee != 0 and at.At(a, callee).kind == at.AST_MEMBER:
+        obj = at.At(a, callee).a
+        meth = at.At(a, callee).name
+        _o := nw_eval(v, s, a, g, e, obj)
+    end
+    vec := obj != 0 and nw_std_vector(v, s, a, obj)
+    access := vec and nn.list.Len() > 0 and (str.Equals(meth, "Get") or str.Equals(meth, "Set"))
+    if access:
+        g.index = nn.list.Get(0)
+    end
+    each c in nn.list:
+        _c := nw_eval(v, s, a, g, e, c)
+    end
+    if not vec:
+        ret top
+    end
+    if (str.Equals(meth, "Len") or str.Equals(meth, "Cap")) and top.known:
+        top.lo = 0 as i64
+        ret top
+    end
+    if not access:
+        ret top
+    end
+    if nn.list.Len() == 1 or not nw_writes(a, nn.list.Get(1)):
+        nw_indexed(g, a, e, nn.list.Get(0))
+    end
+    ret top
+end
+
+func nw_eval_kids(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int):
+    if n == 0:
+        ret
+    end
+    if nw_writes(a, n):
+        nw_skip(g, a, e, n)
+        ret
+    end
+    nn := at.At(a, n)
+    if nn.a != 0:
+        _a := nw_eval(v, s, a, g, e, nn.a)
+    end
+    if nn.b != 0:
+        _b := nw_eval(v, s, a, g, e, nn.b)
+    end
+    if nn.c != 0:
+        _c := nw_eval(v, s, a, g, e, nn.c)
+    end
+    each c in nn.list:
+        _l := nw_eval(v, s, a, g, e, c)
+    end
+end
+
+func nw_eval(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int): NwIv:
+    if n == 0:
+        ret NwIv {}
+    end
+    g.work++
+    nn := at.At(a, n)
+    k := nn.kind
+    if k == at.AST_LITERAL:
+        mut r := nw_top(v, nn.type_str)
+        x := nn.value_int as i64
+        if nn.op == tok.TK_INT and nn.value_hi == (0 as u64) and r.known and x >= r.lo and
+            x <= r.hi:
+            r.lo = x
+            r.hi = x
+        end
+        ret r
+    end
+    if k == at.AST_IDENTIFIER:
+        mut r := nw_top(v, nn.type_str)
+        q := nw_slot(g, a, n)
+        if q >= 0 and r.known and not e.dead:
+            if e.lo.Get(q) > r.lo:
+                r.lo = e.lo.Get(q)
+            end
+            if e.hi.Get(q) < r.hi:
+                r.hi = e.hi.Get(q)
+            end
+            if r.lo > r.hi:
+                r = nw_top(v, nn.type_str)
+            end
+        end
+        ret r
+    end
+    if k == at.AST_BINARY:
+        op := nn.op
+        if op == tok.TK_AND or op == tok.TK_OR:
+            mut t := nw_env(g.n, true)
+            mut f := nw_env(g.n, true)
+            nw_cond(v, s, a, g, e, n, t, f)
+            nw_join(t, f)
+            nw_put(e, t)
+            nw_drop(t)
+            nw_drop(f)
+            ret NwIv {}
+        end
+        x := nw_eval(v, s, a, g, e, nn.a)
+        y := nw_eval(v, s, a, g, e, nn.b)
+        ret nw_arith(v, g, n, op, x, y, nn.type_str)
+    end
+    if k == at.AST_UNARY:
+        x := nw_eval(v, s, a, g, e, nn.a)
+        if nn.op == tok.TK_MINUS and x.known and x.lo > NW_MIN:
+            ret nw_conv(v, NwIv { known = true, lo = -x.hi, hi = -x.lo }, nn.type_str)
+        end
+        ret nw_top(v, nn.type_str)
+    end
+    if k == at.AST_INCDEC:
+        q := nw_slot(g, a, nn.a)
+        if q < 0:
+            _x := nw_eval(v, s, a, g, e, nn.a)
+            ret nw_top(v, nn.type_str)
+        end
+        old := nw_eval(v, s, a, g, e, nn.a)
+        op := nn.op == tok.TK_PLUS_PLUS ? tok.TK_PLUS : tok.TK_MINUS
+        one := NwIv { known = true, lo = 1 as i64, hi = 1 as i64 }
+        fresh := nw_arith(v, g, n, op, old, one, at.At(a, nn.a).type_str)
+        nw_store(v, g, a, e, nn.a, fresh)
+        ret nn.is_prefix ? fresh : old
+    end
+    if k == at.AST_CAST:
+        x := nw_eval(v, s, a, g, e, nn.a)
+        ret nw_conv(v, x, nn.type_str)
+    end
+    if k == at.AST_TERNARY:
+        mut t := nw_env(g.n, true)
+        mut f := nw_env(g.n, true)
+        nw_cond(v, s, a, g, e, nn.a, t, f)
+        x := nw_conv(v, nw_eval(v, s, a, g, t, nn.b), nn.type_str)
+        y := nw_conv(v, nw_eval(v, s, a, g, f, nn.c), nn.type_str)
+        mut r := x
+        if y.lo < r.lo:
+            r.lo = y.lo
+        end
+        if y.hi > r.hi:
+            r.hi = y.hi
+        end
+        nw_join(t, f)
+        nw_put(e, t)
+        nw_drop(t)
+        nw_drop(f)
+        ret r
+    end
+    if k == at.AST_CALL:
+        ret nw_call(v, s, a, g, e, n)
+    end
+    if k == at.AST_INDEX:
+        _o := nw_eval(v, s, a, g, e, nn.a)
+        vec := nw_std_vector(v, s, a, nn.a)
+        if vec:
+            g.index = nn.b
+        end
+        _i := nw_eval(v, s, a, g, e, nn.b)
+        if vec:
+            nw_indexed(g, a, e, nn.b)
+        end
+        ret nw_top(v, nn.type_str)
+    end
+    if k == at.AST_MEMBER:
+        _m := nw_eval(v, s, a, g, e, nn.a)
+        ret nw_top(v, nn.type_str)
+    end
+    if k == at.AST_LAMBDA or k == at.AST_FUNC_ADDR or k == at.AST_THIS or k == at.AST_TYPE:
+        ret nw_top(v, nn.type_str)
+    end
+    if k == at.AST_ARRAY_LIT or k == at.AST_STRUCT_LIT or k == at.AST_FIELD_INIT or
+        k == at.AST_SLICE or k == at.AST_TUPLE or k == at.AST_VARIANT_BOX or k == at.AST_TRY_PREFIX:
+        nw_eval_kids(v, s, a, g, e, n)
+        ret nw_top(v, nn.type_str)
+    end
+    nw_skip(g, a, e, n)
+    ret nw_top(v, nn.type_str)
+end
+
+func nw_limit(e &: NwEnv, k: int, lo: i64, hi: i64):
+    if k < 0 or e.dead:
+        ret
+    end
+    if lo > e.lo.Get(k):
+        e.lo.Set(k, lo)
+    end
+    if hi < e.hi.Get(k):
+        e.hi.Set(k, hi)
+    end
+    if e.lo.Get(k) > e.hi.Get(k):
+        e.dead = true
+    end
+end
+
+func nw_less(e &: NwEnv, kx: int, x: NwIv, ky: int, y: NwIv, strict: bool):
+    d := strict ? (1 as i64) : (0 as i64)
+    if strict and (y.hi == NW_MIN or x.lo == NW_MAX):
+        e.dead = true
+        ret
+    end
+    nw_limit(e, kx, NW_MIN, y.hi - d)
+    nw_limit(e, ky, x.lo + d, NW_MAX)
+end
+
+func nw_refine(e &: NwEnv, op: int, kx: int, x: NwIv, ky: int, y: NwIv):
+    if op == tok.TK_LT or op == tok.TK_LE:
+        nw_less(e, kx, x, ky, y, op == tok.TK_LT)
+    else op == tok.TK_GT or op == tok.TK_GE:
+        nw_less(e, ky, y, kx, x, op == tok.TK_GT)
+    else op == tok.TK_EQ:
+        nw_limit(e, kx, y.lo, y.hi)
+        nw_limit(e, ky, x.lo, x.hi)
+    else op == tok.TK_NE and y.lo == y.hi and kx >= 0:
+        if y.lo == x.lo and x.lo < NW_MAX:
+            nw_limit(e, kx, x.lo + (1 as i64), NW_MAX)
+        else y.lo == x.hi and x.hi > NW_MIN:
+            nw_limit(e, kx, NW_MIN, x.hi - (1 as i64))
+        end
+    end
+end
+
+func nw_negated(op: int): int:
+    if op == tok.TK_LT:
+        ret tok.TK_GE
+    end
+    if op == tok.TK_LE:
+        ret tok.TK_GT
+    end
+    if op == tok.TK_GT:
+        ret tok.TK_LE
+    end
+    if op == tok.TK_GE:
+        ret tok.TK_LT
+    end
+    ret op == tok.TK_EQ ? tok.TK_NE : tok.TK_EQ
+end
+
+func nw_cond(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int, t &: NwEnv, f &: NwEnv
+):
+    nn := at.At(a, n)
+    k := nn.kind
+    if k == at.AST_UNARY and nn.op == tok.TK_NOT and nn.ovl_decl == 0:
+        nw_cond(v, s, a, g, e, nn.a, f, t)
+        ret
+    end
+    if k == at.AST_BINARY and (nn.op == tok.TK_AND or nn.op == tok.TK_OR):
+        mut t1 := nw_env(g.n, true)
+        mut f1 := nw_env(g.n, true)
+        nw_cond(v, s, a, g, e, nn.a, t1, f1)
+        if nn.op == tok.TK_AND:
+            nw_cond(v, s, a, g, t1, nn.b, t, f)
+            nw_join(f, f1)
+        else:
+            nw_cond(v, s, a, g, f1, nn.b, t, f)
+            nw_join(t, t1)
+        end
+        nw_drop(t1)
+        nw_drop(f1)
+        ret
+    end
+    if k == at.AST_BINARY and is_cmp_op(nn.op) and nn.ovl_decl == 0:
+        x := nw_eval(v, s, a, g, e, nn.a)
+        y := nw_eval(v, s, a, g, e, nn.b)
+        nw_put(t, e)
+        nw_put(f, e)
+        if not x.known or not y.known or e.dead or nw_writes(a, nn.b) or is_signed_ts(
+            at.At(a, nn.a).type_str
+        ) != is_signed_ts(at.At(a, nn.b).type_str):
+            ret
+        end
+        kx := nw_slot(g, a, nn.a)
+        ky := nw_slot(g, a, nn.b)
+        nw_refine(t, nn.op, kx, x, ky, y)
+        nw_refine(f, nw_negated(nn.op), kx, x, ky, y)
+        ret
+    end
+    _x := nw_eval(v, s, a, g, e, n)
+    nw_put(t, e)
+    nw_put(f, e)
+    if k == at.AST_LITERAL and (nn.op == tok.TK_KW_TRUE or nn.op == tok.TK_KW_FALSE):
+        if nn.op == tok.TK_KW_TRUE:
+            f.dead = true
+        else:
+            t.dead = true
+        end
+    end
+end
+
+func nw_block(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int):
+    if n == 0:
+        ret
+    end
+    nn := at.At(a, n)
+    if nn.kind != at.AST_BLOCK:
+        nw_stmt(v, s, a, g, e, n)
+        ret
+    end
+    each c in nn.list:
+        nw_stmt(v, s, a, g, e, c)
+    end
+    each d in nn.list:
+        if d == 0:
+            continue
+        end
+        dk := at.At(a, d).kind
+        if dk == at.AST_VAR_DECL or dk == at.AST_CONST_DECL:
+            nw_forget_all_frames(g, e, at.At(a, d).name)
+        else dk == at.AST_DESTRUCT:
+            nw_forget_all(g, a, e, d)
+        end
+    end
+end
+
+func nw_forget_all_frames(g &: Nw, e &: NwEnv, name: str):
+    nw_forget(g, e, name)
+    repeat g.brk.Len() in i:
+        mut b := g.brk.Get(i)
+        nw_forget(g, b, name)
+        mut c := g.cont.Get(i)
+        nw_forget(g, c, name)
+    end
+end
+
+func nw_pass(
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    g &: Nw,
+    head &: NwEnv,
+    cond: int,
+    body: int,
+    post: int,
+    kx: int,
+    iv: NwIv,
+    back &: NwEnv,
+    out &: NwEnv
+):
+    mut e := nw_dup(head)
+    mut t := nw_env(g.n, true)
+    mut f := nw_env(g.n, true)
+    if cond != 0:
+        nw_cond(v, s, a, g, e, cond, t, f)
+    else:
+        nw_put(t, e)
+        if post < 0:
+            nw_put(f, e)
+        end
+    end
+    if kx >= 0 and not t.dead:
+        t.lo.Set(kx, iv.known ? iv.lo : NW_MIN)
+        t.hi.Set(kx, iv.known ? iv.hi : NW_MAX)
+    end
+    g.brk.Push(nw_env(g.n, true))
+    g.cont.Push(nw_env(g.n, true))
+    nw_block(v, s, a, g, t, body)
+    mut b := g.brk.Pop()
+    mut c := g.cont.Pop()
+    nw_join(t, c)
+    if post > 0:
+        nw_stmt(v, s, a, g, t, post)
+    end
+    nw_put(back, t)
+    nw_put(out, f)
+    nw_join(out, b)
+    nw_drop(b)
+    nw_drop(c)
+    nw_drop(t)
+    nw_drop(f)
+    nw_drop(e)
+end
+
+func nw_loop(
+    v &: Lv,
+    s &: sm.Sema,
+    a &: at.Ast,
+    g &: Nw,
+    e &: NwEnv,
+    cond: int,
+    body: int,
+    post: int,
+    kx: int,
+    iv: NwIv
+):
+    repeat (g.depth == 0 ? g.n : 0) in q:
+        if not e.dead and e.lo.Get(q) != NW_MIN:
+            nw_mark_near(g, e.lo.Get(q))
+        end
+        if not e.dead and e.hi.Get(q) != NW_MAX:
+            nw_mark_near(g, e.hi.Get(q))
+        end
+    end
+    was := g.record
+    g.record = false
+    g.depth++
+    mut inv := nw_dup(e)
+    mut back := nw_env(g.n, true)
+    mut out := nw_env(g.n, true)
+    mut round := 0
+    until true:
+        nw_pass(v, s, a, g, inv, cond, body, post, kx, iv, back, out)
+        nw_join(back, e)
+        if nw_inside(back, inv):
+            break
+        end
+        round++
+        if round > NW_ROUNDS or g.work > NW_BUDGET:
+            repeat g.n in w:
+                inv.lo.Set(w, NW_MIN)
+                inv.hi.Set(w, NW_MAX)
+            end
+            inv.dead = false
+            back.dead = true
+            break
+        end
+        if round < 3:
+            nw_join(inv, back)
+        else:
+            nw_widen(g, inv, back)
+        end
+    end
+    if not back.dead:
+        nw_put(inv, back)
+    end
+    g.record = was
+    nw_pass(v, s, a, g, inv, cond, body, post, kx, iv, back, out)
+    nw_put(e, out)
+    g.depth--
+    nw_drop(inv)
+    nw_drop(back)
+    nw_drop(out)
+end
+
+func nw_repeat(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int):
+    nn := at.At(a, n)
+    x := nw_eval(v, s, a, g, e, nn.a)
+    mut iv := NwIv {}
+    if nn.c == 0:
+        if x.known and x.hi > (0 as i64):
+            iv = NwIv { known = true, lo = 0 as i64, hi = x.hi - (1 as i64) }
+        end
+    else:
+        y := nw_eval(v, s, a, g, e, nn.c)
+        mut plain := nn.d == 0
+        if nn.d != 0:
+            _st := nw_eval(v, s, a, g, e, nn.d)
+            step := at.At(a, nn.d).value_int
+            plain = lv_is_int_lit(a, nn.d) and step > (0 as u64) and step < (2147483648 as u64)
+        end
+        far := (1 as i64) << (62 as i64)
+        if plain and x.known and y.known and x.lo > -far and y.lo > -far and x.hi < far and
+            y.hi < far:
+            iv = NwIv {
+                known = true, lo = x.lo < y.lo ? x.lo : y.lo, hi = x.hi > y.hi ? x.hi : y.hi
+            }
+        end
+    end
+    mut kx := -1
+    if str.Len(nn.name) > 0 and g.slot.Has(nn.name):
+        kx = g.slot.Get(nn.name)
+        iv = iv.known ? nw_conv(v, iv, str.Len(nn.type_str) > 0 ? nn.type_str : "i32") : iv
+    end
+    nw_loop(v, s, a, g, e, 0, nn.b, -1, kx, iv)
+    nw_forget_all_frames(g, e, nn.name)
+end
+
+func nw_assign(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int):
+    nn := at.At(a, n)
+    if nw_slot(g, a, nn.a) < 0:
+        if at.At(a, nn.a).kind == at.AST_IDENTIFIER:
+            _r := nw_eval(v, s, a, g, e, nn.b)
+            ret
+        end
+        if nw_writes(a, nn.a) or nw_writes(a, nn.b):
+            nw_skip(g, a, e, n)
+            ret
+        end
+        _t := nw_eval(v, s, a, g, e, nn.a)
+        _r := nw_eval(v, s, a, g, e, nn.b)
+        ret
+    end
+    if nn.op == tok.TK_ASSIGN:
+        x := nw_eval(v, s, a, g, e, nn.b)
+        nw_store(v, g, a, e, nn.a, x)
+        ret
+    end
+    ts := at.At(a, nn.a).type_str
+    old := nw_eval(v, s, a, g, e, nn.a)
+    y := nw_eval(v, s, a, g, e, nn.b)
+    r := nw_arith(v, g, n, compound_base(nn.op), old, y, ts)
+    nw_store(v, g, a, e, nn.a, r)
+end
+
+func nw_stmt(v &: Lv, s &: sm.Sema, a &: at.Ast, g &: Nw, e &: NwEnv, n: int):
+    if n == 0 or e.dead:
+        ret
+    end
+    g.work++
+    nn := at.At(a, n)
+    k := nn.kind
+    if k == at.AST_BLOCK:
+        nw_block(v, s, a, g, e, n)
+        ret
+    end
+    if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
+        mut x := NwIv {}
+        if nn.a != 0:
+            x = nw_eval(v, s, a, g, e, nn.a)
+        end
+        nw_forget(g, e, nn.name)
+        if g.slot.Has(nn.name) and g.slot.Get(nn.name) >= 0 and nn.a != 0:
+            q := g.slot.Get(nn.name)
+            r := nw_conv(v, x, str.Len(nn.type_str) > 0 ? nn.type_str : "i32")
+            if r.known:
+                e.lo.Set(q, r.lo)
+                e.hi.Set(q, r.hi)
+            end
+        end
+        ret
+    end
+    if k == at.AST_ASSIGN:
+        nw_assign(v, s, a, g, e, n)
+        ret
+    end
+    if k == at.AST_INCDEC:
+        _i := nw_eval(v, s, a, g, e, n)
+        ret
+    end
+    if k == at.AST_EXPR_STMT and nn.a != 0:
+        if at.At(a, nn.a).kind == at.AST_ASSIGN:
+            nw_assign(v, s, a, g, e, nn.a)
+        else:
+            _x := nw_eval(v, s, a, g, e, nn.a)
+        end
+        ret
+    end
+    if k == at.AST_RETURN or k == at.AST_THROW:
+        _r := nw_eval(v, s, a, g, e, nn.a)
+        e.dead = true
+        ret
+    end
+    if k == at.AST_IF:
+        mut t := nw_env(g.n, true)
+        mut f := nw_env(g.n, true)
+        nw_cond(v, s, a, g, e, nn.a, t, f)
+        nw_block(v, s, a, g, t, nn.b)
+        nw_block(v, s, a, g, f, nn.c)
+        nw_join(t, f)
+        nw_put(e, t)
+        nw_drop(t)
+        nw_drop(f)
+        ret
+    end
+    if (k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT) and g.depth >= NW_DEPTH:
+        nw_skip(g, a, e, n)
+        ret
+    end
+    if k == at.AST_UNTIL:
+        nw_loop(v, s, a, g, e, nn.a, nn.b, 0, -1, NwIv {})
+        ret
+    end
+    if k == at.AST_FOR:
+        nw_stmt(v, s, a, g, e, nn.a)
+        nw_loop(v, s, a, g, e, nn.b, nn.d, nn.c, -1, NwIv {})
+        if nn.a != 0 and at.At(a, nn.a).kind == at.AST_VAR_DECL:
+            nw_forget_all_frames(g, e, at.At(a, nn.a).name)
+        end
+        ret
+    end
+    if k == at.AST_REPEAT:
+        nw_repeat(v, s, a, g, e, n)
+        ret
+    end
+    if k == at.AST_BREAK or k == at.AST_CONTINUE:
+        lv := k == at.AST_BREAK ? at.BreakLevels(a, n) : 1
+        ix := g.brk.Len() - lv
+        if ix >= 0:
+            mut to_env := k == at.AST_BREAK ? g.brk.Get(ix) : g.cont.Get(ix)
+            nw_join(to_env, e)
+            if k == at.AST_BREAK:
+                g.brk.Set(ix, to_env)
+            else:
+                g.cont.Set(ix, to_env)
+            end
+        end
+        e.dead = true
+        ret
+    end
+    if k == at.AST_DEFER:
+        ret
+    end
+    nw_skip(g, a, e, n)
+end
+
+func nw_flag(v &: Lv, n: int, op: int, ts: str): str:
+    if op != tok.TK_PLUS and op != tok.TK_MINUS and op != tok.TK_STAR:
+        ret ""
+    end
+    if not v.nw.Has(n) or v.nw.Get(n) == 0 or is_float(ts):
+        ret ""
+    end
+    ret is_signed_ts(ts) ? " nsw" : " nuw"
+end
+
+func nw_analyze(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int): HashMap<int, int>:
+    mut g := Nw {}
+    none := HashMap {} as HashMap<int, int>
+    fnode := at.Get(a, fn)
+    if v.safe or fnode.a == 0:
+        ret none
+    end
+    mut loops := 0
+    repeat fnode.list.Len() in i:
+        p := at.At(a, fnode.list.Get(i))
+        if p.kind == at.AST_PARAM and not p.is_ref and i < sm.SigAt(s, sig).params.Len():
+            nw_add_slot(v, g, p.name, sm.ToString(s, sm.SigAt(s, sig).params.Get(i)))
+        else:
+            g.slot.Put(p.name, -1)
+        end
+    end
+    nw_scan(v, s, a, g, fnode.a, loops)
+    if loops > 0:
+        nw_mark_near(g, 0 as i64)
+        nw_mark_near(g, 2147483647 as i64)
+        nw_mark_near(g, -2147483648 as i64)
+        mut e := nw_env(g.n, false)
+        nw_block(v, s, a, g, e, fnode.a)
+        nw_drop(e)
+    end
+    over := g.work > NW_BUDGET
+    g.slot.Free()
+    g.marks.Free()
+    g.brk.Free()
+    g.cont.Free()
+    if over:
+        g.ok.Free()
+        ret none
+    end
+    ret g.ok
+end

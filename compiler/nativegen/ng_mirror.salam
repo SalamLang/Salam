@@ -1,0 +1,271 @@
+package nativegen
+
+const MIR_MAX_BLOCKS := 1500
+const MIR_MAX_SLOTS := 256
+const MIR_ROUNDS := 24
+
+struct Mir:
+    pub slots: Vector<int> = Vector {}
+    pub offs: Vector<i64> = Vector {}
+    pub key: Vector<int> = Vector {}
+    pub head: Vector<int> = Vector {}
+    pub next: Vector<int> = Vector {}
+    pub taken: Vector<bool> = Vector {}
+    pub cur: Vector<int> = Vector {}
+    pub ins: Vector<int> = Vector {}
+    pub seen: Vector<bool> = Vector {}
+    pub uses: Vector<int> = Vector {}
+    pub defs: Vector<int> = Vector {}
+end
+
+func mir_tracked(r: int): bool:
+    ret r >= 0 and r < 16 and r != RSP and r != R10 and r != R11
+end
+
+func mir_wide(g &: Ng, i: int): bool:
+    ret (g.mc.op[i] == M_LD or g.mc.op[i] == M_ST) and g.mc.mk[i] == MK_FRAME and g.mc.mi[i] < 0 and
+        g.mc.sz[i] == 8
+end
+
+func mir_keys(g &: Ng, m &: Mir): bool:
+    repeat g.mc.fs_size.Len():
+        m.head.Push(-1)
+    end
+    repeat g.mc.op.Len() in i:
+        mut k := -1
+        if mir_wide(g, i):
+            s := slot_loc(g, g.mc.mb[i])
+            md := g.mc.md[i]
+            k = m.head[s]
+            until k >= 0 and m.offs[k] != md:
+                k = m.next[k]
+            end
+            if k < 0:
+                k = m.slots.Len()
+                if k >= MIR_MAX_SLOTS:
+                    ret false
+                end
+                m.slots.Push(s)
+                m.offs.Push(md)
+                m.next.Push(m.head[s])
+                m.head[s] = k
+            end
+        end
+        m.key.Push(k)
+    end
+    repeat m.slots.Len() in a:
+        repeat m.slots.Len() in b:
+            d := m.offs[a] - m.offs[b]
+            if a != b and m.slots[a] == m.slots[b] and d > (-8 as i64) and d < (8 as i64):
+                ret false
+            end
+        end
+    end
+    ret m.slots.Len() > 0
+end
+
+func mir_drop_reg(m &: Mir, r: int):
+    if not mir_tracked(r):
+        ret
+    end
+    bit := 1 << r
+    repeat m.cur.Len() in k:
+        m.cur[k] &= (0xffff ^ bit)
+    end
+end
+
+func mir_drop_slot(m &: Mir, s: int):
+    if s < 0 or s >= m.head.Len():
+        ret
+    end
+    mut k := m.head[s]
+    until k >= 0:
+        m.cur[k] = 0
+        k = m.next[k]
+    end
+end
+
+func mir_holder(mask: int): int:
+    repeat 16 in r:
+        if (mask & (1 << r)) != 0:
+            ret r
+        end
+    end
+    ret -1
+end
+
+func mir_step(g &: Ng, m &: Mir, i: int, apply: bool):
+    op := g.mc.op[i]
+    if op == M_NOP or op == M_LABEL or op == M_JMP or op == M_JCC or op == M_RET or op == M_UD2:
+        ret
+    end
+    if op == M_CALL or op == M_CALLR or not sf_known(op):
+        repeat m.cur.Len() in c:
+            m.cur[c] = 0
+        end
+        ret
+    end
+    k := m.key[i]
+    r0 := g.mc.r0[i]
+    r1 := g.mc.r1[i]
+    if k >= 0 and op == M_LD:
+        mask := m.cur[k]
+        if mir_tracked(r0) and (mask & (1 << r0)) != 0:
+            if apply:
+                g.mc.op[i] = M_NOP
+            end
+            ret
+        end
+        h := mir_holder(mask)
+        mir_drop_reg(m, r0)
+        if apply and h >= 0:
+            g.mc.op[i] = M_MOV_RR
+            g.mc.r1[i] = h
+            g.mc.mk[i] = MK_NONE
+        end
+        if mir_tracked(r0):
+            m.cur[k] |= (1 << r0)
+        end
+        ret
+    end
+    if k >= 0 and op == M_ST:
+        if mir_tracked(r1) and (m.cur[k] & (1 << r1)) != 0:
+            if apply:
+                g.mc.op[i] = M_NOP
+            end
+            ret
+        end
+        m.cur[k] = mir_tracked(r1) ? 1 << r1 : 0
+        ret
+    end
+    if op == M_MOV_RR and g.mc.sz[i] == 8 and mir_tracked(r0) and mir_tracked(r1):
+        if r0 != r1:
+            repeat m.cur.Len() in c2:
+                if (m.cur[c2] & (1 << r1)) != 0:
+                    m.cur[c2] |= (1 << r0)
+                else:
+                    m.cur[c2] &= (0xffff ^ (1 << r0))
+                end
+            end
+        end
+        ret
+    end
+    if ptr_write(g, i):
+        repeat m.slots.Len() in c3:
+            if m.taken[m.slots[c3]]:
+                m.cur[c3] = 0
+            end
+        end
+    end
+    if g.mc.mk[i] == MK_FRAME and op != M_LEA and not frame_read_only(op, g.mc.cc[i]):
+        mir_drop_slot(m, slot_loc(g, g.mc.mb[i]))
+    end
+    mi_regs(g, i, m.uses, m.defs)
+    each d in m.defs:
+        mir_drop_reg(m, d)
+    end
+end
+
+func mir_meet(m &: Mir, t &: Chot, b: int, first &: Vector<int>, nxt &: Vector<int>):
+    nk := m.slots.Len()
+    mut e := first[b]
+    if b == 0 or e < 0:
+        repeat nk in k0:
+            m.cur[k0] = 0
+        end
+        ret
+    end
+    repeat nk in k:
+        m.cur[k] = 0xffff
+    end
+    until e >= 0:
+        p := t.pfrom[e]
+        if m.seen[p]:
+            repeat nk in j:
+                m.cur[j] &= m.ins[p * nk + j]
+            end
+        end
+        e = nxt[e]
+    end
+end
+
+func mirror_slots(g &: Ng):
+    if g.arch != NG_ARCH_X64:
+        ret
+    end
+    mut m := Mir {}
+    mut t := Chot {}
+    mut first := Vector {} as Vector<int>
+    mut nxt := Vector {} as Vector<int>
+    if mir_keys(g, m):
+        chot_blocks(g, t)
+    end
+    if t.nb > 0 and t.nb <= MIR_MAX_BLOCKS:
+        nk := m.slots.Len()
+        m.taken = taken_slots(g)
+        repeat nk:
+            m.cur.Push(0)
+        end
+        repeat t.nb:
+            first.Push(-1)
+            m.seen.Push(false)
+        end
+        repeat t.pto.Len() in e:
+            nxt.Push(first[t.pto[e]])
+            first[t.pto[e]] = e
+        end
+        repeat t.nb * nk:
+            m.ins.Push(0)
+        end
+        mut changed := true
+        mut rounds := 0
+        until changed and rounds < MIR_ROUNDS:
+            changed = false
+            rounds++
+            repeat t.nb in b:
+                mir_meet(m, t, b, first, nxt)
+                mut i := t.bstart[b]
+                until i < t.bstart[b + 1]:
+                    mir_step(g, m, i, false)
+                    i++
+                end
+                repeat nk in k:
+                    if not m.seen[b] or m.ins[b * nk + k] != m.cur[k]:
+                        m.ins[b * nk + k] = m.cur[k]
+                        changed = true
+                    end
+                end
+                m.seen[b] = true
+            end
+        end
+        if not changed:
+            repeat t.nb in b2:
+                mir_meet(m, t, b2, first, nxt)
+                mut i2 := t.bstart[b2]
+                until i2 < t.bstart[b2 + 1]:
+                    mir_step(g, m, i2, true)
+                    i2++
+                end
+            end
+        end
+    end
+    first.Free()
+    nxt.Free()
+    m.slots.Free()
+    m.offs.Free()
+    m.key.Free()
+    m.head.Free()
+    m.next.Free()
+    m.taken.Free()
+    m.cur.Free()
+    m.ins.Free()
+    m.seen.Free()
+    m.uses.Free()
+    m.defs.Free()
+    t.lpos.Free()
+    t.bstart.Free()
+    t.bof.Free()
+    t.cold.Free()
+    t.pfrom.Free()
+    t.pto.Free()
+end

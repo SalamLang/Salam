@@ -13,7 +13,7 @@ func _hs_next_msg(h &: Handshake, buf &: Buf, typ &: int, body &: Buf): bool:
             end
             if buf.len >= 4 + mlen:
                 typ = _bufat(buf, 0)
-                _hash_update(h.tr, buf.p, 4 + mlen)
+                _hs_note(h, buf.p, 4 + mlen)
                 _bufreset(body)
                 repeat mlen in i:
                     _put8(body, _bufat(buf, 4 + i))
@@ -43,6 +43,32 @@ func _hs_next_msg(h &: Handshake, buf &: Buf, typ &: int, body &: Buf): bool:
     ret _hs_fail(h, "handshake did not converge")
 end
 
+func _send_client_certificate13(h &: Handshake): bool:
+    mut msg := _newbuf(1024)
+    defer _buf_free(msg)
+    _build_client_certificate(h.auth, true, msg)
+    _hash_update(h.tr, msg.p, msg.len)
+    if not _rec_write(h.rec, REC_HANDSHAKE, msg.p, msg.len):
+        ret false
+    end
+    if h.auth == null or h.auth[0].scheme == 0:
+        ret true
+    end
+    mut th := _newbuf(64)
+    defer _buf_free(th)
+    _hs_transcript(h, th)
+    mut content := _newbuf(192)
+    defer _buf_free(content)
+    _client_cv_content13(th, content)
+    mut cv := _newbuf(600)
+    defer _buf_free(cv)
+    if not _sign_certificate_verify(h.auth[0].key, h.auth[0].scheme, content, cv):
+        ret false
+    end
+    _hash_update(h.tr, cv.p, cv.len)
+    ret _rec_write(h.rec, REC_HANDSHAKE, cv.p, cv.len)
+end
+
 func _alert_text(a: Buf): str:
     if a.len < 2:
         ret "malformed alert"
@@ -52,6 +78,8 @@ func _alert_text(a: Buf): str:
     if d == ALERT_BAD_RECORD_MAC: ret "peer reported bad record MAC" end
     if d == ALERT_HANDSHAKE_FAILURE: ret "peer reported handshake failure" end
     if d == ALERT_BAD_CERTIFICATE: ret "peer rejected our certificate" end
+    if d == ALERT_UNKNOWN_CA: ret "peer does not trust the issuer of our certificate" end
+    if d == ALERT_CERTIFICATE_REQUIRED: ret "peer requires a client certificate" end
     if d == ALERT_ILLEGAL_PARAMETER: ret "peer reported illegal parameter" end
     if d == ALERT_DECODE_ERROR: ret "peer could not decode our message" end
     if d == ALERT_DECRYPT_ERROR: ret "peer reported decrypt error" end
@@ -74,34 +102,37 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     defer _buf_free(sesshash)
 
     if not _hs_next_msg(h, buf, typ, body):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_CERTIFICATE:
         ret _conn_fail(c, "expected Certificate")
     end
     if not _hs_read_cert_list(h, _readerof(body), false):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
 
     if not _hs_next_msg(h, buf, typ, body):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_SERVER_KEY_EXCHANGE:
         ret _conn_fail(c, "expected ServerKeyExchange (static RSA suites are not offered)")
     end
     sker := _readerof(body)
     if not _tls12_parse_ske(h, sker):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
 
     if not _hs_next_msg(h, buf, typ, body):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     mut cert_requested := false
     if typ == HS_CERTIFICATE_REQUEST:
+        if not _read_cert_request12(h, _readerof(body)):
+            ret _conn_fail_msg(c, h.err)
+        end
         cert_requested = true
         if not _hs_next_msg(h, buf, typ, body):
-            ret _conn_fail(c, h.err)
+            ret _conn_fail_msg(c, h.err)
         end
     end
     if typ != HS_SERVER_HELLO_DONE:
@@ -113,12 +144,10 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     end
 
     if cert_requested:
-        mut ccert := _newbuf(8)
+        mut ccert := _newbuf(16)
         defer _buf_free(ccert)
-        _put8(ccert, HS_CERTIFICATE)
-        _put24(ccert, 3)
-        _put24(ccert, 0)
-        _hash_update(h.tr, ccert.p, ccert.len)
+        _build_client_certificate(h.auth, false, ccert)
+        _hs_note(h, ccert.p, ccert.len)
         if not _rec_write(h.rec, REC_HANDSHAKE, ccert.p, ccert.len):
             ret _conn_fail(c, "could not send client Certificate")
         end
@@ -127,7 +156,7 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     mut cke := _newbuf(256)
     defer _buf_free(cke)
     _tls12_client_key_exchange(h, h.group, cke)
-    _hash_update(h.tr, cke.p, cke.len)
+    _hs_note(h, cke.p, cke.len)
     if not _rec_write(h.rec, REC_HANDSHAKE, cke.p, cke.len):
         ret _conn_fail(c, "could not send ClientKeyExchange")
     end
@@ -141,6 +170,18 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
         _tls12_master(h.hash, h.shared.p, h.shared.len, h.crand, h.srand, h.master.p)
     end
     h.master.len = MASTER_SECRET_LEN
+
+    if h.auth != null and h.auth[0].requested and h.auth[0].scheme != 0:
+        mut cv := _newbuf(600)
+        defer _buf_free(cv)
+        if not _sign_certificate_verify(h.auth[0].key, h.auth[0].scheme, h.auth[0].seen, cv):
+            ret _conn_fail(c, "could not sign with the client key")
+        end
+        _hs_note(h, cv.p, cv.len)
+        if not _rec_write(h.rec, REC_HANDSHAKE, cv.p, cv.len):
+            ret _conn_fail(c, "could not send client CertificateVerify")
+        end
+    end
 
     mut ccs := _newbuf(1)
     defer _buf_free(ccs)
@@ -157,7 +198,7 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     mut fin := _newbuf(32)
     defer _buf_free(fin)
     _tls12_finished_msg(h, PRF_LABEL_CLIENT_FINISHED, th, fin)
-    _hash_update(h.tr, fin.p, fin.len)
+    _hs_note(h, fin.p, fin.len)
     if not _rec_write(h.rec, REC_HANDSHAKE, fin.p, fin.len):
         ret _conn_fail(c, "could not send Finished")
     end
@@ -170,7 +211,7 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     _tls12_finished_msg(h, PRF_LABEL_SERVER_FINISHED, th2, want)
 
     if not _hs_next_msg(h, buf, typ, body):
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_FINISHED:
         ret _conn_fail(c, "expected server Finished")
@@ -247,6 +288,25 @@ func _read_server_hello(h &: Handshake, frag &: Buf, shlen &: int, err &: str): 
 end
 
 func _do_handshake(c &: Conn, cfg: Config): bool:
+    if cfg.cert_file.Len() == 0:
+        if cfg.key_file.Len() > 0:
+            ret _conn_fail(c, "a client key was given without a certificate")
+        end
+        ret _run_handshake(c, cfg)
+    end
+    mut problem := ""
+    auth := _client_auth_load(cfg.cert_file, cfg.key_file, problem)
+    if auth == null:
+        ret _conn_fail(c, problem)
+    end
+    c.h.auth = auth
+    done := _run_handshake(c, cfg)
+    c.h.auth = null
+    _client_auth_free(auth)
+    ret done
+end
+
+func _run_handshake(c &: Conn, cfg: Config): bool:
     mut h := c.h
     mut ch := _newbuf(512)
     defer _buf_free(ch)
@@ -276,7 +336,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
     shr := _newreader(_bufptr(frag, 4), shlen)
     if not _hs_parse_server_hello(h, shr):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
 
     if h.hrr:
@@ -306,7 +366,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
         shr2 := _newreader(_bufptr(frag, 4), shlen)
         if not _hs_parse_server_hello(h, shr2):
             c.h = h
-            ret _conn_fail(c, h.err)
+            ret _conn_fail_msg(c, h.err)
         end
         if h.ver != TLS13:
             c.h = h
@@ -315,8 +375,8 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
         _hash_update(h.tr, frag.p, 4 + shlen)
     else:
         h.tr = _hash_init(h.hash)
-        _hash_update(h.tr, ch.p, ch.len)
-        _hash_update(h.tr, frag.p, 4 + shlen)
+        _hs_note(h, ch.p, ch.len)
+        _hs_note(h, frag.p, 4 + shlen)
     end
     if frag.len > 4 + shlen:
         _putraw(buf, _bufptr(frag, 4 + shlen), frag.len - (4 + shlen))
@@ -336,7 +396,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
 
     if not _hs_next_msg(h, buf, typ, body):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_ENCRYPTED_EXTENSIONS:
         c.h = h
@@ -345,23 +405,18 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
 
     if not _hs_next_msg(h, buf, typ, body):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
-    mut cert_ctx := _newbuf(256)
-    defer _buf_free(cert_ctx)
     mut cert_requested := false
     if typ == HS_CERTIFICATE_REQUEST:
-        if body.len < 1 or _bufat(body, 0) + 1 > body.len:
+        if not _read_cert_request13(h, _readerof(body)):
             c.h = h
-            ret _conn_fail(c, "malformed CertificateRequest")
-        end
-        repeat _bufat(body, 0) in i:
-            _put8(cert_ctx, _bufat(body, 1 + i))
+            ret _conn_fail_msg(c, h.err)
         end
         cert_requested = true
         if not _hs_next_msg(h, buf, typ, body):
             c.h = h
-            ret _conn_fail(c, h.err)
+            ret _conn_fail_msg(c, h.err)
         end
     end
     if typ != HS_CERTIFICATE:
@@ -371,7 +426,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
     certr := _readerof(body)
     if not _hs_parse_certificate(h, certr):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
 
     mut th_cv := _newbuf(64)
@@ -380,7 +435,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
 
     if not _hs_next_msg(h, buf, typ, body):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_CERTIFICATE_VERIFY:
         c.h = h
@@ -389,7 +444,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
     cvr := _readerof(body)
     if not _hs_verify_cert_verify(h, cvr, th_cv):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
 
     if not _verify_peer_chain(c, h, cfg):
@@ -403,7 +458,7 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
 
     if not _hs_next_msg(h, buf, typ, body):
         c.h = h
-        ret _conn_fail(c, h.err)
+        ret _conn_fail_msg(c, h.err)
     end
     if typ != HS_FINISHED:
         c.h = h
@@ -440,19 +495,9 @@ func _do_handshake(c &: Conn, cfg: Config): bool:
 
     mut th_cfin := _newbuf(64)
     defer _buf_free(th_cfin)
-    if cert_requested:
-        mut ccert := _newbuf(16 + cert_ctx.len)
-        defer _buf_free(ccert)
-        _put8(ccert, HS_CERTIFICATE)
-        _put24(ccert, 1 + cert_ctx.len + 3)
-        _put8(ccert, cert_ctx.len)
-        _putbuf(ccert, cert_ctx)
-        _put24(ccert, 0)
-        _hash_update(h.tr, ccert.p, ccert.len)
-        if not _rec_write(h.rec, REC_HANDSHAKE, ccert.p, ccert.len):
-            c.h = h
-            ret _conn_fail(c, "could not send client Certificate")
-        end
+    if cert_requested and not _send_client_certificate13(h):
+        c.h = h
+        ret _conn_fail(c, "could not send the client certificate")
     end
     _hs_transcript(h, th_cfin)
 

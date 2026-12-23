@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
+- Validated types take `format = "ulid"`.
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 

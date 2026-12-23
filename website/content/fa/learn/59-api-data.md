@@ -180,7 +180,7 @@ E367: فیلد 'عبارت' از ورودی GET نمی تواند در رشته 
 | مقادیر | `values`  | `رشته`، `صحیح`  | تنها مقدارهای مجاز: `مقادیر = "red"، "green"`                        |
 | پیام   | `message` | هر گونه         | متن هر شکست این گونه، به زبان پیش‌فرض                                |
 
-- قالب‌های آماده این‌ها هستند: `email`، `url`، `uuid`، `date`، `datetime`، `time`، `phone` (E.164)، `ip`، `hostname`، `slug` و برای ایران `national_id_ir`، `mobile_ir`، `iban_ir` و `postal_code_ir`.
+- قالب‌های آماده این‌ها هستند: `email`، `url`، `uuid`، `date`، `datetime`، `time`، `phone` (E.164)، `ip`، `hostname`، `slug`، `ulid` و برای ایران `national_id_ir`، `mobile_ir`، `iban_ir` و `postal_code_ir`.
 - `تابع بررسی() پرتاب خطا` (انگلیسی `check`) پس از تنظیم‌ها اجرا می‌شود و فقط وقتی که آن‌ها بگذرند. `رابط‌برنامه.نامعتبر(کد)` شکست را نام می‌برد و متنش از `locales/` می‌آید ([درس خطاها](/learn/api-errors/#locales)).
 - گونه‌ی جدا روی عدد، `منطقی`، `نویسه` یا `رشته` ساخته می‌شود، پس گونه‌ی بررسی‌شده‌ی فهرست وجود ندارد. شمار عضوهای یک `وکتور` را در `بررسی` ورودی بسنجید.
 
@@ -200,7 +200,7 @@ E367: فیلد 'عبارت' از ورودی GET نمی تواند در رشته 
 ```
 E369: 'بازه' برای نوع رشته کاربرد ندارد
 خطا[خطا۳۶۹]: الگو کامپایل نمی‌شود: [A-
-خطا[خطا۳۶۹]: قالب ناشناختهٔ 'emial'؛ قالب‌ها این‌ها هستند: email، url، uuid، date، datetime، time، phone، ip، hostname، slug، national_id_ir، mobile_ir، iban_ir و postal_code_ir
+خطا[خطا۳۶۹]: قالب ناشناختهٔ 'emial'؛ قالب‌ها این‌ها هستند: email، url، uuid، date، datetime، time، phone، ip، hostname، slug، national_id_ir، mobile_ir، iban_ir، postal_code_ir و ulid
 ```
 
 ## ورودی نادرست چه شکلی دارد {#checks}

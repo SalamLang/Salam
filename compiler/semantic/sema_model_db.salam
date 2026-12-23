@@ -1,0 +1,581 @@
+package semantic
+
+import str
+import os
+import io
+import conv
+import db.sql
+import encoding.toml
+import encoding.value
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include pth "../sal_path.salam"
+
+struct ModelProject:
+    pub root: str = ""
+    pub dialect: int = -1
+    pub catalog: sql.Catalog = sql.Catalog {}
+end
+
+func model_report(s &: Sema, a &: at.Ast, code: int, m: SemaModel, nid: int, msg: str):
+    save := s.file
+    s.file = m.file
+    model_error(s, a, code, nid, msg)
+    s.file = save
+end
+
+func model_root(file: str): str:
+    mut dir := pth.PathDir(file)
+    if str.Len(dir) == 0:
+        dir = "."
+    end
+    repeat 6:
+        if os.Exists(pth.PathJoin(dir, "salam.toml")):
+            ret dir
+        end
+        dir = str.Equals(dir, ".") ? ".." : pth.PathJoin(dir, "..")
+    end
+    ret ""
+end
+
+func model_dialect_id(name: str): int:
+    if str.Equals(name, "sqlite"):
+        ret sql.SQLITE
+    end
+    if str.Equals(name, "postgres"):
+        ret sql.POSTGRES
+    end
+    if str.Equals(name, "mysql"):
+        ret sql.MYSQL
+    end
+    ret -1
+end
+
+func model_read_dialect(s &: Sema, a &: at.Ast, root: str, m: SemaModel): int:
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(io.ReadFile(pth.PathJoin(root, "salam.toml")))
+    catch e:
+        model_report(s, a, 470, m, m.table_node, "salam.toml: " + e.message)
+        ret -1
+    end
+    mut ok := false
+    section := value.ObjectGetOk(doc, "db", ok)
+    if not ok:
+        ret -1
+    end
+    mut id := -1
+    if value.IsObject(section):
+        name := value.ObjectGetOk(section, "dialect", ok)
+        if ok and value.IsString(name):
+            id = model_dialect_id(value.AsString(name))
+        end
+    end
+    if id < 0:
+        model_report(
+            s,
+            a,
+            470,
+            m,
+            m.table_node,
+            i18.Tr("salam.toml: [db] dialect must be 'sqlite', 'postgres' or 'mysql'")
+        )
+    end
+    ret id
+end
+
+func model_migration_number(file: str): int:
+    mut i := 0
+    until i < file.Len() and file[i] >= '0' and file[i] <= '9':
+        i++
+    end
+    if i == 0 or i >= file.Len() or file[i] != '_':
+        ret 0
+    end
+    ret conv.ParseIntOr(str.Substr(file, 0, i), 0) as int
+end
+
+func model_apply_migrations(
+    s &: Sema, a &: at.Ast, root: str, m: SemaModel, cat &: sql.Catalog
+): bool:
+    dir := pth.PathJoin(root, "migrations")
+    if not os.IsDir(dir):
+        ret true
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    mut numbers := Vector {} as Vector<int>
+    defer numbers.Free()
+    mut ok := true
+    each e in entries:
+        if not str.EndsWith(e, ".sql") or str.EndsWith(e, ".down.sql"):
+            continue
+        end
+        number := model_migration_number(e)
+        if number <= 0:
+            model_report(
+                s,
+                a,
+                470,
+                m,
+                m.table_node,
+                co.Format1(
+                    i18.Tr("'migrations/%s' is not named like 001_name.sql"), co.ArgStr(e)
+                )
+            )
+            ok = false
+            continue
+        end
+        mut at_i := files.Len()
+        until at_i > 0 and numbers.Get(at_i - 1) > number:
+            at_i--
+        end
+        files.Insert(at_i, e)
+        numbers.Insert(at_i, number)
+    end
+    each f in files:
+        mut report := sql.Apply(cat, io.ReadFile(pth.PathJoin(dir, f)))
+        repeat report.items.Len() in i:
+            item := report.items.Get(i)
+            if item.severity != sql.ERROR:
+                continue
+            end
+            model_report(
+                s,
+                a,
+                470,
+                m,
+                m.table_node,
+                "migrations/" + f + ":" + item.line + ": " + item.message
+            )
+            ok = false
+            break
+        end
+        sql.FreeReport(report)
+    end
+    ret ok
+end
+
+func model_one_of(base: str, names: str): bool:
+    list := str.Split(names, "|")
+    defer list.Free()
+    each n in list:
+        if str.Equals(n, base):
+            ret true
+        end
+    end
+    ret false
+end
+
+func model_sql_fits(dialect: int, col: sql.Column, kind: str, maxlen: int): bool:
+    integer := str.StartsWith(kind, "i")
+    textual := str.Equals(kind, "str") or str.Equals(kind, "uuid") or str.Equals(kind, "ulid")
+    if dialect == sql.SQLITE:
+        if integer or str.Equals(kind, "bool"):
+            ret col.kind == sql.TYPE_INT or col.kind == sql.TYPE_BOOL
+        end
+        if str.Equals(kind, "f64"):
+            ret col.kind == sql.TYPE_FLOAT
+        end
+        ret col.kind == sql.TYPE_TEXT
+    end
+    upper := col.type_name.Upper()
+    mut base := upper.Copy()
+    mut size := 0
+    open := str.Find(upper, "(")
+    if open >= 0:
+        base = str.Substr(upper, 0, open)
+        close := str.Find(upper, ")")
+        if close > open:
+            size = conv.ParseIntOr(str.Substr(upper, open + 1, close - open - 1), 0) as int
+        end
+    end
+    base = base.Trim()
+    mysql := dialect == sql.MYSQL
+    if str.Equals(kind, "i16"):
+        ret model_one_of(
+            base,
+            mysql ? "SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT" : "SMALLINT|INT2|INTEGER|INT|INT4|BIGINT|INT8|SMALLSERIAL|SERIAL|BIGSERIAL"
+        )
+    end
+    if str.Equals(kind, "i32"):
+        ret model_one_of(
+            base, mysql ? "INT|INTEGER|BIGINT" : "INTEGER|INT|INT4|BIGINT|INT8|SERIAL|BIGSERIAL"
+        )
+    end
+    if str.Equals(kind, "i64"):
+        ret model_one_of(base, mysql ? "BIGINT" : "BIGINT|INT8|BIGSERIAL")
+    end
+    if str.Equals(kind, "f64"):
+        ret model_one_of(
+            base, mysql ? "DOUBLE|DOUBLE PRECISION|REAL" : "DOUBLE PRECISION|FLOAT8|FLOAT"
+        )
+    end
+    if str.Equals(kind, "bool"):
+        if mysql:
+            ret model_one_of(base, "BOOLEAN|BOOL") or (str.Equals(base, "TINYINT") and size <= 1)
+        end
+        ret model_one_of(base, "BOOLEAN|BOOL")
+    end
+    if not textual:
+        ret false
+    end
+    if model_one_of(base, "TEXT|MEDIUMTEXT|LONGTEXT"):
+        ret true
+    end
+    exact := str.Equals(kind, "uuid") ? 36 : (str.Equals(kind, "ulid") ? 26 : 0)
+    if str.Equals(kind, "uuid") and not mysql and str.Equals(base, "UUID"):
+        ret true
+    end
+    if model_one_of(base, "CHAR|CHARACTER"):
+        ret exact > 0 and size == exact
+    end
+    if not model_one_of(base, "VARCHAR|CHARACTER VARYING"):
+        ret false
+    end
+    if size == 0:
+        ret not mysql
+    end
+    if exact > 0:
+        ret size >= exact
+    end
+    ret maxlen > 0 and size >= maxlen
+end
+
+func model_kind_name(c: ModelColumn): str:
+    if str.Equals(c.kind, "str") and c.maxlen > 0:
+        ret "str, " + str.FromInt(c.maxlen)
+    end
+    ret c.kind
+end
+
+func model_same_set(x: Vector<str>, y: Vector<str>): bool:
+    if x.Len() != y.Len():
+        ret false
+    end
+    each want in x:
+        low := want.Lower()
+        mut found := false
+        each have in y:
+            if str.Equals(have.Lower(), low):
+                found = true
+            end
+        end
+        if not found:
+            ret false
+        end
+    end
+    ret true
+end
+
+func model_list(x: Vector<str>): str:
+    mut out := ""
+    repeat x.Len() in i:
+        if i > 0:
+            out += ", "
+        end
+        out += x.Get(i)
+    end
+    ret out
+end
+
+func model_column_of(m: SemaModel, field: str): str:
+    each c in m.columns:
+        if str.Equals(c.field, field):
+            ret c.name
+        end
+    end
+    ret field
+end
+
+func model_db_table(cat: sql.Catalog, name: str): int:
+    low := name.Lower()
+    repeat cat.tables.Len() in i:
+        if str.Equals(cat.tables.Get(i).name.Lower(), low):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func model_db_column(t: sql.Table, name: str): int:
+    low := name.Lower()
+    repeat t.columns.Len() in i:
+        if str.Equals(t.columns.Get(i).name.Lower(), low):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func model_db_columns(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel, t: sql.Table):
+    each c in m.columns:
+        at_i := model_db_column(t, c.name)
+        if at_i < 0:
+            model_report(
+                s,
+                a,
+                465,
+                m,
+                c.node,
+                co.Format2(
+                    i18.Tr("column '%s' of table '%s' is in no migration; add it with a migration"),
+                    co.ArgStr(c.name),
+                    co.ArgStr(m.table)
+                )
+            )
+            continue
+        end
+        col := t.columns.Get(at_i)
+        where := m.table + "." + col.name
+        if not model_sql_fits(dialect, col, c.kind, c.maxlen):
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format4(
+                    i18.Tr("column '%s' is %s, which cannot hold field '%s' (%s)"),
+                    co.ArgStr(where),
+                    co.ArgStr(col.type_name),
+                    co.ArgStr(c.field),
+                    co.ArgStr(model_kind_name(c))
+                )
+            )
+        end
+        if c.nullable and col.not_null:
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format2(
+                    i18.Tr("field '%s' is optional, but column '%s' is NOT NULL"),
+                    co.ArgStr(c.field),
+                    co.ArgStr(where)
+                )
+            )
+        else not c.nullable and not col.not_null:
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format2(
+                    i18.Tr("field '%s' is not optional, but column '%s' allows NULL"),
+                    co.ArgStr(c.field),
+                    co.ArgStr(where)
+                )
+            )
+        end
+        if m.numbered and m.keys.Len() == 1 and str.Equals(c.name, m.keys.Get(0)) and
+            not col.auto and not col.has_default:
+            model_report(
+                s,
+                a,
+                469,
+                m,
+                c.node,
+                co.Format1(
+                    i18.Tr("key field '%s' is numbered by the database, but its column is not"),
+                    co.ArgStr(c.field)
+                )
+            )
+        end
+    end
+    each col in t.columns:
+        if not col.not_null or col.has_default or col.auto or col.generated:
+            continue
+        end
+        mut mapped := false
+        low := col.name.Lower()
+        each c in m.columns:
+            if str.Equals(c.name.Lower(), low):
+                mapped = true
+            end
+        end
+        if not mapped:
+            model_report(
+                s,
+                a,
+                467,
+                m,
+                m.table_node,
+                co.Format2(
+                    i18.Tr("column '%s' is NOT NULL with no default, and '%s' has no field for it"),
+                    co.ArgStr(m.table + "." + col.name),
+                    co.ArgStr(m.name)
+                )
+            )
+        end
+    end
+end
+
+func model_db_keys(s &: Sema, a &: at.Ast, m: SemaModel, t: sql.Table):
+    mut primary := Vector {} as Vector<str>
+    defer primary.Free()
+    each col in t.columns:
+        if col.primary:
+            primary.Push(col.name)
+        end
+    end
+    if not model_same_set(m.keys, primary):
+        model_report(
+            s,
+            a,
+            469,
+            m,
+            m.table_node,
+            co.Format4(
+                i18.Tr("the primary key of table '%s' is (%s), but the key of '%s' is (%s)"),
+                co.ArgStr(m.table),
+                co.ArgStr(model_list(primary)),
+                co.ArgStr(m.name),
+                co.ArgStr(model_list(m.keys))
+            )
+        )
+    end
+    list := at.Models(a, at.Get(a, m.decl).ext)
+    repeat list.Len() in i:
+        node := at.Get(a, list.Get(i))
+        if not str.Equals(node.name, "unique"):
+            continue
+        end
+        mut want := Vector {} as Vector<str>
+        repeat node.list.Len() in j:
+            want.Push(model_column_of(m, at.Get(a, node.list.Get(j)).name))
+        end
+        mut found := false
+        each ix in t.indexes:
+            if ix.unique and not ix.partial and not ix.expression and model_same_set(want, ix.columns):
+                found = true
+            end
+        end
+        if not found:
+            model_report(
+                s,
+                a,
+                468,
+                m,
+                list.Get(i),
+                co.Format2(
+                    i18.Tr("table '%s' has no unique constraint on (%s)"),
+                    co.ArgStr(m.table),
+                    co.ArgStr(model_list(want))
+                )
+            )
+        end
+        want.Free()
+    end
+end
+
+func model_mysql_text(s &: Sema, a &: at.Ast, m: SemaModel):
+    mut indexed := Vector {} as Vector<str>
+    defer indexed.Free()
+    each k in m.keys:
+        indexed.Push(k)
+    end
+    list := at.Models(a, at.Get(a, m.decl).ext)
+    repeat list.Len() in i:
+        node := at.Get(a, list.Get(i))
+        if str.Equals(node.name, "unique") or str.Equals(node.name, "index"):
+            repeat node.list.Len() in j:
+                indexed.Push(model_column_of(m, at.Get(a, node.list.Get(j)).name))
+            end
+        end
+    end
+    each c in m.columns:
+        if not str.Equals(c.kind, "str") or c.maxlen > 0:
+            continue
+        end
+        mut needs := c.defaulted
+        each name in indexed:
+            if str.Equals(name, c.name):
+                needs = true
+            end
+        end
+        if needs:
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format1(
+                    i18.Tr(
+                        "MySQL cannot index or default a str with no maximum length; give field '%s' a type with 'length'"
+                    ),
+                    co.ArgStr(c.field)
+                )
+            )
+        end
+    end
+end
+
+func model_db_check(s &: Sema, a &: at.Ast):
+    if s.models.Len() == 0:
+        ret
+    end
+    mut projects := Vector {} as Vector<ModelProject>
+    each m in s.models:
+        root := model_root(m.file)
+        if str.Len(root) == 0:
+            continue
+        end
+        mut at_i := -1
+        repeat projects.Len() in i:
+            if str.Equals(projects.Get(i).root, root):
+                at_i = i
+            end
+        end
+        if at_i < 0:
+            mut p := ModelProject { root = root, dialect = model_read_dialect(s, a, root, m) }
+            if p.dialect >= 0:
+                p.catalog = sql.NewCatalog(sql.DialectOf(p.dialect))
+                if not model_apply_migrations(s, a, root, m, p.catalog):
+                    p.dialect = -1
+                end
+            end
+            at_i = projects.Len()
+            projects.Push(p)
+        end
+        p := projects.Get(at_i)
+        if p.dialect < 0:
+            continue
+        end
+        if p.dialect == sql.MYSQL:
+            model_mysql_text(s, a, m)
+        end
+        tid := model_db_table(p.catalog, m.table)
+        if tid < 0:
+            model_report(
+                s,
+                a,
+                465,
+                m,
+                m.table_node,
+                co.Format2(
+                    i18.Tr("table '%s' of '%s' is in no migration; write one in migrations/"),
+                    co.ArgStr(m.table),
+                    co.ArgStr(m.name)
+                )
+            )
+            continue
+        end
+        table := p.catalog.tables.Get(tid)
+        model_db_columns(s, a, p.dialect, m, table)
+        model_db_keys(s, a, m, table)
+    end
+    repeat projects.Len() in i:
+        owned := projects.Ref(i)
+        sql.FreeCatalog(owned.catalog)
+    end
+    projects.Free()
+end

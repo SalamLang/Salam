@@ -40,7 +40,7 @@ pub struct Bulk:
     pub func Insert(document: bson.Doc): Bulk:
         mut id := bson.ObjectId {}
         state := this.handle as _Bulk*
-        client := (state[0].ns as _Ns*)[0].client as _Client*
+        client := _client_of(state[0].ns as _Ns*)
         if _usable(client, document, "inserted"):
             _queue(this.handle, _INSERT, _with_id(document, id))
         else:
@@ -132,7 +132,7 @@ pub struct Bulk:
         ns := state[0].ns as _Ns*
         mut result := Result { ok = true }
         if state[0].rejected.failed:
-            client := ns[0].client as _Client*
+            client := _client_of(ns)
             _copy_fault(client[0].fault, state[0].rejected)
             _clear_fault(state[0].rejected)
             _clear(state)
@@ -163,14 +163,14 @@ pub struct Bulk:
             result.upserted += part.upserted
             if part.upserted > 0: result.id = part.id end
             if not part.ok:
-                client := ns[0].client as _Client*
+                client := _client_of(ns)
                 _copy_fault(failure, client[0].fault)
                 result.ok = false
                 if state[0].ordered or client[0].reply.handle == null: break end
             end
         end
         if failure.failed:
-            client := ns[0].client as _Client*
+            client := _client_of(ns)
             _copy_fault(client[0].fault, failure)
         end
         _clear_fault(failure)
@@ -216,17 +216,18 @@ end
 func _batched(
     ns: _Ns*, kind: int, docs &: Vector<bson.Doc>, options: bson.Doc, result &: Result
 ):
-    client := ns[0].client as _Client*
+    client := _client_of(ns)
     if docs.Len() == 0:
         _fail(client[0].fault, "there is nothing to write")
         result.ok = false
         ret
     end
-    if not _connect(client):
+    primary := _select(client, "primary", bson.Value {}, 0)
+    if primary == null:
         result.ok = false
         ret
     end
-    opened := client[0].conn as _Conn*
+    opened := primary[0].conn as _Conn*
     max_batch := opened[0].max_batch
     room := opened[0].max_message - 65536
     mut verb := "insert"
@@ -253,9 +254,8 @@ func _batched(
         end
         command := bson.New().Add(verb, ns[0].coll)
         _merge(command, options)
-        _concerns(client, command)
         done := _execute(
-            client, ns[0].db, command, sequence, docs, first, count
+            client, ns[0].db, command, sequence, docs, first, count, false
         )
         _add_counts(kind, client[0].reply, result)
         if not done:
@@ -286,7 +286,7 @@ func _queue_update(
 ):
     state := handle as _Bulk*
     ns := state[0].ns as _Ns*
-    client := ns[0].client as _Client*
+    client := _client_of(ns)
     if not _changes(client, filter, update, replace) or not _usable_options(client, options):
         _copy_fault(state[0].rejected, client[0].fault)
         ret
@@ -299,7 +299,7 @@ end
 func _queue_delete(handle: void*, filter: bson.Doc, limit: int):
     state := handle as _Bulk*
     ns := state[0].ns as _Ns*
-    client := ns[0].client as _Client*
+    client := _client_of(ns)
     if not _usable(client, filter, "filter"):
         _copy_fault(state[0].rejected, client[0].fault)
         ret

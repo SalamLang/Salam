@@ -1,0 +1,498 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import sync
+import crypto
+import encoding.bson
+import net.internal.rawsock
+
+const _UNKNOWN := 0
+const _STANDALONE := 1
+const _MONGOS := 2
+const _PRIMARY := 3
+const _SECONDARY := 4
+const _ARBITER := 5
+const _OTHER := 6
+
+const _HEARTBEAT_MS := 10000
+const _MIN_WIRE := 8
+
+struct _Server:
+    pub address: str = ""
+    pub conn: void* = null
+    pub kind: int = 0
+    pub set_name: str = ""
+    pub tags: bson.Doc = bson.Doc {}
+    pub mechanisms: bson.Doc = bson.Doc {}
+    pub authenticated: bool = false
+    pub sessions: bool = false
+    pub removed: bool = false
+    pub rtt: i64 = -1
+    pub last_write: i64 = 0
+    pub last_update: i64 = 0
+    pub fault: _Fault = _Fault {}
+end
+
+func _server_at(client: _Client*, i: int): _Server*:
+    ret client[0].servers.Get(i) as _Server*
+end
+
+func _add_server(client: _Client*, address: str):
+    repeat client[0].servers.Len() in i:
+        known := _server_at(client, i)
+        if str.EqualFold(known[0].address, address):
+            known[0].removed = false
+            ret
+        end
+    end
+    s := mem.AllocateZeroed(size(_Server) as u64) as _Server*
+    s[0] = _Server {}
+    s[0].address = str.Clone(address)
+    client[0].servers.Push(s as void*)
+end
+
+func _forget(s: _Server*):
+    _hang_up(s[0].conn as _Conn*)
+    s[0].conn = null
+    s[0].kind = _UNKNOWN
+    s[0].authenticated = false
+end
+
+func _free_server(s: _Server*):
+    _forget(s)
+    _drop(s[0].address)
+    _drop(s[0].set_name)
+    s[0].tags.Free()
+    s[0].mechanisms.Free()
+    _clear_fault(s[0].fault)
+    mem.Free(s as void*)
+end
+
+func _platform(): str:
+    if SALAM_OS_WINDOWS: ret "Windows" end
+    if SALAM_OS_MAC: ret "Darwin" end
+    ret "Linux"
+end
+
+func _hello_command(o &: _Options, first: bool): bson.Doc:
+    hello := bson.New().Add("isMaster", 1).Add("helloOk", true)
+    if not first: ret hello end
+    hello.Open("client")
+    if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close() end
+    hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.1").Close()
+    hello.Open("os").Add("type", _platform()).Close()
+    hello.Close()
+    if o.user.Len() > 0 and o.mechanism.Len() == 0:
+        hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
+    end
+    ret hello
+end
+
+func _listed(reply: bson.Doc, address: str): bool:
+    names := ["hosts", "passives", "arbiters"]
+    repeat 3 in n:
+        mut items := reply.Get(names[n]).Walk()
+        until items.Next():
+            host := items.Current().AsString()
+            same := str.EqualFold(host, address)
+            mem.Free(host as void*)
+            if same: ret true end
+        end
+    end
+    ret false
+end
+
+func _add_members(client: _Client*, reply: bson.Doc):
+    names := ["hosts", "passives", "arbiters"]
+    repeat 3 in n:
+        mut items := reply.Get(names[n]).Walk()
+        until items.Next():
+            host := items.Current().AsString()
+            _add_server(client, host)
+            mem.Free(host as void*)
+        end
+    end
+end
+
+func _note_election(client: _Client*, election: str):
+    _drop(client[0].max_election)
+    client[0].max_election = _keep(election)
+end
+
+func _stale_primary(client: _Client*, reply: bson.Doc, wire: int): bool:
+    mut election := ""
+    if reply.Has("electionId"): election = reply.Get("electionId").AsObjectId().Hex() end
+    defer _drop(election)
+    version := reply.Has("setVersion") ? reply.Get("setVersion").AsLong() : -1 as i64
+    order := str.Compare(election, client[0].max_election)
+    if wire >= 17:
+        if order < 0 or (order == 0 and version < client[0].max_set): ret true end
+        _note_election(client, election)
+        client[0].max_set = version
+        ret false
+    end
+    if election.Len() > 0 and version >= 0:
+        if client[0].max_election.Len() > 0 and
+            (client[0].max_set > version or (client[0].max_set == version and order < 0)):
+            ret true
+        end
+        _note_election(client, election)
+    end
+    if version > client[0].max_set: client[0].max_set = version end
+    ret false
+end
+
+func _member_kind(reply: bson.Doc, writable: bool): int:
+    if writable: ret _PRIMARY end
+    if reply.Get("hidden").AsBool(): ret _OTHER end
+    if reply.Get("secondary").AsBool(): ret _SECONDARY end
+    if reply.Get("arbiterOnly").AsBool(): ret _ARBITER end
+    ret _OTHER
+end
+
+func _describe(s: _Server*, reply: bson.Doc):
+    c := s[0].conn as _Conn*
+    c[0].wire = reply.Get("maxWireVersion").AsInt()
+    if reply.Has("maxBsonObjectSize"): c[0].max_doc = reply.Get("maxBsonObjectSize").AsLong() end
+    if reply.Has("maxMessageSizeBytes"):
+        c[0].max_message = reply.Get("maxMessageSizeBytes").AsLong()
+    end
+    if reply.Has("maxWriteBatchSize"):
+        c[0].max_batch = reply.Get("maxWriteBatchSize").AsInt()
+    end
+    s[0].sessions = reply.Has("logicalSessionTimeoutMinutes")
+    s[0].last_update = sync.NowMs()
+    s[0].last_write = reply.Has(
+        "lastWrite.lastWriteDate"
+    ) ? reply.Get("lastWrite.lastWriteDate").AsDate().ms : 0 as i64
+    s[0].tags.Free()
+    s[0].tags = reply.Has("tags") ? reply.Get("tags").AsDoc() : bson.New()
+    if reply.Has("saslSupportedMechs"):
+        s[0].mechanisms.Free()
+        s[0].mechanisms = bson.New().Add("offered", reply.Get("saslSupportedMechs"))
+    end
+    kind := reply.Get("msg").AsString()
+    mongos := kind == "isdbgrid"
+    mem.Free(kind as void*)
+    _drop(s[0].set_name)
+    s[0].set_name = _taken(reply.Get("setName").AsString())
+    writable := reply.Get("isWritablePrimary").AsBool() or reply.Get("ismaster").AsBool()
+    if mongos:
+        s[0].kind = _MONGOS
+    else s[0].set_name.Len() > 0:
+        s[0].kind = _member_kind(reply, writable)
+    else reply.Get("isreplicaset").AsBool():
+        s[0].kind = _OTHER
+    else:
+        s[0].kind = _STANDALONE
+    end
+end
+
+func _update_members(client: _Client*, s: _Server*, reply: bson.Doc):
+    if client[0].opts.direct or s[0].set_name.Len() == 0: ret end
+    if s[0].kind == _PRIMARY:
+        if _stale_primary(client, reply, (s[0].conn as _Conn*)[0].wire):
+            s[0].kind = _UNKNOWN
+            ret
+        end
+        _add_members(client, reply)
+        repeat client[0].servers.Len() in i:
+            other := _server_at(client, i)
+            if not _listed(reply, other[0].address):
+                other[0].removed = true
+                _forget(other)
+            end
+        end
+        ret
+    end
+    _add_members(client, reply)
+    me := reply.Get("me").AsString()
+    if me.Len() > 0 and not str.EqualFold(me, s[0].address):
+        s[0].removed = true
+        _forget(s)
+    end
+    mem.Free(me as void*)
+end
+
+func _probe(client: _Client*, s: _Server*):
+    fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
+    if fresh:
+        _forget(s)
+        dialled := _dial(s[0].address, client[0].opts)
+        if not dialled[0].open:
+            _fail(s[0].fault, dialled[0].err)
+            _hang_up(dialled)
+            ret
+        end
+        s[0].conn = dialled as void*
+        s[0].rtt = -1
+    end
+    c := s[0].conn as _Conn*
+    rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.connect_ms)
+    command := _hello_command(client[0].opts, fresh)
+    defer command.Free()
+    mut empty := _no_docs()
+    defer empty.Free()
+    mut reply := bson.Doc {}
+    started := sync.NowMs()
+    if not _round_trip(
+        c, "admin", command, "", empty, 0, 0, reply, s[0].fault
+    ) or s[0].fault.failed:
+        reply.Free()
+        _forget(s)
+        ret
+    end
+    defer reply.Free()
+    elapsed := sync.NowMs() - started
+    s[0].rtt = s[0].rtt < 0 ? elapsed : (s[0].rtt * 4 + elapsed) / 5
+    rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms)
+    if reply.Get("maxWireVersion").AsInt() < _MIN_WIRE:
+        _fail(s[0].fault, "the server is too old: MongoDB 4.2 or newer is needed")
+        _forget(s)
+        ret
+    end
+    _describe(s, reply)
+    wanted := client[0].opts.replica_set
+    if wanted.Len() > 0 and s[0].set_name != wanted:
+        _fail(s[0].fault, s[0].address + " is not a member of replica set " + wanted)
+        _forget(s)
+        ret
+    end
+    _update_members(client, s, reply)
+end
+
+func _scan(client: _Client*):
+    mut i := 0
+    until i < client[0].servers.Len():
+        s := _server_at(client, i)
+        i++
+        if not s[0].removed: _probe(client, s) end
+    end
+    client[0].last_scan = sync.NowMs()
+end
+
+func _is_replica_set(client: _Client*): bool:
+    if client[0].opts.replica_set.Len() > 0: ret true end
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        if s[0].set_name.Len() > 0: ret true end
+    end
+    ret false
+end
+
+func _of_kind(client: _Client*, kind: int): Vector<void*>:
+    mut out := Vector {} as Vector<void*>
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        if not s[0].removed and s[0].kind == kind: out.Push(s as void*) end
+    end
+    ret out
+end
+
+func _nearest(candidates &: Vector<void*>, window: int): void*:
+    mut best := -1 as i64
+    each p in candidates:
+        s := p as _Server*
+        if best < 0 or s[0].rtt < best: best = s[0].rtt end
+    end
+    mut close := Vector {} as Vector<void*>
+    defer close.Free()
+    each p in candidates:
+        s := p as _Server*
+        if s[0].rtt <= best + window as i64: close.Push(p) end
+    end
+    if close.Len() == 0: ret null end
+    dice := mem.Allocate(1 as u64) as u8*
+    defer mem.Free(dice as void*)
+    dice[0] = 0 as u8
+    crypto.RandomBytes(dice as void*, 1)
+    ret close.Get((dice[0] as int) % close.Len())
+end
+
+func _matches(tags: bson.Doc, wanted: bson.Value): bool:
+    mut fields := wanted.Walk()
+    until fields.Next():
+        key := fields.Key()
+        expected := fields.Current().AsString()
+        actual := tags.Get(key).AsString()
+        same := actual == expected
+        mem.Free(key as void*)
+        mem.Free(expected as void*)
+        mem.Free(actual as void*)
+        if not same: ret false end
+    end
+    ret true
+end
+
+func _by_tags(candidates &: Vector<void*>, tags: bson.Value):
+    if tags.Len() == 0: ret end
+    mut sets := tags.Walk()
+    until sets.Next():
+        mut kept := Vector {} as Vector<void*>
+        each p in candidates:
+            s := p as _Server*
+            if _matches(s[0].tags, sets.Current()): kept.Push(p) end
+        end
+        if kept.Len() > 0:
+            candidates.Clear()
+            each p in kept:
+                candidates.Push(p)
+            end
+            kept.Free()
+            ret
+        end
+        kept.Free()
+    end
+    candidates.Clear()
+end
+
+func _by_staleness(client: _Client*, candidates &: Vector<void*>, seconds: int):
+    if seconds <= 0: ret end
+    mut primaries := _of_kind(client, _PRIMARY)
+    defer primaries.Free()
+    mut freshest := 0 as i64
+    each p in candidates:
+        s := p as _Server*
+        if s[0].last_write > freshest: freshest = s[0].last_write end
+    end
+    mut kept := Vector {} as Vector<void*>
+    defer kept.Free()
+    each p in candidates:
+        s := p as _Server*
+        mut lag := freshest - s[0].last_write
+        if primaries.Len() > 0:
+            head := primaries.Get(0) as _Server*
+            lag = (s[0].last_update - s[0].last_write) - (head[0].last_update - head[0].last_write)
+        end
+        if s[0].kind == _PRIMARY or lag + (_HEARTBEAT_MS as i64) <= (seconds as i64) * 1000:
+            kept.Push(p)
+        end
+    end
+    candidates.Clear()
+    each p in kept:
+        candidates.Push(p)
+    end
+end
+
+func _choose(client: _Client*, mode: str, tags: bson.Value, staleness: int): void*:
+    if client[0].opts.direct:
+        only := _server_at(client, 0)
+        ret only[0].kind == _UNKNOWN ? null : only as void*
+    end
+    window := client[0].opts.local_ms
+    mut routers := _of_kind(client, _MONGOS)
+    defer routers.Free()
+    if routers.Len() > 0: ret _nearest(routers, window) end
+    mut primaries := _of_kind(client, _PRIMARY)
+    defer primaries.Free()
+    if not _is_replica_set(client):
+        mut alone := _of_kind(client, _STANDALONE)
+        defer alone.Free()
+        ret alone.Len() > 0 ? alone.Get(0) : null
+    end
+    primary := primaries.Len() > 0 ? primaries.Get(0) : null
+    if mode == "primary" or (mode == "primaryPreferred" and primary != null): ret primary end
+    mut candidates := _of_kind(client, _SECONDARY)
+    defer candidates.Free()
+    if mode == "nearest" and primary != null: candidates.Push(primary) end
+    _by_staleness(client, candidates, staleness)
+    _by_tags(candidates, tags)
+    if candidates.Len() == 0 and mode == "secondaryPreferred": ret primary end
+    ret _nearest(candidates, window)
+end
+
+func _sign_in(client: _Client*, s: _Server*): bool:
+    if client[0].opts.user.Len() == 0 or s[0].authenticated or s[0].kind == _ARBITER: ret true end
+    c := s[0].conn as _Conn*
+    mut offered := bson.Value {}
+    if s[0].mechanisms.handle != null: offered = s[0].mechanisms.Get("offered") end
+    if not _authenticate(
+        c, client[0].opts, offered, client[0].fault
+    ):
+        _forget(s)
+        ret false
+    end
+    s[0].authenticated = true
+    ret true
+end
+
+func _explain_no_server(client: _Client*, mode: str):
+    mut reached := false
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        if not s[0].removed and s[0].kind != _UNKNOWN: reached = true end
+    end
+    if not reached:
+        repeat client[0].servers.Len() in i:
+            s := _server_at(client, i)
+            if not s[0].removed and s[0].fault.failed:
+                _copy_fault(client[0].fault, s[0].fault)
+                ret
+            end
+        end
+    end
+    if mode == "primary":
+        _fail(client[0].fault, "no server in the list is a primary")
+        ret
+    end
+    _fail(client[0].fault, "no server matches the read preference " + mode)
+end
+
+func _select(client: _Client*, mode: str, tags: bson.Value, staleness: int): _Server*:
+    mut scanned := false
+    if client[0].last_scan == 0 or sync.NowMs() - client[0].last_scan > _HEARTBEAT_MS as i64:
+        _scan(client)
+        scanned = true
+    end
+    deadline := sync.NowMs() + client[0].opts.selection_ms as i64
+    until true:
+        found := _choose(client, mode, tags, staleness)
+        if found != null:
+            s := found as _Server*
+            if s[0].conn == null or not (s[0].conn as _Conn*)[0].open:
+                _probe(client, s)
+                client[0].last_scan = 0
+            end
+            if s[0].kind != _UNKNOWN:
+                if not _sign_in(client, s): ret null as _Server* end
+                ret s
+            end
+        end
+        if not scanned:
+            _scan(client)
+            scanned = true
+            continue
+        end
+        if not _is_replica_set(client) or sync.NowMs() >= deadline: break end
+        sync.SleepMs(500)
+        _scan(client)
+    end
+    _explain_no_server(client, mode)
+    ret null as _Server*
+end
+
+func _kind_name(kind: int): str:
+    switch kind:
+        1: ret "standalone" end
+        2: ret "mongos" end
+        3: ret "primary" end
+        4: ret "secondary" end
+        5: ret "arbiter" end
+        6: ret "other" end
+    end
+    ret "unknown"
+end

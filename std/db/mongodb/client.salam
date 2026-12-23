@@ -15,29 +15,30 @@ package mongodb
 
 import mem
 import str
-import conv
-import net.internal.rawsock
-import os
 import encoding.bson
-
-const _MIN_WIRE := 8
 
 struct _Ns:
     pub client: void* = null
     pub db: str = ""
     pub coll: str = ""
+    pub settings: bson.Doc = bson.Doc {}
+    pub signature: str = ""
 end
 
 struct _Client:
     pub opts: _Options = _Options {}
-    pub conn: void* = null
+    pub servers: Vector<void*> = Vector {} as Vector<void*>
     pub fault: _Fault = _Fault {}
     pub reply: bson.Doc = bson.Doc {}
     pub names: Vector<void*> = Vector {} as Vector<void*>
     pub api_version: str = ""
-    pub primary: bool = false
-    pub mongos: bool = false
-    pub set_name: str = ""
+    pub settings: bson.Doc = bson.Doc {}
+    pub used: void* = null
+    pub session: u8* = null
+    pub transaction: i64 = 0
+    pub max_election: str = ""
+    pub max_set: i64 = -1
+    pub last_scan: i64 = 0
 end
 
 @en "Client"
@@ -85,13 +86,13 @@ pub struct Client:
     @en "Ping"
     @fa "پینگ"
     pub func Ping(): bool:
-        ret _run(this.handle as _Client*, "admin", bson.New().Add("ping", 1))
+        ret _run(_root(this.handle as _Client*), "admin", bson.New().Add("ping", 1))
     end
 
     @en "RunCommand"
     @fa "اجرای فرمان"
     pub func RunCommand(db: str, command: bson.Doc): bson.Doc:
-        ret _raw_command(this.handle as _Client*, db, command)
+        ret _raw_command(_root(this.handle as _Client*), db, command)
     end
 
     @en "LastReply"
@@ -111,7 +112,7 @@ pub struct Client:
     @en "DB"
     @fa "پایگاه"
     pub func DB(name: str): Database:
-        ret Database { handle = _cell(this.handle as _Client*, name, "") }
+        ret Database { handle = _cell(this.handle as _Client*, name, "", bson.Doc {}) }
     end
 
     @en "DefaultDB"
@@ -120,13 +121,13 @@ pub struct Client:
         client := this.handle as _Client*
         mut name := client[0].opts.database
         if name.Len() == 0: name = "test" end
-        ret Database { handle = _cell(client, name, "") }
+        ret Database { handle = _cell(client, name, "", bson.Doc {}) }
     end
 
     @en "ListDatabaseNames"
     @fa "نام پایگاه‌ها"
     pub func ListDatabaseNames(): Vector<str>:
-        client := this.handle as _Client*
+        client := _root(this.handle as _Client*)
         mut out := Vector {} as Vector<str>
         if not _run(
             client, "admin", bson.New().Add("listDatabases", 1).Add("nameOnly", true)
@@ -140,147 +141,60 @@ pub struct Client:
         ret out
     end
 
+    @en "Topology"
+    @fa "هم‌بندی"
+    pub func Topology(): bson.Doc:
+        client := this.handle as _Client*
+        out := bson.NewArray()
+        repeat client[0].servers.Len() in i:
+            s := _server_at(client, i)
+            if s[0].removed: continue end
+            out.OpenItem().Add("address", s[0].address).Add("type", _kind_name(s[0].kind))
+            out.Add("roundTripMs", s[0].rtt)
+            if s[0].tags.handle != null and s[0].tags.Len() > 0: out.Add("tags", s[0].tags) end
+            out.Close()
+        end
+        ret out
+    end
+
     @en "Close"
     @fa "بستن"
     pub func Close():
         client := this.handle as _Client*
         if client == null: ret end
-        _hang_up(client[0].conn as _Conn*)
+        if client[0].session != null and client[0].used != null:
+            goodbye := bson.New()
+            goodbye.OpenArray("endSessions").OpenItem()
+            goodbye.Add(
+                "id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 }
+            )
+            goodbye.Close().Close()
+            _sent := _send_to(client, client[0].used, "admin", goodbye)
+        end
+        each p in client[0].servers:
+            _free_server(p as _Server*)
+        end
+        client[0].servers.Free()
         each p in client[0].names:
             ns := p as _Ns*
-            mem.Free(ns[0].db as void*)
-            mem.Free(ns[0].coll as void*)
+            _drop(ns[0].db)
+            _drop(ns[0].coll)
+            _drop(ns[0].signature)
+            ns[0].settings.Free()
             mem.Free(p)
         end
         client[0].names.Free()
         client[0].opts.hosts.Free()
+        client[0].opts.tags.Free()
+        client[0].opts.tag_sets.Free()
         client[0].reply.Free()
         _clear_fault(client[0].fault)
-        _drop(client[0].set_name)
+        _drop(client[0].max_election)
         _drop(client[0].api_version)
+        if client[0].session != null: mem.Free(client[0].session as void*) end
         mem.Free(this.handle)
         this.handle = null
     end
-end
-
-func _platform(): str:
-    if SALAM_OS_WINDOWS: ret "Windows" end
-    if SALAM_OS_MAC: ret "Darwin" end
-    ret "Linux"
-end
-
-func _hello_command(o &: _Options): bson.Doc:
-    hello := bson.New().Add("isMaster", 1).Add("helloOk", true)
-    hello.Open("client")
-    if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close() end
-    hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.0").Close()
-    hello.Open("os").Add("type", _platform()).Close()
-    hello.Close()
-    if o.user.Len() > 0 and o.mechanism.Len() == 0:
-        hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
-    end
-    ret hello
-end
-
-func _handshake(client: _Client*, c: _Conn*, f &: _Fault): bool:
-    mut empty := _no_docs()
-    defer empty.Free()
-    command := _hello_command(client[0].opts)
-    defer command.Free()
-    mut reply := bson.Doc {}
-    if not _round_trip(
-        c, "admin", command, "", empty, 0, 0, reply, f
-    ):
-        ret false
-    end
-    defer reply.Free()
-    if f.failed: ret false end
-    c[0].wire = reply.Get("maxWireVersion").AsInt()
-    if c[0].wire < _MIN_WIRE:
-        _fail(f, "the server is too old: MongoDB 4.2 or newer is needed")
-        ret false
-    end
-    if reply.Has("maxBsonObjectSize"): c[0].max_doc = reply.Get("maxBsonObjectSize").AsLong() end
-    if reply.Has("maxMessageSizeBytes"):
-        c[0].max_message = reply.Get("maxMessageSizeBytes").AsLong()
-    end
-    if reply.Has("maxWriteBatchSize"):
-        c[0].max_batch = reply.Get("maxWriteBatchSize").AsInt()
-    end
-    kind := reply.Get("msg").AsString()
-    client[0].mongos = kind == "isdbgrid"
-    mem.Free(kind as void*)
-    _drop(client[0].set_name)
-    client[0].set_name = _taken(reply.Get("setName").AsString())
-    client[0].primary = reply.Get("isWritablePrimary").AsBool() or reply.Get("ismaster").AsBool()
-    hint := reply.Get("primary").AsString()
-    defer mem.Free(hint as void*)
-    if not client[0].primary and hint.Len() > 0:
-        mut known := false
-        each host in client[0].opts.hosts:
-            if host == hint: known = true end
-        end
-        if not known and not client[0].opts.direct: client[0].opts.hosts.Push(str.Clone(hint)) end
-    end
-    if client[0].opts.user.Len() > 0:
-        ret _authenticate(
-            c, client[0].opts, reply.Get("saslSupportedMechs"), f
-        )
-    end
-    ret true
-end
-
-func _accepts(client: _Client*): bool:
-    if client[0].mongos or client[0].primary or client[0].opts.direct: ret true end
-    if client[0].set_name.Len() == 0 and client[0].opts.replica_set.Len() == 0: ret true end
-    mode := client[0].opts.read_preference
-    ret mode.Len() > 0 and mode != "primary"
-end
-
-func _connect(client: _Client*): bool:
-    if client[0].conn != null:
-        current := client[0].conn as _Conn*
-        if current[0].open: ret true end
-        _hang_up(current)
-        client[0].conn = null
-    end
-    mut last := _Fault {}
-    _fail(last, "no server in the list is a primary")
-    mut i := 0
-    until i < client[0].opts.hosts.Len():
-        address := client[0].opts.hosts.Get(i)
-        i++
-        c := _dial(address, client[0].opts)
-        if not c[0].open:
-            _fail(last, c[0].err)
-            _hang_up(c)
-            continue
-        end
-        mut f := _Fault {}
-        if not _handshake(client, c, f):
-            _copy_fault(last, f)
-            _clear_fault(f)
-            _hang_up(c)
-            continue
-        end
-        wanted := client[0].opts.replica_set
-        if wanted.Len() > 0 and client[0].set_name != wanted:
-            _fail(last, address + " is not a member of replica set " + wanted)
-            _hang_up(c)
-            continue
-        end
-        if not _accepts(client):
-            _hang_up(c)
-            continue
-        end
-        rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms)
-        client[0].conn = c as void*
-        _clear_fault(last)
-        ret true
-    end
-    _copy_fault(client[0].fault, last)
-    _clear_fault(last)
-    ret false
 end
 
 func _usable(client: _Client*, document: bson.Doc, what: str): bool:
@@ -299,81 +213,20 @@ func _usable_options(client: _Client*, options: bson.Doc): bool:
     ret options.handle == null or _usable(client, options, "options")
 end
 
-func _write_concern(o &: _Options, command: bson.Doc):
-    if o.write_w.Len() == 0 and o.journal.Len() == 0 and o.wtimeout_ms == 0: ret end
-    if command.Has("writeConcern"): ret end
-    command.Open("writeConcern")
-    if o.write_w.Len() > 0:
-        nodes := conv.ParseIntOr(o.write_w, -1 as i64)
-        if nodes >= 0:
-            command.Add("w", nodes as int)
-        else:
-            command.Add("w", o.write_w)
-        end
-    end
-    if o.journal.Len() > 0: command.Add("j", str.EqualFold(o.journal, "true")) end
-    if o.wtimeout_ms > 0: command.Add("wtimeout", o.wtimeout_ms) end
-    command.Close()
-end
-
-func _concerns(client: _Client*, command: bson.Doc):
-    name := command.KeyAt(0)
-    defer mem.Free(name as void*)
-    if name == "insert" or name == "update" or name == "delete" or name == "findAndModify" or
-        name == "create" or name == "createIndexes" or name == "drop" or name == "dropDatabase" or
-        name == "dropIndexes" or name == "renameCollection":
-        _write_concern(client[0].opts, command)
-        ret
-    end
-    if name != "find" and name != "aggregate" and name != "count" and name != "distinct":
-        ret
-    end
-    if client[0].opts.read_concern.Len() > 0 and not command.Has("readConcern"):
-        command.Open("readConcern").Add("level", client[0].opts.read_concern).Close()
-    end
-    member := client[0].set_name.Len() > 0 and not client[0].primary
-    mode := client[0].opts.read_preference
-    routed := client[0].mongos and mode.Len() > 0 and mode != "primary"
-    if (member or routed) and not command.Has("$readPreference"):
-        chosen := mode.Len() == 0 or mode == "primary" ? "primaryPreferred" : mode
-        command.Open("$readPreference").Add("mode", chosen).Close()
-    end
-end
-
-func _execute(
-    client: _Client*,
-    db: str,
-    command: bson.Doc,
-    sequence: str,
-    docs &: Vector<bson.Doc>,
-    first: int,
-    count: int
-): bool:
-    defer command.Free()
-    client[0].reply.Free()
-    client[0].reply = bson.Doc {}
-    if not _connect(client): ret false end
-    c := client[0].conn as _Conn*
-    if client[0].api_version.Len() > 0: command.Add("apiVersion", client[0].api_version) end
-    mut reply := bson.Doc {}
-    delivered := _round_trip(
-        c, db, command, sequence, docs, first, count, reply, client[0].fault
-    )
-    client[0].reply = reply
-    ret delivered and not client[0].fault.failed
-end
-
 func _run_raw(client: _Client*, db: str, command: bson.Doc): bool:
     mut empty := _no_docs()
     defer empty.Free()
     ret _execute(
-        client, db, command, "", empty, 0, 0
+        client, db, command, "", empty, 0, 0, true
     )
 end
 
 func _run(client: _Client*, db: str, command: bson.Doc): bool:
-    _concerns(client, command)
-    ret _run_raw(client, db, command)
+    mut empty := _no_docs()
+    defer empty.Free()
+    ret _execute(
+        client, db, command, "", empty, 0, 0, false
+    )
 end
 
 func _raw_command(client: _Client*, db: str, command: bson.Doc): bson.Doc:
@@ -388,13 +241,31 @@ func _answer(client: _Client*): bson.Doc:
     ret client[0].reply.Clone()
 end
 
-func _cell(client: _Client*, db: str, coll: str): void*:
+func _root(client: _Client*): _Client*:
+    client[0].settings = bson.Doc {}
+    ret client
+end
+
+func _client_of(ns: _Ns*): _Client*:
+    client := ns[0].client as _Client*
+    client[0].settings = ns[0].settings
+    ret client
+end
+
+func _cell(client: _Client*, db: str, coll: str, settings: bson.Doc): void*:
+    mut signature := ""
+    if settings.handle != null: signature = settings.ToCanonicalJson() end
     each p in client[0].names:
         known := p as _Ns*
-        if known[0].db == db and known[0].coll == coll: ret p end
+        if known[0].db == db and known[0].coll == coll and known[0].signature == signature:
+            _drop(signature)
+            ret p
+        end
     end
     ns := mem.AllocateZeroed(size(_Ns) as u64) as _Ns*
     ns[0] = _Ns { client = client as void*, db = str.Clone(db), coll = str.Clone(coll) }
+    ns[0].signature = signature
+    if settings.handle != null: ns[0].settings = settings.Clone() end
     client[0].names.Push(ns as void*)
     ret ns as void*
 end
@@ -407,17 +278,26 @@ func _merge(into: bson.Doc, options: bson.Doc):
     end
 end
 
-@en "Connect"
-@fa "اتصال"
-pub func Connect(uri: str): Client:
+func _open(uri: str): _Client*:
     client := mem.AllocateZeroed(size(_Client) as u64) as _Client*
     client[0] = _Client {}
     mut problem := ""
     _parse_uri(uri, client[0].opts, problem)
     if problem.Len() > 0:
         _fail(client[0].fault, problem)
-    else:
-        _connect(client)
+        ret client
     end
-    ret Client { handle = client as void* }
+    each host in client[0].opts.hosts:
+        _add_server(client, host)
+    end
+    mode := _mode(client)
+    _found := _select(client, mode, _tags(client), _staleness(client))
+    mem.Free(mode as void*)
+    ret client
+end
+
+@en "Connect"
+@fa "اتصال"
+pub func Connect(uri: str): Client:
+    ret Client { handle = _open(uri) as void* }
 end

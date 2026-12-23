@@ -1,0 +1,352 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import conv
+import crypto
+import encoding.bson
+
+func _is_mode(mode: str): bool:
+    ret mode == "primary" or mode == "primaryPreferred" or mode == "secondary" or
+        mode == "secondaryPreferred" or mode == "nearest"
+end
+
+func _setting(client: _Client*, key: str): bson.Value:
+    if client[0].settings.handle == null: ret bson.Value {} end
+    ret client[0].settings.Get(key)
+end
+
+func _mode(client: _Client*): str:
+    chosen := _setting(client, "readPreference")
+    if chosen.Exists(): ret chosen.AsString() end
+    if client[0].opts.read_preference.Len() > 0:
+        ret str.Clone(client[0].opts.read_preference)
+    end
+    ret str.Clone("primary")
+end
+
+func _tags(client: _Client*): bson.Value:
+    chosen := _setting(client, "readPreferenceTags")
+    if chosen.Exists(): ret chosen end
+    if client[0].opts.tags.handle == null: ret bson.Value {} end
+    ret client[0].opts.tags.Get("sets")
+end
+
+func _staleness(client: _Client*): int:
+    chosen := _setting(client, "maxStalenessSeconds")
+    if chosen.Exists(): ret chosen.AsInt() end
+    ret client[0].opts.max_staleness
+end
+
+func _writes_output(command: bson.Doc): bool:
+    mut stages := command.Get("pipeline").Walk()
+    mut last := bson.Value {}
+    until stages.Next():
+        last = stages.Current()
+    end
+    ret last.Get("$out").Exists() or last.Get("$merge").Exists()
+end
+
+func _is_write(name: str, command: bson.Doc): bool:
+    if name == "aggregate": ret _writes_output(command) end
+    ret name == "insert" or name == "update" or name == "delete" or name == "findAndModify" or
+        name == "create" or name == "createIndexes" or name == "drop" or name == "dropDatabase" or
+        name == "dropIndexes" or name == "renameCollection"
+end
+
+func _is_read(name: str, command: bson.Doc): bool:
+    if name == "aggregate": ret not _writes_output(command) end
+    ret name == "find" or name == "count" or name == "distinct"
+end
+
+func _is_listing(name: str): bool:
+    ret name == "listCollections" or name == "listIndexes" or name == "listDatabases"
+end
+
+func _single_target(
+    name: str, command: bson.Doc, docs &: Vector<bson.Doc>, first: int, count: int
+): bool:
+    if name == "insert" or name == "findAndModify": ret true end
+    if name != "update" and name != "delete": ret false end
+    repeat count in i:
+        statement := docs.Get(first + i)
+        if name == "update" and statement.Get("multi").AsBool(): ret false end
+        if name == "delete" and statement.Get("limit").AsInt() != 1: ret false end
+    end
+    if count > 0: ret true end
+    mut statements := command.Get(name == "update" ? "updates" : "deletes").Walk()
+    until statements.Next():
+        statement := statements.Current()
+        if name == "update" and statement.Get("multi").AsBool(): ret false end
+        if name == "delete" and statement.Get("limit").AsInt() != 1: ret false end
+    end
+    ret true
+end
+
+func _unacknowledged(command: bson.Doc): bool:
+    w := command.Get("writeConcern.w")
+    ret w.IsNumber() and w.AsInt() == 0
+end
+
+func _write_concern(client: _Client*, command: bson.Doc):
+    if command.Has("writeConcern"): ret end
+    chosen := _setting(client, "writeConcern")
+    if chosen.Exists():
+        command.Add("writeConcern", chosen)
+        ret
+    end
+    if client[0].opts.write_w.Len() == 0 and client[0].opts.journal.Len() == 0 and
+        client[0].opts.wtimeout_ms == 0:
+        ret
+    end
+    command.Open("writeConcern")
+    if client[0].opts.write_w.Len() > 0:
+        nodes := conv.ParseIntOr(client[0].opts.write_w, -1 as i64)
+        if nodes >= 0:
+            command.Add("w", nodes as int)
+        else:
+            command.Add("w", client[0].opts.write_w)
+        end
+    end
+    if client[0].opts.journal.Len() > 0:
+        command.Add("j", str.EqualFold(client[0].opts.journal, "true"))
+    end
+    if client[0].opts.wtimeout_ms > 0: command.Add("wtimeout", client[0].opts.wtimeout_ms) end
+    command.Close()
+end
+
+func _read_concern(client: _Client*, command: bson.Doc):
+    if command.Has("readConcern"): ret end
+    chosen := _setting(client, "readConcern")
+    if chosen.Exists():
+        command.Add("readConcern", chosen)
+        ret
+    end
+    if client[0].opts.read_concern.Len() > 0:
+        command.Open("readConcern").Add("level", client[0].opts.read_concern).Close()
+    end
+end
+
+func _read_preference(client: _Client*, s: _Server*, command: bson.Doc, reading: bool):
+    if command.Has("$readPreference"): ret end
+    mode := reading ? _mode(client) : str.Clone("primary")
+    defer mem.Free(mode as void*)
+    if s[0].kind == _MONGOS:
+        if mode == "primary": ret end
+        command.Open("$readPreference").Add("mode", mode)
+        tags := _tags(client)
+        if tags.Len() > 0: command.Add("tags", tags) end
+        if _staleness(client) > 0: command.Add("maxStalenessSeconds", _staleness(client)) end
+        command.Close()
+        ret
+    end
+    if s[0].set_name.Len() == 0 or s[0].kind == _PRIMARY: ret end
+    command.Open("$readPreference")
+    command.Add("mode", mode == "primary" ? "primaryPreferred" : mode).Close()
+end
+
+func _session(client: _Client*, command: bson.Doc):
+    if client[0].session == null:
+        client[0].session = mem.AllocateZeroed(16 as u64) as u8*
+        crypto.RandomBytes(client[0].session as void*, 16)
+        client[0].session[6] = ((client[0].session[6] as int) % 16 + 64) as u8
+        client[0].session[8] = ((client[0].session[8] as int) % 64 + 128) as u8
+    end
+    command.Open("lsid")
+    command.Add("id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 })
+    command.Close()
+end
+
+func _changed_role(code: int): bool:
+    ret code == 10107 or code == 13435 or code == 10058 or code == 11600 or code == 11602 or
+        code == 13436 or code == 189 or code == 91
+end
+
+func _retryable_code(code: int): bool:
+    ret code == 11600 or code == 11602 or code == 10107 or code == 13435 or code == 13436 or
+        code == 189 or code == 91 or code == 7 or code == 6 or code == 89 or code == 9001 or
+        code == 262
+end
+
+func _server_code(reply: bson.Doc): int:
+    if reply.handle == null: ret 0 end
+    if reply.Get("ok").AsDouble() != 1.0: ret reply.Get("code").AsInt() end
+    ret reply.Get("writeConcernError.code").AsInt()
+end
+
+func _labelled(client: _Client*, label: str): bool:
+    ret str.Contains(client[0].fault.labels, "," + label + ",")
+end
+
+func _worth_retrying(
+    client: _Client*, lost: bool, writing: bool, wire: int, mongos: bool
+): bool:
+    if lost: ret true end
+    reply := client[0].reply
+    code := _server_code(reply)
+    if not writing:
+        if reply.handle == null or reply.Get("ok").AsDouble() == 1.0: ret false end
+        ret _retryable_code(code) or code == 134
+    end
+    if _labelled(client, "RetryableWriteError"): ret true end
+    if wire >= 9 or (mongos and reply.Get("ok").AsDouble() == 1.0): ret false end
+    ret _retryable_code(code)
+end
+
+func _execute(
+    client: _Client*,
+    db: str,
+    command: bson.Doc,
+    sequence: str,
+    docs &: Vector<bson.Doc>,
+    first: int,
+    count: int,
+    raw: bool
+): bool:
+    defer command.Free()
+    client[0].reply.Free()
+    client[0].reply = bson.Doc {}
+    client[0].used = null
+    if not command.Ok():
+        why := command.Error()
+        _fail(client[0].fault, why)
+        _drop(why)
+        ret false
+    end
+    name := command.KeyAt(0)
+    defer mem.Free(name as void*)
+    writing := _is_write(name, command)
+    reading := _is_read(name, command)
+    chosen := _mode(client)
+    defer mem.Free(chosen as void*)
+    if not _is_mode(chosen):
+        _fail(client[0].fault, "unknown read preference: " + chosen)
+        ret false
+    end
+    mut asked := ""
+    defer _drop(asked)
+    mut mode := "primary"
+    if raw and command.Has("$readPreference.mode"):
+        asked = command.Get("$readPreference.mode").AsString()
+        mode = asked
+    else not raw and reading:
+        mode = chosen
+    end
+    tags := reading ? _tags(client) : bson.Value {}
+    staleness := reading ? _staleness(client) : 0
+    mut first_fault := _Fault {}
+    defer _clear_fault(first_fault)
+    mut transaction := 0 as i64
+    mut attempt := 0
+    until attempt < 2:
+        s := _select(client, mode, tags, staleness)
+        if s == null:
+            if attempt > 0: _copy_fault(client[0].fault, first_fault) end
+            ret false
+        end
+        c := s[0].conn as _Conn*
+        wire := c[0].wire
+        mongos := s[0].kind == _MONGOS
+        sent := command.Clone()
+        defer sent.Free()
+        if not raw:
+            if writing: _write_concern(client, sent) end
+            if reading: _read_concern(client, sent) end
+            _read_preference(client, s, sent, reading)
+        else client[0].opts.direct:
+            _read_preference(client, s, sent, false)
+        end
+        if client[0].api_version.Len() > 0: sent.Add("apiVersion", client[0].api_version) end
+        sessions := s[0].sessions and s[0].kind != _STANDALONE
+        mut retryable := false
+        if not raw and writing:
+            retryable = client[0].opts.retry_writes and sessions and not _unacknowledged(sent) and
+                _single_target(
+                    name, command, docs, first, count
+                )
+        else not raw and (reading or _is_listing(name)):
+            retryable = client[0].opts.retry_reads
+        end
+        if attempt > 0 and not retryable:
+            _copy_fault(client[0].fault, first_fault)
+            ret false
+        end
+        if retryable and writing:
+            if transaction == 0:
+                client[0].transaction++
+                transaction = client[0].transaction
+            end
+            _session(client, sent)
+            sent.Add("txnNumber", transaction)
+        end
+        client[0].reply.Free()
+        client[0].reply = bson.Doc {}
+        client[0].used = s as void*
+        mut reply := bson.Doc {}
+        delivered := _round_trip(
+            c, db, sent, sequence, docs, first, count, reply, client[0].fault
+        )
+        client[0].reply = reply
+        lost := not delivered and not c[0].open
+        if delivered and not client[0].fault.failed: ret true end
+        if lost:
+            _forget(s)
+            client[0].last_scan = 0
+        else _changed_role(_server_code(client[0].reply)):
+            s[0].kind = _UNKNOWN
+            client[0].last_scan = 0
+        end
+        if attempt > 0:
+            if _labelled(client, "NoWritesPerformed"):
+                _copy_fault(client[0].fault, first_fault)
+            end
+            ret false
+        end
+        if not retryable or not _worth_retrying(
+            client, lost, writing, wire, mongos
+        ):
+            ret false
+        end
+        _copy_fault(first_fault, client[0].fault)
+        attempt++
+    end
+    ret false
+end
+
+func _send_to(client: _Client*, server: void*, db: str, command: bson.Doc): bool:
+    defer command.Free()
+    client[0].reply.Free()
+    client[0].reply = bson.Doc {}
+    s := server as _Server*
+    if s == null or s[0].conn == null or not (s[0].conn as _Conn*)[0].open:
+        _fail(client[0].fault, "the connection to the server of this cursor was lost")
+        ret false
+    end
+    c := s[0].conn as _Conn*
+    if client[0].api_version.Len() > 0: command.Add("apiVersion", client[0].api_version) end
+    mut empty := _no_docs()
+    defer empty.Free()
+    mut reply := bson.Doc {}
+    delivered := _round_trip(
+        c, db, command, "", empty, 0, 0, reply, client[0].fault
+    )
+    client[0].reply = reply
+    if not delivered and not c[0].open:
+        _forget(s)
+        client[0].last_scan = 0
+    end
+    ret delivered and not client[0].fault.failed
+end

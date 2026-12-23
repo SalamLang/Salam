@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
 - `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.
@@ -41,6 +42,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
+- The text of a number that nothing keeps, such as `text := conv.FormatInt(n)` used only inside its block, sits in the stack frame instead of the heap on the LLVM and native backends, and its length is not counted again. `numfmt.FormatIntInto` and `numfmt.FormatUintInto` write an integer into a buffer.
+
 - Numbers become text and text becomes numbers faster again in `conv`: eight digits are handled at a time on 64-bit x86 and ARM, and values below 2.2e-308 no longer take a path that was thousands of times slower. The string returned by `conv.FormatFloat` and strings passed straight to the parse functions are now freed; they used to leak. The results and error messages are the same.
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
@@ -56,6 +59,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
 
 - `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
+
+- Faster loops over a `Vector` passed by reference in release builds. When a function and everything it calls can be seen never to grow, replace or hand on the vector, its data pointer is read once at the start instead of on every element access.
 
 - Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
 

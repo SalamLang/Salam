@@ -1,0 +1,301 @@
+package llvmgen
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include sm "../semantic/semantic.salam"
+include irb "../irb/irb.salam"
+
+const HD_MAX_FUNCS := 32
+const HD_MAX_NODES := 20000
+
+pub struct Hd:
+    pub todo: Vector<int> = Vector {}
+    pub seen: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub nodes: int = 0
+end
+
+func hd_plain(ts: str): bool:
+    ret is_int_ts(ts) or is_float(ts) or is_wide_ts(ts) or str.Equals(ts, "bool") or
+        str.Equals(ts, "char")
+end
+
+func hd_bare(ts: str): str:
+    mut n := str.Len(ts)
+    until n > 0 and str.CharAt(ts, n - 1) == "*":
+        n--
+    end
+    ret n == str.Len(ts) ? ts : co.Share(str.Substr(ts, 0, n))
+end
+
+func hd_vector(v &: Lv, s &: sm.Sema, a &: at.Ast, ts: str): bool:
+    if not str.StartsWith(ts, "Vector<") and not str.StartsWith(ts, "Vector_"):
+        ret false
+    end
+    if is_ptr_ts(ts) or is_slice(ts) or is_array_ts(ts):
+        ret false
+    end
+    mut sname := ""
+    ss := op_struct(v, s, a, ts, sname)
+    ret ss != 0 and str.Equals(pkg_of_scope(s, sm.SymAt(s, ss).home), "collections")
+end
+
+func hd_queue(s &: sm.Sema, a &: at.Ast, h &: Hd, decl: int): bool:
+    if decl == 0:
+        ret false
+    end
+    d := at.At(a, decl)
+    if d.kind != at.AST_FUNC_DEF or d.is_extern or d.a == 0 or d.is_noret or
+        sm.BodySkipped(s, decl) or (
+            a.unread.Has(d.a) and not a.unread_at.Get(a.unread.Get(d.a)).done
+        ):
+        ret false
+    end
+    if not h.seen.Has(decl):
+        if h.todo.Len() >= HD_MAX_FUNCS:
+            ret false
+        end
+        h.seen.Put(decl, 1)
+        h.todo.Push(decl)
+    end
+    ret true
+end
+
+func hd_target(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): bool:
+    if n == 0:
+        ret false
+    end
+    nn := at.At(a, n)
+    if not hd_plain(nn.type_str):
+        ret false
+    end
+    if nn.kind == at.AST_IDENTIFIER:
+        ret true
+    end
+    if nn.a == 0:
+        ret false
+    end
+    base := at.At(a, nn.a).type_str
+    if nn.kind == at.AST_MEMBER:
+        ret not hd_vector(v, s, a, hd_bare(base))
+    end
+    ret nn.kind == at.AST_INDEX and (
+        hd_vector(v, s, a, base) or is_array_ts(base) or is_slice(base)
+    )
+end
+
+func hd_known_method(name: str): bool:
+    ret str.Equals(name, "Get") or str.Equals(name, "Len") or str.Equals(name, "Cap") or str.Equals(
+        name, "IsEmpty"
+    ) or str.Equals(name, "First") or str.Equals(name, "Last") or str.Equals(name, "GetOr")
+end
+
+func hd_call(v &: Lv, s &: sm.Sema, a &: at.Ast, h &: Hd, n: int): bool:
+    nn := at.At(a, n)
+    if nn.a == 0:
+        ret false
+    end
+    callee := at.At(a, nn.a)
+    if callee.kind == at.AST_MEMBER and callee.a != 0:
+        ots := at.At(a, callee.a).type_str
+        if hd_vector(v, s, a, ots):
+            if hd_known_method(callee.name):
+                ret true
+            end
+            ret str.Equals(callee.name, "Set") and nn.list.Len() == 2 and hd_plain(
+                at.At(a, nn.list.Get(1)).type_str
+            )
+        end
+        if str.StartsWith(ots, "dyn "):
+            ret false
+        end
+    end
+    if not s.call_decl.Has(n):
+        ret callee.kind == at.AST_IDENTIFIER and str.Equals(callee.name, "len")
+    end
+    ret hd_queue(s, a, h, s.call_decl.Get(n))
+end
+
+func hd_quiet_node(v &: Lv, s &: sm.Sema, a &: at.Ast, h &: Hd, n: int): bool:
+    if n == 0:
+        ret true
+    end
+    h.nodes++
+    if h.nodes > HD_MAX_NODES:
+        ret false
+    end
+    nn := at.At(a, n)
+    k := nn.kind
+    if k == at.AST_TYPE or k == at.AST_LITERAL or k == at.AST_IDENTIFIER or k == at.AST_THIS or
+        k == at.AST_BREAK or k == at.AST_CONTINUE:
+        ret true
+    end
+    if k == at.AST_ASSIGN or k == at.AST_INCDEC:
+        if not hd_target(v, s, a, nn.a):
+            ret false
+        end
+    else k == at.AST_CALL:
+        if not hd_call(v, s, a, h, n):
+            ret false
+        end
+        callee := at.At(a, nn.a)
+        if callee.kind == at.AST_MEMBER and not hd_quiet_node(v, s, a, h, callee.a):
+            ret false
+        end
+        each c in nn.list:
+            if not hd_quiet_node(v, s, a, h, c):
+                ret false
+            end
+        end
+        ret true
+    else k == at.AST_UNARY:
+        if nn.op == tok.TK_AMP:
+            ret false
+        end
+    else k != at.AST_BLOCK and k != at.AST_VAR_DECL and k != at.AST_CONST_DECL and
+        k != at.AST_IF and k != at.AST_UNTIL and k != at.AST_FOR and k != at.AST_REPEAT and
+        k != at.AST_RETURN and k != at.AST_EXPR_STMT and k != at.AST_BINARY and k != at.AST_CAST and
+        k != at.AST_MEMBER and k != at.AST_INDEX and k != at.AST_TERNARY:
+        ret false
+    end
+    if (k == at.AST_VAR_DECL or k == at.AST_EXPR_STMT) and nn.synthetic and
+        str.Len(nn.type_str) > 0 and not hd_plain(nn.type_str):
+        ret false
+    end
+    if (k == at.AST_VAR_DECL or k == at.AST_CONST_DECL) and not hd_plain(nn.type_str):
+        ret false
+    end
+    if k == at.AST_BINARY or k == at.AST_UNARY or k == at.AST_INDEX:
+        obj := nn.a != 0 ? at.At(a, nn.a).type_str : ""
+        if nn.ovl_decl != 0 and not (k == at.AST_INDEX and hd_vector(
+            v, s, a, obj
+        )) and not hd_queue(
+            s, a, h, nn.ovl_decl
+        ):
+            ret false
+        end
+        if k != at.AST_INDEX and nn.ovl_decl == 0 and not hd_plain(obj):
+            ret false
+        end
+    end
+    if not hd_quiet_node(
+        v, s, a, h, nn.a
+    ) or not hd_quiet_node(
+        v, s, a, h, nn.b
+    ) or not hd_quiet_node(v, s, a, h, nn.c) or not hd_quiet_node(v, s, a, h, nn.d):
+        ret false
+    end
+    each c in nn.list:
+        if not hd_quiet_node(v, s, a, h, c):
+            ret false
+        end
+    end
+    ret true
+end
+
+func hd_quiet(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int): bool:
+    if v.quiet.Has(fn):
+        ret v.quiet.Get(fn) == 1
+    end
+    mut h := Hd {}
+    mut ok := hd_queue(s, a, h, fn)
+    mut i := 0
+    until ok and i < h.todo.Len():
+        d := h.todo.Get(i)
+        if v.quiet.Has(d):
+            ok = v.quiet.Get(d) == 1
+        else:
+            ok = hd_quiet_node(v, s, a, h, at.At(a, d).a)
+        end
+        i++
+    end
+    if ok:
+        each q in h.todo:
+            v.quiet.Put(q, 1)
+        end
+    else:
+        v.quiet.Put(fn, 0)
+    end
+    h.todo.Free()
+    h.seen.Free()
+    ret ok
+end
+
+func hd_uses(a &: at.Ast, n: int, name: str, looped: bool): bool:
+    if n == 0:
+        ret false
+    end
+    nn := at.At(a, n)
+    k := nn.kind
+    if looped and (k == at.AST_MEMBER or k == at.AST_INDEX) and nn.a != 0 and
+        at.At(a, nn.a).kind == at.AST_IDENTIFIER and str.Equals(
+            at.At(a, nn.a).name, name
+        ):
+        ret k == at.AST_INDEX or str.Equals(nn.name, "Get") or str.Equals(nn.name, "Set")
+    end
+    deeper := looped or k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT
+    if hd_uses(
+        a, nn.a, name, deeper
+    ) or hd_uses(
+        a, nn.b, name, deeper
+    ) or hd_uses(a, nn.c, name, deeper) or hd_uses(a, nn.d, name, deeper):
+        ret true
+    end
+    each c in nn.list:
+        if hd_uses(a, c, name, deeper):
+            ret true
+        end
+    end
+    ret false
+end
+
+func hd_keep(v &: Lv, s &: sm.Sema, a &: at.Ast, fn: int, sig: int):
+    fnode := at.Get(a, fn)
+    if v.safe or fnode.a == 0 or fnode.is_extern:
+        ret
+    end
+    mut asked := false
+    repeat fnode.list.Len() in i:
+        p := at.At(a, fnode.list.Get(i))
+        if p.kind != at.AST_PARAM or not p.is_ref or i >= sm.SigAt(s, sig).params.Len():
+            continue
+        end
+        pts := sm.ToString(s, sm.SigAt(s, sig).params.Get(i))
+        if not hd_vector(v, s, a, pts) or not hd_uses(a, fnode.a, p.name, false):
+            continue
+        end
+        if not asked and not hd_quiet(v, s, a, fn):
+            ret
+        end
+        asked = true
+        arg := "%arg" + co.I64Toa(i as i64)
+        kept := "%kept" + co.I64Toa(i as i64)
+        d := new_tmp(v)
+        sty := ty_of(v, s, a, pts)
+        tag := tbaa_suffix(v, s, "u8*", true)
+        irb.Alloca(v.ib, kept, sty, "")
+        irb.Load(v.ib, d, "ptr", arg, tag)
+        irb.Store(v.ib, "ptr", d, kept, tag)
+        v.kept.Push(arg)
+    end
+end
+
+func hd_recv(v &: Lv, recv: str, meth: str): str:
+    if v.kept.Len() == 0 or (
+        not str.Equals(meth, "Get") and not str.Equals(meth, "Set") and not str.Equals(
+            meth, "operator_index"
+        ) and not str.Equals(
+            meth, "operator_index_set"
+        )
+    ):
+        ret recv
+    end
+    each k in v.kept:
+        if str.Equals(k, recv):
+            ret co.Share("%kept" + str.Substr(k, 4, str.Len(k) - 4))
+        end
+    end
+    ret recv
+end

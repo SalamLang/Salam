@@ -57,6 +57,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
 
+- Faster loops over a `Vector` passed by reference in release builds. When a function and everything it calls can be seen never to grow, replace or hand on the vector, its data pointer is read once at the start instead of on every element access.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.

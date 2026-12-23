@@ -1,5 +1,5 @@
 FROM debian:trixie-slim AS build
-ARG SALAM_VERSION=0.7.6
+ARG SALAM_VERSION=0.7.7
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
@@ -8,7 +8,7 @@ RUN curl -fsSL "https://github.com/SalamLang/Salam/releases/download/v${SALAM_VE
 WORKDIR /src
 COPY ai/backend/*.salam ./
 ENV SALAM_STD=/srv/salam/std
-RUN mkdir -p /out && /opt/salam-linux-x86_64/salam build main.salam --libc=salam --output=/out/salam-ai
+RUN mkdir -p /out && /opt/salam-linux-x86_64/salam build main.salam --output=/out/salam-ai
 
 FROM debian:trixie-slim
 RUN apt-get update \

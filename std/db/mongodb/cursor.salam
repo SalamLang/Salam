@@ -1,0 +1,149 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import encoding.bson
+
+struct _Cursor:
+    pub client: void* = null
+    pub db: str = ""
+    pub coll: str = ""
+    pub id: i64 = 0
+    pub batch_size: i64 = 0
+    pub tailable: bool = false
+    pub reply: bson.Doc = bson.Doc {}
+    pub items: bson.Walker = bson.Walker {}
+    pub current: bson.Value = bson.Value {}
+    pub fault: _Fault = _Fault {}
+end
+
+@en "Cursor"
+@fa "مکان‌نما"
+pub struct Cursor:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Next"
+    @fa "بعدی"
+    pub func Next(): bool:
+        state := this.handle as _Cursor*
+        if state == null: ret false end
+        until true:
+            if state[0].items.Next():
+                state[0].current = state[0].items.Current()
+                ret true
+            end
+            if state[0].id == 0 or not _fetch_more(state): break end
+            if state[0].tailable and state[0].reply.Get("cursor.nextBatch").Len() == 0: break end
+        end
+        state[0].current = bson.Value {}
+        ret false
+    end
+
+    @en "Current"
+    @fa "جاری"
+    pub func Current(): bson.Value:
+        state := this.handle as _Cursor*
+        if state == null: ret bson.Value {} end
+        ret state[0].current
+    end
+
+    @en "Ok"
+    @fa "معتبر"
+    pub func Ok(): bool:
+        state := this.handle as _Cursor*
+        ret state != null and not state[0].fault.failed
+    end
+
+    @en "Error"
+    @fa "خطا"
+    pub func Error(): str:
+        state := this.handle as _Cursor*
+        if state == null: ret str.Clone("the cursor is closed") end
+        ret str.Clone(state[0].fault.message)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        state := this.handle as _Cursor*
+        if state == null: ret end
+        if state[0].id != 0:
+            command := bson.New().Add("killCursors", state[0].coll)
+            command.OpenArray("cursors").Push(state[0].id).Close()
+            _run(state[0].client as _Client*, state[0].db, command)
+        end
+        state[0].reply.Free()
+        _clear_fault(state[0].fault)
+        mem.Free(state[0].db as void*)
+        mem.Free(state[0].coll as void*)
+        mem.Free(this.handle)
+        this.handle = null
+    end
+end
+
+func _load_batch(state: _Cursor*, path: str):
+    client := state[0].client as _Client*
+    state[0].reply.Free()
+    state[0].reply = _answer(client)
+    state[0].id = state[0].reply.Get("cursor.id").AsLong()
+    state[0].items = state[0].reply.Get(path).Walk()
+    state[0].current = bson.Value {}
+end
+
+func _cursor(
+    client: _Client*, db: str, coll: str, command: bson.Doc, batch_size: i64
+): Cursor:
+    state := mem.AllocateZeroed(size(_Cursor) as u64) as _Cursor*
+    state[0] = _Cursor {
+        client = client as void*,
+        db = str.Clone(db),
+        coll = str.Clone(coll),
+        batch_size = batch_size
+    }
+    if _run(client, db, command):
+        _load_batch(state, "cursor.firstBatch")
+    else:
+        _copy_fault(state[0].fault, client[0].fault)
+    end
+    ret Cursor { handle = state as void* }
+end
+
+func _fetch_more(state: _Cursor*): bool:
+    client := state[0].client as _Client*
+    command := bson.New().Add("getMore", state[0].id).Add("collection", state[0].coll)
+    if state[0].batch_size > 0: command.Add("batchSize", state[0].batch_size) end
+    if not _run(client, state[0].db, command):
+        _copy_fault(state[0].fault, client[0].fault)
+        state[0].id = 0
+        ret false
+    end
+    _load_batch(state, "cursor.nextBatch")
+    ret true
+end
+
+func _failed_cursor(client: _Client*): Cursor:
+    state := mem.AllocateZeroed(size(_Cursor) as u64) as _Cursor*
+    state[0] = _Cursor { client = client as void*, db = str.Clone(""), coll = str.Clone("") }
+    _copy_fault(state[0].fault, client[0].fault)
+    ret Cursor { handle = state as void* }
+end
+
+func _tail(cursor: Cursor):
+    state := cursor.handle as _Cursor*
+    state[0].tailable = true
+end

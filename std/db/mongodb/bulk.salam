@@ -1,0 +1,318 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import encoding.bson
+
+const _INSERT := 0
+const _UPDATE := 1
+const _DELETE := 2
+
+struct _Bulk:
+    pub ns: void* = null
+    pub kinds: Vector<int> = Vector {} as Vector<int>
+    pub items: Vector<bson.Doc> = Vector {} as Vector<bson.Doc>
+    pub ordered: bool = true
+    pub rejected: _Fault = _Fault {}
+end
+
+@en "Bulk"
+@fa "نوشتن دسته‌ای"
+pub struct Bulk:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Insert"
+    @fa "درج"
+    pub func Insert(document: bson.Doc): Bulk:
+        mut id := bson.ObjectId {}
+        state := this.handle as _Bulk*
+        client := (state[0].ns as _Ns*)[0].client as _Client*
+        if _usable(client, document, "inserted"):
+            _queue(this.handle, _INSERT, _with_id(document, id))
+        else:
+            _copy_fault(state[0].rejected, client[0].fault)
+        end
+        ret this[0]
+    end
+
+    @en "UpdateOne"
+    @fa "به‌روزرسانی یکی"
+    pub func UpdateOne(filter: bson.Doc, update: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, update, false, false, bson.Doc {}
+        )
+        ret this[0]
+    end
+
+    @en "UpdateOne"
+    @fa "به‌روزرسانی یکی"
+    pub func UpdateOne(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, update, false, false, options
+        )
+        ret this[0]
+    end
+
+    @en "UpdateMany"
+    @fa "به‌روزرسانی همه"
+    pub func UpdateMany(filter: bson.Doc, update: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, update, true, false, bson.Doc {}
+        )
+        ret this[0]
+    end
+
+    @en "UpdateMany"
+    @fa "به‌روزرسانی همه"
+    pub func UpdateMany(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, update, true, false, options
+        )
+        ret this[0]
+    end
+
+    @en "ReplaceOne"
+    @fa "جایگزینی یکی"
+    pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, replacement, false, true, bson.Doc {}
+        )
+        ret this[0]
+    end
+
+    @en "ReplaceOne"
+    @fa "جایگزینی یکی"
+    pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc, options: bson.Doc): Bulk:
+        _queue_update(
+            this.handle, filter, replacement, false, true, options
+        )
+        ret this[0]
+    end
+
+    @en "DeleteOne"
+    @fa "حذف یکی"
+    pub func DeleteOne(filter: bson.Doc): Bulk:
+        _queue_delete(this.handle, filter, 1)
+        ret this[0]
+    end
+
+    @en "DeleteMany"
+    @fa "حذف همه"
+    pub func DeleteMany(filter: bson.Doc): Bulk:
+        _queue_delete(this.handle, filter, 0)
+        ret this[0]
+    end
+
+    @en "Unordered"
+    @fa "بدون ترتیب"
+    pub func Unordered(): Bulk:
+        state := this.handle as _Bulk*
+        state[0].ordered = false
+        ret this[0]
+    end
+
+    @en "Execute"
+    @fa "اجرا"
+    pub func Execute(): Result:
+        state := this.handle as _Bulk*
+        ns := state[0].ns as _Ns*
+        mut result := Result { ok = true }
+        if state[0].rejected.failed:
+            client := ns[0].client as _Client*
+            _copy_fault(client[0].fault, state[0].rejected)
+            _clear_fault(state[0].rejected)
+            _clear(state)
+            result.ok = false
+            ret result
+        end
+        options := bson.New().Add("ordered", state[0].ordered)
+        defer options.Free()
+        mut failure := _Fault {}
+        mut first := 0
+        mut run := _no_docs()
+        defer run.Free()
+        until first < state[0].items.Len():
+            kind := state[0].kinds.Get(first)
+            run.Clear()
+            until first < state[0].items.Len() and state[0].kinds.Get(first) == kind:
+                run.Push(state[0].items.Get(first))
+                first++
+            end
+            mut part := Result {}
+            _batched(
+                ns, kind, run, options, part
+            )
+            result.inserted += part.inserted
+            result.matched += part.matched
+            result.modified += part.modified
+            result.deleted += part.deleted
+            result.upserted += part.upserted
+            if part.upserted > 0: result.id = part.id end
+            if not part.ok:
+                client := ns[0].client as _Client*
+                _copy_fault(failure, client[0].fault)
+                result.ok = false
+                if state[0].ordered or client[0].reply.handle == null: break end
+            end
+        end
+        if failure.failed:
+            client := ns[0].client as _Client*
+            _copy_fault(client[0].fault, failure)
+        end
+        _clear_fault(failure)
+        _clear(state)
+        ret result
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        state := this.handle as _Bulk*
+        if state == null: ret end
+        _clear(state)
+        _clear_fault(state[0].rejected)
+        state[0].items.Free()
+        state[0].kinds.Free()
+        mem.Free(this.handle)
+        this.handle = null
+    end
+end
+
+func _add_counts(kind: int, reply: bson.Doc, result &: Result):
+    n := reply.Get("n").AsInt()
+    if kind == _INSERT:
+        result.inserted += n
+        ret
+    end
+    if kind == _DELETE:
+        result.deleted += n
+        ret
+    end
+    mut added := 0
+    mut items := reply.Get("upserted").Walk()
+    until items.Next():
+        added++
+        result.id = items.Current().Get("_id").AsObjectId()
+    end
+    result.upserted += added
+    result.matched += n - added
+    result.modified += reply.Get("nModified").AsInt()
+end
+
+func _batched(
+    ns: _Ns*, kind: int, docs &: Vector<bson.Doc>, options: bson.Doc, result &: Result
+):
+    client := ns[0].client as _Client*
+    if docs.Len() == 0:
+        _fail(client[0].fault, "there is nothing to write")
+        result.ok = false
+        ret
+    end
+    if not _connect(client):
+        result.ok = false
+        ret
+    end
+    opened := client[0].conn as _Conn*
+    max_batch := opened[0].max_batch
+    room := opened[0].max_message - 65536
+    mut verb := "insert"
+    mut sequence := "documents"
+    if kind == _UPDATE:
+        verb = "update"
+        sequence = "updates"
+    else kind == _DELETE:
+        verb = "delete"
+        sequence = "deletes"
+    end
+    ordered := options.handle == null or not options.Has("ordered") or
+        options.Get("ordered").AsBool()
+    mut first := 0
+    mut failure := _Fault {}
+    until first < docs.Len():
+        mut count := 0
+        mut size := 0 as i64
+        until first + count < docs.Len() and count < max_batch:
+            next := docs.Get(first + count).Size() as i64
+            if count > 0 and size + next > room: break end
+            size += next
+            count++
+        end
+        command := bson.New().Add(verb, ns[0].coll)
+        _merge(command, options)
+        _concerns(client, command)
+        done := _execute(
+            client, ns[0].db, command, sequence, docs, first, count
+        )
+        _add_counts(kind, client[0].reply, result)
+        if not done:
+            _copy_fault(failure, client[0].fault)
+            if ordered or client[0].reply.handle == null: break end
+        end
+        first += count
+    end
+    result.ok = not failure.failed
+    if failure.failed: _copy_fault(client[0].fault, failure) end
+    _clear_fault(failure)
+end
+
+func _bulk(cell: void*): Bulk:
+    state := mem.AllocateZeroed(size(_Bulk) as u64) as _Bulk*
+    state[0] = _Bulk { ns = cell }
+    ret Bulk { handle = state as void* }
+end
+
+func _queue(handle: void*, kind: int, item: bson.Doc):
+    state := handle as _Bulk*
+    state[0].kinds.Push(kind)
+    state[0].items.Push(item)
+end
+
+func _queue_update(
+    handle: void*, filter: bson.Doc, update: bson.Doc, multi: bool, replace: bool, options: bson.Doc
+):
+    state := handle as _Bulk*
+    ns := state[0].ns as _Ns*
+    client := ns[0].client as _Client*
+    if not _changes(client, filter, update, replace) or not _usable_options(client, options):
+        _copy_fault(state[0].rejected, client[0].fault)
+        ret
+    end
+    statement := bson.New().Add("q", filter).Add("u", update).Add("multi", multi)
+    _merge(statement, options)
+    _queue(handle, _UPDATE, statement)
+end
+
+func _queue_delete(handle: void*, filter: bson.Doc, limit: int):
+    state := handle as _Bulk*
+    ns := state[0].ns as _Ns*
+    client := ns[0].client as _Client*
+    if not _usable(client, filter, "filter"):
+        _copy_fault(state[0].rejected, client[0].fault)
+        ret
+    end
+    _queue(handle, _DELETE, bson.New().Add("q", filter).Add("limit", limit))
+end
+
+func _clear(state: _Bulk*):
+    each item in state[0].items:
+        item.Free()
+    end
+    state[0].items.Free()
+    state[0].kinds.Free()
+    state[0].items = Vector {} as Vector<bson.Doc>
+    state[0].kinds = Vector {} as Vector<int>
+end

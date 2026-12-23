@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import conv
+import tls
+import net.internal.rawsock
+import encoding.bson
+
+const _OP_MSG := 2013
+
+struct _Conn:
+    pub fd: i64 = -1
+    pub use_tls: bool = false
+    pub tc: tls.Conn = tls.Conn {}
+    pub open: bool = false
+    pub err: str = ""
+    pub host: str = ""
+    pub request: i64 = 0
+    pub wire: int = 0
+    pub max_doc: i64 = 16777216
+    pub max_message: i64 = 48000000
+    pub max_batch: int = 100000
+end
+
+func _set32(p: u8*, at: i64, v: i64):
+    p[at] = (v & 255) as u8
+    p[at + 1] = ((v >> 8) & 255) as u8
+    p[at + 2] = ((v >> 16) & 255) as u8
+    p[at + 3] = ((v >> 24) & 255) as u8
+end
+
+func _get32(p: u8*, at: i64): i64:
+    v := (p[at] as i64) | ((p[at + 1] as i64) << 8) | ((p[at + 2] as i64) << 16) | ((p[at +
+        3] as i64) << 24)
+    if v >= 2147483648: ret v - 4294967296 end
+    ret v
+end
+
+func _split_host(address: str, host &: str, port &: int):
+    mut colon := -1
+    n := address.Len()
+    repeat n in i:
+        if address.Substr(i, 1) == ":": colon = i end
+    end
+    host = address.Substr(0, colon)
+    port = conv.ParseIntOr(address.Substr(colon + 1, n - colon - 1), 27017 as i64) as int
+    if str.StartsWith(host, "[") and str.EndsWith(host, "]"):
+        host = host.Substr(1, host.Len() - 2)
+    end
+end
+
+func _broken(c: _Conn*, message: str):
+    if c[0].open or c[0].err.Len() == 0:
+        _drop(c[0].err)
+        c[0].err = _keep(message)
+    end
+    c[0].open = false
+end
+
+func _dial(address: str, o &: _Options): _Conn*:
+    c := mem.AllocateZeroed(size(_Conn) as u64) as _Conn*
+    c[0] = _Conn {}
+    mut host := ""
+    mut port := 0
+    _split_host(address, host, port)
+    sock := rawsock.ConnectTimeout(host, port, o.connect_ms)
+    if not rawsock.Ok(sock):
+        c[0].err = "could not connect to " + address
+        mem.Free(host as void*)
+        ret c
+    end
+    c[0].host = host
+    c[0].fd = sock.fd
+    rawsock.SetTimeout(sock, o.connect_ms)
+    if o.tls:
+        mut cfg := tls.NewConfig(host)
+        cfg.ca_file = o.ca_file
+        cfg.insecure_skip_verify = o.insecure
+        cfg.skip_hostname_check = o.any_host_name
+        cfg.handshake_timeout_ms = o.connect_ms
+        c[0].tc = tls.WrapClient(sock.fd, cfg)
+        c[0].use_tls = true
+        if not tls.ConnOk(c[0].tc):
+            why := tls.ConnError(c[0].tc)
+            c[0].err = "TLS handshake with " + address + " failed: " + why
+            _drop(why)
+            ret c
+        end
+    end
+    c[0].open = true
+    ret c
+end
+
+func _hang_up(c: _Conn*):
+    if c == null: ret end
+    if c[0].use_tls:
+        tls.Close(c[0].tc)
+        tls.FreeError(c[0].tc)
+    end
+    if c[0].fd >= 0: rawsock.Close(rawsock.FromFd(c[0].fd)) end
+    _drop(c[0].err)
+    _drop(c[0].host)
+    mem.Free(c as void*)
+end
+
+func _write_all(c: _Conn*, p: void*, n: int): bool:
+    mut sent := 0
+    if c[0].use_tls:
+        sent = tls.WriteBytes(c[0].tc, p, n)
+    else:
+        sent = rawsock.SendBytes(rawsock.FromFd(c[0].fd), p, n)
+    end
+    if sent != n:
+        _broken(c, "could not send to the server")
+        ret false
+    end
+    ret true
+end
+
+func _read_all(c: _Conn*, p: u8*, n: i64): bool:
+    mut got := 0 as i64
+    until got < n:
+        dst := (p as i64 + got) as void*
+        room := (n - got) as int
+        mut r := 0
+        if c[0].use_tls:
+            r = tls.ReadBytes(c[0].tc, dst, room)
+        else:
+            r = rawsock.RecvBytes(rawsock.FromFd(c[0].fd), dst, room)
+        end
+        if r <= 0:
+            _broken(
+                c,
+                r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
+            )
+            ret false
+        end
+        got += r as i64
+    end
+    ret true
+end
+
+func _send(
+    c: _Conn*, body: bson.Doc, name: str, docs &: Vector<bson.Doc>, first: int, count: int
+): bool:
+    mut sequence := 0 as i64
+    if count > 0:
+        sequence = 4 + name.Len() as i64 + 1
+        repeat count in i:
+            sequence += docs.Get(first + i).Size() as i64
+        end
+    end
+    mut total := 16 + 4 + 1 + body.Size() as i64
+    if count > 0: total += 1 + sequence end
+    if total > c[0].max_message:
+        c[0].err = _keep("the command is larger than the server's message limit")
+        ret false
+    end
+    buf := mem.Allocate(total as u64) as u8*
+    defer mem.Free(buf as void*)
+    c[0].request = (c[0].request + 1) % 1000000000
+    _set32(buf, 0, total)
+    _set32(buf, 4, c[0].request)
+    _set32(buf, 8, 0)
+    _set32(buf, 12, _OP_MSG as i64)
+    _set32(buf, 16, 0)
+    buf[20] = 0 as u8
+    mut at := 21 as i64
+    mem.Copy((buf as i64 + at) as void*, body.Data(), body.Size() as u64)
+    at += body.Size() as i64
+    if count > 0:
+        buf[at] = 1 as u8
+        at++
+        _set32(buf, at, sequence)
+        at += 4
+        mem.Copy((buf as i64 + at) as void*, name as void*, name.Len() as u64)
+        at += name.Len() as i64
+        buf[at] = 0 as u8
+        at++
+        repeat count in i:
+            doc := docs.Get(first + i)
+            mem.Copy((buf as i64 + at) as void*, doc.Data(), doc.Size() as u64)
+            at += doc.Size() as i64
+        end
+    end
+    ret _write_all(c, buf as void*, total as int)
+end
+
+func _receive(c: _Conn*, reply &: bson.Doc): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    if not _read_all(c, header, 16): ret false end
+    total := _get32(header, 0)
+    answered := _get32(header, 8)
+    if total < 26 or total > c[0].max_message + 16384 or _get32(header, 12) != _OP_MSG as i64:
+        _broken(c, "the server sent a message this driver cannot read")
+        ret false
+    end
+    if answered != c[0].request:
+        _broken(c, "the server answered a different request")
+        ret false
+    end
+    rest := total - 16
+    body := mem.Allocate(rest as u64) as u8*
+    defer mem.Free(body as void*)
+    if not _read_all(c, body, rest): ret false end
+    size := _get32(body, 5)
+    if body[4] != 0 as u8 or size < 5 or size > rest - 5:
+        _broken(c, "the server sent a malformed reply")
+        ret false
+    end
+    reply = bson.FromBytes((body as i64 + 5) as void*, size as int)
+    if not reply.Ok():
+        reply.Free()
+        reply = bson.Doc {}
+        _broken(c, "the server sent an invalid BSON document")
+        ret false
+    end
+    ret true
+end

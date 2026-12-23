@@ -40,6 +40,8 @@ mut _log_fp := null as void *
 mut _log_mu := sync.NewMutex()
 
 func _open_log(path: str): bool:
+    sync.Lock(_log_mu)
+    defer sync.Unlock(_log_mu)
     if path.Len() == 0:
         _log_fp = null
         ret true
@@ -55,7 +57,6 @@ func _open_log(path: str): bool:
 end
 
 func _log_line(host: str, method: str, path: str, status: int):
-    if _log_fp == null: ret end
     mut sb := str.NewBuilder()
     stamp := time.FormatISOUTC(time.Now())
     code := str.FromInt(status as i64)
@@ -71,8 +72,10 @@ func _log_line(host: str, method: str, path: str, status: int):
     str.BufAppend(sb, "\n")
     line := str.BufStr(sb)
     sync.Lock(_log_mu)
-    fputs(line, _log_fp)
-    fflush(_log_fp)
+    if _log_fp != null:
+        fputs(line, _log_fp)
+        fflush(_log_fp)
+    end
     sync.Unlock(_log_mu)
     mem.Free(line as void *)
     mem.Free(stamp as void *)
@@ -106,9 +109,9 @@ func _reply(ctx: i64, code: int, body: str):
     http.Text(ctx, body)
 end
 
-func _apply_headers(ctx: i64, site: int, loc: int):
-    repeat _cfg.headers.Len() in i:
-        h := _cfg.headers.Get(i)
+func _apply_headers(live: _Live*, ctx: i64, site: int, loc: int):
+    repeat live[0].cfg.headers.Len() in i:
+        h := live[0].cfg.headers.Get(i)
         if h.site == site and (h.loc == -1 or h.loc == loc):
             http.SetHeader(ctx, h.name, h.value)
         end
@@ -205,10 +208,10 @@ func _cat3(a: str, b: str, c: str): str:
     ret out
 end
 
-func _page_for(site: int, loc: int, code: int): str:
+func _page_for(live: _Live*, site: int, loc: int, code: int): str:
     mut found := ""
-    repeat _cfg.pages.Len() in i:
-        p := _cfg.pages.Get(i)
+    repeat live[0].cfg.pages.Len() in i:
+        p := live[0].cfg.pages.Get(i)
         if p.site == site and p.code == code:
             if p.loc == loc: ret p.path end
             if p.loc == -1: found = p.path end
@@ -217,8 +220,8 @@ func _page_for(site: int, loc: int, code: int): str:
     ret found
 end
 
-func _fail(ctx: i64, site: int, loc: int, root: str, code: int, text: str):
-    page := _page_for(site, loc, code)
+func _fail(live: _Live*, ctx: i64, site: int, loc: int, root: str, code: int, text: str):
+    page := _page_for(live, site, loc, code)
     if page.Len() > 0 and root.Len() > 0:
         rel := "/" + page
         clean := _norm_path(rel)
@@ -237,23 +240,23 @@ func _fail(ctx: i64, site: int, loc: int, root: str, code: int, text: str):
     _reply(ctx, code, text)
 end
 
-func _effective_root(site: int, loc: int): str:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.root.Len() > 0:
-        ret _cfg.locations.Get(loc).rule.root
+func _effective_root(live: _Live*, site: int, loc: int): str:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.root.Len() > 0:
+        ret live[0].cfg.locations.Get(loc).rule.root
     end
-    ret _cfg.sites.Get(site).rule.root
+    ret live[0].cfg.sites.Get(site).rule.root
 end
 
-func _effective_alias(loc: int): str:
+func _effective_alias(live: _Live*, loc: int): str:
     if loc < 0: ret "" end
-    ret _cfg.locations.Get(loc).rule.alias
+    ret live[0].cfg.locations.Get(loc).rule.alias
 end
 
-func _effective_fallback(site: int, loc: int): str:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.fallback.Len() > 0:
-        ret _cfg.locations.Get(loc).rule.fallback
+func _effective_fallback(live: _Live*, site: int, loc: int): str:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fallback.Len() > 0:
+        ret live[0].cfg.locations.Get(loc).rule.fallback
     end
-    ret _cfg.sites.Get(site).rule.fallback
+    ret live[0].cfg.sites.Get(site).rule.fallback
 end
 
 func _page_request(method: str, path: str, accept: str): bool:
@@ -267,18 +270,18 @@ func _page_request(method: str, path: str, accept: str): bool:
     ret str.IndexFrom(path, ".", slash + 1) < 0
 end
 
-func _effective_index(site: int, loc: int): str:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.index.Len() > 0:
-        ret _cfg.locations.Get(loc).rule.index
+func _effective_index(live: _Live*, site: int, loc: int): str:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.index.Len() > 0:
+        ret live[0].cfg.locations.Get(loc).rule.index
     end
-    ret _cfg.sites.Get(site).rule.index
+    ret live[0].cfg.sites.Get(site).rule.index
 end
 
-func _effective_cache(site: int, loc: int): i64:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.cache >= 0:
-        ret _cfg.locations.Get(loc).rule.cache
+func _effective_cache(live: _Live*, site: int, loc: int): i64:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.cache >= 0:
+        ret live[0].cfg.locations.Get(loc).rule.cache
     end
-    ret _cfg.sites.Get(site).rule.cache
+    ret live[0].cfg.sites.Get(site).rule.cache
 end
 
 func _send_rule(ctx: i64, rule: Rule, host: str, path: str, query: str): bool:
@@ -304,7 +307,9 @@ func _free_strs(v: Vector<str>):
     v.Free()
 end
 
-func _serve_file(ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str): int:
+func _serve_file(
+    live: _Live*, ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str
+): int:
     mut target := http.Own(ctx, root + rel)
     if os.IsDir(target):
         if not str.EndsWith(path, "/"):
@@ -321,7 +326,7 @@ func _serve_file(ctx: i64, site: int, loc: int, root: str, rel: str, path: str, 
             http.Text(ctx, "")
             ret 301
         end
-        names := str.Fields(_effective_index(site, loc))
+        names := str.Fields(_effective_index(live, site, loc))
         mut found := ""
         repeat names.Len() in i:
             cand := filepath.Join(target, names.Get(i))
@@ -337,7 +342,7 @@ func _serve_file(ctx: i64, site: int, loc: int, root: str, rel: str, path: str, 
     else not os.Exists(target):
         ret 404
     end
-    ret _send_target(ctx, site, loc, target)
+    ret _send_target(live, ctx, site, loc, target)
 end
 
 func _etag_of(mt: i64, size: i64): str:
@@ -439,7 +444,7 @@ func _content_range(start: i64, last: i64, size: i64): str:
     ret out
 end
 
-func _send_target(ctx: i64, site: int, loc: int, target: str): int:
+func _send_target(live: _Live*, ctx: i64, site: int, loc: int, target: str): int:
     ct := mime.MimeType(target)
     mut size := 0 as i64
     mut mt := 0 as i64
@@ -450,7 +455,7 @@ func _send_target(ctx: i64, site: int, loc: int, target: str): int:
         http.SetHeader(ctx, "Last-Modified", http.Own(ctx, time.FormatHTTPDate(mt)))
     end
     http.SetHeader(ctx, "Accept-Ranges", "bytes")
-    cache := _effective_cache(site, loc)
+    cache := _effective_cache(live, site, loc)
     if cache >= 0:
         secs := str.FromInt(cache)
         http.SetHeader(ctx, "Cache-Control", http.Own(ctx, _cat3("public, max-age=", secs, "")))
@@ -486,29 +491,29 @@ func _send_target(ctx: i64, site: int, loc: int, target: str): int:
     ret 200
 end
 
-func _effective_fastcgi(site: int, loc: int): str:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi.Len() > 0:
-        ret _cfg.locations.Get(loc).rule.fastcgi
+func _effective_fastcgi(live: _Live*, site: int, loc: int): str:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi.Len() > 0:
+        ret live[0].cfg.locations.Get(loc).rule.fastcgi
     end
-    ret _cfg.sites.Get(site).rule.fastcgi
+    ret live[0].cfg.sites.Get(site).rule.fastcgi
 end
 
-func _effective_fcgi_index(site: int, loc: int): str:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi_index.Len() > 0:
-        ret _cfg.locations.Get(loc).rule.fastcgi_index
+func _effective_fcgi_index(live: _Live*, site: int, loc: int): str:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi_index.Len() > 0:
+        ret live[0].cfg.locations.Get(loc).rule.fastcgi_index
     end
-    if _cfg.sites.Get(site).rule.fastcgi_index.Len() > 0:
-        ret _cfg.sites.Get(site).rule.fastcgi_index
+    if live[0].cfg.sites.Get(site).rule.fastcgi_index.Len() > 0:
+        ret live[0].cfg.sites.Get(site).rule.fastcgi_index
     end
     ret "index.php"
 end
 
-func _effective_fcgi_timeout(site: int, loc: int): int:
-    if loc >= 0 and _cfg.locations.Get(loc).rule.fastcgi_timeout > 0:
-        ret _cfg.locations.Get(loc).rule.fastcgi_timeout
+func _effective_fcgi_timeout(live: _Live*, site: int, loc: int): int:
+    if loc >= 0 and live[0].cfg.locations.Get(loc).rule.fastcgi_timeout > 0:
+        ret live[0].cfg.locations.Get(loc).rule.fastcgi_timeout
     end
-    if _cfg.sites.Get(site).rule.fastcgi_timeout > 0:
-        ret _cfg.sites.Get(site).rule.fastcgi_timeout
+    if live[0].cfg.sites.Get(site).rule.fastcgi_timeout > 0:
+        ret live[0].cfg.sites.Get(site).rule.fastcgi_timeout
     end
     ret 30000
 end
@@ -585,17 +590,26 @@ func _expand_param(
 end
 
 func _serve_fastcgi(
-    ctx: i64, site: int, loc: int, root: str, rel: str, path: str, query: str, host: str, port: int
+    live: _Live*,
+    ctx: i64,
+    site: int,
+    loc: int,
+    root: str,
+    rel: str,
+    path: str,
+    query: str,
+    host: str,
+    port: int
 ): int:
-    addr := _effective_fastcgi(site, loc)
+    addr := _effective_fastcgi(live, site, loc)
     colon := addr.indexOf(":")
     if colon <= 0: ret 502 end
     fhost := addr.Substr(0, colon)
     fpstr := addr.Substr(colon + 1, addr.Len() - colon - 1)
     fport := fpstr.ToInt()
     mem.Free(fpstr as void *)
-    timeout := _effective_fcgi_timeout(site, loc)
-    index := _effective_fcgi_index(site, loc)
+    timeout := _effective_fcgi_timeout(live, site, loc)
+    index := _effective_fcgi_index(live, site, loc)
     mut script_rel := rel
     if str.EndsWith(rel, "/"):
         script_rel = _cat3(rel, index, "")
@@ -700,8 +714,8 @@ func _serve_fastcgi(
     end
     hdrs.Free()
 
-    repeat _cfg.fcgi.Len() in i:
-        fp := _cfg.fcgi.Get(i)
+    repeat live[0].cfg.fcgi.Len() in i:
+        fp := live[0].cfg.fcgi.Get(i)
         if fp.site == site and (fp.loc == -1 or fp.loc == loc):
             val := _expand_param(
                 ctx, fp.value, hname, path, query, root, script_name, port, "127.0.0.1"
@@ -774,13 +788,14 @@ func _origin_form(ctx: i64, target: str): str:
 end
 
 func _handle(ctx: i64):
+    live := _serving_config()
     host := http.Header(ctx, "Host")
-    mut port := _only_port
-    if _multi_port: port = http.LocalPort(ctx) end
+    mut port := live[0].only_port
+    if live[0].multi_port: port = http.LocalPort(ctx) end
     method := http.Method(ctx)
     raw := http.Path(ctx)
     query := http.RawQuery(ctx)
-    site := SiteFor(host, port)
+    site := _site_for(live, host, port)
     if site < 0:
         _reply(ctx, 404, "no site is configured for this host")
         _log_line(host, method, raw, 404)
@@ -797,56 +812,56 @@ func _handle(ctx: i64):
     mut status := 200
     mut loc := -1
     if path.Len() == 0 or _blocked_segment(path):
-        _fail(ctx, site, -1, _effective_root(site, -1), 404, "404 Not Found")
+        _fail(live, ctx, site, -1, _effective_root(live, site, -1), 404, "404 Not Found")
         _log_line(host, method, raw, 404)
         ret
     end
-    _apply_headers(ctx, site, -1)
-    if _send_rule(ctx, _cfg.sites.Get(site).rule, host, path, query):
+    _apply_headers(live, ctx, site, -1)
+    if _send_rule(ctx, live[0].cfg.sites.Get(site).rule, host, path, query):
         _log_line(host, method, raw, http.Status(ctx))
         ret
     end
-    loc = LocationFor(site, path)
+    loc = _location_for(live, site, path)
     if loc >= 0:
-        _apply_headers(ctx, site, loc)
-        if _send_rule(ctx, _cfg.locations.Get(loc).rule, host, path, query):
+        _apply_headers(live, ctx, site, loc)
+        if _send_rule(ctx, live[0].cfg.locations.Get(loc).rule, host, path, query):
             _log_line(host, method, raw, http.Status(ctx))
             ret
         end
     end
-    mut root := _effective_root(site, loc)
+    mut root := _effective_root(live, site, loc)
     mut rel := path
-    alias := _effective_alias(loc)
+    alias := _effective_alias(live, loc)
     if alias.Len() > 0:
         root = alias
-        cut := _cfg.locations.Get(loc).pattern.Len()
+        cut := live[0].cfg.locations.Get(loc).pattern.Len()
         tail := path.Substr(cut, path.Len() - cut)
         rel = http.Own(ctx, _cat3("/", tail, ""))
         mem.Free(tail as void *)
     end
-    if _effective_fastcgi(site, loc).Len() > 0:
-        status = _serve_fastcgi(ctx, site, loc, root, rel, path, query, host, port)
+    if _effective_fastcgi(live, site, loc).Len() > 0:
+        status = _serve_fastcgi(live, ctx, site, loc, root, rel, path, query, host, port)
     else root.Len() == 0:
         status = 404
     else not (str.Equals(method, "GET") or str.Equals(method, "HEAD")):
         http.SetHeader(ctx, "Allow", "GET, HEAD")
         status = 405
     else:
-        status = _serve_file(ctx, site, loc, root, rel, path, query)
-        fb := _effective_fallback(site, loc)
+        status = _serve_file(live, ctx, site, loc, root, rel, path, query)
+        fb := _effective_fallback(live, site, loc)
         if status == 404 and fb.Len() > 0 and _page_request(
             method, path, http.Header(ctx, "Accept")
         ):
             target := http.Own(ctx, root + fb)
             if os.Exists(target) and not os.IsDir(target):
-                status = _send_target(ctx, site, loc, target)
+                status = _send_target(live, ctx, site, loc, target)
             end
         end
     end
     if status == 404:
-        _fail(ctx, site, loc, root, 404, "404 Not Found")
+        _fail(live, ctx, site, loc, root, 404, "404 Not Found")
     else status == 405:
-        _fail(ctx, site, loc, root, 405, "405 Method Not Allowed")
+        _fail(live, ctx, site, loc, root, 405, "405 Method Not Allowed")
     end
     _log_line(host, method, raw, http.Status(ctx))
 end

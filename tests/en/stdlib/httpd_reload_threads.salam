@@ -1,0 +1,122 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import io
+import os
+import str
+import sync
+import time
+import net.http
+import net.httpd
+import net.tcp
+
+const ROUNDS := 100
+
+mut port := 0
+mut first_text := ""
+mut second_text := ""
+mut done := false
+mut wrong := 0
+mut guard := sync.NewMutex()
+
+func note(ok: bool):
+    if not ok:
+        sync.Lock(guard)
+        wrong++
+        sync.Unlock(guard)
+    end
+end
+
+func site(root: str, name: str): str:
+    t := `
+    site:
+        listen = @PORT@
+        names = "@NAME@"
+        root = "@ROOT@"
+        header = "X-Site" "@MARK@"
+        location "/assets/": cache = 30d end
+    end
+`
+    mark := str.EndsWith(root, "/a") ? "a" : "b"
+    filled := str.Replace(str.Replace(t, "@ROOT@", root), "@NAME@", name)
+    ret str.Replace(str.Replace(filled, "@MARK@", mark), "@PORT@", str.FromInt(port as i64))
+end
+
+func reload():
+    mut i := 0
+    until not done:
+        note(httpd.LoadText(i % 2 == 0 ? second_text : first_text, "reload.conf"))
+        i++
+        time.Sleep(1)
+    end
+end
+
+func ask():
+    repeat ROUNDS:
+        r := http.Get("http://127.0.0.1:" + port + "/")
+        mark := http.GetHeader(r, "X-Site")
+        note(
+            r.status == 200 and
+                ((r.body == "site a" and mark == "a") or (r.body == "site b" and mark == "b"))
+        )
+    end
+end
+
+func serve():
+    note(httpd.Run() == 0)
+end
+
+func main:
+    root := os.TempDir() + "/salam_httpd_reload_" + str.FromInt(os.Pid() as i64)
+    os.MkdirAll(root + "/a")
+    os.MkdirAll(root + "/b")
+    io.WriteFile(root + "/a/index.html", "site a")
+    io.WriteFile(root + "/b/index.html", "site b")
+
+    port = tcp.FreePort()
+    note(httpd.LoadText("server:" + site(root + "/a", "early.test") + "end\n", "early.conf"))
+    httpd.Stop()
+    note(httpd.Run() == 0)
+
+    port = tcp.FreePort()
+    first_text = "server:" + site(root + "/a", "localhost") + "end\n"
+    second_text = "server:" + site(root + "/a", "one.test") + site(root + "/a", "two.test") + site(
+        root + "/b", "127.0.0.1"
+    ) + "end\n"
+    note(httpd.LoadText(first_text, "first.conf"))
+    server := spawn(serve)
+    note(tcp.WaitListening("127.0.0.1", port, 5000))
+
+    changer := spawn(reload)
+    t1 := spawn(ask)
+    t2 := spawn(ask)
+    t3 := spawn(ask)
+    join(t1)
+    join(t2)
+    join(t3)
+    done = true
+    join(changer)
+    httpd.Stop()
+    join(server)
+
+    note(httpd.LoadText(first_text, "first.conf"))
+    note(not httpd.LoadText("server:", "broken.conf"))
+    note(httpd.ProblemCount() > 0 and httpd.SiteCount() == 0)
+    site_at := httpd.SiteFor("localhost", port)
+    note(httpd.SiteNames(site_at) == "localhost")
+    note(httpd.LocationPattern(httpd.LocationFor(site_at, "/assets/a.css")) == "/assets/")
+    os.RemoveAll(root)
+    println "wrong results:", wrong
+end

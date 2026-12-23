@@ -1,6 +1,6 @@
 # A built-in ORM for Salam
 
-Status: accepted design (2026-12-22), being implemented in the order of section 13. Row 2 is done. Builds on `API_SHAPE.md`.
+Status: accepted design (2026-12-22), being implemented in the order of section 13. Rows 2 and 3 are done. Builds on `API_SHAPE.md`.
 
 ## Goal
 

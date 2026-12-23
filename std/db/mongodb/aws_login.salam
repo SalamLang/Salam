@@ -1,0 +1,180 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import aws
+import crypto
+import encoding
+import encoding.bson
+import env
+import mem
+import str
+import time
+
+const _STS_BODY := "Action=GetCallerIdentity&Version=2011-06-15"
+const _STS_TYPE := "application/x-www-form-urlencoded"
+const _AWS_MARGIN := 300
+const _AWS_WAIT_MS := 10000
+
+func _aws_region(host: str): str:
+    if host.Len() == 0 or host.Len() > 255: ret "" end
+    parts := host.Split(".")
+    defer parts.FreeAll()
+    each part in parts:
+        if part.Len() == 0: ret "" end
+    end
+    if host == "sts.amazonaws.com" or parts.Len() == 1: ret str.Clone("us-east-1") end
+    ret str.Clone(parts.Get(1))
+end
+
+func _aws_forget(o &: _Options):
+    _drop(o.aws_keys.access_key)
+    _drop(o.aws_keys.secret_key)
+    _drop(o.aws_keys.session_token)
+    _drop(o.aws_keys.expires)
+    o.aws_keys = aws.Credentials {}
+end
+
+func _aws_fresh(o &: _Options): bool:
+    ret o.aws_keys.ok and o.aws_keys.expires_epoch - time.Now() > _AWS_MARGIN as i64
+end
+
+func _aws_proof(o &: _Options, host: str, region: str, server_nonce: str): bson.Doc:
+    keys := o.aws_keys
+    cfg := aws.Config {
+        region = region,
+        access_key = keys.access_key,
+        secret_key = keys.secret_key,
+        service = "sts"
+    }
+    now := time.Now()
+    date := aws.AmzDate(now)
+    defer mem.Free(date as void*)
+    mut token_line := ""
+    mut token_name := ""
+    if keys.session_token.Len() > 0:
+        token_line = "x-amz-security-token:" + keys.session_token + "\n"
+        token_name = "x-amz-security-token;"
+    end
+    defer _drop(token_line)
+    headers := "content-length:" + _STS_BODY.Len() + "\ncontent-type:" + _STS_TYPE + "\nhost:" +
+        host + "\nx-amz-date:" + date + "\n" + token_line +
+        "x-mongodb-gs2-cb-flag:n\nx-mongodb-server-nonce:" + server_nonce + "\n"
+    defer mem.Free(headers as void*)
+    names := "content-length;content-type;host;x-amz-date;" + token_name +
+        "x-mongodb-gs2-cb-flag;x-mongodb-server-nonce"
+    defer mem.Free(names as void*)
+    digest := crypto.Sha256Hex(_STS_BODY)
+    defer mem.Free(digest as void*)
+    signed := aws.SignRequest(cfg, "POST", "/", "", headers, names, digest, now)
+    proof := bson.New()
+    if signed.ok:
+        proof.Add("a", signed.authorization).Add("d", signed.amz_date)
+        if keys.session_token.Len() > 0: proof.Add("t", keys.session_token) end
+        mem.Free(signed.authorization as void*)
+        mem.Free(signed.amz_date as void*)
+    end
+    ret proof
+end
+
+func _aws_answer(reply: bson.Doc, nonce: u8*, o &: _Options, f &: _Fault): bson.Doc:
+    payload := reply.Get("payload").AsBinary()
+    defer payload.Free()
+    server := bson.FromBytes(payload.data, payload.len)
+    defer server.Free()
+    salt := server.Get("s").AsBinary()
+    defer salt.Free()
+    mut genuine := salt.len == 64
+    if genuine:
+        bytes := salt.data as u8*
+        repeat 32 in i:
+            if bytes[i] != nonce[i]: genuine = false end
+        end
+    end
+    if not genuine:
+        _fail(f, "the server answered the AWS login with a wrong nonce")
+        ret bson.New()
+    end
+    host := server.Get("h").AsString()
+    defer mem.Free(host as void*)
+    region := _aws_region(host)
+    defer _drop(region)
+    if region.Len() == 0:
+        _fail(f, "the server named an invalid AWS STS host")
+        ret bson.New()
+    end
+    mixed := encoding.Base64EncodeBytes(salt.data, salt.len)
+    defer mem.Free(mixed as void*)
+    proof := _aws_proof(o, host, region, mixed)
+    if proof.Len() == 0: _fail(f, "could not sign the AWS login") end
+    ret proof
+end
+
+func _aws_converse(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    nonce := mem.AllocateZeroed(32 as u64) as u8*
+    defer mem.Free(nonce as void*)
+    crypto.RandomBytes(nonce as void*, 32)
+    first := bson.New().Add("r", bson.Binary { data = nonce as void*, len = 32, subtype = 0 })
+    first.Add("p", 110)
+    defer first.Free()
+    start := bson.New().Add("saslStart", 1).Add("mechanism", "MONGODB-AWS")
+    start.Add("payload", bson.Binary { data = first.Data(), len = first.Size(), subtype = 0 })
+    mut reply := bson.Doc {}
+    defer reply.Free()
+    if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+    conversation := reply.Get("conversationId").AsInt()
+    proof := _aws_answer(reply, nonce, o, f)
+    defer proof.Free()
+    if f.failed: ret false end
+    next := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+    next.Add("payload", bson.Binary { data = proof.Data(), len = proof.Size(), subtype = 0 })
+    ret _auth_step(c, o.auth_source, next, reply, f)
+end
+
+func _env_set(name: str): bool:
+    value := env.Get(name)
+    defer _drop(value)
+    ret value.Len() > 0
+end
+
+func _aws_find(): aws.Credentials:
+    if _env_set("AWS_ACCESS_KEY_ID") or _env_set("AWS_SECRET_ACCESS_KEY"):
+        ret aws.FromEnvironmentCredentials()
+    end
+    if _env_set("AWS_WEB_IDENTITY_TOKEN_FILE") and _env_set("AWS_ROLE_ARN"):
+        ret aws.FromWebIdentityCredentials(aws.ChainOptions { timeout_ms = _AWS_WAIT_MS })
+    end
+    if _env_set("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") or
+        _env_set("AWS_CONTAINER_CREDENTIALS_FULL_URI"):
+        ret aws.FromContainerCredentials(_AWS_WAIT_MS)
+    end
+    ret aws.FromInstanceCredentials(_AWS_WAIT_MS)
+end
+
+func _aws_login(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    if not _aws_fresh(o):
+        _aws_forget(o)
+        o.aws_keys = _aws_find()
+    end
+    if not o.aws_keys.ok:
+        _fail(f, "no AWS credentials: " + o.aws_keys.error)
+        _aws_forget(o)
+        ret false
+    end
+    done := _aws_converse(c, o, f)
+    if not done or o.aws_keys.source == aws.SOURCE_ENV or o.aws_keys.expires_epoch == 0 as i64:
+        _aws_forget(o)
+    end
+    ret done
+end

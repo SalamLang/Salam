@@ -1,0 +1,658 @@
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include tok "../token.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+func model_error(s &: Sema, a &: at.Ast, code: int, nid: int, msg: str):
+    serr(s, code, span_of(a, nid), msg)
+end
+
+func model_node(a &: at.Ast, did: int, word: str): int:
+    list := at.Models(a, at.Get(a, did).ext)
+    repeat list.Len() in i:
+        if str.Equals(at.Get(a, list.Get(i)).name, word):
+            ret list.Get(i)
+        end
+    end
+    ret 0
+end
+
+func model_text(a &: at.Ast, nid: int, out &: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_LITERAL or n.op != tok.TK_STRING:
+        ret false
+    end
+    out = n.value_str
+    ret true
+end
+
+func model_is_name(a &: at.Ast, nid: int): bool:
+    ret at.KindOf(a, nid) == at.AST_IDENTIFIER
+end
+
+func model_names(a &: at.Ast, nid: int, out &: Vector<int>): bool:
+    if model_is_name(a, nid):
+        out.Push(nid)
+        ret true
+    end
+    if at.KindOf(a, nid) != at.AST_TUPLE:
+        ret false
+    end
+    repeat at.ChildCount(a, nid) in i:
+        out.Push(at.Child(a, nid, i))
+    end
+    ret out.Len() > 0
+end
+
+func model_usage(word: str): str:
+    if str.Equals(word, "key"):
+        ret `key(a, b), key(id, "uuid7") or key()`
+    end
+    if str.Equals(word, "unique"):
+        ret "unique(a, b)"
+    end
+    if str.Equals(word, "index"):
+        ret "index(a, b)"
+    end
+    if str.Equals(word, "references"):
+        ret `references(field, Model, "cascade"), with "cascade", "restrict", "set null" or nothing`
+    end
+    if str.Equals(word, "was"):
+        ret `was(field, "old_column")`
+    end
+    ret `table = "name"`
+end
+
+func model_action_ok(action: str): bool:
+    ret str.Equals(action, "cascade") or str.Equals(action, "restrict") or str.Equals(
+        action, "set null"
+    )
+end
+
+func model_shape(a &: at.Ast, mid: int, names &: Vector<int>): bool:
+    m := at.Get(a, mid)
+    n := m.list.Len()
+    mut text := ""
+    if str.Equals(m.name, "references"):
+        if n < 2 or n > 3 or not model_names(a, m.list.Get(0), names):
+            ret false
+        end
+        ret n == 2 or (model_text(a, m.list.Get(2), text) and model_action_ok(text))
+    end
+    if str.Equals(m.name, "was"):
+        if n != 2 or not model_is_name(a, m.list.Get(0)):
+            ret false
+        end
+        names.Push(m.list.Get(0))
+        ret model_text(a, m.list.Get(1), text) and str.Len(text) > 0
+    end
+    repeat n in i:
+        item := m.list.Get(i)
+        if model_is_name(a, item):
+            names.Push(item)
+        else not str.Equals(m.name, "key") or i + 1 != n or i == 0 or
+            not model_text(a, item, text):
+            ret false
+        end
+    end
+    ret str.Equals(m.name, "key") or n > 0
+end
+
+func model_resolve_fields(s &: Sema, a &: at.Ast, did: int, word: str, names: Vector<int>): bool:
+    d := at.Get(a, did)
+    mut seen := Vector {} as Vector<str>
+    defer seen.Free()
+    mut ok := true
+    repeat names.Len() in i:
+        nid := names.Get(i)
+        name := at.Get(a, nid).name
+        canon := rule_field_canon(a, did, name)
+        if str.Len(canon) == 0:
+            model_error(
+                s,
+                a,
+                460,
+                nid,
+                co.Format3(
+                    i18.Tr("unknown field '%s' in '%s' of struct '%s'"),
+                    co.ArgStr(name),
+                    co.ArgStr(word),
+                    co.ArgStr(d.name)
+                ) + rule_field_suggest(a, did, name)
+            )
+            ok = false
+            continue
+        end
+        at.SetName(a, nid, canon)
+        repeat seen.Len() in j:
+            if str.Equals(seen.Get(j), canon):
+                model_error(
+                    s,
+                    a,
+                    459,
+                    nid,
+                    co.Format2(
+                        i18.Tr("'%s' is listed twice in '%s'"), co.ArgStr(name), co.ArgStr(word)
+                    )
+                )
+                ok = false
+            end
+        end
+        seen.Push(canon)
+    end
+    ret ok
+end
+
+func model_drop(a &: at.Ast, did: int):
+    list := at.Models(a, at.Get(a, did).ext)
+    repeat list.Len() in i:
+        at.SetName(a, list.Get(i), "")
+    end
+end
+
+func model_plain_struct(a &: at.Ast, did: int): bool:
+    d := at.Get(a, did)
+    if at.Typarams(a, d.ext).Len() > 0:
+        ret false
+    end
+    repeat d.list.Len() in i:
+        m := at.Get(a, d.list.Get(i))
+        if m.kind == at.AST_FIELD and m.is_embedded:
+            ret false
+        end
+    end
+    ret true
+end
+
+func model_resolve(s &: Sema, a &: at.Ast, did: int):
+    d := at.Get(a, did)
+    list := at.Models(a, d.ext)
+    if model_node(a, did, "table") == 0:
+        first := at.Get(a, list.Get(0))
+        model_error(
+            s,
+            a,
+            459,
+            list.Get(0),
+            co.Format2(
+                i18.Tr(`'%s' needs 'table = "..."' in struct '%s'`),
+                co.ArgStr(first.name),
+                co.ArgStr(d.name)
+            )
+        )
+        model_drop(a, did)
+        ret
+    end
+    if not model_plain_struct(a, did):
+        model_error(
+            s, a, 459, list.Get(0), i18.Tr("a stored struct cannot be generic or embed another struct")
+        )
+        model_drop(a, did)
+        ret
+    end
+    mut tables := 0
+    mut keys := 0
+    repeat list.Len() in i:
+        mid := list.Get(i)
+        m := at.Get(a, mid)
+        word := m.name
+        is_table := str.Equals(word, "table")
+        if is_table:
+            tables++
+        else str.Equals(word, "key"):
+            keys++
+        end
+        if (is_table and tables > 1) or (str.Equals(word, "key") and keys > 1):
+            model_error(
+                s,
+                a,
+                459,
+                mid,
+                co.Format2(
+                    i18.Tr("'%s' is written twice in struct '%s'"),
+                    co.ArgStr(word),
+                    co.ArgStr(d.name)
+                )
+            )
+            at.SetName(a, mid, "")
+            continue
+        end
+        if is_table:
+            mut table := ""
+            if not model_text(a, m.a, table) or str.Len(table) == 0:
+                model_error(s, a, 459, mid, i18.Tr("'table' takes a name in quotes"))
+                at.SetName(a, mid, "")
+            end
+            continue
+        end
+        mut names := Vector {} as Vector<int>
+        if not model_shape(a, mid, names):
+            model_error(
+                s,
+                a,
+                459,
+                mid,
+                co.Format2(
+                    i18.Tr("'%s' is written as %s"),
+                    co.ArgStr(word),
+                    co.ArgStr(model_usage(word))
+                )
+            )
+            at.SetName(a, mid, "")
+        else not model_resolve_fields(s, a, did, word, names):
+            at.SetName(a, mid, "")
+        end
+        names.Free()
+    end
+end
+
+func model_resolve_all(s &: Sema, a &: at.Ast, program: int):
+    save_file := s.file
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        if at.KindOf(a, did) == at.AST_STRUCT_DEF and not at.Get(a, did).synthetic:
+            if at.Models(a, at.Get(a, did).ext).Len() > 0:
+                _sf := sema_use_decl_file(s, a, did)
+                model_resolve(s, a, did)
+            end
+        end
+    end
+    s.file = save_file
+end
+
+func model_int_column(s &: Sema, a &: at.Ast, dsym: int): str:
+    if dsym == 0:
+        ret "i32"
+    end
+    mut rules := Vector {} as Vector<VtRule>
+    defer rules.Free()
+    mut msg := ""
+    _ok := vt_read(s, a, dsym, false, rules, msg)
+    repeat rules.Len() in i:
+        r := rules.Get(i)
+        if str.Equals(r.kind, "range") and r.lo_v >= -32768.0 and r.hi_v <= 32767.0:
+            ret "i16"
+        end
+    end
+    ret "i32"
+end
+
+func model_text_column(s &: Sema, a &: at.Ast, dsym: int): str:
+    if dsym == 0:
+        ret "str"
+    end
+    mut rules := Vector {} as Vector<VtRule>
+    defer rules.Free()
+    mut msg := ""
+    _ok := vt_read(s, a, dsym, false, rules, msg)
+    repeat rules.Len() in i:
+        r := rules.Get(i)
+        if str.Equals(r.kind, "format") and str.Equals(r.text, "uuid"):
+            ret "uuid"
+        end
+    end
+    ret "str"
+end
+
+func model_column(s &: Sema, a &: at.Ast, t: int): str:
+    if t < 0 or type_is_error(s, t):
+        ret ""
+    end
+    opt := opt_inner(s, t)
+    v := ty_at(s, opt != TYPE_NONE ? opt : t)
+    base := type_undistinct(s, opt != TYPE_NONE ? opt : t)
+    k := ty_at(s, base).kind
+    if k == TY_I8 or k == TY_I16 or k == TY_U8:
+        ret "i16"
+    end
+    if k == TY_I32:
+        ret model_int_column(s, a, v.distinct)
+    end
+    if k == TY_U16:
+        ret "i32"
+    end
+    if k == TY_I64 or k == TY_U32:
+        ret "i64"
+    end
+    if k == TY_F64:
+        ret "f64"
+    end
+    if k == TY_BOOL:
+        ret "bool"
+    end
+    if k == TY_STR:
+        ret model_text_column(s, a, v.distinct)
+    end
+    if k == TY_ENUM:
+        tv := ty_at(s, base)
+        if tv.decl != 0 and not sym_at(s, tv.decl).enum_data:
+            ret "str"
+        end
+    end
+    ret ""
+end
+
+func model_field_type(s &: Sema, ssym: int, name: str): int:
+    msym := scope_lookup_local(s, sym_at(s, ssym).members, name)
+    if msym == 0:
+        ret TYPE_NONE
+    end
+    ret sym_at(s, msym).ty
+end
+
+func model_key(a &: at.Ast, did: int, out &: Vector<str>, maker &: str): bool:
+    key := model_node(a, did, "key")
+    if key != 0:
+        k := at.Get(a, key)
+        repeat k.list.Len() in i:
+            item := k.list.Get(i)
+            mut text := ""
+            if model_text(a, item, text):
+                maker = text
+            else:
+                out.Push(at.Get(a, item).name)
+            end
+        end
+        ret true
+    end
+    mut id := rule_field_canon(a, did, "id")
+    if str.Len(id) == 0:
+        id = rule_field_canon(a, did, "شناسه")
+    end
+    if str.Len(id) == 0:
+        ret false
+    end
+    out.Push(id)
+    ret true
+end
+
+func model_column_name(a &: at.Ast, field: int): str:
+    f := at.Get(a, field)
+    al := at.Aliases(a, f.ext)
+    mut i := 0
+    until i + 1 < al.Len():
+        if str.Equals(al.Get(i), "db"):
+            ret al.Get(i + 1)
+        end
+        i += 2
+    end
+    ret f.name
+end
+
+func model_check_columns(s &: Sema, a &: at.Ast, did: int, ssym: int):
+    d := at.Get(a, did)
+    mut cols := Vector {} as Vector<str>
+    defer cols.Free()
+    mut owners := Vector {} as Vector<str>
+    defer owners.Free()
+    repeat d.list.Len() in i:
+        fid := d.list.Get(i)
+        f := at.Get(a, fid)
+        if f.kind != at.AST_FIELD or f.is_static:
+            continue
+        end
+        t := model_field_type(s, ssym, f.name)
+        if t >= 0 and not type_is_error(s, t) and str.Len(model_column(s, a, t)) == 0:
+            model_error(
+                s,
+                a,
+                463,
+                fid,
+                co.Format2(
+                    i18.Tr("field '%s' of type '%s' cannot be a column"),
+                    co.ArgStr(f.name),
+                    co.ArgStr(type_to_string(s, t))
+                )
+            )
+        end
+        col := model_column_name(a, fid)
+        if str.Len(col) == 0:
+            model_error(s, a, 464, fid, i18.Tr("a column name cannot be empty"))
+            continue
+        end
+        low := col.Lower()
+        repeat cols.Len() in j:
+            if str.Equals(cols.Get(j), low):
+                model_error(
+                    s,
+                    a,
+                    464,
+                    fid,
+                    co.Format3(
+                        i18.Tr("'%s' and '%s' use the same column '%s'"),
+                        co.ArgStr(owners.Get(j)),
+                        co.ArgStr(f.name),
+                        co.ArgStr(col)
+                    )
+                )
+            end
+        end
+        cols.Push(low)
+        owners.Push(f.name)
+    end
+end
+
+func model_empty_text_default(a &: at.Ast, field: int): bool:
+    f := at.Get(a, field)
+    mut text := ""
+    ret model_text(a, f.a, text) and str.Len(text) == 0
+end
+
+func model_maker_error(maker: str, count: int, column: str): str:
+    uuid := str.Equals(maker, "uuid4") or str.Equals(maker, "uuid7")
+    if not uuid and not str.Equals(maker, "ulid"):
+        ret co.Format1(
+            i18.Tr("unknown key maker '%s'; use 'uuid4', 'uuid7' or 'ulid'"), co.ArgStr(maker)
+        )
+    end
+    if count != 1:
+        ret co.Format1(i18.Tr("'%s' needs a key of one field"), co.ArgStr(maker))
+    end
+    if not str.Equals(column, "str") and (not uuid or not str.Equals(column, "uuid")):
+        ret co.Format1(i18.Tr("'%s' does not fit the type of the key field"), co.ArgStr(maker))
+    end
+    ret ""
+end
+
+func model_check_key(s &: Sema, a &: at.Ast, did: int, ssym: int):
+    d := at.Get(a, did)
+    mut fields := Vector {} as Vector<str>
+    defer fields.Free()
+    mut maker := ""
+    at_node := model_node(a, did, "key") != 0 ? model_node(a, did, "key") : model_node(
+        a, did, "table"
+    )
+    if not model_key(a, did, fields, maker):
+        model_error(
+            s,
+            a,
+            461,
+            at_node,
+            co.Format1(
+                i18.Tr(
+                    "struct '%s' has no field 'id'; name its key with 'key(...)', or write 'key()' for a table without one"
+                ),
+                co.ArgStr(d.name)
+            )
+        )
+        ret
+    end
+    repeat fields.Len() in i:
+        name := fields.Get(i)
+        fid := rule_field_node(a, did, name)
+        t := model_field_type(s, ssym, name)
+        if fid == 0 or t < 0 or type_is_error(s, t):
+            continue
+        end
+        if opt_inner(s, t) != TYPE_NONE:
+            model_error(
+                s,
+                a,
+                461,
+                fid,
+                co.Format1(i18.Tr("key field '%s' cannot be optional"), co.ArgStr(name))
+            )
+            continue
+        end
+        if str.Len(maker) == 0 and model_empty_text_default(a, fid):
+            model_error(
+                s,
+                a,
+                461,
+                fid,
+                co.Format2(
+                    i18.Tr(
+                        `key field '%s' has the default "", which could be stored; remove the default or name a maker, as in key(%s, "uuid7")`
+                    ),
+                    co.ArgStr(name),
+                    co.ArgStr(name)
+                )
+            )
+        end
+    end
+    if str.Len(maker) == 0:
+        ret
+    end
+    mut column := "str"
+    if fields.Len() == 1:
+        column = model_column(s, a, model_field_type(s, ssym, fields.Get(0)))
+    end
+    if str.Len(column) > 0:
+        msg := model_maker_error(maker, fields.Len(), column)
+        if str.Len(msg) > 0:
+            model_error(s, a, 461, at_node, msg)
+        end
+    end
+end
+
+func model_check_reference(s &: Sema, a &: at.Ast, ssym: int, mid: int):
+    m := at.Get(a, mid)
+    target := m.list.Get(1)
+    tt := sema_resolve_type(s, a, target)
+    if tt < 0 or type_is_error(s, tt):
+        ret
+    end
+    tv := ty_at(s, tt)
+    mut tdid := 0
+    if tv.kind == TY_STRUCT and tv.decl != 0:
+        tdid = sym_at(s, tv.decl).decl
+    end
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    mut maker := ""
+    mut stored := tdid != 0 and at.KindOf(a, tdid) == at.AST_STRUCT_DEF
+    stored = stored and model_node(a, tdid, "table") != 0 and model_key(a, tdid, keys, maker)
+    if not stored or keys.Len() == 0:
+        model_error(
+            s,
+            a,
+            462,
+            target,
+            co.Format1(
+                i18.Tr("'references' needs a stored struct with a key, and '%s' is not one"),
+                co.ArgStr(type_to_string(s, tt))
+            )
+        )
+        ret
+    end
+    mut names := Vector {} as Vector<int>
+    defer names.Free()
+    _ok := model_names(a, m.list.Get(0), names)
+    if names.Len() != keys.Len():
+        model_error(
+            s,
+            a,
+            462,
+            mid,
+            co.Format3(
+                i18.Tr("the key of '%s' has %s field(s), but 'references' names %s"),
+                co.ArgStr(type_to_string(s, tt)),
+                co.ArgStr(str.FromInt(keys.Len())),
+                co.ArgStr(str.FromInt(names.Len()))
+            )
+        )
+        ret
+    end
+    mut action := ""
+    if m.list.Len() == 3:
+        _text := model_text(a, m.list.Get(2), action)
+    end
+    repeat names.Len() in i:
+        name := at.Get(a, names.Get(i)).name
+        t := model_field_type(s, ssym, name)
+        mine := model_column(s, a, t)
+        theirs := model_column(s, a, model_field_type(s, tv.decl, keys.Get(i)))
+        if str.Len(mine) > 0 and str.Len(theirs) > 0 and not str.Equals(mine, theirs):
+            model_error(
+                s,
+                a,
+                462,
+                names.Get(i),
+                co.Format3(
+                    i18.Tr("field '%s' and the key '%s' of '%s' have different column types"),
+                    co.ArgStr(name),
+                    co.ArgStr(keys.Get(i)),
+                    co.ArgStr(type_to_string(s, tt))
+                )
+            )
+        end
+        if str.Equals(action, "set null") and t >= 0 and opt_inner(s, t) == TYPE_NONE:
+            model_error(
+                s,
+                a,
+                462,
+                names.Get(i),
+                co.Format1(
+                    i18.Tr(`'set null' needs optional fields, and '%s' is not one`), co.ArgStr(name)
+                )
+            )
+        end
+    end
+end
+
+func model_validate(s &: Sema, a &: at.Ast, did: int):
+    d := at.Get(a, did)
+    if at.Models(a, d.ext).Len() == 0:
+        ret
+    end
+    tid := model_node(a, did, "table")
+    ssym := scope_lookup_local(s, s.global, d.name)
+    if tid == 0 or ssym == 0:
+        ret
+    end
+    mut table := ""
+    if model_text(a, at.Get(a, tid).a, table):
+        low := table.Lower()
+        if not s.model_tables.Has(low):
+            s.model_tables.Put(low, did)
+        else s.model_tables.Get(low) != did:
+            model_error(
+                s,
+                a,
+                464,
+                tid,
+                co.Format3(
+                    i18.Tr("two structs use the table '%s': '%s' and '%s'"),
+                    co.ArgStr(table),
+                    co.ArgStr(at.Get(a, s.model_tables.Get(low)).name),
+                    co.ArgStr(d.name)
+                )
+            )
+        end
+    end
+    model_check_columns(s, a, did, ssym)
+    model_check_key(s, a, did, ssym)
+    list := at.Models(a, d.ext)
+    repeat list.Len() in i:
+        if str.Equals(at.Get(a, list.Get(i)).name, "references"):
+            model_check_reference(s, a, ssym, list.Get(i))
+        end
+    end
+end

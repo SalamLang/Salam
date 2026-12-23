@@ -215,7 +215,8 @@ generic functions: the compiler resolves each call, as it does `jsonenc`.
 
 `orm.Page` takes a cursor, `""` for the first page, and returns `items` and
 `next`, the cursor of the page after (`""` at the end). The cursor is a string
-that holds every key column, so it works for UUID and composite keys, and an
+that holds every key column, so it works for UUID and composite keys (integer and text
+key columns only), and an
 API handler passes `api.Paging.cursor` straight through.
 
 A table with `key()` has `Insert` only. `Get`, `Update`, `Delete` and `Page` on

@@ -38,8 +38,13 @@ func libc_size_param(fname: str, i: int): bool:
     end
     if str.Equals(
         fname, "write"
-    ) or str.Equals(fname, "read") or str.Equals(fname, "send") or str.Equals(fname, "recv") or
-        str.Equals(fname, "sendto") or str.Equals(fname, "recvfrom"):
+    ) or str.Equals(
+        fname, "read"
+    ) or str.Equals(fname, "send") or str.Equals(fname, "recv") or str.Equals(
+        fname, "sendto"
+    ) or str.Equals(
+        fname, "recvfrom"
+    ):
         ret i == 2
     end
     if str.Equals(fname, "fread") or str.Equals(fname, "fwrite"):
@@ -394,6 +399,43 @@ func emit_call(
     ret make_llv(r, rts)
 end
 
+func is_std_pkg(s &: sm.Sema, members: int): bool:
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk != 0 and sm.SymAt(s, pk).members == members:
+            ret sm.IsStdSource(sm.PackagePathAt(s, i))
+        end
+    end
+    ret false
+end
+
+func is_const_size(ref: str): bool:
+    if str.Len(ref) == 0:
+        ret false
+    end
+    repeat str.Len(ref) in i:
+        c := ref[i]
+        if c < '0' or c > '9':
+            ret false
+        end
+    end
+    ret true
+end
+
+func mem_copy_call(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, sig: int, fname: str
+): Llv:
+    mut ab := irb.NewArgs()
+    lv_call_args(v, s, a, ab, n, sig, fname, 0)
+    if ab.vals.Len() == 3 and is_const_size(ab.vals.Get(2)):
+        irb.ArgAdd(ab, "i1", "false")
+        irb.Call(v.ib, "", "void", "@llvm.memcpy.p0.p0.i64", ab)
+    else:
+        irb.Call(v.ib, "", "void", gsym(fname), ab)
+    end
+    ret make_llv("0", "void")
+end
+
 func call_pkg(
     v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, pk: int, fname_: str
 ): Llv:
@@ -420,6 +462,9 @@ func call_pkg(
     fname := is_ext ? at.Get(a, sm.SigAt(s, sig).decl).name : mangle_in(
         v, s, own_pkg, "", fname_, sig
     )
+    if str.Equals(own_pkg, "mem") and str.Equals(fname_, "Copy") and is_std_pkg(s, py.members):
+        ret mem_copy_call(v, s, a, n, sig, fname)
+    end
     ret emit_call(
         v, s, a, n, sig, "", "", fname, sm.ToString(s, sm.SigAt(s, sig).ret_type)
     )

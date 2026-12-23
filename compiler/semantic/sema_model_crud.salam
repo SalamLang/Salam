@@ -52,6 +52,9 @@ func model_crud_op(a &: at.Ast, pkg: str, decl: int, name: str): str:
     if str.Equals(name, "Delete"):
         ret "delete"
     end
+    if str.Equals(name, "Page"):
+        ret "page"
+    end
     ret ""
 end
 
@@ -760,6 +763,58 @@ func crud_update(m: CrudModel, fname: str): str:
         ", b)\n    defer db.FreeRows(r)\n    found := r.Next()\n    if r.Failed():\n        throw Failure(c)\n    end\n    ret found\nend\n"
 end
 
+func crud_page_keys(m: CrudModel): bool:
+    repeat m.keys.Len() in i:
+        c := m.cols.Get(m.keys.Get(i))
+        if c.base == TY_BOOL or c.base == TY_F64 or c.base == TY_ENUM:
+            ret false
+        end
+    end
+    ret true
+end
+
+func crud_page(m: CrudModel, fname: str, reader: str): str:
+    n := m.keys.Len()
+    mut names := ""
+    mut marks := ""
+    repeat n in i:
+        sep := i > 0 ? ", " : ""
+        names += sep + crud_quote(m.dialect, m.cols.Get(m.keys.Get(i)).name)
+        marks += sep + crud_mark(m.dialect, i + 1)
+    end
+    first := "SELECT " + crud_column_list(m) + " FROM " + crud_quote(m.dialect, m.table)
+    order := " ORDER BY " + names + " LIMIT "
+    after := n == 1 ? " WHERE " + names + " > " + marks : " WHERE (" + names + ") > (" + marks + ")"
+    mut binds := ""
+    mut next := ""
+    repeat n in i:
+        c := m.cols.Get(m.keys.Get(i))
+        part := "parts.Get(" + str.FromInt(i) + ")"
+        value := "last." + c.field
+        next += i > 0 ? " + \".\" + " : ""
+        if c.base == TY_STR:
+            binds += "        _text(a, " + part + ")\n"
+            next += "_cursor_text(" + crud_as(c, value, "str") + ")"
+        else:
+            binds += "        _int(a, try _cursor_int(" + part + "))\n"
+            next += "_cursor_number(" + crud_as(c, value, "i64") + ")"
+        end
+    end
+    page := "PageOf<" + m.spelling + ">"
+    mut out := "func " + fname + "(c: Session, cursor: str, limit: int): " + page +
+        " throw:\n    try _dialect(c, \"" + m.engine + "\")\n    size := _page_size(limit)\n" +
+        "    mut a := _args()\n    defer _free(a)\n    mut text := " + jd_quote(first) + "\n" +
+        "    if cursor != \"\":\n        parts := try _cursor_parts(cursor, " + str.FromInt(n) +
+        ")\n        defer parts.Free()\n" + binds + "        text += " + jd_quote(after) +
+        "\n    end\n    text += " + jd_quote(order) + " + str.FromInt(size + 1)\n"
+    out += "    r := try Query(c, text, a)\n    defer db.FreeRows(r)\n    mut out := " + page +
+        " {}\n    mut more := false\n    until r.Next():\n        if out.items.Len() == size:\n" +
+        "            more = true\n            break\n        end\n        out.items.Push(try " +
+        reader + "(r))\n    end\n    if r.Failed():\n        throw Failure(c)\n    end\n"
+    ret out + "    if more:\n        last := out.items.Get(size - 1)\n        out.next = " + next +
+        "\n    end\n    ret out\nend\n"
+end
+
 func model_crud(
     s &: Sema,
     a &: at.Ast,
@@ -799,6 +854,18 @@ func model_crud(
     if not crud_model(s, a, t, op, home, sp, m):
         ret 0
     end
+    if str.Equals(op, "page") and not crud_page_keys(m):
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("db.orm can only page '%s' when its key columns are integers or text"),
+                co.ArgStr(type_to_string(s, t))
+            )
+        )
+        ret 0
+    end
     reader := fname + "_row"
     mut text := ""
     if str.Equals(op, "insert"):
@@ -807,6 +874,8 @@ func model_crud(
         text = crud_reader(m, reader) + crud_get(m, fname, reader)
     else str.Equals(op, "update"):
         text = crud_update(m, fname)
+    else str.Equals(op, "page"):
+        text = crud_reader(m, reader) + crud_page(m, fname, reader)
     else:
         text = crud_delete(m, fname)
     end

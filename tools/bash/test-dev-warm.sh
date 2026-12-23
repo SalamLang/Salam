@@ -1,8 +1,9 @@
 #!/bin/sh
 # Checks the helper of 'salam serve' that keeps std loaded between saves: what it
 # builds has the same bytes and messages as a build of its own, after an edit, a
-# broken save, another import and a changed std file. A helper that is gone does
-# not stop the server, and none is left when the server stops.
+# broken save, another import and a changed std file. The same goes for the server
+# of a page with server funcs. A helper that is gone does not stop the server, and
+# none is left when the server stops.
 
 set -u
 
@@ -96,6 +97,45 @@ save other
 compare "another import"
 save gui
 compare "back again"
+
+stop
+
+# The server of a page: a request with a tag, whose answer has it in front.
+server() {
+    rm -f "$work/warm.bin" "$work/cold.bin"
+    args="--ssr-server --no-color --log-level=error"
+    line="build '$work/site/page.salam' $args --output='$work/warm.bin'"
+    printf '%s\n' "$work/site$tab$work/warm.log$tab$work/note$tab""0$tab$line$tab""T$2" >&8
+    read -r code <&9
+    # shellcheck disable=SC2086
+    (cd "$work/site" && "$salam" build "$work/site/page.salam" $args \
+        --output="$work/cold.bin" >"$work/cold.log" 2>&1)
+    echo "$1: answer $code, code $?"
+    if [ ! -e "$work/warm.bin" ] && [ ! -e "$work/cold.bin" ]; then
+        echo "$1: no server"
+    elif cmp -s "$work/warm.bin" "$work/cold.bin"; then
+        echo "$1: same server"
+    else
+        echo "$1: SERVER DIFFERS"
+    fi
+    clean "$work/warm.log" >"$work/a"
+    clean "$work/cold.log" >"$work/b"
+    if cmp -s "$work/a" "$work/b"; then echo "$1: same messages"; else echo "$1: MESSAGES DIFFER"; fi
+}
+
+start
+save server
+server "first server" 1
+sed 's/one-name/two-name/' "$work/site/server.salam" >"$work/site/page.salam"
+server "edited server" 2
+printf 'x = = y\n' >>"$work/site/page.salam"
+server "broken server" 3
+save server
+server "server again" 4
+stop
+start
+save gui
+compare "page after a server"
 
 sleep 3
 printf '\n// a later std\n' >>"$work/lib/std/gui/ui/ui.salam"

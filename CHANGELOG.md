@@ -67,6 +67,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
 
+- Faster recursive functions in release builds. For a private function that calls itself, the compiler works out the range of its integer parameters from all its calls and uses it to prove that sums made from them cannot overflow.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.

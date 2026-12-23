@@ -36,6 +36,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster `matrix.MatMul` for small matrices and for sizes that are not a multiple of 4x8: the leftover columns are computed four at a time. The results are the same bit for bit.
 
+- Faster hashing of `str` map keys in the LLVM and native backends: four bytes at a time instead of one. The hash values are the same.
+
 - Faster `collections.Counter`: `Add` and `AddN` look the key up once instead of twice.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.

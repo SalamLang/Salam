@@ -93,6 +93,7 @@ func _dial(address: str, o &: _Options): _Conn*:
     if o.tls:
         mut cfg := tls.NewConfig(host)
         cfg.ca_file = o.ca_file
+        cfg.cert_file = o.key_file
         cfg.insecure_skip_verify = o.insecure
         cfg.skip_hostname_check = o.any_host_name
         cfg.handshake_timeout_ms = o.connect_ms
@@ -110,13 +111,17 @@ end
 func _hang_up(c: _Conn*):
     if c == null: ret end
     if c[0].use_tls:
-        tls.Close(c[0].tc)
+        tls.Detach(c[0].tc)
         tls.FreeError(c[0].tc)
     end
     if c[0].fd >= 0: rawsock.Close(rawsock.FromFd(c[0].fd)) end
     _drop(c[0].err)
     _drop(c[0].host)
     mem.Free(c as void*)
+end
+
+func _refused_by_peer(text: str): bool:
+    ret text.StartsWith("peer ") and text != "peer closed the connection"
 end
 
 func _write_all(c: _Conn*, p: void*, n: int): bool:
@@ -145,10 +150,16 @@ func _read_all(c: _Conn*, p: u8*, n: i64): bool:
             r = rawsock.RecvBytes(rawsock.FromFd(c[0].fd), dst, room)
         end
         if r <= 0:
-            _broken(
-                c,
-                r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
-            )
+            if c[0].use_tls and _refused_by_peer(tls.ConnError(c[0].tc)):
+                said := "the server ended the TLS session: " + tls.ConnError(c[0].tc)
+                _broken(c, said)
+                mem.Free(said as void*)
+            else:
+                _broken(
+                    c,
+                    r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
+                )
+            end
             ret false
         end
         got += r as i64

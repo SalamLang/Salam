@@ -1,0 +1,242 @@
+package tls
+
+import io
+import mem
+import os
+
+struct _ClientAuth:
+    pub chain: Roots = Roots {}
+    pub key: PrivateKey = PrivateKey {}
+    pub seen: Buf = Buf {}
+    pub requested: bool = false
+    pub scheme: int = 0
+end
+
+func _ec_key_matches(k: PrivateKey, point: Reader): bool:
+    mut cv := _curve_p256()
+    if k.pk_alg == PK_EC_P384:
+        cv = _curve_p384()
+    end
+    if point.len != 1 + 2 * cv.nb or _rdat(point, 0) != 4:
+        ret false
+    end
+    r := _jac_mul_base(cv, _fe_from_bytes(k.ec_scalar.p, cv.nb))
+    mut x := _newbuf(cv.nb)
+    defer _buf_free(x)
+    mut y := _newbuf(cv.nb)
+    defer _buf_free(y)
+    _putzeros(x, cv.nb)
+    _putzeros(y, cv.nb)
+    if not _jac_to_affine(cv, r, x.p, y.p):
+        ret false
+    end
+    repeat cv.nb in i:
+        if _rdat(point, 1 + i) != _bufat(x, i) or _rdat(point, 1 + cv.nb + i) != _bufat(y, i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _rsa_modulus_matches(n: Buf, leaf: Reader): bool:
+    mut a := 0
+    until a < n.len and _bufat(n, a) == 0:
+        a++
+    end
+    mut b := 0
+    until b < leaf.len and _rdat(leaf, b) == 0:
+        b++
+    end
+    if n.len - a != leaf.len - b or n.len == a:
+        ret false
+    end
+    repeat n.len - a in i:
+        if _bufat(n, a + i) != _rdat(leaf, b + i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _key_matches_leaf(k: PrivateKey, chain: Roots): bool:
+    first := _roots_get(chain, 0)
+    leaf := _cert_parse(first.p, first.len)
+    if not leaf.ok or leaf.pk_alg != k.pk_alg:
+        ret false
+    end
+    if k.pk_alg == PK_RSA:
+        ret _rsa_modulus_matches(k.rsa_n, leaf.rsa_n)
+    end
+    ret _ec_key_matches(k, leaf.ec_point)
+end
+
+func _client_auth_free(a: _ClientAuth*):
+    if a == null:
+        ret
+    end
+    _roots_free(a[0].chain)
+    FreePrivateKey(a[0].key)
+    _buf_wipe(a[0].seen)
+    mem.Free(a as void*)
+end
+
+func _read_key_file(path: str, k &: PrivateKey): str:
+    if not os.Exists(path):
+        ret "client key file not found"
+    end
+    pem := io.ReadFile(path)
+    if pem.Len() == 0:
+        ret "client key file is empty or unreadable"
+    end
+    mut problem := ""
+    if pem.Find("ENCRYPTED") >= 0:
+        problem = "encrypted client keys are not supported"
+    else:
+        k = ParsePrivateKeyPEM(pem)
+        if not k.ok:
+            problem = "no usable private key in the client key file"
+        end
+    end
+    mem.Set(pem as void*, 0, pem.Len() as u64)
+    mem.Free(pem as void*)
+    ret problem
+end
+
+func _client_auth_load(cert_file: str, key_file: str, problem &: str): _ClientAuth*:
+    a := mem.AllocateZeroed(size(_ClientAuth) as u64) as _ClientAuth*
+    if a == null:
+        problem = "out of memory"
+        ret null
+    end
+    a[0] = _ClientAuth {}
+    a[0].seen = _newbuf(4096)
+    a[0].chain = LoadCertChainFile(cert_file)
+    if a[0].chain.count == 0:
+        problem = "no certificate in the client certificate file"
+    else:
+        key_path := if key_file.Len() > 0: key_file else: cert_file end
+        problem = _read_key_file(key_path, a[0].key)
+        if problem.Len() == 0 and not _key_matches_leaf(a[0].key, a[0].chain):
+            problem = "client key does not match the client certificate"
+        end
+    end
+    if problem.Len() > 0:
+        _client_auth_free(a)
+        ret null
+    end
+    ret a
+end
+
+func _hs_note(h &: Handshake, p: void*, n: int):
+    _hash_update(h.tr, p, n)
+    if h.auth != null:
+        _putraw(h.auth[0].seen, p, n)
+    end
+end
+
+func _offered(list: Reader, scheme: int): bool:
+    mut i := 0
+    until i + 1 < list.len:
+        if ((_rdat(list, i) << 8) | _rdat(list, i + 1)) == scheme:
+            ret true
+        end
+        i += 2
+    end
+    ret false
+end
+
+func _pick_client_scheme(k: PrivateKey, list: Reader, tls13: bool): int:
+    if k.pk_alg == PK_EC_P256:
+        ret if _offered(list, SA_ECDSA_P256_SHA256): SA_ECDSA_P256_SHA256 else: 0 end
+    end
+    if k.pk_alg == PK_EC_P384:
+        ret if _offered(list, SA_ECDSA_P384_SHA384): SA_ECDSA_P384_SHA384 else: 0 end
+    end
+    if _offered(list, SA_RSA_PSS_RSAE_SHA256): ret SA_RSA_PSS_RSAE_SHA256 end
+    if _offered(list, SA_RSA_PSS_RSAE_SHA384): ret SA_RSA_PSS_RSAE_SHA384 end
+    if tls13:
+        ret 0
+    end
+    if _offered(list, SA_RSA_PKCS1_SHA256): ret SA_RSA_PKCS1_SHA256 end
+    if _offered(list, SA_RSA_PKCS1_SHA384): ret SA_RSA_PKCS1_SHA384 end
+    ret 0
+end
+
+func _read_cert_request12(h &: Handshake, msg: Reader): bool:
+    mut r := msg
+    ntypes := _rd8(r)
+    repeat ntypes:
+        _rd8(r)
+    end
+    list := _rdvec16(r)
+    _rdvec16(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _hs_fail(h, "malformed CertificateRequest")
+    end
+    if h.auth != null:
+        h.auth[0].requested = true
+        h.auth[0].scheme = _pick_client_scheme(h.auth[0].key, list, false)
+    end
+    ret true
+end
+
+func _read_cert_request13(h &: Handshake, msg: Reader): bool:
+    mut r := msg
+    ctxlen := _rd8(r)
+    mut exts := _rdvec16(r)
+    if r.bad or ctxlen != 0 or _rdleft(r) != 0:
+        ret _hs_fail(h, "malformed CertificateRequest")
+    end
+    mut list := _newreader(null, 0)
+    until _rdleft(exts) > 0 and not exts.bad:
+        kind := _rd16(exts)
+        mut body := _rdvec16(exts)
+        if kind == 13:
+            list = _rdvec16(body)
+        end
+    end
+    if exts.bad:
+        ret _hs_fail(h, "malformed CertificateRequest")
+    end
+    if h.auth != null:
+        h.auth[0].requested = true
+        h.auth[0].scheme = _pick_client_scheme(h.auth[0].key, list, true)
+    end
+    ret true
+end
+
+func _build_client_certificate(a: _ClientAuth*, tls13: bool, out &: Buf):
+    _bufreset(out)
+    _put8(out, HS_CERTIFICATE)
+    lenmark := out.len
+    _put24(out, 0)
+    body := out.len
+    if tls13:
+        _put8(out, 0)
+    end
+    listmark := out.len
+    _put24(out, 0)
+    listbody := out.len
+    if a != null and a[0].scheme != 0:
+        repeat a[0].chain.count in i:
+            cr := _roots_get(a[0].chain, i)
+            _put24(out, cr.len)
+            _putraw(out, cr.p, cr.len)
+            if tls13:
+                _put16(out, 0)
+            end
+        end
+    end
+    _patch24(out, listmark, out.len - listbody)
+    _patch24(out, lenmark, out.len - body)
+end
+
+func _client_cv_content13(th: Buf, out &: Buf):
+    _bufreset(out)
+    repeat 64:
+        _put8(out, 0x20)
+    end
+    _putstr(out, "TLS 1.3, client CertificateVerify")
+    _put8(out, 0)
+    _putbuf(out, th)
+end

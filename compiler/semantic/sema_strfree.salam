@@ -2973,9 +2973,85 @@ func sf_shallow_insert_owned(
     ret false
 end
 
-func sf_loose_arg(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+func sf_loose_arg(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, e: int): bool:
     ret e != 0 and str.Equals(at.At(a, e).type_str, "str") and
-        not sf_owned_expr(s, a, body, e, 0)
+        not sf_owned_expr(s, a, body, e, 0) and not (g_sm_strict != 0 and sf_given_name(s, a, body, pm, e))
+end
+
+func sf_loop_of(a &: at.Ast, pm &: HashMap<int, int>, n: int): int:
+    mut cur := su_parent(pm, n)
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_EACH or k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or
+            k == at.AST_LAMBDA or k == at.AST_DEFER:
+            ret cur
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret 0
+end
+
+func sf_given_name(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, e: int): bool:
+    if at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.At(a, e).name
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, name, decls)
+    d := decls.Len() == 1 ? decls.Last() : 0
+    decls.Free()
+    if d == 0 or not su_in_scope(a, pm, d, e) or not sf_owned_expr(s, a, body, at.At(a, d).a, 0):
+        ret false
+    end
+    home := sf_loop_of(a, pm, d)
+    if sf_loop_of(a, pm, e) != home:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut last := 0
+    mut ok := true
+    each r in refs:
+        last = r
+        if r == e:
+            continue
+        end
+        if not sf_just_read(s, a, pm, r) or sf_held_back(a, pm, r, home):
+            ok = false
+        end
+    end
+    refs.Free()
+    ret ok and last == e
+end
+
+func sf_just_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut p := su_parent(pm, r)
+    if p == 0 or su_classify(s, a, pm, r) != SU_READ:
+        ret false
+    end
+    if at.KindOf(a, p) == at.AST_BINARY:
+        ret vf_scalar(s, at.At(a, p).type_str) or sf_is_concat(a, p)
+    end
+    if at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == r:
+        p = su_parent(pm, p)
+    end
+    if p == 0 or at.KindOf(a, p) != at.AST_CALL:
+        ret false
+    end
+    ts := at.At(a, p).type_str
+    ret vf_scalar(s, ts) or (str.Equals(ts, "str") and su_call_fresh(s, a, p))
+end
+
+func sf_held_back(a &: at.Ast, pm &: HashMap<int, int>, r: int, home: int): bool:
+    mut cur := su_parent(pm, r)
+    until cur != 0 and cur != home:
+        k := at.KindOf(a, cur)
+        if k == at.AST_LAMBDA or k == at.AST_DEFER:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
 end
 
 func sf_loose_init(s &: Sema, a &: at.Ast, body: int, init: int): bool:
@@ -3004,7 +3080,7 @@ func sf_loose_use(
     if at.KindOf(a, p) == at.AST_INDEX and at.At(a, p).a == r:
         g := su_parent(pm, p)
         ret g != 0 and at.KindOf(a, g) == at.AST_ASSIGN and at.At(a, g).a == p and
-            sf_loose_arg(s, a, body, at.At(a, g).b)
+            sf_loose_arg(s, a, body, pm, at.At(a, g).b)
     end
     if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r:
         d := su_call_decl(s, p)
@@ -3022,16 +3098,16 @@ func sf_loose_use(
     end
     key := su_method_key(at.At(a, at.At(a, call).a).name)
     if str.Equals(key, "push"):
-        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 0))
+        ret sf_loose_arg(s, a, body, pm, sf_call_child(a, call, 0))
     end
     if str.Equals(key, "put") or (kind != 1 and str.Equals(key, "insert")):
-        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 0)) or
-            sf_loose_arg(s, a, body, sf_call_child(a, call, 1))
+        ret sf_loose_arg(s, a, body, pm, sf_call_child(a, call, 0)) or
+            sf_loose_arg(s, a, body, pm, sf_call_child(a, call, 1))
     end
     if str.Equals(key, "insert") or str.Equals(key, "set") or str.Equals(
         key, "resize_set"
     ) or str.Equals(key, "operator_index_set"):
-        ret sf_loose_arg(s, a, body, sf_call_child(a, call, 1))
+        ret sf_loose_arg(s, a, body, pm, sf_call_child(a, call, 1))
     end
     ret false
 end

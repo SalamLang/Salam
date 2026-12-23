@@ -30,6 +30,7 @@ pub struct SfCand:
     pub decl: int = 0
     pub blk: int = 0
     pub idx: int = 0
+    pub home: int = 0
     pub use: int = 0
     pub ok: bool = true
     pub kind: int = 0
@@ -312,23 +313,31 @@ func sf_arm_insert(a &: at.Ast, c: SfCand, done &: Vector<int>):
     at.Put(a, blk, bv2)
 end
 
-func sf_find(cs &: Vector<SfCand>, name: str): int:
-    repeat cs.Len() in i:
-        if str.Equals(cs.Get(i).name, name):
-            ret i
-        end
+func sf_declared(a &: at.Ast, nid: int, name: str): int:
+    if nid == 0:
+        ret 0
     end
-    ret -1
+    n := at.At(a, nid)
+    binds := n.kind == at.AST_VAR_DECL or n.kind == at.AST_CONST_DECL or n.kind == at.AST_PARAM or
+        n.kind == at.AST_REPEAT
+    mut found := binds and str.Equals(n.name, name) ? 1 : 0
+    found += sf_declared(a, n.a, name) + sf_declared(a, n.b, name) + sf_declared(a, n.c, name) +
+        sf_declared(a, n.d, name)
+    repeat n.list.Len() in i:
+        found += sf_declared(a, n.list.Get(i), name)
+    end
+    ret found
 end
 
-func sf_kill(cs &: Vector<SfCand>, name: str):
-    i := sf_find(cs, name)
+func sf_scope(a &: at.Ast, cs &: Vector<SfCand>, body: int, dup &: Vector<str>):
     repeat cs.Len() in j:
         mut c := cs.Get(j)
-        if j == i or (c.acc and str.Equals(c.name, name)):
-            c.ok = false
-            cs.Set(j, c)
+        c.home = body
+        if ow_str_in(dup, c.name):
+            c.home = c.blk
+            c.ok = c.ok and sf_declared(a, c.blk, c.name) == 1
         end
+        cs.Set(j, c)
     end
 end
 
@@ -524,7 +533,7 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
                 cur = p
                 continue
             end
-            if su_call_decl(s, p) != 0 and su_classify(s, a, pm, cur) == SU_READ:
+            if (su_call_decl(s, p) != 0 or su_counts(a, p)) and su_classify(s, a, pm, cur) == SU_READ:
                 ret true
             end
             mcal := at.At(a, p).a
@@ -1397,7 +1406,13 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         sf_tmp_cands(a, n.a, out)
         ret
     end
+    if k == at.AST_MATCH:
+        out.Push(nid)
+        sf_tmp_cands(a, n.a, out)
+        ret
+    end
     if k == at.AST_INDEX:
+        out.Push(nid)
         sf_tmp_cands(a, n.a, out)
         sf_tmp_cands(a, n.b, out)
         ret
@@ -1411,6 +1426,10 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
             sf_tmp_cands(a, n.b, out)
         end
     end
+end
+
+func sf_reads_first(k: int): bool:
+    ret k == at.AST_INDEX or k == at.AST_MATCH or k == at.AST_SWITCH
 end
 
 func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
@@ -1489,6 +1508,10 @@ func sf_has_tmp(s &: Sema, a &: at.Ast, body: int, e: int): bool:
     mut found := false
     repeat calls.Len() in i:
         c := calls.Get(i)
+        if sf_reads_first(at.KindOf(a, c)):
+            found = found or sf_cmp_operand(s, a, body, at.At(a, c).a)
+            continue
+        end
         if at.KindOf(a, c) == at.AST_BINARY:
             if sf_cmp_side(s, a, body, c, at.At(a, c).a) or sf_cmp_side(
                 s, a, body, c, at.At(a, c).b
@@ -1786,8 +1809,11 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
         k := pn.kind
         if p == st:
             if k == at.AST_IF or k == at.AST_VAR_DECL or k == at.AST_RETURN or
-                k == at.AST_EXPR_STMT:
+                k == at.AST_EXPR_STMT or k == at.AST_SWITCH:
                 ret pn.a == cur
+            end
+            if k == at.AST_REPEAT:
+                ret sf_head(a, st) == cur
             end
             if k == at.AST_ASSIGN:
                 ret pn.b == cur and sf_before_ok(s, a, pn.a, strict, 0)
@@ -1826,7 +1852,8 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
             if pn.a != cur and pn.b != cur:
                 ret false
             end
-        else k == at.AST_UNARY or k == at.AST_CAST or k == at.AST_MEMBER or k == at.AST_TERNARY:
+        else k == at.AST_UNARY or k == at.AST_CAST or k == at.AST_MEMBER or k == at.AST_TERNARY or
+            k == at.AST_MATCH:
             if pn.a != cur:
                 ret false
             end
@@ -2032,9 +2059,20 @@ func sf_spill_find(s &: Sema, a &: at.Ast, body: int, nid: int): int:
     ret hit
 end
 
+func sf_head(a &: at.Ast, st: int): int:
+    n := at.At(a, st)
+    if n.kind == at.AST_ASSIGN:
+        ret n.b
+    end
+    if n.kind == at.AST_REPEAT and n.c != 0:
+        ret at.KindOf(a, n.a) == at.AST_LITERAL ? n.c : 0
+    end
+    ret n.a
+end
+
 func sf_spill(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     st := at.Child(a, blk, idx)
-    root := at.KindOf(a, st) == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    root := sf_head(a, st)
     t := sf_spill_find(s, a, body, root)
     if t == 0:
         ret 0
@@ -2078,24 +2116,34 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     end
     sk := at.KindOf(a, st)
     if sk != at.AST_EXPR_STMT and sk != at.AST_VAR_DECL and sk != at.AST_ASSIGN and
-        sk != at.AST_RETURN and sk != at.AST_IF:
+        sk != at.AST_RETURN and sk != at.AST_IF and sk != at.AST_SWITCH and (sk != at.AST_REPEAT or sf_head(a, st) == 0):
         ret 0
     end
     spilled := sf_spill(s, a, body, blk, idx)
     if spilled > 0:
         ret spilled + sf_tmp_hoist(s, a, body, blk, idx + spilled)
     end
-    mut root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    mut root := sf_head(a, st)
     wrapped := sf_ok_payload(a, st)
     if wrapped != 0:
         root = wrapped
     end
     mut calls := Vector {} as Vector<int>
+    if sk == at.AST_SWITCH:
+        calls.Push(st)
+    end
     sf_tmp_cands(a, root, calls)
     mut cands := Vector {} as Vector<int>
     mut cslot := Vector {} as Vector<int>
     repeat calls.Len() in ci:
         call := calls.Get(ci)
+        if sf_reads_first(at.KindOf(a, call)):
+            if sf_cmp_operand(s, a, body, at.At(a, call).a):
+                cands.Push(call)
+                cslot.Push(-2)
+            end
+            continue
+        end
         if at.KindOf(a, call) == at.AST_BINARY:
             if sf_cmp_side(s, a, body, call, at.At(a, call).a):
                 cands.Push(call)
@@ -2341,9 +2389,9 @@ func sf_only_measured(a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str
     ret true
 end
 
-func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: SfCand):
+func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand):
     number := c.kind == 0 and str.Len(SfNumberText(s, a, at.At(a, c.decl).a)) > 0
-    fixed := number and sf_only_measured(a, pm, body, c.name)
+    fixed := number and sf_only_measured(a, pm, c.home, c.name)
     useid := c.use
     idn := at.NewNode(a, at.AST_IDENTIFIER)
     mut iv := at.Get(a, useid)
@@ -2689,7 +2737,7 @@ func sf_acc_eval(
 ): SfCand:
     mut r2 := c
     mut refs := Vector {} as Vector<int>
-    su_collect_refs(a, body, c.name, refs)
+    su_collect_refs(a, c.home, c.name, refs)
     repeat refs.Len() in ri:
         r := refs.Get(ri)
         if r2.use == 0:
@@ -2784,7 +2832,7 @@ end
 
 func sf_acc_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, c: SfCand):
     mut refs := Vector {} as Vector<int>
-    su_collect_refs(a, body, c.name, refs)
+    su_collect_refs(a, c.home, c.name, refs)
     flag := sf_acc_flag(c)
     repeat refs.Len() in ri:
         r := refs.Get(ri)
@@ -4527,9 +4575,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
         dup.Free()
         ret
     end
-    repeat dup.Len() in d:
-        sf_kill(cs, dup.Get(d))
-    end
+    sf_scope(a, cs, body, dup)
     su_cache_begin()
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, body, 0, pm)
@@ -4544,7 +4590,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             cs.Set(ci, c)
         else c.ok:
             mut refs := Vector {} as Vector<int>
-            su_collect_refs(a, body, c.name, refs)
+            su_collect_refs(a, c.home, c.name, refs)
             mut moves := 0
             repeat refs.Len() in ri:
                 r := refs.Get(ri)
@@ -4571,12 +4617,12 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                     end
                 end
             end
-            if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
-                sc := sf_scan_container(s, a, pm, body, c.name, at.At(a, c.decl).a, 4)
+            if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, c.home, c.name):
+                sc := sf_scan_container(s, a, pm, c.home, c.name, at.At(a, c.decl).a, 4)
                 c.kind = 1
                 if sc.shallow == 0 and not sc.full and not sc.efreed and
-                    moves == 0 and not sf_user_frees(s, a, pm, body, c.name) and
-                    not sf_copied(a, pm, body, c.name):
+                    moves == 0 and not sf_user_frees(s, a, pm, c.home, c.name) and
+                    not sf_copied(a, pm, c.home, c.name):
                     sf_report_handed_out(s, a, fnid, c, sc.loose)
                 end
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
@@ -4618,7 +4664,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.drop:
                     sf_insert_drop(s, a, c)
                 else:
-                    sf_insert(s, a, pm, body, c)
+                    sf_insert(s, a, pm, c)
                     sf_fb_after(s, a, at.At(a, c.decl).a)
                 end
             end

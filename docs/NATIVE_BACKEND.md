@@ -1721,7 +1721,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2231,22 +2231,29 @@ C++ formats into a stack buffer and reads from it, while `conv.FormatInt` and
 ### After the eight digits at a time version
 
 The same programs later that day, on x86-64, with `std/conv/numfmt/word.salam`
-and `scan.salam` and the shorter small block path in the libc allocator.
-Minimum user+sys milliseconds of 25 alternating runs, output to `/dev/null`,
-load 10 to 13, so differences of a few percent mean nothing. "Before" is the
-standard library before both changes, measured in the same runs.
+and `scan.salam`, the shorter small block path in the libc allocator, and
+number text kept in the stack frame. Minimum user+sys milliseconds of 25
+alternating runs, output to `/dev/null`. The machine was busy (load 16 to 20),
+so differences of a few percent mean nothing. "Before" is the standard library
+and compiler before these changes, measured in the same runs.
 
 | Program                          | LLVM before | LLVM | native before | native | C++ | Rust |   C |
 | -------------------------------- | ----------: | ---: | ------------: | -----: | --: | ---: | --: |
-| 56                               |         141 |   67 |           158 |     86 | 114 |  180 | 549 |
-| long                             |         103 |   67 |           131 |     79 |  80 |  176 | 618 |
-| 1M long floats into a buffer     |          48 |   43 |            57 |     47 |  58 |      |     |
-| parse 500k floats, 500k integers |          19 |   13 |            28 |     18 |  19 |      |     |
-| 3M integers to text and length   |          84 |   61 |            85 |     72 |  38 |      |     |
+| 56                               |         139 |   62 |           162 |     78 | 116 |  181 | 533 |
+| long                             |         105 |   62 |           126 |     71 |  79 |  177 | 603 |
+| 1M long floats into a buffer     |          49 |   43 |            57 |     47 |  59 |  121 | 473 |
+| parse 500k floats, 500k integers |          18 |   14 |            29 |     18 |  17 |   18 |  80 |
+| 3M integers to text and length   |          85 |   37 |            80 |     42 |  39 |   80 | 173 |
 
-Salam still loses the last row: C++ writes into a stack buffer and knows the
-length, while `conv.FormatInt` allocates a string and `Len` counts its bytes.
-Native against C++ on `long` and on parsing is a tie within the noise.
+C uses `snprintf` with `%.17g`, which does not look for the shortest text, and
+`strtod`. Native is still a little behind C++ in the last two rows.
+
+A string made by `conv.FormatInt`, `conv.FormatUint`, `conv.FormatFloat`,
+`str.FromInt` or `str.FromFloat` sits in a 32 byte slot of the frame when the
+compiler already frees it at the end of its block, which proves that nothing
+keeps it. Text that is returned, stored, captured or reassigned stays on the
+heap. When the string is only measured, joined, compared or printed, its length
+comes from the formatter.
 
 Checked against glibc: 1.89M inputs parse to the same bits as `strtod`,
 including halfway cases, subnormals and overflow, and 3M random doubles, a

@@ -134,6 +134,8 @@ func ww_grow(
     web.Clear()
     gain = 0
     cost = 0
+    mut loose := false
+    mut inner := false
     mut work := Vector {} as Vector<int>
     defer work.Free()
     mut ops := Vector {} as Vector<int>
@@ -175,7 +177,12 @@ func ww_grow(
                 end
                 if not seen:
                     bnd.Push(v)
-                    cost += k == VK_INS ? ww_w(g, wt, g.v_def[v]) : 1
+                    free := g.arch == NG_ARCH_X64 and not g.off_wwuse and zx32_def(g, v)
+                    if not free:
+                        w0 := k == VK_INS ? ww_w(g, wt, g.v_def[v]) : 1
+                        cost += w0
+                        inner = inner or w0 > 1
+                    end
                 end
                 continue
             end
@@ -199,13 +206,15 @@ func ww_grow(
                     web.Push(u)
                     work.Push(u)
                 end
-            else:
+            else g.arch != NG_ARCH_X64 or g.off_wwuse or g.i_op[u] == OP_PHI:
                 ret false
+            else:
+                loose = true
             end
             e = un[e]
         end
     end
-    ret true
+    ret not (loose and inner)
 end
 
 func ww_wide(g &: Ng, v: int, made &: Vector<int>, wide &: Vector<int>, ext &: Vector<int>): int:
@@ -256,6 +265,10 @@ func ww_apply(g &: Ng, web &: Vector<int>, uh &: Vector<int>, un &: Vector<int>,
     defer sexts.Free()
     mut cmps := Vector {} as Vector<int>
     defer cmps.Free()
+    mut others := Vector {} as Vector<int>
+    defer others.Free()
+    mut olds := Vector {} as Vector<int>
+    defer olds.Free()
     each i in web:
         mut e := uh[g.i_res[i]]
         until e >= 0:
@@ -264,6 +277,9 @@ func ww_apply(g &: Ng, web &: Vector<int>, uh &: Vector<int>, un &: Vector<int>,
                 sexts.Push(u)
             else g.i_op[u] == OP_ICMP:
                 cmps.Push(u)
+            else not ww_in(web, u):
+                others.Push(u)
+                olds.Push(g.i_res[i])
             end
             e = un[e]
         end
@@ -312,11 +328,29 @@ func ww_apply(g &: Ng, web &: Vector<int>, uh &: Vector<int>, un &: Vector<int>,
             end
         end
     end
+    repeat others.Len() in o:
+        ww_narrow_use(g, others[o], olds[o])
+    end
     repl_grow(g)
     each s in sexts:
         if g.i_op[s] == OP_SEXT:
             g.v_repl[g.i_res[s]] = g.i_a[s]
             ins_unlink(g, s)
+        end
+    end
+end
+
+func ww_narrow_use(g &: Ng, u: int, v: int):
+    t := ww_trunc_at(g, v, u)
+    m := val_mask(g.i_op[u])
+    if (m & 1) != 0 and g.i_a[u] == v: g.i_a[u] = t end
+    if (m & 2) != 0 and g.i_b[u] == v: g.i_b[u] = t end
+    if (m & 4) != 0 and g.i_c[u] == v: g.i_c[u] = t end
+    if g.i_op[u] == OP_CALL:
+        repeat g.i_pcount[u] in k:
+            if g.pool[g.i_ps[u] + 3 * k] == v:
+                g.pool[g.i_ps[u] + 3 * k] = t
+            end
         end
     end
 end

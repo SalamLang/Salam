@@ -640,6 +640,43 @@ Each std page on those sites, `/std/<package>/`, opens with tutorials under
 `import gui.webview` (Persian `رابط گرافیکی.نمایش وب`; the old `webview` and
 `gui.desktop` names are gone); see `docs/DESKTOP.md`.
 
+**Turning an existing HTML/CSS/JS site into an executable.** Do not write the
+site into a Salam string. Put the user's files in a folder (`www/` with
+`index.html`), copy this program, check it, then build:
+
+```salam
+import gui.webview
+
+func main:
+    webview.Init(webview.Config { id = "com.example.app", name = "App", assets_dir = "www" })
+    win := webview.Open(webview.WindowOptions { title = "App", width = 1000, height = 700 })
+    if win.IsClosed():
+        println "could not open a window"
+        ret 1
+    end
+    webview.Run()
+end
+```
+
+`salam new name --desktop` makes this project; `salam bundle` packs `www/` into
+the executable (installers too). Persian spelling of the same call is
+`نمایش وب.گزینه های پنجره { عنوان = "برنامه"، پهنا = ۱۰۰۰ }` with
+`واردسازی رابط گرافیکی.نمایش وب`.
+
+**A std type in a struct literal uses the last word of the import only.** After
+`import gui.webview` write `webview.WindowOptions { ... }`, never
+`gui.webview.WindowOptions { ... }`; after `واردسازی رابط گرافیکی.نمایش وب` write
+`نمایش وب.گزینه های پنجره { ... }`. The full dotted path fails with "a struct
+literal is written 'alias.Type { ... }'". A Persian struct name may contain
+spaces; the `{` goes on the same line as the name. Write a file in one
+language only (do not mix `func`/`import` with `تابع`/`واردسازی`: E234).
+
+**Stop retrying a failing line.** If `salam_check` reports the same error twice
+for the same line, do not reason about it again. Copy a working use from
+`salam_find_examples` or `salam_stdlib_symbols` (they are compiled), change
+only names, and re-check. After three failed rounds, give the user the best
+compiling version and say what is left, instead of continuing.
+
 ## 9. Platform conditionals
 
 Platform macros are only valid as an `if` at top level:

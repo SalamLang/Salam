@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Linux programs that use Salam's own libc (the default) search text much faster: `strstr`, which `str.Find` and `str.Includes` call, now jumps to the next possible match eight bytes at a time, and `strlen` finds the end without a byte loop. Searching a 2.6 KB line 200,000 times drops from 476 ms to 122 ms.
 - Linux programs that use Salam's own libc (the default) keep the last freed large block, up to 64 MB, for the next large allocation instead of giving it back to the kernel at once, so a loop that builds and frees a big `Vector` no longer pays the page faults again each round. `malloc_trim` releases it. In a loop that fills, drains and refills 5 million integers, page faults drop from 19,761 to 5,112 and processor time by about a fifth.
 - `db.sql`: a value in a query file can be written `:name` in every dialect (`BindNames`, `MarkNames`). `salam sql generate` names the parameter of the generated function after it and writes `$n` or `?` into the SQL, and `salam sql check` accepts the names in a file with `-- name:` headers. Before, SQLite generated code that failed when run and the other dialects reported an error.
 

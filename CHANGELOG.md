@@ -356,6 +356,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `strlen` in Salam libc is faster: strings up to 15 bytes take two loads with no loop, and longer ones are read 16 bytes at a time.
 - `HashMap`: a slot of a `str` or 8 byte key now keeps 7 bits of the key hash, so a probe reads the key only when they match. Lookups in large string maps are about a third faster. Hashes and iteration order are unchanged; the `state` array of such a map holds the tags after its `cap` state bytes.
 - `conv.numfmt`: float formatting and parsing are now done with integer fast paths (Schubfach for shortest text, Eisel-Lemire for parsing). Text and bits are unchanged, and the old exact code stays as the fallback. Printing or parsing a float is many times faster.
 - The check that a type name is in the language of its file (`type name 'صحیح۶۴' must be English in an English file`) no longer walks the syntax tree of the standard library packages a build imports. It still checks your own files, your own packages and the standard library when you check it directly (`salam check std/...`). On `tests/en/ssr/site` (server build, warm unit cache, callgrind) the whole build went from 18,517,630,630 to 18,312,506,777 instructions with this and the `crypto` change together, and a hello world from 2,398,310,979 to 2,353,210,261. Part of #6020.

@@ -11,6 +11,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
 - Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
 
+- With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
+- Validated types take `format = "ulid"`.
 - A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
@@ -18,7 +20,19 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
 
+- On macOS `io.Flush` and `term.Flush` flush only the printed streams, stdout and stderr, so they can no longer hang while another thread opens or closes a file. A file you write to is still flushed when you close it.
+
+- Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
+
+- `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
+
+- A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
+
+- A page without any code (only elements, components and fixed values) builds without loading the built-in packages.
+
+- Fixed: a page server build reported an included file with a Persian name as unused when a page used only its constants.
 
 - `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.
 
@@ -41,6 +55,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
 - `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
 - `db.mongodb` logs in with AWS identities (`authMechanism=MONGODB-AWS`), taking the keys from the environment, a web identity token, the container address or the EC2 role.
+- `db.mongodb`: closing a cursor, change stream, upload or download after its client was closed is now safe, and `Close` frees the values read from the connection string.
 - `db.mongodb` reads `mongodb+srv://` addresses (seed list discovery, TXT options, rescanning for `mongos`) and compresses with `compressors=zstd,zlib,snappy`. Fixes a double free after a failed TLS handshake.
 - `net.dns` has SRV records (`LookupSRV`, `Record.port`, `Record.weight`); `QueryServer` takes `host:port`, checks the answer id and asks again over TCP when an answer is cut.
 
@@ -341,7 +356,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `net.tcp` `DialTimeout` and `DialAnyTimeout`, the DNS query over TCP and the WebSocket client now keep their connect timeout on Windows, macOS and the BSDs. Before, only Linux did; elsewhere the connect blocked for as long as the system wanted (35 seconds under Wine for an address that does not answer). Name resolution is still not part of the timeout.
 - macOS: a program with threads could hang for good once it both wrote to a file through C stdio and opened or closed files on other threads, for example a server receiving several large uploads that go to temporary files. The generated flush no longer walks every open stream there; threaded programs on macOS flush only standard output and standard error, so a `FILE` of your own written with an `extern` call needs its own `fflush` or `fclose`.
 
-- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a `defer mem.Free` on each new string.
+- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a loop that frees the keys or values followed by `Free()`.
+- Freeing the keys of a `HashMap` in an `each key, _ in m` loop is now accepted by E345 when the values own no memory; before, the error stayed. The help for maps of numbers now shows that loop, and for a map with literals or borrowed text it no longer advises a `defer mem.Free` on each new string, which crashed when the string was made inside a loop.
 - `vm` and `tree` backends: a null written as an argument, as in `system((null as void*) as str)`, reaches `system` as a null pointer again. It arrived as an empty string.
 - JavaScript: a method called through `Ref()` on a `Vector<Vector<T>>` or a `Vector<HashMap<K, V>>`, as in `rows.Ref(0).Push(1)`, no longer stops with a TypeError.
 - The location that a `Vector` panic prints is now kept with atomic loads and stores where the compiler and target provide them (64-bit targets with the LLVM and native backends; not with TinyCC), so threads that index vectors at the same time no longer race on it.

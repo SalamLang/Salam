@@ -499,6 +499,8 @@ void*)` or `mem.Free(parts[i] as void*)`, an `each` loop that frees
   method. A `FreeAll()` in only one branch of an `if`, and a single
   element freed outside a loop, dispose of the rest on the other paths,
   so neither suppresses the report;
+- for a `HashMap`, freeing the keys with `each key, _ in m` when the
+  values own no memory;
 - handing the whole container on (returning it, storing it, passing it
   to a callee that keeps it).
 

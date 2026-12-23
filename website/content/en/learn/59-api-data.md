@@ -178,7 +178,7 @@ end
 | `values`  | مقادیر  | `str`, `int`   | the only values allowed: `values = "red", "green"`                        |
 | `message` | پیام    | any            | the text of every failure of the type, in the default language            |
 
-- The built-in formats are `email`, `url`, `uuid`, `date`, `datetime`, `time`, `phone` (E.164), `ip`, `hostname`, `slug` and, for Iran, `national_id_ir`, `mobile_ir`, `iban_ir` and `postal_code_ir`.
+- The built-in formats are `email`, `url`, `uuid`, `date`, `datetime`, `time`, `phone` (E.164), `ip`, `hostname`, `slug`, `ulid` and, for Iran, `national_id_ir`, `mobile_ir`, `iban_ir` and `postal_code_ir`.
 - `func check() throw` (Persian `بررسی`) runs after the settings, and only when they pass. `api.Invalid(code)` names the failure; its text comes from `locales/` ([the errors lesson](/learn/api-errors/#locales)).
 - A distinct type is built on a number, `bool`, `char` or `str`, so there is no checked list type. Check the number of items of a `Vector` in the input's `check`.
 
@@ -199,7 +199,7 @@ Mistakes in a type body are E369: a setting that does not fit the base, a patter
 ```
 E369: 'range' does not apply to type str
 error[E369]: pattern does not compile: [A-
-error[E369]: unknown format 'emial'; the formats are email, url, uuid, date, datetime, time, phone, ip, hostname, slug, national_id_ir, mobile_ir, iban_ir and postal_code_ir
+error[E369]: unknown format 'emial'; the formats are email, url, uuid, date, datetime, time, phone, ip, hostname, slug, national_id_ir, mobile_ir, iban_ir, postal_code_ir and ulid
 ```
 
 ## What a failed input looks like {#checks}

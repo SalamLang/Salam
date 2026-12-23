@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
@@ -17,6 +18,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
 - Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
 - `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It also rejects an index, slice, `Pop`, `First` or `Last` that may be out of range (E494), where a private helper may rely on what every one of its callers has checked, and state shared with a running task (E495), and it keeps the signed overflow traps with `--release`. A container that a local owns must be freed, returned or moved on every path, including its fields, the elements it holds and a `throw` in between (E496). `docs/design/MEMORY_SAFETY.md` lists what is not checked yet.
+- `--ownership=strict` finds more mistakes: a container that is nested more than four structs deep and never freed, and a loop that does not free every element exactly once, for example one that stops at `Len() - 1` or frees the same element each time. An element that owns memory and is lost through `Set`, `v[i] = x`, `RemoveAt` or an unused `Pop` is an error too. It also accepts correct code that it refused before: taking a container out of a field and putting it back, changing a copy and storing it, two rows that swap in a loop, freeing a field of each element, freeing while counting down, and popping until `IsEmpty()`. Checking a large program in this mode is faster.
+- The compiler frees memory that it kept until exit, such as parsed `salam.toml` files, the rules of validated types and the numbers written to its cache.
 - `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.
 - `Vector.GetOr(i, def)` (Persian `دریافت با پیش فرض`) reads an element, or gives `def` when the index is out of range.
 
@@ -36,11 +39,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The C backend no longer fails with `redefinition of ...` when a function declares a local with the same name as one of its parameters, which broke `device.transfer` desktop builds on Linux.
 
-- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops. On x86-64 a value is no longer stored again, or reloaded, when the register and its stack slot already hold the same thing on every path.
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops. On x86-64 a value is no longer stored again, or reloaded, when the register and its stack slot already hold the same thing on every path. Register copies left behind in hot loops are folded into the instructions that use them. `HashMap.Put` is inlined into hot loops again when its resize function is small enough to be inlined elsewhere.
 
 - Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
 
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
+
+- The text of a number that nothing keeps, such as `text := conv.FormatInt(n)` used only inside its block, sits in the stack frame instead of the heap on the LLVM and native backends, and its length is not counted again. `numfmt.FormatIntInto` and `numfmt.FormatUintInto` write an integer into a buffer.
 
 - Numbers become text and text becomes numbers faster again in `conv`: eight digits are handled at a time on 64-bit x86 and ARM, and values below 2.2e-308 no longer take a path that was thousands of times slower. The string returned by `conv.FormatFloat` and strings passed straight to the parse functions are now freed; they used to leak. The results and error messages are the same.
 
@@ -58,7 +63,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
 
+- Faster loops over a `Vector` passed by reference in release builds. When a function and everything it calls can be seen never to grow, replace or hand on the vector, its data pointer is read once at the start instead of on every element access.
+
 - Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
+
+- Faster recursive functions in release builds. For a private function that calls itself, the compiler works out the range of its integer parameters from all its calls and uses it to prove that sums made from them cannot overflow.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 

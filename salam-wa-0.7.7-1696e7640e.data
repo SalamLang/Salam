@@ -121379,6 +121379,11 @@ end
 i++
 end
 end
+func note_limit_param(ck &: Checker, id: int):
+if nd_kind(ck.p.ast, id) == N_PARAM:
+note_param(ck, ck.p.ast.nodes.Get(id).tok, TYPE_INT, true, "", "")
+end
+end
 func check_limit_value(ck &: Checker, id: int, what: str):
 if nd_kind(ck.p.ast, id) != N_LITERAL:
 ret
@@ -122096,6 +122101,8 @@ check_group_by(ck, sc, id)
 check_duplicate_aliases(ck, id)
 check_limit_value(ck, n.f, "LIMIT")
 check_limit_value(ck, n.g, "OFFSET")
+note_limit_param(ck, n.f)
+note_limit_param(ck, n.g)
 if expr_has_aggregate(ck, n.b):
 c_err(
 ck,
@@ -122623,6 +122630,8 @@ end
 written.Free()
 end
 walk_expr(ck, sc, n.b)
+note_limit_param(ck, n.f)
+note_limit_param(ck, n.g)
 if n.b < 0:
 c_warn(
 ck,
@@ -122657,6 +122666,8 @@ mut tname := ""
 _have := target_table(ck, n.a, tname, t)
 ck.table = tname
 walk_expr(ck, sc, n.b)
+note_limit_param(ck, n.f)
+note_limit_param(ck, n.g)
 if n.b < 0:
 c_warn(
 ck,
@@ -123275,6 +123286,16 @@ pub text: str = ""
 @fa "خط"
 pub line: int = 1
 end
+@en "NamedQuery"
+@fa "پرسمان نام‌دار"
+pub struct NamedQuery:
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "names"
+@fa "نام‌ها"
+pub names: Vector<str>
+end
 func is_salam_word(s: str): bool:
 mut i := 0
 until i < len(k_salam_words):
@@ -123428,6 +123449,109 @@ ret str.Trim(out)
 end
 ret t
 end
+func name_marker(src: str, t: Token): bool:
+ret t.kind == TK_PARAM and t.len > 1 and src[t.off] == ':'
+end
+func rewrite_names(
+query: str,
+d: Dialect,
+pad: bool,
+single: bool,
+names &: Vector<str>,
+mixed &: bool,
+rep &: Report
+): str:
+mut ld := d
+ld.named_param = true
+mut l := Lexer { src = query, n = query.Len(), d = ld }
+lex_into(l, rep)
+mut named := 0
+mut other := 0
+mut i := 0
+until i < l.toks.Len():
+t := l.toks.Get(i)
+if t.kind == TK_PARAM:
+if name_marker(query, t):
+named++
+else:
+other++
+end
+end
+i++
+end
+mixed = named > 0 and other > 0
+if named == 0 or (not pad and (rep.errors > 0 or mixed)):
+l.toks.Free()
+ret str.Clone(query)
+end
+mut sb := str.NewBuilder()
+mut pos := 0
+mut k := 0
+until k < l.toks.Len():
+t := l.toks.Get(k)
+if name_marker(query, t):
+piece := query.Substr(pos, t.off - pos)
+str.BufAppend(sb, piece)
+mem.Free(piece as void*)
+name := query.Substr(t.off + 1, t.len - 1)
+mut at := -1
+if ld.numbered_param:
+mut j := 0
+until j < names.Len():
+if str.Equals(names.Get(j), name):
+at = j
+break
+end
+j++
+end
+end
+if at < 0:
+at = names.Len()
+names.Push(str.Clone(name))
+end
+mem.Free(name as void*)
+mut mark := str.Clone("?")
+if ld.numbered_param:
+mem.Free(mark as void*)
+mark = "$" + str.FromInt((single ? 1 : at + 1) as i64)
+end
+str.BufAppend(sb, mark)
+if pad:
+mut w := mark.Len()
+until w < t.len:
+str.BufAppend(sb, " ")
+w++
+end
+end
+mem.Free(mark as void*)
+pos = t.off + t.len
+end
+k++
+end
+tail := query.Substr(pos, query.Len() - pos)
+str.BufAppend(sb, tail)
+mem.Free(tail as void*)
+out := str.BufStr(sb)
+str.BufFree(sb)
+l.toks.Free()
+ret out
+end
+func add_mixed(err &: Report, name: str, line: int):
+add_diag(
+err,
+ERROR,
+"SQL503",
+name + ": " + lmsg(
+"':name' cannot be mixed with '?' or '$1' in one query",
+"':name' را نمی‌توان با '?' یا '$1' در یک پرسمان آمیخت"
+),
+lmsg("give every value a name", "به هر مقدار یک نام بدهید"),
+line,
+1,
+0,
+1
+)
+end
 func merge_report(err &: Report, from: Report, name: str, base: int):
 mut i := 0
 until i < from.items.Len():
@@ -123516,26 +123640,143 @@ want++
 end
 ret plan
 end
-func emit_args(sb &: str.StringBuilder, a: Analysis, names: Vector<str>, plan: Vector<int>):
+func emit_args(sb &: str.StringBuilder, names: Vector<str>, kinds: Vector<int>):
 str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
 str.BufAppend(sb, "    defer sql.FreeArgs(a)\n")
 mut i := 0
-until i < plan.Len():
-p := a.params.Get(plan.Get(i))
-str.BufAppend(sb, "    sql." + adder_of(p.kind) + "(a, " + names.Get(i) + ")\n")
+until i < names.Len():
+str.BufAppend(sb, "    sql." + adder_of(kinds.Get(i)) + "(a, " + names.Get(i) + ")\n")
 i++
 end
 end
-func param_list(a: Analysis, names: Vector<str>, plan: Vector<int>): str:
+func first_of(names: Vector<str>, i: int): bool:
+mut j := 0
+until j < i:
+if str.Equals(names.Get(j), names.Get(i)):
+ret false
+end
+j++
+end
+ret true
+end
+func param_list(names: Vector<str>, kinds: Vector<int>): str:
 mut sb := str.NewBuilder()
 mut i := 0
-until i < plan.Len():
-str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(a.params.Get(plan.Get(i)).kind))
+until i < names.Len():
+if first_of(names, i):
+str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(kinds.Get(i)))
+end
 i++
 end
 out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
+end
+func plan_kinds(a: Analysis, plan: Vector<int>): Vector<int>:
+mut out := Vector {} as Vector<int>
+mut i := 0
+until i < plan.Len():
+out.Push(a.params.Get(plan.Get(i)).kind)
+i++
+end
+ret out
+end
+func name_at(seen: Vector<str>, word: str): int:
+mut j := 0
+until j < seen.Len():
+if str.Equals(seen.Get(j), word):
+ret j
+end
+j++
+end
+ret -1
+end
+func named_plan(
+a: Analysis,
+plan: Vector<int>,
+raw: Vector<str>,
+query: str,
+line: int,
+names &: Vector<str>,
+kinds &: Vector<int>,
+err &: Report
+):
+mut taken := Vector {} as Vector<str>
+taken.Push("c")
+taken.Push("ok")
+taken.Push("a")
+taken.Push("q")
+taken.Push("r")
+taken.Push("e")
+taken.Push("out")
+taken.Push("rows")
+taken.Push("db")
+taken.Push("sql")
+taken.Push("mem")
+mut seen := Vector {} as Vector<str>
+mut safe := Vector {} as Vector<str>
+mut types := Vector {} as Vector<int>
+mut i := 0
+until i < a.params.Len():
+p := a.params.Get(i)
+word := raw.Get(p.ordinal - 1)
+at := name_at(seen, word)
+if at < 0:
+if not ident_ok(word):
+add_diag(
+err,
+ERROR,
+"SQL504",
+query + ": " + lmsg(
+"':" + word + "' cannot be a Salam parameter name",
+"':" + word + "' نمی‌تواند نام پارامتر سلام باشد"
+),
+lmsg(
+"use letters, digits and underscore, and not a keyword",
+"حرف، رقم و زیرخط به کار ببرید و کلیدواژه ننویسید"
+),
+line,
+1,
+0,
+1
+)
+end
+seen.Push(word)
+safe.Push(unique_name(taken, word))
+types.Push(p.kind)
+else p.kind != TYPE_UNKNOWN:
+if types.Get(at) == TYPE_UNKNOWN:
+types.Set(at, p.kind)
+else types.Get(at) != p.kind:
+add_diag(
+err,
+ERROR,
+"SQL505",
+query + ": " + lmsg(
+"':" + word + "' is compared with columns of two different types",
+"':" + word + "' با ستون‌هایی از دو نوع گوناگون سنجیده شده است"
+),
+lmsg("use a name for each value", "برای هر مقدار نام جداگانه بگذارید"),
+line,
+1,
+0,
+1
+)
+end
+end
+i++
+end
+mut m := 0
+until m < plan.Len():
+at := name_at(seen, raw.Get(a.params.Get(plan.Get(m)).ordinal - 1))
+names.Push(safe.Get(at))
+kinds.Push(types.Get(at))
+m++
+end
+taken.Free()
+seen.Free()
+safe.Free()
+types.Free()
 end
 func name_set(a: Analysis, want_results: bool, fallback: str, plan: Vector<int>): Vector<str>:
 mut taken := Vector {} as Vector<str>
@@ -123564,6 +123805,41 @@ mem.Free(v.Get(i) as void*)
 i++
 end
 v.Free()
+end
+@en "BindNames"
+@fa "بازنویسی نام‌ها"
+pub func BindNames(query: str, d: Dialect, err &: Report): NamedQuery:
+mut names := Vector {} as Vector<str>
+mut mixed := false
+mut rep := Report {}
+mut text := rewrite_names(query, d, false, false, names, mixed, rep)
+merge_report(err, rep, "BindNames", 0)
+if mixed:
+add_mixed(err, "BindNames", 1)
+end
+if rep.errors > 0 or mixed:
+mem.Free(text as void*)
+text = str.Clone("")
+end
+FreeReport(rep)
+ret NamedQuery { text = text, names = names }
+end
+@en "FreeNamedQuery"
+@fa "آزادسازی پرسمان نام‌دار"
+pub func FreeNamedQuery(q &: NamedQuery):
+mem.Free(q.text as void*)
+free_names(q.names)
+end
+@en "MarkNames"
+@fa "پوشاندن نام‌ها"
+pub func MarkNames(text: str, d: Dialect): str:
+mut names := Vector {} as Vector<str>
+mut mixed := false
+mut rep := Report {}
+out := rewrite_names(text, d, true, true, names, mixed, rep)
+free_names(names)
+FreeReport(rep)
+ret out
 end
 @en "ParseQueries"
 @fa "خواندن پرسمان ها"
@@ -123703,9 +123979,19 @@ mut noplan := Vector {} as Vector<int>
 mut i := 0
 until i < queries.Len():
 q := queries.Get(i)
-a := Analyze(q.text, c)
+mut names := Vector {} as Vector<str>
+mut mixed := false
+mut lexed := Report {}
+padded := rewrite_names(q.text, c.d, true, false, names, mixed, lexed)
+if mixed:
+add_mixed(err, q.name, q.line)
+end
+a := Analyze(padded, c)
 merge_report(err, a.report, q.name, q.line)
 analyses.Push(a)
+mem.Free(padded as void*)
+FreeReport(lexed)
+free_names(names)
 i++
 end
 mut sb := str.NewBuilder()
@@ -123746,12 +124032,17 @@ end
 k++
 end
 if queries.Len() > 0:
-str.BufAppend(sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n")
+str.BufAppend(
+sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n"
+)
 str.BufAppend(sb, "    mut rep := sql.Report {}\n")
 str.BufAppend(sb, "    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)\n")
 str.BufAppend(sb, "    if rep.errors > 0:\n")
 str.BufAppend(sb, "        mem.Free(out as void*)\n")
-str.BufAppend(sb, "        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n")
+str.BufAppend(
+sb,
+"        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n"
+)
 str.BufAppend(sb, "        sql.FreeReport(rep)\n")
 str.BufAppend(sb, "        throw e\n")
 str.BufAppend(sb, "    end\n")
@@ -123764,9 +124055,21 @@ until m < queries.Len():
 q := queries.Get(m)
 a := analyses.Get(m)
 plan := arg_plan(a)
-mut pnames := name_set(a, false, "arg", plan)
+mut raw := Vector {} as Vector<str>
+mut mixed := false
+mut lexed := Report {}
+text := rewrite_names(q.text, c.d, false, false, raw, mixed, lexed)
+FreeReport(lexed)
+mut pnames := Vector {} as Vector<str>
+mut kinds := Vector {} as Vector<int>
+if raw.Len() > 0 and not mixed:
+named_plan(a, plan, raw, q.name, q.line, pnames, kinds, err)
+else:
+pnames = name_set(a, false, "arg", plan)
+kinds = plan_kinds(a, plan)
+end
 mut fields := name_set(a, true, "col", noplan)
-plist := param_list(a, pnames, plan)
+plist := param_list(pnames, kinds)
 sig := "pub func " + q.name + "(c: dyn db.Connection" + plist
 if q.kind == Q_ONE:
 str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row throw:\n")
@@ -123778,8 +124081,8 @@ else:
 str.BufAppend(sb, sig + "): bool throw:\n")
 end
 mem.Free(plist as void*)
-emit_args(sb, a, pnames, plan)
-str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(q.text) + ", a)\n")
+emit_args(sb, pnames, kinds)
+str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(text) + ", a)\n")
 str.BufAppend(sb, "    defer mem.Free(q as void*)\n")
 if q.kind == Q_ONE:
 str.BufAppend(sb, "    mut out := " + q.name + "Row {}\n")
@@ -123826,8 +124129,22 @@ str.BufAppend(sb, "end\n")
 if m + 1 < queries.Len():
 str.BufAppend(sb, "\n")
 end
+if raw.Len() > 0 and not mixed:
+mut u := pnames.Len() - 1
+until u >= 0:
+if first_of(pnames, u):
+mem.Free(pnames.Get(u) as void*)
+end
+u--
+end
+pnames.Free()
+else:
 free_names(pnames)
+end
+free_names(raw)
 free_names(fields)
+kinds.Free()
+mem.Free(text as void*)
 plan.Free()
 m++
 end

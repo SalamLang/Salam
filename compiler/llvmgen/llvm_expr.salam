@@ -1076,7 +1076,7 @@ func lower_print_free(
 end
 
 func print_f64_slot(
-    v &: Lv, s &: sm.Sema, a &: at.Ast, val: str, slot &: str, used &: str
+    v &: Lv, s &: sm.Sema, a &: at.Ast, val: str, short: bool, slot &: str, used &: str
 ): bool:
     mut pk := 0
     sig := runtime_fn(s, "salam_fmt_f64_into", pk)
@@ -1087,6 +1087,19 @@ func print_f64_slot(
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
     buf := new_tmp(v)
     irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
+    if short:
+        code := new_tmp(v)
+        irb.Call(
+            v.ib,
+            code,
+            "i64",
+            "@salam_out_prep_f64",
+            irb.Args3("double", val, "ptr", buf, "ptr", gsym("salam_fmt_f64_into"))
+        )
+        slot = buf
+        used = code
+        ret true
+    end
     n := new_tmp(v)
     irb.Call(v.ib, n, "i32", gsym("salam_fmt_f64_into"), irb.Args2("double", val, "ptr", buf))
     wide := new_tmp(v)
@@ -1094,6 +1107,24 @@ func print_f64_slot(
     slot = buf
     used = wide
     ret true
+end
+
+func print_batch_kinds(a &: at.Ast, segs &: Vector<cg.PfSeg>): bool:
+    if segs.Len() > 64:
+        ret false
+    end
+    mut text := 0
+    repeat segs.Len() in i:
+        sg := segs.Get(i)
+        if sg.kind == cg.PF_LIT:
+            text += str.Len(sg.text)
+        else sg.kind == cg.PF_STR or sg.kind == cg.PF_I128 or sg.kind == cg.PF_U128:
+            ret false
+        else sg.kind == cg.PF_F64 and str.Equals(at.Get(a, sg.expr).type_str, "f32"):
+            ret false
+        end
+    end
+    ret text <= 2000
 end
 
 func print_batch_bound(segs &: Vector<cg.PfSeg>, lens &: Vector<str>): int:
@@ -1115,7 +1146,12 @@ func print_batch_bound(segs &: Vector<cg.PfSeg>, lens &: Vector<str>): int:
 end
 
 func lower_print_batch(
-    v &: Lv, segs &: Vector<cg.PfSeg>, refs &: Vector<str>, lens &: Vector<str>, bound: int
+    v &: Lv,
+    segs &: Vector<cg.PfSeg>,
+    refs &: Vector<str>,
+    lens &: Vector<str>,
+    bound: int,
+    short: bool
 ):
     mut pos := new_tmp(v)
     irb.Call(
@@ -1140,7 +1176,15 @@ func lower_print_batch(
             continue
         end
         nx := new_tmp(v)
-        if str.Len(lens.Get(j)) > 0:
+        if str.Len(lens.Get(j)) > 0 and short:
+            irb.Call(
+                v.ib,
+                nx,
+                "i64",
+                "@salam_out_put_f64",
+                irb.Args3("i64", pos, "i64", lens.Get(j), "ptr", r)
+            )
+        else str.Len(lens.Get(j)) > 0:
             irb.Call(
                 v.ib,
                 nx,
@@ -1174,6 +1218,7 @@ func lower_print_buf(
     defer refs.Free()
     mut lens := Vector {} as Vector<str>
     defer lens.Free()
+    short := not err and str.Equals(v.usize, "i64") and print_batch_kinds(a, segs)
     repeat segs.Len() in i:
         sg := segs.Get(i)
         lens.Push("")
@@ -1191,7 +1236,7 @@ func lower_print_buf(
             if not f32:
                 mut slot := ""
                 mut used := ""
-                if print_f64_slot(v, s, a, conv(v, s, a, val, "f64"), slot, used):
+                if print_f64_slot(v, s, a, conv(v, s, a, val, "f64"), short, slot, used):
                     refs.Push(slot)
                     lens.Set(i, used)
                     continue
@@ -1222,7 +1267,7 @@ func lower_print_buf(
     end
     bound := err ? -1 : print_batch_bound(segs, lens)
     if bound >= 0:
-        lower_print_batch(v, segs, refs, lens, bound)
+        lower_print_batch(v, segs, refs, lens, bound, short)
     else:
         repeat segs.Len() in j:
             sg := segs.Get(j)

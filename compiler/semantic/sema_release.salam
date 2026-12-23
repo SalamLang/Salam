@@ -291,25 +291,59 @@ func vl_put_back(v &: Vf, a &: at.Ast, rhs: int): int:
     ret vl_rebound(v, a, name) ? 0 : vf_decl_of(v, a, name, rhs)
 end
 
+func vl_replaced(v &: Vf, a &: at.Ast, decl: int, use: int, path: str): bool:
+    from := v.pos.Get(decl)
+    if v.fin.Get(v.pos.Get(vf_block_of(v, a, decl))) < v.pos.Get(use):
+        ret true
+    end
+    own := vf_parent(v, use)
+    mut last := v.pos.Get(own) - 1
+    mut p := own
+    until p != 0 and v.pos.Get(p) > from:
+        k := at.KindOf(a, p)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            last = v.fin.Get(v.pos.Get(p))
+        end
+        p = vf_parent(v, p)
+    end
+    mut i := from + 1
+    until i <= last:
+        n := v.order.Get(i)
+        if at.KindOf(a, n) == at.AST_ASSIGN and vl_put_back(v, a, at.At(a, n).b) != decl:
+            lhs := vf_path(a, at.At(a, n).a)
+            if str.Len(lhs) > 0 and vl_under(path, lhs):
+                ret true
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func vl_holds_old(v &: Vf, l &: Vl, a &: at.Ast, n: int, use: int, path: str): bool:
+    if at.KindOf(a, n) != at.AST_VAR_DECL or at.KindOf(a, at.At(a, n).a) != at.AST_MEMBER:
+        ret false
+    end
+    init := at.At(a, n).a
+    ret str.Equals(vf_path(a, init), path) and
+        vl_root_decl(v, l, a, path, init) == vl_root_decl(v, l, a, path, use) and
+        not vl_replaced(v, a, n, use, path)
+end
+
 func vl_keep_alias(
     v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, use: int, path: str, rhs: int
 ): bool:
-    d := vl_root_decl(v, l, a, path, use)
     back := vl_put_back(v, a, rhs)
+    if back != 0 and vl_holds_old(v, l, a, back, use, path):
+        ret true
+    end
     mut hit := false
     repeat v.pos.Get(use) in i:
         n := v.order.Get(i)
-        if at.KindOf(a, n) != at.AST_VAR_DECL or at.KindOf(a, at.At(a, n).a) != at.AST_MEMBER:
-            continue
-        end
-        init := at.At(a, n).a
-        if not str.Equals(vf_path(a, init), path) or vl_root_decl(v, l, a, path, init) != d:
+        if not vl_holds_old(v, l, a, n, use, path):
             continue
         end
         hit = true
-        if n == back:
-            continue
-        end
         repeat l.decls.Len() in j:
             if l.decls.Get(j) == n:
                 st.Set(j, true)
@@ -828,8 +862,12 @@ func vl_term(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): VlTerm:
         ret VlTerm {}
     end
     n := at.At(a, e)
-    if n.kind == at.AST_LITERAL and su_prim_ts(n.type_str) and n.value_int < (1000000 as u64):
-        ret VlTerm { ok = true, k = n.value_int as int }
+    if n.kind == at.AST_LITERAL and su_prim_ts(n.type_str):
+        raw := n.value_int as i64
+        ret VlTerm { ok = raw > (-1000000 as i64) and raw < (1000000 as i64), k = raw as int }
+    end
+    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS:
+        ret vl_sum(VlTerm { ok = true }, vl_term(s, v, a, n.a, w), -1)
     end
     if n.kind == at.AST_IDENTIFIER and vl_loop_var(v, a, e, w):
         ret VlTerm { ok = true, i = 1 }
@@ -903,6 +941,18 @@ func vl_changes(v &: Vf, a &: at.Ast, nid: int, w: VlSweep): bool:
         ret at.KindOf(a, n.a) == at.AST_IDENTIFIER and vl_loop_var(v, a, n.a, w)
     end
     ret n.ref_arg and n.kind == at.AST_IDENTIFIER and vl_loop_var(v, a, nid, w)
+end
+
+func vl_step(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): int:
+    n := at.At(a, nid)
+    if n.kind == at.AST_INCDEC:
+        ret n.op == tok.TK_PLUS_PLUS ? 1 : -1
+    end
+    if n.kind != at.AST_ASSIGN or n.op != tok.TK_ASSIGN:
+        ret 0
+    end
+    r := vl_term(s, v, a, n.b, w)
+    ret r.ok and r.i == 1 and r.n == 0 and (r.k == 1 or r.k == -1) ? r.k : 0
 end
 
 func vl_steady(s &: Sema, v &: Vf, a &: at.Ast, base: str, from: int, last: int, pop: int): bool:
@@ -1051,7 +1101,7 @@ func vl_counted(s &: Sema, v &: Vf, a &: at.Ast, w &: VlSweep, use: int):
                 ret
             end
             steps++
-            w.dir = at.KindOf(a, x) != at.AST_INCDEC ? 0 : (at.At(a, x).op == tok.TK_PLUS_PLUS ? 1 : -1)
+            w.dir = vl_step(s, v, a, x, w)
             w.moved = x == next or up == next ? v.order.Len() : i
         end
         i++

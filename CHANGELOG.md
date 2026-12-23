@@ -31,6 +31,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
 
+- The first build of a page with script is much faster. A release now ships the compiled scripts of the std packages that pages use (`std/.ready`), so a new install does not compile them, and when they do have to be compiled, all of them share one analysis.
+
+- Fixed: `salam build --platform=web --output=page.html` did not use the page cache, so every build of such a page did the work of the first one.
+
 - A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
 
 - A page without any code (only elements, components and fixed values) builds without loading the built-in packages.
@@ -58,7 +62,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
 - `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
 - `db.mongodb` logs in with AWS identities (`authMechanism=MONGODB-AWS`), taking the keys from the environment, a web identity token, the container address or the EC2 role.
-- `db.mongodb`: closing a cursor, change stream, upload or download after its client was closed is now safe, and `Close` frees the values read from the connection string.
+- `db.mongodb`: closing a cursor, change stream, upload or download after its client was closed is now safe, and `Close` frees the values read from the connection string and the message of a refused one.
 - `db.mongodb` reads `mongodb+srv://` addresses (seed list discovery, TXT options, rescanning for `mongos`) and compresses with `compressors=zstd,zlib,snappy`. Fixes a double free after a failed TLS handshake.
 - `net.dns` has SRV records (`LookupSRV`, `Record.port`, `Record.weight`); `QueryServer` takes `host:port`, checks the answer id and asks again over TCP when an answer is cut.
 

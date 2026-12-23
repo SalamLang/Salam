@@ -218,6 +218,10 @@ entries are not `str` or pointers, and for a local container of `str` when some 
 it is a literal, is borrowed, or was put there by a function that got the container
 through `&:`.
 
+Only a local that the function fills, or gets from a call that hands over owned text, can
+be proven. On a global, a field, a parameter or an element of another container it is
+refused too: call it where the container is filled, or in a small `@trusted` function.
+
 ### The memory report
 
 `salam check main.salam --memory` prints, for each function of the program:
@@ -246,8 +250,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
-- `FreeAll()` on a parameter, a field or a global, which may hold a literal, and the
-  same text stored twice: both are an invalid free, not only a leak;
+- the same text stored twice in one container and then freed with `FreeAll()`, which is
+  an invalid free, not only a leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
 - a global of another package that is written as `pkg.Name`, and what a function

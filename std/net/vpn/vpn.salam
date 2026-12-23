@@ -26,8 +26,10 @@ import net.vmess
 import net.shadowsocks
 import net.transport
 import net.tunnel
+import sync
 
 mut _opts := Options {}
+mut _opts_mu := sync.NewMutex()
 
 @en "Options"
 @fa "گزینه‌ها"
@@ -400,9 +402,17 @@ pub struct InMaker:
     end
 end
 
+func _options(): Options:
+    sync.Lock(_opts_mu)
+    o := _opts
+    sync.Unlock(_opts_mu)
+    ret o
+end
+
 func _resolve(host: str): str:
-    if not _opts.use_doh or tunnel.IsIP(host): ret host end
-    ips := doh.LookupHost(_opts.resolver, host)
+    o := _options()
+    if not o.use_doh or tunnel.IsIP(host): ret host end
+    ips := doh.LookupHost(o.resolver, host)
     defer ips.Free()
     if ips.Len() == 0: ret host end
     ret ips[0]
@@ -421,14 +431,14 @@ func _vmess_security(method: str): int:
     ret vmess.SecAES128GCM
 end
 
-func _fragment_into(s &: transport.Settings):
+func _fragment_into(s &: transport.Settings, o: Options):
     s.fragment = true
-    s.fragment_min = _opts.fragment_min
-    s.fragment_max = _opts.fragment_max
-    s.fragment_delay_ms = _opts.fragment_delay_ms
-    s.fragment_mode = _opts.fragment_mode
-    s.fragment_sni = _opts.fragment_sni
-    s.fragment_writes = _opts.fragment_writes
+    s.fragment_min = o.fragment_min
+    s.fragment_max = o.fragment_max
+    s.fragment_delay_ms = o.fragment_delay_ms
+    s.fragment_mode = o.fragment_mode
+    s.fragment_sni = o.fragment_sni
+    s.fragment_writes = o.fragment_writes
 end
 
 @en "StreamSettings"
@@ -496,7 +506,7 @@ pub func StreamSettings(raw: str): transport.Settings:
     end
     frag := json.Get(raw, "fragment")
     if frag.Len() > 0 and (s.tls or s.security == "reality"):
-        _fragment_into(s)
+        _fragment_into(s, _options())
         mode := json.Get(frag, "mode")
         if mode.Len() > 0: s.fragment_mode = mode end
         if json.Get(frag, "sni") == "true": s.fragment_sni = true end
@@ -542,10 +552,11 @@ pub func NodeSettings(n: tunnel.Node): transport.Settings:
         if n.fingerprint.Len() > 0: s.reality.fingerprint = n.fingerprint end
         s.reality.alpn = n.alpn
     end
-    s.read_timeout_ms = _opts.read_timeout_ms
-    s.write_timeout_ms = _opts.write_timeout_ms
-    if (s.tls or s.security == "reality") and _opts.fragment:
-        _fragment_into(s)
+    o := _options()
+    s.read_timeout_ms = o.read_timeout_ms
+    s.write_timeout_ms = o.write_timeout_ms
+    if (s.tls or s.security == "reality") and o.fragment:
+        _fragment_into(s, o)
     end
     ret s
 end
@@ -586,7 +597,9 @@ end
 @en "RegisterWith"
 @fa "ثبت با گزینه‌ها"
 pub func RegisterWith(o: Options):
+    sync.Lock(_opts_mu)
     _opts = o
+    sync.Unlock(_opts_mu)
     each p in ["vless", "vmess", "trojan", "shadowsocks", "ss", "socks", "http"]:
         tunnel.RegisterOutbound(OutMaker { proto = p })
     end
@@ -605,8 +618,9 @@ end
 @fa "ساخت شماره‌گیر"
 pub func BuildDialer(c: tunnel.Config): tunnel.RouterDialer:
     mut rd := tunnel.BuildDialer(c)
-    if _opts.use_doh:
-        tunnel.SetResolver(rd.router, DohResolver { resolver = _opts.resolver }, 300000 as i64)
+    o := _options()
+    if o.use_doh:
+        tunnel.SetResolver(rd.router, DohResolver { resolver = o.resolver }, 300000 as i64)
     end
     ret rd
 end

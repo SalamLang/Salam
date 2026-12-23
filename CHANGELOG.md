@@ -8,6 +8,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
+
+- Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.
+
+- Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
+
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
@@ -36,6 +42,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `db.mongodb` has change streams (`Watch` on a collection, a database or the deployment, resuming by itself) and GridFS (`Bucket` with streaming uploads and downloads, file helpers, revisions, `Find`, `Delete`, `Rename`).
 - `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
 
+- `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
+- `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
 - `db.mongodb` reads `mongodb+srv://` addresses (seed list discovery, TXT options, rescanning for `mongos`) and compresses with `compressors=zstd,zlib,snappy`. Fixes a double free after a failed TLS handshake.
 - `net.dns` has SRV records (`LookupSRV`, `Record.port`, `Record.weight`); `QueryServer` takes `host:port`, checks the answer id and asks again over TCP when an answer is cut.
 
@@ -333,6 +341,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a `defer mem.Free` on each new string.
+- `vm` and `tree` backends: a null written as an argument, as in `system((null as void*) as str)`, reaches `system` as a null pointer again. It arrived as an empty string.
+- JavaScript: a method called through `Ref()` on a `Vector<Vector<T>>` or a `Vector<HashMap<K, V>>`, as in `rows.Ref(0).Push(1)`, no longer stops with a TypeError.
+- The location that a `Vector` panic prints is now kept with atomic loads and stores where the compiler and target provide them (64-bit targets with the LLVM and native backends; not with TinyCC), so threads that index vectors at the same time no longer race on it.
 - `==` and `!=` between two struct pointers compare the addresses on every backend. Before, `==` was true and `!=` false for any two pointers of the same struct that were not the literal `null`, even when one of them held a null pointer. A struct with its own `==` also accepts `pointer == null` now.
 - `net.http`: a client that sends a head or body slowly no longer holds a worker thread on macOS and on 64-bit x86 Windows either: the event loop (kqueue, and a new I/O completion port loop) is now the default there, and `SALAM_HTTP_EVENTS=0` turns it off. FreeBSD and Windows on Arm have it too, but only with `SALAM_HTTP_EVENTS=1`. Measured on GitHub runners with keep-alive clients on loopback: 200 slow senders used 6 to 9 server threads instead of about 200, and throughput was about 85 to 100 percent of a thread per connection. On FreeBSD 14.4 the loop served 1 and 8 clients at only 51 to 70 percent of it, so it stays opt-in there. Part of #6115.
 - With the C backend (also used by `--asan`), changing a field reached through a pointer returned by a call, such as `list.Ref(i).values.Push(1)`, `.Put`, `.Pop`, `.Clear` or a mutating method, changed a temporary copy and was silently lost (#6521).

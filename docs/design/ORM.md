@@ -1,6 +1,6 @@
 # A built-in ORM for Salam
 
-Status: accepted design (2026-12-22), being implemented in the order of section 13. Rows 2 and 3 are done. Builds on `API_SHAPE.md`.
+Status: accepted design (2026-12-22), being implemented in the order of section 13. Rows 2 to 4 are done. Builds on `API_SHAPE.md`.
 
 ## Goal
 
@@ -177,7 +177,7 @@ end
 
 ```salam
 // store/users.salam
-mut g_pool := db.NewPool(10)
+mut g_pool := orm.NewPool(10, openDatabase)
 
 pub func Register(u: User): User throw:
     c := try orm.Acquire(g_pool)
@@ -185,7 +185,7 @@ pub func Register(u: User): User throw:
     ret try orm.Insert(c, u)
 end
 
-pub func Find(c: dyn orm.Session, id: UserId): User? throw:
+pub func Find(c: orm.Session, id: UserId): User? throw:
     ret try orm.Get<User>(c, id)
 end
 ```
@@ -224,12 +224,17 @@ with queries.
 `orm.Session` is what a generated function runs on. A handler runs on its own
 thread, so no connection is shared:
 
-- `orm.Acquire(pool)` returns an `orm.Lease`, a `Session` that is given back
-  with `Release()`.
-- `orm.Begin(pool)` returns an `orm.Tx`, a `Session` that keeps one connection
-  until `Commit()` or `Rollback()`. A `Tx` that is released without a commit
+- `orm.NewPool(limit, open)` makes an `orm.Pool`.
+- `orm.Acquire(pool)` returns a session on one connection, given back with
+  `Release()`.
+- `orm.Begin(pool)` returns a session inside a transaction, which keeps one
+  connection until `Commit()` or `Rollback()`. Releasing it without a commit
   rolls back.
-- A console program can use one connection as its `Session`.
+- A console program uses a pool of one.
+
+A session is a small value (pool, slot, sequence number), not an interface: an
+interface value is allocated on each call and never freed. The sequence number
+makes a copy that outlives `Release` refuse to run.
 
 ```salam
 pub func Transfer(source: AccountId, target: AccountId, amount: i64) throw:
@@ -369,14 +374,12 @@ batch that adds them.
 
 ## 8. Runtime
 
-- A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Session`,
-  `Lease`, `Tx` and the errors. The rest is derived per model.
-- `Session` is a new interface: `ExecArgs`, `QueryArgs`, `Changes`,
-  `LastInsertId`, `Error`. `ArgsTx` lacks the last three, so the transaction
-  types of the three drivers gain them.
+- A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Pool`,
+  `Session` and the errors. The rest is derived per model. `db.ArgsTx` gained
+  `Changes`, `LastInsertId` and `Error` for it.
 - Values are always bound, never put into the SQL text.
-- A unique violation has its own error kind, so "email taken" needs no query
-  before the insert, which two requests could both pass.
+- A unique violation has the error kind `AlreadyExists`, so "email taken" needs
+  no query before the insert, which two requests could both pass.
 - A validated type is checked again when a row is read, so an `Email` can
   always be trusted. A bad row throws with the table, column and key.
 - Opening a driver that is not the project's `dialect` fails.
@@ -436,18 +439,18 @@ but no MongoDB driver today.
 
 Each row is one pull request from `main`. None is stacked on another.
 
-| #   | work                                                                                                                                             |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | this document                                                                                                                                    |
-| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                    |
-| 3   | `std/db/sql`: `:name` parameters                                                                                                                 |
-| 4   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
-| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
-| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
-| 7   | compiler: `queries/`                                                                                                                             |
-| 8   | `salam migrate diff` and embedded migrations                                                                                                     |
-| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                                |
-| 10  | later: non-SQL adapters, time and blob columns                                                                                                   |
+| #   | work                                                                                                                                            |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | this document                                                                                                                                   |
+| 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                   |
+| 3   | `std/db/sql`: `:name` parameters                                                                                                                |
+| 4   | `std/db/orm`: `Session`, pools, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
+| 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                    |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                           |
+| 7   | compiler: `queries/`                                                                                                                            |
+| 8   | `salam migrate diff` and embedded migrations                                                                                                    |
+| 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |
+| 10  | later: non-SQL adapters, time and blob columns                                                                                                  |
 
 Done means:
 
@@ -471,5 +474,6 @@ Done means:
   but not the order of creation. Ordering by another column is a query in
   `queries/` unless that proves too common.
 - `Update` writes all columns. Writing only some is a query.
-- Whether the error kind for a unique violation is a new `ErrorKind` or a
-  function of `orm` that looks at the error.
+- A unique violation is found from the words of the database. A server that
+  answers in another language gives `Io`. Reading SQLSTATE and the MySQL error
+  number would fix that.

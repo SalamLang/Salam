@@ -1759,7 +1759,8 @@ end
   **`Deque<T>`** (`PushFront PushBack PopFront PopBack FrontVal BackVal`),
   **`PriorityQueue<T>`** (`push pop peek`, a **min**-heap on `<`),
   **`LinkedList<T>`**, **`Counter<K>`** (`add add_n count distinct`),
-  **`OrderedMap`** (str to str in insertion order: `set get GetOr has remove key_at val_at len`), **`Pair`**, **`CircularList`**.
+  **`OrderedMap`** (str to str in insertion order: `set get GetOr has remove key_at val_at len`), **`Pair`**, **`CircularList`**,
+  **`Slab<T>`** (`Add` gives a `SlabId`, `Has Get GetOr Set Remove Size Ids`; for trees, graphs and caches: store handles, not pointers).
 - Pitfalls: `b := a` shares the elements (`b.Set(0, x)` changes `a`, a push on
   one can move the other's memory); copy with `v.Copy()`. `pop peek dequeue first last` and an index past the end stop the program on an empty
   structure (a `--release` build reads garbage instead).

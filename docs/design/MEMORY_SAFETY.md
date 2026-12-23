@@ -78,7 +78,7 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 | --- | --- |
 | E490 | raw memory outside a `@trusted` function |
 | E491 | a reference that is stored, captured, or returned from the wrong place |
-| E492 | a reference or element used after its container may change or free it |
+| E492 | a reference or element used after its container may change or free it, or a container used after a copy of its element was freed or changed |
 | E493 | one value given twice to a call that changes it |
 | E494 | an index, slice, `Pop`, `First` or `Last` that may be out of range |
 | E495 | state that a task and other code can use at the same time |
@@ -161,6 +161,12 @@ in the same block has to free it (`rows.Ref(i).Free()`) or keep it
 (`mut old := rows.Get(i)`, and then `old` has to be freed). A loop that fills a new
 container for the first time drops nothing.
 
+The same holds for a `HashMap`: `m.Put(k, x)` and `m[k] = x` drop the old value of
+the key, and `m.Remove(k)` drops the entry. `Put` needs no free when the key is
+proven to be new: inside `if not m.Has(k)`, after `if m.Has(k): ... continue end`,
+with a literal key that no earlier `Put` used on a map made in this function, or as
+the only `Put` of `repeat n in k` on such a map.
+
 A container taken out of a field and put back is not a leak: `old := s.list`, then
 `s.list = Vector {}`, then `s.list = old`. Between the last two, `old` is the only
 owner, so changes to `s` do not touch it. In the same way
@@ -171,6 +177,37 @@ parameter, unless one of the two gets a new container in between.
 The plan was to insert these frees. For now a missing one is an error, because an
 inserted free is only right when it is certain that nothing else frees the same
 storage. The compiler still frees simple local containers by itself.
+
+### Elements that are copied out
+
+`rows.Get(i)`, `rows.First()`, the variable of `each` and a function that returns
+one of these give a copy of the element, and both share the memory inside it. When
+the copy is freed, grown or stored somewhere else, the container still holds the old
+memory. `compiler/semantic/sema_slot.salam` finds every such place and looks at what
+happens next to the container. Until one of these is reached, only `Len()`, `Size()`,
+`IsEmpty()`, `Has()` and the capacity may be used:
+
+- the element is put back in the same place, with `Set`, `Put` or `rows[i] = x`;
+- it is taken out, with `RemoveAt`, `Remove` or `Pop`;
+- the container is freed, cleared or gets a new value.
+
+Reading an element, passing the container to a function or returning it in between is
+E492. The index or key must not change on the way. A copy whose place was already
+overwritten or removed is on its own, so
+`mut old := rows.Get(0)`, `rows.Set(0, x)`, `old.Free()` is accepted. A loop may free or
+move every element when the container is freed right after it.
+
+`rows.Copy()`, `Slice`, `Reverse` and other `std` functions that build a container from
+another one share the elements too. After an element of one of them changes, only the
+shape of the others may be read until they are freed. `DeepCopy()` shares nothing.
+
+`rows.Ref(i)` changes the element in place and needs none of this. Two elements change
+places with `Swap`.
+
+`FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
+entries are not `str` or pointers, and for a local container of `str` when some text in
+it is a literal, is borrowed, or was put there by a function that got the container
+through `&:`.
 
 ### The memory report
 
@@ -200,14 +237,14 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
-- an element of a `HashMap` that owns a container and is replaced by `Put` or
-  removed by `Remove`;
+- `FreeAll()` on a parameter, a field or a global, which may hold a literal, and the
+  same text stored twice: both are an invalid free, not only a leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
 - containers in globals, and what a function value or `dyn` method does with a
   container it is given;
-- an element stored in a field, a global or a new struct, and used after its
-  container is freed (phase 2);
+- an element stored in a field, a global or a new struct inside a function value
+  (phase 3);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;

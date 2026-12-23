@@ -2124,3 +2124,32 @@ Callgrind instruction counts, native `--release` against LLVM -O3, after
   million, `slp` and `lvnsw` nothing, so the vector passes still fire; the gap
   is in scalar code (`RawDeflate` match loop, `ResizeBilinearFilter`), not in a
   regressed loop shape.
+
+## Printing, measured 2026-12-23
+
+Benchmark programs `54_print_lines` (1M lines: literal, int, float, mixed) and
+`55_print_no_newline` (3M `print` calls), output to `/dev/null`, minimum
+user+sys milliseconds of 9 alternating runs on an 8 core machine shared with
+other work (load 12 to 18). Every variant printed the same bytes.
+
+| Variant                             |  54 |  55 |
+| ----------------------------------- | --: | --: |
+| Salam native                        |  19 |  13 |
+| Salam native before this change     |  80 |  18 |
+| Salam LLVM                          |  12 |  11 |
+| Salam LLVM before this change       |  58 |  13 |
+| Salam C backend (clang)             |  21 |  13 |
+| C, `puts`/`printf`, gcc -O3         | 134 | 101 |
+| C++ iostream, g++ -O3               | 163 |  78 |
+| Rust, `writeln!` to a `BufWriter`   |  52 |  30 |
+| Rust, hand formatting, 64 KB buffer |  15 |  17 |
+| C, hand formatting, gcc -O3         |  20 |  27 |
+| C, hand formatting, clang -O3       |   8 |  10 |
+
+The hand written C and Rust programs format the float as a fixed two decimal
+number, which is only right for this data; Salam and Rust's `writeln!` print
+the shortest text that reads back as the same number. Salam also has a shortcut
+for numbers with up to four decimals, which every float in `54` takes, so other
+floats cost more than this table shows. On a terminal Salam writes after every
+`print`, while C and Rust wait for the newline, so `55` is many times slower
+there than both.

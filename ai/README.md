@@ -378,7 +378,9 @@ in Persian and English and starts answering.
   album (up to 10 items, 12 MB together); an album is one message with one answer.
   Images, text, code and ZIP files reach the model as they do from the site, the files
   are stored and listed in the chat history, and in a cloud chat every file, whatever
-  its type, is also saved in the sandbox under `/work/uploads`. In a chat without a
+  its type, is also saved in the sandbox under `/work/uploads`. There, an audio or video
+  file sent with a caption, or several together, is a file to work on and is not
+  transcribed. In a chat without a
   sandbox only the types the site accepts work. Guests are asked to sign in.
 - **Files to the user.** The assistant calls `send_file` with a path in the sandbox and
   the file arrives in the same Telegram chat as a document (20 MB each, 10 per answer).

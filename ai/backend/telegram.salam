@@ -1352,6 +1352,28 @@ func receive(
     ret ""
 end
 
+func chat_busy(id: str): bool:
+    aistore.Lock()
+    pending := aistore.OneText(
+        "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND status = 'pending' AND created > ?2",
+        two(id, i64s(aistore.Now() - PENDING_SECONDS - 60))
+    ).ToInt()
+    aistore.Unlock()
+    ret pending > 0
+end
+
+func say_busy(w: Who):
+    _m := send_plain(
+        w.chat,
+        tr(
+            w.en,
+            "هنوز پاسخ پیام قبلی کامل نشده است. برای متوقف کردن آن /stop را بفرستید.",
+            "The answer to the previous message is not finished yet. Send /stop to cancel it."
+        ),
+        ""
+    )
+end
+
 func user_turn(w: Who, text: str, media: Vector<Media>):
     if text.Len() > MAX_TEXT:
         _m := send_plain(
@@ -1372,26 +1394,13 @@ func user_turn(w: Who, text: str, media: Vector<Media>):
         )
         ret
     end
-    now := aistore.Now()
     aistore.Lock()
-    pending := aistore.OneText(
-        "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND status = 'pending' AND created > ?2",
-        two(id, i64s(now - PENDING_SECONDS - 60))
-    ).ToInt()
     title := aistore.OneText("SELECT title FROM chats WHERE id = ?1", one(id))
     mut sid := aistore.OneText("SELECT engine_sid FROM chats WHERE id = ?1", one(id))
     token := aistore.OneText("SELECT bridge_token FROM chats WHERE id = ?1 AND cloud = 1", one(id))
     aistore.Unlock()
-    if pending > 0:
-        _m := send_plain(
-            w.chat,
-            tr(
-                w.en,
-                "هنوز پاسخ پیام قبلی کامل نشده است. برای متوقف کردن آن /stop را بفرستید.",
-                "The answer to the previous message is not finished yet. Send /stop to cancel it."
-            ),
-            ""
-        )
+    if chat_busy(id):
+        say_busy(w)
         ret
     end
     limits := aibilling.LimitsOf(w.uid)
@@ -1416,6 +1425,11 @@ func user_turn(w: Who, text: str, media: Vector<Media>):
             _m := send_plain(w.chat, problem, "")
             ret
         end
+        if chat_busy(id):
+            aifiles.Drop(files)
+            say_busy(w)
+            ret
+        end
     end
     mut fresh := false
     if sid.Len() == 0:
@@ -1438,6 +1452,7 @@ func user_turn(w: Who, text: str, media: Vector<Media>):
         _s := aistore.Run("UPDATE chats SET engine_sid = ?1 WHERE id = ?2", two(sid, id))
         aistore.Unlock()
     end
+    now := aistore.Now()
     t := i64s(now)
     effort := effort_of(w)
     aistore.Lock()
@@ -1706,6 +1721,22 @@ func voice_turn(w: Who, msg: str, m: Media):
     else:
         user_turn(w, text, Vector {} as Vector<Media>)
     end
+end
+
+func can_keep(w: Who): bool:
+    if w.uid.Len() == 0 or not aicloud.Enabled():
+        ret false
+    end
+    if w.cur.Len() == 0:
+        ret true
+    end
+    aistore.Lock()
+    local := aistore.OneText(
+        "SELECT COUNT(*) FROM chats WHERE id = ?1 AND user_id = ?2 AND cloud = 0",
+        two(w.cur, w.uid)
+    ).ToInt()
+    aistore.Unlock()
+    ret local == 0
 end
 
 func file_turn(w: Who, media: Vector<Media>, text: str):
@@ -2791,10 +2822,10 @@ func on_message(msg: str, album: Vector<str>):
             got.Push(item)
         end
     end
-    if spoken:
-        each m in album:
-            voice_turn(w, m, media_of(m))
-        end
+    plain := text.Len() == 0 or ailimits.CaptionLang(text).Len() > 0
+    voice := json.Get(msg, "voice").Len() > 0 or json.Get(msg, "video_note").Len() > 0
+    if spoken and (voice or not can_keep(w) or (album.Len() == 1 and plain)):
+        voice_turn(w, msg, media_of(msg))
         ret
     end
     if got.Len() > 0:

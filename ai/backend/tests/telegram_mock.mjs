@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 
 const PORT = Number(process.env.PORT ?? 18097);
 const TOKEN = process.env.TELEGRAM_TOKEN ?? "123456:TEST";
@@ -36,8 +38,7 @@ const wake = () => {
   for (const w of [...waiters]) w();
 };
 
-http
-  .createServer((req, res) => {
+const handler = (req, res) => {
     const chunks = [];
     req.on("data", (d) => chunks.push(d));
     req.on("end", () => {
@@ -127,5 +128,10 @@ http
       if (method === "editMessageText") return send(200, { ok: true, result: { message_id: args.message_id, text: args.text } });
       return send(200, { ok: true, result: true });
     });
-  })
-  .listen(PORT, "127.0.0.1", () => console.log(`telegram mock on ${PORT}`));
+};
+
+http.createServer(handler).listen(PORT, "127.0.0.1", () => console.log(`telegram mock on ${PORT}`));
+if (process.env.TLS_PORT) {
+  const pair = { key: fs.readFileSync(process.env.TLS_KEY), cert: fs.readFileSync(process.env.TLS_CERT) };
+  https.createServer(pair, handler).listen(Number(process.env.TLS_PORT), "127.0.0.1");
+}

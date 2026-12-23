@@ -476,11 +476,11 @@ func sandbox_call(path: str, body: str, wait_ms: int): Reply:
         ret out
     end
     tcp.SetDeadline(c, wait_ms)
-    req := "POST " + path + " HTTP/1.1\r\nHost: " + SANDBOX_HOST +
+    head := "POST " + path + " HTTP/1.1\r\nHost: " + SANDBOX_HOST +
         "\r\nUser-Agent: salam-ai\r\nAuthorization: Bearer " + SANDBOX_SECRET +
         "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + body.Len() +
-        "\r\n\r\n" + body
-    if not write_all(c, req):
+        "\r\n\r\n"
+    if not write_all(c, head) or not write_all(c, body):
         tcp.Close(c)
         ret out
     end
@@ -543,7 +543,10 @@ func sbx_exec(session: str, cmd: str, cwd: str, timeout: int, stdin: str, env: V
     m.Push(json.MemberInt("timeout", timeout as i64))
     m.Push(json.Member("stdin", stdin))
     m.Push(json.MemberRaw("env", json.Object(e)))
-    r := sandbox_call("/v1/exec", json.Object(m), (timeout + 40) * 1000)
+    body := json.Object(m)
+    drop_strs(m)
+    r := sandbox_call("/v1/exec", body, (timeout + 40) * 1000)
+    mem.Free(body as void*)
     if r.status == 0:
         res.out = "The sandbox did not answer. Try again in a moment."
         ret res
@@ -562,6 +565,9 @@ func sbx_exec(session: str, cmd: str, cwd: str, timeout: int, stdin: str, env: V
     res.code = json.Get(r.body, "exit").ToInt()
     res.out = json.Get(r.body, "output")
     res.timed_out = json.Get(r.body, "timed_out") == "true"
+    if r.body.Len() > 0:
+        mem.Free(r.body as void*)
+    end
     ret res
 end
 
@@ -1833,9 +1839,12 @@ func read_temp(session: str, temp: str, buf: void*, size: int): bool:
         end
         mut got := 0
         try:
-            got = encoding.Base64DecodeBytes(str.Trim(res.out), spot(buf, at), size - at)
+            got = encoding.Base64DecodeBytes(res.out, spot(buf, at), size - at)
         catch:
             got = 0
+        end
+        if res.out.Len() > 0:
+            mem.Free(res.out as void*)
         end
         if got <= 0:
             ret false

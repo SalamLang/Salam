@@ -163,6 +163,20 @@ async function fileSection() {
   await settled(token2);
 
   from = await mark();
+  await send(6007, { audio: { file_id: "docx", file_size: docx.length, file_name: "song.mp3", mime_type: "audio/mpeg" }, caption: "convert this to wav" });
+  await sent(6007, from, /Tool said/);
+  await settled(token2);
+  await send(6007, { media_group_id: "78", audio: { file_id: "docx", file_size: docx.length, file_name: "one.mp3", mime_type: "audio/mpeg" } });
+  await send(6007, { media_group_id: "78", audio: { file_id: "docx", file_size: docx.length, file_name: "two.mp3", mime_type: "audio/mpeg" } });
+  await sleep(2500);
+  await settled(token2);
+  await say(6007, 'tool: list_dir {"path": "uploads"}');
+  const listed = await sent(6007, from, /two\.mp3/);
+  check("audio with a caption and audio albums are kept as files", /song\.mp3/.test(listed ?? "") && /one\.mp3/.test(listed ?? ""), textsTo((await log()).slice(from), 6007));
+  check("those files are not transcribed", !textsTo((await log()).slice(from), 6007).some((t) => /I heard|could not be read|not finished/.test(t)));
+  await settled(token2);
+
+  from = await mark();
   const before = (await (await fetch(`${TG}/_downloads`)).json()).length;
   await send(6007, { document: { file_id: "huge", file_size: 13000000, file_name: "huge.bin" } });
   check("a file over the limit is refused", !!(await sent(6007, from, /larger than 12 MB/)));

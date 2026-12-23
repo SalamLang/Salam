@@ -68,6 +68,9 @@ queries/       .sql files
 migrations/    001_users.sql, 001_users.down.sql, ...
 ```
 
+The checks of section 7 apply to every stored struct whose nearest `salam.toml`
+has `[db]`. A console program includes its `models/` files like any other.
+
 A project has one dialect. Tests run on the same database kind as production,
 because the SQL in `queries/` is written for it.
 

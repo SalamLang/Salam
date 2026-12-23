@@ -855,7 +855,15 @@ then goes through:
    `largest`, `2 * i + 1` and `2 * i + 2` lose all their `movsxd`.
    Integer sum loops over an array (`total += v[k]`) get an SSE2 `paddq` or
    `paddd` loop with two accumulators followed by the scalar loop for the
-   leftover elements, and a
+   leftover elements. On x86-64 the `i64` sum of `int` or `u32` elements
+   (`total += v[k] as i64`) is vectorized too, four elements per 128-bit
+   load: each pair is read as two 64-bit lanes, split with a mask and a
+   shift, and for `int` biased by 2^31 and corrected once after the loop
+   (`SALAM_NG_OFF=rvwide`). Summing 100000 elements 2000 times went from
+   0.066 s to 0.038 s of CPU time (LLVM -O3 0.041 s; minimum of 25
+   alternated runs on a loaded machine), while
+   `47_array_huge_iteration` and `48_vector_int_huge`, which spend most of
+   their time elsewhere, did not change measurably. A
    loop that only copies elements (`a[k] = b[i]`) becomes `memmove` behind a
    runtime check that a forward copy and `memmove` agree (only from 16
    elements up; shorter copies stay a loop).

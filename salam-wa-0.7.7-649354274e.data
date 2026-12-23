@@ -106364,6 +106364,2157 @@ moved := _ToLocked(m, c, target)
 _Unlock(m, c)
 ret moved
 end
+package mongodb
+import mem
+import str
+import conv
+import crypto
+import encoding
+import encoding.bson
+func _hmac(sha256: bool, key: void*, klen: int, msg: void*, mlen: int, out: void*):
+if sha256:
+crypto.HmacSha256Raw(key, klen, msg, mlen, out)
+else:
+crypto.HmacSha1Raw(key, klen, msg, mlen, out)
+end
+end
+func _xor_into(target: u8*, other: u8*, n: int):
+repeat n in i:
+target[i] = ((target[i] as int) ^ (other[i] as int)) as u8
+end
+end
+func _salted_password(
+sha256: bool, password: str, salt: void*, salt_len: int, rounds: int, out: u8*
+):
+size := sha256 ? 32 : 20
+block := mem.Allocate((salt_len + 4) as u64) as u8*
+defer mem.Free(block as void*)
+mem.Copy(block as void*, salt, salt_len as u64)
+block[salt_len] = 0 as u8
+block[salt_len + 1] = 0 as u8
+block[salt_len + 2] = 0 as u8
+block[salt_len + 3] = 1 as u8
+step := mem.Allocate(32 as u64) as u8*
+defer mem.Free(step as void*)
+_hmac(
+sha256, password as void*, password.Len(), block as void*, salt_len + 4, step as void*
+)
+mem.Copy(out as void*, step as void*, size as u64)
+mut k := 1
+until k < rounds:
+_hmac(
+sha256, password as void*, password.Len(), step as void*, size, step as void*
+)
+_xor_into(out, step, size)
+k++
+end
+end
+func _attribute(message: str, key: str): str:
+mut parts := message.Split(",")
+mut found := ""
+prefix := key + "="
+each part in parts:
+if found.Len() == 0 and str.StartsWith(part, prefix):
+found = part.Substr(prefix.Len(), part.Len() - prefix.Len())
+end
+end
+parts.FreeAll()
+mem.Free(prefix as void*)
+ret found
+end
+func _sasl_name(user: str): str:
+ret str.Replace(str.Replace(user, "=", "=3D"), ",", "=2C")
+end
+func _bytes_of(text: str): bson.Binary:
+ret bson.Binary { data = text as void*, len = text.Len(), subtype = 0 }
+end
+func _payload_text(reply: bson.Doc): str:
+payload := reply.Get("payload").AsBinary()
+defer payload.Free()
+out := mem.Allocate((payload.len + 1) as u64) as u8*
+if payload.len > 0: mem.Copy(out as void*, payload.data, payload.len as u64) end
+out[payload.len] = 0 as u8
+ret out as str
+end
+func _auth_step(c: _Conn*, source: str, command: bson.Doc, reply &: bson.Doc, f &: _Fault): bool:
+mut empty := _no_docs()
+defer empty.Free()
+defer command.Free()
+reply.Free()
+reply = bson.Doc {}
+if not _round_trip(
+c, source, command, "", empty, 0, 0, reply, f
+):
+ret false
+end
+ret not f.failed
+end
+func _scram(c: _Conn*, o &: _Options, mechanism: str, f &: _Fault): bool:
+sha256 := mechanism == "SCRAM-SHA-256"
+size := sha256 ? 32 : 20
+mut password := str.Clone(o.password)
+if not sha256:
+mem.Free(password as void*)
+keyed := o.user + ":mongo:" + o.password
+password = crypto.Md5Hex(keyed)
+mem.Free(keyed as void*)
+end
+nonce := crypto.RandomHex(24)
+name := _sasl_name(o.user)
+first_bare := "n=" + name + ",r=" + nonce
+opening := "n,," + first_bare
+mem.Free(name as void*)
+defer mem.Free(nonce as void*)
+defer mem.Free(first_bare as void*)
+defer mem.Free(opening as void*)
+defer mem.Free(password as void*)
+start := bson.New().Add("saslStart", 1).Add("mechanism", mechanism)
+start.Add("payload", _bytes_of(opening)).Add("autoAuthorize", 1)
+start.Open("options").Add("skipEmptyExchange", true).Close()
+mut reply := bson.Doc {}
+if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+defer reply.Free()
+conversation := reply.Get("conversationId").AsInt()
+server_first := _payload_text(reply)
+defer mem.Free(server_first as void*)
+server_nonce := _attribute(server_first, "r")
+salt_text := _attribute(server_first, "s")
+defer _drop(server_nonce)
+defer _drop(salt_text)
+count := _attribute(server_first, "i")
+rounds := conv.ParseIntOr(count, 0 as i64) as int
+_drop(count)
+if not str.StartsWith(server_nonce, nonce) or salt_text.Len() == 0 or rounds < 4096:
+_fail(f, "authentication failed: the server's challenge is not valid")
+ret false
+end
+salt := mem.Allocate((salt_text.Len() + 8) as u64)
+defer mem.Free(salt)
+mut salt_len := 0
+try:
+salt_len = encoding.Base64DecodeBytes(salt_text, salt, salt_text.Len())
+catch _error:
+_fail(f, "authentication failed: the server's salt is not valid base64")
+ret false
+end
+salted := mem.Allocate(32 as u64) as u8*
+defer mem.Free(salted as void*)
+_salted_password(
+sha256, password, salt, salt_len, rounds, salted
+)
+client_key := mem.Allocate(32 as u64) as u8*
+defer mem.Free(client_key as void*)
+stored_key := mem.Allocate(32 as u64) as u8*
+defer mem.Free(stored_key as void*)
+signature := mem.Allocate(32 as u64) as u8*
+defer mem.Free(signature as void*)
+server_key := mem.Allocate(32 as u64) as u8*
+defer mem.Free(server_key as void*)
+client_label := "Client Key"
+server_label := "Server Key"
+_hmac(
+sha256,
+salted as void*,
+size,
+client_label as void*,
+client_label.Len(),
+client_key as void*
+)
+if sha256:
+crypto.Sha256Bytes(client_key as void*, size, stored_key as void*)
+else:
+crypto.Sha1Bytes(client_key as void*, size, stored_key as void*)
+end
+without_proof := "c=biws,r=" + server_nonce
+message := first_bare + "," + server_first + "," + without_proof
+defer mem.Free(without_proof as void*)
+defer mem.Free(message as void*)
+_hmac(
+sha256, stored_key as void*, size, message as void*, message.Len(), signature as void*
+)
+_xor_into(client_key, signature, size)
+final_message := without_proof + ",p=" + encoding.Base64EncodeBytes(client_key as void*, size)
+_hmac(
+sha256,
+salted as void*,
+size,
+server_label as void*,
+server_label.Len(),
+server_key as void*
+)
+_hmac(
+sha256, server_key as void*, size, message as void*, message.Len(), signature as void*
+)
+next := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+next.Add("payload", _bytes_of(final_message))
+if not _auth_step(c, o.auth_source, next, reply, f): ret false end
+expected := encoding.Base64EncodeBytes(signature as void*, size)
+answered := _payload_text(reply)
+verifier := _attribute(answered, "v")
+proven := verifier == expected
+mem.Free(answered as void*)
+mem.Free(expected as void*)
+_drop(verifier)
+if not proven:
+_fail(f, "authentication failed: the server could not prove it knows the password")
+ret false
+end
+if reply.Get("done").AsBool(): ret true end
+last := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+last.Add("payload", _bytes_of(""))
+ret _auth_step(c, o.auth_source, last, reply, f)
+end
+func _plain(c: _Conn*, o &: _Options, f &: _Fault): bool:
+n := o.user.Len() + o.password.Len() + 2
+raw := mem.AllocateZeroed((n + 1) as u64) as u8*
+defer mem.Free(raw as void*)
+mem.Copy((raw as i64 + 1) as void*, o.user as void*, o.user.Len() as u64)
+mem.Copy(
+(raw as i64 + o.user.Len() + 2) as void*, o.password as void*, o.password.Len() as u64
+)
+start := bson.New().Add("saslStart", 1).Add("mechanism", "PLAIN")
+start.Add("payload", bson.Binary { data = raw as void*, len = n, subtype = 0 })
+start.Add("autoAuthorize", 1)
+mut reply := bson.Doc {}
+if not _auth_step(c, o.auth_source, start, reply, f): ret false end
+reply.Free()
+ret true
+end
+func _authenticate(c: _Conn*, o &: _Options, offered: bson.Value, f &: _Fault): bool:
+mut mechanism := str.Clone(o.mechanism)
+if mechanism.Len() == 0:
+mechanism = "SCRAM-SHA-1"
+mut items := offered.Walk()
+until items.Next():
+if items.Current().AsString() == "SCRAM-SHA-256": mechanism = "SCRAM-SHA-256" end
+end
+end
+switch mechanism:
+"SCRAM-SHA-256", "SCRAM-SHA-1":
+ret _scram(c, o, mechanism, f)
+end
+"PLAIN":
+ret _plain(c, o, f)
+end
+end
+_fail(f, "unsupported authentication mechanism: " + mechanism)
+ret false
+end
+package mongodb
+import mem
+import encoding.bson
+const _INSERT := 0
+const _UPDATE := 1
+const _DELETE := 2
+struct _Bulk:
+pub ns: void* = null
+pub kinds: Vector<int> = Vector {} as Vector<int>
+pub items: Vector<bson.Doc> = Vector {} as Vector<bson.Doc>
+pub ordered: bool = true
+pub rejected: _Fault = _Fault {}
+end
+@en "Bulk"
+@fa "نوشتن دسته‌ای"
+pub struct Bulk:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Insert"
+@fa "درج"
+pub func Insert(document: bson.Doc): Bulk:
+mut id := bson.ObjectId {}
+state := this.handle as _Bulk*
+client := (state[0].ns as _Ns*)[0].client as _Client*
+if _usable(client, document, "inserted"):
+_queue(this.handle, _INSERT, _with_id(document, id))
+else:
+_copy_fault(state[0].rejected, client[0].fault)
+end
+ret this[0]
+end
+@en "UpdateOne"
+@fa "به‌روزرسانی یکی"
+pub func UpdateOne(filter: bson.Doc, update: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, update, false, false, bson.Doc {}
+)
+ret this[0]
+end
+@en "UpdateOne"
+@fa "به‌روزرسانی یکی"
+pub func UpdateOne(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, update, false, false, options
+)
+ret this[0]
+end
+@en "UpdateMany"
+@fa "به‌روزرسانی همه"
+pub func UpdateMany(filter: bson.Doc, update: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, update, true, false, bson.Doc {}
+)
+ret this[0]
+end
+@en "UpdateMany"
+@fa "به‌روزرسانی همه"
+pub func UpdateMany(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, update, true, false, options
+)
+ret this[0]
+end
+@en "ReplaceOne"
+@fa "جایگزینی یکی"
+pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, replacement, false, true, bson.Doc {}
+)
+ret this[0]
+end
+@en "ReplaceOne"
+@fa "جایگزینی یکی"
+pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc, options: bson.Doc): Bulk:
+_queue_update(
+this.handle, filter, replacement, false, true, options
+)
+ret this[0]
+end
+@en "DeleteOne"
+@fa "حذف یکی"
+pub func DeleteOne(filter: bson.Doc): Bulk:
+_queue_delete(this.handle, filter, 1)
+ret this[0]
+end
+@en "DeleteMany"
+@fa "حذف همه"
+pub func DeleteMany(filter: bson.Doc): Bulk:
+_queue_delete(this.handle, filter, 0)
+ret this[0]
+end
+@en "Unordered"
+@fa "بدون ترتیب"
+pub func Unordered(): Bulk:
+state := this.handle as _Bulk*
+state[0].ordered = false
+ret this[0]
+end
+@en "Execute"
+@fa "اجرا"
+pub func Execute(): Result:
+state := this.handle as _Bulk*
+ns := state[0].ns as _Ns*
+mut result := Result { ok = true }
+if state[0].rejected.failed:
+client := ns[0].client as _Client*
+_copy_fault(client[0].fault, state[0].rejected)
+_clear_fault(state[0].rejected)
+_clear(state)
+result.ok = false
+ret result
+end
+options := bson.New().Add("ordered", state[0].ordered)
+defer options.Free()
+mut failure := _Fault {}
+mut first := 0
+mut run := _no_docs()
+defer run.Free()
+until first < state[0].items.Len():
+kind := state[0].kinds.Get(first)
+run.Clear()
+until first < state[0].items.Len() and state[0].kinds.Get(first) == kind:
+run.Push(state[0].items.Get(first))
+first++
+end
+mut part := Result {}
+_batched(
+ns, kind, run, options, part
+)
+result.inserted += part.inserted
+result.matched += part.matched
+result.modified += part.modified
+result.deleted += part.deleted
+result.upserted += part.upserted
+if part.upserted > 0: result.id = part.id end
+if not part.ok:
+client := ns[0].client as _Client*
+_copy_fault(failure, client[0].fault)
+result.ok = false
+if state[0].ordered or client[0].reply.handle == null: break end
+end
+end
+if failure.failed:
+client := ns[0].client as _Client*
+_copy_fault(client[0].fault, failure)
+end
+_clear_fault(failure)
+_clear(state)
+ret result
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+state := this.handle as _Bulk*
+if state == null: ret end
+_clear(state)
+_clear_fault(state[0].rejected)
+state[0].items.Free()
+state[0].kinds.Free()
+mem.Free(this.handle)
+this.handle = null
+end
+end
+func _add_counts(kind: int, reply: bson.Doc, result &: Result):
+n := reply.Get("n").AsInt()
+if kind == _INSERT:
+result.inserted += n
+ret
+end
+if kind == _DELETE:
+result.deleted += n
+ret
+end
+mut added := 0
+mut items := reply.Get("upserted").Walk()
+until items.Next():
+added++
+result.id = items.Current().Get("_id").AsObjectId()
+end
+result.upserted += added
+result.matched += n - added
+result.modified += reply.Get("nModified").AsInt()
+end
+func _batched(
+ns: _Ns*, kind: int, docs &: Vector<bson.Doc>, options: bson.Doc, result &: Result
+):
+client := ns[0].client as _Client*
+if docs.Len() == 0:
+_fail(client[0].fault, "there is nothing to write")
+result.ok = false
+ret
+end
+if not _connect(client):
+result.ok = false
+ret
+end
+opened := client[0].conn as _Conn*
+max_batch := opened[0].max_batch
+room := opened[0].max_message - 65536
+mut verb := "insert"
+mut sequence := "documents"
+if kind == _UPDATE:
+verb = "update"
+sequence = "updates"
+else kind == _DELETE:
+verb = "delete"
+sequence = "deletes"
+end
+ordered := options.handle == null or not options.Has("ordered") or options.Get("ordered").AsBool()
+mut first := 0
+mut failure := _Fault {}
+until first < docs.Len():
+mut count := 0
+mut size := 0 as i64
+until first + count < docs.Len() and count < max_batch:
+next := docs.Get(first + count).Size() as i64
+if count > 0 and size + next > room: break end
+size += next
+count++
+end
+command := bson.New().Add(verb, ns[0].coll)
+_merge(command, options)
+_concerns(client, command)
+done := _execute(
+client, ns[0].db, command, sequence, docs, first, count
+)
+_add_counts(kind, client[0].reply, result)
+if not done:
+_copy_fault(failure, client[0].fault)
+if ordered or client[0].reply.handle == null: break end
+end
+first += count
+end
+result.ok = not failure.failed
+if failure.failed: _copy_fault(client[0].fault, failure) end
+_clear_fault(failure)
+end
+func _bulk(cell: void*): Bulk:
+state := mem.AllocateZeroed(size(_Bulk) as u64) as _Bulk*
+state[0] = _Bulk { ns = cell }
+ret Bulk { handle = state as void* }
+end
+func _queue(handle: void*, kind: int, item: bson.Doc):
+state := handle as _Bulk*
+state[0].kinds.Push(kind)
+state[0].items.Push(item)
+end
+func _queue_update(
+handle: void*, filter: bson.Doc, update: bson.Doc, multi: bool, replace: bool, options: bson.Doc
+):
+state := handle as _Bulk*
+ns := state[0].ns as _Ns*
+client := ns[0].client as _Client*
+if not _changes(client, filter, update, replace) or not _usable_options(client, options):
+_copy_fault(state[0].rejected, client[0].fault)
+ret
+end
+statement := bson.New().Add("q", filter).Add("u", update).Add("multi", multi)
+_merge(statement, options)
+_queue(handle, _UPDATE, statement)
+end
+func _queue_delete(handle: void*, filter: bson.Doc, limit: int):
+state := handle as _Bulk*
+ns := state[0].ns as _Ns*
+client := ns[0].client as _Client*
+if not _usable(client, filter, "filter"):
+_copy_fault(state[0].rejected, client[0].fault)
+ret
+end
+_queue(handle, _DELETE, bson.New().Add("q", filter).Add("limit", limit))
+end
+func _clear(state: _Bulk*):
+each item in state[0].items:
+item.Free()
+end
+state[0].items.Free()
+state[0].kinds.Free()
+state[0].items = Vector {} as Vector<bson.Doc>
+state[0].kinds = Vector {} as Vector<int>
+end
+package mongodb
+import mem
+import str
+import conv
+import net.internal.rawsock
+import os
+import encoding.bson
+const _MIN_WIRE := 8
+struct _Ns:
+pub client: void* = null
+pub db: str = ""
+pub coll: str = ""
+end
+struct _Client:
+pub opts: _Options = _Options {}
+pub conn: void* = null
+pub fault: _Fault = _Fault {}
+pub reply: bson.Doc = bson.Doc {}
+pub names: Vector<void*> = Vector {} as Vector<void*>
+pub api_version: str = ""
+pub primary: bool = false
+pub mongos: bool = false
+pub set_name: str = ""
+end
+@en "Client"
+@fa "کارخواه"
+pub struct Client:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+client := this.handle as _Client*
+ret not client[0].fault.failed
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+client := this.handle as _Client*
+ret str.Clone(client[0].fault.message)
+end
+@en "ErrorCode"
+@fa "کد خطا"
+pub func ErrorCode(): int:
+client := this.handle as _Client*
+ret client[0].fault.code
+end
+@en "ErrorName"
+@fa "نام خطا"
+pub func ErrorName(): str:
+client := this.handle as _Client*
+ret str.Clone(client[0].fault.name)
+end
+@en "HasErrorLabel"
+@fa "برچسب خطا دارد"
+pub func HasErrorLabel(label: str): bool:
+client := this.handle as _Client*
+ret str.Contains(client[0].fault.labels, "," + label + ",")
+end
+@en "Ping"
+@fa "پینگ"
+pub func Ping(): bool:
+ret _run(this.handle as _Client*, "admin", bson.New().Add("ping", 1))
+end
+@en "RunCommand"
+@fa "اجرای فرمان"
+pub func RunCommand(db: str, command: bson.Doc): bson.Doc:
+ret _raw_command(this.handle as _Client*, db, command)
+end
+@en "LastReply"
+@fa "آخرین پاسخ"
+pub func LastReply(): bson.Doc:
+ret _answer(this.handle as _Client*)
+end
+@en "UseServerApi"
+@fa "نسخه واسط کارساز"
+pub func UseServerApi(version: str):
+client := this.handle as _Client*
+_drop(client[0].api_version)
+client[0].api_version = _keep(version)
+end
+@en "DB"
+@fa "پایگاه"
+pub func DB(name: str): Database:
+ret Database { handle = _cell(this.handle as _Client*, name, "") }
+end
+@en "DefaultDB"
+@fa "پایگاه پیش‌فرض"
+pub func DefaultDB(): Database:
+client := this.handle as _Client*
+mut name := client[0].opts.database
+if name.Len() == 0: name = "test" end
+ret Database { handle = _cell(client, name, "") }
+end
+@en "ListDatabaseNames"
+@fa "نام پایگاه‌ها"
+pub func ListDatabaseNames(): Vector<str>:
+client := this.handle as _Client*
+mut out := Vector {} as Vector<str>
+if not _run(
+client, "admin", bson.New().Add("listDatabases", 1).Add("nameOnly", true)
+):
+ret out
+end
+mut items := client[0].reply.Get("databases").Walk()
+until items.Next():
+out.Push(items.Current().Get("name").AsString())
+end
+ret out
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+client := this.handle as _Client*
+if client == null: ret end
+_hang_up(client[0].conn as _Conn*)
+each p in client[0].names:
+ns := p as _Ns*
+mem.Free(ns[0].db as void*)
+mem.Free(ns[0].coll as void*)
+mem.Free(p)
+end
+client[0].names.Free()
+client[0].opts.hosts.Free()
+client[0].reply.Free()
+_clear_fault(client[0].fault)
+_drop(client[0].set_name)
+_drop(client[0].api_version)
+mem.Free(this.handle)
+this.handle = null
+end
+end
+func _platform(): str:
+if SALAM_OS_WINDOWS: ret "Windows" end
+if SALAM_OS_MAC: ret "Darwin" end
+ret "Linux"
+end
+func _hello_command(o &: _Options): bson.Doc:
+hello := bson.New().Add("isMaster", 1).Add("helloOk", true)
+hello.Open("client")
+if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close() end
+hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.0").Close()
+hello.Open("os").Add("type", _platform()).Close()
+hello.Close()
+if o.user.Len() > 0 and o.mechanism.Len() == 0:
+hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
+end
+ret hello
+end
+func _handshake(client: _Client*, c: _Conn*, f &: _Fault): bool:
+mut empty := _no_docs()
+defer empty.Free()
+command := _hello_command(client[0].opts)
+defer command.Free()
+mut reply := bson.Doc {}
+if not _round_trip(
+c, "admin", command, "", empty, 0, 0, reply, f
+):
+ret false
+end
+defer reply.Free()
+if f.failed: ret false end
+c[0].wire = reply.Get("maxWireVersion").AsInt()
+if c[0].wire < _MIN_WIRE:
+_fail(f, "the server is too old: MongoDB 4.2 or newer is needed")
+ret false
+end
+if reply.Has("maxBsonObjectSize"): c[0].max_doc = reply.Get("maxBsonObjectSize").AsLong() end
+if reply.Has("maxMessageSizeBytes"):
+c[0].max_message = reply.Get("maxMessageSizeBytes").AsLong()
+end
+if reply.Has("maxWriteBatchSize"):
+c[0].max_batch = reply.Get("maxWriteBatchSize").AsInt()
+end
+kind := reply.Get("msg").AsString()
+client[0].mongos = kind == "isdbgrid"
+mem.Free(kind as void*)
+_drop(client[0].set_name)
+client[0].set_name = _taken(reply.Get("setName").AsString())
+client[0].primary = reply.Get("isWritablePrimary").AsBool() or reply.Get("ismaster").AsBool()
+hint := reply.Get("primary").AsString()
+defer mem.Free(hint as void*)
+if not client[0].primary and hint.Len() > 0:
+mut known := false
+each host in client[0].opts.hosts:
+if host == hint: known = true end
+end
+if not known and not client[0].opts.direct: client[0].opts.hosts.Push(str.Clone(hint)) end
+end
+if client[0].opts.user.Len() > 0:
+ret _authenticate(
+c, client[0].opts, reply.Get("saslSupportedMechs"), f
+)
+end
+ret true
+end
+func _accepts(client: _Client*): bool:
+if client[0].mongos or client[0].primary or client[0].opts.direct: ret true end
+if client[0].set_name.Len() == 0 and client[0].opts.replica_set.Len() == 0: ret true end
+mode := client[0].opts.read_preference
+ret mode.Len() > 0 and mode != "primary"
+end
+func _connect(client: _Client*): bool:
+if client[0].conn != null:
+current := client[0].conn as _Conn*
+if current[0].open: ret true end
+_hang_up(current)
+client[0].conn = null
+end
+mut last := _Fault {}
+_fail(last, "no server in the list is a primary")
+mut i := 0
+until i < client[0].opts.hosts.Len():
+address := client[0].opts.hosts.Get(i)
+i++
+c := _dial(address, client[0].opts)
+if not c[0].open:
+_fail(last, c[0].err)
+_hang_up(c)
+continue
+end
+mut f := _Fault {}
+if not _handshake(client, c, f):
+_copy_fault(last, f)
+_clear_fault(f)
+_hang_up(c)
+continue
+end
+wanted := client[0].opts.replica_set
+if wanted.Len() > 0 and client[0].set_name != wanted:
+_fail(last, address + " is not a member of replica set " + wanted)
+_hang_up(c)
+continue
+end
+if not _accepts(client):
+_hang_up(c)
+continue
+end
+rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms)
+client[0].conn = c as void*
+_clear_fault(last)
+ret true
+end
+_copy_fault(client[0].fault, last)
+_clear_fault(last)
+ret false
+end
+func _usable(client: _Client*, document: bson.Doc, what: str): bool:
+if document.handle == null:
+_fail(client[0].fault, "the " + what + " document is missing")
+ret false
+end
+if document.Ok(): ret true end
+why := document.Error()
+_fail(client[0].fault, "the " + what + " document is not valid: " + why)
+_drop(why)
+ret false
+end
+func _usable_options(client: _Client*, options: bson.Doc): bool:
+ret options.handle == null or _usable(client, options, "options")
+end
+func _write_concern(o &: _Options, command: bson.Doc):
+if o.write_w.Len() == 0 and o.journal.Len() == 0 and o.wtimeout_ms == 0: ret end
+if command.Has("writeConcern"): ret end
+command.Open("writeConcern")
+if o.write_w.Len() > 0:
+nodes := conv.ParseIntOr(o.write_w, -1 as i64)
+if nodes >= 0:
+command.Add("w", nodes as int)
+else:
+command.Add("w", o.write_w)
+end
+end
+if o.journal.Len() > 0: command.Add("j", str.EqualFold(o.journal, "true")) end
+if o.wtimeout_ms > 0: command.Add("wtimeout", o.wtimeout_ms) end
+command.Close()
+end
+func _concerns(client: _Client*, command: bson.Doc):
+name := command.KeyAt(0)
+defer mem.Free(name as void*)
+if name == "insert" or name == "update" or name == "delete" or name == "findAndModify" or name == "create" or name == "createIndexes" or name == "drop" or name == "dropDatabase" or name == "dropIndexes" or name == "renameCollection":
+_write_concern(client[0].opts, command)
+ret
+end
+if name != "find" and name != "aggregate" and name != "count" and name != "distinct":
+ret
+end
+if client[0].opts.read_concern.Len() > 0 and not command.Has("readConcern"):
+command.Open("readConcern").Add("level", client[0].opts.read_concern).Close()
+end
+member := client[0].set_name.Len() > 0 and not client[0].primary
+mode := client[0].opts.read_preference
+routed := client[0].mongos and mode.Len() > 0 and mode != "primary"
+if (member or routed) and not command.Has("$readPreference"):
+chosen := mode.Len() == 0 or mode == "primary" ? "primaryPreferred" : mode
+command.Open("$readPreference").Add("mode", chosen).Close()
+end
+end
+func _execute(
+client: _Client*,
+db: str,
+command: bson.Doc,
+sequence: str,
+docs &: Vector<bson.Doc>,
+first: int,
+count: int
+): bool:
+defer command.Free()
+client[0].reply.Free()
+client[0].reply = bson.Doc {}
+if not _connect(client): ret false end
+c := client[0].conn as _Conn*
+if client[0].api_version.Len() > 0: command.Add("apiVersion", client[0].api_version) end
+mut reply := bson.Doc {}
+delivered := _round_trip(
+c, db, command, sequence, docs, first, count, reply, client[0].fault
+)
+client[0].reply = reply
+ret delivered and not client[0].fault.failed
+end
+func _run_raw(client: _Client*, db: str, command: bson.Doc): bool:
+mut empty := _no_docs()
+defer empty.Free()
+ret _execute(
+client, db, command, "", empty, 0, 0
+)
+end
+func _run(client: _Client*, db: str, command: bson.Doc): bool:
+_concerns(client, command)
+ret _run_raw(client, db, command)
+end
+func _raw_command(client: _Client*, db: str, command: bson.Doc): bson.Doc:
+client[0].reply.Free()
+client[0].reply = bson.Doc {}
+if _usable(client, command, "command"): _run_raw(client, db, command.Clone()) end
+ret _answer(client)
+end
+func _answer(client: _Client*): bson.Doc:
+if client[0].reply.handle == null: ret bson.New() end
+ret client[0].reply.Clone()
+end
+func _cell(client: _Client*, db: str, coll: str): void*:
+each p in client[0].names:
+known := p as _Ns*
+if known[0].db == db and known[0].coll == coll: ret p end
+end
+ns := mem.AllocateZeroed(size(_Ns) as u64) as _Ns*
+ns[0] = _Ns { client = client as void*, db = str.Clone(db), coll = str.Clone(coll) }
+client[0].names.Push(ns as void*)
+ret ns as void*
+end
+func _merge(into: bson.Doc, options: bson.Doc):
+if options.handle == null: ret end
+mut fields := options.Walk()
+until fields.Next():
+into.Add(fields.Key(), fields.Current())
+end
+end
+@en "Connect"
+@fa "اتصال"
+pub func Connect(uri: str): Client:
+client := mem.AllocateZeroed(size(_Client) as u64) as _Client*
+client[0] = _Client {}
+mut problem := ""
+_parse_uri(uri, client[0].opts, problem)
+if problem.Len() > 0:
+_fail(client[0].fault, problem)
+else:
+_connect(client)
+end
+ret Client { handle = client as void* }
+end
+package mongodb
+import mem
+import str
+import encoding.bson
+@en "Result"
+@fa "نتیجه"
+pub struct Result:
+@en "ok"
+@fa "موفق"
+pub ok: bool = false
+@en "inserted"
+@fa "درج‌شده"
+pub inserted: int = 0
+@en "matched"
+@fa "همخوان"
+pub matched: int = 0
+@en "modified"
+@fa "تغییریافته"
+pub modified: int = 0
+@en "deleted"
+@fa "حذف‌شده"
+pub deleted: int = 0
+@en "upserted"
+@fa "افزوده‌شده"
+pub upserted: int = 0
+@en "id"
+@fa "شناسه"
+pub id: bson.ObjectId = bson.ObjectId {}
+end
+@en "Collection"
+@fa "کلکسیون"
+pub struct Collection:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Name"
+@fa "نام"
+pub func Name(): str:
+ns := this.handle as _Ns*
+ret str.Clone(ns[0].coll)
+end
+@en "InsertOne"
+@fa "درج یکی"
+pub func InsertOne(document: bson.Doc): Result:
+ret this.InsertOne(document, bson.Doc {})
+end
+@en "InsertOne"
+@fa "درج یکی"
+pub func InsertOne(document: bson.Doc, options: bson.Doc): Result:
+mut result := Result {}
+client := (this.handle as _Ns*)[0].client as _Client*
+if not _usable(client, document, "inserted") or not _usable_options(client, options):
+ret result
+end
+mut docs := _no_docs()
+defer docs.Free()
+full := _with_id(document, result.id)
+defer full.Free()
+docs.Push(full)
+_batched(
+this.handle as _Ns*, _INSERT, docs, options, result
+)
+ret result
+end
+@en "InsertMany"
+@fa "درج چندتایی"
+pub func InsertMany(documents: Vector<bson.Doc>): Result:
+ret this.InsertMany(documents, bson.Doc {})
+end
+@en "InsertMany"
+@fa "درج چندتایی"
+pub func InsertMany(documents: Vector<bson.Doc>, options: bson.Doc): Result:
+mut result := Result {}
+client := (this.handle as _Ns*)[0].client as _Client*
+if not _usable_options(client, options): ret result end
+each document in documents:
+if not _usable(client, document, "inserted"): ret result end
+end
+mut docs := _no_docs()
+defer docs.Free()
+each document in documents:
+docs.Push(_with_id(document, result.id))
+end
+_batched(
+this.handle as _Ns*, _INSERT, docs, options, result
+)
+each full in docs:
+full.Free()
+end
+ret result
+end
+@en "Find"
+@fa "بیاب"
+pub func Find(filter: bson.Doc): Cursor:
+ret _find_command(this.handle as _Ns*, filter, bson.Doc {})
+end
+@en "Find"
+@fa "بیاب"
+pub func Find(filter: bson.Doc, options: bson.Doc): Cursor:
+ret _find_command(this.handle as _Ns*, filter, options)
+end
+@en "FindOne"
+@fa "بیاب یکی"
+pub func FindOne(filter: bson.Doc): bson.Doc:
+ret _first(this.handle as _Ns*, filter, bson.Doc {})
+end
+@en "FindOne"
+@fa "بیاب یکی"
+pub func FindOne(filter: bson.Doc, options: bson.Doc): bson.Doc:
+ret _first(this.handle as _Ns*, filter, options)
+end
+@en "UpdateOne"
+@fa "به‌روزرسانی یکی"
+pub func UpdateOne(filter: bson.Doc, update: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, update, false, false, bson.Doc {}
+)
+end
+@en "UpdateOne"
+@fa "به‌روزرسانی یکی"
+pub func UpdateOne(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, update, false, false, options
+)
+end
+@en "UpdateMany"
+@fa "به‌روزرسانی همه"
+pub func UpdateMany(filter: bson.Doc, update: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, update, true, false, bson.Doc {}
+)
+end
+@en "UpdateMany"
+@fa "به‌روزرسانی همه"
+pub func UpdateMany(filter: bson.Doc, update: bson.Doc, options: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, update, true, false, options
+)
+end
+@en "ReplaceOne"
+@fa "جایگزینی یکی"
+pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, replacement, false, true, bson.Doc {}
+)
+end
+@en "ReplaceOne"
+@fa "جایگزینی یکی"
+pub func ReplaceOne(filter: bson.Doc, replacement: bson.Doc, options: bson.Doc): Result:
+ret _update(
+this.handle as _Ns*, filter, replacement, false, true, options
+)
+end
+@en "DeleteOne"
+@fa "حذف یکی"
+pub func DeleteOne(filter: bson.Doc): Result:
+ret _delete(this.handle as _Ns*, filter, 1, bson.Doc {})
+end
+@en "DeleteOne"
+@fa "حذف یکی"
+pub func DeleteOne(filter: bson.Doc, options: bson.Doc): Result:
+ret _delete(this.handle as _Ns*, filter, 1, options)
+end
+@en "DeleteMany"
+@fa "حذف همه"
+pub func DeleteMany(filter: bson.Doc): Result:
+ret _delete(this.handle as _Ns*, filter, 0, bson.Doc {})
+end
+@en "DeleteMany"
+@fa "حذف همه"
+pub func DeleteMany(filter: bson.Doc, options: bson.Doc): Result:
+ret _delete(this.handle as _Ns*, filter, 0, options)
+end
+@en "FindOneAndUpdate"
+@fa "بیاب یکی به‌روزرسانی"
+pub func FindOneAndUpdate(filter: bson.Doc, update: bson.Doc): bson.Doc:
+ret this.FindOneAndUpdate(filter, update, bson.Doc {})
+end
+@en "FindOneAndUpdate"
+@fa "بیاب یکی به‌روزرسانی"
+pub func FindOneAndUpdate(filter: bson.Doc, update: bson.Doc, options: bson.Doc): bson.Doc:
+ret _modify(this.handle as _Ns*, filter, update, false, options)
+end
+@en "FindOneAndReplace"
+@fa "بیاب یکی جایگزینی"
+pub func FindOneAndReplace(filter: bson.Doc, replacement: bson.Doc): bson.Doc:
+ret this.FindOneAndReplace(filter, replacement, bson.Doc {})
+end
+@en "FindOneAndReplace"
+@fa "بیاب یکی جایگزینی"
+pub func FindOneAndReplace(filter: bson.Doc, replacement: bson.Doc, options: bson.Doc): bson.Doc:
+ret _modify(this.handle as _Ns*, filter, replacement, true, options)
+end
+@en "FindOneAndDelete"
+@fa "بیاب یکی حذف"
+pub func FindOneAndDelete(filter: bson.Doc): bson.Doc:
+ret this.FindOneAndDelete(filter, bson.Doc {})
+end
+@en "FindOneAndDelete"
+@fa "بیاب یکی حذف"
+pub func FindOneAndDelete(filter: bson.Doc, options: bson.Doc): bson.Doc:
+ns := this.handle as _Ns*
+if not _usable(ns[0].client as _Client*, filter, "filter"): ret bson.New() end
+command := bson.New().Add("findAndModify", ns[0].coll)
+command.Add("query", filter).Add("remove", true)
+ret _find_and_modify(ns, command, options)
+end
+@en "CountDocuments"
+@fa "شمارش سندها"
+pub func CountDocuments(filter: bson.Doc): i64:
+ret _count_matching(this.handle as _Ns*, filter)
+end
+@en "EstimatedCount"
+@fa "شمارش تقریبی"
+pub func EstimatedCount(): i64:
+ns := this.handle as _Ns*
+client := ns[0].client as _Client*
+if not _run(client, ns[0].db, bson.New().Add("count", ns[0].coll)): ret -1 end
+ret client[0].reply.Get("n").AsLong()
+end
+@en "Distinct"
+@fa "مقدارهای یکتا"
+pub func Distinct(field: str, filter: bson.Doc): bson.Doc:
+ns := this.handle as _Ns*
+client := ns[0].client as _Client*
+if not _usable(client, filter, "filter"): ret bson.NewArray() end
+command := bson.New().Add("distinct", ns[0].coll).Add("key", field).Add("query", filter)
+if not _run(client, ns[0].db, command): ret bson.NewArray() end
+ret client[0].reply.Get("values").AsDoc()
+end
+@en "Aggregate"
+@fa "تجمیع"
+pub func Aggregate(pipeline: bson.Doc): Cursor:
+ret _aggregate(this.handle as _Ns*, pipeline, bson.Doc {})
+end
+@en "Aggregate"
+@fa "تجمیع"
+pub func Aggregate(pipeline: bson.Doc, options: bson.Doc): Cursor:
+ret _aggregate(this.handle as _Ns*, pipeline, options)
+end
+@en "CreateIndex"
+@fa "ساخت نمایه"
+pub func CreateIndex(keys: bson.Doc): bool:
+ret this.CreateIndex(keys, bson.Doc {})
+end
+@en "CreateIndex"
+@fa "ساخت نمایه"
+pub func CreateIndex(keys: bson.Doc, options: bson.Doc): bool:
+ns := this.handle as _Ns*
+client := ns[0].client as _Client*
+if not _usable(client, keys, "keys") or not _usable_options(client, options): ret false end
+index := bson.New().Add("key", keys)
+defer index.Free()
+_merge(index, options)
+if not index.Has("name"):
+name := _index_name(keys)
+index.Add("name", name)
+_drop(name)
+end
+command := bson.New().Add("createIndexes", ns[0].coll)
+command.OpenArray("indexes").Push(index).Close()
+ret _run(ns[0].client as _Client*, ns[0].db, command)
+end
+@en "ListIndexes"
+@fa "فهرست نمایه‌ها"
+pub func ListIndexes(): Cursor:
+ns := this.handle as _Ns*
+command := bson.New().Add("listIndexes", ns[0].coll)
+ret _cursor(
+ns[0].client as _Client*, ns[0].db, ns[0].coll, command, 0 as i64
+)
+end
+@en "DropIndex"
+@fa "حذف نمایه"
+pub func DropIndex(name: str): bool:
+ns := this.handle as _Ns*
+command := bson.New().Add("dropIndexes", ns[0].coll).Add("index", name)
+ret _run(ns[0].client as _Client*, ns[0].db, command)
+end
+@en "Drop"
+@fa "حذف"
+pub func Drop(): bool:
+ns := this.handle as _Ns*
+client := ns[0].client as _Client*
+if _run(client, ns[0].db, bson.New().Add("drop", ns[0].coll)): ret true end
+if client[0].fault.code != 26: ret false end
+_clear_fault(client[0].fault)
+ret true
+end
+@en "Rename"
+@fa "تغییر نام"
+pub func Rename(name: str): bool:
+ns := this.handle as _Ns*
+command := bson.New().Add("renameCollection", ns[0].db + "." + ns[0].coll)
+command.Add("to", ns[0].db + "." + name)
+ret _run(ns[0].client as _Client*, "admin", command)
+end
+@en "Batch"
+@fa "دسته‌ای"
+pub func Batch(): Bulk:
+ret _bulk(this.handle)
+end
+end
+func _is_statement_option(key: str): bool:
+ret key == "upsert" or key == "arrayFilters" or key == "collation" or key == "hint" or key == "sort"
+end
+func _split_options(command: bson.Doc, statement: bson.Doc, options: bson.Doc):
+if options.handle == null: ret end
+mut fields := options.Walk()
+until fields.Next():
+key := fields.Key()
+if _is_statement_option(key):
+statement.Add(key, fields.Current())
+else:
+command.Add(key, fields.Current())
+end
+end
+end
+func _with_id(document: bson.Doc, id &: bson.ObjectId): bson.Doc:
+existing := document.Get("_id")
+if existing.Exists():
+id = existing.AsObjectId()
+ret document.Clone()
+end
+id = bson.NewObjectId()
+out := bson.New().Add("_id", id)
+_merge(out, document)
+ret out
+end
+func _write(ns: _Ns*, command: bson.Doc, result &: Result): bool:
+client := ns[0].client as _Client*
+result.ok = _run(client, ns[0].db, command)
+ret result.ok
+end
+func _operators(update: bson.Doc): bool:
+if update.IsArray(): ret true end
+mut fields := update.Walk()
+if not fields.Next(): ret false end
+key := fields.Key()
+defer mem.Free(key as void*)
+ret str.StartsWith(key, "$")
+end
+func _plain_fields(document: bson.Doc): bool:
+if document.IsArray(): ret false end
+mut fields := document.Walk()
+until fields.Next():
+key := fields.Key()
+operator := str.StartsWith(key, "$")
+mem.Free(key as void*)
+if operator: ret false end
+end
+ret true
+end
+func _changes(client: _Client*, filter: bson.Doc, update: bson.Doc, replace: bool): bool:
+if not _usable(client, filter, "filter"): ret false end
+if not _usable(client, update, replace ? "replacement" : "update"): ret false end
+if replace and not _plain_fields(update):
+_fail(client[0].fault, "a replacement cannot use update operators such as $set")
+ret false
+end
+if not replace and not _operators(update):
+_fail(client[0].fault, "an update needs operators such as $set; use ReplaceOne to replace")
+ret false
+end
+ret true
+end
+func _update(
+ns: _Ns*, filter: bson.Doc, update: bson.Doc, multi: bool, replace: bool, options: bson.Doc
+): Result:
+checked := ns[0].client as _Client*
+if not _changes(checked, filter, update, replace) or not _usable_options(checked, options):
+ret Result {}
+end
+command := bson.New().Add("update", ns[0].coll)
+statement := bson.New().Add("q", filter).Add("u", update).Add("multi", multi)
+defer statement.Free()
+_split_options(command, statement, options)
+command.OpenArray("updates").Push(statement).Close()
+mut result := Result {}
+_write(ns, command, result)
+client := ns[0].client as _Client*
+mut added := client[0].reply.Get("upserted").Walk()
+until added.Next():
+result.upserted++
+result.id = added.Current().Get("_id").AsObjectId()
+end
+result.matched = client[0].reply.Get("n").AsInt() - result.upserted
+result.modified = client[0].reply.Get("nModified").AsInt()
+ret result
+end
+func _delete(ns: _Ns*, filter: bson.Doc, limit: int, options: bson.Doc): Result:
+checked := ns[0].client as _Client*
+if not _usable(checked, filter, "filter") or not _usable_options(checked, options):
+ret Result {}
+end
+command := bson.New().Add("delete", ns[0].coll)
+statement := bson.New().Add("q", filter).Add("limit", limit)
+defer statement.Free()
+_split_options(command, statement, options)
+command.OpenArray("deletes").Push(statement).Close()
+mut result := Result {}
+_write(ns, command, result)
+client := ns[0].client as _Client*
+result.deleted = client[0].reply.Get("n").AsInt()
+ret result
+end
+func _find_command(ns: _Ns*, filter: bson.Doc, options: bson.Doc): Cursor:
+checked := ns[0].client as _Client*
+if not _usable(checked, filter, "filter") or not _usable_options(checked, options):
+ret _failed_cursor(checked)
+end
+command := bson.New().Add("find", ns[0].coll).Add("filter", filter)
+_merge(command, options)
+mut batch := 0 as i64
+if options.handle != null: batch = options.Get("batchSize").AsLong() end
+out := _cursor(
+checked, ns[0].db, ns[0].coll, command, batch
+)
+if options.handle != null and options.Get("tailable").AsBool(): _tail(out) end
+ret out
+end
+func _first(ns: _Ns*, filter: bson.Doc, options: bson.Doc): bson.Doc:
+checked := ns[0].client as _Client*
+if not _usable(checked, filter, "filter") or not _usable_options(checked, options):
+ret bson.New()
+end
+command := bson.New().Add("find", ns[0].coll).Add("filter", filter)
+command.Add("limit", 1).Add("singleBatch", true)
+_merge(command, options)
+client := ns[0].client as _Client*
+if not _run(client, ns[0].db, command): ret bson.New() end
+found := client[0].reply.Get("cursor.firstBatch.0")
+if not found.Exists(): ret bson.New() end
+ret found.AsDoc()
+end
+func _find_and_modify(ns: _Ns*, command: bson.Doc, options: bson.Doc): bson.Doc:
+client := ns[0].client as _Client*
+if not _usable_options(client, options):
+command.Free()
+ret bson.New()
+end
+_merge(command, options)
+if not _run(client, ns[0].db, command): ret bson.New() end
+found := client[0].reply.Get("value")
+if not found.Exists() or found.IsNull(): ret bson.New() end
+ret found.AsDoc()
+end
+func _modify(
+ns: _Ns*, filter: bson.Doc, update: bson.Doc, replace: bool, options: bson.Doc
+): bson.Doc:
+if not _changes(ns[0].client as _Client*, filter, update, replace): ret bson.New() end
+command := bson.New().Add("findAndModify", ns[0].coll)
+command.Add("query", filter).Add("update", update)
+ret _find_and_modify(ns, command, options)
+end
+func _aggregate(ns: _Ns*, pipeline: bson.Doc, options: bson.Doc): Cursor:
+checked := ns[0].client as _Client*
+if not _usable(checked, pipeline, "pipeline") or not _usable_options(checked, options):
+ret _failed_cursor(checked)
+end
+command := bson.New().Add("aggregate", ns[0].coll).Add("pipeline", pipeline)
+mut batch := 0 as i64
+if options.handle != null:
+mut fields := options.Walk()
+until fields.Next():
+key := fields.Key()
+if key == "batchSize":
+batch = fields.Current().AsLong()
+else:
+command.Add(key, fields.Current())
+end
+end
+end
+command.Open("cursor")
+if batch > 0: command.Add("batchSize", batch) end
+command.Close()
+ret _cursor(
+ns[0].client as _Client*, ns[0].db, ns[0].coll, command, batch
+)
+end
+func _count_matching(ns: _Ns*, filter: bson.Doc): i64:
+if not _usable(ns[0].client as _Client*, filter, "filter"): ret -1 end
+command := bson.New().Add("aggregate", ns[0].coll)
+command.OpenArray("pipeline")
+command.OpenItem().Add("$match", filter).Close()
+command.OpenItem().Open("$group").Add("_id", 1)
+command.Open("n").Add("$sum", 1).Close().Close().Close()
+command.Close()
+command.Open("cursor").Close()
+client := ns[0].client as _Client*
+if not _run(client, ns[0].db, command): ret -1 end
+ret client[0].reply.Get("cursor.firstBatch.0.n").AsLong()
+end
+func _index_name(keys: bson.Doc): str:
+mut name := ""
+mut fields := keys.Walk()
+until fields.Next():
+if name.Len() > 0: name += "_" end
+value := fields.Current()
+direction := value.IsNumber() ? str.FromInt(value.AsLong()) : value.AsString()
+name += fields.Key() + "_" + direction
+end
+ret name
+end
+package mongodb
+import mem
+import str
+import encoding.bson
+struct _Fault:
+pub failed: bool = false
+pub code: int = 0
+pub message: str = ""
+pub name: str = ""
+pub labels: str = ""
+end
+func _no_docs(): Vector<bson.Doc>:
+ret Vector {}
+end
+func _keep(text: str): str:
+if text.Len() == 0: ret "" end
+ret str.Clone(text)
+end
+func _taken(text: str): str:
+if text.Len() > 0: ret text end
+mem.Free(text as void*)
+ret ""
+end
+func _drop(text: str):
+if text.Len() > 0: mem.Free(text as void*) end
+end
+func _clear_fault(f &: _Fault):
+_drop(f.message)
+_drop(f.name)
+_drop(f.labels)
+f.failed = false
+f.code = 0
+f.message = ""
+f.name = ""
+f.labels = ""
+end
+func _copy_fault(target &: _Fault, from &: _Fault):
+message := _keep(from.message)
+name := _keep(from.name)
+labels := _keep(from.labels)
+failed := from.failed
+code := from.code
+_clear_fault(target)
+target.failed = failed
+target.code = code
+target.message = message
+target.name = name
+target.labels = labels
+end
+func _fail(f &: _Fault, message: str):
+kept := _keep(message)
+_clear_fault(f)
+f.failed = true
+f.message = kept
+end
+func _join_labels(list: bson.Value): str:
+mut out := ""
+mut items := list.Walk()
+until items.Next():
+label := items.Current().AsString()
+joined := out + "," + label
+_drop(label)
+_drop(out)
+out = joined
+end
+if out.Len() == 0: ret "" end
+closed := out + ","
+_drop(out)
+ret closed
+end
+func _take_fault(f &: _Fault, detail: bson.Value):
+f.failed = true
+f.code = detail.Get("code").AsInt()
+f.message = _taken(detail.Get("errmsg").AsString())
+f.name = _taken(detail.Get("codeName").AsString())
+end
+func _inspect(reply: bson.Doc, f &: _Fault):
+_clear_fault(f)
+f.labels = _join_labels(reply.Get("errorLabels"))
+if reply.Get("ok").AsDouble() != 1.0:
+f.failed = true
+f.code = reply.Get("code").AsInt()
+f.message = _taken(reply.Get("errmsg").AsString())
+f.name = _taken(reply.Get("codeName").AsString())
+ret
+end
+rejected := reply.Get("writeErrors.0")
+if rejected.Exists():
+_take_fault(f, rejected)
+ret
+end
+concern := reply.Get("writeConcernError")
+if concern.Exists(): _take_fault(f, concern) end
+end
+func _round_trip(
+c: _Conn*,
+db: str,
+command: bson.Doc,
+sequence: str,
+docs &: Vector<bson.Doc>,
+first: int,
+count: int,
+reply &: bson.Doc,
+f &: _Fault
+): bool:
+command.Add("$db", db)
+if not command.Ok():
+why := command.Error()
+_fail(f, why)
+_drop(why)
+ret false
+end
+if not _send(
+c, command, sequence, docs, first, count
+):
+_fail(f, c[0].err)
+ret false
+end
+if not _receive(c, reply):
+_fail(f, c[0].err)
+ret false
+end
+_inspect(reply, f)
+ret true
+end
+package mongodb
+import mem
+import str
+import encoding.bson
+struct _Cursor:
+pub client: void* = null
+pub db: str = ""
+pub coll: str = ""
+pub id: i64 = 0
+pub batch_size: i64 = 0
+pub tailable: bool = false
+pub reply: bson.Doc = bson.Doc {}
+pub items: bson.Walker = bson.Walker {}
+pub current: bson.Value = bson.Value {}
+pub fault: _Fault = _Fault {}
+end
+@en "Cursor"
+@fa "مکان‌نما"
+pub struct Cursor:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Next"
+@fa "بعدی"
+pub func Next(): bool:
+state := this.handle as _Cursor*
+if state == null: ret false end
+until true:
+if state[0].items.Next():
+state[0].current = state[0].items.Current()
+ret true
+end
+if state[0].id == 0 or not _fetch_more(state): break end
+if state[0].tailable and state[0].reply.Get("cursor.nextBatch").Len() == 0: break end
+end
+state[0].current = bson.Value {}
+ret false
+end
+@en "Current"
+@fa "جاری"
+pub func Current(): bson.Value:
+state := this.handle as _Cursor*
+if state == null: ret bson.Value {} end
+ret state[0].current
+end
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+state := this.handle as _Cursor*
+ret state != null and not state[0].fault.failed
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+state := this.handle as _Cursor*
+if state == null: ret str.Clone("the cursor is closed") end
+ret str.Clone(state[0].fault.message)
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+state := this.handle as _Cursor*
+if state == null: ret end
+if state[0].id != 0:
+command := bson.New().Add("killCursors", state[0].coll)
+command.OpenArray("cursors").Push(state[0].id).Close()
+_run(state[0].client as _Client*, state[0].db, command)
+end
+state[0].reply.Free()
+_clear_fault(state[0].fault)
+mem.Free(state[0].db as void*)
+mem.Free(state[0].coll as void*)
+mem.Free(this.handle)
+this.handle = null
+end
+end
+func _load_batch(state: _Cursor*, path: str):
+client := state[0].client as _Client*
+state[0].reply.Free()
+state[0].reply = _answer(client)
+state[0].id = state[0].reply.Get("cursor.id").AsLong()
+state[0].items = state[0].reply.Get(path).Walk()
+state[0].current = bson.Value {}
+end
+func _cursor(
+client: _Client*, db: str, coll: str, command: bson.Doc, batch_size: i64
+): Cursor:
+state := mem.AllocateZeroed(size(_Cursor) as u64) as _Cursor*
+state[0] = _Cursor {
+client = client as void*,
+db = str.Clone(db),
+coll = str.Clone(coll),
+batch_size = batch_size
+}
+if _run(client, db, command):
+_load_batch(state, "cursor.firstBatch")
+else:
+_copy_fault(state[0].fault, client[0].fault)
+end
+ret Cursor { handle = state as void* }
+end
+func _fetch_more(state: _Cursor*): bool:
+client := state[0].client as _Client*
+command := bson.New().Add("getMore", state[0].id).Add("collection", state[0].coll)
+if state[0].batch_size > 0: command.Add("batchSize", state[0].batch_size) end
+if not _run(client, state[0].db, command):
+_copy_fault(state[0].fault, client[0].fault)
+state[0].id = 0
+ret false
+end
+_load_batch(state, "cursor.nextBatch")
+ret true
+end
+func _failed_cursor(client: _Client*): Cursor:
+state := mem.AllocateZeroed(size(_Cursor) as u64) as _Cursor*
+state[0] = _Cursor { client = client as void*, db = str.Clone(""), coll = str.Clone("") }
+_copy_fault(state[0].fault, client[0].fault)
+ret Cursor { handle = state as void* }
+end
+func _tail(cursor: Cursor):
+state := cursor.handle as _Cursor*
+state[0].tailable = true
+end
+@en "mongodb"
+@fa "مونگو"
+package mongodb
+import str
+import encoding.bson
+@en "Database"
+@fa "پایگاه‌داده"
+pub struct Database:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Name"
+@fa "نام"
+pub func Name(): str:
+ns := this.handle as _Ns*
+ret str.Clone(ns[0].db)
+end
+@en "Coll"
+@fa "مجموعه"
+pub func Coll(name: str): Collection:
+ns := this.handle as _Ns*
+ret Collection { handle = _cell(ns[0].client as _Client*, ns[0].db, name) }
+end
+@en "RunCommand"
+@fa "اجرای فرمان"
+pub func RunCommand(command: bson.Doc): bson.Doc:
+ns := this.handle as _Ns*
+ret _raw_command(ns[0].client as _Client*, ns[0].db, command)
+end
+@en "ListCollectionNames"
+@fa "نام مجموعه‌ها"
+pub func ListCollectionNames(): Vector<str>:
+ns := this.handle as _Ns*
+client := ns[0].client as _Client*
+command := bson.New().Add("listCollections", 1).Add("nameOnly", true)
+command.Open("cursor").Close()
+mut out := Vector {} as Vector<str>
+cursor := _cursor(
+client, ns[0].db, "$cmd.listCollections", command, 0 as i64
+)
+until cursor.Next():
+out.Push(cursor.Current().Get("name").AsString())
+end
+cursor.Close()
+ret out
+end
+@en "CreateCollection"
+@fa "ساخت مجموعه"
+pub func CreateCollection(name: str): bool:
+ns := this.handle as _Ns*
+ret _run(ns[0].client as _Client*, ns[0].db, bson.New().Add("create", name))
+end
+@en "CreateCollection"
+@fa "ساخت مجموعه"
+pub func CreateCollection(name: str, options: bson.Doc): bool:
+ns := this.handle as _Ns*
+if not _usable_options(ns[0].client as _Client*, options): ret false end
+command := bson.New().Add("create", name)
+_merge(command, options)
+ret _run(ns[0].client as _Client*, ns[0].db, command)
+end
+@en "Drop"
+@fa "حذف"
+pub func Drop(): bool:
+ns := this.handle as _Ns*
+ret _run(ns[0].client as _Client*, ns[0].db, bson.New().Add("dropDatabase", 1))
+end
+end
+package mongodb
+import mem
+import str
+import conv
+import tls
+import net.internal.rawsock
+import encoding.bson
+const _OP_MSG := 2013
+struct _Conn:
+pub fd: i64 = -1
+pub use_tls: bool = false
+pub tc: tls.Conn = tls.Conn {}
+pub open: bool = false
+pub err: str = ""
+pub host: str = ""
+pub request: i64 = 0
+pub wire: int = 0
+pub max_doc: i64 = 16777216
+pub max_message: i64 = 48000000
+pub max_batch: int = 100000
+end
+func _set32(p: u8*, at: i64, v: i64):
+p[at] = (v & 255) as u8
+p[at + 1] = ((v >> 8) & 255) as u8
+p[at + 2] = ((v >> 16) & 255) as u8
+p[at + 3] = ((v >> 24) & 255) as u8
+end
+func _get32(p: u8*, at: i64): i64:
+v := (p[at] as i64) | ((p[at + 1] as i64) << 8) | ((p[at + 2] as i64) << 16) | ((p[at + 3] as i64) << 24)
+if v >= 2147483648: ret v - 4294967296 end
+ret v
+end
+func _split_host(address: str, host &: str, port &: int):
+mut colon := -1
+n := address.Len()
+repeat n in i:
+if address.Substr(i, 1) == ":": colon = i end
+end
+host = address.Substr(0, colon)
+port = conv.ParseIntOr(address.Substr(colon + 1, n - colon - 1), 27017 as i64) as int
+if str.StartsWith(host, "[") and str.EndsWith(host, "]"):
+host = host.Substr(1, host.Len() - 2)
+end
+end
+func _broken(c: _Conn*, message: str):
+if c[0].open or c[0].err.Len() == 0:
+_drop(c[0].err)
+c[0].err = _keep(message)
+end
+c[0].open = false
+end
+func _dial(address: str, o &: _Options): _Conn*:
+c := mem.AllocateZeroed(size(_Conn) as u64) as _Conn*
+c[0] = _Conn {}
+mut host := ""
+mut port := 0
+_split_host(address, host, port)
+sock := rawsock.ConnectTimeout(host, port, o.connect_ms)
+if not rawsock.Ok(sock):
+c[0].err = "could not connect to " + address
+mem.Free(host as void*)
+ret c
+end
+c[0].host = host
+c[0].fd = sock.fd
+rawsock.SetTimeout(sock, o.connect_ms)
+if o.tls:
+mut cfg := tls.NewConfig(host)
+cfg.ca_file = o.ca_file
+cfg.insecure_skip_verify = o.insecure
+cfg.skip_hostname_check = o.any_host_name
+cfg.handshake_timeout_ms = o.connect_ms
+c[0].tc = tls.WrapClient(sock.fd, cfg)
+c[0].use_tls = true
+if not tls.ConnOk(c[0].tc):
+why := tls.ConnError(c[0].tc)
+c[0].err = "TLS handshake with " + address + " failed: " + why
+_drop(why)
+ret c
+end
+end
+c[0].open = true
+ret c
+end
+func _hang_up(c: _Conn*):
+if c == null: ret end
+if c[0].use_tls:
+tls.Close(c[0].tc)
+tls.FreeError(c[0].tc)
+end
+if c[0].fd >= 0: rawsock.Close(rawsock.FromFd(c[0].fd)) end
+_drop(c[0].err)
+_drop(c[0].host)
+mem.Free(c as void*)
+end
+func _write_all(c: _Conn*, p: void*, n: int): bool:
+mut sent := 0
+if c[0].use_tls:
+sent = tls.WriteBytes(c[0].tc, p, n)
+else:
+sent = rawsock.SendBytes(rawsock.FromFd(c[0].fd), p, n)
+end
+if sent != n:
+_broken(c, "could not send to the server")
+ret false
+end
+ret true
+end
+func _read_all(c: _Conn*, p: u8*, n: i64): bool:
+mut got := 0 as i64
+until got < n:
+dst := (p as i64 + got) as void*
+room := (n - got) as int
+mut r := 0
+if c[0].use_tls:
+r = tls.ReadBytes(c[0].tc, dst, room)
+else:
+r = rawsock.RecvBytes(rawsock.FromFd(c[0].fd), dst, room)
+end
+if r <= 0:
+_broken(
+c,
+r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
+)
+ret false
+end
+got += r as i64
+end
+ret true
+end
+func _send(
+c: _Conn*, body: bson.Doc, name: str, docs &: Vector<bson.Doc>, first: int, count: int
+): bool:
+mut sequence := 0 as i64
+if count > 0:
+sequence = 4 + name.Len() as i64 + 1
+repeat count in i:
+sequence += docs.Get(first + i).Size() as i64
+end
+end
+mut total := 16 + 4 + 1 + body.Size() as i64
+if count > 0: total += 1 + sequence end
+if total > c[0].max_message:
+c[0].err = _keep("the command is larger than the server's message limit")
+ret false
+end
+buf := mem.Allocate(total as u64) as u8*
+defer mem.Free(buf as void*)
+c[0].request = (c[0].request + 1) % 1000000000
+_set32(buf, 0, total)
+_set32(buf, 4, c[0].request)
+_set32(buf, 8, 0)
+_set32(buf, 12, _OP_MSG as i64)
+_set32(buf, 16, 0)
+buf[20] = 0 as u8
+mut at := 21 as i64
+mem.Copy((buf as i64 + at) as void*, body.Data(), body.Size() as u64)
+at += body.Size() as i64
+if count > 0:
+buf[at] = 1 as u8
+at++
+_set32(buf, at, sequence)
+at += 4
+mem.Copy((buf as i64 + at) as void*, name as void*, name.Len() as u64)
+at += name.Len() as i64
+buf[at] = 0 as u8
+at++
+repeat count in i:
+doc := docs.Get(first + i)
+mem.Copy((buf as i64 + at) as void*, doc.Data(), doc.Size() as u64)
+at += doc.Size() as i64
+end
+end
+ret _write_all(c, buf as void*, total as int)
+end
+func _receive(c: _Conn*, reply &: bson.Doc): bool:
+header := mem.Allocate(16 as u64) as u8*
+defer mem.Free(header as void*)
+if not _read_all(c, header, 16): ret false end
+total := _get32(header, 0)
+answered := _get32(header, 8)
+if total < 26 or total > c[0].max_message + 16384 or _get32(header, 12) != _OP_MSG as i64:
+_broken(c, "the server sent a message this driver cannot read")
+ret false
+end
+if answered != c[0].request:
+_broken(c, "the server answered a different request")
+ret false
+end
+rest := total - 16
+body := mem.Allocate(rest as u64) as u8*
+defer mem.Free(body as void*)
+if not _read_all(c, body, rest): ret false end
+size := _get32(body, 5)
+if body[4] != 0 as u8 or size < 5 or size > rest - 5:
+_broken(c, "the server sent a malformed reply")
+ret false
+end
+reply = bson.FromBytes((body as i64 + 5) as void*, size as int)
+if not reply.Ok():
+reply.Free()
+reply = bson.Doc {}
+_broken(c, "the server sent an invalid BSON document")
+ret false
+end
+ret true
+end
+package mongodb
+import str
+import conv
+import encoding
+struct _Options:
+pub hosts: Vector<str> = Vector {} as Vector<str>
+pub user: str = ""
+pub password: str = ""
+pub database: str = ""
+pub auth_source: str = ""
+pub mechanism: str = ""
+pub tls: bool = false
+pub ca_file: str = ""
+pub insecure: bool = false
+pub any_host_name: bool = false
+pub app_name: str = ""
+pub replica_set: str = ""
+pub direct: bool = false
+pub connect_ms: int = 10000
+pub socket_ms: int = 0
+pub selection_ms: int = 30000
+pub read_preference: str = ""
+pub read_concern: str = ""
+pub write_w: str = ""
+pub journal: str = ""
+pub wtimeout_ms: int = 0
+pub retry_writes: bool = true
+pub retry_reads: bool = true
+end
+func _decode(text: str, problem &: str): str:
+if not str.Contains(text, "%"): ret str.Clone(text) end
+try:
+ret try encoding.URLDecode(text)
+catch _error:
+problem = "bad percent escape in the connection string"
+end
+ret str.Clone("")
+end
+func _find(text: str, c: str, from: int): int:
+n := text.Len()
+mut i := from
+until i < n:
+if text.Substr(i, 1) == c: ret i end
+i++
+end
+ret -1
+end
+func _find_last(text: str, c: str): int:
+mut i := text.Len() - 1
+until i >= 0:
+if text.Substr(i, 1) == c: ret i end
+i--
+end
+ret -1
+end
+func _parse_bool(value: str, key: str, problem &: str): bool:
+if str.EqualFold(value, "true"): ret true end
+if not str.EqualFold(value, "false"): problem = "option " + key + " must be true or false" end
+ret false
+end
+func _parse_ms(value: str, key: str, problem &: str): int:
+n := conv.ParseIntOr(value, -1 as i64)
+if n < 0 or n > 2147483647: problem = "option " + key + " must be a number of milliseconds" end
+ret n as int
+end
+func _set_option(o &: _Options, key: str, value: str, problem &: str):
+lower := str.Lower(key)
+switch lower:
+"replicaset":
+o.replica_set = str.Clone(value)
+break
+end
+"authsource":
+o.auth_source = str.Clone(value)
+break
+end
+"authmechanism":
+o.mechanism = str.Clone(value)
+break
+end
+"tls", "ssl":
+o.tls = _parse_bool(value, key, problem)
+break
+end
+"tlscafile":
+o.ca_file = str.Clone(value)
+break
+end
+"tlsinsecure":
+o.insecure = _parse_bool(value, key, problem)
+o.any_host_name = o.insecure
+break
+end
+"tlsallowinvalidcertificates":
+o.insecure = _parse_bool(value, key, problem)
+break
+end
+"tlsallowinvalidhostnames":
+o.any_host_name = _parse_bool(value, key, problem)
+break
+end
+"appname":
+o.app_name = str.Clone(value)
+break
+end
+"directconnection":
+o.direct = _parse_bool(value, key, problem)
+break
+end
+"connecttimeoutms":
+o.connect_ms = _parse_ms(value, key, problem)
+break
+end
+"sockettimeoutms":
+o.socket_ms = _parse_ms(value, key, problem)
+break
+end
+"serverselectiontimeoutms":
+o.selection_ms = _parse_ms(value, key, problem)
+break
+end
+"readpreference":
+o.read_preference = str.Clone(value)
+break
+end
+"readconcernlevel":
+o.read_concern = str.Clone(value)
+break
+end
+"w":
+o.write_w = str.Clone(value)
+break
+end
+"journal":
+o.journal = str.Clone(value)
+_flag := _parse_bool(value, key, problem)
+break
+end
+"wtimeoutms":
+o.wtimeout_ms = _parse_ms(value, key, problem)
+break
+end
+"retrywrites":
+o.retry_writes = _parse_bool(value, key, problem)
+break
+end
+"retryreads":
+o.retry_reads = _parse_bool(value, key, problem)
+break
+end
+end
+end
+func _add_host(o &: _Options, host: str, problem &: str):
+if host.Len() == 0:
+problem = "empty host name in the connection string"
+ret
+end
+colon := _find_last(host, ":")
+bracket := _find_last(host, "]")
+if colon < 0 or colon < bracket:
+o.hosts.Push(host + ":27017")
+ret
+end
+port := conv.ParseIntOr(host.Substr(colon + 1, host.Len() - colon - 1), 0 as i64)
+if port < 1 or port > 65535:
+problem = "bad port in the connection string"
+ret
+end
+o.hosts.Push(str.Clone(host))
+end
+func _parse_query(o &: _Options, query: str, problem &: str):
+parts := query.Split("&")
+each part in parts:
+sep := _find(part, "=", 0)
+if sep > 0:
+value := _decode(part.Substr(sep + 1, part.Len() - sep - 1), problem)
+_set_option(o, part.Substr(0, sep), value, problem)
+else part.Len() > 0:
+problem = "option without a value: " + part
+end
+end
+end
+func _parse_uri(uri: str, o &: _Options, problem &: str):
+mut prefix := "mongodb://"
+if str.StartsWith(uri, "mongodb+srv://"):
+problem = "mongodb+srv is not supported yet; list the hosts instead"
+ret
+end
+if not str.StartsWith(uri, prefix):
+problem = "the connection string must start with mongodb://"
+ret
+end
+mut rest := uri.Substr(prefix.Len(), uri.Len() - prefix.Len())
+mut query := ""
+question := _find(rest, "?", 0)
+if question >= 0:
+query = rest.Substr(question + 1, rest.Len() - question - 1)
+rest = rest.Substr(0, question)
+end
+at := _find_last(rest, "@")
+if at >= 0:
+credentials := rest.Substr(0, at)
+rest = rest.Substr(at + 1, rest.Len() - at - 1)
+colon := _find(credentials, ":", 0)
+if colon >= 0:
+o.user = _decode(credentials.Substr(0, colon), problem)
+o.password = _decode(
+credentials.Substr(colon + 1, credentials.Len() - colon - 1), problem
+)
+else:
+o.user = _decode(credentials, problem)
+end
+end
+slash := _find(rest, "/", 0)
+if slash >= 0:
+o.database = _decode(rest.Substr(slash + 1, rest.Len() - slash - 1), problem)
+rest = rest.Substr(0, slash)
+end
+hosts := rest.Split(",")
+each host in hosts:
+_add_host(o, host, problem)
+end
+_parse_query(o, query, problem)
+if o.auth_source.Len() == 0:
+external := o.mechanism == "PLAIN" or o.mechanism == "MONGODB-X509"
+mut source := o.database
+if source.Len() == 0: source = "admin" end
+o.auth_source = external ? str.Clone("$external") : str.Clone(source)
+end
+if o.mechanism.Len() > 0 and o.user.Len() == 0:
+problem = "authMechanism needs a user name in the connection string"
+end
+if o.direct and o.hosts.Len() > 1: problem = "directConnection needs exactly one host" end
+end
 package mysql
 if SALAM_DB_MOCK:
 extern:

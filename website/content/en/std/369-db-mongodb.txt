@@ -9,7 +9,7 @@ pkg.intro <<
 <p>This package talks to MongoDB directly: it implements the MongoDB wire protocol in Salam itself, so it needs no <code>libmongoc</code> or any other outside library. Documents are built and read with <a href="/std/encoding/bson/"><code>encoding.bson</code></a>.</p>
 <p>Documents returned to you, such as by <code>FindOne</code>, are yours to <code>Free</code>. Databases and collections are only names and need no freeing.</p>
 
-<h2 id="tutorial">Tutorial: a bookshop in eleven steps</h2>
+<h2 id="tutorial">Tutorial: a bookshop in thirteen steps</h2>
 <p>The steps below keep the books of a small shop. Each step is a complete program, and the output under it is what it printed against a real MongoDB 8.0. Run them in order, because each step uses the data the earlier ones left behind.</p>
 <p>First start a server. With Docker that is one command:</p>
 <pre class="code" dir="ltr"><code>docker run -d --name bookshop-mongo -p 27017:27017 mongo:8.0</code></pre>
@@ -69,6 +69,14 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <p>A <em>transaction</em> makes several writes happen together or not at all. Here an order is recorded and a book is taken from the stock; when there is no book left, the order must disappear too. <code>WithTransaction</code> runs a function inside a transaction: return <code>true</code> to commit and <code>false</code> to abort. Transactions need the replica set of the previous step.</p>
 {{example.db-mongodb-transaction}}
 
+<h2 id="watch">12. Watching changes</h2>
+<p>A <em>change stream</em> tells a program what others write, as they write it: a new order, a sold book. <code>Watch</code> opens one on a collection, and <code>Next</code> waits for the next change. The <em>resume token</em> says how far the stream has come, so that a later stream can continue from there without missing anything. Change streams need a replica set.</p>
+{{example.db-mongodb-watch}}
+
+<h2 id="gridfs">13. Large files</h2>
+<p>A document can hold at most 16&nbsp;MB. <em>GridFS</em> cuts a file of any size into chunks and keeps them in two collections. A bucket stores it from text, bytes or a file on disk, and gives it back whole or piece by piece.</p>
+{{example.db-mongodb-gridfs}}
+
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
@@ -89,13 +97,25 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <p><strong>Rules of the server.</strong> A transaction reads from the primary only. Read and write concerns are given to the transaction, not to single operations. A duplicate key or any other refused write ends the transaction. On MongoDB 4.2 a collection must exist before a transaction writes to it. A transaction that changes a document which another open transaction has changed fails at once and can be retried.</p>
 <p><strong>Reading your own writes.</strong> A session is causally consistent unless started with <code>{"causalConsistency": false}</code>: a read through it sees what it wrote before, even from a secondary. That guarantee holds through a failover only with majority read concern and majority write concern (<code>readConcernLevel=majority&amp;w=majority</code> in the address); with weaker ones, a write that the set rolls back can be missing from a later read. A client and its sessions are not safe to share between threads.</p>
 
+<h2 id="guide-watch">Guide: change streams</h2>
+<p><strong>Use <code>Watch</code></strong> and not an <code>Aggregate</code> with <code>$changeStream</code>: only <code>Watch</code> resumes by itself. After a lost connection or an election it opens the stream again, once for each failure, after the last change you read.</p>
+<p><strong>Waiting.</strong> <code>Next</code> keeps the client busy until something happens, so give a waiting stream its own client. <code>TryNext</code> asks once and lets you do other work between changes; <code>maxAwaitTimeMS</code> says how long the server holds each question.</p>
+<p><strong>Keeping your place.</strong> Save <code>ResumeToken</code> after the changes you have handled, also when <code>TryNext</code> returned false, and give it as <code>resumeAfter</code> when the program starts again. After an <code>invalidate</code> event, which follows dropping or renaming the collection, only <code>startAfter</code> accepts it.</p>
+<p><strong>Options.</strong> <code>fullDocument</code> (<code>updateLookup</code> adds the current document to updates), <code>fullDocumentBeforeChange</code>, <code>resumeAfter</code>, <code>startAfter</code>, <code>startAtOperationTime</code>, <code>showExpandedEvents</code>, <code>batchSize</code>, <code>maxAwaitTimeMS</code>, <code>collation</code> and <code>comment</code>. The read concern must be <code>majority</code> or not set, and a pipeline must not remove <code>_id</code> from the events. A stream cannot be part of a transaction.</p>
+
+<h2 id="guide-files">Guide: files with GridFS</h2>
+<p><strong>Names are not unique.</strong> Storing a name again adds a revision; downloading by name takes the newest unless you ask for another.</p>
+<p><strong>Your own data about a file</strong> goes into <code>metadata</code>, and <code>Find</code> searches it: <code>{"metadata.author": "Jane Austen"}</code>.</p>
+<p><strong>When something fails</strong> during an upload, the file does not appear. The chunks already written stay in the collection. When <code>Write</code> returned false, call <code>Abort</code> instead of <code>Close</code> to remove them. When <code>Close</code> itself failed, <code>Delete(upload.id)</code> removes them and returns false, since there is no file; do that only for an id the driver made, never for your own <code>_id</code>. A download checks that every chunk is there and has the right size, and fails instead of returning a shortened file.</p>
+<p><strong>Indexes</strong> on the two collections are made before the first upload when the bucket is empty. A bucket from a session's database takes part in its transaction; transactions are limited in size and time, so keep such files small.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
-<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0.</p>
-<p>This release has no change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
+<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>.</p>
+<p>This release has no <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
@@ -185,6 +205,48 @@ doc.Bulk.DeleteMany = Adds a delete of every match.
 doc.Bulk.Unordered = Keeps going after a failed write. Without it, the first failure stops the rest.
 doc.Bulk.Execute = Sends the queued writes, returns the totals and empties the list.
 doc.Bulk.Free = Frees the list.
+doc.Client.Watch = A change stream over every database of the deployment.
+doc.Database.Watch = A change stream over every collection of this database.
+doc.Database.Bucket = The GridFS bucket for files in this database. Options: <code>bucketName</code> (<code>fs</code>), <code>chunkSizeBytes</code> (261120), <code>readConcern</code>, <code>writeConcern</code> and <code>readPreference</code>. With any other option the bucket refuses every operation. Nothing to free.
+doc.Collection.Watch = A change stream over this collection. The pipeline is an array of stages such as <code>$match</code>, empty for every change.
+doc.ChangeStream = The changes of a collection, a database or the whole deployment, as they happen. Needs a replica set or a sharded cluster.
+doc.ChangeStream.handle = The stream's memory.
+doc.ChangeStream.Next = Waits for the next change. False when the stream has ended or failed.
+doc.ChangeStream.TryNext = Asks the server once, and returns false if nothing has happened yet.
+doc.ChangeStream.Current = The change just read, valid until the next call.
+doc.ChangeStream.ResumeToken = A document from which a new stream continues where this one is, given as <code>resumeAfter</code> or <code>startAfter</code>. Free it.
+doc.ChangeStream.IsOpen = False once the stream has ended: after an error, an <code>invalidate</code> event or <code>Close</code>.
+doc.ChangeStream.Ok = False when the stream failed.
+doc.ChangeStream.Error = Why it failed.
+doc.ChangeStream.Close = Closes the server's cursor and frees the stream.
+doc.Bucket = Files kept in MongoDB, cut into chunks, so they may be larger than one document.
+doc.Bucket.handle = Where the bucket is remembered inside its client.
+doc.Bucket.OpenUpload = Starts a new file that you write piece by piece. Options: <code>metadata</code>, <code>chunkSizeBytes</code> and your own <code>_id</code>.
+doc.Bucket.UploadFile = Stores a file from disk under the given name. The result holds its id.
+doc.Bucket.OpenDownload = Opens a stored file by id for reading.
+doc.Bucket.OpenDownloadByName = Opens a stored file by name. Without a revision the newest is taken; 0 is the oldest, 1 the next, -1 the newest.
+doc.Bucket.DownloadFile = Writes a stored file to disk. A file already at the path is replaced only when the whole download succeeds.
+doc.Bucket.DownloadFileByName = The same, choosing the file by name and revision.
+doc.Bucket.Find = A cursor over the documents that describe the files: <code>_id</code>, <code>filename</code>, <code>length</code>, <code>uploadDate</code>, <code>metadata</code>.
+doc.Bucket.Delete = Removes a file and its chunks.
+doc.Bucket.Rename = Gives a stored file another name.
+doc.Bucket.Drop = Removes every file of the bucket.
+doc.Upload = A file being written.
+doc.Upload.handle = The upload's memory.
+doc.Upload.id = The new file's id, when it is an ObjectId.
+doc.Upload.Write = Adds bytes, given as a pointer and a length, or as text.
+doc.Upload.Ok = False once a part could not be stored.
+doc.Upload.Error = Why it could not.
+doc.Upload.Close = Stores the rest and makes the file visible. Returns false if anything failed. Always call <code>Close</code> or <code>Abort</code>, and <code>Abort</code> after a <code>Write</code> that returned false.
+doc.Upload.Abort = Throws the file away and removes the parts already stored.
+doc.Download = A stored file being read.
+doc.Download.handle = The download's memory.
+doc.Download.Read = Reads up to <code>max</code> bytes into your buffer. Returns how many, 0 at the end, -1 on an error.
+doc.Download.Length = The size of the whole file in bytes.
+doc.Download.Info = A copy of the file's document. Free it.
+doc.Download.Ok = False when the file was not found or is damaged.
+doc.Download.Error = What went wrong.
+doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
 ex.Client = db-mongodb-Client
 ex.Client.handle = db-mongodb-Client
@@ -272,3 +334,45 @@ ex.Bulk.DeleteMany = db-mongodb-Bulk
 ex.Bulk.Unordered = db-mongodb-Bulk
 ex.Bulk.Execute = db-mongodb-Bulk
 ex.Bulk.Free = db-mongodb-Bulk
+ex.Client.Watch = db-mongodb-ChangeStream
+ex.Database.Watch = db-mongodb-ChangeStream
+ex.Database.Bucket = db-mongodb-Bucket
+ex.Collection.Watch = db-mongodb-ChangeStream
+ex.ChangeStream = db-mongodb-ChangeStream
+ex.ChangeStream.handle = db-mongodb-ChangeStream
+ex.ChangeStream.Next = db-mongodb-ChangeStream
+ex.ChangeStream.TryNext = db-mongodb-ChangeStream
+ex.ChangeStream.Current = db-mongodb-ChangeStream
+ex.ChangeStream.ResumeToken = db-mongodb-ChangeStream
+ex.ChangeStream.IsOpen = db-mongodb-ChangeStream
+ex.ChangeStream.Ok = db-mongodb-ChangeStream
+ex.ChangeStream.Error = db-mongodb-ChangeStream
+ex.ChangeStream.Close = db-mongodb-ChangeStream
+ex.Bucket = db-mongodb-Bucket
+ex.Bucket.handle = db-mongodb-Bucket
+ex.Bucket.OpenUpload = db-mongodb-Bucket
+ex.Bucket.UploadFile = db-mongodb-Bucket
+ex.Bucket.OpenDownload = db-mongodb-Bucket
+ex.Bucket.OpenDownloadByName = db-mongodb-Bucket
+ex.Bucket.DownloadFile = db-mongodb-Bucket
+ex.Bucket.DownloadFileByName = db-mongodb-Bucket
+ex.Bucket.Find = db-mongodb-Bucket
+ex.Bucket.Delete = db-mongodb-Bucket
+ex.Bucket.Rename = db-mongodb-Bucket
+ex.Bucket.Drop = db-mongodb-Bucket
+ex.Upload = db-mongodb-Bucket
+ex.Upload.handle = db-mongodb-Bucket
+ex.Upload.id = db-mongodb-Bucket
+ex.Upload.Write = db-mongodb-Bucket
+ex.Upload.Ok = db-mongodb-Bucket
+ex.Upload.Error = db-mongodb-Bucket
+ex.Upload.Close = db-mongodb-Bucket
+ex.Upload.Abort = db-mongodb-Bucket
+ex.Download = db-mongodb-Bucket
+ex.Download.handle = db-mongodb-Bucket
+ex.Download.Read = db-mongodb-Bucket
+ex.Download.Length = db-mongodb-Bucket
+ex.Download.Info = db-mongodb-Bucket
+ex.Download.Ok = db-mongodb-Bucket
+ex.Download.Error = db-mongodb-Bucket
+ex.Download.Close = db-mongodb-Bucket

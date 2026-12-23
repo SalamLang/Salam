@@ -1,0 +1,51 @@
+import db.mongodb
+import encoding.bson
+
+func report(stream: mongodb.ChangeStream):
+    if not stream.Next(): ret end
+    event := stream.Current()
+    println event.Get("operationType").AsString(),
+        "of book",
+        event.Get("documentKey._id").AsInt(),
+        "stock:",
+        event.Get("fullDocument.stock").AsInt()
+end
+
+func main:
+    client := mongodb.Connect(
+        "mongodb://localhost:27017,localhost:27018,localhost:27019/bookshop?replicaSet=rs0"
+    )
+    defer client.Close()
+    database := client.DefaultDB()
+    books := database.Coll("new_books")
+    books.Drop()
+    database.CreateCollection("new_books")
+
+    pipeline := bson.NewArray()
+    defer pipeline.Free()
+    options := bson.Parse(`{"fullDocument":"updateLookup"}`)
+    defer options.Free()
+    mut stream := books.Watch(pipeline, options)
+    defer stream.Close()
+
+    emma := bson.Parse(`{"_id":1,"title":"Emma","stock":2}`)
+    defer emma.Free()
+    books.InsertOne(emma)
+    report(stream)
+    sell := bson.Parse(`{"$inc":{"stock":-1}}`)
+    defer sell.Free()
+    id := bson.New().Add("_id", 1)
+    defer id.Free()
+    books.UpdateOne(id, sell)
+    report(stream)
+
+    token := stream.ResumeToken()
+    defer token.Free()
+    after := bson.New().Add("resumeAfter", token)
+    defer after.Free()
+    mut later := books.Watch(pipeline, after)
+    defer later.Close()
+    books.DeleteOne(id)
+    if later.Next(): println "resumed with", later.Current().Get("operationType").AsString() end
+    println stream.Ok(), later.Ok()
+end

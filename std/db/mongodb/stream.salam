@@ -1,0 +1,392 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import encoding.bson
+
+struct _Stream:
+    pub ns: void* = null
+    pub cluster: bool = false
+    pub pipeline: bson.Doc = bson.Doc {}
+    pub options: bson.Doc = bson.Doc {}
+    pub server: void* = null
+    pub session: void* = null
+    pub wire: int = 0
+    pub source: str = ""
+    pub id: i64 = 0
+    pub reply: bson.Doc = bson.Doc {}
+    pub items: bson.Walker = bson.Walker {}
+    pub count: int = 0
+    pub taken: int = 0
+    pub current: bson.Value = bson.Value {}
+    pub token: bson.Doc = bson.Doc {}
+    pub after: bool = false
+    pub from_time: bool = false
+    pub time: bson.Timestamp = bson.Timestamp {}
+    pub over: bool = false
+    pub fault: _Fault = _Fault {}
+end
+
+@en "ChangeStream"
+@fa "جریان تغییرها"
+pub struct ChangeStream:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Next"
+    @fa "بعدی"
+    pub func Next(): bool:
+        stream := this.handle as _Stream*
+        if stream == null: ret false end
+        until not stream[0].over:
+            if _advance(stream): ret true end
+        end
+        ret false
+    end
+
+    @en "TryNext"
+    @fa "بعدی بی‌درنگ"
+    pub func TryNext(): bool:
+        stream := this.handle as _Stream*
+        if stream == null or stream[0].over: ret false end
+        ret _advance(stream)
+    end
+
+    @en "Current"
+    @fa "جاری"
+    pub func Current(): bson.Value:
+        stream := this.handle as _Stream*
+        if stream == null: ret bson.Value {} end
+        ret stream[0].current
+    end
+
+    @en "ResumeToken"
+    @fa "نشانه ازسرگیری"
+    pub func ResumeToken(): bson.Doc:
+        stream := this.handle as _Stream*
+        if stream == null or stream[0].token.handle == null: ret bson.New() end
+        ret stream[0].token.Clone()
+    end
+
+    @en "IsOpen"
+    @fa "باز است"
+    pub func IsOpen(): bool:
+        stream := this.handle as _Stream*
+        ret stream != null and not stream[0].over and
+            (stream[0].id != 0 or stream[0].taken < stream[0].count)
+    end
+
+    @en "Ok"
+    @fa "معتبر"
+    pub func Ok(): bool:
+        stream := this.handle as _Stream*
+        ret stream != null and not stream[0].fault.failed
+    end
+
+    @en "Error"
+    @fa "خطا"
+    pub func Error(): str:
+        stream := this.handle as _Stream*
+        if stream == null: ret str.Clone("the change stream is closed") end
+        ret str.Clone(stream[0].fault.message)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        stream := this.handle as _Stream*
+        if stream == null: ret end
+        _kill_stream(stream)
+        stream[0].pipeline.Free()
+        stream[0].options.Free()
+        stream[0].reply.Free()
+        stream[0].token.Free()
+        _drop(stream[0].source)
+        _clear_fault(stream[0].fault)
+        mem.Free(this.handle)
+        this.handle = null
+    end
+end
+
+func _is_stage_option(key: str): bool:
+    ret key == "fullDocument" or key == "fullDocumentBeforeChange" or key == "resumeAfter" or
+        key == "startAfter" or key == "startAtOperationTime" or key == "showExpandedEvents"
+end
+
+func _is_start(key: str): bool:
+    ret key == "resumeAfter" or key == "startAfter" or key == "startAtOperationTime"
+end
+
+func _stream_option(stream: _Stream*, key: str): bson.Value:
+    if stream[0].options.handle == null: ret bson.Value {} end
+    ret stream[0].options.Get(key)
+end
+
+func _stage(stream: _Stream*, resuming: bool): bson.Doc:
+    stage := bson.New()
+    stage.Open("$changeStream")
+    if stream[0].cluster: stage.Add("allChangesForCluster", true) end
+    placed := resuming and (stream[0].token.handle != null or stream[0].from_time)
+    if stream[0].options.handle != null:
+        mut fields := stream[0].options.Walk()
+        until fields.Next():
+            key := fields.Key()
+            if _is_stage_option(key) and not (placed and _is_start(key)):
+                stage.Add(key, fields.Current())
+            end
+            _drop(key)
+        end
+    end
+    if placed:
+        if stream[0].token.handle != null:
+            stage.Add(stream[0].after ? "startAfter" : "resumeAfter", stream[0].token)
+        else:
+            stage.Add("startAtOperationTime", stream[0].time)
+        end
+    end
+    stage.Close()
+    ret stage
+end
+
+func _stream_command(stream: _Stream*, resuming: bool): bson.Doc:
+    ns := stream[0].ns as _Ns*
+    command := bson.New()
+    if ns[0].coll.Len() > 0:
+        command.Add("aggregate", ns[0].coll)
+    else:
+        command.Add("aggregate", 1)
+    end
+    stage := _stage(stream, resuming)
+    defer stage.Free()
+    command.OpenArray("pipeline").Push(stage)
+    mut stages := stream[0].pipeline.Walk()
+    until stages.Next():
+        command.Push(stages.Current())
+    end
+    command.Close()
+    if stream[0].options.handle != null:
+        mut fields := stream[0].options.Walk()
+        until fields.Next():
+            key := fields.Key()
+            if not _is_stage_option(key) and key != "batchSize" and key != "maxAwaitTimeMS":
+                command.Add(key, fields.Current())
+            end
+            _drop(key)
+        end
+    end
+    command.Open("cursor")
+    batch := _stream_option(stream, "batchSize")
+    if batch.Exists(): command.Add("batchSize", batch) end
+    command.Close()
+    ret command
+end
+
+func _keep_token(stream: _Stream*, token: bson.Value):
+    kept := token.AsDoc()
+    stream[0].token.Free()
+    stream[0].token = kept
+end
+
+func _stream_batch(stream: _Stream*, field: str):
+    client := (stream[0].ns as _Ns*)[0].client as _Client*
+    stream[0].reply.Free()
+    stream[0].reply = _answer(client)
+    stream[0].id = stream[0].reply.Get("cursor.id").AsLong()
+    batch := stream[0].reply.Get(field)
+    stream[0].count = batch.Len()
+    stream[0].taken = 0
+    stream[0].items = batch.Walk()
+    stream[0].current = bson.Value {}
+    last := stream[0].reply.Get("cursor.postBatchResumeToken")
+    if stream[0].count == 0 and last.Exists(): _keep_token(stream, last) end
+end
+
+func _open_stream(stream: _Stream*, resuming: bool): bool:
+    ns := stream[0].ns as _Ns*
+    command := _stream_command(stream, resuming)
+    client := _client_of(ns)
+    if not _run(client, ns[0].db, command):
+        _copy_fault(stream[0].fault, client[0].fault)
+        stream[0].id = 0
+        stream[0].over = true
+        ret false
+    end
+    stream[0].server = client[0].used
+    stream[0].session = client[0].active
+    s := stream[0].server as _Server*
+    stream[0].wire = s[0].conn != null ? (s[0].conn as _Conn*)[0].wire : 0
+    _stream_batch(stream, "cursor.firstBatch")
+    full := stream[0].reply.Get("cursor.ns").AsString()
+    dot := str.IndexOf(full, ".")
+    _drop(stream[0].source)
+    stream[0].source = _keep(full.Substr(dot + 1, full.Len() - dot - 1))
+    mem.Free(full as void*)
+    if not resuming and stream[0].count == 0 and not stream[0].reply.Has(
+        "cursor.postBatchResumeToken"
+    ) and not _stream_option(stream, "resumeAfter").Exists() and not _stream_option(
+        stream, "startAfter"
+    ).Exists() and not _stream_option(stream, "startAtOperationTime").Exists():
+        when := stream[0].reply.Get("operationTime")
+        if when.Exists():
+            stream[0].time = when.AsTimestamp()
+            stream[0].from_time = true
+        end
+    end
+    ret true
+end
+
+func _kill_stream(stream: _Stream*):
+    if stream[0].id == 0: ret end
+    client := (stream[0].ns as _Ns*)[0].client as _Client*
+    command := bson.New().Add("killCursors", stream[0].source)
+    command.OpenArray("cursors").Push(stream[0].id).Close()
+    mut before := _Fault {}
+    defer _clear_fault(before)
+    _copy_fault(before, client[0].fault)
+    _send_to(
+        client,
+        stream[0].server,
+        (stream[0].ns as _Ns*)[0].db,
+        command,
+        stream[0].session as _Session*,
+        0 as i64,
+        false
+    )
+    _copy_fault(client[0].fault, before)
+    stream[0].id = 0
+end
+
+func _resumable_code(code: int): bool:
+    ret code == 6 or code == 7 or code == 89 or code == 91 or code == 189 or code == 262 or
+        code == 9001 or code == 10107 or code == 11600 or code == 11602 or code == 13435 or
+        code == 13436 or code == 63 or code == 150 or code == 13388 or code == 234 or code == 133
+end
+
+func _can_resume(stream: _Stream*, client: _Client*): bool:
+    reply := client[0].reply
+    if reply.handle == null or reply.Get("ok").AsDouble() == 1.0: ret reply.handle == null end
+    code := client[0].fault.code
+    if code == 43: ret true end
+    if stream[0].wire >= 9: ret _labelled(client, "ResumableChangeStreamError") end
+    ret _resumable_code(code)
+end
+
+func _more_changes(stream: _Stream*): bool:
+    ns := stream[0].ns as _Ns*
+    client := _client_of(ns)
+    session := stream[0].session as _Session*
+    if session != null and session[0].ended:
+        _fail(stream[0].fault, "the session has ended")
+        stream[0].id = 0
+        stream[0].over = true
+        ret false
+    end
+    command := bson.New().Add("getMore", stream[0].id).Add("collection", stream[0].source)
+    batch := _stream_option(stream, "batchSize")
+    if batch.Exists(): command.Add("batchSize", batch) end
+    wait := _stream_option(stream, "maxAwaitTimeMS").AsLong()
+    if wait > 0: command.Add("maxTimeMS", wait) end
+    comment := _stream_option(stream, "comment")
+    if comment.Exists() and stream[0].wire >= 9: command.Add("comment", comment) end
+    client[0].await_ms = wait > 1000 ? wait as int : 1000
+    sent := _send_to(
+        client, stream[0].server, ns[0].db, command, session, 0 as i64, true
+    )
+    client[0].await_ms = 0
+    if sent:
+        _stream_batch(stream, "cursor.nextBatch")
+        ret true
+    end
+    _copy_fault(stream[0].fault, client[0].fault)
+    busy := session != null and (session[0].state == _STARTING or session[0].state == _IN_PROGRESS)
+    if busy or not _can_resume(stream, client):
+        _kill_stream(stream)
+        stream[0].over = true
+        ret false
+    end
+    if _changed_role(_server_code(client[0].reply)):
+        s := stream[0].server as _Server*
+        s[0].kind = _UNKNOWN
+    end
+    client[0].last_scan = 0
+    _kill_stream(stream)
+    if not _open_stream(stream, true): ret false end
+    _clear_fault(stream[0].fault)
+    _clear_fault(client[0].fault)
+    ret true
+end
+
+func _advance(stream: _Stream*): bool:
+    mut asked := false
+    until true:
+        if stream[0].items.Next():
+            event := stream[0].items.Current()
+            stream[0].taken++
+            id := event.Get("_id")
+            if not id.Exists():
+                _fail(
+                    stream[0].fault, "cannot resume the change stream: the event has no _id"
+                )
+                client := (stream[0].ns as _Ns*)[0].client as _Client*
+                _copy_fault(client[0].fault, stream[0].fault)
+                _kill_stream(stream)
+                stream[0].current = bson.Value {}
+                stream[0].over = true
+                ret false
+            end
+            last := stream[0].reply.Get("cursor.postBatchResumeToken")
+            if stream[0].taken == stream[0].count and last.Exists():
+                _keep_token(stream, last)
+            else:
+                _keep_token(stream, id)
+            end
+            stream[0].after = false
+            stream[0].current = event
+            ret true
+        end
+        if stream[0].id == 0:
+            stream[0].over = true
+            break
+        end
+        if asked: break end
+        asked = true
+        if not _more_changes(stream): break end
+    end
+    stream[0].current = bson.Value {}
+    ret false
+end
+
+func _watch(ns: _Ns*, cluster: bool, pipeline: bson.Doc, options: bson.Doc): ChangeStream:
+    stream := mem.AllocateZeroed(size(_Stream) as u64) as _Stream*
+    stream[0] = _Stream { ns = ns as void*, cluster = cluster }
+    client := _client_of(ns)
+    if not _usable(client, pipeline, "pipeline") or not _usable_options(client, options):
+        _copy_fault(stream[0].fault, client[0].fault)
+        stream[0].over = true
+        ret ChangeStream { handle = stream as void* }
+    end
+    stream[0].pipeline = pipeline.Clone()
+    if options.handle != null:
+        stream[0].options = options.Clone()
+        mut token := options.Get("startAfter")
+        if token.Exists(): stream[0].after = true end
+        if not token.Exists(): token = options.Get("resumeAfter") end
+        if token.Exists(): stream[0].token = token.AsDoc() end
+    end
+    _open_stream(stream, false)
+    ret ChangeStream { handle = stream as void* }
+end

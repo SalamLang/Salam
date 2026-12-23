@@ -1,0 +1,58 @@
+#!/bin/sh
+# Checks the ready cache a release ships in std/.ready: a first page build with
+# an empty cache takes every std script from it, also when the folder has moved,
+# the page has the same bytes as one built without it, and a changed std source
+# or a damaged entry is compiled again.
+
+set -u
+
+salam=${1:-}
+lang=${SALAM_TEST_LANG:-en}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+mkdir "$work/made"
+cp -R "$root/std" "$work/made/std"
+rm -rf "$work/made/std/.ready"
+unset SALAM_NO_JS_CACHE SALAM_PKG_CACHE SALAM_DESIGN SALAM_READY_CACHE_OUT
+cd "$work" || exit 1
+
+build() {
+    SALAM_STD="$work/$2/std" SALAM_CACHE="$work/$3" "$salam" build \
+        "$root/tests/$lang/ssr/jscache/page.salam" --platform=web --inline -o "$1.html" \
+        --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
+    found=$(sed -n 's/.*js cache: \([0-9]*\) std modules reused, \([0-9]*\) compiled.*/\1 \2/p' "$1.log" | tail -1)
+    case "$found" in
+    "") echo "$1: no cache" ;;
+    "0 "*) echo "$1: compiled" ;;
+    *" 0") echo "$1: reused" ;;
+    *) echo "$1: some compiled" ;;
+    esac
+}
+
+same() {
+    if cmp -s "$1.html" "$2.html"; then echo "$1 and $2: same"; else echo "$1 and $2: DIFFERENT"; fi
+}
+
+build without made empty1
+sh "$root/tools/bash/make-ready-cache.sh" "$salam" "$work/made/std" >make.log 2>&1 || cat make.log
+mv made moved
+build with moved empty2
+same without with
+build next moved empty2
+same without next
+
+find moved/std/.ready/js -name '*.o' | while read -r f; do
+    head -c 300 "$f" >"$f.cut"
+    mv "$f.cut" "$f"
+done
+build damaged moved empty3
+same without damaged
+
+sh "$root/tools/bash/make-ready-cache.sh" "$salam" "$work/moved/std" >make.log 2>&1 || cat make.log
+printf '\n' >>moved/std/str/str.salam
+build changed moved empty4
+same without changed

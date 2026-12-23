@@ -25,6 +25,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - On macOS `io.Flush` and `term.Flush` flush only the printed streams, stdout and stderr, so they can no longer hang while another thread opens or closes a file. A file you write to is still flushed when you close it.
 
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once.
+
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.

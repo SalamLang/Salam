@@ -65,6 +65,8 @@ jobs:
     name: The compiler built from this checkout checks its own source
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      packages: ${{ steps.packages.outcome }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,6 +103,35 @@ jobs:
           ./salam version | head -1
           ./salam check compiler/main.salam --no-color --log-level=error
 
+      - name: Install the C libraries for the Windows and Linux arm64 packages
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build and package the compiler for macOS, Windows and Linux on arm64
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_LINKER: builtin
+        run: |
+          set -eu
+          mkdir -p hosts
+          ./salam build compiler/main.salam --backend=native --target=arm64-apple-macos --output=hosts/salam --log-level=error
+          ./salam build compiler/main.salam --backend=native --target=x86_64-w64-windows-gnu --output=hosts/salam.exe --log-level=error
+          ./salam build compiler/main.salam --backend=native --target=aarch64-linux-gnu --output=hosts/salam-linux --log-level=error
+          sh tools/bash/package-native.sh hosts/salam arm64-apple-macos macos-arm64 packages
+          sh tools/bash/package-native.sh hosts/salam.exe x86_64-w64-windows-gnu windows-x64 packages
+          sh tools/bash/package-native.sh hosts/salam-linux aarch64-linux-gnu linux-arm64 packages
+
+      - name: Upload the packages
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-test-hosts
+          path: packages/*.tar.gz
+          retention-days: 1
+
       - name: Check that every test that should compile still compiles
         env:
           SALAM_STD: ${{ github.workspace }}/std
@@ -126,36 +157,10 @@ jobs:
           SALAM_STD: ${{ github.workspace }}/std
         run: SALAM="$GITHUB_WORKSPACE/salam" sh tools/ci/check-learn-tests.sh
 
-      - name: Install the mingw-w64 runtime for the Windows package
-        run: |
-          set -eu
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
-
-      - name: Build and package the compiler for macOS, Windows and Linux on arm64
-        env:
-          SALAM_STD: ${{ github.workspace }}/std
-          SALAM_LINKER: builtin
-        run: |
-          set -eu
-          mkdir -p hosts
-          ./salam build compiler/main.salam --backend=native --target=arm64-apple-macos --output=hosts/salam --log-level=error
-          ./salam build compiler/main.salam --backend=native --target=x86_64-w64-windows-gnu --output=hosts/salam.exe --log-level=error
-          ./salam build compiler/main.salam --backend=native --target=aarch64-linux-gnu --output=hosts/salam-linux --log-level=error
-          sh tools/bash/package-native.sh hosts/salam arm64-apple-macos macos-arm64 packages
-          sh tools/bash/package-native.sh hosts/salam.exe x86_64-w64-windows-gnu windows-x64 packages
-          sh tools/bash/package-native.sh hosts/salam-linux aarch64-linux-gnu linux-arm64 packages
-
-      - name: Upload the packages
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: salam-test-hosts
-          path: packages/*.tar.gz
-          retention-days: 1
-
   hosts:
     name: salam test on ${{ matrix.os }}
     needs: selfcheck
+    if: ${{ !cancelled() && needs.selfcheck.outputs.packages == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -232,6 +237,7 @@ jobs:
   ready-cache:
     name: Ready page cache on ${{ matrix.os }}
     needs: selfcheck
+    if: ${{ !cancelled() && needs.selfcheck.outputs.packages == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -271,4 +277,16 @@ jobs:
             SALAM_TEST_LANG=$lang sh tools/bash/test-ready-cache.sh "packages/salam-native-$TARGET/$EXE" \
               | tr -d '\r' >"$RUNNER_TEMP/ready-$lang.out"
             diff -u "tests/$lang/ssr/ready_cache.out" "$RUNNER_TEMP/ready-$lang.out"
+          done
+
+      - name: Build saved pages with the helper of salam serve
+        if: ${{ !cancelled() && matrix.target != 'windows-x64' }}
+        run: |
+          set -eu
+          mkdir -p helper
+          tar -xzf "packages/salam-native-$TARGET.tar.gz" -C helper
+          for lang in en fa; do
+            SALAM_TEST_LANG=$lang sh tools/bash/test-dev-warm.sh "helper/salam-native-$TARGET/$EXE" \
+              >"$RUNNER_TEMP/helper-$lang.out"
+            diff -u "tests/$lang/ssr/dev_warm.out" "$RUNNER_TEMP/helper-$lang.out"
           done

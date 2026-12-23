@@ -1,0 +1,3 @@
+ALTER TABLE users ADD COLUMN age INTEGER NOT NULL DEFAULT 7;
+
+CREATE INDEX ix_users_age ON users (age);

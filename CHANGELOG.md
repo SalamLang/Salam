@@ -8,6 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
+
+- `salam build --platform=web --ssr` keeps the compiled std objects between builds, as `salam serve --render` did. With `--release` the server is still built whole. `SALAM_SSR_DEV` is no longer read.
+
 - Linux programs that use Salam's own libc (the default) search text much faster: `strstr`, which `str.Find` and `str.Includes` call, now jumps to the next possible match eight bytes at a time, and `strlen` finds the end without a byte loop. Searching a 2.6 KB line 200,000 times drops from 476 ms to 122 ms.
 - Linux programs that use Salam's own libc (the default) keep the last freed large block, up to 64 MB, for the next large allocation instead of giving it back to the kernel at once, so a loop that builds and frees a big `Vector` no longer pays the page faults again each round. `malloc_trim` releases it. In a loop that fills, drains and refills 5 million integers, page faults drop from 19,761 to 5,112 and processor time by about a fifth.
 - `db.sql`: a value in a query file can be written `:name` in every dialect (`BindNames`, `MarkNames`). `salam sql generate` names the parameter of the generated function after it and writes `$n` or `?` into the SQL, and `salam sql check` accepts the names in a file with `-- name:` headers. Before, SQLite generated code that failed when run and the other dialects reported an error.

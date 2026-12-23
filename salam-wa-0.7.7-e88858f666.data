@@ -113716,7 +113716,7 @@ host = str.Clone(address)
 else:
 _split_host(address, host, port)
 end
-sock := local ? rawsock.ConnectUnix(address) : rawsock.ConnectTimeout(host, port, o.connect_ms)
+sock := local ? rawsock.ConnectUnixTimeout(address, o.connect_ms) : rawsock.ConnectTimeout(host, port, o.connect_ms)
 if not rawsock.Ok(sock):
 c[0].err = "could not connect to " + address
 mem.Free(host as void*)
@@ -114033,8 +114033,9 @@ ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509" or o.mechanism == "MONGODB
 end
 func _decode(text: str, problem &: str): str:
 if not str.Contains(text, "%"): ret _keep(text) end
+literal := str.Replace(text, "+", "%2B")
 try:
-ret try encoding.URLDecode(text)
+ret try encoding.URLDecode(literal)
 catch _error:
 _complain(problem, "bad percent escape in the connection string")
 end
@@ -114248,17 +114249,20 @@ end
 names.FreeAll()
 end
 func _is_socket_path(host: str): bool:
-ret str.StartsWith(host, "/")
+if str.StartsWith(host, "/"): ret true end
+if SALAM_OS_WINDOWS:
+ret str.StartsWith(host, "\\") or str.IndexOf(host, ":\\") == 1 or str.IndexOf(host, ":/") == 1
+end
+ret false
+end
+func _looks_like_socket(host: str): bool:
+ret str.Contains(host, "%2F") or str.Contains(host, "%2f") or str.Contains(host, "%5C") or str.Contains(host, "%5c") or str.EndsWith(host, ".sock")
 end
 func _add_socket(o &: _Options, host: str, problem &: str):
 path := _decode(host, problem)
 defer _drop(path)
 if not _is_socket_path(path) or not str.EndsWith(path, ".sock"):
-_complain(problem, "a Unix socket must be a percent-encoded path that starts with %2F and ends with .sock")
-ret
-end
-if SALAM_OS_WINDOWS:
-_complain(problem, "Unix sockets are not supported on Windows")
+_complain(problem, "a Unix socket must be a percent-encoded full path that ends with .sock")
 ret
 end
 o.hosts.Push(str.Clone(path))
@@ -114268,7 +114272,7 @@ if host.Len() == 0:
 _complain(problem, "empty host name in the connection string")
 ret
 end
-if str.Contains(host, "%2F") or str.Contains(host, "%2f") or str.EndsWith(host, ".sock"):
+if _looks_like_socket(host):
 _add_socket(o, host, problem)
 ret
 end
@@ -532212,42 +532216,52 @@ end
 @en "ConnectUnix"
 @fa "اتصال یونیکس"
 pub func ConnectUnix(path: str): Socket:
+ret ConnectUnixTimeout(path, 0)
+end
+@en "ConnectUnixTimeout"
+@fa "اتصال یونیکس با مهلت"
+pub func ConnectUnixTimeout(path: str, millis: int): Socket:
 closed := Socket { fd = -1, family = _AF_UNIX }
-if SALAM_OS_WINDOWS:
-ret closed
-else:
 mut length := 0
 address := _unix_address(path, length)
 if address == null: ret closed end
 defer mem.Free(address as void*)
 sock := Open(_AF_UNIX, SOCK_STREAM)
 if sock.fd < 0: ret closed end
-if connect(sock.fd as int, address as void*, length) != 0:
+if millis > 0: SetTimeout(sock, millis) end
+mut failed := false
+if SALAM_OS_WINDOWS:
+failed = connect(_sk(sock.fd), address as void*, length) != 0
+else:
+failed = connect(sock.fd as int, address as void*, length) != 0
+end
+if failed:
 Close(sock)
 ret closed
 end
 ret sock
-end
 end
 @en "ListenUnix"
 @fa "شنود یونیکس"
 pub func ListenUnix(path: str): Socket:
 closed := Socket { fd = -1, family = _AF_UNIX }
-if SALAM_OS_WINDOWS:
-ret closed
-else:
 mut length := 0
 address := _unix_address(path, length)
 if address == null: ret closed end
 defer mem.Free(address as void*)
 sock := Open(_AF_UNIX, SOCK_STREAM)
 if sock.fd < 0: ret closed end
-if bind(sock.fd as int, address as void*, length) != 0 or listen(sock.fd as int, 64) != 0:
+mut failed := false
+if SALAM_OS_WINDOWS:
+failed = bind(_sk(sock.fd), address as void*, length) != 0 or listen(_sk(sock.fd), 64) != 0
+else:
+failed = bind(sock.fd as int, address as void*, length) != 0 or listen(sock.fd as int, 64) != 0
+end
+if failed:
 Close(sock)
 ret closed
 end
 ret sock
-end
 end
 @en "LocalPort"
 @fa "درگاه محلی"

@@ -50,6 +50,7 @@ struct Scope:
     pub base: int = 0
     pub name_base: int = 0
     pub srcs: Vector<str> = Vector {}
+    pub reals: Vector<str> = Vector {}
     pub cols: Vector<str> = Vector {}
     pub kinds: Vector<int> = Vector {}
     pub nulls: Vector<bool> = Vector {}
@@ -112,6 +113,12 @@ pub struct ResultCol:
     @en "nullable"
     @fa "تهی‌پذیر"
     pub nullable: bool = true
+    @en "source"
+    @fa "خاستگاه"
+    pub source: str = ""
+    @en "column"
+    @fa "ستون"
+    pub column: str = ""
 end
 
 @en "Analysis"
@@ -246,6 +253,7 @@ end
 
 func scope_free(sc &: Scope):
     sc.srcs.Free()
+    sc.reals.Free()
     sc.cols.Free()
     sc.kinds.Free()
     sc.nulls.Free()
@@ -280,6 +288,7 @@ func scope_inherit(dst &: Scope, src: Scope):
     mut i := 0
     until i < src.cols.Len():
         dst.srcs.Push(src.srcs.Get(i))
+        dst.reals.Push(src.reals.Get(i))
         dst.cols.Push(src.cols.Get(i))
         dst.kinds.Push(src.kinds.Get(i))
         dst.nulls.Push(true)
@@ -330,6 +339,7 @@ func scope_add_table(sc &: Scope, as_name: str, t: Table, nullable: bool):
     until i < t.columns.Len():
         col := t.columns.Get(i)
         sc.srcs.Push(as_name)
+        sc.reals.Push(t.name)
         sc.cols.Push(col.name)
         sc.kinds.Push(col.kind)
         sc.nulls.Push(nullable or not col.not_null)
@@ -345,6 +355,7 @@ func scope_add_results(sc &: Scope, as_name: str, rows: Vector<ResultCol>, nulla
     until i < rows.Len():
         r := rows.Get(i)
         sc.srcs.Push(as_name)
+        sc.reals.Push("")
         sc.cols.Push(r.name)
         sc.kinds.Push(r.kind)
         sc.nulls.Push(nullable or r.nullable)
@@ -1329,7 +1340,9 @@ func add_star_results(sc &: Scope, qual: str, out &: Vector<ResultCol>):
                     name = sc.cols.Get(i),
                     table = sc.srcs.Get(i),
                     kind = sc.kinds.Get(i),
-                    nullable = sc.nulls.Get(i)
+                    nullable = sc.nulls.Get(i),
+                    source = sc.reals.Get(i),
+                    column = sc.cols.Get(i)
                 }
             )
         end
@@ -1434,7 +1447,40 @@ func build_from_scope(ck &: Checker, sc &: Scope, from: int, nullable: bool):
             lmsg("give one of them a different alias", "به یکی از آن‌ها نام مستعار دیگری بدهید")
         )
     end
+    mark := sc.reals.Len()
     scope_add_table(sc, alias, t, nullable)
+    if cat_find(ck.local, tname) >= 0:
+        mut j := mark
+        until j < sc.reals.Len():
+            sc.reals.Set(j, "")
+            j++
+        end
+    end
+end
+
+func plain_column(ck &: Checker, sc &: Scope, node: int): int:
+    if nd_kind(ck.p.ast, node) != N_COLUMN_REF:
+        ret -1
+    end
+    n := ck.p.ast.nodes.Get(node)
+    cname := c_name(ck, n.tok)
+    mut qual := ""
+    if n.t1 >= 0:
+        qual = c_name(ck, n.t1)
+    end
+    mut found := -1
+    mut i := sc.base
+    until i < sc.cols.Len():
+        if str.EqualFold(sc.cols.Get(i), cname) and
+            (str.IsEmpty(qual) or str.EqualFold(sc.srcs.Get(i), qual)):
+            if found >= 0:
+                ret -1
+            end
+            found = i
+        end
+        i++
+    end
+    ret found
 end
 
 func check_select_core(
@@ -1480,12 +1526,21 @@ func check_select_core(
             if want:
                 mut nullable := true
                 kk := expr_kind(ck, sc, rn.a, nullable)
+                mut source := ""
+                mut column := ""
+                at := plain_column(ck, sc, rn.a)
+                if at >= 0:
+                    source = sc.reals.Get(at)
+                    column = sc.cols.Get(at)
+                end
                 out.Push(
                     ResultCol {
                         name = result_name(ck, rc),
                         table = "",
                         kind = kk,
-                        nullable = nullable
+                        nullable = nullable,
+                        source = source,
+                        column = column
                     }
                 )
             end
@@ -2388,7 +2443,9 @@ pub func Analyze(sql: str, c: Catalog): Analysis:
                 name = a_own(a, r.name),
                 table = a_own(a, r.table),
                 kind = r.kind,
-                nullable = r.nullable
+                nullable = r.nullable,
+                source = a_own(a, r.source),
+                column = a_own(a, r.column)
             }
         )
         i++

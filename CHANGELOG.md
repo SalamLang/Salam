@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `import queries` (Persian `پرسمان ها`) compiles the project's `queries/*.sql` files during the build: each `-- name:` query becomes a typed function, checked against the schema in `migrations/`, with `:name` parameters and the models' own types. Errors point at the `.sql` line. Seventh step of the built-in ORM.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
 - `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.

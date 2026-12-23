@@ -1,0 +1,948 @@
+package semantic
+
+import str
+import os
+import io
+import db.sql
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include pth "../sal_path.salam"
+
+const QUERIES_HEADER := "import db\nimport db.orm\nimport db.sql\n"
+const QUERIES_READS := "import db.orm\nimport db.sql\n"
+
+struct QueryModel:
+    pub table: str = ""
+    pub spelling: str = ""
+    pub cols: Vector<CrudCol> = Vector {}
+end
+
+struct QueryBuild:
+    pub root: str = ""
+    pub dialect: int = -1
+    pub engine: str = ""
+    pub from: str = ""
+    pub imp: int = 0
+    pub owner: int = 0
+    pub structs: str = ""
+    pub readers: str = ""
+    pub funcs: str = ""
+    pub names: Vector<str> = Vector {}
+    pub models: Vector<QueryModel> = Vector {}
+    pub bad: Vector<str> = Vector {}
+    pub rows: Vector<str> = Vector {}
+end
+
+struct QueryArg:
+    pub name: str = ""
+    pub spelling: str = ""
+    pub base: int = 0
+    pub nullable: bool = false
+    pub cases: Vector<str> = Vector {}
+end
+
+func queries_import_name(name: str): bool:
+    plain := str.Replace(name, DV_ZWNJ, " ")
+    ret str.Equals(plain, "queries") or str.Equals(plain, "پرسمان ها")
+end
+
+func queries_has(list: Vector<str>, want: str): bool:
+    each item in list:
+        if str.Equals(item, want):
+            ret true
+        end
+    end
+    ret false
+end
+
+func queries_free_name(taken: Vector<str>, name: str): str:
+    if not queries_has(taken, name):
+        ret name.Copy()
+    end
+    next := name + "_"
+    ret queries_free_name(taken, next)
+end
+
+func queries_sql_files(dir: str, out &: Vector<str>):
+    if not os.IsDir(dir):
+        ret
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    each e in entries:
+        if str.EndsWith(e, ".sql"):
+            mut i := out.Len()
+            until i > 0 and str.Compare(out.Get(i - 1), e) > 0:
+                i--
+            end
+            out.Insert(i, e.Copy())
+        end
+    end
+end
+
+func queries_dir_for(file: str, name: str): str:
+    if not queries_import_name(name):
+        ret ""
+    end
+    root := model_root(file)
+    if str.Len(root) == 0:
+        ret ""
+    end
+    dir := pth.PathNormalize(pth.PathJoin(root, "queries"))
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    queries_sql_files(dir, files)
+    ret files.Len() == 0 ? "" : dir.Copy()
+end
+
+func queries_import(s &: Sema, a &: at.Ast, imp: int, local: str, dir: str):
+    taken := scope_lookup_local(s, s.cur, local)
+    if taken != 0:
+        each q in s.queries:
+            if q.owner == s.global and sym_at(s, taken).members == q.members:
+                mut again := q
+                again.imp = imp
+                again.done = true
+                again.repeated = true
+                s.queries.Push(again)
+                ret
+            end
+        end
+        serr(
+            s, 1, span_of(a, imp), co.Format1(i18.Tr("duplicate import name '%s'"), co.ArgStr(local))
+        )
+        ret
+    end
+    home := scope_new(s, SCOPE_GLOBAL, 0)
+    pkg := "queries_" + s.pkg
+    mut sc := scope_at(s, home)
+    sc.label = pkg.Copy()
+    sc.lang = "en"
+    scope_put(s, home, sc)
+    bind := symbol_new(s, SYM_PACKAGE, local)
+    mut bv := sym_at(s, bind)
+    bv.members = home
+    bv.pkgname = pkg.Copy()
+    bv.used = true
+    sym_put(s, bind, bv)
+    _defined := scope_define(s, s.cur, bind)
+    s.queries.Push(
+        QueriesImport {
+            owner = s.global, members = home, imp = imp, file = s.file, dir = dir, pkg = pkg
+        }
+    )
+end
+
+func queries_declares(s &: Sema, sym: int, decl: int): bool:
+    if sym == 0:
+        ret false
+    end
+    overloads := sym_at(s, sym).overloads
+    repeat overloads.Len() in i:
+        if sig_at(s, overloads.Get(i)).decl == decl:
+            ret true
+        end
+    end
+    ret false
+end
+
+func queries_waiting(s &: Sema): bool:
+    each q in s.queries:
+        if q.owner == s.global and not q.done:
+            ret true
+        end
+    end
+    ret false
+end
+
+func queries_fail(s &: Sema, a &: at.Ast, b &: QueryBuild, code: int, msg: str):
+    save := s.file
+    s.file = b.from
+    serr(s, code, span_of(a, b.imp), msg)
+    s.file = save
+end
+
+func queries_struct_in(
+    s &: Sema, a &: at.Ast, b &: QueryBuild, sc: int, table: str
+): int:
+    syms := scope_at(s, sc).symbols
+    repeat syms.Len() in i:
+        sym := syms.Get(i)
+        v := sym_at(s, sym)
+        if v.kind != SYM_STRUCT or v.decl == 0:
+            continue
+        end
+        node := model_node(a, v.decl, "table")
+        if node == 0:
+            continue
+        end
+        mut name := ""
+        if model_text(a, at.Get(a, node).a, name) and str.Equals(name.Lower(), table.Lower()) and
+            str.Equals(model_root(at.Get(a, v.decl).src_file), b.root):
+            ret sym
+        end
+    end
+    ret 0
+end
+
+func queries_struct(s &: Sema, a &: at.Ast, b &: QueryBuild, table: str): int:
+    found := queries_struct_in(s, a, b, b.owner, table)
+    if found != 0:
+        ret found
+    end
+    syms := scope_at(s, b.owner).symbols
+    repeat syms.Len() in i:
+        v := sym_at(s, syms.Get(i))
+        if v.kind == SYM_PACKAGE and v.members != 0:
+            inner := queries_struct_in(s, a, b, v.members, table)
+            if inner != 0:
+                ret inner
+            end
+        end
+    end
+    ret 0
+end
+
+func queries_model(
+    s &: Sema, a &: at.Ast, b &: QueryBuild, table: str, home: int, out &: QueryModel
+): bool:
+    each known in b.models:
+        if str.Equals(known.table.Lower(), table.Lower()):
+            out = known
+            ret true
+        end
+    end
+    if queries_has(b.bad, table):
+        ret false
+    end
+    sym := queries_struct(s, a, b, table)
+    if sym == 0:
+        b.bad.Push(table.Copy())
+        ret false
+    end
+    save_global := s.global
+    save_cur := s.cur
+    save_file := s.file
+    s.global = b.owner
+    s.cur = b.owner
+    s.file = b.from
+    mut cm := CrudModel {}
+    ok := crud_model(s, a, sym_at(s, sym).ty, "insert", home, span_of(a, b.imp), cm)
+    s.global = save_global
+    s.cur = save_cur
+    s.file = save_file
+    if not ok:
+        b.bad.Push(table.Copy())
+        ret false
+    end
+    out = QueryModel { table = table.Copy(), spelling = cm.spelling, cols = cm.cols }
+    b.models.Push(out)
+    ret true
+end
+
+func queries_column(m: QueryModel, column: str, out &: CrudCol): bool:
+    each c in m.cols:
+        if str.Equals(c.name.Lower(), column.Lower()):
+            out = c
+            ret true
+        end
+    end
+    ret false
+end
+
+func queries_plain(kind: int, out &: CrudCol):
+    if kind == sql.TYPE_INT:
+        out.base = TY_I64
+        out.spelling = "i64"
+    else kind == sql.TYPE_FLOAT:
+        out.base = TY_F64
+        out.spelling = "f64"
+    else kind == sql.TYPE_BOOL:
+        out.base = TY_BOOL
+        out.spelling = "bool"
+    else:
+        out.base = TY_STR
+        out.spelling = "str"
+    end
+end
+
+func queries_word(c: char): bool:
+    ret (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or
+        (c as u8) >= 128
+end
+
+func queries_compared(before: str, after: str): bool:
+    each sign in ["=", "<", ">", "between"]:
+        if str.EndsWith(before, sign) or str.StartsWith(after, sign):
+            ret true
+        end
+    end
+    if str.StartsWith(after, "!="):
+        ret true
+    end
+    open := str.LastIndex(before, "(")
+    if open < 0 or str.IndexFrom(before, ")", open) >= 0:
+        ret false
+    end
+    head := str.Trim(before.Substr(0, open))
+    ret str.EndsWith(head, " in") or str.EndsWith(head, "\nin")
+end
+
+func queries_follows(text: str, name: str, word: str): bool:
+    low := text.Lower()
+    mark := ":" + name.Lower()
+    mut at := str.IndexOf(low, mark)
+    until at >= 0:
+        stop := at + mark.Len()
+        if stop >= low.Len() or not queries_word(low[stop]):
+            after := str.Trim(low.Substr(stop, low.Len() - stop))
+            before := str.Trim(low.Substr(0, at))
+            if str.Equals(word, "is null") and str.StartsWith(after, "is null"):
+                ret true
+            end
+            if str.Equals(word, "compare") and queries_compared(before, after):
+                ret true
+            end
+            if str.Equals(word, "set") and str.IndexOf(before, " where ") < 0 and
+                str.IndexOf(before, "\nwhere ") < 0:
+                ret true
+            end
+        end
+        at = str.IndexFrom(low, mark, stop)
+    end
+    ret false
+end
+
+func queries_param_name(name: str): str:
+    reserved := "|c|a|r|out|db|orm|sql|str|in|to|by|on|type|each|repeat|until|match|switch|layout|component|impl|export|input|and|or|not|try|catch|throw|if|else|end|func|ret|mut|pub|struct|enum|this|true|false|null|use|static|const|import|include|package|pure|break|continue|interface|defer|dyn|as|"
+    ret str.Contains(reserved, "|" + name + "|") ? name + "_" : name.Copy()
+end
+
+func queries_adders(text: str): str:
+    mut out := str.Replace(text, "_text(a, ", "sql.AddText(a, ")
+    out = str.Replace(out, "_int(a, ", "sql.AddInt(a, ")
+    out = str.Replace(out, "_float(a, ", "sql.AddFloat(a, ")
+    out = str.Replace(out, "_bool(a, ", "sql.AddBool(a, ")
+    ret str.Replace(out, "_null(a)", "sql.AddNull(a)")
+end
+
+func queries_bind(arg: QueryArg): str:
+    c := CrudCol { base = arg.base, spelling = arg.spelling, cases = arg.cases }
+    if not arg.nullable:
+        ret queries_adders(crud_bind_one(c, arg.name, "    "))
+    end
+    ret queries_adders(
+        "    if " + arg.name + ".IsSome():\n" +
+            crud_bind_one(c, arg.name + ".Unwrap()", "        ") + "    else:\n        _null(a)\n    end\n"
+    )
+end
+
+func queries_table_uses(text: str, table: str): int:
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    crud_sql_words(text, words)
+    mut n := 0
+    repeat words.Len() in i:
+        if i == 0:
+            continue
+        end
+        before := words.Get(i - 1)
+        if crud_word_is(words.Get(i), table) and
+            (crud_word_is(before, "from") or crud_word_is(before, "join") or
+            str.Equals(before, ",")):
+            n++
+        end
+    end
+    ret n
+end
+
+func queries_full_model(
+    s &: Sema, a &: at.Ast, b &: QueryBuild, an: sql.Analysis, text: str, home: int, out &: CrudModel
+): bool:
+    if an.results.Len() == 0:
+        ret false
+    end
+    first := an.results.Get(0)
+    if first.source.Len() == 0:
+        ret false
+    end
+    mut m := QueryModel {}
+    if not queries_model(s, a, b, first.source, home, m):
+        ret false
+    end
+    if m.cols.Len() != an.results.Len() or queries_table_uses(text, first.source) > 1:
+        ret false
+    end
+    mut seen := Vector {} as Vector<str>
+    defer seen.Free()
+    mut cols := Vector {} as Vector<CrudCol>
+    each rc in an.results:
+        mut c := CrudCol {}
+        if not str.Equals(rc.source.Lower(), first.source.Lower()) or
+            not str.Equals(rc.name.Lower(), rc.column.Lower()) or
+            not queries_column(m, rc.column, c) or queries_has(seen, c.field) or
+            (rc.nullable and not c.nullable):
+            cols.Free()
+            ret false
+        end
+        seen.Push(c.field)
+        cols.Push(c)
+    end
+    out = CrudModel { dialect = b.dialect, table = m.table, spelling = m.spelling, cols = cols }
+    ret true
+end
+
+func queries_row(
+    s &: Sema,
+    a &: at.Ast,
+    b &: QueryBuild,
+    name: str,
+    an: sql.Analysis,
+    home: int,
+    out &: CrudModel
+) throw:
+    mut taken := Vector {} as Vector<str>
+    defer taken.Free()
+    mut cols := Vector {} as Vector<CrudCol>
+    mut fields := ""
+    repeat an.results.Len() in i:
+        rc := an.results.Get(i)
+        mut field := rc.name
+        mut plain := field.Len() > 0
+        repeat field.Len() in k:
+            if not queries_word(field[k]):
+                plain = false
+            end
+        end
+        if not plain or (field[0] >= '0' and field[0] <= '9'):
+            field = "col" + str.FromInt(i + 1)
+        end
+        field = queries_free_name(taken, queries_param_name(field))
+        taken.Push(field)
+        mut c := CrudCol {}
+        mut m := QueryModel {}
+        mut typed := false
+        if rc.source.Len() > 0 and queries_model(s, a, b, rc.source, home, m):
+            typed = queries_column(m, rc.column, c)
+        end
+        if not typed:
+            queries_plain(rc.kind, c)
+        end
+        c.nullable = rc.nullable
+        c.name = rc.name
+        c.field = field.Copy()
+        cols.Push(c)
+        fields += "    pub " + field + ": " + c.spelling + (c.nullable ? "? = null" : "") + "\n"
+    end
+    if fields.Len() == 0:
+        throw Error.New(ErrorKind.Unsupported, "no columns")
+    end
+    b.structs += "pub struct " + name + "Row:\n" + fields + "end\n\n"
+    b.rows.Push(name + "Row")
+    out = CrudModel {
+        dialect = b.dialect,
+        table = name,
+        spelling = name + "Row",
+        cols = cols
+    }
+end
+
+func queries_expand_star(b &: QueryBuild, an: sql.Analysis, text: str): str:
+    low := text.Lower()
+    if not str.StartsWith(low, "select"):
+        ret text
+    end
+    mut i := 6
+    until i < text.Len() and (text[i] == ' ' or text[i] == '\n' or text[i] == '\t' or
+        text[i] == '\r'):
+        i++
+    end
+    if i >= text.Len() or text[i] != '*':
+        ret text
+    end
+    if an.results.Len() > 0 and queries_table_uses(text, an.results.Get(0).source) > 1:
+        ret text
+    end
+    mut list := ""
+    each rc in an.results:
+        if rc.source.Len() == 0:
+            ret text
+        end
+        if not str.Equals(rc.source.Lower(), an.results.Get(0).source.Lower()):
+            ret text
+        end
+        stored := crud_stored(b.dialect, b.root, rc.source, rc.column)
+        list += (list.Len() > 0 ? ", " : "") + crud_quote(b.dialect, stored)
+    end
+    if list.Len() == 0:
+        ret text
+    end
+    ret text.Substr(0, i) + list + text.Substr(i + 1, text.Len() - i - 1)
+end
+
+func queries_positional(body: str, dialect: int): bool:
+    mut quote := 0 as char
+    mut comment := false
+    repeat body.Len() in i:
+        c := body[i]
+        next := i + 1 < body.Len() ? body[i + 1] : ' '
+        if comment:
+            comment = c != '\n'
+        else quote != 0 as char:
+            if c == quote:
+                quote = 0 as char
+            end
+        else c == '\'' or c == '"' or c == '`':
+            quote = c
+        else c == '-' and next == '-':
+            comment = true
+        else c == '?' and dialect != sql.POSTGRES:
+            ret true
+        else c == '$' and next >= '0' and next <= '9':
+            ret true
+        end
+    end
+    ret false
+end
+
+func queries_args(
+    s &: Sema,
+    a &: at.Ast,
+    b &: QueryBuild,
+    an: sql.Analysis,
+    names: Vector<str>,
+    body: str,
+    home: int,
+    out &: Vector<QueryArg>
+):
+    repeat names.Len() in k:
+        raw := names.Get(k)
+        mut arg := QueryArg { name = queries_param_name(raw), base = TY_STR, spelling = "str" }
+        mut kind := sql.TYPE_UNKNOWN
+        mut typed := false
+        each p in an.params:
+            if p.ordinal < 1 or p.ordinal > names.Len() or
+                not str.Equals(names.Get(p.ordinal - 1), raw):
+                continue
+            end
+            if kind == sql.TYPE_UNKNOWN:
+                kind = p.kind
+            end
+            if typed or p.table.Len() == 0 or p.column.Len() == 0:
+                continue
+            end
+            mut m := QueryModel {}
+            mut c := CrudCol {}
+            if queries_model(s, a, b, p.table, home, m) and queries_column(m, p.column, c):
+                writes := str.StartsWith(body.Lower(), "insert") or
+                    (str.StartsWith(body.Lower(), "update") and queries_follows(body, raw, "set"))
+                if writes or queries_follows(body, raw, "compare"):
+                    arg.base = c.base
+                    arg.spelling = c.spelling
+                    arg.cases = c.cases
+                    typed = true
+                end
+                if writes and c.nullable:
+                    arg.nullable = true
+                end
+            end
+        end
+        if not typed:
+            mut c := CrudCol {}
+            queries_plain(kind, c)
+            arg.base = c.base
+            arg.spelling = c.spelling
+        end
+        if queries_follows(body, raw, "is null"):
+            arg.nullable = true
+        end
+        out.Push(arg)
+    end
+end
+
+func queries_one(
+    s &: Sema,
+    a &: at.Ast,
+    b &: QueryBuild,
+    file: str,
+    name: str,
+    kind: int,
+    body: str,
+    line: int,
+    catalog: sql.Catalog,
+    home: int
+):
+    where := "queries/" + file + ":"
+    if queries_has(b.names, name):
+        queries_fail(
+            s,
+            a,
+            b,
+            470,
+            where + str.FromInt(line) + ": " +
+                co.Format1(i18.Tr("two queries are named '%s'"), co.ArgStr(name))
+        )
+        ret
+    end
+    b.names.Push(name)
+    if queries_positional(body, b.dialect):
+        queries_fail(
+            s,
+            a,
+            b,
+            470,
+            where + str.FromInt(line) + ": " +
+                i18.Tr("write parameters as :name, not as ? or $1")
+        )
+        ret
+    end
+    mut report := sql.Report {}
+    mut bound := sql.BindNames(body, catalog.d, report)
+    defer sql.FreeNamedQuery(bound)
+    mut failed := false
+    each item in report.items:
+        if item.severity == sql.ERROR:
+            queries_fail(s, a, b, 470, where + str.FromInt(line) + ": " + item.message)
+            failed = true
+        end
+    end
+    sql.FreeReport(report)
+    if failed:
+        ret
+    end
+    mut an := sql.Analyze(bound.text, catalog)
+    defer sql.FreeAnalysis(an)
+    each item in an.report.items:
+        if item.severity == sql.ERROR:
+            queries_fail(
+                s, a, b, 470, where + str.FromInt(line + item.line - 1) + ": " + item.message
+            )
+            failed = true
+        end
+    end
+    if failed:
+        ret
+    end
+    mut args := Vector {} as Vector<QueryArg>
+    defer args.Free()
+    queries_args(s, a, b, an, bound.names, body, home, args)
+    mut params := "c: orm.Session"
+    mut binds := ""
+    mut seen := Vector {} as Vector<str>
+    defer seen.Free()
+    each arg in args:
+        if not queries_has(seen, arg.name):
+            seen.Push(arg.name)
+            params += ", " + arg.name + ": " + arg.spelling + (arg.nullable ? "?" : "")
+        end
+        binds += queries_bind(arg)
+    end
+    mut text := bound.text.Copy()
+    mut row := CrudModel {}
+    mut type_name := ""
+    reader := "_read_" + name
+    reads := kind == sql.Q_ONE or kind == sql.Q_MANY
+    if reads:
+        if an.results.Len() == 0:
+            queries_fail(
+                s,
+                a,
+                b,
+                470,
+                where + str.FromInt(line) + ": " +
+                    co.Format1(i18.Tr("query '%s' returns no columns"), co.ArgStr(name))
+            )
+            ret
+        end
+        if not queries_full_model(s, a, b, an, text, home, row):
+            try:
+                try queries_row(s, a, b, name, an, home, row)
+            catch e:
+                queries_fail(s, a, b, 470, where + str.FromInt(line) + ": " + e.message)
+                ret
+            end
+        end
+        type_name = row.spelling
+        text = queries_expand_star(b, an, text)
+        b.readers += crud_reader(row, reader) + "\n"
+    end
+    result := kind == sql.Q_ONE ? ": " + type_name + "?" : (kind == sql.Q_MANY ? ": Vector<" +
+        type_name + ">" : (kind == sql.Q_EXECROWS ? ": i64" : ""))
+    mut out := "pub func " + name + "(" + params + ")" + result + " throw:\n    try _check(c)\n" +
+        "    mut a := sql.NewArgs()\n    defer sql.FreeArgs(a)\n" + binds
+    literal := str.Replace(str.Replace(jd_quote(text), "\r", ""), "\n", "\\n")
+    if kind == sql.Q_ONE:
+        out += "    r := try orm.Query(c, " + literal + ", a)\n    defer db.FreeRows(r)\n" +
+            "    mut out := null as " + type_name + "?\n    if r.Next():\n        out = try " +
+            reader + "(r)\n    end\n    if r.Failed():\n        throw orm.Failure(c)\n    end\n" +
+            "    ret out\n"
+    else kind == sql.Q_MANY:
+        out += "    r := try orm.Query(c, " + literal + ", a)\n    defer db.FreeRows(r)\n" +
+            "    mut out := Vector {} as Vector<" + type_name + ">\n    until r.Next():\n" +
+            "        out.Push(try " + reader + "(r))\n    end\n    if r.Failed():\n" +
+            "        out.Free()\n        throw orm.Failure(c)\n    end\n    ret out\n"
+    else kind == sql.Q_EXECROWS:
+        out += "    ret try orm.Exec(c, " + literal + ", a)\n"
+    else:
+        out += "    _changed := try orm.Exec(c, " + literal + ", a)\n"
+    end
+    b.funcs += out + "end\n\n"
+end
+
+func queries_body(lines: Vector<str>, from: int, line &: int): str:
+    mut body := ""
+    mut started := false
+    repeat from to lines.Len() - 1 in i:
+        trimmed := str.Trim(lines.Get(i))
+        if str.StartsWith(trimmed, "-- name:") or str.StartsWith(trimmed, "--name:"):
+            break
+        end
+        comment := str.StartsWith(trimmed, "--")
+        if not started:
+            if comment or trimmed.Len() == 0:
+                continue
+            end
+            started = true
+            line = i + 1
+        end
+        body += (comment ? "" : str.TrimRight(lines.Get(i))) + "\n"
+    end
+    mut out := str.TrimRight(body)
+    if str.EndsWith(out, ";"):
+        out = str.TrimRight(out.Substr(0, out.Len() - 1))
+    end
+    ret out
+end
+
+func queries_functions(
+    s &: Sema, a &: at.Ast, b &: QueryBuild, dir: str, catalog: sql.Catalog
+):
+    home := scope_new(s, SCOPE_BLOCK, 0)
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    queries_sql_files(dir, files)
+    each file in files:
+        text := io.ReadFile(pth.PathJoin(dir, file))
+        mut report := sql.Report {}
+        mut queries := sql.ParseQueries(text, report)
+        mut failed := false
+        each item in report.items:
+            if item.severity == sql.ERROR:
+                queries_fail(
+                    s, a, b, 470, "queries/" + file + ":" + str.FromInt(item.line) + ": " +
+                        item.message
+                )
+                failed = true
+            end
+        end
+        sql.FreeReport(report)
+        if not failed:
+            lines := str.Split(text, "\n")
+            defer lines.Free()
+            each q in queries:
+                mut line := q.line
+                body := queries_body(lines, q.line, line)
+                queries_one(s, a, b, file, q.name, q.kind, body, line, catalog, home)
+            end
+        end
+        sql.FreeQueries(queries)
+    end
+end
+
+func queries_helpers(b: QueryBuild): str:
+    mut out := "func _check(c: orm.Session) throw:\n    if c.Kind() != \"" + b.engine +
+        "\":\n        throw Error.New(ErrorKind.Unsupported, \"these queries are written for " +
+        b.engine + "\")\n    end\nend\n\n"
+    if str.Contains(b.readers, "_fit("):
+        out += "func _fit(v: i64, lo: i64, hi: i64, column: str): i64 throw:\n" +
+            "    if v < lo or v > hi:\n" +
+            "        message := column + \" holds a number that does not fit its field\"\n" +
+            "        throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()\n    end\n" +
+            "    ret v\nend\n\n"
+    end
+    if str.Contains(b.readers, "_unknown("):
+        out += "func _unknown(column: str, name: str): Error:\n" +
+            "    message := column + \" holds the unknown case '\" + name + \"'\"\n" +
+            "    ret Error.New(ErrorKind.TypeMismatch, message).OwnMessage()\nend\n\n"
+    end
+    ret out
+end
+
+func queries_share(s &: Sema, b &: QueryBuild, home: int):
+    syms := scope_at(s, b.owner).symbols
+    repeat syms.Len() in i:
+        sym := syms.Get(i)
+        kind := sym_at(s, sym).kind
+        if (kind == SYM_STRUCT or kind == SYM_ENUM or kind == SYM_ALIAS or kind == SYM_PACKAGE) and
+            scope_lookup_local(s, home, sym_at(s, sym).name) == 0:
+            _defined := scope_define(s, home, sym)
+        end
+    end
+end
+
+func queries_give_back(s &: Sema, a &: at.Ast, members: int, owner: int):
+    syms := scope_at(s, members).symbols
+    repeat syms.Len() in i:
+        sym := syms.Get(i)
+        v := sym_at(s, sym)
+        kind := v.kind
+        made := kind == SYM_STRUCT or
+            ((kind == SYM_INTERFACE or kind == SYM_FUNC) and v.decl != 0 and
+            at.Get(a, v.decl).synthetic)
+        if made and scope_lookup_local(s, owner, v.name) == 0:
+            _defined := scope_define(s, owner, sym)
+        end
+    end
+end
+
+func queries_point_imports(s &: Sema, a &: at.Ast, members: int, header: int):
+    mut path := ""
+    repeat at.ChildCount(a, header) in i:
+        d := at.Get(a, at.Child(a, header, i))
+        if d.kind == at.AST_IMPORT and str.Equals(d.name, "db.orm"):
+            path = d.type_str
+        end
+    end
+    each q in s.queries:
+        if q.members == members:
+            mut node := at.Get(a, q.imp)
+            node.type_str = path.Copy()
+            at.Put(a, q.imp, node)
+        end
+    end
+end
+
+func queries_adopt(
+    a &: at.Ast, from: int, program: int, home: str
+):
+    repeat at.ChildCount(a, from) in i:
+        did := at.Child(a, from, i)
+        mut d := at.Get(a, did)
+        if not d.synthetic:
+            d.synthetic = true
+            if d.kind != at.AST_IMPORT:
+                d.home_pkg = home.Copy()
+            end
+            at.Put(a, did, d)
+        end
+        at.AddChild(a, program, did)
+    end
+end
+
+func queries_compile(s &: Sema, a &: at.Ast, b &: QueryBuild, q: QueriesImport, program: int):
+    text := queries_helpers(b) + b.readers + b.funcs
+    header := derive_parse(
+        s,
+        a,
+        str.Contains(b.structs + text, "db.") ? QUERIES_HEADER : QUERIES_READS,
+        "<derived>"
+    )
+    types := derive_parse(s, a, b.structs, "<derived>")
+    made := derive_parse(s, a, text, "<derived>")
+    if header == 0 or types == 0 or made == 0:
+        ret
+    end
+    each name in b.rows:
+        if scope_lookup_local(s, s.global, name) != 0:
+            serr(
+                s,
+                1,
+                span_of(a, q.imp),
+                co.Format1(i18.Tr("redefinition of '%s'"), co.ArgStr(name))
+            )
+            ret
+        end
+    end
+    save_global := s.global
+    save_cur := s.cur
+    save_pkg := s.pkg
+    save_program := s.program
+    save_file := s.file
+    save_lang := s.lang
+    save_pending := s.pending
+    save_in_pkg := s.in_pkg
+    save_cur_func := s.cur_func
+    s.global = q.members
+    s.cur = q.members
+    s.lang = "en"
+    s.file = q.dir
+    s.pending = Vector {} as Vector<int>
+    s.in_pkg = true
+    s.cur_func = 0
+    s.program = header
+    load_imports(s, a, header)
+    queries_share(s, b, q.members)
+    s.program = types
+    sema_collect(s, a, types)
+    s.program = made
+    s.pkg = q.pkg
+    sema_collect(s, a, made)
+    sema_check_pass(s, a, made)
+    queries_give_back(s, a, q.members, save_global)
+    s.global = save_global
+    s.cur = save_cur
+    s.pkg = save_pkg
+    s.program = save_program
+    s.file = save_file
+    s.lang = save_lang
+    s.pending.Free()
+    s.pending = save_pending
+    s.in_pkg = save_in_pkg
+    s.cur_func = save_cur_func
+    queries_adopt(a, header, program, q.pkg)
+    queries_adopt(a, types, program, str.Equals(save_pkg, "main") ? "" : save_pkg)
+    queries_adopt(a, made, program, q.pkg)
+    queries_point_imports(s, a, q.members, header)
+end
+
+func queries_generate(s &: Sema, a &: at.Ast, q: QueriesImport, program: int):
+    root := model_parent(q.dir)
+    mut b := QueryBuild { root = root, from = q.file, imp = q.imp, owner = q.owner }
+    probe := SemaModel { file = q.file, table_node = q.imp }
+    b.dialect = model_read_dialect(s, a, root, probe)
+    if b.dialect < 0:
+        queries_fail(
+            s,
+            a,
+            b,
+            472,
+            i18.Tr("db.orm needs a [db] 'dialect' in the salam.toml of the struct's project")
+        )
+        ret
+    end
+    b.engine = b.dialect == sql.SQLITE ? "sqlite" : (b.dialect == sql.MYSQL ? "mysql" : "postgres")
+    mut catalog := sql.NewCatalog(sql.DialectOf(b.dialect))
+    defer sql.FreeCatalog(catalog)
+    if not model_apply_migrations(s, a, root, probe, catalog):
+        ret
+    end
+    queries_functions(s, a, b, q.dir, catalog)
+    queries_compile(s, a, b, q, program)
+end
+
+func queries_populate(s &: Sema, a &: at.Ast, program: int):
+    repeat s.queries.Len() in i:
+        mut q := s.queries.Get(i)
+        if q.owner == s.global and not q.done and not q.repeated:
+            q.done = true
+            s.queries.Set(i, q)
+            queries_generate(s, a, q, program)
+        end
+    end
+end
+
+pub func SynthSym(s &: Sema, name: str, decl: int): int:
+    found := scope_lookup_local(s, s.global, name)
+    if queries_declares(s, found, decl):
+        ret found
+    end
+    each q in s.queries:
+        own := scope_lookup_local(s, q.members, name)
+        if queries_declares(s, own, decl):
+            ret own
+        end
+    end
+    ret found
+end

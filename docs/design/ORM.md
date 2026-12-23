@@ -261,10 +261,12 @@ SELECT * FROM users WHERE email = :email;
 SELECT id, name FROM users WHERE age >= :min_age ORDER BY name LIMIT :max_rows;
 ```
 
-The compiler reads these files during the build and adds the functions to
-package `queries`:
+A file that writes `import queries` (Persian `پرسمان ها`) gets these files of
+its project, compiled during the build. Nothing is generated on disk.
 
 ```salam
+import queries
+
 found := try queries.UserByEmail(c, email)          // User?
 adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 ```
@@ -277,14 +279,18 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 | `:execrows` | changed rows, `i64`       |
 
 - When the result columns are exactly the columns of a model's table, the type
-  is that model. Otherwise it is `<Name>Row`.
+  is that model. Otherwise it is `<Name>Row`, a type of the importing package.
 - A `:name` parameter becomes a function parameter of that name, in order of
-  first appearance. Its type comes from the column it is compared with. A name
-  used twice is one Salam parameter, bound twice where the dialect uses `?`.
+  first appearance. A name used twice is one Salam parameter, bound twice where
+  the dialect uses `?`.
+- A parameter has the model's custom type when it is compared with that column,
+  listed in `IN (...)` or written to it. Anywhere else, such as inside `LIKE`,
+  it has the plain type.
+- `?` and `$1` are build errors: every parameter needs a name.
 - A `::` cast and text inside a string are never parameters.
-- `:name` is new in `std/db/sql`. `$1` and `?` keep working where the dialect
-  has them.
 - `-- name:` headers are the ones `salam sql generate` reads today.
+- `SELECT *` on one table is sent to the database with the columns named, so a
+  column added later does not shift what is read.
 
 ## 6. Column types
 

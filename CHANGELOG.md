@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
 - `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
 - `db.mongodb`: `mongodb.NewPool` (Persian `استخر جدید`) lends clients to threads, since one `Client` cannot be shared between them.
 - `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
 - Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.

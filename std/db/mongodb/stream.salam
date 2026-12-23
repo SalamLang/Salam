@@ -23,6 +23,7 @@ struct _Stream:
     pub pipeline: bson.Doc = bson.Doc {}
     pub options: bson.Doc = bson.Doc {}
     pub server: void* = null
+    pub dials: i64 = 0
     pub session: void* = null
     pub wire: int = 0
     pub source: str = ""
@@ -231,6 +232,7 @@ func _open_stream(stream: _Stream*, resuming: bool): bool:
     stream[0].session = client[0].active
     s := stream[0].server as _Server*
     stream[0].wire = s[0].conn != null ? (s[0].conn as _Conn*)[0].wire : 0
+    stream[0].dials = s[0].dials
     _stream_batch(stream, "cursor.firstBatch")
     full := stream[0].reply.Get("cursor.ns").AsString()
     dot := str.IndexOf(full, ".")
@@ -254,6 +256,10 @@ end
 func _kill_stream(stream: _Stream*):
     if stream[0].id == 0: ret end
     client := (stream[0].ns as _Ns*)[0].client as _Client*
+    if not _same_link(client, stream[0].server, stream[0].dials):
+        stream[0].id = 0
+        ret
+    end
     command := bson.New().Add("killCursors", stream[0].source)
     command.OpenArray("cursors").Push(stream[0].id).Close()
     mut before := _Fault {}
@@ -296,6 +302,13 @@ func _more_changes(stream: _Stream*): bool:
         stream[0].id = 0
         stream[0].over = true
         ret false
+    end
+    if not _same_link(client, stream[0].server, stream[0].dials):
+        stream[0].id = 0
+        if not _open_stream(stream, true): ret false end
+        _clear_fault(stream[0].fault)
+        _clear_fault(client[0].fault)
+        ret true
     end
     command := bson.New().Add("getMore", stream[0].id).Add("collection", stream[0].source)
     batch := _stream_option(stream, "batchSize")

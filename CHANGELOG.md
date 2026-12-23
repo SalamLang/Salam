@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` does client-side field level encryption: `mongodb.NewEncryption` encrypts and decrypts values and manages data keys under a local master key, in the format other MongoDB drivers read. Encryption is explicit; nothing is encrypted automatically.
+- Fixes `bson.Parse` reading `{"$dbPointer": ...}` as an ordinary document.
 - `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.

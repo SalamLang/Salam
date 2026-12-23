@@ -1,0 +1,57 @@
+import db.mongodb
+import encoding.bson
+import mem
+
+const DETERMINISTIC := "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+
+func main:
+    client := mongodb.Connect("mongodb://127.0.0.1:27017/")
+    defer client.Close()
+    _old := client.DB("demo").Drop()
+
+    master := mem.AllocateZeroed(96 as u64) as u8*
+    defer mem.Free(master as void*)
+    repeat 96 in i:
+        master[i] = i as u8
+    end
+    providers := bson.New()
+    defer providers.Free()
+    providers.Open("local").Add("key", bson.Binary { data = master as void*, len = 96 }).Close()
+
+    enc := mongodb.NewEncryption(client, "demo", "keys", providers)
+    defer enc.Close()
+    println enc.Ok(), enc.handle != null
+
+    id := enc.CreateDataKey(bson.Parse(`{"keyAltNames": ["patients"]}`))
+    defer id.Free()
+    spare := enc.CreateDataKey()
+    defer spare.Free()
+
+    form := bson.Parse(`{"name": "Sara", "ssn": "123-45-6789"}`)
+    options := bson.New().Add("algorithm", DETERMINISTIC).Add("keyAltName", "patients")
+    ssn := enc.Encrypt(form.Get("ssn"), options)
+    defer ssn.Free()
+
+    patients := client.DB("demo").Coll("patients")
+    _saved := patients.InsertOne(bson.New().Add("name", "Sara").Add("ssn", ssn))
+
+    found := patients.FindOne(bson.New().Add("ssn", ssn))
+    println enc.DecryptDoc(found).Get("ssn").AsString()
+    println enc.Decrypt(ssn).Get("v").AsString()
+
+    println enc.GetKey(id).Get("keyAltNames.0").AsString()
+    println enc.GetKeyByAltName("patients").Has("keyMaterial")
+    println enc.AddKeyAltName(id, "people"), enc.RemoveKeyAltName(id, "people")
+    println enc.DeleteKey(spare)
+
+    keys := enc.GetKeys()
+    mut count := 0
+    until keys.Next():
+        count++
+    end
+    keys.Close()
+    println count
+
+    _wrong := enc.Encrypt(form.Get("ssn"), bson.New().Add("algorithm", "none"))
+    println enc.Error()
+end

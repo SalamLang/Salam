@@ -27,6 +27,7 @@ mut chunks := Vector {} as Vector<bson.Doc>
 mut indexes := ""
 mut damage := ""
 mut refuse_chunk := 0
+mut live := 0 as i64
 
 func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
     mut got := 0
@@ -130,7 +131,7 @@ func found(request: bson.Doc): bson.Doc:
         if limit == 0: break end
     end
     reply.Close()
-    reply.Add("id", 0 as i64).Add("ns", "shop." + name).Close()
+    reply.Add("id", shelf(name) ? live : 0 as i64).Add("ns", "shop." + name).Close()
     reply.Add("ok", 1.0)
     ret reply
 end
@@ -157,6 +158,17 @@ func removed(request: bson.Doc, statement: bson.Value): int:
     ret count
 end
 
+func taken(chunk: bson.Doc): bool:
+    mine := chunk.Get("files_id").AsObjectId()
+    each other in chunks:
+        if other.Get("n").AsInt() == chunk.Get("n").AsInt() and
+            other.Get("files_id").AsObjectId().Equals(mine):
+            ret true
+        end
+    end
+    ret false
+end
+
 func answer(request: bson.Doc, sequence: Vector<bson.Doc>): bson.Doc:
     command := request.KeyAt(0)
     if command == "find": ret found(request) end
@@ -167,6 +179,12 @@ func answer(request: bson.Doc, sequence: Vector<bson.Doc>): bson.Doc:
             ret bson.Parse(`{"ok":0,"code":8,"errmsg":"refused"}`)
         end
         each document in sequence:
+            if shelf(name) and taken(document):
+                reply := bson.New().Add("n", 0)
+                reply.OpenArray("writeErrors").OpenItem().Add("index", 0).Add("code", 11000)
+                reply.Add("errmsg", "duplicate key").Close().Close()
+                ret reply.Add("ok", 1.0)
+            end
             if shelf(name):
                 chunks.Push(document.Clone())
             else:
@@ -374,6 +392,47 @@ func sizes(c: mongodb.Client):
     println dropped.Abort(), "chunks", chunks.Len(), dropped.Write("x"), dropped.Error()
 end
 
+func careful(c: mongodb.Client):
+    println "-- an existing file is not harmed"
+    bucket := c.DB("shop").Bucket(bson.Parse(`{"chunkSizeBytes":8}`))
+    existing := store(bucket, "precious", 20)
+    again := bson.New().Add("_id", existing)
+    defer again.Free()
+    mut idle := bucket.OpenUpload("precious", again)
+    println idle.Abort(), "chunks", chunks.Len()
+    mut clash := bucket.OpenUpload("precious", again)
+    println clash.Write("0123456789"), clash.Error()
+    println clash.Abort(), "chunks", chunks.Len()
+
+    println "-- bad options refuse everything"
+    broken := c.DB("shop").Bucket(bson.Parse(`{"bucket_name":"photos"}`))
+    println broken.Drop(), c.Error()
+    mut upload := broken.OpenUpload("x")
+    println upload.Write("x"), upload.Close(), c.Error()
+    println broken.Delete(existing), "files", files.Len() > 0, "chunks", chunks.Len()
+
+    println "-- a failed download keeps the old file"
+    target := "mongo_gridfs_kept.tmp"
+    os.WriteFile(target, "keep me")
+    live = 9
+    damage = "short"
+    println bucket.DownloadFile(existing, target), c.Error(), os.FileSize(target)
+    damage = ""
+    println bucket.DownloadFile(existing, "no/such/folder/file"), c.Error()
+    live = 0
+    println bucket.DownloadFile(existing, target), os.FileSize(target)
+    os.Remove(target)
+
+    println "-- a missing revision"
+    mut late := bucket.OpenDownloadByName("precious", 5)
+    println late.Error()
+    late.Close()
+    mut nobody := bucket.OpenDownloadByName("nobody", 5)
+    println nobody.Error()
+    nobody.Close()
+    println bucket.Drop()
+end
+
 func paths(c: mongodb.Client):
     println "-- files on disk"
     bucket := c.DB("shop").Bucket()
@@ -402,6 +461,7 @@ func main:
     uri := "mongodb://" + address() + "/?directConnection=true"
     c := mongodb.Connect(uri)
     sizes(c)
+    careful(c)
     paths(c)
     c.RunCommand("admin", bson.New().Add("shutdown", 1))
     c.Close()

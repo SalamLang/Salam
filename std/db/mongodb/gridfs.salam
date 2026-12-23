@@ -33,6 +33,8 @@ const _LARGEST_CHUNK := 16000000
 
 const _FILE_PIECE := 65536
 
+const _NO_FILE := "there is no such file in the bucket"
+
 struct _Upload:
     pub ns: void* = null
     pub key: bson.Doc = bson.Doc {}
@@ -43,6 +45,7 @@ struct _Upload:
     pub used: int = 0
     pub n: int = 0
     pub length: i64 = 0
+    pub stored: bool = false
     pub fault: _Fault = _Fault {}
 end
 
@@ -185,7 +188,7 @@ pub struct Bucket:
     @fa "حذف"
     pub func Drop(): bool:
         ns := this.handle as _Ns*
-        ns[0].indexed = false
+        _forget_indexes(ns)
         files := Collection { handle = ns as void* }
         chunks := _chunks(ns)
         if not files.Drop(): ret false end
@@ -253,7 +256,10 @@ pub struct Upload:
     pub func Abort(): bool:
         upload := this.handle as _Upload*
         if upload == null: ret false end
-        done := _remove_chunks(upload[0].ns as _Ns*, upload[0].key.Get("_id"))
+        mut done := true
+        if upload[0].stored:
+            done = _remove_chunks(upload[0].ns as _Ns*, upload[0].key.Get("_id"))
+        end
         _free_upload(upload)
         this.handle = null
         ret done
@@ -320,25 +326,52 @@ pub struct Download:
     end
 end
 
+func _forget_in(names &: Vector<void*>, db: str, coll: str):
+    each p in names:
+        cell := p as _Ns*
+        if cell[0].db == db and cell[0].coll == coll: cell[0].indexed = false end
+    end
+end
+
+func _forget_indexes(ns: _Ns*):
+    client := ns[0].client as _Client*
+    _forget_in(client[0].names, ns[0].db, ns[0].coll)
+    each p in client[0].sessions:
+        session := p as _Session*
+        _forget_in(session[0].names, ns[0].db, ns[0].coll)
+    end
+end
+
+func _is_bucket_setting(key: str): bool:
+    ret key == "readConcern" or key == "writeConcern" or key == "readPreference" or
+        key == "readPreferenceTags" or key == "maxStalenessSeconds"
+end
+
 func _bucket(client: _Client*, db: str, session: void*, options: bson.Doc): Bucket:
     mut name := "fs"
     mut size := _CHUNK_SIZE as i64
     kept := bson.New()
     defer kept.Free()
-    if options.handle != null and _usable(client, options, "options"):
+    mut refused := options.handle != null and not _usable(client, options, "options")
+    if options.handle != null and not refused:
         mut fields := options.Walk()
         until fields.Next():
             key := fields.Key()
             if key == "bucketName":
                 name = fields.Current().AsString()
+                if name.Len() == 0: refused = true end
             else key == "chunkSizeBytes":
                 size = fields.Current().AsLong()
-            else:
+            else _is_bucket_setting(key):
                 kept.Add(key, fields.Current())
+            else:
+                refused = true
             end
             _drop(key)
         end
+        if refused: _fail(client[0].fault, "the bucket options are not valid") end
     end
+    if refused: kept.Add("refused", true) end
     kept.Add("chunkSizeBytes", size)
     files := name + ".files"
     cell := _cell(client, db, files, kept, session)
@@ -363,7 +396,7 @@ func _matching(field: str, id: bson.Value): bson.Doc:
 end
 
 func _missing(client: _Client*):
-    _fail(client[0].fault, "there is no such file in the bucket")
+    _fail(client[0].fault, _NO_FILE)
 end
 
 func _transacting(ns: _Ns*): bool:
@@ -437,6 +470,10 @@ func _open_upload(ns: _Ns*, name: str, options: bson.Doc): Upload:
     client := _client_of(ns)
     mut chunk := ns[0].settings.Get("chunkSizeBytes").AsLong()
     given := options.handle != null
+    if ns[0].settings.Has("refused"):
+        _fail(upload[0].fault, "the bucket options are not valid")
+        ret out
+    end
     if given and not _usable(client, options, "options"):
         _copy_fault(upload[0].fault, client[0].fault)
         ret out
@@ -482,9 +519,11 @@ func _flush_chunk(upload: _Upload*): bool:
     chunks := _chunks(ns)
     if not chunks.InsertOne(document).ok:
         client := ns[0].client as _Client*
+        if client[0].fault.code != 11000: upload[0].stored = true end
         _copy_fault(upload[0].fault, client[0].fault)
         ret false
     end
+    upload[0].stored = true
     upload[0].n++
     upload[0].used = 0
     ret true
@@ -577,6 +616,10 @@ func _start_download(ns: _Ns*, download: _Download*, info: bson.Doc):
         _copy_fault(download[0].fault, client[0].fault)
         ret
     end
+    if not info.Get("length").IsNumber():
+        _fail(download[0].fault, "the files document of this file is not valid")
+        ret
+    end
     download[0].length = info.Get("length").AsLong()
     download[0].size = info.Get("chunkSize").AsLong()
     if download[0].length == 0: ret end
@@ -616,6 +659,17 @@ func _open_named(ns: _Ns*, name: str, revision: int): Download:
     _start_download(
         ns, download, files.FindOne(filter, options)
     )
+    if revision != -1 and download[0].fault.message == _NO_FILE:
+        named := files.FindOne(filter)
+        defer named.Free()
+        client := ns[0].client as _Client*
+        if not client[0].fault.failed:
+            _fail(
+                client[0].fault, named.Len() > 0 ? "there is no such revision of the file" : _NO_FILE
+            )
+            _copy_fault(download[0].fault, client[0].fault)
+        end
+    end
     ret Download { handle = download as void* }
 end
 
@@ -681,43 +735,72 @@ func _read_file(download: _Download*, buffer: u8*, max: int): int:
     ret copied
 end
 
-func _save(found: Download, ns: _Ns*, path: str): bool:
-    mut download := found
-    defer download.Close()
-    client := ns[0].client as _Client*
-    state := download.handle as _Download*
-    if not download.Ok():
-        _copy_fault(client[0].fault, state[0].fault)
-        ret false
-    end
+func _write_to(download: Download, path: str, f &: _Fault): bool:
     file := os.Open(path, "wb")
     if file == null:
-        _fail(client[0].fault, "cannot create the downloaded file")
+        _fail(f, "cannot create the downloaded file")
         ret false
     end
+    state := download.handle as _Download*
     buffer := mem.Allocate(_FILE_PIECE as u64)
     defer mem.Free(buffer)
     mut done := false
     until true:
         got := download.Read(buffer, _FILE_PIECE)
         if got < 0:
-            _copy_fault(client[0].fault, state[0].fault)
+            _copy_fault(f, state[0].fault)
             break
         end
         if got == 0:
             done = fflush(file as void*) == 0
-            if not done: _fail(client[0].fault, "could not write the downloaded file") end
+            if not done: _fail(f, "could not write the downloaded file") end
             break
         end
         if fwrite(
             buffer, 1 as u64, got as u64, file as void*
         ) != got as u64:
-            _fail(client[0].fault, "could not write the downloaded file")
+            _fail(f, "could not write the downloaded file")
             break
         end
     end
     io.Close(file)
     if not done: os.Remove(path) end
+    ret done
+end
+
+func _replace(part: str, path: str): bool:
+    if os.Move(part, path) == 0: ret true end
+    if SALAM_OS_WINDOWS:
+        os.Remove(path)
+        if os.Move(part, path) == 0: ret true end
+    end
+    os.Remove(part)
+    ret false
+end
+
+func _save(found: Download, ns: _Ns*, path: str): bool:
+    mut download := found
+    client := ns[0].client as _Client*
+    mut failure := _Fault {}
+    defer _clear_fault(failure)
+    mut done := false
+    if download.Ok():
+        unique := bson.NewObjectId()
+        suffix := unique.Hex()
+        part := path + ".part-" + suffix
+        done = _write_to(download, part, failure)
+        if done and not _replace(part, path):
+            _fail(failure, "cannot create the downloaded file")
+            done = false
+        end
+        mem.Free(suffix as void*)
+        mem.Free(part as void*)
+    else:
+        state := download.handle as _Download*
+        _copy_fault(failure, state[0].fault)
+    end
+    download.Close()
+    if not done: _copy_fault(client[0].fault, failure) end
     ret done
 end
 

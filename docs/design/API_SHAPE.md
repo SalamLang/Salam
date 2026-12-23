@@ -2054,7 +2054,7 @@ which reports it where it is included.
 | code | fires when |
 | ---- | ---------- |
 | W360 | a func of `main.salam` takes a `Request`; or a func named like a handler (`Get`, `Post`, `Put`, `Patch`, `Delete`, or the Persian names) that takes a `Request` sits in `services/`, `store/`, `config.salam` or a data folder |
-| W361 | a file of `routes/`, `rpc/`, `middleware/`, `services/` or `lib/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
+| W361 | a file of `routes/`, `rpc/`, `middleware/`, `services/` or `lib/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...) or `queries` (`main.salam` and `config.salam` too for `queries`): store/ is the only code that touches the database |
 | W362 | a file of `services/` imports a protocol package (`net.http` and the packages under it, `net.router`, `net.websocket`, `net.socketio`, `web`, `grpc`, `rpc`, `graphql`), or a func of it takes a `Request` or a `Response`. `net.api` is not a protocol here: services throw `api.Fail` and build `api.Page` |
 | W363 | a file of a data folder imports a package that does I/O (the protocol packages, `db`, `os`, `io`, `fs`, `log`, any `net.*` but `net.api`), names `store.` or `services.`, or has a func that takes a `Request` |
 | W364 | the W362 rule, for `store/` |

@@ -1,0 +1,188 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import sync
+import encoding.bson
+
+const _ACQUIRE_MS := 30000
+
+struct _Pool:
+    pub uri: str = ""
+    pub limit: int = 0
+    pub open: int = 0
+    pub closed: bool = false
+    pub idle: Vector<void*> = Vector {} as Vector<void*>
+    pub lent: Vector<void*> = Vector {} as Vector<void*>
+    pub lock: sync.Mutex = sync.Mutex {}
+    pub ready: sync.CondVar = sync.CondVar {}
+end
+
+@en "Pool"
+@fa "استخر"
+pub struct Pool:
+    @en "handle"
+    @fa "دسته"
+    pub handle: void* = null
+
+    @en "Acquire"
+    @fa "گرفتن"
+    pub func Acquire(): Client:
+        ret _acquire(this.handle as _Pool*, _ACQUIRE_MS)
+    end
+
+    @en "Acquire"
+    @fa "گرفتن"
+    pub func Acquire(timeout_ms: int): Client:
+        ret _acquire(this.handle as _Pool*, timeout_ms)
+    end
+
+    @en "Release"
+    @fa "رهاکردن"
+    pub func Release(client: Client):
+        _give_back(this.handle as _Pool*, client)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        _close_pool(this.handle as _Pool*)
+    end
+end
+
+func _no_client(why: str): Client:
+    client := mem.AllocateZeroed(size(_Client) as u64) as _Client*
+    client[0] = _Client {}
+    client[0].closed = true
+    client[0].destroyed = true
+    _fail(client[0].fault, why)
+    ret Client { handle = client as void* }
+end
+
+func _acquire(pool: _Pool*, timeout_ms: int): Client:
+    deadline := sync.NowMs() + timeout_ms as i64
+    sync.Lock(pool[0].lock)
+    until true:
+        if pool[0].closed:
+            sync.Unlock(pool[0].lock)
+            ret _no_client("the pool is closed")
+        end
+        if pool[0].idle.Len() > 0:
+            client := pool[0].idle.Pop()
+            pool[0].lent.Push(client)
+            sync.Unlock(pool[0].lock)
+            ret Client { handle = client }
+        end
+        if pool[0].open < pool[0].limit: break end
+        left := deadline - sync.NowMs()
+        if left <= 0 as i64:
+            sync.Unlock(pool[0].lock)
+            ret _no_client("timed out waiting for a client from the pool")
+        end
+        sync.WaitCondTimeout(pool[0].ready, pool[0].lock, left)
+    end
+    pool[0].open++
+    uri := _keep(pool[0].uri)
+    sync.Unlock(pool[0].lock)
+    client := _open(uri) as void*
+    _drop(uri)
+    sync.Lock(pool[0].lock)
+    pool[0].lent.Push(client)
+    sync.Unlock(pool[0].lock)
+    ret Client { handle = client }
+end
+
+func _take_lent(pool: _Pool*, client: void*): bool:
+    repeat pool[0].lent.Len() in i:
+        if pool[0].lent.Get(i) == client:
+            last := pool[0].lent.Pop()
+            if i < pool[0].lent.Len(): pool[0].lent.Set(i, last) end
+            ret true
+        end
+    end
+    ret false
+end
+
+func _left_open(client: _Client*): bool:
+    if client[0].children > 0: ret true end
+    each p in client[0].sessions:
+        session := p as _Session*
+        if not session[0].ended: ret true end
+    end
+    ret false
+end
+
+func _reset(client: _Client*):
+    _clear_fault(client[0].fault)
+    client[0].reply.Free()
+    client[0].reply = bson.Doc {}
+    _drop(client[0].api_version)
+    client[0].api_version = ""
+    client[0].settings = bson.Doc {}
+    client[0].active = null
+end
+
+func _give_back(pool: _Pool*, lease: Client):
+    mut borrowed := lease
+    sync.Lock(pool[0].lock)
+    if not _take_lent(pool, lease.handle):
+        sync.Unlock(pool[0].lock)
+        ret
+    end
+    client := lease.handle as _Client*
+    if pool[0].closed or client[0].closed or _left_open(client):
+        sync.Unlock(pool[0].lock)
+        borrowed.Close()
+        sync.Lock(pool[0].lock)
+        pool[0].open--
+    else:
+        _reset(client)
+        pool[0].idle.Push(lease.handle)
+    end
+    sync.Signal(pool[0].ready)
+    sync.Unlock(pool[0].lock)
+end
+
+func _close_pool(pool: _Pool*):
+    sync.Lock(pool[0].lock)
+    if pool[0].closed:
+        sync.Unlock(pool[0].lock)
+        ret
+    end
+    pool[0].closed = true
+    mut waiting := pool[0].idle
+    pool[0].idle = Vector {} as Vector<void*>
+    pool[0].open -= waiting.Len()
+    _drop(pool[0].uri)
+    pool[0].uri = ""
+    sync.Broadcast(pool[0].ready)
+    sync.Unlock(pool[0].lock)
+    each p in waiting:
+        mut idle := Client { handle = p }
+        idle.Close()
+    end
+    waiting.Free()
+end
+
+@en "NewPool"
+@fa "استخر جدید"
+pub func NewPool(uri: str, limit: int): Pool:
+    pool := mem.AllocateZeroed(size(_Pool) as u64) as _Pool*
+    pool[0] = _Pool { uri = _keep(uri), limit = limit < 1 ? 1 : limit }
+    pool[0].lock = sync.NewMutex()
+    pool[0].ready = sync.NewCondVar()
+    ret Pool { handle = pool as void* }
+end

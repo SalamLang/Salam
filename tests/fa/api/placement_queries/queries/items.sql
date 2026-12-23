@@ -1,2 +1,6 @@
 -- name: AllItems :many
-SELECT * FROM items ORDER BY id;
+SELECT
+    id,
+    title
+FROM items
+ORDER BY id;

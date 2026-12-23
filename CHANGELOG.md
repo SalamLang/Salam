@@ -8,9 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `db.orm`: a new package for database code. `Session` is what a query function runs on, `Pool`, `Lease` and `Tx` give each request its own connection or transaction, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
+- `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
-- Behaviour change: the functions written by `salam sql generate` take a `dyn orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a driver connection, a lease or a transaction.
+- Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.
 
 - Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
 

@@ -185,7 +185,7 @@ pub func Register(u: User): User throw:
     ret try orm.Insert(c, u)
 end
 
-pub func Find(c: dyn orm.Session, id: UserId): User? throw:
+pub func Find(c: orm.Session, id: UserId): User? throw:
     ret try orm.Get<User>(c, id)
 end
 ```
@@ -224,14 +224,17 @@ with queries.
 `orm.Session` is what a generated function runs on. A handler runs on its own
 thread, so no connection is shared:
 
-- `orm.NewPool(limit, open)` makes an `orm.Pool`. It owns a `db.Pool`, because
-  a lease has to reach the pool it came from.
-- `orm.Acquire(pool)` returns an `orm.Lease`, a `Session` that is given back
-  with `Release()`.
-- `orm.Begin(pool)` returns an `orm.Tx`, a `Session` that keeps one connection
-  until `Commit()` or `Rollback()`, which give it back. A `Tx` that is released
-  without a commit rolls back.
-- A console program can use one connection as its `Session`.
+- `orm.NewPool(limit, open)` makes an `orm.Pool`.
+- `orm.Acquire(pool)` returns a session on one connection, given back with
+  `Release()`.
+- `orm.Begin(pool)` returns a session inside a transaction, which keeps one
+  connection until `Commit()` or `Rollback()`. Releasing it without a commit
+  rolls back.
+- A console program uses a pool of one.
+
+A session is a small value (pool, slot, sequence number), not an interface: an
+interface value is allocated on each call and never freed. The sequence number
+makes a copy that outlives `Release` refuse to run.
 
 ```salam
 pub func Transfer(source: AccountId, target: AccountId, amount: i64) throw:
@@ -371,10 +374,9 @@ batch that adds them.
 
 ## 8. Runtime
 
-- A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Session`,
-  `Lease`, `Tx` and the errors. The rest is derived per model.
-- `Session` is a new interface: `Kind`, `ExecArgs`, `QueryArgs`, `Changes`,
-  `LastInsertId`, `Error`. `db.ArgsTx` gained the last three.
+- A small package, `std/db/orm` (Persian `نگاشت`, proposed), holds `Pool`,
+  `Session` and the errors. The rest is derived per model. `db.ArgsTx` gained
+  `Changes`, `LastInsertId` and `Error` for it.
 - Values are always bound, never put into the SQL text.
 - A unique violation has the error kind `AlreadyExists`, so "email taken" needs
   no query before the insert, which two requests could both pass.
@@ -442,7 +444,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 1   | this document                                                                                                                                    |
 | 2   | `std/db/sql`: keys, unique constraints, indices, foreign keys and default text in the catalog                                                    |
 | 3   | `std/db/sql`: `:name` parameters                                                                                                                 |
-| 4   | `std/db/orm`: `Session`, leases, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
+| 4   | `std/db/orm`: `Session`, pools, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
 | 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                     |
 | 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                            |
 | 7   | compiler: `queries/`                                                                                                                             |
@@ -472,3 +474,6 @@ Done means:
   but not the order of creation. Ordering by another column is a query in
   `queries/` unless that proves too common.
 - `Update` writes all columns. Writing only some is a query.
+- A unique violation is found from the words of the database. A server that
+  answers in another language gives `Io`. Reading SQLSTATE and the MySQL error
+  number would fix that.

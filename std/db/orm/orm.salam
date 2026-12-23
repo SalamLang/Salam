@@ -20,260 +20,258 @@ import mem
 import db
 
 const _WAIT_MS := 5000
+const _LIMIT := 16
 
-@en "Session"
-@fa "نشست"
-pub interface Session:
-    @en "Kind"
-    @fa "نوع"
-    func Kind(): str
-    @en "ExecArgs"
-    @fa "اجرا با مقدارها"
-    func ExecArgs(query: str, args: db.Args): int
-    @en "QueryArgs"
-    @fa "پرسمان با مقدارها"
-    func QueryArgs(query: str, args: db.Args): dyn db.Rows
-    @en "Changes"
-    @fa "تعداد تغییرات"
-    func Changes(): i64
-    @en "LastInsertId"
-    @fa "شناسه آخرین درج"
-    func LastInsertId(): i64
-    @en "Error"
-    @fa "خطا"
-    func Error(): str
+@en "Slot"
+@fa "جایگاه"
+pub struct Slot:
+    @en "seq"
+    @fa "نوبت"
+    pub seq: int = 0
+    @en "conn"
+    @fa "اتصال"
+    pub conn: Vector<dyn db.Connection> = Vector {}
+    @en "bound"
+    @fa "اتصال مقداردار"
+    pub bound: Vector<dyn db.ArgsConnection> = Vector {}
+    @en "tx"
+    @fa "تراکنش"
+    pub tx: Vector<dyn db.ArgsTx> = Vector {}
+    @en "open"
+    @fa "باز"
+    pub open: bool = false
+end
+
+@en "State"
+@fa "وضعیت"
+pub struct State:
+    @en "pool"
+    @fa "استخر"
+    pub pool: db.Pool
+    @en "slots"
+    @fa "جایگاه‌ها"
+    pub slots: Vector<Slot> = Vector {}
 end
 
 @en "Pool"
-@fa "استخر"
+@fa "استخر پایگاه"
 pub struct Pool:
     @en "cell"
     @fa "خانه"
-    pub cell: Vector<db.Pool> = Vector {}
+    pub cell: Vector<State> = Vector {}
     @en "wait_ms"
     @fa "مهلت انتظار"
     pub wait_ms: int = _WAIT_MS
 end
 
-@en "Lease"
-@fa "اجاره"
-pub struct Lease:
-    @en "pool"
-    @fa "استخر"
-    pub pool: db.Pool* = null
-    @en "id"
-    @fa "شماره"
-    pub id: int = -1
-    @en "conn"
-    @fa "اتصال"
-    pub conn: dyn db.Connection
-    @en "bound"
-    @fa "اتصال مقداردار"
-    pub bound: dyn db.ArgsConnection
+@en "Session"
+@fa "نشست"
+pub struct Session:
+    @en "state"
+    @fa "وضعیت"
+    pub state: State* = null
+    @en "slot"
+    @fa "جایگاه"
+    pub slot: int = -1
+    @en "seq"
+    @fa "نوبت"
+    pub seq: int = 0
+    @en "transaction"
+    @fa "در تراکنش"
+    pub transaction: bool = false
+
+    @en "Active"
+    @fa "زنده"
+    pub func Active(): bool:
+        if this.state == null or this.slot < 0:
+            ret false
+        end
+        at := this.state[0].slots.Ref(this.slot)
+        ret at[0].seq == this.seq and (not this.transaction or at[0].open)
+    end
 
     @en "Kind"
     @fa "نوع"
-    pub func Kind(): str: ret this.conn.Kind() end
+    pub func Kind(): str:
+        if not this.Active():
+            ret ""
+        end
+        ret this.state[0].slots.Ref(this.slot)[0].conn.Get(0).Kind()
+    end
 
     @en "ExecArgs"
     @fa "اجرا با مقدارها"
     pub func ExecArgs(query: str, args: db.Args): int:
-        if this.id < 0:
+        if not this.Active():
             ret -1
         end
-        ret this.bound.ExecArgs(query, args)
+        at := this.state[0].slots.Ref(this.slot)
+        if this.transaction:
+            ret at[0].tx.Get(0).ExecArgs(query, args)
+        end
+        ret at[0].bound.Get(0).ExecArgs(query, args)
     end
 
     @en "QueryArgs"
     @fa "پرسمان با مقدارها"
     pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
-        if this.id < 0:
-            ret _nothing(this.pool).QueryArgs(query, args)
+        if not this.Active():
+            ret _nothing(this.state).QueryArgs(query, args)
         end
-        ret this.bound.QueryArgs(query, args)
+        at := this.state[0].slots.Ref(this.slot)
+        if this.transaction:
+            ret at[0].tx.Get(0).QueryArgs(query, args)
+        end
+        ret at[0].bound.Get(0).QueryArgs(query, args)
     end
 
     @en "Changes"
     @fa "تعداد تغییرات"
     pub func Changes(): i64:
-        if this.id < 0:
+        if not this.Active():
             ret 0
         end
-        ret this.conn.Changes()
+        at := this.state[0].slots.Ref(this.slot)
+        if this.transaction:
+            ret at[0].tx.Get(0).Changes()
+        end
+        ret at[0].conn.Get(0).Changes()
     end
 
     @en "LastInsertId"
     @fa "شناسه آخرین درج"
     pub func LastInsertId(): i64:
-        if this.id < 0:
+        if not this.Active():
             ret 0
         end
-        ret this.conn.LastInsertId()
+        at := this.state[0].slots.Ref(this.slot)
+        if this.transaction:
+            ret at[0].tx.Get(0).LastInsertId()
+        end
+        ret at[0].conn.Get(0).LastInsertId()
     end
 
     @en "Error"
     @fa "خطا"
     pub func Error(): str:
-        if this.id < 0:
-            ret "the connection was released"
+        if not this.Active():
+            ret "the session has ended"
         end
-        ret this.conn.Error()
-    end
-
-    @en "Release"
-    @fa "آزادسازی"
-    pub func Release():
-        if this.id < 0:
-            ret
+        at := this.state[0].slots.Ref(this.slot)
+        if this.transaction:
+            ret at[0].tx.Get(0).Error()
         end
-        db.Release(this.pool[0], this.id)
-        this.id = -1
-    end
-end
-
-@en "Tx"
-@fa "تراکنش"
-pub struct Tx:
-    @en "pool"
-    @fa "استخر"
-    pub pool: db.Pool* = null
-    @en "id"
-    @fa "شماره"
-    pub id: int = -1
-    @en "conn"
-    @fa "اتصال"
-    pub conn: dyn db.Connection
-    @en "tx"
-    @fa "تراکنش"
-    pub tx: dyn db.ArgsTx
-    @en "open"
-    @fa "باز"
-    pub open: bool = false
-
-    @en "Kind"
-    @fa "نوع"
-    pub func Kind(): str: ret this.conn.Kind() end
-
-    @en "ExecArgs"
-    @fa "اجرا با مقدارها"
-    pub func ExecArgs(query: str, args: db.Args): int:
-        if not this.open:
-            ret -1
-        end
-        ret this.tx.ExecArgs(query, args)
-    end
-
-    @en "QueryArgs"
-    @fa "پرسمان با مقدارها"
-    pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
-        if not this.open:
-            ret _nothing(this.pool).QueryArgs(query, args)
-        end
-        ret this.tx.QueryArgs(query, args)
-    end
-
-    @en "Changes"
-    @fa "تعداد تغییرات"
-    pub func Changes(): i64:
-        if not this.open:
-            ret 0
-        end
-        ret this.tx.Changes()
-    end
-
-    @en "LastInsertId"
-    @fa "شناسه آخرین درج"
-    pub func LastInsertId(): i64:
-        if not this.open:
-            ret 0
-        end
-        ret this.tx.LastInsertId()
-    end
-
-    @en "Error"
-    @fa "خطا"
-    pub func Error(): str:
-        if not this.open:
-            ret "the transaction has ended"
-        end
-        ret this.tx.Error()
+        ret at[0].conn.Get(0).Error()
     end
 
     @en "Commit"
     @fa "ثبت تراکنش"
     pub func Commit() throw:
-        if not this.open:
-            throw _ended()
-        end
-        if this.tx.Commit() != 0:
-            failure := _failure(this.tx.Error())
-            this.Release()
-            throw failure
-        end
-        this.open = false
-        this.Release()
+        try _finish(this.state, this.slot, this.seq, this.transaction and this.Active(), true)
     end
 
     @en "Rollback"
     @fa "بازگردانی"
     pub func Rollback() throw:
-        if not this.open:
-            throw _ended()
-        end
-        if this.tx.Rollback() != 0:
-            failure := _failure(this.tx.Error())
-            this.open = false
-            this.Release()
-            throw failure
-        end
-        this.open = false
-        this.Release()
+        try _finish(this.state, this.slot, this.seq, this.transaction and this.Active(), false)
     end
 
     @en "Release"
     @fa "آزادسازی"
     pub func Release():
-        if this.id < 0:
-            ret
-        end
-        if this.open:
-            this.tx.Rollback()
-            this.open = false
-        end
-        db.FreeArgsTx(this.tx)
-        db.Release(this.pool[0], this.id)
-        this.id = -1
+        _release(this.state, this.slot, this.seq)
     end
 end
 
-func _nothing(pool: db.Pool*): dyn db.ArgsConnection:
-    ret db.ArgsConn(pool[0], db.NO_LEASE)
+func _nothing(state: State*): dyn db.ArgsConnection:
+    ret db.ArgsConn(state[0].pool, db.NO_LEASE)
+end
+
+func _release(state: State*, slot: int, seq: int):
+    if state == null or slot < 0:
+        ret
+    end
+    at := state[0].slots.Ref(slot)
+    if at[0].seq != seq:
+        ret
+    end
+    if at[0].open:
+        at[0].tx.Get(0).Rollback()
+        db.FreeArgsTx(at[0].tx.Get(0))
+        at[0].open = false
+    end
+    at[0].seq++
+    db.Release(state[0].pool, slot)
+end
+
+func _finish(state: State*, slot: int, seq: int, usable: bool, commit: bool) throw:
+    if not usable:
+        throw _ended()
+    end
+    at := state[0].slots.Ref(slot)
+    mut code := 0
+    if commit:
+        code = at[0].tx.Get(0).Commit()
+    else:
+        code = at[0].tx.Get(0).Rollback()
+    end
+    if code != 0:
+        failure := _failure(at[0].conn.Get(0).Kind(), at[0].tx.Get(0).Error())
+        _release(state, slot, seq)
+        throw failure
+    end
+    db.FreeArgsTx(at[0].tx.Get(0))
+    at[0].open = false
+    _release(state, slot, seq)
 end
 
 func _ended(): Error:
     ret Error.New(ErrorKind.InvalidArgument, "the transaction has ended")
 end
 
-func _failure(message: str): Error:
+func _duplicate(kind: str, message: str): bool:
+    if kind == db.SQLITE:
+        ret str.StartsWith(message, "UNIQUE constraint failed")
+    end
+    if kind == db.MYSQL:
+        ret str.StartsWith(message, "Duplicate entry")
+    end
+    end_of_line := str.IndexOf(message, "\n")
+    mut head := str.Clone(message)
+    if end_of_line >= 0:
+        mem.Free(head as void*)
+        head = message.Substr(0, end_of_line)
+    end
+    found := str.Contains(head, "duplicate key value violates unique constraint")
+    mem.Free(head as void*)
+    ret found
+end
+
+func _failure(kind: str, message: str): Error:
     if message.Len() == 0:
         ret Error.New(ErrorKind.Io, "the database refused the statement")
     end
-    low := message.Lower()
-    mut kind := ErrorKind.Io
-    if str.Contains(low, "unique constraint") or str.Contains(low, "duplicate entry") or str.Contains(
-        low, "must be unique"
-    ):
-        kind = ErrorKind.AlreadyExists
+    mut what := ErrorKind.Io
+    if _duplicate(kind, message):
+        what = ErrorKind.AlreadyExists
     end
-    mem.Free(low as void*)
-    ret Error.New(kind, message).OwnMessage()
+    ret Error.New(what, message).OwnMessage()
 end
 
 @en "NewPool"
 @fa "استخر تازه"
 pub func NewPool(limit: int, open: func () dyn db.BoundConnection): Pool:
-    mut cell := Vector {} as Vector<db.Pool>
-    cell.Push(db.NewPoolOpenBound(limit, open))
+    mut size := limit
+    if size <= 0:
+        size = _LIMIT
+    end
+    mut state := State { pool = db.NewPoolOpenBound(size, open) }
+    state.slots.Reserve(size)
+    repeat size:
+        state.slots.Push(Slot {})
+    end
+    mut cell := Vector {} as Vector<State>
+    cell.Push(state)
     ret Pool { cell = cell }
 end
 
@@ -283,58 +281,73 @@ pub func Close(p &: Pool):
     if p.cell.Len() == 0:
         ret
     end
-    db.Free(p.cell.Ref(0)[0])
+    at := p.cell.Ref(0)
+    db.Free(at[0].pool)
+    mut i := 0
+    until i < at[0].slots.Len():
+        slot := at[0].slots.Ref(i)
+        slot[0].conn.Free()
+        slot[0].bound.Free()
+        slot[0].tx.Free()
+        i++
+    end
+    at[0].slots.Free()
     p.cell.Free()
 end
 
 @en "Acquire"
 @fa "گرفتن"
-pub func Acquire(p: Pool): Lease throw:
+pub func Acquire(p: Pool): Session throw:
     if p.cell.Len() == 0:
         throw Error.New(ErrorKind.Unavailable, "the pool is not open")
     end
-    inner := p.cell.Ref(0)
-    id := db.AcquireTimeout(inner[0], p.wait_ms)
+    state := p.cell.Ref(0)
+    id := db.AcquireTimeout(state[0].pool, p.wait_ms)
     if not db.Leased(id):
         throw Error.New(ErrorKind.Unavailable, "no database connection is free")
     end
-    ret Lease {
-        pool = inner,
-        id = id,
-        conn = db.Conn(inner[0], id),
-        bound = db.ArgsConn(inner[0], id)
-    }
+    at := state[0].slots.Ref(id)
+    if at[0].conn.Len() == 0:
+        at[0].conn.Push(db.Conn(state[0].pool, id))
+        at[0].bound.Push(db.ArgsConn(state[0].pool, id))
+    else:
+        at[0].conn.Set(0, db.Conn(state[0].pool, id))
+        at[0].bound.Set(0, db.ArgsConn(state[0].pool, id))
+    end
+    ret Session { state = state, slot = id, seq = at[0].seq }
 end
 
 @en "Begin"
 @fa "آغاز"
-pub func Begin(p: Pool): Tx throw:
-    mut lease := try Acquire(p)
-    tx := db.FreshArgsTx(lease.bound.BeginArgs())
+pub func Begin(p: Pool): Session throw:
+    mut s := try Acquire(p)
+    at := s.state[0].slots.Ref(s.slot)
+    tx := db.FreshArgsTx(at[0].bound.Get(0).BeginArgs())
     if not tx.Ok():
-        failure := _failure(lease.conn.Error())
+        failure := _failure(at[0].conn.Get(0).Kind(), at[0].conn.Get(0).Error())
         db.FreeArgsTx(tx)
-        lease.Release()
+        s.Release()
         throw failure
     end
-    ret Tx {
-        pool = lease.pool,
-        id = lease.id,
-        conn = lease.conn,
-        tx = tx,
-        open = true
-    }
+    if at[0].tx.Len() == 0:
+        at[0].tx.Push(tx)
+    else:
+        at[0].tx.Set(0, tx)
+    end
+    at[0].open = true
+    s.transaction = true
+    ret s
 end
 
 @en "Failure"
 @fa "خطای پایگاه"
-pub func Failure(c: dyn Session): Error:
-    ret _failure(c.Error())
+pub func Failure(c: Session): Error:
+    ret _failure(c.Kind(), c.Error())
 end
 
 @en "Exec"
 @fa "اجرا"
-pub func Exec(c: dyn Session, query: str, args: db.Args): i64 throw:
+pub func Exec(c: Session, query: str, args: db.Args): i64 throw:
     if c.ExecArgs(query, args) != 0:
         throw Failure(c)
     end
@@ -343,7 +356,7 @@ end
 
 @en "Query"
 @fa "پرسمان"
-pub func Query(c: dyn Session, query: str, args: db.Args): dyn db.Rows throw:
+pub func Query(c: Session, query: str, args: db.Args): dyn db.Rows throw:
     rows := c.QueryArgs(query, args)
     if not rows.Ok():
         failure := Failure(c)

@@ -1,0 +1,616 @@
+package semantic
+
+import str
+import db.sql
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+struct CrudCol:
+    pub name: str = ""
+    pub field: str = ""
+    pub key: bool = false
+    pub nullable: bool = false
+    pub kind: str = ""
+    pub base: int = 0
+    pub spelling: str = ""
+    pub checked: bool = false
+    pub cases: Vector<str> = Vector {}
+end
+
+struct CrudModel:
+    pub dialect: int = -1
+    pub engine: str = ""
+    pub table: str = ""
+    pub spelling: str = ""
+    pub numbered: bool = false
+    pub maker: str = ""
+    pub cols: Vector<CrudCol> = Vector {}
+    pub keys: Vector<int> = Vector {}
+end
+
+func model_crud_op(a &: at.Ast, pkg: str, decl: int, name: str): str:
+    if not str.Equals(pkg, "orm") or decl == 0:
+        ret ""
+    end
+    if not str.EndsWith(at.Get(a, decl).src_file, "orm.salam"):
+        ret ""
+    end
+    if str.Equals(name, "Insert"):
+        ret "insert"
+    end
+    if str.Equals(name, "Get"):
+        ret "get"
+    end
+    if str.Equals(name, "Update"):
+        ret "update"
+    end
+    if str.Equals(name, "Delete"):
+        ret "delete"
+    end
+    ret ""
+end
+
+func crud_name(name: str): str:
+    ret str.Replace(str.Replace(derive_key(name), DV_ZWNJ, "_z"), " ", "_s")
+end
+
+func crud_fail(s &: Sema, code: int, sp: co.SrcSpan, msg: str): int:
+    serr(s, code, sp, msg)
+    ret 0
+end
+
+func crud_quote(dialect: int, name: str): str:
+    if dialect == sql.MYSQL:
+        ret "`" + str.Replace(name, "`", "``") + "`"
+    end
+    ret "\"" + str.Replace(name, "\"", "\"\"") + "\""
+end
+
+func crud_mark(dialect: int, n: int): str:
+    if dialect == sql.POSTGRES:
+        ret "$" + str.FromInt(n)
+    end
+    ret "?"
+end
+
+func crud_enum_cases(s &: Sema, a &: at.Ast, t: int, out &: Vector<str>):
+    v := ty_at(s, t)
+    d := sym_at(s, v.decl).decl
+    repeat at.ChildCount(a, d) in i:
+        out.Push(at.Get(a, at.Child(a, d, i)).name)
+    end
+end
+
+func crud_column(
+    s &: Sema, a &: at.Ast, ssym: int, c: ModelColumn, key: bool, sp: co.SrcSpan, out &: CrudCol
+): bool:
+    t := model_field_type(s, ssym, c.field)
+    if t < 0 or type_is_error(s, t):
+        ret false
+    end
+    if not at.Get(a, c.node).is_pub:
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("field '%s' must be 'pub' to be read and written by db.orm"),
+                co.ArgStr(c.field)
+            )
+        )
+        ret false
+    end
+    opt := opt_inner(s, t)
+    inner := opt != TYPE_NONE ? opt : t
+    v := ty_at(s, inner)
+    base := type_undistinct(s, inner)
+    out.name = c.name
+    out.field = c.field
+    out.key = key
+    out.nullable = opt != TYPE_NONE
+    out.kind = c.kind
+    out.base = ty_at(s, base).kind
+    out.checked = v.distinct != 0 and vt_is_validated(s, a, v.distinct)
+    out.spelling = derive_type_spelling(s, inner)
+    if out.base == TY_ENUM and v.distinct == 0:
+        crud_enum_cases(s, a, base, out.cases)
+    end
+    if str.Len(out.spelling) == 0 or (out.base == TY_ENUM and v.distinct != 0):
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("the type of field '%s' must be 'pub' and plain enough for db.orm"),
+                co.ArgStr(c.field)
+            )
+        )
+        ret false
+    end
+    ret true
+end
+
+func crud_model(
+    s &: Sema, a &: at.Ast, t: int, op: str, sp: co.SrcSpan, out &: CrudModel
+): bool:
+    v := ty_at(s, t)
+    mut did := 0
+    if v.kind == TY_STRUCT and v.decl != 0:
+        did = sym_at(s, v.decl).decl
+    end
+    if did == 0 or at.KindOf(a, did) != at.AST_STRUCT_DEF or model_node(a, did, "table") == 0:
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("db.orm needs a struct with 'table = \"...\"', and '%s' is not one"),
+                co.ArgStr(type_to_string(s, t))
+            )
+        )
+        ret false
+    end
+    file := at.Get(a, did).src_file
+    mut probe := SemaModel { decl = did, name = at.Get(a, did).name, file = file }
+    probe.table_node = model_node(a, did, "table")
+    _named := model_text(a, at.Get(a, probe.table_node).a, out.table)
+    root := model_root(str.Len(file) > 0 ? file : s.file)
+    if str.Len(root) > 0:
+        out.dialect = model_read_dialect(s, a, root, probe)
+    end
+    if out.dialect < 0:
+        serr(
+            s,
+            472,
+            sp,
+            i18.Tr("db.orm needs a [db] 'dialect' in the salam.toml of the struct's project")
+        )
+        ret false
+    end
+    out.engine = out.dialect == sql.SQLITE ? "sqlite" : (out.dialect == sql.MYSQL ? "mysql" : "postgres")
+    out.spelling = derive_type_spelling(s, t)
+    mut key_fields := Vector {} as Vector<str>
+    defer key_fields.Free()
+    if not model_key(a, did, key_fields, out.maker):
+        ret false
+    end
+    d := at.Get(a, did)
+    repeat d.list.Len() in i:
+        fid := d.list.Get(i)
+        f := at.Get(a, fid)
+        if f.kind != at.AST_FIELD or f.is_static:
+            continue
+        end
+        ft := model_field_type(s, v.decl, f.name)
+        if ft < 0:
+            ret false
+        end
+        mc := ModelColumn {
+            name = model_column_name(a, fid),
+            field = f.name,
+            kind = model_column(s, a, ft),
+            node = fid
+        }
+        if str.Len(mc.kind) == 0:
+            ret false
+        end
+        mut is_key := false
+        each k in key_fields:
+            if str.Equals(k, f.name):
+                is_key = true
+                out.numbered = key_fields.Len() == 1 and model_int_kind(mc.kind) and
+                    model_zero_default(a, fid)
+            end
+        end
+        if not is_key and str.Len(out.maker) > 0:
+            is_key = false
+        end
+        mut col := CrudCol {}
+        if not crud_column(s, a, v.decl, mc, is_key, sp, col):
+            ret false
+        end
+        out.cols.Push(col)
+    end
+    each k in key_fields:
+        repeat out.cols.Len() in j:
+            if str.Equals(out.cols.Get(j).field, k):
+                out.keys.Push(j)
+            end
+        end
+    end
+    if not str.Equals(op, "insert") and out.keys.Len() == 0:
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("'%s' has no key, so one row cannot be named; use a query"),
+                co.ArgStr(type_to_string(s, t))
+            )
+        )
+        ret false
+    end
+    if str.Equals(op, "update") and out.keys.Len() == out.cols.Len():
+        serr(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("every column of '%s' is part of its key, so there is nothing to update"),
+                co.ArgStr(type_to_string(s, t))
+            )
+        )
+        ret false
+    end
+    ret true
+end
+
+func crud_as(c: CrudCol, value: str, want: str): str:
+    if str.Equals(c.spelling, want):
+        ret value
+    end
+    ret value + " as " + want
+end
+
+func crud_bind_one(c: CrudCol, value: str, pad: str): str:
+    if c.cases.Len() > 0:
+        mut out := ""
+        repeat c.cases.Len() in i:
+            name := c.cases.Get(i)
+            out += pad + (i == 0 ? "if " : "else ") + value + " == " + c.spelling + "." + name +
+                ":\n" + pad + "    _text(a, " + jd_quote(name) + ")\n"
+        end
+        ret out + pad + "end\n"
+    end
+    if c.base == TY_STR:
+        ret pad + "_text(a, " + crud_as(c, value, "str") + ")\n"
+    end
+    if c.base == TY_BOOL:
+        ret pad + "_bool(a, " + crud_as(c, value, "bool") + ")\n"
+    end
+    if c.base == TY_F64:
+        ret pad + "_float(a, " + crud_as(c, value, "f64") + ")\n"
+    end
+    ret pad + "_int(a, " + crud_as(c, value, "i64") + ")\n"
+end
+
+func crud_bind(c: CrudCol, row: str, pad: str): str:
+    value := row + "." + c.field
+    if not c.nullable:
+        ret crud_bind_one(c, value, pad)
+    end
+    ret pad + "if " + value + ".IsSome():\n" + crud_bind_one(c, value + ".Unwrap()", pad + "    ") +
+        pad + "else:\n" + pad + "    _null(a)\n" + pad + "end\n"
+end
+
+func crud_getter(c: CrudCol, i: int): str:
+    at_i := "(" + str.FromInt(i) + ")"
+    if c.base == TY_STR or c.base == TY_ENUM:
+        ret "r.Text" + at_i
+    end
+    if c.base == TY_BOOL:
+        ret "r.Int64" + at_i + " != 0"
+    end
+    if c.base == TY_F64:
+        ret "r.Float" + at_i
+    end
+    if c.base == TY_I64 or c.base == TY_U32:
+        ret "r.Int64" + at_i
+    end
+    ret "r.Int" + at_i
+end
+
+func crud_plain_base(base: int): str:
+    if base == TY_STR:
+        ret "str"
+    end
+    if base == TY_BOOL:
+        ret "bool"
+    end
+    if base == TY_F64:
+        ret "f64"
+    end
+    if base == TY_I64:
+        ret "i64"
+    end
+    if base == TY_I32:
+        ret "int"
+    end
+    ret ""
+end
+
+func crud_convert(c: CrudCol, value: str): str:
+    if c.checked:
+        ret "try " + value + " as " + c.spelling
+    end
+    if str.Equals(c.spelling, crud_plain_base(c.base)):
+        ret value
+    end
+    ret value + " as " + c.spelling
+end
+
+func crud_local(i: int): str:
+    ret "v" + str.FromInt(i)
+end
+
+func crud_read_one(m: CrudModel, i: int, pad: str, target: str): str:
+    c := m.cols.Get(i)
+    if c.cases.Len() > 0:
+        name := "n" + str.FromInt(i)
+        mut out := pad + name + " := r.Text(" + str.FromInt(i) + ")\n"
+        repeat c.cases.Len() in k:
+            case_name := c.cases.Get(k)
+            out += pad + (k == 0 ? "if " : "else ") + name + " == " + jd_quote(case_name) + ":\n" +
+                pad + "    " + target + " = " + c.spelling + "." + case_name + "\n"
+        end
+        ret out + pad + "else:\n" + pad + "    throw _unknown(" +
+            jd_quote(m.table + "." + c.name) + ", " + name + ")\n" + pad + "end\n"
+    end
+    ret pad + target + " = " + crud_convert(c, crud_getter(c, i)) + "\n"
+end
+
+func crud_reader(m: CrudModel, fname: str): str:
+    mut out := "func " + fname + "(r: dyn db.Rows): " + m.spelling + " throw:\n"
+    mut fields := ""
+    repeat m.cols.Len() in i:
+        c := m.cols.Get(i)
+        local := crud_local(i)
+        fields += (i > 0 ? ", " : "") + c.field + " = " + local
+        if c.nullable:
+            out += "    mut " + local + " := null as " + c.spelling + "?\n    if not r.IsNull(" +
+                str.FromInt(i) + "):\n" + crud_read_one(m, i, "        ", local) + "    end\n"
+        else c.cases.Len() > 0:
+            out += "    mut " + local + " := " + c.spelling + "." + c.cases.Get(0) + "\n" +
+                crud_read_one(m, i, "    ", local)
+        else:
+            out += "    " + local + " := " + crud_convert(c, crud_getter(c, i)) + "\n"
+        end
+    end
+    ret out + "    ret " + m.spelling + " { " + fields + " }\nend\n"
+end
+
+func crud_column_list(m: CrudModel): str:
+    mut out := ""
+    repeat m.cols.Len() in i:
+        out += (i > 0 ? ", " : "") + crud_quote(m.dialect, m.cols.Get(i).name)
+    end
+    ret out
+end
+
+func crud_where(m: CrudModel, first: int): str:
+    mut out := " WHERE "
+    repeat m.keys.Len() in i:
+        c := m.cols.Get(m.keys.Get(i))
+        out += (i > 0 ? " AND " : "") + crud_quote(m.dialect, c.name) + " = " +
+            crud_mark(m.dialect, first + i)
+    end
+    ret out
+end
+
+func crud_select(m: CrudModel): str:
+    ret "SELECT " + crud_column_list(m) + " FROM " + crud_quote(m.dialect, m.table) +
+        crud_where(m, 1)
+end
+
+func crud_insert_text(m: CrudModel, skip: int): str:
+    mut names := ""
+    mut marks := ""
+    mut n := 0
+    repeat m.cols.Len() in i:
+        if i == skip:
+            continue
+        end
+        n++
+        names += (n > 1 ? ", " : "") + crud_quote(m.dialect, m.cols.Get(i).name)
+        marks += (n > 1 ? ", " : "") + crud_mark(m.dialect, n)
+    end
+    mut out := "INSERT INTO " + crud_quote(m.dialect, m.table)
+    if n == 0:
+        out += m.dialect == sql.MYSQL ? " () VALUES ()" : " DEFAULT VALUES"
+    else:
+        out += " (" + names + ") VALUES (" + marks + ")"
+    end
+    if m.dialect != sql.MYSQL:
+        out += " RETURNING " + crud_column_list(m)
+    end
+    ret out
+end
+
+func crud_insert_binds(m: CrudModel, skip: int, pad: str): str:
+    mut out := ""
+    repeat m.cols.Len() in i:
+        if i != skip:
+            out += crud_bind(m.cols.Get(i), "row", pad)
+        end
+    end
+    ret out
+end
+
+func crud_into_b(binds: str): str:
+    ret str.Replace(str.Replace(binds, "(a, ", "(b, "), "_null(a)", "_null(b)")
+end
+
+func crud_insert_run(m: CrudModel, reader: str, skip: int, pad: str): str:
+    mut out := crud_insert_binds(m, skip, pad)
+    text := jd_quote(crud_insert_text(m, skip))
+    if m.dialect != sql.MYSQL:
+        out += pad + "r := try Query(c, " + text + ", a)\n" + pad + "defer db.FreeRows(r)\n" + pad +
+            "if not r.Next():\n" + pad + "    throw Failure(c)\n" + pad + "end\n" + pad +
+            "ret try " + reader + "(r)\n"
+        ret out
+    end
+    out += pad + "_done := try Exec(c, " + text + ", a)\n"
+    if m.keys.Len() == 0:
+        ret out + pad + "ret row\n"
+    end
+    out += pad + "mut b := _args()\n" + pad + "defer _free(b)\n"
+    repeat m.keys.Len() in i:
+        at_i := m.keys.Get(i)
+        c := m.cols.Get(at_i)
+        if at_i == skip:
+            out += pad + "_int(b, c.LastInsertId())\n"
+        else:
+            out += crud_into_b(crud_bind(c, "row", pad))
+        end
+    end
+    ret out + pad + "r := try Query(c, " + jd_quote(crud_select(m)) + ", b)\n" + pad +
+        "defer db.FreeRows(r)\n" + pad + "if not r.Next():\n" + pad + "    throw Failure(c)\n" +
+        pad + "end\n" + pad + "ret try " + reader + "(r)\n"
+end
+
+func crud_insert(m: CrudModel, fname: str, reader: str): str:
+    mut out := "func " + fname + "(c: Session, value: " + m.spelling + "): " + m.spelling +
+        " throw:\n    try _dialect(c, \"" + m.engine + "\")\n    mut a := _args()\n    defer _free(a)\n"
+    mut made := false
+    if str.Len(m.maker) > 0 and m.keys.Len() == 1:
+        made = true
+    end
+    out += made ? "    mut row := value\n" : "    row := value\n"
+    if made:
+        c := m.cols.Get(m.keys.Get(0))
+        make := str.Equals(m.maker, "uuid4") ? "_uuid4()" : (str.Equals(m.maker, "ulid") ? "_ulid()" : "_uuid7()")
+        out += "    mut fresh := \"\"\n    defer _drop(fresh)\n    if " +
+            crud_as(c, "row." + c.field, "str") + " == \"\":\n        fresh = " + make +
+            "\n        row." + c.field + " = " + crud_convert(c, "fresh") + "\n    end\n"
+    end
+    if not m.numbered:
+        ret out + crud_insert_run(m, reader, -1, "    ") + "end\n"
+    end
+    key := m.keys.Get(0)
+    c := m.cols.Get(key)
+    out += "    if " + crud_as(c, "row." + c.field, "i64") + " != 0 as i64:\n" +
+        crud_insert_run(m, reader, -1, "        ") + "    end\n" +
+        crud_insert_run(m, reader, key, "    ")
+    ret out + "end\n"
+end
+
+func crud_key_params(m: CrudModel): str:
+    mut out := "c: Session"
+    repeat m.keys.Len() in i:
+        out += ", k" + str.FromInt(i) + ": " + m.cols.Get(m.keys.Get(i)).spelling
+    end
+    ret out
+end
+
+func crud_key_binds(m: CrudModel): str:
+    mut out := ""
+    repeat m.keys.Len() in i:
+        c := m.cols.Get(m.keys.Get(i))
+        out += crud_bind_one(c, "k" + str.FromInt(i), "    ")
+    end
+    ret out
+end
+
+func crud_get(m: CrudModel, fname: str, reader: str): str:
+    ret "func " + fname + "(" + crud_key_params(m) + "): " + m.spelling +
+        "? throw:\n    try _dialect(c, \"" + m.engine + "\")\n    mut a := _args()\n    defer _free(a)\n" +
+        crud_key_binds(m) + "    r := try Query(c, " + jd_quote(crud_select(m)) +
+        ", a)\n    defer db.FreeRows(r)\n    mut out := null as " + m.spelling +
+        "?\n    if r.Next():\n        out = try " + reader +
+        "(r)\n    end\n    if r.Failed():\n        throw Failure(c)\n    end\n    ret out\nend\n"
+end
+
+func crud_delete(m: CrudModel, fname: str): str:
+    text := "DELETE FROM " + crud_quote(m.dialect, m.table) + crud_where(m, 1)
+    ret "func " + fname + "(" + crud_key_params(m) + "): bool throw:\n    try _dialect(c, \"" +
+        m.engine + "\")\n    mut a := _args()\n    defer _free(a)\n" + crud_key_binds(m) +
+        "    changed := try Exec(c, " + jd_quote(text) + ", a)\n    ret changed > 0 as i64\nend\n"
+end
+
+func crud_update(m: CrudModel, fname: str): str:
+    mut set := ""
+    mut n := 0
+    mut binds := ""
+    repeat m.cols.Len() in i:
+        c := m.cols.Get(i)
+        if c.key:
+            continue
+        end
+        n++
+        set += (n > 1 ? ", " : "") + crud_quote(m.dialect, c.name) + " = " + crud_mark(m.dialect, n)
+        binds += crud_bind(c, "value", "    ")
+    end
+    mut keys := ""
+    repeat m.keys.Len() in i:
+        keys += crud_bind(m.cols.Get(m.keys.Get(i)), "value", "    ")
+    end
+    text := "UPDATE " + crud_quote(m.dialect, m.table) + " SET " + set + crud_where(m, n + 1)
+    mut out := "func " + fname + "(c: Session, value: " + m.spelling +
+        "): bool throw:\n    try _dialect(c, \"" + m.engine + "\")\n    mut a := _args()\n    defer _free(a)\n" +
+        binds + keys + "    changed := try Exec(c, " + jd_quote(text) + ", a)\n"
+    if m.dialect != sql.MYSQL:
+        ret out + "    ret changed > 0 as i64\nend\n"
+    end
+    find := "SELECT 1 FROM " + crud_quote(m.dialect, m.table) + crud_where(m, 1)
+    out += "    if changed > 0 as i64:\n        ret true\n    end\n    mut b := _args()\n    defer _free(b)\n"
+    ret out + crud_into_b(keys) + "    r := try Query(c, " + jd_quote(find) +
+        ", b)\n    defer db.FreeRows(r)\n    ret r.Next()\nend\n"
+end
+
+func model_crud(
+    s &: Sema,
+    a &: at.Ast,
+    op: str,
+    targs: Vector<int>,
+    argtypes: Vector<int>,
+    home: int,
+    sp: co.SrcSpan
+): int:
+    mut t := TYPE_NONE
+    if targs.Len() == 1:
+        t = sema_resolve_type(s, a, targs.Get(0))
+    else (str.Equals(op, "insert") or str.Equals(op, "update")) and argtypes.Len() == 2:
+        t = argtypes.Get(1)
+    end
+    if t == TYPE_NONE or type_is_error(s, t):
+        ret crud_fail(s, 471, sp, i18.Tr("name the struct, as in orm.Get<User>(c, id)"))
+    end
+    spelling := derive_type_spelling(s, t)
+    if str.Len(spelling) == 0:
+        ret crud_fail(
+            s,
+            471,
+            sp,
+            co.Format1(
+                i18.Tr("db.orm needs a struct with 'table = \"...\"', and '%s' is not one"),
+                co.ArgStr(type_to_string(s, t))
+            )
+        )
+    end
+    fname := "_orm_" + op + "_" + crud_name(spelling) + "_" + crud_name(s.pkg)
+    known := scope_lookup_local(s, s.global, fname)
+    if known != 0:
+        ret known
+    end
+    mut m := CrudModel {}
+    if not crud_model(s, a, t, op, sp, m):
+        ret 0
+    end
+    reader := fname + "_row"
+    mut text := ""
+    if str.Equals(op, "insert"):
+        text = crud_reader(m, reader) + crud_insert(m, fname, reader)
+    else str.Equals(op, "get"):
+        text = crud_reader(m, reader) + crud_get(m, fname, reader)
+    else str.Equals(op, "update"):
+        text = crud_update(m, fname)
+    else:
+        text = crud_delete(m, fname)
+    end
+    prog := derive_parse(s, a, text, "<derived>")
+    if prog == 0 or derive_install_all(s, a, prog, fname, home) == 0:
+        ret 0
+    end
+    fsym := scope_lookup_local(s, s.global, fname)
+    if fsym != 0:
+        mut fv := sym_at(s, fsym)
+        fv.is_pub = true
+        fv.used = true
+        fv.pkgname = s.pkg
+        sym_put(s, fsym, fv)
+    end
+    dce_mark_root(s.pkg, fname)
+    ret fsym
+end

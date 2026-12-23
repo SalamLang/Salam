@@ -15,6 +15,7 @@ package mongodb
 
 import mem
 import str
+import net.internal.rawsock
 import encoding.bson
 
 struct _Ns:
@@ -29,6 +30,7 @@ struct _Client:
     pub opts: _Options = _Options {}
     pub servers: Vector<void*> = Vector {} as Vector<void*>
     pub fault: _Fault = _Fault {}
+    pub invalid: _Fault = _Fault {}
     pub reply: bson.Doc = bson.Doc {}
     pub names: Vector<void*> = Vector {} as Vector<void*>
     pub api_version: str = ""
@@ -169,7 +171,13 @@ pub struct Client:
                 "id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 }
             )
             goodbye.Close().Close()
-            _sent := _send_to(client, client[0].used, "admin", goodbye)
+            last := client[0].used as _Server*
+            if last[0].conn != null:
+                rawsock.SetTimeout(rawsock.FromFd((last[0].conn as _Conn*)[0].fd), 1000)
+            end
+            _sent := _send_to(
+                client, client[0].used, "admin", goodbye, false
+            )
         end
         each p in client[0].servers:
             _free_server(p as _Server*)
@@ -189,6 +197,7 @@ pub struct Client:
         client[0].opts.tag_sets.Free()
         client[0].reply.Free()
         _clear_fault(client[0].fault)
+        _clear_fault(client[0].invalid)
         _drop(client[0].max_election)
         _drop(client[0].api_version)
         if client[0].session != null: mem.Free(client[0].session as void*) end
@@ -263,7 +272,7 @@ func _cell(client: _Client*, db: str, coll: str, settings: bson.Doc): void*:
         end
     end
     ns := mem.AllocateZeroed(size(_Ns) as u64) as _Ns*
-    ns[0] = _Ns { client = client as void*, db = str.Clone(db), coll = str.Clone(coll) }
+    ns[0] = _Ns { client = client as void*, db = _keep(db), coll = _keep(coll) }
     ns[0].signature = signature
     if settings.handle != null: ns[0].settings = settings.Clone() end
     client[0].names.Push(ns as void*)
@@ -285,6 +294,7 @@ func _open(uri: str): _Client*:
     _parse_uri(uri, client[0].opts, problem)
     if problem.Len() > 0:
         _fail(client[0].fault, problem)
+        _fail(client[0].invalid, problem)
         ret client
     end
     each host in client[0].opts.hosts:

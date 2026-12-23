@@ -27,6 +27,8 @@ mut session := ""
 mut same_session := true
 mut drops := 0
 mut armed := true
+mut term := 2
+mut split := false
 
 func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
     mut got := 0
@@ -70,7 +72,14 @@ func hello(node: int): bson.Doc:
     reply := bson.New()
     reply.Add("setName", "rs").Add("me", address(node))
     reply.OpenArray("hosts").Push(address(0)).Push(address(1)).Close()
-    reply.Add("isWritablePrimary", node == leader).Add("secondary", node != leader)
+    writable := node == leader or split
+    reply.Add("isWritablePrimary", writable).Add("secondary", not writable)
+    if writable:
+        number := str.FromInt((node == leader ? term : term - 1) as i64)
+        election := bson.Parse(`{"id":{"$oid":"00000000000000000000000` + number + `"}}`)
+        reply.Add("electionId", election.Get("id")).Add("setVersion", 1)
+        election.Free()
+    end
     reply.Add("maxWireVersion", 25).Add("logicalSessionTimeoutMinutes", 30)
     reply.Open("tags").Add("node", node == 0 ? "a" : "b").Close()
     reply.Add("ok", 1.0)
@@ -129,6 +138,7 @@ func serve_one(c: tcp.Conn, node: int): bool:
             continue
         end
         note(node, command, request)
+        if command == "hangup": break end
         coll := request.Get(command).AsString()
         if command == "insert" and node != leader:
             send(c, get32(header, 4), refuse())
@@ -137,6 +147,7 @@ func serve_one(c: tcp.Conn, node: int): bool:
         if command == "insert" and coll == "move" and armed:
             armed = false
             leader = 1 - leader
+            term++
             send(c, get32(header, 4), refuse())
             continue
         end
@@ -226,6 +237,16 @@ func main:
     report("same server", cursor.Next())
     cursor.Close()
 
+    again := books.Find(empty)
+    report("find", again.Next())
+    hangup := bson.New().Add("hangup", 1)
+    defer hangup.Free()
+    lost := c.RunCommand("admin", hangup)
+    lost.Free()
+    report("connection lost", c.Ok())
+    report("cursor reconnects", again.Next())
+    again.Close()
+
     report("dropped", c.DB("shop").Coll("drop").InsertOne(empty).ok)
     change := bson.Parse(`{"$set":{"n":1}}`)
     defer change.Free()
@@ -259,6 +280,12 @@ func main:
     report("next one", plain.DB("shop").Coll("books").InsertOne(empty).ok)
     plain.Close()
 
+    split = true
+    both := mongodb.Connect("mongodb://" + address(0) + "," + address(1) + "/?replicaSet=rs")
+    types(both)
+    report("newest primary", both.DB("shop").Coll("books").InsertOne(empty).ok)
+    both.Close()
+
     shut(0)
     shut(1)
     join(first)
@@ -266,7 +293,11 @@ func main:
 
     refused := mongodb.Connect("mongodb://localhost/?readPreference=closest")
     println refused.Ok(), refused.Error()
+    println refused.Ping(), refused.Error()
     refused.Close()
+    twice := mongodb.Connect("mongodb://a:1,b:2/?directConnection=true")
+    println twice.Ping(), twice.Error()
+    twice.Close()
     tagless := mongodb.Connect("mongodb://localhost/?readPreferenceTags=dc:a")
     println tagless.Ok(), tagless.Error()
     tagless.Close()

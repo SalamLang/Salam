@@ -30,6 +30,7 @@ const _OTHER := 6
 
 const _HEARTBEAT_MS := 10000
 const _MIN_WIRE := 8
+const _BACKOFF_MS := 60000
 
 struct _Server:
     pub address: str = ""
@@ -44,6 +45,7 @@ struct _Server:
     pub rtt: i64 = -1
     pub last_write: i64 = 0
     pub last_update: i64 = 0
+    pub retry_after: i64 = 0
     pub fault: _Fault = _Fault {}
 end
 
@@ -100,6 +102,14 @@ func _hello_command(o &: _Options, first: bool): bson.Doc:
         hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
     end
     ret hello
+end
+
+func _has_leader(client: _Client*): bool:
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        if not s[0].removed and (s[0].kind == _PRIMARY or s[0].kind == _MONGOS): ret true end
+    end
+    ret false
 end
 
 func _listed(reply: bson.Doc, address: str): bool:
@@ -212,6 +222,7 @@ func _update_members(client: _Client*, s: _Server*, reply: bson.Doc):
         _add_members(client, reply)
         repeat client[0].servers.Len() in i:
             other := _server_at(client, i)
+            if other as void* != s as void* and other[0].kind == _PRIMARY: other[0].kind = _UNKNOWN end
             if not _listed(reply, other[0].address):
                 other[0].removed = true
                 _forget(other)
@@ -219,7 +230,7 @@ func _update_members(client: _Client*, s: _Server*, reply: bson.Doc):
         end
         ret
     end
-    _add_members(client, reply)
+    if not _has_leader(client): _add_members(client, reply) end
     me := reply.Get("me").AsString()
     if me.Len() > 0 and not str.EqualFold(me, s[0].address):
         s[0].removed = true
@@ -229,6 +240,7 @@ func _update_members(client: _Client*, s: _Server*, reply: bson.Doc):
 end
 
 func _probe(client: _Client*, s: _Server*):
+    s[0].retry_after = sync.NowMs() + _BACKOFF_MS as i64
     fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
     if fresh:
         _forget(s)
@@ -254,6 +266,7 @@ func _probe(client: _Client*, s: _Server*):
     ) or s[0].fault.failed:
         reply.Free()
         _forget(s)
+        if not fresh: _probe(client, s) end
         ret
     end
     defer reply.Free()
@@ -265,6 +278,7 @@ func _probe(client: _Client*, s: _Server*):
         _forget(s)
         ret
     end
+    s[0].retry_after = 0
     _describe(s, reply)
     wanted := client[0].opts.replica_set
     if wanted.Len() > 0 and s[0].set_name != wanted:
@@ -275,12 +289,14 @@ func _probe(client: _Client*, s: _Server*):
     _update_members(client, s, reply)
 end
 
-func _scan(client: _Client*):
+func _scan(client: _Client*, all: bool):
     mut i := 0
     until i < client[0].servers.Len():
         s := _server_at(client, i)
         i++
-        if not s[0].removed: _probe(client, s) end
+        backing_off := not all and s[0].kind == _UNKNOWN and sync.NowMs() < s[0].retry_after and
+            _has_leader(client)
+        if not s[0].removed and not backing_off: _probe(client, s) end
     end
     client[0].last_scan = sync.NowMs()
 end
@@ -420,12 +436,14 @@ func _sign_in(client: _Client*, s: _Server*): bool:
     c := s[0].conn as _Conn*
     mut offered := bson.Value {}
     if s[0].mechanisms.handle != null: offered = s[0].mechanisms.Get("offered") end
+    rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.connect_ms)
     if not _authenticate(
         c, client[0].opts, offered, client[0].fault
     ):
         _forget(s)
         ret false
     end
+    rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.socket_ms)
     s[0].authenticated = true
     ret true
 end
@@ -453,12 +471,16 @@ func _explain_no_server(client: _Client*, mode: str):
 end
 
 func _select(client: _Client*, mode: str, tags: bson.Value, staleness: int): _Server*:
-    mut scanned := false
-    if client[0].last_scan == 0 or sync.NowMs() - client[0].last_scan > _HEARTBEAT_MS as i64:
-        _scan(client)
-        scanned = true
+    if client[0].invalid.failed:
+        _copy_fault(client[0].fault, client[0].invalid)
+        ret null as _Server*
     end
     deadline := sync.NowMs() + client[0].opts.selection_ms as i64
+    mut scanned := false
+    if client[0].last_scan == 0 or sync.NowMs() - client[0].last_scan > _HEARTBEAT_MS as i64:
+        _scan(client, false)
+        scanned = true
+    end
     until true:
         found := _choose(client, mode, tags, staleness)
         if found != null:
@@ -473,13 +495,13 @@ func _select(client: _Client*, mode: str, tags: bson.Value, staleness: int): _Se
             end
         end
         if not scanned:
-            _scan(client)
+            _scan(client, true)
             scanned = true
             continue
         end
         if not _is_replica_set(client) or sync.NowMs() >= deadline: break end
         sync.SleepMs(500)
-        _scan(client)
+        _scan(client, true)
     end
     _explain_no_server(client, mode)
     ret null as _Server*

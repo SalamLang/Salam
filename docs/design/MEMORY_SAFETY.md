@@ -1,7 +1,7 @@
 # Strict memory safety
 
-Status: **phases 1, 3 and 4, opt-in**. `--ownership=strict` enforces rules 3, 4,
-6, 7 and 8 below, and `--ownership=strict-report` shows the same findings as warnings.
+Status: **phases 1 to 4, opt-in**. `--ownership=strict` enforces rules 1, 3, 4,
+6, 7 and 8 below, with the gaps listed under "Not checked yet", and `--ownership=strict-report` shows the same findings as warnings.
 The promise in this document is the goal of all phases together. Strict mode
 does not give it yet; see [What strict mode does today](#what-strict-mode-does-today).
 [OWNERSHIP.md](OWNERSHIP.md) describes the checks that always run.
@@ -82,6 +82,7 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 | E493 | one value given twice to a call that changes it |
 | E494 | an index, slice, `Pop`, `First` or `Last` that may be out of range |
 | E495 | state that a task and other code can use at the same time |
+| E496 | a container that is not freed on every way out of its function |
 
 ### Indices
 
@@ -108,6 +109,24 @@ The signed overflow traps stay on with `--release`, and
 `--no-overflow-trap` is refused, because a proof about `i + 1` is false once the
 sum wraps.
 
+### Leaks
+
+`compiler/semantic/sema_release.salam` follows each local that owns a container:
+a `Vector` or `HashMap`, a struct with one in a field, or a container whose
+elements own one. On every way out of the function, also through `break`, `throw`
+and `try`, it has to be freed, returned, stored or moved. Giving it a new value
+while it still owns the old one is an error too.
+
+A call is judged by what the called function does to each field of its argument
+on all of its own paths. `s.Free()` counts for the fields that its body always
+frees, so a function that frees only under a condition does not count. A loop
+counts as freeing the elements when it visits all of them, without `break`,
+`continue`, `ret` or `throw`, and frees every owned field of each.
+
+The plan was to insert these frees. For now a missing one is an error, because an
+inserted free is only right when it is certain that nothing else frees the same
+storage. The compiler still frees simple local containers by itself.
+
 ### Tasks
 
 A task is a lambda or function given to `spawn` or to a function in `std/pool`
@@ -117,7 +136,12 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- leaks, and two struct copies that free the same field (phase 2);
+- text (`str`) inside containers and structs, unless the ordinary ownership
+  checks find the leak;
+- an element that owns a container and is replaced by `Set` or removed by
+  `RemoveAt` or `Truncate`;
+- containers in globals, and what a function value or `dyn` method does with a
+  container it is given;
 - an element stored in a field, a global or a new struct, and used after its
   container is freed (phase 2);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);

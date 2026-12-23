@@ -8,11 +8,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` connects through a Unix socket on Linux, macOS and Windows, written as a percent-encoded path in the connection string.
+- Fixes `connectTimeoutMS` not applying to a Unix socket: on Linux, connecting to a `db.mongodb` socket whose server had stopped accepting waited for ever.
 - `salam new query NAME` writes `queries/NAME.sql`, and in a project with `[db]`, `salam new model` writes a struct with a table and says what to run next.
 - `orm.Migrate(c)` (Persian `مهاجرت`) applies the project's `migrations/`, which are put into the program while it is built, so a tool ships as one file. It shares its history with `salam migrate`.
 - `salam migrate diff NAME` writes the next migration from the structs with `table`: new tables, columns, renames (`was`), indices, unique constraints and foreign keys, for SQLite, PostgreSQL and MySQL. It needs no database, checks the SQL against the models before writing it, drops nothing unless told to (`--allow-drop`, `--drop-table=NAME`), and refuses what it cannot write safely.
 - `import queries` (Persian `پرسمان ها`) compiles the project's `queries/*.sql` files during the build: each `-- name:` query becomes a typed function, checked against the schema in `migrations/`, with `:name` parameters and the models' own types. Errors point at the `.sql` line. Seventh step of the built-in ORM.
-- `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.

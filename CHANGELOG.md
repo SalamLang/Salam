@@ -8,13 +8,16 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E459), and a reference cannot be stored, captured or returned from the wrong place (E460), used after its container may have changed (E461) or overlap in one call (E462). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
+- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E470), and a reference cannot be stored, captured or returned from the wrong place (E471), used after its container may have changed (E472) or overlap in one call (E473). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
 
+- A struct can describe the table it is stored in: `table = "users"`, `key(...)` (with the makers `"uuid4"`, `"uuid7"` and `"ulid"`), `unique(...)`, `index(...)`, `references(field, Model, "cascade")` and `was(field, "old_column")`, in Persian `جدول`, `کلید`, `یکتا`, `نمایه`, `ارجاع` and `پیشتر`. The compiler checks the field names, the key, the column types and the references (E459 to E464). The words stay ordinary names elsewhere. This is the first compiler part of the ORM; see `docs/design/ORM.md`.
 - `db.orm`: a new package for database code. `Pool` gives each request a `Session`, on its own connection or inside a transaction, that query functions run on, errors are thrown, and a broken unique rule has the kind `AlreadyExists`. Third step of the built-in ORM.
 
 - Behaviour change: the functions written by `salam sql generate` take an `orm.Session` in place of a `dyn db.Connection`, bind their values instead of putting them into the SQL text, and throw `AlreadyExists` for a broken unique rule. Generate the files again, and pass a session from `orm.Acquire` or `orm.Begin`.
 
 - Behaviour change: `db.ArgsTx` also has `Changes`, `LastInsertId` and `Error`. The SQLite, MySQL and PostgreSQL transactions provide them; a type of your own that implements `ArgsTx` needs the three methods.
+
+- Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
@@ -38,6 +41,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
 - `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
+- `db.mongodb` logs in with AWS identities (`authMechanism=MONGODB-AWS`), taking the keys from the environment, a web identity token, the container address or the EC2 role.
 - `db.mongodb` reads `mongodb+srv://` addresses (seed list discovery, TXT options, rescanning for `mongos`) and compresses with `compressors=zstd,zlib,snappy`. Fixes a double free after a failed TLS handshake.
 - `net.dns` has SRV records (`LookupSRV`, `Record.port`, `Record.weight`); `QueryServer` takes `host:port`, checks the answer id and asks again over TCP when an answer is cut.
 
@@ -334,6 +338,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The package cache keys of split library units use a word at a time hash instead of SHA-256. On the same 2.3 MB of text the hash costs 36 M instructions instead of 313 M (callgrind), which is about 5% of the instructions of a hello world build with the Salam libc (part of #5160). Old cache entries are not reused once.
 
 ### Fixed
+
+- `net.tcp` `DialTimeout` and `DialAnyTimeout`, the DNS query over TCP and the WebSocket client now keep their connect timeout on Windows, macOS and the BSDs. Before, only Linux did; elsewhere the connect blocked for as long as the system wanted (35 seconds under Wine for an address that does not answer). Name resolution is still not part of the timeout.
+- macOS: a program with threads could hang for good once it both wrote to a file through C stdio and opened or closed files on other threads, for example a server receiving several large uploads that go to temporary files. The generated flush no longer walks every open stream there; threaded programs on macOS flush only standard output and standard error, so a `FILE` of your own written with an `extern` call needs its own `fflush` or `fclose`.
 
 - The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a `defer mem.Free` on each new string.
 - `vm` and `tree` backends: a null written as an argument, as in `system((null as void*) as str)`, reaches `system` as a null pointer again. It arrived as an empty string.

@@ -182,6 +182,8 @@ hold memory. In `main` the initial value counts instead, so the first assignment
 needs no free; in other functions the extra `Free()` on an empty container does nothing.
 A call is followed into the functions it reaches, to see whether they free or fill the
 global. `rows.Free()` on a global whose elements own memory needs the elements freed first.
+A global of another package, `store.rows`, follows the same rules, except in packages of
+`std`.
 
 The plan was to insert these frees. For now a missing one is an error, because an
 inserted free is only right when it is certain that nothing else frees the same
@@ -254,8 +256,7 @@ Not checked yet, so a program that strict mode accepts can still have these:
   checks find the leak;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- a global of another package that is written as `pkg.Name`, and what a function
-  value or `dyn` method does with a container it is given;
+- what a function value or `dyn` method does with a container it is given;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);

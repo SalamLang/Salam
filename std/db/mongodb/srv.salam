@@ -23,6 +23,10 @@ const _DNS_WAIT_MS := 3000
 
 const _SRV_RESCAN_MS := 60000
 
+const _RESCAN_WAIT_MS := 1000
+
+const _RESCAN_BUDGET_MS := 2000
+
 func _drop_records(records &: dns.Records):
     each record in records.items:
         _drop(record.name)
@@ -41,7 +45,9 @@ func _drop_message(message &: dns.Message):
     _drop_records(message.extras)
 end
 
-func _ask_dns(server: str, name: str, qtype: int, answer &: dns.Message, problem &: str): bool:
+func _ask_dns(
+    server: str, name: str, qtype: int, rescan: bool, answer &: dns.Message, problem &: str
+): bool:
     mut servers := Vector {} as Vector<str>
     if server.Len() > 0:
         servers.Push(str.Clone(server))
@@ -50,10 +56,13 @@ func _ask_dns(server: str, name: str, qtype: int, answer &: dns.Message, problem
     end
     mut why := "no answer from the DNS server"
     mut found := false
-    repeat 2:
+    rounds := rescan ? 1 : 2
+    wait := rescan ? _RESCAN_WAIT_MS : _DNS_WAIT_MS
+    started := sync.NowMs()
+    repeat rounds:
         each one in servers:
-            if not found:
-                mut reply := dns.QueryServer(one, name, qtype, _DNS_WAIT_MS)
+            if not found and (not rescan or sync.NowMs() - started < _RESCAN_BUDGET_MS as i64):
+                mut reply := dns.QueryServer(one, name, qtype, wait)
                 if reply.qr and not reply.tc and (reply.rcode == 0 or reply.rcode == 3):
                     answer = reply
                     found = true
@@ -136,12 +145,12 @@ func _srv_targets(
     query: str,
     suffix: str,
     hosts &: Vector<str>,
-    strict: bool,
+    rescan: bool,
     ttl &: int,
     problem &: str
 ): bool:
     mut answer := dns.Message {}
-    if not _ask_dns(server, query, dns.TypeSRV, answer, problem): ret false end
+    if not _ask_dns(server, query, dns.TypeSRV, rescan, answer, problem): ret false end
     defer _drop_message(answer)
     each record in answer.answers.items:
         if record.rtype == dns.TypeSRV and problem.Len() == 0:
@@ -152,16 +161,26 @@ func _srv_targets(
             else record.port < 1:
                 wrong = "the SRV record " + query + " has no usable port"
             else:
-                hosts.Push(target + ":" + str.FromInt(record.port as i64))
-                if ttl == 0 or record.ttl < ttl: ttl = record.ttl end
+                host := target + ":" + str.FromInt(record.port as i64)
+                if _has_host(hosts, host): _drop(host) else:
+                    hosts.Push(host)
+                end
+                if ttl < 0 or record.ttl < ttl: ttl = record.ttl end
             end
-            if strict and wrong.Len() > 0: problem = str.Clone(wrong) end
+            if not rescan and wrong.Len() > 0: problem = str.Clone(wrong) end
             _drop(target)
             _drop(wrong)
         end
     end
     if problem.Len() == 0 and hosts.Len() == 0: problem = "no SRV records for " + query end
     ret problem.Len() == 0
+end
+
+func _has_host(hosts: Vector<str>, host: str): bool:
+    each one in hosts:
+        if str.EqualFold(one, host): ret true end
+    end
+    ret false
 end
 
 func _txt_option(o &: _Options, pair: str, problem &: str):
@@ -182,7 +201,7 @@ func _txt_option(o &: _Options, pair: str, problem &: str):
             break
         end
         "loadbalanced":
-            if _parse_bool(value, key, problem): o.load_balanced = true end
+            if _parse_bool(value, key, problem) and not o.load_balanced_set: o.load_balanced = true end
             break
         end
         else:
@@ -193,7 +212,7 @@ end
 
 func _txt_defaults(o &: _Options, problem &: str):
     mut answer := dns.Message {}
-    if not _ask_dns(o.srv_server, o.srv_name, dns.TypeTXT, answer, problem): ret end
+    if not _ask_dns(o.srv_server, o.srv_name, dns.TypeTXT, false, answer, problem): ret end
     defer _drop_message(answer)
     mut seen := 0
     each record in answer.answers.items:
@@ -249,8 +268,9 @@ func _finish_srv(o &: _Options, problem &: str):
     suffix := _srv_suffix(o, o.srv_name, problem)
     if problem.Len() > 0: ret end
     query := "_" + o.srv_service + "._tcp." + o.srv_name
-    mut ttl := 0
-    if not _srv_targets(o.srv_server, query, suffix, o.hosts, true, ttl, problem): ret end
+    mut ttl := -1
+    if not _srv_targets(o.srv_server, query, suffix, o.hosts, false, ttl, problem): ret end
+    o.srv_ttl = ttl
     _txt_defaults(o, problem)
     if o.srv_max > 0 and (o.replica_set.Len() > 0 or o.load_balanced):
         problem = "srvMaxHosts cannot be used with replicaSet or loadBalanced"
@@ -258,11 +278,19 @@ func _finish_srv(o &: _Options, problem &: str):
     _pick(o.hosts, o.srv_max)
 end
 
+func _rescan_wait(ttl: int): i64:
+    wait := (ttl as i64) * 1000
+    ret wait < _SRV_RESCAN_MS as i64 ? _SRV_RESCAN_MS as i64 : wait
+end
+
 func _is_sharded(client: _Client*): bool:
     if client[0].opts.replica_set.Len() > 0: ret false end
     repeat client[0].servers.Len() in i:
         s := _server_at(client, i)
-        if not s[0].removed and s[0].kind != _MONGOS and s[0].kind != _UNKNOWN: ret false end
+        if not s[0].removed:
+            if s[0].set_name.Len() > 0: ret false end
+            if s[0].kind != _MONGOS and s[0].kind != _UNKNOWN: ret false end
+        end
     end
     ret true
 end
@@ -276,12 +304,10 @@ func _rescan_srv(client: _Client*):
     defer _drop(suffix)
     defer _drop(query)
     mut found := Vector {} as Vector<str>
-    mut ttl := 0
-    good := _srv_targets(client[0].opts.srv_server, query, suffix, found, false, ttl, problem)
+    mut ttl := -1
+    good := _srv_targets(client[0].opts.srv_server, query, suffix, found, true, ttl, problem)
     if good:
-        mut wait := (ttl as i64) * 1000
-        if wait < _SRV_RESCAN_MS as i64: wait = _SRV_RESCAN_MS as i64 end
-        client[0].srv_next = sync.NowMs() + wait
+        client[0].srv_next = sync.NowMs() + _rescan_wait(ttl)
         _adopt_hosts(client, found)
     else:
         client[0].srv_next = sync.NowMs() + _HEARTBEAT_MS as i64

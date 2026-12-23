@@ -20,6 +20,7 @@ import str
 import io
 import os
 import crypto
+import sync
 import compress
 import net.internal.dnswire
 import net.udp
@@ -408,9 +409,12 @@ func _split_server(server: str, host &: str, port &: int):
     host = bracketed ? server.Substr(1, colon - 2) : server.Substr(0, colon)
 end
 
-func _read_exact(sock: rawsock.Socket, buf: void*, n: int): bool:
+func _read_exact(sock: rawsock.Socket, buf: void*, n: int, deadline: i64): bool:
     mut got := 0
     until got < n:
+        left := deadline - sync.NowMs()
+        if left <= 0: ret false end
+        rawsock.SetTimeout(sock, left as int)
         r := rawsock.RecvBytes(sock, (buf as i64 + got) as void*, n - got)
         if r <= 0: ret false end
         got += r
@@ -419,6 +423,7 @@ func _read_exact(sock: rawsock.Socket, buf: void*, n: int): bool:
 end
 
 func _query_tcp(host: str, port: int, q: compress.ByteBuf, timeout_ms: int, out &: Message): bool:
+    deadline := sync.NowMs() + (timeout_ms as i64)
     sock := rawsock.ConnectTimeout(host, port, timeout_ms)
     if not rawsock.Ok(sock): ret false end
     defer rawsock.Close(sock)
@@ -430,14 +435,32 @@ func _query_tcp(host: str, port: int, q: compress.ByteBuf, timeout_ms: int, out 
     if rawsock.SendBytes(sock, framed.data, framed.len) != framed.len: ret false end
     size := mem.Allocate(2 as u64)
     defer mem.Free(size)
-    if not _read_exact(sock, size, 2): ret false end
+    if not _read_exact(sock, size, 2, deadline): ret false end
     n := _ub(size, 0) * 256 + _ub(size, 1)
     if n < 12: ret false end
     buf := mem.Allocate(n as u64)
     defer mem.Free(buf)
-    if not _read_exact(sock, buf, n): ret false end
+    if not _read_exact(sock, buf, n, deadline): ret false end
     out = Decode(buf, n)
     ret true
+end
+
+func _free_records(records &: Records):
+    each record in records.items:
+        if record.name.Len() > 0: mem.Free(record.name as void*) end
+        if record.data.Len() > 0: mem.Free(record.data as void*) end
+    end
+    records.items.Free()
+end
+
+func _free_message(message &: Message):
+    each question in message.questions.items:
+        if question.name.Len() > 0: mem.Free(question.name as void*) end
+    end
+    message.questions.items.Free()
+    _free_records(message.answers)
+    _free_records(message.authorities)
+    _free_records(message.extras)
 end
 
 func _lookup_records(name: str, qtype: int): Records:
@@ -606,19 +629,31 @@ pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Messa
     cap := 4096
     buf := mem.Allocate(cap as u64)
     defer mem.Free(buf)
-    mut fh := ""
-    mut fp := 0
-    n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
-    if n <= 0: ret msg end
-    reply := Decode(buf, n)
-    if not reply.qr or reply.id != id: ret msg end
-    if reply.tc:
-        mut whole := Message {}
-        if _query_tcp(host, port, q, timeout_ms, whole) and whole.qr and whole.id == id:
-            ret whole
+    deadline := sync.NowMs() + (timeout_ms as i64)
+    until true:
+        if timeout_ms > 0:
+            left := deadline - sync.NowMs()
+            if left <= 0: ret msg end
+            udp.SetTimeout(sock, left as int)
         end
+        mut fh := ""
+        mut fp := 0
+        n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
+        if n <= 0: ret msg end
+        if n < 12 or _ub(buf, 0) * 256 + _ub(buf, 1) != id or (_ub(buf, 2) & 128) == 0: continue end
+        mut reply := Decode(buf, n)
+        if reply.tc:
+            mut whole := Message {}
+            if _query_tcp(host, port, q, timeout_ms, whole):
+                if whole.qr and whole.id == id:
+                    _free_message(reply)
+                    ret whole
+                end
+                _free_message(whole)
+            end
+        end
+        ret reply
     end
-    ret reply
 end
 
 @en "DefaultServers"
@@ -632,7 +667,9 @@ pub func DefaultServers(): Vector<str>:
             mut i := 0
             until i < lines.Len():
                 line := _strip(lines.Get(i))
-                if line.Len() > 11 and line.StartsWith("nameserver "):
+                if line.Len() > 11 and (line.StartsWith("nameserver ") or line.StartsWith(
+                    "nameserver\t"
+                )):
                     ip := _strip(line.Substr(11, line.Len() - 11))
                     if ip.Len() > 0: out.Push(ip) end
                 end
@@ -641,8 +678,8 @@ pub func DefaultServers(): Vector<str>:
         end
     end
     if out.Len() == 0:
-        out.Push("8.8.8.8")
-        out.Push("1.1.1.1")
+        out.Push(str.Clone("8.8.8.8"))
+        out.Push(str.Clone("1.1.1.1"))
     end
     ret out
 end

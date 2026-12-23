@@ -36,7 +36,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The C backend no longer fails with `redefinition of ...` when a function declares a local with the same name as one of its parameters, which broke `device.transfer` desktop builds on Linux.
 
-- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops.
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops. On x86-64 a value is no longer stored again, or reloaded, when the register and its stack slot already hold the same thing on every path.
 
 - Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
 
@@ -57,6 +57,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
 
 - `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
+
+- Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
@@ -355,6 +357,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `strlen` in Salam libc is faster: strings up to 15 bytes take two loads with no loop, and longer ones are read 16 bytes at a time.
 - `HashMap`: a slot of a `str` or 8 byte key now keeps 7 bits of the key hash, so a probe reads the key only when they match. Lookups in large string maps are about a third faster. Hashes and iteration order are unchanged; the `state` array of such a map holds the tags after its `cap` state bytes.
 - `conv.numfmt`: float formatting and parsing are now done with integer fast paths (Schubfach for shortest text, Eisel-Lemire for parsing). Text and bits are unchanged, and the old exact code stays as the fallback. Printing or parsing a float is many times faster.
 - The check that a type name is in the language of its file (`type name 'صحیح۶۴' must be English in an English file`) no longer walks the syntax tree of the standard library packages a build imports. It still checks your own files, your own packages and the standard library when you check it directly (`salam check std/...`). On `tests/en/ssr/site` (server build, warm unit cache, callgrind) the whole build went from 18,517,630,630 to 18,312,506,777 instructions with this and the `crypto` change together, and a hello world from 2,398,310,979 to 2,353,210,261. Part of #6020.
@@ -391,6 +394,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Printing a null `str` in JavaScript output prints an empty string, as the other backends do, instead of throwing.
 - `hash(x)` gives the same number in `salam run --backend=vm` and `--backend=tree` as in a compiled program. The interpreter cleared the top bit, and hashed a float with a whole value, such as `2.0`, as an integer.
 
 - `net.tcp` `DialTimeout` and `DialAnyTimeout`, the DNS query over TCP and the WebSocket client now keep their connect timeout on Windows, macOS and the BSDs. Before, only Linux did; elsewhere the connect blocked for as long as the system wanted (35 seconds under Wine for an address that does not answer). Name resolution is still not part of the timeout.

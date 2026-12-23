@@ -1,0 +1,531 @@
+package nativegen
+
+const CHOT_MAX_BLOCKS := 1500
+k_chot_regs := [6, 7, 8, 9, 2, 1, 0]
+
+struct Chot:
+    pub lpos: Vector<int> = Vector {}
+    pub bstart: Vector<int> = Vector {}
+    pub bof: Vector<int> = Vector {}
+    pub cold: Vector<bool> = Vector {}
+    pub inb: Vector<bool> = Vector {}
+    pub fwd: Vector<bool> = Vector {}
+    pub hot: Vector<bool> = Vector {}
+    pub pfrom: Vector<int> = Vector {}
+    pub pto: Vector<int> = Vector {}
+    pub stk: Vector<int> = Vector {}
+    pub seen: Vector<bool> = Vector {}
+    pub slots: Vector<int> = Vector {}
+    pub offs: Vector<i64> = Vector {}
+    pub nld: Vector<int> = Vector {}
+    pub nst: Vector<int> = Vector {}
+    pub bad: Vector<bool> = Vector {}
+    pub reg: Vector<int> = Vector {}
+    pub uses: Vector<int> = Vector {}
+    pub defs: Vector<int> = Vector {}
+    pub msl: Vector<int> = Vector {}
+    pub moff: Vector<i64> = Vector {}
+    pub nb: int = 0
+end
+
+func chot_edge(t &: Chot, a: int, b: int):
+    t.pfrom.Push(a)
+    t.pto.Push(b)
+end
+
+func chot_blocks(g &: Ng, t &: Chot):
+    n := g.mc.op.Len()
+    t.lpos.Clear()
+    repeat g.mc.nlabels + 1:
+        t.lpos.Push(-1)
+    end
+    t.bstart.Clear()
+    t.bof.Clear()
+    mut lead := true
+    repeat n in i:
+        op := g.mc.op[i]
+        if op == M_LABEL:
+            t.lpos[g.mc.tgt[i]] = i
+            lead = true
+        end
+        if lead:
+            t.bstart.Push(i)
+        end
+        t.bof.Push(t.bstart.Len() - 1)
+        lead = op == M_JMP or op == M_JCC or op == M_RET or op == M_UD2
+    end
+    t.bstart.Push(n)
+    nb := t.bstart.Len() - 1
+    t.nb = nb
+    t.pfrom.Clear()
+    t.pto.Clear()
+    t.cold.Clear()
+    repeat nb in b:
+        t.cold.Push(false)
+        last := t.bstart[b + 1] - 1
+        op := g.mc.op[last]
+        if (op == M_JMP or op == M_JCC) and t.lpos[g.mc.tgt[last]] >= 0:
+            chot_edge(t, b, t.bof[t.lpos[g.mc.tgt[last]]])
+        end
+        if op != M_JMP and op != M_RET and op != M_UD2 and b + 1 < nb:
+            chot_edge(t, b, b + 1)
+        end
+        mut i := t.bstart[b]
+        until i <= last:
+            if g.mc.op[i] == M_CALL or g.mc.op[i] == M_CALLR:
+                t.cold[b] = true
+            end
+            i++
+        end
+    end
+end
+
+func chot_reset(t &: Chot, v &: Vector<bool>):
+    v.Clear()
+    repeat t.nb:
+        v.Push(false)
+    end
+end
+
+func chot_loop(t &: Chot, h: int): bool:
+    ne := t.pto.Len()
+    mut back := false
+    repeat ne in e:
+        if t.pto[e] == h and t.pfrom[e] >= h:
+            back = true
+        end
+    end
+    if not back:
+        ret false
+    end
+    chot_reset(t, t.inb)
+    chot_reset(t, t.fwd)
+    chot_reset(t, t.hot)
+    t.inb[h] = true
+    repeat ne in e:
+        p := t.pfrom[e]
+        if t.pto[e] == h and p >= h:
+            t.inb[p] = true
+        end
+    end
+    mut ch := true
+    until ch:
+        ch = false
+        repeat ne in e:
+            a := t.pfrom[e]
+            b := t.pto[e]
+            if t.inb[b] and b != h and not t.inb[a]:
+                t.inb[a] = true
+                ch = true
+            end
+        end
+    end
+    mut calls := false
+    repeat t.nb in b:
+        if t.inb[b] and t.cold[b]:
+            calls = true
+        end
+    end
+    if t.inb[0]:
+        ret false
+    end
+    if not calls or t.cold[h]:
+        ret false
+    end
+    t.fwd[h] = true
+    ch = true
+    until ch:
+        ch = false
+        repeat ne in e:
+            a := t.pfrom[e]
+            b := t.pto[e]
+            if t.fwd[a] and t.inb[b] and not t.fwd[b] and not t.cold[b]:
+                t.fwd[b] = true
+                ch = true
+            end
+        end
+    end
+    mut any := false
+    repeat ne in e:
+        p := t.pfrom[e]
+        if t.pto[e] == h and p >= h and t.fwd[p]:
+            t.hot[p] = true
+            any = true
+        end
+    end
+    if not any:
+        ret false
+    end
+    t.hot[h] = true
+    ch = true
+    until ch:
+        ch = false
+        repeat ne in e:
+            a := t.pfrom[e]
+            b := t.pto[e]
+            if t.hot[b] and b != h and t.fwd[a] and not t.hot[a]:
+                t.hot[a] = true
+                ch = true
+            end
+        end
+    end
+    ret true
+end
+
+func chot_slots(g &: Ng, t &: Chot): bool:
+    t.slots.Clear()
+    t.offs.Clear()
+    t.nld.Clear()
+    t.nst.Clear()
+    t.bad.Clear()
+    mut ptrw := false
+    mut wild := Vector {} as Vector<int>
+    repeat t.nb in b:
+        if not t.hot[b]:
+            continue
+        end
+        mut i := t.bstart[b]
+        until i < t.bstart[b + 1]:
+            if ptr_write(g, i):
+                ptrw = true
+            end
+            op := g.mc.op[i]
+            if op != M_NOP and g.mc.mk[i] == MK_FRAME:
+                s := slot_loc(g, g.mc.mb[i])
+                md := g.mc.md[i]
+                mut f := -1
+                repeat t.slots.Len() in k:
+                    if t.slots[k] == s and t.offs[k] == md:
+                        f = k
+                    end
+                end
+                if f < 0:
+                    f = t.slots.Len()
+                    t.slots.Push(s)
+                    t.offs.Push(md)
+                    t.nld.Push(0)
+                    t.nst.Push(0)
+                    t.bad.Push(false)
+                end
+                if op == M_LEA or (g.mc.mi[i] >= 0 and not frame_read_only(op, g.mc.cc[i])):
+                    wild.Push(s)
+                else g.mc.mi[i] >= 0:
+                    t.bad[f] = true
+                else op == M_LD and g.mc.sz[i] == 8:
+                    t.nld[f] = t.nld[f] + 1
+                else op == M_ST and g.mc.sz[i] == 8:
+                    t.nst[f] = t.nst[f] + 1
+                else not frame_read_only(op, g.mc.cc[i]):
+                    wild.Push(s)
+                end
+            end
+            i++
+        end
+    end
+    repeat t.slots.Len() in k:
+        each w in wild:
+            if t.slots[k] == w:
+                t.bad[k] = true
+            end
+        end
+    end
+    wild.Free()
+    if t.slots.Len() == 0:
+        ret false
+    end
+    repeat t.slots.Len() in k:
+        repeat t.slots.Len() in j:
+            d := t.offs[k] - t.offs[j]
+            if j != k and t.slots[j] == t.slots[k] and d > (-8 as i64) and d < (8 as i64):
+                t.bad[k] = true
+            end
+        end
+    end
+    if ptrw:
+        mut taken := taken_slots(g)
+        repeat t.slots.Len() in k:
+            if taken[t.slots[k]]:
+                t.bad[k] = true
+            end
+        end
+        taken.Free()
+    end
+    ret true
+end
+
+func chot_live(g &: Ng, t &: Chot, start: int, r: int): bool:
+    n := g.mc.op.Len()
+    t.seen.Clear()
+    repeat n:
+        t.seen.Push(false)
+    end
+    t.stk.Clear()
+    t.stk.Push(start)
+    until t.stk.Len() > 0:
+        mut i := t.stk.Pop()
+        until i >= 0 and i < n and not t.seen[i]:
+            t.seen[i] = true
+            op := g.mc.op[i]
+            if op != M_LABEL and op != M_NOP and op != M_JMP and op != M_JCC:
+                mi_regs(g, i, t.uses, t.defs)
+                each u in t.uses:
+                    if u == r:
+                        ret true
+                    end
+                end
+                mut killed := op == M_CALL or op == M_CALLR or op == M_RET or op == M_UD2
+                each d in t.defs:
+                    if d == r:
+                        killed = true
+                    end
+                end
+                if killed:
+                    break
+                end
+            end
+            if op == M_JMP:
+                i = t.lpos[g.mc.tgt[i]]
+                continue
+            end
+            if op == M_JCC:
+                t.stk.Push(t.lpos[g.mc.tgt[i]])
+            end
+            i++
+        end
+    end
+    ret false
+end
+
+func chot_entry(t &: Chot, b: int): bool:
+    if not t.hot[b]:
+        ret false
+    end
+    repeat t.pto.Len() in e:
+        if t.pto[e] == b and not t.hot[t.pfrom[e]]:
+            ret true
+        end
+    end
+    ret false
+end
+
+func chot_assign(g &: Ng, t &: Chot): bool:
+    mut used := Vector {} as Vector<bool>
+    repeat VBASE:
+        used.Push(false)
+    end
+    repeat t.nb in b:
+        if not t.hot[b]:
+            continue
+        end
+        mut i := t.bstart[b]
+        until i < t.bstart[b + 1]:
+            op := g.mc.op[i]
+            if op != M_LABEL and op != M_NOP and op != M_JMP and op != M_JCC:
+                mi_regs(g, i, t.uses, t.defs)
+                each u in t.uses:
+                    if u >= 0 and u < VBASE:
+                        used[u] = true
+                    end
+                end
+                each d in t.defs:
+                    if d >= 0 and d < VBASE:
+                        used[d] = true
+                    end
+                end
+            end
+            i++
+        end
+    end
+    mut entries := Vector {} as Vector<int>
+    repeat t.nb in b:
+        if chot_entry(t, b):
+            entries.Push(t.bstart[b])
+        end
+    end
+    t.reg.Clear()
+    repeat t.slots.Len() in k:
+        t.reg.Push(-1)
+        repeat t.msl.Len() in m:
+            if t.msl[m] == t.slots[k] and t.moff[m] == t.offs[k]:
+                t.bad[k] = true
+            end
+        end
+    end
+    mut any := false
+    each r in k_chot_regs:
+        if used[r] or is_callee_saved(g, r):
+            continue
+        end
+        mut best := -1
+        repeat t.slots.Len() in k:
+            if t.reg[k] < 0 and not t.bad[k] and t.nld[k] > 0 and t.nst[k] > 0 and (
+                best < 0 or t.nld[k] + t.nst[k] > t.nld[best] + t.nst[best]
+            ):
+                best = k
+            end
+        end
+        if best < 0:
+            break
+        end
+        mut free := true
+        each at in entries:
+            if free and chot_live(g, t, at, r):
+                free = false
+            end
+        end
+        if free:
+            t.reg[best] = r
+            t.msl.Push(t.slots[best])
+            t.moff.Push(t.offs[best])
+            any = true
+        end
+    end
+    used.Free()
+    entries.Free()
+    ret any
+end
+
+func chot_reloads(g &: Ng, t &: Chot):
+    repeat t.slots.Len() in k:
+        if t.reg[k] >= 0:
+            l := mi_new(g, M_LD, 8)
+            g.mc.r0[l] = t.reg[k]
+            g.mc.mk[l] = MK_FRAME
+            g.mc.mb[l] = t.slots[k]
+            g.mc.md[l] = t.offs[k]
+        end
+    end
+end
+
+func chot_find(g &: Ng, t &: Chot, s0: int, md: i64): int:
+    s := slot_loc(g, s0)
+    repeat t.slots.Len() in k:
+        if t.reg[k] >= 0 and t.slots[k] == s and t.offs[k] == md:
+            ret k
+        end
+    end
+    ret -1
+end
+
+func chot_apply(g &: Ng, t &: Chot, done &: Vector<int>):
+    mut entry := Vector {} as Vector<int>
+    mut isent := Vector {} as Vector<bool>
+    repeat t.nb in b:
+        e := chot_entry(t, b)
+        isent.Push(e)
+        mut l := -1
+        if e and g.mc.op[t.bstart[b]] == M_LABEL:
+            l = new_label(g)
+            done.Push(l)
+        end
+        entry.Push(l)
+    end
+    repeat g.mc.op.Len() in i:
+        op := g.mc.op[i]
+        if (op == M_JMP or op == M_JCC) and t.lpos[g.mc.tgt[i]] >= 0:
+            dst := t.bof[t.lpos[g.mc.tgt[i]]]
+            if entry[dst] >= 0 and not t.hot[t.bof[i]]:
+                g.mc.tgt[i] = entry[dst]
+            end
+        end
+    end
+    mut o := mc_take(g)
+    repeat o.op.Len() in i:
+        b := t.bof[i]
+        if i == t.bstart[b] and isent[b]:
+            if entry[b] >= 0:
+                lb := mi_new(g, M_LABEL, 0)
+                g.mc.tgt[lb] = entry[b]
+            end
+            chot_reloads(g, t)
+        end
+        mut k := -1
+        if t.hot[b] and o.mk[i] == MK_FRAME:
+            k = chot_find(g, t, o.mb[i], o.md[i])
+        end
+        if k >= 0 and o.op[i] == M_LD and o.sz[i] == 8:
+            m := mi_new(g, M_MOV_RR, 8)
+            g.mc.r0[m] = o.r0[i]
+            g.mc.r1[m] = t.reg[k]
+        else:
+            _c := mi_clone(g, o, i)
+            if k >= 0 and o.op[i] == M_ST and o.sz[i] == 8:
+                m2 := mi_new(g, M_MOV_RR, 8)
+                g.mc.r0[m2] = t.reg[k]
+                g.mc.r1[m2] = o.r1[i]
+            end
+        end
+    end
+    mc_free_arrays(o)
+    entry.Free()
+    isent.Free()
+end
+
+func cold_hoist(g &: Ng):
+    mut t := Chot {}
+    mut done := Vector {} as Vector<int>
+    mut rounds := 0
+    until rounds < 8 and g.mc.has_call:
+        rounds++
+        chot_blocks(g, t)
+        if t.nb > CHOT_MAX_BLOCKS:
+            break
+        end
+        mut best := -1
+        mut size := 0
+        repeat t.nb in h:
+            if g.mc.op[t.bstart[h]] != M_LABEL:
+                continue
+            end
+            lab := g.mc.tgt[t.bstart[h]]
+            mut seen := false
+            each dn in done:
+                if dn == lab:
+                    seen = true
+                end
+            end
+            if seen or not chot_loop(t, h):
+                continue
+            end
+            mut n := 0
+            each x in t.inb:
+                if x:
+                    n++
+                end
+            end
+            if best < 0 or n < size:
+                best = h
+                size = n
+            end
+        end
+        if best < 0:
+            break
+        end
+        done.Push(g.mc.tgt[t.bstart[best]])
+        if chot_loop(t, best) and chot_slots(g, t) and chot_assign(g, t):
+            chot_apply(g, t, done)
+        end
+    end
+    done.Free()
+    t.lpos.Free()
+    t.bstart.Free()
+    t.bof.Free()
+    t.cold.Free()
+    t.inb.Free()
+    t.fwd.Free()
+    t.hot.Free()
+    t.pfrom.Free()
+    t.pto.Free()
+    t.stk.Free()
+    t.seen.Free()
+    t.slots.Free()
+    t.offs.Free()
+    t.nld.Free()
+    t.nst.Free()
+    t.bad.Free()
+    t.reg.Free()
+    t.uses.Free()
+    t.defs.Free()
+    t.msl.Free()
+    t.moff.Free()
+end

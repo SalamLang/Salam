@@ -40,7 +40,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The C backend no longer fails with `redefinition of ...` when a function declares a local with the same name as one of its parameters, which broke `device.transfer` desktop builds on Linux.
 
-- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops. On x86-64 a value is no longer stored again, or reloaded, when the register and its stack slot already hold the same thing on every path.
+- Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once. A function that only calls large helpers on a slow path, such as `HashMap.Put` calling its resize, is now inlined into hot loops. On x86-64 a value is no longer stored again, or reloaded, when the register and its stack slot already hold the same thing on every path. Register copies left behind in hot loops are folded into the instructions that use them. `HashMap.Put` is inlined into hot loops again when its resize function is small enough to be inlined elsewhere.
 
 - Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
 
@@ -67,6 +67,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster loops over a `Vector` passed by reference in release builds. When a function and everything it calls can be seen never to grow, replace or hand on the vector, its data pointer is read once at the start instead of on every element access.
 
 - Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
+
+- Faster recursive functions in release builds. For a private function that calls itself, the compiler works out the range of its integer parameters from all its calls and uses it to prove that sums made from them cannot overflow.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
@@ -402,6 +404,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- LLVM backend: casting a negative `int`, `i16` or `i8` to a pointer now keeps its value, as the C backend does. It was zero extended, so `-1 as void*` became `0xffffffff`, and binding text to SQLite crashed.
 - Printing a null `str` in JavaScript output prints an empty string, as the other backends do, instead of throwing.
 - `hash(x)` gives the same number in `salam run --backend=vm` and `--backend=tree` as in a compiled program. The interpreter cleared the top bit, and hashed a float with a whole value, such as `2.0`, as an integer.
 

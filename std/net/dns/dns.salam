@@ -20,6 +20,7 @@ import str
 import io
 import os
 import crypto
+import sync
 import compress
 import net.internal.dnswire
 import net.udp
@@ -56,6 +57,10 @@ pub const TypeTXT := 16
 @en "TypeAAAA"
 @fa "نوع کواداِی"
 pub const TypeAAAA := 28
+
+@en "TypeSRV"
+@fa "نوع اس‌آروی"
+pub const TypeSRV := 33
 
 @en "ClassIN"
 @fa "رده اینترنت"
@@ -104,6 +109,12 @@ pub struct Record:
     @en "data"
     @fa "داده"
     pub data: str = ""
+    @en "weight"
+    @fa "وزن"
+    pub weight: int = 0
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 0
 end
 
 @en "Records"
@@ -325,6 +336,12 @@ func _decode_rr(data: void*, n: int, pos: int, out_next &: int): Record:
         rec.priority = (_ub(data, rdata_start) * 256) + _ub(data, rdata_start + 1)
         mut nl2 := 0
         rec.data = _decode_name(data, n, rdata_start + 2, nl2)
+    else rec.rtype == TypeSRV and rdlength >= 7:
+        rec.priority = (_ub(data, rdata_start) * 256) + _ub(data, rdata_start + 1)
+        rec.weight = (_ub(data, rdata_start + 2) * 256) + _ub(data, rdata_start + 3)
+        rec.port = (_ub(data, rdata_start + 4) * 256) + _ub(data, rdata_start + 5)
+        mut nl3 := 0
+        rec.data = _decode_name(data, n, rdata_start + 6, nl3)
     else rec.rtype == TypeTXT:
         rec.data = _decode_txt(data, rdata_start, rdlength)
     else:
@@ -367,6 +384,91 @@ func _reverse_name6(ip: str): str:
         i--
     end
     ret out + "ip6.arpa"
+end
+
+func _split_server(server: str, host &: str, port &: int):
+    port = 53
+    n := server.Len()
+    mut colon := -1
+    repeat n in i:
+        if _ub(server as void*, i) == 58: colon = i end
+    end
+    bracketed := n > 1 and _ub(server as void*, 0) == 91
+    if colon < 0 or (not bracketed and rawsock.IsIPv6(server)):
+        host = str.Clone(server)
+        ret
+    end
+    mut digits := 0
+    repeat n - colon - 1 in i:
+        c := _ub(server as void*, colon + 1 + i)
+        if c < 48 or c > 57 or digits > 65535:
+            host = str.Clone(server)
+            ret
+        end
+        digits = digits * 10 + (c - 48)
+    end
+    if digits < 1 or digits > 65535:
+        host = str.Clone(server)
+        ret
+    end
+    port = digits
+    closed := bracketed and colon > 2 and _ub(server as void*, colon - 1) == 93
+    host = closed ? server.Substr(1, colon - 2) : server.Substr(0, colon)
+end
+
+func _read_exact(sock: rawsock.Socket, buf: void*, n: int, deadline: i64): bool:
+    mut got := 0
+    until got < n:
+        left := deadline - sync.NowMs()
+        if left <= 0: ret false end
+        rawsock.SetTimeout(sock, left as int)
+        r := rawsock.RecvBytes(sock, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func _query_tcp(host: str, port: int, q: compress.ByteBuf, deadline: i64, out &: Message): bool:
+    left := deadline - sync.NowMs()
+    if left <= 0: ret false end
+    sock := rawsock.ConnectTimeout(host, port, left as int)
+    if not rawsock.Ok(sock): ret false end
+    defer rawsock.Close(sock)
+    rawsock.SetTimeout(sock, left as int)
+    mut framed := compress.NewByteBuf()
+    defer compress.BufFree(framed)
+    _put_u16(framed, q.len)
+    compress.BufPushBuf(framed, q)
+    if rawsock.SendBytes(sock, framed.data, framed.len) != framed.len: ret false end
+    size := mem.Allocate(2 as u64)
+    defer mem.Free(size)
+    if not _read_exact(sock, size, 2, deadline): ret false end
+    n := _ub(size, 0) * 256 + _ub(size, 1)
+    if n < 12: ret false end
+    buf := mem.Allocate(n as u64)
+    defer mem.Free(buf)
+    if not _read_exact(sock, buf, n, deadline): ret false end
+    out = Decode(buf, n)
+    ret true
+end
+
+func _free_records(records &: Records):
+    each record in records.items:
+        if record.name.Len() > 0: mem.Free(record.name as void*) end
+        if record.data.Len() > 0: mem.Free(record.data as void*) end
+    end
+    records.items.Free()
+end
+
+func _free_message(message &: Message):
+    each question in message.questions.items:
+        if question.name.Len() > 0: mem.Free(question.name as void*) end
+    end
+    message.questions.items.Free()
+    _free_records(message.answers)
+    _free_records(message.authorities)
+    _free_records(message.extras)
 end
 
 func _lookup_records(name: str, qtype: int): Records:
@@ -516,6 +618,10 @@ end
 @fa "پرسش از کارگزار"
 pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Message:
     msg := Message {}
+    mut host := ""
+    mut port := 0
+    _split_server(server, host, port)
+    defer mem.Free(host as void*)
     sock := udp.OpenAny()
     if not udp.Ok(sock): ret msg end
     defer udp.Close(sock)
@@ -525,17 +631,39 @@ pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Messa
     mut q := EncodeQuery(name, qtype, id)
     defer compress.BufFree(q)
     if q.len == 0: ret msg end
-    sent := udp.SendBytes(sock, server, 53, q.data, q.len)
+    sent := udp.SendBytes(sock, host, port, q.data, q.len)
     if sent < 0: ret msg end
 
     cap := 4096
     buf := mem.Allocate(cap as u64)
     defer mem.Free(buf)
-    mut fh := ""
-    mut fp := 0
-    n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
-    if n <= 0: ret msg end
-    ret Decode(buf, n)
+    deadline := sync.NowMs() + (timeout_ms as i64)
+    until true:
+        if timeout_ms > 0:
+            left := deadline - sync.NowMs()
+            if left <= 0: ret msg end
+            udp.SetTimeout(sock, left as int)
+        end
+        mut fh := ""
+        mut fp := 0
+        n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
+        if fh.Len() > 0: mem.Free(fh as void*) end
+        if n <= 0: ret msg end
+        if n < 12 or _ub(buf, 0) * 256 + _ub(buf, 1) != id or (_ub(buf, 2) & 128) == 0: continue end
+        mut reply := Decode(buf, n)
+        if reply.tc:
+            mut whole := Message {}
+            until_when := timeout_ms > 0 ? deadline : sync.NowMs() + (3000 as i64)
+            if _query_tcp(host, port, q, until_when, whole):
+                if whole.qr and whole.id == id:
+                    _free_message(reply)
+                    ret whole
+                end
+                _free_message(whole)
+            end
+        end
+        ret reply
+    end
 end
 
 @en "DefaultServers"
@@ -549,7 +677,9 @@ pub func DefaultServers(): Vector<str>:
             mut i := 0
             until i < lines.Len():
                 line := _strip(lines.Get(i))
-                if line.Len() > 11 and line.StartsWith("nameserver "):
+                if line.Len() > 11 and (line.StartsWith("nameserver ") or line.StartsWith(
+                    "nameserver\t"
+                )):
                     ip := _strip(line.Substr(11, line.Len() - 11))
                     if ip.Len() > 0: out.Push(ip) end
                 end
@@ -558,8 +688,8 @@ pub func DefaultServers(): Vector<str>:
         end
     end
     if out.Len() == 0:
-        out.Push("8.8.8.8")
-        out.Push("1.1.1.1")
+        out.Push(str.Clone("8.8.8.8"))
+        out.Push(str.Clone("1.1.1.1"))
     end
     ret out
 end
@@ -588,6 +718,12 @@ end
 @fa "جستجوی ام‌ایکس"
 pub func LookupMX(name: str): Records:
     ret _lookup_records(name, TypeMX)
+end
+
+@en "LookupSRV"
+@fa "جستجوی اس‌آروی"
+pub func LookupSRV(name: str): Records:
+    ret _lookup_records(name, TypeSRV)
 end
 
 @en "LookupTXT"

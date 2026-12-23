@@ -1,0 +1,571 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import math
+import sync
+import crypto
+import encoding.bson
+
+const _NO_TRANSACTION := 0
+const _STARTING := 1
+const _IN_PROGRESS := 2
+const _COMMITTED := 3
+const _ABORTED := 4
+
+const _WITH_TRANSACTION_MS := 120000
+
+struct _Lsid:
+    pub id: u8* = null
+    pub number: i64 = 0
+    pub dirty: bool = true
+    pub busy: bool = false
+end
+
+struct _Session:
+    pub client: void* = null
+    pub lsid: u8* = null
+    pub number: i64 = 0
+    pub slot: int = 0
+    pub names: Vector<void*> = Vector {} as Vector<void*>
+    pub state: int = 0
+    pub ended: bool = false
+    pub dirty: bool = false
+    pub empty: bool = false
+    pub transient: bool = false
+    pub causal: bool = true
+    pub time_t: i64 = 0
+    pub time_i: i64 = 0
+    pub pinned: void* = null
+    pub defaults: bson.Doc = bson.Doc {}
+    pub options: bson.Doc = bson.Doc {}
+    pub token: bson.Doc = bson.Doc {}
+    pub fault: _Fault = _Fault {}
+end
+
+@en "Session"
+@fa "نشست"
+pub struct Session:
+    @en "handle"
+    @fa "دستگیره"
+    pub handle: void* = null
+
+    @en "DB"
+    @fa "پایگاه"
+    pub func DB(name: str): Database:
+        session := this.handle as _Session*
+        if session == null: ret Database {} end
+        ret Database {
+            handle = _cell(
+                session[0].client as _Client*, name, "", bson.Doc {}, this.handle
+            )
+        }
+    end
+
+    @en "StartTransaction"
+    @fa "آغاز تراکنش"
+    pub func StartTransaction(): bool:
+        ret _start_transaction(this.handle as _Session*, bson.Doc {})
+    end
+
+    @en "StartTransaction"
+    @fa "آغاز تراکنش"
+    pub func StartTransaction(options: bson.Doc): bool:
+        ret _start_transaction(this.handle as _Session*, options)
+    end
+
+    @en "CommitTransaction"
+    @fa "ثبت تراکنش"
+    pub func CommitTransaction(): bool:
+        ret _commit(this.handle as _Session*)
+    end
+
+    @en "AbortTransaction"
+    @fa "لغو تراکنش"
+    pub func AbortTransaction(): bool:
+        ret _abort(this.handle as _Session*)
+    end
+
+    @en "InTransaction"
+    @fa "در تراکنش است"
+    pub func InTransaction(): bool:
+        session := this.handle as _Session*
+        if session == null: ret false end
+        ret session[0].state == _STARTING or session[0].state == _IN_PROGRESS
+    end
+
+    @en "WithTransaction"
+    @fa "با تراکنش"
+    pub func WithTransaction(body: func (Session) bool): bool:
+        ret _with_transaction(this[0], body, bson.Doc {})
+    end
+
+    @en "WithTransaction"
+    @fa "با تراکنش"
+    pub func WithTransaction(body: func (Session) bool, options: bson.Doc): bool:
+        ret _with_transaction(this[0], body, options)
+    end
+
+    @en "End"
+    @fa "خاتمه"
+    pub func End():
+        session := this.handle as _Session*
+        if session == null or session[0].ended: ret end
+        if session[0].state == _STARTING or session[0].state == _IN_PROGRESS:
+            _done := _abort(session)
+        end
+        _end_session(session)
+    end
+end
+
+func _new_id(into: u8*):
+    crypto.RandomBytes(into as void*, 16)
+    into[6] = ((into[6] as int) % 16 + 64) as u8
+    into[8] = ((into[8] as int) % 64 + 128) as u8
+end
+
+func _lsid(command: bson.Doc, id: u8*):
+    command.Open("lsid")
+    command.Add("id", bson.Binary { data = id as void*, len = 16, subtype = 4 })
+    command.Close()
+end
+
+func _borrow_id(client: _Client*): int:
+    repeat client[0].pool.Len() in i:
+        entry := client[0].pool.Get(i) as _Lsid*
+        if not entry[0].busy: ret i end
+    end
+    entry := mem.AllocateZeroed(size(_Lsid) as u64) as _Lsid*
+    entry[0] = _Lsid {}
+    entry[0].id = mem.AllocateZeroed(16 as u64) as u8*
+    client[0].pool.Push(entry as void*)
+    ret client[0].pool.Len() - 1
+end
+
+func _start_session(client: _Client*, options: bson.Doc): Session:
+    session := mem.AllocateZeroed(size(_Session) as u64) as _Session*
+    session[0] = _Session { client = client as void* }
+    session[0].slot = _borrow_id(client)
+    entry := client[0].pool.Get(session[0].slot) as _Lsid*
+    if entry[0].dirty:
+        _new_id(entry[0].id)
+        entry[0].number = 0
+        entry[0].dirty = false
+    end
+    entry[0].busy = true
+    session[0].number = entry[0].number
+    session[0].lsid = mem.AllocateZeroed(16 as u64) as u8*
+    mem.Copy(session[0].lsid as void*, entry[0].id as void*, 16 as u64)
+    session[0].defaults = options.handle == null ? bson.New() : options.Clone()
+    session[0].causal = not session[0].defaults.Has(
+        "causalConsistency"
+    ) or session[0].defaults.Get("causalConsistency").AsBool()
+    client[0].sessions.Push(session as void*)
+    ret Session { handle = session as void* }
+end
+
+func _release(session: _Session*):
+    session[0].defaults.Free()
+    session[0].options.Free()
+    session[0].token.Free()
+    session[0].defaults = bson.Doc {}
+    session[0].options = bson.Doc {}
+    session[0].token = bson.Doc {}
+    _clear_fault(session[0].fault)
+end
+
+func _end_session(session: _Session*):
+    client := session[0].client as _Client*
+    entry := client[0].pool.Get(session[0].slot) as _Lsid*
+    entry[0].number = session[0].number
+    entry[0].dirty = session[0].dirty
+    entry[0].busy = false
+    session[0].ended = true
+    session[0].pinned = null
+    _release(session)
+end
+
+func _free_session(session: _Session*):
+    _release(session)
+    each p in session[0].names:
+        _free_cell(p as _Ns*)
+    end
+    session[0].names.Free()
+    mem.Free(session[0].lsid as void*)
+    mem.Free(session as void*)
+end
+
+func _ended(client: _Client*, session: _Session*): bool:
+    if not session[0].ended: ret false end
+    _fail(client[0].fault, "the session has ended")
+    ret true
+end
+
+func _add_label(f &: _Fault, label: str):
+    if str.Contains(f.labels, "," + label + ","): ret end
+    joined := f.labels.Len() == 0 ? "," + label + "," : f.labels + label + ","
+    _drop(f.labels)
+    f.labels = joined
+end
+
+func _fault_has(f &: _Fault, label: str): bool:
+    ret str.Contains(f.labels, "," + label + ",")
+end
+
+func _observe(client: _Client*, session: _Session*, reply: bson.Doc):
+    if reply.handle == null: ret end
+    if reply.Has("$clusterTime"):
+        seen := reply.Get("$clusterTime.clusterTime").AsTimestamp()
+        mut newer := client[0].cluster.handle == null
+        if not newer:
+            known := client[0].cluster.Get("v.clusterTime").AsTimestamp()
+            newer = seen.t > known.t or (seen.t == known.t and seen.i > known.i)
+        end
+        if newer:
+            client[0].cluster.Free()
+            client[0].cluster = bson.New().Add("v", reply.Get("$clusterTime"))
+        end
+    end
+    if session == null: ret end
+    if reply.Has("operationTime"):
+        at := reply.Get("operationTime").AsTimestamp()
+        if at.t > session[0].time_t or (at.t == session[0].time_t and at.i > session[0].time_i):
+            session[0].time_t = at.t
+            session[0].time_i = at.i
+        end
+    end
+    if reply.Has("recoveryToken"):
+        session[0].token.Free()
+        session[0].token = bson.New().Add("v", reply.Get("recoveryToken"))
+    end
+end
+
+func _gossip(client: _Client*, s: _Server*, command: bson.Doc):
+    if s[0].kind == _STANDALONE or client[0].cluster.handle == null: ret end
+    command.Add("$clusterTime", client[0].cluster.Get("v"))
+end
+
+func _causal_read_concern(
+    command: bson.Doc, session: _Session*, level: bson.Value, default_level: str
+):
+    after := session != null and session[0].causal and session[0].time_t > 0
+    mut chosen := level
+    if not after:
+        if chosen.Exists():
+            command.Add("readConcern", chosen)
+        else default_level.Len() > 0:
+            command.Open("readConcern").Add("level", default_level).Close()
+        end
+        ret
+    end
+    command.Open("readConcern")
+    if chosen.Exists():
+        mut fields := chosen.Walk()
+        until fields.Next():
+            key := fields.Key()
+            command.Add(key, fields.Current())
+            mem.Free(key as void*)
+        end
+    else default_level.Len() > 0:
+        command.Add("level", default_level)
+    end
+    command.Add(
+        "afterClusterTime", bson.Timestamp { t = session[0].time_t, i = session[0].time_i }
+    )
+    command.Close()
+end
+
+func _option(session: _Session*, key: str): bson.Value:
+    if session[0].options.handle == null: ret bson.Value {} end
+    ret session[0].options.Get(key)
+end
+
+func _target(
+    client: _Client*, session: _Session*, mode: str, tags: bson.Value, staleness: int
+): _Server*:
+    if session == null or session[0].pinned == null:
+        ret _select(client, mode, tags, staleness)
+    end
+    s := session[0].pinned as _Server*
+    if s[0].conn == null or not (s[0].conn as _Conn*)[0].open: _probe(client, s) end
+    if s[0].conn == null or s[0].kind == _UNKNOWN:
+        session[0].pinned = null
+        _fail(client[0].fault, "the mongos of this transaction cannot be reached")
+        ret null as _Server*
+    end
+    if not _sign_in(client, s): ret null as _Server* end
+    ret s
+end
+
+func _start_transaction(session: _Session*, options: bson.Doc): bool:
+    if session == null: ret false end
+    client := _root(session[0].client as _Client*)
+    _clear_fault(client[0].fault)
+    if _ended(client, session): ret false end
+    if session[0].state == _STARTING or session[0].state == _IN_PROGRESS:
+        _fail(client[0].fault, "Transaction already in progress")
+        ret false
+    end
+    if not _usable_options(client, options): ret false end
+    chosen := bson.New()
+    keys := ["readConcern", "writeConcern", "readPreference", "maxCommitTimeMS"]
+    repeat 4 in i:
+        mut value := bson.Value {}
+        if options.handle != null: value = options.Get(keys[i]) end
+        if not value.Exists(): value = session[0].defaults.Get(keys[i]) end
+        if value.Exists(): chosen.Add(keys[i], value) end
+    end
+    session[0].options.Free()
+    session[0].options = chosen
+    w := chosen.Get("writeConcern.w")
+    unacknowledged := chosen.Has(
+        "writeConcern"
+    ) ? w.IsNumber() and w.AsInt() == 0 : client[0].opts.write_w == "0"
+    if unacknowledged:
+        _fail(client[0].fault, "transactions do not support unacknowledged write concerns")
+        ret false
+    end
+    primary := _select(client, "primary", bson.Value {}, 0)
+    if primary != null and (primary[0].kind == _STANDALONE or not primary[0].sessions):
+        _fail(client[0].fault, "transactions need a replica set or a sharded cluster")
+        ret false
+    end
+    _clear_fault(client[0].fault)
+    session[0].number++
+    session[0].state = _STARTING
+    session[0].empty = false
+    session[0].transient = false
+    session[0].pinned = null
+    session[0].token.Free()
+    session[0].token = bson.Doc {}
+    _clear_fault(session[0].fault)
+    ret true
+end
+
+func _commit_concern(
+    client: _Client*, session: _Session*, command: bson.Doc, majority: bool
+):
+    base := bson.New()
+    defer base.Free()
+    chosen := _option(session, "writeConcern")
+    if chosen.Exists():
+        base.Add("writeConcern", chosen)
+    else:
+        _write_concern(client, base)
+    end
+    if not majority:
+        if base.Has("writeConcern"): command.Add("writeConcern", base.Get("writeConcern")) end
+        ret
+    end
+    command.Open("writeConcern").Add("w", "majority")
+    mut fields := base.Get("writeConcern").Walk()
+    until fields.Next():
+        key := fields.Key()
+        if key != "w": command.Add(key, fields.Current()) end
+        mem.Free(key as void*)
+    end
+    if not base.Has("writeConcern.wtimeout"): command.Add("wtimeout", 10000) end
+    command.Close()
+end
+
+func _end_command(
+    client: _Client*, session: _Session*, commit: bool, again: bool
+): bool:
+    mut first_fault := _Fault {}
+    defer _clear_fault(first_fault)
+    mut majority := again
+    mut attempt := 0
+    until attempt < 2:
+        if majority: session[0].pinned = null end
+        client[0].reply.Free()
+        client[0].reply = bson.Doc {}
+        s := _target(client, session, "primary", bson.Value {}, 0)
+        if s == null:
+            if attempt > 0: _copy_fault(client[0].fault, first_fault) end
+            ret false
+        end
+        c := s[0].conn as _Conn*
+        wire := c[0].wire
+        mongos := s[0].kind == _MONGOS
+        command := bson.New().Add(commit ? "commitTransaction" : "abortTransaction", 1)
+        defer command.Free()
+        _lsid(command, session[0].lsid)
+        command.Add("txnNumber", session[0].number).Add("autocommit", false)
+        _commit_concern(
+            client, session, command, majority and commit
+        )
+        if commit and _option(session, "maxCommitTimeMS").Exists():
+            command.Add("maxTimeMS", _option(session, "maxCommitTimeMS").AsLong())
+        end
+        if session[0].token.handle != null:
+            command.Add("recoveryToken", session[0].token.Get("v"))
+        end
+        if client[0].api_version.Len() > 0: command.Add("apiVersion", client[0].api_version) end
+        _gossip(client, s, command)
+        mut empty := _no_docs()
+        defer empty.Free()
+        mut reply := bson.Doc {}
+        delivered := _round_trip(
+            c, "admin", command, "", empty, 0, 0, reply, client[0].fault
+        )
+        client[0].reply = reply
+        _observe(client, session, reply)
+        if delivered and not client[0].fault.failed: ret true end
+        lost := not delivered and not c[0].open
+        if lost:
+            _forget(s)
+            client[0].last_scan = 0
+            session[0].dirty = true
+        else _changed_role(_server_code(client[0].reply)):
+            s[0].kind = _UNKNOWN
+            client[0].last_scan = 0
+        end
+        if attempt > 0:
+            if _labelled(client, "NoWritesPerformed"):
+                _copy_fault(client[0].fault, first_fault)
+            end
+            ret false
+        end
+        if not _worth_retrying(
+            client, lost, true, wire, mongos
+        ):
+            ret false
+        end
+        _copy_fault(first_fault, client[0].fault)
+        majority = true
+        attempt++
+    end
+    ret false
+end
+
+func _commit_unknown(client: _Client*): bool:
+    if _labelled(client, "TransientTransactionError"): ret false end
+    reply := client[0].reply
+    if reply.handle == null: ret true end
+    code := _server_code(reply)
+    if _labelled(client, "RetryableWriteError") or _retryable_code(code) or code == 50: ret true end
+    ret reply.Has("writeConcernError") and code != 100 and code != 79
+end
+
+func _commit(session: _Session*): bool:
+    if session == null: ret false end
+    client := _root(session[0].client as _Client*)
+    _clear_fault(client[0].fault)
+    if _ended(client, session): ret false end
+    if session[0].state == _NO_TRANSACTION:
+        _fail(client[0].fault, "No transaction started")
+        ret false
+    end
+    if session[0].state == _ABORTED:
+        _fail(client[0].fault, "Cannot call commitTransaction after calling abortTransaction")
+        ret false
+    end
+    again := session[0].state == _COMMITTED
+    if session[0].state == _STARTING: session[0].empty = true end
+    session[0].state = _COMMITTED
+    if session[0].empty: ret true end
+    if _end_command(
+        client, session, true, again
+    ):
+        _clear_fault(session[0].fault)
+        ret true
+    end
+    if _commit_unknown(client): _add_label(client[0].fault, "UnknownTransactionCommitResult") end
+    _copy_fault(session[0].fault, client[0].fault)
+    ret false
+end
+
+func _abort(session: _Session*): bool:
+    if session == null: ret false end
+    client := _root(session[0].client as _Client*)
+    if _ended(client, session): ret false end
+    mut refused := ""
+    if session[0].state == _NO_TRANSACTION:
+        refused = "No transaction started"
+    else session[0].state == _COMMITTED:
+        refused = "Cannot call abortTransaction after calling commitTransaction"
+    else session[0].state == _ABORTED:
+        refused = "Cannot call abortTransaction twice"
+    end
+    if refused.Len() > 0:
+        _fail(client[0].fault, refused)
+        ret false
+    end
+    if session[0].state == _IN_PROGRESS:
+        mut kept := _Fault {}
+        _copy_fault(kept, client[0].fault)
+        _sent := _end_command(client, session, false, false)
+        _copy_fault(client[0].fault, kept)
+        _clear_fault(kept)
+    end
+    session[0].state = _ABORTED
+    session[0].pinned = null
+    ret true
+end
+
+func _backoff(attempt: int): i64:
+    dice := mem.Allocate(1 as u64) as u8*
+    defer mem.Free(dice as void*)
+    dice[0] = 0 as u8
+    crypto.RandomBytes(dice as void*, 1)
+    ceiling := math.ClampF(5.0 * math.Pow(1.5, attempt as f64), 0.0, 500.0)
+    ret (ceiling * ((dice[0] as int) as f64) / 256.0) as i64
+end
+
+func _with_transaction(handle: Session, body: func (Session) bool, options: bson.Doc): bool:
+    session := handle.handle as _Session*
+    if session == null or _ended(session[0].client as _Client*, session): ret false end
+    client := session[0].client as _Client*
+    deadline := sync.NowMs() + _WITH_TRANSACTION_MS as i64
+    mut attempt := 0
+    until true:
+        if attempt > 0:
+            pause := _backoff(attempt)
+            if sync.NowMs() + pause > deadline: break end
+            sync.SleepMs(pause as int)
+        end
+        if not _start_transaction(session, options): ret false end
+        attempt++
+        done := body(handle)
+        in_progress := session[0].state == _STARTING or session[0].state == _IN_PROGRESS
+        if not in_progress:
+            if done or not session[0].transient: ret done end
+            continue
+        end
+        if not done or session[0].transient:
+            _done := _abort(session)
+            if session[0].fault.failed: _copy_fault(client[0].fault, session[0].fault) end
+            if session[0].transient and sync.NowMs() < deadline: continue end
+            ret false
+        end
+        mut again := false
+        until true:
+            if _commit(session): ret true end
+            late := sync.NowMs() >= deadline
+            if _labelled(
+                client, "UnknownTransactionCommitResult"
+            ) and _server_code(client[0].reply) != 50 and not late:
+                if client[0].reply.handle == null: sync.SleepMs(500) end
+                continue
+            end
+            again = _labelled(client, "TransientTransactionError") and not late
+            break
+        end
+        if not again: ret false end
+    end
+    _copy_fault(client[0].fault, session[0].fault)
+    ret false
+end

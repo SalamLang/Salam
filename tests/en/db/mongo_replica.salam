@@ -1,0 +1,304 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORTS := [0, 0]
+mut wg := sync.NewWaitGroup()
+mut leader := 0
+mut log := ""
+mut txns := ""
+mut session := ""
+mut same_session := true
+mut drops := 0
+mut armed := true
+mut term := 2
+mut split := false
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func address(node: int): str:
+    ret "127.0.0.1:" + str.FromInt(PORTS[node] as i64)
+end
+
+func hello(node: int): bson.Doc:
+    reply := bson.New()
+    reply.Add("setName", "rs").Add("me", address(node))
+    reply.OpenArray("hosts").Push(address(0)).Push(address(1)).Close()
+    writable := node == leader or split
+    reply.Add("isWritablePrimary", writable).Add("secondary", not writable)
+    if writable:
+        number := str.FromInt((node == leader ? term : term - 1) as i64)
+        election := bson.Parse(`{"id":{"$oid":"00000000000000000000000` + number + `"}}`)
+        reply.Add("electionId", election.Get("id")).Add("setVersion", 1)
+        election.Free()
+    end
+    reply.Add("maxWireVersion", 25).Add("logicalSessionTimeoutMinutes", 30)
+    reply.Open("tags").Add("node", node == 0 ? "a" : "b").Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func refuse(): bson.Doc:
+    reply := bson.New()
+    reply.Add("errmsg", "not primary").Add("code", 10107).Add("codeName", "NotWritablePrimary")
+    reply.OpenArray("errorLabels").Push("RetryableWriteError").Close()
+    reply.Add("ok", 0.0)
+    ret reply
+end
+
+func batch(field: str, id: int, cursor: int): bson.Doc:
+    reply := bson.New()
+    reply.Open("cursor").OpenArray(field).OpenItem().Add("_id", id).Close().Close()
+    reply.Add("id", cursor as i64).Add("ns", "shop.books").Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func note(node: int, command: str, request: bson.Doc):
+    log += " " + command + "@" + (node == 0 ? "a" : "b")
+    if not request.Has("txnNumber"): ret end
+    txns += " " + str.FromInt(request.Get("txnNumber").AsLong())
+    id := request.Get("lsid").AsDoc()
+    defer id.Free()
+    text := id.ToJson()
+    if session.Len() == 0:
+        session = text
+    else text != session:
+        same_session = false
+    end
+end
+
+func serve_one(c: tcp.Conn, node: int): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "isMaster":
+            send(c, get32(header, 4), hello(node))
+            continue
+        end
+        if command == "endSessions":
+            send(c, get32(header, 4), hello(node))
+            continue
+        end
+        note(node, command, request)
+        if command == "hangup": break end
+        coll := request.Get(command).AsString()
+        if command == "insert" and node != leader:
+            send(c, get32(header, 4), refuse())
+            continue
+        end
+        if command == "insert" and coll == "move" and armed:
+            armed = false
+            leader = 1 - leader
+            term++
+            send(c, get32(header, 4), refuse())
+            continue
+        end
+        if command == "insert" and coll == "drop":
+            drops++
+            if drops == 1: break end
+        end
+        if command == "find":
+            send(c, get32(header, 4), batch("firstBatch", 1, 42))
+            continue
+        end
+        if command == "getMore":
+            send(c, get32(header, 4), batch("nextBatch", 2, 0))
+            continue
+        end
+        reply := bson.New().Add("n", 1).Add("ok", 1.0)
+        send(c, get32(header, 4), reply)
+    end
+    ret true
+end
+
+func serve(node: int):
+    srv := tcp.Bind(0)
+    PORTS[node] = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c, node)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func serve_a():
+    serve(0)
+end
+
+func serve_b():
+    serve(1)
+end
+
+func report(title: str, ok: bool):
+    println title, ok, "|", log.Trim(), "|", txns.Trim()
+    log = ""
+    txns = ""
+end
+
+func types(c: mongodb.Client):
+    nodes := c.Topology()
+    defer nodes.Free()
+    mut items := nodes.Walk()
+    until items.Next():
+        print items.Current().Get("type").AsString(), ""
+    end
+    println ""
+end
+
+func shut(node: int):
+    c := mongodb.Connect("mongodb://" + address(node) + "/?directConnection=true")
+    down := bson.New().Add("shutdown", 1)
+    defer down.Free()
+    reply := c.RunCommand("admin", down)
+    reply.Free()
+    c.Close()
+end
+
+func main:
+    sync.Add(wg, 2 as i64)
+    first := spawn(serve_a)
+    second := spawn(serve_b)
+    sync.Wait(wg)
+    c := mongodb.Connect("mongodb://" + address(1) + "/?replicaSet=rs&connectTimeoutMS=2000")
+    println c.Ok(), c.Error()
+    types(c)
+    books := c.DB("shop").Coll("books")
+    empty := bson.New()
+    defer empty.Free()
+    report("insert", books.InsertOne(empty).ok)
+
+    cursor := books.Find(empty)
+    report("find", cursor.Next())
+    report("primary moved", c.DB("shop").Coll("move").InsertOne(empty).ok)
+    types(c)
+    report("same server", cursor.Next())
+    cursor.Close()
+
+    again := books.Find(empty)
+    report("find", again.Next())
+    hangup := bson.New().Add("hangup", 1)
+    defer hangup.Free()
+    lost := c.RunCommand("admin", hangup)
+    lost.Free()
+    report("connection lost", c.Ok())
+    report("cursor reconnects", again.Next())
+    again.Close()
+
+    report("dropped", c.DB("shop").Coll("drop").InsertOne(empty).ok)
+    change := bson.Parse(`{"$set":{"n":1}}`)
+    defer change.Free()
+    report("many", books.UpdateMany(empty, change).ok)
+    report("same session", same_session)
+
+    far := bson.Parse(`{"readPreference":"secondary"}`)
+    defer far.Free()
+    one := books.With(far).FindOne(empty)
+    report("secondary", one.Len() > 0)
+    one.Free()
+    two := books.FindOne(empty)
+    report("primary", two.Len() > 0)
+    two.Free()
+    tags := bson.Parse(
+        `{"readPreference":"nearest","readPreferenceTags":[{"node":"z"},{"node":"a"}]}`
+    )
+    defer tags.Free()
+    three := books.With(tags).FindOne(empty)
+    report("tagged", three.Len() > 0)
+    three.Free()
+    c.Close()
+
+    plain := mongodb.Connect(
+        "mongodb://" + address(0) + "," + address(1) + "/?replicaSet=rs&retryWrites=false"
+    )
+    armed = true
+    moved := plain.DB("shop").Coll("move").InsertOne(empty).ok
+    report("no retry", moved)
+    println plain.ErrorCode(), plain.ErrorName()
+    report("next one", plain.DB("shop").Coll("books").InsertOne(empty).ok)
+    plain.Close()
+
+    split = true
+    both := mongodb.Connect("mongodb://" + address(0) + "," + address(1) + "/?replicaSet=rs")
+    types(both)
+    report("newest primary", both.DB("shop").Coll("books").InsertOne(empty).ok)
+    both.Close()
+
+    shut(0)
+    shut(1)
+    join(first)
+    join(second)
+
+    refused := mongodb.Connect("mongodb://localhost/?readPreference=closest")
+    println refused.Ok(), refused.Error()
+    println refused.Ping(), refused.Error()
+    refused.Close()
+    twice := mongodb.Connect("mongodb://a:1,b:2/?directConnection=true")
+    println twice.Ping(), twice.Error()
+    twice.Close()
+    tagless := mongodb.Connect("mongodb://localhost/?readPreferenceTags=dc:a")
+    println tagless.Ok(), tagless.Error()
+    tagless.Close()
+end

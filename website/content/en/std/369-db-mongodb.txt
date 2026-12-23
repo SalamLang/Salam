@@ -9,7 +9,7 @@ pkg.intro <<
 <p>This package talks to MongoDB directly: it implements the MongoDB wire protocol in Salam itself, so it needs no <code>libmongoc</code> or any other outside library. Documents are built and read with <a href="/std/encoding/bson/"><code>encoding.bson</code></a>.</p>
 <p>Documents returned to you, such as by <code>FindOne</code>, are yours to <code>Free</code>. Databases and collections are only names and need no freeing.</p>
 
-<h2 id="tutorial">Tutorial: a bookshop in nine steps</h2>
+<h2 id="tutorial">Tutorial: a bookshop in fourteen steps</h2>
 <p>The steps below keep the books of a small shop. Each step is a complete program, and the output under it is what it printed against a real MongoDB 8.0. Run them in order, because each step uses the data the earlier ones left behind.</p>
 <p>First start a server. With Docker that is one command:</p>
 <pre class="code" dir="ltr"><code>docker run -d --name bookshop-mongo -p 27017:27017 mongo:8.0</code></pre>
@@ -53,19 +53,81 @@ pkg.intro <<
 <p>A batch collects inserts, updates and deletes and sends them together.</p>
 {{example.db-mongodb-bulk}}
 
+<h2 id="replica">10. A replica set</h2>
+<p>A <em>replica set</em> is one primary server that takes the writes and secondaries that copy it. When the primary dies the others elect a new one. These commands start three members on one Linux machine:</p>
+<pre class="code" dir="ltr"><code>for port in 27017 27018 27019; do
+  docker run -d --name shop-$port --network host mongo:8.0 --replSet rs0 --port $port
+done
+docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", members: [
+  {_id: 0, host: "localhost:27017", priority: 2},
+  {_id: 1, host: "localhost:27018"},
+  {_id: 2, host: "localhost:27019"}]})'</code></pre>
+<p>Name one or more members in the connection string and add <code>replicaSet</code>; the client finds the rest and follows the primary. It then connects by the names the set itself uses, so those names must be reachable from your machine; to talk to just one server whatever it calls itself, use <code>directConnection=true</code>. <code>Topology</code> shows what it found. <code>With</code> gives the same collection other settings, here reading from a secondary. <code>w=3</code> makes each write wait for all three members, so the read right after it can already see it.</p>
+{{example.db-mongodb-replica}}
+
+<h2 id="transaction">11. Transactions</h2>
+<p>A <em>transaction</em> makes several writes happen together or not at all. Here an order is recorded and a book is taken from the stock; when there is no book left, the order must disappear too. <code>WithTransaction</code> runs a function inside a transaction: return <code>true</code> to commit and <code>false</code> to abort. Transactions need the replica set of the previous step.</p>
+{{example.db-mongodb-transaction}}
+
+<h2 id="watch">12. Watching changes</h2>
+<p>A <em>change stream</em> tells a program what others write, as they write it: a new order, a sold book. <code>Watch</code> opens one on a collection, and <code>Next</code> waits for the next change. The <em>resume token</em> says how far the stream has come, so that a later stream can continue from there without missing anything. Change streams need a replica set.</p>
+{{example.db-mongodb-watch}}
+
+<h2 id="gridfs">13. Large files</h2>
+<p>A document can hold at most 16&nbsp;MB. <em>GridFS</em> cuts a file of any size into chunks and keeps them in two collections. A bucket stores it from text, bytes or a file on disk, and gives it back whole or piece by piece.</p>
+{{example.db-mongodb-gridfs}}
+
+<h2 id="compression">14. Compression</h2>
+<p>Large documents travel faster compressed. Add <code>compressors</code> to the connection string, in the order you prefer: <code>zstd</code>, <code>zlib</code> or <code>snappy</code>. The client and the server agree on the first one they both have when they connect, and everything after the login is compressed; nothing else in the program changes. All three are built in.</p>
+{{example.db-mongodb-compress}}
+<p>Compression costs processor time on both sides, so it pays off over a slow or metered network and not on the same machine. A name the client does not know, or one the server has not turned on, is left out.</p>
+
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
 <p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
-<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code> and <code>socketTimeoutMS</code>. <code>w</code>, <code>journal</code> and <code>wtimeoutMS</code> are sent as the write concern of every write, <code>readConcernLevel</code> with every query, and <code>readPreference</code> allows connecting to a secondary. Options it does not know are ignored.</p>
+<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code>, <code>retryReads</code>, <code>compressors</code> and <code>zlibCompressionLevel</code> (checked, but zlib has one level here), and for <code>mongodb+srv</code> <code>srvServiceName</code>, <code>srvMaxHosts</code>, <code>srvAllowedHostsSuffix</code> and <code>srvNameServer</code>. Options it does not know are ignored.</p>
+
+<h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
+<p>Hosted servers such as Atlas give one name instead of a list:</p>
+<pre class="code" dir="ltr"><code>mongodb+srv://user:password@cluster0.example.mongodb.net/bookshop</code></pre>
+<p>The driver asks DNS for the SRV record <code>_mongodb._tcp.cluster0.example.mongodb.net</code>, which lists the hosts and ports, and for a TXT record, which may set <code>authSource</code> and <code>replicaSet</code>. What you write in the address wins over the TXT record. Such an address takes one host name and no port, and <strong>TLS is on</strong> unless you write <code>tls=false</code>.</p>
+<p>Every host from DNS must be under the same domain as the name you wrote, so a forged answer cannot send your password elsewhere. <code>srvAllowedHostsSuffix</code> allows another domain: changing this check can make you vulnerable, so use it only for a domain you control. <code>srvMaxHosts</code> connects to at most that many <code>mongos</code>. With a sharded cluster the list is asked again about once a minute while you use the client, so added and removed routers are noticed. While DNS does not answer, that check can hold up one operation for about two seconds.</p>
+<p>The DNS servers are the ones in <code>/etc/resolv.conf</code>. On Windows there is no such file and the public resolvers <code>8.8.8.8</code> and <code>1.1.1.1</code> are asked, which cannot see private names; <code>srvNameServer=10.0.0.2</code> (with an optional <code>:port</code>) names the server to ask. This option is Salam's own.</p>
+
+<h2 id="guide-replica">Guide: replica sets and sharding</h2>
+<p><strong>Where reads go.</strong> <code>readPreference</code> is <code>primary</code> (the default), <code>primaryPreferred</code>, <code>secondary</code>, <code>secondaryPreferred</code> or <code>nearest</code>. Writes and <code>RunCommand</code> go to the primary. <code>readPreferenceTags=dc:east</code> picks members by their tags and may be repeated; the first set that matches anything wins. <code>maxStalenessSeconds</code>, at least 90, leaves out secondaries that are too far behind. A secondary can always be a little behind, so a program that must read what it just wrote should read from the primary.</p>
+<p><strong>Settings for one collection.</strong> <code>With</code> takes a document with any of <code>readPreference</code>, <code>readPreferenceTags</code> (an array of tag documents), <code>maxStalenessSeconds</code>, <code>readConcern</code> and <code>writeConcern</code>, and returns the collection with them. The collection you started from is not changed.</p>
+<p><strong>When a server fails.</strong> A write that names one document or inserts documents is sent once more if the connection drops or the primary steps down, and the server makes sure it is applied once. Reads are retried once too. <code>UpdateMany</code>, <code>DeleteMany</code>, <code>RunCommand</code> and reading the next batch of a cursor are not retried. While there is no primary, a call waits up to <code>serverSelectionTimeoutMS</code> (30 seconds) for one.</p>
+<p><strong>Not losing writes.</strong> Before MongoDB 5.0 a write was confirmed by the primary alone, and could be lost when that server died. Add <code>w=majority</code> to the connection string for data that matters. With a member down, creating an index on 4.4 or newer waits until it is back.</p>
+<p><strong>Sharding.</strong> Connect to one or more <code>mongos</code> routers as you would to a single server. The client picks one with a short round trip.</p>
+
+<h2 id="guide-transaction">Guide: sessions and transactions</h2>
+<p><strong>What belongs to a transaction.</strong> Only operations on the databases taken from the session with <code>DB</code>. A collection taken from the client at the same time works outside the transaction and does not see its changes before the commit.</p>
+<p><strong>The function given to <code>WithTransaction</code></strong> may run several times, so it should do nothing that cannot be repeated, such as sending an e-mail. It gets copies of the variables around it, so changing a number inside it does not change the one outside. Check every operation and return <code>false</code> when one fails. It retries for at most two minutes.</p>
+<p><strong>By hand.</strong> With <code>StartTransaction</code> and <code>CommitTransaction</code>, look at the labels of a failure: <code>HasErrorLabel("TransientTransactionError")</code> means the whole transaction can be run again, and <code>UnknownTransactionCommitResult</code> means the commit can be called again. A commit is never applied twice.</p>
+<p><strong>Rules of the server.</strong> A transaction reads from the primary only. Read and write concerns are given to the transaction, not to single operations. A duplicate key or any other refused write ends the transaction. On MongoDB 4.2 a collection must exist before a transaction writes to it. A transaction that changes a document which another open transaction has changed fails at once and can be retried.</p>
+<p><strong>Reading your own writes.</strong> A session is causally consistent unless started with <code>{"causalConsistency": false}</code>: a read through it sees what it wrote before, even from a secondary. That guarantee holds through a failover only with majority read concern and majority write concern (<code>readConcernLevel=majority&amp;w=majority</code> in the address); with weaker ones, a write that the set rolls back can be missing from a later read. A client and its sessions are not safe to share between threads.</p>
+
+<h2 id="guide-watch">Guide: change streams</h2>
+<p><strong>Use <code>Watch</code></strong> and not an <code>Aggregate</code> with <code>$changeStream</code>: only <code>Watch</code> resumes by itself. After a lost connection or an election it opens the stream again, once for each failure, after the last change you read.</p>
+<p><strong>Waiting.</strong> <code>Next</code> keeps the client busy until something happens, so give a waiting stream its own client. <code>TryNext</code> asks once and lets you do other work between changes; <code>maxAwaitTimeMS</code> says how long the server holds each question.</p>
+<p><strong>Keeping your place.</strong> Save <code>ResumeToken</code> after the changes you have handled, also when <code>TryNext</code> returned false, and give it as <code>resumeAfter</code> when the program starts again. After an <code>invalidate</code> event, which follows dropping or renaming the collection, only <code>startAfter</code> accepts it.</p>
+<p><strong>Options.</strong> <code>fullDocument</code> (<code>updateLookup</code> adds the current document to updates), <code>fullDocumentBeforeChange</code>, <code>resumeAfter</code>, <code>startAfter</code>, <code>startAtOperationTime</code>, <code>showExpandedEvents</code>, <code>batchSize</code>, <code>maxAwaitTimeMS</code>, <code>collation</code> and <code>comment</code>. The read concern must be <code>majority</code> or not set, and a pipeline must not remove <code>_id</code> from the events. A stream cannot be part of a transaction.</p>
+
+<h2 id="guide-files">Guide: files with GridFS</h2>
+<p><strong>Names are not unique.</strong> Storing a name again adds a revision; downloading by name takes the newest unless you ask for another.</p>
+<p><strong>Your own data about a file</strong> goes into <code>metadata</code>, and <code>Find</code> searches it: <code>{"metadata.author": "Jane Austen"}</code>.</p>
+<p><strong>When something fails</strong> during an upload, the file does not appear. The chunks already written stay in the collection. When <code>Write</code> returned false, call <code>Abort</code> instead of <code>Close</code> to remove them. When <code>Close</code> itself failed, <code>Delete(upload.id)</code> removes them and returns false, since there is no file; do that only for an id the driver made, never for your own <code>_id</code>. A download checks that every chunk is there and has the right size, and fails instead of returning a shortened file.</p>
+<p><strong>Indexes</strong> on the two collections are made before the first upload when the bucket is empty. A bucket from a session's database takes part in its transaction; transactions are limited in size and time, so keep such files small.</p>
 
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
-<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0.</p>
-<p>This release talks to one server at a time. It finds the primary of a replica set, but it has no read preference, failover or retried writes yet, and no transactions, change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. A client is not safe to share between threads.</p>
+<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
+<p>This release has no X.509 and AWS logins and no <code>loadBalanced</code> mode. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
@@ -79,11 +141,22 @@ doc.Client.HasErrorLabel = True when the server marked the failure with this lab
 doc.Client.Ping = Asks the server to answer, to see that it is reachable.
 doc.Client.RunCommand = Runs any server command on a database and returns the whole reply, which you free. The command document is not changed.
 doc.Client.LastReply = A copy of the server's last reply, for fields the helpers do not return, such as <code>writeErrors</code>.
+doc.Client.Topology = The servers the client knows, as an array of documents with <code>address</code>, <code>type</code>, <code>roundTripMs</code> and <code>tags</code>. Free it.
 doc.Client.UseServerApi = Sends the Stable API version, such as <code>"1"</code>, with every command from now on.
 doc.Client.DB = The database with this name. Nothing is sent to the server, and there is nothing to free.
 doc.Client.DefaultDB = The database named in the connection string, or <code>test</code>.
 doc.Client.ListDatabaseNames = The names of all databases. The vector and its strings are yours to free.
 doc.Client.Close = Closes the connection and frees the client, its databases and collections.
+doc.Client.StartSession = Starts a session, for transactions and for reading your own writes. Options: <code>causalConsistency</code>, and the defaults of its transactions.
+doc.Session = A sequence of operations that belong together. Only what is done through its <code>DB</code> is part of it.
+doc.Session.handle = Where the session is remembered inside its client.
+doc.Session.DB = A database whose operations are part of this session and of its transaction.
+doc.Session.StartTransaction = Starts a transaction. Options: <code>readConcern</code>, <code>writeConcern</code>, <code>readPreference</code> and <code>maxCommitTimeMS</code>.
+doc.Session.CommitTransaction = Makes the transaction's changes visible to everyone, all at once. It may be called again when the outcome is unknown.
+doc.Session.AbortTransaction = Throws the transaction's changes away.
+doc.Session.InTransaction = True between the start of a transaction and its end.
+doc.Session.WithTransaction = Runs your function inside a transaction, commits when it returns <code>true</code> and aborts when it returns <code>false</code>, and starts over after a passing failure. The function may run more than once.
+doc.Session.End = Ends the session, aborting a transaction still open. Operations on its databases and collections fail afterwards. End sessions before closing the client.
 doc.Database = One database of the server.
 doc.Database.handle = Where the database is remembered inside its client.
 doc.Database.Name = The database's name. The string is yours to free.
@@ -94,6 +167,7 @@ doc.Database.CreateCollection = Creates a collection, optionally with options su
 doc.Database.Drop = Deletes the database and everything in it.
 doc.Collection = One collection of documents.
 doc.Collection.handle = Where the collection is remembered inside its client.
+doc.Collection.With = The same collection with other read preference, read concern or write concern settings.
 doc.Collection.Name = The collection's name.
 doc.Collection.InsertOne = Inserts one document. A document with no <code>_id</code> gets a new ObjectId, returned in <code>id</code>; your document is not changed.
 doc.Collection.InsertMany = Inserts many documents, split into as many commands as the server's limits need.
@@ -143,6 +217,48 @@ doc.Bulk.DeleteMany = Adds a delete of every match.
 doc.Bulk.Unordered = Keeps going after a failed write. Without it, the first failure stops the rest.
 doc.Bulk.Execute = Sends the queued writes, returns the totals and empties the list.
 doc.Bulk.Free = Frees the list.
+doc.Client.Watch = A change stream over every database of the deployment.
+doc.Database.Watch = A change stream over every collection of this database.
+doc.Database.Bucket = The GridFS bucket for files in this database. Options: <code>bucketName</code> (<code>fs</code>), <code>chunkSizeBytes</code> (261120), <code>readConcern</code>, <code>writeConcern</code> and <code>readPreference</code>. With any other option the bucket refuses every operation. Nothing to free.
+doc.Collection.Watch = A change stream over this collection. The pipeline is an array of stages such as <code>$match</code>, empty for every change.
+doc.ChangeStream = The changes of a collection, a database or the whole deployment, as they happen. Needs a replica set or a sharded cluster.
+doc.ChangeStream.handle = The stream's memory.
+doc.ChangeStream.Next = Waits for the next change. False when the stream has ended or failed.
+doc.ChangeStream.TryNext = Asks the server once, and returns false if nothing has happened yet.
+doc.ChangeStream.Current = The change just read, valid until the next call.
+doc.ChangeStream.ResumeToken = A document from which a new stream continues where this one is, given as <code>resumeAfter</code> or <code>startAfter</code>. Free it.
+doc.ChangeStream.IsOpen = False once the stream has ended: after an error, an <code>invalidate</code> event or <code>Close</code>.
+doc.ChangeStream.Ok = False when the stream failed.
+doc.ChangeStream.Error = Why it failed.
+doc.ChangeStream.Close = Closes the server's cursor and frees the stream.
+doc.Bucket = Files kept in MongoDB, cut into chunks, so they may be larger than one document.
+doc.Bucket.handle = Where the bucket is remembered inside its client.
+doc.Bucket.OpenUpload = Starts a new file that you write piece by piece. Options: <code>metadata</code>, <code>chunkSizeBytes</code> and your own <code>_id</code>.
+doc.Bucket.UploadFile = Stores a file from disk under the given name. The result holds its id.
+doc.Bucket.OpenDownload = Opens a stored file by id for reading.
+doc.Bucket.OpenDownloadByName = Opens a stored file by name. Without a revision the newest is taken; 0 is the oldest, 1 the next, -1 the newest.
+doc.Bucket.DownloadFile = Writes a stored file to disk. A file already at the path is replaced only when the whole download succeeds.
+doc.Bucket.DownloadFileByName = The same, choosing the file by name and revision.
+doc.Bucket.Find = A cursor over the documents that describe the files: <code>_id</code>, <code>filename</code>, <code>length</code>, <code>uploadDate</code>, <code>metadata</code>.
+doc.Bucket.Delete = Removes a file and its chunks.
+doc.Bucket.Rename = Gives a stored file another name.
+doc.Bucket.Drop = Removes every file of the bucket.
+doc.Upload = A file being written.
+doc.Upload.handle = The upload's memory.
+doc.Upload.id = The new file's id, when it is an ObjectId.
+doc.Upload.Write = Adds bytes, given as a pointer and a length, or as text.
+doc.Upload.Ok = False once a part could not be stored.
+doc.Upload.Error = Why it could not.
+doc.Upload.Close = Stores the rest and makes the file visible. Returns false if anything failed. Always call <code>Close</code> or <code>Abort</code>, and <code>Abort</code> after a <code>Write</code> that returned false.
+doc.Upload.Abort = Throws the file away and removes the parts already stored.
+doc.Download = A stored file being read.
+doc.Download.handle = The download's memory.
+doc.Download.Read = Reads up to <code>max</code> bytes into your buffer. Returns how many, 0 at the end, -1 on an error.
+doc.Download.Length = The size of the whole file in bytes.
+doc.Download.Info = A copy of the file's document. Free it.
+doc.Download.Ok = False when the file was not found or is damaged.
+doc.Download.Error = What went wrong.
+doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
 ex.Client = db-mongodb-Client
 ex.Client.handle = db-mongodb-Client
@@ -154,11 +270,22 @@ ex.Client.HasErrorLabel = db-mongodb-Client
 ex.Client.Ping = db-mongodb-Client
 ex.Client.RunCommand = db-mongodb-Client
 ex.Client.LastReply = db-mongodb-Client
+ex.Client.Topology = db-mongodb-Client
 ex.Client.UseServerApi = db-mongodb-Client
 ex.Client.DB = db-mongodb-Client
 ex.Client.DefaultDB = db-mongodb-Client
 ex.Client.ListDatabaseNames = db-mongodb-Client
 ex.Client.Close = db-mongodb-Client
+ex.Client.StartSession = db-mongodb-Session
+ex.Session = db-mongodb-Session
+ex.Session.handle = db-mongodb-Session
+ex.Session.DB = db-mongodb-Session
+ex.Session.StartTransaction = db-mongodb-Session
+ex.Session.CommitTransaction = db-mongodb-Session
+ex.Session.AbortTransaction = db-mongodb-Session
+ex.Session.InTransaction = db-mongodb-Session
+ex.Session.WithTransaction = db-mongodb-Session
+ex.Session.End = db-mongodb-Session
 ex.Database = db-mongodb-Database
 ex.Database.handle = db-mongodb-Database
 ex.Database.Name = db-mongodb-Database
@@ -169,6 +296,7 @@ ex.Database.CreateCollection = db-mongodb-Database
 ex.Database.Drop = db-mongodb-Database
 ex.Collection = db-mongodb-Collection
 ex.Collection.handle = db-mongodb-Collection
+ex.Collection.With = db-mongodb-Collection
 ex.Collection.Name = db-mongodb-Collection
 ex.Collection.InsertOne = db-mongodb-Collection
 ex.Collection.InsertMany = db-mongodb-Collection
@@ -218,3 +346,45 @@ ex.Bulk.DeleteMany = db-mongodb-Bulk
 ex.Bulk.Unordered = db-mongodb-Bulk
 ex.Bulk.Execute = db-mongodb-Bulk
 ex.Bulk.Free = db-mongodb-Bulk
+ex.Client.Watch = db-mongodb-ChangeStream
+ex.Database.Watch = db-mongodb-ChangeStream
+ex.Database.Bucket = db-mongodb-Bucket
+ex.Collection.Watch = db-mongodb-ChangeStream
+ex.ChangeStream = db-mongodb-ChangeStream
+ex.ChangeStream.handle = db-mongodb-ChangeStream
+ex.ChangeStream.Next = db-mongodb-ChangeStream
+ex.ChangeStream.TryNext = db-mongodb-ChangeStream
+ex.ChangeStream.Current = db-mongodb-ChangeStream
+ex.ChangeStream.ResumeToken = db-mongodb-ChangeStream
+ex.ChangeStream.IsOpen = db-mongodb-ChangeStream
+ex.ChangeStream.Ok = db-mongodb-ChangeStream
+ex.ChangeStream.Error = db-mongodb-ChangeStream
+ex.ChangeStream.Close = db-mongodb-ChangeStream
+ex.Bucket = db-mongodb-Bucket
+ex.Bucket.handle = db-mongodb-Bucket
+ex.Bucket.OpenUpload = db-mongodb-Bucket
+ex.Bucket.UploadFile = db-mongodb-Bucket
+ex.Bucket.OpenDownload = db-mongodb-Bucket
+ex.Bucket.OpenDownloadByName = db-mongodb-Bucket
+ex.Bucket.DownloadFile = db-mongodb-Bucket
+ex.Bucket.DownloadFileByName = db-mongodb-Bucket
+ex.Bucket.Find = db-mongodb-Bucket
+ex.Bucket.Delete = db-mongodb-Bucket
+ex.Bucket.Rename = db-mongodb-Bucket
+ex.Bucket.Drop = db-mongodb-Bucket
+ex.Upload = db-mongodb-Bucket
+ex.Upload.handle = db-mongodb-Bucket
+ex.Upload.id = db-mongodb-Bucket
+ex.Upload.Write = db-mongodb-Bucket
+ex.Upload.Ok = db-mongodb-Bucket
+ex.Upload.Error = db-mongodb-Bucket
+ex.Upload.Close = db-mongodb-Bucket
+ex.Upload.Abort = db-mongodb-Bucket
+ex.Download = db-mongodb-Bucket
+ex.Download.handle = db-mongodb-Bucket
+ex.Download.Read = db-mongodb-Bucket
+ex.Download.Length = db-mongodb-Bucket
+ex.Download.Info = db-mongodb-Bucket
+ex.Download.Ok = db-mongodb-Bucket
+ex.Download.Error = db-mongodb-Bucket
+ex.Download.Close = db-mongodb-Bucket

@@ -27,9 +27,9 @@ build() {
     shift
     "$salam" build page.salam --platform=web --inline -o "$work/$out" --no-color \
         --log-level=info "$@" >"$work/$out.log" 2>&1 || {
-        echo "$out: build failed"
-        tail -20 "$work/$out.log"
-    }
+            echo "$out: build failed"
+            tail -20 "$work/$out.log"
+        }
 }
 
 state() {

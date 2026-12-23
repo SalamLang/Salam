@@ -1,0 +1,363 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut ids := ""
+mut drop_commit := 0
+mut refuse_insert := 0
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func address(): str:
+    ret "127.0.0.1:" + str.FromInt(PORT as i64)
+end
+
+func hello(): bson.Doc:
+    reply := bson.New()
+    reply.Add("setName", "rs").Add("me", address())
+    reply.OpenArray("hosts").Push(address()).Close()
+    reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25).Add("maxWriteBatchSize", 2)
+    reply.Add("logicalSessionTimeoutMinutes", 30).Add("ok", 1.0)
+    ret reply
+end
+
+func answered(reply: bson.Doc): bson.Doc:
+    reply.Add("operationTime", bson.Timestamp { t = 100, i = 7 })
+    reply.Open("$clusterTime").Add("clusterTime", bson.Timestamp { t = 100, i = 9 }).Close()
+    ret reply
+end
+
+func letter(request: bson.Doc): str:
+    id := request.Get("lsid").AsDoc()
+    defer id.Free()
+    text := id.ToJson() + ";"
+    at := str.IndexOf(ids, text)
+    if at < 0:
+        ids += text
+    end
+    ret str.FromInt((str.IndexOf(ids, text) / text.Len() + 1) as i64)
+end
+
+func part(request: bson.Doc, key: str, short: str): str:
+    if not request.Has(key): ret "" end
+    value := request.Get(key).AsDoc()
+    defer value.Free()
+    ret " " + short + "=" + value.ToJson()
+end
+
+func describe(command: str, request: bson.Doc): str:
+    mut line := "  " + command
+    if request.Has("lsid"): line += " session" + letter(request) end
+    if request.Has("txnNumber"):
+        line += " number=" + str.FromInt(request.Get("txnNumber").AsLong())
+    end
+    if request.Has("startTransaction"): line += " start" end
+    if request.Has("autocommit"): line += " txn" end
+    line += part(request, "readConcern", "read")
+    line += part(request, "writeConcern", "write")
+    if request.Has("maxTimeMS"): line += " maxTime" end
+    if request.Has("recoveryToken"): line += " token" end
+    if request.Has("$clusterTime"): line += " gossip" end
+    ret line
+end
+
+func refuse(code: int, label: str): bson.Doc:
+    reply := bson.New()
+    reply.Add("errmsg", "refused").Add("code", code).Add("codeName", "Refused")
+    if label.Len() > 0: reply.OpenArray("errorLabels").Push(label).Close() end
+    reply.Add("ok", 0.0)
+    ret reply
+end
+
+func batch(field: str, id: int, cursor: int): bson.Doc:
+    reply := bson.New()
+    reply.Open("cursor").OpenArray(field).OpenItem().Add("_id", id).Close().Close()
+    reply.Add("id", cursor as i64).Add("ns", "shop.books").Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "isMaster":
+            send(c, get32(header, 4), hello())
+            continue
+        end
+        if command == "endSessions":
+            println "  endSessions", request.Get("endSessions").Len()
+            send(c, get32(header, 4), hello())
+            continue
+        end
+        println describe(command, request)
+        if command == "commitTransaction" and drop_commit > 0:
+            drop_commit--
+            break
+        end
+        if command == "insert" and refuse_insert > 0:
+            refuse_insert--
+            send(c, get32(header, 4), answered(refuse(112, "TransientTransactionError")))
+            continue
+        end
+        if command == "insert" and request.Get("insert").AsString() == "taken":
+            taken := bson.New().Add("n", 0)
+            taken.OpenArray("writeErrors").OpenItem().Add("index", 0).Add("code", 11000)
+            taken.Add("errmsg", "duplicate key").Close().Close()
+            taken.Add("ok", 1.0)
+            send(c, get32(header, 4), answered(taken))
+            continue
+        end
+        if command == "abortTransaction":
+            send(c, get32(header, 4), answered(refuse(251, "")))
+            continue
+        end
+        if command == "find":
+            send(c, get32(header, 4), answered(batch("firstBatch", 1, 42)))
+            continue
+        end
+        if command == "getMore":
+            send(c, get32(header, 4), answered(batch("nextBatch", 2, 0)))
+            continue
+        end
+        reply := bson.New().Add("n", 1)
+        reply.Open("recoveryToken").Add("shard", "a").Close()
+        reply.Add("ok", 1.0)
+        send(c, get32(header, 4), answered(reply))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func manual(c: mongodb.Client):
+    one := bson.New()
+    defer one.Free()
+    books := c.DB("shop").Coll("books")
+    s := c.StartSession()
+    mine := s.DB("shop").Coll("books")
+    println "outside a transaction"
+    println mine.InsertOne(one).ok, books.InsertOne(one).ok
+
+    println "commit"
+    println s.StartTransaction(), s.InTransaction()
+    mut many := Vector {} as Vector<bson.Doc>
+    defer many.Free()
+    repeat 3:
+        many.Push(one)
+    end
+    println mine.InsertMany(many).inserted
+    println books.InsertOne(one).ok
+    cursor := mine.Find(one)
+    until cursor.Next():
+        println "  got", cursor.Current().Get("_id").AsInt()
+    end
+    cursor.Close()
+    println s.CommitTransaction(), s.InTransaction()
+    println s.CommitTransaction()
+
+    println "after it"
+    println mine.DeleteOne(one).deleted
+
+    println "abort"
+    println s.StartTransaction()
+    println mine.InsertOne(one).ok
+    println s.AbortTransaction(), c.Ok()
+
+    println "nothing done"
+    println s.StartTransaction(), s.CommitTransaction(), s.CommitTransaction()
+    println s.StartTransaction(), s.AbortTransaction()
+
+    println "lost commit"
+    options := bson.Parse(
+        `{"writeConcern":{"w":1},"readConcern":{"level":"snapshot"},"maxCommitTimeMS":500}`
+    )
+    defer options.Free()
+    println s.StartTransaction(options)
+    println mine.InsertOne(one).ok
+    drop_commit = 2
+    println s.CommitTransaction(), c.HasErrorLabel("UnknownTransactionCommitResult")
+    println s.CommitTransaction(), c.Ok()
+    s.End()
+end
+
+func misuse(c: mongodb.Client):
+    one := bson.New()
+    defer one.Free()
+    s := c.StartSession()
+    mine := s.DB("shop").Coll("books")
+    println "misuse"
+    println s.CommitTransaction(), c.Error()
+    println s.AbortTransaction(), c.Error()
+    println s.StartTransaction()
+    println s.StartTransaction(), c.Error()
+    concern := bson.Parse(`{"writeConcern":{"w":1}}`)
+    defer concern.Free()
+    command := bson.Parse(`{"ping":1,"readConcern":{"level":"local"}}`)
+    defer command.Free()
+    unchanged := s.DB("shop").RunCommand(command)
+    println unchanged.Len(), c.Error()
+    unchanged.Free()
+    far := bson.Parse(`{"readPreference":"secondary"}`)
+    defer far.Free()
+    println s.AbortTransaction()
+    println s.AbortTransaction(), c.Error()
+    println s.CommitTransaction(), c.Error()
+    println s.StartTransaction(far)
+    found := mine.FindOne(one)
+    println found.Len(), c.Error()
+    found.Free()
+    println s.AbortTransaction()
+    loose := bson.Parse(`{"writeConcern":{"w":0}}`)
+    defer loose.Free()
+    println s.StartTransaction(loose), c.Error()
+    s.End()
+end
+
+func automatic(c: mongodb.Client):
+    s := c.StartSession()
+    println "with a transient error"
+    refuse_insert = 1
+    println s.WithTransaction(
+        (t):
+        one := bson.New()
+        defer one.Free()
+        ret t.DB("shop").Coll("books").InsertOne(one).ok
+        end
+    ), c.Ok()
+    println "with an ignored error"
+    refuse_insert = 1
+    println s.WithTransaction(
+        (t):
+        one := bson.New()
+        defer one.Free()
+        _ignored := t.DB("shop").Coll("books").InsertOne(one).ok
+        ret true
+        end
+    )
+    println "with a refusal"
+    println s.WithTransaction(
+        (t):
+        one := bson.New()
+        defer one.Free()
+        t.DB("shop").Coll("books").InsertOne(one)
+        ret false
+        end
+    ), s.InTransaction()
+    s.End()
+end
+
+func leftovers(c: mongodb.Client):
+    one := bson.New()
+    defer one.Free()
+    first := c.StartSession()
+    old := first.DB("shop").Coll("books")
+    mut twin := first
+    first.End()
+    second := c.StartSession()
+    println "an ended session"
+    println second.StartTransaction()
+    println old.InsertOne(one).ok, c.Error()
+    println twin.DB("shop").Coll("books").DeleteOne(one).deleted, twin.StartTransaction()
+    twin.End()
+    println second.InTransaction()
+
+    println "unordered bulk"
+    writes := second.DB("shop").Coll("taken").Batch()
+    defer writes.Free()
+    println writes.Unordered().Insert(one).DeleteOne(one).Execute().ok, c.ErrorCode()
+    println second.AbortTransaction()
+    second.End()
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    c := mongodb.Connect("mongodb://" + address() + "/?replicaSet=rs&connectTimeoutMS=2000")
+    println c.Ok(), c.Error()
+    manual(c)
+    misuse(c)
+    automatic(c)
+    leftovers(c)
+    c.Close()
+    last := mongodb.Connect("mongodb://" + address() + "/?directConnection=true")
+    down := bson.New().Add("shutdown", 1)
+    defer down.Free()
+    stop := last.RunCommand("admin", down)
+    stop.Free()
+    last.Close()
+    join(t)
+end

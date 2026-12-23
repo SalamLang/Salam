@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 
 const PORT = Number(process.env.PORT ?? 18097);
@@ -10,15 +11,39 @@ const waiters = new Set();
 const files = new Map();
 let downloads = [];
 
+let refuse = 0;
+
+function parts(bytes, edge) {
+  const out = {};
+  const mark = Buffer.from(`--${edge}`);
+  let at = bytes.indexOf(mark);
+  while (at >= 0) {
+    const next = bytes.indexOf(mark, at + mark.length);
+    if (next < 0) break;
+    const part = bytes.subarray(at + mark.length + 2, next - 2);
+    const split = part.indexOf("\r\n\r\n");
+    const head = part.subarray(0, split).toString();
+    const data = part.subarray(split + 4);
+    const name = /name="([^"]+)"/.exec(head)?.[1];
+    const filename = /filename="([^"]*)"/.exec(head)?.[1];
+    out[name] = filename === undefined ? data.toString() : { filename, size: data.length, sha: crypto.createHash("sha256").update(data).digest("hex") };
+    at = next;
+  }
+  return out;
+}
+
 const wake = () => {
   for (const w of [...waiters]) w();
 };
 
 http
   .createServer((req, res) => {
-    let body = "";
-    req.on("data", (d) => (body += d));
+    const chunks = [];
+    req.on("data", (d) => chunks.push(d));
     req.on("end", () => {
+      const bytes = Buffer.concat(chunks);
+      const form = /^multipart\/form-data; boundary=(.+)$/.exec(req.headers["content-type"] ?? "")?.[1];
+      const body = form ? "" : bytes.toString();
       const url = new URL(req.url, "http://x");
       const send = (code, obj) => {
         res.writeHead(code, { "Content-Type": "application/json" });
@@ -32,6 +57,10 @@ http
       if (url.pathname === "/_file" && req.method === "POST") {
         const f = JSON.parse(body);
         files.set(f.file_id, { ...f, bytes: Buffer.from(f.b64 ?? "", "base64") });
+        return send(200, { ok: true });
+      }
+      if (url.pathname === "/_refuse") {
+        refuse = Number(url.searchParams.get("n") ?? 1);
         return send(200, { ok: true });
       }
       if (url.pathname === "/_downloads") return send(200, downloads);
@@ -59,7 +88,7 @@ http
       const m = /^\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
       if (!m || m[1] !== TOKEN) return send(401, { ok: false, error_code: 401, description: "Unauthorized" });
       const method = m[2];
-      const args = body ? JSON.parse(body) : {};
+      const args = form ? parts(bytes, form) : body ? JSON.parse(body) : {};
       calls.push({ method, args });
       if (method === "getUpdates") {
         const offset = Number(args.offset ?? 0);
@@ -86,6 +115,14 @@ http
         return send(200, { ok: true, result });
       }
       if (method === "getMe") return send(200, { ok: true, result: { id: 1, is_bot: true, username: "MockBot" } });
+      if (method === "sendDocument") {
+        if (!args.document?.size) return send(400, { ok: false, error_code: 400, description: "Bad Request: file must be non-empty" });
+        if (refuse > 0) {
+          refuse -= 1;
+          return send(429, { ok: false, error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } });
+        }
+        return send(200, { ok: true, result: { message_id: nextMessage++, chat: { id: Number(args.chat_id) } } });
+      }
       if (method === "sendMessage") return send(200, { ok: true, result: { message_id: nextMessage++, chat: { id: args.chat_id }, text: args.text } });
       if (method === "editMessageText") return send(200, { ok: true, result: { message_id: args.message_id, text: args.text } });
       return send(200, { ok: true, result: true });

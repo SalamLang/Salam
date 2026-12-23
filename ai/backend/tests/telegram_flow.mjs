@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+
 const API = (process.env.API ?? "http://127.0.0.1:18090").replace(/\/$/, "");
 const TG = (process.env.TG ?? "http://127.0.0.1:18097").replace(/\/$/, "");
 const GUEST_LIMIT = Number(process.env.GUEST_LIMIT ?? 2);
@@ -54,6 +56,140 @@ const lastText = async (chat, pattern) => {
 };
 
 
+const linkUser = async (id, name) => {
+  const reg = await api("POST", "/auth/register", null, { name, email: `tg-${id}-${Date.now()}@test.ir`, password: "password123" });
+  const token = reg.json?.token;
+  const code = await api("POST", "/telegram/code", token);
+  const start = /start=link_([0-9a-f]{32})$/.exec(code.json?.url ?? "")?.[1];
+  await say(id, `/start link_${start}`);
+  await lastText(id, /Choose your language/);
+  await press(id, "l:en");
+  await until(async () => sentTo(await log(), id).find((c) => c.args.reply_markup?.inline_keyboard?.some((r) => r[0]?.callback_data === `y:${start}`)));
+  await press(id, `y:${start}`);
+  check(`${name} linked`, !!(await lastText(id, /Connected\. Your Salam account/)));
+  return token;
+};
+
+async function fileSection() {
+  console.log("photos and files");
+  const file = (file_id, path, bytes, extra = {}) => fetch(`${TG}/_file`, { method: "POST", body: JSON.stringify({ file_id, path, b64: bytes.toString("base64"), ...extra }) });
+  const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+  let mid = 20000;
+  const send = (id, fields) => inject({ message: { message_id: ++mid, from: user(id), chat: { id, type: "private" }, ...fields } });
+  const mark = async () => (await log()).length;
+  const sent = (id, from, pattern) => until(async () => textsTo((await log()).slice(from), id).find((t) => pattern.test(t)), 30000);
+  const got = (id, from) => until(async () => (await log()).slice(from).find((c) => c.method === "sendDocument" && String(c.args.chat_id) === String(id)), 30000);
+  const settled = async (token) => {
+    await until(async () => {
+      const list = (await api("GET", "/chats", token)).json?.chats ?? [];
+      const last = list[0] && (await api("GET", `/chats/${list[0].id}`, token)).json?.messages?.at(-1);
+      return last?.status === "done";
+    });
+    await sleep(1200);
+  };
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(3000, 0)]);
+  const big = crypto.randomBytes(1800000);
+  big.fill(0, 1000, 5000);
+  const docx = Buffer.concat([Buffer.from("PK\x03\x04"), crypto.randomBytes(5000)]);
+  await file("small", "photos/file_1.jpg", Buffer.from("thumb"));
+  await file("large", "photos/file_2.jpg", jpg);
+  await file("notes", "documents/file_3.txt", Buffer.from("salam from a file\n"));
+  await file("big", "documents/file_4.bin", big);
+  await file("docx", "documents/file_5.docx", docx);
+  await file("huge", "documents/file_6.bin", jpg, { declared: 13000000 });
+
+  const token = await linkUser(6006, "File User");
+  let from = await mark();
+  await say(6006, 'tool: shell {"command": "printf salam > salam.txt"}');
+  await sent(6006, from, /Tool said/);
+  await settled(token);
+  from = await mark();
+  await fetch(`${TG}/_refuse?n=1`);
+  await say(6006, 'tool: send_file {"path": "/work/salam.txt", "caption": "بفرمایید"}');
+  let doc = null;
+  await sent(6006, from, /ok sent salam\.txt \(5 bytes\)/);
+  doc = (await log()).slice(from).filter((c) => c.method === "sendDocument").at(-1);
+  check("a file from the sandbox arrives in Telegram", doc?.args.document?.filename === "salam.txt" && doc.args.document.sha === sha(Buffer.from("salam")), doc?.args);
+  check("the file goes to the right chat with its caption", doc?.args.chat_id === "6006" && doc.args.caption === "بفرمایید", doc?.args);
+  check("a rate limited upload is tried again", (await log()).slice(from).filter((c) => c.method === "sendDocument").length === 2);
+  await settled(token);
+
+  from = await mark();
+  await say(6006, 'tool: send_file {"path": "missing.txt"}');
+  check("a missing file is an error for the assistant", !!(await sent(6006, from, /error no such file: missing\.txt/)));
+  await settled(token);
+
+  from = await mark();
+  await send(6006, { document: { file_id: "notes", file_size: 18, mime_type: "text/plain", file_name: "یادداشت من.txt" }, caption: "read this" });
+  check("a text file is read by the assistant", !!(await sent(6006, from, /Saw images \[\] and text \[یادداشت من\.txt\]/)), textsTo((await log()).slice(from), 6006));
+  await settled(token);
+  const chats = (await api("GET", "/chats", token)).json?.chats ?? [];
+  const history = (await api("GET", `/chats/${chats[0]?.id}`, token)).json?.messages ?? [];
+  check("the file is in the site history", history.some((m) => m.body === "read this" && m.files?.[0]?.name === "یادداشت من.txt"), history.slice(-2));
+  from = await mark();
+  await say(6006, 'tool: read_file {"path": "uploads/یادداشت من.txt"}');
+  check("the received file is in the sandbox", !!(await sent(6006, from, /salam from a file/)), textsTo((await log()).slice(from), 6006));
+  await settled(token);
+
+  from = await mark();
+  await send(6006, { document: { file_id: "big", file_size: big.length, mime_type: "application/octet-stream", file_name: "../big.bin" } });
+  await sent(6006, from, /Tool said/);
+  await settled(token);
+  from = await mark();
+  await say(6006, 'tool: send_file {"path": "uploads/_big.bin"}');
+  doc = await got(6006, from);
+  check("a large binary file survives both ways", doc?.args.document?.size === big.length && doc.args.document.sha === sha(big), doc?.args ?? textsTo((await log()).slice(from), 6006));
+  await settled(token);
+
+  const token2 = await linkUser(6007, "Photo User");
+  from = await mark();
+  await send(6007, { photo: [{ file_id: "small", file_size: 5, width: 90, height: 90 }, { file_id: "large", file_size: jpg.length, width: 900, height: 900 }] });
+  check("the largest size of a photo reaches the assistant", !!(await sent(6007, from, /Saw images \[photo-\d+\.jpg image\/jpeg\]/)), textsTo((await log()).slice(from), 6007));
+  await settled(token2);
+  check("a photo without a caption names the chat", (await api("GET", "/chats", token2)).json?.chats?.[0]?.title.startsWith("photo-"));
+
+  from = await mark();
+  const group = { media_group_id: "77" };
+  await send(6007, { ...group, photo: [{ file_id: "large", file_size: jpg.length }], caption: "compare" });
+  await send(6007, { ...group, photo: [{ file_id: "large", file_size: jpg.length }] });
+  await send(6007, { ...group, document: { file_id: "docx", file_size: docx.length, file_name: "a.docx" } });
+  check("an album is one message", !!(await sent(6007, from, /Saw images \[photo-\d+\.jpg image\/jpeg, photo-\d+\.jpg image\/jpeg\]/)), textsTo((await log()).slice(from), 6007));
+  await settled(token2);
+  check("nothing in the album was turned away", !textsTo((await log()).slice(from), 6007).some((t) => /not finished|not supported/.test(t)));
+  from = await mark();
+  await say(6007, 'tool: send_file {"path": "uploads/a.docx"}');
+  doc = await got(6007, from);
+  check("a file type the assistant cannot read directly is kept in the sandbox", doc?.args.document?.sha === sha(docx), doc?.args);
+  await settled(token2);
+
+  from = await mark();
+  const before = (await (await fetch(`${TG}/_downloads`)).json()).length;
+  await send(6007, { document: { file_id: "huge", file_size: 13000000, file_name: "huge.bin" } });
+  check("a file over the limit is refused", !!(await sent(6007, from, /larger than 12 MB/)));
+  check("a refused file is not downloaded", (await (await fetch(`${TG}/_downloads`)).json()).length === before);
+  from = await mark();
+  await send(6007, { document: { file_id: "gone", file_size: 10, file_name: "gone.txt" } });
+  check("a file Telegram cannot give out is named", !!(await sent(6007, from, /Fetching the file gone\.txt from Telegram failed/)));
+  from = await mark();
+  await send(6007, { sticker: { file_id: "s" } });
+  check("other kinds of messages are explained", !!(await sent(6007, from, /This kind of message is not supported/)));
+
+  const web = await api("POST", "/chats", token2, { cloud: true });
+  const asked = await api("POST", `/chats/${web.json?.id ?? web.json?.chat?.id}/messages`, token2, { text: 'tool: send_file {"path": "a.txt"}' });
+  const chat = web.json?.id ?? web.json?.chat?.id;
+  const answer = await until(async () => {
+    const m = (await api("GET", `/chats/${chat}/messages/${asked.json?.assistant?.id}`, token2)).json;
+    return m?.status === "done" ? m : null;
+  });
+  check("send_file from the site has no Telegram to send to", /only works while the user is writing from Telegram/.test(answer?.body ?? ""), answer ?? asked.json);
+
+  await press(6008, "l:en");
+  await sleep(500);
+  from = await mark();
+  await send(6008, { photo: [{ file_id: "large", file_size: jpg.length }] });
+  check("a guest is asked to sign in for files", !!(await sent(6008, from, /To send photos and files, sign up for free or sign in/)));
+}
+
 async function voiceSection() {
   console.log("voice messages");
   const mode = async (m) => (await fetch(`${SPEECH}/mode?mode=${m}`)).json();
@@ -85,19 +221,6 @@ async function voiceSection() {
   await file("huge", "voice/file_8.oga", ogg, { declared: 400000 });
   await file("broken", "voice/file_9.oga", ogg, { status: 500 });
 
-  const linkUser = async (id, name) => {
-    const reg = await api("POST", "/auth/register", null, { name, email: `voice-${id}-${Date.now()}@test.ir`, password: "password123" });
-    const token = reg.json?.token;
-    const code = await api("POST", "/telegram/code", token);
-    const start = /start=link_([0-9a-f]{32})$/.exec(code.json?.url ?? "")?.[1];
-    await say(id, `/start link_${start}`);
-    await lastText(id, /Choose your language/);
-    await press(id, "l:en");
-    await until(async () => sentTo(await log(), id).find((c) => c.args.reply_markup?.inline_keyboard?.some((r) => r[0]?.callback_data === `y:${start}`)));
-    await press(id, `y:${start}`);
-    check(`${name} linked`, !!(await lastText(id, /Connected\. Your Salam account/)));
-    return token;
-  };
   const token = await linkUser(7007, "Voice User");
 
   let from = await mark();
@@ -131,7 +254,7 @@ async function voiceSection() {
 
   from = await mark();
   await media(7007, "document", { file_id: "pdf", file_size: 14, mime_type: "application/pdf", file_name: "a.pdf" });
-  check("other documents still get the text only message", !!(await sent(7007, from, /Only text and voice messages/)));
+  check("other documents are not sent to the speech service", !!(await sent(7007, from, /Tool said/)));
 
   await mode("empty");
   from = await mark();
@@ -372,6 +495,7 @@ async function main() {
   check("a slow answer shows a live status", !!(await until(async () => textsTo(await log(), 5005).find((t) => /^Thinking\.\.\. \(5s\)/.test(t)), 30000)), textsTo(await log(), 5005));
   check("the final answer replaces the status", !!(await lastText(5005, /Echo: slow: 8/)));
 
+  await fileSection();
   await voiceSection();
 
   console.log(`\n${passed} passed, ${failures.length} failed`);
@@ -381,7 +505,16 @@ async function main() {
   }
 }
 
-main().catch((e) => {
+const only = { files: fileSection, voice: voiceSection }[process.env.SECTION];
+const run = only
+  ? async () => {
+      await only();
+      console.log(`\n${passed} passed, ${failures.length} failed`);
+      process.exit(failures.length ? 1 : 0);
+    }
+  : main;
+
+run().catch((e) => {
   console.error(e);
   process.exit(1);
 });

@@ -108060,6 +108060,479 @@ moved := _ToLocked(m, c, target)
 _Unlock(m, c)
 ret moved
 end
+@en "atlas"
+@fa "اطلس"
+package atlas
+import crypto
+import encoding
+import encoding.json
+import net.http
+import str
+import sync
+const _CLOUD := "https://cloud.mongodb.com"
+const _API := "/api/atlas/v2"
+const _BASE_VERSION := "2023-01-01"
+const _CLUSTER_VERSION := "2024-08-05"
+const _CLUSTER_WRITE_VERSION := "2024-10-23"
+const _CLUSTER_DELETE_VERSION := "2023-02-01"
+const _PAGE_SIZE := 500
+const _MAX_PAGES := 10000
+const _DEFAULT_WAIT_MS := 30000
+const _EARLY_MS := 60000
+struct _Challenge:
+pub realm: str = ""
+pub nonce: str = ""
+pub opaque: str = ""
+pub used: int = 0
+end
+@en "Client"
+@fa "کارخواه"
+pub struct Client:
+user: str = ""
+secret: str = ""
+service: bool = false
+base: str = _CLOUD
+wait_ms: int = _DEFAULT_WAIT_MS
+token: str = ""
+token_until: i64 = 0
+challenge: _Challenge = _Challenge {}
+state: int = 0
+problem: str = ""
+code: str = ""
+pause: int = 0
+func clear():
+this.state = 0
+this.problem = ""
+this.code = ""
+this.pause = 0
+end
+func fail(message: str): str:
+this.problem = message
+ret ""
+end
+func digest(method: str, uri: str): str:
+this.challenge.used++
+count := _counter(this.challenge.used)
+cnonce := crypto.RandomHex(16)
+first := crypto.Md5Hex(this.user + ":" + this.challenge.realm + ":" + this.secret)
+second := crypto.Md5Hex(method + ":" + uri)
+answer := crypto.Md5Hex(
+first + ":" + this.challenge.nonce + ":" + count + ":" + cnonce + ":auth:" + second
+)
+mut out := "Digest username=\"" + _quoted(this.user) + "\", realm=\"" + _quoted(this.challenge.realm) + "\", nonce=\"" + _quoted(this.challenge.nonce) + "\", uri=\"" + uri + "\", cnonce=\"" + cnonce + "\", nc=" + count + ", qop=auth, response=\"" + answer + "\", algorithm=MD5"
+if this.challenge.opaque.Len() > 0:
+out += ", opaque=\"" + _quoted(this.challenge.opaque) + "\""
+end
+ret out
+end
+func learn(header: str): bool:
+if not header.Lower().StartsWith("digest "): ret false end
+nonce := _param(header, "nonce")
+if nonce.Len() == 0: ret false end
+this.challenge = _Challenge {
+realm = _param(header, "realm"), nonce = nonce, opaque = _param(header, "opaque")
+}
+ret true
+end
+func options(): http.RequestOptions:
+ret http.RequestOptions { idle_ms = this.wait_ms, timeout_ms = this.wait_ms }
+end
+func exchange(method: str, url: str, body: str, version: str, login: str): http.Response:
+media := "application/vnd.atlas." + version + "+json"
+mut headers := HashMap {} as HashMap<str, str>
+defer headers.Free()
+headers.Put("Accept", media)
+if body.Len() > 0: headers.Put("Content-Type", media) end
+if login.Len() > 0: headers.Put("Authorization", login) end
+ret http.Do(method, url, headers, body, this.options())
+end
+func sign_in(): bool:
+mut headers := HashMap {} as HashMap<str, str>
+defer headers.Free()
+headers.Put("Accept", "application/json")
+headers.Put("Content-Type", "application/x-www-form-urlencoded")
+headers.Put("Authorization", "Basic " + encoding.Base64Encode(this.user + ":" + this.secret))
+asked := sync.NowMs()
+r := http.Do("POST", this.base + "/api/oauth/token", headers, "grant_type=client_credentials", this.options())
+this.state = r.status
+if r.err.Len() > 0:
+this.problem = r.err
+ret false
+end
+token := json.Get(r.body, "access_token")
+if r.status != 200 or token.Len() == 0:
+mut why := json.Get(r.body, "error_description")
+if why.Len() == 0: why = json.Get(r.body, "error") end
+if why.Len() == 0: why = "status " + r.status end
+this.code = json.Get(r.body, "errorCode")
+this.problem = "the service account was not accepted: " + why
+ret false
+end
+life := json.GetInt(r.body, "expires_in") as i64
+this.token = token
+this.token_until = asked + life * (1000 as i64) - (_EARLY_MS as i64)
+ret true
+end
+func with_token(method: str, url: str, body: str, version: str): http.Response:
+cached := this.token.Len() > 0 and sync.NowMs() < this.token_until
+if not cached:
+if not this.sign_in(): ret http.Response {} end
+end
+r := this.exchange(method, url, body, version, "Bearer " + this.token)
+if r.status != 401 or not cached: ret r end
+if not this.sign_in(): ret http.Response {} end
+ret this.exchange(method, url, body, version, "Bearer " + this.token)
+end
+func with_digest(method: str, url: str, body: str, version: str): http.Response:
+uri := _target(url)
+reused := this.challenge.nonce.Len() > 0
+if not reused:
+probe := this.exchange(method, url, "", version, "")
+if probe.status != 401:
+if http.Ok(probe) and body.Len() > 0:
+this.problem = "the server ran a request without asking for a login"
+ret http.Response {}
+end
+ret probe
+end
+if not this.learn(http.GetHeader(probe, "WWW-Authenticate")): ret probe end
+end
+r := this.exchange(method, url, body, version, this.digest(method, uri))
+if r.status != 401: ret r end
+header := http.GetHeader(r, "WWW-Authenticate")
+stale := _param(header, "stale").Lower() == "true"
+if not this.learn(header) or not (reused or stale): ret r end
+ret this.exchange(method, url, body, version, this.digest(method, uri))
+end
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+ret this.problem.Len() == 0
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+ret this.problem
+end
+@en "ErrorCode"
+@fa "کد خطا"
+pub func ErrorCode(): str:
+ret this.code
+end
+@en "Status"
+@fa "وضعیت"
+pub func Status(): int:
+ret this.state
+end
+@en "RetryAfter"
+@fa "تلاش دوباره پس از"
+pub func RetryAfter(): int:
+ret this.pause
+end
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(milliseconds: int):
+if milliseconds > 0: this.wait_ms = milliseconds end
+end
+@en "SetBaseUrl"
+@fa "تنظیم نشانی پایه"
+pub func SetBaseUrl(url: str): bool:
+this.clear()
+mut base := url
+until base.EndsWith("/"):
+base = base.Substr(0, base.Len() - 1)
+end
+secure := base.StartsWith("https://") and base.Len() > 8
+if not secure and not _local(base, "127.0.0.1") and not _local(base, "localhost"):
+this.problem = "the base address must use https, or http on this machine"
+ret false
+end
+this.base = base
+this.token = ""
+this.challenge = _Challenge {}
+ret true
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+this.user = ""
+this.secret = ""
+this.token = ""
+this.challenge = _Challenge {}
+end
+@en "Request"
+@fa "درخواست"
+pub func Request(method: str, path: str, body: str, version: str = _BASE_VERSION): str:
+this.clear()
+if this.user.Len() == 0 or this.secret.Len() == 0:
+ret this.fail("the client has no credentials")
+end
+if not path.StartsWith("/"): ret this.fail("the path must start with /") end
+verb := method.Upper()
+url := this.base + path
+mut r := http.Response {}
+if this.service: r = this.with_token(verb, url, body, version)
+else:
+r = this.with_digest(verb, url, body, version)
+end
+if this.problem.Len() > 0: ret "" end
+this.state = r.status
+if r.err.Len() > 0: ret this.fail(r.err) end
+if http.Ok(r): ret r.body end
+this.code = json.Get(r.body, "errorCode")
+if r.status == 429: this.pause = http.GetHeader(r, "Retry-After").ToInt() end
+mut why := json.Get(r.body, "detail")
+if why.Len() == 0: why = json.Get(r.body, "reason") end
+if why.Len() == 0: why = "the request failed" end
+ret this.fail(why + " (status " + r.status + ")")
+end
+@en "List"
+@fa "فهرست"
+pub func List(path: str, version: str = _BASE_VERSION): Vector<str>:
+mut out := Vector {} as Vector<str>
+joint := path.Includes("?") ? "&" : "?"
+repeat 1 to _MAX_PAGES in page:
+body := this.Request("GET", path + joint + "pageNum=" + page + "&itemsPerPage=" + _PAGE_SIZE, "", version)
+if not this.Ok():
+out.Clear()
+ret out
+end
+items := json.Items(json.GetRaw(body, "results"))
+defer items.Free()
+each item in items:
+out.Push(item)
+end
+done := json.Has(body, "totalCount") and out.Len() >= json.GetInt(body, "totalCount")
+if done or items.Len() < _PAGE_SIZE: ret out end
+end
+this.fail("the list has too many pages")
+out.Clear()
+ret out
+end
+func call(method: str, path: str, body: str, version: str): str:
+if path.Len() == 0:
+this.clear()
+ret this.fail("an id or name is empty or not allowed")
+end
+ret this.Request(method, path, body, version)
+end
+func listing(path: str, version: str): Vector<str>:
+if path.Len() == 0:
+this.clear()
+this.fail("an id or name is empty or not allowed")
+ret Vector {}
+end
+ret this.List(path, version)
+end
+@en "Projects"
+@fa "پروژه‌ها"
+pub func Projects(): Vector<str>:
+ret this.listing(_API + "/groups", _BASE_VERSION)
+end
+@en "Project"
+@fa "پروژه"
+pub func Project(id: str): str:
+ret this.call("GET", _project(id), "", _BASE_VERSION)
+end
+@en "CreateProject"
+@fa "ساخت پروژه"
+pub func CreateProject(name: str, organization: str): str:
+mut members := Vector {} as Vector<str>
+defer members.Free()
+members.Push(json.Member("name", name))
+members.Push(json.Member("orgId", organization))
+ret this.call("POST", _API + "/groups", json.Object(members), _BASE_VERSION)
+end
+@en "DeleteProject"
+@fa "حذف پروژه"
+pub func DeleteProject(id: str): bool:
+this.call("DELETE", _project(id), "", _BASE_VERSION)
+ret this.Ok()
+end
+@en "Clusters"
+@fa "خوشه‌ها"
+pub func Clusters(project: str): Vector<str>:
+head := _project(project)
+ret this.listing(head.Len() == 0 ? "" : head + "/clusters", _CLUSTER_VERSION)
+end
+@en "Cluster"
+@fa "خوشه"
+pub func Cluster(project: str, name: str): str:
+ret this.call("GET", _under(project, "/clusters/", name), "", _CLUSTER_VERSION)
+end
+@en "CreateCluster"
+@fa "ساخت خوشه"
+pub func CreateCluster(project: str, cluster: str): str:
+head := _project(project)
+ret this.call("POST", head.Len() == 0 ? "" : head + "/clusters", cluster, _CLUSTER_WRITE_VERSION)
+end
+@en "UpdateCluster"
+@fa "تغییر خوشه"
+pub func UpdateCluster(project: str, name: str, changes: str): str:
+ret this.call("PATCH", _under(project, "/clusters/", name), changes, _CLUSTER_WRITE_VERSION)
+end
+@en "PauseCluster"
+@fa "توقف خوشه"
+pub func PauseCluster(project: str, name: str): str:
+ret this.UpdateCluster(project, name, "{\"paused\":true}")
+end
+@en "ResumeCluster"
+@fa "ازسرگیری خوشه"
+pub func ResumeCluster(project: str, name: str): str:
+ret this.UpdateCluster(project, name, "{\"paused\":false}")
+end
+@en "DeleteCluster"
+@fa "حذف خوشه"
+pub func DeleteCluster(project: str, name: str): bool:
+this.call("DELETE", _under(project, "/clusters/", name), "", _CLUSTER_DELETE_VERSION)
+ret this.Ok()
+end
+@en "DatabaseUsers"
+@fa "کاربران پایگاه‌داده"
+pub func DatabaseUsers(project: str): Vector<str>:
+head := _project(project)
+ret this.listing(head.Len() == 0 ? "" : head + "/databaseUsers", _BASE_VERSION)
+end
+@en "DatabaseUser"
+@fa "کاربر پایگاه‌داده"
+pub func DatabaseUser(project: str, database: str, user: str): str:
+ret this.call("GET", _user_path(project, database, user), "", _BASE_VERSION)
+end
+@en "CreateDatabaseUser"
+@fa "ساخت کاربر پایگاه‌داده"
+pub func CreateDatabaseUser(project: str, user: str): str:
+head := _project(project)
+ret this.call("POST", head.Len() == 0 ? "" : head + "/databaseUsers", user, _BASE_VERSION)
+end
+@en "UpdateDatabaseUser"
+@fa "تغییر کاربر پایگاه‌داده"
+pub func UpdateDatabaseUser(project: str, database: str, user: str, changes: str): str:
+ret this.call("PATCH", _user_path(project, database, user), changes, _BASE_VERSION)
+end
+@en "DeleteDatabaseUser"
+@fa "حذف کاربر پایگاه‌داده"
+pub func DeleteDatabaseUser(project: str, database: str, user: str): bool:
+this.call("DELETE", _user_path(project, database, user), "", _BASE_VERSION)
+ret this.Ok()
+end
+@en "AccessList"
+@fa "فهرست دسترسی"
+pub func AccessList(project: str): Vector<str>:
+head := _project(project)
+ret this.listing(head.Len() == 0 ? "" : head + "/accessList", _BASE_VERSION)
+end
+@en "AccessEntry"
+@fa "مورد دسترسی"
+pub func AccessEntry(project: str, entry: str): str:
+ret this.call("GET", _under(project, "/accessList/", entry), "", _BASE_VERSION)
+end
+@en "AllowAccess"
+@fa "اجازه دسترسی"
+pub func AllowAccess(project: str, address: str, comment: str = ""): str:
+head := _project(project)
+mut members := Vector {} as Vector<str>
+defer members.Free()
+key := address.Includes("/") ? "cidrBlock" : "ipAddress"
+members.Push(json.Member(key, address))
+if comment.Len() > 0: members.Push(json.Member("comment", comment)) end
+ret this.call("POST", head.Len() == 0 ? "" : head + "/accessList", "[" + json.Object(members) + "]", _BASE_VERSION)
+end
+@en "DeleteAccessEntry"
+@fa "حذف مورد دسترسی"
+pub func DeleteAccessEntry(project: str, entry: str): bool:
+this.call("DELETE", _under(project, "/accessList/", entry), "", _BASE_VERSION)
+ret this.Ok()
+end
+end
+func _counter(n: int): str:
+digits := "0123456789abcdef"
+mut out := ""
+mut rest := n
+repeat 8:
+out = digits.Substr(rest % 16, 1) + out
+rest /= 16
+end
+ret out
+end
+func _quoted(text: str): str:
+ret str.Replace(str.Replace(text, "\\", "\\\\"), "\"", "\\\"")
+end
+func _param(header: str, name: str): str:
+n := header.Len()
+mut i := header.Find(" ") + 1
+if i <= 0: ret "" end
+until i < n:
+until i < n and (header.Substr(i, 1) == " " or header.Substr(i, 1) == ","):
+i++
+end
+start := i
+until i < n and header.Substr(i, 1) != "=":
+i++
+end
+key := header.Substr(start, i - start).Trim().Lower()
+i++
+mut value := ""
+if i < n and header.Substr(i, 1) == "\"":
+i++
+until i < n and header.Substr(i, 1) != "\"":
+if header.Substr(i, 1) == "\\": i++ end
+value += header.Substr(i, 1)
+i++
+end
+i++
+else:
+from := i
+until i < n and header.Substr(i, 1) != ",":
+i++
+end
+value = header.Substr(from, i - from).Trim()
+end
+if key == name: ret value end
+end
+ret ""
+end
+func _target(url: str): str:
+scheme := url.Find("://")
+rest := url.Substr(scheme + 3, url.Len() - scheme - 3)
+slash := rest.Find("/")
+if slash < 0: ret "/" end
+ret rest.Substr(slash, rest.Len() - slash)
+end
+func _local(base: str, host: str): bool:
+head := "http://" + host
+ret base == head or base.StartsWith(head + ":") or base.StartsWith(head + "/")
+end
+func _segment(value: str): str:
+if value.Len() == 0 or value == "." or value == "..": ret "" end
+ret encoding.URLEncode(value)
+end
+func _project(id: str): str:
+part := _segment(id)
+if part.Len() == 0: ret "" end
+ret _API + "/groups/" + part
+end
+func _under(id: str, middle: str, name: str): str:
+head := _project(id)
+tail := _segment(name)
+if head.Len() == 0 or tail.Len() == 0: ret "" end
+ret head + middle + tail
+end
+func _user_path(id: str, database: str, user: str): str:
+head := _under(id, "/databaseUsers/", database)
+tail := _segment(user)
+if head.Len() == 0 or tail.Len() == 0: ret "" end
+ret head + "/" + tail
+end
+@en "NewClient"
+@fa "کارخواه جدید"
+pub func NewClient(public_key: str, private_key: str): Client:
+ret Client { user = public_key, secret = private_key }
+end
+@en "NewServiceClient"
+@fa "کارخواه حساب سرویس"
+pub func NewServiceClient(client_id: str, client_secret: str): Client:
+ret Client { user = client_id, secret = client_secret, service = true }
+end
 package mongodb
 import mem
 import str
@@ -110179,6 +110652,689 @@ end
 func _tail(cursor: Cursor):
 state := cursor.handle as _Cursor*
 state[0].tailable = true
+end
+package mongodb
+import mem
+import str
+import sync
+import time
+import crypto
+import tls
+import encoding.bson
+const _DETERMINISTIC := "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+const _RANDOM := "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
+const _KEY_BYTES := 96
+const _IV_BYTES := 16
+const _TAG_BYTES := 32
+const _HEAD_BYTES := 18
+const _CACHE_MS := 60000
+const _NO_MASTER := "providers needs local.key, a binary of 96 bytes"
+struct _Enc:
+pub client: Client = Client {}
+pub vault: Collection = Collection {}
+pub master: u8* = null
+pub cache: Vector<i64> = Vector {}
+pub fault: str = ""
+pub indexed: bool = false
+end
+struct _Key:
+pub id: u8* = null
+pub material: u8* = null
+pub until_ms: i64 = 0
+end
+@en "Encryption"
+@fa "رمزنگاری"
+pub struct Encryption:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool:
+e := this.handle as _Enc*
+ret e != null and e[0].fault.Len() == 0
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+e := this.handle as _Enc*
+if e == null: ret str.Clone("the encryption object is closed") end
+ret str.Clone(e[0].fault)
+end
+@en "CreateDataKey"
+@fa "ساخت کلید داده"
+pub func CreateDataKey(): bson.Binary:
+ret _create_key(_begin(this.handle), bson.Doc {})
+end
+@en "CreateDataKey"
+@fa "ساخت کلید داده"
+pub func CreateDataKey(options: bson.Doc): bson.Binary:
+ret _create_key(_begin(this.handle), options)
+end
+@en "Encrypt"
+@fa "رمز کن"
+pub func Encrypt(value: bson.Value, options: bson.Doc): bson.Binary:
+ret _encrypt_value(_begin(this.handle), value, options)
+end
+@en "Decrypt"
+@fa "رمزگشایی کن"
+pub func Decrypt(value: bson.Binary): bson.Doc:
+ret _decrypt_value(_begin(this.handle), value)
+end
+@en "DecryptDoc"
+@fa "رمزگشایی سند"
+pub func DecryptDoc(document: bson.Doc): bson.Doc:
+ret _decrypt_doc(_begin(this.handle), document)
+end
+@en "GetKey"
+@fa "بگیر کلید"
+pub func GetKey(id: bson.Binary): bson.Doc:
+e := _begin(this.handle)
+if e == null or not _is_uuid(e, id): ret bson.Doc {} end
+ret _find_key(e, bson.New().Add("_id", id))
+end
+@en "GetKeyByAltName"
+@fa "بگیر کلید با نام"
+pub func GetKeyByAltName(name: str): bson.Doc:
+e := _begin(this.handle)
+if e == null: ret bson.Doc {} end
+ret _find_key(e, bson.New().Add("keyAltNames", name))
+end
+@en "GetKeys"
+@fa "کلیدهای داده"
+pub func GetKeys(): Cursor:
+e := _begin(this.handle)
+if e == null: ret Cursor {} end
+all := bson.New()
+defer all.Free()
+ret e[0].vault.Find(all)
+end
+@en "DeleteKey"
+@fa "حذف کلید"
+pub func DeleteKey(id: bson.Binary): bool:
+e := _begin(this.handle)
+if e == null or not _is_uuid(e, id): ret false end
+filter := bson.New().Add("_id", id)
+defer filter.Free()
+result := e[0].vault.DeleteOne(filter)
+_forget_keys(e)
+if not result.ok: ret _copy_fault(e) end
+ret result.deleted == 1
+end
+@en "AddKeyAltName"
+@fa "افزودن نام کلید"
+pub func AddKeyAltName(id: bson.Binary, name: str): bool:
+e := _begin(this.handle)
+if e == null or not _is_uuid(e, id) or not _index_names(e): ret false end
+filter := bson.New().Add("_id", id)
+defer filter.Free()
+change := bson.New().Open("$addToSet").Add("keyAltNames", name).Close()
+defer change.Free()
+result := e[0].vault.UpdateOne(filter, change)
+if not result.ok: ret _copy_fault(e) end
+ret result.matched == 1
+end
+@en "RemoveKeyAltName"
+@fa "حذف نام کلید"
+pub func RemoveKeyAltName(id: bson.Binary, name: str): bool:
+e := _begin(this.handle)
+if e == null or not _is_uuid(e, id): ret false end
+filter := bson.New().Add("_id", id)
+defer filter.Free()
+change := bson.New().Open("$pull").Add("keyAltNames", name).Close()
+defer change.Free()
+result := e[0].vault.UpdateOne(filter, change)
+if not result.ok: ret _copy_fault(e) end
+if result.modified != 1: ret false end
+emptied := bson.New().Add("_id", id).Open("keyAltNames").Add("$size", 0).Close()
+defer emptied.Free()
+drop := bson.New().Open("$unset").Add("keyAltNames", "").Close()
+defer drop.Free()
+tidy := e[0].vault.UpdateOne(emptied, drop)
+if not tidy.ok: ret _copy_fault(e) end
+ret true
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+e := this.handle as _Enc*
+if e == null: ret end
+_forget_keys(e)
+e[0].cache.Free()
+_wipe(e[0].master, _KEY_BYTES)
+_drop(e[0].fault)
+mem.Free(e as void*)
+this.handle = null
+end
+end
+func _say(e: _Enc*, message: str):
+_drop(e[0].fault)
+e[0].fault = str.Clone(message)
+end
+func _begin(handle: void*): _Enc*:
+e := handle as _Enc*
+if e == null: ret null end
+_drop(e[0].fault)
+e[0].fault = ""
+if e[0].master == null:
+_say(e, _NO_MASTER)
+ret null
+end
+ret e
+end
+func _copy_fault(e: _Enc*): bool:
+message := e[0].client.Error()
+_say(e, message)
+_drop(message)
+ret false
+end
+func _wipe(p: u8*, n: int):
+if p == null: ret end
+repeat n in i:
+p[i] = 0 as u8
+end
+mem.Free(p as void*)
+end
+func _random_bytes(n: int): u8*:
+p := mem.Allocate(n as u64) as u8*
+crypto.RandomBytes(p as void*, n)
+ret p
+end
+func _copy_bytes(dest: u8*, from: u8*, n: int):
+if n > 0: mem.Copy(dest as void*, from as void*, n as u64) end
+end
+func _at_byte(p: u8*, at: int): u8*:
+ret ((p as i64) + at as i64) as u8*
+end
+func _bit_length(p: u8*, n: int):
+mut bits := (n as i64) * (8 as i64)
+repeat 8 in i:
+p[7 - i] = (bits % (256 as i64)) as u8
+bits /= (256 as i64)
+end
+end
+func _tag(key: u8*, aad: u8*, aad_len: int, body: u8*, body_len: int, out: u8*):
+total := aad_len + body_len + 8
+message := mem.Allocate(total as u64) as u8*
+defer mem.Free(message as void*)
+_copy_bytes(message, aad, aad_len)
+_copy_bytes(_at_byte(message, aad_len), body, body_len)
+_bit_length(_at_byte(message, aad_len + body_len), aad_len)
+full := mem.Allocate(64 as u64) as u8*
+crypto.HmacSha512Raw(key as void*, 32, message as void*, total, full as void*)
+_copy_bytes(out, full, _TAG_BYTES)
+_wipe(full, 64)
+end
+func _sealed_size(n: int): int:
+ret _IV_BYTES + (n / 16 + 1) * 16 + _TAG_BYTES
+end
+func _seal(key: u8*, iv: u8*, aad: u8*, aad_len: int, plain: u8*, n: int, out: u8*): bool:
+padded := (n / 16 + 1) * 16
+block := mem.Allocate(padded as u64) as u8*
+_copy_bytes(block, plain, n)
+repeat padded - n in i:
+block[n + i] = (padded - n) as u8
+end
+_copy_bytes(out, iv, _IV_BYTES)
+done := tls.AesCbcEncrypt(
+_at_byte(key, 32) as void*,
+32,
+out as void*,
+block as void*,
+padded,
+_at_byte(out, _IV_BYTES) as void*
+)
+_wipe(block, padded)
+if not done: ret false end
+_tag(key, aad, aad_len, out, _IV_BYTES + padded, _at_byte(out, _IV_BYTES + padded))
+ret true
+end
+func _unseal(key: u8*, aad: u8*, aad_len: int, data: u8*, size: int, out: u8*): int:
+padded := size - _IV_BYTES - _TAG_BYTES
+if padded < 16 or padded % 16 != 0: ret -1 end
+expected := mem.Allocate(_TAG_BYTES as u64) as u8*
+_tag(key, aad, aad_len, data, _IV_BYTES + padded, expected)
+given := _at_byte(data, _IV_BYTES + padded)
+mut differ := 0
+repeat _TAG_BYTES in i:
+differ |= ((expected[i] as int) ^ (given[i] as int))
+end
+_wipe(expected, _TAG_BYTES)
+if differ != 0: ret -1 end
+block := mem.Allocate(padded as u64) as u8*
+opened := tls.AesCbcDecrypt(
+_at_byte(key, 32) as void*,
+32,
+data as void*,
+_at_byte(data, _IV_BYTES) as void*,
+padded,
+block as void*
+)
+mut pad := block[padded - 1] as int
+if not opened or pad < 1 or pad > 16: pad = -1 end
+if pad > 0:
+repeat pad in i:
+if (block[padded - 1 - i] as int) != pad:
+pad = -1
+break
+end
+end
+end
+mut n := -1
+if pad > 0:
+n = padded - pad
+_copy_bytes(out, block, n)
+end
+_wipe(block, padded)
+ret n
+end
+func _same(a: u8*, b: u8*, n: int): bool:
+repeat n in i:
+if a[i] != b[i]: ret false end
+end
+ret true
+end
+func _drop_key(entry: _Key*):
+mem.Free(entry[0].id as void*)
+_wipe(entry[0].material, _KEY_BYTES)
+mem.Free(entry as void*)
+end
+func _forget_keys(e: _Enc*):
+each entry in e[0].cache:
+_drop_key(entry as usize as _Key*)
+end
+e[0].cache.Clear()
+end
+func _cached(e: _Enc*, id: u8*): u8*:
+now := sync.NowMs()
+mut i := 0
+until i < e[0].cache.Len():
+entry := e[0].cache.Get(i) as usize as _Key*
+if entry[0].until_ms <= now:
+_drop_key(entry)
+e[0].cache.RemoveAt(i)
+else _same(entry[0].id, id, 16):
+ret entry[0].material
+else:
+i++
+end
+end
+ret null
+end
+func _is_uuid(e: _Enc*, id: bson.Binary): bool:
+if id.data != null and id.len == 16 and id.subtype == 4: ret true end
+_say(e, "a data key id is a 16 byte binary of subtype 4")
+ret false
+end
+func _find_key(e: _Enc*, filter: bson.Doc): bson.Doc:
+defer filter.Free()
+found := e[0].vault.FindOne(filter)
+if not e[0].client.Ok():
+_copy_fault(e)
+found.Free()
+ret bson.Doc {}
+end
+ret found
+end
+func _key_material(e: _Enc*, record: bson.Doc): u8*:
+if record.handle == null or not record.Has("_id"):
+if e[0].fault.Len() == 0: _say(e, "no data key was found in the key vault") end
+ret null
+end
+provider := record.Get("masterKey.provider").AsString()
+local := provider == "local"
+mem.Free(provider as void*)
+if not local:
+_say(e, "only data keys of the local provider can be used")
+ret null
+end
+wrapped := record.Get("keyMaterial")
+if wrapped.kind != 5:
+_say(e, "the data key has no key material")
+ret null
+end
+held := wrapped.AsBinary()
+defer held.Free()
+out := mem.Allocate((held.len + 16) as u64) as u8*
+n := _unseal(e[0].master, null, 0, held.data as u8*, held.len, out)
+if n != _KEY_BYTES:
+_wipe(out, held.len + 16)
+_say(e, "the data key could not be decrypted: wrong master key or damaged key")
+ret null
+end
+ret out
+end
+func _key_by_id(e: _Enc*, id: u8*): u8*:
+known := _cached(e, id)
+if known != null: ret known end
+wanted := bson.Binary { data = id as void*, len = 16, subtype = 4 }
+record := _find_key(e, bson.New().Add("_id", wanted))
+defer record.Free()
+material := _key_material(e, record)
+if material == null: ret null end
+entry := mem.AllocateZeroed(size(_Key) as u64) as _Key*
+entry[0] = _Key {}
+entry[0].id = mem.Allocate(16 as u64) as u8*
+_copy_bytes(entry[0].id, id, 16)
+entry[0].material = material
+entry[0].until_ms = sync.NowMs() + _CACHE_MS as i64
+e[0].cache.Push(entry as usize as i64)
+ret material
+end
+func _index_names(e: _Enc*): bool:
+if e[0].indexed: ret true end
+keys := bson.New().Add("keyAltNames", 1)
+defer keys.Free()
+options := bson.New().Add("unique", true)
+options.Open("partialFilterExpression").Open("keyAltNames").Add("$exists", true).Close().Close()
+defer options.Free()
+if not e[0].vault.CreateIndex(keys, options): ret _copy_fault(e) end
+e[0].indexed = true
+ret true
+end
+func _create_key(e: _Enc*, options: bson.Doc): bson.Binary:
+if e == null: ret bson.Binary {} end
+named := options.handle != null and options.Has("keyAltNames")
+if named:
+if options.Get("keyAltNames").kind != 4:
+_say(e, "keyAltNames must be an array of names")
+ret bson.Binary {}
+end
+if not _index_names(e): ret bson.Binary {} end
+end
+mut material := null as u8*
+if options.handle != null and options.Has("keyMaterial"):
+given := options.Get("keyMaterial")
+held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
+defer held.Free()
+if held.len != _KEY_BYTES:
+_say(e, "keyMaterial must be a binary of 96 bytes")
+ret bson.Binary {}
+end
+material = mem.Allocate(_KEY_BYTES as u64) as u8*
+_copy_bytes(material, held.data as u8*, _KEY_BYTES)
+else:
+material = _random_bytes(_KEY_BYTES)
+end
+size := _sealed_size(_KEY_BYTES)
+wrapped := mem.Allocate(size as u64) as u8*
+defer mem.Free(wrapped as void*)
+iv := _random_bytes(_IV_BYTES)
+defer mem.Free(iv as void*)
+sealed := _seal(e[0].master, iv, null, 0, material, _KEY_BYTES, wrapped)
+_wipe(material, _KEY_BYTES)
+if not sealed:
+_say(e, "the data key could not be encrypted")
+ret bson.Binary {}
+end
+id := _random_bytes(16)
+id[6] = (((id[6] as int) & 15) | 64) as u8
+id[8] = (((id[8] as int) & 63) | 128) as u8
+made := bson.Binary { data = id as void*, len = 16, subtype = 4 }
+record := bson.New().Add("_id", made)
+defer record.Free()
+if named: record.Add("keyAltNames", options.Get("keyAltNames")) end
+record.Add("keyMaterial", bson.Binary { data = wrapped as void*, len = size })
+now := bson.Date { ms = time.NowMillis() }
+record.Add("creationDate", now).Add("updateDate", now).Add("status", 0)
+record.Open("masterKey").Add("provider", "local").Close()
+result := e[0].vault.InsertOne(record)
+if not result.ok:
+_copy_fault(e)
+made.Free()
+ret bson.Binary {}
+end
+ret made
+end
+func _allowed(kind: int, value: u8*, deterministic: bool): bool:
+if kind == 6 or kind == 10 or kind == 127 or kind == 255: ret false end
+if kind == 5 and (value[4] as int) == 6: ret false end
+if not deterministic: ret true end
+ret kind != 1 and kind != 3 and kind != 4 and kind != 8 and kind != 15 and kind != 19
+end
+func _encrypt_value(e: _Enc*, value: bson.Value, options: bson.Doc): bson.Binary:
+if e == null: ret bson.Binary {} end
+if value.kind == 0 or options.handle == null:
+_say(e, "Encrypt needs a value and options")
+ret bson.Binary {}
+end
+algorithm := options.Get("algorithm").AsString()
+deterministic := algorithm == _DETERMINISTIC
+known := deterministic or algorithm == _RANDOM
+mem.Free(algorithm as void*)
+if not known:
+_say(e, "the algorithm must be " + _DETERMINISTIC + " or " + _RANDOM)
+ret bson.Binary {}
+end
+if options.Has("keyId") == options.Has("keyAltName"):
+_say(e, "give exactly one of keyId and keyAltName")
+ret bson.Binary {}
+end
+wrapped := bson.New().Add("v", value)
+defer wrapped.Free()
+data := wrapped.Data() as u8*
+kind := data[4] as int
+plain := _at_byte(data, 7)
+n := wrapped.Size() - 8
+if not _allowed(kind, plain, deterministic):
+_say(e, "a value of this type cannot be encrypted with this algorithm")
+ret bson.Binary {}
+end
+id := mem.Allocate(16 as u64) as u8*
+defer mem.Free(id as void*)
+mut key := null as u8*
+if options.Has("keyId"):
+given := options.Get("keyId")
+held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
+defer held.Free()
+if not _is_uuid(e, held): ret bson.Binary {} end
+_copy_bytes(id, held.data as u8*, 16)
+key = _key_by_id(e, id)
+else:
+name := options.Get("keyAltName").AsString()
+record := _find_key(e, bson.New().Add("keyAltNames", name))
+mem.Free(name as void*)
+defer record.Free()
+if record.handle != null and record.Get("_id").kind == 5:
+held := record.Get("_id").AsBinary()
+defer held.Free()
+if held.len == 16:
+_copy_bytes(id, held.data as u8*, 16)
+key = _key_by_id(e, id)
+end
+end
+if key == null and e[0].fault.Len() == 0: _say(e, "no data key has this name") end
+end
+if key == null: ret bson.Binary {} end
+size := _HEAD_BYTES + _sealed_size(n)
+blob := mem.Allocate(size as u64) as u8*
+blob[0] = (deterministic ? 1 : 2) as u8
+_copy_bytes(_at_byte(blob, 1), id, 16)
+blob[17] = kind as u8
+mut iv := null as u8*
+if deterministic:
+total := _HEAD_BYTES + 8 + n
+message := mem.Allocate(total as u64) as u8*
+_copy_bytes(message, blob, _HEAD_BYTES)
+_bit_length(_at_byte(message, _HEAD_BYTES), _HEAD_BYTES)
+_copy_bytes(_at_byte(message, _HEAD_BYTES + 8), plain, n)
+iv = mem.Allocate(64 as u64) as u8*
+crypto.HmacSha512Raw(
+_at_byte(key, 64) as void*, 32, message as void*, total, iv as void*
+)
+_wipe(message, total)
+else:
+iv = _random_bytes(64)
+end
+sealed := _seal(key, iv, blob, _HEAD_BYTES, plain, n, _at_byte(blob, _HEAD_BYTES))
+_wipe(iv, 64)
+if not sealed:
+mem.Free(blob as void*)
+_say(e, "the value could not be encrypted")
+ret bson.Binary {}
+end
+ret bson.Binary { data = blob as void*, len = size, subtype = 6 }
+end
+func _is_ciphertext(blob: u8*, size: int): bool:
+ret size >= _HEAD_BYTES and ((blob[0] as int) == 1 or (blob[0] as int) == 2)
+end
+func _put_length(p: u8*, n: int):
+mut rest := n
+repeat 4 in i:
+p[i] = (rest % 256) as u8
+rest /= 256
+end
+end
+func _get_length(p: u8*): int:
+ret (p[0] as int) + (p[1] as int) * 256 + (p[2] as int) * 65536 + (p[3] as int) * 16777216
+end
+func _open_blob(e: _Enc*, blob: u8*, size: int, out: u8*): int:
+if size < _HEAD_BYTES + _sealed_size(0) or not _is_ciphertext(blob, size):
+_say(e, "not an encrypted value")
+ret -1
+end
+key := _key_by_id(e, _at_byte(blob, 1))
+if key == null: ret -1 end
+kind := blob[17] as int
+plain := mem.Allocate(size as u64) as u8*
+n := _unseal(
+key, blob, _HEAD_BYTES, _at_byte(blob, _HEAD_BYTES), size - _HEAD_BYTES, plain
+)
+if n < 0:
+_wipe(plain, size)
+_say(e, "the value could not be decrypted: wrong key or damaged data")
+ret -1
+end
+alone := mem.AllocateZeroed((n + 8) as u64) as u8*
+_put_length(alone, n + 8)
+alone[4] = kind as u8
+alone[5] = 'v' as u8
+_copy_bytes(_at_byte(alone, 7), plain, n)
+_wipe(plain, size)
+check := bson.FromBytes(alone as void*, n + 8)
+valid := check.Ok() and check.Len() == 1
+check.Free()
+if valid:
+out[0] = kind as u8
+_copy_bytes(_at_byte(out, 1), _at_byte(alone, 7), n)
+else:
+_say(e, "the decrypted value is not valid BSON")
+end
+_wipe(alone, n + 8)
+ret valid ? n : -1
+end
+func _decrypt_value(e: _Enc*, value: bson.Binary): bson.Doc:
+if e == null: ret bson.Doc {} end
+if value.data == null or value.subtype != 6:
+_say(e, "not an encrypted value")
+ret bson.Doc {}
+end
+held := mem.Allocate((value.len + 1) as u64) as u8*
+defer mem.Free(held as void*)
+n := _open_blob(e, value.data as u8*, value.len, held)
+if n < 0: ret bson.Doc {} end
+alone := mem.AllocateZeroed((n + 8) as u64) as u8*
+_put_length(alone, n + 8)
+alone[4] = held[0]
+alone[5] = 'v' as u8
+_copy_bytes(_at_byte(alone, 7), _at_byte(held, 1), n)
+result := bson.FromBytes(alone as void*, n + 8)
+_wipe(alone, n + 8)
+ret result
+end
+func _name_bytes(p: u8*): int:
+mut n := 0
+until (p[n] as int) != 0:
+n++
+end
+ret n + 1
+end
+func _value_bytes(kind: int, p: u8*): int:
+if kind == 1 or kind == 9 or kind == 17 or kind == 18: ret 8 end
+if kind == 2 or kind == 13 or kind == 14: ret 4 + _get_length(p) end
+if kind == 3 or kind == 4 or kind == 15: ret _get_length(p) end
+if kind == 5: ret 5 + _get_length(p) end
+if kind == 7: ret 12 end
+if kind == 8: ret 1 end
+if kind == 11:
+first := _name_bytes(p)
+ret first + _name_bytes(_at_byte(p, first))
+end
+if kind == 12: ret 16 + _get_length(p) end
+if kind == 16: ret 4 end
+if kind == 19: ret 16 end
+ret 0
+end
+func _rewrite(e: _Enc*, from: u8*, out: u8*): int:
+total := _get_length(from)
+mut at := 4
+mut put := 4
+until at < total - 1:
+kind := from[at] as int
+name := _name_bytes(_at_byte(from, at + 1))
+value := _at_byte(from, at + 1 + name)
+size := _value_bytes(kind, value)
+_copy_bytes(_at_byte(out, put), _at_byte(from, at), 1 + name)
+target := _at_byte(out, put + 1 + name)
+mut written := size
+if kind == 3 or kind == 4:
+written = _rewrite(e, value, target)
+if written < 0: ret -1 end
+else kind == 5 and (value[4] as int) == 6 and _is_ciphertext(_at_byte(value, 5), _get_length(value)):
+held := mem.Allocate((size + 1) as u64) as u8*
+defer mem.Free(held as void*)
+written = _open_blob(e, _at_byte(value, 5), _get_length(value), held)
+if written < 0: ret -1 end
+out[put] = held[0]
+_copy_bytes(target, _at_byte(held, 1), written)
+else:
+_copy_bytes(target, value, size)
+end
+put += 1 + name + written
+at += 1 + name + size
+end
+out[put] = 0 as u8
+put++
+_put_length(out, put)
+ret put
+end
+func _decrypt_doc(e: _Enc*, document: bson.Doc): bson.Doc:
+if e == null: ret bson.Doc {} end
+if document.handle == null or not document.Ok():
+_say(e, "the document is not valid")
+ret bson.Doc {}
+end
+size := document.Size()
+out := mem.Allocate(size as u64) as u8*
+n := _rewrite(e, document.Data() as u8*, out)
+mut result := bson.Doc {}
+if n > 0: result = bson.FromBytes(out as void*, n) end
+_wipe(out, size)
+ret result
+end
+@en "NewEncryption"
+@fa "رمزنگاری جدید"
+pub func NewEncryption(
+client: Client, database: str, collection: str, providers: bson.Doc
+): Encryption:
+e := mem.AllocateZeroed(size(_Enc) as u64) as _Enc*
+e[0] = _Enc {}
+e[0].client = client
+settings := bson.New()
+settings.Open("readConcern").Add("level", "majority").Close()
+settings.Open("writeConcern").Add("w", "majority").Close()
+defer settings.Free()
+e[0].vault = client.DB(database).Coll(collection).With(settings)
+given := providers.handle == null ? bson.Value {} : providers.Get("local.key")
+held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
+defer held.Free()
+if held.len != _KEY_BYTES:
+_say(e, _NO_MASTER)
+else:
+e[0].master = mem.Allocate(_KEY_BYTES as u64) as u8*
+_copy_bytes(e[0].master, held.data as u8*, _KEY_BYTES)
+end
+ret Encryption { handle = e as void* }
 end
 package mongodb
 import mem
@@ -168652,7 +169808,7 @@ _expect(j, ',' as int, "expected , or ]")
 end
 end
 func _is_wrapper(key: str): bool:
-ret key == "$oid" or key == "$symbol" or key == "$numberInt" or key == "$numberLong" or key == "$numberDouble" or key == "$numberDecimal" or key == "$binary" or key == "$code" or key == "$timestamp" or key == "$regularExpression" or key == "$date" or key == "$minKey" or key == "$maxKey" or key == "$undefined"
+ret key == "$oid" or key == "$symbol" or key == "$numberInt" or key == "$numberLong" or key == "$numberDouble" or key == "$numberDecimal" or key == "$binary" or key == "$code" or key == "$timestamp" or key == "$regularExpression" or key == "$date" or key == "$minKey" or key == "$maxKey" or key == "$undefined" or key == "$dbPointer"
 end
 func _object(j &: _Json, h: void*, key: str, keyed: bool, depth: int):
 j.at++
@@ -168819,6 +169975,10 @@ mem.Free(pattern as void*)
 mem.Free(options as void*)
 break
 end
+"$dbPointer":
+_emit_pointer(j, h, key, keyed, v)
+break
+end
 "$minKey":
 _emit_int(h, key, keyed, 255, 0)
 break
@@ -168832,6 +169992,21 @@ _emit_int(h, key, keyed, 6, 0)
 break
 end
 end
+end
+func _emit_pointer(j &: _Json, h: void*, key: str, keyed: bool, v: Value):
+target := v.kind == 3 ? v.Get("$ref") : Value {}
+id := v.kind == 3 ? v.Get("$id") : Value {}
+if target.kind != 2 or id.kind != 7:
+_bad(j, "bad $dbPointer")
+ret
+end
+name := target.AsString()
+defer mem.Free(name as void*)
+b := _begin_any(h, key, keyed, 12)
+if b == null: ret end
+_put_string(b, name)
+_put_oid(b, id.AsObjectId())
+_end(b)
 end
 func _emit_special_double(j &: _Json, h: void*, key: str, keyed: bool, v: Value):
 text := v.AsString()

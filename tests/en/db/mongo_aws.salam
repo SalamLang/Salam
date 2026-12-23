@@ -1,0 +1,301 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import crypto
+import db.mongodb
+import encoding
+import encoding.bson
+import mem
+import net.tcp
+import str
+import sync
+
+if SALAM_OS_WINDOWS:
+    extern:
+        func _putenv_s(name: str, value: str): int
+    end
+else:
+    extern:
+        func setenv(name: str, value: str, overwrite: int): int
+    end
+end
+
+const STS_BODY := "Action=GetCallerIdentity&Version=2011-06-15"
+const DOCUMENT := "{\"AccessKeyId\":\"AKDOC\",\"SecretAccessKey\":\"SKDOC\",\"Token\":\"TKDOC\",\"Expiration\":\"2999-01-02T03:04:05Z\"}"
+
+mut PORT := 0
+mut KEYS_PORT := 0
+mut wg := sync.NewWaitGroup()
+mut secret := "SKTEST"
+mut sts_host := "sts.us-west-2.amazonaws.com"
+mut spoil := false
+mut server_nonce := ""
+mut fetched := 0
+mut region_wanted := "us-west-2"
+mut broken := false
+
+func set_env(name: str, value: str):
+    if SALAM_OS_WINDOWS:
+        _putenv_s(name, value)
+    else:
+        setenv(name, value, 1)
+    end
+end
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func hmac(key: u8*, size: int, message: str, out: u8*):
+    crypto.HmacSha256Raw(key as void*, size, message as void*, message.Len(), out as void*)
+end
+
+func hex(p: u8*, n: int): str:
+    digits := "0123456789abcdef"
+    mut text := ""
+    repeat n in i:
+        text += digits.Substr((p[i] as int) / 16, 1) + digits.Substr((p[i] as int) % 16, 1)
+    end
+    ret text
+end
+
+func expected_signature(date: str, region: str, token: str, names: str): str:
+    mut headers := "content-length:43\ncontent-type:application/x-www-form-urlencoded\nhost:" + sts_host + "\nx-amz-date:" + date + "\n"
+    if token.Len() > 0: headers += "x-amz-security-token:" + token + "\n" end
+    headers += "x-mongodb-gs2-cb-flag:n\nx-mongodb-server-nonce:" + server_nonce + "\n"
+    canonical := "POST\n/\n\n" + headers + "\n" + names + "\n" + crypto.Sha256Hex(STS_BODY)
+    day := date.Substr(0, 8)
+    scope := day + "/" + region + "/sts/aws4_request"
+    text := "AWS4-HMAC-SHA256\n" + date + "\n" + scope + "\n" + crypto.Sha256Hex(canonical)
+    first := "AWS4" + secret
+    one := mem.Allocate(32 as u64) as u8*
+    two := mem.Allocate(32 as u64) as u8*
+    hmac(first as u8*, first.Len(), day, one)
+    hmac(one, 32, region, two)
+    hmac(two, 32, "sts", one)
+    hmac(one, 32, "aws4_request", two)
+    hmac(two, 32, text, one)
+    ret hex(one, 32)
+end
+
+func challenge(request: bson.Doc): bson.Doc:
+    payload := request.Get("payload").AsBinary()
+    first := bson.FromBytes(payload.data, payload.len)
+    nonce := first.Get("r").AsBinary()
+    println "server got saslStart", request.Get("mechanism").AsString(), request.Get("$db").AsString(), nonce.len, first.Get("p").AsInt()
+    salt := mem.AllocateZeroed(64 as u64) as u8*
+    mem.Copy(salt as void*, nonce.data, 32 as u64)
+    if spoil: salt[0] = ((salt[0] as int + 1) % 256) as u8 end
+    server_nonce = encoding.Base64EncodeBytes(salt as void*, 64)
+    answer := bson.New().Add("s", bson.Binary { data = salt as void*, len = 64, subtype = 0 }).Add("h", sts_host)
+    reply := bson.New().Add("conversationId", 1).Add("done", false)
+    reply.Add("payload", bson.Binary { data = answer.Data(), len = answer.Size(), subtype = 0 }).Add("ok", 1.0)
+    ret reply
+end
+
+func judge(request: bson.Doc): bson.Doc:
+    payload := request.Get("payload").AsBinary()
+    proof := bson.FromBytes(payload.data, payload.len)
+    authorization := proof.Get("a").AsString()
+    date := proof.Get("d").AsString()
+    token := proof.Has("t") ? proof.Get("t").AsString() : ""
+    region := region_wanted
+    mut names := "content-length;content-type;host;x-amz-date;"
+    if token.Len() > 0: names += "x-amz-security-token;" end
+    names += "x-mongodb-gs2-cb-flag;x-mongodb-server-nonce"
+    key := secret == "SKDOC" ? "AKDOC" : "AKTEST"
+    wanted := "AWS4-HMAC-SHA256 Credential=" + key + "/" + date.Substr(0, 8) + "/" + region + "/sts/aws4_request, SignedHeaders=" + names + ", Signature=" + expected_signature(date, region, token, names)
+    println "server got saslContinue", region, date.Len(), token, authorization == wanted
+    reply := bson.New().Add("conversationId", 1).Add("done", true)
+    reply.Add("ok", authorization == wanted ? 1.0 : 0.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "hangup": break end
+        mut reply := bson.New()
+        if command == "saslStart":
+            reply = challenge(request)
+        else command == "saslContinue":
+            reply = judge(request)
+        else:
+            if command == "isMaster": reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25) end
+            reply.Add("ok", 1.0)
+        end
+        send(c, get32(header, 4), reply)
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func serve_keys():
+    srv := tcp.Bind(0)
+    KEYS_PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    c := tcp.Accept(srv)
+    _request := tcp.Read(c, 4096)
+    fetched++
+    if broken:
+        tcp.Write(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    else:
+        tcp.Write(c, "HTTP/1.1 200 OK\r\nContent-Length: " + DOCUMENT.Len() + "\r\nConnection: close\r\n\r\n" + DOCUMENT)
+    end
+    tcp.Close(c)
+    tcp.CloseServer(srv)
+end
+
+func address(extra: str): str:
+    ret "mongodb://127.0.0.1:" + PORT + "/?authMechanism=MONGODB-AWS&directConnection=true&serverSelectionTimeoutMS=600" + extra
+end
+
+func attempt():
+    c := mongodb.Connect(address(""))
+    defer c.Close()
+    println c.Ok(), c.Error()
+end
+
+func host(name: str, region: str):
+    sts_host = name
+    region_wanted = region
+    attempt()
+end
+
+func refused(uri: str):
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Error()
+end
+
+func main:
+    refused("mongodb://id:key@localhost/?authMechanism=MONGODB-AWS")
+    refused("mongodb://localhost/?authMechanism=MONGODB-AWS&authSource=admin")
+    refused("mongodb://localhost/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:x")
+
+    set_env("AWS_ACCESS_KEY_ID", "")
+    set_env("AWS_SECRET_ACCESS_KEY", "")
+    set_env("AWS_SESSION_TOKEN", "")
+    set_env("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+    set_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+    set_env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
+    set_env("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+    set_env("AWS_EC2_METADATA_DISABLED", "true")
+
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+
+    attempt()
+
+    set_env("AWS_ACCESS_KEY_ID", "AKTEST")
+    set_env("AWS_SECRET_ACCESS_KEY", "SKTEST")
+    attempt()
+    spoil = true
+    attempt()
+    spoil = false
+    host("sts.amazonaws.com", "us-east-1")
+    host("localhost", "us-east-1")
+    host("example.com", "com")
+    host("sts.us-west-2.amazonaws.com.ch", "us-west-2")
+    host("sts..com", "")
+    host(".amazonaws.com", "")
+    host("sts.amazonaws.", "")
+    host("", "")
+    mut long := "sts.a."
+    repeat 250:
+        long += "a"
+    end
+    host(long, "")
+    sts_host = "sts.us-west-2.amazonaws.com"
+    region_wanted = "us-west-2"
+
+    set_env("AWS_ACCESS_KEY_ID", "")
+    set_env("AWS_SECRET_ACCESS_KEY", "")
+    broken = true
+    sync.Add(wg, 1 as i64)
+    failing := spawn(serve_keys)
+    sync.Wait(wg)
+    set_env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:" + KEYS_PORT + "/creds")
+    attempt()
+    join(failing)
+    broken = false
+    fetched = 0
+    secret = "SKDOC"
+    sync.Add(wg, 1 as i64)
+    keys := spawn(serve_keys)
+    sync.Wait(wg)
+    set_env("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:" + KEYS_PORT + "/creds")
+    held := mongodb.Connect(address(""))
+    println held.Ok(), held.Error()
+    lost := held.RunCommand("admin", bson.New().Add("hangup", 1))
+    lost.Free()
+    println held.Ping(), fetched
+    last := held.RunCommand("admin", bson.New().Add("shutdown", 1))
+    last.Free()
+    held.Close()
+    join(keys)
+    join(t)
+end

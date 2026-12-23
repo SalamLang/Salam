@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb`: using a database, collection, session or bucket after `Client.Close` now fails with `the client is closed` instead of reading freed memory. A closed client keeps a small record for this.
 - Fixes a data race in `encoding.bson`: two threads making their first `ObjectId` at the same moment could both seed the shared state.
 - `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
 - Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
@@ -32,6 +33,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Faster code from the native backend. On x86-64 a value that lives around a loop whose only calls are on a cold path, such as the count and capacity in a `Vector` push loop, is kept in a register. On Linux with Salam's own libc, `strlen` of the same unchanged string is computed once.
 
+- Linux programs that use Salam's own libc (the default) allocate and free blocks of up to 1 KB with about half the instructions while they run one thread. 20 million allocate and free pairs drop from 307 ms to 170 ms with the LLVM backend and from 282 ms to 180 ms with the native one.
+
 - Faster printing. A joined string given to `print` or `println` is written piece by piece again instead of being built first, floats are formatted without a heap allocation, integers and floats with up to four decimals are formatted faster, and the LLVM and native backends finish a short write to stdout. The output is the same.
 
 - Faster number conversion in `conv`: parsing clean decimal input takes one pass, and integers and floats are turned into text with fewer operations. The results and error messages are the same. Printing floats with up to four decimals got faster again.
@@ -45,6 +48,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster `collections.Counter`: `Add` and `AddN` look the key up once instead of twice.
 
 - Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
+
+- `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 

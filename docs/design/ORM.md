@@ -455,10 +455,14 @@ but no MongoDB driver today.
 
 ## 12. Risks
 
-- **Memory.** A list that a handler returns is not freed today, and an ORM makes
-  such a list on every list call. The compiler generates these rows, so it can
-  also derive their free function and hand them over to the API wrapper. This
-  comes before the ORM enters the API starter.
+- **Memory.** The rows a handler returns are not freed: neither the list nor
+  the texts in it. Measured with 40 rows of two texts each, a list or page call
+  keeps about 8.5 kB. A row reader is given a `Session` and nothing else, and
+  Salam has no per-thread storage, so it cannot reach the list the API wrapper
+  frees after a call. Handing the rows over needs either proof at compile time
+  that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
+  section 12) or a rule that a row lives only as long as its call. Until then
+  the ORM stays out of the API starter.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

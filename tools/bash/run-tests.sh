@@ -1739,6 +1739,14 @@ if want db; then
                     fi
                     continue
                     ;;
+                mongolive_balanced)
+                    if [ -z "${SALAM_TEST_MONGODB_BALANCED:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_BALANCED to the loadBalanced=true connection string of a load balancer in front of mongos)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
                 mongolive_auth)
                     if [ -z "${SALAM_TEST_MONGODB_AUTH:-}" ]; then
                         note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_AUTH to the connection string of an administrator of a MongoDB server with authentication)" "db/$lang/$name"

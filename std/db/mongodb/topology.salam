@@ -42,6 +42,7 @@ struct _Server:
     pub authenticated: bool = false
     pub sessions: bool = false
     pub removed: bool = false
+    pub dials: i64 = 0
     pub rtt: i64 = -1
     pub last_write: i64 = 0
     pub last_update: i64 = 0
@@ -91,8 +92,9 @@ func _platform(): str:
 end
 
 func _hello_command(o &: _Options, first: bool): bson.Doc:
-    hello := bson.New().Add("isMaster", 1).Add("helloOk", true)
+    hello := bson.New().Add(o.load_balanced ? "hello" : "isMaster", 1).Add("helloOk", true)
     if not first: ret hello end
+    if o.load_balanced: hello.Add("loadBalanced", true) end
     hello.Open("client")
     if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close() end
     hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.1").Close()
@@ -258,6 +260,13 @@ func _negotiate(c: _Conn*, o &: _Options, reply: bson.Doc):
     end
 end
 
+func _same_link(client: _Client*, server: void*, dials: i64): bool:
+    if not client[0].opts.load_balanced: ret true end
+    s := server as _Server*
+    if s == null or s[0].conn == null: ret false end
+    ret s[0].dials == dials and (s[0].conn as _Conn*)[0].open
+end
+
 func _probe(client: _Client*, s: _Server*):
     s[0].retry_after = sync.NowMs() + _BACKOFF_MS as i64
     fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
@@ -270,7 +279,12 @@ func _probe(client: _Client*, s: _Server*):
             ret
         end
         s[0].conn = dialled as void*
+        s[0].dials++
         s[0].rtt = -1
+    else client[0].opts.load_balanced:
+        s[0].kind = _MONGOS
+        s[0].retry_after = 0
+        ret
     end
     c := s[0].conn as _Conn*
     rawsock.SetTimeout(rawsock.FromFd(c[0].fd), client[0].opts.connect_ms)
@@ -300,6 +314,16 @@ func _probe(client: _Client*, s: _Server*):
     s[0].retry_after = 0
     _describe(s, reply)
     if fresh: _negotiate(c, client[0].opts, reply) end
+    if client[0].opts.load_balanced:
+        if not reply.Has("serviceId"):
+            _fail(s[0].fault, "the server does not support load balancing mode")
+            _forget(s)
+            ret
+        end
+        s[0].kind = _MONGOS
+        s[0].sessions = true
+        ret
+    end
     wanted := client[0].opts.replica_set
     if wanted.Len() > 0 and s[0].set_name != wanted:
         _fail(s[0].fault, s[0].address + " is not a member of replica set " + wanted)

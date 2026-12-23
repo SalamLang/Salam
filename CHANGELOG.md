@@ -333,7 +333,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a `defer mem.Free` on each new string.
+- The help of E345 no longer tells you to call `FreeAll()`, or to free every element in a loop, when the container may also hold string literals or borrowed text: following it freed a literal and the program crashed. It now gives advice for that case that builds and runs: a `str.Clone()` of those elements before `FreeAll()`, or, for a map that also holds numbers, a loop that frees the keys or values followed by `Free()`.
+- Freeing the keys of a `HashMap` in an `each key, _ in m` loop is now accepted by E345 when the values own no memory; before, the error stayed. The help for maps of numbers now shows that loop, and for a map with literals or borrowed text it no longer advises a `defer mem.Free` on each new string, which crashed when the string was made inside a loop.
 - `vm` and `tree` backends: a null written as an argument, as in `system((null as void*) as str)`, reaches `system` as a null pointer again. It arrived as an empty string.
 - JavaScript: a method called through `Ref()` on a `Vector<Vector<T>>` or a `Vector<HashMap<K, V>>`, as in `rows.Ref(0).Push(1)`, no longer stops with a TypeError.
 - The location that a `Vector` panic prints is now kept with atomic loads and stores where the compiler and target provide them (64-bit targets with the LLVM and native backends; not with TinyCC), so threads that index vectors at the same time no longer race on it.

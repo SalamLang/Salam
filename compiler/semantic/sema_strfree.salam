@@ -3046,12 +3046,13 @@ func sf_elem_freed_ref(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int):
     ret false
 end
 
-func sf_loop_elem_freed(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, lnid: int): bool:
-    lname := at.At(a, lnid).name
+func sf_loop_elem_freed(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, blk: int, lname: str
+): bool:
     mut hit := false
-    if str.Len(lname) > 0 and at.At(a, lnid).b != 0:
+    if str.Len(lname) > 0 and blk != 0:
         mut refs := Vector {} as Vector<int>
-        su_collect_refs(a, at.At(a, lnid).b, lname, refs)
+        su_collect_refs(a, blk, lname, refs)
         repeat refs.Len() in i:
             r := refs.Get(i)
             if not hit:
@@ -3078,6 +3079,42 @@ func sf_loop_elem_freed(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, lnid: i
             end
         end
         refs.Free()
+    end
+    ret hit
+end
+
+// 'each k, v in m' is lowered to a loop over m.iter() that binds k and
+// v from the iterator, so the frees are looked for on those bindings. A
+// freed key only counts when the values own no memory of their own.
+func sf_map_each_freed(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, init: int
+): bool:
+    call := sf_recv_call(a, pm, r)
+    if call == 0 or init == 0 or
+        not str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "iter"):
+        ret false
+    end
+    decl := su_parent(pm, call)
+    loop := decl == 0 ? 0 : su_parent(pm, decl)
+    if loop == 0 or at.KindOf(a, loop) != at.AST_FOR or not str.StartsWith(at.At(a, decl).name, "__ei"):
+        ret false
+    end
+    blk := at.At(a, loop).d
+    keys := not sf_ty_owning(s, copy_map_val(s, at.At(a, init).sema_type))
+    mut hit := false
+    repeat at.ChildCount(a, blk) in i:
+        bind := at.Child(a, blk, i)
+        if at.KindOf(a, bind) == at.AST_VAR_DECL and at.At(a, bind).loop_bind:
+            get := at.At(a, bind).a
+            if at.KindOf(a, get) == at.AST_CALL and at.KindOf(a, at.At(a, get).a) == at.AST_MEMBER:
+                part := su_method_key(at.At(a, at.At(a, get).a).name)
+                if str.Equals(part, "value") or (keys and str.Equals(part, "key")):
+                    if sf_loop_elem_freed(s, a, pm, blk, at.At(a, bind).name):
+                        hit = true
+                    end
+                end
+            end
+        end
     end
     ret hit
 end
@@ -3193,9 +3230,11 @@ func sf_scan_container(
             efreed = true
         else sf_temp_elem_freed(s, a, pm, body, r):
             efreed = true
+        else kind == 2 and sf_map_each_freed(s, a, pm, r, init):
+            efreed = true
         end
         if p0 != 0 and at.KindOf(a, p0) == at.AST_EACH and at.At(a, p0).a == r:
-            if sf_loop_elem_freed(s, a, pm, p0):
+            if sf_loop_elem_freed(s, a, pm, at.At(a, p0).b, at.At(a, p0).name):
                 efreed = true
             end
         end
@@ -3245,7 +3284,8 @@ end
 // ownership mode, W344 under --ownership=warn or on. An unconditional
 // FreeAll(), freeing every element by hand in a loop
 // (mem.Free(parts.Get(i) as void*), mem.Free(parts[i] as void*), an each
-// loop that frees its variable, a temporary from Get(i)/parts[i] freed
+// loop that frees its variable (for a map also its key, when the values
+// own no memory), a temporary from Get(i)/parts[i] freed
 // in a loop, or Get(i).Free() in a loop), and handing the container on
 // are all accepted; a FreeAll() in one branch or a single element freed
 // outside a loop does not dispose of the rest, so neither suppresses
@@ -3309,13 +3349,17 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
                 mut help := i18.Tr(
                     "call FreeAll() instead of Free() to release the owned elements too, or free each element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container"
                 )
-                if sc.loose and not sf_freeall_ok(s, a, init, kind):
+                if sc.loose and kind == 2 and not sf_freeall_ok(s, a, init, kind):
                     help = i18.Tr(
-                        "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
+                        "some keys or values may be string literals or borrowed text, and not all of them are heap memory: put a str.Clone() of each of those into the map, then free the owned keys or values in a loop and call Free(), such as 'each key, _ in m: mem.Free(key as void*) end' for str keys, and do not call FreeAll(), or mark the function with @leak when the map is meant to live for the whole run"
                     )
                 else sc.loose:
                     help = i18.Tr(
                         "some elements may be string literals or borrowed text, which crash when freed, so do not free every element as it is: put a str.Clone() of each of those into the container instead, and then call FreeAll()"
+                    )
+                else kind == 2 and not sf_freeall_ok(s, a, init, kind):
+                    help = i18.Tr(
+                        "free the owned keys or values yourself in a loop before Free(), such as 'each key, _ in m: mem.Free(key as void*) end' for str keys or 'each _, value in m: mem.Free(value as void*) end' for str values; FreeAll() is only for a map whose keys and values are all owned heap pointers, and crashes on numbers"
                     )
                 else not sf_freeall_ok(s, a, init, kind):
                     help = i18.Tr(

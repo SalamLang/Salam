@@ -128,16 +128,11 @@ func _write_concern(client: _Client*, command: bson.Doc):
     command.Close()
 end
 
-func _read_concern(client: _Client*, command: bson.Doc):
+func _read_concern(client: _Client*, session: _Session*, command: bson.Doc):
     if command.Has("readConcern"): ret end
-    chosen := _setting(client, "readConcern")
-    if chosen.Exists():
-        command.Add("readConcern", chosen)
-        ret
-    end
-    if client[0].opts.read_concern.Len() > 0:
-        command.Open("readConcern").Add("level", client[0].opts.read_concern).Close()
-    end
+    _causal_read_concern(
+        command, session, _setting(client, "readConcern"), client[0].opts.read_concern
+    )
 end
 
 func _read_preference(client: _Client*, s: _Server*, command: bson.Doc, reading: bool):
@@ -158,16 +153,12 @@ func _read_preference(client: _Client*, s: _Server*, command: bson.Doc, reading:
     command.Add("mode", mode == "primary" ? "primaryPreferred" : mode).Close()
 end
 
-func _session(client: _Client*, command: bson.Doc):
+func _implicit(client: _Client*, command: bson.Doc):
     if client[0].session == null:
         client[0].session = mem.AllocateZeroed(16 as u64) as u8*
-        crypto.RandomBytes(client[0].session as void*, 16)
-        client[0].session[6] = ((client[0].session[6] as int) % 16 + 64) as u8
-        client[0].session[8] = ((client[0].session[8] as int) % 64 + 128) as u8
+        _new_id(client[0].session)
     end
-    command.Open("lsid")
-    command.Add("id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 })
-    command.Close()
+    _lsid(command, client[0].session)
 end
 
 func _changed_role(code: int): bool:
@@ -216,6 +207,68 @@ func _execute(
     count: int,
     raw: bool
 ): bool:
+    session := client[0].active as _Session*
+    done := _dispatch(
+        client, session, db, command, sequence, docs, first, count, raw
+    )
+    if not done and session != null:
+        _copy_fault(session[0].fault, client[0].fault)
+        if _fault_has(session[0].fault, "TransientTransactionError"):
+            session[0].transient = true
+            session[0].pinned = null
+        end
+    end
+    ret done
+end
+
+func _resume(client: _Client*, session: _Session*): bool:
+    if session == null: ret true end
+    if session[0].ended:
+        _fail(client[0].fault, "the session has ended")
+        ret false
+    end
+    if session[0].state == _COMMITTED or session[0].state == _ABORTED:
+        session[0].state = _NO_TRANSACTION
+        session[0].pinned = null
+    end
+    ret true
+end
+
+func _allowed_in_transaction(
+    client: _Client*, session: _Session*, command: bson.Doc, reading: bool
+): bool:
+    if command.Has("writeConcern"):
+        _fail(client[0].fault, "Cannot set write concern after starting a transaction.")
+        ret false
+    end
+    if command.Has("readConcern"):
+        _fail(client[0].fault, "Cannot set read concern after starting a transaction.")
+        ret false
+    end
+    if not reading: ret true end
+    chosen := _option(session, "readPreference")
+    mode := chosen.Exists() ? chosen.AsString() : str.Clone(
+        client[0].opts.read_preference.Len() > 0 ? client[0].opts.read_preference : "primary"
+    )
+    defer mem.Free(mode as void*)
+    if command.Has("$readPreference.mode") or mode != "primary":
+        _fail(client[0].fault, "read preference in a transaction must be primary")
+        ret false
+    end
+    ret true
+end
+
+func _dispatch(
+    client: _Client*,
+    session: _Session*,
+    db: str,
+    command: bson.Doc,
+    sequence: str,
+    docs &: Vector<bson.Doc>,
+    first: int,
+    count: int,
+    raw: bool
+): bool:
     defer command.Free()
     client[0].reply.Free()
     client[0].reply = bson.Doc {}
@@ -230,6 +283,9 @@ func _execute(
     defer mem.Free(name as void*)
     writing := _is_write(name, command)
     reading := _is_read(name, command)
+    if not _resume(client, session): ret false end
+    inside := session != null and
+        (session[0].state == _STARTING or session[0].state == _IN_PROGRESS)
     chosen := _mode(client)
     defer mem.Free(chosen as void*)
     if not _is_mode(chosen):
@@ -239,32 +295,46 @@ func _execute(
     mut asked := ""
     defer _drop(asked)
     mut mode := "primary"
-    if raw and command.Has("$readPreference.mode"):
+    if inside:
+        if not _allowed_in_transaction(
+            client, session, command, reading or raw and name == "find"
+        ):
+            ret false
+        end
+    else raw and command.Has("$readPreference.mode"):
         asked = command.Get("$readPreference.mode").AsString()
         mode = asked
     else not raw and reading:
         mode = chosen
     end
-    tags := reading ? _tags(client) : bson.Value {}
-    staleness := reading ? _staleness(client) : 0
+    tags := reading and not inside ? _tags(client) : bson.Value {}
+    staleness := reading and not inside ? _staleness(client) : 0
     mut first_fault := _Fault {}
     defer _clear_fault(first_fault)
     mut transaction := 0 as i64
     mut attempt := 0
     until attempt < 2:
-        s := _select(client, mode, tags, staleness)
+        s := _target(client, session, mode, tags, staleness)
         if s == null:
             if attempt > 0: _copy_fault(client[0].fault, first_fault) end
+            if inside: _add_label(client[0].fault, "TransientTransactionError") end
             ret false
         end
         c := s[0].conn as _Conn*
         wire := c[0].wire
         mongos := s[0].kind == _MONGOS
+        if inside and (s[0].kind == _STANDALONE or not s[0].sessions):
+            _fail(client[0].fault, "transactions need a replica set or a sharded cluster")
+            ret false
+        end
+        if session != null: session[0].pinned = inside and mongos ? s as void* : null end
         sent := command.Clone()
         defer sent.Free()
-        if not raw:
+        if inside:
+            _read_preference(client, s, sent, false)
+        else not raw:
             if writing: _write_concern(client, sent) end
-            if reading: _read_concern(client, sent) end
+            if reading: _read_concern(client, session, sent) end
             _read_preference(client, s, sent, reading)
         else client[0].opts.direct:
             _read_preference(client, s, sent, false)
@@ -272,26 +342,43 @@ func _execute(
         if client[0].api_version.Len() > 0: sent.Add("apiVersion", client[0].api_version) end
         sessions := s[0].sessions and s[0].kind != _STANDALONE
         mut retryable := false
-        if not raw and writing:
+        if not inside and not raw and writing:
             retryable = client[0].opts.retry_writes and sessions and not _unacknowledged(sent) and
                 _single_target(
                     name, command, docs, first, count
                 )
-        else not raw and (reading or _is_listing(name)):
+        else not inside and not raw and (reading or _is_listing(name)):
             retryable = client[0].opts.retry_reads
         end
         if attempt > 0 and not retryable:
             _copy_fault(client[0].fault, first_fault)
             ret false
         end
-        if retryable and writing:
-            if transaction == 0:
+        if retryable and writing and transaction == 0:
+            if session != null:
+                session[0].number++
+                transaction = session[0].number
+            else:
                 client[0].transaction++
                 transaction = client[0].transaction
             end
-            _session(client, sent)
-            sent.Add("txnNumber", transaction)
         end
+        if session != null:
+            if s[0].sessions and not _unacknowledged(sent): _lsid(sent, session[0].lsid) end
+        else retryable and writing:
+            _implicit(client, sent)
+        end
+        if retryable and writing: sent.Add("txnNumber", transaction) end
+        if inside:
+            sent.Add("txnNumber", session[0].number).Add("autocommit", false)
+            if session[0].state == _STARTING:
+                sent.Add("startTransaction", true)
+                _causal_read_concern(
+                    sent, session, _option(session, "readConcern"), client[0].opts.read_concern
+                )
+            end
+        end
+        _gossip(client, s, sent)
         client[0].reply.Free()
         client[0].reply = bson.Doc {}
         client[0].used = s as void*
@@ -300,14 +387,21 @@ func _execute(
             c, db, sent, sequence, docs, first, count, reply, client[0].fault
         )
         client[0].reply = reply
+        if inside: session[0].state = _IN_PROGRESS end
+        _observe(client, session, reply)
         lost := not delivered and not c[0].open
         if delivered and not client[0].fault.failed: ret true end
         if lost:
             _forget(s)
             client[0].last_scan = 0
+            if session != null: session[0].dirty = true end
         else _changed_role(_server_code(client[0].reply)):
             s[0].kind = _UNKNOWN
             client[0].last_scan = 0
+        end
+        if inside:
+            if not delivered: _add_label(client[0].fault, "TransientTransactionError") end
+            ret false
         end
         if attempt > 0:
             if _labelled(client, "NoWritesPerformed"):
@@ -327,7 +421,13 @@ func _execute(
 end
 
 func _send_to(
-    client: _Client*, server: void*, db: str, command: bson.Doc, revive: bool
+    client: _Client*,
+    server: void*,
+    db: str,
+    command: bson.Doc,
+    session: _Session*,
+    transaction: i64,
+    revive: bool
 ): bool:
     defer command.Free()
     client[0].reply.Free()
@@ -346,10 +446,16 @@ func _send_to(
     end
     if not ready:
         _fail(client[0].fault, "the connection to the server of this cursor was lost")
+        if transaction > 0: _add_label(client[0].fault, "TransientTransactionError") end
         ret false
     end
     c := s[0].conn as _Conn*
     if client[0].api_version.Len() > 0: command.Add("apiVersion", client[0].api_version) end
+    if session != null:
+        _lsid(command, session[0].lsid)
+        if transaction > 0: command.Add("txnNumber", transaction).Add("autocommit", false) end
+    end
+    _gossip(client, s, command)
     mut empty := _no_docs()
     defer empty.Free()
     mut reply := bson.Doc {}
@@ -357,6 +463,11 @@ func _send_to(
         c, db, command, "", empty, 0, 0, reply, client[0].fault
     )
     client[0].reply = reply
+    _observe(client, session, reply)
+    if not delivered:
+        if transaction > 0: _add_label(client[0].fault, "TransientTransactionError") end
+        if session != null: session[0].dirty = true end
+    end
     if not delivered and not c[0].open:
         _forget(s)
         client[0].last_scan = 0

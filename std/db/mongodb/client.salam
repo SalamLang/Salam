@@ -24,6 +24,7 @@ struct _Ns:
     pub coll: str = ""
     pub settings: bson.Doc = bson.Doc {}
     pub signature: str = ""
+    pub session: void* = null
 end
 
 struct _Client:
@@ -37,6 +38,9 @@ struct _Client:
     pub settings: bson.Doc = bson.Doc {}
     pub used: void* = null
     pub session: u8* = null
+    pub sessions: Vector<void*> = Vector {} as Vector<void*>
+    pub active: void* = null
+    pub cluster: bson.Doc = bson.Doc {}
     pub transaction: i64 = 0
     pub max_election: str = ""
     pub max_set: i64 = -1
@@ -114,7 +118,7 @@ pub struct Client:
     @en "DB"
     @fa "پایگاه"
     pub func DB(name: str): Database:
-        ret Database { handle = _cell(this.handle as _Client*, name, "", bson.Doc {}) }
+        ret Database { handle = _cell(this.handle as _Client*, name, "", bson.Doc {}, null) }
     end
 
     @en "DefaultDB"
@@ -123,7 +127,7 @@ pub struct Client:
         client := this.handle as _Client*
         mut name := client[0].opts.database
         if name.Len() == 0: name = "test" end
-        ret Database { handle = _cell(client, name, "", bson.Doc {}) }
+        ret Database { handle = _cell(client, name, "", bson.Doc {}, null) }
     end
 
     @en "ListDatabaseNames"
@@ -159,26 +163,24 @@ pub struct Client:
         ret out
     end
 
+    @en "StartSession"
+    @fa "آغاز نشست"
+    pub func StartSession(): Session:
+        ret _start_session(this.handle as _Client*, bson.Doc {})
+    end
+
+    @en "StartSession"
+    @fa "آغاز نشست"
+    pub func StartSession(options: bson.Doc): Session:
+        ret _start_session(this.handle as _Client*, options)
+    end
+
     @en "Close"
     @fa "بستن"
     pub func Close():
         client := this.handle as _Client*
         if client == null: ret end
-        if client[0].session != null and client[0].used != null:
-            goodbye := bson.New()
-            goodbye.OpenArray("endSessions").OpenItem()
-            goodbye.Add(
-                "id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 }
-            )
-            goodbye.Close().Close()
-            last := client[0].used as _Server*
-            if last[0].conn != null:
-                rawsock.SetTimeout(rawsock.FromFd((last[0].conn as _Conn*)[0].fd), 1000)
-            end
-            _sent := _send_to(
-                client, client[0].used, "admin", goodbye, false
-            )
-        end
+        _end_all_sessions(client)
         each p in client[0].servers:
             _free_server(p as _Server*)
         end
@@ -192,6 +194,11 @@ pub struct Client:
             mem.Free(p)
         end
         client[0].names.Free()
+        each p in client[0].sessions:
+            _free_session(p as _Session*)
+        end
+        client[0].sessions.Free()
+        client[0].cluster.Free()
         client[0].opts.hosts.Free()
         client[0].opts.tags.Free()
         client[0].opts.tag_sets.Free()
@@ -204,6 +211,35 @@ pub struct Client:
         mem.Free(this.handle)
         this.handle = null
     end
+end
+
+func _end_all_sessions(client: _Client*):
+    each p in client[0].sessions:
+        s := p as _Session*
+        if s[0].state == _IN_PROGRESS: _done := _abort(s) end
+    end
+    if client[0].session == null and client[0].sessions.Len() == 0: ret end
+    server := _root(client)[0].used
+    if server == null or (server as _Server*)[0].conn == null: ret end
+    goodbye := bson.New()
+    goodbye.OpenArray("endSessions")
+    if client[0].session != null:
+        goodbye.OpenItem()
+        goodbye.Add("id", bson.Binary { data = client[0].session as void*, len = 16, subtype = 4 })
+        goodbye.Close()
+    end
+    each p in client[0].sessions:
+        s := p as _Session*
+        goodbye.OpenItem()
+        goodbye.Add("id", bson.Binary { data = s[0].lsid as void*, len = 16, subtype = 4 })
+        goodbye.Close()
+    end
+    goodbye.Close()
+    conn := (server as _Server*)[0].conn as _Conn*
+    rawsock.SetTimeout(rawsock.FromFd(conn[0].fd), 1000)
+    _sent := _send_to(
+        client, server, "admin", goodbye, null, 0, false
+    )
 end
 
 func _usable(client: _Client*, document: bson.Doc, what: str): bool:
@@ -252,21 +288,26 @@ end
 
 func _root(client: _Client*): _Client*:
     client[0].settings = bson.Doc {}
+    client[0].active = null
     ret client
 end
 
 func _client_of(ns: _Ns*): _Client*:
     client := ns[0].client as _Client*
     client[0].settings = ns[0].settings
+    client[0].active = ns[0].session
     ret client
 end
 
-func _cell(client: _Client*, db: str, coll: str, settings: bson.Doc): void*:
+func _cell(
+    client: _Client*, db: str, coll: str, settings: bson.Doc, session: void*
+): void*:
     mut signature := ""
     if settings.handle != null: signature = settings.ToCanonicalJson() end
     each p in client[0].names:
         known := p as _Ns*
-        if known[0].db == db and known[0].coll == coll and known[0].signature == signature:
+        if known[0].db == db and known[0].coll == coll and known[0].signature == signature and
+            known[0].session == session:
             _drop(signature)
             ret p
         end
@@ -274,6 +315,7 @@ func _cell(client: _Client*, db: str, coll: str, settings: bson.Doc): void*:
     ns := mem.AllocateZeroed(size(_Ns) as u64) as _Ns*
     ns[0] = _Ns { client = client as void*, db = _keep(db), coll = _keep(coll) }
     ns[0].signature = signature
+    ns[0].session = session
     if settings.handle != null: ns[0].settings = settings.Clone() end
     client[0].names.Push(ns as void*)
     ret ns as void*

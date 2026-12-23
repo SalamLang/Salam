@@ -429,7 +429,8 @@ and run `salam migrate up`.
   default is not noticed.
 - An enum is written as `VARCHAR` of its longest case on PostgreSQL and MySQL.
 - Before writing, the SQL is applied to the catalog: a second `diff` must find
-  nothing, and the down file must restore the old shape.
+  nothing, and a down file, when there is one, must restore the old shape. A
+  change that cannot be undone gets no down file.
 - Hand written triggers, views and data fixes stay as they are.
 
 `orm.Migrate` (not written yet) applies the migrations that were embedded at build time, so a

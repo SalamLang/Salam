@@ -49,7 +49,9 @@ done
 echo "== refused"
 sed -i.bak 's/pub age: int = 18/pub age: str = "18"/' sqlite/models/user.salam
 diff_run retype sqlite
-sed -i.bak 's/pub age: str = "18"/pub age: int = 18/; s/pub views: i64? = null/pub views: i64? = null\n    pub words: int = 0\n    pub slug: str/' sqlite/models/user.salam
+sed -i.bak 's/pub age: str = "18"/pub age: int = 18/; s/pub views: i64? = null/pub views: i64? = null\
+    pub words: int = 0\
+    pub slug: str/' sqlite/models/user.salam
 diff_run slug sqlite
 ls sqlite/migrations
 
@@ -58,3 +60,51 @@ printf 'CREATE TABLE "old_logs" ("id" INTEGER PRIMARY KEY);\n' >postgres/migrati
 diff_run keep postgres
 diff_run gone postgres --drop-table=old_logs
 show postgres/migrations/005_gone.sql
+
+models() {
+    mkdir -p "$1/models"
+    printf '[db]\ndialect = "%s"\n' "$2" >"$1/salam.toml"
+    printf 'include models "models/all.salam"\n\nfunc main:\n    a := models.Node {}\n    b := models.Leaf {}\n    println a.id, b.id\nend\n' >"$1/main.salam"
+    {
+        printf 'package models\n\n'
+        printf 'pub struct %s:\n    table = "%s"\n    pub id: int = 0\n%s\nend\n\n' Node nodes "$3" Leaf leaves "$4"
+    } >"$1/models/all.salam"
+}
+
+nl='
+'
+for dialect in postgres mysql sqlite; do
+    echo "== edges $dialect"
+    d="edge_$dialect"
+    one="    pub leaf: int? = null${nl}    pub tag: int? = null${nl}    references(leaf, Leaf)${nl}    index(tag)"
+    two="    pub node: int? = null${nl}    references(node, Node, \"cascade\")"
+    models "$d" "$dialect" "$one" "$two"
+    diff_run init "$d"
+    show "$d"/migrations/001_init.down.sql
+    two="    pub node: int? = null${nl}    references(node, Node, \"set null\")"
+    one="    pub leaf: int? = null${nl}    references(leaf, Leaf)"
+    models "$d" "$dialect" "$one" "$two"
+    diff_run action "$d" --allow-drop
+    cat "$d"/migrations/002_action.sql 2>/dev/null
+    models "$d" "$dialect" "$one" "    pub node: int? = null"
+    diff_run unlink "$d"
+    cat "$d"/migrations/00*_unlink.sql 2>/dev/null
+done
+
+echo "== rename and require"
+models ren postgres "    pub bio: str? = null" "    pub n: int = 0"
+diff_run init ren
+models ren postgres "    pub about: str = \"\"${nl}    was(about, \"bio\")" "    pub n: int = 0"
+diff_run about ren
+show ren/migrations/002_about.sql ren/migrations/002_about.down.sql
+
+echo "== bad history"
+printf 'SELECT 1;\n' >ren/migrations/schema.sql
+diff_run bad ren
+
+echo "== indexed column"
+models idx sqlite "    pub tag: int? = null${nl}    index(tag)" "    pub n: int = 0"
+diff_run init idx
+models idx sqlite "    pub other: int? = null" "    pub n: int = 0"
+diff_run drop idx --allow-drop
+show idx/migrations/002_drop.sql idx/migrations/002_drop.down.sql

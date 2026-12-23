@@ -313,15 +313,18 @@ func diff_column_sql(dialect: int, t: DiffTable, c: DiffColumn, inline_key: bool
     ret line
 end
 
-func diff_link_sql(dialect: int, table: str, link: DiffLink): str:
-    mine := diff_join(link.columns)
-    mut t := "CONSTRAINT " + diff_q(dialect, diff_index_name("fk_", table, mine))
+func diff_named_link(dialect: int, name: str, link: DiffLink): str:
+    mut t := "CONSTRAINT " + diff_q(dialect, name)
     t += " FOREIGN KEY (" + diff_list(dialect, str.Join(link.columns, ",")) + ") REFERENCES "
     t += diff_q(dialect, link.table) + " (" + diff_list(dialect, str.Join(link.targets, ",")) + ")"
     if link.action.Len() > 0:
         t += " ON DELETE " + link.action.Upper()
     end
     ret t
+end
+
+func diff_link_sql(dialect: int, table: str, link: DiffLink): str:
+    ret diff_named_link(dialect, diff_index_name("fk_", table, diff_join(link.columns)), link)
 end
 
 func diff_create_index(dialect: int, table: str, joined: str, unique: bool): str:
@@ -335,6 +338,11 @@ func diff_drop_index(dialect: int, table: str, name: str): str:
         ret "DROP INDEX " + diff_q(dialect, name) + " ON " + diff_q(dialect, table)
     end
     ret "DROP INDEX " + diff_q(dialect, name)
+end
+
+func diff_restore_index(dialect: int, table: str, ix: sql.Index): str:
+    ret (ix.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") + diff_q(dialect, ix.name) +
+        " ON " + diff_q(dialect, table) + " (" + diff_list(dialect, str.Join(ix.columns, ",")) + ")"
 end
 
 func diff_step(p &: DiffPlan, up: str, down: str):
@@ -356,7 +364,18 @@ func diff_refuse(p &: DiffPlan, table: str, what: str):
     )
 end
 
-func diff_create(p &: DiffPlan, t: DiffTable, made: Vector<str>, later &: Vector<str>):
+func diff_drop_link(dialect: int, table: str, name: str): str:
+    ret "ALTER TABLE " + diff_q(dialect, table) +
+        (dialect == sql.MYSQL ? " DROP FOREIGN KEY " : " DROP CONSTRAINT ") + diff_q(dialect, name)
+end
+
+func diff_create(
+    p &: DiffPlan,
+    t: DiffTable,
+    made: Vector<str>,
+    later &: Vector<str>,
+    undo &: Vector<str>
+):
     d := t.dialect
     mut lines := Vector {} as Vector<str>
     defer lines.Free()
@@ -379,6 +398,7 @@ func diff_create(p &: DiffPlan, t: DiffTable, made: Vector<str>, later &: Vector
             lines.Push(diff_link_sql(d, t.name, link))
         else:
             later.Push("ALTER TABLE " + diff_q(d, t.name) + " ADD " + diff_link_sql(d, t.name, link))
+            undo.Push(diff_drop_link(d, t.name, diff_index_name("fk_", t.name, diff_join(link.columns))))
         end
     end
     diff_step(
@@ -498,6 +518,17 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
     end
     mut renamed := Vector {} as Vector<str>
     defer renamed.Free()
+    each c in t.columns:
+        if diff_find_column(old, c.name) < 0 and c.was.Len() > 0:
+            was_at := diff_find_column(old, c.was)
+            if was_at >= 0:
+                renamed.Push(old.columns.Get(was_at).name.Lower() + "," + c.name.Lower())
+            end
+        end
+    end
+    diff_unlink(p, t, old, renamed)
+    mut gone := Vector {} as Vector<str>
+    defer gone.Free()
     mut kept := Vector {} as Vector<str>
     defer kept.Free()
     each c in t.columns:
@@ -511,12 +542,14 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
                     table + " RENAME COLUMN " + diff_q(d, prev) + " TO " + diff_q(d, c.name),
                     table + " RENAME COLUMN " + diff_q(d, c.name) + " TO " + diff_q(d, prev)
                 )
-                renamed.Push(prev.Lower() + "," + c.name.Lower())
             end
         end
         if at_i >= 0:
-            col := old.columns.Get(at_i)
+            mut col := old.columns.Get(at_i)
             kept.Push(col.name.Lower())
+            if not str.Equals(col.name.Lower(), c.name.Lower()):
+                col.name = c.name.Copy()
+            end
             diff_alter_column(p, t, c, col)
             continue
         end
@@ -600,10 +633,20 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
             indexes.Free()
             continue
         end
-        if d == sql.SQLITE:
-            each ix in indexes:
-                p.up.Push(diff_drop_index(d, old.name, ix))
-                p.one_way = true
+        each ix in old.indexes:
+            mut held := false
+            each name in indexes:
+                if str.Equals(name, ix.name):
+                    held = true
+                end
+            end
+            if held:
+                gone.Push(ix.name.Lower())
+                diff_step(
+                    p,
+                    diff_drop_index(d, old.name, ix.name),
+                    diff_restore_index(d, old.name, ix)
+                )
             end
         end
         indexes.Free()
@@ -615,7 +658,7 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
         )
     end
 
-    diff_indexes(p, t, old, renamed)
+    diff_indexes(p, t, old, renamed, gone)
     diff_links(p, t, old, renamed)
 end
 
@@ -635,14 +678,26 @@ func diff_renamed(joined: str, renamed: Vector<str>): str:
     ret t
 end
 
-func diff_indexes(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str>):
+func diff_indexes(
+    p &: DiffPlan,
+    t: DiffTable,
+    old: sql.Table,
+    renamed: Vector<str>,
+    gone: Vector<str>
+):
     d := t.dialect
     mut have := Vector {} as Vector<str>
     defer have.Free()
     mut unique_have := Vector {} as Vector<str>
     defer unique_have.Free()
     each ix in old.indexes:
-        if ix.partial or ix.expression:
+        mut dropped := false
+        each name in gone:
+            if str.Equals(name, ix.name.Lower()):
+                dropped = true
+            end
+        end
+        if dropped or ix.partial or ix.expression:
             continue
         end
         cols := diff_renamed(diff_join(ix.columns), renamed)
@@ -706,30 +761,83 @@ func diff_indexes(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<s
     end
 end
 
+func diff_same_link(
+    link: DiffLink, fk: sql.ForeignKey, renamed: Vector<str>
+): bool:
+    if not str.Equals(diff_renamed(diff_join(fk.columns), renamed), diff_join(link.columns)):
+        ret false
+    end
+    if not str.Equals(fk.table.Lower(), link.table.Lower()) or
+        not str.Equals(fk.on_delete.Lower(), link.action.Lower()):
+        ret false
+    end
+    ret fk.ref_columns.Len() == 0 or
+        str.Equals(diff_join(fk.ref_columns), diff_join(link.targets))
+end
+
+func diff_unlink(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str>):
+    d := t.dialect
+    each fk in old.foreign_keys:
+        mine := diff_renamed(diff_join(fk.columns), renamed)
+        mut kept := false
+        mut replaced := false
+        each link in t.links:
+            if diff_same_link(link, fk, renamed):
+                kept = true
+            else str.Equals(diff_join(link.columns), mine):
+                replaced = true
+            end
+        end
+        ours := str.StartsWith(fk.name.Lower(), "fk_" + old.name.Lower() + "_")
+        if kept or (not replaced and not ours):
+            continue
+        end
+        if d == sql.SQLITE or fk.name.Len() == 0:
+            diff_refuse(p, t.name, i18.Tr("a new, changed or removed foreign key"))
+            continue
+        end
+        mut back := DiffLink { table = fk.table.Copy(), action = fk.on_delete.Copy() }
+        each c in fk.columns:
+            back.columns.Push(c.Copy())
+        end
+        each c in fk.ref_columns:
+            back.targets.Push(c.Copy())
+        end
+        diff_step(
+            p,
+            diff_drop_link(d, old.name, fk.name),
+            "ALTER TABLE " + diff_q(d, old.name) + " ADD " +
+                diff_named_link(d, fk.name, back)
+        )
+    end
+end
+
 func diff_links(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str>):
     d := t.dialect
     each link in t.links:
         mine := diff_join(link.columns)
         mut found := false
+        mut changed := false
         each fk in old.foreign_keys:
-            if str.Equals(diff_renamed(diff_join(fk.columns), renamed), mine) and
-                str.Equals(fk.table.Lower(), link.table.Lower()) and
-                str.Equals(fk.on_delete.Lower(), link.action.Lower()):
+            if diff_same_link(link, fk, renamed):
                 found = true
+            else str.Equals(diff_renamed(diff_join(fk.columns), renamed), mine):
+                changed = true
             end
         end
         if found:
             continue
         end
         if d == sql.SQLITE:
-            diff_refuse(p, t.name, i18.Tr("a new or changed foreign key"))
+            if not changed:
+                diff_refuse(p, t.name, i18.Tr("a new, changed or removed foreign key"))
+            end
             continue
         end
-        name := diff_index_name("fk_", old.name, mine)
-        drop := "ALTER TABLE " + diff_q(d, old.name) +
-            (d == sql.MYSQL ? " DROP FOREIGN KEY " : " DROP CONSTRAINT ") + diff_q(d, name)
         diff_step(
-            p, "ALTER TABLE " + diff_q(d, old.name) + " ADD " + diff_link_sql(d, old.name, link), drop
+            p,
+            "ALTER TABLE " + diff_q(d, old.name) + " ADD " + diff_link_sql(d, old.name, link),
+            diff_drop_link(d, old.name, diff_index_name("fk_", old.name, mine))
         )
     end
 end
@@ -801,13 +909,18 @@ func diff_plan(
     diff_order(tables, fresh, order)
     mut later := Vector {} as Vector<str>
     defer later.Free()
+    mut undo := Vector {} as Vector<str>
+    defer undo.Free()
     each i in order:
         t := tables.Get(i)
-        diff_create(p, t, made, later)
+        diff_create(p, t, made, later, undo)
         made.Push(t.name.Lower())
     end
     each line in later:
         p.up.Push(line)
+    end
+    each line in undo:
+        p.down.Insert(0, line.Copy())
     end
     each t in tables:
         tid := model_db_table(cat, t.name)
@@ -896,6 +1009,25 @@ func diff_catalog(root: str, dialect: int, cat &: sql.Catalog, errors &: Vector<
             continue
         end
         number := model_migration_number(e)
+        if number <= 0:
+            errors.Push(
+                co.Format1(
+                    i18.Tr("'migrations/%s' is not named like 001_name.sql"), co.ArgStr(e)
+                )
+            )
+            continue
+        end
+        repeat numbers.Len() in k:
+            if numbers.Get(k) == number:
+                errors.Push(
+                    co.Format2(
+                        i18.Tr("'%s' and '%s' have the same number"),
+                        co.ArgStr(files.Get(k)),
+                        co.ArgStr(e)
+                    )
+                )
+            end
+        end
         mut at_i := files.Len()
         until at_i > 0 and numbers.Get(at_i - 1) > number:
             at_i--

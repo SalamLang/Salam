@@ -89,6 +89,10 @@ if [ "${1:-}" = "--worker" ]; then
         cerrs=$(chk_errors "$jobdir/c.err")
         [ -z "$cerrs" ] || got="$got
 $cerrs"
+        case " $cflags " in
+            *" --memory "*) got="$got
+$(tr -d '\r' <"$jobdir/c.out")" ;;
+        esac
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
         if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then
@@ -1653,7 +1657,7 @@ if want general; then
                 ;;
             esac
             case "$name" in
-            ref_field_place | vector_ref_nested)
+            ref_field_place | vector_ref_nested | param_shadow_local)
                 add_job build "general/$lang/$name/c" "$f" "$lang" "$exp" "--backend=c"
                 add_job exec "general/$lang/$name/interp" "$f" "$lang" "$exp"
                 if command -v node >/dev/null 2>&1; then

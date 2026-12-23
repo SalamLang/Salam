@@ -107720,6 +107720,7 @@ pub max_election: str = ""
 pub max_set: i64 = -1
 pub last_scan: i64 = 0
 pub await_ms: int = 0
+pub srv_next: i64 = 0
 end
 @en "Client"
 @fa "کارخواه"
@@ -107871,6 +107872,11 @@ end
 client[0].pool.Free()
 client[0].cluster.Free()
 client[0].opts.hosts.Free()
+client[0].opts.compressors.Free()
+_drop(client[0].opts.srv_name)
+_drop(client[0].opts.srv_service)
+_drop(client[0].opts.srv_suffix)
+_drop(client[0].opts.srv_server)
 client[0].opts.tags.Free()
 client[0].opts.tag_sets.Free()
 client[0].reply.Free()
@@ -108015,6 +108021,7 @@ client := mem.AllocateZeroed(size(_Client) as u64) as _Client*
 client[0] = _Client {}
 mut problem := ""
 _parse_uri(uri, client[0].opts, problem)
+client[0].srv_next = sync.NowMs() + _rescan_wait(client[0].opts.srv_ttl)
 if problem.Len() > 0:
 _fail(client[0].fault, problem)
 _fail(client[0].invalid, problem)
@@ -108681,6 +108688,214 @@ ret false
 end
 _inspect(reply, f)
 ret true
+end
+package mongodb
+import mem
+import str
+import compress
+const _SNAPPY := 1
+const _ZLIB := 2
+const _ZSTD := 3
+const _SNAPPY_SLOTS := 16384
+func _compressor_id(name: str): int:
+if name == "snappy": ret _SNAPPY end
+if name == "zlib": ret _ZLIB end
+if name == "zstd": ret _ZSTD end
+ret 0
+end
+func _compressor_name(id: int): str:
+if id == _SNAPPY: ret "snappy" end
+if id == _ZLIB: ret "zlib" end
+if id == _ZSTD: ret "zstd" end
+ret ""
+end
+func _compressible(command: str): bool:
+name := str.Lower(command)
+defer mem.Free(name as void*)
+switch name:
+"hello", "ismaster", "saslstart", "saslcontinue", "getnonce", "authenticate", "createuser", "updateuser", "copydbsaslstart", "copydbgetnonce", "copydb":
+ret false
+end
+end
+ret true
+end
+func _zlib_pack(p: void*, n: int): compress.ByteBuf:
+mut body := compress.RawDeflate(p, n)
+mut out := compress.NewByteBufCap(body.len + 6)
+compress.BufPush(out, 120)
+compress.BufPush(out, 156)
+compress.BufPushBuf(out, body)
+compress.BufPushU32(out, compress.Adler32(p, n) as int)
+compress.BufFree(body)
+ret out
+end
+func _zlib_unpack(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
+ok = false
+if n < 6: ret compress.NewByteBuf() end
+method := p[0] as int
+flags := p[1] as int
+if (method & 15) != 8 or (method * 256 + flags) % 31 != 0 or (flags & 32) != 0:
+ret compress.NewByteBuf()
+end
+mut inflated := false
+out := compress.RawInflateMax((p as i64 + 2) as void*, n - 6, size, size, inflated)
+if not inflated or out.len != size: ret out end
+mut sum := 0 as u32
+repeat 4 in i:
+sum = (sum << 8) | (p[n - 4 + i] as u32)
+end
+ok = sum == compress.Adler32(out.data, out.len)
+ret out
+end
+func _snappy_hash(p: u8*, at: int): int:
+v := (p[at] as u32) | ((p[at + 1] as u32) << 8) | ((p[at + 2] as u32) << 16) | ((p[at + 3] as u32) << 24)
+ret (((v * (506832829 as u32)) >> 18) as int) & (_SNAPPY_SLOTS - 1)
+end
+func _snappy_literal(out &: compress.ByteBuf, p: u8*, start: int, length: int):
+if length <= 0: ret end
+rest := length - 1
+if rest < 60:
+compress.BufPush(out, rest << 2)
+else:
+mut extra := 1
+until extra < 4 and (rest >> (8 * extra)) != 0:
+extra++
+end
+compress.BufPush(out, (59 + extra) << 2)
+repeat extra in i:
+compress.BufPush(out, (rest >> (8 * i)) & 255)
+end
+end
+compress.BufPushBytes(out, (p as i64 + start) as void*, length)
+end
+func _snappy_copy(out &: compress.ByteBuf, offset: int, length: int):
+mut left := length
+until left > 0:
+mut step := left
+if step > 64: step = left - 64 < 4 ? 60 : 64 end
+compress.BufPush(out, 2 | ((step - 1) << 2))
+compress.BufPush(out, offset & 255)
+compress.BufPush(out, (offset >> 8) & 255)
+left -= step
+end
+end
+func _snappy_pack(data: void*, n: int): compress.ByteBuf:
+p := data as u8*
+mut out := compress.NewByteBufCap(n / 2 + 16)
+mut size := n
+until size >= 128:
+compress.BufPush(out, (size & 127) | 128)
+size >>= 7
+end
+compress.BufPush(out, size)
+table := mem.AllocateZeroed((_SNAPPY_SLOTS * 4) as u64) as int*
+defer mem.Free(table as void*)
+mut at := 0
+mut pending := 0
+until at + 4 <= n:
+slot := _snappy_hash(p, at)
+found := table[slot] - 1
+table[slot] = at + 1
+mut length := 0
+if found >= 0 and at - found < 65536:
+until at + length < n and p[found + length] == p[at + length]:
+length++
+end
+end
+if length >= 4:
+_snappy_literal(out, p, pending, at - pending)
+_snappy_copy(out, at - found, length)
+at += length
+pending = at
+else:
+at++
+end
+end
+_snappy_literal(out, p, pending, n - pending)
+ret out
+end
+func _little(p: u8*, at: int, count: int): i64:
+mut v := 0 as i64
+repeat count in i:
+v |= ((p[at + i] as i64) << (8 * i))
+end
+ret v
+end
+func _snappy_unpack(data: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
+ok = false
+mut at := 0
+mut length := 0 as i64
+mut shift := 0
+mut more := true
+until more:
+if at >= n or shift > 28: ret compress.NewByteBuf() end
+b := data[at] as int
+at++
+length |= (((b & 127) as i64) << shift)
+shift += 7
+more = (b & 128) != 0
+end
+if length != size as i64 or length > (n as i64) * 64 + 64: ret compress.NewByteBuf() end
+mut out := compress.NewByteBufCap(size)
+until at < n:
+tag := data[at] as int
+at++
+kind := tag & 3
+mut count := 0 as i64
+mut offset := 0 as i64
+if kind == 0:
+count = (tag >> 2) as i64
+if count >= 60:
+extra := (count - 59) as int
+if at + extra > n: ret out end
+count = _little(data, at, extra)
+at += extra
+end
+count++
+if count > (n - at) as i64 or count > (size - out.len) as i64: ret out end
+compress.BufPushBytes(out, (data as i64 + at) as void*, count as int)
+at += count as int
+else:
+mut extra := 4
+if kind == 1: extra = 1 end
+if kind == 2: extra = 2 end
+if at + extra > n: ret out end
+if kind == 1:
+count = (((tag >> 2) & 7) + 4) as i64
+offset = (((tag >> 5) << 8) | (data[at] as int)) as i64
+else:
+count = ((tag >> 2) + 1) as i64
+offset = _little(data, at, extra)
+end
+at += extra
+if offset == 0 or offset > out.len as i64 or count > (size - out.len) as i64:
+ret out
+end
+repeat count as int:
+compress.BufPush(out, compress.BufGet(out, out.len - offset as int))
+end
+end
+end
+ok = out.len == size
+ret out
+end
+func _pack(id: int, p: void*, n: int): compress.ByteBuf:
+if id == _SNAPPY: ret _snappy_pack(p, n) end
+if id == _ZLIB: ret _zlib_pack(p, n) end
+ret compress.ZstdCompress(p, n)
+end
+func _unpack(id: int, p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
+if id == _SNAPPY: ret _snappy_unpack(p, n, size, ok) end
+if id == _ZLIB: ret _zlib_unpack(p, n, size, ok) end
+if id == _ZSTD:
+out := compress.ZstdDecompressMax(p as void*, n, size, ok)
+if out.len != size: ok = false end
+ret out
+end
+ok = id == 0 and n == size
+mut plain := compress.NewByteBufCap(n)
+if ok: compress.BufPushBytes(plain, p as void*, n) end
+ret plain
 end
 package mongodb
 import mem
@@ -110669,6 +110884,354 @@ end
 package mongodb
 import mem
 import str
+import crypto
+import sync
+import net.dns
+const _DNS_WAIT_MS := 3000
+const _SRV_RESCAN_MS := 60000
+const _RESCAN_WAIT_MS := 1000
+const _RESCAN_BUDGET_MS := 2000
+func _drop_records(records &: dns.Records):
+each record in records.items:
+_drop(record.name)
+_drop(record.data)
+end
+records.items.Free()
+end
+func _drop_message(message &: dns.Message):
+each question in message.questions.items:
+_drop(question.name)
+end
+message.questions.items.Free()
+_drop_records(message.answers)
+_drop_records(message.authorities)
+_drop_records(message.extras)
+end
+func _ask_dns(
+server: str, name: str, qtype: int, rescan: bool, answer &: dns.Message, problem &: str
+): bool:
+mut servers := Vector {} as Vector<str>
+if server.Len() > 0:
+servers.Push(str.Clone(server))
+else:
+servers = dns.DefaultServers()
+end
+mut why := "no answer from the DNS server"
+mut found := false
+rounds := rescan ? 1 : 2
+wait := rescan ? _RESCAN_WAIT_MS : _DNS_WAIT_MS
+started := sync.NowMs()
+repeat rounds:
+each one in servers:
+left := (_RESCAN_BUDGET_MS as i64) - (sync.NowMs() - started)
+if not found and (not rescan or left > 0):
+allowed := rescan and left < wait as i64 ? left as int : wait
+mut reply := dns.QueryServer(one, name, qtype, allowed)
+if reply.qr and not reply.tc and (reply.rcode == 0 or reply.rcode == 3):
+answer = reply
+found = true
+else:
+if reply.qr: why = reply.tc ? "the DNS answer was cut off" : "the DNS server failed" end
+_drop_message(reply)
+end
+end
+end
+end
+each one in servers:
+_drop(one)
+end
+servers.Free()
+if not found: problem = "DNS lookup of " + name + " failed: " + why end
+ret found
+end
+func _normal_name(name: str): str:
+lower := str.Lower(name)
+if not str.EndsWith(lower, "."): ret lower end
+defer _drop(lower)
+ret lower.Substr(0, lower.Len() - 1)
+end
+func _is_host_label(label: str): bool:
+if label.Len() == 0 or label.Len() > 63: ret false end
+bytes := label as u8*
+repeat label.Len() in i:
+c := bytes[i] as int
+letter := c >= 97 and c <= 122
+digit := c >= 48 and c <= 57
+if not letter and not digit and c != 45 and c != 95: ret false end
+end
+ret true
+end
+func _is_host_name(name: str): bool:
+if name.Len() == 0 or name.Len() > 253: ret false end
+mut labels := name.Split(".")
+mut good := true
+each label in labels:
+if not _is_host_label(label): good = false end
+end
+labels.FreeAll()
+ret good
+end
+func _label_count(name: str): int:
+mut labels := name.Split(".")
+count := labels.Len()
+labels.FreeAll()
+ret count
+end
+func _srv_suffix(o &: _Options, host: str, problem &: str): str:
+if o.srv_suffix.Len() > 0:
+lower := str.Lower(o.srv_suffix)
+defer _drop(lower)
+bytes := lower as u8*
+mut first := 0
+mut last := lower.Len()
+until first < last and bytes[first] == 46 as u8:
+first++
+end
+until last > first and bytes[last - 1] == 46 as u8:
+last--
+end
+wanted := lower.Substr(first, last - first)
+defer _drop(wanted)
+single := "|test|localhost|invalid|example|local|internal|corp|home|mail|"
+mut good := _is_host_name(wanted)
+if good and _label_count(wanted) < 2:
+boxed := "|" + wanted + "|"
+good = str.Contains(single, boxed)
+_drop(boxed)
+end
+if not good: problem = "srvAllowedHostsSuffix must be a domain with at least two parts" end
+ret "." + wanted
+end
+if _label_count(host) < 3: ret "." + host end
+bytes := host as u8*
+mut dot := 0
+until dot < host.Len() and bytes[dot] != 46 as u8:
+dot++
+end
+ret host.Substr(dot, host.Len() - dot)
+end
+func _srv_targets(
+server: str,
+query: str,
+suffix: str,
+hosts &: Vector<str>,
+rescan: bool,
+ttl &: int,
+problem &: str
+): bool:
+mut answer := dns.Message {}
+if not _ask_dns(server, query, dns.TypeSRV, rescan, answer, problem): ret false end
+defer _drop_message(answer)
+each record in answer.answers.items:
+if record.rtype == dns.TypeSRV and problem.Len() == 0:
+target := _normal_name(record.data)
+mut wrong := ""
+if not _is_host_name(target) or not str.EndsWith(target, suffix):
+wrong = "the SRV record " + query + " names a host outside " + suffix
+else record.port < 1:
+wrong = "the SRV record " + query + " has no usable port"
+else:
+host := target + ":" + str.FromInt(record.port as i64)
+if _has_host(hosts, host): _drop(host) else:
+hosts.Push(host)
+end
+if ttl < 0 or record.ttl < ttl: ttl = record.ttl end
+end
+if not rescan and wrong.Len() > 0: problem = str.Clone(wrong) end
+_drop(target)
+_drop(wrong)
+end
+end
+if problem.Len() == 0 and hosts.Len() == 0: problem = "no SRV records for " + query end
+ret problem.Len() == 0
+end
+func _has_host(hosts: Vector<str>, host: str): bool:
+each one in hosts:
+if str.EqualFold(one, host): ret true end
+end
+ret false
+end
+func _txt_option(o &: _Options, pair: str, problem &: str):
+sep := _find(pair, "=", 0)
+if sep <= 0:
+problem = "the TXT record is not a list of options"
+ret
+end
+name := pair.Substr(0, sep)
+key := str.Lower(name)
+_drop(name)
+defer _drop(key)
+raw := pair.Substr(sep + 1, pair.Len() - sep - 1)
+value := _decode(raw, problem)
+_drop(raw)
+defer _drop(value)
+switch key:
+"authsource":
+if o.auth_source.Len() == 0: o.auth_source = str.Clone(value) end
+break
+end
+"replicaset":
+if o.replica_set.Len() == 0: o.replica_set = str.Clone(value) end
+break
+end
+"loadbalanced":
+if _parse_bool(value, key, problem) and not o.load_balanced_set: o.load_balanced = true end
+break
+end
+else:
+problem = "a TXT record may only set authSource, replicaSet and loadBalanced"
+end
+end
+end
+func _txt_defaults(o &: _Options, problem &: str):
+mut answer := dns.Message {}
+if not _ask_dns(o.srv_server, o.srv_name, dns.TypeTXT, false, answer, problem): ret end
+defer _drop_message(answer)
+mut seen := 0
+each record in answer.answers.items:
+if record.rtype == dns.TypeTXT:
+seen++
+if seen > 1:
+problem = "there is more than one TXT record for " + o.srv_name
+else:
+mut pairs := record.data.Split("&")
+each pair in pairs:
+if pair.Len() > 0 and problem.Len() == 0: _txt_option(o, pair, problem) end
+end
+pairs.FreeAll()
+end
+end
+end
+end
+func _random_below(limit: int): int:
+bytes := mem.Allocate(4 as u64) as u8*
+defer mem.Free(bytes as void*)
+crypto.RandomBytes(bytes as void*, 4)
+v := ((bytes[0] as i64) << 16) | ((bytes[1] as i64) << 8) | (bytes[2] as i64)
+ret (v % limit as i64) as int
+end
+func _pick(hosts &: Vector<str>, most: int):
+if most <= 0: ret end
+until hosts.Len() > most:
+at := _random_below(hosts.Len())
+dropped := hosts.Get(at)
+hosts.RemoveAt(at)
+_drop(dropped)
+end
+end
+func _finish_srv(o &: _Options, problem &: str):
+if not o.srv:
+if o.srv_service.Len() > 0 or o.srv_suffix.Len() > 0 or o.srv_max > 0 or o.srv_server.Len() > 0:
+problem = "the srv options need a mongodb+srv:// address"
+end
+ret
+end
+if not o.tls_set: o.tls = true end
+if o.direct:
+problem = "directConnection cannot be used with mongodb+srv"
+ret
+end
+written := o.srv_name
+o.srv_name = _normal_name(written)
+_drop(written)
+if not _is_host_name(o.srv_name):
+problem = "mongodb+srv needs a host name in ASCII letters"
+ret
+end
+if o.srv_service.Len() == 0: o.srv_service = str.Clone("mongodb") end
+suffix := _srv_suffix(o, o.srv_name, problem)
+defer _drop(suffix)
+if problem.Len() > 0: ret end
+query := "_" + o.srv_service + "._tcp." + o.srv_name
+defer _drop(query)
+mut ttl := -1
+if not _srv_targets(o.srv_server, query, suffix, o.hosts, false, ttl, problem): ret end
+o.srv_ttl = ttl
+_txt_defaults(o, problem)
+if o.srv_max > 0 and (o.replica_set.Len() > 0 or o.load_balanced):
+problem = "srvMaxHosts cannot be used with replicaSet or loadBalanced"
+end
+_pick(o.hosts, o.srv_max)
+end
+func _rescan_wait(ttl: int): i64:
+wait := (ttl as i64) * 1000
+ret wait < _SRV_RESCAN_MS as i64 ? _SRV_RESCAN_MS as i64 : wait
+end
+func _is_sharded(client: _Client*): bool:
+if client[0].opts.replica_set.Len() > 0: ret false end
+repeat client[0].servers.Len() in i:
+s := _server_at(client, i)
+if not s[0].removed:
+if s[0].set_name.Len() > 0: ret false end
+if s[0].kind != _MONGOS and s[0].kind != _UNKNOWN: ret false end
+end
+end
+ret true
+end
+func _rescan_srv(client: _Client*):
+if not client[0].opts.srv or sync.NowMs() < client[0].srv_next: ret end
+if not _is_sharded(client): ret end
+mut problem := ""
+suffix := _srv_suffix(client[0].opts, client[0].opts.srv_name, problem)
+query := "_" + client[0].opts.srv_service + "._tcp." + client[0].opts.srv_name
+defer _drop(suffix)
+defer _drop(problem)
+defer _drop(query)
+mut found := Vector {} as Vector<str>
+mut ttl := -1
+good := _srv_targets(client[0].opts.srv_server, query, suffix, found, true, ttl, problem)
+if good:
+client[0].srv_next = sync.NowMs() + _rescan_wait(ttl)
+_adopt_hosts(client, found)
+else:
+client[0].srv_next = sync.NowMs() + _HEARTBEAT_MS as i64
+end
+each one in found:
+_drop(one)
+end
+found.Free()
+end
+func _adopt_hosts(client: _Client*, found: Vector<str>):
+mut fresh := Vector {} as Vector<str>
+mut kept := 0
+each host in found:
+mut known := false
+repeat client[0].servers.Len() in i:
+s := _server_at(client, i)
+if not s[0].removed and str.EqualFold(s[0].address, host): known = true end
+end
+if known: kept++ else:
+fresh.Push(str.Clone(host))
+end
+end
+repeat client[0].servers.Len() in i:
+s := _server_at(client, i)
+mut listed := false
+each host in found:
+if str.EqualFold(s[0].address, host): listed = true end
+end
+if not s[0].removed and not listed:
+s[0].removed = true
+_forget(s)
+end
+end
+most := client[0].opts.srv_max
+until fresh.Len() > 0 and (most <= 0 or kept < most):
+pick := _random_below(fresh.Len())
+host := fresh.Get(pick)
+fresh.RemoveAt(pick)
+_add_server(client, host)
+_drop(host)
+kept++
+end
+each host in fresh:
+_drop(host)
+end
+fresh.Free()
+end
+package mongodb
+import mem
+import str
 import encoding.bson
 struct _Stream:
 pub ns: void* = null
@@ -111093,6 +111656,13 @@ if o.app_name.Len() > 0: hello.Open("application").Add("name", o.app_name).Close
 hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.1").Close()
 hello.Open("os").Add("type", _platform()).Close()
 hello.Close()
+if o.compressors.Len() > 0:
+hello.OpenArray("compression")
+each id in o.compressors:
+hello.Push(_compressor_name(id))
+end
+hello.Close()
+end
 if o.user.Len() > 0 and o.mechanism.Len() == 0:
 hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
 end
@@ -111166,7 +111736,8 @@ c := s[0].conn as _Conn*
 c[0].wire = reply.Get("maxWireVersion").AsInt()
 if reply.Has("maxBsonObjectSize"): c[0].max_doc = reply.Get("maxBsonObjectSize").AsLong() end
 if reply.Has("maxMessageSizeBytes"):
-c[0].max_message = reply.Get("maxMessageSizeBytes").AsLong()
+most := reply.Get("maxMessageSizeBytes").AsLong()
+if most > 0 and most <= 100000000: c[0].max_message = most end
 end
 if reply.Has("maxWriteBatchSize"):
 c[0].max_batch = reply.Get("maxWriteBatchSize").AsInt()
@@ -111224,6 +111795,16 @@ _forget(s)
 end
 mem.Free(me as void*)
 end
+func _negotiate(c: _Conn*, o &: _Options, reply: bson.Doc):
+each id in o.compressors:
+mut offered := reply.Get("compression").Walk()
+until c[0].compressor == 0 and offered.Next():
+name := offered.Current().AsString()
+if _compressor_id(name) == id: c[0].compressor = id end
+mem.Free(name as void*)
+end
+end
+end
 func _probe(client: _Client*, s: _Server*):
 s[0].retry_after = sync.NowMs() + _BACKOFF_MS as i64
 fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
@@ -111265,6 +111846,7 @@ ret
 end
 s[0].retry_after = 0
 _describe(s, reply)
+if fresh: _negotiate(c, client[0].opts, reply) end
 wanted := client[0].opts.replica_set
 if wanted.Len() > 0 and s[0].set_name != wanted:
 _fail(s[0].fault, s[0].address + " is not a member of replica set " + wanted)
@@ -111274,6 +111856,7 @@ end
 _update_members(client, s, reply)
 end
 func _scan(client: _Client*, all: bool):
+_rescan_srv(client)
 mut i := 0
 until i < client[0].servers.Len():
 s := _server_at(client, i)
@@ -111495,9 +112078,11 @@ import mem
 import str
 import conv
 import tls
+import compress
 import net.internal.rawsock
 import encoding.bson
 const _OP_MSG := 2013
+const _OP_COMPRESSED := 2012
 struct _Conn:
 pub fd: i64 = -1
 pub use_tls: bool = false
@@ -111510,6 +112095,7 @@ pub wire: int = 0
 pub max_doc: i64 = 16777216
 pub max_message: i64 = 48000000
 pub max_batch: int = 100000
+pub compressor: int = 0
 end
 func _set32(p: u8*, at: i64, v: i64):
 p[at] = (v & 255) as u8
@@ -111565,9 +112151,7 @@ cfg.handshake_timeout_ms = o.connect_ms
 c[0].tc = tls.WrapClient(sock.fd, cfg)
 c[0].use_tls = true
 if not tls.ConnOk(c[0].tc):
-why := tls.ConnError(c[0].tc)
-c[0].err = "TLS handshake with " + address + " failed: " + why
-_drop(why)
+c[0].err = "TLS handshake with " + address + " failed: " + tls.ConnError(c[0].tc)
 ret c
 end
 end
@@ -111663,7 +112247,29 @@ mem.Copy((buf as i64 + at) as void*, doc.Data(), doc.Size() as u64)
 at += doc.Size() as i64
 end
 end
+if c[0].compressor != 0:
+command := body.KeyAt(0)
+defer mem.Free(command as void*)
+if _compressible(command): ret _write_compressed(c, buf, total) end
+end
 ret _write_all(c, buf as void*, total as int)
+end
+func _write_compressed(c: _Conn*, message: u8*, total: i64): bool:
+plain := total - 16
+mut packed := _pack(c[0].compressor, (message as i64 + 16) as void*, plain as int)
+defer compress.BufFree(packed)
+size := 25 + packed.len as i64
+buf := mem.Allocate(size as u64) as u8*
+defer mem.Free(buf as void*)
+_set32(buf, 0, size)
+_set32(buf, 4, c[0].request)
+_set32(buf, 8, 0)
+_set32(buf, 12, _OP_COMPRESSED as i64)
+_set32(buf, 16, _OP_MSG as i64)
+_set32(buf, 20, plain)
+buf[24] = c[0].compressor as u8
+mem.Copy((buf as i64 + 25) as void*, packed.data, packed.len as u64)
+ret _write_all(c, buf as void*, size as int)
 end
 func _receive(c: _Conn*, reply &: bson.Doc): bool:
 header := mem.Allocate(16 as u64) as u8*
@@ -111671,7 +112277,9 @@ defer mem.Free(header as void*)
 if not _read_all(c, header, 16): ret false end
 total := _get32(header, 0)
 answered := _get32(header, 8)
-if total < 26 or total > c[0].max_message + 16384 or _get32(header, 12) != _OP_MSG as i64:
+code := _get32(header, 12)
+known := code == _OP_MSG as i64 or code == _OP_COMPRESSED as i64
+if total < 26 or total > c[0].max_message + 16384 or not known:
 _broken(c, "the server sent a message this driver cannot read")
 ret false
 end
@@ -111680,9 +112288,28 @@ _broken(c, "the server answered a different request")
 ret false
 end
 rest := total - 16
-body := mem.Allocate(rest as u64) as u8*
-defer mem.Free(body as void*)
-if not _read_all(c, body, rest): ret false end
+raw := mem.Allocate(rest as u64) as u8*
+defer mem.Free(raw as void*)
+if not _read_all(c, raw, rest): ret false end
+if code == _OP_MSG as i64: ret _read_reply(c, raw, rest, reply) end
+original := _get32(raw, 0)
+plain := _get32(raw, 4)
+if original != _OP_MSG as i64 or plain < 10 or plain > c[0].max_message + 16384:
+_broken(c, "the server sent a malformed compressed reply")
+ret false
+end
+mut unpacked := false
+mut body := _unpack(
+raw[8] as int, (raw as i64 + 9) as u8*, (rest - 9) as int, plain as int, unpacked
+)
+defer compress.BufFree(body)
+if not unpacked:
+_broken(c, "the server sent a compressed reply that does not unpack")
+ret false
+end
+ret _read_reply(c, body.data as u8*, plain, reply)
+end
+func _read_reply(c: _Conn*, body: u8*, rest: i64, reply &: bson.Doc): bool:
 size := _get32(body, 5)
 if body[4] != 0 as u8 or size < 5 or size > rest - 5:
 _broken(c, "the server sent a malformed reply")
@@ -111730,6 +112357,17 @@ pub journal: str = ""
 pub wtimeout_ms: int = 0
 pub retry_writes: bool = true
 pub retry_reads: bool = true
+pub compressors: Vector<int> = Vector {} as Vector<int>
+pub tls_set: bool = false
+pub srv: bool = false
+pub srv_name: str = ""
+pub srv_service: str = ""
+pub srv_suffix: str = ""
+pub srv_max: int = 0
+pub srv_server: str = ""
+pub load_balanced: bool = false
+pub load_balanced_set: bool = false
+pub srv_ttl: int = 0
 end
 func _decode(text: str, problem &: str): str:
 if not str.Contains(text, "%"): ret str.Clone(text) end
@@ -111784,6 +112422,7 @@ break
 end
 "tls", "ssl":
 o.tls = _parse_bool(value, key, problem)
+o.tls_set = true
 break
 end
 "tlscafile":
@@ -111864,7 +112503,48 @@ end
 o.retry_reads = _parse_bool(value, key, problem)
 break
 end
+"compressors":
+_add_compressors(o, value)
+break
 end
+"zlibcompressionlevel":
+level := conv.ParseIntOr(value, -2 as i64)
+if level < -1 or level > 9: problem = "zlibCompressionLevel must be from -1 to 9" end
+break
+end
+"loadbalanced":
+o.load_balanced = _parse_bool(value, key, problem)
+o.load_balanced_set = true
+break
+end
+"srvservicename":
+o.srv_service = str.Clone(value)
+break
+end
+"srvallowedhostssuffix":
+o.srv_suffix = str.Clone(value)
+if value.Len() == 0: problem = "srvAllowedHostsSuffix is empty" end
+break
+end
+"srvmaxhosts":
+most := conv.ParseIntOr(value, -1 as i64)
+if most < 0 or most > 1000000: problem = "srvMaxHosts must be 0 or more" end
+o.srv_max = most as int
+break
+end
+"srvnameserver":
+o.srv_server = str.Clone(value)
+break
+end
+end
+end
+func _add_compressors(o &: _Options, value: str):
+mut names := value.Split(",")
+each name in names:
+id := _compressor_id(name)
+if id != 0: o.compressors.Push(id) end
+end
+names.FreeAll()
 end
 func _add_host(o &: _Options, host: str, problem &: str):
 if host.Len() == 0:
@@ -111918,11 +112598,10 @@ end
 func _parse_uri(uri: str, o &: _Options, problem &: str):
 mut prefix := "mongodb://"
 if str.StartsWith(uri, "mongodb+srv://"):
-problem = "mongodb+srv is not supported yet; list the hosts instead"
-ret
-end
-if not str.StartsWith(uri, prefix):
-problem = "the connection string must start with mongodb://"
+prefix = "mongodb+srv://"
+o.srv = true
+else not str.StartsWith(uri, prefix):
+problem = "the connection string must start with mongodb:// or mongodb+srv://"
 ret
 end
 mut rest := uri.Substr(prefix.Len(), uri.Len() - prefix.Len())
@@ -111951,11 +112630,21 @@ if slash >= 0:
 o.database = _decode(rest.Substr(slash + 1, rest.Len() - slash - 1), problem)
 rest = rest.Substr(0, slash)
 end
+if o.srv:
+if str.Contains(rest, ",") or str.Contains(rest, ":"):
+problem = "mongodb+srv takes one host name and no port"
+ret
+end
+o.srv_name = _decode(rest, problem)
+else:
 hosts := rest.Split(",")
 each host in hosts:
 _add_host(o, host, problem)
 end
+end
 _parse_query(o, query, problem)
+if problem.Len() == 0: _finish_srv(o, problem) end
+if o.load_balanced: problem = "loadBalanced is not supported" end
 if o.auth_source.Len() == 0:
 external := o.mechanism == "PLAIN" or o.mechanism == "MONGODB-X509"
 mut source := o.database
@@ -503887,6 +504576,7 @@ import str
 import io
 import os
 import crypto
+import sync
 import compress
 import net.internal.dnswire
 import net.udp
@@ -503915,6 +504605,9 @@ pub const TypeTXT := 16
 @en "TypeAAAA"
 @fa "نوع کواداِی"
 pub const TypeAAAA := 28
+@en "TypeSRV"
+@fa "نوع اس‌آروی"
+pub const TypeSRV := 33
 @en "ClassIN"
 @fa "رده اینترنت"
 pub const ClassIN := 1
@@ -503959,6 +504652,12 @@ pub priority: int = 0
 @en "data"
 @fa "داده"
 pub data: str = ""
+@en "weight"
+@fa "وزن"
+pub weight: int = 0
+@en "port"
+@fa "درگاه"
+pub port: int = 0
 end
 @en "Records"
 @fa "رکوردها"
@@ -504161,6 +504860,12 @@ else rec.rtype == TypeMX and rdlength >= 2:
 rec.priority = (_ub(data, rdata_start) * 256) + _ub(data, rdata_start + 1)
 mut nl2 := 0
 rec.data = _decode_name(data, n, rdata_start + 2, nl2)
+else rec.rtype == TypeSRV and rdlength >= 7:
+rec.priority = (_ub(data, rdata_start) * 256) + _ub(data, rdata_start + 1)
+rec.weight = (_ub(data, rdata_start + 2) * 256) + _ub(data, rdata_start + 3)
+rec.port = (_ub(data, rdata_start + 4) * 256) + _ub(data, rdata_start + 5)
+mut nl3 := 0
+rec.data = _decode_name(data, n, rdata_start + 6, nl3)
 else rec.rtype == TypeTXT:
 rec.data = _decode_txt(data, rdata_start, rdlength)
 else:
@@ -504199,6 +504904,86 @@ out += hex.Substr(i, 1) + "."
 i--
 end
 ret out + "ip6.arpa"
+end
+func _split_server(server: str, host &: str, port &: int):
+port = 53
+n := server.Len()
+mut colon := -1
+repeat n in i:
+if _ub(server as void*, i) == 58: colon = i end
+end
+bracketed := n > 1 and _ub(server as void*, 0) == 91
+if colon < 0 or (not bracketed and rawsock.IsIPv6(server)):
+host = str.Clone(server)
+ret
+end
+mut digits := 0
+repeat n - colon - 1 in i:
+c := _ub(server as void*, colon + 1 + i)
+if c < 48 or c > 57 or digits > 65535:
+host = str.Clone(server)
+ret
+end
+digits = digits * 10 + (c - 48)
+end
+if digits < 1 or digits > 65535:
+host = str.Clone(server)
+ret
+end
+port = digits
+closed := bracketed and colon > 2 and _ub(server as void*, colon - 1) == 93
+host = closed ? server.Substr(1, colon - 2) : server.Substr(0, colon)
+end
+func _read_exact(sock: rawsock.Socket, buf: void*, n: int, deadline: i64): bool:
+mut got := 0
+until got < n:
+left := deadline - sync.NowMs()
+if left <= 0: ret false end
+rawsock.SetTimeout(sock, left as int)
+r := rawsock.RecvBytes(sock, (buf as i64 + got) as void*, n - got)
+if r <= 0: ret false end
+got += r
+end
+ret true
+end
+func _query_tcp(host: str, port: int, q: compress.ByteBuf, deadline: i64, out &: Message): bool:
+left := deadline - sync.NowMs()
+if left <= 0: ret false end
+sock := rawsock.ConnectTimeout(host, port, left as int)
+if not rawsock.Ok(sock): ret false end
+defer rawsock.Close(sock)
+rawsock.SetTimeout(sock, left as int)
+mut framed := compress.NewByteBuf()
+defer compress.BufFree(framed)
+_put_u16(framed, q.len)
+compress.BufPushBuf(framed, q)
+if rawsock.SendBytes(sock, framed.data, framed.len) != framed.len: ret false end
+size := mem.Allocate(2 as u64)
+defer mem.Free(size)
+if not _read_exact(sock, size, 2, deadline): ret false end
+n := _ub(size, 0) * 256 + _ub(size, 1)
+if n < 12: ret false end
+buf := mem.Allocate(n as u64)
+defer mem.Free(buf)
+if not _read_exact(sock, buf, n, deadline): ret false end
+out = Decode(buf, n)
+ret true
+end
+func _free_records(records &: Records):
+each record in records.items:
+if record.name.Len() > 0: mem.Free(record.name as void*) end
+if record.data.Len() > 0: mem.Free(record.data as void*) end
+end
+records.items.Free()
+end
+func _free_message(message &: Message):
+each question in message.questions.items:
+if question.name.Len() > 0: mem.Free(question.name as void*) end
+end
+message.questions.items.Free()
+_free_records(message.answers)
+_free_records(message.authorities)
+_free_records(message.extras)
 end
 func _lookup_records(name: str, qtype: int): Records:
 mut out := Records {}
@@ -504335,6 +505120,10 @@ end
 @fa "پرسش از کارگزار"
 pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Message:
 msg := Message {}
+mut host := ""
+mut port := 0
+_split_server(server, host, port)
+defer mem.Free(host as void*)
 sock := udp.OpenAny()
 if not udp.Ok(sock): ret msg end
 defer udp.Close(sock)
@@ -504343,16 +505132,38 @@ id := _random_id()
 mut q := EncodeQuery(name, qtype, id)
 defer compress.BufFree(q)
 if q.len == 0: ret msg end
-sent := udp.SendBytes(sock, server, 53, q.data, q.len)
+sent := udp.SendBytes(sock, host, port, q.data, q.len)
 if sent < 0: ret msg end
 cap := 4096
 buf := mem.Allocate(cap as u64)
 defer mem.Free(buf)
+deadline := sync.NowMs() + (timeout_ms as i64)
+until true:
+if timeout_ms > 0:
+left := deadline - sync.NowMs()
+if left <= 0: ret msg end
+udp.SetTimeout(sock, left as int)
+end
 mut fh := ""
 mut fp := 0
 n := udp.ReceiveBytes(sock, buf, cap, fh, fp)
+if fh.Len() > 0: mem.Free(fh as void*) end
 if n <= 0: ret msg end
-ret Decode(buf, n)
+if n < 12 or _ub(buf, 0) * 256 + _ub(buf, 1) != id or (_ub(buf, 2) & 128) == 0: continue end
+mut reply := Decode(buf, n)
+if reply.tc:
+mut whole := Message {}
+until_when := timeout_ms > 0 ? deadline : sync.NowMs() + (3000 as i64)
+if _query_tcp(host, port, q, until_when, whole):
+if whole.qr and whole.id == id:
+_free_message(reply)
+ret whole
+end
+_free_message(whole)
+end
+end
+ret reply
+end
 end
 @en "DefaultServers"
 @fa "کارگزارهای پیش‌فرض"
@@ -504365,7 +505176,9 @@ lines := str.Split(content, "\n")
 mut i := 0
 until i < lines.Len():
 line := _strip(lines.Get(i))
-if line.Len() > 11 and line.StartsWith("nameserver "):
+if line.Len() > 11 and (line.StartsWith("nameserver ") or line.StartsWith(
+"nameserver\t"
+)):
 ip := _strip(line.Substr(11, line.Len() - 11))
 if ip.Len() > 0: out.Push(ip) end
 end
@@ -504374,8 +505187,8 @@ end
 end
 end
 if out.Len() == 0:
-out.Push("8.8.8.8")
-out.Push("1.1.1.1")
+out.Push(str.Clone("8.8.8.8"))
+out.Push(str.Clone("1.1.1.1"))
 end
 ret out
 end
@@ -504400,6 +505213,11 @@ end
 @fa "جستجوی ام‌ایکس"
 pub func LookupMX(name: str): Records:
 ret _lookup_records(name, TypeMX)
+end
+@en "LookupSRV"
+@fa "جستجوی اس‌آروی"
+pub func LookupSRV(name: str): Records:
+ret _lookup_records(name, TypeSRV)
 end
 @en "LookupTXT"
 @fa "جستجوی تی‌ایکس‌تی"

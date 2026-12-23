@@ -991,6 +991,19 @@ func outbuf_lock(v &: Lv): str:
         "  store atomic i32 0, ptr @salam_ob_lk release, align 4\n" + "  ret void\n" + "}\n"
 end
 
+func outbuf_raw(v &: Lv): str:
+    u := v.usize
+    ret "define internal void @salam_out_raw(i32 %fd, ptr %p, i64 %n) nounwind {\n" + "entry:\n" +
+        "  br label %loop\n" + "loop:\n" + "  %off = phi i64 [ 0, %entry ], [ %next, %more ]\n" +
+        "  %from = getelementptr inbounds i8, ptr %p, i64 %off\n" +
+        "  %left = sub i64 %n, %off\n" + wpre(v, "%left", "%leftw") + "  %r = call " + u + " @" +
+        write_name(v) + "(i32 %fd, ptr %from, " + u + " " + wref(v, "%left", "%leftw") + ")\n" +
+        "  %ok = icmp sgt " + u + " %r, 0\n" + "  br i1 %ok, label %more, label %done\n" +
+        "more:\n" + (str.Equals(u, "i64") ? "  %wrote = add i64 %r, 0\n" : "  %wrote = sext " + u + " %r to i64\n") +
+        "  %next = add i64 %off, %wrote\n" + "  %rest = icmp ult i64 %next, %n\n" +
+        "  br i1 %rest, label %loop, label %done\n" + "done:\n" + "  ret void\n" + "}\n"
+end
+
 func outbuf_extra(v &: Lv): str:
     u := v.usize
     mut slen := "  %n64 = zext " + u + " %n to i64\n"
@@ -1001,12 +1014,8 @@ func outbuf_extra(v &: Lv): str:
         "@salam_ob_null = private unnamed_addr constant [1 x i8] c\"\\00\"\n" +
         "define internal void @salam_out_flush_fd_l(i32 %fd) nounwind {\n" + "entry:\n" +
         "  %n = load i64, ptr @salam_obn\n" + "  %z = icmp eq i64 %n, 0\n" +
-        "  br i1 %z, label %done, label %do\n" + "do:\n" + stdio_sync_call(v) + wpre(
-            v, "%n", "%nw"
-        ) + "  %r = call " + u + " @" + write_name(v) + "(i32 %fd, ptr @salam_ob, " + u + " " +
-        wref(
-            v, "%n", "%nw"
-        ) + ")\n" + "  store i64 0, ptr @salam_obn\n" + "  br label %done\n" + "done:\n" +
+        "  br i1 %z, label %done, label %do\n" + "do:\n" + stdio_sync_call(v) + "  call void @salam_out_raw(i32 %fd, ptr @salam_ob, i64 %n)\n" +
+        "  store i64 0, ptr @salam_obn\n" + "  br label %done\n" + "done:\n" +
         "  ret void\n" + "}\n" + "define internal void @salam_out_end1() nounwind {\n" +
         "entry:\n" + "  %t = load i32, ptr @salam_ob_tty\n" + "  %z = icmp eq i32 %t, 0\n" +
         "  br i1 %z, label %done, label %chk\n" + "chk:\n" + "  %neg = icmp slt i32 %t, 0\n" +
@@ -1020,22 +1029,87 @@ func outbuf_extra(v &: Lv): str:
         "  %s = select i1 %isnull, ptr @salam_ob_null, ptr %s0\n" + "  %n = call " + u +
         " @strlen(ptr %s)\n" + slen + "  call void @salam_out_write(ptr %s, i64 %n64)\n" +
         "  ret void\n" + "}\n" +
-        "define internal void @salam_out_u64x(i64 %u0, i1 %neg) nounwind {\n" + "entry:\n" +
-        "  %buf = alloca [24 x i8], align 1\n" + "  br label %loop\n" + "loop:\n" +
-        "  %u = phi i64 [ %u0, %entry ], [ %q, %loop ]\n" +
-        "  %pos = phi i64 [ 24, %entry ], [ %pos1, %loop ]\n" + "  %q = udiv i64 %u, 10\n" +
-        "  %m = mul i64 %q, 10\n" + "  %d = sub i64 %u, %m\n" + "  %d8 = trunc i64 %d to i8\n" +
-        "  %c = add i8 %d8, 48\n" + "  %pos1 = sub i64 %pos, 1\n" +
-        "  %pp = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %pos1\n" +
-        "  store i8 %c, ptr %pp\n" + "  %more = icmp ne i64 %q, 0\n" +
-        "  br i1 %more, label %loop, label %sign\n" + "sign:\n" +
-        "  br i1 %neg, label %minus, label %out\n" + "minus:\n" + "  %pos2 = sub i64 %pos1, 1\n" +
-        "  %mp = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %pos2\n" +
-        "  store i8 45, ptr %mp\n" + "  br label %out\n" + "out:\n" +
-        "  %st = phi i64 [ %pos1, %sign ], [ %pos2, %minus ]\n" +
-        "  %sp = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %st\n" +
-        "  %len = sub i64 24, %st\n" + "  call void @salam_out_write(ptr %sp, i64 %len)\n" +
-        "  ret void\n" + "}\n" + "define internal void @salam_out_i64(i64 %v) nounwind {\n" +
+        "@salam_ob_d2 = private unnamed_addr constant [200 x i8] c\"" +
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839" +
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879" +
+        "8081828384858687888990919293949596979899\"\n" +
+        "define internal void @salam_out_u64x(i64 %u0, i1 %neg) nounwind {\n" +
+        "entry:\n" +
+        "  %buf = alloca [48 x i8], align 1\n" +
+        "  br label %loop\n" +
+        "loop:\n" +
+        "  %u = phi i64 [ %u0, %entry ], [ %q, %pair ]\n" +
+        "  %pos = phi i64 [ 24, %entry ], [ %pos2, %pair ]\n" +
+        "  %big = icmp ugt i64 %u, 99\n" +
+        "  br i1 %big, label %pair, label %last\n" +
+        "pair:\n" +
+        "  %q = udiv i64 %u, 100\n" +
+        "  %m = mul i64 %q, 100\n" +
+        "  %r = sub i64 %u, %m\n" +
+        "  %ri = shl i64 %r, 1\n" +
+        "  %dp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %ri\n" +
+        "  %dd = load i16, ptr %dp, align 1\n" +
+        "  %pos2 = sub i64 %pos, 2\n" +
+        "  %pp = getelementptr inbounds [48 x i8], ptr %buf, i64 0, i64 %pos2\n" +
+        "  store i16 %dd, ptr %pp, align 1\n" +
+        "  br label %loop\n" +
+        "last:\n" +
+        "  %two = icmp ugt i64 %u, 9\n" +
+        "  br i1 %two, label %fin2, label %fin1\n" +
+        "fin2:\n" +
+        "  %li = shl i64 %u, 1\n" +
+        "  %lp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %li\n" +
+        "  %ld = load i16, ptr %lp, align 1\n" +
+        "  %a2 = sub i64 %pos, 2\n" +
+        "  %ap2 = getelementptr inbounds [48 x i8], ptr %buf, i64 0, i64 %a2\n" +
+        "  store i16 %ld, ptr %ap2, align 1\n" +
+        "  br label %sign\n" +
+        "fin1:\n" +
+        "  %d8 = trunc i64 %u to i8\n" +
+        "  %c = add i8 %d8, 48\n" +
+        "  %a1 = sub i64 %pos, 1\n" +
+        "  %ap1 = getelementptr inbounds [48 x i8], ptr %buf, i64 0, i64 %a1\n" +
+        "  store i8 %c, ptr %ap1\n" +
+        "  br label %sign\n" +
+        "sign:\n" +
+        "  %first = phi i64 [ %a2, %fin2 ], [ %a1, %fin1 ]\n" +
+        "  br i1 %neg, label %minus, label %out\n" +
+        "minus:\n" +
+        "  %before = sub i64 %first, 1\n" +
+        "  %mp = getelementptr inbounds [48 x i8], ptr %buf, i64 0, i64 %before\n" +
+        "  store i8 45, ptr %mp\n" +
+        "  br label %out\n" +
+        "out:\n" +
+        "  %st = phi i64 [ %first, %sign ], [ %before, %minus ]\n" +
+        "  %obn = load i64, ptr @salam_obn\n" +
+        "  %end = add i64 %obn, 24\n" +
+        "  %full = icmp ugt i64 %end, 65536\n" +
+        "  br i1 %full, label %flush, label %copy\n" +
+        "flush:\n" +
+        "  call void @salam_out_flush_l()\n" +
+        "  br label %copy\n" +
+        "copy:\n" +
+        "  %at = load i64, ptr @salam_obn\n" +
+        "  %src = getelementptr inbounds [48 x i8], ptr %buf, i64 0, i64 %st\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  %s0 = getelementptr inbounds i8, ptr %src, i64 0\n" +
+        "  %t0 = getelementptr inbounds i8, ptr %dst, i64 0\n" +
+        "  %v0 = load i64, ptr %s0, align 1\n" +
+        "  store i64 %v0, ptr %t0, align 1\n" +
+        "  %s1 = getelementptr inbounds i8, ptr %src, i64 8\n" +
+        "  %t1 = getelementptr inbounds i8, ptr %dst, i64 8\n" +
+        "  %v1 = load i64, ptr %s1, align 1\n" +
+        "  store i64 %v1, ptr %t1, align 1\n" +
+        "  %s2 = getelementptr inbounds i8, ptr %src, i64 16\n" +
+        "  %t2 = getelementptr inbounds i8, ptr %dst, i64 16\n" +
+        "  %v2 = load i64, ptr %s2, align 1\n" +
+        "  store i64 %v2, ptr %t2, align 1\n" +
+        "  %len = sub i64 24, %st\n" +
+        "  %newn = add i64 %at, %len\n" +
+        "  store i64 %newn, ptr @salam_obn\n" +
+        "  ret void\n" +
+        "}\n" +
+        "define internal void @salam_out_i64(i64 %v) nounwind {\n" +
         "entry:\n" + "  %neg = icmp slt i64 %v, 0\n" + "  %nv = sub i64 0, %v\n" +
         "  %u = select i1 %neg, i64 %nv, i64 %v\n" +
         "  call void @salam_out_u64x(i64 %u, i1 %neg)\n" + "  ret void\n" + "}\n" +
@@ -1079,15 +1153,10 @@ func emit_outbuf(v &: Lv):
             "  %newn = add i64 %obn2, %n\n" + "  store i64 %newn, ptr @salam_obn\n" +
             "  ret void\n" + "}\n" +
             "define internal void @salam_out_direct(ptr %s, i64 %n) " + slow + " {\n" +
-            "entry:\n" + stdio_sync_call(v) + wpre(
-                v, "%n", "%ndw"
-        ) + "  %rd = call " + v.usize + " @" + write_name(v) + "(i32 1, ptr %s, " + v.usize + " " +
-            wref(
-                v, "%n", "%ndw"
-        ) + ")\n" + "  ret void\n" + "}\n" +
-            "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] " +
+            "entry:\n" + stdio_sync_call(v) + "  call void @salam_out_raw(i32 1, ptr %s, i64 %n)\n" +
+            "  ret void\n" + "}\n" + "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] " +
             "[{ i32, ptr, ptr } { i32 65535, ptr @salam_out_flush, ptr null }]\n" +
-            outbuf_extra(v) + "\n"
+            outbuf_raw(v) + outbuf_extra(v) + "\n"
     )
 end
 

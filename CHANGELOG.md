@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam new query NAME` writes `queries/NAME.sql`, and in a project with `[db]`, `salam new model` writes a struct with a table and says what to run next.
 - `orm.Migrate(c)` (Persian `مهاجرت`) applies the project's `migrations/`, which are put into the program while it is built, so a tool ships as one file. It shares its history with `salam migrate`.
 - `salam migrate diff NAME` writes the next migration from the structs with `table`: new tables, columns, renames (`was`), indices, unique constraints and foreign keys, for SQLite, PostgreSQL and MySQL. It needs no database, checks the SQL against the models before writing it, drops nothing unless told to (`--allow-drop`, `--drop-table=NAME`), and refuses what it cannot write safely.
 - `import queries` (Persian `پرسمان ها`) compiles the project's `queries/*.sql` files during the build: each `-- name:` query becomes a typed function, checked against the schema in `migrations/`, with `:name` parameters and the models' own types. Errors point at the `.sql` line. Seventh step of the built-in ORM.

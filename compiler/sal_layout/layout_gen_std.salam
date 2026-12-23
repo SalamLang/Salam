@@ -30,6 +30,7 @@ mut g_lo_gen_outputs := Vector {} as Vector<str>
 mut g_lo_gen_next := 0
 mut g_lo_gen_shared := false
 mut g_lo_gen_loaded := false
+mut g_lo_gen_kept := false
 mut g_lo_gen_ast := at.Ast {}
 mut g_lo_gen_sema := sm.Sema {}
 
@@ -210,11 +211,14 @@ func gen_std_unload():
 end
 
 func gen_std_close():
+    if g_lo_gen_kept:
+        ret
+    end
     gen_std_unload()
     g_lo_gen_shared = false
 end
 
-func gen_std_run_shared(source: str, out &: str, err &: str): int:
+func gen_std_run_shared(source: str, out &: str, err &: str): bool:
     lgr := lg.New(lg.LOG_OFF, false)
     if g_lo_gen_loaded:
         mut seen := g_lo_gen_sema.diag
@@ -224,6 +228,7 @@ func gen_std_run_shared(source: str, out &: str, err &: str): int:
         g_lo_gen_ast = at.NewAst()
         g_lo_gen_sema = sm.New(lgr, K_LO_GEN_FILE, "en")
         sm.SetCc(g_lo_gen_sema, cc.TableBuild("", cc.InterpDefines(Vector {} as Vector<str>)))
+        sm.SetSkipUnreachedStd(g_lo_gen_sema, not g_lo_gen_kept)
         g_lo_gen_loaded = true
     end
     mut prog := 0
@@ -232,16 +237,15 @@ func gen_std_run_shared(source: str, out &: str, err &: str): int:
     ) and sm.Run(g_lo_gen_sema, g_lo_gen_ast, prog)
     if not checked:
         gen_std_unload()
-        ret 1
+        ret false
     end
     ip.ForgetSplitNames()
     ran := gen_std_interpret(lgr, g_lo_gen_ast, g_lo_gen_sema, prog, out, err)
     ip.RestoreSplitNames(g_lo_gen_ast)
     if not ran:
         gen_std_unload()
-        ret 2
     end
-    ret 0
+    ret ran
 end
 
 func gen_std_feed_file(h &: dk.Hash, path: str):
@@ -308,11 +312,27 @@ func gen_std_compile_fresh(lgr: lg.Logger, source: str, out &: str, err &: str):
         end
     end
     if g_lo_gen_shared:
-        shared := gen_std_run_shared(source, out, err)
-        if shared != 1:
-            ret shared == 0
+        if gen_std_run_shared(source, out, err):
+            ret true
         end
     end
+    mut ok := gen_std_run_fresh(lgr, source, out, err, true)
+    if not ok:
+        out = ""
+        err = ""
+        ok = gen_std_run_fresh(lgr, source, out, err, false)
+    end
+    if ok and g_lo_gen_reuse:
+        gen_std_remember(source, out)
+    end
+    ret ok
+end
+
+// gen_std_run_fresh checks the std functions the generators reach, or all of
+// them when 'reached' is false. A run that needs more fails, and is repeated.
+func gen_std_run_fresh(
+    lgr: lg.Logger, source: str, out &: str, err &: str, reached: bool
+): bool:
     mut a2 := at.NewAst()
     mut prog := 0
     pok := gen_std_parse(lgr, source, a2, prog)
@@ -320,6 +340,7 @@ func gen_std_compile_fresh(lgr: lg.Logger, source: str, out &: str, err &: str):
     _pr := cc.PruneProgram(a2, lgr, K_LO_GEN_FILE, table, prog)
     mut s := sm.New(lgr, K_LO_GEN_FILE, "en")
     sm.SetCc(s, table)
+    sm.SetSkipUnreachedStd(s, reached)
     sok := sm.Run(s, a2, prog)
     if not pok or not sok:
         err = dg.RenderAll(
@@ -333,9 +354,6 @@ func gen_std_compile_fresh(lgr: lg.Logger, source: str, out &: str, err &: str):
         ret false
     end
     ok := gen_std_interpret(lgr, a2, s, prog, out, err)
-    if ok and g_lo_gen_reuse:
-        gen_std_remember(source, out)
-    end
     sm.DropDiagSources(s)
     sm.Free(s)
     at.FreeAst(a2)
@@ -516,6 +534,19 @@ func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
         end
         gen_std_color_scheme(cx)
     end
+end
+
+// KeepGenerators loads the generator package with all its bodies checked, for
+// a process that forks one build after another.
+pub func KeepGenerators():
+    g_lo_gen_kept = true
+    g_lo_gen_shared = true
+    mut out := ""
+    mut err := ""
+    program := "import layoutgen\n\nfunc main:\n    mut np := layoutgen.Node {}\n" +
+        "    np.name = \"page\"\n    layoutgen.Emit(layoutgen.design_page(np))\nend\n"
+    g_lo_gen_kept = gen_std_run_shared(program, out, err)
+    g_lo_gen_shared = g_lo_gen_kept
 end
 
 pub func ReuseGeneratorOutput(enabled: bool):

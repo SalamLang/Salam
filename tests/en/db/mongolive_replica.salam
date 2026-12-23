@@ -1,0 +1,92 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import os
+import str
+import sync
+
+func lock_replica(c: mongodb.Client): mongodb.Collection:
+    locks := c.DB("salam_live_lock").Coll("locks")
+    mine := bson.New().Add("_id", "replica")
+    defer mine.Free()
+    repeat 1200:
+        if locks.InsertOne(mine).ok: ret locks end
+        sync.SleepMs(100)
+    end
+    ret locks
+end
+
+func unlock_replica(locks: mongodb.Collection):
+    mine := bson.New().Add("_id", "replica")
+    defer mine.Free()
+    _removed := locks.DeleteOne(mine)
+end
+
+func admin(c: mongodb.Client, json: str): bool:
+    command := bson.Parse(json)
+    defer command.Free()
+    reply := c.RunCommand("admin", command)
+    reply.Free()
+    ret c.Ok()
+end
+
+func fail_next(c: mongodb.Client, name: str, how: str): bool:
+    ret admin(
+        c,
+        `{"configureFailPoint":"failCommand","mode":{"times":1},"data":{"appName":"salam-live-en","failCommands":["` +
+            name + `"],` + how + `}}`
+    )
+end
+
+func primary(c: mongodb.Client): str:
+    ask := bson.New().Add("hello", 1)
+    defer ask.Free()
+    reply := c.RunCommand("admin", ask)
+    defer reply.Free()
+    ret reply.Get("me").AsString()
+end
+
+func main:
+    mut uri := os.Env("SALAM_TEST_MONGODB_REPLICA")
+    uri = uri + (str.Contains(uri, "?") ? "&" : "/?") + "appName=salam-live-en"
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ping()
+    locks := lock_replica(c)
+    defer unlock_replica(locks)
+    store := c.DB("salam_live_rs_en")
+    _dropped := store.Drop()
+    books := store.Coll("books")
+    one := bson.New().Add("_id", 1)
+    defer one.Free()
+    two := bson.New().Add("_id", 2)
+    defer two.Free()
+    three := bson.New().Add("_id", 3)
+    defer three.Free()
+    all := bson.New()
+    defer all.Free()
+
+    println fail_next(c, "insert", `"errorCode":2`), books.InsertOne(all).ok, c.ErrorCode()
+    println fail_next(c, "insert", `"closeConnection":true`), books.InsertOne(one).ok
+    println fail_next(c, "insert", `"errorCode":10107,"errorLabels":["RetryableWriteError"]`),
+        books.InsertOne(two).ok
+    println fail_next(c, "count", `"closeConnection":true`), books.EstimatedCount()
+
+    old := primary(c)
+    println admin(c, `{"replSetStepDown":30,"force":true}`)
+    println books.InsertOne(three).ok, books.CountDocuments(all)
+    println primary(c) != old
+    _gone := store.Drop()
+end

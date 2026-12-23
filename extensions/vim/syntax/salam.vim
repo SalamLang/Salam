@@ -22,7 +22,7 @@ syn keyword salamBoolean      true false درست نادرست
 syn keyword salamNull         null پوچ
 syn keyword salamThis         this این
 syn keyword salamType         void bool char str uchar i8 i16 i32 int i64 u8 u16 u32 uint u64 usize size f32 float f64 i128 u128 تهی منطقی نویسه رشته یونیکد صحیح۸ صحیح۱۶ صحیح۳۲ صحیح صحیح۶۴ صحیح8 صحیح16 صحیح32 صحیح64 طبیعی۸ طبیعی۱۶ طبیعی۳۲ طبیعی طبیعی۶۴ طبیعی8 طبیعی16 طبیعی32 طبیعی64 اندازه اعشار۳۲ اعشار اعشار۶۴ اعشار32 اعشار64 صحیح۱۲۸ صحیح128 طبیعی۱۲۸ طبیعی128
-syn keyword salamType         auto خودکار تلقائي
+syn keyword salamType         auto خودکار
 syn keyword salamBuiltinType  وکتور Vector نگاشت HashMap پیمایشگرنگاشت MapIter پرونده File گوناگون Variant
 syn keyword salamBuiltin      print println printerr printerrln input چاپ سرچاپ ورودی size اندازه
 syn keyword salamOperatorWord and or not و یا برابر نابرابر وارونه کوچکتر بزرگتر کوچکتربرابر بزرگتربرابر

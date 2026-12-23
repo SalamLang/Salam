@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.
 - `db.mongodb` accepts `loadBalanced=true`, for a cluster reached through a load balancer.
@@ -61,6 +62,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster string comparison in Salam's own libc: `strcmp` works on whole words from the first byte, also when the two strings are aligned differently, and returns at once for the same pointer.
 
 - `collections.Clone`, `Slice` and `Extend` copy the elements as one block instead of pushing them one by one, and `Clone` and `Slice` allocate exactly the size they need.
+
+- Faster loops over a `Vector` passed by reference in release builds. When a function and everything it calls can be seen never to grow, replace or hand on the vector, its data pointer is read once at the start instead of on every element access.
 
 - Faster integer loops in release builds. The compiler works out the range of loop counters, vector positions and the sums made from them, and tells LLVM that such a sum cannot overflow only where the range proves it. Arithmetic that does overflow still wraps as before.
 

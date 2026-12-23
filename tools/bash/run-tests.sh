@@ -1426,6 +1426,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
         add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
+        add_job script "ssr/$lang/ready-cache" "tools/bash/test-ready-cache.sh" "$lang" "tests/$lang/ssr/ready_cache.out"
         add_job script "ssr/$lang/page-cache" "tools/bash/test-page-cache.sh" "$lang" "tests/$lang/ssr/page_cache.out"
         add_job script "ssr/$lang/server-reuse" "tools/bash/test-server-reuse.sh" "$lang" "tests/$lang/ssr/server_reuse.out"
         add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"

@@ -433,9 +433,10 @@ and run `salam migrate up`.
   change that cannot be undone gets no down file.
 - Hand written triggers, views and data fixes stay as they are.
 
-`orm.Migrate` (not written yet) applies the migrations that were embedded at build time, so a
-console tool ships as one program. The database URL comes from `--db`, then
-`DATABASE_URL`; API projects keep their current prefix and config.
+`orm.Migrate(c)` applies the migrations that were put into the program at
+build time, so a console tool ships as one file. It returns how many ran,
+refuses to run inside a transaction and shares its history with
+`salam migrate`. The command takes its database URL from `--database`.
 
 ## 10. Layers
 

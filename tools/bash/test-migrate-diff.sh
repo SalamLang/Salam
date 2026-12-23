@@ -108,3 +108,17 @@ diff_run init idx
 models idx sqlite "    pub other: int? = null" "    pub n: int = 0"
 diff_run drop idx --allow-drop
 show idx/migrations/002_drop.sql idx/migrations/002_drop.down.sql
+
+echo "== new"
+mkdir -p made
+cd made || exit 1
+printf 'func main:\n    println "x"\nend\n' >main.salam
+printf '[db]\ndialect = "sqlite"\n' >salam.toml
+"$salam" new model blog_post --no-color --log-level=error 2>&1
+"$salam" new query blog_posts --no-color --log-level=error 2>&1
+show models/blog_post.salam queries/blog_posts.sql
+printf 'include blog_post_model "models/blog_post.salam"\n\nfunc main:\n    _p := blog_post_model.BlogPost {}\nend\n' >main.salam
+diff_run create .
+printf '[package]\nname = "x"\n' >salam.toml
+"$salam" new query other --no-color --log-level=error 2>&1
+echo "exit $?"

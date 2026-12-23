@@ -69,6 +69,7 @@ struct Vl:
     pub out: Vector<bool> = Vector {}
     pub lost: Vector<bool> = Vector {}
     pub globs: Vector<str> = Vector {}
+    pub gts: Vector<str> = Vector {}
     pub start: Vector<bool> = Vector {}
     pub site: int = 0
 end
@@ -227,6 +228,11 @@ func vl_root_decl(v &: Vf, l &: Vl, a &: at.Ast, path: str, use: int): int:
     end
     if l.globs.Len() > 0 and (vf_param(v, a, root) or vf_lambda_param(v, a, root, use)):
         ret 0
+    end
+    repeat l.globs.Len() in g:
+        if str.Contains(l.globs.Get(g), ".") and vl_under(path, l.globs.Get(g)):
+            ret l.sum ? l.pdecl : vl_glob_id(g)
+        end
     end
     if l.sum:
         ret str.Equals(root, l.pname) ? l.pdecl : 0
@@ -437,6 +443,7 @@ func vl_summary_of(s &: Sema, a &: at.Ast, d: int, slot: int, ts: str, glob: str
     l.pname = slot == 0 ? "this" : co.Share((slot < 0 ? glob : at.At(a, p).name) + "")
     if slot < 0:
         l.globs.Push(l.pname)
+        l.gts.Push(co.Share(ts + ""))
     end
     l.pdecl = -1
     repeat 2:
@@ -537,6 +544,7 @@ func vl_free(l &: Vl):
     l.out.Free()
     l.lost.Free()
     l.globs.Free()
+    l.gts.Free()
     l.start.Free()
 end
 
@@ -1065,18 +1073,38 @@ func vl_reaches(s &: Sema, a &: at.Ast, call: int, name: str): bool:
     ret g_vl_reach.Get(key)
 end
 
-func vl_call_globals(s &: Sema, l &: Vl, a &: at.Ast, st &: Vector<bool>, call: int):
+func vl_name_in(s &: Sema, v &: Vf, a &: at.Ast, call: int, callee: int, name: str): str:
+    c := at.At(a, call).a
+    dot := str.IndexOf(name, ".")
+    away := at.KindOf(a, c) == at.AST_MEMBER and
+        (ow_is_pkg_obj(s, a, at.At(a, c).a) or vf_receiver(s, a, call) == 0)
+    if dot < 0:
+        ret away ? "" : name
+    end
+    if away:
+        ret str.Equals(vf_path(a, at.At(a, c).a), str.SubstrIn(name, 0, dot)) ? vl_bare_name(name) : ""
+    end
+    near := at.KindOf(a, c) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, callee).src_file, at.At(a, v.fnid).src_file)
+    ret near ? name : ""
+end
+
+func vl_bare_name(name: str): str:
+    dot := str.IndexOf(name, ".")
+    ret dot < 0 ? name : co.Share(str.SubstrIn(name, dot + 1, str.Len(name)))
+end
+
+func vl_call_globals(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, call: int):
     callee := su_call_decl(s, call)
     user := vl_user_fn(a, callee)
     repeat l.globs.Len() in g:
         name := l.globs.Get(g)
-        if not vl_reaches(s, a, call, name):
+        if not vl_reaches(s, a, call, vl_bare_name(name)):
             continue
         end
         d := l.sum ? l.pdecl : vl_glob_id(g)
-        sym := scope_lookup_local(s, s.global, name)
-        ts := sym == 0 ? "" : type_to_string(s, sym_at(s, sym).ty)
-        first := user and str.Len(ts) > 0 ? vl_summary_of(s, a, callee, -1, ts, name) : -1
+        inner := user ? vl_name_in(s, v, a, call, callee, name) : ""
+        first := str.Len(inner) > 0 ? vl_summary_of(s, a, callee, -1, l.gts.Get(g), inner) : -1
         mut k := 0
         repeat l.paths.Len() in i:
             if l.decls.Get(i) != d:
@@ -1151,7 +1179,7 @@ func vl_walk_call(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, 
             vl_give(s, v, l, a, st, c, nid, i + 1)
         end
     end
-    vl_call_globals(s, l, a, st, nid)
+    vl_call_globals(s, v, l, a, st, nid)
     if node_flag(s.noret_calls, nid):
         repeat st.Len() in q:
             st.Set(q, false)
@@ -2219,26 +2247,52 @@ func vl_collect_globals(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, body: int):
     mut i := from
     until i <= v.fin.Get(from):
         n := v.order.Get(i)
-        here := v.lamb.Get(i) == lam and at.KindOf(a, n) == at.AST_IDENTIFIER
+        here := v.lamb.Get(i) == lam
         i++
         if not here or vf_scalar(s, at.At(a, n).type_str):
             continue
         end
-        name := at.At(a, n).name
-        sym := scope_lookup_local(s, s.global, name)
-        if sym == 0 or str.StartsWith(name, "__") or sym_at(s, sym).kind != SYM_VAR or sym_at(s, sym).decl == 0 or
-            ow_str_in(l.globs, name) or vf_decl_of(v, a, name, n) != 0 or vf_param(v, a, name) or
-            vf_lambda_param(v, a, name, n):
+        sym := vl_glob_sym(s, v, a, n)
+        name := vf_path(a, n)
+        if sym == 0 or sym_at(s, sym).kind != SYM_VAR or sym_at(s, sym).decl == 0 or ow_str_in(l.globs, name):
             continue
         end
         decl := sym_at(s, sym).decl
         half := l.paths.Len()
         l.globs.Push(co.Share(name + ""))
-        vl_add_all(s, l, a, vl_glob_id(l.globs.Len() - 1), l.globs.Last(), type_to_string(s, sym_at(s, sym).ty))
+        l.gts.Push(co.Share(type_to_string(s, sym_at(s, sym).ty) + ""))
+        vl_add_all(s, l, a, vl_glob_id(l.globs.Len() - 1), l.globs.Last(), l.gts.Last())
         repeat l.paths.Len() - half in j:
             l.start.Push(vl_begins(s, v, a, body, decl, vl_tail(l.paths.Get(half + j), name)))
         end
     end
+end
+
+func vl_glob_sym(s &: Sema, v &: Vf, a &: at.Ast, n: int): int:
+    k := at.KindOf(a, n)
+    root := k == at.AST_MEMBER ? at.At(a, n).a : n
+    if at.KindOf(a, root) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name := at.At(a, root).name
+    if str.StartsWith(name, "__") or vf_decl_of(v, a, name, n) != 0 or vf_param(v, a, name) or
+        vf_lambda_param(v, a, name, n):
+        ret 0
+    end
+    if k == at.AST_IDENTIFIER:
+        ret scope_lookup_local(s, s.global, name)
+    end
+    pk := scope_lookup(s, s.global, name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE or sym_at(s, pk).members == 0:
+        ret 0
+    end
+    home := sym_at(s, pk).members
+    repeat s.pkg_cache_syms.Len() in i:
+        if sym_at(s, s.pkg_cache_syms.Get(i)).members == home and pkg_in_stdlib(s.pkg_cache_paths.Get(i)):
+            ret 0
+        end
+    end
+    ret scope_lookup_local(s, home, at.At(a, n).name)
 end
 
 func vl_check(s &: Sema, v &: Vf, a &: at.Ast, body: int):

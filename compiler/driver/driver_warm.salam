@@ -14,6 +14,7 @@ include lp "../langpack.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
 include sm "../semantic/semantic.salam"
+include lv "../llvmgen/llvmgen.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 // A dev server builds the same page again on every save, and most of a build
@@ -35,6 +36,7 @@ const K_WARM_ANSWERED := 113
 const K_WARM_REPLY_FD := 200
 
 mut g_warm_note := ""
+mut g_warm_wrote := ""
 mut g_warm_ready := false
 mut g_warm_wants := ""
 mut g_warm_std := ""
@@ -141,9 +143,32 @@ func warm_wrote(
     each at_place in sm.StdReached(s, a):
         str.BufAppend(b, "+" + at_place + "\n")
     end
+    g_warm_wrote = str.BufStr(b)
+    str.BufFree(b)
+    _w := io.WriteFile(g_warm_note, g_warm_wrote)
+    if not str.Equals(mode, "native"):
+        g_warm_note = ""
+    end
+end
+
+func warm_made(plan: str, made: Vector<str>):
+    if str.Len(g_warm_note) == 0 or str.Len(g_warm_wrote) == 0 or str.Len(plan) == 0:
+        ret
+    end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, g_warm_wrote)
+    str.BufAppend(b, "=" + plan + "\n")
+    each name in made:
+        str.BufAppend(b, "*" + name + "\n")
+    end
     _w := io.WriteFile(g_warm_note, str.BufStr(b))
     str.BufFree(b)
     g_warm_note = ""
+end
+
+func warm_is_package(line: str): bool:
+    ret not str.StartsWith(line, "+") and not str.StartsWith(line, "*") and
+        not str.StartsWith(line, "=")
 end
 
 // warm_covers reports that what is loaded is enough for a build that wants
@@ -157,13 +182,13 @@ func warm_covers(wants: str): bool:
     mut packages := 0
     each line in str.Split(g_warm_wants, "\n"):
         have.Put(line, true)
-        packages += str.StartsWith(line, "+") ? 0 : 1
+        packages += warm_is_package(line) ? 1 : 0
     end
     each line in str.Split(wants, "\n"):
         if not have.Has(line):
             ret false
         end
-        packages -= str.StartsWith(line, "+") ? 0 : 1
+        packages -= warm_is_package(line) ? 1 : 0
     end
     ret packages == 0
 end
@@ -175,11 +200,18 @@ func warm_load(wants: str):
     defer paths.Free()
     mut reached := HashMap {} as HashMap<str, bool>
     defer reached.Free()
+    mut made := HashMap {} as HashMap<str, bool>
+    defer made.Free()
+    mut plan := ""
     lines := str.Split(wants, "\n")
     repeat lines.Len() - 1 in j:
         line := lines.Get(j + 1)
         if str.StartsWith(line, "+"):
             reached.Put(str.Substr(line, 1, str.Len(line) - 1), true)
+        else str.StartsWith(line, "*"):
+            made.Put(str.Substr(line, 1, str.Len(line) - 1), true)
+        else str.StartsWith(line, "="):
+            plan = str.Substr(line, 1, str.Len(line) - 1)
         else str.Len(line) > 0:
             paths.Push(line)
         end
@@ -207,6 +239,10 @@ func warm_load(wants: str):
         sm.SetServerMode(1)
     end
     g_warm_ready = sm.Preload(g_warm_sema, g_warm_ast, paths, reached)
+    if g_warm_ready:
+        _g := sm.Rebind(g_warm_sema, "<std>", "en")
+        lv.ReadyMake(g_warm_sema, g_warm_ast, plan, made)
+    end
 end
 
 func warm_words(line: str): Vector<str>:
@@ -472,6 +508,7 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
             g_warm_setup = false
         end
         if str.Len(wants) > 0 and not warm_covers(wants):
+            lv.ReadyFree()
             if g_warm_ready:
                 sm.Free(g_warm_sema)
                 at.FreeAst(g_warm_ast)

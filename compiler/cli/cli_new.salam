@@ -3,6 +3,8 @@ package cli
 import os
 import io
 import str
+import encoding.toml
+import encoding.value
 
 include dr "../driver/driver.salam"
 include i18 "../i18n.salam"
@@ -241,6 +243,28 @@ func new_page_name(route: str, params &: Vector<str>): str:
     ret name + suffix
 end
 
+func manifest_text(section: str, key: str): str:
+    if not os.Exists("salam.toml"):
+        ret ""
+    end
+    mut doc := value.Value {}
+    try:
+        doc = toml.Decode(io.ReadFile("salam.toml"))
+    catch _e:
+        ret ""
+    end
+    mut ok := false
+    table := value.ObjectGetOk(doc, section, ok)
+    if not ok or not value.IsObject(table):
+        ret ""
+    end
+    found := value.ObjectGetOk(table, key, ok)
+    if not ok or not value.IsString(found):
+        ret ""
+    end
+    ret str.Clone(value.AsString(found))
+end
+
 func new_item(opt &: dr.Dr): int:
     kind := opt.new_name
     raw := str.Trim(opt.new_item)
@@ -263,6 +287,7 @@ func new_item(opt &: dr.Dr): int:
     base := pth.PathBase(raw)
     mut rel := ""
     mut body := ""
+    mut table := ""
     if str.Equals(kind, "page"):
         mut params := Vector {} as Vector<str>
         defer params.Free()
@@ -282,9 +307,27 @@ func new_item(opt &: dr.Dr): int:
     else str.Equals(kind, "middleware"):
         rel = "middleware/" + pth.SnakeName(base) + ".salam"
         body = tpl_new_middleware(fa)
-    else str.Equals(kind, "input") or str.Equals(kind, "output") or str.Equals(kind, "model"):
+    else str.Equals(kind, "input") or str.Equals(kind, "output"):
         rel = kind + "s/" + pth.SnakeName(base) + ".salam"
         body = tpl_new_struct(fa, fa ? base : pth.PascalName(base), fa ? "نام" : "name")
+    else str.Equals(kind, "model"):
+        rel = "models/" + pth.SnakeName(base) + ".salam"
+        plural := pth.SnakeName(base) + "s"
+        model := fa ? base : pth.PascalName(base)
+        dialect := manifest_text("db", "dialect")
+        if dialect.Len() > 0:
+            table = plural
+            body = tpl_new_table(fa, model, table, str.Equals(dialect, "mysql"))
+        else:
+            body = tpl_new_struct(fa, model, fa ? "نام" : "name")
+        end
+    else str.Equals(kind, "query"):
+        if manifest_text("db", "dialect").Len() == 0:
+            io.EPrintln(i18.Tr("salam: 'new query' needs a 'dialect' under [db] in salam.toml"))
+            ret 2
+        end
+        rel = "queries/" + pth.SnakeName(base) + ".sql"
+        body = tpl_new_query(fa)
     else str.Equals(kind, "type"):
         rel = "types/" + pth.SnakeName(base) + ".salam"
         body = tpl_new_type(fa, fa ? base : pth.PascalName(base))
@@ -317,6 +360,19 @@ func new_item(opt &: dr.Dr): int:
         ret 2
     end
     println co.Format1(i18.Tr("created %s"), co.ArgStr(rel))
+    if table.Len() > 0:
+        if not str.Equals(manifest_text("project", "type"), "api"):
+            keyword := fa ? "فراخوانی" : "include"
+            alias := pth.PathBase(rel)
+            println co.Format3(
+                i18.Tr("add to your program: %s %s \"%s\""),
+                co.ArgStr(keyword),
+                co.ArgStr(str.Substr(alias, 0, alias.Len() - 6) + "_model"),
+                co.ArgStr(rel)
+            )
+        end
+        println co.Format1(i18.Tr("next: salam migrate diff create_%s"), co.ArgStr(table))
+    end
     ret 0
 end
 

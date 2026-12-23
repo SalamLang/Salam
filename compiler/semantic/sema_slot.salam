@@ -28,6 +28,7 @@ struct Slot:
     pub item: int = 0
     pub alias: int = 0
     pub keep: bool = false
+    pub whole: bool = false
 end
 
 func sl_owns(s &: Sema, a &: at.Ast, nid: int): bool:
@@ -229,6 +230,10 @@ func sl_mentions(s &: Sema, v &: Vf, a &: at.Ast, n: int, q: Slot): bool:
         str.StartsWith(path, "__e"):
         ret false
     end
+    from := q.whole ? vf_path(a, vl_bare(a, at.At(a, d).a)) : ""
+    if str.Len(from) > 0:
+        ret vl_under(q.base, from) or vl_under(from, q.base)
+    end
     mut roots := Vector {} as Vector<str>
     vf_roots(s, v, a, n, roots, 0)
     mut hit := false
@@ -256,7 +261,7 @@ end
 
 func sl_drop_call(s &: Sema, v &: Vf, a &: at.Ast, call: int, q: Slot): bool:
     recv := vf_receiver(s, a, call)
-    if recv == 0 or not str.Equals(vf_path(a, recv), q.base):
+    if q.whole or recv == 0 or not str.Equals(vf_path(a, recv), q.base):
         ret false
     end
     m := vf_method(a, call)
@@ -424,8 +429,24 @@ func sl_own_turn(s &: Sema, v &: Vf, a &: at.Ast, n: int, q: Slot): bool:
         vl_same(s, v, a, at.Child(a, e, 0), q.index)
 end
 
+func sl_fresh_turn(v &: Vf, a &: at.Ast, loop: int, q: Slot): bool:
+    dot := str.IndexOf(q.base, ".")
+    root := dot < 0 ? q.base + "" : str.SubstrIn(q.base, 0, dot)
+    d := vf_decl_of(v, a, root, q.item)
+    k := d == 0 ? 0 : at.KindOf(a, d)
+    ret (k == at.AST_EACH and v.pos.Get(d) >= v.pos.Get(loop)) or
+        (k == at.AST_VAR_DECL and v.pos.Get(d) > v.pos.Get(loop))
+end
+
 func sl_round_uses(s &: Sema, v &: Vf, a &: at.Ast, loop: int, site: int, q: Slot): bool:
     top := v.pos.Get(loop)
+    if q.whole:
+        if sl_fresh_turn(v, a, loop, q):
+            ret false
+        end
+        turn := at.KindOf(a, loop) == at.AST_FOR ? at.At(a, loop).d : at.At(a, loop).b
+        ret sl_uses(s, v, a, top + 1, v.pos.Get(turn) - 1, q) or not sl_late_ok(s, v, a, turn, q)
+    end
     sweep := sl_sweeps(s, v, a, loop, q)
     k := at.KindOf(a, loop)
     head := k == at.AST_EACH ? at.At(a, loop).a : 0
@@ -475,17 +496,34 @@ func sl_late_ok(s &: Sema, v &: Vf, a &: at.Ast, body: int, q: Slot): bool:
     ret not sl_uses(s, v, a, v.pos.Get(body), v.fin.Get(v.pos.Get(body)), q)
 end
 
+func sl_lent(v &: Vf, a &: at.Ast, name: str): bool:
+    repeat at.ChildCount(a, v.fnid) in i:
+        c := at.Child(a, v.fnid, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_PARAM and str.Equals(at.At(a, c).name, name):
+            ret not at.At(a, c).is_ref and not vf_ptr(at.At(a, c).type_str)
+        end
+    end
+    ret false
+end
+
 func sl_local(s &: Sema, v &: Vf, a &: at.Ast, nid: int, q: Slot): bool:
     dot := str.IndexOf(q.base, ".")
     root := dot < 0 ? q.base + "" : str.SubstrIn(q.base, 0, dot)
     d := vf_decl_of(v, a, root, nid)
-    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or v.lamb.Get(v.pos.Get(d)) != v.lamb.Get(v.pos.Get(nid)):
+    lent := q.whole and (d == 0 ? sl_lent(v, a, root) : at.KindOf(a, d) == at.AST_EACH)
+    if not lent and
+        (d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or v.lamb.Get(v.pos.Get(d)) != v.lamb.Get(v.pos.Get(nid))):
         ret false
     end
-    init := at.At(a, d).a
-    if init == 0 or vf_ptr(at.At(a, init).type_str) or
-        (at.KindOf(a, init) != at.AST_IDENTIFIER and vf_borrows(s, v, a, init) and
-            str.Len(sl_source(s, v, a, d)) == 0):
+    if d != 0 and v.lamb.Get(v.pos.Get(d)) != v.lamb.Get(v.pos.Get(nid)):
+        ret false
+    end
+    init := lent ? 0 : at.At(a, d).a
+    if not lent and (init == 0 or vf_ptr(at.At(a, init).type_str)):
+        ret false
+    end
+    if not lent and not q.whole and at.KindOf(a, init) != at.AST_IDENTIFIER and vf_borrows(s, v, a, init) and
+        str.Len(sl_source(s, v, a, d)) == 0:
         ret false
     end
     repeat v.order.Len() in i:
@@ -517,6 +555,7 @@ func sl_settled(s &: Sema, v &: Vf, a &: at.Ast, nid: int, first: Slot): bool:
     until cur != 0:
         up := vf_parent(v, cur)
         k := at.KindOf(a, up)
+        mut turn := 0
         if k == at.AST_BLOCK:
             mut i := sl_place(a, up, cur) + 1
             until i < at.ChildCount(a, up):
@@ -531,6 +570,13 @@ func sl_settled(s &: Sema, v &: Vf, a &: at.Ast, nid: int, first: Slot): bool:
                 from := v.pos.Get(x)
                 if sl_uses(s, v, a, from, v.fin.Get(from), q):
                     ret false
+                end
+                if at.KindOf(a, x) == at.AST_RETURN:
+                    ret sl_local(s, v, a, nid, q)
+                end
+                if q.whole and at.KindOf(a, x) == at.AST_CONTINUE and vl_loop_of(v, a, x) != 0:
+                    turn = vl_loop_of(v, a, x)
+                    break
                 end
                 if vl_stops(a, x) and not sl_local(s, v, a, nid, q):
                     ret false
@@ -555,6 +601,9 @@ func sl_settled(s &: Sema, v &: Vf, a &: at.Ast, nid: int, first: Slot): bool:
             end
         end
         cur = up
+        until turn != 0 and vf_parent(v, cur) != turn:
+            cur = vf_parent(v, cur)
+        end
     end
     ret sl_local(s, v, a, nid, q)
 end
@@ -670,6 +719,122 @@ func sl_event(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, keep: bool):
     sl_report(s, v, a, nid, name, keep)
 end
 
+func sl_defer_of(v &: Vf, a &: at.Ast, nid: int): int:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) != at.AST_DEFER:
+        if at.KindOf(a, cur) == at.AST_LAMBDA:
+            ret 0
+        end
+        cur = vf_parent(v, cur)
+    end
+    ret cur
+end
+
+func sl_last_use(s &: Sema, v &: Vf, a &: at.Ast, late: int, site: int, q: Slot): bool:
+    blk := vf_parent(v, late)
+    mut i := sl_place(a, blk, late) + 1
+    until i < at.ChildCount(a, blk):
+        x := at.Child(a, blk, i)
+        if sl_settles(s, v, a, x, q) and not sl_gives_alias(s, v, a, x, q):
+            ret true
+        end
+        if vl_stops(a, x):
+            break
+        end
+        i++
+    end
+    dot := str.IndexOf(q.base, ".")
+    root := dot < 0 ? q.base + "" : str.SubstrIn(q.base, 0, dot)
+    d := vf_decl_of(v, a, root, late)
+    if d == 0 ? not sl_lent(v, a, root) : at.KindOf(a, d) != at.AST_VAR_DECL:
+        ret false
+    end
+    loop := vl_loop_of(v, a, late)
+    if loop != 0 and (d == 0 or v.pos.Get(d) < v.pos.Get(loop)):
+        ret false
+    end
+    if sl_uses(s, v, a, site + 1, v.fin.Get(v.pos.Get(late)), q):
+        ret false
+    end
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_DEFER and v.pos.Get(n) < v.pos.Get(late) and not sl_added(a, n) and
+            not sl_late_ok(s, v, a, at.At(a, n).a, q):
+            ret false
+        end
+    end
+    ret true
+end
+
+func sl_fine(s &: Sema, v &: Vf, a &: at.Ast, call: int, q: Slot): bool:
+    late := sl_defer_of(v, a, call)
+    if late != 0:
+        ret sl_last_use(s, v, a, late, v.fin.Get(v.pos.Get(call)), q)
+    end
+    ret sl_settled(s, v, a, call, q)
+end
+
+func sl_takes(s &: Sema, a &: at.Ast, call: int, slot: int, nid: int): bool:
+    e := vf_effect(s, a, call, slot)
+    callee := su_call_decl(s, call)
+    if e != VF_GROW or at.At(a, nid).ref_arg or not vl_user_fn(a, callee):
+        ret e == VF_FREE or e == VF_GROW
+    end
+    first := vl_summary(s, a, callee, slot, at.At(a, nid).type_str)
+    n := first < 0 ? 0 : g_vl_bits.Get(first)
+    repeat n in k:
+        if (g_vl_bits.Get(first + 1 + k) / VL_GROWS) % 2 == 1:
+            ret true
+        end
+    end
+    ret first < 0
+end
+
+func sl_spent(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, given: bool, depth: int):
+    e := vl_bare(a, nid)
+    path := vf_path(a, e)
+    if depth > 8 or str.Len(path) == 0 or not sl_owns(s, a, e):
+        ret
+    end
+    here := Slot { ok = true, base = path, item = call, whole = true }
+    if given and not sl_fine(s, v, a, call, here):
+        sl_spent_at(s, v, a, nid, path)
+        ret
+    end
+    dot := str.IndexOf(path, ".")
+    root := co.Share(dot < 0 ? path + "" : str.SubstrIn(path, 0, dot))
+    d := vf_decl_of(v, a, root, e)
+    init := d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL ? 0 : vl_bare(a, at.At(a, d).a)
+    from := init == 0 ? "" : vf_path(a, init)
+    copied := Slot { ok = true, base = root, item = d, alias = d, whole = true }
+    if str.Len(from) == 0 or vf_ptr(at.At(a, init).type_str) or
+        sl_detached(s, v, a, call, copied):
+        ret
+    end
+    base := co.Share(from + vl_tail(path, root))
+    q := Slot { ok = true, base = base, item = init, alias = d, whole = true }
+    if not sl_detached(s, v, a, call, q) and not sl_fine(s, v, a, call, q):
+        sl_spent_at(s, v, a, nid, base)
+        ret
+    end
+    if dot < 0:
+        sl_spent(s, v, a, call, init, false, depth + 1)
+    end
+end
+
+func sl_spent_at(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str):
+    vf_diag(
+        s, v, a, VF_STALE_CODE, nid,
+        co.Format2(
+            i18.Tr("a copy of '%s' is freed or changed here, and '%s' still holds the old memory"),
+            co.ArgStr(name), co.ArgStr(name)
+        ),
+        co.Format2(
+            i18.Tr("give '%s' a new value right after this, or work on '%s' itself instead of a copy"),
+            co.ArgStr(name), co.ArgStr(name)
+        )
+    )
+end
+
 func sl_report(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str, keep: bool):
     mut msg := i18.Tr("a copy of an element of '%s' is freed or changed here, and '%s' still holds the old memory")
     mut help := i18.Tr("change it in place with '%s.Ref(i)', put it back with Set or Put, or free '%s' right after")
@@ -683,6 +848,19 @@ func sl_report(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str, keep: bool)
     )
 end
 
+func sl_filled_here(s &: Sema, v &: Vf, a &: at.Ast, recv: int): bool:
+    if at.KindOf(a, recv) != at.AST_IDENTIFIER:
+        ret at.KindOf(a, recv) == at.AST_CALL and not vf_borrows(s, v, a, recv) and
+            not vf_ptr(at.At(a, recv).type_str)
+    end
+    d := vf_decl_of(v, a, at.At(a, recv).name, recv)
+    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL:
+        ret false
+    end
+    init := vl_bare(a, at.At(a, d).a)
+    ret init != 0 and not vf_ptr(at.At(a, init).type_str) and not vf_borrows(s, v, a, init)
+end
+
 func sl_free_all(s &: Sema, v &: Vf, a &: at.Ast, call: int, recv: int):
     ts := at.At(a, recv).type_str
     if not str.Equals(vf_method(a, call), "free_all") or not ow_is_container(ts):
@@ -692,6 +870,16 @@ func sl_free_all(s &: Sema, v &: Vf, a &: at.Ast, call: int, recv: int):
     keyed := not ow_is_vec(ts)
     key := keyed ? sl_key_ts(s, ts) : "str"
     if (str.Equals(item, "str") or vf_ptr(item)) and (str.Equals(key, "str") or vf_ptr(key)):
+        if not sl_filled_here(s, v, a, recv):
+            vf_diag(
+                s, v, a, VF_RAW_CODE, call,
+                co.Format1(
+                    i18.Tr("FreeAll() frees every text in '%s', and this function cannot prove that all of them are owned"),
+                    co.ArgStr(sl_named(s, v, a, recv))
+                ),
+                i18.Tr("call FreeAll() in the function that creates and fills the container, or in a small function marked '@trusted \"reason\"'")
+            )
+        end
         ret
     end
     vf_diag(
@@ -772,6 +960,9 @@ func sl_check(s &: Sema, v &: Vf, a &: at.Ast):
                 if vf_effect(s, a, n, 0) != VF_READ:
                     sl_event(s, v, a, n, recv, false)
                 end
+                if vf_effect(s, a, n, 0) != VF_READ and vf_effect(s, a, n, 0) != VF_UNKNOWN:
+                    sl_spent(s, v, a, n, recv, false, 0)
+                end
             end
             repeat at.ChildCount(a, n) in j:
                 c := at.Child(a, n, j)
@@ -780,6 +971,9 @@ func sl_check(s &: Sema, v &: Vf, a &: at.Ast):
                 end
                 if copies and not boxed and vf_effect(s, a, n, j + 1) != VF_READ:
                     sl_in_place(s, v, a, n, c)
+                end
+                if not boxed and sl_takes(s, a, n, j + 1, c):
+                    sl_spent(s, v, a, n, c, not at.At(a, c).ref_arg, 0)
                 end
                 if boxed ? vl_keeps_arg(vf_method(a, n)) : vf_effect(s, a, n, j + 1) != VF_READ:
                     sl_event(s, v, a, n, c, boxed or vf_effect(s, a, n, j + 1) == VF_UNKNOWN)

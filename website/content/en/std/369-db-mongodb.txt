@@ -9,7 +9,7 @@ pkg.intro <<
 <p>This package talks to MongoDB directly: it implements the MongoDB wire protocol in Salam itself, so it needs no <code>libmongoc</code> or any other outside library. Documents are built and read with <a href="/std/encoding/bson/"><code>encoding.bson</code></a>.</p>
 <p>Documents returned to you, such as by <code>FindOne</code>, are yours to <code>Free</code>. Databases and collections are only names and need no freeing.</p>
 
-<h2 id="tutorial">Tutorial: a bookshop in nine steps</h2>
+<h2 id="tutorial">Tutorial: a bookshop in ten steps</h2>
 <p>The steps below keep the books of a small shop. Each step is a complete program, and the output under it is what it printed against a real MongoDB 8.0. Run them in order, because each step uses the data the earlier ones left behind.</p>
 <p>First start a server. With Docker that is one command:</p>
 <pre class="code" dir="ltr"><code>docker run -d --name bookshop-mongo -p 27017:27017 mongo:8.0</code></pre>
@@ -53,19 +53,38 @@ pkg.intro <<
 <p>A batch collects inserts, updates and deletes and sends them together.</p>
 {{example.db-mongodb-bulk}}
 
+<h2 id="replica">10. A replica set</h2>
+<p>A <em>replica set</em> is one primary server that takes the writes and secondaries that copy it. When the primary dies the others elect a new one. These commands start three members on one Linux machine:</p>
+<pre class="code" dir="ltr"><code>for port in 27017 27018 27019; do
+  docker run -d --name shop-$port --network host mongo:8.0 --replSet rs0 --port $port
+done
+docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", members: [
+  {_id: 0, host: "localhost:27017", priority: 2},
+  {_id: 1, host: "localhost:27018"},
+  {_id: 2, host: "localhost:27019"}]})'</code></pre>
+<p>Name one or more members in the connection string and add <code>replicaSet</code>; the client finds the rest and follows the primary. It then connects by the names the set itself uses, so those names must be reachable from your machine; to talk to just one server whatever it calls itself, use <code>directConnection=true</code>. <code>Topology</code> shows what it found. <code>With</code> gives the same collection other settings, here reading from a secondary. <code>w=3</code> makes each write wait for all three members, so the read right after it can already see it.</p>
+{{example.db-mongodb-replica}}
+
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
 <p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
-<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code> and <code>socketTimeoutMS</code>. <code>w</code>, <code>journal</code> and <code>wtimeoutMS</code> are sent as the write concern of every write, <code>readConcernLevel</code> with every query, and <code>readPreference</code> allows connecting to a secondary. Options it does not know are ignored.</p>
+<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code> and <code>retryReads</code>. Options it does not know are ignored.</p>
+
+<h2 id="guide-replica">Guide: replica sets and sharding</h2>
+<p><strong>Where reads go.</strong> <code>readPreference</code> is <code>primary</code> (the default), <code>primaryPreferred</code>, <code>secondary</code>, <code>secondaryPreferred</code> or <code>nearest</code>. Writes and <code>RunCommand</code> go to the primary. <code>readPreferenceTags=dc:east</code> picks members by their tags and may be repeated; the first set that matches anything wins. <code>maxStalenessSeconds</code>, at least 90, leaves out secondaries that are too far behind. A secondary can always be a little behind, so a program that must read what it just wrote should read from the primary.</p>
+<p><strong>Settings for one collection.</strong> <code>With</code> takes a document with any of <code>readPreference</code>, <code>readPreferenceTags</code> (an array of tag documents), <code>maxStalenessSeconds</code>, <code>readConcern</code> and <code>writeConcern</code>, and returns the collection with them. The collection you started from is not changed.</p>
+<p><strong>When a server fails.</strong> A write that names one document or inserts documents is sent once more if the connection drops or the primary steps down, and the server makes sure it is applied once. Reads are retried once too. <code>UpdateMany</code>, <code>DeleteMany</code>, <code>RunCommand</code> and reading the next batch of a cursor are not retried. While there is no primary, a call waits up to <code>serverSelectionTimeoutMS</code> (30 seconds) for one.</p>
+<p><strong>Not losing writes.</strong> Before MongoDB 5.0 a write was confirmed by the primary alone, and could be lost when that server died. Add <code>w=majority</code> to the connection string for data that matters. With a member down, creating an index on 4.4 or newer waits until it is back.</p>
+<p><strong>Sharding.</strong> Connect to one or more <code>mongos</code> routers as you would to a single server. The client picks one with a short round trip.</p>
 
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
-<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0.</p>
-<p>This release talks to one server at a time. It finds the primary of a replica set, but it has no read preference, failover or retried writes yet, and no transactions, change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. A client is not safe to share between threads.</p>
+<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing and failover were also tested on 4.2, 4.4, 6.0 and 7.0.</p>
+<p>This release has no transactions, change streams, GridFS, <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
@@ -79,6 +98,7 @@ doc.Client.HasErrorLabel = True when the server marked the failure with this lab
 doc.Client.Ping = Asks the server to answer, to see that it is reachable.
 doc.Client.RunCommand = Runs any server command on a database and returns the whole reply, which you free. The command document is not changed.
 doc.Client.LastReply = A copy of the server's last reply, for fields the helpers do not return, such as <code>writeErrors</code>.
+doc.Client.Topology = The servers the client knows, as an array of documents with <code>address</code>, <code>type</code>, <code>roundTripMs</code> and <code>tags</code>. Free it.
 doc.Client.UseServerApi = Sends the Stable API version, such as <code>"1"</code>, with every command from now on.
 doc.Client.DB = The database with this name. Nothing is sent to the server, and there is nothing to free.
 doc.Client.DefaultDB = The database named in the connection string, or <code>test</code>.
@@ -94,6 +114,7 @@ doc.Database.CreateCollection = Creates a collection, optionally with options su
 doc.Database.Drop = Deletes the database and everything in it.
 doc.Collection = One collection of documents.
 doc.Collection.handle = Where the collection is remembered inside its client.
+doc.Collection.With = The same collection with other read preference, read concern or write concern settings.
 doc.Collection.Name = The collection's name.
 doc.Collection.InsertOne = Inserts one document. A document with no <code>_id</code> gets a new ObjectId, returned in <code>id</code>; your document is not changed.
 doc.Collection.InsertMany = Inserts many documents, split into as many commands as the server's limits need.
@@ -154,6 +175,7 @@ ex.Client.HasErrorLabel = db-mongodb-Client
 ex.Client.Ping = db-mongodb-Client
 ex.Client.RunCommand = db-mongodb-Client
 ex.Client.LastReply = db-mongodb-Client
+ex.Client.Topology = db-mongodb-Client
 ex.Client.UseServerApi = db-mongodb-Client
 ex.Client.DB = db-mongodb-Client
 ex.Client.DefaultDB = db-mongodb-Client
@@ -169,6 +191,7 @@ ex.Database.CreateCollection = db-mongodb-Database
 ex.Database.Drop = db-mongodb-Database
 ex.Collection = db-mongodb-Collection
 ex.Collection.handle = db-mongodb-Collection
+ex.Collection.With = db-mongodb-Collection
 ex.Collection.Name = db-mongodb-Collection
 ex.Collection.InsertOne = db-mongodb-Collection
 ex.Collection.InsertMany = db-mongodb-Collection

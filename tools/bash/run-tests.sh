@@ -1653,7 +1653,7 @@ if want general; then
                 ;;
             esac
             case "$name" in
-            ref_field_place | vector_ref_nested)
+            ref_field_place | vector_ref_nested | param_shadow_local)
                 add_job build "general/$lang/$name/c" "$f" "$lang" "$exp" "--backend=c"
                 add_job exec "general/$lang/$name/interp" "$f" "$lang" "$exp"
                 if command -v node >/dev/null 2>&1; then

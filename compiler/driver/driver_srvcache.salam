@@ -34,14 +34,14 @@ const K_SRV_KEPT := 8
 mut g_srv_tree := ""
 mut g_srv_slot := ""
 mut g_srv_unit := false
+mut g_srv_skipped := Vector {} as Vector<str>
 
 struct SrvTree:
     pub h: dk.Hash = dk.Hash {}
     pub files: int = 0
     pub bytes: i64 = 0 as i64
     pub ok: bool = true
-    pub out_dir: str = ""
-    pub out_final: str = ""
+    pub skipped: Vector<str> = Vector {}
 end
 
 func srv_note_unit(clean: bool):
@@ -78,6 +78,10 @@ func srv_file(t &: SrvTree, path: str):
         t.ok = false
         ret
     end
+    if size <= 0 as i64:
+        srv_stat(t, path)
+        ret
+    end
     text := os.ReadFile(path)
     if str.ByteLen(text) as i64 == size:
         dk.Feed(t.h, path)
@@ -86,6 +90,15 @@ func srv_file(t &: SrvTree, path: str):
         srv_stat(t, path)
     end
     mem.Free(text as void*)
+end
+
+func srv_is_skipped(t: SrvTree, dir: str): bool:
+    each name in t.skipped:
+        if str.Equals(name, dir):
+            ret true
+        end
+    end
+    ret false
 end
 
 func srv_walk(t &: SrvTree, dir: str, assets: bool, depth: int):
@@ -103,9 +116,7 @@ func srv_walk(t &: SrvTree, dir: str, assets: bool, depth: int):
         end
         full := pth.PathJoin(dir, name)
         if os.IsDir(full):
-            if not str.Equals(full, t.out_dir) and not str.Equals(full, t.out_final) and not str.Equals(
-                full, t.out_final + ".lock"
-            ) and not str.Equals(full, t.out_final + ".old"):
+            if not srv_is_skipped(t, full):
                 dk.Feed(t.h, full + "/")
                 srv_walk(t, full, assets or (depth == 0 and str.Equals(name, "public")), depth + 1)
             end
@@ -182,10 +193,16 @@ end
 
 func srv_tree_sum(opt &: Dr, slot: str): str:
     mut t := SrvTree {}
-    t.out_dir = pth.PathDir(abs_of(opt.output))
-    t.out_final = str.EndsWith(t.out_dir, ".tmp") ? str.Substr(
-        t.out_dir, 0, str.Len(t.out_dir) - 4
-    ) : t.out_dir
+    out_dir := pth.PathDir(abs_of(opt.output))
+    final := str.EndsWith(out_dir, ".tmp") ? str.Substr(out_dir, 0, str.Len(out_dir) - 4) : out_dir.Copy()
+    t.skipped.Push(out_dir)
+    t.skipped.Push(final)
+    t.skipped.Push(final + ".lock")
+    t.skipped.Push(final + ".old")
+    g_srv_skipped.Clear()
+    each dir in t.skipped:
+        g_srv_skipped.Push(str.Clone(dir))
+    end
     root := pth.PathDir(abs_of(opt.input))
     dk.Feed(t.h, slot)
     srv_above(t, root)
@@ -193,7 +210,7 @@ func srv_tree_sum(opt &: Dr, slot: str): str:
     if str.Len(design) > 0 and os.Exists(design) and not os.IsDir(design):
         srv_file(t, design)
     end
-    if not str.Equals(root, t.out_dir):
+    if not str.Equals(root, t.skipped.Get(0)):
         srv_walk(t, root, false, 0)
     else:
         t.ok = false
@@ -300,6 +317,18 @@ func srv_reuse(opt &: Dr): bool:
     ret true
 end
 
+func srv_in_tree(path: str, home: str): bool:
+    if not str.StartsWith(path, home) or str.Contains(path, "/.") or str.Contains(path, "/node_modules/"):
+        ret false
+    end
+    each dir in g_srv_skipped:
+        if str.StartsWith(path, dir + "/"):
+            ret false
+        end
+    end
+    ret true
+end
+
 func srv_keep(opt &: Dr):
     if str.Len(g_srv_tree) == 0 or not g_srv_unit or sm.UsesBuildDate():
         ret
@@ -315,9 +344,7 @@ func srv_keep(opt &: Dr):
     mut vals := Vector {} as Vector<str>
     repeat paths.Len() in i:
         path := abs_of(paths.Get(i))
-        if str.StartsWith(path, home) and not str.Contains(path, "/.") and not str.Contains(
-            path, "/node_modules/"
-        ) or sm.IsStdSource(path) or seen.Has(path):
+        if srv_in_tree(path, home) or sm.IsStdSource(path) or seen.Has(path):
             continue
         end
         if str.Equals(sums.Get(i), "-"):

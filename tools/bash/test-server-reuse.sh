@@ -86,3 +86,13 @@ same first damaged "after damage"
 echo "== changed std"
 printf '\n' >>"$work/lib/std/str/str.salam"
 build std
+
+echo "== source inside the output folder"
+mkdir -p "$work/site/made"
+mv "$work/shared/words.salam" "$work/site/made/words.salam"
+edit site/pages/about.salam '\.\.\/shared\/words' 'made\/words'
+build site/made/server
+build site/made/server
+edit site/made/words.salam shared-one shared-two
+build site/made/server
+has site/made/server shared-two

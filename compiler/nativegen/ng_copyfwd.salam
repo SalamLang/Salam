@@ -1,0 +1,99 @@
+package nativegen
+
+const CF_WINDOW := 16
+const CF_DEAD_STEPS := 4000
+
+func cf_gpr(r: int): bool:
+    ret r >= 0 and r < 16 and r != RSP
+end
+
+func cf_uses(uses &: Vector<int>, r: int): bool:
+    each u in uses:
+        if u == r:
+            ret true
+        end
+    end
+    ret false
+end
+
+func cf_rewrite(g &: Ng, j: int, a: int, b: int, uses &: Vector<int>, defs &: Vector<int>): bool:
+    o0 := g.mc.r0[j]
+    o1 := g.mc.r1[j]
+    ob := g.mc.mb[j]
+    oi := g.mc.mi[j]
+    mk := g.mc.mk[j]
+    mi_regs(g, j, uses, defs)
+    wr := cf_uses(defs, a)
+    if not wr and o0 == a:
+        g.mc.r0[j] = b
+    end
+    if o1 == a:
+        g.mc.r1[j] = b
+    end
+    if mk == MK_BI and ob == a:
+        g.mc.mb[j] = b
+    end
+    if (mk == MK_BI or mk == MK_FRAME) and oi == a:
+        g.mc.mi[j] = b
+    end
+    mi_regs(g, j, uses, defs)
+    if cf_uses(uses, a):
+        g.mc.r0[j] = o0
+        g.mc.r1[j] = o1
+        g.mc.mb[j] = ob
+        g.mc.mi[j] = oi
+        ret false
+    end
+    ret true
+end
+
+func copy_forward(g &: Ng):
+    if g.arch != NG_ARCH_X64:
+        ret
+    end
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    jump_refs(g, refs, lpos)
+    n := g.mc.op.Len()
+    repeat n in i:
+        if g.mc.op[i] != M_MOV_RR or g.mc.sz[i] != 8:
+            continue
+        end
+        a := g.mc.r0[i]
+        b := g.mc.r1[i]
+        if a == b or not cf_gpr(a) or not cf_gpr(b):
+            continue
+        end
+        mut j := i + 1
+        mut seen := 0
+        until j < n and seen < CF_WINDOW:
+            op := g.mc.op[j]
+            if op == M_NOP:
+                j++
+                continue
+            end
+            if op == M_LABEL or op == M_JMP or op == M_CALL or op == M_CALLR or op == M_RET or
+                not (op == M_JCC or sf_known(op)):
+                break
+            end
+            seen++
+            if op != M_JCC:
+                _all := cf_rewrite(g, j, a, b, uses, defs)
+                mi_regs(g, j, uses, defs)
+                if cf_uses(defs, a) or cf_uses(defs, b):
+                    break
+                end
+            end
+            j++
+        end
+        if reg_dead_after(g, i, a, lpos, uses, defs, CF_DEAD_STEPS):
+            g.mc.op[i] = M_NOP
+        end
+    end
+    refs.Free()
+    lpos.Free()
+    uses.Free()
+    defs.Free()
+end

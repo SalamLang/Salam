@@ -92614,6 +92614,11 @@ end
 func salam_set_here(loc: str):
 _salam_here = loc as void*
 end
+func salam_get_here(): str:
+mut here := null as void*
+here = _salam_here
+ret here as str
+end
 func salam_slice_oob(lo: i64, hi: i64, len: i64): i64:
 printerrln "salam: slice bounds [".Concat(
 numfmt.FormatInt(lo)
@@ -92822,8 +92827,9 @@ func salam_w128_hash(lo: u64, hi: u64): u64:
 ret salam_hash_int(salam_hash_int(hi) ^ lo)
 end
 noret func salam_panic(msg: str):
-if _salam_here != null and str.StartsWith(msg, "Vector."):
-printerrln "salam panic: ".Concat(msg).Concat(" at ").Concat(_salam_here as str)
+here := salam_get_here()
+if (here as void*) != null and str.StartsWith(msg, "Vector."):
+printerrln "salam panic: ".Concat(msg).Concat(" at ").Concat(here)
 else:
 printerrln "salam panic: ".Concat(msg)
 end
@@ -99819,6 +99825,15 @@ func ExecArgs(query: str, args: Args): int
 @en "QueryArgs"
 @fa "پرسمان با مقدارها"
 func QueryArgs(query: str, args: Args): dyn Rows
+@en "Changes"
+@fa "تعداد تغییرات"
+func Changes(): i64
+@en "LastInsertId"
+@fa "شناسه آخرین درج"
+func LastInsertId(): i64
+@en "Error"
+@fa "خطا"
+func Error(): str
 @en "Commit"
 @fa "ثبت تراکنش"
 func Commit(): int
@@ -107307,8 +107322,8 @@ start := bson.New().Add("saslStart", 1).Add("mechanism", mechanism)
 start.Add("payload", _bytes_of(opening)).Add("autoAuthorize", 1)
 start.Open("options").Add("skipEmptyExchange", true).Close()
 mut reply := bson.Doc {}
-if not _auth_step(c, o.auth_source, start, reply, f): ret false end
 defer reply.Free()
+if not _auth_step(c, o.auth_source, start, reply, f): ret false end
 conversation := reply.Get("conversationId").AsInt()
 server_first := _payload_text(reply)
 defer mem.Free(server_first as void*)
@@ -107411,9 +107426,15 @@ start := bson.New().Add("saslStart", 1).Add("mechanism", "PLAIN")
 start.Add("payload", bson.Binary { data = raw as void*, len = n, subtype = 0 })
 start.Add("autoAuthorize", 1)
 mut reply := bson.Doc {}
-if not _auth_step(c, o.auth_source, start, reply, f): ret false end
-reply.Free()
-ret true
+defer reply.Free()
+ret _auth_step(c, o.auth_source, start, reply, f)
+end
+func _x509(c: _Conn*, o &: _Options, f &: _Fault): bool:
+command := bson.New().Add("authenticate", 1).Add("mechanism", "MONGODB-X509")
+if o.user.Len() > 0: command.Add("user", o.user) end
+mut reply := bson.Doc {}
+defer reply.Free()
+ret _auth_step(c, o.auth_source, command, reply, f)
 end
 func _authenticate(c: _Conn*, o &: _Options, offered: bson.Value, f &: _Fault): bool:
 mut mechanism := str.Clone(o.mechanism)
@@ -107430,6 +107451,9 @@ ret _scram(c, o, mechanism, f)
 end
 "PLAIN":
 ret _plain(c, o, f)
+end
+"MONGODB-X509":
+ret _x509(c, o, f)
 end
 end
 _fail(f, "unsupported authentication mechanism: " + mechanism)
@@ -111112,7 +111136,9 @@ _drop(raw)
 defer _drop(value)
 switch key:
 "authsource":
-if o.auth_source.Len() == 0: o.auth_source = str.Clone(value) end
+if o.auth_source.Len() == 0 and not _is_external(o.mechanism):
+o.auth_source = str.Clone(value)
+end
 break
 end
 "replicaset":
@@ -112035,7 +112061,7 @@ if candidates.Len() == 0 and mode == "secondaryPreferred": ret primary end
 ret _nearest(candidates, window)
 end
 func _sign_in(client: _Client*, s: _Server*): bool:
-if client[0].opts.user.Len() == 0 or s[0].authenticated or s[0].kind == _ARBITER: ret true end
+if not _wants_sign_in(client[0].opts) or s[0].authenticated or s[0].kind == _ARBITER: ret true end
 c := s[0].conn as _Conn*
 mut offered := bson.Value {}
 if s[0].mechanisms.handle != null: offered = s[0].mechanisms.Get("offered") end
@@ -112190,6 +112216,7 @@ rawsock.SetTimeout(sock, o.connect_ms)
 if o.tls:
 mut cfg := tls.NewConfig(host)
 cfg.ca_file = o.ca_file
+cfg.cert_file = o.key_file
 cfg.insecure_skip_verify = o.insecure
 cfg.skip_hostname_check = o.any_host_name
 cfg.handshake_timeout_ms = o.connect_ms
@@ -112206,13 +112233,16 @@ end
 func _hang_up(c: _Conn*):
 if c == null: ret end
 if c[0].use_tls:
-tls.Close(c[0].tc)
+tls.Detach(c[0].tc)
 tls.FreeError(c[0].tc)
 end
 if c[0].fd >= 0: rawsock.Close(rawsock.FromFd(c[0].fd)) end
 _drop(c[0].err)
 _drop(c[0].host)
 mem.Free(c as void*)
+end
+func _refused_by_peer(text: str): bool:
+ret text.StartsWith("peer ") and text != "peer closed the connection"
 end
 func _write_all(c: _Conn*, p: void*, n: int): bool:
 mut sent := 0
@@ -112239,10 +112269,16 @@ else:
 r = rawsock.RecvBytes(rawsock.FromFd(c[0].fd), dst, room)
 end
 if r <= 0:
+if c[0].use_tls and _refused_by_peer(tls.ConnError(c[0].tc)):
+said := "the server ended the TLS session: " + tls.ConnError(c[0].tc)
+_broken(c, said)
+mem.Free(said as void*)
+else:
 _broken(
 c,
 r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
 )
+end
 ret false
 end
 got += r as i64
@@ -112383,6 +112419,7 @@ pub auth_source: str = ""
 pub mechanism: str = ""
 pub tls: bool = false
 pub ca_file: str = ""
+pub key_file: str = ""
 pub insecure: bool = false
 pub any_host_name: bool = false
 pub app_name: str = ""
@@ -112413,6 +112450,19 @@ pub srv_server: str = ""
 pub load_balanced: bool = false
 pub load_balanced_set: bool = false
 pub srv_ttl: int = 0
+end
+func _is_external(mechanism: str): bool:
+ret mechanism == "PLAIN" or mechanism == "MONGODB-X509"
+end
+func _check_x509(o &: _Options, problem &: str):
+if o.password.Len() > 0: problem = "MONGODB-X509 takes no password" end
+if o.auth_source != "$external": problem = "MONGODB-X509 needs authSource=$external" end
+if not o.tls or o.key_file.Len() == 0:
+problem = "MONGODB-X509 needs tls=true and tlsCertificateKeyFile"
+end
+end
+func _wants_sign_in(o &: _Options): bool:
+ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509"
 end
 func _decode(text: str, problem &: str): str:
 if not str.Contains(text, "%"): ret str.Clone(text) end
@@ -112472,6 +112522,14 @@ break
 end
 "tlscafile":
 o.ca_file = str.Clone(value)
+break
+end
+"tlscertificatekeyfile":
+o.key_file = str.Clone(value)
+break
+end
+"tlscertificatekeyfilepassword":
+problem = "encrypted client keys are not supported, so remove tlsCertificateKeyFilePassword"
 break
 end
 "tlsinsecure":
@@ -112691,12 +112749,14 @@ _parse_query(o, query, problem)
 if problem.Len() == 0: _finish_srv(o, problem) end
 if o.load_balanced: problem = "loadBalanced is not supported" end
 if o.auth_source.Len() == 0:
-external := o.mechanism == "PLAIN" or o.mechanism == "MONGODB-X509"
+external := _is_external(o.mechanism)
 mut source := o.database
 if source.Len() == 0: source = "admin" end
 o.auth_source = external ? str.Clone("$external") : str.Clone(source)
 end
-if o.mechanism.Len() > 0 and o.user.Len() == 0:
+if o.mechanism == "MONGODB-X509":
+if problem.Len() == 0: _check_x509(o, problem) end
+else o.mechanism.Len() > 0 and o.user.Len() == 0:
 problem = "authMechanism needs a user name in the connection string"
 end
 mode := o.read_preference
@@ -114919,6 +114979,24 @@ end
 pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.StreamArgs(query, args)
+end
+@en "Changes"
+@fa "تعداد تغییرات"
+pub func Changes(): i64:
+d := Database { handle = this.handle }
+ret d.Changes()
+end
+@en "LastInsertId"
+@fa "شناسه آخرین درج"
+pub func LastInsertId(): i64:
+d := Database { handle = this.handle }
+ret d.LastInsertId()
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+d := Database { handle = this.handle }
+ret d.Error()
 end
 @en "Commit"
 @fa "ثبت تراکنش"
@@ -120071,6 +120149,331 @@ if o.if_primary_term >= 0: _os_qadd(q, "if_primary_term", conv.FormatInt(o.if_pr
 if o.version >= 0: _os_qadd(q, "version", conv.FormatInt(o.version)) end
 if o.require_alias: _os_qadd(q, "require_alias", "true") end
 end
+@en "orm"
+@fa "نگاشت"
+package orm
+import str
+import mem
+import db
+const _WAIT_MS := 5000
+const _LIMIT := 16
+@en "Slot"
+@fa "جایگاه"
+pub struct Slot:
+@en "seq"
+@fa "نوبت"
+pub seq: int = 0
+@en "conn"
+@fa "اتصال"
+pub conn: Vector<dyn db.Connection> = Vector {}
+@en "bound"
+@fa "اتصال مقداردار"
+pub bound: Vector<dyn db.ArgsConnection> = Vector {}
+@en "tx"
+@fa "تراکنش"
+pub tx: Vector<dyn db.ArgsTx> = Vector {}
+@en "open"
+@fa "باز"
+pub open: bool = false
+end
+@en "State"
+@fa "وضعیت"
+pub struct State:
+@en "pool"
+@fa "استخر"
+pub pool: db.Pool
+@en "slots"
+@fa "جایگاه‌ها"
+pub slots: Vector<Slot> = Vector {}
+end
+@en "Pool"
+@fa "استخر پایگاه"
+pub struct Pool:
+@en "cell"
+@fa "خانه"
+pub cell: Vector<State> = Vector {}
+@en "wait_ms"
+@fa "مهلت انتظار"
+pub wait_ms: int = _WAIT_MS
+end
+@en "Session"
+@fa "نشست"
+pub struct Session:
+@en "state"
+@fa "وضعیت"
+pub state: State* = null
+@en "slot"
+@fa "جایگاه"
+pub slot: int = -1
+@en "seq"
+@fa "نوبت"
+pub seq: int = 0
+@en "transaction"
+@fa "در تراکنش"
+pub transaction: bool = false
+@en "Active"
+@fa "زنده"
+pub func Active(): bool:
+if this.state == null or this.slot < 0:
+ret false
+end
+at := this.state[0].slots.Ref(this.slot)
+ret at[0].seq == this.seq and (not this.transaction or at[0].open)
+end
+@en "Kind"
+@fa "نوع"
+pub func Kind(): str:
+if not this.Active():
+ret ""
+end
+ret this.state[0].slots.Ref(this.slot)[0].conn.Get(0).Kind()
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(query: str, args: db.Args): int:
+if not this.Active():
+ret -1
+end
+at := this.state[0].slots.Ref(this.slot)
+if this.transaction:
+ret at[0].tx.Get(0).ExecArgs(query, args)
+end
+ret at[0].bound.Get(0).ExecArgs(query, args)
+end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
+if not this.Active():
+ret _nothing(this.state).QueryArgs(query, args)
+end
+at := this.state[0].slots.Ref(this.slot)
+if this.transaction:
+ret at[0].tx.Get(0).QueryArgs(query, args)
+end
+ret at[0].bound.Get(0).QueryArgs(query, args)
+end
+@en "Changes"
+@fa "تعداد تغییرات"
+pub func Changes(): i64:
+if not this.Active():
+ret 0
+end
+at := this.state[0].slots.Ref(this.slot)
+if this.transaction:
+ret at[0].tx.Get(0).Changes()
+end
+ret at[0].conn.Get(0).Changes()
+end
+@en "LastInsertId"
+@fa "شناسه آخرین درج"
+pub func LastInsertId(): i64:
+if not this.Active():
+ret 0
+end
+at := this.state[0].slots.Ref(this.slot)
+if this.transaction:
+ret at[0].tx.Get(0).LastInsertId()
+end
+ret at[0].conn.Get(0).LastInsertId()
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+if not this.Active():
+ret "the session has ended"
+end
+at := this.state[0].slots.Ref(this.slot)
+if this.transaction:
+ret at[0].tx.Get(0).Error()
+end
+ret at[0].conn.Get(0).Error()
+end
+@en "Commit"
+@fa "ثبت تراکنش"
+pub func Commit() throw:
+try _finish(this.state, this.slot, this.seq, this.transaction and this.Active(), true)
+end
+@en "Rollback"
+@fa "بازگردانی"
+pub func Rollback() throw:
+try _finish(this.state, this.slot, this.seq, this.transaction and this.Active(), false)
+end
+@en "Release"
+@fa "آزادسازی"
+pub func Release():
+_release(this.state, this.slot, this.seq)
+end
+end
+func _nothing(state: State*): dyn db.ArgsConnection:
+ret db.ArgsConn(state[0].pool, db.NO_LEASE)
+end
+func _release(state: State*, slot: int, seq: int):
+if state == null or slot < 0:
+ret
+end
+at := state[0].slots.Ref(slot)
+if at[0].seq != seq:
+ret
+end
+if at[0].open:
+at[0].tx.Get(0).Rollback()
+db.FreeArgsTx(at[0].tx.Get(0))
+at[0].open = false
+end
+at[0].seq++
+db.Release(state[0].pool, slot)
+end
+func _finish(state: State*, slot: int, seq: int, usable: bool, commit: bool) throw:
+if not usable:
+throw _ended()
+end
+at := state[0].slots.Ref(slot)
+mut code := 0
+if commit:
+code = at[0].tx.Get(0).Commit()
+else:
+code = at[0].tx.Get(0).Rollback()
+end
+if code != 0:
+failure := _failure(at[0].conn.Get(0).Kind(), at[0].tx.Get(0).Error())
+_release(state, slot, seq)
+throw failure
+end
+db.FreeArgsTx(at[0].tx.Get(0))
+at[0].open = false
+_release(state, slot, seq)
+end
+func _ended(): Error:
+ret Error.New(ErrorKind.InvalidArgument, "the transaction has ended")
+end
+func _duplicate(kind: str, message: str): bool:
+if kind == db.SQLITE:
+ret str.StartsWith(message, "UNIQUE constraint failed")
+end
+if kind == db.MYSQL:
+ret str.StartsWith(message, "Duplicate entry")
+end
+end_of_line := str.IndexOf(message, "\n")
+mut head := str.Clone(message)
+if end_of_line >= 0:
+mem.Free(head as void*)
+head = message.Substr(0, end_of_line)
+end
+found := str.Contains(head, "duplicate key value violates unique constraint")
+mem.Free(head as void*)
+ret found
+end
+func _failure(kind: str, message: str): Error:
+if message.Len() == 0:
+ret Error.New(ErrorKind.Io, "the database refused the statement")
+end
+mut what := ErrorKind.Io
+if _duplicate(kind, message):
+what = ErrorKind.AlreadyExists
+end
+ret Error.New(what, message).OwnMessage()
+end
+@en "NewPool"
+@fa "استخر تازه"
+pub func NewPool(limit: int, open: func () dyn db.BoundConnection): Pool:
+mut size := limit
+if size <= 0:
+size = _LIMIT
+end
+mut state := State { pool = db.NewPoolOpenBound(size, open) }
+state.slots.Reserve(size)
+repeat size:
+state.slots.Push(Slot {})
+end
+mut cell := Vector {} as Vector<State>
+cell.Push(state)
+ret Pool { cell = cell }
+end
+@en "Close"
+@fa "بستن"
+pub func Close(p &: Pool):
+if p.cell.Len() == 0:
+ret
+end
+at := p.cell.Ref(0)
+db.Free(at[0].pool)
+mut i := 0
+until i < at[0].slots.Len():
+slot := at[0].slots.Ref(i)
+slot[0].conn.Free()
+slot[0].bound.Free()
+slot[0].tx.Free()
+i++
+end
+at[0].slots.Free()
+p.cell.Free()
+end
+@en "Acquire"
+@fa "گرفتن"
+pub func Acquire(p: Pool): Session throw:
+if p.cell.Len() == 0:
+throw Error.New(ErrorKind.Unavailable, "the pool is not open")
+end
+state := p.cell.Ref(0)
+id := db.AcquireTimeout(state[0].pool, p.wait_ms)
+if not db.Leased(id):
+throw Error.New(ErrorKind.Unavailable, "no database connection is free")
+end
+at := state[0].slots.Ref(id)
+if at[0].conn.Len() == 0:
+at[0].conn.Push(db.Conn(state[0].pool, id))
+at[0].bound.Push(db.ArgsConn(state[0].pool, id))
+else:
+at[0].conn.Set(0, db.Conn(state[0].pool, id))
+at[0].bound.Set(0, db.ArgsConn(state[0].pool, id))
+end
+ret Session { state = state, slot = id, seq = at[0].seq }
+end
+@en "Begin"
+@fa "آغاز"
+pub func Begin(p: Pool): Session throw:
+mut s := try Acquire(p)
+at := s.state[0].slots.Ref(s.slot)
+tx := db.FreshArgsTx(at[0].bound.Get(0).BeginArgs())
+if not tx.Ok():
+failure := _failure(at[0].conn.Get(0).Kind(), at[0].conn.Get(0).Error())
+db.FreeArgsTx(tx)
+s.Release()
+throw failure
+end
+if at[0].tx.Len() == 0:
+at[0].tx.Push(tx)
+else:
+at[0].tx.Set(0, tx)
+end
+at[0].open = true
+s.transaction = true
+ret s
+end
+@en "Failure"
+@fa "خطای پایگاه"
+pub func Failure(c: Session): Error:
+ret _failure(c.Kind(), c.Error())
+end
+@en "Exec"
+@fa "اجرا"
+pub func Exec(c: Session, query: str, args: db.Args): i64 throw:
+if c.ExecArgs(query, args) != 0:
+throw Failure(c)
+end
+ret c.Changes()
+end
+@en "Query"
+@fa "پرسمان"
+pub func Query(c: Session, query: str, args: db.Args): dyn db.Rows throw:
+rows := c.QueryArgs(query, args)
+if not rows.Ok():
+failure := Failure(c)
+db.FreeRows(rows)
+throw failure
+end
+ret rows
+end
 package db
 import sync
 const _OPEN_NEW := -2
@@ -120142,6 +120545,9 @@ pub func Exec(_sql: str): int: ret -1 end
 pub func Query(_sql: str): dyn Rows: ret FreshRows(_NoRows {}) end
 pub func ExecArgs(_query: str, _args: Args): int: ret -1 end
 pub func QueryArgs(_query: str, _args: Args): dyn Rows: ret FreshRows(_NoRows {}) end
+pub func Changes(): i64: ret 0 end
+pub func LastInsertId(): i64: ret 0 end
+pub func Error(): str: ret "no transaction" end
 pub func Commit(): int: ret -1 end
 pub func Rollback(): int: ret -1 end
 end
@@ -122801,6 +123207,9 @@ pub struct Txn:
 @en "handle"
 @fa "دسته"
 pub handle: void* = null
+@en "affected"
+@fa "تاثیرپذیرفته"
+pub affected: i64 = 0
 @en "Ok"
 @fa "معتبر"
 pub func Ok(): bool: ret this.handle != null end
@@ -122819,8 +123228,10 @@ end
 @en "ExecArgs"
 @fa "اجرا با مقدارها"
 pub func ExecArgs(query: str, args: sql.Args): int:
-d := Database { handle = this.handle }
-ret d.ExecArgs(query, args)
+mut d := Database { handle = this.handle }
+rc := d.ExecArgs(query, args)
+this.affected = d.affected
+ret rc
 end
 @en "QueryArgs"
 @fa "پرسمان با مقدارها"
@@ -122833,6 +123244,23 @@ end
 pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.StreamArgs(query, args)
+end
+@en "Changes"
+@fa "تعداد تغییرات"
+pub func Changes(): i64:
+ret this.affected
+end
+@en "LastInsertId"
+@fa "شناسه آخرین درج"
+pub func LastInsertId(): i64:
+d := Database { handle = this.handle }
+ret d.LastInsertId()
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+d := Database { handle = this.handle }
+ret d.Error()
 end
 @en "Commit"
 @fa "ثبت تراکنش"
@@ -127648,6 +128076,26 @@ end
 func name_marker(src: str, t: Token): bool:
 ret t.kind == TK_PARAM and t.len > 1 and src[t.off] == ':'
 end
+func null_test(query: str, toks: Vector<Token>, at: int): bool:
+if at + 1 >= toks.Len() or not tok_is_kw(query, toks.Get(at), "IS"):
+ret false
+end
+mut i := at + 1
+if i + 1 < toks.Len() and tok_is_kw(query, toks.Get(i), "NOT"):
+i++
+end
+ret tok_is_kw(query, toks.Get(i), "NULL")
+end
+func holds(list: Vector<int>, value: int): bool:
+mut i := 0
+until i < list.Len():
+if list.Get(i) == value:
+ret true
+end
+i++
+end
+ret false
+end
 func rewrite_names(
 query: str,
 d: Dialect,
@@ -127681,6 +128129,7 @@ l.toks.Free()
 ret str.Clone(query)
 end
 mut sb := str.NewBuilder()
+mut only := Vector {} as Vector<int>
 mut pos := 0
 mut k := 0
 until k < l.toks.Len():
@@ -127690,11 +128139,12 @@ piece := query.Substr(pos, t.off - pos)
 str.BufAppend(sb, piece)
 mem.Free(piece as void*)
 name := query.Substr(t.off + 1, t.len - 1)
+tested := ld.numbered_param and not single and null_test(query, l.toks, k + 1)
 mut at := -1
-if ld.numbered_param:
+if ld.numbered_param and not tested:
 mut j := 0
 until j < names.Len():
-if str.Equals(names.Get(j), name):
+if str.Equals(names.Get(j), name) and not holds(only, j):
 at = j
 break
 end
@@ -127704,6 +128154,9 @@ end
 if at < 0:
 at = names.Len()
 names.Push(str.Clone(name))
+if tested:
+only.Push(at)
+end
 end
 mem.Free(name as void*)
 mut mark := str.Clone("?")
@@ -127712,6 +128165,9 @@ mem.Free(mark as void*)
 mark = "$" + str.FromInt((single ? 1 : at + 1) as i64)
 end
 str.BufAppend(sb, mark)
+if tested and not pad:
+str.BufAppend(sb, "::text")
+end
 if pad:
 mut w := mark.Len()
 until w < t.len:
@@ -127729,6 +128185,7 @@ str.BufAppend(sb, tail)
 mem.Free(tail as void*)
 out := str.BufStr(sb)
 str.BufFree(sb)
+only.Free()
 l.toks.Free()
 ret out
 end
@@ -127836,6 +128293,14 @@ want++
 end
 ret plan
 end
+func emit_read_failure(sb &: str.StringBuilder, cleanup: str):
+str.BufAppend(sb, "    if r.Failed():\n")
+str.BufAppend(sb, "        failure := orm.Failure(c)\n")
+str.BufAppend(sb, "        db.FreeRows(r)\n")
+str.BufAppend(sb, cleanup)
+str.BufAppend(sb, "        throw failure\n")
+str.BufAppend(sb, "    end\n")
+end
 func emit_args(sb &: str.StringBuilder, names: Vector<str>, kinds: Vector<int>):
 str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
 str.BufAppend(sb, "    defer sql.FreeArgs(a)\n")
@@ -127909,6 +128374,8 @@ taken.Push("rows")
 taken.Push("db")
 taken.Push("sql")
 taken.Push("mem")
+taken.Push("orm")
+taken.Push("failure")
 mut seen := Vector {} as Vector<str>
 mut safe := Vector {} as Vector<str>
 mut types := Vector {} as Vector<int>
@@ -128192,9 +128659,20 @@ i++
 end
 mut sb := str.NewBuilder()
 str.BufAppend(sb, "package " + pkg + "\n\n")
+mut reads := false
+mut x := 0
+until x < queries.Len():
+kind := queries.Get(x).kind
+if kind == Q_ONE or kind == Q_MANY:
+reads = true
+end
+x++
+end
+if reads:
 str.BufAppend(sb, "import db\n")
+end
+str.BufAppend(sb, "import db.orm\n")
 str.BufAppend(sb, "import db.sql\n")
-str.BufAppend(sb, "import mem\n")
 str.BufAppend(sb, "\n")
 mut k := 0
 until k < queries.Len():
@@ -128227,25 +128705,6 @@ free_names(fields)
 end
 k++
 end
-if queries.Len() > 0:
-str.BufAppend(
-sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n"
-)
-str.BufAppend(sb, "    mut rep := sql.Report {}\n")
-str.BufAppend(sb, "    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)\n")
-str.BufAppend(sb, "    if rep.errors > 0:\n")
-str.BufAppend(sb, "        mem.Free(out as void*)\n")
-str.BufAppend(
-sb,
-"        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n"
-)
-str.BufAppend(sb, "        sql.FreeReport(rep)\n")
-str.BufAppend(sb, "        throw e\n")
-str.BufAppend(sb, "    end\n")
-str.BufAppend(sb, "    sql.FreeReport(rep)\n")
-str.BufAppend(sb, "    ret out\n")
-str.BufAppend(sb, "end\n\n")
-end
 mut m := 0
 until m < queries.Len():
 q := queries.Get(m)
@@ -128266,7 +128725,7 @@ kinds = plan_kinds(a, plan)
 end
 mut fields := name_set(a, true, "col", noplan)
 plist := param_list(pnames, kinds)
-sig := "pub func " + q.name + "(c: dyn db.Connection" + plist
+sig := "pub func " + q.name + "(c: orm.Session" + plist
 if q.kind == Q_ONE:
 str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row throw:\n")
 else q.kind == Q_MANY:
@@ -128278,49 +128737,36 @@ str.BufAppend(sb, sig + "): bool throw:\n")
 end
 mem.Free(plist as void*)
 emit_args(sb, pnames, kinds)
-str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(text) + ", a)\n")
-str.BufAppend(sb, "    defer mem.Free(q as void*)\n")
+literal := salam_string(text)
 if q.kind == Q_ONE:
 str.BufAppend(sb, "    mut out := " + q.name + "Row {}\n")
 str.BufAppend(sb, "    ok = false\n")
-str.BufAppend(sb, "    r := c.Query(q)\n")
-str.BufAppend(sb, "    if not r.Ok():\n")
-str.BufAppend(sb, "        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-str.BufAppend(sb, "        db.FreeRows(r)\n")
-str.BufAppend(sb, "        throw e\n")
-str.BufAppend(sb, "    end\n")
+str.BufAppend(sb, "    r := try orm.Query(c, " + literal + ", a)\n")
 str.BufAppend(sb, "    if r.Next():\n")
 emit_reads(sb, a, fields, "        ")
 str.BufAppend(sb, "        ok = true\n")
 str.BufAppend(sb, "    end\n")
+emit_read_failure(sb, "")
 str.BufAppend(sb, "    db.FreeRows(r)\n")
 str.BufAppend(sb, "    ret out\n")
 else q.kind == Q_MANY:
+str.BufAppend(sb, "    r := try orm.Query(c, " + literal + ", a)\n")
 str.BufAppend(sb, "    mut rows := Vector {} as Vector<" + q.name + "Row>\n")
-str.BufAppend(sb, "    r := c.Query(q)\n")
-str.BufAppend(sb, "    if not r.Ok():\n")
-str.BufAppend(sb, "        e := Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-str.BufAppend(sb, "        db.FreeRows(r)\n")
-str.BufAppend(sb, "        throw e\n")
-str.BufAppend(sb, "    end\n")
 str.BufAppend(sb, "    until r.Next():\n")
 str.BufAppend(sb, "        mut out := " + q.name + "Row {}\n")
 emit_reads(sb, a, fields, "        ")
 str.BufAppend(sb, "        rows.Push(out)\n")
 str.BufAppend(sb, "    end\n")
+emit_read_failure(sb, "        rows.Free()\n")
 str.BufAppend(sb, "    db.FreeRows(r)\n")
 str.BufAppend(sb, "    ret rows\n")
 else q.kind == Q_EXECROWS:
-str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
-str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-str.BufAppend(sb, "    end\n")
-str.BufAppend(sb, "    ret c.Changes()\n")
+str.BufAppend(sb, "    ret try orm.Exec(c, " + literal + ", a)\n")
 else:
-str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
-str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
-str.BufAppend(sb, "    end\n")
+str.BufAppend(sb, "    try orm.Exec(c, " + literal + ", a)\n")
 str.BufAppend(sb, "    ret true\n")
 end
+mem.Free(literal as void*)
 str.BufAppend(sb, "end\n")
 if m + 1 < queries.Len():
 str.BufAppend(sb, "\n")
@@ -133710,6 +134156,24 @@ end
 @fa "پرسمان با مقدارها"
 pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
 ret db.FreshRows(Rows { handle = _query_args(this.handle, query, args) })
+end
+@en "Changes"
+@fa "تعداد تغییرات"
+pub func Changes(): i64:
+d := Database { handle = this.handle }
+ret d.Changes()
+end
+@en "LastInsertId"
+@fa "شناسه آخرین درج"
+pub func LastInsertId(): i64:
+d := Database { handle = this.handle }
+ret d.LastInsertId()
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+d := Database { handle = this.handle }
+ret d.Error()
 end
 @en "Commit"
 @fa "ثبت تراکنش"
@@ -392779,7 +393243,7 @@ let core__salam_argv = null;
 core__salam_here29
 let core__salam_here = null;
 3
-10312
+10412
 __salz_Error249
 function __salz_Error() {
     return { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
@@ -393171,6 +393635,13 @@ salam__set__here76
 function salam__set__here(loc) {
     core__salam_here = __sal_bytes(loc);
 }
+16
+salam__get__here110
+function salam__get__here() {
+    let here = null;
+    here = core__salam_here;
+    return __sal_str(here);
+}
 17
 salam__slice__oob288
 function salam__slice__oob(lo, hi, len) {
@@ -393394,12 +393865,13 @@ function salam__w128__hash(lo, hi) {
     return salam_hash_int((salam_hash_int(hi) ^ lo));
 }
 12
-salam__panic380
+salam__panic393
 function salam__panic(msg) {
-    if (core__salam_here !== null && str_StartsWith(msg, "Vector.")) {
+    let here = salam__get__here();
+    if (__sal_bytes(here) !== null && str_StartsWith(msg, "Vector.")) {
         let t = ("salam panic: " + msg);
         let u = (t + " at ");
-        let i = (u + __sal_str(core__salam_here));
+        let i = (u + here);
         __sal_out(i, true, true);
     } else {
         let i2 = ("salam panic: " + msg);
@@ -640214,7 +640686,10 @@ ret r
 end
 pem := io.ReadFile(path)
 loaded := _load_certchain_pem(pem)
-if pem.Len() > 0: mem.Free(pem as void*) end
+if pem.Len() > 0:
+mem.Set(pem as void*, 0, pem.Len() as u64)
+mem.Free(pem as void*)
+end
 ret loaded
 end
 package tls
@@ -640672,6 +641147,238 @@ _cha20_xor(key, 1 as u32, nonce, ct, pt, n)
 ret true
 end
 package tls
+import io
+import mem
+import os
+const CERT_TYPE_RSA_SIGN := 1
+const CERT_TYPE_ECDSA_SIGN := 64
+struct _ClientAuth:
+pub chain: Roots = Roots {}
+pub key: PrivateKey = PrivateKey {}
+pub seen: Buf = Buf {}
+pub requested: bool = false
+pub scheme: int = 0
+end
+func _ec_key_matches(k: PrivateKey, point: Reader): bool:
+mut cv := _curve_p256()
+if k.pk_alg == PK_EC_P384:
+cv = _curve_p384()
+end
+if point.len != 1 + 2 * cv.nb or _rdat(point, 0) != 4:
+ret false
+end
+r := _jac_mul_base(cv, _fe_from_bytes(k.ec_scalar.p, cv.nb))
+mut x := _newbuf(cv.nb)
+defer _buf_free(x)
+mut y := _newbuf(cv.nb)
+defer _buf_free(y)
+_putzeros(x, cv.nb)
+_putzeros(y, cv.nb)
+if not _jac_to_affine(cv, r, x.p, y.p):
+ret false
+end
+repeat cv.nb in i:
+if _rdat(point, 1 + i) != _bufat(x, i) or _rdat(point, 1 + cv.nb + i) != _bufat(y, i):
+ret false
+end
+end
+ret true
+end
+func _rsa_modulus_matches(n: Buf, leaf: Reader): bool:
+mut a := 0
+until a < n.len and _bufat(n, a) == 0:
+a++
+end
+mut b := 0
+until b < leaf.len and _rdat(leaf, b) == 0:
+b++
+end
+if n.len - a != leaf.len - b or n.len == a:
+ret false
+end
+repeat n.len - a in i:
+if _bufat(n, a + i) != _rdat(leaf, b + i):
+ret false
+end
+end
+ret true
+end
+func _key_matches_leaf(k: PrivateKey, chain: Roots): bool:
+first := _roots_get(chain, 0)
+leaf := _cert_parse(first.p, first.len)
+if not leaf.ok or leaf.pk_alg != k.pk_alg:
+ret false
+end
+if k.pk_alg == PK_RSA:
+ret _rsa_modulus_matches(k.rsa_n, leaf.rsa_n)
+end
+ret _ec_key_matches(k, leaf.ec_point)
+end
+func _client_auth_free(a: _ClientAuth*):
+if a == null:
+ret
+end
+_roots_free(a[0].chain)
+FreePrivateKey(a[0].key)
+_buf_wipe(a[0].seen)
+mem.Free(a as void*)
+end
+func _read_key_file(path: str, k &: PrivateKey): str:
+if not os.Exists(path):
+ret "client key file not found"
+end
+pem := io.ReadFile(path)
+if pem.Len() == 0:
+ret "client key file is empty or unreadable"
+end
+mut problem := ""
+if pem.Find("ENCRYPTED") >= 0:
+problem = "encrypted client keys are not supported"
+else:
+k = ParsePrivateKeyPEM(pem)
+if not k.ok:
+problem = "no usable private key in the client key file"
+end
+end
+mem.Set(pem as void*, 0, pem.Len() as u64)
+mem.Free(pem as void*)
+ret problem
+end
+func _client_auth_load(cert_file: str, key_file: str, problem &: str): _ClientAuth*:
+a := mem.AllocateZeroed(size(_ClientAuth) as u64) as _ClientAuth*
+if a == null:
+problem = "out of memory"
+ret null
+end
+a[0] = _ClientAuth {}
+a[0].seen = _newbuf(4096)
+a[0].chain = LoadCertChainFile(cert_file)
+if a[0].chain.count == 0:
+problem = "no certificate in the client certificate file"
+else:
+key_path := if key_file.Len() > 0: key_file else: cert_file end
+problem = _read_key_file(key_path, a[0].key)
+if problem.Len() == 0 and not _key_matches_leaf(a[0].key, a[0].chain):
+problem = "client key does not match the client certificate"
+end
+end
+if problem.Len() > 0:
+_client_auth_free(a)
+ret null
+end
+ret a
+end
+func _hs_note(h &: Handshake, p: void*, n: int):
+_hash_update(h.tr, p, n)
+if h.auth != null:
+_putraw(h.auth[0].seen, p, n)
+end
+end
+func _offered(list: Reader, scheme: int): bool:
+mut i := 0
+until i + 1 < list.len:
+if ((_rdat(list, i) << 8) | _rdat(list, i + 1)) == scheme:
+ret true
+end
+i += 2
+end
+ret false
+end
+func _pick_client_scheme(k: PrivateKey, list: Reader, tls13: bool): int:
+if k.pk_alg == PK_EC_P256:
+ret if _offered(list, SA_ECDSA_P256_SHA256): SA_ECDSA_P256_SHA256 else: 0 end
+end
+if k.pk_alg == PK_EC_P384:
+ret if _offered(list, SA_ECDSA_P384_SHA384): SA_ECDSA_P384_SHA384 else: 0 end
+end
+if _offered(list, SA_RSA_PSS_RSAE_SHA256): ret SA_RSA_PSS_RSAE_SHA256 end
+if _offered(list, SA_RSA_PSS_RSAE_SHA384): ret SA_RSA_PSS_RSAE_SHA384 end
+if tls13:
+ret 0
+end
+if _offered(list, SA_RSA_PKCS1_SHA256): ret SA_RSA_PKCS1_SHA256 end
+if _offered(list, SA_RSA_PKCS1_SHA384): ret SA_RSA_PKCS1_SHA384 end
+ret 0
+end
+func _read_cert_request12(h &: Handshake, msg: Reader): bool:
+mut r := msg
+types := _rdvec8(r)
+list := _rdvec16(r)
+_rdvec16(r)
+if r.bad or _rdleft(r) != 0:
+ret _hs_fail(h, "malformed CertificateRequest")
+end
+if h.auth != null:
+h.auth[0].requested = true
+wanted := h.auth[0].key.pk_alg == PK_RSA ? CERT_TYPE_RSA_SIGN : CERT_TYPE_ECDSA_SIGN
+h.auth[0].scheme = 0
+repeat types.len in i:
+if _rdat(types, i) == wanted:
+h.auth[0].scheme = _pick_client_scheme(h.auth[0].key, list, false)
+end
+end
+end
+ret true
+end
+func _read_cert_request13(h &: Handshake, msg: Reader): bool:
+mut r := msg
+ctxlen := _rd8(r)
+mut exts := _rdvec16(r)
+if r.bad or ctxlen != 0 or _rdleft(r) != 0:
+ret _hs_fail(h, "malformed CertificateRequest")
+end
+mut list := _newreader(null, 0)
+until _rdleft(exts) > 0 and not exts.bad:
+kind := _rd16(exts)
+mut body := _rdvec16(exts)
+if kind == 13:
+list = _rdvec16(body)
+end
+end
+if exts.bad:
+ret _hs_fail(h, "malformed CertificateRequest")
+end
+if h.auth != null:
+h.auth[0].requested = true
+h.auth[0].scheme = _pick_client_scheme(h.auth[0].key, list, true)
+end
+ret true
+end
+func _build_client_certificate(a: _ClientAuth*, tls13: bool, out &: Buf):
+_bufreset(out)
+_put8(out, HS_CERTIFICATE)
+lenmark := out.len
+_put24(out, 0)
+body := out.len
+if tls13:
+_put8(out, 0)
+end
+listmark := out.len
+_put24(out, 0)
+listbody := out.len
+if a != null and a[0].scheme != 0:
+repeat a[0].chain.count in i:
+cr := _roots_get(a[0].chain, i)
+_put24(out, cr.len)
+_putraw(out, cr.p, cr.len)
+if tls13:
+_put16(out, 0)
+end
+end
+end
+_patch24(out, listmark, out.len - listbody)
+_patch24(out, lenmark, out.len - body)
+end
+func _client_cv_content13(th: Buf, out &: Buf):
+_bufreset(out)
+repeat 64:
+_put8(out, 0x20)
+end
+_putstr(out, "TLS 1.3, client CertificateVerify")
+_put8(out, 0)
+_putbuf(out, th)
+end
+package tls
 import mem
 import sync
 import net.internal.rawsock
@@ -640720,6 +641427,12 @@ pub frag_writes: int = 1
 @en "handshake_timeout_ms"
 @fa "مهلت دست دادن"
 pub handshake_timeout_ms: int = 10000
+@en "cert_file"
+@fa "پرونده گواهی کارخواه"
+pub cert_file: str = ""
+@en "key_file"
+@fa "پرونده کلید کارخواه"
+pub key_file: str = ""
 end
 @en "Conn"
 @fa "اتصال"
@@ -641339,7 +642052,7 @@ ret _hs_fail(h, "handshake message too large")
 end
 if buf.len >= 4 + mlen:
 typ = _bufat(buf, 0)
-_hash_update(h.tr, buf.p, 4 + mlen)
+_hs_note(h, buf.p, 4 + mlen)
 _bufreset(body)
 repeat mlen in i:
 _put8(body, _bufat(buf, 4 + i))
@@ -641368,6 +642081,31 @@ _putbuf(buf, frag)
 end
 ret _hs_fail(h, "handshake did not converge")
 end
+func _send_client_certificate13(h &: Handshake): bool:
+mut msg := _newbuf(1024)
+defer _buf_free(msg)
+_build_client_certificate(h.auth, true, msg)
+_hash_update(h.tr, msg.p, msg.len)
+if not _rec_write(h.rec, REC_HANDSHAKE, msg.p, msg.len):
+ret false
+end
+if h.auth == null or h.auth[0].scheme == 0:
+ret true
+end
+mut th := _newbuf(64)
+defer _buf_free(th)
+_hs_transcript(h, th)
+mut content := _newbuf(192)
+defer _buf_free(content)
+_client_cv_content13(th, content)
+mut cv := _newbuf(600)
+defer _buf_free(cv)
+if not _sign_certificate_verify(h.auth[0].key, h.auth[0].scheme, content, cv):
+ret false
+end
+_hash_update(h.tr, cv.p, cv.len)
+ret _rec_write(h.rec, REC_HANDSHAKE, cv.p, cv.len)
+end
 func _alert_text(a: Buf): str:
 if a.len < 2:
 ret "malformed alert"
@@ -641377,6 +642115,8 @@ if d == ALERT_CLOSE_NOTIFY: ret "peer closed the connection" end
 if d == ALERT_BAD_RECORD_MAC: ret "peer reported bad record MAC" end
 if d == ALERT_HANDSHAKE_FAILURE: ret "peer reported handshake failure" end
 if d == ALERT_BAD_CERTIFICATE: ret "peer rejected our certificate" end
+if d == ALERT_UNKNOWN_CA: ret "peer does not trust the issuer of our certificate" end
+if d == ALERT_CERTIFICATE_REQUIRED: ret "peer requires a client certificate" end
 if d == ALERT_ILLEGAL_PARAMETER: ret "peer reported illegal parameter" end
 if d == ALERT_DECODE_ERROR: ret "peer could not decode our message" end
 if d == ALERT_DECRYPT_ERROR: ret "peer reported decrypt error" end
@@ -641396,32 +642136,35 @@ defer _buf_free(body)
 mut sesshash := _newbuf(64)
 defer _buf_free(sesshash)
 if not _hs_next_msg(h, buf, typ, body):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_CERTIFICATE:
 ret _conn_fail(c, "expected Certificate")
 end
 if not _hs_read_cert_list(h, _readerof(body), false):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if not _hs_next_msg(h, buf, typ, body):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_SERVER_KEY_EXCHANGE:
 ret _conn_fail(c, "expected ServerKeyExchange (static RSA suites are not offered)")
 end
 sker := _readerof(body)
 if not _tls12_parse_ske(h, sker):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if not _hs_next_msg(h, buf, typ, body):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 mut cert_requested := false
 if typ == HS_CERTIFICATE_REQUEST:
+if not _read_cert_request12(h, _readerof(body)):
+ret _conn_fail_msg(c, h.err)
+end
 cert_requested = true
 if not _hs_next_msg(h, buf, typ, body):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 end
 if typ != HS_SERVER_HELLO_DONE:
@@ -641431,12 +642174,10 @@ if not _verify_peer_chain(c, h, cfg):
 ret false
 end
 if cert_requested:
-mut ccert := _newbuf(8)
+mut ccert := _newbuf(16)
 defer _buf_free(ccert)
-_put8(ccert, HS_CERTIFICATE)
-_put24(ccert, 3)
-_put24(ccert, 0)
-_hash_update(h.tr, ccert.p, ccert.len)
+_build_client_certificate(h.auth, false, ccert)
+_hs_note(h, ccert.p, ccert.len)
 if not _rec_write(h.rec, REC_HANDSHAKE, ccert.p, ccert.len):
 ret _conn_fail(c, "could not send client Certificate")
 end
@@ -641444,7 +642185,7 @@ end
 mut cke := _newbuf(256)
 defer _buf_free(cke)
 _tls12_client_key_exchange(h, h.group, cke)
-_hash_update(h.tr, cke.p, cke.len)
+_hs_note(h, cke.p, cke.len)
 if not _rec_write(h.rec, REC_HANDSHAKE, cke.p, cke.len):
 ret _conn_fail(c, "could not send ClientKeyExchange")
 end
@@ -641457,6 +642198,17 @@ else:
 _tls12_master(h.hash, h.shared.p, h.shared.len, h.crand, h.srand, h.master.p)
 end
 h.master.len = MASTER_SECRET_LEN
+if h.auth != null and h.auth[0].requested and h.auth[0].scheme != 0:
+mut cv := _newbuf(600)
+defer _buf_free(cv)
+if not _sign_certificate_verify(h.auth[0].key, h.auth[0].scheme, h.auth[0].seen, cv):
+ret _conn_fail(c, "could not sign with the client key")
+end
+_hs_note(h, cv.p, cv.len)
+if not _rec_write(h.rec, REC_HANDSHAKE, cv.p, cv.len):
+ret _conn_fail(c, "could not send client CertificateVerify")
+end
+end
 mut ccs := _newbuf(1)
 defer _buf_free(ccs)
 _put8(ccs, 1)
@@ -641470,7 +642222,7 @@ _hs_transcript(h, th)
 mut fin := _newbuf(32)
 defer _buf_free(fin)
 _tls12_finished_msg(h, PRF_LABEL_CLIENT_FINISHED, th, fin)
-_hash_update(h.tr, fin.p, fin.len)
+_hs_note(h, fin.p, fin.len)
 if not _rec_write(h.rec, REC_HANDSHAKE, fin.p, fin.len):
 ret _conn_fail(c, "could not send Finished")
 end
@@ -641481,7 +642233,7 @@ mut want := _newbuf(32)
 defer _buf_free(want)
 _tls12_finished_msg(h, PRF_LABEL_SERVER_FINISHED, th2, want)
 if not _hs_next_msg(h, buf, typ, body):
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_FINISHED:
 ret _conn_fail(c, "expected server Finished")
@@ -641553,6 +642305,24 @@ end
 ret true
 end
 func _do_handshake(c &: Conn, cfg: Config): bool:
+if cfg.cert_file.Len() == 0:
+if cfg.key_file.Len() > 0:
+ret _conn_fail(c, "a client key was given without a certificate")
+end
+ret _run_handshake(c, cfg)
+end
+mut problem := ""
+auth := _client_auth_load(cfg.cert_file, cfg.key_file, problem)
+if auth == null:
+ret _conn_fail(c, problem)
+end
+c.h.auth = auth
+done := _run_handshake(c, cfg)
+c.h.auth = null
+_client_auth_free(auth)
+ret done
+end
+func _run_handshake(c &: Conn, cfg: Config): bool:
 mut h := c.h
 mut ch := _newbuf(512)
 defer _buf_free(ch)
@@ -641580,7 +642350,7 @@ end
 shr := _newreader(_bufptr(frag, 4), shlen)
 if not _hs_parse_server_hello(h, shr):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if h.hrr:
 mut synth := _newbuf(4 + 64)
@@ -641609,7 +642379,7 @@ end
 shr2 := _newreader(_bufptr(frag, 4), shlen)
 if not _hs_parse_server_hello(h, shr2):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if h.ver != TLS13:
 c.h = h
@@ -641618,8 +642388,8 @@ end
 _hash_update(h.tr, frag.p, 4 + shlen)
 else:
 h.tr = _hash_init(h.hash)
-_hash_update(h.tr, ch.p, ch.len)
-_hash_update(h.tr, frag.p, 4 + shlen)
+_hs_note(h, ch.p, ch.len)
+_hs_note(h, frag.p, 4 + shlen)
 end
 if frag.len > 4 + shlen:
 _putraw(buf, _bufptr(frag, 4 + shlen), frag.len - (4 + shlen))
@@ -641636,7 +642406,7 @@ end
 _install_keys(h, h.s_hs_secret, h.c_hs_secret)
 if not _hs_next_msg(h, buf, typ, body):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_ENCRYPTED_EXTENSIONS:
 c.h = h
@@ -641644,23 +642414,18 @@ ret _conn_fail(c, "expected EncryptedExtensions")
 end
 if not _hs_next_msg(h, buf, typ, body):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
-mut cert_ctx := _newbuf(256)
-defer _buf_free(cert_ctx)
 mut cert_requested := false
 if typ == HS_CERTIFICATE_REQUEST:
-if body.len < 1 or _bufat(body, 0) + 1 > body.len:
+if not _read_cert_request13(h, _readerof(body)):
 c.h = h
-ret _conn_fail(c, "malformed CertificateRequest")
-end
-repeat _bufat(body, 0) in i:
-_put8(cert_ctx, _bufat(body, 1 + i))
+ret _conn_fail_msg(c, h.err)
 end
 cert_requested = true
 if not _hs_next_msg(h, buf, typ, body):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 end
 if typ != HS_CERTIFICATE:
@@ -641670,14 +642435,14 @@ end
 certr := _readerof(body)
 if not _hs_parse_certificate(h, certr):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 mut th_cv := _newbuf(64)
 defer _buf_free(th_cv)
 _hs_transcript(h, th_cv)
 if not _hs_next_msg(h, buf, typ, body):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_CERTIFICATE_VERIFY:
 c.h = h
@@ -641686,7 +642451,7 @@ end
 cvr := _readerof(body)
 if not _hs_verify_cert_verify(h, cvr, th_cv):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if not _verify_peer_chain(c, h, cfg):
 c.h = h
@@ -641697,7 +642462,7 @@ defer _buf_free(th_fin)
 _hs_transcript(h, th_fin)
 if not _hs_next_msg(h, buf, typ, body):
 c.h = h
-ret _conn_fail(c, h.err)
+ret _conn_fail_msg(c, h.err)
 end
 if typ != HS_FINISHED:
 c.h = h
@@ -641731,19 +642496,9 @@ _put8(ccs, 1)
 _rec_write_plain(h.rec, REC_CHANGE_CIPHER_SPEC, ccs.p, 1)
 mut th_cfin := _newbuf(64)
 defer _buf_free(th_cfin)
-if cert_requested:
-mut ccert := _newbuf(16 + cert_ctx.len)
-defer _buf_free(ccert)
-_put8(ccert, HS_CERTIFICATE)
-_put24(ccert, 1 + cert_ctx.len + 3)
-_put8(ccert, cert_ctx.len)
-_putbuf(ccert, cert_ctx)
-_put24(ccert, 0)
-_hash_update(h.tr, ccert.p, ccert.len)
-if not _rec_write(h.rec, REC_HANDSHAKE, ccert.p, ccert.len):
+if cert_requested and not _send_client_certificate13(h):
 c.h = h
-ret _conn_fail(c, "could not send client Certificate")
-end
+ret _conn_fail(c, "could not send the client certificate")
 end
 _hs_transcript(h, th_cfin)
 mut cfin := _newbuf(64)
@@ -645323,6 +646078,7 @@ pub cookie: Buf = Buf {}
 pub sid: Buf = Buf {}
 pub ok: bool = false
 pub flown: bool = false
+pub auth: _ClientAuth* = null
 pub err: str = ""
 end
 func _hs_free(h &: Handshake):
@@ -648972,6 +649728,7 @@ good = true
 catch:
 good = false
 end
+if body.Len() > 0: mem.Set(body as void*, 0, body.Len() as u64) end
 mem.Free(body as void*)
 if good and got > 0:
 rd := _newreader(der.p, got)
@@ -649825,6 +650582,10 @@ if fd < 0:
 c.err = "invalid fd"
 ret c
 end
+if cfg.cert_file.Len() > 0 or cfg.key_file.Len() > 0:
+c.err = "client certificates are not supported with a prepared ClientHello"
+ret c
+end
 c.h.rec.read_deadline_ms = _hs_read_ms(cfg.handshake_timeout_ms)
 _raw_client(c, hello, hlen, xpriv, pq_seed, auth, authlen, cfg)
 c.h.rec.read_deadline_ms = 0
@@ -649902,6 +650663,8 @@ const ALERT_HANDSHAKE_FAILURE := 40
 const ALERT_BAD_CERTIFICATE := 42
 const ALERT_CERTIFICATE_EXPIRED := 45
 const ALERT_CERTIFICATE_UNKNOWN := 46
+const ALERT_UNKNOWN_CA := 48
+const ALERT_CERTIFICATE_REQUIRED := 116
 const ALERT_ILLEGAL_PARAMETER := 47
 const ALERT_DECODE_ERROR := 50
 const ALERT_DECRYPT_ERROR := 51
@@ -649921,6 +650684,7 @@ pub taad: Buf = Buf {}
 pub rxk: TrafficKeys = TrafficKeys {}
 pub txk: TrafficKeys = TrafficKeys {}
 pub eof: bool = false
+pub peer_ccs: bool = false
 pub failed: bool = false
 pub err: str = ""
 pub read_deadline_ms: int = 0
@@ -650146,6 +650910,9 @@ end
 base := r.rpos
 body := _bufptr(r.rx, base + REC_HEADER)
 r.rpos = base + REC_HEADER + length
+if ctype == REC_CHANGE_CIPHER_SPEC:
+r.peer_ccs = true
+end
 if not r.rxk.live:
 out = body
 out_len = length
@@ -650154,6 +650921,12 @@ ret true
 end
 if ctype == REC_CHANGE_CIPHER_SPEC:
 typ = REC_CHANGE_CIPHER_SPEC
+ret true
+end
+if r.rxk.is12 and ctype == REC_ALERT and length == 2 and r.rxk.seq == 0 and not r.peer_ccs:
+out = body
+out_len = length
+typ = ctype
 ret true
 end
 if length < 17:
@@ -654086,8 +654859,78 @@ name + ": sig rejects wrong message"
 end
 FreePrivateKey(k)
 end
+func _selftest_client_auth():
+mut list := _newbuf(16)
+defer _buf_free(list)
+_put16(list, SA_RSA_PKCS1_SHA256)
+_put16(list, SA_RSA_PSS_RSAE_SHA256)
+_put16(list, SA_ECDSA_P256_SHA256)
+mut der := _hexbuf(T_SIGN_RSA1024_DER)
+defer _buf_free(der)
+mut k := PrivateKey {}
+if not _parse_rsa_pkcs1_body(_newreader(der.p, der.len), k):
+_ck(false, "client auth: key parses")
+ret
+end
+offered := _readerof(list)
+_ck(
+_pick_client_scheme(k, offered, true) == SA_RSA_PSS_RSAE_SHA256,
+"client auth: rsa signs with pss"
+)
+only_pkcs1 := _newreader(list.p, 2)
+_ck(
+_pick_client_scheme(k, only_pkcs1, false) == SA_RSA_PKCS1_SHA256,
+"client auth: tls 1.2 may use pkcs1"
+)
+_ck(_pick_client_scheme(k, only_pkcs1, true) == 0, "client auth: tls 1.3 refuses pkcs1")
+mut th := _newbuf(32)
+defer _buf_free(th)
+_putzeros(th, 32)
+mut content := _newbuf(192)
+defer _buf_free(content)
+_client_cv_content13(th, content)
+mut msg := _newbuf(600)
+defer _buf_free(msg)
+signed := _sign_certificate_verify(k, SA_RSA_PSS_RSAE_SHA256, content, msg)
+_ck(signed, "client auth: certificate verify signs")
+if signed:
+mut digest := _newbuf(32)
+defer _buf_free(digest)
+_putzeros(digest, 32)
+_hash_oneshot(HASH_SHA256, content.p, content.len, digest.p)
+mut r := _newreader(_bufptr(msg, 4), msg.len - 4)
+scheme := _rd16(r)
+sig := _rdvec16(r)
+_ck(
+_bufat(msg, 0) == HS_CERTIFICATE_VERIFY and scheme == SA_RSA_PSS_RSAE_SHA256 and _rdleft(r) == 0,
+"client auth: certificate verify framing"
+)
+_ck(
+_rsa_verify_pss(
+HASH_SHA256,
+digest.p,
+k.rsa_n.p,
+k.rsa_n.len,
+k.rsa_e.p,
+k.rsa_e.len,
+sig.p,
+sig.len,
+32
+),
+"client auth: certificate verify signature"
+)
+end
+FreePrivateKey(k)
+mut empty := _newbuf(16)
+defer _buf_free(empty)
+_build_client_certificate(null, true, empty)
+_ck(empty.len == 8, "client auth: no certificate is an empty tls 1.3 list")
+_build_client_certificate(null, false, empty)
+_ck(empty.len == 7, "client auth: no certificate is an empty tls 1.2 list")
+end
 func _selftest_sign():
 _selftest_rsa_sign_one(HASH_SHA256, "rsa1024/sha256")
+_selftest_client_auth()
 _selftest_ecdsa_sign_one(_curve_p256(), HASH_SHA256, T_SIGN_EC256_DER, "ecdsa-p256/sha256")
 _selftest_ecdsa_sign_one(_curve_p384(), HASH_SHA384, T_SIGN_EC384_DER, "ecdsa-p384/sha384")
 end
@@ -654731,8 +655574,11 @@ func _hs_build_certificate_verify(h: Handshake, k: PrivateKey, scheme: int, th: 
 mut content := _newbuf(128)
 defer _buf_free(content)
 _hs_cv_content(h, th, content)
+ret _sign_certificate_verify(k, scheme, content, out)
+end
+func _sign_certificate_verify(k: PrivateKey, scheme: int, content: Buf, out &: Buf): bool:
 mut kind := 0
-if scheme == SA_ECDSA_P384_SHA384 or scheme == SA_RSA_PSS_RSAE_SHA384:
+if scheme == SA_ECDSA_P384_SHA384 or scheme == SA_RSA_PSS_RSAE_SHA384 or scheme == SA_RSA_PKCS1_SHA384:
 kind = 1
 end
 hlen := _hash_size(kind)
@@ -654757,6 +655603,10 @@ mut sign_ok := false
 if scheme == SA_RSA_PSS_RSAE_SHA256 or scheme == SA_RSA_PSS_RSAE_SHA384:
 _putzeros(sig, k.rsa_n.len)
 sign_ok = _rsa_sign_pss(kind, digest.p, k.rsa_n, k.rsa_crt, hlen, sig.p)
+siglen = k.rsa_n.len
+else scheme == SA_RSA_PKCS1_SHA256 or scheme == SA_RSA_PKCS1_SHA384:
+_putzeros(sig, k.rsa_n.len)
+sign_ok = _rsa_sign_pkcs1(kind, digest.p, k.rsa_n, k.rsa_crt, sig.p)
 siglen = k.rsa_n.len
 else scheme == SA_ECDSA_P256_SHA256 or scheme == SA_ECDSA_P384_SHA384:
 _putzeros(rb, cv.nb)

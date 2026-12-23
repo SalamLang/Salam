@@ -2153,3 +2153,24 @@ for numbers with up to four decimals, which every float in `54` takes, so other
 floats cost more than this table shows. On a terminal Salam writes after every
 `print`, while C and Rust wait for the newline, so `55` is many times slower
 there than both.
+
+## Number conversion, measured 2026-12-23
+
+`56_number_convert` turns 1M integers and 1M short floats into text and reads
+them back. `long` does the same with 1M floats of 15 to 17 significant digits,
+and `long print` prints 1M such floats. Minimum user+sys milliseconds of 11
+alternating runs, output to `/dev/null`, load 14 to 15.
+
+| Variant                        |  56 | long | long print |
+| ------------------------------ | --: | ---: | ---------: |
+| Salam native                   | 244 |  161 |         97 |
+| Salam native before            | 517 |  502 |        138 |
+| Salam LLVM                     | 175 |  143 |         65 |
+| Salam LLVM before              | 367 |  301 |         73 |
+| C++, `to_chars` / `from_chars` | 140 |   86 |         65 |
+| Rust                           | 191 |  189 |        140 |
+| C, `snprintf` / `strtod`       | 607 |  661 |        558 |
+
+C++ formats into a stack buffer, while `conv.FormatInt` and `conv.FormatFloat`
+allocate the string they return. The C program prints `%.17g`, which is not the
+shortest text.

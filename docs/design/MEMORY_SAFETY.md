@@ -115,6 +115,10 @@ A returned container carries its least length back, `Split` always gives at leas
 one part, and a helper that only adds to a `&:` container keeps what the caller
 knew about it.
 
+Two things are given up on purpose. A name that hides another one with the same
+name in the same function is not followed, and unsigned arithmetic that may wrap
+around says nothing about its result.
+
 Not proven, even when it is correct: two containers that always have the same
 length, the number of parts after `Split`, and an index kept in a field or a
 global. Use a guard, `GetOr`, or one container of structs.

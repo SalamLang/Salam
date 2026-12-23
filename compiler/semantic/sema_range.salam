@@ -98,6 +98,13 @@ pub struct Rg:
     pub tys: Vector<str> = Vector {}
 end
 
+pub struct RgScope:
+    pub names: Vector<str> = Vector {}
+    pub open: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub loose: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
+    pub made: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
+end
+
 func rg_min(x: i64, y: i64): i64:
     ret x < y ? x : y
 end
@@ -1235,6 +1242,18 @@ func rg_wider_ts(ts: str): str:
     ret "i64"
 end
 
+func rg_no_wrap(v: RgV, ts: str): bool:
+    if g_sm_strict == 0 or rg_signed_ts(ts):
+        ret true
+    end
+    mut tlo := 0 as i64
+    mut type_hi := 0 as i64
+    if v.big != 0 or not v.hlo or v.lo < 0 or not cv_int_range(ts, tlo, type_hi):
+        ret false
+    end
+    ret (v.hhi and v.hi <= type_hi) or (v.hs >= 0 and v.hoff <= 0 and type_hi >= 2147483647)
+end
+
 func rg_fit(r &: Rg, a &: at.Ast, nid: int, res: RgV, ts: str): RgV:
     mut tlo := 0 as i64
     mut type_hi := 0 as i64
@@ -1246,6 +1265,11 @@ func rg_fit(r &: Rg, a &: at.Ast, nid: int, res: RgV, ts: str): RgV:
     if not rg_signed_ts(ts):
         if above or below or (res.hhi and res.hi > type_hi) or (res.hlo and res.lo < tlo):
             ret RgV {}
+        end
+        if g_sm_strict != 0 and not rg_no_wrap(res, ts):
+            mut some := RgV {}
+            some.hlo = true
+            ret some
         end
         ret res
     end
@@ -2954,7 +2978,8 @@ func rg_peek(r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         rg_int_ts(n.type_str):
         x := rg_peek(r, a, st, n.a)
         y := rg_peek(r, a, st, n.b)
-        ret rg_addv(x, y, n.op == tok.TK_MINUS)
+        sum := rg_addv(x, y, n.op == tok.TK_MINUS)
+        ret rg_no_wrap(sum, n.type_str) ? sum : RgV {}
     end
     if k == at.AST_UNARY and n.op == tok.TK_MINUS:
         ret rg_addv(rg_exact(0 as i64), rg_peek(r, a, st, n.a), true)
@@ -3114,7 +3139,7 @@ func rg_refine_side(r &: Rg, a &: at.Ast, st &: RgSt, tnode: int, op: int, e: Rg
     if tn.kind == at.AST_BINARY and (tn.op == tok.TK_PLUS or tn.op == tok.TK_MINUS) and
         rg_int_ts(tn.type_str):
         c := rg_peek(r, a, st, tn.b)
-        if rg_is_exact(c):
+        if rg_is_exact(c) and rg_no_wrap(rg_addv(rg_peek(r, a, st, tn.a), c, tn.op == tok.TK_MINUS), tn.type_str):
             ee := rg_addv(e, c, tn.op == tok.TK_PLUS)
             rg_refine_side(r, a, st, tn.a, op, ee)
         end
@@ -4198,6 +4223,95 @@ func rg_collect(r &: Rg, a &: at.Ast, nid: int):
     end
 end
 
+func rg_scope_add(r &: Rg, sc &: RgScope, name: str):
+    if str.Len(name) == 0:
+        ret
+    end
+    if sc.open.Has(name) and sc.open.Get(name) > 0:
+        rg_set_off(r, name)
+    end
+    sc.open.Put(name, (sc.open.Has(name) ? sc.open.Get(name) : 0) + 1)
+    sc.made.Put(name, true)
+    sc.names.Push(name)
+end
+
+func rg_scope_close(sc &: RgScope, mark: int):
+    until sc.names.Len() > mark:
+        name := sc.names.Pop()
+        sc.open.Put(name, sc.open.Get(name) - 1)
+    end
+end
+
+func rg_scope_walk(r &: Rg, a &: at.Ast, nid: int, sc &: RgScope):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if k == at.AST_IDENTIFIER:
+        if str.Len(n.name) > 0 and (not sc.open.Has(n.name) or sc.open.Get(n.name) == 0):
+            sc.loose.Put(n.name, true)
+        end
+        ret
+    end
+    mark := sc.names.Len()
+    if k == at.AST_REPEAT or k == at.AST_EACH:
+        rg_scope_walk(r, a, n.a, sc)
+        rg_scope_walk(r, a, n.d, sc)
+        if k == at.AST_REPEAT:
+            rg_scope_walk(r, a, n.c, sc)
+        else n.c != 0:
+            rg_scope_add(r, sc, at.At(a, n.c).name)
+        end
+        rg_scope_add(r, sc, n.name)
+        rg_scope_walk(r, a, n.b, sc)
+        rg_scope_close(sc, mark)
+        ret
+    end
+    if k == at.AST_LAMBDA:
+        repeat at.ChildCount(a, nid) in p:
+            c := at.Child(a, nid, p)
+            if c != 0 and at.KindOf(a, c) == at.AST_PARAM:
+                rg_scope_add(r, sc, at.At(a, c).name)
+            end
+        end
+    end
+    rg_scope_walk(r, a, n.a, sc)
+    rg_scope_walk(r, a, n.b, sc)
+    rg_scope_walk(r, a, n.c, sc)
+    rg_scope_walk(r, a, n.d, sc)
+    repeat at.ChildCount(a, nid) in i:
+        rg_scope_walk(r, a, at.Child(a, nid, i), sc)
+    end
+    if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
+        rg_scope_add(r, sc, n.name)
+    end
+    if k == at.AST_BLOCK or k == at.AST_LAMBDA or k == at.AST_FOR or k == at.AST_CASE or k == at.AST_MATCH_ARM:
+        rg_scope_close(sc, mark)
+    end
+end
+
+func rg_drop_shadows(r &: Rg, a &: at.Ast, fnid: int, body: int):
+    mut sc := RgScope {}
+    repeat at.ChildCount(a, fnid) in i:
+        c := at.Child(a, fnid, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_PARAM:
+            rg_scope_add(r, sc, at.At(a, c).name)
+        end
+    end
+    rg_scope_walk(r, a, body, sc)
+    repeat r.names.Len() in k:
+        name := r.names.Get(k)
+        if sc.loose.Has(name) and sc.made.Has(name):
+            r.off.Set(k, true)
+        end
+    end
+    sc.names.Free()
+    sc.open.Free()
+    sc.loose.Free()
+    sc.made.Free()
+end
+
 func rg_strict_slots(s &: Sema, r &: Rg, a &: at.Ast, nid: int):
     if nid == 0:
         ret
@@ -4467,6 +4581,7 @@ func rg_setup(s &: Sema, r &: Rg, a &: at.Ast, fnid: int): bool:
     if g_sm_strict != 0:
         r.budget = RG_BUDGET * RG_STRICT_SCALE
         rg_strict_slots(s, r, a, body)
+        rg_drop_shadows(r, a, fnid, body)
     end
     ret r.names.Len() <= RG_MAX_SLOTS * (g_sm_strict != 0 ? RG_STRICT_SCALE : 1)
 end

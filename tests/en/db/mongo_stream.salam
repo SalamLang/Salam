@@ -1,0 +1,324 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORT := 0
+mut WIRE := 25
+mut wg := sync.NewWaitGroup()
+mut script := Vector {} as Vector<str>
+mut at_step := 0
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func address(): str:
+    ret "127.0.0.1:" + str.FromInt(PORT as i64)
+end
+
+func hello(): bson.Doc:
+    reply := bson.New()
+    reply.Add("setName", "rs").Add("me", address())
+    reply.OpenArray("hosts").Push(address()).Close()
+    reply.Add("isWritablePrimary", true).Add("maxWireVersion", WIRE).Add("maxWriteBatchSize", 2)
+    reply.Add("logicalSessionTimeoutMinutes", 30).Add("ok", 1.0)
+    ret reply
+end
+
+func part(request: bson.Doc, path: str): str:
+    value := request.Get(path)
+    if not value.Exists(): ret "" end
+    one := bson.New().Add("v", value)
+    defer one.Free()
+    text := one.ToJson()
+    ret " " + path + "=" + text.Substr(5, text.Len() - 6)
+end
+
+func describe(command: str, request: bson.Doc): str:
+    mut line := "  " + command + part(request, command) + part(request, "$db")
+    line += part(request, "collection")
+    line += part(request, "pipeline") + part(request, "maxTimeMS") + part(request, "comment")
+    line += part(request, "cursor.batchSize") + part(request, "batchSize")
+    ret line
+end
+
+func scripted(): str:
+    if at_step >= script.Len(): ret `{"ok":0,"code":8,"errmsg":"the script ran out"}` end
+    at_step++
+    ret script.Get(at_step - 1)
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "isMaster" or command == "hello" or command == "endSessions":
+            send(c, get32(header, 4), hello())
+            continue
+        end
+        println describe(command, request)
+        if command == "killCursors":
+            send(c, get32(header, 4), bson.New().Add("ok", 1.0))
+            continue
+        end
+        answer := scripted()
+        if answer == "drop": break end
+        send(c, get32(header, 4), bson.Parse(answer))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func doc(json: str): bson.Doc:
+    ret bson.Parse(json)
+end
+
+func opened(events: str, id: int, extra: str): str:
+    ret `{"ok":1,"operationTime":{"$timestamp":{"t":100,"i":7}},"cursor":{"ns":"shop.books","firstBatch":[` +
+        events + `],"id":` + str.FromInt(id as i64) + extra + `}}`
+end
+
+func more(events: str, id: int, extra: str): str:
+    ret `{"ok":1,"cursor":{"ns":"shop.books","nextBatch":[` + events + `],"id":` +
+        str.FromInt(id as i64) + extra + `}}`
+end
+
+func event(token: str): str:
+    ret `{"_id":{"t":"` + token + `"},"operationType":"insert"}`
+end
+
+func after(token: str): str:
+    ret `,"postBatchResumeToken":{"t":"` + token + `"}`
+end
+
+func failed(code: int, label: str): str:
+    mut out := `{"ok":0,"errmsg":"refused","code":` + str.FromInt(code as i64)
+    if label.Len() > 0: out += `,"errorLabels":["` + label + `"]` end
+    ret out + "}"
+end
+
+func play(steps: str[]):
+    script.Clear()
+    each step in steps:
+        script.Push(step)
+    end
+    at_step = 0
+end
+
+func show(stream: mongodb.ChangeStream, got: bool):
+    token := stream.ResumeToken()
+    defer token.Free()
+    println "got", got, "open", stream.IsOpen(), "ok", stream.Ok(), "token", token.ToJson()
+    if got: println "  event", stream.Current().Get("_id.t").AsString() end
+    if not stream.Ok(): println "  error:", stream.Error() end
+end
+
+func wait_next(stream: mongodb.ChangeStream):
+    show(stream, stream.Next())
+end
+
+func try_next(stream: mongodb.ChangeStream):
+    show(stream, stream.TryNext())
+end
+
+func resumes(c: mongodb.Client):
+    books := c.DB("shop").Coll("books")
+    all := bson.NewArray()
+    defer all.Free()
+
+    println "-- a label, then a lost connection, after an event"
+    play(
+        [
+            opened("", 5, after("1")), more("", 5, after("2")), more(
+                event("3") + "," + event("4"), 5, after("5")
+            ), failed(
+                189, "ResumableChangeStreamError"
+            ), opened("", 6, after("6")), "drop", opened(event("7"), 7, ""), failed(2, "")
+        ]
+    )
+    options := doc(
+        `{"maxAwaitTimeMS":250,"batchSize":2,"comment":"hi","fullDocument":"updateLookup"}`
+    )
+    defer options.Free()
+    watched := books.Watch(all, options)
+    try_next(watched)
+    wait_next(watched)
+    wait_next(watched)
+    wait_next(watched)
+    wait_next(watched)
+    watched.Close()
+
+    println "-- startAfter is kept until an event arrives"
+    play(
+        [
+            opened(
+                "", 8, ""
+            ), failed(43, ""), opened("", 9, ""), failed(43, ""), opened("", 9, ""), more(
+                event("11"), 9, ""
+            ), failed(43, ""), opened("", 0, "")
+        ]
+    )
+    start := doc(`{"startAfter":{"t":"10"}}`)
+    defer start.Free()
+    again := books.Watch(all, start)
+    try_next(again)
+    try_next(again)
+    wait_next(again)
+    wait_next(again)
+    again.Close()
+
+    println "-- no token at all: the operation time is used"
+    play([opened("", 12, ""), "drop", opened("", 13, ""), more(event("14"), 0, "")])
+    timed := books.Watch(all)
+    try_next(timed)
+    wait_next(timed)
+    wait_next(timed)
+    timed.Close()
+
+    println "-- errors that are not resumed"
+    play([opened("", 15, ""), failed(189, "")])
+    refused := books.Watch(all)
+    wait_next(refused)
+    refused.Close()
+    play([opened("", 16, ""), failed(43, ""), failed(13, "")])
+    twice := books.Watch(all)
+    wait_next(twice)
+    twice.Close()
+    play([opened(`{"operationType":"insert"}`, 17, "")])
+    bare := books.Watch(all)
+    wait_next(bare)
+    bare.Close()
+    play([failed(40573, "")])
+    standalone := books.Watch(all)
+    wait_next(standalone)
+    standalone.Close()
+end
+
+func scopes(c: mongodb.Client):
+    stages := doc(`{"0":{"$match":{"operationType":"insert"}}}`)
+    defer stages.Free()
+    match_stage := bson.NewArray()
+    defer match_stage.Free()
+    match_stage.Push(stages.Get("0"))
+
+    println "-- a database"
+    play(
+        [
+            `{"ok":1,"cursor":{"ns":"shop.$cmd.aggregate","firstBatch":[],"id":18}}`, more(
+                event("19"), 0, ""
+            )
+        ]
+    )
+    whole := c.DB("shop").Watch(match_stage)
+    wait_next(whole)
+    whole.Close()
+
+    println "-- the whole deployment"
+    play([`{"ok":1,"cursor":{"ns":"admin.$cmd.aggregate","firstBatch":[],"id":20}}`])
+    every := c.Watch(match_stage)
+    println every.IsOpen()
+    every.Close()
+    println every.Ok(), every.IsOpen(), every.Next(), every.Error()
+end
+
+func old(c: mongodb.Client):
+    all := bson.NewArray()
+    defer all.Free()
+    println "-- before 4.4 the error code decides"
+    play(
+        [
+            opened("", 21, ""), failed(189, ""), opened("", 22, ""), more(event("23"), 0, "")
+        ]
+    )
+    watched := c.DB("shop").Coll("books").Watch(all)
+    wait_next(watched)
+    watched.Close()
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    server := spawn(serve)
+    sync.Wait(wg)
+    uri := "mongodb://" + address() +
+        "/?retryReads=false&serverSelectionTimeoutMS=2000&directConnection=true"
+    c := mongodb.Connect(uri)
+    resumes(c)
+    scopes(c)
+    c.Close()
+    WIRE = 8
+    legacy := mongodb.Connect(uri)
+    old(legacy)
+    legacy.RunCommand("admin", bson.New().Add("shutdown", 1))
+    legacy.Close()
+    join(server)
+    mem.Free(uri as void*)
+end

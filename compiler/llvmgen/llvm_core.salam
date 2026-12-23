@@ -1091,7 +1091,37 @@ func emit_outbuf(v &: Lv):
     )
 end
 
+// Darwin's fflush(NULL) walks every stream without the list lock and hangs
+// when another thread opens or closes a file, so threaded programs there flush
+// only the two streams that have to stay in order with printed text.
+func flush_std_only(v &: Lv): bool:
+    if not v.out_locked or v.freestanding: ret false end
+    t := crash_triple(v)
+    ret str.Contains(t, "apple") or str.Contains(t, "darwin") or str.Contains(t, "macos")
+end
+
+func lv_flush_stdio(v &: Lv):
+    if not flush_std_only(v):
+        irb.Call(v.ib, new_tmp(v), "i32", "@fflush", irb.Args1("ptr", "null"))
+        ret
+    end
+    need(v, LV_H_STDIO)
+    irb.Call(v.ib, "", "void", "@salam_flush_std", irb.NewArgs())
+end
+
 func emit_stdio(v &: Lv):
+    mut flush := "  %r = call i32 @fflush(ptr null)\n"
+    if flush_std_only(v):
+        flush = "  call void @salam_flush_std()\n"
+        out_hg(
+            v,
+            "@__stdoutp = external global ptr\n" + "@__stderrp = external global ptr\n" +
+                "define internal void @salam_flush_std() nounwind {\n" + "entry:\n" +
+                "  %o = load ptr, ptr @__stdoutp\n" + "  %ro = call i32 @fflush(ptr %o)\n" +
+                "  %e = load ptr, ptr @__stderrp\n" + "  %re = call i32 @fflush(ptr %e)\n" +
+                "  ret void\n" + "}\n\n"
+        )
+    end
     out_hg(
         v,
         "@salam_stdio_dirty = internal global i8 0, align 1\n" +
@@ -1099,7 +1129,7 @@ func emit_stdio(v &: Lv):
             "  %d = load volatile i8, ptr @salam_stdio_dirty, align 1\n" +
             "  %z = icmp eq i8 %d, 0\n" + "  br i1 %z, label %done, label %do\n" + "do:\n" +
             "  store volatile i8 0, ptr @salam_stdio_dirty, align 1\n" +
-            "  %r = call i32 @fflush(ptr null)\n" + "  br label %done\n" + "done:\n" +
+            flush + "  br label %done\n" + "done:\n" +
             "  ret void\n" + "}\n\n"
     )
 end

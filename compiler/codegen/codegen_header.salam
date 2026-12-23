@@ -670,6 +670,7 @@ func hdr_prelude(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
                 "#undef EOF\n#undef BUFSIZ\n" +
                 "#undef SEEK_SET\n#undef SEEK_CUR\n#undef SEEK_END\n"
         )
+        outh(g, stdio_flush_macro(g.out_locked))
     end
     if g.freestanding:
         outh(
@@ -752,7 +753,7 @@ func hdr_prelude(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
                 "static inline void salam_out_unlock(void) { }\n" + "#endif\n" +
                 "SALAM_OB_LINK volatile int32_t salam_stdio_dirty;\n" +
                 "SALAM_OB_LINK void salam_out_flush_l(int32_t fd) {\n" + "    uint64_t off = 0;\n" +
-                "    if (salam_stdio_dirty && salam_obn) { salam_stdio_dirty = 0; fflush(0); }\n" +
+                "    if (salam_stdio_dirty && salam_obn) { salam_stdio_dirty = 0; SALAM_FLUSH_STDIO(); }\n" +
                 "    while (off < salam_obn) {\n" +
                 "        int64_t r = (int64_t)SALAM_RAW_WRITE(fd, salam_ob + off, salam_obn - off);\n" +
                 "        if (r <= 0) break;\n" + "        off += (uint64_t)r;\n" + "    }\n" +
@@ -762,9 +763,9 @@ func hdr_prelude(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
                 "    salam_out_unlock();\n" + "}\n" +
                 "SALAM_OB_LINK void salam_out_flush(void) { if (salam_obn) salam_out_flush_fd(1); }\n" +
                 "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n" +
-                "#define SALAM_STDIO_SYNC() ((void)(salam_stdio_dirty && (salam_stdio_dirty = 0, fflush(0), 1)))\n" +
+                "#define SALAM_STDIO_SYNC() ((void)(salam_stdio_dirty && (salam_stdio_dirty = 0, SALAM_FLUSH_STDIO(), 1)))\n" +
                 "#define SALAM_STDIO_DIRTY() ((void)(salam_stdio_dirty = 1))\n" + "#else\n" +
-                "#define SALAM_STDIO_SYNC() ((void)fflush(0))\n" +
+                "#define SALAM_STDIO_SYNC() SALAM_FLUSH_STDIO()\n" +
                 "#define SALAM_STDIO_DIRTY() ((void)(salam_stdio_dirty = 1))\n" + "#endif\n" +
                 "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n" +
                 "__attribute__((weak, destructor)) void salam_out_fini(void) { salam_out_flush(); }\n" +
@@ -849,7 +850,7 @@ func hdr_prelude(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):
                 "}\n" + "static inline void salam_out_put_(const void *s, uint64_t n) {\n" +
                 "    if (salam_obn + n > SALAM_OB_SZ) salam_out_flush_l(1);\n" +
                 "    if (n >= SALAM_OB_SZ) {\n" + "        uint64_t off = 0;\n" +
-                "        if (salam_stdio_dirty) { salam_stdio_dirty = 0; fflush(0); }\n" +
+                "        if (salam_stdio_dirty) { salam_stdio_dirty = 0; SALAM_FLUSH_STDIO(); }\n" +
                 "        while (off < n) {\n" +
                 "            int64_t r = (int64_t)SALAM_RAW_WRITE(1, (const char *)s + off, n - off);\n" +
                 "            if (r <= 0) break;\n" + "            off += (uint64_t)r;\n" +
@@ -1801,6 +1802,16 @@ func hdr_impl_prototypes(g &: Cg, s &: sm.Sema, a &: at.Ast):
             end
         end
     end
+end
+
+// Darwin's fflush(NULL) walks every stream without the list lock and hangs
+// when another thread opens or closes a file.
+func stdio_flush_macro(threaded: bool): str:
+    all := "#define SALAM_FLUSH_STDIO() ((void)fflush(0))\n"
+    if not threaded: ret "#ifndef SALAM_FLUSH_STDIO\n" + all + "#endif\n" end
+    ret "#ifndef SALAM_FLUSH_STDIO\n#if defined(__APPLE__)\n" +
+        "#define SALAM_FLUSH_STDIO() ((void)fflush(__stdoutp), (void)fflush(__stderrp))\n" +
+        "#else\n" + all + "#endif\n#endif\n"
 end
 
 func cg_header_impl(g &: Cg, s &: sm.Sema, a &: at.Ast, program: int):

@@ -9,6 +9,8 @@ const SECRET = process.env.SANDBOX_SECRET ?? "sandboxsecret123456";
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "sbx-mock-"));
 const boxes = new Set();
 const calls = [];
+const MAX_BODY = 12582912;
+const MAX_OUTPUT = 400000;
 
 http
   .createServer((req, res) => {
@@ -21,6 +23,7 @@ http
       };
       if (req.url === "/_calls") return send(200, calls);
       if (req.headers.authorization !== `Bearer ${SECRET}`) return send(401, { error: "unauthorized", message: "the sandbox secret is wrong" });
+      if (Buffer.byteLength(body) > MAX_BODY) return send(413, { error: "too_large", message: "the request is too large" });
       const data = body ? JSON.parse(body) : {};
       if (req.url === "/v1/destroy") {
         boxes.delete(data.session);
@@ -58,6 +61,7 @@ http
       child.stdin.end();
       child.on("close", (code) => {
         clearTimeout(timer);
+        if (Buffer.byteLength(out) > MAX_OUTPUT - 20) return send(200, { exit: -1, output: out.slice(0, MAX_OUTPUT), timed_out: false });
         send(200, { exit: timedOut ? 124 : (code ?? -1), output: out, timed_out: timedOut });
       });
     });

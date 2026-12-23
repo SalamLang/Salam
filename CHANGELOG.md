@@ -8,6 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam build --platform=android` leaves only the APK or App Bundle in the output folder. The Android project and the object files, which were left in `project` and `work`, are removed after packaging; `--keep` keeps them, and so do `--no-apk` and Gradle builds.
+- Fixes `salam build --platform=android` and `ios` printing nothing in a Windows console, not even errors: a program started with `process.Launch` that inherits a console stream now shares that console. A missing source file is also reported before the build tool starts.
+- `--ownership=strict`: an opt-in mode that rejects memory use the compiler cannot prove safe instead of staying silent. Raw memory needs a function marked `@trusted "reason"` (E490), and a reference cannot be stored, captured or returned from the wrong place (E491), used after its container may have changed (E492) or overlap in one call (E493). `--ownership=strict-report` shows the same findings as warnings. It does not cover leaks, data races or unproven indices yet; `docs/design/MEMORY_SAFETY.md` lists what is missing.
+
 - With `[db]` and a `dialect` (`sqlite`, `postgres` or `mysql`) in `salam.toml`, the build compares every stored struct with the schema that `migrations/*.sql` builds: missing tables and columns, column types and nullability, the primary key, unique constraints and required columns the struct lacks (E465 to E470). No database is needed.
 - Validated types take `format = "ulid"`.
 - `db.orm` writes the single row queries for a struct with `table`: `orm.Insert`, `orm.Get<User>`, `orm.Update` and `orm.Delete<User>` (Persian `درج`, `یافتن`, `به‌روزرسانی`, `حذف`). The compiler builds the SQL for the project's `[db]` dialect (E471 and E472 when it cannot), values are always bound, composite, `uuid4`, `uuid7`, `ulid` and database numbered keys work, and validated types and enums are checked again when a row is read. Fifth step of the ORM.
@@ -25,6 +29,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
+
+- The first build of a page with script is much faster. A release now ships the compiled scripts of the std packages that pages use (`std/.ready`), so a new install does not compile them, and when they do have to be compiled, all of them share one analysis.
+
+- Fixed: `salam build --platform=web --output=page.html` did not use the page cache, so every build of such a page did the work of the first one.
 
 - A page with script builds much faster: the std function bodies are no longer analysed again for the page, because the script of each std package is compiled and cached on its own.
 
@@ -53,7 +61,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
 - `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
 - `db.mongodb` logs in with AWS identities (`authMechanism=MONGODB-AWS`), taking the keys from the environment, a web identity token, the container address or the EC2 role.
-- `db.mongodb`: closing a cursor, change stream, upload or download after its client was closed is now safe, and `Close` frees the values read from the connection string.
+- `db.mongodb`: closing a cursor, change stream, upload or download after its client was closed is now safe, and `Close` frees the values read from the connection string and the message of a refused one.
 - `db.mongodb` reads `mongodb+srv://` addresses (seed list discovery, TXT options, rescanning for `mongos`) and compresses with `compressors=zstd,zlib,snappy`. Fixes a double free after a failed TLS handshake.
 - `net.dns` has SRV records (`LookupSRV`, `Record.port`, `Record.weight`); `QueryServer` takes `host:port`, checks the answer id and asks again over TCP when an answer is cut.
 
@@ -719,6 +727,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.
 - `net.http`: on macOS and 64-bit x86 Windows a server now serves its connections from a pool of worker threads, as on Linux, not one thread per connection. A worker may take several ready connections and serve them one after another, so a request can wait for another handler that blocks for long. Start such a server with `SALAM_HTTP_EVENTS=0` (#6115).
 - `data.MakeBlobs`, `MakeMoons`, `MakeCircles`, `MakeRegression` and `MakeClassification` moved to `ai.ml` with the same names and arguments. The `data` functions stay and forward to `ai.ml`, and are deprecated: remove them in the next minor release and call `ml.MakeBlobs` and the others. Part of #6386.

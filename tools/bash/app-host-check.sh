@@ -44,6 +44,11 @@ build() {
         --id "app.salam.$name" "$@")
     cp "$DIR/خروجی $name/app.apk" "$OUT/$name.apk"
     test -s "$OUT/$name.apk"
+    left=$(ls -A "$DIR/خروجی $name")
+    [ "$left" = app.apk ] || {
+        echo "app-host-check: files left next to app.apk: $left" >&2
+        exit 1
+    }
 }
 
 for tool in java javac clang; do
@@ -51,6 +56,11 @@ for tool in java javac clang; do
         echo "app-host-check: note: $tool is on the PATH" >&2
     fi
 done
+if (cd "$DIR" && "$SALAM" build --platform=android none.salam -o none) >"$OUT/none.txt" 2>&1; then
+    echo "app-host-check: a missing file was accepted" >&2
+    exit 1
+fi
+grep -qF none.salam "$OUT/none.txt"
 build host24 برنامه.salam --abi x86_64
 if [ "$ONE" != --one ]; then
     build host14 برنامه.salam --abi armeabi-v7a,x86 --min-sdk 14 --target-sdk 15

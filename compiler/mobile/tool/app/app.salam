@@ -31,8 +31,13 @@ func default_id(base: str): str:
     ret str.BufStr(sb)
 end
 
-func make_project(c: Chain, job: Job, out: str):
-    project := out + "/project"
+func build_dir(c: Chain, job: Job, out: str): str:
+    keep := job.Has("keep") or job.Has("no-apk") or c.gradle
+    ret keep ? out : out + "/.salam-app"
+end
+
+func make_project(c: Chain, job: Job, dir: str):
+    project := dir + "/project"
     EmptyDir(project)
     CopyDir(c.mobile + "/host/android/project", project)
     main := project + "/app/src/main"
@@ -45,8 +50,8 @@ func make_project(c: Chain, job: Job, out: str):
     GradleWrapper(c, project)
 end
 
-func pack(c: Chain, job: Job, out: str, abis: str, target: str):
-    main := out + "/project/app/src/main"
+func pack(c: Chain, job: Job, dir: str, abis: str, target: str):
+    main := dir + "/project/app/src/main"
     mut o := apk.Options { values = HashMap {} as HashMap<str, str>, debuggable = job.Debug() }
     o.values.Put("manifest", main + "/AndroidManifest.xml")
     o.values.Put("res", main + "/res")
@@ -125,15 +130,19 @@ func build_android(job &: Job):
     if not job.Has("name"):
         job.Set("name", base)
     end
-    make_project(c, job, out)
+    dir := build_dir(c, job, out)
+    if not str.Equals(dir, out):
+        EmptyDir(dir)
+    end
+    make_project(c, job, dir)
     mut calls := NewCalls()
     each abi in job.abis:
-        used := BuildLibrary(c, job, app, out, abi)
+        used := BuildLibrary(c, job, app, dir, abi)
         each name, yes in used.names:
             calls.names.Put(name, yes)
         end
     end
-    EditManifest(job, out + "/project/app/src/main/AndroidManifest.xml", calls)
+    EditManifest(job, dir + "/project/app/src/main/AndroidManifest.xml", calls)
     if job.Has("no-apk"):
         ret
     end
@@ -143,13 +152,16 @@ func build_android(job &: Job):
     if c.gradle:
         GradlePack(c, job, out)
     else job.Has("aab"):
-        pack(c, job, out, job.Get("abi"), out + "/app.aab")
+        pack(c, job, dir, job.Get("abi"), out + "/app.aab")
     else job.Has("split"):
         each abi in job.abis:
-            pack(c, job, out, abi, out + "/app-" + abi + ".apk")
+            pack(c, job, dir, abi, out + "/app-" + abi + ".apk")
         end
     else:
-        pack(c, job, out, job.Get("abi"), out + "/app.apk")
+        pack(c, job, dir, job.Get("abi"), out + "/app.apk")
+    end
+    if not str.Equals(dir, out) and os.RemoveAll(dir) != 0:
+        Say("cannot remove the build files in " + dir)
     end
     if job.Has("run") and not job.Has("split") and not job.Has("aab"):
         start_app(c, job, out)

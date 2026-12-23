@@ -46,6 +46,15 @@ struct _Options:
     pub wtimeout_ms: int = 0
     pub retry_writes: bool = true
     pub retry_reads: bool = true
+    pub compressors: Vector<int> = Vector {} as Vector<int>
+    pub tls_set: bool = false
+    pub srv: bool = false
+    pub srv_name: str = ""
+    pub srv_service: str = ""
+    pub srv_suffix: str = ""
+    pub srv_max: int = 0
+    pub srv_server: str = ""
+    pub load_balanced: bool = false
 end
 
 func _decode(text: str, problem &: str): str:
@@ -106,6 +115,7 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
         end
         "tls", "ssl":
             o.tls = _parse_bool(value, key, problem)
+            o.tls_set = true
             break
         end
         "tlscafile":
@@ -186,7 +196,48 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
             o.retry_reads = _parse_bool(value, key, problem)
             break
         end
+        "compressors":
+            _add_compressors(o, value)
+            break
+        end
+        "zlibcompressionlevel":
+            level := conv.ParseIntOr(value, -2 as i64)
+            if level < -1 or level > 9: problem = "zlibCompressionLevel must be from -1 to 9" end
+            break
+        end
+        "loadbalanced":
+            o.load_balanced = _parse_bool(value, key, problem)
+            break
+        end
+        "srvservicename":
+            o.srv_service = str.Clone(value)
+            break
+        end
+        "srvallowedhostssuffix":
+            o.srv_suffix = str.Clone(value)
+            if value.Len() == 0: problem = "srvAllowedHostsSuffix is empty" end
+            break
+        end
+        "srvmaxhosts":
+            most := conv.ParseIntOr(value, -1 as i64)
+            if most < 0 or most > 1000000: problem = "srvMaxHosts must be 0 or more" end
+            o.srv_max = most as int
+            break
+        end
+        "srvnameserver":
+            o.srv_server = str.Clone(value)
+            break
+        end
     end
+end
+
+func _add_compressors(o &: _Options, value: str):
+    mut names := value.Split(",")
+    each name in names:
+        id := _compressor_id(name)
+        if id != 0: o.compressors.Push(id) end
+    end
+    names.FreeAll()
 end
 
 func _add_host(o &: _Options, host: str, problem &: str):
@@ -244,11 +295,10 @@ end
 func _parse_uri(uri: str, o &: _Options, problem &: str):
     mut prefix := "mongodb://"
     if str.StartsWith(uri, "mongodb+srv://"):
-        problem = "mongodb+srv is not supported yet; list the hosts instead"
-        ret
-    end
-    if not str.StartsWith(uri, prefix):
-        problem = "the connection string must start with mongodb://"
+        prefix = "mongodb+srv://"
+        o.srv = true
+    else not str.StartsWith(uri, prefix):
+        problem = "the connection string must start with mongodb:// or mongodb+srv://"
         ret
     end
     mut rest := uri.Substr(prefix.Len(), uri.Len() - prefix.Len())
@@ -277,11 +327,21 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
         o.database = _decode(rest.Substr(slash + 1, rest.Len() - slash - 1), problem)
         rest = rest.Substr(0, slash)
     end
-    hosts := rest.Split(",")
-    each host in hosts:
-        _add_host(o, host, problem)
+    if o.srv:
+        if str.Contains(rest, ",") or str.Contains(rest, ":"):
+            problem = "mongodb+srv takes one host name and no port"
+            ret
+        end
+        o.srv_name = _decode(rest, problem)
+    else:
+        hosts := rest.Split(",")
+        each host in hosts:
+            _add_host(o, host, problem)
+        end
     end
     _parse_query(o, query, problem)
+    if problem.Len() == 0: _finish_srv(o, problem) end
+    if o.load_balanced: problem = "loadBalanced is not supported" end
     if o.auth_source.Len() == 0:
         external := o.mechanism == "PLAIN" or o.mechanism == "MONGODB-X509"
         mut source := o.database

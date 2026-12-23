@@ -1,0 +1,347 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.dns
+import net.tcp
+import net.udp
+import mem
+import str
+
+mut DNS_PORT := 0
+mut BACKEND_PORT := 0
+mut resolver := udp.Socket {}
+mut stream_side := tcp.Server {}
+mut backend := tcp.Server {}
+
+func byte_at(p: u8*, at: int): int: ret p[at] as int end
+
+func put(p: u8*, at &: int, v: int):
+    p[at] = (v & 255) as u8
+    at++
+end
+
+func put16(p: u8*, at &: int, v: int):
+    put(p, at, v >> 8)
+    put(p, at, v)
+end
+
+func put_name(p: u8*, at &: int, name: str):
+    mut start := at
+    put(p, at, 0)
+    mut size := 0
+    repeat name.Len() in i:
+        c := byte_at(name as u8*, i)
+        if c == 46:
+            p[start] = size as u8
+            start = at
+            put(p, at, 0)
+            size = 0
+        else:
+            put(p, at, c)
+            size++
+        end
+    end
+    p[start] = size as u8
+    put(p, at, 0)
+end
+
+func letter(code: int): str:
+    low := "abcdefghijklmnopqrstuvwxyz"
+    if code >= 97 and code <= 122: ret low.Substr(code - 97, 1) end
+    if code >= 48 and code <= 57: ret str.FromInt((code - 48) as i64) end
+    if code == 45: ret "-" end
+    ret "_"
+end
+
+func asked_name(p: u8*, end_at &: int): str:
+    mut name := ""
+    mut at := 12
+    until byte_at(p, at) != 0:
+        size := byte_at(p, at)
+        if name.Len() > 0: name += "." end
+        repeat size in i:
+            name += letter(byte_at(p, at + 1 + i))
+        end
+        at += size + 1
+    end
+    end_at = at + 5
+    ret name
+end
+
+func begin_record(p: u8*, at &: int, kind: int, size: int):
+    put16(p, at, 49164)
+    put16(p, at, kind)
+    put16(p, at, 1)
+    put16(p, at, 0)
+    put16(p, at, 60)
+    put16(p, at, size)
+end
+
+func add_srv(p: u8*, at &: int, target: str):
+    begin_record(p, at, dns.TypeSRV, 6 + target.Len() + 2)
+    put16(p, at, 0)
+    put16(p, at, 0)
+    put16(p, at, BACKEND_PORT)
+    put_name(p, at, target)
+end
+
+func add_txt(p: u8*, at &: int, text: str):
+    begin_record(p, at, dns.TypeTXT, text.Len() + 1)
+    put(p, at, text.Len())
+    repeat text.Len() in i:
+        put(p, at, byte_at(text as u8*, i))
+    end
+end
+
+func reply_to(query: u8*, out: u8*, over_tcp: bool): int:
+    mut end_at := 0
+    name := asked_name(query, end_at)
+    kind := byte_at(query, end_at - 3)
+    if name.StartsWith("quiet.") and kind == dns.TypeTXT: ret 0 end
+    mut targets := Vector {} as Vector<str>
+    mut notes := Vector {} as Vector<str>
+    mut cut := false
+    if kind == dns.TypeSRV:
+        if name == "_mongodb._tcp.good.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.set.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.twice.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.option.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.quiet.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_other._tcp.good.0.0.1": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.moved.example.com": targets.Push("127.0.0.1") end
+        if name == "_mongodb._tcp.away.example.com": targets.Push("evil.example.org") end
+        if name == "_mongodb._tcp.near.example.com": targets.Push("evilexample.com") end
+        if name == "_mongodb._tcp.example.com": targets.Push("example.com") end
+        if name == "_mongodb._tcp.wide.0.0.1":
+            targets.Push("127.0.0.1")
+            cut = not over_tcp
+        end
+    else:
+        if name == "set.0.0.1": notes.Push("replicaSet=fromtxt&authSource=admin") end
+        if name == "twice.0.0.1":
+            notes.Push("authSource=a")
+            notes.Push("authSource=b")
+        end
+        if name == "option.0.0.1": notes.Push("ssl=false") end
+    end
+    mut at := 0
+    put(out, at, byte_at(query, 0))
+    put(out, at, byte_at(query, 1))
+    put16(out, at, cut ? 33664 : 33152)
+    put16(out, at, 1)
+    put16(out, at, cut ? 0 : targets.Len() + notes.Len())
+    put16(out, at, 0)
+    put16(out, at, 0)
+    repeat end_at - 12 in i:
+        put(out, at, byte_at(query, 12 + i))
+    end
+    if cut: ret at end
+    each host in targets:
+        add_srv(out, at, host)
+    end
+    each text in notes:
+        add_txt(out, at, text)
+    end
+    ret at
+end
+
+func serve_names:
+    query := mem.AllocateZeroed(1024 as u64) as u8*
+    out := mem.AllocateZeroed(1024 as u64) as u8*
+    until true:
+        mut host := ""
+        mut port := 0
+        got := udp.ReceiveBytes(resolver, query as void*, 1023, host, port)
+        if got <= 2: break end
+        size := reply_to(query, out, false)
+        if size > 0: _sent := udp.SendBytes(resolver, host, port, out as void*, size) end
+    end
+    mem.Free(query as void*)
+    mem.Free(out as void*)
+end
+
+func serve_names_tcp:
+    query := mem.AllocateZeroed(1024 as u64) as u8*
+    out := mem.AllocateZeroed(1024 as u64) as u8*
+    until true:
+        c := tcp.Accept(stream_side)
+        if not tcp.ConnOk(c): break end
+        if read_exact(c, query, 2):
+            want := byte_at(query, 0) * 256 + byte_at(query, 1)
+            if want > 1000: break end
+            if read_exact(c, query, want):
+                size := reply_to(query, (out as i64 + 2) as u8*, true)
+                mut at := 0
+                put16(out, at, size)
+                tcp.WriteBytes(c, out as void*, size + 2)
+            end
+        end
+        tcp.Close(c)
+    end
+    mem.Free(query as void*)
+    mem.Free(out as void*)
+end
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret byte_at(p, at) + byte_at(p, at + 1) * 256 + byte_at(p, at + 2) * 65536 +
+        byte_at(p, at + 3) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func serve_one(c: tcp.Conn): bool:
+    head := mem.AllocateZeroed(16 as u64) as u8*
+    defer mem.Free(head as void*)
+    if not read_exact(c, head, 16): ret true end
+    total := get32(head, 0)
+    if total < 16 or total > 100000: ret true end
+    body := mem.AllocateZeroed((total - 16) as u64) as u8*
+    defer mem.Free(body as void*)
+    if not read_exact(c, body, total - 16): ret true end
+    command := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+    defer command.Free()
+    name := command.KeyAt(0)
+    if name == "shutdown": ret false end
+    reply := bson.New()
+    if name == "isMaster":
+        reply.Add("ismaster", true).Add("maxWireVersion", 17).Add("minWireVersion", 0)
+    end
+    reply.Add("ok", 1.0)
+    size := 21 + reply.Size()
+    buf := mem.AllocateZeroed(size as u64) as u8*
+    set32(buf, 0, size)
+    set32(buf, 8, get32(head, 4))
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, size)
+    mem.Free(buf as void*)
+    reply.Free()
+    ret serve_one(c)
+end
+
+func serve_mongo:
+    mut open := true
+    until open:
+        c := tcp.Accept(backend)
+        if not tcp.ConnOk(c): break end
+        open = serve_one(c)
+        tcp.Close(c)
+    end
+end
+
+func try_uri(label: str, uri: str):
+    client := mongodb.Connect(uri)
+    ok := client.Ping()
+    mut why := str.Replace(client.Error(), ":" + str.FromInt(BACKEND_PORT as i64), ":PORT")
+    if why.StartsWith("TLS handshake"): why = "TLS handshake failed" end
+    println label, ok, why
+    client.Close()
+end
+
+func srv(host: str, extra: str): str:
+    ret "mongodb+srv://" + host +
+        "/?tls=false&serverSelectionTimeoutMS=200&srvNameServer=127.0.0.1:" + str.FromInt(
+            DNS_PORT as i64
+        ) + extra
+end
+
+func stop_names:
+    quit := mem.AllocateZeroed(2 as u64) as u8*
+    quit[0] = 255 as u8
+    quit[1] = 255 as u8
+    sender := udp.OpenAny()
+    _sent := udp.SendBytes(sender, "127.0.0.1", DNS_PORT, quit as void*, 2)
+    udp.Close(sender)
+    c := tcp.Dial("127.0.0.1", DNS_PORT)
+    tcp.WriteBytes(c, quit as void*, 2)
+    tcp.Close(c)
+    mem.Free(quit as void*)
+end
+
+func main:
+    backend = tcp.Bind(0)
+    BACKEND_PORT = tcp.Port(backend)
+    stream_side = tcp.Bind(0)
+    DNS_PORT = tcp.Port(stream_side)
+    resolver = udp.BindOn("127.0.0.1", DNS_PORT)
+    if not tcp.Ok(backend) or not udp.Ok(resolver): ret 1 end
+    t1 := spawn(serve_mongo)
+    t2 := spawn(serve_names)
+    t3 := spawn(serve_names_tcp)
+
+    answer := dns.QueryServer(
+        "127.0.0.1:" + str.FromInt(DNS_PORT as i64), "_mongodb._tcp.good.0.0.1", dns.TypeSRV, 2000
+    )
+    record := answer.answers.items.Get(0)
+    println "record", record.port == BACKEND_PORT, record.weight, record.data
+    if DNS_PORT < 0: println dns.LookupSRV("_mongodb._tcp.good.0.0.1").items.Len() end
+    try_uri("found", srv("good.0.0.1", ""))
+    try_uri(
+        "tls by default",
+        "mongodb+srv://good.0.0.1/?serverSelectionTimeoutMS=200&connectTimeoutMS=500&srvNameServer=127.0.0.1:" +
+            str.FromInt(
+                DNS_PORT as i64
+        )
+    )
+    try_uri("over tcp", srv("wide.0.0.1", ""))
+    try_uri("other service", srv("good.0.0.1", "&srvServiceName=other"))
+    try_uri("txt", srv("set.0.0.1", ""))
+    try_uri("uri wins", srv("set.0.0.1", "&replicaSet=fromuri"))
+    try_uri("two txt", srv("twice.0.0.1", ""))
+    try_uri("txt option", srv("option.0.0.1", ""))
+    try_uri("txt silent", srv("quiet.0.0.1", ""))
+    try_uri("foreign", srv("away.example.com", ""))
+    try_uri("look alike", srv("near.example.com", ""))
+    try_uri("same level", srv("example.com", ""))
+    try_uri("suffix", srv("moved.example.com", "&srvAllowedHostsSuffix=.0.0.1"))
+    try_uri("bad suffix", srv("away.example.com", "&srvAllowedHostsSuffix=org"))
+    try_uri("no record", srv("none.0.0.1", ""))
+    try_uri("max hosts", srv("set.0.0.1", "&srvMaxHosts=1"))
+    try_uri("direct", srv("good.0.0.1", "&directConnection=true"))
+    try_uri("balanced", srv("good.0.0.1", "&loadBalanced=true"))
+    try_uri("two hosts", "mongodb+srv://a.example.com,b.example.com/")
+    try_uri("port", "mongodb+srv://a.example.com:27017/")
+    try_uri("plain", "mongodb://127.0.0.1/?srvMaxHosts=1")
+
+    stopper := mongodb.Connect("mongodb://127.0.0.1:" + str.FromInt(BACKEND_PORT as i64))
+    bye := bson.New().Add("shutdown", 1)
+    reply := stopper.RunCommand("admin", bye)
+    reply.Free()
+    bye.Free()
+    stopper.Close()
+    stop_names()
+    join(t1)
+    join(t2)
+    join(t3)
+    udp.Close(resolver)
+    tcp.CloseServer(stream_side)
+    tcp.CloseServer(backend)
+    ret 0
+end

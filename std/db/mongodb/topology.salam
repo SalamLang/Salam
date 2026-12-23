@@ -98,6 +98,13 @@ func _hello_command(o &: _Options, first: bool): bson.Doc:
     hello.Open("driver").Add("name", "salam-mongodb").Add("version", "1.1").Close()
     hello.Open("os").Add("type", _platform()).Close()
     hello.Close()
+    if o.compressors.Len() > 0:
+        hello.OpenArray("compression")
+        each id in o.compressors:
+            hello.Push(_compressor_name(id))
+        end
+        hello.Close()
+    end
     if o.user.Len() > 0 and o.mechanism.Len() == 0:
         hello.Add("saslSupportedMechs", o.auth_source + "." + o.user)
     end
@@ -239,6 +246,17 @@ func _update_members(client: _Client*, s: _Server*, reply: bson.Doc):
     mem.Free(me as void*)
 end
 
+func _negotiate(c: _Conn*, o &: _Options, reply: bson.Doc):
+    each id in o.compressors:
+        mut offered := reply.Get("compression").Walk()
+        until c[0].compressor == 0 and offered.Next():
+            name := offered.Current().AsString()
+            if _compressor_id(name) == id: c[0].compressor = id end
+            mem.Free(name as void*)
+        end
+    end
+end
+
 func _probe(client: _Client*, s: _Server*):
     s[0].retry_after = sync.NowMs() + _BACKOFF_MS as i64
     fresh := s[0].conn == null or not (s[0].conn as _Conn*)[0].open
@@ -280,6 +298,7 @@ func _probe(client: _Client*, s: _Server*):
     end
     s[0].retry_after = 0
     _describe(s, reply)
+    if fresh: _negotiate(c, client[0].opts, reply) end
     wanted := client[0].opts.replica_set
     if wanted.Len() > 0 and s[0].set_name != wanted:
         _fail(s[0].fault, s[0].address + " is not a member of replica set " + wanted)
@@ -290,6 +309,7 @@ func _probe(client: _Client*, s: _Server*):
 end
 
 func _scan(client: _Client*, all: bool):
+    _rescan_srv(client)
     mut i := 0
     until i < client[0].servers.Len():
         s := _server_at(client, i)

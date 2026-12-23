@@ -1,0 +1,332 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import crypto
+import sync
+import net.dns
+
+const _DNS_WAIT_MS := 3000
+
+const _SRV_RESCAN_MS := 60000
+
+func _drop_records(records &: dns.Records):
+    each record in records.items:
+        _drop(record.name)
+        _drop(record.data)
+    end
+    records.items.Free()
+end
+
+func _drop_message(message &: dns.Message):
+    each question in message.questions.items:
+        _drop(question.name)
+    end
+    message.questions.items.Free()
+    _drop_records(message.answers)
+    _drop_records(message.authorities)
+    _drop_records(message.extras)
+end
+
+func _ask_dns(server: str, name: str, qtype: int, answer &: dns.Message, problem &: str): bool:
+    mut servers := Vector {} as Vector<str>
+    if server.Len() > 0:
+        servers.Push(str.Clone(server))
+    else:
+        servers = dns.DefaultServers()
+    end
+    mut why := "no answer from the DNS server"
+    mut found := false
+    repeat 2:
+        each one in servers:
+            if not found:
+                mut reply := dns.QueryServer(one, name, qtype, _DNS_WAIT_MS)
+                if reply.qr and not reply.tc and (reply.rcode == 0 or reply.rcode == 3):
+                    answer = reply
+                    found = true
+                else:
+                    if reply.qr: why = reply.tc ? "the DNS answer was cut off" : "the DNS server failed" end
+                    _drop_message(reply)
+                end
+            end
+        end
+    end
+    each one in servers:
+        _drop(one)
+    end
+    servers.Free()
+    if not found: problem = "DNS lookup of " + name + " failed: " + why end
+    ret found
+end
+
+func _normal_name(name: str): str:
+    lower := str.Lower(name)
+    if not str.EndsWith(lower, "."): ret lower end
+    defer _drop(lower)
+    ret lower.Substr(0, lower.Len() - 1)
+end
+
+func _is_host_label(label: str): bool:
+    if label.Len() == 0 or label.Len() > 63: ret false end
+    repeat label.Len() in i:
+        c := label.Substr(i, 1)
+        if not str.Contains("abcdefghijklmnopqrstuvwxyz0123456789-_", c): ret false end
+    end
+    ret true
+end
+
+func _is_host_name(name: str): bool:
+    if name.Len() == 0 or name.Len() > 253: ret false end
+    mut labels := name.Split(".")
+    mut good := true
+    each label in labels:
+        if not _is_host_label(label): good = false end
+    end
+    labels.FreeAll()
+    ret good
+end
+
+func _label_count(name: str): int:
+    mut labels := name.Split(".")
+    count := labels.Len()
+    labels.FreeAll()
+    ret count
+end
+
+func _srv_suffix(o &: _Options, host: str, problem &: str): str:
+    if o.srv_suffix.Len() > 0:
+        mut wanted := str.Lower(o.srv_suffix)
+        until str.StartsWith(wanted, "."):
+            wanted = wanted.Substr(1, wanted.Len() - 1)
+        end
+        until str.EndsWith(wanted, "."):
+            wanted = wanted.Substr(0, wanted.Len() - 1)
+        end
+        single := "|test|localhost|invalid|example|local|internal|corp|home|mail|"
+        if not _is_host_name(wanted) or (_label_count(wanted) < 2 and not str.Contains(
+            single, "|" + wanted + "|"
+        )):
+            problem = "srvAllowedHostsSuffix must be a domain with at least two parts"
+        end
+        ret "." + wanted
+    end
+    if _label_count(host) < 3: ret "." + host end
+    mut dot := 0
+    until dot < host.Len() and host.Substr(dot, 1) != ".":
+        dot++
+    end
+    ret host.Substr(dot, host.Len() - dot)
+end
+
+func _srv_targets(
+    server: str,
+    query: str,
+    suffix: str,
+    hosts &: Vector<str>,
+    strict: bool,
+    ttl &: int,
+    problem &: str
+): bool:
+    mut answer := dns.Message {}
+    if not _ask_dns(server, query, dns.TypeSRV, answer, problem): ret false end
+    defer _drop_message(answer)
+    each record in answer.answers.items:
+        if record.rtype == dns.TypeSRV and problem.Len() == 0:
+            target := _normal_name(record.data)
+            mut wrong := ""
+            if not _is_host_name(target) or not str.EndsWith(target, suffix):
+                wrong = "the SRV record " + query + " names a host outside " + suffix
+            else record.port < 1:
+                wrong = "the SRV record " + query + " has no usable port"
+            else:
+                hosts.Push(target + ":" + str.FromInt(record.port as i64))
+                if ttl == 0 or record.ttl < ttl: ttl = record.ttl end
+            end
+            if strict and wrong.Len() > 0: problem = str.Clone(wrong) end
+            _drop(target)
+            _drop(wrong)
+        end
+    end
+    if problem.Len() == 0 and hosts.Len() == 0: problem = "no SRV records for " + query end
+    ret problem.Len() == 0
+end
+
+func _txt_option(o &: _Options, pair: str, problem &: str):
+    sep := _find(pair, "=", 0)
+    if sep <= 0:
+        problem = "the TXT record is not a list of options"
+        ret
+    end
+    key := str.Lower(pair.Substr(0, sep))
+    value := _decode(pair.Substr(sep + 1, pair.Len() - sep - 1), problem)
+    switch key:
+        "authsource":
+            if o.auth_source.Len() == 0: o.auth_source = value end
+            break
+        end
+        "replicaset":
+            if o.replica_set.Len() == 0: o.replica_set = value end
+            break
+        end
+        "loadbalanced":
+            if _parse_bool(value, key, problem): o.load_balanced = true end
+            break
+        end
+        else:
+            problem = "a TXT record may only set authSource, replicaSet and loadBalanced"
+        end
+    end
+end
+
+func _txt_defaults(o &: _Options, problem &: str):
+    mut answer := dns.Message {}
+    if not _ask_dns(o.srv_server, o.srv_name, dns.TypeTXT, answer, problem): ret end
+    defer _drop_message(answer)
+    mut seen := 0
+    each record in answer.answers.items:
+        if record.rtype == dns.TypeTXT:
+            seen++
+            if seen > 1:
+                problem = "there is more than one TXT record for " + o.srv_name
+            else:
+                mut pairs := record.data.Split("&")
+                each pair in pairs:
+                    if pair.Len() > 0 and problem.Len() == 0: _txt_option(o, pair, problem) end
+                end
+                pairs.FreeAll()
+            end
+        end
+    end
+end
+
+func _random_below(limit: int): int:
+    bytes := mem.Allocate(4 as u64) as u8*
+    defer mem.Free(bytes as void*)
+    crypto.RandomBytes(bytes as void*, 4)
+    v := ((bytes[0] as i64) << 16) | ((bytes[1] as i64) << 8) | (bytes[2] as i64)
+    ret (v % limit as i64) as int
+end
+
+func _pick(hosts &: Vector<str>, most: int):
+    if most <= 0: ret end
+    until hosts.Len() > most:
+        hosts.RemoveAt(_random_below(hosts.Len()))
+    end
+end
+
+func _finish_srv(o &: _Options, problem &: str):
+    if not o.srv:
+        if o.srv_service.Len() > 0 or o.srv_suffix.Len() > 0 or o.srv_max > 0 or
+            o.srv_server.Len() > 0:
+            problem = "the srv options need a mongodb+srv:// address"
+        end
+        ret
+    end
+    if not o.tls_set: o.tls = true end
+    if o.direct:
+        problem = "directConnection cannot be used with mongodb+srv"
+        ret
+    end
+    o.srv_name = _normal_name(o.srv_name)
+    if not _is_host_name(o.srv_name):
+        problem = "mongodb+srv needs a host name in ASCII letters"
+        ret
+    end
+    if o.srv_service.Len() == 0: o.srv_service = str.Clone("mongodb") end
+    suffix := _srv_suffix(o, o.srv_name, problem)
+    if problem.Len() > 0: ret end
+    query := "_" + o.srv_service + "._tcp." + o.srv_name
+    mut ttl := 0
+    if not _srv_targets(o.srv_server, query, suffix, o.hosts, true, ttl, problem): ret end
+    _txt_defaults(o, problem)
+    if o.srv_max > 0 and (o.replica_set.Len() > 0 or o.load_balanced):
+        problem = "srvMaxHosts cannot be used with replicaSet or loadBalanced"
+    end
+    _pick(o.hosts, o.srv_max)
+end
+
+func _is_sharded(client: _Client*): bool:
+    if client[0].opts.replica_set.Len() > 0: ret false end
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        if not s[0].removed and s[0].kind != _MONGOS and s[0].kind != _UNKNOWN: ret false end
+    end
+    ret true
+end
+
+func _rescan_srv(client: _Client*):
+    if not client[0].opts.srv or sync.NowMs() < client[0].srv_next: ret end
+    if not _is_sharded(client): ret end
+    mut problem := ""
+    suffix := _srv_suffix(client[0].opts, client[0].opts.srv_name, problem)
+    query := "_" + client[0].opts.srv_service + "._tcp." + client[0].opts.srv_name
+    defer _drop(suffix)
+    defer _drop(query)
+    mut found := Vector {} as Vector<str>
+    mut ttl := 0
+    good := _srv_targets(client[0].opts.srv_server, query, suffix, found, false, ttl, problem)
+    if good:
+        mut wait := (ttl as i64) * 1000
+        if wait < _SRV_RESCAN_MS as i64: wait = _SRV_RESCAN_MS as i64 end
+        client[0].srv_next = sync.NowMs() + wait
+        _adopt_hosts(client, found)
+    else:
+        client[0].srv_next = sync.NowMs() + _HEARTBEAT_MS as i64
+    end
+    each one in found:
+        _drop(one)
+    end
+    found.Free()
+end
+
+func _adopt_hosts(client: _Client*, found: Vector<str>):
+    mut fresh := Vector {} as Vector<str>
+    mut kept := 0
+    each host in found:
+        mut known := false
+        repeat client[0].servers.Len() in i:
+            s := _server_at(client, i)
+            if not s[0].removed and str.EqualFold(s[0].address, host): known = true end
+        end
+        if known: kept++ else:
+            fresh.Push(str.Clone(host))
+        end
+    end
+    repeat client[0].servers.Len() in i:
+        s := _server_at(client, i)
+        mut listed := false
+        each host in found:
+            if str.EqualFold(s[0].address, host): listed = true end
+        end
+        if not s[0].removed and not listed:
+            s[0].removed = true
+            _forget(s)
+        end
+    end
+    most := client[0].opts.srv_max
+    until fresh.Len() > 0 and (most <= 0 or kept < most):
+        pick := _random_below(fresh.Len())
+        host := fresh.Get(pick)
+        fresh.RemoveAt(pick)
+        _add_server(client, host)
+        _drop(host)
+        kept++
+    end
+    each host in fresh:
+        _drop(host)
+    end
+    fresh.Free()
+end

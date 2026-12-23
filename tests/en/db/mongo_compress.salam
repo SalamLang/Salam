@@ -1,0 +1,279 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import compress
+import net.tcp
+import mem
+import str
+
+mut PORT := 0
+mut backend := tcp.Server {}
+mut offer := ""
+mut fault := ""
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func literal(out &: compress.ByteBuf, p: u8*, from: int, size: int):
+    if size <= 60:
+        compress.BufPush(out, (size - 1) << 2)
+    else:
+        compress.BufPush(out, 61 << 2)
+        compress.BufPush(out, (size - 1) & 255)
+        compress.BufPush(out, (size - 1) >> 8)
+    end
+    compress.BufPushBytes(out, (p as i64 + from) as void*, size)
+end
+
+func copy2(out &: compress.ByteBuf, offset: int, size: int):
+    compress.BufPush(out, 2 | ((size - 1) << 2))
+    compress.BufPush(out, offset & 255)
+    compress.BufPush(out, offset >> 8)
+end
+
+func pack_snappy(p: u8*, n: int): compress.ByteBuf:
+    mut out := compress.NewByteBuf()
+    mut size := n
+    until size >= 128:
+        compress.BufPush(out, (size & 127) | 128)
+        size /= 128
+    end
+    compress.BufPush(out, size)
+    mut run := 0
+    repeat n - 100 in i:
+        if run == 0 and p[i] == 97 as u8 and p[i + 1] == 97 as u8 and p[i + 99] == 97 as u8:
+            run = i
+        end
+    end
+    if run == 0:
+        literal(out, p, 0, n)
+        ret out
+    end
+    literal(out, p, 0, run + 1)
+    compress.BufPush(out, 1 | (6 << 2))
+    compress.BufPush(out, fault == "offset" ? 0 : 1)
+    copy2(out, 1, 64)
+    copy2(out, 1, 25)
+    literal(out, p, run + 100, n - run - 100)
+    ret out
+end
+
+func pack_zlib(p: u8*, n: int): compress.ByteBuf:
+    mut inner := compress.RawDeflate(p as void*, n)
+    mut out := compress.NewByteBuf()
+    compress.BufPush(out, 120)
+    compress.BufPush(out, 156)
+    compress.BufPushBuf(out, inner)
+    mut sum := compress.Adler32(p as void*, n) as int
+    if fault == "checksum": sum++ end
+    compress.BufPushU32(out, sum)
+    compress.BufFree(inner)
+    ret out
+end
+
+func command_name(plain: u8*): str:
+    ret str.Clone((plain as i64 + 10) as void* as str)
+end
+
+func name_of(id: int, data: u8*, n: int, size: int): str:
+    mut ok := false
+    if id == 2:
+        mut out := compress.RawInflate((data as i64 + 2) as void*, n - 6, size, ok)
+        name := ok and out.len == size ? command_name(out.data as u8*) : str.Clone("broken")
+        compress.BufFree(out)
+        ret name
+    end
+    if id == 3:
+        mut out := compress.ZstdDecompress(data as void*, n, ok)
+        name := ok and out.len == size ? command_name(out.data as u8*) : str.Clone("broken")
+        compress.BufFree(out)
+        ret name
+    end
+    mut at := 1
+    until data[at - 1] >= 128 as u8:
+        at++
+    end
+    tag := data[at] as int
+    at++
+    if (tag >> 2) >= 60: at += (tag >> 2) - 59 end
+    ret command_name((data as i64 + at) as u8*)
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc, id: int):
+    plain := 5 + reply.Size()
+    raw := mem.AllocateZeroed(plain as u64) as u8*
+    mem.Copy((raw as i64 + 5) as void*, reply.Data(), reply.Size() as u64)
+    mut packed := compress.NewByteBuf()
+    if id == 1:
+        compress.BufFree(packed)
+        packed = pack_snappy(raw, plain)
+    else id == 2:
+        compress.BufFree(packed)
+        packed = pack_zlib(raw, plain)
+    else id == 3:
+        compress.BufFree(packed)
+        packed = compress.ZstdCompress(raw as void*, plain)
+    else:
+        compress.BufPushBytes(packed, raw as void*, plain)
+    end
+    total := (id == 0 ? 16 : 25) + packed.len
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, id == 0 ? 2013 : 2012)
+    if id != 0:
+        set32(buf, 16, 2013)
+        set32(buf, 20, fault == "size" ? plain + 1 : plain)
+        buf[24] = id as u8
+    end
+    mem.Copy((buf as i64 + (id == 0 ? 16 : 25)) as void*, packed.data, packed.len as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    mem.Free(raw as void*)
+    compress.BufFree(packed)
+    reply.Free()
+end
+
+func serve_one(c: tcp.Conn): bool:
+    head := mem.AllocateZeroed(16 as u64) as u8*
+    defer mem.Free(head as void*)
+    if not read_exact(c, head, 16): ret true end
+    total := get32(head, 0)
+    body := mem.AllocateZeroed((total - 16) as u64) as u8*
+    defer mem.Free(body as void*)
+    if not read_exact(c, body, total - 16): ret true end
+    mut id := 0
+    mut name := ""
+    if get32(head, 12) == 2012:
+        id = body[8] as int
+        name = name_of(id, (body as i64 + 9) as u8*, total - 25, get32(body, 4))
+    else:
+        name = command_name(body)
+    end
+    if name == "shutdown": ret false end
+    reply := bson.New()
+    mut answer_with := id
+    if name == "isMaster":
+        reply.Add("ismaster", true).Add("maxWireVersion", 17).Add("minWireVersion", 0)
+        reply.OpenArray("compression")
+        offered := offer.Split(",")
+        each one in offered:
+            if one.Len() > 0: reply.Push(one) end
+        end
+        reply.Close()
+        answer_with = 0
+    else name != "ping":
+        reply.Add("request", id).Add("name", name)
+        mut pad := str.NewBuilder()
+        repeat 100:
+            str.BufAppend(pad, "a")
+        end
+        reply.Add("pad", str.BufStr(pad))
+        str.BufFree(pad)
+    end
+    reply.Add("ok", 1.0)
+    send(c, get32(head, 4), reply, name == "ping" ? 0 : answer_with)
+    ret serve_one(c)
+end
+
+func serve:
+    mut open := true
+    until open:
+        c := tcp.Accept(backend)
+        if not tcp.ConnOk(c): break end
+        open = serve_one(c)
+        tcp.Close(c)
+    end
+end
+
+func try_command(label: str, wanted: str, offered: str, command: str, broken: str):
+    offer = offered
+    fault = broken
+    client := mongodb.Connect(
+        "mongodb://127.0.0.1:" + str.FromInt(PORT as i64) +
+            "/?retryReads=false&retryWrites=false&compressors=" + wanted
+    )
+    mut request := bson.New().Add(command, 1)
+    mut filler := str.NewBuilder()
+    repeat 2000:
+        str.BufAppend(filler, "salam ")
+    end
+    request.Add("filler", str.BufStr(filler))
+    str.BufFree(filler)
+    reply := client.RunCommand("admin", request)
+    if client.Ok():
+        println label,
+            reply.Get("name").AsString(),
+            reply.Get("request").AsInt(),
+            reply.Get(
+                "pad"
+            ).AsString().Len()
+    else:
+        println label, client.Error()
+    end
+    reply.Free()
+    request.Free()
+    client.Close()
+end
+
+func main:
+    backend = tcp.Bind(0)
+    PORT = tcp.Port(backend)
+    if not tcp.Ok(backend): ret 1 end
+    thread := spawn(serve)
+
+    try_command("snappy", "snappy", "snappy", "probe", "")
+    try_command("zlib", "zlib", "zlib", "probe", "")
+    try_command("zstd", "zstd", "zstd", "probe", "")
+    try_command("client order", "zstd,zlib", "zlib,zstd", "probe", "")
+    try_command("unknown name", "lz4,zlib", "zlib", "probe", "")
+    try_command("none shared", "zstd", "zlib", "probe", "")
+    try_command("not asked", "", "zlib", "probe", "")
+    try_command("secret", "zlib", "zlib", "createUser", "")
+    try_command("bad checksum", "zlib", "zlib", "probe", "checksum")
+    try_command("bad size", "zstd", "zstd", "probe", "size")
+    try_command("bad offset", "snappy", "snappy", "probe", "offset")
+
+    offer = ""
+    fault = ""
+    stopper := mongodb.Connect("mongodb://127.0.0.1:" + str.FromInt(PORT as i64))
+    bye := bson.New().Add("shutdown", 1)
+    reply := stopper.RunCommand("admin", bye)
+    reply.Free()
+    bye.Free()
+    stopper.Close()
+    join(thread)
+    tcp.CloseServer(backend)
+    ret 0
+end

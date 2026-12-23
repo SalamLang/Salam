@@ -20,18 +20,66 @@ import encoding.json
 import env
 import str
 import web.load
+import mem
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    import sync
+end
+
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    extern:
+        func pthread_self(): usize
+    end
+end
 
 mut _server := ""
 
 mut _token := ""
 
-mut _failed := false
+mut _token_base := ""
 
-mut _error := ""
+mut _errors := HashMap {} as HashMap<i64, str>
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    mut _client_mu := sync.NewMutex()
+else:
+    mut _client_held := 0
+end
+
+if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
+    not SALAM_FREESTANDING:
+    func _who(): i64: ret pthread_self() as i64 end
+else:
+    func _who(): i64: ret 0 end
+end
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    func _client_lock(): sync.Lock(_client_mu) end
+
+    func _client_unlock(): sync.Unlock(_client_mu) end
+else:
+    func _client_lock(): _client_held++ end
+
+    func _client_unlock(): _client_held-- end
+end
+
+func _forget_error():
+    _client_lock()
+    defer _client_unlock()
+    id := _who()
+    if _errors.Has(id):
+        mem.Free(_errors.Get(id) as void*)
+        _errors.Remove(id)
+    end
+end
 
 func _fail(message: str): str:
-    _failed = true
-    _error = str.Clone(message)
+    _forget_error()
+    _client_lock()
+    _errors.Put(_who(), str.Clone(message))
+    _client_unlock()
     load.Fail(message)
     ret ""
 end
@@ -44,13 +92,24 @@ func _base(): str:
     ret b
 end
 
-func _session(base: str): bool:
+func _known_token(base: str): str:
+    _client_lock()
+    defer _client_unlock()
+    if not str.Equals(_token_base, base): ret str.Clone("") end
+    ret str.Clone(_token)
+end
+
+func _session(base: str): str:
     r := http.Get(base + "/_salam/session")
     if http.Status(r) != 200:
-        ret false
+        ret str.Clone("")
     end
-    _token = str.Clone(json.Get(http.Body(r), "token"))
-    ret _token.Len() > 0
+    token := str.Clone(json.Get(http.Body(r), "token"))
+    _client_lock()
+    _token = str.Clone(token)
+    _token_base = str.Clone(base)
+    _client_unlock()
+    ret token
 end
 
 func _unreserved(c: int): bool:
@@ -77,10 +136,10 @@ func _segment(name: str): str:
     ret out
 end
 
-func _post(base: str, name: str, args: str): http.Response:
+func _post(base: str, token: str, name: str, args: str): http.Response:
     mut h := http.NewHeaders()
     h.Insert("Content-Type", "application/json")
-    h.Insert("X-Salam-Token", _token)
+    h.Insert("X-Salam-Token", token)
     url := base + "/_salam/fn/" + _segment(name)
     ret http.PostWith(url, "{\"args\":" + args + "}", h)
 end
@@ -89,21 +148,25 @@ end
 @fa "فراخوانی"
 pub func Call(name: str, args: str): str:
     _later := load.Async()
-    _failed = false
-    _error = ""
+    _forget_error()
     base := _base()
     if base.Len() == 0:
         ret _fail("no server is set: use the server setting or SALAM_SERVER")
     end
-    if _token.Len() == 0 and not _session(base):
+    mut token := _known_token(base)
+    if token.Len() == 0:
+        token = _session(base)
+    end
+    if token.Len() == 0:
         ret _fail("cannot reach the server")
     end
-    mut r := _post(base, name, args)
+    mut r := _post(base, token, name, args)
     if http.Status(r) == 403:
-        if not _session(base):
+        token = _session(base)
+        if token.Len() == 0:
             ret _fail("cannot reach the server")
         end
-        r = _post(base, name, args)
+        r = _post(base, token, name, args)
     end
     status := http.Status(r)
     text := http.Body(r)
@@ -123,15 +186,21 @@ end
 @en "SetServer"
 @fa "تنظیم سرور"
 pub func SetServer(url: str):
+    _client_lock()
+    defer _client_unlock()
     _server = str.Clone(url)
     _token = ""
+    _token_base = ""
 end
 
 @en "Server"
 @fa "سرور"
 pub func Server(): str:
-    if _server.Len() > 0:
-        ret _server
+    _client_lock()
+    url := str.Clone(_server)
+    _client_unlock()
+    if url.Len() > 0:
+        ret url
     end
     ret env.Get("SALAM_SERVER")
 end
@@ -139,11 +208,17 @@ end
 @en "Failed"
 @fa "ناموفق"
 pub func Failed(): bool:
-    ret _failed
+    _client_lock()
+    defer _client_unlock()
+    ret _errors.Has(_who())
 end
 
 @en "ErrorText"
 @fa "متن خطا"
 pub func ErrorText(): str:
-    ret _error
+    _client_lock()
+    defer _client_unlock()
+    id := _who()
+    if not _errors.Has(id): ret str.Clone("") end
+    ret str.Clone(_errors.Get(id))
 end

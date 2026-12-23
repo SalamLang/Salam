@@ -1,0 +1,140 @@
+import db
+import db.sqlite
+import db.sql
+import db.orm
+
+func open_memory(): dyn db.BoundConnection:
+    ret sqlite.BoundConn(sqlite.Open(":memory:"))
+end
+
+func add(c: orm.Session, name: str): i64 throw:
+    mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
+    sql.AddText(a, name)
+    ret try orm.Exec(c, "INSERT INTO t (name) VALUES (?)", a)
+end
+
+func count(c: orm.Session): i64 throw:
+    mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
+    r := try orm.Query(c, "SELECT COUNT(*) FROM t", a)
+    mut n := 0 as i64
+    if r.Next():
+        n = r.Int64(0)
+    end
+    db.FreeRows(r)
+    ret n
+end
+
+func setup(p: orm.Pool) throw:
+    c := try orm.Acquire(p)
+    defer c.Release()
+    mut none := sql.NewArgs()
+    defer sql.FreeArgs(none)
+    try orm.Exec(c, "CREATE TABLE t (name TEXT UNIQUE)", none)
+    println c.Kind()
+    println try add(c, "a")
+    println c.Changes(), c.LastInsertId()
+    try:
+        try add(c, "a")
+    catch e:
+        println e.kind == ErrorKind.AlreadyExists, e.message
+    end
+    mut bad := sql.NewArgs()
+    defer sql.FreeArgs(bad)
+    try:
+        try orm.Query(c, "SELECT nothing FROM t", bad)
+    catch e:
+        println e.kind == ErrorKind.Io
+    end
+    c.Release()
+    println c.Active(), c.Changes(), c.Error()
+end
+
+func transactions(p: orm.Pool) throw:
+    first := try orm.Begin(p)
+    try add(first, "b")
+    first.Release()
+
+    second := try orm.Begin(p)
+    defer second.Release()
+    try add(second, "b")
+    println second.Changes()
+    try second.Commit()
+    try:
+        try add(second, "z")
+    catch e:
+        println e.message
+    end
+    try:
+        try second.Commit()
+    catch e:
+        println e.message
+    end
+
+    third := try orm.Begin(p)
+    defer third.Release()
+    try add(third, "c")
+    try third.Rollback()
+
+    c := try orm.Acquire(p)
+    defer c.Release()
+    println try count(c)
+end
+
+func bound(p: orm.Pool) throw:
+    mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
+    sql.AddText(a, "d")
+
+    c := try orm.Acquire(p)
+    println c.ExecArgs("INSERT INTO t (name) VALUES (?)", a)
+    println c.ExecArgs("INSERT INTO t (name) VALUES (?)", a)
+    failure := orm.Failure(c)
+    println failure.kind == ErrorKind.AlreadyExists
+    r := c.QueryArgs("SELECT name FROM t WHERE name = ?", a)
+    if r.Next():
+        println r.Text(0)
+    end
+    db.FreeRows(r)
+    c.Release()
+
+    tx := try orm.Begin(p)
+    defer tx.Release()
+    println tx.ExecArgs("DELETE FROM t WHERE name = ?", a), tx.Changes()
+    rows := tx.QueryArgs("SELECT COUNT(*) FROM t WHERE name = ?", a)
+    if rows.Next():
+        println rows.Int64(0)
+    end
+    db.FreeRows(rows)
+end
+
+func busy(p: orm.Pool) throw:
+    c := try orm.Acquire(p)
+    defer c.Release()
+    try:
+        try orm.Acquire(p)
+    catch e:
+        println e.kind == ErrorKind.Unavailable, e.message
+    end
+end
+
+func main:
+    mut p := orm.NewPool(1, open_memory)
+    p.wait_ms = 20
+    try:
+        try setup(p)
+        try transactions(p)
+        try bound(p)
+        try busy(p)
+    catch e:
+        println "failed", e.message
+    end
+    orm.Close(p)
+    try:
+        try orm.Acquire(p)
+    catch e:
+        println e.message
+    end
+    ret 0
+end

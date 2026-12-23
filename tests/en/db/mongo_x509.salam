@@ -1,0 +1,151 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import db.mongodb
+import encoding.bson
+import io
+import mem
+import net.tcp
+import os
+import sync
+import tls
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+
+func read_exact(c &: tls.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tls.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c &: tls.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tls.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func serve_one(c &: tls.Conn, refuse: bool):
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        command := request.KeyAt(0)
+        reply := bson.New()
+        if command == "isMaster":
+            reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+        end
+        if command == "authenticate":
+            println "server got", command, request.Get("mechanism").AsString(),
+                request.Get("$db").AsString(), request.Has("user"),
+                request.Get("user").AsString()
+        end
+        if command == "authenticate" and refuse:
+            reply.Add("errmsg", "Authentication failed.").Add("code", 18).Add("ok", 0.0)
+        else:
+            reply.Add("ok", 1.0)
+        end
+        send(c, get32(header, 4), reply)
+    end
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    cfg := tls.NewServerConfig("tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    repeat 3 in i:
+        raw := tcp.Accept(srv)
+        if not tcp.ConnOk(raw): break end
+        mut c := tls.WrapServer(raw.fd, cfg)
+        serve_one(c, i == 2)
+        tls.Close(c)
+        tls.FreeError(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func attempt(uri: str):
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Error()
+    if c.Ok(): println c.Ping() end
+end
+
+func refused(query: str):
+    c := mongodb.Connect("mongodb://localhost/?authMechanism=MONGODB-X509&" + query)
+    defer c.Close()
+    println c.Ok(), c.Error()
+end
+
+func main:
+    refused("tlsCertificateKeyFile=client.pem")
+    refused("tls=true")
+    refused("tls=true&tlsCertificateKeyFile=client.pem&authSource=admin")
+    refused("tls=true&tlsCertificateKeyFile=client.pem&tlsCertificateKeyFilePassword=x")
+    secret := mongodb.Connect("mongodb://a:b@localhost/?authMechanism=MONGODB-X509&tls=true&tlsCertificateKeyFile=c.pem")
+    println secret.Ok(), secret.Error()
+    secret.Close()
+
+    quiet := tcp.Bind(0)
+    unread := mongodb.Connect("mongodb://127.0.0.1:" + tcp.Port(quiet) + "/?tls=true&tlsInsecure=true&serverSelectionTimeoutMS=300&tlsCertificateKeyFile=no-such.pem")
+    println unread.Ok(), unread.Error().Includes("no certificate in the client certificate file")
+    unread.Close()
+    tcp.CloseServer(quiet)
+
+    combined := "build-mongo-x509-client.pem"
+    certificate := io.ReadFile("tests/fixtures/ssl/server.crt")
+    key := io.ReadFile("tests/fixtures/ssl/server.key")
+    both := certificate + key
+    println os.WriteFile(combined, both) > 0
+
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    base := "mongodb://127.0.0.1:" + PORT + "/?tls=true&tlsInsecure=true&serverSelectionTimeoutMS=3000&authMechanism=MONGODB-X509&tlsCertificateKeyFile=" + combined
+    attempt(base)
+    attempt("mongodb://CN%3Dapp@127.0.0.1:" + PORT + "/?tls=true&tlsInsecure=true&serverSelectionTimeoutMS=3000&authMechanism=MONGODB-X509&tlsCertificateKeyFile=" + combined)
+    attempt(base)
+    join(t)
+    println os.Remove(combined)
+end

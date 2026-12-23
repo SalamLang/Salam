@@ -30,6 +30,8 @@ pub const VF_RAW_CODE := 490
 pub const VF_ESCAPE_CODE := 491
 pub const VF_STALE_CODE := 492
 pub const VF_OVERLAP_CODE := 493
+pub const VF_INDEX_CODE := 494
+pub const VF_TASK_CODE := 495
 
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
@@ -366,7 +368,7 @@ end
 
 func vf_reader(m: str): bool:
     ret rg_reader_method(m) or str.Equals(m, "get_or") or str.Equals(m, "capacity") or
-        str.Equals(m, "keys") or str.Equals(m, "values")
+        str.Equals(m, "keys") or str.Equals(m, "values") or str.Equals(m, "cap")
 end
 
 func vf_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
@@ -538,7 +540,7 @@ func vf_diag(s &: Sema, v &: Vf, a &: at.Ast, code: int, nid: int, msg: str, hel
     end
     v.seen.Put(key, true)
     if g_sm_strict == 2:
-        until g_vf_count.Len() < 4:
+        until g_vf_count.Len() < 6:
             g_vf_count.Push(0)
         end
         c := code - VF_RAW_CODE
@@ -1055,6 +1057,444 @@ func vf_overlap(s &: Sema, v &: Vf, a &: at.Ast, call: int):
     end
 end
 
+func vf_wants_proof(s &: Sema, a &: at.Ast, nid: int): int:
+    n := at.At(a, nid)
+    if n.kind == at.AST_INDEX or (n.kind == at.AST_SLICE and (n.b != 0 or n.c != 0)):
+        ts := at.At(a, n.a).type_str
+        ret rg_lenful_ts(ts) and not ow_is_map(ts) ? n.a : 0
+    end
+    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret 0
+    end
+    if rg_slice_call(s, a, nid):
+        ret at.Child(a, nid, 0)
+    end
+    m := at.At(a, n.a)
+    if not rg_lenful_ts(at.At(a, m.a).type_str) or ow_is_map(at.At(a, m.a).type_str):
+        ret 0
+    end
+    k := su_method_key(m.name)
+    if str.Equals(k, "get") or str.Equals(k, "set") or str.Equals(k, "ref") or
+        str.Equals(k, "insert") or str.Equals(k, "remove_at") or str.Equals(k, "resize_set"):
+        ret at.ChildCount(a, nid) > 0 ? m.a : 0
+    end
+    if str.Equals(k, "pop") or str.Equals(k, "first") or str.Equals(k, "last"):
+        ret ow_is_vec(at.At(a, m.a).type_str) ? m.a : 0
+    end
+    ret 0
+end
+
+func vf_index_proof(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
+    base := vf_wants_proof(s, a, nid)
+    if base == 0:
+        ret
+    end
+    miss := RangeProof(nid)
+    if miss == 0:
+        ret
+    end
+    if at.KindOf(a, base) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, base).name, "__salam_ws_"):
+        ret
+    end
+    n := at.At(a, nid)
+    mut ix := 0
+    if n.kind == at.AST_INDEX:
+        ix = n.b
+    else n.kind == at.AST_SLICE:
+        ix = n.c != 0 ? n.c : n.b
+    else rg_slice_call(s, a, nid):
+        ix = at.Child(a, nid, at.ChildCount(a, nid) - 1)
+    else at.ChildCount(a, nid) > 0:
+        ix = at.Child(a, nid, 0)
+    end
+    cname := rg_text_or(a, base, i18.Tr("the container"), s.lang)
+    if ix == 0:
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_INDEX_CODE,
+            nid,
+            co.Format1(
+                i18.Tr("the compiler cannot prove that '%s' has an element here"), co.ArgStr(cname)
+            ),
+            co.Format1(
+                i18.Tr("check it first, for example 'if %s.Len() > 0:'"), co.ArgStr(cname)
+            )
+        )
+        ret
+    end
+    iname := rg_text_or(a, ix, i18.Tr("the index"), s.lang)
+    mut test := iname + " < " + cname + ".Len()"
+    if (miss & 1) != 0 and at.KindOf(a, ix) != at.AST_LITERAL:
+        test = iname + " >= 0 and " + test
+    end
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_INDEX_CODE,
+        nid,
+        co.Format2(
+            i18.Tr("the compiler cannot prove that the index '%s' is inside '%s'"),
+            co.ArgStr(iname),
+            co.ArgStr(cname)
+        ),
+        co.Format1(
+            i18.Tr("check it first, for example 'if %s:', loop with 'each', or read a Vector with 'GetOr'"),
+            co.ArgStr(test)
+        )
+    )
+end
+
+func vf_sync_type(ts: str): bool:
+    base := str.EndsWith(ts, "*") ? str.SubstrIn(ts, 0, str.Len(ts) - 1) : str.Clone(ts)
+    ret str.Equals(base, "Mutex") or str.Equals(base, "RWMutex") or str.Equals(base, "CondVar") or
+        str.Equals(base, "Semaphore") or str.Equals(base, "WaitGroup") or str.Equals(base, "Once") or
+        str.Equals(base, "Pool") or str.Equals(base, "Group") or str.Equals(base, "Future")
+end
+
+func vf_starts_task(s &: Sema, a &: at.Ast, call: int): int:
+    callee := at.At(a, call).a
+    if callee == 0:
+        ret 0
+    end
+    if at.KindOf(a, callee) == at.AST_IDENTIFIER and str.Equals(at.At(a, callee).name, "spawn"):
+        ret 1
+    end
+    d := su_call_decl(s, call)
+    if d == 0:
+        ret 0
+    end
+    src := at.At(a, d).src_file
+    if not pkg_in_stdlib(src) or not (str.Contains(src, "/pool/") or str.Contains(src, "/thread/")):
+        ret 0
+    end
+    waits := str.Contains(at.At(a, d).name, "Parallel") or str.Equals(at.At(a, d).name, "Map")
+    ret waits ? 2 : 1
+end
+
+func vf_plain_global(s &: Sema, name: str): bool:
+    sym := scope_lookup_local(s, s.global, name)
+    if sym == 0 or sym_at(s, sym).kind != SYM_VAR or not sym_at(s, sym).is_mut:
+        ret false
+    end
+    tn := type_disp(s, sym_at(s, sym).ty)
+    ret not vf_sync_type(tn)
+end
+
+func vf_task_walk(
+    s &: Sema, a &: at.Ast, nid: int, locals &: Vector<str>, todo &: Vector<int>, bad &: str
+):
+    if nid == 0 or str.Len(bad) > 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_IDENTIFIER and not ow_str_in(locals, n.name) and vf_plain_global(s, n.name):
+        bad = n.name + ""
+        ret
+    end
+    if n.kind == at.AST_CALL:
+        fi := su_fn_idx(s, su_call_decl(s, nid))
+        if fi >= 0 and not pkg_in_stdlib(s.own_file.Get(fi)) and not ow_has(todo, fi) and
+            not has_marker(a, s.own_fns.Get(fi), "trusted"):
+            todo.Push(fi)
+        end
+    end
+    vf_task_walk(s, a, n.a, locals, todo, bad)
+    vf_task_walk(s, a, n.b, locals, todo, bad)
+    vf_task_walk(s, a, n.c, locals, todo, bad)
+    vf_task_walk(s, a, n.d, locals, todo, bad)
+    repeat at.ChildCount(a, nid) in i:
+        vf_task_walk(s, a, at.Child(a, nid, i), locals, todo, bad)
+    end
+end
+
+func vf_task_global(s &: Sema, v &: Vf, a &: at.Ast, start: int, decl: int, site: int):
+    mut todo := Vector {} as Vector<int>
+    mut locals := Vector {} as Vector<str>
+    mut bad := ""
+    saved := s.global
+    if decl > 0:
+        fi := su_fn_idx(s, decl)
+        if fi >= 0:
+            todo.Push(fi)
+        end
+    else:
+        vf_names(a, v.body, locals)
+        repeat at.ChildCount(a, v.fnid) in p:
+            vf_names(a, at.Child(a, v.fnid, p), locals)
+        end
+        vf_task_walk(s, a, start, locals, todo, bad)
+    end
+    mut i := 0
+    until i < todo.Len() and str.Len(bad) == 0:
+        fi2 := todo.Get(i)
+        f := s.own_fns.Get(fi2)
+        s.global = s.own_glob.Get(fi2)
+        mut names := Vector {} as Vector<str>
+        vf_names(a, f, names)
+        vf_task_walk(s, a, at.At(a, f).a, names, todo, bad)
+        names.Free()
+        i++
+    end
+    s.global = saved
+    todo.Free()
+    locals.Free()
+    if str.Len(bad) > 0:
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_TASK_CODE,
+            site,
+            co.Format1(
+                i18.Tr("this task can use the global '%s' while other code changes it"), co.ArgStr(bad)
+            ),
+            i18.Tr("give the task its own copy and return the result, or keep the shared state behind one function marked '@trusted \"reason\"' that locks a mutex")
+        )
+    end
+end
+
+func vf_writes_shared(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str): bool:
+    n := at.At(a, nid)
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        ret at.KindOf(a, n.a) != at.AST_IDENTIFIER and vf_has_root(s, v, a, n.a, name)
+    end
+    if n.kind != at.AST_CALL:
+        ret false
+    end
+    recv := vf_receiver(s, a, nid)
+    if recv != 0 and vf_has_root(s, v, a, recv, name):
+        if vf_effect(s, a, nid, 0) != VF_READ or str.Equals(vf_method(a, nid), "set"):
+            ret true
+        end
+    end
+    repeat at.ChildCount(a, nid) in i:
+        c := at.Child(a, nid, i)
+        if c != 0 and not vf_scalar(s, at.At(a, c).type_str) and
+            vf_effect(s, a, nid, i + 1) != VF_READ and vf_has_root(s, v, a, c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vf_task_call(s &: Sema, a &: at.Ast, nid: int): str:
+    if at.KindOf(a, nid) != at.AST_CALL:
+        ret ""
+    end
+    callee := at.At(a, nid).a
+    if callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and str.Equals(
+        at.At(a, callee).name, "spawn"
+    ):
+        ret "spawn"
+    end
+    d := su_call_decl(s, nid)
+    if d == 0:
+        ret ""
+    end
+    src := at.At(a, d).src_file
+    if not pkg_in_stdlib(src) or not (str.Contains(src, "/pool/") or str.Contains(src, "/thread/")):
+        ret ""
+    end
+    ret at.At(a, d).name + ""
+end
+
+func vf_fixed_arg(v &: Vf, a &: at.Ast, call: int): int:
+    arg := at.ChildCount(a, call) > 0 ? at.Child(a, call, 0) : 0
+    if arg == 0 or at.KindOf(a, arg) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    d := vf_decl_of(v, a, at.At(a, arg).name, arg)
+    if d != 0:
+        ret at.At(a, d).is_mut or at.KindOf(a, d) == at.AST_EACH ? 0 : d
+    end
+    repeat at.ChildCount(a, v.fnid) in i:
+        c := at.Child(a, v.fnid, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_PARAM and str.Equals(
+            at.At(a, c).name, at.At(a, arg).name
+        ):
+            ret c
+        end
+    end
+    ret 0
+end
+
+func vf_joins(s &: Sema, v &: Vf, a &: at.Ast, start: int, wait: int): bool:
+    w := vf_task_call(s, a, wait)
+    if str.Len(w) == 0:
+        ret false
+    end
+    b := vf_task_call(s, a, start)
+    if str.Equals(w, "GoWait"):
+        ret str.Equals(b, "Go")
+    end
+    group := str.Equals(b, "GroupGo")
+    drains := str.Equals(w, "Wait") or str.Equals(w, "Stop")
+    if (group and (str.Equals(w, "GroupWait") or str.Equals(w, "GroupStop"))) or
+        (not group and drains and not str.Equals(b, "spawn") and not str.Equals(b, "Go")):
+        d := vf_fixed_arg(v, a, start)
+        ret d != 0 and d == vf_fixed_arg(v, a, wait)
+    end
+    one := str.Equals(b, "spawn") ? str.Equals(w, "Join") : str.StartsWith(w, "Await")
+    holder := vf_parent(v, start)
+    ret one and holder != 0 and at.KindOf(a, holder) == at.AST_VAR_DECL and
+        vf_fixed_arg(v, a, wait) == holder
+end
+
+func vf_wait_block(v &: Vf, a &: at.Ast, start: int, wait: int): int:
+    stmt := vf_parent(v, wait)
+    if stmt == 0 or (at.KindOf(a, stmt) != at.AST_EXPR_STMT and at.KindOf(a, stmt) != at.AST_VAR_DECL):
+        ret 0
+    end
+    blk := vf_parent(v, stmt)
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK:
+        ret 0
+    end
+    from := v.pos.Get(blk)
+    ret from < v.pos.Get(start) and v.pos.Get(start) <= v.fin.Get(from) ? blk : 0
+end
+
+func vf_find_wait(s &: Sema, v &: Vf, a &: at.Ast, start: int, d: int): int:
+    mut last := v.order.Len() - 1
+    if d != 0:
+        last = v.fin.Get(v.pos.Get(vf_block_of(v, a, d)))
+    end
+    mut k := v.fin.Get(v.pos.Get(start)) + 1
+    until k <= last:
+        x := v.order.Get(k)
+        if vf_joins(s, v, a, start, x) and vf_wait_block(v, a, start, x) != 0:
+            ret x
+        end
+        k++
+    end
+    ret 0
+end
+
+func vf_skips_wait(v &: Vf, a &: at.Ast, nid: int, blk: int): bool:
+    k := at.KindOf(a, nid)
+    if k == at.AST_RETURN or k == at.AST_THROW or k == at.AST_TRY_PREFIX or k == at.AST_TRY:
+        ret true
+    end
+    if k != at.AST_BREAK and k != at.AST_CONTINUE:
+        ret false
+    end
+    if at.BreakLevels(a, nid) > 1:
+        ret true
+    end
+    mut p := vf_parent(v, nid)
+    until p != 0 and p != blk:
+        pk := at.KindOf(a, p)
+        if pk == at.AST_UNTIL or pk == at.AST_FOR or pk == at.AST_REPEAT or pk == at.AST_EACH:
+            ret false
+        end
+        p = vf_parent(v, p)
+    end
+    ret true
+end
+
+func vf_task_captures(s &: Sema, v &: Vf, a &: at.Ast, lam: int, call: int, waits: bool):
+    from := v.pos.Get(lam)
+    to_end := v.fin.Get(from)
+    mut done := Vector {} as Vector<str>
+    mut i := from + 1
+    until i <= to_end:
+        u := v.order.Get(i)
+        n := at.At(a, u)
+        nm := n.kind == at.AST_THIS ? "this" : n.name
+        i++
+        if (n.kind != at.AST_IDENTIFIER and n.kind != at.AST_THIS) or ow_str_in(done, nm) or vf_scalar(s, n.type_str) or
+            vf_func(n.type_str) or vf_sync_type(n.type_str):
+            continue
+        end
+        d := n.kind == at.AST_THIS ? 0 : vf_decl_of(v, a, nm, u)
+        outer := d != 0 ? v.pos.Get(d) < from : n.kind == at.AST_THIS or vf_param(v, a, nm)
+        if not outer:
+            continue
+        end
+        done.Push(nm + "")
+        mut bad := false
+        mut j := from + 1
+        until j <= to_end and not bad:
+            bad = vf_writes_shared(s, v, a, v.order.Get(j), nm)
+            j++
+        end
+        wait := waits or bad ? 0 : vf_find_wait(s, v, a, call, d)
+        if not waits and wait == 0:
+            bad = true
+        end
+        if wait != 0:
+            blk := vf_wait_block(v, a, call, wait)
+            mut k := vf_loop_start(v, a, call, wait)
+            until k < v.pos.Get(wait) and not bad:
+                x := v.order.Get(k)
+                if k < from or k > to_end:
+                    bad = (not vf_inserted(a, x) and vf_writes_shared(s, v, a, x, nm)) or vf_skips_wait(v, a, x, blk)
+                end
+                k++
+            end
+        end
+        if bad:
+            vf_diag(
+                s,
+                v,
+                a,
+                VF_TASK_CODE,
+                u,
+                co.Format1(
+                    i18.Tr("'%s' is shared with a task that may still run when it is changed or freed"),
+                    co.ArgStr(nm)
+                ),
+                i18.Tr("pass a '.Copy()' to the task, only read it inside, and wait with 'pool.GoWait()' before it is changed or goes away")
+            )
+        end
+    end
+    done.Free()
+end
+
+func vf_task(s &: Sema, v &: Vf, a &: at.Ast, call: int):
+    kind := vf_starts_task(s, a, call)
+    if kind == 0:
+        ret
+    end
+    repeat at.ChildCount(a, call) in i:
+        c := at.Child(a, call, i)
+        if c == 0:
+            continue
+        end
+        if at.KindOf(a, c) == at.AST_LAMBDA:
+            vf_task_global(s, v, a, at.At(a, c).a, 0, c)
+            vf_task_captures(s, v, a, c, call, kind == 2)
+            continue
+        end
+        if not vf_func(at.At(a, c).type_str):
+            continue
+        end
+        mut fd := 0
+        inner := at.KindOf(a, c) == at.AST_IDENTIFIER ? c : at.At(a, c).a
+        if inner != 0 and at.KindOf(a, inner) == at.AST_IDENTIFIER:
+            sym := scope_lookup_local(s, s.global, at.At(a, inner).name)
+            if sym != 0 and sym_at(s, sym).kind == SYM_FUNC and sym_at(s, sym).overloads.Len() == 1:
+                fd = sig_at(s, sym_at(s, sym).overloads.Get(0)).decl
+            end
+        end
+        if fd != 0 and su_fn_idx(s, fd) >= 0:
+            vf_task_global(s, v, a, 0, fd, c)
+        else:
+            vf_diag(
+                s,
+                v,
+                a,
+                VF_TASK_CODE,
+                c,
+                i18.Tr("the compiler cannot see which function this task runs"),
+                i18.Tr("start the task with a lambda or a function name")
+            )
+        end
+    end
+end
+
 func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     callee := at.At(a, nid).a
     if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_mem_pkg(
@@ -1062,6 +1502,12 @@ func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     ):
         shown := co.Format1("'mem.%s'", co.ArgStr(at.At(a, callee).name))
         vf_raw(s, v, a, nid, shown)
+        ret
+    end
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_vec(
+        at.At(a, at.At(a, callee).a).type_str
+    ) and str.Equals(su_method_key(at.At(a, callee).name), "alloc"):
+        vf_raw(s, v, a, nid, co.Format1("'%s'", co.ArgStr(at.At(a, callee).name)))
         ret
     end
     d := su_call_decl(s, nid)
@@ -1104,8 +1550,10 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
             ret
         end
     end
+    vf_index_proof(s, v, a, nid)
     if k == at.AST_CALL:
         vf_call(s, v, a, nid)
+        vf_task(s, v, a, nid)
     end
     if k == at.AST_VAR_DECL:
         init := at.At(a, nid).a
@@ -1195,4 +1643,5 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
         end
         vf_free(v)
     end
+    RangeProofReset()
 end

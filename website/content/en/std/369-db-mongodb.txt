@@ -9,7 +9,7 @@ pkg.intro <<
 <p>This package talks to MongoDB directly: it implements the MongoDB wire protocol in Salam itself, so it needs no <code>libmongoc</code> or any other outside library. Documents are built and read with <a href="/std/encoding/bson/"><code>encoding.bson</code></a>.</p>
 <p>Documents returned to you, such as by <code>FindOne</code>, are yours to <code>Free</code>. Databases and collections are only names and need no freeing.</p>
 
-<h2 id="tutorial">Tutorial: a bookshop in thirteen steps</h2>
+<h2 id="tutorial">Tutorial: a bookshop in fourteen steps</h2>
 <p>The steps below keep the books of a small shop. Each step is a complete program, and the output under it is what it printed against a real MongoDB 8.0. Run them in order, because each step uses the data the earlier ones left behind.</p>
 <p>First start a server. With Docker that is one command:</p>
 <pre class="code" dir="ltr"><code>docker run -d --name bookshop-mongo -p 27017:27017 mongo:8.0</code></pre>
@@ -77,11 +77,35 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <p>A document can hold at most 16&nbsp;MB. <em>GridFS</em> cuts a file of any size into chunks and keeps them in two collections. A bucket stores it from text, bytes or a file on disk, and gives it back whole or piece by piece.</p>
 {{example.db-mongodb-gridfs}}
 
+<h2 id="compression">14. Compression</h2>
+<p>Large documents travel faster compressed. Add <code>compressors</code> to the connection string, in the order you prefer: <code>zstd</code>, <code>zlib</code> or <code>snappy</code>. The client and the server agree on the first one they both have when they connect, and everything after the login is compressed; nothing else in the program changes. All three are built in.</p>
+{{example.db-mongodb-compress}}
+<p>Compression costs processor time on both sides, so it pays off over a slow or metered network and not on the same machine. A name the client does not know, or one the server has not turned on, is left out.</p>
+
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
 <p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
-<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code> and <code>retryReads</code>. Options it does not know are ignored.</p>
+<p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsCertificateKeyFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code>, <code>retryReads</code>, <code>compressors</code> and <code>zlibCompressionLevel</code> (checked, but zlib has one level here), and for <code>mongodb+srv</code> <code>srvServiceName</code>, <code>srvMaxHosts</code>, <code>srvAllowedHostsSuffix</code> and <code>srvNameServer</code>. Options it does not know are ignored.</p>
+
+<h2 id="guide-x509">Guide: log in with a certificate (X.509)</h2>
+<p>The server can know a client by its TLS certificate instead of a password. Create a user in <code>$external</code> whose name is the subject of the certificate:</p>
+<pre class="code" dir="ltr"><code>openssl x509 -in client.pem -noout -subject -nameopt RFC2253
+
+db.getSiblingDB("$external").runCommand({
+  createUser: "CN=reporter,O=apps",
+  roles: [{ role: "readWrite", db: "shop" }]
+})</code></pre>
+<p>Then name the mechanism and the file in the connection string. The file is PEM and holds the certificate, any intermediates and the private key:</p>
+<pre class="code" dir="ltr"><code>mongodb://db.example.com/shop?tls=true&amp;tlsCAFile=ca.pem&amp;tlsCertificateKeyFile=client.pem&amp;authMechanism=MONGODB-X509</code></pre>
+<p>No user name or password is needed. <code>tlsCertificateKeyFile</code> also works with a password login, for a server that asks every client for a certificate. RSA, P-256 and P-384 keys are read; an encrypted key is not. When the server does not accept the certificate it may just close the connection, and its log says why.</p>
+
+<h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
+<p>Hosted servers such as Atlas give one name instead of a list:</p>
+<pre class="code" dir="ltr"><code>mongodb+srv://user:password@cluster0.example.mongodb.net/bookshop</code></pre>
+<p>The driver asks DNS for the SRV record <code>_mongodb._tcp.cluster0.example.mongodb.net</code>, which lists the hosts and ports, and for a TXT record, which may set <code>authSource</code> and <code>replicaSet</code>. What you write in the address wins over the TXT record. Such an address takes one host name and no port, and <strong>TLS is on</strong> unless you write <code>tls=false</code>.</p>
+<p>Every host from DNS must be under the same domain as the name you wrote, so a forged answer cannot send your password elsewhere. <code>srvAllowedHostsSuffix</code> allows another domain: changing this check can make you vulnerable, so use it only for a domain you control. <code>srvMaxHosts</code> connects to at most that many <code>mongos</code>. With a sharded cluster the list is asked again about once a minute while you use the client, so added and removed routers are noticed. While DNS does not answer, that check can hold up one operation for about two seconds.</p>
+<p>The DNS servers are the ones in <code>/etc/resolv.conf</code>. On Windows there is no such file and the public resolvers <code>8.8.8.8</code> and <code>1.1.1.1</code> are asked, which cannot see private names; <code>srvNameServer=10.0.0.2</code> (with an optional <code>:port</code>) names the server to ask. This option is Salam's own.</p>
 
 <h2 id="guide-replica">Guide: replica sets and sharding</h2>
 <p><strong>Where reads go.</strong> <code>readPreference</code> is <code>primary</code> (the default), <code>primaryPreferred</code>, <code>secondary</code>, <code>secondaryPreferred</code> or <code>nearest</code>. Writes and <code>RunCommand</code> go to the primary. <code>readPreferenceTags=dc:east</code> picks members by their tags and may be repeated; the first set that matches anything wins. <code>maxStalenessSeconds</code>, at least 90, leaves out secondaries that are too far behind. A secondary can always be a little behind, so a program that must read what it just wrote should read from the primary.</p>
@@ -114,8 +138,8 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
-<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>.</p>
-<p>This release has no <code>mongodb+srv</code> addresses, compression or X.509 and AWS logins. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
+<p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
+<p>This release has no AWS and OIDC logins and no <code>loadBalanced</code> mode. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.

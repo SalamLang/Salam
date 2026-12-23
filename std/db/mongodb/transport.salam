@@ -17,10 +17,13 @@ import mem
 import str
 import conv
 import tls
+import compress
 import net.internal.rawsock
 import encoding.bson
 
 const _OP_MSG := 2013
+
+const _OP_COMPRESSED := 2012
 
 struct _Conn:
     pub fd: i64 = -1
@@ -34,6 +37,7 @@ struct _Conn:
     pub max_doc: i64 = 16777216
     pub max_message: i64 = 48000000
     pub max_batch: int = 100000
+    pub compressor: int = 0
 end
 
 func _set32(p: u8*, at: i64, v: i64):
@@ -89,15 +93,14 @@ func _dial(address: str, o &: _Options): _Conn*:
     if o.tls:
         mut cfg := tls.NewConfig(host)
         cfg.ca_file = o.ca_file
+        cfg.cert_file = o.key_file
         cfg.insecure_skip_verify = o.insecure
         cfg.skip_hostname_check = o.any_host_name
         cfg.handshake_timeout_ms = o.connect_ms
         c[0].tc = tls.WrapClient(sock.fd, cfg)
         c[0].use_tls = true
         if not tls.ConnOk(c[0].tc):
-            why := tls.ConnError(c[0].tc)
-            c[0].err = "TLS handshake with " + address + " failed: " + why
-            _drop(why)
+            c[0].err = "TLS handshake with " + address + " failed: " + tls.ConnError(c[0].tc)
             ret c
         end
     end
@@ -108,13 +111,17 @@ end
 func _hang_up(c: _Conn*):
     if c == null: ret end
     if c[0].use_tls:
-        tls.Close(c[0].tc)
+        tls.Detach(c[0].tc)
         tls.FreeError(c[0].tc)
     end
     if c[0].fd >= 0: rawsock.Close(rawsock.FromFd(c[0].fd)) end
     _drop(c[0].err)
     _drop(c[0].host)
     mem.Free(c as void*)
+end
+
+func _refused_by_peer(text: str): bool:
+    ret text.StartsWith("peer ") and text != "peer closed the connection"
 end
 
 func _write_all(c: _Conn*, p: void*, n: int): bool:
@@ -143,10 +150,16 @@ func _read_all(c: _Conn*, p: u8*, n: i64): bool:
             r = rawsock.RecvBytes(rawsock.FromFd(c[0].fd), dst, room)
         end
         if r <= 0:
-            _broken(
-                c,
-                r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
-            )
+            if c[0].use_tls and _refused_by_peer(tls.ConnError(c[0].tc)):
+                said := "the server ended the TLS session: " + tls.ConnError(c[0].tc)
+                _broken(c, said)
+                mem.Free(said as void*)
+            else:
+                _broken(
+                    c,
+                    r == 0 ? "the server closed the connection" : "no reply from the server: timed out or connection reset"
+                )
+            end
             ret false
         end
         got += r as i64
@@ -197,7 +210,30 @@ func _send(
             at += doc.Size() as i64
         end
     end
+    if c[0].compressor != 0:
+        command := body.KeyAt(0)
+        defer mem.Free(command as void*)
+        if _compressible(command): ret _write_compressed(c, buf, total) end
+    end
     ret _write_all(c, buf as void*, total as int)
+end
+
+func _write_compressed(c: _Conn*, message: u8*, total: i64): bool:
+    plain := total - 16
+    mut packed := _pack(c[0].compressor, (message as i64 + 16) as void*, plain as int)
+    defer compress.BufFree(packed)
+    size := 25 + packed.len as i64
+    buf := mem.Allocate(size as u64) as u8*
+    defer mem.Free(buf as void*)
+    _set32(buf, 0, size)
+    _set32(buf, 4, c[0].request)
+    _set32(buf, 8, 0)
+    _set32(buf, 12, _OP_COMPRESSED as i64)
+    _set32(buf, 16, _OP_MSG as i64)
+    _set32(buf, 20, plain)
+    buf[24] = c[0].compressor as u8
+    mem.Copy((buf as i64 + 25) as void*, packed.data, packed.len as u64)
+    ret _write_all(c, buf as void*, size as int)
 end
 
 func _receive(c: _Conn*, reply &: bson.Doc): bool:
@@ -206,7 +242,9 @@ func _receive(c: _Conn*, reply &: bson.Doc): bool:
     if not _read_all(c, header, 16): ret false end
     total := _get32(header, 0)
     answered := _get32(header, 8)
-    if total < 26 or total > c[0].max_message + 16384 or _get32(header, 12) != _OP_MSG as i64:
+    code := _get32(header, 12)
+    known := code == _OP_MSG as i64 or code == _OP_COMPRESSED as i64
+    if total < 26 or total > c[0].max_message + 16384 or not known:
         _broken(c, "the server sent a message this driver cannot read")
         ret false
     end
@@ -215,9 +253,29 @@ func _receive(c: _Conn*, reply &: bson.Doc): bool:
         ret false
     end
     rest := total - 16
-    body := mem.Allocate(rest as u64) as u8*
-    defer mem.Free(body as void*)
-    if not _read_all(c, body, rest): ret false end
+    raw := mem.Allocate(rest as u64) as u8*
+    defer mem.Free(raw as void*)
+    if not _read_all(c, raw, rest): ret false end
+    if code == _OP_MSG as i64: ret _read_reply(c, raw, rest, reply) end
+    original := _get32(raw, 0)
+    plain := _get32(raw, 4)
+    if original != _OP_MSG as i64 or plain < 10 or plain > c[0].max_message + 16384:
+        _broken(c, "the server sent a malformed compressed reply")
+        ret false
+    end
+    mut unpacked := false
+    mut body := _unpack(
+        raw[8] as int, (raw as i64 + 9) as u8*, (rest - 9) as int, plain as int, unpacked
+    )
+    defer compress.BufFree(body)
+    if not unpacked:
+        _broken(c, "the server sent a compressed reply that does not unpack")
+        ret false
+    end
+    ret _read_reply(c, body.data as u8*, plain, reply)
+end
+
+func _read_reply(c: _Conn*, body: u8*, rest: i64, reply &: bson.Doc): bool:
     size := _get32(body, 5)
     if body[4] != 0 as u8 or size < 5 or size > rest - 5:
         _broken(c, "the server sent a malformed reply")

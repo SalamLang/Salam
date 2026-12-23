@@ -855,7 +855,15 @@ then goes through:
    `largest`, `2 * i + 1` and `2 * i + 2` lose all their `movsxd`.
    Integer sum loops over an array (`total += v[k]`) get an SSE2 `paddq` or
    `paddd` loop with two accumulators followed by the scalar loop for the
-   leftover elements, and a
+   leftover elements. On x86-64 the `i64` sum of `int` or `u32` elements
+   (`total += v[k] as i64`) is vectorized too, four elements per 128-bit
+   load: each pair is read as two 64-bit lanes, split with a mask and a
+   shift, and for `int` biased by 2^31 and corrected once after the loop
+   (`SALAM_NG_OFF=rvwide`). Summing 100000 elements 2000 times went from
+   0.066 s to 0.038 s of CPU time (LLVM -O3 0.041 s; minimum of 25
+   alternated runs on a loaded machine), while
+   `47_array_huge_iteration` and `48_vector_int_huge`, which spend most of
+   their time elsewhere, did not change measurably. A
    loop that only copies elements (`a[k] = b[i]`) becomes `memmove` behind a
    runtime check that a forward copy and `memmove` agree (only from 16
    elements up; shorter copies stay a loop).
@@ -958,6 +966,15 @@ then goes through:
    0.179 s (LLVM 0.020 s) and Paeth 0.225 s instead of 0.508 s (LLVM
    0.272 s). AArch64 runs the same code with NEON (`zip1` for the widening,
    `sqxtun` for the narrowing).
+   On x86-64 a loop that divides `int` or `u32` lanes by a constant, or takes
+   the remainder, is vectorized: the multiply-high by the magic number is two
+   `pmuludq` and three shuffles, followed by the same shifts and fixups as the
+   scalar form (`SALAM_NG_OFF=vdivk`). Divisors 0, 1, -1 and `-2147483648` are
+   left alone, and such a loop stays at 128 bits. A loop of
+   `v = (v * 3 + r) % 1000003` over 100000 elements, run 2000 times, went from
+   0.325 s to 0.156 s of CPU time (LLVM -O3 0.131 s), and
+   `benchmark/programs/48_vector_int_huge` from 0.131 s to 0.112 s (LLVM
+   0.083 s); minimum of 15 and 25 alternated runs on a loaded 8-core machine.
    On x86-64 a vector select between `x` and `0 - x` on the sign of `x` is
    an absolute value: one `vpabsd`, `vpabsw` or `vpabsb` with AVX2, and a
    shift, `xor` and subtract (`psrad`, `pxor`, `psubd`) on SSE2
@@ -1702,7 +1719,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the

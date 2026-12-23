@@ -32,7 +32,10 @@ check() {
     rm -rf "${work:?}/$name"
 }
 
+SALAM_CHECK_STD=1
+export SALAM_CHECK_STD
 check web --platform=web
+unset SALAM_CHECK_STD
 for target in x86_64-linux-gnu x86_64-w64-windows-gnu x86_64-apple-darwin aarch64-apple-darwin \
     aarch64-linux-android armv7a-linux-androideabi aarch64-apple-ios; do
     check "$target" --ui=native --backend=c --emit-c "--target=$target"

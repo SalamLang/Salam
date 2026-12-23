@@ -665,6 +665,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `net.http`: on macOS and 64-bit x86 Windows a server now serves its connections from a pool of worker threads, as on Linux, not one thread per connection. A worker may take several ready connections and serve them one after another, so a request can wait for another handler that blocks for long. Start such a server with `SALAM_HTTP_EVENTS=0` (#6115).
 - `data.MakeBlobs`, `MakeMoons`, `MakeCircles`, `MakeRegression` and `MakeClassification` moved to `ai.ml` with the same names and arguments. The `data` functions stay and forward to `ai.ml`, and are deprecated: remove them in the next minor release and call `ml.MakeBlobs` and the others. Part of #6386.
 - `matrix` keeps only matrix math. `PCA` (struct), `PCAFit`, `PCAFromSVD`, `PCATransform`, `ExplainedVariance`, `LinearRegression` and `RSquared` are removed, without a deprecation window, because they belong to machine learning. Use `ml.PCA` of `ai.ml` (`Fit`, the new `FitSVD`, `Transform`, `explained_ratio`), `ml.LinearReg` and `ml.R2Score`; for a plain least squares fit, `matrix.LeastSquares` on a design matrix with a column of ones.
 - web pages: `{name}` in a component string whose value is not a literal is now joined to the string like `"a " + name`, so a value that a page without state cannot know at build time, such as a function call, is error E129. Before, the build passed and the text was left out. Issue #6237.

@@ -1071,14 +1071,38 @@ func lower_print_free(
     end
 end
 
+func print_f64_slot(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, val: str, slot &: str, used &: str
+): bool:
+    mut pk := 0
+    sig := runtime_fn(s, "salam_fmt_f64_into", pk)
+    if sig == 0 or sm.SigAt(s, sig).decl == 0:
+        ret false
+    end
+    touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
+    ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
+    buf := new_tmp(v)
+    irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
+    n := new_tmp(v)
+    irb.Call(v.ib, n, "i32", gsym("salam_fmt_f64_into"), irb.Args2("double", val, "ptr", buf))
+    wide := new_tmp(v)
+    irb.Cast(v.ib, wide, "sext", "i32", n, "i64")
+    slot = buf
+    used = wide
+    ret true
+end
+
 func lower_print_buf(
     v &: Lv, s &: sm.Sema, a &: at.Ast, segs &: Vector<cg.PfSeg>, err: bool
 ):
     need(v, LV_H_OUTBUF)
     mut refs := Vector {} as Vector<str>
     defer refs.Free()
+    mut lens := Vector {} as Vector<str>
+    defer lens.Free()
     repeat segs.Len() in i:
         sg := segs.Get(i)
+        lens.Push("")
         if sg.kind == cg.PF_LIT:
             refs.Push("")
             continue
@@ -1090,6 +1114,15 @@ func lower_print_buf(
             refs.Push(conv(v, s, a, val, "i32"))
         else sg.kind == cg.PF_F64:
             f32 := str.Equals(at.Get(a, sg.expr).type_str, "f32")
+            if not f32:
+                mut slot := ""
+                mut used := ""
+                if print_f64_slot(v, s, a, conv(v, s, a, val, "f64"), slot, used):
+                    refs.Push(slot)
+                    lens.Set(i, used)
+                    continue
+                end
+            end
             refs.Push(
                 call_runtime_val(
                     v,
@@ -1127,6 +1160,10 @@ func lower_print_buf(
                     irb.Args2("ptr", strconst(v, sg.text), "i64", co.I64Toa(tn as i64))
                 )
             end
+        else str.Len(lens.Get(j)) > 0:
+            irb.Call(
+                v.ib, "", "void", "@salam_out_write", irb.Args2("ptr", r, "i64", lens.Get(j))
+            )
         else sg.kind == cg.PF_STR or sg.kind == cg.PF_F64 or sg.kind == cg.PF_I128 or
             sg.kind == cg.PF_U128:
             irb.Call(v.ib, "", "void", "@salam_out_str", irb.Args1("ptr", r))
@@ -1156,7 +1193,7 @@ func lower_print_buf(
             fsg.kind == cg.PF_I128 or fsg.kind == cg.PF_U128
         if tracked:
             lv_free(v, refs.Get(fi))
-        else fsg.kind == cg.PF_F64 and str.Len(refs.Get(fi)) > 0:
+        else fsg.kind == cg.PF_F64 and str.Len(refs.Get(fi)) > 0 and str.Len(lens.Get(fi)) == 0:
             irb.Call(v.ib, "", "void", "@free", irb.Args1("ptr", refs.Get(fi)))
         end
     end

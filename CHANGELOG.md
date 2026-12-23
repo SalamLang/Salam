@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `import queries` (Persian `پرسمان ها`) compiles the project's `queries/*.sql` files during the build: each `-- name:` query becomes a typed function, checked against the schema in `migrations/`, with `:name` parameters and the models' own types. Errors point at the `.sql` line. Seventh step of the built-in ORM.
 - `db.mongodb` connects through a Unix socket on Linux and macOS, written as a percent-encoded path in the connection string.
 - `tls` reads encrypted private keys (`Config.key_password`, and a password for `ParsePrivateKeyPEM`, `LoadPrivateKeyFile` and `NewServerConfig`), `db.mongodb` accepts `tlsCertificateKeyFilePassword`, and `tls` adds `AesCbcEncrypt` and `AesCbcDecrypt`.
 - `db.mongodb` logs in with OIDC (`authMechanism=MONGODB-OIDC`): tokens from Azure, Google Cloud, Kubernetes, a file or your own function given to `Connect` or `NewPool`, with a new sign-in when a token expires.

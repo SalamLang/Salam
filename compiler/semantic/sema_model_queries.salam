@@ -5,6 +5,7 @@ import os
 import io
 import db.sql
 
+include lg "../logger.salam"
 include co "../sal_core.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
@@ -33,10 +34,13 @@ struct QueryBuild:
     pub models: Vector<QueryModel> = Vector {}
     pub bad: Vector<str> = Vector {}
     pub rows: Vector<str> = Vector {}
+    pub sql_path: str = ""
+    pub sql_text: str = ""
 end
 
 struct QueryArg:
     pub name: str = ""
+    pub raw: str = ""
     pub spelling: str = ""
     pub base: int = 0
     pub nullable: bool = false
@@ -157,10 +161,23 @@ func queries_waiting(s &: Sema): bool:
     ret false
 end
 
-func queries_fail(s &: Sema, a &: at.Ast, b &: QueryBuild, code: int, msg: str):
+func queries_fail(
+    s &: Sema, a &: at.Ast, b &: QueryBuild, code: int, line: int, msg: str
+):
     save := s.file
+    mut sp := span_of(a, b.imp)
     s.file = b.from
-    serr(s, code, span_of(a, b.imp), msg)
+    if line > 0 and b.sql_path.Len() > 0:
+        mut log := s.log
+        lg.AddDiagSource(log, b.sql_path, b.sql_text, b.sql_text.Len())
+        s.log = log
+        row := line as u32
+        first := co.MakePos(row, 1 as u32, 0 as u32)
+        sp = co.MakeSpan(first, co.MakePos(row, 2 as u32, 1 as u32), 1 as u32)
+        sp.file = b.sql_path
+        s.file = b.sql_path
+    end
+    serr(s, code, sp, msg)
     s.file = save
 end
 
@@ -323,7 +340,7 @@ func queries_follows(text: str, name: str, word: str): bool:
 end
 
 func queries_param_name(name: str): str:
-    reserved := "|c|a|r|out|db|orm|sql|str|in|to|by|on|type|each|repeat|until|match|switch|layout|component|impl|export|input|and|or|not|try|catch|throw|if|else|end|func|ret|mut|pub|struct|enum|this|true|false|null|use|static|const|import|include|package|pure|break|continue|interface|defer|dyn|as|"
+    reserved := "|c|a|r|out|db|orm|sql|str|in|to|by|on|type|each|repeat|until|match|switch|layout|component|impl|export|input|and|or|not|try|catch|throw|if|else|end|func|ret|mut|pub|struct|enum|this|true|false|null|use|static|const|import|include|package|pure|break|continue|interface|defer|dyn|as|print|println|printerr|printerrln|"
     ret str.Contains(reserved, "|" + name + "|") ? name + "_" : name.Copy()
 end
 
@@ -492,11 +509,16 @@ end
 func queries_positional(body: str, dialect: int): bool:
     mut quote := 0 as char
     mut comment := false
+    mut block := false
     repeat body.Len() in i:
         c := body[i]
         next := i + 1 < body.Len() ? body[i + 1] : ' '
         if comment:
             comment = c != '\n'
+        else block:
+            block = not (c == '/' and i > 0 and body[i - 1] == '*')
+        else c == '/' and next == '*' and quote == 0 as char:
+            block = true
         else quote != 0 as char:
             if c == quote:
                 quote = 0 as char
@@ -514,6 +536,19 @@ func queries_positional(body: str, dialect: int): bool:
     ret false
 end
 
+func queries_shown_name(
+    out: Vector<QueryArg>, used &: Vector<str>, raw: str
+): str:
+    each prev in out:
+        if str.Equals(prev.raw, raw):
+            ret prev.name.Copy()
+        end
+    end
+    made := queries_free_name(used, queries_param_name(raw))
+    used.Push(made.Copy())
+    ret made
+end
+
 func queries_args(
     s &: Sema,
     a &: at.Ast,
@@ -524,9 +559,12 @@ func queries_args(
     home: int,
     out &: Vector<QueryArg>
 ):
+    mut used := Vector {} as Vector<str>
+    defer used.Free()
     repeat names.Len() in k:
         raw := names.Get(k)
-        mut arg := QueryArg { name = queries_param_name(raw), base = TY_STR, spelling = "str" }
+        shown := queries_shown_name(out, used, raw)
+        mut arg := QueryArg { name = shown, raw = raw.Copy(), base = TY_STR, spelling = "str" }
         mut kind := sql.TYPE_UNKNOWN
         mut typed := false
         each p in an.params:
@@ -588,18 +626,32 @@ func queries_one(
             a,
             b,
             470,
+            line,
             where + str.FromInt(line) + ": " +
                 co.Format1(i18.Tr("two queries are named '%s'"), co.ArgStr(name))
         )
         ret
     end
     b.names.Push(name)
+    if str.StartsWith(name, "_"):
+        queries_fail(
+            s,
+            a,
+            b,
+            470,
+            line,
+            where + str.FromInt(line) + ": " +
+                co.Format1(i18.Tr("query name '%s' cannot start with '_'"), co.ArgStr(name))
+        )
+        ret
+    end
     if queries_positional(body, b.dialect):
         queries_fail(
             s,
             a,
             b,
             470,
+            line,
             where + str.FromInt(line) + ": " +
                 i18.Tr("write parameters as :name, not as ? or $1")
         )
@@ -611,7 +663,7 @@ func queries_one(
     mut failed := false
     each item in report.items:
         if item.severity == sql.ERROR:
-            queries_fail(s, a, b, 470, where + str.FromInt(line) + ": " + item.message)
+            queries_fail(s, a, b, 470, line, where + str.FromInt(line) + ": " + item.message)
             failed = true
         end
     end
@@ -624,7 +676,12 @@ func queries_one(
     each item in an.report.items:
         if item.severity == sql.ERROR:
             queries_fail(
-                s, a, b, 470, where + str.FromInt(line + item.line - 1) + ": " + item.message
+                s,
+                a,
+                b,
+                470,
+                line + item.line - 1,
+                where + str.FromInt(line + item.line - 1) + ": " + item.message
             )
             failed = true
         end
@@ -658,6 +715,7 @@ func queries_one(
                 a,
                 b,
                 470,
+                line,
                 where + str.FromInt(line) + ": " +
                     co.Format1(i18.Tr("query '%s' returns no columns"), co.ArgStr(name))
             )
@@ -667,7 +725,7 @@ func queries_one(
             try:
                 try queries_row(s, a, b, name, an, home, row)
             catch e:
-                queries_fail(s, a, b, 470, where + str.FromInt(line) + ": " + e.message)
+                queries_fail(s, a, b, 470, line, where + str.FromInt(line) + ": " + e.message)
                 ret
             end
         end
@@ -688,7 +746,8 @@ func queries_one(
     else kind == sql.Q_MANY:
         out += "    r := try orm.Query(c, " + literal + ", a)\n    defer db.FreeRows(r)\n" +
             "    mut out := Vector {} as Vector<" + type_name + ">\n    until r.Next():\n" +
-            "        out.Push(try " + reader + "(r))\n    end\n    if r.Failed():\n" +
+            "        try:\n            out.Push(try " + reader + "(r))\n        catch e:\n" +
+            "            out.Free()\n            throw e\n        end\n    end\n    if r.Failed():\n" +
             "        out.Free()\n        throw orm.Failure(c)\n    end\n    ret out\n"
     else kind == sql.Q_EXECROWS:
         out += "    ret try orm.Exec(c, " + literal + ", a)\n"
@@ -698,15 +757,37 @@ func queries_one(
     b.funcs += out + "end\n\n"
 end
 
+func queries_scan(line: str, quote &: char, block &: bool):
+    repeat line.Len() in i:
+        c := line[i]
+        next := i + 1 < line.Len() ? line[i + 1] : ' '
+        if block:
+            block = not (c == '/' and i > 0 and line[i - 1] == '*')
+        else quote != 0 as char:
+            if c == quote:
+                quote = 0 as char
+            end
+        else c == '\'' or c == '"' or c == '`':
+            quote = c
+        else c == '/' and next == '*':
+            block = true
+        else c == '-' and next == '-':
+            break
+        end
+    end
+end
+
 func queries_body(lines: Vector<str>, from: int, line &: int): str:
     mut body := ""
     mut started := false
+    mut quote := 0 as char
+    mut block := false
     repeat from to lines.Len() - 1 in i:
         trimmed := str.Trim(lines.Get(i))
         if str.StartsWith(trimmed, "-- name:") or str.StartsWith(trimmed, "--name:"):
             break
         end
-        comment := str.StartsWith(trimmed, "--")
+        comment := quote == 0 as char and not block and str.StartsWith(trimmed, "--")
         if not started:
             if comment or trimmed.Len() == 0:
                 continue
@@ -714,7 +795,11 @@ func queries_body(lines: Vector<str>, from: int, line &: int): str:
             started = true
             line = i + 1
         end
-        body += (comment ? "" : str.TrimRight(lines.Get(i))) + "\n"
+        if not comment:
+            queries_scan(lines.Get(i), quote, block)
+        end
+        kept := quote != 0 as char ? lines.Get(i).Copy() : str.TrimRight(lines.Get(i))
+        body += (comment ? "" : kept) + "\n"
     end
     mut out := str.TrimRight(body)
     if str.EndsWith(out, ";"):
@@ -732,14 +817,20 @@ func queries_functions(
     queries_sql_files(dir, files)
     each file in files:
         text := io.ReadFile(pth.PathJoin(dir, file))
+        b.sql_path = pth.PathJoin(dir, file)
+        b.sql_text = text.Copy()
         mut report := sql.Report {}
         mut queries := sql.ParseQueries(text, report)
         mut failed := false
         each item in report.items:
             if item.severity == sql.ERROR:
                 queries_fail(
-                    s, a, b, 470, "queries/" + file + ":" + str.FromInt(item.line) + ": " +
-                        item.message
+                    s,
+                    a,
+                    b,
+                    470,
+                    item.line,
+                    "queries/" + file + ":" + str.FromInt(item.line) + ": " + item.message
                 )
                 failed = true
             end
@@ -915,6 +1006,7 @@ func queries_generate(s &: Sema, a &: at.Ast, q: QueriesImport, program: int):
             a,
             b,
             472,
+            0,
             i18.Tr("db.orm needs a [db] 'dialect' in the salam.toml of the struct's project")
         )
         ret

@@ -36,3 +36,11 @@ SELECT * FROM users a, users b WHERE a.id < b.id ORDER BY a.id, b.id;
 
 -- name: Named :many
 WITH users AS (SELECT title FROM posts) SELECT * FROM users ORDER BY title;
+
+-- name: Either :many
+SELECT * FROM users WHERE age = :age OR age = :age_ ORDER BY id;
+
+-- name: Noted :one
+/* a block comment with a ? in it */
+SELECT 'one
+-- still text' AS note, id FROM users WHERE id = :print;

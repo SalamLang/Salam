@@ -1,0 +1,124 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import testing
+import os
+import str
+import env
+
+include pm "../pkgmgr/pkgmgr.salam"
+
+const MANIFEST := "[native.z1]\nlink = \"z1\"\nprefer = \"system\"\nsystem-on = [\"macos\", \"windows\"]\n\n[native.z1.prebuilt.linux-aarch64]\nurl = \"https://example.com/old.tar.gz\"\nsha256 = \"aa\"\n\n[native.z1.prebuilt.linux-aarch64-musl]\nurls = [\"https://cdn.salamlang.ir/releases/native-z1-1/libz1-linux-aarch64-musl.tar.gz\", \"https://github.com/o/r/releases/download/native-z1-1/libz1-linux-aarch64-musl.tar.gz\"]\nsha256 = \"bb\"\nlib = \"libz1.a\"\n"
+
+func write_manifest(name: str): str:
+    dir := os.TempDir() + "/salam-native-test-" + name
+    _rm := os.RemoveAll(dir)
+    _mk := os.MkdirAll(dir)
+    _w := os.WriteFile(dir + "/salam.toml", MANIFEST)
+    ret dir
+end
+
+func test_platform_keys_of_triples():
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("x86_64-linux-musl"), "linux-x86_64-musl")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("aarch64-unknown-linux-gnu"), "linux-aarch64-gnu")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("arm-linux-musleabihf"), "linux-armv7-musl")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("aarch64-linux-android21"), "android-aarch64")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("x86_64-w64-windows-gnu"), "windows-x86_64-gnu")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("x86_64-pc-windows-msvc"), "windows-x86_64-msvc")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("arm64-apple-macos"), "macos-aarch64")
+    testing.AssertEqStr(pm.PlatformKeyOfTriple("riscv64-linux-musl"), "linux-riscv64-musl")
+    testing.AssertEqStr(pm.PlatformOfTriple("aarch64-linux-musl"), "linux-aarch64")
+end
+
+func test_exact_key_wins_over_the_old_one():
+    dir := write_manifest("exact")
+    pm.SetNativeTarget("aarch64-linux-musl")
+    mut n := pm.Native {}
+    testing.AssertTrue(pm.ReadNative(dir, "z1", n))
+    testing.AssertEqStr(n.pre_key, "linux-aarch64-musl")
+    testing.AssertEqInt(n.pre_urls.Len(), 2)
+    testing.AssertTrue(str.StartsWith(n.pre_url, "https://cdn.salamlang.ir/"))
+    testing.AssertEqStr(n.pre_sha256, "bb")
+    testing.AssertEqStr(n.pre_lib, "libz1.a")
+    testing.AssertEqStr(n.prefer, "system")
+    testing.AssertEqInt(n.system_on.Len(), 2)
+    testing.AssertEqStr(n.system_on.Get(0), "macos")
+    pm.SetNativeTarget("")
+    _rm := os.RemoveAll(dir)
+end
+
+func test_old_key_is_the_fallback():
+    dir := write_manifest("old")
+    pm.SetNativeTarget("aarch64-linux-gnu")
+    mut n := pm.Native {}
+    testing.AssertTrue(pm.ReadNative(dir, "z1", n))
+    testing.AssertEqStr(n.pre_key, "linux-aarch64")
+    testing.AssertEqStr(n.pre_url, "https://example.com/old.tar.gz")
+    pm.SetNativeTarget("")
+    _rm := os.RemoveAll(dir)
+end
+
+func test_mirror_goes_first_for_cdn_urls():
+    mut urls := Vector {} as Vector<str>
+    urls.Push(
+        "https://cdn.salamlang.ir/releases/native-z1-1/a.tar.gz"
+    )
+    urls.Push("https://github.com/o/r/releases/download/native-z1-1/a.tar.gz")
+    _s := env.Set("SALAM_NATIVE_MIRROR", "https://mirror.example/salam/")
+    mut out := Vector {} as Vector<str>
+    pm.NativeUrls(urls, out)
+    testing.AssertEqInt(out.Len(), 3)
+    testing.AssertEqStr(out.Get(0), "https://mirror.example/salam/native-z1-1/a.tar.gz")
+    testing.AssertEqStr(out.Get(1), urls.Get(0))
+    _u := env.Unset("SALAM_NATIVE_MIRROR")
+    mut plain := Vector {} as Vector<str>
+    pm.NativeUrls(urls, plain)
+    testing.AssertEqInt(plain.Len(), 2)
+end
+
+func test_system_first_and_system_on():
+    mut n := pm.Native {}
+    testing.AssertFalse(pm.NativePrefersSystem(n))
+    _s := env.Set("SALAM_NATIVE", "system-first")
+    testing.AssertTrue(pm.NativePrefersSystem(n))
+    _u := env.Unset("SALAM_NATIVE")
+    n.system_on.Push("linux")
+    n.system_on.Push("macos")
+    n.system_on.Push("windows")
+    testing.AssertTrue(pm.NativePrefersSystem(n))
+end
+
+func test_offline_never_downloads():
+    dir := write_manifest("offline")
+    pm.SetNativeTarget("aarch64-linux-musl")
+    mut n := pm.Native {}
+    testing.AssertTrue(pm.ReadNative(dir, "z1", n))
+    _s := env.Set("SALAM_NATIVE", "offline")
+    mut objs := Vector {} as Vector<str>
+    mut why := ""
+    testing.AssertFalse(pm.NativePrebuilt(n, objs, why))
+    testing.AssertTrue(str.Contains(why, "SALAM_NATIVE=offline"))
+    _u := env.Unset("SALAM_NATIVE")
+    pm.SetNativeTarget("")
+    _rm := os.RemoveAll(dir)
+end
+
+func main(): int:
+    test_platform_keys_of_triples()
+    test_exact_key_wins_over_the_old_one()
+    test_old_key_is_the_fallback()
+    test_mirror_goes_first_for_cdn_urls()
+    test_system_first_and_system_on()
+    test_offline_never_downloads()
+    ret testing.Summary()
+end

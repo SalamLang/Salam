@@ -158,6 +158,12 @@ end
 func _start_session(client: _Client*, options: bson.Doc): Session:
     session := mem.AllocateZeroed(size(_Session) as u64) as _Session*
     session[0] = _Session { client = client as void* }
+    if client[0].closed:
+        _fail(client[0].fault, "the client is closed")
+        session[0].ended = true
+        client[0].sessions.Push(session as void*)
+        ret Session { handle = session as void* }
+    end
     session[0].slot = _borrow_id(client)
     entry := client[0].pool.Get(session[0].slot) as _Lsid*
     if entry[0].dirty:
@@ -198,19 +204,18 @@ func _end_session(session: _Session*):
     _release(session)
 end
 
-func _free_session(session: _Session*):
-    _release(session)
-    each p in session[0].names:
-        _free_cell(p as _Ns*)
-    end
-    session[0].names.Free()
-    mem.Free(session[0].lsid as void*)
-    mem.Free(session as void*)
+func _shut_session(session: _Session*):
+    if not session[0].ended: _release(session) end
+    session[0].ended = true
+    session[0].state = _NO_TRANSACTION
+    session[0].pinned = null
+    if session[0].lsid != null: mem.Free(session[0].lsid as void*) end
+    session[0].lsid = null
 end
 
 func _ended(client: _Client*, session: _Session*): bool:
     if not session[0].ended: ret false end
-    _fail(client[0].fault, "the session has ended")
+    _fail(client[0].fault, client[0].closed ? "the client is closed" : "the session has ended")
     ret true
 end
 
@@ -296,7 +301,7 @@ end
 func _target(
     client: _Client*, session: _Session*, mode: str, tags: bson.Value, staleness: int
 ): _Server*:
-    if session == null or session[0].pinned == null:
+    if client[0].closed or session == null or session[0].pinned == null:
         ret _select(client, mode, tags, staleness)
     end
     s := session[0].pinned as _Server*

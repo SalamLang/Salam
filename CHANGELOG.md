@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The editor support (`salam lsp`) knows the built-in ORM: an error in a `queries/*.sql` file is shown on its line in that file, go to definition and hover on `queries.X` lead to the SQL, renaming a model field also changes it in `unique`, `index`, `key`, `references` and `was` (a rename that would leave a stored column with no migration is refused, so a field without an `@db` name cannot be renamed by the editor), fields and models are completed inside them, and each of these struct members has its own help. `queries.` lists only queries and row types.
+- A `Vector<u8>` field of a stored struct is a blob column: BLOB on SQLite, `BYTEA` on PostgreSQL, `LONGBLOB` on MySQL. `db.orm` rows, `queries/` and `salam migrate diff` handle it. `db.Args` takes bytes with `sql.AddBlob`, and `db.Rows` has `Blob(col)`: your own implementation of `db.Rows` has to add it. In `queries/`, a blob result that was read as `str` before is now a `Vector<u8>`.
 - A `time.DateTime` field of a stored struct is a time column: INTEGER seconds on SQLite, `TIMESTAMPTZ` on PostgreSQL, `DATETIME` holding UTC on MySQL, in whole seconds. `db.orm` rows and `queries/` read and bind it, and `salam migrate diff` writes it.
 - Fixes a `queries/` file failing to build when it reads a column of a validated type.
 - Fixes a build with several `queries/` files that could fail with a false "two queries are named" error (E470), because the compiler read a name it had already freed.
@@ -422,6 +424,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
 - Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
 - Page builds do less work: messages, reserved script names and member aliases are found through an index, the syntax tree is no longer copied node by node for every std module, and the key of std is remembered while the size and time of its files are the same. Persian pages and pages that use `gui.ui` gain most.

@@ -173,6 +173,25 @@ for dialect in sqlite postgres mysql; do
     diff_run number "$d"
 done
 
+echo "== blob"
+for dialect in sqlite postgres mysql; do
+    echo "== blob $dialect"
+    d="blob_$dialect"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>"
+    diff_run init "$d"
+    show "$d"/migrations/001_init.sql
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null"
+    diff_run thumb "$d"
+    show "$d"/migrations/002_thumb.sql
+    diff_run again "$d"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null${nl}    pub seen: Vector<u8>"
+    diff_run seen "$d"
+    stamp "$d" "$dialect" "    pub data: str? = null${nl}    pub thumb: Vector<u8>? = null"
+    diff_run text "$d"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null${nl}    unique(data)"
+    diff_run unique "$d"
+done
+
 echo "== new"
 mkdir -p made
 cd made || exit 1

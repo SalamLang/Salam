@@ -12,16 +12,165 @@ func lv_apart(g &: Ng, a: int, b: int): bool:
     ret (ra >= 0 and lh_not_local(g, b)) or (rb >= 0 and lh_not_local(g, a))
 end
 
+func lv_idx_walk(g &: Ng, r &: Lv, v0: int, off &: i64, inv &: int, rev &: bool): bool:
+    mut v := v0
+    off = 0 as i64
+    inv = -1
+    rev = false
+    repeat 8:
+        if v < 0 or g.v_kind[v] != VK_INS:
+            ret false
+        end
+        if v == g.i_res[r.ivp]:
+            ret true
+        end
+        if r.divp >= 0 and v == g.i_res[r.divp]:
+            rev = true
+            ret true
+        end
+        d := g.v_def[v]
+        op := g.i_op[d]
+        if op == OP_SEXT or op == OP_ZEXT or op == OP_TRUNC:
+            v = g.i_a[d]
+            continue
+        end
+        if (op != OP_ADD and op != OP_SUB) or
+            (g.i_ty[d] != T_I64 and (g.i_f[d] & IF_NSW) == 0):
+            ret false
+        end
+        a := g.i_a[d]
+        b := g.i_b[d]
+        if is_cint(g, b):
+            k := norm_int(g, g.v_ty[b], g.v_i[b])
+            off += op == OP_ADD ? k : -k
+            v = a
+            continue
+        end
+        if op != OP_ADD or inv >= 0:
+            ret false
+        end
+        if lv_inv(g, r, b):
+            inv = b
+            v = a
+        else lv_inv(g, r, a):
+            inv = a
+            v = b
+        else:
+            ret false
+        end
+    end
+    ret false
+end
+
+func lv_same_inv(g &: Ng, a: int, b: int): bool:
+    ret a == b or veq(g, a, b)
+end
+
+func lv_group(g &: Ng, r &: Lv, ad: int): int:
+    mut off := 0 as i64
+    mut inv := -1
+    mut rev := false
+    if not lv_idx_walk(g, r, g.i_b[ad], off, inv, rev):
+        ret -1
+    end
+    sc := g.i_x[ad] as i64
+    lo := off * sc + g.i_d[ad]
+    repeat r.ag_ad.Len() in k:
+        o := r.ag_ad[k]
+        if veq(g, g.i_a[o], g.i_a[ad]) and g.i_x[o] == g.i_x[ad] and r.ag_rev[k] == rev and
+            lv_same_inv(g, r.ag_inv[k], inv):
+            if lo < r.ag_lo[k]:
+                r.ag_lo[k] = lo
+            end
+            if lo > r.ag_hi[k]:
+                r.ag_hi[k] = lo
+            end
+            ret k
+        end
+    end
+    r.ag_ad.Push(ad)
+    r.ag_inv.Push(inv)
+    r.ag_rev.Push(rev)
+    r.ag_lo.Push(lo)
+    r.ag_hi.Push(lo)
+    ret r.ag_ad.Len() - 1
+end
+
+func lv_same_spot(g &: Ng, r &: Lv, a: int, b: int): bool:
+    if g.i_x[a] != g.i_x[b]:
+        ret false
+    end
+    if g.i_b[a] == g.i_b[b]:
+        ret g.i_d[a] == g.i_d[b]
+    end
+    mut oa := 0 as i64
+    mut ob := 0 as i64
+    mut ia := -1
+    mut ib := -1
+    mut ra := false
+    mut rb := false
+    if not lv_idx_walk(g, r, g.i_b[a], oa, ia, ra) or not lv_idx_walk(g, r, g.i_b[b], ob, ib, rb):
+        ret false
+    end
+    sc := g.i_x[a] as i64
+    ret ra == rb and lv_same_inv(g, ia, ib) and oa * sc + g.i_d[a] == ob * sc + g.i_d[b]
+end
+
+func lv_far_inv(g &: Ng, r &: Lv, a: int, b: int): bool:
+    mut oa := 0 as i64
+    mut ob := 0 as i64
+    mut ia := -1
+    mut ib := -1
+    mut ra := false
+    mut rb := false
+    if not lv_idx_walk(g, r, g.i_b[a], oa, ia, ra) or not lv_idx_walk(g, r, g.i_b[b], ob, ib, rb):
+        ret false
+    end
+    ret not lv_same_inv(g, ia, ib)
+end
+
+func lv_add_check(r &: Lv, a: int, b: int):
+    mut q := 0
+    until q < r.checks.Len():
+        if (r.checks[q] == a and r.checks[q + 1] == b) or
+            (r.checks[q] == b and r.checks[q + 1] == a):
+            ret
+        end
+        q += 2
+    end
+    r.checks.Push(a)
+    r.checks.Push(b)
+end
+
+func lv_add_pair(g &: Ng, r &: Lv, a: int, b: int): bool:
+    ga := lv_group(g, r, a)
+    gb := lv_group(g, r, b)
+    if ga < 0 or gb < 0:
+        ret false
+    end
+    lv_add_check(r, ga, gb)
+    ret true
+end
+
 func lv_mem_ok(g &: Ng, r &: Lv): bool:
     r.checks.Clear()
     r.hchecks.Clear()
+    r.ag_ad.Clear()
+    r.ag_inv.Clear()
+    r.ag_rev.Clear()
+    r.ag_lo.Clear()
+    r.ag_hi.Clear()
     if r.stores.Len() > 0 and not g.off_lhloc:
         compute_escape(g)
     end
     each s0 in r.stores:
         each hl in r.hoist:
             if not lv_apart(g, g.i_a[g.v_def[g.i_b[s0]]], g.i_a[hl]):
-                r.hchecks.Push(g.v_def[g.i_b[s0]])
+                gs := lv_group(g, r, g.v_def[g.i_b[s0]])
+                if gs < 0:
+                    ret false
+                end
+                r.hchecks.Push(gs)
                 r.hchecks.Push(hl)
             end
         end
@@ -30,29 +179,28 @@ func lv_mem_ok(g &: Ng, r &: Lv): bool:
         sa := g.v_def[g.i_b[s]]
         each ld in r.loads:
             la := g.v_def[g.i_a[ld]]
-            if g.i_a[sa] == g.i_a[la]:
-                if (g.i_b[sa] != g.i_b[la] or g.i_d[sa] != g.i_d[la] or g.i_x[sa] != g.i_x[la]) and
-                    not lv_twoptr(
-                        g, r, sa, la
-                    ):
+            if veq(g, g.i_a[sa], g.i_a[la]):
+                if lv_same_spot(g, r, sa, la) or lv_twoptr(g, r, sa, la):
+                    continue
+                end
+                if not lv_far_inv(g, r, sa, la) or not lv_add_pair(g, r, sa, la):
                     ret false
                 end
-            else not lv_apart(g, g.i_a[sa], g.i_a[la]):
-                r.checks.Push(sa)
-                r.checks.Push(la)
+            else not lv_apart(g, g.i_a[sa], g.i_a[la]) and not lv_add_pair(g, r, sa, la):
+                ret false
             end
         end
         each s2 in r.stores:
             if s2 != s:
                 sb := g.v_def[g.i_b[s2]]
-                if g.i_a[sa] != g.i_a[sb]:
-                    if not lv_apart(g, g.i_a[sa], g.i_a[sb]):
-                        r.checks.Push(sa)
-                        r.checks.Push(sb)
+                if veq(g, g.i_a[sa], g.i_a[sb]):
+                    if lv_same_spot(g, r, sa, sb) or lv_twoptr(g, r, sa, sb):
+                        continue
                     end
-                else (g.i_b[sa] != g.i_b[sb] or g.i_x[sa] != g.i_x[sb]) and not lv_twoptr(
-                    g, r, sa, sb
-                ):
+                    if not lv_far_inv(g, r, sa, sb) or not lv_add_pair(g, r, sa, sb):
+                        ret false
+                    end
+                else not lv_apart(g, g.i_a[sa], g.i_a[sb]) and not lv_add_pair(g, r, sa, sb):
                     ret false
                 end
             end

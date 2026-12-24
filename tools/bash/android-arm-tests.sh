@@ -19,9 +19,10 @@ build_one() {
     src=$1
     name=$(printf %s "${src#"$ROOT"/tests/en/}" | tr / _)
     name=${name%.salam}
+    flags=$(sed -n 's,^// FLAGS: ,,p' "$src" | tr -d '\r')
     tmp=$(mktemp -d)
     if (cd "$tmp" && SALAM_ANDROID_SYSROOT="$PACK" "$SALAM" build "$src" --backend=native --linker=builtin --lib --target="$TARGET" \
-        --link-object="$OUT/$ABI/shim.o" $COMPAT \
+        --link-object="$OUT/$ABI/shim.o" $COMPAT $flags \
         --output="$OUT/$ABI/t/$name.so" --log-level=error) >"$tmp/log" 2>&1 && [ -s "$OUT/$ABI/t/$name.so" ]; then
         cp "${src%.salam}.out" "$OUT/$ABI/t/$name.out"
         [ ! -f "${src%.salam}.exit" ] || cp "${src%.salam}.exit" "$OUT/$ABI/t/$name.exit"

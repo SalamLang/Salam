@@ -242,13 +242,26 @@ through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through
 that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
 use of `s` after it. Storing the same `s` twice is refused.
 
-The texts of `os.Args()` belong to the list, so it is freed with `FreeAll()`. `Free()` alone
-leaves the texts behind and is refused (E345).
+`std` builds some lists from raw memory, where the compiler cannot see who owns the texts.
+For these it has a list of functions whose texts belong to the result, in `sf_new_texts` of
+`sema_strfree.salam`: `Args`, `ListDir`, `ListDirs` and `Walk` of `os`, the listing functions
+of `fs.dir`, `io.Lines`, `fs.ReadLines`, `diff.Lines`, `str.Fields`, `str.Chars`,
+`str.Graphemes`, `json.Keys`, `json.Items`, and the find and split functions of `regex`. Such
+a list is freed with its texts when it is only read. `Free()` alone leaves the texts behind
+and is refused (E345). Add a function to the list only when `tests/en/stdlib/lists_own_texts`
+calls `FreeAll()` on its result: `query.Keys`, for example, returns borrowed text.
 
 In strict mode the compiler frees a local `Vector<str>` with its texts when the list starts
 empty, is given only new text and is otherwise just read. When it cannot, for example
-because an element is returned or the container is a `HashMap<str, str>`, the program must
-call `FreeAll()`, return the container or store it. Otherwise it is E345.
+because an element is returned, the program must call `FreeAll()`, return the container or
+store it. Otherwise it is E345.
+
+A local `HashMap` with text keys, text values or both is freed with its texts in the same
+way, when it is filled with `Put()` only and otherwise read with `Get()`, `Has()`, `GetOr()` of a number,
+`Size()` or `each`. A map keeps the key it already has, so the compiler also frees the new
+key of a second `Put()` with the same key, and the value it replaces. After `Remove()` or
+`Clear()`, or when a literal is put next to new text, it is E345. `FreeAll()` is no way out
+for a map with numbers, because it would free the numbers as pointers.
 
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
@@ -316,9 +329,11 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside structs, in a map whose values are not text, in a container that
-  another function fills through `&:`, and in lists that `std` builds from raw memory
-  (`os.Walk`, `os.ListDir`, `str.Fields`), unless the ordinary ownership checks find the leak;
+- text (`str`) inside structs, in a map whose values are containers or structs, in a
+  container that another function fills through `&:`, and in lists from `std` functions that
+  the compiler does not know, unless the ordinary ownership checks find the leak;
+- the new key and the replaced value of a second `Put()` with the same key, in a map that the
+  program frees itself with `FreeAll()`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and

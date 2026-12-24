@@ -1,0 +1,242 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package mongodb
+
+
+
+import aws
+import crypto
+import encoding
+import encoding.bson
+import encoding.json
+import mem
+import net.http
+import str
+import time
+
+const _KMS_WAIT_MS := 10000
+const _KMS_TYPE := "application/x-amz-json-1.1"
+const _KMS_TOO_MUCH := 1048576
+
+struct _Kms:
+    pub enabled: bool = false
+    pub given: bool = false
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub session_token: str = ""
+    pub endpoint: str = ""
+    pub found: aws.Credentials = aws.Credentials {}
+end
+
+func _text_of(doc: bson.Doc, path: str): str:
+    if doc.handle == null or not doc.Has(path): ret "" end
+    ret doc.Get(path).AsString()
+end
+
+func _kms_read(k &: _Kms, providers: bson.Doc):
+    if providers.handle == null or not providers.Has("aws"): ret end
+    k.enabled = true
+    k.access_key = _text_of(providers, "aws.accessKeyId")
+    k.secret_key = _text_of(providers, "aws.secretAccessKey")
+    k.session_token = _text_of(providers, "aws.sessionToken")
+    k.endpoint = _text_of(providers, "aws.endpoint")
+    k.given = k.access_key.Len() > 0 or k.secret_key.Len() > 0
+end
+
+func _kms_forget_found(k &: _Kms):
+    _drop(k.found.access_key)
+    _drop(k.found.secret_key)
+    _drop(k.found.session_token)
+    _drop(k.found.expires)
+    k.found = aws.Credentials {}
+end
+
+func _kms_free(k &: _Kms):
+    _kms_forget_found(k)
+    _drop(k.access_key)
+    _drop(k.secret_key)
+    _drop(k.session_token)
+    _drop(k.endpoint)
+    k = _Kms {}
+end
+
+func _kms_credentials(k &: _Kms, problem &: str): aws.Credentials:
+    if k.given:
+        ret aws.Credentials {
+            access_key = k.access_key,
+            secret_key = k.secret_key,
+            session_token = k.session_token,
+            ok = k.access_key.Len() > 0 and k.secret_key.Len() > 0,
+            error = "aws needs both accessKeyId and secretAccessKey"
+        }
+    end
+    fresh := k.found.ok and (k.found.expires_epoch == 0 as i64 or
+        k.found.expires_epoch - time.Now() > _AWS_MARGIN as i64)
+    if not fresh or k.found.source == aws.SOURCE_ENV:
+        _kms_forget_found(k)
+        k.found = _aws_find()
+    end
+    if not k.found.ok: _complain(problem, "no AWS credentials: " + k.found.error) end
+    ret k.found
+end
+
+func _plain_name(text: str, extra: str): bool:
+    if text.Len() == 0 or text.Len() > 255: ret false end
+    repeat text.Len() in i:
+        c := text[i] as int
+        letter := (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+        digit := c >= 48 and c <= 57
+        if not letter and not digit and c != 45 and c != 46:
+            if extra.Find(text.Substr(i, 1)) < 0: ret false end
+        end
+    end
+    ret true
+end
+
+func _kms_amazon(host: str): bool:
+    ret host.EndsWith(".amazonaws.com") or host.EndsWith(".amazonaws.com.cn")
+end
+
+func _kms_url(k: _Kms, region: str, stored: str, problem &: str): str:
+    if k.endpoint.Len() > 0:
+        if k.endpoint.StartsWith("http://127.0.0.1:") or k.endpoint.StartsWith("http://localhost:"):
+            ret str.Clone(k.endpoint)
+        end
+        if not _plain_name(k.endpoint, ":"):
+            _complain(problem, "aws.endpoint must be a host name with an optional port")
+            ret ""
+        end
+        ret "https://" + k.endpoint
+    end
+    if stored.Len() > 0:
+        parts := stored.Split(":")
+        defer parts.FreeAll()
+        if not _plain_name(stored, ":") or not _kms_amazon(parts.Get(0)):
+            _complain(problem,
+                "the data key names an endpoint outside amazonaws.com; set aws.endpoint to use it")
+            ret ""
+        end
+        ret "https://" + stored
+    end
+    china := region.StartsWith("cn-") ? ".cn" : ""
+    ret "https://kms." + region + ".amazonaws.com" + china
+end
+
+func _kms_authority(url: str): str:
+    from := url.StartsWith("https://") ? 8 : 7
+    host := url.Substr(from, url.Len() - from)
+    if url.StartsWith("https://") and host.EndsWith(":443"): ret host.Substr(0, host.Len() - 4) end
+    ret host
+end
+
+func _kms_refusal(r: http.Response): str:
+    if r.err.Len() > 0: ret "AWS KMS: " + r.err end
+    mut kind := json.Get(r.body, "__type")
+    mut why := json.Get(r.body, "message")
+    if why.Len() == 0: why = json.Get(r.body, "Message") end
+    if kind.Len() == 0: kind = str.Clone("error") end
+    ret "AWS KMS: " + kind + " " + why + " (status " + r.status + ")"
+end
+
+func _kms_call(
+    k &: _Kms, region: str, stored: str, action: str, body: str, field: str, problem &: str
+): str:
+    url := _kms_url(k, region, stored, problem)
+    if url.Len() == 0: ret "" end
+    keys := _kms_credentials(k, problem)
+    if not keys.ok:
+        if problem.Len() == 0: _complain(problem, keys.error) end
+        ret ""
+    end
+    host := _kms_authority(url)
+    target := "TrentService." + action
+    now := time.Now()
+    date := aws.AmzDate(now)
+    mut token_line := ""
+    mut token_name := ""
+    if keys.session_token.Len() > 0:
+        token_line = "x-amz-security-token:" + keys.session_token + "\n"
+        token_name = "x-amz-security-token;"
+    end
+    canonical := "content-type:" + _KMS_TYPE + "\nhost:" + host + "\nx-amz-date:" + date + "\n" +
+        token_line + "x-amz-target:" + target + "\n"
+    names := "content-type;host;x-amz-date;" + token_name + "x-amz-target"
+    cfg := aws.Config {
+        region = region,
+        access_key = keys.access_key,
+        secret_key = keys.secret_key,
+        service = "kms"
+    }
+    signed := aws.SignRequest(cfg, "POST", "/", "", canonical, names, crypto.Sha256Hex(body), now)
+    if not signed.ok:
+        _complain(problem, "could not sign the AWS KMS request")
+        ret ""
+    end
+    mut headers := HashMap {} as HashMap<str, str>
+    defer headers.Free()
+    headers.Put("Host", host)
+    headers.Put("Content-Type", _KMS_TYPE)
+    headers.Put("X-Amz-Date", signed.amz_date)
+    headers.Put("X-Amz-Target", target)
+    headers.Put("Authorization", signed.authorization)
+    if keys.session_token.Len() > 0: headers.Put("X-Amz-Security-Token", keys.session_token) end
+    options := http.RequestOptions {
+        idle_ms = _KMS_WAIT_MS,
+        timeout_ms = _KMS_WAIT_MS,
+        max_body = _KMS_TOO_MUCH
+    }
+    r := http.Do("POST", url + "/", headers, body, options)
+    if r.err.Len() > 0 or not http.Ok(r):
+        _complain(problem, _kms_refusal(r))
+        ret ""
+    end
+    answer := json.Get(r.body, field)
+    if answer.Len() == 0: _complain(problem, "AWS KMS: the reply has no " + field) end
+    ret answer
+end
+
+func _kms_encrypt(
+    k &: _Kms, region: str, key: str, stored: str, plain: u8*, n: int, size &: int, problem &: str
+): u8*:
+    body := "{\"KeyId\":\"" + json.Escape(key) + "\",\"Plaintext\":\"" +
+        encoding.Base64EncodeBytes(plain as void*, n) + "\"}"
+    answer := _kms_call(k, region, stored, "Encrypt", body, "CiphertextBlob", problem)
+    ret _kms_bytes(answer, size, problem)
+end
+
+func _kms_decrypt(
+    k &: _Kms, region: str, stored: str, sealed: u8*, n: int, size &: int, problem &: str
+): u8*:
+    body := "{\"CiphertextBlob\":\"" + encoding.Base64EncodeBytes(sealed as void*, n) + "\"}"
+    answer := _kms_call(k, region, stored, "Decrypt", body, "Plaintext", problem)
+    ret _kms_bytes(answer, size, problem)
+end
+
+func _kms_bytes(text: str, size &: int, problem &: str): u8*:
+    size = 0
+    if text.Len() == 0: ret null end
+    out := mem.AllocateZeroed((text.Len() + 1) as u64) as u8*
+    mut n := -1
+    try:
+        n = encoding.Base64DecodeBytes(text, out as void*, text.Len())
+    catch _e:
+        n = -1
+    end
+    if n <= 0:
+        mem.Free(out as void*)
+        _complain(problem, "AWS KMS: the reply is not valid base64")
+        ret null
+    end
+    size = n
+    ret out
+end

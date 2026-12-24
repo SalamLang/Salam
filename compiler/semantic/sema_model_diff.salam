@@ -83,7 +83,7 @@ func diff_named(s &: Sema, a &: at.Ast, nid: int): int:
     ret scope_lookup_local(s, s.cur, n.name)
 end
 
-func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
+func diff_const(s &: Sema, a &: at.Ast, nid: int, enumerated: bool, depth: int): str:
     if nid == 0 or depth > 16:
         ret ""
     end
@@ -92,18 +92,20 @@ func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
     sym := diff_named(s, a, nid)
     mut out := ""
     if sym == 0:
-        out = diff_literal(a, nid)
+        if n.kind != at.AST_MEMBER or enumerated:
+            out = diff_literal(a, nid)
+        end
     else sym_at(s, sym).kind == SYM_CONST and sym_at(s, sym).decl != 0:
         s.cur = sym_at(s, sym).home
-        out = diff_const(s, a, at.Get(a, sym_at(s, sym).decl).a, depth + 1)
+        out = diff_const(s, a, at.Get(a, sym_at(s, sym).decl).a, enumerated, depth + 1)
     end
     s.cur = save
     if out.Len() > 0:
         ret out
     end
     if n.kind == at.AST_BINARY and n.op == tok.TK_PLUS:
-        left := diff_const(s, a, n.a, depth + 1)
-        right := diff_const(s, a, n.b, depth + 1)
+        left := diff_const(s, a, n.a, false, depth + 1)
+        right := diff_const(s, a, n.b, false, depth + 1)
         if str.StartsWith(left, "'") and str.StartsWith(right, "'"):
             ret str.Substr(left, 0, left.Len() - 1) + str.Substr(right, 1, right.Len() - 1)
         end
@@ -121,23 +123,48 @@ func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
     ret out
 end
 
-func diff_calls(a &: at.Ast, nid: int): bool:
+func diff_opaque(s &: Sema, a &: at.Ast, nid: int, field: bool): bool:
     if nid == 0:
         ret false
     end
     n := at.Get(a, nid)
-    if n.kind == at.AST_CALL:
+    if n.kind == at.AST_CALL or n.kind == at.AST_LAMBDA:
         ret true
     end
-    if diff_calls(a, n.a) or diff_calls(a, n.b) or diff_calls(a, n.c):
+    if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER:
+        save := s.cur
+        sym := diff_named(s, a, nid)
+        inside := s.cur != save
+        s.cur = save
+        if sym != 0 and sym_at(s, sym).kind == SYM_VAR:
+            ret true
+        end
+        if sym == 0 and not field and (inside or n.kind == at.AST_IDENTIFIER):
+            ret true
+        end
+    end
+    if diff_opaque(s, a, n.a, field) or diff_opaque(s, a, n.b, field) or
+        diff_opaque(s, a, n.c, field):
         ret true
     end
     repeat n.list.Len() in i:
-        if diff_calls(a, n.list.Get(i)):
+        if diff_opaque(s, a, n.list.Get(i), field):
             ret true
         end
     end
     ret false
+end
+
+func diff_enum_field(s &: Sema, ssym: int, name: str): bool:
+    f := scope_lookup_local(s, sym_at(s, ssym).members, name)
+    if f == 0:
+        ret false
+    end
+    mut ty := sym_at(s, f).ty
+    if opt_inner(s, ty) != TYPE_NONE:
+        ty = opt_inner(s, ty)
+    end
+    ret ty_at(s, type_undistinct(s, ty)).kind == TY_ENUM
 end
 
 func diff_validate(s &: Sema, a &: at.Ast, program: int):
@@ -148,10 +175,10 @@ func diff_validate(s &: Sema, a &: at.Ast, program: int):
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
         d := at.Get(a, did)
-        if d.synthetic or d.is_embedded or diff_calls(a, d.a):
+        if d.synthetic or d.is_embedded:
             continue
         end
-        if d.kind == at.AST_CONST_DECL or d.kind == at.AST_VAR_DECL:
+        if d.kind == at.AST_CONST_DECL and not diff_opaque(s, a, d.a, false):
             _file := sema_use_decl_file(s, a, did)
             sema_use_decl_lang(s, a, did, save_lang)
             check_toplevel(s, a, did)
@@ -175,11 +202,11 @@ func diff_validate(s &: Sema, a &: at.Ast, program: int):
             fid := d.list.Get(j)
             f := at.Get(a, fid)
             nid := model_default_node(a, fid)
-            if ssym == 0 or f.kind != at.AST_FIELD or f.a == 0 or diff_calls(a, f.a):
+            if ssym == 0 or f.kind != at.AST_FIELD or f.a == 0 or diff_opaque(s, a, f.a, true):
                 continue
             end
             check_field_default(s, a, ssym, fid)
-            g_diff_defaults.Put(fid, diff_const(s, a, nid, 0))
+            g_diff_defaults.Put(fid, diff_const(s, a, nid, diff_enum_field(s, ssym, f.name), 0))
         end
     end
     s.cur = save_cur

@@ -945,8 +945,8 @@ literals keeps returning them as they are. So does a function with a `ret ""`:
 code that frees by hand often skips empty text (`if s.Len() > 0`), and a copied
 empty text would leak there. The caller frees such a result itself when it only reads
 it: the compiler adds `if text != "": free text`. It adds nothing when the caller frees,
-returns or stores the text. A part of a join (`"[" + dashes(n) + "]"`) is not freed yet. Strict mode copies `""` too in user code, where text
-is not freed by hand.
+returns or stores the text.
+Strict mode copies `""` too in user code, where text is not freed by hand.
 
 The runtime marks a state when the compiler proves that the assigned value is
 new: a `str` that is a new string or a `Vector` that is a new container.

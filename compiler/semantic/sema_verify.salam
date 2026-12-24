@@ -37,6 +37,7 @@ pub const VF_LEAK_CODE := 496
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
 mut g_vf_lent := HashMap {} as HashMap<int, int>
+mut g_vf_from := HashMap {} as HashMap<str, int>
 mut g_vf_enums := HashMap {} as HashMap<str, bool>
 
 pub struct Vf:
@@ -130,14 +131,18 @@ func vf_inserted(a &: at.Ast, nid: int): bool:
         str.StartsWith(at.At(a, n.a).name, SF_MARK)
 end
 
-func vf_param(v &: Vf, a &: at.Ast, name: str): bool:
+func vf_param_at(v &: Vf, a &: at.Ast, name: str): int:
     repeat at.ChildCount(a, v.fnid) in i:
         c := at.Child(a, v.fnid, i)
         if c != 0 and at.KindOf(a, c) == at.AST_PARAM and str.Equals(at.At(a, c).name, name):
-            ret true
+            ret i
         end
     end
-    ret false
+    ret -1
+end
+
+func vf_param(v &: Vf, a &: at.Ast, name: str): bool:
+    ret vf_param_at(v, a, name) >= 0
 end
 
 func vf_block_of(v &: Vf, a &: at.Ast, nid: int): int:
@@ -281,6 +286,16 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
             vf_add(out, "?")
         else ow_is_pkg_obj(s, a, n.a):
             vf_add(out, "@" + n.name)
+        else at.KindOf(a, n.a) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, n.a).name, "__tup"):
+            vf_add(out, at.At(a, n.a).name + "." + n.name)
+            made := vf_decl_of(v, a, at.At(a, n.a).name, nid)
+            vf_roots_at(s, v, a, made == 0 ? 0 : at.At(a, made).a, n.name, out, depth + 1)
+        else vf_field_part(s, v, a, nid) >= 0:
+            part := vf_field_part(s, v, a, nid)
+            vf_add(out, at.At(a, n.a).name)
+            if part > 0:
+                vf_roots(s, v, a, part, out, depth + 1)
+            end
         else:
             vf_roots(s, v, a, n.a, out, depth + 1)
         end
@@ -297,6 +312,14 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
     if k == at.AST_TERNARY:
         vf_roots(s, v, a, n.b, out, depth + 1)
         vf_roots(s, v, a, n.c, out, depth + 1)
+        ret
+    end
+    if vf_literal(k):
+        repeat at.ChildCount(a, nid) in i:
+            if vf_holds(s, v, a, nid, i):
+                vf_roots(s, v, a, vf_part(a, nid, i), out, depth + 1)
+            end
+        end
         ret
     end
     if k == at.AST_CALL:
@@ -330,6 +353,108 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
         ret
     end
     vf_add(out, "?")
+end
+
+func vf_path_head(path: str): str:
+    dot := str.IndexOf(path, ".")
+    ret co.Share(dot < 0 ? path + "" : str.SubstrIn(path, 0, dot))
+end
+
+func vf_path_rest(path: str): str:
+    dot := str.IndexOf(path, ".")
+    ret dot < 0 ? "" : co.Share(str.Substr(path, dot + 1, str.Len(path) - dot - 1))
+end
+
+func vf_roots_at(s &: Sema, v &: Vf, a &: at.Ast, nid: int, path: str, out &: Vector<str>, depth: int):
+    if nid == 0 or depth > 12 or not vf_borrows(s, v, a, nid):
+        ret
+    end
+    n := at.At(a, nid)
+    if str.Len(path) == 0:
+        vf_roots(s, v, a, nid, out, depth + 1)
+        ret
+    end
+    if n.kind == at.AST_TERNARY:
+        vf_roots_at(s, v, a, n.b, path, out, depth + 1)
+        vf_roots_at(s, v, a, n.c, path, out, depth + 1)
+        ret
+    end
+    if n.kind == at.AST_STRUCT_LIT:
+        repeat at.ChildCount(a, nid) in i:
+            if str.Equals(at.At(a, at.Child(a, nid, i)).name, vf_path_head(path)) and vf_holds(s, v, a, nid, i):
+                vf_roots_at(s, v, a, vf_part(a, nid, i), vf_path_rest(path), out, depth + 1)
+            end
+        end
+        ret
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        mut parts := Vector {} as Vector<str>
+        vf_roots(s, v, a, nid, parts, depth + 1)
+        each part in parts:
+            vf_add(out, str.Equals(part, n.name) ? part + "." + path : part)
+        end
+        parts.Free()
+        ret
+    end
+    recv := n.kind == at.AST_CALL ? vf_receiver(s, a, nid) : 0
+    if n.kind != at.AST_CALL or (recv != 0 and ow_is_container(at.At(a, recv).type_str)):
+        vf_roots(s, v, a, nid, out, depth + 1)
+        ret
+    end
+    from := vf_lenders(s, a, su_call_decl(s, nid), path)
+    if recv != 0 and (from < 0 or from % 2 == 1):
+        vf_roots(s, v, a, recv, out, depth + 1)
+    end
+    mut left := from / 2
+    repeat at.ChildCount(a, nid) in i:
+        c := at.Child(a, nid, i)
+        if (from < 0 or left % 2 == 1) and c != 0 and not vf_scalar(s, at.At(a, c).type_str) and
+            at.KindOf(a, c) != at.AST_LITERAL:
+            vf_roots(s, v, a, c, out, depth + 1)
+        end
+        left /= 2
+    end
+end
+
+func vf_lenders(s &: Sema, a &: at.Ast, decl: int, path: str): int:
+    key := co.Share(str.FromInt(decl) + "." + path)
+    if g_vf_from.Has(key):
+        ret g_vf_from.Get(key)
+    end
+    g_vf_from.Put(key, -1)
+    mut w := Vf {}
+    w.fnid = decl
+    w.body = at.At(a, decl).a
+    vf_index(w, a, w.body, 0, 0)
+    mut out := Vector {} as Vector<str>
+    repeat w.order.Len() in i:
+        if at.KindOf(a, w.order.Get(i)) == at.AST_RETURN and w.lamb.Get(i) == 0:
+            vf_roots_at(s, w, a, at.At(a, w.order.Get(i)).a, path, out, 0)
+        end
+    end
+    mut own := false
+    mut all := false
+    each x in out:
+        own = own or str.Equals(x, "this")
+        all = all or str.StartsWith(x, "@")
+    end
+    mut from := own ? 1 : 0
+    mut bit := 2
+    repeat at.ChildCount(a, decl) in i:
+        each x in out:
+            if vf_param_at(w, a, vf_path_head(x)) == i:
+                all = all or i > 28
+                from += i > 28 ? 0 : bit
+                break
+            end
+        end
+        bit = i > 28 ? bit : bit * 2
+    end
+    out.Free()
+    vf_free(w)
+    from = all ? -1 : from
+    g_vf_from.Put(key, from)
+    ret from
 end
 
 func vf_lends(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
@@ -374,6 +499,72 @@ func vf_hands_back(s &: Sema, a &: at.Ast, decl: int): bool:
     ret hit
 end
 
+func vf_part(a &: at.Ast, lit: int, i: int): int:
+    c := at.Child(a, lit, i)
+    ret c != 0 and at.KindOf(a, c) == at.AST_FIELD_INIT ? at.At(a, c).a : c
+end
+
+func vf_literal(k: int): bool:
+    ret k == at.AST_STRUCT_LIT or k == at.AST_ARRAY_LIT
+end
+
+func vf_field_part(s &: Sema, v &: Vf, a &: at.Ast, nid: int): int:
+    base := at.At(a, nid).a
+    d := at.KindOf(a, base) == at.AST_IDENTIFIER ? vf_decl_of(v, a, at.At(a, base).name, base) : 0
+    lit := d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL ? 0 : at.At(a, d).a
+    if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
+        ret -1
+    end
+    each g in v.order:
+        if at.KindOf(a, g) == at.AST_ASSIGN and at.KindOf(a, at.At(a, g).a) == at.AST_IDENTIFIER and
+            str.Equals(at.At(a, at.At(a, g).a).name, at.At(a, base).name):
+            ret -1
+        end
+    end
+    repeat at.ChildCount(a, lit) in i:
+        if str.Equals(at.At(a, at.Child(a, lit, i)).name, at.At(a, nid).name):
+            ret vf_holds(s, v, a, lit, i) ? vf_part(a, lit, i) : 0
+        end
+    end
+    ret 0
+end
+
+func vf_holds(s &: Sema, v &: Vf, a &: at.Ast, lit: int, i: int): bool:
+    x := vf_part(a, lit, i)
+    ret x != 0 and not str.Equals(at.At(a, x).type_str, "str") and sl_owns(s, a, x) and vf_borrows(s, v, a, x)
+end
+
+func vf_shares(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
+    repeat at.ChildCount(a, nid) in i:
+        x := vf_part(a, nid, i)
+        if x == 0 or str.Equals(at.At(a, x).type_str, "str") or not sl_owns(s, a, x):
+            continue
+        end
+        path := vf_path(a, x)
+        if str.Len(path) == 0:
+            continue
+        end
+        repeat i in j:
+            y := vf_part(a, nid, j)
+            if y != 0 and sl_owns(s, a, y) and str.Equals(vf_path(a, y), path):
+                vf_diag(
+                    s,
+                    v,
+                    a,
+                    VF_STALE_CODE,
+                    x,
+                    co.Format1(
+                        i18.Tr("'%s' is stored twice here, so two values own the same memory"),
+                        co.ArgStr(path)
+                    ),
+                    co.Format1(i18.Tr("store '%s.Copy()' in one of the two places"), co.ArgStr(path))
+                )
+                ret
+            end
+        end
+    end
+end
+
 func vf_borrows(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
     if nid == 0:
         ret false
@@ -387,6 +578,14 @@ func vf_borrows(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
     end
     if n.kind == at.AST_TERNARY:
         ret vf_borrows(s, v, a, n.b) or vf_borrows(s, v, a, n.c)
+    end
+    if vf_literal(n.kind):
+        repeat at.ChildCount(a, nid) in i:
+            if vf_holds(s, v, a, nid, i):
+                ret true
+            end
+        end
+        ret false
     end
     if n.kind != at.AST_CALL:
         ret false
@@ -627,7 +826,24 @@ func vf_captured(v &: Vf, a &: at.Ast, name: str): bool:
     ret false
 end
 
-func vf_grows_copy(v &: Vf, a &: at.Ast, recv: int, root: str): bool:
+func vf_lent_all(s &: Sema, v &: Vf, a &: at.Ast, from: int): bool:
+    mut e := vl_bare(a, from)
+    if at.KindOf(a, e) == at.AST_MEMBER and at.KindOf(a, at.At(a, e).a) == at.AST_IDENTIFIER and
+        str.StartsWith(at.At(a, at.At(a, e).a).name, "__tup"):
+        d := vf_decl_of(v, a, at.At(a, at.At(a, e).a).name, e)
+        e = d == 0 ? 0 : vl_bare(a, at.At(a, d).a)
+    end
+    if e == 0 or not sl_owns(s, a, from):
+        ret false
+    end
+    if at.KindOf(a, e) == at.AST_CALL:
+        recv := vf_receiver(s, a, e)
+        ret recv == 0 or not ow_is_container(at.At(a, recv).type_str)
+    end
+    ret vf_literal(at.KindOf(a, e))
+end
+
+func vf_grows_copy(s &: Sema, v &: Vf, a &: at.Ast, recv: int, root: str): bool:
     if v.from == 0 or str.Equals(at.At(a, v.from).type_str, "str"):
         ret false
     end
@@ -639,16 +855,19 @@ func vf_grows_copy(v &: Vf, a &: at.Ast, recv: int, root: str): bool:
     if str.Len(grown) == 0 or not (str.Equals(grown, named) or str.StartsWith(grown, named + ".")):
         ret true
     end
+    if vf_lent_all(s, v, a, v.from):
+        ret true
+    end
     read := vf_path(a, v.from)
     ret str.Len(read) > 0 and vf_same_path(grown, read)
 end
 
-func vf_bad(v &: Vf, a &: at.Ast, e: int, value: bool, recv: int, root: str): bool:
+func vf_bad(s &: Sema, v &: Vf, a &: at.Ast, e: int, value: bool, recv: int, root: str): bool:
     if not value:
         ret e != VF_READ
     end
     if e == VF_GROW:
-        ret vf_grows_copy(v, a, recv, root)
+        ret vf_grows_copy(s, v, a, recv, root)
     end
     ret e == VF_FREE or e == VF_UNKNOWN
 end
@@ -706,7 +925,7 @@ func vf_breaks(
     recv := vf_receiver(s, a, nid)
     direct := recv != 0 and ow_is_container(at.At(a, recv).type_str) ? recv : 0
     if recv != 0 and not vf_base_is(a, recv, name) and not vf_item_of(v, a, recv, name) and
-        vf_bad(v, a, vf_effect(s, a, nid, 0), value, direct, root) and
+        vf_bad(s, v, a, vf_effect(s, a, nid, 0), value, direct, root) and
         vf_has_root(s, v, a, recv, root):
         ret true
     end
@@ -714,7 +933,7 @@ func vf_breaks(
         c := at.Child(a, nid, i)
         if c != 0 and not vf_scalar(s, at.At(a, c).type_str) and not vf_base_is(a, c, name) and
             not vf_item_of(v, a, c, name) and
-            vf_bad(v, a, vf_effect(s, a, nid, i + 1), value, 0, root) and vf_has_root(s, v, a, c, root):
+            vf_bad(s, v, a, vf_effect(s, a, nid, i + 1), value, 0, root) and vf_has_root(s, v, a, c, root):
             if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
                 ret true
             end
@@ -767,6 +986,33 @@ end
 
 func vf_root_text(root: str): str:
     ret str.StartsWith(root, "@") ? str.Substr(root, 1, str.Len(root) - 1) : root + ""
+end
+
+func vf_stale_text(name: str, root: str): str:
+    if str.StartsWith(name, "__"):
+        ret i18.Tr("this line may change or free memory that is still used after it")
+    end
+    if str.StartsWith(root, "__"):
+        ret co.Format2(
+            i18.Tr("this line may change or free what '%s' points into, and '%s' is still used after it"),
+            co.ArgStr(name),
+            co.ArgStr(name)
+        )
+    end
+    ret co.Format3(
+        i18.Tr("'%s' may change or free what '%s' points into, and '%s' is still used after it"),
+        co.ArgStr(vf_root_text(root)),
+        co.ArgStr(name),
+        co.ArgStr(name)
+    )
+end
+
+func vf_ends_here(v &: Vf, a &: at.Ast, nid: int, last: int): bool:
+    ret at.KindOf(a, nid) == at.AST_CALL and at.ChildCount(a, nid) == 0 and v.fin.Get(v.pos.Get(nid)) >= last
+end
+
+func vf_own_payload(name: str, root: str): bool:
+    ret str.StartsWith(name, "__tv") and str.StartsWith(root, "__tr")
 end
 
 func vf_unknown_root(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
@@ -882,6 +1128,9 @@ end
 func vf_check_live(
     s &: Sema, v &: Vf, a &: at.Ast, d: int, name: str, init: int, from: int, value: bool
 ):
+    if str.StartsWith(name, "__tup"):
+        ret
+    end
     mut roots := Vector {} as Vector<str>
     vf_roots(s, v, a, init, roots, 0)
     if ow_str_in(roots, "?"):
@@ -918,20 +1167,16 @@ func vf_check_live(
             if i >= fresh_at and i < fresh_to and str.Equals(root, at.At(a, fresh).name):
                 continue
             end
-            if not str.Equals(root, "?") and not str.Equals(root, name) and vf_breaks(s, v, a, nid, name, root, value):
-                rname := vf_root_text(root)
+            if not str.Equals(root, "?") and not str.Equals(root, name) and
+                not vf_own_payload(name, root) and not (value and vf_ends_here(v, a, nid, last)) and
+                vf_breaks(s, v, a, nid, name, root, value):
                 vf_diag(
                     s,
                     v,
                     a,
                     VF_STALE_CODE,
                     nid,
-                    co.Format3(
-                        i18.Tr("'%s' may change or free what '%s' points into, and '%s' is still used after it"),
-                        co.ArgStr(rname),
-                        co.ArgStr(name),
-                        co.ArgStr(name)
-                    ),
+                    vf_stale_text(name, root),
                     i18.Tr("finish using the reference first, take it again after this line, or copy the value")
                 )
                 break
@@ -1708,6 +1953,23 @@ func vf_binder_live(s &: Sema, v &: Vf, a &: at.Ast, loop: int, name: str): bool
     ret false
 end
 
+func vf_fallback(s &: Sema, v &: Vf, a &: at.Ast, init: int):
+    made := vl_bare(a, init)
+    if made == 0 or at.KindOf(a, made) != at.AST_CALL or str.Equals(at.At(a, made).type_str, "str") or
+        not sl_owns(s, a, made) or vf_borrows(s, v, a, made) or has_marker(a, v.fnid, "leak"):
+        ret
+    end
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_LEAK_CODE,
+        made,
+        i18.Tr("the value after 'catch' is made even when nothing is thrown, and then nobody frees it"),
+        i18.Tr("use an empty value here, or make it in the 'catch' part of a 'try:' block")
+    )
+end
+
 func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     k := at.KindOf(a, nid)
     ts := at.At(a, nid).type_str
@@ -1729,6 +1991,9 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     end
     if k == at.AST_VAR_DECL:
         init := at.At(a, nid).a
+        if init != 0 and str.StartsWith(at.At(a, nid).name, "__tv"):
+            vf_fallback(s, v, a, init)
+        end
         if init != 0 and str.Len(at.At(a, nid).name) > 0 and
             not str.StartsWith(at.At(a, nid).name, "__salam_ro_"):
             its := at.At(a, init).type_str
@@ -1742,6 +2007,9 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     end
     if k == at.AST_RETURN:
         vf_return(s, v, a, nid)
+    end
+    if vf_literal(k):
+        vf_shares(s, v, a, nid)
     end
     if k == at.AST_EACH and at.At(a, nid).a != 0:
         n := at.At(a, nid)
@@ -1792,6 +2060,8 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
     end
     g_vf_lent.Free()
     g_vf_lent = HashMap {} as HashMap<int, int>
+    g_vf_from.Free()
+    g_vf_from = HashMap {} as HashMap<str, int>
     repeat total - start in k:
         i := start + k
         fnid := s.own_fns.Get(i)

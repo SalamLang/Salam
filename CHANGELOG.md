@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Exact decimals and `u64` in the built-in ORM: a `str` type with `format = "decimal(p,s)"` is `NUMERIC(p,s)`, `DECIMAL(p,s)` or a scaled `INTEGER(p,s)` on SQLite, and a `u64` field is `NUMERIC(20,0)` or `BIGINT UNSIGNED` (refused on SQLite). Values are never floating point, `migrate diff` only widens such columns, and `queries/` keep them exact: on PostgreSQL and MySQL a `NUMERIC` or `DECIMAL` expression that was read as `f64` there is now a `str`. `db.Args` takes exact numbers with `sql.AddDecimal`.
 - New package `encoding.parquet` (Persian `پارکت`) reads and writes Apache Parquet files: typed columns, nulls, lists, decimals, dates and times, statistics, and Snappy, gzip, Brotli or Zstandard compression. It also reads LZ4 and nested files (structs, maps, lists of lists); encrypted files are refused.
 - `compress` adds `SnappyCompress`, `SnappyDecompress` and `SnappyDecompressMax` for raw Snappy blocks, each with a form that takes a buffer.
 - `salam migrate diff` notices a changed column default and writes it for SQLite, PostgreSQL and MySQL, with its down file. A default it cannot compare, or one the model no longer has, is left as it is. A missing migration is now reported (E465) before anything else about it, without the errors about generated row types that followed from it.
@@ -480,6 +481,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Passing the same number twice to a function that stores it in a struct behind a `dyn` value and frees that value is no longer a false "used after its storage was freed" error (E256).
 - Persian code can free a `dyn` value with `آزاد()`. Before, it was E017.
+- `salam migrate diff` no longer fails with E012 or E049 when an included package of the project has its own functions or calls another package's function. A constant used as a column default is written as its value.
 - Fixed: buttons and other events of a server rendered page did nothing before the page script had drawn that part again, when the server used a system library such as SQLite. The server page named an event handler the page script does not have.
 - The native backend widens an unsigned number of less than 64 bits with zeros when it is cast to a pointer, as the C and LLVM backends do. `((4294967295 as u32) as void*) as u64` was 18446744073709551615 and is 4294967295.
 - A new `salam init` project has no warnings and passes `salam format --check`: `salam check` no longer reports W327 (an SSR project has a live server; a static build that needs one still stops with E289), the browser build warns only about unsupported calls that reach the bundle, and the starter files are formatted as they are written.

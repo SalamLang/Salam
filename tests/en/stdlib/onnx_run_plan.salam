@@ -1,0 +1,895 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import encoding.protobuf
+import math
+import mem
+import pool
+import ai.onnx
+import ai.tensor
+import str
+import testing
+
+mut g_bad := mem.MustAllocateZeroed(8 as u64) as i64*
+mut g_model := onnx.Model {}
+mut g_feeds := Vector {} as Vector<tensor.Tensor>
+mut g_want := Vector {} as Vector<tensor.Tensor>
+
+struct Case:
+    pub graph: compress.ByteBuf = compress.NewByteBuf()
+    pub feeds: Vector<tensor.Tensor> = Vector {}
+    pub outs: str = "y"
+
+    pub func op(kind: str, ins: str, outs: str, attrs: str):
+        mut n := compress.NewByteBuf()
+        mut a := str.Fields(ins)
+        repeat a.Len() in i: put_str(n, 1, a.Get(i)) end
+        mut b := str.Fields(outs)
+        repeat b.Len() in i: put_str(n, 2, b.Get(i)) end
+        put_str(n, 4, kind)
+        mut c := str.Fields(attrs)
+        repeat c.Len() in i:
+            mut p := attr_proto(c.Get(i))
+            sub(n, 5, p)
+            compress.BufFree(p)
+        end
+        sub(this.graph, 1, n)
+        compress.BufFree(n)
+        a.FreeAll()
+        b.FreeAll()
+        c.FreeAll()
+    end
+
+    pub func feed(name: str, dims: str, step: int, span: int):
+        mut b := compress.NewByteBuf()
+        put_str(b, 1, name)
+        sub(this.graph, 11, b)
+        compress.BufFree(b)
+        this.feeds.Push(grid(dims, step, span))
+    end
+
+    pub func weight(name: str, dims: str, vals &: tensor.Tensor):
+        mut b := compress.NewByteBuf()
+        mut shape := ints_of(dims)
+        repeat shape.Len() in i: put_int(b, 1, shape.Get(i) as i64) end
+        shape.Free()
+        put_int(b, 2, 1)
+        mut fd := compress.NewByteBuf()
+        repeat vals.Numel() in k: protobuf.WriteFloat(fd, vals.At(k)) end
+        sub(b, 4, fd)
+        compress.BufFree(fd)
+        put_str(b, 8, name)
+        sub(this.graph, 5, b)
+        compress.BufFree(b)
+    end
+
+    pub func init(name: str, dims: str, step: int, span: int):
+        mut t := grid(dims, step, span)
+        this.weight(name, dims, t)
+        t.Free()
+    end
+
+    pub func scalar(name: str, v: f64):
+        mut t := tensor.Scalar(v)
+        this.weight(name, "1", t)
+        t.Free()
+    end
+
+    pub func model(ok &: bool): onnx.Model:
+        mut names := str.Fields(this.outs)
+        repeat names.Len() in i:
+            mut b := compress.NewByteBuf()
+            put_str(b, 1, names.Get(i))
+            sub(this.graph, 12, b)
+            compress.BufFree(b)
+        end
+        names.FreeAll()
+        mut m := compress.NewByteBuf()
+        put_int(m, 1, 8)
+        sub(m, 7, this.graph)
+        got := onnx.ParseOnnx(m.data, compress.BufLen(m), ok)
+        compress.BufFree(m)
+        ret got
+    end
+
+    pub func Free():
+        compress.BufFree(this.graph)
+        repeat this.feeds.Len() in i:
+            mut t := this.feeds.Get(i)
+            t.Free()
+        end
+        this.feeds.Free()
+    end
+end
+
+func sub(buf &: compress.ByteBuf, field: int, m &: compress.ByteBuf):
+    protobuf.WriteTag(buf, field, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedBytes(buf, m.data, compress.BufLen(m))
+end
+
+func put_str(buf &: compress.ByteBuf, field: int, s: str):
+    protobuf.WriteTag(buf, field, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedStr(buf, s)
+end
+
+func put_int(buf &: compress.ByteBuf, field: int, v: i64):
+    protobuf.WriteTag(buf, field, protobuf.WT_VARINT)
+    protobuf.WriteVarint(buf, v as u64)
+end
+
+func ints_of(s: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut parts := str.Split(s, ",")
+    repeat parts.Len() in i: out.Push(str.ToInt(parts.Get(i))) end
+    parts.FreeAll()
+    ret out
+end
+
+func grid(dims: str, step: int, span: int): tensor.Tensor:
+    mut shape := ints_of(dims)
+    mut t := tensor.Zeros(shape)
+    shape.Free()
+    repeat t.Numel() in k:
+        t.SetAt(k, (((k * step + 3) % span) as f64 - ((span / 2) as f64)) / 4.0)
+    end
+    ret t
+end
+
+func attr_proto(spec: str): compress.ByteBuf:
+    mut parts := str.Split(spec, ":")
+    kind := parts.Get(1)
+    value := parts.Get(2)
+    mut b := compress.NewByteBuf()
+    put_str(b, 1, parts.Get(0))
+    if str.Equals(kind, "s"):
+        put_int(b, 20, 3)
+        put_str(b, 4, value)
+    else str.Equals(kind, "i"):
+        put_int(b, 20, 2)
+        put_int(b, 3, str.ToInt(value) as i64)
+    else str.Equals(kind, "f"):
+        put_int(b, 20, 1)
+        protobuf.WriteTag(b, 2, protobuf.WT_FIXED32)
+        protobuf.WriteFloat(b, str.ToFloat(value))
+    else:
+        put_int(b, 20, 7)
+        mut vals := ints_of(value)
+        repeat vals.Len() in i: put_int(b, 8, vals.Get(i) as i64) end
+        vals.Free()
+    end
+    parts.FreeAll()
+    ret b
+end
+
+func free_all(v &: Vector<tensor.Tensor>):
+    repeat v.Len() in i:
+        mut t := v.Get(i)
+        t.Free()
+    end
+    v.Free()
+end
+
+func matches(name: str, t &: tensor.Tensor, dims: str, want: f64[], off: int, eps: f64): bool:
+    mut shape := ints_of(dims)
+    mut same := shape.Len() == t.Rank() and want.Len() >= off + t.Numel()
+    if same:
+        repeat shape.Len() in i: if shape.Get(i) != t.Dim(i): same = false end end
+    end
+    shape.Free()
+    if same == false:
+        println name + ": shape " + tensor.ShapeString(t) + ", want " + dims
+        ret false
+    end
+    repeat t.Numel() in k:
+        if not (math.Abs(t.At(k) - want[off + k]) <= eps):
+            println name + ": [" + k + "] " + t.At(k) + ", want " + want[off + k]
+            ret false
+        end
+    end
+    ret true
+end
+
+func expect(name: str, c &: Case, dims: str, want: f64[]):
+    mut ok := false
+    mut m := c.model(ok)
+    testing.AssertTrue(ok)
+    mut parts := str.Split(dims, ";")
+    each threads in [1, 4]:
+        tensor.SetThreads(threads)
+        mut good := false
+        mut outs := onnx.Run(m, c.feeds, good)
+        if not good: println name + ": " + m.error end
+        testing.AssertTrue(good)
+        if good:
+            mut off := 0
+            repeat outs.Len() in i:
+                mut t := outs.Get(i)
+                testing.AssertTrue(matches(name, t, parts.Get(i), want, off, 0.00001))
+                off += t.Numel()
+            end
+            testing.AssertEqInt(off, want.Len())
+        end
+        free_all(outs)
+    end
+    parts.FreeAll()
+    m.Free()
+    c.Free()
+end
+
+func one_caller():
+    mut good := false
+    mut m := g_model
+    mut feeds := g_feeds
+    mut outs := onnx.Run(m, feeds, good)
+    mut same := good
+    if good:
+        mut a := outs.Get(0)
+        mut b := g_want.Get(0)
+        same = tensor.AllClose(a, b, 0.0001)
+    end
+    if not same: _n := atomic_add(g_bad, 1 as i64) end
+    free_all(outs)
+end
+
+func slow_conv(
+    x &: tensor.Tensor,
+    w &: tensor.Tensor,
+    sh: int,
+    sw: int,
+    pt: int,
+    pl: int,
+    oh: int,
+    ow: int,
+    group: int
+): tensor.Tensor:
+    n := x.Dim(0)
+    oc := w.Dim(0)
+    cg := w.Dim(1)
+    mut out := tensor.Zeros4(n, oc, oh, ow)
+    repeat n * oc in k:
+        o := k % oc
+        first := (o / (oc / group)) * cg
+        repeat oh * ow in j:
+            mut acc := 0.0
+            repeat cg * w.Dim(2) * w.Dim(3) in t:
+                c := t / (w.Dim(2) * w.Dim(3))
+                r := (j / ow) * sh - pt + (t / w.Dim(3)) % w.Dim(2)
+                q := (j % ow) * sw - pl + t % w.Dim(3)
+                if r >= 0 and r < x.Dim(2) and q >= 0 and q < x.Dim(3):
+                    v := x.At((((k / oc) * x.Dim(1) + first + c) * x.Dim(2) + r) * x.Dim(3) + q)
+                    acc += v * w.At(o * cg * w.Dim(2) * w.Dim(3) + t)
+                end
+            end
+            out.SetAt((k * oh * ow) + j, acc)
+        end
+    end
+    ret out
+end
+
+func conv_case(xs: str, ws: str, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int, group: int):
+    mut x := grid(xs, 7, 17)
+    mut w := grid(ws, 5, 11)
+    mut none := tensor.Empty()
+    oh := (x.Dim(2) + pt + pb - w.Dim(2)) / sh + 1
+    ow := (x.Dim(3) + pl + pr - w.Dim(3)) / sw + 1
+    mut want := slow_conv(x, w, sh, sw, pt, pl, oh, ow, group)
+    each threads in [1, 4]:
+        tensor.SetThreads(threads)
+        mut got := tensor.Conv2DPadded(x, w, none, sh, sw, pt, pl, pb, pr, group)
+        good := tensor.AllClose(got, want, 0.001)
+        if not good: println "conv " + xs + " " + ws + " threads " + threads end
+        testing.AssertTrue(good)
+        got.Free()
+    end
+    want.Free()
+    x.Free()
+    w.Free()
+end
+
+func many_callers():
+    mut c := Case {}
+    c.feed("x", "2,16,64,80", 7, 17)
+    c.init("w1", "16,1,3,3", 5, 11)
+    c.init("w2", "24,16,1,1", 5, 11)
+    c.op("Conv", "x w1", "a", "group:i:16 pads:l:1,1,1,1")
+    c.op("Conv", "a w2", "b", "")
+    c.op("Relu", "b", "y", "")
+    mut ok := false
+    g_model = c.model(ok)
+    testing.AssertTrue(ok)
+    tensor.SetThreads(1)
+    mut good := false
+    g_feeds = c.feeds
+    g_want = onnx.Run(g_model, g_feeds, good)
+    testing.AssertTrue(good)
+    tensor.SetThreads(4)
+    pool.ParallelFor(8 as i64, 4 as i64, (_i: i64): one_caller() end)
+    testing.AssertEqInt(atomic_load(g_bad) as int, 0)
+    free_all(g_want)
+    g_model.Free()
+    c.Free()
+end
+
+func main:
+    mut c1 := Case {}
+    c1.feed("x", "2,3,2,2", 5, 23)
+    c1.scalar("s2", 1.4142135623730951)
+    c1.scalar("s1", 0.7071067811865476)
+    c1.scalar("one", 1.0)
+    c1.scalar("half", 0.5)
+    c1.scalar("two", 2.0)
+    c1.op("Relu", "x", "h", "")
+    c1.op("Div", "h s2", "d", "")
+    c1.op("Erf", "d", "e", "")
+    c1.op("Add", "e one", "a", "")
+    c1.op("Mul", "h a", "m", "")
+    c1.op("Mul", "m half", "y", "")
+    expect(
+        "gelu",
+        c1,
+        "2,3,2,2",
+        [
+            0.0, 0.0, 0.3457312, 1.679896, 0.0, 0.0, 0.0, 0.8413447, 2.222495, 0.0, 0.0, 0.1496766,
+            1.399789, 2.741806, 0.0, 0.0, 0.5800295, 1.9545, 0.0, 0.0, 0.0, 1.117938, 2.484476, 0.0
+        ]
+    )
+
+    mut c2 := Case {}
+    c2.feed("x", "2,3,2,2", 5, 23)
+    c2.scalar("s2", 1.4142135623730951)
+    c2.scalar("s1", 0.7071067811865476)
+    c2.scalar("one", 1.0)
+    c2.scalar("half", 0.5)
+    c2.scalar("two", 2.0)
+    c2.op("Div", "x s2", "d", "")
+    c2.op("Erf", "d", "e", "")
+    c2.op("Add", "one e", "a", "")
+    c2.op("Mul", "a x", "m", "")
+    c2.op("Mul", "half m", "y", "")
+    expect(
+        "gelu on input",
+        c2,
+        "2,3,2,2",
+        [
+            -0.04550028, -0.1699705, 0.3457312, 1.679896, -0.008194327, -0.1002108, -0.1003234,
+            0.8413447, 2.222495, -0.02750505, -0.1586553, 0.1496766, 1.399789, 2.741806, -0.07010351,
+            -0.1542688, 0.5800295, 1.9545, -0.0155241, -0.1320622, 0.0, 1.117938, 2.484476, -0.04550028
+        ]
+    )
+
+    mut c3 := Case {}
+    c3.feed("x", "2,3,2,2", 5, 23)
+    c3.scalar("s2", 1.4142135623730951)
+    c3.scalar("s1", 0.7071067811865476)
+    c3.scalar("one", 1.0)
+    c3.scalar("half", 0.5)
+    c3.scalar("two", 2.0)
+    c3.op("Mul", "s1 x", "d", "")
+    c3.op("Erf", "d", "e", "")
+    c3.op("Add", "e one", "a", "")
+    c3.op("Mul", "x half", "m", "")
+    c3.op("Mul", "m a", "y", "")
+    expect(
+        "gelu half first",
+        c3,
+        "2,3,2,2",
+        [
+            -0.04550028, -0.1699705, 0.3457312, 1.679896, -0.008194327, -0.1002108, -0.1003234,
+            0.8413447, 2.222495, -0.02750505, -0.1586553, 0.1496766, 1.399789, 2.741806, -0.07010351,
+            -0.1542688, 0.5800295, 1.9545, -0.0155241, -0.1320622, 0.0, 1.117938, 2.484476, -0.04550028
+        ]
+    )
+
+    mut c4 := Case {}
+    c4.feed("x", "2,3,2,2", 5, 23)
+    c4.scalar("s2", 1.4142135623730951)
+    c4.scalar("s1", 0.7071067811865476)
+    c4.scalar("one", 1.0)
+    c4.scalar("half", 0.5)
+    c4.scalar("two", 2.0)
+    c4.op("Mul", "x s1", "d", "")
+    c4.op("Erf", "d", "e", "")
+    c4.op("Add", "e one", "a", "")
+    c4.op("Div", "a two", "m", "")
+    c4.op("Mul", "x m", "y", "")
+    expect(
+        "gelu half on sum",
+        c4,
+        "2,3,2,2",
+        [
+            -0.04550028, -0.1699705, 0.3457312, 1.679896, -0.008194327, -0.1002108, -0.1003234,
+            0.8413447, 2.222495, -0.02750505, -0.1586553, 0.1496766, 1.399789, 2.741806, -0.07010351,
+            -0.1542688, 0.5800295, 1.9545, -0.0155241, -0.1320622, 0.0, 1.117938, 2.484476, -0.04550028
+        ]
+    )
+
+    mut c5 := Case {}
+    c5.feed("x", "2,3,2,2", 5, 23)
+    c5.scalar("s2", 1.4142135623730951)
+    c5.scalar("s1", 0.7071067811865476)
+    c5.scalar("one", 1.0)
+    c5.scalar("half", 0.5)
+    c5.scalar("two", 2.0)
+    c5.op("Sigmoid", "x", "h", "")
+    c5.op("Div", "h s2", "d", "")
+    c5.op("Neg", "h", "n", "")
+    c5.op("Erf", "d", "e", "")
+    c5.op("Add", "e one", "a", "")
+    c5.op("Relu", "n", "r", "")
+    c5.op("Mul", "h a", "m", "")
+    c5.op("Mul", "m half", "z", "")
+    c5.op("Sub", "z n", "q", "")
+    c5.op("Add", "q h", "y", "")
+    expect(
+        "gelu apart",
+        c5,
+        "2,3,2,2",
+        [
+            0.3036626, 0.8424213, 1.701293, 2.387921, 0.1516561, 0.4692671, 1.168657, 2.023299,
+            2.548559, 0.2419951, 0.7008648, 1.525186, 2.283649, 2.656542, 0.3788301, 0.9993933,
+            1.868752, 2.475732, 0.1919389, 0.5763737, 1.345731, 2.162067, 2.6082, 0.3036626
+        ]
+    )
+
+    mut c6 := Case {}
+    c6.feed("x", "2,3,2,2", 5, 23)
+    c6.scalar("s2", 1.4142135623730951)
+    c6.scalar("s1", 0.7071067811865476)
+    c6.scalar("one", 1.0)
+    c6.scalar("half", 0.5)
+    c6.scalar("two", 2.0)
+    c6.outs = "y e"
+    c6.op("Div", "x s2", "d", "")
+    c6.op("Erf", "d", "e", "")
+    c6.op("Add", "e one", "a", "")
+    c6.op("Mul", "x a", "m", "")
+    c6.op("Mul", "m half", "y", "")
+    expect(
+        "gelu erf is output",
+        c6,
+        "2,3,2,2;2,3,2,2",
+        [
+            -0.04550028, -0.1699705, 0.3457312, 1.679896, -0.008194327, -0.1002108, -0.1003234,
+            0.8413447, 2.222495, -0.02750505, -0.1586553, 0.1496766, 1.399789, 2.741806, -0.07010351,
+            -0.1542688, 0.5800295, 1.9545, -0.0155241, -0.1320622, 0.0, 1.117938, 2.484476, -0.04550028,
+            -0.9544997, -0.5467453, 0.3829249, 0.9198817, -0.9940405, -0.8663856, -0.1974127,
+            0.6826895, 0.9755511, -0.9755511, -0.6826895, 0.1974127, 0.8663856, 0.9940405, -0.9198817,
+            -0.3829249, 0.5467453, 0.9544997, -0.9875807, -0.7887005, 0.0, 0.7887005, 0.9875807, -0.9544997
+        ]
+    )
+
+    mut c7 := Case {}
+    c7.feed("x", "2,3,2,2", 5, 23)
+    c7.scalar("s2", 1.4142135623730951)
+    c7.scalar("s1", 0.7071067811865476)
+    c7.scalar("one", 1.0)
+    c7.scalar("half", 0.5)
+    c7.scalar("two", 2.0)
+    c7.outs = "d y"
+    c7.op("Div", "x s2", "d", "")
+    c7.op("Erf", "d", "e", "")
+    c7.op("Add", "e one", "a", "")
+    c7.op("Mul", "x a", "m", "")
+    c7.op("Mul", "m half", "y", "")
+    expect(
+        "gelu scaled is output",
+        c7,
+        "2,3,2,2;2,3,2,2",
+        [
+            -1.414214, -0.5303301, 0.3535534, 1.237437, -1.944544, -1.06066, -0.1767767, 0.7071068,
+            1.59099, -1.59099, -0.7071068, 0.1767767, 1.06066, 1.944544, -1.237437, -0.3535534,
+            0.5303301, 1.414214, -1.767767, -0.8838835, 0.0, 0.8838835, 1.767767, -1.414214, -0.04550028,
+            -0.1699705, 0.3457312, 1.679896, -0.008194327, -0.1002108, -0.1003234, 0.8413447,
+            2.222495, -0.02750505, -0.1586553, 0.1496766, 1.399789, 2.741806, -0.07010351, -0.1542688,
+            0.5800295, 1.9545, -0.0155241, -0.1320622, 0.0, 1.117938, 2.484476, -0.04550028
+        ]
+    )
+
+    mut c8 := Case {}
+    c8.feed("x", "2,3,2,2", 5, 23)
+    c8.scalar("s2", 1.4142135623730951)
+    c8.scalar("s1", 0.7071067811865476)
+    c8.scalar("one", 1.0)
+    c8.scalar("half", 0.5)
+    c8.scalar("two", 2.0)
+    c8.op("Div", "x s2", "d", "")
+    c8.op("Erf", "d", "e", "")
+    c8.op("Add", "e one", "a", "")
+    c8.op("Mul", "x a", "m", "")
+    c8.op("Mul", "m half", "z", "")
+    c8.op("Add", "z a", "y", "")
+    expect(
+        "gelu sum read twice",
+        c8,
+        "2,3,2,2",
+        [
+            0.0, 0.2832842, 1.728656, 3.599778, -0.002234817, 0.03340361, 0.7022639, 2.524034,
+            4.198046, -0.003056116, 0.1586553, 1.347089, 3.266175, 4.735846, 0.01001479, 0.4628063,
+            2.126775, 3.908999, -0.003104821, 0.07923733, 1.0, 2.906638, 4.472057, 0.0
+        ]
+    )
+
+    mut c9 := Case {}
+    c9.feed("x", "2,3,2,2", 5, 23)
+    c9.scalar("s2", 1.4142135623730951)
+    c9.scalar("s1", 0.7071067811865476)
+    c9.scalar("one", 1.0)
+    c9.scalar("half", 0.5)
+    c9.scalar("two", 2.0)
+    c9.op("Div", "x s2", "d", "")
+    c9.op("Erf", "d", "e", "")
+    c9.op("Add", "e one", "a", "")
+    c9.op("Mul", "x a", "m", "")
+    c9.op("Mul", "m half", "z", "")
+    c9.op("Add", "z m", "y", "")
+    expect(
+        "gelu product read twice",
+        c9,
+        "2,3,2,2",
+        [
+            -0.1365008, -0.5099115, 1.037194, 5.03969, -0.02458298, -0.3006324, -0.3009703,
+            2.524034, 6.667485, -0.08251514, -0.4759658, 0.4490297, 4.199368, 8.225416, -0.2103105,
+            -0.4628063, 1.740088, 5.863499, -0.04657231, -0.3961866, 0.0, 3.353813, 7.453428, -0.1365008
+        ]
+    )
+
+    mut c10 := Case {}
+    c10.feed("x", "2,3,2,2", 5, 23)
+    c10.scalar("s2", 1.4142135623730951)
+    c10.scalar("s1", 0.7071067811865476)
+    c10.scalar("one", 1.0)
+    c10.scalar("half", 0.5)
+    c10.scalar("two", 2.0)
+    c10.op("Relu", "x", "h", "")
+    c10.op("Div", "h s2", "d", "")
+    c10.op("Erf", "d", "e", "")
+    c10.op("Add", "e one", "a", "")
+    c10.op("Mul", "x a", "m", "")
+    c10.op("Mul", "m half", "y", "")
+    expect(
+        "not gelu other input",
+        c10,
+        "2,3,2,2",
+        [
+            -1.0, -0.375, 0.3457312, 1.679896, -1.375, -0.75, -0.125, 0.8413447, 2.222495, -1.125,
+            -0.5, 0.1496766, 1.399789, 2.741806, -0.875, -0.25, 0.5800295, 1.9545, -1.25, -0.625,
+            0.0, 1.117938, 2.484476, -1.0
+        ]
+    )
+
+    mut c11 := Case {}
+    c11.feed("x", "2,3,2,2", 5, 23)
+    c11.scalar("s2", 1.4142135623730951)
+    c11.scalar("s1", 0.7071067811865476)
+    c11.scalar("one", 1.0)
+    c11.scalar("half", 0.5)
+    c11.scalar("two", 2.0)
+    c11.op("Div", "x two", "d", "")
+    c11.op("Erf", "d", "e", "")
+    c11.op("Add", "e one", "a", "")
+    c11.op("Mul", "x a", "m", "")
+    c11.op("Mul", "m half", "y", "")
+    expect(
+        "not gelu other constant",
+        c11,
+        "2,3,2,2",
+        [
+            -0.1572992, -0.2234562, 0.3190816, 1.561066, -0.07126616, -0.2166333, -0.1074605,
+            0.76025, 2.124437, -0.1255633, -0.2397501, 0.1425395, 1.283367, 2.678734, -0.1889343, -0.1809184,
+            0.5265439, 1.842701, -0.09637482, -0.2354744, 0.0, 1.014526, 2.403625, -0.1572992
+        ]
+    )
+
+    mut c12 := Case {}
+    c12.feed("x", "2,3,2,2", 5, 23)
+    c12.scalar("s2", 1.4142135623730951)
+    c12.scalar("s1", 0.7071067811865476)
+    c12.scalar("one", 1.0)
+    c12.scalar("half", 0.5)
+    c12.scalar("two", 2.0)
+    c12.op("Exp", "x", "h", "")
+    c12.op("Div", "s2 h", "d", "")
+    c12.op("Erf", "d", "e", "")
+    c12.op("Add", "e one", "a", "")
+    c12.op("Mul", "h a", "m", "")
+    c12.op("Mul", "m half", "y", "")
+    expect(
+        "not gelu flipped div",
+        c12,
+        "2,3,2,2",
+        [
+            0.1353353, 0.4723611, 1.463152, 3.65941, 0.06392786, 0.2231302, 0.7748183, 2.090525,
+            5.535882, 0.1053992, 0.3678795, 1.207415, 3.013019, 8.617031, 0.1737739, 0.6062348,
+            1.752034, 4.482776, 0.082085, 0.2865048, 0.9772499, 2.501462, 6.885562, 0.1353353
+        ]
+    )
+
+    mut c13 := Case {}
+    c13.feed("x", "2,3,2,2", 5, 23)
+    c13.scalar("s2", 1.4142135623730951)
+    c13.scalar("s1", 0.7071067811865476)
+    c13.scalar("one", 1.0)
+    c13.scalar("half", 0.5)
+    c13.scalar("two", 2.0)
+    c13.op("Div", "x s2", "d", "")
+    c13.op("Erf", "d", "e", "")
+    c13.op("Add", "e one", "a", "")
+    c13.op("Mul", "a a", "m", "")
+    c13.op("Mul", "m half", "y", "")
+    expect(
+        "not gelu square",
+        c13,
+        "2,3,2,2",
+        [
+            0.001035138, 0.1027199, 0.9562407, 1.842973, 0.0000177579, 0.008926407, 0.3220732,
+            1.415722, 1.951401, 0.0002988751, 0.05034298, 0.7168985, 1.741698, 1.988099,
+            0.003209471, 0.1903908, 1.196211, 1.910035, 0.0000771193, 0.02232375, 0.5, 1.599725,
+            1.975239, 0.001035138
+        ]
+    )
+
+    mut c14 := Case {}
+    c14.feed("x", "2,3", 5, 23)
+    c14.op("Relu", "x", "t", "")
+    c14.op("Mul", "t t", "u", "")
+    c14.op("Add", "u u", "y", "")
+    expect("used twice by one node", c14, "2,3", [0.0, 0.0, 0.5, 6.125, 0.0, 0.0])
+
+    mut c15 := Case {}
+    c15.feed("x", "2,3", 5, 23)
+    c15.outs = "t y"
+    c15.op("Relu", "x", "t", "")
+    c15.op("Mul", "t x", "u", "")
+    c15.op("Add", "u t", "y", "")
+    expect(
+        "output read later",
+        c15,
+        "2,3;2,3",
+        [0.0, 0.0, 0.5, 1.75, 0.0, 0.0, 0.0, 0.0, 0.75, 4.8125, 0.0, 0.0]
+    )
+
+    mut c16 := Case {}
+    c16.feed("x", "2,3", 5, 23)
+    c16.init("w", "2,3", 3, 7)
+    c16.outs = "y z"
+    c16.op("Mul", "x w", "t", "")
+    c16.op("Add", "t w", "u", "")
+    c16.op("Sub", "u x", "y", "")
+    c16.op("Mul", "w x", "z", "")
+    expect(
+        "input and weight kept",
+        c16,
+        "2,3;2,3",
+        [2.0, 0.9375, -0.875, -0.375, 3.625, 1.375, -0.0, -0.5625, -0.125, 0.875, 1.375, -0.375]
+    )
+
+    mut c17 := Case {}
+    c17.feed("x", "4,3", 5, 23)
+    c17.op("Split", "x", "p q", "axis:i:0 num_outputs:i:2")
+    c17.op("Neg", "p", "y", "")
+    expect("unread outputs", c17, "2,3", [2.0, 0.75, -0.5, -1.75, 2.75, 1.5])
+
+    mut c18 := Case {}
+    c18.feed("x", "2,3", 5, 23)
+    c18.op("Relu", "x", "a", "")
+    c18.op("Neg", "a", "b", "")
+    c18.op("Exp", "b", "c", "")
+    c18.op("Add", "c b", "d", "")
+    c18.op("Mul", "d a", "y", "")
+    expect("read far apart", c18, "2,3", [0.0, 0.0, 0.05326533, -2.758395, 0.0, 0.0])
+
+    mut c19 := Case {}
+    c19.feed("x", "2,2,19", 5, 23)
+    c19.op("ReduceSum", "x", "y", "axes:l:2 keepdims:i:0")
+    expect("sum last", c19, "2,2", [-2.5, 0.25, -2.75, 0.0])
+
+    mut c20 := Case {}
+    c20.feed("x", "3,16", 5, 23)
+    c20.op("ReduceMean", "x", "y", "axes:l:1")
+    expect("mean last", c20, "3,1", [-0.171875, 0.0625, -0.0625])
+
+    mut c21 := Case {}
+    c21.feed("x", "2,3,2", 5, 23)
+    c21.op("ReduceSum", "x", "y", "axes:l:1")
+    expect("sum middle", c21, "2,1,2", [-4.25, -0.5, 1.0, -1.0])
+
+    mut c22 := Case {}
+    c22.feed("x", "3,7", 5, 37)
+    c22.op("Erf", "x", "y", "")
+    expect(
+        "erf",
+        c22,
+        "3,7",
+        [
+            -0.9999999, -0.9995931, -0.9229001, 0.0, 0.9229001, 0.9995931, 0.9999999, -1.0, -0.9999779,
+            -0.9866717, -0.5204999, 0.7111557, 0.9953223, 0.9999957, 1.0, -0.9999993, -0.9985373, -0.8427008,
+            0.2763264, 0.9661052, 0.9998994
+        ]
+    )
+
+    mut c23 := Case {}
+    c23.feed("x", "3,7", 5, 37)
+    c23.op("Softplus", "x", "y", "")
+    expect(
+        "softplus",
+        c23,
+        "3,7",
+        [
+            0.02324547, 0.07888974, 0.2519291, 0.6931472, 1.501929, 2.57889, 3.773246, 0.01416346,
+            0.04858735, 0.1602242, 0.474077, 1.136871, 2.126928, 3.288041, 4.511048, 0.02975042,
+            0.1002066, 0.3132617, 0.8259394, 1.701413, 2.811968
+        ]
+    )
+
+    mut c24 := Case {}
+    c24.feed("x", "3,7", 5, 37)
+    c24.op("Elu", "x", "y", "alpha:f:1.5")
+    expect(
+        "elu",
+        c24,
+        "3,7",
+        [
+            -1.464723, -1.376873, -1.070243, 0.0, 1.25, 2.5, 3.75, -1.478604, -1.425319, -1.239339,
+            -0.590204, 0.75, 2.0, 3.25, 4.5, -1.454704, -1.341901, -0.9481808, 0.25, 1.5, 2.75
+        ]
+    )
+
+    mut c25 := Case {}
+    c25.feed("x", "3,7", 5, 37)
+    c25.op("Selu", "x", "y", "")
+    expect(
+        "selu",
+        c25,
+        "3,7",
+        [
+            -1.716753, -1.613786, -1.254395, 0.0, 1.313376, 2.626753, 3.940129, -1.733021, -1.670569,
+            -1.452587, -0.6917582, 0.7880257, 2.101402, 3.414778, 4.728155, -1.705009, -1.572797, -1.111331,
+            0.2626753, 1.576051, 2.889428
+        ]
+    )
+
+    mut c26 := Case {}
+    c26.feed("x", "3,7", 5, 37)
+    c26.op("HardSigmoid", "x", "y", "alpha:f:0.25 beta:f:0.5")
+    expect(
+        "hardsigmoid",
+        c26,
+        "3,7",
+        [
+            0.0, 0.0, 0.1875, 0.5, 0.8125, 1.0, 1.0, 0.0, 0.0, 0.0625, 0.375, 0.6875, 1.0, 1.0, 1.0,
+            0.0, 0.0, 0.25, 0.5625, 0.875, 1.0
+        ]
+    )
+
+    mut c27 := Case {}
+    c27.feed("x", "3,7", 5, 37)
+    c27.op("Floor", "x", "y", "")
+    expect(
+        "floor",
+        c27,
+        "3,7",
+        [
+            -4.0, -3.0, -2.0, 0.0, 1.0, 2.0, 3.0, -5.0, -3.0, -2.0, -1.0, 0.0, 2.0, 3.0, 4.0, -4.0,
+            -3.0, -1.0, 0.0, 1.0, 2.0
+        ]
+    )
+
+    mut c28 := Case {}
+    c28.feed("x", "3,7", 5, 37)
+    c28.op("Ceil", "x", "y", "")
+    expect(
+        "ceil",
+        c28,
+        "3,7",
+        [
+            -3.0, -2.0, -1.0, 0.0, 2.0, 3.0, 4.0, -4.0, -3.0, -1.0, -0.0, 1.0, 2.0, 4.0, 5.0, -3.0,
+            -2.0, -1.0, 1.0, 2.0, 3.0
+        ]
+    )
+
+    mut c29 := Case {}
+    c29.feed("x", "3,7", 5, 37)
+    c29.op("Sign", "x", "y", "")
+    expect(
+        "sign",
+        c29,
+        "3,7",
+        [
+            -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0,
+            -1.0, -1.0, 1.0, 1.0, 1.0
+        ]
+    )
+
+    mut c30 := Case {}
+    c30.feed("x", "3,4", 5, 8)
+    c30.op("Exp", "x", "e", "")
+    c30.op("Reciprocal", "e", "y", "")
+    expect(
+        "reciprocal",
+        c30,
+        "3,4",
+        [
+            1.284025, 2.718282, 0.7788008, 1.648721, 0.4723665, 1.0, 2.117, 0.6065307, 1.284025,
+            2.718282, 0.7788008, 1.648721
+        ]
+    )
+
+    mut c31 := Case {}
+    c31.feed("a", "2,3", 5, 23)
+    c31.feed("b", "2,3", 3, 13)
+    c31.feed("c", "1,3", 2, 9)
+    c31.op("Min", "a b c", "y", "")
+    expect("min of three", c31, "2,3", [-2.0, -0.75, 0.5, -0.25, -2.75, -1.5])
+
+    mut c32 := Case {}
+    c32.feed("a", "2,3", 5, 23)
+    c32.feed("b", "2,3", 3, 13)
+    c32.feed("c", "1,3", 2, 9)
+    c32.op("Max", "a b c", "y", "")
+    expect("max of three", c32, "2,3", [-0.25, 0.25, 0.75, 1.75, 0.25, 0.75])
+
+    mut c33 := Case {}
+    c33.feed("a", "2,3", 5, 23)
+    c33.feed("b", "2,3", 3, 13)
+    c33.feed("c", "1,3", 2, 9)
+    c33.op("Sum", "a b c", "y", "")
+    expect("sum of three", c33, "2,3", [-3.0, -0.5, 2.0, 3.0, -3.5, -1.0])
+
+    mut c34 := Case {}
+    c34.feed("a", "2,3", 5, 23)
+    c34.feed("b", "2,3", 3, 13)
+    c34.feed("c", "1,3", 2, 9)
+    c34.op("Mean", "a b c", "y", "")
+    expect("mean of three", c34, "2,3", [-1.0, -0.1666667, 0.6666667, 1.0, -1.166667, -0.3333333])
+
+    mut c35 := Case {}
+    c35.feed("a", "2,3", 5, 23)
+    c35.init("b", "3,4", 3, 13)
+    c35.init("c", "4", 2, 9)
+    c35.op("Gemm", "a b c", "y", "alpha:f:0.5 beta:f:2")
+    expect(
+        "gemm", c35, "2,4", [0.3125, 0.46875, 0.625, -3.71875, 1.15625, 1.21875, 1.28125, -3.15625]
+    )
+
+    mut c36 := Case {}
+    c36.feed("a", "3,2", 5, 23)
+    c36.init("b", "4,3", 3, 13)
+    c36.op("Gemm", "a b", "y", "transA:i:1 transB:i:1")
+    expect(
+        "gemm transposed",
+        c36,
+        "2,4",
+        [-0.5625, -2.8125, 3.0625, -1.625, -0.5625, -2.5, 3.6875, -0.6875]
+    )
+
+    conv_case("2,1,9,40", "1,1,3,3", 1, 1, 1, 1, 1, 1, 1)
+    conv_case("2,3,9,40", "3,1,3,3", 1, 1, 0, 0, 0, 0, 3)
+    conv_case("2,3,9,40", "3,1,3,3", 2, 1, 1, 2, 1, 0, 3)
+    conv_case("1,3,9,41", "3,1,3,3", 1, 2, 1, 1, 1, 1, 3)
+    conv_case("1,3,2,1", "3,1,3,3", 1, 1, 1, 1, 1, 1, 3)
+    conv_case("1,3,3,2", "3,1,3,3", 1, 1, 2, 2, 2, 2, 3)
+    conv_case("1,2,5,30", "2,1,1,7", 1, 1, 0, 3, 0, 3, 2)
+    conv_case("1,2,5,30", "2,1,5,2", 1, 3, 2, 1, 1, 0, 2)
+    conv_case("2,16,48,80", "16,1,5,5", 1, 1, 2, 2, 2, 2, 16)
+    conv_case("2,6,7,33", "8,6,3,3", 2, 1, 1, 0, 0, 2, 1)
+    conv_case("2,6,7,33", "8,3,2,3", 1, 2, 0, 1, 1, 1, 2)
+    conv_case("2,5,7,33", "9,5,1,1", 1, 1, 0, 0, 0, 0, 1)
+    conv_case("2,5,7,33", "9,5,1,1", 2, 2, 1, 1, 0, 0, 1)
+    conv_case("1,2,3,3", "2,2,3,3", 4, 4, 2, 2, 2, 2, 1)
+    many_callers()
+
+    ret testing.Summary()
+end

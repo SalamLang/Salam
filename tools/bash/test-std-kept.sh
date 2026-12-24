@@ -20,23 +20,25 @@ cp -R "$root/tests/$lang/ssr/std_kept/." "$work"
 export SALAM_STD="$root/std"
 unset SALAM_PKG_CACHE SALAM_DESIGN SALAM_DEV_HMR SALAM_CHECK_STD
 
+# A macOS program is signed with its file name, so both builds use the same one.
 server() {
-    SALAM_CACHE="$work/$1" "$salam" build "$work/site/main.salam" --ssr-server --output="$work/$2" \
-        --no-color --log-level=info --lang="$lang" >"$work/$2.log" 2>&1 || {
-        echo "$2: build failed"
-        tail -20 "$work/$2.log"
+    mkdir -p "$work/$1-out"
+    SALAM_CACHE="$work/$1" "$salam" build "$work/site/main.salam" --ssr-server --output="$work/$1-out/$2" \
+        --no-color --log-level=info --lang="$lang" >"$work/$1-out/$2.log" 2>&1 || {
+        echo "$2: build failed ($1)"
+        tail -20 "$work/$1-out/$2.log"
     }
 }
 
 # Both builds run side by side: one may keep std code, the other never does.
 build() {
     rm -rf "$work/plain/salam/pkgcache/std-kept"
-    server plain "$1-plain" &
+    server plain "$1" &
     server kept "$1"
     wait
     how=built
-    if grep -q 'std code: kept' "$work/$1.log"; then how=kept; fi
-    if cmp -s "$work/$1" "$work/$1-plain"; then echo "$1: $how, same"; else echo "$1: $how, DIFFERENT"; fi
+    if grep -q 'std code: kept' "$work/kept-out/$1.log"; then how=kept; fi
+    if cmp -s "$work/kept-out/$1" "$work/plain-out/$1"; then echo "$1: $how, same"; else echo "$1: $how, DIFFERENT"; fi
 }
 
 edit() {
@@ -77,10 +79,5 @@ case "$(uname -s)" in
 MINGW* | MSYS* | CYGWIN*) grep -v '"dl"' "$work/system.salam" >"$work/site/server/greeting.salam" ;;
 *) cp "$work/system.salam" "$work/site/server/greeting.salam" ;;
 esac
-if SALAM_CACHE="$work/kept" "$salam" build "$work/site" --platform=web --ssr="$work/dist" --no-color \
-    --log-level=error --lang="$lang" >"$work/system.log" 2>&1; then
-    grep -rhoa '__sl_ev_[0-9]*' "$work/dist" | sort -u
-else
-    echo "system: build failed"
-    tail -20 "$work/system.log"
-fi
+server kept system
+grep -ao '__sl_ev_[0-9]*' "$work/kept-out/system" | sort -u

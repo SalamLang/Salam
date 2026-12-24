@@ -25,9 +25,44 @@ func _bk_flat_add(pg: f32*, pd: f32*, n: int):
     repeat n in k: pg[k] += pd[k] end
 end
 
+func _tail_of(small &: tensor.Tensor, big &: tensor.Tensor): bool:
+    rs := small.Rank()
+    rb := big.Rank()
+    mut lead := false
+    mut i := 1
+    until i <= rs:
+        ds := small.shape.Get(rs - i)
+        db := big.shape.Get(rb - i)
+        if ds != db: lead = true end
+        if lead and ds != 1: ret false end
+        i++
+    end
+    ret true
+end
+
+func _bk_reduce_add(target &: tensor.Tensor, dc &: tensor.Tensor, pg: f32*, pd: f32*):
+    tr := target.Rank()
+    dr := dc.Rank()
+    repeat dc.Numel() in k:
+        mut rest := k
+        mut off := 0
+        mut stride := 1
+        mut i := 1
+        until i <= tr:
+            dn := dc.shape.Get(dr - i)
+            tn := target.shape.Get(tr - i)
+            if tn != 1: off += (rest % dn) * stride end
+            stride *= tn
+            rest /= dn
+            i++
+        end
+        pg[off] += pd[k]
+    end
+end
+
 func _acc_reduced(tp &: Tape, v: int, dc &: tensor.Tensor):
     if tp.needs.Get(v) == false: ret end
-    target := Value(tp, v)
+    mut target := Value(tp, v)
     g := _grad_of(tp, v)
     pg := g.data.data
     pd := dc.data.data
@@ -43,15 +78,20 @@ func _acc_reduced(tp &: Tape, v: int, dc &: tensor.Tensor):
     end
     tr := target.Rank()
     dr := dc.Rank()
-    if tr == dr and target.shape.Get(tr - 1) == 1:
-        width := dc.shape.Get(dr - 1)
-        rows := dn / width
+    if dn == 0: ret end
+    width := dc.shape.Get(dr - 1)
+    rows := dn / width
+    if tr == dr and target.shape.Get(tr - 1) == 1 and rows == tn:
         repeat rows in r:
             base := r * width
             mut s := 0.0 as f32
             repeat width in k: s += pd[base + k] end
             pg[r] += s
         end
+        ret
+    end
+    if _tail_of(target, dc) == false:
+        _bk_reduce_add(target, dc, pg, pd)
         ret
     end
     inner := tn

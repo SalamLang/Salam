@@ -1725,7 +1725,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2414,6 +2414,80 @@ allocation: the shifted register has to be a copy of the tested one, nothing
 between the shift and the `test` may write the flags or the tested register, and
 every reader of the flags has to ask only for zero or not zero. x86-64 only
 (`SALAM_NG_OFF=cfbit`). Test: `tests/en/general/native_shift_bit`.
+
+## Leaving before the registers are saved
+
+A function that starts with `if lo >= hi: ret end` used to save up to six
+registers, make its frame, and then undo it all in the calls that return at
+once. In a recursive sort that is half of the calls. `fast_exit_plan` in
+`ng_fastx.salam` tests the condition before the prologue, so such a call is a
+compare, a jump and a `ret`. No save moves, so the unwind tables only need the
+length of the code in front, which they already had.
+
+It used to give up when anything stood before the compare. It now also handles
+(`SALAM_NG_OFF=fxwide`):
+
+- work without side effects before the compare, such as a load or a widened
+  argument that was moved out of a loop;
+- arguments that the caller passed on the stack;
+- a compare at the top of a loop, for the values of the first turn. The loop
+  still needs its own compare, so this one is only added when the function saves
+  at least four registers;
+- a result that meets other results at one shared `ret`.
+
+When the compare was in the first block, the one after the prologue is removed.
+A function that receives a C struct by value in memory is left alone, because
+the struct moves the arguments after it. x86-64 only, and not on Windows.
+
+CPU milliseconds on a busy machine, eight or nine copies of each program so that
+code placement evens out. "Fastest" is the median over the copies of each copy's
+fastest run, "median" is the median of all runs. Two rounds, first / second:
+
+| Program                              |      before |       after |        LLVM |
+| ------------------------------------ | ----------: | ----------: | ----------: |
+| `24_merge_sort`, fastest             | 24.9 / 24.2 | 23.7 / 24.0 | 25.4 / 24.7 |
+| `24_merge_sort`, median              | 27.7 / 26.6 | 26.7 / 26.1 | 27.6 / 26.6 |
+| `41_matrix_stdlib_smallops`, fastest | 21.9 / 22.0 | 21.9 / 21.4 | 20.0 / 19.6 |
+| `41_matrix_stdlib_smallops`, median  | 25.3 / 25.0 | 24.8 / 23.9 | 23.5 / 22.7 |
+
+Instructions: `24_merge_sort` 137.5M to 131.2M, `41_matrix_stdlib_smallops`
+203.4M to 197.4M. LLVM is still faster on the second one.
+
+`16_quicksort` runs 2% fewer instructions in the same time. The other programs
+do not change or stay equal. Test: `tests/en/general/native_early_return`.
+
+## Comparing the result of a comparison
+
+`str.Compare(a, b) < 0` first builds -1, 0 or 1 and then compares it with 0.
+After inlining that is an `icmp` of a chain of `select` instructions between
+constants, sometimes through a `phi`, and each step costs a `setcc` or a
+`cmov`. `cmp_of_select` in `ng_cmpsel.salam` asks the question of the first
+compare directly:
+
+- `icmp P (select c, 1, -1), 0` becomes `c`, its opposite, true or false. Nested
+  selects on the same two operands merge, so "less, equal or greater" compared
+  with 0 is one compare. A bool widened to a number is followed the same way.
+- `icmp P (phi ...), k` becomes a `phi` of bools when at least one input turns
+  into an existing compare and at least half of the inputs are known. A loop
+  header is left alone.
+
+x86-64 only. Switch: `SALAM_NG_OFF=cmpsel`. Test:
+`tests/en/general/native_compare_select`.
+
+CPU milliseconds on a busy machine, the median over the copies of each copy's
+fastest run:
+
+| Program                     | before | after |  LLVM |
+| --------------------------- | -----: | ----: | ----: |
+| `49_vector_string`, round 1 |  196.0 | 191.5 | 179.7 |
+| `49_vector_string`, round 2 |  199.4 | 197.9 | 183.3 |
+| `49_vector_string`, round 3 |  204.5 | 199.7 | 183.8 |
+| `45_hashmap_string_keys`    |  126.0 | 120.4 | 120.6 |
+
+Instructions: `49_vector_string` 1549M to 1494M, `45_hashmap_string_keys` 525.0M
+to 520.7M. `46`, `52`, `53` and `56` change code too and stay within about 1.5%
+either way, which is the noise here. The other 50 programs are the same
+binary.
 
 ## Wide ranges through multiplies
 

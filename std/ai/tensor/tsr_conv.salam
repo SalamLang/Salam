@@ -17,6 +17,47 @@ func _conv_out(size: int, k: int, s: int, p: int): int:
     ret (size + 2 * p - k) / s + 1
 end
 
+func _im2col_win(
+    px: f32*,
+    c: int,
+    h: int,
+    w: int,
+    kh: int,
+    kw: int,
+    sh: int,
+    sw: int,
+    pt: int,
+    pl: int,
+    oh: int,
+    ow: int,
+    cols: f32*
+):
+    p := oh * ow
+    zero := 0.0 as f32
+    repeat kw in kj:
+        mut lo := 0
+        mut hi := 0
+        _win_span(w, sw, pl - kj, ow, lo, hi)
+        repeat c in ci:
+            repeat kh in ki:
+                row := _p32(cols, ((ci * kh + ki) * kw + kj) * p)
+                repeat oh in oi:
+                    ii := oi * sh - pt + ki
+                    dst := _p32(row, oi * ow)
+                    if ii < 0 or ii >= h:
+                        _fill32(dst, zero, ow)
+                    else:
+                        _fill32(dst, zero, lo)
+                        src := _p32(px, (ci * h + ii) * w + lo * sw - pl + kj)
+                        _copy_step(_p32(dst, lo), src, sw, hi - lo)
+                        _fill32(_p32(dst, hi), zero, ow - hi)
+                    end
+                end
+            end
+        end
+    end
+end
+
 func _im2col_sample(
     px: f32*,
     c: int,
@@ -32,31 +73,7 @@ func _im2col_sample(
 ):
     oh := _conv_out(h, kh, sh, ph)
     ow := _conv_out(w, kw, sw, pw)
-    p := oh * ow
-    zero := 0.0 as f32
-    repeat c in ci:
-        plane := ci * h * w
-        repeat kh in ki:
-            repeat kw in kj:
-                row := ((ci * kh + ki) * kw + kj) * p
-                repeat oh in oi:
-                    ii := oi * sh - ph + ki
-                    base := row + oi * ow
-                    if ii < 0 or ii >= h:
-                        repeat ow in oj: cols[base + oj] = zero end
-                    else:
-                        src := plane + ii * w
-                        repeat ow in oj:
-                            jj := oj * sw - pw + kj
-                            mut v := zero
-                            if jj >= 0 and jj < w: v = px[src + jj] end
-                            cols[base + oj] = v
-                        end
-                    end
-                end
-            end
-        end
-    end
+    _im2col_win(px, c, h, w, kh, kw, sh, sw, ph, pw, oh, ow, cols)
 end
 
 func _col2im_sample(
@@ -142,44 +159,7 @@ end
 pub func Conv2DForward(
     x &: Tensor, w &: Tensor, bias &: Tensor, sh: int, sw: int, ph: int, pw: int
 ): Tensor:
-    if x.Rank() != 4 or w.Rank() != 4: ret Empty() end
-    if x.shape.Get(1) != w.shape.Get(1): ret Empty() end
-    n := x.shape.Get(0)
-    c := x.shape.Get(1)
-    h := x.shape.Get(2)
-    wd := x.shape.Get(3)
-    oc := w.shape.Get(0)
-    kh := w.shape.Get(2)
-    kw := w.shape.Get(3)
-    oh := _conv_out(h, kh, sh, ph)
-    ow := _conv_out(wd, kw, sw, pw)
-    if oh <= 0 or ow <= 0: ret Empty() end
-    if bias.IsEmpty() == false and bias.Numel() != oc: ret Empty() end
-    kdim := c * kh * kw
-    p := oh * ow
-    t := Zeros4(n, oc, oh, ow)
-    mut cols := Vector {} as Vector<f32>
-    cols.Alloc(kdim * p)
-    px := x.data.data
-    pw2 := w.data.data
-    pr := t.data.data
-    repeat n in i:
-        _im2col_sample(_p32(px, i * c * h * wd), c, h, wd, kh, kw, sh, sw, ph, pw, cols.data)
-        _gemm_acc(pw2, cols.data, _p32(pr, i * oc * p), oc, kdim, p)
-    end
-    cols.Free()
-    if bias.IsEmpty() == false:
-        pb := bias.data.data
-        repeat n in i:
-            sbase := i * oc * p
-            repeat oc in o:
-                b := pb[o]
-                obase := sbase + o * p
-                repeat p in k: pr[obase + k] += b end
-            end
-        end
-    end
-    ret t
+    ret Conv2DPadded(x, w, bias, sh, sw, ph, pw, ph, pw, 1)
 end
 
 @en "MaxPool2DForward"

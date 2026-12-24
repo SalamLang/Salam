@@ -425,6 +425,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Builds that share the package cache, such as two run at once on a new machine, no longer read a native library object, source tree or prebuilt archive that another is still writing ("sqlite3-0.o: not an ELF object").
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.
 - W361 now also warns when `routes/`, `services/`, `lib/`, `main.salam` or `config.salam` of an API project import `queries` (Persian `پرسمان ها`).

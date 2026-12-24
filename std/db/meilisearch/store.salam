@@ -1,0 +1,321 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package meilisearch
+
+import core
+
+const _STORE_POLL_MS := 10
+
+@en "Store"
+@fa "انبار"
+pub struct Store<K, T>:
+    @en "client"
+    @fa "کلاینت"
+    pub client: Client
+    @en "index"
+    @fa "نمایه"
+    pub index: str = ""
+    @en "key"
+    @fa "فیلد کلید"
+    pub key: str = "id"
+    @en "timeout_ms"
+    @fa "مهلت"
+    pub timeout_ms: int = 30000
+
+    @en "Put"
+    @fa "گذاشتن"
+    pub func Put(id: K, value: T) throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        literal := json.Marshal(id)
+        defer mem.Free(literal as void*)
+        document := try _store_document(json.Marshal(value), this.key, text, literal)
+        mut all := Vector {} as Vector<str>
+        all.Push(document)
+        defer all.FreeAll()
+        try _store_add(this.client, this.index, this.key, all, this.timeout_ms)
+    end
+
+    @en "PutAll"
+    @fa "گذاشتن همه"
+    pub func PutAll(values: Vector<T>) throw:
+        if values.Len() == 0:
+            ret
+        end
+        mut all := Vector {} as Vector<str>
+        defer all.FreeAll()
+        each value in values:
+            document := json.Marshal(value)
+            all.Push(document)
+            try _store_keyed(document, this.key)
+        end
+        try _store_add(this.client, this.index, this.key, all, this.timeout_ms)
+    end
+
+    @en "Get"
+    @fa "دریافت"
+    pub func Get(id: K): T? throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        body := try _store_fetch(this.client, this.index, text)
+        defer _store_drop(body)
+        if body.Len() == 0:
+            ret null
+        end
+        mut out := T {}
+        try json.UnmarshalLenient(body, out)
+        ret out
+    end
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        body := try _store_fetch(this.client, this.index, text)
+        found := body.Len() > 0
+        _store_drop(body)
+        ret found
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        ret try _store_remove(this.client, this.index, text, this.timeout_ms)
+    end
+
+    @en "Search"
+    @fa "جستجو"
+    pub func Search(query: str, limit: int): Vector<T> throw:
+        ret try this.SearchWith(SearchRequest { query = query, limit = limit })
+    end
+
+    @en "SearchWith"
+    @fa "جستجو با درخواست"
+    pub func SearchWith(request: SearchRequest): Vector<T> throw:
+        hits := try _store_hits(this.client, this.index, request)
+        defer hits.FreeAll()
+        mut out := Vector {} as Vector<T>
+        each hit in hits:
+            mut value := T {}
+            try json.UnmarshalLenient(hit, value)
+            out.Push(value)
+        end
+        ret out
+    end
+end
+
+func _store_drop(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _store_name(text: str, what: str) throw:
+    l := str.ByteLen(text)
+    bp := _bp(text)
+    mut good := l > 0 and l <= 511
+    mut i := 0
+    until i < l:
+        c := _ub(bp, i)
+        digit := c >= 48 and c <= 57
+        letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not digit and not letter and c != 45 and c != 95:
+            good = false
+        end
+        i++
+    end
+    if not good:
+        message := "meilisearch: " + what + " must be 1 to 511 of a-z, A-Z, 0-9, - and _"
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    end
+end
+
+func _store_failure(err: Error) throw:
+    mut kind := ErrorKind.Other
+    if err.kind == "communication":
+        kind = err.code == "timeout" ? ErrorKind.Timeout : ErrorKind.Io
+    else err.status == 401 or err.status == 403:
+        kind = ErrorKind.PermissionDenied
+    else err.code == "index_not_found":
+        kind = ErrorKind.NotFound
+    end
+    message := ErrorString(err)
+    throw core.Error.New(kind, message).OwnMessage()
+end
+
+func _store_keyed(document: str, key: str) throw:
+    if not json.Has(document, key):
+        message := "meilisearch: the value has no '" + key + "' field"
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    end
+end
+
+func _store_document(document: str, key: str, id: str, literal: str): str throw:
+    mut keep := false
+    defer if not keep: mem.Free(document as void*) end
+    try _store_name(id, "the id")
+    if json.Has(document, key):
+        raw := _get_raw(document, key)
+        found := _unquote(raw)
+        same := found == id
+        mem.Free(raw as void*)
+        mem.Free(found as void*)
+        if not same:
+            message := "meilisearch: the '" + key + "' field of the value is not the id " + id
+            throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+        end
+        keep = true
+        ret document
+    end
+    member := json.MemberRaw(key, literal)
+    defer mem.Free(member as void*)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppendChar(sb, 123)
+    str.BufAppend(sb, member)
+    if str.ByteLen(document) > 2:
+        str.BufAppendChar(sb, 44)
+    end
+    bytes := (document as void*) as u8*
+    repeat 1 to str.ByteLen(document) - 1 in i:
+        str.BufAppendChar(sb, bytes[i] as int)
+    end
+    ret str.BufStr(sb)
+end
+
+func _store_request(c: Client, method: str, path: str, body: str): str throw:
+    mut err := Error {}
+    answer := _call(c, method, path, body, err)
+    if not Ok(err):
+        try _store_failure(err)
+    end
+    ret answer
+end
+
+func _store_path(index: str, rest: str, last: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "/indexes/")
+    str.BufAppend(sb, index)
+    str.BufAppend(sb, rest)
+    str.BufAppend(sb, last)
+    ret str.BufStr(sb)
+end
+
+func _store_wait(c: Client, accepted: str, timeout_ms: int): i64 throw:
+    uid := _get_i64(accepted, "taskUid", -1 as i64)
+    number := conv.FormatInt(uid)
+    defer mem.Free(number as void*)
+    path := "/tasks/" + number
+    defer mem.Free(path as void*)
+    start := time.NowMillis()
+    until true:
+        body := try _store_request(c, "GET", path, "")
+        defer _store_drop(body)
+        status := _get_str(body, "status")
+        defer mem.Free(status as void*)
+        if status == STATUS_SUCCEEDED:
+            details := _get_raw(body, "details")
+            removed := _get_i64(details, "deletedDocuments", 0 as i64)
+            mem.Free(details as void*)
+            ret removed
+        end
+        if status == STATUS_FAILED:
+            failure := _get_raw(body, "error")
+            err := Error {
+                code = _get_str(failure, "code"),
+                kind = _get_str(failure, "type"),
+                message = _get_str(failure, "message")
+            }
+            mem.Free(failure as void*)
+            try _store_failure(err)
+        end
+        if status == STATUS_CANCELED:
+            throw core.Error.New(ErrorKind.Canceled, "meilisearch: the task was canceled")
+        end
+        if timeout_ms > 0 and time.NowMillis() - start >= timeout_ms as i64:
+            throw core.Error.New(ErrorKind.Timeout, "meilisearch: the task did not finish in time")
+        end
+        time.Sleep(_STORE_POLL_MS)
+    end
+    ret 0 as i64
+end
+
+func _store_add(c: Client, index: str, key: str, documents: Vector<str>, timeout_ms: int) throw:
+    try _store_name(index, "the index")
+    field := _esc(key)
+    defer mem.Free(field as void*)
+    path := _store_path(index, "/documents?primaryKey=", field)
+    defer mem.Free(path as void*)
+    body := json.Array(documents)
+    defer mem.Free(body as void*)
+    accepted := try _store_request(c, "POST", path, body)
+    defer _store_drop(accepted)
+    try _store_wait(c, accepted, timeout_ms)
+end
+
+func _store_fetch(c: Client, index: str, id: str): str throw:
+    try _store_name(index, "the index")
+    try _store_name(id, "the id")
+    path := _store_path(index, "/documents/", id)
+    defer mem.Free(path as void*)
+    mut err := Error {}
+    body := _call(c, "GET", path, "", err)
+    if err.code == "document_not_found":
+        _store_drop(err.code)
+        _store_drop(err.kind)
+        _store_drop(err.message)
+        _store_drop(err.link)
+        ret ""
+    end
+    if not Ok(err):
+        try _store_failure(err)
+    end
+    ret body
+end
+
+func _store_remove(c: Client, index: str, id: str, timeout_ms: int): bool throw:
+    try _store_name(index, "the index")
+    try _store_name(id, "the id")
+    path := _store_path(index, "/documents/", id)
+    defer mem.Free(path as void*)
+    accepted := try _store_request(c, "DELETE", path, "")
+    defer _store_drop(accepted)
+    ret try _store_wait(c, accepted, timeout_ms) > 0
+end
+
+func _store_hits(c: Client, index: str, request: SearchRequest): Vector<str> throw:
+    try _store_name(index, "the index")
+    path := _store_path(index, "/search", "")
+    defer mem.Free(path as void*)
+    members := _search_members(request)
+    defer members.FreeAll()
+    query := json.Object(members)
+    defer mem.Free(query as void*)
+    body := try _store_request(c, "POST", path, query)
+    defer _store_drop(body)
+    raw := _get_raw(body, "hits")
+    defer mem.Free(raw as void*)
+    ret _elements(raw)
+end
+
+@en "NewStore"
+@fa "انبار تازه"
+pub func NewStore<K, T>(c: Client, index: str): Store<K, T>:
+    store := Store { client = c, index = index } as Store<K, T>
+    ret store
+end

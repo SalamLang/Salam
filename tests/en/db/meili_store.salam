@@ -1,0 +1,188 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import str
+import sync
+import net.tcp
+import db.meilisearch
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := Vector {} as Vector<str>
+
+struct Movie:
+    pub id: int = 0
+    pub title: str = ""
+end
+
+struct Note:
+    pub text: str = ""
+end
+
+func read_request(c: tcp.Conn): str:
+    mut buf := ""
+    until true:
+        at := buf.Find("\r\n\r\n")
+        if at >= 0:
+            mut want := 0
+            mark := buf.Find("Content-Length: ")
+            if mark >= 0:
+                rest := buf.Substr(mark + 16, buf.Len() - mark - 16)
+                want = rest.Substr(0, rest.Find("\r\n")).ToInt()
+            end
+            if str.ByteLen(buf) - at - 4 >= want: break end
+        end
+        chunk := tcp.Read(c, 65536)
+        if chunk.Len() == 0: break end
+        buf += chunk
+    end
+    ret buf
+end
+
+func respond(c: tcp.Conn, status: str, body: str):
+    tcp.Write(c, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+        str.ByteLen(body) + "\r\nConnection: close\r\n\r\n" + body)
+end
+
+func route(c: tcp.Conn, method: str, target: str):
+    if method == "GET" and target == "/indexes/movies/documents/7":
+        respond(c, "200 OK", `{"id":7,"title":"Seven"}`)
+    else method == "GET" and str.StartsWith(target, "/indexes/movies/documents/"):
+        respond(
+            c,
+            "404 Not Found",
+            `{"message":"Document not found.","code":"document_not_found","type":"invalid_request"}`
+        )
+    else method == "GET" and str.StartsWith(target, "/indexes/gone/"):
+        respond(
+            c,
+            "404 Not Found",
+            `{"message":"Index gone not found.","code":"index_not_found","type":"invalid_request"}`
+        )
+    else method == "GET" and target == "/tasks/3":
+        respond(
+            c,
+            "200 OK",
+            `{"status":"failed","error":{"code":"invalid_document_id","type":"invalid_request","message":"no"}}`
+        )
+    else method == "GET" and str.StartsWith(target, "/tasks/"):
+        respond(c, "200 OK", `{"status":"succeeded","details":{"deletedDocuments":1}}`)
+    else str.EndsWith(target, "/search"):
+        respond(c, "200 OK", `{"hits":[{"id":7,"title":"Seven"},{"id":8,"title":"Eight"}]}`)
+    else str.StartsWith(target, "/indexes/strict/"):
+        respond(c, "202 Accepted", `{"taskUid":3}`)
+    else:
+        respond(c, "202 Accepted", `{"taskUid":1}`)
+    end
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): running = false
+        else:
+            request := read_request(c)
+            line := request.Substr(0, request.Find("\r\n"))
+            parts := line.Split(" ")
+            if parts.Get(1) == "/stop":
+                running = false
+                respond(c, "200 OK", "{}")
+            else:
+                body := request.Substr(
+                    request.Find("\r\n\r\n") + 4, request.Len() - request.Find("\r\n\r\n") - 4
+                )
+                mut entry := parts.Get(0) + " " + parts.Get(1)
+                if body.Len() > 0:
+                    entry = entry + " " + body
+                end
+                seen.Push(entry)
+                route(c, parts.Get(0), parts.Get(1))
+            end
+            tcp.Close(c)
+        end
+    end
+    tcp.CloseServer(srv)
+end
+
+func run(client: meilisearch.Client) throw:
+    movies := meilisearch.NewStore<int, Movie>(client, "movies")
+    try movies.Put(7, Movie { id = 7, title = "Seven" })
+    println (try movies.Get(7)).Unwrap().title
+    println (try movies.Get(9)).IsNone(), try movies.Has(7), try movies.Has(9), try movies.Delete(7)
+    mut both := Vector {} as Vector<Movie>
+    both.Push(Movie { id = 1, title = "One" })
+    both.Push(Movie { id = 2, title = "Two" })
+    try movies.PutAll(both)
+    each m in try movies.Search("e", 2):
+        println m.title
+    end
+    wanted := meilisearch.SearchRequest { query = "seven", filter = "id > 0" }
+    println (try movies.SearchWith(wanted)).Len()
+    notes := meilisearch.NewStore<str, Note>(client, "notes")
+    try notes.Put("n_1", Note { text = "hi" })
+    try:
+        try movies.Put(5, Movie { id = 6 })
+    catch e:
+        println e.message
+    end
+    try:
+        _a := try notes.Get("../movies")
+    catch e:
+        println e.message
+    end
+    try:
+        _b := try notes.Delete("")
+    catch e:
+        println e.kind == ErrorKind.InvalidArgument
+    end
+    try:
+        mut plain := Vector {} as Vector<Note>
+        plain.Push(Note {})
+        try notes.PutAll(plain)
+    catch e:
+        println e.message
+    end
+    try:
+        _g := try meilisearch.NewStore<str, Note>(client, "gone").Get("1")
+    catch e:
+        println e.kind == ErrorKind.NotFound, " ", e.message
+    end
+    try:
+        try meilisearch.NewStore<str, Note>(client, "strict").Put("1", Note {})
+    catch e:
+        println e.message
+    end
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    client := meilisearch.New("http://127.0.0.1:" + PORT, "key")
+    try:
+        try run(client)
+    catch e:
+        println "failed:", e.message
+    end
+    mut err := meilisearch.Error {}
+    meilisearch.Request(client, "GET", "/stop", "", err)
+    join(t)
+    each request in seen:
+        println request
+    end
+end

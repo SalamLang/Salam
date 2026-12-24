@@ -1,5 +1,7 @@
 package nativegen
 
+const FX_MIN_SAVES := 4
+
 func fx_const(g &: Ng, v: int, out &: i64): bool:
     if v < 0:
         ret false
@@ -15,7 +17,8 @@ func fx_const(g &: Ng, v: int, out &: i64): bool:
     ret false
 end
 
-func fx_arg_reg(g &: Ng, v: int): int:
+func fx_arg_at(g &: Ng, v: int, off &: int): int:
+    off = -1
     if v < 0 or g.v_kind[v] != VK_ARG:
         ret -1
     end
@@ -24,36 +27,123 @@ func fx_arg_reg(g &: Ng, v: int): int:
         ret -1
     end
     mut gi := 0
+    mut fi := 0
+    mut stk := 8
     repeat k in j:
         t := g.v_ty[g.f_args[j]]
+        if (g.f_argf[j] & IF_BYVAL) != 0 or (g.f_cabi and is_agg(g, t)):
+            ret -1
+        end
         if vcls_ty(g, t) == 0 or is_agg(g, t):
+            if gi >= 6:
+                stk += 8
+            end
             gi++
+        else:
+            if fi >= 8:
+                stk += 8
+            end
+            fi++
         end
     end
-    if gi >= 6:
+    if gi < 6:
+        ret k_sysv_gp[gi]
+    end
+    if g.off_fxwide:
         ret -1
     end
-    ret k_sysv_gp[gi]
+    off = stk
+    ret -1
 end
 
-func fx_ret_ok(g &: Ng, blk0: int): bool:
+func fx_arg_reg(g &: Ng, v: int): int:
+    mut off := -1
+    ret fx_arg_at(g, v, off)
+end
+
+func fx_arg_any(g &: Ng, v: int, spare: int, off &: int): int:
+    r := fx_arg_at(g, v, off)
+    ret off >= 0 ? spare : r
+end
+
+func fx_same(g &: Ng, v0: int): int:
+    mut v := v0
+    until v >= 0 and g.v_kind[v] == VK_INS:
+        d := g.v_def[v]
+        if d < 0 or g.i_op[d] != OP_BITCAST or g.v_ty[g.i_a[d]] != g.v_ty[v]:
+            break
+        end
+        v = g.i_a[d]
+    end
+    ret v
+end
+
+func fx_entry_val(g &: Ng, v0: int, head: int, from: int): int:
+    v := g.off_fxwide ? v0 : fx_same(g, v0)
+    if v < 0 or head == from or g.v_kind[v] != VK_INS:
+        ret v
+    end
+    d := g.v_def[v]
+    if d < 0 or g.i_op[d] != OP_PHI or g.i_blk[d] != head:
+        ret v
+    end
+    ret fx_same(g, phi_val_for(g, d, from))
+end
+
+func fx_can_skip(g &: Ng, first: int, last: int): bool:
+    mut i := first
+    until i >= 0 and i != last:
+        if has_side_effect(g, i):
+            ret false
+        end
+        i = g.i_next[i]
+    end
+    ret true
+end
+
+func fx_drop_branch(g &: Ng, b0: int, t: int, ic: int, stay: int):
+    if g.off_fxwide or g.b_npred[b0] != 0:
+        ret
+    end
+    g.i_op[t] = OP_BR
+    g.i_a[t] = -1
+    g.i_b[t] = stay
+    g.i_c[t] = -1
+    count_uses(g)
+    if g.v_uses[g.i_res[ic]] == 0:
+        ins_unlink(g, ic)
+    end
+    build_cfg(g)
+    fix_phis(g)
+end
+
+func fx_ret_ok(g &: Ng, blk0: int, from: int, head: int, b0: int): bool:
     mut blk := blk0
+    mut via := from
     j := blk >= 0 ? g.b_first[blk] : -1
     if j >= 0 and j == g.b_last[blk] and g.i_op[j] == OP_BR:
+        via = blk
         blk = g.i_b[j]
     end
     if blk < 0:
         ret false
     end
-    r := g.b_first[blk]
-    if r < 0 or r != g.b_last[blk] or g.i_op[r] != OP_RET:
+    r := g.b_last[blk]
+    if r < 0 or g.i_op[r] != OP_RET:
         ret false
     end
-    v := g.i_a[r]
-    if v < 0:
+    mut p := g.b_first[blk]
+    until p != r:
+        if g.off_fxwide or has_side_effect(g, p):
+            ret false
+        end
+        p = g.i_next[p]
+    end
+    if g.i_a[r] < 0:
         g.fx_kind = 0
         ret true
     end
+    v := fx_entry_val(g, fx_entry_val(g, g.i_a[r], blk, via), head, b0)
     mut imm := 0 as i64
     if fx_const(g, v, imm):
         g.fx_kind = 1
@@ -69,9 +159,20 @@ func fx_ret_ok(g &: Ng, blk0: int): bool:
     ret false
 end
 
+func fx_narrow(g &: Ng, v: int, head: int, b0: int): int:
+    if v < 0 or g.off_fxwide or g.v_kind[v] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[v]
+    if d < 0 or g.i_op[d] != OP_SEXT or g.v_ty[g.i_a[d]] != T_I32:
+        ret -1
+    end
+    ret fx_entry_val(g, g.i_a[d], head, b0)
+end
+
 func fast_exit_plan(g &: Ng):
     g.fx_on = false
-    if g.off_fx or not g.opt or g.os == NG_OS_WINDOWS or g.b_rpo.Len() < 3:
+    if g.off_fx or not g.opt or g.os == NG_OS_WINDOWS or g.b_rpo.Len() < 3 or g.f_sret:
         ret
     end
     rt := g.f_ret
@@ -79,51 +180,95 @@ func fast_exit_plan(g &: Ng):
         ret
     end
     b0 := g.b_rpo[0]
-    t := g.b_last[b0]
-    ic := g.b_first[b0]
-    if t < 0 or ic < 0 or g.i_op[t] != OP_CBR or g.i_next[ic] != t or g.i_op[ic] != OP_ICMP:
+    mut head := b0
+    mut t := g.b_last[b0]
+    if t >= 0 and g.i_op[t] == OP_BR and not g.off_fxwide and g.i_b[t] != b0:
+        if not fx_can_skip(g, g.b_first[b0], t):
+            ret
+        end
+        head = g.i_b[t]
+        t = g.b_last[head]
+    end
+    if t < 0 or g.i_op[t] != OP_CBR or g.i_b[t] == g.i_c[t]:
         ret
     end
-    if g.i_a[t] != g.i_res[ic]:
+    cv := g.i_a[t]
+    ic := cv >= 0 and g.v_kind[cv] == VK_INS ? g.v_def[cv] : -1
+    if ic < 0 or g.i_op[ic] != OP_ICMP or g.i_blk[ic] != head:
         ret
     end
-    a := g.i_a[ic]
-    b := g.i_b[ic]
+    if g.off_fxwide and (g.b_first[b0] != ic or g.i_next[ic] != t):
+        ret
+    end
+    if not fx_can_skip(g, g.b_first[head], t):
+        ret
+    end
+    mut a := fx_entry_val(g, g.i_a[ic], head, b0)
+    mut b := fx_entry_val(g, g.i_b[ic], head, b0)
+    na := fx_narrow(g, a, head, b0)
+    nb := fx_narrow(g, b, head, b0)
+    mut imm := 0 as i64
+    if (na >= 0 or fx_const(g, a, imm)) and (nb >= 0 or fx_const(g, b, imm)):
+        a = na >= 0 ? na : a
+        b = nb >= 0 ? nb : b
+    end
     if a < 0 or b < 0:
         ret
     end
-    bits := int_bits(g, g.v_ty[a])
+    bits := int_bits(g, g.v_ty[na >= 0 or nb < 0 ? a : b])
     if bits != 32 and bits != 64:
         ret
     end
     mut pred := g.i_x[ic]
-    mut imm := 0 as i64
-    mut reg := fx_arg_reg(g, a)
+    mut off := -1
+    mut off2 := -1
+    mut reg := fx_arg_any(g, a, RAX, off)
     mut reg2 := -1
-    if reg >= 0 and not g.off_fxarg and g.arch == NG_ARCH_X64:
-        reg2 = fx_arg_reg(g, b)
+    if reg >= 0 and not g.off_fxarg:
+        reg2 = fx_arg_any(g, b, R11, off2)
     end
     if reg2 < 0 and (reg < 0 or not fx_const(g, b, imm)):
-        reg = fx_arg_reg(g, b)
+        reg = fx_arg_any(g, b, RAX, off)
         if reg < 0 or not fx_const(g, a, imm):
             ret
         end
         pred = swap_pred(pred)
     end
     cc := icmp_cc(pred)
-    if fx_ret_ok(g, g.i_b[t]):
+    mut stay := -1
+    if fx_ret_ok(g, g.i_b[t], head, head, b0):
         g.fx_cc = cc
-    else fx_ret_ok(g, g.i_c[t]):
+        stay = g.i_c[t]
+    else fx_ret_ok(g, g.i_c[t], head, head, b0):
         g.fx_cc = inv_cc(cc)
+        stay = g.i_b[t]
     else:
         ret
     end
     g.fx_on = true
     g.fx_reg = reg
     g.fx_reg2 = reg2
+    g.fx_off = off
+    g.fx_off2 = off2
     g.fx_w = bits == 64
     g.fx_imm = imm
     g.fx_rw = rt == T_PTR or (rt != T_VOID and int_bits(g, rt) == 64)
+    g.fx_far = head != b0
+    if not g.fx_far:
+        fx_drop_branch(g, b0, t, ic, stay)
+    end
+end
+
+func fx_load(g &: Ng, e &: Enc, reg: int, off: int):
+    if off < 0:
+        ret
+    end
+    enc(g, e, 0, g.fx_w, 0x8B, 1, reg, RM {
+        mem = true,
+        k = MK_BI,
+        b = RSP,
+        d = off as i64
+    }, 0, 0)
 end
 
 func fx_put32(out &: Vector<int>, v: i64):
@@ -154,6 +299,10 @@ func enc_fast_exit(g &: Ng, e &: Enc):
         stub.Push(0xC0 | ((s & 7) << 3))
     end
     stub.Push(0xC3)
+    fx_load(
+        g, e, g.fx_reg, g.fx_off
+    )
+    fx_load(g, e, g.fx_reg2, g.fx_off2)
     r := g.fx_reg
     w := g.fx_w ? 8 : 0
     if g.fx_reg2 >= 0:

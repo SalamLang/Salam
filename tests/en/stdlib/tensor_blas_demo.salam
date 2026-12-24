@@ -1,0 +1,213 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import ai.tensor
+import mem
+import os.dl
+import testing
+
+const EDGE := 7.25
+
+mut wrong := atomic_cells()
+
+func atomic_cells(): i64*:
+    c := mem.MustAllocateZeroed(8 as u64) as i64*
+    ret c
+end
+
+func expected(): bool:
+    if SALAM_OS_MAC:
+        lib := dl.Open("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+        ret dl.Sym(lib, "BLASSetThreading") != null
+    end
+    ret false
+end
+
+func fill(t &: tensor.Tensor, seed: int):
+    repeat t.Numel() in k:
+        t.SetAt(k, (((k * 37 + seed * 101) % 2003) as f64) / 1001.5 - 1.0)
+    end
+end
+
+func off(p: f32*, k: int): f32*:
+    ret (p as i64 + (k as i64) * 4) as f32*
+end
+
+func naive(x: f32*, y: f32*, r: f32*, n: int, kn: int, m: int):
+    repeat n in i:
+        repeat m in j:
+            mut s := 0.0
+            repeat kn in k: s += (x[i * kn + k] as f64) * (y[k * m + j] as f64) end
+            r[i * m + j] = ((r[i * m + j] as f64) + s) as f32
+        end
+    end
+end
+
+func close(a &: tensor.Tensor, b &: tensor.Tensor, eps: f64): bool:
+    if a.Numel() != b.Numel(): ret false end
+    repeat a.Numel() in k:
+        d := a.At(k) - b.At(k)
+        if not (d <= eps and d >= -eps): ret false end
+    end
+    ret true
+end
+
+func check(n: int, kn: int, m: int): bool:
+    mut x := tensor.Zeros2(n, kn)
+    mut y := tensor.Zeros2(kn, m)
+    mut want := tensor.Zeros1(n * m + 2)
+    fill(x, n)
+    fill(y, m)
+    fill(want, kn)
+    want.SetAt(0, EDGE)
+    want.SetAt(n * m + 1, EDGE)
+    mut own := tensor.Clone(want)
+    mut one := tensor.Clone(want)
+    mut many := tensor.Clone(want)
+    naive(x.data.data, y.data.data, off(want.data.data, 1), n, kn, m)
+
+    tensor.SetBlas(false)
+    tensor.GemmAcc(x.data.data, y.data.data, off(own.data.data, 1), n, kn, m)
+    tensor.SetBlas(true)
+    tensor.GemmAcc(x.data.data, y.data.data, off(one.data.data, 1), n, kn, m)
+    tensor.GemmAcc(x.data.data, y.data.data, off(many.data.data, 1), n, kn, m)
+
+    eps := 0.00002 + 0.000002 * (kn as f64)
+    ok := close(want, own, eps) and close(want, one, eps) and tensor.Equal(one, many)
+    x.Free()
+    y.Free()
+    want.Free()
+    own.Free()
+    one.Free()
+    many.Free()
+    ret ok
+end
+
+func threads_agree(n: int, kn: int, m: int): bool:
+    mut x := tensor.Zeros2(n, kn)
+    mut y := tensor.Zeros2(kn, m)
+    fill(x, 3)
+    fill(y, 5)
+    tensor.SetThreads(1)
+    mut a := tensor.MatMul(x, y)
+    tensor.SetThreads(4)
+    mut b := tensor.MatMul(x, y)
+    tensor.SetThreads(0)
+    ok := tensor.Equal(a, b)
+    x.Free()
+    y.Free()
+    a.Free()
+    b.Free()
+    ret ok
+end
+
+func batch(b: int, n: int, kn: int, m: int): bool:
+    mut x := tensor.Zeros3(b, n, kn)
+    mut y := tensor.Zeros3(b, kn, m)
+    mut want := tensor.Zeros3(b, n, m)
+    fill(x, 7)
+    fill(y, 9)
+    repeat b in i:
+        naive(
+            off(x.data.data, i * n * kn),
+            off(y.data.data, i * kn * m),
+            off(want.data.data, i * n * m),
+            n,
+            kn,
+            m
+        )
+    end
+    tensor.SetThreads(3)
+    mut got := tensor.BatchMatMul(x, y)
+    tensor.SetBlas(false)
+    mut own := tensor.BatchMatMul(x, y)
+    tensor.SetBlas(true)
+    tensor.SetThreads(0)
+    eps := 0.00002 + 0.000002 * (kn as f64)
+    ok := close(want, got, eps) and close(want, own, eps)
+    x.Free()
+    y.Free()
+    want.Free()
+    got.Free()
+    own.Free()
+    ret ok
+end
+
+func caller():
+    mut x := tensor.Zeros2(65, 70)
+    mut y := tensor.Zeros2(70, 67)
+    fill(x, 1)
+    fill(y, 2)
+    mut first := tensor.MatMul(x, y)
+    repeat 20:
+        mut z := tensor.MatMul(x, y)
+        if not tensor.Equal(first, z): atomic_add(wrong, 1 as i64) end
+        z.Free()
+    end
+    x.Free()
+    y.Free()
+    first.Free()
+end
+
+func main:
+    t1 := spawn(caller)
+    t2 := spawn(caller)
+    t3 := spawn(caller)
+    join(t1)
+    join(t2)
+    join(t3)
+    testing.AssertTrue(atomic_load(wrong) == (0 as i64))
+
+    sizes := [1, 2, 3, 4, 5, 15, 16, 17, 33]
+    mut bad := 0
+    repeat sizes.Len() in i:
+        repeat sizes.Len() in j:
+            repeat sizes.Len() in k:
+                if not check(sizes[i], sizes[j], sizes[k]): bad++ end
+            end
+        end
+    end
+    testing.AssertEqInt(bad, 0)
+    testing.AssertTrue(check(1, 300, 700))
+    testing.AssertTrue(check(700, 300, 1))
+    testing.AssertTrue(check(300, 1, 70))
+    testing.AssertTrue(check(131, 519, 67))
+    testing.AssertTrue(check(6, 5, 1100))
+
+    mut keep := tensor.Zeros1(4)
+    fill(keep, 1)
+    mut same := tensor.Clone(keep)
+    p := keep.data.data
+    tensor.GemmAcc(p, p, p, 0, 2, 2)
+    tensor.GemmAcc(p, p, p, 2, 0, 2)
+    tensor.GemmAcc(p, p, p, 2, 2, 0)
+    testing.AssertTrue(tensor.Equal(keep, same))
+    keep.Free()
+    same.Free()
+
+    testing.AssertTrue(threads_agree(301, 299, 303))
+    testing.AssertTrue(threads_agree(517, 130, 259))
+    testing.AssertTrue(batch(2, 40, 41, 43))
+    testing.AssertTrue(batch(5, 40, 41, 43))
+    testing.AssertTrue(batch(7, 5, 6, 7))
+
+    testing.AssertTrue(tensor.HasBlas() == expected())
+    tensor.SetBlas(false)
+    testing.AssertFalse(tensor.HasBlas())
+    tensor.SetBlas(true)
+    mem.Free(wrong as void*)
+
+    ret testing.Summary()
+end

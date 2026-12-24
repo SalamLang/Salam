@@ -310,18 +310,20 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 
 The diff writes these types and the build check accepts them.
 
-| Salam                       | SQLite              | PostgreSQL       | MySQL          |
-| --------------------------- | ------------------- | ---------------- | -------------- |
-| `i8`, `i16`, `u8`           | INTEGER             | SMALLINT         | SMALLINT       |
-| `int`, `u16`                | INTEGER             | INTEGER          | INT            |
-| `i64`, `u32`                | INTEGER             | BIGINT           | BIGINT         |
-| `f64`                       | REAL                | DOUBLE PRECISION | DOUBLE         |
-| `bool`                      | INTEGER             | BOOLEAN          | TINYINT(1)     |
-| `str` with a maximum length | TEXT                | VARCHAR(n)       | VARCHAR(n)     |
-| `str` without one, enum     | TEXT                | TEXT             | TEXT           |
-| `str`, format `uuid`        | TEXT                | UUID             | CHAR(36)       |
-| `str`, format `ulid`        | TEXT                | CHAR(26)         | CHAR(26)       |
-| numbered key                | INTEGER PRIMARY KEY | identity         | AUTO_INCREMENT |
+| Salam                        | SQLite               | PostgreSQL       | MySQL           |
+| ---------------------------- | -------------------- | ---------------- | --------------- |
+| `i8`, `i16`, `u8`            | INTEGER              | SMALLINT         | SMALLINT        |
+| `int`, `u16`                 | INTEGER              | INTEGER          | INT             |
+| `i64`, `u32`                 | INTEGER              | BIGINT           | BIGINT          |
+| `f64`                        | REAL                 | DOUBLE PRECISION | DOUBLE          |
+| `bool`                       | INTEGER              | BOOLEAN          | TINYINT(1)      |
+| `str` with a maximum length  | TEXT                 | VARCHAR(n)       | VARCHAR(n)      |
+| `str` without one, enum      | TEXT                 | TEXT             | TEXT            |
+| `str`, format `uuid`         | TEXT                 | UUID             | CHAR(36)        |
+| `str`, format `ulid`         | TEXT                 | CHAR(26)         | CHAR(26)        |
+| `str`, format `decimal(p,s)` | INTEGER(p,s), scaled | NUMERIC(p,s)     | DECIMAL(p,s)    |
+| `u64`                        | refused              | NUMERIC(20,0)    | BIGINT UNSIGNED |
+| numbered key                 | INTEGER PRIMARY KEY  | identity         | AUTO_INCREMENT  |
 
 ### Custom types
 
@@ -357,8 +359,6 @@ end
   `checks = true` under `[db]`. They protect against other programs writing
   the same tables, at the price of a migration whenever a setting changes.
 - An `int` range narrows the column, an `i64` range does not.
-- `u64` is refused, because a bound value is at most an `i64`. Numbers beyond
-  that, and exact decimals for money, come later as NUMERIC.
 - A distinct or validated type without these settings has the column type of
   its base. `ulid` is a new built-in format.
 - A plain enum is stored as the name of its case.
@@ -374,6 +374,7 @@ end
   catalog.
 - `diff` always writes foreign keys as table constraints: MySQL ignores a
   `REFERENCES` written on a column.
+- Exact decimals and `u64` have their own rules, below.
 - A `time.DateTime` field (also `time.DateTime?`) is a time column:
 
   | database   | column      | what is stored                 |
@@ -411,6 +412,80 @@ end
   them back with `Blob(col)` as a new vector. The ORM never frees these
   vectors: the bytes of a row belong to the caller, who calls `Free()` on the
   field when done, or else they stay allocated.
+
+### Exact decimals
+
+Money is a validated `str` with a `decimal(precision,scale)` format:
+
+```salam
+pub type Price: str
+    format = "decimal(12,2)"
+end
+```
+
+`p` is 1 to 65 and `s` is 0 to `p`. The value is canonical text: ASCII digits,
+exactly `s` digits after the point, at most `p - s` before it, no `+`, spaces,
+exponent, extra leading zeros or `-0.00`. So `"12.50"` is a `Price` and `"12.5"`
+is not. Equal values are equal text, and the text is what the database gives
+back and what JSON carries. No floating point number is involved anywhere.
+
+- It is built and checked like every validated type: a wrong constant is a
+  build error, a wrong value at runtime throws. A field default is not checked
+  by the type, so the ORM checks every value again when it is bound and when a
+  row is read.
+- `<` and `>` on two such values compare text, not numbers. Use `decimal.Cmp`.
+- Arithmetic is `std/decimal`: `decimal.Parse(price as str, ok)`, then
+  `ToStr` and cast back. `ToStrFixed` rounds, so call it only when rounding is
+  meant.
+- The field type is not `decimal.Dec`. A validated type cannot be built on a
+  struct, a `Dec` owns memory that every reader of a row would have to free, and
+  JSON would carry its limbs and not the number.
+- A decimal cannot be a key.
+- PostgreSQL takes a precision up to 65 here, MySQL also needs a scale of at
+  most 30. SQLite has no exact decimal type, so a value is kept as the whole
+  number of its smallest unit (`12.50` is `1250`) in a column declared
+  `INTEGER(p,s)`, and `p` is at most 18. The declared type keeps the scale: a
+  change of scale cannot go unnoticed. SQL written outside the ORM sees the
+  scaled number.
+- Values are bound as numbers (`sql.AddDecimal`). MySQL documents that it
+  compares a decimal column with a string as floating point, which could match
+  neighbouring values, so in hand written SQL write number literals without
+  quotes.
+- On SQLite, arithmetic in SQL does not know `p`. `balance = balance + :amount`
+  can write more than `p` digits, and every later read of that row then throws.
+  PostgreSQL and MySQL refuse the write. Check the amount first.
+
+### u64
+
+A `u64` field, also a validated type on `u64`, is `BIGINT UNSIGNED` on MySQL and
+`NUMERIC(20,0)` on PostgreSQL. It is bound and read as exact digits, and a value
+that does not fit throws. SQLite has only signed 64 bit integers, so it is a
+build error there. A `u64` cannot be a key, because a database numbers keys and
+page cursors are `i64`. A `range` on a `u64` type cannot go above the largest
+`i64` yet.
+
+### Exact columns in `queries/`
+
+A column of an exact type (`NUMERIC` or `DECIMAL` on PostgreSQL and MySQL,
+`BIGINT UNSIGNED` on MySQL, `INTEGER(p,s)` on SQLite) keeps its exactness in expressions: it is never read
+as `f64` or `i64`.
+
+- A column selected as it is, has its model type. A parameter compared with it,
+  assigned to it, or added to or taken from it (`balance = balance - :amount`)
+  has that type too. This also works inside a row value, as in keyset paging on
+  `(total, id)`.
+- On PostgreSQL and MySQL another expression, such as `SUM(total)` or
+  `total * :factor`, is exact text as `str`, and its other parameters are `str`
+  holding a number. A `UNION` cannot mix an exact column with another type.
+  PostgreSQL itself guesses the type of a parameter from what stands next to
+  it, and it refuses `COALESCE(:v, 0)` for a value with a fraction and
+  `:a + :b` altogether. Write `COALESCE(:v, 0.0)` or `CAST(:a AS NUMERIC) + :b`.
+- On SQLite the database only sees scaled integers, so the scale of anything
+  else would be wrong, and it is a build error: a literal other than `0` or
+  `NULL`, a column of another scale or of no known scale (a column of a
+  subquery or CTE), a function such as `ABS`, `SUM` as a result,
+  multiplication and division. Compare, add or assign a parameter directly to
+  the column (`total > :min`, not `total > 100`), or compute in the program.
 
 ## 7. Compile time checks
 
@@ -494,7 +569,11 @@ and run `salam migrate up`.
   any trigger or view in the migrations, and `CHECK`, `COLLATE`, generated
   columns, `AUTOINCREMENT`, `WITHOUT ROWID`, `STRICT`, `ON UPDATE`, partial or
   expression indices on the table.
-- The type changes it writes are integer to text, and integer to `f64`, which
+- A decimal column only grows: a larger precision with the same scale, or on
+  PostgreSQL and MySQL also a larger scale when the digits before the point stay.
+  There is no down file, because narrowing rounds. Every other change to or from
+  a decimal or `u64` column is refused.
+- The other type changes it writes are integer to text, and integer to `f64`, which
   is exact up to 2^53. Text to a number and `f64` to text are refused. The down
   file copies the text of an integer back into the integer column.
 - A change of the primary key is refused on every database.

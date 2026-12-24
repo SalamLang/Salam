@@ -431,6 +431,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Builds that share the package cache, such as two run at once on a new machine, no longer read a native library object, source tree or prebuilt archive that another is still writing ("sqlite3-0.o: not an ELF object").
 - `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.

@@ -20,7 +20,7 @@ salam run
 
 `salam run` سرور API را روی `http://127.0.0.1:8080` و وب‌سایت را روی `http://127.0.0.1:8000` راه می‌اندازد. Ctrl+C هر دو را متوقف می‌کند و اگر یکی تمام شود، دیگری هم متوقف می‌شود.
 
-گزینه‌ها `--web=spa` (پیش‌فرض) یا `--web=ssr`، `--design=shadcn`، `--db=sqlite`، `--rpc` و `--lang=fa` هستند.
+گزینه‌ها `--web=spa` (پیش‌فرض) یا `--web=ssr`، `--design=shadcn`، `--db=sqlite`، `--rpc` و `--lang=fa` هستند. با `--db=sqlite` برای نگهداری کاربران `DATABASE_URL=sqlite:app.db salam run` را اجرا کنید؛ بدون این متغیر در حافظه می‌مانند.
 
 ## پوشه‌ها {#folders}
 

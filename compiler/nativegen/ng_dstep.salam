@@ -1,0 +1,246 @@
+package nativegen
+
+pub struct Dst:
+    pub ins: Vector<int> = Vector {}
+    pub off: Vector<i64> = Vector {}
+    pub key: Vector<i64> = Vector {}
+    pub nb: Vector<int> = Vector {}
+end
+
+func ds_new(g &: Ng, before: int, op: int, t: int, a: int, b: int): int:
+    ni := ins_new(g, op, t)
+    g.i_a[ni] = a
+    g.i_b[ni] = b
+    if op == OP_TRUNC:
+        g.i_x[ni] = T_I64
+    end
+    nv := new_res(g, ni)
+    ins_before(g, before, ni)
+    ret nv
+end
+
+func ds_know(g &: Ng, v: int, hi: u64):
+    g.kz_v.Push(v)
+    g.kz_n.Push(bitlen64(hi))
+end
+
+func ds_known(g &: Ng, v: int): int:
+    repeat g.kz_v.Len() in k:
+        if g.kz_v[k] == v:
+            ret g.kz_n[k]
+        end
+    end
+    ret -1
+end
+
+func ds_cand(g &: Ng, s &: Lsr, i: int, w &: Dst):
+    op := g.i_op[i]
+    t := g.i_ty[s.head_phi]
+    if (op != OP_UDIV and op != OP_UREM and op != OP_MUL) or g.i_ty[i] != t or g.i_res[i] < 0 or
+        not is_cint(g, g.i_b[i]):
+        ret
+    end
+    mut off := 0 as i64
+    a := g.i_a[i]
+    c := g.v_i[g.i_b[i]]
+    if c < (op == OP_MUL ? (10 as i64) : (3 as i64)) or c > (100000000 as i64) or
+        log2_exact(c as u64) >= 0 or not pitch_iv(g, s, a, off):
+        ret
+    end
+    mut nb := 0
+    g.cur_b = g.i_blk[i]
+    bits := int_bits(g, t)
+    if op == OP_MUL:
+        nb = bits - known_lz(g, g.i_res[i], 0)
+    else:
+        lz := known_lz(g, a, 0)
+        if lz < 1 or known_lz(g, s.iv, 0) < 1:
+            ret
+        end
+        nb = bits - lz
+    end
+    w.ins.Push(i)
+    w.off.Push(off)
+    w.key.Push(op == OP_MUL ? -c : c)
+    w.nb.Push(nb)
+end
+
+func ds_group(g &: Ng, s &: Lsr, w &: Dst, key: i64): bool:
+    mut n := 0
+    mut nb := 0
+    mut top := 0 as i64
+    repeat w.ins.Len() in k:
+        if w.key[k] == key:
+            n++
+            nb = w.nb[k] > nb ? w.nb[k] : nb
+            top = w.off[k] > top ? w.off[k] : top
+        end
+    end
+    if n < 2 or top == (0 as i64):
+        ret false
+    end
+    isdiv := key > (0 as i64)
+    du := isdiv ? key as u64 : (-key) as u64
+    mut m := du
+    mut p := 0
+    if isdiv and not umagic_find(du, nb < 1 ? 1 : nb, true, m, p):
+        ret false
+    end
+    lim := 2000000000 as u64
+    if m > lim or m * (top as u64) > lim or m * (s.step as u64) > lim:
+        ret false
+    end
+    t := g.i_ty[s.head_phi]
+    wt := isdiv ? T_I64 : t
+    init := (g.v_i[s.init] as u64) * m
+    pp := ins_new(g, OP_PHI, wt)
+    g.i_ps[pp] = g.pool.Len()
+    g.i_pcount[pp] = 2
+    pv := new_res(g, pp)
+    ins_before(g, g.b_first[s.head], pp)
+    pn := ds_new(
+        g, g.b_last[s.latch], OP_ADD, wt, pv, const_int(g, wt, (m * (s.step as u64)) as i64)
+    )
+    g.pool.Push(const_int(g, wt, norm_int(g, wt, init as i64)))
+    g.pool.Push(s.pre)
+    g.pool.Push(pn)
+    g.pool.Push(s.latch)
+    mut qv := Vector {} as Vector<int>
+    defer qv.Free()
+    repeat 9:
+        qv.Push(-1)
+    end
+    repeat w.ins.Len() in k2:
+        if w.key[k2] != key:
+            continue
+        end
+        i := w.ins[k2]
+        o := w.off[k2] as int
+        mut q := qv[o]
+        if q < 0:
+            q = pv
+            if o > 0:
+                q = ds_new(g, i, OP_ADD, wt, pv, const_int(g, wt, (m * (o as u64)) as i64))
+            end
+            if isdiv:
+                hi := (((1 as u64) << (nb as u64)) - (1 as u64)) / du
+                q = ds_new(g, i, OP_LSHR, T_I64, q, const_int(g, T_I64, p as i64))
+                ds_know(g, q, hi)
+                if t != T_I64:
+                    q = ds_new(g, i, OP_TRUNC, t, q, -1)
+                    ds_know(g, q, hi)
+                end
+            else nb < int_bits(g, t):
+                ds_know(g, q, ((1 as u64) << (nb as u64)) - (1 as u64))
+            end
+            qv[o] = q
+        end
+        if g.i_op[i] == OP_UREM:
+            mu := ds_new(g, i, OP_MUL, t, q, const_int(g, t, key))
+            q = ds_new(g, i, OP_SUB, t, g.i_a[i], mu)
+            ds_know(g, q, du - (1 as u64))
+        end
+        repl_grow(g)
+        g.v_repl[g.i_res[i]] = q
+        ins_unlink(g, i)
+    end
+    ret true
+end
+
+func ds_loop(g &: Ng, l &: Lp, s &: Lsr): bool:
+    t := g.i_ty[s.head_phi]
+    if (t != T_I64 and t != T_I32) or s.step < (1 as i64) or s.step > (64 as i64) or
+        not is_cint(g, s.init) or g.v_i[s.init] < (0 as i64) or
+        g.v_i[s.init] > (2147483647 as i64):
+        ret false
+    end
+    mut w := Dst {}
+    defer w.ins.Free()
+    defer w.off.Free()
+    defer w.key.Free()
+    defer w.nb.Free()
+    each b in g.b_rpo:
+        if l.inl[b] == s.mark and dominates(g, b, s.latch):
+            mut i := g.b_first[b]
+            until i >= 0:
+                ds_cand(g, s, i, w)
+                i = g.i_next[i]
+            end
+        end
+    end
+    g.cur_b = -1
+    if w.ins.Len() < 2 or lsr_live_words(g, l, s) > 20:
+        ret false
+    end
+    mut changed := false
+    repeat w.ins.Len() in k:
+        mut first := true
+        repeat k in j:
+            if w.key[j] == w.key[k]:
+                first = false
+            end
+        end
+        if first and ds_group(g, s, w, w.key[k]):
+            changed = true
+        end
+    end
+    ret changed
+end
+
+func div_steps(g &: Ng):
+    if g.off_dstep:
+        ret
+    end
+    build_cfg(g)
+    build_dom(g)
+    mut l := Lp {}
+    repeat g.b_first.Len():
+        l.inl.Push(0)
+    end
+    lp_find(g, l)
+    mut s := Lsr {}
+    mut changed := false
+    s.mark = 5000000
+    each h in l.head:
+        s.mark++
+        _n := lp_body(g, l, h, s.mark)
+        s.head = h
+        s.pre = lp_outside_pred(g, l, h, s.mark)
+        s.latch = -1
+        mut nl := 0
+        repeat g.b_npred[h] in q:
+            pb := g.b_pred[g.b_ps[h] + q]
+            if l.inl[pb] == s.mark:
+                s.latch = pb
+                nl++
+            end
+        end
+        mut inner := nl == 1 and s.pre >= 0
+        each h2 in l.head:
+            if h2 != h and l.inl[h2] == s.mark:
+                inner = false
+            end
+        end
+        if not inner:
+            continue
+        end
+        mut ph := g.b_first[h]
+        until ph >= 0 and g.i_op[ph] == OP_PHI:
+            s.head_phi = ph
+            nph := g.i_next[ph]
+            if lsr_iv(g, s, ph) and ds_loop(g, l, s):
+                changed = true
+            end
+            ph = nph
+        end
+    end
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    if changed:
+        remap_all(g)
+        dce(g)
+    end
+end

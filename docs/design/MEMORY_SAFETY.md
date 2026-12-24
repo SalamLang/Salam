@@ -269,6 +269,16 @@ key of a second `Put()` with the same key, and the value it replaces. After `Rem
 `Clear()`, or when a literal is put next to new text, it is E345. `FreeAll()` is no way out
 for a map with numbers, because it would free the numbers as pointers.
 
+The same holds for a map that a function returns, a map passed to a function that only reads it,
+and a map with text keys and number values that a function fills through `m &:`. When such a function puts
+text values into the map it is E345 for the caller, because a second `Put()` with the same key could
+replace a text that the caller does not own. A map whose values are structs with new text is
+E345 too: keep the structs in a list and put their index into the map.
+
+A list or map in a struct field is not freed by the compiler. When some function puts new text into
+that field, `Free()` on it is E345, because the texts stay behind. Free them in a small
+`@trusted` function.
+
 A local list of structs, such as `Vector<Row>` where `Row` has text fields and numbers, is
 freed with those texts when it starts empty, every `Push()` builds the struct in place, and
 the list is only read. Each text field has to get new text or a literal in every `Push()`;
@@ -285,13 +295,34 @@ is declared or returned by a function, and a struct built inside a call, as in
 `show(Row { name = a + b })` or `make(i).Size()`. It is E345 when that is not proven: a function
 returns one of its texts, a text field is set again, the struct is assigned to another local, or
 the function that builds it gives a field new text on one path and borrowed text on another.
-A struct built inside a call whose other arguments have side effects needs its own local. Calls through
-`dyn` or a function value are not followed. A list of structs in a field, which is freed by hand
-with `Free()`, still leaves the texts behind without a message.
+A struct built inside a call whose other arguments have side effects needs its own local.
+
+Structs inside structs are followed by their path, as in `Page { head = Row { name = a + b } }`.
+A struct may also be kept in a local first (`r := Row { ... }`, then `rows.Push(r)`) when it is
+given away once and only read before that. Like a list of texts, a list of structs may be
+filled by a function that takes it as `rows &: Vector<Row>`.
 
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
+
+### Function values and `dyn`
+
+The compiler does not know which function `f(x)` runs when `f` is a value, but it knows the whole
+program. The call can only run a lambda, or a function used as a value, with exactly the type of
+`f`. A method of a `dyn` value can only be a method of a struct that is turned into that `dyn`
+somewhere. What holds for all of them holds for the call:
+
+- new text, a struct with new text or a list that is passed to the call is freed by the caller when
+  all of them only read it. When one of them keeps or returns it, it is E345;
+- the result is freed by the caller when all of them return new text. When only some do, it is
+  E345: put a `str.Clone()` around the literal or the borrowed text;
+- a struct that is turned into a `dyn` value is copied to the heap. That copy is freed when it is
+  kept in a local or built inside a call, and is only read. The new texts of the struct are freed
+  as well when no method of it keeps or returns one, and nothing takes the struct out of the `dyn`
+  value again; otherwise it is E345;
+- a function that returns a lambda with captured values on every path hands their memory to
+  the caller, who frees it when the lambda is only called.
 
 ### Byte buffers
 
@@ -355,19 +386,18 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside structs, in a map whose values are containers or structs, in a map
-  that another function fills through `&:`, and in lists from `std` functions that
-  the compiler does not know, unless the ordinary ownership checks find the leak;
+- text (`str`) in a map whose values are containers, in a struct that is built from a list or stored
+  whole in a field, and in lists from `std` functions that the compiler does not know,
+  unless the ordinary ownership checks find the leak;
 - the new key and the replaced value of a second `Put()` with the same key, in a map that the
   program frees itself with `FreeAll()`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- what a function value or `dyn` method does with a container it is given;
+- `dyn` values and lambdas with captured values that are kept in a list, a map or a field;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
-- a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;
 - other `std` structs that hold raw memory or a handle and have no `Free` method, such as

@@ -389,7 +389,28 @@ end
   `CURRENT_TIMESTAMP` follow the session time zone, while the ORM reads a
   `DATETIME` as UTC: SQL written outside the ORM should use `UTC_TIMESTAMP()`.
 
-- Blob columns come later.
+- A `Vector<u8>` field (also `Vector<u8>?`, or an alias of it) is a
+  blob column:
+
+  | database   | column   | what is stored |
+  | ---------- | -------- | -------------- |
+  | SQLite     | BLOB     | the bytes      |
+  | PostgreSQL | BYTEA    | the bytes      |
+  | MySQL      | LONGBLOB | the bytes      |
+
+  Empty bytes and NULL stay different. A blob cannot be a key, because keys are
+  also page cursors. SQLite and PostgreSQL take `unique` and `index` on a blob
+  (PostgreSQL refuses a value too large for its index at runtime), while on
+  MySQL it is a build error. The check also takes `BLOB` and `MEDIUMBLOB` on
+  MySQL, which hold 64 KB and 16 MB. `diff` does not write a change of a column
+  to or from a blob. In `queries/`, a parameter or result that is a blob column
+  is a `Vector<u8>`, also through `COALESCE`, `MIN` and `MAX`. Another function
+  of a blob, such as `hex(data)`, is read as text.
+
+  `db.Args` takes bytes with `sql.AddBlob`, which copies them, and a row gives
+  them back with `Blob(col)` as a new vector. The ORM never frees these
+  vectors: the bytes of a row belong to the caller, who calls `Free()` on the
+  field when done, or else they stay allocated.
 
 ## 7. Compile time checks
 
@@ -410,6 +431,16 @@ in number order. Then:
 Errors point at the field or at the line of the `.sql` file, and say to run
 `salam migrate diff` when that is the fix. Diagnostic codes are assigned in the
 batch that adds them.
+
+The language server shows the same errors, including those in `.sql` files,
+which are checked again when a `.salam` file is edited or saved. It reads the
+`.sql` files from disk, so unsaved changes in them are not seen. A query is not
+renamed by the editor: change its `-- name:` line and then the calls. A
+generated row type is named after the query, so renaming `Adults` also renames
+`AdultsRow`: update the places that write that type too. The
+editor also refuses a field rename that would leave the project not building,
+which includes a stored field without `@db`, because its column would change.
+Write such a rename by hand, with `was(...)` and `salam migrate diff`.
 
 ## 8. Runtime
 

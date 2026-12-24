@@ -191,9 +191,61 @@ func model_text_now(value: str): bool:
     ret str.Contains(upper, "CURRENT_") or str.Contains(upper, "DATETIME(") or str.Contains(upper, "'")
 end
 
+func model_type_args(type_name: str, base &: str, precision &: int, scale &: int):
+    upper := type_name.Upper()
+    base = upper.Trim()
+    precision = 0
+    scale = 0
+    open := str.Find(upper, "(")
+    close := str.Find(upper, ")")
+    if open < 0 or close <= open:
+        ret
+    end
+    base = str.Substr(upper, 0, open).Trim()
+    inside := str.Substr(upper, open + 1, close - open - 1)
+    comma := str.Find(inside, ",")
+    if comma < 0:
+        precision = conv.ParseIntOr(inside.Trim(), 0) as int
+        ret
+    end
+    precision = conv.ParseIntOr(str.Substr(inside, 0, comma).Trim(), 0) as int
+    scale = conv.ParseIntOr(str.Substr(inside, comma + 1, inside.Len() - comma - 1).Trim(), 0) as int
+end
+
+func model_exact_column(type_name: str): bool:
+    upper := type_name.Upper()
+    ret str.Contains(upper, "NUMERIC") or str.Contains(upper, "DECIMAL") or
+        str.StartsWith(upper, "DEC(") or str.Contains(upper, "UNSIGNED") or
+        (str.StartsWith(upper, "INTEGER(") and str.Contains(upper, ","))
+end
+
+func model_exact_fits(dialect: int, type_name: str, kind: str): bool:
+    mut base := ""
+    mut p0 := 0
+    mut s0 := 0
+    model_type_args(type_name, base, p0, s0)
+    mut precision := 20
+    mut scale := 0
+    decimal := model_decimal(kind, precision, scale)
+    if dialect == sql.SQLITE:
+        ret decimal and str.Equals(base, "INTEGER") and s0 == scale and p0 >= precision and p0 <= 18
+    end
+    if dialect == sql.MYSQL and not decimal:
+        upper := type_name.Upper()
+        ret str.StartsWith(upper, "BIGINT") and str.Contains(upper, "UNSIGNED")
+    end
+    ret model_one_of(base, "NUMERIC|DECIMAL") and s0 == scale and p0 - s0 >= precision - scale
+end
+
 func model_sql_fits(dialect: int, col: sql.Column, kind: str, maxlen: int): bool:
     integer := str.StartsWith(kind, "i")
     textual := str.Equals(kind, "str") or str.Equals(kind, "uuid") or str.Equals(kind, "ulid")
+    if model_is_exact(kind):
+        ret model_exact_fits(dialect, col.type_name, kind)
+    end
+    if dialect == sql.SQLITE and model_exact_column(col.type_name):
+        ret false
+    end
     if dialect == sql.SQLITE:
         if integer or str.Equals(kind, "bool") or str.Equals(kind, "time"):
             ret col.kind == sql.TYPE_INT or col.kind == sql.TYPE_BOOL
@@ -363,7 +415,8 @@ func model_db_columns(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel, t: sql
         end
         col := t.columns.Get(at_i)
         where := m.table + "." + col.name
-        if not model_sql_fits(dialect, col, c.kind, c.maxlen):
+        unstorable := dialect == sql.SQLITE and str.Equals(c.kind, "u64")
+        if not unstorable and not model_sql_fits(dialect, col, c.kind, c.maxlen):
             model_report(
                 s,
                 a,
@@ -388,6 +441,22 @@ func model_db_columns(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel, t: sql
                 c.node,
                 co.Format1(
                     i18.Tr("column '%s' has a default that stores text, and a time is read as a number"),
+                    co.ArgStr(where)
+                )
+            )
+        end
+        mut precision := 0
+        mut scale := 0
+        if dialect == sql.SQLITE and model_decimal(c.kind, precision, scale) and
+            model_text_fraction(col.default_text):
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format1(
+                    i18.Tr("column '%s' has a default that is not a scaled integer"),
                     co.ArgStr(where)
                 )
             )
@@ -581,6 +650,49 @@ func model_mysql_text(s &: Sema, a &: at.Ast, m: SemaModel):
     end
 end
 
+func model_text_fraction(value: str): bool:
+    ret str.Contains(value, ".") or str.Contains(value, "'")
+end
+
+func model_exact_limits(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel):
+    each c in m.columns:
+        mut precision := 0
+        mut scale := 0
+        decimal := model_decimal(c.kind, precision, scale)
+        if not decimal and not str.Equals(c.kind, "u64"):
+            continue
+        end
+        mut message := ""
+        if dialect == sql.SQLITE and not decimal:
+            message = co.Format1(
+                i18.Tr("SQLite has no unsigned 64 bit integer, so field '%s' cannot be a u64"),
+                co.ArgStr(c.field)
+            )
+        else dialect == sql.SQLITE and precision > 18:
+            message = co.Format1(
+                i18.Tr("SQLite keeps at most 18 exact digits; lower the precision of field '%s'"),
+                co.ArgStr(c.field)
+            )
+        else dialect == sql.MYSQL and scale > 30:
+            message = co.Format1(
+                i18.Tr("MySQL keeps at most 30 digits after the point; lower the scale of field '%s'"),
+                co.ArgStr(c.field)
+            )
+        else decimal and c.defaulted:
+            mut text := ""
+            node := model_default_node(a, c.node)
+            if model_text(a, node, text) and not core._vt_decimal(text, precision, scale):
+                message = co.Format1(
+                    i18.Tr("the default of field '%s' is not a decimal of its type"), co.ArgStr(c.field)
+                )
+            end
+        end
+        if message.Len() > 0:
+            model_report(s, a, 466, m, c.node, message)
+        end
+    end
+end
+
 func model_db_check(s &: Sema, a &: at.Ast):
     if s.models.Len() == 0:
         ret
@@ -615,6 +727,7 @@ func model_db_check(s &: Sema, a &: at.Ast):
         if p.dialect == sql.MYSQL:
             model_mysql_text(s, a, m)
         end
+        model_exact_limits(s, a, p.dialect, m)
         tid := model_db_table(p.catalog, m.table)
         if tid < 0:
             model_report(

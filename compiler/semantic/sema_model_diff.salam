@@ -93,7 +93,7 @@ func diff_literal(a &: at.Ast, nid: int): str:
         ret "'" + str.Replace(n.value_str, "'", "''") + "'"
     end
     if n.op == tok.TK_INT:
-        ret str.FromInt(n.value_int as i64)
+        ret conv.FormatUint(n.value_int)
     end
     if n.op == tok.TK_FLOAT:
         ret conv.FormatFloat(n.value_float)
@@ -150,6 +150,7 @@ func model_diff_capture(s &: Sema, a &: at.Ast):
         if t.dialect == sql.MYSQL:
             model_mysql_text(s, a, m)
         end
+        model_exact_limits(s, a, t.dialect, m)
         each k in m.keys:
             t.keys.Push(k.Copy())
         end
@@ -246,6 +247,15 @@ func diff_type(dialect: int, c: DiffColumn): str:
     if str.Equals(c.kind, "blob"):
         ret lite ? "BLOB" : (pg ? "BYTEA" : "LONGBLOB")
     end
+    mut precision := 0
+    mut scale := 0
+    if model_decimal(c.kind, precision, scale):
+        name := lite ? "INTEGER(" : (pg ? "NUMERIC(" : "DECIMAL(")
+        ret name + str.FromInt(precision) + "," + str.FromInt(scale) + ")"
+    end
+    if str.Equals(c.kind, "u64"):
+        ret pg ? "NUMERIC(20,0)" : "BIGINT UNSIGNED"
+    end
     if lite:
         ret "TEXT"
     end
@@ -258,7 +268,20 @@ func diff_type(dialect: int, c: DiffColumn): str:
     ret c.maxlen > 0 ? "VARCHAR(" + str.FromInt(c.maxlen) + ")" : "TEXT"
 end
 
+func diff_decimal(dialect: int, text: str): str:
+    bare := text.Len() >= 2 and text[0] == '\'' ? str.Substr(text, 1, text.Len() - 2) : text
+    if dialect != sql.SQLITE:
+        ret bare.Copy()
+    end
+    ret str.FromInt(conv.ParseIntOr(str.Replace(bare, ".", ""), 0))
+end
+
 func diff_value(dialect: int, c: DiffColumn): str:
+    mut precision := 0
+    mut scale := 0
+    if c.fallback.Len() > 0 and model_decimal(c.kind, precision, scale):
+        ret diff_decimal(dialect, c.fallback)
+    end
     if str.Equals(c.fallback, "TRUE"):
         ret dialect == sql.POSTGRES ? "TRUE" : "1"
     end
@@ -468,6 +491,24 @@ func diff_in_index(t: sql.Table, column: str, names &: Vector<str>, blocked &: b
     end
 end
 
+func diff_widens(dialect: int, type_name: str, kind: str): bool:
+    mut base := ""
+    mut p0 := 0
+    mut s0 := 0
+    model_type_args(type_name, base, p0, s0)
+    mut precision := 20
+    mut scale := 0
+    decimal := model_decimal(kind, precision, scale)
+    if p0 <= 0 or not model_is_exact(kind):
+        ret false
+    end
+    if dialect == sql.SQLITE:
+        ret decimal and str.Equals(base, "INTEGER") and str.Contains(type_name, ",") and
+            s0 == scale and precision >= p0
+    end
+    ret model_one_of(base, "NUMERIC|DECIMAL") and scale >= s0 and precision - scale >= p0 - s0
+end
+
 func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Column):
     d := t.dialect
     fits := model_sql_fits(d, col, c.kind, c.maxlen)
@@ -478,7 +519,9 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
     where := co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name))
     timed := str.Equals(c.kind, "time") or col.kind == sql.TYPE_TIME
     raw := str.Equals(c.kind, "blob") or col.kind == sql.TYPE_BLOB
-    if col.primary or (not fits and (timed or raw)):
+    exact := model_is_exact(c.kind) or model_exact_column(col.type_name)
+    widened := not fits and exact and diff_widens(d, col.type_name, c.kind)
+    if col.primary or (not fits and (timed or raw or (exact and not widened))):
         diff_refuse(p, t.name, where)
         ret
     end
@@ -497,7 +540,8 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
         if value.Len() > 0:
             line += " DEFAULT " + value
         end
-        back := table + " MODIFY COLUMN " + diff_old_column_sql(d, col) + (col.not_null ? "" : " NULL")
+        back := widened ? "" : table + " MODIFY COLUMN " + diff_old_column_sql(d, col) +
+            (col.not_null ? "" : " NULL")
         diff_step(p, line, back)
         ret
     end
@@ -505,7 +549,7 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
         diff_step(
             p,
             table + " ALTER COLUMN " + name + " TYPE " + diff_type(d, c),
-            table + " ALTER COLUMN " + name + " TYPE " + col.type_name
+            widened ? "" : table + " ALTER COLUMN " + name + " TYPE " + col.type_name
         )
     end
     if nulls:

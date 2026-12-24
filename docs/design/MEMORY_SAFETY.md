@@ -324,6 +324,29 @@ somewhere. What holds for all of them holds for the call:
 - a function that returns a lambda with captured values on every path hands their memory to
   the caller, who frees it when the lambda is only called.
 
+A `dyn` value owns its heap copy like a list owns its elements, wherever it is kept
+(`compiler/semantic/sema_dyn.salam`). In a list, a map, a field, a variable that gets a new
+value or a function result it has to be freed with `d.Free()`, returned, stored or moved, or
+it is E496. Handing the same `dyn` value to two places, or freeing it twice, is E492.
+`d.Free()` frees the copy and not the lists inside the struct, so a new struct that owns a
+list cannot become a `dyn` value directly: that is E496 too.
+
+A local list of `dyn` values or of lambdas that is only filled with new ones and then read is
+freed with everything in it, also when a function returns the list. A lambda with captured
+values that is kept anywhere else has no `Free()`, so nobody could free it: that is E496.
+
+### Values without a name
+
+A new list, map or struct with one of them that is only read inside a call, as in
+`size(fill())`, is freed after the call. Where the compiler cannot insert that free, or where
+nothing uses the value at all, it is E496. `try f()` counts like `f()`: a dropped result is
+E496, and so is a local that is alive when a later `try` leaves the function.
+
+The value of a `match` is what its arms give. An arm that names a stored value shares its
+memory, so that value may not be freed while the result is used (E492). When one arm makes a
+new value and another shares a stored one, nobody can say whether to free the result: that is
+E492 as well, and the second arm needs a `Copy()`.
+
 ### Byte buffers
 
 `compress.ByteBuf` holds a raw pointer, so strict mode follows it like a `Vector`:
@@ -395,7 +418,6 @@ Not checked yet, so a program that strict mode accepts can still have these:
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- `dyn` values and lambdas with captured values that are kept in a list, a map or a field;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;

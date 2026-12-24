@@ -1,0 +1,177 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include i18 "../i18n.salam"
+
+// What a 'match' used as a value gives: the last line of every arm. An arm that
+// names a stored value, or a part of the matched value, only shares it.
+
+func mt_value(a &: at.Ast, e: int): bool:
+    n := at.At(a, e)
+    ret n.kind == at.AST_MATCH and n.match_is_expr and not n.synthetic
+end
+
+// The value that this arm gives, 0 when it leaves in another way.
+func mt_yield(a &: at.Ast, arm: int): int:
+    blk := arm == 0 ? 0 : at.At(a, arm).b
+    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or at.ChildCount(a, blk) == 0:
+        ret 0
+    end
+    last := at.Child(a, blk, at.ChildCount(a, blk) - 1)
+    k := at.KindOf(a, last)
+    ret k == at.AST_EXPR_STMT or k == at.AST_RETURN ? at.At(a, last).a : 0
+end
+
+func mt_names(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    k := at.KindOf(a, nid)
+    if (k == at.AST_IDENTIFIER or k == at.AST_PARAM or k == at.AST_VARIANT_UNWRAP) and
+        str.Equals(at.At(a, nid).name, name):
+        ret true
+    end
+    if mt_names(a, at.At(a, nid).a, name):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if mt_names(a, at.Child(a, nid, i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+// The declaration of the name that the arm gives, when it is a local of the arm.
+func mt_local(v &: Vf, a &: at.Ast, arm: int, y: int): int:
+    e := vl_bare(a, y)
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not v.pos.Has(arm):
+        ret 0
+    end
+    d := vf_decl_of(v, a, at.At(a, e).name, e)
+    ret d != 0 and at.KindOf(a, d) == at.AST_VAR_DECL and v.pos.Get(d) > v.pos.Get(arm) ? d : 0
+end
+
+// Where the value of the arm comes from: a local of the arm hands on what it
+// was made from, and a name that the pattern binds is a part of the matched value.
+func mt_source(v &: Vf, a &: at.Ast, m: int, arm: int, y: int): int:
+    own := mt_local(v, a, arm, y)
+    if own != 0:
+        ret at.At(a, own).a
+    end
+    mut e := vl_bare(a, y)
+    until e != 0 and at.KindOf(a, e) == at.AST_MEMBER:
+        e = at.At(a, e).a
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret y
+    end
+    repeat at.ChildCount(a, arm) in i:
+        if mt_names(a, at.Child(a, arm, i), at.At(a, e).name):
+            ret at.At(a, m).a
+        end
+    end
+    ret y
+end
+
+func mt_borrows(s &: Sema, v &: Vf, a &: at.Ast, m: int): bool:
+    repeat at.ChildCount(a, m) in i:
+        y := mt_yield(a, at.Child(a, m, i))
+        if y != 0 and vf_borrows(s, v, a, mt_source(v, a, m, at.Child(a, m, i), y)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func mt_roots(s &: Sema, v &: Vf, a &: at.Ast, m: int, out &: Vector<str>, depth: int):
+    repeat at.ChildCount(a, m) in i:
+        y := mt_yield(a, at.Child(a, m, i))
+        from := y == 0 ? 0 : mt_source(v, a, m, at.Child(a, m, i), y)
+        if from != 0 and vf_borrows(s, v, a, from):
+            vf_roots(s, v, a, from, out, depth + 1)
+        end
+    end
+end
+
+func mt_makes(s &: Sema, v &: Vf, a &: at.Ast, m: int): bool:
+    repeat at.ChildCount(a, m) in i:
+        y := mt_yield(a, at.Child(a, m, i))
+        if y == 0:
+            continue
+        end
+        from := mt_source(v, a, m, at.Child(a, m, i), y)
+        own := mt_local(v, a, at.Child(a, m, i), y) != 0 and sl_owns(s, a, y)
+        if tl_makes(s, v, a, from) or own and not vf_borrows(s, v, a, from):
+            ret true
+        end
+    end
+    ret false
+end
+
+// One arm makes a new value and another arm shares a stored one, so nobody
+// can say whether the result must be freed.
+func mt_mixed(s &: Sema, v &: Vf, a &: at.Ast, m: int):
+    if not mt_borrows(s, v, a, m) or not mt_makes(s, v, a, m):
+        ret
+    end
+    repeat at.ChildCount(a, m) in i:
+        y := mt_yield(a, at.Child(a, m, i))
+        if y == 0 or not vf_borrows(s, v, a, mt_source(v, a, m, at.Child(a, m, i), y)):
+            continue
+        end
+        vf_diag(
+            s, v, a, VF_STALE_CODE, y,
+            i18.Tr("this arm shares a stored value, but another arm makes a new one, so nobody knows what to free"),
+            i18.Tr("take a copy with 'Copy()' in this arm")
+        )
+        ret
+    end
+end
+
+// Every arm starts from the same state, and after the 'match' a place is still
+// owed when one arm leaves it so.
+func mt_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, m: int, gives: bool):
+    vl_walk(s, v, l, a, st, at.At(a, m).a, false)
+    mut all := Vector {} as Vector<bool>
+    repeat st.Len():
+        all.Push(false)
+    end
+    repeat at.ChildCount(a, m) in i:
+        arm := at.Child(a, m, i)
+        blk := arm == 0 ? 0 : at.At(a, arm).b
+        mut one := st.Copy()
+        if arm != 0:
+            vl_walk(s, v, l, a, one, at.At(a, arm).c, false)
+        end
+        y := mt_yield(a, arm)
+        n := blk == 0 ? 0 : at.ChildCount(a, blk)
+        repeat n in j:
+            whole := y != 0 and j == n - 1
+            vl_walk(s, v, l, a, one, whole ? y : at.Child(a, blk, j), whole and (gives or mt_local(v, a, arm, y) != 0))
+        end
+        _j := vl_join(all, one)
+        one.Free()
+    end
+    repeat st.Len() in k:
+        st.Set(k, all.Get(k))
+    end
+    all.Free()
+end

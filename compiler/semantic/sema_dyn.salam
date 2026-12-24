@@ -1,0 +1,950 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include i18 "../i18n.salam"
+
+// A dyn value owns a copy of its struct on the heap, and 'd.free()' frees
+// that copy. The flow checks of sema_release follow it like a list. This file
+// says where a new copy is made, and finds the copies that nothing can free.
+
+const DY_LOST := "keep it in a variable of its own and only read that variable, then the compiler frees it"
+const DY_FULL := "keep the struct in a variable that lives longer, turn that variable into the dyn value, and free what the struct owns after the last use"
+
+// The elements themselves are the blocks to free, and not texts in a field.
+pub const DY_ITEMS := "@"
+const DY_CAUGHT := "keep the lambda in a variable that is only called, or push it into a local list that is only read, then the compiler frees them; a lambda without captured values has nothing to free"
+
+mut g_dy_builds := HashMap {} as HashMap<int, bool>
+
+func dy_is(ts: str): bool:
+    ret str.StartsWith(ts, "dyn ") and not str.EndsWith(ts, "*") and not str.EndsWith(ts, "]")
+end
+
+// A struct that is turned into a dyn value here.
+func dy_box(a &: at.Ast, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_CAST or not dy_is(at.At(a, e).type_str):
+        ret false
+    end
+    x := at.At(a, e).a
+    ret x != 0 and not str.StartsWith(at.At(a, x).type_str, "dyn ")
+end
+
+// The value is a new copy, on one of its paths at least.
+func dy_makes(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    if e == 0 or not dy_is(at.At(a, e).type_str):
+        ret false
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_TERNARY:
+        ret dy_makes(s, v, a, n.b) or dy_makes(s, v, a, n.c)
+    end
+    if n.kind == at.AST_CAST and not dy_box(a, e):
+        ret dy_makes(s, v, a, n.a)
+    end
+    call := tl_try_call(v, a, e)
+    if call != 0 or n.kind == at.AST_CALL:
+        ret dy_call_makes(s, v, a, call != 0 ? call : e)
+    end
+    ret dy_box(a, e)
+end
+
+func dy_call_makes(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    first := su_dyn_first(s, e)
+    if first >= 0:
+        mut hit := false
+        mut i := first
+        until i >= 0 and not hit:
+            hit = dy_builds(s, a, s.dyn_impl.Get(i))
+            i = s.dyn_prev.Get(i)
+        end
+        ret hit
+    end
+    d := su_call_decl(s, e)
+    if d != 0 and at.At(a, d).a != 0:
+        ret dy_builds(s, a, d)
+    end
+    ret not vf_borrows(s, v, a, e)
+end
+
+// Some 'ret' of the function gives back a new dyn value.
+func dy_builds(s &: Sema, a &: at.Ast, d: int): bool:
+    if g_dy_builds.Has(d):
+        ret g_dy_builds.Get(d)
+    end
+    g_dy_builds.Put(d, false)
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut hit := false
+    repeat w.order.Len() in i:
+        r := w.order.Get(i)
+        if hit or at.KindOf(a, r) != at.AST_RETURN or w.lamb.Get(i) != 0:
+            continue
+        end
+        mut x := at.At(a, d).is_throws ? su_ret_payload(a, at.At(a, r).a) : at.At(a, r).a
+        repeat 6:
+            if x == 0 or at.KindOf(a, x) != at.AST_IDENTIFIER:
+                break
+            end
+            from := vf_decl_of(w, a, at.At(a, x).name, x)
+            x = from != 0 and at.KindOf(a, from) == at.AST_VAR_DECL ? at.At(a, from).a : 0
+        end
+        hit = x != 0 and dy_makes(s, w, a, x)
+    end
+    vf_free(w)
+    g_dy_builds.Put(d, hit)
+    ret hit
+end
+
+// A call of a known function that returns a new dyn value on every path.
+func dy_new(s &: Sema, a &: at.Ast, e: int, depth: int): bool:
+    if fv_box(s, a, e):
+        ret true
+    end
+    if not g_fv_on or depth > 4 or e == 0 or at.KindOf(a, e) != at.AST_CALL or
+        not dy_is(at.At(a, e).type_str) or pkg_in_stdlib(s.file):
+        ret false
+    end
+    d := su_call_decl(s, e)
+    if su_fn_idx(s, d) < 0 or not vl_user_fn(a, d) or at.At(a, d).is_throws:
+        ret false
+    end
+    body := at.At(a, d).a
+    mut pm := HashMap {} as HashMap<int, int>
+    mut rets := Vector {} as Vector<int>
+    mut decls := Vector {} as Vector<int>
+    su_par_build(a, body, 0, pm)
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := rets.Len() > 0
+    each r in rets:
+        if su_in_lambda(a, pm, r):
+            continue
+        end
+        mut x := at.At(a, r).a
+        if x != 0 and at.KindOf(a, x) == at.AST_IDENTIFIER:
+            decls.Clear()
+            su_decls_named(a, body, at.At(a, x).name, decls)
+            one := decls.Len() == 1 and at.KindOf(a, decls.Get(0)) == at.AST_VAR_DECL and
+                not at.At(a, decls.Get(0)).is_mut
+            x = one ? at.At(a, decls.Get(0)).a : 0
+        end
+        ok = ok and x != 0 and (dy_box(a, x) or dy_new(s, a, x, depth + 1))
+    end
+    decls.Free()
+    rets.Free()
+    pm.Free()
+    ret ok
+end
+
+func dy_bare(a &: at.Ast, e: int): int:
+    mut x := e
+    until x != 0 and at.KindOf(a, x) == at.AST_CAST:
+        x = at.At(a, x).a
+    end
+    ret x
+end
+
+// The default value of a field, or 0.
+func dy_default(s &: Sema, a &: at.Ast, ts: str, field: str): int:
+    sym := vl_struct_sym(s, ts)
+    decl := sym == 0 ? 0 : sym_at(s, sym).decl
+    repeat decl == 0 ? 0 : at.ChildCount(a, decl) in i:
+        c := at.Child(a, decl, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_FIELD and str.Equals(at.At(a, c).name, field):
+            ret at.At(a, c).a
+        end
+    end
+    ret 0
+end
+
+// The field at 'tail' of a new struct holds a dyn value: it is given in the
+// literal, or it is left out and gets the default of the field.
+func dy_field_given(s &: Sema, a &: at.Ast, lit: int, tail: str, ts: str): bool:
+    if not dy_is(ts):
+        ret vl_field_given(a, lit, tail)
+    end
+    mut e := dy_bare(a, lit)
+    parts := str.Split(tail, ".")
+    mut known := true
+    each p in parts:
+        if str.Len(p) == 0 or not known:
+            continue
+        end
+        if at.KindOf(a, e) != at.AST_STRUCT_LIT:
+            known = false
+            continue
+        end
+        of := at.At(a, e).type_str
+        mut next := 0
+        repeat at.ChildCount(a, e) in i:
+            c := at.Child(a, e, i)
+            if c != 0 and at.KindOf(a, c) == at.AST_FIELD_INIT and str.Equals(at.At(a, c).name, p):
+                next = at.At(a, c).a
+            end
+        end
+        if next == 0:
+            next = dy_default(s, a, of, p)
+        end
+        e = dy_bare(a, next)
+        if e == 0:
+            ret false
+        end
+    end
+    ret not (at.KindOf(a, e) == at.AST_LITERAL and at.At(a, e).op == tok.TK_KW_NULL)
+end
+
+// No method that a dyn value of this struct can run changes the size of what
+// the struct owns, or frees it: the copy and the struct share that memory.
+func dy_calm(s &: Sema, a &: at.Ast, ts: str): bool:
+    mut ok := true
+    each d in s.dyn_impl:
+        fi := su_fn_idx(s, d)
+        if not ok or fi < 0 or at.At(a, d).a == 0:
+            continue
+        end
+        mut owns := Vector {} as Vector<int>
+        su_collect_kind(a, at.At(a, d).a, at.AST_THIS, owns)
+        own_ts := owns.Len() > 0 ? at.At(a, owns.Get(0)).type_str : ""
+        owns.Free()
+        if str.Equals(own_ts, ts) or str.Equals(own_ts, ts + "*"):
+            ok = not su_flag(s.sp_grow, s, fi, 0) and not su_flag(s.sp_free, s, fi, 0)
+        end
+    end
+    ret ok
+end
+
+func dy_frees(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    m := su_parent(pm, r)
+    ret m != 0 and at.KindOf(a, m) == at.AST_MEMBER and at.At(a, m).a == r and
+        str.Equals(su_method_key(at.At(a, m).name), "free")
+end
+
+// The dyn value stays in its block: it is only read there, or freed.
+func dy_stays(s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, box: int): bool:
+    p := vf_parent(v, box)
+    k := p == 0 ? 0 : at.KindOf(a, p)
+    if k == at.AST_CALL:
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == box:
+                ret su_arg_effect(s, a, p, i + 1) == SU_READ
+            end
+        end
+        ret false
+    end
+    if k != at.AST_VAR_DECL or at.At(a, p).is_mut:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, vf_block_of(v, a, p), at.At(a, p).name, refs)
+    mut ok := true
+    each r in refs:
+        ok = ok and not su_in_lambda(a, pm, r) and (dy_frees(a, pm, r) or su_classify(s, a, pm, r) == SU_READ)
+    end
+    refs.Free()
+    ret ok
+end
+
+func dy_empty(s &: Sema, a &: at.Ast, x: int, ts: str): bool:
+    if at.KindOf(a, x) != at.AST_STRUCT_LIT:
+        ret false
+    end
+    mut l := Vl {}
+    vl_add_all(s, l, a, 0, "", ts)
+    mut none := true
+    repeat l.paths.Len() in i:
+        none = none and not dy_field_given(s, a, x, l.paths.Get(i), l.tys.Get(i))
+    end
+    vl_free(l)
+    ret none
+end
+
+// The struct behind the dyn value owns lists, maps or other dyn values.
+func dy_full(s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, box: int):
+    x := dy_bare(a, box)
+    ts := at.At(a, x).type_str
+    if str.Len(vl_type_paths(s, a, ts)) == 0:
+        ret
+    end
+    k := at.KindOf(a, x)
+    held := (k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_THIS) and dy_stays(s, v, a, pm, box)
+    if dy_calm(s, a, ts) and (held or dy_empty(s, a, x, ts)):
+        ret
+    end
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_LEAK_CODE,
+        box,
+        co.Format1(
+            i18.Tr("'%s' owns memory, and the dyn value that is made from it here cannot free that memory"),
+            co.ArgStr(ts)
+        ),
+        i18.Tr(DY_FULL)
+    )
+end
+
+// 'try f()' takes the result of the call from a hidden local.
+func tl_try_call(v &: Vf, a &: at.Ast, e: int): int:
+    if e == 0 or at.KindOf(a, e) != at.AST_MATCH or not at.At(a, e).synthetic:
+        ret 0
+    end
+    from := at.At(a, e).a
+    if at.KindOf(a, from) != at.AST_IDENTIFIER or not str.StartsWith(at.At(a, from).name, "__tt"):
+        ret 0
+    end
+    d := vf_decl_of(v, a, at.At(a, from).name, from)
+    ret d == 0 or at.KindOf(a, at.At(a, d).a) != at.AST_CALL ? 0 : at.At(a, d).a
+end
+
+// The value of a 'try ... catch' with a fallback value: the call that can throw.
+func tl_fallback(v &: Vf, a &: at.Ast, e: int): int:
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not str.StartsWith(at.At(a, e).name, "__tv"):
+        ret 0
+    end
+    each n in v.order:
+        if at.KindOf(a, n) != at.AST_ASSIGN or at.At(a, n).b == 0 or at.At(a, n).a == e or
+            not str.Equals(vf_path(a, at.At(a, n).a), at.At(a, e).name):
+            continue
+        end
+        from := at.At(a, n).b
+        d := at.KindOf(a, from) == at.AST_IDENTIFIER ? vf_decl_of(v, a, at.At(a, from).name, from) : 0
+        ret d == 0 ? 0 : at.At(a, d).a
+    end
+    ret 0
+end
+
+// The expression makes a new value that owns a list, a map or a dyn value.
+func tl_makes(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    if e == 0:
+        ret false
+    end
+    n := at.At(a, e)
+    if dy_is(n.type_str):
+        ret dy_makes(s, v, a, e)
+    end
+    if vf_scalar(s, n.type_str) or str.Len(vl_type_paths(s, a, n.type_str)) == 0:
+        ret false
+    end
+    if n.kind == at.AST_CAST:
+        ret tl_makes(s, v, a, n.a)
+    end
+    if n.kind == at.AST_CALL:
+        ret not vf_borrows(s, v, a, e)
+    end
+    if n.kind == at.AST_STRUCT_LIT:
+        repeat at.ChildCount(a, e) in i:
+            c := at.Child(a, e, i)
+            if c != 0 and at.KindOf(a, c) == at.AST_FIELD_INIT and tl_makes(s, v, a, at.At(a, c).a):
+                ret true
+            end
+        end
+        ret false
+    end
+    if n.kind == at.AST_TERNARY:
+        ret tl_makes(s, v, a, n.b) or tl_makes(s, v, a, n.c)
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        ret tl_makes(s, v, a, tl_fallback(v, a, e))
+    end
+    if mt_value(a, e):
+        ret mt_makes(s, v, a, e)
+    end
+    call := tl_try_call(v, a, e)
+    ret call != 0 and not vf_borrows(s, v, a, call)
+end
+
+// The only thing the value owns is the field that 'm' reads from it.
+func tl_only_part(s &: Sema, a &: at.Ast, e: int, m: int): bool:
+    up := vl_type_paths(s, a, at.At(a, e).type_str)
+    ret str.Equals(up, "." + at.At(a, m).name) or str.StartsWith(up, "." + at.At(a, m).name + ".") and
+        not str.Contains(up, ",")
+end
+
+// Nothing keeps the new value, so nothing can free it.
+func dy_lost(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    p := vf_parent(v, e)
+    if p == 0:
+        ret false
+    end
+    n := at.At(a, p)
+    if n.kind == at.AST_TERNARY and n.a != e or n.kind == at.AST_CAST:
+        ret not dy_box(a, p) and dy_lost(s, v, a, p)
+    end
+    if n.kind == at.AST_VAR_DECL:
+        if str.StartsWith(n.name, "__ea") or str.StartsWith(n.name, "__arg") or str.StartsWith(n.name, "__discard"):
+            ret not dy_local_freed(v, a, p)
+        end
+        ret str.StartsWith(n.name, "_") and not str.StartsWith(n.name, "__")
+    end
+    if n.kind == at.AST_EXPR_STMT or n.kind == at.AST_BLOCK or n.kind == at.AST_ARRAY_LIT and dy_is(at.At(a, e).type_str):
+        ret true
+    end
+    if (n.kind == at.AST_INDEX or n.kind == at.AST_EACH) and n.a == e:
+        ret true
+    end
+    if n.kind == at.AST_MEMBER:
+        call := vf_parent(v, p)
+        if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).a != p:
+            ret tl_only_part(s, a, e, p) ? dy_lost(s, v, a, p) : true
+        end
+        ret not str.StartsWith(su_method_key(n.name), "free") and
+            (dy_is(at.At(a, e).type_str) or vf_effect(s, a, call, 0) == VF_READ)
+    end
+    if n.kind == at.AST_CALL and not dy_box(a, e):
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == e:
+                ret su_arg_effect(s, a, p, i + 1) == SU_READ
+            end
+        end
+    end
+    ret false
+end
+
+// The compiler frees the elements of the list 'name' that 'use' is.
+func dy_list_freed(v &: Vf, a &: at.Ast, use: int): bool:
+    name := vf_path(a, use)
+    d := vf_decl_of(v, a, name, use)
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_EXPR_STMT and str.Equals(at.At(a, n).name, SF_MARK_ITEMS) and
+            str.StartsWith(at.At(a, n).value_str, DY_ITEMS) and str.Equals(vf_path(a, at.At(a, n).a), name) and
+            d != 0 and vf_decl_of(v, a, name, n) == d:
+            ret true
+        end
+    end
+    ret false
+end
+
+// The name that a free of the compiler frees.
+func tl_freed_path(a &: at.Ast, mark: int): str:
+    e := at.At(a, mark).a
+    if str.Equals(at.At(a, mark).name, SF_MARK_BOX) and at.KindOf(a, e) == at.AST_CALL:
+        ret vf_path(a, at.At(a, at.At(a, e).a).a)
+    end
+    ret vf_path(a, e)
+end
+
+func dy_local_freed(v &: Vf, a &: at.Ast, d: int): bool:
+    name := at.At(a, d).name
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_EXPR_STMT and str.StartsWith(at.At(a, n).name, SF_MARK) and
+            str.Equals(tl_freed_path(a, n), name) and vf_decl_of(v, a, name, n) == d:
+            ret true
+        end
+    end
+    ret false
+end
+
+// The captured values of a new lambda are kept in a place that nobody frees.
+func dy_caught(s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
+    p := vf_parent(v, e)
+    n := at.At(a, p)
+    if n.kind == at.AST_CAST or (n.kind == at.AST_TERNARY and n.a != e):
+        ret true
+    end
+    if n.kind == at.AST_RETURN:
+        lam := v.lamb.Get(v.pos.Get(p))
+        ret lam == 0 and not dy_gives_closure(s, a, v.fnid)
+    end
+    if n.kind == at.AST_VAR_DECL:
+        if n.is_mut:
+            ret true
+        end
+        if dy_local_freed(v, a, p):
+            ret false
+        end
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, vf_block_of(v, a, p), n.name, refs)
+        mut lost := true
+        each r in refs:
+            q := su_parent(pm, r)
+            if q != 0 and (at.KindOf(a, q) == at.AST_RETURN or (at.KindOf(a, q) == at.AST_CALL and
+                at.At(a, q).a != r)):
+                lost = lost and dy_given(s, v, a, q, r)
+            end
+        end
+        refs.Free()
+        ret lost
+    end
+    if n.kind == at.AST_CALL:
+        ret n.a == e or dy_given(s, v, a, p, e)
+    end
+    ret n.kind == at.AST_FIELD_INIT or n.kind == at.AST_ARRAY_LIT or n.kind == at.AST_ASSIGN or
+        n.kind == at.AST_STRUCT_LIT or n.kind == at.AST_EXPR_STMT or n.kind == at.AST_BLOCK
+end
+
+// The new lambda 'e' goes to a call or is returned, and is lost there.
+func dy_given(s &: Sema, v &: Vf, a &: at.Ast, call: int, e: int): bool:
+    if at.KindOf(a, call) == at.AST_RETURN:
+        ret not dy_gives_closure(s, a, v.fnid)
+    end
+    recv := vf_receiver(s, a, call)
+    if recv != 0 and ow_is_container(at.At(a, recv).type_str):
+        ret not dy_list_freed(v, a, recv) and not (str.Equals(vf_method(a, call), "push") and
+            at.KindOf(a, recv) == at.AST_IDENTIFIER and dy_returned(a, v, recv) and dy_gives_list(s, a, v.fnid))
+    end
+    d := su_call_decl(s, call)
+    if d == 0 or hd_std(a, d):
+        ret false
+    end
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == e:
+            ret su_arg_effect(s, a, call, i + 1) != SU_READ
+        end
+    end
+    ret false
+end
+
+func dy_returned(a &: at.Ast, v &: Vf, use: int): bool:
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_RETURN and str.Equals(vf_path(a, at.At(a, n).a), at.At(a, use).name):
+            ret true
+        end
+    end
+    ret false
+end
+
+// A list of new lambdas that a call gave back, and that is not freed here.
+func dy_list_lost(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    if at.KindOf(a, e) != at.AST_CALL or not dy_list_call(s, a, e) or
+        dy_is(vl_elem_ts(s, at.At(a, e).type_str)):
+        ret false
+    end
+    p := vf_parent(v, e)
+    ret at.KindOf(a, p) != at.AST_VAR_DECL or not dy_local_freed(v, a, p)
+end
+
+// The function returns a new lambda with captured values on every path.
+func dy_gives_closure(s &: Sema, a &: at.Ast, d: int): bool:
+    mut pm := HashMap {} as HashMap<int, int>
+    mut rets := Vector {} as Vector<int>
+    su_par_build(a, at.At(a, d).a, 0, pm)
+    su_collect_kind(a, at.At(a, d).a, at.AST_RETURN, rets)
+    mut ok := true
+    each r in rets:
+        ok = ok and (su_in_lambda(a, pm, r) or dy_closure(s, a, at.At(a, r).a))
+    end
+    rets.Free()
+    pm.Free()
+    ret ok
+end
+
+// The dyn value in 'e' gets another owner here, or is freed.
+func dy_taken(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
+    p := vf_parent(v, e)
+    if p == 0:
+        ret false
+    end
+    n := at.At(a, p)
+    if n.kind == at.AST_CAST and dy_is(n.type_str) or n.kind == at.AST_TERNARY and n.a != e:
+        ret dy_taken(s, v, a, p)
+    end
+    if n.kind == at.AST_VAR_DECL:
+        ret at.KindOf(a, e) == at.AST_IDENTIFIER and not str.StartsWith(n.name, "__")
+    end
+    if n.kind == at.AST_ASSIGN:
+        ret n.b == e
+    end
+    if n.kind == at.AST_FIELD_INIT or n.kind == at.AST_RETURN:
+        ret true
+    end
+    if n.kind == at.AST_MEMBER:
+        call := vf_parent(v, p)
+        ret call != 0 and at.KindOf(a, call) == at.AST_CALL and at.At(a, call).a == p and
+            str.Equals(su_method_key(n.name), "free")
+    end
+    if n.kind == at.AST_CALL and n.a != e:
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == e:
+                ret su_arg_effect(s, a, p, i + 1) != SU_READ and not dy_param(s, a, p, e, false, 0)
+            end
+        end
+    end
+    ret false
+end
+
+// The program can pass 'x' and then reach 'y', which comes later in the source.
+func dy_meets(v &: Vf, a &: at.Ast, x: int, y: int): bool:
+    mut cur := x
+    mut p := vf_parent(v, x)
+    until p != 0:
+        inside := v.pos.Get(y) > v.pos.Get(p) and v.pos.Get(y) <= v.fin.Get(v.pos.Get(p))
+        k := at.KindOf(a, p)
+        if inside:
+            if k == at.AST_IF or k == at.AST_TERNARY or k == at.AST_MATCH or k == at.AST_SWITCH:
+                ret at.At(a, p).a == cur
+            end
+            ret true
+        end
+        if k == at.AST_RETURN or k == at.AST_THROW:
+            ret false
+        end
+        if k == at.AST_BLOCK and at.ChildCount(a, p) > 0:
+            last := at.KindOf(a, at.Child(a, p, at.ChildCount(a, p) - 1))
+            if last == at.AST_RETURN or last == at.AST_THROW or last == at.AST_BREAK or last == at.AST_CONTINUE:
+                ret false
+            end
+        end
+        cur = p
+        p = vf_parent(v, p)
+    end
+    ret true
+end
+
+// The path gets a new value between the two places.
+func dy_renewed(v &: Vf, a &: at.Ast, path: str, from: int, last: int): bool:
+    mut i := from
+    until i < last:
+        n := v.order.Get(i)
+        if at.KindOf(a, n) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, n).a), path):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+// A loop runs the place again with the same value.
+func dy_again(v &: Vf, a &: at.Ast, path: str, use: int, d: int): bool:
+    from := d == 0 ? 0 : v.pos.Get(d)
+    mut p := vf_parent(v, use)
+    until p != 0 and v.pos.Get(p) > from:
+        k := at.KindOf(a, p)
+        if k == at.AST_RETURN or k == at.AST_THROW:
+            ret false
+        end
+        if k == at.AST_BLOCK and at.ChildCount(a, p) > 0:
+            last := at.KindOf(a, at.Child(a, p, at.ChildCount(a, p) - 1))
+            if last == at.AST_RETURN or last == at.AST_THROW or last == at.AST_BREAK:
+                ret false
+            end
+        end
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            ret not dy_renewed(v, a, path, v.pos.Get(p), v.fin.Get(v.pos.Get(p)) + 1)
+        end
+        p = vf_parent(v, p)
+    end
+    ret false
+end
+
+func dy_twice(s &: Sema, v &: Vf, a &: at.Ast):
+    mut takes := Vector {} as Vector<int>
+    each nid in v.order:
+        k := at.KindOf(a, nid)
+        if (k == at.AST_IDENTIFIER or k == at.AST_MEMBER) and dy_is(at.At(a, nid).type_str) and
+            str.Len(vf_path(a, nid)) > 0 and dy_taken(s, v, a, nid):
+            takes.Push(nid)
+        end
+    end
+    each i, t in takes:
+        path := vf_path(a, t)
+        root := hd_root(a, t)
+        d := vf_decl_of(v, a, root, t)
+        mut bad := (d != 0 or vf_param(v, a, root)) and at.KindOf(a, t) == at.AST_IDENTIFIER and
+            dy_again(v, a, path, t, d)
+        repeat i in j:
+            u := takes.Get(j)
+            if not bad and str.Equals(vf_path(a, u), path) and vf_decl_of(v, a, root, u) == d and
+                v.lamb.Get(v.pos.Get(u)) == v.lamb.Get(v.pos.Get(t)) and dy_meets(v, a, u, t) and
+                not dy_renewed(v, a, path, v.pos.Get(u), v.pos.Get(t)):
+                bad = true
+            end
+        end
+        if bad:
+            vf_diag(
+                s, v, a, VF_STALE_CODE, t,
+                co.Format1(i18.Tr("'%s' is handed over or freed twice, so the same memory can be freed twice"), co.ArgStr(path)),
+                co.Format1(i18.Tr("hand over '%s.DeepCopy()' in one of the two places"), co.ArgStr(path))
+            )
+        end
+    end
+    takes.Free()
+end
+
+func dy_check(s &: Sema, v &: Vf, a &: at.Ast):
+    mut pm := HashMap {} as HashMap<int, int>
+    mut built := false
+    dy_twice(s, v, a)
+    each nid in v.order:
+        k := at.KindOf(a, nid)
+        gives := dy_list_lost(s, v, a, nid)
+        if gives or (k == at.AST_LAMBDA or k == at.AST_CALL) and dy_closure(s, a, nid):
+            if not built:
+                su_par_build(a, v.body, 0, pm)
+                built = true
+            end
+            if gives or dy_caught(s, v, a, pm, nid):
+                vf_diag(
+                    s, v, a, VF_LEAK_CODE, nid, i18.Tr("the values that this lambda captured are never freed"),
+                    i18.Tr(DY_CAUGHT)
+                )
+            end
+            continue
+        end
+        if mt_value(a, nid):
+            mt_mixed(s, v, a, nid)
+        end
+        if (k != at.AST_CAST and k != at.AST_CALL and k != at.AST_MATCH and k != at.AST_STRUCT_LIT and
+            tl_fallback(v, a, nid) == 0) or not tl_makes(s, v, a, nid):
+            continue
+        end
+        if not built:
+            su_par_build(a, v.body, 0, pm)
+            built = true
+        end
+        if dy_box(a, nid):
+            dy_full(s, v, a, pm, nid)
+        else k == at.AST_CAST:
+            continue
+        end
+        if at.KindOf(a, vf_parent(v, nid)) != at.AST_FIELD_INIT and dy_lost(s, v, a, nid):
+            vf_diag(
+                s, v, a, VF_LEAK_CODE, nid, i18.Tr("the memory of the value that is made here is never freed"),
+                i18.Tr(DY_LOST)
+            )
+        end
+    end
+    pm.Free()
+end
+
+// Every use of the parameter that gets 'r' only reads it.
+func dy_param(s &: Sema, a &: at.Ast, call: int, r: int, list: bool, depth: int): bool:
+    d := su_call_decl(s, call)
+    if depth > 4 or d == 0 or at.KindOf(a, at.At(a, d).a) != at.AST_BLOCK:
+        ret false
+    end
+    mut slot := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            slot = i + 1
+        end
+    end
+    p := slot < 1 ? 0 : vl_param(a, d, slot)
+    if p == 0:
+        ret false
+    end
+    body := at.At(a, d).a
+    mut decls := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    mut pm := HashMap {} as HashMap<int, int>
+    su_decls_named(a, body, at.At(a, p).name, decls)
+    mut ok := decls.Len() == 0
+    if ok:
+        su_par_build(a, body, 0, pm)
+        su_collect_refs(a, body, at.At(a, p).name, refs)
+    end
+    each one in refs:
+        ok = ok and (list ? dy_list_read(s, a, pm, one, depth + 1) : dy_item_read(s, a, pm, one, depth + 1))
+    end
+    pm.Free()
+    refs.Free()
+    decls.Free()
+    ret ok
+end
+
+// An element that is only used here: called, or passed on to code that only
+// uses it. It is not freed, kept or returned.
+func dy_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: int): bool:
+    p := su_parent(pm, e)
+    if p == 0 or depth > 4 or at.At(a, e).ref_arg or at.At(a, e).ref_arg_ptr or su_in_lambda(a, pm, e):
+        ret false
+    end
+    n := at.At(a, p)
+    if n.kind == at.AST_VAR_DECL and n.a == e and not n.is_mut:
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, su_parent(pm, p), n.name, refs)
+        mut ok := true
+        each r in refs:
+            ok = ok and dy_item_read(s, a, pm, r, depth + 1)
+        end
+        refs.Free()
+        ret ok
+    end
+    if n.kind == at.AST_CALL:
+        ret n.a == e or dy_param(s, a, p, e, false, depth)
+    end
+    q := su_parent(pm, p)
+    ret n.kind == at.AST_MEMBER and n.a == e and dy_is(at.At(a, e).type_str) and q != 0 and
+        at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p and not su_is_free_name(n.name)
+end
+
+func dy_list_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, depth: int): bool:
+    p := su_parent(pm, r)
+    if p == 0 or at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr or su_in_lambda(a, pm, r):
+        ret false
+    end
+    call := sf_recv_call(a, pm, r)
+    if call != 0:
+        key := su_method_key(at.At(a, at.At(a, call).a).name)
+        if str.Equals(key, "len") or str.Equals(key, "is_empty") or str.Equals(key, "reserve"):
+            ret true
+        end
+        ret (str.Equals(key, "get") or str.Equals(key, "first") or str.Equals(key, "last")) and
+            dy_item_read(s, a, pm, call, depth)
+    end
+    if at.KindOf(a, p) == at.AST_INDEX and at.At(a, p).a == r:
+        ret dy_item_read(s, a, pm, p, depth)
+    end
+    ret at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and dy_param(s, a, p, r, true, depth)
+end
+
+// A lambda with captured values, which live in a block on the heap.
+func dy_closure(s &: Sema, a &: at.Ast, e: int): bool:
+    ret at.KindOf(a, e) == at.AST_LAMBDA ? at.Captures(a, at.At(a, e).ext).Len() > 0 : fv_new_closure(s, a, e, 0)
+end
+
+// 'e' hands a new value over to the list: it is made here, or it is in a
+// local of the same block that is used once like this and otherwise only read.
+func dy_hands(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
+    if dy_new(s, a, e, 0) or dy_closure(s, a, e):
+        ret true
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret false
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    d := decls.Len() == 1 ? decls.Get(0) : 0
+    decls.Free()
+    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or at.At(a, d).is_mut:
+        ret false
+    end
+    init := at.At(a, d).a
+    call := su_parent(pm, e)
+    mut st := su_parent(pm, call)
+    if st != 0 and at.KindOf(a, st) == at.AST_EXPR_STMT:
+        st = su_parent(pm, st)
+    end
+    if (not dy_new(s, a, init, 0) and not dy_closure(s, a, init)) or st == 0 or st != su_parent(pm, d):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, st, at.At(a, e).name, refs)
+    mut ok := true
+    each r in refs:
+        ok = ok and (r == e or dy_item_read(s, a, pm, r, 0))
+    end
+    refs.Free()
+    ret ok
+end
+
+// A local list that gets new dyn values, or new lambdas with captured values,
+// and is only read apart from that. The compiler frees the elements with it.
+func dy_owned_list(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c: SfCand): str:
+    init := at.At(a, c.decl).a
+    ts := at.At(a, init).type_str
+    given := dy_list_call(s, a, init)
+    if not g_fv_on or not ow_is_vec(ts) or not (given or sf_empty_lit(a, init)) or c.dup or c.blank or pkg_in_stdlib(s.file) or
+        sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret ""
+    end
+    item := vl_elem_ts(s, ts)
+    if not dy_is(item) and str.Len(fv_sig(item)) == 0:
+        ret ""
+    end
+    ret dy_list_uses(s, a, pm, c.home, c.name, false) > (given ? 0 : 1) ? co.Share(DY_ITEMS + "|" + item) : ""
+end
+
+// 0: a use of the list may take its elements, 1: they are only read,
+// 2: new values are pushed as well.
+func dy_list_uses(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, home: int, name: str, given: bool): int:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, home, name, refs)
+    mut pushed := false
+    mut ok := true
+    each r in refs:
+        call := sf_recv_call(a, pm, r)
+        up := su_parent(pm, r)
+        if given and not su_in_lambda(a, pm, r) and (at.KindOf(a, up) == at.AST_RETURN or
+            (at.KindOf(a, up) == at.AST_EXPR_STMT and str.StartsWith(at.At(a, up).name, SF_MARK))):
+            continue
+        end
+        if call != 0 and str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "push"):
+            pushed = true
+            ok = ok and not su_in_lambda(a, pm, r) and dy_hands(s, a, pm, home, sf_call_child(a, call, 0))
+        else:
+            ok = ok and dy_list_read(s, a, pm, r, 0)
+        end
+    end
+    refs.Free()
+    ret ok ? (pushed ? 2 : 1) : 0
+end
+
+// The function builds a list of new dyn values or lambdas in a local and
+// returns that local on every path.
+func dy_gives_list(s &: Sema, a &: at.Ast, d: int): bool:
+    if not g_fv_on or not vl_user_fn(a, d) or at.At(a, d).is_throws:
+        ret false
+    end
+    body := at.At(a, d).a
+    mut pm := HashMap {} as HashMap<int, int>
+    mut rets := Vector {} as Vector<int>
+    mut decls := Vector {} as Vector<int>
+    su_par_build(a, body, 0, pm)
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut name := ""
+    mut ok := rets.Len() > 0
+    each r in rets:
+        x := at.At(a, r).a
+        if su_in_lambda(a, pm, r):
+            continue
+        end
+        ok = ok and x != 0 and at.KindOf(a, x) == at.AST_IDENTIFIER and
+            (str.Len(name) == 0 or str.Equals(name, at.At(a, x).name))
+        name = ok ? at.At(a, x).name : ""
+    end
+    if ok and str.Len(name) > 0:
+        su_decls_named(a, body, name, decls)
+    end
+    one := decls.Len() == 1 ? decls.Get(0) : 0
+    init := one != 0 and at.KindOf(a, one) == at.AST_VAR_DECL ? at.At(a, one).a : 0
+    ok = init != 0 and ow_is_vec(at.At(a, init).type_str) and sf_empty_lit(a, init) and
+        dy_list_uses(s, a, pm, body, name, true) == 2
+    decls.Free()
+    rets.Free()
+    pm.Free()
+    ret ok
+end
+
+func dy_list_call(s &: Sema, a &: at.Ast, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL or not ow_is_vec(at.At(a, e).type_str):
+        ret false
+    end
+    item := vl_elem_ts(s, at.At(a, e).type_str)
+    ret (dy_is(item) or str.Len(fv_sig(item)) > 0) and dy_gives_list(s, a, su_call_decl(s, e))
+end
+
+// A new list or map whose elements own nothing.
+func tl_plain_list(s &: Sema, a &: at.Ast, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL or not ow_is_container(at.At(a, e).type_str) or
+        not su_call_fresh(s, a, e):
+        ret false
+    end
+    item := vl_elem_ts(s, at.At(a, e).type_str)
+    ret str.Len(item) > 0 and su_prim_ts(item)
+end
+
+// Strict mode keeps the result of 'try f()' that nobody uses, to free it or
+// to report it.
+func tl_may_own(s &: Sema, t: int): bool:
+    k := ty_at(s, t).kind
+    ret g_sm_strict != 0 and (k == TY_VEC or k == TY_MAP or k == TY_STRUCT or k == TY_DYN)
+end

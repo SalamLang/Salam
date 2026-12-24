@@ -68,8 +68,8 @@ server() {
         "$root/tests/$lang/ssr/dev_warm/server.salam" --ssr-server --output="$work/$1.d/$exe" \
         --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
     found=$(sed -n 's/.*package cache: reused \([0-9]*\), compiled.*/\1/p' "$1.log" | tail -1)
-    # A platform whose servers are not built from units ships none.
-    [ -d moved/std/.ready/native ] || [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || found=$4
+    # Windows has no 'build --ssr' yet, so nothing is shipped for page servers.
+    [ "$exe" != salam.exe ] || found=$4
     if [ "${found:-0}" -gt 0 ]; then echo "$1: std code reused"; else echo "$1: std code compiled"; fi
 }
 
@@ -83,7 +83,7 @@ rm -rf bare/std/.ready
 server server_without bare empty6 0
 server server_with moved empty7 1
 same_server server_without server_with
-if [ -d moved/std/.ready/native ]; then
+if [ "$exe" != salam.exe ]; then
     find moved/std/.ready/native -name '*.o' | while read -r f; do
         head -c 300 "$f" >"$f.cut"
         mv "$f.cut" "$f"

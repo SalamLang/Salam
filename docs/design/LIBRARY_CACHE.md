@@ -197,15 +197,17 @@ pages and for servers. The test is `tools/bash/test-dev-warm.sh`.
 
 The built-in linker keeps the sections reachable from the entry point, merges
 constant data, and folds identical functions with `--icf`. A native or LLVM
-object has one code section, so the linker cannot drop a single function from
-it.
+object has one code section. For a build from cached units the linker cuts the
+sections of native objects into functions and leaves out the ones nothing
+reaches: on ELF when the program uses Salam's own libc, on Windows and macOS
+always (`nl_gcimage.salam`), together with their unwind entries.
 
 ## Stages
 
 | Stage | What is skipped for an unchanged library        | State                              |
 | ----- | ----------------------------------------------- | ---------------------------------- |
 | 1     | the C compiler                                  | done, Linux                        |
-| 2     | native code generation                          | done, x86-64 Linux                 |
+| 2     | native code generation                          | done, 64-bit Linux, macOS, Windows |
 | 3     | LLVM optimization and code generation           | done, x86-64 Linux                 |
 | 4     | LLVM IR and C generation                        | not done                           |
 | 5     | reading, lexing, parsing and analysis           | not done                           |

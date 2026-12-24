@@ -2006,8 +2006,9 @@ Not there yet:
   nativegen, which lexes it again. A second sink that hands instruction
   records over without printing is planned
   ([design/SALAM_IR.md](design/SALAM_IR.md)).
-- The package object cache covers x86-64 Linux development builds only;
-  release, `-g`, other hosts and native page apps compile the whole program.
+- The package object cache covers development builds on 64-bit Linux, macOS and
+  Windows only; release, `-g`, builds for another target and native page apps
+  compile the whole program.
 - The loop vectorizer needs a loop body that if-conversion can turn into
   one block (a load inside one arm of a branch keeps it scalar) and
   unit-stride accesses (counting up, or down by one through a second

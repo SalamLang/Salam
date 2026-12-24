@@ -238,8 +238,9 @@ refused too: call it where the container is filled, or in a small `@trusted` fun
 The compiler frees new text (`a + b`, the result of a function that returns new
 text) by itself when it can see that it is only read. Strict mode looks again
 after those frees are inserted: new text that is still only read, and that nobody
-frees, returns or stores, is E496. That is text a lambda captures and text in an
-array literal, such as `[name(1), name(2)]`. A `Vector` with `FreeAll()` holds
+frees, returns or stores, is E496. That is text a lambda captures, text in an
+array literal, such as `[name(1), name(2)]`, and text passed straight to a call in
+a place where the compiler cannot insert the free. A `Vector` with `FreeAll()` holds
 new text safely.
 
 ### The memory report

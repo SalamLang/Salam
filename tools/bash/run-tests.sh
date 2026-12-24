@@ -361,7 +361,7 @@ EOF_AMSGS
         fi
         case "$name" in
         cli | clidb)
-            (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/a.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+            (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/a.exe" --no-color) >>"$buildlog" 2>&1
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
@@ -376,7 +376,7 @@ EOF_AMSGS
                 fi
                 [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
                 if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
-                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color) >>"$buildlog" 2>&1
                     ok=$?
                     [ "$ok" = 0 ] && [ -x "$jobdir/api.exe" ] || ok=1
                 fi
@@ -394,7 +394,7 @@ EOF_AMSGS
             ok=$?
             [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
             if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
-                (cd "$proj" && "$SALAM_ABS" build --no-color --log-level=error) >>"$buildlog" 2>&1
+                (cd "$proj" && "$SALAM_ABS" build --no-color) >>"$buildlog" 2>&1
                 ok=$?
                 case "$name" in
                 fullssr) [ -x "$proj/web/dist/server" ] || ok=1 ;;
@@ -420,7 +420,7 @@ EOF_AMSGS
             ;;
         ssr)
             if [ "$HOST_OS" = linux ]; then
-                (cd "$proj" && "$SALAM_ABS" build --no-color --log-level=error) >>"$buildlog" 2>&1
+                (cd "$proj" && "$SALAM_ABS" build --no-color) >>"$buildlog" 2>&1
                 ok=$?
                 [ "$ok" = 0 ] && [ -x "$proj/dist/server" ] || ok=1
             else
@@ -429,11 +429,26 @@ EOF_AMSGS
             fi
             ;;
         *)
-            (cd "$proj" && "$SALAM_ABS" build --platform=web --no-color --log-level=error) >>"$buildlog" 2>&1
+            (cd "$proj" && "$SALAM_ABS" build --platform=web --no-color) >>"$buildlog" 2>&1
             ok=$?
             [ "$ok" = 0 ] && [ -f "$proj/index.html" ] || ok=1
             ;;
         esac
+        warned='W[0-9]{3}|هشدار[۰-۹]{3}|\[WARN\]|warning\['
+        if [ "$ok" = 0 ] && [ "$name" != modes ]; then
+            if grep -qE "$warned" "$buildlog"; then
+                echo "FAIL $label (the generated project has warnings)"
+                grep -E "$warned" "$buildlog" | head -20 | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
+            if ! "$SALAM_ABS" format --check "$proj" >"$jobdir/format.log" 2>&1; then
+                echo "FAIL $label (the generated project is not formatted)"
+                sed 's/^/  /' "$jobdir/format.log" | head -20
+                rm -rf "$jobdir"
+                return
+            fi
+        fi
         if [ "$ok" != 0 ]; then
             echo "FAIL $label (generated project does not build)"
             sed 's/^/  /' "$buildlog" | head -20

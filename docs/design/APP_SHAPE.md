@@ -2,7 +2,7 @@
 
 Status: batch 1 (folders, `[web]`, placement warnings, `salam new`, one
 starter), batch 2 (`load`, E308, E309, W319) and batch 4 (size warnings,
-`[lint]`, portability W320, W327, W328) implemented 2026-12-11, and batch 3
+`[lint]`, portability W320, W328) implemented 2026-12-11, and batch 3
 and batch 5 (`salam fix --structure`, "Extract component") on 2026-12-12;
 batch 6 is proposed. Builds on `UI_DSL.md`, `ROUTING.md` and `SERVER.md`;
 where this file and those disagree, this file wins for project layout, render
@@ -148,8 +148,6 @@ when every server func is read through `load` on a route the build can serve:
   loads, so each route shows the data baked into its own HTML.
 - A handler that calls a server func still builds as `static`; with no server
   address the call fails when it runs and the caller gets the error.
-  `salam check` reports the gap for every project that is not `static` as
-  warning W327, so it is known before the switch.
 
 ## 3. Loading data
 
@@ -273,9 +271,6 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
   is outside the mode switch promise: a project that sets it can use `static`
   and `spa`; to move it to `ssr`, set `router = "history"` too. `salam check`
   on a hash project notes this once (W328) instead of failing.
-- W327: a server func needs a live server, which a `static` build would not
-  have (section 2). `salam check` notes it for an `ssr` project with server
-  funcs and no `[web] server`.
 - W320: a call into `dom`, `web.canvas` or `web.browser` runs while a
   component renders, outside `on mount`, a handler or a lambda. `dom` and
   `web.canvas` fail during a server render; `web.browser` gives an empty
@@ -322,7 +317,6 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 | W324 | warning | `this handler has %d statements, more than %d`                                      |
 | W325 | warning | `component '%s' has %d props, more than %d`                                         |
 | W326 | warning | `route '%s' has %d elements and uses no component`                                  |
-| W327 | warning | `server func '%s' needs a live server, which a static build would not have`         |
 | W328 | warning | `router = "hash" keeps this project from switching to web = "ssr"`                  |
 
 Each message has a Persian text in `compiler/i18n.salam` and an error fixture in
@@ -335,7 +329,7 @@ Each message has a Persian text in `compiler/i18n.salam` and an error fixture in
 | 1     | `web = static`, `[web]` table, `server/` and `stores/` folders, placement warnings W307 to W311 and E307, `salam new`, one starter for every mode |
 | 2     | `load` (web asynchronous path, ssr through the call cache, native), E308, E309, W319                                                              |
 | 3     | static builds run server funcs at build time; spa builds ship the functions only server                                                           |
-| 4     | size rules W321 to W326, `[lint]`, portability W320, W327, W328, E310                                                                             |
+| 4     | size rules W321 to W326, `[lint]`, portability W320, W328, E310                                                                                   |
 | 5     | `salam fix --structure`, "Extract component" in the language server                                                                               |
 | 6     | the site app moves to this layout; the warnings become errors in the next minor release                                                           |
 

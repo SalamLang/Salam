@@ -130,6 +130,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Faster page builds. The number tables of std (such as the Unicode ones) and the bodies of `pure`, `inline` and `noret` std functions are read only when a function the page reaches uses them. A repeat build of a small page with routes runs about 28% fewer instructions, and one of a `gui.ui` page about 16% fewer (one Linux x86-64 machine, one page each). The output is the same.
 - Faster page builds. The style schema, the std package names and the output of the layout generators are kept in the build cache (`<cache>/salam/pkgcache/page`) and reused while the compiler, the std folder and the design files stay the same; the std folder is hashed with a fast digest; plain integers are read faster; and a page without script no longer analyses std function bodies. The output is the same. `--no-pkg-cache` or `SALAM_PKG_CACHE=0` turns the cache off.
 
+- Faster `salam build --platform=web --ssr` after an edit. The code of the std functions in the page server is kept while they stay the same, so only the code of the project is generated and compiled. A build after a text edit went from a median of 3.7 s to 2.6 s (5 builds of one small sample, one busy Linux x86-64 machine). The first build is not faster, and the server is the same.
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
 
 - The first build of a page with script is much faster. A release now ships the compiled scripts of the std packages that pages use (`std/.ready`), so a new install does not compile them, and when they do have to be compiled, all of them share one analysis.
@@ -474,6 +475,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Fixed: buttons and other events of a server rendered page did nothing before the page script had drawn that part again, when the server used a system library such as SQLite. The server page named an event handler the page script does not have.
 - Release builds of the native backend no longer compute a wrong value in a loop whose counter steps by more than 1 and wraps past the largest value of its type before the loop ends, such as `i := 2147482000`, `until i < 2147483640:` with `i += 100` and a `break` after 40 turns. Debug builds report the overflow, as before.
 - Fixes a crash, or writes past the end of an array, in the native backend for a loop such as `until i < n:` with a 64 bit counter when `n` is near the smallest 64 bit number. The loop now runs no turn, as with the other backends.
 - On Windows the build cache was used only when `HOME`, `XDG_CACHE_HOME` or `SALAM_CACHE` was set, which a normal Windows session does not do. It now uses `LOCALAPPDATA`, and a damaged entry is replaced.

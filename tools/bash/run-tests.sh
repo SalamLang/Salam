@@ -1460,6 +1460,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/ready-cache" "tools/bash/test-ready-cache.sh" "$lang" "tests/$lang/ssr/ready_cache.out"
         add_job script "ssr/$lang/page-cache" "tools/bash/test-page-cache.sh" "$lang" "tests/$lang/ssr/page_cache.out"
         add_job script "ssr/$lang/server-reuse" "tools/bash/test-server-reuse.sh" "$lang" "tests/$lang/ssr/server_reuse.out"
+        add_job script "ssr/$lang/std-kept" "tools/bash/test-std-kept.sh" "$lang" "tests/$lang/ssr/std_kept.out"
         add_job script "ssr/$lang/dev-warm" "tools/bash/test-dev-warm.sh" "$lang" "tests/$lang/ssr/dev_warm.out"
         add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"

@@ -222,6 +222,12 @@ value next, or is a local that is not used again. A global, or a field reached t
 `this` or `&:`, always needs the new value. `defer drop(rows)` runs last, so uses after
 that line are fine.
 
+A struct, tuple or array literal keeps the containers it is built from. After
+`same, n := counted(v)`, where `counted` returns `(v, v.Len())`, freeing `v` while `same`
+is still used is E492. Storing one container twice, as in `[a, a]` or
+`Pair { x = a, y = a }`, is E492 too. The names in `a, b := two()` are separate values:
+one may be freed while the other is in use.
+
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in
 it is a literal, is borrowed, or was put there by a function that got the container

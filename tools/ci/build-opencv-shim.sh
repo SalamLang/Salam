@@ -102,7 +102,7 @@ linux-*)
     objdump -p "$out/$key/$lib" | grep NEEDED
     ;;
 macos-*)
-    strip -x "$out/$key/$lib"
+    xcrun strip -x "$out/$key/$lib"
     otool -L "$out/$key/$lib"
     ;;
 esac

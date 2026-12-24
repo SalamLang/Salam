@@ -231,20 +231,36 @@ printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, %s, %s, size INTEGER NOT NUL
     'qty INTEGER NOT NULL, name TEXT NOT NULL' 'rate REAL NOT NULL, open INTEGER NOT NULL' >zero/migrations/001_hand.sql
 diff_run same zero
 ls zero/migrations
+item zero sqlite "    pub qty: int = 0
+    pub name: Label = \"\"
+    pub rate: f64 = 0.0
+    pub open: bool = false
+    pub size: int = 5"
+diff_run mixed zero
+show zero/migrations/002_mixed.sql
 
-for dialect in postgres mysql; do
+for dialect in sqlite postgres mysql; do
     echo "== retyped $dialect"
     d="retype_$dialect"
     item "$d" "$dialect" "    pub qty: Label = \"19\"
     pub code: Label
+    pub calc: Label = \"19\"
     pub size: int = 5"
     mkdir -p "$d/migrations"
-    printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, %s, size INTEGER DEFAULT %s);\n' \
-        'qty INTEGER NOT NULL DEFAULT 18, code INTEGER NOT NULL DEFAULT 7' "'4'" >"$d/migrations/001_hand.sql"
+    printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, %s, %s, size INTEGER DEFAULT %s);\n' \
+        'qty INTEGER NOT NULL DEFAULT 18, code INTEGER NOT NULL DEFAULT 7' \
+        'calc INTEGER NOT NULL DEFAULT (abs(19))' "'4'" >"$d/migrations/001_hand.sql"
     diff_run change "$d"
     show "$d"/migrations/002_change.sql "$d"/migrations/002_change.down.sql
     diff_run again "$d"
 done
+
+echo "== text column"
+item text mysql "    pub note: Label = \"x\""
+mkdir -p text/migrations
+printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT NULL);\n' >text/migrations/001_hand.sql
+diff_run required text
+show text/migrations/002_required.sql
 
 echo "== checked table"
 item chk sqlite "    pub qty: int = 5

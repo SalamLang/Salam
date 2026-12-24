@@ -172,7 +172,7 @@ end
 
   ```sql
   SELECT setval(pg_get_serial_sequence('"users"', 'id'),
-      coalesce(max("id"), 0) + 1, false) FROM "users";
+      greatest(coalesce(max("id"), 0) + 1, 1), false) FROM "users";
   ```
 
   The first argument is read as a table name, so a name with capitals needs the
@@ -473,11 +473,13 @@ and run `salam migrate up`.
   default of the field is `0`, `0.0`, `false` or `""`: such a default is mostly
   there so that the struct can be built, and migrations written by hand, the
   starter of `salam init` among them, have none. Any other value is written.
+  Where the type or nullability of the column changes, MySQL and SQLite write
+  the whole column again, and then it carries the default of the field.
 - A default in the migrations that `diff` cannot compare, such as
   `CURRENT_TIMESTAMP`, a function or any other expression, is left alone. So is
   the default of a column the database numbers, and a field whose default is not
-  a literal or an enum case (a constant, or the value of an optional number or
-  bool), which is not written either.
+  a literal or an enum case (a constant, or the value of an optional field),
+  which is not written either.
 - A field with no default never removes one: it could have been written by hand
   for `ADD COLUMN`. `diff` says that it is kept; remove it with a migration of
   your own.

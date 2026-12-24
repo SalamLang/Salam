@@ -1,6 +1,7 @@
 #!/bin/sh
 # Starts 'salam serve --render' through a relative path to the compiler from another
-# folder and checks that the page is built and served.
+# folder and checks that the page is built and served, and built again after each
+# save. The second save is three characters shorter and three seconds later.
 
 set -u
 
@@ -42,3 +43,22 @@ else
     echo "compiler found"
 fi
 if [ -s "$work/page.html" ]; then echo "page served"; else echo "no page"; fi
+
+saved() {
+    cat "$root/tests/$lang/ssr/site/$page" >"$work/next"
+    printf '\n// %s\n' "$1" >>"$work/next"
+    touch -t "$2" "$work/next"
+    mv "$work/next" "$work/site/$page"
+    i=0
+    until [ "$(grep -c '^salam: rebuilt' "$work/serve.log")" -ge "$3" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 240 ] || break
+        sleep 0.25
+    done
+    if [ "$i" -lt 240 ]; then echo "save $3: rebuilt"; else echo "save $3: NOT REBUILT"; fi
+}
+
+page=main.salam
+saved "longer" 203001010101.01 1
+sleep 2
+saved "lon" 203001010101.04 2

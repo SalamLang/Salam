@@ -1064,6 +1064,23 @@ func cg_vec_elem_place(g &: Cg, s &: sm.Sema, a &: at.Ast, ix: int): str:
     if not cg_vec_index_place(s, a, ix):
         ret ""
     end
+    if arg_has_effect(s, a, ixn.b, 0) and not g.arg_ovr.Has(ixn.b) and cg_can_hold_arg(a, ixn.b):
+        mut nodes := Vector {} as Vector<int>
+        cg_place_holds(g, s, a, ix, ix, nodes)
+        mut held := Vector {} as Vector<int>
+        mut pre := ""
+        each h in nodes:
+            pre += cg_hold_arg(g, s, a, h, held)
+        end
+        if not g.arg_ovr.Has(ixn.b):
+            pre += cg_hold_arg(g, s, a, ixn.b, held)
+        end
+        place := cg_vec_elem_place(g, s, a, ix)
+        code := "(*" + cg_release_args(g, pre, held, "&" + place) + ")"
+        nodes.Free()
+        held.Free()
+        ret code
+    end
     mut cont := cg_vec_elem_place(g, s, a, ixn.a)
     if str.Len(cont) == 0:
         cont = cg_expr(g, s, a, ixn.a)
@@ -1106,6 +1123,32 @@ func cg_emit_op_call(
     mangled := cg_mangle_method(
         g, s, sname, ssym, mname, sm.SigAt(s, sig).params
     )
+    if rhs != 0 and arg_has_effect(s, a, rhs, 0) and not g.arg_ovr.Has(rhs) and not g.arg_ovr.Has(lhs) and
+        cg_place_in_container(s, a, lhs):
+        whole := str.Equals(mname, "operator_index")
+        if cg_can_hold_arg(a, whole ? rhs : lhs):
+            mut nodes := Vector {} as Vector<int>
+            if whole:
+                cg_place_holds(g, s, a, lhs, rhs, nodes)
+                nodes.Push(rhs)
+            else:
+                nodes.Push(lhs)
+                if cg_can_hold_arg(a, rhs):
+                    nodes.Push(rhs)
+                end
+            end
+            mut held := Vector {} as Vector<int>
+            mut pre := ""
+            each h in nodes:
+                pre += cg_hold_arg(g, s, a, h, held)
+            end
+            nodes.Free()
+            body := cg_emit_op_call(g, s, a, lhs, ssym, sname, mname, rhs, decl)
+            code := cg_release_args(g, pre, held, body)
+            held.Free()
+            ret code
+        end
+    end
     ret_struct := type_is_byval_agg(s, sm.SigAt(s, sig).ret_type)
     ret_t := sm.SigAt(s, sig).ret_type
     lhs_ts := at.Get(a, lhs).type_str
@@ -2126,7 +2169,12 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         end
         blen := (g.safe and str.Contains(a_ts, "[")) ? co.I64Toa(asz) : "-1"
         if at.KindOf(a, nn.a) == at.AST_ARRAY_LIT:
-            lit := cg_expr_value(g, s, a, nn.a)
+            mut lit := cg_expr_value(g, s, a, nn.a)
+            if g.hoist_active and asz > 0:
+                keep := "__al" + t
+                g.hoist = g.hoist + "    " + cg_decl_cn(a_ts, keep) + ";\n"
+                lit = "(salam_arrcpy(" + keep + ", (" + lit + "), sizeof(" + keep + ")), " + keep + ")"
+            end
             ret "salam_slice_make((void*)(" + lit + "), " + lo + ", " + hi + ", (int64_t)sizeof(" +
                 ec3 + "), " + blen + ")"
         end

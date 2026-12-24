@@ -294,14 +294,22 @@ EOF_AMSGS
         http) flags="--type=http --platforms=linux,macos,windows" ;;
         api) flags="--type=api --platforms=linux,macos,windows" ;;
         apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
+        apidb) flags="--type=api --db=sqlite --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
+        fullstack) flags="--type=fullstack --design=shadcn" ;;
+        fullssr) flags="--type=fullstack --web=ssr" ;;
+        fulldb) flags="--type=fullstack --db=sqlite" ;;
         *) flags="" ;;
         esac
         (cd "$jobdir" && "$SALAM_ABS" init proj $flags --name=demo --description="a demo" --lang="$lang" --no-color) >"$buildlog" 2>&1 </dev/null
         proj="$jobdir/proj"
-        for need in salam.toml README.md .gitignore main.salam; do
+        case "$name" in
+        full*) needs="salam.toml README.md .gitignore compose.yaml api/main.salam api/salam.toml web/main.salam web/salam.toml web/pages/users.salam web/Dockerfile" ;;
+        *) needs="salam.toml README.md .gitignore main.salam" ;;
+        esac
+        for need in $needs; do
             if [ ! -f "$proj/$need" ]; then
                 echo "FAIL $label (init wrote no $need)"
                 sed 's/^/  /' "$buildlog" | head -20
@@ -310,7 +318,7 @@ EOF_AMSGS
             fi
         done
         case "$name" in
-        api | apirpc)
+        api | apirpc | apidb)
             for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
                 if [ ! -f "$proj/$need" ]; then
                     echo "FAIL $label (init wrote no $need)"
@@ -356,7 +364,7 @@ EOF_AMSGS
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http | api | apirpc)
+        http | api | apirpc | apidb)
             if [ -d std/net/api ] && [ "$name" != http ]; then
                 (cd "$proj" && "$SALAM_ABS" check . --no-color) >"$jobdir/check.log" 2>&1
                 ok=$?
@@ -379,6 +387,20 @@ EOF_AMSGS
                 ok=$?
             fi
             [ "$ok" = 0 ] && grep -q '^type = "api"' "$proj/salam.toml" && [ -d "$proj/routes" ] || ok=1
+            ;;
+        full*)
+            (cd "$proj" && "$SALAM_ABS" check --no-color) >>"$buildlog" 2>&1
+            ok=$?
+            [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
+            if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
+                (cd "$proj" && "$SALAM_ABS" build --no-color --log-level=error) >>"$buildlog" 2>&1
+                ok=$?
+                case "$name" in
+                fullssr) [ -x "$proj/web/dist/server" ] || ok=1 ;;
+                *) [ -f "$proj/web/dist/index.html" ] || ok=1 ;;
+                esac
+            fi
+            (cd "$proj" && "$SALAM_ABS" build --platform=web --no-color) >>"$buildlog" 2>&1 && ok=1
             ;;
         modes)
             ok=0

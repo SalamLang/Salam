@@ -1,0 +1,7 @@
+CREATE TABLE parents (id INTEGER PRIMARY KEY, note TEXT);
+
+CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parents (id) ON DELETE CASCADE);
+
+INSERT INTO parents VALUES (1, 'a');
+
+INSERT INTO children VALUES (1, 1);

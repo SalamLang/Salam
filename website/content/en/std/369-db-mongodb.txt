@@ -138,6 +138,9 @@ end</code></pre>
 <p>Each client keeps its token and uses it again when it has to reconnect. When the server no longer takes that token, or answers that it has expired, the client asks for a new one, signs in again on the same connection and sends the command once more. This also works inside a transaction. A token is a password while it lasts, so use TLS.</p>
 <p>This part was tested against a test server and a stand-in for the Azure and Google metadata services. It has not been run against MongoDB Enterprise or Atlas.</p>
 
+<h2 id="guide-kerberos">Guide: Kerberos login</h2>
+<p>MongoDB Enterprise can ask for Kerberos, <code>authMechanism=GSSAPI</code>. On Linux, connect with <a href="/std/db/mongodb/kerberos/"><code>db.mongodb.kerberos</code></a>. <code>ConnectGss</code> and <code>NewGssPool</code> are what that package is built on: they take a function that does the Kerberos steps, so another implementation can be plugged in.</p>
+
 <h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
 <p>Hosted servers such as Atlas give one name instead of a list:</p>
 <pre class="code" dir="ltr"><code>mongodb+srv://user:password@cluster0.example.mongodb.net/bookshop</code></pre>
@@ -190,7 +193,18 @@ options := bson.New().Add("algorithm", "AEAD_AES_256_CBC_HMAC_SHA_512-Determinis
 ssn := enc.Encrypt(form.Get("ssn"), options)
 _saved := patients.InsertOne(bson.New().Add("ssn", ssn))
 plain := enc.DecryptDoc(patients.FindOne(bson.New().Add("ssn", ssn)))</code></pre>
+<p>To have a client decrypt everything it reads, give it to <code>AutoDecrypt</code>. Every reply of that client, from queries, cursors, change streams and commands, arrives with the values already decrypted, and an operation fails when a value cannot be decrypted. The <code>Encryption</code> must be made from another client, because it has to read the key vault while this one is busy. When <code>FindOneAndUpdate</code> and its relatives cannot decrypt their result, the write has already happened. Each thread needs its own <code>Encryption</code> with its own key vault client. Closing the <code>Encryption</code>, or giving a client back to its pool, turns this off. Values are still encrypted by you before writing.</p>
 <p>Each value is encrypted with a data key. The data keys are kept in a collection, the key vault, and are themselves encrypted with your master key, 96 random bytes that you keep outside the database. Lose the master key and the data cannot be read. The <code>Deterministic</code> algorithm gives the same ciphertext for the same value, so you can still search for it by equality, which also shows which records share a value; <code>Random</code> does not allow searching and leaks less. Deterministic encryption refuses documents, arrays, booleans, doubles and decimals. <code>DecryptDoc</code> decrypts what you read back. The format is the one other MongoDB drivers use, so they can read these values with the same master key.</p>
+
+<p>The master key can also stay in <strong>AWS KMS</strong>, so no key material is in your program. Give <code>aws</code> in the providers: <code>accessKeyId</code>, <code>secretAccessKey</code> and, for temporary keys, <code>sessionToken</code>, or an empty document to use the credentials of the machine (environment variables, a role or the instance). Then create data keys with <code>kmsProvider</code> <code>aws</code> and a <code>masterKey</code> that names the <code>region</code> and the <code>key</code> (an ARN or alias), and optionally an <code>endpoint</code>.</p>
+<pre class="code" dir="ltr"><code>providers := bson.New()
+providers.Open("aws").Close()
+keys := mongodb.NewEncryption(client, "encryption", "__keyVault", providers)
+
+options := bson.New().Add("kmsProvider", "aws")
+options.Open("masterKey").Add("region", "eu-west-1").Add("key", "alias/books").Close()
+id := keys.CreateDataKey(options)</code></pre>
+<p>Data keys are decrypted by AWS when first used and kept for a minute. An endpoint stored in the key vault is only used when it is under <code>amazonaws.com</code>; for another one, such as a private endpoint, set <code>aws.endpoint</code> in the providers, which then replaces the stored one. This way a changed key vault document cannot send your signed requests elsewhere. This was tested against a stand-in that checks the signatures, not against AWS.</p>
 
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
@@ -198,22 +212,39 @@ plain := enc.DecryptDoc(patients.FindOne(bson.New().Add("ssn", ssn)))</code></pr
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>OIDC login has no browser flow and was not run against a real server. Kerberos is not supported. Field level encryption is explicit only, with a local master key: there is no automatic encryption, no Queryable Encryption and no cloud key service. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
+<p>OIDC login has no browser flow and was not run against a real server. Kerberos login needs <code>db.mongodb.kerberos</code>, works on Linux only and was not run against MongoDB Enterprise. Field level encryption is explicit only, with a local or AWS KMS master key: reading can decrypt automatically but there is no automatic encryption, no Queryable Encryption and no Azure, Google Cloud or KMIP key service. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>. A second argument is a function that returns an OIDC access token.
+doc.ConnectGss = Like <code>Connect</code>, for <code>authMechanism=GSSAPI</code> with your own function for the Kerberos steps.
+doc.NewGssPool = Like <code>NewPool</code>, with your own function for the Kerberos steps.
+doc.GssStep = What the driver asks your Kerberos function to do.
+doc.GssStep.stage = 0 to start or continue the exchange with the server's <code>token</code>, 1 to answer its last message about protection layers, 2 to release the context.
+doc.GssStep.context = The value you returned last time, 0 the first time. Yours to use.
+doc.GssStep.token = The bytes the server sent, empty at the start.
+doc.GssStep.service = The service name, <code>mongodb</code> unless set.
+doc.GssStep.host = The service host.
+doc.GssStep.realm = The service realm, or an empty string.
+doc.GssStep.user = The principal from the connection string.
+doc.GssStep.password = The password, or an empty string to use a ticket.
+doc.GssReply = What your Kerberos function answers.
+doc.GssReply.context = A value to get back in the next step.
+doc.GssReply.output = The bytes to send to the server. Allocate them with <code>mem</code>; the driver frees them.
+doc.GssReply.complete = True when your side of the exchange is finished and the server has proved who it is.
+doc.GssReply.problem = Why the login cannot continue, or an empty string.
 doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet. A third argument is a function that returns an OIDC access token.
 doc.OidcRequest = What the driver passes to your OIDC sign-in function.
 doc.OidcRequest.user = The user name from the connection string, which may be empty.
 doc.OidcRequest.timeout_ms = How long the function has to return a token, in milliseconds.
-doc.NewEncryption = Makes the object that encrypts and decrypts fields. It takes a client, the database and collection that hold the data keys, and the key providers: <code>local.key</code>, 96 bytes.
+doc.NewEncryption = Makes the object that encrypts and decrypts fields. It takes a client, the database and collection that hold the data keys, and the key providers: <code>local.key</code>, 96 bytes, and <code>aws</code> for AWS KMS.
 doc.Encryption = Encrypts and decrypts single values with client-side field level encryption.
 doc.Encryption.handle = The memory of the object. You never need to touch it.
 doc.Encryption.Ok = Whether the last call succeeded.
 doc.Encryption.Error = What went wrong in the last call.
-doc.Encryption.CreateDataKey = Makes a data key, stores it encrypted in the key vault and returns its id. Options: <code>keyAltNames</code> and <code>keyMaterial</code>.
+doc.Encryption.CreateDataKey = Makes a data key, stores it encrypted in the key vault and returns its id. Options: <code>keyAltNames</code>, <code>keyMaterial</code>, and for AWS <code>kmsProvider</code> and <code>masterKey</code>.
 doc.Encryption.Encrypt = Encrypts one value. Options: <code>algorithm</code>, and one of <code>keyId</code> and <code>keyAltName</code>. Returns a binary of subtype 6, empty on failure.
 doc.Encryption.Decrypt = Decrypts one encrypted binary into a document whose field <code>v</code> is the value.
+doc.Encryption.AutoDecrypt = Makes another client decrypt what it reads. False for the key vault's own client and for a closed one.
 doc.Encryption.DecryptDoc = Returns a copy of a document with every encrypted value in it decrypted, nested ones included.
 doc.Encryption.GetKey = The key vault document of a data key id; empty when there is none.
 doc.Encryption.GetKeyByAltName = The key vault document that has this name; empty when there is none.
@@ -357,6 +388,22 @@ doc.Download.Error = What went wrong.
 doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
 ex.NewPool = db-mongodb-Pool
+ex.ConnectGss = db-mongodb-GssStep
+ex.NewGssPool = db-mongodb-GssStep
+ex.GssStep = db-mongodb-GssStep
+ex.GssStep.stage = db-mongodb-GssStep
+ex.GssStep.context = db-mongodb-GssStep
+ex.GssStep.token = db-mongodb-GssStep
+ex.GssStep.service = db-mongodb-GssStep
+ex.GssStep.host = db-mongodb-GssStep
+ex.GssStep.realm = db-mongodb-GssStep
+ex.GssStep.user = db-mongodb-GssStep
+ex.GssStep.password = db-mongodb-GssStep
+ex.GssReply = db-mongodb-GssStep
+ex.GssReply.context = db-mongodb-GssStep
+ex.GssReply.output = db-mongodb-GssStep
+ex.GssReply.complete = db-mongodb-GssStep
+ex.GssReply.problem = db-mongodb-GssStep
 ex.OidcRequest = db-mongodb-OidcRequest
 ex.OidcRequest.user = db-mongodb-OidcRequest
 ex.OidcRequest.timeout_ms = db-mongodb-OidcRequest
@@ -369,6 +416,7 @@ ex.Encryption.CreateDataKey = db-mongodb-Encryption
 ex.Encryption.Encrypt = db-mongodb-Encryption
 ex.Encryption.Decrypt = db-mongodb-Encryption
 ex.Encryption.DecryptDoc = db-mongodb-Encryption
+ex.Encryption.AutoDecrypt = db-mongodb-Encryption
 ex.Encryption.GetKey = db-mongodb-Encryption
 ex.Encryption.GetKeyByAltName = db-mongodb-Encryption
 ex.Encryption.GetKeys = db-mongodb-Encryption

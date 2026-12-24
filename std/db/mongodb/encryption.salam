@@ -27,7 +27,7 @@ const _IV_BYTES := 16
 const _TAG_BYTES := 32
 const _HEAD_BYTES := 18
 const _CACHE_MS := 60000
-const _NO_MASTER := "providers needs local.key, a binary of 96 bytes"
+const _NO_MASTER := "providers needs local.key, a binary of 96 bytes, or aws"
 
 struct _Enc:
     pub client: Client = Client {}
@@ -36,6 +36,8 @@ struct _Enc:
     pub cache: Vector<i64> = Vector {}
     pub fault: str = ""
     pub indexed: bool = false
+    pub kms: _Kms = _Kms {}
+    pub users: Vector<usize> = Vector {} as Vector<usize>
 end
 
 struct _Key:
@@ -94,6 +96,25 @@ pub struct Encryption:
     @fa "رمزگشایی سند"
     pub func DecryptDoc(document: bson.Doc): bson.Doc:
         ret _decrypt_doc(_begin(this.handle), document)
+    end
+
+    @en "AutoDecrypt"
+    @fa "رمزگشایی خودکار"
+    pub func AutoDecrypt(client: Client): bool:
+        e := _begin(this.handle)
+        target := client.handle as _Client*
+        if e == null or target == null: ret false end
+        if client.handle == e[0].client.handle:
+            _say(e, "AutoDecrypt needs another client than the key vault's")
+            ret false
+        end
+        if target[0].closed:
+            _say(e, "the client is closed")
+            ret false
+        end
+        target[0].decryptor = e as void*
+        if not _attached(e, client.handle as usize): e[0].users.Push(client.handle as usize) end
+        ret true
     end
 
     @en "GetKey"
@@ -175,9 +196,11 @@ pub struct Encryption:
     pub func Close():
         e := this.handle as _Enc*
         if e == null: ret end
+        _detach(e)
         _forget_keys(e)
         e[0].cache.Free()
         _wipe(e[0].master, _KEY_BYTES)
+        _kms_free(e[0].kms)
         _drop(e[0].fault)
         mem.Free(e as void*)
         this.handle = null
@@ -194,7 +217,7 @@ func _begin(handle: void*): _Enc*:
     if e == null: ret null end
     _drop(e[0].fault)
     e[0].fault = ""
-    if e[0].master == null:
+    if e[0].master == null and not e[0].kms.enabled:
         _say(e, _NO_MASTER)
         ret null
     end
@@ -363,16 +386,59 @@ func _find_key(e: _Enc*, filter: bson.Doc): bson.Doc:
     ret found
 end
 
+func _aws_material(e: _Enc*, record: bson.Doc, held: bson.Binary): u8*:
+    if not e[0].kms.enabled:
+        _say(e, "this data key needs aws in providers")
+        ret null
+    end
+    region := _text_of(record, "masterKey.region")
+    defer _drop(region)
+    endpoint := _text_of(record, "masterKey.endpoint")
+    defer _drop(endpoint)
+    if not _plain_name(region, ""):
+        _say(e, "the data key names no usable region")
+        ret null
+    end
+    mut size := 0
+    mut problem := ""
+    out := _kms_decrypt(e[0].kms, region, endpoint, held.data as u8*, held.len, size, problem)
+    if out == null:
+        _say(e, problem)
+        _drop(problem)
+        ret null
+    end
+    if size != _KEY_BYTES:
+        _wipe(out, size)
+        _say(e, "AWS KMS returned a data key of the wrong size")
+        ret null
+    end
+    ret out
+end
+
+func _local_material(e: _Enc*, held: bson.Binary): u8*:
+    if e[0].master == null:
+        _say(e, "this data key needs local.key in providers")
+        ret null
+    end
+    out := mem.Allocate((held.len + 16) as u64) as u8*
+    n := _unseal(e[0].master, null, 0, held.data as u8*, held.len, out)
+    if n != _KEY_BYTES:
+        _wipe(out, held.len + 16)
+        _say(e, "the data key could not be decrypted: wrong master key or damaged key")
+        ret null
+    end
+    ret out
+end
+
 func _key_material(e: _Enc*, record: bson.Doc): u8*:
     if record.handle == null or not record.Has("_id"):
         if e[0].fault.Len() == 0: _say(e, "no data key was found in the key vault") end
         ret null
     end
-    provider := record.Get("masterKey.provider").AsString()
-    local := provider == "local"
-    mem.Free(provider as void*)
-    if not local:
-        _say(e, "only data keys of the local provider can be used")
+    provider := _text_of(record, "masterKey.provider")
+    defer _drop(provider)
+    if provider != "local" and provider != "aws":
+        _say(e, "only data keys of the local and aws providers can be used")
         ret null
     end
     wrapped := record.Get("keyMaterial")
@@ -382,14 +448,8 @@ func _key_material(e: _Enc*, record: bson.Doc): u8*:
     end
     held := wrapped.AsBinary()
     defer held.Free()
-    out := mem.Allocate((held.len + 16) as u64) as u8*
-    n := _unseal(e[0].master, null, 0, held.data as u8*, held.len, out)
-    if n != _KEY_BYTES:
-        _wipe(out, held.len + 16)
-        _say(e, "the data key could not be decrypted: wrong master key or damaged key")
-        ret null
-    end
-    ret out
+    if provider == "aws": ret _aws_material(e, record, held) end
+    ret _local_material(e, held)
 end
 
 func _key_by_id(e: _Enc*, id: u8*): u8*:
@@ -422,6 +482,59 @@ func _index_names(e: _Enc*): bool:
     ret true
 end
 
+func _new_material(e: _Enc*, options: bson.Doc): u8*:
+    if options.handle != null and options.Has("keyMaterial"):
+        given := options.Get("keyMaterial")
+        held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
+        defer held.Free()
+        if held.len != _KEY_BYTES:
+            _say(e, "keyMaterial must be a binary of 96 bytes")
+            ret null
+        end
+        material := mem.Allocate(_KEY_BYTES as u64) as u8*
+        _copy_bytes(material, held.data as u8*, _KEY_BYTES)
+        ret material
+    end
+    ret _random_bytes(_KEY_BYTES)
+end
+
+func _local_wrap(e: _Enc*, material: u8*, size &: int): u8*:
+    if e[0].master == null:
+        _say(e, "a local data key needs local.key in providers")
+        ret null
+    end
+    size = _sealed_size(_KEY_BYTES)
+    wrapped := mem.Allocate(size as u64) as u8*
+    iv := _random_bytes(_IV_BYTES)
+    defer mem.Free(iv as void*)
+    if not _seal(e[0].master, iv, null, 0, material, _KEY_BYTES, wrapped):
+        mem.Free(wrapped as void*)
+        _say(e, "the data key could not be encrypted")
+        ret null
+    end
+    ret wrapped
+end
+
+func _aws_wrap(
+    e: _Enc*, material: u8*, region: str, key: str, endpoint: str, size &: int
+): u8*:
+    if not e[0].kms.enabled:
+        _say(e, "an AWS data key needs aws in providers")
+        ret null
+    end
+    if not _plain_name(region, "") or key.Len() == 0:
+        _say(e, "masterKey needs a region and a key")
+        ret null
+    end
+    mut problem := ""
+    wrapped := _kms_encrypt(
+        e[0].kms, region, key, endpoint, material, _KEY_BYTES, size, problem
+    )
+    if wrapped == null: _say(e, problem) end
+    _drop(problem)
+    ret wrapped
+end
+
 func _create_key(e: _Enc*, options: bson.Doc): bson.Binary:
     if e == null: ret bson.Binary {} end
     named := options.handle != null and options.Has("keyAltNames")
@@ -432,31 +545,33 @@ func _create_key(e: _Enc*, options: bson.Doc): bson.Binary:
         end
         if not _index_names(e): ret bson.Binary {} end
     end
-    mut material := null as u8*
-    if options.handle != null and options.Has("keyMaterial"):
-        given := options.Get("keyMaterial")
-        held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
-        defer held.Free()
-        if held.len != _KEY_BYTES:
-            _say(e, "keyMaterial must be a binary of 96 bytes")
-            ret bson.Binary {}
-        end
-        material = mem.Allocate(_KEY_BYTES as u64) as u8*
-        _copy_bytes(material, held.data as u8*, _KEY_BYTES)
-    else:
-        material = _random_bytes(_KEY_BYTES)
-    end
-    size := _sealed_size(_KEY_BYTES)
-    wrapped := mem.Allocate(size as u64) as u8*
-    defer mem.Free(wrapped as void*)
-    iv := _random_bytes(_IV_BYTES)
-    defer mem.Free(iv as void*)
-    sealed := _seal(e[0].master, iv, null, 0, material, _KEY_BYTES, wrapped)
-    _wipe(material, _KEY_BYTES)
-    if not sealed:
-        _say(e, "the data key could not be encrypted")
+    provider := _text_of(options, "kmsProvider")
+    defer _drop(provider)
+    aws_key := provider == "aws"
+    if not aws_key and provider.Len() > 0 and provider != "local":
+        _say(e, "kmsProvider must be local or aws")
         ret bson.Binary {}
     end
+    if not aws_key and options.handle != null and options.Has("masterKey"):
+        _say(e, "masterKey needs kmsProvider aws")
+        ret bson.Binary {}
+    end
+    region := _text_of(options, "masterKey.region")
+    defer _drop(region)
+    key := _text_of(options, "masterKey.key")
+    defer _drop(key)
+    endpoint := _text_of(options, "masterKey.endpoint")
+    defer _drop(endpoint)
+    material := _new_material(e, options)
+    if material == null: ret bson.Binary {} end
+    mut size := 0
+    mut wrapped := null as u8*
+    if aws_key: wrapped = _aws_wrap(e, material, region, key, endpoint, size)
+    else: wrapped = _local_wrap(e, material, size)
+    end
+    _wipe(material, _KEY_BYTES)
+    if wrapped == null: ret bson.Binary {} end
+    defer mem.Free(wrapped as void*)
     id := _random_bytes(16)
     id[6] = (((id[6] as int) & 15) | 64) as u8
     id[8] = (((id[8] as int) & 63) | 128) as u8
@@ -467,7 +582,12 @@ func _create_key(e: _Enc*, options: bson.Doc): bson.Binary:
     record.Add("keyMaterial", bson.Binary { data = wrapped as void*, len = size })
     now := bson.Date { ms = time.NowMillis() }
     record.Add("creationDate", now).Add("updateDate", now).Add("status", 0)
-    record.Open("masterKey").Add("provider", "local").Close()
+    record.Open("masterKey").Add("provider", aws_key ? "aws" : "local")
+    if aws_key:
+        record.Add("region", region).Add("key", key)
+        if endpoint.Len() > 0: record.Add("endpoint", endpoint) end
+    end
+    record.Close()
     result := e[0].vault.InsertOne(record)
     if not result.ok:
         _copy_fault(e)
@@ -719,6 +839,37 @@ func _decrypt_doc(e: _Enc*, document: bson.Doc): bson.Doc:
     ret result
 end
 
+func _attached(e: _Enc*, client: usize): bool:
+    each user in e[0].users:
+        if user == client: ret true end
+    end
+    ret false
+end
+
+func _detach(e: _Enc*):
+    each user in e[0].users:
+        target := user as void* as _Client*
+        if target[0].decryptor == e as void*: target[0].decryptor = null end
+    end
+    e[0].users.Free()
+end
+
+func _reveal(client: _Client*): bool:
+    if client[0].decryptor == null or client[0].reply.handle == null: ret true end
+    e := _begin(client[0].decryptor)
+    mut plain := bson.Doc {}
+    if e != null: plain = _decrypt_doc(e, client[0].reply) end
+    client[0].reply.Free()
+    if plain.handle != null:
+        client[0].reply = plain
+        ret true
+    end
+    client[0].reply = bson.New().Add("ok", 1.0)
+    broken := client[0].decryptor as _Enc*
+    _fail(client[0].fault, "automatic decryption failed: " + broken[0].fault)
+    ret false
+end
+
 @en "NewEncryption"
 @fa "رمزنگاری جدید"
 pub func NewEncryption(
@@ -735,8 +886,10 @@ pub func NewEncryption(
     given := providers.handle == null ? bson.Value {} : providers.Get("local.key")
     held := given.kind == 5 ? given.AsBinary() : bson.Binary {}
     defer held.Free()
+    _kms_read(e[0].kms, providers)
+    local_given := given.kind != 0
     if held.len != _KEY_BYTES:
-        _say(e, _NO_MASTER)
+        if local_given or not e[0].kms.enabled: _say(e, _NO_MASTER) end
     else:
         e[0].master = mem.Allocate(_KEY_BYTES as u64) as u8*
         _copy_bytes(e[0].master, held.data as u8*, _KEY_BYTES)

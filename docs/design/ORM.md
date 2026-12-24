@@ -677,7 +677,7 @@ with `NewStore<K, T>` of their package:
 films := elasticsearch.NewStore<str, Film>(client, "films")
 docs := opensearch.NewStore<int, Film>(search, "films")
 shows := typesense.NewStore<str, Film>(ts, "films")
-people := mongodb.NewStore<int, User>(mongodb.GetCollection(mc, "app", "users"))
+people := mongodb.NewStore<int, User>(mc.DB("app").Coll("users"))
 ```
 
 | method   | Elasticsearch, OpenSearch           | Typesense                | MongoDB                  |

@@ -52,6 +52,7 @@ struct DiffPlan:
     pub notes: Vector<str> = Vector {}
     pub errors: Vector<str> = Vector {}
     pub one_way: bool = false
+    pub history: str = ""
 end
 
 pub struct SchemaDiff:
@@ -469,7 +470,7 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
         ret
     end
     where := co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name))
-    if d == sql.SQLITE or col.primary:
+    if col.primary:
         diff_refuse(p, t.name, where)
         ret
     end
@@ -506,7 +507,9 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
     end
 end
 
-func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
+func diff_table(
+    p &: DiffPlan, t: DiffTable, cat: sql.Catalog, old: sql.Table, allow_drop: bool
+):
     d := t.dialect
     table := "ALTER TABLE " + diff_q(d, old.name)
     mut primary := Vector {} as Vector<str>
@@ -525,6 +528,10 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
                 renamed.Push(old.columns.Get(was_at).name.Lower() + "," + c.name.Lower())
             end
         end
+    end
+    if d == sql.SQLITE and rebuild_needed(t, old, renamed, allow_drop):
+        diff_rebuild(p, t, cat, old, renamed, allow_drop)
+        ret
     end
     diff_unlink(p, t, old, renamed)
     mut gone := Vector {} as Vector<str>
@@ -628,7 +635,7 @@ func diff_table(p &: DiffPlan, t: DiffTable, old: sql.Table, allow_drop: bool):
         mut indexes := Vector {} as Vector<str>
         mut blocked := false
         diff_in_index(old, col.name, indexes, blocked)
-        if col.primary or (d == sql.SQLITE and blocked):
+        if col.primary:
             diff_refuse(p, t.name, co.Format1(i18.Tr("dropping column '%s'"), co.ArgStr(col.name)))
             indexes.Free()
             continue
@@ -792,7 +799,7 @@ func diff_unlink(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<st
         if kept or (not replaced and not ours):
             continue
         end
-        if d == sql.SQLITE or fk.name.Len() == 0:
+        if fk.name.Len() == 0:
             diff_refuse(p, t.name, i18.Tr("a new, changed or removed foreign key"))
             continue
         end
@@ -817,21 +824,12 @@ func diff_links(p &: DiffPlan, t: DiffTable, old: sql.Table, renamed: Vector<str
     each link in t.links:
         mine := diff_join(link.columns)
         mut found := false
-        mut changed := false
         each fk in old.foreign_keys:
             if diff_same_link(link, fk, renamed):
                 found = true
-            else str.Equals(diff_renamed(diff_join(fk.columns), renamed), mine):
-                changed = true
             end
         end
         if found:
-            continue
-        end
-        if d == sql.SQLITE:
-            if not changed:
-                diff_refuse(p, t.name, i18.Tr("a new, changed or removed foreign key"))
-            end
             continue
         end
         diff_step(
@@ -925,7 +923,7 @@ func diff_plan(
     each t in tables:
         tid := model_db_table(cat, t.name)
         if tid >= 0:
-            diff_table(p, t, cat.tables.Get(tid), allow_drop)
+            diff_table(p, t, cat, cat.tables.Get(tid), allow_drop)
         end
     end
     each old in cat.tables:
@@ -992,7 +990,13 @@ func diff_apply(cat &: sql.Catalog, statements: Vector<str>): str:
     ret failed
 end
 
-func diff_catalog(root: str, dialect: int, cat &: sql.Catalog, errors &: Vector<str>): bool:
+func diff_catalog(
+    root: str,
+    dialect: int,
+    cat &: sql.Catalog,
+    errors &: Vector<str>,
+    history &: str
+): bool:
     dir := pth.PathJoin(root, "migrations")
     cat = sql.NewCatalog(sql.DialectOf(dialect))
     if not os.IsDir(dir):
@@ -1036,7 +1040,9 @@ func diff_catalog(root: str, dialect: int, cat &: sql.Catalog, errors &: Vector<
         numbers.Insert(at_i, number)
     end
     each f in files:
-        mut report := sql.Apply(cat, io.ReadFile(pth.PathJoin(dir, f)))
+        text := io.ReadFile(pth.PathJoin(dir, f))
+        history += text + "\n;\n"
+        mut report := sql.Apply(cat, text)
         each item in report.items:
             if item.severity == sql.ERROR:
                 errors.Push("migrations/" + f + ":" + item.line + ": " + item.message)
@@ -1054,7 +1060,8 @@ func diff_verify(
     mut cat := sql.Catalog {}
     mut errors := Vector {} as Vector<str>
     defer errors.Free()
-    if not diff_catalog(root, dialect, cat, errors):
+    mut seen := ""
+    if not diff_catalog(root, dialect, cat, errors, seen):
         sql.FreeCatalog(cat)
         ret errors.Get(0).Copy()
     end
@@ -1104,11 +1111,12 @@ pub func DiffSchema(root: str, allow_drop: bool, dropped: Vector<str>): SchemaDi
     end
     dialect := tables.Get(0).dialect
     mut cat := sql.Catalog {}
-    if not diff_catalog(root, dialect, cat, out.errors):
+    mut history := ""
+    if not diff_catalog(root, dialect, cat, out.errors, history):
         sql.FreeCatalog(cat)
         ret out
     end
-    mut plan := DiffPlan { dialect = dialect }
+    mut plan := DiffPlan { dialect = dialect, history = history }
     diff_plan(tables, cat, dialect, allow_drop, dropped, plan)
     sql.FreeCatalog(cat)
     each n in plan.notes:

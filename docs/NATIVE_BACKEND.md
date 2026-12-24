@@ -2477,17 +2477,19 @@ x86-64 only. Switch: `SALAM_NG_OFF=cmpsel`. Test:
 CPU milliseconds on a busy machine, the median over the copies of each copy's
 fastest run:
 
-| Program                     | before | after |  LLVM |
-| --------------------------- | -----: | ----: | ----: |
-| `49_vector_string`, round 1 |  196.0 | 191.5 | 179.7 |
-| `49_vector_string`, round 2 |  199.4 | 197.9 | 183.3 |
-| `49_vector_string`, round 3 |  204.5 | 199.7 | 183.8 |
-| `45_hashmap_string_keys`    |  126.0 | 120.4 | 120.6 |
+| Program                           | before | after |  LLVM |
+| --------------------------------- | -----: | ----: | ----: |
+| `49_vector_string`, round 1       |  196.0 | 191.5 | 179.7 |
+| `49_vector_string`, round 2       |  199.4 | 197.9 | 183.3 |
+| `49_vector_string`, round 3       |  204.5 | 199.7 | 183.8 |
+| `45_hashmap_string_keys`, round 1 |  126.0 | 120.4 | 120.6 |
+| `45_hashmap_string_keys`, round 2 |  114.0 | 114.6 | 109.4 |
 
 Instructions: `49_vector_string` 1549M to 1494M, `45_hashmap_string_keys` 525.0M
-to 520.7M. `46`, `52`, `53` and `56` change code too and stay within about 1.5%
-either way, which is the noise here. The other 50 programs are the same
-binary.
+to 520.7M. `46`, `52`, `53` and `56` change code too. `52` was
+1.5% and 0.8% slower in two rounds and 2.7% and 2.5% faster in two others, and
+the rest stay within 1%, so none of them shows a real change. The other 50
+programs are the same binary.
 
 ## Wide ranges through multiplies
 

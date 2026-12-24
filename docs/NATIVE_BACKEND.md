@@ -877,8 +877,9 @@ then goes through:
    lane by lane, with no reassociation, so sums, infinities, signed zeros and
    whether the result is a NaN are those of the scalar loop. When two NaNs
    with different payloads meet, which one survives is not guaranteed: the
-   vector loop keeps the operand order of the source, the scalar native loop
-   may swap it in its remainder, and another backend may pick the other one.
+   native backend may swap the operands of an add or a multiplication, both in
+   vector code and in the scalar remainder, and another backend may pick the
+   other one.
    That pays when the terms cost more than the chain of adds, so the other
    float operations and `i64` to `f64` conversions in the loop, a division
    counting as eight, must number at least six on

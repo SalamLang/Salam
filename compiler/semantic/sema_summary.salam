@@ -189,6 +189,10 @@ func su_extern_reader(name: str): bool:
     ) or str.Equals(name, "strchr") or str.Equals(name, "strstr"):
         ret true
     end
+    // SQLite copies the statement it is given.
+    if g_sm_strict != 0 and (str.Equals(name, "sqlite3_exec") or str.Equals(name, "sqlite3_prepare_v2")):
+        ret true
+    end
     ret su_libc_path_reader(name)
 end
 
@@ -235,14 +239,14 @@ end
 func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     d := su_call_decl(s, call)
     if d == 0:
-        ret su_counts(a, call) ? SU_READ : SU_KEEP
+        ret su_counts(a, call) or fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
     end
     fi := su_fn_idx(s, d)
     if fi < 0:
         if at.At(a, d).is_extern and at.At(a, d).a == 0 and su_extern_reader(at.At(a, d).name):
             ret SU_READ
         end
-        ret SU_KEEP
+        ret fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
     end
     if slot >= su_np(s, fi):
         ret SU_KEEP
@@ -726,6 +730,9 @@ func su_classify0(
                 end
                 if str.StartsWith(rts, "dyn ") and su_is_free_name(mn):
                     ret deep ? SU_GROW : SU_FREE
+                end
+                if fv_lends_this(s, q2):
+                    ret SU_READ
                 end
                 if str.Equals(rts, "str") or str.Equals(rts, "uchar"):
                     ret SU_READ
@@ -1356,7 +1363,7 @@ func su_call_fresh(s &: Sema, a &: at.Ast, call: int): bool:
 
     fi := su_fn_idx(s, su_call_decl(s, call))
     if fi < 0:
-        ret false
+        ret fv_fresh(s, a, call)
     end
     ret s.sum_fresh.Get(fi) or (g_su_soft and su_grown_call(s, a, fi, false)) or
         (g_su_blank and s.sum_blank.Get(fi)) or su_pass_fresh(s, a, call, fi)
@@ -2124,6 +2131,15 @@ func su_find_items(s &: Sema, a &: at.Ast, start: int):
                     sf_copy_lits(s, a, lits)
                 end
             end
+        end
+        if fv_items_round(s, a, lits):
+            more = true
+        end
+        // The facts of a call through a function value are those of all it
+        // can run, so they count once each function has its own.
+        if not more and g_fv_on and not g_fv_items:
+            g_fv_items = true
+            more = true
         end
     end
     repeat s.own_fns.Len() - start in k:
@@ -3140,13 +3156,14 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         end
     end
     s.sum_ready = true
+    fv_collect(a)
     // Which functions the compiler made itself is looked up in the package of
     // the caller, so a fact is the same whatever else is in this pass.
     saved_global := s.global
     su_cache_begin()
     mut rounds := 0
     mut changed := true
-    limit := s.own_fns.Len() - start + 30
+    limit := s.own_fns.Len() - start + 30 + g_fv_decl.Len()
     until changed and rounds < limit:
         changed = false
         rounds++
@@ -3156,6 +3173,12 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
                 changed = true
             end
         end
+        if fv_round(s, a):
+            changed = true
+        end
+    end
+    if changed:
+        fv_reset()
     end
     if g_sm_strict != 0 and not changed:
         su_find_gives(s, a, start)

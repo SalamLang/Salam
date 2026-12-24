@@ -110,6 +110,94 @@ func pun_mem(g &: Ng, i: int, blk: int): bool:
     ret true
 end
 
+func ni_def_in(g &: Ng, l &: Lp, v: int, mk: int): bool:
+    ret v >= 0 and g.v_kind[v] == VK_INS and l.inl[g.i_blk[g.v_def[v]]] == mk
+end
+
+func ni_fits(g &: Ng, l &: Lp, i: int, mk: int): bool:
+    t := g.i_ty[i]
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if g.i_op[i] != OP_SUB or (t != T_I32 and t != T_I64) or a < 0 or b < 0 or
+        not ni_def_in(g, l, a, mk) or g.v_uses[a] < 2 or ni_def_in(g, l, b, mk):
+        ret false
+    end
+    ret g.v_kind[b] == VK_INS or g.v_kind[b] == VK_ARG
+end
+
+func ni_loop(g &: Ng, l &: Lp, h: int, mk: int): bool:
+    p := lp_outside_pred(g, l, h, mk)
+    if p < 0:
+        ret false
+    end
+    pt := g.b_last[p]
+    if pt < 0 or g.i_op[pt] != OP_BR:
+        ret false
+    end
+    mut n := 0
+    mut hit := 0
+    each b in g.b_rpo:
+        if l.inl[b] != mk:
+            continue
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_CALL:
+                ret false
+            end
+            n++
+            if ni_fits(g, l, i, mk):
+                hit++
+            end
+            i = g.i_next[i]
+        end
+    end
+    if hit != 1 or n > 24:
+        ret false
+    end
+    each b2 in g.b_rpo:
+        if l.inl[b2] != mk:
+            continue
+        end
+        mut j := g.b_first[b2]
+        until j >= 0:
+            if ni_fits(g, l, j, mk):
+                t := g.i_ty[j]
+                g.i_b[j] = p2_ins(g, pt, OP_SUB, t, const_int(g, t, 0 as i64), g.i_b[j])
+                g.i_op[j] = OP_ADD
+                g.i_f[j] = 0
+                ret true
+            end
+            j = g.i_next[j]
+        end
+    end
+    ret false
+end
+
+func neg_inv(g &: Ng): bool:
+    build_dom(g)
+    mut l := Lp {}
+    repeat g.b_first.Len():
+        l.inl.Push(0)
+    end
+    lp_find(g, l)
+    mut changed := false
+    mut mk := 5000000
+    each h in l.head:
+        mk++
+        s := lp_body(g, l, h, mk)
+        if s <= 8 and ni_loop(g, l, h, mk):
+            changed = true
+        end
+    end
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    ret changed
+end
+
 func late_arith(g &: Ng): bool:
     if g.arch != NG_ARCH_X64:
         ret false
@@ -118,6 +206,10 @@ func late_arith(g &: Ng): bool:
     mut moved := false
     count_uses(g)
     repl_grow(g)
+    if not g.off_subinv and neg_inv(g):
+        changed = true
+        count_uses(g)
+    end
     each b in g.b_rpo:
         mut i := g.b_first[b]
         until i >= 0:

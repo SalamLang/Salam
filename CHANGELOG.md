@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call. The row texts are still kept.
 - `salam init --type=cli --db=sqlite` writes a small notes program on SQLite: a `Note` model, `migrations/`, `queries/notes.sql` read with `import queries`, and a test on an in memory database.
 - `db.mongodb`: `Encryption.AutoDecrypt` (Persian `رمزگشایی خودکار`) makes a client decrypt every encrypted value it reads.
 - `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.

@@ -222,10 +222,17 @@ func su_pure_prim(a &: at.Ast, d: int, call: int): bool:
         str.Equals(ts, "f64") or str.Equals(ts, "f32") or wide_ts(ts)
 end
 
+func su_counts(a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    ret callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, callee).type_str, "void") and
+        (str.Equals(at.At(a, callee).name, "len") or str.Equals(at.At(a, callee).name, "char_code"))
+end
+
 func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     d := su_call_decl(s, call)
     if d == 0:
-        ret SU_KEEP
+        ret su_counts(a, call) ? SU_READ : SU_KEEP
     end
     fi := su_fn_idx(s, d)
     if fi < 0:
@@ -898,6 +905,25 @@ func su_root(pm &: HashMap<int, int>, id: int): int:
     ret cur
 end
 
+func su_name_home(a &: at.Ast, pm &: HashMap<int, int>, body: int, decl: int): int:
+    blk := su_parent(pm, decl)
+    mut home := body
+    repeat 2:
+        mut decls := Vector {} as Vector<int>
+        su_decls_named(a, home, at.At(a, decl).name, decls)
+        cnt := decls.Len()
+        decls.Free()
+        if cnt == 1:
+            ret home
+        end
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK:
+            ret 0
+        end
+        home = blk
+    end
+    ret 0
+end
+
 func su_classify_d(
     s &: Sema,
     a &: at.Ast,
@@ -922,12 +948,8 @@ func su_classify_d(
     if str.Len(name) == 0:
         ret SU_KEEP
     end
-    body := su_root(pm, id)
-    mut decls := Vector {} as Vector<int>
-    su_decls_named(a, body, name, decls)
-    cnt := decls.Len()
-    decls.Free()
-    if cnt != 1:
+    body := su_name_home(a, pm, su_root(pm, id), d)
+    if body == 0:
         ret SU_KEEP
     end
     mut refs := Vector {} as Vector<int>
@@ -1226,7 +1248,7 @@ func sf_fresh_str_method(key: str): bool:
         key, "upper"
     ) or str.Equals(key, "lower") or str.Equals(
         key, "repeat"
-    )
+    ) or str.Equals(key, "__piece")
 end
 
 func su_fields_has(list: str, name: str): bool:
@@ -2658,6 +2680,9 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         end
     end
     s.sum_ready = true
+    // Which functions the compiler made itself is looked up in the package of
+    // the caller, so a fact is the same whatever else is in this pass.
+    saved_global := s.global
     su_cache_begin()
     mut rounds := 0
     mut changed := true
@@ -2666,11 +2691,13 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         changed = false
         rounds++
         repeat s.own_fns.Len() - start in fk:
+            s.global = s.own_glob.Get(start + fk)
             if su_analyze(s, a, start + fk):
                 changed = true
             end
         end
     end
+    s.global = saved_global
     su_cache_end()
     repeat s.sum_ownf.Len() - start in ok:
         if changed or str.Equals(s.sum_ownf.Get(start + ok), "*"):

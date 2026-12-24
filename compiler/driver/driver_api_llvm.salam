@@ -382,7 +382,7 @@ func ll_program_links(
         g_native_bundled = xl
     end
     if str.Len(opt.llvm_target) > 0:
-        pm.SetNativePlatform(pm.PlatformOfTriple(opt.llvm_target))
+        pm.SetNativeTarget(opt.llvm_target)
         g_native_cc = "clang"
         g_native_extra.Push("--target=" + opt.llvm_target)
         mut ndk := ""
@@ -551,7 +551,8 @@ pub func Llvm(opt &: Dr): int:
     _pt_lx := pf.Begin(pf.TP_LEXER, opt.input)
     mut lok := lx.Run(lgr, modpack, sf, toks)
     pf.End(pf.TP_LEXER, _pt_lx)
-    mut a := at.NewAst()
+    mut a := opt.ssr_server ? warm_ast() : at.NewAst()
+    floor := at.Count(a)
     mut prog := 0
     _pt_ps := pf.Begin(pf.TP_PARSER, opt.input)
     mut pok := ps.Run(lgr, toks, a, prog)
@@ -596,9 +597,14 @@ pub func Llvm(opt &: Dr): int:
         table = cc.TableBuild(opt.llvm_target, defines)
         cc.TableSetPack(table, modpack)
     end
-    mut s := sm.New(lgr, sf.path, lp.Code(modpack))
+    reached_only := opt.ssr_server and not check_std_bodies(opt)
+    warm := reached_only and warm_fits(opt, warm_mode(true, true), true)
+    mut s := warm_sema(
+        lgr, opt, warm_mode(reached_only, false), true, sf.path, lp.Code(modpack), floor
+    )
     sm.SetCc(s, table)
-    sm.SetSkipUnreachedStd(s, opt.ssr_server and not check_std_bodies(opt))
+    sm.SetSkipUnreachedStd(s, reached_only)
+    first_pass := not g_libc_full_pass
     s.stop_on_system_libs = g_libc_auto and not g_libc_full_pass and lok and pok and files_ok
     g_libc_full_pass = false
     if opt.ssr_server and lo.SsrPrepared(sf.path):
@@ -609,7 +615,9 @@ pub func Llvm(opt &: Dr): int:
     _pt_se := pf.Begin(pf.TP_SEMANTIC, opt.input)
     srv_browser := opt.ssr_server and lo.SsrPrepared(sf.path)
     if srv_browser:
-        sm.DceReset()
+        if not warm:
+            sm.DceReset()
+        end
         sm.DceEnable()
         sm.DceBrowserOnlyCheck(true)
         sm.DceMarkRoot("main", entry)
@@ -627,10 +635,15 @@ pub func Llvm(opt &: Dr): int:
         sm.DceBrowserOnlyCheck(false)
         sm.DceDisable()
     end
+    if sok and reached_only and first_pass:
+        warm_wrote(
+            opt, a, s, prog, sf.path, lp.Code(modpack), warm_mode(true, true), true
+        )
+    end
     if s.needs_system_libs:
+        warm_forget()
         gap := libc_early_gap(s, lgr, pack, opt, a, prog, lp.Code(modpack), table)
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         if gap:
             ret 2
         end
@@ -645,8 +658,7 @@ pub func Llvm(opt &: Dr): int:
             lg.LOG_ERROR,
             i18.Tr("build aborted: errors in source") + " (" + opt.input + ")"
         )
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ret 1
     end
 
@@ -666,8 +678,7 @@ pub func Llvm(opt &: Dr): int:
                 i18.Tr("no entry point: define a '%s' function"), co.ArgStr(entry)
             )
         )
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ret 1
     end
 
@@ -715,8 +726,7 @@ pub func Llvm(opt &: Dr): int:
             "unknown CPU level '" + opt.cpu +
                 "' (expected x86-64, x86-64-v2, x86-64-v3 or x86-64-v4)"
         )
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ret 1
     end
     o.cpu = opt.cpu
@@ -743,8 +753,7 @@ pub func Llvm(opt &: Dr): int:
                 lg.LOG_ERROR,
                 co.Format1(i18.Tr("invalid --export value '%s' (want Fn:CName)"), co.ArgStr(spec))
             )
-            sm.Free(s)
-            at.FreeAst(a)
+            warm_free(s, a)
             ret 2
         end
         o.exports.Push(spec)
@@ -795,8 +804,7 @@ pub func Llvm(opt &: Dr): int:
     ) and freestanding_runtime_arch(opt.llvm_target):
         mut rtobj := ""
         if not build_freestanding_runtime(lgr, opt.llvm_target, rtobj):
-            sm.Free(s)
-            at.FreeAst(a)
+            warm_free(s, a)
             ret 2
         end
         o.extra_objects.Push(rtobj)
@@ -806,8 +814,7 @@ pub func Llvm(opt &: Dr): int:
                 o.linker_script = pth.PathJoin(bdir, "linker.ld")
                 mut bootobj := ""
                 if not build_esp32c3_boot(lgr, opt.llvm_target, bdir, bootobj):
-                    sm.Free(s)
-                    at.FreeAst(a)
+                    warm_free(s, a)
                     ret 2
                 end
                 o.extra_objects.Push(bootobj)
@@ -821,7 +828,9 @@ pub func Llvm(opt &: Dr): int:
     o.mark_units = not is_lib and unit_cache_applies(opt, o)
 
     _pt_cg := pf.Begin(pf.TP_CODEGEN, sf.path)
+    lv.ReadyUse(warm)
     out := lv.RunOpts(lgr, s, a, prog, module, entry, o, sf.path)
+    warm_made(out.plan, out.std_made)
     pf.End(pf.TP_CODEGEN, _pt_cg)
     if str.Len(out.unchecked) > 0:
         lg.Log(
@@ -830,8 +839,7 @@ pub func Llvm(opt &: Dr): int:
             lg.LOG_INFO,
             "std function '" + out.unchecked + "' was not analysed, building again with every std body"
         )
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ret build_with_std_bodies()
     end
     if o.cold_size:
@@ -840,14 +848,12 @@ pub func Llvm(opt &: Dr): int:
 
     mut ast_live := true
     if not is_lib and not native_dll_target(opt, o):
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ast_live = false
     end
     if str.Equals(opt.backend, "native") and is_lib:
         nlr := native_lib_finish(lgr, opt, o, out.ll_src, out.ok, lv.ErrorOf(out), a, prog)
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
         ret nlr
     end
     if str.Equals(
@@ -858,8 +864,7 @@ pub func Llvm(opt &: Dr): int:
             if nrc == 0 and native_dll_target(opt, o):
                 nrc = lib_write_api(opt, a, prog, native_dll_path(opt), native_dll_stem(opt))
             end
-            sm.Free(s)
-            at.FreeAst(a)
+            warm_free(s, a)
         end
         ret nrc
     end
@@ -892,8 +897,7 @@ pub func Llvm(opt &: Dr): int:
             co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(llpath))
         )
         if ast_live:
-            sm.Free(s)
-            at.FreeAst(a)
+            warm_free(s, a)
         end
         ret 2
     end
@@ -913,8 +917,7 @@ pub func Llvm(opt &: Dr): int:
             os.Remove(llpath)
         end
         if ast_live:
-            sm.Free(s)
-            at.FreeAst(a)
+            warm_free(s, a)
         end
         ret RC_LLVM_UNSUPPORTED
     end
@@ -1011,8 +1014,7 @@ pub func Llvm(opt &: Dr): int:
                 rc = lib_write_api(opt, a, prog, lib_final, lib_stem)
             end
             if ast_live:
-                sm.Free(s)
-                at.FreeAst(a)
+                warm_free(s, a)
             end
             ret rc
         end
@@ -1034,8 +1036,7 @@ pub func Llvm(opt &: Dr): int:
         end
     end
     if ast_live:
-        sm.Free(s)
-        at.FreeAst(a)
+        warm_free(s, a)
     end
     if rc < 0:
         ret RC_LLVM_UNSUPPORTED

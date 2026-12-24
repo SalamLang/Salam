@@ -13,14 +13,17 @@
 package main
 
 import db.mongodb
+import encoding
 import encoding.bson
 import mem
 import net.internal.rawsock
 import os
+import str
 import sync
 
-const PATH := "/tmp/salam-mongo-unix-en.sock"
-const TRAP := "/tmp/salam-mongo-trap-en.sock"
+mut path := ""
+mut trap_path := ""
+mut busy_path := ""
 
 mut wg := sync.NewWaitGroup()
 mut rogue := false
@@ -59,6 +62,19 @@ func send(c: rawsock.Socket, request: int, reply: bson.Doc):
     reply.Free()
 end
 
+func carries(request: bson.Doc, expected: str): bool:
+    sent := request.Get("payload").AsBinary()
+    defer sent.Free()
+    if sent.len != expected.Len(): ret false end
+    got := sent.data as u8*
+    want := (expected as void*) as u8*
+    repeat sent.len in i:
+        byte := want[i] == (124 as u8) ? 0 : want[i] as int
+        if byte != (got[i] as int): ret false end
+    end
+    ret true
+end
+
 func serve_one(c: rawsock.Socket): bool:
     header := mem.Allocate(16 as u64) as u8*
     defer mem.Free(header as void*)
@@ -77,7 +93,11 @@ func serve_one(c: rawsock.Socket): bool:
         if command == "isMaster": reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25) end
         if command != "isMaster" and command != "endSessions": println "  server got", command end
         if command == "isMaster" and rogue:
-            reply.Add("setName", "rs").OpenArray("hosts").Push(TRAP).Close()
+            reply.Add("setName", "rs").OpenArray("hosts").Push(trap_path).Close()
+        end
+        if command == "saslStart":
+            println "  signed in with the plus signs kept", carries(request, "|a+b|p+w+d ")
+            reply.Add("conversationId", 1).Add("done", true)
         end
         reply.Add("ok", 1.0)
         send(c, get32(header, 4), reply)
@@ -86,7 +106,7 @@ func serve_one(c: rawsock.Socket): bool:
 end
 
 func serve():
-    srv := rawsock.ListenUnix(PATH)
+    srv := rawsock.ListenUnix(path)
     sync.Done(wg)
     mut running := rawsock.Ok(srv)
     until running:
@@ -99,7 +119,7 @@ func serve():
 end
 
 func trap():
-    srv := rawsock.ListenUnix(TRAP)
+    srv := rawsock.ListenUnix(trap_path)
     sync.Done(wg)
     c := rawsock.Accept(srv)
     one := mem.Allocate(1 as u64) as u8*
@@ -115,7 +135,43 @@ func refused(uri: str):
     c.Close()
 end
 
+func place(name: str): str:
+    ret os.TempDir() + "/sm-" + name + "-en.sock"
+end
+
+func quoted(file: str): str:
+    ret str.Replace(encoding.URLEncode(file), "%2B", "+")
+end
+
+func busy():
+    _old := os.Remove(busy_path)
+    srv := rawsock.ListenUnix(busy_path)
+    mut held := Vector {} as Vector<rawsock.Socket>
+    mut refused_one := false
+    repeat 300:
+        if refused_one: break end
+        c := rawsock.ConnectUnixTimeout(busy_path, 20)
+        if rawsock.Ok(c): held.Push(c) end
+        if not rawsock.Ok(c): refused_one = true end
+    end
+    println "queue full", refused_one or SALAM_OS_WINDOWS
+    before := sync.NowMs()
+    c := mongodb.Connect("mongodb://" + quoted(busy_path) + "/?connectTimeoutMS=300&serverSelectionTimeoutMS=600")
+    println c.Ok(), sync.NowMs() - before < 8000 as i64
+    c.Close()
+    each h in held:
+        rawsock.Close(h)
+    end
+    held.Free()
+    rawsock.Close(srv)
+    println os.Remove(busy_path)
+end
+
 func main:
+    path = place("unix+")
+    trap_path = place("trap")
+    busy_path = place("busy")
+    busy()
     refused("mongodb://%2Ftmp%2Fx/?serverSelectionTimeoutMS=100")
     refused("mongodb://x.sock/?serverSelectionTimeoutMS=100")
     refused("mongodb://%2Ftmp%2Fx.sock/?tls=true")
@@ -126,14 +182,14 @@ func main:
     long.Close()
     println rawsock.Ok(rawsock.ConnectUnix("")), rawsock.Ok(rawsock.ListenUnix("/no/such/folder/x.sock"))
 
-    _stale := os.Remove(PATH)
-    _old := os.Remove(TRAP)
+    _stale := os.Remove(path)
+    _old := os.Remove(trap_path)
     sync.Add(wg, 2 as i64)
     t := spawn(serve)
     bait := spawn(trap)
     sync.Wait(wg)
 
-    c := mongodb.Connect("mongodb://%2Ftmp%2Fsalam-mongo-unix-en.sock/shop?connectTimeoutMS=2000")
+    c := mongodb.Connect("mongodb://" + quoted(path) + "/shop?connectTimeoutMS=2000")
     println c.Ok(), c.Error()
     println c.Ping()
     lost := c.RunCommand("admin", bson.New().Add("hangup", 1))
@@ -141,17 +197,20 @@ func main:
     println c.Ping()
     c.Close()
     rogue = true
-    r := mongodb.Connect("mongodb://%2Ftmp%2Fsalam-mongo-unix-en.sock/?serverSelectionTimeoutMS=300")
+    r := mongodb.Connect("mongodb://" + quoted(path) + "/?serverSelectionTimeoutMS=300")
     println r.Ok()
     r.Close()
-    rawsock.Close(rawsock.ConnectUnix(TRAP))
+    rawsock.Close(rawsock.ConnectUnix(trap_path))
     join(bait)
-    println os.Remove(TRAP)
+    println os.Remove(trap_path)
     rogue = false
-    last := mongodb.Connect("mongodb://%2Ftmp%2Fsalam-mongo-unix-en.sock/")
+    plus := mongodb.Connect("mongodb://a+b:p+w%2Bd%20@" + quoted(path) + "/?authMechanism=PLAIN")
+    println plus.Ok(), plus.Error()
+    plus.Close()
+    last := mongodb.Connect("mongodb://" + quoted(path) + "/")
     stop := last.RunCommand("admin", bson.New().Add("shutdown", 1))
     stop.Free()
     last.Close()
     join(t)
-    println os.Remove(PATH)
+    println os.Remove(path)
 end

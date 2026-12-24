@@ -1,0 +1,129 @@
+---
+name: 🧱 Native libraries
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: salam.toml that holds the [native.<name>] entry
+        default: std/db/sqlite/salam.toml
+        required: true
+      native:
+        description: the <name> of [native.<name>]
+        default: sqlite3
+        required: true
+      version:
+        description: upstream version, used in the release tag native-<name>-<version>
+        required: true
+      targets:
+        description: comma-separated platform keys, or all
+        default: all
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: native-libs-${{ github.event.inputs.native }}
+  cancel-in-progress: false
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+jobs:
+  build:
+    name: Build prebuilt static libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zig
+        run: |
+          set -eu
+          name="zig-x86_64-linux-$ZIG_VERSION"
+          curl -fL --retry 3 --max-time 300 -o "$RUNNER_TEMP/zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Build
+        env:
+          MANIFEST: ${{ github.event.inputs.manifest }}
+          NATIVE: ${{ github.event.inputs.native }}
+          VERSION: ${{ github.event.inputs.version }}
+          TARGETS: ${{ github.event.inputs.targets }}
+        run: |
+          set -eu
+          python3 tools/ci/native-prebuilt.py --manifest "$MANIFEST" --native "$NATIVE" \
+            --tag "native-$NATIVE-$VERSION" --targets "$TARGETS" --out dist
+          {
+            echo '### Paste into the manifest'
+            echo '```toml'
+            cat dist/prebuilt.toml
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-libs
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-libs
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE: ${{ github.event.inputs.native }}
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -eu
+          tag="native-$NATIVE-$VERSION"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$tag already exists; published archives never change, so bump the version instead"
+            exit 1
+          fi
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "$NATIVE $VERSION (prebuilt static libraries)" \
+            --notes "Static $NATIVE $VERSION for each target, used by salam builds that need it. Mirrored to https://cdn.salamlang.ir/releases/$tag/." \
+            dist/*.tar.gz dist/SHA256SUMS dist/prebuilt.toml
+
+  mirror:
+    name: Mirror to cdn.salamlang.ir
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Ask the server to mirror now
+        env:
+          HOST: ${{ secrets.SALAM_DEPLOY_HOST }}
+          KEY: ${{ secrets.SALAM_DEPLOY_KEY }}
+          KNOWN: ${{ secrets.SALAM_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          if [ -z "$HOST" ] || [ -z "$KEY" ] || [ -z "$KNOWN" ]; then
+            echo "::notice::deploy secrets are not all set; the server's own timer mirrors new releases within 15 minutes."
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/ssh"
+          mkdir -p "$dir" && chmod 700 "$dir"
+          printf '%s\n' "$KEY" > "$dir/id" && chmod 600 "$dir/id"
+          printf '%s\n' "$KNOWN" > "$dir/known_hosts"
+          ssh -i "$dir/id" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$dir/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+            "root@$HOST" cdn
+
+      - name: Remove SSH credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"

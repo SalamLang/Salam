@@ -1,0 +1,621 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import os
+import filepath
+import encoding.json
+import encoding.value
+
+include at "../ast.salam"
+include lp "../langpack.salam"
+include src "../source.salam"
+include tok "../token.salam"
+include sm "../semantic/semantic.salam"
+include pth "../sal_path.salam"
+
+mut g_sql_shown := Vector {} as Vector<SqlShown>
+
+struct SqlShown:
+    pub path: str = ""
+    pub owner: str = ""
+end
+
+struct ModelAt:
+    pub in_struct: bool = false
+    pub stored: bool = false
+    pub fa: bool = false
+    pub fields: Vector<str> = Vector {}
+end
+
+func sql_text_of(path: str): str:
+    ret io.ReadFile(path)
+end
+
+func utf16_units(s: str): int:
+    mut li := line_index(s)
+    p := li_pos(li, str.Len(s))
+    li_free(li)
+    ret p.ch
+end
+
+func sql_line_range(j &: Json, lines: Vector<str>, line0: int):
+    text := line0 >= 0 and line0 < lines.Len() ? str.TrimRight(lines.Get(line0)) : ""
+    lead := str.Len(text) - str.Len(str.TrimLeft(text))
+    jw_kobj(j, "range")
+    jw_kobj(j, "start")
+    jw_int(j, "line", line0 < 0 ? 0 : line0)
+    jw_int(j, "character", lead)
+    jw_end_obj(j)
+    jw_kobj(j, "end")
+    jw_int(j, "line", line0 < 0 ? 0 : line0)
+    jw_int(j, "character", utf16_units(text))
+    jw_end_obj(j)
+    jw_end_obj(j)
+end
+
+func emit_sql_diags(an &: An, j &: Json):
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    each r in an.records:
+        if str.EndsWith(r.file, ".sql"):
+            path := filepath.Clean(r.file)
+            mut known := false
+            each f in files:
+                if str.Equals(f, path):
+                    known = true
+                end
+            end
+            if not known:
+                files.Push(path)
+            end
+        end
+    end
+    jw_karr(j, "sql")
+    each file in files:
+        lines := str.Split(sql_text_of(file), "\n")
+        jw_obj(j)
+        jw_str(j, "path", file)
+        jw_karr(j, "diags")
+        mut seen := HashMap {} as HashMap<str, bool>
+        each r in an.records:
+            if str.Len(r.file) == 0 or not str.Equals(filepath.Clean(r.file), file):
+                continue
+            end
+            mut code := ""
+            msg := split_code(r.msg, code)
+            key := str.FromInt(r.line as i64) + ":" + msg
+            if seen.Has(key):
+                continue
+            end
+            seen.Put(key, true)
+            jw_obj(j)
+            sql_line_range(j, lines, r.line - 1)
+            jw_int(j, "severity", r.level == lg.LOG_ERROR ? 1 : 2)
+            if str.Len(code) > 0:
+                jw_str(j, "code", code)
+            end
+            jw_str(j, "message", msg)
+            if str.Len(r.help) > 0:
+                jw_str(j, "help", r.help)
+            end
+            jw_end_obj(j)
+        end
+        seen.Free()
+        jw_end_arr(j)
+        jw_end_obj(j)
+        lines.Free()
+    end
+    jw_end_arr(j)
+    jw_karr(j, "sqlChecked")
+    each q in an.s.queries:
+        if not os.IsDir(q.dir):
+            continue
+        end
+        entries := os.ListDir(q.dir)
+        each e in entries:
+            if str.EndsWith(e, ".sql"):
+                jw_vstr(j, filepath.Clean(pth.PathJoin(q.dir, e)))
+            end
+        end
+        entries.Free()
+    end
+    jw_end_arr(j)
+end
+
+func query_name_of_header(line: str): str:
+    mut t := str.Trim(line)
+    if not str.StartsWith(t, "--"):
+        ret ""
+    end
+    t = str.Trim(str.Substr(t, 2, str.Len(t) - 2))
+    if not str.StartsWith(t, "name:"):
+        ret ""
+    end
+    t = str.Trim(str.Substr(t, 5, str.Len(t) - 5))
+    colon := str.IndexOf(t, " :")
+    if colon >= 0:
+        t = str.Substr(t, 0, colon)
+    end
+    ret str.Trim(t)
+end
+
+func locate_query(an &: An, sv: sm.Symbol, d &: Decl):
+    mut name := sv.name
+    if sv.kind == sm.SYM_STRUCT:
+        if not str.EndsWith(name, "Row"):
+            ret
+        end
+        name = str.Substr(name, 0, str.Len(name) - 3)
+    else sv.kind != sm.SYM_FUNC:
+        ret
+    end
+    each q in an.s.queries:
+        if not os.IsDir(q.dir):
+            continue
+        end
+        entries := os.ListDir(q.dir)
+        defer entries.Free()
+        each e in entries:
+            if not str.EndsWith(e, ".sql"):
+                continue
+            end
+            path := filepath.Clean(pth.PathJoin(q.dir, e))
+            lines := str.Split(sql_text_of(path), "\n")
+            defer lines.Free()
+            repeat lines.Len() in i:
+                line := lines.Get(i)
+                if not str.Equals(query_name_of_header(line), name):
+                    continue
+                end
+                at0 := str.IndexOf(line, name)
+                if at0 < 0:
+                    continue
+                end
+                d.file = path
+                d.std = false
+                d.has_loc = true
+                d.line = i
+                d.ch = utf16_units(str.Substr(line, 0, at0))
+                d.eline = i
+                d.ech = d.ch + utf16_units(name)
+                mut body := ""
+                mut k := i + 1
+                until k < lines.Len() and str.Len(query_name_of_header(lines.Get(k))) == 0:
+                    body += str.TrimRight(lines.Get(k)) + "\n"
+                    k++
+                end
+                d.doc = "```sql\n" + str.Trim(body) + "\n```"
+                ret
+            end
+        end
+    end
+end
+
+func add_member_name_ref(an &: An, nid: int, members: Vector<int>):
+    if at.KindOf(an.a, nid) == at.AST_TUPLE:
+        repeat at.ChildCount(an.a, nid) in c:
+            add_member_name_ref(an, at.Child(an.a, nid, c), members)
+        end
+        ret
+    end
+    if at.KindOf(an.a, nid) != at.AST_IDENTIFIER:
+        ret
+    end
+    name := at.Get(an.a, nid).name
+    each m in members:
+        if lp.IdentEqual(sm.SymAt(an.s, m).name, name):
+            add_ref(an, nid, m)
+            ret
+        end
+    end
+end
+
+func add_model_refs(an &: An):
+    total := sm.SymCount(an.s)
+    mut si := 1
+    until si < total:
+        sv := sm.SymAt(an.s, si)
+        si++
+        if sv.kind != sm.SYM_STRUCT or sv.decl <= 0 or sv.decl >= at.Count(an.a):
+            continue
+        end
+        n := at.Get(an.a, sv.decl)
+        if n.kind != at.AST_STRUCT_DEF or not in_target(an, n):
+            continue
+        end
+        list := at.Models(an.a, n.ext)
+        if list.Len() == 0:
+            continue
+        end
+        mut members := Vector {} as Vector<int>
+        scope_syms(an, sv.members, members)
+        each mid in list:
+            m := at.Get(an.a, mid)
+            refs := str.Equals(m.name, "references")
+            repeat m.list.Len() in i:
+                if not refs or i == 0:
+                    add_member_name_ref(an, m.list.Get(i), members)
+                end
+            end
+        end
+        members.Free()
+    end
+end
+
+func emit_model_data(an &: An, j &: Json):
+    jw_karr(j, "models")
+    each m in an.s.models:
+        jw_vstr(j, m.name)
+    end
+    jw_end_arr(j)
+    mut dir := pth.PathDir(an.target)
+    mut db := false
+    repeat 10:
+        if str.Len(dir) == 0:
+            break
+        end
+        toml := pth.PathJoin(dir, "salam.toml")
+        if os.Exists(toml):
+            each line in str.Split(io.ReadFile(toml), "\n"):
+                if str.StartsWith(str.Trim(line), "[db]"):
+                    db = true
+                end
+            end
+            break
+        end
+        up := pth.PathDir(dir)
+        if str.Equals(up, dir):
+            break
+        end
+        dir = up
+    end
+    jw_bool(j, "db", db)
+end
+
+func line_indent(s: str): int:
+    ret str.Len(s) - str.Len(str.TrimLeft(s))
+end
+
+func line_starts_word(t: str, w: str): bool:
+    ret str.Len(w) > 0 and str.StartsWith(t, w + " ")
+end
+
+func member_word(t: str): str:
+    mut n := 0
+    until n < str.Len(t) and byte_at(t, n) != 32 and byte_at(t, n) != 40 and byte_at(t, n) != 61:
+        n++
+    end
+    w := str.Substr(t, 0, n)
+    if str.Len(lp.ModelWordCanon(w)) == 0:
+        ret ""
+    end
+    rest := str.TrimLeft(str.Substr(t, n, str.Len(t) - n))
+    if str.StartsWith(rest, "(") or str.StartsWith(rest, "="):
+        ret w
+    end
+    ret ""
+end
+
+func model_position(d: Doc, line: int): ModelAt:
+    mut out := ModelAt {}
+    pack := doc_pack(d)
+    out.fa = str.Equals(lp.Code(pack), "fa")
+    kw_struct := lp.Spelling(pack, tok.TK_KW_STRUCT)
+    kw_pub := lp.Spelling(pack, tok.TK_KW_PUB)
+    kw_end := lp.EndSpelling(pack)
+    lines := str.Split(d.text, "\n")
+    defer lines.Free()
+    if line >= lines.Len():
+        ret out
+    end
+    mut head := -1
+    mut k := line - 1
+    until k >= 0:
+        mut t := str.Trim(lines.Get(k))
+        if line_starts_word(t, kw_pub):
+            t = str.Trim(str.Substr(t, str.Len(kw_pub), str.Len(t) - str.Len(kw_pub)))
+        end
+        if line_starts_word(t, kw_struct) and str.EndsWith(t, ":"):
+            head = k
+            break
+        end
+        if str.Equals(t, kw_end) and line_indent(lines.Get(k)) == 0:
+            break
+        end
+        k--
+    end
+    if head < 0:
+        ret out
+    end
+    mut depth := 1
+    mut i := head + 1
+    until i < lines.Len() and depth > 0:
+        mut t := str.Trim(lines.Get(i))
+        if i == line:
+            out.in_struct = depth == 1
+        end
+        if str.Equals(t, kw_end):
+            depth--
+        else str.EndsWith(t, ":"):
+            depth++
+        else depth == 1 and i != line:
+            if line_starts_word(t, kw_pub):
+                t = str.Trim(str.Substr(t, str.Len(kw_pub), str.Len(t) - str.Len(kw_pub)))
+            end
+            word := member_word(t)
+            colon := str.IndexOf(t, ":")
+            if str.Len(word) > 0:
+                if str.Equals(lp.ModelWordCanon(word), "table"):
+                    out.stored = true
+                end
+            else colon > 0 and not str.Contains(str.Substr(t, 0, colon), "("):
+                out.fields.Push(str.Trim(str.Substr(t, 0, colon)))
+            end
+        end
+        i++
+    end
+    ret out
+end
+
+func model_member_doc(canon: str, fa: bool): str:
+    mut en := "The column was renamed; gives its old name."
+    mut pe := "ستون تغییر نام داده است؛ نام قدیمی آن را می گوید."
+    if str.Equals(canon, "table"):
+        en = "Names the table of this struct. A struct with a table is stored."
+        pe = "جدول این ساختار را نام می برد؛ ساختاری که جدول دارد ذخیره می شود."
+    else str.Equals(canon, "key"):
+        en = "The primary key. Without it the key is the field `id`; `key()` means no key."
+        pe = "کلید اصلی جدول. بدون آن کلید همان فیلد `id` است؛ `کلید()` یعنی بدون کلید."
+    else str.Equals(canon, "unique"):
+        en = "A unique constraint over these fields."
+        pe = "قید یکتایی روی این فیلدها."
+    else str.Equals(canon, "index"):
+        en = "An index over these fields."
+        pe = "نمایه ای روی این فیلدها."
+    else str.Equals(canon, "references"):
+        en = "A foreign key to another stored struct, with what happens on delete."
+        pe = "کلید خارجی به ساختار ذخیره شده ی دیگر، با رفتار هنگام حذف."
+    end
+    ret fa ? pe : en
+end
+
+func model_member_usage(canon: str, fa: bool): str:
+    word := lp.ModelWord(canon, fa)
+    if str.Equals(canon, "table"):
+        ret word + ` = "name"`
+    end
+    if str.Equals(canon, "references"):
+        ret word + `(field, Model, "cascade")`
+    end
+    if str.Equals(canon, "was"):
+        ret word + `(field, "old_column")`
+    end
+    if str.Equals(canon, "key"):
+        ret word + `(a, b), ` + word + `(id, "uuid7"), ` + word + `()`
+    end
+    ret word + "(a, b)"
+end
+
+func model_member_hover(d: Doc, line: int, ch: int): str:
+    mut t := line_text(d.text, line)
+    lead := line_indent(t)
+    t = str.Trim(t)
+    word := member_word(t)
+    if str.Len(word) == 0 or ch < lead or ch > lead + utf16_units(word):
+        ret ""
+    end
+    pos := model_position(d, line)
+    defer pos.fields.Free()
+    if not pos.in_struct:
+        ret ""
+    end
+    canon := lp.ModelWordCanon(word)
+    fa := not str.Equals(word, canon)
+    ret "```salam\n" + model_member_usage(canon, fa) + "\n```\n\n" + model_member_doc(canon, fa)
+end
+
+func model_snippet(canon: str, fa: bool): str:
+    word := lp.ModelWord(canon, fa)
+    mut body := word + "($1)"
+    if str.Equals(canon, "table"):
+        body = word + ` = "$1"`
+    else str.Equals(canon, "references"):
+        body = word + `(${1:field}, ${2:Model}, "${3:cascade}")`
+    else str.Equals(canon, "was"):
+        body = word + `(${1:field}, "${2:old_column}")`
+    end
+    mut j := jw_new()
+    jw_obj(j)
+    jw_str(j, "label", word)
+    jw_int(j, "kind", 15)
+    jw_str(j, "detail", model_member_usage(canon, fa))
+    jw_str(j, "insertText", body)
+    jw_int(j, "insertTextFormat", 2)
+    jw_str(j, "sortText", "0" + word)
+    jw_end_obj(j)
+    ret jw_done(j)
+end
+
+func model_names_items(d: Doc, items &: Vector<str>):
+    if not d.has_snap:
+        ret
+    end
+    models := obj(d.snap, "models")
+    if value.IsArray(models) and value.ArrayLen(models) > 0:
+        repeat value.ArrayLen(models) in k:
+            items.Push(simple_item(value.AsString(value.ArrayGet(models, k)), 22, "", "0"))
+        end
+        ret
+    end
+    globals := obj(d.snap, "globals")
+    if not value.IsArray(globals):
+        ret
+    end
+    repeat value.ArrayLen(globals) in k:
+        dv := decl_at(d.snap, value.AsInt(value.ArrayGet(globals, k)) as int)
+        if vint(dv, "kind", 0) == sm.SYM_STRUCT:
+            items.Push(simple_item(vstr(dv, "name"), 22, "", "0"))
+        end
+    end
+end
+
+func model_completion(d: Doc, line: int, lntext: str, off: int, items &: Vector<str>): bool:
+    before := str.TrimLeft(str.Substr(lntext, 0, off))
+    word := member_word(before)
+    open := str.IndexOf(before, "(")
+    mut blank := true
+    repeat str.Len(before) in i:
+        if not is_ident_byte(byte_at(before, i)):
+            blank = false
+        end
+    end
+    if not blank and (str.Len(word) == 0 or open < 0):
+        ret false
+    end
+    pos := model_position(d, line)
+    defer pos.fields.Free()
+    if not pos.in_struct:
+        ret false
+    end
+    if blank:
+        db := d.has_snap and vbool(d.snap, "db")
+        if not pos.stored and not db:
+            ret false
+        end
+        if not pos.stored:
+            items.Push(model_snippet("table", pos.fa))
+        else:
+            each canon in ["key", "unique", "index", "references", "was"]:
+                items.Push(model_snippet(canon, pos.fa))
+            end
+        end
+        ret false
+    end
+    mut depth := 0
+    mut arg := 0
+    mut quoted := false
+    mut i := open
+    until i < str.Len(before):
+        c := byte_at(before, i)
+        if c == 34:
+            quoted = not quoted
+        else not quoted:
+            if c == 40:
+                depth++
+            else c == 41:
+                depth--
+            else depth == 1 and (c == 44 or (c == 216 and i + 1 < str.Len(before) and byte_at(
+                before, i + 1
+            ) == 140)):
+                arg++
+            end
+        end
+        i++
+    end
+    if depth <= 0:
+        ret false
+    end
+    canon := lp.ModelWordCanon(word)
+    if quoted:
+        ret true
+    end
+    if str.Equals(canon, "references") and arg == 1:
+        model_names_items(d, items)
+    else str.Equals(canon, "references") and arg == 2:
+        each action in ["\"cascade\"", "\"restrict\"", "\"set null\""]:
+            items.Push(simple_item(action, 12, "", "0"))
+        end
+    else str.Equals(canon, "key") and arg > 0 and pos.fields.Len() > 0:
+        each maker in ["\"uuid4\"", "\"uuid7\"", "\"ulid\""]:
+            items.Push(simple_item(maker, 12, "", "1"))
+        end
+        each f in pos.fields:
+            items.Push(simple_item(f, 5, "", "0"))
+        end
+    else not str.Equals(canon, "was") or arg == 0:
+        each f in pos.fields:
+            items.Push(simple_item(f, 5, "", "0"))
+        end
+    end
+    ret true
+end
+
+func sql_publish(path: str, items: str):
+    send_notify(
+        "textDocument/publishDiagnostics",
+        "{\"uri\":" + jq(path_to_uri(path)) + ",\"diagnostics\":" + items + "}"
+    )
+end
+
+func sql_listed(list: value.Value, path: str): bool:
+    if not value.IsArray(list):
+        ret false
+    end
+    repeat value.ArrayLen(list) in i:
+        item := value.ArrayGet(list, i)
+        mut got := ""
+        if value.IsObject(item):
+            got = vstr(item, "path")
+        else:
+            got = value.AsString(item)
+        end
+        if str.Equals(got, path):
+            ret true
+        end
+    end
+    ret false
+end
+
+func publish_sql(d: Doc):
+    now := obj(d.snap, "sql")
+    checked := obj(d.snap, "sqlChecked")
+    mut keep := Vector {} as Vector<SqlShown>
+    each s in g_sql_shown:
+        if sql_listed(now, s.path):
+            continue
+        end
+        if str.Equals(s.owner, d.uri) or sql_listed(checked, s.path):
+            sql_publish(s.path, "[]")
+        else:
+            keep.Push(s)
+        end
+    end
+    g_sql_shown.Free()
+    g_sql_shown = keep
+    if not value.IsArray(now):
+        ret
+    end
+    repeat value.ArrayLen(now) in i:
+        entry := value.ArrayGet(now, i)
+        path := vstr(entry, "path").Copy()
+        sql_publish(path, diag_items(entry))
+        g_sql_shown.Push(SqlShown { path = path, owner = d.uri.Copy() })
+    end
+end
+
+func forget_sql(uri: str):
+    mut keep := Vector {} as Vector<SqlShown>
+    each s in g_sql_shown:
+        if str.Equals(s.owner, uri):
+            sql_publish(s.path, "[]")
+        else:
+            keep.Push(s)
+        end
+    end
+    g_sql_shown.Free()
+    g_sql_shown = keep
+end

@@ -1,0 +1,4 @@
+CREATE TABLE files (
+    `شناسه` INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    `داده` LONGBLOB NOT NULL
+);

@@ -114812,22 +114812,6 @@ const _DNS_WAIT_MS := 3000
 const _SRV_RESCAN_MS := 60000
 const _RESCAN_WAIT_MS := 1000
 const _RESCAN_BUDGET_MS := 2000
-func _drop_records(records &: dns.Records):
-each record in records.items:
-_drop(record.name)
-_drop(record.data)
-end
-records.items.Free()
-end
-func _drop_message(message &: dns.Message):
-each question in message.questions.items:
-_drop(question.name)
-end
-message.questions.items.Free()
-_drop_records(message.answers)
-_drop_records(message.authorities)
-_drop_records(message.extras)
-end
 func _ask_dns(
 server: str, name: str, qtype: int, rescan: bool, answer &: dns.Message, problem &: str
 ): bool:
@@ -114853,7 +114837,7 @@ answer = reply
 found = true
 else:
 if reply.qr: why = reply.tc ? "the DNS answer was cut off" : "the DNS server failed" end
-_drop_message(reply)
+dns.FreeMessage(reply)
 end
 end
 end
@@ -114942,7 +114926,7 @@ problem &: str
 ): bool:
 mut answer := dns.Message {}
 if not _ask_dns(server, query, dns.TypeSRV, rescan, answer, problem): ret false end
-defer _drop_message(answer)
+defer dns.FreeMessage(answer)
 each record in answer.answers.items:
 if record.rtype == dns.TypeSRV and problem.Len() == 0:
 target := _normal_name(record.data)
@@ -115009,7 +114993,7 @@ end
 func _txt_defaults(o &: _Options, problem &: str):
 mut answer := dns.Message {}
 if not _ask_dns(o.srv_server, o.srv_name, dns.TypeTXT, false, answer, problem): ret end
-defer _drop_message(answer)
+defer dns.FreeMessage(answer)
 mut seen := 0
 each record in answer.answers.items:
 if record.rtype == dns.TypeTXT:
@@ -510431,7 +510415,7 @@ until p < end_pos:
 label_len := _ub(data, p)
 cstart := p + 1
 if cstart + label_len > end_pos: ret out end
-out += _bytes_to_str((data as i64 + cstart) as void*, label_len)
+if label_len > 0: out += _bytes_to_str((data as i64 + cstart) as void*, label_len) end
 p = cstart + label_len
 end
 ret out
@@ -510578,51 +510562,41 @@ if not _read_exact(sock, buf, n, deadline): ret false end
 out = Decode(buf, n)
 ret true
 end
-func _free_records(records &: Records):
-each record in records.items:
-if record.name.Len() > 0: mem.Free(record.name as void*) end
-if record.data.Len() > 0: mem.Free(record.data as void*) end
-end
-records.items.Free()
-end
-func _free_message(message &: Message):
-each question in message.questions.items:
-if question.name.Len() > 0: mem.Free(question.name as void*) end
-end
-message.questions.items.Free()
-_free_records(message.answers)
-_free_records(message.authorities)
-_free_records(message.extras)
-end
 func _lookup_records(name: str, qtype: int): Records:
 mut out := Records {}
-servers := DefaultServers()
+mut servers := DefaultServers()
 mut si := 0
 until si < servers.Len():
-msg := QueryServer(servers.Get(si), name, qtype, 3000)
+mut msg := QueryServer(servers.Get(si), name, qtype, 3000)
 if msg.answers.items.Len() > 0:
 mut i := 0
 until i < msg.answers.items.Len():
 rec := msg.answers.items.Get(i)
 if rec.rtype == qtype:
-out.items.Push(rec)
+mut kept := rec
+kept.name = str.Clone(rec.name)
+kept.data = str.Clone(rec.data)
+out.items.Push(kept)
 end
 i++
 end
+FreeMessage(msg)
 si = servers.Len()
 continue
 end
+FreeMessage(msg)
 si++
 end
+servers.FreeAll()
 ret out
 end
-func _records_to_strings(recs: Records): Vector<str>:
+func _lookup_strings(name: str, qtype: int): Vector<str>:
+mut recs := _lookup_records(name, qtype)
 mut out := Vector {} as Vector<str>
-mut i := 0
-until i < recs.items.Len():
-out.Push(recs.items.Get(i).data)
-i++
+each rec in recs.items:
+out.Push(str.Clone(rec.data))
 end
+FreeRecords(recs)
 ret out
 end
 @en "EncodeQuery"
@@ -510720,6 +510694,26 @@ xi++
 end
 ret msg
 end
+@en "FreeRecords"
+@fa "آزادسازی رکوردها"
+pub func FreeRecords(records &: Records):
+each record in records.items:
+if record.name.Len() > 0: mem.Free(record.name as void*) end
+if record.data.Len() > 0: mem.Free(record.data as void*) end
+end
+records.items.Free()
+end
+@en "FreeMessage"
+@fa "آزادسازی پیام"
+pub func FreeMessage(message &: Message):
+each question in message.questions.items:
+if question.name.Len() > 0: mem.Free(question.name as void*) end
+end
+message.questions.items.Free()
+FreeRecords(message.answers)
+FreeRecords(message.authorities)
+FreeRecords(message.extras)
+end
 @en "Lookup"
 @fa "جستجو"
 pub func Lookup(host: str): str:
@@ -510765,10 +510759,10 @@ mut whole := Message {}
 until_when := timeout_ms > 0 ? deadline : sync.NowMs() + (3000 as i64)
 if _query_tcp(host, port, q, until_when, whole):
 if whole.qr and whole.id == id:
-_free_message(reply)
+FreeMessage(reply)
 ret whole
 end
-_free_message(whole)
+FreeMessage(whole)
 end
 end
 ret reply
@@ -510781,7 +510775,8 @@ mut out := Vector {} as Vector<str>
 if SALAM_OS_UNIX:
 if os.Exists("/etc/resolv.conf"):
 content := io.ReadFile("/etc/resolv.conf")
-lines := str.Split(content, "\n")
+mut lines := str.Split(content, "\n")
+defer lines.FreeAll()
 mut i := 0
 until i < lines.Len():
 line := _strip(lines.Get(i))
@@ -510804,19 +510799,21 @@ end
 @en "LookupA"
 @fa "جستجوی آ"
 pub func LookupA(name: str): Vector<str>:
-ret _records_to_strings(_lookup_records(name, TypeA))
+ret _lookup_strings(name, TypeA)
 end
 @en "LookupAAAA"
 @fa "جستجوی کواداِی"
 pub func LookupAAAA(name: str): Vector<str>:
-ret _records_to_strings(_lookup_records(name, TypeAAAA))
+ret _lookup_strings(name, TypeAAAA)
 end
 @en "LookupCNAME"
 @fa "جستجوی سی‌نیم"
 pub func LookupCNAME(name: str): str:
-recs := _lookup_records(name, TypeCNAME)
-if recs.items.Len() > 0: ret recs.items.Get(0).data end
-ret ""
+mut names := _lookup_strings(name, TypeCNAME)
+mut first := ""
+if names.Len() > 0: first = str.Clone(names.Get(0)) end
+names.FreeAll()
+ret first
 end
 @en "LookupMX"
 @fa "جستجوی ام‌ایکس"
@@ -510831,7 +510828,7 @@ end
 @en "LookupTXT"
 @fa "جستجوی تی‌ایکس‌تی"
 pub func LookupTXT(name: str): Vector<str>:
-ret _records_to_strings(_lookup_records(name, TypeTXT))
+ret _lookup_strings(name, TypeTXT)
 end
 @en "LookupPTR"
 @fa "جستجوی معکوس"
@@ -510839,7 +510836,7 @@ pub func LookupPTR(ip: str): Vector<str>:
 mut rname := _reverse_name4(ip)
 if rname.Len() == 0: rname = _reverse_name6(ip) end
 if rname.Len() == 0: ret Vector {} end
-ret _records_to_strings(_lookup_records(rname, TypePTR))
+ret _lookup_strings(rname, TypePTR)
 end
 package doh
 import mem
@@ -511662,8 +511659,8 @@ func _groups(part: str, out &: Vector<int>): bool:
 if part.Len() == 0:
 ret true
 end
-items := str.Split(part, ":")
-defer items.Free()
+mut items := str.Split(part, ":")
+defer items.FreeAll()
 repeat items.Len() in i:
 g := _hex_group(items.Get(i))
 if g < 0:
@@ -511683,8 +511680,8 @@ if n.EndsWith("."):
 n = n.Substr(0, n.Len() - 1)
 end
 if n.Len() > 0:
-labels := str.Split(n, ".")
-defer labels.Free()
+mut labels := str.Split(n, ".")
+defer labels.FreeAll()
 repeat labels.Len() in i:
 l := labels.Get(i)
 compress.BufPush(b, l.Len())
@@ -511727,8 +511724,8 @@ end
 @en "ParseIPv4"
 @fa "تجزیه آی‌پی۴"
 pub func ParseIPv4(text: str, out &: compress.ByteBuf): bool:
-parts := str.Split(text, ".")
-defer parts.Free()
+mut parts := str.Split(text, ".")
+defer parts.FreeAll()
 if parts.Len() != 4:
 ret false
 end
@@ -512212,24 +512209,26 @@ end
 func _server_ips(r: Resolver, srv: Server): Vector<str>:
 mut out := Vector {} as Vector<str>
 repeat srv.addrs.Len() in i:
-out.Push(srv.addrs.Get(i))
+out.Push(str.Clone(srv.addrs.Get(i)))
 end
 if out.Len() > 0:
 ret out
 end
 if IsIP(srv.host):
-out.Push(srv.host)
+out.Push(str.Clone(srv.host))
 ret out
 end
 repeat r.st[0].bootstrap.Len() in i:
-q := Query(r.st[0].bootstrap.Get(i), srv.host, dns.TypeA, r.st[0].timeout_ms)
+mut q := Query(r.st[0].bootstrap.Get(i), srv.host, dns.TypeA, r.st[0].timeout_ms)
 if q.ok:
 repeat q.msg.answers.items.Len() in j:
 rec := q.msg.answers.items.Get(j)
 if rec.rtype == dns.TypeA:
-out.Push(rec.data)
+out.Push(str.Clone(rec.data))
 end
 end
+dns.FreeMessage(q.msg)
+FreeResponse(q)
 end
 if out.Len() > 0:
 ret out
@@ -512247,10 +512246,11 @@ if a.ok:
 repeat a.msg.answers.items.Len() in i:
 rec := a.msg.answers.items.Get(i)
 if rec.rtype == qtype:
-out.Push(rec.data)
+out.Push(str.Clone(rec.data))
 end
 end
 end
+dns.FreeMessage(a.msg)
 FreeAnswer(a)
 ret out
 end
@@ -512340,7 +512340,7 @@ mut got := Response {}
 mut found := false
 repeat st[0].servers.Len() in i:
 srv := st[0].servers.Get(i)
-ips := _server_ips(r, srv)
+mut ips := _server_ips(r, srv)
 _bump(r, 2)
 mut j := 0
 until j < ips.Len() and not found:
@@ -512351,13 +512351,14 @@ found = true
 else q.ok:
 err = srv.name + " rcode " + str.FromInt(q.msg.rcode as i64)
 mut qq := q
+dns.FreeMessage(qq.msg)
 FreeResponse(qq)
 else:
 err = srv.name + ": " + q.err
 end
 j++
 end
-ips.Free()
+ips.FreeAll()
 if found:
 break
 end
@@ -512427,19 +512428,20 @@ end
 @en "LookupCNAME"
 @fa "جستجوی سی‌نیم"
 pub func LookupCNAME(r: Resolver, name: str): str:
-v := _collect(r, name, dns.TypeCNAME)
-defer v.Free()
+mut v := _collect(r, name, dns.TypeCNAME)
+mut first := ""
 if v.Len() > 0:
-ret v.Get(0)
+first = str.Clone(v.Get(0))
 end
-ret ""
+v.FreeAll()
+ret first
 end
 @en "LookupHost"
 @fa "جستجوی میزبان"
 pub func LookupHost(r: Resolver, name: str): Vector<str>:
 if IsIP(name):
 mut one := Vector {} as Vector<str>
-one.Push(name)
+one.Push(str.Clone(name))
 ret one
 end
 v := LookupA(r, name)
@@ -512496,7 +512498,7 @@ pub tcp_ok: bool = false
 pub st: StubState* = null
 end
 func _answer(st: StubState*, q: compress.ByteBuf): compress.ByteBuf:
-msg := dns.Decode(q.data, q.len)
+mut msg := dns.Decode(q.data, q.len)
 id := msg.id
 mut out := compress.NewByteBuf()
 mut done := false
@@ -512516,8 +512518,10 @@ id, qn.name, qn.qtype, 2, empty
 empty.Free()
 done = true
 end
+dns.FreeMessage(a.msg)
 FreeAnswer(a)
 end
+dns.FreeMessage(msg)
 if done:
 _n := atomic_add(st[0].served, 1 as i64)
 else:
@@ -512535,6 +512539,9 @@ end
 compress.BufFree(out)
 mut qq := j[0].query
 compress.BufFree(qq)
+if j[0].host.Len() > 0:
+mem.Free(j[0].host as void*)
+end
 mem.Free(j as void*)
 _d := atomic_add(st[0].inflight, -1 as i64)
 end
@@ -512628,7 +512635,10 @@ host = fh,
 port = fp
 }
 _t := spawn(_handle, j)
+else fh.Len() > 0:
+mem.Free(fh as void*)
 end
+fh = ""
 end
 mem.Free(buf)
 end
@@ -578084,10 +578094,10 @@ end
 func _resolve(host: str): str:
 o := _options()
 if not o.use_doh or tunnel.IsIP(host): ret host end
-ips := doh.LookupHost(o.resolver, host)
-defer ips.Free()
+mut ips := doh.LookupHost(o.resolver, host)
+defer ips.FreeAll()
 if ips.Len() == 0: ret host end
-ret ips[0]
+ret str.Clone(ips[0])
 end
 func _connect(host: str, port: int, s: transport.Settings): transport.Conn:
 mut st := s

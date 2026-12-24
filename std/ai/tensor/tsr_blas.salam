@@ -27,9 +27,14 @@ if SALAM_OS_MAC:
     const _BL_NO_TRANS := 111
     const _BL_SINGLE := 1
 
+    const _BL_SIG_BLOCK := 1
+    const _BL_SIG_SETMASK := 3
+    const _BL_SIG_ASYNC := -3833
+
     const _BL_GEMM := 1
     const _BL_SET := 2
     const _BL_GET := 3
+    const _BL_MASK := 4
 
     const _BL_READY := 2 as i64
     const _BL_NONE := 3 as i64
@@ -38,7 +43,7 @@ end
 mut _blas_off := false
 
 if SALAM_OS_MAC:
-    mut _blas_c := mem.MustAllocateZeroed(32 as u64) as i64*
+    mut _blas_c := mem.MustAllocateZeroed(40 as u64) as i64*
 
     func _blas_probe(x: f32): f32: ret x + x end
 
@@ -60,10 +65,12 @@ if SALAM_OS_MAC:
         gemm := dl.Sym(lib, "cblas_sgemm")
         set := dl.Sym(lib, "BLASSetThreading")
         get := dl.Sym(lib, "BLASGetThreading")
-        if gemm == null or set == null or get == null: ret _BL_NONE end
+        mask := dl.Sym(lib, "pthread_sigmask")
+        if gemm == null or set == null or get == null or mask == null: ret _BL_NONE end
         _blas_c[_BL_GEMM] = gemm as i64
         _blas_c[_BL_SET] = set as i64
         _blas_c[_BL_GET] = get as i64
+        _blas_c[_BL_MASK] = mask as i64
         old := _blas_threading(_BL_SINGLE)
         now := _blas_threading(old)
         if now != _BL_SINGLE: ret _BL_NONE end
@@ -83,22 +90,29 @@ if SALAM_OS_MAC:
         ret s == _BL_READY
     end
 
-    func _blas_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int, t: int): bool:
+    func _blas_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int): bool:
         if not _blas_wants(n, kn, m): ret false end
         gemm := _blas_c[_BL_GEMM] as void* as extern func (
             i32, i32, i32, i32, i32, i32, f32, f32*, i32, f32*, i32, f32, f32*, i32
         )
         one := 1.0 as f32
-        mut old := _BL_SINGLE
-        if t <= 1: old = _blas_threading(_BL_SINGLE) end
+        old := _blas_threading(_BL_SINGLE)
+        sigmask := _blas_c[_BL_MASK] as void* as extern func (i32, void*, void*) i32
+        hold := mem.MustAllocateZeroed(4 as u64) as i32*
+        mask := mem.MustAllocateZeroed(4 as u64)
+        hold[0] = _BL_SIG_ASYNC
+        held := sigmask(_BL_SIG_BLOCK, hold as void*, mask) == 0
         gemm(_BL_ROW_MAJOR, _BL_NO_TRANS, _BL_NO_TRANS, n, m, kn, one, px, kn, py, m, one, pr, m)
+        if held: sigmask(_BL_SIG_SETMASK, mask, null) end
+        mem.Free(hold as void*)
+        mem.Free(mask)
         if old != _BL_SINGLE: _r := _blas_threading(old) end
         ret true
     end
 else:
     func _blas_ready(): bool: ret false end
 
-    func _blas_gemm(_x: f32*, _y: f32*, _r: f32*, _n: int, _k: int, _m: int, _t: int): bool:
+    func _blas_gemm(_x: f32*, _y: f32*, _r: f32*, _n: int, _k: int, _m: int): bool:
         ret false
     end
 end

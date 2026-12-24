@@ -10,6 +10,7 @@ include co "../sal_core.salam"
 include lg "../logger.salam"
 include dg "../diag.salam"
 include at "../ast.salam"
+include dk "../diskcache.salam"
 include lp "../langpack.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
@@ -34,9 +35,12 @@ const K_WARM_READY := "ready"
 const K_WARM_BUSY := "busy"
 const K_WARM_ANSWERED := 113
 const K_WARM_REPLY_FD := 200
+const K_WARM_PATIENCE := 10000
+const K_WARM_KEPT := "salam-warm-1"
 
 mut g_warm_note := ""
 mut g_warm_wrote := ""
+mut g_warm_early := false
 mut g_warm_ready := false
 mut g_warm_wants := ""
 mut g_warm_std := ""
@@ -245,6 +249,73 @@ func warm_load(wants: str):
     end
 end
 
+func warm_kept_file(tag: str, name: str): str:
+    dir := pkg_cache_dir()
+    ret str.Len(dir) == 0 ? "" : pth.PathJoin(
+        dir, "warm/" + (str.Len(tag) > 0 ? "server-" : "page-") + name + ".std"
+    )
+end
+
+func warm_kept_slot(line: str): str:
+    words := warm_words(line)
+    repeat words.Len() - 1 in i:
+        word := words.Get(i + 1)
+        if not str.StartsWith(word, "-"):
+            mut h := dk.Hash {}
+            dk.Feed(h, abs_of(word))
+            ret str.Substr(dk.Hex(h), 0, 2)
+        end
+    end
+    ret "00"
+end
+
+func warm_kept_any(line: str): bool:
+    each name in [warm_kept_slot(line), "last"]:
+        file := warm_kept_file("", name)
+        if str.Len(file) > 0 and os.Exists(file):
+            ret true
+        end
+    end
+    ret false
+end
+
+func warm_kept_head(digest: str): str:
+    ret K_WARM_KEPT + "\t" + digest + "\t" + compiler_identity()
+end
+
+func warm_kept_read(tag: str, line: str, digest: str): str:
+    if str.Len(digest) == 0:
+        ret ""
+    end
+    head := warm_kept_head(digest) + "\n"
+    each name in [warm_kept_slot(line), "last"]:
+        file := warm_kept_file(tag, name)
+        if str.Len(file) > 0 and os.Exists(file):
+            text := io.ReadFile(file)
+            if str.StartsWith(text, head) and str.EndsWith(text, "\n" + K_WARM_KEPT + "\n"):
+                skip := str.Len(head)
+                ret str.Substr(text, skip, str.Len(text) - skip - str.Len(K_WARM_KEPT) - 1)
+            end
+        end
+    end
+    ret ""
+end
+
+func warm_kept_write(tag: str, line: str, digest: str, wants: str):
+    if str.Len(digest) == 0 or (str.Len(tag) > 0 and not str.Contains(wants, "\n=")):
+        ret
+    end
+    each name in [warm_kept_slot(line), "last"]:
+        file := warm_kept_file(tag, name)
+        if str.Len(file) == 0 or os.MkdirAll(dir_of(file)) != 0:
+            ret
+        end
+        part := file + pkg_temp_suffix()
+        text := warm_kept_head(digest) + "\n" + wants + K_WARM_KEPT + "\n"
+        pkg_publish(part, file, os.WriteFile(part, text) >= 0)
+    end
+end
+
 func warm_words(line: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     mut word := ""
@@ -387,12 +458,12 @@ end
 
 // warm_ask sends one request and waits for the answer. The helper gets ready
 // for the next one after it has answered: until then it gives 'busy'.
-func warm_ask(exe: str, ask: str): str:
+func warm_ask(exe: str, ask: str, patience: int): str:
     if not warm_start(exe):
         ret ""
     end
     if g_warm_busy:
-        note := g_warm_child.ReadLine(0)
+        note := g_warm_child.ReadLine(patience)
         if note.timed_out:
             ret K_WARM_BUSY
         end
@@ -418,11 +489,15 @@ func warm_run(exe: str, dir: str, line: str, log: str, hmr: bool): int:
         ret -1
     end
     ask := dir + "\t" + log + "\t" + log + ".std\t" + (hmr ? "1" : "0") + "\t" + line + "\n"
-    mut text := warm_ask(exe, ask)
+    if g_warm_state == 0:
+        g_warm_early = not hmr and warm_kept_any(line)
+    end
+    patience := g_warm_early ? K_WARM_PATIENCE : 0
+    mut text := warm_ask(exe, ask, patience)
     if str.Equals(text, K_WARM_AGAIN):
         warm_stop()
         g_warm_state = 0
-        text = warm_ask(exe, ask)
+        text = warm_ask(exe, ask, patience)
     end
     if str.Equals(text, K_WARM_BUSY):
         ret -1
@@ -467,6 +542,7 @@ end
 pub func WarmLoop(run: func (Vector<str>) int): int:
     mut generators := false
     mut note := ""
+    mut kept := ""
     until true:
         parts := str.Split(io.Input(), "\t")
         if parts.Len() != 5 and parts.Len() != 6:
@@ -482,7 +558,7 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
         if os.Exists(note) and os.Remove(note) != 0:
             break
         end
-        _d := std_digest(sm.GetStdlibRoot())
+        digest := std_digest(sm.GetStdlibRoot())
         warm_srv_start(line)
         io.Flush()
         pid := process.Fork()
@@ -493,6 +569,19 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
                     parts.Get(0), parts.Get(1), str.Equals(parts.Get(3), "1"), line, tag, run
                 )
             )
+        end
+        if pid > 0 and not generators:
+            kept = warm_kept_read(tag, line, digest)
+            if str.Len(kept) > 0:
+                mut early := warm_words(line)
+                early.Insert(0, "salam")
+                g_warm_setup = true
+                _e := run(early)
+                g_warm_setup = false
+                warm_load(kept)
+                lo.KeepGenerators()
+                generators = true
+            end
         end
         code := pid > 0 ? process.WaitPid(pid) : -1
         if code != K_WARM_ANSWERED:
@@ -518,6 +607,10 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
         if not generators:
             lo.KeepGenerators()
             generators = true
+        end
+        if code == K_WARM_ANSWERED and str.Len(wants) > 0 and not str.Equals(wants, kept):
+            warm_kept_write(tag, line, digest, wants)
+            kept = wants
         end
         if str.Len(tag) == 0:
             println K_WARM_READY

@@ -136,6 +136,12 @@ save server
 server "server again" 4
 stop
 start
+sed 's/one-name/three-name/' "$work/site/server.salam" >"$work/site/page.salam"
+server "server of a new helper" 5
+sed 's/one-name/four-name/' "$work/site/server.salam" >"$work/site/page.salam"
+server "next server of it" 6
+stop
+start
 save gui
 compare "page after a server"
 

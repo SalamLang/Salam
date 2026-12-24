@@ -39,6 +39,7 @@ pub struct SfCand:
     pub fresh: bool = false
     pub nasg: int = 0
     pub dup: bool = false
+    pub blank: bool = false
     pub drop: bool = false
     pub moved: bool = false
     pub armfree: bool = false
@@ -896,6 +897,15 @@ func sf_collect(
                             kind = ck
                         })
                     end
+                else not at.At(a, c).is_mut and sf_blank_call(s, a, ci0):
+                    cs.Push(SfCand {
+                        name = at.At(a, c).name,
+                        decl = c,
+                        blk = nid,
+                        idx = j,
+                        kind = 0,
+                        blank = true
+                    })
                 else not at.At(a, c).is_mut and sf_dupable(s, a, body, ci0):
                     cs.Push(SfCand {
                         name = at.At(a, c).name,
@@ -913,7 +923,7 @@ func sf_collect(
                 mut cq := cs.Get(q)
                 if cq.blk == nid and not cq.armfree:
                     cq.armfree = true
-                    if cq.acc or cq.dup or cq.kind != 0:
+                    if cq.acc or cq.dup or cq.blank or cq.kind != 0:
                         cq.ok = false
                     end
                     cs.Set(q, cq)
@@ -1373,15 +1383,14 @@ func sf_unwrap_node(a &: at.Ast, nid: int): bool:
     ret nid != 0 and at.KindOf(a, nid) == at.AST_MATCH and at.At(a, nid).synthetic
 end
 
-func sf_join_unwrap(a &: at.Ast, nid: int): bool:
-    if not sf_is_concat(a, nid):
-        ret false
-    end
-    n := at.At(a, nid)
-    ret sf_unwrap_node(a, n.a) or sf_unwrap_node(a, n.b)
+func sf_blank_call(s &: Sema, a &: at.Ast, t: int): bool:
+    ret su_blank_call(s, a, t) and not sf_server_call(s, a, t)
 end
 
 func sf_cmp_side(s &: Sema, a &: at.Ast, body: int, bin: int, t: int): bool:
+    if sf_blank_call(s, a, t):
+        ret true
+    end
     if sf_is_concat(a, bin) and not sf_unwrap_node(a, t):
         ret false
     end
@@ -1425,7 +1434,7 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     if k == at.AST_BINARY:
-        if sf_compare_op(n.op) or sf_join_unwrap(a, nid):
+        if sf_compare_op(n.op) or sf_is_concat(a, nid):
             out.Push(nid)
         end
         sf_tmp_cands(a, n.a, out)
@@ -1447,7 +1456,8 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if sf_split_call(s, a, t):
         ret ai == 0 and sf_std_decl(s, a, call, "Join", "basic.salam")
     end
-    if not sf_owned_expr(s, a, body, t, 0) and not sf_dupable(s, a, body, t):
+    blank := sf_blank_call(s, a, t)
+    if not blank and not sf_owned_expr(s, a, body, t, 0) and not sf_dupable(s, a, body, t):
         ret false
     end
     if sf_is_print(a, at.At(a, call).a):
@@ -1457,7 +1467,7 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if eff == SU_READ:
         ret true
     end
-    ret eff == SU_KEEP and str.Equals(at.At(a, t).type_str, "str") and
+    ret eff == SU_KEEP and not blank and str.Equals(at.At(a, t).type_str, "str") and
         str.Equals(at.At(a, call).type_str, "str") and su_arg_ret_only(s, call, ai + 1) and
         not su_call_fresh(s, a, call) and not sf_server_call(s, a, call)
 end
@@ -1497,7 +1507,7 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, body: int, call: int): bool:
     if not sf_recv_read_key(su_method_key(at.At(a, callee).name)):
         ret false
     end
-    ret sf_owned_expr(s, a, body, obj, 0)
+    ret sf_owned_expr(s, a, body, obj, 0) or sf_blank_call(s, a, obj)
 end
 
 func sf_has_tmp(s &: Sema, a &: at.Ast, body: int, e: int): bool:
@@ -2500,6 +2510,39 @@ func sf_bool_lit(s &: Sema, a &: at.Ast, val: bool, sp: co.SrcSpan): int:
     v.sema_type = sema_ty(s, TY_BOOL)
     at.Put(a, id, v)
     ret id
+end
+
+func sf_filled(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
+    un := at.Get(a, c.use)
+    idn := ea_ident(a, c.name, sp)
+    sf_typed(a, idn, un.type_str, un.sema_type)
+    cond := sf_dup(s, a, idn)
+    mut cv := at.Get(a, cond)
+    cv.op = tok.TK_NE
+    cv.type_str = "bool"
+    cv.sema_type = sema_ty(s, TY_BOOL)
+    at.Put(a, cond, cv)
+    ret cond
+end
+
+func sf_insert_blank(s &: Sema, a &: at.Ast, c: SfCand):
+    sp := span_of(a, c.decl)
+    ifn := sf_free_if(s, a, c, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = sf_filled(s, a, c, sp)
+    at.Put(a, ifn, iv)
+    df := ea_node(a, at.AST_DEFER, sp)
+    mut dv := at.Get(a, df)
+    dv.a = ifn
+    at.Put(a, df, dv)
+    mut bv := at.Get(a, c.blk)
+    pos := c.idx + 1
+    if pos >= bv.list.Len():
+        bv.list.Push(df)
+    else:
+        bv.list.Insert(pos, df)
+    end
+    at.Put(a, c.blk, bv)
 end
 
 func sf_free_if(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
@@ -4739,7 +4782,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             if c.dup and moves > 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_MATCH:
                 c.ok = false
             end
-            if c.armfree and moves > 0:
+            if (c.armfree or c.blank) and moves > 0:
                 c.ok = false
             end
             if c.ok and moves > 0:
@@ -4769,7 +4812,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.dup:
                     sf_dup_arms(s, a, body, at.At(a, c.decl).a)
                 end
-                if c.drop:
+                if c.blank:
+                    sf_insert_blank(s, a, c)
+                else c.drop:
                     sf_insert_drop(s, a, c)
                 else:
                     sf_insert(s, a, pm, c)

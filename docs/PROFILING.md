@@ -25,6 +25,12 @@ usual native tools on a `salam build -g` binary: `perf`,
 with `-g` and starts GDB or LLDB, and `salam memcheck` runs a program under
 Valgrind or AddressSanitizer.
 
+To measure how fast a program is, build it with `--release`. A development
+build checks every index, null pointer, division and integer overflow. Many
+of those checks move out of hot loops, but not all of them: a loop that stores
+through one pointer before it first uses another keeps its null check and is
+not vectorized.
+
 ---
 
 ## 1. Monotonic clock (implemented)

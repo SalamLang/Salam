@@ -112,6 +112,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
 
 - The first build of a page with script is much faster. A release now ships the compiled scripts of the std packages that pages use (`std/.ready`), so a new install does not compile them, and when they do have to be compiled, all of them share one analysis.
+- The first build of a page server (`--ssr`, `salam serve --render`) is much faster on a new install: a release also ships the native code of the std packages such servers use. Std locations in runtime errors are now written as `std/...` instead of the full path of the install folder.
 
 - Fixed: `salam build --platform=web --output=page.html` did not use the page cache, so every build of such a page did the work of the first one.
 

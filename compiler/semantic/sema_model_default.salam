@@ -1,0 +1,386 @@
+package semantic
+
+import str
+import conv
+import db.sql
+
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+
+func default_bare(text: str): str:
+    mut t := text.Trim()
+    until t.Len() >= 2 and t[0] == '(' and t[t.Len() - 1] == ')':
+        mut depth := 0
+        mut quoted := false
+        repeat t.Len() - 1 in i:
+            if t[i] == '\'':
+                quoted = not quoted
+            else not quoted and t[i] == '(':
+                depth++
+            else not quoted and t[i] == ')':
+                depth--
+                if depth == 0:
+                    ret t
+                end
+            end
+        end
+        t = str.Substr(t, 1, t.Len() - 2).Trim()
+    end
+    ret t
+end
+
+func default_cast_type(kind: str, name: str): bool:
+    mut list := "text|character varying|varchar|character|bpchar|uuid"
+    if str.Equals(kind, "bool"):
+        list = "boolean|bool"
+    else str.Equals(kind, "f64"):
+        list = "double precision|float8|real|float4|numeric|integer|bigint"
+    else str.StartsWith(kind, "i"):
+        list = "integer|int|int2|int4|int8|smallint|bigint"
+    else str.Equals(kind, "u64") or str.StartsWith(kind, "dec("):
+        list = "numeric|integer|bigint|text|character varying"
+    end
+    ret model_one_of(name, list)
+end
+
+func default_uncast(kind: str, text: str): str:
+    at_i := str.LastIndex(text, "::")
+    if at_i <= 0:
+        ret text
+    end
+    name := str.Substr(text, at_i + 2, text.Len() - at_i - 2).Trim().Lower()
+    if not default_cast_type(kind, name):
+        ret text
+    end
+    ret default_bare(str.Substr(text, 0, at_i))
+end
+
+func default_unquote(text: str, escapes: bool, out &: str): bool:
+    n := text.Len()
+    if n < 2 or text[0] != '\'' or text[n - 1] != '\'':
+        ret false
+    end
+    mut made := ""
+    mut from := 1
+    mut i := 1
+    until i < n - 1:
+        if text[i] == '\'' or (escapes and text[i] == '\\'):
+            if i + 1 >= n - 1 or text[i + 1] != text[i]:
+                ret false
+            end
+            made += str.Substr(text, from, i + 1 - from)
+            i += 2
+            from = i
+            continue
+        end
+        i++
+    end
+    out = made + str.Substr(text, from, n - 1 - from)
+    ret true
+end
+
+func default_digits(text: str, from: int): int:
+    mut i := from
+    until i < text.Len() and text[i] >= '0' and text[i] <= '9':
+        i++
+    end
+    ret i
+end
+
+func default_int(text: str, out &: str): bool:
+    n := text.Len()
+    mut i := n > 0 and (text[0] == '-' or text[0] == '+') ? 1 : 0
+    if i >= n or default_digits(text, i) != n:
+        ret false
+    end
+    until i < n - 1 and text[i] == '0':
+        i++
+    end
+    sign := text[0] == '-' and text[i] != '0' ? "-" : ""
+    out = sign + str.Substr(text, i, n - i)
+    ret true
+end
+
+func default_float(text: str, out &: str): bool:
+    n := text.Len()
+    start := n > 0 and (text[0] == '-' or text[0] == '+') ? 1 : 0
+    mut i := default_digits(text, start)
+    mut digits := i - start
+    if i < n and text[i] == '.':
+        stop := default_digits(text, i + 1)
+        digits += stop - i - 1
+        i = stop
+    end
+    if digits == 0:
+        ret false
+    end
+    if i < n and (text[i] == 'e' or text[i] == 'E'):
+        mut k := i + 1
+        if k < n and (text[k] == '-' or text[k] == '+'):
+            k++
+        end
+        stop := default_digits(text, k)
+        if stop == k:
+            ret false
+        end
+        i = stop
+    end
+    if i != n:
+        ret false
+    end
+    value := conv.ParseFloatOr(text, 0.0)
+    if value != conv.ParseFloatOr(text, 1.0):
+        ret false
+    end
+    out = conv.FormatFloat(value)
+    ret true
+end
+
+func default_decimal(scale: int, scaled: bool, text: str, out &: str): bool:
+    n := text.Len()
+    start := n > 0 and (text[0] == '-' or text[0] == '+') ? 1 : 0
+    dot := default_digits(text, start)
+    if dot < n and (scaled or text[dot] != '.' or default_digits(text, dot + 1) != n):
+        ret false
+    end
+    whole := dot - start
+    count := whole + (dot < n ? n - dot - 1 : 0)
+    if count == 0:
+        ret false
+    end
+    point := scaled ? whole - scale : whole
+    mut last := point + scale
+    if count > last:
+        last = count
+    end
+    mut first := 0
+    until first < point - 1 and text[start + first] == '0':
+        first++
+    end
+    mut made := point <= 0 ? "0" : ""
+    mut zero := true
+    mut k := first < point ? first : point
+    until k < last:
+        mut digit := '0'
+        if k >= 0 and k < count:
+            digit = text[start + k + (k < whole ? 0 : 1)]
+        end
+        zero = zero and digit == '0'
+        if k >= point + scale:
+            if digit != '0':
+                ret false
+            end
+        else:
+            if k == point:
+                made += "."
+            end
+            made += str.Substr("0123456789", (digit as int) - ('0' as int), 1)
+        end
+        k++
+    end
+    out = n > 0 and text[0] == '-' and not zero ? "-" + made : made.Copy()
+    ret true
+end
+
+func default_value(dialect: int, kind: str, text: str, out &: str): bool:
+    if dialect == sql.POSTGRES:
+        ret default_read(dialect, kind, default_uncast(kind, default_bare(text)), out)
+    end
+    ret default_read(dialect, kind, default_bare(text), out)
+end
+
+func default_read(dialect: int, kind: str, t: str, out &: str): bool:
+    if str.Equals(t.Upper(), "NULL"):
+        out = ""
+        ret true
+    end
+    mut inner := ""
+    quoted := default_unquote(t, dialect == sql.MYSQL, inner)
+    mut made := ""
+    if str.Equals(kind, "bool"):
+        word := (quoted ? inner : t).Lower()
+        worded := not quoted or dialect == sql.POSTGRES
+        if str.Equals(word, "1") or (worded and model_one_of(word, "true|t")):
+            out = "=1"
+            ret true
+        end
+        if str.Equals(word, "0") or (worded and model_one_of(word, "false|f")):
+            out = "=0"
+            ret true
+        end
+        ret false
+    end
+    if str.Equals(kind, "f64"):
+        if not default_float(quoted ? inner : t, made):
+            ret false
+        end
+    else str.StartsWith(kind, "dec("):
+        mut precision := 0
+        mut scale := 0
+        model_decimal(kind, precision, scale)
+        scaled := dialect == sql.SQLITE and not quoted
+        if not default_decimal(scale, scaled, quoted ? inner : t, made):
+            ret false
+        end
+    else str.StartsWith(kind, "i") or str.Equals(kind, "u64"):
+        if not default_int(quoted ? inner : t, made):
+            ret false
+        end
+    else quoted:
+        made = inner
+    else not default_int(t, made) or not str.Equals(made, t):
+        ret false
+    end
+    out = "=" + made
+    ret true
+end
+
+func default_literal(dialect: int, text: str): bool:
+    mut out := ""
+    ret default_value(dialect, "str", text, out) or default_value(dialect, "i64", text, out) or
+        default_value(dialect, "f64", text, out) or default_value(dialect, "bool", text, out)
+end
+
+func default_zero(kind: str, value: str): bool:
+    if str.Equals(kind, "f64"):
+        ret conv.ParseFloatOr(str.Substr(value, 1, value.Len() - 1), 1.0) == 0.0
+    end
+    if str.Equals(kind, "bool") or str.StartsWith(kind, "i") or str.Equals(kind, "u64"):
+        ret str.Equals(value, "=0")
+    end
+    if str.StartsWith(kind, "dec("):
+        mut zero := true
+        repeat value.Len() - 1 in i:
+            zero = zero and (value[i + 1] == '0' or value[i + 1] == '.')
+        end
+        ret zero
+    end
+    ret str.Equals(value, "=")
+end
+
+func default_skipped(t: DiffTable, col: sql.Column): bool:
+    ret col.auto or col.generated or (col.primary and t.numbered)
+end
+
+func default_changed(t: DiffTable, c: DiffColumn, col: sql.Column): bool:
+    if default_skipped(t, col) or not c.defaulted or c.fallback.Len() == 0:
+        ret false
+    end
+    mut want := ""
+    if not default_value(sql.SQLITE, c.kind, c.fallback, want):
+        ret false
+    end
+    mut have := ""
+    if col.has_default:
+        if col.default_text.Len() == 0 or
+            not default_value(t.dialect, c.kind, col.default_text, have):
+            ret false
+        end
+    end
+    if have.Len() == 0 and default_zero(c.kind, want):
+        ret false
+    end
+    ret not str.Equals(want, have)
+end
+
+func default_extra(t: DiffTable, c: DiffColumn, col: sql.Column): bool:
+    if default_skipped(t, col) or col.primary or c.defaulted or not col.has_default:
+        ret false
+    end
+    mut have := ""
+    ret not default_value(t.dialect, c.kind, col.default_text, have) or have.Len() > 0
+end
+
+func default_fixed(dialect: int, type_name: str): bool:
+    if dialect != sql.MYSQL:
+        ret false
+    end
+    name := type_name.Upper()
+    ret str.EndsWith(name, "TEXT") or str.EndsWith(name, "BLOB") or str.Equals(name, "JSON")
+end
+
+func default_note(p &: DiffPlan, table: str, column: str):
+    p.notes.Push(
+        co.Format2(
+            i18.Tr("table '%s': the new default of column '%s' is not written; write this migration by hand"),
+            co.ArgStr(table),
+            co.ArgStr(column)
+        )
+    )
+end
+
+func default_old(old: sql.Table, c: DiffColumn): int:
+    at_i := model_db_column(old, c.name)
+    if at_i >= 0 or c.was.Len() == 0:
+        ret at_i
+    end
+    ret model_db_column(old, c.was)
+end
+
+func default_scan(p &: DiffPlan, t: DiffTable, old: sql.Table): bool:
+    mut changed := false
+    each c in t.columns:
+        at_i := default_old(old, c)
+        if at_i < 0:
+            continue
+        end
+        col := old.columns.Get(at_i)
+        changed = changed or default_changed(t, c, col)
+        if default_extra(t, c, col):
+            p.notes.Push(
+                co.Format2(
+                    i18.Tr("table '%s': column '%s' has a default the model does not, so it is kept"),
+                    co.ArgStr(t.name),
+                    co.ArgStr(col.name)
+                )
+            )
+        end
+    end
+    ret changed
+end
+
+func default_step(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Column):
+    d := t.dialect
+    if default_fixed(d, col.type_name):
+        default_note(p, t.name, col.name)
+        ret
+    end
+    head := "ALTER TABLE " + diff_q(d, t.name) + " ALTER COLUMN " + diff_q(d, col.name)
+    mut back := head + " DROP DEFAULT"
+    if col.has_default:
+        back = head + " SET DEFAULT " + col.default_text
+    end
+    diff_step(p, head + " SET DEFAULT " + diff_value(d, c), back)
+end
+
+func default_rebuild(
+    p &: DiffPlan,
+    t: DiffTable,
+    cat: sql.Catalog,
+    old: sql.Table,
+    renamed: Vector<str>,
+    allow_drop: bool
+): bool:
+    mut trial := DiffPlan { dialect = p.dialect, history = p.history }
+    diff_rebuild(trial, t, cat, old, renamed, allow_drop)
+    if trial.errors.Len() > 0:
+        each c in t.columns:
+            at_i := default_old(old, c)
+            if at_i >= 0 and default_changed(t, c, old.columns.Get(at_i)):
+                default_note(p, t.name, c.name)
+            end
+        end
+        ret false
+    end
+    each line in trial.up:
+        p.up.Push(line.Copy())
+    end
+    repeat trial.down.Len() in i:
+        p.down.Insert(i, trial.down.Get(i).Copy())
+    end
+    each line in trial.notes:
+        p.notes.Push(line.Copy())
+    end
+    p.one_way = p.one_way or trial.one_way
+    ret true
+end

@@ -23,6 +23,7 @@ struct DiffColumn:
     pub maxlen: int = 0
     pub nullable: bool = false
     pub fallback: str = ""
+    pub defaulted: bool = false
     pub was: str = ""
 end
 
@@ -74,13 +75,13 @@ func diff_join(x: Vector<str>): str:
     ret t
 end
 
-func diff_literal(a &: at.Ast, nid: int): str:
+func diff_literal(a &: at.Ast, nid: int, unsigned: bool): str:
     if nid == 0:
         ret ""
     end
     n := at.Get(a, nid)
     if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS:
-        inner := diff_literal(a, n.a)
+        inner := diff_literal(a, n.a, unsigned)
         ret inner.Len() > 0 ? "-" + inner : ""
     end
     if n.kind == at.AST_MEMBER:
@@ -93,7 +94,7 @@ func diff_literal(a &: at.Ast, nid: int): str:
         ret "'" + str.Replace(n.value_str, "'", "''") + "'"
     end
     if n.op == tok.TK_INT:
-        ret conv.FormatUint(n.value_int)
+        ret unsigned ? conv.FormatUint(n.value_int) : str.FromInt(n.value_int as i64)
     end
     if n.op == tok.TK_FLOAT:
         ret conv.FormatFloat(n.value_float)
@@ -159,7 +160,11 @@ func model_diff_capture(s &: Sema, a &: at.Ast):
                 name = c.name.Copy(), kind = c.kind.Copy(), maxlen = c.maxlen, nullable = c.nullable
             }
             if c.defaulted:
-                col.fallback = diff_literal(a, model_default_node(a, c.node))
+                node := model_default_node(a, c.node)
+                col.defaulted = true
+                if at.KindOf(a, node) != at.AST_MEMBER or c.enumerated:
+                    col.fallback = diff_literal(a, node, str.Equals(c.kind, "u64"))
+                end
             end
             t.columns.Push(col)
         end
@@ -287,6 +292,9 @@ func diff_value(dialect: int, c: DiffColumn): str:
     end
     if str.Equals(c.fallback, "FALSE"):
         ret dialect == sql.POSTGRES ? "FALSE" : "0"
+    end
+    if dialect == sql.MYSQL:
+        ret str.Replace(c.fallback, "\\", "\\\\")
     end
     ret c.fallback.Copy()
 end
@@ -513,7 +521,11 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
     d := t.dialect
     fits := model_sql_fits(d, col, c.kind, c.maxlen)
     nulls := c.nullable == col.not_null
+    changed := d != sql.SQLITE and default_changed(t, c, col)
     if fits and not nulls:
+        if changed:
+            default_step(p, t, c, col)
+        end
         ret
     end
     where := co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name))
@@ -534,28 +546,60 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
         end
         mut next := c
         next.name = col.name.Copy()
-        mut line := table + " MODIFY COLUMN " + name + " " + (fits ? col.type_name : diff_type(d, c))
+        kind := fits ? col.type_name : diff_type(d, c)
+        mut line := table + " MODIFY COLUMN " + name + " " + kind
         line += c.nullable ? " NULL" : " NOT NULL"
-        value := diff_value(d, next)
-        if value.Len() > 0:
+        mut value := diff_value(d, next)
+        if col.has_default and col.default_text.Len() > 0 and not changed and
+            (fits or value.Len() == 0 or not default_literal(d, col.default_text)):
+            value = col.default_text.Copy()
+            if not c.nullable and str.Equals(value.Upper(), "NULL"):
+                value = ""
+            end
+        end
+        if value.Len() > 0 and (col.has_default or not default_fixed(d, kind)):
             line += " DEFAULT " + value
+        else changed:
+            default_note(p, t.name, col.name)
         end
         back := widened ? "" : table + " MODIFY COLUMN " + diff_old_column_sql(d, col) +
             (col.not_null ? "" : " NULL")
         diff_step(p, line, back)
         ret
     end
+    redo := not fits and d == sql.POSTGRES and col.has_default and col.default_text.Len() > 0
+    mut fresh := diff_value(d, c)
+    if redo and (fresh.Len() == 0 or not default_literal(d, col.default_text)):
+        fresh = col.default_text.Copy()
+    end
+    if redo:
+        diff_step(
+            p,
+            table + " ALTER COLUMN " + name + " DROP DEFAULT",
+            table + " ALTER COLUMN " + name + " SET DEFAULT " + col.default_text
+        )
+    end
     if not fits:
         diff_step(
             p,
             table + " ALTER COLUMN " + name + " TYPE " + diff_type(d, c),
-            widened ? "" : table + " ALTER COLUMN " + name + " TYPE " + col.type_name
+            widened ? "" : table + " ALTER COLUMN " + name + " TYPE " + col.type_name +
+                (col.kind == sql.TYPE_TEXT ? "" : " USING " + name + "::" + col.type_name)
         )
     end
     if nulls:
         set := table + " ALTER COLUMN " + name + " SET NOT NULL"
         unset := table + " ALTER COLUMN " + name + " DROP NOT NULL"
         diff_step(p, c.nullable ? unset : set, c.nullable ? set : unset)
+    end
+    if redo:
+        diff_step(
+            p,
+            table + " ALTER COLUMN " + name + " SET DEFAULT " + fresh,
+            table + " ALTER COLUMN " + name + " DROP DEFAULT"
+        )
+    else changed:
+        default_step(p, t, c, col)
     end
 end
 
@@ -581,9 +625,15 @@ func diff_table(
             end
         end
     end
-    if d == sql.SQLITE and rebuild_needed(t, old, renamed, allow_drop):
-        diff_rebuild(p, t, cat, old, renamed, allow_drop)
-        ret
+    redefault := default_scan(p, t, old)
+    if d == sql.SQLITE:
+        if rebuild_needed(t, old, renamed, allow_drop):
+            diff_rebuild(p, t, cat, old, renamed, allow_drop)
+            ret
+        end
+        if redefault and default_rebuild(p, t, cat, old, renamed, allow_drop):
+            ret
+        end
     end
     diff_unlink(p, t, old, renamed)
     mut gone := Vector {} as Vector<str>
@@ -1017,7 +1067,14 @@ func diff_shape(cat: sql.Catalog): str:
     each t in cat.tables:
         name := t.name.Lower()
         each c in t.columns:
-            parts.Push(name + " c " + c.name.Lower() + " " + c.type_name.Upper() + (c.not_null ? " !" : ""))
+            mut value := c.has_default ? default_bare(c.default_text) : ""
+            if str.Equals(value.Upper(), "NULL"):
+                value = ""
+            end
+            parts.Push(
+                name + " c " + c.name.Lower() + " " + c.type_name.Upper() + (c.not_null ? " !" : "") +
+                    " " + value
+            )
         end
         each ix in t.indexes:
             parts.Push(name + " i " + diff_join(ix.columns) + (ix.unique ? " u" : ""))
@@ -1120,7 +1177,7 @@ func diff_verify(
     before := diff_shape(cat)
     mut failed := diff_apply(cat, plan.up)
     if failed.Len() == 0:
-        mut again := DiffPlan {}
+        mut again := DiffPlan { dialect = dialect, history = seen }
         diff_plan(tables, cat, dialect, false, dropped, again)
         if again.up.Len() > 0:
             failed = again.up.Get(0).Copy()

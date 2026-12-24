@@ -2177,8 +2177,9 @@ KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
   `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only.
   Sending: `NewEncoder(EncoderSettings { width, height, frame_rate, bitrate or quality, max_frame })` then `Encode(nv12, stride, ok): Packet` (`data size key quantizer`, valid until the next call) and `Ready RequestKeyFrame SetBitrate SetFrameRate SetMaxFrame MinMaxFrame Reset Free`. No frame is larger than `max_frame`, key frames included; after a lost or unsent frame call `RequestKeyFrame`. `Splitter { picture = 100 }` cuts a packet into RTP payloads: `Split(packet)` returns the count, `Payload(i)` a vector you free, marker on the last.
-- Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (needs the
-  `salam_opencv_shim` library and OpenCV 4; `Color` is RGB while a `Mat` is
+- Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (loads the
+  `salam_opencv_shim` library and OpenCV 4 at runtime, path override
+  `SALAM_OPENCV_SHIM`, `Available()` probes; `Color` is RGB while a `Mat` is
   BGR; free every `Mat`), **`graph`** (`Dijkstra ShortestPath PageRank Components ...`; unreachable is `GRAPH_INF`, and `Dijkstra` returns false
   on a negative weight), **`llvm`** (build, verify, JIT and link LLVM IR;
   `ParseIR`/`RunJIT` take a `.ll` **path**, call `Verify` before emitting,

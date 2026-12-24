@@ -1,0 +1,99 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import mem
+import str
+import compress
+import net.dns
+import net.doh
+import net.udp
+import sync
+
+mut udp_port := 0
+mut ready := sync.NewWaitGroup()
+
+func udp_server():
+    s := udp.Bind(0)
+    udp_port = udp.Port(s)
+    sync.Done(ready)
+    buf := mem.Allocate(2048 as u64)
+    mut fh := ""
+    mut fp := 0
+    until true:
+        n := udp.ReceiveBytes(s, buf, 2048, fh, fp)
+        if n >= 12:
+            mut q := dns.Decode(buf, n)
+            qn := q.questions.items.Get(0)
+            mut recs := Vector {} as Vector<dns.Record>
+            recs.Push(dns.Record {
+                name = qn.name,
+                rtype = qn.qtype,
+                rclass = 1,
+                ttl = 100,
+                data = qn.qtype == dns.TypeCNAME ? "real.test" : ""
+            })
+            mut out := doh.EncodeResponse(q.id, qn.name, qn.qtype, 0, recs)
+            recs.Free()
+            _x := udp.SendBytes(s, fh, fp, out.data, out.len)
+            compress.BufFree(out)
+            dns.FreeMessage(q)
+        end
+    end
+end
+
+func main:
+    mut recs := Vector {} as Vector<dns.Record>
+    recs.Push(dns.Record {
+        name = "a.test",
+        rtype = dns.TypeA,
+        rclass = 1,
+        ttl = 60,
+        data = "10.1.2.3"
+    })
+    recs.Push(dns.Record {
+        name = "a.test",
+        rtype = dns.TypeTXT,
+        rclass = 1,
+        ttl = 60,
+        data = ""
+    })
+    mut wire := doh.EncodeResponse(7, "a.test", dns.TypeA, 0, recs)
+    recs.Free()
+    mut msg := dns.Decode(wire.data, wire.len)
+    compress.BufFree(wire)
+    each r in msg.answers.items:
+        println r.name, r.rtype, "[" + r.data + "]"
+    end
+    dns.FreeRecords(msg.answers)
+    println msg.answers.items.Len()
+    dns.FreeMessage(msg)
+
+    sync.Add(ready, 1 as i64)
+    _t := spawn(udp_server)
+    sync.Wait(ready)
+    mut plain := doh.NewPlain("local", "127.0.0.1")
+    plain.port = udp_port
+    mut servers := Vector {} as Vector<doh.Server>
+    servers.Push(plain)
+    r := doh.NewResolver(servers)
+
+    mut texts := doh.LookupTXT(r, "empty.test")
+    println texts.Len(), texts.Get(0).Len()
+    texts.FreeAll()
+
+    mut ips := doh.LookupHost(r, "5.6.7.8")
+    println ips.Get(0)
+    ips.FreeAll()
+
+    println doh.LookupCNAME(r, "alias.test")
+end

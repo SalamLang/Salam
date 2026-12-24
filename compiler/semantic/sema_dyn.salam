@@ -379,6 +379,52 @@ func tl_only_part(s &: Sema, a &: at.Ast, e: int, m: int): bool:
         not str.Contains(up, ",")
 end
 
+// An element that is taken out of a list or map: vl_drop_item follows it.
+func tl_taken_out(s &: Sema, a &: at.Ast, e: int): bool:
+    recv := at.KindOf(a, e) == at.AST_CALL ? vf_receiver(s, a, e) : 0
+    if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
+        ret false
+    end
+    m := vf_method(a, e)
+    ret str.Equals(m, "pop") or str.Equals(m, "remove") or str.Equals(m, "remove_at")
+end
+
+// The called function leaves memory of this argument to the caller. With a field
+// name only that field counts, and of a struct literal only what is new in it.
+func tl_owed(s &: Sema, v &: Vf, a &: at.Ast, call: int, slot: int, e: int, field: str): bool:
+    callee := su_call_decl(s, call)
+    first := vl_user_fn(a, callee) ? vl_summary(s, a, callee, slot, at.At(a, e).type_str) : -1
+    if first < 0:
+        ret true
+    end
+    mut l := Vl {}
+    vl_add_all(s, l, a, -1, "x", at.At(a, e).type_str)
+    mut owed := false
+    repeat l.paths.Len() in k:
+        if vl_bits_at(first, k) % 2 == 0:
+            continue
+        end
+        part := l.paths.Get(k)
+        if str.Len(field) > 0:
+            owed = owed or vl_under(part, co.Share("x." + field))
+            continue
+        end
+        if at.KindOf(a, e) != at.AST_STRUCT_LIT:
+            owed = true
+            continue
+        end
+        repeat at.ChildCount(a, e) in i:
+            f := at.Child(a, e, i)
+            if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and
+                vl_under(part, co.Share("x." + at.At(a, f).name)) and tl_makes(s, v, a, at.At(a, f).a):
+                owed = true
+            end
+        end
+    end
+    vl_free(l)
+    ret owed
+end
+
 // Nothing keeps the new value, so nothing can free it.
 func dy_lost(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
     p := vf_parent(v, e)
@@ -393,10 +439,10 @@ func dy_lost(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
         if str.StartsWith(n.name, "__ea") or str.StartsWith(n.name, "__arg") or str.StartsWith(n.name, "__discard"):
             ret not dy_local_freed(v, a, p)
         end
-        ret str.StartsWith(n.name, "_") and not str.StartsWith(n.name, "__")
+        ret str.StartsWith(n.name, "_") and not str.StartsWith(n.name, "__") and not tl_taken_out(s, a, e)
     end
     if n.kind == at.AST_EXPR_STMT or n.kind == at.AST_BLOCK or n.kind == at.AST_ARRAY_LIT and dy_is(at.At(a, e).type_str):
-        ret true
+        ret n.kind == at.AST_ARRAY_LIT or not tl_taken_out(s, a, e)
     end
     if (n.kind == at.AST_INDEX or n.kind == at.AST_EACH) and n.a == e:
         ret true
@@ -412,7 +458,7 @@ func dy_lost(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
     if n.kind == at.AST_CALL and not dy_box(a, e):
         repeat at.ChildCount(a, p) in i:
             if at.Child(a, p, i) == e:
-                ret su_arg_effect(s, a, p, i + 1) == SU_READ
+                ret su_arg_effect(s, a, p, i + 1) == SU_READ and tl_owed(s, v, a, p, i + 1, e, "")
             end
         end
     end

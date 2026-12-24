@@ -46,7 +46,9 @@ FAMILIES = [
     ("compiler", re.compile(r"^v\d+\.\d+\.\d+$")),
     ("agent", re.compile(r"^agent-v\d+\.\d+\.\d+$")),
     ("android", re.compile(r"^android-v\d+\.\d+\.\d+$")),
+    ("native", re.compile(r"^native-[a-z0-9][a-z0-9_-]*-\d[0-9A-Za-z._+-]*$")),
 ]
+UNCAPPED = {"native"}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*$")
 STD_KEEP = 8
 
@@ -367,7 +369,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="/hosts/cdn.salamlang.ir")
     ap.add_argument("--max-tags", type=int, default=10,
-                    help="newest tags per family to mirror (0 means all)")
+                    help="newest tags per family to mirror (0 means all); native-* tags are all kept")
     ap.add_argument("--tag", action="append", default=[], help="mirror only these tags")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-std", action="store_true")
@@ -392,9 +394,9 @@ def main():
     releases = [r for r in list_releases(token) if not r["draft"] and not r["prerelease"]]
     releases.sort(key=lambda r: r["published_at"], reverse=True)
     wanted = []
-    for _, rx in FAMILIES:
+    for fam_name, rx in FAMILIES:
         fam = [r for r in releases if rx.match(r["tag_name"])]
-        if args.max_tags > 0:
+        if args.max_tags > 0 and fam_name not in UNCAPPED:
             fam = fam[:args.max_tags]
         wanted.extend(fam)
     if args.tag:

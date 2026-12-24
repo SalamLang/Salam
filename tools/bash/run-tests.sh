@@ -1097,6 +1097,8 @@ fi
 
 : "${SALAM_C_STRICT:=1}"
 export SALAM_C_STRICT
+: "${SALAM_NATIVE:=system-first}"
+export SALAM_NATIVE
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
 # No test may reach the real system bus (Bluetooth, network, power) of this machine.

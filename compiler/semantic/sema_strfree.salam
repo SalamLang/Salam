@@ -12,6 +12,8 @@ pub const SF_MARK_VEC := "__own_free_vec"
 pub const SF_MARK_MAP := "__own_free_map"
 pub const SF_MARK_LAM := "__own_free_lam"
 pub const SF_MARK_SPLIT := "__own_free_split"
+const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
+const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
 mut g_sf_refs := Vector {} as Vector<str>
 
@@ -23,6 +25,7 @@ pub struct SfScan:
     pub handed: bool = false
     pub loose: bool = false
     pub every: int = 0
+    pub moved: int = 0
 end
 
 pub struct SfCand:
@@ -39,6 +42,7 @@ pub struct SfCand:
     pub fresh: bool = false
     pub nasg: int = 0
     pub dup: bool = false
+    pub blank: bool = false
     pub drop: bool = false
     pub moved: bool = false
     pub armfree: bool = false
@@ -405,13 +409,70 @@ func sf_std_decl(s &: Sema, a &: at.Ast, call: int, name: str, file: str): bool:
     ret pkg_in_stdlib(path) and str.EndsWith(path, file) and str.Contains(path, "str")
 end
 
+func sf_new_texts(path: str, name: str): bool:
+    switch name:
+        "Args", "ListDir":
+            ret str.EndsWith(path, "/os/os.salam")
+        end
+        "Walk":
+            ret str.EndsWith(path, "/os/os.salam") or str.EndsWith(path, "/fs/dir/dir.salam")
+        end
+        "ListDirs":
+            ret str.EndsWith(path, "/os/dir.salam") or str.EndsWith(path, "/fs/dir/dir.salam")
+        end
+        "List", "ListFiles":
+            ret str.EndsWith(path, "/fs/dir/dir.salam")
+        end
+        "Glob", "WalkMatch":
+            ret str.EndsWith(path, "/fs/dir/glob.salam")
+        end
+        "Lines":
+            ret str.EndsWith(path, "/io/io.salam") or str.EndsWith(path, "/text/diff/diff.salam")
+        end
+        "ReadLines":
+            ret str.EndsWith(path, "/fs/files.salam") or str.EndsWith(path, "/fs/file/file.salam")
+        end
+        "Fields":
+            ret str.EndsWith(path, "/str/fields.salam")
+        end
+        "Chars":
+            ret str.EndsWith(path, "/str/unicode.salam")
+        end
+        "Graphemes":
+            ret str.EndsWith(path, "/str/graphemes.salam")
+        end
+        "FindSubmatch", "FindAll", "FindAllN", "Split", "SplitN":
+            ret str.EndsWith(path, "/regex/capture.salam")
+        end
+        "Keys", "Items":
+            ret str.EndsWith(path, "/encoding/json/json.salam")
+        end
+    end
+    ret false
+end
+
+func sf_std_texts(s &: Sema, a &: at.Ast, call: int): bool:
+    if g_sm_strict == 0 or call == 0 or at.KindOf(a, call) != at.AST_CALL:
+        ret false
+    end
+    d := su_call_decl(s, call)
+    fi := su_fn_idx(s, d)
+    if fi >= 0:
+        path := s.own_file.Get(fi)
+        ret pkg_in_stdlib(path) and sf_new_texts(path, at.At(a, d).name)
+    end
+    callee := at.At(a, call).a
+    ret d == 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, callee).name, "args") and at.ChildCount(a, call) == 0
+end
+
 func sf_split_call(s &: Sema, a &: at.Ast, e: int): bool:
     if not s.sum_ready or e == 0 or at.KindOf(a, e) != at.AST_CALL or not ow_is_vec(
         at.At(a, e).type_str
     ):
         ret false
     end
-    if sf_std_decl(s, a, e, "Split", "basic.salam"):
+    if sf_std_decl(s, a, e, "Split", "basic.salam") or sf_std_texts(s, a, e):
         ret true
     end
     if su_call_decl(s, e) != 0 and su_elem_call(s, e):
@@ -856,7 +917,11 @@ func sf_collect(
             if inlam:
                 continue
             end
-            c = sf_discard_call(s, a, nid, j, c)
+            held := sf_discard_call(s, a, nid, j, c)
+            if held != c:
+                c = held
+                su_par_build(a, c, nid, pm)
+            end
             if c != 0 and at.KindOf(a, c) == at.AST_VAR_DECL and str.Equals(
                 at.At(a, c).name, "_"
             ) and at.At(a, c).a != 0 and sf_fresh_init(s, a, body, at.At(a, c).a):
@@ -896,6 +961,15 @@ func sf_collect(
                             kind = ck
                         })
                     end
+                else not at.At(a, c).is_mut and sf_blank_call(s, a, ci0):
+                    cs.Push(SfCand {
+                        name = at.At(a, c).name,
+                        decl = c,
+                        blk = nid,
+                        idx = j,
+                        kind = 0,
+                        blank = true
+                    })
                 else not at.At(a, c).is_mut and sf_dupable(s, a, body, ci0):
                     cs.Push(SfCand {
                         name = at.At(a, c).name,
@@ -913,7 +987,7 @@ func sf_collect(
                 mut cq := cs.Get(q)
                 if cq.blk == nid and not cq.armfree:
                     cq.armfree = true
-                    if cq.acc or cq.dup or cq.kind != 0:
+                    if cq.acc or cq.dup or cq.blank or cq.kind != 0:
                         cq.ok = false
                     end
                     cs.Set(q, cq)
@@ -1373,15 +1447,14 @@ func sf_unwrap_node(a &: at.Ast, nid: int): bool:
     ret nid != 0 and at.KindOf(a, nid) == at.AST_MATCH and at.At(a, nid).synthetic
 end
 
-func sf_join_unwrap(a &: at.Ast, nid: int): bool:
-    if not sf_is_concat(a, nid):
-        ret false
-    end
-    n := at.At(a, nid)
-    ret sf_unwrap_node(a, n.a) or sf_unwrap_node(a, n.b)
+func sf_blank_call(s &: Sema, a &: at.Ast, t: int): bool:
+    ret su_blank_call(s, a, t) and not sf_server_call(s, a, t)
 end
 
 func sf_cmp_side(s &: Sema, a &: at.Ast, body: int, bin: int, t: int): bool:
+    if sf_blank_call(s, a, t):
+        ret true
+    end
     if sf_is_concat(a, bin) and not sf_unwrap_node(a, t):
         ret false
     end
@@ -1425,7 +1498,7 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     if k == at.AST_BINARY:
-        if sf_compare_op(n.op) or sf_join_unwrap(a, nid):
+        if sf_compare_op(n.op) or sf_is_concat(a, nid):
             out.Push(nid)
         end
         sf_tmp_cands(a, n.a, out)
@@ -1447,7 +1520,8 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if sf_split_call(s, a, t):
         ret ai == 0 and sf_std_decl(s, a, call, "Join", "basic.salam")
     end
-    if not sf_owned_expr(s, a, body, t, 0) and not sf_dupable(s, a, body, t):
+    blank := sf_blank_call(s, a, t)
+    if not blank and not sf_owned_expr(s, a, body, t, 0) and not sf_dupable(s, a, body, t):
         ret false
     end
     if sf_is_print(a, at.At(a, call).a):
@@ -1457,7 +1531,7 @@ func sf_tmp_arg_ok(s &: Sema, a &: at.Ast, body: int, call: int, ai: int): bool:
     if eff == SU_READ:
         ret true
     end
-    ret eff == SU_KEEP and str.Equals(at.At(a, t).type_str, "str") and
+    ret eff == SU_KEEP and not blank and str.Equals(at.At(a, t).type_str, "str") and
         str.Equals(at.At(a, call).type_str, "str") and su_arg_ret_only(s, call, ai + 1) and
         not su_call_fresh(s, a, call) and not sf_server_call(s, a, call)
 end
@@ -1497,7 +1571,7 @@ func sf_tmp_recv_ok(s &: Sema, a &: at.Ast, body: int, call: int): bool:
     if not sf_recv_read_key(su_method_key(at.At(a, callee).name)):
         ret false
     end
-    ret sf_owned_expr(s, a, body, obj, 0)
+    ret sf_owned_expr(s, a, body, obj, 0) or sf_blank_call(s, a, obj)
 end
 
 func sf_has_tmp(s &: Sema, a &: at.Ast, body: int, e: int): bool:
@@ -1950,6 +2024,10 @@ func sf_obj_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     end
     mut ms := Vector {} as Vector<int>
     su_collect_kind(a, root, at.AST_MEMBER, ms)
+    if ms.Len() == 0:
+        ms.Free()
+        ret 0
+    end
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, st, 0, pm)
     mut hit := 0
@@ -2502,6 +2580,39 @@ func sf_bool_lit(s &: Sema, a &: at.Ast, val: bool, sp: co.SrcSpan): int:
     ret id
 end
 
+func sf_filled(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
+    un := at.Get(a, c.use)
+    idn := ea_ident(a, c.name, sp)
+    sf_typed(a, idn, un.type_str, un.sema_type)
+    cond := sf_dup(s, a, idn)
+    mut cv := at.Get(a, cond)
+    cv.op = tok.TK_NE
+    cv.type_str = "bool"
+    cv.sema_type = sema_ty(s, TY_BOOL)
+    at.Put(a, cond, cv)
+    ret cond
+end
+
+func sf_insert_blank(s &: Sema, a &: at.Ast, c: SfCand):
+    sp := span_of(a, c.decl)
+    ifn := sf_free_if(s, a, c, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = sf_filled(s, a, c, sp)
+    at.Put(a, ifn, iv)
+    df := ea_node(a, at.AST_DEFER, sp)
+    mut dv := at.Get(a, df)
+    dv.a = ifn
+    at.Put(a, df, dv)
+    mut bv := at.Get(a, c.blk)
+    pos := c.idx + 1
+    if pos >= bv.list.Len():
+        bv.list.Push(df)
+    else:
+        bv.list.Insert(pos, df)
+    end
+    at.Put(a, c.blk, bv)
+end
+
 func sf_free_if(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
     un := at.Get(a, c.use)
     idn := ea_ident(a, c.name, sp)
@@ -3048,6 +3159,11 @@ func sf_shallow_init_owned(s &: Sema, a &: at.Ast, body: int, init: int): bool:
     ret false
 end
 
+func sf_put_owned(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, e: int): bool:
+    ret sf_shallow_arg_owned(s, a, body, e) or
+        (g_sm_strict != 0 and e != 0 and str.Equals(at.At(a, e).type_str, "str") and sf_given_name(s, a, body, pm, e))
+end
+
 func sf_shallow_insert_owned(
     s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, r: int, kind: int
 ): bool:
@@ -3062,18 +3178,18 @@ func sf_shallow_insert_owned(
     // value are children 0 and 1.
     if kind == 1:
         if str.Equals(key, "push"):
-            ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 0))
+            ret sf_put_owned(s, a, body, pm, sf_call_child(a, call, 0))
         end
         if str.Equals(key, "insert") or str.Equals(key, "set") or str.Equals(
             key, "resize_set"
         ) or str.Equals(key, "operator_index_set"):
-            ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 1))
+            ret sf_put_owned(s, a, body, pm, sf_call_child(a, call, 1))
         end
         ret false
     end
     if str.Equals(key, "put") or str.Equals(key, "insert"):
-        ret sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 0)) or
-            sf_shallow_arg_owned(s, a, body, sf_call_child(a, call, 1))
+        ret sf_put_owned(s, a, body, pm, sf_call_child(a, call, 0)) or
+            sf_put_owned(s, a, body, pm, sf_call_child(a, call, 1))
     end
     ret false
 end
@@ -3103,9 +3219,22 @@ func sf_given_name(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, e
     name := at.At(a, e).name
     mut decls := Vector {} as Vector<int>
     su_decls_named(a, body, name, decls)
-    d := decls.Len() == 1 ? decls.Last() : 0
+    mut d := 0
+    mut near := 0
+    each one in decls:
+        if su_in_scope(a, pm, one, e):
+            near++
+            d = one
+        end
+    end
+    decls.Clear()
+    scope := near == 1 ? su_parent(pm, d) : 0
+    if scope != 0:
+        su_decls_named(a, scope, name, decls)
+    end
+    alone := decls.Len() == 1
     decls.Free()
-    if d == 0 or not su_in_scope(a, pm, d, e) or not sf_owned_expr(s, a, body, at.At(a, d).a, 0):
+    if not alone or not sf_owned_expr(s, a, body, at.At(a, d).a, 0):
         ret false
     end
     home := sf_loop_of(a, pm, d)
@@ -3113,7 +3242,7 @@ func sf_given_name(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, e
         ret false
     end
     mut refs := Vector {} as Vector<int>
-    su_collect_refs(a, body, name, refs)
+    su_collect_refs(a, scope, name, refs)
     mut last := 0
     mut ok := true
     each r in refs:
@@ -3454,6 +3583,56 @@ func sf_temp_elem_freed(
     ret hit
 end
 
+func sf_leaves_early(a &: at.Ast, blk: int, after: int, before: int): bool:
+    mut outs := Vector {} as Vector<int>
+    su_collect_kind(a, blk, at.AST_RETURN, outs)
+    su_collect_kind(a, blk, at.AST_BREAK, outs)
+    su_collect_kind(a, blk, at.AST_CONTINUE, outs)
+    mut hit := false
+    each o in outs:
+        line := span_of(a, o).begin.line as int
+        if after == 0 or (line >= after and line <= before):
+            hit = true
+            break
+        end
+    end
+    outs.Free()
+    ret hit
+end
+
+func sf_gives_away(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
+    c := su_classify(s, a, pm, e)
+    ret c == SU_KEEP or c == SU_RET
+end
+
+func sf_loop_moved(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, decl_line: int, bind: int
+): int:
+    name := at.At(a, bind).name
+    blk := su_parent(pm, bind)
+    lp := su_parent(pm, blk)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, blk, name, refs)
+    mut moved := 0
+    each r in refs:
+        if not sf_gives_away(s, a, pm, r):
+            continue
+        end
+        call := su_parent(pm, r)
+        st := su_parent(pm, call)
+        whole := at.KindOf(a, call) == at.AST_CALL and at.KindOf(a, st) == at.AST_EXPR_STMT and
+            su_parent(pm, st) == blk
+        moved = moved == 0 and whole ? 1 : 2
+    end
+    refs.Free()
+    if moved == 1 and (not sf_unconditional(a, pm, body, lp) or sf_in_loop(a, pm, lp) or
+        sf_leaves_early(a, blk, 0, 0) or
+        sf_leaves_early(a, body, decl_line, span_of(a, lp).begin.line as int)):
+        ret 2
+    end
+    ret moved
+end
+
 func sf_scan_container(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, init: int, kind: int
 ): SfScan:
@@ -3465,6 +3644,7 @@ func sf_scan_container(
     mut every := 0
     mut efreed := false
     mut handed := false
+    mut moved := 0
     mut loose := sf_loose_init(s, a, body, init)
     repeat refs.Len() in ri:
         r := refs.Get(ri)
@@ -3522,6 +3702,18 @@ func sf_scan_container(
             if sf_loop_elem_freed(s, a, pm, at.At(a, p0).b, at.At(a, p0).name):
                 efreed = true
             end
+        else kind != 2:
+            elem := sf_elem_expr(a, pm, r)
+            if elem != 0 and str.Equals(at.At(a, elem).type_str, "str"):
+                bind := su_parent(pm, elem)
+                mut m := 0
+                if at.KindOf(a, bind) == at.AST_VAR_DECL and at.At(a, bind).loop_bind:
+                    m = sf_loop_moved(s, a, pm, body, span_of(a, init).begin.line as int, bind)
+                else sf_gives_away(s, a, pm, elem):
+                    m = 2
+                end
+                moved = moved == 0 ? m : (m == 0 ? moved : 2)
+            end
         end
         if p0 != 0 and not str.Equals(key, "free") and not str.Equals(key, "free_all"):
             pk := at.KindOf(a, p0)
@@ -3556,7 +3748,8 @@ func sf_scan_container(
         efreed = efreed,
         handed = handed,
         loose = loose,
-        every = every
+        every = every,
+        moved = moved
     }
 end
 
@@ -3646,8 +3839,8 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
             full := sc.full
             efreed := sc.efreed
             handed := sc.handed
-            if shallow != 0 and not full and not efreed and not handed and owned:
-                msg := co.Format1(
+            if shallow != 0 and not full and not efreed and not handed and owned and sc.moved != 1:
+                mut msg := co.Format1(
                     i18.Tr(
                         "'%s' holds owned elements, but Free() releases only the backing array, so the elements are never freed"
                     ),
@@ -3656,7 +3849,13 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
                 mut help := i18.Tr(
                     "call FreeAll() instead of Free() to release the owned elements too, or free each element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container"
                 )
-                if sc.loose and kind == 2 and not sf_freeall_ok(s, a, init, kind):
+                if sc.moved == 2:
+                    msg = co.Format1(
+                        i18.Tr("'%s' owns its texts, but one of them is handed out, so nobody frees the others"),
+                        co.ArgStr(name)
+                    )
+                    help = i18.Tr(sc.loose ? SF_KEEP_LOOSE : SF_KEEP_PIECE)
+                else sc.loose and kind == 2 and not sf_freeall_ok(s, a, init, kind):
                     help = i18.Tr(
                         "some keys or values may be string literals or borrowed text, and not all of them are heap memory: put a str.Clone() of each of those into the map, then free the owned keys or values in a loop and call Free(), such as 'each key, _ in m: mem.Free(key as void*) end' for str keys, and do not call FreeAll(), or mark the function with @leak when the map is meant to live for the whole run"
                     )
@@ -3673,7 +3872,7 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
                         "free each owned element yourself before Free(), for str elements with mem.Free(x as void*) in a loop over the container; call FreeAll() only when every element, and for a map every key and value, is an owned heap pointer such as str"
                     )
                 end
-                if g_sm_leak_strict:
+                if g_sm_leak_strict and (g_sm_strict != 2 or not g_su_soft):
                     serr_help(s, 345, span_of(a, shallow), msg, help)
                 else:
                     swarn_help(s, 344, span_of(a, shallow), msg, help)
@@ -3726,30 +3925,124 @@ func sf_user_frees(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, n
     ret hit
 end
 
+func sf_from_split(a &: at.Ast, init: int): bool:
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    if g_sm_strict == 0 or e == 0 or at.KindOf(a, e) != at.AST_CALL:
+        ret true
+    end
+    callee := at.At(a, e).a
+    nm := callee == 0 ? "" : at.At(a, callee).name
+    ret str.Equals(su_method_key(nm), "split")
+end
+
 func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand, loose: bool):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak") or
         c.dup or c.moved:
         ret
     end
-    msg := co.Format1(
+    mut msg := co.Format1(
         i18.Tr(
             "'%s' owns the pieces of a split, but a piece is handed out, so only the backing array is freed here and the other pieces leak"
         ),
         co.ArgStr(c.name)
     )
+    if not sf_from_split(a, at.At(a, c.decl).a):
+        named := not str.StartsWith(c.name, "__")
+        msg = co.Format1(
+            i18.Tr("'%s' owns its texts, but one of them is handed out, so nobody frees the others"),
+            co.ArgStr(named ? c.name : i18.Tr("this list"))
+        )
+    end
     mut help := i18.Tr(
-        "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
+        SF_KEEP_PIECE
     )
     if loose:
         help = i18.Tr(
-            "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
+            SF_KEEP_LOOSE
         )
     end
-    if g_sm_leak_strict:
+    if g_sm_leak_strict and g_sm_strict != 2:
         serr_help(s, 345, span_of(a, c.decl), msg, help)
     else:
         swarn_help(s, 344, span_of(a, c.decl), msg, help)
     end
+end
+
+func sf_say_unfreed(s &: Sema, a &: at.Ast, d: int, loose: bool, kind: int):
+    msg := co.Format1(
+        i18.Tr(
+            "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak"
+        ),
+        co.ArgStr(at.At(a, d).name)
+    )
+    mut help := i18.Tr(
+        "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run"
+    )
+    if loose and not sf_freeall_ok(s, a, at.At(a, d).a, kind):
+        help = i18.Tr(
+            "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
+        )
+    else loose:
+        help = i18.Tr(
+            "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the elements you keep with str.Clone() too, and then call FreeAll() on it, or return or store the container, or mark the function with @leak when it is meant to live for the whole run"
+        )
+    end
+    if g_sm_leak_strict and g_sm_strict != 2:
+        serr_help(s, 345, span_of(a, d), msg, help)
+    else:
+        swarn_help(s, 344, span_of(a, d), msg, help)
+    end
+end
+
+func sf_filled_here(s &: Sema, a &: at.Ast, init: int, kind: int): bool:
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    ret g_sm_strict != 0 and e != 0 and at.KindOf(a, e) == at.AST_STRUCT_LIT and sf_empty_lit(a, e) and
+        sf_freeall_ok(s, a, init, kind)
+end
+
+func sf_only_new_text(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, c.home, c.name, refs)
+    mut pushed := false
+    mut ok := true
+    each r in refs:
+        call := sf_recv_call(a, pm, r)
+        if call != 0 and str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "push"):
+            pushed = true
+            if not sf_put_owned(s, a, c.home, pm, sf_call_child(a, call, 0)) or
+                sf_loose_use(s, a, c.home, pm, r, 1):
+                ok = false
+            end
+        else not sf_split_use_ok(s, a, pm, r):
+            ok = false
+        end
+    end
+    refs.Free()
+    ret ok and pushed
+end
+
+func sf_fill_kind(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c: SfCand): int:
+    init := at.At(a, c.decl).a
+    if (c.kind != 1 and c.kind != 2) or c.dup or not sf_filled_here(s, a, init, c.kind) or
+        not sf_cont_elems_owning(s, a, init, c.kind) or pkg_in_stdlib(s.file) or
+        sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret c.kind
+    end
+    if c.kind == 1 and su_vec_str(at.At(a, init).type_str) and sf_only_new_text(s, a, pm, c):
+        ret 4
+    end
+    sc := sf_scan_container(s, a, pm, c.home, c.name, init, c.kind)
+    if sc.owned and sc.moved != 1 and sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and
+        not sf_user_frees(s, a, pm, c.home, c.name) and not sf_copied(a, pm, c.home, c.name):
+        sf_say_unfreed(s, a, c.decl, sc.loose, c.kind)
+    end
+    ret c.kind
 end
 
 func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
@@ -3773,33 +4066,11 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
         if init != 0 and kind != 0 and not dn.synthetic and str.Len(name) > 0 and
             not str.StartsWith(name, "_") and same == 1 and not ow_str_in(skip, name) and
             not lk_acc_managed(a, decls, d) and not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind) and
-            sf_shallow_init_owned(s, a, body, init):
+            (sf_shallow_init_owned(s, a, body, init) or sf_filled_here(s, a, init, kind)):
             sc := sf_scan_container(s, a, pm, body, name, init, kind)
-            if sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and sc.owned and
+            if sc.shallow == 0 and sc.moved != 1 and not sc.full and not sc.efreed and not sc.handed and sc.owned and
                 not sf_user_frees(s, a, pm, body, name):
-                msg := co.Format1(
-                    i18.Tr(
-                        "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak"
-                    ),
-                    co.ArgStr(name)
-                )
-                mut help := i18.Tr(
-                    "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run"
-                )
-                if sc.loose and not sf_freeall_ok(s, a, init, kind):
-                    help = i18.Tr(
-                        "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
-                    )
-                else sc.loose:
-                    help = i18.Tr(
-                        "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the elements you keep with str.Clone() too, and then call FreeAll() on it, or return or store the container, or mark the function with @leak when it is meant to live for the whole run"
-                    )
-                end
-                if g_sm_leak_strict:
-                    serr_help(s, 345, span_of(a, d), msg, help)
-                else:
-                    swarn_help(s, 344, span_of(a, d), msg, help)
-                end
+                sf_say_unfreed(s, a, d, sc.loose, kind)
             end
         end
     end
@@ -4673,11 +4944,11 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             seen.Push(at.At(a, pc).name)
         end
     end
-    mut vm := HashMap {} as HashMap<int, int>
-    su_par_build(a, body, 0, vm)
-    sf_collect(s, a, vm, body, body, false, cs, seen, dup)
-    vm.Free()
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    sf_collect(s, a, pm, body, body, false, cs, seen, dup)
     if cs.Len() == 0:
+        pm.Free()
         cs.Free()
         seen.Free()
         dup.Free()
@@ -4685,8 +4956,6 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     end
     sf_scope(a, cs, body, dup)
     su_cache_begin()
-    mut pm := HashMap {} as HashMap<int, int>
-    su_par_build(a, body, 0, pm)
     mut mvd := Vector {} as Vector<int>
     mut mvs := Vector {} as Vector<int>
     repeat cs.Len() in ci:
@@ -4728,18 +4997,20 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, c.home, c.name):
                 sc := sf_scan_container(s, a, pm, c.home, c.name, at.At(a, c.decl).a, 4)
                 c.kind = 1
-                if sc.shallow == 0 and not sc.full and not sc.efreed and
+                if sc.shallow == 0 and sc.moved != 1 and not sc.full and not sc.efreed and
                     moves == 0 and not sf_user_frees(s, a, pm, c.home, c.name) and
                     not sf_copied(a, pm, c.home, c.name):
                     sf_report_handed_out(s, a, fnid, c, sc.loose)
                 end
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
                 c.kind = 4
+            else c.ok and moves == 0:
+                c.kind = sf_fill_kind(s, a, pm, fnid, c)
             end
             if c.dup and moves > 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_MATCH:
                 c.ok = false
             end
-            if c.armfree and moves > 0:
+            if (c.armfree or c.blank) and moves > 0:
                 c.ok = false
             end
             if c.ok and moves > 0:
@@ -4769,7 +5040,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 if c.dup:
                     sf_dup_arms(s, a, body, at.At(a, c.decl).a)
                 end
-                if c.drop:
+                if c.blank:
+                    sf_insert_blank(s, a, c)
+                else c.drop:
                     sf_insert_drop(s, a, c)
                 else:
                     sf_insert(s, a, pm, c)
@@ -4811,13 +5084,16 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     SuSoft(true)
     SuGrownDup(s, a, fnid, body)
     sf_dup_handed(s, a, body)
+    lt_note_mixed(s, a, fnid, body)
     SuSoft(false)
     SuElemDup(s, a, fnid, body)
     sf_dup_joined(s, a, body)
     sf_wrap_chain(s, a, body)
     su_cache_begin()
     sf_report_discarded(s, a, body)
+    SuSoft(g_sm_strict != 0 and not wide_is_js(s))
     sf_report_shallow_frees(s, a, fnid, body)
+    SuSoft(false)
     sf_report_owned_structs(s, a, body)
     sf_report_dropped_structs(s, a, body)
     of_report_overwritten(s, a, body)

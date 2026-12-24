@@ -1,6 +1,7 @@
 #!/bin/sh
-# Compiles the std packages that pages use once and stores the result in
-# <std>/.ready, so the first page build after an install does not compile them.
+# Compiles the std packages that pages and page servers use once and stores the
+# result in <std>/.ready, so the first build after an install does not compile
+# them.
 #
 # Usage: make-ready-cache.sh <salam> <std folder>
 #
@@ -60,12 +61,76 @@ cat >"$work/fa/main.salam" <<'PAGE'
 پایان
 PAGE
 
+mkdir -p "$work/plain" "$work/site/pages" "$work/site/server"
+cat >"$work/plain/main.salam" <<'PAGE'
+mut name := ""
+
+server func Greeting(who: str): str:
+    ret "Hello, " + who + "."
+end
+
+page:
+    button:
+        content = "Name " + name
+        click = ():
+            name = Greeting("Salam")
+        end
+    end
+end
+PAGE
+
+cat >"$work/site/salam.toml" <<'PAGE'
+[project]
+type = "dsl"
+platforms = ["web"]
+web = "ssr"
+
+[app]
+name = "site"
+version = "0.1.0"
+PAGE
+cat >"$work/site/main.salam" <<'PAGE'
+page:
+    title = "Site"
+    box:
+        Outlet: end
+    end
+end
+PAGE
+cat >"$work/site/server/greeting.salam" <<'PAGE'
+server func Greeting(name: str): str:
+    ret "Hello, " + name + "."
+end
+PAGE
+cat >"$work/site/pages/index.salam" <<'PAGE'
+pub component Home:
+    title = "Home"
+    reply := load(Greeting("Salam"))
+    if reply.loading:
+        paragraph: content = "Loading" end
+    end
+    if reply.ready:
+        paragraph: content = reply.value end
+    end
+    if reply.error != "":
+        paragraph: content = reply.error end
+    end
+end
+PAGE
+
 rm -rf "$std/.ready"
 unset SALAM_DESIGN SALAM_NO_JS_CACHE SALAM_PKG_CACHE
 for lang in en fa; do
     (cd "$work/$lang" && SALAM_STD="$std" SALAM_CACHE="$work/cache" \
         SALAM_READY_CACHE_OUT="$work/ready" "$salam" build main.salam --platform=web \
         --output="$work/$lang/out.html" --lang="$lang" --no-color --log-level=error)
+done
+for project in plain site; do
+    if ! (cd "$work/$project" && SALAM_STD="$std" SALAM_CACHE="$work/cache" \
+        SALAM_READY_CACHE_OUT="$work/ready" "$salam" build main.salam --platform=web \
+        --ssr="$work/$project/dist" --no-color --log-level=error); then
+        echo "ready cache: the page server of '$project' did not build, its std code is left out"
+    fi
 done
 mv "$work/ready" "$std/.ready"
 chmod -R a+rX "$std/.ready"

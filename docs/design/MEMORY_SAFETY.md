@@ -256,12 +256,38 @@ empty, is given only new text and is otherwise just read. When it cannot, for ex
 because an element is returned, the program must call `FreeAll()`, return the container or
 store it. Otherwise it is E345.
 
+The list may also be filled by a function that takes it as `v &: Vector<str>`, when that
+function only pushes new text into it, reads it, or passes it on to another function of this
+kind.
+When it also gives the list literals or borrowed text, or empties it, the caller gets E345:
+put a `str.Clone()` of those into the list.
+
 A local `HashMap` with text keys, text values or both is freed with its texts in the same
 way, when it is filled with `Put()` only and otherwise read with `Get()`, `Has()`, `GetOr()` of a number,
 `Size()` or `each`. A map keeps the key it already has, so the compiler also frees the new
 key of a second `Put()` with the same key, and the value it replaces. After `Remove()` or
 `Clear()`, or when a literal is put next to new text, it is E345. `FreeAll()` is no way out
 for a map with numbers, because it would free the numbers as pointers.
+
+A local list of structs, such as `Vector<Row>` where `Row` has text fields and numbers, is
+freed with those texts when it starts empty, every `Push()` builds the struct in place, and
+the list is only read. Each text field has to get new text or a literal in every `Push()`;
+the literal is copied when other pushes give that field new text. When the struct is built
+elsewhere, a field gets borrowed text, or `Free()` is called by hand, it is E345.
+
+The same holds for a list that a function returns, when every `ret` gives back such a list or
+an empty one: the caller frees it with its texts. The list, or one of its structs, may be passed to
+a function that only reads it, and a method of the struct that only reads its
+fields may be called on an element.
+
+A single struct with new text is freed the same way when it is only read: a local filled where it
+is declared or returned by a function, and a struct built inside a call, as in
+`show(Row { name = a + b })` or `make(i).Size()`. It is E345 when that is not proven: a function
+returns one of its texts, a text field is set again, the struct is assigned to another local, or
+the function that builds it gives a field new text on one path and borrowed text on another.
+A struct built inside a call whose other arguments have side effects needs its own local. Calls through
+`dyn` or a function value are not followed. A list of structs in a field, which is freed by hand
+with `Free()`, still leaves the texts behind without a message.
 
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
@@ -329,8 +355,8 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside structs, in a map whose values are containers or structs, in a
-  container that another function fills through `&:`, and in lists from `std` functions that
+- text (`str`) inside structs, in a map whose values are containers or structs, in a map
+  that another function fills through `&:`, and in lists from `std` functions that
   the compiler does not know, unless the ordinary ownership checks find the leak;
 - the new key and the replaced value of a second `Put()` with the same key, in a map that the
   program frees itself with `FreeAll()`;

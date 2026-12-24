@@ -374,7 +374,22 @@ end
   catalog.
 - `diff` always writes foreign keys as table constraints: MySQL ignores a
   `REFERENCES` written on a column.
-- Time and blob columns come later. Store a time as `i64` until then.
+- A `time.DateTime` field (also `time.DateTime?`) is a time column:
+
+  | database   | column      | what is stored                 |
+  | ---------- | ----------- | ------------------------------ |
+  | SQLite     | INTEGER     | seconds since 1970             |
+  | PostgreSQL | TIMESTAMPTZ | the instant                    |
+  | MySQL      | DATETIME    | UTC, whatever the session says |
+
+  Values are whole seconds: fractions are dropped. A time cannot be a key. A
+  time column in a SQLite migration cannot have a text default such as
+  `CURRENT_TIMESTAMP`. `diff` does not write a change of a column to or from a
+  time, because the stored values would not survive it. On MySQL, `NOW()` and
+  `CURRENT_TIMESTAMP` follow the session time zone, while the ORM reads a
+  `DATETIME` as UTC: SQL written outside the ORM should use `UTC_TIMESTAMP()`.
+
+- Blob columns come later.
 
 ## 7. Compile time checks
 
@@ -523,7 +538,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 7   | compiler: `queries/`                                                                                                                            |
 | 8   | `salam migrate diff` and embedded migrations                                                                                                    |
 | 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |
-| 10  | later: non-SQL adapters, time and blob columns                                                                                                  |
+| 10  | later: non-SQL adapters, blob columns                                                                                                           |
 
 Done means:
 

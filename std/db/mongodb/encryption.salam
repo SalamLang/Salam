@@ -37,6 +37,7 @@ struct _Enc:
     pub fault: str = ""
     pub indexed: bool = false
     pub kms: _Kms = _Kms {}
+    pub users: Vector<usize> = Vector {} as Vector<usize>
 end
 
 struct _Key:
@@ -95,6 +96,25 @@ pub struct Encryption:
     @fa "رمزگشایی سند"
     pub func DecryptDoc(document: bson.Doc): bson.Doc:
         ret _decrypt_doc(_begin(this.handle), document)
+    end
+
+    @en "AutoDecrypt"
+    @fa "رمزگشایی خودکار"
+    pub func AutoDecrypt(client: Client): bool:
+        e := _begin(this.handle)
+        target := client.handle as _Client*
+        if e == null or target == null: ret false end
+        if client.handle == e[0].client.handle:
+            _say(e, "AutoDecrypt needs another client than the key vault's")
+            ret false
+        end
+        if target[0].closed:
+            _say(e, "the client is closed")
+            ret false
+        end
+        target[0].decryptor = e as void*
+        if not _attached(e, client.handle as usize): e[0].users.Push(client.handle as usize) end
+        ret true
     end
 
     @en "GetKey"
@@ -176,6 +196,7 @@ pub struct Encryption:
     pub func Close():
         e := this.handle as _Enc*
         if e == null: ret end
+        _detach(e)
         _forget_keys(e)
         e[0].cache.Free()
         _wipe(e[0].master, _KEY_BYTES)
@@ -816,6 +837,37 @@ func _decrypt_doc(e: _Enc*, document: bson.Doc): bson.Doc:
     if n > 0: result = bson.FromBytes(out as void*, n) end
     _wipe(out, size)
     ret result
+end
+
+func _attached(e: _Enc*, client: usize): bool:
+    each user in e[0].users:
+        if user == client: ret true end
+    end
+    ret false
+end
+
+func _detach(e: _Enc*):
+    each user in e[0].users:
+        target := user as void* as _Client*
+        if target[0].decryptor == e as void*: target[0].decryptor = null end
+    end
+    e[0].users.Free()
+end
+
+func _reveal(client: _Client*): bool:
+    if client[0].decryptor == null or client[0].reply.handle == null: ret true end
+    e := _begin(client[0].decryptor)
+    mut plain := bson.Doc {}
+    if e != null: plain = _decrypt_doc(e, client[0].reply) end
+    client[0].reply.Free()
+    if plain.handle != null:
+        client[0].reply = plain
+        ret true
+    end
+    client[0].reply = bson.New().Add("ok", 1.0)
+    broken := client[0].decryptor as _Enc*
+    _fail(client[0].fault, "automatic decryption failed: " + broken[0].fault)
+    ret false
 end
 
 @en "NewEncryption"

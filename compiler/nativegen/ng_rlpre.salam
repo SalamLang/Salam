@@ -1,0 +1,220 @@
+package nativegen
+
+const RLP_SCAN := 24
+const RLP_MISS_MAX := 2
+
+func rlp_scratch_load(g &: Ng, m &: Mir, i: int, start: int): int:
+    mut j := i - 1
+    mut steps := 0
+    until j >= start and steps < 8:
+        op := g.mc.op[j]
+        if op == M_NOP or op == M_LABEL:
+            j--
+            continue
+        end
+        if op == M_LD and g.mc.r0[j] == R11:
+            ret m.key[j]
+        end
+        if (op != M_LD and op != M_MOV_RR and op != M_MOVSX_RR and op != M_MOV_RI) or
+            g.mc.r0[j] == R11:
+            ret -1
+        end
+        j--
+        steps++
+    end
+    ret -1
+end
+
+func rlp_step(g &: Ng, m &: Mir, i: int, start: int):
+    r0 := g.mc.r0[i]
+    if g.mc.op[i] == M_MOV_RR and g.mc.sz[i] == 8 and g.mc.r1[i] == R11 and mir_tracked(r0):
+        mir_drop_reg(m, r0)
+        k := rlp_scratch_load(g, m, i, start)
+        if k >= 0:
+            m.cur[k] |= (1 << r0)
+        end
+        ret
+    end
+    mir_step(g, m, i, false)
+end
+
+func rlp_solve(g &: Ng, m &: Mir, t &: Chot, first &: Vector<int>, nxt &: Vector<int>): bool:
+    nk := m.slots.Len()
+    mut changed := true
+    mut rounds := 0
+    until changed and rounds < MIR_ROUNDS:
+        changed = false
+        rounds++
+        repeat t.nb in b:
+            mir_meet(m, t, b, first, nxt)
+            mut i := t.bstart[b]
+            until i < t.bstart[b + 1]:
+                rlp_step(g, m, i, t.bstart[b])
+                i++
+            end
+            repeat nk in k:
+                if not m.seen[b] or m.ins[b * nk + k] != m.cur[k]:
+                    m.ins[b * nk + k] = m.cur[k]
+                    changed = true
+                end
+            end
+            m.seen[b] = true
+        end
+    end
+    ret not changed
+end
+
+func rlp_place(
+    g &: Ng, m &: Mir, t &: Chot, b: int, k: int, r: int, first &: Vector<int>, nxt &: Vector<int>,
+    miss &: Vector<int>
+): bool:
+    nk := m.slots.Len()
+    miss.Clear()
+    mut hits := 0
+    mut e := first[b]
+    until e >= 0:
+        p := t.pfrom[e]
+        if (m.ins[p * nk + k] & (1 << r)) != 0:
+            hits++
+        else:
+            last := g.mc.op[t.bstart[p + 1] - 1]
+            if last == M_JCC or last == M_RET or last == M_UD2 or miss.Len() >= RLP_MISS_MAX:
+                ret false
+            end
+            miss.Push(p)
+        end
+        e = nxt[e]
+    end
+    ret hits > 0 and miss.Len() > 0
+end
+
+func rlp_block(
+    g &: Ng, m &: Mir, t &: Chot, b: int, first &: Vector<int>, nxt &: Vector<int>, miss &: Vector<int>,
+    at &: Vector<int>, what &: Vector<int>
+):
+    mut busy := 0
+    mut steps := 0
+    mut i := t.bstart[b]
+    until i < t.bstart[b + 1] and steps < RLP_SCAN:
+        op := g.mc.op[i]
+        if op == M_NOP or op == M_LABEL:
+            i++
+            continue
+        end
+        steps++
+        if op == M_CALL or op == M_CALLR or not sf_known(op) or (g.mc.mk[i] != MK_NONE and
+            op != M_LEA and not frame_read_only(op, g.mc.cc[i])):
+            ret
+        end
+        r := g.mc.r0[i]
+        k := m.key[i]
+        if op == M_LD and k >= 0 and mir_tracked(r) and (busy & (1 << r)) == 0 and
+            rlp_place(g, m, t, b, k, r, first, nxt, miss):
+            each p in miss:
+                ld := mi_new(g, M_LD, 8)
+                g.mc.r0[ld] = r
+                g.mc.mk[ld] = g.mc.mk[i]
+                g.mc.mb[ld] = g.mc.mb[i]
+                g.mc.mi[ld] = g.mc.mi[i]
+                g.mc.ms[ld] = g.mc.ms[i]
+                g.mc.md[ld] = g.mc.md[i]
+                g.mc.msym[ld] = g.mc.msym[i]
+                g.mc.loc[ld] = g.mc.loc[i]
+                e := t.bstart[p + 1]
+                at.Push(g.mc.op[e - 1] == M_JMP ? e - 1 : e)
+                what.Push(ld)
+            end
+            g.mc.op[i] = M_NOP
+            busy |= (1 << r)
+            i++
+            continue
+        end
+        mi_regs(g, i, m.uses, m.defs)
+        each u in m.uses:
+            if u >= 0 and u < 16:
+                busy |= (1 << u)
+            end
+        end
+        each d in m.defs:
+            if d >= 0 and d < 16:
+                busy |= (1 << d)
+            end
+        end
+        i++
+    end
+end
+
+func reload_paths(g &: Ng):
+    mut m := Mir {}
+    mut t := Chot {}
+    mut first := Vector {} as Vector<int>
+    mut nxt := Vector {} as Vector<int>
+    mut miss := Vector {} as Vector<int>
+    mut at := Vector {} as Vector<int>
+    mut what := Vector {} as Vector<int>
+    if mir_keys(g, m):
+        chot_blocks(g, t)
+    end
+    if t.nb > 0 and t.nb <= MIR_MAX_BLOCKS:
+        n := g.mc.op.Len()
+        m.taken = taken_slots(g)
+        repeat m.slots.Len():
+            m.cur.Push(0)
+        end
+        repeat t.nb:
+            first.Push(-1)
+            m.seen.Push(false)
+        end
+        repeat t.pto.Len() in e:
+            nxt.Push(first[t.pto[e]])
+            first[t.pto[e]] = e
+        end
+        repeat t.nb * m.slots.Len():
+            m.ins.Push(0)
+        end
+        if rlp_solve(g, m, t, first, nxt):
+            repeat t.nb in b:
+                if b > 0 and first[b] >= 0 and nxt[first[b]] >= 0:
+                    rlp_block(g, m, t, b, first, nxt, miss, at, what)
+                end
+            end
+        end
+        if at.Len() > 0:
+            mut ord := Vector {} as Vector<int>
+            repeat n + 1 in i:
+                repeat at.Len() in j:
+                    if at[j] == i:
+                        ord.Push(what[j])
+                    end
+                end
+                if i < n:
+                    ord.Push(i)
+                end
+            end
+            mc_permute(g, ord)
+            ord.Free()
+        end
+    end
+    first.Free()
+    nxt.Free()
+    miss.Free()
+    at.Free()
+    what.Free()
+    m.slots.Free()
+    m.offs.Free()
+    m.key.Free()
+    m.head.Free()
+    m.next.Free()
+    m.taken.Free()
+    m.cur.Free()
+    m.ins.Free()
+    m.seen.Free()
+    m.uses.Free()
+    m.defs.Free()
+    t.lpos.Free()
+    t.bstart.Free()
+    t.bof.Free()
+    t.cold.Free()
+    t.pfrom.Free()
+    t.pto.Free()
+end

@@ -1877,6 +1877,13 @@ end
   silently), **`protobuf`** (`.proto` parser, wire helpers `WriteVarint ReadVarint WriteTag ReadTag SkipField ZigZag*` and Salam code generation;
   the readers, `ParseFile Tokenize GenerateSingle GenerateWithServices ServiceSummary` throw, `ReadTag(r, num, wire)` fills
   its out-params; generated `Unmarshal<Msg>(data, n)` throws and rejects packed repeated fields).
+- **`parquet`** (`import encoding.parquet`): Apache Parquet. `Open(path)`/`FromBytes(p, n): Reader`
+  with `Rows Groups GroupRows Len At Find Meta Read(name) ReadGroup(g, name) Stats(g, name) ToJson(first, count)`;
+  `Read` gives a `Column` (`IsNull Bool Int Long Double Text Data Size`, `Rows Start End` for lists).
+  `Create(path)`/`NewWriter(): Writer`: `Column(name, Type)`, `Optional`, or `Define(Field { ... })` for
+  lists and decimals, return a column number for `Add AddNull AddBytes OpenList CloseList`; `Finish`
+  throws the first mistake. Writes lists of plain values only; reads structs and maps through
+  dotted names (`author.name`) or `ToJson`. Free every `Reader`, `Writer` and `Column`.
 - **`url`** (`import encoding.url`): `Parse(s): URL HostPort Hostname Query SetParam RemoveParam KeepParams Join Domain Subdomain PublicSuffix IsIP`.
   `Parse` throws on text that is not a URL (empty, space, bad scheme,
   missing host, bad port or host character, unclosed `[` IPv6, a `%` not
@@ -2986,8 +2993,7 @@ Handlers still call server funcs directly to change data, and every `load`
 fetches again after that. Calls into `dom`, `web.canvas` or `web.browser`
 belong in `on mount` or a handler, never in the render body of a component
 (W320): a server render has no browser. `salam check` notes W328 for
-`router = "hash"` (it rules out `ssr`) and W327 for an `ssr` project whose
-server funcs have no `[web] server` for a static build.
+`router = "hash"` (it rules out `ssr`).
 
 ```
 main.salam

@@ -246,6 +246,22 @@ Only a local that the function fills, or gets from a call that hands over owned 
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
 
+### Byte buffers
+
+`compress.ByteBuf` holds a raw pointer, so strict mode follows it like a `Vector`:
+
+- a buffer that is never given to `compress.BufFree`, returned or stored is E496;
+- using a copy after the buffer was freed or grew is E492. `BufSet` and `BufReset` work
+  in place, so copies stay valid;
+- what `ReaderFromBuf`, `BitReaderFromBuf` and `binary.ViewOf` return points into the
+  buffer: it may not outlive it (E491), and the buffer may not grow or be freed while it
+  is still used (E492);
+- setting `data`, `len` or `cap` by hand, or building a buffer from them, is E490. An
+  empty `compress.ByteBuf {}` is fine.
+
+Use the functions that take the buffer itself, such as `GzipCompressBuf(b)`, instead of
+`b.data` and `b.len`.
+
 ### New text
 
 The compiler frees new text (`a + b`, the result of a function that returns new
@@ -294,6 +310,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
 - a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;
+- other `std` structs that hold raw memory or a handle and have no `Free` method, such as
+  `compress.BitWriter`, `archive.Archive` and the archive file types;
 - `std/`, which is trusted, and the frees that the compiler inserts itself;
 - the code generated for pages, which is recognised by the names `salamWs*`,
   `__salam_ws_*` and `__salam_ro_*`, so user code should not use those names.

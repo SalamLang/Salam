@@ -1,0 +1,213 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+mut g_hd_known := HashMap {} as HashMap<str, bool>
+mut g_hd_deep := HashMap {} as HashMap<str, bool>
+mut g_hd_does := HashMap {} as HashMap<str, int>
+
+func hd_reset():
+    g_hd_known.Free()
+    g_hd_known = HashMap {} as HashMap<str, bool>
+    g_hd_deep.Free()
+    g_hd_deep = HashMap {} as HashMap<str, bool>
+    g_hd_does.Free()
+    g_hd_does = HashMap {} as HashMap<str, int>
+end
+
+func hd_is(s &: Sema, a &: at.Ast, ts: str): bool:
+    if not str.EndsWith(ts, "ByteBuf"):
+        ret false
+    end
+    if g_hd_known.Has(ts):
+        ret g_hd_known.Get(ts)
+    end
+    sym := vl_struct_sym(s, ts)
+    decl := sym == 0 ? 0 : sym_at(s, sym).decl
+    file := decl == 0 ? "" : at.At(a, decl).src_file
+    hit := str.EndsWith(file, "compress.salam") and pkg_in_stdlib(file) and
+        str.Equals(at.At(a, decl).name, "ByteBuf")
+    g_hd_known.Put(co.Share(ts + ""), hit)
+    ret hit
+end
+
+func hd_std(a &: at.Ast, d: int): bool:
+    ret d != 0 and pkg_in_stdlib(at.At(a, d).src_file)
+end
+
+func hd_arg(s &: Sema, a &: at.Ast, call: int, slot: int): bool:
+    if slot < 1 or slot > at.ChildCount(a, call) or not hd_std(a, su_call_decl(s, call)):
+        ret false
+    end
+    c := at.Child(a, call, slot - 1)
+    ret c != 0 and hd_is(s, a, at.At(a, c).type_str)
+end
+
+func hd_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
+    d := su_call_decl(s, call)
+    name := at.At(a, d).name
+    if str.Equals(name, "BufFree") or str.Equals(name, "ParseGguf"):
+        ret VF_FREE
+    end
+    if str.Equals(name, "BufSet") or str.Equals(name, "BufReset"):
+        ret VF_READ
+    end
+    p := vl_param(a, d, slot)
+    ret p != 0 and at.At(a, p).is_ref ? VF_GROW : VF_READ
+end
+
+func hd_view(s &: Sema, a &: at.Ast, call: int): bool:
+    if not hd_arg(s, a, call, 1):
+        ret false
+    end
+    name := at.At(a, su_call_decl(s, call)).name
+    ret str.EndsWith(name, "ReaderFromBuf") or str.Equals(name, "ViewOf")
+end
+
+func hd_part(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
+    n := at.At(a, nid)
+    if n.kind == at.AST_STRUCT_LIT:
+        if at.ChildCount(a, nid) > 0 and hd_is(s, a, n.type_str):
+            vf_raw(s, v, a, nid, co.Format1(i18.Tr("building '%s' from its parts"), co.ArgStr(n.type_str)))
+        end
+        ret
+    end
+    if n.kind != at.AST_MEMBER or n.a == 0 or not hd_is(s, a, at.At(a, n.a).type_str):
+        ret
+    end
+    up := vf_parent(v, nid)
+    k := at.KindOf(a, up)
+    if n.ref_arg or ((k == at.AST_ASSIGN or k == at.AST_INCDEC) and at.At(a, up).a == nid):
+        vf_raw(
+            s, v, a, nid,
+            co.Format2(
+                i18.Tr("changing the field '%s' of '%s'"), co.ArgStr(n.name),
+                co.ArgStr(at.At(a, n.a).type_str)
+            )
+        )
+    end
+end
+
+func hd_deep(s &: Sema, a &: at.Ast, ts: str): bool:
+    if hd_is(s, a, ts):
+        ret true
+    end
+    if g_hd_deep.Has(ts):
+        ret g_hd_deep.Get(ts)
+    end
+    key := co.Share(ts + "")
+    g_hd_deep.Put(key, false)
+    if str.Len(vl_type_paths(s, a, ts)) == 0:
+        ret false
+    end
+    mut hit := false
+    if ow_is_container(ts):
+        inner := co.Share(vl_elem_ts(s, ts) + "")
+        hit = str.Len(inner) > 0 and hd_deep(s, a, inner)
+    else:
+        sym := vl_struct_sym(s, ts)
+        mems := sym == 0 ? 0 : sym_at(s, sym).members
+        repeat mems == 0 ? 0 : s.scopes.Ref(mems).symbols.Len() in i:
+            f := s.scopes.Ref(mems).symbols.Get(i)
+            if f != 0 and sym_at(s, f).kind == SYM_FIELD and not hit:
+                part := co.Share(type_to_string(s, sym_at(s, f).ty) + "")
+                hit = hd_deep(s, a, part)
+            end
+        end
+    end
+    g_hd_deep.Put(key, hit)
+    ret hit
+end
+
+func hd_root(a &: at.Ast, nid: int): str:
+    mut e := nid
+    until e != 0:
+        n := at.At(a, e)
+        if n.kind == at.AST_IDENTIFIER:
+            ret n.name + ""
+        end
+        if n.kind == at.AST_THIS:
+            ret "this"
+        end
+        if n.kind != at.AST_MEMBER and n.kind != at.AST_INDEX and n.kind != at.AST_CAST and
+            n.kind != at.AST_CALL:
+            ret ""
+        end
+        e = n.a
+    end
+    ret ""
+end
+
+func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
+    key := co.Share(str.FromInt(d) + ":" + str.FromInt(slot))
+    if g_hd_does.Has(key):
+        ret g_hd_does.Get(key)
+    end
+    g_hd_does.Put(key, VF_READ)
+    p := slot == 0 ? 0 : vl_param(a, d, slot)
+    mut names := Vector {} as Vector<str>
+    names.Push(slot == 0 ? "this" : (p == 0 ? "" : at.At(a, p).name))
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut does := VF_READ
+    each n in w.order:
+        k := at.KindOf(a, n)
+        from := k == at.AST_VAR_DECL or k == at.AST_EACH ? at.At(a, n).a : (k == at.AST_ASSIGN ? at.At(a, n).b : 0)
+        if from != 0 and hd_deep(s, a, at.At(a, from).type_str) and ow_str_in(names, hd_root(a, from)):
+            if k == at.AST_ASSIGN:
+                vf_add(names, co.Share(hd_root(a, at.At(a, n).a)))
+            else:
+                vf_add(names, at.At(a, n).name)
+                if k == at.AST_EACH and at.At(a, n).c != 0:
+                    vf_add(names, at.At(a, at.At(a, n).c).name)
+                end
+            end
+        end
+        if k != at.AST_CALL:
+            continue
+        end
+        recv := vf_receiver(s, a, n)
+        repeat at.ChildCount(a, n) + 1 in j:
+            c := j == 0 ? recv : at.Child(a, n, j - 1)
+            if c == 0 or not hd_deep(s, a, at.At(a, c).type_str) or not ow_str_in(names, hd_root(a, c)):
+                continue
+            end
+            e := vf_effect(s, a, n, j)
+            if e == VF_FREE or (e == VF_GROW and does == VF_READ):
+                does = e
+            end
+        end
+    end
+    vf_free(w)
+    names.Free()
+    g_hd_does.Put(key, does)
+    ret does
+end
+
+func hd_user(s &: Sema, a &: at.Ast, call: int, slot: int): int:
+    d := su_call_decl(s, call)
+    c := slot == 0 ? vf_receiver(s, a, call) : (slot > at.ChildCount(a, call) ? 0 : at.Child(a, call, slot - 1))
+    if c == 0 or not vl_user_fn(a, d) or not hd_deep(s, a, at.At(a, c).type_str):
+        ret VF_READ
+    end
+    ret hd_does(s, a, d, slot)
+end

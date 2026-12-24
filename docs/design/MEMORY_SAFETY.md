@@ -257,7 +257,9 @@ refused too: call it where the container is filled, or in a small `@trusted` fun
   buffer: it may not outlive it (E491), and the buffer may not grow or be freed while it
   is still used (E492);
 - setting `data`, `len` or `cap` by hand, or building a buffer from them, is E490. An
-  empty `compress.ByteBuf {}` is fine.
+  empty `compress.ByteBuf {}` is fine;
+- `gguf.ParseGguf(b)` takes the buffer over. When it throws it does not, but strict mode
+  cannot see that, so using `b` after a failed parse is refused too.
 
 Use the functions that take the buffer itself, such as `GzipCompressBuf(b)`, instead of
 `b.data` and `b.len`.

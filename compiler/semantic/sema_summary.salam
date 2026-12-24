@@ -1989,6 +1989,141 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     ret ok
 end
 
+// True for a 'v &: Vector<str>' that the function only gives new text to
+// and otherwise reads, also through other functions of this kind. A list
+// of the caller that starts empty then owns every text in it.
+func su_fill_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
+    if slot < 1:
+        ret false
+    end
+    pn := at.At(a, at.Child(a, fnid, slot - 1))
+    body := at.At(a, fnid).a
+    if not pn.is_ref or body == 0 or at.KindOf(a, body) != at.AST_BLOCK:
+        ret false
+    end
+    name := pn.name
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, name, decls)
+    shadowed := decls.Len() > 0
+    decls.Free()
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := not shadowed and refs.Len() > 0
+    each r in refs:
+        if not ok:
+            break
+        end
+        call := sf_recv_call(a, pm, r)
+        if not su_vec_str(at.At(a, r).type_str) or su_in_lambda(a, pm, r):
+            ok = false
+        else call != 0 and str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "push"):
+            ok = su_gives_arg(s, a, pm, body, call)
+        else:
+            ok = su_ref_fact(s, a, pm, r, s.sp_fill) or sf_split_use_ok(s, a, pm, r)
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func su_gives_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, call: int): bool:
+    arg := sf_call_child(a, call, 0)
+    ret su_elem_push_ok(s, a, arg) == 1 or
+        (str.Equals(at.At(a, arg).type_str, "str") and sf_given_name(s, a, body, pm, arg))
+end
+
+func su_gives_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
+    if slot < 1 or not at.At(a, at.Child(a, fnid, slot - 1)).is_ref:
+        ret false
+    end
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, at.Child(a, fnid, slot - 1)).name, refs)
+    mut hit := false
+    each r in refs:
+        if not su_vec_str(at.At(a, r).type_str):
+            break
+        end
+        call := sf_recv_call(a, pm, r)
+        if su_ref_fact(s, a, pm, r, s.sp_gives) or (call != 0 and
+            str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "push") and
+            su_gives_arg(s, a, pm, body, call)):
+            hit = true
+            break
+        end
+    end
+    refs.Free()
+    ret hit
+end
+
+// Runs when the other facts are final: this one only grows, so an early
+// guess that a text is new would stay.
+func su_find_gives(s &: Sema, a &: at.Ast, start: int):
+    mut more := true
+    until more:
+        more = false
+        repeat s.own_fns.Len() - start in k:
+            fi := start + k
+            fnid := s.own_fns.Get(fi)
+            s.global = s.own_glob.Get(fi)
+            repeat su_np(s, fi) in slot:
+                at_slot := s.sum_off.Get(fi) + slot
+                if not s.sp_gives.Get(at_slot) and su_gives_param(s, a, g_su_pm, fnid, slot):
+                    s.sp_gives.Set(at_slot, true)
+                    more = true
+                end
+            end
+        end
+    end
+end
+
+func su_find_items(s &: Sema, a &: at.Ast, start: int):
+    mut more := true
+    mut lits := Vector {} as Vector<int>
+    until more:
+        more = false
+        repeat s.own_fns.Len() - start in k:
+            fi := start + k
+            fnid := s.own_fns.Get(fi)
+            path := s.own_file.Get(fi)
+            if str.Len(s.sum_items.Get(fi)) > 0 or pkg_in_stdlib(path) or sf_in_compiler_tree(path):
+                continue
+            end
+            s.global = s.own_glob.Get(fi)
+            lits.Clear()
+            items := sf_ret_items(s, a, g_su_pm, fnid, lits)
+            if str.Len(items) > 0:
+                s.sum_items.Set(fi, items)
+                more = true
+                if not str.Equals(items, "?"):
+                    sf_copy_lits(s, a, lits)
+                end
+            end
+        end
+    end
+    lits.Free()
+end
+
+func su_ref_fact(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, facts: Vector<bool>
+): bool:
+    call := su_parent(pm, r)
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).a == r or g_sm_strict == 0:
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    mut slot := 0
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            slot = i + 1
+        end
+    end
+    ret fi >= 0 and slot > 0 and slot < su_np(s, fi) and facts.Get(s.sum_off.Get(fi) + slot)
+end
+
 func su_set(v &: Vector<bool>, s &: Sema, fi: int, slot: int): bool:
     idx := s.sum_off.Get(fi) + slot
     if v.Get(idx):
@@ -2390,6 +2525,10 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
         oi := s.sum_off.Get(fi) + os
         if s.sp_out.Get(oi) and not su_out_param(s, a, g_su_pm, fnid, os):
             s.sp_out.Set(oi, false)
+            changed = true
+        end
+        if s.sp_fill.Get(oi) and not su_fill_param(s, a, g_su_pm, fnid, os):
+            s.sp_fill.Set(oi, false)
             changed = true
         end
     end
@@ -2935,6 +3074,8 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         s.sum_np.Push(np)
         repeat np:
             s.sp_out.Push(true)
+            s.sp_fill.Push(g_sm_strict != 0)
+            s.sp_gives.Push(false)
             s.sp_keep.Push(false)
             s.sp_free.Push(false)
             s.sp_grow.Push(false)
@@ -2946,6 +3087,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         end
         s.sum_fresh.Push(true)
         s.sum_elemf.Push(true)
+        s.sum_items.Push("")
         s.sum_grown.Push(
             g_sm_ownership != 0 and not at.At(a, fnid).is_extern and at.At(a, fnid).a != 0 and
                 not s.own_derive.Get(s.sum_grown.Len())
@@ -2982,6 +3124,10 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             end
         end
     end
+    if g_sm_strict != 0 and not changed:
+        su_find_gives(s, a, start)
+        su_find_items(s, a, start)
+    end
     s.global = saved_global
     su_cache_end()
     repeat s.sum_ownf.Len() - start in ok:
@@ -3006,6 +3152,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_rt.Set(z2, false)
             s.sp_hk.Set(z2, true)
             s.sp_out.Set(z2, false)
+            s.sp_fill.Set(z2, false)
             s.sp_adds.Set(z2, true)
             s.sp_gf.Set(z2, "*")
         end

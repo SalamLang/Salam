@@ -395,7 +395,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
-- `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too.
+- `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too. Container functions such as those of `HashMap<str, int>` are kept as a compiled object between saves, as std already was.
 - The native backend multiplies 32-bit vector lanes by constants such as 3, 5, 7, 12 or 16 with shifts and adds instead of a multiply sequence on x86-64. `SALAM_NG_OFF=vmulk` turns it off.
 - `strlen` in Salam libc is faster: strings up to 15 bytes take two loads with no loop, and longer ones are read 16 bytes at a time.
 - `HashMap`: a slot of a `str` or 8 byte key now keeps 7 bits of the key hash, so a probe reads the key only when they match. Lookups in large string maps are about a third faster. Hashes and iteration order are unchanged; the `state` array of such a map holds the tags after its `cap` state bytes.

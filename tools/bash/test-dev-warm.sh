@@ -145,6 +145,15 @@ start
 save gui
 compare "page after a server"
 
+# An old date: only the list of files tells that this one is new.
+echo '{}' >"$work/lib/std/gui/ui/extra.json"
+touch -t 200101010000 "$work/lib/std/gui/ui/extra.json"
+compare "added std file"
+sleep 3
+compare "same std"
+rm "$work/lib/std/gui/ui/extra.json"
+compare "removed std file"
+
 sleep 3
 printf '\n// a later std\n' >>"$work/lib/std/gui/ui/ui.salam"
 compare "changed std"

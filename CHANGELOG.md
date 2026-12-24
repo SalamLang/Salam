@@ -420,6 +420,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.
 - W361 now also warns when `routes/`, `services/`, `lib/`, `main.salam` or `config.salam` of an API project import `queries` (Persian `پرسمان ها`).

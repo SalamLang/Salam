@@ -291,6 +291,7 @@ EOF_AMSGS
         buildlog="$jobdir/build.log"
         case "$name" in
         cli) flags="--type=cli --platforms=all" ;;
+        clidb) flags="--type=cli --db=sqlite --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
         api) flags="--type=api --platforms=linux,macos,windows" ;;
         apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
@@ -359,7 +360,7 @@ EOF_AMSGS
             return
         fi
         case "$name" in
-        cli)
+        cli | clidb)
             (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/a.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?

@@ -1,0 +1,239 @@
+package nativegen
+
+func la_one(g &: Ng, v: int, op: int, blk: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS or g.v_uses[v] != 1:
+        ret -1
+    end
+    d := g.v_def[v]
+    ret g.i_op[d] == op and g.i_blk[d] == blk ? d : -1
+end
+
+func la_big(g &: Ng, v: int): bool:
+    if not is_cint(g, v):
+        ret false
+    end
+    k := g.v_i[v]
+    ret k > (128 as i64) and k <= (2147483647 as i64) and (k & (k - (1 as i64))) != (0 as i64)
+end
+
+func la_low(g &: Ng, at: int, v: int): int:
+    r := p2_ins(g, at, OP_TRUNC, T_I32, v, -1)
+    g.i_x[g.v_def[r]] = T_I64
+    ret r
+end
+
+func narrow_sub(g &: Ng, i: int, blk: int): bool:
+    d := la_one(g, g.i_a[i], OP_SUB, blk)
+    if g.i_ty[i] != T_I32 or d < 0 or g.i_ty[d] != T_I64 or is_cint(g, g.i_a[d]) or
+        is_cint(g, g.i_b[d]):
+        ret false
+    end
+    a := la_low(g, i, g.i_a[d])
+    m := la_one(g, g.i_b[d], OP_MUL, blk)
+    mut b := -1
+    if m >= 0 and la_big(g, g.i_b[m]):
+        q := la_low(g, i, g.i_a[m])
+        b = p2_ins(g, i, OP_MUL, T_I32, q, const_int(g, T_I32, g.v_i[g.i_b[m]]))
+    else:
+        b = la_low(g, i, g.i_b[d])
+    end
+    g.i_op[i] = OP_SUB
+    g.i_a[i] = a
+    g.i_b[i] = b
+    g.i_x[i] = 0
+    g.i_f[i] = 0
+    ret true
+end
+
+func negate_mul(g &: Ng, i: int, blk: int): bool:
+    a := g.i_a[i]
+    if g.i_ty[i] != T_I64 or a < 0 or is_cint(g, a) or
+        (g.v_kind[a] == VK_INS and g.v_uses[a] < 2):
+        ret false
+    end
+    m := la_one(g, g.i_b[i], OP_MUL, blk)
+    if m < 0 or not la_big(g, g.i_b[m]):
+        ret false
+    end
+    g.i_b[m] = const_int(g, T_I64, -(g.v_i[g.i_b[m]]))
+    g.i_f[m] = 0
+    g.i_op[i] = OP_ADD
+    g.i_f[i] = 0
+    ret true
+end
+
+func pair_mul(g &: Ng, i: int): bool:
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if g.i_ty[i] != T_I64 or g.v_kind[a] == VK_INT or g.v_kind[b] == VK_INT:
+        ret false
+    end
+    mut j := g.i_next[i]
+    mut n := 0
+    until j >= 0 and n < 40:
+        if g.i_op[j] == OP_MUL and g.i_ty[j] == T_I64 and
+            ((g.i_a[j] == a and g.i_b[j] == b) or (g.i_a[j] == b and g.i_b[j] == a)):
+            replace_res(g, j, p2_ins(g, i, OP_MUL, T_I64, a, b))
+            ret true
+        end
+        j = g.i_next[j]
+        n++
+    end
+    ret false
+end
+
+func pun_mem(g &: Ng, i: int, blk: int): bool:
+    if g.i_op[i] == OP_STORE:
+        v := g.i_a[i]
+        if v < 0 or g.v_kind[v] != VK_INS or (g.i_f[i] & IF_VOLATILE) != 0:
+            ret false
+        end
+        d := g.v_def[v]
+        if g.i_op[d] != OP_BITCAST or not pun_ok(g, g.i_x[d], g.i_ty[d]):
+            ret false
+        end
+        g.i_a[i] = g.i_a[d]
+        ret true
+    end
+    l := la_one(g, g.i_a[i], OP_LOAD, blk)
+    if l < 0 or g.i_ty[i] == g.i_ty[l] or not pun_ok(g, g.i_ty[i], g.i_ty[l]) or
+        (g.i_f[l] & IF_VOLATILE) != 0:
+        ret false
+    end
+    nl := p2_ins(g, l, OP_LOAD, g.i_ty[i], g.i_a[l], g.i_b[l])
+    d2 := g.v_def[nl]
+    g.i_c[d2] = g.i_c[l]
+    g.i_d[d2] = g.i_d[l]
+    g.i_x[d2] = g.i_x[l]
+    g.i_f[d2] = g.i_f[l]
+    replace_res(g, i, nl)
+    ret true
+end
+
+func ni_def_in(g &: Ng, l &: Lp, v: int, mk: int): bool:
+    ret v >= 0 and g.v_kind[v] == VK_INS and l.inl[g.i_blk[g.v_def[v]]] == mk
+end
+
+func ni_fits(g &: Ng, l &: Lp, i: int, mk: int): bool:
+    t := g.i_ty[i]
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if g.i_op[i] != OP_SUB or (t != T_I32 and t != T_I64) or a < 0 or b < 0 or
+        not ni_def_in(g, l, a, mk) or g.v_uses[a] < 2 or ni_def_in(g, l, b, mk):
+        ret false
+    end
+    ret g.v_kind[b] == VK_INS or g.v_kind[b] == VK_ARG
+end
+
+func ni_loop(g &: Ng, l &: Lp, h: int, mk: int): bool:
+    p := lp_outside_pred(g, l, h, mk)
+    if p < 0:
+        ret false
+    end
+    pt := g.b_last[p]
+    if pt < 0 or g.i_op[pt] != OP_BR:
+        ret false
+    end
+    mut n := 0
+    mut hit := 0
+    each b in g.b_rpo:
+        if l.inl[b] != mk:
+            continue
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_CALL:
+                ret false
+            end
+            n++
+            if ni_fits(g, l, i, mk):
+                hit++
+            end
+            i = g.i_next[i]
+        end
+    end
+    if hit != 1 or n > 24:
+        ret false
+    end
+    each b2 in g.b_rpo:
+        if l.inl[b2] != mk:
+            continue
+        end
+        mut j := g.b_first[b2]
+        until j >= 0:
+            if ni_fits(g, l, j, mk):
+                t := g.i_ty[j]
+                g.i_b[j] = p2_ins(g, pt, OP_SUB, t, const_int(g, t, 0 as i64), g.i_b[j])
+                g.i_op[j] = OP_ADD
+                g.i_f[j] = 0
+                ret true
+            end
+            j = g.i_next[j]
+        end
+    end
+    ret false
+end
+
+func neg_inv(g &: Ng): bool:
+    build_dom(g)
+    mut l := Lp {}
+    repeat g.b_first.Len():
+        l.inl.Push(0)
+    end
+    lp_find(g, l)
+    mut changed := false
+    mut mk := 5000000
+    each h in l.head:
+        mk++
+        s := lp_body(g, l, h, mk)
+        if s <= 8 and ni_loop(g, l, h, mk):
+            changed = true
+        end
+    end
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+    ret changed
+end
+
+func late_arith(g &: Ng): bool:
+    if g.arch != NG_ARCH_X64:
+        ret false
+    end
+    mut changed := false
+    mut moved := false
+    count_uses(g)
+    repl_grow(g)
+    if not g.off_subinv and neg_inv(g):
+        changed = true
+        count_uses(g)
+    end
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            op := g.i_op[i]
+            mut nx := g.i_next[i]
+            if op == OP_TRUNC and not g.off_subnar and narrow_sub(g, i, b):
+                changed = true
+            else op == OP_SUB and not g.off_negmul and negate_mul(g, i, b):
+                changed = true
+            else not g.off_fpun and (op == OP_STORE or op == OP_BITCAST) and pun_mem(g, i, b):
+                moved = true
+            else op == OP_MULHU and not g.off_hilo and pair_mul(g, i):
+                moved = true
+                nx = g.i_next[i]
+            end
+            i = nx
+        end
+    end
+    if moved:
+        remap_all(g)
+    end
+    if changed or moved:
+        dce(g)
+        count_uses(g)
+    end
+    ret changed or moved
+end

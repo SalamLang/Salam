@@ -1,0 +1,556 @@
+package llvmgen
+
+import os
+import str
+
+include at "../ast.salam"
+include co "../sal_core.salam"
+include dk "../diskcache.salam"
+include irb "../irb/irb.salam"
+include sm "../semantic/semantic.salam"
+
+const SK_FORMAT := "salam-std-kept-1"
+const SK_ENDED := "end"
+
+mut g_sk_dir := ""
+mut g_sk_seed := ""
+mut g_sk_again := false
+mut g_sk_deep := false
+mut g_sk_asked := HashMap {} as HashMap<str, bool>
+mut g_sk := StdKept {}
+mut g_sk_fns := HashMap {} as HashMap<int, bool>
+
+pub struct StdKept:
+    pub key: str = ""
+    pub hit: bool = false
+    pub miss: str = ""
+    pub objects: Vector<str> = Vector {}
+    pub defines: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
+    pub shared: Vector<str> = Vector {}
+    pub early: Vector<str> = Vector {}
+    pub main_at: Vector<str> = Vector {}
+    pub late: Vector<str> = Vector {}
+    pub inits: Vector<str> = Vector {}
+    pub extra: str = ""
+    pub asks: Vector<str> = Vector {}
+end
+
+struct SkScan:
+    pub h: dk.Hash = dk.Hash {}
+    pub seen: HashMap<int, bool> = HashMap {} as HashMap<int, bool>
+    pub todo: Vector<int> = Vector {}
+end
+
+func sk_word(h &: dk.Hash, w: u64):
+    dk.FeedWord(h, w)
+end
+
+func sk_pair(h &: dk.Hash, hi: int, lo: int):
+    dk.FeedWord(h, ((hi as u64) << 32) ^ ((lo as u64) & (4294967295 as u64)))
+end
+
+func sk_text(h &: dk.Hash, text: str):
+    if str.ByteLen(text) == 0:
+        dk.FeedWord(h, 0 as u64)
+    else:
+        dk.Feed(h, text)
+    end
+end
+
+func sk_flags(n: at.Node*): u64:
+    mut out := 0 as u64
+    each b in [
+        n.value_bool, n.is_mut, n.is_pointer, n.synthetic, n.view_glue, n.canon, n.is_extern, n.is_variadic,
+        n.is_dyn, n.is_ref, n.ref_arg, n.ref_arg_ptr, n.is_pub, n.func_value, n.is_inline, n.is_noinline,
+        n.is_pure, n.is_noret, n.is_server, n.is_throws, n.is_tuple, n.is_static, n.is_embedded, n.unwrap_subj,
+        n.enum_payload, n.is_slice, n.is_prefix, n.match_is_expr, n.loop_bind, n.stack_env, n.fixed_text,
+        n.user_index, n.user_index_set
+    ]:
+        out = (out << 1) | (b ? 1 as u64 : 0 as u64)
+    end
+    ret out
+end
+
+func sk_types_of(k &: SkScan, a &: at.Ast, ty: int):
+    if ty != 0:
+        sk_text(k.h, at.At(a, ty).name)
+        sk_text(k.h, at.At(a, ty).type_str)
+        sk_word(k.h, sk_flags(at.At(a, ty)))
+    end
+end
+
+func sk_target(k &: SkScan, a &: at.Ast, decl: int):
+    if decl == 0:
+        sk_word(k.h, 1 as u64)
+        ret
+    end
+    d := at.At(a, decl)
+    sk_text(k.h, d.name)
+    sk_text(k.h, d.src_file)
+    if d.synthetic or str.Len(d.src_file) == 0 or sk_std(d.src_file):
+        sk_word(k.h, d.begin_line as u64)
+        if d.kind == at.AST_FUNC_DEF and d.a != 0 and not k.seen.Has(decl):
+            k.seen.Put(decl, true)
+            k.todo.Push(decl)
+        end
+        ret
+    end
+    sk_word(k.h, sk_flags(d))
+    sk_text(k.h, d.type_str)
+    sk_types_of(k, a, d.ty)
+    each p in d.list:
+        if p != 0:
+            sk_text(k.h, at.At(a, p).type_str)
+            sk_word(k.h, sk_flags(at.At(a, p)))
+            sk_types_of(k, a, at.At(a, p).ty)
+        end
+    end
+end
+
+func sk_ext(k &: SkScan, a &: at.Ast, ext: int):
+    if ext == 0:
+        ret
+    end
+    each t in at.Typarams(a, ext):
+        sk_text(k.h, t)
+    end
+    each c in at.Captures(a, ext):
+        if c != 0:
+            sk_text(k.h, at.At(a, c).name)
+            sk_text(k.h, at.At(a, c).type_str)
+        end
+    end
+    each d in a.exts.Get(ext).dims:
+        sk_word(k.h, d as u64)
+    end
+end
+
+func sk_node(k &: SkScan, s &: sm.Sema, a &: at.Ast, n: int, placed: bool):
+    if n == 0:
+        sk_word(k.h, 0 as u64)
+        ret
+    end
+    nn := at.At(a, n)
+    sk_pair(k.h, nn.kind * 4096 + nn.value_kind, nn.op)
+    sk_word(k.h, sk_flags(nn))
+    if placed:
+        sk_pair(k.h, nn.begin_line as int, nn.begin_col as int)
+        sk_word(k.h, nn.end_line as u64)
+    end
+    sk_text(k.h, nn.name)
+    sk_text(k.h, nn.type_str)
+    sk_pair(k.h, nn.ptr_depth, nn.elem_ptr_depth)
+    if nn.kind == at.AST_LITERAL:
+        sk_word(k.h, nn.value_int)
+        sk_word(k.h, nn.value_hi)
+        sk_text(k.h, nn.value_str)
+        if nn.value_float != 0.0:
+            sk_text(k.h, co.Format1("%.17g", co.ArgFloat(nn.value_float)))
+        end
+    end
+    if str.ByteLen(nn.home_pkg) > 0:
+        sk_text(k.h, nn.home_pkg)
+    end
+    if s.call_decl.Has(n):
+        sk_target(k, a, s.call_decl.Get(n))
+        if str.Equals(nn.type_str, "str"):
+            sk_word(k.h, sm.SuCallFresh(s, a, n) ? 3 as u64 : 2 as u64)
+        end
+    end
+    if nn.ovl_decl != 0 or nn.ovl_set_decl != 0:
+        sk_target(k, a, nn.ovl_decl)
+        sk_target(k, a, nn.ovl_set_decl)
+    end
+    sk_ext(k, a, nn.ext)
+    if at.StillUnread(a, n):
+        sk_word(k.h, 5 as u64)
+        ret
+    end
+    sk_node(k, s, a, nn.ty, placed)
+    sk_node(k, s, a, nn.a, placed)
+    sk_node(k, s, a, nn.b, placed)
+    sk_node(k, s, a, nn.c, placed)
+    sk_node(k, s, a, nn.d, placed)
+    sk_word(k.h, nn.list.Len() as u64)
+    each c in nn.list:
+        sk_node(k, s, a, c, placed)
+    end
+end
+
+func sk_std(path: str): bool:
+    ret str.Len(path) > 0 and sm.IsStdSource(path)
+end
+
+func sk_function(k &: SkScan, s &: sm.Sema, a &: at.Ast, fn: int, sum &: dk.Hash):
+    k.h = dk.Hash {}
+    f := at.At(a, fn)
+    sk_text(k.h, f.src_file)
+    sk_node(k, s, a, fn, true)
+    sum.a += k.h.a
+    sum.b += k.h.b
+end
+
+func sk_field(k &: SkScan, s &: sm.Sema, a &: at.Ast, n: int):
+    f := at.At(a, n)
+    sk_pair(k.h, f.kind, f.value_int as int)
+    sk_word(k.h, sk_flags(f))
+    sk_text(k.h, f.name)
+    sk_text(k.h, f.type_str)
+    sk_node(k, s, a, f.ty, false)
+    sk_node(k, s, a, f.a, true)
+    each c in f.list:
+        if c != 0 and at.KindOf(a, c) != at.AST_FUNC_DEF:
+            sk_field(k, s, a, c)
+        end
+    end
+end
+
+func sk_types(k &: SkScan, s &: sm.Sema, a &: at.Ast, program: int, user: bool, sum &: dk.Hash):
+    if program == 0:
+        ret
+    end
+    repeat at.ChildCount(a, program) in i:
+        d := at.Child(a, program, i)
+        if d == 0:
+            continue
+        end
+        kind := at.KindOf(a, d)
+        value := kind == at.AST_CONST_DECL or kind == at.AST_VAR_DECL
+        if kind == at.AST_FUNC_DEF or (kind == at.AST_VAR_DECL and user):
+            continue
+        end
+        if not value and kind != at.AST_STRUCT_DEF and kind != at.AST_ENUM_DEF and
+            kind != at.AST_TYPE_ALIAS and kind != at.AST_IMPL_DEF and kind != at.AST_INTERFACE_DEF:
+            continue
+        end
+        k.h = dk.Hash {}
+        if value and not user and at.At(a, d).a != 0 and at.StillUnread(a, at.At(a, d).a):
+            sk_text(k.h, at.At(a, d).name)
+            sk_word(k.h, 7 as u64)
+        else:
+            sk_field(k, s, a, d)
+        end
+        sum.a += k.h.a
+        sum.b += k.h.b
+    end
+end
+
+func sk_names(a &: at.Ast, k &: SkScan, sum &: dk.Hash):
+    mut names := HashMap {} as HashMap<str, bool>
+    defer names.Free()
+    each fn in k.todo:
+        f := at.At(a, fn)
+        if not f.is_pub and not f.is_extern:
+            names.Put(f.name, true)
+        end
+    end
+    repeat at.Count(a) - 1 in i:
+        nm := at.At(a, i + 1).name
+        if str.ByteLen(nm) > 0 and names.Has(nm):
+            mut one := dk.Hash {}
+            dk.Feed(one, nm)
+            sum.a += one.a
+            sum.b += one.b
+        end
+    end
+end
+
+func sk_key(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int, plan: str): str:
+    if str.Len(g_sk_dir) == 0 or str.Len(plan) == 0 or not v.safe:
+        ret ""
+    end
+    repeat at.Count(a) - 1 in i:
+        n := at.At(a, i + 1)
+        if n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0 and not sk_std(n.src_file):
+            ret ""
+        end
+    end
+    mut k := SkScan {}
+    mut fns := dk.Hash {}
+    each fn in s.own_fns:
+        f := at.At(a, fn)
+        if k.seen.Has(fn) or f.kind != at.AST_FUNC_DEF or f.a == 0 or sm.BodySkipped(s, fn):
+            continue
+        end
+        if f.synthetic or str.Len(f.src_file) == 0 or sk_std(f.src_file):
+            k.seen.Put(fn, true)
+            k.todo.Push(fn)
+        end
+    end
+    mut done := 0
+    until done < k.todo.Len():
+        fn := k.todo.Get(done)
+        done++
+        sk_function(k, s, a, fn, fns)
+    end
+    mut types := dk.Hash {}
+    repeat sm.PackageCount(s) in i:
+        pk := sm.PackageAt(s, i)
+        if pk != 0:
+            sk_types(k, s, a, sm.SymAt(s, pk).decl, not sk_std(sm.PackagePathAt(s, i)), types)
+        end
+    end
+    sk_types(k, s, a, program, true, types)
+    mut names := dk.Hash {}
+    sk_names(a, k, names)
+    mut unread := dk.Hash {}
+    each u in a.unread_at:
+        if not u.done:
+            mut one := dk.Hash {}
+            dk.Feed(one, np_dir(u.file))
+            unread.a += one.a
+            unread.b += one.b
+        end
+    end
+    mut all := dk.Hash {}
+    dk.Feed(all, SK_FORMAT)
+    dk.Feed(all, g_sk_seed)
+    dk.Feed(all, plan)
+    each part in [fns, types, names, unread]:
+        dk.FeedWord(all, part.a)
+        dk.FeedWord(all, part.b)
+    end
+    g_sk_fns = k.seen
+    k.todo.Free()
+    ret dk.Hex(all)
+end
+
+func sk_file(key: str): str:
+    ret g_sk_dir + "/" + key + ".o"
+end
+
+func sk_take_list(r &: dk.Reader, out &: Vector<str>):
+    n := str.ToInt(dk.TakeField(r))
+    repeat n:
+        if r.bad:
+            ret
+        end
+        out.Push(dk.TakeField(r))
+    end
+end
+
+func sk_read(key: str): bool:
+    file := sk_file(key)
+    if not os.Exists(file):
+        ret false
+    end
+    text := os.ReadFile(file)
+    mut r := dk.NewReader(text)
+    sum := dk.TakeField(r)
+    if r.bad:
+        ret false
+    end
+    mut h := dk.Hash {}
+    dk.Feed(h, str.Substr(text, r.pos, str.Len(text) - r.pos))
+    if not str.Equals(sum, dk.Hex(h)) or not str.Equals(
+        dk.TakeField(r), SK_FORMAT
+    ) or not str.Equals(dk.TakeField(r), key):
+        ret false
+    end
+    mut k := StdKept { key = key }
+    mut defines := Vector {} as Vector<str>
+    defer defines.Free()
+    sk_take_list(r, k.objects)
+    sk_take_list(r, defines)
+    sk_take_list(r, k.shared)
+    sk_take_list(r, k.early)
+    sk_take_list(r, k.main_at)
+    sk_take_list(r, k.late)
+    sk_take_list(r, k.inits)
+    k.extra = dk.TakeField(r)
+    sk_take_list(r, k.asks)
+    if not str.Equals(dk.TakeField(r), SK_ENDED) or r.bad:
+        ret false
+    end
+    each obj in k.objects:
+        if not os.Exists(obj):
+            ret false
+        end
+    end
+    each d in defines:
+        k.defines.Put(d, true)
+    end
+    k.hit = true
+    g_sk = k
+    ret true
+end
+
+func sk_begin(v &: Lv, s &: sm.Sema, a &: at.Ast, program: int, plan: str):
+    g_sk = StdKept {}
+    g_sk_deep = false
+    g_sk_asked.Free()
+    g_sk_asked = HashMap {} as HashMap<str, bool>
+    key := sk_key(v, s, a, program, plan)
+    if str.Len(key) > 0 and (g_sk_again or not sk_read(key)):
+        g_sk = StdKept { key = key }
+    end
+end
+
+func sk_miss(why: str):
+    if g_sk.hit and str.Len(g_sk.miss) == 0:
+        g_sk.miss = why.Copy()
+    end
+end
+
+func sk_note_touched(v &: Lv, s &: sm.Sema, out &: Vector<str>):
+    out.Clear()
+    each pk in v.pkg_touched:
+        repeat sm.PackageCount(s) in i:
+            if sm.PackageAt(s, i) == pk:
+                out.Push(sm.PackagePathAt(s, i))
+                break
+            end
+        end
+    end
+end
+
+func sk_touch(v &: Lv, s &: sm.Sema, a &: at.Ast, paths: Vector<str>):
+    each path in paths:
+        mut found := false
+        repeat sm.PackageCount(s) in i:
+            if str.Equals(sm.PackagePathAt(s, i), path):
+                touch_pkg(v, s, a, sm.PackageAt(s, i))
+                found = true
+                break
+            end
+        end
+        if not found:
+            sk_miss("package " + path)
+        end
+    end
+end
+
+func sk_asks_done():
+    if not g_sk.hit:
+        ret
+    end
+    mut same := g_sk.asks.Len() == g_sk_asked.Size()
+    each name in g_sk.asks:
+        same = same and g_sk_asked.Has(name)
+    end
+    if not same:
+        sk_miss("another std function")
+    end
+end
+
+func sk_stage(v &: Lv, s &: sm.Sema, a &: at.Ast, stage: int):
+    if str.Len(g_sk.key) == 0:
+        ret
+    end
+    if g_sk.hit:
+        if stage == 0:
+            sk_touch(v, s, a, g_sk.early)
+        else stage == 1:
+            sk_touch(v, s, a, g_sk.main_at)
+        else:
+            sk_touch(v, s, a, g_sk.late)
+        end
+    else stage == 0:
+        sk_note_touched(v, s, g_sk.early)
+    else stage == 1:
+        sk_note_touched(v, s, g_sk.main_at)
+    else:
+        sk_note_touched(v, s, g_sk.late)
+    end
+    if stage == 2:
+        sk_asks_done()
+    end
+    if stage == 1:
+        mut inits := Vector {} as Vector<str>
+        each gi in v.gdefer:
+            g := v.globals.Get(gi)
+            if not str.Equals(g.pkg, "main"):
+                inits.Push(g.ptr)
+            end
+        end
+        if not g_sk.hit:
+            g_sk.inits = inits
+            ret
+        end
+        mut same := inits.Len() == g_sk.inits.Len()
+        repeat inits.Len() in i:
+            same = same and str.Equals(inits.Get(i), g_sk.inits.Get(i))
+        end
+        if not same:
+            sk_miss("startup order")
+        end
+        inits.Free()
+    end
+end
+
+func sk_covers(unit: str, fname: str): bool:
+    ret str.Len(unit) > 0 ? sk_std(unit) : str.StartsWith(co.Share(gsym(fname)), "@salam_")
+end
+
+func sk_ask(unit: str, fname: str): bool:
+    if str.Len(g_sk.key) == 0 or g_sk_deep or not sk_covers(unit, fname):
+        ret g_sk_deep
+    end
+    name := co.Share(gsym(fname))
+    if not g_sk_asked.Has(name):
+        g_sk_asked.Put(name, true)
+        if not g_sk.hit:
+            g_sk.asks.Push(name)
+        end
+    end
+    ret true
+end
+
+func sk_stub(v &: Lv, fn: int, unit: str, fname: str, ret_lty: str, exported: bool): bool:
+    if not g_sk.hit or not sk_covers(unit, fname):
+        ret false
+    end
+    name := co.Share(gsym(fname))
+    if not g_sk_fns.Has(fn) or not g_sk.defines.Has(name):
+        sk_miss(name)
+        ret false
+    end
+    irb.UnitMark(v.ib, unit)
+    out_g(
+        v,
+        "define " + (exported ? "" : "internal ") + ret_lty + " " + name +
+            "() {\nentry:\n  unreachable\n}\n\n"
+    )
+    ret true
+end
+
+pub func StdKeptUse(dir: str, seed: str, again: bool):
+    g_sk_again = again
+    g_sk_dir = dir
+    g_sk_seed = seed
+    g_sk = StdKept {}
+end
+
+pub func StdKeptNow(): StdKept:
+    ret g_sk
+end
+
+pub func StdKeptMiss(why: str):
+    sk_miss(why)
+end
+
+pub func StdKeptText(
+    k: StdKept, objects: Vector<str>, defines: Vector<str>, shared: Vector<str>, extra: str
+): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    dk.PutField(b, SK_FORMAT)
+    dk.PutField(b, k.key)
+    dk.PutList(b, objects)
+    dk.PutList(b, defines)
+    dk.PutList(b, shared)
+    dk.PutList(b, k.early)
+    dk.PutList(b, k.main_at)
+    dk.PutList(b, k.late)
+    dk.PutList(b, k.inits)
+    dk.PutField(b, extra)
+    dk.PutList(b, k.asks)
+    dk.PutField(b, SK_ENDED)
+    body := str.BufStr(b)
+    mut h := dk.Hash {}
+    dk.Feed(h, body)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    dk.PutField(out, dk.Hex(h))
+    ret str.BufStr(out) + body
+end

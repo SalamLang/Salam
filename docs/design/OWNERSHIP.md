@@ -933,8 +933,20 @@ A function in user code that returns a by-value `str` parameter on some paths
 and a new string (`s + "!"`, `s.Trim()`, `s.Upper()`) on all the others makes
 a copy on the parameter paths (`ret s + ""`), so every result is a new string
 and the caller frees both the argument and the result; before, the new half was
-never owned by anyone. A function with any other kind of `ret` (a literal, a
-global, a call) is left alone, and `std/` is not rewritten.
+never owned by anyone. Literals that are not empty do not matter among the
+returns. A function with any other kind of `ret` (`""`, a global, a call) is left
+alone, and `std/` is not rewritten.
+
+A function whose returns are string literals on some paths and new text on all
+the others (`if n == 0: ret "none" end`, then `ret "*".Repeat(n)`) copies the
+literals, so its result is always new. This holds for `cond ? "none" : built`,
+for functions that `throw` and in `std/` too. A function that only returns
+literals keeps returning them as they are. So does a function with a `ret ""`:
+code that frees by hand often skips empty text (`if s.Len() > 0`), and a copied
+empty text would leak there. The caller frees such a result itself when it only reads
+it: the compiler adds `if text != "": free text`. It adds nothing when the caller frees,
+returns or stores the text.
+Strict mode copies `""` too in user code, where text is not freed by hand.
 
 The runtime marks a state when the compiler proves that the assigned value is
 new: a `str` that is a new string or a `Vector` that is a new container.

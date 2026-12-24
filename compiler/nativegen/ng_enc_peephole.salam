@@ -139,8 +139,42 @@ func tf_next(g &: Ng, i: int): int:
     ret j < g.mc.op.Len() ? j : -1
 end
 
+func flags_kept(op: int): bool:
+    ret op == M_NOP or op == M_COPY or op == M_CQO or op == M_MOV_RR or op == M_MOV_RI or
+        op == M_LD or op == M_LDZX or op == M_LDSX or op == M_ST or op == M_STI or op == M_LEA or
+        op == M_FMOV_RR or op == M_FLD or op == M_FST or op == M_VLD or op == M_VST or
+        op == M_MOVZX_RR or op == M_MOVSX_RR or op == M_XORPS or op == M_CVTSI2F or
+        op == M_CVTF2F or op == M_CVTF2SI or op == M_FOP_RR or op == M_FOP_RM or
+        op == M_MOVQ_XG or op == M_MOVQ_GX or op == M_SQRT
+end
+
+func flags_die_at(g &: Ng, refs &: Vector<int>, k: int): bool:
+    mut j := k + 1
+    until j < g.mc.op.Len() and j < k + 64:
+        op := g.mc.op[j]
+        if op == M_LABEL:
+            if refs[g.mc.tgt[j]] > 0:
+                ret true
+            end
+        else (op == M_SHIFT_RI and g.mc.cc[j] >= SH_SHL and g.mc.imm[j] > (0 as i64)) or
+            (op == M_UNARY and g.mc.cc[j] == UN_NEG):
+            ret true
+        else not flags_kept(op):
+            ret flags_dead_after(g, j - 1)
+        end
+        j++
+    end
+    ret false
+end
+
 func test_fold(g &: Ng):
     n := g.mc.op.Len()
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    jump_refs(
+        g, refs, lpos
+    )
+    wide := g.arch == NG_ARCH_X64 and not g.off_logtst
     repeat n in i:
         op := g.mc.op[i]
         r := g.mc.r0[i]
@@ -151,10 +185,14 @@ func test_fold(g &: Ng):
             g.mc.mi[i] < 0 and g.mc.md[i] >= (-2147483647 as i64) and
             g.mc.md[i] <= (2147483647 as i64)
         alu := (((op == M_ALU_RI or op == M_ALU_RR) and g.mc.mk[i] == MK_NONE) or
-            (op == M_ALU_RM and g.arch == NG_ARCH_X86 and not g.off_x86tst)) and
+            (op == M_ALU_RM and (wide or (g.arch == NG_ARCH_X86 and not g.off_x86tst)))) and
             (g.mc.cc[i] == ALU_ADD or g.mc.cc[i] == ALU_SUB or g.mc.cc[i] == ALU_AND or
                 g.mc.cc[i] == ALU_OR or g.mc.cc[i] == ALU_XOR)
-        if not lea and not alu:
+        shf := wide and ((op == M_SHIFT_RI and g.mc.mk[i] == MK_NONE and
+            g.mc.imm[i] > (0 as i64) and g.mc.imm[i] < ((g.mc.sz[i] * 8) as i64) and
+            g.mc.cc[i] != SH_ROR) or
+            (op == M_UNARY and g.mc.mk[i] == MK_NONE and g.mc.cc[i] == UN_NEG))
+        if not lea and not alu and not shf:
             continue
         end
         j := tf_next(g, i)
@@ -163,7 +201,7 @@ func test_fold(g &: Ng):
             continue
         end
         tsz := g.mc.sz[j]
-        if (tsz != 4 and tsz != 8) or (alu and g.mc.sz[i] != tsz):
+        if (tsz != 4 and tsz != 8) or ((alu or shf) and g.mc.sz[i] != tsz):
             continue
         end
         k := tf_next(g, j)
@@ -175,7 +213,7 @@ func test_fold(g &: Ng):
         if not logic and cc != X_E and cc != X_NE and cc != X_S and cc != X_NS:
             continue
         end
-        if not flags_dead_after(g, k):
+        if wide ? not logic and not flags_die_at(g, refs, k) : not flags_dead_after(g, k):
             continue
         end
         if lea:
@@ -189,6 +227,8 @@ func test_fold(g &: Ng):
         end
         g.mc.op[j] = M_NOP
     end
+    refs.Free()
+    lpos.Free()
 end
 
 func reg_dead_after(
@@ -494,14 +534,96 @@ func kb_test_of(g &: Ng, j: int, r: int): bool:
         g.mc.r1[j] == r
 end
 
+func kb_cmp(cc: int, a: i64, b: i64, taken &: bool): bool:
+    ua := a as u64
+    ub := b as u64
+    switch cc:
+        X_E: taken = a == b ret true end
+        X_NE: taken = a != b ret true end
+        X_L: taken = a < b ret true end
+        X_GE: taken = a >= b ret true end
+        X_LE: taken = a <= b ret true end
+        X_G: taken = a > b ret true end
+        X_B: taken = ua < ub ret true end
+        X_AE: taken = ua >= ub ret true end
+        X_BE: taken = ua <= ub ret true end
+        X_A: taken = ua > ub ret true end
+    end
+    ret false
+end
+
+func kb_const_cmp(g &: Ng, refs &: Vector<int>, i: int): bool:
+    r := g.mc.r0[i]
+    k := g.mc.imm[i]
+    if k < (0 as i64) or k > (2147483647 as i64):
+        ret false
+    end
+    mut t := kb_next(g, i)
+    mut steps := 0
+    until t >= 0 and steps < 5:
+        op := g.mc.op[t]
+        if op == M_ALU_RI and g.mc.cc[t] == ALU_CMP and g.mc.r0[t] == r and
+            g.mc.mk[t] == MK_NONE:
+            break
+        end
+        if (op != M_LD and op != M_MOV_RI and op != M_MOV_RR and op != M_LEA) or g.mc.r0[t] == r:
+            ret false
+        end
+        t = kb_next(g, t)
+        steps++
+    end
+    if t < 0 or steps >= 5 or (g.mc.sz[t] != 4 and g.mc.sz[t] != 8):
+        ret false
+    end
+    c := g.mc.imm[t]
+    if c < (0 as i64) or c > (2147483647 as i64):
+        ret false
+    end
+    j := kb_next(g, t)
+    mut taken := false
+    if j < 0 or g.mc.op[j] != M_JCC or not kb_cmp(g.mc.cc[j], k, c, taken) or
+        not flags_die_at(g, refs, j):
+        ret false
+    end
+    g.mc.op[t] = M_NOP
+    if taken:
+        g.mc.op[j] = M_JMP
+    else:
+        g.mc.op[j] = M_NOP
+    end
+    ret true
+end
+
+func drop_dead_labels(g &: Ng):
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    jump_refs(g, refs, lpos)
+    repeat g.mc.op.Len() in i:
+        if g.mc.op[i] == M_LABEL and refs[g.mc.tgt[i]] == 0:
+            g.mc.op[i] = M_NOP
+        end
+    end
+    refs.Free()
+    lpos.Free()
+end
+
 func const_branches(g &: Ng): bool:
     mut changed := false
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    jump_refs(
+        g, refs, lpos
+    )
     repeat g.mc.op.Len() in i:
         if g.mc.op[i] != M_MOV_RI or g.mc.mk[i] != MK_NONE:
             continue
         end
         r := g.mc.r0[i]
         if r < 0 or r >= 16:
+            continue
+        end
+        if g.arch == NG_ARCH_X64 and not g.off_kbimm and kb_const_cmp(g, refs, i):
+            changed = true
             continue
         end
         t := kb_next(g, i)
@@ -542,14 +664,24 @@ func const_branches(g &: Ng): bool:
         end
         changed = true
     end
+    refs.Free()
+    lpos.Free()
     ret changed
 end
 
 func xor_zero(g &: Ng):
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    defer refs.Free()
+    defer lpos.Free()
+    late := g.arch == NG_ARCH_X64 and not g.off_kblate
+    if late:
+        jump_refs(g, refs, lpos)
+    end
     repeat g.mc.op.Len() in i:
         if g.mc.op[i] == M_MOV_RI and g.mc.imm[i] == (0 as i64) and
             (g.mc.sz[i] == 4 or g.mc.sz[i] == 8) and g.mc.r0[i] >= 0 and g.mc.r0[i] < 16 and
-            flags_dead_after(g, i):
+            (flags_dead_after(g, i) or (late and flags_die_at(g, refs, i))):
             g.mc.op[i] = M_ALU_RR
             g.mc.cc[i] = ALU_XOR
             g.mc.sz[i] = 4

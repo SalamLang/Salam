@@ -127,9 +127,71 @@ def build_one(key, entry, src, out, zig, ndk):
     return name
 
 
+SYSROOT_KEYS = {
+    "x86_64": "linux-x86_64-musl",
+    "aarch64": "linux-aarch64-musl",
+    "i686": "linux-i686-musl",
+    "arm": "linux-armv7-musl",
+    "riscv64": "linux-riscv64-musl",
+}
+
+
+def write_tar_gz(path, root):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    entries.append(full)
+        for full in sorted(entries, key=lambda x: os.path.relpath(x, root)):
+            info = tf.gettarinfo(full, arcname=os.path.relpath(full, root))
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = 0
+            info.mode = 0o644
+            with open(full, "rb") as f:
+                tf.addfile(info, f)
+    with open(path, "wb") as out_file:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=out_file, mtime=0) as gz:
+            gz.write(raw.getvalue())
+
+
+def pack_sysroots(src, out, name):
+    built = []
+    for arch, key in SYSROOT_KEYS.items():
+        sr = os.path.join(src, "sr-" + arch)
+        if not os.path.isfile(os.path.join(sr, "libc.a")):
+            print(f"skip {key}: no {sr}/libc.a", file=sys.stderr)
+            continue
+        archive = f"{name}-{key}.tar.gz"
+        write_tar_gz(os.path.join(out, archive), sr)
+        built.append((key, archive, "libc.a"))
+    return built
+
+
+def pack_dirs(src, out, name):
+    built = []
+    for key in sorted(os.listdir(src)):
+        d = os.path.join(src, key)
+        if not os.path.isdir(d):
+            continue
+        files = sorted(os.listdir(d))
+        if len(files) != 1:
+            sys.exit(f"{d} must hold exactly one library, not {files}")
+        archive = f"{name}-{key}.tar.gz"
+        write_tar_gz(os.path.join(out, archive), d)
+        built.append((key, archive, files[0]))
+    return built
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--manifest")
+    ap.add_argument("--sysroots", help="a folder of sr-<arch> musl sysroots to pack instead")
+    ap.add_argument("--pack", help="a folder of <platform-key>/<library> to pack as they are")
     ap.add_argument("--native", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", required=True)
@@ -138,35 +200,43 @@ def main():
     ap.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME", ""))
     a = ap.parse_args()
 
-    with open(a.manifest, "rb") as f:
-        doc = tomllib.load(f)
-    entry = doc.get("native", {}).get(a.native)
-    if not entry:
-        sys.exit(f"{a.manifest} has no [native.{a.native}]")
-    entry.setdefault("link", a.native)
-    if not entry.get("sources"):
-        sys.exit(f"[native.{a.native}] lists no sources")
-
-    keys = list(ZIG_TARGETS) + list(ANDROID_TARGETS)
-    if a.targets != "all":
-        keys = [k.strip() for k in a.targets.split(",") if k.strip()]
     os.makedirs(a.out, exist_ok=True)
-    work = os.path.join(a.out, "work")
-    src = fetch_sources(entry, work)
+    if a.sysroots:
+        built = pack_sysroots(a.sysroots, a.out, a.native)
+    elif a.pack:
+        built = pack_dirs(a.pack, a.out, a.native)
+    else:
+        if not a.manifest:
+            sys.exit("--manifest, --sysroots or --pack is needed")
+        with open(a.manifest, "rb") as f:
+            doc = tomllib.load(f)
+        entry = doc.get("native", {}).get(a.native)
+        if not entry:
+            sys.exit(f"{a.manifest} has no [native.{a.native}]")
+        entry.setdefault("link", a.native)
+        if not entry.get("sources"):
+            sys.exit(f"[native.{a.native}] lists no sources")
+        lib = f"lib{entry['link']}.a"
 
-    built = []
-    for key in keys:
-        name = build_one(key, entry, src, a.out, a.zig, a.ndk)
-        if name:
-            built.append((key, name))
-    shutil.rmtree(work, ignore_errors=True)
-    shutil.rmtree(os.path.join(a.out, "obj"), ignore_errors=True)
+        keys = list(ZIG_TARGETS) + list(ANDROID_TARGETS)
+        if a.targets != "all":
+            keys = [k.strip() for k in a.targets.split(",") if k.strip()]
+        work = os.path.join(a.out, "work")
+        src = fetch_sources(entry, work)
+
+        built = []
+        for key in keys:
+            name = build_one(key, entry, src, a.out, a.zig, a.ndk)
+            if name:
+                built.append((key, name, lib))
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(os.path.join(a.out, "obj"), ignore_errors=True)
     if not built:
         sys.exit("nothing was built")
 
     sums = []
     toml = []
-    for key, name in built:
+    for key, name, lib in built:
         with open(os.path.join(a.out, name), "rb") as f:
             digest = sha256(f.read())
         sums.append(f"{digest}  {name}")
@@ -174,7 +244,7 @@ def main():
             f"\n[native.{a.native}.prebuilt.{key}]\n"
             f'urls = ["{CDN}/{a.tag}/{name}", "{RELEASES}/{a.tag}/{name}"]\n'
             f'sha256 = "{digest}"\n'
-            f'lib = "lib{entry["link"]}.a"\n'
+            f'lib = "{lib}"\n'
         )
     with open(os.path.join(a.out, "SHA256SUMS"), "w") as f:
         f.write("\n".join(sums) + "\n")

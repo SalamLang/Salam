@@ -24,6 +24,13 @@ const NS_DEFINE := 1
 const NS_DECLARE := 2
 const NS_GLOBAL := 3
 const NS_TYPE := 4
+const NS_SHARED := "~shared"
+const NS_WIDE := "@salam_w128_divmod"
+const NS_TEMP_DIGITS := 17
+
+mut g_ns_kept := NsModule {}
+mut g_ns_kept_units := Vector {} as Vector<NsKeptUnit>
+mut g_ns_kept_on := false
 
 struct NsEnt:
     pub kind: int = 0
@@ -34,6 +41,34 @@ struct NsEnt:
     pub unit: int = 0
     pub copied: bool = false
     pub shared: bool = false
+end
+
+struct NsUnit:
+    pub head: str = ""
+    pub types: str = ""
+    pub decls: str = ""
+    pub code: str = ""
+    pub meta: str = ""
+    pub digest: str = ""
+end
+
+struct NsDecls:
+    pub names: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+end
+
+struct NsKeptUnit:
+    pub good: bool = false
+    pub wide: bool = false
+    pub count: int = 0
+    pub types: str = ""
+    pub code: str = ""
+    pub digest: str = ""
+    pub lams: Vector<int> = Vector {}
+    pub shown: Vector<str> = Vector {}
+    pub foreign: NsDecls = NsDecls {}
+    pub declares: NsDecls = NsDecls {}
+    pub opens: Vector<str> = Vector {}
 end
 
 struct NsModule:
@@ -48,10 +83,26 @@ struct NsModule:
     pub units: Vector<str> = Vector {}
     pub renames: HashMap<str, str> = HashMap {}
     pub stable: bool = false
-    pub temps: HashMap<str, int> = HashMap {}
-    pub temp_scope: str = ""
-    pub temp_count: int = 0
+    pub temps: HashMap<i64, int> = HashMap {}
+    pub sym_ids: HashMap<u64, int> = HashMap {}
+    pub type_ids: HashMap<u64, int> = HashMap {}
+    pub types_ready: bool = false
+    pub types_clash: bool = false
+    pub dotted: bool = true
+    pub members: Vector<Vector<int>> = Vector {}
     pub full: bool = false
+    pub note: str = ""
+    pub by_src: HashMap<str, int> = HashMap {}
+    pub by_dir: HashMap<str, int> = HashMap {}
+    pub shared_unit: int = -1
+    pub first: int = 0
+    pub moved: bool = false
+    pub keeping: bool = false
+    pub open_from: Vector<int> = Vector {}
+    pub open_name: Vector<str> = Vector {}
+    pub open_type: bool = false
+    pub open_at: HashMap<int, int> = HashMap {}
+    pub made: NsKeptUnit = NsKeptUnit {}
 end
 
 func ns_bytes(m &: NsModule): u8*:
@@ -75,6 +126,24 @@ func ns_name_end(bp: u8*, from: int, n: int): int:
         j++
     end
     ret j
+end
+
+func ns_hash(bp: u8*, from: int, stop: int): u64:
+    mut h := 14695981039346656037 as u64
+    mut i := from
+    until i < stop:
+        h = (h ^ (bp[i] as u64)) * (1099511628211 as u64)
+        i++
+    end
+    ret h
+end
+
+func ns_hash_of(name: str): u64:
+    ret ns_hash((name as void*) as u8*, 0, str.ByteLen(name))
+end
+
+func ns_is(bp: u8*, from: int, stop: int, name: str): bool:
+    ret stop - from == str.ByteLen(name) and ns_has(bp, from, stop, name)
 end
 
 func ns_local_value(bp: u8*, from: int, stop: int): bool:
@@ -153,6 +222,7 @@ func ns_add(m &: NsModule, kind: int, from: int, stop: int, name: str, src: str)
         if prev.kind != NS_DECLARE:
             ret false
         end
+        m.moved = m.moved or old < m.first
     end
     m.syms.Put(name, id)
     m.ents.Push(e)
@@ -164,15 +234,15 @@ func ns_global_copied(bp: u8*, from: int, stop: int): bool:
     ret sep >= 0 and ns_has(bp, sep, stop, "= private unnamed_addr constant ")
 end
 
-func ns_parse(m &: NsModule): bool:
+func ns_parse(m &: NsModule, start: int): bool:
     bp := ns_bytes(m)
     n := m.n
     mut head := str.NewBuilder()
     mut meta := str.NewBuilder()
     defer str.BufFree(head)
     defer str.BufFree(meta)
-    mut src := ""
-    mut at_line := 0
+    mut src := m.note
+    mut at_line := start
     until at_line < n:
         le := ns_line_end(bp, at_line, n)
         mut next := le + 1
@@ -225,6 +295,9 @@ func ns_parse(m &: NsModule): bool:
             id := m.syms.Get(name)
             mut e := m.ents.Get(id)
             e.copied = ns_global_copied(bp, at_line, le)
+            if e.copied and not str.StartsWith(name, "@."):
+                m.dotted = false
+            end
             m.ents.Set(id, e)
         else c == 37:
             name := bytes_str(bp, at_line, ns_name_end(bp, at_line, le) - at_line)
@@ -242,94 +315,141 @@ func ns_parse(m &: NsModule): bool:
         end
         at_line = next
     end
-    m.header = str.BufStr(head)
-    m.meta = str.BufStr(meta)
+    m.note = src
+    m.header = m.header + str.BufStr(head)
+    m.meta = m.meta + str.BufStr(meta)
     ret true
 end
 
-func ns_scan_refs(m &: NsModule, from: int, stop: int, sigil: int, out &: Vector<str>):
+func ns_symbol(m &: NsModule, from: int, stop: int): int:
     bp := ns_bytes(m)
-    mut i := from
-    until i < stop:
-        c := bp[i] as int
-        if c == 34:
-            i = ns_quote_end(bp, i, stop)
-            continue
-        end
-        if c == 59:
-            i = ns_line_end(bp, i, stop)
-            continue
-        end
-        if c == 64 or c == 37:
-            j := ns_name_end(bp, i, stop)
-            if c == sigil and not ns_local_value(bp, i, j):
-                out.Push(bytes_str(bp, i, j - i))
-            end
-            i = j
-            continue
-        end
-        i++
+    h := ns_hash(bp, from, stop)
+    if not m.sym_ids.Has(h):
+        ret -1
     end
+    id := m.sym_ids.Get(h)
+    if id >= 0 and ns_is(bp, from, stop, m.ents.Get(id).name):
+        ret id
+    end
+    name := bytes_str(bp, from, stop - from)
+    ret m.syms.Has(name) ? m.syms.Get(name) : -1
 end
 
-func ns_collect_refs(m &: NsModule):
-    repeat m.ents.Len() in i:
+func ns_collect_refs(m &: NsModule, first: int):
+    bp := ns_bytes(m)
+    mut seen := Vector {} as Vector<int>
+    defer seen.Free()
+    repeat m.ents.Len() in k:
+        seen.Push(-1)
+        if k < first:
+            continue
+        end
+        e := m.ents.Get(k)
+        if e.kind != NS_TYPE and m.syms.Get(e.name) == k:
+            h := ns_hash_of(e.name)
+            m.sym_ids.Put(h, m.sym_ids.Has(h) ? -1 : k)
+        end
+    end
+    repeat m.ents.Len() - first in at_ent:
+        i := first + at_ent
         e := m.ents.Get(i)
         mut ids := Vector {} as Vector<int>
         if e.kind == NS_DEFINE or e.kind == NS_GLOBAL:
-            mut names := Vector {} as Vector<str>
-            defer names.Free()
-            ns_scan_refs(m, e.from, e.stop, 64, names)
-            mut seen := HashMap {} as HashMap<str, bool>
-            defer seen.Free()
-            each nm in names:
-                if not seen.Has(nm) and m.syms.Has(nm):
-                    seen.Put(nm, true)
-                    id := m.syms.Get(nm)
-                    if id != i:
-                        ids.Push(id)
-                    end
+            mut at_byte := e.from
+            until at_byte < e.stop:
+                c := bp[at_byte] as int
+                if c == 34:
+                    at_byte = ns_quote_end(bp, at_byte, e.stop)
+                    continue
                 end
+                if c == 59:
+                    at_byte = ns_line_end(bp, at_byte, e.stop)
+                    continue
+                end
+                if c == 64 or c == 37:
+                    j := ns_name_end(bp, at_byte, e.stop)
+                    if c == 64:
+                        id := ns_symbol(m, at_byte, j)
+                        if id >= 0 and seen.Get(id) != i:
+                            seen.Set(id, i)
+                            if id != i:
+                                ids.Push(id)
+                            end
+                        else id < 0 and m.keeping:
+                            if not m.open_at.Has(i):
+                                m.open_at.Put(i, m.open_from.Len())
+                            end
+                            m.open_from.Push(i)
+                            m.open_name.Push(bytes_str(bp, at_byte, j - at_byte))
+                        end
+                    end
+                    at_byte = j
+                    continue
+                end
+                at_byte++
             end
         end
         m.refs.Push(ids)
     end
 end
 
-func ns_assign_units(m &: NsModule, opt &: Dr):
-    m.units.Push("")
-    mut by_src := HashMap {} as HashMap<str, int>
-    defer by_src.Free()
-    mut by_dir := HashMap {} as HashMap<str, int>
-    defer by_dir.Free()
-    repeat m.ents.Len() in i:
+func ns_assign_units(m &: NsModule, opt &: Dr, first: int):
+    if m.units.Len() == 0:
+        m.units.Push("")
+    end
+    repeat m.ents.Len() - first in at_ent:
+        i := first + at_ent
         mut e := m.ents.Get(i)
         if e.kind != NS_DEFINE or str.Len(e.src) == 0:
             continue
         end
-        if not by_src.Has(e.src):
+        if not m.by_src.Has(e.src):
             mut unit := 0
             if pkg_is_library(opt, e.src):
                 dir := pth.PathDir(os.RealPath(e.src))
-                if not by_dir.Has(dir):
-                    by_dir.Put(dir, m.units.Len())
-                    m.units.Push(dir)
+                if not m.by_dir.Has(dir):
+                    m.by_dir.Put(dir, m.units.Len())
+                    shown_dir := co.StdPath(pth.PathDir(e.src))
+                    m.units.Push(str.Len(shown_dir) > 0 ? shown_dir : dir)
                 end
-                unit = by_dir.Get(dir)
+                unit = m.by_dir.Get(dir)
             end
-            by_src.Put(e.src, unit)
+            m.by_src.Put(e.src, unit)
         end
-        e.unit = by_src.Get(e.src)
+        e.unit = m.by_src.Get(e.src)
         m.ents.Set(i, e)
+    end
+    if opt.ssr_server and m.units.Len() > 1:
+        if m.shared_unit < 0:
+            m.shared_unit = m.units.Len()
+            m.units.Push(NS_SHARED)
+        end
+        repeat m.ents.Len() - first in at_shared:
+            k := first + at_shared
+            mut g := m.ents.Get(k)
+            if g.kind == NS_DEFINE and str.Len(g.src) == 0 and str.StartsWith(g.name, "@salam_"):
+                g.unit = m.shared_unit
+                m.ents.Set(k, g)
+            end
+        end
+    end
+    repeat m.units.Len() - m.members.Len():
+        m.members.Push(Vector {} as Vector<int>)
+    end
+    repeat m.ents.Len() - first in at_define:
+        d := first + at_define
+        e2 := m.ents.Get(d)
+        if e2.kind == NS_DEFINE:
+            mut own := m.members.Get(e2.unit)
+            own.Push(d)
+            m.members.Set(e2.unit, own)
+        end
     end
 end
 
 func ns_unit_defines(m &: NsModule, unit: int, out &: Vector<int>):
-    repeat m.ents.Len() in i:
-        e := m.ents.Get(i)
-        if e.kind == NS_DEFINE and e.unit == unit:
-            out.Push(i)
-        end
+    each id in m.members.Get(unit):
+        out.Push(id)
     end
 end
 
@@ -452,11 +572,15 @@ func ns_put_temp(m &: NsModule, out &: str.StringBuilder, from: int, stop: int):
     until j < stop and ns_digit(bp[j] as int):
         j++
     end
-    if j > i:
-        key := m.temp_scope + bytes_str(bp, i, j - i)
+    if j - i > NS_TEMP_DIGITS:
+        ns_put_copy(bp, out, i, j)
+    else j > i:
+        mut key := 1 as i64
+        repeat j - i in k:
+            key = key * 10 + (bp[i + k] as i64 - 48)
+        end
         if not m.temps.Has(key):
-            m.temps.Put(key, m.temp_count)
-            m.temp_count++
+            m.temps.Put(key, m.temps.Size())
         end
         str.BufAppendInt(out, m.temps.Get(key) as i64)
     end
@@ -505,8 +629,14 @@ func ns_put_range(
             continue
         end
         if c == 64 or (c == 37 and ns_has(bp, i, stop, "%lam.")):
-            ns_put_copy(bp, out, copied, i)
             j := ns_name_end(bp, i, stop)
+            if c == 64 and m.dotted and not ns_has(bp, i, stop, "@.") and not ns_has(
+                bp, i, stop, "@salam_lambda_"
+            ):
+                i = j
+                continue
+            end
+            ns_put_copy(bp, out, copied, i)
             nm := bytes_str(bp, i, j - i)
             if local.Has(nm):
                 str.BufAppend(out, local.Get(nm))
@@ -542,8 +672,8 @@ func ns_put_define(m &: NsModule, out &: str.StringBuilder, id: int, local &: Ha
         str.BufAppend(out, "define ")
         from = ns_linkage_end(bp, from + 7, e.stop)
     end
-    m.temp_scope = e.name + " "
-    m.temp_count = 0
+    m.temps.Free()
+    m.temps = HashMap {} as HashMap<i64, int>
     ns_put_range(m, out, from, e.stop, local)
     str.BufAppendChar(out, 10)
 end
@@ -708,7 +838,7 @@ func ns_global_is_root(m &: NsModule, id: int): bool:
     ret ns_find_word(bp, sep, e.stop, " section ") >= 0
 end
 
-func ns_unit_text(m &: NsModule, unit: int, ok &: bool): str:
+func ns_unit_make(m &: NsModule, unit: int, ok &: bool): NsUnit:
     mut defines := Vector {} as Vector<int>
     defer defines.Free()
     ns_unit_defines(m, unit, defines)
@@ -748,8 +878,8 @@ func ns_unit_text(m &: NsModule, unit: int, ok &: bool): str:
         end
         rooted.Free()
     end
-    if m.syms.Has("@salam_w128_divmod") and ns_any_wide(m, defines):
-        wide := m.syms.Get("@salam_w128_divmod")
+    if m.syms.Has(NS_WIDE) and ns_any_wide(m, defines):
+        wide := m.syms.Get(NS_WIDE)
         if not queued.Has(wide):
             queued.Put(wide, true)
             foreign.Push(wide)
@@ -793,22 +923,24 @@ func ns_unit_text(m &: NsModule, unit: int, ok &: bool): str:
     each c in copies:
         local.Put(m.ents.Get(c).name, "@.k" + str.FromInt(local.Size() as i64))
     end
-    mut body := str.NewBuilder()
-    defer str.BufFree(body)
+    mut decls := str.NewBuilder()
+    defer str.BufFree(decls)
     mut sorted_foreign := Vector {} as Vector<int>
     defer sorted_foreign.Free()
     ns_sorted(m, foreign, sorted_foreign)
     each f in sorted_foreign:
-        ns_put_foreign(m, body, f, local)
+        ns_put_foreign(m, decls, f, local)
     end
     mut sorted_declares := Vector {} as Vector<int>
     defer sorted_declares.Free()
     ns_sorted(m, declares, sorted_declares)
     each dc in sorted_declares:
         de2 := m.ents.Get(dc)
-        ns_put_range(m, body, de2.from, de2.stop, local)
-        str.BufAppendChar(body, 10)
+        ns_put_range(m, decls, de2.from, de2.stop, local)
+        str.BufAppendChar(decls, 10)
     end
+    mut body := str.NewBuilder()
+    defer str.BufFree(body)
     each c2 in copies:
         ns_put_global(m, body, c2, local)
     end
@@ -820,53 +952,160 @@ func ns_unit_text(m &: NsModule, unit: int, ok &: bool): str:
         ns_put_define(m, body, d4, local)
     end
     m.stable = false
+    if m.keeping:
+        ns_note_unit(m, queue, sorted_foreign, sorted_declares)
+    end
+    decl_text := str.BufStr(decls)
     code := str.BufStr(body)
-    types := ns_types_for(m, code, ok)
-    ret m.header + types + code + m.meta
+    types := ns_types_for(m, decl_text, code, ok)
+    ret NsUnit {
+        head = m.header,
+        types = types,
+        decls = decl_text,
+        code = code,
+        meta = m.meta
+    }
 end
 
-func ns_types_for(m &: NsModule, code: str, ok &: bool): str:
-    mut renamed := HashMap {} as HashMap<str, int>
-    defer renamed.Free()
+func ns_foreign_text(m &: NsModule, id: int): str:
+    mut none := HashMap {} as HashMap<str, str>
+    defer none.Free()
+    mut one := str.NewBuilder()
+    defer str.BufFree(one)
+    e := m.ents.Get(id)
+    if e.kind == NS_DECLARE:
+        ns_put_range(m, one, e.from, e.stop, none)
+        str.BufAppendChar(one, 10)
+    else:
+        ns_put_foreign(m, one, id, none)
+    end
+    ret str.BufStr(one)
+end
+
+func ns_note_unit(m &: NsModule, queue: Vector<int>, foreign: Vector<int>, declares: Vector<int>):
+    mut k := NsKeptUnit {}
+    each f in foreign:
+        k.foreign.names.Push(ns_shown(m, m.ents.Get(f).name))
+        k.foreign.texts.Push(ns_foreign_text(m, f))
+    end
+    each d in declares:
+        k.declares.names.Push(m.ents.Get(d).name)
+        k.declares.texts.Push(ns_foreign_text(m, d))
+    end
+    ns_note_lambdas(m, queue, k.lams)
+    ns_note_lambdas(m, foreign, k.lams)
+    mut seen := HashMap {} as HashMap<str, bool>
+    defer seen.Free()
+    each q in queue:
+        if not m.open_at.Has(q):
+            continue
+        end
+        mut i := m.open_at.Get(q)
+        until i < m.open_from.Len() and m.open_from.Get(i) == q:
+            name := m.open_name.Get(i)
+            if not seen.Has(name):
+                seen.Put(name, true)
+                k.opens.Push(name)
+            end
+            i++
+        end
+    end
+    m.made = k
+end
+
+func ns_note_lambdas(m &: NsModule, ids: Vector<int>, lams &: Vector<int>):
+    each id in ids:
+        if ns_lambda_name(m.ents.Get(id).name):
+            lams.Push(id)
+        end
+    end
+end
+
+func ns_index_types(m &: NsModule):
+    m.types_ready = true
     repeat m.ents.Len() in i:
         e := m.ents.Get(i)
         if e.kind == NS_TYPE:
-            renamed.Put(ns_shown(m, e.name), i)
+            h := ns_hash_of(ns_shown(m, e.name))
+            m.types_clash = m.types_clash or m.type_ids.Has(h)
+            m.type_ids.Put(h, i)
         end
     end
-    mut view := NsModule { text = code, n = str.ByteLen(code) }
-    mut pending := Vector {} as Vector<str>
-    defer pending.Free()
-    ns_scan_refs(view, 0, view.n, 37, pending)
-    mut used := HashMap {} as HashMap<str, bool>
+end
+
+func ns_plain_local(bp: u8*, from: int, stop: int): bool:
+    ret not ns_has(
+        bp, from, stop, "%struct."
+    ) and not ns_has(bp, from, stop, "%lam.") and not ns_has(bp, from, stop, "%\"")
+end
+
+func ns_scan_types(m &: NsModule, code: str, used &: HashMap<int, bool>, pending &: Vector<int>):
+    bp := (code as void*) as u8*
+    stop := str.ByteLen(code)
+    mut i := 0
+    until i < stop:
+        c := bp[i] as int
+        if c == 34:
+            i = ns_quote_end(bp, i, stop)
+            continue
+        end
+        if c == 59:
+            i = ns_line_end(bp, i, stop)
+            continue
+        end
+        if c == 64 or c == 37:
+            j := ns_name_end(bp, i, stop)
+            if c == 37 and not ns_local_value(bp, i, j):
+                h := ns_hash(bp, i, j)
+                if m.type_ids.Has(h):
+                    id := m.type_ids.Get(h)
+                    if not used.Has(id) and ns_is(bp, i, j, ns_shown(m, m.ents.Get(id).name)):
+                        used.Put(id, true)
+                        pending.Push(id)
+                    end
+                else m.keeping and not ns_plain_local(bp, i, j):
+                    m.open_type = true
+                end
+            end
+            i = j
+            continue
+        end
+        i++
+    end
+end
+
+func ns_types_for(m &: NsModule, decls: str, code: str, ok &: bool): str:
+    if not m.types_ready:
+        ns_index_types(m)
+    end
+    if m.types_clash:
+        ok = false
+        ret ""
+    end
+    mut used := HashMap {} as HashMap<int, bool>
     defer used.Free()
-    mut names := Vector {} as Vector<str>
-    defer names.Free()
+    mut pending := Vector {} as Vector<int>
+    defer pending.Free()
+    ns_scan_types(m, decls, used, pending)
+    ns_scan_types(m, code, used, pending)
     mut none := HashMap {} as HashMap<str, str>
     defer none.Free()
     mut head := 0
     until head < pending.Len():
-        nm := pending.Get(head)
+        e := m.ents.Get(pending.Get(head))
         head++
-        if used.Has(nm) or not renamed.Has(nm):
-            continue
-        end
-        used.Put(nm, true)
-        names.Push(nm)
-        e2 := m.ents.Get(renamed.Get(nm))
         mut line := str.NewBuilder()
-        ns_put_range(m, line, e2.from, e2.stop, none)
+        ns_put_range(m, line, e.from, e.stop, none)
         text := str.BufStr(line)
         str.BufFree(line)
-        mut inner := NsModule { text = text, n = str.ByteLen(text) }
-        ns_scan_refs(inner, 0, inner.n, 37, pending)
+        ns_scan_types(m, text, used, pending)
     end
-    sort.Sort(names)
     mut out := str.NewBuilder()
     defer str.BufFree(out)
-    each nm2 in names:
-        e3 := m.ents.Get(renamed.Get(nm2))
-        ns_put_range(m, out, e3.from, e3.stop, none)
+    ns_sort(m, pending)
+    each id in pending:
+        e2 := m.ents.Get(id)
+        ns_put_range(m, out, e2.from, e2.stop, none)
         str.BufAppendChar(out, 10)
     end
     ok = true
@@ -892,25 +1131,245 @@ func ns_units_by_name(m &: NsModule): Vector<int>:
     ret out
 end
 
-func ns_split(opt &: Dr, ll_src: str, full: bool, units &: Vector<str>, broken &: bool): bool:
-    mut m := NsModule { text = ll_src, n = str.ByteLen(ll_src), full = full }
+func ns_forget_decls(d &: NsDecls):
+    each text in d.texts:
+        mem.Free(text as void*)
+    end
+    d.texts.Free()
+    d.names.Free()
+end
+
+func ns_forget():
+    repeat g_ns_kept_units.Len() in i:
+        mut k := g_ns_kept_units.Get(i)
+        if k.good:
+            mem.Free(k.code as void*)
+        end
+        ns_forget_decls(k.foreign)
+        ns_forget_decls(k.declares)
+        k.lams.Free()
+        k.shown.Free()
+        k.opens.Free()
+    end
+    g_ns_kept_units.Free()
+    g_ns_kept_units = Vector {} as Vector<NsKeptUnit>
+    g_ns_kept.ents.Free()
+    g_ns_kept.refs.Free()
+    g_ns_kept.syms.Free()
+    g_ns_kept.types.Free()
+    g_ns_kept.sym_ids.Free()
+    g_ns_kept.type_ids.Free()
+    g_ns_kept.members.Free()
+    g_ns_kept = NsModule {}
+    g_ns_kept_on = false
+end
+
+func ns_keep():
+    text := lv.ReadyText()
+    if str.Len(text) == 0 or not lv.ReadyNative():
+        ret
+    end
+    mut m := NsModule {
+        text = text, n = str.ByteLen(text), keeping = true
+    }
+    mut opt := Dr {}
+    opt.ssr_server = true
+    if not ns_parse(m, 0):
+        ret
+    end
+    ns_assign_units(m, opt, 0)
+    ns_collect_refs(m, 0)
+    repeat m.units.Len() in u:
+        ns_name_lambdas(m, u)
+    end
+    mut units := Vector {} as Vector<NsKeptUnit>
+    repeat m.units.Len() in i:
+        mut k := NsKeptUnit {}
+        if i > 0:
+            mut ok := false
+            m.open_type = false
+            made := ns_unit_make(m, i, ok)
+            k = m.made
+            k.good = ok and not m.open_type
+            k.wide = ns_any_wide(m, m.members.Get(i))
+            k.types = made.types
+            k.code = made.code
+            k.digest = unit_digest(made.code)
+            each id in k.lams:
+                k.shown.Push(ns_shown(m, m.ents.Get(id).name))
+            end
+        end
+        k.count = m.members.Get(i).Len()
+        units.Push(k)
+    end
+    m.keeping = false
+    m.first = m.ents.Len()
+    g_ns_kept = m
+    g_ns_kept_units = units
+    g_ns_kept_on = not m.types_clash
+end
+
+func ns_merge(kept: NsDecls, late: NsDecls, out &: str.StringBuilder):
+    mut order := late.names.Copy()
+    defer order.Free()
+    sort.Sort(order)
+    mut texts := HashMap {} as HashMap<str, str>
+    defer texts.Free()
+    each i, name in late.names:
+        texts.Put(name, late.texts.Get(i))
+    end
+    mut at_late := 0
+    each i, name in kept.names:
+        until at_late < order.Len() and order.Get(at_late) < name:
+            str.BufAppend(out, texts.Get(order.Get(at_late)))
+            at_late++
+        end
+        str.BufAppend(out, kept.texts.Get(i))
+    end
+    until at_late < order.Len():
+        str.BufAppend(out, texts.Get(order.Get(at_late)))
+        at_late++
+    end
+end
+
+func ns_unit_kept(m &: NsModule, unit: int, had_wide: bool, out &: NsUnit): bool:
+    if unit >= g_ns_kept_units.Len():
+        ret false
+    end
+    k := g_ns_kept_units.Get(unit)
+    if not k.good or k.count != m.members.Get(unit).Len() or
+        (k.wide and had_wide != m.syms.Has(NS_WIDE)):
+        ret false
+    end
+    each i, id in k.lams:
+        if not str.Equals(ns_shown(m, m.ents.Get(id).name), k.shown.Get(i)):
+            ret false
+        end
+    end
+    mut foreign := NsDecls {}
+    mut declares := NsDecls {}
+    each name in k.opens:
+        if not m.syms.Has(name):
+            continue
+        end
+        id := m.syms.Get(name)
+        text := ns_foreign_text(m, id)
+        if str.Contains(text, "%"):
+            ret false
+        end
+        if m.ents.Get(id).kind == NS_DECLARE:
+            declares.names.Push(name)
+            declares.texts.Push(text)
+        else:
+            foreign.names.Push(ns_shown(m, name))
+            foreign.texts.Push(text)
+            ns_mark_shared(m, id)
+        end
+    end
+    mut decls := str.NewBuilder()
+    ns_merge(k.foreign, foreign, decls)
+    ns_merge(k.declares, declares, decls)
+    out = NsUnit {
+        head = m.header,
+        types = k.types,
+        decls = str.BufStr(decls),
+        code = k.code,
+        meta = m.meta,
+        digest = k.digest
+    }
+    str.BufFree(decls)
+    ret true
+end
+
+func ns_close_refs(m &: NsModule): bool:
+    each i, name in m.open_name:
+        if not m.syms.Has(name):
+            continue
+        end
+        from := m.open_from.Get(i)
+        id := m.syms.Get(name)
+        e := m.ents.Get(id)
+        if e.kind == NS_GLOBAL and (e.copied or m.ents.Get(from).unit == 0):
+            ret false
+        end
+        mut ids := m.refs.Get(from)
+        mut known := false
+        each r in ids:
+            known = known or r == id
+        end
+        if not known:
+            ids.Push(id)
+            m.refs.Set(from, ids)
+        end
+    end
+    ret true
+end
+
+func ns_split_kept(opt &: Dr, ll_src: str, full: bool, units &: Vector<NsUnit>): bool:
+    if full or not g_ns_kept_on or not opt.ssr_server or not str.StartsWith(ll_src, g_ns_kept.text):
+        ret false
+    end
+    each own in opt.inputs:
+        if sm.IsStdSource(own) or sm.IsStdSource(os.RealPath(own)):
+            ret false
+        end
+    end
+    g_ns_kept_on = false
+    mut m := g_ns_kept
+    had_wide := m.syms.Has(NS_WIDE)
+    from := m.n
+    m.text = ll_src
+    m.n = str.ByteLen(ll_src)
+    if not ns_parse(m, from) or m.moved:
+        ret false
+    end
+    ns_assign_units(m, opt, m.first)
+    ns_collect_refs(m, m.first)
+    if not ns_close_refs(m):
+        ret false
+    end
+    m.renames = HashMap {} as HashMap<str, str>
+    repeat m.units.Len() in u:
+        ns_name_lambdas(m, u)
+    end
+    m.type_ids = HashMap {} as HashMap<u64, int>
+    m.types_ready = false
+    mut ok := true
+    each u2 in ns_units_by_name(m):
+        mut kept := NsUnit {}
+        if not ns_unit_kept(m, u2, had_wide, kept):
+            kept = ns_unit_make(m, u2, ok)
+        end
+        units.Push(kept)
+    end
+    units.Push(ns_unit_make(m, 0, ok))
+    ret ok and not m.types_clash
+end
+
+func ns_split(opt &: Dr, ll_src: str, full: bool, units &: Vector<NsUnit>, broken &: bool): bool:
     broken = false
-    if not ns_parse(m):
+    if ns_split_kept(opt, ll_src, full, units):
+        ret true
+    end
+    units.Clear()
+    mut m := NsModule { text = ll_src, n = str.ByteLen(ll_src), full = full }
+    if not ns_parse(m, 0):
         broken = true
         ret false
     end
-    ns_assign_units(m, opt)
+    ns_assign_units(m, opt, 0)
     if m.units.Len() < 2:
         ret false
     end
-    ns_collect_refs(m)
+    ns_collect_refs(m, 0)
     repeat m.units.Len() in u:
         ns_name_lambdas(m, u)
     end
     mut ok := false
     each u2 in ns_units_by_name(m):
-        units.Push(ns_unit_text(m, u2, ok))
+        units.Push(ns_unit_make(m, u2, ok))
     end
-    units.Push(ns_unit_text(m, 0, ok))
-    ret ok
+    kept_std_note(m)
+    units.Push(ns_unit_make(m, 0, ok))
+    ret ok and not m.types_clash
 end

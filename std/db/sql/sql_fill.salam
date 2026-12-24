@@ -22,6 +22,7 @@ const ARG_INT := 1
 const ARG_FLOAT := 2
 const ARG_TEXT := 3
 const ARG_BOOL := 4
+const ARG_BLOB := 5
 
 @en "Args"
 @fa "مقدارها"
@@ -56,6 +57,21 @@ func quote_text(s: str, d: Dialect): str:
     ret out
 end
 
+func blob_literal(p: u8*, n: int, d: Dialect): str:
+    digits := "0123456789abcdef"
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, d.id == POSTGRES ? "'\\x" : "X'")
+    repeat n in i:
+        b := p[i] as int
+        str.BufAppendChar(sb, digits[b >> 4] as int)
+        str.BufAppendChar(sb, digits[b & 15] as int)
+    end
+    str.BufAppend(sb, d.id == POSTGRES ? "'::bytea" : "'")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
 func arg_literal(a: Args, idx: int, d: Dialect): str:
     kind := a.kinds.Get(idx)
     if kind == ARG_INT:
@@ -72,6 +88,10 @@ func arg_literal(a: Args, idx: int, d: Dialect): str:
     end
     if kind == ARG_TEXT:
         ret quote_text(a.texts.Get(idx), d)
+    end
+    if kind == ARG_BLOB:
+        raw := a.texts.Get(idx) as void*
+        ret blob_literal(raw as u8*, a.ints.Get(idx) as int, d)
     end
     ret str.Clone("NULL")
 end
@@ -137,6 +157,19 @@ pub func AddBool(a &: Args, v: bool):
     args_push(a, ARG_BOOL, 0 as i64, 0.0, "", v)
 end
 
+@en "AddBlob"
+@fa "افزودن داده خام"
+pub func AddBlob(a &: Args, v: Vector<u8>):
+    n := v.Len()
+    copy := mem.Allocate((n + 1) as u64)
+    if n > 0:
+        mem.Copy(copy, v.data as void*, n as u64)
+    end
+    end_at := copy as u8*
+    end_at[n] = 0 as u8
+    args_push(a, ARG_BLOB, n as i64, 0.0, copy as str, false)
+end
+
 @en "AddNull"
 @fa "افزودن خالی"
 pub func AddNull(a &: Args):
@@ -154,7 +187,8 @@ end
 pub func FreeArgs(a &: Args):
     mut i := 0
     until i < a.texts.Len():
-        if a.kinds.Get(i) == ARG_TEXT:
+        kind := a.kinds.Get(i)
+        if kind == ARG_TEXT or kind == ARG_BLOB:
             mem.Free(a.texts.Get(i) as void*)
         end
         i++

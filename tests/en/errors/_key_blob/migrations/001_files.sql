@@ -1,0 +1,3 @@
+CREATE TABLE files (
+    data BLOB NOT NULL PRIMARY KEY
+);

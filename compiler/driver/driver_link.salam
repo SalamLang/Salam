@@ -21,6 +21,7 @@ mut g_native_target := ""
 mut g_native_cc := ""
 mut g_native_bundled := ""
 mut g_native_extra := Vector {} as Vector<str>
+mut g_runtime_dirs := Vector {} as Vector<str>
 
 func abort_message(base: str, failed: Vector<str>): str:
     if failed.Len() == 0:
@@ -141,6 +142,32 @@ func native_lookup(spec: str): str:
         end
     end
     ret ""
+end
+
+func musl_sysroot_fetch(triple: str): str:
+    if not str.Contains(triple, "linux-musl") or str.Contains(triple, "android"):
+        ret ""
+    end
+    root := sm.GetStdlibRoot()
+    if str.Len(root) == 0:
+        ret ""
+    end
+    pm.SetNativeTarget(triple)
+    mut n := pm.Native {}
+    if not pm.ReadNative(pth.PathJoin(pth.PathJoin(root, "std"), "libc"), "musl-sysroot", n):
+        ret ""
+    end
+    if n.pre_urls.Len() == 0 or not str.Equals(n.pre_key, pm.PlatformKeyOfTriple(triple)):
+        ret ""
+    end
+    mut objs := Vector {} as Vector<str>
+    defer objs.Free()
+    mut why := ""
+    if not pm.NativePrebuilt(n, objs, why):
+        io.EPrintln("salam: " + why)
+        ret ""
+    end
+    ret pth.PathDir(objs.Get(0))
 end
 
 func native_use_system(spec: str, n: pm.Native):
@@ -282,6 +309,79 @@ func native_prepare(lgr: lg.Logger, dir: str, spec: str, kind: str, cc: str): bo
         io.EPrintln("  install it with: " + hint)
     end
     ret false
+end
+
+func runtime_natives_collect(paths &: Vector<str>):
+    each p in paths:
+        d := dir_of(p)
+        mut seen := false
+        each q in g_runtime_dirs:
+            if str.Equals(q, d):
+                seen = true
+            end
+        end
+        if not seen and os.Exists(pth.PathJoin(d, "salam.toml")):
+            g_runtime_dirs.Push(d)
+        end
+    end
+end
+
+func runtime_native_copy(lgr: lg.Logger, n: pm.Native, outdir: str):
+    if not n.runtime or n.pre_urls.Len() == 0:
+        ret
+    end
+    if str.Len(n.env) > 0 and str.Len(os.Env(n.env)) > 0:
+        ret
+    end
+    mut objs := Vector {} as Vector<str>
+    defer objs.Free()
+    mut why := ""
+    if not pm.NativePrebuilt(n, objs, why) or objs.Len() == 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_WARN, why)
+        ret
+    end
+    lib := objs.Get(0)
+    dst := pth.PathJoin(outdir, pth.PathBase(lib))
+    if os.Copy(lib, dst) != 0:
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            co.Format2(i18.Tr("cannot copy %s to %s"), co.ArgStr(lib), co.ArgStr(dst))
+        )
+        ret
+    end
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        co.Format1(i18.Tr("put %s next to the program, which loads it when it runs"), co.ArgStr(dst))
+    )
+end
+
+func runtime_natives_dir(lgr: lg.Logger, dir: str, outdir: str):
+    mut ns := Vector {} as Vector<pm.Native>
+    defer ns.Free()
+    if not pm.ReadNativeAll(dir, ns):
+        ret
+    end
+    each n in ns:
+        runtime_native_copy(lgr, n, outdir)
+    end
+end
+
+func runtime_natives_deliver(lgr: lg.Logger, output: str):
+    if g_runtime_dirs.Len() == 0 or str.Len(output) == 0:
+        ret
+    end
+    mode := pm.NativeMode()
+    if str.Equals(mode, "system") or str.Equals(mode, "system-first"):
+        ret
+    end
+    outdir := pth.PathDir(output)
+    each d in g_runtime_dirs:
+        runtime_natives_dir(lgr, d, outdir)
+    end
 end
 
 func native_expand(links &: Vector<str>, kinds &: Vector<str>):

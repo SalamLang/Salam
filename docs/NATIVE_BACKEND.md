@@ -505,6 +505,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_sroa.salam`                                                    | Splits struct locals into one scalar per field                                                                                                                                      |
 | `ng_inline.salam`                                                  | Inlines small functions from a cache of already optimized bodies                                                                                                                    |
 | `ng_tailrec.salam`                                                 | Turns self tail calls into loops, with an add or multiply accumulator                                                                                                               |
+| `ng_tailc.salam`                                                   | Turns a last call into a jump on x86-64, and drops the frame when no other call is left                                                                                             |
 | `ng_opt.salam`                                                     | Constant folding, block merging, jump threading, if-conversion, dead code elimination                                                                                               |
 | `ng_unroll.salam`                                                  | Fully unrolls small loops whose trip count is a constant                                                                                                                            |
 | `ng_licm.salam`                                                    | Loop discovery, preheaders, loop-invariant code motion, loop weights and live-range splitting for the allocator                                                                     |
@@ -512,6 +513,8 @@ All of it lives in `compiler/nativegen/`:
 | `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
 | `ng_lftr.salam`                                                    | Ends a loop on a strength-reduced pointer and drops the counter (32-bit targets)                                                                                                    |
 | `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
+| `ng_dstep.salam`                                                   | Divides a loop counter by a constant without a multiplication per element on x86-64                                                                                                 |
+| `ng_pitch.salam`                                                   | Steps a pointer over `p[k * n]` in an inner loop on x86-64                                                                                                                          |
 | `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
 | `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
 | `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                         |
@@ -875,8 +878,9 @@ then goes through:
    lane by lane, with no reassociation, so sums, infinities, signed zeros and
    whether the result is a NaN are those of the scalar loop. When two NaNs
    with different payloads meet, which one survives is not guaranteed: the
-   vector loop keeps the operand order of the source, the scalar native loop
-   may swap it in its remainder, and another backend may pick the other one.
+   native backend may swap the operands of an add or a multiplication, both in
+   vector code and in the scalar remainder, and another backend may pick the
+   other one.
    That pays when the terms cost more than the chain of adds, so the other
    float operations and `i64` to `f64` conversions in the loop, a division
    counting as eight, must number at least six on
@@ -1721,7 +1725,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2005,8 +2009,9 @@ Not there yet:
   nativegen, which lexes it again. A second sink that hands instruction
   records over without printing is planned
   ([design/SALAM_IR.md](design/SALAM_IR.md)).
-- The package object cache covers x86-64 Linux development builds only;
-  release, `-g`, other hosts and native page apps compile the whole program.
+- The package object cache covers development builds on 64-bit Linux, macOS and
+  x86-64 Windows only; release, `-g`, builds for another target and native page
+  apps compile the whole program.
 - The loop vectorizer needs a loop body that if-conversion can turn into
   one block (a load inside one arm of a branch keeps it scalar) and
   unit-stride accesses (counting up, or down by one through a second
@@ -2080,6 +2085,13 @@ register, with masks that do not fit in an instruction. On x86-64:
 - `kcache`: a large constant is loaded once when the same block uses it again
   within a few instructions;
 - `lowmask`: `(x & -x) - 1` becomes `(x - 1) & ~x`;
+- `kcold`: on x86-64, a large integer constant is not moved in front of a loop
+  from a block that does not run on every turn of the loops around it, so a
+  rare arm does not take a register from the common path;
+- `kmul`: on x86-64, a multiplier that does not fit in an instruction is loaded
+  in front of the loop, like the other large integer constants;
+- `kscmp`: on x86-64, `strcmp` of a pointer with itself is zero and the call
+  is dropped;
 - `selnot`: a compare with 2^63 is a sign test, `c ? false : true` is the
   opposite compare, and `flag ? K : 0` is made from the flag without a branch or
   a conditional move;
@@ -2157,6 +2169,228 @@ In `17_n_queens` the four reloads at the end of every loop turn are gone:
 104.6M instructions become 85.6M (LLVM: 108.3M), and the minimum of 165
 alternating runs goes from 42.3 to 40.4 ms. LLVM needs 38.9 ms.
 
+## Loops that read one array from both ends
+
+On x86-64 a loop such as `a[i] = a[i] + a[n - 1 - i]` can now use vectors:
+
+- `revsub`: an index of the form `k - i`, where `k` does not change in the loop,
+  counts as a reversed access. When both ends belong to the same array a check
+  before the loop compares the two address ranges; if they meet, the scalar loop
+  runs. For accesses as wide as one lane this check is exact, so ranges that only
+  touch still use vectors;
+- `sxsub`: `k - i` in 32 bits, known not to overflow, is computed in 64 bits when
+  `i` already is a 64 bit value, so the sign extension on every turn is dropped.
+
+In `47_huge_array` 487.5M instructions become 392.5M (LLVM: 435.8M).
+
+## Loops that count down
+
+On x86-64 only. The vectorizer handles loops whose index goes up by one. `vdown` turns a loop
+such as `mut i := n - 1; until i >= 0: ... i--` into one that goes up over the
+same indices, then runs the vectorizer on it. When the vectorizer still refuses,
+the loop is put back as it was.
+
+The order of the turns must not be observable. The loop has to be a single block
+with no call, branch or division, and:
+
+- the index is used only inside the loop;
+- the only values carried from turn to turn are the index and integer sums, `and`,
+  `or`, `xor`, minimum and maximum, so an argmax or a "last value" is left alone;
+- a loop that stores reads and writes one address per turn, built from the index
+  and one unchanging base, so `a[i + 1] = a[i]` and a copy between two slices are
+  left alone;
+- the lower limit is a constant, and with `>=` it is above the smallest value of
+  its type, since a loop that stops only below that value never stops;
+- a 64 bit index starts below the largest value. A 32 bit index that might start
+  there is counted in 64 bits.
+
+A loop that adds one to each element of a `Vector` of 4000 numbers and then takes
+the maximum, both counting down, went from 620.8M instructions to 356.4M, the same
+as counting up, and from about 66 ms to 29 ms (LLVM: about 23 ms).
+
+## Arithmetic of number text
+
+Reading and writing numbers is mostly 64 bit arithmetic with constants. These
+rules came from comparing that code with the LLVM backend; all are x86-64 only.
+
+On the IR:
+
+- `shlmul`: `(y << k) * c + y` becomes one multiplication, and the demanded bits
+  of a value pass through a shift right by a constant;
+- `lshl`: `(x << k) >> k` is `x` when the top `k` bits of `x` are known to be zero;
+- `subnar`: a 64 bit subtraction of which only the low half is used is done in 32
+  bits, and the widening that follows is free;
+- `negmul`: `x - q * c` becomes `x + q * -c` when `x` is still needed, which saves
+  the copy of `x`;
+- `fpun`: reading the bits of a float through a pointer to a local (and the other
+  way round) is a register move, not a trip through the stack;
+- `hilo`: the low and the high half of the same product come from one `mul`.
+
+On the machine code:
+
+- `loadk`: a load used once goes into the `and`, `or`, `xor` or `add` with a large
+  constant;
+- `iptra`: a pointer made from the sum of two integers becomes an address mode;
+- `kbimm`: a comparison of a register that was just set to a constant is decided
+  at compile time;
+- `logtst`: no `test` after a logic operation, a shift or a negation that already
+  set the same flags, also when a label follows the branch;
+- `sfcmp`: a comparison with a stack slot uses the register that still holds the
+  value.
+
+In `56_number_convert` 707.3M instructions become 675.8M (LLVM: 569.8M), and the
+minimum of 60 alternating runs goes from 66.6 to 62.6 ms (LLVM: 58.4).
+
+## Large functions with one caller, wide choices, loop constants
+
+Three x86-64 rules:
+
+- `onebig`: a function that is called from one place only, inside a loop, is
+  inlined up to a cost of about 640 (300 before). The code does not grow, because
+  the separate copy disappears;
+- `brdiam`: a two-way choice stays a branch when it tests a value against a
+  constant for equality, sets at least two values and has at least six operations
+  in its arms. Doing both arms and selecting costs more there than a branch that
+  is usually predicted;
+- `subinv`: in a small loop without calls, `x - w` with a `w` that does not change
+  becomes `x + (-w)`, with `-w` computed before the loop. `x` is still needed
+  after it, so this saves a copy on every turn.
+
+In `33_subset_sum_reachability` 270.7M instructions become 240.7M (LLVM: 241.0M) and the
+minimum of 287 alternating runs goes from 17.8 to 14.8 ms (LLVM: 16.3).
+
+## Sign of a quotient, flags as numbers
+
+Two x86-64 rules that shorten a chain of dependent instructions:
+
+- `sgearly`: a signed division by a constant takes the sign of the product before
+  the last shift, not after it, so both run at the same time. It saves one cycle
+  on every signed division by a constant when the next step waits for it;
+- `setzr`: `cmp; setcc al; movzx eax, al` becomes `xor eax, eax; cmp; setcc al`.
+  The register is cleared before the compare, so the flag reaches its user one
+  step earlier. When the compare still needs that register, `r11` takes its place
+  if it is free there.
+
+Minimum of 380 to 480 alternating runs: `24_merge_sort` goes from 23.7 to 22.7 ms
+(LLVM: 23.7), `02_fib_iterative` from 18.9 to 17.7 ms (LLVM: 18.6).
+
+## Reused flags, zero arguments, shift amounts
+
+Six x86-64 rules, found by comparing the hot code of number formatting and
+parsing with what LLVM writes:
+
+- `zeroarg`: a function just above the inlining limit is still inlined where an
+  argument is a constant zero, if enough of its body disappears then. The body is
+  walked once per argument to count the operations that become zero, become a
+  copy, or lose their only use;
+- `sccuse`: `cmp; setcc al; test al, al; jne` jumps on the flags of the `cmp`, as
+  long as nothing between them changes the flags. The `setcc` goes away when
+  nobody else reads it;
+- `amtadd`: `((n - 8) * 8) & 63` is `(n * 8) & 63`, and `(n - 7) * 8` uses an
+  `n + 1` that is already there. `63 - n` as a shift amount becomes `~n` also
+  when it is masked;
+- `sgbit`: `(x >> 63) != 0` is a sign test of `x`;
+- `immarg`: a constant `bool`, `i8` or `i16` argument is loaded in its extended
+  form, not loaded and then extended;
+- `kblate`: comparisons of known constants are decided once more after registers
+  are assigned, and labels nobody jumps to no longer stop that search.
+
+A seventh switch, `loop32`, is about innermost loops that cannot be placed inside
+one 64 byte line. They always start on a 32 byte line now. Before, one that needed
+more than 20 bytes of padding was left on an 8 byte line, and the hot loop of
+`32_longest_increasing_subsequence` is 11% slower there.
+
+`56_number_convert` goes from 651.8M to 629.1M instructions (LLVM: 569.6M) and
+about 3% less time.
+
+## Vector groups after inlining
+
+The SLP pass runs a second time on x86-64, once per function, after all inlining
+and unrolling. What it finds there is not stored for later inlining, so a small
+struct can still be split into registers in the caller. This late run knows three
+things the early one does not:
+
+- `vpidx`: `p[i]`, `p[i + 1]` and so on belong to one group. Strength reduction
+  gives each its own address, so they are compared by base, index and scale. Equal
+  constants also count as one value, so sums that all start at `0.0` can share a
+  register;
+- `vtwin`: two `f64` loads from different places that are stored side by side are
+  stored as one 16 byte value. The number of instructions stays the same, but a
+  16 byte load that follows no longer has to wait for two 8 byte stores. Loads and
+  stores between the two stores are allowed when they cannot overlap;
+- `kduo`, `fduo`: two constant 4 byte stores side by side become one 8 byte store.
+  A struct copy reads such fields with one 8 byte load, which had to wait too.
+  `fduo` does it on the stack after registers are assigned.
+
+`41_matrix_stdlib_smallops` goes from 228.0M to 212.4M instructions and takes
+about 6% less time. LLVM is still ahead there: it fills the matrix with vector
+code.
+
+The pass also had a wrong result: a vector store did not get a place in the order
+of the block, so two loads around it could be joined after it even when it wrote
+to the same memory. This was on every target with SLP.
+
+## Tail calls
+
+On x86-64 (not Windows) a call that is the last thing a function does becomes a
+jump: the function gives its frame back and jumps to the callee, which returns
+straight to the caller (`tail_calls` in `ng_tailc.salam`, `SALAM_NG_OFF=tcall`).
+It runs after registers are assigned, on a call that is followed by nothing but
+the return, also through jumps. When no call is left and the stack is not used,
+the frame goes away too, so a function whose only call is on its slow path
+no longer pays for it on the fast path.
+
+A function is left alone when the callee could still need its frame: when the
+address of anything on the stack is taken, when a call passes arguments on the
+stack, or when it calls `setjmp`, `vfork` or `getcontext`. Builds with debug info
+keep every frame, for the debugger.
+
+Two smaller rules came with it: `subip` folds `(p + n - 8) as T*` into the
+address, where only additions were folded before, and `zxld` drops the second
+zero extension of a byte or 16 bit value that a load already extended.
+
+## Counting calls from live functions only
+
+A function with one caller may be inlined up to a much higher cost, and a
+parameter that is the same constant in every call becomes that constant. Both
+come from one scan of the module (`ip_prescan` in `ng_ipcp.salam`). The scan used
+to read functions that `prune_funcs` had already left out, so a `HashMap` method
+that nothing calls still counted as a caller. `Put`, `_index` and `_resize`
+therefore had several callers in a program that calls each from one place. The
+ranges of pruned functions are now skipped (`SALAM_NG_OFF=livecnt`). Pruning
+only runs for executables that use Salam's own libc and link no other objects.
+
+The inline cost also no longer counts a zero extension of a loaded byte or 16 bit
+value on x86-64, since it takes no instruction there.
+
+## Walking a column
+
+`p[k * n]` with a fixed `n` reads a column of a matrix. Strength reduction left
+it alone because a single multiplication was counted as cheap, so an unrolled
+loop did one per element. `pitch_try` in `ng_pitch.salam` steps a pointer by
+`n * step` elements instead, and `p[(k + 1) * n]` becomes `[q + n*8]`. It only
+runs on x86-64, in an innermost loop whose counter starts at a constant, when
+every such product is used for addresses with the same `p` and `n`
+(`SALAM_NG_OFF=pitch`).
+
+`vcomm` swaps the operands of a vector `fadd` or `fmul` when the second one is
+not needed afterwards and the first one is, which saves a register copy. The
+scalar form already did this.
+
+## Dividing a loop counter
+
+`i / 50` is `i * m >> p` for a suitable `m`. When an unrolled loop holds two or
+more such divisions of the same counter by the same constant, `div_steps` in
+`ng_dstep.salam` keeps `i * m` in a register of its own and adds `m * step` once
+per turn, so `(i + 2) / 50` becomes `(t + 2 * m) >> p`. The same is done for
+`i * c`. It needs a known upper bound of the counter that keeps `i * m` in 64
+bits, an innermost loop, a counter that starts at a constant of zero or more,
+and constants that fit an immediate. x86-64 only (`SALAM_NG_OFF=dstep`).
+
+The bounds of the new values are kept in `kz_v` and `kz_n`, where `known_lz` and
+`val_range` look first. Otherwise a second division, as in `i / 50 % 7`, would no
+longer know that its operand is small and would need a longer sequence.
+
 ## Constant tables in locals
 
 A local array of integer constants that is read through a variable index
@@ -2169,6 +2403,17 @@ plain loads; the array must be 32 to 4096 bytes and have at least one
 non-constant index. With callgrind, `image_jpeg_save` runs 1,052,803
 instructions before and 724,298 after (LLVM -O3: 839,730), and the two table
 functions (112,752 each before) drop out of the profile. Test: `tests/en/general/const_array_table`.
+
+## Taking a tested bit from a shift
+
+`m % 2 == 0 ? m / 2 : 3 * m + 1` tests a bit of `m` and also shifts that bit
+out. On x86 the shift leaves the last bit it pushes out in the carry flag, so
+`shift_bit_test` in `ng_cfbit.salam` drops the `test` and lets its readers look
+at the carry flag. It works on one straight piece of code after register
+allocation: the shifted register has to be a copy of the tested one, nothing
+between the shift and the `test` may write the flags or the tested register, and
+every reader of the flags has to ask only for zero or not zero. x86-64 only
+(`SALAM_NG_OFF=cfbit`). Test: `tests/en/general/native_shift_bit`.
 
 ## Wide ranges through multiplies
 

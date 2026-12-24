@@ -16,6 +16,7 @@ include tok "../token.salam"
 
 mut g_models_only := false
 mut g_diff_tables := Vector {} as Vector<DiffTable>
+mut g_diff_defaults := HashMap {} as HashMap<int, str>
 
 struct DiffColumn:
     pub name: str = ""
@@ -23,6 +24,7 @@ struct DiffColumn:
     pub maxlen: int = 0
     pub nullable: bool = false
     pub fallback: str = ""
+    pub defaulted: bool = false
     pub was: str = ""
 end
 
@@ -64,6 +66,154 @@ end
 
 func diff_skips(s &: Sema): bool:
     ret g_models_only and not (s.in_pkg and pkg_in_stdlib(s.file))
+end
+
+func diff_named(s &: Sema, a &: at.Ast, nid: int): int:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret scope_lookup(s, s.cur, n.name)
+    end
+    if n.kind != at.AST_MEMBER or at.KindOf(a, n.a) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    pk := scope_lookup(s, s.cur, at.Get(a, n.a).name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE:
+        ret 0
+    end
+    s.cur = sym_at(s, pk).members
+    ret scope_lookup_local(s, s.cur, n.name)
+end
+
+func diff_const(s &: Sema, a &: at.Ast, nid: int, enumerated: bool, depth: int): str:
+    if nid == 0 or depth > 16:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    save := s.cur
+    sym := diff_named(s, a, nid)
+    mut out := ""
+    if sym == 0:
+        if n.kind != at.AST_MEMBER or enumerated:
+            out = diff_literal(a, nid)
+        end
+    else sym_at(s, sym).kind == SYM_CONST and sym_at(s, sym).decl != 0:
+        s.cur = sym_at(s, sym).home
+        out = diff_const(s, a, at.Get(a, sym_at(s, sym).decl).a, enumerated, depth + 1)
+    end
+    s.cur = save
+    if out.Len() > 0:
+        ret out
+    end
+    if n.kind == at.AST_BINARY and n.op == tok.TK_PLUS:
+        left := diff_const(s, a, n.a, false, depth + 1)
+        right := diff_const(s, a, n.b, false, depth + 1)
+        if str.StartsWith(left, "'") and str.StartsWith(right, "'"):
+            ret str.Substr(left, 0, left.Len() - 1) + str.Substr(right, 1, right.Len() - 1)
+        end
+    end
+    mut cv := ConstVal {}
+    if sema_const_eval(s, a, nid, cv):
+        if cv.kind == CV_INT:
+            out = str.FromInt(cv.i)
+        else cv.kind == CV_FLOAT:
+            out = conv.FormatFloat(cv.f)
+        else cv.kind == CV_BOOL:
+            out = cv.b ? "TRUE" : "FALSE"
+        end
+    end
+    ret out
+end
+
+func diff_opaque(s &: Sema, a &: at.Ast, nid: int, field: bool): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL or n.kind == at.AST_LAMBDA or n.kind == at.AST_FUNC_ADDR:
+        ret true
+    end
+    if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER:
+        save := s.cur
+        sym := diff_named(s, a, nid)
+        inside := s.cur != save
+        s.cur = save
+        if sym != 0 and sym_at(s, sym).kind == SYM_VAR:
+            ret true
+        end
+        if sym == 0 and not field and (inside or n.kind == at.AST_IDENTIFIER) and
+            str.Len(build_const_canon(n.name, FilePack(s, n.src_file) == 2)) == 0:
+            ret true
+        end
+    end
+    if diff_opaque(s, a, n.a, field) or diff_opaque(s, a, n.b, field) or
+        diff_opaque(s, a, n.c, field):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if diff_opaque(s, a, n.list.Get(i), field):
+            ret true
+        end
+    end
+    ret false
+end
+
+func diff_enum_field(s &: Sema, ssym: int, name: str): bool:
+    f := scope_lookup_local(s, sym_at(s, ssym).members, name)
+    if f == 0:
+        ret false
+    end
+    mut ty := sym_at(s, f).ty
+    if opt_inner(s, ty) != TYPE_NONE:
+        ty = opt_inner(s, ty)
+    end
+    ret ty_at(s, type_undistinct(s, ty)).kind == TY_ENUM
+end
+
+func diff_validate(s &: Sema, a &: at.Ast, program: int):
+    save_file := s.file
+    save_lang := s.lang
+    save_cur := s.cur
+    s.cur = s.global
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or d.is_embedded:
+            continue
+        end
+        if d.kind == at.AST_CONST_DECL and not diff_opaque(s, a, d.a, false):
+            _file := sema_use_decl_file(s, a, did)
+            sema_use_decl_lang(s, a, did, save_lang)
+            check_toplevel(s, a, did)
+        end
+    end
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.synthetic or d.is_embedded or d.kind != at.AST_STRUCT_DEF:
+            continue
+        end
+        _file := sema_use_decl_file(s, a, did)
+        sema_use_decl_lang(s, a, did, save_lang)
+        struct_rules_validate(s, a, did)
+        model_validate(s, a, did)
+        if at.Models(a, d.ext).Len() == 0:
+            continue
+        end
+        ssym := scope_lookup_local(s, s.global, d.name)
+        repeat d.list.Len() in j:
+            fid := d.list.Get(j)
+            f := at.Get(a, fid)
+            nid := model_default_node(a, fid)
+            if ssym == 0 or f.kind != at.AST_FIELD or f.a == 0 or diff_opaque(s, a, f.a, true):
+                continue
+            end
+            check_field_default(s, a, ssym, fid)
+            g_diff_defaults.Put(fid, diff_const(s, a, nid, diff_enum_field(s, ssym, f.name), 0))
+        end
+    end
+    s.cur = save_cur
+    s.file = save_file
+    s.lang = save_lang
 end
 
 func diff_join(x: Vector<str>): str:
@@ -158,7 +308,10 @@ func model_diff_capture(s &: Sema, a &: at.Ast):
                 name = c.name.Copy(), kind = c.kind.Copy(), maxlen = c.maxlen, nullable = c.nullable
             }
             if c.defaulted:
-                col.fallback = diff_literal(a, model_default_node(a, c.node))
+                col.defaulted = true
+                if g_diff_defaults.Has(c.node):
+                    col.fallback = g_diff_defaults.Get(c.node)
+                end
             end
             t.columns.Push(col)
         end
@@ -196,24 +349,7 @@ func model_diff_capture(s &: Sema, a &: at.Ast):
 end
 
 func diff_models_only(s &: Sema, a &: at.Ast, program: int): bool:
-    save_file := s.file
-    save_lang := s.lang
-    save_cur := s.cur
-    s.cur = s.global
-    repeat at.ChildCount(a, program) in i:
-        did := at.Child(a, program, i)
-        d := at.Get(a, did)
-        if d.synthetic or d.is_embedded or d.kind != at.AST_STRUCT_DEF:
-            continue
-        end
-        _file := sema_use_decl_file(s, a, did)
-        sema_use_decl_lang(s, a, did, save_lang)
-        struct_rules_validate(s, a, did)
-        model_validate(s, a, did)
-    end
-    s.cur = save_cur
-    s.file = save_file
-    s.lang = save_lang
+    diff_validate(s, a, program)
     if not s.in_pkg:
         model_diff_capture(s, a)
         server_state_reset()
@@ -240,6 +376,12 @@ func diff_type(dialect: int, c: DiffColumn): str:
     if str.Equals(c.kind, "bool"):
         ret lite ? "INTEGER" : (pg ? "BOOLEAN" : "TINYINT(1)")
     end
+    if str.Equals(c.kind, "time"):
+        ret lite ? "INTEGER" : (pg ? "TIMESTAMPTZ" : "DATETIME")
+    end
+    if str.Equals(c.kind, "blob"):
+        ret lite ? "BLOB" : (pg ? "BYTEA" : "LONGBLOB")
+    end
     if lite:
         ret "TEXT"
     end
@@ -258,6 +400,9 @@ func diff_value(dialect: int, c: DiffColumn): str:
     end
     if str.Equals(c.fallback, "FALSE"):
         ret dialect == sql.POSTGRES ? "FALSE" : "0"
+    end
+    if dialect == sql.MYSQL:
+        ret str.Replace(c.fallback, "\\", "\\\\")
     end
     ret c.fallback.Copy()
 end
@@ -466,11 +611,17 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
     d := t.dialect
     fits := model_sql_fits(d, col, c.kind, c.maxlen)
     nulls := c.nullable == col.not_null
+    changed := d != sql.SQLITE and default_changed(t, c, col)
     if fits and not nulls:
+        if changed:
+            default_step(p, t, c, col)
+        end
         ret
     end
     where := co.Format1(i18.Tr("changing column '%s'"), co.ArgStr(col.name))
-    if col.primary:
+    timed := str.Equals(c.kind, "time") or col.kind == sql.TYPE_TIME
+    raw := str.Equals(c.kind, "blob") or col.kind == sql.TYPE_BLOB
+    if col.primary or (not fits and (timed or raw)):
         diff_refuse(p, t.name, where)
         ret
     end
@@ -483,27 +634,59 @@ func diff_alter_column(p &: DiffPlan, t: DiffTable, c: DiffColumn, col: sql.Colu
         end
         mut next := c
         next.name = col.name.Copy()
-        mut line := table + " MODIFY COLUMN " + name + " " + (fits ? col.type_name : diff_type(d, c))
+        kind := fits ? col.type_name : diff_type(d, c)
+        mut line := table + " MODIFY COLUMN " + name + " " + kind
         line += c.nullable ? " NULL" : " NOT NULL"
-        value := diff_value(d, next)
-        if value.Len() > 0:
+        mut value := diff_value(d, next)
+        if col.has_default and col.default_text.Len() > 0 and not changed and
+            (fits or value.Len() == 0 or not default_literal(d, col.default_text)):
+            value = col.default_text.Copy()
+            if not c.nullable and str.Equals(value.Upper(), "NULL"):
+                value = ""
+            end
+        end
+        if value.Len() > 0 and (col.has_default or not default_fixed(d, kind)):
             line += " DEFAULT " + value
+        else changed:
+            default_note(p, t.name, col.name)
         end
         back := table + " MODIFY COLUMN " + diff_old_column_sql(d, col) + (col.not_null ? "" : " NULL")
         diff_step(p, line, back)
         ret
     end
+    redo := not fits and d == sql.POSTGRES and col.has_default and col.default_text.Len() > 0
+    mut fresh := diff_value(d, c)
+    if redo and (fresh.Len() == 0 or not default_literal(d, col.default_text)):
+        fresh = col.default_text.Copy()
+    end
+    if redo:
+        diff_step(
+            p,
+            table + " ALTER COLUMN " + name + " DROP DEFAULT",
+            table + " ALTER COLUMN " + name + " SET DEFAULT " + col.default_text
+        )
+    end
     if not fits:
         diff_step(
             p,
             table + " ALTER COLUMN " + name + " TYPE " + diff_type(d, c),
-            table + " ALTER COLUMN " + name + " TYPE " + col.type_name
+            table + " ALTER COLUMN " + name + " TYPE " + col.type_name +
+                (col.kind == sql.TYPE_TEXT ? "" : " USING " + name + "::" + col.type_name)
         )
     end
     if nulls:
         set := table + " ALTER COLUMN " + name + " SET NOT NULL"
         unset := table + " ALTER COLUMN " + name + " DROP NOT NULL"
         diff_step(p, c.nullable ? unset : set, c.nullable ? set : unset)
+    end
+    if redo:
+        diff_step(
+            p,
+            table + " ALTER COLUMN " + name + " SET DEFAULT " + fresh,
+            table + " ALTER COLUMN " + name + " DROP DEFAULT"
+        )
+    else changed:
+        default_step(p, t, c, col)
     end
 end
 
@@ -529,9 +712,15 @@ func diff_table(
             end
         end
     end
-    if d == sql.SQLITE and rebuild_needed(t, old, renamed, allow_drop):
-        diff_rebuild(p, t, cat, old, renamed, allow_drop)
-        ret
+    redefault := default_scan(p, t, old)
+    if d == sql.SQLITE:
+        if rebuild_needed(t, old, renamed, allow_drop):
+            diff_rebuild(p, t, cat, old, renamed, allow_drop)
+            ret
+        end
+        if redefault and default_rebuild(p, t, cat, old, renamed, allow_drop):
+            ret
+        end
     end
     diff_unlink(p, t, old, renamed)
     mut gone := Vector {} as Vector<str>
@@ -965,7 +1154,14 @@ func diff_shape(cat: sql.Catalog): str:
     each t in cat.tables:
         name := t.name.Lower()
         each c in t.columns:
-            parts.Push(name + " c " + c.name.Lower() + " " + c.type_name.Upper() + (c.not_null ? " !" : ""))
+            mut value := c.has_default ? default_bare(c.default_text) : ""
+            if str.Equals(value.Upper(), "NULL"):
+                value = ""
+            end
+            parts.Push(
+                name + " c " + c.name.Lower() + " " + c.type_name.Upper() + (c.not_null ? " !" : "") +
+                    " " + value
+            )
         end
         each ix in t.indexes:
             parts.Push(name + " i " + diff_join(ix.columns) + (ix.unique ? " u" : ""))
@@ -1068,7 +1264,7 @@ func diff_verify(
     before := diff_shape(cat)
     mut failed := diff_apply(cat, plan.up)
     if failed.Len() == 0:
-        mut again := DiffPlan {}
+        mut again := DiffPlan { dialect = dialect, history = seen }
         diff_plan(tables, cat, dialect, false, dropped, again)
         if again.up.Len() > 0:
             failed = again.up.Get(0).Copy()
@@ -1090,6 +1286,7 @@ pub func ModelsOnly(active: bool):
     g_models_only = active
     if active:
         g_diff_tables = Vector {} as Vector<DiffTable>
+        g_diff_defaults = HashMap {} as HashMap<int, str>
     end
 end
 

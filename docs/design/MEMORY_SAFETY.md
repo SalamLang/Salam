@@ -222,6 +222,19 @@ value next, or is a local that is not used again. A global, or a field reached t
 `this` or `&:`, always needs the new value. `defer drop(rows)` runs last, so uses after
 that line are fine.
 
+A struct, tuple or array literal keeps the containers it is built from. After
+`same, n := counted(v)`, where `counted` returns `(v, v.Len())`, freeing `v` while `same`
+is still used is E492. Storing one container twice, as in `[a, a]` or
+`Pair { x = a, y = a }`, is E492 too. The names in `a, b := two()` are separate values:
+one may be freed while the other is in use, and each must be freed (E496). Only the part that
+is freed counts: after `same, own := mixed(v)`, where `mixed` returns `(v, filled())`,
+freeing `own` leaves `v` alone.
+
+The value after `catch` in `try f() catch make()` is computed before `f` runs. When `f`
+succeeds nobody frees it, so a new container there is E496. An empty literal, as in
+`catch Vector {} as Vector<int>`, is fine. A call is not, even when the function returns
+an empty container.
+
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in
 it is a literal, is borrowed, or was put there by a function that got the container
@@ -229,9 +242,105 @@ through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through
 that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
 use of `s` after it. Storing the same `s` twice is refused.
 
+`std` builds some lists from raw memory, where the compiler cannot see who owns the texts.
+For these it has a list of functions whose texts belong to the result, in `sf_new_texts` of
+`sema_strfree.salam`: `Args`, `ListDir`, `ListDirs` and `Walk` of `os`, the listing functions
+of `fs.dir`, `io.Lines`, `fs.ReadLines`, `diff.Lines`, `str.Fields`, `str.Chars`,
+`str.Graphemes`, `json.Keys`, `json.Items`, and the find and split functions of `regex`. Such
+a list is freed with its texts when it is only read. `Free()` alone leaves the texts behind
+and is refused (E345). Add a function to the list only when `tests/en/stdlib/lists_own_texts`
+calls `FreeAll()` on its result: `query.Keys`, for example, returns borrowed text.
+
+In strict mode the compiler frees a local `Vector<str>` with its texts when the list starts
+empty, is given only new text and is otherwise just read. When it cannot, for example
+because an element is returned, the program must call `FreeAll()`, return the container or
+store it. Otherwise it is E345.
+
+The list may also be filled by a function that takes it as `v &: Vector<str>`, when that
+function only pushes new text into it, reads it, or passes it on to another function of this
+kind.
+When it also gives the list literals or borrowed text, or empties it, the caller gets E345:
+put a `str.Clone()` of those into the list.
+
+A local `HashMap` with text keys, text values or both is freed with its texts in the same
+way, when it is filled with `Put()` only and otherwise read with `Get()`, `Has()`, `GetOr()` of a number,
+`Size()` or `each`. A map keeps the key it already has, so the compiler also frees the new
+key of a second `Put()` with the same key, and the value it replaces. After `Remove()` or
+`Clear()`, or when a literal is put next to new text, it is E345. `FreeAll()` is no way out
+for a map with numbers, because it would free the numbers as pointers.
+
+The same holds for a map that a function returns, a map passed to a function that only reads it,
+and a map with text keys and number values that a function fills through `m &:`. When such a function puts
+text values into the map it is E345 for the caller, because a second `Put()` with the same key could
+replace a text that the caller does not own. A map whose values are structs with new text is
+E345 too: keep the structs in a list and put their index into the map.
+
+A list or map in a struct field is not freed by the compiler. When some function puts new text into
+that field, `Free()` on it is E345, because the texts stay behind. Free them in a small
+`@trusted` function.
+
+A local list of structs, such as `Vector<Row>` where `Row` has text fields and numbers, is
+freed with those texts when it starts empty, every `Push()` builds the struct in place, and
+the list is only read. Each text field has to get new text or a literal in every `Push()`;
+the literal is copied when other pushes give that field new text. When the struct is built
+elsewhere, a field gets borrowed text, or `Free()` is called by hand, it is E345.
+
+The same holds for a list that a function returns, when every `ret` gives back such a list or
+an empty one: the caller frees it with its texts. The list, or one of its structs, may be passed to
+a function that only reads it, and a method of the struct that only reads its
+fields may be called on an element.
+
+A single struct with new text is freed the same way when it is only read: a local filled where it
+is declared or returned by a function, and a struct built inside a call, as in
+`show(Row { name = a + b })` or `make(i).Size()`. It is E345 when that is not proven: a function
+returns one of its texts, a text field is set again, the struct is assigned to another local, or
+the function that builds it gives a field new text on one path and borrowed text on another.
+A struct built inside a call whose other arguments have side effects needs its own local.
+
+Structs inside structs are followed by their path, as in `Page { head = Row { name = a + b } }`.
+A struct may also be kept in a local first (`r := Row { ... }`, then `rows.Push(r)`) when it is
+given away once and only read before that. Like a list of texts, a list of structs may be
+filled by a function that takes it as `rows &: Vector<Row>`.
+
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
+
+### Function values and `dyn`
+
+The compiler does not know which function `f(x)` runs when `f` is a value, but it knows the whole
+program. The call can only run a lambda, or a function used as a value, with exactly the type of
+`f`. A method of a `dyn` value can only be a method of a struct that is turned into that `dyn`
+somewhere. What holds for all of them holds for the call:
+
+- new text, a struct with new text or a list that is passed to the call is freed by the caller when
+  all of them only read it. When one of them keeps or returns it, it is E345;
+- the result is freed by the caller when all of them return new text. When only some do, it is
+  E345: put a `str.Clone()` around the literal or the borrowed text;
+- a struct that is turned into a `dyn` value is copied to the heap. That copy is freed when it is
+  kept in a local or built inside a call, and is only read. The new texts of the struct are freed
+  as well when no method of it keeps or returns one, and nothing takes the struct out of the `dyn`
+  value again; otherwise it is E345;
+- a function that returns a lambda with captured values on every path hands their memory to
+  the caller, who frees it when the lambda is only called.
+
+### Byte buffers
+
+`compress.ByteBuf` holds a raw pointer, so strict mode follows it like a `Vector`:
+
+- a buffer that is never given to `compress.BufFree`, returned or stored is E496;
+- using a copy after the buffer was freed or grew is E492. `BufSet` and `BufReset` work
+  in place, so copies stay valid;
+- what `ReaderFromBuf`, `BitReaderFromBuf` and `binary.ViewOf` return points into the
+  buffer: it may not outlive it (E491), and the buffer may not grow or be freed while it
+  is still used (E492);
+- setting `data`, `len` or `cap` by hand, or building a buffer from them, is E490. An
+  empty `compress.ByteBuf {}` is fine;
+- `gguf.ParseGguf(b)` takes the buffer over. When it throws it does not, but strict mode
+  cannot see that, so using `b` after a failed parse is refused too.
+
+Use the functions that take the buffer itself, such as `GzipCompressBuf(b)`, instead of
+`b.data` and `b.len`.
 
 ### New text
 
@@ -242,6 +351,14 @@ frees, returns or stores, is E496. That is text a lambda captures, text in an
 array literal, such as `[name(1), name(2)]`, and text passed straight to a call in
 a place where the compiler cannot insert the free. A `Vector` with `FreeAll()` holds
 new text safely.
+
+In strict mode, a function in user code that gives back a literal, a parameter or a field
+of one (`ret p.name`) on one path and new text on another copies the first kind, so its
+result is always new text. Other text, such as a global or an element of a container, is
+not copied, and then nobody can free the new text: that is E496 too. Write
+`ret title + ""` there. Without strict mode only literals that are not empty are copied,
+because code that frees by hand may skip empty text or compare the result with what it
+passed in.
 
 ### The memory report
 
@@ -269,18 +386,22 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside containers and structs, unless the ordinary ownership
-  checks find the leak;
+- text (`str`) in a map whose values are containers, in a struct that is built from a list or stored
+  whole in a field, and in lists from `std` functions that the compiler does not know,
+  unless the ordinary ownership checks find the leak;
+- the new key and the replaced value of a second `Put()` with the same key, in a map that the
+  program frees itself with `FreeAll()`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- what a function value or `dyn` method does with a container it is given;
+- `dyn` values and lambdas with captured values that are kept in a list, a map or a field;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
-- a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;
+- other `std` structs that hold raw memory or a handle and have no `Free` method, such as
+  `compress.BitWriter`, `archive.Archive` and the archive file types;
 - `std/`, which is trusted, and the frees that the compiler inserts itself;
 - the code generated for pages, which is recognised by the names `salamWs*`,
   `__salam_ws_*` and `__salam_ro_*`, so user code should not use those names.

@@ -368,6 +368,12 @@ func note_param(ck &: Checker, tok: int, kind: int, not_null: bool, table: str, 
     mut i := 0
     until i < ck.ptoks.Len():
         if ck.ptoks.Get(i) == tok:
+            if str.IsEmpty(ck.pcols.Get(i)) and ck.pkinds.Get(i) == TYPE_EXACT and
+                not str.IsEmpty(column):
+                ck.pnulls.Set(i, not_null)
+                ck.ptables.Set(i, table)
+                ck.pcols.Set(i, column)
+            end
             ret
         end
         i++
@@ -1032,10 +1038,12 @@ func check_using(ck &: Checker, sc &: Scope, join: int, left_at: int, right_at: 
         tk := ck.p.ast.nodes.Get(n.list.Get(i)).tok
         name := c_name(ck, tk)
         mut left_has := false
+        mut left_at_idx := -1
         mut k := left_at
         until k < right_at:
             if str.EqualFold(sc.cols.Get(k), name):
                 left_has = true
+                left_at_idx = k
             end
             k++
         end
@@ -1046,6 +1054,9 @@ func check_using(ck &: Checker, sc &: Scope, join: int, left_at: int, right_at: 
                 right_at_idx = m
             end
             m++
+        end
+        if ck.cat.exact and left_has and right_at_idx >= 0:
+            exact_natural(ck, sc, join, left_at_idx, right_at_idx)
         end
         if not open_scope:
             if not left_has:
@@ -1255,12 +1266,13 @@ func bind_param(ck &: Checker, sc &: Scope, col_node: int, par_node: int):
         ret
     end
     cn := ck.p.ast.nodes.Get(col_node)
+    real := sc.reals.Get(idx)
     note_param(
         ck,
         ck.p.ast.nodes.Get(par_node).tok,
         sc.kinds.Get(idx),
         not sc.nulls.Get(idx),
-        sc.srcs.Get(idx),
+        str.IsEmpty(real) ? sc.srcs.Get(idx) : real,
         c_name(ck, cn.tok)
     )
 end
@@ -1411,6 +1423,17 @@ func build_from_scope(ck &: Checker, sc &: Scope, from: int, nullable: bool):
         build_from_scope(ck, sc, n.b, right_null)
         if n.list.Len() > 0:
             check_using(ck, sc, from, left_at, right_at)
+        end
+        if ck.cat.exact and (n.flags & F_NATURAL) != 0:
+            repeat right_at - left_at in i:
+                l := left_at + i
+                repeat sc.cols.Len() - right_at in j:
+                    r := right_at + j
+                    if str.EqualFold(sc.cols.Get(l), sc.cols.Get(r)):
+                        exact_natural(ck, sc, from, l, r)
+                    end
+                end
+            end
         end
         ret
     end
@@ -1994,7 +2017,7 @@ func check_insert(ck &: Checker, id: int):
         repeat rows.Len() in i:
             if i < cols.Len() and cols.Get(i) >= 0:
                 col := t.columns.Get(cols.Get(i))
-                exact_copy(ck, id, col.kind, col.name, rows.Get(i))
+                exact_copy(ck, id, col, rows.Get(i))
             end
         end
         if rows.Len() > 0 and rows.Len() != cols.Len() and not t.open:

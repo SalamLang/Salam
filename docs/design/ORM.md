@@ -436,8 +436,13 @@ back and what JSON carries. No floating point number is involved anywhere.
   `INTEGER(p,s)`, and `p` is at most 18. The declared type keeps the scale: a
   change of scale cannot go unnoticed. SQL written outside the ORM sees the
   scaled number.
-- Values are bound as numbers (`sql.AddDecimal`). MySQL compares a decimal
-  column with a string as floating point, which would match neighbouring values.
+- Values are bound as numbers (`sql.AddDecimal`). MySQL documents that it
+  compares a decimal column with a string as floating point, which could match
+  neighbouring values, so in hand written SQL write number literals without
+  quotes.
+- On SQLite, arithmetic in SQL does not know `p`. `balance = balance + :amount`
+  can write more than `p` digits, and every later read of that row then throws.
+  PostgreSQL and MySQL refuse the write. Check the amount first.
 
 ### u64
 
@@ -450,19 +455,24 @@ page cursors are `i64`. A `range` on a `u64` type cannot go above the largest
 
 ### Exact columns in `queries/`
 
-A column of an exact type (`NUMERIC`, `DECIMAL`, `BIGINT UNSIGNED`, or
-`INTEGER(p,s)` on SQLite) keeps its exactness in expressions: it is never read
+A column of an exact type (`NUMERIC` or `DECIMAL` on PostgreSQL and MySQL,
+`BIGINT UNSIGNED` on MySQL, `INTEGER(p,s)` on SQLite) keeps its exactness in expressions: it is never read
 as `f64` or `i64`.
 
 - A column selected as it is, has its model type. A parameter compared with it,
   assigned to it, or added to or taken from it (`balance = balance - :amount`)
-  has that type too.
+  has that type too. This also works inside a row value, as in keyset paging on
+  `(total, id)`.
 - On PostgreSQL and MySQL another expression, such as `SUM(total)` or
   `total * :factor`, is exact text as `str`, and its other parameters are `str`
   holding a number. A `UNION` cannot mix an exact column with another type.
+  PostgreSQL itself guesses the type of a parameter from what stands next to
+  it, and it refuses `COALESCE(:v, 0)` for a value with a fraction and
+  `:a + :b` altogether. Write `COALESCE(:v, 0.0)` or `CAST(:a AS NUMERIC) + :b`.
 - On SQLite the database only sees scaled integers, so the scale of anything
   else would be wrong, and it is a build error: a literal other than `0` or
-  `NULL`, another column, a function such as `ABS`, `SUM` as a result,
+  `NULL`, a column of another scale or of no known scale (a column of a
+  subquery or CTE), a function such as `ABS`, `SUM` as a result,
   multiplication and division. Compare, add or assign a parameter directly to
   the column (`total > :min`, not `total > 100`), or compute in the program.
 

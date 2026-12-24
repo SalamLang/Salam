@@ -1302,6 +1302,7 @@ if want api; then
         fi
         if [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d std/net/api ]; then
             add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
+            add_job script "api/$lang/rows" "tools/bash/test-api-rows.sh" "$lang" "tests/$lang/api/rows.out"
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
         [ -d std/net/api ] && add_job script "api/$lang/fields" "tools/bash/test-api-fields.sh" "$lang" "tests/$lang/api/fields.out"

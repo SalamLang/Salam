@@ -1,0 +1,690 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import compress
+
+const _MAX_DEPTH := 60
+const _MAX_FOOTER := 1073741824
+
+struct _Node:
+    pub name: str = ""
+    pub up: int = -1
+    pub stop: int = 0
+    pub kids: int = 0
+    pub rep: int = 0
+    pub phys: int = -1
+    pub len: int = 0
+    pub conv: int = -1
+    pub logical: int = 0
+    pub unit: int = 0
+    pub width: int = 0
+    pub signed: bool = true
+    pub utc: bool = false
+    pub scale: int = 0
+    pub precision: int = 0
+    pub max_def: int = 0
+    pub max_rep: int = 0
+    pub leaf: int = -1
+    pub kind: Type = Type.Bytes
+    pub label: str = ""
+end
+
+struct _Chunk:
+    pub ready: bool = false
+    pub outside: bool = false
+    pub codec: int = 0
+    pub phys: int = 0
+    pub values: i64 = 0
+    pub raw: i64 = 0
+    pub stored: i64 = 0
+    pub data_at: i64 = 0
+    pub dict_at: i64 = 0
+    pub nulls: i64 = -1
+    pub min: u8* = null
+    pub min_len: int = 0
+    pub max: u8* = null
+    pub max_len: int = 0
+end
+
+struct _File:
+    pub fp: void* = null
+    pub mem: u8* = null
+    pub size: i64 = 0
+    pub footer: u8* = null
+    pub rows: i64 = 0
+    pub nodes: _Node* = null
+    pub nnodes: int = 0
+    pub leaves: int* = null
+    pub nleaves: int = 0
+    pub groups: int = 0
+    pub group_rows: i64* = null
+    pub chunks: _Chunk* = null
+    pub keys: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+    pub created: str = ""
+    pub owns_created: bool = false
+end
+
+func _read_at(f: _File*, at: i64, dst: void*, n: i64) throw:
+    if at < 0 or n < 0 or at > f[0].size - n: throw _short() end
+    if f[0].mem != null:
+        if n > 0: mem.Copy(dst, _add(f[0].mem as void*, at), n as u64) end
+        ret
+    end
+    mut done := 0 as i64
+    until done < n:
+        want := n - done > 1073741824 ? 1073741824 : (n - done) as int
+        got := compress.FileReadAt(f[0].fp, at + done, _add(dst, done), want)
+        if got <= 0: throw _fail(ErrorKind.Io, "the file could not be read", "parquet.read") end
+        done += got as i64
+    end
+end
+
+func _read_unit(r &: _Tr, kind: int): int:
+    if kind != 12:
+        r.bad = true
+        ret 0
+    end
+    mut id := 0
+    mut sub := 0
+    mut unit := 0
+    until _tr_field(r, id, sub):
+        unit = id
+        _tr_skip(r, sub, 0)
+    end
+    ret unit
+end
+
+func _read_logical(r &: _Tr, kind: int, node: _Node*):
+    if kind != 12:
+        r.bad = true
+        ret
+    end
+    mut id := 0
+    mut sub := 0
+    until _tr_field(r, id, sub):
+        if sub != 12:
+            _tr_skip(r, sub, 0)
+            continue
+        end
+        node[0].logical = id
+        mut part := 0
+        mut pk := 0
+        until _tr_field(r, part, pk):
+            if id == 5 and part == 1:
+                node[0].scale = _tr_int(r, pk) as int
+            else id == 5 and part == 2:
+                node[0].precision = _tr_int(r, pk) as int
+            else (id == 7 or id == 8) and part == 1:
+                node[0].utc = pk == 1
+            else (id == 7 or id == 8) and part == 2:
+                node[0].unit = _read_unit(r, pk)
+            else id == 10 and part == 1:
+                node[0].width = _tr_int(r, pk) as int
+            else id == 10 and part == 2:
+                node[0].signed = pk == 1
+            else:
+                _tr_skip(r, pk, 0)
+            end
+        end
+    end
+end
+
+func _read_node(r &: _Tr, node: _Node*):
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        switch id:
+            1:
+                node[0].phys = _tr_int(r, kind) as int
+                break
+            end
+            2:
+                node[0].len = _tr_int(r, kind) as int
+                break
+            end
+            3:
+                node[0].rep = _tr_int(r, kind) as int
+                break
+            end
+            4:
+                mem.Free(node[0].name as void*)
+                node[0].name = _tr_text(r, kind)
+                break
+            end
+            5:
+                node[0].kids = _tr_int(r, kind) as int
+                break
+            end
+            6:
+                node[0].conv = _tr_int(r, kind) as int
+                break
+            end
+            7:
+                node[0].scale = _tr_int(r, kind) as int
+                break
+            end
+            8:
+                node[0].precision = _tr_int(r, kind) as int
+                break
+            end
+            10:
+                _read_logical(r, kind, node)
+                break
+            end
+            else: _tr_skip(r, kind, 0) end
+        end
+    end
+end
+
+func _int_kind(width: int, signed: bool, phys: int): Type:
+    switch width:
+        8: ret signed ? Type.Int8 : Type.UInt8 end
+        16: ret signed ? Type.Int16 : Type.UInt16 end
+        32: ret signed ? Type.Int32 : Type.UInt32 end
+        64: ret signed ? Type.Int64 : Type.UInt64 end
+    end
+    ret phys == _P_INT32 ? Type.Int32 : Type.Int64
+end
+
+func _word_kind(n: _Node*): Type:
+    small := n[0].phys == _P_INT32
+    conv := n[0].conv
+    logical := n[0].logical
+    if logical == 5 or conv == 5: ret Type.Decimal end
+    if small and (logical == 6 or conv == 6): ret Type.Date end
+    if logical == 7:
+        if small: ret Type.TimeMillis end
+        ret n[0].unit == 3 ? Type.TimeNanos : Type.TimeMicros
+    end
+    if logical == 8 and not small:
+        if n[0].unit == 1: ret Type.TimestampMillis end
+        ret n[0].unit == 3 ? Type.TimestampNanos : Type.TimestampMicros
+    end
+    if logical == 10: ret _int_kind(n[0].width, n[0].signed, n[0].phys) end
+    if logical == 0:
+        if small and conv == 7: ret Type.TimeMillis end
+        if not small and conv == 8: ret Type.TimeMicros end
+        if not small and conv == 9: ret Type.TimestampMillis end
+        if not small and conv == 10: ret Type.TimestampMicros end
+        if conv >= 11 and conv <= 14: ret _int_kind(8 << (conv - 11), false, n[0].phys) end
+        if conv >= 15 and conv <= 18: ret _int_kind(8 << (conv - 15), true, n[0].phys) end
+    end
+    ret small ? Type.Int32 : Type.Int64
+end
+
+func _utc_of(n: _Node*): bool:
+    if n[0].logical != 0: ret n[0].utc end
+    ret n[0].conv >= 7 and n[0].conv <= 10
+end
+
+func _kind_of(n: _Node*): Type:
+    conv := n[0].conv
+    logical := n[0].logical
+    switch n[0].phys:
+        _P_BOOL: ret Type.Bool end
+        _P_INT32, _P_INT64: ret _word_kind(n) end
+        _P_INT96: ret Type.TimestampNanos end
+        _P_FLOAT: ret Type.Float end
+        _P_DOUBLE: ret Type.Double end
+        _P_BYTES:
+            if logical == 1 or logical == 4 or conv == 0 or conv == 4: ret Type.String end
+            if logical == 5 or conv == 5: ret Type.Decimal end
+            if logical == 12 or conv == 19: ret Type.Json end
+            break
+        end
+        _P_FIXED:
+            if logical == 5 or conv == 5: ret Type.Decimal end
+            if logical == 14 and n[0].len == 16: ret Type.Uuid end
+            if logical == 15 and n[0].len == 2: ret Type.Float16 end
+            break
+        end
+    end
+    ret Type.Bytes
+end
+
+func _holds_repeated(f: _File*, at: int): bool:
+    n := f[0].nodes
+    ret n[at].kids == 1 and n[at].rep != 2 and n[at + 1].rep == 2
+end
+
+func _is_list(f: _File*, at: int): bool:
+    n := f[0].nodes
+    ret _holds_repeated(f, at) and (n[at].logical == 3 or n[at].conv == 3)
+end
+
+func _is_map(f: _File*, at: int): bool:
+    n := f[0].nodes
+    ret _holds_repeated(f, at) and (n[at].logical == 2 or n[at].conv == 1 or n[at].conv == 2)
+end
+
+func _wraps_element(f: _File*, at: int): bool:
+    n := f[0].nodes
+    if n[at].kids != 1 or n[at + 1].rep == 2: ret false end
+    if n[at].name == "array": ret false end
+    joined := n[n[at].up].name + "_tuple"
+    same := n[at].name == joined
+    mem.Free(joined as void*)
+    ret not same
+end
+
+func _label(f: _File*, leaf: int): str:
+    nodes := f[0].nodes
+    mut out := str.Clone("")
+    mut at := leaf
+    until at > 0:
+        up := nodes[at].up
+        mut hide := false
+        if up > 0:
+            if nodes[at].rep == 2: hide = _is_list(f, up) or _is_map(f, up) end
+            if nodes[up].rep == 2 and nodes[up].up > 0:
+                if _is_list(f, nodes[up].up) and _wraps_element(f, up): hide = true end
+            end
+        end
+        if not hide:
+            joined := out == "" ? str.Clone(nodes[at].name) : nodes[at].name + "." + out
+            mem.Free(out as void*)
+            out = joined
+        end
+        at = up
+    end
+    ret out
+end
+
+func _file_node(f: _File*, at: int): _Node*:
+    ret _add(f[0].nodes as void*, (at as i64) * (size(_Node) as i64)) as _Node*
+end
+
+func _shape(f: _File*, at: int, depth: int) throw:
+    nodes := f[0].nodes
+    if depth > _MAX_DEPTH: throw _corrupt("the schema is nested too deep") end
+    if at > 0:
+        up := nodes[at].up
+        nodes[at].max_def = nodes[up].max_def + (nodes[at].rep != 0 ? 1 : 0)
+        nodes[at].max_rep = nodes[up].max_rep + (nodes[at].rep == 2 ? 1 : 0)
+        if nodes[at].rep < 0 or nodes[at].rep > 2: throw _corrupt("bad repetition in the schema") end
+    end
+    if nodes[at].kids <= 0:
+        phys := nodes[at].phys
+        if at == 0:
+            nodes[at].stop = 1
+            ret
+        end
+        if phys < 0 or phys > 7: throw _corrupt("a column has no type") end
+        if phys == _P_FIXED and nodes[at].len <= 0: throw _corrupt("a column has no length") end
+        nodes[at].leaf = f[0].nleaves
+        nodes[at].stop = at + 1
+        nodes[at].kind = _kind_of(_file_node(f, at))
+        f[0].leaves[f[0].nleaves] = at
+        f[0].nleaves++
+        ret
+    end
+    mut next := at + 1
+    repeat nodes[at].kids:
+        if next >= f[0].nnodes: throw _corrupt("the schema is incomplete") end
+        nodes[next].up = at
+        try _shape(f, next, depth + 1)
+        next = nodes[next].stop
+    end
+    nodes[at].stop = next
+end
+
+func _read_schema(f: _File*, r &: _Tr, kind: int) throw:
+    count := _tr_list(r, kind, 12)
+    if r.bad or count == 0 or f[0].nodes != null: throw _corrupt("bad schema") end
+    f[0].nodes = mem.MustAllocateZeroed((count as u64) * (size(_Node) as u64)) as _Node*
+    f[0].leaves = mem.MustAllocateZeroed((count as u64) * 4) as int*
+    repeat count in i:
+        f[0].nodes[i] = _Node { name = str.Clone(""), label = str.Clone("") }
+    end
+    f[0].nnodes = count
+    repeat count in i:
+        _read_node(r, _file_node(f, i))
+    end
+    if r.bad: throw _corrupt("bad schema") end
+    try _shape(f, 0, 0)
+    if f[0].nodes[0].stop != count: throw _corrupt("the schema has extra parts") end
+    repeat f[0].nleaves in i:
+        at := f[0].leaves[i]
+        mem.Free(f[0].nodes[at].label as void*)
+        f[0].nodes[at].label = _label(f, at)
+    end
+end
+
+func _read_stats(r &: _Tr, kind: int, c: _Chunk*, legacy: bool):
+    if kind != 12:
+        r.bad = true
+        ret
+    end
+    mut id := 0
+    mut sub := 0
+    mut n := 0
+    until _tr_field(r, id, sub):
+        if id == 3:
+            c[0].nulls = _tr_int(r, sub)
+        else id == 5 or (id == 1 and legacy and c[0].max == null):
+            c[0].max = _tr_view(r, sub, n)
+            c[0].max_len = n
+        else id == 6 or (id == 2 and legacy and c[0].min == null):
+            c[0].min = _tr_view(r, sub, n)
+            c[0].min_len = n
+        else:
+            _tr_skip(r, sub, 0)
+        end
+    end
+end
+
+func _read_chunk_meta(r &: _Tr, kind: int, c: _Chunk*, legacy: bool):
+    if kind != 12:
+        r.bad = true
+        ret
+    end
+    mut id := 0
+    mut sub := 0
+    until _tr_field(r, id, sub):
+        switch id:
+            1:
+                c[0].phys = _tr_int(r, sub) as int
+                break
+            end
+            4:
+                c[0].codec = _tr_int(r, sub) as int
+                break
+            end
+            5:
+                c[0].values = _tr_int(r, sub)
+                break
+            end
+            6:
+                c[0].raw = _tr_int(r, sub)
+                break
+            end
+            7:
+                c[0].stored = _tr_int(r, sub)
+                break
+            end
+            9:
+                c[0].data_at = _tr_int(r, sub)
+                break
+            end
+            11:
+                c[0].dict_at = _tr_int(r, sub)
+                break
+            end
+            12:
+                _read_stats(r, sub, c, legacy)
+                break
+            end
+            else: _tr_skip(r, sub, 0) end
+        end
+    end
+    c[0].ready = true
+end
+
+func _signed_order(n: _Node*): bool:
+    switch n[0].kind:
+        Type.Bool, Type.Int8, Type.Int16, Type.Int32, Type.Int64, Type.Float, Type.Double, Type.Date, Type.TimeMillis, Type.TimeMicros, Type.TimeNanos, Type.TimestampMillis, Type.TimestampMicros, Type.TimestampNanos:
+            ret n[0].phys != _P_INT96
+        end
+        Type.Decimal: ret n[0].phys == _P_INT32 or n[0].phys == _P_INT64 end
+        else: ret false end
+    end
+end
+
+func _read_group(f: _File*, r &: _Tr, group: int) throw:
+    mut id := 0
+    mut kind := 0
+    mut seen := false
+    until _tr_field(r, id, kind):
+        if id == 3:
+            f[0].group_rows[group] = _tr_int(r, kind)
+        else id == 1:
+            count := _tr_list(r, kind, 12)
+            if r.bad or count != f[0].nleaves:
+                throw _corrupt("a row group does not match the schema")
+            end
+            seen = true
+            repeat count in i:
+                at := (group as i64) * (f[0].nleaves as i64) + (i as i64)
+                c := _add(f[0].chunks as void*, at * (size(_Chunk) as i64)) as _Chunk*
+                legacy := _signed_order(_file_node(f, f[0].leaves[i]))
+                mut part := 0
+                mut sub := 0
+                until _tr_field(r, part, sub):
+                    if part == 1:
+                        c[0].outside = true
+                        _tr_skip(r, sub, 0)
+                    else part == 3:
+                        _read_chunk_meta(r, sub, c, legacy)
+                    else part == 8:
+                        c[0].ready = false
+                        _tr_skip(r, sub, 0)
+                    else:
+                        _tr_skip(r, sub, 0)
+                    end
+                end
+            end
+        else:
+            _tr_skip(r, kind, 0)
+        end
+    end
+    if r.bad or not seen or f[0].group_rows[group] < 0: throw _corrupt("bad row group") end
+end
+
+func _read_groups(f: _File*, r &: _Tr, kind: int) throw:
+    count := _tr_list(r, kind, 12)
+    if r.bad or f[0].nodes == null or f[0].chunks != null: throw _corrupt("bad row groups") end
+    total := (count as i64) * (f[0].nleaves as i64)
+    if total > r.n - r.pos: throw _corrupt("bad row groups") end
+    f[0].group_rows = mem.MustAllocateZeroed(((count + 1) * 8) as u64) as i64*
+    f[0].chunks = mem.MustAllocateZeroed((total as u64 + 1) * (size(_Chunk) as u64)) as _Chunk*
+    repeat total in i:
+        f[0].chunks[i] = _Chunk {}
+    end
+    f[0].groups = count
+    repeat count in g:
+        try _read_group(f, r, g)
+    end
+end
+
+func _read_pairs(f: _File*, r &: _Tr, kind: int):
+    count := _tr_list(r, kind, 12)
+    repeat count:
+        if r.bad: ret end
+        mut key := str.Clone("")
+        mut text := str.Clone("")
+        mut id := 0
+        mut sub := 0
+        until _tr_field(r, id, sub):
+            if id == 1:
+                mem.Free(key as void*)
+                key = _tr_text(r, sub)
+            else id == 2:
+                mem.Free(text as void*)
+                text = _tr_text(r, sub)
+            else:
+                _tr_skip(r, sub, 0)
+            end
+        end
+        f[0].keys.Push(key)
+        f[0].texts.Push(text)
+    end
+end
+
+func _read_footer(f: _File*, n: int) throw:
+    mut r := _Tr { p = f[0].footer, n = n as i64 }
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        switch id:
+            2:
+                try _read_schema(f, r, kind)
+                break
+            end
+            3:
+                f[0].rows = _tr_int(r, kind)
+                break
+            end
+            4:
+                try _read_groups(f, r, kind)
+                break
+            end
+            5:
+                _read_pairs(f, r, kind)
+                break
+            end
+            6:
+                if f[0].owns_created: mem.Free(f[0].created as void*) end
+                f[0].created = _tr_text(r, kind)
+                f[0].owns_created = true
+                break
+            end
+            else: _tr_skip(r, kind, 0) end
+        end
+    end
+    if r.bad: throw _corrupt("the footer is damaged") end
+    if f[0].nodes == null: throw _corrupt("the file has no schema") end
+    mut rows := 0 as i64
+    repeat f[0].groups in g:
+        if f[0].group_rows[g] > 9223372036854775807 - rows: throw _corrupt("bad row group") end
+        rows += f[0].group_rows[g]
+    end
+    if rows != f[0].rows: throw _corrupt("the row counts do not match") end
+end
+
+func _load(f: _File*) throw:
+    if f[0].size < 12: throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic") end
+    tail := mem.MustAllocateZeroed(8 as u64) as u8*
+    defer mem.Free(tail as void*)
+    try _read_at(f, 0, tail as void*, 4)
+    head := _u32(tail, 0)
+    try _read_at(f, f[0].size - 8, tail as void*, 8)
+    magic := _u32(tail, 4)
+    if magic == 1163018576:
+        throw _fail(ErrorKind.Unsupported, "encrypted files are not supported", "parquet.encrypted")
+    end
+    if head != 827474256 or magic != 827474256:
+        throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic")
+    end
+    n := _u32(tail, 0)
+    if n > f[0].size - 12 or n > _MAX_FOOTER as i64: throw _short() end
+    f[0].footer = mem.MustAllocateZeroed((n + 1) as u64) as u8*
+    try _read_at(f, f[0].size - 8 - n, f[0].footer as void*, n)
+    try _read_footer(f, n as int)
+end
+
+func _file_free(f: _File*):
+    if f == null: ret end
+    if f[0].fp != null: compress.FileClose(f[0].fp) end
+    if f[0].mem != null: mem.Free(f[0].mem as void*) end
+    if f[0].footer != null: mem.Free(f[0].footer as void*) end
+    if f[0].nodes != null:
+        repeat f[0].nnodes in i:
+            mem.Free(f[0].nodes[i].name as void*)
+            mem.Free(f[0].nodes[i].label as void*)
+        end
+        mem.Free(f[0].nodes as void*)
+        mem.Free(f[0].leaves as void*)
+    end
+    if f[0].chunks != null:
+        mem.Free(f[0].chunks as void*)
+        mem.Free(f[0].group_rows as void*)
+    end
+    repeat f[0].keys.Len() in i:
+        mem.Free(f[0].keys.Get(i) as void*)
+        mem.Free(f[0].texts.Get(i) as void*)
+    end
+    f[0].keys.Free()
+    f[0].texts.Free()
+    if f[0].owns_created: mem.Free(f[0].created as void*) end
+    mem.Free(f as void*)
+end
+
+func _new_file(): _File*:
+    f := mem.MustAllocateZeroed(size(_File)) as _File*
+    f[0] = _File {}
+    ret f
+end
+
+func _open_file(path: str): _File* throw:
+    fp := compress.FileOpenRead(path)
+    if fp == null:
+        throw _fail(ErrorKind.NotFound, "cannot open file", "parquet.open").WithPath(path).Wrap(
+            "parquet"
+        )
+    end
+    f := _new_file()
+    f[0].fp = fp
+    f[0].size = compress.FileSize(fp)
+    try:
+        _load(f)
+    catch e:
+        _file_free(f)
+        throw e.WithPath(path).Wrap("parquet")
+    end
+    ret f
+end
+
+func _open_bytes(p: void*, n: int): _File* throw:
+    f := _new_file()
+    f[0].size = (n < 0 ? 0 : n) as i64
+    f[0].mem = mem.MustAllocateZeroed((f[0].size + 1) as u64) as u8*
+    if n > 0: mem.Copy(f[0].mem as void*, p, n as u64) end
+    try:
+        _load(f)
+    catch e:
+        _file_free(f)
+        throw e.Wrap("parquet")
+    end
+    ret f
+end
+
+func _field_of(f: _File*, leaf: int): Field:
+    at := f[0].leaves[leaf]
+    n := _file_node(f, at)
+    mut nullable := false
+    mut i := at
+    until i > 0:
+        if f[0].nodes[i].rep == 1: nullable = true end
+        i = f[0].nodes[i].up
+    end
+    ret Field {
+        name = n[0].label,
+        kind = n[0].kind,
+        nullable = nullable,
+        list = n[0].max_rep > 0,
+        precision = n[0].precision,
+        scale = n[0].scale,
+        utc = _utc_of(n)
+    }
+end
+
+func _find(f: _File*, name: str): int:
+    if f == null: ret -1 end
+    repeat f[0].nleaves in i:
+        if f[0].nodes[f[0].leaves[i]].label == name: ret i end
+    end
+    ret -1
+end
+
+func _meta(f: _File*, key: str): str:
+    if f == null: ret str.Clone("") end
+    repeat f[0].keys.Len() in i:
+        if f[0].keys.Get(i) == key: ret str.Clone(f[0].texts.Get(i)) end
+    end
+    ret str.Clone("")
+end

@@ -1,0 +1,160 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed step Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import compress
+
+struct _Vals:
+    pub kind: int = 0
+    pub n: int = 0
+    pub cap: int = 0
+    pub words: i64* = null
+    pub offs: i64* = null
+    pub buf: u8* = null
+    pub len: i64 = 0
+    pub room: i64 = 0
+
+    pub func Doubles(): f64*:
+        ret this.words as void* as f64*
+    end
+end
+
+func _grown(have: i64, need: i64): i64:
+    mut cap := have < 16 ? 16 as i64 : have
+    until cap < need:
+        cap *= 2
+    end
+    ret cap
+end
+
+inline func _add(p: void*, step: i64): void*:
+    ret ((p as i64) + step) as void*
+end
+
+func _vals_reserve(v &: _Vals, extra: int):
+    need := (v.n as i64) + (extra as i64)
+    if need <= v.cap as i64: ret end
+    cap := _grown(v.cap as i64, need)
+    if v.kind == _K_BYTES:
+        fresh := v.offs == null
+        v.offs = mem.MustReallocate(v.offs as void*, ((cap + 1) * 8) as u64) as i64*
+        if fresh: v.offs[0] = 0 end
+    else:
+        v.words = mem.MustReallocate(v.words as void*, (cap * 8) as u64) as i64*
+    end
+    v.cap = cap as int
+end
+
+func _vals_room(v &: _Vals, extra: i64):
+    need := v.len + extra
+    if need <= v.room: ret end
+    v.room = _grown(v.room, need)
+    v.buf = mem.MustReallocate(v.buf as void*, v.room as u64) as u8*
+end
+
+func _vals_word(v &: _Vals, x: i64):
+    _vals_reserve(v, 1)
+    v.words[v.n] = x
+    v.n++
+end
+
+func _vals_double(v &: _Vals, x: f64):
+    _vals_reserve(v, 1)
+    d := v.words as void* as f64*
+    d[v.n] = x
+    v.n++
+end
+
+func _vals_bytes(v &: _Vals, p: void*, size: i64):
+    _vals_reserve(v, 1)
+    _vals_room(v, size)
+    if size > 0: mem.Copy(_add(v.buf as void*, v.len), p, size as u64) end
+    v.len += size
+    v.n++
+    v.offs[v.n] = v.len
+end
+
+func _vals_free(v &: _Vals):
+    if v.words != null: mem.Free(v.words as void*) end
+    if v.offs != null: mem.Free(v.offs as void*) end
+    if v.buf != null: mem.Free(v.buf as void*) end
+    v.words = null
+    v.offs = null
+    v.buf = null
+    v.n = 0
+    v.cap = 0
+    v.len = 0
+    v.room = 0
+end
+
+func _vals_clear(v &: _Vals):
+    v.n = 0
+    v.len = 0
+end
+
+func _fail(kind: ErrorKind, message: str, code: str): Error:
+    ret Error.New(kind, message).WithCode(code)
+end
+
+func _corrupt(message: str): Error:
+    ret _fail(ErrorKind.Syntax, message, "parquet.corrupt")
+end
+
+func _short(): Error:
+    ret _fail(ErrorKind.UnexpectedEnd, "the data ends early", "parquet.truncated")
+end
+
+inline func _u32(p: u8*, at: i64): i64:
+    ret (p[at] as i64) | ((p[at + 1] as i64) << 8) | ((p[at + 2] as i64) << 16) | ((p[at +
+        3] as i64) << 24)
+end
+
+inline func _i32(p: u8*, at: i64): i64:
+    v := _u32(p, at)
+    ret v >= 2147483648 ? v - 4294967296 : v
+end
+
+func _i64(p: u8*, at: i64): i64:
+    ret _u32(p, at) | (_u32(p, at + 4) << 32)
+end
+
+func _bits_for(max: i64): int:
+    mut n := 0
+    mut left := max as u64
+    until left != 0 as u64:
+        n++
+        left >>= 1
+    end
+    ret n
+end
+
+func _put_le(b &: compress.ByteBuf, v: i64, bytes: int):
+    repeat bytes in i:
+        compress.BufPush(b, ((v >> (8 * i)) & 255) as int)
+    end
+end
+
+func _put_uvar(b &: compress.ByteBuf, v: u64):
+    mut left := v
+    until left >= 128 as u64:
+        compress.BufPush(b, ((left & 127) | 128) as int)
+        left >>= 7
+    end
+    compress.BufPush(b, left as int)
+end
+
+func _put_zigzag(b &: compress.ByteBuf, v: i64):
+    _put_uvar(b, ((v << 1) ^ (v >> 63)) as u64)
+end

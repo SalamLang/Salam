@@ -1,0 +1,272 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import str
+import mem
+import compress
+
+struct _Tr:
+    pub p: u8* = null
+    pub n: i64 = 0
+    pub pos: i64 = 0
+    pub bad: bool = false
+end
+
+struct _Tw:
+    pub buf: compress.ByteBuf = compress.ByteBuf {}
+    pub last: int = 0
+end
+
+func _tr_byte(r &: _Tr): int:
+    if r.bad or r.pos >= r.n:
+        r.bad = true
+        ret 0
+    end
+    v := r.p[r.pos] as int
+    r.pos++
+    ret v
+end
+
+func _tr_uvar(r &: _Tr): u64:
+    mut v := 0 as u64
+    mut shift := 0
+    until true:
+        b := _tr_byte(r)
+        if r.bad: ret 0 end
+        v |= ((b & 127) as u64) << shift
+        if (b & 128) == 0: break end
+        shift += 7
+        if shift > 63:
+            r.bad = true
+            ret 0
+        end
+    end
+    ret v
+end
+
+func _tr_zigzag(r &: _Tr): i64:
+    v := _tr_uvar(r)
+    half := (v >> 1) as i64
+    ret (v & 1) == 0 as u64 ? half : -half - 1
+end
+
+func _tr_field(r &: _Tr, id &: int, kind &: int): bool:
+    head := _tr_byte(r)
+    if r.bad or head == 0: ret false end
+    kind = head & 15
+    if (head >> 4) == 0:
+        id = _tr_zigzag(r) as int
+    else:
+        id += head >> 4
+    end
+    if id < -32768 or id > 32767: r.bad = true end
+    ret not r.bad
+end
+
+func _tr_size(r &: _Tr): i64:
+    v := _tr_uvar(r)
+    if v > (r.n - r.pos) as u64:
+        r.bad = true
+        ret 0
+    end
+    ret v as i64
+end
+
+func _tr_list(r &: _Tr, kind: int, item: int): int:
+    if kind != 9 and kind != 10:
+        r.bad = true
+        ret 0
+    end
+    head := _tr_byte(r)
+    mut count := (head >> 4) as i64
+    if count == 15: count = _tr_uvar(r) as i64 end
+    if (count > 0 and (head & 15) != item) or count < 0 or count > r.n - r.pos:
+        r.bad = true
+        ret 0
+    end
+    ret count as int
+end
+
+func _tr_skip(r &: _Tr, kind: int, depth: int):
+    if r.bad: ret end
+    if depth > 32:
+        r.bad = true
+        ret
+    end
+    switch kind:
+        1, 2: break end
+        3:
+            _ := _tr_byte(r)
+            break
+        end
+        4, 5, 6:
+            _ := _tr_uvar(r)
+            break
+        end
+        7:
+            r.pos += 8
+            break
+        end
+        8:
+            size := _tr_size(r)
+            r.pos += size
+            break
+        end
+        9, 10:
+            head := _tr_byte(r)
+            item := head & 15
+            mut count := (head >> 4) as i64
+            if count == 15: count = _tr_uvar(r) as i64 end
+            if count < 0 or count > r.n - r.pos: r.bad = true end
+            mut i := 0 as i64
+            until i < count and not r.bad:
+                if item == 1 or item == 2:
+                    r.pos++
+                else:
+                    _tr_skip(r, item, depth + 1)
+                end
+                i++
+            end
+            break
+        end
+        11:
+            count := _tr_size(r)
+            if count > 0:
+                kinds := _tr_byte(r)
+                mut i := 0 as i64
+                until i < count * 2 and not r.bad:
+                    item := i % 2 == 0 ? kinds >> 4 : kinds & 15
+                    if item == 1 or item == 2:
+                        r.pos++
+                    else:
+                        _tr_skip(r, item, depth + 1)
+                    end
+                    i++
+                end
+            end
+            break
+        end
+        12:
+            mut id := 0
+            mut sub := 0
+            until _tr_field(r, id, sub):
+                _tr_skip(r, sub, depth + 1)
+            end
+            break
+        end
+        else: r.bad = true end
+    end
+    if r.pos > r.n: r.bad = true end
+end
+
+func _tr_int(r &: _Tr, kind: int): i64:
+    if kind == 3:
+        v := _tr_byte(r)
+        ret (v > 127 ? v - 256 : v)
+    end
+    if kind < 4 or kind > 6:
+        r.bad = true
+        ret 0
+    end
+    ret _tr_zigzag(r)
+end
+
+func _tr_view(r &: _Tr, kind: int, size &: int): u8*:
+    size = 0
+    if kind != 8:
+        r.bad = true
+        ret null as u8*
+    end
+    n := _tr_size(r)
+    if r.bad: ret null as u8* end
+    at := r.pos
+    r.pos += n
+    size = n as int
+    ret _add(r.p as void*, at) as u8*
+end
+
+func _copy_text(p: void*, n: i64): str:
+    out := mem.MustAllocate((n + 1) as u64)
+    if n > 0: mem.Copy(out, p, n as u64) end
+    bytes := out as u8*
+    bytes[n] = 0 as u8
+    ret out as str
+end
+
+func _tr_text(r &: _Tr, kind: int): str:
+    mut n := 0
+    p := _tr_view(r, kind, n)
+    ret _copy_text(p as void*, n as i64)
+end
+
+func _tw_field(w &: _Tw, id: int, kind: int):
+    step := id - w.last
+    if step > 0 and step < 16:
+        compress.BufPush(w.buf, (step << 4) | kind)
+    else:
+        compress.BufPush(w.buf, kind)
+        _put_zigzag(w.buf, id as i64)
+    end
+    w.last = id
+end
+
+func _tw_i32(w &: _Tw, id: int, v: i64):
+    _tw_field(w, id, 5)
+    _put_zigzag(w.buf, v)
+end
+
+func _tw_i64(w &: _Tw, id: int, v: i64):
+    _tw_field(w, id, 6)
+    _put_zigzag(w.buf, v)
+end
+
+func _tw_bool(w &: _Tw, id: int, v: bool):
+    _tw_field(w, id, v ? 1 : 2)
+end
+
+func _tw_raw(w &: _Tw, p: void*, n: int):
+    _put_uvar(w.buf, n as u64)
+    compress.BufPushBytes(w.buf, p, n)
+end
+
+func _tw_bytes(w &: _Tw, id: int, p: void*, n: int):
+    _tw_field(w, id, 8)
+    _tw_raw(w, p, n)
+end
+
+func _tw_text(w &: _Tw, id: int, s: str):
+    _tw_bytes(w, id, s as void*, str.Len(s))
+end
+
+func _tw_list(w &: _Tw, id: int, item: int, count: int):
+    _tw_field(w, id, 9)
+    if count < 15:
+        compress.BufPush(w.buf, (count << 4) | item)
+    else:
+        compress.BufPush(w.buf, 240 | item)
+        _put_uvar(w.buf, count as u64)
+    end
+end
+
+func _tw_open(w &: _Tw, id: int): int:
+    _tw_field(w, id, 12)
+    w.last = 0
+    ret id
+end
+
+func _tw_close(w &: _Tw, id: int):
+    compress.BufPush(w.buf, 0)
+    w.last = id
+end

@@ -80,6 +80,15 @@ account '    pub age: str = "18"
 diff_run change re
 show re/migrations/003_change.sql re/migrations/003_change.down.sql
 diff_run again re
+account '    pub age: str = "18"
+    pub about: str = ""
+    pub ratio: f64 = 0.5'
+diff_run ratio re
+account '    pub age: str = "18"
+    pub about: str = ""
+    pub ratio: str = ""'
+diff_run text re
+rm re/migrations/004_ratio.sql re/migrations/004_ratio.down.sql
 printf 'CREATE TRIGGER t AFTER DELETE ON accounts BEGIN SELECT 1; END;\n' >re/migrations/004_trigger.sql
 account '    pub age: str? = null
     pub about: str = ""'

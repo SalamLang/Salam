@@ -431,8 +431,10 @@ and run `salam migrate up`.
 - A rebuild is refused when it could lose something the catalog does not hold:
   any trigger or view in the migrations, and `CHECK`, `COLLATE`, generated
   columns, `AUTOINCREMENT`, `WITHOUT ROWID`, `STRICT`, `ON UPDATE`, partial or
-  expression indices on the table. A type change that could lose data, such as
-  text to a number, is refused too.
+  expression indices on the table.
+- The type changes it writes are integer to text, and integer to `f64`, which
+  is exact up to 2^53. Text to a number and `f64` to text are refused. The down
+  file copies the text of an integer back into the integer column.
 - A change of the primary key is refused on every database.
 - Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
   plus the table and columns. Only those names are dropped again.

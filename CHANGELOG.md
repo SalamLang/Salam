@@ -8,7 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a column type that loses nothing, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
+- `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
 - `db.mongodb` connects through a Unix socket on Linux, macOS and Windows, written as a percent-encoded path in the connection string.
 - Fixes `connectTimeoutMS` not applying to a Unix socket: on Linux, connecting to a `db.mongodb` socket whose server had stopped accepting waited for ever.
 - `salam new query NAME` writes `queries/NAME.sql`, and in a project with `[db]`, `salam new model` writes a struct with a table and says what to run next.

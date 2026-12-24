@@ -1,0 +1,168 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package redis
+
+import core
+import encoding.json
+
+@en "Store"
+@fa "انبار"
+pub struct Store<K, T>:
+    @en "client"
+    @fa "کلاینت"
+    pub client: Client
+    @en "prefix"
+    @fa "پیشوند"
+    pub prefix: str = ""
+
+    @en "Key"
+    @fa "کلید"
+    pub func Key(id: K): str throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        ret try _store_key(this.prefix, text)
+    end
+
+    @en "Put"
+    @fa "گذاشتن"
+    pub func Put(id: K, value: T) throw:
+        key := try this.Key(id)
+        defer mem.Free(key as void*)
+        text := json.Marshal(value)
+        defer mem.Free(text as void*)
+        try _store_put(this.client, key, text)
+    end
+
+    @en "PutFor"
+    @fa "گذاشتن موقت"
+    pub func PutFor(id: K, value: T, seconds: int) throw:
+        key := try this.Key(id)
+        defer mem.Free(key as void*)
+        text := json.Marshal(value)
+        defer mem.Free(text as void*)
+        try _store_put_for(this.client, key, text, seconds)
+    end
+
+    @en "Get"
+    @fa "دریافت"
+    pub func Get(id: K): T? throw:
+        key := try this.Key(id)
+        defer mem.Free(key as void*)
+        reply := try _store_call(this.client, _args2("GET", key))
+        defer _free_reply(reply)
+        if _reply_type(reply) == REPLY_NIL:
+            ret null
+        end
+        text := _reply_str(reply)
+        defer mem.Free(text as void*)
+        mut out := T {}
+        try json.UnmarshalLenient(text, out)
+        ret out
+    end
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(id: K): bool throw:
+        key := try this.Key(id)
+        defer mem.Free(key as void*)
+        ret try _store_count(this.client, "EXISTS", key) > 0
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: K): bool throw:
+        key := try this.Key(id)
+        defer mem.Free(key as void*)
+        ret try _store_count(this.client, "DEL", key) > 0
+    end
+end
+
+func _store_key(prefix: str, id: str): str throw:
+    if id.Len() == 0:
+        throw core.Error.New(ErrorKind.InvalidArgument, "redis: the id is empty")
+    end
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, prefix)
+    str.BufAppendChar(sb, 58)
+    bytes := (id as void*) as u8*
+    repeat str.ByteLen(id) in i:
+        c := bytes[i] as int
+        if c == 58:
+            str.BufAppend(sb, "%3A")
+        else c == 37:
+            str.BufAppend(sb, "%25")
+        else:
+            str.BufAppendChar(sb, c)
+        end
+    end
+    ret str.BufStr(sb)
+end
+
+func _store_call(c: Client, args: Vector<str>): void* throw:
+    defer args.Free()
+    if c.handle == null:
+        throw core.Error.New(ErrorKind.Unavailable, "redis: no connection")
+    end
+    reply := _raw_command(c.handle, args)
+    if reply == null:
+        why := _ctx_errstr(c.handle)
+        message := "redis: " + why
+        mem.Free(why as void*)
+        throw core.Error.New(ErrorKind.Io, message).OwnMessage()
+    end
+    if _reply_type(reply) == REPLY_ERROR:
+        text := _reply_str(reply)
+        _free_reply(reply)
+        mut kind := ErrorKind.Other
+        if str.StartsWith(text, "WRONGTYPE"):
+            kind = ErrorKind.TypeMismatch
+        end
+        message := "redis: " + text
+        mem.Free(text as void*)
+        throw core.Error.New(kind, message).OwnMessage()
+    end
+    ret reply
+end
+
+func _store_put(c: Client, key: str, value: str) throw:
+    reply := try _store_call(c, _args3("SET", key, value))
+    _free_reply(reply)
+end
+
+func _store_put_for(c: Client, key: str, value: str, seconds: int) throw:
+    if seconds <= 0:
+        throw core.Error.New(
+            ErrorKind.InvalidArgument, "redis: the lifetime must be over zero seconds"
+        )
+    end
+    life := conv.FormatInt(seconds as i64)
+    defer mem.Free(life as void*)
+    reply := try _store_call(c, _args4("SETEX", key, life, value))
+    _free_reply(reply)
+end
+
+func _store_count(c: Client, command: str, key: str): i64 throw:
+    reply := try _store_call(c, _args2(command, key))
+    n := _reply_integer(reply)
+    _free_reply(reply)
+    ret n
+end
+
+@en "NewStore"
+@fa "انبار تازه"
+pub func NewStore<K, T>(c: Client, prefix: str): Store<K, T>:
+    store := Store { client = c, prefix = prefix } as Store<K, T>
+    ret store
+end

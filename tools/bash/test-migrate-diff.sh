@@ -132,6 +132,144 @@ for dialect in postgres mysql sqlite; do
     cat "$d"/migrations/00*_unlink.sql 2>/dev/null
 done
 
+item() {
+    mkdir -p "$1/models"
+    printf '[db]\ndialect = "%s"\n' "$2" >"$1/salam.toml"
+    printf 'include models "models/all.salam"\n\nfunc main:\n    a := models.Item {}\n    println a.id\nend\n' >"$1/main.salam"
+    {
+        printf 'package models\n\n'
+        printf 'pub enum State:\n    New\n    Paid\nend\n\n'
+        printf 'pub type Label: str\n    length = 0 to 40\nend\n\n'
+        printf 'pub struct Item:\n    table = "items"\n    pub id: int = 0\n%s\nend\n' "$3"
+    } >"$1/models/all.salam"
+}
+
+first="    pub qty: int = 1
+    pub price: f64 = -1.5
+    pub open: bool = true
+    pub name: Label = \"it's\"
+    pub path: Label = \"a\\\\b\"
+    pub state: State = State.New
+    pub later: int
+    pub note: int? = null"
+second="    pub qty: int = -20
+    pub price: f64 = 2.25
+    pub open: bool = false
+    pub name: Label = \"o'k\"
+    pub path: Label = \"c\\\\d\"
+    pub state: State = State.Paid
+    pub later: int = 7
+    pub note: int? = null"
+
+for dialect in sqlite postgres mysql; do
+    echo "== defaults $dialect"
+    d="def_$dialect"
+    item "$d" "$dialect" "$first"
+    diff_run init "$d"
+    grep DEFAULT "$d"/migrations/001_init.sql
+    item "$d" "$dialect" "$second"
+    diff_run change "$d"
+    show "$d"/migrations/002_change.sql "$d"/migrations/002_change.down.sql
+    diff_run again "$d"
+    item "$d" "$dialect" "    pub qty: int
+    pub price: f64
+    pub open: bool
+    pub name: Label
+    pub path: Label
+    pub state: State
+    pub later: int
+    pub note: int? = null"
+    diff_run removed "$d"
+
+    echo "== hand $dialect"
+    d="hand_$dialect"
+    item "$d" "$dialect" "$second"
+    mkdir -p "$d/migrations"
+    case $dialect in
+    sqlite)
+        values="(-020)|'2.250'|0|'o''k'|'c\\d'|'Paid'|+7|'3'"
+        ;;
+    postgres)
+        values="'-20'::integer|(2.250)|'f'|'o''k'::character varying|'c\\d'::text|'Paid'::character varying(4)|((7))|3"
+        ;;
+    mysql)
+        values="'-20'|225e-2|FALSE|'o''k'|'c\\\\d'|'Paid'|(7)|3"
+        ;;
+    esac
+    printf '%s\n' "$values" | {
+        IFS='|' read -r qty price open name path state later note
+        printf 'CREATE TABLE items (\n    id INTEGER PRIMARY KEY,\n'
+        printf '    qty INTEGER NOT NULL DEFAULT %s,\n' "$qty"
+        printf '    price DOUBLE PRECISION NOT NULL DEFAULT %s,\n' "$price"
+        printf '    open BOOLEAN NOT NULL DEFAULT %s,\n' "$open"
+        printf '    name VARCHAR(40) NOT NULL DEFAULT %s,\n' "$name"
+        printf '    path VARCHAR(40) NOT NULL DEFAULT %s,\n' "$path"
+        printf '    state VARCHAR(4) NOT NULL DEFAULT %s,\n' "$state"
+        printf '    later INTEGER NOT NULL DEFAULT %s,\n' "$later"
+        printf '    note INTEGER DEFAULT %s\n);\n' "$note"
+    } >"$d/migrations/001_hand.sql"
+    if [ "$dialect" = sqlite ]; then
+        sed -i.bak 's/DOUBLE PRECISION/REAL/; s/BOOLEAN/INTEGER/; s/VARCHAR([0-9]*)/TEXT/' "$d/migrations/001_hand.sql"
+        rm "$d/migrations/001_hand.sql.bak"
+    fi
+    diff_run same "$d"
+    ls "$d/migrations"
+    sed -i.bak 's/qty INTEGER NOT NULL DEFAULT .*,/qty INTEGER NOT NULL DEFAULT (abs(3)),/; s/name \(.*\) DEFAULT .*,/name \1 DEFAULT (lower('"'"'A'"'"')),/' "$d/migrations/001_hand.sql"
+    rm "$d/migrations/001_hand.sql.bak"
+    diff_run unknown "$d"
+    ls "$d/migrations"
+done
+
+echo "== zero defaults"
+item zero sqlite "    pub qty: int = 0
+    pub name: Label = \"\"
+    pub rate: f64 = 0.0
+    pub open: bool = false
+    pub size: int = 3"
+mkdir -p zero/migrations
+printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, %s, %s, size INTEGER NOT NULL DEFAULT 3);\n' \
+    'qty INTEGER NOT NULL, name TEXT NOT NULL' 'rate REAL NOT NULL, open INTEGER NOT NULL' >zero/migrations/001_hand.sql
+diff_run same zero
+ls zero/migrations
+item zero sqlite "    pub qty: int = 0
+    pub name: Label = \"\"
+    pub rate: f64 = 0.0
+    pub open: bool = false
+    pub size: int = 5"
+diff_run mixed zero
+show zero/migrations/002_mixed.sql
+
+for dialect in sqlite postgres mysql; do
+    echo "== retyped $dialect"
+    d="retype_$dialect"
+    item "$d" "$dialect" "    pub qty: Label = \"19\"
+    pub code: Label
+    pub calc: Label = \"19\"
+    pub size: int = 5"
+    mkdir -p "$d/migrations"
+    printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, %s, %s, size INTEGER DEFAULT %s);\n' \
+        'qty INTEGER NOT NULL DEFAULT 18, code INTEGER NOT NULL DEFAULT 7' \
+        'calc INTEGER NOT NULL DEFAULT (abs(19))' "'4'" >"$d/migrations/001_hand.sql"
+    diff_run change "$d"
+    show "$d"/migrations/002_change.sql "$d"/migrations/002_change.down.sql
+    diff_run again "$d"
+done
+
+echo "== text column"
+item text mysql "    pub note: Label = \"x\""
+mkdir -p text/migrations
+printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT NULL);\n' >text/migrations/001_hand.sql
+diff_run required text
+show text/migrations/002_required.sql
+
+echo "== checked table"
+item chk sqlite "    pub qty: int = 5
+    pub extra: int? = null"
+mkdir -p chk/migrations
+printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL DEFAULT 1 CHECK (qty > 0));\n' >chk/migrations/001_hand.sql
+diff_run add chk
+show chk/migrations/002_add.sql chk/migrations/002_add.down.sql
+
 echo "== rename and require"
 models ren postgres "    pub bio: str? = null" "    pub n: int = 0"
 diff_run init ren
@@ -190,6 +328,19 @@ for dialect in sqlite postgres mysql; do
     diff_run text "$d"
     stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null${nl}    unique(data)"
     diff_run unique "$d"
+done
+
+for lang in en fa; do
+    echo "== helpers $lang"
+    cp -R "$root/tests/$lang/tools/_migrate_diff/helpers" "helpers_$lang"
+    cd "helpers_$lang" || exit 1
+    diff_run grow .
+    show migrations/002_grow.sql
+    sed -i.bak '/^pub func Later(/,/^end$/d; /^همگانی تابع بعدی(/,/^پایان$/d' models/all.salam
+    "$salam" check main.salam --no-color --log-level=error 2>&1
+    echo "check $?"
+    diff_run again .
+    cd .. || exit 1
 done
 
 echo "== new"

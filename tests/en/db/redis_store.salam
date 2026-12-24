@@ -1,0 +1,150 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import str
+import sync
+import net.tcp
+import db.redis
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := Vector {} as Vector<str>
+mut data := HashMap {} as HashMap<str, str>
+
+struct User:
+    pub name: str = ""
+    pub age: int = 0
+    pub nick: str? = null
+end
+
+func bulk(text: str): str:
+    ret "$" + str.ByteLen(text) + "\r\n" + text + "\r\n"
+end
+
+func answer(args: Vector<str>): str:
+    name := args.Get(0)
+    key := args.Get(1)
+    if name == "SET":
+        data.Put(key, args.Get(2))
+        ret "+OK\r\n"
+    end
+    if name == "SETEX":
+        data.Put(key, args.Get(3))
+        ret "+OK\r\n"
+    end
+    if key == "user:list":
+        ret "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    end
+    if name == "GET":
+        if not data.Has(key): ret "$-1\r\n" end
+        ret bulk(data.Get(key))
+    end
+    mut found := 0
+    if data.Has(key):
+        found = 1
+    end
+    if name == "DEL" and found == 1:
+        data.Remove(key)
+    end
+    ret ":" + found + "\r\n"
+end
+
+@leak "the fake server keeps its requests"
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    c := tcp.Accept(srv)
+    until true:
+        request := tcp.Read(c, 65536)
+        if request.Len() == 0: break end
+        lines := str.Split(request, "\r\n")
+        mut args := Vector {} as Vector<str>
+        mut i := 2
+        until i < lines.Len():
+            args.Push(lines.Get(i))
+            i += 2
+        end
+        seen.Push(str.Join(args, " "))
+        tcp.Write(c, answer(args))
+    end
+    tcp.Close(c)
+    tcp.CloseServer(srv)
+end
+
+func show(u: User?):
+    if u.IsNone():
+        println "none"
+        ret
+    end
+    v := u.Unwrap()
+    println v.name, v.age, v.nick.UnwrapOr("-")
+end
+
+func run(client: redis.Client) throw:
+    users := redis.NewStore<str, User>(client, "user")
+    try users.Put("7", User { name = "Ann", age = 30, nick = "an" })
+    show(try users.Get("7"))
+    show(try users.Get("8"))
+    println try users.Has("7"), try users.Delete("7"), try users.Delete("7")
+    try users.Put("a:b%", User { name = "colon" })
+    println try users.Key("a:b%")
+    numbers := redis.NewStore<u64, User>(client, "n")
+    try numbers.PutFor(18446744073709551615 as u64, User { name = "big" }, 60)
+    show(try numbers.Get(18446744073709551615 as u64))
+    try:
+        try numbers.PutFor(1 as u64, User {}, 0)
+    catch e:
+        println e.message
+    end
+    try:
+        _e := try users.Get("")
+    catch e:
+        println e.message, " ", e.kind == ErrorKind.InvalidArgument
+    end
+    try:
+        _l := try users.Get("list")
+    catch e:
+        println e.kind == ErrorKind.TypeMismatch, " ", e.message
+    end
+    data.Put("user:bad", "{")
+    try:
+        _b := try users.Get("bad")
+    catch _x:
+        println "bad json refused"
+    end
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    client := redis.Connect("127.0.0.1", PORT)
+    try:
+        try run(client)
+    catch e:
+        println "failed:", e.message
+    end
+    redis.Close(client)
+    join(t)
+    each command in seen:
+        println command
+    end
+    nobody := redis.NewStore<str, User>(redis.Client {}, "user")
+    try:
+        _n := try nobody.Get("1")
+    catch e:
+        println e.message, " ", e.kind == ErrorKind.Unavailable
+    end
+end

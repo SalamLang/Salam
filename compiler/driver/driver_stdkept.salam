@@ -1,0 +1,188 @@
+package driver
+
+import mem
+import os
+import str
+
+include lg "../logger.salam"
+include pth "../sal_path.salam"
+include lv "../llvmgen/llvmgen.salam"
+include sm "../semantic/semantic.salam"
+
+mut g_ns_noting := false
+mut g_ns_note := NsNote {}
+mut g_kept_std_off := false
+mut g_kept_std_failed := false
+
+struct NsNote:
+    pub good: bool = false
+    pub defines: Vector<str> = Vector {}
+    pub shared: Vector<str> = Vector {}
+    pub extra: str = ""
+end
+
+func kept_std_dir(): str:
+    dir := pkg_cache_dir()
+    ret str.Len(dir) == 0 ? "" : pth.PathJoin(dir, "std-kept")
+end
+
+func kept_std_open(lgr: lg.Logger, opt &: Dr, o: lv.Options, warm: bool):
+    again := g_kept_std_off
+    g_kept_std_off = false
+    g_kept_std_failed = false
+    lv.StdKeptUse("", "", false)
+    if warm or not opt.ssr_server or not o.mark_units or not unit_cache_native(opt) or opt.force or
+        opt.keep_temp or g_warm_forked or str.Len(g_warm_note) > 0 or str.Len(
+            ready_making()
+        ) > 0:
+        ret
+    end
+    each own in opt.inputs:
+        if sm.IsStdSource(own) or sm.IsStdSource(os.RealPath(own)):
+            ret
+        end
+    end
+    self_id := compiler_identity()
+    dir := kept_std_dir()
+    if str.Len(self_id) == 0 or str.Len(dir) == 0:
+        ret
+    end
+    mut triple := o.target_triple
+    if str.Len(triple) == 0:
+        triple = native_link_triple()
+    end
+    seed := unit_cache_seed(lgr, opt, o, triple, self_id)
+    if str.Len(seed) > 0:
+        lv.StdKeptUse(dir, seed + pkg_cache_dir(), again)
+    end
+end
+
+func kept_std_fail(lgr: lg.Logger, why: str):
+    lv.StdKeptMiss(why)
+    g_kept_std_failed = true
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        "kept std code does not fit (" + lv.StdKeptNow().miss + "), building again without it"
+    )
+end
+
+func kept_std_lambda(m &: NsModule, id: int, note &: NsNote):
+    e := m.ents.Get(id)
+    of := ns_lambda_of(e.name)
+    ty := "%lam." + str.Substr(e.name, 14, str.Len(e.name) - 14)
+    defer mem.Free(ty as void*)
+    if str.Equals(of, e.name) or not m.syms.Has(of) or not m.types.Has(ty):
+        ret
+    end
+    f := m.ents.Get(m.syms.Get(of))
+    if f.kind != NS_DEFINE or f.unit == 0:
+        ret
+    end
+    mut none := HashMap {} as HashMap<str, str>
+    defer none.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    t := m.ents.Get(m.types.Get(ty))
+    bp := ns_bytes(m)
+    after := ns_find_byte(bp, t.from, t.stop, 61)
+    note.good = note.good and after > 0 and ns_find_byte(bp, after, t.stop, 37) < 0
+    ns_put_range(m, b, t.from, t.stop, none)
+    str.BufAppendChar(b, 10)
+    ns_put_range(m, b, e.from, e.stop, none)
+    str.BufAppendChar(b, 10)
+    if str.Len(f.src) > 0:
+        str.BufAppend(b, "; salam-unit " + f.src + "\n")
+    end
+    from := ns_linkage_end(bp, f.from + 7, f.stop)
+    str.BufAppend(b, "define internal ")
+    ns_put_range(m, b, from, ns_find_byte(bp, from, f.stop, 64), none)
+    str.BufAppend(b, ns_shown(m, f.name) + "() {\nentry:\n  unreachable\n}\n\n")
+    note.extra = note.extra + str.BufStr(b)
+end
+
+func kept_std_note(m &: NsModule):
+    if not g_ns_noting:
+        ret
+    end
+    mut note := NsNote { good = true }
+    repeat m.ents.Len() in i:
+        e := m.ents.Get(i)
+        if e.kind == NS_DEFINE and e.unit != 0:
+            note.good = note.good and (str.Len(e.src) == 0 or sm.IsStdSource(e.src))
+            note.defines.Push(ns_shown(m, e.name).Copy())
+        else e.shared and e.unit == 0 and e.kind != NS_DECLARE:
+            note.shared.Push(ns_shown(m, e.name).Copy())
+            kept_std_lambda(m, i, note)
+        end
+    end
+    g_ns_note = note
+end
+
+func kept_std_split(opt &: Dr, ll_src: str, root &: NsUnit, why &: str): bool:
+    k := lv.StdKeptNow()
+    if str.Len(k.miss) > 0:
+        why = k.miss
+        ret false
+    end
+    text := ll_src + k.extra
+    mut m := NsModule { text = text, n = str.ByteLen(text) }
+    if not ns_parse(m, 0):
+        why = "text"
+        ret false
+    end
+    ns_assign_units(m, opt, 0)
+    ns_collect_refs(m, 0)
+    ns_name_lambdas(m, 0)
+    mut shown := HashMap {} as HashMap<str, int>
+    defer shown.Free()
+    repeat m.ents.Len() in i:
+        e := m.ents.Get(i)
+        if e.kind == NS_DEFINE and e.unit != 0:
+            if not k.defines.Has(ns_shown(m, e.name)):
+                why = ns_shown(m, e.name)
+                ret false
+            end
+        else e.kind == NS_DEFINE or e.kind == NS_GLOBAL:
+            shown.Put(ns_shown(m, e.name), i)
+        end
+    end
+    each name in k.shared:
+        if not shown.Has(name):
+            why = name
+            ret false
+        end
+        ns_mark_shared(m, shown.Get(name))
+    end
+    mut ok := false
+    root = ns_unit_make(m, 0, ok)
+    if not ok or m.types_clash:
+        why = "types"
+        ret false
+    end
+    ret true
+end
+
+func kept_std_store(keys: Vector<str>, pc: PkgCache):
+    k := lv.StdKeptNow()
+    if str.Len(k.key) == 0 or k.hit or not g_ns_note.good:
+        ret
+    end
+    mut objects := Vector {} as Vector<str>
+    defer objects.Free()
+    each key in keys:
+        if str.Len(key) == 0:
+            ret
+        end
+        objects.Push(pkg_entry_path(pc, key) + ".o")
+    end
+    dir := kept_std_dir()
+    if os.MkdirAll(dir) != 0:
+        ret
+    end
+    file := pth.PathJoin(dir, k.key + ".o")
+    part := file + pkg_temp_suffix()
+    text := lv.StdKeptText(k, objects, g_ns_note.defines, g_ns_note.shared, g_ns_note.extra)
+    pkg_publish(part, file, os.WriteFile(part, text) >= 0)
+end

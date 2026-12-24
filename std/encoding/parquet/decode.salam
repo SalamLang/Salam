@@ -1,0 +1,355 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import math
+import compress
+
+func _hybrid(p: u8*, from: i64, stop: i64, width: int, count: int, out: int*): i64:
+    if width < 0 or width > 32: ret -1 end
+    mut r := _Tr { p = p, n = stop, pos = from }
+    bytes := (width + 7) / 8
+    mask := ((1 as u64) << width) - 1
+    mut done := 0
+    until done < count:
+        head := _tr_uvar(r)
+        if r.bad: ret -1 end
+        if (head & 1) == 0 as u64:
+            run := head >> 1
+            if run == 0 as u64 or r.pos + (bytes as i64) > stop: ret -1 end
+            mut v := 0 as u64
+            repeat bytes in i:
+                v |= (p[r.pos + (i as i64)] as u64) << (8 * i)
+            end
+            r.pos += bytes as i64
+            left := count - done
+            take := run > left as u64 ? left : run as int
+            word := (v & mask) as int
+            repeat take in i:
+                out[done + i] = word
+            end
+            done += take
+        else:
+            groups := head >> 1
+            left := count - done
+            if groups == 0 as u64 or groups > 268435455 as u64: ret -1 end
+            total := groups * 8
+            take := total > left as u64 ? left : total as int
+            need := ((take as i64) * (width as i64) + 7) / 8
+            if r.pos + need > stop: ret -1 end
+            mut acc := 0 as u64
+            mut have := 0
+            mut at := r.pos
+            repeat take in i:
+                until have < width:
+                    acc |= (p[at] as u64) << have
+                    at++
+                    have += 8
+                end
+                out[done + i] = (acc & mask) as int
+                acc >>= width as u64
+                have -= width
+            end
+            full := (groups as i64) * (width as i64)
+            r.pos = r.pos + full > stop ? stop : r.pos + full
+            done += take
+        end
+    end
+    ret r.pos
+end
+
+func _packed_msb(p: u8*, from: i64, stop: i64, width: int, count: int, out: int*): i64:
+    need := ((count as i64) * (width as i64) + 7) / 8
+    if from + need > stop: ret -1 end
+    mut bit := 0 as i64
+    repeat count in i:
+        mut v := 0
+        repeat width:
+            v = (v << 1) | (((p[from + bit / 8] as int) >> (7 - (bit % 8) as int)) & 1)
+            bit++
+        end
+        out[i] = v
+    end
+    ret from + need
+end
+
+func _unpack_wide(p: u8*, bit: i64, width: int): u64:
+    mut v := 0 as u64
+    mut got := 0
+    mut at := bit / 8
+    mut skip := (bit % 8) as int
+    until got < width:
+        v |= ((p[at] as u64) >> skip) << got
+        got += 8 - skip
+        skip = 0
+        at++
+    end
+    if width < 64: v &= ((1 as u64) << width) - 1 end
+    ret v
+end
+
+func _delta_ints(p: u8*, from: i64, stop: i64, count: int, narrow: bool, out: i64*): i64:
+    mut r := _Tr { p = p, n = stop, pos = from }
+    block := _tr_uvar(r)
+    minis := _tr_uvar(r)
+    total := _tr_uvar(r)
+    first := _tr_zigzag(r)
+    if r.bad or total != count as u64: ret -1 end
+    if block == 0 as u64 or block > 1048576 as u64 or minis == 0 as u64: ret -1 end
+    if minis > block or block % minis != 0 as u64: ret -1 end
+    per := (block / minis) as int
+    if per % 8 != 0: ret -1 end
+    if count == 0: ret r.pos end
+    mut last := first as u64
+    out[0] = first
+    mut done := 1
+    until done < count:
+        low := _tr_zigzag(r) as u64
+        widths := r.pos
+        r.pos += minis as i64
+        if r.bad or r.pos > stop: ret -1 end
+        mut m := 0
+        until m < minis as int and done < count:
+            width := p[widths + (m as i64)] as int
+            size := (per as i64) * (width as i64) / 8
+            if width > 64 or r.pos + size > stop: ret -1 end
+            take := count - done < per ? count - done : per
+            base := r.pos * 8
+            repeat take in i:
+                if width == 0:
+                    last += low
+                else:
+                    last += low + _unpack_wide(p, base + (i as i64) * (width as i64), width)
+                end
+                out[done + i] = last as i64
+            end
+            done += take
+            r.pos += size
+            m++
+        end
+    end
+    if narrow:
+        repeat count in i:
+            v := out[i] & 4294967295
+            out[i] = v >= 2147483648 ? v - 4294967296 : v
+        end
+    end
+    ret r.pos
+end
+
+func _delta_lengths(p: u8*, from: i64, stop: i64, count: int, out &: _Vals): bool:
+    lens := mem.MustAllocate(((count + 1) * 8) as u64) as i64*
+    defer mem.Free(lens as void*)
+    mut at := _delta_ints(p, from, stop, count, false, lens)
+    if at < 0: ret false end
+    repeat count in i:
+        size := lens[i]
+        if size < 0 or size > stop - at: ret false end
+        _vals_bytes(out, _add(p as void*, at), size)
+        at += size
+    end
+    ret true
+end
+
+func _delta_strings(p: u8*, from: i64, stop: i64, count: int, limit: i64, out &: _Vals): bool:
+    prefix := mem.MustAllocate(((count + 1) * 8) as u64) as i64*
+    defer mem.Free(prefix as void*)
+    at := _delta_ints(p, from, stop, count, false, prefix)
+    if at < 0: ret false end
+    mut tails := _Vals { kind = _K_BYTES }
+    defer _vals_free(tails)
+    if not _delta_lengths(p, at, stop, count, tails): ret false end
+    mut prev := 0 as i64
+    mut have := 0 as i64
+    mut made := 0 as i64
+    repeat count in i:
+        keep := prefix[i]
+        size := tails.offs[i + 1] - tails.offs[i]
+        if keep < 0 or keep > have: ret false end
+        made += keep + size
+        if made > limit: ret false end
+        _vals_reserve(out, 1)
+        _vals_room(out, keep + size)
+        start := out.len
+        if keep > 0:
+            mem.Copy(_add(out.buf as void*, start), _add(out.buf as void*, prev), keep as u64)
+        end
+        if size > 0:
+            mem.Copy(
+                _add(out.buf as void*, start + keep),
+                _add(tails.buf as void*, tails.offs[i]),
+                size as u64
+            )
+        end
+        out.len += keep + size
+        out.n++
+        out.offs[out.n] = out.len
+        prev = start
+        have = keep + size
+    end
+    ret true
+end
+
+func _unsplit(p: u8*, from: i64, count: int, width: int): u8*:
+    out := mem.MustAllocate(((count as i64) * (width as i64) + 1) as u64) as u8*
+    repeat width in k:
+        base := from + (k as i64) * (count as i64)
+        repeat count in i:
+            out[(i as i64) * (width as i64) + (k as i64)] = p[base + (i as i64)]
+        end
+    end
+    ret out
+end
+
+func _half(bits: int): f64:
+    sign := (bits >> 15) != 0 ? -1.0 : 1.0
+    power := (bits >> 10) & 31
+    part := (bits & 1023) as f64
+    if power == 0: ret sign * part / 16777216.0 end
+    if power == 31:
+        if part != 0.0: ret math.NaN() end
+        ret sign * math.Inf()
+    end
+    mut scale := 1.0 / 32768.0
+    repeat power: scale *= 2.0 end
+    ret sign * (1.0 + part / 1024.0) * scale
+end
+
+func _int96(p: u8*, at: i64): i64:
+    nanos := _i64(p, at) as u64
+    days := (_i32(p, at + 8) - 2440588) as u64
+    ret (days * (86400000000000 as u64) + nanos) as i64
+end
+
+func _lz4_block(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
+    ok = false
+    if size as i64 > (n as i64) * 255 + 64: ret compress.NewByteBuf() end
+    mut out := compress.NewByteBufCap(size + 1)
+    dst := out.data as u8*
+    mut at := 0
+    mut len := 0
+    until at < n:
+        token := p[at] as int
+        at++
+        mut lits := (token >> 4) as i64
+        if lits == 15:
+            mut more := true
+            until more:
+                if at >= n: ret out end
+                lits += p[at] as i64
+                more = p[at] == 255 as u8
+                at++
+            end
+        end
+        if lits > (n - at) as i64 or lits > (size - len) as i64: ret out end
+        if lits > 0:
+            mem.Copy(_add(dst as void*, len as i64), _add(p as void*, at as i64), lits as u64)
+        end
+        at += lits as int
+        len += lits as int
+        if at >= n: break end
+        if at + 2 > n: ret out end
+        offset := (p[at] as int) | ((p[at + 1] as int) << 8)
+        at += 2
+        mut count := ((token & 15) + 4) as i64
+        if count == 19:
+            mut more := true
+            until more:
+                if at >= n: ret out end
+                count += p[at] as i64
+                more = p[at] == 255 as u8
+                at++
+            end
+        end
+        if offset == 0 or offset > len or count > (size - len) as i64: ret out end
+        from := len - offset
+        repeat count as int in i:
+            dst[len + i] = dst[from + i]
+        end
+        len += count as int
+    end
+    out.len = len
+    ok = len == size
+    ret out
+end
+
+func _be32(p: u8*, at: int): i64:
+    ret ((p[at] as i64) << 24) | ((p[at + 1] as i64) << 16) | ((p[at + 2] as i64) << 8) | (p[at +
+        3] as i64)
+end
+
+func _lz4_framed(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
+    mut out := compress.NewByteBuf()
+    mut at := 0
+    ok = true
+    until ok and at + 8 <= n:
+        want := _be32(p, at)
+        have := _be32(p, at + 4)
+        at += 8
+        if have > (n - at) as i64 or want > (size - out.len) as i64:
+            ok = false
+        else:
+            mut part := _lz4_block(_add(p as void*, at as i64) as u8*, have as int, want as int, ok)
+            compress.BufPushBuf(out, part)
+            compress.BufFree(part)
+            at += have as int
+        end
+    end
+    if ok and at == n and out.len == size: ret out end
+    compress.BufFree(out)
+    ret _lz4_block(p, n, size, ok)
+end
+
+func _unpack(codec: int, p: u8*, n: int, size: int): compress.ByteBuf throw:
+    if size == 0: ret compress.NewByteBuf() end
+    mut ok := false
+    mut out := compress.NewByteBuf()
+    switch codec:
+        _C_SNAPPY:
+            out = compress.SnappyDecompressMax(p as void*, n, size, ok)
+            break
+        end
+        _C_GZIP:
+            out = compress.GzipDecompressMax(p as void*, n, size, ok)
+            break
+        end
+        _C_BROTLI:
+            out = compress.BrotliDecompressMax(p as void*, n, size, ok)
+            break
+        end
+        _C_ZSTD:
+            out = compress.ZstdDecompressMax(p as void*, n, size, ok)
+            break
+        end
+        _C_LZ4:
+            out = _lz4_framed(p, n, size, ok)
+            break
+        end
+        _C_LZ4_RAW:
+            out = _lz4_block(p, n, size, ok)
+            break
+        end
+        else:
+            throw _fail(
+                ErrorKind.Unsupported, "unsupported compression codec " + codec, "parquet.codec"
+            ).OwnMessage()
+        end
+    end
+    if not ok or out.len != size:
+        compress.BufFree(out)
+        throw _corrupt("a page does not decompress")
+    end
+    ret out
+end

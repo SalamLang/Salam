@@ -408,6 +408,8 @@ In such a project `salam new model Order` writes `models/order.salam` with a tab
 
 A NOT NULL column added to an existing table needs a default. A rename needs `was(new, "old")`. A column with no field is kept unless you pass `--allow-drop` (a NOT NULL one with no default stops the command until you do, or write `was`), and a table with no model is kept unless you name it with `--drop-table=NAME`. A change that cannot be written safely, such as text turned into a number on SQLite, or another primary key, is refused and you write that step yourself.
 
+When the default of a field changes, `diff` writes the new one (on SQLite by rebuilding the table). It compares values, so a hand written `'18'` matches `18`, and it leaves alone what it cannot compare, such as `CURRENT_TIMESTAMP`. A column with no default does not get `0`, `false` or `""`. A field with no default never removes a default: `diff` says that it is kept.
+
 ## Moving an old backend: salam fix --structure {#fix}
 
 A backend written with `router.Get(r, "/x/:id", h)` and `os.Env` can move into the new shape mechanically:

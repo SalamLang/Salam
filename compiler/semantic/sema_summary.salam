@@ -1626,6 +1626,40 @@ func su_grown_local(
     ret ok
 end
 
+func su_copies_all(s &: Sema, fnid: int): bool:
+    fi := su_fn_idx(s, fnid)
+    ret g_sm_strict != 0 and fi >= 0 and not of_std(s.own_file.Get(fi))
+end
+
+func su_lit_empty(a &: at.Ast, e: int): bool:
+    ret su_str_lit(a, e) and str.Len(at.At(a, e).value_str) == 0
+end
+
+func su_full_arms(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    if su_str_lit(a, e):
+        ret not su_lit_empty(a, e)
+    end
+    if sf_owned_expr(s, a, body, e, 0):
+        ret true
+    end
+    if at.KindOf(a, e) == at.AST_TERNARY:
+        ret su_full_arms(s, a, body, at.At(a, e).b) and su_full_arms(s, a, body, at.At(a, e).c)
+    end
+    if at.KindOf(a, e) != at.AST_MATCH:
+        ret false
+    end
+    mut ys := Vector {} as Vector<int>
+    mut ok := sf_match_yields(a, e, ys)
+    each y in ys:
+        v := at.At(a, y).a
+        if v == 0 or not su_full_arms(s, a, body, v):
+            ok = false
+        end
+    end
+    ys.Free()
+    ret ok
+end
+
 func su_grown_fn(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, lits &: Vector<int>
 ): bool:
@@ -1633,6 +1667,7 @@ func su_grown_fn(
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
     mut ok := true
+    loose := su_copies_all(s, fnid)
     mut some := false
     mut names := Vector {} as Vector<str>
     each r in rets:
@@ -1647,8 +1682,20 @@ func su_grown_fn(
             ok = false
             break
         end
+        if su_str_lit(a, e):
+            if not loose and su_lit_empty(a, e):
+                ok = false
+                break
+            end
+            lits.Push(may_throw ? su_parent(pm, e) : r)
+            continue
+        end
         some = true
         if su_fresh_expr(s, a, pm, body, e, 0):
+            continue
+        end
+        if sf_dupable(s, a, body, e) and (loose or su_full_arms(s, a, body, e)):
+            lits.Push(may_throw ? su_parent(pm, e) : r)
             continue
         end
         if at.KindOf(a, e) != at.AST_IDENTIFIER:
@@ -3043,6 +3090,10 @@ pub func SuGrownDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if su_grown_fn(s, a, pm, fnid, body, lits):
         each l in lits:
             mut lv := at.Get(a, l)
+            if lv.kind != at.AST_ASSIGN and sf_dupable(s, a, body, lv.a):
+                sf_dup_arms(s, a, body, lv.a)
+                continue
+            end
             if lv.kind == at.AST_ASSIGN:
                 lv.b = sf_dup(s, a, lv.b)
             else:

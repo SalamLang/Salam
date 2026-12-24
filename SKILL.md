@@ -2986,8 +2986,7 @@ Handlers still call server funcs directly to change data, and every `load`
 fetches again after that. Calls into `dom`, `web.canvas` or `web.browser`
 belong in `on mount` or a handler, never in the render body of a component
 (W320): a server render has no browser. `salam check` notes W328 for
-`router = "hash"` (it rules out `ssr`) and W327 for an `ssr` project whose
-server funcs have no `[web] server` for a static build.
+`router = "hash"` (it rules out `ssr`).
 
 ```
 main.salam

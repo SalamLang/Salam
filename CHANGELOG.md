@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A `time.DateTime` field of a stored struct is a time column: INTEGER seconds on SQLite, `TIMESTAMPTZ` on PostgreSQL, `DATETIME` holding UTC on MySQL, in whole seconds. `db.orm` rows and `queries/` read and bind it, and `salam migrate diff` writes it.
+- Fixes a `queries/` file failing to build when it reads a column of a validated type.
+- Fixes a build with several `queries/` files that could fail with a false "two queries are named" error (E470), because the compiler read a name it had already freed.
 - `--ownership=strict` frees a local `Vector<str>` together with the new texts put into it when the list is only read afterwards. When that cannot be shown, or for a `HashMap<str, str>`, it asks for `FreeAll()` (E345) instead of leaking in silence.
 - A function that returns a literal on one path and new text on another (`if n == 0: ret "none" end` and then `ret "*".Repeat(n)`) hands out text of its own on every path. Before, that text was never freed, and freeing a list that held such results freed the literal. This covers `cond ? "none" : built`, and functions that `throw`. A returned `""` is not copied, because code that frees by hand often skips empty text.
 - `--ownership=strict` settles who owns the result of a function in user code that returns a parameter, one of its fields, a field of `this` or `""` on one path and new text on another (`if n == 0: ret p.name end` and then `ret "*".Repeat(n)`): the first kind is copied, so the result is always new text and can go into a list that is freed with `FreeAll()`. When the other path returns text that is not copied, such as a global, the new text is E496; before, that leak was accepted.

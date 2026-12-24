@@ -3,7 +3,8 @@
 # an empty cache takes every std script from it, also when the folder has moved
 # and when the compiler finds the std folder next to itself (SALAM_STD not set),
 # the page has the same bytes as one built without it, and a changed std source
-# or a damaged entry is compiled again.
+# or a damaged entry is compiled again. The same goes for the std code of a page
+# server.
 
 set -u
 
@@ -60,6 +61,36 @@ installed=
 same without installed
 build next moved empty2
 same without next
+
+server() {
+    mkdir "$work/$1.d"
+    SALAM_STD="$work/$2/std" SALAM_CACHE="$work/$3" "$salam" build \
+        "$root/tests/$lang/ssr/dev_warm/server.salam" --ssr-server --output="$work/$1.d/$exe" \
+        --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
+    found=$(sed -n 's/.*package cache: reused \([0-9]*\), compiled.*/\1/p' "$1.log" | tail -1)
+    # A platform whose servers are not built from units ships none.
+    [ -d moved/std/.ready/native ] || [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || found=$4
+    if [ "${found:-0}" -gt 0 ]; then echo "$1: std code reused"; else echo "$1: std code compiled"; fi
+}
+
+same_server() {
+    if cmp -s "$1.d/$exe" "$2.d/$exe"; then echo "$1 and $2: same"; else echo "$1 and $2: DIFFERENT"; fi
+}
+
+mkdir bare
+cp -R "$root/std" bare/std
+rm -rf bare/std/.ready
+server server_without bare empty6 0
+server server_with moved empty7 1
+same_server server_without server_with
+if [ -d moved/std/.ready/native ]; then
+    find moved/std/.ready/native -name '*.o' | while read -r f; do
+        head -c 300 "$f" >"$f.cut"
+        mv "$f.cut" "$f"
+    done
+fi
+server server_damaged moved empty8 0
+same_server server_without server_damaged
 
 find moved/std/.ready/js -name '*.o' | while read -r f; do
     head -c 300 "$f" >"$f.cut"

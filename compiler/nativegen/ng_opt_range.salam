@@ -33,6 +33,15 @@ func cond_rel(g &: Ng, c1: int, c2: int): int:
     ret 0
 end
 
+func iv_step_fits(g &: Ng, ty: int, last: i64, step: i64): bool:
+    bits := int_bits(g, ty)
+    if bits < 8 or bits > 64:
+        ret false
+    end
+    top := bits == 64 ? (9223372036854775807 as i64) : ((1 as i64) << ((bits - 1) as i64)) - (1 as i64)
+    ret last <= top - step
+end
+
 func iv_bounds(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): bool:
     if v < 0 or g.v_kind[v] != VK_INS:
         ret false
@@ -70,6 +79,11 @@ func iv_bounds(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
     if body == h or g.b_npred[body] != 1 or not dominates(g, body, blk):
         ret false
     end
+    last := p == CC_SLT ? bhi - (1 as i64) : bhi
+    wide := (1 as i64) << (62 as i64)
+    if last < -wide or last >= wide:
+        ret false
+    end
     mut init := -1
     mut step_ok := false
     repeat 2 in k:
@@ -81,9 +95,9 @@ func iv_bounds(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
             d := g.v_def[iv]
             if g.i_op[d] == OP_ADD and g.i_a[d] == v and is_cint(g, g.i_b[d]) and
                 g.v_i[g.i_b[d]] > (0 as i64) and g.v_i[g.i_b[d]] < (1048576 as i64) and
-                dominates(g, h, pb) and ((g.i_f[d] & IF_NSW) != 0 or dominates(
+                dominates(g, h, pb) and ((g.i_f[d] & IF_NSW) != 0 or (dominates(
                     g, body, g.i_blk[d]
-                )):
+                ) and iv_step_fits(g, g.v_ty[v], last, g.v_i[g.i_b[d]]))):
                 step_ok = true
             end
         end
@@ -92,8 +106,8 @@ func iv_bounds(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
         ret false
     end
     lo = norm_int(g, g.v_ty[v], g.v_i[init])
-    hi = p == CC_SLT ? bhi - (1 as i64) : bhi
-    ret lo <= hi
+    hi = last
+    ret lo <= hi and lo >= -wide
 end
 
 func phi_range(g &: Ng, v: int, depth: int, lo &: i64, hi &: i64): bool:
@@ -272,7 +286,9 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
     mut lo_b := 0 as i64
     mut hi_b := 0 as i64
     if (op == OP_ADD or op == OP_SUB or op == OP_MUL) and
-        ((g.i_f[d] & IF_NSW) != 0 or (not g.off_bigmul and nsw_fit_bits(g, g.i_ty[d]) > 0)):
+        ((g.i_f[d] & IF_NSW) != 0 or (not g.off_bigmul and nsw_fit_bits(
+            g, g.i_ty[d]
+        ) > 0)):
         if not val_range(
             g, g.i_a[d], blk, depth + 1, lo_a, hi_a
         ) or not val_range(g, g.i_b[d], blk, depth + 1, lo_b, hi_b):
@@ -310,8 +326,9 @@ func val_range(g &: Ng, v: int, blk: int, depth: int, lo &: i64, hi &: i64): boo
             g, g.i_a[d], blk, depth + 1, lo_a, hi_a
         ) or lo_a < (0 as i64):
             left := (int_bits(g, g.i_ty[d]) as i64) - k2
-            if g.off_shrng or g.arch != NG_ARCH_X64 or op != OP_LSHR or is_vec(g, g.i_ty[d]) or left <= (0 as i64) or
-                left >= (40 as i64):
+            if g.off_shrng or g.arch != NG_ARCH_X64 or op != OP_LSHR or is_vec(
+                g, g.i_ty[d]
+            ) or left <= (0 as i64) or left >= (40 as i64):
                 ret false
             end
             lo = 0 as i64

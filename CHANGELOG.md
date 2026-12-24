@@ -464,6 +464,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Release builds of the native backend no longer compute a wrong value in a loop whose counter steps by more than 1 and wraps past the largest value of its type before the loop ends, such as `i := 2147482000`, `until i < 2147483640:` with `i += 100` and a `break` after 40 turns. Debug builds report the overflow, as before.
 - On Windows the build cache was used only when `HOME`, `XDG_CACHE_HOME` or `SALAM_CACHE` was set, which a normal Windows session does not do. It now uses `LOCALAPPDATA`, and a damaged entry is replaced.
 - A page server no longer loses one byte of memory for each request to `/` (`nav.Normalize`).
 - `net.dns` and `net.doh` free the DNS messages they decode, so a program that looks up names for a long time no longer grows. `dns.FreeMessage` and `dns.FreeRecords` free your own. The lists from `LookupTXT`, `LookupHost` and the other lookups own every text, so `FreeAll()` is safe on them; before, `doh.LookupHost` of an IP address put your own text in the list and `FreeAll()` crashed.

@@ -513,6 +513,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_nsw.salam`                                                     | Infers `nsw` on loop counters and range-bounded adds, subtracts and multiplies                                                                                                      |
 | `ng_lftr.salam`                                                    | Ends a loop on a strength-reduced pointer and drops the counter (32-bit targets)                                                                                                    |
 | `ng_lsr.salam`                                                     | Strength-reduces affine array addresses into pointer induction variables                                                                                                            |
+| `ng_pitch.salam`                                                   | Steps a pointer over `p[k * n]` in an inner loop on x86-64                                                                                                                          |
 | `ng_gvn.salam`, `ng_slp.salam`                                     | Value numbering with redundant load elimination, and SLP vectorization                                                                                                              |
 | `ng_isel.salam`                                                    | Instruction selection into machine instructions on virtual registers                                                                                                                |
 | `ng_ra.salam`                                                      | Linear-scan register allocation with lifetime holes, spilling, frame layout                                                                                                         |
@@ -876,8 +877,9 @@ then goes through:
    lane by lane, with no reassociation, so sums, infinities, signed zeros and
    whether the result is a NaN are those of the scalar loop. When two NaNs
    with different payloads meet, which one survives is not guaranteed: the
-   vector loop keeps the operand order of the source, the scalar native loop
-   may swap it in its remainder, and another backend may pick the other one.
+   native backend may swap the operands of an add or a multiplication, both in
+   vector code and in the scalar remainder, and another backend may pick the
+   other one.
    That pays when the terms cost more than the chain of adds, so the other
    float operations and `i64` to `f64` conversions in the loop, a division
    counting as eight, must number at least six on
@@ -1722,7 +1724,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2333,6 +2335,20 @@ only runs for executables that use Salam's own libc and link no other objects.
 
 The inline cost also no longer counts a zero extension of a loaded byte or 16 bit
 value on x86-64, since it takes no instruction there.
+
+## Walking a column
+
+`p[k * n]` with a fixed `n` reads a column of a matrix. Strength reduction left
+it alone because a single multiplication was counted as cheap, so an unrolled
+loop did one per element. `pitch_try` in `ng_pitch.salam` steps a pointer by
+`n * step` elements instead, and `p[(k + 1) * n]` becomes `[q + n*8]`. It only
+runs on x86-64, in an innermost loop whose counter starts at a constant, when
+every such product is used for addresses with the same `p` and `n`
+(`SALAM_NG_OFF=pitch`).
+
+`vcomm` swaps the operands of a vector `fadd` or `fmul` when the second one is
+not needed afterwards and the first one is, which saves a register copy. The
+scalar form already did this.
 
 ## Constant tables in locals
 

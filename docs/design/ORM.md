@@ -509,13 +509,34 @@ batch that adds them.
 
 The language server shows the same errors, including those in `.sql` files,
 which are checked again when a `.salam` file is edited or saved. It reads the
-`.sql` files from disk, so unsaved changes in them are not seen. A query is not
-renamed by the editor: change its `-- name:` line and then the calls. A
-generated row type is named after the query, so renaming `Adults` also renames
-`AdultsRow`: update the places that write that type too. The
-editor also refuses a field rename that would leave the project not building,
-which includes a stored field without `@db`, because its column would change.
-Write such a rename by hand, with `was(...)` and `salam migrate diff`.
+`.sql` files from disk, so unsaved changes in them are not seen.
+
+The editor renames a query: the `-- name:` line, every `queries.X` and every
+`XRow`, in open and closed files of the project. Renaming from `XRow` asks for a
+new name that ends in `Row`. The rename is tried first on a copy of the project,
+and is refused, changing nothing, when:
+
+- the new name is not a query name, starts with `_`, or is taken by another
+  query, row type or struct;
+- a file that uses the queries does not build before the rename or after it, or
+  the copy cannot resolve something outside the project folder;
+- a mention of the old name is left that the editor cannot edit, such as one in
+  a branch that is not compiled;
+- a `.sql` file has unsaved changes. The server asks to be told about open
+  `queries/*.sql` files (dynamic registration). An editor that does not support
+  that shows the server only the saved files, so save `.sql` files first.
+
+A rename also starts on the name in the `-- name:` line of the `.sql` file,
+in an editor that lets the server register rename for those files. Files of the
+project are found by their folder, so a file outside it that includes one of
+them is not checked. The copy holds `.salam`, `.sql`, `.toml`, `.json`,
+`.lock` and `.cfg` files, and at most 40 files that use the queries are checked.
+
+The editor also refuses a field rename that would leave the project not
+building, which includes a stored field without `@db`, because its column would
+change. Adding `was(new, "old")` would not help: the project still does not build
+until `salam migrate diff` has written the migration. Write such a rename by
+hand, with `was(...)` and `salam migrate diff`.
 
 ## 8. Runtime
 

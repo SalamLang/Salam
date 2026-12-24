@@ -1,0 +1,691 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import os
+import mem
+import os.temp
+import filepath
+import encoding.json
+import encoding.value
+import db.sql
+
+include sm "../semantic/semantic.salam"
+include pth "../sal_path.salam"
+
+const QR_MAX_FILES := 4000
+
+const QR_MAX_CHECKED := 40
+
+const QR_ZWNJ := "\xe2\x80\x8c"
+
+mut g_sql_open := Vector {} as Vector<SqlBuffer>
+
+mut g_sql_sync := false
+
+mut g_sql_rename := false
+
+struct SqlBuffer:
+    pub path: str = ""
+    pub text: str = ""
+end
+
+struct QueryHeader:
+    pub file: str = ""
+    pub line: int = 0
+    pub name: str = ""
+end
+
+struct QuerySource:
+    pub rel: str = ""
+    pub uri: str = ""
+    pub text: str = ""
+    pub fresh: str = ""
+    pub edits: int = 0
+end
+
+func note_sql_sync(caps: value.Value):
+    text := obj(caps, "textDocument")
+    g_sql_sync = vbool(obj(text, "synchronization"), "dynamicRegistration")
+    g_sql_rename = g_sql_sync and vbool(obj(text, "rename"), "dynamicRegistration")
+end
+
+func register_sql_sync():
+    if not g_sql_sync:
+        ret
+    end
+    selector := "\"documentSelector\":[{\"scheme\":\"file\",\"pattern\":\"**/queries/*.sql\"}]"
+    mut list := sql_registration("didOpen", selector) + "," + sql_registration(
+        "didChange", selector + ",\"syncKind\":2"
+    ) + "," + sql_registration("didSave", selector) + "," + sql_registration("didClose", selector)
+    if g_sql_rename:
+        list += "," + sql_registration("rename", selector + ",\"prepareProvider\":true")
+    end
+    send_message(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"salam-sql\",\"method\":\"client/registerCapability\"," +
+            "\"params\":{\"registrations\":[" + list + "]}}"
+    )
+end
+
+func sql_registration(name: str, options: str): str:
+    ret "{\"id\":\"salam-sql-" + name + "\",\"method\":\"textDocument/" + name +
+        "\",\"registerOptions\":{" + options + "}}"
+end
+
+func sql_key(uri: str): str:
+    ret filepath.Clean(uri_to_path(uri))
+end
+
+func sql_slot(path: str): int:
+    repeat g_sql_open.Len() in i:
+        if str.Equals(g_sql_open.Get(i).path, path):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func sql_opened(uri: str, text: str):
+    path := sql_key(uri)
+    buffer := SqlBuffer { path = path.Copy(), text = text.Copy() }
+    i := sql_slot(path)
+    if i < 0:
+        g_sql_open.Push(buffer)
+    else:
+        g_sql_open.Set(i, buffer)
+    end
+end
+
+func sql_changed(uri: str, changes: value.Value):
+    i := sql_slot(sql_key(uri))
+    if i < 0 or not value.IsArray(changes):
+        ret
+    end
+    mut buffer := g_sql_open.Get(i)
+    repeat value.ArrayLen(changes) in k:
+        buffer.text = apply_change(buffer.text, value.ArrayGet(changes, k))
+    end
+    g_sql_open.Set(i, buffer)
+end
+
+func sql_closed(uri: str):
+    i := sql_slot(sql_key(uri))
+    if i >= 0:
+        _gone := g_sql_open.RemoveAt(i)
+    end
+end
+
+func qr_msg(en: str, fa: str): str:
+    ret str.Equals(g_messages, "fa") ? fa : en
+end
+
+func qr_norm(s: str): str:
+    ret str.Replace(s, QR_ZWNJ, " ")
+end
+
+func qr_query_name(n: str): bool:
+    if not valid_name(n) or str.StartsWith(n, "_") or str.Contains(n, " "):
+        ret false
+    end
+    each taken in ["db", "orm", "sql", "queries"]:
+        if str.Equals(n, taken):
+            ret false
+        end
+    end
+    mut report := sql.Report {}
+    mut parsed := sql.ParseQueries("-- name: " + n + " :exec\nSELECT 1;\n", report)
+    ok := report.items.Len() == 0 and parsed.Len() == 1
+    sql.FreeReport(report)
+    sql.FreeQueries(parsed)
+    ret ok
+end
+
+func qr_headers(qdir: str, out &: Vector<QueryHeader>): str:
+    each open in g_sql_open:
+        if str.Equals(
+            pth.PathDir(open.path), qdir
+        ) and (not os.Exists(open.path) or not str.Equals(io.ReadFile(open.path), open.text)):
+            ret qr_msg(
+                "save " + pth.PathBase(open.path) + " first, it has unsaved changes",
+                "نخست " + pth.PathBase(open.path) + " را ذخیره کنید، تغییرهای ذخیره نشده دارد"
+            )
+        end
+    end
+    entries := os.ListDir(qdir)
+    defer entries.Free()
+    each e in entries:
+        if not str.EndsWith(e, ".sql"):
+            continue
+        end
+        path := filepath.Clean(pth.PathJoin(qdir, e))
+        lines := str.Split(io.ReadFile(path), "\n")
+        repeat lines.Len() in i:
+            name := query_name_of_header(lines.Get(i))
+            if str.Len(name) > 0:
+                out.Push(QueryHeader { file = path.Copy(), line = i, name = name.Copy() })
+            end
+        end
+        lines.Free()
+        mem.Free(path as void*)
+    end
+    ret ""
+end
+
+func qr_header_at(params: value.Value, path &: str, name &: str, range &: str): bool:
+    uri := vstr(obj(params, "textDocument"), "uri")
+    if not str.EndsWith(uri, ".sql"):
+        ret false
+    end
+    file := sql_key(uri)
+    open := sql_slot(file)
+    lines := str.Split(open < 0 ? io.ReadFile(file) : g_sql_open.Get(open).text.Copy(), "\n")
+    mut line := 0
+    mut ch := 0
+    pos_of(params, line, ch)
+    if line < 0 or line >= lines.Len():
+        ret false
+    end
+    text := lines.Get(line)
+    found := query_name_of_header(text)
+    if str.Len(found) == 0 or not str.EndsWith(pth.PathBase(pth.PathDir(file)), "queries"):
+        ret false
+    end
+    at0 := str.IndexFrom(text, found, str.IndexOf(text, "name:") + 5)
+    if at0 < 0:
+        ret false
+    end
+    c1 := utf16_units(str.Substr(text, 0, at0))
+    c2 := c1 + utf16_units(found)
+    if ch < c1 or ch > c2:
+        ret false
+    end
+    path = file.Copy()
+    name = found.Copy()
+    range = range_json(line, c1, line, c2)
+    ret true
+end
+
+func prepare_header_rename(id: str, params: value.Value):
+    mut path := ""
+    mut name := ""
+    mut range := ""
+    if qr_header_at(params, path, name, range):
+        send_result(id, "{\"range\":" + range + ",\"placeholder\":" + jq(name) + "}")
+    else:
+        send_result(id, "null")
+    end
+end
+
+func rename_header(id: str, params: value.Value, newname: str):
+    mut path := ""
+    mut name := ""
+    mut range := ""
+    if qr_header_at(params, path, name, range):
+        rename_query(id, path, name, false, newname)
+    else:
+        send_result(id, "null")
+    end
+end
+
+func qr_copied(name: str): bool:
+    each ext in [".salam", ".sql", ".toml", ".json", ".lock", ".cfg"]:
+        if str.EndsWith(name, ext):
+            ret true
+        end
+    end
+    ret false
+end
+
+func qr_walk(dir: str, rel: str, depth: int, out &: Vector<str>): bool:
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    mut ok := true
+    each nm in entries:
+        if not ok or str.StartsWith(nm, ".") or str.Equals(nm, "node_modules"):
+            continue
+        end
+        full := pth.PathJoin(dir, nm)
+        sub := str.Len(rel) == 0 ? nm.Copy() : rel + "/" + nm
+        if os.IsDir(full):
+            ok = depth < 12 and qr_walk(full, sub, depth + 1, out)
+        else qr_copied(nm):
+            ok = out.Len() < QR_MAX_FILES
+            out.Push(sub)
+        end
+    end
+    ret ok
+end
+
+func qr_other_project(root: str, rel: str): bool:
+    mut dir := pth.PathDir(rel)
+    until str.Len(dir) > 0 and not str.Equals(dir, "."):
+        if os.Exists(pth.PathJoin(pth.PathJoin(root, dir), "salam.toml")):
+            ret true
+        end
+        up := pth.PathDir(dir)
+        if str.Equals(up, dir):
+            break
+        end
+        dir = up
+    end
+    ret false
+end
+
+func qr_relevant(text: str, old: str, new: str): bool:
+    if str.Contains(text, "queries") or str.Contains(text, "پرسمان"):
+        ret true
+    end
+    each name in [old, old + "Row", new, new + "Row"]:
+        if rn_mentions(text, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func qr_aliases(lines: Vector<str>, out &: Vector<str>):
+    out.Push("queries")
+    out.Push("پرسمان ها")
+    each line in lines:
+        t := str.Trim(qr_norm(line))
+        if not str.StartsWith(t, "import ") and not str.StartsWith(t, "واردسازی "):
+            continue
+        end
+        if not str.Contains(t, "queries") and not str.Contains(t, "پرسمان"):
+            continue
+        end
+        words := str.Fields(t)
+        if words.Len() > 2:
+            out.Push(words.Get(words.Len() - 1).Copy())
+        end
+    end
+end
+
+func qr_leftover(text: str, old: str): int:
+    lines := code_lines(text)
+    defer lines.Free()
+    mut aliases := Vector {} as Vector<str>
+    defer aliases.Free()
+    qr_aliases(lines, aliases)
+    member := "." + old
+    repeat lines.Len() in i:
+        line := qr_norm(lines.Get(i))
+        if rn_mentions(line, old + "Row"):
+            ret i + 1
+        end
+        mut from := 0
+        until from < str.Len(line):
+            hit := str.IndexFrom(line, member, from)
+            if hit < 0:
+                break
+            end
+            stop := hit + str.Len(member)
+            from = stop
+            if stop < str.Len(line) and is_ident_byte(byte_at(line, stop)):
+                continue
+            end
+            head := str.TrimRight(str.Substr(line, 0, hit))
+            each alias in aliases:
+                if str.EndsWith(head, alias):
+                    ret i + 1
+                end
+            end
+        end
+    end
+    ret 0
+end
+
+func qr_problem(snap: value.Value, rel: str, tmp: str, root: str): str:
+    if value.IsNull(snap):
+        ret rel + ": " + qr_msg("could not be analyzed", "تحلیل نشد")
+    end
+    diags := obj(snap, "diags")
+    if value.IsArray(diags):
+        repeat value.ArrayLen(diags) in i:
+            dv := value.ArrayGet(diags, i)
+            if vint(dv, "severity", 1) == 1:
+                ret rel + ": " + str.Replace(vstr(dv, "message"), tmp, root)
+            end
+        end
+    end
+    files := obj(snap, "sql")
+    if value.IsArray(files):
+        repeat value.ArrayLen(files) in i:
+            entry := value.ArrayGet(files, i)
+            found := obj(entry, "diags")
+            if not value.IsArray(found):
+                continue
+            end
+            repeat value.ArrayLen(found) in k:
+                dv := value.ArrayGet(found, k)
+                if vint(dv, "severity", 1) == 1:
+                    ret str.Replace(
+                        vstr(entry, "path"), tmp, root
+                    ) + ": " + str.Replace(vstr(dv, "message"), tmp, root)
+                end
+            end
+        end
+    end
+    ret ""
+end
+
+func qr_names_query(dv: value.Value, sqlfile: str, name: str): bool:
+    if not str.Equals(filepath.Clean(vstr(dv, "file")), sqlfile):
+        ret false
+    end
+    kind := vint(dv, "kind", 0)
+    ret (kind == sm.SYM_FUNC and str.Equals(
+        vstr(dv, "name"), name
+    )) or (kind == sm.SYM_STRUCT and str.Equals(
+        vstr(dv, "name"), name + "Row"
+    ))
+end
+
+func qr_edits(
+    snap: value.Value,
+    uri: str,
+    text: str,
+    sqlfile: str,
+    old: str,
+    new: str,
+    edits &: Vector<RnEdit>
+): bool:
+    decls := obj(snap, "decls")
+    refs := obj(snap, "refs")
+    if not value.IsArray(decls) or not value.IsArray(refs):
+        ret true
+    end
+    mut seen := HashMap {} as HashMap<str, bool>
+    defer seen.Free()
+    mut li := line_index(text)
+    mut ok := true
+    repeat value.ArrayLen(refs) in i:
+        rv := value.ArrayGet(refs, i)
+        k := vint(rv, "d", -1)
+        if k < 0 or k >= value.ArrayLen(decls):
+            continue
+        end
+        dv := value.ArrayGet(decls, k)
+        if not qr_names_query(dv, sqlfile, old):
+            continue
+        end
+        r := obj(rv, "r")
+        line := arr_int(r, 0)
+        ch := arr_int(r, 1)
+        eline := arr_int(r, 2)
+        ech := arr_int(r, 3)
+        b := li_offset(li, line, ch)
+        e := li_offset(li, eline, ech)
+        name := vstr(dv, "name")
+        if line != eline or e <= b or not str.Equals(qr_norm(str.Substr(text, b, e - b)), name):
+            ok = false
+            break
+        end
+        key := str.FromInt(line as i64) + ":" + str.FromInt(ch as i64)
+        if seen.Has(key):
+            continue
+        end
+        seen.Put(key, true)
+        mut change := RnEdit {
+            uri = uri.Copy(),
+            line = line,
+            ch = ch,
+            ech = ech
+        }
+        change.text = vint(dv, "kind", 0) == sm.SYM_STRUCT ? new + "Row" : new.Copy()
+        edits.Push(change)
+    end
+    li_free(li)
+    ret ok
+end
+
+func qr_analyze(path: str, text: str): value.Value:
+    mut d := Doc {}
+    d.path = path
+    d.uri = path_to_uri(path)
+    d.text = text
+    ret rf_worker(d, "")
+end
+
+func qr_header_edit(
+    header: QueryHeader, new: str, fresh &: str, edit &: str
+): bool:
+    mut lines := str.Split(io.ReadFile(header.file), "\n")
+    defer lines.Free()
+    if header.line >= lines.Len():
+        ret false
+    end
+    line := lines.Get(header.line)
+    at0 := str.IndexFrom(line, header.name, str.IndexOf(line, "name:") + 5)
+    if at0 < 0:
+        ret false
+    end
+    after := at0 + str.Len(header.name)
+    changed := str.Substr(line, 0, at0) + new + str.Substr(line, after, str.Len(line) - after)
+    c1 := utf16_units(str.Substr(line, 0, at0))
+    edit = "{\"range\":" + range_json(
+        header.line, c1, header.line, c1 + utf16_units(header.name)
+    ) + ",\"newText\":" + jq(new) + "}"
+    lines.Set(header.line, changed)
+    fresh = str.Join(lines, "\n")
+    ret true
+end
+
+func qr_open_doc(path: str): int:
+    repeat g_docs.Len() in i:
+        d := g_docs.Get(i)
+        if d.open and str.Equals(filepath.Clean(d.path), path):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func qr_uri(held: int, path: str): str:
+    ret held < 0 ? path_to_uri(path) : g_docs.Get(held).uri.Copy()
+end
+
+func qr_run(sqlpath: str, old: str, new: str, tmp: str, changes &: str): str:
+    qdir := pth.PathDir(sqlpath)
+    root := pth.PathDir(qdir)
+    mut headers := Vector {} as Vector<QueryHeader>
+    defer headers.Free()
+    unsaved := qr_headers(qdir, headers)
+    if str.Len(unsaved) > 0:
+        ret unsaved
+    end
+    mut header := QueryHeader {}
+    mut defined := 0
+    each h in headers:
+        if str.Equals(h.name, old):
+            header = h
+            defined++
+        else str.Equals(h.name, new) or str.Equals(
+            h.name, new + "Row"
+        ) or str.Equals(h.name + "Row", new):
+            ret qr_msg(
+                "it clashes with the query '" + h.name + "' or its row type",
+                "با پرسمان '" + h.name + "' یا نوع سطر آن برخورد دارد"
+            )
+        end
+    end
+    if defined != 1:
+        ret qr_msg(
+            "the '-- name:' line of '" + old + "' is not found exactly once",
+            "خط '-- name:' برای '" + old + "' دقیقا یک بار پیدا نشد"
+        )
+    end
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    if not os.Exists(pth.PathJoin(root, "salam.toml")) or not qr_walk(root, "", 0, files):
+        ret qr_msg(
+            "the project is too large to check, or has no salam.toml",
+            "پروژه برای بررسی بیش از اندازه بزرگ است یا salam.toml ندارد"
+        )
+    end
+    mut sources := Vector {} as Vector<QuerySource>
+    defer sources.Free()
+    each rel in files:
+        path := filepath.Clean(pth.PathJoin(root, rel))
+        held := qr_open_doc(path)
+        text := held < 0 ? io.ReadFile(path) : g_docs.Get(held).text.Copy()
+        copy := pth.PathJoin(tmp, rel)
+        if os.MkdirAll(pth.PathDir(copy)) < 0 or io.WriteFile(copy, text) < 0:
+            ret qr_msg("the project could not be copied", "پروژه رونوشت نشد")
+        end
+        if str.EndsWith(rel, ".salam") and qr_relevant(
+            text, old, new
+        ) and not qr_other_project(root, rel):
+            sources.Push(
+                QuerySource { rel = rel.Copy(), uri = qr_uri(held, path), text = text.Copy() }
+            )
+        end
+    end
+    if sources.Len() > QR_MAX_CHECKED:
+        ret qr_msg(
+            "too many files use the queries to check them all",
+            "فایل هایی که از پرسمان ها استفاده می کنند برای بررسی بسیار زیادند"
+        )
+    end
+    sqlcopy := filepath.Clean(pth.PathJoin(tmp, pth.PathJoin("queries", pth.PathBase(header.file))))
+    mut edits := Vector {} as Vector<RnEdit>
+    defer edits.Free()
+    repeat sources.Len() in n:
+        mut s := sources.Get(n)
+        copy := pth.PathJoin(tmp, s.rel)
+        snap := qr_analyze(copy, s.text)
+        failed := qr_problem(snap, s.rel, tmp, root)
+        if str.Len(failed) > 0:
+            real := filepath.Clean(pth.PathJoin(root, s.rel))
+            broken := str.Len(qr_problem(qr_analyze(real, s.text), s.rel, tmp, root)) > 0
+            head := broken ? qr_msg("fix this first, ", "نخست این را درست کنید، ") : qr_msg(
+                "a copy of the project does not build, it may use files outside its folder, ",
+                "رونوشت پروژه ساخته نمی شود، شاید از فایل های بیرون پوشه خود استفاده می کند، "
+            )
+            ret head + failed
+        end
+        before := edits.Len()
+        if not qr_edits(snap, s.uri, s.text, sqlcopy, old, new, edits):
+            ret s.rel + ": " + qr_msg(
+                "a use is not written as the query name", "یک کاربرد با نام پرسمان نوشته نشده است"
+            )
+        end
+        s.edits = edits.Len() - before
+        s.fresh = rn_apply(s.text, s.uri, edits)
+        left := qr_leftover(s.fresh, old)
+        if left > 0:
+            ret s.rel + ":" + str.FromInt(left as i64) + ": " + qr_msg(
+                "this mention of the old name cannot be edited safely",
+                "این اشاره به نام قدیمی را نمی توان با اطمینان ویرایش کرد"
+            )
+        end
+        sources.Set(n, s)
+    end
+    mut fresh_sql := ""
+    mut header_edit := ""
+    if not qr_header_edit(header, new, fresh_sql, header_edit):
+        ret qr_msg("the '-- name:' line has changed", "خط '-- name:' عوض شده است")
+    end
+    if io.WriteFile(sqlcopy, fresh_sql) < 0:
+        ret qr_msg("the project could not be copied", "پروژه رونوشت نشد")
+    end
+    each s in sources:
+        if io.WriteFile(pth.PathJoin(tmp, s.rel), s.fresh) < 0:
+            ret qr_msg("the project could not be copied", "پروژه رونوشت نشد")
+        end
+    end
+    each s in sources:
+        snap := qr_analyze(pth.PathJoin(tmp, s.rel), s.fresh)
+        failed := qr_problem(snap, s.rel, tmp, root)
+        if str.Len(failed) > 0:
+            ret failed
+        end
+        mut again := Vector {} as Vector<RnEdit>
+        same := qr_edits(
+            snap, s.uri, s.fresh, sqlcopy, new, new, again
+        ) and again.Len() == s.edits
+        again.Free()
+        if not same:
+            ret s.rel + ": " + qr_msg(
+                "the name would then refer to something else", "نام به چیز دیگری اشاره می کرد"
+            )
+        end
+    end
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    parts.Push(jq(path_to_uri(header.file)) + ":[" + header_edit + "]")
+    each s in sources:
+        mut list := Vector {} as Vector<str>
+        each e in edits:
+            if str.Equals(e.uri, s.uri):
+                list.Push(
+                    "{\"range\":" + range_json(
+                        e.line, e.ch, e.line, e.ech
+                    ) + ",\"newText\":" + jq(e.text) + "}"
+                )
+            end
+        end
+        if list.Len() > 0:
+            parts.Push(jq(s.uri) + ":[" + str.Join(list, ",") + "]")
+        end
+        list.Free()
+    end
+    changes = str.Join(parts, ",")
+    ret ""
+end
+
+func qr_stem(name: str): str:
+    ret str.EndsWith(name, "Row") and str.Len(name) > 3 ? str.Substr(
+        name, 0, str.Len(name) - 3
+    ) : name.Copy()
+end
+
+func rename_query(id: str, sqlpath: str, name: str, row: bool, newname: str):
+    old := row ? qr_stem(name) : name.Copy()
+    new := row ? qr_stem(newname) : newname.Copy()
+    mut problem := ""
+    if row:
+        if not str.EndsWith(newname, "Row") or str.Len(newname) <= 3:
+            problem = qr_msg(
+                "a row type is named after its query, so the new name must end in 'Row'",
+                "نام نوع سطر از پرسمان آن می آید، پس نام تازه باید به 'Row' ختم شود"
+            )
+        end
+    end
+    if str.Len(problem) == 0 and not qr_query_name(new):
+        problem = qr_msg("it cannot be the name of a query", "نمی تواند نام پرسمان باشد")
+    end
+    mut changes := ""
+    if str.Len(problem) == 0 and not str.Equals(old, new):
+        tmp := temp.Directory()
+        if str.Len(tmp) == 0:
+            problem = qr_msg("the project could not be copied", "پروژه رونوشت نشد")
+        else:
+            problem = qr_run(filepath.Clean(sqlpath), old, new, tmp, changes)
+            _gone := os.RemoveAll(tmp)
+        end
+    end
+    if str.Len(problem) > 0:
+        head := qr_msg(
+            "cannot rename to '", "نمی توان نام را به '"
+        ) + newname + qr_msg("': ", "' تغییر داد: ")
+        send_error(id, -32803, head + problem)
+    else:
+        send_result(id, "{\"changes\":{" + changes + "}}")
+    end
+    mem.Free(old as void*)
+    mem.Free(new as void*)
+end

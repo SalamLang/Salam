@@ -474,8 +474,9 @@ but no MongoDB driver today.
   Salam has no per-thread storage, so it cannot reach the list the API wrapper
   frees after a call. Handing the rows over needs either proof at compile time
   that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
-  section 12) or a rule that a row lives only as long as its call. Until then
-  the ORM stays out of the API starter.
+  section 12) or a rule that a row lives only as long as its call. The API
+  starter written by `salam init --type=api --db=sqlite` uses the ORM, so its
+  list calls keep this memory too. The default starter does not.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

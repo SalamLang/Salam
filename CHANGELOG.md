@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New package `encoding.parquet` (Persian `پارکت`) reads and writes Apache Parquet files: typed columns, nulls, lists, decimals, dates and times, statistics, and Snappy, gzip, Brotli or Zstandard compression. It also reads LZ4 and nested files (structs, maps, lists of lists); encrypted files are refused.
+- `compress` adds `SnappyCompress`, `SnappyDecompress` and `SnappyDecompressMax` for raw Snappy blocks, each with a form that takes a buffer.
 - `salam migrate diff` notices a changed column default and writes it for SQLite, PostgreSQL and MySQL, with its down file. A default it cannot compare, or one the model no longer has, is left as it is. A missing migration is now reported (E465) before anything else about it, without the errors about generated row types that followed from it.
 - `db.redis` and `db.meilisearch` have a typed store: `redis.NewStore<int, User>(client, "user")` and `meilisearch.NewStore<int, Movie>(client, "movies")` put, get and delete structs by id, and Meilisearch searches them. Also fixes memory the Meilisearch client did not free while reading answers.
 - The editor support (`salam lsp`) knows the built-in ORM: an error in a `queries/*.sql` file is shown on its line in that file, go to definition and hover on `queries.X` lead to the SQL, renaming a model field also changes it in `unique`, `index`, `key`, `references` and `was` (a rename that would leave a stored column with no migration is refused, so a field without an `@db` name cannot be renamed by the editor), fields and models are completed inside them, and each of these struct members has its own help. `queries.` lists only queries and row types.

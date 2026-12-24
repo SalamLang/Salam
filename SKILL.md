@@ -1877,6 +1877,13 @@ end
   silently), **`protobuf`** (`.proto` parser, wire helpers `WriteVarint ReadVarint WriteTag ReadTag SkipField ZigZag*` and Salam code generation;
   the readers, `ParseFile Tokenize GenerateSingle GenerateWithServices ServiceSummary` throw, `ReadTag(r, num, wire)` fills
   its out-params; generated `Unmarshal<Msg>(data, n)` throws and rejects packed repeated fields).
+- **`parquet`** (`import encoding.parquet`): Apache Parquet. `Open(path)`/`FromBytes(p, n): Reader`
+  with `Rows Groups GroupRows Len At Find Meta Read(name) ReadGroup(g, name) Stats(g, name) ToJson(first, count)`;
+  `Read` gives a `Column` (`IsNull Bool Int Long Double Text Data Size`, `Rows Start End` for lists).
+  `Create(path)`/`NewWriter(): Writer`: `Column(name, Type)`, `Optional`, or `Define(Field { ... })` for
+  lists and decimals, return a column number for `Add AddNull AddBytes OpenList CloseList`; `Finish`
+  throws the first mistake. Writes lists of plain values only; reads structs and maps through
+  dotted names (`author.name`) or `ToJson`. Free every `Reader`, `Writer` and `Column`.
 - **`url`** (`import encoding.url`): `Parse(s): URL HostPort Hostname Query SetParam RemoveParam KeepParams Join Domain Subdomain PublicSuffix IsIP`.
   `Parse` throws on text that is not a URL (empty, space, bad scheme,
   missing host, bad port or host character, unclosed `[` IPv6, a `%` not

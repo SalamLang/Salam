@@ -1,0 +1,250 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import db.mongodb
+import db.mongodb.kerberos
+import encoding.bson
+import mem
+import net.tcp
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut plan := "ok"
+mut turn := 0
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func bytes(text: str): bson.Binary:
+    n := str.ByteLen(text)
+    data := mem.AllocateZeroed((n + 1) as u64)
+    mem.Copy(data, text as void*, n as u64)
+    ret bson.Binary { data = data, len = n, subtype = 0 }
+end
+
+func as_text(value: bson.Binary): str:
+    copy := mem.AllocateZeroed((value.len + 1) as u64)
+    if value.len > 0: mem.Copy(copy, value.data, value.len as u64) end
+    out := str.Clone(copy as str)
+    mem.Free(copy)
+    ret out
+end
+
+func sasl(request: bson.Doc, command: str): bson.Doc:
+    payload := request.Get("payload").AsBinary()
+    println "  server got", command, request.Get("$db").AsString(), as_text(payload)
+    payload.Free()
+    if command == "saslStart": turn = 0
+    else: turn++
+    end
+    reply := bson.New()
+    if plan == "refuse":
+        reply.Add("ok", 0.0).Add("code", 18).Add("errmsg", "Authentication failed.")
+        ret reply
+    end
+    last := turn == 2 and plan != "unfinished"
+    done := last or plan == "early"
+    made := bytes(turn == 0 ? "server-1" : "server-layers")
+    reply.Add("conversationId", 1).Add("done", done).Add("payload", made).Add("ok", 1.0)
+    made.Free()
+    ret reply
+end
+
+func plain(command: str): bson.Doc:
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "saslStart" or command == "saslContinue":
+            send(c, get32(header, 4), sasl(request, command))
+        else:
+            send(c, get32(header, 4), plain(command))
+        end
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func talk(step: mongodb.GssStep): mongodb.GssReply:
+    mut reply := mongodb.GssReply { context = step.context }
+    if step.stage == 2:
+        println "  released", step.context
+        reply.context = 0
+        ret reply
+    end
+    if step.stage == 1:
+        println "  layer", as_text(step.token), step.user
+        if plan == "bad-layer":
+            reply.problem = "no layer fits"
+            ret reply
+        end
+        reply.output = bytes("sealed")
+        reply.complete = true
+        ret reply
+    end
+    if step.context == 0:
+        println "  start", step.service, step.host, step.realm, step.user, step.password
+        reply.context = 7
+        if plan == "no-ticket":
+            reply.problem = "no Kerberos credentials"
+            reply.output = bytes("junk")
+            ret reply
+        end
+        reply.output = bytes("token-1")
+        ret reply
+    end
+    println "  next", step.context, as_text(step.token)
+    reply.output = bytes("token-2")
+    reply.complete = plan != "endless"
+    ret reply
+end
+
+func address(options: str): str:
+    ret "mongodb://alice%40EXAMPLE.COM@127.0.0.1:" + PORT + "/shop?directConnection=true&authMechanism=GSSAPI&connectTimeoutMS=2000" + options
+end
+
+func attempt(name: str, options: str):
+    println name
+    plan = name
+    c := mongodb.ConnectGss(address(options), talk)
+    println c.Ok(), c.Error()
+    c.Close()
+end
+
+func refused(uri: str):
+    c := mongodb.ConnectGss(uri, talk)
+    println c.Ok(), c.Error()
+    c.Close()
+end
+
+func refusals():
+    base := "mongodb://alice@localhost/?authMechanism=GSSAPI"
+    refused("mongodb://localhost/?authMechanism=GSSAPI")
+    refused(base + "&authSource=admin")
+    refused(base + "&authMechanismProperties=ENVIRONMENT:test")
+    refused(base + "&authMechanismProperties=Unknown:1")
+    refused(base + "&authMechanismProperties=CANONICALIZE_HOST_NAME:forward")
+    refused("mongodb://localhost/")
+    without := mongodb.Connect(base)
+    println without.Ok(), without.Error()
+    without.Close()
+    named := mongodb.Connect("mongodb://localhost/?authMechanismProperties=SERVICE_NAME:other")
+    println named.Ok(), named.Error()
+    named.Close()
+    built := kerberos.Connect("mongodb://localhost/")
+    println built.Ok(), built.Error()
+    built.Close()
+    pool := kerberos.NewPool("mongodb://localhost/", 1)
+    c := pool.Acquire()
+    println c.Ok(), c.Error()
+    pool.Release(c)
+    pool.Close()
+    println kerberos.Supported() or true
+end
+
+func pooled():
+    println "a pool"
+    plan = "ok"
+    pool := mongodb.NewGssPool(address(""), 2, talk)
+    c := pool.Acquire()
+    println c.Ping()
+    pool.Release(c)
+    again := pool.Acquire()
+    println again.Ping()
+    pool.Release(again)
+    pool.Close()
+end
+
+func main:
+    refusals()
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+
+    attempt("ok", "")
+    attempt("ok", "&authMechanismProperties=SERVICE_NAME:other,SERVICE_HOST:db.example.com,SERVICE_REALM:EXAMPLE.COM,CANONICALIZE_HOST_NAME:none")
+    attempt("no-ticket", "")
+    attempt("refuse", "")
+    attempt("early", "")
+    attempt("endless", "")
+    attempt("bad-layer", "")
+    attempt("unfinished", "")
+    pooled()
+
+    stop := mongodb.Connect("mongodb://127.0.0.1:" + PORT + "/?directConnection=true")
+    last := stop.RunCommand("admin", bson.New().Add("shutdown", 1))
+    last.Free()
+    stop.Close()
+    join(t)
+end

@@ -25,6 +25,42 @@ func _gmax(a: int, b: int): int:
     ret b
 end
 
+func _win_span(size: int, s: int, back: int, n: int, lo &: int, hi &: int):
+    lo = 0
+    if back > 0: lo = _gmin((back + s - 1) / s, n) end
+    hi = lo
+    room := size - 1 + back
+    if room >= 0: hi = _gmax(_gmin(room / s + 1, n), lo) end
+end
+
+func _fill32(p: f32*, v: f32, n: int):
+    repeat n in k: p[k] = v end
+end
+
+func _copy_step(dst: f32*, src: f32*, s: int, n: int):
+    if s == 1:
+        repeat n in k: dst[k] = src[k] end
+    else:
+        repeat n in k: dst[k] = src[k * s] end
+    end
+end
+
+func _max_step(dst: f32*, src: f32*, s: int, n: int):
+    if s == 1:
+        repeat n in k:
+            a := dst[k]
+            b := src[k]
+            dst[k] = b > a ? b : a
+        end
+    else:
+        repeat n in k:
+            a := dst[k]
+            b := src[k * s]
+            dst[k] = b > a ? b : a
+        end
+    end
+end
+
 @en "Conv2DPadded"
 @fa "پیچش دوبعدی حاشیه‌دار"
 pub func Conv2DPadded(
@@ -56,33 +92,53 @@ pub func Conv2DPadded(
     og := oc / group
     kdim := cg * kh * kw
     p := oh * ow
-    t := Zeros4(n, oc, oh, ow)
-    mut cols := Vector {} as Vector<f32>
-    cols.Alloc(kdim * p)
+    mut oshape := Shape4(n, oc, oh, ow)
+    t := _raw(oshape)
+    oshape.Free()
     px := x.data.data
     pk := w.data.data
     po := t.data.data
+    repeat n * oc in o:
+        mut b := 0.0 as f32
+        if bias.IsEmpty() == false: b = bias.data.data[o % oc] end
+        _fill32(_p32(po, o * p), b, p)
+    end
+    if cg == 1 and og == 1:
+        _dw_conv(
+            _DwJob {
+                px = px,
+                pk = pk,
+                po = po,
+                c = c,
+                h = h,
+                w = wd,
+                kh = kh,
+                kw = kw,
+                sh = sh,
+                sw = sw,
+                pt = pt,
+                pl = pl,
+                oh = oh,
+                ow = ow
+            },
+            n * c
+        )
+        ret t
+    end
+    direct := kdim == cg and sh == 1 and sw == 1 and pt + pl + pb + pr == 0
+    mut cols := Vector {} as Vector<f32>
+    if direct == false: cols.Alloc(kdim * p) end
     repeat n in i:
         repeat group in g:
-            xg := _p32(px, (i * c + g * cg) * h * wd)
-            _im2col_win(xg, cg, h, wd, kh, kw, sh, sw, pt, pl, oh, ow, cols.data)
-            _gemm_acc(
-                _p32(pk, g * og * kdim), cols.data, _p32(po, (i * oc + g * og) * p), og, kdim, p
-            )
+            mut xg := _p32(px, (i * c + g * cg) * h * wd)
+            if direct == false:
+                _im2col_win(xg, cg, h, wd, kh, kw, sh, sw, pt, pl, oh, ow, cols.data)
+                xg = cols.data
+            end
+            _par_gemm(_p32(pk, g * og * kdim), xg, _p32(po, (i * oc + g * og) * p), og, kdim, p)
         end
     end
     cols.Free()
-    if bias.IsEmpty() == false:
-        pbias := bias.data.data
-        repeat n in i:
-            sbase := i * oc * p
-            repeat oc in o:
-                b := pbias[o]
-                obase := sbase + o * p
-                repeat p in k: po[obase + k] += b end
-            end
-        end
-    end
     ret t
 end
 
@@ -106,18 +162,18 @@ pub func MaxPool2DPadded(
         repeat oh in oi:
             i0 := _gmax(oi * sh - pt, 0)
             i1 := _gmin(oi * sh - pt + kh, h)
-            repeat ow in oj:
-                j0 := _gmax(oj * sw - pl, 0)
-                j1 := _gmin(oj * sw - pl + kw, w)
-                mut best := src[i0 * w + j0]
+            row := _p32(dst, oi * ow)
+            first := _p32(src, i0 * w)
+            repeat ow in oj: row[oj] = first[_gmax(oj * sw - pl, 0)] end
+            repeat kw in kj:
+                mut lo := 0
+                mut hi := 0
+                _win_span(w, sw, pl - kj, ow, lo, hi)
                 repeat i1 - i0 in i:
-                    row := _p32(src, (i0 + i) * w)
-                    repeat j1 - j0 in j:
-                        v := row[j0 + j]
-                        if v > best: best = v end
-                    end
+                    _max_step(
+                        _p32(row, lo), _p32(src, (i0 + i) * w + lo * sw - pl + kj), sw, hi - lo
+                    )
                 end
-                dst[oi * ow + oj] = best
             end
         end
     end

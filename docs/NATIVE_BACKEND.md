@@ -2261,9 +2261,10 @@ parsing with what LLVM writes:
 - `kblate`: comparisons of known constants are decided once more after registers
   are assigned, and labels nobody jumps to no longer stop that search.
 
-A seventh switch, `loop32`, starts every innermost loop on a 32 byte line. Before,
-a loop that needed more than 20 bytes of padding was left on an 8 byte line, and
-the hot loop of `32_longest_increasing_subsequence` is 11% slower there.
+A seventh switch, `loop32`, is about innermost loops that cannot be placed inside
+one 64 byte line. They always start on a 32 byte line now. Before, one that needed
+more than 20 bytes of padding was left on an 8 byte line, and the hot loop of
+`32_longest_increasing_subsequence` is 11% slower there.
 
 `56_number_convert` goes from 651.8M to 629.1M instructions (LLVM: 569.6M) and
 about 3% less time.

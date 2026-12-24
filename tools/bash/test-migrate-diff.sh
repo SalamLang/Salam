@@ -330,6 +330,19 @@ for dialect in sqlite postgres mysql; do
     diff_run unique "$d"
 done
 
+for lang in en fa; do
+    echo "== helpers $lang"
+    cp -R "$root/tests/$lang/tools/_migrate_diff/helpers" "helpers_$lang"
+    cd "helpers_$lang" || exit 1
+    diff_run grow .
+    show migrations/002_grow.sql
+    sed -i.bak '/^pub func Later(/,/^end$/d; /^همگانی تابع بعدی(/,/^پایان$/d' models/all.salam
+    "$salam" check main.salam --no-color --log-level=error 2>&1
+    echo "check $?"
+    diff_run again .
+    cd .. || exit 1
+done
+
 echo "== new"
 mkdir -p made
 cd made || exit 1

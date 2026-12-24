@@ -252,6 +252,11 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     lx_ok := heads ? lx.RunHeads(s.log, pack, sf, toks) : lx.Run(s.log, pack, sf, toks)
     mut prog := 0
     ps_ok := ps.Run(s.log, toks, a, prog)
+    mut words := HashMap {} as HashMap<str, bool>
+    defer words.Free()
+    if heads:
+        private_words(toks, words)
+    end
     tok.StreamFree(toks)
     entry_pack := s.cctab.pack
     SetFilePack(s, path, pack)
@@ -279,6 +284,9 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
             f_lx_ok := heads ? lx.RunHeads(s.log, pack, fsf, ftoks) : lx.Run(s.log, pack, fsf, ftoks)
             mut fprog := 0
             f_ps_ok := ps.Run(s.log, ftoks, a, fprog)
+            if heads:
+                private_words(ftoks, words)
+            end
             tok.StreamFree(ftoks)
             fentry_pack := s.cctab.pack
             SetFilePack(s, fpath, pack)
@@ -377,6 +385,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
         s.lazy_pkg.Push(str.Len(prog_name) > 0 ? prog_name : "main")
         s.lazy_lang.Push(lp.Code(pack))
         s.lazy_file.Push(path)
+        tables_note(s, a, prog, words)
     end
     s.global = pkgscope
     s.cur = pkgscope
@@ -504,10 +513,19 @@ func read_body(s &: Sema, a &: at.Ast, block: int):
         b.pack,
         b.file,
         b.text,
-        tok.SkippedBody { off = b.off, line = b.line, col = b.col, stop = b.stop },
+        tok.SkippedBody {
+            off = b.off,
+            line = b.line,
+            col = b.col,
+            stop = b.stop,
+            table = b.table
+        },
         toks
     )
-    ps_ok := ps.RunBody(s.log, toks, a, block, b.user_size)
+    ps_ok := ps.RunBody(s.log, toks, a, block, b.user_size, b.table)
+    if s.table_decl.Len() > 0 and not b.table:
+        tables_used(s, a, toks)
+    end
     tok.StreamFree(toks)
     entry_pack := s.cctab.pack
     cc.TableSetPack(s.cctab, b.pack)
@@ -515,6 +533,89 @@ func read_body(s &: Sema, a &: at.Ast, block: int):
     cc.TableSetPack(s.cctab, entry_pack)
     if not lx_ok or not ps_ok or not cc_ok:
         s.pkg_source_failed = true
+    end
+end
+
+func private_word(t: tok.Token): bool:
+    ret t.kind == tok.TK_IDENT and str.Len(t.lexeme) > 1 and co.ByteAt(t.lexeme, 0) == 95
+end
+
+// private_words collects the private names a file uses outside the bodies that
+// were left unread. The name a constant is declared with is not a use.
+func private_words(toks: tok.TokenStream, words &: HashMap<str, bool>):
+    mut before := tok.TK_EOF
+    each t in toks.toks:
+        if before != tok.TK_KW_CONST and private_word(t) and not words.Has(t.lexeme):
+            words.Put(str.Clone(t.lexeme), true)
+        end
+        before = t.kind
+    end
+end
+
+// tables_note lists the tables of a std package whose values were left in the
+// source. One that is used outside the unread bodies is read here.
+func tables_note(s &: Sema, a &: at.Ast, prog: int, words: HashMap<str, bool>):
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.At(a, did)
+        if d.kind != at.AST_CONST_DECL or not at.StillUnread(a, d.a):
+            continue
+        end
+        if words.Has(d.name):
+            read_body(s, a, d.a)
+        else:
+            s.table_known.Put(d.name, true)
+            s.table_decl.Push(did)
+            s.table_ctx.Push(s.lazy_cur)
+        end
+    end
+end
+
+func tables_used(s &: Sema, a &: at.Ast, toks: tok.TokenStream):
+    each t in toks.toks:
+        if not private_word(t) or not s.table_known.Has(t.lexeme):
+            continue
+        end
+        repeat s.table_decl.Len() in i:
+            if str.Equals(at.At(a, s.table_decl.Get(i)).name, t.lexeme):
+                s.table_due.Push(i)
+            end
+        end
+    end
+end
+
+// tables_check reads and checks the tables that the bodies read so far use, so
+// they have a type before one of those bodies is checked.
+func tables_check(s &: Sema, a &: at.Ast):
+    until s.table_due.Len() > 0:
+        i := s.table_due.Pop()
+        decl := s.table_decl.Get(i)
+        if not at.StillUnread(a, at.At(a, decl).a):
+            continue
+        end
+        read_body(s, a, at.At(a, decl).a)
+        ctx := s.table_ctx.Get(i)
+        save_global := s.global
+        save_dir := s.dir
+        save_pkg := s.pkg
+        save_lang := s.lang
+        save_file := s.file
+        save_prog := s.program
+        s.global = s.lazy_global.Get(ctx)
+        s.cur = s.global
+        s.dir = s.lazy_dir.Get(ctx)
+        s.pkg = s.lazy_pkg.Get(ctx)
+        s.lang = s.lazy_lang.Get(ctx)
+        s.program = s.lazy_prog.Get(ctx)
+        _sf := sema_use_decl_file(s, a, decl)
+        check_toplevel(s, a, decl)
+        s.global = save_global
+        s.cur = save_global
+        s.dir = save_dir
+        s.pkg = save_pkg
+        s.lang = save_lang
+        s.file = save_file
+        s.program = save_prog
     end
 end
 
@@ -693,6 +794,7 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     s.program = s.lazy_prog.Get(ctx)
     s.pending = Vector {} as Vector<int>
     _sf := sema_use_decl_file(s, a, decl)
+    tables_check(s, a)
     if at.WasUnread(a, at.At(a, decl).a):
         err_prelude_scan(s, a, at.At(a, decl).a)
     end

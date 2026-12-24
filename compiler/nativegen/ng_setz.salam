@@ -1,0 +1,305 @@
+package nativegen
+
+func sz_flag_op(g &: Ng, i: int): bool:
+    op := g.mc.op[i]
+    if op == M_TEST_RR or op == M_TEST_RI or op == M_UCOMI:
+        ret true
+    end
+    cc := g.mc.cc[i]
+    ret (op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM or op == M_ALU_MI) and
+        (cc == ALU_ADD or cc == ALU_SUB or cc == ALU_AND or cc == ALU_OR or cc == ALU_XOR or
+            cc == ALU_CMP)
+end
+
+func sz_pass_op(op: int): bool:
+    ret op == M_NOP or op == M_COPY or op == M_MOV_RR or op == M_MOV_RI or op == M_LD or
+        op == M_ST or op == M_STI or op == M_CMOV or op == M_LEA or op == M_SETCC or
+        op == M_MOVZX_RR
+end
+
+func sz_dead_label(g &: Ng, i: int, refs &: Vector<int>): bool:
+    ret g.mc.op[i] == M_LABEL and refs[g.mc.tgt[i]] == 0
+end
+
+func sz_flags_from(g &: Ng, i: int, refs &: Vector<int>): int:
+    mut s := i - 1
+    until s >= 0 and s > i - 12:
+        if sz_flag_op(g, s):
+            ret s
+        end
+        if not sz_pass_op(g.mc.op[s]) and not sz_dead_label(g, s, refs):
+            ret -1
+        end
+        s--
+    end
+    ret -1
+end
+
+func sz_touch(g &: Ng, i: int, r: int, uses &: Vector<int>, defs &: Vector<int>): bool:
+    if g.mc.op[i] == M_NOP or g.mc.op[i] == M_COPY or g.mc.op[i] == M_LABEL:
+        ret false
+    end
+    mi_regs(g, i, uses, defs)
+    ret sf_has(uses, r) or sf_has(defs, r)
+end
+
+func sz_rename(g &: Ng, i: int, r: int, q: int, uses &: Vector<int>, defs &: Vector<int>): bool:
+    op := g.mc.op[i]
+    mi_regs(g, i, uses, defs)
+    if sf_has(defs, r) or op == M_SETCC:
+        ret false
+    end
+    if not (op == M_ALU_RR or op == M_ALU_RI or op == M_ALU_RM or op == M_ALU_MR or op == M_LEA or
+        op == M_MOV_RR or op == M_LD or op == M_ST or op == M_TEST_RR or op == M_CMOV or
+        op == M_LDZX or op == M_LDSX or op == M_MOVZX_RR or op == M_MOVSX_RR):
+        ret false
+    end
+    if g.mc.r0[i] == r:
+        g.mc.r0[i] = q
+    end
+    if g.mc.r1[i] == r:
+        g.mc.r1[i] = q
+    end
+    if g.mc.mk[i] == MK_BI and g.mc.mb[i] == r:
+        g.mc.mb[i] = q
+    end
+    if g.mc.mk[i] != MK_NONE and g.mc.mi[i] == r:
+        g.mc.mi[i] = q
+    end
+    ret true
+end
+
+func sz_wanted(g &: Ng, i: int): bool:
+    r := g.mc.r0[i]
+    if g.mc.op[i] != M_SETCC or g.mc.mk[i] != MK_NONE or g.mc.sz[i] != 1 or r < 0 or r >= 16:
+        ret false
+    end
+    j := tf_next(g, i)
+    ret j >= 0 and g.mc.op[j] == M_MOVZX_RR and g.mc.mk[j] == MK_NONE and g.mc.sz2[j] == 1 and
+        g.mc.r0[j] == r and g.mc.r1[j] == r
+end
+
+func sz_live_pass(
+    g &: Ng, lab &: Vector<int>, live &: Vector<int>, uses &: Vector<int>, defs &: Vector<int>
+): bool:
+    mut changed := false
+    mut now := 0
+    mut i := g.mc.op.Len() - 1
+    until i >= 0:
+        op := g.mc.op[i]
+        if op == M_JMP:
+            now = lab[g.mc.tgt[i]]
+        else op == M_JCC:
+            now |= lab[g.mc.tgt[i]]
+        else op == M_RET or op == M_UD2:
+            now = 0
+        end
+        live[i] = now
+        if op == M_LABEL:
+            if lab[g.mc.tgt[i]] != now:
+                lab[g.mc.tgt[i]] = now
+                changed = true
+            end
+        else op != M_NOP and op != M_COPY:
+            mi_regs(g, i, uses, defs)
+            if op == M_CALL or op == M_CALLR:
+                repeat 16 in c:
+                    if is_caller_saved(g, c):
+                        now &= ~(1 << c)
+                    end
+                end
+            else g.mc.sz[i] >= 4:
+                each d in defs:
+                    if d >= 0 and d < 16:
+                        now &= ~(1 << d)
+                    end
+                end
+            end
+            each u in uses:
+                if u >= 0 and u < 16:
+                    now |= 1 << u
+                end
+            end
+        end
+        i--
+    end
+    ret changed
+end
+
+func sz_live(g &: Ng, live &: Vector<int>, uses &: Vector<int>, defs &: Vector<int>): bool:
+    mut lab := Vector {} as Vector<int>
+    defer lab.Free()
+    repeat g.mc.nlabels:
+        lab.Push(65535)
+    end
+    repeat g.mc.op.Len() in i:
+        live.Push(0)
+        if g.mc.op[i] == M_LABEL:
+            lab[g.mc.tgt[i]] = 0
+        end
+    end
+    mut rounds := 0
+    until sz_live_pass(g, lab, live, uses, defs):
+        rounds++
+        if rounds > 40:
+            ret false
+        end
+    end
+    ret true
+end
+
+func sz_last_use(
+    g &: Ng, j: int, r: int, live &: Vector<int>, uses &: Vector<int>, defs &: Vector<int>,
+    at &: Vector<int>, refs &: Vector<int>
+): int:
+    at.Clear()
+    mut t := j + 1
+    until t < g.mc.op.Len() and t < j + 14:
+        op := g.mc.op[t]
+        if op == M_NOP or op == M_COPY or sz_dead_label(g, t, refs):
+            t++
+            continue
+        end
+        if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR or
+            op == M_RET:
+            ret -1
+        end
+        mi_regs(g, t, uses, defs)
+        if sf_has(uses, R11) or sf_has(defs, R11):
+            ret -1
+        end
+        if sf_has(uses, r):
+            if sf_has(defs, r):
+                ret -1
+            end
+            at.Push(t)
+            if ((live[t] >> r) & 1) == 0:
+                ret t
+            end
+        else sf_has(defs, r):
+            ret -1
+        end
+        t++
+    end
+    ret -1
+end
+
+func sz_drop_marks(g &: Ng, from: int, last: int, r: int):
+    if not g.dbg_on:
+        ret
+    end
+    repeat last - from + 1 in k:
+        mut m := g.mc.dv[from + k]
+        until m >= 0:
+            v := g.mk_p[m]
+            if g.mk_k[m] == 1 and v >= 0 and v < g.mc.vloc.Len() and g.mc.vloc[v] == r:
+                g.mk_k[m] = 0
+            end
+            m = g.mk_next[m]
+        end
+    end
+end
+
+func setcc_zero(g &: Ng):
+    n := g.mc.op.Len()
+    mut first := 0
+    until first < n and not sz_wanted(g, first):
+        first++
+    end
+    if first == n:
+        ret
+    end
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut live := Vector {} as Vector<int>
+    mut at := Vector {} as Vector<int>
+    mut ord := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    jump_refs(g, refs, lpos)
+    known := sz_live(g, live, uses, defs)
+    mut done := 0
+    mut any := false
+    repeat first to n - 1 in i:
+        if not sz_wanted(g, i):
+            continue
+        end
+        r := g.mc.r0[i]
+        j := tf_next(g, i)
+        s := sz_flags_from(g, i, refs)
+        if s < done:
+            continue
+        end
+        mut free := true
+        repeat s to i - 1 in k:
+            if sz_touch(g, k, r, uses, defs):
+                free = false
+            end
+        end
+        mut q := r
+        mut last := j
+        if not free:
+            q = R11
+            repeat s to i - 1 in k2:
+                if sz_touch(g, k2, R11, uses, defs):
+                    q = -1
+                end
+            end
+            if q < 0 or r == R11 or s < 1 or not known or ((live[s - 1] >> R11) & 1) != 0:
+                continue
+            end
+            last = sz_last_use(g, j, r, live, uses, defs, at, refs)
+            if last < 0:
+                continue
+            end
+            mut fine := true
+            mut cnt := 0
+            each t in at:
+                if fine and not sz_rename(g, t, r, R11, uses, defs):
+                    fine = false
+                else fine:
+                    cnt++
+                end
+            end
+            if not fine:
+                repeat cnt in b:
+                    _u := sz_rename(g, at[b], R11, r, uses, defs)
+                end
+                continue
+            end
+            sz_drop_marks(g, i, last, r)
+        end
+        until done < s:
+            ord.Push(done)
+            done++
+        end
+        z := mi_new(g, M_ALU_RR, 4)
+        g.mc.cc[z] = ALU_XOR
+        g.mc.r0[z] = q
+        g.mc.r1[z] = q
+        g.mc.loc[z] = g.mc.loc[s]
+        ord.Push(z)
+        g.mc.r0[i] = q
+        g.mc.sz[i] = 4
+        g.mc.op[j] = M_NOP
+        until done <= last:
+            ord.Push(done)
+            done++
+        end
+        any = true
+    end
+    if any:
+        until done < n:
+            ord.Push(done)
+            done++
+        end
+        mc_permute(g, ord)
+    end
+    uses.Free()
+    defs.Free()
+    live.Free()
+    refs.Free()
+    lpos.Free()
+    at.Free()
+    ord.Free()
+end

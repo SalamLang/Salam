@@ -20,6 +20,7 @@ import os
 import crypto
 import net.http
 import sort
+import time
 
 include pth "../sal_path.salam"
 include sm "../semantic/semantic.salam"
@@ -32,6 +33,8 @@ include pm "../pkgmgr/pkgmgr.salam"
 const K_DR_JSC_MAGIC := "salam-js-cache-3"
 const K_DR_JSD_MAGIC := "salam-js-disk-3"
 const K_DR_JSD_WAYS := 4
+const K_STD_NOTE := "salam-std-1\t"
+const K_STD_SETTLED := 5
 
 mut g_dr_std_digest := ""
 mut g_dr_std_digest_root := ""
@@ -63,7 +66,6 @@ struct JsCached:
     pub names: Vector<str> = Vector {}
     pub texts: Vector<str> = Vector {}
 end
-
 
 struct JsDiskEntry:
     pub core: str = ""
@@ -254,7 +256,7 @@ end
 
 func std_digest(root: str): str:
     if str.Len(g_dr_std_digest) == 0 or not str.Equals(root, g_dr_std_digest_root):
-        g_dr_std_digest = std_digest_read(root)
+        g_dr_std_digest = std_digest_kept(root)
         g_dr_std_digest_root = str.Clone(root)
     end
     ret g_dr_std_digest
@@ -262,15 +264,15 @@ end
 
 // std_stamp changes when a std file is written, added or removed. It reads no
 // file, so a long running process can ask for it before each build.
-func std_stamp(newest &: i64): str:
+func std_stamp(newest &: i64, sure &: bool): str:
     base := pth.PathJoin(sm.GetStdlibRoot(), "std")
     mut files := Vector {} as Vector<str>
-    _whole := std_files(base, files, 0)
+    sure = std_files(base, files, 0) and files.Len() > 0
     mut h := dk.Hash {}
     each f in files:
         mut size := 0 as i64
         mut at_sec := 0 as i64
-        _ok := http.FileStat(f, size, at_sec)
+        sure = http.FileStat(f, size, at_sec) and sure
         newest = at_sec > newest ? at_sec : newest
         dk.Feed(h, f + "|" + size + "|" + at_sec)
     end
@@ -294,6 +296,37 @@ func std_files(dir: str, files &: Vector<str>, depth: int): bool:
     end
     pkg_free_names(names)
     ret whole
+end
+
+func std_digest_kept(root: str): str:
+    dir := pkg_cache_dir()
+    if str.Len(dir) == 0 or not str.Equals(root, sm.GetStdlibRoot()):
+        ret std_digest_read(root)
+    end
+    mut newest := 0 as i64
+    mut sure := false
+    stamp := std_stamp(newest, sure)
+    if not sure or newest + (K_STD_SETTLED as i64) > time.Now():
+        ret std_digest_read(root)
+    end
+    mut h := dk.Hash {}
+    dk.Feed(h, abs_of(root))
+    dk.Feed(h, compiler_identity())
+    note := pth.PathJoin(dir, "std-" + dk.Hex(h))
+    lead := K_STD_NOTE + stamp + "\t"
+    kept := os.Exists(note) ? os.ReadFile(note) : ""
+    if str.StartsWith(kept, lead) and str.EndsWith(kept, "\n") and str.Len(kept) == str.Len(lead) +
+        str.Len(stamp) + 1:
+        ret str.Substr(kept, str.Len(lead), str.Len(kept) - str.Len(lead) - 1)
+    end
+    digest := std_digest_read(root)
+    if str.Len(digest) > 0 and os.MkdirAll(dir) == 0:
+        part := note + pkg_temp_suffix()
+        if os.WriteFile(part, lead + digest + "\n") < 0 or os.Move(part, note) != 0:
+            _r := os.Remove(part)
+        end
+    end
+    ret digest
 end
 
 func std_digest_read(root: str): str:

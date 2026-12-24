@@ -2,6 +2,8 @@ package lexer
 
 include tok "../token.salam"
 
+const K_TABLE_MIN := 1000
+
 func head_line_end(L &: Lx, from: int): int:
     mut i := from
     until i < L.n and byte_at(L.s, i) != 10:
@@ -28,8 +30,90 @@ func head_owner(L &: Lx): bool:
     ret true
 end
 
-// head_begin notes that the next token starts a function whose body may be
-// left out: at the margin or directly in a plain struct or impl, not generic.
+func head_table(L &: Lx):
+    if not lx_eq_at(L, L.pos, "const _"):
+        ret
+    end
+    mut p := L.pos + 6
+    until p < L.n and is_ident_cont(byte_at(L.s, p)):
+        p++
+    end
+    if lx_eq_at(L, p, " := [\n"):
+        L.table_at = p + 4
+    end
+end
+
+func head_table_stop(L &: Lx, from: int, lines &: int): int:
+    mut p := from
+    lines = 0
+    until p < L.n:
+        c := byte_at(L.s, p)
+        if c == 10:
+            lines++
+            if p + 1 < L.n and byte_at(L.s, p + 1) == 93:
+                alone := p + 2 >= L.n or byte_at(L.s, p + 2) == 10
+                ret alone and p + 1 - from >= K_TABLE_MIN ? p + 1 : -1
+            end
+            if p + 1 < L.n and byte_at(L.s, p + 1) != 32:
+                ret -1
+            end
+        else c != 32 and c != 44 and not (c >= 48 and c <= 57) and not (c >= 97 and c <= 122) and
+            not (c >= 65 and c <= 90) and c != 45 and c != 46:
+            ret -1
+        end
+        p++
+    end
+    ret -1
+end
+
+func head_values(L &: Lx):
+    if L.table_at < 0 or L.pos <= L.table_at:
+        ret
+    end
+    here := L.pos == L.table_at + 1 and L.last == tok.TK_LBRACKET
+    L.table_at = -1
+    if not here:
+        ret
+    end
+    mut lines := 0
+    stop := head_table_stop(L, L.pos, lines)
+    if stop < 0:
+        ret
+    end
+    L.skipped.Push(tok.SkippedBody {
+        at = L.toks.Len() - 1,
+        off = L.pos,
+        line = L.line,
+        col = L.col,
+        stop = stop,
+        table = true
+    })
+    L.pos = stop
+    L.line += lines
+    L.col = 1
+end
+
+func head_past_mods(L &: Lx, from: int): int:
+    mut p := from
+    mut step := 1
+    until step > 0:
+        step = 0
+        if lx_eq_at(L, p, "pub ") or lx_eq_at(L, p, "mut "):
+            step = 4
+        else lx_eq_at(L, p, "pure "):
+            step = 5
+        else lx_eq_at(L, p, "noret "):
+            step = 6
+        else lx_eq_at(L, p, "inline ") or lx_eq_at(L, p, "static "):
+            step = 7
+        else lx_eq_at(L, p, "noinline "):
+            step = 9
+        end
+        p += step
+    end
+    ret p
+end
+
 func head_begin(L &: Lx):
     if L.fn_on and L.last == tok.TK_STMT_END:
         L.fn_on = false
@@ -39,13 +123,11 @@ func head_begin(L &: Lx):
     end
     if L.col == 1:
         L.fn_owner = head_owner(L)
+        head_table(L)
     else not L.fn_owner or not lx_eq_at(L, L.pos - 4, "    "):
         ret
     end
-    mut p := L.pos
-    if lx_eq_at(L, p, "pub "):
-        p += 4
-    end
+    mut p := head_past_mods(L, L.pos)
     if not lx_eq_at(L, p, "func "):
         ret
     end
@@ -64,8 +146,6 @@ func head_begin(L &: Lx):
     L.fn_indent = L.col - 1
 end
 
-// head_returns reports a 'ret' with a value in one line of a body. A function
-// that names no result type gets one from it, so its body has to be read.
 func head_returns(L &: Lx, from: int, stop: int): bool:
     mut i := from
     until i + 3 < stop:
@@ -84,8 +164,6 @@ func head_returns(L &: Lx, from: int, stop: int): bool:
     ret false
 end
 
-// head_stop finds the line with the 'end' of the body, or -1 when a line
-// stands further out than the body should, so the layout says nothing.
 func head_stop(L &: Lx, from: int, lines &: int): int:
     mut p := head_line_end(L, from) + 1
     lines = 1
@@ -112,9 +190,6 @@ func head_stop(L &: Lx, from: int, lines &: int): int:
     ret -1
 end
 
-// head_colon jumps over the body when the last token was the ':' before it.
-// That is the first ':' outside brackets when the line ends there, else the
-// second one, after the result type. Code on the same line is lexed as usual.
 func head_colon(L &: Lx):
     if not L.fn_on or L.group_depth != 0:
         ret

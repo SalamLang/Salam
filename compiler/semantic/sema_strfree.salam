@@ -12,6 +12,9 @@ pub const SF_MARK_VEC := "__own_free_vec"
 pub const SF_MARK_MAP := "__own_free_map"
 pub const SF_MARK_LAM := "__own_free_lam"
 pub const SF_MARK_SPLIT := "__own_free_split"
+pub const SF_MARK_MAP_TEXT := "__own_free_map_text"
+pub const SF_MAP_GUARD := "__own_map_guard"
+const SF_MAP_HELP := "the compiler frees a local map with its texts when the map is only filled with Put() and read: leave out Free(), Remove() and Clear(), put a str.Clone() of literals and borrowed text into it, and copy a text that has to outlive the map"
 const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
 const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
@@ -37,6 +40,7 @@ pub struct SfCand:
     pub use: int = 0
     pub ok: bool = true
     pub kind: int = 0
+    pub text: int = 0
     pub acc: bool = false
     pub keep: bool = false
     pub fresh: bool = false
@@ -2511,11 +2515,12 @@ func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand):
     if c.kind == 1:
         mark = SF_MARK_VEC
     else c.kind == 2:
-        mark = SF_MARK_MAP
+        mark = c.text != 0 ? SF_MARK_MAP_TEXT : SF_MARK_MAP
     else c.kind == 4:
         mark = SF_MARK_SPLIT
     end
     ev.name = mark
+    ev.op = c.text
     ev.synthetic = true
     ev.a = idn
     ev.b = 0
@@ -3855,6 +3860,8 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
                         co.ArgStr(name)
                     )
                     help = i18.Tr(sc.loose ? SF_KEEP_LOOSE : SF_KEEP_PIECE)
+                else sf_text_map(s, a, init, kind):
+                    help = i18.Tr(SF_MAP_HELP)
                 else sc.loose and kind == 2 and not sf_freeall_ok(s, a, init, kind):
                     help = i18.Tr(
                         "some keys or values may be string literals or borrowed text, and not all of them are heap memory: put a str.Clone() of each of those into the map, then free the owned keys or values in a loop and call Free(), such as 'each key, _ in m: mem.Free(key as void*) end' for str keys, and do not call FreeAll(), or mark the function with @leak when the map is meant to live for the whole run"
@@ -3981,7 +3988,9 @@ func sf_say_unfreed(s &: Sema, a &: at.Ast, d: int, loose: bool, kind: int):
     mut help := i18.Tr(
         "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run"
     )
-    if loose and not sf_freeall_ok(s, a, at.At(a, d).a, kind):
+    if sf_text_map(s, a, at.At(a, d).a, kind):
+        help = i18.Tr(SF_MAP_HELP)
+    else loose and not sf_freeall_ok(s, a, at.At(a, d).a, kind):
         help = i18.Tr(
             "some keys or values may be string literals or borrowed text, and not all of them are heap memory, so neither FreeAll() nor freeing every entry is safe: keep each new string in its own local, add 'defer mem.Free(x as void*)' for it, put that local into the container and then call Free(), or mark the function with @leak when the container is meant to live for the whole run"
         )
@@ -3997,13 +4006,22 @@ func sf_say_unfreed(s &: Sema, a &: at.Ast, d: int, loose: bool, kind: int):
     end
 end
 
+func sf_text_map(s &: Sema, a &: at.Ast, init: int, kind: int): bool:
+    if g_sm_strict == 0 or kind != 2 or init == 0 or sf_freeall_ok(s, a, init, kind):
+        ret false
+    end
+    k := copy_map_key(s, at.At(a, init).sema_type)
+    v := copy_map_val(s, at.At(a, init).sema_type)
+    ret k >= 0 and v >= 0 and (ty_at(s, k).kind == TY_STR or ty_at(s, v).kind == TY_STR)
+end
+
 func sf_filled_here(s &: Sema, a &: at.Ast, init: int, kind: int): bool:
     mut e := init
     until e != 0 and at.KindOf(a, e) == at.AST_CAST:
         e = at.At(a, e).a
     end
     ret g_sm_strict != 0 and e != 0 and at.KindOf(a, e) == at.AST_STRUCT_LIT and sf_empty_lit(a, e) and
-        sf_freeall_ok(s, a, init, kind)
+        (sf_freeall_ok(s, a, init, kind) or sf_text_map(s, a, init, kind))
 end
 
 func sf_only_new_text(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand): bool:
@@ -4025,6 +4043,238 @@ func sf_only_new_text(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand
     end
     refs.Free()
     ret ok and pushed
+end
+
+func sf_map_piece_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    call := sf_recv_call(a, pm, r)
+    key := su_method_key(at.At(a, at.At(a, call).a).name)
+    if str.Equals(key, "size") or str.Equals(key, "len") or str.Equals(key, "has"):
+        ret true
+    end
+    if str.Equals(key, "get") or str.Equals(key, "get_or"):
+        ret not str.Equals(at.At(a, call).type_str, "str") or
+            (str.Equals(key, "get") and sf_elem_ok(s, a, pm, call, 0))
+    end
+    decl := su_parent(pm, call)
+    loop := su_parent(pm, decl)
+    if not str.Equals(key, "iter") or at.KindOf(a, loop) != at.AST_FOR or
+        not str.StartsWith(at.At(a, decl).name, "__ei"):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, loop, at.At(a, decl).name, refs)
+    mut ok := true
+    each it in refs:
+        part := sf_recv_call(a, pm, it)
+        if part == 0 or (str.Equals(at.At(a, part).type_str, "str") and not sf_elem_ok(s, a, pm, part, 0)):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func sf_map_text(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c: SfCand, puts &: Vector<int>
+): int:
+    init := at.At(a, c.decl).a
+    if g_sm_strict == 0 or c.kind != 2 or c.dup or c.blank or not sf_empty_lit(a, init) or
+        pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret 0
+    end
+    kt := copy_map_key(s, at.At(a, init).sema_type)
+    vt := copy_map_val(s, at.At(a, init).sema_type)
+    if kt < 0 or vt < 0:
+        ret 0
+    end
+    ks := ty_at(s, kt).kind == TY_STR
+    vs := ty_at(s, vt).kind == TY_STR
+    if (not ks and not vs) or (not ks and sf_ty_owning(s, kt)) or
+        (not vs and (sf_ty_owning(s, vt) or ty_at(s, vt).kind == TY_PTR)):
+        ret 0
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, c.home, c.name, refs)
+    mut mine := Vector {} as Vector<int>
+    mut ok := true
+    each r in refs:
+        if at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr or su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        call := sf_recv_call(a, pm, r)
+        if call == 0:
+            ok = false
+            break
+        end
+        key := su_method_key(at.At(a, at.At(a, call).a).name)
+        if not str.Equals(key, "put") and not str.Equals(key, "insert"):
+            ok = sf_map_piece_ok(s, a, pm, r)
+        else:
+            st := su_parent(pm, call)
+            ok = at.KindOf(a, st) == at.AST_EXPR_STMT and
+                at.KindOf(a, su_parent(pm, st)) == at.AST_BLOCK and
+                (not ks or sf_put_owned(s, a, c.home, pm, sf_call_child(a, call, 0))) and
+                (not vs or sf_put_owned(s, a, c.home, pm, sf_call_child(a, call, 1))) and
+                not sf_loose_use(s, a, c.home, pm, r, 2)
+            mine.Push(st)
+        end
+        if not ok:
+            break
+        end
+    end
+    refs.Free()
+    ok = ok and mine.Len() > 0
+    each st in mine:
+        if ok and not wide_is_js(s):
+            puts.Push(st)
+        end
+    end
+    mine.Free()
+    if not ok:
+        ret 0
+    end
+    ret (ks ? 1 : 0) + (vs ? 2 : 0)
+end
+
+// 'm.Put("k" + i, m.Get("k" + i) + 1)' builds its key first. With the
+// key in a name of its own, the texts inside the value can be freed too.
+func sf_name_keys(s &: Sema, a &: at.Ast, body: int):
+    mut blocks := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_BLOCK, blocks)
+    each blk in blocks:
+        mut i := 0
+        until i < at.ChildCount(a, blk):
+            st := at.Child(a, blk, i)
+            i++
+            if at.KindOf(a, st) != at.AST_EXPR_STMT or at.KindOf(a, at.At(a, st).a) != at.AST_CALL:
+                continue
+            end
+            call := at.At(a, st).a
+            m := at.At(a, call).a
+            if at.KindOf(a, m) != at.AST_MEMBER or at.KindOf(a, at.At(a, m).a) != at.AST_IDENTIFIER or
+                not ow_is_map(at.At(a, at.At(a, m).a).type_str) or at.ChildCount(a, call) != 2 or
+                not str.Equals(su_method_key(at.At(a, m).name), "put"):
+                continue
+            end
+            key := at.Child(a, call, 0)
+            if not str.Equals(at.At(a, key).type_str, "str") or at.KindOf(a, key) == at.AST_IDENTIFIER or
+                not sf_owned_expr(s, a, body, key, 0):
+                continue
+            end
+            sp := span_of(a, st)
+            name := co.Share("__mk" + st)
+            decl := ea_decl(a, name, key, false, sp)
+            sf_typed(a, decl, "str", at.At(a, key).sema_type)
+            mut cv := at.Get(a, call)
+            cv.list.Set(0, sf_typed_name(a, name, key, sp))
+            at.Put(a, call, cv)
+            mut bv := at.Get(a, blk)
+            bv.list.Insert(i - 1, decl)
+            at.Put(a, blk, bv)
+            i++
+        end
+    end
+    blocks.Free()
+end
+
+func sf_typed_name(a &: at.Ast, name: str, from: int, sp: co.SrcSpan): int:
+    id := ea_ident(a, name, sp)
+    sf_typed(a, id, at.At(a, from).type_str, at.At(a, from).sema_type)
+    ret id
+end
+
+func sf_mark_free(a &: at.Ast, name: str, from: int, sp: co.SrcSpan): int:
+    mk := ea_node(a, at.AST_EXPR_STMT, sp)
+    mut mv := at.Get(a, mk)
+    mv.name = SF_MARK
+    mv.a = sf_typed_name(a, name, from, sp)
+    at.Put(a, mk, mv)
+    ret mk
+end
+
+func sf_map_count(s &: Sema, a &: at.Ast, map: int, sp: co.SrcSpan): int:
+    m := ea_node(a, at.AST_MEMBER, sp)
+    mut mv := at.Get(a, m)
+    mv.a = sf_typed_name(a, at.At(a, map).name, map, sp)
+    mv.name = "count"
+    mv.canon = true
+    mv.type_str = "i32"
+    mv.sema_type = sema_ty(s, TY_I32)
+    at.Put(a, m, mv)
+    ret m
+end
+
+// A map keeps the key it already has, so the new text of a second Put
+// with the same key is freed here, and so is the value it replaces. The
+// size of the map tells whether the key was there.
+func sf_guard_put(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int):
+    blk := su_parent(pm, st)
+    mut at_pos := -1
+    repeat at.ChildCount(a, blk) in i:
+        if at.Child(a, blk, i) == st:
+            at_pos = i
+        end
+    end
+    if at_pos < 0:
+        ret
+    end
+    sp := span_of(a, st)
+    call := at.At(a, st).a
+    map := at.At(a, at.At(a, call).a).a
+    key := at.Child(a, call, 0)
+    val := at.Child(a, call, 1)
+    id := str.FromInt(st as i64)
+    fr := ea_node(a, at.AST_BLOCK, sp)
+    mut added := Vector {} as Vector<int>
+    named := at.KindOf(a, key) == at.AST_IDENTIFIER
+    kname := named ? at.At(a, key).name : co.Share("__mk" + id)
+    if not named:
+        kd := ea_decl(a, kname, key, false, sp)
+        sf_typed(a, kd, at.At(a, key).type_str, at.At(a, key).sema_type)
+        added.Push(kd)
+        mut cv := at.Get(a, call)
+        cv.list.Set(0, sf_typed_name(a, kname, key, sp))
+        at.Put(a, call, cv)
+    end
+    if str.Equals(at.At(a, key).type_str, "str"):
+        at.AddChild(a, fr, sf_mark_free(a, kname, key, sp))
+    end
+    if str.Equals(at.At(a, val).type_str, "str"):
+        oname := co.Share("__mo" + id)
+        get := ea_mcall(a, at.At(a, map).name, "Get", sf_typed_name(a, kname, key, sp), sp)
+        sf_typed(a, at.At(a, at.At(a, get).a).a, at.At(a, map).type_str, at.At(a, map).sema_type)
+        sf_typed(a, get, "str", at.At(a, val).sema_type)
+        od := ea_decl(a, oname, get, false, sp)
+        sf_typed(a, od, "str", at.At(a, val).sema_type)
+        added.Push(od)
+        at.AddChild(a, fr, sf_mark_free(a, oname, val, sp))
+    end
+    nname := co.Share("__mn" + id)
+    count := sf_map_count(s, a, map, sp)
+    nd := ea_decl(a, nname, count, false, sp)
+    sf_typed(a, nd, "i32", sema_ty(s, TY_I32))
+    added.Push(nd)
+    cond := ea_binary(a, tok.TK_EQ, sf_map_count(s, a, map, sp), sf_typed_name(a, nname, count, sp), sp)
+    sf_typed(a, cond, "bool", sema_ty(s, TY_BOOL))
+    guard := ea_node(a, at.AST_IF, sp)
+    mut gv := at.Get(a, guard)
+    gv.name = SF_MAP_GUARD
+    gv.a = cond
+    gv.b = fr
+    at.Put(a, guard, gv)
+    mut bv := at.Get(a, blk)
+    if at_pos + 1 >= bv.list.Len():
+        bv.list.Push(guard)
+    else:
+        bv.list.Insert(at_pos + 1, guard)
+    end
+    repeat added.Len() in i:
+        bv.list.Insert(at_pos + i, added.Get(i))
+    end
+    at.Put(a, blk, bv)
+    added.Free()
 end
 
 func sf_fill_kind(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c: SfCand): int:
@@ -4930,6 +5180,9 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     end
     sf_norm(s, a, body, body, false)
     mut hm := HashMap {} as HashMap<int, int>
+    if g_sm_strict != 0 and not wide_is_js(s) and not pkg_in_stdlib(s.file):
+        sf_name_keys(s, a, body)
+    end
     su_par_build(a, body, 0, hm)
     sf_hoist(s, a, hm, body, body, false)
     hm.Free()
@@ -4958,6 +5211,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     su_cache_begin()
     mut mvd := Vector {} as Vector<int>
     mut mvs := Vector {} as Vector<int>
+    mut puts := Vector {} as Vector<int>
     repeat cs.Len() in ci:
         mut c := cs.Get(ci)
         if c.ok and c.acc:
@@ -5005,7 +5259,10 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):
                 c.kind = 4
             else c.ok and moves == 0:
-                c.kind = sf_fill_kind(s, a, pm, fnid, c)
+                c.text = sf_map_text(s, a, pm, fnid, c, puts)
+                if c.text == 0:
+                    c.kind = sf_fill_kind(s, a, pm, fnid, c)
+                end
             end
             if c.dup and moves > 0 and at.KindOf(a, at.At(a, c.decl).a) == at.AST_MATCH:
                 c.ok = false
@@ -5067,6 +5324,10 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             sf_acc_rewrite(s, a, pm, body, ac)
         end
     end
+    each put in puts:
+        sf_guard_put(s, a, pm, put)
+    end
+    puts.Free()
     pm.Free()
     cs.Free()
     seen.Free()

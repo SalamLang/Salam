@@ -1,0 +1,179 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import encoding.bson
+import mem
+import str
+
+const _GSSAPI := "GSSAPI"
+const _GSS_ROUNDS := 10
+
+@en "GssStep"
+@fa "گام کربروس"
+pub struct GssStep:
+    @en "stage"
+    @fa "مرحله"
+    pub stage: int = 0
+    @en "context"
+    @fa "زمینه"
+    pub context: size = 0
+    @en "token"
+    @fa "نشانه"
+    pub token: bson.Binary = bson.Binary {}
+    @en "service"
+    @fa "سرویس"
+    pub service: str = ""
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
+    @en "realm"
+    @fa "قلمرو"
+    pub realm: str = ""
+    @en "user"
+    @fa "کاربر"
+    pub user: str = ""
+    @en "password"
+    @fa "گذرواژه"
+    pub password: str = ""
+end
+
+@en "GssReply"
+@fa "پاسخ کربروس"
+pub struct GssReply:
+    @en "context"
+    @fa "زمینه"
+    pub context: size = 0
+    @en "output"
+    @fa "خروجی"
+    pub output: bson.Binary = bson.Binary {}
+    @en "complete"
+    @fa "کامل"
+    pub complete: bool = false
+    @en "problem"
+    @fa "مشکل"
+    pub problem: str = ""
+end
+
+func _check_gss(o &: _Options, problem &: str):
+    if o.user.Len() == 0:
+        _complain(problem, "GSSAPI needs a principal name, such as user%40EXAMPLE.COM")
+    end
+    if o.auth_source != "$external": _complain(problem, "GSSAPI needs authSource=$external") end
+    if o.gss.Len() == 0:
+        _complain(problem, "GSSAPI needs the db.mongodb.kerberos package: connect with its Connect")
+    end
+    if o.environment.Len() > 0 or o.token_resource.Len() > 0:
+        _complain(problem, "ENVIRONMENT and TOKEN_RESOURCE do not belong to GSSAPI")
+    end
+    if o.extra_property.Len() > 0:
+        _complain(problem, "unsupported GSSAPI property: " + o.extra_property)
+    end
+end
+
+func _gss_login(c: _Conn*, o &: _Options, f &: _Fault): bool:
+    if o.gss.Len() == 0:
+        _fail(f, "GSSAPI needs the db.mongodb.kerberos package")
+        ret false
+    end
+    talk := o.gss.Get(0)
+    mut step := GssStep {
+        service = o.service_name.Len() > 0 ? o.service_name : "mongodb",
+        host = o.service_host.Len() > 0 ? o.service_host : c[0].host,
+        realm = o.service_realm,
+        user = o.user,
+        password = o.password
+    }
+    ok := _gss_talk(c, o, talk, step, f)
+    if step.context != 0:
+        step.stage = 2
+        _left := talk(step)
+    end
+    ret ok
+end
+
+func _gss_answer(talk: func (GssStep) GssReply, step &: GssStep, f &: _Fault): GssReply:
+    answer := talk(step)
+    step.context = answer.context
+    if answer.problem.Len() > 0:
+        _fail(f, "Kerberos: " + answer.problem)
+        answer.output.Free()
+    end
+    ret answer
+end
+
+func _gss_send(
+    c: _Conn*, source: str, command: bson.Doc, answer: GssReply, reply &: bson.Doc, f &: _Fault
+): bool:
+    command.Add("payload", answer.output)
+    answer.output.Free()
+    ret _auth_step(c, source, command, reply, f)
+end
+
+func _gss_talk(
+    c: _Conn*, o &: _Options, talk: func (GssStep) GssReply, step &: GssStep, f &: _Fault
+): bool:
+    mut answer := _gss_answer(talk, step, f)
+    if answer.problem.Len() > 0: ret false end
+    start := bson.New().Add("saslStart", 1).Add("mechanism", _GSSAPI).Add("autoAuthorize", 1)
+    mut reply := bson.Doc {}
+    defer reply.Free()
+    if not _gss_send(c, o.auth_source, start, answer, reply, f): ret false end
+    conversation := reply.Get("conversationId").AsInt()
+    mut rounds := 0
+    until not answer.complete:
+        rounds++
+        if rounds > _GSS_ROUNDS or reply.Get("done").AsBool():
+            _fail(f, "Kerberos: the server ended the login before it was verified")
+            ret false
+        end
+        step.token = reply.Get("payload").AsBinary()
+        answer = _gss_answer(talk, step, f)
+        step.token.Free()
+        step.token = bson.Binary {}
+        if answer.problem.Len() > 0: ret false end
+        next := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+        if not _gss_send(c, o.auth_source, next, answer, reply, f): ret false end
+    end
+    step.stage = 1
+    step.token = reply.Get("payload").AsBinary()
+    answer = _gss_answer(talk, step, f)
+    step.token.Free()
+    step.token = bson.Binary {}
+    if answer.problem.Len() > 0: ret false end
+    last := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+    if not _gss_send(c, o.auth_source, last, answer, reply, f): ret false end
+    if not reply.Get("done").AsBool():
+        _fail(f, "Kerberos: the server did not finish the login")
+        ret false
+    end
+    ret true
+end
+
+@en "ConnectGss"
+@fa "اتصال کربروس"
+pub func ConnectGss(uri: str, talk: func (GssStep) GssReply): Client:
+    client := _blank()
+    client[0].opts.gss.Push(talk)
+    ret Client { handle = _open(client, uri) as void* }
+end
+
+@en "NewGssPool"
+@fa "استخر جدید کربروس"
+pub func NewGssPool(uri: str, limit: int, talk: func (GssStep) GssReply): Pool:
+    made := NewPool(uri, limit)
+    pool := made.handle as _Pool*
+    pool[0].gss.Push(talk)
+    ret made
+end

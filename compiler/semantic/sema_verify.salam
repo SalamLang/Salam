@@ -32,10 +32,12 @@ pub const VF_STALE_CODE := 492
 pub const VF_OVERLAP_CODE := 493
 pub const VF_INDEX_CODE := 494
 pub const VF_TASK_CODE := 495
+pub const VF_LEAK_CODE := 496
 
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
 mut g_vf_lent := HashMap {} as HashMap<int, int>
+mut g_vf_enums := HashMap {} as HashMap<str, bool>
 
 pub struct Vf:
     pub fnid: int = 0
@@ -46,7 +48,10 @@ pub struct Vf:
     pub par: Vector<int> = Vector {}
     pub lamb: Vector<int> = Vector {}
     pub seen: HashMap<int, bool> = HashMap {} as HashMap<int, bool>
+    pub known: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    pub known_as: HashMap<int, str> = HashMap {} as HashMap<int, str>
     pub from: int = 0
+    pub in_defer: bool = false
 end
 
 func vf_ptr(ts: str): bool:
@@ -57,6 +62,26 @@ func vf_func(ts: str): bool:
     ret str.StartsWith(ts, "func") or str.StartsWith(ts, "extern func")
 end
 
+func vf_plain_enum(s &: Sema, ts: str): bool:
+    if g_vf_enums.Has(ts):
+        ret g_vf_enums.Get(ts)
+    end
+    mut plain := false
+    repeat s.syms.Len() in i:
+        k := s.syms.Ref(i).kind
+        ty := s.syms.Ref(i).ty
+        if (k != SYM_STRUCT and k != SYM_ENUM) or ty < 0 or not str.Equals(type_to_string(s, ty), ts):
+            continue
+        end
+        plain = k == SYM_ENUM and not s.syms.Ref(i).enum_data and ty_at(s, ty).enum_val_kind == tok.TV_INT
+        if not plain:
+            break
+        end
+    end
+    g_vf_enums.Put(co.Share(ts + ""), plain)
+    ret plain
+end
+
 func vf_scalar(s &: Sema, ts: str): bool:
     if str.Len(ts) == 0 or str.Equals(ts, "void"):
         ret true
@@ -64,7 +89,7 @@ func vf_scalar(s &: Sema, ts: str): bool:
     if vf_ptr(ts) or str.Equals(ts, "str") or ow_is_container(ts) or vf_func(ts):
         ret false
     end
-    ret su_prim_ts(ts) or (s.global != 0 and str.StartsWith(ts, "range"))
+    ret su_prim_ts(ts) or (s.global != 0 and str.StartsWith(ts, "range")) or vf_plain_enum(s, ts)
 end
 
 func vf_index(v &: Vf, a &: at.Ast, nid: int, parent: int, lam: int):
@@ -136,6 +161,16 @@ func vf_binds(v &: Vf, a &: at.Ast, loop: int, name: str, use: int): bool:
 end
 
 func vf_decl_of(v &: Vf, a &: at.Ast, name: str, use: int): int:
+    if v.known.Has(use) and str.Equals(v.known_as.Get(use), name):
+        ret v.known.Get(use)
+    end
+    d := vf_find_decl(v, a, name, use)
+    v.known.Put(use, d)
+    v.known_as.Put(use, co.Share(name + ""))
+    ret d
+end
+
+func vf_find_decl(v &: Vf, a &: at.Ast, name: str, use: int): int:
     mut i := v.pos.Has(use) ? v.pos.Get(use) : v.order.Len() - 1
     until i >= 0:
         d := v.order.Get(i)
@@ -540,7 +575,7 @@ func vf_diag(s &: Sema, v &: Vf, a &: at.Ast, code: int, nid: int, msg: str, hel
     end
     v.seen.Put(key, true)
     if g_sm_strict == 2:
-        until g_vf_count.Len() < 6:
+        until g_vf_count.Len() < 7:
             g_vf_count.Push(0)
         end
         c := code - VF_RAW_CODE
@@ -632,6 +667,26 @@ func vf_calls_value(a &: at.Ast, s &: Sema, call: int): bool:
     ret false
 end
 
+func vf_item_of(v &: Vf, a &: at.Ast, nid: int, name: str): bool:
+    mut root := nid
+    until root != 0 and at.KindOf(a, root) == at.AST_MEMBER:
+        root = at.At(a, root).a
+    end
+    if root == 0 or at.KindOf(a, root) != at.AST_IDENTIFIER:
+        ret false
+    end
+    d := vf_decl_of(v, a, at.At(a, root).name, root)
+    init := d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL ? 0 : at.At(a, d).a
+    if init == 0 or at.KindOf(a, init) != at.AST_CALL or at.At(a, init).a == 0:
+        ret false
+    end
+    callee := at.At(a, init).a
+    if at.KindOf(a, callee) != at.AST_MEMBER or not vf_base_is(a, at.At(a, callee).a, name):
+        ret false
+    end
+    ret str.StartsWith(name, "__ea") or ow_is_container(at.At(a, at.At(a, callee).a).type_str)
+end
+
 func vf_breaks(
     s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str, root: str, value: bool
 ): bool:
@@ -650,7 +705,7 @@ func vf_breaks(
     end
     recv := vf_receiver(s, a, nid)
     direct := recv != 0 and ow_is_container(at.At(a, recv).type_str) ? recv : 0
-    if recv != 0 and not vf_base_is(a, recv, name) and
+    if recv != 0 and not vf_base_is(a, recv, name) and not vf_item_of(v, a, recv, name) and
         vf_bad(v, a, vf_effect(s, a, nid, 0), value, direct, root) and
         vf_has_root(s, v, a, recv, root):
         ret true
@@ -658,6 +713,7 @@ func vf_breaks(
     repeat at.ChildCount(a, nid) in i:
         c := at.Child(a, nid, i)
         if c != 0 and not vf_scalar(s, at.At(a, c).type_str) and not vf_base_is(a, c, name) and
+            not vf_item_of(v, a, c, name) and
             vf_bad(v, a, vf_effect(s, a, nid, i + 1), value, 0, root) and vf_has_root(s, v, a, c, root):
             if recv == 0 or not ow_is_container(at.At(a, recv).type_str):
                 ret true
@@ -756,6 +812,73 @@ func vf_loop_start(v &: Vf, a &: at.Ast, site: int, d: int): int:
     ret from
 end
 
+func vf_take_at(v &: Vf, a &: at.Ast, d: int, path: str, last: int): int:
+    blk := vf_block_of(v, a, d)
+    mut i := v.fin.Get(v.pos.Get(d)) + 1
+    until i <= last:
+        n := v.order.Get(i)
+        if at.KindOf(a, n) == at.AST_ASSIGN and vf_parent(v, n) == blk and
+            str.Equals(vf_path(a, at.At(a, n).a), path) and sf_empty_lit(a, at.At(a, n).b):
+            ret v.fin.Get(i) + 1
+        end
+        i++
+    end
+    ret -1
+end
+
+func vf_take_end(v &: Vf, a &: at.Ast, d: int, name: str, from: int, last: int): int:
+    blk := vf_block_of(v, a, d)
+    lam := v.lamb.Get(v.pos.Get(d))
+    mut stop := last + 1
+    mut i := from
+    until i <= last:
+        u := v.order.Get(i)
+        if at.KindOf(a, u) == at.AST_IDENTIFIER and str.Equals(at.At(a, u).name, name):
+            m := vf_parent(v, u)
+            c := vf_parent(v, m)
+            reads := at.KindOf(a, m) == at.AST_MEMBER and at.KindOf(a, c) == at.AST_CALL and
+                at.At(a, c).a == m and ow_is_container(at.At(a, u).type_str)
+            if not reads or v.lamb.Get(i) != lam:
+                mut p := u
+                until p != 0 and p != blk:
+                    here := v.pos.Get(p)
+                    stop = here < stop ? here : stop
+                    p = vf_parent(v, p)
+                end
+            end
+        end
+        i++
+    end
+    ret stop
+end
+
+func vf_renewed(s &: Sema, v &: Vf, a &: at.Ast, d: int, src: int, from: int): int:
+    if at.At(a, d).a == src or at.KindOf(a, src) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    c := vf_decl_of(v, a, at.At(a, src).name, src)
+    if c == 0 or at.KindOf(a, c) != at.AST_VAR_DECL or v.pos.Get(c) < from or
+        v.pos.Get(c) >= v.pos.Get(src):
+        ret 0
+    end
+    made := at.At(a, c).a
+    ret made == 0 or vf_ptr(at.At(a, made).type_str) or vf_borrows(s, v, a, made) ? 0 : c
+end
+
+func vf_lent_from(v &: Vf, a &: at.Ast, src: int, c: int): int:
+    blk := vf_block_of(v, a, c)
+    mut start := v.pos.Get(vf_parent(v, src))
+    mut p := vf_parent(v, src)
+    until p != 0 and p != blk:
+        k := at.KindOf(a, p)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH or k == at.AST_LAMBDA:
+            start = v.pos.Get(p)
+        end
+        p = vf_parent(v, p)
+    end
+    ret start
+end
+
 func vf_check_live(
     s &: Sema, v &: Vf, a &: at.Ast, d: int, name: str, init: int, from: int, value: bool
 ):
@@ -771,8 +894,18 @@ func vf_check_live(
     v.from = init
     last := vf_last_use(s, v, a, d, 0)
     late := vf_defer_uses(v, a, name, from, last)
+    kept := value and at.KindOf(a, d) == at.AST_VAR_DECL and at.At(a, d).a == init ? vf_path(a, init) : ""
+    took := str.Len(kept) > 0 ? vf_take_at(v, a, d, kept, last) : -1
+    back := took < 0 ? -1 : vf_take_end(v, a, d, name, took, last)
+    fresh := vf_renewed(s, v, a, d, init, from)
+    fresh_at := fresh != 0 ? v.pos.Get(fresh) : last + 1
+    fresh_to := fresh != 0 ? vf_lent_from(v, a, init, fresh) : 0
     mut i := from
     until i <= last:
+        if i >= took and i < back:
+            i = back
+            continue
+        end
         nid := v.order.Get(i)
         waits := at.KindOf(a, nid) == at.AST_DEFER and not late and
             v.fin.Get(v.pos.Get(vf_block_of(v, a, nid))) >= last
@@ -782,6 +915,9 @@ func vf_check_live(
         end
         repeat roots.Len() in q:
             root := roots.Get(q)
+            if i >= fresh_at and i < fresh_to and str.Equals(root, at.At(a, fresh).name):
+                continue
+            end
             if not str.Equals(root, "?") and not str.Equals(root, name) and vf_breaks(s, v, a, nid, name, root, value):
                 rname := vf_root_text(root)
                 vf_diag(
@@ -1127,7 +1263,7 @@ func vf_index_proof(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     iname := rg_text_or(a, ix, i18.Tr("the index"), s.lang)
     mut test := iname + " < " + cname + ".Len()"
     if (miss & 1) != 0 and at.KindOf(a, ix) != at.AST_LITERAL:
-        test = iname + " >= 0 and " + test
+        test = iname + (miss == 1 and n.kind != at.AST_SLICE ? " >= 0" : " >= 0 and " + test)
     end
     vf_diag(
         s,
@@ -1602,6 +1738,8 @@ func vf_free(v &: Vf):
     v.par.Free()
     v.lamb.Free()
     v.seen.Free()
+    v.known.Free()
+    v.known_as.Free()
 end
 
 pub func SetStrict(mode: int):
@@ -1641,7 +1779,23 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
             vf_node(s, v, a, nid)
             p++
         end
+        sl_check(s, v, a)
+        if not has_marker(a, fnid, "leak"):
+            vl_function(s, v, a)
+        end
         vf_free(v)
     end
     RangeProofReset()
+    g_vl_paths.Free()
+    g_vl_paths = HashMap {} as HashMap<str, str>
+    g_vf_enums.Free()
+    g_vf_enums = HashMap {} as HashMap<str, bool>
+    g_vl_reach.Free()
+    g_vl_reach = HashMap {} as HashMap<str, bool>
+    g_vl_types.Free()
+    g_vl_types = HashMap {} as HashMap<str, int>
+    g_vl_typed = 0
+    g_vl_sum.Free()
+    g_vl_sum = HashMap {} as HashMap<str, int>
+    g_vl_bits.Clear()
 end

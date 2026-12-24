@@ -85,8 +85,11 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
-<p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
+<p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. A <code>+</code> stays a <code>+</code>; write a space as <code>%20</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
 <p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsCertificateKeyFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code>, <code>retryReads</code>, <code>compressors</code> and <code>zlibCompressionLevel</code> (checked, but zlib has one level here), and for <code>mongodb+srv</code> <code>srvServiceName</code>, <code>srvMaxHosts</code>, <code>srvAllowedHostsSuffix</code> and <code>srvNameServer</code>. Options it does not know are ignored.</p>
+<p>A server on the same machine can also be reached through its Unix socket. Write the path where the host goes, percent encoded, with <code>%2F</code> for every <code>/</code>; it must end in <code>.sock</code>:</p>
+<pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@%2Ftmp%2Fmongodb-27017.sock/bookshop?authSource=admin</code></pre>
+<p>On Windows (10 version 1803 or later) the path may start with a drive letter, such as <code>C%3A%5Ctemp%5Cmongodb-27017.sock</code>; MongoDB itself does not listen on a socket on Windows, so there it reaches a proxy or another program that does. TLS cannot be used on a socket. Members of a replica set are found by their network addresses, so add <code>directConnection=true</code> to stay on the socket with a replica set member. A socket path named by a server is never followed.</p>
 
 <h2 id="guide-x509">Guide: log in with a certificate (X.509)</h2>
 <p>The server can know a client by its TLS certificate instead of a password. Create a user in <code>$external</code> whose name is the subject of the certificate:</p>
@@ -98,13 +101,42 @@ db.getSiblingDB("$external").runCommand({
 })</code></pre>
 <p>Then name the mechanism and the file in the connection string. The file is PEM and holds the certificate, any intermediates and the private key:</p>
 <pre class="code" dir="ltr"><code>mongodb://db.example.com/shop?tls=true&amp;tlsCAFile=ca.pem&amp;tlsCertificateKeyFile=client.pem&amp;authMechanism=MONGODB-X509</code></pre>
-<p>No user name or password is needed. <code>tlsCertificateKeyFile</code> also works with a password login, for a server that asks every client for a certificate. RSA, P-256 and P-384 keys are read; an encrypted key is not. When the server does not accept the certificate it may just close the connection, and its log says why.</p>
+<p>No user name or password is needed. <code>tlsCertificateKeyFile</code> also works with a password login, for a server that asks every client for a certificate. RSA, P-256 and P-384 keys are read. For an encrypted key add <code>tlsCertificateKeyFilePassword</code> (percent-encoded); a password in a connection string is as sensitive as the key file. When the server does not accept the certificate it may just close the connection, and its log says why.</p>
 
 <h2 id="guide-aws">Guide: log in with AWS (IAM)</h2>
 <p>MongoDB Atlas and MongoDB Enterprise can know a program by its AWS identity, so no database password is stored anywhere:</p>
 <pre class="code" dir="ltr"><code>mongodb+srv://cluster0.example.mongodb.net/shop?authMechanism=MONGODB-AWS</code></pre>
 <p>The keys are found the way other AWS tools find them, in this order: <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code> and <code>AWS_SESSION_TOKEN</code>; a web identity token (<code>AWS_WEB_IDENTITY_TOKEN_FILE</code> and <code>AWS_ROLE_ARN</code>); the container credentials address (ECS and EKS); and the EC2 instance role. Keys in the connection string are refused. Temporary keys that were fetched are kept until five minutes before they expire. The secret key is never sent: the server gets a signed request that it checks with AWS. A temporary session token is sent to the server, so use TLS. MongoDB 4.4 or newer is needed. Only the first source that is configured is used: if it fails, the login fails.</p>
 <p>The community server has no AWS login, so this part was tested against a test server that checks the signature, not against Atlas.</p>
+
+<h2 id="guide-oidc">Guide: log in with an identity provider (OIDC)</h2>
+<p>With <code>authMechanism=MONGODB-OIDC</code> the program signs in with a short-lived access token from an identity provider, so it holds no database password. MongoDB Atlas and MongoDB Enterprise accept this; the community server does not. It is meant for programs and services: the login that opens a browser for a person is not part of this driver.</p>
+<p>On a cloud or a cluster, <code>authMechanismProperties</code> says where the token comes from:</p>
+<pre class="code" dir="ltr"><code>mongodb+srv://cluster0.example.mongodb.net/shop?authMechanism=MONGODB-OIDC&amp;authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:api://my-app</code></pre>
+<ul>
+<li><code>ENVIRONMENT:azure</code> asks the Azure instance metadata service for a managed identity token. It needs <code>TOKEN_RESOURCE</code>. A user name in the address is sent as the client ID.</li>
+<li><code>ENVIRONMENT:gcp</code> asks the Google Cloud metadata server. It needs <code>TOKEN_RESOURCE</code>, the audience of the token.</li>
+<li><code>ENVIRONMENT:k8s</code> reads the Kubernetes service account token: the file named by <code>AZURE_FEDERATED_TOKEN_FILE</code> or <code>AWS_WEB_IDENTITY_TOKEN_FILE</code>, else the standard service account file.</li>
+<li><code>ENVIRONMENT:test</code> reads the file named by <code>OIDC_TOKEN_FILE</code>.</li>
+</ul>
+<p>A <code>TOKEN_RESOURCE</code> may contain colons, but not a comma. Percent-encode characters that have a meaning in an address, such as <code>&amp;</code> and <code>%</code>.</p>
+<p>For any other provider, give <code>Connect</code> or <code>NewPool</code> a function that returns the access token, and leave <code>ENVIRONMENT</code> out:</p>
+<pre class="code" dir="ltr"><code>import db.mongodb
+import io
+
+func token(request: mongodb.OidcRequest): str:
+    println "a token is needed, within", request.timeout_ms, "ms"
+    ret io.ReadFile("/run/secrets/token")
+end
+
+func main:
+    client := mongodb.Connect("mongodb://db.example.com/shop?tls=true&amp;authMechanism=MONGODB-OIDC", token)
+    defer client.Close()
+    println client.Ok(), client.Error()
+end</code></pre>
+<p><code>request.user</code> is the user name from the address, which may be empty. The driver copies the text you return and does not free it. Return an empty string when there is no token, and the login fails. The driver cannot stop a function that takes too long, so keep to <code>request.timeout_ms</code>. A pool calls the function from whichever thread is connecting, so it may run on several threads at once.</p>
+<p>Each client keeps its token and uses it again when it has to reconnect. When the server no longer takes that token, or answers that it has expired, the client asks for a new one, signs in again on the same connection and sends the command once more. This also works inside a transaction. A token is a password while it lasts, so use TLS.</p>
+<p>This part was tested against a test server and a stand-in for the Azure and Google metadata services. It has not been run against MongoDB Enterprise or Atlas.</p>
 
 <h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
 <p>Hosted servers such as Atlas give one name instead of a list:</p>
@@ -119,6 +151,10 @@ db.getSiblingDB("$external").runCommand({
 <p><strong>When a server fails.</strong> A write that names one document or inserts documents is sent once more if the connection drops or the primary steps down, and the server makes sure it is applied once. Reads are retried once too. <code>UpdateMany</code>, <code>DeleteMany</code>, <code>RunCommand</code> and reading the next batch of a cursor are not retried. While there is no primary, a call waits up to <code>serverSelectionTimeoutMS</code> (30 seconds) for one.</p>
 <p><strong>Not losing writes.</strong> Before MongoDB 5.0 a write was confirmed by the primary alone, and could be lost when that server died. Add <code>w=majority</code> to the connection string for data that matters. With a member down, creating an index on 4.4 or newer waits until it is back.</p>
 <p><strong>Sharding.</strong> Connect to one or more <code>mongos</code> routers as you would to a single server. The client picks one with a short round trip.</p>
+
+<h2 id="guide-loadbalancer">Guide: behind a load balancer</h2>
+<p>When MongoDB is reached through a load balancer, such as a serverless service or HAProxy in front of <code>mongos</code>, add <code>loadBalanced=true</code> to the connection string. It needs one host, and no <code>replicaSet</code> or <code>directConnection=true</code>. The server must be told about the balancer (<code>mongos</code> uses <code>loadBalancerPort</code>); otherwise connecting fails and says that it does not support this mode.</p>
+<p>The client keeps one connection and does not check the servers in the background. A cursor lives on the connection that made it: if that connection drops, <code>Next</code> returns false and <code>Error</code> says the connection was lost, so run the query again. A change stream resumes by itself.</p>
 
 <h2 id="guide-transaction">Guide: sessions and transactions</h2>
 <p><strong>What belongs to a transaction.</strong> Only operations on the databases taken from the session with <code>DB</code>. A collection taken from the client at the same time works outside the transaction and does not see its changes before the commit.</p>
@@ -139,16 +175,58 @@ db.getSiblingDB("$external").runCommand({
 <p><strong>When something fails</strong> during an upload, the file does not appear. The chunks already written stay in the collection. When <code>Write</code> returned false, call <code>Abort</code> instead of <code>Close</code> to remove them. When <code>Close</code> itself failed, <code>Delete(upload.id)</code> removes them and returns false, since there is no file; do that only for an id the driver made, never for your own <code>_id</code>. A download checks that every chunk is there and has the right size, and fails instead of returning a shortened file.</p>
 <p><strong>Indexes</strong> on the two collections are made before the first upload when the bucket is empty. A bucket from a session's database takes part in its transaction; transactions are limited in size and time, so keep such files small.</p>
 
+<h2 id="guide-pool">Guide: many threads, one pool</h2>
+<p>A <code>Client</code> belongs to one thread at a time. A server with many threads makes one pool, and each thread borrows a client for the piece of work it has and gives it back.</p>
+<pre class="code" dir="ltr"><code>pool := mongodb.NewPool("mongodb://localhost:27017/shop", 16)
+client := pool.Acquire()
+defer pool.Release(client)</code></pre>
+<p><code>Acquire</code> makes a client when none is idle and fewer than the limit exist. At the limit it waits, 30 seconds unless you give a number of milliseconds, and then returns a client whose <code>Ok</code> is false. Close cursors, change streams, uploads and downloads, and end sessions, before <code>Release</code>: a client with any of them left open is closed instead of being lent again. Do not use a client, or anything made from it, after you have released it.</p>
+
+<h2 id="guide-encryption">Guide: field level encryption</h2>
+<p>A field can be encrypted before it leaves your program, so the server only ever holds ciphertext. <strong>Nothing is encrypted automatically</strong>: you call <code>Encrypt</code> for each value you want protected, and a value you insert without it is stored as plain text.</p>
+<pre class="code" dir="ltr"><code>enc := mongodb.NewEncryption(client, "encryption", "__keyVault", providers)
+_id := enc.CreateDataKey(bson.Parse(`{"keyAltNames": ["patients"]}`))
+options := bson.New().Add("algorithm", "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic").Add("keyAltName", "patients")
+ssn := enc.Encrypt(form.Get("ssn"), options)
+_saved := patients.InsertOne(bson.New().Add("ssn", ssn))
+plain := enc.DecryptDoc(patients.FindOne(bson.New().Add("ssn", ssn)))</code></pre>
+<p>Each value is encrypted with a data key. The data keys are kept in a collection, the key vault, and are themselves encrypted with your master key, 96 random bytes that you keep outside the database. Lose the master key and the data cannot be read. The <code>Deterministic</code> algorithm gives the same ciphertext for the same value, so you can still search for it by equality, which also shows which records share a value; <code>Random</code> does not allow searching and leaks less. Deterministic encryption refuses documents, arrays, booleans, doubles and decimals. <code>DecryptDoc</code> decrypts what you read back. The format is the one other MongoDB drivers use, so they can read these values with the same master key.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>This release has no OIDC login and no <code>loadBalanced</code> mode. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads.</p>
+<p>OIDC login has no browser flow and was not run against a real server. Kerberos is not supported. Field level encryption is explicit only, with a local master key: there is no automatic encryption, no Queryable Encryption and no cloud key service. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
-doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>.
+doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>. A second argument is a function that returns an OIDC access token.
+doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet. A third argument is a function that returns an OIDC access token.
+doc.OidcRequest = What the driver passes to your OIDC sign-in function.
+doc.OidcRequest.user = The user name from the connection string, which may be empty.
+doc.OidcRequest.timeout_ms = How long the function has to return a token, in milliseconds.
+doc.NewEncryption = Makes the object that encrypts and decrypts fields. It takes a client, the database and collection that hold the data keys, and the key providers: <code>local.key</code>, 96 bytes.
+doc.Encryption = Encrypts and decrypts single values with client-side field level encryption.
+doc.Encryption.handle = The memory of the object. You never need to touch it.
+doc.Encryption.Ok = Whether the last call succeeded.
+doc.Encryption.Error = What went wrong in the last call.
+doc.Encryption.CreateDataKey = Makes a data key, stores it encrypted in the key vault and returns its id. Options: <code>keyAltNames</code> and <code>keyMaterial</code>.
+doc.Encryption.Encrypt = Encrypts one value. Options: <code>algorithm</code>, and one of <code>keyId</code> and <code>keyAltName</code>. Returns a binary of subtype 6, empty on failure.
+doc.Encryption.Decrypt = Decrypts one encrypted binary into a document whose field <code>v</code> is the value.
+doc.Encryption.DecryptDoc = Returns a copy of a document with every encrypted value in it decrypted, nested ones included.
+doc.Encryption.GetKey = The key vault document of a data key id; empty when there is none.
+doc.Encryption.GetKeyByAltName = The key vault document that has this name; empty when there is none.
+doc.Encryption.GetKeys = A cursor over all data keys.
+doc.Encryption.DeleteKey = Deletes a data key. Values encrypted with it can no longer be read.
+doc.Encryption.AddKeyAltName = Gives a data key another name. A name belongs to one key only.
+doc.Encryption.RemoveKeyAltName = Takes a name from a data key.
+doc.Encryption.Close = Frees the object and wipes the keys from memory.
+doc.Pool = Clients shared by many threads, each lent to one thread at a time.
+doc.Pool.handle = The pool's memory. You never need to touch it.
+doc.Pool.Acquire = Borrows a client, waiting while all are lent. Takes a time limit in milliseconds, 30 seconds by default. Check <code>Ok</code>.
+doc.Pool.Release = Gives a borrowed client back. A client with a cursor, stream, upload or session still open is closed instead.
+doc.Pool.Close = Closes the idle clients; lent ones are closed when they are released.
 doc.Client = A connection to a MongoDB server. Use one client per thread.
 doc.Client.handle = The client's memory. You never need to touch it.
 doc.Client.Ok = False when the last operation failed.
@@ -164,7 +242,7 @@ doc.Client.UseServerApi = Sends the Stable API version, such as <code>"1"</code>
 doc.Client.DB = The database with this name. Nothing is sent to the server, and there is nothing to free.
 doc.Client.DefaultDB = The database named in the connection string, or <code>test</code>.
 doc.Client.ListDatabaseNames = The names of all databases. The vector and its strings are yours to free.
-doc.Client.Close = Closes the connection and frees the client, its databases and collections. Cursors, change streams, uploads and downloads that are still open must still be closed; after the client is closed they report that it is, and the memory is released with the last of them.
+doc.Client.Close = Closes the connections and frees what the client holds. Databases, collections, sessions and buckets made from it stay safe to call: they fail with <code>the client is closed</code>. Cursors, change streams, uploads and downloads that are still open must still be closed. Each closed client keeps a small record, so keep one client for the life of the program instead of connecting for every request.
 doc.Client.StartSession = Starts a session, for transactions and for reading your own writes. Options: <code>causalConsistency</code>, and the defaults of its transactions.
 doc.Session = A sequence of operations that belong together. Only what is done through its <code>DB</code> is part of it.
 doc.Session.handle = Where the session is remembered inside its client.
@@ -278,6 +356,31 @@ doc.Download.Ok = False when the file was not found or is damaged.
 doc.Download.Error = What went wrong.
 doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
+ex.NewPool = db-mongodb-Pool
+ex.OidcRequest = db-mongodb-OidcRequest
+ex.OidcRequest.user = db-mongodb-OidcRequest
+ex.OidcRequest.timeout_ms = db-mongodb-OidcRequest
+ex.NewEncryption = db-mongodb-Encryption
+ex.Encryption = db-mongodb-Encryption
+ex.Encryption.handle = db-mongodb-Encryption
+ex.Encryption.Ok = db-mongodb-Encryption
+ex.Encryption.Error = db-mongodb-Encryption
+ex.Encryption.CreateDataKey = db-mongodb-Encryption
+ex.Encryption.Encrypt = db-mongodb-Encryption
+ex.Encryption.Decrypt = db-mongodb-Encryption
+ex.Encryption.DecryptDoc = db-mongodb-Encryption
+ex.Encryption.GetKey = db-mongodb-Encryption
+ex.Encryption.GetKeyByAltName = db-mongodb-Encryption
+ex.Encryption.GetKeys = db-mongodb-Encryption
+ex.Encryption.DeleteKey = db-mongodb-Encryption
+ex.Encryption.AddKeyAltName = db-mongodb-Encryption
+ex.Encryption.RemoveKeyAltName = db-mongodb-Encryption
+ex.Encryption.Close = db-mongodb-Encryption
+ex.Pool = db-mongodb-Pool
+ex.Pool.handle = db-mongodb-Pool
+ex.Pool.Acquire = db-mongodb-Pool
+ex.Pool.Release = db-mongodb-Pool
+ex.Pool.Close = db-mongodb-Pool
 ex.Client = db-mongodb-Client
 ex.Client.handle = db-mongodb-Client
 ex.Client.Ok = db-mongodb-Client

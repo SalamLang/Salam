@@ -1,0 +1,263 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import crypto
+import db.mongodb.atlas
+import encoding
+import encoding.json
+import net.tcp
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := 0
+mut nonce := "first-nonce"
+mut bearer := "token-"
+mut issued := 0
+
+func header_of(request: str, name: str): str:
+    lines := request.Split("\r\n")
+    wanted := name.Lower() + ": "
+    each line in lines:
+        if line.Lower().StartsWith(wanted):
+            ret line.Substr(wanted.Len(), line.Len() - wanted.Len())
+        end
+    end
+    ret ""
+end
+
+func param(login: str, name: str): str:
+    parts := login.Substr(7, login.Len() - 7).Split(", ")
+    each part in parts:
+        if part.StartsWith(name + "="):
+            value := part.Substr(name.Len() + 1, part.Len() - name.Len() - 1)
+            if value.StartsWith("\""): ret value.Substr(1, value.Len() - 2) end
+            ret value
+        end
+    end
+    ret ""
+end
+
+func signed_in(login: str, method: str, target: str): bool:
+    if not login.StartsWith("Digest "): ret false end
+    if param(login, "uri") != target or param(login, "nonce") != nonce: ret false end
+    first := crypto.Md5Hex("public:Atlas API:private")
+    second := crypto.Md5Hex(method + ":" + target)
+    expected := crypto.Md5Hex(first + ":" + nonce + ":" + param(login, "nc") + ":" +
+        param(login, "cnonce") + ":auth:" + second)
+    ret param(login, "response") == expected
+end
+
+func reply(c: tcp.Conn, status: str, extra: str, body: str):
+    tcp.Write(c, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\n" + extra +
+        "Content-Length: " + body.Len() + "\r\nConnection: close\r\n\r\n" + body)
+end
+
+func page(from: int, count: int): str:
+    mut items := Vector {} as Vector<str>
+    repeat count in i:
+        items.Push("{\"id\":\"p" + (from + i) + "\"}")
+    end
+    ret "{\"results\":" + json.Array(items) + ",\"totalCount\":502}"
+end
+
+func token_reply(c: tcp.Conn, login: str, body: str):
+    wanted := "Basic " + encoding.Base64Encode("sa-id:sa-secret")
+    if login != wanted or body != "grant_type=client_credentials":
+        reply(c, "401 Unauthorized", "", "{\"error\":\"invalid_client\"}")
+        ret
+    end
+    issued++
+    reply(c, "200 OK", "",
+        "{\"access_token\":\"" + bearer + issued + "\",\"expires_in\":3600}")
+end
+
+func serve_one(c: tcp.Conn): bool:
+    mut request := ""
+    until not request.Includes("\r\n\r\n"):
+        piece := tcp.Read(c, 4096)
+        if piece.Len() == 0: ret true end
+        request += piece
+    end
+    head_end := request.Find("\r\n\r\n")
+    wanted := header_of(request, "Content-Length").ToInt()
+    mut body := request.Substr(head_end + 4, request.Len() - head_end - 4)
+    until body.Len() < wanted:
+        piece := tcp.Read(c, 4096)
+        if piece.Len() == 0: break end
+        body += piece
+    end
+    words := request.Substr(0, request.Find("\r\n")).Split(" ")
+    method := words.Get(0)
+    target := words.Get(1)
+    if target == "/api/atlas/v2/shutdown":
+        reply(c, "200 OK", "", "{}")
+        ret false
+    end
+    seen++
+    login := header_of(request, "Authorization")
+    if target == "/api/oauth/token":
+        token_reply(c, login, body)
+        ret true
+    end
+    if login.StartsWith("Bearer "):
+        if login != "Bearer " + bearer + issued:
+            reply(c, "401 Unauthorized", "", "{\"detail\":\"expired token\"}")
+            ret true
+        end
+    else not signed_in(login, method, target):
+        if login.Len() == 0 and body.Len() > 0:
+            println "  a body was sent before the login"
+        end
+        stale := login.Len() > 0 and param(login, "nonce") != nonce
+        reply(c, "401 Unauthorized", "WWW-Authenticate: Digest realm=\"Atlas API\", " +
+            "domain=\"\", nonce=\"" + nonce + "\", algorithm=MD5, qop=\"auth\", stale=" +
+            (stale ? "true" : "false") + "\r\n",
+            "{\"detail\":\"You are not authorized for this resource.\",\"errorCode\":\"NO_LOGIN\"}")
+        ret true
+    end
+    if target.EndsWith("/groups/missing"):
+        reply(c, "404 Not Found", "",
+            "{\"detail\":\"No such project.\",\"errorCode\":\"GROUP_NOT_FOUND\"}")
+    else target.EndsWith("/groups/busy"):
+        reply(c, "429 Too Many Requests", "Retry-After: 7\r\n",
+            "{\"reason\":\"Too Many Requests\",\"errorCode\":\"RATE_LIMITED\"}")
+    else target.EndsWith("/groups?pageNum=1&itemsPerPage=500"):
+        reply(c, "200 OK", "", page(0, 500))
+    else target.EndsWith("/groups?pageNum=2&itemsPerPage=500"):
+        reply(c, "200 OK", "", page(500, 2))
+    else target.Includes("?pageNum="):
+        reply(c, "200 OK", "", "{\"results\":[{\"name\":\"only\"}],\"totalCount\":1}")
+    else method == "DELETE":
+        reply(c, "204 No Content", "", "")
+    else:
+        accept := header_of(request, "Accept")
+        version := accept.Substr(accept.Find("atlas.") + 6, 10)
+        println "  got", method, target, version, body
+        reply(c, "200 OK", "", "{\"ok\":true}")
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func report(a &: atlas.Client, answer: str):
+    println " ", a.Ok(), a.Status(), answer, a.ErrorCode(), a.Error(), "requests", seen
+    seen = 0
+end
+
+func addresses():
+    println "addresses"
+    mut a := atlas.NewClient("public", "private")
+    println a.SetBaseUrl("http://example.com"), a.Error()
+    println a.SetBaseUrl("http://127.0.0.1.example.com")
+    println a.SetBaseUrl("https://cloud.mongodb.com/")
+    a.Close()
+    report(a, a.Project("p1"))
+    mut b := atlas.NewClient("public", "private")
+    report(b, b.Request("GET", "groups", ""))
+    report(b, b.Project(""))
+    report(b, b.Cluster("p1", ".."))
+    println b.DeleteCluster("p1", ""), b.DeleteProject("."), seen
+    println b.Clusters("").Len(), b.Error()
+    b.Close()
+end
+
+func keys(base: str):
+    println "wrong key"
+    mut wrong := atlas.NewClient("public", "guess")
+    wrong.SetBaseUrl(base)
+    report(wrong, wrong.Project("p1"))
+    wrong.Close()
+
+    println "api key"
+    mut a := atlas.NewClient("public", "private")
+    a.SetBaseUrl(base)
+    a.SetTimeout(20000)
+    report(a, a.Project("p1"))
+    report(a, a.Project("p1"))
+    nonce = "second-nonce"
+    report(a, a.CreateProject("shop", "org \"1\""))
+    report(a, a.Cluster("p1", "books"))
+    report(a, a.CreateCluster("p1", "{\"name\":\"books\"}"))
+    report(a, a.PauseCluster("p1", "books"))
+    report(a, a.ResumeCluster("p1", "books"))
+    report(a, a.UpdateCluster("p1", "books", "{\"backupEnabled\":true}"))
+    report(a, a.CreateDatabaseUser("p1", "{\"username\":\"sara\"}"))
+    report(a, a.DatabaseUser("p1", "$external", "a/b=c,d: e+f"))
+    report(a, a.UpdateDatabaseUser("p1", "admin", "sara", "{\"roles\":[]}"))
+    report(a, a.AllowAccess("p1", "10.0.0.0/8", "office"))
+    report(a, a.AllowAccess("p1", "192.0.2.7"))
+    report(a, a.AccessEntry("p1", "10.0.0.0/8"))
+    println a.DeleteAccessEntry("p1", "10.0.0.0/8"), a.DeleteDatabaseUser("p1", "admin", "sara"),
+        a.DeleteCluster("p1", "books"), a.DeleteProject("p1"), a.Status(), seen
+    seen = 0
+
+    println "lists"
+    all := a.Projects()
+    println " ", a.Ok(), all.Len(), all.Get(0), all.Get(501), seen
+    seen = 0
+    println " ", a.Clusters("p1").Get(0), a.DatabaseUsers("p1").Len(), a.AccessList("p1").Len()
+    seen = 0
+
+    println " ", a.List("/api/atlas/v2/orgs").Len()
+    seen = 0
+
+    println "errors"
+    report(a, a.Project("missing"))
+    report(a, a.Project("busy"))
+    println " ", a.RetryAfter()
+    a.Close()
+end
+
+func service(base: str):
+    println "service account"
+    mut wrong := atlas.NewServiceClient("sa-id", "guess")
+    wrong.SetBaseUrl(base)
+    report(wrong, wrong.Project("p1"))
+    wrong.Close()
+
+    mut a := atlas.NewServiceClient("sa-id", "sa-secret")
+    a.SetBaseUrl(base)
+    report(a, a.Project("p1"))
+    report(a, a.Project("p1"))
+    bearer = "renewed-"
+    report(a, a.Project("p1"))
+    report(a, a.Request("GET", "/api/atlas/v2/shutdown", ""))
+    a.Close()
+end
+
+func main:
+    addresses()
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    base := "http://127.0.0.1:" + PORT
+    keys(base)
+    service(base)
+    join(t)
+end

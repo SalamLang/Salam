@@ -1,0 +1,354 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import db.mongodb
+import encoding.bson
+import mem
+import net.tcp
+import os
+import str
+import sync
+
+if SALAM_OS_WINDOWS:
+    extern:
+        func _putenv_s(name: str, value: str): int
+    end
+else:
+    extern:
+        func setenv(name: str, value: str, overwrite: int): int
+    end
+end
+
+const FILE := "mongo_oidc_en.token"
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut wanted := "token-1"
+mut refusals := 0
+mut fetched := 0
+
+func set_env(name: str, value: str):
+    if SALAM_OS_WINDOWS:
+        _putenv_s(name, value)
+    else:
+        setenv(name, value, 1)
+    end
+end
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func databases(request: bson.Doc): int:
+    mut n := 0
+    mut fields := request.Walk()
+    until fields.Next():
+        if fields.Key() == "$db": n++ end
+    end
+    ret n
+end
+
+func sign_in(request: bson.Doc): bson.Doc:
+    payload := request.Get("payload").AsBinary()
+    wrapped := bson.FromBytes(payload.data, payload.len)
+    token := wrapped.Get("jwt").AsString()
+    println "  server got saslStart", request.Get("mechanism").AsString(), request.Get("$db").AsString(), token
+    reply := bson.New()
+    if token == wanted:
+        reply.Add("conversationId", 1).Add("done", true).Add("ok", 1.0)
+    else:
+        reply.Add("ok", 0.0).Add("code", 18).Add("errmsg", "Authentication failed.")
+    end
+    ret reply
+end
+
+func answer(request: bson.Doc, command: str): bson.Doc:
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        println "  server got", command
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25).Add("setName", "rs")
+        reply.Add("logicalSessionTimeoutMinutes", 30).Add("me", "127.0.0.1:" + PORT)
+        reply.Add("ok", 1.0)
+        ret reply
+    end
+    if refusals > 0:
+        refusals--
+        println "  server refused", command
+        reply.Add("ok", 0.0).Add("code", 391).Add("codeName", "ReauthenticationRequired")
+        reply.Add("errmsg", "sign in again")
+        ret reply
+    end
+    if command != "endSessions": println "  server got", command, databases(request) end
+    if command == "find" or command == "getMore":
+        reply.Open("cursor")
+        reply.Add("id", command == "find" ? 5 as i64 : 0 as i64).Add("ns", "shop.books")
+        reply.OpenArray(command == "find" ? "firstBatch" : "nextBatch")
+        reply.OpenItem()
+        reply.Add("_id", command == "find" ? 1 : 2)
+        reply.Close()
+        reply.Close()
+        reply.Close()
+    end
+    if command == "insert": reply.Add("n", 1) end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "hangup": break end
+        if command == "saslStart":
+            send(c, get32(header, 4), sign_in(request))
+        else:
+            send(c, get32(header, 4), answer(request, command))
+        end
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func address(options: str): str:
+    ret "mongodb://127.0.0.1:" + PORT + "/?directConnection=true&authMechanism=MONGODB-OIDC&connectTimeoutMS=2000" + options
+end
+
+func ask(request: mongodb.OidcRequest): str:
+    fetched++
+    println "  asked for a token", fetched, request.user, request.timeout_ms
+    ret "token-" + fetched + "\n"
+end
+
+func drop_link(c: mongodb.Client):
+    lost := c.RunCommand("admin", bson.New().Add("hangup", 1))
+    lost.Free()
+end
+
+func refused(uri: str):
+    c := mongodb.Connect(uri)
+    println c.Ok(), c.Error()
+    c.Close()
+end
+
+func cached(c: mongodb.Client):
+    println "the token is reused"
+    drop_link(c)
+    println c.Ping(), fetched
+
+    println "a cached token the server no longer takes"
+    drop_link(c)
+    wanted = "token-2"
+    println c.Ping(), fetched
+
+    println "a fresh token the server does not take"
+    drop_link(c)
+    wanted = "nothing"
+    println c.Ping(), fetched
+    println c.Error()
+
+    println "the refused token is not kept"
+    wanted = "token-4"
+    println c.Ping(), fetched
+end
+
+func renewed(c: mongodb.Client):
+    one := bson.New()
+    defer one.Free()
+    books := c.DB("shop").Coll("books")
+    println "sign in again during find"
+    wanted = "token-5"
+    refusals = 1
+    cursor := books.Find(one)
+    println "sign in again during getMore"
+    wanted = "token-6"
+    until cursor.Next():
+        println "  got", cursor.Current().Get("_id").AsInt()
+        if cursor.Current().Get("_id").AsInt() == 1: refusals = 1 end
+    end
+    println cursor.Ok(), fetched
+    cursor.Close()
+
+    println "sign in again inside a transaction"
+    s := c.StartSession()
+    println s.StartTransaction()
+    mine := s.DB("shop").Coll("books")
+    println mine.InsertOne(one).ok
+    wanted = "token-7"
+    refusals = 1
+    println mine.InsertOne(one).ok
+    println s.CommitTransaction()
+    s.End()
+
+    println "asked twice"
+    wanted = "token-8"
+    refusals = 2
+    println c.Ping(), fetched
+    println c.Error()
+    println c.Ping(), fetched
+
+    println "the new token is refused"
+    wanted = "nothing"
+    refusals = 1
+    println c.Ping(), fetched
+    println c.Error()
+    wanted = "token-10"
+    println c.Ping(), fetched
+end
+
+func pooled():
+    println "a pool"
+    wanted = "token-11"
+    uri := "mongodb://ann@127.0.0.1:" + PORT + "/?directConnection=true&authMechanism=MONGODB-OIDC"
+    pool := mongodb.NewPool(uri, 2, ask)
+    c := pool.Acquire()
+    println c.Ping(), fetched
+    pool.Release(c)
+    pool.Close()
+end
+
+func captured(): mongodb.Client:
+    prefix := "held" + "-"
+    ret mongodb.Connect(address(""), (request: mongodb.OidcRequest): ret prefix + request.timeout_ms end)
+end
+
+func captured_pool(): mongodb.Pool:
+    prefix := "held" + "-"
+    ret mongodb.NewPool(address(""), 2, (request: mongodb.OidcRequest): ret prefix + request.timeout_ms end)
+end
+
+func kept():
+    println "a function that outlives its maker"
+    wanted = "held-60000"
+    c := captured()
+    println c.Ping()
+    refusals = 1
+    println c.Ping()
+    c.Close()
+    pool := captured_pool()
+    first := pool.Acquire()
+    println first.Ping()
+    drop_link(first)
+    second := pool.Acquire()
+    println second.Ping()
+    drop_link(second)
+    println first.Ping()
+    pool.Release(first)
+    pool.Release(second)
+    pool.Close()
+end
+
+func from_file(kind: str, variable: str):
+    println "environment", kind
+    _written := os.WriteFile(FILE, "from-file\n")
+    set_env(variable, FILE)
+    wanted = "from-file"
+    c := mongodb.Connect(address("&authMechanismProperties=ENVIRONMENT:" + kind))
+    println c.Ok(), c.Error()
+    c.Close()
+    _removed := os.Remove(FILE)
+    missing := mongodb.Connect(address("&authMechanismProperties=ENVIRONMENT:" + kind))
+    println missing.Ok(), missing.Error()
+    missing.Close()
+end
+
+func main:
+    base := "mongodb://localhost/?authMechanism=MONGODB-OIDC"
+    refused(base)
+    refused(base + "&authMechanismProperties=ENVIRONMENT:other")
+    refused(base + "&authMechanismProperties=Unknown:1")
+    refused(base + "&authMechanismProperties=ALLOWED_HOSTS:x")
+    refused(base + "&authSource=admin&authMechanismProperties=ENVIRONMENT:test")
+    refused("mongodb://a:b@localhost/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s")
+    refused("mongodb://a@localhost/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:test")
+    refused(base + "&authMechanismProperties=ENVIRONMENT:azure")
+    refused(base + "&authMechanismProperties=ENVIRONMENT:gcp")
+    refused(base + "&authMechanismProperties=ENVIRONMENT:k8s,TOKEN_RESOURCE:x")
+    both := mongodb.Connect(base + "&authMechanismProperties=ENVIRONMENT:test", ask)
+    println both.Ok(), both.Error()
+    both.Close()
+    other := mongodb.Connect("mongodb://localhost/", ask)
+    println other.Ok(), other.Error()
+    other.Close()
+
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+
+    println "first sign-in"
+    c := mongodb.Connect(address("&appName=books"), ask)
+    println c.Ok(), c.Error(), fetched
+    cached(c)
+    renewed(c)
+    c.Close()
+
+    pooled()
+    kept()
+    from_file("test", "OIDC_TOKEN_FILE")
+    from_file("k8s", "AZURE_FEDERATED_TOKEN_FILE")
+
+    last := mongodb.Connect("mongodb://127.0.0.1:" + PORT + "/?directConnection=true")
+    stop := last.RunCommand("admin", bson.New().Add("shutdown", 1))
+    stop.Free()
+    last.Close()
+    join(t)
+end

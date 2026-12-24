@@ -78,7 +78,7 @@ func known_options(): Vector<str>:
     each name in [
         "--all-features", "--all-profiles", "--arch", "--asan", "--backend", "--bench", "--benchmem", "--benchtime", "--cc",
         "--check", "--check-std", "--client", "--color", "--config", "--const", "--count",
-        "--cover", "--cover-data", "--cover-min", "--cover-out", "--cpu", "--database", "--debug-info",
+        "--cover", "--cover-data", "--cover-min", "--cover-out", "--cpu", "--allow-drop", "--database", "--debug-info", "--drop-table",
         "--define", "--description", "--design", "--desktop", "--dialect", "--embed",
         "--embed-font", "--emit-asm", "--emit-ast", "--emit-bitcode", "--emit-c",
         "--emit-exec", "--emit-llvm", "--emit-obj", "--emit-symbol", "--emit-symbols",
@@ -90,7 +90,7 @@ func known_options(): Vector<str>:
         "--image-base", "--include", "--indent", "--inline", "--interp", "--jit", "--jobs",
         "--keep-temp", "--key", "--lang", "--leaks", "--lib", "--libc", "--libpath",
         "--line-width", "--link", "--link-object", "--linker", "--linker-script", "--lint",
-        "--list", "--log-level", "--lto", "--manifest", "--minify", "--name", "--native-cpu",
+        "--list", "--log-level", "--lto", "--manifest", "--memory", "--minify", "--name", "--native-cpu",
         "--no-color", "--no-fix-order", "--no-freestanding-runtime", "--no-inline",
         "--no-js-minify-names", "--no-minify", "--no-overflow-trap", "--no-parallel",
         "--no-pkg-cache", "--no-timestamp", "--notarize", "--notary-profile", "--obfuscate",
@@ -556,6 +556,7 @@ Commands:
                                                 main.salam, else --lang, else that of most other files;
                                                 build, run and check do the same
   migrate  up|down|status [dir] [--database=URL]
+  migrate  diff name [dir] [--allow-drop] [--drop-table=NAME]
                                                 Run the migrations/NNN_name.sql steps of a project (their
                                                 undo steps are NNN_name.down.sql): up applies every
                                                 pending step, down undoes the last applied one, status
@@ -803,12 +804,15 @@ Build options:
                            comes from an unknown place (E491), a reference used
                            after its container may have changed (E492), a
                            value passed twice to a call that changes it (E493),
-                           an index that may be out of range (E494) and state
-                           shared with a running task (E495) are errors, unless
-                           the function is marked
+                           an index that may be out of range (E494), state
+                           shared with a running task (E495) and a container
+                           that is never freed (E496) are errors, unless the
+                           function is marked
                            '@trusted "reason"'. The signed overflow traps stay on
                            with --release. strict-report shows the same findings
                            as warnings.
+  --memory                 With 'check': print who frees each container, whether
+                           it can grow, and every '@trusted' function
   --range-checks=MODE      Compile-time value checks: on (default; errors for
                            an index, overflow, division by zero or null
                            dereference that always happens, warnings when it
@@ -975,6 +979,8 @@ In an API project (type = "api"):
   salam new output UserView    outputs/user_view.salam with pub struct UserView
   salam new type Email         types/email.salam with pub type Email
   salam new model User         models/user.salam with pub struct User
+In a project with [db], 'new model' adds a table to the struct, and:
+  salam new query users        queries/users.sql
   salam new service billing    services/billing.salam with a pub func
   salam new locale ar          locales/ar.toml with [messages] and [labels]
   salam new rpc Users          rpc/users.salam, the service Users with a Ping method
@@ -1165,7 +1171,7 @@ Inspect options:
   --emit-ast               Lex + parse + analyze, emit the decorated AST as XML
   --emit-symbol            Lex + parse + analyze, emit the symbol table as XML
   --xml-out=FILE           Write XML to FILE (default: stdout)
-  --log-level=LEVEL        trace|debug|info|warn|error|off (default: info)
+  --log-level=LEVEL        trace|debug|info|warn|error|off (default: info; warn for build, run and check)
   --lang=CODE              Language pack (default: en)
   --color / --no-color     Force or disable colored logs (default: auto)
   --error-style=STYLE      rust|gcc|clang (default: rust)
@@ -1201,6 +1207,9 @@ end
 pub func RunCommand(args: Vector<str>): int:
     if args.Len() >= 2 and str.Equals(args.Get(1), "explain"):
         ret ExplainCmd(args)
+    end
+    if args.Len() == 2 and str.Equals(args.Get(1), "__warm"):
+        ret dr.WarmLoop((words: Vector<str>): ret RunCommand(words) end)
     end
     if args.Len() >= 2 and str.Equals(args.Get(1), "bundle"):
         ret dr.Bundle(args)
@@ -1267,6 +1276,7 @@ pub func RunCommand(args: Vector<str>): int:
     sm.SetConsts(opt.consts)
     sm.SetOwnership(opt.ownership)
     sm.SetStrict(opt.strict)
+    sm.SetMemoryReport(opt.memory)
     co.SetKeepOvf(opt.strict == 1)
     sm.SetLeakCheck(opt.ownership == 3, str.Equals(os.Env("SALAM_LEAK_STD"), "1"))
     sm.SetRangeChecks(opt.range_checks)
@@ -1279,6 +1289,9 @@ pub func RunCommand(args: Vector<str>): int:
     sm.SetUiTarget(opt.ui_target)
     sm.SetStdlibRoot(opt.stdlib_path)
     sm.LayoutSchemaInit(opt.stdlib_path)
+    if dr.WarmSettingUp():
+        ret 0
+    end
 
     if opt.command == dr.CMD_HELP:
         if str.Len(opt.input) == 0:

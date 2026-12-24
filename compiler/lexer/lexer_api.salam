@@ -91,24 +91,36 @@ func check_source_bytes(L &: Lx, nul_at: int):
     end
 end
 
-pub func Run(
-    lgr: lg.Logger, pack: int, sf: src.SourceFile, out &: tok.TokenStream
-): bool:
-    ret RunEx(lgr, pack, sf, false, out)
+func lex_all(L &: Lx):
+    until true:
+        if L.layout_mode:
+            if at_end(L):
+                break
+            end
+            layout_step(L)
+            continue
+        end
+        skip_trivia(L)
+        if at_end(L):
+            break
+        end
+        if L.heads:
+            head_begin(L)
+            scan_one(L)
+            head_colon(L)
+        else:
+            scan_one(L)
+        end
+    end
 end
 
-pub func RunEx(
-    lgr: lg.Logger, pack: int, sf: src.SourceFile, keep_comments: bool, out &: tok.TokenStream
-): bool:
-    ret RunSplit(lgr, pack, sf, keep_comments, false, out)
-end
-
-pub func RunSplit(
+func lex_file(
     lgr: lg.Logger,
     pack: int,
     sf: src.SourceFile,
     keep_comments: bool,
     split_blocks: bool,
+    heads: bool,
     out &: tok.TokenStream
 ): bool:
     mut L := Lx {}
@@ -121,6 +133,7 @@ pub func RunSplit(
     L.keep_comments = keep_comments
     L.lgr = lgr
     L.pack = pack
+    L.heads = heads
     L.bidi = src_has_bidi(sf.text, sf.len)
     mut marker_at := co.SrcPos {}
     marker_bad := MarkerProblem(sf.text, sf.len, marker_at)
@@ -146,20 +159,7 @@ pub func RunSplit(
             "lexing " + sf.path + " (" + sf.len + " bytes, lang=" + lp.Code(pack) + ")"
         )
     end
-    until true:
-        if L.layout_mode:
-            if at_end(L):
-                break
-            end
-            layout_step(L)
-            continue
-        end
-        skip_trivia(L)
-        if at_end(L):
-            break
-        end
-        scan_one(L)
-    end
+    lex_all(L)
     if L.layout_mode:
         lg.Log(lgr, lg.PH_LEXER, lg.LOG_WARN, i18n.Tr("unclosed page block at end of file"))
     end
@@ -175,9 +175,69 @@ pub func RunSplit(
         )
     end
     out.file = sf.path
+    out.toks.Free()
+    out.toks = L.toks
+    out.skipped = L.skipped
+    out.text = heads ? sf.text : ""
+    out.pack = pack
+    ret not L.had_error
+end
+
+pub func Run(
+    lgr: lg.Logger, pack: int, sf: src.SourceFile, out &: tok.TokenStream
+): bool:
+    ret RunEx(lgr, pack, sf, false, out)
+end
+
+// RunHeads lexes a file for its declarations: it jumps over the body of each
+// plain function and method and notes where the body is, for RunBody. A body
+// that is not laid out the usual way is lexed as RunSplit does.
+pub func RunHeads(
+    lgr: lg.Logger, pack: int, sf: src.SourceFile, out &: tok.TokenStream
+): bool:
+    ret lex_file(lgr, pack, sf, false, false, pack == lp.LP_EN, out)
+end
+
+// RunBody lexes one body RunHeads jumped over.
+pub func RunBody(
+    lgr: lg.Logger, pack: int, file: str, text: str, body: tok.SkippedBody, out &: tok.TokenStream
+): bool:
+    mut L := Lx {}
+    L.s = text
+    L.n = body.stop
+    L.pos = body.off
+    L.line = body.line
+    L.col = body.col
+    L.file = file
+    L.last = tok.TK_EOF
+    L.layout_sub = LX_SUB_NAME
+    L.lgr = lgr
+    L.pack = pack
+    lex_all(L)
+    newline_terminator(L, lx_pos(L))
+    emit_eof(L)
+    out.file = file
+    out.toks.Free()
     out.toks = L.toks
     out.pack = pack
     ret not L.had_error
+end
+
+pub func RunEx(
+    lgr: lg.Logger, pack: int, sf: src.SourceFile, keep_comments: bool, out &: tok.TokenStream
+): bool:
+    ret RunSplit(lgr, pack, sf, keep_comments, false, out)
+end
+
+pub func RunSplit(
+    lgr: lg.Logger,
+    pack: int,
+    sf: src.SourceFile,
+    keep_comments: bool,
+    split_blocks: bool,
+    out &: tok.TokenStream
+): bool:
+    ret lex_file(lgr, pack, sf, keep_comments, split_blocks, false, out)
 end
 
 pub func MarkerCode(text: str, length: int): str:

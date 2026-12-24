@@ -1326,6 +1326,31 @@ func load_lessons(lang_dir: str, errs &: Vector<str>): Vector<Lesson>:
             summary = ctx_or(m, "lesson.summary", "")
         })
     end
+    ret group_by_part(out)
+end
+
+func group_by_part(lessons: Vector<Lesson>): Vector<Lesson>:
+    mut out := Vector {} as Vector<Lesson>
+    mut seen := Vector {} as Vector<str>
+    repeat lessons.Len() in i:
+        part := lessons.Get(i).part
+        mut known := false
+        each p in seen:
+            if p == part:
+                known = true
+            end
+        end
+        if known:
+            continue
+        end
+        seen.Push(part)
+        repeat lessons.Len() in j:
+            l := lessons.Get(j)
+            if l.part == part:
+                out.Push(l)
+            end
+        end
+    end
     ret out
 end
 
@@ -2201,16 +2226,56 @@ func std_sig_block(sig: str, classes: HashMap<str, str>, cdir: str): str:
     ) + "</code></pre>"
 end
 
-func std_member_row(fa: str, en: str, kind: str, doc: str, cdir: str, show: bool): str:
+func std_member_row(
+    fa: str, en: str, kind: str, doc: str, cdir: str, show: bool, typed: bool
+): str:
     mut cell := "<tr>"
     if show:
         cell += "<td>" + fa + "</td>"
     end
-    ret cell + `<td><code dir="ltr">` + en + `</code></td><td><code dir="` + cdir + `">` + kind +
-        "</code></td><td>" + doc + "</td></tr>"
+    cell += `<td><code dir="ltr">` + en + "</code></td>"
+    if typed:
+        code := kind.Len() > 0 ? `<code dir="` + cdir + `">` + kind + "</code>" : ""
+        cell += "<td>" + code + "</td>"
+    end
+    ret cell + "<td>" + doc + "</td></tr>"
 end
 
-func std_member_table(ctx: HashMap<str, str>, rows: str, show: bool): str:
+func std_member_value(d: ApiDecl): str:
+    at := d.s.Find("=")
+    ret at > 0 ? str.Trim(d.s.Substr(at + 1, d.s.Len() - at - 1)) : ""
+end
+
+func std_third_column(api: ApiDoc, d: ApiDecl): str:
+    if d.k != "enum":
+        ret "stdref.col_type"
+    end
+    each mi in d.m:
+        md := api.decls.Get(mi)
+        if std_member_value(md).Len() > 0:
+            ret "stdref.col_value"
+        end
+    end
+    ret ""
+end
+
+func std_variant_has_payload(api: ApiDoc, prefix: str): bool:
+    repeat api.decls.Len() in ci:
+        c := api.decls.Get(ci)
+        if c.par >= 0 or c.k != "struct" or not str.StartsWith(c.n, prefix):
+            continue
+        end
+        each fi in c.m:
+            f := api.decls.Get(fi)
+            if f.n != "_unit":
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func std_member_table(ctx: HashMap<str, str>, rows: str, show: bool, third: str): str:
     if rows.Len() == 0:
         ret ""
     end
@@ -2218,9 +2283,11 @@ func std_member_table(ctx: HashMap<str, str>, rows: str, show: bool): str:
     if show:
         head += "<th>" + ctx_or(ctx, "stdref.col_name", "") + "</th>"
     end
-    head += "<th>" + ctx_or(ctx, "stdref.col_en", "") + "</th><th>" + ctx_or(
-        ctx, "stdref.col_type", ""
-    ) + "</th><th>" + ctx_or(ctx, "stdref.col_doc", "") + "</th>"
+    head += "<th>" + ctx_or(ctx, "stdref.col_en", "") + "</th>"
+    if third.Len() > 0:
+        head += "<th>" + ctx_or(ctx, third, "") + "</th>"
+    end
+    head += "<th>" + ctx_or(ctx, "stdref.col_doc", "") + "</th>"
     ret `<div class="table-wrap"><table class="api-members"><thead><tr>` + head +
         "</tr></thead><tbody>" + rows + "</tbody></table></div>"
 end
@@ -2283,8 +2350,11 @@ func std_item(
     str.BufAppend(b, std_heading("h3", key, fa, key))
     mut rows := ""
     mut methods := Vector {} as Vector<int>
+    mut third := std_third_column(api, d)
     if d.k == "type" and str.Contains(d.s, "Variant<__"):
         prefix := "__" + key + "__"
+        typed := std_variant_has_payload(api, prefix)
+        third = typed ? "stdref.col_type" : ""
         mut tp := ""
         mut lines := ""
         repeat api.decls.Len() in ci:
@@ -2310,7 +2380,7 @@ func std_item(
                 payload := fields.Len() > 0 ? "(" + str.Join(fields, show ? "، " : ", ") + ")" : ""
                 lines += "\n    " + (show ? mfa : men) + payload
                 rows += std_member_row(
-                    mfa, men, payload, std_doc(ctx, pkg, key + "." + men, errs), cdir, show
+                    mfa, men, payload, std_doc(ctx, pkg, key + "." + men, errs), cdir, show, typed
                 )
             end
         end
@@ -2346,7 +2416,9 @@ func std_item(
             end
             mut kind := ""
             colon := md.s.Find(":")
-            if colon > 0:
+            if d.k == "enum":
+                kind = std_member_value(md)
+            else colon > 0:
                 kind = alias_sig(
                     str.Trim(md.s.Substr(colon + 1, md.s.Len() - colon - 1)), "", "", words, show
                 )
@@ -2357,12 +2429,13 @@ func std_item(
                 kind,
                 std_doc(ctx, pkg, key + "." + md.n, errs),
                 cdir,
-                show
+                show,
+                third.Len() > 0
             )
         end
     end
     str.BufAppend(b, `<div class="api-doc">` + std_doc(ctx, pkg, key, errs) + "</div>")
-    str.BufAppend(b, std_member_table(ctx, rows, show))
+    str.BufAppend(b, std_member_table(ctx, rows, show, third))
     str.BufAppend(b, std_example(ctx, pkg, key, key, examples, shown, errs))
     each mi in methods:
         md := api.decls.Get(mi)

@@ -1,0 +1,2349 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include i18 "../i18n.salam"
+include lp "../langpack.salam"
+
+const VL_STORE := 0
+const VL_ELEMS := 1
+const VL_KEEPS := 1
+const VL_GROWS := 2
+const VL_LOSES := 4
+
+mut g_vl_paths := HashMap {} as HashMap<str, str>
+mut g_vl_reach := HashMap {} as HashMap<str, bool>
+mut g_vl_types := HashMap {} as HashMap<str, int>
+mut g_vl_typed := 0
+mut g_vl_sum := HashMap {} as HashMap<str, int>
+mut g_vl_bits := Vector {} as Vector<int>
+
+struct VlTerm:
+    pub ok: bool = false
+    pub i: int = 0
+    pub n: int = 0
+    pub k: int = 0
+end
+
+struct VlSweep:
+    pub ok: bool = false
+    pub loop: int = 0
+    pub decl: int = 0
+    pub moved: int = 0
+    pub dir: int = 0
+    pub lo: int = 0
+    pub hi: int = 0
+    pub name: str = ""
+    pub base: str = ""
+end
+
+struct Vl:
+    pub names: Vector<str> = Vector {}
+    pub decls: Vector<int> = Vector {}
+    pub paths: Vector<str> = Vector {}
+    pub kinds: Vector<int> = Vector {}
+    pub tys: Vector<str> = Vector {}
+    pub report: bool = false
+    pub quiet: int = 0
+    pub sum: bool = false
+    pub kin: Vector<int> = Vector {}
+    pub wide: int = 0
+    pub pname: str = ""
+    pub pdecl: int = 0
+    pub out: Vector<bool> = Vector {}
+    pub lost: Vector<bool> = Vector {}
+    pub globs: Vector<str> = Vector {}
+    pub gts: Vector<str> = Vector {}
+    pub start: Vector<bool> = Vector {}
+    pub site: int = 0
+end
+
+func vl_type_id(s &: Sema, ts: str): int:
+    until g_vl_typed < s.types.Len():
+        name := co.Share(type_to_string(s, g_vl_typed) + "")
+        if not g_vl_types.Has(name):
+            g_vl_types.Put(name, g_vl_typed)
+        end
+        g_vl_typed++
+    end
+    ret g_vl_types.Has(ts) ? g_vl_types.Get(ts) : TYPE_NONE
+end
+
+func vl_elem_ts(s &: Sema, ts: str): str:
+    if not ow_is_container(ts):
+        ret ""
+    end
+    t := vl_type_id(s, ts)
+    e := ow_is_vec(ts) ? copy_vec_elem(s, t) : copy_map_val(s, t)
+    ret e < 0 ? "" : type_to_string(s, e)
+end
+
+func vl_struct_sym(s &: Sema, ts: str): int:
+    repeat s.syms.Len() in i:
+        sy := s.syms.Ref(i)
+        if sy.kind == SYM_STRUCT and sy.decl != 0 and sy.members != 0 and str.Equals(
+            type_to_string(s, sy.ty), ts
+        ):
+            ret i
+        end
+    end
+    ret 0
+end
+
+func vl_type_paths(s &: Sema, a &: at.Ast, ts: str): str:
+    if str.Len(ts) == 0 or vf_ptr(ts) or su_prim_ts(ts) or str.Equals(ts, "str") or
+        vf_func(ts) or str.StartsWith(ts, "dyn "):
+        ret ""
+    end
+    if ow_is_container(ts):
+        ret "."
+    end
+    if g_vl_paths.Has(ts):
+        ret g_vl_paths.Get(ts)
+    end
+    g_vl_paths.Put(co.Share(ts + ""), "")
+    mut out := ""
+    sym := vl_struct_sym(s, ts)
+    if sym != 0:
+        mems := sym_at(s, sym).members
+        std := pkg_in_stdlib(at.At(a, sym_at(s, sym).decl).src_file)
+        n := s.scopes.Ref(mems).symbols.Len()
+        repeat n in i:
+            fid := s.scopes.Ref(mems).symbols.Get(i)
+            if fid == 0 or sym_at(s, fid).kind != SYM_FIELD:
+                continue
+            end
+            inner := vl_type_paths(s, a, type_to_string(s, sym_at(s, fid).ty))
+            if str.Len(inner) == 0:
+                continue
+            end
+            if std:
+                out = scope_lookup_local(s, mems, "Free") != 0 ? "." : ""
+                break
+            end
+            parts := str.Split(inner, ",")
+            each p in parts:
+                tail := str.Equals(p, ".") ? "" : p
+                out = out + (str.Len(out) > 0 ? "," : "") + "." + sym_at(s, fid).name + tail
+            end
+        end
+    end
+    g_vl_paths.Put(co.Share(ts + ""), co.Share(out + ""))
+    ret out
+end
+
+func vl_add(l &: Vl, d: int, name: str, path: str, kind: int, ts: str):
+    l.names.Push(name)
+    l.decls.Push(d)
+    l.paths.Push(co.Share(name + (str.Equals(path, ".") ? "" : path)))
+    l.kinds.Push(kind)
+    l.tys.Push(ts)
+end
+
+func vl_path_ts(s &: Sema, of: str, path: str): str:
+    mut ts := of + ""
+    if str.Equals(path, "."):
+        ret ts
+    end
+    parts := str.Split(path, ".")
+    each p in parts:
+        if str.Len(p) == 0:
+            continue
+        end
+        sym := vl_struct_sym(s, ts)
+        if sym == 0:
+            ret ""
+        end
+        f := scope_lookup_local(s, sym_at(s, sym).members, p)
+        if f == 0:
+            ret ""
+        end
+        ts = type_to_string(s, sym_at(s, f).ty)
+    end
+    ret ts
+end
+
+func vl_add_all(s &: Sema, l &: Vl, a &: at.Ast, d: int, name: str, ts: str):
+    found := vl_type_paths(s, a, ts)
+    if str.Len(found) == 0:
+        ret
+    end
+    parts := str.Split(found, ",")
+    each p in parts:
+        part := co.Share(p + "")
+        own := co.Share(vl_path_ts(s, ts, part) + "")
+        vl_add(l, d, name, part, VL_STORE, own)
+        inner := vl_elem_ts(s, own)
+        if str.Len(inner) > 0 and str.Len(vl_type_paths(s, a, inner)) > 0:
+            vl_add(l, d, name, part, VL_ELEMS, own)
+        end
+    end
+end
+
+func vl_collect(s &: Sema, l &: Vl, a &: at.Ast, nid: int):
+    if nid == 0 or at.KindOf(a, nid) == at.AST_LAMBDA:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_VAR_DECL and n.a != 0 and not n.synthetic and not str.StartsWith(n.name, "__") and
+        not str.Equals(n.name, "_"):
+        vl_add_all(s, l, a, nid, n.name, at.At(a, n.a).type_str)
+    end
+    vl_collect(s, l, a, n.a)
+    vl_collect(s, l, a, n.b)
+    vl_collect(s, l, a, n.c)
+    vl_collect(s, l, a, n.d)
+    repeat at.ChildCount(a, nid) in i:
+        vl_collect(s, l, a, at.Child(a, nid, i))
+    end
+end
+
+func vl_under(path: str, root: str): bool:
+    n := str.Len(root)
+    ret str.StartsWith(path, root) and (str.Len(path) == n or str.IndexFrom(path, ".", n) == n)
+end
+
+func vl_root_decl(v &: Vf, l &: Vl, a &: at.Ast, path: str, use: int): int:
+    dot := str.IndexOf(path, ".")
+    root := dot < 0 ? path + "" : str.SubstrIn(path, 0, dot)
+    d := vf_decl_of(v, a, root, use)
+    if d != 0:
+        ret d
+    end
+    if l.globs.Len() > 0 and (vf_param(v, a, root) or vf_lambda_param(v, a, root, use)):
+        ret 0
+    end
+    repeat l.globs.Len() in g:
+        if str.Contains(l.globs.Get(g), ".") and vl_under(path, l.globs.Get(g)):
+            ret l.sum ? l.pdecl : vl_glob_id(g)
+        end
+    end
+    if l.sum:
+        ret str.Equals(root, l.pname) ? l.pdecl : 0
+    end
+    repeat l.globs.Len() in i:
+        if str.Equals(l.globs.Get(i), root):
+            ret vl_glob_id(i)
+        end
+    end
+    ret 0
+end
+
+func vl_glob_id(i: int): int:
+    ret -10 - i
+end
+
+func vl_set(v &: Vf, a &: at.Ast, l &: Vl, st &: Vector<bool>, use: int, path: str, kind: int, owed: bool):
+    if str.Len(path) == 0:
+        ret
+    end
+    d := vl_root_decl(v, l, a, path, use)
+    if d == 0:
+        ret
+    end
+    repeat l.paths.Len() in i:
+        if l.decls.Get(i) == d and (kind < 0 or l.kinds.Get(i) == kind) and vl_under(l.paths.Get(i), path):
+            if owed:
+                st.Set(i, true)
+            else:
+                vl_settle(l, st, i)
+            end
+        end
+    end
+end
+
+func vl_drop_old(
+    s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, use: int, path: str, kind: int
+):
+    d := vl_root_decl(v, l, a, path, use)
+    if d == 0:
+        ret
+    end
+    repeat l.paths.Len() in i:
+        if l.decls.Get(i) == d and st.Get(i) and (kind < 0 or l.kinds.Get(i) == kind) and
+            vl_under(l.paths.Get(i), path):
+            vl_lose(s, v, l, a, i)
+        end
+    end
+end
+
+func vl_spot(l &: Vl, i: int): int:
+    ret l.decls.Get(i) > 0 ? l.decls.Get(i) : l.site
+end
+
+func vl_lose(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, i: int):
+    if l.sum:
+        l.lost.Set(i, true)
+    else l.report and l.kinds.Get(i) == VL_ELEMS:
+        base := l.paths.Get(i)
+        mut help := co.Format1(
+            i18.Tr("free that element of '%s' first, or keep it in a variable and free it later"), co.ArgStr(base)
+        )
+        if not ow_is_vec(l.tys.Get(i)):
+            help = co.Format2(
+                i18.Tr("free that entry of '%s' first, or put it only when '%s.Has(key)' is false"),
+                co.ArgStr(base), co.ArgStr(base)
+            )
+        end
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_LEAK_CODE,
+            vl_spot(l, i),
+            co.Format1(
+                i18.Tr("an element of '%s' is replaced or removed while it still owns memory"), co.ArgStr(base)
+            ),
+            help
+        )
+    else l.report:
+        path := l.paths.Get(i)
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_LEAK_CODE,
+            vl_spot(l, i),
+            co.Format1(i18.Tr("the memory '%s' holds is lost when a new value replaces it"), co.ArgStr(path)),
+            co.Format1(i18.Tr("free '%s' before giving it a new value"), co.ArgStr(path))
+        )
+    end
+end
+
+func vl_rebound(v &: Vf, a &: at.Ast, name: str): bool:
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, n).a), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vl_put_back(v &: Vf, a &: at.Ast, rhs: int): int:
+    if at.KindOf(a, rhs) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name := at.At(a, rhs).name
+    ret vl_rebound(v, a, name) ? 0 : vf_decl_of(v, a, name, rhs)
+end
+
+func vl_replaced(v &: Vf, a &: at.Ast, decl: int, use: int, path: str): bool:
+    from := v.pos.Get(decl)
+    if v.fin.Get(v.pos.Get(vf_block_of(v, a, decl))) < v.pos.Get(use):
+        ret true
+    end
+    own := vf_parent(v, use)
+    mut last := v.pos.Get(own) - 1
+    mut p := own
+    until p != 0 and v.pos.Get(p) > from:
+        k := at.KindOf(a, p)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            last = v.fin.Get(v.pos.Get(p))
+        end
+        p = vf_parent(v, p)
+    end
+    mut i := from + 1
+    until i <= last:
+        n := v.order.Get(i)
+        if at.KindOf(a, n) == at.AST_ASSIGN and vl_put_back(v, a, at.At(a, n).b) != decl:
+            lhs := vf_path(a, at.At(a, n).a)
+            if str.Len(lhs) > 0 and vl_under(path, lhs):
+                ret true
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func vl_holds_old(v &: Vf, l &: Vl, a &: at.Ast, n: int, use: int, path: str): bool:
+    init := at.At(a, n).a
+    if at.KindOf(a, n) != at.AST_VAR_DECL or init == 0 or
+        (at.KindOf(a, init) != at.AST_MEMBER and vl_root_decl(v, l, a, path, init) >= 0):
+        ret false
+    end
+    ret str.Equals(vf_path(a, init), path) and
+        vl_root_decl(v, l, a, path, init) == vl_root_decl(v, l, a, path, use) and
+        not vl_replaced(v, a, n, use, path)
+end
+
+func vl_keep_alias(
+    v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, use: int, path: str, rhs: int
+): bool:
+    back := vl_put_back(v, a, rhs)
+    if back != 0 and vl_holds_old(v, l, a, back, use, path):
+        ret true
+    end
+    mut hit := false
+    repeat v.pos.Get(use) in i:
+        n := v.order.Get(i)
+        if not vl_holds_old(v, l, a, n, use, path):
+            continue
+        end
+        hit = true
+        repeat l.decls.Len() in j:
+            if l.decls.Get(j) == n:
+                st.Set(j, true)
+            end
+        end
+    end
+    ret hit
+end
+
+func vl_param(a &: at.Ast, d: int, slot: int): int:
+    mut seen := 0
+    repeat at.ChildCount(a, d) in i:
+        c := at.Child(a, d, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_PARAM:
+            seen++
+            if seen == slot:
+                ret c
+            end
+        end
+    end
+    ret 0
+end
+
+func vl_key(d: int, slot: int, ts: str): str:
+    ret str.FromInt(d as i64) + ":" + str.FromInt(slot as i64) + ":" + ts
+end
+
+func vl_summary(s &: Sema, a &: at.Ast, d: int, slot: int, ts: str): int:
+    ret vl_summary_of(s, a, d, slot, ts, "")
+end
+
+func vl_summary_of(s &: Sema, a &: at.Ast, d: int, slot: int, ts: str, glob: str): int:
+    key := vl_key(d, slot, ts) + ":" + glob
+    if g_vl_sum.Has(key):
+        ret g_vl_sum.Get(key)
+    end
+    p := slot <= 0 ? 0 : vl_param(a, d, slot)
+    if slot > 0 and p == 0:
+        g_vl_sum.Put(co.Share(key + ""), -1)
+        ret -1
+    end
+    mut l := Vl {}
+    l.sum = true
+    l.pname = slot == 0 ? "this" : co.Share((slot < 0 ? glob : at.At(a, p).name) + "")
+    if slot < 0:
+        l.globs.Push(l.pname)
+        l.gts.Push(co.Share(ts + ""))
+    end
+    l.pdecl = -1
+    repeat 2:
+        vl_add_all(s, l, a, l.pdecl, l.pname, ts)
+    end
+    half := l.paths.Len() / 2
+    l.wide = half * 2
+    first := g_vl_bits.Len()
+    g_vl_sum.Put(co.Share(key + ""), first)
+    g_vl_bits.Push(half)
+    repeat half:
+        g_vl_bits.Push(VL_KEEPS + VL_GROWS)
+    end
+    if half > 0:
+        mut w := Vf {}
+        w.fnid = d
+        w.body = at.At(a, d).a
+        vf_index(w, a, w.body, 0, 0)
+        if slot > 0:
+            vl_copies(s, w, l, a, ts)
+        end
+        repeat l.paths.Len():
+            l.out.Push(false)
+            l.lost.Push(false)
+        end
+        vl_flow(s, w, l, a, w.body, half)
+        vf_free(w)
+    end
+    repeat half in j:
+        mut bits := 0
+        repeat l.kin.Len() + 1 in k:
+            base := k * l.wide + j
+            keeps := l.out.Get(base) ? VL_KEEPS : 0
+            grows := l.out.Get(base + half) ? VL_GROWS : 0
+            loses := l.lost.Get(base) ? VL_LOSES : 0
+            bits = bits | keeps | grows | loses
+        end
+        g_vl_bits.Set(first + 1 + j, bits)
+    end
+    vl_free(l)
+    ret first
+end
+
+func vl_renewed(s &: Sema, w &: Vf, a &: at.Ast, name: str): bool:
+    each n in w.order:
+        if at.KindOf(a, n) == at.AST_ASSIGN and vl_under(vf_path(a, at.At(a, n).a), name) and
+            not vf_scalar(s, at.At(a, at.At(a, n).a).type_str):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vl_settle(l &: Vl, st &: Vector<bool>, i: int):
+    st.Set(i, false)
+    repeat l.kin.Len() > 0 ? l.kin.Len() + 1 : 0 in k:
+        st.Set(k * l.wide + i % l.wide, false)
+    end
+end
+
+func vl_copies(s &: Sema, w &: Vf, l &: Vl, a &: at.Ast, ts: str):
+    each n in w.order:
+        if at.KindOf(a, n) != at.AST_VAR_DECL or w.lamb.Get(w.pos.Get(n)) != 0:
+            continue
+        end
+        init := at.At(a, n).a
+        if at.KindOf(a, init) != at.AST_IDENTIFIER or not str.Equals(at.At(a, init).name, l.pname) or
+            vf_decl_of(w, a, l.pname, init) != 0 or vl_renewed(s, w, a, l.pname) or
+            vl_renewed(s, w, a, at.At(a, n).name):
+            continue
+        end
+        l.kin.Push(n)
+        repeat 2:
+            vl_add_all(s, l, a, n, at.At(a, n).name, ts)
+        end
+    end
+end
+
+func vl_take_copy(l &: Vl, st &: Vector<bool>, nid: int): bool:
+    repeat l.kin.Len() in k:
+        if l.kin.Get(k) == nid:
+            repeat l.wide in i:
+                st.Set((k + 1) * l.wide + i, st.Get(i))
+            end
+            ret true
+        end
+    end
+    ret false
+end
+
+func vl_free(l &: Vl):
+    l.kin.Free()
+    l.names.Free()
+    l.decls.Free()
+    l.paths.Free()
+    l.kinds.Free()
+    l.tys.Free()
+    l.out.Free()
+    l.lost.Free()
+    l.globs.Free()
+    l.gts.Free()
+    l.start.Free()
+end
+
+func vl_tail(full: str, root: str): str:
+    ret co.Share(str.Substr(full, str.Len(root), str.Len(full) - str.Len(root)))
+end
+
+func vl_user_fn(a &: at.Ast, d: int): bool:
+    ret d != 0 and at.At(a, d).a != 0 and at.KindOf(a, at.At(a, d).a) == at.AST_BLOCK and
+        not pkg_in_stdlib(at.At(a, d).src_file)
+end
+
+func vl_bits_at(first: int, k: int): int:
+    n := first < 0 ? 0 : g_vl_bits.Get(first)
+    ret n == 0 ? VL_KEEPS + VL_GROWS : g_vl_bits.Get(first + 1 + k % n)
+end
+
+func vl_effect_of(s &: Sema, a &: at.Ast, d: int, slot: int, ts: str, kind: int, tail: str): int:
+    first := vl_summary(s, a, d, slot, ts)
+    mut l := Vl {}
+    vl_add_all(s, l, a, 0, "", ts)
+    mut bits := VL_KEEPS + VL_GROWS
+    repeat l.paths.Len() in i:
+        if l.kinds.Get(i) == kind and str.Equals(l.paths.Get(i), tail):
+            bits = vl_bits_at(first, i)
+        end
+    end
+    vl_free(l)
+    ret bits
+end
+
+func vl_std_frees(s &: Sema, a &: at.Ast, call: int, slot: int): bool:
+    owner := vf_receiver(s, a, call) == 0 ? 1 : 0
+    ret (slot == owner and str.StartsWith(vf_method(a, call), "free")) or vf_effect(s, a, call, slot) == VF_FREE
+end
+
+func vl_give(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int, call: int, slot: int):
+    path := vf_path(a, nid)
+    if str.Len(path) == 0:
+        ret
+    end
+    d := vl_root_decl(v, l, a, path, nid)
+    if d == 0:
+        ret
+    end
+    e := vf_effect(s, a, call, slot)
+    callee := su_call_decl(s, call)
+    user := vl_user_fn(a, callee)
+    frees := not user and vl_std_frees(s, a, call, slot)
+    if e == VF_READ and not user and not frees:
+        ret
+    end
+    first := user ? vl_summary(s, a, callee, slot, at.At(a, nid).type_str) : -1
+    grows := e != VF_READ or slot == 0 or at.At(a, nid).ref_arg
+    l.site = call
+    mut k := 0
+    repeat l.paths.Len() in i:
+        if l.decls.Get(i) != d or not vl_under(l.paths.Get(i), path):
+            continue
+        end
+        if user:
+            bits := vl_bits_at(first, k)
+            k++
+            if st.Get(i) and (bits / VL_LOSES) % 2 == 1:
+                vl_lose(s, v, l, a, i)
+            end
+            if st.Get(i) and bits % 2 == 0:
+                vl_settle(l, st, i)
+            else not st.Get(i):
+                st.Set(i, grows and (bits / VL_GROWS) % 2 == 1)
+            end
+        else e == VF_GROW and not frees:
+            st.Set(i, true)
+        else:
+            vl_settle(l, st, i)
+        end
+    end
+end
+
+func vl_alias(s &: Sema, v &: Vf, a &: at.Ast, d: int): bool:
+    if d <= 0 or at.KindOf(a, d) != at.AST_VAR_DECL:
+        ret false
+    end
+    init := at.At(a, d).a
+    if init == 0 or at.KindOf(a, init) == at.AST_IDENTIFIER or not vf_borrows(s, v, a, init):
+        ret false
+    end
+    ret not vl_rebound(v, a, at.At(a, d).name)
+end
+
+func vl_keeps_arg(m: str): bool:
+    ret str.Equals(m, "push") or str.Equals(m, "set") or str.Equals(m, "put") or str.Equals(m, "insert") or
+        str.Equals(m, "resize_set")
+end
+
+func vl_same(s &: Sema, v &: Vf, a &: at.Ast, x: int, y: int): bool:
+    p := x
+    q := y
+    if p == 0 or q == 0 or at.KindOf(a, p) != at.KindOf(a, q):
+        ret false
+    end
+    m := at.At(a, p)
+    n := at.At(a, q)
+    if m.kind == at.AST_CAST:
+        ret str.Equals(m.type_str, n.type_str) and vl_same(s, v, a, m.a, n.a)
+    end
+    if m.kind == at.AST_LITERAL:
+        ret m.value_int == n.value_int and m.value_hi == n.value_hi and m.value_float == n.value_float and
+            m.value_bool == n.value_bool and str.Equals(m.value_str, n.value_str) and
+            str.Equals(m.type_str, n.type_str)
+    end
+    if m.kind == at.AST_IDENTIFIER:
+        ret str.Equals(m.name, n.name) and vf_decl_of(v, a, m.name, p) == vf_decl_of(v, a, n.name, q)
+    end
+    if m.kind == at.AST_MEMBER:
+        path := vf_path(a, p)
+        ret str.Len(path) > 0 and str.Equals(path, vf_path(a, q))
+    end
+    if m.kind == at.AST_BINARY:
+        left := vl_same(s, v, a, m.a, n.a)
+        ret m.op == n.op and left and vl_same(s, v, a, m.b, n.b)
+    end
+    if m.kind != at.AST_CALL or not str.Equals(vf_method(a, p), "len") or not str.Equals(vf_method(a, q), "len"):
+        ret false
+    end
+    over := vf_path(a, vf_receiver(s, a, p))
+    ret str.Len(over) > 0 and str.Equals(over, vf_path(a, vf_receiver(s, a, q)))
+end
+
+func vl_is_last(s &: Sema, a &: at.Ast, nid: int, base: str): bool:
+    e := vl_bare(a, nid)
+    if e == 0 or at.KindOf(a, e) != at.AST_BINARY or at.At(a, e).op != tok.TK_MINUS:
+        ret false
+    end
+    left := vl_bare(a, at.At(a, e).a)
+    right := vl_bare(a, at.At(a, e).b)
+    ret at.KindOf(a, left) == at.AST_CALL and str.Equals(vf_method(a, left), "len") and
+        str.Equals(vf_path(a, vf_receiver(s, a, left)), base) and at.KindOf(a, right) == at.AST_LITERAL and
+        at.At(a, right).value_int == (1 as u64)
+end
+
+func vl_item_at(s &: Sema, v &: Vf, a &: at.Ast, nid: int, base: str, index: int): bool:
+    e := vl_bare(a, nid)
+    if e == 0:
+        ret false
+    end
+    if at.KindOf(a, e) == at.AST_INDEX:
+        over := vf_path(a, at.At(a, e).a)
+        slot := at.At(a, e).b
+        ret str.Equals(over, base) and (index == 0 ? vl_is_last(s, a, slot, base) : vl_same(s, v, a, slot, index))
+    end
+    if at.KindOf(a, e) != at.AST_CALL or vf_receiver(s, a, e) == 0 or
+        not str.Equals(vf_path(a, vf_receiver(s, a, e)), base):
+        ret false
+    end
+    m := vf_method(a, e)
+    if index == 0 and str.Equals(m, "last"):
+        ret true
+    end
+    fresh := str.Equals(m, "get_or") and at.ChildCount(a, e) == 2 and sf_empty_lit(a, at.Child(a, e, 1))
+    if not fresh and ((not str.Equals(m, "get") and not str.Equals(m, "ref")) or at.ChildCount(a, e) != 1):
+        ret false
+    end
+    slot := at.Child(a, e, 0)
+    ret index == 0 ? vl_is_last(s, a, slot, base) : vl_same(s, v, a, slot, index)
+end
+
+func vl_stmt_call(a &: at.Ast, stmt: int): int:
+    call := at.KindOf(a, stmt) == at.AST_EXPR_STMT ? at.At(a, stmt).a : stmt
+    ret call != 0 and at.KindOf(a, call) == at.AST_CALL ? call : 0
+end
+
+func vl_frees_item(s &: Sema, v &: Vf, a &: at.Ast, stmt: int, base: str, index: int, name: str, ts: str): bool:
+    call := vl_stmt_call(a, stmt)
+    if call == 0:
+        ret false
+    end
+    recv := vf_receiver(s, a, call)
+    if recv != 0 and (str.Len(name) > 0 ? str.Equals(vf_path(a, recv), name) : vl_item_at(s, v, a, recv, base, index)):
+        ret vl_frees_all(s, a, call, 0, ts)
+    end
+    repeat at.ChildCount(a, call) in i:
+        c := at.Child(a, call, i)
+        hit := str.Len(name) > 0 ? str.Equals(vf_path(a, c), name) : vl_item_at(s, v, a, c, base, index)
+        if hit and vl_frees_all(s, a, call, i + 1, ts):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vl_proves_absent(s &: Sema, v &: Vf, a &: at.Ast, nid: int, base: str, key: int, truth: bool): bool:
+    n := at.At(a, nid)
+    if n.kind == at.AST_UNARY and n.op == tok.TK_NOT:
+        ret vl_proves_absent(s, v, a, n.a, base, key, not truth)
+    end
+    if n.kind == at.AST_BINARY and n.op == (truth ? tok.TK_AND : tok.TK_OR):
+        left := n.a
+        right := n.b
+        ret vl_proves_absent(s, v, a, left, base, key, truth) or vl_proves_absent(s, v, a, right, base, key, truth)
+    end
+    if truth or n.kind != at.AST_CALL or not str.Equals(vf_method(a, nid), "has") or at.ChildCount(a, nid) != 1:
+        ret false
+    end
+    ret str.Equals(vf_path(a, vf_receiver(s, a, nid)), base) and vl_same(s, v, a, at.Child(a, nid, 0), key)
+end
+
+func vl_leaves(a &: at.Ast, blk: int): bool:
+    n := at.KindOf(a, blk) == at.AST_BLOCK ? at.ChildCount(a, blk) : 0
+    k := n == 0 ? at.AST_BLOCK : at.KindOf(a, at.Child(a, blk, n - 1))
+    ret k == at.AST_RETURN or k == at.AST_BREAK or k == at.AST_CONTINUE or k == at.AST_THROW
+end
+
+func vl_other_key(s &: Sema, a &: at.Ast, stmt: int, base: str, key: int): bool:
+    call := vl_stmt_call(a, stmt)
+    if call == 0 or vf_receiver(s, a, call) == 0 or at.ChildCount(a, call) != 2 or
+        not str.Equals(vf_path(a, vf_receiver(s, a, call)), base) or at.KindOf(a, key) != at.AST_LITERAL or
+        at.KindOf(a, at.Child(a, call, 0)) != at.AST_LITERAL:
+        ret false
+    end
+    m := vf_method(a, call)
+    x := at.At(a, at.Child(a, call, 0))
+    y := at.At(a, key)
+    if not str.Equals(m, "put") and not str.Equals(m, "insert"):
+        ret false
+    end
+    plain := str.IndexOf(x.value_str, "\\") < 0 and str.IndexOf(y.value_str, "\\") < 0
+    ret str.Equals(x.type_str, y.type_str) and
+        (x.value_int != y.value_int or (plain and not str.Equals(x.value_str, y.value_str)))
+end
+
+func vl_absent(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, nid: int, base: str, key: int): bool:
+    d := vl_root_decl(v, l, a, base, nid)
+    mut cur := nid
+    until cur != 0:
+        up := vf_parent(v, cur)
+        k := at.KindOf(a, up)
+        if k == at.AST_BLOCK:
+            mut at_child := -1
+            repeat at.ChildCount(a, up) in i:
+                if at.Child(a, up, i) == cur:
+                    at_child = i
+                end
+            end
+            until at_child > 0:
+                at_child--
+                prev := at.Child(a, up, at_child)
+                if prev == 0:
+                    continue
+                end
+                if prev == d and str.Equals(at.At(a, prev).name, base) and sf_empty_lit(a, at.At(a, prev).a):
+                    ret true
+                end
+                if vl_other_key(s, a, prev, base, key):
+                    continue
+                end
+                if vl_moves_index(v, a, prev, key):
+                    ret false
+                end
+                if at.KindOf(a, prev) == at.AST_IF and at.At(a, prev).c == 0 and vl_leaves(a, at.At(a, prev).b) and
+                    vl_proves_absent(s, v, a, at.At(a, prev).a, base, key, false):
+                    ret true
+                end
+                from := v.pos.Get(prev)
+                if not vl_steady(s, v, a, base, from, v.fin.Get(from), 0):
+                    ret false
+                end
+            end
+        else k == at.AST_IF:
+            cond := at.At(a, up).a
+            if cur != cond and vl_proves_absent(s, v, a, cond, base, key, at.At(a, up).b == cur):
+                ret true
+            end
+        else k != at.AST_EXPR_STMT:
+            ret false
+        end
+        cur = up
+    end
+    ret false
+end
+
+func vl_stores_item(s &: Sema, v &: Vf, a &: at.Ast, stmt: int, base: str, index: int): bool:
+    call := vl_stmt_call(a, stmt)
+    if call == 0 or vf_receiver(s, a, call) == 0 or not ow_is_container(at.At(a, vf_receiver(s, a, call)).type_str) or
+        not vl_keeps_arg(vf_method(a, call)) or at.ChildCount(a, call) == 0:
+        ret false
+    end
+    ret vl_item_at(s, v, a, at.Child(a, call, at.ChildCount(a, call) - 1), base, index)
+end
+
+func vl_took_when_there(
+    s &: Sema, v &: Vf, a &: at.Ast, stmt: int, base: str, index: int, given: int
+): bool:
+    if index == 0 or given == 0 or at.KindOf(a, given) != at.AST_IDENTIFIER or at.KindOf(a, stmt) != at.AST_IF or
+        at.At(a, stmt).c != 0 or not vl_proves_absent(s, v, a, at.At(a, stmt).a, base, index, false) or
+        vl_moves_index(v, a, stmt, index):
+        ret false
+    end
+    name := at.At(a, given).name
+    blk := at.At(a, stmt).b
+    mut sets := 0
+    each n in v.order:
+        if at.KindOf(a, n) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, n).a), name):
+            sets++
+        end
+    end
+    if sets != 1 or at.KindOf(a, blk) != at.AST_BLOCK or at.ChildCount(a, blk) != 1:
+        ret false
+    end
+    take := at.Child(a, blk, 0)
+    ret at.KindOf(a, take) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, take).a), name) and
+        vl_item_at(s, v, a, at.At(a, take).b, base, index)
+end
+
+func vl_frees_when_there(s &: Sema, v &: Vf, a &: at.Ast, stmt: int, base: str, index: int, ts: str): bool:
+    if index == 0 or at.KindOf(a, stmt) != at.AST_IF or at.At(a, stmt).c != 0 or
+        not vl_proves_absent(s, v, a, at.At(a, stmt).a, base, index, false) or
+        vl_moves_index(v, a, stmt, index):
+        ret false
+    end
+    blk := at.At(a, stmt).b
+    if at.KindOf(a, blk) != at.AST_BLOCK:
+        ret false
+    end
+    mut name := ""
+    repeat at.ChildCount(a, blk) in i:
+        c := at.Child(a, blk, i)
+        if vl_frees_item(s, v, a, c, base, index, "", ts) or
+            (str.Len(name) > 0 and vl_frees_item(s, v, a, c, base, index, name, ts)):
+            ret true
+        end
+        if at.KindOf(a, c) == at.AST_VAR_DECL and vl_item_at(s, v, a, at.At(a, c).a, base, index):
+            name = at.At(a, c).name
+        end
+        if vl_stops(a, c):
+            ret false
+        end
+    end
+    ret false
+end
+
+func vl_moves_index(v &: Vf, a &: at.Ast, stmt: int, index: int): bool:
+    if index == 0:
+        ret false
+    end
+    lo := v.pos.Get(index)
+    hi := v.fin.Get(lo)
+    mut i := v.pos.Get(stmt)
+    last := v.fin.Get(i)
+    until i <= last:
+        n := v.order.Get(i)
+        k := at.KindOf(a, n)
+        target := k == at.AST_ASSIGN or k == at.AST_INCDEC ? at.At(a, n).a : (at.At(a, n).ref_arg ? n : 0)
+        path := target == 0 ? "" : vf_path(a, target)
+        if str.Len(path) > 0:
+            repeat hi - lo + 1 in j:
+                used := vf_path(a, v.order.Get(lo + j))
+                if str.Len(used) > 0 and vl_under(used, path):
+                    ret true
+                end
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func vl_sets_item(s &: Sema, v &: Vf, a &: at.Ast, stmt: int, base: str): bool:
+    mut i := v.pos.Get(stmt)
+    last := v.fin.Get(i)
+    until i <= last:
+        n := v.order.Get(i)
+        if at.KindOf(a, n) == at.AST_CALL and vf_receiver(s, a, n) != 0 and str.Equals(vf_method(a, n), "set") and
+            str.Equals(vf_path(a, vf_receiver(s, a, n)), base):
+            ret true
+        end
+        if at.KindOf(a, n) == at.AST_ASSIGN and at.KindOf(a, at.At(a, n).a) == at.AST_INDEX and
+            str.Equals(vf_path(a, at.At(a, at.At(a, n).a).a), base):
+            ret true
+        end
+        i++
+    end
+    ret false
+end
+
+func vl_mark_held(l &: Vl, st &: Vector<bool>, decl: int):
+    repeat l.decls.Len() in j:
+        if l.decls.Get(j) == decl:
+            st.Set(j, true)
+        end
+    end
+end
+
+func vl_item_safe(
+    s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int, base: str, index: int, given: int, ts: str
+): bool:
+    mut stmt := nid
+    until stmt != 0 and at.KindOf(a, vf_parent(v, stmt)) != at.AST_BLOCK:
+        stmt = vf_parent(v, stmt)
+    end
+    if stmt == 0:
+        ret false
+    end
+    blk := vf_parent(v, stmt)
+    mut at_child := -1
+    repeat at.ChildCount(a, blk) in i:
+        if at.Child(a, blk, i) == stmt:
+            at_child = i
+        end
+    end
+    until at_child > 0:
+        at_child--
+        prev := at.Child(a, blk, at_child)
+        if vl_frees_item(s, v, a, prev, base, index, "", ts) or
+            vl_frees_when_there(s, v, a, prev, base, index, ts) or vl_stores_item(s, v, a, prev, base, index) or
+            vl_took_when_there(s, v, a, prev, base, index, given):
+            ret true
+        end
+        if at.KindOf(a, prev) == at.AST_VAR_DECL and vl_item_at(s, v, a, at.At(a, prev).a, base, index):
+            name := at.At(a, prev).name + ""
+            mut k := at_child + 1
+            until at.Child(a, blk, k) != stmt:
+                if vl_frees_item(s, v, a, at.Child(a, blk, k), base, index, name, ts):
+                    ret true
+                end
+                k++
+            end
+            if vf_ptr(at.At(a, at.At(a, prev).a).type_str):
+                ret false
+            end
+            if given == 0 or at.KindOf(a, given) != at.AST_IDENTIFIER or vf_decl_of(v, a, name, given) != prev or
+                not str.Equals(at.At(a, given).name, name):
+                vl_mark_held(l, st, prev)
+            end
+            ret true
+        end
+        from := v.pos.Get(prev)
+        if vl_moves_index(v, a, prev, index) or vl_sets_item(s, v, a, prev, base) or not vl_steady(s, v, a, base, from, v.fin.Get(from), 0):
+            ret false
+        end
+    end
+    ret false
+end
+
+func vl_fills_new(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, nid: int, base: str, index: int): bool:
+    d := vl_root_decl(v, l, a, base, nid)
+    loop := vl_loop_of(v, a, nid)
+    if d <= 0 or index == 0 or loop == 0 or not str.Equals(at.At(a, d).name, base) or
+        at.KindOf(a, d) != at.AST_VAR_DECL or not sf_empty_lit(a, at.At(a, d).a) or
+        v.pos.Get(d) > v.pos.Get(loop) or vl_loop_of(v, a, d) != vl_loop_of(v, a, loop):
+        ret false
+    end
+    counts := at.KindOf(a, loop) == at.AST_REPEAT and at.KindOf(a, index) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, index).name, at.At(a, loop).name)
+    if not counts and not vl_visits_all(s, v, a, nid, index, base):
+        ret false
+    end
+    mut i := v.pos.Get(d) + 1
+    until i <= v.fin.Get(v.pos.Get(loop)):
+        n := v.order.Get(i)
+        if n == nid:
+            i++
+            continue
+        end
+        if at.KindOf(a, n) == at.AST_CALL and vf_receiver(s, a, n) != 0 and
+            str.Equals(vf_path(a, vf_receiver(s, a, n)), base) and vl_keeps_arg(vf_method(a, n)):
+            ret false
+        end
+        if at.KindOf(a, n) == at.AST_ASSIGN:
+            lhs := at.At(a, n).a
+            over := at.KindOf(a, lhs) == at.AST_INDEX ? vf_path(a, at.At(a, lhs).a) : vf_path(a, lhs)
+            if str.Equals(over, base):
+                ret false
+            end
+        end
+        i++
+    end
+    ret true
+end
+
+func vl_drop_item(
+    s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int, over: int, index: int, given: int
+):
+    base := vf_path(a, over)
+    l.site = nid
+    keyed := not ow_is_vec(at.At(a, over).type_str)
+    ts := vl_elem_ts(s, at.At(a, over).type_str)
+    d := vl_root_decl(v, l, a, base, over)
+    if d == 0 or str.Len(base) == 0 or str.Len(vl_type_paths(s, a, ts)) == 0:
+        ret
+    end
+    repeat l.paths.Len() in i:
+        if l.decls.Get(i) == d and l.kinds.Get(i) == VL_ELEMS and st.Get(i) and str.Equals(l.paths.Get(i), base):
+            if not (keyed and vl_absent(s, v, l, a, nid, base, index)) and
+                not vl_item_safe(s, v, l, a, st, nid, base, index, given, ts) and
+                not vl_fills_new(s, v, l, a, nid, base, index):
+                vl_lose(s, v, l, a, i)
+            end
+        end
+    end
+end
+
+func vl_drops(v &: Vf, a &: at.Ast, call: int): bool:
+    up := vf_parent(v, call)
+    k := at.KindOf(a, up)
+    ret k == at.AST_EXPR_STMT or k == at.AST_BLOCK or
+        (k == at.AST_VAR_DECL and str.StartsWith(at.At(a, up).name, "_"))
+end
+
+func vl_reaches(s &: Sema, a &: at.Ast, call: int, name: str): bool:
+    d := su_call_decl(s, call)
+    mut simple := vl_user_fn(a, d)
+    repeat at.ChildCount(a, call) in i:
+        c := at.Child(a, call, i)
+        if c != 0 and (at.KindOf(a, c) == at.AST_LAMBDA or vf_func(at.At(a, c).type_str)):
+            simple = false
+        end
+    end
+    if not simple:
+        ret vf_touches(s, a, call, name)
+    end
+    key := str.FromInt(d as i64) + ":" + name
+    if not g_vl_reach.Has(key):
+        g_vl_reach.Put(co.Share(key + ""), vf_touches(s, a, call, name))
+    end
+    ret g_vl_reach.Get(key)
+end
+
+func vl_name_in(s &: Sema, v &: Vf, a &: at.Ast, call: int, callee: int, name: str): str:
+    c := at.At(a, call).a
+    dot := str.IndexOf(name, ".")
+    away := at.KindOf(a, c) == at.AST_MEMBER and
+        (ow_is_pkg_obj(s, a, at.At(a, c).a) or vf_receiver(s, a, call) == 0)
+    if dot < 0:
+        ret away ? "" : name
+    end
+    if away:
+        ret str.Equals(vf_path(a, at.At(a, c).a), str.SubstrIn(name, 0, dot)) ? vl_bare_name(name) : ""
+    end
+    near := at.KindOf(a, c) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, callee).src_file, at.At(a, v.fnid).src_file)
+    ret near ? name : ""
+end
+
+func vl_bare_name(name: str): str:
+    dot := str.IndexOf(name, ".")
+    ret dot < 0 ? name : co.Share(str.SubstrIn(name, dot + 1, str.Len(name)))
+end
+
+func vl_call_globals(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, call: int):
+    callee := su_call_decl(s, call)
+    user := vl_user_fn(a, callee)
+    repeat l.globs.Len() in g:
+        name := l.globs.Get(g)
+        if not vl_reaches(s, a, call, vl_bare_name(name)):
+            continue
+        end
+        d := l.sum ? l.pdecl : vl_glob_id(g)
+        inner := user ? vl_name_in(s, v, a, call, callee, name) : ""
+        first := str.Len(inner) > 0 ? vl_summary_of(s, a, callee, -1, l.gts.Get(g), inner) : -1
+        mut k := 0
+        repeat l.paths.Len() in i:
+            if l.decls.Get(i) != d:
+                continue
+            end
+            bits := vl_bits_at(first, k)
+            k++
+            if st.Get(i) and bits % 2 == 0:
+                vl_settle(l, st, i)
+            else not st.Get(i) and (bits / VL_GROWS) % 2 == 1:
+                st.Set(i, true)
+            end
+        end
+    end
+end
+
+func vl_copied_from(v &: Vf, l &: Vl, a &: at.Ast, recv: int, path: str): str:
+    d := vl_root_decl(v, l, a, path, recv)
+    if l.sum or d <= 0 or str.Contains(path, ".") or at.KindOf(a, d) != at.AST_VAR_DECL or
+        at.KindOf(a, at.At(a, d).a) != at.AST_MEMBER:
+        ret ""
+    end
+    from := vf_path(a, at.At(a, d).a)
+    ret str.Len(from) > 0 and vl_holds_old(v, l, a, d, recv, from) ? from + "" : ""
+end
+
+func vl_take_over(v &: Vf, a &: at.Ast, l &: Vl, st &: Vector<bool>, recv: int, path: str, stores: bool):
+    from := vl_copied_from(v, l, a, recv, path)
+    if str.Len(from) == 0:
+        ret
+    end
+    vl_set(v, a, l, st, recv, from, VL_STORE, false)
+    vl_set(v, a, l, st, recv, path, VL_STORE, true)
+    if stores:
+        vl_set(v, a, l, st, recv, from, VL_ELEMS, false)
+        vl_set(v, a, l, st, recv, path, VL_ELEMS, true)
+    end
+end
+
+func vl_walk_call(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    recv := vf_receiver(s, a, nid)
+    mut stores := false
+    if recv != 0:
+        vl_walk(s, v, l, a, st, recv, false)
+        rts := at.At(a, recv).type_str
+        path := vf_path(a, recv)
+        if ow_is_container(rts):
+            m := vf_method(a, nid)
+            stores = vl_keeps_arg(m)
+            if ow_is_vec(rts):
+                count := at.ChildCount(a, nid)
+                if str.Equals(m, "set") and count == 2:
+                    vl_drop_item(s, v, l, a, st, nid, recv, at.Child(a, nid, 0), at.Child(a, nid, 1))
+                else str.Equals(m, "remove_at") and count == 1 and vl_drops(v, a, nid):
+                    vl_drop_item(s, v, l, a, st, nid, recv, at.Child(a, nid, 0), 0)
+                else str.Equals(m, "pop") and vl_drops(v, a, nid):
+                    vl_drop_item(s, v, l, a, st, nid, recv, 0, 0)
+                end
+            else (str.Equals(m, "put") or str.Equals(m, "insert")) and at.ChildCount(a, nid) == 2:
+                vl_drop_item(s, v, l, a, st, nid, recv, at.Child(a, nid, 0), at.Child(a, nid, 1))
+            else str.Equals(m, "remove") and at.ChildCount(a, nid) == 1:
+                vl_drop_item(s, v, l, a, st, nid, recv, at.Child(a, nid, 0), 0)
+            end
+            l.site = nid
+            if str.StartsWith(m, "free"):
+                if not l.sum and str.Equals(m, "free") and vl_root_decl(v, l, a, path, recv) < 0:
+                    vl_drop_old(s, v, l, a, st, recv, path, VL_ELEMS)
+                    vl_set(v, a, l, st, recv, path, VL_ELEMS, false)
+                end
+                kind := str.Equals(m, "free_all") ? -1 : VL_STORE
+                vl_set(v, a, l, st, recv, path, kind, false)
+                from := vl_copied_from(v, l, a, recv, path)
+                if str.Len(from) > 0:
+                    vl_set(v, a, l, st, recv, from, kind, false)
+                end
+            else str.Equals(m, "clear"):
+                vl_drop_old(s, v, l, a, st, recv, path, VL_ELEMS)
+                vl_set(v, a, l, st, recv, path, VL_ELEMS, false)
+            else stores or not vf_reader(m):
+                if not vl_alias(s, v, a, vl_root_decl(v, l, a, path, recv)):
+                    vl_set(v, a, l, st, recv, path, VL_STORE, true)
+                    if stores:
+                        vl_set(v, a, l, st, recv, path, VL_ELEMS, true)
+                    end
+                else:
+                    vl_take_over(v, a, l, st, recv, path, stores)
+                end
+            end
+        else not str.Equals(rts, "str"):
+            vl_give(s, v, l, a, st, recv, nid, 0)
+        end
+    else:
+        vl_walk(s, v, l, a, st, at.At(a, nid).a, false)
+    end
+    repeat at.ChildCount(a, nid) in i:
+        c := at.Child(a, nid, i)
+        if c == 0 or at.KindOf(a, c) == at.AST_TYPE:
+            continue
+        end
+        vl_walk(s, v, l, a, st, c, stores)
+        if not stores and str.Len(vf_path(a, c)) > 0 and not vf_scalar(s, at.At(a, c).type_str):
+            vl_give(s, v, l, a, st, c, nid, i + 1)
+        end
+    end
+    vl_call_globals(s, v, l, a, st, nid)
+    if node_flag(s.noret_calls, nid):
+        repeat st.Len() in q:
+            st.Set(q, false)
+        end
+    end
+end
+
+func vl_join(dst &: Vector<bool>, src &: Vector<bool>): bool:
+    mut moved := false
+    repeat dst.Len() in i:
+        if i < src.Len() and src.Get(i) and not dst.Get(i):
+            dst.Set(i, true)
+            moved = true
+        end
+    end
+    ret moved
+end
+
+func vl_two(
+    s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, left: int, right: int, gives: bool
+):
+    mut other := st.Copy()
+    vl_walk(s, v, l, a, st, left, gives)
+    vl_walk(s, v, l, a, other, right, gives)
+    _j := vl_join(st, other)
+    other.Free()
+end
+
+func vl_thrown(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    if v.in_defer:
+        ret
+    end
+    mut left := st.Copy()
+    lam := v.lamb.Get(v.pos.Get(nid))
+    v.in_defer = true
+    mut i := v.pos.Get(nid)
+    until i > 0:
+        i--
+        d := v.order.Get(i)
+        if at.KindOf(a, d) != at.AST_DEFER or v.lamb.Get(i) != lam:
+            continue
+        end
+        if v.fin.Get(v.pos.Get(vf_block_of(v, a, d))) >= v.pos.Get(nid):
+            vl_walk(s, v, l, a, left, at.At(a, d).a, false)
+        end
+    end
+    v.in_defer = false
+    vl_report_all(s, v, l, a, left)
+    left.Free()
+end
+
+func vl_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int, gives: bool):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if k == at.AST_IDENTIFIER or k == at.AST_MEMBER:
+        if gives and not vf_scalar(s, n.type_str):
+            vl_set(v, a, l, st, nid, vf_path(a, nid), -1, false)
+        else k == at.AST_MEMBER:
+            vl_walk(s, v, l, a, st, n.a, false)
+        end
+        ret
+    end
+    if k == at.AST_LAMBDA:
+        ret
+    end
+    if k == at.AST_EXPR_STMT and str.StartsWith(n.name, SF_MARK):
+        vl_set(v, a, l, st, n.a, vf_path(a, n.a), str.Equals(n.name, SF_MARK_SPLIT) ? -1 : VL_STORE, false)
+        ret
+    end
+    if k == at.AST_IF and at.KindOf(a, n.a) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, n.a).name, "__own"):
+        vl_walk(s, v, l, a, st, n.b, false)
+        ret
+    end
+    if k == at.AST_CALL:
+        vl_walk_call(s, v, l, a, st, nid)
+        ret
+    end
+    if k == at.AST_CAST:
+        vl_walk(s, v, l, a, st, n.a, gives)
+        ret
+    end
+    if k == at.AST_TERNARY or k == at.AST_IF:
+        vl_walk(s, v, l, a, st, n.a, false)
+        vl_two(s, v, l, a, st, n.b, n.c, gives and k == at.AST_TERNARY)
+        ret
+    end
+    if k == at.AST_BINARY and (n.op == tok.TK_AND or n.op == tok.TK_OR):
+        vl_walk(s, v, l, a, st, n.a, false)
+        vl_two(s, v, l, a, st, n.b, 0, false)
+        ret
+    end
+    if k == at.AST_UNTIL or k == at.AST_REPEAT or k == at.AST_EACH or k == at.AST_FOR:
+        vl_loop_frees(s, v, l, a, st, nid)
+        vl_walk(s, v, l, a, st, n.a, false)
+        vl_two(s, v, l, a, st, k == at.AST_FOR ? n.d : n.b, 0, false)
+        ret
+    end
+    if k == at.AST_TRY_BLOCK:
+        mut before := st.Copy()
+        l.quiet++
+        vl_walk(s, v, l, a, st, n.a, false)
+        l.quiet--
+        _j1 := vl_join(before, st)
+        vl_walk(s, v, l, a, before, n.b, false)
+        vl_walk(s, v, l, a, before, n.c, false)
+        _j2 := vl_join(st, before)
+        before.Free()
+        ret
+    end
+    if k == at.AST_THROW or k == at.AST_TRY_PREFIX:
+        vl_walk(s, v, l, a, st, n.a, k == at.AST_THROW)
+        if l.quiet == 0:
+            vl_thrown(s, v, l, a, st, nid)
+        end
+        ret
+    end
+    holds := k == at.AST_RETURN or k == at.AST_FIELD_INIT or k == at.AST_ARRAY_LIT or
+        k == at.AST_STRUCT_LIT
+    if k == at.AST_VAR_DECL:
+        vl_decl(s, v, l, a, st, nid)
+        ret
+    end
+    if k == at.AST_ASSIGN:
+        vl_assign(s, v, l, a, st, nid)
+        ret
+    end
+    vl_walk(s, v, l, a, st, n.a, holds)
+    vl_walk(s, v, l, a, st, n.b, false)
+    vl_walk(s, v, l, a, st, n.c, false)
+    vl_walk(s, v, l, a, st, n.d, false)
+    repeat at.ChildCount(a, nid) in i:
+        vl_walk(s, v, l, a, st, at.Child(a, nid, i), holds)
+    end
+end
+
+func vl_field_given(a &: at.Ast, lit: int, path: str): bool:
+    mut e := lit
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    repeat at.ChildCount(a, e) in i:
+        c := at.Child(a, e, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_FIELD_INIT and vl_under(path, "." + at.At(a, c).name):
+            ret not sf_empty_lit(a, at.At(a, c).a)
+        end
+    end
+    ret false
+end
+
+func vl_dropped(s &: Sema, a &: at.Ast, decl: int): bool:
+    call := at.At(a, decl).a
+    if not str.StartsWith(at.At(a, decl).name, "_") or vf_receiver(s, a, call) == 0 or
+        not ow_is_vec(at.At(a, vf_receiver(s, a, call)).type_str):
+        ret false
+    end
+    m := vf_method(a, call)
+    ret str.Equals(m, "pop") or str.Equals(m, "remove_at")
+end
+
+func vl_decl(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    init := at.At(a, nid).a
+    if init == 0:
+        ret
+    end
+    k := at.KindOf(a, init)
+    whole := k == at.AST_IDENTIFIER
+    lent := k == at.AST_CALL and vf_borrows(s, v, a, init)
+    if l.sum and vl_take_copy(l, st, nid):
+        ret
+    end
+    mut before := st.Copy()
+    vl_walk(
+        s, v, l, a, st, init, whole and not l.sum and vl_root_decl(v, l, a, at.At(a, init).name, init) >= 0
+    )
+    if l.sum and nid == l.pdecl:
+        before.Free()
+        ret
+    end
+    mut e := init
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    lit := at.KindOf(a, e) == at.AST_STRUCT_LIT
+    made := k == at.AST_CALL and not lent and not vl_dropped(s, a, nid)
+    shares := made and (str.Equals(vf_method(a, init), "copy") or str.StartsWith(
+        at.At(a, at.At(a, init).a).name, "_cpyof_"
+    ))
+    name := at.At(a, nid).name
+    repeat l.decls.Len() in j:
+        if l.decls.Get(j) == nid and shares and l.kinds.Get(j) == VL_ELEMS:
+            st.Set(j, false)
+        else l.decls.Get(j) == nid:
+            full := l.paths.Get(j)
+            tail := co.Share(str.Substr(full, str.Len(name), str.Len(full) - str.Len(name)))
+            mut had := false
+            repeat before.Len() in i:
+                had = had or (
+                    before.Get(i) and not st.Get(i) and l.kinds.Get(i) == l.kinds.Get(j) and
+                    str.EndsWith(l.paths.Get(i), tail)
+                )
+            end
+            st.Set(j, whole or lent ? had : (lit ? vl_field_given(a, init, tail) : made))
+        end
+    end
+    before.Free()
+end
+
+func vl_assign(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    lhs := at.At(a, nid).a
+    rhs := at.At(a, nid).b
+    path := vf_path(a, lhs)
+    ts := at.At(a, lhs).type_str
+    before := st.Copy()
+    defer before.Free()
+    vl_walk(s, v, l, a, st, rhs, not vf_scalar(s, ts))
+    if at.KindOf(a, lhs) != at.AST_IDENTIFIER:
+        vl_walk(s, v, l, a, st, lhs, false)
+    end
+    if at.KindOf(a, lhs) == at.AST_INDEX:
+        over := at.At(a, lhs).a
+        if ow_is_container(at.At(a, over).type_str):
+            vl_drop_item(s, v, l, a, st, nid, over, at.At(a, lhs).b, rhs)
+        end
+        vl_set(v, a, l, st, lhs, vf_path(a, at.At(a, lhs).a), VL_ELEMS, true)
+        ret
+    end
+    if str.Len(path) == 0 or vf_scalar(s, ts):
+        ret
+    end
+    l.site = nid
+    if not vl_keep_alias(v, l, a, st, lhs, path, rhs):
+        vl_drop_old(s, v, l, a, st, lhs, path, -1)
+    end
+    d := vl_root_decl(v, l, a, path, lhs)
+    if d == 0:
+        ret
+    end
+    back := vl_put_back(v, a, rhs)
+    put := back != 0 and vl_holds_old(v, l, a, back, lhs, path)
+    grown := put and vl_grown(s, v, a, at.At(a, back).name)
+    repeat l.paths.Len() in i:
+        if l.decls.Get(i) != d or not vl_under(l.paths.Get(i), path):
+            continue
+        end
+        if vl_brings(s, v, l, a, before, rhs, i, vl_tail(l.paths.Get(i), path)) or
+            (put and (l.sum or before.Get(i) or grown)):
+            st.Set(i, true)
+        else:
+            vl_settle(l, st, i)
+        end
+    end
+end
+
+func vl_grown(s &: Sema, v &: Vf, a &: at.Ast, name: str): bool:
+    each n in v.order:
+        if at.KindOf(a, n) != at.AST_CALL:
+            continue
+        end
+        recv := vf_receiver(s, a, n)
+        if recv != 0 and vl_under(vf_path(a, recv), name) and vf_effect(s, a, n, 0) == VF_GROW:
+            ret true
+        end
+        repeat at.ChildCount(a, n) in i:
+            c := at.Child(a, n, i)
+            if c != 0 and vl_under(vf_path(a, c), name) and vf_effect(s, a, n, i + 1) == VF_GROW:
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func vl_brings(
+    s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, before: Vector<bool>, rhs: int, into: int, tail: str
+): bool:
+    e := vl_bare(a, rhs)
+    if sf_empty_lit(a, e):
+        ret false
+    end
+    k := at.KindOf(a, e)
+    if k == at.AST_TERNARY:
+        yes := at.At(a, e).b
+        no := at.At(a, e).c
+        ret vl_brings(s, v, l, a, before, yes, into, tail) or vl_brings(s, v, l, a, before, no, into, tail)
+    end
+    if k != at.AST_IDENTIFIER and k != at.AST_MEMBER:
+        ret not vf_borrows(s, v, a, e)
+    end
+    path := vf_path(a, e)
+    d := vl_root_decl(v, l, a, path, e)
+    half := l.wide / 2
+    mut seen := false
+    repeat l.paths.Len() in i:
+        if d == 0 or l.decls.Get(i) != d or l.kinds.Get(i) != l.kinds.Get(into) or
+            not str.Equals(l.paths.Get(i), path + tail) or
+            (half > 0 and (i / half) % 2 != (into / half) % 2):
+            continue
+        end
+        if before.Get(i):
+            ret true
+        end
+        seen = true
+    end
+    ret not seen and k == at.AST_IDENTIFIER and
+        (l.sum or vf_param(v, a, path) or vf_lambda_param(v, a, path, e))
+end
+
+func vl_narrow(ts: str): bool:
+    ret str.Equals(ts, "i8") or str.Equals(ts, "u8") or str.Equals(ts, "i16") or str.Equals(ts, "u16") or
+        str.Equals(ts, "char") or str.Equals(ts, "bool") or str.Equals(ts, "f32")
+end
+
+func vl_bare(a &: at.Ast, nid: int): int:
+    mut e := nid
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST and not vl_narrow(at.At(a, e).type_str):
+        e = at.At(a, e).a
+    end
+    ret e
+end
+
+func vl_sum(x: VlTerm, y: VlTerm, sign: int): VlTerm:
+    ret VlTerm { ok = x.ok and y.ok, i = x.i + sign * y.i, n = x.n + sign * y.n, k = x.k + sign * y.k }
+end
+
+func vl_loop_var(v &: Vf, a &: at.Ast, nid: int, w: VlSweep): bool:
+    if str.Len(w.name) == 0 or not str.Equals(at.At(a, nid).name, w.name):
+        ret false
+    end
+    d := vf_decl_of(v, a, w.name, nid)
+    if w.decl != 0:
+        ret d == w.decl
+    end
+    ret d == 0 or d == w.loop or v.pos.Get(d) < v.pos.Get(w.loop)
+end
+
+func vl_term(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): VlTerm:
+    e := vl_bare(a, nid)
+    if e == 0:
+        ret VlTerm {}
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_LITERAL and su_prim_ts(n.type_str):
+        raw := n.value_int as i64
+        ret VlTerm { ok = raw > (-1000000 as i64) and raw < (1000000 as i64), k = raw as int }
+    end
+    if n.kind == at.AST_UNARY and n.op == tok.TK_MINUS:
+        ret vl_sum(VlTerm { ok = true }, vl_term(s, v, a, n.a, w), -1)
+    end
+    if n.kind == at.AST_IDENTIFIER and vl_loop_var(v, a, e, w):
+        ret VlTerm { ok = true, i = 1 }
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS):
+        left := n.a
+        right := n.b
+        sign := n.op == tok.TK_PLUS ? 1 : -1
+        ret vl_sum(vl_term(s, v, a, left, w), vl_term(s, v, a, right, w), sign)
+    end
+    if n.kind == at.AST_CALL and str.Equals(vf_method(a, e), "len") and
+        str.Equals(vf_path(a, vf_receiver(s, a, e)), w.base):
+        ret VlTerm { ok = true, n = 1 }
+    end
+    ret VlTerm {}
+end
+
+func vl_atom(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): VlTerm:
+    n := at.At(a, nid)
+    if n.kind == at.AST_UNARY and n.op == tok.TK_NOT:
+        c := n.a
+        if at.KindOf(a, c) == at.AST_CALL and str.Equals(vf_method(a, c), "is_empty") and
+            str.Equals(vf_path(a, vf_receiver(s, a, c)), w.base):
+            ret VlTerm { ok = true, n = 1, k = -1 }
+        end
+        ret VlTerm {}
+    end
+    if n.kind != at.AST_BINARY:
+        ret VlTerm {}
+    end
+    op := n.op
+    left := n.a
+    right := n.b
+    x := vl_term(s, v, a, left, w)
+    y := vl_term(s, v, a, right, w)
+    mut r := VlTerm {}
+    if op == tok.TK_LT or op == tok.TK_LE:
+        r = vl_sum(y, x, -1)
+    else op == tok.TK_GT or op == tok.TK_GE:
+        r = vl_sum(x, y, -1)
+    else op == tok.TK_NE:
+        r = vl_sum(x, y, -1)
+        r.ok = r.ok and r.i == 0 and r.n == 1 and r.k == 0
+    end
+    if op == tok.TK_LT or op == tok.TK_GT or op == tok.TK_NE:
+        r.k--
+    end
+    ret r
+end
+
+func vl_holds(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep, shift: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_AND or n.op == tok.TK_OR):
+        both := n.op == tok.TK_AND
+        left := n.a
+        right := n.b
+        x := vl_holds(s, v, a, left, w, shift)
+        y := vl_holds(s, v, a, right, w, shift)
+        ret both ? (x and y) : (x or y)
+    end
+    r := vl_atom(s, v, a, nid, w)
+    ret r.ok and r.n >= 0 and r.i + r.n >= 0 and r.i * (w.lo + shift) + r.n * (w.lo - w.hi) + r.k >= 0
+end
+
+func vl_changes(v &: Vf, a &: at.Ast, nid: int, w: VlSweep): bool:
+    n := at.At(a, nid)
+    if n.kind == at.AST_ASSIGN or n.kind == at.AST_INCDEC:
+        ret at.KindOf(a, n.a) == at.AST_IDENTIFIER and vl_loop_var(v, a, n.a, w)
+    end
+    ret n.ref_arg and n.kind == at.AST_IDENTIFIER and vl_loop_var(v, a, nid, w)
+end
+
+func vl_step(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): int:
+    n := at.At(a, nid)
+    if n.kind == at.AST_INCDEC:
+        ret n.op == tok.TK_PLUS_PLUS ? 1 : -1
+    end
+    if n.kind != at.AST_ASSIGN or n.op != tok.TK_ASSIGN:
+        ret 0
+    end
+    r := vl_term(s, v, a, n.b, w)
+    ret r.ok and r.i == 1 and r.n == 0 and (r.k == 1 or r.k == -1) ? r.k : 0
+end
+
+func vl_steady(s &: Sema, v &: Vf, a &: at.Ast, base: str, from: int, last: int, pop: int): bool:
+    mut i := from
+    until i <= last and i < v.order.Len():
+        x := v.order.Get(i)
+        i++
+        k := at.KindOf(a, x)
+        if k != at.AST_IDENTIFIER and k != at.AST_MEMBER:
+            continue
+        end
+        path := vf_path(a, x)
+        if str.Len(path) == 0 or not vl_under(base, path):
+            continue
+        end
+        up := vf_parent(v, x)
+        pk := at.KindOf(a, up)
+        if pk == at.AST_ASSIGN and at.At(a, up).a == x:
+            ret false
+        end
+        if pk == at.AST_MEMBER:
+            call := vf_parent(v, up)
+            if at.KindOf(a, call) == at.AST_CALL and at.At(a, call).a == up and call != pop and
+                vf_receiver(s, a, call) == x and vf_effect(s, a, call, 0) != VF_READ:
+                ret false
+            end
+        end
+        if pk == at.AST_CALL:
+            repeat at.ChildCount(a, up) in j:
+                if at.Child(a, up, j) == x and vf_effect(s, a, up, j + 1) != VF_READ:
+                    ret false
+                end
+            end
+        end
+    end
+    ret true
+end
+
+func vl_start(v &: Vf, a &: at.Ast, w: VlSweep): int:
+    blk := vf_parent(v, w.loop)
+    mut i := v.pos.Get(w.loop) - 1
+    until i >= 0:
+        x := v.order.Get(i)
+        if x == w.decl:
+            ret vf_parent(v, x) == blk ? x : 0
+        end
+        if vl_changes(v, a, x, w):
+            up := vf_parent(v, x)
+            direct := up == blk or (at.KindOf(a, up) == at.AST_EXPR_STMT and vf_parent(v, up) == blk)
+            ret direct and at.KindOf(a, x) == at.AST_ASSIGN and at.At(a, x).op == tok.TK_ASSIGN ? x : 0
+        end
+        i--
+    end
+    ret 0
+end
+
+func vl_repeat(s &: Sema, v &: Vf, a &: at.Ast, w &: VlSweep):
+    n := at.At(a, w.loop)
+    if n.d != 0:
+        ret
+    end
+    first := n.a
+    last := n.c
+    x := vl_term(s, v, a, first, w)
+    if last == 0:
+        w.ok = x.ok and x.i == 0 and x.n == 1 and x.k == 0
+        w.lo = 0
+        w.hi = -1
+        ret
+    end
+    y := vl_term(s, v, a, last, w)
+    w.ok = x.ok and y.ok and x.i == 0 and y.i == 0 and x.n + y.n == 1 and x.n * y.n == 0
+    w.lo = x.n == 0 ? x.k : y.k
+    w.hi = x.n == 0 ? y.k : x.k
+end
+
+func vl_bound(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w &: VlSweep, first: VlTerm): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_BINARY and n.op == tok.TK_AND:
+        left := n.a
+        right := n.b
+        ret vl_bound(s, v, a, left, w, first) or vl_bound(s, v, a, right, w, first)
+    end
+    r := vl_atom(s, v, a, nid, w)
+    if not r.ok:
+        ret false
+    end
+    if w.dir == 1 and r.i == -1 and r.n == 1 and first.n == 0:
+        w.lo = first.k
+        w.hi = r.k
+        ret true
+    end
+    if w.dir == -1 and r.i == 1 and r.n == 0 and first.n == 1:
+        w.lo = -r.k
+        w.hi = first.k
+        ret true
+    end
+    ret false
+end
+
+func vl_exact(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): bool:
+    n := at.At(a, nid)
+    if n.kind == at.AST_BINARY and n.op == tok.TK_AND:
+        left := n.a
+        right := n.b
+        ret vl_exact(s, v, a, left, w) and vl_exact(s, v, a, right, w)
+    end
+    r := vl_atom(s, v, a, nid, w)
+    if r.ok and r.i == -1 and r.n == 1 and r.k == w.hi and w.dir == 1:
+        ret true
+    end
+    if r.ok and r.i == 1 and r.n == 0 and r.k == -w.lo and w.dir == -1:
+        ret true
+    end
+    ret vl_holds(s, v, a, nid, w, 0)
+end
+
+func vl_counted(s &: Sema, v &: Vf, a &: at.Ast, w &: VlSweep, use: int):
+    n := at.At(a, w.loop)
+    loops := n.kind == at.AST_FOR
+    cond := loops ? n.b : n.a
+    body := loops ? n.d : n.b
+    init := loops ? n.a : 0
+    next := loops ? n.c : 0
+    w.decl = vf_decl_of(v, a, w.name, use)
+    if w.decl == 0 or at.KindOf(a, w.decl) != at.AST_VAR_DECL:
+        ret
+    end
+    start := loops ? (init == w.decl ? init : 0) : vl_start(v, a, w)
+    if start == 0:
+        ret
+    end
+    top := v.pos.Get(w.loop)
+    mut steps := 0
+    mut i := top + 1
+    until i <= v.fin.Get(top) and i < v.order.Len():
+        x := v.order.Get(i)
+        if x != start and vl_changes(v, a, x, w):
+            up := vf_parent(v, x)
+            direct := x == next or up == body or
+                (at.KindOf(a, up) == at.AST_EXPR_STMT and (up == next or vf_parent(v, up) == body))
+            if not direct:
+                ret
+            end
+            steps++
+            w.dir = vl_step(s, v, a, x, w)
+            w.moved = x == next or up == next ? v.order.Len() : i
+        end
+        i++
+    end
+    if steps != 1 or w.dir == 0:
+        ret
+    end
+    first := vl_term(s, v, a, at.KindOf(a, start) == at.AST_VAR_DECL ? at.At(a, start).a : at.At(a, start).b, w)
+    if not first.ok or first.i != 0 or not vl_bound(s, v, a, cond, w, first):
+        ret
+    end
+    from := v.pos.Get(start)
+    w.ok = vl_exact(s, v, a, cond, w) and vl_steady(s, v, a, w.base, from, v.fin.Get(top), 0)
+end
+
+func vl_guards_hold(s &: Sema, v &: Vf, a &: at.Ast, nid: int, w: VlSweep): bool:
+    mut from := nid
+    mut p := vf_parent(v, nid)
+    until p != 0 and p != w.loop:
+        if at.KindOf(a, p) == at.AST_IF:
+            shift := w.moved < v.pos.Get(p) ? w.dir : 0
+            if at.At(a, p).b != from or not vl_holds(s, v, a, at.At(a, p).a, w, shift):
+                ret false
+            end
+        end
+        from = p
+        p = vf_parent(v, p)
+    end
+    ret true
+end
+
+func vl_index_name(a &: at.Ast, nid: int): str:
+    e := vl_bare(a, nid)
+    if e == 0:
+        ret ""
+    end
+    if at.KindOf(a, e) == at.AST_IDENTIFIER:
+        ret at.At(a, e).name + ""
+    end
+    if at.KindOf(a, e) != at.AST_BINARY:
+        ret ""
+    end
+    left := vl_index_name(a, at.At(a, e).a)
+    ret str.Len(left) > 0 ? left : vl_index_name(a, at.At(a, e).b)
+end
+
+func vl_visits_all(s &: Sema, v &: Vf, a &: at.Ast, nid: int, index: int, base: str): bool:
+    name := vl_index_name(a, index)
+    mut w := VlSweep { loop = vl_loop_of(v, a, nid), moved = v.order.Len(), name = name, base = base }
+    if w.loop == 0 or str.Len(name) == 0:
+        ret false
+    end
+    if at.KindOf(a, w.loop) == at.AST_REPEAT:
+        if not str.Equals(at.At(a, w.loop).name, name):
+            ret false
+        end
+        vl_repeat(s, v, a, w)
+        top := v.pos.Get(w.loop)
+        w.ok = w.ok and vl_steady(s, v, a, base, top, v.fin.Get(top), 0)
+    else at.KindOf(a, w.loop) != at.AST_EACH:
+        vl_counted(s, v, a, w, index)
+    end
+    r := vl_term(s, v, a, index, w)
+    if not w.ok or not r.ok or not vl_guards_hold(s, v, a, nid, w):
+        ret false
+    end
+    k := r.k + r.i * (w.moved < v.pos.Get(index) ? w.dir : 0)
+    if r.i == 1 and r.n == 0:
+        ret w.lo + k == 0 and w.hi + k == -1
+    end
+    ret r.i == -1 and r.n == 1 and k == w.hi and k == w.lo - 1
+end
+
+func vl_pops_all(s &: Sema, v &: Vf, a &: at.Ast, call: int, base: str): bool:
+    mut w := VlSweep { loop = vl_loop_of(v, a, call), moved = v.order.Len(), base = base, hi = -1 }
+    if at.KindOf(a, w.loop) == at.AST_REPEAT:
+        vl_repeat(s, v, a, w)
+        w.ok = w.ok and w.lo - w.hi == 1
+    else at.KindOf(a, w.loop) == at.AST_UNTIL:
+        r := vl_atom(s, v, a, at.At(a, w.loop).a, w)
+        w.ok = r.ok and r.i == 0 and r.n == 1 and r.k == -1
+    end
+    if not w.ok or not vl_guards_hold(s, v, a, call, w):
+        ret false
+    end
+    top := v.pos.Get(w.loop)
+    ret vl_steady(s, v, a, base, top, v.fin.Get(top), call)
+end
+
+func vl_loop_of(v &: Vf, a &: at.Ast, nid: int): int:
+    mut p := vf_parent(v, nid)
+    until p != 0:
+        k := at.KindOf(a, p)
+        if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
+            ret p
+        end
+        p = vf_parent(v, p)
+    end
+    ret 0
+end
+
+func vl_from_base(s &: Sema, v &: Vf, a &: at.Ast, nid: int, base: str): bool:
+    if nid == 0:
+        ret false
+    end
+    if at.KindOf(a, nid) == at.AST_INDEX:
+        ret str.Equals(vf_path(a, at.At(a, nid).a), base) and
+            vl_visits_all(s, v, a, nid, at.At(a, nid).b, base)
+    end
+    if at.KindOf(a, nid) != at.AST_CALL or vf_receiver(s, a, nid) == 0:
+        ret false
+    end
+    m := vf_method(a, nid)
+    item := str.Equals(m, "get") or str.Equals(m, "ref") or (
+        str.Equals(m, "value") and str.StartsWith(base, "__ei")
+    )
+    ret item and str.Equals(
+        vf_path(a, vf_receiver(s, a, nid)), base
+    ) and (str.Equals(m, "value") or (
+        at.ChildCount(a, nid) == 1 and vl_visits_all(s, v, a, nid, at.Child(a, nid, 0), base)
+    ))
+end
+
+func vl_frees_all(s &: Sema, a &: at.Ast, call: int, slot: int, ts: str): bool:
+    d := su_call_decl(s, call)
+    if not vl_user_fn(a, d):
+        ret vl_std_frees(s, a, call, slot) and str.Len(vl_type_paths(s, a, vl_elem_ts(s, ts))) == 0
+    end
+    mut l := Vl {}
+    vl_add_all(s, l, a, 0, "", ts)
+    mut all := l.paths.Len() > 0
+    first := vl_summary(s, a, d, slot, ts)
+    repeat l.paths.Len() in i:
+        all = all and vl_bits_at(first, i) % 2 == 0
+    end
+    vl_free(l)
+    ret all
+end
+
+func vl_item_freed(s &: Sema, v &: Vf, a &: at.Ast, body: int, decl: int, name: str, ts: str): bool:
+    if at.KindOf(a, body) != at.AST_BLOCK:
+        ret false
+    end
+    mut l := Vl {}
+    l.sum = true
+    l.pname = co.Share(name + "")
+    l.pdecl = decl
+    vl_add_all(s, l, a, decl, l.pname, ts)
+    repeat l.paths.Len():
+        l.out.Push(false)
+        l.lost.Push(false)
+    end
+    vl_flow(s, v, l, a, body, l.paths.Len())
+    mut all := l.paths.Len() > 0
+    repeat l.paths.Len() in i:
+        all = all and not l.out.Get(i) and not l.lost.Get(i)
+    end
+    vl_free(l)
+    ret all
+end
+
+func vl_item_tail(s &: Sema, v &: Vf, a &: at.Ast, nid: int, base: str): str:
+    if vl_from_base(s, v, a, nid, base):
+        ret "."
+    end
+    if at.KindOf(a, nid) != at.AST_MEMBER:
+        ret ""
+    end
+    head := vl_item_tail(s, v, a, at.At(a, nid).a, base)
+    if str.Len(head) == 0:
+        ret ""
+    end
+    ret (str.Equals(head, ".") ? "" : head) + "." + at.At(a, nid).name
+end
+
+func vl_fields_freed(s &: Sema, v &: Vf, a &: at.Ast, body: int, base: str, ts: str): bool:
+    mut l := Vl {}
+    vl_add_all(s, l, a, 0, "", ts)
+    repeat l.paths.Len():
+        l.out.Push(false)
+    end
+    repeat at.ChildCount(a, body) in i:
+        c := at.Child(a, body, i)
+        call := at.KindOf(a, c) == at.AST_EXPR_STMT ? at.At(a, c).a : c
+        if call == 0 or at.KindOf(a, call) != at.AST_CALL:
+            continue
+        end
+        recv := vf_receiver(s, a, call)
+        if recv == 0 or not ow_is_container(at.At(a, recv).type_str) or not str.StartsWith(vf_method(a, call), "free"):
+            continue
+        end
+        tail := vl_item_tail(s, v, a, recv, base)
+        if str.Len(tail) < 2:
+            continue
+        end
+        repeat l.paths.Len() in j:
+            if str.Equals(l.paths.Get(j), tail) and
+                (l.kinds.Get(j) == VL_STORE or str.Equals(vf_method(a, call), "free_all")):
+                l.out.Set(j, true)
+            end
+        end
+    end
+    mut all := l.paths.Len() > 0
+    each x in l.out:
+        all = all and x
+    end
+    vl_free(l)
+    ret all
+end
+
+func vl_elems_freed(s &: Sema, v &: Vf, a &: at.Ast, body: int, base: str, ts: str): bool:
+    if at.KindOf(a, body) != at.AST_BLOCK:
+        ret false
+    end
+    if vl_fields_freed(s, v, a, body, base, ts):
+        ret true
+    end
+    repeat at.ChildCount(a, body) in i:
+        c := at.Child(a, body, i)
+        k := at.KindOf(a, c)
+        if k == at.AST_IF and not str.StartsWith(base, "__ei"):
+            if vl_elems_freed(s, v, a, at.At(a, c).b, base, ts):
+                ret true
+            end
+            continue
+        end
+        if k == at.AST_VAR_DECL:
+            init := at.At(a, c).a
+            if vl_from_base(s, v, a, init, base) and vl_item_freed(s, v, a, body, c, at.At(a, c).name, ts):
+                ret true
+            end
+            if init != 0 and at.KindOf(a, init) == at.AST_CALL and str.Equals(vf_method(a, init), "pop") and
+                not str.Equals(at.At(a, c).name, "_") and str.Equals(vf_path(a, vf_receiver(s, a, init)), base) and
+                vl_pops_all(s, v, a, init, base):
+                ret true
+            end
+            continue
+        end
+        call := k == at.AST_EXPR_STMT ? at.At(a, c).a : c
+        if call == 0 or at.KindOf(a, call) != at.AST_CALL:
+            continue
+        end
+        recv := vf_receiver(s, a, call)
+        if recv != 0 and vl_from_base(s, v, a, recv, base) and vl_frees_all(s, a, call, 0, ts):
+            ret true
+        end
+        repeat at.ChildCount(a, call) in j:
+            if vl_from_base(s, v, a, at.Child(a, call, j), base) and vl_frees_all(s, a, call, j + 1, ts):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func vl_stops(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_DEFER:
+        ret false
+    end
+    if n.kind == at.AST_BREAK or n.kind == at.AST_CONTINUE or n.kind == at.AST_RETURN or
+        n.kind == at.AST_THROW or n.kind == at.AST_TRY_PREFIX or vl_stops(a, n.a) or vl_stops(a, n.b) or vl_stops(a, n.c) or
+        vl_stops(a, n.d):
+        ret true
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if vl_stops(a, at.Child(a, nid, i)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vl_cursor(s &: Sema, a &: at.Ast, loop: int, over: str): str:
+    d := at.At(a, loop).a
+    if at.KindOf(a, loop) != at.AST_FOR or d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or
+        not str.StartsWith(at.At(a, d).name, "__ei"):
+        ret over
+    end
+    init := at.At(a, d).a
+    if at.KindOf(a, init) != at.AST_CALL or not str.Equals(vf_method(a, init), "iter") or
+        not str.Equals(vf_path(a, vf_receiver(s, a, init)), over):
+        ret over
+    end
+    ret co.Share(at.At(a, d).name + "")
+end
+
+func vl_loop_over(s &: Sema, v &: Vf, a &: at.Ast, loop: int, base: str): str:
+    up := vf_parent(v, loop)
+    if at.KindOf(a, loop) == at.AST_FOR and at.KindOf(a, up) == at.AST_BLOCK:
+        repeat at.ChildCount(a, up) in i:
+            c := at.Child(a, up, i)
+            if at.KindOf(a, c) == at.AST_VAR_DECL and str.StartsWith(at.At(a, c).name, "__ea") and
+                str.Equals(vf_path(a, at.At(a, c).a), base):
+                ret vl_cursor(s, a, loop, co.Share(at.At(a, c).name + ""))
+            end
+        end
+    end
+    ret vl_cursor(s, a, loop, base)
+end
+
+func vl_loop_frees(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    n := at.At(a, nid)
+    each_loop := n.kind == at.AST_EACH
+    body := n.kind == at.AST_FOR ? n.d : n.b
+    if vl_stops(a, body):
+        ret
+    end
+    repeat l.paths.Len() in i:
+        if l.kinds.Get(i) != VL_ELEMS or not st.Get(i):
+            continue
+        end
+        base := l.paths.Get(i)
+        ts := vl_elem_ts(s, l.tys.Get(i))
+        mut freed := false
+        if each_loop:
+            if not str.Equals(vf_path(a, n.a), base):
+                continue
+            end
+            name := n.c != 0 ? at.At(a, n.c).name + "" : n.name + ""
+            freed = vl_item_freed(s, v, a, body, nid, name, ts)
+        else:
+            over := vl_loop_over(s, v, a, nid, base)
+            freed = vl_elems_freed(s, v, a, body, over, ts)
+        end
+        if freed:
+            st.Set(i, false)
+        end
+    end
+end
+
+func vl_report_all(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>):
+    if l.sum:
+        _o := vl_join(l.out, st)
+        ret
+    end
+    if not l.report:
+        ret
+    end
+    repeat st.Len() in i:
+        if not st.Get(i) or l.decls.Get(i) < 0:
+            continue
+        end
+        path := l.paths.Get(i)
+        elems := l.kinds.Get(i) == VL_ELEMS
+        mut msg := i18.Tr("the memory of '%s' is not freed on every way out of this function")
+        mut help := i18.Tr("add 'defer %s.Free()' after the declaration, or return or store the value")
+        if elems:
+            msg = i18.Tr("the elements of '%s' own memory that is not freed on every way out of this function")
+            help = i18.Tr("free every element first, for example 'each x in %s: x.Free() end', or return or store the container")
+        end
+        if elems and not ow_is_vec(l.tys.Get(i)):
+            help = i18.Tr("free every element first, for example 'each _, x in %s: x.Free() end', or return or store the container")
+        end
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_LEAK_CODE,
+            l.decls.Get(i),
+            co.Format1(msg, co.ArgStr(path)),
+            co.Format1(help, co.ArgStr(path))
+        )
+    end
+end
+
+func vl_run(
+    s &: Sema, v &: Vf, l &: Vl, g &: OwCfg, a &: at.Ast, bi: int, st &: Vector<bool>
+):
+    if g.hloop.Get(bi) != 0:
+        vl_loop_frees(s, v, l, a, st, g.hloop.Get(bi))
+    end
+    items := g.blocks.Get(bi).items
+    repeat items.Len() in i:
+        code := items.Get(i)
+        kind := code % 8
+        nid := code / 8
+        if kind == OW_IT_DEFER:
+            vl_walk(s, v, l, a, st, at.At(a, nid).a, false)
+        else kind == OW_IT_RET:
+            vl_walk(s, v, l, a, st, at.At(a, nid).a, true)
+        else:
+            vl_walk(s, v, l, a, st, nid, false)
+        end
+    end
+    if ow_has(g.blocks.Get(bi).succ, OW_EXIT):
+        vl_report_all(s, v, l, a, st)
+    end
+end
+
+func vl_flow(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, body: int, half: int):
+    np := l.paths.Len()
+    mut g := OwCfg {}
+    g.ret_to = OW_EXIT
+    ow_build(g, a, body)
+    n := g.blocks.Len()
+    mut ins := Vector {} as Vector<bool>
+    mut live := Vector {} as Vector<bool>
+    mut due := Vector {} as Vector<bool>
+    repeat n in b0:
+        repeat np in p0:
+            ins.Push(b0 == OW_ENTRY and (p0 < l.start.Len() ? l.start.Get(p0) : p0 < half))
+        end
+        live.Push(b0 == OW_ENTRY)
+        due.Push(b0 == OW_ENTRY)
+    end
+    mut again := true
+    mut rounds := 0
+    until again and rounds < n * np + 2:
+        again = false
+        rounds++
+        repeat n in b:
+            if not due.Get(b):
+                continue
+            end
+            due.Set(b, false)
+            mut st := Vector {} as Vector<bool>
+            repeat np in p:
+                st.Push(ins.Get(b * np + p))
+            end
+            vl_run(s, v, l, g, a, b, st)
+            succ := g.blocks.Get(b).succ
+            each dest in succ:
+                if not live.Get(dest):
+                    live.Set(dest, true)
+                    due.Set(dest, true)
+                    again = true
+                end
+                repeat np in p2:
+                    if st.Get(p2) and not ins.Get(dest * np + p2):
+                        ins.Set(dest * np + p2, true)
+                        due.Set(dest, true)
+                        again = true
+                    end
+                end
+            end
+            st.Free()
+        end
+    end
+    l.report = not l.sum
+    repeat n in b2:
+        if live.Get(b2) and l.report:
+            mut fin := Vector {} as Vector<bool>
+            repeat np in p3:
+                fin.Push(ins.Get(b2 * np + p3))
+            end
+            vl_run(s, v, l, g, a, b2, fin)
+            fin.Free()
+        end
+    end
+    ins.Free()
+    live.Free()
+    due.Free()
+    ow_cfg_free(g)
+end
+
+func vl_begins(s &: Sema, v &: Vf, a &: at.Ast, body: int, decl: int, tail: str): bool:
+    name := at.At(a, v.fnid).name
+    if body != v.body or (not str.Equals(name, "main") and not str.Equals(name, lp.EntryFor(s.lang))):
+        ret true
+    end
+    mut init := at.At(a, decl).a
+    until init != 0 and at.KindOf(a, init) == at.AST_CAST:
+        init = at.At(a, init).a
+    end
+    if at.KindOf(a, init) == at.AST_STRUCT_LIT and not sf_empty_lit(a, init):
+        ret vl_field_given(a, init, tail)
+    end
+    ret not sf_empty_lit(a, init)
+end
+
+func vl_collect_globals(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, body: int):
+    from := v.pos.Get(body)
+    lam := v.lamb.Get(from)
+    until l.start.Len() < l.paths.Len():
+        l.start.Push(false)
+    end
+    mut i := from
+    until i <= v.fin.Get(from):
+        n := v.order.Get(i)
+        here := v.lamb.Get(i) == lam
+        i++
+        if not here or vf_scalar(s, at.At(a, n).type_str):
+            continue
+        end
+        sym := vl_glob_sym(s, v, a, n)
+        name := vf_path(a, n)
+        if sym == 0 or sym_at(s, sym).kind != SYM_VAR or sym_at(s, sym).decl == 0 or ow_str_in(l.globs, name):
+            continue
+        end
+        decl := sym_at(s, sym).decl
+        half := l.paths.Len()
+        l.globs.Push(co.Share(name + ""))
+        l.gts.Push(co.Share(type_to_string(s, sym_at(s, sym).ty) + ""))
+        vl_add_all(s, l, a, vl_glob_id(l.globs.Len() - 1), l.globs.Last(), l.gts.Last())
+        repeat l.paths.Len() - half in j:
+            l.start.Push(vl_begins(s, v, a, body, decl, vl_tail(l.paths.Get(half + j), name)))
+        end
+    end
+end
+
+func vl_glob_sym(s &: Sema, v &: Vf, a &: at.Ast, n: int): int:
+    k := at.KindOf(a, n)
+    root := k == at.AST_MEMBER ? at.At(a, n).a : n
+    if at.KindOf(a, root) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name := at.At(a, root).name
+    if str.StartsWith(name, "__") or vf_decl_of(v, a, name, n) != 0 or vf_param(v, a, name) or
+        vf_lambda_param(v, a, name, n):
+        ret 0
+    end
+    if k == at.AST_IDENTIFIER:
+        ret scope_lookup_local(s, s.global, name)
+    end
+    pk := scope_lookup(s, s.global, name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE or sym_at(s, pk).members == 0:
+        ret 0
+    end
+    home := sym_at(s, pk).members
+    repeat s.pkg_cache_syms.Len() in i:
+        if sym_at(s, s.pkg_cache_syms.Get(i)).members == home and pkg_in_stdlib(s.pkg_cache_paths.Get(i)):
+            ret 0
+        end
+    end
+    ret scope_lookup_local(s, home, at.At(a, n).name)
+end
+
+func vl_check(s &: Sema, v &: Vf, a &: at.Ast, body: int):
+    if body == 0 or at.KindOf(a, body) != at.AST_BLOCK:
+        ret
+    end
+    mut l := Vl {}
+    vl_collect(s, l, a, body)
+    vl_collect_globals(s, v, l, a, body)
+    if l.paths.Len() > 0:
+        vl_flow(s, v, l, a, body, 0)
+    end
+    vl_free(l)
+end
+
+func vl_function(s &: Sema, v &: Vf, a &: at.Ast):
+    vl_check(s, v, a, v.body)
+    mut lams := Vector {} as Vector<int>
+    sf_lambdas(a, v.body, lams)
+    each lam in lams:
+        vl_check(s, v, a, at.At(a, lam).a)
+    end
+    lams.Free()
+end

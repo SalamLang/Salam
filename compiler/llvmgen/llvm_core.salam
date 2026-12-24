@@ -152,6 +152,7 @@ func emit_prologue(v &: Lv, a &: at.Ast):
     declare_libc(v, "memcpy", "declare ptr @memcpy(ptr, ptr, " + u + ") nounwind\n")
     declare_libc(v, "memmove", "declare ptr @memmove(ptr, ptr, " + u + ") nounwind\n")
     out_g(v, "declare void @llvm.memset.p0." + u + "(ptr, i8, " + u + ", i1) nounwind\n")
+    out_g(v, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n")
     declare_libc(v, "abort", "declare void @abort() noreturn nounwind cold\n")
     declare_libc(v, "exit", "declare void @exit(i32) noreturn nounwind\n")
     declare_libc(v, "atexit", "declare i32 @atexit(ptr) nounwind\n")
@@ -1144,6 +1145,361 @@ func outbuf_extra(v &: Lv): str:
         "  call void @salam_out_write(ptr %b, i64 1)\n" + "  ret void\n" + "}\n"
 end
 
+func outbuf_batch_str(u: str): str:
+    mut slen := "  %n = zext " + u + " %len to i64\n"
+    if str.Equals(u, "i64"):
+        slen = "  %n = add i64 %len, 0\n"
+    end
+    ret "define internal i64 @salam_out_put_str(i64 %at, ptr %s0, i64 %rest) nounwind {\n" +
+        "entry:\n" +
+        "  %isnull = icmp eq ptr %s0, null\n" +
+        "  %s = select i1 %isnull, ptr @salam_ob_null, ptr %s0\n" +
+        "  %len = call " + u + " @strlen(ptr %s)\n" + slen +
+        "  %huge = icmp uge i64 %n, 65536\n" +
+        "  br i1 %huge, label %slow, label %fit\n" +
+        "fit:\n" +
+        "  %new = add i64 %at, %n\n" +
+        "  %end = add i64 %new, %rest\n" +
+        "  %over = icmp ugt i64 %end, 65536\n" +
+        "  br i1 %over, label %slow, label %copy\n" +
+        "copy:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  %long = icmp ugt i64 %n, 32\n" +
+        "  br i1 %long, label %call, label %upto32\n" +
+        "call:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 %n, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto32:\n" +
+        "  %gt16 = icmp ugt i64 %n, 16\n" +
+        "  br i1 %gt16, label %two16, label %upto16\n" +
+        "two16:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 16, i1 false)\n" +
+        "  %back16 = sub i64 %n, 16\n" +
+        "  %sp16 = getelementptr inbounds i8, ptr %s, i64 %back16\n" +
+        "  %dp16 = getelementptr inbounds i8, ptr %dst, i64 %back16\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp16, ptr %sp16, i64 16, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto16:\n" +
+        "  %ge8 = icmp uge i64 %n, 8\n" +
+        "  br i1 %ge8, label %two8, label %upto7\n" +
+        "two8:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 8, i1 false)\n" +
+        "  %back8 = sub i64 %n, 8\n" +
+        "  %sp8 = getelementptr inbounds i8, ptr %s, i64 %back8\n" +
+        "  %dp8 = getelementptr inbounds i8, ptr %dst, i64 %back8\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp8, ptr %sp8, i64 8, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto7:\n" +
+        "  %ge4 = icmp uge i64 %n, 4\n" +
+        "  br i1 %ge4, label %two4, label %upto3\n" +
+        "two4:\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 4, i1 false)\n" +
+        "  %back4 = sub i64 %n, 4\n" +
+        "  %sp4 = getelementptr inbounds i8, ptr %s, i64 %back4\n" +
+        "  %dp4 = getelementptr inbounds i8, ptr %dst, i64 %back4\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dp4, ptr %sp4, i64 4, i1 false)\n" +
+        "  ret i64 %new\n" +
+        "upto3:\n" +
+        "  %none = icmp eq i64 %n, 0\n" +
+        "  br i1 %none, label %done, label %bytes\n" +
+        "bytes:\n" +
+        "  %c0 = load i8, ptr %s\n" +
+        "  store i8 %c0, ptr %dst\n" +
+        "  %mid = lshr i64 %n, 1\n" +
+        "  %smid = getelementptr inbounds i8, ptr %s, i64 %mid\n" +
+        "  %dmid = getelementptr inbounds i8, ptr %dst, i64 %mid\n" +
+        "  %c1 = load i8, ptr %smid\n" +
+        "  store i8 %c1, ptr %dmid\n" +
+        "  %last = sub i64 %n, 1\n" +
+        "  %slast = getelementptr inbounds i8, ptr %s, i64 %last\n" +
+        "  %dlast = getelementptr inbounds i8, ptr %dst, i64 %last\n" +
+        "  %c2 = load i8, ptr %slast\n" +
+        "  store i8 %c2, ptr %dlast\n" +
+        "  br label %done\n" +
+        "done:\n" +
+        "  ret i64 %new\n" +
+        "slow:\n" +
+        "  store i64 %at, ptr @salam_obn\n" +
+        "  call void @salam_out_write(ptr %s, i64 %n)\n" +
+        "  %back = call i64 @salam_out_reserve(i64 %rest)\n" +
+        "  ret i64 %back\n" +
+        "}\n"
+end
+
+func outbuf_batch(): str:
+    ret "define internal i64 @salam_out_reserve(i64 %bound) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %obn = load i64, ptr @salam_obn\n" +
+        "  %end = add i64 %obn, %bound\n" +
+        "  %full = icmp ugt i64 %end, 65536\n" +
+        "  br i1 %full, label %flush, label %go\n" +
+        "flush:\n" +
+        "  call void @salam_out_flush_l()\n" +
+        "  br label %go\n" +
+        "go:\n" +
+        "  %at = load i64, ptr @salam_obn\n" +
+        "  ret i64 %at\n" +
+        "}\n" +
+        "define internal void @salam_out_commit(i64 %at) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  store i64 %at, ptr @salam_obn\n" +
+        "  ret void\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put(i64 %at, ptr %s, i64 %n) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 %n, i1 false)\n" +
+        "  %new = add i64 %at, %n\n" +
+        "  ret i64 %new\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_slot(i64 %at, ptr %s, i64 %n) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 32, i1 false)\n" +
+        "  %new = add i64 %at, %n\n" +
+        "  ret i64 %new\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_byte(i64 %at, i32 %c) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  %b = trunc i32 %c to i8\n" +
+        "  store i8 %b, ptr %dst\n" +
+        "  %new = add i64 %at, 1\n" +
+        "  ret i64 %new\n" +
+        "}\n" +
+        "define internal i64 @salam_out_small(i64 %at, i64 %u0) nounwind {\n" +
+        "entry:\n" +
+        "  %w = trunc i64 %u0 to i32\n" +
+        "  br label %loop\n" +
+        "loop:\n" +
+        "  %u = phi i32 [ %w, %entry ], [ %q, %pair ]\n" +
+        "  %v = phi i64 [ 0, %entry ], [ %v2, %pair ]\n" +
+        "  %n = phi i64 [ 0, %entry ], [ %n2, %pair ]\n" +
+        "  %big = icmp ugt i32 %u, 99\n" +
+        "  br i1 %big, label %pair, label %last\n" +
+        "pair:\n" +
+        "  %q = udiv i32 %u, 100\n" +
+        "  %m = mul i32 %q, 100\n" +
+        "  %r = sub i32 %u, %m\n" +
+        "  %r64 = zext i32 %r to i64\n" +
+        "  %ri = shl i64 %r64, 1\n" +
+        "  %dp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %ri\n" +
+        "  %dd = load i16, ptr %dp, align 1\n" +
+        "  %z = zext i16 %dd to i64\n" +
+        "  %sv = shl i64 %v, 16\n" +
+        "  %v2 = or i64 %sv, %z\n" +
+        "  %n2 = add i64 %n, 2\n" +
+        "  br label %loop\n" +
+        "last:\n" +
+        "  %u64 = zext i32 %u to i64\n" +
+        "  %two = icmp ugt i32 %u, 9\n" +
+        "  br i1 %two, label %fin2, label %fin1\n" +
+        "fin2:\n" +
+        "  %li = shl i64 %u64, 1\n" +
+        "  %lp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %li\n" +
+        "  %ld = load i16, ptr %lp, align 1\n" +
+        "  %lz = zext i16 %ld to i64\n" +
+        "  %s3 = shl i64 %v, 16\n" +
+        "  %v3 = or i64 %s3, %lz\n" +
+        "  %n3 = add i64 %n, 2\n" +
+        "  br label %done\n" +
+        "fin1:\n" +
+        "  %c = add i64 %u64, 48\n" +
+        "  %s4 = shl i64 %v, 8\n" +
+        "  %v4 = or i64 %s4, %c\n" +
+        "  %n4 = add i64 %n, 1\n" +
+        "  br label %done\n" +
+        "done:\n" +
+        "  %vf = phi i64 [ %v3, %fin2 ], [ %v4, %fin1 ]\n" +
+        "  %nf = phi i64 [ %n3, %fin2 ], [ %n4, %fin1 ]\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  store i64 %vf, ptr %dst, align 1\n" +
+        "  %new = add i64 %at, %nf\n" +
+        "  ret i64 %new\n" +
+        "}\n" +
+        "define internal i64 @salam_out_eight(i64 %at, i64 %r0) nounwind {\n" +
+        "entry:\n" +
+        "  %r = trunc i64 %r0 to i32\n" +
+        "  %hi = udiv i32 %r, 10000\n" +
+        "  %hm = mul i32 %hi, 10000\n" +
+        "  %lo = sub i32 %r, %hm\n" +
+        "  %a = udiv i32 %hi, 100\n" +
+        "  %am = mul i32 %a, 100\n" +
+        "  %b = sub i32 %hi, %am\n" +
+        "  %c = udiv i32 %lo, 100\n" +
+        "  %cm = mul i32 %c, 100\n" +
+        "  %d = sub i32 %lo, %cm\n" +
+        "  %aw = zext i32 %a to i64\n" +
+        "  %bw = zext i32 %b to i64\n" +
+        "  %cw = zext i32 %c to i64\n" +
+        "  %dw = zext i32 %d to i64\n" +
+        "  %ai = shl i64 %aw, 1\n" +
+        "  %bi = shl i64 %bw, 1\n" +
+        "  %ci = shl i64 %cw, 1\n" +
+        "  %di = shl i64 %dw, 1\n" +
+        "  %ap = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %ai\n" +
+        "  %bp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %bi\n" +
+        "  %cp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %ci\n" +
+        "  %dp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %di\n" +
+        "  %a2 = load i16, ptr %ap, align 1\n" +
+        "  %b2 = load i16, ptr %bp, align 1\n" +
+        "  %c2 = load i16, ptr %cp, align 1\n" +
+        "  %d2 = load i16, ptr %dp, align 1\n" +
+        "  %az = zext i16 %a2 to i64\n" +
+        "  %bz = zext i16 %b2 to i64\n" +
+        "  %cz = zext i16 %c2 to i64\n" +
+        "  %dz = zext i16 %d2 to i64\n" +
+        "  %bs = shl i64 %bz, 16\n" +
+        "  %cs = shl i64 %cz, 32\n" +
+        "  %ds = shl i64 %dz, 48\n" +
+        "  %o1 = or i64 %az, %bs\n" +
+        "  %o2 = or i64 %o1, %cs\n" +
+        "  %o3 = or i64 %o2, %ds\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  store i64 %o3, ptr %dst, align 1\n" +
+        "  %new = add i64 %at, 8\n" +
+        "  ret i64 %new\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_u64(i64 %at, i64 %u) nounwind {\n" +
+        "entry:\n" +
+        "  %wide = icmp ugt i64 %u, 99999999\n" +
+        "  br i1 %wide, label %split, label %small\n" +
+        "small:\n" +
+        "  %s = call i64 @salam_out_small(i64 %at, i64 %u)\n" +
+        "  ret i64 %s\n" +
+        "split:\n" +
+        "  %q = udiv i64 %u, 100000000\n" +
+        "  %qm = mul i64 %q, 100000000\n" +
+        "  %r = sub i64 %u, %qm\n" +
+        "  %huge = icmp ugt i64 %q, 99999999\n" +
+        "  br i1 %huge, label %three, label %two\n" +
+        "two:\n" +
+        "  %t = call i64 @salam_out_small(i64 %at, i64 %q)\n" +
+        "  %tt = call i64 @salam_out_eight(i64 %t, i64 %r)\n" +
+        "  ret i64 %tt\n" +
+        "three:\n" +
+        "  %q2 = udiv i64 %q, 100000000\n" +
+        "  %q2m = mul i64 %q2, 100000000\n" +
+        "  %r2 = sub i64 %q, %q2m\n" +
+        "  %h = call i64 @salam_out_small(i64 %at, i64 %q2)\n" +
+        "  %h2 = call i64 @salam_out_eight(i64 %h, i64 %r2)\n" +
+        "  %h3 = call i64 @salam_out_eight(i64 %h2, i64 %r)\n" +
+        "  ret i64 %h3\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_i64(i64 %at, i64 %v) nounwind {\n" +
+        "entry:\n" +
+        "  %neg = icmp slt i64 %v, 0\n" +
+        "  br i1 %neg, label %minus, label %plain\n" +
+        "plain:\n" +
+        "  %p = call i64 @salam_out_put_u64(i64 %at, i64 %v)\n" +
+        "  ret i64 %p\n" +
+        "minus:\n" +
+        "  %dst = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  store i8 45, ptr %dst\n" +
+        "  %next = add i64 %at, 1\n" +
+        "  %u = sub i64 0, %v\n" +
+        "  %m = call i64 @salam_out_put_u64(i64 %next, i64 %u)\n" +
+        "  ret i64 %m\n" +
+        "}\n" +
+        "define internal i64 @salam_out_prep_f64(double %v, ptr %buf, ptr %fmt) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %neg = fcmp olt double %v, 0.0\n" +
+        "  %nv = fsub double 0.0, %v\n" +
+        "  %a = select i1 %neg, double %nv, double %v\n" +
+        "  %s = fmul double %a, 10000.0\n" +
+        "  %small = fcmp olt double %s, 1.0e15\n" +
+        "  br i1 %small, label %try, label %slow\n" +
+        "try:\n" +
+        "  %r = fadd double %s, 0.5\n" +
+        "  %m = fptosi double %r to i64\n" +
+        "  %nz = icmp ne i64 %m, 0\n" +
+        "  %md = sitofp i64 %m to double\n" +
+        "  %d = fdiv double %md, 10000.0\n" +
+        "  %eq = fcmp oeq double %d, %a\n" +
+        "  %ok = and i1 %nz, %eq\n" +
+        "  br i1 %ok, label %good, label %slow\n" +
+        "good:\n" +
+        "  %m2 = shl i64 %m, 1\n" +
+        "  %sg = zext i1 %neg to i64\n" +
+        "  %code = or i64 %m2, %sg\n" +
+        "  ret i64 %code\n" +
+        "slow:\n" +
+        "  %len = call i32 %fmt(double %v, ptr %buf)\n" +
+        "  %len64 = sext i32 %len to i64\n" +
+        "  %back = sub i64 -1, %len64\n" +
+        "  ret i64 %back\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_short(i64 %at, i64 %code) nounwind {\n" +
+        "entry:\n" +
+        "  %sg = and i64 %code, 1\n" +
+        "  %m = lshr i64 %code, 1\n" +
+        "  %minus = icmp ne i64 %sg, 0\n" +
+        "  br i1 %minus, label %sign, label %body\n" +
+        "sign:\n" +
+        "  %sp = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %at\n" +
+        "  store i8 45, ptr %sp\n" +
+        "  br label %body\n" +
+        "body:\n" +
+        "  %start = add i64 %at, %sg\n" +
+        "  %whole = udiv i64 %m, 10000\n" +
+        "  %wm = mul i64 %whole, 10000\n" +
+        "  %frac = sub i64 %m, %wm\n" +
+        "  %p = call i64 @salam_out_put_u64(i64 %start, i64 %whole)\n" +
+        "  %none = icmp eq i64 %frac, 0\n" +
+        "  br i1 %none, label %plain, label %dot\n" +
+        "plain:\n" +
+        "  ret i64 %p\n" +
+        "dot:\n" +
+        "  %pp = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %p\n" +
+        "  store i8 46, ptr %pp\n" +
+        "  %f = trunc i64 %frac to i32\n" +
+        "  %hi = udiv i32 %f, 100\n" +
+        "  %hm = mul i32 %hi, 100\n" +
+        "  %lo = sub i32 %f, %hm\n" +
+        "  %hw = zext i32 %hi to i64\n" +
+        "  %lw = zext i32 %lo to i64\n" +
+        "  %hx = shl i64 %hw, 1\n" +
+        "  %lx = shl i64 %lw, 1\n" +
+        "  %hp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %hx\n" +
+        "  %lp = getelementptr inbounds [200 x i8], ptr @salam_ob_d2, i64 0, i64 %lx\n" +
+        "  %h2 = load i16, ptr %hp, align 1\n" +
+        "  %l2 = load i16, ptr %lp, align 1\n" +
+        "  %p1 = add i64 %p, 1\n" +
+        "  %p3 = add i64 %p, 3\n" +
+        "  %d1 = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %p1\n" +
+        "  %d3 = getelementptr inbounds [65536 x i8], ptr @salam_ob, i64 0, i64 %p3\n" +
+        "  store i16 %h2, ptr %d1, align 1\n" +
+        "  store i16 %l2, ptr %d3, align 1\n" +
+        "  %full = add i64 %p, 5\n" +
+        "  br label %trim\n" +
+        "trim:\n" +
+        "  %rest = phi i32 [ %f, %dot ], [ %next, %cut ]\n" +
+        "  %end = phi i64 [ %full, %dot ], [ %less, %cut ]\n" +
+        "  %next = udiv i32 %rest, 10\n" +
+        "  %nm = mul i32 %next, 10\n" +
+        "  %digit = sub i32 %rest, %nm\n" +
+        "  %zero = icmp eq i32 %digit, 0\n" +
+        "  br i1 %zero, label %cut, label %done\n" +
+        "cut:\n" +
+        "  %less = sub i64 %end, 1\n" +
+        "  br label %trim\n" +
+        "done:\n" +
+        "  ret i64 %end\n" +
+        "}\n" +
+        "define internal i64 @salam_out_put_f64(i64 %at, i64 %code, ptr %slot) alwaysinline nounwind {\n" +
+        "entry:\n" +
+        "  %slow = icmp slt i64 %code, 0\n" +
+        "  br i1 %slow, label %copy, label %short\n" +
+        "copy:\n" +
+        "  %len = sub i64 -1, %code\n" +
+        "  %c = call i64 @salam_out_put_slot(i64 %at, ptr %slot, i64 %len)\n" +
+        "  ret i64 %c\n" +
+        "short:\n" +
+        "  %s = call i64 @salam_out_put_short(i64 %at, i64 %code)\n" +
+        "  ret i64 %s\n" +
+        "}\n"
+end
+
 func stdio_sync_call(v &: Lv): str:
     ret v.freestanding ? "" : "  call void @salam_stdio_sync()\n"
 end
@@ -1157,7 +1513,6 @@ func emit_outbuf(v &: Lv):
         v,
         "@salam_ob = internal global [65536 x i8] zeroinitializer\n" +
             "@salam_obn = internal global i64 0\n" +
-            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n" +
             "define internal void @salam_out_flush_l() " + slow + " {\n" + "entry:\n" +
             "  call void @salam_out_flush_fd_l(i32 1)\n" + "  ret void\n" + "}\n" + outbuf_lock(v) +
             "define internal void @salam_out_flush() nounwind {\n" + "entry:\n" +
@@ -1180,7 +1535,7 @@ func emit_outbuf(v &: Lv):
             "entry:\n" + stdio_sync_call(v) + "  call void @salam_out_raw(i32 1, ptr %s, i64 %n)\n" +
             "  ret void\n" + "}\n" + "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] " +
             "[{ i32, ptr, ptr } { i32 65535, ptr @salam_out_flush, ptr null }]\n" +
-            outbuf_raw(v) + outbuf_extra(v) + "\n"
+            outbuf_raw(v) + outbuf_extra(v) + outbuf_batch() + outbuf_batch_str(v.usize) + "\n"
     )
 end
 

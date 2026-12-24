@@ -287,10 +287,12 @@ end
 func ssr_render_build(entry: str, out: str, lang: str, fwd: str): bool:
     _rm := os.RemoveAll(out)
     log_file := out + ".log"
-    cmd := dev_quote(ssr_self()) + " build --platform=web --ssr=" +
-        dev_quote(out) + " " + dev_quote(entry) + " --no-color --log-level=error --error-lang=" +
-        g_dev_lang + lang + fwd + " > " + dev_quote(log_file) + " 2>&1"
-    rc := os.Run(cmd)
+    line := "build --platform=web --ssr=" + dev_quote(out) + " " + dev_quote(entry) +
+        " --no-color --log-level=error --error-lang=" + g_dev_lang + lang + fwd
+    mut rc := warm_run(ssr_self(), "", line, log_file, false)
+    if rc < 0:
+        rc = os.Run(dev_quote(ssr_self()) + " " + line + " > " + dev_quote(log_file) + " 2>&1")
+    end
     if rc != 0:
         io.EPrint(io.ReadFile(log_file))
         ret false
@@ -521,13 +523,14 @@ func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str)
     end
     log_file := join_path2(scratch, "build.log")
     mode := opt.spa_dist ? "env SALAM_SPA_SERVER=1 " : ""
-    cmd := "cd " + dev_quote(scratch) + " && exec " + mode + dev_quote(ssr_self()) + " build " +
-        dev_quote(entry) + " --ssr-server --output=" + dev_quote(exe_file) +
-        " --no-color --log-level=error" + ssr_lang_flag(opt) + ssr_forward(opt) + " > " +
-        dev_quote(log_file) + " 2>&1"
+    line := "build " + dev_quote(entry) + " --ssr-server --output=" + dev_quote(exe_file) +
+        " --no-color --log-level=error" + ssr_lang_flag(opt) + ssr_forward(opt)
+    cmd := "cd " + dev_quote(scratch) + " && exec " + mode + dev_quote(ssr_self()) + " " + line +
+        " > " + dev_quote(log_file) + " 2>&1"
     mut server := process.Child {}
     mut started := false
-    if str.Len(os.Env("SALAM_SSR_SERIAL")) == 0:
+    asked := not opt.spa_dist and warm_srv_ask(scratch, line, log_file)
+    if str.Len(os.Env("SALAM_SSR_SERIAL")) == 0 and not asked:
         mut sh := process.NewCommand("/bin/sh")
         sh.Arg("-c")
         sh.Arg(cmd)
@@ -582,7 +585,10 @@ func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str)
         server.Close()
         src = st.ReturnCode()
     else:
-        src = os.Run(cmd)
+        src = asked ? warm_srv_wait() : -1
+        if src < 0:
+            src = os.Run(cmd)
+        end
     end
     if src != 0 or not os.Exists(exe_file):
         io.EPrint(io.ReadFile(log_file))
@@ -749,6 +755,7 @@ pub func ServeRender(opt &: Dr): int:
             _ws := child.Wait(2000)
             child.Close()
             _rw := os.RemoveAll(work)
+            warm_stop()
             ret 0
         end
         mut now := 0 as i64

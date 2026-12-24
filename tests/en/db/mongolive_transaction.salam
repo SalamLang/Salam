@@ -1,0 +1,77 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import os
+import sync
+
+func lock_replica(c: mongodb.Client): mongodb.Collection:
+    locks := c.DB("salam_live_lock").Coll("locks")
+    mine := bson.New().Add("_id", "replica")
+    defer mine.Free()
+    repeat 1200:
+        if locks.InsertOne(mine).ok: ret locks end
+        sync.SleepMs(100)
+    end
+    ret locks
+end
+
+func unlock_replica(locks: mongodb.Collection):
+    mine := bson.New().Add("_id", "replica")
+    defer mine.Free()
+    _removed := locks.DeleteOne(mine)
+end
+
+func count(books: mongodb.Collection): i64:
+    all := bson.New()
+    defer all.Free()
+    ret books.CountDocuments(all)
+end
+
+func add(books: mongodb.Collection, id: int): bool:
+    book := bson.New().Add("_id", id)
+    defer book.Free()
+    ret books.InsertOne(book).ok
+end
+
+func main:
+    c := mongodb.Connect(os.Env("SALAM_TEST_MONGODB_REPLICA"))
+    defer c.Close()
+    println c.Ping()
+    locks := lock_replica(c)
+    defer unlock_replica(locks)
+    store := c.DB("salam_live_tx_en")
+    _dropped := store.Drop()
+    println store.CreateCollection("books")
+    books := store.Coll("books")
+
+    s := c.StartSession()
+    defer s.End()
+    inside := s.DB("salam_live_tx_en").Coll("books")
+    println s.StartTransaction(), add(inside, 1), add(inside, 2)
+    println count(books), count(inside), s.InTransaction()
+    println s.CommitTransaction(), count(books)
+
+    println s.StartTransaction(), add(inside, 3), s.AbortTransaction(), count(books)
+
+    println s.WithTransaction(
+        (t: mongodb.Session):
+            mine := t.DB("salam_live_tx_en").Coll("books")
+            ret add(mine, 4) and add(mine, 5)
+        end
+    ), count(books)
+
+    println s.StartTransaction(), add(inside, 1), c.ErrorCode(), s.AbortTransaction(), count(books)
+    _gone := store.Drop()
+end

@@ -215,7 +215,8 @@ generic functions: the compiler resolves each call, as it does `jsonenc`.
 
 `orm.Page` takes a cursor, `""` for the first page, and returns `items` and
 `next`, the cursor of the page after (`""` at the end). The cursor is a string
-that holds every key column, so it works for UUID and composite keys, and an
+that holds every key column, so it works for UUID and composite keys (integer and text
+key columns only), and an
 API handler passes `api.Paging.cursor` straight through.
 
 A table with `key()` has `Insert` only. `Get`, `Update`, `Delete` and `Page` on
@@ -260,10 +261,12 @@ SELECT * FROM users WHERE email = :email;
 SELECT id, name FROM users WHERE age >= :min_age ORDER BY name LIMIT :max_rows;
 ```
 
-The compiler reads these files during the build and adds the functions to
-package `queries`:
+A file that writes `import queries` (Persian `پرسمان ها`) gets these files of
+its project, compiled during the build. Nothing is generated on disk.
 
 ```salam
+import queries
+
 found := try queries.UserByEmail(c, email)          // User?
 adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 ```
@@ -276,14 +279,21 @@ adults := try queries.Adults(c, 18, 20)             // Vector<AdultsRow>
 | `:execrows` | changed rows, `i64`       |
 
 - When the result columns are exactly the columns of a model's table, the type
-  is that model. Otherwise it is `<Name>Row`.
+  is that model. Otherwise it is `<Name>Row`, a type of the importing package.
 - A `:name` parameter becomes a function parameter of that name, in order of
-  first appearance. Its type comes from the column it is compared with. A name
-  used twice is one Salam parameter, bound twice where the dialect uses `?`.
+  first appearance. A name used twice is one Salam parameter, bound twice where
+  the dialect uses `?`.
+- A parameter has the model's custom type when it is compared with that column,
+  listed in `IN (...)` or written to it. Anywhere else, such as inside `LIKE`,
+  it has the plain type.
+- `?` and `$1` are build errors: every parameter needs a name.
+- PostgreSQL must be able to work out each parameter's type. Where it cannot,
+  such as an argument of `CONCAT`, the query builds but fails when it runs; write
+  `:part::text`, or join with `||`.
 - A `::` cast and text inside a string are never parameters.
-- `:name` is new in `std/db/sql`. `$1` and `?` keep working where the dialect
-  has them.
 - `-- name:` headers are the ones `salam sql generate` reads today.
+- `SELECT *` on one table is sent to the database with the columns named, so a
+  column added later does not shift what is read.
 
 ## 6. Column types
 
@@ -401,19 +411,33 @@ and run `salam migrate up`.
 
 - It loads the models without the checks of section 7 and without compiling
   `queries/`, so it works when they disagree and in a new project.
-- Dropping a column is refused without `--allow-drop`.
+- A column that no field names is kept and reported. It is dropped only with
+  `--allow-drop`. A NOT NULL one with no default stops `diff`, because the
+  build check would fail.
 - A rename looks like a drop and an add. Write `was(new, "old")`, and remove it
   once the migration exists.
 - A table that no model describes is listed and left alone. It is dropped only
   when named: `--drop-table=old_logs`.
 - A new NOT NULL column with no default, on a table that may hold rows, is
   refused with a hint to add a default.
-- What SQLite cannot `ALTER` becomes a table rebuild.
+- What SQLite cannot `ALTER` (a column type, nullability, a foreign key) is
+  refused and written by hand. A table rebuild comes later.
+- A change of the primary key is refused on every database.
+- Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
+  plus the table and columns. Only those names are dropped again.
+- Defaults are written when a table or column is created. A later change of a
+  default is not noticed.
+- An enum is written as `VARCHAR` of its longest case on PostgreSQL and MySQL.
+- Before writing, the SQL is applied to the catalog: a second `diff` must find
+  nothing, and a down file, when there is one, must restore the old shape. A
+  change that cannot be undone gets no down file.
 - Hand written triggers, views and data fixes stay as they are.
 
-`orm.Migrate` applies the migrations that were embedded at build time, so a
-console tool ships as one program. The database URL comes from `--db`, then
-`DATABASE_URL`; API projects keep their current prefix and config.
+`orm.Migrate(c)` applies the migrations that were put into the program at
+build time, so a console tool ships as one file. It returns how many ran,
+refuses to run inside a transaction and shares its history with
+`salam migrate`. The program applies them on the session it is given; the
+command takes its database URL from `--database` or the environment.
 
 ## 10. Layers
 
@@ -431,10 +455,14 @@ but no MongoDB driver today.
 
 ## 12. Risks
 
-- **Memory.** A list that a handler returns is not freed today, and an ORM makes
-  such a list on every list call. The compiler generates these rows, so it can
-  also derive their free function and hand them over to the API wrapper. This
-  comes before the ORM enters the API starter.
+- **Memory.** The rows a handler returns are not freed: neither the list nor
+  the texts in it. Measured with 40 rows of two texts each, a list or page call
+  keeps about 8.5 kB. A row reader is given a `Session` and nothing else, and
+  Salam has no per-thread storage, so it cannot reach the list the API wrapper
+  frees after a call. Handing the rows over needs either proof at compile time
+  that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
+  section 12) or a rule that a row lives only as long as its call. Until then
+  the ORM stays out of the API starter.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 
@@ -449,7 +477,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 3   | `std/db/sql`: `:name` parameters                                                                                                                |
 | 4   | `std/db/orm`: `Session`, pools, errors; the existing generator binds its parameters; check that PostgreSQL takes bound text for a `UUID` column |
 | 5   | compiler: model members, `[db]`, the checks of section 7, the `ulid` format (also `std/core/validate.salam`)                                    |
-| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, `Page`                                                                                           |
+| 6   | compiler: `Insert`, `Get`, `Update`, `Delete`, then `Page` on its own                                                                           |
 | 7   | compiler: `queries/`                                                                                                                            |
 | 8   | `salam migrate diff` and embedded migrations                                                                                                    |
 | 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |

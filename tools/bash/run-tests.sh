@@ -89,6 +89,10 @@ if [ "${1:-}" = "--worker" ]; then
         cerrs=$(chk_errors "$jobdir/c.err")
         [ -z "$cerrs" ] || got="$got
 $cerrs"
+        case " $cflags " in
+            *" --memory "*) got="$got
+$(tr -d '\r' <"$jobdir/c.out")" ;;
+        esac
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
         if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then
@@ -1093,6 +1097,8 @@ fi
 
 : "${SALAM_C_STRICT:=1}"
 export SALAM_C_STRICT
+: "${SALAM_NATIVE:=system-first}"
+export SALAM_NATIVE
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
 # No test may reach the real system bus (Bluetooth, network, power) of this machine.
@@ -1321,6 +1327,7 @@ if want tools; then
     add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/migrate-diff" "tools/bash/test-migrate-diff.sh" "en" "tests/en/tools/migrate_diff.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
@@ -1429,6 +1436,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/ready-cache" "tools/bash/test-ready-cache.sh" "$lang" "tests/$lang/ssr/ready_cache.out"
         add_job script "ssr/$lang/page-cache" "tools/bash/test-page-cache.sh" "$lang" "tests/$lang/ssr/page_cache.out"
         add_job script "ssr/$lang/server-reuse" "tools/bash/test-server-reuse.sh" "$lang" "tests/$lang/ssr/server_reuse.out"
+        add_job script "ssr/$lang/dev-warm" "tools/bash/test-dev-warm.sh" "$lang" "tests/$lang/ssr/dev_warm.out"
         add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"
         add_job script "ssr/$lang/layout-value-memory" "tools/bash/test-layout-value-memory.sh" "$lang" "tests/$lang/ssr/layout_value_memory.out"
@@ -1730,6 +1738,30 @@ if want db; then
                 pglive_*)
                     if [ -z "${SALAM_TEST_PG:-}" ]; then
                         note_result "SKIP db/$lang/$name (set SALAM_TEST_PG to a PostgreSQL connection string)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_balanced)
+                    if [ -z "${SALAM_TEST_MONGODB_BALANCED:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_BALANCED to the loadBalanced=true connection string of a load balancer in front of mongos)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_auth)
+                    if [ -z "${SALAM_TEST_MONGODB_AUTH:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_AUTH to the connection string of an administrator of a MongoDB server with authentication)" "db/$lang/$name"
+                    else
+                        add_job build "db/$lang/$name" "$f" "$lang" "$exp"
+                    fi
+                    continue
+                    ;;
+                mongolive_transaction | mongolive_replica)
+                    if [ -z "${SALAM_TEST_MONGODB_REPLICA:-}" ]; then
+                        note_result "SKIP db/$lang/$name (set SALAM_TEST_MONGODB_REPLICA to the connection string of a MongoDB replica set started with enableTestCommands=1)" "db/$lang/$name"
                     else
                         add_job build "db/$lang/$name" "$f" "$lang" "$exp"
                     fi

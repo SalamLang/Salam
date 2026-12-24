@@ -230,7 +230,67 @@ func vshr64(g &: Ng, r: int, k: int):
     g.mc.imm[s] = k as i64
 end
 
+func vsplat_int(g &: Ng, v: int): i64:
+    if g.v_kind[v] != VK_INS or g.i_op[g.v_def[v]] != OP_VBCAST or not is_cint(g, g.i_a[g.v_def[v]]):
+        ret -1
+    end
+    ret g.v_i[g.i_a[g.v_def[v]]] & (0xFFFFFFFF as i64)
+end
+
+func mulk_shift(k: i64): int:
+    repeat 1 to 30 in s:
+        p := (1 as i64) << (s as i64)
+        if k == p + (1 as i64) or k == p - (1 as i64):
+            ret s
+        end
+    end
+    ret 0
+end
+
+func isel_vmulk(g &: Ng, i: int): bool:
+    if g.off_vmulk or g.arch != NG_ARCH_X64:
+        ret false
+    end
+    mut x := g.i_a[i]
+    mut k := vsplat_int(g, g.i_b[i])
+    if k < (0 as i64):
+        x = g.i_b[i]
+        k = vsplat_int(g, g.i_a[i])
+    end
+    if k <= (1 as i64):
+        ret false
+    end
+    mut tz := 0
+    until (k & (1 as i64)) == (0 as i64):
+        k >>= (1 as i64)
+        tz++
+    end
+    s := k == (1 as i64) ? 0 : mulk_shift(k)
+    if k != (1 as i64) and s == 0:
+        ret false
+    end
+    src := use_reg(g, x)
+    r := rcopy(g, src)
+    if k == (3 as i64):
+        vop(g, 0xFE, r, r)
+        vop(g, 0xFE, r, src)
+    else s > 0:
+        vshi(g, r, 0x72, 6, s as i64)
+        vop(g, k == ((1 as i64) << (s as i64)) + (1 as i64) ? 0xFE : 0xFA, r, src)
+    end
+    if tz == 1:
+        vop(g, 0xFE, r, r)
+    else tz > 1:
+        vshi(g, r, 0x72, 6, tz as i64)
+    end
+    set_res(g, i, r)
+    ret true
+end
+
 func isel_vmul32(g &: Ng, i: int):
+    if isel_vmulk(g, i):
+        ret
+    end
     b := use_reg(g, g.i_b[i])
     lo := vcopy(g, g.i_a[i])
     if g.isy or v41(g):

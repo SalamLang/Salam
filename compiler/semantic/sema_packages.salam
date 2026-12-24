@@ -96,6 +96,8 @@ func pkg_in_stdlib(path: str): bool:
         mem.Free(joined as void*)
         g_sm_std_member.Free()
         g_sm_std_member = HashMap {} as HashMap<str, bool>
+        g_sm_std_rel.Free()
+        g_sm_std_rel = HashMap {} as HashMap<str, bool>
     end
     if g_sm_std_member.Has(path):
         ret g_sm_std_member.Get(path)
@@ -108,6 +110,14 @@ func pkg_in_stdlib(path: str): bool:
     mem.Free(mine as void*)
     g_sm_std_member.Put(co.Share(str.Clone(path)), found)
     ret found
+end
+
+func pkg_rel_in_stdlib(path: str): bool:
+    if not g_sm_std_rel.Has(path):
+        full := pth.PathJoin(os.Cwd(), path)
+        g_sm_std_rel.Put(co.Share(str.Clone(path)), pkg_in_stdlib(full))
+    end
+    ret g_sm_std_rel.Get(path)
 end
 
 func system_lib_name(lib: str): bool:
@@ -238,7 +248,8 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     end
     pack := lx.Detect(sf, fb)
     mut toks := tok.StreamNew(path)
-    lx_ok := lx.Run(s.log, pack, sf, toks)
+    heads := s.skip_std and pkg_in_stdlib(path)
+    lx_ok := heads ? lx.RunHeads(s.log, pack, sf, toks) : lx.Run(s.log, pack, sf, toks)
     mut prog := 0
     ps_ok := ps.Run(s.log, toks, a, prog)
     tok.StreamFree(toks)
@@ -265,7 +276,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
             lg.AddDiagSource(s_log2, fpath, fsf.text, fsf.len)
             s.log = s_log2
             mut ftoks := tok.StreamNew(fpath)
-            f_lx_ok := lx.Run(s.log, pack, fsf, ftoks)
+            f_lx_ok := heads ? lx.RunHeads(s.log, pack, fsf, ftoks) : lx.Run(s.log, pack, fsf, ftoks)
             mut fprog := 0
             f_ps_ok := ps.Run(s.log, ftoks, a, fprog)
             tok.StreamFree(ftoks)
@@ -310,6 +321,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     save_pending := s.pending
     save_in_pkg := s.in_pkg
     save_skip_bodies := s.skip_bodies
+    save_defer_insts := s.defer_insts
     save_lazy_cur := s.lazy_cur
     save_gen_pkg := s.gen_pkg
     save_self_type := s.self_type
@@ -351,6 +363,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     s.match_yield_collect = Vector {} as Vector<MatchYield>
     s.in_pkg = true
     s.skip_bodies = s.skip_std and pkg_in_stdlib(path)
+    s.defer_insts = s.skip_bodies and not s.skip_codegen
     if s.skip_bodies:
         if lg.Enabled(s.log, lg.LOG_DEBUG):
             lg.Log(
@@ -391,6 +404,7 @@ func load_package(s &: Sema, a &: at.Ast, path: str, imp: int): int:
     _lp0 := s.loading.Pop()
     s.in_pkg = save_in_pkg
     s.skip_bodies = save_skip_bodies
+    s.defer_insts = save_defer_insts
     s.lazy_cur = save_lazy_cur
     s.global = save_global
     s.cur = save_cur
@@ -453,20 +467,63 @@ func server_state_reset():
     g_srv_note_calls.Clear()
 end
 
-func lazy_demand(s &: Sema, decl: int):
+func lazy_demand(s &: Sema, a &: at.Ast, decl: int):
     if not s.skip_std or decl == 0 or s.lazy_wanted.Has(decl):
         ret
     end
     s.lazy_wanted.Put(decl, true)
     s.lazy_queue.Push(decl)
+    read_body(s, a, at.At(a, decl).a)
 end
 
-func lazy_demand_value(s &: Sema, fsym: int):
+// pruned_somewhere reports a name that conditional compilation removed in any
+// file. The std bodies left unread count too, so they are read before a 'no'.
+func pruned_somewhere(s &: Sema, a &: at.Ast, name: str): bool:
+    if at.WasPrunedAnywhere(a, name):
+        ret true
+    end
+    if s.unread_done == at.UnreadCount(a):
+        ret false
+    end
+    repeat at.UnreadCount(a) in i:
+        read_body(s, a, at.UnreadBlock(a, i))
+    end
+    s.unread_done = at.UnreadCount(a)
+    ret at.WasPrunedAnywhere(a, name)
+end
+
+// read_body parses the body of a std function that was loaded without it.
+func read_body(s &: Sema, a &: at.Ast, block: int):
+    mut b := at.UnreadBody {}
+    if not at.TakeUnread(a, block, b):
+        ret
+    end
+    mut toks := tok.StreamNew(b.file)
+    lx_ok := lx.RunBody(
+        s.log,
+        b.pack,
+        b.file,
+        b.text,
+        tok.SkippedBody { off = b.off, line = b.line, col = b.col, stop = b.stop },
+        toks
+    )
+    ps_ok := ps.RunBody(s.log, toks, a, block, b.user_size)
+    tok.StreamFree(toks)
+    entry_pack := s.cctab.pack
+    cc.TableSetPack(s.cctab, b.pack)
+    cc_ok := cc.PruneBody(a, s.log, b.file, s.cctab, block)
+    cc.TableSetPack(s.cctab, entry_pack)
+    if not lx_ok or not ps_ok or not cc_ok:
+        s.pkg_source_failed = true
+    end
+end
+
+func lazy_demand_value(s &: Sema, a &: at.Ast, fsym: int):
     if not s.skip_codegen:
         ret
     end
     each sigid in sym_at(s, fsym).overloads:
-        lazy_demand(s, sig_at(s, sigid).decl)
+        lazy_demand(s, a, sig_at(s, sigid).decl)
     end
 end
 
@@ -578,6 +635,7 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     save_pending := s.pending
     save_in_pkg := s.in_pkg
     save_skip_bodies := s.skip_bodies
+    save_defer_insts := s.defer_insts
     save_gen_pkg := s.gen_pkg
     save_self_type := s.self_type
     save_static_owner := s.static_owner
@@ -590,6 +648,7 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     save_yield_exp := s.match_yield_expected
     save_yield_act := s.match_yield_active
     save_gen_inst := s.in_generic_inst
+    save_note := s.inst_note
     save_in_derive := s.in_derive
     save_requal := s.requal
     save_lam := s.lam
@@ -620,6 +679,11 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     s.match_yield_collect = Vector {} as Vector<MatchYield>
     s.in_pkg = true
     s.skip_bodies = false
+    save_lazy_cur := s.lazy_cur
+    save_lazy_pos := s.lazy_pos
+    s.lazy_cur = ctx
+    s.lazy_pos = s.lazy_ownpos.Get(e)
+    s.defer_insts = not s.skip_codegen
     s.global = s.lazy_global.Get(ctx)
     s.cur = s.global
     s.dir = s.lazy_dir.Get(ctx)
@@ -629,10 +693,29 @@ func lazy_check_entry(s &: Sema, a &: at.Ast, e: int):
     s.program = s.lazy_prog.Get(ctx)
     s.pending = Vector {} as Vector<int>
     _sf := sema_use_decl_file(s, a, decl)
+    if at.WasUnread(a, at.At(a, decl).a):
+        err_prelude_scan(s, a, at.At(a, decl).a)
+    end
+    if s.lazy_inst.Get(e):
+        s.in_generic_inst = true
+        s.lang = s.lazy_inst_lang.Get(e)
+        iname := sym_at(s, s.lazy_owner.Get(e)).name
+        if s.g_inst_site.Has(iname):
+            s.inst_note = co.Share(co.Format1(
+                i18.Tr("instantiated from %s"), co.ArgStr(s.g_inst_site.Get(iname))
+            ))
+        end
+    end
     check_function(s, a, decl, s.lazy_owner.Get(e), s.lazy_sig.Get(e))
+    s.inst_note = save_note
+    s.in_generic_inst = false
+    s.lang = s.lazy_lang.Get(ctx)
     sema_check_pending(s, a)
     s.in_pkg = save_in_pkg
     s.skip_bodies = save_skip_bodies
+    s.lazy_cur = save_lazy_cur
+    s.lazy_pos = save_lazy_pos
+    s.defer_insts = save_defer_insts
     s.global = save_global
     s.cur = save_cur
     s.dir = save_dir
@@ -791,6 +874,13 @@ func load_import_file(s &: Sema, a &: at.Ast, imp: int):
             ret
         end
     else:
+        if n.value_kind != tok.TV_STRING:
+            folder := queries_dir_for(s.file, n.name)
+            if folder.Len() > 0:
+                queries_import(s, a, imp, norm_ident(import_local_name(a, imp, spec)), folder)
+                ret
+            end
+        end
         path = resolve_import_node(a, s.dir, imp, s.lang)
     end
     if is_file and not src.HasOverlay(path) and not os.Exists(path):
@@ -1063,7 +1153,7 @@ func sema_check_unused_imports(s &: Sema, a &: at.Ast):
             continue
         end
         bv := sym_at(s, bind)
-        if bv.kind != SYM_PACKAGE or bv.used or at.WasPrunedAnywhere(a, local):
+        if bv.kind != SYM_PACKAGE or bv.used or pruned_somewhere(s, a, local):
             continue
         end
         mut rf := fix_at(span_of(a, iid))

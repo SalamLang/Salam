@@ -28,9 +28,9 @@ kind = "bin"              # "bin" (default) or "lib"
 [native.sqlite3]          # only in packages that wrap a C library
 link = "sqlite3"
 pkg-config = "sqlite3"
-source-url = "https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip"
+source-url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip"
 source-sha256 = "77823cb1..."
-sources = ["sqlite-amalgamation-3460100/sqlite3.c"]
+sources = ["sqlite-amalgamation-3530400/sqlite3.c"]
 cflags = ["-O2"]
 libs = ["m"]
 apt = "libsqlite3-dev"
@@ -66,14 +66,24 @@ winget = "SQLite.SQLite"
   applies to every Windows build; without it a `page:` program built for the
   native UI is `"windows"` and everything else is `"console"`. The other keys
   apply to builds with `--backend=native` or `--linker=builtin`.
-- **`[native.<lib>.prebuilt.<platform>]`** lists a ready-built library for
-  one platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`,
-  `macos-x86_64`, `windows-x86_64`, ...): `url`, `sha256`, and `lib`, the
+- **`[native.<lib>.prebuilt.<platform>]`** lists a ready-built static library
+  for one platform: `urls` (tried in order) or `url`, `sha256`, and `lib`, the
   path of the `.a` inside the archive (the `url` itself when it is the
-  library). A build uses the system library, then the prebuilt one, then
-  the C sources. A `--target` build picks the prebuilt entry of the target's
-  platform and compiles sources with `clang --target=<triple>` and the
-  bundled sysroot.
+  library). The platform is `<os>-<arch>[-<abi>]`: `linux-x86_64-gnu`,
+  `linux-aarch64-musl`, `android-aarch64`, `windows-x86_64-gnu`,
+  `macos-aarch64`, and so on; an entry under the older key without the ABI
+  (`linux-x86_64`) is still used when there is no exact one.
+  `tools/ci/native-prebuilt.py` and the "Native libraries" workflow build
+  these archives for every target from the entry's sources and print the
+  entries to paste.
+- **The order a build tries**: the library bundled with the compiler for that
+  target, the prebuilt archive, the C sources (compiled with
+  `clang --target=<triple>` and the bundled sysroot for a `--target` build),
+  then the system library. `prefer = "system"` in the entry, or
+  `SALAM_NATIVE=system`, puts the system library first; so does
+  `system-on = ["macos"]` on the systems it lists, for a library the
+  operating system already ships. The result is
+  static, so the program needs nothing installed where it runs.
 
 ## salam.lock
 
@@ -170,23 +180,26 @@ exists, so a subgroup is not mistaken for a folder.
 | Path                               | What                                              |
 | ---------------------------------- | ------------------------------------------------- |
 | `~/.salam/pkg/<module>@<version>/` | downloaded packages (`$SALAM_PKG` moves the root) |
-| `~/.salam/pkg/native/`             | C libraries built from source                     |
+| `~/.salam/pkg/native/`             | C libraries built from source or downloaded       |
 | `~/.salam/pkg/installed.txt`       | what `salam install` put where                    |
 | `~/.salam/bin/`                    | installed programs (`$SALAM_BIN` moves it)        |
 
 ## Environment
 
-| Variable                      | Effect                                                                  |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `SALAM_PKG`                   | the package cache root                                                  |
-| `SALAM_BIN`                   | where `salam install` puts programs                                     |
-| `SALAM_NO_GIT=1`              | download GitHub packages as tar.gz even when Git is installed           |
-| `SALAM_SUMDB`                 | the published checksum list (a file or URL; `off` to skip)              |
-| `SALAM_REGISTRY`              | a registry file or URL for `salam search` and the publisher keys        |
-| `SALAM_SIGDB`                 | the published signature list (a file or URL; `off` to skip)             |
-| `SALAM_NATIVE=source\|system` | build C libraries from source, or always use the system copy            |
-| `GITHUB_TOKEN` / `GH_TOKEN`   | raises GitHub's API rate limit for tag listing                          |
-| `GITLAB_TOKEN`                | sent to gitlab.com without Git, for private projects and the rate limit |
+| Variable                      | Effect                                                                           |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `SALAM_PKG`                   | the package cache root                                                           |
+| `SALAM_BIN`                   | where `salam install` puts programs                                              |
+| `SALAM_NO_GIT=1`              | download GitHub packages as tar.gz even when Git is installed                    |
+| `SALAM_SUMDB`                 | the published checksum list (a file or URL; `off` to skip)                       |
+| `SALAM_REGISTRY`              | a registry file or URL for `salam search` and the publisher keys                 |
+| `SALAM_SIGDB`                 | the published signature list (a file or URL; `off` to skip)                      |
+| `SALAM_NATIVE=source\|system` | build C libraries from source, or always use the system copy                     |
+| `SALAM_NATIVE=system-first`   | use the system copy of a C library when there is one (the test runner's default) |
+| `SALAM_NATIVE=offline`        | never download C libraries or their sources; use only the cache                  |
+| `SALAM_NATIVE_MIRROR`         | a mirror tried first for `https://cdn.salamlang.ir/releases/` URLs               |
+| `GITHUB_TOKEN` / `GH_TOKEN`   | raises GitHub's API rate limit for tag listing                                   |
+| `GITLAB_TOKEN`                | sent to gitlab.com without Git, for private projects and the rate limit          |
 
 ## Fetching
 

@@ -239,7 +239,8 @@ absolute deadline to `FUTEX_WAIT_BITSET`.
 
 The `atexit` list has a lock of its own. The allocator, the stream list and each `FILE` take their locks only once a
 second thread has been started, so single-threaded programs pay a load and
-a branch. `fork` holds the allocator lock across the `clone` and clears
+a branch. Before that, `malloc` of up to 1 KB takes the first block of its
+size class without calling the general allocator. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.
 
 Thread-specific data has 128 keys (`PTHREAD_KEYS_MAX` in musl is 128 too;
@@ -370,7 +371,12 @@ Pseudo-terminals come from `/dev/ptmx`.
 checks (null pointers, overflow, bounds), in every build mode, so a
 development build of a program does not pay for checks inside `strlen`.
 
-- `strlen`, `strcmp` and `memcmp` read eight bytes at a time. `strcmp` and
+- `strlen` on x86_64 and aarch64 first reads two unaligned words, only when
+  16 bytes from the start stay inside one 4 KiB page, so short strings need no
+  loop. Longer strings are read in aligned 16 byte blocks, and the string next
+  to a page end takes aligned words. No load crosses a page. riscv64 uses the
+  aligned path only.
+- `strcmp` and `memcmp` read eight bytes at a time. `strcmp` and
   `memcmp` work out the answer from the first word that differs with bit
   masks instead of going back to single bytes.
 - `memcpy`, `memmove` and `memset` move 32 bytes a round. On x86_64, a

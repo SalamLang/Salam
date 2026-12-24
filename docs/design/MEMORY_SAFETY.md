@@ -1,7 +1,7 @@
 # Strict memory safety
 
-Status: **phases 1, 3 and 4, opt-in**. `--ownership=strict` enforces rules 3, 4,
-6, 7 and 8 below, and `--ownership=strict-report` shows the same findings as warnings.
+Status: **phases 1 to 4, opt-in**. `--ownership=strict` enforces rules 1, 3, 4,
+6, 7 and 8 below, with the gaps listed under "Not checked yet", and `--ownership=strict-report` shows the same findings as warnings.
 The promise in this document is the goal of all phases together. Strict mode
 does not give it yet; see [What strict mode does today](#what-strict-mode-does-today).
 [OWNERSHIP.md](OWNERSHIP.md) describes the checks that always run.
@@ -78,10 +78,11 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 | --- | --- |
 | E490 | raw memory outside a `@trusted` function |
 | E491 | a reference that is stored, captured, or returned from the wrong place |
-| E492 | a reference or element used after its container may change or free it |
+| E492 | a reference or element used after its container may change or free it, or a container used after a copy of its element was freed or changed |
 | E493 | one value given twice to a call that changes it |
 | E494 | an index, slice, `Pop`, `First` or `Last` that may be out of range |
 | E495 | state that a task and other code can use at the same time |
+| E496 | a container that is not freed on every way out of its function |
 
 ### Indices
 
@@ -97,6 +98,31 @@ These forms are proven: `each`, `repeat v.Len() in i`, a guard such as
 `i - 1` after its own guard, and `n % k` with a known sign. `v.GetOr(i, x)`
 needs no proof.
 
+Facts also cross calls (`compiler/semantic/sema_callfacts.salam`). A private
+function can only be called from places the compiler sees, so its parameters may
+assume what holds at every one of those calls: the range of a number, the least
+length of a container, and how a number relates to the length of another
+argument. `func at(s: str, i: int): int: ret s[i] as int end` is accepted when
+each caller passes an index it has checked. A `pub` function, a function used as
+a value and a function called from code that is not analysed get no such facts,
+so they need their own guard. A returned number carries its range back, and for
+a `str` parameter also its relation to the length, so a helper that skips blanks
+or finds a character can be used directly. The facts start from "not called" and
+grow until nothing changes, which covers recursion; if that takes too long, all
+of them are dropped.
+
+A returned container carries its least length back, `Split` always gives at least
+one part, and a helper that only adds to a `&:` container keeps what the caller
+knew about it.
+
+Two things are given up on purpose. A name that hides another one with the same
+name in the same function is not followed, and unsigned arithmetic that may wrap
+around says nothing about its result.
+
+Not proven, even when it is correct: two containers that always have the same
+length, the number of parts after `Split`, and an index kept in a field or a
+global. Use a guard, `GetOr`, or one container of structs.
+
 A guard has to be in the function that reads the element. The compiler does not
 yet infer what a private function requires from its callers.
 
@@ -108,6 +134,122 @@ The signed overflow traps stay on with `--release`, and
 `--no-overflow-trap` is refused, because a proof about `i + 1` is false once the
 sum wraps.
 
+### Leaks
+
+`compiler/semantic/sema_release.salam` follows each local that owns a container:
+a `Vector` or `HashMap`, a struct with one in a field, or a container whose
+elements own one. On every way out of the function, also through `break`, `throw`
+and `try`, it has to be freed, returned, stored or moved. Giving it a new value
+while it still owns the old one is an error too.
+
+A call is judged by what the called function does to each field of its argument
+on all of its own paths. `s.Free()` counts for the fields that its body always
+frees, so a function that frees only under a condition does not count. A loop
+counts as freeing the elements when it visits all of them, without `break`,
+`continue`, `ret` or `throw`, and frees every owned field of each.
+
+The loop has to reach every element exactly once. The compiler reads the start,
+the condition, the step (`++` or `--`) and the index as sums of the loop variable,
+`Len()` and a number, and checks that the index covers `0` to `Len() - 1`. Counting
+down works, and so does popping until the container is empty. `Len() / 2`,
+`i < v.Len() - 1`, a second condition that stops early, an `if` around the free
+that is not always true, or a call in the loop that changes the length is refused.
+
+`rows.Set(i, x)`, `rows[i] = x`, `rows.RemoveAt(i)` and a `rows.Pop()` whose result
+is not used drop one element. When that element owns memory, a statement before it
+in the same block has to free it (`rows.Ref(i).Free()`) or keep it
+(`mut old := rows.Get(i)`, and then `old` has to be freed). A loop that fills a new
+container for the first time drops nothing.
+
+The same holds for a `HashMap`: `m.Put(k, x)` and `m[k] = x` drop the old value of
+the key, and `m.Remove(k)` drops the entry. `Put` needs no free when the key is
+proven to be new: inside `if not m.Has(k)`, after `if m.Has(k): ... continue end`,
+with a literal key that no earlier `Put` used on a map made in this function, or as
+the only `Put` of `repeat n in k` on such a map.
+
+A container taken out of a field and put back is not a leak: `old := s.list`, then
+`s.list = Vector {}`, then `s.list = old`. Between the last two, `old` is the only
+owner, so changes to `s` do not touch it. In the same way
+`mut one := s.log`, a change to `one`, and `s.log = one` hands the memory back.
+A function that copies a parameter and frees or stores the copy has released the
+parameter, unless one of the two gets a new container in between.
+
+A global lives until the program ends, so it needs no free at the end. Giving it a new
+value is different: `current = load()` loses the old memory unless `current.Free()` runs
+first, the old value is kept (`mut old := current`, and then `old` is freed), or it was
+moved to another place. Every function starts with the assumption that the globals it uses
+hold memory. In `main` the initial value counts instead, so the first assignment there
+needs no free; in other functions the extra `Free()` on an empty container does nothing.
+A call is followed into the functions it reaches, to see whether they free or fill the
+global. `rows.Free()` on a global whose elements own memory needs the elements freed first.
+A global of another package, `store.rows`, follows the same rules, except in packages of
+`std`.
+
+The plan was to insert these frees. For now a missing one is an error, because an
+inserted free is only right when it is certain that nothing else frees the same
+storage. The compiler still frees simple local containers by itself.
+
+### Elements that are copied out
+
+`rows.Get(i)`, `rows.First()`, the variable of `each` and a function that returns
+one of these give a copy of the element, and both share the memory inside it. When
+the copy is freed, grown or stored somewhere else, the container still holds the old
+memory. `compiler/semantic/sema_slot.salam` finds every such place and looks at what
+happens next to the container. Until one of these is reached, only `Len()`, `Size()`,
+`IsEmpty()`, `Has()` and the capacity may be used:
+
+- the element is put back in the same place, with `Set`, `Put` or `rows[i] = x`;
+- it is taken out, with `RemoveAt`, `Remove` or `Pop`;
+- the container is freed, cleared or gets a new value.
+
+Reading an element, passing the container to a function or returning it in between is
+E492. The index or key must not change on the way. A copy whose place was already
+overwritten or removed is on its own, so
+`mut old := rows.Get(0)`, `rows.Set(0, x)`, `old.Free()` is accepted. A loop may free or
+move every element when the container is freed right after it.
+
+`rows.Copy()`, `Slice`, `Reverse` and other `std` functions that build a container from
+another one share the elements too. After an element of one of them changes, only the
+shape of the others may be read until they are freed. `DeepCopy()` shares nothing.
+
+`rows.Ref(i)` changes the element in place and needs none of this. Two elements change
+places with `Swap`.
+
+The same rule covers a whole container. When a function frees or grows the copy it got,
+as in `drop(rows)`, or when `mut copy := box.items` is freed or grown, the name that was
+copied still points to the old memory. It is an error (E492) unless that name gets a new
+value next, or is a local that is not used again. A global, or a field reached through
+`this` or `&:`, always needs the new value. `defer drop(rows)` runs last, so uses after
+that line are fine.
+
+`FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
+entries are not `str` or pointers, and for a local container of `str` when some text in
+it is a literal, is borrowed, or was put there by a function that got the container
+through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through a local
+that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
+use of `s` after it. Storing the same `s` twice is refused.
+
+Only a local that the function fills, or gets from a call that hands over owned text, can
+be proven. On a global, a field, a parameter or an element of another container it is
+refused too: call it where the container is filled, or in a small `@trusted` function.
+
+### The memory report
+
+`salam check main.salam --memory` prints, for each function of the program:
+
+- every container that a local owns, with its fields;
+- whether it can grow: a fixed number of additions, the loop that adds to it, or
+  the call that fills it;
+- who releases it: the compiler, a `defer`, a line that frees, returns or moves
+  it, or `no free found`;
+- a call to itself, because then the stack has no fixed limit.
+
+It also lists the containers in globals and every `@trusted` function with its
+reason, which is the code that has to be read by a person. The report works
+without strict mode and does not change the result of the check. It describes the
+source and does not count bytes. A container listed with a free may still miss it
+on some path; strict mode (E496) is the check for that.
+
 ### Tasks
 
 A task is a lambda or function given to `spawn` or to a function in `std/pool`
@@ -117,9 +259,13 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- leaks, and two struct copies that free the same field (phase 2);
-- an element stored in a field, a global or a new struct, and used after its
-  container is freed (phase 2);
+- text (`str`) inside containers and structs, unless the ordinary ownership
+  checks find the leak;
+- elements that own a container inside a `std` type other than `Vector` and
+  `HashMap`, such as `Slab`: only the outer value is followed;
+- what a function value or `dyn` method does with a container it is given;
+- an element stored in a field, a global or a new struct inside a function value
+  (phase 3);
 - a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;

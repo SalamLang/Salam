@@ -29,6 +29,7 @@ struct _Options:
     pub tls: bool = false
     pub ca_file: str = ""
     pub key_file: str = ""
+    pub key_password: str = ""
     pub insecure: bool = false
     pub any_host_name: bool = false
     pub app_name: str = ""
@@ -60,6 +61,13 @@ struct _Options:
     pub load_balanced: bool = false
     pub load_balanced_set: bool = false
     pub srv_ttl: int = 0
+    pub environment: str = ""
+    pub token_resource: str = ""
+    pub extra_property: str = ""
+    pub sign_in: Vector<func (OidcRequest) str> = Vector {} as Vector<func (OidcRequest) str>
+    pub token: str = ""
+    pub token_round: int = 0
+    pub asked_at: i64 = 0
 end
 
 func _put(field &: str, value: str):
@@ -74,6 +82,11 @@ end
 
 func _free_options(o &: _Options):
     _aws_forget(o)
+    _oidc_forget(o)
+    o.sign_in.Free()
+    _drop(o.environment)
+    _drop(o.token_resource)
+    _drop(o.extra_property)
     o.hosts.FreeAll()
     o.tag_sets.FreeAll()
     o.compressors.Free()
@@ -85,6 +98,7 @@ func _free_options(o &: _Options):
     _drop(o.mechanism)
     _drop(o.ca_file)
     _drop(o.key_file)
+    _drop(o.key_password)
     _drop(o.app_name)
     _drop(o.replica_set)
     _drop(o.read_preference)
@@ -98,7 +112,8 @@ func _free_options(o &: _Options):
 end
 
 func _is_external(mechanism: str): bool:
-    ret mechanism == "PLAIN" or mechanism == "MONGODB-X509" or mechanism == "MONGODB-AWS"
+    ret mechanism == "PLAIN" or mechanism == "MONGODB-X509" or mechanism == "MONGODB-AWS" or
+        mechanism == _OIDC
 end
 
 func _check_x509(o &: _Options, problem &: str):
@@ -117,13 +132,15 @@ func _check_aws(o &: _Options, problem &: str):
 end
 
 func _wants_sign_in(o &: _Options): bool:
-    ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509" or o.mechanism == "MONGODB-AWS"
+    ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509" or o.mechanism == "MONGODB-AWS" or
+        o.mechanism == _OIDC
 end
 
 func _decode(text: str, problem &: str): str:
     if not str.Contains(text, "%"): ret _keep(text) end
+    literal := str.Replace(text, "+", "%2B")
     try:
-        ret try encoding.URLDecode(text)
+        ret try encoding.URLDecode(literal)
     catch _error:
         _complain(problem, "bad percent escape in the connection string")
     end
@@ -161,6 +178,34 @@ func _parse_ms(value: str, key: str, problem &: str): int:
     ret n as int
 end
 
+func _set_properties(o &: _Options, value: str, problem &: str):
+    if value.Find("AWS_SESSION_TOKEN") >= 0:
+        _complain(problem, "AWS_SESSION_TOKEN belongs in the environment, not the connection string")
+    end
+    pairs := value.Split(",")
+    defer pairs.FreeAll()
+    each pair in pairs:
+        colon := _find(pair, ":", 0)
+        name := colon < 0 ? str.Clone(pair) : pair.Substr(0, colon)
+        rest := colon < 0 ? str.Clone("") : pair.Substr(colon + 1, pair.Len() - colon - 1)
+        switch name:
+            "ENVIRONMENT":
+                _put(o.environment, rest)
+                break
+            end
+            "TOKEN_RESOURCE":
+                _put(o.token_resource, rest)
+                break
+            end
+            else:
+                _put(o.extra_property, name)
+            end
+        end
+        _drop(name)
+        _drop(rest)
+    end
+end
+
 func _set_option(o &: _Options, key: str, value: str, problem &: str):
     lower := str.Lower(key)
     switch lower:
@@ -186,9 +231,7 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
             break
         end
         "authmechanismproperties":
-            if value.Find("AWS_SESSION_TOKEN") >= 0:
-                _complain(problem, "AWS_SESSION_TOKEN belongs in the environment, not the connection string")
-            end
+            _set_properties(o, value, problem)
             break
         end
         "tlscertificatekeyfile":
@@ -196,7 +239,7 @@ func _set_option(o &: _Options, key: str, value: str, problem &: str):
             break
         end
         "tlscertificatekeyfilepassword":
-            _complain(problem, "encrypted client keys are not supported, so remove tlsCertificateKeyFilePassword")
+            _put(o.key_password, value)
             break
         end
         "tlsinsecure":
@@ -318,9 +361,36 @@ func _add_compressors(o &: _Options, value: str):
     names.FreeAll()
 end
 
+func _is_socket_path(host: str): bool:
+    if str.StartsWith(host, "/"): ret true end
+    if SALAM_OS_WINDOWS:
+        ret str.StartsWith(host, "\\") or str.IndexOf(host, ":\\") == 1 or str.IndexOf(host, ":/") == 1
+    end
+    ret false
+end
+
+func _looks_like_socket(host: str): bool:
+    ret str.Contains(host, "%2F") or str.Contains(host, "%2f") or str.Contains(host, "%5C") or
+        str.Contains(host, "%5c") or str.EndsWith(host, ".sock")
+end
+
+func _add_socket(o &: _Options, host: str, problem &: str):
+    path := _decode(host, problem)
+    defer _drop(path)
+    if not _is_socket_path(path) or not str.EndsWith(path, ".sock"):
+        _complain(problem, "a Unix socket must be a percent-encoded full path that ends with .sock")
+        ret
+    end
+    o.hosts.Push(str.Clone(path))
+end
+
 func _add_host(o &: _Options, host: str, problem &: str):
     if host.Len() == 0:
         _complain(problem, "empty host name in the connection string")
+        ret
+    end
+    if _looks_like_socket(host):
+        _add_socket(o, host, problem)
         ret
     end
     colon := _find_last(host, ":")
@@ -420,7 +490,11 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
     end
     _parse_query(o, query, problem)
     if problem.Len() == 0: _finish_srv(o, problem) end
-    if o.load_balanced: _complain(problem, "loadBalanced is not supported") end
+    if o.load_balanced:
+        if o.hosts.Len() > 1: _complain(problem, "loadBalanced needs exactly one host") end
+        if o.replica_set.Len() > 0: _complain(problem, "replicaSet cannot be used with loadBalanced") end
+        if o.direct: _complain(problem, "directConnection=true cannot be used with loadBalanced") end
+    end
     if o.auth_source.Len() == 0:
         external := _is_external(o.mechanism)
         mut source := o.database
@@ -431,8 +505,16 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
         if problem.Len() == 0: _check_x509(o, problem) end
     else o.mechanism == "MONGODB-AWS":
         if problem.Len() == 0: _check_aws(o, problem) end
+    else o.mechanism == _OIDC:
+        if problem.Len() == 0: _check_oidc(o, problem) end
     else o.mechanism.Len() > 0 and o.user.Len() == 0:
         _complain(problem, "authMechanism needs a user name in the connection string")
+    end
+    if o.sign_in.Len() > 0 and o.mechanism != _OIDC:
+        _complain(problem, "a sign-in function needs authMechanism=MONGODB-OIDC")
+    end
+    if o.key_password.Len() > 0 and o.key_file.Len() == 0:
+        _complain(problem, "tlsCertificateKeyFilePassword needs tlsCertificateKeyFile")
     end
     mode := o.read_preference
     plain := mode.Len() == 0 or mode == "primary"
@@ -445,4 +527,7 @@ func _parse_uri(uri: str, o &: _Options, problem &: str):
     end
     _collect_tags(o, problem)
     if o.direct and o.hosts.Len() > 1: _complain(problem, "directConnection needs exactly one host") end
+    each host in o.hosts:
+        if o.tls and _is_socket_path(host): _complain(problem, "TLS cannot be used on a Unix socket") end
+    end
 end

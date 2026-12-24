@@ -1721,7 +1721,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2039,6 +2039,86 @@ register, and the register is reloaded on each edge that enters from the rest
 of the loop (`SALAM_NG_OFF=chot`). The stores stay, so the instruction count
 rises slightly; the gain is the removed store-to-load forwarding delay.
 
+## Merge loops without a branch
+
+The loop that merges two sorted runs loads one element of each, stores the
+smaller one and steps the index it came from. On x86-64 `ng_brmerge` turns the
+two arms into one store of a selected value and steps both indices by the
+result of the compare, so the loop has no branch that depends on the data
+(`SALAM_NG_OFF=brmerge`). It only fires in a loop, when the branch compares two
+integers loaded in the same block, both arms store one of them to the same
+address, and exactly one counter steps by one in each arm. Two helpers go with
+it: `wwuse` lets a 32-bit counter become 64-bit when some uses still want the
+low half, and `dupcmp` drops a compare whose flags are still there.
+
+`24_merge_sort`, minimum CPU milliseconds of 143 alternating runs on a busy
+machine, and the same program with an input that is already sorted:
+
+| Variant            | random input | sorted input |
+| ------------------ | -----------: | -----------: |
+| Salam native       |         24.4 |         16.3 |
+| with `brmerge` off |         31.9 |         11.0 |
+| Salam LLVM         |         24.7 |         15.9 |
+
+The branch is cheaper when the processor can guess it, so sorted input is
+slower than before. LLVM makes the same choice.
+
+Inside a loop, a jump to a block of at most three simple instructions that ends
+in another jump is replaced by a copy of that block (`SALAM_NG_OFF=jcopy`),
+which saves one taken jump each time around, as in `38_game_of_life`.
+
+## Bit tricks on 64-bit words
+
+The number formatting and parsing in `std/conv` works on eight digits in one
+register, with masks that do not fit in an instruction. On x86-64:
+
+- `shmask`: a shift count needs no `and 63` or `and 31`, and `63 - n` as a count
+  is `not n`, since the processor only looks at the low bits;
+- `kfirst`: a large constant is loaded into the result register and the other
+  operand is applied to it, which saves a copy of an operand used again, and
+  `x ^ -1` is a `not`;
+- `kcache`: a large constant is loaded once when the same block uses it again
+  within a few instructions;
+- `lowmask`: `(x & -x) - 1` becomes `(x - 1) & ~x`;
+- `selnot`: a compare with 2^63 is a sign test, `c ? false : true` is the
+  opposite compare, and `flag ? K : 0` is made from the flag without a branch or
+  a conditional move;
+- `shrng`: the range of a logical right shift by a constant is known, so
+  narrowing and widening its result again is free;
+- `cmpb`: `(x & 255) == K` compares the low byte.
+
+Minimum CPU milliseconds of 36 to 88 alternating runs on a busy machine:
+
+| Program                          | native before | native | LLVM |
+| -------------------------------- | ------------: | -----: | ---: |
+| `56_number_convert`              |          80.0 |   73.1 | 64.8 |
+| parse 500k floats, 500k integers |          17.5 |   16.3 | 14.1 |
+| 3M integers to text and length   |          43.3 |   36.5 | 38.0 |
+
+## Loads that are already in a register
+
+A `print` or a push into a buffer keeps its position in a global variable, which
+was loaded again after every branch. On x86-64:
+
+- `jmiss`: where two or more paths meet, a load of a global that is known on one
+  path is done only on the paths that lack it because of a call, and the merged
+  value is used by the loads after it;
+- `phdup`: a value a loop already carries in a register is used by the loads
+  behind the loop, and a load outside the loop no longer makes a new carried
+  value;
+- `shidx`: `a[i << k]` uses the scale of the address instead of a shift;
+- `ctie`: an `add`, `and`, `or` or `xor` whose result goes back into a loop
+  variable is done in that variable's register;
+- `movzz`: a zero extension right after a 32-bit instruction that wrote the same
+  register is dropped.
+
+Instructions, with the minimum CPU milliseconds of 760 to 996 alternating runs:
+
+| Program               | native before |      native |        LLVM |
+| --------------------- | ------------: | ----------: | ----------: |
+| `55_print_no_newline` |   89.6M (6.7) | 79.7M (6.0) | 70.1M (5.3) |
+| `54_print_lines`      |   80.7M (7.2) | 73.6M (6.5) | 65.3M (6.4) |
+
 ## Constant tables in locals
 
 A local array of integer constants that is read through a variable index
@@ -2180,6 +2260,27 @@ runs, load 9):
 The last row is the hand written C program with the float formatted by
 `std::to_chars`, which handles every number as Salam does.
 
+Measured again after `print` and `println` reserve the buffer once for each
+statement and write integers and short floats straight into it. The programs
+have 10 times the lines of `54` and `55`. Minimum user+sys milliseconds of 31
+alternating runs, load 15 to 20.
+
+| Variant                                    |  54 |  55 |
+| ------------------------------------------ | --: | --: |
+| Salam LLVM                                 |  72 |  84 |
+| Salam native                               |  86 |  93 |
+| C, hand formatting, clang -O3              |  86 |  94 |
+| C, hand formatting, gcc -O3                | 226 | 298 |
+| Rust, hand formatting, 64 KB buffer        | 147 | 153 |
+| C++, hand buffer with `to_chars`           | 231 |     |
+| Salam, hand formatting, own buffer, LLVM   | 126 |  99 |
+| Salam, hand formatting, own buffer, native | 183 | 186 |
+
+The last two rows are Salam programs written like the hand written C one: their
+own buffer, two decimals, bytes copied one at a time. They are slower than
+`println`. A statement that holds an `f32` or a 128 bit value is still written
+piece by piece.
+
 ## Number conversion, measured 2026-12-23
 
 `56_number_convert` turns 1M integers and 1M short floats into text and reads
@@ -2206,3 +2307,35 @@ C++ formats into a stack buffer and reads from it, while `conv.FormatInt` and
 | Salam native |                                  79 |                                  31 |
 | Salam LLVM   |                                  51 |                                  25 |
 | C++          |                                  65 |                                  18 |
+
+### After the eight digits at a time version
+
+The same programs later that day, on x86-64, with `std/conv/numfmt/word.salam`
+and `scan.salam`, the shorter small block path in the libc allocator, and
+number text kept in the stack frame. Minimum user+sys milliseconds of 25
+alternating runs, output to `/dev/null`. The machine was busy (load 16 to 20),
+so differences of a few percent mean nothing. "Before" is the standard library
+and compiler before these changes, measured in the same runs.
+
+| Program                          | LLVM before | LLVM | native before | native | C++ | Rust |   C |
+| -------------------------------- | ----------: | ---: | ------------: | -----: | --: | ---: | --: |
+| 56                               |         139 |   62 |           162 |     78 | 116 |  181 | 533 |
+| long                             |         105 |   62 |           126 |     71 |  79 |  177 | 603 |
+| 1M long floats into a buffer     |          49 |   43 |            57 |     47 |  59 |  121 | 473 |
+| parse 500k floats, 500k integers |          18 |   14 |            29 |     18 |  17 |   18 |  80 |
+| 3M integers to text and length   |          85 |   37 |            80 |     42 |  39 |   80 | 173 |
+
+C uses `snprintf` with `%.17g`, which does not look for the shortest text, and
+`strtod`. Native is still a little behind C++ in the last two rows.
+
+A string made by `conv.FormatInt`, `conv.FormatUint`, `conv.FormatFloat`,
+`str.FromInt` or `str.FromFloat` sits in a 32 byte slot of the frame when the
+compiler already frees it at the end of its block, which proves that nothing
+keeps it. Text that is returned, stored, captured or reassigned stays on the
+heap. When the string is only measured, joined, compared or printed, its length
+comes from the formatter.
+
+Checked against glibc: 1.89M inputs parse to the same bits as `strtod`,
+including halfway cases, subnormals and overflow, and 3M random doubles, a
+third of them subnormal, read back to the same value. The text is the shortest
+one except for some exact powers of two, which keep 17 digits as before.

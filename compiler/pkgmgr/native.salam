@@ -13,7 +13,11 @@ import encoding.value
 
 include pth "../sal_path.salam"
 
+const NATIVE_CDN := "https://cdn.salamlang.ir/releases/"
+
 mut g_pm_native_platform := ""
+mut g_pm_native_key := ""
+mut g_pm_host_abi := ""
 
 pub struct Native:
     pub name: str = ""
@@ -30,8 +34,12 @@ pub struct Native:
     pub brew: str = ""
     pub winget: str = ""
     pub pre_url: str = ""
+    pub pre_urls: Vector<str> = Vector {}
     pub pre_sha256: str = ""
     pub pre_lib: str = ""
+    pub pre_key: str = ""
+    pub prefer: str = ""
+    pub system_on: Vector<str> = Vector {}
 end
 
 func toml_str(v: value.Value, key: str): str:
@@ -122,6 +130,54 @@ func probe_cc(cc: str): str:
     ret cc
 end
 
+func arch_of_triple(t: str): str:
+    if str.StartsWith(t, "aarch64") or str.StartsWith(t, "arm64"):
+        ret "aarch64"
+    end
+    if str.StartsWith(t, "i686") or str.StartsWith(t, "i386") or str.StartsWith(t, "i586"):
+        ret "i686"
+    end
+    if str.StartsWith(t, "arm"):
+        ret "armv7"
+    end
+    if str.StartsWith(t, "wasm"):
+        ret "wasm32"
+    end
+    if str.StartsWith(t, "riscv64"):
+        ret "riscv64"
+    end
+    ret "x86_64"
+end
+
+func host_abi(): str:
+    if str.Len(g_pm_host_abi) > 0:
+        ret g_pm_host_abi
+    end
+    arch := host_arch()
+    if not os.Exists("/lib/ld-musl-" + arch + ".so.1"):
+        ret "gnu"
+    end
+    if os.Exists("/lib/ld-linux-aarch64.so.1") or os.Exists("/lib64/ld-linux-x86-64.so.2"):
+        ret "gnu"
+    end
+    ret "musl"
+end
+
+func mac_sdk_has(link: str): bool:
+    if not str.Equals(host_os(), "mac"):
+        ret false
+    end
+    mut a := Vector {} as Vector<str>
+    defer a.Free()
+    a.Push("--show-sdk-path")
+    r := shell.Run("xcrun", a)
+    if r.code != 0:
+        ret false
+    end
+    sdk := str.Trim(r.out)
+    ret str.Len(sdk) > 0 and os.Exists(sdk + "/usr/lib/lib" + link + ".tbd")
+end
+
 func sha256_buf(b: compress.ByteBuf): str:
     digest := mem.Allocate(32 as u64)
     defer mem.Free(digest)
@@ -130,6 +186,11 @@ func sha256_buf(b: compress.ByteBuf): str:
 end
 
 func unpack_source(n: Native, srcdir: str, why &: str): bool:
+    if NativeOffline():
+        why = "the sources of " + n.link +
+            " are not in the cache and SALAM_NATIVE=offline forbids downloading " + n.source_url
+        ret false
+    end
     r := get_bytes(n.source_url, api_headers())
     mut body := r.body
     if r.status != 200:
@@ -184,20 +245,51 @@ func fill_native(e: value.Value, k: str, l: str, out &: Native):
     out.pacman = toml_str(e, "pacman")
     out.brew = toml_str(e, "brew")
     out.winget = toml_str(e, "winget")
+    out.prefer = toml_str(e, "prefer")
+    toml_strs(e, "system-on", out.system_on)
     mut ok := false
     pre := value.ObjectGetOk(e, "prebuilt", ok)
-    if ok and value.IsObject(pre):
-        mine := value.ObjectGetOk(pre, NativePlatform(), ok)
+    if not ok or not value.IsObject(pre):
+        ret
+    end
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    NativePlatformKeys(keys)
+    repeat keys.Len() in ki:
+        mine := value.ObjectGetOk(pre, keys.Get(ki), ok)
         if ok and value.IsObject(mine):
-            out.pre_url = toml_str(mine, "url")
+            out.pre_key = keys.Get(ki)
+            toml_strs(mine, "urls", out.pre_urls)
+            one := toml_str(mine, "url")
+            if str.Len(one) > 0:
+                out.pre_urls.Push(one)
+            end
+            if out.pre_urls.Len() > 0:
+                out.pre_url = out.pre_urls.Get(0)
+            end
             out.pre_sha256 = toml_str(mine, "sha256")
             out.pre_lib = toml_str(mine, "lib")
+            ret
         end
     end
 end
 
 pub func SetNativePlatform(p: str):
     g_pm_native_platform = p
+end
+
+pub func SetNativeTarget(triple: str):
+    if str.Len(triple) == 0:
+        g_pm_native_platform = ""
+        g_pm_native_key = ""
+        ret
+    end
+    g_pm_native_platform = PlatformOfTriple(triple)
+    g_pm_native_key = PlatformKeyOfTriple(triple)
+end
+
+pub func SetNativeHostAbi(abi: str):
+    g_pm_host_abi = abi
 end
 
 pub func NativePlatform(): str:
@@ -207,18 +299,25 @@ pub func NativePlatform(): str:
     ret HostPlatform()
 end
 
+pub func NativeKey(): str:
+    if str.Len(g_pm_native_key) > 0:
+        ret g_pm_native_key
+    end
+    ret HostKey()
+end
+
+pub func NativePlatformKeys(out &: Vector<str>):
+    key := NativeKey()
+    out.Push(key)
+    legacy := NativePlatform()
+    if not str.Equals(legacy, key):
+        out.Push(legacy)
+    end
+end
+
 pub func PlatformOfTriple(triple: str): str:
     t := str.Lower(triple)
-    mut arch := "x86_64"
-    if str.StartsWith(t, "aarch64") or str.StartsWith(t, "arm64"):
-        arch = "aarch64"
-    else str.StartsWith(t, "i686") or str.StartsWith(t, "i386") or str.StartsWith(t, "i586"):
-        arch = "i686"
-    else str.StartsWith(t, "arm"):
-        arch = "armv7"
-    else str.StartsWith(t, "wasm"):
-        arch = "wasm32"
-    end
+    arch := arch_of_triple(t)
     mut os_name := "linux"
     if str.Contains(t, "windows") or str.Contains(t, "mingw"):
         os_name = "windows"
@@ -230,6 +329,28 @@ pub func PlatformOfTriple(triple: str): str:
     ret os_name + "-" + arch
 end
 
+pub func PlatformKeyOfTriple(triple: str): str:
+    t := str.Lower(triple)
+    arch := arch_of_triple(t)
+    if str.Contains(t, "android"):
+        ret "android-" + arch
+    end
+    legacy := PlatformOfTriple(triple)
+    if str.StartsWith(legacy, "windows-"):
+        if str.Contains(t, "msvc"):
+            ret legacy + "-msvc"
+        end
+        ret legacy + "-gnu"
+    end
+    if str.StartsWith(legacy, "linux-"):
+        if str.Contains(t, "musl"):
+            ret legacy + "-musl"
+        end
+        ret legacy + "-gnu"
+    end
+    ret legacy
+end
+
 pub func HostPlatform(): str:
     os_name := host_os()
     if str.Equals(os_name, "mac"):
@@ -238,13 +359,25 @@ pub func HostPlatform(): str:
     ret os_name + "-" + host_arch()
 end
 
+pub func HostKey(): str:
+    os_name := host_os()
+    if str.Equals(os_name, "mac"):
+        ret "macos-" + host_arch()
+    end
+    if str.Equals(os_name, "windows"):
+        ret "windows-" + host_arch() + "-gnu"
+    end
+    ret "linux-" + host_arch() + "-" + host_abi()
+end
+
 pub func ReadNativeAll(dir: str, out &: Vector<Native>): bool:
     path := pth.PathJoin(dir, MANIFEST_FILE)
     if not os.Exists(path):
         ret false
     end
     mut ok := false
-    mut doc := value.NewValueObject()
+    mut doc := value.Value {}
+    defer value.ValueFree(doc)
     try:
         doc = toml.Decode(os.ReadFile(path))
     catch:
@@ -279,7 +412,8 @@ pub func ReadNative(dir: str, link: str, out &: Native): bool:
         ret false
     end
     mut ok := false
-    mut doc := value.NewValueObject()
+    mut doc := value.Value {}
+    defer value.ValueFree(doc)
     try:
         doc = toml.Decode(os.ReadFile(path))
     catch:
@@ -314,6 +448,49 @@ pub func NativeMode(): str:
     ret os.Env("SALAM_NATIVE")
 end
 
+pub func NativeOffline(): bool:
+    ret str.Equals(NativeMode(), "offline")
+end
+
+pub func NativePrefersSystem(n: Native): bool:
+    mode := NativeMode()
+    if str.Equals(mode, "system") or str.Equals(mode, "system-first") or str.Equals(
+        n.prefer, "system"
+    ):
+        ret true
+    end
+    mut os_name := host_os()
+    if str.Equals(os_name, "mac"):
+        os_name = "macos"
+    end
+    repeat n.system_on.Len() in i:
+        if str.Equals(n.system_on.Get(i), os_name):
+            ret true
+        end
+    end
+    ret false
+end
+
+pub func NativeUrls(urls: Vector<str>, out &: Vector<str>):
+    mut m := os.Env("SALAM_NATIVE_MIRROR")
+    if str.EndsWith(m, "/"):
+        m = str.Substr(m, 0, str.Len(m) - 1)
+    end
+    if str.Len(m) > 0:
+        repeat urls.Len() in i:
+            u := urls.Get(i)
+            if str.StartsWith(u, NATIVE_CDN):
+                out.Push(
+                    m + "/" + str.Substr(u, str.Len(NATIVE_CDN), str.Len(u) - str.Len(NATIVE_CDN))
+                )
+            end
+        end
+    end
+    repeat urls.Len() in j:
+        out.Push(urls.Get(j))
+    end
+end
+
 pub func SystemHas(n: Native, cc: str): bool:
     mode := NativeMode()
     if str.Equals(mode, "source"):
@@ -331,9 +508,12 @@ pub func SystemHas(n: Native, cc: str): bool:
             ret true
         end
     end
-    ret lib_on_search_path(
-        probe_cc(cc), "lib" + n.link + shared_ext()
-    ) or lib_on_search_path(probe_cc(cc), "lib" + n.link + ".a")
+    if lib_on_search_path(probe_cc(cc), "lib" + n.link + shared_ext()) or lib_on_search_path(
+        probe_cc(cc), "lib" + n.link + ".a"
+    ):
+        ret true
+    end
+    ret mac_sdk_has(n.link)
 end
 
 pub func NativeObjects(
@@ -442,17 +622,18 @@ pub func NativeHint(n: Native): str:
 end
 
 pub func NativePrebuilt(n: Native, objs &: Vector<str>, why &: str): bool:
-    if str.Len(n.pre_url) == 0:
-        why = "no prebuilt " + n.link + " for " + HostPlatform()
+    key := NativeKey()
+    if n.pre_urls.Len() == 0:
+        why = "no prebuilt " + n.link + " for " + key
         ret false
     end
     if str.Len(n.pre_sha256) == 0:
-        why = "the prebuilt " + n.link + " for " + HostPlatform() + " has no sha256"
+        why = "the prebuilt " + n.link + " for " + n.pre_key + " has no sha256"
         ret false
     end
     tag := str.Substr(str.Lower(n.pre_sha256), 0, 16)
     outdir := pth.PathJoin(
-        pth.PathJoin(PkgRoot(), "native"), n.link + "-" + HostPlatform() + "-" + tag
+        pth.PathJoin(PkgRoot(), "native"), n.link + "-" + n.pre_key + "-" + tag
     )
     mut lib := n.pre_lib
     if str.Len(lib) == 0:
@@ -463,17 +644,42 @@ pub func NativePrebuilt(n: Native, objs &: Vector<str>, why &: str): bool:
         objs.Push(libpath)
         ret true
     end
-    r := get_bytes(n.pre_url, api_headers())
-    mut body := r.body
-    if r.status != 200:
-        compress.BufFree(body)
-        why = "cannot download " + n.pre_url + " (HTTP " + str.FromInt(r.status as i64) + ")"
+    if NativeOffline():
+        why = "the prebuilt " + n.link + " for " + n.pre_key +
+            " is not in the cache and SALAM_NATIVE=offline forbids downloading it"
         ret false
     end
-    got := sha256_buf(body)
-    if not str.Equals(str.Lower(n.pre_sha256), got):
-        compress.BufFree(body)
-        why = "checksum mismatch for " + n.pre_url + ": expected " + n.pre_sha256 + ", got " + got
+    mut urls := Vector {} as Vector<str>
+    defer urls.Free()
+    NativeUrls(n.pre_urls, urls)
+    mut body := compress.ByteBuf {}
+    mut src := ""
+    mut errs := ""
+    repeat urls.Len() in ui:
+        if str.Len(src) > 0:
+            break
+        end
+        u := urls.Get(ui)
+        r := get_bytes(u, api_headers())
+        if r.status != 200:
+            compress.BufFree(r.body)
+            errs = errs + "\n  cannot download " + u + " (HTTP " + str.FromInt(
+                r.status as i64
+            ) + ")"
+            continue
+        end
+        got := sha256_buf(r.body)
+        if not str.Equals(str.Lower(n.pre_sha256), got):
+            compress.BufFree(r.body)
+            errs = errs + "\n  checksum mismatch for " + u + ": expected " + n.pre_sha256 +
+                ", got " + got
+            continue
+        end
+        body = r.body
+        src = u
+    end
+    if str.Len(src) == 0:
+        why = "cannot fetch the prebuilt " + n.link + " for " + n.pre_key + ":" + errs
         ret false
     end
     if os.MkdirAll(outdir) != 0:
@@ -481,7 +687,7 @@ pub func NativePrebuilt(n: Native, objs &: Vector<str>, why &: str): bool:
         why = "cannot create " + outdir
         ret false
     end
-    url := str.Lower(n.pre_url)
+    url := str.Lower(src)
     mut ok := false
     if str.EndsWith(url, ".zip"):
         ok = archive.ZipExtractAll(body.data, body.len, outdir)
@@ -493,13 +699,11 @@ pub func NativePrebuilt(n: Native, objs &: Vector<str>, why &: str): bool:
         end
         compress.BufFree(tar)
     else:
-        ok = archive.WriteBinaryFile(
-            pth.PathJoin(outdir, pth.PathBase(n.pre_url)), body.data, body.len
-        )
+        ok = archive.WriteBinaryFile(pth.PathJoin(outdir, pth.PathBase(src)), body.data, body.len)
     end
     compress.BufFree(body)
     if not ok or not os.Exists(libpath):
-        why = "the prebuilt archive " + n.pre_url + " has no " + lib
+        why = "the prebuilt archive " + src + " has no " + lib
         ret false
     end
     objs.Push(libpath)

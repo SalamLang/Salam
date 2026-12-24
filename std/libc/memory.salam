@@ -109,7 +109,7 @@ func _return_loan(m: i64):
     end
 end
 
-func _unmap_big(p: i64):
+noinline func _unmap_big(p: i64):
     m := p - HDR
     _return_loan(m)
     len := _peek(m) + HDR
@@ -124,7 +124,7 @@ func _unmap_big(p: i64):
     _sys(SYS_MUNMAP, m, len, 0)
 end
 
-func _alloc_u(n: i64): i64:
+noinline func _alloc_u(n: i64): i64:
     _set(ST_FRESH, 1)
     if n < 0 or n > (1 as i64) << 47:
         _errno(ENOMEM)
@@ -167,24 +167,53 @@ func _alloc_u(n: i64): i64:
     ret blk + HDR
 end
 
-func _alloc(n: i64): i64:
-    if _get(ST_THREADED) == 0:
-        ret _alloc_u(n)
-    end
+noinline func _alloc_locked(n: i64): i64:
     _mlock(_st + ST_HEAP_LOCK)
     p := _alloc_u(n)
     _munlock(_st + ST_HEAP_LOCK)
     ret p
 end
 
-func _release(p: i64):
-    if _get(ST_THREADED) == 0:
-        _release_u(p)
-        ret
+func _alloc(n: i64): i64:
+    st := _st
+    if _peek(st + ST_THREADED) != 0:
+        ret _alloc_locked(n)
     end
+    from := (n - 1) as u64
+    if from < SMALL_MAX as u64:
+        bin := st + ST_BINS + ((from >> 4) << 3) as i64
+        head := _peek(bin)
+        if head != 0:
+            _poke(bin, _peek(head))
+            ret head
+        end
+    end
+    ret _alloc_u(n)
+end
+
+noinline func _release_locked(p: i64):
     _mlock(_st + ST_HEAP_LOCK)
     _release_u(p)
     _munlock(_st + ST_HEAP_LOCK)
+end
+
+func _release(p: i64):
+    if p == 0:
+        ret
+    end
+    st := _st
+    if _peek(st + ST_THREADED) != 0:
+        _release_locked(p)
+        ret
+    end
+    c := _peek(p - 8)
+    if c == BIG_CLASS:
+        _unmap_big(p)
+        ret
+    end
+    bin := st + ST_BINS + c * 8
+    _poke(p, _peek(bin))
+    _poke(bin, p)
 end
 
 func _release_u(p: i64):
@@ -396,8 +425,39 @@ func _zero_byte(w: i64): bool:
 end
 
 func _bytes_below(marks: i64): i64:
-    low := marks & -marks
-    ret ((((low - 1) >> 7) & 0x0101010101010101) * 0x0101010101010101) >> 56
+    low := (marks & -marks) as u64
+    ret (((low >> 7) * (0x0001020304050607 as u64)) >> 56) as i64
+end
+
+noinline func _strlen_blocks(a: i64, from: i64): u64:
+    mut p := from
+    mut w := _peek(p)
+    mut v := _peek(p + 8)
+    until ((0x0101010101010100 - w) | w) & ((0x0101010101010100 - v) | v) &
+        -0x7F7F7F7F7F7F7F80 == -0x7F7F7F7F7F7F7F80:
+        p += 16
+        w = _peek(p)
+        v = _peek(p + 8)
+    end
+    mut m := _zero_marks(w)
+    if m == 0:
+        p += 8
+        m = _zero_marks(v)
+    end
+    ret (p - a + _bytes_below(m)) as u64
+end
+
+noinline func _strlen_head(a: i64): u64:
+    mut p := a & -8
+    mut m := _zero_marks(_peek(p) | (((1 as i64) << ((a & 7) * 8)) - 1))
+    if m != 0: ret (p - a + _bytes_below(m)) as u64 end
+    p += 8
+    if (p & 15) != 0:
+        m = _zero_marks(_peek(p))
+        if m != 0: ret (p - a + _bytes_below(m)) as u64 end
+        p += 8
+    end
+    ret _strlen_blocks(a, p)
 end
 
 func _follows(at: i64, n: u8*): bool:
@@ -566,14 +626,19 @@ export:
 
     func strlen(s: u8*): u64:
         a := s as i64
-        off := a & 7
-        mut p := a - off
-        mut m := _zero_marks(_peek(p) | (((1 as i64) << (off * 8)) - 1))
-        until m == 0:
-            p += 8
-            m = _zero_marks(_peek(p))
+        if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+            if (a & 4095) <= 4080:
+                mut skip := 0 as i64
+                mut m := _zero_marks(_peek(a))
+                if m == 0:
+                    skip = 8
+                    m = _zero_marks(_peek(a + 8))
+                    if m == 0: ret _strlen_blocks(a, (a + 16) & -16) end
+                end
+                ret (skip + _bytes_below(m)) as u64
+            end
         end
-        ret (p - a + _bytes_below(m)) as u64
+        ret _strlen_head(a)
     end
 
     func strnlen(s: u8*, max: u64): u64:
@@ -585,29 +650,37 @@ export:
     end
 
     func strcmp(a: u8*, b: u8*): int:
-        mut i := 0 as i64
         ai := a as i64
         bi := b as i64
+        if ai == bi: ret 0 end
         if ((ai ^ bi) & 7) == 0:
-            until ((ai + i) & 7) != 0:
-                if a[i] == 0 or a[i] != b[i]:
-                    ret (a[i] as int) - (b[i] as int)
-                end
-                i++
-            end
-            mut w := _peek(ai + i)
-            mut v := _peek(bi + i)
+            off := ai & 7
+            skip := ((1 as i64) << (off * 8)) - 1
+            mut p := ai - off
+            mut q := bi - off
+            mut w := _peek(p) | skip
+            mut v := _peek(q) | skip
             until w == v and not _zero_byte(w):
-                i += 8
-                w = _peek(ai + i)
-                v = _peek(bi + i)
+                p += 8
+                q += 8
+                w = _peek(p)
+                v = _peek(q)
             end
             ret _word_cmp(w, v)
         end
-        until a[i] != 0 and a[i] == b[i]:
+        mut i := 0 as i64
+        until true:
+            if SALAM_ARCH_X64 or SALAM_ARCH_ARM64:
+                until ((ai + i) & 4095) <= 4088 and ((bi + i) & 4095) <= 4088:
+                    w := _peek(ai + i)
+                    v := _peek(bi + i)
+                    if w != v or _zero_byte(w): ret _word_cmp(w, v) end
+                    i += 8
+                end
+            end
+            if a[i] == 0 or a[i] != b[i]: ret (a[i] as int) - (b[i] as int) end
             i++
         end
-        ret (a[i] as int) - (b[i] as int)
     end
 
     func strncmp(a: u8*, b: u8*, n: u64): int:

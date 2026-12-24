@@ -473,6 +473,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam migrate diff` no longer fails with E012 or E049 when an included package of the project has its own functions or calls another package's function. A constant used as a column default is written as its value.
 - Release builds of the native backend no longer compute a wrong value in a loop whose counter steps by more than 1 and wraps past the largest value of its type before the loop ends, such as `i := 2147482000`, `until i < 2147483640:` with `i += 100` and a `break` after 40 turns. Debug builds report the overflow, as before.
 - Fixes a crash, or writes past the end of an array, in the native backend for a loop such as `until i < n:` with a 64 bit counter when `n` is near the smallest 64 bit number. The loop now runs no turn, as with the other backends.
 - On Windows the build cache was used only when `HOME`, `XDG_CACHE_HOME` or `SALAM_CACHE` was set, which a normal Windows session does not do. It now uses `LOCALAPPDATA`, and a damaged entry is replaced.

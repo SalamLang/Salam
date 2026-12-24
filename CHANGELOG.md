@@ -9,6 +9,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - A function that returns a literal on one path and new text on another (`if n == 0: ret "none" end` and then `ret "*".Repeat(n)`) hands out text of its own on every path. Before, that text was never freed, and freeing a list that held such results freed the literal. This covers `cond ? "none" : built`, and functions that `throw`. A returned `""` is not copied, because code that frees by hand often skips empty text.
+- `--ownership=strict` settles who owns the result of a function in user code that returns a parameter, one of its fields, a field of `this` or `""` on one path and new text on another (`if n == 0: ret p.name end` and then `ret "*".Repeat(n)`): the first kind is copied, so the result is always new text and can go into a list that is freed with `FreeAll()`. When the other path returns text that is not copied, such as a global, the new text is E496; before, that leak was accepted.
 - `archive` and `compress` take a buffer as it is: every reader that unpacks or lists data in memory has a `...Buf` form (`ZipListBuf`, `TarGzExtractByNameBuf`, `RarExtractBuf`, `SevenZipListBuf`, `DetectBuf`, `GzipDecompressMaxBuf`, `ZstdCompressLevelBuf` and so on), so `z.data, z.len` is no longer needed and strict memory checks can follow the buffer.
 - In an API project with `[db]`, the texts of rows read through `db.orm` and `queries/` are freed after the answer is sent, for every route where the compiler can show that nothing keeps them. With the list fix below, `GET /users` on the SQLite starter went from about 12 kB to under 100 bytes per call, and `GET /users/1` from 192 bytes to none.
 - The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call.
@@ -112,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `salam build --platform=web --ssr` reuses the whole server when the project, the compiler, the std folder and the settings have not changed, and otherwise analyses only the std functions the server reaches. `--no-pkg-cache` and `SALAM_PKG_CACHE=0` build it each time.
 
 - The first build of a page with script is much faster. A release now ships the compiled scripts of the std packages that pages use (`std/.ready`), so a new install does not compile them, and when they do have to be compiled, all of them share one analysis.
+- The first build of a page server (`--ssr`, `salam serve --render`) is much faster on a new install: a release also ships the native code of the std packages such servers use. Std locations in runtime errors are now written as `std/...` instead of the full path of the install folder.
 
 - Fixed: `salam build --platform=web --output=page.html` did not use the page cache, so every build of such a page did the work of the first one.
 

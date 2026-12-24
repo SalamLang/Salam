@@ -1721,7 +1721,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2261,8 +2261,41 @@ parsing with what LLVM writes:
 - `kblate`: comparisons of known constants are decided once more after registers
   are assigned, and labels nobody jumps to no longer stop that search.
 
-`56_number_convert` goes from 651.8M to 629.1M instructions (LLVM: 569.8M) and
+A seventh switch, `loop32`, is about innermost loops that cannot be placed inside
+one 64 byte line. They always start on a 32 byte line now. Before, one that needed
+more than 20 bytes of padding was left on an 8 byte line, and the hot loop of
+`32_longest_increasing_subsequence` is 11% slower there.
+
+`56_number_convert` goes from 651.8M to 629.1M instructions (LLVM: 569.6M) and
 about 3% less time.
+
+## Vector groups after inlining
+
+The SLP pass runs a second time on x86-64, once per function, after all inlining
+and unrolling. What it finds there is not stored for later inlining, so a small
+struct can still be split into registers in the caller. This late run knows three
+things the early one does not:
+
+- `vpidx`: `p[i]`, `p[i + 1]` and so on belong to one group. Strength reduction
+  gives each its own address, so they are compared by base, index and scale. Equal
+  constants also count as one value, so sums that all start at `0.0` can share a
+  register;
+- `vtwin`: two `f64` loads from different places that are stored side by side are
+  stored as one 16 byte value. The number of instructions stays the same, but a
+  16 byte load that follows no longer has to wait for two 8 byte stores. Loads and
+  stores between the two stores are allowed when they cannot overlap;
+- `kduo`, `fduo`: two constant 4 byte stores side by side become one 8 byte store.
+  A struct copy reads such fields with one 8 byte load, which had to wait too.
+  `fduo` does it on the stack after registers are assigned.
+
+`41_matrix_stdlib_smallops` goes from 228.0M to 212.4M instructions and takes
+about 6% less time. LLVM is still ahead there: it fills the matrix with vector
+code.
+
+The pass also had a wrong result: a vector store did not get a place in the order
+of the block, so two loads around it could be joined after it even when it wrote
+to the same memory. This was on every target with SLP.
+
 
 ## Constant tables in locals
 

@@ -1,0 +1,526 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sql
+
+import conv
+import str
+
+@en "TYPE_EXACT"
+@fa "نوع دقیق"
+pub const TYPE_EXACT := 8
+
+func exact_type(dialect: int, type_name: str): bool:
+    upper := type_name.Upper()
+    if dialect == SQLITE:
+        ret str.StartsWith(upper, "INTEGER(") and str.Contains(upper, ",")
+    end
+    if str.Contains(upper, "NUMERIC") or str.Contains(upper, "DECIMAL") or
+        str.StartsWith(upper, "DEC("):
+        ret true
+    end
+    ret str.StartsWith(upper, "BIGINT") and str.Contains(upper, "UNSIGNED")
+end
+
+func exact_scaled(ck &: Checker): bool:
+    ret ck.cat.exact and ck.p.d.id == SQLITE
+end
+
+func exact_is_column(ck &: Checker, id: int): bool:
+    ret nd_kind(ck.p.ast, id) == N_COLUMN_REF
+end
+
+func exact_is(ck &: Checker, sc &: Scope, id: int): bool:
+    if nd_kind(ck.p.ast, id) == N_NONE:
+        ret false
+    end
+    mut nullable := true
+    ret expr_kind(ck, sc, id, nullable) == TYPE_EXACT
+end
+
+func exact_within(ck &: Checker, sc &: Scope, id: int): bool:
+    k := nd_kind(ck.p.ast, id)
+    if k != N_SELECT and k != N_SET_OP and k != N_WITH:
+        ret exact_is(ck, sc, id)
+    end
+    mut rows := Vector {} as Vector<ResultCol>
+    select_results(ck, id, sc, rows, true)
+    mut found := false
+    repeat rows.Len() in i:
+        found = found or rows.Get(i).kind == TYPE_EXACT
+    end
+    rows.Free()
+    ret found
+end
+
+func exact_refuse(ck &: Checker, id: int):
+    c_err(
+        ck,
+        ck.p.ast.nodes.Get(id).tok,
+        "SQL340",
+        lmsg(
+            "SQLite keeps exact decimals as scaled integers, so this would use the wrong scale",
+            "SQLite اعشاری دقیق را عدد صحیح مقیاس‌دار نگه می‌دارد و اینجا مقیاس نادرست می‌شود"
+        ),
+        lmsg(
+            "compare, add or assign a :name parameter directly to the column, or compute in the program",
+            "یک پارامتر :name را مستقیم با ستون مقایسه، جمع یا مقداردهی کنید، یا در برنامه حساب کنید"
+        )
+    )
+end
+
+func exact_zero(ck &: Checker, id: int): bool:
+    if nd_kind(ck.p.ast, id) != N_LITERAL:
+        ret false
+    end
+    n := ck.p.ast.nodes.Get(id)
+    ret n.op == LIT_NULL or (n.op == LIT_INT and lit_int_value(ck, id) == 0)
+end
+
+func exact_size(type_name: str, precision &: int, scale &: int): bool:
+    open := str.Find(type_name, "(")
+    comma := str.Find(type_name, ",")
+    close := str.Find(type_name, ")")
+    if open < 0 or comma < open or close < comma:
+        ret false
+    end
+    precision = conv.ParseIntOr(str.Substr(type_name, open + 1, comma - open - 1).Trim(), -1) as int
+    scale = conv.ParseIntOr(str.Substr(type_name, comma + 1, close - comma - 1).Trim(), -1) as int
+    ret precision >= 0 and scale >= 0
+end
+
+func exact_table_size(
+    ck &: Checker, table: str, column: str, precision &: int, scale &: int
+): bool:
+    mut t := Table {}
+    if str.IsEmpty(table) or not lookup_table(ck, table, t):
+        ret false
+    end
+    repeat t.columns.Len() in i:
+        if str.EqualFold(t.columns.Get(i).name, column):
+            ret exact_size(t.columns.Get(i).type_name, precision, scale)
+        end
+    end
+    ret false
+end
+
+func exact_find(ck &: Checker, sc &: Scope, id: int): int:
+    n := ck.p.ast.nodes.Get(id)
+    name := c_name(ck, n.tok)
+    qual := n.t1 >= 0 ? c_name(ck, n.t1) : ""
+    repeat sc.cols.Len() in k:
+        i := (sc.base + k) % sc.cols.Len()
+        if str.EqualFold(sc.cols.Get(i), name) and
+            (str.IsEmpty(qual) or str.EqualFold(sc.srcs.Get(i), qual)):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func exact_column_size(
+    ck &: Checker, sc &: Scope, id: int, precision &: int, scale &: int
+): bool:
+    if not exact_is_column(ck, id):
+        ret false
+    end
+    i := exact_find(ck, sc, id)
+    ret i >= 0 and exact_table_size(ck, sc.reals.Get(i), sc.cols.Get(i), precision, scale)
+end
+
+func exact_same_scale(ck &: Checker, sc &: Scope, a: int, b: int): bool:
+    mut ap := 0
+    mut as_ := 0
+    mut bp := 0
+    mut bs := 0
+    ret exact_is(ck, sc, a) and exact_is(ck, sc, b) and exact_column_size(ck, sc, a, ap, as_) and
+        exact_column_size(ck, sc, b, bp, bs) and as_ == bs
+end
+
+func exact_pair(ck &: Checker, sc &: Scope, me: int, other: int): bool:
+    if not exact_is(ck, sc, me):
+        ret false
+    end
+    if exact_zero(ck, other):
+        ret true
+    end
+    if not exact_is_column(ck, me):
+        ret false
+    end
+    if nd_kind(ck.p.ast, other) == N_PARAM:
+        ret true
+    end
+    ret exact_same_scale(ck, sc, me, other)
+end
+
+func exact_mark(ck &: Checker, sc &: Scope, id: int):
+    k := nd_kind(ck.p.ast, id)
+    if k == N_NONE:
+        ret
+    end
+    n := ck.p.ast.nodes.Get(id)
+    if k == N_PARAM:
+        note_param(ck, n.tok, TYPE_EXACT, true, "", "")
+    else k == N_UNARY or k == N_CAST:
+        exact_mark(ck, sc, n.a)
+    else k == N_BINARY and not is_cmp_op(n.op) and n.op != OP_AND and n.op != OP_OR:
+        exact_mark(ck, sc, n.a)
+        exact_mark(ck, sc, n.b)
+    else k == N_CASE:
+        repeat n.list.Len() in i:
+            exact_mark(ck, sc, ck.p.ast.nodes.Get(n.list.Get(i)).b)
+        end
+        exact_mark(ck, sc, n.b)
+    else k == N_FUNC:
+        name := c_name(ck, n.tok).Upper()
+        mut count := 0
+        if str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL") or
+            str.Equals(name, "NULLIF") or str.Equals(name, "GREATEST") or
+            str.Equals(name, "LEAST"):
+            count = n.list.Len()
+        else (str.Equals(name, "ABS") or str.Equals(name, "ROUND") or str.Equals(name, "SUM") or
+            str.Equals(name, "MIN") or str.Equals(name, "MAX")) and n.list.Len() > 0:
+            count = 1
+        end
+        repeat count in i:
+            exact_mark(ck, sc, n.list.Get(i))
+        end
+    end
+end
+
+func exact_side(ck &: Checker, sc &: Scope, me: int, other: int, op: int):
+    if not exact_is(ck, sc, me):
+        ret
+    end
+    if nd_kind(ck.p.ast, other) != N_PARAM:
+        if not exact_scaled(ck):
+            exact_mark(ck, sc, other)
+        end
+        ret
+    end
+    adds := op == OP_ADD or op == OP_SUB
+    if exact_is_column(ck, me) and (adds or is_cmp_op(op)):
+        bind_param(ck, sc, me, other)
+        ret
+    end
+    note_param(ck, ck.p.ast.nodes.Get(other).tok, TYPE_EXACT, true, "", "")
+end
+
+func exact_compare(ck &: Checker, sc &: Scope, id: int, a: int, b: int, op: int):
+    if not exact_is(ck, sc, a) and not exact_is(ck, sc, b):
+        ret
+    end
+    exact_side(ck, sc, a, b, op)
+    exact_side(ck, sc, b, a, op)
+    if not exact_scaled(ck):
+        ret
+    end
+    plain := op == OP_ADD or op == OP_SUB or op == OP_EQ or op == OP_NE or op == OP_LT or
+        op == OP_LE or op == OP_GT or op == OP_GE or op == OP_IS
+    if not plain or not (exact_pair(ck, sc, a, b) or exact_pair(ck, sc, b, a)):
+        exact_refuse(ck, id)
+    end
+end
+
+func exact_row(ck &: Checker, sc &: Scope, id: int, a: int, b: int, op: int):
+    left := ck.p.ast.nodes.Get(a)
+    right := ck.p.ast.nodes.Get(b)
+    if nd_kind(ck.p.ast, a) == N_ROW and nd_kind(ck.p.ast, b) == N_ROW and
+        left.list.Len() == right.list.Len():
+        repeat left.list.Len() in i:
+            bind_param(ck, sc, left.list.Get(i), right.list.Get(i))
+            bind_param(ck, sc, right.list.Get(i), left.list.Get(i))
+            exact_compare(ck, sc, id, left.list.Get(i), right.list.Get(i), op)
+        end
+        ret
+    end
+    if not exact_scaled(ck):
+        ret
+    end
+    row := nd_kind(ck.p.ast, a) == N_ROW ? left : right
+    if exact_within(ck, sc, nd_kind(ck.p.ast, a) == N_ROW ? b : a):
+        exact_refuse(ck, id)
+        ret
+    end
+    repeat row.list.Len() in i:
+        if exact_is(ck, sc, row.list.Get(i)):
+            exact_refuse(ck, id)
+            ret
+        end
+    end
+end
+
+func exact_binary(ck &: Checker, sc &: Scope, id: int):
+    n := ck.p.ast.nodes.Get(id)
+    if n.op == OP_AND or n.op == OP_OR:
+        ret
+    end
+    if nd_kind(ck.p.ast, n.a) == N_ROW or nd_kind(ck.p.ast, n.b) == N_ROW:
+        exact_row(ck, sc, id, n.a, n.b, n.op)
+        ret
+    end
+    exact_compare(ck, sc, id, n.a, n.b, n.op)
+end
+
+func exact_members(ck &: Checker, sc &: Scope, id: int, head: int, items: Vector<int>):
+    if nd_kind(ck.p.ast, head) == N_ROW:
+        repeat items.Len() in i:
+            if nd_kind(ck.p.ast, items.Get(i)) != N_NONE:
+                exact_row(ck, sc, id, head, items.Get(i), OP_EQ)
+            end
+        end
+        ret
+    end
+    wide := exact_is(ck, sc, head)
+    repeat items.Len() in i:
+        item := items.Get(i)
+        if nd_kind(ck.p.ast, item) == N_NONE:
+            continue
+        end
+        if not wide:
+            if exact_scaled(ck) and exact_within(ck, sc, item):
+                exact_refuse(ck, id)
+                ret
+            end
+            continue
+        end
+        exact_side(ck, sc, head, item, OP_EQ)
+        if exact_scaled(ck) and not exact_pair(ck, sc, head, item):
+            exact_refuse(ck, id)
+            ret
+        end
+    end
+end
+
+func exact_call(ck &: Checker, sc &: Scope, id: int):
+    n := ck.p.ast.nodes.Get(id)
+    mut first := -1
+    repeat n.list.Len() in i:
+        if first < 0 and exact_is(ck, sc, n.list.Get(i)):
+            first = n.list.Get(i)
+        end
+    end
+    if first < 0:
+        ret
+    end
+    name := c_name(ck, n.tok).Upper()
+    if not exact_scaled(ck):
+        if str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL") or
+            str.Equals(name, "NULLIF") or str.Equals(name, "GREATEST") or
+            str.Equals(name, "LEAST"):
+            repeat n.list.Len() in i:
+                if n.list.Get(i) != first:
+                    exact_mark(ck, sc, n.list.Get(i))
+                end
+            end
+        end
+        ret
+    end
+    if str.Equals(name, "COUNT"):
+        ret
+    end
+    if not (str.Equals(name, "MIN") or str.Equals(name, "MAX") or str.Equals(name, "SUM") or
+        str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL")):
+        exact_refuse(ck, id)
+        ret
+    end
+    repeat n.list.Len() in i:
+        arg := n.list.Get(i)
+        if arg == first or exact_zero(ck, arg):
+            continue
+        end
+        if not exact_same_scale(ck, sc, first, arg):
+            exact_refuse(ck, id)
+            ret
+        end
+    end
+end
+
+func exact_case(ck &: Checker, sc &: Scope, id: int): bool:
+    n := ck.p.ast.nodes.Get(id)
+    repeat n.list.Len() in i:
+        if exact_is(ck, sc, ck.p.ast.nodes.Get(n.list.Get(i)).b):
+            ret true
+        end
+    end
+    ret exact_is(ck, sc, n.b)
+end
+
+func exact_expr(ck &: Checker, sc &: Scope, id: int):
+    if not ck.cat.exact:
+        ret
+    end
+    k := nd_kind(ck.p.ast, id)
+    n := ck.p.ast.nodes.Get(id)
+    if k == N_BINARY:
+        exact_binary(ck, sc, id)
+    else k == N_IN:
+        exact_members(ck, sc, id, n.a, n.list)
+        if nd_kind(ck.p.ast, n.b) != N_NONE:
+            mut one := Vector {} as Vector<int>
+            one.Push(n.b)
+            exact_members(ck, sc, id, n.a, one)
+            one.Free()
+        end
+    else k == N_BETWEEN:
+        mut ends := Vector {} as Vector<int>
+        ends.Push(n.b)
+        ends.Push(n.c)
+        exact_members(ck, sc, id, n.a, ends)
+        ends.Free()
+    else k == N_FUNC:
+        exact_call(ck, sc, id)
+    else k == N_CAST:
+        if exact_scaled(ck) and exact_is(ck, sc, n.a):
+            exact_refuse(ck, id)
+        end
+    else k == N_CASE:
+        if exact_scaled(ck):
+            if exact_is(ck, sc, n.a) or exact_case(ck, sc, id):
+                exact_refuse(ck, id)
+            end
+        else exact_case(ck, sc, id):
+            exact_mark(ck, sc, id)
+        end
+    end
+end
+
+func exact_fitting(
+    ck &: Checker, sc &: Scope, value: int, precision: int, scale: int
+): bool:
+    mut p := 0
+    mut s := 0
+    ret exact_is(ck, sc, value) and exact_column_size(ck, sc, value, p, s) and s == scale and
+        p <= precision
+end
+
+func exact_value(ck &: Checker, sc &: Scope, col: Column, value: int): bool:
+    if exact_zero(ck, value) or nd_kind(ck.p.ast, value) == N_PARAM:
+        ret true
+    end
+    mut precision := 0
+    mut scale := 0
+    if not exact_is(ck, sc, value) or not exact_size(col.type_name, precision, scale):
+        ret false
+    end
+    if exact_fitting(ck, sc, value, precision, scale):
+        ret true
+    end
+    if nd_kind(ck.p.ast, value) != N_BINARY:
+        ret false
+    end
+    n := ck.p.ast.nodes.Get(value)
+    ret (n.op == OP_ADD or n.op == OP_SUB) and
+        (exact_fitting(ck, sc, n.a, precision, scale) or
+            exact_fitting(ck, sc, n.b, precision, scale))
+end
+
+func exact_assign(ck &: Checker, sc &: Scope, col: Column, value: int):
+    if not ck.cat.exact:
+        ret
+    end
+    if not exact_scaled(ck):
+        if col.kind == TYPE_EXACT and nd_kind(ck.p.ast, value) != N_PARAM:
+            exact_mark(ck, sc, value)
+        end
+        ret
+    end
+    fine := col.kind == TYPE_EXACT ? exact_value(ck, sc, col, value) : not exact_is(ck, sc, value)
+    if not fine:
+        exact_refuse(ck, value)
+    end
+end
+
+func exact_copy(ck &: Checker, id: int, col: Column, result: ResultCol):
+    if not exact_scaled(ck) or result.kind == TYPE_NULL:
+        ret
+    end
+    target := col.kind == TYPE_EXACT
+    if target != (result.kind == TYPE_EXACT):
+        exact_refuse(ck, id)
+        ret
+    end
+    if not target:
+        ret
+    end
+    mut tp := 0
+    mut ts := 0
+    mut p := 0
+    mut s := 0
+    if not exact_size(col.type_name, tp, ts) or
+        not exact_table_size(ck, result.source, result.column, p, s) or s != ts or p > tp:
+        exact_refuse(ck, id)
+    end
+end
+
+func exact_natural(ck &: Checker, sc &: Scope, join: int, left: int, right: int):
+    le := sc.kinds.Get(left) == TYPE_EXACT
+    re := sc.kinds.Get(right) == TYPE_EXACT
+    if not exact_scaled(ck) or not (le or re):
+        ret
+    end
+    mut lp := 0
+    mut ls := 0
+    mut rp := 0
+    mut rs := 0
+    if not (le and re) or
+        not exact_table_size(ck, sc.reals.Get(left), sc.cols.Get(left), lp, ls) or
+        not exact_table_size(ck, sc.reals.Get(right), sc.cols.Get(right), rp, rs) or ls != rs:
+        exact_refuse(ck, join)
+    end
+end
+
+func exact_union(ck &: Checker, id: int, left: ResultCol, right: ResultCol):
+    if not ck.cat.exact or left.kind == TYPE_NULL or right.kind == TYPE_NULL:
+        ret
+    end
+    mixed := (left.kind == TYPE_EXACT) != (right.kind == TYPE_EXACT)
+    mut lp := 0
+    mut ls := 0
+    mut rp := 0
+    mut rs := 0
+    renamed := exact_scaled(ck) and left.kind == TYPE_EXACT and
+        (not exact_table_size(ck, left.source, left.column, lp, ls) or
+            not exact_table_size(ck, right.source, right.column, rp, rs) or ls != rs)
+    if mixed or renamed:
+        c_err(
+            ck,
+            ck.p.ast.nodes.Get(id).tok,
+            "SQL341",
+            lmsg(
+                "the two sides of this set operation mix an exact decimal column with another type",
+                "دو سوی این عمل مجموعه‌ای ستون اعشاری دقیق را با گونه‌ای دیگر می‌آمیزند"
+            ),
+            lmsg(
+                "select columns of the same scale on both sides",
+                "در هر دو سو ستون‌هایی با مقیاس یکسان برگزینید"
+            )
+        )
+    end
+end
+
+@en "MarkExact"
+@fa "نشانه‌گذاری دقیق"
+pub func MarkExact(c &: Catalog):
+    c.exact = true
+    repeat c.tables.Len() in i:
+        mut columns := c.tables.Get(i).columns
+        repeat columns.Len() in j:
+            mut col := columns.Get(j)
+            if exact_type(c.d.id, col.type_name):
+                col.kind = TYPE_EXACT
+                columns.Set(j, col)
+            end
+        end
+    end
+end

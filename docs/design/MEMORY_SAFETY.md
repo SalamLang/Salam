@@ -245,6 +245,11 @@ use of `s` after it. Storing the same `s` twice is refused.
 The texts of `os.Args()` belong to the list, so it is freed with `FreeAll()`. `Free()` alone
 leaves the texts behind and is refused (E345).
 
+In strict mode the compiler frees a local `Vector<str>` with its texts when the list starts
+empty, is given only new text and is otherwise just read. When it cannot, for example
+because an element is returned or the container is a `HashMap<str, str>`, the program must
+call `FreeAll()`, return the container or store it. Otherwise it is E345.
+
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
@@ -311,8 +316,9 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside containers and structs, unless the ordinary ownership
-  checks find the leak;
+- text (`str`) inside structs, in a map whose values are not text, in a container that
+  another function fills through `&:`, and in lists that `std` builds from raw memory
+  (`os.Walk`, `os.ListDir`, `str.Fields`), unless the ordinary ownership checks find the leak;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and

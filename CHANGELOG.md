@@ -44,6 +44,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Fixes wrong values with the C backend, seen in `--release` builds: a slice of an array literal that a call returns, such as `a := keep([10, 20, 30])`, pointed at memory that was already reused. No error was shown.
 - Fixes a use after free with the C backend when a vector or array inside an element is used while the same statement makes the outer vector grow, as in `v[0].row[0] += grow(v)`, `v[0].row[grow(v) - 1]` and `v[0].a[grow(v) - 1]++`. The native backend was already right.
 - Fixes memory leaks in ordinary text code. `each c in text` never freed the characters it made. Text kept in a local was never freed when the same name was declared again elsewhere in the function. Text that a `switch`, a `match`, a `repeat` count, `len(...)` or an index such as `f(x)[0]` starts from was lost too. `each c in word`, where `word` comes from `Split`, is no longer refused with E345.
+- Fixes more text leaks. `io.ReadFile(p).Trim()` never freed what it read from the file, in any program since 0.6.0. New text used inside a struct or array literal, such as `Spot { width = size(label(n)) }`, was not freed, and neither was new text passed after a borrowed one, as in `same(row.Name(), "a" + b)`.
 - Fixes the most common text leak: a function that builds its result in a local, `mut out := ""`, `out += x`, `ret out`, now hands over text that its caller frees. When nothing was added, the caller gets its own copy of the literal. The same goes for a function that contains a `match` used as a value, one that returns one of several locals with the same name, and text replaced by `x = c`.
 - The compiler frees memory that it kept until exit, such as parsed `salam.toml` files, the rules of validated types and the numbers written to its cache.
 - `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.
@@ -392,6 +393,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too.
 - The native backend multiplies 32-bit vector lanes by constants such as 3, 5, 7, 12 or 16 with shifts and adds instead of a multiply sequence on x86-64. `SALAM_NG_OFF=vmulk` turns it off.
 - `strlen` in Salam libc is faster: strings up to 15 bytes take two loads with no loop, and longer ones are read 16 bytes at a time.
 - `HashMap`: a slot of a `str` or 8 byte key now keeps 7 bits of the key hash, so a probe reads the key only when they match. Lookups in large string maps are about a third faster. Hashes and iteration order are unchanged; the `state` array of such a map holds the tags after its `cap` state bytes.
@@ -430,6 +432,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Builds that share the package cache, such as two run at once on a new machine, no longer read a native library object, source tree or prebuilt archive that another is still writing ("sqlite3-0.o: not an ELF object").
 - `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.

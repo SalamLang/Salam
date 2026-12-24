@@ -443,6 +443,22 @@ pub struct Rows:
         ret conv.ParseFloatOr(s, 0.0)
     end
 
+    @en "Blob"
+    @fa "داده خام"
+    pub func Blob(col: int): Vector<u8>:
+        if this.handle == null or this.row < 0:
+            ret Vector {}
+        end
+        if _pq_getisnull(this.handle, this.row, col) != 0:
+            ret Vector {}
+        end
+        p := _pq_getvalue(this.handle, this.row, col)
+        if p == null:
+            ret Vector {}
+        end
+        ret _pg_bytes(p as str, _pq_ftype(this.handle, col) as int == OID_BYTEA)
+    end
+
     @en "Close"
     @fa "بستن"
     pub func Close(): int:
@@ -538,6 +554,13 @@ pub struct Stream:
     pub func Float(col: int): f64:
         row := _stream_view(this.handle)
         ret row.Float(col)
+    end
+
+    @en "Blob"
+    @fa "داده خام"
+    pub func Blob(col: int): Vector<u8>:
+        row := _stream_view(this.handle)
+        ret row.Blob(col)
     end
 
     @en "Close"
@@ -670,6 +693,9 @@ func _split_args(a: sql.Args, values &: Vector<str>, nulls &: Vector<bool>):
             values.Push(str.Clone(a.texts.Get(i)))
         else kind == 4:
             values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
+        else kind == 5:
+            raw := a.texts.Get(i) as void*
+            values.Push(_pg_hex(raw as u8*, a.ints.Get(i) as int))
         else:
             values.Push(str.Clone(""))
         end
@@ -692,6 +718,62 @@ func _run_args(handle: void*, query: str, a: sql.Args): void*:
     res := _pq_exec_cached(handle, query, values, nulls)
     _free_split(values, nulls)
     ret res
+end
+
+func _pg_hex(p: u8*, n: int): str:
+    digits := "0123456789abcdef"
+    out := mem.Allocate((n * 2 + 3) as u64) as u8*
+    out[0] = '\\' as u8
+    out[1] = 'x' as u8
+    repeat n in i:
+        b := p[i] as int
+        out[i * 2 + 2] = digits[b >> 4] as u8
+        out[i * 2 + 3] = digits[b & 15] as u8
+    end
+    out[n * 2 + 2] = 0 as u8
+    ret (out as void*) as str
+end
+
+func _pg_nibble(c: char): int:
+    if c >= '0' and c <= '9':
+        ret (c as int) - 48
+    end
+    if c >= 'a' and c <= 'f':
+        ret (c as int) - 87
+    end
+    ret (c as int) - 55
+end
+
+func _pg_bytes(s: str, escaped: bool): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    n := s.Len()
+    if n == 0:
+        ret out
+    end
+    out.Reserve(n)
+    if escaped and n >= 2 and s[0] == '\\' and s[1] == 'x':
+        mut i := 2
+        until i + 1 < n:
+            out.Push((_pg_nibble(s[i]) * 16 + _pg_nibble(s[i + 1])) as u8)
+            i += 2
+        end
+        ret out
+    end
+    mut i := 0
+    until i < n:
+        if escaped and s[i] == '\\' and i + 1 < n and s[i + 1] == '\\':
+            out.Push('\\' as u8)
+            i += 2
+        else escaped and s[i] == '\\' and i + 3 < n:
+            high := _pg_nibble(s[i + 1]) * 64 + _pg_nibble(s[i + 2]) * 8
+            out.Push((high + _pg_nibble(s[i + 3])) as u8)
+            i += 4
+        else:
+            out.Push(s[i] as u8)
+            i++
+        end
+    end
+    ret out
 end
 
 func _pg_int(s: str): i64:

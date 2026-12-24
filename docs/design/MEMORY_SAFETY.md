@@ -242,6 +242,9 @@ through `&:`. New text may be stored directly, as in `v.Push(a + b)`, or through
 that is given away once: `s := a + b`, then `v.Push(s)` in the same loop as `s`, with no
 use of `s` after it. Storing the same `s` twice is refused.
 
+The texts of `os.Args()` belong to the list, so it is freed with `FreeAll()`. `Free()` alone
+leaves the texts behind and is refused (E345).
+
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.

@@ -1876,11 +1876,43 @@ func vf_task(s &: Sema, v &: Vf, a &: at.Ast, call: int):
     end
 end
 
+func vf_text_local(v &: Vf, a &: at.Ast, cast: int): int:
+    x := cast != 0 and at.KindOf(a, cast) == at.AST_CAST ? at.At(a, cast).a : 0
+    if x == 0 or at.KindOf(a, x) != at.AST_IDENTIFIER or not str.Equals(at.At(a, x).type_str, "str"):
+        ret 0
+    end
+    d := vf_decl_of(v, a, at.At(a, x).name, x)
+    ret d != 0 and at.KindOf(a, d) == at.AST_VAR_DECL and not vf_captured(v, a, at.At(a, x).name) ? x : 0
+end
+
+func vf_frees_text(s &: Sema, v &: Vf, a &: at.Ast, call: int): bool:
+    if not str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "free") or at.ChildCount(a, call) != 1:
+        ret false
+    end
+    x := vf_text_local(v, a, at.Child(a, call, 0))
+    if x == 0:
+        ret false
+    end
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_RAW_CODE,
+        call,
+        co.Format1(i18.Tr("the text in '%s' is freed by hand, which strict mode cannot prove safe"), co.ArgStr(at.At(a, x).name)),
+        co.Format1(i18.Tr("remove every 'mem.Free' of '%s': the compiler frees new text itself"), co.ArgStr(at.At(a, x).name))
+    )
+    ret true
+end
+
 func vf_call(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     callee := at.At(a, nid).a
     if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and ow_is_mem_pkg(
         s, a, at.At(a, callee).a
     ):
+        if vf_frees_text(s, v, a, nid):
+            ret
+        end
         shown := co.Format1("'mem.%s'", co.ArgStr(at.At(a, callee).name))
         vf_raw(s, v, a, nid, shown)
         ret
@@ -1942,6 +1974,10 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     k := at.KindOf(a, nid)
     ts := at.At(a, nid).type_str
     if k == at.AST_CAST:
+        up := vf_parent(v, nid)
+        if up != 0 and at.KindOf(a, up) == at.AST_CALL and v.seen.Has(up * 8) and vf_text_local(v, a, nid) != 0:
+            ret
+        end
         if vf_ptr(ts) or str.StartsWith(ts, "extern func"):
             shown := co.Format1(i18.Tr("the cast to '%s'"), co.ArgStr(ts))
             vf_raw(s, v, a, nid, shown)

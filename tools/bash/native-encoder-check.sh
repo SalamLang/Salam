@@ -33,11 +33,11 @@ norm() {
             a = $1; sub(":", "", a)
             ins = $0; sub(/^ +[0-9a-f]+:[[:space:]]+/, "", ins)
             if (held != "") {
-                if (ins ~ /^(int3|nop|data16|cs nop|xchg[[:space:]]+ax,ax)/) { print; next }
-                if (a != tgt) print held
+                if (ins ~ /^(int3|nop|data16|cs nop|xchg[[:space:]]+ax,ax)/) { print; padded = 1; next }
+                if (a != tgt || !padded) print held
                 held = ""
             }
-            if (ins ~ /^jmp[[:space:]]+[0-9a-f]+ </) { held = $0; tgt = ins; sub(/^jmp[[:space:]]+/, "", tgt); sub(/ .*/, "", tgt); next }
+            if (ins ~ /^jmp[[:space:]]+[0-9a-f]+ </) { held = $0; padded = 0; tgt = ins; sub(/^jmp[[:space:]]+/, "", tgt); sub(/ .*/, "", tgt); next }
             print
         }
         END { if (held != "") print held }' |

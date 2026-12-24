@@ -1,0 +1,180 @@
+package nativegen
+
+const AO_SMALL_MAX := 4
+const AO_BIG_MIN := 24
+const AO_BIG_MAX := 160
+
+func ao_weight(op: int): int:
+    if op == M_IMUL_RR or op == M_IMUL_RRI or op == M_MULHI:
+        ret 4
+    end
+    if op == M_DIV:
+        ret 21
+    end
+    ret op == M_CALL or op == M_CALLR ? 11 : 1
+end
+
+func ao_span(g &: Ng, lpos &: Vector<int>, lo: int, hi: int, real &: int): bool:
+    mut i := lo
+    until i < hi:
+        op := g.mc.op[i]
+        if op == M_JMP or op == M_JCC:
+            t := g.mc.tgt[i]
+            if t >= lpos.Len() or (lpos[t] >= lo and lpos[t] < i):
+                ret false
+            end
+        end
+        if op != M_NOP and op != M_COPY and op != M_LABEL:
+            real += ao_weight(op)
+        end
+        i++
+    end
+    ret true
+end
+
+func ao_ends(g &: Ng, lo: int, hi: int): bool:
+    mut i := hi - 1
+    until i >= lo and (g.mc.op[i] == M_NOP or g.mc.op[i] == M_COPY):
+        i--
+    end
+    ret i >= lo and (g.mc.op[i] == M_JMP or g.mc.op[i] == M_RET or g.mc.op[i] == M_UD2)
+end
+
+func ao_small(g &: Ng, sl: int, jm &: int): bool:
+    n := g.mc.op.Len()
+    mut real := 0
+    mut i := sl + 1
+    until i < n:
+        op := g.mc.op[i]
+        if op == M_JMP:
+            jm = i
+            ret real <= AO_SMALL_MAX
+        end
+        if op == M_LABEL or op == M_JCC or op == M_CALL or op == M_CALLR or op == M_RET or
+            op == M_UD2 or op == M_DIV:
+            ret false
+        end
+        if op != M_NOP and op != M_COPY:
+            real++
+        end
+        i++
+    end
+    ret false
+end
+
+func ao_last(g &: Ng, lo: int, hi: int): int:
+    mut i := hi - 1
+    until i > lo and (g.mc.op[i] == M_NOP or g.mc.op[i] == M_COPY):
+        i--
+    end
+    ret i
+end
+
+func ao_falls(g &: Ng, lpos &: Vector<int>, i: int, sl: int): bool:
+    lj := ao_last(g, i, sl)
+    if lj <= i or g.mc.op[lj] != M_JMP or g.mc.tgt[lj] >= lpos.Len():
+        ret false
+    end
+    x := lpos[g.mc.tgt[lj]]
+    if x <= sl:
+        ret false
+    end
+    mut real := 0
+    repeat sl + 1 to x in k:
+        if k == x:
+            break
+        end
+        op := g.mc.op[k]
+        if op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR or op == M_RET or
+            op == M_UD2 or op == M_DIV:
+            ret false
+        end
+        if op != M_NOP and op != M_COPY and op != M_LABEL:
+            real++
+        end
+    end
+    mut big := 0
+    ret real <= AO_SMALL_MAX and ao_span(
+        g, lpos, i + 1, sl, big
+    ) and big >= AO_BIG_MIN and big <= AO_BIG_MAX
+end
+
+func arms_out(g &: Ng):
+    n := g.mc.op.Len()
+    if not ao_ends(g, 0, n):
+        ret
+    end
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    mut inl := Vector {} as Vector<int>
+    jump_refs(g, refs, lpos)
+    mc_loops(g, lpos, inl)
+    mut ord := Vector {} as Vector<int>
+    mut out := Vector {} as Vector<int>
+    mut i := 0
+    until i < n:
+        ord.Push(i)
+        if g.mc.op[i] != M_JCC or inl[i] < 1 or g.mc.tgt[i] >= lpos.Len():
+            i++
+            continue
+        end
+        sl := lpos[g.mc.tgt[i]]
+        if sl > i + 1 and inl[sl] >= 1 and ao_falls(g, lpos, i, sl):
+            lb2 := new_label(g)
+            out.Push(e_label(g, lb2))
+            repeat i + 1 to sl - 1 in a2:
+                out.Push(a2)
+            end
+            g.mc.cc[i] = inv_cc(g.mc.cc[i])
+            g.mc.tgt[i] = lb2
+            i = sl
+            continue
+        end
+        mut jm := -1
+        if sl <= i or not ao_ends(g, i + 1, sl) or not ao_small(g, sl, jm) or
+            g.mc.tgt[jm] >= lpos.Len():
+            i++
+            continue
+        end
+        nl := lpos[g.mc.tgt[jm]]
+        mut big := 0
+        if nl <= jm or inl[nl] < 1 or not ao_span(g, lpos, i + 1, sl, big) or
+            not ao_span(g, lpos, jm + 1, nl, big) or big < AO_BIG_MIN or big > AO_BIG_MAX:
+            i++
+            continue
+        end
+        lbl := new_label(g)
+        out.Push(e_label(g, lbl))
+        repeat i + 1 to sl - 1 in a:
+            out.Push(a)
+        end
+        if jm + 1 < nl:
+            repeat jm + 1 to nl - 1 in b:
+                out.Push(b)
+            end
+        end
+        back := mi_new(g, M_JMP, 0)
+        g.mc.tgt[back] = g.mc.tgt[jm]
+        g.mc.loc[back] = g.mc.loc[jm]
+        out.Push(back)
+        g.mc.cc[i] = inv_cc(g.mc.cc[i])
+        g.mc.tgt[i] = lbl
+        repeat sl to jm - 1 in c:
+            ord.Push(c)
+        end
+        i = nl
+    end
+    if out.Len() > 0:
+        g.mc_cold = ord.Len()
+        each o in out:
+            ord.Push(o)
+        end
+        mc_permute(g, ord)
+        peephole_jumps(g)
+    end
+    refs.Free()
+    lpos.Free()
+    inl.Free()
+    ord.Free()
+    out.Free()
+end

@@ -399,6 +399,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
 - Page builds do less work: messages, reserved script names and member aliases are found through an index, the syntax tree is no longer copied node by node for every std module, and the key of std is remembered while the size and time of its files are the same. Persian pages and pages that use `gui.ui` gain most.
 - `salam serve --render` builds the server again in less time on Linux and macOS: the step that passes large values by address is done once for the std functions, not on every save. Temporaries of that step are numbered per function, so the second build of a new project finds more std objects in the cache.
 - Salam libc on x86-64 copies up to 32 bytes without saving any registers: the loop for longer copies is a function of its own.

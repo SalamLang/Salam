@@ -388,7 +388,10 @@ batch that adds them.
 The language server shows the same errors, including those in `.sql` files,
 which are checked again when a `.salam` file is edited or saved. It reads the
 `.sql` files from disk, so unsaved changes in them are not seen. A query is not
-renamed by the editor: change its `-- name:` line and then the calls.
+renamed by the editor: change its `-- name:` line and then the calls. The
+editor also refuses a field rename that would leave the project not building,
+which includes a stored field without `@db`, because its column would change.
+Write such a rename by hand, with `was(...)` and `salam migrate diff`.
 
 ## 8. Runtime
 

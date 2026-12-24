@@ -253,8 +253,21 @@ calls `FreeAll()` on its result: `query.Keys`, for example, returns borrowed tex
 
 In strict mode the compiler frees a local `Vector<str>` with its texts when the list starts
 empty, is given only new text and is otherwise just read. When it cannot, for example
-because an element is returned or the container is a `HashMap<str, str>`, the program must
-call `FreeAll()`, return the container or store it. Otherwise it is E345.
+because an element is returned, the program must call `FreeAll()`, return the container or
+store it. Otherwise it is E345.
+
+The list may also be filled by a function that takes it as `v &: Vector<str>`, when that
+function only pushes new text into it, reads it, or passes it on to another function of this
+kind.
+When it also gives the list literals or borrowed text, or empties it, the caller gets E345:
+put a `str.Clone()` of those into the list.
+
+A local `HashMap` with text keys, text values or both is freed with its texts in the same
+way, when it is filled with `Put()` only and otherwise read with `Get()`, `Has()`, `GetOr()` of a number,
+`Size()` or `each`. A map keeps the key it already has, so the compiler also frees the new
+key of a second `Put()` with the same key, and the value it replaces. After `Remove()` or
+`Clear()`, or when a literal is put next to new text, it is E345. `FreeAll()` is no way out
+for a map with numbers, because it would free the numbers as pointers.
 
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
@@ -322,9 +335,11 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside structs, in a map whose values are not text, in a container that
-  another function fills through `&:`, and in lists from `std` functions that the compiler
-  does not know, unless the ordinary ownership checks find the leak;
+- text (`str`) inside structs, in a map whose values are containers or structs, in a map
+  that another function fills through `&:`, and in lists from `std` functions that
+  the compiler does not know, unless the ordinary ownership checks find the leak;
+- the new key and the replaced value of a second `Put()` with the same key, in a map that the
+  program frees itself with `FreeAll()`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and

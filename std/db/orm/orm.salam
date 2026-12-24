@@ -409,6 +409,75 @@ func _failure(kind: str, message: str): Error:
     ret Error.New(what, message).OwnMessage()
 end
 
+func _scaled(text: str): i64:
+    mut v := 0 as i64
+    repeat text.Len() in i:
+        if text[i] >= '0' and text[i] <= '9':
+            v = v * 10 + ((text[i] as int) - 48) as i64
+        end
+    end
+    ret text.Len() > 0 and text[0] == '-' ? -v : v
+end
+
+func _unscaled(text: str, scale: int, out &: str): bool:
+    n := text.Len()
+    minus := n > 0 and text[0] == '-'
+    first := minus ? 1 : 0
+    if n <= first or n - first > 19:
+        ret false
+    end
+    repeat n - first in i:
+        if text[first + i] < '0' or text[first + i] > '9':
+            ret false
+        end
+    end
+    mut made := str.NewBuilder()
+    if minus:
+        str.BufAppendChar(made, 45)
+    end
+    digits := n - first
+    if digits <= scale:
+        str.BufAppendChar(made, 48)
+        if scale > 0:
+            str.BufAppendChar(made, 46)
+        end
+        repeat scale - digits:
+            str.BufAppendChar(made, 48)
+        end
+    end
+    repeat digits in i:
+        if i > 0 and i == digits - scale:
+            str.BufAppendChar(made, 46)
+        end
+        str.BufAppendChar(made, text[first + i] as int)
+    end
+    out = str.BufStr(made)
+    str.BufFree(made)
+    ret true
+end
+
+func _not_decimal(column: str, precision: int, scale: int): Error:
+    message := column + " holds a value that is not a decimal(" + str.FromInt(precision) + "," +
+        str.FromInt(scale) + ")"
+    ret Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+end
+
+func _parse_uint(text: str, out &: u64): bool:
+    mut v := 0 as u64
+    repeat text.Len() in i:
+        if text[i] < '0' or text[i] > '9':
+            ret false
+        end
+        digit := ((text[i] as int) - 48) as u64
+        if v > (1844674407370955161 as u64) or (v == (1844674407370955161 as u64) and digit > (5 as u64)):
+            ret false
+        end
+        v = v * (10 as u64) + digit
+    end
+    out = v
+    ret text.Len() > 0
+end
+
 @en "NewPool"
 @fa "استخر تازه"
 pub func NewPool(limit: int, open: func () dyn db.BoundConnection): Pool:
@@ -604,4 +673,73 @@ pub func ReadTime(r: dyn db.Rows, col: int, column: str): time.DateTime throw:
         throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
     end
     ret time.DateTime { epoch = epoch }
+end
+
+@en "BindDecimal"
+@fa "افزودن اعشاری دقیق"
+pub func BindDecimal(a &: db.Args, value: str, precision: int, scale: int, scaled: bool) throw:
+    if precision > 0 and not core._vt_decimal(value, precision, scale):
+        message := "'" + value + "' is not a decimal(" + str.FromInt(precision) + "," +
+            str.FromInt(scale) + ")"
+        throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+    end
+    if scaled:
+        sql.AddInt(a, _scaled(value))
+        ret
+    end
+    sql.AddDecimal(a, value)
+    if a.kinds.Get(a.kinds.Len() - 1) == 3:
+        message := "'" + value + "' is not a number"
+        throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+    end
+end
+
+@en "ReadDecimal"
+@fa "خواندن اعشاری دقیق"
+pub func ReadDecimal(
+    r: dyn db.Rows, col: int, precision: int, scale: int, scaled: bool, column: str
+): str throw:
+    if r.IsNull(col):
+        throw _not_decimal(column, precision, scale)
+    end
+    mut text := r.Text(col)
+    if scaled:
+        mut made := ""
+        ok := _unscaled(text, scale, made)
+        mem.Free(text as void*)
+        if not ok:
+            throw _not_decimal(column, precision, scale)
+        end
+        text = made
+    end
+    if not core._vt_decimal(text, precision, scale):
+        mem.Free(text as void*)
+        throw _not_decimal(column, precision, scale)
+    end
+    ret db.HeldText(text, false)
+end
+
+@en "BindUint"
+@fa "افزودن طبیعی۶۴"
+pub func BindUint(a &: db.Args, value: u64):
+    text := conv.FormatUint(value)
+    sql.AddDecimal(a, text)
+    mem.Free(text as void*)
+end
+
+@en "ReadUint"
+@fa "خواندن طبیعی۶۴"
+pub func ReadUint(r: dyn db.Rows, col: int, column: str): u64 throw:
+    mut out := 0 as u64
+    mut read := false
+    if not r.IsNull(col):
+        text := r.Text(col)
+        read = _parse_uint(text, out)
+        mem.Free(text as void*)
+    end
+    if not read:
+        message := column + " holds a value that is not a u64"
+        throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+    end
+    ret out
 end

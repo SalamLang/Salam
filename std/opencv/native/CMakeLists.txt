@@ -1,9 +1,8 @@
 # Salam Programming Language (2018-2026) - std/opencv native shim build
 #
-# Builds libsalam_opencv_shim (the library std/opencv/opencv.salam's
-# `link dynamic "salam_opencv_shim"` expects to find). See BUILD.md for the
-# full walkthrough, including how to make the result discoverable by
-# `salam build`/`salam run`.
+# Builds libsalam_opencv_shim, the library std/opencv loads at runtime.
+# Programs look for it in $SALAM_OPENCV_SHIM, then next to their own
+# executable, then on the system library path.
 #
 #   cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
 #   cmake --build native/build --config Release
@@ -24,10 +23,7 @@ add_library(salam_opencv_shim SHARED opencv_shim.cpp)
 target_link_libraries(salam_opencv_shim PRIVATE ${OpenCV_LIBS})
 target_include_directories(salam_opencv_shim PRIVATE ${OpenCV_INCLUDE_DIRS})
 
-# A static variant, for embedding into a single binary instead of shipping
-# a shared library alongside it (matches the `link static "..."` path in
-# opencv.salam if you switch to it - see BUILD.md's "static instead of
-# dynamic" note).
+# A static variant, for linking the shim into another native library.
 add_library(salam_opencv_shim_static STATIC opencv_shim.cpp)
 target_link_libraries(salam_opencv_shim_static PRIVATE ${OpenCV_LIBS})
 target_include_directories(salam_opencv_shim_static PRIVATE ${OpenCV_INCLUDE_DIRS})

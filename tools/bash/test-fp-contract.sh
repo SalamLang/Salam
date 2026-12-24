@@ -83,3 +83,35 @@ for backend in c native llvm; do
         cat build.txt
     fi
 done
+
+cat >last.salam <<'SRC'
+import ai.tensor
+
+noinline func mine(p: f32*, q: f32*, n: int): f32:
+    mut s := 0.0 as f32
+    repeat n in i: s += p[i] * q[i] end
+    ret s
+end
+
+func main:
+    mut a := tensor.Zeros2(1, 2)
+    mut b := tensor.Zeros2(2, 1)
+    x := 1.000244140625 as f32
+    a.data[0] = -(x * x)
+    b.data[0] = 1.0 as f32
+    a.data[1] = x
+    b.data[1] = x
+    mut c := tensor.MatMul(a, b)
+    println (c.data[0] as f64) != 0.0
+    println (mine(a.data.data, b.data.data, 2) as f64) != 0.0
+    tensor.Free(a)
+    tensor.Free(b)
+    tensor.Free(c)
+end
+SRC
+
+want=false
+case "$(uname -m)" in arm64 | aarch64) want=true ;; esac
+"$salam" build last.salam --backend=native --release --output=last --log-level=error >build.txt 2>&1 || cat build.txt
+got=$(./last | paste -s -d ' ' -)
+if [ "$got" = "$want false" ]; then echo "native fuses ai.tensor on arm64 only"; else echo "native rounding: $got"; fi

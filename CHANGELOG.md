@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
 - `db.mongodb` field level encryption can keep the master key in AWS KMS: give `aws` in the providers and create data keys with `kmsProvider` `aws`. Tested against a stand-in that checks the request signatures, not against AWS.
 - `salam init --type=api --db=sqlite` writes a starter whose `store/` keeps the users in SQLite through `db.orm` (`orm.Pool`, `orm.Page`, `orm.Insert`, `orm.Get`, `orm.Delete`), with `database_url` in `Config`, `DATABASE_URL` in the Dockerfile, `fly.toml` and systemd unit, and `*.db` in `.gitignore`. The default starter is unchanged and still needs no database. Every starter now has `[db]` with `dialect = "sqlite"` and a stored `User` model, so the build checks it against `migrations/001_users.sql`.
 - `db.mongodb` logs in with Kerberos (`authMechanism=GSSAPI`) on Linux through the new `db.mongodb.kerberos` package, which loads the system's MIT Kerberos library: a ticket or a password, `SERVICE_NAME`, `SERVICE_HOST` and `SERVICE_REALM`, and a client pool. Tested against an MIT KDC with a stand-in server, not against MongoDB Enterprise.
@@ -426,6 +427,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.
 - W361 now also warns when `routes/`, `services/`, `lib/`, `main.salam` or `config.salam` of an API project import `queries` (Persian `پرسمان ها`).

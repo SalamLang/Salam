@@ -18,7 +18,9 @@ import pool
 
 const _EW_CHUNK := 65536
 const _EW_MIN := 262144
+const _EW_MIN_LIGHT := 2097152
 const _GM_MIN_FLOPS := 32000000.0
+const _BM_MIN_FLOPS := 8000000.0
 
 mut _tsr_threads := 0
 mut _par_busy := mem.MustAllocateZeroed(8 as u64) as i64*
@@ -86,8 +88,12 @@ func _par_release():
     atomic_store(_par_busy, 0 as i64)
 end
 
+func _ew_light(op: int): bool:
+    ret op == _U_RELU or op == _U_SQRT or op == _U_ABS or op == _U_SQUARE or op == _U_NEG
+end
+
 func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
-    if n < _EW_MIN or Threads() <= 1 or not _par_claim():
+    if n < _EW_MIN_LIGHT or Threads() <= 1 or not _par_claim():
         _k_same(pa, pb, pr, n, op)
         ret
     end
@@ -102,7 +108,8 @@ func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
 end
 
 func _par_map(pa: f32*, pr: f32*, n: int, op: int):
-    if n < _EW_MIN or Threads() <= 1 or not _par_claim():
+    least := _ew_light(op) ? _EW_MIN_LIGHT : _EW_MIN
+    if n < least or Threads() <= 1 or not _par_claim():
         _u_range(pa, pr, n, op)
         ret
     end
@@ -140,7 +147,9 @@ end
 
 func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: int):
     t := Threads()
-    if t <= 1 or b < 2 or b < t or _blas_wants(n, kn, m) or not _par_claim():
+    flops := 2.0 * (b as f64) * (n as f64) * (kn as f64) * (m as f64)
+    small := flops < _BM_MIN_FLOPS
+    if t <= 1 or b < 2 or b < t or small or _blas_wants(n, kn, m) or not _par_claim():
         repeat b in i:
             _par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn, m)
         end

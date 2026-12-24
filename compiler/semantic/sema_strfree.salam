@@ -13,12 +13,15 @@ pub const SF_MARK_MAP := "__own_free_map"
 pub const SF_MARK_LAM := "__own_free_lam"
 pub const SF_MARK_SPLIT := "__own_free_split"
 pub const SF_MARK_MAP_TEXT := "__own_free_map_text"
+pub const SF_MARK_ITEMS := "__own_free_items"
 pub const SF_MAP_GUARD := "__own_map_guard"
 const SF_MAP_HELP := "the compiler frees a local map with its texts when the map is only filled with Put() and read: leave out Free(), Remove() and Clear(), put a str.Clone() of literals and borrowed text into it, and copy a text that has to outlive the map"
+const SF_ITEMS_HELP := "the compiler frees a local list of structs with its texts when every Push() builds the struct in place from new text or literals, and the list is only read: leave out Free(), put a str.Clone() of borrowed text into the struct, and copy a text that has to outlive the list"
 const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
 const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
 mut g_sf_refs := Vector {} as Vector<str>
+mut g_sf_structs := Vector {} as Vector<int>
 
 pub struct SfScan:
     pub owned: bool = false
@@ -41,6 +44,7 @@ pub struct SfCand:
     pub ok: bool = true
     pub kind: int = 0
     pub text: int = 0
+    pub items: str = ""
     pub acc: bool = false
     pub keep: bool = false
     pub fresh: bool = false
@@ -2518,9 +2522,12 @@ func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand):
         mark = c.text != 0 ? SF_MARK_MAP_TEXT : SF_MARK_MAP
     else c.kind == 4:
         mark = SF_MARK_SPLIT
+    else c.kind == 5:
+        mark = SF_MARK_ITEMS
     end
     ev.name = mark
     ev.op = c.text
+    ev.value_str = c.items
     ev.synthetic = true
     ev.a = idn
     ev.b = 0
@@ -2629,6 +2636,9 @@ func sf_free_if(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
         mv.name = SF_MARK_VEC
     else c.kind == 2:
         mv.name = SF_MARK_MAP
+    else c.kind == 5:
+        mv.name = SF_MARK_ITEMS
+        mv.value_str = c.items
     end
     mv.a = idn
     at.Put(a, mk, mv)
@@ -3818,6 +3828,117 @@ func sf_free_all_proof(s &: Sema, a &: at.Ast, fnid: int, sc: SfScan, name: str)
     serr_help(s, VF_RAW_CODE, span_of(a, sc.every), msg, help)
 end
 
+// The text a pushed struct brings along: a literal with new text in a
+// field, a local that holds one, or the result of a function that builds one.
+func sf_item_brings(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int): bool:
+    if e == 0 or depth > 3:
+        ret false
+    end
+    k := at.KindOf(a, e)
+    if k == at.AST_CAST:
+        ret sf_item_brings(s, a, pm, body, at.At(a, e).a, depth + 1)
+    end
+    if k == at.AST_TERNARY:
+        ret sf_item_brings(s, a, pm, body, at.At(a, e).b, depth + 1) or
+            sf_item_brings(s, a, pm, body, at.At(a, e).c, depth + 1)
+    end
+    if k == at.AST_IDENTIFIER:
+        mut decls := Vector {} as Vector<int>
+        su_decls_named(a, body, at.At(a, e).name, decls)
+        mut hit := false
+        each d in decls:
+            if su_in_scope(a, pm, d, e) and sf_item_brings(s, a, pm, body, at.At(a, d).a, depth + 1):
+                hit = true
+            end
+        end
+        decls.Free()
+        ret hit
+    end
+    if k == at.AST_STRUCT_LIT:
+        repeat at.ChildCount(a, e) in i:
+            v := at.At(a, at.Child(a, e, i)).a
+            if v != 0 and str.Equals(at.At(a, v).type_str, "str") and
+                (sf_put_owned(s, a, body, pm, v) or sf_item_brings(s, a, pm, body, v, depth + 1)):
+                ret true
+            end
+        end
+    end
+    if str.Equals(at.At(a, e).type_str, "str"):
+        ret sf_owned_expr(s, a, body, e, 0)
+    end
+    own := su_own_fields_expr(s, a, e)
+    ret str.Len(own) > 0 and not str.Equals(own, "*")
+end
+
+func sf_items_bring(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, d: int): bool:
+    if str.Len(sf_call_items(s, a, at.At(a, d).a)) > 0:
+        ret true
+    end
+    elem := copy_vec_elem(s, at.At(a, at.At(a, d).a).sema_type)
+    if elem < 0 or ty_at(s, elem).kind != TY_STRUCT:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, su_parent(pm, d), at.At(a, d).name, refs)
+    mut brings := false
+    each r in refs:
+        call := sf_recv_call(a, pm, r)
+        key := call == 0 ? "" : su_method_key(at.At(a, at.At(a, call).a).name)
+        if str.Equals(key, "push"):
+            brings = brings or sf_item_brings(s, a, pm, body, sf_call_child(a, call, 0), 0)
+        else str.Equals(key, "insert") or str.Equals(key, "set"):
+            brings = brings or sf_item_brings(s, a, pm, body, sf_call_child(a, call, 1), 0)
+        end
+    end
+    refs.Free()
+    ret brings
+end
+
+func sf_report_items(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, d: int):
+    init := at.At(a, d).a
+    name := at.At(a, d).name
+    if g_sm_strict == 0 or (not sf_empty_lit(a, init) and str.Len(sf_call_items(s, a, init)) == 0) or
+        has_marker(a, fnid, "trusted") or su_in_lambda(a, pm, d):
+        ret
+    end
+    elem := copy_vec_elem(s, at.At(a, init).sema_type)
+    if str.Len(sf_call_items(s, a, init)) == 0 and (elem < 0 or ty_at(s, elem).kind != TY_STRUCT):
+        ret
+    end
+    brings := sf_items_bring(s, a, pm, body, d)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, su_parent(pm, d), name, refs)
+    mut shallow := false
+    each r in refs:
+        call := sf_recv_call(a, pm, r)
+        shallow = shallow or (call != 0 and str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "free"))
+    end
+    refs.Clear()
+    if brings and not shallow:
+        su_collect_kind(a, su_parent(pm, d), at.AST_EXPR_STMT, refs)
+        each st in refs:
+            mark := at.At(a, st)
+            shallow = shallow or (mark.synthetic and mark.a != 0 and at.KindOf(a, mark.a) == at.AST_IDENTIFIER and
+                str.Equals(at.At(a, mark.a).name, name) and not str.Equals(mark.name, SF_MARK_ITEMS))
+        end
+    end
+    refs.Free()
+    if not brings or not shallow:
+        ret
+    end
+    msg := co.Format1(
+        i18.Tr(
+            "'%s' holds structs with texts of their own, but only the backing array is freed, so the texts are never freed"
+        ),
+        co.ArgStr(str.StartsWith(name, "__") ? i18.Tr("this list") : name)
+    )
+    if g_sm_leak_strict and g_sm_strict != 2:
+        serr_help(s, 345, span_of(a, d), msg, i18.Tr(SF_ITEMS_HELP))
+    else:
+        swarn_help(s, 344, span_of(a, d), msg, i18.Tr(SF_ITEMS_HELP))
+    end
+end
+
 func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
         ret
@@ -4184,6 +4305,759 @@ func sf_name_keys(s &: Sema, a &: at.Ast, body: int):
     blocks.Free()
 end
 
+func sf_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: int): bool:
+    p := su_parent(pm, e)
+    if p == 0 or depth > 3 or at.At(a, e).ref_arg or at.At(a, e).ref_arg_ptr or su_in_lambda(a, pm, e):
+        ret false
+    end
+    if at.KindOf(a, p) == at.AST_VAR_DECL and at.At(a, p).a == e:
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, su_parent(pm, p), at.At(a, p).name, refs)
+        mut ok := true
+        each r in refs:
+            if not sf_item_read(s, a, pm, r, depth + 1):
+                ok = false
+                break
+            end
+        end
+        refs.Free()
+        ret ok
+    end
+    if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != e:
+        ret sf_item_param(s, a, p, e, false, depth)
+    end
+    if at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != e:
+        ret false
+    end
+    q := su_parent(pm, p)
+    if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+        ret sf_item_method(s, a, q, depth)
+    end
+    if q == 0 or (at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p) or
+        (at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p):
+        ret false
+    end
+    if str.Equals(at.At(a, p).type_str, "str"):
+        ret sf_elem_ok(s, a, pm, p, 0)
+    end
+    ret su_prim_ts(at.At(a, p).type_str) and not at.At(a, p).ref_arg and not at.At(a, p).ref_arg_ptr and
+        at.KindOf(a, q) != at.AST_INCDEC
+end
+
+func sf_item_body(s &: Sema, a &: at.Ast, d: int, depth: int): bool:
+    fi := su_fn_idx(s, d)
+    ret depth <= 3 and fi >= 0 and not at.At(a, d).is_extern and
+        not at.At(a, d).is_server and at.At(a, d).a != 0
+end
+
+// A method of the struct that only reads its fields.
+func sf_item_method(s &: Sema, a &: at.Ast, call: int, depth: int): bool:
+    d := su_call_decl(s, call)
+    if not sf_item_body(s, a, d, depth):
+        ret false
+    end
+    mut owns := Vector {} as Vector<int>
+    mut cpm := HashMap {} as HashMap<int, int>
+    su_collect_kind(a, at.At(a, d).a, at.AST_THIS, owns)
+    su_par_build(a, at.At(a, d).a, 0, cpm)
+    mut ok := true
+    each one in owns:
+        ok = ok and sf_item_read(s, a, cpm, one, depth + 1)
+    end
+    cpm.Free()
+    owns.Free()
+    ret ok
+end
+
+func sf_item_fields(s &: Sema, t: int, names &: Vector<str>): bool:
+    if t < 0 or ty_at(s, t).kind != TY_STRUCT or ty_at(s, t).decl == 0:
+        ret false
+    end
+    sym := sym_at(s, ty_at(s, t).decl)
+    if sym.kind != SYM_STRUCT:
+        ret false
+    end
+    fields := scope_at(s, sym.members).symbols
+    repeat fields.Len() in i:
+        fv := sym_at(s, fields.Get(i))
+        if fv.kind != SYM_FIELD:
+            continue
+        end
+        if ty_at(s, fv.ty).kind == TY_STR:
+            names.Push(fv.name)
+        else not type_is_numeric(s, fv.ty) and ty_at(s, fv.ty).kind != TY_BOOL:
+            ret false
+        end
+    end
+    ret names.Len() > 0
+end
+
+// The text fields that a local 'Vector<P>' owns, joined with ',', or ""
+// when that is not proven. Each Push has to build its struct in place.
+// 'away' is 1 when the list may be returned and 2 when it may be moved.
+// A literal in a field that gets new text elsewhere is copied.
+func sf_items(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c: SfCand, away: int): str:
+    if g_sm_strict == 0 or c.kind != 1 or c.dup or c.blank or pkg_in_stdlib(s.file) or
+        sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret ""
+    end
+    mut lits := Vector {} as Vector<int>
+    out := sf_item_list(s, a, pm, c.home, c.decl, away, lits)
+    sf_copy_lits(s, a, lits)
+    lits.Free()
+    ret out
+end
+
+func sf_item_names(items: str): str:
+    cut := str.IndexOf(items, "|")
+    ret cut < 0 ? items : str.Substr(items, 0, cut)
+end
+
+func sf_copy_lits(s &: Sema, a &: at.Ast, lits: Vector<int>):
+    each l in lits:
+        mut fv := at.Get(a, l)
+        fv.a = sf_dup(s, a, fv.a)
+        at.Put(a, l, fv)
+    end
+end
+
+func sf_call_items(s &: Sema, a &: at.Ast, e: int): str:
+    if e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        ret sf_call_items(s, a, at.At(a, e).a)
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL:
+        ret ""
+    end
+    fi := su_fn_idx(s, su_call_decl(s, e))
+    ret fi >= 0 and fi < s.sum_items.Len() ? s.sum_items.Get(fi) : ""
+end
+
+func sf_item_list(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, home: int, decl: int, away: int, lits &: Vector<int>
+): str:
+    init := at.At(a, decl).a
+    from := sf_call_items(s, a, init)
+    if (not sf_empty_lit(a, init) and str.Len(from) == 0) or str.Equals(from, "?"):
+        ret ""
+    end
+    elem := copy_vec_elem(s, at.At(a, init).sema_type)
+    mut names := Vector {} as Vector<str>
+    mut refs := Vector {} as Vector<int>
+    mut seen := Vector {} as Vector<int>
+    mut news := Vector {} as Vector<int>
+    mut consts := Vector {} as Vector<int>
+    mut ok := str.Len(from) > 0 or sf_item_fields(s, elem, names)
+    if ok:
+        su_collect_refs(a, home, at.At(a, decl).name, refs)
+    end
+    repeat names.Len():
+        news.Push(0)
+        consts.Push(0)
+    end
+    mut pushes := 0
+    each r in refs:
+        call := sf_recv_call(a, pm, r)
+        if call != 0 and str.Len(from) == 0 and not su_in_lambda(a, pm, r) and
+            str.Equals(su_method_key(at.At(a, at.At(a, call).a).name), "push"):
+            pushes++
+            ok = sf_item_new(s, a, pm, home, sf_call_child(a, call, 0), names, news, consts, seen)
+        else not (away > 0 and at.KindOf(a, su_parent(pm, r)) == at.AST_RETURN) and
+            not (away == 2 and call == 0 and su_classify(s, a, pm, r) != SU_READ):
+            ok = sf_items_read(s, a, pm, r, 0)
+        end
+        if not ok:
+            break
+        end
+    end
+    mut out := ""
+    repeat names.Len() in i:
+        n := news.GetOr(i, 0)
+        if n > 0 and n + consts.GetOr(i, 0) != pushes:
+            ok = false
+        else n > 0:
+            out = str.Len(out) > 0 ? out + "," + names.Get(i) : names.Get(i) + ""
+        end
+    end
+    if not ok:
+        out = ""
+    end
+    each l in seen:
+        if su_fields_has(out, at.At(a, l).name):
+            lits.Push(l)
+        end
+    end
+    names.Free()
+    refs.Free()
+    seen.Free()
+    news.Free()
+    consts.Free()
+    if ok and str.Len(from) > 0:
+        ret from
+    end
+    ret str.Len(out) > 0 ? out + "|" + type_to_string(s, elem) : ""
+end
+
+func sf_is_struct(s &: Sema, a &: at.Ast, e: int): bool:
+    if e == 0 or sf_cont_kind(at.At(a, e).type_str) != 0:
+        ret false
+    end
+    if at.KindOf(a, e) == at.AST_CALL:
+        ret str.Len(sf_call_items(s, a, e)) > 0
+    end
+    t := at.At(a, e).sema_type
+    ret t >= 0 and ty_at(s, t).kind == TY_STRUCT and ty_at(s, t).decl != 0
+end
+
+// The literal behind a returned struct: the literal itself, or the value of
+// a local that is only read before it is returned.
+func sf_ret_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret e
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    d := decls.Len() == 1 ? decls.GetOr(0, 0) : 0
+    decls.Clear()
+    if d != 0:
+        su_collect_refs(a, body, at.At(a, e).name, decls)
+    end
+    mut ok := d != 0
+    each r in decls:
+        ok = ok and (r == e or sf_item_read(s, a, pm, r, 0))
+    end
+    decls.Free()
+    ret ok ? at.At(a, d).a : 0
+end
+
+func sf_ret_struct(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, rets: Vector<int>, lits &: Vector<int>
+): str:
+    mut names := Vector {} as Vector<str>
+    mut news := Vector {} as Vector<int>
+    mut consts := Vector {} as Vector<int>
+    mut seen := Vector {} as Vector<int>
+    mut made := ""
+    each st in rets:
+        lit := su_in_lambda(a, pm, st) ? 0 : sf_ret_lit(s, a, pm, body, at.At(a, st).a)
+        if lit != 0 and names.Len() == 0 and at.KindOf(a, lit) == at.AST_STRUCT_LIT:
+            sf_text_fields(s, at.At(a, lit).sema_type, names)
+        else str.Len(made) == 0:
+            made = sf_call_items(s, a, lit) + ""
+        end
+    end
+    if names.Len() == 0 and str.Len(made) > 0:
+        news.Free()
+        consts.Free()
+        seen.Free()
+        names.Free()
+        ret rets.Len() == 1 ? made : "?"
+    end
+    repeat names.Len():
+        news.Push(0)
+        consts.Push(0)
+    end
+    mut count := 0
+    mut unsure := false
+    each st in rets:
+        e := at.At(a, st).a
+        if e == 0 or su_in_lambda(a, pm, st):
+            continue
+        end
+        count++
+        lit := sf_ret_lit(s, a, pm, body, e)
+        if not sf_item_new(s, a, pm, body, lit, names, news, consts, seen):
+            unsure = unsure or sf_item_brings(s, a, pm, body, e, 0)
+        end
+    end
+    mut out := ""
+    repeat names.Len() in i:
+        n := news.GetOr(i, 0)
+        if n > 0:
+            unsure = unsure or n + consts.GetOr(i, 0) != count
+            out = str.Len(out) > 0 ? out + "," + names.Get(i) : names.Get(i) + ""
+        end
+    end
+    each l in seen:
+        if not unsure and su_fields_has(out, at.At(a, l).name):
+            lits.Push(l)
+        end
+    end
+    names.Free()
+    news.Free()
+    consts.Free()
+    seen.Free()
+    if unsure:
+        ret "?"
+    end
+    ret str.Len(out) > 0 ? out + "|" + at.At(a, at.At(a, rets.GetOr(0, 0)).a).type_str : ""
+end
+
+func sf_text_fields(s &: Sema, t: int, names &: Vector<str>):
+    if t < 0 or ty_at(s, t).kind != TY_STRUCT or ty_at(s, t).decl == 0:
+        ret
+    end
+    fields := scope_at(s, sym_at(s, ty_at(s, t).decl).members).symbols
+    repeat fields.Len() in i:
+        fv := sym_at(s, fields.Get(i))
+        if fv.kind == SYM_FIELD and ty_at(s, fv.ty).kind == TY_STR:
+            names.Push(fv.name)
+        end
+    end
+end
+
+// The text fields that belong to a struct value: "?" when it brings text
+// and the fields are not known.
+func sf_struct_owned(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): str:
+    if not sf_is_struct(s, a, e):
+        ret ""
+    end
+    if at.KindOf(a, e) == at.AST_CALL:
+        ret sf_item_names(sf_call_items(s, a, e))
+    end
+    if at.KindOf(a, e) != at.AST_STRUCT_LIT:
+        ret ""
+    end
+    mut out := ""
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        v := at.At(a, f).a
+        if at.KindOf(a, f) == at.AST_FIELD_INIT and v != 0 and str.Equals(at.At(a, v).type_str, "str") and
+            sf_put_owned(s, a, body, pm, v):
+            out = str.Len(out) > 0 ? out + "," + at.At(a, f).name : at.At(a, f).name + ""
+        end
+    end
+    ret out
+end
+
+// Gives a struct that is built inside a call its own local, so that its
+// texts can be freed after the statement.
+func sf_struct_args(s &: Sema, a &: at.Ast, body: int, nid: int):
+    if nid == 0 or at.KindOf(a, nid) == at.AST_LAMBDA:
+        ret
+    end
+    if at.KindOf(a, nid) == at.AST_BLOCK:
+        mut j := at.ChildCount(a, nid)
+        until j > 0:
+            j--
+            st := at.Child(a, nid, j)
+            k := st == 0 ? 0 : at.KindOf(a, st)
+            if k == at.AST_EXPR_STMT or k == at.AST_VAR_DECL or k == at.AST_ASSIGN or
+                (k == at.AST_RETURN and at.At(a, st).a != 0 and su_prim_ts(at.At(a, at.At(a, st).a).type_str)):
+                j += sf_struct_arg(s, a, body, nid, j)
+            end
+        end
+    end
+    n := at.At(a, nid)
+    sf_struct_args(s, a, body, n.a)
+    sf_struct_args(s, a, body, n.b)
+    sf_struct_args(s, a, body, n.c)
+    sf_struct_args(s, a, body, n.d)
+    repeat at.ChildCount(a, nid) in i:
+        sf_struct_args(s, a, body, at.Child(a, nid, i))
+    end
+end
+
+// A list of structs with new texts that goes from one call into the next.
+func sf_items_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
+    ret e != 0 and at.KindOf(a, e) == at.AST_CALL and sf_cont_kind(at.At(a, e).type_str) == 1 and
+        not su_in_lambda(a, pm, e) and str.Len(sf_call_items(s, a, e)) > 0
+end
+
+// The struct with new text that a method is called on in place, or 0.
+func sf_struct_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, call: int): int:
+    m := at.At(a, call).a
+    if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or su_in_lambda(a, pm, call):
+        ret 0
+    end
+    e := at.At(a, m).a
+    if e == 0 or not sf_is_struct(s, a, e):
+        ret 0
+    end
+    own := sf_struct_owned(s, a, pm, body, e)
+    ret str.Len(own) > 0 and not str.Equals(own, "?") ? e : 0
+end
+
+func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
+    st := at.Child(a, blk, idx)
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, st, at.AST_CALL, calls)
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut hit := 0
+    mut at_arg := 0
+    each call in calls:
+        recv := sf_struct_recv(s, a, pm, body, call)
+        if hit == 0 and recv != 0 and sf_item_method(s, a, call, 0) and sf_tmp_valid(s, a, pm, st, call):
+            hit = at.At(a, call).a
+            at_arg = -1
+        end
+        repeat at.ChildCount(a, call) in i:
+            e := at.Child(a, call, i)
+            if hit == 0 and e != 0 and not su_in_lambda(a, pm, e) and not at.At(a, e).ref_arg and
+                not at.At(a, e).ref_arg_ptr and sf_is_struct(s, a, e):
+                own := sf_struct_owned(s, a, pm, body, e)
+                if str.Len(own) > 0 and not str.Equals(own, "?") and sf_item_param(s, a, call, e, false, 0) and
+                    sf_tmp_valid(s, a, pm, st, e):
+                    hit = call
+                    at_arg = i
+                end
+            else hit == 0 and sf_items_arg(s, a, pm, e) and not str.Equals(sf_call_items(s, a, e), "?") and
+                sf_item_param(s, a, call, e, true, 0) and sf_tmp_valid(s, a, pm, st, e):
+                hit = call
+                at_arg = i
+            end
+        end
+    end
+    pm.Free()
+    calls.Free()
+    if hit == 0:
+        ret 0
+    end
+    e := at_arg < 0 ? at.At(a, hit).a : at.Child(a, hit, at_arg)
+    sp := span_of(a, e)
+    nm := co.Share("__arg" + str.FromInt(e as i64))
+    decl := ea_decl(a, nm, e, false, sp)
+    sf_typed(a, decl, at.At(a, e).type_str, at.At(a, e).sema_type)
+    idn := ea_ident(a, nm, sp)
+    sf_typed(a, idn, at.At(a, e).type_str, at.At(a, e).sema_type)
+    mut cv := at.Get(a, hit)
+    if at_arg < 0:
+        cv.a = idn
+    else:
+        cv.list.Set(at_arg, idn)
+    end
+    at.Put(a, hit, cv)
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(idx, decl)
+    at.Put(a, blk, bv)
+    ret 2
+end
+
+// Frees the new texts of a local struct that is only read.
+func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    g_sf_structs.Clear()
+    if g_sm_strict == 0 or pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret
+    end
+    sf_struct_args(s, a, body, body)
+    mut decls := Vector {} as Vector<int>
+    mut same := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    each d in decls:
+        blk := su_parent(pm, d)
+        init := at.At(a, d).a
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_lambda(a, pm, d) or not sf_is_struct(s, a, init):
+            continue
+        end
+        own := sf_struct_owned(s, a, pm, body, init)
+        name := at.At(a, d).name
+        if str.Len(own) == 0 or str.Equals(name, "_"):
+            continue
+        end
+        same.Clear()
+        refs.Clear()
+        su_decls_named(a, blk, name, same)
+        su_collect_refs(a, blk, name, refs)
+        mut ok := same.Len() == 1 and not str.Equals(own, "?") and refs.Len() > 0
+        mut lent := same.Len() != 1
+        mut other := false
+        each r in refs:
+            if sf_item_read(s, a, pm, r, 0):
+                continue
+            end
+            ok = false
+            p := su_parent(pm, r)
+            if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and
+                su_classify(s, a, pm, r) == SU_READ:
+                lent = true
+            else sf_struct_written(a, pm, body, r, own):
+                lent = true
+            else:
+                other = true
+            end
+        end
+        if ok:
+            g_sf_structs.Push(d)
+            sf_struct_frees(s, a, blk, d, own)
+        else str.Equals(own, "?") and not other and not has_marker(a, fnid, "trusted"):
+            sf_say_struct_mixed(s, a, d, name)
+        else lent and not other and not has_marker(a, fnid, "trusted"):
+            sf_say_struct(s, a, d, at.At(a, d).name)
+        end
+    end
+    if not has_marker(a, fnid, "trusted"):
+        sf_report_struct_args(s, a, pm, body)
+    end
+    pm.Free()
+    refs.Free()
+    same.Free()
+    decls.Free()
+end
+
+// 'p.name = x', where the field owns a text, or 'q = p' for a local 'q'.
+func sf_struct_written(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, own: str): bool:
+    p := su_parent(pm, r)
+    if p == 0 or su_in_lambda(a, pm, r):
+        ret false
+    end
+    if at.KindOf(a, p) == at.AST_MEMBER:
+        q := su_parent(pm, p)
+        ret q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p and
+            (str.Equals(own, "?") or su_fields_has(own, at.At(a, p).name))
+    end
+    if at.KindOf(a, p) != at.AST_ASSIGN:
+        ret false
+    end
+    dest := at.At(a, p).a
+    if dest == r:
+        ret true
+    end
+    if at.KindOf(a, dest) != at.AST_IDENTIFIER:
+        ret false
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, dest).name, decls)
+    known := decls.Len() > 0
+    decls.Free()
+    ret known
+end
+
+func sf_struct_frees(s &: Sema, a &: at.Ast, blk: int, d: int, own: str):
+    sp := span_of(a, d)
+    init := at.At(a, d).a
+    whole := ea_node(a, at.AST_MEMBER, sp)
+    mut wv := at.Get(a, whole)
+    wv.a = ea_ident(a, at.At(a, d).name, sp)
+    at.Put(a, whole, wv)
+    sf_typed(a, at.At(a, whole).a, at.At(a, init).type_str, at.At(a, init).sema_type)
+    parts := str.Split(own, ",")
+    each f in parts:
+        free := sf_obj_free(s, a, whole, at.At(a, d).name, co.Share(f + ""), sp)
+        df := ea_node(a, at.AST_DEFER, sp)
+        mut dv := at.Get(a, df)
+        dv.a = free
+        at.Put(a, df, dv)
+        mut bv := at.Get(a, blk)
+        mut pos := 0
+        repeat bv.list.Len() in i:
+            if bv.list.GetOr(i, 0) == d:
+                pos = i + 1
+            end
+        end
+        if pos >= bv.list.Len():
+            bv.list.Push(df)
+        else:
+            bv.list.Insert(pos, df)
+        end
+        at.Put(a, blk, bv)
+    end
+    parts.FreeAll()
+end
+
+func sf_report_struct_args(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int):
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_CALL, calls)
+    each call in calls:
+        recv := sf_struct_recv(s, a, pm, body, call)
+        if recv != 0:
+            sf_say_struct(s, a, recv, i18.Tr("this struct"))
+        end
+        repeat at.ChildCount(a, call) in i:
+            e := at.Child(a, call, i)
+            if e != 0 and sf_is_struct(s, a, e) and str.Len(sf_struct_owned(s, a, pm, body, e)) > 0 and
+                su_arg_effect(s, a, call, i + 1) == SU_READ:
+                sf_say_struct(s, a, e, i18.Tr("this struct"))
+            else sf_items_arg(s, a, pm, e) and su_arg_effect(s, a, call, i + 1) == SU_READ:
+                sf_say_struct(s, a, e, i18.Tr("this list"))
+            end
+        end
+    end
+    calls.Free()
+end
+
+func sf_say_struct_mixed(s &: Sema, a &: at.Ast, d: int, name: str):
+    msg := co.Format1(
+        i18.Tr("'%s' gets new text on some paths and borrowed text on others, so nobody can free it"),
+        co.ArgStr(name)
+    )
+    help := i18.Tr("put a str.Clone() of the borrowed text into the struct where it is built")
+    if g_sm_leak_strict and g_sm_strict != 2:
+        serr_help(s, 345, span_of(a, d), msg, help)
+    else:
+        swarn_help(s, 344, span_of(a, d), msg, help)
+    end
+end
+
+func sf_say_struct(s &: Sema, a &: at.Ast, d: int, name: str):
+    msg := co.Format1(
+        i18.Tr("'%s' holds new text, and the compiler cannot show that it is only read, so the text is never freed"),
+        co.ArgStr(name)
+    )
+    help := i18.Tr(
+        "copy a text that has to outlive the struct with str.Clone(), pass the struct to a function that only reads it, give a struct that is built inside a call its own local first, or store or return the struct"
+    )
+    if g_sm_leak_strict and g_sm_strict != 2:
+        serr_help(s, 345, span_of(a, d), msg, help)
+    else:
+        swarn_help(s, 344, span_of(a, d), msg, help)
+    end
+end
+
+// What a function that returns a list of structs hands over: the same text
+// as sf_items, "?" when the structs bring text and the owner is not proven,
+// or "" when there is nothing to free.
+func sf_ret_items(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, lits &: Vector<int>): str:
+    body := at.At(a, fnid).a
+    if body == 0 or at.KindOf(a, body) != at.AST_BLOCK:
+        ret ""
+    end
+    mut rets := Vector {} as Vector<int>
+    mut done := Vector {} as Vector<int>
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut out := ""
+    mut plain := false
+    mut single := false
+    each st in rets:
+        single = single or (not su_in_lambda(a, pm, st) and sf_is_struct(s, a, sf_ret_lit(s, a, pm, body, at.At(a, st).a)))
+    end
+    if single:
+        out = sf_ret_struct(s, a, pm, body, rets, lits)
+        rets.Free()
+        done.Free()
+        decls.Free()
+        ret out
+    end
+    each st in rets:
+        e := at.At(a, st).a
+        if e == 0 or su_in_lambda(a, pm, st) or not ow_is_vec(at.At(a, e).type_str) or sf_empty_lit(a, e):
+            continue
+        end
+        mut one := sf_call_items(s, a, e)
+        if at.KindOf(a, e) == at.AST_IDENTIFIER:
+            decls.Clear()
+            su_decls_named(a, body, at.At(a, e).name, decls)
+            d := decls.Len() == 1 ? decls.GetOr(0, 0) : 0
+            if d == 0 or has_marker(a, fnid, "leak"):
+                continue
+            end
+            if ow_has(done, d):
+                continue
+            end
+            done.Push(d)
+            one = sf_item_list(s, a, pm, su_parent(pm, d), d, 1, lits)
+            if str.Len(one) == 0 and sf_items_bring(s, a, pm, body, d):
+                one = "?"
+            end
+        end
+        if str.Len(one) == 0:
+            plain = true
+        else str.Len(out) > 0 and not str.Equals(out, one):
+            out = "?"
+        else:
+            out = one + ""
+        end
+    end
+    rets.Free()
+    done.Free()
+    decls.Free()
+    ret plain and str.Len(out) > 0 ? "?" : out
+end
+
+// A use of the list that only reads it, also in a function that gets it.
+func sf_items_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, depth: int): bool:
+    p := su_parent(pm, r)
+    if p == 0 or at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr or su_in_lambda(a, pm, r):
+        ret false
+    end
+    call := sf_recv_call(a, pm, r)
+    if call != 0:
+        key := su_method_key(at.At(a, at.At(a, call).a).name)
+        ret str.Equals(key, "len") or (str.Equals(key, "get") and sf_item_read(s, a, pm, call, depth))
+    end
+    if at.KindOf(a, p) == at.AST_INDEX and at.At(a, p).a == r:
+        ret sf_item_read(s, a, pm, p, depth)
+    end
+    ret at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and sf_item_param(s, a, p, r, true, depth)
+end
+
+func sf_item_param(s &: Sema, a &: at.Ast, call: int, r: int, list: bool, depth: int): bool:
+    d := su_call_decl(s, call)
+    if not sf_item_body(s, a, d, depth):
+        ret false
+    end
+    mut slot := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            slot = i
+        end
+    end
+    if slot < 0 or slot >= at.ChildCount(a, d) or at.KindOf(a, at.Child(a, d, slot)) != at.AST_PARAM or
+        at.At(a, at.Child(a, d, slot)).is_ref:
+        ret false
+    end
+    body := at.At(a, d).a
+    name := at.At(a, at.Child(a, d, slot)).name
+    mut decls := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    mut cpm := HashMap {} as HashMap<int, int>
+    su_decls_named(a, body, name, decls)
+    mut ok := decls.Len() == 0
+    if ok:
+        su_par_build(a, body, 0, cpm)
+        su_collect_refs(a, body, name, refs)
+    end
+    each one in refs:
+        if ok:
+            ok = list ? sf_items_read(s, a, cpm, one, depth + 1) : sf_item_read(s, a, cpm, one, depth + 1)
+        end
+    end
+    cpm.Free()
+    refs.Free()
+    decls.Free()
+    ret ok
+end
+
+func sf_item_new(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, names: Vector<str>,
+    news &: Vector<int>, consts &: Vector<int>, lits &: Vector<int>
+): bool:
+    made := sf_call_items(s, a, e)
+    if str.Len(made) > 0 and not str.Equals(made, "?"):
+        repeat names.Len() in m:
+            if su_fields_has(sf_item_names(made), names.Get(m)):
+                news.Set(m, news.Get(m) + 1)
+            end
+        end
+        ret true
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_STRUCT_LIT:
+        ret false
+    end
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        if at.KindOf(a, f) != at.AST_FIELD_INIT:
+            ret false
+        end
+        repeat names.Len() in k:
+            if not str.Equals(names.Get(k), at.At(a, f).name):
+                continue
+            end
+            v := at.At(a, f).a
+            if su_str_lit(a, v):
+                consts.Set(k, consts.Get(k) + 1)
+                lits.Push(f)
+            else sf_put_owned(s, a, body, pm, v):
+                news.Set(k, news.Get(k) + 1)
+            end
+        end
+    end
+    ret true
+end
+
 func sf_typed_name(a &: at.Ast, name: str, from: int, sp: co.SrcSpan): int:
     id := ea_ident(a, name, sp)
     sf_typed(a, id, at.At(a, from).type_str, at.At(a, from).sema_type)
@@ -4300,6 +5174,26 @@ func sf_fill_kind(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, c:
     ret c.kind
 end
 
+// Runs after sf_run, when the frees of the compiler are in place.
+func sf_report_item_lists(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    if g_sm_strict == 0 or pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    each d in decls:
+        dn := at.At(a, d)
+        if dn.a != 0 and (not dn.synthetic or str.Len(sf_call_items(s, a, dn.a)) > 0) and
+            sf_cont_kind(at.At(a, dn.a).type_str) == 1:
+            sf_report_items(s, a, pm, fnid, body, d)
+        end
+    end
+    pm.Free()
+    decls.Free()
+end
+
 func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak"):
         ret
@@ -4376,7 +5270,7 @@ func sf_report_owned_structs(s &: Sema, a &: at.Ast, body: int):
     repeat decls.Len() in di:
         d := decls.Get(di)
         init := at.At(a, d).a
-        if init == 0:
+        if init == 0 or ow_has(g_sf_structs, d):
             continue
         end
         mut fields := su_own_fields_expr(s, a, init)
@@ -5265,7 +6159,10 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 c.kind = 4
             else c.ok and moves == 0:
                 c.text = sf_map_text(s, a, pm, fnid, c, puts)
-                if c.text == 0:
+                c.items = sf_items(s, a, pm, fnid, c, 0)
+                if str.Len(c.items) > 0:
+                    c.kind = 5
+                else c.text == 0:
                     c.kind = sf_fill_kind(s, a, pm, fnid, c)
                 end
             end
@@ -5276,6 +6173,8 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 c.ok = false
             end
             if c.ok and moves > 0:
+                c.items = sf_items(s, a, pm, fnid, c, 2)
+                c.kind = str.Len(c.items) > 0 ? 5 : c.kind
                 c.drop = sf_drop_ok(a, c)
                 c.ok = c.drop
             end
@@ -5355,6 +6254,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     SuElemDup(s, a, fnid, body)
     sf_dup_joined(s, a, body)
     sf_wrap_chain(s, a, body)
+    SuSoft(g_sm_strict != 0)
+    sf_free_structs(s, a, fnid, body)
+    SuSoft(false)
     su_cache_begin()
     sf_report_discarded(s, a, body)
     SuSoft(g_sm_strict != 0 and not wide_is_js(s))
@@ -5371,6 +6273,9 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     SuSoft(false)
     su_cache_begin()
     sf_report_unfreed(s, a, fnid, body)
+    SuSoft(g_sm_strict != 0 and not wide_is_js(s))
+    sf_report_item_lists(s, a, fnid, body)
+    SuSoft(false)
     su_cache_end()
     mut lams := Vector {} as Vector<int>
     sf_lambdas(a, body, lams)

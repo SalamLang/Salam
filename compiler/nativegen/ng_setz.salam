@@ -389,3 +389,99 @@ func setcc_zero(g &: Ng):
     at.Free()
     ord.Free()
 end
+
+func fd_store(g &: Ng, i: int): bool:
+    ret g.mc.op[i] == M_STI and g.mc.sz[i] == 4 and g.mc.mk[i] == MK_FRAME and g.mc.mi[i] < 0
+end
+
+func fd_past(g &: Ng, i: int, k: int): bool:
+    op := g.mc.op[k]
+    if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR or op == M_RET or
+        op == M_UD2:
+        ret false
+    end
+    if g.mc.mk[k] == MK_NONE:
+        ret op == M_NOP or op == M_COPY or op == M_MOV_RR or op == M_MOV_RI
+    end
+    if op == M_LEA:
+        ret true
+    end
+    if (op != M_ST and op != M_FST and op != M_STI) or g.mc.mk[k] != MK_FRAME or g.mc.mi[k] >= 0:
+        ret false
+    end
+    if slot_loc(g, g.mc.mb[k]) != slot_loc(g, g.mc.mb[i]):
+        ret true
+    end
+    ret g.mc.md[k] + (g.mc.sz[k] as i64) <= g.mc.md[i] or g.mc.md[k] >= g.mc.md[i] + (4 as i64)
+end
+
+func fd_mate(g &: Ng, i: int): int:
+    mut j := i + 1
+    until j < g.mc.op.Len() and j < i + 12:
+        if fd_store(g, j) and slot_loc(g, g.mc.mb[j]) == slot_loc(g, g.mc.mb[i]):
+            gap := g.mc.md[j] - g.mc.md[i]
+            if gap == (4 as i64) or gap == (-4 as i64):
+                ret j
+            end
+        end
+        if not fd_past(g, i, j):
+            ret -1
+        end
+        j++
+    end
+    ret -1
+end
+
+func frame_duos(g &: Ng):
+    mut live := Vector {} as Vector<int>
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut known := 0
+    repeat g.mc.op.Len() in i:
+        if not fd_store(g, i):
+            continue
+        end
+        j := fd_mate(g, i)
+        if j < 0:
+            continue
+        end
+        low := g.mc.md[j] > g.mc.md[i] ? i : j
+        high := low == i ? j : i
+        both := (g.mc.imm[low] & (0xFFFFFFFF as i64)) | (g.mc.imm[high] << (32 as i64))
+        mb := g.mc.mb[low]
+        md := g.mc.md[low]
+        if not is_imm32(both):
+            if known == 0:
+                known = sz_live(g, live, uses, defs) ? 1 : 2
+            end
+            mut free := known == 1 and (live[j] & (1 << R11)) == 0
+            repeat j - i - 1 in k:
+                mi_regs(g, i + 1 + k, uses, defs)
+                if sf_has(uses, R11) or sf_has(defs, R11):
+                    free = false
+                end
+            end
+            if not free:
+                continue
+            end
+            g.mc.op[i] = M_MOV_RI
+            g.mc.sz[i] = 8
+            g.mc.mk[i] = MK_NONE
+            g.mc.r0[i] = R11
+            g.mc.imm[i] = both
+            g.mc.op[j] = M_ST
+            g.mc.r1[j] = R11
+            g.mc.imm[j] = 0 as i64
+        else:
+            g.mc.op[i] = M_NOP
+            g.mc.mk[i] = MK_NONE
+            g.mc.imm[j] = both
+        end
+        g.mc.sz[j] = 8
+        g.mc.mb[j] = mb
+        g.mc.md[j] = md
+    end
+    live.Free()
+    uses.Free()
+    defs.Free()
+end

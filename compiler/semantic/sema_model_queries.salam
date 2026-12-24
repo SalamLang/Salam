@@ -288,6 +288,9 @@ func queries_plain(kind: int, out &: CrudCol):
     else:
         out.base = TY_STR
         out.spelling = "str"
+        if kind == sql.TYPE_EXACT:
+            out.kind = "num"
+        end
     end
 end
 
@@ -353,6 +356,8 @@ end
 func queries_adders(text: str): str:
     mut out := str.Replace(text, "_text(a, ", "sql.AddText(a, ")
     out = str.Replace(out, "BindTime(a, ", "orm.BindTime(a, ")
+    out = str.Replace(out, "BindDecimal(a, ", "orm.BindDecimal(a, ")
+    out = str.Replace(out, "BindUint(a, ", "orm.BindUint(a, ")
     out = str.Replace(out, "_blob(a, ", "sql.AddBlob(a, ")
     out = str.Replace(out, "_int(a, ", "sql.AddInt(a, ")
     out = str.Replace(out, "_float(a, ", "sql.AddFloat(a, ")
@@ -467,6 +472,15 @@ func queries_row(
         end
         if not typed:
             queries_plain(rc.kind, c)
+            if str.Equals(c.kind, "num") and b.dialect == sql.SQLITE:
+                lost := co.Format1(
+                    i18.Tr(
+                        "SQLite loses the scale of the computed column '%s'; select the column itself and compute in the program"
+                    ),
+                    co.ArgStr(rc.name)
+                )
+                throw Error.New(ErrorKind.Unsupported, lost)
+            end
         end
         c.nullable = rc.nullable
         c.name = rc.name
@@ -602,7 +616,7 @@ func queries_args(
             if queries_model(s, a, b, p.table, home, m) and queries_column(m, p.column, c):
                 writes := str.StartsWith(body.Lower(), "insert") or
                     (str.StartsWith(body.Lower(), "update") and queries_follows(body, raw, "set"))
-                if writes or queries_follows(body, raw, "compare"):
+                if writes or model_is_exact(c.kind) or queries_follows(body, raw, "compare"):
                     arg.base = c.base
                     arg.spelling = c.spelling
                     arg.cases = c.cases
@@ -714,6 +728,25 @@ func queries_one(
     mut args := Vector {} as Vector<QueryArg>
     defer args.Free()
     queries_args(s, a, b, an, bound.names, body, home, args)
+    each arg in args:
+        if str.Equals(arg.kind, "num") and b.dialect == sql.SQLITE:
+            queries_fail(
+                s,
+                a,
+                b,
+                470,
+                line,
+                where + str.FromInt(line) + ": " +
+                    co.Format1(
+                        i18.Tr(
+                            "SQLite cannot tell the scale of ':%s'; compare, add or assign it directly to a column"
+                        ),
+                        co.ArgStr(arg.raw)
+                    )
+            )
+            ret
+        end
+    end
     mut params := "c: orm.Session"
     mut binds := ""
     mut seen := Vector {} as Vector<str>
@@ -952,10 +985,12 @@ func queries_adopt(
 end
 
 func queries_compile(s &: Sema, a &: at.Ast, b &: QueryBuild, q: QueriesImport, program: int):
-    readers := str.Replace(
+    mut readers := str.Replace(
         str.Replace(b.readers, "ReadTime(r, ", "orm.ReadTime(r, "), "TimeAt(r.Int64",
         "orm.TimeAt(r.Int64"
     )
+    readers = str.Replace(readers, "ReadDecimal(r, ", "orm.ReadDecimal(r, ")
+    readers = str.Replace(readers, "ReadUint(r, ", "orm.ReadUint(r, ")
     text := queries_helpers(b) + readers + b.funcs
     header := derive_parse(
         s,
@@ -1043,6 +1078,7 @@ func queries_generate(s &: Sema, a &: at.Ast, q: QueriesImport, program: int):
     if not model_apply_migrations(s, a, root, probe, catalog):
         ret
     end
+    sql.MarkExact(catalog)
     src.NoteInput(q.dir)
     queries_functions(s, a, b, q.dir, catalog)
     queries_compile(s, a, b, q, program)

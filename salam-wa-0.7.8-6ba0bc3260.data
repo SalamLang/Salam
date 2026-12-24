@@ -99623,6 +99623,11 @@ end
 pub func Float(col: int): f64:
 ret this.rows.Float(col)
 end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+ret this.rows.Blob(col)
+end
 @en "Close"
 @fa "بستن"
 pub func Close(): int:
@@ -99864,6 +99869,20 @@ pub func Float(col: int): f64:
 raw := this._raw(col)
 text := _cell_text(raw)
 out := _to_f64(text)
+_drop_cell_text(text, raw)
+ret out
+end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+raw := this._raw(col)
+text := _cell_text(raw)
+mut out := Vector {} as Vector<u8>
+n := text.Len()
+if n > 0:
+out.Alloc(n)
+mem.Copy(out.data as void*, text as void*, n as u64)
+end
 _drop_cell_text(text, raw)
 ret out
 end
@@ -100865,6 +100884,7 @@ mut _fresh_mu := sync.NewMutex()
 else:
 mut _fresh_held := 0
 end
+type _Bytes = Vector<u8>
 @en "Rows"
 @fa "ردیف ها"
 pub interface Rows:
@@ -100901,6 +100921,9 @@ func Int64(col: int): i64
 @en "Float"
 @fa "عدد اعشار"
 func Float(col: int): f64
+@en "Blob"
+@fa "داده خام"
+func Blob(col: int): _Bytes
 @en "Close"
 @fa "بستن"
 func Close(): int
@@ -103681,6 +103704,19 @@ end
 @fa "عدد اعشار"
 pub func Float(col: int): f64:
 ret _f64(_sql_cell(this.handle, col))
+end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+text := this.Text(col)
+mut out := Vector {} as Vector<u8>
+n := text.Len()
+if n > 0:
+out.Alloc(n)
+mem.Copy(out.data as void*, text as void*, n as u64)
+end
+mem.Free(text as void*)
+ret out
 end
 @en "Close"
 @fa "بستن"
@@ -116979,6 +117015,11 @@ end
 func _my_store_result(conn: void*): void*:
 ret mysql_store_result(conn)
 end
+func _my_cell_len(_res: void*, row: void*, col: int): int:
+cells := row as i64*
+text := (cells[col] as void*) as str
+ret text.Len()
+end
 func _my_res_mark(res: void*):
 if res == null:
 ret
@@ -117834,7 +117875,9 @@ str.BufAppend(sb, cut)
 mem.Free(cut as void*)
 mem.Free(digits as void*)
 end
-func _bin_cell(q: void*, at &: i64, t: int, unsigned: bool, dec: int): void*:
+func _bin_cell(
+q: void*, at &: i64, t: int, unsigned: bool, dec: int, size &: i64
+): void*:
 if t == 1 or t == 2 or t == 3 or t == 9 or t == 13:
 mut w := 4
 if t == 1:
@@ -117885,6 +117928,7 @@ end
 l := _rd_lenenc(q, at)
 out := _copy_bytes(q, at, l)
 at += l
+size = l
 ret out
 end
 func _my_binary_row(q: void*, n: i64, nf: int, types: i64*, decs: i64*, cells: i64*):
@@ -117902,7 +117946,13 @@ break
 end
 t := (types[j] & 255) as int
 fl := (types[j] >> 8) as int
-cells[j] = _bin_cell(q, at, t, (fl & 32) != 0, decs[j] as int) as i64
+mut size := -1 as i64
+cells[j] = _bin_cell(q, at, t, (fl & 32) != 0, decs[j] as int, size) as i64
+if size < 0:
+text := (cells[j] as void*) as str
+size = text.Len() as i64
+end
+cells[nf + j] = size
 end
 end
 func _my_read_columns(c: _MyConn*, pkt &: _MyOut, nf: int, decs: i64*): _MyRes*:
@@ -117943,7 +117993,7 @@ ret r
 end
 func _my_add_row(r: _MyRes*, q: void*, n: i64, types: i64*, decs: i64*, binary: bool):
 nf := r[0].nfields
-cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+cells := mem.AllocateZeroed((nf * 16 + 8) as u64) as i64*
 if binary:
 _my_binary_row(q, n, nf, types, decs, cells)
 else:
@@ -117954,6 +118004,7 @@ at++
 else:
 l := _rd_lenenc(q, at)
 cells[j] = _copy_bytes(q, at, l) as i64
+cells[nf + j] = l
 at += l
 end
 end
@@ -118137,6 +118188,8 @@ else kind == 2:
 _out_byte(o, 5)
 else kind == 4:
 _out_byte(o, 1)
+else kind == 5:
+_out_byte(o, 252)
 else:
 _out_byte(o, 253)
 end
@@ -118159,6 +118212,10 @@ else kind == 3:
 t := a.texts.Get(i)
 _out_lenenc(o, t.Len() as i64)
 _out_str(o, t)
+else kind == 5:
+size := a.ints.Get(i)
+_out_lenenc(o, size)
+_out_raw(o, a.texts.Get(i) as void*, size)
 else kind == 4:
 if a.bools.Get(i):
 _out_byte(o, 1)
@@ -118508,6 +118565,11 @@ end
 row := r[0].rows.Get(r[0].pos as int)
 r[0].pos++
 ret row as void*
+end
+func _my_cell_len(res: void*, row: void*, col: int): int:
+r := res as _MyRes*
+sizes := row as i64*
+ret sizes[r[0].nfields + col] as int
 end
 func _my_num_fields(res: void*): u32:
 r := res as _MyRes*
@@ -118911,6 +118973,21 @@ end
 s := cell as void* as str
 ret s.ToFloat()
 end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+cell := _cell(Result { handle = this.handle, row = this.row }, col)
+if cell == 0:
+ret out
+end
+n := _my_cell_len(this.handle, this.row, col)
+if n > 0:
+out.Alloc(n)
+mem.Copy(out.data as void*, cell as void*, n as u64)
+end
+ret out
+end
 @en "Close"
 @fa "بستن"
 pub func Close(): int:
@@ -118994,6 +119071,12 @@ end
 pub func Float(col: int): f64:
 row := _stream_view(this.handle)
 ret row.Float(col)
+end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+row := _stream_view(this.handle)
+ret row.Blob(col)
 end
 @en "Close"
 @fa "بستن"
@@ -123517,6 +123600,19 @@ raw := _os_sql_cell(this.handle, col)
 if str.StartsWith(raw, `"`): ret _os_f64(_os_unquote(raw)) end
 ret _os_f64(raw)
 end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+text := this.Text(col)
+mut out := Vector {} as Vector<u8>
+n := text.Len()
+if n > 0:
+out.Alloc(n)
+mem.Copy(out.data as void*, text as void*, n as u64)
+end
+mem.Free(text as void*)
+ret out
+end
 @en "Close"
 @fa "بستن"
 pub func Close(): int:
@@ -124447,6 +124543,9 @@ end
 func _bool(a &: db.Args, v: bool):
 sql.AddBool(a, v)
 end
+func _blob(a &: db.Args, v: Vector<u8>):
+sql.AddBlob(a, v)
+end
 func _null(a &: db.Args):
 sql.AddNull(a)
 end
@@ -124807,6 +124906,7 @@ pub func Text(_col: int): str: ret "" end
 pub func Int(_col: int): int: ret 0 end
 pub func Int64(_col: int): i64: ret 0 end
 pub func Float(_col: int): f64: ret 0.0 end
+pub func Blob(_col: int): Vector<u8>: ret Vector {} end
 pub func Close(): int: ret -1 end
 end
 struct _NoTx:
@@ -127376,6 +127476,21 @@ ret 0.0
 end
 ret conv.ParseFloatOr(s, 0.0)
 end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+if this.handle == null or this.row < 0:
+ret Vector {}
+end
+if _pq_getisnull(this.handle, this.row, col) != 0:
+ret Vector {}
+end
+p := _pq_getvalue(this.handle, this.row, col)
+if p == null:
+ret Vector {}
+end
+ret _pg_bytes(p as str, _pq_ftype(this.handle, col) as int == OID_BYTEA)
+end
 @en "Close"
 @fa "بستن"
 pub func Close(): int:
@@ -127459,6 +127574,12 @@ end
 pub func Float(col: int): f64:
 row := _stream_view(this.handle)
 ret row.Float(col)
+end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+row := _stream_view(this.handle)
+ret row.Blob(col)
 end
 @en "Close"
 @fa "بستن"
@@ -127576,6 +127697,9 @@ else kind == 3:
 values.Push(str.Clone(a.texts.Get(i)))
 else kind == 4:
 values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
+else kind == 5:
+raw := a.texts.Get(i) as void*
+values.Push(_pg_hex(raw as u8*, a.ints.Get(i) as int))
 else:
 values.Push(str.Clone(""))
 end
@@ -127596,6 +127720,59 @@ _split_args(a, values, nulls)
 res := _pq_exec_cached(handle, query, values, nulls)
 _free_split(values, nulls)
 ret res
+end
+func _pg_hex(p: u8*, n: int): str:
+digits := "0123456789abcdef"
+out := mem.Allocate((n * 2 + 3) as u64) as u8*
+out[0] = '\\' as u8
+out[1] = 'x' as u8
+repeat n in i:
+b := p[i] as int
+out[i * 2 + 2] = digits[b >> 4] as u8
+out[i * 2 + 3] = digits[b & 15] as u8
+end
+out[n * 2 + 2] = 0 as u8
+ret (out as void*) as str
+end
+func _pg_nibble(c: char): int:
+if c >= '0' and c <= '9':
+ret (c as int) - 48
+end
+if c >= 'a' and c <= 'f':
+ret (c as int) - 87
+end
+ret (c as int) - 55
+end
+func _pg_bytes(s: str, escaped: bool): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+n := s.Len()
+if n == 0:
+ret out
+end
+out.Reserve(n)
+if escaped and n >= 2 and s[0] == '\\' and s[1] == 'x':
+mut i := 2
+until i + 1 < n:
+out.Push((_pg_nibble(s[i]) * 16 + _pg_nibble(s[i + 1])) as u8)
+i += 2
+end
+ret out
+end
+mut i := 0
+until i < n:
+if escaped and s[i] == '\\' and i + 1 < n and s[i + 1] == '\\':
+out.Push('\\' as u8)
+i += 2
+else escaped and s[i] == '\\' and i + 3 < n:
+high := _pg_nibble(s[i + 1]) * 64 + _pg_nibble(s[i + 2]) * 8
+out.Push((high + _pg_nibble(s[i + 3])) as u8)
+i += 4
+else:
+out.Push(s[i] as u8)
+i++
+end
+end
+ret out
 end
 func _pg_int(s: str): i64:
 whole := conv.ParseIntOr(s, 0)
@@ -130041,7 +130218,7 @@ end
 if str.Equals(u, "SUM") or str.Equals(u, "TOTAL") or str.Equals(u, "AVG"):
 ret TYPE_FLOAT
 end
-if str.Equals(u, "LENGTH") or str.Equals(u, "CHAR_LENGTH") or str.Equals(u, "ROW_NUMBER"):
+if str.Equals(u, "LENGTH") or str.Equals(u, "CHAR_LENGTH") or str.Equals(u, "OCTET_LENGTH") or str.Equals(u, "ROW_NUMBER"):
 ret TYPE_INT
 end
 if str.Equals(u, "ABS") or str.Equals(u, "ROUND"):
@@ -130655,7 +130832,7 @@ end
 if n.list.Len() == 1:
 mut inner := true
 kk := expr_kind(ck, sc, n.list.Get(0), inner)
-ret kk
+ret kk == TYPE_BLOB ? TYPE_UNKNOWN : kk
 end
 ret TYPE_UNKNOWN
 end
@@ -131967,6 +132144,7 @@ const ARG_INT := 1
 const ARG_FLOAT := 2
 const ARG_TEXT := 3
 const ARG_BOOL := 4
+const ARG_BLOB := 5
 @en "Args"
 @fa "مقدارها"
 pub type Args = db.Args
@@ -131997,6 +132175,20 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
+func blob_literal(p: u8*, n: int, d: Dialect): str:
+digits := "0123456789abcdef"
+mut sb := str.NewBuilder()
+str.BufAppend(sb, d.id == POSTGRES ? "'\\x" : "X'")
+repeat n in i:
+b := p[i] as int
+str.BufAppendChar(sb, digits[b >> 4] as int)
+str.BufAppendChar(sb, digits[b & 15] as int)
+end
+str.BufAppend(sb, d.id == POSTGRES ? "'::bytea" : "'")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
 func arg_literal(a: Args, idx: int, d: Dialect): str:
 kind := a.kinds.Get(idx)
 if kind == ARG_INT:
@@ -132013,6 +132205,10 @@ ret str.Clone(a.bools.Get(idx) ? "1" : "0")
 end
 if kind == ARG_TEXT:
 ret quote_text(a.texts.Get(idx), d)
+end
+if kind == ARG_BLOB:
+raw := a.texts.Get(idx) as void*
+ret blob_literal(raw as u8*, a.ints.Get(idx) as int, d)
 end
 ret str.Clone("NULL")
 end
@@ -132070,6 +132266,18 @@ end
 pub func AddBool(a &: Args, v: bool):
 args_push(a, ARG_BOOL, 0 as i64, 0.0, "", v)
 end
+@en "AddBlob"
+@fa "افزودن داده خام"
+pub func AddBlob(a &: Args, v: Vector<u8>):
+n := v.Len()
+copy := mem.Allocate((n + 1) as u64)
+if n > 0:
+mem.Copy(copy, v.data as void*, n as u64)
+end
+end_at := copy as u8*
+end_at[n] = 0 as u8
+args_push(a, ARG_BLOB, n as i64, 0.0, copy as str, false)
+end
 @en "AddNull"
 @fa "افزودن خالی"
 pub func AddNull(a &: Args):
@@ -132085,7 +132293,8 @@ end
 pub func FreeArgs(a &: Args):
 mut i := 0
 until i < a.texts.Len():
-if a.kinds.Get(i) == ARG_TEXT:
+kind := a.kinds.Get(i)
+if kind == ARG_TEXT or kind == ARG_BLOB:
 mem.Free(a.texts.Get(i) as void*)
 end
 i++
@@ -138157,6 +138366,7 @@ end
 package sqlite
 import compress
 import str
+import mem
 import db
 link dynamic "sqlite3"
 extern:
@@ -138177,6 +138387,7 @@ func sqlite3_column_int64(stmt: void*, col: int): i64
 func sqlite3_column_double(stmt: void*, col: int): f64
 func sqlite3_column_type(stmt: void*, col: int): int
 func sqlite3_bind_text(stmt: void*, idx: int, val: str, nbytes: int, destructor: void*): int
+func sqlite3_bind_blob(stmt: void*, idx: int, val: void*, nbytes: int, destructor: void*): int
 func sqlite3_bind_int64(stmt: void*, idx: int, val: i64): int
 func sqlite3_bind_double(stmt: void*, idx: int, val: f64): int
 func sqlite3_bind_null(stmt: void*, idx: int): int
@@ -138431,6 +138642,21 @@ ret 0.0
 end
 ret sqlite3_column_double(this.handle, col)
 end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(col: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+if this.handle == null:
+ret out
+end
+p := sqlite3_column_blob(this.handle, col)
+n := sqlite3_column_bytes(this.handle, col)
+if p != null and n > 0:
+out.Alloc(n)
+mem.Copy(out.data as void*, p, n as u64)
+end
+ret out
+end
 @en "Close"
 @fa "بستن"
 pub func Close(): int:
@@ -138546,6 +138772,9 @@ if args.bools.Get(i):
 v = 1 as i64
 end
 rc = sqlite3_bind_int64(st, i + 1, v)
+else kind == 5:
+raw := args.texts.Get(i) as void*
+rc = sqlite3_bind_blob(st, i + 1, raw, args.ints.Get(i) as int, transient)
 else:
 rc = sqlite3_bind_null(st, i + 1)
 end

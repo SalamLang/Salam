@@ -1,0 +1,120 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tensor
+
+if SALAM_OS_MAC:
+    import mem
+    import os.dl
+    import sync
+end
+
+const _BL_MIN_WORK := 16384.0
+
+if SALAM_OS_MAC:
+    const _BL_LIB := "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+    const _BL_ROW_MAJOR := 101
+    const _BL_NO_TRANS := 111
+    const _BL_SINGLE := 1
+
+    const _BL_GEMM := 1
+    const _BL_SET := 2
+    const _BL_GET := 3
+
+    const _BL_READY := 2 as i64
+    const _BL_NONE := 3 as i64
+end
+
+mut _blas_off := false
+
+if SALAM_OS_MAC:
+    mut _blas_c := mem.MustAllocateZeroed(32 as u64) as i64*
+
+    func _blas_probe(x: f32): f32: ret x + x end
+
+    func _blas_interpreted(): bool:
+        ret ((&_blas_probe) as i64) >> 48 != (0 as i64)
+    end
+
+    func _blas_threading(mode: i32): i32:
+        get := _blas_c[_BL_GET] as void* as extern func () i32
+        set := _blas_c[_BL_SET] as void* as extern func (i32) i32
+        old := get()
+        if old != mode: set(mode) end
+        ret old
+    end
+
+    func _blas_open(): i64:
+        if _blas_interpreted(): ret _BL_NONE end
+        lib := dl.Open(_BL_LIB)
+        gemm := dl.Sym(lib, "cblas_sgemm")
+        set := dl.Sym(lib, "BLASSetThreading")
+        get := dl.Sym(lib, "BLASGetThreading")
+        if gemm == null or set == null or get == null: ret _BL_NONE end
+        _blas_c[_BL_GEMM] = gemm as i64
+        _blas_c[_BL_SET] = set as i64
+        _blas_c[_BL_GET] = get as i64
+        old := _blas_threading(_BL_SINGLE)
+        now := _blas_threading(old)
+        if now != _BL_SINGLE: ret _BL_NONE end
+        ret _BL_READY
+    end
+
+    func _blas_ready(): bool:
+        mut s := atomic_load(_blas_c)
+        until s < _BL_READY:
+            if atomic_cas(_blas_c, 0 as i64, 1 as i64):
+                atomic_store(_blas_c, _blas_open())
+            else:
+                sync.SleepMs(1)
+            end
+            s = atomic_load(_blas_c)
+        end
+        ret s == _BL_READY
+    end
+
+    func _blas_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int, t: int): bool:
+        if not _blas_wants(n, kn, m): ret false end
+        gemm := _blas_c[_BL_GEMM] as void* as extern func (
+            i32, i32, i32, i32, i32, i32, f32, f32*, i32, f32*, i32, f32, f32*, i32
+        )
+        one := 1.0 as f32
+        mut old := _BL_SINGLE
+        if t <= 1: old = _blas_threading(_BL_SINGLE) end
+        gemm(_BL_ROW_MAJOR, _BL_NO_TRANS, _BL_NO_TRANS, n, m, kn, one, px, kn, py, m, one, pr, m)
+        if old != _BL_SINGLE: _r := _blas_threading(old) end
+        ret true
+    end
+else:
+    func _blas_ready(): bool: ret false end
+
+    func _blas_gemm(_x: f32*, _y: f32*, _r: f32*, _n: int, _k: int, _m: int, _t: int): bool:
+        ret false
+    end
+end
+
+func _blas_wants(n: int, kn: int, m: int): bool:
+    if _blas_off or (n as f64) * (kn as f64) * (m as f64) < _BL_MIN_WORK: ret false end
+    ret _blas_ready()
+end
+
+@en "SetBlas"
+@fa "تنظیم بلاس"
+pub func SetBlas(enabled: bool): _blas_off = not enabled end
+
+@en "HasBlas"
+@fa "بلاس دارد"
+pub func HasBlas(): bool:
+    if _blas_off: ret false end
+    ret _blas_ready()
+end

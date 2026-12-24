@@ -201,11 +201,11 @@ func main:
 end
 ```
 
-The standard library uses exactly this mechanism for [db.sqlite](/std/db/sqlite/), [gui.raylib](/std/gui/raylib/), [opencv](/std/opencv/) and the GTK and WebKit engine of [gui.webview](/std/gui/webview/) on Linux. A third-party package that wraps a C library declares it in `salam.toml` under `[native.<lib>]`, with the system package names for apt, dnf, pacman, brew and winget, an optional prebuilt archive per platform, and the C sources to compile as a last resort; the [packages page](/packages/) explains the workflow.
+The standard library uses exactly this mechanism for [db.sqlite](/std/db/sqlite/), [gui.raylib](/std/gui/raylib/) and the GTK and WebKit engine of [gui.webview](/std/gui/webview/) on Linux. A third-party package that wraps a C library declares it in `salam.toml` under `[native.<lib>]`, with the system package names for apt, dnf, pacman, brew and winget, an optional prebuilt archive per platform, and the C sources to compile as a last resort; the [packages page](/packages/) explains the workflow.
 
 ## Loading libraries at runtime and building libraries for C {#dynamic}
 
-When the library is chosen while the program runs, for plug-ins or optional features, [os.dl](/std/os/dl/) wraps `dlopen` and `dlsym`: `dl.Open` loads a library, `dl.Sym` finds a function, and `dl.Call` calls it with up to eight integer or pointer arguments. Floating point arguments need `CallMixed`, and functions that take a struct by value or a variable argument list cannot be called this way. The package works on Linux, macOS and the BSDs; on Windows `dl.Supported()` is false.
+When the library is chosen while the program runs, for plug-ins or optional features, [os.dl](/std/os/dl/) wraps `dlopen` and `dlsym`: `dl.Open` loads a library, `dl.Sym` finds a function, and `dl.Call` calls it with up to eight integer or pointer arguments. Floating point arguments need `CallMixed`, and functions that take a struct by value or a variable argument list cannot be called this way. The package works on Linux, macOS and the BSDs; on Windows `dl.Supported()` is false. The [opencv](/std/opencv/) package loads its shim library this way, so a program that imports it builds even where OpenCV is not installed.
 
 The opposite direction is just as direct. `salam build --lib` builds a shared library (`.so`, `.dylib`, or a `.dll` with an import library) or, with `--lib=static`, a static `.a`, plus a C header listing the functions of the `export:` block:
 

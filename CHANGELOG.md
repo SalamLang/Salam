@@ -9,6 +9,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
+- `salam init --type=api --db=sqlite` writes a starter whose `store/` keeps the users in SQLite through `db.orm` (`orm.Pool`, `orm.Page`, `orm.Insert`, `orm.Get`, `orm.Delete`), with `database_url` in `Config`, `DATABASE_URL` in the Dockerfile, `fly.toml` and systemd unit, and `*.db` in `.gitignore`. The default starter is unchanged and still needs no database. Every starter now has `[db]` with `dialect = "sqlite"` and a stored `User` model, so the build checks it against `migrations/001_users.sql`.
+- `db.mongodb` logs in with Kerberos (`authMechanism=GSSAPI`) on Linux through the new `db.mongodb.kerberos` package, which loads the system's MIT Kerberos library: a ticket or a password, `SERVICE_NAME`, `SERVICE_HOST` and `SERVICE_REALM`, and a client pool. Tested against an MIT KDC with a stand-in server, not against MongoDB Enterprise.
 - `db.mongodb.atlas` calls the MongoDB Atlas Administration API with an API key or a service account: projects, clusters, database users, the IP access list and any other path.
 - `db.mongodb` does client-side field level encryption: `mongodb.NewEncryption` encrypts and decrypts values and manages data keys under a local master key, in the format other MongoDB drivers read. Encryption is explicit; nothing is encrypted automatically.
 - Fixes `bson.Parse` reading `{"$dbPointer": ...}` as an ordinary document.
@@ -35,6 +37,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Fixes small memory leaks each time a `clip path` or a style name such as a font palette is read by the native UI.
 - Fixes a memory leak in `os.TempDir`: when `TEMP`, `TMP` or `TMPDIR` is set, the text it returned was never freed.
 - Fixes a memory leak in ordinary calls: text made for one argument was never freed when an earlier argument of the same call was a function call or a changing value, for example `println count(), name()`. Arguments are still evaluated from left to right.
+- Fixes wrong values with the C backend, seen in `--release` builds: a slice of an array literal that a call returns, such as `a := keep([10, 20, 30])`, pointed at memory that was already reused. No error was shown.
 - Fixes memory leaks in ordinary text code. `each c in text` never freed the characters it made. Text kept in a local was never freed when the same name was declared again elsewhere in the function. Text that a `switch`, a `match`, a `repeat` count, `len(...)` or an index such as `f(x)[0]` starts from was lost too. `each c in word`, where `word` comes from `Split`, is no longer refused with E345.
 - The compiler frees memory that it kept until exit, such as parsed `salam.toml` files, the rules of validated types and the numbers written to its cache.
 - `salam check --memory` prints, for each function, the containers that its locals own, whether they can grow, and who frees them. It also lists containers in globals, recursive functions, and every `@trusted` function with its reason.

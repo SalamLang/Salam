@@ -1,0 +1,100 @@
+package nativegen
+
+const CB_FAR := 14
+
+func cb_source(g &: Ng, s: int, uses &: Vector<int>, defs &: Vector<int>): int:
+    x := g.mc.r0[s]
+    mut i := s - 1
+    until i >= 0 and i > s - CB_FAR:
+        op := g.mc.op[i]
+        if op == M_LABEL or op == M_JMP or op == M_JCC or op == M_CALL or op == M_CALLR:
+            ret -1
+        end
+        if op == M_MOV_RR and g.mc.r0[i] == x:
+            m := g.mc.r1[i]
+            if g.mc.mk[i] != MK_NONE or m < 0 or m >= 16 or m == x or g.mc.sz[i] != g.mc.sz[s]:
+                ret -1
+            end
+            mut j := i + 1
+            until j < s:
+                if g.mc.op[j] != M_NOP and g.mc.op[j] != M_COPY:
+                    mi_regs(g, j, uses, defs)
+                    if sf_has(defs, m):
+                        ret -1
+                    end
+                end
+                j++
+            end
+            ret m
+        end
+        if op != M_NOP and op != M_COPY and reg_touched(g, i, x, uses, defs):
+            ret -1
+        end
+        i--
+    end
+    ret -1
+end
+
+func cb_test(
+    g &: Ng, s: int, m: int, uses &: Vector<int>, defs &: Vector<int>
+): int:
+    bit := g.mc.imm[s] - (1 as i64)
+    mut t := s + 1
+    until t < g.mc.op.Len() and t < s + CB_FAR:
+        op := g.mc.op[t]
+        if op == M_TEST_RI:
+            if g.mc.mk[t] == MK_NONE and g.mc.r0[t] == m and g.mc.imm[t] == (1 as i64) << bit and
+                bit < ((g.mc.sz[t] * 8) as i64):
+                ret t
+            end
+            ret -1
+        end
+        if not flags_kept(op):
+            ret -1
+        end
+        if op != M_NOP and op != M_COPY:
+            mi_regs(g, t, uses, defs)
+            if sf_has(defs, m):
+                ret -1
+            end
+        end
+        t++
+    end
+    ret -1
+end
+
+func shift_bit_test(g &: Ng):
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut at := Vector {} as Vector<int>
+    jump_refs(
+        g, refs, lpos
+    )
+    repeat g.mc.op.Len() in s:
+        x := g.mc.r0[s]
+        if g.mc.op[s] != M_SHIFT_RI or g.mc.mk[s] != MK_NONE or x < 0 or x >= 16 or
+            (g.mc.cc[s] != SH_SHR and g.mc.cc[s] != SH_SAR) or g.mc.imm[s] < (1 as i64) or
+            g.mc.imm[s] > (31 as i64) or g.mc.sz[s] < 4:
+            continue
+        end
+        m := cb_source(g, s, uses, defs)
+        if m < 0:
+            continue
+        end
+        t := cb_test(g, s, m, uses, defs)
+        if t < 0 or not st_readers(g, t, refs, at) or at.Len() == 0:
+            continue
+        end
+        each k in at:
+            g.mc.cc[k] = g.mc.cc[k] == X_NE ? X_B : X_AE
+        end
+        g.mc.op[t] = M_NOP
+    end
+    refs.Free()
+    lpos.Free()
+    uses.Free()
+    defs.Free()
+    at.Free()
+end

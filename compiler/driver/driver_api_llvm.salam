@@ -401,6 +401,16 @@ func ll_program_links(
             end
         else sm.FindSysroot(opt.llvm_target, nsr):
             g_native_extra.Push("--sysroot=" + nsr)
+        else str.Contains(opt.llvm_target, "linux-musl"):
+            mut msr := ""
+            if not EmbeddedSysrootFor(opt.llvm_target, sm.SysrootSubdir(opt.llvm_target), msr):
+                msr = musl_sysroot_fetch(opt.llvm_target)
+            end
+            if str.Len(msr) > 0 and os.Exists(msr + "/include"):
+                g_native_extra.Push("--sysroot=" + msr)
+                g_native_extra.Push("-isystem")
+                g_native_extra.Push(msr + "/include")
+            end
         end
     end
     ll_gather_links(s, lgr, pack, opt.input, a, prog, lang, table, links, kinds, parse_lgr)
@@ -575,6 +585,7 @@ pub func Llvm(opt &: Dr): int:
     merge_pkg_files(lgr, a, table, modpack, sf.path, prog, lok, pok, files_ok, failed_files)
     expand_before := lo.ExpandErrors()
     if opt.ssr_server:
+        lo.ResetEventNames()
         if not lo.PrepareServerPage(lgr, modpack, table, a, prog, sf.path):
             pok = false
         end
@@ -792,6 +803,12 @@ pub func Llvm(opt &: Dr): int:
                 if EmbeddedSysrootFor(sr_triple, sm.SysrootSubdir(sr_triple), esr):
                     o.sysroot = esr
                     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "using embedded sysroot: " + esr)
+                else str.Len(opt.llvm_target) > 0:
+                    dsr := musl_sysroot_fetch(opt.llvm_target)
+                    if str.Len(dsr) > 0:
+                        o.sysroot = dsr
+                        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "using downloaded sysroot: " + dsr)
+                    end
                 end
             end
         end
@@ -829,6 +846,7 @@ pub func Llvm(opt &: Dr): int:
 
     _pt_cg := pf.Begin(pf.TP_CODEGEN, sf.path)
     lv.ReadyUse(warm)
+    kept_std_open(lgr, opt, o, warm)
     out := lv.RunOpts(lgr, s, a, prog, module, entry, o, sf.path)
     warm_made(out.plan, out.std_made)
     pf.End(pf.TP_CODEGEN, _pt_cg)
@@ -859,7 +877,19 @@ pub func Llvm(opt &: Dr): int:
     if str.Equals(
         opt.backend, "native"
     ) and (o.output_mode == lv.LV_OUT_EXEC or o.output_mode == lv.LV_OUT_OBJ):
-        mut nrc := native_finish(lgr, opt, o, out.ll_src, out.ok, lv.ErrorOf(out))
+        if lv.StdKeptNow().hit and (not out.ok or str.Len(lv.StdKeptNow().miss) > 0):
+            kept_std_fail(lgr, out.ok ? "" : lv.ErrorOf(out))
+        end
+        mut nrc := g_kept_std_failed ? 1 : native_finish(
+            lgr, opt, o, out.ll_src, out.ok, lv.ErrorOf(out)
+        )
+        if g_kept_std_failed:
+            g_kept_std_off = true
+            if ast_live:
+                warm_free(s, a)
+            end
+            ret Llvm(opt)
+        end
         if ast_live:
             if nrc == 0 and native_dll_target(opt, o):
                 nrc = lib_write_api(opt, a, prog, native_dll_path(opt), native_dll_stem(opt))
@@ -1021,6 +1051,7 @@ pub func Llvm(opt &: Dr): int:
         if rc == 0:
             if o.output_mode == lv.LV_OUT_EXEC:
                 protect_binary(lgr, opt, o.output_file)
+                runtime_natives_deliver(lgr, o.output_file)
             end
             lg.Log(
                 lgr,

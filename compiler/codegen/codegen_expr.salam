@@ -1223,10 +1223,37 @@ func cg_val_needs_hoist(v: str): bool:
     if n >= 2 and byte_at(v, n - 1) == 41 and byte_at(v, n - 2) == 125:
         ret true
     end
+    if str.StartsWith(v, "(*({ "):
+        ret true
+    end
     if str.Equals(v, "NULL") or str.Equals(v, "true") or str.Equals(v, "false"):
         ret false
     end
     ret cg_val_is_bare_ident(v)
+end
+
+func cg_struct_lit_ordered(s &: sm.Sema, a &: at.Ast, n: int, ssym: int): bool:
+    if ssym == 0:
+        ret false
+    end
+    mut values := Vector {} as Vector<int>
+    defer values.Free()
+    each m in sm.ScopeAt(s, sm.SymAt(s, ssym).members).symbols:
+        if sm.SymAt(s, m).kind != sm.SYM_FIELD:
+            continue
+        end
+        mut value := sm.SymAt(s, m).decl == 0 ? 0 : at.Get(a, sm.SymAt(s, m).decl).a
+        each f in at.Get(a, n).list:
+            if str.Equals(at.Get(a, f).name, sm.SymAt(s, m).name):
+                value = at.Get(a, f).a
+                break
+            end
+        end
+        if value != 0:
+            values.Push(value)
+        end
+    end
+    ret cg_order_upto(s, a, values) >= 0
 end
 
 func cg_struct_lit(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
@@ -1253,6 +1280,7 @@ func cg_struct_lit(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             sl_cn = sm.TypeAt(s, sv.ty).name
         end
     end
+    ordered := cg_struct_lit_ordered(s, a, n, ssym)
     mut inl := co.SbNew()
     mut first := true
     mut post_names := Vector {} as Vector<str>
@@ -1298,7 +1326,11 @@ func cg_struct_lit(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
                 post_names.Push(f.name)
                 post_vals.Push(val)
                 post_arr.Push(fact)
-            else cg_val_needs_hoist(val):
+            else ordered and str.Len(fact) > 0 and str.StartsWith(val, "{"):
+                post_names.Push(f.name)
+                post_vals.Push("((" + fact + ")" + val + ")")
+                post_arr.Push(fact)
+            else ordered or cg_val_needs_hoist(val):
                 post_names.Push(f.name)
                 post_vals.Push(val)
                 post_arr.Push("")
@@ -1319,28 +1351,18 @@ func cg_struct_lit(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
         r = "(" + cg_cident(sl_cn) + "){ " + co.SbCstr(inl) + " }"
     else:
         g.tmpn++
-        t := g.tmpn
-        cg_line(
-            g,
-            cg_cident(sl_cn) + " __sl" + t + " = (" + cg_cident(sl_cn) + "){ " + co.SbCstr(inl) +
-                " };"
-        )
+        sl := "__sl" + g.tmpn
+        cg_line(g, cg_cident(sl_cn) + " " + sl + ";")
+        r = "(*({ " + sl + " = (" + cg_cident(sl_cn) + "){ " + co.SbCstr(inl) + " }; "
         repeat post_names.Len() in k:
+            place := sl + "." + cg_cident(post_names.Get(k))
             if str.Len(post_arr.Get(k)) > 0:
-                cg_line(
-                    g,
-                    "salam_arrcpy(__sl" + t + "." + cg_cident(
-                        post_names.Get(k)
-                    ) + ", " + post_vals.Get(k) + ", sizeof(" + post_arr.Get(k) + "));"
-                )
+                r += "salam_arrcpy(" + place + ", " + post_vals.Get(k) + ", sizeof(" + post_arr.Get(k) + ")); "
             else:
-                cg_line(
-                    g,
-                    "__sl" + t + "." + cg_cident(post_names.Get(k)) + " = " + post_vals.Get(k) + ";"
-                )
+                r += place + " = " + post_vals.Get(k) + "; "
             end
         end
-        r = "__sl" + t
+        r += "&" + sl + "; }))"
     end
     post_names.Free()
     post_vals.Free()

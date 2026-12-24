@@ -18,17 +18,32 @@ on:
         description: comma-separated platform keys, or all
         default: all
         required: true
+      musl_sysroots:
+        description: pack the linux-musl sysroots instead (use native musl-sysroot and a date as the version)
+        type: boolean
+        default: false
+      opencv_shim:
+        description: build libsalam_opencv_shim with a static OpenCV (use native salam-opencv-shim and <opencv>-<n> as the version)
+        type: boolean
+        default: false
+      publish:
+        description: publish the release and mirror it (off to only build and inspect the artifacts)
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
   group: native-libs-${{ github.event.inputs.native }}
   cancel-in-progress: false
 env:
+  OPENCV_VERSION: 4.14.0
+  OPENCV_SHA256: ee8fb9b30eb60850431b4656447080e3737b56e45719c92b67f245950609f86e
   ZIG_VERSION: 0.17.1
   ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 jobs:
   build:
     name: Build prebuilt static libraries
+    if: github.event.inputs.opencv_shim != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -37,6 +52,7 @@ jobs:
           persist-credentials: false
 
       - name: Install zig
+        if: github.event.inputs.musl_sysroots != 'true'
         run: |
           set -eu
           name="zig-x86_64-linux-$ZIG_VERSION"
@@ -52,10 +68,111 @@ jobs:
           NATIVE: ${{ github.event.inputs.native }}
           VERSION: ${{ github.event.inputs.version }}
           TARGETS: ${{ github.event.inputs.targets }}
+          SYSROOTS: ${{ github.event.inputs.musl_sysroots }}
         run: |
           set -eu
-          python3 tools/ci/native-prebuilt.py --manifest "$MANIFEST" --native "$NATIVE" \
-            --tag "native-$NATIVE-$VERSION" --targets "$TARGETS" --out dist
+          if [ "$SYSROOTS" = true ]; then
+            sh tools/bash/fetch-musl-sysroots.sh --out "$RUNNER_TEMP/muslcc" --headers \
+              --arches "x86_64 aarch64 i686 arm riscv64"
+            python3 tools/ci/native-prebuilt.py --sysroots "$RUNNER_TEMP/muslcc" --native "$NATIVE" \
+              --tag "native-$NATIVE-$VERSION" --out dist
+          else
+            python3 tools/ci/native-prebuilt.py --manifest "$MANIFEST" --native "$NATIVE" \
+              --tag "native-$NATIVE-$VERSION" --targets "$TARGETS" --out dist
+          fi
+          {
+            echo '### Paste into the manifest'
+            echo '```toml'
+            cat dist/prebuilt.toml
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-libs
+          path: dist/
+          if-no-files-found: error
+
+  opencv:
+    name: OpenCV shim ${{ matrix.key }}
+    if: github.event.inputs.opencv_shim == 'true'
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: linux-x86_64-gnu
+            os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - key: linux-aarch64-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+          - key: macos-aarch64
+            os: macos-latest
+            container: ''
+          - key: macos-x86_64
+            os: macos-latest
+            container: ''
+          - key: windows-x86_64
+            os: windows-latest
+            container: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.os == 'Windows'
+
+      - name: Build
+        shell: bash
+        env:
+          KEY: ${{ matrix.key }}
+        run: |
+          set -eu
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            pipx install cmake && pipx install ninja
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
+          export JOBS
+          WORK="$RUNNER_TEMP/opencv" bash tools/ci/build-opencv-shim.sh "$KEY" shim-out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opencv-${{ matrix.key }}
+          path: shim-out/
+          if-no-files-found: error
+
+  opencv-pack:
+    name: Pack the OpenCV shims
+    needs: opencv
+    if: always() && github.event.inputs.opencv_shim == 'true' && needs.opencv.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: opencv-*
+          path: shims
+          merge-multiple: true
+
+      - name: Pack
+        env:
+          NATIVE: ${{ github.event.inputs.native }}
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -eu
+          ls -lR shims
+          python3 tools/ci/native-prebuilt.py --pack shims --native "$NATIVE" \
+            --tag "native-$NATIVE-$VERSION" --out dist
           {
             echo '### Paste into the manifest'
             echo '```toml'
@@ -71,7 +188,10 @@ jobs:
 
   publish:
     name: Publish the GitHub release
-    needs: build
+    needs: [build, opencv-pack]
+    if: >-
+      always() && github.event.inputs.publish != 'false' &&
+      (needs.build.result == 'success' || needs.opencv-pack.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

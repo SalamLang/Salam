@@ -1,0 +1,3 @@
+CREATE TABLE files (
+    "داده" BLOB NOT NULL PRIMARY KEY
+);

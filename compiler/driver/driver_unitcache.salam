@@ -13,6 +13,9 @@
 package driver
 
 import os
+import os.process
+import os.platform
+import sort
 import str
 import time
 import io
@@ -28,6 +31,8 @@ include ng "../nativegen/nativegen.salam"
 include pth "../sal_path.salam"
 
 const UNIT_CACHE_FORMAT := "salam-unitcache-4"
+const K_UNIT_WORKERS := 8
+const K_UNIT_FAN_BYTES := 300000
 
 if SALAM_ARCH_X64:
     func unit_cache_host(): bool: ret pkg_cache_host() end
@@ -179,6 +184,92 @@ func unit_link_triple(triple: str): str:
     ret tgt
 end
 
+func unit_size(unit: NsUnit): int:
+    ret str.ByteLen(unit.head) + str.ByteLen(unit.types) + str.ByteLen(unit.decls) +
+        str.ByteLen(unit.code) + str.ByteLen(unit.meta)
+end
+
+func unit_fan_out(
+    lgr: lg.Logger,
+    opt &: Dr,
+    o: lv.Options,
+    triple: str,
+    units: Vector<NsUnit>,
+    objs: Vector<str>,
+    todo: Vector<int>
+):
+    no_fork := SALAM_OS_WINDOWS
+    if no_fork or not unit_cache_native(opt) or todo.Len() < 2:
+        ret
+    end
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    mut sizes := HashMap {} as HashMap<int, int>
+    defer sizes.Free()
+    mut total := 0
+    each t in todo:
+        size := unit_size(units.Get(t))
+        total += size
+        sizes.Put(t, size)
+        order.Push(t)
+        if os.Exists(objs.Get(t)):
+            _old := os.Remove(objs.Get(t))
+        end
+    end
+    mut workers := platform.CpuCount()
+    workers = workers > todo.Len() ? todo.Len() : workers
+    workers = workers > K_UNIT_WORKERS ? K_UNIT_WORKERS : workers
+    if workers < 2 or total < K_UNIT_FAN_BYTES:
+        ret
+    end
+    sort.SortBy(order, (a: int, b: int): ret sizes.Get(a) > sizes.Get(b) end)
+    mut load := Vector {} as Vector<int>
+    defer load.Free()
+    mut pids := Vector {} as Vector<int>
+    defer pids.Free()
+    mut owner := Vector {} as Vector<int>
+    defer owner.Free()
+    repeat workers:
+        load.Push(0)
+    end
+    each t in order:
+        mut best := 0
+        repeat workers in w:
+            if load.Get(w) < load.Get(best):
+                best = w
+            end
+        end
+        load.Set(best, load.Get(best) + sizes.Get(t))
+        owner.Push(best)
+    end
+    io.Flush()
+    repeat workers in w:
+        pid := process.Fork()
+        if pid == 0:
+            mut why := ""
+            each k, t in order:
+                if owner.Get(k) == w and not unit_object(
+                    lgr, opt, o, triple, unit_text(units.Get(t)), objs.Get(t), why
+                ):
+                    process.ExitNow(1)
+                end
+            end
+            process.ExitNow(0)
+        end
+        pids.Push(pid)
+    end
+    repeat workers in w:
+        if pids.Get(w) > 0 and process.WaitPid(pids.Get(w)) == 0:
+            continue
+        end
+        each k, t in order:
+            if owner.Get(k) == w and os.Exists(objs.Get(t)):
+                _bad := os.Remove(objs.Get(t))
+            end
+        end
+    end
+end
+
 func unit_shipped(
     lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, making: str
 ): PkgCache:
@@ -248,6 +339,12 @@ func unit_cached_build(
     mut shipped_hits := 0
     mut made_keys := Vector {} as Vector<str>
     defer made_keys.Free()
+    mut todo := Vector {} as Vector<int>
+    defer todo.Free()
+    mut todo_keys := Vector {} as Vector<str>
+    defer todo_keys.Free()
+    mut todo_shipped := Vector {} as Vector<str>
+    defer todo_shipped.Free()
     mut ok := true
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     repeat units.Len() in i:
@@ -275,15 +372,24 @@ func unit_cached_build(
             made_keys.Push("")
             continue
         end
-        if not unit_object(lgr, opt, o, triple, unit_text(unit), obj, why):
+        todo.Push(i)
+        todo_keys.Push(key)
+        todo_shipped.Push(shipped_key)
+    end
+    unit_fan_out(lgr, opt, o, triple, units, objs, todo)
+    each n, left in todo:
+        made := objs.Get(left)
+        if not os.Exists(made) and not unit_object(
+            lgr, opt, o, triple, unit_text(units.Get(left)), made, why
+        ):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, why)
             ok = false
             break
         end
-        if i != root:
-            fresh_keys.Push(key)
-            fresh_objs.Push(obj)
-            made_keys.Push(shipped_key)
+        if left != root:
+            fresh_keys.Push(todo_keys.Get(n))
+            fresh_objs.Push(made)
+            made_keys.Push(todo_shipped.Get(n))
         end
     end
     pf.End(pf.TP_CODEGEN, _pt)

@@ -1,0 +1,157 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tensor
+
+func _win_out(size: int, k: int, s: int, lo: int, hi: int): int:
+    if size <= 0 or k <= 0 or s <= 0 or lo < 0 or hi < 0: ret 0 end
+    span := size + lo + hi - k
+    if span < 0: ret 0 end
+    ret span / s + 1
+end
+
+func _gmax(a: int, b: int): int:
+    if a > b: ret a end
+    ret b
+end
+
+@en "Conv2DPadded"
+@fa "پیچش دوبعدی حاشیه‌دار"
+pub func Conv2DPadded(
+    x &: Tensor, w &: Tensor, bias &: Tensor, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int
+): Tensor:
+    if x.Rank() != 4 or w.Rank() != 4: ret Empty() end
+    if x.shape.Get(1) != w.shape.Get(1): ret Empty() end
+    n := x.shape.Get(0)
+    c := x.shape.Get(1)
+    h := x.shape.Get(2)
+    wd := x.shape.Get(3)
+    oc := w.shape.Get(0)
+    kh := w.shape.Get(2)
+    kw := w.shape.Get(3)
+    oh := _win_out(h, kh, sh, pt, pb)
+    ow := _win_out(wd, kw, sw, pl, pr)
+    if oh <= 0 or ow <= 0: ret Empty() end
+    if bias.IsEmpty() == false and bias.Numel() != oc: ret Empty() end
+    kdim := c * kh * kw
+    p := oh * ow
+    t := Zeros4(n, oc, oh, ow)
+    mut cols := Vector {} as Vector<f32>
+    cols.Alloc(kdim * p)
+    px := x.data.data
+    pk := w.data.data
+    po := t.data.data
+    repeat n in i:
+        _im2col_win(
+            _p32(px, i * c * h * wd), c, h, wd, kh, kw, sh, sw, pt, pl, oh, ow, cols.data
+        )
+        _gemm_acc(pk, cols.data, _p32(po, i * oc * p), oc, kdim, p)
+    end
+    cols.Free()
+    if bias.IsEmpty() == false:
+        pbias := bias.data.data
+        repeat n in i:
+            sbase := i * oc * p
+            repeat oc in o:
+                b := pbias[o]
+                obase := sbase + o * p
+                repeat p in k: po[obase + k] += b end
+            end
+        end
+    end
+    ret t
+end
+
+@en "MaxPool2DPadded"
+@fa "بیشینه‌گیری دوبعدی حاشیه‌دار"
+pub func MaxPool2DPadded(
+    x &: Tensor, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int
+): Tensor:
+    if x.Rank() != 4: ret Empty() end
+    if pt >= kh or pb >= kh or pl >= kw or pr >= kw: ret Empty() end
+    h := x.shape.Get(2)
+    w := x.shape.Get(3)
+    oh := _win_out(h, kh, sh, pt, pb)
+    ow := _win_out(w, kw, sw, pl, pr)
+    if oh <= 0 or ow <= 0: ret Empty() end
+    planes := x.shape.Get(0) * x.shape.Get(1)
+    t := Zeros4(x.shape.Get(0), x.shape.Get(1), oh, ow)
+    repeat planes in c:
+        src := _p32(x.data.data, c * h * w)
+        dst := _p32(t.data.data, c * oh * ow)
+        repeat oh in oi:
+            i0 := _gmax(oi * sh - pt, 0)
+            i1 := _gmin(oi * sh - pt + kh, h)
+            repeat ow in oj:
+                j0 := _gmax(oj * sw - pl, 0)
+                j1 := _gmin(oj * sw - pl + kw, w)
+                mut best := src[i0 * w + j0]
+                repeat i1 - i0 in i:
+                    row := _p32(src, (i0 + i) * w)
+                    repeat j1 - j0 in j:
+                        v := row[j0 + j]
+                        if v > best: best = v end
+                    end
+                end
+                dst[oi * ow + oj] = best
+            end
+        end
+    end
+    ret t
+end
+
+@en "AvgPool2DPadded"
+@fa "میانگین‌گیری دوبعدی حاشیه‌دار"
+pub func AvgPool2DPadded(
+    x &: Tensor,
+    kh: int,
+    kw: int,
+    sh: int,
+    sw: int,
+    pt: int,
+    pl: int,
+    pb: int,
+    pr: int,
+    count_pad: bool
+): Tensor:
+    if x.Rank() != 4: ret Empty() end
+    if pt >= kh or pb >= kh or pl >= kw or pr >= kw: ret Empty() end
+    h := x.shape.Get(2)
+    w := x.shape.Get(3)
+    oh := _win_out(h, kh, sh, pt, pb)
+    ow := _win_out(w, kw, sw, pl, pr)
+    if oh <= 0 or ow <= 0: ret Empty() end
+    planes := x.shape.Get(0) * x.shape.Get(1)
+    t := Zeros4(x.shape.Get(0), x.shape.Get(1), oh, ow)
+    repeat planes in c:
+        src := _p32(x.data.data, c * h * w)
+        dst := _p32(t.data.data, c * oh * ow)
+        repeat oh in oi:
+            i0 := _gmax(oi * sh - pt, 0)
+            i1 := _gmin(oi * sh - pt + kh, h)
+            repeat ow in oj:
+                j0 := _gmax(oj * sw - pl, 0)
+                j1 := _gmin(oj * sw - pl + kw, w)
+                mut s := 0.0 as f32
+                repeat i1 - i0 in i:
+                    row := _p32(src, (i0 + i) * w)
+                    repeat j1 - j0 in j: s += row[j0 + j] end
+                end
+                mut cnt := (i1 - i0) * (j1 - j0)
+                if count_pad: cnt = kh * kw end
+                dst[oi * ow + oj] = s / (cnt as f32)
+            end
+        end
+    end
+    ret t
+end

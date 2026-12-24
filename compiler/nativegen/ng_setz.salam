@@ -69,6 +69,92 @@ func sz_rename(g &: Ng, i: int, r: int, q: int, uses &: Vector<int>, defs &: Vec
     ret true
 end
 
+func st_find(
+    g &: Ng, i: int, refs &: Vector<int>, uses &: Vector<int>, defs &: Vector<int>
+): int:
+    r := g.mc.r0[i]
+    mut t := i + 1
+    until t < g.mc.op.Len() and t < i + 14:
+        op := g.mc.op[t]
+        if (op == M_TEST_RR and g.mc.mk[t] == MK_NONE and g.mc.r0[t] == r and g.mc.r1[t] == r):
+            ret g.mc.sz[t] == 1 ? t : -1
+        end
+        if not sz_dead_label(g, t, refs):
+            if not flags_kept(op) and op != M_CMOV and op != M_SETCC:
+                ret -1
+            end
+            if op != M_NOP and op != M_COPY:
+                mi_regs(g, t, uses, defs)
+                if sf_has(defs, r):
+                    ret -1
+                end
+            end
+        end
+        t++
+    end
+    ret -1
+end
+
+func st_readers(g &: Ng, t: int, refs &: Vector<int>, at &: Vector<int>): bool:
+    at.Clear()
+    mut k := t + 1
+    until k < g.mc.op.Len() and k < t + 40:
+        op := g.mc.op[k]
+        if op == M_JCC or op == M_CMOV or op == M_SETCC:
+            if g.mc.cc[k] != X_E and g.mc.cc[k] != X_NE:
+                ret false
+            end
+            at.Push(k)
+        else op == M_LABEL:
+            if refs[g.mc.tgt[k]] > 0:
+                ret true
+            end
+        else op == M_JMP or op == M_CALL or op == M_CALLR or op == M_RET or sz_flag_op(g, k):
+            ret true
+        else op == M_SHIFT_RI and g.mc.cc[k] >= SH_SHL and g.mc.imm[k] > (0 as i64):
+            ret true
+        else not flags_kept(op):
+            ret false
+        end
+        k++
+    end
+    ret false
+end
+
+func setcc_test(g &: Ng):
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    mut at := Vector {} as Vector<int>
+    jump_refs(g, refs, lpos)
+    repeat g.mc.op.Len() in i:
+        r := g.mc.r0[i]
+        cc := g.mc.cc[i]
+        if g.mc.op[i] != M_SETCC or g.mc.mk[i] != MK_NONE or g.mc.sz[i] != 1 or r < 0 or
+            r >= 16 or cc == X_P or cc == X_NP:
+            continue
+        end
+        t := st_find(g, i, refs, uses, defs)
+        if t < 0 or not st_readers(g, t, refs, at) or at.Len() == 0:
+            continue
+        end
+        each k in at:
+            g.mc.cc[k] = g.mc.cc[k] == X_NE ? cc : inv_cc(cc)
+        end
+        g.mc.op[t] = M_NOP
+        if reg_dead_after(g, i, r, lpos, uses, defs, 200):
+            g.mc.op[i] = M_NOP
+            sz_drop_marks(g, i, t, r)
+        end
+    end
+    refs.Free()
+    lpos.Free()
+    uses.Free()
+    defs.Free()
+    at.Free()
+end
+
 func sz_wanted(g &: Ng, i: int): bool:
     r := g.mc.r0[i]
     if g.mc.op[i] != M_SETCC or g.mc.mk[i] != MK_NONE or g.mc.sz[i] != 1 or r < 0 or r >= 16:

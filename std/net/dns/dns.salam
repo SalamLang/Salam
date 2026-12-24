@@ -295,7 +295,7 @@ func _decode_txt(data: void*, pos: int, rdlength: int): str:
         label_len := _ub(data, p)
         cstart := p + 1
         if cstart + label_len > end_pos: ret out end
-        out += _bytes_to_str((data as i64 + cstart) as void*, label_len)
+        if label_len > 0: out += _bytes_to_str((data as i64 + cstart) as void*, label_len) end
         p = cstart + label_len
     end
     ret out
@@ -453,54 +453,42 @@ func _query_tcp(host: str, port: int, q: compress.ByteBuf, deadline: i64, out &:
     ret true
 end
 
-func _free_records(records &: Records):
-    each record in records.items:
-        if record.name.Len() > 0: mem.Free(record.name as void*) end
-        if record.data.Len() > 0: mem.Free(record.data as void*) end
-    end
-    records.items.Free()
-end
-
-func _free_message(message &: Message):
-    each question in message.questions.items:
-        if question.name.Len() > 0: mem.Free(question.name as void*) end
-    end
-    message.questions.items.Free()
-    _free_records(message.answers)
-    _free_records(message.authorities)
-    _free_records(message.extras)
-end
-
 func _lookup_records(name: str, qtype: int): Records:
     mut out := Records {}
-    servers := DefaultServers()
+    mut servers := DefaultServers()
     mut si := 0
     until si < servers.Len():
-        msg := QueryServer(servers.Get(si), name, qtype, 3000)
+        mut msg := QueryServer(servers.Get(si), name, qtype, 3000)
         if msg.answers.items.Len() > 0:
             mut i := 0
             until i < msg.answers.items.Len():
                 rec := msg.answers.items.Get(i)
                 if rec.rtype == qtype:
-                    out.items.Push(rec)
+                    mut kept := rec
+                    kept.name = str.Clone(rec.name)
+                    kept.data = str.Clone(rec.data)
+                    out.items.Push(kept)
                 end
                 i++
             end
+            FreeMessage(msg)
             si = servers.Len()
             continue
         end
+        FreeMessage(msg)
         si++
     end
+    servers.FreeAll()
     ret out
 end
 
-func _records_to_strings(recs: Records): Vector<str>:
+func _lookup_strings(name: str, qtype: int): Vector<str>:
+    mut recs := _lookup_records(name, qtype)
     mut out := Vector {} as Vector<str>
-    mut i := 0
-    until i < recs.items.Len():
-        out.Push(recs.items.Get(i).data)
-        i++
+    each rec in recs.items:
+        out.Push(str.Clone(rec.data))
     end
+    FreeRecords(recs)
     ret out
 end
 
@@ -608,6 +596,28 @@ pub func Decode(data: void*, n: int): Message:
     ret msg
 end
 
+@en "FreeRecords"
+@fa "آزادسازی رکوردها"
+pub func FreeRecords(records &: Records):
+    each record in records.items:
+        if record.name.Len() > 0: mem.Free(record.name as void*) end
+        if record.data.Len() > 0: mem.Free(record.data as void*) end
+    end
+    records.items.Free()
+end
+
+@en "FreeMessage"
+@fa "آزادسازی پیام"
+pub func FreeMessage(message &: Message):
+    each question in message.questions.items:
+        if question.name.Len() > 0: mem.Free(question.name as void*) end
+    end
+    message.questions.items.Free()
+    FreeRecords(message.answers)
+    FreeRecords(message.authorities)
+    FreeRecords(message.extras)
+end
+
 @en "Lookup"
 @fa "جستجو"
 pub func Lookup(host: str): str:
@@ -656,10 +666,10 @@ pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Messa
             until_when := timeout_ms > 0 ? deadline : sync.NowMs() + (3000 as i64)
             if _query_tcp(host, port, q, until_when, whole):
                 if whole.qr and whole.id == id:
-                    _free_message(reply)
+                    FreeMessage(reply)
                     ret whole
                 end
-                _free_message(whole)
+                FreeMessage(whole)
             end
         end
         ret reply
@@ -673,7 +683,8 @@ pub func DefaultServers(): Vector<str>:
     if SALAM_OS_UNIX:
         if os.Exists("/etc/resolv.conf"):
             content := io.ReadFile("/etc/resolv.conf")
-            lines := str.Split(content, "\n")
+            mut lines := str.Split(content, "\n")
+            defer lines.FreeAll()
             mut i := 0
             until i < lines.Len():
                 line := _strip(lines.Get(i))
@@ -697,21 +708,23 @@ end
 @en "LookupA"
 @fa "جستجوی آ"
 pub func LookupA(name: str): Vector<str>:
-    ret _records_to_strings(_lookup_records(name, TypeA))
+    ret _lookup_strings(name, TypeA)
 end
 
 @en "LookupAAAA"
 @fa "جستجوی کواداِی"
 pub func LookupAAAA(name: str): Vector<str>:
-    ret _records_to_strings(_lookup_records(name, TypeAAAA))
+    ret _lookup_strings(name, TypeAAAA)
 end
 
 @en "LookupCNAME"
 @fa "جستجوی سی‌نیم"
 pub func LookupCNAME(name: str): str:
-    recs := _lookup_records(name, TypeCNAME)
-    if recs.items.Len() > 0: ret recs.items.Get(0).data end
-    ret ""
+    mut names := _lookup_strings(name, TypeCNAME)
+    mut first := ""
+    if names.Len() > 0: first = str.Clone(names.Get(0)) end
+    names.FreeAll()
+    ret first
 end
 
 @en "LookupMX"
@@ -729,7 +742,7 @@ end
 @en "LookupTXT"
 @fa "جستجوی تی‌ایکس‌تی"
 pub func LookupTXT(name: str): Vector<str>:
-    ret _records_to_strings(_lookup_records(name, TypeTXT))
+    ret _lookup_strings(name, TypeTXT)
 end
 
 @en "LookupPTR"
@@ -738,5 +751,5 @@ pub func LookupPTR(ip: str): Vector<str>:
     mut rname := _reverse_name4(ip)
     if rname.Len() == 0: rname = _reverse_name6(ip) end
     if rname.Len() == 0: ret Vector {} end
-    ret _records_to_strings(_lookup_records(rname, TypePTR))
+    ret _lookup_strings(rname, TypePTR)
 end

@@ -10,6 +10,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - A `time.DateTime` field of a stored struct is a time column: INTEGER seconds on SQLite, `TIMESTAMPTZ` on PostgreSQL, `DATETIME` holding UTC on MySQL, in whole seconds. `db.orm` rows and `queries/` read and bind it, and `salam migrate diff` writes it.
 - Fixes a `queries/` file failing to build when it reads a column of a validated type.
+- Fixes a build with several `queries/` files that could fail with a false "two queries are named" error (E470), because the compiler read a name it had already freed.
 - `archive` and `compress` take a buffer as it is: every reader that unpacks or lists data in memory has a `...Buf` form (`ZipListBuf`, `TarGzExtractByNameBuf`, `RarExtractBuf`, `SevenZipListBuf`, `DetectBuf`, `GzipDecompressMaxBuf`, `ZstdCompressLevelBuf` and so on), so `z.data, z.len` is no longer needed and strict memory checks can follow the buffer.
 - In an API project with `[db]`, the texts of rows read through `db.orm` and `queries/` are freed after the answer is sent, for every route where the compiler can show that nothing keeps them. With the list fix below, `GET /users` on the SQLite starter went from about 12 kB to under 100 bytes per call, and `GET /users/1` from 192 bytes to none.
 - The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call.

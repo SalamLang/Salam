@@ -44,6 +44,7 @@ struct InitCfg:
     pub fa: bool = false
     pub rpc: bool = false
     pub db: bool = false
+    pub full: bool = false
 end
 
 func stdin_is_tty(): bool:
@@ -106,6 +107,9 @@ func norm_kind(k: str): str:
     end
     if str.Equals(t, "server") or str.Equals(t, "http"):
         ret "api"
+    end
+    if str.Equals(t, "full-stack") or str.Equals(t, "full"):
+        ret "fullstack"
     end
     ret t
 end
@@ -410,7 +414,13 @@ func confirm_create(cfg: InitCfg, dir: str, fa: bool): bool:
         summary_line("description", cfg.desc)
     end
     summary_line("type", cfg.kind)
-    summary_line("platforms", str.Join(cfg.platforms, ", "))
+    if str.Equals(cfg.kind, "fullstack"):
+        summary_line("front end", cfg.web)
+        summary_line("design", cfg.design)
+        summary_line("database", cfg.db ? "sqlite" : "memory")
+    else:
+        summary_line("platforms", str.Join(cfg.platforms, ", "))
+    end
     if str.Equals(cfg.kind, "dsl"):
         summary_line("design", cfg.design)
         if has_item(cfg.platforms, "web"):
@@ -434,12 +444,14 @@ func choose_kind(opt &: dr.Dr, fa: bool, interactive: bool): str:
     if not interactive:
         ret "cli"
     end
-    names := strs3("cli", "api", "dsl")
-    notes := strs3(
+    mut names := strs3("cli", "api", "dsl")
+    mut notes := strs3(
         tx(fa, "a program that runs in the terminal", "برنامه ای که در ترمینال اجرا می شود"),
         tx(fa, "a backend: routes, middleware, inputs and outputs", "یک بک اند: مسیرها، میان افزارها، ورودی ها و خروجی ها"),
         tx(fa, "an app written in the Salam page language (UI)", "برنامه ای با زبان صفحه سلام (رابط کاربری)")
     )
+    names.Push("fullstack")
+    notes.Push(tx(fa, "a website and its API: api/ and web/ in one folder", "یک وب سایت و رابط آن: api/ و web/ در یک پوشه"))
     ret ask_one(tx(fa, "What kind of project is it?", "پروژه از چه نوعی است؟"), names, notes, 0, fa)
 end
 
@@ -510,6 +522,59 @@ func choose_web(opt &: dr.Dr, fa: bool, interactive: bool): str:
         tx(fa, "server rendered pages with server funcs; builds a small server", "صفحه های ساخته شده روی سرور با تابع های سرور؛ یک سرور کوچک می سازد")
     )
     ret ask_one(tx(fa, "How should the website work?", "وب سایت چگونه کار کند؟"), names, notes, 0, fa)
+end
+
+func choose_front(opt &: dr.Dr, fa: bool, interactive: bool): str:
+    if str.Len(opt.init_web) > 0:
+        ret str.Lower(opt.init_web)
+    end
+    if not interactive:
+        ret "spa"
+    end
+    names := strs2("spa", "ssr")
+    notes := strs2(
+        tx(fa, "a single page app: any web server serves it, the browser calls the API", "برنامه تک صفحه ای: هر وب سروری آن را ارائه می دهد و مرورگر رابط را صدا می زند"),
+        tx(fa, "server rendered pages: a small web server calls the API", "صفحه های ساخته شده روی سرور: یک وب سرور کوچک رابط را صدا می زند")
+    )
+    ret ask_one(tx(fa, "How should the front end work?", "بخش کاربری چگونه کار کند؟"), names, notes, 0, fa)
+end
+
+func choose_db(opt &: dr.Dr, fa: bool, interactive: bool): bool:
+    if str.Len(opt.init_db) > 0:
+        ret str.Equals(opt.init_db, "sqlite")
+    end
+    if not interactive:
+        ret false
+    end
+    names := strs2("memory", "sqlite")
+    notes := strs2(
+        tx(fa, "data is gone when the API stops, nothing to install", "با توقف رابط داده ها پاک می شوند، چیزی نصب نمی خواهد"),
+        tx(fa, "data is kept in a file, needs libsqlite3", "داده ها در یک فایل می مانند، به libsqlite3 نیاز دارد")
+    )
+    ret str.Equals(ask_one(tx(fa, "Where should the API keep its data?", "رابط داده ها را کجا نگه دارد؟"), names, notes, 0, fa), "sqlite")
+end
+
+// Asks what a full stack project needs beyond its name; 0 or an exit code.
+func full_questions(opt &: dr.Dr, cfg &: InitCfg, fa: bool, interactive: bool): int:
+    if str.Len(opt.init_platforms) > 0:
+        io.EPrintln("salam: --platforms is not used by type 'fullstack' (the api builds for desktop systems, the web part for the browser)")
+        ret 2
+    end
+    cfg.web = choose_front(opt, fa, interactive)
+    if not str.Equals(cfg.web, "spa") and not str.Equals(cfg.web, "ssr"):
+        io.EPrintln("salam: unknown web mode '" + cfg.web + "' for type 'fullstack' (choose spa or ssr)")
+        ret 2
+    end
+    cfg.design = choose_design(opt, fa, interactive)
+    if not str.Equals(cfg.design, "shadcn") and not str.Equals(cfg.design, "none"):
+        io.EPrintln("salam: unknown design system '" + cfg.design + "' (choose shadcn or none)")
+        ret 2
+    end
+    cfg.db = choose_db(opt, fa, interactive)
+    mut plats := platform_choices("cli")
+    plats.Push("web")
+    cfg.platforms = plats
+    ret 0
 end
 
 func valid_name(name: str): bool:
@@ -594,6 +659,12 @@ func init_manifest(cfg: InitCfg): str:
     end
     if str.Equals(cfg.kind, "api"):
         t += tpl_api_toml(cfg.fa) + (cfg.rpc ? tpl_api_rpc_toml(cfg.name) : "")
+        if cfg.full:
+            t += tpl_full_api_toml()
+        end
+    end
+    if cfg.full and str.Equals(cfg.kind, "dsl") and str.Equals(cfg.web, "spa"):
+        t += tpl_full_proxy_toml()
     end
     t += "\n[dependencies]\n"
     ret t
@@ -755,8 +826,12 @@ func write_project(dir: str, cfg: InitCfg, made &: Vector<str>): bool:
             ret false
         end
     else:
-        if not emit(dir, "main.salam", tpl_app_main(fa), made) or
-            not emit(dir, "components/site_header.salam", tpl_app_header(fa), made) or
+        mut main_text := tpl_app_main(fa)
+        if cfg.full and str.Equals(cfg.web, "ssr"):
+            main_text = tpl_full_ssr_main(fa, main_text)
+        end
+        if not emit(dir, "main.salam", main_text, made) or
+            not emit(dir, "components/site_header.salam", cfg.full ? tpl_full_header(fa, tpl_app_header(fa)) : tpl_app_header(fa), made) or
             not emit(dir, "components/counter.salam", tpl_app_counter(fa), made) or
             not emit(dir, "stores/clicks.salam", tpl_app_store(fa), made) or
             not emit(dir, "pages/index.salam", tpl_app_index(fa), made) or
@@ -764,7 +839,11 @@ func write_project(dir: str, cfg: InitCfg, made &: Vector<str>): bool:
             not emit(dir, "pages/_404.salam", tpl_app_404(fa), made):
             ret false
         end
-        if has_item(cfg.platforms, "web") and str.Equals(cfg.web, "ssr"):
+        if cfg.full:
+            if not write_full_web(dir, cfg, made):
+                ret false
+            end
+        else has_item(cfg.platforms, "web") and str.Equals(cfg.web, "ssr"):
             if not emit(dir, "server/greeting.salam", tpl_app_server(fa), made) or
                 not emit(dir, "pages/hello.salam", tpl_app_hello(fa), made):
                 ret false
@@ -778,6 +857,43 @@ func write_project(dir: str, cfg: InitCfg, made &: Vector<str>): bool:
         ret false
     end
     ret emit(dir, "README.md", init_readme(cfg), made)
+end
+
+// The users page of a full stack project and what deploys the web part.
+func write_full_web(dir: str, cfg: InitCfg, made &: Vector<str>): bool:
+    fa := cfg.fa
+    if str.Equals(cfg.web, "ssr"):
+        ret emit(dir, "server/users.salam", tpl_full_ssr_server(fa), made) and
+            emit(dir, "pages/users.salam", tpl_full_ssr_page(fa), made) and
+            emit(dir, "Dockerfile", tpl_full_ssr_dockerfile(), made) and
+            emit(dir, ".dockerignore", tpl_full_web_dockerignore(), made)
+    end
+    ret emit(dir, "stores/users.salam", tpl_full_spa_store(fa), made) and
+        emit(dir, "pages/users.salam", tpl_full_spa_page(fa), made) and
+        emit(dir, "Dockerfile", tpl_full_spa_dockerfile(), made) and
+        emit(dir, "Caddyfile", tpl_full_caddyfile(), made) and
+        emit(dir, ".dockerignore", tpl_full_web_dockerignore(), made)
+end
+
+func write_full_project(dir: str, cfg: InitCfg, made &: Vector<str>): bool:
+    mut api := cfg
+    api.kind = "api"
+    api.full = true
+    api.platforms = platform_choices("cli")
+    mut web := cfg
+    web.kind = "dsl"
+    web.full = true
+    web.platforms = Vector {} as Vector<str>
+    web.platforms.Push("web")
+    if not write_project(project_path(dir, "api"), api, made) or
+        not write_project(project_path(dir, "web"), web, made):
+        ret false
+    end
+    ssr := str.Equals(cfg.web, "ssr")
+    ret emit(dir, "salam.toml", tpl_full_manifest(cfg.name, cfg.desc, str.TrimPrefix(co.VERSION, "v")), made) and
+        emit(dir, ".gitignore", ".salam-build/\n*.db\n", made) and
+        emit(dir, "compose.yaml", tpl_full_compose(ssr), made) and
+        emit(dir, "README.md", tpl_full_readme(cfg.fa, cfg.name, cfg.desc, ssr), made)
 end
 
 func init_warnings(cfg: InitCfg, fa: bool):
@@ -816,15 +932,23 @@ func init_wizard(opt &: dr.Dr, dir: str, default_name: str): int:
         cfg.desc = ask_text(tx(fa, "Description (optional)", "توضیح (اختیاری)"), "")
     end
     cfg.kind = choose_kind(opt, fa, interactive)
-    if not str.Equals(cfg.kind, "cli") and not str.Equals(cfg.kind, "api") and not str.Equals(cfg.kind, "dsl"):
-        io.EPrintln("salam: unknown project type '" + cfg.kind + "' (choose cli, api or dsl)")
+    if not str.Equals(cfg.kind, "cli") and not str.Equals(cfg.kind, "api") and not str.Equals(cfg.kind, "dsl") and
+        not str.Equals(cfg.kind, "fullstack"):
+        io.EPrintln("salam: unknown project type '" + cfg.kind + "' (choose cli, api, dsl or fullstack)")
         ret 2
     end
-    mut plats := Vector {} as Vector<str>
-    if not choose_platforms(opt, cfg.kind, fa, interactive, plats):
-        ret 2
+    if str.Equals(cfg.kind, "fullstack"):
+        rc_full := full_questions(opt, cfg, fa, interactive)
+        if rc_full != 0:
+            ret rc_full
+        end
+    else:
+        mut plats := Vector {} as Vector<str>
+        if not choose_platforms(opt, cfg.kind, fa, interactive, plats):
+            ret 2
+        end
+        cfg.platforms = plats
     end
-    cfg.platforms = plats
     if str.Equals(cfg.kind, "dsl"):
         cfg.design = choose_design(opt, fa, interactive)
         if not str.Equals(cfg.design, "shadcn") and not str.Equals(cfg.design, "none"):
@@ -845,7 +969,8 @@ func init_wizard(opt &: dr.Dr, dir: str, default_name: str): int:
     end
     mut made := Vector {} as Vector<str>
     defer made.Free()
-    if not write_project(target, cfg, made):
+    full := str.Equals(cfg.kind, "fullstack")
+    if not (full ? write_full_project(target, cfg, made) : write_project(target, cfg, made)):
         ret 2
     end
     mut cd := ""

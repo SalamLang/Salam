@@ -94,6 +94,7 @@ func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
     if sym == 0:
         out = diff_literal(a, nid)
     else sym_at(s, sym).kind == SYM_CONST and sym_at(s, sym).decl != 0:
+        s.cur = sym_at(s, sym).home
         out = diff_const(s, a, at.Get(a, sym_at(s, sym).decl).a, depth + 1)
     end
     s.cur = save
@@ -108,7 +109,6 @@ func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
         end
     end
     mut cv := ConstVal {}
-    diff_widen(s, a, nid, 0)
     if sema_const_eval(s, a, nid, cv):
         if cv.kind == CV_INT:
             out = str.FromInt(cv.i)
@@ -121,25 +121,23 @@ func diff_const(s &: Sema, a &: at.Ast, nid: int, depth: int): str:
     ret out
 end
 
-func diff_widen(s &: Sema, a &: at.Ast, nid: int, depth: int):
-    if nid == 0 or depth > 16:
-        ret
+func diff_calls(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
     end
     n := at.Get(a, nid)
-    if (n.kind == at.AST_BINARY or n.kind == at.AST_UNARY) and n.type_str.Len() == 0:
-        at.SetTypeStr(a, nid, "i64")
+    if n.kind == at.AST_CALL:
+        ret true
     end
-    save := s.cur
-    sym := diff_named(s, a, nid)
-    if sym != 0 and sym_at(s, sym).kind == SYM_CONST and sym_at(s, sym).decl != 0:
-        diff_widen(s, a, at.Get(a, sym_at(s, sym).decl).a, depth + 1)
+    if diff_calls(a, n.a) or diff_calls(a, n.b) or diff_calls(a, n.c):
+        ret true
     end
-    s.cur = save
-    if n.kind == at.AST_BINARY or n.kind == at.AST_UNARY or n.kind == at.AST_TERNARY:
-        diff_widen(s, a, n.a, depth + 1)
-        diff_widen(s, a, n.b, depth + 1)
-        diff_widen(s, a, n.c, depth + 1)
+    repeat n.list.Len() in i:
+        if diff_calls(a, n.list.Get(i)):
+            ret true
+        end
     end
+    ret false
 end
 
 func diff_validate(s &: Sema, a &: at.Ast, program: int):
@@ -150,6 +148,18 @@ func diff_validate(s &: Sema, a &: at.Ast, program: int):
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
         d := at.Get(a, did)
+        if d.synthetic or d.is_embedded or diff_calls(a, d.a):
+            continue
+        end
+        if d.kind == at.AST_CONST_DECL or d.kind == at.AST_VAR_DECL:
+            _file := sema_use_decl_file(s, a, did)
+            sema_use_decl_lang(s, a, did, save_lang)
+            check_toplevel(s, a, did)
+        end
+    end
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
         if d.synthetic or d.is_embedded or d.kind != at.AST_STRUCT_DEF:
             continue
         end
@@ -157,14 +167,19 @@ func diff_validate(s &: Sema, a &: at.Ast, program: int):
         sema_use_decl_lang(s, a, did, save_lang)
         struct_rules_validate(s, a, did)
         model_validate(s, a, did)
+        if at.Models(a, d.ext).Len() == 0:
+            continue
+        end
+        ssym := scope_lookup_local(s, s.global, d.name)
         repeat d.list.Len() in j:
             fid := d.list.Get(j)
             f := at.Get(a, fid)
-            if f.kind == at.AST_FIELD and f.a != 0:
-                g_diff_defaults.Put(
-                    model_default_node(a, fid), diff_const(s, a, model_default_node(a, fid), 0)
-                )
+            nid := model_default_node(a, fid)
+            if ssym == 0 or f.kind != at.AST_FIELD or f.a == 0 or diff_calls(a, f.a):
+                continue
             end
+            check_field_default(s, a, ssym, fid)
+            g_diff_defaults.Put(fid, diff_const(s, a, nid, 0))
         end
     end
     s.cur = save_cur
@@ -264,8 +279,9 @@ func model_diff_capture(s &: Sema, a &: at.Ast):
                 name = c.name.Copy(), kind = c.kind.Copy(), maxlen = c.maxlen, nullable = c.nullable
             }
             if c.defaulted:
-                dn := model_default_node(a, c.node)
-                col.fallback = g_diff_defaults.Has(dn) ? g_diff_defaults.Get(dn) : diff_literal(a, dn)
+                if g_diff_defaults.Has(c.node):
+                    col.fallback = g_diff_defaults.Get(c.node)
+                end
             end
             t.columns.Push(col)
         end

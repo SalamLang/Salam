@@ -198,7 +198,7 @@ for lang in en fa; do
     cd "helpers_$lang" || exit 1
     diff_run grow .
     show migrations/002_grow.sql
-    sed -i.bak '/ u\.later$/,+1d; /ک\.ندارد$/,+1d; /func Later(/d; /تابع بعدی(/d' models/all.salam
+    sed -i.bak '/^pub func Later(/,/^end$/d; /^همگانی تابع بعدی(/,/^پایان$/d' models/all.salam
     "$salam" check main.salam --no-color --log-level=error 2>&1
     echo "check $?"
     diff_run again .

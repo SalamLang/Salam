@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A `Vector<u8>` field of a stored struct is a blob column: BLOB on SQLite, `BYTEA` on PostgreSQL, `LONGBLOB` on MySQL. `db.orm` rows, `queries/` and `salam migrate diff` handle it. `db.Args` takes bytes with `sql.AddBlob`, and `db.Rows` has `Blob(col)`: your own implementation of `db.Rows` has to add it. In `queries/`, a blob result that was read as `str` before is now a `Vector<u8>`.
 - A `time.DateTime` field of a stored struct is a time column: INTEGER seconds on SQLite, `TIMESTAMPTZ` on PostgreSQL, `DATETIME` holding UTC on MySQL, in whole seconds. `db.orm` rows and `queries/` read and bind it, and `salam migrate diff` writes it.
 - Fixes a `queries/` file failing to build when it reads a column of a validated type.
 - Fixes a build with several `queries/` files that could fail with a false "two queries are named" error (E470), because the compiler read a name it had already freed.

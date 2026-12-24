@@ -27,6 +27,9 @@ pub struct Store<K, T>:
     @en "collection"
     @fa "مجموعه"
     pub collection: str = ""
+    @en "key"
+    @fa "فیلد کلید"
+    pub key: str = "id"
     @en "query_by"
     @fa "فیلدهای جستجو"
     pub query_by: str = ""
@@ -36,7 +39,7 @@ pub struct Store<K, T>:
     pub func Put(id: K, value: T) throw:
         text := "" + id
         defer mem.Free(text as void*)
-        document := try _store_document(json.Marshal(value), text)
+        document := try _store_document(json.Marshal(value), this.key, text)
         defer mem.Free(document as void*)
         try _store_upsert(this.client, this.collection, document)
     end
@@ -52,7 +55,7 @@ pub struct Store<K, T>:
         each value in values:
             all.Push(json.Marshal(value))
         end
-        try _store_import(this.client, this.collection, all)
+        try _store_import(this.client, this.collection, this.key, all)
     end
 
     @en "Get"
@@ -145,7 +148,7 @@ func _store_id(id: str) throw:
     end
 end
 
-func _store_span(document: str, from &: int, till &: int): bool:
+func _store_span(document: str, name: str, from &: int, till &: int): bool:
     l := str.ByteLen(document)
     bytes := (document as void*) as u8*
     mut p := _ws(document, 0)
@@ -161,9 +164,11 @@ func _store_span(document: str, from &: int, till &: int): bool:
         if ke <= p:
             ret false
         end
-        key := str.ByteSub(document, p, ke - p)
-        wanted := key == "\"id\""
-        mem.Free(key as void*)
+        member := str.ByteSub(document, p, ke - p)
+        found := json.Unquote(member)
+        wanted := found == name
+        mem.Free(member as void*)
+        mem.Free(found as void*)
         p = _ws(document, ke)
         if p >= l or bytes[p] as int != 58:
             ret false
@@ -218,42 +223,53 @@ func _store_prefix(document: str, literal: str): str:
     ret str.BufStr(sb)
 end
 
-func _store_document(document: str, id: str): str throw:
-    defer mem.Free(document as void*)
-    try _store_id(id)
-    literal := json.Str(id)
-    defer mem.Free(literal as void*)
-    mut from := 0
-    mut till := 0
-    if not _store_span(document, from, till):
-        ret _store_prefix(document, literal)
-    end
+func _store_holds(document: str, from: int, till: int, id: str): bool:
     raw := str.ByteSub(document, from, till - from)
     found := json.Unquote(raw)
     same := found == id
     mem.Free(raw as void*)
     mem.Free(found as void*)
-    if not same:
-        message := "typesense: the 'id' field of the value is not the id " + id
-        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    ret same
+end
+
+func _store_differs(name: str, id: str) throw:
+    message := "typesense: the '" + name + "' field of the value is not the id " + id
+    throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+end
+
+func _store_document(document: str, key: str, id: str): str throw:
+    defer mem.Free(document as void*)
+    try _store_id(id)
+    mut from := 0
+    mut till := 0
+    if key != "id" and _store_span(document, key, from, till):
+        if not _store_holds(document, from, till, id):
+            try _store_differs(key, id)
+        end
+    end
+    literal := json.Str(id)
+    defer mem.Free(literal as void*)
+    if not _store_span(document, "id", from, till):
+        ret _store_prefix(document, literal)
+    end
+    if not _store_holds(document, from, till, id):
+        try _store_differs("id", id)
     end
     ret _store_splice(document, from, till, literal)
 end
 
-func _store_keyed(document: str): str throw:
+func _store_keyed(document: str, key: str): str throw:
     mut from := 0
     mut till := 0
-    if not _store_span(document, from, till):
-        try _store_invalid("typesense: the value has no 'id' field")
+    if not _store_span(document, key, from, till):
+        message := "typesense: the value has no '" + key + "' field"
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
     end
     raw := str.ByteSub(document, from, till - from)
     defer mem.Free(raw as void*)
     id := json.Unquote(raw)
     defer mem.Free(id as void*)
-    try _store_id(id)
-    literal := json.Str(id)
-    defer mem.Free(literal as void*)
-    ret _store_splice(document, from, till, literal)
+    ret try _store_document(str.Clone(document), key, id)
 end
 
 func _store_number(text: str): bool:
@@ -279,7 +295,7 @@ end
 func _store_typed(document: str, template: str): str:
     mut from := 0
     mut till := 0
-    if not _store_span(template, from, till):
+    if not _store_span(template, "id", from, till):
         ret str.Clone(document)
     end
     bytes := (template as void*) as u8*
@@ -287,7 +303,7 @@ func _store_typed(document: str, template: str): str:
     if first != 45 and (first < 48 or first > 57):
         ret str.Clone(document)
     end
-    if not _store_span(document, from, till):
+    if not _store_span(document, "id", from, till):
         ret str.Clone(document)
     end
     raw := str.ByteSub(document, from, till - from)
@@ -355,8 +371,8 @@ func _store_upsert(c: Client, collection: str, document: str) throw:
     end
 end
 
-func _store_line(out &: str.StringBuilder, document: str) throw:
-    keyed := try _store_keyed(document)
+func _store_line(out &: str.StringBuilder, key: str, document: str) throw:
+    keyed := try _store_keyed(document, key)
     line := json.Minify(keyed)
     if str.BufLen(out) > 0:
         str.BufAppendChar(out, 10)
@@ -385,12 +401,12 @@ func _store_report(answer: str) throw:
     end
 end
 
-func _store_import(c: Client, collection: str, documents: Vector<str>) throw:
+func _store_import(c: Client, collection: str, key: str, documents: Vector<str>) throw:
     try _store_collection(collection)
     mut lines := str.NewBuilder()
     defer str.BufFree(lines)
     each document in documents:
-        try _store_line(lines, document)
+        try _store_line(lines, key, document)
     end
     body := str.BufStr(lines)
     defer mem.Free(body as void*)

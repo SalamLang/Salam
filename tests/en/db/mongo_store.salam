@@ -1,0 +1,240 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := Vector {} as Vector<str>
+
+struct Movie:
+    pub id: int = 0
+    pub title: str = ""
+end
+
+struct Note:
+    pub id: str = ""
+    pub tags: HashMap<str, str> = HashMap {}
+    pub big: u64 = 0
+end
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func batch(ids: Vector<int>): bson.Doc:
+    reply := bson.New()
+    reply.Open("cursor").OpenArray("firstBatch")
+    each id in ids:
+        reply.OpenItem().Add("_id", id).Add("id", id).Add("title", id == 7 ? "Seven" : "Eight").Close()
+    end
+    reply.Close().Add("id", 0 as i64).Add("ns", "shop.movies").Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func statements(body: u8*, at: int, stop: int): str:
+    mut i := at + 5
+    until body[i] != (0 as u8):
+        i++
+    end
+    i++
+    mut out := ""
+    until i < stop:
+        size := get32(body, i)
+        item := bson.FromBytes((body as i64 + i) as void*, size)
+        out += " " + item.ToJson()
+        item.Free()
+        i += size
+    end
+    ret out
+end
+
+func answer(command: str, request: bson.Doc, extra: str): bson.Doc:
+    mut reply := bson.New()
+    if command == "isMaster":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+    else command == "find":
+        filter := request.Get("filter").AsDoc().ToJson()
+        mut entry := "find " + filter
+        if request.Has("sort"): entry += " sort " + request.Get("sort").AsDoc().ToJson() end
+        if request.Has("limit"): entry += " limit " + request.Get("limit").AsInt() end
+        seen.Push(entry)
+        mut ids := Vector {} as Vector<int>
+        if filter.Find("\"_id\":7") >= 0:
+            ids.Push(7)
+        else filter.Find("$text") >= 0 or filter == "{}" or filter.Find("title") >= 0:
+            ids.Push(7)
+            ids.Push(8)
+        else filter.Find("\"denied\"") >= 0:
+            reply.Add("errmsg", "not authorized").Add("code", 13).Add("codeName", "Unauthorized")
+            reply.Add("ok", 0.0)
+            ret reply
+        end
+        ret batch(ids)
+    else command == "delete":
+        mut text := request.Has("deletes") ? request.Get("deletes").AsDoc().ToJson() : ""
+        text += extra
+        seen.Push("delete " + text)
+        reply.Add("n", text.Find("\"_id\":7") >= 0 ? 1 : 0)
+    else command == "update":
+        mut text := request.Has("updates") ? request.Get("updates").AsDoc().ToJson() : ""
+        text += extra
+        seen.Push("update " + text)
+        reply.Add("n", 1).Add("nModified", 1)
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        size := get32(body, 5)
+        request := bson.FromBytes((body as i64 + 5) as void*, size)
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        extra := rest > 5 + size + 4 ? statements(body, 5 + size, rest) : ""
+        send(c, get32(header, 4), answer(command, request, extra))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func run(client: mongodb.Client) throw:
+    movies := mongodb.NewStore<int, Movie>(client.DB("shop").Coll("movies"))
+    try movies.Put(7, Movie { id = 7, title = "Seven" })
+    println (try movies.Get(7)).Unwrap().title
+    println (try movies.Get(9)).IsNone(), try movies.Has(7), try movies.Has(9)
+    println try movies.Delete(7), try movies.Delete(9)
+    mut both := Vector {} as Vector<Movie>
+    both.Push(Movie { id = 1, title = "One" })
+    both.Push(Movie { id = 2, title = "Two" })
+    try movies.PutAll(both)
+    found := try movies.Search("seven", 2)
+    each m in found:
+        println m.id, m.title
+    end
+    println (try movies.Search("", 5)).Len()
+    filter := bson.New().Add("title", "Seven")
+    println (try movies.SearchWith(filter, bson.Doc {})).Len()
+    filter.Free()
+    notes := mongodb.NewStore<str, Note>(client.DB("shop").Coll("notes"))
+    try notes.Put(`{"$ne":null}`, Note { id = `{"$ne":null}` })
+    try:
+        mut bad := Note { id = "1" }
+        bad.tags.Put("$where", "x")
+        try notes.Put("1", bad)
+    catch e:
+        println e.message
+    end
+    try:
+        try notes.Put("1", Note { id = "1", big = 18446744073709551615 })
+    catch e:
+        println e.message
+    end
+    try:
+        try movies.Put(5, Movie { id = 6 })
+    catch e:
+        println e.message
+    end
+    try:
+        _e := try notes.Get("")
+    catch e:
+        println e.kind == ErrorKind.InvalidArgument, e.message
+    end
+    try:
+        _d := try notes.Get("denied")
+    catch e:
+        println e.kind == ErrorKind.PermissionDenied, e.message
+    end
+    try:
+        _s := try movies.Search("x", 0)
+    catch e:
+        println e.message
+    end
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    client := mongodb.Connect("mongodb://127.0.0.1:" + PORT + "/?directConnection=true")
+    try:
+        try run(client)
+    catch e:
+        println "failed:", e.message
+    end
+    client.RunCommand("admin", bson.New().Add("shutdown", 1)).Free()
+    client.Close()
+    join(t)
+    each request in seen:
+        println request
+    end
+end

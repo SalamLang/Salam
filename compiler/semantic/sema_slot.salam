@@ -789,6 +789,54 @@ func sl_takes(s &: Sema, a &: at.Ast, call: int, slot: int, nid: int): bool:
     ret first < 0
 end
 
+func sl_lent_whole(s &: Sema, v &: Vf, a &: at.Ast, init: int, tail: str): int:
+    if init == 0 or vf_ptr(at.At(a, init).type_str):
+        ret 0
+    end
+    k := at.KindOf(a, init)
+    if k == at.AST_STRUCT_LIT and str.Len(tail) > 1:
+        rest := str.IndexOf(str.Substr(tail, 1, str.Len(tail) - 1), ".")
+        field := str.Substr(tail, 1, rest < 0 ? str.Len(tail) - 1 : rest)
+        repeat at.ChildCount(a, init) in i:
+            c := at.Child(a, init, i)
+            if at.KindOf(a, c) == at.AST_FIELD_INIT and str.Equals(at.At(a, c).name, field):
+                ret vf_holds(s, v, a, init, i) ? at.At(a, c).a : 0
+            end
+        end
+        ret 0
+    end
+    if k == at.AST_CALL:
+        recv := vf_receiver(s, a, init)
+        if recv != 0 and ow_is_container(at.At(a, recv).type_str):
+            ret 0
+        end
+    else k != at.AST_TERNARY and not vf_literal(k):
+        ret 0
+    end
+    ret vf_borrows(s, v, a, init) ? init : 0
+end
+
+func sl_spent_lent(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, d: int, init: int, tail: str):
+    lent := sl_lent_whole(s, v, a, init, tail)
+    if lent == 0:
+        ret
+    end
+    mut roots := Vector {} as Vector<str>
+    vf_roots(s, v, a, lent, roots, 0)
+    each r in roots:
+        if str.Equals(r, "?") or str.StartsWith(r, "__"):
+            continue
+        end
+        base := co.Share(vf_root_text(r))
+        q := Slot { ok = true, base = base, item = init, alias = d, whole = true }
+        if not sl_detached(s, v, a, call, q) and not sl_fine(s, v, a, call, q):
+            sl_spent_at(s, v, a, nid, base)
+            break
+        end
+    end
+    roots.Free()
+end
+
 func sl_spent(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, given: bool, depth: int):
     e := vl_bare(a, nid)
     path := vf_path(a, e)
@@ -808,6 +856,9 @@ func sl_spent(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, given: bool,
     copied := Slot { ok = true, base = root, item = d, alias = d, whole = true }
     if str.Len(from) == 0 or vf_ptr(at.At(a, init).type_str) or
         sl_detached(s, v, a, call, copied):
+        if str.Len(from) == 0 and not sl_detached(s, v, a, call, copied):
+            sl_spent_lent(s, v, a, call, nid, d, init, vl_tail(path, root))
+        end
         ret
     end
     base := co.Share(from + vl_tail(path, root))

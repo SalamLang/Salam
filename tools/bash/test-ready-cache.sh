@@ -69,7 +69,7 @@ server() {
         --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
     found=$(sed -n 's/.*package cache: reused \([0-9]*\), compiled.*/\1/p' "$1.log" | tail -1)
     # A platform whose servers are not built from units ships none.
-    [ -d moved/std/.ready/native ] || [ "$(uname -s)" = Linux ] || found=$4
+    [ -d moved/std/.ready/native ] || [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || found=$4
     if [ "${found:-0}" -gt 0 ]; then echo "$1: std code reused"; else echo "$1: std code compiled"; fi
 }
 

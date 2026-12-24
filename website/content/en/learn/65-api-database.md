@@ -178,4 +178,4 @@ error[E465]: column 'bio' of table 'users' is in no migration; add it with a mig
 
 ## In an API project {#api}
 
-The same structs, migrations and queries work in an API project, where `orm` and `queries` belong in `store/`; `salam check` warns (W361) when another layer imports them. The texts of the rows a route reads are freed after the answer is sent, when the compiler can show that nothing keeps them past the call. A route that stores something in a global keeps them, so a login that records a session does not free the rows it read.
+The same structs, migrations and queries work in an API project, where `orm` and `queries` belong in `store/`; `salam check` warns (W361) when another layer imports them. The texts of the rows a route reads are freed after the answer is sent, when the compiler can show that nothing keeps them past the call. It also reads every method of the project, so one method that stores into such a global keeps the texts for every route. A route that stores a text, list, map or struct in a global keeps them, so a login that records a session does not free the rows it read.

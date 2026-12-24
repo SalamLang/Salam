@@ -473,8 +473,8 @@ but no MongoDB driver today.
   those texts after the answer is sent, only for a route where the compiler can
   show that nothing keeps them past the call (API_SHAPE.md, section 12). Any
   other route, and a program that is not an API project, keeps them as before.
-  Lists of rows are freed by the code that makes them or, when returned, by the
-  wrapper.
+  A list of rows is freed by the code that makes it or, when returned, by the
+  wrapper only if the compiler can show that the call made it.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

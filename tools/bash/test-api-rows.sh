@@ -1,6 +1,7 @@
 #!/bin/sh
 # Row memory check for API projects with a database: builds the SQLite starter,
-# adds routes that keep row texts past the call in different ways (English only)
+# adds routes that keep row texts past the call in different ways (English only,
+# the operator one in a second build because one such method keeps every text)
 # and asks for them again after other calls, once with the address sanitizer, so
 # a text freed too early fails. Without the sanitizer it then checks that the
 # starter's list and find routes no longer grow the resident set.
@@ -70,37 +71,44 @@ start() {
     done
     base="http://127.0.0.1:$(sed -n 's/.*127.0.0.1:\([0-9]*\).*/\1/p' "$log" | head -1)"
     for i in 1 2; do
-        curl -s -g -m 60 -o /dev/null -X POST "$base/users" -H "Content-Type: application/json" \
-            -d "{\"$name_key\":\"user number $i\",\"$mail_key\":\"a$i@example.com\",\"$word_key\":\"long enough $i\"}"
+        curl -s -f -g -m 60 -o /dev/null -X POST "$base/users" -H "Content-Type: application/json" \
+            -d "{\"$name_key\":\"user number $i\",\"$mail_key\":\"a$i@example.com\",\"$word_key\":\"long enough $i\"}" || {
+            echo "FAIL $name: a user could not be created"
+            exit 1
+        }
     done
 }
 
-start checked --asan
-for r in $routes; do
-    first=$(curl -s -g -m 60 "$base/$r" | sed 's/"request_id":"[^"]*"//')
-    case "$first" in
-    *"user number 1"*) ;;
-    *)
-        echo "FAIL $r: unexpected answer: $first"
-        failed=1
-        ;;
-    esac
-    for _ in 1 2 3; do
-        curl -s -g -m 60 -o /dev/null "$base/users?limit=5"
-        again=$(curl -s -g -m 60 "$base/$r" | sed 's/"request_id":"[^"]*"//')
-        [ "$again" = "$first" ] || {
-            echo "FAIL $r: the answer changed to: $again"
+ask_again() {
+    for r in $routes; do
+        first=$(curl -s -g -m 60 "$base/$r" | sed 's/"request_id":"[^"]*"//')
+        case "$first" in
+        *"user number 1"*) ;;
+        *)
+            echo "FAIL $r: unexpected answer: $first"
             failed=1
-            break
+            ;;
+        esac
+        for _ in 1 2 3; do
+            curl -s -g -m 60 -o /dev/null "$base/users?limit=5"
+            again=$(curl -s -g -m 60 "$base/$r" | sed 's/"request_id":"[^"]*"//')
+            [ "$again" = "$first" ] || {
+                echo "FAIL $r: the answer changed to: $again"
+                failed=1
+                break
+            }
+        done
+        grep -q "AddressSanitizer" "$log" && {
+            echo "FAIL $r: the server stopped"
+            grep -A12 "AddressSanitizer" "$log" | head -20
+            exit 1
         }
     done
-    grep -q "AddressSanitizer" "$log" && {
-        echo "FAIL $r: the server stopped"
-        grep -A12 "AddressSanitizer" "$log" | head -20
-        exit 1
-    }
-done
-stop
+    stop
+}
+
+start checked --asan
+ask_again
 
 if [ -r /proc/self/status ]; then
     start plain
@@ -110,12 +118,18 @@ if [ -r /proc/self/status ]; then
         awk -v n="$calls" -v url="$base/$path" 'BEGIN {
             for (i = 0; i < n; i++) {
                 if (i) print "next"
-                print "url = \"" url "\"\noutput = \"/dev/null\"\nsilent"
+                print "url = \"" url "\"\noutput = \"/dev/null\"\nsilent\nfail"
             }
         }' >"$work/curl.conf"
-        curl -s -g -m 300 -K "$work/curl.conf"
+        curl -s -g -m 300 --fail-early -K "$work/curl.conf" || {
+            echo "FAIL $path: a call failed"
+            exit 1
+        }
         before=$(sed -n 's/^VmRSS:[ \t]*\([0-9]*\) kB.*/\1/p' "/proc/$pid/status")
-        curl -s -g -m 300 -K "$work/curl.conf"
+        curl -s -g -m 300 --fail-early -K "$work/curl.conf" || {
+            echo "FAIL $path: a call failed"
+            exit 1
+        }
         after=$(sed -n 's/^VmRSS:[ \t]*\([0-9]*\) kB.*/\1/p' "/proc/$pid/status")
         growth=$((after - before))
         [ "$growth" -le 768 ] || {
@@ -125,6 +139,13 @@ if [ -r /proc/self/status ]; then
         [ -z "${VERBOSE:-}" ] || echo "$path: $calls calls, $growth kB"
     done
     stop
+fi
+
+if [ "$lang" = en ]; then
+    cp -R "$root/tests/en/api/orm_rows_operator/." "$work/shop/"
+    routes="operator?id=1"
+    start operator --asan
+    ask_again
 fi
 
 [ "$failed" = 0 ] || exit 1

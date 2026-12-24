@@ -1361,8 +1361,10 @@ How it works:
   the same way.
 - The texts of rows read through `db.orm` or `queries/` are freed after the
   answer is sent when nothing can keep them past the call. The compiler decides
-  this per route, over every function of the project the route calls, and keeps
-  them when in doubt: when a global is written, or a list, map, struct or pool
+  this per route, over every function of the project the route calls and every
+  method the project defines (operators are called without their name), and keeps
+  them when in doubt: when a global that is not a number or a `bool` is written,
+  or a list, map, struct or pool
   in a global is used for anything but reading a number or text from it,
   `Has`, `Len`, `Get` of `Vector` and `HashMap`, `sync.Lock` and `Unlock` or
   `orm.Acquire` and `Begin`; when a global text is passed by reference; on a

@@ -295,8 +295,7 @@ is declared or returned by a function, and a struct built inside a call, as in
 `show(Row { name = a + b })` or `make(i).Size()`. It is E345 when that is not proven: a function
 returns one of its texts, a text field is set again, the struct is assigned to another local, or
 the function that builds it gives a field new text on one path and borrowed text on another.
-A struct built inside a call whose other arguments have side effects needs its own local. Calls through
-`dyn` or a function value are not followed.
+A struct built inside a call whose other arguments have side effects needs its own local.
 
 Structs inside structs are followed by their path, as in `Page { head = Row { name = a + b } }`.
 A struct may also be kept in a local first (`r := Row { ... }`, then `rows.Push(r)`) when it is
@@ -306,6 +305,24 @@ filled by a function that takes it as `rows &: Vector<Row>`.
 Only a local that the function fills, or gets from a call that hands over owned text, can
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
+
+### Function values and `dyn`
+
+The compiler does not know which function `f(x)` runs when `f` is a value, but it knows the whole
+program. The call can only run a lambda, or a function used as a value, with exactly the type of
+`f`. A method of a `dyn` value can only be a method of a struct that is turned into that `dyn`
+somewhere. What holds for all of them holds for the call:
+
+- new text, a struct with new text or a list that is passed to the call is freed by the caller when
+  all of them only read it. When one of them keeps or returns it, it is E345;
+- the result is freed by the caller when all of them return new text. When only some do, it is
+  E345: put a `str.Clone()` around the literal or the borrowed text;
+- a struct that is turned into a `dyn` value is copied to the heap. That copy is freed when it is
+  kept in a local or built inside a call, and is only read. The new texts of the struct are freed
+  as well when no method of it keeps or returns one, and nothing takes the struct out of the `dyn`
+  value again; otherwise it is E345;
+- a function that returns a lambda with captured values on every path hands their memory to
+  the caller, who frees it when the lambda is only called.
 
 ### Byte buffers
 
@@ -378,10 +395,9 @@ Not checked yet, so a program that strict mode accepts can still have these:
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- what a function value or `dyn` method does with a container it is given;
+- `dyn` values and lambdas with captured values that are kept in a list, a map or a field;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
-- a function value or `dyn` method that keeps its argument (rest of phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;
 - raw memory in the initializer of a global;
 - other `std` structs that hold raw memory or a handle and have no `Free` method, such as

@@ -1,0 +1,413 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mongodb
+
+import mem
+import str
+import conv
+import core
+import encoding.bson
+import encoding.json
+
+@en "Store"
+@fa "انبار"
+pub struct Store<K, T>:
+    @en "collection"
+    @fa "کلکسیون"
+    pub collection: Collection
+    @en "key"
+    @fa "فیلد کلید"
+    pub key: str = "id"
+
+    @en "Put"
+    @fa "گذاشتن"
+    pub func Put(id: K, value: T) throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        literal := json.Marshal(id)
+        defer mem.Free(literal as void*)
+        document := json.Marshal(value)
+        defer mem.Free(document as void*)
+        try _store_put(this.collection, this.key, document, text, literal)
+    end
+
+    @en "PutAll"
+    @fa "گذاشتن همه"
+    pub func PutAll(values: Vector<T>) throw:
+        if values.Len() == 0:
+            ret
+        end
+        mut all := Vector {} as Vector<str>
+        defer all.FreeAll()
+        each value in values:
+            all.Push(json.Marshal(value))
+        end
+        blank := K {}
+        literal := json.Marshal(blank)
+        defer mem.Free(literal as void*)
+        try _store_put_all(this.collection, this.key, all, literal)
+    end
+
+    @en "Get"
+    @fa "دریافت"
+    pub func Get(id: K): T? throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        literal := json.Marshal(id)
+        defer mem.Free(literal as void*)
+        found := try _store_fetch(this.collection, text, literal)
+        defer _store_drop(found)
+        if found.Len() == 0:
+            ret null
+        end
+        mut out := T {}
+        try json.UnmarshalLenient(found, out)
+        ret out
+    end
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        literal := json.Marshal(id)
+        defer mem.Free(literal as void*)
+        ret try _store_exists(this.collection, text, literal)
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        literal := json.Marshal(id)
+        defer mem.Free(literal as void*)
+        ret try _store_remove(this.collection, text, literal)
+    end
+
+    @en "Search"
+    @fa "جستجو"
+    pub func Search(query: str, limit: int): Vector<T> throw:
+        documents := try _store_text(this.collection, query, limit)
+        defer documents.FreeAll()
+        mut out := Vector {} as Vector<T>
+        each document in documents:
+            mut value := T {}
+            try json.UnmarshalLenient(document, value)
+            out.Push(value)
+        end
+        ret out
+    end
+
+    @en "SearchWith"
+    @fa "جستجو با درخواست"
+    pub func SearchWith(filter: bson.Doc, options: bson.Doc): Vector<T> throw:
+        documents := try _store_find(this.collection, filter, options)
+        defer documents.FreeAll()
+        mut out := Vector {} as Vector<T>
+        each document in documents:
+            mut value := T {}
+            try json.UnmarshalLenient(document, value)
+            out.Push(value)
+        end
+        ret out
+    end
+end
+
+func _store_drop(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _store_invalid(message: str) throw:
+    throw core.Error.New(ErrorKind.InvalidArgument, message)
+end
+
+func _store_client(collection: Collection): _Client* throw:
+    if collection.handle == null:
+        try _store_invalid("mongodb: the store has no collection")
+    end
+    ret _client_of(collection.handle as _Ns*)
+end
+
+func _store_check(client: _Client*) throw:
+    if not client[0].fault.failed:
+        ret
+    end
+    code := client[0].fault.code
+    mut kind := ErrorKind.Other
+    if code == 0:
+        kind = ErrorKind.Io
+    else code == 11000:
+        kind = ErrorKind.AlreadyExists
+    else code == 13 or code == 18 or code == 8000:
+        kind = ErrorKind.PermissionDenied
+    else code == 27 or code == 291:
+        kind = ErrorKind.NotFound
+    else code == 50:
+        kind = ErrorKind.Timeout
+    else code == 2 or code == 9 or code == 14:
+        kind = ErrorKind.InvalidArgument
+    end
+    message := "mongodb: " + client[0].fault.message
+    throw core.Error.New(kind, message).OwnMessage()
+end
+
+func _store_scan(document: str) throw:
+    l := str.ByteLen(document)
+    bytes := (document as void*) as u8*
+    mut i := 0
+    until i < l:
+        c := bytes[i] as int
+        if c == 34:
+            start := i + 1
+            i++
+            until i < l and bytes[i] as int != 34:
+                if bytes[i] as int == 92:
+                    i++
+                end
+                i++
+            end
+            i++
+            mut after := i
+            until after < l and bytes[after] as int <= 32:
+                after++
+            end
+            if after < l and bytes[after] as int == 58 and bytes[start] as int == 36:
+                try _store_invalid("mongodb: a key of the value starts with '$'")
+            end
+            continue
+        end
+        if c == 45 or (c >= 48 and c <= 57):
+            start := i
+            mut whole := true
+            i++
+            until i < l:
+                d := bytes[i] as int
+                if d == 46 or d == 101 or d == 69:
+                    whole = false
+                else d != 43 and d != 45 and (d < 48 or d > 57):
+                    break
+                end
+                i++
+            end
+            if whole:
+                number := str.ByteSub(document, start, i - start)
+                defer mem.Free(number as void*)
+                try _store_fits(number)
+            end
+            continue
+        end
+        i++
+    end
+end
+
+func _store_fits(number: str) throw:
+    if conv.ParseIntOr(number, 0 as i64) != conv.ParseIntOr(number, 1 as i64):
+        try _store_invalid("mongodb: a whole number of the value does not fit in a signed 64 bit")
+    end
+end
+
+func _store_parse(document: str): bson.Doc throw:
+    try _store_scan(document)
+    parsed := bson.Parse(document)
+    if not parsed.Ok():
+        why := parsed.Error()
+        message := "mongodb: the value cannot be stored: " + why
+        mem.Free(why as void*)
+        parsed.Free()
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    end
+    ret parsed
+end
+
+func _store_filter(id: str, literal: str): bson.Doc throw:
+    if id.Len() == 0:
+        try _store_invalid("mongodb: the id is empty")
+    end
+    bytes := (literal as void*) as u8*
+    if bytes[0] as int == 34:
+        ret bson.New().Add("_id", id)
+    end
+    try _store_fits(id)
+    ret bson.New().Add("_id", conv.ParseIntOr(id, 0 as i64))
+end
+
+func _store_same(value: bson.Value, id: str): bool:
+    if value.kind == 2:
+        text := value.AsString()
+        same := text == id
+        mem.Free(text as void*)
+        ret same
+    end
+    if value.kind == 16 or value.kind == 18:
+        number := conv.FormatInt(value.AsLong())
+        same := number == id
+        mem.Free(number as void*)
+        ret same
+    end
+    ret false
+end
+
+func _store_copy(into: bson.Doc, parsed: bson.Doc, key: str, id: str) throw:
+    mut fields := parsed.Walk()
+    until fields.Next():
+        name := fields.Key()
+        defer mem.Free(name as void*)
+        value := fields.Current()
+        mine := name == key or name == "_id"
+        if mine and not _store_same(value, id):
+            message := "mongodb: the '" + name + "' field of the value is not the id " + id
+            throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+        end
+        if name != "_id":
+            into.Add(name, value)
+        end
+    end
+end
+
+func _store_upsert(): bson.Doc:
+    ret bson.New().Add("upsert", true)
+end
+
+func _store_put(collection: Collection, key: str, document: str, id: str, literal: str) throw:
+    client := try _store_client(collection)
+    filter := try _store_filter(id, literal)
+    defer filter.Free()
+    parsed := try _store_parse(document)
+    defer parsed.Free()
+    replacement := filter.Clone()
+    defer replacement.Free()
+    try _store_copy(replacement, parsed, key, id)
+    options := _store_upsert()
+    defer options.Free()
+    collection.ReplaceOne(filter, replacement, options)
+    try _store_check(client)
+end
+
+func _store_queue(batch: Bulk, key: str, document: str, kind: str, options: bson.Doc) throw:
+    parsed := try _store_parse(document)
+    defer parsed.Free()
+    value := parsed.Get(key)
+    quoted := kind == "\"\""
+    typed := quoted ? value.kind == 2 : value.kind == 16 or value.kind == 18
+    if not typed:
+        message := "mongodb: the value has no '" + key + "' field of the type of the id"
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    end
+    id := quoted ? value.AsString() : conv.FormatInt(value.AsLong())
+    defer mem.Free(id as void*)
+    filter := try _store_filter(id, kind)
+    defer filter.Free()
+    replacement := filter.Clone()
+    defer replacement.Free()
+    try _store_copy(replacement, parsed, key, id)
+    batch.ReplaceOne(filter, replacement, options)
+end
+
+func _store_put_all(collection: Collection, key: str, documents: Vector<str>, kind: str) throw:
+    client := try _store_client(collection)
+    batch := collection.Batch()
+    defer batch.Free()
+    options := _store_upsert()
+    defer options.Free()
+    each document in documents:
+        try _store_queue(batch, key, document, kind, options)
+    end
+    batch.Execute()
+    try _store_check(client)
+end
+
+func _store_first(collection: Collection, id: str, literal: str, options: bson.Doc): bson.Doc throw:
+    client := try _store_client(collection)
+    filter := try _store_filter(id, literal)
+    defer filter.Free()
+    found := collection.FindOne(filter, options)
+    if client[0].fault.failed:
+        found.Free()
+        try _store_check(client)
+    end
+    ret found
+end
+
+func _store_fetch(collection: Collection, id: str, literal: str): str throw:
+    found := try _store_first(collection, id, literal, bson.Doc {})
+    defer found.Free()
+    if found.Len() == 0:
+        ret ""
+    end
+    ret found.ToJson()
+end
+
+func _store_exists(collection: Collection, id: str, literal: str): bool throw:
+    options := bson.New()
+    defer options.Free()
+    options.Open("projection").Add("_id", 1).Close()
+    found := try _store_first(collection, id, literal, options)
+    there := found.Len() > 0
+    found.Free()
+    ret there
+end
+
+func _store_remove(collection: Collection, id: str, literal: str): bool throw:
+    client := try _store_client(collection)
+    filter := try _store_filter(id, literal)
+    defer filter.Free()
+    result := collection.DeleteOne(filter)
+    try _store_check(client)
+    ret result.deleted > 0
+end
+
+func _store_find(collection: Collection, filter: bson.Doc, options: bson.Doc): Vector<str> throw:
+    client := try _store_client(collection)
+    cursor := collection.Find(filter, options)
+    defer cursor.Close()
+    mut out := Vector {} as Vector<str>
+    until cursor.Next():
+        document := cursor.Current().AsDoc()
+        out.Push(document.ToJson())
+        document.Free()
+    end
+    if not cursor.Ok():
+        out.FreeAll()
+        why := cursor.Error()
+        _fail(client[0].fault, why)
+        mem.Free(why as void*)
+        try _store_check(client)
+    end
+    ret out
+end
+
+func _store_text(collection: Collection, query: str, limit: int): Vector<str> throw:
+    if limit <= 0:
+        try _store_invalid("mongodb: the limit must be over zero")
+    end
+    filter := bson.New()
+    defer filter.Free()
+    options := bson.New().Add("limit", limit)
+    defer options.Free()
+    if query.Len() > 0:
+        filter.Open("$text").Add("$search", query).Close()
+        options.Open("sort").Open("score").Add("$meta", "textScore").Close().Close()
+    end
+    ret try _store_find(collection, filter, options)
+end
+
+@en "NewStore"
+@fa "انبار تازه"
+pub func NewStore<K, T>(collection: Collection): Store<K, T>:
+    store := Store { collection = collection } as Store<K, T>
+    ret store
+end

@@ -1,0 +1,167 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import str
+
+func _digit(c: u8): int:
+    ret c >= (48 as u8) and c <= (57 as u8) ? c as int - 48 : -1
+end
+
+func _scan_decimal(s: str, precision: int, scale: int, out &: i128): bool:
+    p := s as void* as u8*
+    n := str.Len(s)
+    mut at := 0
+    minus := n > 0 and p[0] == (45 as u8)
+    if minus: at = 1 end
+    mut v := 0 as i128
+    mut used := 0
+    mut places := -1
+    mut seen := false
+    until at < n:
+        if p[at] == (46 as u8) and places < 0:
+            places = 0
+        else:
+            d := _digit(p[at])
+            if d < 0: ret false end
+            seen = true
+            if places >= scale:
+                if d != 0: ret false end
+            else:
+                v = v * (10 as i128) + (d as i128)
+                if v != (0 as i128): used++ end
+                if places >= 0: places++ end
+                if used > precision: ret false end
+            end
+        end
+        at++
+    end
+    if not seen: ret false end
+    mut left := scale - (places < 0 ? 0 : places)
+    until left > 0:
+        v *= 10 as i128
+        if v != (0 as i128): used++ end
+        if used > precision: ret false end
+        left--
+    end
+    out = minus ? -v : v
+    ret true
+end
+
+func _scan_uuid(s: str, out: u8*): bool:
+    p := s as void* as u8*
+    n := str.Len(s)
+    mut got := 0
+    repeat n in i:
+        c := p[i] as int
+        if c == 45: continue end
+        mut d := -1
+        if c >= 48 and c <= 57: d = c - 48 end
+        if c >= 97 and c <= 102: d = c - 87 end
+        if c >= 65 and c <= 70: d = c - 55 end
+        if d < 0 or got >= 32: ret false end
+        out[got / 2] = (((out[got / 2] as int) << 4) | d) as u8
+        got++
+    end
+    ret got == 32
+end
+
+func _scan_number(p: u8*, n: int, at &: int, width: int, out &: i64): bool:
+    if at + width > n: ret false end
+    out = 0
+    repeat width:
+        d := _digit(p[at])
+        if d < 0: ret false end
+        out = out * 10 + (d as i64)
+        at++
+    end
+    ret true
+end
+
+func _scan_char(p: u8*, n: int, at &: int, c: int): bool:
+    if at >= n: ret false end
+    if p[at] as int != c: ret false end
+    at++
+    ret true
+end
+
+func _scan_date(p: u8*, n: int, at &: int, days &: i64): bool:
+    mut year := 0 as i64
+    mut month := 0 as i64
+    mut day := 0 as i64
+    minus := _scan_char(p, n, at, 45)
+    if not _scan_number(p, n, at, 4, year) or not _scan_char(p, n, at, 45): ret false end
+    if not _scan_number(p, n, at, 2, month) or not _scan_char(p, n, at, 45): ret false end
+    if not _scan_number(p, n, at, 2, day): ret false end
+    if minus: year = -year end
+    if month < 1 or month > 12 or day < 1: ret false end
+    next := month == 12 ? _days_of(year + 1, 1, 1) : _days_of(year, month + 1, 1)
+    days = _days_of(year, month, day)
+    ret days < next
+end
+
+func _scan_clock(p: u8*, n: int, at &: int, per: i64, out &: i64): bool:
+    mut hour := 0 as i64
+    mut minute := 0 as i64
+    mut second := 0 as i64
+    if not _scan_number(p, n, at, 2, hour) or not _scan_char(p, n, at, 58): ret false end
+    if not _scan_number(p, n, at, 2, minute): ret false end
+    if _scan_char(p, n, at, 58):
+        if not _scan_number(p, n, at, 2, second): ret false end
+    end
+    if hour > 23 or minute > 59 or second > 59: ret false end
+    out = (hour * 3600 + minute * 60 + second) * per
+    if _scan_char(p, n, at, 46):
+        mut unit := per
+        mut any := false
+        until at < n and _digit(p[at]) >= 0:
+            d := _digit(p[at]) as i64
+            unit /= 10
+            if unit == 0 and d != 0: ret false end
+            out += d * unit
+            any = true
+            at++
+        end
+        ret any
+    end
+    ret true
+end
+
+func _scan_when(s: str, kind: Type, out &: i64): bool:
+    p := s as void* as u8*
+    n := str.Len(s)
+    mut at := 0
+    mut days := 0 as i64
+    mut clock := 0 as i64
+    mut digits := 0
+    per := _unit_of(kind, digits)
+    if _is_time(kind):
+        if not _scan_clock(p, n, at, per, clock): ret false end
+        out = clock
+        ret at == n
+    end
+    if not _scan_date(p, n, at, days): ret false end
+    if kind == Type.Date:
+        out = days
+        ret at == n
+    end
+    if at < n:
+        if not _scan_char(p, n, at, 84) and not _scan_char(p, n, at, 32): ret false end
+        if not _scan_clock(p, n, at, per, clock): ret false end
+        if at < n and not _scan_char(p, n, at, 90): ret false end
+    end
+    if kind == Type.TimestampNanos and (days > 106750 or days < -106750): ret false end
+    out = days * 86400 * per + clock
+    ret at == n
+end

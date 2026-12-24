@@ -1,0 +1,325 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import conv
+import conv.numfmt
+import encoding
+
+func _pad(b &: str.StringBuilder, v: i64, width: int):
+    mut scale := 1 as i64
+    repeat width - 1: scale *= 10 end
+    until scale > 1 and v < scale:
+        str.BufAppendChar(b, 48)
+        scale /= 10
+    end
+    str.BufAppendInt(b, v)
+end
+
+func _floor_div(a: i64, b: i64): i64:
+    q := a / b
+    ret a % b < 0 ? q - 1 : q
+end
+
+func _put_date(b &: str.StringBuilder, days: i64):
+    z := days + 719468
+    era := _floor_div(z, 146097)
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    month := mp < 10 ? mp + 3 : mp - 9
+    mut year := yoe + era * 400
+    if month <= 2: year++ end
+    if year < 0:
+        str.BufAppendChar(b, 45)
+        year = -year
+    end
+    _pad(b, year, 4)
+    str.BufAppendChar(b, 45)
+    _pad(b, month, 2)
+    str.BufAppendChar(b, 45)
+    _pad(b, doy - (153 * mp + 2) / 5 + 1, 2)
+end
+
+func _days_of(year: i64, month: i64, day: i64): i64:
+    y := month <= 2 ? year - 1 : year
+    era := _floor_div(y, 400)
+    yoe := y - era * 400
+    m := month > 2 ? month - 3 : month + 9
+    doy := (153 * m + 2) / 5 + day - 1
+    ret era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+end
+
+func _put_clock(b &: str.StringBuilder, v: i64, per: i64, digits: int):
+    secs := v / per
+    part := v % per
+    _pad(b, secs / 3600, 2)
+    str.BufAppendChar(b, 58)
+    _pad(b, secs / 60 % 60, 2)
+    str.BufAppendChar(b, 58)
+    _pad(b, secs % 60, 2)
+    if part != 0:
+        str.BufAppendChar(b, 46)
+        _pad(b, part, digits)
+    end
+end
+
+func _unit_of(kind: Type, digits &: int): i64:
+    switch kind:
+        Type.TimeMillis, Type.TimestampMillis:
+            digits = 3
+            ret 1000
+        end
+        Type.TimeMicros, Type.TimestampMicros:
+            digits = 6
+            ret 1000000
+        end
+        Type.TimeNanos, Type.TimestampNanos:
+            digits = 9
+            ret 1000000000
+        end
+        else:
+            digits = 0
+            ret 1
+        end
+    end
+end
+
+func _is_stamp(kind: Type): bool:
+    ret kind == Type.TimestampMillis or kind == Type.TimestampMicros or kind == Type.TimestampNanos
+end
+
+func _is_time(kind: Type): bool:
+    ret kind == Type.TimeMillis or kind == Type.TimeMicros or kind == Type.TimeNanos
+end
+
+func _put_digits(b &: str.StringBuilder, digits: str, scale: int, minus: bool):
+    n := str.Len(digits)
+    p := digits as void* as u8*
+    if minus: str.BufAppendChar(b, 45) end
+    whole := n - scale
+    if whole <= 0: str.BufAppendChar(b, 48) end
+    mut i := whole < 0 ? whole : 0
+    if whole <= 0 and scale > 0: str.BufAppendChar(b, 46) end
+    until i < n:
+        if i == whole and whole > 0: str.BufAppendChar(b, 46) end
+        str.BufAppendChar(b, i < 0 ? 48 : p[i] as int)
+        i++
+    end
+    if scale < 0 and digits != "0":
+        repeat -scale: str.BufAppendChar(b, 48) end
+    end
+end
+
+func _big_digits(p: u8*, n: int, minus &: bool): str:
+    minus = n > 0 and p[0] >= (128 as u8)
+    work := mem.MustAllocateZeroed((n + 1) as u64) as u8*
+    defer mem.Free(work as void*)
+    mut carry := minus ? 1 : 0
+    mut i := n - 1
+    until i >= 0:
+        v := (minus ? 255 - (p[i] as int) : p[i] as int) + carry
+        work[i] = (v & 255) as u8
+        carry = v >> 8
+        i--
+    end
+    cap := n * 3 + 2
+    out := mem.MustAllocateZeroed(cap as u64) as u8*
+    mut at := cap - 1
+    mut from := 0
+    until from < n and work[from] == (0 as u8):
+        from++
+    end
+    until from < n:
+        mut rest := 0
+        repeat from to n - 1 in k:
+            v := rest * 256 + (work[k] as int)
+            work[k] = (v / 10) as u8
+            rest = v % 10
+        end
+        at--
+        out[at] = (48 + rest) as u8
+        until from < n and work[from] == (0 as u8):
+            from++
+        end
+    end
+    text := at == cap - 1 ? str.Clone("0") : str.Clone(_add(out as void*, at as i64) as str)
+    mem.Free(out as void*)
+    ret text
+end
+
+func _put_decimal(b &: str.StringBuilder, v &: _Vals, i: int, scale: int):
+    mut minus := false
+    mut digits := ""
+    if v.kind == _K_BYTES:
+        at := v.offs[i]
+        digits = _big_digits(_add(v.buf as void*, at) as u8*, (v.offs[i + 1] - at) as int, minus)
+    else:
+        x := v.words[i]
+        minus = x < 0
+        digits = conv.FormatUint(minus ? ~(x as u64) + 1 : x as u64)
+    end
+    if scale > 100000 or scale < -100000:
+        str.BufAppend(b, digits)
+    else:
+        _put_digits(b, digits, scale, minus)
+    end
+    mem.Free(digits as void*)
+end
+
+func _put_uuid(b &: str.StringBuilder, p: u8*):
+    hex := "0123456789abcdef" as void* as u8*
+    repeat 16 in i:
+        if i == 4 or i == 6 or i == 8 or i == 10: str.BufAppendChar(b, 45) end
+        str.BufAppendChar(b, hex[p[i] >> 4] as int)
+        str.BufAppendChar(b, hex[p[i] & 15] as int)
+    end
+end
+
+func _put_owned(b &: str.StringBuilder, s: str):
+    str.BufAppend(b, s)
+    mem.Free(s as void*)
+end
+
+func _put_value(b &: str.StringBuilder, kind: Type, scale: int, utc: bool, v &: _Vals, i: int):
+    if kind == Type.Decimal:
+        _put_decimal(b, v, i, scale)
+        ret
+    end
+    if v.kind == _K_DOUBLES:
+        x := v.Doubles()[i]
+        _put_owned(b, kind == Type.Float ? numfmt.FormatFloat32(x as f32) : conv.FormatFloat(x))
+        ret
+    end
+    if v.kind == _K_BYTES:
+        at := v.offs[i]
+        cell := _add(v.buf as void*, at)
+        if kind == Type.Uuid:
+            _put_uuid(b, cell as u8*)
+        else:
+            _put_owned(b, _copy_text(cell, v.offs[i + 1] - at))
+        end
+        ret
+    end
+    x := v.words[i]
+    mut digits := 0
+    per := _unit_of(kind, digits)
+    if kind == Type.Bool:
+        str.BufAppend(b, x != 0 ? "true" : "false")
+    else kind == Type.UInt64:
+        _put_owned(b, conv.FormatUint(x as u64))
+    else kind == Type.Date:
+        _put_date(b, x)
+    else _is_time(kind) and x >= 0:
+        _put_clock(b, x, per, digits)
+    else _is_stamp(kind):
+        whole := per * 86400
+        day := _floor_div(x, whole)
+        rest := x % whole
+        _put_date(b, day)
+        str.BufAppendChar(b, 84)
+        _put_clock(b, rest < 0 ? rest + whole : rest, per, digits)
+        if utc: str.BufAppendChar(b, 90) end
+    else:
+        str.BufAppendInt(b, x)
+    end
+end
+
+func _text_of(kind: Type, scale: int, utc: bool, v &: _Vals, i: int): str:
+    mut b := str.NewBuilder()
+    _put_value(b, kind, scale, utc, v, i)
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _power10(n: int): f64:
+    mut out := 1.0
+    repeat n: out *= 10.0 end
+    ret out
+end
+
+func _decimal_double(c: _Col*, i: int): f64:
+    scale := c[0].scale
+    if c[0].vals.kind == _K_WORDS and scale >= 0 and scale <= 22:
+        ret (c[0].vals.words[i] as f64) / _power10(scale)
+    end
+    text := _text_of(Type.Decimal, scale, false, c[0].vals, i)
+    out := conv.ParseFloatOr(text, 0.0)
+    mem.Free(text as void*)
+    ret out
+end
+
+func _decimal_long(c: _Col*, i: int): i64:
+    text := _text_of(Type.Decimal, c[0].scale, false, c[0].vals, i)
+    dot := str.IndexOf(text, ".")
+    whole := dot < 0 ? str.Clone(text) : str.Substr(text, 0, dot)
+    out := conv.ParseIntOr(whole, 0)
+    mem.Free(whole as void*)
+    mem.Free(text as void*)
+    ret out
+end
+
+func _put_json_text(b &: str.StringBuilder, p: u8*, n: int):
+    hex := "0123456789abcdef" as void* as u8*
+    str.BufAppendChar(b, 34)
+    repeat n in i:
+        ch := p[i] as int
+        if ch == 34 or ch == 92:
+            str.BufAppendChar(b, 92)
+            str.BufAppendChar(b, ch)
+        else ch == 10:
+            str.BufAppend(b, "\\n")
+        else ch < 32:
+            str.BufAppend(b, "\\u00")
+            str.BufAppendChar(b, hex[ch >> 4] as int)
+            str.BufAppendChar(b, hex[ch & 15] as int)
+        else:
+            str.BufAppendChar(b, ch)
+        end
+    end
+    str.BufAppendChar(b, 34)
+end
+
+func _put_json(b &: str.StringBuilder, c: _Col*, i: int, quoted: bool):
+    kind := c[0].kind
+    if c[0].vals.kind == _K_BYTES and kind != Type.Decimal and kind != Type.Uuid:
+        at := c[0].vals.offs[i]
+        n := (c[0].vals.offs[i + 1] - at) as int
+        cell := _add(c[0].vals.buf as void*, at)
+        if kind == Type.Bytes:
+            str.BufAppendChar(b, 34)
+            _put_owned(b, encoding.Base64EncodeBytes(cell, n))
+            str.BufAppendChar(b, 34)
+        else:
+            _put_json_text(b, cell as u8*, n)
+        end
+        ret
+    end
+    if c[0].vals.kind == _K_DOUBLES and not quoted:
+        x := c[0].vals.Doubles()[i]
+        if x - x != 0.0:
+            str.BufAppend(b, "null")
+            ret
+        end
+    end
+    plain := c[0].vals.kind != _K_BYTES and kind != Type.Decimal and kind != Type.Date and
+        not _is_time(kind) and not _is_stamp(kind)
+    if quoted or not plain: str.BufAppendChar(b, 34) end
+    _put_value(b, kind, c[0].scale, c[0].utc, c[0].vals, i)
+    if quoted or not plain: str.BufAppendChar(b, 34) end
+end

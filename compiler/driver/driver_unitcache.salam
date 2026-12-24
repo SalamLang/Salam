@@ -25,6 +25,7 @@ include pf "../prof_self.salam"
 include lv "../llvmgen/llvmgen.salam"
 include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
+include pth "../sal_path.salam"
 
 const UNIT_CACHE_FORMAT := "salam-unitcache-4"
 
@@ -178,6 +179,23 @@ func unit_link_triple(triple: str): str:
     ret tgt
 end
 
+func unit_shipped(
+    lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, making: str
+): PkgCache:
+    if not unit_cache_native(opt):
+        ret PkgCache {}
+    end
+    dir := str.Len(making) > 0 ? pth.PathJoin(making, "native") : ready_folder("native")
+    if str.Len(dir) == 0:
+        ret PkgCache {}
+    end
+    ret PkgCache {
+        active = str.Len(making) == 0,
+        dir = dir,
+        seed = unit_cache_seed(lgr, opt, o, triple, ready_identity())
+    }
+end
+
 func unit_cached_build(
     lgr: lg.Logger, opt &: Dr, o: lv.Options, triple: str, exe: str, ll_src: str
 ): bool:
@@ -225,20 +243,36 @@ func unit_cached_build(
     defer fresh_keys.Free()
     mut fresh_objs := Vector {} as Vector<str>
     defer fresh_objs.Free()
+    making := ready_making()
+    shipped := unit_shipped(lgr, opt, o, triple, making)
+    mut shipped_hits := 0
+    mut made_keys := Vector {} as Vector<str>
+    defer made_keys.Free()
     mut ok := true
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     repeat units.Len() in i:
         obj := stem + "-" + str.FromInt(i as i64) + ".o"
         objs.Push(obj)
-        unit := units.Get(i)
+        mut unit := units.Get(i)
         if opt.keep_temp and unit_cache_native(opt) and os.WriteFile(
             obj + ".ll", unit_text(unit)
         ) >= 0:
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept LLVM IR: " + obj + ".ll")
         end
+        if i != root and str.Len(unit.digest) == 0:
+            unit.digest = unit_digest(unit.code)
+        end
         key := i == root ? "" : unit_key(seed, unit)
         if not opt.force and pkg_fetch(pc, key, obj):
             hits.Push(key)
+            continue
+        end
+        shipped_key := i == root or str.Len(shipped.seed) == 0 ? "" : unit_key(shipped.seed, unit)
+        if not opt.force and shipped.active and pkg_fetch(shipped, shipped_key, obj):
+            shipped_hits++
+            fresh_keys.Push(key)
+            fresh_objs.Push(obj)
+            made_keys.Push("")
             continue
         end
         if not unit_object(lgr, opt, o, triple, unit_text(unit), obj, why):
@@ -249,6 +283,7 @@ func unit_cached_build(
         if i != root:
             fresh_keys.Push(key)
             fresh_objs.Push(obj)
+            made_keys.Push(shipped_key)
         end
     end
     pf.End(pf.TP_CODEGEN, _pt)
@@ -270,6 +305,9 @@ func unit_cached_build(
     if ok:
         repeat fresh_keys.Len() in k:
             pkg_store(pc, fresh_keys.Get(k), fresh_objs.Get(k))
+            if str.Len(making) > 0:
+                pkg_store(shipped, made_keys.Get(k), fresh_objs.Get(k))
+            end
         end
         pkg_trim_if_due(dir, fresh_keys.Len() > 0)
     else:
@@ -296,14 +334,14 @@ func unit_cached_build(
         ret false
     end
     srv_note_unit(str.Equals(o.libc, "salam") and o.extra_objects.Len() == 0)
-    pf.Count(pf.TC_MODULES_BUILT, (fresh_keys.Len() + 1) as i64)
-    pf.Count(pf.TC_MODULES_CACHED, hits.Len() as i64)
+    pf.Count(pf.TC_MODULES_BUILT, (fresh_keys.Len() - shipped_hits + 1) as i64)
+    pf.Count(pf.TC_MODULES_CACHED, (hits.Len() + shipped_hits) as i64)
     lg.Log(
         lgr,
         lg.PH_DRIVER,
         lg.LOG_INFO,
-        "package cache: reused " + str.FromInt(hits.Len() as i64) + ", compiled " + str.FromInt(
-            fresh_keys.Len() as i64
+        "package cache: reused " + (hits.Len() + shipped_hits) + ", compiled " + (
+            fresh_keys.Len() - shipped_hits
         ) + " (" + dir + ")"
     )
     ret true

@@ -243,8 +243,8 @@ and C backends:
 - `--fast-math` also lets additions be reordered, so a loop that sums floats can use vector
   instructions. The native backend supports it too. The C backend only takes the fused part.
 
-`std/ai/tensor` is always compiled as if with `--fp-contract` by the LLVM and C backends. Your own
-code is not affected.
+`std/ai/tensor` is always compiled as if with `--fp-contract` by the LLVM and C backends, and by
+the native backend on AArch64. Your own code is not affected.
 
 ### Finding your way around the commands
 

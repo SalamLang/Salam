@@ -1,6 +1,6 @@
 package nativegen
 
-k_val_mask := [0, 0, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 0, 1, 0, 1, 3, 0, 3, 1, 3, 7, 1, 0, 1, 1, 0, 3, 7, 7, 3, 7, 1, 1, 1, 0, 1, 1, 1]
+k_val_mask := [0, 0, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 0, 1, 0, 1, 3, 0, 3, 1, 3, 7, 1, 0, 1, 1, 0, 3, 7, 7, 3, 7, 1, 1, 1, 0, 1, 1, 1, 3]
 
 struct UseIdx:
     pub uh: Vector<int> = Vector {}
@@ -15,7 +15,7 @@ end
 func val_mask_calc(op: int): int:
     switch op:
         OP_LOAD, OP_FNEG, OP_EXTV, OP_CALL, OP_CBR: ret 1 end
-        OP_RET, OP_MULHU, OP_I64TOF: ret 3 end
+        OP_RET, OP_MULHU, OP_I64TOF, OP_VPAIR: ret 3 end
         OP_STORE, OP_ADDR, OP_ICMP, OP_FCMP, OP_INSV, OP_RMW: ret 3 end
         OP_SELECT, OP_CMPXCHG, OP_CMP64, OP_ADC64, OP_DIV6432: ret 7 end
         OP_COPY, OP_VBCAST, OP_VREDADD, OP_VREDH, OP_VREDMM, OP_VSADB, OP_VREV, OP_VEXTL, OP_VCVT: ret 1 end
@@ -535,6 +535,48 @@ func reject_alloca(g &: Ng, v: int):
     end
 end
 
+func pun_ok(g &: Ng, a: int, b: int): bool:
+    if a == b:
+        ret true
+    end
+    if g.arch != NG_ARCH_X64 or not g.opt or g.off_fpun:
+        ret false
+    end
+    ret (a == T_F64 and b == T_I64) or (a == T_I64 and b == T_F64) or
+        (a == T_F32 and b == T_I32) or (a == T_I32 and b == T_F32)
+end
+
+func pun_casts(g &: Ng):
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            nx := g.i_next[i]
+            op := g.i_op[i]
+            ai := op == OP_LOAD ? alloca_of(g, g.i_a[i]) : (op == OP_STORE ? alloca_of(g, g.i_b[i]) : -1)
+            if ai >= 0 and g.a_var[ai] == 0:
+                t := g.i_x[ai]
+                if op == OP_LOAD and g.i_ty[i] != t:
+                    v := p2_ins(g, i, OP_LOAD, t, g.i_a[i], -1)
+                    g.i_f[g.v_def[v]] = g.i_f[i]
+                    g.i_op[i] = OP_BITCAST
+                    g.i_a[i] = v
+                    g.i_x[i] = t
+                    g.i_f[i] = 0
+                else op == OP_STORE and g.v_ty[g.i_a[i]] != t:
+                    vt := g.v_ty[g.i_a[i]]
+                    w := p2_ins(g, i, OP_BITCAST, t, g.i_a[i], -1)
+                    g.i_x[g.v_def[w]] = vt
+                    g.i_a[i] = w
+                end
+            end
+            i = nx
+        end
+    end
+    until g.a_var.Len() < g.i_op.Len():
+        g.a_var.Push(-2)
+    end
+end
+
 func mem2reg(g &: Ng):
     ni := g.i_op.Len()
     g.a_var.Clear()
@@ -566,13 +608,13 @@ func mem2reg(g &: Ng):
             op := g.i_op[j]
             if op == OP_LOAD:
                 ai := alloca_of(g, g.i_a[j])
-                if ai >= 0 and (g.i_ty[j] != g.i_x[ai] or (g.i_f[j] & IF_VOLATILE) != 0):
+                if ai >= 0 and (not pun_ok(g, g.i_ty[j], g.i_x[ai]) or (g.i_f[j] & IF_VOLATILE) != 0):
                     g.a_var[ai] = -1
                 end
             else op == OP_STORE:
                 reject_alloca(g, g.i_a[j])
                 ai2 := alloca_of(g, g.i_b[j])
-                if ai2 >= 0 and (g.v_ty[g.i_a[j]] != g.i_x[ai2] or (g.i_f[j] & IF_VOLATILE) != 0):
+                if ai2 >= 0 and (not pun_ok(g, g.v_ty[g.i_a[j]], g.i_x[ai2]) or (g.i_f[j] & IF_VOLATILE) != 0):
                     g.a_var[ai2] = -1
                 end
             else op != OP_ALLOCA:
@@ -592,6 +634,9 @@ func mem2reg(g &: Ng):
             end
             j = g.i_next[j]
         end
+    end
+    if g.arch == NG_ARCH_X64 and g.opt and not g.off_fpun:
+        pun_casts(g)
     end
     g.av_ty.Clear()
     g.av_fv.Clear()
@@ -876,5 +921,5 @@ pub func CheckValMask(): bool:
             ret false
         end
     end
-    ret OP_COUNT == 66
+    ret OP_COUNT == 67
 end

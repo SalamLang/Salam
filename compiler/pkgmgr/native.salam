@@ -40,6 +40,8 @@ pub struct Native:
     pub pre_key: str = ""
     pub prefer: str = ""
     pub system_on: Vector<str> = Vector {}
+    pub runtime: bool = false
+    pub env: str = ""
 end
 
 func toml_str(v: value.Value, key: str): str:
@@ -185,6 +187,17 @@ func sha256_buf(b: compress.ByteBuf): str:
     ret hex_bytes(digest, 32)
 end
 
+func private_path(path: str): str:
+    ret path + ".tmp-" + str.FromInt(os.Pid() as i64)
+end
+
+func publish(tmp: str, path: str): bool:
+    if os.Move(tmp, path) != 0:
+        _rm := os.RemoveAll(tmp)
+    end
+    ret os.Exists(path)
+end
+
 func unpack_source(n: Native, srcdir: str, why &: str): bool:
     if NativeOffline():
         why = "the sources of " + n.link +
@@ -247,7 +260,12 @@ func fill_native(e: value.Value, k: str, l: str, out &: Native):
     out.winget = toml_str(e, "winget")
     out.prefer = toml_str(e, "prefer")
     toml_strs(e, "system-on", out.system_on)
+    out.env = toml_str(e, "env")
     mut ok := false
+    rt := value.ObjectGetOk(e, "runtime", ok)
+    if ok and value.IsBool(rt):
+        out.runtime = value.AsBool(rt)
+    end
     pre := value.ObjectGetOk(e, "prebuilt", ok)
     if not ok or not value.IsObject(pre):
         ret
@@ -554,8 +572,13 @@ pub func NativeObjects(
     if str.Len(n.source_url) > 0:
         srcroot = pth.PathJoin(outdir, "src")
         if not os.IsDir(srcroot):
-            if not unpack_source(n, srcroot, why):
-                _rm := os.RemoveAll(srcroot)
+            staging := private_path(srcroot)
+            if not unpack_source(n, staging, why):
+                _rm := os.RemoveAll(staging)
+                ret false
+            end
+            if not publish(staging, srcroot):
+                why = "cannot create " + srcroot
                 ret false
             end
         end
@@ -579,9 +602,10 @@ pub func NativeObjects(
         a.Push("-c")
         a.Push(src)
         a.Push("-o")
-        a.Push(obj)
+        partial := private_path(obj)
+        a.Push(partial)
         r := shell.Run(c, a)
-        if r.code != 0 or not os.Exists(obj):
+        if r.code != 0 or not os.Exists(partial):
             mut detail := str.Trim(r.err)
             if str.Len(detail) > 600:
                 detail = str.Substr(detail, 0, 600)
@@ -589,10 +613,16 @@ pub func NativeObjects(
             why = "cannot compile " + src + " with " + c + ": " + detail
             ret false
         end
+        if not publish(partial, obj):
+            why = "cannot create " + obj
+            ret false
+        end
         objs.Push(obj)
         made = made + obj + "\n"
     end
-    _w := os.WriteFile(stamp, made)
+    list := private_path(stamp)
+    _w := os.WriteFile(list, made)
+    _p := publish(list, stamp)
     ret true
 end
 
@@ -682,28 +712,37 @@ pub func NativePrebuilt(n: Native, objs &: Vector<str>, why &: str): bool:
         why = "cannot fetch the prebuilt " + n.link + " for " + n.pre_key + ":" + errs
         ret false
     end
-    if os.MkdirAll(outdir) != 0:
+    staging := private_path(outdir)
+    if os.MkdirAll(staging) != 0:
         compress.BufFree(body)
-        why = "cannot create " + outdir
+        why = "cannot create " + staging
         ret false
     end
     url := str.Lower(src)
     mut ok := false
     if str.EndsWith(url, ".zip"):
-        ok = archive.ZipExtractAll(body.data, body.len, outdir)
+        ok = archive.ZipExtractAll(body.data, body.len, staging)
     else str.EndsWith(url, ".tar.gz") or str.EndsWith(url, ".tgz"):
         mut gz := false
         mut tar := compress.GzipDecompressBuf(body, gz)
         if gz:
-            ok = archive.TarExtractAll(tar.data, tar.len, outdir)
+            ok = archive.TarExtractAll(tar.data, tar.len, staging)
         end
         compress.BufFree(tar)
     else:
-        ok = archive.WriteBinaryFile(pth.PathJoin(outdir, pth.PathBase(src)), body.data, body.len)
+        ok = archive.WriteBinaryFile(pth.PathJoin(staging, pth.PathBase(src)), body.data, body.len)
     end
     compress.BufFree(body)
-    if not ok or not os.Exists(libpath):
+    if not ok or not os.Exists(pth.PathJoin(staging, lib)):
+        _rm := os.RemoveAll(staging)
         why = "the prebuilt archive " + src + " has no " + lib
+        ret false
+    end
+    if os.IsDir(outdir) and not os.Exists(libpath):
+        _old := os.RemoveAll(outdir)
+    end
+    if not publish(staging, outdir) or not os.Exists(libpath):
+        why = "cannot create " + libpath
         ret false
     end
     objs.Push(libpath)

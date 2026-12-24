@@ -23,8 +23,6 @@ const _ZLIB := 2
 
 const _ZSTD := 3
 
-const _SNAPPY_SLOTS := 16384
-
 func _compressor_id(name: str): int:
     if name == "snappy": ret _SNAPPY end
     if name == "zlib": ret _ZLIB end
@@ -80,153 +78,18 @@ func _zlib_unpack(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
     ret out
 end
 
-func _snappy_hash(p: u8*, at: int): int:
-    v := (p[at] as u32) | ((p[at + 1] as u32) << 8) | ((p[at + 2] as u32) << 16) | ((p[at +
-        3] as u32) << 24)
-    ret (((v * (506832829 as u32)) >> 18) as int) & (_SNAPPY_SLOTS - 1)
-end
-
-func _snappy_literal(out &: compress.ByteBuf, p: u8*, start: int, length: int):
-    if length <= 0: ret end
-    rest := length - 1
-    if rest < 60:
-        compress.BufPush(out, rest << 2)
-    else:
-        mut extra := 1
-        until extra < 4 and (rest >> (8 * extra)) != 0:
-            extra++
-        end
-        compress.BufPush(out, (59 + extra) << 2)
-        repeat extra in i:
-            compress.BufPush(out, (rest >> (8 * i)) & 255)
-        end
-    end
-    compress.BufPushBytes(out, (p as i64 + start) as void*, length)
-end
-
-func _snappy_copy(out &: compress.ByteBuf, offset: int, length: int):
-    mut left := length
-    until left > 0:
-        mut step := left
-        if step > 64: step = left - 64 < 4 ? 60 : 64 end
-        compress.BufPush(out, 2 | ((step - 1) << 2))
-        compress.BufPush(out, offset & 255)
-        compress.BufPush(out, (offset >> 8) & 255)
-        left -= step
-    end
-end
-
-func _snappy_pack(data: void*, n: int): compress.ByteBuf:
-    p := data as u8*
-    mut out := compress.NewByteBufCap(n / 2 + 16)
-    mut size := n
-    until size >= 128:
-        compress.BufPush(out, (size & 127) | 128)
-        size >>= 7
-    end
-    compress.BufPush(out, size)
-    table := mem.AllocateZeroed((_SNAPPY_SLOTS * 4) as u64) as int*
-    defer mem.Free(table as void*)
-    mut at := 0
-    mut pending := 0
-    until at + 4 <= n:
-        slot := _snappy_hash(p, at)
-        found := table[slot] - 1
-        table[slot] = at + 1
-        mut length := 0
-        if found >= 0 and at - found < 65536:
-            until at + length < n and p[found + length] == p[at + length]:
-                length++
-            end
-        end
-        if length >= 4:
-            _snappy_literal(out, p, pending, at - pending)
-            _snappy_copy(out, at - found, length)
-            at += length
-            pending = at
-        else:
-            at++
-        end
-    end
-    _snappy_literal(out, p, pending, n - pending)
-    ret out
-end
-
-func _little(p: u8*, at: int, count: int): i64:
-    mut v := 0 as i64
-    repeat count in i:
-        v |= ((p[at + i] as i64) << (8 * i))
-    end
-    ret v
-end
-
-func _snappy_unpack(data: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
-    ok = false
-    mut at := 0
-    mut length := 0 as i64
-    mut shift := 0
-    mut more := true
-    until more:
-        if at >= n or shift > 28: ret compress.NewByteBuf() end
-        b := data[at] as int
-        at++
-        length |= (((b & 127) as i64) << shift)
-        shift += 7
-        more = (b & 128) != 0
-    end
-    if length != size as i64 or length > (n as i64) * 64 + 64: ret compress.NewByteBuf() end
-    mut out := compress.NewByteBufCap(size)
-    until at < n:
-        tag := data[at] as int
-        at++
-        kind := tag & 3
-        mut count := 0 as i64
-        mut offset := 0 as i64
-        if kind == 0:
-            count = (tag >> 2) as i64
-            if count >= 60:
-                extra := (count - 59) as int
-                if at + extra > n: ret out end
-                count = _little(data, at, extra)
-                at += extra
-            end
-            count++
-            if count > (n - at) as i64 or count > (size - out.len) as i64: ret out end
-            compress.BufPushBytes(out, (data as i64 + at) as void*, count as int)
-            at += count as int
-        else:
-            mut extra := 4
-            if kind == 1: extra = 1 end
-            if kind == 2: extra = 2 end
-            if at + extra > n: ret out end
-            if kind == 1:
-                count = (((tag >> 2) & 7) + 4) as i64
-                offset = (((tag >> 5) << 8) | (data[at] as int)) as i64
-            else:
-                count = ((tag >> 2) + 1) as i64
-                offset = _little(data, at, extra)
-            end
-            at += extra
-            if offset == 0 or offset > out.len as i64 or count > (size - out.len) as i64:
-                ret out
-            end
-            repeat count as int:
-                compress.BufPush(out, compress.BufGet(out, out.len - offset as int))
-            end
-        end
-    end
-    ok = out.len == size
-    ret out
-end
-
 func _pack(id: int, p: void*, n: int): compress.ByteBuf:
-    if id == _SNAPPY: ret _snappy_pack(p, n) end
+    if id == _SNAPPY: ret compress.SnappyCompress(p, n) end
     if id == _ZLIB: ret _zlib_pack(p, n) end
     ret compress.ZstdCompress(p, n)
 end
 
 func _unpack(id: int, p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
-    if id == _SNAPPY: ret _snappy_unpack(p, n, size, ok) end
+    if id == _SNAPPY:
+        out := compress.SnappyDecompressMax(p as void*, n, size > 0 ? size : 1, ok)
+        if out.len != size: ok = false end
+        ret out
+    end
     if id == _ZLIB: ret _zlib_unpack(p, n, size, ok) end
     if id == _ZSTD:
         out := compress.ZstdDecompressMax(p as void*, n, size, ok)

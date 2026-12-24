@@ -271,6 +271,7 @@ interface.
 | `encoding.json`     | stable       | 103 test programs, page, in the tree since 2026-08-06                         |
 | `encoding.markdown` | experimental | added 2026-11-28                                                              |
 | `encoding.msgpack`  | stable       | 5 test programs, page, in the tree since 2026-08-06                           |
+| `encoding.parquet`  | experimental | added 2026-12-24                                                              |
 | `encoding.protobuf` | stable       | 12 test programs, page, in the tree since 2026-08-06                          |
 | `encoding.query`    | stable       | 8 test programs, page, in the tree since 2026-08-06                           |
 | `encoding.serde`    | stable       | 3 test programs, page, in the tree since 2026-08-06                           |

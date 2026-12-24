@@ -167,28 +167,64 @@ func lpro(g &: Ng): bool:
     ret changed
 end
 
-func fch_loop(g &: Ng, l &: Lp, mk: int, pt: int, keys &: Vector<i64>, vals &: Vector<int>): bool:
+func fch_mark_cold(g &: Ng, l &: Lp, cold &: Vector<bool>):
+    repeat g.b_first.Len():
+        cold.Push(false)
+    end
+    mut mk := 3500000
+    each h in l.head:
+        mk++
+        _s := lp_body(g, l, h, mk)
+        repeat g.b_npred[h] in q:
+            p := g.b_pred[g.b_ps[h] + q]
+            if l.inl[p] == mk and dominates(g, h, p):
+                each b in g.b_rpo:
+                    if l.inl[b] == mk and not dominates(g, b, p):
+                        cold[b] = true
+                    end
+                end
+            end
+        end
+    end
+end
+
+func fch_loop(
+    g &: Ng,
+    l &: Lp,
+    mk: int,
+    cold &: Vector<bool>,
+    pt: int,
+    keys &: Vector<i64>,
+    vals &: Vector<int>,
+    ikeys &: Vector<i64>,
+    ivals &: Vector<int>
+): bool:
     keys.Clear()
     vals.Clear()
+    ikeys.Clear()
+    ivals.Clear()
     mut changed := false
     each b in g.b_rpo:
         if l.inl[b] != mk:
             continue
         end
+        ints := g.arch != NG_ARCH_X64 or not cold[b] or g.off_kcold
         mut i := g.b_first[b]
         until i >= 0:
             iop := g.i_op[i]
-            if iop == OP_ADD or iop == OP_SUB or iop == OP_AND or iop == OP_OR or iop == OP_XOR or
-                iop == OP_ICMP:
+            mulk := iop == OP_MUL and g.arch == NG_ARCH_X64 and not g.off_kmul
+            if ints and
+                (iop == OP_ADD or iop == OP_SUB or iop == OP_AND or iop == OP_OR or iop == OP_XOR or
+                    iop == OP_ICMP or mulk):
                 bk := g.i_b[i]
                 if bk >= 0 and g.v_kind[bk] == VK_INT and g.v_ty[bk] == T_I64 and
                     not is_imm32(g.v_i[bk]) and
                     not (iop == OP_AND and g.v_i[bk] == (4294967295 as i64)):
                     key2 := g.v_i[bk] ^ ((T_I64 as i64) << (56 as i64)) ^ (1 as i64) << (55 as i64)
                     mut nv2 := -1
-                    repeat keys.Len() in q2:
-                        if keys[q2] == key2:
-                            nv2 = vals[q2]
+                    repeat ikeys.Len() in q2:
+                        if ikeys[q2] == key2:
+                            nv2 = ivals[q2]
                         end
                     end
                     if nv2 < 0:
@@ -197,8 +233,8 @@ func fch_loop(g &: Ng, l &: Lp, mk: int, pt: int, keys &: Vector<i64>, vals &: V
                         g.i_x[bc2] = T_I64
                         nv2 = new_res(g, bc2)
                         ins_before(g, pt, bc2)
-                        keys.Push(key2)
-                        vals.Push(nv2)
+                        ikeys.Push(key2)
+                        ivals.Push(nv2)
                     end
                     g.i_b[i] = nv2
                     changed = true
@@ -254,7 +290,11 @@ func fcmp_const_hoist(g &: Ng): bool:
     lp_find(g, l)
     mut keys := Vector {} as Vector<i64>
     mut vals := Vector {} as Vector<int>
+    mut ikeys := Vector {} as Vector<i64>
+    mut ivals := Vector {} as Vector<int>
     mut changed := false
+    mut cold := Vector {} as Vector<bool>
+    fch_mark_cold(g, l, cold)
     mut mk := 4000000
     each h in l.head:
         mk++
@@ -267,12 +307,15 @@ func fcmp_const_hoist(g &: Ng): bool:
         if pt < 0 or g.i_op[pt] != OP_BR:
             continue
         end
-        if fch_loop(g, l, mk, pt, keys, vals):
+        if fch_loop(g, l, mk, cold, pt, keys, vals, ikeys, ivals):
             changed = true
         end
     end
+    cold.Free()
     keys.Free()
     vals.Free()
+    ikeys.Free()
+    ivals.Free()
     l.head.Free()
     l.size.Free()
     l.inl.Free()

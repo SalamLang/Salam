@@ -186,15 +186,23 @@ func model_one_of(base: str, names: str): bool:
     ret false
 end
 
+func model_text_now(value: str): bool:
+    upper := value.Upper()
+    ret str.Contains(upper, "CURRENT_") or str.Contains(upper, "DATETIME(") or str.Contains(upper, "'")
+end
+
 func model_sql_fits(dialect: int, col: sql.Column, kind: str, maxlen: int): bool:
     integer := str.StartsWith(kind, "i")
     textual := str.Equals(kind, "str") or str.Equals(kind, "uuid") or str.Equals(kind, "ulid")
     if dialect == sql.SQLITE:
-        if integer or str.Equals(kind, "bool"):
+        if integer or str.Equals(kind, "bool") or str.Equals(kind, "time"):
             ret col.kind == sql.TYPE_INT or col.kind == sql.TYPE_BOOL
         end
         if str.Equals(kind, "f64"):
             ret col.kind == sql.TYPE_FLOAT
+        end
+        if str.Equals(kind, "blob"):
+            ret col.kind == sql.TYPE_BLOB
         end
         ret col.kind == sql.TYPE_TEXT
     end
@@ -211,6 +219,14 @@ func model_sql_fits(dialect: int, col: sql.Column, kind: str, maxlen: int): bool
     end
     base = base.Trim()
     mysql := dialect == sql.MYSQL
+    if str.Equals(kind, "time"):
+        ret model_one_of(
+            base, mysql ? "DATETIME" : "TIMESTAMPTZ|TIMESTAMP WITH TIME ZONE"
+        )
+    end
+    if str.Equals(kind, "blob"):
+        ret model_one_of(base, mysql ? "BLOB|MEDIUMBLOB|LONGBLOB" : "BYTEA")
+    end
     if str.Equals(kind, "i16"):
         ret model_one_of(
             base,
@@ -331,6 +347,7 @@ func model_db_columns(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel, t: sql
     each c in m.columns:
         at_i := model_db_column(t, c.name)
         if at_i < 0:
+            s.stale_tables.Push(m.table.Lower())
             model_report(
                 s,
                 a,
@@ -360,6 +377,19 @@ func model_db_columns(s &: Sema, a &: at.Ast, dialect: int, m: SemaModel, t: sql
                     co.ArgStr(col.type_name),
                     co.ArgStr(c.field),
                     co.ArgStr(model_kind_name(c))
+                )
+            )
+        end
+        if dialect == sql.SQLITE and str.Equals(c.kind, "time") and model_text_now(col.default_text):
+            model_report(
+                s,
+                a,
+                466,
+                m,
+                c.node,
+                co.Format1(
+                    i18.Tr("column '%s' has a default that stores text, and a time is read as a number"),
+                    co.ArgStr(where)
                 )
             )
         end
@@ -507,6 +537,24 @@ func model_mysql_text(s &: Sema, a &: at.Ast, m: SemaModel):
         end
     end
     each c in m.columns:
+        if str.Equals(c.kind, "blob"):
+            each name in indexed:
+                if str.Equals(name, c.name):
+                    model_report(
+                        s,
+                        a,
+                        466,
+                        m,
+                        c.node,
+                        co.Format1(
+                            i18.Tr("MySQL cannot index bytes; remove field '%s' from 'unique' and 'index'"),
+                            co.ArgStr(c.field)
+                        )
+                    )
+                    break
+                end
+            end
+        end
         if not str.Equals(c.kind, "str") or c.maxlen > 0:
             continue
         end
@@ -535,11 +583,14 @@ func model_mysql_text(s &: Sema, a &: at.Ast, m: SemaModel):
 end
 
 func model_db_check(s &: Sema, a &: at.Ast):
-    if s.models.Len() == 0:
+    first := s.models_checked
+    if s.models.Len() == first:
         ret
     end
+    s.models_checked = s.models.Len()
     mut projects := Vector {} as Vector<ModelProject>
-    each m in s.models:
+    repeat s.models.Len() - first in n:
+        m := s.models.Get(first + n)
         root := model_root(m.file)
         if str.Len(root) == 0:
             continue
@@ -570,6 +621,7 @@ func model_db_check(s &: Sema, a &: at.Ast):
         end
         tid := model_db_table(p.catalog, m.table)
         if tid < 0:
+            s.stale_tables.Push(m.table.Lower())
             model_report(
                 s,
                 a,

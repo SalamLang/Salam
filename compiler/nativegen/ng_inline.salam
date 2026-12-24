@@ -5,6 +5,7 @@ const INL_ALWAYS_MAX := 200
 const INL_GROW := 2000
 const INL_FRAME_MAX := 512
 const INL_ONE_MAX := 300
+const INL_ONE_BIG := 340
 const INL_UNR_MAX := 320
 const INL_SITE_MAX := 48
 const INL_TINY := 10
@@ -28,6 +29,7 @@ pub struct Ic:
     pub e_na: Vector<int> = Vector {}
     pub e_am0: Vector<int> = Vector {}
     pub am: Vector<int> = Vector {}
+    pub az: Vector<int> = Vector {}
     pub e_rec: Vector<bool> = Vector {}
     pub vk: Vector<int> = Vector {}
     pub vt: Vector<int> = Vector {}
@@ -93,7 +95,8 @@ func fn_cost(g &: Ng): int:
         mut i := g.b_first[b]
         until i >= 0:
             op := g.i_op[i]
-            if op != OP_NOP and op != OP_PHI and op != OP_BR:
+            if op != OP_NOP and op != OP_PHI and op != OP_BR and
+                (g.off_livecnt or op != OP_ZEXT or not zx_load(g, g.i_a[i])):
                 n++
                 if op == OP_CALL:
                     n += 2
@@ -145,7 +148,9 @@ func inline_ok_fn(g &: Ng, cost: int): int:
     end
     mut need := 0
     if cost > lim:
-        if g.off_isite or cost > lim + (g.off_loopinl ? INL_SITE_MAX : INL_LOOP_SITE):
+        big := g.arch == NG_ARCH_X64 and not g.off_onebig and one_caller(g)
+        if g.off_isite or (cost > lim + (g.off_loopinl ? INL_SITE_MAX : INL_LOOP_SITE) and
+            not (big and cost <= lim + INL_ONE_BIG)):
             if g.inl_trace:
                 printerrln "inline: skip " + tab_str(
                     g.syms, g.f_sym
@@ -327,6 +332,7 @@ func cache_function(g &: Ng):
     g.ic.e_am0.Push(g.ic.am.Len())
     each av in g.f_args:
         g.ic.am.Push(arg_memops(g, av))
+        g.ic.az.Push(need > 0 ? zero_gain(g, av) : 0)
     end
     g.ic.e_rec.Push(calls_self(g))
     ic_extra(g)
@@ -617,6 +623,92 @@ func arg_memops(g &: Ng, av: int): int:
     ret n
 end
 
+func zg_zero(z &: Vector<int>, g &: Ng, v: int): bool:
+    ret v >= 0 and (z[v] == 1 or (g.v_kind[v] == VK_INT and g.v_i[v] == (0 as i64)))
+end
+
+func zg_step(g &: Ng, i: int, z &: Vector<int>): bool:
+    r := g.i_res[i]
+    if r < 0 or z[r] != 0 or is_vec(g, g.i_ty[i]):
+        ret false
+    end
+    op := g.i_op[i]
+    a := g.i_a[i]
+    b := g.i_b[i]
+    if op == OP_AND or op == OP_MUL:
+        if zg_zero(z, g, a) or zg_zero(z, g, b):
+            z[r] = 1
+        end
+    else op == OP_SHL or op == OP_LSHR or op == OP_ASHR:
+        z[r] = zg_zero(z, g, a) ? 1 : (zg_zero(z, g, b) ? 2 : 0)
+    else op == OP_OR or op == OP_XOR or op == OP_ADD:
+        if zg_zero(z, g, a) and zg_zero(z, g, b):
+            z[r] = 1
+        else zg_zero(z, g, a) or zg_zero(z, g, b):
+            z[r] = 2
+        end
+    else op == OP_SUB:
+        if zg_zero(z, g, b):
+            z[r] = zg_zero(z, g, a) ? 1 : 2
+        end
+    else op == OP_ZEXT or op == OP_SEXT or op == OP_TRUNC:
+        if zg_zero(z, g, a):
+            z[r] = 1
+        end
+    else op == OP_PHI:
+        repeat g.i_pcount[i] in k:
+            if not zg_zero(z, g, g.pool[g.i_ps[i] + 2 * k]):
+                ret false
+            end
+        end
+        z[r] = 1
+    end
+    ret z[r] != 0
+end
+
+func zg_dead(g &: Ng, v0: int): int:
+    mut v := v0
+    mut n := 0
+    until v >= 0 and n < 6 and g.v_kind[v] == VK_INS and g.v_uses[v] == 1:
+        d := g.v_def[v]
+        op := g.i_op[d]
+        if op != OP_SHL and op != OP_SUB and op != OP_ADD and op != OP_LSHR and op != OP_ZEXT and
+            op != OP_SEXT and op != OP_MUL and op != OP_XOR:
+            break
+        end
+        n++
+        v = is_cint(g, g.i_a[d]) ? g.i_b[d] : g.i_a[d]
+    end
+    ret n
+end
+
+func zero_gain(g &: Ng, av: int): int:
+    if g.arch != NG_ARCH_X64 or g.off_zeroarg or av < 0 or int_bits(g, g.v_ty[av]) == 0:
+        ret 0
+    end
+    mut z := Vector {} as Vector<int>
+    defer z.Free()
+    repeat g.v_kind.Len():
+        z.Push(0)
+    end
+    z[av] = 1
+    count_uses(g)
+    mut n := 0
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if zg_step(g, i, z) and g.i_op[i] != OP_PHI:
+                n++
+                if g.i_op[i] == OP_AND or g.i_op[i] == OP_MUL:
+                    n += zg_dead(g, zg_zero(z, g, g.i_a[i]) ? g.i_b[i] : g.i_a[i])
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+    ret n
+end
+
 func agg_res_fields_only(g &: Ng, c: int): bool:
     r := g.i_res[c]
     if r < 0 or not is_agg(g, g.v_ty[r]) or tsize(g, g.v_ty[r]) <= 16:
@@ -709,6 +801,13 @@ func site_bonus(g &: Ng, c: int, e: int): int:
         g.ic.e_need[e] <= INL_NEAR:
         bonus += INL_NEAR
     end
+    if g.arch == NG_ARCH_X64 and not g.off_onebig and cb >= 0 and cb < g.inl_nearb.Len() and
+        g.inl_nearb[cb] and not g.ip_off:
+        sy := g.v_def[g.i_a[c]]
+        if sy >= 0 and sy < g.ip_ncall.Len() and g.ip_ncall[sy] == 1 and not g.ip_taken[sy]:
+            bonus += INL_ONE_BIG
+        end
+    end
     if not g.off_aggres and agg_res_fields_only(g, c):
         bonus += 16 + tsize(g, g.v_ty[g.i_res[c]]) / 8
     end
@@ -724,6 +823,9 @@ func site_bonus(g &: Ng, c: int, e: int): int:
                 end
             else kd == VK_INT or kd == VK_ZERO:
                 bonus += INL_CONST_BONUS
+                if kd == VK_ZERO or g.v_i[v] == (0 as i64):
+                    bonus += g.ic.az[g.ic.e_am0[e] + k]
+                end
             end
         end
     end

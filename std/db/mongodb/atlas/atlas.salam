@@ -1,0 +1,550 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "atlas"
+@fa "اطلس"
+package atlas
+
+import crypto
+import encoding
+import encoding.json
+import net.http
+import str
+import sync
+
+const _CLOUD := "https://cloud.mongodb.com"
+const _API := "/api/atlas/v2"
+const _BASE_VERSION := "2023-01-01"
+const _CLUSTER_VERSION := "2024-08-05"
+const _CLUSTER_WRITE_VERSION := "2024-10-23"
+const _CLUSTER_DELETE_VERSION := "2023-02-01"
+const _PAGE_SIZE := 500
+const _MAX_PAGES := 10000
+const _DEFAULT_WAIT_MS := 30000
+const _EARLY_MS := 60000
+
+struct _Challenge:
+    pub realm: str = ""
+    pub nonce: str = ""
+    pub opaque: str = ""
+    pub used: int = 0
+end
+
+@en "Client"
+@fa "کارخواه"
+pub struct Client:
+    user: str = ""
+    secret: str = ""
+    service: bool = false
+    base: str = _CLOUD
+    wait_ms: int = _DEFAULT_WAIT_MS
+    token: str = ""
+    token_until: i64 = 0
+    challenge: _Challenge = _Challenge {}
+    state: int = 0
+    problem: str = ""
+    code: str = ""
+    pause: int = 0
+
+    func clear():
+        this.state = 0
+        this.problem = ""
+        this.code = ""
+        this.pause = 0
+    end
+
+    func fail(message: str): str:
+        this.problem = message
+        ret ""
+    end
+
+    func digest(method: str, uri: str): str:
+        this.challenge.used++
+        count := _counter(this.challenge.used)
+        cnonce := crypto.RandomHex(16)
+        first := crypto.Md5Hex(this.user + ":" + this.challenge.realm + ":" + this.secret)
+        second := crypto.Md5Hex(method + ":" + uri)
+        answer := crypto.Md5Hex(
+            first + ":" + this.challenge.nonce + ":" + count + ":" + cnonce + ":auth:" + second)
+        mut out := "Digest username=\"" + _quoted(this.user) + "\", realm=\"" +
+            _quoted(this.challenge.realm) + "\", nonce=\"" + _quoted(this.challenge.nonce) +
+            "\", uri=\"" + uri + "\", cnonce=\"" + cnonce + "\", nc=" + count +
+            ", qop=auth, response=\"" + answer + "\", algorithm=MD5"
+        if this.challenge.opaque.Len() > 0:
+            out += ", opaque=\"" + _quoted(this.challenge.opaque) + "\""
+        end
+        ret out
+    end
+
+    func learn(header: str): bool:
+        if not header.Lower().StartsWith("digest "): ret false end
+        nonce := _param(header, "nonce")
+        if nonce.Len() == 0: ret false end
+        this.challenge = _Challenge {
+            realm = _param(header, "realm"),
+            nonce = nonce,
+            opaque = _param(header, "opaque")
+        }
+        ret true
+    end
+
+    func options(): http.RequestOptions:
+        ret http.RequestOptions { idle_ms = this.wait_ms, timeout_ms = this.wait_ms }
+    end
+
+    func exchange(method: str, url: str, body: str, version: str, login: str): http.Response:
+        media := "application/vnd.atlas." + version + "+json"
+        mut headers := HashMap {} as HashMap<str, str>
+        defer headers.Free()
+        headers.Put("Accept", media)
+        if body.Len() > 0: headers.Put("Content-Type", media) end
+        if login.Len() > 0: headers.Put("Authorization", login) end
+        ret http.Do(method, url, headers, body, this.options())
+    end
+
+    func sign_in(): bool:
+        mut headers := HashMap {} as HashMap<str, str>
+        defer headers.Free()
+        headers.Put("Accept", "application/json")
+        headers.Put("Content-Type", "application/x-www-form-urlencoded")
+        headers.Put("Authorization", "Basic " + encoding.Base64Encode(this.user + ":" + this.secret))
+        asked := sync.NowMs()
+        r := http.Do("POST", this.base + "/api/oauth/token", headers,
+            "grant_type=client_credentials", this.options())
+        this.state = r.status
+        if r.err.Len() > 0:
+            this.problem = r.err
+            ret false
+        end
+        token := json.Get(r.body, "access_token")
+        if r.status != 200 or token.Len() == 0:
+            mut why := json.Get(r.body, "error_description")
+            if why.Len() == 0: why = json.Get(r.body, "error") end
+            if why.Len() == 0: why = "status " + r.status end
+            this.code = json.Get(r.body, "errorCode")
+            this.problem = "the service account was not accepted: " + why
+            ret false
+        end
+        life := json.GetInt(r.body, "expires_in") as i64
+        this.token = token
+        this.token_until = asked + life * (1000 as i64) - (_EARLY_MS as i64)
+        ret true
+    end
+
+    func with_token(method: str, url: str, body: str, version: str): http.Response:
+        cached := this.token.Len() > 0 and sync.NowMs() < this.token_until
+        if not cached:
+            if not this.sign_in(): ret http.Response {} end
+        end
+        r := this.exchange(method, url, body, version, "Bearer " + this.token)
+        if r.status != 401 or not cached: ret r end
+        if not this.sign_in(): ret http.Response {} end
+        ret this.exchange(method, url, body, version, "Bearer " + this.token)
+    end
+
+    func with_digest(method: str, url: str, body: str, version: str): http.Response:
+        uri := _target(url)
+        reused := this.challenge.nonce.Len() > 0
+        if not reused:
+            probe := this.exchange(method, url, "", version, "")
+            if probe.status != 401:
+                if http.Ok(probe) and body.Len() > 0:
+                    this.problem = "the server ran a request without asking for a login"
+                    ret http.Response {}
+                end
+                ret probe
+            end
+            if not this.learn(http.GetHeader(probe, "WWW-Authenticate")): ret probe end
+        end
+        r := this.exchange(method, url, body, version, this.digest(method, uri))
+        if r.status != 401: ret r end
+        header := http.GetHeader(r, "WWW-Authenticate")
+        stale := _param(header, "stale").Lower() == "true"
+        if not this.learn(header) or not (reused or stale): ret r end
+        ret this.exchange(method, url, body, version, this.digest(method, uri))
+    end
+
+    @en "Ok"
+    @fa "معتبر"
+    pub func Ok(): bool:
+        ret this.problem.Len() == 0
+    end
+
+    @en "Error"
+    @fa "خطا"
+    pub func Error(): str:
+        ret this.problem
+    end
+
+    @en "ErrorCode"
+    @fa "کد خطا"
+    pub func ErrorCode(): str:
+        ret this.code
+    end
+
+    @en "Status"
+    @fa "وضعیت"
+    pub func Status(): int:
+        ret this.state
+    end
+
+    @en "RetryAfter"
+    @fa "تلاش دوباره پس از"
+    pub func RetryAfter(): int:
+        ret this.pause
+    end
+
+    @en "SetTimeout"
+    @fa "تنظیم مهلت"
+    pub func SetTimeout(milliseconds: int):
+        if milliseconds > 0: this.wait_ms = milliseconds end
+    end
+
+    @en "SetBaseUrl"
+    @fa "تنظیم نشانی پایه"
+    pub func SetBaseUrl(url: str): bool:
+        this.clear()
+        mut base := url
+        until base.EndsWith("/"):
+            base = base.Substr(0, base.Len() - 1)
+        end
+        secure := base.StartsWith("https://") and base.Len() > 8
+        if not secure and not _local(base, "127.0.0.1") and not _local(base, "localhost"):
+            this.problem = "the base address must use https, or http on this machine"
+            ret false
+        end
+        this.base = base
+        this.token = ""
+        this.challenge = _Challenge {}
+        ret true
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        this.user = ""
+        this.secret = ""
+        this.token = ""
+        this.challenge = _Challenge {}
+    end
+
+    @en "Request"
+    @fa "درخواست"
+    pub func Request(method: str, path: str, body: str, version: str = _BASE_VERSION): str:
+        this.clear()
+        if this.user.Len() == 0 or this.secret.Len() == 0:
+            ret this.fail("the client has no credentials")
+        end
+        if not path.StartsWith("/"): ret this.fail("the path must start with /") end
+        verb := method.Upper()
+        url := this.base + path
+        mut r := http.Response {}
+        if this.service: r = this.with_token(verb, url, body, version)
+        else: r = this.with_digest(verb, url, body, version)
+        end
+        if this.problem.Len() > 0: ret "" end
+        this.state = r.status
+        if r.err.Len() > 0: ret this.fail(r.err) end
+        if http.Ok(r): ret r.body end
+        this.code = json.Get(r.body, "errorCode")
+        if r.status == 429: this.pause = http.GetHeader(r, "Retry-After").ToInt() end
+        mut why := json.Get(r.body, "detail")
+        if why.Len() == 0: why = json.Get(r.body, "reason") end
+        if why.Len() == 0: why = "the request failed" end
+        ret this.fail(why + " (status " + r.status + ")")
+    end
+
+    @en "List"
+    @fa "فهرست"
+    pub func List(path: str, version: str = _BASE_VERSION): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        joint := path.Includes("?") ? "&" : "?"
+        repeat 1 to _MAX_PAGES in page:
+            body := this.Request("GET",
+                path + joint + "pageNum=" + page + "&itemsPerPage=" + _PAGE_SIZE, "", version)
+            if not this.Ok():
+                out.Clear()
+                ret out
+            end
+            items := json.Items(json.GetRaw(body, "results"))
+            defer items.Free()
+            each item in items:
+                out.Push(item)
+            end
+            done := json.Has(body, "totalCount") and out.Len() >= json.GetInt(body, "totalCount")
+            if done or items.Len() < _PAGE_SIZE: ret out end
+        end
+        this.fail("the list has too many pages")
+        out.Clear()
+        ret out
+    end
+
+    func call(method: str, path: str, body: str, version: str): str:
+        if path.Len() == 0:
+            this.clear()
+            ret this.fail("an id or name is empty or not allowed")
+        end
+        ret this.Request(method, path, body, version)
+    end
+
+    func listing(path: str, version: str): Vector<str>:
+        if path.Len() == 0:
+            this.clear()
+            this.fail("an id or name is empty or not allowed")
+            ret Vector {}
+        end
+        ret this.List(path, version)
+    end
+
+    @en "Projects"
+    @fa "پروژه‌ها"
+    pub func Projects(): Vector<str>:
+        ret this.listing(_API + "/groups", _BASE_VERSION)
+    end
+
+    @en "Project"
+    @fa "پروژه"
+    pub func Project(id: str): str:
+        ret this.call("GET", _project(id), "", _BASE_VERSION)
+    end
+
+    @en "CreateProject"
+    @fa "ساخت پروژه"
+    pub func CreateProject(name: str, organization: str): str:
+        mut members := Vector {} as Vector<str>
+        defer members.Free()
+        members.Push(json.Member("name", name))
+        members.Push(json.Member("orgId", organization))
+        ret this.call("POST", _API + "/groups", json.Object(members), _BASE_VERSION)
+    end
+
+    @en "DeleteProject"
+    @fa "حذف پروژه"
+    pub func DeleteProject(id: str): bool:
+        this.call("DELETE", _project(id), "", _BASE_VERSION)
+        ret this.Ok()
+    end
+
+    @en "Clusters"
+    @fa "خوشه‌ها"
+    pub func Clusters(project: str): Vector<str>:
+        head := _project(project)
+        ret this.listing(head.Len() == 0 ? "" : head + "/clusters", _CLUSTER_VERSION)
+    end
+
+    @en "Cluster"
+    @fa "خوشه"
+    pub func Cluster(project: str, name: str): str:
+        ret this.call("GET", _under(project, "/clusters/", name), "", _CLUSTER_VERSION)
+    end
+
+    @en "CreateCluster"
+    @fa "ساخت خوشه"
+    pub func CreateCluster(project: str, cluster: str): str:
+        head := _project(project)
+        ret this.call("POST", head.Len() == 0 ? "" : head + "/clusters", cluster,
+            _CLUSTER_WRITE_VERSION)
+    end
+
+    @en "UpdateCluster"
+    @fa "تغییر خوشه"
+    pub func UpdateCluster(project: str, name: str, changes: str): str:
+        ret this.call("PATCH", _under(project, "/clusters/", name), changes,
+            _CLUSTER_WRITE_VERSION)
+    end
+
+    @en "PauseCluster"
+    @fa "توقف خوشه"
+    pub func PauseCluster(project: str, name: str): str:
+        ret this.UpdateCluster(project, name, "{\"paused\":true}")
+    end
+
+    @en "ResumeCluster"
+    @fa "ازسرگیری خوشه"
+    pub func ResumeCluster(project: str, name: str): str:
+        ret this.UpdateCluster(project, name, "{\"paused\":false}")
+    end
+
+    @en "DeleteCluster"
+    @fa "حذف خوشه"
+    pub func DeleteCluster(project: str, name: str): bool:
+        this.call("DELETE", _under(project, "/clusters/", name), "", _CLUSTER_DELETE_VERSION)
+        ret this.Ok()
+    end
+
+    @en "DatabaseUsers"
+    @fa "کاربران پایگاه‌داده"
+    pub func DatabaseUsers(project: str): Vector<str>:
+        head := _project(project)
+        ret this.listing(head.Len() == 0 ? "" : head + "/databaseUsers", _BASE_VERSION)
+    end
+
+    @en "DatabaseUser"
+    @fa "کاربر پایگاه‌داده"
+    pub func DatabaseUser(project: str, database: str, user: str): str:
+        ret this.call("GET", _user_path(project, database, user), "", _BASE_VERSION)
+    end
+
+    @en "CreateDatabaseUser"
+    @fa "ساخت کاربر پایگاه‌داده"
+    pub func CreateDatabaseUser(project: str, user: str): str:
+        head := _project(project)
+        ret this.call("POST", head.Len() == 0 ? "" : head + "/databaseUsers", user, _BASE_VERSION)
+    end
+
+    @en "UpdateDatabaseUser"
+    @fa "تغییر کاربر پایگاه‌داده"
+    pub func UpdateDatabaseUser(project: str, database: str, user: str, changes: str): str:
+        ret this.call("PATCH", _user_path(project, database, user), changes, _BASE_VERSION)
+    end
+
+    @en "DeleteDatabaseUser"
+    @fa "حذف کاربر پایگاه‌داده"
+    pub func DeleteDatabaseUser(project: str, database: str, user: str): bool:
+        this.call("DELETE", _user_path(project, database, user), "", _BASE_VERSION)
+        ret this.Ok()
+    end
+
+    @en "AccessList"
+    @fa "فهرست دسترسی"
+    pub func AccessList(project: str): Vector<str>:
+        head := _project(project)
+        ret this.listing(head.Len() == 0 ? "" : head + "/accessList", _BASE_VERSION)
+    end
+
+    @en "AccessEntry"
+    @fa "مورد دسترسی"
+    pub func AccessEntry(project: str, entry: str): str:
+        ret this.call("GET", _under(project, "/accessList/", entry), "", _BASE_VERSION)
+    end
+
+    @en "AllowAccess"
+    @fa "اجازه دسترسی"
+    pub func AllowAccess(project: str, address: str, comment: str = ""): str:
+        head := _project(project)
+        mut members := Vector {} as Vector<str>
+        defer members.Free()
+        key := address.Includes("/") ? "cidrBlock" : "ipAddress"
+        members.Push(json.Member(key, address))
+        if comment.Len() > 0: members.Push(json.Member("comment", comment)) end
+        ret this.call("POST", head.Len() == 0 ? "" : head + "/accessList",
+            "[" + json.Object(members) + "]", _BASE_VERSION)
+    end
+
+    @en "DeleteAccessEntry"
+    @fa "حذف مورد دسترسی"
+    pub func DeleteAccessEntry(project: str, entry: str): bool:
+        this.call("DELETE", _under(project, "/accessList/", entry), "", _BASE_VERSION)
+        ret this.Ok()
+    end
+end
+
+func _counter(n: int): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    mut rest := n
+    repeat 8:
+        out = digits.Substr(rest % 16, 1) + out
+        rest /= 16
+    end
+    ret out
+end
+
+func _quoted(text: str): str:
+    ret str.Replace(str.Replace(text, "\\", "\\\\"), "\"", "\\\"")
+end
+
+func _param(header: str, name: str): str:
+    n := header.Len()
+    mut i := header.Find(" ") + 1
+    if i <= 0: ret "" end
+    until i < n:
+        until i < n and (header.Substr(i, 1) == " " or header.Substr(i, 1) == ","):
+            i++
+        end
+        start := i
+        until i < n and header.Substr(i, 1) != "=":
+            i++
+        end
+        key := header.Substr(start, i - start).Trim().Lower()
+        i++
+        mut value := ""
+        if i < n and header.Substr(i, 1) == "\"":
+            i++
+            until i < n and header.Substr(i, 1) != "\"":
+                if header.Substr(i, 1) == "\\": i++ end
+                value += header.Substr(i, 1)
+                i++
+            end
+            i++
+        else:
+            from := i
+            until i < n and header.Substr(i, 1) != ",":
+                i++
+            end
+            value = header.Substr(from, i - from).Trim()
+        end
+        if key == name: ret value end
+    end
+    ret ""
+end
+
+func _target(url: str): str:
+    scheme := url.Find("://")
+    rest := url.Substr(scheme + 3, url.Len() - scheme - 3)
+    slash := rest.Find("/")
+    if slash < 0: ret "/" end
+    ret rest.Substr(slash, rest.Len() - slash)
+end
+
+func _local(base: str, host: str): bool:
+    head := "http://" + host
+    ret base == head or base.StartsWith(head + ":") or base.StartsWith(head + "/")
+end
+
+func _segment(value: str): str:
+    if value.Len() == 0 or value == "." or value == "..": ret "" end
+    ret encoding.URLEncode(value)
+end
+
+func _project(id: str): str:
+    part := _segment(id)
+    if part.Len() == 0: ret "" end
+    ret _API + "/groups/" + part
+end
+
+func _under(id: str, middle: str, name: str): str:
+    head := _project(id)
+    tail := _segment(name)
+    if head.Len() == 0 or tail.Len() == 0: ret "" end
+    ret head + middle + tail
+end
+
+func _user_path(id: str, database: str, user: str): str:
+    head := _under(id, "/databaseUsers/", database)
+    tail := _segment(user)
+    if head.Len() == 0 or tail.Len() == 0: ret "" end
+    ret head + "/" + tail
+end
+
+@en "NewClient"
+@fa "کارخواه جدید"
+pub func NewClient(public_key: str, private_key: str): Client:
+    ret Client { user = public_key, secret = private_key }
+end
+
+@en "NewServiceClient"
+@fa "کارخواه حساب سرویس"
+pub func NewServiceClient(client_id: str, client_secret: str): Client:
+    ret Client { user = client_id, secret = client_secret, service = true }
+end

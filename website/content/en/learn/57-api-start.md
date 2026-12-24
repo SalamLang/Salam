@@ -64,6 +64,11 @@ Created project 'shop':
   shop/migrations/001_users.sql
   shop/migrations/001_users.down.sql
   shop/tests/users_test.salam
+  shop/Dockerfile
+  shop/compose.yaml
+  shop/.dockerignore
+  shop/fly.toml
+  shop/deploy/api.service
   shop/salam.toml
   shop/.gitignore
   shop/README.md
@@ -94,29 +99,30 @@ transports = ["jsonrpc", "grpc"]
 
 Each kind of code has a folder. A project needs `salam.toml`, a `main.salam` (it may be an empty file) and at least one call in `routes/` or `rpc/`; every other folder is left out until it is needed.
 
-| Path           | Holds                                                                                     |
-| -------------- | ----------------------------------------------------------------------------------------- |
-| `salam.toml`   | `type = "api"` and the settings: `[api]`, `[rpc]`, `[middleware]`, `[api.i18n]`, `[lint]` |
-| `main.salam`   | `Start`, `Ready` and `Stop` only, never a handler                                         |
-| `config.salam` | `pub struct Config`: typed settings read from the environment                             |
-| `types/`       | Validated value types such as `Email` and `UserId`                                        |
-| `inputs/`      | What a client sends: one struct per call                                                  |
-| `outputs/`     | What a client gets back                                                                   |
-| `models/`      | What the program keeps (rows, sessions); never sent as they are                           |
-| `routes/`      | HTTP: one file per path, the function name is the method                                  |
-| `rpc/`         | gRPC and JSON-RPC: one service per file (optional)                                        |
-| `middleware/`  | One middleware per file, wired in `[middleware]`                                          |
-| `services/`    | The rules of the business, package `services`                                             |
-| `store/`       | The only code that touches the database, files or a cache, package `store`                |
-| `locales/`     | `en.toml`, `fa.toml`, `ar.toml`: messages and field labels                                |
-| `migrations/`  | `001_users.sql` and `001_users.down.sql`                                                  |
-| `lib/`         | Plain helpers, included where they are used                                               |
-| `tests/`       | Tests that call the API in the same process                                               |
-| `public/`      | Files served as they are (optional); see [the routes lesson](/learn/api-routes/#public)   |
+| Path           | Holds                                                                                             |
+| -------------- | ------------------------------------------------------------------------------------------------- |
+| `salam.toml`   | `type = "api"` and the settings: `[api]`, `[db]`, `[rpc]`, `[middleware]`, `[api.i18n]`, `[lint]` |
+| `main.salam`   | `Start`, `Ready` and `Stop` only, never a handler                                                 |
+| `config.salam` | `pub struct Config`: typed settings read from the environment                                     |
+| `types/`       | Validated value types such as `Email` and `UserId`                                                |
+| `inputs/`      | What a client sends: one struct per call                                                          |
+| `outputs/`     | What a client gets back                                                                           |
+| `models/`      | What the program keeps (rows, sessions); never sent as they are                                   |
+| `routes/`      | HTTP: one file per path, the function name is the method                                          |
+| `rpc/`         | gRPC and JSON-RPC: one service per file (optional)                                                |
+| `middleware/`  | One middleware per file, wired in `[middleware]`                                                  |
+| `services/`    | The rules of the business, package `services`                                                     |
+| `store/`       | The only code that touches the database, files or a cache, package `store`                        |
+| `locales/`     | `en.toml`, `fa.toml`, `ar.toml`: messages and field labels                                        |
+| `migrations/`  | `001_users.sql` and `001_users.down.sql`                                                          |
+| `lib/`         | Plain helpers, included where they are used                                                       |
+| `tests/`       | Tests that call the API in the same process                                                       |
+| `public/`      | Files served as they are (optional); see [the routes lesson](/learn/api-routes/#public)           |
 
 - The declarations of `types/`, `inputs/`, `outputs/` and `models/` join the entry program. Code writes `CreateUser` and `Email`, not `inputs.CreateUser`. A name used twice across these folders is an error (`E001: redefinition of 'Plain'`).
 - `services/` is one package `services` and `store/` is one package `store`, spread over their files. A file in these folders has no `package` line; the folder decides it. Calls read `services.Find(id)` and `store.Open()`. A func without `pub` is private to its folder.
 - Folder names stay ASCII in Persian projects too.
+- With `[db]` and a `dialect` in `salam.toml` (the starter uses `sqlite`), a struct with `table = "users"`, `key(...)` and `unique(...)`, like `User` in `models/user.salam`, is a stored struct, and the build compares it with `migrations/*.sql` (E465 to E470). No database is needed for the check.
 - `net/api` is imported into every file of these folders without an `import` line. The three types a handler names, `Request`, `Response` and `Problem`, are written without the package name; everything else keeps it (`api.Fail`, `api.Page`).
 - Which folder may use which is checked as warnings (W360 to W373); the [layers lesson](/learn/api-layers/) lists them.
 
@@ -299,11 +305,14 @@ The starter's `salam.toml`:
 [package]
 name = "shop"
 version = "0.1.0"
-salam = ">=0.7.6"
+salam = ">=0.7.7"
 
 [project]
 type = "api"
 platforms = ["linux", "macos", "windows"]
+
+[db]
+dialect = "sqlite"
 
 [api]
 port = 8080
@@ -362,7 +371,7 @@ metrics = "/_metrics"
 "*" = ["rate_limit"]
 ```
 
-What the server does with it, as curl saw it (the log lines are from the server's output):
+What the server does with it, as cURL saw it (the log lines are from the server's output):
 
 ```
 curl -i localhost:9090/users
@@ -393,7 +402,7 @@ Retry-After: 38
 {"error":{"status":429,"code":"too_many_requests","lang":"en","message":"Too many requests; try again later","request_id":"8addcd9b-b"}}
 ```
 
-Rate limiting is a built in middleware named `rate_limit`: it only applies to the calls that `[middleware]` gives it to, and `"*"` is every call. The access log has one line per call (the id is the one in the `X-Request-Id` header):
+Rate limiting is a built-in middleware named `rate_limit`: it only applies to the calls that `[middleware]` gives it to, and `"*"` is every call. The access log has one line per call (the id is the one in the `X-Request-Id` header):
 
 ```
 2026-12-18 20:35:22 [INFO] api method=GET path=/api/users status=200 ms=0 id=8addcd9b-2 lang=en
@@ -519,7 +528,7 @@ A project may define its own `func main` in `main.salam`. The compiler then gene
 
 | Command                              | What it does                                                                                                                                                       |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `salam run`                          | Builds the project and runs the server; no file name is needed, the generated `main` is found                                                                      |
+| `salam run`                          | Builds the project and runs the server; no filename is needed, the generated `main` is found                                                                       |
 | `salam build . --output=shop`        | Builds the executable. `--openapi=FILE` and `--proto=FILE` also write the OpenAPI document and the `.proto` file (see [tools](/learn/api-tools/))                  |
 | `salam check`                        | Finds errors without building: E360 to E376 and the warnings W360 to W373 of an API project                                                                        |
 | `salam routes`                       | Lists every call (above)                                                                                                                                           |
@@ -528,7 +537,7 @@ A project may define its own `func main` in `main.salam`. The compiler then gene
 | `salam explain E360`                 | Explains a diagnostic code with a wrong and a right example                                                                                                        |
 | `salam fix --structure`              | Moves an old hand written backend into this shape: each `router.Get(r, "/x/:id", h)` becomes `routes/x/[id].salam`, each `os.Env("NAME")` becomes a `Config` field |
 
-`salam new` writes a file in the right folder with a starter body, so you never create the folders by hand. The names you give are turned into file names:
+`salam new` writes a file in the right folder with a starter body, so you never create the folders by hand. The names you give are turned into filenames:
 
 | Command                            | File it creates                                                                  |
 | ---------------------------------- | -------------------------------------------------------------------------------- |
@@ -558,7 +567,7 @@ end
 - **A code with no message.** `error[E371]: error code 'max_page_too_small' has no message in en`, with the help `add "error.max_page_too_small" = "..." to [messages] of locales/en.toml`. Every `api.Fail` code needs a text.
 - **A missing variable.** `salam: configuration is not valid: SHOP_TOKEN_KEY is required`. Give the field a default, or set the variable.
 - **A `public/` folder the server cannot find.** It is looked up in the working directory and then next to the executable. Otherwise the server prints `salam: no public folder in ... or next to the program in ...; its files are not served` and goes on.
-- **A wrong key in `salam.toml`.** A key the compiler does not know, or a value it cannot read, is ignored without a message, and the default stays. Only `formats` is checked (E376). Compare with `salam routes` and a curl when a setting seems to have no effect.
+- **A wrong key in `salam.toml`.** A key the compiler does not know, or a value it cannot read, is ignored without a message, and the default stays. Only `formats` is checked (E376). Compare with `salam routes` and a cURL when a setting seems to have no effect.
 - **English keys in a Persian project.** The JSON keys are the Persian field names; see [the language section](#language).
 - **Handlers in `main.salam`.** They are not routes. Put them in `routes/`.
 

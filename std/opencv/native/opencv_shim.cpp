@@ -2,7 +2,7 @@
 //
 // Implements the ABI declared in opencv_shim.hpp against real OpenCV 4.x.
 // See that header for the ownership/channel-order/error-handling contract
-// this file must uphold, and BUILD.md for compiling it.
+// this file must uphold, and CMakeLists.txt for compiling it.
 //
 // Every exported function catches every exception at its own boundary (no
 // C++ exception may ever unwind across the extern "C" ABI into Salam) and

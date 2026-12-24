@@ -85,11 +85,11 @@ docker exec shop-27017 mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", mem
 <h2 id="guide-connection">Guide: connection strings, login and TLS</h2>
 <p>Everything about a connection goes into one string:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@db.example.com:27017/bookshop?authSource=admin&amp;tls=true</code></pre>
-<p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
+<p>Percent encode characters that have a meaning of their own, such as <code>%40</code> for <code>@</code>. A <code>+</code> stays a <code>+</code>; write a space as <code>%20</code>. Several hosts may be listed with commas. The login is SCRAM-SHA-256 or SCRAM-SHA-1, chosen from what the server offers, or <code>authMechanism=PLAIN</code> for LDAP, which you should only use with TLS.</p>
 <p>The options read are <code>authSource</code>, <code>authMechanism</code>, <code>tls</code> (or <code>ssl</code>), <code>tlsCAFile</code>, <code>tlsCertificateKeyFile</code>, <code>tlsInsecure</code>, <code>tlsAllowInvalidCertificates</code>, <code>tlsAllowInvalidHostnames</code>, <code>appName</code>, <code>replicaSet</code>, <code>directConnection</code>, <code>connectTimeoutMS</code>, <code>socketTimeoutMS</code>, <code>serverSelectionTimeoutMS</code>, <code>localThresholdMS</code>, <code>readPreference</code>, <code>readPreferenceTags</code>, <code>maxStalenessSeconds</code>, <code>readConcernLevel</code>, <code>w</code>, <code>journal</code>, <code>wtimeoutMS</code>, <code>retryWrites</code>, <code>retryReads</code>, <code>compressors</code> and <code>zlibCompressionLevel</code> (checked, but zlib has one level here), and for <code>mongodb+srv</code> <code>srvServiceName</code>, <code>srvMaxHosts</code>, <code>srvAllowedHostsSuffix</code> and <code>srvNameServer</code>. Options it does not know are ignored.</p>
-<p>A server on the same Linux or macOS machine can also be reached through its Unix socket. Write the path where the host goes, percent encoded, with <code>%2F</code> for every <code>/</code>; it must end in <code>.sock</code>:</p>
+<p>A server on the same machine can also be reached through its Unix socket. Write the path where the host goes, percent encoded, with <code>%2F</code> for every <code>/</code>; it must end in <code>.sock</code>:</p>
 <pre class="code" dir="ltr"><code>mongodb://user:p%40ssword@%2Ftmp%2Fmongodb-27017.sock/bookshop?authSource=admin</code></pre>
-<p>TLS cannot be used on a socket. Members of a replica set are found by their network addresses, so add <code>directConnection=true</code> to stay on the socket with a replica set member. A socket path named by a server is never followed.</p>
+<p>On Windows (10 version 1803 or later) the path may start with a drive letter, such as <code>C%3A%5Ctemp%5Cmongodb-27017.sock</code>; MongoDB itself does not listen on a socket on Windows, so there it reaches a proxy or another program that does. TLS cannot be used on a socket. Members of a replica set are found by their network addresses, so add <code>directConnection=true</code> to stay on the socket with a replica set member. A socket path named by a server is never followed.</p>
 
 <h2 id="guide-x509">Guide: log in with a certificate (X.509)</h2>
 <p>The server can know a client by its TLS certificate instead of a password. Create a user in <code>$external</code> whose name is the subject of the certificate:</p>
@@ -138,6 +138,9 @@ end</code></pre>
 <p>Each client keeps its token and uses it again when it has to reconnect. When the server no longer takes that token, or answers that it has expired, the client asks for a new one, signs in again on the same connection and sends the command once more. This also works inside a transaction. A token is a password while it lasts, so use TLS.</p>
 <p>This part was tested against a test server and a stand-in for the Azure and Google metadata services. It has not been run against MongoDB Enterprise or Atlas.</p>
 
+<h2 id="guide-kerberos">Guide: Kerberos login</h2>
+<p>MongoDB Enterprise can ask for Kerberos, <code>authMechanism=GSSAPI</code>. On Linux, connect with <a href="/std/db/mongodb/kerberos/"><code>db.mongodb.kerberos</code></a>. <code>ConnectGss</code> and <code>NewGssPool</code> are what that package is built on: they take a function that does the Kerberos steps, so another implementation can be plugged in.</p>
+
 <h2 id="guide-srv">Guide: mongodb+srv addresses</h2>
 <p>Hosted servers such as Atlas give one name instead of a list:</p>
 <pre class="code" dir="ltr"><code>mongodb+srv://user:password@cluster0.example.mongodb.net/bookshop</code></pre>
@@ -182,20 +185,62 @@ client := pool.Acquire()
 defer pool.Release(client)</code></pre>
 <p><code>Acquire</code> makes a client when none is idle and fewer than the limit exist. At the limit it waits, 30 seconds unless you give a number of milliseconds, and then returns a client whose <code>Ok</code> is false. Close cursors, change streams, uploads and downloads, and end sessions, before <code>Release</code>: a client with any of them left open is closed instead of being lent again. Do not use a client, or anything made from it, after you have released it.</p>
 
+<h2 id="guide-encryption">Guide: field level encryption</h2>
+<p>A field can be encrypted before it leaves your program, so the server only ever holds ciphertext. <strong>Nothing is encrypted automatically</strong>: you call <code>Encrypt</code> for each value you want protected, and a value you insert without it is stored as plain text.</p>
+<pre class="code" dir="ltr"><code>enc := mongodb.NewEncryption(client, "encryption", "__keyVault", providers)
+_id := enc.CreateDataKey(bson.Parse(`{"keyAltNames": ["patients"]}`))
+options := bson.New().Add("algorithm", "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic").Add("keyAltName", "patients")
+ssn := enc.Encrypt(form.Get("ssn"), options)
+_saved := patients.InsertOne(bson.New().Add("ssn", ssn))
+plain := enc.DecryptDoc(patients.FindOne(bson.New().Add("ssn", ssn)))</code></pre>
+<p>Each value is encrypted with a data key. The data keys are kept in a collection, the key vault, and are themselves encrypted with your master key, 96 random bytes that you keep outside the database. Lose the master key and the data cannot be read. The <code>Deterministic</code> algorithm gives the same ciphertext for the same value, so you can still search for it by equality, which also shows which records share a value; <code>Random</code> does not allow searching and leaks less. Deterministic encryption refuses documents, arrays, booleans, doubles and decimals. <code>DecryptDoc</code> decrypts what you read back. The format is the one other MongoDB drivers use, so they can read these values with the same master key.</p>
+
 <h2 id="guide-command">Guide: any server command</h2>
 <p>Every feature of the server is a command, and <code>RunCommand</code> sends any of them: user management, collection validators, statistics, Atlas Search stages and whatever a newer server adds. <code>UseServerApi</code> asks for the Stable API.</p>
 {{example.db-mongodb-command}}
 
 <h2 id="limits">Versions and limits</h2>
 <p>MongoDB 4.2 or newer is required. The programs on this page were run against 8.0, and reading, writing, failover and transactions were also tested on 4.2, 4.4, 6.0 and 7.0. Change streams and GridFS were also tested on 4.2 and through two <code>mongos</code>, and compression and <code>mongodb+srv</code> on 8.0 and 4.2.</p>
-<p>OIDC login has no browser flow and was not run against a real server. Kerberos and field level encryption are not supported. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
+<p>OIDC login has no browser flow and was not run against a real server. Kerberos login needs <code>db.mongodb.kerberos</code>, works on Linux only and was not run against MongoDB Enterprise. Field level encryption is explicit only, with a local master key: there is no automatic encryption, no Queryable Encryption and no cloud key service. The client checks the servers while you use it, not in the background. A client is not safe to share between threads; use a <a href="#guide-pool">pool</a>.</p>
 >>
 
 doc.Connect = Opens a client for a <code>mongodb://</code> connection string. It always returns a client; check <code>Ok</code>. A second argument is a function that returns an OIDC access token.
+doc.ConnectGss = Like <code>Connect</code>, for <code>authMechanism=GSSAPI</code> with your own function for the Kerberos steps.
+doc.NewGssPool = Like <code>NewPool</code>, with your own function for the Kerberos steps.
+doc.GssStep = What the driver asks your Kerberos function to do.
+doc.GssStep.stage = 0 to start or continue the exchange with the server's <code>token</code>, 1 to answer its last message about protection layers, 2 to release the context.
+doc.GssStep.context = The value you returned last time, 0 the first time. Yours to use.
+doc.GssStep.token = The bytes the server sent, empty at the start.
+doc.GssStep.service = The service name, <code>mongodb</code> unless set.
+doc.GssStep.host = The service host.
+doc.GssStep.realm = The service realm, or an empty string.
+doc.GssStep.user = The principal from the connection string.
+doc.GssStep.password = The password, or an empty string to use a ticket.
+doc.GssReply = What your Kerberos function answers.
+doc.GssReply.context = A value to get back in the next step.
+doc.GssReply.output = The bytes to send to the server. Allocate them with <code>mem</code>; the driver frees them.
+doc.GssReply.complete = True when your side of the exchange is finished and the server has proved who it is.
+doc.GssReply.problem = Why the login cannot continue, or an empty string.
 doc.NewPool = A pool of clients for one connection string, with the largest number it may hold. It connects nothing yet. A third argument is a function that returns an OIDC access token.
 doc.OidcRequest = What the driver passes to your OIDC sign-in function.
 doc.OidcRequest.user = The user name from the connection string, which may be empty.
 doc.OidcRequest.timeout_ms = How long the function has to return a token, in milliseconds.
+doc.NewEncryption = Makes the object that encrypts and decrypts fields. It takes a client, the database and collection that hold the data keys, and the key providers: <code>local.key</code>, 96 bytes.
+doc.Encryption = Encrypts and decrypts single values with client-side field level encryption.
+doc.Encryption.handle = The memory of the object. You never need to touch it.
+doc.Encryption.Ok = Whether the last call succeeded.
+doc.Encryption.Error = What went wrong in the last call.
+doc.Encryption.CreateDataKey = Makes a data key, stores it encrypted in the key vault and returns its id. Options: <code>keyAltNames</code> and <code>keyMaterial</code>.
+doc.Encryption.Encrypt = Encrypts one value. Options: <code>algorithm</code>, and one of <code>keyId</code> and <code>keyAltName</code>. Returns a binary of subtype 6, empty on failure.
+doc.Encryption.Decrypt = Decrypts one encrypted binary into a document whose field <code>v</code> is the value.
+doc.Encryption.DecryptDoc = Returns a copy of a document with every encrypted value in it decrypted, nested ones included.
+doc.Encryption.GetKey = The key vault document of a data key id; empty when there is none.
+doc.Encryption.GetKeyByAltName = The key vault document that has this name; empty when there is none.
+doc.Encryption.GetKeys = A cursor over all data keys.
+doc.Encryption.DeleteKey = Deletes a data key. Values encrypted with it can no longer be read.
+doc.Encryption.AddKeyAltName = Gives a data key another name. A name belongs to one key only.
+doc.Encryption.RemoveKeyAltName = Takes a name from a data key.
+doc.Encryption.Close = Frees the object and wipes the keys from memory.
 doc.Pool = Clients shared by many threads, each lent to one thread at a time.
 doc.Pool.handle = The pool's memory. You never need to touch it.
 doc.Pool.Acquire = Borrows a client, waiting while all are lent. Takes a time limit in milliseconds, 30 seconds by default. Check <code>Ok</code>.
@@ -331,9 +376,41 @@ doc.Download.Error = What went wrong.
 doc.Download.Close = Frees the download.
 ex.Connect = db-mongodb-Client
 ex.NewPool = db-mongodb-Pool
+ex.ConnectGss = db-mongodb-GssStep
+ex.NewGssPool = db-mongodb-GssStep
+ex.GssStep = db-mongodb-GssStep
+ex.GssStep.stage = db-mongodb-GssStep
+ex.GssStep.context = db-mongodb-GssStep
+ex.GssStep.token = db-mongodb-GssStep
+ex.GssStep.service = db-mongodb-GssStep
+ex.GssStep.host = db-mongodb-GssStep
+ex.GssStep.realm = db-mongodb-GssStep
+ex.GssStep.user = db-mongodb-GssStep
+ex.GssStep.password = db-mongodb-GssStep
+ex.GssReply = db-mongodb-GssStep
+ex.GssReply.context = db-mongodb-GssStep
+ex.GssReply.output = db-mongodb-GssStep
+ex.GssReply.complete = db-mongodb-GssStep
+ex.GssReply.problem = db-mongodb-GssStep
 ex.OidcRequest = db-mongodb-OidcRequest
 ex.OidcRequest.user = db-mongodb-OidcRequest
 ex.OidcRequest.timeout_ms = db-mongodb-OidcRequest
+ex.NewEncryption = db-mongodb-Encryption
+ex.Encryption = db-mongodb-Encryption
+ex.Encryption.handle = db-mongodb-Encryption
+ex.Encryption.Ok = db-mongodb-Encryption
+ex.Encryption.Error = db-mongodb-Encryption
+ex.Encryption.CreateDataKey = db-mongodb-Encryption
+ex.Encryption.Encrypt = db-mongodb-Encryption
+ex.Encryption.Decrypt = db-mongodb-Encryption
+ex.Encryption.DecryptDoc = db-mongodb-Encryption
+ex.Encryption.GetKey = db-mongodb-Encryption
+ex.Encryption.GetKeyByAltName = db-mongodb-Encryption
+ex.Encryption.GetKeys = db-mongodb-Encryption
+ex.Encryption.DeleteKey = db-mongodb-Encryption
+ex.Encryption.AddKeyAltName = db-mongodb-Encryption
+ex.Encryption.RemoveKeyAltName = db-mongodb-Encryption
+ex.Encryption.Close = db-mongodb-Encryption
 ex.Pool = db-mongodb-Pool
 ex.Pool.handle = db-mongodb-Pool
 ex.Pool.Acquire = db-mongodb-Pool

@@ -82,7 +82,7 @@ without a control-flow graph. This is simple, and it rejects some correct code.
 | E493 | one value given twice to a call that changes it |
 | E494 | an index, slice, `Pop`, `First` or `Last` that may be out of range |
 | E495 | state that a task and other code can use at the same time |
-| E496 | a container that is not freed on every way out of its function |
+| E496 | a container that is not freed on every way out of its function, or new text that nobody frees |
 
 ### Indices
 
@@ -233,6 +233,15 @@ Only a local that the function fills, or gets from a call that hands over owned 
 be proven. On a global, a field, a parameter or an element of another container it is
 refused too: call it where the container is filled, or in a small `@trusted` function.
 
+### New text
+
+The compiler frees new text (`a + b`, the result of a function that returns new
+text) by itself when it can see that it is only read. Strict mode looks again
+after those frees are inserted: new text that is still only read, and that nobody
+frees, returns or stores, is E496. That is text a lambda captures and text in an
+array literal, such as `[name(1), name(2)]`. A `Vector` with `FreeAll()` holds
+new text safely.
+
 ### The memory report
 
 `salam check main.salam --memory` prints, for each function of the program:
@@ -261,6 +270,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
 
 - text (`str`) inside containers and structs, unless the ordinary ownership
   checks find the leak;
+- new text that is freed on some ways out of a function only, or whose old value is
+  lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
 - what a function value or `dyn` method does with a container it is given;

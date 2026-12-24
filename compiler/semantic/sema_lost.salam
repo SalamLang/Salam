@@ -1,0 +1,166 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include tok "../token.salam"
+
+func lt_new_text(s &: Sema, a &: at.Ast, nid: int): bool:
+    if not str.Equals(at.At(a, nid).type_str, "str"):
+        ret false
+    end
+    if sf_is_concat(a, nid):
+        ret true
+    end
+    ret at.KindOf(a, nid) == at.AST_CALL and su_call_fresh(s, a, nid) and not sf_server_call(s, a, nid)
+end
+
+func lt_handled(v &: Vf, a &: at.Ast, nid: int): bool:
+    p := vf_parent(v, nid)
+    if p == 0 or at.KindOf(a, p) == at.AST_EXPR_STMT or sf_is_concat(a, p):
+        ret true
+    end
+    ret at.KindOf(a, p) == at.AST_CALL and sf_is_print(a, at.At(a, p).a) and sf_print_flattens(a, nid)
+end
+
+func lt_held(
+    s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, home: int, name: str, depth: int
+): bool:
+    if home == 0 or str.Len(name) == 0:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, home, name, refs)
+    mut lost := true
+    each r in refs:
+        if not lt_lost(s, v, a, pm, r, depth + 1):
+            lost = false
+            break
+        end
+    end
+    refs.Free()
+    ret lost
+end
+
+func lt_lost(s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, nid: int, depth: int): bool:
+    p := vf_parent(v, nid)
+    if p == 0 or depth > 5:
+        ret false
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_VAR_DECL and at.At(a, p).a == nid:
+        ret lt_held(s, v, a, pm, su_name_home(a, pm, v.body, p), at.At(a, p).name, depth)
+    end
+    if k == at.AST_ASSIGN and at.At(a, p).b == nid:
+        dest := at.At(a, p).a
+        if at.At(a, p).op != tok.TK_ASSIGN or at.KindOf(a, dest) != at.AST_IDENTIFIER or
+            su_local_init(a, v.body, at.At(a, dest).name) == 0:
+            ret false
+        end
+        ret lt_held(s, v, a, pm, v.body, at.At(a, dest).name, depth)
+    end
+    if k == at.AST_EXPR_STMT and str.StartsWith(at.At(a, p).name, SF_MARK):
+        ret false
+    end
+    if sf_is_concat(a, p) and at.KindOf(a, nid) == at.AST_CALL and su_call_fresh(s, a, nid):
+        ret false
+    end
+    if k == at.AST_CAST or (k == at.AST_TERNARY and at.At(a, p).a != nid):
+        ret lt_lost(s, v, a, pm, p, depth + 1)
+    end
+    if k == at.AST_ARRAY_LIT:
+        ret lt_lost(s, v, a, pm, p, depth + 1)
+    end
+    if k == at.AST_INDEX and at.At(a, p).a == nid and str.Equals(at.At(a, p).type_str, "str"):
+        ret lt_lost(s, v, a, pm, p, depth + 1)
+    end
+    if k == at.AST_FIELD_INIT or k == at.AST_STRUCT_LIT or k == at.AST_VARIANT_UNWRAP:
+        ret false
+    end
+    if k == at.AST_CALL and str.Equals(at.At(a, p).type_str, "str"):
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == nid and su_arg_ret_only(s, p, i + 1):
+                ret lt_lost(s, v, a, pm, p, depth + 1)
+            end
+        end
+    end
+    ret su_classify(s, a, pm, nid) == SU_READ
+end
+
+func lt_report(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str):
+    if str.Len(name) == 0 or str.StartsWith(name, "_"):
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_LEAK_CODE,
+            nid,
+            i18.Tr("the new text made here is never freed"),
+            i18.Tr("keep it in a variable of its own and only read that variable, then the compiler frees it")
+        )
+        ret
+    end
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_LEAK_CODE,
+        nid,
+        co.Format1(i18.Tr("the new text that '%s' gets here is never freed"), co.ArgStr(name)),
+        co.Format1(
+            i18.Tr("the compiler frees a text that is only read in its own function: do not use '%s' inside a lambda or an array, put the texts into a Vector and call FreeAll() on it, or mark the function with @leak when the text lives for the whole run"),
+            co.ArgStr(name)
+        )
+    )
+end
+
+func lt_check(s &: Sema, v &: Vf, a &: at.Ast):
+    mut made := Vector {} as Vector<int>
+    each nid in v.order:
+        if lt_new_text(s, a, nid) and not lt_handled(v, a, nid):
+            made.Push(nid)
+        end
+    end
+    if made.Len() > 0:
+        mut pm := HashMap {} as HashMap<int, int>
+        su_par_build(a, v.body, 0, pm)
+        each m in made:
+            if lt_lost(s, v, a, pm, m, 0):
+                p := vf_parent(v, m)
+                k := at.KindOf(a, p)
+                mut name := ""
+                if k == at.AST_VAR_DECL:
+                    name = at.At(a, p).name
+                else k == at.AST_ASSIGN:
+                    name = at.At(a, at.At(a, p).a).name
+                end
+                lt_report(s, v, a, m, name)
+            end
+        end
+        pm.Free()
+    end
+    made.Free()
+end
+
+pub func SemaLostText(s &: Sema, v &: Vf, a &: at.Ast):
+    SuWide(true)
+    SuSoft(true)
+    lt_check(s, v, a)
+    SuSoft(false)
+    SuWide(false)
+end

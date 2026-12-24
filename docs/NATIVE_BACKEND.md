@@ -2379,6 +2379,17 @@ non-constant index. With callgrind, `image_jpeg_save` runs 1,052,803
 instructions before and 724,298 after (LLVM -O3: 839,730), and the two table
 functions (112,752 each before) drop out of the profile. Test: `tests/en/general/const_array_table`.
 
+## Taking a tested bit from a shift
+
+`m % 2 == 0 ? m / 2 : 3 * m + 1` tests a bit of `m` and also shifts that bit
+out. On x86 the shift leaves the last bit it pushes out in the carry flag, so
+`shift_bit_test` in `ng_cfbit.salam` moves the shift to the place of the `test`,
+drops the `test`, and lets its readers look at the carry flag. It works on one
+straight piece of code after register allocation: the shifted register has to be
+a copy of the tested one, nothing between the two may use the copy, and every
+reader of the flags has to ask only for zero or not zero. x86-64 only
+(`SALAM_NG_OFF=cfbit`). Test: `tests/en/general/native_shift_bit`.
+
 ## Wide ranges through multiplies
 
 `val_range` used to give up on any range beyond 2^40 and only followed

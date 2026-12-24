@@ -455,6 +455,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server no longer loses one byte of memory for each request to `/` (`nav.Normalize`).
 - `net.dns` and `net.doh` free the DNS messages they decode, so a program that looks up names for a long time no longer grows. `dns.FreeMessage` and `dns.FreeRecords` free your own. The lists from `LookupTXT`, `LookupHost` and the other lookups own every text, so `FreeAll()` is safe on them; before, `doh.LookupHost` of an IP address put your own text in the list and `FreeAll()` crashed.
 - Builds that share the package cache, such as two run at once on a new machine, no longer read a native library object, source tree or prebuilt archive that another is still writing ("sqlite3-0.o: not an ELF object").
 - `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.

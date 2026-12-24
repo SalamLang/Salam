@@ -1,0 +1,226 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package cli
+
+import os
+import io
+import str
+import time
+import os.process
+
+include dr "../driver/driver.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+include pth "../sal_path.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+include sm "../semantic/semantic.salam"
+
+const k_fs_stop_wait_ms := 5000
+
+func fs_code(st: process.Status): int:
+    ret st.signaled ? 128 + st.signal : st.code
+end
+
+func fs_self(): str:
+    mut exe := ""
+    if not sm.ExePath(exe):
+        ret "salam"
+    end
+    full := os.RealPath(exe)
+    ret str.Len(full) > 0 ? full : exe
+end
+
+// The arguments of a half: the root's own, without the root folder and, for the
+// api, without the port, which belongs to the web server.
+func fs_args(args: Vector<str>, root_arg: str, keep_port: bool): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 1
+    until i < args.Len():
+        a := args.Get(i)
+        if not keep_port and str.Equals(a, "--port"):
+            i += 2
+            continue
+        end
+        skip := (i > 1 and str.Len(root_arg) > 0 and str.Equals(a, root_arg)) or
+            (not keep_port and str.StartsWith(a, "--port="))
+        if not skip:
+            out.Push(a)
+        end
+        i++
+    end
+    ret out
+end
+
+func fs_command(args: Vector<str>, dir: str): process.Command:
+    mut cmd := process.NewCommand(fs_self())
+    each a in args:
+        cmd.Arg(a)
+    end
+    cmd.cwd = dir
+    ret cmd
+end
+
+func fs_port(args: Vector<str>): str:
+    repeat args.Len() in i:
+        a := args.Get(i)
+        if str.StartsWith(a, "--port="):
+            ret str.TrimPrefix(a, "--port=")
+        end
+        if str.Equals(a, "--port") and i + 1 < args.Len():
+            ret args.Get(i + 1)
+        end
+    end
+    ret "8000"
+end
+
+// Each half gets its own process group, so that stopping one half also stops
+// the server it built. Windows delivers Ctrl+C to the console instead.
+func fs_start(args: Vector<str>, dir: str): process.Child:
+    mut cmd := fs_command(args, dir)
+    cmd.Unset("PORT")
+    if not SALAM_OS_WINDOWS:
+        cmd.new_group = true
+        cmd.stdin_mode = 2
+    end
+    ret process.Launch(cmd)
+end
+
+func fs_signal_half(child &: process.Child, sig: int):
+    if SALAM_OS_WINDOWS:
+        _s := child.Signal(sig)
+    else:
+        _g := child.SignalGroup(sig)
+    end
+end
+
+func fs_stop_half(child &: process.Child):
+    if not child.ok:
+        ret
+    end
+    fs_signal_half(child, process.SigTerm)
+    mut waited := 0
+    until child.Poll() and waited < k_fs_stop_wait_ms:
+        time.Sleep(50)
+        waited += 50
+    end
+    fs_signal_half(child, process.SigKill)
+    _w := child.Wait(1000)
+end
+
+func fs_run(args: Vector<str>, root_arg: str, api_dir: str, web_dir: str): int:
+    dr.WatchStop()
+    println "salam: " + api_dir + " and " + web_dir + " (Ctrl+C stops both); open http://127.0.0.1:" + fs_port(args)
+    mut api := fs_start(fs_args(args, root_arg, false), api_dir)
+    if not api.ok:
+        io.EPrintln("salam: " + api.error)
+        ret 2
+    end
+    mut web := fs_start(fs_args(args, root_arg, true), web_dir)
+    if not web.ok:
+        io.EPrintln("salam: " + web.error)
+        fs_stop_half(api)
+        ret 2
+    end
+    mut rc := 0
+    until not dr.StopRequested():
+        if not api.Poll():
+            rc = fs_code(api.Wait(0))
+            io.EPrintln(co.Format1(i18.Tr("salam: %s stopped; stopping the other half"), co.ArgStr(api_dir)))
+            break
+        end
+        if not web.Poll():
+            rc = fs_code(web.Wait(0))
+            io.EPrintln(co.Format1(i18.Tr("salam: %s stopped; stopping the other half"), co.ArgStr(web_dir)))
+            break
+        end
+        time.Sleep(100)
+    end
+    fs_stop_half(web)
+    fs_stop_half(api)
+    ret rc
+end
+
+// Runs one command in a half and waits for it.
+func fs_one(args: Vector<str>, dir: str): int:
+    println "== " + dir
+    mut child := process.Launch(fs_command(args, dir))
+    if not child.ok:
+        io.EPrintln("salam: " + child.error)
+        ret 2
+    end
+    ret fs_code(child.Wait(-1))
+end
+
+func fs_both(opt &: dr.Dr, args: Vector<str>, root_arg: str, api_dir: str, web_dir: str, web_kind: str): int:
+    each dir in [api_dir, web_dir]:
+        if opt.command == dr.CMD_TEST and not os.IsDir(pth.PathJoin(dir, "tests")):
+            continue
+        end
+        mut half := fs_args(args, root_arg, true)
+        if opt.check_only:
+            half.Push("main.salam")
+        end
+        if opt.command == dr.CMD_BUILD and not opt.check_only and str.Equals(dir, web_dir) and
+            str.Equals(web_kind, "spa"):
+            if os.MkdirAll(pth.PathJoin(dir, "dist")) != 0:
+                io.EPrintln(co.Format1(i18.Tr("salam: cannot create directory '%s'"), co.ArgStr(pth.PathJoin(dir, "dist"))))
+                ret 2
+            end
+            half.Push("--output=dist/index.html")
+        end
+        rc := fs_one(half, dir)
+        if rc != 0:
+            ret rc
+        end
+    end
+    ret 0
+end
+
+// run, build, check and test at the root of a full stack project go to its two
+// halves. Returns -1 for every other command and folder.
+func route_fullstack(opt &: dr.Dr, args: Vector<str>): int:
+    if not (opt.check_only or opt.command == dr.CMD_RUN or opt.command == dr.CMD_BUILD or
+        opt.command == dr.CMD_TEST) or opt.inputs.Len() > 1:
+        ret -1
+    end
+    root_arg := opt.inputs.Len() == 1 ? opt.inputs.Get(0) : opt.input
+    root := str.Len(root_arg) > 0 ? root_arg : "."
+    if not os.IsDir(root):
+        ret -1
+    end
+    mut info := pm.PkgInfo {}
+    defer pm.FreePackageInfo(info)
+    if not pm.ReadPackageInfo(root, info) or not str.Equals(info.project_type, "fullstack"):
+        ret -1
+    end
+    if str.Len(opt.platform) > 0 or str.Len(opt.output) > 0:
+        io.EPrintln(i18.Tr("salam: --platform and --output belong to one half of a full stack project; run the command in its folder"))
+        ret 2
+    end
+    api_dir := pth.PathJoin(root, info.fullstack_api)
+    web_dir := pth.PathJoin(root, info.fullstack_web)
+    each dir in [api_dir, web_dir]:
+        if not os.Exists(pth.PathJoin(dir, "salam.toml")):
+            io.EPrintln(co.Format1(i18.Tr("salam: the full stack project has no %s"), co.ArgStr(pth.PathJoin(dir, "salam.toml"))))
+            ret 2
+        end
+    end
+    if opt.command == dr.CMD_RUN and not opt.check_only:
+        ret fs_run(args, root_arg, api_dir, web_dir)
+    end
+    mut web := pm.PkgInfo {}
+    defer pm.FreePackageInfo(web)
+    _ok := pm.ReadPackageInfo(web_dir, web)
+    ret fs_both(opt, args, root_arg, api_dir, web_dir, web.project_web)
+end

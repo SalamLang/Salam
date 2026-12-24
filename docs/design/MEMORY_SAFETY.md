@@ -274,6 +274,14 @@ array literal, such as `[name(1), name(2)]`, and text passed straight to a call 
 a place where the compiler cannot insert the free. A `Vector` with `FreeAll()` holds
 new text safely.
 
+In strict mode, a function in user code that gives back a literal, a parameter or a field
+of one (`ret p.name`) on one path and new text on another copies the first kind, so its
+result is always new text. Other text, such as a global or an element of a container, is
+not copied, and then nobody can free the new text: that is E496 too. Write
+`ret title + ""` there. Without strict mode only literals that are not empty are copied,
+because code that frees by hand may skip empty text or compare the result with what it
+passed in.
+
 ### The memory report
 
 `salam check main.salam --memory` prints, for each function of the program:

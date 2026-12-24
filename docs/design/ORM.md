@@ -516,6 +516,11 @@ The rules both follow:
 - Meilisearch keeps the id inside the document, in the field `key` (`id` by
   default). `Put` adds it when the struct lacks it and refuses a different one.
   It is always sent as the primary key, so the server does not guess one.
+- A stored record that lacks a field the struct has now gets that field's
+  default, or the empty value.
+- The caller owns the texts of a returned struct. Unlike SQL rows they are not
+  handed to the current call (section 12), so an API handler does not free
+  them by itself.
 - A store holds no state of its own besides the client. A Redis client is one
   connection and belongs to one thread.
 

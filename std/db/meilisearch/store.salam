@@ -144,7 +144,14 @@ func _store_name(text: str, what: str) throw:
     end
 end
 
-func _store_failure(err: Error) throw:
+func _store_free(err: Error):
+    mem.Free(err.code as void*)
+    mem.Free(err.kind as void*)
+    mem.Free(err.message as void*)
+    mem.Free(err.link as void*)
+end
+
+func _store_failure(err: Error, owned: bool) throw:
     mut kind := ErrorKind.Other
     if err.kind == "communication":
         kind = err.code == "timeout" ? ErrorKind.Timeout : ErrorKind.Io
@@ -154,6 +161,9 @@ func _store_failure(err: Error) throw:
         kind = ErrorKind.NotFound
     end
     message := ErrorString(err)
+    if owned:
+        _store_free(err)
+    end
     throw core.Error.New(kind, message).OwnMessage()
 end
 
@@ -201,7 +211,7 @@ func _store_request(c: Client, method: str, path: str, body: str): str throw:
     mut err := Error {}
     answer := _call(c, method, path, body, err)
     if not Ok(err):
-        try _store_failure(err)
+        try _store_failure(err, err.status > 0 and err.kind != "http")
     end
     ret answer
 end
@@ -214,6 +224,23 @@ func _store_path(index: str, rest: str, last: str): str:
     str.BufAppend(sb, rest)
     str.BufAppend(sb, last)
     ret str.BufStr(sb)
+end
+
+func _store_join(head: str, tail: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, tail)
+    ret str.BufStr(sb)
+end
+
+func _store_metadata(c: Client, mark: str): str:
+    if c.metadata.Len() == 0:
+        ret ""
+    end
+    value := _esc(c.metadata)
+    defer mem.Free(value as void*)
+    ret _store_join(mark, value)
 end
 
 func _store_wait(c: Client, accepted: str, timeout_ms: int): i64 throw:
@@ -239,10 +266,11 @@ func _store_wait(c: Client, accepted: str, timeout_ms: int): i64 throw:
             err := Error {
                 code = _get_str(failure, "code"),
                 kind = _get_str(failure, "type"),
-                message = _get_str(failure, "message")
+                message = _get_str(failure, "message"),
+                link = _get_str(failure, "link")
             }
             mem.Free(failure as void*)
-            try _store_failure(err)
+            try _store_failure(err, true)
         end
         if status == STATUS_CANCELED:
             throw core.Error.New(ErrorKind.Canceled, "meilisearch: the task was canceled")
@@ -259,7 +287,11 @@ func _store_add(c: Client, index: str, key: str, documents: Vector<str>, timeout
     try _store_name(index, "the index")
     field := _esc(key)
     defer mem.Free(field as void*)
-    path := _store_path(index, "/documents?primaryKey=", field)
+    tail := _store_metadata(c, "&customMetadata=")
+    defer _store_drop(tail)
+    query := _store_path(index, "/documents?primaryKey=", field)
+    defer mem.Free(query as void*)
+    path := _store_join(query, tail)
     defer mem.Free(path as void*)
     body := json.Array(documents)
     defer mem.Free(body as void*)
@@ -276,14 +308,11 @@ func _store_fetch(c: Client, index: str, id: str): str throw:
     mut err := Error {}
     body := _call(c, "GET", path, "", err)
     if err.code == "document_not_found":
-        _store_drop(err.code)
-        _store_drop(err.kind)
-        _store_drop(err.message)
-        _store_drop(err.link)
+        _store_free(err)
         ret ""
     end
     if not Ok(err):
-        try _store_failure(err)
+        try _store_failure(err, err.status > 0 and err.kind != "http")
     end
     ret body
 end
@@ -291,7 +320,11 @@ end
 func _store_remove(c: Client, index: str, id: str, timeout_ms: int): bool throw:
     try _store_name(index, "the index")
     try _store_name(id, "the id")
-    path := _store_path(index, "/documents/", id)
+    tail := _store_metadata(c, "?customMetadata=")
+    defer _store_drop(tail)
+    document := _store_path(index, "/documents/", id)
+    defer mem.Free(document as void*)
+    path := _store_join(document, tail)
     defer mem.Free(path as void*)
     accepted := try _store_request(c, "DELETE", path, "")
     defer _store_drop(accepted)

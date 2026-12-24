@@ -398,6 +398,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `salam serve --render` builds the server again in less time on Linux and macOS: the step that passes large values by address is done once for the std functions, not on every save. Temporaries of that step are numbered per function, so the second build of a new project finds more std objects in the cache.
 - The native backend keeps large integer constants of rarely run loop arms where they are used on x86-64 instead of loading them in front of the loop, which leaves more registers for the common path. `SALAM_NG_OFF=kcold` turns it off.
 - `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too.
 - `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too. Container functions such as those of `HashMap<str, int>` are kept as a compiled object between saves, as std already was.

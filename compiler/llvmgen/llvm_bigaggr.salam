@@ -7,12 +7,18 @@ include co "../sal_core.salam"
 
 const BA_MIN_BYTES := 64
 const BA_ABI_MIN_BYTES := 512
+const k_ba_declares := [
+    "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind",
+    "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1) nounwind",
+    "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1) nounwind"
+]
 
 mut g_ba_min := 512
 mut g_ba_index := HashMap {} as HashMap<str, int>
 mut g_ba_bodies := Vector {} as Vector<str>
 mut g_ba_memo := Vector {} as Vector<i64>
 mut g_ba_seq := 0
+mut g_ba_kept := BigKept {}
 
 struct BigFnInfo:
     pub name: str = ""
@@ -24,6 +30,20 @@ struct BigFnAt:
     pub from: int = 0
     pub stop: int = 0
     pub maybe: bool = false
+end
+
+struct BigKept:
+    pub on: bool = false
+    pub native: bool = false
+    pub n: int = 0
+    pub text: str = ""
+    pub out: str = ""
+    pub found: Vector<BigFnInfo> = Vector {}
+    pub near: Vector<str> = Vector {}
+    pub bad: HashMap<str, int> = HashMap {}
+    pub cand_hash: HashMap<u64, bool> = HashMap {}
+    pub mentioned: HashMap<u64, bool> = HashMap {}
+    pub declared: Vector<bool> = Vector {}
 end
 
 struct BigFnIx:
@@ -772,6 +792,7 @@ end
 func ba_function(
     f: Vector<str>, fns: Vector<BigFnInfo>, fidx: HashMap<str, int>, out &: str.StringBuilder
 ):
+    g_ba_seq = 0
     if not ba_touched(f, fidx):
         ba_keep_function(f, out)
         ret
@@ -1291,15 +1312,21 @@ end
 // change: they name a function in 'names', or handle a large value. 'near' gets
 // the lines that name one. All other functions can be copied as they are.
 func ba_scan(
-    src: str, total: int, at_fns &: Vector<BigFnAt>, names: HashMap<u64, bool>, near &: Vector<str>
+    src: str,
+    from: int,
+    total: int,
+    at_fns &: Vector<BigFnAt>,
+    names: HashMap<u64,
+    bool>,
+    near &: Vector<str>
 ):
     p := (src as void*) as u8*
     none := HashMap {} as HashMap<str, int>
     any_name := names.Size() > 0
-    mut line := 0
+    mut line := from
     mut noted := -1
     mut k := 0
-    mut i := 0
+    mut i := from
     until i < total:
         c := p[i] as int
         i++
@@ -1357,24 +1384,16 @@ func ba_scan(
     end
 end
 
-func BigAggrRewrite(src: str, native: bool): str:
-    if ba_find(src, " = type ", 0) < 0:
-        ret src
-    end
-    g_ba_min = native ? BA_ABI_MIN_BYTES : BA_MIN_BYTES
-    g_ba_index.Free()
-    mut names := Vector {} as Vector<str>
-    g_ba_bodies.Free()
-    g_ba_bodies = Vector {} as Vector<str>
-    g_ba_memo.Free()
-    g_ba_memo = Vector {} as Vector<i64>
-    total := str.Len(
-        src
-    )
-    mut heads := Vector {} as Vector<int>
-    mut at_fns := Vector {} as Vector<BigFnAt>
+func ba_lines(
+    src: str,
+    from: int,
+    total: int,
+    names &: Vector<str>,
+    heads &: Vector<int>,
+    at_fns &: Vector<BigFnAt>
+):
     mut open_fn := -1
-    mut pos := 0
+    mut pos := from
     until pos < total:
         mut eol := pos
         until eol < total and byte_at(src, eol) != 10:
@@ -1387,13 +1406,13 @@ func BigAggrRewrite(src: str, native: bool): str:
             end
             if eqp + 8 <= eol:
                 tname := ba_copy(src, pos, eqp - pos)
-                g_ba_index.Put(tname, names.Len())
+                g_ba_index.Put(tname, g_ba_bodies.Len())
                 names.Push(tname)
                 g_ba_bodies.Push(ba_copy(src, eqp + 8, eol - eqp - 8))
                 g_ba_memo.Push(-1 as i64)
             end
         end
-        if byte_at(src, pos) == 100 and str.StartsWith(ba_copy(src, pos, eol - pos < 7 ? eol - pos : 7), "define "):
+        if ba_is((src as void*) as u8*, pos, total, "define "):
             heads.Push(pos)
             if open_fn < 0 and byte_at(src, eol - 1) == 123:
                 open_fn = pos
@@ -1404,21 +1423,18 @@ func BigAggrRewrite(src: str, native: bool): str:
         end
         pos = eol + 1
     end
-    mut any_big := false
-    repeat names.Len() in i:
-        if ba_big(names.Get(i)):
-            any_big = true
-        end
-    end
-    if not any_big:
-        heads.Free()
-        at_fns.Free()
-        names.Free()
-        ret src
-    end
-    mut found := Vector {} as Vector<BigFnInfo>
-    mut cand := HashMap {} as HashMap<str, int>
-    mut cand_hash := HashMap {} as HashMap<u64, bool>
+end
+
+func ba_candidates(
+    src: str,
+    total: int,
+    heads: Vector<int>,
+    found &: Vector<BigFnInfo>,
+    cand &: HashMap<str,
+    int>,
+    cand_hash &: HashMap<u64,
+    bool>
+):
     repeat heads.Len() in i:
         head := ba_line_at(src, heads.Get(i), total)
         mut dret := ""
@@ -1447,19 +1463,25 @@ func BigAggrRewrite(src: str, native: bool): str:
             ps.Free()
             if want:
                 cand.Put(dname, found.Len())
-                cand_hash.Put(
-                    ba_name_hash((dname as void*) as u8*, 0, str.ByteLen(dname)), true
-                )
+                cand_hash.Put(ba_hash_of(dname), true)
                 found.Push(fi)
             end
         end
     end
-    mut near := Vector {} as Vector<str>
-    ba_scan(src, total, at_fns, cand_hash, near)
-    mut bad := HashMap {} as HashMap<str, int>
-    ba_unsafe_names(near, cand, bad)
-    mut fns := Vector {} as Vector<BigFnInfo>
-    mut fidx := HashMap {} as HashMap<str, int>
+end
+
+func ba_hash_of(name: str): u64:
+    ret ba_name_hash((name as void*) as u8*, 0, str.ByteLen(name))
+end
+
+func ba_safe_fns(
+    found: Vector<BigFnInfo>,
+    bad: HashMap<str,
+    int>,
+    fns &: Vector<BigFnInfo>,
+    fidx &: HashMap<str,
+    int>
+):
     repeat found.Len() in i:
         nm := found.Get(i).name
         if not bad.Has(nm):
@@ -1467,8 +1489,19 @@ func BigAggrRewrite(src: str, native: bool): str:
             fns.Push(found.Get(i))
         end
     end
-    mut out := str.NewBuilder()
-    mut copied := 0
+end
+
+func ba_emit(
+    src: str,
+    from: int,
+    total: int,
+    at_fns: Vector<BigFnAt>,
+    fns: Vector<BigFnInfo>,
+    fidx: HashMap<str,
+    int>,
+    out &: str.StringBuilder
+):
+    mut copied := from
     repeat at_fns.Len() in i:
         f := at_fns.Get(i)
         if not f.maybe:
@@ -1481,29 +1514,231 @@ func BigAggrRewrite(src: str, native: bool): str:
         copied = f.stop
     end
     str.BufAppend(out, ba_copy(src, copied, total - copied))
+end
+
+func ba_finish(src: str, from: int, total: int, out &: str.StringBuilder):
     if total > 1 and byte_at(src, total - 1) == 125 and byte_at(src, total - 2) == 10:
         str.BufAppend(out, "\n")
     end
-    if ba_find(src, "declare void @llvm.memcpy.p0.p0.i64(", 0) < 0:
-        str.BufAppend(out, "\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n")
+    each i, line in k_ba_declares:
+        known := from > 0 and g_ba_kept.declared.Get(i)
+        if not known and ba_find(src, str.Substr(line, 0, str.IndexOf(line, "(") + 1), from) < 0:
+            str.BufAppend(out, "\n" + line + "\n")
+        end
     end
-    if ba_find(src, "declare void @llvm.memmove.p0.p0.i64(", 0) < 0:
-        str.BufAppend(out, "\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1) nounwind\n")
+end
+
+func ba_reset(native: bool):
+    g_ba_min = native ? BA_ABI_MIN_BYTES : BA_MIN_BYTES
+    g_ba_index.Free()
+    g_ba_index = HashMap {} as HashMap<str, int>
+    g_ba_bodies.Free()
+    g_ba_bodies = Vector {} as Vector<str>
+    g_ba_memo.Free()
+    g_ba_memo = Vector {} as Vector<i64>
+end
+
+func ba_mentions(src: str, total: int, seen &: HashMap<u64, bool>):
+    p := (src as void*) as u8*
+    mut i := 0
+    until i < total:
+        c := p[i] as int
+        i++
+        if c != 64 and c != 37:
+            continue
+        end
+        mut e := i
+        if e < total and p[e] as int == 34:
+            e++
+            until e < total and p[e] as int != 34 and p[e] as int != 10:
+                e++
+            end
+            e += e < total and p[e] as int == 34 ? 1 : 0
+        else:
+            until e < total and ba_ident(p[e] as int):
+                e++
+            end
+        end
+        seen.Put(ba_name_hash(p, i - 1, e), true)
+        i = e
     end
-    if ba_find(src, "declare void @llvm.memset.p0.i64(", 0) < 0:
-        str.BufAppend(out, "\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1) nounwind\n")
+end
+
+func BigAggrForget():
+    if g_ba_kept.on:
+        mem.Free(g_ba_kept.text as void*)
+        mem.Free(g_ba_kept.out as void*)
+        g_ba_kept.near.FreeAll()
+        g_ba_kept.found.Free()
+        g_ba_kept.bad.Free()
+        g_ba_kept.cand_hash.Free()
+        g_ba_kept.mentioned.Free()
+        g_ba_kept.declared.Free()
     end
+    g_ba_kept = BigKept {}
+end
+
+func BigAggrKeep(text: str, native: bool):
+    BigAggrForget()
+    total := str.Len(text)
+    if total == 0 or byte_at(text, total - 1) != 10:
+        ret
+    end
+    ba_reset(native)
+    mut kept := BigKept { text = text, n = total, native = native }
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut heads := Vector {} as Vector<int>
+    defer heads.Free()
+    mut at_fns := Vector {} as Vector<BigFnAt>
+    defer at_fns.Free()
+    ba_lines(kept.text, 0, total, names, heads, at_fns)
+    mut any_big := false
+    each name in names:
+        any_big = any_big or ba_big(name)
+    end
+    if not any_big or at_fns.Len() != heads.Len():
+        mem.Free(kept.text as void*)
+        ret
+    end
+    mut cand := HashMap {} as HashMap<str, int>
+    defer cand.Free()
+    ba_candidates(kept.text, total, heads, kept.found, cand, kept.cand_hash)
+    ba_scan(kept.text, 0, total, at_fns, kept.cand_hash, kept.near)
+    ba_unsafe_names(kept.near, cand, kept.bad)
+    mut fns := Vector {} as Vector<BigFnInfo>
+    defer fns.Free()
+    mut fidx := HashMap {} as HashMap<str, int>
+    defer fidx.Free()
+    ba_safe_fns(kept.found, kept.bad, fns, fidx)
+    mut out := str.NewBuilder()
+    ba_emit(kept.text, 0, total, at_fns, fns, fidx, out)
+    kept.out = str.BufStr(out)
+    str.BufFree(out)
+    ba_mentions(kept.text, total, kept.mentioned)
+    each line in k_ba_declares:
+        kept.declared.Push(
+            ba_find(kept.text, str.Substr(line, 0, str.IndexOf(line, "(") + 1), 0) >= 0
+        )
+    end
+    kept.on = true
+    g_ba_kept = kept
+end
+
+func ba_from_kept(src: str, total: int, done &: bool): str:
+    done = false
+    from := g_ba_kept.n
+    if not str.StartsWith(src, g_ba_kept.text):
+        ret ""
+    end
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut heads := Vector {} as Vector<int>
+    defer heads.Free()
+    mut at_fns := Vector {} as Vector<BigFnAt>
+    defer at_fns.Free()
+    ba_lines(src, from, total, names, heads, at_fns)
+    each name in names:
+        if g_ba_kept.mentioned.Has(ba_hash_of(name)):
+            ret ""
+        end
+    end
+    mut found := Vector {} as Vector<BigFnInfo>
+    defer found.Free()
+    mut cand := HashMap {} as HashMap<str, int>
+    defer cand.Free()
+    ba_candidates(src, total, heads, found, cand, g_ba_kept.cand_hash)
+    each f in found:
+        if g_ba_kept.mentioned.Has(ba_hash_of(f.name)):
+            ret ""
+        end
+    end
+    each k in g_ba_kept.found:
+        cand.Put(k.name, 0)
+    end
+    mut near := Vector {} as Vector<str>
+    ba_scan(
+        src, from, total, at_fns, g_ba_kept.cand_hash, near
+    )
+    mut bad := HashMap {} as HashMap<str, int>
+    defer bad.Free()
+    ba_unsafe_names(near, cand, bad)
+    near.FreeAll()
+    mut fns := Vector {} as Vector<BigFnInfo>
+    defer fns.Free()
+    mut fidx := HashMap {} as HashMap<str, int>
+    defer fidx.Free()
+    each k2 in g_ba_kept.found:
+        if g_ba_kept.bad.Has(k2.name):
+            continue
+        end
+        if bad.Has(k2.name):
+            ret ""
+        end
+        fidx.Put(k2.name, fns.Len())
+        fns.Push(k2)
+    end
+    ba_safe_fns(found, bad, fns, fidx)
+    mut out := str.NewBuilder()
+    str.BufAppend(out, g_ba_kept.out)
+    ba_emit(src, from, total, at_fns, fns, fidx, out)
+    ba_finish(src, from, total, out)
     r := str.BufStr(out)
     str.BufFree(out)
+    done = true
+    ret r
+end
+
+func BigAggrRewrite(src: str, native: bool): str:
+    if ba_find(src, " = type ", 0) < 0:
+        ret src
+    end
+    total := str.Len(src)
+    if g_ba_kept.on and g_ba_kept.native == native and total >= g_ba_kept.n:
+        mut done := false
+        quick := ba_from_kept(src, total, done)
+        g_ba_kept.on = false
+        if done:
+            ret quick
+        end
+    end
+    ba_reset(native)
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut heads := Vector {} as Vector<int>
+    defer heads.Free()
+    mut at_fns := Vector {} as Vector<BigFnAt>
+    defer at_fns.Free()
+    ba_lines(src, 0, total, names, heads, at_fns)
+    mut any_big := false
+    each name in names:
+        any_big = any_big or ba_big(name)
+    end
+    if not any_big:
+        ret src
+    end
+    mut found := Vector {} as Vector<BigFnInfo>
+    defer found.Free()
+    mut cand := HashMap {} as HashMap<str, int>
+    defer cand.Free()
+    mut cand_hash := HashMap {} as HashMap<u64, bool>
+    defer cand_hash.Free()
+    ba_candidates(src, total, heads, found, cand, cand_hash)
+    mut near := Vector {} as Vector<str>
+    ba_scan(src, 0, total, at_fns, cand_hash, near)
+    mut bad := HashMap {} as HashMap<str, int>
+    defer bad.Free()
+    ba_unsafe_names(near, cand, bad)
     near.FreeAll()
-    heads.Free()
-    at_fns.Free()
-    cand_hash.Free()
-    fns.Free()
-    found.Free()
-    cand.Free()
-    bad.Free()
-    fidx.Free()
-    names.Free()
+    mut fns := Vector {} as Vector<BigFnInfo>
+    defer fns.Free()
+    mut fidx := HashMap {} as HashMap<str, int>
+    defer fidx.Free()
+    ba_safe_fns(found, bad, fns, fidx)
+    mut out := str.NewBuilder()
+    ba_emit(src, 0, total, at_fns, fns, fidx, out)
+    ba_finish(src, 0, total, out)
+    r := str.BufStr(out)
+    str.BufFree(out)
     ret r
 end

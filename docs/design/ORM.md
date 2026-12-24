@@ -409,9 +409,15 @@ end
   of a blob, such as `hex(data)`, is read as text.
 
   `db.Args` takes bytes with `sql.AddBlob`, which copies them, and a row gives
-  them back with `Blob(col)` as a new vector. The ORM never frees these
-  vectors: the bytes of a row belong to the caller, who calls `Free()` on the
-  field when done, or else they stay allocated.
+  them back with `Blob(col)` as a new vector. In a route of an API project
+  whose row texts are freed after the answer (section 12 of `API_SHAPE.md`),
+  the bytes of the rows that `db.orm` and `queries/` read are freed with them.
+  Such a vector is lent (`db.HeldBlob`): `Free()` on it or on a copy does
+  nothing to the bytes, and `Push`, `Insert` or `Reserve` move it to a buffer
+  of its own first. That buffer belongs to the program again, so free a vector
+  you grew. Everywhere else (console programs, a route that may keep a row, and
+  your own calls of `Blob(col)`) the bytes belong to the caller, who calls
+  `Free()` when done, or else they stay allocated.
 
 ### Exact decimals
 
@@ -676,8 +682,8 @@ have their clients in `std`, and a Redis index for searching.
 ## 12. Risks
 
 - **Memory.** A row reader is given a `Session` and nothing else, so it hands
-  each text it reads to the current call (`db.HeldText`). The API wrapper frees
-  those texts after the answer is sent, only for a route where the compiler can
+  each text and blob it reads to the current call (`db.HeldText`,
+  `db.HeldBlob`). The API wrapper frees them after the answer is sent, only for a route where the compiler can
   show that nothing keeps them past the call (API_SHAPE.md, section 12). Any
   other route, and a program that is not an API project, keeps them as before.
   A list of rows is freed by the code that makes it or, when returned, by the

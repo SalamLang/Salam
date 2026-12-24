@@ -256,6 +256,12 @@ empty, is given only new text and is otherwise just read. When it cannot, for ex
 because an element is returned, the program must call `FreeAll()`, return the container or
 store it. Otherwise it is E345.
 
+The list may also be filled by a function that takes it as `v &: Vector<str>`, when that
+function only pushes new text into it, reads it, or passes it on to another function of this
+kind.
+When it also gives the list literals or borrowed text, or empties it, the caller gets E345:
+put a `str.Clone()` of those into the list.
+
 A local `HashMap` with text keys, text values or both is freed with its texts in the same
 way, when it is filled with `Put()` only and otherwise read with `Get()`, `Has()`, `GetOr()` of a number,
 `Size()` or `each`. A map keeps the key it already has, so the compiler also frees the new
@@ -329,8 +335,8 @@ itself, such as `pool.Map`, needs no extra wait. Sync types can be shared.
 
 Not checked yet, so a program that strict mode accepts can still have these:
 
-- text (`str`) inside structs, in a map whose values are containers or structs, in a
-  container that another function fills through `&:`, and in lists from `std` functions that
+- text (`str`) inside structs, in a map whose values are containers or structs, in a map
+  that another function fills through `&:`, and in lists from `std` functions that
   the compiler does not know, unless the ordinary ownership checks find the leak;
 - the new key and the replaced value of a second `Put()` with the same key, in a map that the
   program frees itself with `FreeAll()`;

@@ -2439,12 +2439,19 @@ When the compare was in the first block, the one after the prologue is removed.
 A function that receives a C struct by value in memory is left alone, because
 the struct moves the arguments after it. x86-64 only, and not on Windows.
 
-Median CPU milliseconds of eight or nine copies of each program, two rounds:
+CPU milliseconds on a busy machine, eight or nine copies of each program so that
+code placement evens out. "Fastest" is the median over the copies of each copy's
+fastest run, "median" is the median of all runs. Two rounds, first / second:
 
-| Program            |   before |    after |     LLVM |
-| ------------------ | -------: | -------: | -------: |
-| `24_mergesort`     | MEAS24   |          |          |
-| `41_matmul_small`  | MEAS41   |          |          |
+| Program                              |      before |       after |        LLVM |
+| ------------------------------------ | ----------: | ----------: | ----------: |
+| `24_merge_sort`, fastest             | 24.9 / 24.2 | 23.7 / 24.0 | 25.4 / 24.7 |
+| `24_merge_sort`, median              | 27.7 / 26.6 | 26.7 / 26.1 | 27.6 / 26.6 |
+| `41_matrix_stdlib_smallops`, fastest | 21.9 / 22.0 | 21.9 / 21.4 | 20.0 / 19.6 |
+| `41_matrix_stdlib_smallops`, median  | 25.3 / 25.0 | 24.8 / 23.9 | 23.5 / 22.7 |
+
+Instructions: `24_merge_sort` 137.5M to 131.2M, `41_matrix_stdlib_smallops`
+203.4M to 197.4M. LLVM is still faster on the second one.
 
 `16_quicksort` runs 2% fewer instructions in the same time. The other programs
 do not change or stay equal. Test: `tests/en/general/native_early_return`.

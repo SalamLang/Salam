@@ -26,7 +26,7 @@ include lv "../llvmgen/llvmgen.salam"
 include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
 
-const UNIT_CACHE_FORMAT := "salam-unitcache-3"
+const UNIT_CACHE_FORMAT := "salam-unitcache-4"
 
 if SALAM_ARCH_X64:
     func unit_cache_host(): bool: ret pkg_cache_host() end
@@ -140,11 +140,25 @@ func unit_cache_seed(
     ) + (o.fp_contract ? "|contract" : "") + "|" + o.libc + "|" + o.cpu + "|" + o.sysroot + "\n" + tool + "\n"
 end
 
-func unit_key(seed: str, text: str): str:
+func unit_digest(code: str): str:
+    mut h := dk.Hash {}
+    dk.Feed(h, code)
+    ret dk.Hex(h)
+end
+
+func unit_key(seed: str, unit: NsUnit): str:
     mut h := dk.Hash {}
     dk.Feed(h, seed)
-    dk.Feed(h, text)
+    dk.Feed(h, unit.head)
+    dk.Feed(h, unit.types)
+    dk.Feed(h, unit.decls)
+    dk.Feed(h, unit.meta)
+    dk.Feed(h, str.Len(unit.digest) > 0 ? unit.digest : unit_digest(unit.code))
     ret dk.Hex(h)
+end
+
+func unit_text(unit: NsUnit): str:
+    ret unit.head + unit.types + unit.decls + unit.code + unit.meta
 end
 
 func pkg_drop(pc: PkgCache, key: str):
@@ -186,7 +200,7 @@ func unit_cached_build(
     if str.Len(seed) == 0:
         ret false
     end
-    mut units := Vector {} as Vector<str>
+    mut units := Vector {} as Vector<NsUnit>
     defer units.Free()
     mut broken := false
     if not ns_split(opt, ll_src, not unit_cache_native(opt), units, broken):
@@ -216,16 +230,18 @@ func unit_cached_build(
     repeat units.Len() in i:
         obj := stem + "-" + str.FromInt(i as i64) + ".o"
         objs.Push(obj)
-        text := units.Get(i)
-        if opt.keep_temp and unit_cache_native(opt) and os.WriteFile(obj + ".ll", text) >= 0:
+        unit := units.Get(i)
+        if opt.keep_temp and unit_cache_native(opt) and os.WriteFile(
+            obj + ".ll", unit_text(unit)
+        ) >= 0:
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "kept LLVM IR: " + obj + ".ll")
         end
-        key := i == root ? "" : unit_key(seed, text)
+        key := i == root ? "" : unit_key(seed, unit)
         if not opt.force and pkg_fetch(pc, key, obj):
             hits.Push(key)
             continue
         end
-        if not unit_object(lgr, opt, o, triple, text, obj, why):
+        if not unit_object(lgr, opt, o, triple, unit_text(unit), obj, why):
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, why)
             ok = false
             break

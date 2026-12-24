@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A function that returns a literal on one path and new text on another (`if n == 0: ret "none" end` and then `ret "*".Repeat(n)`) hands out text of its own on every path. Before, that text was never freed, and freeing a list that held such results freed the literal. This covers `cond ? "none" : built`, functions that `throw`, and `std` functions such as `compress.BufToStrUnsafe`.
 - In an API project with `[db]`, the texts of rows read through `db.orm` and `queries/` are freed after the answer is sent, for every route where the compiler can show that nothing keeps them. With the list fix below, `GET /users` on the SQLite starter went from about 12 kB to under 100 bytes per call, and `GET /users/1` from 192 bytes to none.
 - The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call.
 - `salam init --type=cli --db=sqlite` writes a small notes program on SQLite: a `Note` model, `migrations/`, `queries/notes.sql` read with `import queries`, and a test on an in memory database.

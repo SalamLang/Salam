@@ -30,6 +30,7 @@ const _U_ABS := 7
 const _U_SQUARE := 8
 const _U_NEG := 9
 const _U_SILU := 10
+const _U_GELU_ERF := 11
 
 func _k_same(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
     if op == 0:
@@ -208,7 +209,11 @@ end
 
 func _bin(a &: Tensor, b &: Tensor, op: int): Tensor:
     if a.IsEmpty() or b.IsEmpty(): ret Empty() end
-    if a.Numel() >= b.Numel(): ret _bin_ord(a, b, op, false) end
+    if a.Numel() >= b.Numel():
+        if _bc_mode(a, b) == _BC_BAD: ret _bc_general(a, b, op) end
+        ret _bin_ord(a, b, op, false)
+    end
+    if _bc_mode(b, a) == _BC_BAD: ret _bc_general(a, b, op) end
     ret _bin_ord(b, a, op, true)
 end
 
@@ -219,6 +224,44 @@ func _same_into(a &: Tensor, b &: Tensor, out &: Tensor, op: int): bool:
     if n <= 0: ret true end
     _par_zip(a.data.data, b.data.data, out.data.data, n, op)
     ret true
+end
+
+func _erf_abs(u: f32): f32:
+    one := 1.0 as f32
+    top := 4.0 as f32
+    t := u > top ? top : u
+    s := t * t
+    inner := t +
+        t * (0.12837915 as f32 + s * (-0.3761249431 as f32 + s * (0.1128180275 as f32 + s * (
+            -0.02676556647 as f32 + s * (0.004990979638 as f32 + s * (-0.0005976891208 as f32))
+        ))))
+    outer := t * (-1.128652164 as f32 +
+        t * (-0.6351359039 as f32 + t * (-0.1062631605 as f32 + t * (
+            0.02378536023 as f32 + t * (-0.003653770575 as f32 + t * (0.0003256543725 as f32 + t * (
+                -0.00001152246383 as f32
+        )))
+    ))))
+    x := outer * (0.03125 as f32)
+    two := 2.0 as f32
+    q0 := x * (one + x * (0.5 as f32 + x * (0.1666666667 as f32 + x * (0.0416666667 as f32 + x * (
+        0.0083333333 as f32
+    )))))
+    q1 := q0 * (q0 + two)
+    q2 := q1 * (q1 + two)
+    q3 := q2 * (q2 + two)
+    q4 := q3 * (q3 + two)
+    q5 := q4 * (q4 + two)
+    ret t > (0.927734375 as f32) ? -q5 : inner
+end
+
+func _gelu_erf(p: f32*, pr: f32*, n: int):
+    half := 0.5 as f32
+    s := 0.7071067811865476 as f32
+    repeat n in k:
+        v := p[k]
+        u := fabsf(v)
+        pr[k] = half * (v + u * _erf_abs(u * s))
+    end
 end
 
 func _u_range(p: f32*, pr: f32*, n: int, op: int):
@@ -248,6 +291,8 @@ func _u_range(p: f32*, pr: f32*, n: int, op: int):
             inner := c0 * (v + c1 * v * v * v)
             pr[k] = half * v * (one + tanhf(inner))
         end
+    else op == _U_GELU_ERF:
+        _gelu_erf(p, pr, n)
     else op == _U_SQRT:
         repeat n in k: pr[k] = sqrtf(p[k]) end
     else op == _U_ABS:
@@ -436,6 +481,10 @@ pub func Relu(x &: Tensor): Tensor: ret _map(x, _U_RELU) end
 @en "Gelu"
 @fa "گلو"
 pub func Gelu(x &: Tensor): Tensor: ret _map(x, _U_GELU) end
+
+@en "GeluErf"
+@fa "گلو دقیق"
+pub func GeluErf(x &: Tensor): Tensor: ret _map(x, _U_GELU_ERF) end
 
 @en "Sqrt"
 @fa "ریشه دوم"

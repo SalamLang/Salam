@@ -1,0 +1,149 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed bz Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tensor
+
+func _bc_off(i: int, dims &: Vector<int>, st &: Vector<int>, nd: int): int:
+    mut rest := i
+    mut off := 0
+    mut d := nd - 1
+    until d >= 0 and rest > 0:
+        n := dims.Get(d)
+        off += (rest % n) * st.Get(d)
+        rest /= n
+        d--
+    end
+    ret off
+end
+
+func _bc_general(a &: Tensor, b &: Tensor, op: int): Tensor:
+    mut dims := Vector {} as Vector<int>
+    if BroadcastShape(a, b, dims) == false:
+        dims.Free()
+        ret Empty()
+    end
+    mut sa := Vector {} as Vector<int>
+    mut sb := Vector {} as Vector<int>
+    _bstrides(
+        a, dims.Len(), sa
+    )
+    _bstrides(b, dims.Len(), sb)
+    t := _raw(dims)
+    mut inner := 1
+    mut ma := false
+    mut mb := false
+    mut nd := dims.Len()
+    mut same := true
+    until nd > 0 and same:
+        d := nd - 1
+        if dims.Get(d) != 1:
+            da := sa.Get(d) != 0
+            db := sb.Get(d) != 0
+            if inner == 1:
+                ma = da
+                mb = db
+            else da != ma or db != mb:
+                same = false
+            end
+        end
+        if same:
+            inner *= dims.Get(d)
+            nd--
+        end
+    end
+    repeat t.Numel() / inner in o:
+        pa := _p32(a.data.data, _bc_off(o, dims, sa, nd))
+        pb := _p32(b.data.data, _bc_off(o, dims, sb, nd))
+        pr := _p32(t.data.data, o * inner)
+        if ma == mb:
+            _k_same(pa, pb, pr, inner, op)
+        else ma:
+            _k_scalar(pa, pb[0], pr, inner, op, false)
+        else:
+            _k_scalar(pb, pa[0], pr, inner, op, true)
+        end
+    end
+    dims.Free()
+    sa.Free()
+    sb.Free()
+    ret t
+end
+
+@en "MatMulN"
+@fa "ضرب ماتریسی چندبعدی"
+pub func MatMulN(x &: Tensor, y &: Tensor): Tensor:
+    if x.IsEmpty() or y.IsEmpty(): ret Empty() end
+    rx := x.Rank()
+    ry := y.Rank()
+    kn := x.shape.Get(rx - 1)
+    mut n := 1
+    if rx > 1: n = x.shape.Get(rx - 2) end
+    mut ky := y.shape.Get(0)
+    mut m := 1
+    if ry > 1:
+        ky = y.shape.Get(ry - 2)
+        m = y.shape.Get(ry - 1)
+    end
+    if ky != kn: ret Empty() end
+    mut bx := Tensor {}
+    mut bz := Tensor {}
+    if rx > 2: repeat rx - 2 in i: bx.shape.Push(x.shape.Get(i)) end end
+    if ry > 2: repeat ry - 2 in i: bz.shape.Push(y.shape.Get(i)) end end
+    mut dims := Vector {} as Vector<int>
+    if BroadcastShape(bx, bz, dims) == false:
+        bx.Free()
+        bz.Free()
+        dims.Free()
+        ret Empty()
+    end
+    nd := dims.Len()
+    mut batch := 1
+    repeat nd in i: batch *= dims.Get(i) end
+    mut oshape := _copy_shape(dims)
+    if rx > 1: oshape.Push(n) end
+    if ry > 1: oshape.Push(m) end
+    if oshape.Len() == 0: oshape.Push(1) end
+    t := Zeros(oshape)
+    oshape.Free()
+    px := x.data.data
+    py := y.data.data
+    po := t.data.data
+    nx := x.Numel() / (n * kn)
+    ny := y.Numel() / (kn * m)
+    if ny == 1 and nx == batch:
+        _par_gemm(px, py, po, batch * n, kn, m)
+    else nx == batch and ny == batch:
+        _par_batch_gemm(px, py, po, batch, n, kn, m)
+    else:
+        mut sx := Vector {} as Vector<int>
+        mut sy := Vector {} as Vector<int>
+        _bstrides(bx, nd, sx)
+        _bstrides(bz, nd, sy)
+        repeat batch in i:
+            _par_gemm(
+                _p32(px, _bc_off(i, dims, sx, nd) * n * kn),
+                _p32(py, _bc_off(i, dims, sy, nd) * kn * m),
+                _p32(po, i * n * m),
+                n,
+                kn,
+                m
+            )
+        end
+        sx.Free()
+        sy.Free()
+    end
+    bx.Free()
+    bz.Free()
+    dims.Free()
+    ret t
+end

@@ -14,7 +14,7 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `[package]`                    | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library)                                                                                                                       | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
 | `[lib]`                        | `export_pub`                                                                                                                                                                                                                      | library builds                                                        |
-| `[project]`                    | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                                                                                                                                        | `salam build`, `run` and `check`                                      |
+| `[project]`                    | `type` (`cli`, `api`, `dsl`, `fullstack`), `platforms`, `web` (`static`, `spa`, `ssr`)                                                                                                                                            | `salam build`, `run` and `check`                                      |
 | `[web]`                        | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys, `sitemap`, `sitemap_paths`, `sitemap_lastmod`, `robots`, `csp`, `static_pages`, `security`, `server_header`, `cors`, `long_cache`, `[web.headers]` | page builds of a project folder                                       |
 | `[lint]`                       | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                                                                                                                                           | page builds of a project folder                                       |
 | `[design]`                     | `design`                                                                                                                                                                                                                          | page builds                                                           |
@@ -23,6 +23,25 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | `[feature_files]`              | feature name to the files and folders that exist only with it                                                                                                                                                                     | `salam build`, `run`, `check`, `test`, `routes`, `migrate`; see below |
 | `[features]`, `[profile.NAME]` | `default` and one list of required features per feature; `features`, `default_features`, `debug`, `optimize`, `backend`                                                                                                           | `salam build`, `run`, `check` and `test`; see below                   |
 | `[dependencies]`, `[native]`   | see [PACKAGES.md](PACKAGES.md)                                                                                                                                                                                                    | the package manager                                                   |
+
+## [fullstack]: an API and a site in one folder
+
+A folder whose `salam.toml` has `type = "fullstack"` holds two ordinary projects, usually written by `salam init --type=fullstack`.
+
+```toml
+[project]
+type = "fullstack"
+
+[fullstack]
+api = "api"
+web = "web"
+```
+
+`api` and `web` name the two folders; the values above are the defaults. At the root:
+
+- `salam run` starts both and stops both on Ctrl+C, or when one of them ends. `--port` sets the port of the site; the API takes its port from `[api] port`. `PORT` in the environment is not passed to either.
+- `salam check`, `salam test` and `salam build` run in `api`, then in `web`, and stop at the first failure. `test` skips a folder without `tests/`. `build` puts a single page app in `web/dist`.
+- `--platform` and `--output` are refused; run those commands in one of the folders.
 
 ## [project] web and [web]
 

@@ -2199,6 +2199,8 @@ with no call, branch or division, and:
 - a loop that stores reads and writes one address per turn, built from the index
   and one unchanging base, so `a[i + 1] = a[i]` and a copy between two slices are
   left alone;
+- the lower limit is a constant, and with `>=` it is above the smallest value of
+  its type, since a loop that stops only below that value never stops;
 - a 64 bit index starts below the largest value. A 32 bit index that might start
   there is counted in 64 bits.
 

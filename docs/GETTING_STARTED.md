@@ -238,8 +238,8 @@ and C backends:
 
 - `--fp-contract` turns a multiplication followed by an addition into one fused multiply-add. It
   rounds once instead of twice, so the last bits can differ. It needs a CPU with that instruction:
-  every AArch64 one, or x86-64 with `--native-cpu`. The default native backend does not have it yet,
-  so the build uses LLVM or C instead.
+  every AArch64 one, or x86-64 with `--native-cpu`. The build uses LLVM or C for it, unless you ask
+  for the native backend with `--backend=native`, which has it on AArch64 only.
 - `--fast-math` also lets additions be reordered, so a loop that sums floats can use vector
   instructions. The native backend supports it too. The C backend only takes the fused part.
 

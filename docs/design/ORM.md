@@ -421,7 +421,20 @@ and run `salam migrate up`.
 - A new NOT NULL column with no default, on a table that may hold rows, is
   refused with a hint to add a default.
 - What SQLite cannot `ALTER` (a column type, nullability, a foreign key) is
-  refused and written by hand. A table rebuild comes later.
+  written as a table rebuild: a new table, a copy of the rows, a drop and a
+  rename, with the indices made again. A column that no field names is carried
+  over. The file is marked `-- salam: rebuild`, and the migrator then turns
+  foreign keys off for that step, so dropping the old table does not delete
+  child rows, checks them before committing and turns them on again. Keep the
+  mark when you edit the file, and do not run such a file with another tool
+  while foreign keys are on.
+- A rebuild is refused when it could lose something the catalog does not hold:
+  any trigger or view in the migrations, and `CHECK`, `COLLATE`, generated
+  columns, `AUTOINCREMENT`, `WITHOUT ROWID`, `STRICT`, `ON UPDATE`, partial or
+  expression indices on the table.
+- The type changes it writes are integer to text, and integer to `f64`, which
+  is exact up to 2^53. Text to a number and `f64` to text are refused. The down
+  file copies the text of an integer back into the integer column.
 - A change of the primary key is refused on every database.
 - Indices and foreign keys that `diff` wrote are named `uq_`, `ix_` and `fk_`
   plus the table and columns. Only those names are dropped again.
@@ -461,8 +474,9 @@ but no MongoDB driver today.
   Salam has no per-thread storage, so it cannot reach the list the API wrapper
   frees after a call. Handing the rows over needs either proof at compile time
   that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
-  section 12) or a rule that a row lives only as long as its call. Until then
-  the ORM stays out of the API starter.
+  section 12) or a rule that a row lives only as long as its call. The API
+  starter written by `salam init --type=api --db=sqlite` uses the ORM, so its
+  list calls keep this memory too. The default starter does not.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

@@ -80,6 +80,11 @@ account '    pub age: str = "18"
 diff_run change re
 show re/migrations/003_change.sql re/migrations/003_change.down.sql
 diff_run again re
+account '    pub age: str = "19"
+    pub about: str? = null'
+diff_run keepdef re
+grep DEFAULT re/migrations/004_keepdef.sql
+rm re/migrations/004_keepdef.sql re/migrations/004_keepdef.down.sql
 account '    pub age: str = "18"
     pub about: str = ""
     pub ratio: f64 = 0.5'

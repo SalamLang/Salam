@@ -406,7 +406,7 @@ When `salam.toml` has a `[db]` `dialect` and structs carry `table = "..."`, `sal
 
 In such a project `salam new model Order` writes `models/order.salam` with a table, and `salam new query orders` writes an empty `queries/orders.sql` to fill in. A console program includes its model files itself; the command prints the line.
 
-A NOT NULL column added to an existing table needs a default. A rename needs `was(new, "old")`. A column with no field is kept unless you pass `--allow-drop` (a NOT NULL one with no default stops the command until you do, or write `was`), and a table with no model is kept unless you name it with `--drop-table=NAME`. A change that cannot be written safely, such as a new column type on SQLite or another primary key, is refused and you write that step yourself.
+A NOT NULL column added to an existing table needs a default. A rename needs `was(new, "old")`. A column with no field is kept unless you pass `--allow-drop` (a NOT NULL one with no default stops the command until you do, or write `was`), and a table with no model is kept unless you name it with `--drop-table=NAME`. A change that cannot be written safely, such as text turned into a number on SQLite, or another primary key, is refused and you write that step yourself.
 
 ## Moving an old backend: salam fix --structure {#fix}
 

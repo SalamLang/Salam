@@ -337,35 +337,65 @@ func _WantsRebuild(text: str): bool:
     ret false
 end
 
-func _Violations(c: dyn Connection): int:
+func _Violations(c: dyn Connection, found &: HashMap<str, int>): bool:
     r := c.Query("PRAGMA foreign_key_check")
-    mut n := -1
-    if r.Ok():
-        n = 0
+    mut fine := r.Ok()
+    if fine:
         until r.Next():
-            n++
+            key := r.Text(0) + "|" + r.Text(1) + "|" + r.Text(2)
+            found.Put(key, found.Has(key) ? found.Get(key) + 1 : 1)
         end
+        fine = not r.Failed()
         r.Close()
     end
     _release(r)
-    ret n
+    ret fine
+end
+
+func _NewViolation(c: dyn Connection, known: HashMap<str, int>): bool:
+    r := c.Query("PRAGMA foreign_key_check")
+    mut bad := not r.Ok()
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    if not bad:
+        until r.Next():
+            key := r.Text(0) + "|" + r.Text(1) + "|" + r.Text(2)
+            count := seen.Has(key) ? seen.Get(key) + 1 : 1
+            seen.Put(key, count)
+            if not known.Has(key) or count > known.Get(key):
+                bad = true
+            end
+        end
+        bad = bad or r.Failed()
+        r.Close()
+    end
+    _release(r)
+    ret bad
 end
 
 func _RunRebuild(c: dyn Connection, stmts: Vector<str>): bool:
     enforced := QueryInt(c, "PRAGMA foreign_keys") == 1
-    mut limit := -1
     if enforced:
         c.Exec("PRAGMA foreign_keys = OFF")
         if QueryInt(c, "PRAGMA foreign_keys") != 0:
             _set_error("a migration that rebuilds a table cannot run inside a transaction")
             ret false
         end
-        limit = _Violations(c)
     end
-    mut failed := -1
-    ok := _RunTxAt(c, stmts, failed, limit)
+    mut known := HashMap {} as HashMap<str, int>
+    defer known.Free()
+    mut ok := false
+    if _Violations(c, known):
+        mut failed := -1
+        ok = _RunTxAt(c, stmts, failed, known, true)
+    else:
+        _set_error("cannot check the foreign keys before the rebuild: " + c.Error())
+    end
     if enforced:
         c.Exec("PRAGMA foreign_keys = ON")
+        if QueryInt(c, "PRAGMA foreign_keys") != 1:
+            _Warn("foreign keys could not be turned back on after a table rebuild")
+        end
     end
     ret ok
 end
@@ -381,9 +411,11 @@ func _RunGuarded(
     if c.Kind() == SQLITE and rebuild:
         ret _RunRebuild(c, stmts)
     end
+    mut unchecked := HashMap {} as HashMap<str, int>
+    defer unchecked.Free()
     if c.Kind() != MYSQL:
         mut failed := -1
-        ret _RunTxAt(c, stmts, failed, -1)
+        ret _RunTxAt(c, stmts, failed, unchecked, false)
     end
     if _Blocked(m, c):
         ret false
@@ -414,7 +446,7 @@ func _RunGuarded(
     run.Push("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
     run.Push(stmts.Get(steps))
     mut failed := -1
-    ok := _RunTxAt(c, run, failed, -1)
+    ok := _RunTxAt(c, run, failed, unchecked, false)
     if ok:
         ret true
     end
@@ -457,7 +489,13 @@ func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     ret _RunGuarded(m, c, step, stmts, n, _WantsRebuild(step.down))
 end
 
-func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int, limit: int): bool:
+func _RunTxAt(
+    c: dyn Connection,
+    stmts: Vector<str>,
+    failed &: int,
+    known: HashMap<str, int>,
+    check: bool
+): bool:
     failed = -1
     t := c.Begin()
     if not t.Ok():
@@ -478,18 +516,16 @@ func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int, limit: int):
         end
         i++
     end
-    if limit >= 0:
-        after := _Violations(c)
-        if after < 0 or after > limit:
-            _set_error("the rebuilt tables would leave rows that break a foreign key")
-            t.Rollback()
-            _release(t)
-            ret false
-        end
+    if check and _NewViolation(c, known):
+        _set_error("the rebuilt tables would leave rows that break a foreign key")
+        t.Rollback()
+        _release(t)
+        ret false
     end
     done := t.Commit() == 0
     if not done:
         _set_error(c.Error())
+        t.Rollback()
     end
     _release(t)
     ret done

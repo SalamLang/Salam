@@ -22,6 +22,11 @@ include i18 "../i18n.salam"
 mut g_hd_known := HashMap {} as HashMap<str, bool>
 mut g_hd_deep := HashMap {} as HashMap<str, bool>
 mut g_hd_does := HashMap {} as HashMap<str, int>
+mut g_hd_seen := HashMap {} as HashMap<str, int>
+mut g_hd_round := 0
+mut g_hd_done := 0
+mut g_hd_open := 0
+mut g_hd_moved := false
 
 func hd_reset():
     g_hd_known.Free()
@@ -30,6 +35,11 @@ func hd_reset():
     g_hd_deep = HashMap {} as HashMap<str, bool>
     g_hd_does.Free()
     g_hd_does = HashMap {} as HashMap<str, int>
+    g_hd_seen.Free()
+    g_hd_seen = HashMap {} as HashMap<str, int>
+    g_hd_round = 0
+    g_hd_done = 0
+    g_hd_open = 0
 end
 
 func hd_is(s &: Sema, a &: at.Ast, ts: str): bool:
@@ -105,34 +115,43 @@ func hd_part(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     end
 end
 
-func hd_deep(s &: Sema, a &: at.Ast, ts: str): bool:
+func hd_reach(s &: Sema, a &: at.Ast, ts: str, seen &: Vector<str>): bool:
     if hd_is(s, a, ts):
         ret true
     end
     if g_hd_deep.Has(ts):
         ret g_hd_deep.Get(ts)
     end
-    key := co.Share(ts + "")
-    g_hd_deep.Put(key, false)
-    if str.Len(vl_type_paths(s, a, ts)) == 0:
+    if ow_str_in(seen, ts) or str.Len(vl_type_paths(s, a, ts)) == 0:
         ret false
     end
-    mut hit := false
+    seen.Push(co.Share(ts + ""))
     if ow_is_container(ts):
         inner := co.Share(vl_elem_ts(s, ts) + "")
-        hit = str.Len(inner) > 0 and hd_deep(s, a, inner)
-    else:
-        sym := vl_struct_sym(s, ts)
-        mems := sym == 0 ? 0 : sym_at(s, sym).members
-        repeat mems == 0 ? 0 : s.scopes.Ref(mems).symbols.Len() in i:
-            f := s.scopes.Ref(mems).symbols.Get(i)
-            if f != 0 and sym_at(s, f).kind == SYM_FIELD and not hit:
-                part := co.Share(type_to_string(s, sym_at(s, f).ty) + "")
-                hit = hd_deep(s, a, part)
+        ret str.Len(inner) > 0 and hd_reach(s, a, inner, seen)
+    end
+    sym := vl_struct_sym(s, ts)
+    mems := sym == 0 ? 0 : sym_at(s, sym).members
+    repeat mems == 0 ? 0 : s.scopes.Ref(mems).symbols.Len() in i:
+        f := s.scopes.Ref(mems).symbols.Get(i)
+        if f != 0 and sym_at(s, f).kind == SYM_FIELD:
+            part := co.Share(type_to_string(s, sym_at(s, f).ty) + "")
+            if hd_reach(s, a, part, seen):
+                ret true
             end
         end
     end
-    g_hd_deep.Put(key, hit)
+    ret false
+end
+
+func hd_deep(s &: Sema, a &: at.Ast, ts: str): bool:
+    if g_hd_deep.Has(ts):
+        ret g_hd_deep.Get(ts)
+    end
+    mut seen := Vector {} as Vector<str>
+    hit := hd_reach(s, a, ts, seen)
+    seen.Free()
+    g_hd_deep.Put(co.Share(ts + ""), hit)
     ret hit
 end
 
@@ -155,15 +174,38 @@ func hd_root(a &: at.Ast, nid: int): str:
     ret ""
 end
 
-func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
-    key := co.Share(str.FromInt(d) + ":" + str.FromInt(slot))
-    if g_hd_does.Has(key):
-        ret g_hd_does.Get(key)
+func hd_holds(s &: Sema, v &: Vf, a &: at.Ast, names &: Vector<str>, e: int): bool:
+    if ow_str_in(names, hd_root(a, e)):
+        ret true
     end
-    g_hd_does.Put(key, VF_READ)
+    mut roots := Vector {} as Vector<str>
+    vf_roots(s, v, a, e, roots, 0)
+    mut hit := false
+    each r in roots:
+        hit = hit or ow_str_in(names, co.Share(vf_root_text(r)))
+    end
+    roots.Free()
+    ret hit
+end
+
+func hd_renews(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
+    n := at.At(a, nid)
+    if at.KindOf(a, n.a) != at.AST_IDENTIFIER or vf_parent(v, nid) != v.body or
+        at.KindOf(a, n.b) != at.AST_CALL or not hd_is(s, a, at.At(a, n.b).type_str) or
+        not hd_std(a, su_call_decl(s, n.b)):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, n.b, at.At(a, n.a).name, refs)
+    used := refs.Len() > 0
+    refs.Free()
+    ret not used
+end
+
+func hd_scan(s &: Sema, a &: at.Ast, d: int, slot: int): int:
     p := slot == 0 ? 0 : vl_param(a, d, slot)
     mut names := Vector {} as Vector<str>
-    names.Push(slot == 0 ? "this" : (p == 0 ? "" : at.At(a, p).name))
+    names.Push(slot == 0 ? "this" : (p == 0 ? "-" : at.At(a, p).name))
     mut w := Vf {}
     w.fnid = d
     w.body = at.At(a, d).a
@@ -172,13 +214,21 @@ func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
     each n in w.order:
         k := at.KindOf(a, n)
         from := k == at.AST_VAR_DECL or k == at.AST_EACH ? at.At(a, n).a : (k == at.AST_ASSIGN ? at.At(a, n).b : 0)
-        if from != 0 and hd_deep(s, a, at.At(a, from).type_str) and ow_str_in(names, hd_root(a, from)):
-            if k == at.AST_ASSIGN:
-                vf_add(names, co.Share(hd_root(a, at.At(a, n).a)))
-            else:
-                vf_add(names, at.At(a, n).name)
-                if k == at.AST_EACH and at.At(a, n).c != 0:
-                    vf_add(names, at.At(a, at.At(a, n).c).name)
+        if from != 0 and hd_deep(s, a, at.At(a, from).type_str):
+            if hd_holds(s, w, a, names, from):
+                if k == at.AST_ASSIGN:
+                    vf_add(names, co.Share(hd_root(a, at.At(a, n).a)))
+                else:
+                    vf_add(names, at.At(a, n).name)
+                    if k == at.AST_EACH and at.At(a, n).c != 0:
+                        vf_add(names, at.At(a, at.At(a, n).c).name)
+                    end
+                end
+            else k == at.AST_ASSIGN and hd_renews(s, w, a, n):
+                repeat names.Len() in q:
+                    if q > 0 and str.Equals(names.Get(q), at.At(a, at.At(a, n).a).name):
+                        names.Set(q, "-")
+                    end
                 end
             end
         end
@@ -188,7 +238,7 @@ func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
         recv := vf_receiver(s, a, n)
         repeat at.ChildCount(a, n) + 1 in j:
             c := j == 0 ? recv : at.Child(a, n, j - 1)
-            if c == 0 or not hd_deep(s, a, at.At(a, c).type_str) or not ow_str_in(names, hd_root(a, c)):
+            if c == 0 or not hd_deep(s, a, at.At(a, c).type_str) or not hd_holds(s, w, a, names, c):
                 continue
             end
             e := vf_effect(s, a, n, j)
@@ -199,8 +249,41 @@ func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
     end
     vf_free(w)
     names.Free()
-    g_hd_does.Put(key, does)
     ret does
+end
+
+func hd_does(s &: Sema, a &: at.Ast, d: int, slot: int): int:
+    key := co.Share(str.FromInt(d) + ":" + str.FromInt(slot))
+    if g_hd_seen.Has(key):
+        at_round := g_hd_seen.Get(key)
+        if at_round <= g_hd_done or at_round == g_hd_round:
+            ret g_hd_does.Get(key)
+        end
+    end
+    outer := g_hd_open == 0
+    if not g_hd_does.Has(key):
+        g_hd_does.Put(key, VF_READ)
+    end
+    mut again := true
+    until again:
+        if outer:
+            g_hd_round++
+            g_hd_moved = false
+        end
+        g_hd_seen.Put(key, g_hd_round)
+        g_hd_open++
+        e := hd_scan(s, a, d, slot)
+        g_hd_open--
+        if e != g_hd_does.Get(key):
+            g_hd_does.Put(key, e)
+            g_hd_moved = true
+        end
+        again = outer and g_hd_moved
+    end
+    if outer:
+        g_hd_done = g_hd_round
+    end
+    ret g_hd_does.Get(key)
 end
 
 func hd_user(s &: Sema, a &: at.Ast, call: int, slot: int): int:

@@ -507,10 +507,56 @@ function of `store/`. A model is still never the result of a handler.
 ## 11. Non-SQL stores
 
 Redis and the search engines have no common query language, and this design
-does not invent one. Later, each gets a typed adapter for get, put, delete and,
-where it applies, search, over the same structs and the JSON derive: Redis,
-Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has `encoding.bson`
-but no MongoDB driver today.
+does not invent one. Each gets a typed store in its own client package, over
+ordinary structs and the JSON derive. It is not part of `std/db/orm`: there is
+no model, no `[db]` setting and no compiler support.
+
+```
+users := redis.NewStore<int, User>(client, "user")
+try users.Put(7, value)
+found := try users.Get(7)          // User?
+removed := try users.Delete(7)     // bool
+
+movies := meilisearch.NewStore<str, Movie>(search, "movies")
+hits := try movies.Search("carol", 5)
+```
+
+| method   | Redis    | Meilisearch                        |
+| -------- | -------- | ---------------------------------- |
+| `Put`    | `SET`    | add or replace, waits for the task |
+| `PutFor` | `SETEX`  |                                    |
+| `PutAll` |          | one task for many documents        |
+| `Get`    | `GET`    | get a document                     |
+| `Has`    | `EXISTS` | get a document                     |
+| `Delete` | `DEL`    | delete and wait                    |
+| `Search` |          | `Search` and `SearchWith`          |
+
+The rules both follow:
+
+- The id type is a type argument of the store, not of each call, so one store
+  has one kind of id. A string or any integer works.
+- A missing record is an empty `T?` or `false`. Everything else is thrown: no
+  connection, a refused command, a failed task, or stored JSON that is not the
+  struct. Decoding ignores unknown keys, so a removed field does not break old
+  records.
+- An id cannot change where a request goes. Redis keys are `prefix:id` with
+  `%` and `:` of the id escaped; the commands themselves are length prefixed.
+  Meilisearch IDs and index names must be letters, digits, `-` and `_`, which
+  is the server's own rule, checked before a request. This also keeps an empty
+  id from turning a document path into the list of all documents.
+- Meilisearch keeps the id inside the document, in the field `key` (`id` by
+  default). `Put` adds it when the struct lacks it and refuses a different one.
+  It is always sent as the primary key, so the server does not guess one.
+- A stored record that lacks a field the struct has now gets that field's
+  default, or the empty value.
+- The caller owns the texts of a returned struct. Unlike SQL rows they are not
+  handed to the current call (section 12), so an API handler does not free
+  them by itself.
+- A store holds no state of its own besides the client. A Redis client is one
+  connection and belongs to one thread.
+
+Not done: stores for Elasticsearch, OpenSearch, Typesense and MongoDB, which
+have their clients in `std`, and a Redis index for searching.
 
 ## 12. Risks
 
@@ -539,7 +585,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 7   | compiler: `queries/`                                                                                                                            |
 | 8   | `salam migrate diff` and embedded migrations                                                                                                    |
 | 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |
-| 10  | later: non-SQL adapters, blob columns                                                                                                           |
+| 10  | later: non-SQL adapters (Redis and Meilisearch done, section 11), blob columns                                                                  |
 
 Done means:
 

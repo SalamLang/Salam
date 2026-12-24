@@ -20,6 +20,8 @@ include at "../ast.salam"
 include i18 "../i18n.salam"
 include tok "../token.salam"
 
+mut g_lt_mixed := HashMap {} as HashMap<int, int>
+
 func lt_new_text(s &: Sema, a &: at.Ast, nid: int): bool:
     if not str.Equals(at.At(a, nid).type_str, "str"):
         ret false
@@ -129,16 +131,16 @@ func lt_report(s &: Sema, v &: Vf, a &: at.Ast, nid: int, name: str):
     )
 end
 
-func lt_mixed(s &: Sema, v &: Vf, a &: at.Ast):
-    fi := su_fn_idx(s, v.fnid)
-    if fi < 0 or s.sum_fresh.Get(fi) or s.sum_tfresh.Get(fi) or s.sum_grown.Get(fi):
+func lt_note_mixed(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    fi := su_fn_idx(s, fnid)
+    if g_sm_strict == 0 or fi < 0 or s.sum_fresh.Get(fi) or s.sum_tfresh.Get(fi) or s.sum_grown.Get(fi):
         ret
     end
-    may_throw := at.At(a, v.fnid).is_throws
+    may_throw := at.At(a, fnid).is_throws
     mut pm := HashMap {} as HashMap<int, int>
-    su_par_build(a, v.body, 0, pm)
+    su_par_build(a, body, 0, pm)
     mut rets := Vector {} as Vector<int>
-    su_collect_kind(a, v.body, at.AST_RETURN, rets)
+    su_collect_kind(a, body, at.AST_RETURN, rets)
     mut made := 0
     mut other := false
     each r in rets:
@@ -149,25 +151,34 @@ func lt_mixed(s &: Sema, v &: Vf, a &: at.Ast):
         if e == 0:
             continue
         end
-        if not lt_new_text(s, a, e):
+        fresh := lt_new_text(s, a, e) or
+            (str.Equals(at.At(a, e).type_str, "str") and su_fresh_expr(s, a, pm, body, e, 0))
+        if not fresh:
             other = true
         else made == 0:
             made = e
         end
     end
-    if made != 0 and other:
-        vf_diag(
-            s,
-            v,
-            a,
-            VF_LEAK_CODE,
-            made,
-            i18.Tr("this 'ret' gives back new text, but another one gives back text that may not be new, so nobody frees this one"),
-            i18.Tr("make every 'ret' of the function give back new text, for example 'ret name + \"\"'")
-        )
-    end
+    g_lt_mixed.Put(fnid, other ? made : 0)
     rets.Free()
     pm.Free()
+end
+
+func lt_mixed(s &: Sema, v &: Vf, a &: at.Ast):
+    made := g_lt_mixed.GetOr(v.fnid, 0)
+    if made == 0:
+        ret
+    end
+    g_lt_mixed.Remove(v.fnid)
+    vf_diag(
+        s,
+        v,
+        a,
+        VF_LEAK_CODE,
+        made,
+        i18.Tr("this 'ret' gives back new text, but another one gives back text that may not be new, so nobody frees this one"),
+        i18.Tr("make every 'ret' of the function give back new text, for example 'ret name + \"\"'")
+    )
 end
 
 func lt_check(s &: Sema, v &: Vf, a &: at.Ast):

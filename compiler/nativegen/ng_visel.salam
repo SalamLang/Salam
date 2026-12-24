@@ -7,6 +7,14 @@ const VOP_CMPGT64 := 0x1E1
 const VOP_CMPHI64 := 0x1E2
 const VOP_CMPHI32 := 0x1E3
 const VOP_SCVTF64 := 0x1E4
+const VOP_FCMEQ := 0x1E8
+const VOP_FCMGE := 0x1E9
+const VOP_FCMGT := 0x1EA
+const VB_BIT := 0
+const VB_BSL := 1
+const FN_ABS := 1
+const FN_NEG := 2
+const FN_VEC := 4
 const VOP_PMULLD := 0x3840
 const VOP_PSHUFB := 0x3800
 const VOP_PCMPEQQ := 0x3829
@@ -584,6 +592,39 @@ func isel_vcmp(g &: Ng, i: int):
     set_res(g, i, r)
 end
 
+func isel_vfcmp(g &: Ng, i: int):
+    p := g.i_x[i]
+    mut a := g.i_a[i]
+    mut b := g.i_b[i]
+    mut opc := VOP_FCMEQ
+    if p == FC_OLT or p == FC_OLE or p == FC_UGT or p == FC_UGE:
+        a = g.i_b[i]
+        b = g.i_a[i]
+    end
+    if p == FC_OGT or p == FC_OLT or p == FC_ULE or p == FC_UGE:
+        opc = VOP_FCMGT
+    else p == FC_OGE or p == FC_OLE or p == FC_ULT or p == FC_UGT:
+        opc = VOP_FCMGE
+    end
+    r := vcopy(g, a)
+    m := e_rr(g, M_VOP_RR, fsz(g.t_elem[g.v_ty[a]]), r, use_reg(g, b))
+    g.mc.cc[m] = opc
+    if p >= FC_UEQ:
+        vnot(g, r)
+    end
+    set_res(g, i, r)
+end
+
+func isel_float_fn(g &: Ng, i: int, kind: int):
+    t := g.i_ty[i]
+    v := is_vec(g, t)
+    x := use_reg(g, g.i_a[i])
+    r := v ? wide_reg(g) : xmm(g)
+    m := e_rr(g, M_SQRT, v ? fsz(g.t_elem[t]) : fsz(t), r, x)
+    g.mc.cc[m] = kind | (v ? FN_VEC : 0)
+    set_res(g, i, r)
+end
+
 func vneg_of(g &: Ng, v: int, x: int): bool:
     if v < 0 or g.v_kind[v] != VK_INS:
         ret false
@@ -678,6 +719,18 @@ func vabs_mark(g &: Ng, i: int):
     end
 end
 
+func vzero_of(g &: Ng, v0: int): bool:
+    mut v := v0
+    if v >= 0 and g.v_kind[v] == VK_INS and g.i_op[g.v_def[v]] == OP_VBCAST:
+        v = g.i_a[g.v_def[v]]
+    end
+    if v < 0:
+        ret false
+    end
+    k := g.v_kind[v]
+    ret k == VK_ZERO or ((k == VK_FLT or k == VK_INT) and g.v_i[v] == (0 as i64))
+end
+
 func isel_vsel(g &: Ng, i: int):
     ax := vabs_src(g, i)
     if ax >= 0:
@@ -705,6 +758,24 @@ func isel_vsel(g &: Ng, i: int):
         rr := vcopy(g, sw ? g.i_c[i] : bv)
         vop(g, mo, rr, use_reg(g, sw ? bv : g.i_c[i]))
         set_res(g, i, rr)
+        ret
+    end
+    if not g.off_fcsel:
+        msk := use_reg(g, m)
+        tvr := use_reg(g, bv)
+        if vzero_of(g, g.i_c[i]):
+            ra := rcopy(g, msk)
+            vop(g, 0xDB, ra, tvr)
+            set_res(g, i, ra)
+            ret
+        end
+        fvr := use_reg(g, g.i_c[i])
+        bsl := dies_here(g, m, i)
+        rd := rcopy(g, bsl ? msk : fvr)
+        mb := e_rr(g, M_VBLEND, 8, rd, tvr)
+        g.mc.r2[mb] = bsl ? fvr : msk
+        g.mc.cc[mb] = bsl ? VB_BSL : VB_BIT
+        set_res(g, i, rd)
         ret
     end
     if vblend_on(g):

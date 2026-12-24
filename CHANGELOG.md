@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb`: `Encryption.AutoDecrypt` (Persian `رمزگشایی خودکار`) makes a client decrypt every encrypted value it reads.
 - `db.mongodb` field level encryption can keep the master key in AWS KMS: give `aws` in the providers and create data keys with `kmsProvider` `aws`. Tested against a stand-in that checks the request signatures, not against AWS.
 - `salam init --type=api --db=sqlite` writes a starter whose `store/` keeps the users in SQLite through `db.orm` (`orm.Pool`, `orm.Page`, `orm.Insert`, `orm.Get`, `orm.Delete`), with `database_url` in `Config`, `DATABASE_URL` in the Dockerfile, `fly.toml` and systemd unit, and `*.db` in `.gitignore`. The default starter is unchanged and still needs no database. Every starter now has `[db]` with `dialect = "sqlite"` and a stored `User` model, so the build checks it against `migrations/001_users.sql`.
 - `db.mongodb` logs in with Kerberos (`authMechanism=GSSAPI`) on Linux through the new `db.mongodb.kerberos` package, which loads the system's MIT Kerberos library: a ticket or a password, `SERVICE_NAME`, `SERVICE_HOST` and `SERVICE_REALM`, and a client pool. Tested against an MIT KDC with a stand-in server, not against MongoDB Enterprise.

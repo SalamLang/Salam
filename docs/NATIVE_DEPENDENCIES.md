@@ -50,8 +50,24 @@ own choosing, is opened with `os.dl` the first time it is needed, as
 `std/ai/ort` does for ONNX Runtime. A program that imports the package always
 builds, for any target. If the library is missing, the call that needs it
 fails with a message that says what to install. The rest of the program keeps
-working. `std/opencv` and the CEF engine of `gui.webview` still link their shim
-libraries with `link dynamic`; they are to move to this.
+working. The CEF engine of `gui.webview` still links its shim with
+`link dynamic`; it is to move to this.
+
+A `[native]` entry with `runtime = true` names such a library. When a build
+imports the package, `salam build` downloads the prebuilt copy for the target,
+checks its sha256 and puts it next to the program, where the loader looks
+first. Nothing is linked. Setting the entry's `env` variable (for OpenCV,
+`SALAM_OPENCV_SHIM`), or `SALAM_NATIVE=system` or `system-first`, skips the
+copy. A missing prebuilt only means the program reports the missing library
+when it runs.
+
+`std/opencv` works this way. Its shim carries a static OpenCV 4 with core,
+imgproc, imgcodecs, features2d, objdetect, videoio, highgui and dnn, and needs
+nothing else from the system. It is built without FFmpeg or GStreamer, so on
+Linux `videoio` opens cameras and MJPEG AVI files only, and there are no
+`imshow` windows. macOS and Windows use their own video and window APIs. Run the **Native libraries** workflow with `opencv_shim` set,
+the name `salam-opencv-shim` and `<opencv version>-<n>` as the version to
+publish new ones.
 
 ## Operating system APIs
 

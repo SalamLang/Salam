@@ -23,6 +23,7 @@ const KEY_RECORD := `{"_id": {"$binary": {"base64": "NrrjSk+XThSfQ+eT9cs/yA==", 
 const TEXT := "ATa640pPl04Un0Pnk/XLP8gCOn804XCoPkXlbtk5q6XetgilVS9IgAc1tePATqjrYo5bTZ68F11KPU5hmpjcdW3n9plgfXOO5I4TUsrR8bVv26EmU+GWB9thQh6ja812uT0="
 
 mut port := 0
+mut followed := 0
 mut wg := sync.NewWaitGroup()
 
 func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
@@ -73,6 +74,7 @@ func answer(request: bson.Doc): bson.Doc:
     reply := bson.New()
     if command == "isMaster" or command == "hello":
         reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+        reply.Add("logicalSessionTimeoutMinutes", 30)
     end
     if command == "find" and request.Get("find").AsString() == "keys":
         println "  server got a key lookup"
@@ -86,7 +88,19 @@ func answer(request: bson.Doc): bson.Doc:
         book(reply, 1)
         reply.Close().Close()
     end
-    if command == "getMore":
+    if command == "aggregate":
+        reply.Open("cursor").Add("id", 77 as i64).Add("ns", "shop.books")
+        reply.OpenArray("firstBatch")
+        reply.Close().Close()
+    end
+    if command == "getMore" and request.Get("getMore").AsLong() == 77 as i64:
+        followed++
+        reply.Open("cursor").Add("id", 77 as i64).Add("ns", "shop.books")
+        reply.OpenArray("nextBatch").OpenItem()
+        reply.Open("_id").Add("_data", "token").Close()
+        reply.Add("secret", sealed())
+        reply.Close().Close().Close()
+    else command == "getMore":
         reply.Open("cursor").Add("id", 0 as i64).Add("ns", "shop.books")
         reply.OpenArray("nextBatch")
         book(reply, 2)
@@ -164,6 +178,21 @@ func read(label: str, c: mongodb.Client):
     println label, c.Ok()
 end
 
+func watched(label: str, c: mongodb.Client):
+    books := c.DB("shop").Coll("books")
+    events := bson.NewArray()
+    stream := books.Watch(events)
+    before := followed
+    if stream.Next():
+        event := stream.Current().AsDoc()
+        println label, "event", event.Get("secret").kind == 5 ? "encrypted" : event.Get("secret").AsString()
+    else:
+        println label, "no event", stream.Error()
+    end
+    println label, "asked", followed - before
+    stream.Close()
+end
+
 func main:
     sync.Add(wg, 1 as i64)
     _server := thread.SpawnStack(serve, null, (1024 * 1024) as u64)
@@ -177,10 +206,15 @@ func main:
     println enc.AutoDecrypt(vault), enc.Error()
     println enc.AutoDecrypt(c), enc.Error()
     read("auto", c)
+    watched("auto", c)
+    session := c.StartSession()
+    shown("session", session.DB("shop").Coll("books").FindOne(bson.New()))
+    session.End()
 
     wrong := mongodb.NewEncryption(vault, "vault", "keys", master(8))
     println wrong.AutoDecrypt(c)
     read("wrong", c)
+    watched("wrong", c)
     wrong.Close()
     read("detached", c)
 

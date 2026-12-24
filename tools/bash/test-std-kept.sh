@@ -77,10 +77,5 @@ case "$(uname -s)" in
 MINGW* | MSYS* | CYGWIN*) grep -v '"dl"' "$work/system.salam" >"$work/site/server/greeting.salam" ;;
 *) cp "$work/system.salam" "$work/site/server/greeting.salam" ;;
 esac
-if SALAM_CACHE="$work/kept" "$salam" build "$work/site" --platform=web --ssr="$work/dist" --no-color \
-    --log-level=error --lang="$lang" >"$work/system.log" 2>&1; then
-    grep -rhoa '__sl_ev_[0-9]*' "$work/dist" | sort -u
-else
-    echo "system: build failed"
-    tail -20 "$work/system.log"
-fi
+server kept system
+grep -ao '__sl_ev_[0-9]*' "$work/system" | sort -u

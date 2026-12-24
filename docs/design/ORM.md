@@ -374,7 +374,9 @@ end
   Values are whole seconds: fractions are dropped. A time cannot be a key. A
   time column in a SQLite migration cannot have a text default such as
   `CURRENT_TIMESTAMP`. `diff` does not write a change of a column to or from a
-  time, because the stored values would not survive it.
+  time, because the stored values would not survive it. On MySQL, `NOW()` and
+  `CURRENT_TIMESTAMP` follow the session time zone, while the ORM reads a
+  `DATETIME` as UTC: SQL written outside the ORM should use `UTC_TIMESTAMP()`.
 
 - Blob columns come later.
 

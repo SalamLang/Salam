@@ -2296,7 +2296,6 @@ The pass also had a wrong result: a vector store did not get a place in the orde
 of the block, so two loads around it could be joined after it even when it wrote
 to the same memory. This was on every target with SLP.
 
-
 ## Constant tables in locals
 
 A local array of integer constants that is read through a variable index

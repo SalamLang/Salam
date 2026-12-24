@@ -226,10 +226,14 @@ A struct, tuple or array literal keeps the containers it is built from. After
 `same, n := counted(v)`, where `counted` returns `(v, v.Len())`, freeing `v` while `same`
 is still used is E492. Storing one container twice, as in `[a, a]` or
 `Pair { x = a, y = a }`, is E492 too. The names in `a, b := two()` are separate values:
-one may be freed while the other is in use, and each must be freed (E496).
+one may be freed while the other is in use, and each must be freed (E496). Only the part that
+is freed counts: after `same, own := mixed(v)`, where `mixed` returns `(v, filled())`,
+freeing `own` leaves `v` alone.
 
 The value after `catch` in `try f() catch make()` is computed before `f` runs. When `f`
-succeeds nobody frees it, so a new container there is E496. An empty value is fine.
+succeeds nobody frees it, so a new container there is E496. An empty literal, as in
+`catch Vector {} as Vector<int>`, is fine. A call is not, even when the function returns
+an empty container.
 
 `FreeAll()` frees every entry as one block of memory. It is refused (E490) when the
 entries are not `str` or pointers, and for a local container of `str` when some text in

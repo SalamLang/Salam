@@ -37,6 +37,7 @@ pub const VF_LEAK_CODE := 496
 mut g_sm_strict := 0
 mut g_vf_count := Vector {} as Vector<int>
 mut g_vf_lent := HashMap {} as HashMap<int, int>
+mut g_vf_from := HashMap {} as HashMap<str, int>
 mut g_vf_enums := HashMap {} as HashMap<str, bool>
 
 pub struct Vf:
@@ -130,14 +131,18 @@ func vf_inserted(a &: at.Ast, nid: int): bool:
         str.StartsWith(at.At(a, n.a).name, SF_MARK)
 end
 
-func vf_param(v &: Vf, a &: at.Ast, name: str): bool:
+func vf_param_at(v &: Vf, a &: at.Ast, name: str): int:
     repeat at.ChildCount(a, v.fnid) in i:
         c := at.Child(a, v.fnid, i)
         if c != 0 and at.KindOf(a, c) == at.AST_PARAM and str.Equals(at.At(a, c).name, name):
-            ret true
+            ret i
         end
     end
-    ret false
+    ret -1
+end
+
+func vf_param(v &: Vf, a &: at.Ast, name: str): bool:
+    ret vf_param_at(v, a, name) >= 0
 end
 
 func vf_block_of(v &: Vf, a &: at.Ast, nid: int): int:
@@ -282,12 +287,9 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
         else ow_is_pkg_obj(s, a, n.a):
             vf_add(out, "@" + n.name)
         else at.KindOf(a, n.a) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, n.a).name, "__tup"):
-            mut parts := Vector {} as Vector<str>
-            vf_roots(s, v, a, n.a, parts, depth + 1)
-            each part in parts:
-                vf_add(out, str.Equals(part, at.At(a, n.a).name) ? part + "." + n.name : part)
-            end
-            parts.Free()
+            vf_add(out, at.At(a, n.a).name + "." + n.name)
+            made := vf_decl_of(v, a, at.At(a, n.a).name, nid)
+            vf_roots_at(s, v, a, made == 0 ? 0 : at.At(a, made).a, n.name, out, depth + 1)
         else vf_field_part(s, v, a, nid) >= 0:
             part := vf_field_part(s, v, a, nid)
             vf_add(out, at.At(a, n.a).name)
@@ -351,6 +353,108 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
         ret
     end
     vf_add(out, "?")
+end
+
+func vf_path_head(path: str): str:
+    dot := str.IndexOf(path, ".")
+    ret co.Share(dot < 0 ? path + "" : str.SubstrIn(path, 0, dot))
+end
+
+func vf_path_rest(path: str): str:
+    dot := str.IndexOf(path, ".")
+    ret dot < 0 ? "" : co.Share(str.Substr(path, dot + 1, str.Len(path) - dot - 1))
+end
+
+func vf_roots_at(s &: Sema, v &: Vf, a &: at.Ast, nid: int, path: str, out &: Vector<str>, depth: int):
+    if nid == 0 or depth > 12 or not vf_borrows(s, v, a, nid):
+        ret
+    end
+    n := at.At(a, nid)
+    if str.Len(path) == 0:
+        vf_roots(s, v, a, nid, out, depth + 1)
+        ret
+    end
+    if n.kind == at.AST_TERNARY:
+        vf_roots_at(s, v, a, n.b, path, out, depth + 1)
+        vf_roots_at(s, v, a, n.c, path, out, depth + 1)
+        ret
+    end
+    if n.kind == at.AST_STRUCT_LIT:
+        repeat at.ChildCount(a, nid) in i:
+            if str.Equals(at.At(a, at.Child(a, nid, i)).name, vf_path_head(path)) and vf_holds(s, v, a, nid, i):
+                vf_roots_at(s, v, a, vf_part(a, nid, i), vf_path_rest(path), out, depth + 1)
+            end
+        end
+        ret
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        mut parts := Vector {} as Vector<str>
+        vf_roots(s, v, a, nid, parts, depth + 1)
+        each part in parts:
+            vf_add(out, str.Equals(part, n.name) ? part + "." + path : part)
+        end
+        parts.Free()
+        ret
+    end
+    recv := n.kind == at.AST_CALL ? vf_receiver(s, a, nid) : 0
+    if n.kind != at.AST_CALL or (recv != 0 and ow_is_container(at.At(a, recv).type_str)):
+        vf_roots(s, v, a, nid, out, depth + 1)
+        ret
+    end
+    from := vf_lenders(s, a, su_call_decl(s, nid), path)
+    if recv != 0 and (from < 0 or from % 2 == 1):
+        vf_roots(s, v, a, recv, out, depth + 1)
+    end
+    mut left := from / 2
+    repeat at.ChildCount(a, nid) in i:
+        c := at.Child(a, nid, i)
+        if (from < 0 or left % 2 == 1) and c != 0 and not vf_scalar(s, at.At(a, c).type_str) and
+            at.KindOf(a, c) != at.AST_LITERAL:
+            vf_roots(s, v, a, c, out, depth + 1)
+        end
+        left /= 2
+    end
+end
+
+func vf_lenders(s &: Sema, a &: at.Ast, decl: int, path: str): int:
+    key := co.Share(str.FromInt(decl) + "." + path)
+    if g_vf_from.Has(key):
+        ret g_vf_from.Get(key)
+    end
+    g_vf_from.Put(key, -1)
+    mut w := Vf {}
+    w.fnid = decl
+    w.body = at.At(a, decl).a
+    vf_index(w, a, w.body, 0, 0)
+    mut out := Vector {} as Vector<str>
+    repeat w.order.Len() in i:
+        if at.KindOf(a, w.order.Get(i)) == at.AST_RETURN and w.lamb.Get(i) == 0:
+            vf_roots_at(s, w, a, at.At(a, w.order.Get(i)).a, path, out, 0)
+        end
+    end
+    mut own := false
+    mut all := false
+    each x in out:
+        own = own or str.Equals(x, "this")
+        all = all or str.StartsWith(x, "@")
+    end
+    mut from := own ? 1 : 0
+    mut bit := 2
+    repeat at.ChildCount(a, decl) in i:
+        each x in out:
+            if vf_param_at(w, a, vf_path_head(x)) == i:
+                all = all or i > 28
+                from += i > 28 ? 0 : bit
+                break
+            end
+        end
+        bit = i > 28 ? bit : bit * 2
+    end
+    out.Free()
+    vf_free(w)
+    from = all ? -1 : from
+    g_vf_from.Put(key, from)
+    ret from
 end
 
 func vf_lends(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
@@ -1920,6 +2024,8 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
     end
     g_vf_lent.Free()
     g_vf_lent = HashMap {} as HashMap<int, int>
+    g_vf_from.Free()
+    g_vf_from = HashMap {} as HashMap<str, int>
     repeat total - start in k:
         i := start + k
         fnid := s.own_fns.Get(i)

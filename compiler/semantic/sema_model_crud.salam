@@ -22,6 +22,7 @@ struct CrudCol:
     pub spelling: str = ""
     pub checked: bool = false
     pub cases: Vector<str> = Vector {}
+    pub dialect: int = -1
 end
 
 struct CrudModel:
@@ -284,6 +285,9 @@ func crud_column(
     out.base = ty_at(s, base).kind
     out.checked = v.distinct != 0 and vt_is_validated(s, a, v.distinct)
     out.spelling = derive_type_spelling(s, inner)
+    if str.Equals(c.kind, "blob") and v.distinct == 0:
+        out.spelling = "Vector<u8>"
+    end
     if (v.distinct != 0 or out.base == TY_ENUM) and crud_taken(s, home, out.spelling, sp):
         ret false
     end
@@ -391,6 +395,7 @@ func crud_model(
             ret false
         end
         col.name = crud_stored(out.dialect, root, declared, col.name)
+        col.dialect = out.dialect
         out.cols.Push(col)
     end
     each k in key_fields:
@@ -435,6 +440,16 @@ func crud_as(c: CrudCol, value: str, want: str): str:
 end
 
 func crud_bind_one(c: CrudCol, value: str, pad: str): str:
+    if str.Equals(c.kind, "time"):
+        if c.dialect == sql.SQLITE:
+            ret pad + "_int(a, " + value + ".epoch)\n"
+        end
+        zone := c.dialect == sql.POSTGRES ? "true" : "false"
+        ret pad + "BindTime(a, " + value + ", " + zone + ")\n"
+    end
+    if str.Equals(c.kind, "blob"):
+        ret pad + "_blob(a, " + crud_as(c, value, "Vector<u8>") + ")\n"
+    end
     if c.cases.Len() > 0:
         mut out := ""
         repeat c.cases.Len() in i:
@@ -467,7 +482,19 @@ end
 
 func crud_getter(c: CrudCol, i: int): str:
     at_i := "(" + str.FromInt(i) + ")"
-    if c.base == TY_STR or c.base == TY_ENUM:
+    if str.Equals(c.kind, "time"):
+        if c.dialect == sql.SQLITE:
+            ret "TimeAt(r.Int64" + at_i + ")"
+        end
+        ret "try ReadTime(r, " + str.FromInt(i) + ", " + jd_quote(c.name) + ")"
+    end
+    if str.Equals(c.kind, "blob"):
+        ret "r.Blob" + at_i
+    end
+    if c.base == TY_STR:
+        ret "db.HeldText(r.Text" + at_i + ", r.IsNull" + at_i + ")"
+    end
+    if c.base == TY_ENUM:
         ret "r.Text" + at_i
     end
     if c.base == TY_BOOL:
@@ -532,10 +559,14 @@ func crud_plain_base(base: int): str:
 end
 
 func crud_convert(c: CrudCol, value: str): str:
+    if str.Equals(c.kind, "time"):
+        ret value
+    end
     if c.checked:
         ret "try " + value + " as " + c.spelling
     end
-    if str.Equals(c.spelling, crud_plain_base(c.base)):
+    plain := str.Equals(c.kind, "blob") ? "Vector<u8>" : crud_plain_base(c.base)
+    if str.Equals(c.spelling, plain):
         ret value
     end
     ret value + " as " + c.spelling

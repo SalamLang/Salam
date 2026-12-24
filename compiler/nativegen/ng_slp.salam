@@ -23,6 +23,7 @@ pub struct Slp:
     pub w: int = 0
     pub vty: int = 0
     pub ety: int = 0
+    pub keys: HashMap<str, int> = HashMap {}
 end
 
 func ordof(s &: Slp, i: int): int:
@@ -32,21 +33,42 @@ func ordof(s &: Slp, i: int): int:
     ret s.ord[i]
 end
 
-func addr_base(g &: Ng, v: int, off &: i64): int:
+func put_ord(s &: Slp, i: int, o: int):
+    until s.ord.Len() <= i:
+        s.ord.Push(-1)
+    end
+    s.ord[i] = o
+end
+
+func addr_base(g &: Ng, s &: Slp, v: int, off &: i64): int:
     mut x := v
+    mut key := ""
     off = 0 as i64
     repeat 16:
         if x < 0 or g.v_kind[x] != VK_INS:
-            ret x
+            break
         end
         d := g.v_def[x]
-        if g.i_op[d] != OP_ADDR or g.i_b[d] >= 0:
-            ret x
+        if g.i_op[d] != OP_ADDR:
+            break
+        end
+        if g.i_b[d] >= 0:
+            if not g.slp_late or g.off_vpidx or key.Len() > 0:
+                break
+            end
+            key = "," + g.i_b[d] + "," + g.i_x[d]
         end
         off += g.i_d[d]
         x = g.i_a[d]
     end
-    ret x
+    if key.Len() == 0:
+        ret x
+    end
+    key = "" + x + key
+    if not s.keys.Has(key):
+        s.keys.Put(key, 1000000000 + s.keys.Size())
+    end
+    ret s.keys.Get(key)
 end
 
 func mem_between(g &: Ng, s &: Slp, b: int, lo: int, hi: int, allow_store: bool): bool:
@@ -70,6 +92,58 @@ func mem_between(g &: Ng, s &: Slp, b: int, lo: int, hi: int, allow_store: bool)
     ret false
 end
 
+func slp_apart(g &: Ng, s &: Slp, x: int, p: int): bool:
+    ax := g.i_op[x] == OP_STORE ? g.i_b[x] : g.i_a[x]
+    ap := g.i_op[p] == OP_STORE ? g.i_b[p] : g.i_a[p]
+    tx := g.i_op[x] == OP_STORE ? g.v_ty[g.i_a[x]] : g.i_ty[x]
+    tp := g.i_op[p] == OP_STORE ? g.v_ty[g.i_a[p]] : g.i_ty[p]
+    mut ox := 0 as i64
+    mut op := 0 as i64
+    kx := addr_base(g, s, ax, ox)
+    kp := addr_base(g, s, ap, op)
+    if kx == kp:
+        ret ox + (tsize(g, tx) as i64) <= op or op + (tsize(g, tp) as i64) <= ox
+    end
+    rx := addr_base(g, ax)
+    rp := addr_base(g, ap)
+    ret rx != rp and root_kind(g, rx) != 0 and root_kind(g, rp) != 0
+end
+
+func slp_clear(g &: Ng, s &: Slp, run: Vector<int>, lo: int, hi: int): bool:
+    mut i := g.i_next[run[0]]
+    each r in run:
+        if ordof(s, r) == lo:
+            i = g.i_next[r]
+        end
+    end
+    until i >= 0 and ordof(s, i) < hi:
+        op := g.i_op[i]
+        if op == OP_CALL or op == OP_RMW or op == OP_CMPXCHG or op == OP_FENCE:
+            ret false
+        end
+        if op == OP_LOAD or op == OP_STORE:
+            if (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                ret false
+            end
+            mut mine := false
+            each r2 in run:
+                if r2 == i:
+                    mine = true
+                end
+            end
+            if not mine:
+                each r3 in run:
+                    if not slp_apart(g, s, i, r3):
+                        ret false
+                    end
+                end
+            end
+        end
+        i = g.i_next[i]
+    end
+    ret true
+end
+
 func new_node(s &: Slp, kind: int, lanes_from: Vector<int>, l0: int): int:
     id := s.nkind.Len()
     s.nkind.Push(kind)
@@ -87,6 +161,17 @@ func lane_def(g &: Ng, v: int): int:
         ret -1
     end
     ret g.v_def[v]
+end
+
+func lane_val(g &: Ng, s &: Slp, v: int): int:
+    if v < 0 or not g.slp_late or g.off_vpidx or g.v_kind[v] != VK_FLT:
+        ret v
+    end
+    key := "f" + g.v_ty[v] + "," + g.v_i[v]
+    if not s.keys.Has(key):
+        s.keys.Put(key, v)
+    end
+    ret s.keys.Get(key)
 end
 
 func slp_check(g &: Ng, s &: Slp, src: Vector<int>, l0: int): int:
@@ -132,8 +217,8 @@ func slp_check(g &: Ng, s &: Slp, src: Vector<int>, l0: int): int:
         mut bb := Vector {} as Vector<int>
         repeat w in q4:
             dq2 := lane_def(g, src[l0 + q4])
-            aa.Push(g.i_a[dq2])
-            bb.Push(g.i_b[dq2])
+            aa.Push(lane_val(g, s, g.i_a[dq2]))
+            bb.Push(lane_val(g, s, g.i_b[dq2]))
         end
         if op == OP_FADD or op == OP_FMUL:
             mut bc := -1
@@ -184,7 +269,7 @@ func slp_check(g &: Ng, s &: Slp, src: Vector<int>, l0: int): int:
             repeat w in q7:
                 dq3 := lane_def(g, src[l0 + q7])
                 pv := phi_val_for(g, dq3, pb)
-                inc.Push(pv)
+                inc.Push(lane_val(g, s, pv))
             end
             mut bad := false
             each x in inc:
@@ -215,7 +300,7 @@ func slp_check(g &: Ng, s &: Slp, src: Vector<int>, l0: int): int:
     if op == OP_LOAD:
         es := tsize(g, s.ety) as i64
         mut off0 := 0 as i64
-        base0 := addr_base(g, g.i_a[d0], off0)
+        base0 := addr_base(g, s, g.i_a[d0], off0)
         mut lo := 2147483647
         mut hi := -1
         repeat w in q8:
@@ -224,7 +309,7 @@ func slp_check(g &: Ng, s &: Slp, src: Vector<int>, l0: int): int:
                 ret -1
             end
             mut offq := 0 as i64
-            bq := addr_base(g, g.i_a[dq4], offq)
+            bq := addr_base(g, s, g.i_a[dq4], offq)
             if bq != base0 or offq != off0 + (q8 as i64) * es:
                 ret -1
             end
@@ -338,6 +423,7 @@ func slp_emit(g &: Ng, s &: Slp, n: int): int:
         g.i_a[li] = g.i_a[d1]
         r3 := new_res(g, li)
         ins_before(g, last, li)
+        put_ord(s, li, ordof(s, last))
         s.vmemo.Put(kk, r3)
         ret r3
     end
@@ -372,13 +458,50 @@ func slp_reset(s &: Slp):
     s.opnodes.Clear()
 end
 
+func two_loads(g &: Ng, vals: Vector<int>): bool:
+    a := lane_def(g, vals[0])
+    b := lane_def(g, vals[1])
+    ret a >= 0 and b >= 0 and a != b and g.i_op[a] == OP_LOAD and g.i_op[b] == OP_LOAD and
+        g.i_blk[a] == g.i_blk[b] and g.v_ty[vals[0]] == T_F64
+end
+
+func store_vec(g &: Ng, s &: Slp, stores: Vector<int>, before: int, vec: int):
+    mut last := stores[0]
+    each st in stores:
+        if ordof(s, st) > ordof(s, last):
+            last = st
+        end
+    end
+    if before >= 0:
+        ins_before(g, last, before)
+    end
+    vs := ins_new(g, OP_STORE, T_VOID)
+    g.i_a[vs] = vec
+    g.i_b[vs] = g.i_b[stores[0]]
+    g.i_x[vs] = s.vty
+    ins_before(g, last, vs)
+    put_ord(s, vs, ordof(s, last))
+    each st2 in stores:
+        ins_unlink(g, st2)
+    end
+    count_uses(g)
+end
+
 func try_seed(g &: Ng, s &: Slp, stores: Vector<int>): bool:
     w := s.w
     mut vals := Vector {} as Vector<int>
     each st in stores:
-        vals.Push(g.i_a[st])
+        vals.Push(lane_val(g, s, g.i_a[st]))
     end
     root := slp_check(g, s, vals, 0)
+    if root < 0 and w == 2 and g.slp_late and not g.off_vtwin and two_loads(g, vals):
+        pi := ins_new(g, OP_VPAIR, s.vty)
+        g.i_a[pi] = vals[0]
+        g.i_b[pi] = vals[1]
+        store_vec(g, s, stores, pi, new_res(g, pi))
+        vals.Free()
+        ret true
+    end
     if root < 0 or s.nkind[root] == SLP_BCAST:
         if dump_wanted(g):
             printerrln "slp: seed rejected by shape, root " + root
@@ -412,22 +535,7 @@ func try_seed(g &: Ng, s &: Slp, stores: Vector<int>): bool:
             end
         end
     end
-    vec := slp_emit(g, s, root)
-    mut last := stores[0]
-    each st2 in stores:
-        if ordof(s, st2) > ordof(s, last):
-            last = st2
-        end
-    end
-    vs := ins_new(g, OP_STORE, T_VOID)
-    g.i_a[vs] = vec
-    g.i_b[vs] = g.i_b[stores[0]]
-    g.i_x[vs] = s.vty
-    ins_before(g, last, vs)
-    each st3 in stores:
-        ins_unlink(g, st3)
-    end
-    count_uses(g)
+    store_vec(g, s, stores, -1, slp_emit(g, s, root))
     vals.Free()
     ret true
 end
@@ -451,7 +559,7 @@ func slp_block(g &: Ng, s &: Slp, b: int, ety: int, wide: bool): bool:
             v := g.i_a[i]
             if v >= 0 and g.v_ty[v] == ety:
                 mut off := 0 as i64
-                bs := addr_base(g, g.i_b[i], off)
+                bs := addr_base(g, s, g.i_b[i], off)
                 sts.Push(i)
                 bases.Push(bs)
                 offs.Push(off)
@@ -493,8 +601,11 @@ func slp_block(g &: Ng, s &: Slp, b: int, ety: int, wide: bool): bool:
                 if ordof(s, st) < lo: lo = ordof(s, st) end
                 if ordof(s, st) > hi: hi = ordof(s, st) end
             end
-            if not mem_between(g, s, b, lo, hi, true):
-                mut other := false
+            mut clear := false
+            if g.slp_late and not g.off_vtwin:
+                clear = slp_clear(g, s, run, lo, hi)
+            else:
+                clear = not mem_between(g, s, b, lo, hi, true)
                 mut j := g.b_first[b]
                 until j >= 0:
                     o := ordof(s, j)
@@ -506,17 +617,17 @@ func slp_block(g &: Ng, s &: Slp, b: int, ety: int, wide: bool): bool:
                             end
                         end
                         if not inrun:
-                            other = true
+                            clear = false
                         end
                     end
                     j = g.i_next[j]
                 end
-                if not other and try_seed(g, s, run):
-                    each ri in runix:
-                        used[ri] = true
-                    end
-                    changed = true
+            end
+            if clear and try_seed(g, s, run):
+                each ri in runix:
+                    used[ri] = true
                 end
+                changed = true
             end
         end
         run.Free()
@@ -529,9 +640,7 @@ func slp_block(g &: Ng, s &: Slp, b: int, ety: int, wide: bool): bool:
     ret changed
 end
 
-func slp(g &: Ng): bool:
-    mut s := Slp {}
-    count_uses(g)
+func slp_order(g &: Ng, s &: Slp):
     repeat g.i_op.Len():
         s.ord.Push(-1)
     end
@@ -544,6 +653,85 @@ func slp(g &: Ng): bool:
             i = g.i_next[i]
         end
     end
+end
+
+func const_store(g &: Ng, i: int): bool:
+    if g.i_op[i] != OP_STORE or (g.i_f[i] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+        ret false
+    end
+    v := g.i_a[i]
+    ret v >= 0 and g.v_kind[v] == VK_INT and g.v_ty[v] == T_I32
+end
+
+func const_duo(g &: Ng, s &: Slp, i: int): bool:
+    mut run := Vector {} as Vector<int>
+    mut off := 0 as i64
+    key := addr_base(g, s, g.i_b[i], off)
+    mut j := g.i_next[i]
+    mut n := 0
+    mut done := false
+    until j >= 0 and n < 24 and not done:
+        if const_store(g, j):
+            mut offj := 0 as i64
+            keyj := addr_base(g, s, g.i_b[j], offj)
+            if keyj == key and (offj == off + (4 as i64) or offj == off - (4 as i64)):
+                run.Clear()
+                run.Push(i)
+                run.Push(j)
+                if slp_clear(g, s, run, ordof(s, i), ordof(s, j)):
+                    low := offj > off ? i : j
+                    high := offj > off ? j : i
+                    both := (g.v_i[g.i_a[low]] & (0xFFFFFFFF as i64)) | (g.v_i[g.i_a[high]] << (32 as i64))
+                    ns := ins_new(g, OP_STORE, T_VOID)
+                    g.i_a[ns] = const_int(g, T_I64, both)
+                    g.i_b[ns] = g.i_b[low]
+                    ins_before(g, j, ns)
+                    put_ord(s, ns, ordof(s, j))
+                    ins_unlink(g, i)
+                    ins_unlink(g, j)
+                    done = true
+                end
+            end
+        end
+        j = g.i_next[j]
+        n++
+    end
+    run.Free()
+    ret done
+end
+
+func const_duos(g &: Ng):
+    mut s := Slp {}
+    slp_order(g, s)
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            before := g.i_prev[i]
+            if const_store(g, i) and const_duo(g, s, i):
+                i = before >= 0 ? g.i_next[before] : g.b_first[b]
+            else:
+                i = g.i_next[i]
+            end
+        end
+    end
+    s.ord.Free()
+end
+
+func late_groups(g &: Ng):
+    g.slp_late = true
+    if not g.off_slp and slp(g):
+        dce(g)
+    end
+    if not g.off_kduo:
+        const_duos(g)
+    end
+    g.slp_late = false
+end
+
+func slp(g &: Ng): bool:
+    mut s := Slp {}
+    count_uses(g)
+    slp_order(g, s)
     mut changed := false
     wide := g.avx2 and not g.off_avx2 and not g.off_ypack and g.arch == NG_ARCH_X64
     each b2 in g.b_rpo:

@@ -150,6 +150,48 @@ models idx sqlite "    pub other: int? = null" "    pub n: int = 0"
 diff_run drop idx --allow-drop
 show idx/migrations/002_drop.sql idx/migrations/002_drop.down.sql
 
+echo "== time"
+stamp() {
+    mkdir -p "$1/models"
+    printf '[db]\ndialect = "%s"\n' "$2" >"$1/salam.toml"
+    printf 'include models "models/all.salam"\n\nfunc main:\n    a := models.Event {}\n    println a.id\nend\n' >"$1/main.salam"
+    printf 'package models\n\nimport time\n\npub struct Event:\n    table = "events"\n    pub id: int = 0\n%s\nend\n' "$3" >"$1/models/all.salam"
+}
+
+for dialect in sqlite postgres mysql; do
+    echo "== time $dialect"
+    d="time_$dialect"
+    stamp "$d" "$dialect" "    pub at: time.DateTime = time.DateTime {}"
+    diff_run init "$d"
+    show "$d"/migrations/001_init.sql
+    stamp "$d" "$dialect" "    pub at: time.DateTime = time.DateTime {}${nl}    pub ends: time.DateTime? = null"
+    diff_run ends "$d"
+    show "$d"/migrations/002_ends.sql
+    stamp "$d" "$dialect" "    pub at: time.DateTime = time.DateTime {}${nl}    pub ends: time.DateTime? = null${nl}    pub seen: time.DateTime = time.DateTime {}"
+    diff_run seen "$d"
+    stamp "$d" "$dialect" "    pub at: i64 = 0${nl}    pub ends: time.DateTime? = null"
+    diff_run number "$d"
+done
+
+echo "== blob"
+for dialect in sqlite postgres mysql; do
+    echo "== blob $dialect"
+    d="blob_$dialect"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>"
+    diff_run init "$d"
+    show "$d"/migrations/001_init.sql
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null"
+    diff_run thumb "$d"
+    show "$d"/migrations/002_thumb.sql
+    diff_run again "$d"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null${nl}    pub seen: Vector<u8>"
+    diff_run seen "$d"
+    stamp "$d" "$dialect" "    pub data: str? = null${nl}    pub thumb: Vector<u8>? = null"
+    diff_run text "$d"
+    stamp "$d" "$dialect" "    pub data: Vector<u8>${nl}    pub thumb: Vector<u8>? = null${nl}    unique(data)"
+    diff_run unique "$d"
+done
+
 echo "== new"
 mkdir -p made
 cd made || exit 1

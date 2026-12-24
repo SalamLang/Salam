@@ -1,0 +1,100 @@
+package nativelink
+
+func gc_image_on(l &: Nl): bool:
+    ret l.gc_funcs and icf_arch(l) and (l.pe or l.macho)
+end
+
+func gc_unwind_target(l &: Nl, s: int): int:
+    at := (l.pe ? 0 : 8) as i64
+    r0 := l.s_rel0[s]
+    repeat l.s_nrel[s] in k:
+        if l.r_off[r0 + k] == at:
+            ret sym_sec(l, l.r_sym[r0 + k])
+        end
+    end
+    ret -1
+end
+
+func gc_reach(l &: Nl, os: int, loose &: Vector<bool>, wl &: Vector<int>):
+    t := sym_sec(l, os)
+    if t >= 0 and loose[t]:
+        loose[t] = false
+        wl.Push(t)
+    end
+end
+
+func gc_image(l &: Nl):
+    if not gc_image_on(l):
+        ret
+    end
+    mut loose := Vector {} as Vector<bool>
+    defer loose.Free()
+    mut unwind := Vector {} as Vector<int>
+    defer unwind.Free()
+    mut wl := Vector {} as Vector<int>
+    defer wl.Free()
+    repeat l.s_obj.Len():
+        loose.Push(false)
+    end
+    repeat l.sp_first.Len() in s:
+        if l.sp_first[s] < 0 or not l.sp_code[s]:
+            continue
+        end
+        text := icf_text(l, s)
+        repeat l.sp_count[s] in k:
+            piece := l.pc_sec[l.sp_first[s] + k]
+            if text:
+                loose[piece] = true
+            else l.pe or l.eh_cie.Has(piece):
+                unwind.Push(piece)
+            end
+        end
+    end
+    mut names := HashMap {} as HashMap<int, bool>
+    defer names.Free()
+    each nm in l.sl_undef:
+        names.Put(nm, true)
+    end
+    repeat l.g_name.Len() in g:
+        other := l.g_alias[g] >= 0 ? sym_sec(l, l.g_alias[g]) : -1
+        if other >= 0:
+            loose[other] = false
+        end
+        sec := l.g_sec[g]
+        if l.g_state[g] == SY_DEF and sec >= 0 and loose[sec] and
+            (l.expd.Has(g) or names.Has(l.g_name[g]) or icf_keep(l, g, names)):
+            loose[sec] = false
+        end
+    end
+    mut waits := HashMap {} as HashMap<int, bool>
+    defer waits.Free()
+    each u in unwind:
+        waits.Put(u, true)
+    end
+    repeat l.s_obj.Len() in s2:
+        if not loose[s2] and not l.s_drop[s2] and not waits.Has(s2):
+            wl.Push(s2)
+        end
+    end
+    until wl.Len() > 0:
+        cur := wl.Pop()
+        r0 := l.s_rel0[cur]
+        repeat l.s_nrel[cur] in k2:
+            gc_reach(l, l.r_sym[r0 + k2], loose, wl)
+            if l.macho and l.r_sub[r0 + k2] >= 0:
+                gc_reach(l, l.r_sub[r0 + k2], loose, wl)
+            end
+        end
+    end
+    repeat l.s_obj.Len() in s3:
+        if loose[s3]:
+            l.s_drop[s3] = true
+        end
+    end
+    each u2 in unwind:
+        t := gc_unwind_target(l, u2)
+        if t >= 0 and l.s_drop[t]:
+            l.s_drop[u2] = true
+        end
+    end
+end

@@ -39,6 +39,17 @@ export SALAM_STD
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-printf 'building salam-mcp with %s\n' "$salam" >&2
-(cd "$scratch" && "$salam" build "$root/tools/mcp/main.salam" --output="$out" --log-level=error) >&2
+build_with() {
+    printf 'building salam-mcp with %s\n' "$1" >&2
+    (cd "$scratch" && "$1" build "$root/tools/mcp/main.salam" --output="$out" --log-level=error) >&2
+}
+
+if ! build_with "$salam"; then
+    fallback=$(command -v salam 2>/dev/null || true)
+    if [ -n "${SALAM:-}" ] || [ -z "$fallback" ] || [ "$fallback" = "$salam" ]; then
+        exit 1
+    fi
+    printf '%s could not build salam-mcp; trying %s\n' "$salam" "$fallback" >&2
+    build_with "$fallback"
+fi
 printf 'built %s\n' "$out" >&2

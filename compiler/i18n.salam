@@ -35,6 +35,8 @@ mut g_val_fuzzy := HashMap {} as HashMap<str, int>
 mut g_val_memo_len := 0
 mut g_val_memo_lang := ""
 
+mut g_msg_at := HashMap {} as HashMap<str, int>
+
 mut g_written := HashMap {} as HashMap<str, str>
 mut g_written_norm := Vector {} as Vector<str>
 
@@ -784,6 +786,7 @@ k_msg_en := [
     "salam: 'deps' takes no arguments ('%s')",
     "salam: 'remove' needs a package, for example: salam remove github.com/owner/repo",
     "salam: no salam.toml here or in a parent folder; run 'salam init' first",
+    "salam init: --db=%s is not supported; use sqlite or none",
     "salam: unknown package '%s'; a package outside the standard library is named by its repository, for example github.com/owner/repo",
     "updated %s %s -> %s",
     "building the native library '%s' from source (only the first build does this)",
@@ -945,6 +948,7 @@ k_msg_en := [
     "'migrations/%s' is not named like 001_name.sql",
     "column '%s' of table '%s' is in no migration; add it with a migration",
     "column '%s' is %s, which cannot hold field '%s' (%s)",
+    "column '%s' has a default that stores text, and a time is read as a number",
     "field '%s' is optional, but column '%s' is NOT NULL",
     "field '%s' is not optional, but column '%s' allows NULL",
     "key field '%s' is numbered by the database, but its column is not",
@@ -970,6 +974,9 @@ k_msg_en := [
     "'%s' does not fit the type of the key field",
     "struct '%s' has no field 'id'; name its key with 'key(...)', or write 'key()' for a table without one",
     "key field '%s' cannot be optional",
+    "key field '%s' cannot be a time",
+    "key field '%s' cannot be bytes",
+    "MySQL cannot index bytes; remove field '%s' from 'unique' and 'index'",
     `key field '%s' has the default "", which could be stored; remove the default or name a maker, as in key(%s, "uuid7")`,
     "'references' needs a stored struct with a key, and '%s' is not one",
     "the key of '%s' has %s field(s), but 'references' names %s",
@@ -1112,10 +1119,18 @@ k_msg_en := [
     "free the old value first with mem.Free(x.field as void*), then assign the new one",
     "'%s' holds structs whose heap strings are never freed",
     "%s is raw memory access, which strict mode cannot prove safe",
+    "the text in '%s' is freed by hand, which strict mode cannot prove safe",
+    "remove every 'mem.Free' of '%s': the compiler frees new text itself",
     "use a Vector, a HashMap or an index; when raw access is needed, put it in a small function marked '@trusted \"reason\"'",
     "this pointer comes from a place the compiler cannot follow, so it may be null or already freed",
     "take the reference with '.Ref(i)' where it is used, or keep an index instead of a pointer",
     "'%s' may change or free what '%s' points into, and '%s' is still used after it",
+    "this line may change or free what '%s' points into, and '%s' is still used after it",
+    "this line may change or free memory that is still used after it",
+    "the value after 'catch' is made even when nothing is thrown, and then nobody frees it",
+    "use an empty value here, or make it in the 'catch' part of a 'try:' block",
+    "'%s' is stored twice here, so two values own the same memory",
+    "store '%s.Copy()' in one of the two places",
     "finish using the reference first, take it again after this line, or copy the value",
     "return or store the value itself, an index, or a '.Copy()'",
     "a reference is captured by a lambda, which may run after the storage is gone",
@@ -1146,6 +1161,11 @@ k_msg_en := [
     "salam: --no-overflow-trap cannot be used with --ownership=strict, whose index proofs need the traps",
     "the memory of '%s' is not freed on every way out of this function",
     "add 'defer %s.Free()' after the declaration, or return or store the value",
+    "add 'defer compress.BufFree(%s)' after the declaration, or return or store the value",
+    "free every element first: loop over the indexes, put '%s.Get(i)' in a 'mut' local and give it to 'compress.BufFree'; or return or store the container",
+    "free every element first: in 'each _, x in %s', put 'x' in a 'mut' local and give it to 'compress.BufFree'; or return or store the container",
+    "building '%s' from its parts",
+    "changing the field '%s' of '%s'",
     "the elements of '%s' own memory that is not freed on every way out of this function",
     "free every element first, for example 'each x in %s: x.Free() end', or return or store the container",
     "the memory '%s' holds is lost when a new value replaces it",
@@ -1158,6 +1178,8 @@ k_msg_en := [
     "a copy of an element of '%s' is freed or changed here, and '%s' still holds the old memory",
     "store '.Copy()' of the element, or remove it from '%s' in the next statement",
     "change it in place with '%s.Ref(i)', put it back with Set or Put, or free '%s' right after",
+    "this 'ret' gives back new text, but another one gives back text that may not be new, so nobody frees this one",
+    "make every 'ret' of the function give back new text, for example 'ret name + \"\"'",
     "the new text made here is never freed",
     "keep it in a variable of its own and only read that variable, then the compiler frees it; for several texts, use a Vector and call FreeAll() on it",
     "the new text that '%s' gets here is never freed",
@@ -1835,6 +1857,25 @@ k_msg_en := [
     "a 'message' alone checks nothing; add length, range, format, pattern, values or a check",
     "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak",
     "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run",
+    "'%s' owns its texts, but one of them is handed out, so nobody frees the others",
+    "this list",
+    "keep or return a copy there: str.Clone() for a text, Copy() for a list or a map",
+    "return new text on every path: put a str.Clone() around the literal or the borrowed text",
+    "the compiler cannot show that everything this call can run returns new text, so nobody can free the result",
+    "a function that this call can run keeps or returns this new value, so nobody can free it",
+    "the memory of the value that is made here is never freed",
+    "keep the value in a local first, and pass the local to the call",
+    "keep the structs in a list and put their index into the map, because the compiler does not free the texts of structs in a map",
+    "fill a local list and let the compiler free it, or free the texts in a small @trusted function: with FreeAll() for a list of texts, or field by field for structs",
+    "'%s' holds texts of its own, but Free() releases only the container, so the texts are never freed",
+    "'%s' gets new text on some paths and borrowed text on others, so nobody can free it",
+    "put a str.Clone() of the borrowed text into the struct where it is built",
+    "this struct",
+    "copy a text that has to outlive the struct with str.Clone(), pass the struct to a function that only reads it, give a struct that is built inside a call its own local first, or store or return the struct",
+    "'%s' holds new text, and the compiler cannot show that it is only read, so the text is never freed",
+    "the compiler frees a local list of structs with its texts when every Push() builds the struct in place from new text or literals, and the list is only read: leave out Free(), put a str.Clone() of borrowed text into the struct, and copy a text that has to outlive the list",
+    "'%s' holds structs with texts of their own, but only the backing array is freed, so the texts are never freed",
+    "the compiler frees a local map with its texts when the map is only filled with Put() and read: leave out Free(), Remove() and Clear(), put a str.Clone() of literals and borrowed text into it, and copy a text that has to outlive the map",
     "'%s' owns the pieces of a split, but a piece is handed out, so only the backing array is freed here and the other pieces leak",
     "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run",
     "a middleware hook has a fixed signature; see the middleware section of docs/design/API_SHAPE.md",
@@ -2894,6 +2935,7 @@ k_msg_fa := [
     "salam: 'deps' ورودی نمی‌گیرد ('%s')",
     "salam: 'remove' یک بسته می‌خواهد، برای نمونه: salam remove github.com/owner/repo",
     "salam: نه این‌جا و نه در پوشه‌های بالاتر salam.toml نیست؛ نخست 'salam init' را اجرا کنید",
+    "salam init: --db=%s پشتیبانی نمی‌شود؛ sqlite یا none را به کار ببرید",
     "salam: بسته‌ی ناشناخته‌ی '%s'؛ بسته‌ای که در کتابخانه‌ی استاندارد نیست با مخزنش نام برده می‌شود، برای نمونه github.com/owner/repo",
     "%s از %s به %s به‌روز شد",
     "ساختن کتابخانه‌ی بومی '%s' از کد منبع (فقط نخستین ساخت این کار را می‌کند)",
@@ -3056,6 +3098,7 @@ k_msg_fa := [
     "نام 'migrations/%s' مانند 001_name.sql نیست",
     "ستون '%s' از جدول '%s' در هیچ مهاجرتی نیست؛ آن را با یک مهاجرت بیفزایید",
     "ستون '%s' از گونه‌ی %s است و نمی‌تواند فیلد '%s' (%s) را نگه دارد",
+    "ستون '%s' پیش‌فرضی دارد که متن ذخیره می‌کند، ولی زمان به‌صورت عدد خوانده می‌شود",
     "فیلد '%s' اختیاری است، ولی ستون '%s' از نوع NOT NULL است",
     "فیلد '%s' اختیاری نیست، ولی ستون '%s' مقدار NULL می‌پذیرد",
     "فیلد کلید '%s' را پایگاه داده شماره می‌زند، ولی ستونش چنین نیست",
@@ -3081,6 +3124,9 @@ k_msg_fa := [
     "'%s' با گونه‌ی فیلد کلید سازگار نیست",
     "ساختار '%s' فیلد 'id' ندارد؛ کلیدش را با 'کلید(...)' نام ببرید، یا برای جدول بی‌کلید 'کلید()' بنویسید",
     "فیلد کلید '%s' نمی‌تواند اختیاری باشد",
+    "فیلد کلید '%s' نمی‌تواند زمان باشد",
+    "فیلد کلید '%s' نمی‌تواند داده خام باشد",
+    "MySQL نمی‌تواند روی داده خام نمایه بسازد؛ فیلد '%s' را از 'یکتا' و 'نمایه' بردارید",
     `فیلد کلید '%s' پیش‌فرض "" دارد که ممکن است ذخیره شود؛ پیش‌فرض را بردارید یا سازنده‌ای نام ببرید، مانند کلید(%s, "uuid7")`,
     "'ارجاع' ساختار ذخیره‌شونده‌ی دارای کلید می‌خواهد و '%s' چنین نیست",
     "کلید '%s' دارای %s فیلد است، ولی 'ارجاع' %s فیلد نام برده است",
@@ -3220,10 +3266,18 @@ k_msg_fa := [
     "اول مقدار قبلی را با mem.Free(x.field as void*) آزاد کنید و سپس مقدار تازه را بدهید",
     "«%s» ساختارهایی نگه می‌دارد که رشته‌های هیپ‌شان هرگز آزاد نمی‌شود",
     "%s دسترسی خام به حافظه است و حالت سخت‌گیر نمی‌تواند امن بودنش را ثابت کند",
+    "متن '%s' دستی آزاد می‌شود و حالت سخت‌گیر نمی‌تواند امن بودنش را ثابت کند",
+    "هر 'حافظه.آزادسازی' برای '%s' را بردارید: کامپایلر متن تازه را خودش آزاد می‌کند",
     "بردار، نگاشت یا اندیس به کار ببرید؛ اگر دسترسی خام لازم است آن را در تابعی کوچک با نشانگر '@مورد‌اعتماد \"دلیل\"' بگذارید",
     "این اشاره‌گر از جایی می‌آید که کامپایلر نمی‌تواند دنبالش کند، پس شاید پوچ یا از پیش آزاد شده باشد",
     "ارجاع را با '.ارجاع(i)' همان جا که به کار می‌رود بگیرید، یا به جای اشاره‌گر یک اندیس نگه دارید",
     "این خط شاید '%s' را که '%s' به درون آن اشاره دارد تغییر دهد یا آزاد کند، در حالی که '%s' پس از آن هنوز به کار می‌رود",
+    "این خط شاید حافظه‌ای را که '%s' به آن اشاره دارد تغییر دهد یا آزاد کند، در حالی که '%s' پس از آن هنوز به کار می‌رود",
+    "این خط شاید حافظه‌ای را تغییر دهد یا آزاد کند که پس از آن هنوز به کار می‌رود",
+    "مقدار پس از 'گرفتن خطا' حتی وقتی خطایی پرتاب نشود ساخته می‌شود و آن‌گاه کسی آن را آزاد نمی‌کند",
+    "این‌جا مقداری خالی به کار ببرید، یا آن را در بخش 'گرفتن خطا' از یک بلوک 'تلاش:' بسازید",
+    "'%s' این‌جا دو بار نگه داشته می‌شود، پس دو مقدار صاحب یک حافظه‌اند",
+    "در یکی از دو جا '%s.رونوشت()' را نگه دارید",
     "نخست کار با ارجاع را تمام کنید، یا پس از این خط دوباره آن را بگیرید، یا از مقدار رونوشت بگیرید",
     "خود مقدار، یک اندیس یا یک '.رونوشت()' را برگردانید یا نگه دارید",
     "یک لامبدا این ارجاع را در بر گرفته و شاید پس از از بین رفتن حافظه اجرا شود",
@@ -3254,6 +3308,11 @@ k_msg_fa := [
     "salam: --no-overflow-trap را نمی‌توان با --ownership=strict به کار برد، چون اثبات اندیس‌ها به این بررسی نیاز دارد",
     "حافظه‌ی '%s' در همه‌ی راه‌های خروج از این تابع آزاد نمی‌شود",
     "پس از تعریف بنویسید 'دیرکن %s.آزادسازی()'، یا مقدار را برگردانید یا ذخیره کنید",
+    "پس از تعریف بنویسید 'دیرکن فشرده سازی.آزادسازی بافر(%s)'، یا مقدار را برگردانید یا ذخیره کنید",
+    "نخست همه عضوها را آزاد کنید: روی اندیس‌ها تکرار کنید، '%s.دریافت(i)' را در یک متغیر 'ناپایا' بگذارید و به 'فشرده سازی.آزادسازی بافر' بدهید؛ یا ظرف را برگردانید یا ذخیره کنید",
+    "نخست همه عضوها را آزاد کنید: در 'هر _، x در %s'، 'x' را در یک متغیر 'ناپایا' بگذارید و به 'فشرده سازی.آزادسازی بافر' بدهید؛ یا ظرف را برگردانید یا ذخیره کنید",
+    "ساختن '%s' از بخش‌هایش",
+    "تغییر بخش '%s' از '%s'",
     "عنصرهای '%s' حافظه‌ای دارند که در همه‌ی راه‌های خروج از این تابع آزاد نمی‌شود",
     "نخست هر عنصر را آزاد کنید، برای نمونه 'هر x در %s: x.آزادسازی() پایان'، یا ظرف را برگردانید یا ذخیره کنید",
     "حافظه‌ای که '%s' نگه می‌دارد با جایگزین شدن مقدار تازه گم می‌شود",
@@ -3266,6 +3325,8 @@ k_msg_fa := [
     "رونوشت یک عضو '%s' اینجا آزاد یا دگرگون می‌شود و '%s' هنوز حافظه‌ی کهنه را در اختیار دارد",
     "رونوشت عضو را با '.Copy()' ذخیره کنید، یا در دستور بعدی آن را از '%s' بردارید",
     "آن را در جای خود با '%s.Ref(i)' تغییر دهید، با Set یا Put بازگردانید، یا بی‌درنگ '%s' را آزاد کنید",
+    "این 'برگشت' متن تازه برمی‌گرداند، ولی یکی دیگر متنی برمی‌گرداند که شاید تازه نباشد، پس کسی این یکی را آزاد نمی‌کند",
+    "کاری کنید که همه‌ی 'برگشت'های تابع متن تازه برگردانند، برای نمونه 'برگشت نام + \"\"'",
     "متن تازه‌ای که این‌جا ساخته می‌شود هیچ‌گاه آزاد نمی‌شود",
     "آن را در متغیری جدا نگه دارید و آن متغیر را فقط بخوانید، آن‌گاه کامپایلر آن را آزاد می‌کند؛ برای چند متن، یک وکتور به کار ببرید و FreeAll() را روی آن صدا بزنید",
     "متن تازه‌ای که '%s' این‌جا می‌گیرد هیچ‌گاه آزاد نمی‌شود",
@@ -3943,6 +4004,25 @@ k_msg_fa := [
     "'پیام' به تنهایی چیزی را بررسی نمی‌کند؛ طول، بازه، قالب، الگو، مقادیر یا یک بررسی اضافه کنید",
     "'%s' عناصر مالکیتی در خود نگه می‌دارد و هرگز آزاد یا واگذار نمی‌شود، پس کانتینر و عناصرش نشت می‌کنند",
     "عناصری را که نگه می‌دارید با str.Clone() رونوشت کنید و FreeAll() را روی کانتینر صدا بزنید، کانتینر را برگردانید یا ذخیره کنید، یا اگر قرار است تا پایان اجرا زنده بماند تابع را با @leak نشانه‌گذاری کنید",
+    "'%s' متن‌هایش را در اختیار دارد، اما یکی از آن‌ها بیرون داده می‌شود، پس کسی بقیه را آزاد نمی‌کند",
+    "این فهرست",
+    "همان جا یک رونوشت نگه دارید یا برگردانید: str.Clone() برای متن، Copy() برای فهرست یا نگاشت",
+    "در همهٔ مسیرها متن تازه برگردانید: متن ثابت یا متن امانتی را در str.Clone() بگذارید",
+    "کامپایلر نمی‌تواند نشان دهد که همهٔ تابع‌هایی که این فراخوانی می‌تواند اجرا کند متن تازه برمی‌گردانند، پس کسی نمی‌تواند نتیجه را آزاد کند",
+    "تابعی که این فراخوانی می‌تواند اجرا کند این مقدار تازه را نگه می‌دارد یا برمی‌گرداند، پس کسی نمی‌تواند آن را آزاد کند",
+    "حافظهٔ مقداری که این‌جا ساخته می‌شود هرگز آزاد نمی‌شود",
+    "مقدار را اول در یک متغیر محلی بگذارید و همان متغیر را به فراخوانی بدهید",
+    "ساختارها را در یک فهرست نگه دارید و شمارهٔ آن‌ها را در نگاشت بگذارید، چون کامپایلر متن‌های ساختارهای درون نگاشت را آزاد نمی‌کند",
+    "یک فهرست محلی را پر کنید و آزادسازی را به کامپایلر بسپارید، یا متن‌ها را در یک تابع کوچک @trusted آزاد کنید: با FreeAll() برای فهرستی از متن‌ها، یا فیلد به فیلد برای ساختارها",
+    "'%s' متن‌هایی از آن خود دارد، ولی Free() فقط خود ظرف را آزاد می‌کند و متن‌ها هرگز آزاد نمی‌شوند",
+    "'%s' در برخی مسیرها متن تازه و در برخی دیگر متن قرضی می‌گیرد، پس کسی نمی‌تواند آن را آزاد کند",
+    "در جایی که ساختار ساخته می‌شود از متن قرضی یک str.Clone() بگذارید",
+    "این ساختار",
+    "از متنی که باید بیشتر از ساختار بماند با str.Clone() رونوشت بگیرید، ساختار را به تابعی بدهید که فقط آن را می‌خواند، ساختاری را که درون یک فراخوانی ساخته می‌شود نخست در یک متغیر محلی بگذارید، یا ساختار را ذخیره کنید یا برگردانید",
+    "'%s' متن تازه‌ای دارد و کامپایلر نمی‌تواند نشان دهد که فقط خوانده می‌شود، پس این متن هرگز آزاد نمی‌شود",
+    "کامپایلر یک فهرست محلی از ساختارها را همراه متن‌هایش آزاد می‌کند، اگر هر Push() ساختار را همان‌جا از متن تازه یا متن ثابت بسازد و فهرست فقط خوانده شود: Free() را بردارید، از متن قرضی یک str.Clone() در ساختار بگذارید و از متنی که باید بیشتر از فهرست بماند رونوشت بگیرید",
+    "'%s' ساختارهایی دارد که متن‌های خودشان را دارند، ولی فقط آرایهٔ زیرین آزاد می‌شود و متن‌ها هرگز آزاد نمی‌شوند",
+    "کامپایلر یک نگاشت محلی را همراه متن‌هایش آزاد می‌کند، اگر نگاشت فقط با Put() پر و پس از آن خوانده شود: Free()، Remove() و Clear() را بردارید، از متن‌های ثابت و قرضی یک str.Clone() در آن بگذارید و از متنی که باید بیشتر از نگاشت بماند رونوشت بگیرید",
     "'%s' تکه‌های یک تقسیم را در اختیار دارد، اما یکی از تکه‌ها بیرون داده می‌شود، پس اینجا فقط آرایه‌ی پشتیبان آزاد می‌شود و تکه‌های دیگر نشت می‌کنند",
     "تکه‌ای را که نگه می‌دارید با str.Clone() رونوشت کنید و FreeAll() را روی کانتینر صدا بزنید، تکه‌های دیگر را خودتان آزاد کنید، یا اگر قرار است تا پایان اجرا زنده بماند تابع را با @leak نشانه‌گذاری کنید",
     "تابع های میان افزار امضای ثابتی دارند؛ بخش میان افزار در docs/design/API_SHAPE.md را ببینید",
@@ -4266,15 +4346,14 @@ func words_equal_loose(a: str, b: str): bool:
 end
 
 func msg_index(msgid: str): int:
-    n := len(k_msg_en)
-    mut i := 0
-    until i < n:
-        if str.Equals(k_msg_en[i], msgid):
-            ret i
+    if g_msg_at.Size() == 0:
+        repeat len(k_msg_en) in i:
+            if not g_msg_at.Has(k_msg_en[i]):
+                g_msg_at.Put(k_msg_en[i], i)
+            end
         end
-        i++
     end
-    ret -1
+    ret g_msg_at.Has(msgid) ? g_msg_at.Get(msgid) : -1
 end
 
 func type_word_fa(w: str): str:

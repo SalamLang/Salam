@@ -2187,7 +2187,7 @@ In `47_huge_array` 487.5M instructions become 392.5M (LLVM: 435.8M).
 
 On x86-64 only. The vectorizer handles loops whose index goes up by one. `vdown` turns a loop
 such as `mut i := n - 1; until i >= 0: ... i--` into one that goes up over the
-same indexes, then runs the vectorizer on it. When the vectorizer still refuses,
+same indices, then runs the vectorizer on it. When the vectorizer still refuses,
 the loop is put back as it was.
 
 The order of the turns must not be observable. The loop has to be a single block

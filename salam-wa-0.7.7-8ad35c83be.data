@@ -108780,6 +108780,9 @@ end
 "MONGODB-OIDC":
 ret _oidc_login(c, o, f)
 end
+"GSSAPI":
+ret _gss_login(c, o, f)
+end
 end
 _fail(f, "unsupported authentication mechanism: " + mechanism)
 ret false
@@ -112559,6 +112562,427 @@ ret false
 end
 ret true
 end
+package mongodb
+import encoding.bson
+import mem
+import str
+const _GSSAPI := "GSSAPI"
+const _GSS_ROUNDS := 10
+@en "GssStep"
+@fa "گام کربروس"
+pub struct GssStep:
+@en "stage"
+@fa "مرحله"
+pub stage: int = 0
+@en "context"
+@fa "زمینه"
+pub context: size = 0
+@en "token"
+@fa "نشانه"
+pub token: bson.Binary = bson.Binary {}
+@en "service"
+@fa "سرویس"
+pub service: str = ""
+@en "host"
+@fa "میزبان"
+pub host: str = ""
+@en "realm"
+@fa "قلمرو"
+pub realm: str = ""
+@en "user"
+@fa "کاربر"
+pub user: str = ""
+@en "password"
+@fa "گذرواژه"
+pub password: str = ""
+end
+@en "GssReply"
+@fa "پاسخ کربروس"
+pub struct GssReply:
+@en "context"
+@fa "زمینه"
+pub context: size = 0
+@en "output"
+@fa "خروجی"
+pub output: bson.Binary = bson.Binary {}
+@en "complete"
+@fa "کامل"
+pub complete: bool = false
+@en "problem"
+@fa "مشکل"
+pub problem: str = ""
+end
+func _check_gss(o &: _Options, problem &: str):
+if o.user.Len() == 0:
+_complain(problem, "GSSAPI needs a principal name, such as user%40EXAMPLE.COM")
+end
+if o.auth_source != "$external": _complain(problem, "GSSAPI needs authSource=$external") end
+if o.gss.Len() == 0:
+_complain(problem, "GSSAPI needs the db.mongodb.kerberos package: connect with its Connect")
+end
+if o.environment.Len() > 0 or o.token_resource.Len() > 0:
+_complain(problem, "ENVIRONMENT and TOKEN_RESOURCE do not belong to GSSAPI")
+end
+if o.extra_property.Len() > 0:
+_complain(problem, "unsupported GSSAPI property: " + o.extra_property)
+end
+end
+func _gss_login(c: _Conn*, o &: _Options, f &: _Fault): bool:
+if o.gss.Len() == 0:
+_fail(f, "GSSAPI needs the db.mongodb.kerberos package")
+ret false
+end
+talk := o.gss.Get(0)
+mut step := GssStep {
+service = o.service_name.Len() > 0 ? o.service_name : "mongodb",
+host = o.service_host.Len() > 0 ? o.service_host : c[0].host,
+realm = o.service_realm,
+user = o.user,
+password = o.password
+}
+ok := _gss_talk(c, o, talk, step, f)
+if step.context != 0:
+step.stage = 2
+_left := talk(step)
+end
+ret ok
+end
+func _gss_answer(talk: func (GssStep) GssReply, step &: GssStep, f &: _Fault): GssReply:
+answer := talk(step)
+step.context = answer.context
+if answer.problem.Len() > 0:
+_fail(f, "Kerberos: " + answer.problem)
+answer.output.Free()
+end
+ret answer
+end
+func _gss_send(
+c: _Conn*, source: str, command: bson.Doc, answer: GssReply, reply &: bson.Doc, f &: _Fault
+): bool:
+command.Add("payload", answer.output)
+answer.output.Free()
+ret _auth_step(c, source, command, reply, f)
+end
+func _gss_talk(
+c: _Conn*, o &: _Options, talk: func (GssStep) GssReply, step &: GssStep, f &: _Fault
+): bool:
+mut answer := _gss_answer(talk, step, f)
+if answer.problem.Len() > 0: ret false end
+start := bson.New().Add("saslStart", 1).Add("mechanism", _GSSAPI).Add("autoAuthorize", 1)
+mut reply := bson.Doc {}
+defer reply.Free()
+if not _gss_send(c, o.auth_source, start, answer, reply, f): ret false end
+conversation := reply.Get("conversationId").AsInt()
+mut rounds := 0
+until not answer.complete:
+rounds++
+if rounds > _GSS_ROUNDS or reply.Get("done").AsBool():
+_fail(f, "Kerberos: the server ended the login before it was verified")
+ret false
+end
+step.token = reply.Get("payload").AsBinary()
+answer = _gss_answer(talk, step, f)
+step.token.Free()
+step.token = bson.Binary {}
+if answer.problem.Len() > 0: ret false end
+next := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+if not _gss_send(c, o.auth_source, next, answer, reply, f): ret false end
+end
+step.stage = 1
+step.token = reply.Get("payload").AsBinary()
+answer = _gss_answer(talk, step, f)
+step.token.Free()
+step.token = bson.Binary {}
+if answer.problem.Len() > 0: ret false end
+last := bson.New().Add("saslContinue", 1).Add("conversationId", conversation)
+if not _gss_send(c, o.auth_source, last, answer, reply, f): ret false end
+if not reply.Get("done").AsBool():
+_fail(f, "Kerberos: the server did not finish the login")
+ret false
+end
+ret true
+end
+@en "ConnectGss"
+@fa "اتصال کربروس"
+pub func ConnectGss(uri: str, talk: func (GssStep) GssReply): Client:
+client := _blank()
+client[0].opts.gss.Push(talk)
+ret Client { handle = _open(client, uri) as void* }
+end
+@en "NewGssPool"
+@fa "استخر جدید کربروس"
+pub func NewGssPool(uri: str, limit: int, talk: func (GssStep) GssReply): Pool:
+made := NewPool(uri, limit)
+pool := made.handle as _Pool*
+pool[0].gss.Push(talk)
+ret made
+end
+@en "kerberos"
+@fa "کربروس"
+package kerberos
+import db.mongodb
+import encoding.bson
+import mem
+import os.dl
+import str
+const _CONTINUE := 1 as u32
+const _MUTUAL := 2 as u32
+const _INITIATE := 1 as i32
+struct _Buffer:
+pub length: usize = 0 as usize
+pub value: void* = null
+end
+struct _State:
+pub lib: void* = null
+pub context: void** = null
+pub target: void** = null
+pub credential: void** = null
+pub minor: u32* = null
+end
+func _library(): void*:
+if SALAM_OS_LINUX:
+ret dl.Open("libgssapi_krb5.so.2")
+else:
+ret null
+end
+end
+func _global(lib: void*, name: str): void*:
+found := dl.Sym(lib, name) as void**
+if found == null: ret null end
+ret found[0]
+end
+func _word(): u32*:
+ret mem.AllocateZeroed(4 as u64) as u32*
+end
+func _slot(): void**:
+ret mem.AllocateZeroed(8 as u64) as void**
+end
+func _buffer(data: void*, n: int): _Buffer*:
+out := mem.AllocateZeroed(size(_Buffer) as u64) as _Buffer*
+out[0] = _Buffer { length = n as usize, value = data }
+ret out
+end
+func _copy(data: void*, n: int): u8*:
+out := mem.AllocateZeroed((n + 1) as u64) as u8*
+if n > 0: mem.Copy(out as void*, data, n as u64) end
+ret out
+end
+func _taken(state: _State*, buffer: _Buffer*): bson.Binary:
+n := buffer[0].length as int
+data := _copy(buffer[0].value, n)
+if buffer[0].value != null:
+release := dl.Sym(state[0].lib, "gss_release_buffer") as extern func (u32*, _Buffer*) u32
+release(state[0].minor, buffer)
+end
+mem.Free(buffer as void*)
+ret bson.Binary { data = data as void*, len = n, subtype = 0 }
+end
+func _describe(state: _State*, code: u32, kind: i32): str:
+display := dl.Sym(state[0].lib, "gss_display_status") as extern func (u32*, u32, i32, void*, u32*, _Buffer*) u32
+more := _word()
+defer mem.Free(more as void*)
+text := _buffer(null, 0)
+major := display(state[0].minor, code, kind, null, more, text)
+taken := _taken(state, text)
+mut out := ""
+if major == 0 as u32: out = str.Clone(taken.data as str) end
+taken.Free()
+ret out
+end
+func _failure(state: _State*, what: str, major: u32): str:
+minor := state[0].minor[0]
+mut out := what + ": " + _describe(state, major, 1)
+if minor != 0 as u32: out += " (" + _describe(state, minor, 2) + ")" end
+ret out
+end
+func _import_name(state: _State*, text: str, kind: str, name: void**): str:
+import_name := dl.Sym(state[0].lib, "gss_import_name") as extern func (u32*, _Buffer*, void*, void**) u32
+buffer := _buffer(text as void*, str.ByteLen(text))
+defer mem.Free(buffer as void*)
+major := import_name(state[0].minor, buffer, _global(state[0].lib, kind), name)
+if major != 0 as u32: ret _failure(state, "cannot read the name " + text, major) end
+ret ""
+end
+func _drop_name(state: _State*, name: void**):
+if name[0] != null:
+release := dl.Sym(state[0].lib, "gss_release_name") as extern func (u32*, void**) u32
+release(state[0].minor, name)
+end
+end
+func _acquire(state: _State*, user: str, password: str): str:
+name := _slot()
+defer mem.Free(name as void*)
+problem := _import_name(state, user, "GSS_C_NT_USER_NAME", name)
+if problem.Len() > 0: ret problem end
+mut major := 0 as u32
+if password.Len() > 0:
+with_password := dl.Sym(state[0].lib, "gss_acquire_cred_with_password") as extern func (u32*, void*, _Buffer*, u32, void*, i32, void**, void*, u32*) u32
+secret := _buffer(password as void*, str.ByteLen(password))
+major = with_password(
+state[0].minor,
+name[0],
+secret,
+0 as u32,
+null,
+_INITIATE,
+state[0].credential,
+null,
+null
+)
+mem.Free(secret as void*)
+else:
+acquire := dl.Sym(state[0].lib, "gss_acquire_cred") as extern func (u32*, void*, u32, void*, i32, void**, void*, u32*) u32
+major = acquire(
+state[0].minor, name[0], 0 as u32, null, _INITIATE, state[0].credential, null, null
+)
+end
+mut out := ""
+if major != 0 as u32: out = _failure(state, "no Kerberos credentials for " + user, major) end
+_drop_name(state, name)
+ret out
+end
+func _begin(step: mongodb.GssStep, state: _State*): str:
+problem := _acquire(state, step.user, step.password)
+if problem.Len() > 0: ret problem end
+if step.realm.Len() > 0:
+full := step.service + "/" + step.host + "@" + step.realm
+ret _import_name(state, full, "GSS_KRB5_NT_PRINCIPAL_NAME", state[0].target)
+end
+ret _import_name(
+state, step.service + "@" + step.host, "GSS_C_NT_HOSTBASED_SERVICE", state[0].target
+)
+end
+func _exchange(state: _State*, token: bson.Binary, reply &: mongodb.GssReply):
+init := dl.Sym(state[0].lib, "gss_init_sec_context") as extern func (
+u32*, void*, void**, void*, void*, u32, u32, void*, _Buffer*, void*, _Buffer*, u32*, u32*
+) u32
+given := _buffer(token.data, token.len)
+defer mem.Free(given as void*)
+output := _buffer(null, 0)
+flags := _word()
+defer mem.Free(flags as void*)
+major := init(
+state[0].minor,
+state[0].credential[0],
+state[0].context,
+state[0].target[0],
+_global(state[0].lib, "gss_mech_krb5"),
+_MUTUAL,
+0 as u32,
+null,
+given,
+null,
+output,
+flags,
+null
+)
+failed := major != 0 as u32 and major != _CONTINUE
+if failed: reply.problem = _failure(state, "the login was refused", major) end
+reply.output = _taken(state, output)
+if failed: ret end
+reply.complete = major == 0 as u32
+if reply.complete and (flags[0] & _MUTUAL) == 0 as u32:
+reply.problem = "the server did not prove who it is"
+end
+end
+func _finish(state: _State*, token: bson.Binary, user: str, reply &: mongodb.GssReply):
+unwrap := dl.Sym(state[0].lib, "gss_unwrap") as extern func (u32*, void*, _Buffer*, _Buffer*, i32*, u32*) u32
+sealed := _buffer(token.data, token.len)
+defer mem.Free(sealed as void*)
+opened := _buffer(null, 0)
+mut major := unwrap(state[0].minor, state[0].context[0], sealed, opened, null, null)
+refused := major != 0 as u32
+if refused: reply.problem = _failure(state, "cannot read the server's last message", major) end
+plain := _taken(state, opened)
+layers := plain.len >= 4 ? (plain.data as u8*)[0] as int : 0
+plain.Free()
+if refused: ret end
+if (layers & 1) == 0:
+reply.problem = "the server requires a security layer, which is not supported"
+ret
+end
+n := 4 + str.ByteLen(user)
+message := mem.AllocateZeroed((n + 1) as u64) as u8*
+defer mem.Free(message as void*)
+message[0] = 1 as u8
+mem.Copy((message as i64 + 4) as void*, user as void*, (n - 4) as u64)
+wrap := dl.Sym(state[0].lib, "gss_wrap") as extern func (u32*, void*, i32, u32, _Buffer*, i32*, _Buffer*) u32
+clear := _buffer(message as void*, n)
+defer mem.Free(clear as void*)
+wrapped := _buffer(null, 0)
+major = wrap(state[0].minor, state[0].context[0], 0, 0 as u32, clear, null, wrapped)
+if major != 0 as u32: reply.problem = _failure(state, "cannot answer the server", major) end
+reply.output = _taken(state, wrapped)
+reply.complete = true
+end
+func _start(lib: void*): _State*:
+state := mem.AllocateZeroed(size(_State) as u64) as _State*
+state[0] = _State {
+lib = lib,
+context = _slot(),
+target = _slot(),
+credential = _slot(),
+minor = _word()
+}
+ret state
+end
+func _release(state: _State*):
+if state[0].context[0] != null:
+delete := dl.Sym(state[0].lib, "gss_delete_sec_context") as extern func (u32*, void**, _Buffer*) u32
+delete(state[0].minor, state[0].context, null)
+end
+_drop_name(state, state[0].target)
+if state[0].credential[0] != null:
+forget := dl.Sym(state[0].lib, "gss_release_cred") as extern func (u32*, void**) u32
+forget(state[0].minor, state[0].credential)
+end
+mem.Free(state[0].context as void*)
+mem.Free(state[0].target as void*)
+mem.Free(state[0].credential as void*)
+mem.Free(state[0].minor as void*)
+mem.Free(state as void*)
+end
+func _talk(step: mongodb.GssStep): mongodb.GssReply:
+mut reply := mongodb.GssReply { context = step.context }
+mut state := step.context as void* as _State*
+if step.stage == 2:
+if state != null: _release(state) end
+reply.context = 0
+ret reply
+end
+if state == null:
+lib := _library()
+if lib == null:
+reply.problem = "Kerberos is supported on Linux only"
+if SALAM_OS_LINUX: reply.problem = "libgssapi_krb5.so.2 is not installed" end
+ret reply
+end
+state = _start(lib)
+reply.context = state as void* as size
+reply.problem = _begin(step, state)
+if reply.problem.Len() > 0: ret reply end
+end
+if step.stage == 0: _exchange(state, step.token, reply)
+else:
+_finish(state, step.token, step.user, reply)
+end
+ret reply
+end
+@en "Supported"
+@fa "پشتیبانی می شود"
+pub func Supported(): bool:
+ret _library() != null
+end
+@en "Connect"
+@fa "اتصال"
+pub func Connect(uri: str): mongodb.Client:
+ret mongodb.ConnectGss(uri, (step: mongodb.GssStep): ret _talk(step) end)
+end
+@en "NewPool"
+@fa "استخر جدید"
+pub func NewPool(uri: str, limit: int): mongodb.Pool:
+ret mongodb.NewGssPool(uri, limit, (step: mongodb.GssStep): ret _talk(step) end)
+end
 @en "mongodb"
 @fa "مونگو"
 package mongodb
@@ -112885,6 +113309,7 @@ pub lent: Vector<void*> = Vector {} as Vector<void*>
 pub lock: sync.Mutex = sync.Mutex {}
 pub ready: sync.CondVar = sync.CondVar {}
 pub sign_in: Vector<func (OidcRequest) str> = Vector {} as Vector<func (OidcRequest) str>
+pub gss: Vector<func (GssStep) GssReply> = Vector {} as Vector<func (GssStep) GssReply>
 end
 @en "Pool"
 @fa "استخر"
@@ -112949,6 +113374,9 @@ sync.Unlock(pool[0].lock)
 blank := _blank()
 each sign_in in pool[0].sign_in:
 blank[0].opts.sign_in.Push(sign_in)
+end
+each talk in pool[0].gss:
+blank[0].opts.gss.Push(talk)
 end
 client := _open(blank, uri) as void*
 _drop(uri)
@@ -115126,6 +115554,10 @@ pub environment: str = ""
 pub token_resource: str = ""
 pub extra_property: str = ""
 pub sign_in: Vector<func (OidcRequest) str> = Vector {} as Vector<func (OidcRequest) str>
+pub gss: Vector<func (GssStep) GssReply> = Vector {} as Vector<func (GssStep) GssReply>
+pub service_name: str = ""
+pub service_host: str = ""
+pub service_realm: str = ""
 pub token: str = ""
 pub token_round: int = 0
 pub asked_at: i64 = 0
@@ -115142,6 +115574,10 @@ func _free_options(o &: _Options):
 _aws_forget(o)
 _oidc_forget(o)
 o.sign_in.Free()
+o.gss.Free()
+_drop(o.service_name)
+_drop(o.service_host)
+_drop(o.service_realm)
 _drop(o.environment)
 _drop(o.token_resource)
 _drop(o.extra_property)
@@ -115169,7 +115605,7 @@ _drop(o.srv_suffix)
 _drop(o.srv_server)
 end
 func _is_external(mechanism: str): bool:
-ret mechanism == "PLAIN" or mechanism == "MONGODB-X509" or mechanism == "MONGODB-AWS" or mechanism == _OIDC
+ret mechanism == "PLAIN" or mechanism == "MONGODB-X509" or mechanism == "MONGODB-AWS" or mechanism == _OIDC or mechanism == _GSSAPI
 end
 func _check_x509(o &: _Options, problem &: str):
 if o.password.Len() > 0: _complain(problem, "MONGODB-X509 takes no password") end
@@ -115185,7 +115621,7 @@ end
 if o.auth_source != "$external": _complain(problem, "MONGODB-AWS needs authSource=$external") end
 end
 func _wants_sign_in(o &: _Options): bool:
-ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509" or o.mechanism == "MONGODB-AWS" or o.mechanism == _OIDC
+ret o.user.Len() > 0 or o.mechanism == "MONGODB-X509" or o.mechanism == "MONGODB-AWS" or o.mechanism == _OIDC or o.mechanism == _GSSAPI
 end
 func _decode(text: str, problem &: str): str:
 if not str.Contains(text, "%"): ret _keep(text) end
@@ -115241,6 +115677,24 @@ break
 end
 "TOKEN_RESOURCE":
 _put(o.token_resource, rest)
+break
+end
+"SERVICE_NAME":
+_put(o.service_name, rest)
+break
+end
+"SERVICE_HOST":
+_put(o.service_host, rest)
+break
+end
+"SERVICE_REALM":
+_put(o.service_realm, rest)
+break
+end
+"CANONICALIZE_HOST_NAME":
+if rest != "false" and rest != "none":
+_complain(problem, "CANONICALIZE_HOST_NAME is not supported; give SERVICE_HOST")
+end
 break
 end
 else:
@@ -115543,8 +115997,17 @@ else o.mechanism == "MONGODB-AWS":
 if problem.Len() == 0: _check_aws(o, problem) end
 else o.mechanism == _OIDC:
 if problem.Len() == 0: _check_oidc(o, problem) end
+else o.mechanism == _GSSAPI:
+if problem.Len() == 0: _check_gss(o, problem) end
 else o.mechanism.Len() > 0 and o.user.Len() == 0:
 _complain(problem, "authMechanism needs a user name in the connection string")
+end
+named := o.service_name.Len() + o.service_host.Len() + o.service_realm.Len()
+if named > 0 and o.mechanism != _GSSAPI:
+_complain(problem, "SERVICE_NAME, SERVICE_HOST and SERVICE_REALM belong to GSSAPI")
+end
+if o.gss.Len() > 0 and o.mechanism != _GSSAPI:
+_complain(problem, "the Kerberos package needs authMechanism=GSSAPI")
 end
 if o.sign_in.Len() > 0 and o.mechanism != _OIDC:
 _complain(problem, "a sign-in function needs authMechanism=MONGODB-OIDC")

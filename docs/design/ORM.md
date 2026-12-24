@@ -468,15 +468,13 @@ but no MongoDB driver today.
 
 ## 12. Risks
 
-- **Memory.** The rows a handler returns are not freed: neither the list nor
-  the texts in it. Measured with 40 rows of two texts each, a list or page call
-  keeps about 8.5 kB. A row reader is given a `Session` and nothing else, and
-  Salam has no per-thread storage, so it cannot reach the list the API wrapper
-  frees after a call. Handing the rows over needs either proof at compile time
-  that nothing else holds them (as for the lists a handler makes, API_SHAPE.md
-  section 12) or a rule that a row lives only as long as its call. The API
-  starter written by `salam init --type=api --db=sqlite` uses the ORM, so its
-  list calls keep this memory too. The default starter does not.
+- **Memory.** A row reader is given a `Session` and nothing else, so it hands
+  each text it reads to the current call (`db.HeldText`). The API wrapper frees
+  those texts after the answer is sent, only for a route where the compiler can
+  show that nothing keeps them past the call (API_SHAPE.md, section 12). Any
+  other route, and a program that is not an API project, keeps them as before.
+  A list of rows is freed by the code that makes it or, when returned, by the
+  wrapper only if the compiler can show that the call made it.
 - **Bootstrap.** The compiler and the `std` it imports must still build with the
   previous release.
 

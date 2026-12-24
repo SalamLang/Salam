@@ -116,45 +116,66 @@ func dce_note(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int
     )
 end
 
-func dce_browser_only_set(): HashMap<str, bool>:
-    mut b := HashMap {} as HashMap<str, bool>
-    each dst in g_sm_dce_edge_to:
-        if str.Contains(dst, "::salam_js_"):
-            b.Put(dst, true)
-        end
+func dce_id(ids &: HashMap<str, int>, key: str): int:
+    if not ids.Has(key):
+        ids.Put(key, ids.Size())
     end
+    ret ids.Get(key)
+end
+
+func dce_edges(ids &: HashMap<str, int>, from &: Vector<int>, dest &: Vector<int>):
+    repeat g_sm_dce_edge_from.Len() in e:
+        from.Push(dce_id(ids, g_sm_dce_edge_from.Get(e)))
+        dest.Push(dce_id(ids, g_sm_dce_edge_to.Get(e)))
+    end
+end
+
+func dce_spread(marks &: Vector<bool>, from: Vector<int>, dest: Vector<int>):
     mut changed := true
     until changed:
         changed = false
-        repeat g_sm_dce_edge_from.Len() in e:
-            from := g_sm_dce_edge_from.Get(e)
-            if b.Has(g_sm_dce_edge_to.Get(e)) and not b.Has(from):
-                b.Put(from, true)
+        each e, src in from:
+            if marks.Get(src) and not marks.Get(dest.Get(e)):
+                marks.Set(dest.Get(e), true)
                 changed = true
             end
         end
     end
+end
+
+func dce_marked(ids &: HashMap<str, int>, marks: Vector<bool>, key: str): bool:
+    ret ids.Has(key) and marks.Get(ids.Get(key))
+end
+
+func dce_strong_root(key: str): bool:
+    ret g_sm_dce_root_set.Has(key) and g_sm_dce_strong.Has(key)
+end
+
+func dce_browser_only(ids &: HashMap<str, int>, from: Vector<int>, dest: Vector<int>): Vector<bool>:
+    mut b := Vector {} as Vector<bool>
+    repeat ids.Size():
+        b.Push(false)
+    end
+    each e, dst in g_sm_dce_edge_to:
+        if not b.Get(dest.Get(e)) and str.Contains(dst, "::salam_js_"):
+            b.Set(dest.Get(e), true)
+        end
+    end
+    dce_spread(b, dest, from)
     ret b
 end
 
-func dce_server_reach(): HashMap<str, bool>:
-    mut r := HashMap {} as HashMap<str, bool>
+func dce_server_reach(ids &: HashMap<str, int>, from: Vector<int>, dest: Vector<int>): Vector<bool>:
+    mut r := Vector {} as Vector<bool>
+    repeat ids.Size():
+        r.Push(false)
+    end
     each root in g_sm_dce_roots:
-        if g_sm_dce_strong.Has(root):
-            r.Put(root, true)
+        if ids.Has(root) and g_sm_dce_strong.Has(root):
+            r.Set(ids.Get(root), true)
         end
     end
-    mut changed := true
-    until changed:
-        changed = false
-        repeat g_sm_dce_edge_from.Len() in e:
-            dst := g_sm_dce_edge_to.Get(e)
-            if r.Has(g_sm_dce_edge_from.Get(e)) and not r.Has(dst):
-                r.Put(dst, true)
-                changed = true
-            end
-        end
-    end
+    dce_spread(r, from, dest)
     ret r
 end
 
@@ -163,15 +184,24 @@ pub func DceBrowserOnlyErrors(): Vector<str>:
     if not g_sm_dce_site_on:
         ret out
     end
-    mut b := dce_browser_only_set()
-    mut reach := dce_server_reach()
+    mut ids := HashMap {} as HashMap<str, int>
+    defer ids.Free()
+    mut from := Vector {} as Vector<int>
+    defer from.Free()
+    mut dest := Vector {} as Vector<int>
+    defer dest.Free()
+    dce_edges(ids, from, dest)
+    mut b := dce_browser_only(ids, from, dest)
+    mut reach := dce_server_reach(ids, from, dest)
     mut seen := HashMap {} as HashMap<str, bool>
     repeat g_sm_dce_site_callee.Len() in i:
-        if not b.Has(g_sm_dce_site_callee.Get(i)):
+        if not dce_marked(ids, b, g_sm_dce_site_callee.Get(i)):
             continue
         end
         caller := g_sm_dce_site_caller.Get(i)
-        if str.Len(caller) > 0 and not reach.Has(caller):
+        if str.Len(caller) > 0 and not dce_strong_root(caller) and not dce_marked(
+            ids, reach, caller
+        ):
             continue
         end
         loc := g_sm_dce_site_where.Get(i)

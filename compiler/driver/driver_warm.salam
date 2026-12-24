@@ -261,6 +261,82 @@ func warm_load(wants: str):
     end
 end
 
+func warm_drop():
+    sm.Free(g_warm_sema)
+    at.FreeAst(g_warm_ast)
+end
+
+func warm_add(wants: str): bool:
+    lines := str.Split(wants, "\n")
+    before := str.Split(g_warm_wants, "\n")
+    if not g_warm_ready or not str.Equals(lines.Get(0), before.Get(0)) or str.Split(
+        lines.Get(0), "\t"
+    ).Len() < 3:
+        ret false
+    end
+    mut have := HashMap {} as HashMap<str, bool>
+    defer have.Free()
+    mut asked := HashMap {} as HashMap<str, bool>
+    defer asked.Free()
+    each line in before:
+        have.Put(line, true)
+    end
+    each line in lines:
+        asked.Put(line, true)
+        if str.StartsWith(line, "=") and not have.Has(line):
+            ret false
+        end
+    end
+    each line in before:
+        if warm_is_package(line) and not asked.Has(line):
+            ret false
+        end
+    end
+    mut paths := Vector {} as Vector<str>
+    defer paths.Free()
+    mut reached := HashMap {} as HashMap<str, bool>
+    defer reached.Free()
+    mut made := HashMap {} as HashMap<str, bool>
+    defer made.Free()
+    mut all := g_warm_wants
+    mut plan := ""
+    each line in lines:
+        rest := str.Len(line) > 0 ? str.Substr(line, 1, str.Len(line) - 1) : ""
+        if str.StartsWith(line, "="):
+            plan = rest
+        end
+        if have.Has(line):
+            continue
+        end
+        all += line + "\n"
+        if str.StartsWith(line, "+"):
+            reached.Put(rest, true)
+        else str.StartsWith(line, "*"):
+            made.Put(rest, true)
+        else:
+            paths.Push(line)
+        end
+    end
+    g_warm_ready = false
+    sm.SetStdQuick(str.Equals(str.Split(lines.Get(0), "\t").Get(1), "quick"))
+    if not sm.Preload(g_warm_sema, g_warm_ast, paths, reached):
+        warm_drop()
+        ret false
+    end
+    _g := sm.Rebind(g_warm_sema, "<std>", "en")
+    if str.Len(plan) > 0:
+        ns_forget()
+        if not lv.ReadyAdd(g_warm_sema, g_warm_ast, plan, made):
+            warm_drop()
+            ret false
+        end
+        ns_keep()
+    end
+    g_warm_wants = all
+    g_warm_ready = true
+    ret true
+end
+
 func warm_kept_file(tag: str, name: str): str:
     dir := pkg_cache_dir()
     ret str.Len(dir) == 0 ? "" : pth.PathJoin(
@@ -612,12 +688,11 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
             _s := run(words)
             g_warm_setup = false
         end
-        if str.Len(wants) > 0 and not warm_covers(wants):
+        if str.Len(wants) > 0 and not warm_covers(wants) and not warm_add(wants):
             ns_forget()
             lv.ReadyFree()
             if g_warm_ready:
-                sm.Free(g_warm_sema)
-                at.FreeAst(g_warm_ast)
+                warm_drop()
             end
             warm_load(wants)
         end

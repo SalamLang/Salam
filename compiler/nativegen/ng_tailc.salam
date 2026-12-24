@@ -1,0 +1,105 @@
+package nativegen
+
+import str
+
+func tc_twice(g &: Ng, sym: int): bool:
+    n := tab_str(g.syms, sym)
+    ret str.Contains(n, "setjmp") or str.Contains(n, "vfork") or str.Contains(n, "getcontext")
+end
+
+func tc_frame_safe(g &: Ng): bool:
+    repeat g.mc.op.Len() in i:
+        op := g.mc.op[i]
+        if g.mc.r0[i] == RSP or g.mc.r1[i] == RSP or g.mc.r2[i] == RSP or
+            (op == M_LEA and g.mc.mk[i] == MK_FRAME) or
+            (g.mc.mk[i] == MK_BI and (g.mc.mb[i] == RSP or g.mc.mi[i] == RSP)):
+            ret false
+        end
+        if op == M_CALL and tc_twice(g, g.mc.msym[i]):
+            ret false
+        end
+    end
+    ret true
+end
+
+func tc_returns(g &: Ng, lpos &: Vector<int>, i: int): int:
+    n := g.mc.op.Len()
+    mut j := next_real(g, i)
+    repeat 16:
+        if j >= n:
+            ret -1
+        end
+        if g.mc.op[j] == M_RET:
+            ret j
+        end
+        if g.mc.op[j] != M_JMP or lpos[g.mc.tgt[j]] < 0:
+            ret -1
+        end
+        j = next_real(g, lpos[g.mc.tgt[j]])
+    end
+    ret -1
+end
+
+func tc_unframe(g &: Ng, lpos &: Vector<int>):
+    repeat g.mc.op.Len() in i:
+        if g.mc.op[i] == M_CALL or g.mc.op[i] == M_CALLR or g.mc.mk[i] == MK_FRAME:
+            ret
+        end
+    end
+    g.mc.fpo_pad = 0
+    g.mc.frame_size = 0
+    if ngp_count(g) > 0:
+        ret
+    end
+    repeat g.mc.op.Len() in k:
+        if g.mc.op[k] != M_JMP:
+            continue
+        end
+        r := tc_returns(g, lpos, k - 1)
+        if r >= 0:
+            g.mc.op[k] = M_RET
+            g.mc.msym[k] = g.mc.msym[r]
+            g.mc.imm[k] = g.mc.imm[r]
+            g.mc.tgt[k] = -1
+        end
+    end
+end
+
+func tail_calls(g &: Ng):
+    if g.os == NG_OS_WINDOWS or g.dbg_on or not g.mc.fpo or g.f_popn > 0 or g.mc.out_args > 0 or
+        not g.mc.has_call:
+        ret
+    end
+    mut refs := Vector {} as Vector<int>
+    mut lpos := Vector {} as Vector<int>
+    defer refs.Free()
+    defer lpos.Free()
+    jump_refs(g, refs, lpos)
+    mut found := Vector {} as Vector<int>
+    defer found.Free()
+    repeat g.mc.op.Len() in i:
+        if g.mc.op[i] == M_CALL and tc_returns(g, lpos, i) >= 0:
+            found.Push(i)
+        end
+    end
+    if found.Len() == 0 or not tc_frame_safe(g):
+        ret
+    end
+    each c in found:
+        g.mc.op[c] = M_RET
+    end
+    tc_unframe(g, lpos)
+    jump_refs(g, refs, lpos)
+    mut dead := false
+    repeat g.mc.op.Len() in k:
+        if g.mc.op[k] == M_LABEL:
+            dead = dead and refs[g.mc.tgt[k]] == 0
+        else dead:
+            g.mc.op[k] = M_NOP
+        else g.mc.op[k] == M_RET:
+            dead = true
+        end
+    end
+    drop_dead_labels(g)
+    peephole_jumps(g)
+end

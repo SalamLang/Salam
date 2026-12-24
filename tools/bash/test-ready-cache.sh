@@ -69,7 +69,7 @@ server() {
         --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
     found=$(sed -n 's/.*package cache: reused \([0-9]*\), compiled.*/\1/p' "$1.log" | tail -1)
     # Windows has no 'build --ssr' yet, so nothing is shipped for page servers.
-    [ "$exe" != salam.exe ] || found=$4
+    [ "$exe" != salam.exe ] || [ "$1" = server_again ] || found=$4
     if [ "${found:-0}" -gt 0 ]; then echo "$1: std code reused"; else echo "$1: std code compiled"; fi
 }
 
@@ -81,6 +81,8 @@ mkdir bare
 cp -R "$root/std" bare/std
 rm -rf bare/std/.ready
 server server_without bare empty6 0
+server server_again bare empty6 1
+same_server server_without server_again
 server server_with moved empty7 1
 same_server server_without server_with
 if [ "$exe" != salam.exe ]; then

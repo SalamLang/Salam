@@ -406,7 +406,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
-- Development builds on macOS, Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
+- Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
 - Page builds do less work: messages, reserved script names and member aliases are found through an index, the syntax tree is no longer copied node by node for every std module, and the key of std is remembered while the size and time of its files are the same. Persian pages and pages that use `gui.ui` gain most.
 - `salam serve --render` builds the server again in less time on Linux and macOS: the step that passes large values by address is done once for the std functions, not on every save. Temporaries of that step are numbered per function, so the second build of a new project finds more std objects in the cache.

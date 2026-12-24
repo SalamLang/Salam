@@ -207,7 +207,7 @@ always (`nl_gcimage.salam`), together with their unwind entries.
 | Stage | What is skipped for an unchanged library        | State                              |
 | ----- | ----------------------------------------------- | ---------------------------------- |
 | 1     | the C compiler                                  | done, Linux                        |
-| 2     | native code generation                          | done, 64-bit Linux, macOS, Windows |
+| 2     | native code generation                          | done, not on Windows for ARM64     |
 | 3     | LLVM optimization and code generation           | done, x86-64 Linux                 |
 | 4     | LLVM IR and C generation                        | not done                           |
 | 5     | reading, lexing, parsing and analysis           | not done                           |

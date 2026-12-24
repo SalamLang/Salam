@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb` logs in with Kerberos (`authMechanism=GSSAPI`) on Linux through the new `db.mongodb.kerberos` package, which loads the system's MIT Kerberos library: a ticket or a password, `SERVICE_NAME`, `SERVICE_HOST` and `SERVICE_REALM`, and a client pool. Tested against an MIT KDC with a stand-in server, not against MongoDB Enterprise.
 - `db.mongodb.atlas` calls the MongoDB Atlas Administration API with an API key or a service account: projects, clusters, database users, the IP access list and any other path.
 - `db.mongodb` does client-side field level encryption: `mongodb.NewEncryption` encrypts and decrypts values and manages data keys under a local master key, in the format other MongoDB drivers read. Encryption is explicit; nothing is encrypted automatically.
 - Fixes `bson.Parse` reading `{"$dbPointer": ...}` as an ordinary document.

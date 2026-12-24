@@ -1,0 +1,386 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include at "../ast.salam"
+include tok "../token.salam"
+
+const AH_FLAG := "__api_hold"
+
+struct AhScan:
+    pub globals: HashMap<str, bool> = HashMap {}
+    pub seen: HashMap<int, bool> = HashMap {}
+    pub work: Vector<int> = Vector {}
+    pub ok: bool = true
+end
+
+func ah_bare(name: str): str:
+    at_i := str.IndexOf(name, "__salamfile")
+    ret at_i < 0 ? name : str.Substr(name, 0, at_i)
+end
+
+func ah_globals(a &: at.Ast, st &: AhScan):
+    mut nid := 1
+    until nid < a.total:
+        if at.KindOf(a, nid) == at.AST_PROGRAM:
+            n := at.At(a, nid)
+            repeat n.list.Len() in i:
+                c := n.list.Get(i)
+                if c == 0:
+                    continue
+                end
+                if at.KindOf(a, c) == at.AST_VAR_DECL:
+                    st.globals.Put(ah_bare(at.At(a, c).name), true)
+                end
+            end
+        end
+        if at.KindOf(a, nid) == at.AST_FUNC_DEF:
+            d := at.At(a, nid)
+            if d.a != 0 and not pkg_in_stdlib(d.src_file) and
+                (str.EndsWith(d.name, "ExecArgs") or str.EndsWith(d.name, "QueryArgs")):
+                st.ok = false
+            end
+        end
+        nid++
+    end
+end
+
+func ah_is_global(s &: Sema, name: str): bool:
+    sy := scope_lookup(s, s.global, name)
+    ret sy != 0 and sym_at(s, sy).kind == SYM_VAR
+end
+
+func ah_is_func(s &: Sema, name: str): bool:
+    sy := scope_lookup(s, s.global, name)
+    ret sy != 0 and sym_at(s, sy).kind == SYM_FUNC
+end
+
+func ah_is_package(s &: Sema, a &: at.Ast, nid: int): bool:
+    if nid == 0 or at.KindOf(a, nid) != at.AST_IDENTIFIER:
+        ret false
+    end
+    sy := scope_lookup(s, s.global, at.At(a, nid).name)
+    ret sy != 0 and sym_at(s, sy).kind == SYM_PACKAGE
+end
+
+func ah_scalar(ts: str): bool:
+    ret su_prim_ts(ts) or str.Equals(ts, "str")
+end
+
+func ah_std_rel(path: str): str:
+    at_i := str.LastIndex(path, "std/")
+    if at_i < 0:
+        ret ""
+    end
+    ret str.Substr(path, at_i + 4, path.Len() - at_i - 4)
+end
+
+func ah_std_ok(path: str): bool:
+    rel := ah_std_rel(path)
+    each pre in str.Split("str/ conv/ math/ time/ unicode/ crypto/ encoding/ sort/ sync/ collections/ core/ db/orm/ db/sqlite/ db/postgres/ db/mysql/ db/sql/ db/db.salam db/hold.salam db/pool.salam", " "):
+        if str.StartsWith(rel, pre):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ah_listed(name: str, list: str): bool:
+    each m in str.Split(list, " "):
+        if str.Equals(m, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ah_generic_base(name: str): str:
+    at_i := str.IndexOf(name, "_")
+    ret at_i < 0 ? name : str.Substr(name, 0, at_i)
+end
+
+func ah_api_ok(name: str): bool:
+    ret ah_listed(name,
+        "Begin BeginRpc End Read Send SendNone SendPublic IsRaw ResponseOf AuthPut AuthGet ProblemOf WriteProblem RateLimit Fail FieldError Header SetStatus")
+end
+
+func ah_keeps_args(a &: at.Ast, d: int): bool:
+    rel := ah_std_rel(at.At(a, d).src_file)
+    name := at.At(a, d).name
+    if str.StartsWith(rel, "db/orm/"):
+        ret ah_listed(name, "Acquire Begin")
+    end
+    ret str.StartsWith(rel, "sync/") and ah_listed(name, "Lock Unlock")
+end
+
+func ah_read_call(s &: Sema, a &: at.Ast, call: int): bool:
+    d := su_call_decl(s, call)
+    if d == 0 or not str.StartsWith(ah_std_rel(at.At(a, d).src_file), "collections/"):
+        ret false
+    end
+    ret ah_listed(ah_generic_base(at.At(a, d).name), "Has Len Get GetOr Contains IsEmpty")
+end
+
+func ah_exposed(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+    if at.At(a, nid).ref_arg:
+        ret true
+    end
+    p := su_parent(pm, nid)
+    ret p != 0 and at.KindOf(a, p) == at.AST_UNARY and str.Contains(at.At(a, p).type_str, "*")
+end
+
+func ah_global_use(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+    ts := at.At(a, nid).type_str
+    if su_prim_ts(ts):
+        ret true
+    end
+    if str.Equals(ts, "str"):
+        ret not ah_exposed(a, pm, nid)
+    end
+    mut cur := nid
+    until true:
+        p := su_parent(pm, cur)
+        if p == 0:
+            ret false
+        end
+        k := at.KindOf(a, p)
+        if (k != at.AST_MEMBER and k != at.AST_INDEX) or at.At(a, p).a != cur:
+            break
+        end
+        q := su_parent(pm, p)
+        if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+            ret k == at.AST_MEMBER and ah_read_call(s, a, q) and ah_scalar(at.At(a, q).type_str)
+        end
+        cur = p
+    end
+    up := su_parent(pm, cur)
+    if up != 0 and at.KindOf(a, up) == at.AST_CALL and at.At(a, up).a != cur:
+        d := su_call_decl(s, up)
+        if d != 0 and ah_keeps_args(a, d):
+            ret true
+        end
+    end
+    if cur == nid or not ah_scalar(at.At(a, cur).type_str) or ah_exposed(a, pm, cur):
+        ret false
+    end
+    ret true
+end
+
+func ah_root(s &: Sema, a &: at.Ast, st &: AhScan, e: int): bool:
+    mut cur := e
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_IDENTIFIER:
+            ret ah_is_global(s, at.At(a, cur).name)
+        end
+        if k != at.AST_MEMBER and k != at.AST_INDEX:
+            ret false
+        end
+        base := at.At(a, cur).a
+        if k == at.AST_MEMBER and ah_is_package(s, a, base):
+            ret st.globals.Has(ah_bare(at.At(a, cur).name))
+        end
+        cur = base
+    end
+    ret false
+end
+
+func ah_builtin(a &: at.Ast, callee: int): bool:
+    if callee == 0:
+        ret false
+    end
+    kind := at.KindOf(a, callee)
+    if kind == at.AST_MEMBER:
+        recv := at.At(a, callee).a
+        if recv == 0 or not str.Equals(at.At(a, recv).type_str, "str"):
+            ret false
+        end
+    else kind != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.At(a, callee).name
+    each b in str.Split("len size min max abs byte_at panic assert", " "):
+        if str.Equals(b, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ah_call(s &: Sema, a &: at.Ast, st &: AhScan, call: int): bool:
+    d := su_call_decl(s, call)
+    if d == 0 or at.KindOf(a, d) != at.AST_FUNC_DEF:
+        ret ah_builtin(a, at.At(a, call).a)
+    end
+    fn := at.At(a, d)
+    if fn.is_extern:
+        ret false
+    end
+    name := fn.name
+    made := str.Equals(at.At(a, call).src_file, "<derived>")
+    if str.EndsWith(name, "FreeAll") or str.EndsWith(name, "FreeDeep") or
+        (str.StartsWith(name, "Own") and not made):
+        ret false
+    end
+    if pkg_in_stdlib(fn.src_file):
+        if str.EndsWith(name, "Free"):
+            callee := at.At(a, call).a
+            if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
+                ret false
+            end
+            recv := at.At(a, callee).a
+            ret recv != 0 and str.StartsWith(at.At(a, recv).type_str, "Vector")
+        end
+        if str.StartsWith(ah_std_rel(fn.src_file), "net/api/"):
+            ret ah_api_ok(ah_generic_base(name))
+        end
+        ret ah_std_ok(fn.src_file)
+    end
+    if fn.a == 0:
+        ret false
+    end
+    if not st.seen.Has(d):
+        st.seen.Put(d, true)
+        st.work.Push(d)
+    end
+    ret true
+end
+
+func ah_dead_block(a &: at.Ast, body: int, n: int): bool:
+    node := at.At(a, n)
+    if node.kind != at.AST_IF or node.a == 0 or at.KindOf(a, node.a) != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.At(a, node.a).name
+    if not str.StartsWith(name, AO_FLAG) and not str.Equals(name, AH_FLAG):
+        ret false
+    end
+    init := su_local_init(a, body, name)
+    ret init != 0 and at.KindOf(a, init) == at.AST_LITERAL and not at.At(a, init).value_bool
+end
+
+func ah_node(s &: Sema, a &: at.Ast, st &: AhScan, pm &: HashMap<int, int>, body: int, nid: int):
+    if nid == 0 or not st.ok:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if ah_dead_block(a, body, nid):
+        ret
+    end
+    if k == at.AST_FUNC_ADDR or k == at.AST_LAYOUT_BLOCK or k == at.AST_DESTRUCT:
+        st.ok = false
+        ret
+    end
+    if k == at.AST_CALL and not ah_call(s, a, st, nid):
+        st.ok = false
+        ret
+    end
+    if k == at.AST_CAST and str.Contains(n.type_str, "*"):
+        st.ok = false
+        ret
+    end
+    if k == at.AST_ASSIGN and ah_root(s, a, st, n.a) and not su_prim_ts(at.At(a, n.a).type_str):
+        st.ok = false
+        ret
+    end
+    if (k == at.AST_IDENTIFIER or k == at.AST_MEMBER) and str.StartsWith(n.type_str, "func"):
+        up := su_parent(pm, nid)
+        if up == 0 or at.KindOf(a, up) != at.AST_CALL or at.At(a, up).a != nid:
+            st.ok = false
+            ret
+        end
+    end
+    if k == at.AST_IDENTIFIER:
+        p := su_parent(pm, nid)
+        called := p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a == nid
+        if ah_is_global(s, n.name):
+            st.ok = ah_global_use(s, a, pm, nid)
+        else not called and ah_is_func(s, n.name):
+            st.ok = false
+        end
+    end
+    if k == at.AST_MEMBER and ah_is_package(s, a, n.a) and st.globals.Has(ah_bare(n.name)):
+        st.ok = ah_global_use(s, a, pm, nid)
+    end
+    ah_node(s, a, st, pm, body, n.a)
+    ah_node(s, a, st, pm, body, n.b)
+    ah_node(s, a, st, pm, body, n.c)
+    ah_node(s, a, st, pm, body, n.d)
+    repeat n.list.Len() in i:
+        ah_node(s, a, st, pm, body, n.list.Get(i))
+    end
+end
+
+func ah_route(s &: Sema, a &: at.Ast, st &: AhScan, wrapper: int): bool:
+    st.seen.Put(wrapper, true)
+    st.work.Push(wrapper)
+    mut done := 0
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    until st.ok and done < st.work.Len():
+        fnid := st.work.Get(done)
+        done++
+        fi := su_fn_idx(s, fnid)
+        if fi < 0:
+            st.ok = false
+            break
+        end
+        io_place(s, fi)
+        body := at.At(a, fnid).a
+        mut pm := HashMap {} as HashMap<int, int>
+        su_par_build(a, body, 0, pm)
+        ah_node(s, a, st, pm, body, body)
+        pm.Free()
+    end
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    ret st.ok
+end
+
+func ah_flip(s &: Sema, a &: at.Ast, first: int):
+    mut st := AhScan {}
+    mut sound := false
+    mut scanned := false
+    repeat s.own_fns.Len() - first in k:
+        fnid := s.own_fns.Get(first + k)
+        if not str.StartsWith(at.At(a, fnid).name, "__api_w_"):
+            continue
+        end
+        body := at.At(a, fnid).a
+        flag := su_local_init(a, body, AH_FLAG)
+        if flag == 0 or at.KindOf(a, flag) != at.AST_LITERAL:
+            continue
+        end
+        if not scanned:
+            ah_globals(a, st)
+            sound = st.ok
+            scanned = true
+        end
+        st.seen.Free()
+        st.work.Free()
+        st.seen = HashMap {} as HashMap<int, bool>
+        st.work = Vector {} as Vector<int>
+        st.ok = sound
+        if st.ok and ah_route(s, a, st, fnid):
+            ao_set_true(a, flag)
+        end
+    end
+    st.globals.Free()
+    st.seen.Free()
+    st.work.Free()
+end

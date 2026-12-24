@@ -1,0 +1,978 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import conv
+import compress
+
+const _PAGE_ROWS := 20000
+const _PAGE_BYTES := 1048576 as i64
+const _DICT_LIMIT := 65536
+const _GROUP_BYTES := 134217728 as i64
+const _RANGE_BYTES := 256
+
+struct _WCol:
+    pub field: Field = Field {}
+    pub phys: int = 0
+    pub len: int = 0
+    pub max_def: int = 0
+    pub vals: _Vals = _Vals {}
+    pub defs: compress.ByteBuf = compress.ByteBuf {}
+    pub reps: compress.ByteBuf = compress.ByteBuf {}
+    pub rows: int = 0
+    pub open: bool = false
+    pub items: int = 0
+    pub encoding: Encoding = Encoding.Auto
+end
+
+struct _Writer:
+    pub sink: compress.FileSink = compress.FileSink {}
+    pub to_file: bool = false
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+    pub at: i64 = 0
+    pub cols: _WCol* = null
+    pub ncols: int = 0
+    pub codec: int = _C_SNAPPY
+    pub limit: int = 1048576
+    pub keys: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+    pub failed: bool = false
+    pub done: bool = false
+    pub err: str = ""
+    pub rows: i64 = 0
+    pub groups: int = 0
+    pub meta: _Tw = _Tw {}
+end
+
+func _codec_id(codec: Codec): int:
+    switch codec:
+        Codec.None: ret _C_NONE end
+        Codec.Snappy: ret _C_SNAPPY end
+        Codec.Gzip: ret _C_GZIP end
+        Codec.Brotli: ret _C_BROTLI end
+        Codec.Zstd: ret _C_ZSTD end
+    end
+    ret _C_NONE
+end
+
+func _pack(codec: int, b &: compress.ByteBuf): compress.ByteBuf:
+    switch codec:
+        _C_SNAPPY: ret compress.SnappyCompress(b.data, b.len) end
+        _C_GZIP: ret compress.GzipCompress(b.data, b.len) end
+        _C_BROTLI: ret compress.BrotliCompress(b.data, b.len) end
+        _C_ZSTD: ret compress.ZstdCompressOpts(b.data, b.len, 3, false) end
+    end
+    ret compress.BufClone(b)
+end
+
+func _wrong(w: _Writer*, message: str):
+    if not w[0].failed:
+        w[0].failed = true
+        mem.Free(w[0].err as void*)
+        w[0].err = str.Clone(message)
+    end
+    mem.Free(message as void*)
+end
+
+func _wcol(w: _Writer*, column: int): _WCol*:
+    ret _add(w[0].cols as void*, (column as i64) * (size(_WCol) as i64)) as _WCol*
+end
+
+func _alloc_writer(): _Writer*:
+    w := mem.MustAllocateZeroed(size(_Writer)) as _Writer*
+    w[0] = _Writer { err = str.Clone("") }
+    ret w
+end
+
+func _put(w: _Writer*, p: void*, n: int):
+    if n <= 0: ret end
+    if w[0].to_file:
+        if not compress.SinkWrite(w[0].sink, p, n): _wrong(w, str.Clone("the file could not be written")) end
+    else:
+        if (w[0].out.len as i64) + (n as i64) > 2147483000:
+            _wrong(w, str.Clone("the file is too large for memory, use Create"))
+            ret
+        end
+        compress.BufPushBytes(w[0].out, p, n)
+    end
+    w[0].at += n as i64
+end
+
+func _new_writer(): _Writer*:
+    w := _alloc_writer()
+    _put(w, "PAR1" as void*, 4)
+    ret w
+end
+
+func _create(path: str): _Writer* throw:
+    w := _alloc_writer()
+    w[0].to_file = true
+    w[0].sink = compress.SinkOpen(path, 0)
+    if w[0].sink.fp == null:
+        _writer_free(w)
+        throw _fail(
+            ErrorKind.Io, "cannot create file", "parquet.create"
+        ).WithPath(path).Wrap("parquet")
+    end
+    _put(w, "PAR1" as void*, 4)
+    ret w
+end
+
+func _writer_free(w: _Writer*):
+    if w == null: ret end
+    if w[0].to_file and w[0].sink.fp != null: _ := compress.SinkClose(w[0].sink) end
+    compress.BufFree(w[0].out)
+    compress.BufFree(w[0].meta.buf)
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        mem.Free(c[0].field.name as void*)
+        _vals_free(c[0].vals)
+        compress.BufFree(c[0].defs)
+        compress.BufFree(c[0].reps)
+    end
+    if w[0].cols != null: mem.Free(w[0].cols as void*) end
+    repeat w[0].keys.Len() in i:
+        mem.Free(w[0].keys.Get(i) as void*)
+        mem.Free(w[0].texts.Get(i) as void*)
+    end
+    w[0].keys.Free()
+    w[0].texts.Free()
+    mem.Free(w[0].err as void*)
+    mem.Free(w as void*)
+end
+
+func _decimal_len(precision: int): int:
+    mut n := 1
+    mut room := 128.0
+    until room <= _power10(precision):
+        room *= 256.0
+        n++
+    end
+    ret n
+end
+
+func _phys_of(field: Field, len &: int): int:
+    len = 0
+    switch field.kind:
+        Type.Bool: ret _P_BOOL end
+        Type.Int8, Type.Int16, Type.Int32, Type.UInt8, Type.UInt16, Type.UInt32, Type.Date, Type.TimeMillis:
+            ret _P_INT32
+        end
+        Type.Float: ret _P_FLOAT end
+        Type.Double: ret _P_DOUBLE end
+        Type.String, Type.Bytes, Type.Json: ret _P_BYTES end
+        Type.Uuid:
+            len = 16
+            ret _P_FIXED
+        end
+        Type.Decimal:
+            if field.precision <= 9: ret _P_INT32 end
+            if field.precision <= 18: ret _P_INT64 end
+            len = _decimal_len(field.precision)
+            ret _P_FIXED
+        end
+        else: ret _P_INT64 end
+    end
+end
+
+func _define(w: _Writer*, field: Field): int:
+    if w == null: ret -1 end
+    if w[0].groups > 0 or w[0].done:
+        _wrong(w, str.Clone("columns must be defined before the first row"))
+        ret -1
+    end
+    if field.name == "":
+        _wrong(w, str.Clone("a column needs a name"))
+        ret -1
+    end
+    repeat w[0].ncols in i:
+        old := _wcol(w, i)
+        if old[0].rows > 0 or old[0].open:
+            _wrong(w, str.Clone("columns must be defined before the first row"))
+            ret -1
+        end
+        if old[0].field.name == field.name:
+            _wrong(w, "there are two columns named '" + field.name + "'")
+            ret -1
+        end
+    end
+    if field.kind == Type.Decimal and
+        (field.precision < 1 or field.precision > 38 or field.scale < 0 or
+            field.scale > field.precision):
+        _wrong(w, "column '" + field.name + "' needs a precision of 1 to 38 and a scale within it")
+        ret -1
+    end
+    if field.kind == Type.Float16:
+        _wrong(w, "column '" + field.name + "': Float16 can only be read")
+        ret -1
+    end
+    at := w[0].ncols
+    w[0].cols = mem.MustReallocate(
+        w[0].cols as void*, ((at + 1) as u64) * (size(_WCol) as u64)
+    ) as _WCol*
+    mut len := 0
+    phys := _phys_of(field, len)
+    c := _wcol(w, at)
+    mem.Set(c as void*, 0, size(_WCol) as u64)
+    c[0] = _WCol { field = field, phys = phys, len = len }
+    c[0].field.name = str.Clone(field.name)
+    c[0].max_def = (field.nullable ? 1 : 0) + (field.list ? 2 : 0)
+    if phys == _P_FLOAT or phys == _P_DOUBLE:
+        c[0].vals.kind = _K_DOUBLES
+    else phys == _P_BYTES or phys == _P_FIXED:
+        c[0].vals.kind = _K_BYTES
+    end
+    w[0].ncols++
+    ret at
+end
+
+func _set_encoding(w: _Writer*, column: int, encoding: Encoding):
+    if w == null: ret end
+    if column < 0 or column >= w[0].ncols:
+        _wrong(w, "there is no column " + column)
+        ret
+    end
+    c := _wcol(w, column)
+    phys := c[0].phys
+    mut good := true
+    if encoding == Encoding.Delta: good = phys != _P_BOOL and phys != _P_FLOAT and phys != _P_DOUBLE end
+    if encoding == Encoding.ByteStreamSplit: good = phys != _P_BOOL and phys != _P_BYTES end
+    if not good:
+        _wrong(w, "column '" + c[0].field.name + "' cannot use this encoding")
+        ret
+    end
+    c[0].encoding = encoding
+end
+
+func _use(w: _Writer*, column: int): _WCol*:
+    if w == null: ret null as _WCol* end
+    if w[0].failed: ret null as _WCol* end
+    if w[0].done:
+        _wrong(w, str.Clone("the file is already finished"))
+        ret null as _WCol*
+    end
+    if column < 0 or column >= w[0].ncols:
+        _wrong(w, "there is no column " + column)
+        ret null as _WCol*
+    end
+    c := _wcol(w, column)
+    if c[0].rows >= w[0].limit or c[0].vals.len >= _GROUP_BYTES:
+        if not c[0].open and _even(w): _write_group(w) end
+    end
+    if c[0].vals.n >= 2147483000 or c[0].defs.len >= 2147483000:
+        _wrong(w, "column '" + c[0].field.name + "' holds too many values, call Flush earlier")
+    end
+    if w[0].failed: ret null as _WCol* end
+    ret c
+end
+
+func _even(w: _Writer*): bool:
+    rows := _wcol(w, 0)[0].rows
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        if c[0].rows != rows or c[0].open: ret false end
+    end
+    ret true
+end
+
+func _mark(c: _WCol*, def: int):
+    if c[0].max_def > 0: compress.BufPush(c[0].defs, def) end
+    if c[0].field.list:
+        compress.BufPush(c[0].reps, c[0].items > 0 ? 1 : 0)
+        c[0].items++
+        if not c[0].open: c[0].rows++ end
+    else:
+        c[0].rows++
+    end
+end
+
+func _slot(w: _Writer*, column: int): _WCol*:
+    c := _use(w, column)
+    if c == null: ret c end
+    if c[0].field.list and not c[0].open:
+        _wrong(w, "column '" + c[0].field.name + "' is a list, call OpenList first")
+        ret null as _WCol*
+    end
+    ret c
+end
+
+func _mismatch(w: _Writer*, c: _WCol*, what: str):
+    _wrong(w, "column '" + c[0].field.name + "' does not take " + what)
+end
+
+func _word(w: _Writer*, c: _WCol*, v: i64):
+    mut low := 0 as i64
+    mut high := 0 as i64
+    switch c[0].field.kind:
+        Type.Int8:
+            low = -128
+            high = 127
+            break
+        end
+        Type.Int16:
+            low = -32768
+            high = 32767
+            break
+        end
+        Type.UInt8:
+            high = 255
+            break
+        end
+        Type.UInt16:
+            high = 65535
+            break
+        end
+        Type.UInt32:
+            high = 4294967295
+            break
+        end
+        Type.Int32, Type.Date, Type.TimeMillis:
+            low = -2147483648
+            high = 2147483647
+            break
+        end
+        Type.UInt64:
+            high = 9223372036854775807
+            break
+        end
+        else:
+            _vals_word(c[0].vals, v)
+            _mark(c, c[0].max_def)
+            ret
+        end
+    end
+    if v < low or v > high:
+        _wrong(w, v + " does not fit column '" + c[0].field.name + "'")
+        ret
+    end
+    _vals_word(c[0].vals, v)
+    _mark(c, c[0].max_def)
+end
+
+func _add_long(w: _Writer*, column: int, v: i64):
+    c := _slot(w, column)
+    if c == null: ret end
+    kind := c[0].field.kind
+    if c[0].vals.kind == _K_DOUBLES:
+        _vals_double(c[0].vals, v as f64)
+        _mark(c, c[0].max_def)
+    else kind == Type.Decimal:
+        text := conv.FormatInt(v)
+        _decimal(w, c, text)
+        mem.Free(text as void*)
+    else c[0].vals.kind == _K_BYTES or kind == Type.Bool:
+        _mismatch(w, c, "a number")
+    else:
+        _word(w, c, v)
+    end
+end
+
+func _add_double(w: _Writer*, column: int, v: f64):
+    c := _slot(w, column)
+    if c == null: ret end
+    if c[0].vals.kind == _K_DOUBLES:
+        _vals_double(c[0].vals, v)
+        _mark(c, c[0].max_def)
+    else c[0].field.kind == Type.Decimal and v - v == 0.0:
+        text := conv.FormatFloatPrec(v, c[0].field.scale)
+        _decimal(w, c, text)
+        mem.Free(text as void*)
+    else:
+        _mismatch(w, c, "a decimal number")
+    end
+end
+
+func _add_bool(w: _Writer*, column: int, v: bool):
+    c := _slot(w, column)
+    if c == null: ret end
+    if c[0].field.kind != Type.Bool:
+        _mismatch(w, c, "a boolean")
+        ret
+    end
+    _vals_word(c[0].vals, v ? 1 : 0)
+    _mark(c, c[0].max_def)
+end
+
+func _add_raw(w: _Writer*, column: int, p: void*, n: int):
+    c := _slot(w, column)
+    if c == null: ret end
+    kind := c[0].field.kind
+    if kind == Type.Decimal or c[0].vals.kind != _K_BYTES or n < 0:
+        _mismatch(w, c, "bytes")
+        ret
+    end
+    if kind == Type.Uuid and n != 16:
+        _wrong(w, "column '" + c[0].field.name + "' needs 16 bytes")
+        ret
+    end
+    _vals_bytes(c[0].vals, p, n as i64)
+    _mark(c, c[0].max_def)
+end
+
+func _add_text(w: _Writer*, column: int, v: str):
+    c := _slot(w, column)
+    if c == null: ret end
+    kind := c[0].field.kind
+    if c[0].phys == _P_BYTES:
+        _vals_bytes(c[0].vals, v as void*, str.Len(v) as i64)
+        _mark(c, c[0].max_def)
+        ret
+    end
+    if kind == Type.Decimal:
+        _decimal(w, c, v)
+        ret
+    end
+    mut good := false
+    if kind == Type.Uuid:
+        raw := mem.MustAllocateZeroed(16 as u64) as u8*
+        good = _scan_uuid(v, raw)
+        if good: _vals_bytes(c[0].vals, raw as void*, 16) end
+        mem.Free(raw as void*)
+    else kind == Type.Date or _is_time(kind) or _is_stamp(kind):
+        mut x := 0 as i64
+        good = _scan_when(v, kind, x)
+        if good: _vals_word(c[0].vals, x) end
+    end
+    if good:
+        _mark(c, c[0].max_def)
+    else:
+        _wrong(w, "'" + v + "' does not fit column '" + c[0].field.name + "'")
+    end
+end
+
+func _decimal(w: _Writer*, c: _WCol*, text: str):
+    mut v := 0 as i128
+    if not _scan_decimal(text, c[0].field.precision, c[0].field.scale, v):
+        _wrong(w, "'" + text + "' does not fit column '" + c[0].field.name + "'")
+        ret
+    end
+    if c[0].phys != _P_FIXED:
+        _vals_word(c[0].vals, v as i64)
+    else:
+        raw := mem.MustAllocateZeroed(16 as u64) as u8*
+        repeat c[0].len in i:
+            raw[c[0].len - 1 - i] = ((v >> (8 * i)) & 255) as u8
+        end
+        _vals_bytes(c[0].vals, raw as void*, c[0].len as i64)
+        mem.Free(raw as void*)
+    end
+    _mark(c, c[0].max_def)
+end
+
+func _add_null(w: _Writer*, column: int):
+    c := _use(w, column)
+    if c == null: ret end
+    if c[0].open:
+        _mark(c, c[0].max_def - 1)
+    else c[0].field.nullable:
+        _mark(c, 0)
+        c[0].items = 0
+    else:
+        _wrong(w, "column '" + c[0].field.name + "' cannot be null")
+    end
+end
+
+func _list_open(w: _Writer*, column: int):
+    c := _use(w, column)
+    if c == null: ret end
+    if not c[0].field.list or c[0].open:
+        _wrong(w, "column '" + c[0].field.name + "' cannot open a list here")
+        ret
+    end
+    c[0].open = true
+    c[0].items = 0
+end
+
+func _list_close(w: _Writer*, column: int):
+    c := _use(w, column)
+    if c == null: ret end
+    if not c[0].open:
+        _wrong(w, "column '" + c[0].field.name + "' has no open list")
+        ret
+    end
+    if c[0].items == 0: _mark(c, c[0].max_def - 2) end
+    c[0].open = false
+    c[0].items = 0
+    c[0].rows++
+end
+
+func _page(w: _Writer*, kind: int, count: int, encoding: int, body &: compress.ByteBuf): i64:
+    mut packed := _pack(w[0].codec, body)
+    mut t := _Tw {}
+    _tw_i32(t, 1, kind as i64)
+    _tw_i32(t, 2, body.len as i64)
+    _tw_i32(t, 3, packed.len as i64)
+    _tw_i32(t, 4, _narrow(compress.CRC32(packed.data, packed.len) as i64))
+    was := _tw_open(t, kind == 0 ? 5 : 7)
+    _tw_i32(t, 1, count as i64)
+    _tw_i32(t, 2, encoding as i64)
+    if kind == 0:
+        _tw_i32(t, 3, _E_RLE as i64)
+        _tw_i32(t, 4, _E_RLE as i64)
+    end
+    _tw_close(t, was)
+    compress.BufPush(t.buf, 0)
+    _put(w, t.buf.data, t.buf.len)
+    _put(w, packed.data, packed.len)
+    raw := (t.buf.len as i64) + (body.len as i64)
+    compress.BufFree(t.buf)
+    compress.BufFree(packed)
+    ret raw
+end
+
+func _plain_size(c: _WCol*): i64:
+    n := c[0].vals.n as i64
+    switch c[0].phys:
+        _P_BOOL: ret n / 8 end
+        _P_INT32, _P_FLOAT: ret n * 4 end
+        _P_BYTES: ret c[0].vals.len + n * 4 end
+        _P_FIXED: ret c[0].vals.len end
+    end
+    ret n * 8
+end
+
+func _dictionary(w: _Writer*, c: _WCol*, codes: int*, width &: int, raw &: i64): bool:
+    if c[0].phys == _P_BOOL or c[0].vals.n == 0: ret false end
+    if c[0].encoding != Encoding.Auto and c[0].encoding != Encoding.Dictionary: ret false end
+    firsts := mem.MustAllocate(((_DICT_LIMIT + 1) * 4) as u64) as int*
+    defer mem.Free(firsts as void*)
+    found := _find_codes(c[0].vals, codes, firsts, _DICT_LIMIT)
+    if found < 0: ret false end
+    mut size := 0 as i64
+    mut dict := _Vals { kind = c[0].vals.kind }
+    defer _vals_free(dict)
+    repeat found in i:
+        at := firsts[i]
+        if dict.kind == _K_BYTES:
+            from := c[0].vals.offs[at]
+            n := c[0].vals.offs[at + 1] - from
+            _vals_bytes(dict, _add(c[0].vals.buf as void*, from), n)
+            size += n + 4
+        else:
+            _vals_word(dict, c[0].vals.words[at])
+            size += 8
+        end
+    end
+    width = _bits_for((found - 1) as i64)
+    if c[0].encoding == Encoding.Auto:
+        total := size + (c[0].vals.n as i64) * (width as i64) / 8
+        if total >= _plain_size(c): ret false end
+    end
+    if size > _PAGE_BYTES * 16: ret false end
+    mut body := compress.NewByteBuf()
+    defer compress.BufFree(body)
+    _put_plain(body, c[0].phys, c[0].len, dict, 0, found)
+    raw += _page(w, 2, found, _E_PLAIN, body)
+    ret true
+end
+
+func _encoding_of(c: _WCol*, dict: bool): int:
+    if dict: ret _E_DICT end
+    if c[0].encoding == Encoding.Delta:
+        ret c[0].vals.kind == _K_BYTES ? _E_DELTA_BYTES : _E_DELTA
+    end
+    if c[0].encoding == Encoding.ByteStreamSplit: ret _E_SPLIT end
+    ret _E_PLAIN
+end
+
+func _entries(c: _WCol*): int:
+    ret c[0].max_def > 0 ? c[0].defs.len : c[0].vals.n
+end
+
+func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int): i64:
+    total := _entries(c)
+    defs := c[0].defs.data as u8*
+    reps := c[0].reps.data as u8*
+    mut raw := 0 as i64
+    mut at := 0
+    mut from := 0
+    until at < total:
+        mut stop := at
+        mut last := from
+        mut bytes := 0 as i64
+        until stop < total:
+            fresh := not c[0].field.list or reps[stop] == 0 as u8
+            if fresh and (stop - at >= _PAGE_ROWS or bytes >= _PAGE_BYTES): break end
+            if c[0].max_def == 0 or defs[stop] as int == c[0].max_def:
+                bytes += c[0].vals.kind == _K_BYTES ? c[0].vals.offs[last +
+                    1] - c[0].vals.offs[last] +
+                        4 : 8
+                last++
+            end
+            stop++
+        end
+        mut body := compress.NewByteBuf()
+        if c[0].field.list: _put_levels(body, reps, at, stop - at, 1) end
+        if c[0].max_def > 0: _put_levels(body, defs, at, stop - at, c[0].max_def) end
+        n := last - from
+        switch encoding:
+            _E_DICT:
+                compress.BufPush(body, width)
+                _put_hybrid(body, _add(codes as void*, (from as i64) * 4) as int*, n, width)
+                break
+            end
+            _E_DELTA:
+                _put_delta(
+                    body,
+                    _add(c[0].vals.words as void*, (from as i64) * 8) as i64*,
+                    n,
+                    c[0].phys == _P_INT32
+                )
+                break
+            end
+            _E_DELTA_BYTES:
+                _put_front(body, c[0].vals, from, n)
+                break
+            end
+            _E_SPLIT:
+                size := c[0].len > 0 ? c[0].len : (c[0].phys == _P_INT32 or
+                    c[0].phys == _P_FLOAT ? 4 : 8)
+                _put_split(body, c[0].phys, size, c[0].vals, from, n)
+                break
+            end
+            else: _put_plain(body, c[0].phys, c[0].len, c[0].vals, from, n) end
+        end
+        raw += _page(w, 0, stop - at, encoding, body)
+        compress.BufFree(body)
+        at = stop
+        from = last
+    end
+    ret raw
+end
+
+func _tw_stats(t &: _Tw, c: _WCol*):
+    was := _tw_open(t, 12)
+    _tw_i64(t, 3, (_entries(c) - c[0].vals.n) as i64)
+    mut low := 0
+    mut high := 0
+    if _range(c[0].field.kind, c[0].vals, low, high):
+        mut b := compress.NewByteBuf()
+        mut top := compress.NewByteBuf()
+        _put_bound(b, c, low, true)
+        _put_bound(top, c, high, false)
+        if b.len <= _RANGE_BYTES and top.len <= _RANGE_BYTES:
+            _tw_bytes(t, 5, top.data, top.len)
+            _tw_bytes(t, 6, b.data, b.len)
+            _tw_bool(t, 7, true)
+            _tw_bool(t, 8, true)
+        end
+        compress.BufFree(b)
+        compress.BufFree(top)
+    end
+    _tw_close(t, was)
+end
+
+func _put_bound(b &: compress.ByteBuf, c: _WCol*, i: int, low: bool):
+    if c[0].phys == _P_BYTES:
+        at := c[0].vals.offs[i]
+        compress.BufPushBytes(
+            b, _add(c[0].vals.buf as void*, at), (c[0].vals.offs[i + 1] - at) as int
+        )
+        ret
+    end
+    _put_plain(b, c[0].phys, c[0].len, c[0].vals, i, 1)
+    if c[0].vals.kind == _K_DOUBLES:
+        if c[0].vals.Doubles()[i] == 0.0: compress.BufSet(b, b.len - 1, low ? 128 : 0) end
+    end
+end
+
+func _write_column(w: _Writer*, c: _WCol*):
+    start := w[0].at
+    codes := mem.MustAllocate(((c[0].vals.n as i64) * 4 + 4) as u64) as int*
+    defer mem.Free(codes as void*)
+    mut width := 0
+    mut raw := 0 as i64
+    dict := _dictionary(w, c, codes, width, raw)
+    data := w[0].at
+    encoding := _encoding_of(c, dict)
+    raw += _data_pages(w, c, encoding, codes, width)
+    t := w[0].meta
+    mut m := t
+    m.last = 0
+    _tw_i64(m, 2, 0)
+    was := _tw_open(m, 3)
+    _tw_i32(m, 1, c[0].phys as i64)
+    _tw_list(m, 2, 5, dict ? 3 : 2)
+    _put_zigzag(m.buf, _E_RLE as i64)
+    _put_zigzag(m.buf, encoding as i64)
+    if dict: _put_zigzag(m.buf, _E_PLAIN as i64) end
+    _tw_list(m, 3, 8, c[0].field.list ? 3 : 1)
+    _tw_raw(m, c[0].field.name as void*, str.Len(c[0].field.name))
+    if c[0].field.list:
+        _tw_raw(m, "list" as void*, 4)
+        _tw_raw(m, "element" as void*, 7)
+    end
+    _tw_i32(m, 4, w[0].codec as i64)
+    _tw_i64(m, 5, _entries(c) as i64)
+    _tw_i64(m, 6, raw)
+    _tw_i64(m, 7, w[0].at - start)
+    _tw_i64(m, 9, data)
+    if dict: _tw_i64(m, 11, start) end
+    _tw_stats(m, c)
+    _tw_close(m, was)
+    compress.BufPush(m.buf, 0)
+    w[0].meta = m
+end
+
+func _write_group(w: _Writer*):
+    rows := _wcol(w, 0)[0].rows
+    if rows == 0: ret end
+    start := w[0].at
+    w[0].meta.last = 0
+    _tw_list(w[0].meta, 1, 12, w[0].ncols)
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        _write_column(w, c)
+        _vals_clear(c[0].vals)
+        compress.BufReset(c[0].defs)
+        compress.BufReset(c[0].reps)
+        c[0].rows = 0
+    end
+    w[0].meta.last = 1
+    _tw_i64(w[0].meta, 2, w[0].at - start)
+    _tw_i64(w[0].meta, 3, rows as i64)
+    compress.BufPush(w[0].meta.buf, 0)
+    w[0].rows += rows as i64
+    w[0].groups++
+end
+
+func _tw_unit(t &: _Tw, id: int, kind: Type, utc: bool):
+    was := _tw_open(t, id)
+    _tw_bool(t, 1, utc)
+    unit := _tw_open(t, 2)
+    mut digits := 0
+    _ := _unit_of(kind, digits)
+    part := _tw_open(t, digits / 3)
+    _tw_close(t, part)
+    _tw_close(t, unit)
+    _tw_close(t, was)
+end
+
+func _tw_kind(t &: _Tw, field: Field):
+    mut conv_id := -1
+    mut logical := 0
+    mut width := 0
+    mut signed := true
+    switch field.kind:
+        Type.String:
+            conv_id = 0
+            logical = 1
+            break
+        end
+        Type.Json:
+            conv_id = 19
+            logical = 12
+            break
+        end
+        Type.Uuid:
+            logical = 14
+            break
+        end
+        Type.Date:
+            conv_id = 6
+            logical = 6
+            break
+        end
+        Type.Decimal:
+            conv_id = 5
+            logical = 5
+            break
+        end
+        Type.TimeMillis:
+            if field.utc: conv_id = 7 end
+            logical = 7
+            break
+        end
+        Type.TimeMicros:
+            if field.utc: conv_id = 8 end
+            logical = 7
+            break
+        end
+        Type.TimeNanos:
+            logical = 7
+            break
+        end
+        Type.TimestampMillis:
+            if field.utc: conv_id = 9 end
+            logical = 8
+            break
+        end
+        Type.TimestampMicros:
+            if field.utc: conv_id = 10 end
+            logical = 8
+            break
+        end
+        Type.TimestampNanos:
+            logical = 8
+            break
+        end
+        Type.UInt8, Type.UInt16, Type.UInt32, Type.UInt64:
+            conv_id = 11 + (field.kind as int - Type.UInt8 as int)
+            width = 8 << (conv_id - 11)
+            signed = false
+            logical = 10
+            break
+        end
+        Type.Int8, Type.Int16:
+            conv_id = 15 + (field.kind as int - Type.Int8 as int)
+            width = 8 << (conv_id - 15)
+            logical = 10
+            break
+        end
+        else: ret end
+    end
+    if conv_id >= 0: _tw_i32(t, 6, conv_id as i64) end
+    if logical == 5:
+        _tw_i32(t, 7, field.scale as i64)
+        _tw_i32(t, 8, field.precision as i64)
+    end
+    was := _tw_open(t, 10)
+    if logical == 7 or logical == 8:
+        _tw_unit(t, logical, field.kind, field.utc)
+    else:
+        part := _tw_open(t, logical)
+        if logical == 5:
+            _tw_i32(t, 1, field.scale as i64)
+            _tw_i32(t, 2, field.precision as i64)
+        else logical == 10:
+            _tw_field(t, 1, 3)
+            compress.BufPush(t.buf, width)
+            _tw_bool(t, 2, signed)
+        end
+        _tw_close(t, part)
+    end
+    _tw_close(t, was)
+end
+
+func _tw_leaf(t &: _Tw, c: _WCol*, name: str, rep: int):
+    t.last = 0
+    _tw_i32(t, 1, c[0].phys as i64)
+    if c[0].len > 0: _tw_i32(t, 2, c[0].len as i64) end
+    _tw_i32(t, 3, rep as i64)
+    _tw_text(t, 4, name)
+    _tw_kind(t, c[0].field)
+    compress.BufPush(t.buf, 0)
+end
+
+func _tw_group(t &: _Tw, name: str, rep: int, kids: int, list: bool):
+    t.last = 0
+    if rep >= 0: _tw_i32(t, 3, rep as i64) end
+    _tw_text(t, 4, name)
+    _tw_i32(t, 5, kids as i64)
+    if list:
+        _tw_i32(t, 6, 3)
+        was := _tw_open(t, 10)
+        part := _tw_open(t, 3)
+        _tw_close(t, part)
+        _tw_close(t, was)
+    end
+    compress.BufPush(t.buf, 0)
+end
+
+func _write_footer(w: _Writer*):
+    mut t := _Tw {}
+    mut nodes := 1 + w[0].ncols
+    repeat w[0].ncols in i:
+        if _wcol(w, i)[0].field.list: nodes += 2 end
+    end
+    _tw_i32(t, 1, 2)
+    _tw_list(t, 2, 12, nodes)
+    _tw_group(t, "schema", -1, w[0].ncols, false)
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        rep := c[0].field.nullable ? 1 : 0
+        if c[0].field.list:
+            _tw_group(t, c[0].field.name, rep, 1, true)
+            _tw_group(t, "list", 2, 1, false)
+            _tw_leaf(t, c, "element", 1)
+        else:
+            _tw_leaf(t, c, c[0].field.name, rep)
+        end
+    end
+    t.last = 2
+    _tw_i64(t, 3, w[0].rows)
+    _tw_list(t, 4, 12, w[0].groups)
+    compress.BufPushBuf(t.buf, w[0].meta.buf)
+    if w[0].keys.Len() > 0:
+        _tw_list(t, 5, 12, w[0].keys.Len())
+        repeat w[0].keys.Len() in i:
+            t.last = 0
+            _tw_text(t, 1, w[0].keys.Get(i))
+            _tw_text(t, 2, w[0].texts.Get(i))
+            compress.BufPush(t.buf, 0)
+        end
+        t.last = 5
+    end
+    _tw_text(t, 6, "salam-parquet version 1.0.0 (build std)")
+    _tw_list(t, 7, 12, w[0].ncols)
+    repeat w[0].ncols:
+        t.last = 0
+        part := _tw_open(t, 1)
+        _tw_close(t, part)
+        compress.BufPush(t.buf, 0)
+    end
+    compress.BufPush(t.buf, 0)
+    n := t.buf.len
+    _put_le(t.buf, n as i64, 4)
+    compress.BufPushBytes(t.buf, "PAR1" as void*, 4)
+    _put(w, t.buf.data, t.buf.len)
+    compress.BufFree(t.buf)
+end
+
+func _check(w: _Writer*) throw:
+    if w == null: throw _fail(ErrorKind.InvalidArgument, "the writer is closed", "parquet.closed") end
+    if w[0].failed:
+        throw _fail(
+            ErrorKind.InvalidArgument, w[0].err + "", "parquet.write"
+        ).Wrap("parquet").OwnMessage()
+    end
+end
+
+func _flush(w: _Writer*) throw:
+    try _check(w)
+    if w[0].ncols == 0 or w[0].done: ret end
+    if not _even(w): _wrong(w, _uneven(w)) end
+    try _check(w)
+    _write_group(w)
+    try _check(w)
+end
+
+func _uneven(w: _Writer*): str:
+    rows := _wcol(w, 0)[0].rows
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        if c[0].open: ret "column '" + c[0].field.name + "' has a list that is not closed" end
+        if c[0].rows != rows:
+            ret "column '" + c[0].field.name + "' has " + c[0].rows + " rows but '" +
+                _wcol(w, 0)[0].field.name + "' has " + rows
+        end
+    end
+    ret str.Clone("the columns do not match")
+end
+
+func _finish(w: _Writer*) throw:
+    try _check(w)
+    if w[0].done: ret end
+    if w[0].ncols == 0: _wrong(w, str.Clone("the file has no columns")) end
+    try _flush(w)
+    _write_footer(w)
+    w[0].done = true
+    if w[0].to_file:
+        if not compress.SinkClose(w[0].sink): _wrong(w, str.Clone("the file could not be written")) end
+        w[0].sink.fp = null
+    end
+    try _check(w)
+end

@@ -1,0 +1,317 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import math
+import compress
+
+func _put_hybrid(b &: compress.ByteBuf, v: int*, count: int, width: int):
+    bytes := (width + 7) / 8
+    mut i := 0
+    until i < count:
+        mut run := 1
+        until i + run < count and v[i + run] == v[i]:
+            run++
+        end
+        if run >= 8:
+            _put_uvar(b, (run as u64) << 1)
+            _put_le(b, v[i] as i64, bytes)
+            i += run
+            continue
+        end
+        mut stop := i
+        mut more := true
+        until more:
+            stop += 8
+            more = stop < count
+            if stop + 8 <= count:
+                mut same := 1
+                until same < 8 and v[stop + same] == v[stop]:
+                    same++
+                end
+                if same == 8: more = false end
+            end
+        end
+        groups := (stop - i) / 8
+        _put_uvar(b, ((groups as u64) << 1) | 1)
+        mut acc := 0 as u64
+        mut have := 0
+        repeat groups * 8 in k:
+            if i + k < count: acc |= (v[i + k] as u64) << have end
+            have += width
+            until have >= 8:
+                compress.BufPush(b, (acc & 255) as int)
+                acc >>= 8
+                have -= 8
+            end
+        end
+        i = stop
+    end
+end
+
+func _put_levels(b &: compress.ByteBuf, p: u8*, from: int, count: int, max: int):
+    codes := mem.MustAllocate(((count as i64) * 4 + 4) as u64) as int*
+    defer mem.Free(codes as void*)
+    repeat count in i:
+        codes[i] = p[from + i] as int
+    end
+    at := b.len
+    _put_le(b, 0, 4)
+    _put_hybrid(b, codes, count, _bits_for(max as i64))
+    size := b.len - at - 4
+    repeat 4 in i:
+        compress.BufSet(b, at + i, (size >> (8 * i)) & 255)
+    end
+end
+
+func _put_delta(b &: compress.ByteBuf, v: i64*, count: int, narrow: bool):
+    _put_uvar(b, 128)
+    _put_uvar(b, 4)
+    _put_uvar(b, count as u64)
+    first := count > 0 ? v[0] : 0
+    _put_zigzag(b, narrow ? _narrow(first) : first)
+    step := mem.MustAllocate(1024 as u64) as i64*
+    defer mem.Free(step as void*)
+    mut at := 1
+    until at < count:
+        take := count - at < 128 ? count - at : 128
+        mut low := 0 as i64
+        repeat take in i:
+            gap := (v[at + i] as u64) - (v[at + i - 1] as u64)
+            step[i] = narrow ? _narrow(gap as i64) : gap as i64
+            if i == 0 or step[i] < low: low = step[i] end
+        end
+        _put_zigzag(b, low)
+        widths := b.len
+        _put_le(b, 0, 4)
+        repeat 4 in m:
+            from := m * 32
+            if from >= take: break end
+            mut top := 0 as u64
+            repeat 32 in i:
+                if from + i < take:
+                    top |= (step[from + i] as u64) - (low as u64)
+                end
+            end
+            width := _bits_for(top as i64)
+            compress.BufSet(b, widths + m, width)
+            _put_wide(b, step, from, take, low, width)
+        end
+        at += take
+    end
+end
+
+func _narrow(v: i64): i64:
+    x := v & 4294967295
+    ret x >= 2147483648 ? x - 4294967296 : x
+end
+
+func _put_wide(b &: compress.ByteBuf, step: i64*, from: int, take: int, low: i64, width: int):
+    mut acc := 0
+    mut have := 0
+    repeat 32 in i:
+        mut v := 0 as u64
+        if from + i < take: v = (step[from + i] as u64) - (low as u64) end
+        mut left := width
+        until left > 0:
+            part := 8 - have < left ? 8 - have : left
+            acc |= (((v & 255) as int) & ((1 << part) - 1)) << have
+            v >>= part as u64
+            have += part
+            left -= part
+            if have == 8:
+                compress.BufPush(b, acc)
+                acc = 0
+                have = 0
+            end
+        end
+    end
+end
+
+func _put_plain(b &: compress.ByteBuf, phys: int, width: int, v &: _Vals, from: int, count: int):
+    if count == 0: ret end
+    switch phys:
+        _P_BOOL:
+            mut acc := 0
+            repeat count in i:
+                acc |= (v.words[from + i] as int) << (i % 8)
+                if i % 8 == 7 or i == count - 1:
+                    compress.BufPush(b, acc)
+                    acc = 0
+                end
+            end
+            break
+        end
+        _P_INT32:
+            cells := mem.MustAllocate(((count as i64) * 4) as u64) as i32*
+            defer mem.Free(cells as void*)
+            repeat count in i:
+                cells[i] = v.words[from + i] as i32
+            end
+            compress.BufPushBytes(b, cells as void*, count * 4)
+            break
+        end
+        _P_FLOAT:
+            cells := mem.MustAllocate(((count as i64) * 4) as u64) as f32*
+            defer mem.Free(cells as void*)
+            d := v.Doubles()
+            repeat count in i:
+                cells[i] = d[from + i] as f32
+            end
+            compress.BufPushBytes(b, cells as void*, count * 4)
+            break
+        end
+        _P_INT64, _P_DOUBLE:
+            compress.BufPushBytes(b, _add(v.words as void*, (from as i64) * 8), count * 8)
+            break
+        end
+        _P_FIXED:
+            compress.BufPushBytes(b, _add(v.buf as void*, v.offs[from]), count * width)
+            break
+        end
+        else:
+            repeat count in i:
+                at := v.offs[from + i]
+                size := v.offs[from + i + 1] - at
+                _put_le(b, size, 4)
+                compress.BufPushBytes(b, _add(v.buf as void*, at), size as int)
+            end
+        end
+    end
+end
+
+func _put_split(b &: compress.ByteBuf, phys: int, width: int, v &: _Vals, from: int, count: int):
+    mut flat := compress.NewByteBuf()
+    defer compress.BufFree(flat)
+    _put_plain(flat, phys, width, v, from, count)
+    p := flat.data as u8*
+    repeat width in k:
+        repeat count in i:
+            compress.BufPush(b, p[i * width + k] as int)
+        end
+    end
+end
+
+func _put_front(b &: compress.ByteBuf, v &: _Vals, from: int, count: int):
+    heads := mem.MustAllocate(((count as i64) * 8 + 8) as u64) as i64*
+    defer mem.Free(heads as void*)
+    tails := mem.MustAllocate(((count as i64) * 8 + 8) as u64) as i64*
+    defer mem.Free(tails as void*)
+    repeat count in i:
+        at := v.offs[from + i]
+        size := v.offs[from + i + 1] - at
+        mut same := 0 as i64
+        if i > 0:
+            old := v.offs[from + i - 1]
+            until same < size and same < at - old and v.buf[old + same] == v.buf[at + same]:
+                same++
+            end
+        end
+        heads[i] = same
+        tails[i] = size - same
+    end
+    _put_delta(b, heads, count, false)
+    _put_delta(b, tails, count, false)
+    repeat count in i:
+        compress.BufPushBytes(
+            b, _add(v.buf as void*, v.offs[from + i] + heads[i]), tails[i] as int
+        )
+    end
+end
+
+func _same_value(v &: _Vals, a: int, b: int): bool:
+    if v.kind != _K_BYTES: ret v.words[a] == v.words[b] end
+    x := v.offs[a]
+    y := v.offs[b]
+    n := v.offs[a + 1] - x
+    if v.offs[b + 1] - y != n: ret false end
+    mut i := 0 as i64
+    until i < n:
+        if v.buf[x + i] != v.buf[y + i]: ret false end
+        i++
+    end
+    ret true
+end
+
+func _hash_value(v &: _Vals, i: int): u64:
+    if v.kind == _K_BYTES:
+        at := v.offs[i]
+        ret compress.XXH64(_add(v.buf as void*, at), (v.offs[i + 1] - at) as int, 0)
+    end
+    h := (v.words[i] as u64) * (11400714819323198485 as u64)
+    ret h ^ (h >> 32)
+end
+
+func _find_codes(v &: _Vals, codes: int*, firsts: int*, limit: int): int:
+    mut slots := 1024
+    until slots < v.n * 2 and slots < 1073741824:
+        slots *= 2
+    end
+    table := mem.MustAllocateZeroed(((slots as i64) * 4) as u64) as int*
+    defer mem.Free(table as void*)
+    mut found := 0
+    repeat v.n in i:
+        mut slot := (_hash_value(v, i) & ((slots - 1) as u64)) as int
+        until table[slot] != 0 and not _same_value(v, firsts[table[slot] - 1], i):
+            slot = (slot + 1) & (slots - 1)
+        end
+        if table[slot] == 0:
+            if found >= limit: ret -1 end
+            firsts[found] = i
+            found++
+            table[slot] = found
+        end
+        codes[i] = table[slot] - 1
+    end
+    ret found
+end
+
+func _less(kind: Type, v &: _Vals, a: int, b: int): bool:
+    if v.kind == _K_DOUBLES:
+        d := v.Doubles()
+        ret d[a] < d[b]
+    end
+    if v.kind == _K_WORDS:
+        if kind == Type.UInt64: ret (v.words[a] as u64) < (v.words[b] as u64) end
+        ret v.words[a] < v.words[b]
+    end
+    x := v.offs[a]
+    y := v.offs[b]
+    n := v.offs[a + 1] - x
+    m := v.offs[b + 1] - y
+    flip := kind == Type.Decimal ? 128 : 0
+    mut i := 0 as i64
+    until i < n and i < m:
+        p := (v.buf[x + i] as int) ^ (i == 0 ? flip : 0)
+        q := (v.buf[y + i] as int) ^ (i == 0 ? flip : 0)
+        if p != q: ret p < q end
+        i++
+    end
+    ret n < m
+end
+
+func _range(kind: Type, v &: _Vals, low &: int, high &: int): bool:
+    low = -1
+    high = -1
+    repeat v.n in i:
+        if v.kind == _K_DOUBLES:
+            x := v.Doubles()[i]
+            if math.IsNaN(x): continue end
+        end
+        if low < 0 or _less(kind, v, i, low): low = i end
+        if high < 0 or _less(kind, v, high, i): high = i end
+    end
+    ret low >= 0
+end

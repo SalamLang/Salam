@@ -408,3 +408,35 @@ and cached on its own, so a page's script does not need them. A page whose tree 
 elements, attributes and literals (`page_is_plain`) cannot name anything from
 std, so the built-in packages are not loaded for it at all. `SALAM_LEAK_STD=1`, `SALAM_CHECK_STD=1` and a page
 inside the std or compiler folder keep them.
+
+### Keeping std code in a page server build
+
+After an edit the server has to be built again, but the std code in it is
+usually the same as before. The compiler still analyses the whole program. It
+then takes a digest of the analysed std code (`llvm_stdkept.salam`):
+
+- the tree of every std function and generic instance the server reaches, with
+  its types, source positions, the functions it calls and whether a call hands
+  out new text. A user function that std code calls counts by its signature;
+- the types and constants of all packages. User types and constants count too,
+  because a generic instance can hold them;
+- how often the name of a private std function appears in the program, the
+  settings, the compiler and the CPU level.
+
+A record in `<cache>/salam/pkgcache/std-kept` under that digest lists the stored
+objects, the functions in them, the globals they need from the program, and the
+packages and startup order they lead to. When there is one, each std function is
+written as an empty stub, only the object of the program itself is compiled, and
+the stored objects are linked. The server has the same bytes as one built
+without the record.
+
+A record that does not fit is never used in part. If the program needs a helper
+or a std function the record does not list, has another startup order, or an
+object is missing or damaged, the build starts again without it and writes a new
+record. The records are trimmed with the rest of the cache. They are used only
+by the native backend in checked builds of a page server, and not by the helper
+of `salam serve`, which has std loaded already.
+
+Anything new that code generation reads from the analysis must go into the
+digest (`sk_node`, `sk_key`). The test `tools/bash/test-std-kept.sh` compares
+each server with one built without a record.

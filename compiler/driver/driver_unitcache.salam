@@ -312,8 +312,23 @@ func unit_cached_build(
     end
     mut units := Vector {} as Vector<NsUnit>
     defer units.Free()
+    pc := PkgCache { active = true, dir = dir, seed = seed }
+    kept := lv.StdKeptNow()
+    if kept.hit:
+        mut only := NsUnit {}
+        if not kept_std_split(opt, ll_src, only, why):
+            kept_std_fail(lgr, why)
+            ret false
+        end
+        repeat kept.objects.Len():
+            units.Push(NsUnit {})
+        end
+        units.Push(only)
+    end
+    g_ns_note = NsNote {}
+    g_ns_noting = not kept.hit and str.Len(kept.key) > 0
     mut broken := false
-    if not ns_split(opt, ll_src, not unit_cache_native(opt), units, broken):
+    if not kept.hit and not ns_split(opt, ll_src, not unit_cache_native(opt), units, broken):
         lg.Log(
             lgr,
             lg.PH_DRIVER,
@@ -322,7 +337,7 @@ func unit_cached_build(
         )
         ret false
     end
-    pc := PkgCache { active = true, dir = dir, seed = seed }
+    g_ns_noting = false
     g_ll_tmp_seq++
     stem := os.TempDir() + "/salam-unit-" + driver_pid() + "-" + time.NowMicros() + "-" +
         g_ll_tmp_seq
@@ -346,11 +361,27 @@ func unit_cached_build(
     defer todo_keys.Free()
     mut todo_shipped := Vector {} as Vector<str>
     defer todo_shipped.Free()
+    mut std_keys := Vector {} as Vector<str>
+    defer std_keys.Free()
     mut ok := true
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     repeat units.Len() in i:
         obj := stem + "-" + str.FromInt(i as i64) + ".o"
         objs.Push(obj)
+        if kept.hit and i != root:
+            held := pth.PathBase(kept.objects.Get(i))
+            key := str.Substr(held, 0, str.Len(held) - 2)
+            if not pkg_fetch(pc, key, obj):
+                each made in objs:
+                    _rm := os.Remove(made)
+                end
+                pf.End(pf.TP_CODEGEN, _pt)
+                kept_std_fail(lgr, held)
+                ret false
+            end
+            hits.Push(key)
+            continue
+        end
         mut unit := units.Get(i)
         if opt.keep_temp and unit_cache_native(opt) and os.WriteFile(
             obj + ".ll", unit_text(unit)
@@ -361,6 +392,9 @@ func unit_cached_build(
             unit.digest = unit_digest(unit.code)
         end
         key := i == root ? "" : unit_key(seed, unit)
+        if i != root:
+            std_keys.Push(key)
+        end
         if not opt.force and pkg_fetch(pc, key, obj):
             hits.Push(key)
             continue
@@ -419,6 +453,7 @@ func unit_cached_build(
             end
         end
         pkg_trim_if_due(dir, fresh_keys.Len() > 0)
+        kept_std_store(std_keys, pc)
     else:
         each used in hits:
             pkg_drop(pc, used)
@@ -430,6 +465,10 @@ func unit_cached_build(
         else os.Exists(made):
             _rm := os.Remove(made)
         end
+    end
+    if not ok and kept.hit:
+        kept_std_fail(lgr, str.Len(why) > 0 ? why : "link")
+        ret false
     end
     if not ok:
         if not g_libc_gap:
@@ -443,6 +482,9 @@ func unit_cached_build(
         ret false
     end
     srv_note_unit(str.Equals(o.libc, "salam") and o.extra_objects.Len() == 0)
+    if kept.hit:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "std code: kept from an earlier build")
+    end
     pf.Count(pf.TC_MODULES_BUILT, (fresh_keys.Len() - shipped_hits + 1) as i64)
     pf.Count(pf.TC_MODULES_CACHED, (hits.Len() + shipped_hits) as i64)
     lg.Log(

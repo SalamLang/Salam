@@ -16,6 +16,17 @@ package onnx
 import str
 import ai.tensor
 
+struct _Window:
+    pub kh: int = 1
+    pub kw: int = 1
+    pub sh: int = 1
+    pub sw: int = 1
+    pub pt: int = 0
+    pub pl: int = 0
+    pub pb: int = 0
+    pub pr: int = 0
+end
+
 func _norm_axis(axis: i64, rank: int): int:
     mut a := axis as int
     if a < 0: a += rank end
@@ -131,12 +142,7 @@ func _matmul(model &: Model, node &: Node, env &: _Env): bool:
     mut a := tensor.Empty()
     mut b := tensor.Empty()
     if _in(model, node, env, 0, a) == false or _in(model, node, env, 1, b) == false: ret false end
-    mut y := tensor.Empty()
-    if a.Rank() == 3 and b.Rank() == 3:
-        y = tensor.BatchMatMul(a, b)
-    else:
-        y = tensor.MatMul(a, b)
-    end
+    mut y := tensor.MatMulN(a, b)
     if y.IsEmpty():
         model.error = "MatMul: shapes " + tensor.ShapeString(a) + " x " + tensor.ShapeString(b)
         ret false
@@ -156,14 +162,16 @@ func _gemm(model &: Model, node &: Node, env &: _Env): bool:
     mut aa := tensor.Empty()
     mut bb := tensor.Empty()
     if ta: aa = tensor.Transpose2D(a) else:
-        aa = tensor.Clone(a)
+        aa.data = a.data
+        aa.shape = a.shape
     end
     if tb: bb = tensor.Transpose2D(b) else:
-        bb = tensor.Clone(b)
+        bb.data = b.data
+        bb.shape = b.shape
     end
     mut y := tensor.MatMul(aa, bb)
-    aa.Free()
-    bb.Free()
+    if ta: aa.Free() end
+    if tb: bb.Free() end
     if y.IsEmpty():
         model.error = "Gemm: shapes " + tensor.ShapeString(a) + " x " + tensor.ShapeString(b)
         ret false
@@ -189,41 +197,36 @@ func _gemm(model &: Model, node &: Node, env &: _Env): bool:
     ret true
 end
 
-func _window(
-    node &: Node, kh &: int, kw &: int, sh &: int, sw &: int, ph &: int, pw &: int, msg &: str
-): bool:
-    sh = 1
-    sw = 1
-    ks := node.AttrIndex("strides")
-    if ks >= 0:
-        s := node.attrs.Get(ks)
-        if s.ints.Len() >= 2:
-            sh = s.ints.Get(0) as int
-            sw = s.ints.Get(1) as int
-        end
+func _ceil_adds(size: int, k: int, s: int, lo: int, hi: int): bool:
+    span := size + lo + hi - k
+    if span < 0 or span % s == 0: ret false end
+    ret (span / s + 1) * s < size + lo
+end
+
+func _same_pads(size: int, k: int, s: int, upper: bool, lo &: int, hi &: int):
+    mut total := ((size + s - 1) / s - 1) * s + k - size
+    if total < 0: total = 0 end
+    lo = total / 2
+    if upper == false: lo = total - total / 2 end
+    hi = total - lo
+end
+
+func _two_ints(node &: Node, name: str, a &: int, b &: int, msg &: str): bool:
+    k := node.AttrIndex(name)
+    if k < 0: ret true end
+    v := node.attrs.Get(k)
+    if v.ints.Len() != 2 or v.ints.Get(0) < 1 or v.ints.Get(1) < 1:
+        msg = node.op + ": bad " + name
+        ret false
     end
-    ph = 0
-    pw = 0
-    kp := node.AttrIndex("pads")
-    if kp >= 0:
-        p := node.attrs.Get(kp)
-        if p.ints.Len() >= 4:
-            if p.ints.Get(0) != p.ints.Get(2) or p.ints.Get(1) != p.ints.Get(3):
-                msg = node.op + ": asymmetric pads are not supported"
-                ret false
-            end
-            ph = p.ints.Get(0) as int
-            pw = p.ints.Get(1) as int
-        end
-    end
-    kk := node.AttrIndex("kernel_shape")
-    if kk >= 0:
-        k := node.attrs.Get(kk)
-        if k.ints.Len() >= 2:
-            kh = k.ints.Get(0) as int
-            kw = k.ints.Get(1) as int
-        end
-    end
+    a = v.ints.Get(0) as int
+    b = v.ints.Get(1) as int
+    ret true
+end
+
+func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
+    if _two_ints(node, "strides", win.sh, win.sw, msg) == false: ret false end
+    if _two_ints(node, "kernel_shape", win.kh, win.kw, msg) == false: ret false end
     kd := node.AttrIndex("dilations")
     if kd >= 0:
         d := node.attrs.Get(kd)
@@ -234,9 +237,44 @@ func _window(
             end
         end
     end
-    if node.AttrInt("group", 1) != 1:
-        msg = node.op + ": grouped convolution is not supported"
+    mut mode := "NOTSET"
+    ka := node.AttrIndex("auto_pad")
+    if ka >= 0:
+        a := node.attrs.Get(ka)
+        if str.Len(a.s) > 0: mode = a.s end
+    end
+    if str.Equals(mode, "SAME_UPPER") or str.Equals(mode, "SAME_LOWER"):
+        upper := str.Equals(mode, "SAME_UPPER")
+        _same_pads(h, win.kh, win.sh, upper, win.pt, win.pb)
+        _same_pads(w, win.kw, win.sw, upper, win.pl, win.pr)
+    else str.Equals(mode, "NOTSET"):
+        kp := node.AttrIndex("pads")
+        if kp >= 0:
+            p := node.attrs.Get(kp)
+            mut good := p.ints.Len() == 4
+            repeat p.ints.Len() in i:
+                if p.ints.Get(i) < 0: good = false end
+            end
+            if good == false:
+                msg = node.op + ": bad pads"
+                ret false
+            end
+            win.pt = p.ints.Get(0) as int
+            win.pl = p.ints.Get(1) as int
+            win.pb = p.ints.Get(2) as int
+            win.pr = p.ints.Get(3) as int
+        end
+    else str.Equals(mode, "VALID") == false:
+        msg = node.op + ": unknown auto_pad " + mode
         ret false
+    end
+    if node.AttrInt("ceil_mode", 0) != 0:
+        if _ceil_adds(
+            h, win.kh, win.sh, win.pt, win.pb
+        ) or _ceil_adds(w, win.kw, win.sw, win.pl, win.pr):
+            msg = node.op + ": ceil_mode is not supported for this input size"
+            ret false
+        end
     end
     ret true
 end
@@ -249,24 +287,27 @@ func _conv(model &: Model, node &: Node, env &: _Env): bool:
         model.error = str.Clone("Conv: only 2D convolution is supported")
         ret false
     end
-    mut kh := w.shape.Get(2)
-    mut kw := w.shape.Get(3)
-    mut sh := 1
-    mut sw := 1
-    mut ph := 0
-    mut pw := 0
+    mut win := _Window { kh = w.shape.Get(2), kw = w.shape.Get(3) }
     mut msg := ""
-    if _window(node, kh, kw, sh, sw, ph, pw, msg) == false:
+    if _window(node, x.shape.Get(2), x.shape.Get(3), win, msg) == false:
         model.error = msg
+        ret false
+    end
+    if win.kh != w.shape.Get(2) or win.kw != w.shape.Get(3):
+        model.error = "Conv: kernel_shape does not match weight " + tensor.ShapeString(w)
         ret false
     end
     mut bias := tensor.Empty()
     if node.inputs.Len() > 2 and str.Len(node.inputs.Get(2)) > 0:
         if _in(model, node, env, 2, bias) == false: ret false end
     end
-    mut y := tensor.Conv2DForward(x, w, bias, sh, sw, ph, pw)
+    group := node.AttrInt("group", 1) as int
+    mut y := tensor.Conv2DPadded(
+        x, w, bias, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr, group
+    )
     if y.IsEmpty():
-        model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w)
+        model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w) +
+            ", group " + group
         ret false
     end
     _emit(node, env, 0, y)
@@ -280,28 +321,30 @@ func _pool(model &: Model, node &: Node, env &: _Env): bool:
         model.error = node.op + ": only 2D pooling is supported"
         ret false
     end
-    mut kh := 1
-    mut kw := 1
-    mut sh := 1
-    mut sw := 1
-    mut ph := 0
-    mut pw := 0
+    mut win := _Window {}
     mut msg := ""
-    if _window(node, kh, kw, sh, sw, ph, pw, msg) == false:
+    if _window(node, x.shape.Get(2), x.shape.Get(3), win, msg) == false:
         model.error = msg
-        ret false
-    end
-    if ph != 0 or pw != 0:
-        model.error = node.op + ": padded pooling is not supported"
         ret false
     end
     mut y := tensor.Empty()
     if str.Equals(node.op, "MaxPool"):
-        mut am := tensor.Empty()
-        y = tensor.MaxPool2DForward(x, kh, kw, sh, sw, am)
-        am.Free()
+        y = tensor.MaxPool2DPadded(
+            x, win.kh, win.kw, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr
+        )
     else:
-        y = tensor.AvgPool2DForward(x, kh, kw, sh, sw)
+        y = tensor.AvgPool2DPadded(
+            x,
+            win.kh,
+            win.kw,
+            win.sh,
+            win.sw,
+            win.pt,
+            win.pl,
+            win.pb,
+            win.pr,
+            node.AttrInt("count_include_pad", 0) != 0
+        )
     end
     if y.IsEmpty():
         model.error = node.op + ": bad window for " + tensor.ShapeString(x)

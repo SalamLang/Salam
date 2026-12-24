@@ -413,6 +413,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
 - Page builds do less work: messages, reserved script names and member aliases are found through an index, the syntax tree is no longer copied node by node for every std module, and the key of std is remembered while the size and time of its files are the same. Persian pages and pages that use `gui.ui` gain most.
 - `salam serve --render` builds the server again in less time on Linux and macOS: the step that passes large values by address is done once for the std functions, not on every save. Temporaries of that step are numbered per function, so the second build of a new project finds more std objects in the cache.
@@ -459,6 +460,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On Windows the build cache was used only when `HOME`, `XDG_CACHE_HOME` or `SALAM_CACHE` was set, which a normal Windows session does not do. It now uses `LOCALAPPDATA`, and a damaged entry is replaced.
 - A page server no longer loses one byte of memory for each request to `/` (`nav.Normalize`).
 - `net.dns` and `net.doh` free the DNS messages they decode, so a program that looks up names for a long time no longer grows. `dns.FreeMessage` and `dns.FreeRecords` free your own. The lists from `LookupTXT`, `LookupHost` and the other lookups own every text, so `FreeAll()` is safe on them; before, `doh.LookupHost` of an IP address put your own text in the list and `FreeAll()` crashed.
 - Builds that share the package cache, such as two run at once on a new machine, no longer read a native library object, source tree or prebuilt archive that another is still writing ("sqlite3-0.o: not an ELF object").

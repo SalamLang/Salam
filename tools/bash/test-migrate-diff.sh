@@ -47,9 +47,9 @@ for dialect in sqlite postgres mysql; do
 done
 
 echo "== refused"
-sed -i.bak 's/pub age: int = 18/pub age: str = "18"/' sqlite/models/user.salam
+sed -i.bak 's/pub title: str = ""/pub title: int = 0/' sqlite/models/user.salam
 diff_run retype sqlite
-sed -i.bak 's/pub age: str = "18"/pub age: int = 18/; s/pub views: i64? = null/pub views: i64? = null\
+sed -i.bak 's/pub title: int = 0/pub title: str = ""/; s/pub views: i64? = null/pub views: i64? = null\
     pub words: int = 0\
     pub slug: str/' sqlite/models/user.salam
 diff_run slug sqlite
@@ -60,6 +60,47 @@ printf 'CREATE TABLE "old_logs" ("id" INTEGER PRIMARY KEY);\n' >postgres/migrati
 diff_run keep postgres
 diff_run gone postgres --drop-table=old_logs
 show postgres/migrations/005_gone.sql
+
+echo "== rebuild"
+mkdir -p re/models
+printf '[db]\ndialect = "sqlite"\n' >re/salam.toml
+printf 'include models "models/all.salam"\n\nfunc main:\n    a := models.Account {}\n    println a.id\nend\n' >re/main.salam
+account() {
+    printf 'package models\n\npub struct Account:\n    table = "accounts"\n    pub id: int = 0\n%s\nend\n' "$1" >re/models/all.salam
+}
+account '    pub age: int = 18
+    pub bio: str? = null
+    pub spare: str? = null
+    unique(age)'
+diff_run init re
+printf 'CREATE INDEX "by_spare" ON "accounts" ("spare");\n' >re/migrations/002_hand.sql
+account '    pub age: str = "18"
+    pub about: str = ""
+    was(about, "bio")'
+diff_run change re
+show re/migrations/003_change.sql re/migrations/003_change.down.sql
+diff_run again re
+account '    pub age: str = "19"
+    pub about: str? = null'
+diff_run keepdef re
+grep DEFAULT re/migrations/004_keepdef.sql
+rm re/migrations/004_keepdef.sql re/migrations/004_keepdef.down.sql
+account '    pub age: str = "18"
+    pub about: str = ""
+    pub ratio: f64 = 0.5'
+diff_run ratio re
+account '    pub age: str = "18"
+    pub about: str = ""
+    pub ratio: str = ""'
+diff_run text re
+rm re/migrations/004_ratio.sql re/migrations/004_ratio.down.sql
+printf 'CREATE TRIGGER t AFTER DELETE ON accounts BEGIN SELECT 1; END;\n' >re/migrations/004_trigger.sql
+account '    pub age: str? = null
+    pub about: str = ""'
+diff_run trigger re
+printf 'ALTER TABLE accounts ADD COLUMN mark TEXT CHECK (mark <> %s);\n' "''" >re/migrations/004_trigger.sql
+diff_run check re
+ls re/migrations
 
 models() {
     mkdir -p "$1/models"

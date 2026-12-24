@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mongodb`: `Encryption.AutoDecrypt` (Persian `رمزگشایی خودکار`) makes a client decrypt every encrypted value it reads.
+- `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
 - `db.mongodb` field level encryption can keep the master key in AWS KMS: give `aws` in the providers and create data keys with `kmsProvider` `aws`. Tested against a stand-in that checks the request signatures, not against AWS.
 - `salam init --type=api --db=sqlite` writes a starter whose `store/` keeps the users in SQLite through `db.orm` (`orm.Pool`, `orm.Page`, `orm.Insert`, `orm.Get`, `orm.Delete`), with `database_url` in `Config`, `DATABASE_URL` in the Dockerfile, `fly.toml` and systemd unit, and `*.db` in `.gitignore`. The default starter is unchanged and still needs no database. Every starter now has `[db]` with `dialect = "sqlite"` and a stored `User` model, so the build checks it against `migrations/001_users.sql`.
 - `db.mongodb` logs in with Kerberos (`authMechanism=GSSAPI`) on Linux through the new `db.mongodb.kerberos` package, which loads the system's MIT Kerberos library: a ticket or a password, `SERVICE_NAME`, `SERVICE_HOST` and `SERVICE_REALM`, and a client pool. Tested against an MIT KDC with a stand-in server, not against MongoDB Enterprise.
@@ -38,6 +40,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Fixes a memory leak in `os.TempDir`: when `TEMP`, `TMP` or `TMPDIR` is set, the text it returned was never freed.
 - Fixes a memory leak in ordinary calls: text made for one argument was never freed when an earlier argument of the same call was a function call or a changing value, for example `println count(), name()`. Arguments are still evaluated from left to right.
 - Fixes wrong values with the C backend, seen in `--release` builds: a slice of an array literal that a call returns, such as `a := keep([10, 20, 30])`, pointed at memory that was already reused. No error was shown.
+- Fixes a use after free with the C backend when a vector or array inside an element is used while the same statement makes the outer vector grow, as in `v[0].row[0] += grow(v)`, `v[0].row[grow(v) - 1]` and `v[0].a[grow(v) - 1]++`. The native backend was already right.
 - Fixes memory leaks in ordinary text code. `each c in text` never freed the characters it made. Text kept in a local was never freed when the same name was declared again elsewhere in the function. Text that a `switch`, a `match`, a `repeat` count, `len(...)` or an index such as `f(x)[0]` starts from was lost too. `each c in word`, where `word` comes from `Split`, is no longer refused with E345.
 - Fixes the most common text leak: a function that builds its result in a local, `mut out := ""`, `out += x`, `ret out`, now hands over text that its caller frees. When nothing was added, the caller gets its own copy of the literal. The same goes for a function that contains a `match` used as a value, one that returns one of several locals with the same name, and text replaced by `x = c`.
 - The compiler frees memory that it kept until exit, such as parsed `salam.toml` files, the rules of validated types and the numbers written to its cache.
@@ -425,6 +428,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam serve --render` missed a save that made a file as many bytes shorter as seconds had passed since the save before, for example five characters fewer after five seconds. A second save in the same second that kept the size was missed too.
 - `each` over an expression with `try`, such as `each r in try list():`, compiles instead of failing with "redefinition of '__pb...'".
 - Hovering a function of `queries` in an editor shows its signature and the package name.
 - W361 now also warns when `routes/`, `services/`, `lib/`, `main.salam` or `config.salam` of an API project import `queries` (Persian `پرسمان ها`).

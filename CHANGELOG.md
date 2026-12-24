@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The editor support (`salam lsp`) knows the built-in ORM: an error in a `queries/*.sql` file is shown on its line in that file, go to definition and hover on `queries.X` lead to the SQL, renaming a model field also changes it in `unique`, `index`, `key`, `references` and `was` (a rename that would leave a stored column with no migration is refused, so a field without an `@db` name cannot be renamed by the editor), fields and models are completed inside them, and each of these struct members has its own help. `queries.` lists only queries and row types.
+- A `Vector<u8>` field of a stored struct is a blob column: BLOB on SQLite, `BYTEA` on PostgreSQL, `LONGBLOB` on MySQL. `db.orm` rows, `queries/` and `salam migrate diff` handle it. `db.Args` takes bytes with `sql.AddBlob`, and `db.Rows` has `Blob(col)`: your own implementation of `db.Rows` has to add it. In `queries/`, a blob result that was read as `str` before is now a `Vector<u8>`.
 - A `time.DateTime` field of a stored struct is a time column: INTEGER seconds on SQLite, `TIMESTAMPTZ` on PostgreSQL, `DATETIME` holding UTC on MySQL, in whole seconds. `db.orm` rows and `queries/` read and bind it, and `salam migrate diff` writes it.
 - Fixes a `queries/` file failing to build when it reads a column of a validated type.
 - Fixes a build with several `queries/` files that could fail with a false "two queries are named" error (E470), because the compiler read a name it had already freed.
@@ -18,6 +20,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `m.Get(k)` for a key that is not in the map no longer leaks a small block when the compiler frees the map by itself.
 - `--ownership=strict` follows a list into the function that fills it (`func fill(v &: Vector<str>)`): when that function only pushes new text, the list is freed with its texts by the caller, and `FreeAll()` on it is accepted. Before, the texts leaked in silence and `FreeAll()` was refused.
 - `--ownership=strict` frees a `HashMap` with its texts also when a function returns the map, when a function fills it through `m &:` (text keys and number values), and when the map is passed to a function that only reads it. Lists of structs may be filled through `rows &:` as well, and structs inside structs are followed.
+- `--ownership=strict` follows function values and `dyn` methods: text, structs and lists that are given to them or returned by them are freed when everything the call can run agrees, and are E345 otherwise. The heap copy behind a `dyn` value and the captured values of a returned lambda are freed too when they are only read.
 - `--ownership=strict` refuses two more leaks (E345): a map whose values are structs with new text, and `Free()` on a list or map in a struct field that gets new text.
 - `--ownership=strict` frees the new texts of a single struct that is only read, such as `show(Row { name = a + b })` and `r := make(i)`, also when the struct is passed whole to functions and methods that only read it. Before, passing it on hid the leak.
 - `--ownership=strict` frees a local list of structs (`Vector<Row>`) with the texts in their fields, when every `Push()` builds the struct in place from new text or literals and the list is only read, also when a function returns the list. When it cannot show this, it is E345; before, those texts leaked in silence.
@@ -421,6 +424,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
 - Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
 - Page builds do less work: messages, reserved script names and member aliases are found through an index, the syntax tree is no longer copied node by node for every std module, and the key of std is remembered while the size and time of its files are the same. Persian pages and pages that use `gui.ui` gain most.

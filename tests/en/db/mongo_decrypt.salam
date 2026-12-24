@@ -1,0 +1,242 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import db.mongodb
+import encoding.bson
+import mem
+import net.tcp
+import sync
+import thread
+
+const KEY_RECORD := `{"_id": {"$binary": {"base64": "NrrjSk+XThSfQ+eT9cs/yA==", "subType": "04"}}, "keyAltNames": ["vector"], "keyMaterial": {"$binary": {"base64": "UhoLrpWEl1mCGTEZi58HEkGGRKOvl4cPXaRISniSC3/S4yb3EevvnuyZtaQru/MCcLYFJm3ocDZ32x7NX5Bx+dr6NW13AqewMkLNVqJiuMiQvLTtl5Bxd+SWhiP0lWyyS2H02nE8UamBJ1aUZvhSAZDLwiSQwbmQaVbgJlCeklMTkPhElOor0bmCzXyagP5E4WJuxXWYvYZ/cISQLqPH7w==", "subType": "00"}}, "status": 0, "masterKey": {"provider": "local"}}`
+const TEXT := "ATa640pPl04Un0Pnk/XLP8gCOn804XCoPkXlbtk5q6XetgilVS9IgAc1tePATqjrYo5bTZ68F11KPU5hmpjcdW3n9plgfXOO5I4TUsrR8bVv26EmU+GWB9thQh6ja812uT0="
+
+mut port := 0
+mut followed := 0
+mut wg := sync.NewWaitGroup()
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func sealed(): bson.Binary:
+    holder := bson.Parse(`{"v": {"$binary": {"base64": "` + TEXT + `", "subType": "06"}}}`)
+    ret holder.Get("v").AsBinary()
+end
+
+func book(reply: bson.Doc, id: int):
+    reply.OpenItem().Add("_id", id).Add("secret", sealed()).Close()
+end
+
+func answer(request: bson.Doc): bson.Doc:
+    command := request.KeyAt(0)
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+        reply.Add("logicalSessionTimeoutMinutes", 30)
+    end
+    if command == "find" and request.Get("find").AsString() == "keys":
+        println "  server got a key lookup"
+        reply.Open("cursor").Add("id", 0 as i64).Add("ns", "vault.keys")
+        reply.OpenArray("firstBatch").Push(bson.Parse(KEY_RECORD))
+        reply.Close().Close()
+    else command == "find":
+        id := request.Get("singleBatch").AsBool() ? 0 as i64 : 9 as i64
+        reply.Open("cursor").Add("id", id).Add("ns", "shop.books")
+        reply.OpenArray("firstBatch")
+        book(reply, 1)
+        reply.Close().Close()
+    end
+    if command == "aggregate":
+        reply.Open("cursor").Add("id", 77 as i64).Add("ns", "shop.books")
+        reply.OpenArray("firstBatch")
+        reply.Close().Close()
+    end
+    if command == "getMore" and request.Get("getMore").AsLong() == 77 as i64:
+        followed++
+        reply.Open("cursor").Add("id", 77 as i64).Add("ns", "shop.books")
+        reply.OpenArray("nextBatch").OpenItem()
+        reply.Open("_id").Add("_data", "token").Close()
+        reply.Add("secret", sealed())
+        reply.Close().Close().Close()
+    else command == "getMore":
+        reply.Open("cursor").Add("id", 0 as i64).Add("ns", "shop.books")
+        reply.OpenArray("nextBatch")
+        book(reply, 2)
+        reply.Close().Close()
+    end
+    if command == "findAndModify":
+        reply.Open("value").Add("_id", 3).Add("secret", sealed()).Close()
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(arg: void*):
+    c := tcp.Conn { fd = arg as i64 }
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        send(c, get32(header, 4), answer(request))
+    end
+    tcp.Close(c)
+end
+
+func serve(_arg: void*):
+    srv := tcp.Bind(0)
+    port = tcp.Port(srv)
+    sync.Done(wg)
+    until tcp.Ok(srv):
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        _worker := thread.SpawnStack(serve_one, c.fd as void*, (1024 * 1024) as u64)
+    end
+end
+
+func master(shift: int): bson.Doc:
+    p := mem.Allocate(96 as u64) as u8*
+    defer mem.Free(p as void*)
+    repeat 96 in i:
+        p[i] = ((i + shift) % 256) as u8
+    end
+    providers := bson.New()
+    providers.Open("local").Add("key", bson.Binary { data = p as void*, len = 96 }).Close()
+    ret providers
+end
+
+func shown(label: str, doc: bson.Doc):
+    if doc.Has("secret") and doc.Get("secret").kind == 5:
+        println label, doc.Get("_id").AsInt(), "encrypted"
+    else doc.Has("secret"):
+        println label, doc.Get("_id").AsInt(), doc.Get("secret").AsString()
+    else:
+        println label, "nothing"
+    end
+end
+
+func read(label: str, c: mongodb.Client):
+    books := c.DB("shop").Coll("books")
+    all := bson.New()
+    shown(label + " one", books.FindOne(all))
+    println label, c.Ok(), c.Error()
+    cursor := books.Find(all)
+    until cursor.Next():
+        shown(label + " cursor", cursor.Current().AsDoc())
+    end
+    println label, cursor.Ok(), cursor.Error()
+    cursor.Close()
+    change := bson.New().Open("$set").Add("seen", true).Close()
+    shown(label + " updated", books.FindOneAndUpdate(all, change))
+    println label, c.Ok()
+end
+
+func watched(label: str, c: mongodb.Client):
+    books := c.DB("shop").Coll("books")
+    events := bson.NewArray()
+    stream := books.Watch(events)
+    before := followed
+    if stream.Next():
+        event := stream.Current().AsDoc()
+        println label, "event", event.Get("secret").kind == 5 ? "encrypted" : event.Get("secret").AsString()
+    else:
+        println label, "no event", stream.Error()
+    end
+    println label, "asked", followed - before
+    stream.Close()
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    _server := thread.SpawnStack(serve, null, (1024 * 1024) as u64)
+    sync.Wait(wg)
+    uri := "mongodb://127.0.0.1:" + port + "/?directConnection=true"
+    c := mongodb.Connect(uri)
+    vault := mongodb.Connect(uri)
+    enc := mongodb.NewEncryption(vault, "vault", "keys", master(7))
+    read("without", c)
+
+    println enc.AutoDecrypt(vault), enc.Error()
+    println enc.AutoDecrypt(c), enc.Error()
+    read("auto", c)
+    watched("auto", c)
+    session := c.StartSession()
+    shown("session", session.DB("shop").Coll("books").FindOne(bson.New()))
+    session.End()
+
+    wrong := mongodb.NewEncryption(vault, "vault", "keys", master(8))
+    println wrong.AutoDecrypt(c)
+    read("wrong", c)
+    watched("wrong", c)
+    wrong.Close()
+    read("detached", c)
+
+    pool := mongodb.NewPool(uri, 1)
+    first := pool.Acquire()
+    println enc.AutoDecrypt(first)
+    shown("pooled", first.DB("shop").Coll("books").FindOne(bson.New()))
+    pool.Release(first)
+    again := pool.Acquire()
+    shown("returned", again.DB("shop").Coll("books").FindOne(bson.New()))
+    pool.Release(again)
+    pool.Close()
+
+    println enc.AutoDecrypt(c)
+    enc.Close()
+    println enc.AutoDecrypt(c)
+    shown("after close", c.DB("shop").Coll("books").FindOne(bson.New()))
+
+    last := mongodb.NewEncryption(vault, "vault", "keys", master(7))
+    println last.AutoDecrypt(c)
+    c.Close()
+    println last.AutoDecrypt(c), last.Error()
+    last.Close()
+    vault.Close()
+end

@@ -1,0 +1,368 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import aws
+import crypto
+import db.mongodb
+import encoding
+import encoding.bson
+import mem
+import net.http
+import net.tcp
+import str
+import sync
+import time
+
+if SALAM_OS_WINDOWS:
+    extern:
+        func _putenv_s(name: str, value: str): int
+    end
+else:
+    extern:
+        func setenv(name: str, value: str, overwrite: int): int
+    end
+end
+
+const SECRET := "test-secret"
+const KEY_ARN := "arn:aws:kms:eu-west-1:111122223333:key/abcd"
+const DET := "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+
+mut port := 0
+mut kms_port := 0
+mut wg := sync.NewWaitGroup()
+mut stored := bson.Doc {}
+mut plan := "ok"
+mut held := ""
+
+func set_env(name: str, value: str):
+    if SALAM_OS_WINDOWS:
+        _putenv_s(name, value)
+    else:
+        setenv(name, value, 1)
+    end
+end
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func answer(request: bson.Doc, body: u8*, rest: int): bson.Doc:
+    command := request.KeyAt(0)
+    reply := bson.New()
+    if command == "isMaster" or command == "hello":
+        reply.Add("isWritablePrimary", true).Add("maxWireVersion", 25)
+    end
+    if command == "find":
+        reply.Open("cursor").Add("id", 0 as i64).Add("ns", "vault.keys")
+        reply.OpenArray("firstBatch")
+        if stored.handle != null: reply.Push(stored) end
+        reply.Close().Close()
+    end
+    if command == "insert":
+        start := 5 + get32(body, 5)
+        if start < rest and body[start] == (1 as u8):
+            at := start + 5 + 10
+            stored = bson.FromBytes((body as i64 + at) as void*, get32(body, at))
+        else:
+            stored = request.Get("documents.0").AsDoc()
+        end
+        reply.Add("n", 1)
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        request := bson.FromBytes((body as i64 + 5) as void*, get32(body, 5))
+        defer request.Free()
+        if request.KeyAt(0) == "shutdown": ret false end
+        send(c, get32(header, 4), answer(request, body, rest))
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    port = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func field(head: str, name: str): str:
+    lines := head.Split("\r\n")
+    defer lines.FreeAll()
+    label := name.Lower() + ": "
+    each line in lines:
+        if line.Lower().StartsWith(label):
+            ret line.Substr(label.Len(), line.Len() - label.Len())
+        end
+    end
+    ret ""
+end
+
+func request_text(c: tcp.Conn): str:
+    buf := mem.AllocateZeroed(8192 as u64) as u8*
+    defer mem.Free(buf as void*)
+    mut got := 0
+    until got < 8191:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, 8191 - got)
+        if r <= 0: break end
+        got += r
+        text := str.Clone(buf as void* as str)
+        end_of_head := text.Find("\r\n\r\n")
+        if end_of_head >= 0:
+            length := field(text.Substr(0, end_of_head), "content-length").ToInt()
+            if got >= end_of_head + 4 + length: ret text end
+        end
+    end
+    ret ""
+end
+
+func genuine(head: str, body: str): bool:
+    host := field(head, "host")
+    date := field(head, "x-amz-date")
+    token := field(head, "x-amz-security-token")
+    mut token_line := ""
+    mut token_name := ""
+    if token.Len() > 0:
+        token_line = "x-amz-security-token:" + token + "\n"
+        token_name = "x-amz-security-token;"
+    end
+    canonical := "content-type:application/x-amz-json-1.1\nhost:" + host + "\nx-amz-date:" + date +
+        "\n" + token_line + "x-amz-target:" + field(head, "x-amz-target") + "\n"
+    names := "content-type;host;x-amz-date;" + token_name + "x-amz-target"
+    cfg := aws.Config {
+        region = "eu-west-1",
+        access_key = "AKIDEXAMPLE",
+        secret_key = SECRET,
+        service = "kms"
+    }
+    now := time.Now()
+    repeat 60 in back:
+        signed := aws.SignRequest(
+            cfg, "POST", "/", "", canonical, names, crypto.Sha256Hex(body), now - back as i64
+        )
+        if signed.authorization == field(head, "authorization"): ret true end
+    end
+    ret false
+end
+
+func between(body: str, name: str): str:
+    mark := "\"" + name + "\":\""
+    at := body.Find(mark)
+    if at < 0: ret "" end
+    rest := body.Substr(at + mark.Len(), body.Len() - at - mark.Len())
+    ret rest.Substr(0, rest.Find("\""))
+end
+
+func kms_reply(head: str, body: str): str:
+    target := field(head, "x-amz-target")
+    println "  kms got", target, "signed", genuine(head, body), "token", field(head, "x-amz-security-token")
+    if plan == "refuse":
+        ret "400 Bad Request|{\"__type\":\"AccessDeniedException\",\"message\":\"not allowed\"}"
+    end
+    if plan == "garbage": ret "200 OK|{\"CiphertextBlob\":\"***\",\"Plaintext\":\"***\"}" end
+    if plan == "empty": ret "200 OK|{}" end
+    if target == "TrentService.Encrypt":
+        println "  key", between(body, "KeyId")
+        held = between(body, "Plaintext")
+        ret "200 OK|{\"CiphertextBlob\":\"" + encoding.Base64Encode("sealed-by-kms") + "\"}"
+    end
+    println "  blob sent back", between(body, "CiphertextBlob") == encoding.Base64Encode("sealed-by-kms")
+    if plan == "short": ret "200 OK|{\"Plaintext\":\"" + encoding.Base64Encode("short") + "\"}" end
+    ret "200 OK|{\"Plaintext\":\"" + held + "\"}"
+end
+
+func serve_kms():
+    srv := tcp.Bind(0)
+    kms_port = tcp.Port(srv)
+    sync.Done(wg)
+    mut running := tcp.Ok(srv)
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        text := request_text(c)
+        at := text.Find("\r\n\r\n")
+        if at < 0 or text.StartsWith("GET /stop"):
+            running = false
+        else:
+            reply := kms_reply(text.Substr(0, at), text.Substr(at + 4, text.Len() - at - 4))
+            bar := reply.Find("|")
+            body := reply.Substr(bar + 1, reply.Len() - bar - 1)
+            tcp.Write(c, "HTTP/1.1 " + reply.Substr(0, bar) + "\r\nContent-Length: " + body.Len() +
+                "\r\nConnection: close\r\n\r\n" + body)
+        end
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func endpoint(): str:
+    ret "http://127.0.0.1:" + kms_port
+end
+
+func keys(token: str): bson.Doc:
+    providers := bson.New()
+    providers.Open("aws").Add("accessKeyId", "AKIDEXAMPLE").Add("secretAccessKey", SECRET)
+    if token.Len() > 0: providers.Add("sessionToken", token) end
+    providers.Add("endpoint", endpoint()).Close()
+    ret providers
+end
+
+func master(): bson.Doc:
+    p := mem.AllocateZeroed(96 as u64)
+    providers := bson.New()
+    providers.Open("local").Add("key", bson.Binary { data = p, len = 96 }).Close()
+    mem.Free(p)
+    ret providers
+end
+
+func wanted(): bson.Doc:
+    options := bson.New().Add("kmsProvider", "aws")
+    options.Open("masterKey").Add("region", "eu-west-1").Add("key", KEY_ARN).Close()
+    ret options
+end
+
+func created(c: mongodb.Client, label: str, providers: bson.Doc, options: bson.Doc):
+    enc := mongodb.NewEncryption(c, "vault", "keys", providers)
+    made := enc.CreateDataKey(options)
+    println label, made.len, enc.Error()
+    enc.Close()
+end
+
+func opened(c: mongodb.Client, label: str, providers: bson.Doc, value: bson.Binary):
+    enc := mongodb.NewEncryption(c, "vault", "keys", providers)
+    result := enc.Decrypt(value)
+    if result.handle == null:
+        println label, enc.Error()
+    else:
+        println label, result.ToJson()
+    end
+    enc.Close()
+end
+
+func main:
+    sync.Add(wg, 2 as i64)
+    t := spawn(serve)
+    k := spawn(serve_kms)
+    sync.Wait(wg)
+    c := mongodb.Connect("mongodb://127.0.0.1:" + port + "/?directConnection=true")
+    println c.Ok()
+
+    enc := mongodb.NewEncryption(c, "vault", "keys", keys("session-1"))
+    println enc.Ok()
+    id := enc.CreateDataKey(wanted())
+    println "created", id.len, enc.Error()
+    println stored.Get("masterKey.provider").AsString(), stored.Get("masterKey.region").AsString(), stored.Get("masterKey.key").AsString()
+    values := bson.Parse(`{"ssn": "123-45-6789"}`)
+    one := enc.Encrypt(values.Get("ssn"), bson.New().Add("algorithm", DET).Add("keyId", id))
+    println "encrypted", one.len > 0, enc.Error()
+    two := enc.Encrypt(values.Get("ssn"), bson.New().Add("algorithm", DET).Add("keyId", id))
+    println "key kept", two.len == one.len
+    enc.Close()
+
+    opened(c, "decrypted", keys(""), one)
+    opened(c, "no aws", master(), one)
+    plan = "refuse"
+    opened(c, "refused", keys(""), one)
+    created(c, "refused", keys(""), wanted())
+    plan = "garbage"
+    opened(c, "garbage", keys(""), one)
+    plan = "empty"
+    created(c, "empty", keys(""), wanted())
+    plan = "short"
+    opened(c, "short", keys(""), one)
+    plan = "ok"
+
+    created(c, "bad provider", keys(""), bson.New().Add("kmsProvider", "gcp"))
+    named := bson.New()
+    named.Open("masterKey").Add("key", KEY_ARN).Close()
+    created(c, "no provider", keys(""), named)
+    created(c, "no region", keys(""), bson.New().Add("kmsProvider", "aws"))
+    created(c, "aws missing", master(), wanted())
+    created(c, "local missing", keys(""), bson.New())
+    half := bson.New()
+    half.Open("aws").Add("accessKeyId", "AKIDEXAMPLE").Add("endpoint", endpoint()).Close()
+    created(c, "half", half, wanted())
+    odd := bson.New()
+    odd.Open("aws").Add("accessKeyId", "a").Add("secretAccessKey", "b").Add("endpoint", "host/path").Close()
+    created(c, "odd endpoint", odd, wanted())
+
+    far := bson.New().Add("kmsProvider", "aws")
+    far.Open("masterKey").Add("region", "eu-west-1").Add("key", KEY_ARN).Add("endpoint", "kms.example.com").Close()
+    created(c, "custom endpoint", keys(""), far)
+    plain := bson.New()
+    plain.Open("aws").Add("accessKeyId", "AKIDEXAMPLE").Add("secretAccessKey", SECRET).Close()
+    opened(c, "stored endpoint", plain, one)
+
+    set_env("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+    set_env("AWS_SECRET_ACCESS_KEY", SECRET)
+    set_env("AWS_SESSION_TOKEN", "")
+    found := bson.New()
+    found.Open("aws").Add("endpoint", endpoint()).Close()
+    created(c, "from the environment", found, wanted())
+
+    stop := c.RunCommand("admin", bson.New().Add("shutdown", 1))
+    stop.Free()
+    c.Close()
+    headers := HashMap {} as HashMap<str, str>
+    _stopped := http.Do("GET", endpoint() + "/stop", headers, "", http.RequestOptions {})
+    join(t)
+    join(k)
+end

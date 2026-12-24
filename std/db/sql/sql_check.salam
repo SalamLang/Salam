@@ -368,6 +368,12 @@ func note_param(ck &: Checker, tok: int, kind: int, not_null: bool, table: str, 
     mut i := 0
     until i < ck.ptoks.Len():
         if ck.ptoks.Get(i) == tok:
+            if str.IsEmpty(ck.pcols.Get(i)) and ck.pkinds.Get(i) == TYPE_EXACT and
+                not str.IsEmpty(column):
+                ck.pnulls.Set(i, not_null)
+                ck.ptables.Set(i, table)
+                ck.pcols.Set(i, column)
+            end
             ret
         end
         i++
@@ -864,7 +870,7 @@ func check_cmp_types(ck &: Checker, sc &: Scope, a: int, b: int):
         ret
     end
     cname := c_name(ck, ck.p.ast.nodes.Get(cnode).tok)
-    numeric := col_kind == TYPE_INT or col_kind == TYPE_FLOAT
+    numeric := col_kind == TYPE_INT or col_kind == TYPE_FLOAT or col_kind == TYPE_EXACT
     if numeric and lit_k == TYPE_TEXT:
         if lit_is_number_text(ck, lnode):
             ret
@@ -1032,10 +1038,12 @@ func check_using(ck &: Checker, sc &: Scope, join: int, left_at: int, right_at: 
         tk := ck.p.ast.nodes.Get(n.list.Get(i)).tok
         name := c_name(ck, tk)
         mut left_has := false
+        mut left_at_idx := -1
         mut k := left_at
         until k < right_at:
             if str.EqualFold(sc.cols.Get(k), name):
                 left_has = true
+                left_at_idx = k
             end
             k++
         end
@@ -1046,6 +1054,9 @@ func check_using(ck &: Checker, sc &: Scope, join: int, left_at: int, right_at: 
                 right_at_idx = m
             end
             m++
+        end
+        if ck.cat.exact and left_has and right_at_idx >= 0:
+            exact_natural(ck, sc, join, left_at_idx, right_at_idx)
         end
         if not open_scope:
             if not left_has:
@@ -1088,6 +1099,9 @@ end
 
 func cast_kind(ck &: Checker, id: int): int:
     tn := c_own(ck, type_text(ck.p, id))
+    if ck.cat.exact and exact_type(ck.p.d.id, tn):
+        ret TYPE_EXACT
+    end
     ret kind_from_type(tn)
 end
 
@@ -1121,6 +1135,10 @@ func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
         end
         if str.EqualFold(name, "TOTAL"):
             nullable = false
+            mut unused := true
+            if n.list.Len() > 0 and expr_kind(ck, sc, n.list.Get(0), unused) == TYPE_EXACT:
+                ret TYPE_EXACT
+            end
             ret TYPE_FLOAT
         end
         if is_aggregate_name(name):
@@ -1130,7 +1148,8 @@ func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
                 arg_kind = expr_kind(ck, sc, n.list.Get(0), inner_null)
             end
             nullable = true
-            if str.EqualFold(name, "MIN") or str.EqualFold(name, "MAX"):
+            if str.EqualFold(name, "MIN") or str.EqualFold(name, "MAX") or
+                (arg_kind == TYPE_EXACT and (str.EqualFold(name, "SUM") or str.EqualFold(name, "AVG"))):
                 ret arg_kind
             end
             agg_kind := func_kind(name)
@@ -1144,9 +1163,22 @@ func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
                 mut inner := true
                 kk := expr_kind(ck, sc, n.list.Get(0), inner)
                 nullable = false
+                repeat n.list.Len() in i:
+                    mut unused := true
+                    if ck.cat.exact and expr_kind(ck, sc, n.list.Get(i), unused) == TYPE_EXACT:
+                        ret TYPE_EXACT
+                    end
+                end
                 ret kk
             end
             ret TYPE_UNKNOWN
+        end
+        if ck.cat.exact and n.list.Len() > 0 and
+            (str.EqualFold(name, "ABS") or str.EqualFold(name, "ROUND")):
+            mut unused := true
+            if expr_kind(ck, sc, n.list.Get(0), unused) == TYPE_EXACT:
+                ret TYPE_EXACT
+            end
         end
         kf := func_kind(name)
         if kf != TYPE_UNKNOWN:
@@ -1167,13 +1199,17 @@ func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
         if n.op == OP_CONCAT:
             ret TYPE_TEXT
         end
-        if n.op == OP_DIV:
-            ret TYPE_FLOAT
-        end
         mut ln := true
         lk := expr_kind(ck, sc, n.a, ln)
         mut rn := true
         rk := expr_kind(ck, sc, n.b, rn)
+        if lk == TYPE_EXACT or rk == TYPE_EXACT:
+            nullable = ln or rn
+            ret TYPE_EXACT
+        end
+        if n.op == OP_DIV:
+            ret TYPE_FLOAT
+        end
         nullable = ln or rn
         if lk == TYPE_FLOAT or rk == TYPE_FLOAT:
             ret TYPE_FLOAT
@@ -1195,6 +1231,9 @@ func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
         ret TYPE_BOOL
     end
     if k == N_CASE:
+        if ck.cat.exact and exact_case(ck, sc, id):
+            ret TYPE_EXACT
+        end
         if n.list.Len() > 0:
             arm := ck.p.ast.nodes.Get(n.list.Get(0))
             ret expr_kind(ck, sc, arm.b, nullable)
@@ -1227,12 +1266,13 @@ func bind_param(ck &: Checker, sc &: Scope, col_node: int, par_node: int):
         ret
     end
     cn := ck.p.ast.nodes.Get(col_node)
+    real := sc.reals.Get(idx)
     note_param(
         ck,
         ck.p.ast.nodes.Get(par_node).tok,
         sc.kinds.Get(idx),
         not sc.nulls.Get(idx),
-        sc.srcs.Get(idx),
+        str.IsEmpty(real) ? (sc.kinds.Get(idx) == TYPE_EXACT ? "" : sc.srcs.Get(idx)) : real,
         c_name(ck, cn.tok)
     )
 end
@@ -1255,6 +1295,7 @@ func walk_expr(ck &: Checker, sc &: Scope, id: int):
         resolve_col(ck, sc, id)
         ret
     end
+    exact_expr(ck, sc, id)
     if k == N_BINARY:
         if is_cmp_op(n.op):
             bind_param(ck, sc, n.a, n.b)
@@ -1382,6 +1423,17 @@ func build_from_scope(ck &: Checker, sc &: Scope, from: int, nullable: bool):
         build_from_scope(ck, sc, n.b, right_null)
         if n.list.Len() > 0:
             check_using(ck, sc, from, left_at, right_at)
+        end
+        if ck.cat.exact and (n.flags & F_NATURAL) != 0:
+            repeat right_at - left_at in i:
+                l := left_at + i
+                repeat sc.cols.Len() - right_at in j:
+                    r := right_at + j
+                    if str.EqualFold(sc.cols.Get(l), sc.cols.Get(r)):
+                        exact_natural(ck, sc, from, l, r)
+                    end
+                end
+            end
         end
         ret
     end
@@ -1643,6 +1695,11 @@ func select_results(ck &: Checker, id: int, outer &: Scope, out &: Vector<Result
         select_results(ck, n.a, outer, out, want)
         mut right := Vector {} as Vector<ResultCol>
         select_results(ck, n.b, outer, right, true)
+        repeat out.Len() in i:
+            if i < right.Len():
+                exact_union(ck, id, out.Get(i), right.Get(i))
+            end
+        end
         if out.Len() > 0 and right.Len() > 0 and out.Len() != right.Len():
             c_err(
                 ck,
@@ -1890,6 +1947,9 @@ func check_insert(ck &: Checker, id: int):
             mut j := 0
             until j < row.list.Len():
                 v := row.list.Get(j)
+                if j < cols.Len() and cols.Get(j) >= 0:
+                    exact_assign(ck, sc, t.columns.Get(cols.Get(j)), v)
+                end
                 if j < cols.Len() and cols.Get(j) >= 0 and nd_kind(ck.p.ast, v) == N_PARAM:
                     col := t.columns.Get(cols.Get(j))
                     note_param(
@@ -1954,6 +2014,12 @@ func check_insert(ck &: Checker, id: int):
         mut rows := Vector {} as Vector<ResultCol>
         select_results(ck, n.b, empty, rows, true)
         scope_free(empty)
+        repeat rows.Len() in i:
+            if i < cols.Len() and cols.Get(i) >= 0:
+                col := t.columns.Get(cols.Get(i))
+                exact_copy(ck, id, col, rows.Get(i))
+            end
+        end
         if rows.Len() > 0 and rows.Len() != cols.Len() and not t.open:
             c_err(
                 ck,
@@ -1979,6 +2045,9 @@ func check_insert(ck &: Checker, id: int):
         until i < list.Len():
             it := ck.p.ast.nodes.Get(list.Get(i))
             ci := check_write_col(ck, t, tname, it.tok)
+            if ci >= 0:
+                exact_assign(ck, sc, t.columns.Get(ci), it.a)
+            end
             if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
                 col := t.columns.Get(ci)
                 note_param(
@@ -2003,6 +2072,9 @@ func check_insert(ck &: Checker, id: int):
         until i < conf.list.Len():
             it := ck.p.ast.nodes.Get(conf.list.Get(i))
             ci := check_write_col(ck, t, tname, it.tok)
+            if ci >= 0:
+                exact_assign(ck, sc, t.columns.Get(ci), it.a)
+            end
             if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
                 col := t.columns.Get(ci)
                 note_param(
@@ -2084,6 +2156,9 @@ func check_update(ck &: Checker, id: int):
                     w++
                 end
                 written.Push(ci)
+            end
+            if ci >= 0:
+                exact_assign(ck, sc, t.columns.Get(ci), it.a)
             end
             if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
                 col := t.columns.Get(ci)

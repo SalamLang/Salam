@@ -8,7 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call. The row texts are still kept.
+- In an API project with `[db]`, the texts of rows read through `db.orm` and `queries/` are freed after the answer is sent, for every route where the compiler can show that nothing keeps them. With the list fix below, `GET /users` on the SQLite starter went from about 12 kB to under 100 bytes per call, and `GET /users/1` from 192 bytes to none.
+- The API starters of `salam init` free the lists their list route builds, so `GET /users` on the SQLite starter keeps about a third less memory per call.
 - `salam init --type=cli --db=sqlite` writes a small notes program on SQLite: a `Note` model, `migrations/`, `queries/notes.sql` read with `import queries`, and a test on an in memory database.
 - `db.mongodb`: `Encryption.AutoDecrypt` (Persian `رمزگشایی خودکار`) makes a client decrypt every encrypted value it reads.
 - `salam migrate diff` rebuilds a SQLite table for what SQLite cannot `ALTER` (a safe change of column type, nullability, a foreign key). The migrator keeps the rows of child tables safe while it runs, and `diff` refuses when a trigger, view, `CHECK` or similar rule would be lost.
@@ -398,6 +399,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Salam libc on x86-64 copies up to 32 bytes without saving any registers: the loop for longer copies is a function of its own.
 - The native backend keeps large integer constants of rarely run loop arms where they are used on x86-64 instead of loading them in front of the loop, which leaves more registers for the common path. `SALAM_NG_OFF=kcold` turns it off.
 - `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too.
 - `salam serve --render` shows a saved change sooner on Linux and macOS. The std functions a server uses are generated once and kept in memory, not on every save. What a project needed from std is also remembered between runs, so after a restart the first saves are fast too. Container functions such as those of `HashMap<str, int>` are kept as a compiled object between saves, as std already was.

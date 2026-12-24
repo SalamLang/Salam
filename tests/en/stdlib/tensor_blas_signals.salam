@@ -1,0 +1,121 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import ai.tensor
+import mem
+import testing
+
+if SALAM_OS_MAC:
+    extern:
+        func signal(sig: int, handler: void*): void*
+        func setitimer(which: int, now: void*, old: void*): int
+    end
+end
+
+const WORKERS := 2
+const TIMER_CPU := 2
+const SIG_CPU := 27
+
+mut wrong := mem.MustAllocateZeroed(8 as u64) as i64*
+mut signals := mem.MustAllocateZeroed(8 as u64) as i64*
+mut rounds := 0
+mut x := tensor.Zeros1(1)
+mut y := tensor.Zeros1(1)
+mut want := tensor.Zeros1(1)
+
+func fill(t &: tensor.Tensor, seed: int):
+    repeat t.Numel() in k:
+        t.SetAt(k, (((k * 37 + seed * 101) % 2003) as f64) / 1001.5 - 1.0)
+    end
+end
+
+func on_signal(_sig: int):
+    atomic_add(signals, 1 as i64)
+end
+
+func worker():
+    mut r := tensor.Zeros2(want.Dim(0), want.Dim(1))
+    repeat rounds:
+        tensor.MatMulInto(x, y, r)
+        if not tensor.AllClose(r, want, 0.002): atomic_add(wrong, 1 as i64) end
+    end
+    r.Free()
+end
+
+if SALAM_OS_MAC:
+    func timer(us: i64):
+        t := mem.MustAllocateZeroed(32 as u64) as i64*
+        t[1] = us
+        t[3] = us
+        setitimer(TIMER_CPU, t as void*, null)
+        mem.Free(t as void*)
+    end
+
+    func start():
+        signal(SIG_CPU, &on_signal)
+        timer(1000 as i64)
+    end
+
+    func stop(): timer(0 as i64) end
+
+    func delivered(): bool: ret atomic_load(signals) > (0 as i64) end
+else:
+    func start(): on_signal(0) end
+
+    func stop(): atomic_store(signals, 0 as i64) end
+
+    func delivered(): bool: ret true end
+end
+
+func products(n: int, kn: int, m: int, threads: int, count: int): bool:
+    x.Free()
+    y.Free()
+    want.Free()
+    x = tensor.Zeros2(n, kn)
+    y = tensor.Zeros2(kn, m)
+    fill(x, 1)
+    fill(y, 2)
+    tensor.SetThreads(threads)
+    tensor.SetBlas(false)
+    want = tensor.MatMul(x, y)
+    tensor.SetBlas(true)
+    rounds = count
+    atomic_store(wrong, 0 as i64)
+    start()
+    mut hs := Vector {} as Vector<i64>
+    repeat WORKERS: hs.Push(spawn(worker)) end
+    each h in hs: join(h) end
+    hs.Free()
+    stop()
+    ret atomic_load(wrong) == (0 as i64)
+end
+
+func main:
+    if tensor.HasBlas():
+        testing.AssertTrue(products(256, 512, 512, 1, 400))
+        testing.AssertTrue(products(1024, 1024, 1024, 6, 60))
+        testing.AssertTrue(delivered())
+    else:
+        testing.AssertTrue(products(32, 32, 32, 1, 1))
+        testing.AssertTrue(products(32, 32, 32, 6, 1))
+        testing.AssertTrue(true)
+    end
+    x.Free()
+    y.Free()
+    want.Free()
+    mem.Free(wrong as void*)
+    mem.Free(signals as void*)
+    ret testing.Summary()
+end

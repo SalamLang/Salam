@@ -1,0 +1,241 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package onnx
+
+import str
+import ai.tensor
+
+const _MANY := -2
+
+struct _Plan:
+    pub ids: HashMap<str, int> = HashMap {}
+    pub names: Vector<str> = Vector {}
+    pub made_by: Vector<int> = Vector {}
+    pub read_by: Vector<int> = Vector {}
+    pub reads: Vector<int> = Vector {}
+    pub init: Vector<int> = Vector {}
+    pub keep: Vector<bool> = Vector {}
+    pub skip: Vector<bool> = Vector {}
+    pub gelu: Vector<int> = Vector {}
+    pub drop_first: Vector<int> = Vector {}
+    pub drop_next: Vector<int> = Vector {}
+end
+
+func _plan_id(plan &: _Plan, name: str): int:
+    if plan.ids.Has(name): ret plan.ids.Get(name) end
+    k := plan.names.Len()
+    plan.ids.Put(name, k)
+    plan.names.Push(name)
+    plan.made_by.Push(-1)
+    plan.read_by.Push(-1)
+    plan.reads.Push(0)
+    plan.init.Push(-1)
+    plan.keep.Push(false)
+    plan.drop_next.Push(-1)
+    ret k
+end
+
+func _plan_free(plan &: _Plan):
+    plan.ids.Free()
+    plan.names.Free()
+    plan.made_by.Free()
+    plan.read_by.Free()
+    plan.reads.Free()
+    plan.init.Free()
+    plan.keep.Free()
+    plan.skip.Free()
+    plan.gelu.Free()
+    plan.drop_first.Free()
+    plan.drop_next.Free()
+end
+
+func _plan_values(model &: Model, plan &: _Plan):
+    repeat model.inputs.Len() in i: plan.keep.Set(_plan_id(plan, model.inputs.Get(i)), true) end
+    repeat model.init_names.Len() in i:
+        v := _plan_id(plan, model.init_names.Get(i))
+        plan.keep.Set(v, true)
+        plan.init.Set(v, i)
+    end
+    repeat model.outputs.Len() in i: plan.keep.Set(_plan_id(plan, model.outputs.Get(i)), true) end
+    repeat model.nodes.Len() in ni:
+        node := model.nodes.Get(ni)
+        plan.skip.Push(false)
+        plan.gelu.Push(-1)
+        plan.drop_first.Push(-1)
+        repeat node.inputs.Len() in k:
+            name := node.inputs.Get(k)
+            if str.Len(name) > 0:
+                v := _plan_id(plan, name)
+                plan.reads.Set(v, plan.reads.Get(v) + 1)
+                plan.read_by.Set(v, ni)
+            end
+        end
+        repeat node.outputs.Len() in k:
+            name := node.outputs.Get(k)
+            if str.Len(name) > 0:
+                v := _plan_id(plan, name)
+                if plan.made_by.Get(v) != -1 or plan.init.Get(v) >= 0:
+                    plan.keep.Set(v, true)
+                    plan.init.Set(v, -1)
+                    plan.made_by.Set(v, _MANY)
+                else:
+                    plan.made_by.Set(v, ni)
+                end
+            end
+        end
+    end
+end
+
+func _plan_const(model &: Model, plan &: _Plan, v: int, want: f64): bool:
+    mut t := tensor.Empty()
+    if plan.init.Get(v) >= 0:
+        t = model.inits.Get(plan.init.Get(v))
+    else plan.made_by.Get(v) >= 0:
+        node := model.nodes.Get(plan.made_by.Get(v))
+        k := node.AttrIndex("value")
+        if str.Equals(node.op, "Constant") == false or k < 0: ret false end
+        t = node.attrs.Get(k).t
+    end
+    if t.IsEmpty() or t.Numel() != 1: ret false end
+    diff := t.At(0) - want
+    ret diff < 0.000001 and diff > -0.000001
+end
+
+func _plan_single(plan &: _Plan, v: int): bool:
+    ret plan.made_by.Get(v) >= 0 and plan.reads.Get(v) == 1 and plan.keep.Get(v) == false
+end
+
+func _plan_two(model &: Model, plan &: _Plan, ni: int, op: str, a &: int, b &: int, out &: int): bool:
+    if ni < 0: ret false end
+    node := model.nodes.Get(ni)
+    if str.Equals(node.op, op) == false: ret false end
+    if node.inputs.Len() != 2 or node.outputs.Len() != 1: ret false end
+    if str.Len(node.inputs.Get(0)) == 0 or str.Len(node.inputs.Get(1)) == 0: ret false end
+    a = _plan_id(plan, node.inputs.Get(0))
+    b = _plan_id(plan, node.inputs.Get(1))
+    out = _plan_id(plan, node.outputs.Get(0))
+    ret true
+end
+
+func _plan_by_const(
+    model &: Model, plan &: _Plan, ni: int, op: str, want: f64, x &: int, out &: int
+): bool:
+    mut a := 0
+    mut b := 0
+    if _plan_two(model, plan, ni, op, a, b, out) == false: ret false end
+    if _plan_const(model, plan, b, want):
+        x = a
+        ret true
+    end
+    if str.Equals(op, "Div") == false and _plan_const(model, plan, a, want):
+        x = b
+        ret true
+    end
+    ret false
+end
+
+func _plan_half(model &: Model, plan &: _Plan, ni: int, x &: int, out &: int): bool:
+    ret _plan_by_const(
+        model, plan, ni, "Mul", 0.5, x, out
+    ) or _plan_by_const(model, plan, ni, "Div", 2.0, x, out)
+end
+
+func _plan_other(model &: Model, plan &: _Plan, ni: int, v: int, other &: int, out &: int): bool:
+    mut a := 0
+    mut b := 0
+    if _plan_two(model, plan, ni, "Mul", a, b, out) == false or a == b: ret false end
+    other = a
+    if a == v: other = b end
+    ret true
+end
+
+func _plan_gelu(model &: Model, plan &: _Plan, ne: int):
+    node := model.nodes.Get(ne)
+    if str.Equals(node.op, "Erf") == false: ret end
+    if node.inputs.Len() != 1 or node.outputs.Len() != 1: ret end
+    if str.Len(node.inputs.Get(0)) == 0: ret end
+    scaled := _plan_id(plan, node.inputs.Get(0))
+    erf := _plan_id(plan, node.outputs.Get(0))
+    if _plan_single(plan, scaled) == false or _plan_single(plan, erf) == false: ret end
+    n0 := plan.made_by.Get(scaled)
+    mut x := -1
+    mut out := -1
+    if _plan_by_const(model, plan, n0, "Div", 1.4142135623730951, x, out) == false:
+        if _plan_by_const(model, plan, n0, "Mul", 0.7071067811865476, x, out) == false: ret end
+    end
+    n1 := plan.read_by.Get(erf)
+    mut got := -1
+    mut sum := -1
+    if _plan_by_const(model, plan, n1, "Add", 1.0, got, sum) == false: ret end
+    if got != erf or _plan_single(plan, sum) == false: ret end
+    n2 := plan.read_by.Get(sum)
+    mut part := -1
+    mut n3 := -1
+    mut last := -1
+    if _plan_half(model, plan, n2, got, part):
+        if got != sum or _plan_single(plan, part) == false: ret end
+        last = plan.read_by.Get(part)
+        n3 = n2
+        if _plan_other(model, plan, last, part, got, out) == false or got != x: ret end
+    else _plan_other(model, plan, n2, sum, got, part) == false: ret
+    else got == x:
+        if _plan_single(plan, part) == false: ret end
+        last = plan.read_by.Get(part)
+        n3 = n2
+        if _plan_half(model, plan, last, got, out) == false or got != part: ret end
+    else:
+        if _plan_single(plan, got) == false: ret end
+        n3 = plan.made_by.Get(got)
+        last = n2
+        mut from := -1
+        if _plan_half(model, plan, n3, from, out) == false or from != x: ret end
+    end
+    plan.skip.Set(n0, true)
+    plan.skip.Set(ne, true)
+    plan.skip.Set(n1, true)
+    plan.skip.Set(n3, true)
+    plan.gelu.Set(last, x)
+end
+
+func _plan_drops(model &: Model, plan &: _Plan):
+    repeat plan.names.Len() in v: plan.read_by.Set(v, -1) end
+    repeat model.nodes.Len() in ni:
+        if plan.gelu.Get(ni) >= 0:
+            plan.read_by.Set(plan.gelu.Get(ni), ni)
+        else plan.skip.Get(ni) == false:
+            node := model.nodes.Get(ni)
+            repeat node.inputs.Len() in k:
+                name := node.inputs.Get(k)
+                if str.Len(name) > 0: plan.read_by.Set(_plan_id(plan, name), ni) end
+            end
+        end
+    end
+    repeat plan.names.Len() in v:
+        made := plan.made_by.Get(v)
+        if made >= 0 and plan.keep.Get(v) == false and plan.skip.Get(made) == false:
+            mut at_node := plan.read_by.Get(v)
+            if at_node < made: at_node = made end
+            plan.drop_next.Set(v, plan.drop_first.Get(at_node))
+            plan.drop_first.Set(at_node, v)
+        end
+    end
+end
+
+func _make_plan(model &: Model): _Plan:
+    mut plan := _Plan {}
+    _plan_values(model, plan)
+    repeat model.nodes.Len() in ni: _plan_gelu(model, plan, ni) end
+    _plan_drops(model, plan)
+    ret plan
+end

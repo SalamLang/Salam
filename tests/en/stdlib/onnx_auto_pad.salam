@@ -1,0 +1,485 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import encoding.protobuf
+import math
+import ai.onnx
+import ai.tensor
+import str
+import testing
+
+struct Case:
+    pub graph: compress.ByteBuf = compress.NewByteBuf()
+    pub feeds: Vector<tensor.Tensor> = Vector {}
+    pub outs: str = "y"
+
+    pub func op(kind: str, ins: str, outs: str, attrs: str):
+        mut n := compress.NewByteBuf()
+        mut a := str.Fields(ins)
+        repeat a.Len() in i: put_str(n, 1, a.Get(i)) end
+        mut b := str.Fields(outs)
+        repeat b.Len() in i: put_str(n, 2, b.Get(i)) end
+        put_str(n, 4, kind)
+        mut c := str.Fields(attrs)
+        repeat c.Len() in i:
+            mut p := attr_proto(c.Get(i))
+            sub(n, 5, p)
+            compress.BufFree(p)
+        end
+        sub(this.graph, 1, n)
+        compress.BufFree(n)
+        a.FreeAll()
+        b.FreeAll()
+        c.FreeAll()
+    end
+
+    pub func feed(name: str, dims: str, step: int, span: int):
+        mut b := compress.NewByteBuf()
+        put_str(b, 1, name)
+        sub(this.graph, 11, b)
+        compress.BufFree(b)
+        this.feeds.Push(grid(dims, step, span))
+    end
+
+    pub func weight(name: str, dims: str, vals &: tensor.Tensor):
+        mut b := compress.NewByteBuf()
+        mut shape := ints_of(dims)
+        repeat shape.Len() in i: put_int(b, 1, shape.Get(i) as i64) end
+        shape.Free()
+        put_int(b, 2, 1)
+        mut fd := compress.NewByteBuf()
+        repeat vals.Numel() in k: protobuf.WriteFloat(fd, vals.At(k)) end
+        sub(b, 4, fd)
+        compress.BufFree(fd)
+        put_str(b, 8, name)
+        sub(this.graph, 5, b)
+        compress.BufFree(b)
+    end
+
+    pub func init(name: str, dims: str, step: int, span: int):
+        mut t := grid(dims, step, span)
+        this.weight(name, dims, t)
+        t.Free()
+    end
+
+    pub func scalar(name: str, v: f64):
+        mut t := tensor.Scalar(v)
+        this.weight(name, "1", t)
+        t.Free()
+    end
+
+    pub func model(ok &: bool): onnx.Model:
+        mut names := str.Fields(this.outs)
+        repeat names.Len() in i:
+            mut b := compress.NewByteBuf()
+            put_str(b, 1, names.Get(i))
+            sub(this.graph, 12, b)
+            compress.BufFree(b)
+        end
+        names.FreeAll()
+        mut m := compress.NewByteBuf()
+        put_int(m, 1, 8)
+        sub(m, 7, this.graph)
+        got := onnx.ParseOnnx(m.data, compress.BufLen(m), ok)
+        compress.BufFree(m)
+        ret got
+    end
+
+    pub func Free():
+        compress.BufFree(this.graph)
+        repeat this.feeds.Len() in i:
+            mut t := this.feeds.Get(i)
+            t.Free()
+        end
+        this.feeds.Free()
+    end
+end
+
+func sub(buf &: compress.ByteBuf, field: int, m &: compress.ByteBuf):
+    protobuf.WriteTag(buf, field, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedBytes(buf, m.data, compress.BufLen(m))
+end
+
+func put_str(buf &: compress.ByteBuf, field: int, s: str):
+    protobuf.WriteTag(buf, field, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedStr(buf, s)
+end
+
+func put_int(buf &: compress.ByteBuf, field: int, v: i64):
+    protobuf.WriteTag(buf, field, protobuf.WT_VARINT)
+    protobuf.WriteVarint(buf, v as u64)
+end
+
+func ints_of(s: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut parts := str.Split(s, ",")
+    repeat parts.Len() in i: out.Push(str.ToInt(parts.Get(i))) end
+    parts.FreeAll()
+    ret out
+end
+
+func grid(dims: str, step: int, span: int): tensor.Tensor:
+    mut shape := ints_of(dims)
+    mut t := tensor.Zeros(shape)
+    shape.Free()
+    repeat t.Numel() in k:
+        t.SetAt(k, (((k * step + 3) % span) as f64 - ((span / 2) as f64)) / 4.0)
+    end
+    ret t
+end
+
+func attr_proto(spec: str): compress.ByteBuf:
+    mut parts := str.Split(spec, ":")
+    kind := parts.Get(1)
+    value := parts.Get(2)
+    mut b := compress.NewByteBuf()
+    put_str(b, 1, parts.Get(0))
+    if str.Equals(kind, "s"):
+        put_int(b, 20, 3)
+        put_str(b, 4, value)
+    else str.Equals(kind, "i"):
+        put_int(b, 20, 2)
+        put_int(b, 3, str.ToInt(value) as i64)
+    else str.Equals(kind, "f"):
+        put_int(b, 20, 1)
+        protobuf.WriteTag(b, 2, protobuf.WT_FIXED32)
+        protobuf.WriteFloat(b, str.ToFloat(value))
+    else:
+        put_int(b, 20, 7)
+        mut vals := ints_of(value)
+        repeat vals.Len() in i: put_int(b, 8, vals.Get(i) as i64) end
+        vals.Free()
+    end
+    parts.FreeAll()
+    ret b
+end
+
+func free_all(v &: Vector<tensor.Tensor>):
+    repeat v.Len() in i:
+        mut t := v.Get(i)
+        t.Free()
+    end
+    v.Free()
+end
+
+func matches(name: str, t &: tensor.Tensor, dims: str, want: f64[], off: int, eps: f64): bool:
+    mut shape := ints_of(dims)
+    mut same := shape.Len() == t.Rank() and want.Len() >= off + t.Numel()
+    if same:
+        repeat shape.Len() in i: if shape.Get(i) != t.Dim(i): same = false end end
+    end
+    shape.Free()
+    if same == false:
+        println name + ": shape " + tensor.ShapeString(t) + ", want " + dims
+        ret false
+    end
+    repeat t.Numel() in k:
+        if not (math.Abs(t.At(k) - want[off + k]) <= eps):
+            println name + ": [" + k + "] " + t.At(k) + ", want " + want[off + k]
+            ret false
+        end
+    end
+    ret true
+end
+
+func expect(name: str, c &: Case, dims: str, want: f64[]):
+    mut ok := false
+    mut m := c.model(ok)
+    testing.AssertTrue(ok)
+    mut parts := str.Split(dims, ";")
+    each threads in [1, 4]:
+        tensor.SetThreads(threads)
+        mut good := false
+        mut outs := onnx.Run(m, c.feeds, good)
+        if not good: println name + ": " + m.error end
+        testing.AssertTrue(good)
+        if good:
+            mut off := 0
+            repeat outs.Len() in i:
+                mut t := outs.Get(i)
+                testing.AssertTrue(matches(name, t, parts.Get(i), want, off, 0.00001))
+                off += t.Numel()
+            end
+            testing.AssertEqInt(off, want.Len())
+        end
+        free_all(outs)
+    end
+    parts.FreeAll()
+    m.Free()
+    c.Free()
+end
+
+func expect_error(c &: Case, text: str):
+    mut ok := false
+    mut m := c.model(ok)
+    testing.AssertTrue(ok)
+    mut good := true
+    mut outs := onnx.Run(m, c.feeds, good)
+    testing.AssertFalse(good)
+    testing.AssertContains(m.error, text)
+    free_all(outs)
+    m.Free()
+    c.Free()
+end
+
+func main:
+    mut c1 := Case {}
+    c1.feed("x", "1,1,4,3", 5, 11)
+    c1.init("w", "2,1,2,2", 3, 7)
+    c1.op("Conv", "x w", "y", "auto_pad:s:SAME_UPPER kernel_shape:l:2,2")
+    expect(
+        "conv2 SAME_UPPER",
+        c1,
+        "1,2,4,3",
+        [
+            -0.0625, -0.1875, -0.0625, -0.4375, 0.8125, -0.3125, 0.5625, 0.4375, 0.125, 0.75, -0.375,
+            0.0, 0.0625, 0.1875, 0.1875, 0.4375, 0.5625, -1.0625, 0.8125, -0.4375, -0.25, 0.375, -0.625,
+            0.25
+        ]
+    )
+
+    mut c2 := Case {}
+    c2.feed("x", "2,2,5,7", 5, 13)
+    c2.init("w", "1,2,4,3", 3, 7)
+    c2.init("b", "1", 1, 5)
+    c2.op("Conv", "x w b", "y", "auto_pad:s:SAME_UPPER strides:l:2,3")
+    expect(
+        "conv4x3s2 SAME_UPPER",
+        c2,
+        "2,1,3,3",
+        [
+            -1.1875, -1.5625, 0.375, 2.0, 1.75, -2.6875, 0.25, -1.5, 2.3125, -3.0, -0.0625, -0.5625,
+            4.3125, 0.8125, -0.4375, -1.3125, -0.1875, 2.125
+        ]
+    )
+
+    mut c3 := Case {}
+    c3.feed("x", "1,2,3,4", 5, 23)
+    c3.op("MaxPool", "x", "y", "auto_pad:s:SAME_UPPER kernel_shape:l:2,2")
+    expect(
+        "max2 SAME_UPPER",
+        c3,
+        "1,2,3,4",
+        [
+            -0.75, 0.5, 1.75, 1.75, 2.25, -0.25, 1.0, 1.0, 2.25, -1.0, 0.25, 0.25, 2.75, 2.75, -0.5,
+            -0.5, 2.0, 2.5, 2.5, -1.25, 1.25, 2.5, 2.5, -2.0
+        ]
+    )
+
+    mut c4 := Case {}
+    c4.feed("x", "2,1,5,4", 7, 19)
+    c4.op("MaxPool", "x", "y", "auto_pad:s:SAME_UPPER kernel_shape:l:3,2 strides:l:2,2")
+    expect(
+        "max3x2s2 SAME_UPPER",
+        c4,
+        "2,1,3,2",
+        [0.75, 2.0, 2.25, 1.75, 2.25, 1.5, 2.0, 1.25, 2.25, 1.25, 2.25, 1.0]
+    )
+
+    mut c5 := Case {}
+    c5.feed("x", "1,2,3,3", 5, 23)
+    c5.op("AveragePool", "x", "y", "auto_pad:s:SAME_UPPER kernel_shape:l:2,2")
+    expect(
+        "avg2 SAME_UPPER",
+        c5,
+        "1,2,3,3",
+        [
+            -0.9375, -1.125, -0.5, -0.0625, -0.25, 0.375, 0.375, 1.625, 2.25, 0.25, 0.0625, -0.75,
+            1.125, 0.9375, 0.125, 0.125, 1.375, 2.0
+        ]
+    )
+
+    mut c6 := Case {}
+    c6.feed("x", "1,1,3,3", 5, 23)
+    c6.op("AveragePool", "x", "y", "auto_pad:s:SAME_UPPER kernel_shape:l:2,2 count_include_pad:i:1")
+    expect(
+        "avg2 pad counted SAME_UPPER",
+        c6,
+        "1,1,3,3",
+        [-0.9375, -1.125, -0.25, -0.0625, -0.25, 0.1875, 0.1875, 0.8125, 0.5625]
+    )
+
+    mut c7 := Case {}
+    c7.feed("x", "1,1,4,3", 5, 11)
+    c7.init("w", "2,1,2,2", 3, 7)
+    c7.op("Conv", "x w", "y", "auto_pad:s:SAME_LOWER kernel_shape:l:2,2")
+    expect(
+        "conv2 SAME_LOWER",
+        c7,
+        "1,2,4,3",
+        [
+            -0.25, 0.5, -0.5625, -0.125, -0.0625, -0.1875, -0.25, -0.4375, 0.8125, -1.0625, 0.5625,
+            0.4375, 0.0, 0.375, -0.5625, -0.125, 0.0625, 0.1875, 0.125, 0.4375, 0.5625, -0.3125,
+            0.8125, -0.4375
+        ]
+    )
+
+    mut c8 := Case {}
+    c8.feed("x", "2,2,5,7", 5, 13)
+    c8.init("w", "1,2,4,3", 3, 7)
+    c8.init("b", "1", 1, 5)
+    c8.op("Conv", "x w b", "y", "auto_pad:s:SAME_LOWER strides:l:2,3")
+    expect(
+        "conv4x3s2 SAME_LOWER",
+        c8,
+        "2,1,3,3",
+        [
+            2.3125, 2.0, 0.25, -2.375, -1.0, 2.125, 0.5, 2.4375, 0.6875, 2.125, -0.25, 1.0625, -0.0625,
+            -1.125, -2.125, -0.3125, -0.0625, 1.5625
+        ]
+    )
+
+    mut c9 := Case {}
+    c9.feed("x", "1,2,3,4", 5, 23)
+    c9.op("MaxPool", "x", "y", "auto_pad:s:SAME_LOWER kernel_shape:l:2,2")
+    expect(
+        "max2 SAME_LOWER",
+        c9,
+        "1,2,3,4",
+        [
+            -2.0, -0.75, 0.5, 1.75, -2.0, -0.75, 0.5, 1.75, 2.25, 2.25, -0.25, 1.0, 1.5, 2.75, 2.75,
+            -0.5, 1.5, 2.75, 2.75, -0.5, 0.75, 2.0, 2.5, 2.5
+        ]
+    )
+
+    mut c10 := Case {}
+    c10.feed("x", "2,1,5,4", 7, 19)
+    c10.op("MaxPool", "x", "y", "auto_pad:s:SAME_LOWER kernel_shape:l:3,2 strides:l:2,2")
+    expect(
+        "max3x2s2 SAME_LOWER",
+        c10,
+        "2,1,3,2",
+        [0.75, 2.0, 2.25, 1.75, 2.25, 1.5, 2.0, 1.25, 2.25, 1.25, 2.25, 1.0]
+    )
+
+    mut c11 := Case {}
+    c11.feed("x", "1,2,3,3", 5, 23)
+    c11.op("AveragePool", "x", "y", "auto_pad:s:SAME_LOWER kernel_shape:l:2,2")
+    expect(
+        "avg2 SAME_LOWER",
+        c11,
+        "1,2,3,3",
+        [
+            -2.0, -1.375, -0.125, -0.125, -0.9375, -1.125, 0.75, -0.0625, -0.25, -2.25, -1.625, -0.375,
+            -0.375, 0.25, 0.0625, 0.5, 1.125, 0.9375
+        ]
+    )
+
+    mut c12 := Case {}
+    c12.feed("x", "1,1,3,3", 5, 23)
+    c12.op(
+        "AveragePool", "x", "y", "auto_pad:s:SAME_LOWER kernel_shape:l:2,2 count_include_pad:i:1"
+    )
+    expect(
+        "avg2 pad counted SAME_LOWER",
+        c12,
+        "1,1,3,3",
+        [-0.5, -0.6875, -0.0625, -0.0625, -0.9375, -1.125, 0.375, -0.0625, -0.25]
+    )
+
+    mut c13 := Case {}
+    c13.feed("x", "1,1,4,3", 5, 11)
+    c13.init("w", "2,1,2,2", 3, 7)
+    c13.op("Conv", "x w", "y", "auto_pad:s:VALID kernel_shape:l:2,2")
+    expect(
+        "conv2 VALID",
+        c13,
+        "1,2,3,2",
+        [
+            -0.0625, -0.1875, -0.4375, 0.8125, 0.5625, 0.4375, 0.0625, 0.1875, 0.4375, 0.5625,
+            0.8125, -0.4375
+        ]
+    )
+
+    mut c14 := Case {}
+    c14.feed("x", "2,2,5,7", 5, 13)
+    c14.init("w", "1,2,4,3", 3, 7)
+    c14.init("b", "1", 1, 5)
+    c14.op("Conv", "x w b", "y", "auto_pad:s:VALID strides:l:2,3")
+    expect("conv4x3s2 VALID", c14, "2,1,1,2", [1.8125, 2.875, 0.875, 0.3125])
+
+    mut c15 := Case {}
+    c15.feed("x", "1,2,3,4", 5, 23)
+    c15.op("MaxPool", "x", "y", "auto_pad:s:VALID kernel_shape:l:2,2")
+    expect(
+        "max2 VALID",
+        c15,
+        "1,2,2,3",
+        [-0.75, 0.5, 1.75, 2.25, -0.25, 1.0, 2.75, 2.75, -0.5, 2.0, 2.5, 2.5]
+    )
+
+    mut c16 := Case {}
+    c16.feed("x", "2,1,5,4", 7, 19)
+    c16.op("MaxPool", "x", "y", "auto_pad:s:VALID kernel_shape:l:3,2 strides:l:2,2")
+    expect("max3x2s2 VALID", c16, "2,1,2,2", [0.75, 2.0, 2.25, 1.75, 2.0, 1.25, 2.25, 1.0])
+
+    mut c17 := Case {}
+    c17.feed("x", "1,2,3,3", 5, 23)
+    c17.op("AveragePool", "x", "y", "auto_pad:s:VALID kernel_shape:l:2,2")
+    expect(
+        "avg2 VALID", c17, "1,2,2,2", [-0.9375, -1.125, -0.0625, -0.25, 0.25, 0.0625, 1.125, 0.9375]
+    )
+
+    mut c18 := Case {}
+    c18.feed("x", "1,1,3,3", 5, 23)
+    c18.op("AveragePool", "x", "y", "auto_pad:s:VALID kernel_shape:l:2,2 count_include_pad:i:1")
+    expect("avg2 pad counted VALID", c18, "1,1,2,2", [-0.9375, -1.125, -0.0625, -0.25])
+
+    mut c19 := Case {}
+    c19.feed("x", "1,1,3,3", 5, 11)
+    c19.init("w", "1,1,3,3", 3, 7)
+    c19.op("Conv", "x w", "y", "auto_pad:s:NOTSET pads:l:1,1,1,1")
+    expect(
+        "conv notset",
+        c19,
+        "1,1,3,3",
+        [-0.3125, -1.0, 1.5, -1.0625, 3.4375, -1.1875, 1.25, -1.125, -0.4375]
+    )
+
+    mut c20 := Case {}
+    c20.feed("x", "1,1,3,3", 5, 11)
+    c20.init("w", "1,1,2,2", 3, 7)
+    c20.op("Conv", "x w", "y", "auto_pad:s:SAME")
+    expect_error(c20, "auto_pad SAME")
+
+    mut c21 := Case {}
+    c21.feed("x", "1,1,1,1", 5, 11)
+    c21.init("w", "1,1,2,2", 3, 7)
+    c21.op("Conv", "x w", "y", "auto_pad:s:VALID strides:l:2,2")
+    expect_error(c21, "Conv: shapes")
+
+    mut c22 := Case {}
+    c22.feed("x", "1,1,4,4", 5, 11)
+    c22.op("MaxPool", "x", "y", "kernel_shape:l:3,3 strides:l:2,2 ceil_mode:i:1")
+    expect_error(c22, "ceil_mode")
+
+    mut c23 := Case {}
+    c23.feed("x", "1,1,5,5", 5, 11)
+    c23.op("MaxPool", "x", "y", "kernel_shape:l:3,3 strides:l:2,2 ceil_mode:i:1")
+    expect("ceil same size", c23, "1,1,2,2", [1.0, 1.25, 1.0, 1.25])
+
+    mut low := tensor.Zeros4(1, 1, 2, 2)
+    tensor.SetAll(low, -3.0)
+    mut top := tensor.MaxPool2DPadded(low, 2, 2, 1, 1, 1, 1, 1, 1)
+    testing.AssertEqFloat(tensor.MaxAll(top), -3.0, 0.0)
+    testing.AssertEqInt(top.Numel(), 9)
+    testing.AssertTrue(tensor.MaxPool2DPadded(low, 2, 2, 1, 1, 2, 0, 0, 0).IsEmpty())
+    testing.AssertTrue(tensor.AvgPool2DPadded(low, 3, 3, 1, 1, 0, 0, 0, 0, false).IsEmpty())
+    low.Free()
+    top.Free()
+
+    ret testing.Summary()
+end

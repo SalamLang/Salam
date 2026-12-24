@@ -1,0 +1,3 @@
+CREATE TABLE "prices" (
+    "amount" INTEGER(12,2) NOT NULL PRIMARY KEY
+);

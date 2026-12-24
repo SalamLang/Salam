@@ -1,0 +1,132 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tensor
+
+import pool
+
+const _DW_MIN_MACS := 2000000
+
+mut _dw_job := _DwJob {}
+mut _dw_planes := 0
+mut _dw_band := 0
+
+struct _DwJob:
+    pub px: f32* = null
+    pub pk: f32* = null
+    pub po: f32* = null
+    pub c: int = 0
+    pub h: int = 0
+    pub w: int = 0
+    pub kh: int = 0
+    pub kw: int = 0
+    pub sh: int = 0
+    pub sw: int = 0
+    pub pt: int = 0
+    pub pl: int = 0
+    pub oh: int = 0
+    pub ow: int = 0
+end
+
+func _dw_row33(r0: f32*, r1: f32*, r2: f32*, k: f32*, o: f32*, n: int):
+    k0 := k[0]
+    k1 := k[1]
+    k2 := k[2]
+    k3 := k[3]
+    k4 := k[4]
+    k5 := k[5]
+    k6 := k[6]
+    k7 := k[7]
+    k8 := k[8]
+    repeat n in j:
+        o[j] = o[j] + r0[j] * k0 + r0[j + 1] * k1 + r0[j + 2] * k2 + r1[j] * k3 + r1[j + 1] * k4 +
+            r1[j + 2] * k5 + r2[j] * k6 + r2[j + 1] * k7 + r2[j + 2] * k8
+    end
+end
+
+func _dw_tap(k: f32, src: f32*, s: int, o: f32*, n: int):
+    if s == 1:
+        repeat n in j: o[j] += k * src[j] end
+    else:
+        repeat n in j: o[j] += k * src[j * s] end
+    end
+end
+
+func _dw_plane(d &: _DwJob, plane: int):
+    src := _p32(d.px, plane * d.h * d.w)
+    k := _p32(d.pk, (plane % d.c) * d.kh * d.kw)
+    mut a := 0
+    mut b := 0
+    small := d.kh == 3 and d.kw == 3 and d.sw == 1
+    if small:
+        mut x0 := 0
+        mut x1 := 0
+        _win_span(d.w, 1, d.pl, d.ow, a, x1)
+        _win_span(d.w, 1, d.pl - 2, d.ow, x0, b)
+        if b < a: b = a end
+    end
+    repeat d.oh in oi:
+        o := _p32(d.po, (plane * d.oh + oi) * d.ow)
+        top := oi * d.sh - d.pt
+        fast := small and top >= 0 and top + 3 <= d.h and b > a
+        if fast:
+            r0 := _p32(src, top * d.w + a - d.pl)
+            _dw_row33(r0, _p32(r0, d.w), _p32(r0, 2 * d.w), k, _p32(o, a), b - a)
+        end
+        repeat d.kh in ki:
+            ii := top + ki
+            if ii >= 0 and ii < d.h:
+                row := _p32(src, ii * d.w)
+                repeat d.kw in kj:
+                    mut lo := 0
+                    mut hi := 0
+                    _win_span(d.w, d.sw, d.pl - kj, d.ow, lo, hi)
+                    v := k[ki * d.kw + kj]
+                    shift := kj - d.pl
+                    if fast:
+                        if lo < a: _dw_tap(v, _p32(row, lo + shift), 1, _p32(o, lo), a - lo) end
+                        if hi > b: _dw_tap(v, _p32(row, b + shift), 1, _p32(o, b), hi - b) end
+                    else:
+                        _dw_tap(v, _p32(row, lo * d.sw + shift), d.sw, _p32(o, lo), hi - lo)
+                    end
+                end
+            end
+        end
+    end
+end
+
+func _dw_worker(t: i64):
+    start := (t as int) * _dw_band
+    stop := _gmin(start + _dw_band, _dw_planes)
+    mut p := start
+    until p < stop:
+        _dw_plane(_dw_job, p)
+        p++
+    end
+end
+
+func _dw_conv(job: _DwJob, planes: int):
+    mut d := job
+    t := Threads()
+    macs := (planes as f64) * ((d.oh * d.ow) as f64) * ((d.kh * d.kw) as f64)
+    if t <= 1 or planes < 2 or macs < (_DW_MIN_MACS as f64) or not _par_claim():
+        repeat planes in p: _dw_plane(d, p) end
+        ret
+    end
+    _dw_job = d
+    _dw_planes = planes
+    _dw_band = (planes + t - 1) / t
+    bands := (planes + _dw_band - 1) / _dw_band
+    pool.ParallelFor(bands as i64, t as i64, (i: i64): _dw_worker(i) end)
+    _par_release()
+end

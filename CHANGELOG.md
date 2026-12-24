@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Exact decimals and `u64` in the built-in ORM: a `str` type with `format = "decimal(p,s)"` is `NUMERIC(p,s)`, `DECIMAL(p,s)` or a scaled `INTEGER(p,s)` on SQLite, and a `u64` field is `NUMERIC(20,0)` or `BIGINT UNSIGNED` (refused on SQLite). Values are never floating point, `migrate diff` only widens such columns, and `queries/` keep them exact: on PostgreSQL and MySQL a `NUMERIC` or `DECIMAL` expression that was read as `f64` there is now a `str`. `db.Args` takes exact numbers with `sql.AddDecimal`.
 - New package `encoding.parquet` (Persian `پارکت`) reads and writes Apache Parquet files: typed columns, nulls, lists, decimals, dates and times, statistics, and Snappy, gzip, Brotli or Zstandard compression. It also reads LZ4 and nested files (structs, maps, lists of lists); encrypted files are refused.
 - `compress` adds `SnappyCompress`, `SnappyDecompress` and `SnappyDecompressMax` for raw Snappy blocks, each with a form that takes a buffer.
 - `salam migrate diff` notices a changed column default and writes it for SQLite, PostgreSQL and MySQL, with its down file. A default it cannot compare, or one the model no longer has, is left as it is. A missing migration is now reported (E465) before anything else about it, without the errors about generated row types that followed from it.

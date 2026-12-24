@@ -31,6 +31,7 @@ mut g_su_pool := Vector {} as Vector<int>
 mut g_su_pm := HashMap {} as HashMap<int, int>
 mut g_su_saw_lambda := false
 mut g_su_wide := 0
+mut g_su_soft := false
 
 struct SuSrc:
     pub slot: int = -1
@@ -1352,7 +1353,11 @@ func su_call_fresh(s &: Sema, a &: at.Ast, call: int): bool:
     if fi < 0:
         ret false
     end
-    ret s.sum_fresh.Get(fi) or su_pass_fresh(s, a, call, fi)
+    ret s.sum_fresh.Get(fi) or (g_su_soft and su_grown_call(s, a, fi, false)) or su_pass_fresh(s, a, call, fi)
+end
+
+func su_grown_call(s &: Sema, a &: at.Ast, fi: int, may_throw: bool): bool:
+    ret fi < s.sum_grown.Len() and s.sum_grown.Get(fi) and at.At(a, s.own_fns.Get(fi)).is_throws == may_throw
 end
 
 func su_pass_fresh(s &: Sema, a &: at.Ast, call: int, fi: int): bool:
@@ -1433,7 +1438,7 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
         ) and su_fresh_expr(s, a, pm, body, at.At(a, e).c, depth + 1)
     end
     if k == at.AST_IDENTIFIER:
-        ret su_local_fresh(s, a, pm, body, at.At(a, e).name, depth + 1)
+        ret su_local_fresh(s, a, pm, body, e, depth + 1)
     end
     ret false
 end
@@ -1472,19 +1477,30 @@ func su_ok_payload(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret rn.synthetic and not rn.is_throws and su_ret_payload(a, rn.a) == r
 end
 
+func su_decl_near(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int): int:
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, r).name, decls)
+    mut near := decls.Len() == 1 ? decls.Get(0) : 0
+    if g_su_soft and decls.Len() > 1:
+        each d in decls:
+            if su_in_scope(a, pm, d, r) and (near == 0 or su_in_scope(a, pm, near, d)):
+                near = d
+            end
+        end
+    end
+    decls.Free()
+    ret near
+end
+
 func su_local_fresh(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, used: int, depth: int
 ): bool:
+    name := at.At(a, used).name
     if depth > 8 or str.Len(name) == 0:
         ret false
     end
-    mut decls := Vector {} as Vector<int>
-    su_decls_named(a, body, name, decls)
-    found := decls.Len()
-    decl := found > 0 ? decls.Get(found - 1) : 0
-    init := found > 0 ? at.At(a, decl).a : 0
-    decls.Free()
-    if found != 1 or not su_fresh_expr(s, a, pm, body, init, depth + 1):
+    decl := su_decl_near(a, pm, body, used)
+    if decl == 0 or not su_fresh_expr(s, a, pm, body, at.At(a, decl).a, depth + 1):
         ret false
     end
     mut refs := Vector {} as Vector<int>
@@ -1492,6 +1508,10 @@ func su_local_fresh(
     mut ok := true
     repeat refs.Len() in j:
         r := refs.Get(j)
+        near := su_decl_near(a, pm, body, r)
+        if near != 0 and near != decl:
+            continue
+        end
         if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
             ok = false
             break
@@ -1510,9 +1530,9 @@ func su_local_fresh(
         if c == SU_READ or c == SU_RET:
             p := su_parent(pm, r)
             if c == SU_READ and p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r:
-                if at.At(a, p).op != tok.TK_ASSIGN or not su_fresh_expr(
+                if not (g_su_soft and su_grows_text(a, p)) and (at.At(a, p).op != tok.TK_ASSIGN or not su_fresh_expr(
                     s, a, pm, body, at.At(a, p).b, depth + 1
-                ):
+                )):
                     ok = false
                     break
                 end
@@ -1524,6 +1544,133 @@ func su_local_fresh(
     end
     refs.Free()
     ret ok
+end
+
+func su_grows_text(a &: at.Ast, asg: int): bool:
+    n := at.At(a, asg)
+    ret n.op == tok.TK_PLUS_EQ and n.a != 0 and str.Equals(at.At(a, n.a).type_str, "str")
+end
+
+func su_text_borrowed(a &: at.Ast, e: int): bool:
+    ret at.KindOf(a, e) != at.AST_LITERAL and sf_borrowed_expr(a, e) and at.KindOf(a, e) != at.AST_TERNARY
+end
+
+func su_grown_local(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lits &: Vector<int>
+): bool:
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, name, decls)
+    decl := decls.Len() == 1 ? decls.Get(0) : 0
+    decls.Free()
+    if decl == 0 or not at.At(a, decl).is_mut or at.At(a, decl).a == 0:
+        ret false
+    end
+    mut mine := Vector {} as Vector<int>
+    mut made := 0
+    if su_str_lit(a, at.At(a, decl).a):
+        mine.Push(decl)
+    else su_fresh_expr(s, a, pm, body, at.At(a, decl).a, 1):
+        made++
+    else:
+        mine.Free()
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    each r in refs:
+        c := su_classify(s, a, pm, r)
+        if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r) or
+            not (c == SU_READ or c == SU_RET or (c == SU_KEEP and su_ok_payload(a, pm, r))):
+            ok = false
+            break
+        end
+        p := su_parent(pm, r)
+        if c != SU_READ or p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).a != r:
+            continue
+        end
+        blk := su_parent(pm, p)
+        if at.KindOf(a, blk) != at.AST_BLOCK or at.KindOf(a, su_parent(pm, blk)) == at.AST_MATCH_ARM:
+            ok = false
+            break
+        end
+        if su_grows_text(a, p):
+            made++
+            continue
+        end
+        rhs := at.At(a, p).b
+        if at.At(a, p).op != tok.TK_ASSIGN:
+            ok = false
+            break
+        end
+        if su_str_lit(a, rhs) or su_text_borrowed(a, rhs):
+            mine.Push(p)
+        else su_fresh_expr(s, a, pm, body, rhs, 1):
+            made++
+        else:
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ok = ok and made > 0
+    if ok:
+        each m in mine:
+            lits.Push(m)
+        end
+    end
+    mine.Free()
+    ret ok
+end
+
+func su_grown_fn(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, lits &: Vector<int>
+): bool:
+    may_throw := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := true
+    mut some := false
+    mut names := Vector {} as Vector<str>
+    each r in rets:
+        if at.At(a, r).is_throws:
+            continue
+        end
+        e := may_throw ? su_ret_payload(a, at.At(a, r).a) : at.At(a, r).a
+        if su_in_value_match(a, pm, r):
+            continue
+        end
+        if e == 0 or not str.Equals(at.At(a, e).type_str, "str"):
+            ok = false
+            break
+        end
+        some = true
+        if su_fresh_expr(s, a, pm, body, e, 0):
+            continue
+        end
+        if at.KindOf(a, e) != at.AST_IDENTIFIER:
+            ok = false
+            break
+        end
+        nm := at.At(a, e).name
+        mut had := false
+        each other in names:
+            if str.Equals(other, nm):
+                had = true
+            end
+        end
+        if had:
+            continue
+        end
+        names.Push(nm)
+        if not su_grown_local(s, a, pm, body, nm, lits):
+            ok = false
+            break
+        end
+    end
+    names.Free()
+    rets.Free()
+    ret ok and some
 end
 
 func su_local_init(a &: at.Ast, body: int, name: str): int:
@@ -1569,7 +1716,7 @@ func su_unwrap_fresh(s &: Sema, a &: at.Ast, body: int, e: int): bool:
         ret false
     end
     fi := su_fn_idx(s, su_call_decl(s, call))
-    ret fi >= 0 and s.sum_tfresh.Get(fi)
+    ret fi >= 0 and (s.sum_tfresh.Get(fi) or (g_su_soft and su_grown_call(s, a, fi, true)))
 end
 
 func su_ret_payload(a &: at.Ast, e: int): int:
@@ -2100,6 +2247,17 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
             s.sum_fresh.Set(fi, false)
             changed = true
         end
+    end
+    if s.sum_grown.Get(fi):
+        mut glits := Vector {} as Vector<int>
+        g_su_soft = true
+        grown := su_grown_fn(s, a, g_su_pm, fnid, body, glits)
+        g_su_soft = false
+        if not grown:
+            s.sum_grown.Set(fi, false)
+            changed = true
+        end
+        glits.Free()
     end
     if s.sum_elemf.Get(fi):
         mut elits := Vector {} as Vector<int>
@@ -2666,6 +2824,10 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
         end
         s.sum_fresh.Push(true)
         s.sum_elemf.Push(true)
+        s.sum_grown.Push(
+            g_sm_ownership != 0 and not at.At(a, fnid).is_extern and at.At(a, fnid).a != 0 and
+                not s.own_derive.Get(s.sum_grown.Len())
+        )
         s.sum_tfresh.Push(at.At(a, fnid).is_throws)
         s.sum_cfresh.Push(true)
         s.sum_thisown.Push(true)
@@ -2707,6 +2869,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
     if changed:
         repeat s.sum_fresh.Len() - start in zk:
             s.sum_elemf.Set(start + zk, false)
+            s.sum_grown.Set(start + zk, false)
             s.sum_fresh.Set(start + zk, false)
             s.sum_tfresh.Set(start + zk, false)
             s.sum_cfresh.Set(start + zk, false)
@@ -2723,6 +2886,30 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
             s.sp_gf.Set(z2, "*")
         end
     end
+end
+
+func su_ret_dup(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int):
+    may_throw := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    each r in rets:
+        if at.At(a, r).is_throws or su_in_value_match(a, pm, r):
+            continue
+        end
+        e := may_throw ? su_ret_payload(a, at.At(a, r).a) : at.At(a, r).a
+        if e == 0 or not str.Equals(at.At(a, e).type_str, "str") or su_fresh_expr(s, a, pm, body, e, 0):
+            continue
+        end
+        up := may_throw ? su_parent(pm, e) : r
+        mut uv := at.Get(a, up)
+        uv.a = sf_dup(s, a, e)
+        at.Put(a, up, uv)
+    end
+    rets.Free()
+end
+
+pub func SuSoft(soft: bool):
+    g_su_soft = soft
 end
 
 pub func SuWide(wide: bool):
@@ -2803,7 +2990,11 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
 end
 
 pub func SuCallFresh(s &: Sema, a &: at.Ast, call: int): bool:
-    ret su_call_fresh(s, a, call) or (s.sum_ready and sf_own_tmp_member(a, call))
+    saved := g_su_soft
+    g_su_soft = true
+    fresh := su_call_fresh(s, a, call)
+    g_su_soft = saved
+    ret fresh or (s.sum_ready and sf_own_tmp_member(a, call))
 end
 
 pub func SuElemDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
@@ -2828,6 +3019,34 @@ pub func SuElemDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
                 at.Put(a, q, cv)
             end
         end
+    end
+    pm.Free()
+    lits.Free()
+end
+
+pub func SuGrownDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
+    if not s.sum_ready or body == 0 or wide_is_js(s):
+        ret
+    end
+    fi := su_fn_idx(s, fnid)
+    if fi < 0 or fi >= s.sum_grown.Len() or not s.sum_grown.Get(fi):
+        ret
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut lits := Vector {} as Vector<int>
+    if su_grown_fn(s, a, pm, fnid, body, lits):
+        each l in lits:
+            mut lv := at.Get(a, l)
+            if lv.kind == at.AST_ASSIGN:
+                lv.b = sf_dup(s, a, lv.b)
+            else:
+                lv.a = sf_dup(s, a, lv.a)
+            end
+            at.Put(a, l, lv)
+        end
+    else:
+        su_ret_dup(s, a, pm, fnid, body)
     end
     pm.Free()
     lits.Free()

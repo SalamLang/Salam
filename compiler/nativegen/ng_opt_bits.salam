@@ -213,6 +213,64 @@ func bool_const_select(g &: Ng, i: int): bool:
     ret true
 end
 
+func amount_twin(g &: Ng, i: int, x: int, c: i64, k: i64, mask: i64): int:
+    if x < 0 or g.v_kind[x] != VK_INS:
+        ret -1
+    end
+    mut j := g.i_next[g.v_def[x]]
+    mut steps := 0
+    until j >= 0 and j != i and steps < 24:
+        if g.i_op[j] == OP_ADD and g.i_a[j] == x and is_cint(g, g.i_b[j]) and g.i_res[j] >= 0:
+            c2 := g.v_i[g.i_b[j]]
+            if c2 > c and c2 <= (65536 as i64) and
+                (((c - c2) * k) & mask) == (0 as i64):
+                ret g.i_res[j]
+            end
+        end
+        j = g.i_next[j]
+        steps++
+    end
+    ret -1
+end
+
+func amount_add(g &: Ng, i: int): bool:
+    t := g.i_ty[i]
+    m := g.i_b[i]
+    if not is_cint(g, m) or is_vec(g, t):
+        ret false
+    end
+    mask := g.v_i[m]
+    mut op := OP_SHL
+    mut sd := bx_def(g, g.i_a[i], OP_SHL)
+    if sd < 0:
+        op = OP_MUL
+        sd = bx_def(g, g.i_a[i], OP_MUL)
+    end
+    if sd < 0 or mask <= (0 as i64) or (mask & (mask + (1 as i64))) != (0 as i64) or
+        not is_cint(g, g.i_b[sd]):
+        ret false
+    end
+    k := g.v_i[g.i_b[sd]]
+    ad := bx_def(g, g.i_a[sd], OP_ADD)
+    if k <= (0 as i64) or k > (op == OP_SHL ? 31 as i64 : 65536 as i64) or ad < 0 or
+        not is_cint(g, g.i_b[ad]):
+        ret false
+    end
+    c := g.v_i[g.i_b[ad]]
+    if c < (-65536 as i64) or c > (65536 as i64):
+        ret false
+    end
+    mut base := g.i_a[ad]
+    if ((op == OP_SHL ? c << k : c * k) & mask) != (0 as i64):
+        base = amount_twin(g, i, base, c, op == OP_SHL ? (1 as i64) << k : k, mask)
+        if base < 0:
+            ret false
+        end
+    end
+    g.i_a[i] = p2_ins(g, i, op, t, base, g.i_b[sd])
+    ret true
+end
+
 func top_bit_cmp(g &: Ng, i: int): bool:
     a := g.i_a[i]
     b := g.i_b[i]
@@ -223,6 +281,15 @@ func top_bit_cmp(g &: Ng, i: int): bool:
     least := (-1 as i64) - most
     k := g.v_i[b]
     p := g.i_x[i]
+    if not g.off_sgbit and (p == CC_NE or p == CC_EQ) and k == (0 as i64):
+        sd := bx_def(g, a, OP_LSHR)
+        if sd >= 0 and is_cint(g, g.i_b[sd]) and g.v_i[g.i_b[sd]] == (63 as i64):
+            g.i_a[i] = g.i_a[sd]
+            g.i_x[i] = p == CC_NE ? CC_SLT : CC_SGE
+            ret true
+        end
+        ret false
+    end
     if (p == CC_UGT and k == most) or (p == CC_UGE and k == least):
         g.i_x[i] = CC_SLT
     else (p == CC_ULE and k == most) or (p == CC_ULT and k == least):

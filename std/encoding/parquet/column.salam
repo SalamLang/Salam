@@ -1,0 +1,700 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import conv
+import compress
+
+const _MAX_PAGE := 67108864
+
+struct _Col:
+    pub kind: Type = Type.Bytes
+    pub unsigned: bool = false
+    pub scale: int = 0
+    pub utc: bool = false
+    pub max_def: int = 0
+    pub max_rep: int = 0
+    pub list_def: int = 0
+    pub vals: _Vals = _Vals {}
+    pub defs: compress.ByteBuf = compress.ByteBuf {}
+    pub reps: compress.ByteBuf = compress.ByteBuf {}
+    pub nulls: int = 0
+    pub rows: int = 0
+    pub starts: int* = null
+end
+
+struct _Page:
+    pub kind: int = -1
+    pub raw: i64 = -1
+    pub stored: i64 = -1
+    pub crc: i64 = -1
+    pub count: i64 = -1
+    pub encoding: int = -1
+    pub def_encoding: int = _E_RLE
+    pub rep_encoding: int = _E_RLE
+    pub def_len: i64 = 0
+    pub rep_len: i64 = 0
+    pub packed: bool = true
+end
+
+func _col_free(h: void*):
+    if h == null: ret end
+    c := h as _Col*
+    _vals_free(c[0].vals)
+    compress.BufFree(c[0].defs)
+    compress.BufFree(c[0].reps)
+    if c[0].starts != null: mem.Free(c[0].starts as void*) end
+    mem.Free(h)
+end
+
+func _col_null(h: void*, i: int): bool:
+    if h == null: ret true end
+    c := h as _Col*
+    if i < 0 or i >= c[0].vals.n: ret true end
+    if c[0].max_def == 0: ret false end
+    defs := c[0].defs.data as u8*
+    ret (defs[i] as int) != c[0].max_def
+end
+
+func _col_long(h: void*, i: int): i64:
+    if _col_null(h, i): ret 0 end
+    c := h as _Col*
+    if c[0].kind == Type.Decimal: ret _decimal_long(c, i) end
+    if c[0].vals.kind == _K_WORDS: ret c[0].vals.words[i] end
+    if c[0].vals.kind == _K_DOUBLES: ret c[0].vals.Doubles()[i] as i64 end
+    ret 0
+end
+
+func _col_double(h: void*, i: int): f64:
+    if _col_null(h, i): ret 0.0 end
+    c := h as _Col*
+    if c[0].kind == Type.Decimal: ret _decimal_double(c, i) end
+    if c[0].vals.kind == _K_DOUBLES: ret c[0].vals.Doubles()[i] end
+    if c[0].vals.kind == _K_BYTES: ret 0.0 end
+    if c[0].kind == Type.UInt64: ret (c[0].vals.words[i] as u64) as f64 end
+    ret c[0].vals.words[i] as f64
+end
+
+func _col_size(h: void*, i: int): int:
+    if _col_null(h, i): ret -1 end
+    c := h as _Col*
+    if c[0].vals.kind != _K_BYTES: ret -1 end
+    ret (c[0].vals.offs[i + 1] - c[0].vals.offs[i]) as int
+end
+
+func _col_text(h: void*, i: int): str:
+    if _col_null(h, i): ret str.Clone("") end
+    c := h as _Col*
+    ret _text_of(c[0].kind, c[0].scale, c[0].utc, c[0].vals, i)
+end
+
+func _col_bound(h: void*, row: int, stop: bool): int:
+    if h == null: ret 0 end
+    c := h as _Col*
+    if row < 0 or row >= c[0].rows: ret 0 end
+    if c[0].max_rep == 0: ret stop ? row + 1 : row end
+    first := c[0].starts[row]
+    next := c[0].starts[row + 1]
+    if not stop: ret first end
+    defs := c[0].defs.data as u8*
+    if next == first + 1 and (defs[first] as int) < c[0].list_def: ret first end
+    ret next
+end
+
+func _read_page_stats(r &: _Tr, kind: int, page &: _Page):
+    if kind != 12:
+        r.bad = true
+        ret
+    end
+    mut id := 0
+    mut sub := 0
+    until _tr_field(r, id, sub):
+        v1 := page.kind == 0
+        if id == 1:
+            page.count = _tr_int(r, sub)
+        else (id == 2 and page.kind != 3) or (id == 4 and page.kind == 3):
+            page.encoding = _tr_int(r, sub) as int
+        else id == 3 and v1:
+            page.def_encoding = _tr_int(r, sub) as int
+        else id == 4 and v1:
+            page.rep_encoding = _tr_int(r, sub) as int
+        else id == 5 and page.kind == 3:
+            page.def_len = _tr_int(r, sub)
+        else id == 6 and page.kind == 3:
+            page.rep_len = _tr_int(r, sub)
+        else id == 7 and page.kind == 3:
+            page.packed = sub == 1
+        else:
+            _tr_skip(r, sub, 0)
+        end
+    end
+end
+
+func _read_page_head(r &: _Tr): _Page throw:
+    mut page := _Page {}
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        switch id:
+            1:
+                page.kind = _tr_int(r, kind) as int
+                break
+            end
+            2:
+                page.raw = _tr_int(r, kind)
+                break
+            end
+            3:
+                page.stored = _tr_int(r, kind)
+                break
+            end
+            4:
+                page.crc = _tr_int(r, kind) & 4294967295
+                break
+            end
+            5, 7, 8:
+                if (id == 5 and page.kind == 0) or (id == 7 and page.kind == 2) or
+                    (id == 8 and page.kind == 3):
+                    _read_page_stats(r, kind, page)
+                else:
+                    _tr_skip(r, kind, 0)
+                end
+                break
+            end
+            else: _tr_skip(r, kind, 0) end
+        end
+    end
+    if r.bad or page.stored < 0 or page.raw < 0 or page.raw > 2147483647:
+        throw _corrupt("bad page header")
+    end
+    if page.stored > r.n - r.pos: throw _short() end
+    ret page
+end
+
+func _plain(n: _Node*, unsigned: bool, p: u8*, from: i64, stop: i64, k: int, out &: _Vals) throw:
+    count := k as i64
+    left := stop - from
+    if count / 8 > left: throw _short() end
+    if n[0].phys != _P_BYTES: _vals_reserve(out, k) end
+    base := out.n
+    switch n[0].phys:
+        _P_BOOL:
+            if (count + 7) / 8 > left: throw _short() end
+            repeat k in i:
+                at := i as i64
+                out.words[base + i] = ((p[from + at / 8] >> ((at % 8) as u8)) & 1) as i64
+            end
+            break
+        end
+        _P_INT32:
+            if count * 4 > left: throw _short() end
+            repeat k in i:
+                v := _u32(p, from + (i as i64) * 4)
+                out.words[base + i] = v >= 2147483648 and not unsigned ? v - 4294967296 : v
+            end
+            break
+        end
+        _P_INT64, _P_DOUBLE:
+            if count * 8 > left: throw _short() end
+            if k > 0:
+                mem.Copy(
+                    _add(out.words as void*, (base as i64) * 8),
+                    _add(p as void*, from),
+                    (count * 8) as u64
+                )
+            end
+            break
+        end
+        _P_INT96:
+            if count * 12 > left: throw _short() end
+            repeat k in i:
+                out.words[base + i] = _int96(p, from + (i as i64) * 12)
+            end
+            break
+        end
+        _P_FLOAT:
+            if count * 4 > left: throw _short() end
+            cells := mem.MustAllocate((count * 4 + 4) as u64) as f32*
+            defer mem.Free(cells as void*)
+            if k > 0: mem.Copy(cells as void*, _add(p as void*, from), (count * 4) as u64) end
+            d := out.Doubles()
+            repeat k in i:
+                d[base + i] = cells[i] as f64
+            end
+            break
+        end
+        _P_FIXED:
+            width := n[0].len as i64
+            if count > left / width: throw _short() end
+            if out.kind == _K_DOUBLES:
+                d := out.Doubles()
+                repeat k in i:
+                    at := from + (i as i64) * 2
+                    d[base + i] = _half((p[at] as int) | ((p[at + 1] as int) << 8))
+                end
+            else:
+                repeat k in i:
+                    _vals_bytes(out, _add(p as void*, from + (i as i64) * width), width)
+                end
+                ret
+            end
+            break
+        end
+        else:
+            mut at := from
+            repeat k:
+                if at + 4 > stop: throw _short() end
+                size := _u32(p, at)
+                if size > stop - at - 4: throw _short() end
+                _vals_bytes(out, _add(p as void*, at + 4), size)
+                at += 4 + size
+            end
+            ret
+        end
+    end
+    out.n = base + k
+end
+
+func _from_dict(p: u8*, from: i64, stop: i64, k: int, dict &: _Vals, out &: _Vals) throw:
+    if k == 0: ret end
+    if from >= stop: throw _short() end
+    codes := mem.MustAllocate(((k as i64) * 4) as u64) as int*
+    defer mem.Free(codes as void*)
+    if _hybrid(p, from + 1, stop, p[from] as int, k, codes) < 0:
+        throw _corrupt("bad dictionary codes")
+    end
+    repeat k in i:
+        if codes[i] < 0 or codes[i] >= dict.n: throw _corrupt("a dictionary code is out of range") end
+    end
+    _vals_reserve(out, k)
+    if dict.kind == _K_BYTES:
+        repeat k in i:
+            from_at := dict.offs[codes[i]]
+            _vals_bytes(out, _add(dict.buf as void*, from_at), dict.offs[codes[i] + 1] - from_at)
+        end
+        ret
+    end
+    base := out.n
+    repeat k in i:
+        out.words[base + i] = dict.words[codes[i]]
+    end
+    out.n = base + k
+end
+
+func _delta_values(
+    n: _Node*, unsigned: bool, encoding: int, p: u8*, from: i64, stop: i64, k: int, out &: _Vals
+) throw:
+    if encoding == _E_DELTA:
+        if n[0].phys != _P_INT32 and n[0].phys != _P_INT64: throw _corrupt("bad encoding") end
+        narrow := n[0].phys == _P_INT32
+        _vals_reserve(out, k + 1)
+        at := _add(out.words as void*, (out.n as i64) * 8) as i64*
+        if _delta_ints(p, from, stop, k, narrow, at) < 0: throw _corrupt("bad delta values") end
+        if narrow and unsigned:
+            repeat k in i:
+                at[i] &= 4294967295
+            end
+        end
+        out.n += k
+        ret
+    end
+    if n[0].phys != _P_BYTES and n[0].phys != _P_FIXED: throw _corrupt("bad encoding") end
+    mut parts := _Vals { kind = _K_BYTES }
+    defer _vals_free(parts)
+    good := encoding == _E_DELTA_LENGTH ? _delta_lengths(p, from, stop, k, parts) : _delta_strings(
+        p, from, stop, k, 2147483648, parts
+    )
+    if not good: throw _corrupt("bad delta strings") end
+    repeat k in i:
+        size := parts.offs[i + 1] - parts.offs[i]
+        if n[0].phys == _P_FIXED and size != n[0].len as i64: throw _corrupt("bad value length") end
+        cell := _add(parts.buf as void*, parts.offs[i])
+        if out.kind == _K_DOUBLES:
+            b := cell as u8*
+            _vals_double(out, _half((b[0] as int) | ((b[1] as int) << 8)))
+        else:
+            _vals_bytes(out, cell, size)
+        end
+    end
+end
+
+func _values(
+    n: _Node*,
+    unsigned: bool,
+    encoding: int,
+    p: u8*,
+    from: i64,
+    stop: i64,
+    k: int,
+    dict &: _Vals,
+    out &: _Vals
+) throw:
+    if k == 0: ret end
+    switch encoding:
+        _E_PLAIN:
+            try _plain(n, unsigned, p, from, stop, k, out)
+            ret
+        end
+        _E_PLAIN_DICT, _E_DICT:
+            try _from_dict(p, from, stop, k, dict, out)
+            ret
+        end
+        _E_RLE:
+            if n[0].phys != _P_BOOL: throw _corrupt("bad encoding") end
+            if from + 4 > stop: throw _short() end
+            size := _u32(p, from)
+            if size > stop - from - 4: throw _short() end
+            bits := mem.MustAllocate(((k as i64) * 4) as u64) as int*
+            defer mem.Free(bits as void*)
+            if _hybrid(p, from + 4, from + 4 + size, 1, k, bits) < 0:
+                throw _corrupt("bad boolean values")
+            end
+            _vals_reserve(out, k)
+            repeat k in i:
+                out.words[out.n + i] = bits[i] as i64
+            end
+            out.n += k
+            ret
+        end
+        _E_DELTA, _E_DELTA_LENGTH, _E_DELTA_BYTES:
+            try _delta_values(n, unsigned, encoding, p, from, stop, k, out)
+            ret
+        end
+        _E_SPLIT:
+            mut width := 0
+            switch n[0].phys:
+                _P_INT32, _P_FLOAT:
+                    width = 4
+                    break
+                end
+                _P_INT64, _P_DOUBLE:
+                    width = 8
+                    break
+                end
+                _P_FIXED:
+                    width = n[0].len
+                    break
+                end
+            end
+            if width == 0: throw _corrupt("bad encoding") end
+            if k as i64 > (stop - from) / (width as i64): throw _short() end
+            whole := _unsplit(p, from, k, width)
+            defer mem.Free(whole as void*)
+            try _plain(n, unsigned, whole, 0, (k as i64) * (width as i64), k, out)
+            ret
+        end
+        else:
+            throw _fail(
+                ErrorKind.Unsupported, "unsupported value encoding " + encoding, "parquet.encoding"
+            ).OwnMessage()
+        end
+    end
+end
+
+func _levels(
+    p: u8*,
+    from: i64,
+    stop: i64,
+    encoding: int,
+    prefixed: bool,
+    max: int,
+    count: int,
+    into &: compress.ByteBuf,
+    full &: int
+): i64:
+    full = 0
+    width := _bits_for(max as i64)
+    codes := mem.MustAllocate(((count as i64) * 4 + 4) as u64) as int*
+    defer mem.Free(codes as void*)
+    mut next := -1 as i64
+    if encoding == _E_BIT_PACKED:
+        next = _packed_msb(p, from, stop, width, count, codes)
+    else encoding == _E_RLE:
+        mut at := from
+        mut last := stop
+        if prefixed:
+            if from + 4 > stop: ret -1 end
+            at = from + 4
+            last = at + _u32(p, from)
+            if last > stop: ret -1 end
+        end
+        if _hybrid(p, at, last, width, count, codes) >= 0: next = last end
+    end
+    if next < 0: ret -1 end
+    old := into.len
+    mut room := compress.NewByteBufCap(old + count)
+    compress.BufPushBuf(room, into)
+    compress.BufFree(into)
+    into = room
+    cells := into.data as u8*
+    repeat count in i:
+        if codes[i] > max or codes[i] < 0: ret -1 end
+        cells[old + i] = codes[i] as u8
+        if codes[i] == max: full++ end
+    end
+    into.len = old + count
+    ret next
+end
+
+func _spread(c: _Col*, base: int, count: int, present: int):
+    if present == count: ret end
+    _vals_reserve(c[0].vals, count - present)
+    defs := c[0].defs.data as u8*
+    max := c[0].max_def
+    mut j := present
+    mut i := count - 1
+    until i >= 0:
+        live := (defs[base + i] as int) == max
+        if c[0].vals.kind == _K_BYTES:
+            c[0].vals.offs[base + i + 1] = c[0].vals.offs[base + j]
+            if live: j-- end
+        else:
+            if live: j-- end
+            c[0].vals.words[base + i] = live ? c[0].vals.words[base + j] : 0
+        end
+        i--
+    end
+    c[0].vals.n = base + count
+    c[0].nulls += count - present
+end
+
+func _data_page(
+    c: _Col*, n: _Node*, codec: int, page &: _Page, p: u8*, at: i64, dict &: _Vals
+) throw:
+    count := page.count as int
+    stop := at + page.stored
+    mut body := compress.NewByteBuf()
+    defer compress.BufFree(body)
+    mut src := p
+    mut from := at
+    mut last := stop
+    mut present := count
+    mut unused := 0
+    v2 := page.kind == 3
+    if v2:
+        if page.rep_len < 0 or page.def_len < 0 or page.rep_len > page.stored or
+            page.def_len > page.stored - page.rep_len or page.rep_len + page.def_len > page.raw:
+            throw _corrupt("bad level sizes")
+        end
+        levels := at + page.rep_len
+        if c[0].max_rep > 0:
+            if _levels(p, at, levels, _E_RLE, false, c[0].max_rep, count, c[0].reps, unused) < 0:
+                throw _corrupt("bad repetition levels")
+            end
+        end
+        from = levels + page.def_len
+        if c[0].max_def > 0:
+            if _levels(p, levels, from, _E_RLE, false, c[0].max_def, count, c[0].defs, present) < 0:
+                throw _corrupt("bad definition levels")
+            end
+        end
+        if codec != _C_NONE and page.packed:
+            size := page.raw - page.rep_len - page.def_len
+            body = try _unpack(
+                codec, _add(p as void*, from) as u8*, (stop - from) as int, size as int
+            )
+            src = body.data as u8*
+            from = 0
+            last = body.len as i64
+        end
+    else:
+        if codec != _C_NONE:
+            body = try _unpack(
+                codec, _add(p as void*, at) as u8*, page.stored as int, page.raw as int
+            )
+            src = body.data as u8*
+            from = 0
+            last = body.len as i64
+        end
+        if c[0].max_rep > 0:
+            from = _levels(
+                src, from, last, page.rep_encoding, true, c[0].max_rep, count, c[0].reps, unused
+            )
+            if from < 0: throw _corrupt("bad repetition levels") end
+        end
+        if c[0].max_def > 0:
+            from = _levels(
+                src, from, last, page.def_encoding, true, c[0].max_def, count, c[0].defs, present
+            )
+            if from < 0: throw _corrupt("bad definition levels") end
+        end
+    end
+    base := c[0].vals.n
+    try _values(n, c[0].unsigned, page.encoding, src, from, last, present, dict, c[0].vals)
+    _spread(c, base, count, present)
+end
+
+func _pages(c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64) throw:
+    mut dict := _Vals { kind = c[0].vals.kind }
+    defer _vals_free(dict)
+    mut seen := 0 as i64
+    mut r := _Tr { p = p, n = size }
+    until seen < chunk[0].values:
+        if r.pos >= size: throw _short() end
+        mut page := try _read_page_head(r)
+        at := r.pos
+        r.pos += page.stored
+        if page.crc >= 0:
+            sum := compress.CRC32(_add(p as void*, at), page.stored as int)
+            if sum as i64 != page.crc: throw _corrupt("a page checksum does not match") end
+        end
+        if page.kind == 2:
+            if dict.n > 0 or page.count < 0 or page.count > 2147483647: throw _corrupt("bad dictionary") end
+            if page.encoding != _E_PLAIN and page.encoding != _E_PLAIN_DICT:
+                throw _corrupt("bad dictionary")
+            end
+            if chunk[0].codec == _C_NONE:
+                try _plain(n, c[0].unsigned, p, at, r.pos, page.count as int, dict)
+            else:
+                mut body := try _unpack(
+                    chunk[0].codec, _add(p as void*, at) as u8*, page.stored as int, page.raw as int
+                )
+                defer compress.BufFree(body)
+                try _plain(
+                    n, c[0].unsigned, body.data as u8*, 0, body.len as i64, page.count as int, dict
+                )
+            end
+        else page.kind == 0 or page.kind == 3:
+            if page.count < 0 or page.count > chunk[0].values - seen: throw _corrupt("bad page size") end
+            if page.count > _MAX_PAGE as i64:
+                throw _fail(ErrorKind.Unsupported, "a page has too many values", "parquet.too_long")
+            end
+            if (c[0].vals.n as i64) + page.count > 2147483000:
+                throw _fail(
+                    ErrorKind.Unsupported,
+                    "the column is too long, read it with ReadGroup",
+                    "parquet.too_long"
+                )
+            end
+            try _data_page(c, n, chunk[0].codec, page, p, at, dict)
+            seen += page.count
+        end
+    end
+end
+
+func _read_chunk(f: _File*, c: _Col*, leaf: int, group: int) throw:
+    n := _file_node(f, f[0].leaves[leaf])
+    slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
+    chunk := _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+    if chunk[0].outside:
+        throw _fail(
+            ErrorKind.Unsupported, "the column is stored in another file", "parquet.external"
+        )
+    end
+    if not chunk[0].ready:
+        throw _fail(ErrorKind.Unsupported, "the column is encrypted", "parquet.encrypted")
+    end
+    if chunk[0].phys != n[0].phys or chunk[0].values < 0: throw _corrupt("bad column chunk") end
+    if chunk[0].values == 0:
+        if f[0].group_rows[group] != 0: throw _corrupt("the column has too few rows") end
+        ret
+    end
+    mut at := chunk[0].data_at
+    if chunk[0].dict_at > 0 and chunk[0].dict_at < at: at = chunk[0].dict_at end
+    size := chunk[0].stored
+    if size <= 0 or at < 4 or at > f[0].size - size: throw _short() end
+    buf := mem.MustAllocateZeroed((size + 1) as u64) as u8*
+    defer mem.Free(buf as void*)
+    try _read_at(f, at, buf as void*, size)
+    base := c[0].vals.n
+    try _pages(c, n, chunk, buf, size)
+    mut rows := c[0].vals.n - base
+    if c[0].max_rep > 0:
+        reps := c[0].reps.data as u8*
+        if reps[base] != 0 as u8: throw _corrupt("a row group starts inside a row") end
+        rows = 0
+        repeat base to c[0].vals.n - 1 in i:
+            if reps[i] == 0 as u8: rows++ end
+        end
+    end
+    if rows as i64 != f[0].group_rows[group]: throw _corrupt("the column has the wrong number of rows") end
+    c[0].rows += rows
+end
+
+func _list_def(f: _File*, leaf: int): int:
+    mut at := leaf
+    mut out := 0
+    until at > 0:
+        if f[0].nodes[at].rep == 2: out = f[0].nodes[at].max_def end
+        at = f[0].nodes[at].up
+    end
+    ret out
+end
+
+func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
+    at := f[0].leaves[leaf]
+    n := _file_node(f, at)
+    c := mem.MustAllocateZeroed(size(_Col)) as _Col*
+    c[0] = _Col {}
+    kind := n[0].kind
+    c[0].kind = kind
+    c[0].unsigned = kind == Type.UInt8 or kind == Type.UInt16 or kind == Type.UInt32
+    c[0].scale = n[0].scale
+    c[0].utc = _utc_of(n)
+    c[0].max_def = n[0].max_def
+    c[0].max_rep = n[0].max_rep
+    c[0].list_def = _list_def(f, at)
+    if kind == Type.Float or kind == Type.Double or kind == Type.Float16:
+        c[0].vals.kind = _K_DOUBLES
+    else n[0].phys == _P_BYTES or n[0].phys == _P_FIXED:
+        c[0].vals.kind = _K_BYTES
+    end
+    try:
+        if group >= 0:
+            _read_chunk(f, c, leaf, group)
+        else:
+            repeat f[0].groups in g:
+                _read_chunk(f, c, leaf, g)
+            end
+        end
+    catch e:
+        _col_free(c as void*)
+        throw e
+    end
+    if c[0].max_rep > 0:
+        c[0].starts = mem.MustAllocateZeroed(((c[0].rows as i64) * 4 + 4) as u64) as int*
+        reps := c[0].reps.data as u8*
+        mut row := 0
+        repeat c[0].vals.n in i:
+            if reps[i] == 0 as u8:
+                c[0].starts[row] = i
+                row++
+            end
+        end
+        c[0].starts[row] = c[0].vals.n
+    end
+    ret c
+end
+
+func _need_leaf(f: _File*, name: str): int throw:
+    if f == null: throw _fail(ErrorKind.InvalidArgument, "the file is not open", "parquet.closed") end
+    leaf := _find(f, name)
+    if leaf < 0:
+        throw _fail(ErrorKind.NotFound, "there is no column '" + name + "'", "parquet.column").Wrap(
+            "parquet"
+        ).OwnMessage()
+    end
+    ret leaf
+end
+
+func _read_column(f: _File*, name: str, group: int): _Col* throw:
+    leaf := try _need_leaf(f, name)
+    try:
+        ret _load_column(f, leaf, group)
+    catch e:
+        throw e.Wrap("parquet column").Wrap("parquet")
+    end
+end

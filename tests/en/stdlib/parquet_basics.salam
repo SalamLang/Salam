@@ -1,0 +1,131 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import encoding.parquet
+import filepath
+import mem
+import os
+
+func shop(path: str) throw:
+    mut w := try parquet.Create(path)
+    defer w.Free()
+    w.SetCodec(parquet.Codec.Zstd)
+    w.SetMeta("source", "shop")
+    id := w.Column("id", parquet.Type.Int64)
+    name := w.Optional("name", parquet.Type.String)
+    price := w.Define(parquet.Field {
+        name = "price",
+        kind = parquet.Type.Decimal,
+        precision = 10,
+        scale = 2
+    })
+    sold := w.Column("sold", parquet.Type.Bool)
+    rate := w.Optional("rate", parquet.Type.Double)
+    day := w.Column("day", parquet.Type.Date)
+    at := w.Column("at", parquet.Type.TimestampMillis)
+    tags := w.Define(parquet.Field {
+        name = "tags",
+        kind = parquet.Type.String,
+        list = true,
+        nullable = true
+    })
+    repeat 6 in i:
+        w.Add(id, i + 1)
+        if i == 2: w.AddNull(name) else:
+            w.Add(name, "کالا " + i)
+        end
+        w.Add(price, (i as f64) * 2.5)
+        w.Add(sold, i % 2 == 0)
+        if i % 3 == 0: w.AddNull(rate) else:
+            w.Add(rate, (i as f64) / 4.0)
+        end
+        w.Add(day, "2024-02-2" + (4 + i))
+        w.Add(at, "2024-02-29T12:30:0" + i + ".250Z")
+        if i == 1:
+            w.AddNull(tags)
+        else:
+            w.OpenList(tags)
+            repeat i % 4 in k: w.Add(tags, "t" + k) end
+            w.CloseList(tags)
+        end
+        if i == 3: try w.Flush() end
+    end
+    try w.Finish()
+end
+
+func show(f: parquet.Reader) throw:
+    println f.Rows(), f.Groups(), f.GroupRows(0), f.GroupRows(1), f.GroupRows(2), f.Len()
+    repeat f.Len() in i:
+        c := f.At(i)
+        println c.name, c.kind, c.nullable, c.list, c.precision, c.scale, c.utc
+    end
+    println f.Meta("source"), f.Meta("none") == "", f.CreatedBy()
+    println f.Find("rate"), f.Find("nope")
+end
+
+func columns(f: parquet.Reader) throw:
+    mut ids := try f.Read("id")
+    defer ids.Free()
+    mut all := ids.Longs()
+    defer all.Free()
+    mut sum := 0 as i64
+    each v in all: sum += v end
+    println ids.Len(), ids.Rows(), ids.Nulls(), sum, ids.Kind()
+
+    mut names := try f.Read("name")
+    defer names.Free()
+    repeat names.Len() in i: println i, names.IsNull(i), names.Text(i), names.Size(i) end
+    println names.IsNull(99), names.Text(99) == "", names.Data(2) == null
+
+    mut prices := try f.Read("price")
+    defer prices.Free()
+    println prices.Text(3), prices.Double(3), prices.Long(3)
+
+    mut rates := try f.ReadGroup(1, "rate")
+    defer rates.Free()
+    mut nums := rates.Doubles()
+    defer nums.Free()
+    println rates.Len(), nums
+
+    mut days := try f.Read("day")
+    defer days.Free()
+    mut at := try f.Read("at")
+    defer at.Free()
+    mut sold := try f.Read("sold")
+    defer sold.Free()
+    println days.Text(5), days.Int(5), at.Text(5), at.Long(5), sold.Bool(4), sold.Bool(5)
+
+    mut tags := try f.Read("tags")
+    defer tags.Free()
+    println tags.Rows(), tags.Len()
+    repeat tags.Rows() in r:
+        println r, tags.Start(r), tags.End(r), tags.IsNull(tags.Start(r))
+    end
+end
+
+func main throw:
+    path := filepath.Join(os.TempDir(), "salam_parquet_basics.parquet")
+    try shop(path)
+    mut f := try parquet.Open(path)
+    defer f.Free()
+    try show(f)
+    try columns(f)
+    s := try f.Stats(1, "name")
+    println s.values, s.nulls, s.has_range, s.min, s.max, s.stored > 0, s.raw > 0
+    mem.Free(s.min as void*)
+    mem.Free(s.max as void*)
+    println try f.ToJson()
+    println try f.ToJson(3, 2)
+    println try f.ToJson(50)
+    os.Remove(path)
+end

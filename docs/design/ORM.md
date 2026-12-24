@@ -468,6 +468,11 @@ and run `salam migrate up`.
 
 - It loads the models without the checks of section 7 and without compiling
   `queries/`, so it works when they disagree and in a new project.
+  Function bodies are not compiled, in the program or in its packages, so code
+  that already uses a new column does not stop it. A constant used as a default,
+  also in arithmetic, is written as its value.
+  A default that calls a function or reads a variable cannot be written in SQL,
+  so the column gets none.
 - A column that no field names is kept and reported. It is dropped only with
   `--allow-drop`. A NOT NULL one with no default stops `diff`, because the
   build check would fail.

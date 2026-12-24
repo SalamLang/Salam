@@ -1,0 +1,211 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package compress
+
+import mem
+
+const _SNAPPY_SLOTS := 16384
+
+inline func _sn_at(p: u8*, at: int): void*:
+    ret ((p as i64) + (at as i64)) as void*
+end
+
+func _sn_hash(p: u8*, at: int): int:
+    v := (p[at] as u32) | ((p[at + 1] as u32) << 8) | ((p[at + 2] as u32) << 16) | ((p[at +
+        3] as u32) << 24)
+    ret (((v * (506832829 as u32)) >> 18) as int) & (_SNAPPY_SLOTS - 1)
+end
+
+func _sn_literal(out &: ByteBuf, p: u8*, start: int, length: int):
+    if length <= 0: ret end
+    rest := length - 1
+    if rest < 60:
+        BufPush(out, rest << 2)
+    else:
+        mut extra := 1
+        until extra < 4 and (rest >> (8 * extra)) != 0:
+            extra++
+        end
+        BufPush(out, (59 + extra) << 2)
+        repeat extra in i:
+            BufPush(out, (rest >> (8 * i)) & 255)
+        end
+    end
+    BufPushBytes(out, _sn_at(p, start), length)
+end
+
+func _sn_copy(out &: ByteBuf, offset: int, length: int):
+    mut left := length
+    until left > 0:
+        mut step := left
+        if step > 64: step = left - 64 < 4 ? 60 : 64 end
+        BufPush(out, 2 | ((step - 1) << 2))
+        BufPush(out, offset & 255)
+        BufPush(out, (offset >> 8) & 255)
+        left -= step
+    end
+end
+
+func _sn_size(p: u8*, n: int, at &: int): i64:
+    mut length := 0 as i64
+    mut shift := 0
+    mut more := true
+    until more:
+        if at >= n or shift > 28: ret -1 end
+        b := p[at] as int
+        at++
+        length |= (((b & 127) as i64) << shift)
+        shift += 7
+        more = (b & 128) != 0
+    end
+    ret length
+end
+
+func _sn_little(p: u8*, at: int, count: int): i64:
+    mut v := 0 as i64
+    repeat count in i:
+        v |= ((p[at + i] as i64) << (8 * i))
+    end
+    ret v
+end
+
+func _sn_unpack(p: u8*, n: int, start: int, dst: u8*, total: int): int:
+    mut at := start
+    mut len := 0
+    until at < n:
+        tag := p[at] as int
+        at++
+        kind := tag & 3
+        mut count := 0 as i64
+        mut offset := 0 as i64
+        if kind == 0:
+            count = (tag >> 2) as i64
+            if count >= 60:
+                extra := (count - 59) as int
+                if at + extra > n: ret -1 end
+                count = _sn_little(p, at, extra)
+                at += extra
+            end
+            count++
+            if count > (n - at) as i64 or count > (total - len) as i64: ret -1 end
+            mem.Copy(_sn_at(dst, len), _sn_at(p, at), count as u64)
+            at += count as int
+        else:
+            mut extra := 4
+            if kind == 1: extra = 1 end
+            if kind == 2: extra = 2 end
+            if at + extra > n: ret -1 end
+            if kind == 1:
+                count = (((tag >> 2) & 7) + 4) as i64
+                offset = (((tag >> 5) << 8) | (p[at] as int)) as i64
+            else:
+                count = ((tag >> 2) + 1) as i64
+                offset = _sn_little(p, at, extra)
+            end
+            at += extra
+            if offset == 0 or offset > len as i64 or count > (total - len) as i64: ret -1 end
+            from := len - (offset as int)
+            if offset >= count:
+                mem.Copy(_sn_at(dst, len), _sn_at(dst, from), count as u64)
+            else:
+                repeat count as int in i:
+                    dst[len + i] = dst[from + i]
+                end
+            end
+        end
+        len += count as int
+    end
+    ret len
+end
+
+@en "SnappyCompress"
+@fa "فشرده سازی اسنپی"
+pub func SnappyCompress(p: void*, n: int): ByteBuf:
+    bp := p as u8*
+    mut out := NewByteBufCap(n / 2 + 16)
+    mut size := n
+    until size >= 128:
+        BufPush(out, (size & 127) | 128)
+        size >>= 7
+    end
+    BufPush(out, size)
+    table := mem.MustAllocateZeroed((_SNAPPY_SLOTS * 4) as u64) as int*
+    defer mem.Free(table as void*)
+    mut at := 0
+    mut pending := 0
+    until at + 4 <= n:
+        slot := _sn_hash(bp, at)
+        found := table[slot] - 1
+        table[slot] = at + 1
+        mut length := 0
+        if found >= 0 and at - found < 65536:
+            until at + length < n and bp[found + length] == bp[at + length]:
+                length++
+            end
+        end
+        if length >= 4:
+            _sn_literal(out, bp, pending, at - pending)
+            _sn_copy(out, at - found, length)
+            at += length
+            pending = at
+        else:
+            at++
+        end
+    end
+    _sn_literal(out, bp, pending, n - pending)
+    ret out
+end
+
+@en "SnappyCompressBuf"
+@fa "فشرده سازی اسنپی بافر"
+pub func SnappyCompressBuf(b: ByteBuf): ByteBuf:
+    ret SnappyCompress(b.data, b.len)
+end
+
+@en "SnappyDecompressMax"
+@fa "کدگشایی اسنپی با سقف"
+pub func SnappyDecompressMax(p: void*, n: int, max: int, ok &: bool): ByteBuf:
+    ok = false
+    bp := p as u8*
+    mut at := 0
+    total := _sn_size(bp, n, at)
+    limit := max > 0 ? max : _DEC_DEFAULT_MAX
+    if total < 0 or total > limit as i64 or total > (n as i64) * 64: ret NewByteBuf() end
+    mut out := NewByteBufCap(total as int)
+    if _sn_unpack(bp, n, at, out.data as u8*, total as int) != total as int:
+        BufFree(out)
+        ret NewByteBuf()
+    end
+    out.len = total as int
+    ok = true
+    ret out
+end
+
+@en "SnappyDecompressMaxBuf"
+@fa "کدگشایی اسنپی با سقف بافر"
+pub func SnappyDecompressMaxBuf(b: ByteBuf, max: int, ok &: bool): ByteBuf:
+    ret SnappyDecompressMax(b.data, b.len, max, ok)
+end
+
+@en "SnappyDecompress"
+@fa "کدگشایی اسنپی"
+pub func SnappyDecompress(p: void*, n: int, ok &: bool): ByteBuf:
+    ret SnappyDecompressMax(p, n, 0, ok)
+end
+
+@en "SnappyDecompressBuf"
+@fa "کدگشایی اسنپی بافر"
+pub func SnappyDecompressBuf(b: ByteBuf, ok &: bool): ByteBuf:
+    ret SnappyDecompressMax(b.data, b.len, 0, ok)
+end

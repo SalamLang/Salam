@@ -361,7 +361,7 @@ EOF_AMSGS
         fi
         case "$name" in
         cli | clidb)
-            (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/a.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+            (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/a.exe" --no-color) >>"$buildlog" 2>&1
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
@@ -376,7 +376,7 @@ EOF_AMSGS
                 fi
                 [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
                 if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
-                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color) >>"$buildlog" 2>&1
                     ok=$?
                     [ "$ok" = 0 ] && [ -x "$jobdir/api.exe" ] || ok=1
                 fi
@@ -394,7 +394,7 @@ EOF_AMSGS
             ok=$?
             [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
             if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
-                (cd "$proj" && "$SALAM_ABS" build --no-color --log-level=error) >>"$buildlog" 2>&1
+                (cd "$proj" && "$SALAM_ABS" build --no-color) >>"$buildlog" 2>&1
                 ok=$?
                 case "$name" in
                 fullssr) [ -x "$proj/web/dist/server" ] || ok=1 ;;
@@ -420,7 +420,7 @@ EOF_AMSGS
             ;;
         ssr)
             if [ "$HOST_OS" = linux ]; then
-                (cd "$proj" && "$SALAM_ABS" build --no-color --log-level=error) >>"$buildlog" 2>&1
+                (cd "$proj" && "$SALAM_ABS" build --no-color) >>"$buildlog" 2>&1
                 ok=$?
                 [ "$ok" = 0 ] && [ -x "$proj/dist/server" ] || ok=1
             else
@@ -429,11 +429,26 @@ EOF_AMSGS
             fi
             ;;
         *)
-            (cd "$proj" && "$SALAM_ABS" build --platform=web --no-color --log-level=error) >>"$buildlog" 2>&1
+            (cd "$proj" && "$SALAM_ABS" build --platform=web --no-color) >>"$buildlog" 2>&1
             ok=$?
             [ "$ok" = 0 ] && [ -f "$proj/index.html" ] || ok=1
             ;;
         esac
+        warned='W[0-9]{3}|هشدار[۰-۹]{3}|\[WARN\]|warning\['
+        if [ "$ok" = 0 ] && [ "$name" != modes ]; then
+            if grep -qE "$warned" "$buildlog"; then
+                echo "FAIL $label (the generated project has warnings)"
+                grep -E "$warned" "$buildlog" | head -20 | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
+            if ! "$SALAM_ABS" format --check "$proj" >"$jobdir/format.log" 2>&1; then
+                echo "FAIL $label (the generated project is not formatted)"
+                sed 's/^/  /' "$jobdir/format.log" | head -20
+                rm -rf "$jobdir"
+                return
+            fi
+        fi
         if [ "$ok" != 0 ]; then
             echo "FAIL $label (generated project does not build)"
             sed 's/^/  /' "$buildlog" | head -20
@@ -1370,6 +1385,7 @@ if want tools; then
     add_job script "tools/fa/diag-render" "tools/bash/test-diag-render.sh" "fa" "tests/fa/tools/diag_render.out"
     add_job script "tools/en/diag-labels" "tools/bash/test-diag-labels.sh" "en" "tests/en/tools/diag_labels.out"
     add_job script "tools/fa/diag-labels" "tools/bash/test-diag-labels.sh" "fa" "tests/fa/tools/diag_labels.out"
+    add_job script "tools/en/null-check-loop" "tools/bash/test-null-check-loop.sh" "en" "tests/en/tools/null_check_loop.out"
     add_job script "tools/en/panic-location" "tools/bash/test-panic-location.sh" "en" "tests/en/tools/panic_location.out"
     add_job script "tools/fa/panic-location" "tools/bash/test-panic-location.sh" "fa" "tests/fa/tools/panic_location.out"
     add_job script "tools/en/diag-clean" "tools/bash/test-diag-clean.sh" "en" "tests/en/tools/diag_clean.out"
@@ -1460,6 +1476,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/ready-cache" "tools/bash/test-ready-cache.sh" "$lang" "tests/$lang/ssr/ready_cache.out"
         add_job script "ssr/$lang/page-cache" "tools/bash/test-page-cache.sh" "$lang" "tests/$lang/ssr/page_cache.out"
         add_job script "ssr/$lang/server-reuse" "tools/bash/test-server-reuse.sh" "$lang" "tests/$lang/ssr/server_reuse.out"
+        add_job script "ssr/$lang/std-kept" "tools/bash/test-std-kept.sh" "$lang" "tests/$lang/ssr/std_kept.out"
         add_job script "ssr/$lang/dev-warm" "tools/bash/test-dev-warm.sh" "$lang" "tests/$lang/ssr/dev_warm.out"
         add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"

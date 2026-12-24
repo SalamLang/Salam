@@ -2,8 +2,8 @@
 # salam.toml [web] settings reach the page build, E310 stops an ssr build with
 # hash routing, a page mode that disagrees with salam.toml is E264, and
 # 'salam new' writes files that the project builds with, and 'salam check'
-# notes W328 for hash routing and W327 for an ssr project without [web] server,
-# and 'salam fix --structure' moves code out of main.salam and pages/ into
+# notes W328 for hash routing and says nothing about an ssr project with a
+# server func, and 'salam fix --structure' moves code out of main.salam and pages/ into
 # server/, components/ and stores/ and leaves a project that builds, and one
 # starter with a server func builds as static, spa and ssr with only salam.toml
 # changed.
@@ -83,7 +83,12 @@ check_note W328
 
 project ssr 'router = "history"' ''
 printf 'server func Ping(): str:\n    ret "pong"\nend\n' >"$work/app/server/ping.salam"
-check_note W327
+if (cd "$work/app" && "$salam" check main.salam --no-color --log-level=error) >"$work/check.log" 2>&1 && ! grep -q 'W[0-9]' "$work/check.log"; then
+    echo "ssr check: ok"
+else
+    echo "ssr check: failed"
+    sed 's/^/  /' "$work/check.log" | head
+fi
 
 project static 'server = "https://api.example.com"' ''
 cat >"$work/app/main.salam" <<'SRC'

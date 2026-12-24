@@ -168,7 +168,22 @@ def pack_sysroots(src, out, name):
             continue
         archive = f"{name}-{key}.tar.gz"
         write_tar_gz(os.path.join(out, archive), sr)
-        built.append((key, archive))
+        built.append((key, archive, "libc.a"))
+    return built
+
+
+def pack_dirs(src, out, name):
+    built = []
+    for key in sorted(os.listdir(src)):
+        d = os.path.join(src, key)
+        if not os.path.isdir(d):
+            continue
+        files = sorted(os.listdir(d))
+        if len(files) != 1:
+            sys.exit(f"{d} must hold exactly one library, not {files}")
+        archive = f"{name}-{key}.tar.gz"
+        write_tar_gz(os.path.join(out, archive), d)
+        built.append((key, archive, files[0]))
     return built
 
 
@@ -176,6 +191,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest")
     ap.add_argument("--sysroots", help="a folder of sr-<arch> musl sysroots to pack instead")
+    ap.add_argument("--pack", help="a folder of <platform-key>/<library> to pack as they are")
     ap.add_argument("--native", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", required=True)
@@ -186,11 +202,12 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     if a.sysroots:
-        lib = "libc.a"
         built = pack_sysroots(a.sysroots, a.out, a.native)
+    elif a.pack:
+        built = pack_dirs(a.pack, a.out, a.native)
     else:
         if not a.manifest:
-            sys.exit("--manifest or --sysroots is needed")
+            sys.exit("--manifest, --sysroots or --pack is needed")
         with open(a.manifest, "rb") as f:
             doc = tomllib.load(f)
         entry = doc.get("native", {}).get(a.native)
@@ -211,7 +228,7 @@ def main():
         for key in keys:
             name = build_one(key, entry, src, a.out, a.zig, a.ndk)
             if name:
-                built.append((key, name))
+                built.append((key, name, lib))
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(os.path.join(a.out, "obj"), ignore_errors=True)
     if not built:
@@ -219,7 +236,7 @@ def main():
 
     sums = []
     toml = []
-    for key, name in built:
+    for key, name, lib in built:
         with open(os.path.join(a.out, name), "rb") as f:
             digest = sha256(f.read())
         sums.append(f"{digest}  {name}")

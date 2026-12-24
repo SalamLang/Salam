@@ -1,0 +1,213 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+
+struct _Rows:
+    pub f: _File* = null
+    pub cols: void** = null
+    pub at: int* = null
+    pub stop: int* = null
+    pub b: str.StringBuilder = str.StringBuilder {}
+end
+
+func _first_leaf(f: _File*, node: int): int:
+    mut at := node
+    until f[0].nodes[at].kids > 0:
+        at++
+    end
+    ret f[0].nodes[at].leaf
+end
+
+func _level(j &: _Rows, leaf: int, repeated: bool): int:
+    c := j.cols[leaf] as _Col*
+    i := j.at[leaf]
+    if i >= j.stop[leaf]: ret -1 end
+    buf := repeated ? c[0].reps : c[0].defs
+    if buf.data == null: ret 0 end
+    cells := buf.data as u8*
+    ret cells[i] as int
+end
+
+func _step(j &: _Rows, node: int):
+    f := j.f
+    repeat node to f[0].nodes[node].stop - 1 in i:
+        leaf := f[0].nodes[i].leaf
+        if leaf >= 0: j.at[leaf]++ end
+    end
+end
+
+func _emit_map(j &: _Rows, node: int):
+    f := j.f
+    pair := node + 1
+    leaf := _first_leaf(f, pair)
+    str.BufAppendChar(j.b, 123)
+    if _level(j, leaf, false) < f[0].nodes[pair].max_def:
+        _step(j, pair)
+        str.BufAppendChar(j.b, 125)
+        ret
+    end
+    mut more := true
+    until more:
+        key := pair + 1
+        if f[0].nodes[key].leaf >= 0 and j.at[f[0].nodes[key].leaf] < j.stop[f[0].nodes[key].leaf]:
+            c := j.cols[f[0].nodes[key].leaf] as _Col*
+            i := j.at[f[0].nodes[key].leaf]
+            if _col_null(c as void*, i):
+                str.BufAppend(j.b, "\"\"")
+            else:
+                _put_json(j.b, c, i, true)
+            end
+        else:
+            str.BufAppend(j.b, "\"\"")
+        end
+        _step(j, key)
+        str.BufAppendChar(j.b, 58)
+        next := f[0].nodes[key].stop
+        if next < f[0].nodes[pair].stop:
+            _emit(j, next)
+        else:
+            str.BufAppend(j.b, "null")
+        end
+        more = _level(j, leaf, true) == f[0].nodes[pair].max_rep
+        if more: str.BufAppendChar(j.b, 44) end
+    end
+    str.BufAppendChar(j.b, 125)
+end
+
+func _emit_items(j &: _Rows, node: int, inner: bool):
+    f := j.f
+    leaf := _first_leaf(f, node)
+    str.BufAppendChar(j.b, 91)
+    if _level(j, leaf, false) < f[0].nodes[node].max_def:
+        _step(j, node)
+        str.BufAppendChar(j.b, 93)
+        ret
+    end
+    mut more := true
+    until more:
+        if inner: _emit(j, node + 1) else:
+            _emit_body(j, node)
+        end
+        more = _level(j, leaf, true) == f[0].nodes[node].max_rep
+        if more: str.BufAppendChar(j.b, 44) end
+    end
+    str.BufAppendChar(j.b, 93)
+end
+
+func _emit_body(j &: _Rows, node: int):
+    f := j.f
+    leaf := f[0].nodes[node].leaf
+    if leaf >= 0:
+        if j.at[leaf] < j.stop[leaf]:
+            _put_json(j.b, j.cols[leaf] as _Col*, j.at[leaf], false)
+        else:
+            str.BufAppend(j.b, "null")
+        end
+        j.at[leaf]++
+        ret
+    end
+    if _is_list(f, node):
+        _emit_items(j, node + 1, _wraps_element(f, node + 1))
+        ret
+    end
+    if _is_map(f, node) and f[0].nodes[node + 1].kids > 0:
+        _emit_map(j, node)
+        ret
+    end
+    str.BufAppendChar(j.b, 123)
+    mut at := node + 1
+    until at < f[0].nodes[node].stop:
+        if at > node + 1: str.BufAppendChar(j.b, 44) end
+        name := f[0].nodes[at].name
+        _put_json_text(j.b, name as void* as u8*, str.Len(name))
+        str.BufAppendChar(j.b, 58)
+        _emit(j, at)
+        at = f[0].nodes[at].stop
+    end
+    str.BufAppendChar(j.b, 125)
+end
+
+func _emit(j &: _Rows, node: int):
+    f := j.f
+    rep := f[0].nodes[node].rep
+    if rep == 2:
+        _emit_items(j, node, false)
+        ret
+    end
+    if rep == 1 and _level(j, _first_leaf(f, node), false) < f[0].nodes[node].max_def:
+        str.BufAppend(j.b, "null")
+        _step(j, node)
+        ret
+    end
+    _emit_body(j, node)
+end
+
+func _drop_columns(j &: _Rows):
+    repeat j.f[0].nleaves in i:
+        _col_free(j.cols[i])
+        j.cols[i] = null
+    end
+end
+
+func _json(f: _File*, first: i64, count: i64): str throw:
+    if f == null: throw _fail(ErrorKind.InvalidArgument, "the file is not open", "parquet.closed") end
+    leaves := f[0].nleaves
+    mut j := _Rows { f = f, b = str.NewBuilder() }
+    defer str.BufFree(j.b)
+    j.cols = mem.MustAllocateZeroed((leaves as u64 + 1) * (size(void*) as u64)) as void**
+    defer mem.Free(j.cols as void*)
+    j.at = mem.MustAllocateZeroed(((leaves + 1) * 4) as u64) as int*
+    defer mem.Free(j.at as void*)
+    j.stop = mem.MustAllocateZeroed(((leaves + 1) * 4) as u64) as int*
+    defer mem.Free(j.stop as void*)
+    from := first < 0 ? 0 as i64 : first
+    left := from > f[0].rows ? 0 as i64 : f[0].rows - from
+    last := from + (count < 0 or count > left ? left : count)
+    mut base := 0 as i64
+    str.BufAppendChar(j.b, 91)
+    repeat f[0].groups in g:
+        rows := f[0].group_rows[g]
+        low := from > base ? from - base : 0
+        high := last < base + rows ? last - base : rows
+        if leaves > 0 and low < high:
+            try:
+                repeat leaves in i:
+                    j.cols[i] = _load_column(f, i, g) as void*
+                end
+            catch e:
+                _drop_columns(j)
+                throw e.Wrap("parquet")
+            end
+            mut row := low
+            until row < high:
+                repeat leaves in i:
+                    c := j.cols[i] as _Col*
+                    flat := c[0].max_rep == 0
+                    j.at[i] = flat ? row as int : c[0].starts[row]
+                    j.stop[i] = flat ? row as int + 1 : c[0].starts[row + 1]
+                end
+                if base + row > from: str.BufAppend(j.b, ",\n") end
+                _emit_body(j, 0)
+                row++
+            end
+            _drop_columns(j)
+        end
+        base += rows
+    end
+    str.BufAppendChar(j.b, 93)
+    ret str.BufStr(j.b)
+end

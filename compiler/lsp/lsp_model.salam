@@ -137,20 +137,13 @@ func emit_sql_diags(an &: An, j &: Json):
 end
 
 func query_name_of_header(line: str): str:
-    mut t := str.Trim(line)
-    if not str.StartsWith(t, "--"):
+    t := str.Trim(line)
+    if not str.StartsWith(t, "-- name:") and not str.StartsWith(t, "--name:"):
         ret ""
     end
-    t = str.Trim(str.Substr(t, 2, str.Len(t) - 2))
-    if not str.StartsWith(t, "name:"):
-        ret ""
-    end
-    t = str.Trim(str.Substr(t, 5, str.Len(t) - 5))
-    colon := str.IndexOf(t, " :")
-    if colon >= 0:
-        t = str.Substr(t, 0, colon)
-    end
-    ret str.Trim(t)
+    at0 := str.IndexOf(t, ":") + 1
+    parts := str.Fields(str.Substr(t, at0, str.Len(t) - at0))
+    ret parts.Len() > 0 ? parts.Get(0).Copy() : ""
 end
 
 func is_query_scope(an &: An, members: int): bool:
@@ -190,7 +183,7 @@ func locate_query(an &: An, sv: sm.Symbol, d &: Decl):
                 if not str.Equals(query_name_of_header(line), name):
                     continue
                 end
-                at0 := str.IndexOf(line, name)
+                at0 := str.IndexFrom(line, name, str.IndexOf(line, "name:") + 5)
                 if at0 < 0:
                     continue
                 end
@@ -267,8 +260,9 @@ end
 
 func emit_model_data(an &: An, j &: Json):
     jw_karr(j, "models")
+    scope := target_scope(an)
     each m in an.s.models:
-        jw_vstr(j, m.name)
+        jw_vstr(j, model_visible_name(an, scope, m))
     end
     jw_end_arr(j)
     mut dir := pth.PathDir(an.target)
@@ -303,6 +297,89 @@ func line_starts_word(t: str, w: str): bool:
     ret str.Len(w) > 0 and str.StartsWith(t, w + " ")
 end
 
+func code_lines(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut block := false
+    mut quote := 0
+    each raw in str.Split(text, "\n"):
+        n := str.Len(raw)
+        mut kept := ""
+        mut from := 0
+        mut i := 0
+        until i < n:
+            c := byte_at(raw, i)
+            next := i + 1 < n ? byte_at(raw, i + 1) : 0
+            if block:
+                if c == 42 and next == 47:
+                    block = false
+                    i++
+                    from = i + 1
+                end
+            else quote != 0:
+                if c == 92 and quote != 96:
+                    i++
+                else c == quote:
+                    quote = 0
+                end
+            else c == 34 or c == 39 or c == 96:
+                quote = c
+            else c == 47 and (next == 47 or next == 42):
+                kept += str.Substr(raw, from, i - from)
+                from = n
+                if next == 47:
+                    break
+                end
+                block = true
+                i++
+            end
+            i++
+        end
+        if not block and from < n:
+            kept += str.Substr(raw, from, n - from)
+        end
+        if quote != 96:
+            quote = 0
+        end
+        out.Push(kept)
+    end
+    ret out
+end
+
+func model_visible_name(an &: An, scope: int, m: sm.SemaModel): str:
+    local := sm.LookupLocal(an.s, scope, m.name)
+    if local != 0 and sm.SymAt(an.s, local).decl == m.decl:
+        ret m.name.Copy()
+    end
+    mut ids := Vector {} as Vector<int>
+    defer ids.Free()
+    scope_syms(an, scope, ids)
+    each id in ids:
+        pv := sm.SymAt(an.s, id)
+        if pv.kind != sm.SYM_PACKAGE or pv.members == 0 or is_query_scope(an, pv.members):
+            continue
+        end
+        found := sm.LookupLocal(an.s, pv.members, m.name)
+        if found != 0 and sm.SymAt(an.s, found).decl == m.decl:
+            ret pv.name + "." + m.name
+        end
+    end
+    ret m.name.Copy()
+end
+
+func target_scope(an &: An): int:
+    total := sm.SymCount(an.s)
+    mut si := 1
+    until si < total:
+        sv := sm.SymAt(an.s, si)
+        if sv.kind == sm.SYM_STRUCT and sv.decl > 0 and sv.decl < at.Count(an.a) and sv.home > 0 and
+            in_target(an, at.Get(an.a, sv.decl)) and not is_query_scope(an, sv.home):
+            ret sv.home
+        end
+        si++
+    end
+    ret an.scope
+end
+
 func member_word(t: str): str:
     mut n := 0
     until n < str.Len(t) and byte_at(t, n) != 32 and byte_at(t, n) != 40 and byte_at(t, n) != 61:
@@ -326,7 +403,7 @@ func model_position(d: Doc, line: int): ModelAt:
     kw_struct := lp.Spelling(pack, tok.TK_KW_STRUCT)
     kw_pub := lp.Spelling(pack, tok.TK_KW_PUB)
     kw_end := lp.EndSpelling(pack)
-    lines := str.Split(d.text, "\n")
+    lines := code_lines(d.text)
     defer lines.Free()
     if line >= lines.Len():
         ret out

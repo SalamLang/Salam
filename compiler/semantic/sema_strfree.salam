@@ -14,6 +14,7 @@ pub const SF_MARK_LAM := "__own_free_lam"
 pub const SF_MARK_SPLIT := "__own_free_split"
 pub const SF_MARK_MAP_TEXT := "__own_free_map_text"
 pub const SF_MARK_ITEMS := "__own_free_items"
+pub const SF_MARK_BOX := "__own_free_box"
 pub const SF_MAP_GUARD := "__own_map_guard"
 const SF_MAP_HELP := "the compiler frees a local map with its texts when the map is only filled with Put() and read: leave out Free(), Remove() and Clear(), put a str.Clone() of literals and borrowed text into it, and copy a text that has to outlive the map"
 const SF_ITEMS_HELP := "the compiler frees a local list of structs with its texts when every Push() builds the struct in place from new text or literals, and the list is only read: leave out Free(), put a str.Clone() of borrowed text into the struct, and copy a text that has to outlive the list"
@@ -402,6 +403,9 @@ func sf_fresh_init(s &: Sema, a &: at.Ast, body: int, init: int): bool:
     if at.KindOf(a, init) == at.AST_LAMBDA:
         ret at.Captures(a, at.At(a, init).ext).Len() > 0
     end
+    if fv_new_closure(s, a, init, 0):
+        ret true
+    end
     ts := at.At(a, init).type_str
     if sf_cont_kind(ts) != 0:
         ret sf_empty_lit(a, init) or
@@ -486,7 +490,7 @@ func sf_split_call(s &: Sema, a &: at.Ast, e: int): bool:
     if sf_std_decl(s, a, e, "Split", "basic.salam") or sf_std_texts(s, a, e):
         ret true
     end
-    if su_call_decl(s, e) != 0 and su_elem_call(s, e):
+    if su_call_decl(s, e) != 0 and su_elem_call(s, e) or fv_new_texts(s, a, e):
         ret true
     end
     callee := at.At(a, e).a
@@ -604,6 +608,9 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
                 str.Equals(at.At(a, p).type_str, "str"):
                 cur = p
                 continue
+            end
+            if fv_reads(s, a, p, ai + 1):
+                ret true
             end
             if (su_call_decl(s, p) != 0 or su_counts(a, p)) and su_classify(s, a, pm, cur) == SU_READ:
                 ret true
@@ -960,6 +967,14 @@ func sf_collect(
                         blk = nid,
                         idx = j,
                         kind = 4
+                    })
+                else not at.At(a, c).is_mut and fv_box(s, a, ci0):
+                    cs.Push(SfCand {
+                        name = at.At(a, c).name,
+                        decl = c,
+                        blk = nid,
+                        idx = j,
+                        kind = 6
                     })
                 else sf_fresh_init(s, a, body, ci0):
                     ck := sf_cont_kind(at.At(a, ci0).type_str)
@@ -1416,6 +1431,9 @@ end
 func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int, t: int): bool:
     if x == 0:
         ret true
+    end
+    if g_fv_on and at.KindOf(a, x) == at.AST_LAMBDA:
+        ret at.Captures(a, at.At(a, x).ext).Len() == 0
     end
     if level == 0:
         ret sf_expr_pure(s, a, x)
@@ -2527,12 +2545,14 @@ func sf_insert(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand):
         mark = SF_MARK_SPLIT
     else c.kind == 5:
         mark = SF_MARK_ITEMS
+    else c.kind == 6:
+        mark = SF_MARK_BOX
     end
     ev.name = mark
     ev.op = c.text
     ev.value_str = c.items
     ev.synthetic = true
-    ev.a = idn
+    ev.a = c.kind == 6 ? fv_unbox(s, a, idn, span_of(a, c.decl)) : idn
     ev.b = 0
     ev.c = 0
     ev.d = 0
@@ -2643,8 +2663,10 @@ func sf_free_if(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
     else c.kind == 5:
         mv.name = SF_MARK_ITEMS
         mv.value_str = c.items
+    else c.kind == 6:
+        mv.name = SF_MARK_BOX
     end
-    mv.a = idn
+    mv.a = c.kind == 6 ? fv_unbox(s, a, idn, sp) : idn
     at.Put(a, mk, mv)
     blk := ea_node(a, at.AST_BLOCK, sp)
     at.AddChild(a, blk, mk)
@@ -4575,6 +4597,9 @@ func sf_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth
     if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != e:
         ret sf_item_param(s, a, p, e, 0, depth)
     end
+    if fv_box(s, a, p):
+        ret fv_box_reads(s, a, pm, p, depth)
+    end
     if at.KindOf(a, p) != at.AST_MEMBER or at.At(a, p).a != e:
         ret false
     end
@@ -4597,8 +4622,8 @@ func sf_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth
 end
 
 func sf_item_body(s &: Sema, a &: at.Ast, d: int, depth: int): bool:
-    fi := su_fn_idx(s, d)
-    ret depth <= 3 and fi >= 0 and not at.At(a, d).is_extern and
+    lam := d != 0 and at.KindOf(a, d) == at.AST_LAMBDA
+    ret depth <= 3 and (lam or su_fn_idx(s, d) >= 0) and not at.At(a, d).is_extern and
         not at.At(a, d).is_server and at.At(a, d).a != 0
 end
 
@@ -4720,7 +4745,11 @@ func sf_call_items(s &: Sema, a &: at.Ast, e: int): str:
         ret ""
     end
     fi := su_fn_idx(s, su_call_decl(s, e))
-    ret fi >= 0 and fi < s.sum_items.Len() ? s.sum_items.Get(fi) : ""
+    if fi < 0:
+        mut ty := TYPE_NONE
+        ret fv_call_items(s, a, e, ty)
+    end
+    ret fi < s.sum_items.Len() ? s.sum_items.Get(fi) : ""
 end
 
 func sf_item_list(
@@ -4879,6 +4908,12 @@ func sf_call_type(s &: Sema, a &: at.Ast, e: int): int:
         ret TYPE_NONE
     end
     fi := at.KindOf(a, e) == at.AST_CALL ? su_fn_idx(s, su_call_decl(s, e)) : -1
+    if fi < 0:
+        mut ty := TYPE_NONE
+        if str.Len(fv_call_items(s, a, e, ty)) > 0:
+            ret ty
+        end
+    end
     ret fi >= 0 and fi < s.sum_itemt.Len() ? s.sum_itemt.Get(fi) : at.At(a, e).sema_type
 end
 
@@ -5087,6 +5122,22 @@ func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
         end
         repeat at.ChildCount(a, call) in i:
             e := at.Child(a, call, i)
+            if hit == 0 and fv_box(s, a, e) and sf_is_struct(s, a, at.At(a, e).a) and not su_in_lambda(a, pm, e):
+                x := at.At(a, e).a
+                own := sf_struct_owned(s, a, pm, body, x)
+                if str.Len(own) > 0 and not str.Equals(own, "?") and
+                    sf_item_read(s, a, pm, x, 0) and sf_tmp_valid(s, a, pm, st, x):
+                    hit = e
+                    at_arg = -1
+                    continue
+                end
+            end
+            if hit == 0 and (fv_box(s, a, e) or fv_new_closure(s, a, e, 0)) and not su_in_lambda(a, pm, e) and
+                su_arg_effect(s, a, call, i + 1) == SU_READ and sf_tmp_valid(s, a, pm, st, e):
+                hit = call
+                at_arg = i
+                continue
+            end
             if hit == 0 and e != 0 and not su_in_lambda(a, pm, e) and not at.At(a, e).ref_arg and
                 not at.At(a, e).ref_arg_ptr and sf_is_struct(s, a, e):
                 own := sf_struct_owned(s, a, pm, body, e)
@@ -5166,6 +5217,8 @@ func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
             p := su_parent(pm, r)
             if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and
                 su_classify(s, a, pm, r) == SU_READ:
+                lent = true
+            else fv_box(s, a, p):
                 lent = true
             else sf_struct_written(a, pm, body, r, own):
                 lent = true
@@ -5284,9 +5337,10 @@ func sf_report_struct_args(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body
         repeat at.ChildCount(a, call) in i:
             e := at.Child(a, call, i)
             if e != 0 and sf_is_struct(s, a, e) and str.Len(sf_struct_owned(s, a, pm, body, e)) > 0 and
-                su_arg_effect(s, a, call, i + 1) == SU_READ:
+                (su_arg_effect(s, a, call, i + 1) == SU_READ or fv_call(s, a, call)):
                 sf_say_struct(s, a, e, i18.Tr("this struct"))
-            else sf_items_arg(s, a, pm, e) and su_arg_effect(s, a, call, i + 1) == SU_READ:
+            else sf_items_arg(s, a, pm, e) and
+                (su_arg_effect(s, a, call, i + 1) == SU_READ or fv_call(s, a, call)):
                 sf_say_struct(s, a, e, i18.Tr("this list"))
             end
         end
@@ -5407,7 +5461,15 @@ func sf_items_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, dept
 end
 
 func sf_item_param(s &: Sema, a &: at.Ast, call: int, r: int, kind: int, depth: int): bool:
-    d := su_call_decl(s, call)
+    if fv_call(s, a, call):
+        ret fv_item_param(s, a, call, r, kind, depth)
+    end
+    ret sf_item_taken(s, a, su_call_decl(s, call), call, r, kind, depth)
+end
+
+func sf_item_taken(
+    s &: Sema, a &: at.Ast, d: int, call: int, r: int, kind: int, depth: int
+): bool:
     if not sf_item_body(s, a, d, depth):
         ret false
     end
@@ -6622,7 +6684,7 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
                 c.items = sf_items(s, a, pm, fnid, c, 2)
                 c.text = sf_map_text(s, a, pm, fnid, c, 2, puts)
                 c.kind = str.Len(c.items) > 0 ? 5 : c.kind
-                c.drop = sf_drop_ok(a, c)
+                c.drop = sf_drop_ok(a, c) and c.kind != 6
                 c.ok = c.drop
             end
             if refs.Len() == 0 and c.use == 0:
@@ -6725,6 +6787,7 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
     sf_report_unfreed(s, a, fnid, body)
     SuSoft(g_sm_strict != 0 and not wide_is_js(s))
     sf_report_item_lists(s, a, fnid, body)
+    fv_report(s, a, body)
     SuSoft(false)
     su_cache_end()
     mut lams := Vector {} as Vector<int>

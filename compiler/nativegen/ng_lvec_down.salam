@@ -1,0 +1,464 @@
+package nativegen
+
+struct LvDown:
+    pub phi: int = -1
+    pub step: int = -1
+    pub add: int = -1
+    pub cmp: int = -1
+    pub a: int = -1
+    pub b: int = -1
+    pub x: int = 0
+    pub pre: int = -1
+    pub latch: int = -1
+    pub start: int = -1
+    pub wide: bool = false
+    pub iv: int = -1
+    pub hi: int = -1
+    pub nphi: int = -1
+    pub ps: int = 0
+    pub px: int = 0
+    pub addr: Vector<int> = Vector {}
+    pub addrv: Vector<int> = Vector {}
+    pub red: Vector<int> = Vector {}
+    pub redf: Vector<int> = Vector {}
+end
+
+func lvd_uses_in(g &: Ng, r &: Lv, v: int): int:
+    mut n := 0
+    each b in [r.h, r.w]:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_PHI:
+                repeat g.i_pcount[i] in q:
+                    if g.pool[g.i_ps[i] + 2 * q] == v:
+                        n++
+                    end
+                end
+            else:
+                m := val_mask(g.i_op[i])
+                if (m & 1) != 0 and g.i_a[i] == v: n++ end
+                if (m & 2) != 0 and g.i_b[i] == v: n++ end
+                if (m & 4) != 0 and g.i_c[i] == v: n++ end
+            end
+            i = g.i_next[i]
+        end
+    end
+    ret n
+end
+
+func lvd_step(g &: Ng, d: int, pv: int): bool:
+    if g.i_a[d] != pv or g.i_b[d] < 0 or not is_cint(g, g.i_b[d]):
+        ret false
+    end
+    k := g.v_i[g.i_b[d]]
+    ret (g.i_op[d] == OP_SUB and k == (1 as i64)) or (g.i_op[d] == OP_ADD and k == (-1 as i64))
+end
+
+func lvd_from_i32(g &: Ng, v: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    ret g.i_op[d] == OP_SEXT and g.v_ty[g.i_a[d]] == T_I32
+end
+
+func lvd_below_max(g &: Ng, v: int, t: int): bool:
+    if is_cint(g, v):
+        x := g.v_i[v]
+        if t == T_I64:
+            ret x > (-1099511627776 as i64) and x < (1099511627776 as i64)
+        end
+        ret x < (2147483647 as i64)
+    end
+    if g.v_kind[v] != VK_INS:
+        ret false
+    end
+    d := g.v_def[v]
+    op := g.i_op[d]
+    if op == OP_SEXT:
+        a := g.i_a[d]
+        ret t == T_I64 and g.v_ty[a] == T_I32
+    end
+    if (op != OP_SUB and op != OP_ADD) or not is_cint(g, g.i_b[d]):
+        ret false
+    end
+    k := g.v_i[g.i_b[d]]
+    if k <= (-2147483647 as i64) or k >= (2147483647 as i64):
+        ret false
+    end
+    if t == T_I64 and not lvd_from_i32(g, g.i_a[d]):
+        ret false
+    end
+    if t != T_I64 and (g.i_f[d] & IF_NSW) == 0:
+        ret false
+    end
+    ret op == OP_SUB ? k > (0 as i64) : k < (0 as i64)
+end
+
+func lvd_offset(g &: Ng, v: int, pv: int): bool:
+    mut x := v
+    repeat 4:
+        if x == pv:
+            ret true
+        end
+        if x < 0 or g.v_kind[x] != VK_INS:
+            ret false
+        end
+        d := g.v_def[x]
+        op := g.i_op[d]
+        if op == OP_SEXT:
+            x = g.i_a[d]
+        else (op == OP_ADD or op == OP_SUB) and g.i_b[d] >= 0 and is_cint(g, g.i_b[d]) and
+            (g.i_ty[d] == T_I64 or (g.i_f[d] & IF_NSW) != 0):
+            x = g.i_a[d]
+        else:
+            ret false
+        end
+    end
+    ret x == pv
+end
+
+func lvd_red(g &: Ng, r &: Lv, p: int, latch: int, u &: LvDown): bool:
+    pv := g.i_res[p]
+    t := g.i_ty[p]
+    if t != T_I32 and t != T_I64:
+        ret false
+    end
+    nx := phi_val_for(g, p, latch)
+    if nx < 0 or g.v_kind[nx] != VK_INS or g.v_uses[nx] != 1:
+        ret false
+    end
+    d := g.v_def[nx]
+    if g.i_blk[d] != r.w:
+        ret false
+    end
+    op := g.i_op[d]
+    if op == OP_ADD or op == OP_AND or op == OP_OR or op == OP_XOR:
+        if (g.i_a[d] == pv) == (g.i_b[d] == pv) or lvd_uses_in(g, r, pv) != 1:
+            ret false
+        end
+        u.red.Push(d)
+        u.redf.Push(g.i_f[d])
+        ret true
+    end
+    if op != OP_SELECT:
+        ret false
+    end
+    c := g.i_a[d]
+    if c < 0 or g.v_kind[c] != VK_INS or g.v_uses[c] != 1 or lvd_uses_in(g, r, pv) != 2:
+        ret false
+    end
+    mut x := -1
+    if g.i_b[d] == pv and g.i_c[d] != pv:
+        x = g.i_c[d]
+    else g.i_c[d] == pv and g.i_b[d] != pv:
+        x = g.i_b[d]
+    end
+    ci := g.v_def[c]
+    if x < 0 or g.i_op[ci] != OP_ICMP or g.i_x[ci] < CC_SLT or g.i_x[ci] > CC_UGE:
+        ret false
+    end
+    ret (g.i_a[ci] == pv and g.i_b[ci] == x) or (g.i_a[ci] == x and g.i_b[ci] == pv)
+end
+
+func lvd_pure(op: int): bool:
+    ret op == OP_ADD or op == OP_SUB or op == OP_MUL or op == OP_AND or op == OP_OR or
+        op == OP_XOR or op == OP_SHL or op == OP_LSHR or op == OP_ASHR or op == OP_ICMP or
+        op == OP_SELECT or op == OP_SEXT or op == OP_ZEXT or op == OP_TRUNC or op == OP_ADDR or
+        op == OP_FADD or op == OP_FSUB or op == OP_FMUL or op == OP_FDIV
+end
+
+func lvd_mem(g &: Ng, r &: Lv, pv: int): bool:
+    mut stores := false
+    mut i := g.b_first[r.w]
+    until i >= 0:
+        if g.i_op[i] == OP_STORE:
+            stores = true
+        end
+        i = g.i_next[i]
+    end
+    if not stores:
+        ret true
+    end
+    mut base := -1
+    mut idx := -1
+    mut scale := 0
+    mut off := 0 as i64
+    i = g.b_first[r.w]
+    until i >= 0:
+        store := g.i_op[i] == OP_STORE
+        if not store and g.i_op[i] != OP_LOAD:
+            i = g.i_next[i]
+            continue
+        end
+        av := store ? g.i_b[i] : g.i_a[i]
+        sz := tsize(g, store ? g.v_ty[g.i_a[i]] : g.i_ty[i])
+        if av < 0 or g.v_kind[av] != VK_INS:
+            ret false
+        end
+        ad := g.v_def[av]
+        if g.i_op[ad] != OP_ADDR or g.i_b[ad] < 0 or not lv_inv(
+            g, r, g.i_a[ad]
+        ) or sz <= 0 or g.i_x[ad] < sz or not lvd_offset(
+            g, g.i_b[ad], pv
+        ):
+            ret false
+        end
+        if base < 0:
+            base = g.i_a[ad]
+            idx = g.i_b[ad]
+            scale = g.i_x[ad]
+            off = g.i_d[ad]
+        else g.i_a[ad] != base or g.i_b[ad] != idx or g.i_x[ad] != scale or g.i_d[ad] != off:
+            ret false
+        end
+        i = g.i_next[i]
+    end
+    ret true
+end
+
+func lv_down_apply(g &: Ng, l &: Lp, mark: int, h: int, u &: LvDown): bool:
+    mut r := Lv {}
+    ok := lv_down_check(g, l, mark, h, r, u)
+    lv_free(r)
+    ret ok
+end
+
+func lv_down_check(g &: Ng, l &: Lp, mark: int, h: int, r &: Lv, u &: LvDown): bool:
+    if not lv_shape(g, l, mark, h, r) or r.shape != 1:
+        ret false
+    end
+    lv_hoist_pure(g, r)
+    cm := r.cmp
+    cres := g.i_res[cm]
+    if g.v_uses[cres] != 1:
+        ret false
+    end
+    t := g.b_last[r.h]
+    stay := g.i_b[t] != r.exitb
+    mut a := g.i_a[cm]
+    mut b := g.i_b[cm]
+    mut p := g.i_x[cm]
+    if not stay:
+        p = neg_cc(p)
+    end
+    mut i := g.b_first[r.h]
+    until i >= 0 and g.i_op[i] == OP_PHI:
+        if g.i_res[i] == b:
+            tmp := a
+            a = b
+            b = tmp
+            p = swap_pred(p)
+            break
+        end
+        if g.i_res[i] == a:
+            break
+        end
+        i = g.i_next[i]
+    end
+    if i < 0 or g.i_op[i] != OP_PHI or g.i_res[i] != a or g.i_pcount[i] != 2:
+        ret false
+    end
+    ivt := g.i_ty[i]
+    if (ivt != T_I32 and ivt != T_I64) or not lv_inv(g, r, b):
+        ret false
+    end
+    if (p != CC_SGT and p != CC_SGE) or not is_cint(g, b):
+        ret false
+    end
+    k0 := norm_int(g, ivt, g.v_i[b])
+    mut low := b
+    if p == CC_SGT:
+        if not lvd_below_max(g, b, ivt):
+            ret false
+        end
+        low = const_int(g, ivt, k0 + (1 as i64))
+    else k0 <= (ivt == T_I64 ? (-9223372036854775807 as i64) - (1 as i64) : (-2147483648 as i64)):
+        ret false
+    end
+    pv := a
+    nx := phi_val_for(g, i, r.w)
+    s := phi_val_for(g, i, r.pre)
+    if nx < 0 or s < 0 or g.v_kind[nx] != VK_INS or not lvd_step(
+        g, g.v_def[nx], pv
+    ) or g.i_blk[g.v_def[nx]] != r.w or (ivt == T_I64 and not lvd_below_max(g, s, ivt)):
+        ret false
+    end
+    u.phi = i
+    u.step = g.v_def[nx]
+    if lvd_uses_in(g, r, pv) != g.v_uses[pv] or lvd_uses_in(g, r, nx) != g.v_uses[nx]:
+        ret false
+    end
+    mut j := g.b_first[r.h]
+    until j >= 0 and g.i_op[j] == OP_PHI:
+        if j != i and g.v_uses[g.i_res[j]] > 0 and not lvd_red(g, r, j, r.w, u):
+            ret false
+        end
+        j = g.i_next[j]
+    end
+    mut k := g.b_first[r.h]
+    until k >= 0:
+        op := g.i_op[k]
+        if op != OP_PHI and op != OP_CBR and op != OP_ICMP and op != OP_SEXT and op != OP_ZEXT and
+            op != OP_TRUNC:
+            ret false
+        end
+        k = g.i_next[k]
+    end
+    k = g.b_first[r.w]
+    until k >= 0:
+        op := g.i_op[k]
+        if op == OP_LOAD or op == OP_STORE:
+            if (g.i_f[k] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+                ret false
+            end
+        else op != OP_BR and not lvd_pure(op):
+            ret false
+        end
+        k = g.i_next[k]
+    end
+    if not lvd_mem(g, r, pv):
+        ret false
+    end
+    u.cmp = cm
+    u.a = g.i_a[cm]
+    u.b = g.i_b[cm]
+    u.x = g.i_x[cm]
+    u.pre = r.pre
+    u.latch = r.w
+    u.start = s
+    u.wide = ivt == T_I32 and not lvd_below_max(g, s, ivt)
+    u.iv = pv
+    mut hi := s
+    if u.wide:
+        u.hi = lvd_ext(g, r.pre, s)
+        low = lvd_ext_const(g, low)
+        hi = u.hi >= 0 ? g.i_res[u.hi] : lvd_ext_const(g, s)
+        lvd_widen(g, r.h, u, low)
+    end
+    jv := u.wide ? g.i_res[u.nphi] : pv
+    u.add = ins_new(g, OP_ADD, u.wide ? T_I64 : ivt)
+    g.i_a[u.add] = jv
+    g.i_b[u.add] = const_int(g, u.wide ? T_I64 : ivt, 1 as i64)
+    g.i_f[u.add] = IF_NSW
+    av := new_res(g, u.add)
+    ins_before(g, g.b_last[r.w], u.add)
+    head := u.wide ? u.nphi : i
+    lvd_set_phi(g, head, r.pre, low)
+    lvd_set_phi(g, head, r.w, av)
+    g.i_a[cm] = jv
+    g.i_b[cm] = hi
+    g.i_x[cm] = stay ? CC_SLE : CC_SGT
+    each d in u.red:
+        g.i_f[d] &= ~IF_NSW
+    end
+    ret true
+end
+
+func lvd_ext(g &: Ng, pre: int, v: int): int:
+    if is_cint(g, v):
+        ret -1
+    end
+    c := ins_new(g, OP_SEXT, T_I64)
+    g.i_a[c] = v
+    g.i_x[c] = T_I32
+    _v := new_res(g, c)
+    ins_before(g, g.b_last[pre], c)
+    ret c
+end
+
+func lvd_ext_const(g &: Ng, v: int): int:
+    ret const_int(g, T_I64, norm_int(g, T_I32, g.v_i[v]))
+end
+
+func lvd_detach(g &: Ng, i: int):
+    b := g.i_blk[i]
+    pv := g.i_prev[i]
+    nx := g.i_next[i]
+    if pv >= 0:
+        g.i_next[pv] = nx
+    else:
+        g.b_first[b] = nx
+    end
+    if nx >= 0:
+        g.i_prev[nx] = pv
+    else:
+        g.b_last[b] = pv
+    end
+end
+
+func lvd_widen(g &: Ng, h: int, u &: LvDown, low: int):
+    old := u.phi
+    np := ins_new(g, OP_PHI, T_I64)
+    g.i_ps[np] = g.pool.Len()
+    g.i_pcount[np] = 2
+    g.pool.Push(low)
+    g.pool.Push(u.pre)
+    g.pool.Push(low)
+    g.pool.Push(u.latch)
+    jv := new_res(g, np)
+    ins_before(g, g.b_first[h], np)
+    u.nphi = np
+    u.ps = g.i_ps[old]
+    lvd_detach(g, old)
+    g.i_op[old] = OP_TRUNC
+    g.i_a[old] = jv
+    u.px = g.i_x[old]
+    g.i_x[old] = T_I64
+    g.i_pcount[old] = 0
+    mut at := g.b_first[h]
+    until at >= 0 and g.i_op[at] == OP_PHI:
+        at = g.i_next[at]
+    end
+    ins_before(g, at, old)
+    mut i := g.b_first[u.latch]
+    until i >= 0:
+        v := g.i_op[i] == OP_ADDR ? g.i_b[i] : -1
+        if v >= 0 and g.v_kind[v] == VK_INS:
+            d := g.v_def[v]
+            if g.i_op[d] == OP_SEXT and g.i_ty[d] == T_I64 and g.i_a[d] == u.iv:
+                u.addr.Push(i)
+                u.addrv.Push(v)
+                g.i_b[i] = jv
+            end
+        end
+        i = g.i_next[i]
+    end
+end
+
+func lvd_set_phi(g &: Ng, phi: int, pred: int, val: int):
+    ps := g.i_ps[phi]
+    repeat g.i_pcount[phi] in k:
+        if g.pool[ps + 2 * k + 1] == pred:
+            g.pool[ps + 2 * k] = val
+        end
+    end
+end
+
+func lv_down_undo(g &: Ng, u &: LvDown):
+    g.i_a[u.cmp] = u.a
+    g.i_b[u.cmp] = u.b
+    g.i_x[u.cmp] = u.x
+    repeat u.red.Len() in k:
+        g.i_f[u.red[k]] = u.redf[k]
+    end
+    if u.wide:
+        h := g.i_blk[u.phi]
+        repeat u.addr.Len() in k:
+            g.i_b[u.addr[k]] = u.addrv[k]
+        end
+        lvd_detach(g, u.phi)
+        g.i_op[u.phi] = OP_PHI
+        g.i_a[u.phi] = -1
+        g.i_x[u.phi] = u.px
+        g.i_ps[u.phi] = u.ps
+        g.i_pcount[u.phi] = 2
+        ins_before(g, g.b_first[h], u.phi)
+        ins_unlink(g, u.nphi)
+        if u.hi >= 0: ins_unlink(g, u.hi) end
+    else:
+        lvd_set_phi(g, u.phi, u.pre, u.start)
+        lvd_set_phi(g, u.phi, u.latch, g.i_res[u.step])
+    end
+    ins_unlink(g, u.add)
+end

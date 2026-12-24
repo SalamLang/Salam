@@ -1,0 +1,621 @@
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+
+// What a call can run when the compiler does not know the function: a
+// function value or a method of a dyn value. The whole program is known, so
+// the call can only run a lambda or a function that is used as a value
+// somewhere with the same type, or a method of a struct that was turned
+// into that dyn. A fact holds for the call when it holds for all of them.
+
+const FV_KEEP_HELP := "keep or return a copy there: str.Clone() for a text, Copy() for a list or a map"
+const FV_MIX_HELP := "return new text on every path: put a str.Clone() around the literal or the borrowed text"
+
+const FV_BOX_HELP := "keep the value in a local first, and pass the local to the call"
+
+mut g_fv_down := HashMap {} as HashMap<str, bool>
+mut g_fv_on := false
+mut g_fv_items := false
+mut g_fv_decl := Vector {} as Vector<int>
+mut g_fv_sig := Vector {} as Vector<str>
+mut g_fv_off := Vector {} as Vector<int>
+mut g_fv_reads := Vector {} as Vector<bool>
+mut g_fv_fresh := Vector {} as Vector<bool>
+mut g_fv_elems := Vector {} as Vector<bool>
+mut g_fv_gives := Vector {} as Vector<str>
+mut g_fv_givet := Vector {} as Vector<int>
+
+// "func(P, i32) str" and "externfunc(P, i32) str" both give "(P, i32) str":
+// a function value fits another one when all of that is the same.
+func fv_sig(ts: str): str:
+    if not str.StartsWith(ts, "func(") and not str.StartsWith(ts, "externfunc(") and
+        not str.StartsWith(ts, "stdcallfunc("):
+        ret ""
+    end
+    from := str.IndexOf(ts, "(")
+    ret str.Substr(ts, from, str.Len(ts) - from)
+end
+
+func fv_add(d: int, sig: str):
+    repeat g_fv_decl.Len() in i:
+        if g_fv_decl.Get(i) == d and str.Equals(g_fv_sig.Get(i), sig):
+            ret
+        end
+    end
+    g_fv_decl.Push(d)
+    g_fv_sig.Push(sig)
+end
+
+func fv_reset():
+    g_fv_on = false
+    g_fv_items = false
+    g_fv_down.Free()
+    g_fv_down = HashMap {} as HashMap<str, bool>
+    g_fv_decl.Clear()
+    g_fv_sig.Clear()
+    g_fv_off.Clear()
+    g_fv_reads.Clear()
+    g_fv_fresh.Clear()
+    g_fv_elems.Clear()
+    g_fv_gives.Clear()
+    g_fv_givet.Clear()
+end
+
+func fv_collect(a &: at.Ast):
+    fv_reset()
+    if g_sm_strict == 0:
+        ret
+    end
+    mut last := HashMap {} as HashMap<str, int>
+    mut prev := Vector {} as Vector<int>
+    mut fns := Vector {} as Vector<int>
+    mut vars := HashMap {} as HashMap<str, bool>
+    mut callee := HashMap {} as HashMap<int, bool>
+    repeat at.Count(a) in nid:
+        if nid > 0:
+            n := at.At(a, nid)
+            k := n.kind
+            if k == at.AST_FUNC_DEF:
+                prev.Push(last.GetOr(n.name, -1))
+                last.Put(n.name, fns.Len())
+                fns.Push(nid)
+            else k == at.AST_VAR_DECL or k == at.AST_CONST_DECL or k == at.AST_PARAM or
+                k == at.AST_FIELD or k == at.AST_MATCH_PATTERN or k == at.AST_EACH:
+                vars.Put(n.name, true)
+            else k == at.AST_CALL and n.a != 0:
+                callee.Put(n.a, true)
+            else k == at.AST_CAST and n.a != 0 and str.StartsWith(at.At(a, n.a).type_str, "dyn ") and
+                not str.StartsWith(n.type_str, "dyn "):
+                g_fv_down.Put(n.type_str, true)
+            end
+        end
+    end
+    repeat at.Count(a) in nid:
+        if nid > 0 and not callee.Has(nid):
+            k := at.KindOf(a, nid)
+            if k == at.AST_LAMBDA or k == at.AST_IDENTIFIER or k == at.AST_FUNC_ADDR or k == at.AST_MEMBER:
+                sig := fv_sig(at.At(a, nid).type_str)
+                name := at.At(a, nid).name
+                if str.Len(sig) == 0:
+                    continue
+                end
+                if k == at.AST_LAMBDA:
+                    fv_add(nid, sig)
+                    continue
+                end
+                mut i := last.GetOr(name, -1)
+                if i < 0 and not vars.Has(name):
+                    fv_add(0, sig)
+                end
+                until i >= 0:
+                    fv_add(fns.Get(i), sig)
+                    i = prev.Get(i)
+                end
+            end
+        end
+    end
+    last.Free()
+    prev.Free()
+    fns.Free()
+    vars.Free()
+    callee.Free()
+    repeat g_fv_decl.Len() in i:
+        d := g_fv_decl.Get(i)
+        g_fv_off.Push(g_fv_reads.Len())
+        lam := d != 0 and at.KindOf(a, d) == at.AST_LAMBDA
+        if lam:
+            repeat at.ChildCount(a, d) in p:
+                par := at.Child(a, d, p)
+                g_fv_reads.Push(par != 0 and not at.At(a, par).is_ref)
+            end
+        end
+        g_fv_fresh.Push(lam)
+        g_fv_elems.Push(false)
+        g_fv_gives.Push("")
+        g_fv_givet.Push(TYPE_NONE)
+    end
+    g_fv_on = true
+end
+
+// The call runs a function value or a method of a dyn value.
+func fv_call(s &: Sema, a &: at.Ast, call: int): bool:
+    if not g_fv_on or call == 0 or at.KindOf(a, call) != at.AST_CALL:
+        ret false
+    end
+    if su_call_decl(s, call) != 0:
+        ret su_dyn_first(s, call) >= 0
+    end
+    c := at.At(a, call).a
+    ret c != 0 and str.Len(fv_sig(at.At(a, c).type_str)) > 0
+end
+
+// A method call on a dyn value that leaves the value with its owner.
+func fv_lends_this(s &: Sema, call: int): bool:
+    mut i := g_fv_on ? su_dyn_first(s, call) : -1
+    mut ok := i >= 0
+    until i >= 0 and ok:
+        fi := su_fn_idx(s, s.dyn_impl.Get(i))
+        ok = fi >= 0 and fi < s.sum_np.Len() and not su_flag(s.sp_keep, s, fi, 0) and
+            not su_flag(s.sp_free, s, fi, 0)
+        i = s.dyn_prev.Get(i)
+    end
+    ret ok
+end
+
+// All it can run: lambdas as their place in the registry, functions as -1 - decl.
+func fv_cands(s &: Sema, a &: at.Ast, call: int, out &: Vector<int>): bool:
+    if not fv_call(s, a, call):
+        ret false
+    end
+    mut i := su_dyn_first(s, call)
+    if i >= 0:
+        until i >= 0:
+            out.Push(-1 - s.dyn_impl.Get(i))
+            i = s.dyn_prev.Get(i)
+        end
+        ret true
+    end
+    sig := fv_sig(at.At(a, at.At(a, call).a).type_str)
+    repeat g_fv_decl.Len() in k:
+        if str.Equals(g_fv_sig.Get(k), sig):
+            d := g_fv_decl.Get(k)
+            if d == 0:
+                ret false
+            end
+            out.Push(at.KindOf(a, d) == at.AST_LAMBDA ? k : -1 - d)
+        end
+    end
+    ret out.Len() > 0
+end
+
+func fv_one_reads(s &: Sema, a &: at.Ast, c: int, slot: int): bool:
+    if c >= 0:
+        ret slot <= at.ChildCount(a, g_fv_decl.Get(c)) and g_fv_reads.Get(g_fv_off.Get(c) + slot - 1)
+    end
+    d := -1 - c
+    fi := su_fn_idx(s, d)
+    if fi < 0:
+        ret at.At(a, d).is_extern and at.At(a, d).a == 0 and su_extern_reader(at.At(a, d).name)
+    end
+    ret fi < s.sum_np.Len() and slot < su_np(s, fi) and not su_flag(s.sp_keep, s, fi, slot) and
+        not su_flag(s.sp_free, s, fi, slot) and not su_flag(s.sp_grow, s, fi, slot)
+end
+
+func fv_reads(s &: Sema, a &: at.Ast, call: int, slot: int): bool:
+    if slot < 1 or not fv_call(s, a, call):
+        ret false
+    end
+    mut cands := Vector {} as Vector<int>
+    mut ok := fv_cands(s, a, call, cands)
+    each c in cands:
+        ok = ok and fv_one_reads(s, a, c, slot)
+    end
+    cands.Free()
+    ret ok
+end
+
+func fv_one_fresh(s &: Sema, a &: at.Ast, c: int): bool:
+    if c >= 0:
+        ret g_fv_fresh.Get(c)
+    end
+    fi := su_fn_idx(s, -1 - c)
+    ret fi >= 0 and fi < s.sum_fresh.Len() and
+        (s.sum_fresh.Get(fi) or (g_su_soft and su_grown_call(s, a, fi, false)))
+end
+
+func fv_fresh(s &: Sema, a &: at.Ast, call: int): bool:
+    if not fv_call(s, a, call):
+        ret false
+    end
+    mut cands := Vector {} as Vector<int>
+    mut ok := fv_cands(s, a, call, cands)
+    each c in cands:
+        ok = ok and fv_one_fresh(s, a, c)
+    end
+    cands.Free()
+    ret ok
+end
+
+// Some of the functions return new text.
+func fv_some_new(s &: Sema, a &: at.Ast, call: int): bool:
+    mut cands := Vector {} as Vector<int>
+    fv_cands(s, a, call, cands)
+    mut hit := false
+    each c in cands:
+        d := c >= 0 ? g_fv_decl.Get(c) : -1 - c
+        hit = hit or fv_one_fresh(s, a, c) or (at.At(a, d).a != 0 and fv_returns(s, a, d, false))
+    end
+    cands.Free()
+    ret hit
+end
+
+// A returned local that gets its value from new text, also through other names.
+func fv_made_here(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    mut cur := e
+    mut decls := Vector {} as Vector<int>
+    mut hit := false
+    repeat 6:
+        if cur == 0 or hit or at.KindOf(a, cur) != at.AST_IDENTIFIER:
+            break
+        end
+        decls.Clear()
+        su_decls_named(a, body, at.At(a, cur).name, decls)
+        cur = 0
+        each d in decls:
+            hit = hit or sf_fresh_init(s, a, body, at.At(a, d).a)
+            cur = at.At(a, d).a
+        end
+    end
+    decls.Free()
+    ret hit
+end
+
+// All returned values are new, or with `all` off at least one of them is.
+func fv_returns(s &: Sema, a &: at.Ast, d: int, all: bool): bool:
+    body := at.At(a, d).a
+    mut pm := HashMap {} as HashMap<int, int>
+    mut rets := Vector {} as Vector<int>
+    su_par_build(a, body, 0, pm)
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut news := 0
+    mut olds := 0
+    each r in rets:
+        if su_in_lambda(a, pm, r):
+            continue
+        end
+        e := at.At(a, r).a
+        if su_fresh_expr(s, a, pm, body, e, 0) or (not all and fv_made_here(s, a, body, e)):
+            news++
+        else:
+            olds++
+        end
+    end
+    pm.Free()
+    rets.Free()
+    ret news > 0 and (not all or olds == 0)
+end
+
+func fv_param_reads(s &: Sema, a &: at.Ast, lam: int, p: int): bool:
+    body := at.At(a, lam).a
+    name := at.At(a, at.Child(a, lam, p)).name
+    mut pm := HashMap {} as HashMap<int, int>
+    mut refs := Vector {} as Vector<int>
+    mut decls := Vector {} as Vector<int>
+    su_par_build(a, body, 0, pm)
+    su_decls_named(a, body, name, decls)
+    su_collect_refs(a, body, name, refs)
+    mut ok := decls.Len() == 0
+    each r in refs:
+        ok = ok and not su_in_lambda(a, pm, r) and su_classify(s, a, pm, r) == SU_READ
+    end
+    pm.Free()
+    refs.Free()
+    decls.Free()
+    ret ok
+end
+
+// Runs with the rounds of su_infer: a fact starts true and is only taken back.
+func fv_round(s &: Sema, a &: at.Ast): bool:
+    mut changed := false
+    repeat g_fv_off.Len() in k:
+        d := g_fv_decl.Get(k)
+        if d == 0 or at.KindOf(a, d) != at.AST_LAMBDA:
+            continue
+        end
+        repeat at.ChildCount(a, d) in p:
+            i := g_fv_off.Get(k) + p
+            if g_fv_reads.Get(i) and (at.At(a, d).a == 0 or not fv_param_reads(s, a, d, p)):
+                g_fv_reads.Set(i, false)
+                changed = true
+            end
+        end
+        if g_fv_fresh.Get(k) and
+            (at.At(a, d).a == 0 or at.At(a, d).is_throws or not fv_returns(s, a, d, true)):
+            g_fv_fresh.Set(k, false)
+            changed = true
+        end
+    end
+    ret changed
+end
+
+// The structs with new text that a lambda returns.
+func fv_items_round(s &: Sema, a &: at.Ast, lits &: Vector<int>): bool:
+    mut changed := false
+    repeat g_fv_off.Len() in k:
+        d := g_fv_decl.Get(k)
+        if d == 0 or at.KindOf(a, d) != at.AST_LAMBDA or at.At(a, d).a == 0 or
+            str.Len(g_fv_gives.Get(k)) > 0:
+            continue
+        end
+        mut pm := HashMap {} as HashMap<int, int>
+        mut ty := TYPE_NONE
+        su_par_build(a, at.At(a, d).a, 0, pm)
+        lits.Clear()
+        g_fv_elems.Set(k, su_elem_fn(s, a, pm, at.At(a, d).a, lits) and lits.Len() == 0)
+        lits.Clear()
+        one := sf_ret_items(s, a, pm, d, lits, ty)
+        pm.Free()
+        if str.Len(one) > 0:
+            g_fv_gives.Set(k, one)
+            g_fv_givet.Set(k, ty)
+            changed = true
+            if not str.Equals(one, "?"):
+                sf_copy_lits(s, a, lits)
+            end
+        end
+    end
+    ret changed
+end
+
+// A new list whose elements are all new texts, from everything the call can run.
+func fv_new_texts(s &: Sema, a &: at.Ast, call: int): bool:
+    if not g_fv_items or not fv_call(s, a, call) or not su_vec_str(at.At(a, call).type_str):
+        ret false
+    end
+    mut cands := Vector {} as Vector<int>
+    mut ok := fv_cands(s, a, call, cands)
+    each c in cands:
+        if c >= 0:
+            ok = ok and g_fv_elems.Get(c)
+        else:
+            fi := su_fn_idx(s, -1 - c)
+            ok = ok and fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and
+                s.sum_fresh.Get(fi) and not pkg_in_stdlib(s.own_file.Get(fi))
+        end
+    end
+    cands.Free()
+    ret ok
+end
+
+// A call of a known function that returns a lambda with captured values on
+// every path. The memory of those values belongs to the caller.
+func fv_new_closure(s &: Sema, a &: at.Ast, e: int, depth: int): bool:
+    if not g_fv_on or depth > 4 or e == 0 or at.KindOf(a, e) != at.AST_CALL or
+        pkg_in_stdlib(s.file) or str.Len(fv_sig(at.At(a, e).type_str)) == 0:
+        ret false
+    end
+    d := su_call_decl(s, e)
+    if su_fn_idx(s, d) < 0 or at.At(a, d).a == 0:
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    mut rets := Vector {} as Vector<int>
+    su_par_build(a, at.At(a, d).a, 0, pm)
+    su_collect_kind(a, at.At(a, d).a, at.AST_RETURN, rets)
+    mut ok := rets.Len() > 0
+    each r in rets:
+        if su_in_lambda(a, pm, r):
+            continue
+        end
+        x := at.At(a, r).a
+        lam := x != 0 and at.KindOf(a, x) == at.AST_LAMBDA
+        ok = ok and (lam and at.Captures(a, at.At(a, x).ext).Len() > 0 or fv_new_closure(s, a, x, depth + 1))
+    end
+    pm.Free()
+    rets.Free()
+    ret ok
+end
+
+func fv_call_items(s &: Sema, a &: at.Ast, call: int, ty &: int): str:
+    if not g_fv_items or not fv_call(s, a, call):
+        ret ""
+    end
+    mut cands := Vector {} as Vector<int>
+    known := fv_cands(s, a, call, cands)
+    mut out := ""
+    mut first := true
+    each c in cands:
+        fi := c >= 0 ? -1 : su_fn_idx(s, -1 - c)
+        mut one := ""
+        if c >= 0:
+            one = g_fv_gives.Get(c)
+            ty = g_fv_givet.Get(c)
+        else fi >= 0 and fi < s.sum_items.Len():
+            one = s.sum_items.Get(fi)
+            ty = s.sum_itemt.Get(fi)
+        end
+        if first:
+            out = one
+        else not str.Equals(out, one):
+            out = "?"
+        end
+        first = false
+    end
+    cands.Free()
+    ret known or str.Len(out) == 0 ? out : "?"
+end
+
+// A struct, list or map that is only read by everything the call can run.
+func fv_item_param(s &: Sema, a &: at.Ast, call: int, r: int, kind: int, depth: int): bool:
+    mut cands := Vector {} as Vector<int>
+    mut ok := fv_cands(s, a, call, cands)
+    each c in cands:
+        ok = ok and sf_item_taken(s, a, c >= 0 ? g_fv_decl.Get(c) : -1 - c, call, r, kind, depth)
+    end
+    cands.Free()
+    ret ok
+end
+
+// A struct that is turned into a dyn value here. That makes a copy of the
+// struct on the heap, which belongs to the dyn value.
+func fv_box(s &: Sema, a &: at.Ast, e: int): bool:
+    if not g_fv_on or e == 0 or at.KindOf(a, e) != at.AST_CAST or pkg_in_stdlib(s.file):
+        ret false
+    end
+    ts := at.At(a, e).type_str
+    x := at.At(a, e).a
+    ret x != 0 and str.StartsWith(ts, "dyn ") and not str.EndsWith(ts, "*") and
+        not str.StartsWith(at.At(a, x).type_str, "dyn ")
+end
+
+// The texts of the struct behind a dyn value are only read: the value is
+// passed on or kept in a local that is only read, no method keeps or returns
+// a text of the struct, and nothing takes the struct out again.
+func fv_box_reads(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, box: int, depth: int): bool:
+    ts := at.At(a, at.At(a, box).a).type_str
+    if depth > 3 or g_fv_down.Has(ts):
+        ret false
+    end
+    p := su_parent(pm, box)
+    if p != 0 and at.KindOf(a, p) == at.AST_VAR_DECL and at.At(a, p).a == box:
+        mut refs := Vector {} as Vector<int>
+        mut read := not at.At(a, p).is_mut
+        su_collect_refs(a, su_parent(pm, p), at.At(a, p).name, refs)
+        each r in refs:
+            read = read and su_classify(s, a, pm, r) == SU_READ and not su_in_lambda(a, pm, r)
+        end
+        refs.Free()
+        if not read:
+            ret false
+        end
+    else p == 0 or at.KindOf(a, p) != at.AST_CALL or su_classify(s, a, pm, box) != SU_READ:
+        ret false
+    end
+    mut ok := true
+    each d in s.dyn_impl:
+        body := at.At(a, d).a
+        if not ok or body == 0:
+            continue
+        end
+        mut owns := Vector {} as Vector<int>
+        su_collect_kind(a, body, at.AST_THIS, owns)
+        own_ts := owns.Len() > 0 ? at.At(a, owns.Get(0)).type_str : ""
+        if str.Equals(own_ts, ts) or str.Equals(own_ts, ts + "*"):
+            mut cpm := HashMap {} as HashMap<int, int>
+            su_par_build(a, body, 0, cpm)
+            each one in owns:
+                ok = ok and sf_item_read(s, a, cpm, one, depth + 1)
+            end
+            cpm.Free()
+        end
+        owns.Free()
+    end
+    ret ok
+end
+
+// The call 'd.free()', which frees the copy inside a dyn value.
+func fv_unbox(s &: Sema, a &: at.Ast, idn: int, sp: co.SrcSpan): int:
+    call := ea_mcall(a, at.At(a, idn).name, "free", 0, sp)
+    mut mv := at.Get(a, at.At(a, call).a)
+    mv.a = idn
+    at.Put(a, at.At(a, call).a, mv)
+    sf_typed(a, call, "void", sema_ty(s, TY_VOID))
+    ret call
+end
+
+func fv_new_value(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    if e == 0 or at.At(a, e).ref_arg or at.At(a, e).ref_arg_ptr:
+        ret false
+    end
+    if not str.Equals(at.At(a, e).type_str, "str") and sf_cont_kind(at.At(a, e).type_str) == 0:
+        ret false
+    end
+    if at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret sf_fresh_init(s, a, body, e)
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    mut hit := false
+    each d in decls:
+        hit = hit or sf_fresh_init(s, a, body, at.At(a, d).a)
+    end
+    decls.Free()
+    ret hit
+end
+
+func fv_say(s &: Sema, a &: at.Ast, e: int, msg: str, help: str):
+    if g_sm_leak_strict and g_sm_strict != 2:
+        serr_help(s, 345, span_of(a, e), msg, help)
+    else:
+        swarn_help(s, 344, span_of(a, e), msg, help)
+    end
+end
+
+func fv_report(s &: Sema, a &: at.Ast, body: int):
+    if not g_fv_on or pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file):
+        ret
+    end
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_CALL, calls)
+    each call in calls:
+        open := fv_call(s, a, call)
+        if open and str.Equals(at.At(a, call).type_str, "str") and not fv_fresh(s, a, call) and
+            fv_some_new(s, a, call) or open and su_vec_str(at.At(a, call).type_str) and not fv_new_texts(s, a, call):
+            fv_say(
+                s,
+                a,
+                call,
+                i18.Tr("the compiler cannot show that everything this call can run returns new text, so nobody can free the result"),
+                i18.Tr(FV_MIX_HELP)
+            )
+        end
+        repeat at.ChildCount(a, call) in i:
+            e := at.Child(a, call, i)
+            if (fv_box(s, a, e) or fv_new_closure(s, a, e, 0)) and su_arg_effect(s, a, call, i + 1) == SU_READ:
+                fv_say(
+                    s,
+                    a,
+                    e,
+                    i18.Tr("the memory of the value that is made here is never freed"),
+                    i18.Tr(FV_BOX_HELP)
+                )
+            end
+            if open and fv_new_value(s, a, body, e) and not fv_reads(s, a, call, i + 1):
+                fv_say(
+                    s,
+                    a,
+                    e,
+                    i18.Tr("a function that this call can run keeps or returns this new value, so nobody can free it"),
+                    i18.Tr(FV_KEEP_HELP)
+                )
+            end
+        end
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    calls.Clear()
+    su_collect_kind(a, body, at.AST_CAST, calls)
+    each box in calls:
+        x := at.At(a, box).a
+        if fv_box(s, a, box) and at.KindOf(a, x) != at.AST_IDENTIFIER and sf_is_struct(s, a, x) and
+            str.Len(sf_struct_owned(s, a, pm, body, x)) > 0:
+            sf_say_struct(s, a, x, i18.Tr("this struct"))
+        end
+    end
+    pm.Free()
+    calls.Clear()
+    su_collect_kind(a, body, at.AST_MEMBER, calls)
+    each m in calls:
+        obj := at.At(a, m).a
+        mut ty := TYPE_NONE
+        if fv_call(s, a, obj) and str.Len(fv_call_items(s, a, obj, ty)) > 0 and
+            sf_cont_kind(at.At(a, obj).type_str) == 0:
+            sf_say_struct(s, a, obj, i18.Tr("this struct"))
+        end
+    end
+    calls.Free()
+end

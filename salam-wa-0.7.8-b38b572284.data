@@ -11,9 +11,42 @@ end
 func _bk_flat_add(pg: f32*, pd: f32*, n: int):
 repeat n in k: pg[k] += pd[k] end
 end
+func _tail_of(small &: tensor.Tensor, big &: tensor.Tensor): bool:
+rs := small.Rank()
+rb := big.Rank()
+mut lead := false
+mut i := 1
+until i <= rs:
+ds := small.shape.Get(rs - i)
+db := big.shape.Get(rb - i)
+if ds != db: lead = true end
+if lead and ds != 1: ret false end
+i++
+end
+ret true
+end
+func _bk_reduce_add(target &: tensor.Tensor, dc &: tensor.Tensor, pg: f32*, pd: f32*):
+tr := target.Rank()
+dr := dc.Rank()
+repeat dc.Numel() in k:
+mut rest := k
+mut off := 0
+mut stride := 1
+mut i := 1
+until i <= tr:
+dn := dc.shape.Get(dr - i)
+tn := target.shape.Get(tr - i)
+if tn != 1: off += (rest % dn) * stride end
+stride *= tn
+rest /= dn
+i++
+end
+pg[off] += pd[k]
+end
+end
 func _acc_reduced(tp &: Tape, v: int, dc &: tensor.Tensor):
 if tp.needs.Get(v) == false: ret end
-target := Value(tp, v)
+mut target := Value(tp, v)
 g := _grad_of(tp, v)
 pg := g.data.data
 pd := dc.data.data
@@ -29,15 +62,20 @@ ret
 end
 tr := target.Rank()
 dr := dc.Rank()
-if tr == dr and target.shape.Get(tr - 1) == 1:
+if dn == 0: ret end
 width := dc.shape.Get(dr - 1)
 rows := dn / width
+if tr == dr and target.shape.Get(tr - 1) == 1 and rows == tn:
 repeat rows in r:
 base := r * width
 mut s := 0.0 as f32
 repeat width in k: s += pd[base + k] end
 pg[r] += s
 end
+ret
+end
+if _tail_of(target, dc) == false:
+_bk_reduce_add(target, dc, pg, pd)
 ret
 end
 inner := tn
@@ -10717,6 +10755,16 @@ end
 package onnx
 import str
 import ai.tensor
+struct _Window:
+pub kh: int = 1
+pub kw: int = 1
+pub sh: int = 1
+pub sw: int = 1
+pub pt: int = 0
+pub pl: int = 0
+pub pb: int = 0
+pub pr: int = 0
+end
 func _norm_axis(axis: i64, rank: int): int:
 mut a := axis as int
 if a < 0: a += rank end
@@ -10824,12 +10872,7 @@ func _matmul(model &: Model, node &: Node, env &: _Env): bool:
 mut a := tensor.Empty()
 mut b := tensor.Empty()
 if _in(model, node, env, 0, a) == false or _in(model, node, env, 1, b) == false: ret false end
-mut y := tensor.Empty()
-if a.Rank() == 3 and b.Rank() == 3:
-y = tensor.BatchMatMul(a, b)
-else:
-y = tensor.MatMul(a, b)
-end
+mut y := tensor.MatMulN(a, b)
 if y.IsEmpty():
 model.error = "MatMul: shapes " + tensor.ShapeString(a) + " x " + tensor.ShapeString(b)
 ret false
@@ -10848,14 +10891,16 @@ tb := node.AttrInt("transB", 0) != 0
 mut aa := tensor.Empty()
 mut bb := tensor.Empty()
 if ta: aa = tensor.Transpose2D(a) else:
-aa = tensor.Clone(a)
+aa.data = a.data
+aa.shape = a.shape
 end
 if tb: bb = tensor.Transpose2D(b) else:
-bb = tensor.Clone(b)
+bb.data = b.data
+bb.shape = b.shape
 end
 mut y := tensor.MatMul(aa, bb)
-aa.Free()
-bb.Free()
+if ta: aa.Free() end
+if tb: bb.Free() end
 if y.IsEmpty():
 model.error = "Gemm: shapes " + tensor.ShapeString(a) + " x " + tensor.ShapeString(b)
 ret false
@@ -10880,41 +10925,33 @@ end
 _emit(node, env, 0, y)
 ret true
 end
-func _window(
-node &: Node, kh &: int, kw &: int, sh &: int, sw &: int, ph &: int, pw &: int, msg &: str
-): bool:
-sh = 1
-sw = 1
-ks := node.AttrIndex("strides")
-if ks >= 0:
-s := node.attrs.Get(ks)
-if s.ints.Len() >= 2:
-sh = s.ints.Get(0) as int
-sw = s.ints.Get(1) as int
+func _ceil_adds(size: int, k: int, s: int, lo: int, hi: int): bool:
+span := size + lo + hi - k
+if span < 0 or span % s == 0: ret false end
+ret (span / s + 1) * s < size + lo
 end
+func _same_pads(size: int, k: int, s: int, upper: bool, lo &: int, hi &: int):
+mut total := ((size + s - 1) / s - 1) * s + k - size
+if total < 0: total = 0 end
+lo = total / 2
+if upper == false: lo = total - total / 2 end
+hi = total - lo
 end
-ph = 0
-pw = 0
-kp := node.AttrIndex("pads")
-if kp >= 0:
-p := node.attrs.Get(kp)
-if p.ints.Len() >= 4:
-if p.ints.Get(0) != p.ints.Get(2) or p.ints.Get(1) != p.ints.Get(3):
-msg = node.op + ": asymmetric pads are not supported"
+func _two_ints(node &: Node, name: str, a &: int, b &: int, msg &: str): bool:
+k := node.AttrIndex(name)
+if k < 0: ret true end
+v := node.attrs.Get(k)
+if v.ints.Len() != 2 or v.ints.Get(0) < 1 or v.ints.Get(1) < 1:
+msg = node.op + ": bad " + name
 ret false
 end
-ph = p.ints.Get(0) as int
-pw = p.ints.Get(1) as int
+a = v.ints.Get(0) as int
+b = v.ints.Get(1) as int
+ret true
 end
-end
-kk := node.AttrIndex("kernel_shape")
-if kk >= 0:
-k := node.attrs.Get(kk)
-if k.ints.Len() >= 2:
-kh = k.ints.Get(0) as int
-kw = k.ints.Get(1) as int
-end
-end
+func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
+if _two_ints(node, "strides", win.sh, win.sw, msg) == false: ret false end
+if _two_ints(node, "kernel_shape", win.kh, win.kw, msg) == false: ret false end
 kd := node.AttrIndex("dilations")
 if kd >= 0:
 d := node.attrs.Get(kd)
@@ -10925,9 +10962,44 @@ ret false
 end
 end
 end
-if node.AttrInt("group", 1) != 1:
-msg = node.op + ": grouped convolution is not supported"
+mut mode := "NOTSET"
+ka := node.AttrIndex("auto_pad")
+if ka >= 0:
+a := node.attrs.Get(ka)
+if str.Len(a.s) > 0: mode = a.s end
+end
+if str.Equals(mode, "SAME_UPPER") or str.Equals(mode, "SAME_LOWER"):
+upper := str.Equals(mode, "SAME_UPPER")
+_same_pads(h, win.kh, win.sh, upper, win.pt, win.pb)
+_same_pads(w, win.kw, win.sw, upper, win.pl, win.pr)
+else str.Equals(mode, "NOTSET"):
+kp := node.AttrIndex("pads")
+if kp >= 0:
+p := node.attrs.Get(kp)
+mut good := p.ints.Len() == 4
+repeat p.ints.Len() in i:
+if p.ints.Get(i) < 0: good = false end
+end
+if good == false:
+msg = node.op + ": bad pads"
 ret false
+end
+win.pt = p.ints.Get(0) as int
+win.pl = p.ints.Get(1) as int
+win.pb = p.ints.Get(2) as int
+win.pr = p.ints.Get(3) as int
+end
+else str.Equals(mode, "VALID") == false:
+msg = node.op + ": unknown auto_pad " + mode
+ret false
+end
+if node.AttrInt("ceil_mode", 0) != 0:
+if _ceil_adds(
+h, win.kh, win.sh, win.pt, win.pb
+) or _ceil_adds(w, win.kw, win.sw, win.pl, win.pr):
+msg = node.op + ": ceil_mode is not supported for this input size"
+ret false
+end
 end
 ret true
 end
@@ -10939,24 +11011,26 @@ if x.Rank() != 4 or w.Rank() != 4:
 model.error = str.Clone("Conv: only 2D convolution is supported")
 ret false
 end
-mut kh := w.shape.Get(2)
-mut kw := w.shape.Get(3)
-mut sh := 1
-mut sw := 1
-mut ph := 0
-mut pw := 0
+mut win := _Window { kh = w.shape.Get(2), kw = w.shape.Get(3) }
 mut msg := ""
-if _window(node, kh, kw, sh, sw, ph, pw, msg) == false:
+if _window(node, x.shape.Get(2), x.shape.Get(3), win, msg) == false:
 model.error = msg
+ret false
+end
+if win.kh != w.shape.Get(2) or win.kw != w.shape.Get(3):
+model.error = "Conv: kernel_shape does not match weight " + tensor.ShapeString(w)
 ret false
 end
 mut bias := tensor.Empty()
 if node.inputs.Len() > 2 and str.Len(node.inputs.Get(2)) > 0:
 if _in(model, node, env, 2, bias) == false: ret false end
 end
-mut y := tensor.Conv2DForward(x, w, bias, sh, sw, ph, pw)
+group := node.AttrInt("group", 1) as int
+mut y := tensor.Conv2DPadded(
+x, w, bias, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr, group
+)
 if y.IsEmpty():
-model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w)
+model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w) + ", group " + group
 ret false
 end
 _emit(node, env, 0, y)
@@ -10969,28 +11043,30 @@ if x.Rank() != 4:
 model.error = node.op + ": only 2D pooling is supported"
 ret false
 end
-mut kh := 1
-mut kw := 1
-mut sh := 1
-mut sw := 1
-mut ph := 0
-mut pw := 0
+mut win := _Window {}
 mut msg := ""
-if _window(node, kh, kw, sh, sw, ph, pw, msg) == false:
+if _window(node, x.shape.Get(2), x.shape.Get(3), win, msg) == false:
 model.error = msg
-ret false
-end
-if ph != 0 or pw != 0:
-model.error = node.op + ": padded pooling is not supported"
 ret false
 end
 mut y := tensor.Empty()
 if str.Equals(node.op, "MaxPool"):
-mut am := tensor.Empty()
-y = tensor.MaxPool2DForward(x, kh, kw, sh, sw, am)
-am.Free()
+y = tensor.MaxPool2DPadded(
+x, win.kh, win.kw, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr
+)
 else:
-y = tensor.AvgPool2DForward(x, kh, kw, sh, sw)
+y = tensor.AvgPool2DPadded(
+x,
+win.kh,
+win.kw,
+win.sh,
+win.sw,
+win.pt,
+win.pl,
+win.pb,
+win.pr,
+node.AttrInt("count_include_pad", 0) != 0
+)
 end
 if y.IsEmpty():
 model.error = node.op + ": bad window for " + tensor.ShapeString(x)
@@ -11234,37 +11310,45 @@ package onnx
 import math
 import str
 import ai.tensor
-func _erf(x: f64): f64:
-mut sign := 1.0
-mut v := x
-if v < 0.0:
-sign = -1.0
-v = -v
-end
-t := 1.0 / (1.0 + 0.3275911 * v)
-y := 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * math.Exp(-(v * v))
-ret sign * y
-end
 func _map_op(x &: tensor.Tensor, op: str, a1: f64, a2: f64): tensor.Tensor:
+if str.Equals(op, "Erf"): ret tensor.Erf(x) end
 out := tensor.Clone(x)
 p := out.data.data
-repeat out.Numel() in k:
-v := p[k] as f64
-mut r := v
-if str.Equals(op, "Erf"): r = _erf(v)
-else str.Equals(op, "Softplus"): r = math.Log(1.0 + math.Exp(v))
-else str.Equals(op, "Elu"): r = v > 0.0 ? v : a1 * (math.Exp(v) - 1.0)
-else str.Equals(op, "Selu"): r = a2 * (v > 0.0 ? v : a1 * (math.Exp(v) - 1.0))
-else str.Equals(op, "HardSigmoid"): r = math.ClampF(a1 * v + a2, 0.0, 1.0)
-else str.Equals(op, "Floor"): r = math.Floor(v)
-else str.Equals(op, "Ceil"): r = math.Ceil(v)
-else str.Equals(op, "Round"): r = math.Round(v)
-else str.Equals(op, "Reciprocal"): r = v == 0.0 ? 0.0 : 1.0 / v
-else str.Equals(op, "Sign"): r = math.Sign(v)
-else:
-r = v
+n := out.Numel()
+zero := 0.0 as f32
+one := 1.0 as f32
+if str.Equals(op, "Softplus"):
+repeat n in k: p[k] = math.Log(1.0 + math.Exp(p[k] as f64)) as f32 end
+else str.Equals(op, "Elu"):
+repeat n in k:
+if not (p[k] > zero): p[k] = (a1 * (math.Exp(p[k] as f64) - 1.0)) as f32 end
 end
-p[k] = r as f32
+else str.Equals(op, "Selu"):
+repeat n in k:
+v := p[k] as f64
+p[k] = (a2 * (v > 0.0 ? v : a1 * (math.Exp(v) - 1.0))) as f32
+end
+else str.Equals(op, "HardSigmoid"):
+slope := a1 as f32
+shift := a2 as f32
+repeat n in k:
+mut v := p[k] * slope + shift
+if v < zero: v = zero end
+if v > one: v = one end
+p[k] = v
+end
+else str.Equals(op, "Floor"):
+repeat n in k: p[k] = math.Floor(p[k] as f64) as f32 end
+else str.Equals(op, "Ceil"):
+repeat n in k: p[k] = math.Ceil(p[k] as f64) as f32 end
+else str.Equals(op, "Round"):
+repeat n in k: p[k] = math.Round(p[k] as f64) as f32 end
+else str.Equals(op, "Reciprocal"):
+repeat n in k:
+if p[k] != zero: p[k] = one / p[k] end
+end
+else str.Equals(op, "Sign"):
+repeat n in k: p[k] = math.Sign(p[k] as f64) as f32 end
 end
 ret out
 end
@@ -11276,7 +11360,18 @@ mut y := tensor.Empty()
 if str.Equals(op, "Abs"):
 y = tensor.Abs(x)
 else str.Equals(op, "Gelu"):
-y = tensor.Gelu(x)
+k := node.AttrIndex("approximate")
+mut mode := "none"
+if k >= 0:
+a := node.attrs.Get(k)
+if str.Len(a.s) > 0: mode = a.s end
+end
+if str.Equals(mode, "none"): y = tensor.GeluErf(x)
+else str.Equals(mode, "tanh"): y = tensor.Gelu(x)
+else:
+model.error = "Gelu: unknown approximate " + mode
+ret false
+end
 else str.Equals(op, "Cast"):
 target := node.AttrInt("to", 1)
 if target == 6 or target == 7 or target == 5 or target == 12 or target == 13:
@@ -11347,14 +11442,12 @@ shape.Free()
 out.Free()
 p := ea.data.data
 pb := eb.data.data
-repeat ea.Numel() in k:
 if str.Equals(node.op, "Min"):
-if pb[k] < p[k]: p[k] = pb[k] end
+repeat ea.Numel() in k: if pb[k] < p[k]: p[k] = pb[k] end end
 else str.Equals(node.op, "Max"):
-if pb[k] > p[k]: p[k] = pb[k] end
+repeat ea.Numel() in k: if pb[k] > p[k]: p[k] = pb[k] end end
 else:
-p[k] += pb[k]
-end
+repeat ea.Numel() in k: p[k] += pb[k] end
 end
 eb.Free()
 out = ea
@@ -11728,6 +11821,219 @@ ret false
 end
 package onnx
 import str
+import ai.tensor
+const _MANY := -2
+struct _Plan:
+pub ids: HashMap<str, int> = HashMap {}
+pub names: Vector<str> = Vector {}
+pub made_by: Vector<int> = Vector {}
+pub read_by: Vector<int> = Vector {}
+pub reads: Vector<int> = Vector {}
+pub init: Vector<int> = Vector {}
+pub keep: Vector<bool> = Vector {}
+pub skip: Vector<bool> = Vector {}
+pub gelu: Vector<int> = Vector {}
+pub drop_first: Vector<int> = Vector {}
+pub drop_next: Vector<int> = Vector {}
+end
+func _plan_id(plan &: _Plan, name: str): int:
+if plan.ids.Has(name): ret plan.ids.Get(name) end
+k := plan.names.Len()
+plan.ids.Put(name, k)
+plan.names.Push(name)
+plan.made_by.Push(-1)
+plan.read_by.Push(-1)
+plan.reads.Push(0)
+plan.init.Push(-1)
+plan.keep.Push(false)
+plan.drop_next.Push(-1)
+ret k
+end
+func _plan_free(plan &: _Plan):
+plan.ids.Free()
+plan.names.Free()
+plan.made_by.Free()
+plan.read_by.Free()
+plan.reads.Free()
+plan.init.Free()
+plan.keep.Free()
+plan.skip.Free()
+plan.gelu.Free()
+plan.drop_first.Free()
+plan.drop_next.Free()
+end
+func _plan_values(model &: Model, plan &: _Plan):
+repeat model.inputs.Len() in i: plan.keep.Set(_plan_id(plan, model.inputs.Get(i)), true) end
+repeat model.init_names.Len() in i:
+v := _plan_id(plan, model.init_names.Get(i))
+plan.keep.Set(v, true)
+plan.init.Set(v, i)
+end
+repeat model.outputs.Len() in i: plan.keep.Set(_plan_id(plan, model.outputs.Get(i)), true) end
+repeat model.nodes.Len() in ni:
+node := model.nodes.Get(ni)
+plan.skip.Push(false)
+plan.gelu.Push(-1)
+plan.drop_first.Push(-1)
+repeat node.inputs.Len() in k:
+name := node.inputs.Get(k)
+if str.Len(name) > 0:
+v := _plan_id(plan, name)
+plan.reads.Set(v, plan.reads.Get(v) + 1)
+plan.read_by.Set(v, ni)
+end
+end
+repeat node.outputs.Len() in k:
+name := node.outputs.Get(k)
+if str.Len(name) > 0:
+v := _plan_id(plan, name)
+if plan.made_by.Get(v) != -1 or plan.init.Get(v) >= 0:
+plan.keep.Set(v, true)
+plan.init.Set(v, -1)
+plan.made_by.Set(v, _MANY)
+else:
+plan.made_by.Set(v, ni)
+end
+end
+end
+end
+end
+func _plan_const(model &: Model, plan &: _Plan, v: int, want: f64): bool:
+mut t := tensor.Empty()
+if plan.init.Get(v) >= 0:
+t = model.inits.Get(plan.init.Get(v))
+else plan.made_by.Get(v) >= 0:
+node := model.nodes.Get(plan.made_by.Get(v))
+k := node.AttrIndex("value")
+if str.Equals(node.op, "Constant") == false or k < 0: ret false end
+t = node.attrs.Get(k).t
+end
+if t.IsEmpty() or t.Numel() != 1: ret false end
+diff := t.At(0) - want
+ret diff < 0.000001 and diff > -0.000001
+end
+func _plan_single(plan &: _Plan, v: int): bool:
+ret plan.made_by.Get(v) >= 0 and plan.reads.Get(v) == 1 and plan.keep.Get(v) == false
+end
+func _plan_two(model &: Model, plan &: _Plan, ni: int, op: str, a &: int, b &: int, out &: int): bool:
+if ni < 0: ret false end
+node := model.nodes.Get(ni)
+if str.Equals(node.op, op) == false: ret false end
+if node.inputs.Len() != 2 or node.outputs.Len() != 1: ret false end
+if str.Len(node.inputs.Get(0)) == 0 or str.Len(node.inputs.Get(1)) == 0: ret false end
+a = _plan_id(plan, node.inputs.Get(0))
+b = _plan_id(plan, node.inputs.Get(1))
+out = _plan_id(plan, node.outputs.Get(0))
+ret true
+end
+func _plan_by_const(
+model &: Model, plan &: _Plan, ni: int, op: str, want: f64, x &: int, out &: int
+): bool:
+mut a := 0
+mut b := 0
+if _plan_two(model, plan, ni, op, a, b, out) == false: ret false end
+if _plan_const(model, plan, b, want):
+x = a
+ret true
+end
+if str.Equals(op, "Div") == false and _plan_const(model, plan, a, want):
+x = b
+ret true
+end
+ret false
+end
+func _plan_half(model &: Model, plan &: _Plan, ni: int, x &: int, out &: int): bool:
+ret _plan_by_const(
+model, plan, ni, "Mul", 0.5, x, out
+) or _plan_by_const(model, plan, ni, "Div", 2.0, x, out)
+end
+func _plan_other(model &: Model, plan &: _Plan, ni: int, v: int, other &: int, out &: int): bool:
+mut a := 0
+mut b := 0
+if _plan_two(model, plan, ni, "Mul", a, b, out) == false or a == b: ret false end
+other = a
+if a == v: other = b end
+ret true
+end
+func _plan_gelu(model &: Model, plan &: _Plan, ne: int):
+node := model.nodes.Get(ne)
+if str.Equals(node.op, "Erf") == false: ret end
+if node.inputs.Len() != 1 or node.outputs.Len() != 1: ret end
+if str.Len(node.inputs.Get(0)) == 0: ret end
+scaled := _plan_id(plan, node.inputs.Get(0))
+erf := _plan_id(plan, node.outputs.Get(0))
+if _plan_single(plan, scaled) == false or _plan_single(plan, erf) == false: ret end
+n0 := plan.made_by.Get(scaled)
+mut x := -1
+mut out := -1
+if _plan_by_const(model, plan, n0, "Div", 1.4142135623730951, x, out) == false:
+if _plan_by_const(model, plan, n0, "Mul", 0.7071067811865476, x, out) == false: ret end
+end
+n1 := plan.read_by.Get(erf)
+mut got := -1
+mut sum := -1
+if _plan_by_const(model, plan, n1, "Add", 1.0, got, sum) == false: ret end
+if got != erf or _plan_single(plan, sum) == false: ret end
+n2 := plan.read_by.Get(sum)
+mut part := -1
+mut n3 := -1
+mut last := -1
+if _plan_half(model, plan, n2, got, part):
+if got != sum or _plan_single(plan, part) == false: ret end
+last = plan.read_by.Get(part)
+n3 = n2
+if _plan_other(model, plan, last, part, got, out) == false or got != x: ret end
+else _plan_other(model, plan, n2, sum, got, part) == false: ret
+else got == x:
+if _plan_single(plan, part) == false: ret end
+last = plan.read_by.Get(part)
+n3 = n2
+if _plan_half(model, plan, last, got, out) == false or got != part: ret end
+else:
+if _plan_single(plan, got) == false: ret end
+n3 = plan.made_by.Get(got)
+last = n2
+mut from := -1
+if _plan_half(model, plan, n3, from, out) == false or from != x: ret end
+end
+plan.skip.Set(n0, true)
+plan.skip.Set(ne, true)
+plan.skip.Set(n1, true)
+plan.skip.Set(n3, true)
+plan.gelu.Set(last, x)
+end
+func _plan_drops(model &: Model, plan &: _Plan):
+repeat plan.names.Len() in v: plan.read_by.Set(v, -1) end
+repeat model.nodes.Len() in ni:
+if plan.gelu.Get(ni) >= 0:
+plan.read_by.Set(plan.gelu.Get(ni), ni)
+else plan.skip.Get(ni) == false:
+node := model.nodes.Get(ni)
+repeat node.inputs.Len() in k:
+name := node.inputs.Get(k)
+if str.Len(name) > 0: plan.read_by.Set(_plan_id(plan, name), ni) end
+end
+end
+end
+repeat plan.names.Len() in v:
+made := plan.made_by.Get(v)
+if made >= 0 and plan.keep.Get(v) == false and plan.skip.Get(made) == false:
+mut at_node := plan.read_by.Get(v)
+if at_node < made: at_node = made end
+plan.drop_next.Set(v, plan.drop_first.Get(at_node))
+plan.drop_first.Set(at_node, v)
+end
+end
+end
+func _make_plan(model &: Model): _Plan:
+mut plan := _Plan {}
+_plan_values(model, plan)
+repeat model.nodes.Len() in ni: _plan_gelu(model, plan, ni) end
+_plan_drops(model, plan)
+ret plan
+end
+package onnx
+import str
 import compress
 import encoding.binary
 import encoding.protobuf
@@ -12098,6 +12404,23 @@ env.names.Push(name)
 env.vals.Push(t)
 env.owned.Push(owned)
 end
+func _env_drop(env &: _Env, name: str):
+k := _env_find(env, name)
+if k < 0 or env.owned.Get(k) == false: ret end
+mut t := env.vals.Get(k)
+t.Free()
+env.owned.Set(k, false)
+env.names.Set(k, "")
+end
+func _run_gelu(model &: Model, node &: Node, env &: _Env, name: str): bool:
+mut x := tensor.Empty()
+if _env_get(env, name, x) == false:
+model.error = "Erf: unbound input " + name
+ret false
+end
+_emit(node, env, 0, tensor.GeluErf(x))
+ret true
+end
 func _env_free(env &: _Env):
 repeat env.vals.Len() in i:
 if env.owned.Get(i):
@@ -12126,13 +12449,25 @@ ret outs
 end
 repeat feeds.Len() in i: _env_put(env, feeds.Get(i), inputs.Get(i), false) end
 feeds.Free()
+mut plan := _make_plan(model)
 mut good := true
 mut ni := 0
 until ni < model.nodes.Len() and good:
 mut node := model.nodes.Get(ni)
+x := plan.gelu.Get(ni)
+if x >= 0:
+good = _run_gelu(model, node, env, plan.names.Get(x))
+else plan.skip.Get(ni) == false:
 good = _exec_node(model, node, env)
+end
+mut v := plan.drop_first.Get(ni)
+until v >= 0:
+_env_drop(env, plan.names.Get(v))
+v = plan.drop_next.Get(v)
+end
 ni++
 end
+_plan_free(plan)
 if good:
 repeat model.outputs.Len() in i:
 mut t := tensor.Empty()
@@ -14172,8 +14507,284 @@ repeat n in k: p[k] = m.a.Get(k) as f32 end
 ret t
 end
 package tensor
+func _bc_off(i: int, dims &: Vector<int>, st &: Vector<int>, nd: int): int:
+mut rest := i
+mut off := 0
+mut d := nd - 1
+until d >= 0 and rest > 0:
+n := dims.Get(d)
+off += (rest % n) * st.Get(d)
+rest /= n
+d--
+end
+ret off
+end
+func _bc_general(a &: Tensor, b &: Tensor, op: int): Tensor:
+mut dims := Vector {} as Vector<int>
+if BroadcastShape(a, b, dims) == false:
+dims.Free()
+ret Empty()
+end
+mut sa := Vector {} as Vector<int>
+mut sb := Vector {} as Vector<int>
+_bstrides(
+a, dims.Len(), sa
+)
+_bstrides(b, dims.Len(), sb)
+t := _raw(dims)
+mut inner := 1
+mut ma := false
+mut mb := false
+mut nd := dims.Len()
+mut same := true
+until nd > 0 and same:
+d := nd - 1
+if dims.Get(d) != 1:
+da := sa.Get(d) != 0
+db := sb.Get(d) != 0
+if inner == 1:
+ma = da
+mb = db
+else da != ma or db != mb:
+same = false
+end
+end
+if same:
+inner *= dims.Get(d)
+nd--
+end
+end
+repeat t.Numel() / inner in o:
+pa := _p32(a.data.data, _bc_off(o, dims, sa, nd))
+pb := _p32(b.data.data, _bc_off(o, dims, sb, nd))
+pr := _p32(t.data.data, o * inner)
+if ma == mb:
+_k_same(pa, pb, pr, inner, op)
+else ma:
+_k_scalar(pa, pb[0], pr, inner, op, false)
+else:
+_k_scalar(pb, pa[0], pr, inner, op, true)
+end
+end
+dims.Free()
+sa.Free()
+sb.Free()
+ret t
+end
+@en "MatMulN"
+@fa "ضرب ماتریسی چندبعدی"
+pub func MatMulN(x &: Tensor, y &: Tensor): Tensor:
+if x.IsEmpty() or y.IsEmpty(): ret Empty() end
+rx := x.Rank()
+ry := y.Rank()
+kn := x.shape.Get(rx - 1)
+mut n := 1
+if rx > 1: n = x.shape.Get(rx - 2) end
+mut ky := y.shape.Get(0)
+mut m := 1
+if ry > 1:
+ky = y.shape.Get(ry - 2)
+m = y.shape.Get(ry - 1)
+end
+if ky != kn: ret Empty() end
+mut bx := Tensor {}
+mut bz := Tensor {}
+if rx > 2: repeat rx - 2 in i: bx.shape.Push(x.shape.Get(i)) end end
+if ry > 2: repeat ry - 2 in i: bz.shape.Push(y.shape.Get(i)) end end
+mut dims := Vector {} as Vector<int>
+if BroadcastShape(bx, bz, dims) == false:
+bx.Free()
+bz.Free()
+dims.Free()
+ret Empty()
+end
+nd := dims.Len()
+mut batch := 1
+repeat nd in i: batch *= dims.Get(i) end
+mut oshape := _copy_shape(dims)
+if rx > 1: oshape.Push(n) end
+if ry > 1: oshape.Push(m) end
+if oshape.Len() == 0: oshape.Push(1) end
+t := Zeros(oshape)
+oshape.Free()
+px := x.data.data
+py := y.data.data
+po := t.data.data
+nx := x.Numel() / (n * kn)
+ny := y.Numel() / (kn * m)
+if ny == 1 and nx == batch:
+_par_gemm(px, py, po, batch * n, kn, m)
+else nx == batch and ny == batch:
+_par_batch_gemm(px, py, po, batch, n, kn, m)
+else:
+mut sx := Vector {} as Vector<int>
+mut sy := Vector {} as Vector<int>
+_bstrides(bx, nd, sx)
+_bstrides(bz, nd, sy)
+repeat batch in i:
+_par_gemm(
+_p32(px, _bc_off(i, dims, sx, nd) * n * kn),
+_p32(py, _bc_off(i, dims, sy, nd) * kn * m),
+_p32(po, i * n * m),
+n,
+kn,
+m
+)
+end
+sx.Free()
+sy.Free()
+end
+bx.Free()
+bz.Free()
+dims.Free()
+ret t
+end
+package tensor
+if SALAM_OS_MAC:
+import mem
+import os.dl
+import sync
+end
+const _BL_MIN_WORK := 16384.0
+if SALAM_OS_MAC:
+const _BL_LIB := "/System/Library/Frameworks/Accelerate.framework/Accelerate"
+const _BL_ROW_MAJOR := 101
+const _BL_NO_TRANS := 111
+const _BL_SINGLE := 1
+const _BL_SIG_BLOCK := 1
+const _BL_SIG_SETMASK := 3
+const _BL_SIG_ASYNC := -3833
+const _BL_GEMM := 1
+const _BL_SET := 2
+const _BL_GET := 3
+const _BL_MASK := 4
+const _BL_READY := 2 as i64
+const _BL_NONE := 3 as i64
+end
+mut _blas_off := false
+if SALAM_OS_MAC:
+mut _blas_c := mem.MustAllocateZeroed(40 as u64) as i64*
+func _blas_probe(x: f32): f32: ret x + x end
+func _blas_interpreted(): bool:
+ret ((&_blas_probe) as i64) >> 48 != (0 as i64)
+end
+func _blas_threading(mode: i32): i32:
+get := _blas_c[_BL_GET] as void* as extern func () i32
+set := _blas_c[_BL_SET] as void* as extern func (i32) i32
+old := get()
+if old != mode: set(mode) end
+ret old
+end
+func _blas_open(): i64:
+if _blas_interpreted(): ret _BL_NONE end
+lib := dl.Open(_BL_LIB)
+gemm := dl.Sym(lib, "cblas_sgemm")
+set := dl.Sym(lib, "BLASSetThreading")
+get := dl.Sym(lib, "BLASGetThreading")
+mask := dl.Sym(lib, "pthread_sigmask")
+if gemm == null or set == null or get == null or mask == null: ret _BL_NONE end
+_blas_c[_BL_GEMM] = gemm as i64
+_blas_c[_BL_SET] = set as i64
+_blas_c[_BL_GET] = get as i64
+_blas_c[_BL_MASK] = mask as i64
+old := _blas_threading(_BL_SINGLE)
+now := _blas_threading(old)
+if now != _BL_SINGLE: ret _BL_NONE end
+ret _BL_READY
+end
+func _blas_ready(): bool:
+mut s := atomic_load(_blas_c)
+until s < _BL_READY:
+if atomic_cas(_blas_c, 0 as i64, 1 as i64):
+atomic_store(_blas_c, _blas_open())
+else:
+sync.SleepMs(1)
+end
+s = atomic_load(_blas_c)
+end
+ret s == _BL_READY
+end
+func _blas_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int): bool:
+if not _blas_wants(n, kn, m): ret false end
+gemm := _blas_c[_BL_GEMM] as void* as extern func (
+i32, i32, i32, i32, i32, i32, f32, f32*, i32, f32*, i32, f32, f32*, i32
+)
+one := 1.0 as f32
+old := _blas_threading(_BL_SINGLE)
+sigmask := _blas_c[_BL_MASK] as void* as extern func (i32, void*, void*) i32
+hold := mem.MustAllocateZeroed(4 as u64) as i32*
+mask := mem.MustAllocateZeroed(4 as u64)
+hold[0] = _BL_SIG_ASYNC
+held := sigmask(_BL_SIG_BLOCK, hold as void*, mask) == 0
+gemm(_BL_ROW_MAJOR, _BL_NO_TRANS, _BL_NO_TRANS, n, m, kn, one, px, kn, py, m, one, pr, m)
+if held: sigmask(_BL_SIG_SETMASK, mask, null) end
+mem.Free(hold as void*)
+mem.Free(mask)
+if old != _BL_SINGLE: _r := _blas_threading(old) end
+ret true
+end
+else:
+func _blas_ready(): bool: ret false end
+func _blas_gemm(_x: f32*, _y: f32*, _r: f32*, _n: int, _k: int, _m: int): bool:
+ret false
+end
+end
+func _blas_wants(n: int, kn: int, m: int): bool:
+if _blas_off or (n as f64) * (kn as f64) * (m as f64) < _BL_MIN_WORK: ret false end
+ret _blas_ready()
+end
+@en "SetBlas"
+@fa "تنظیم بلاس"
+pub func SetBlas(enabled: bool): _blas_off = not enabled end
+@en "HasBlas"
+@fa "بلاس دارد"
+pub func HasBlas(): bool:
+if _blas_off: ret false end
+ret _blas_ready()
+end
+package tensor
 func _conv_out(size: int, k: int, s: int, p: int): int:
 ret (size + 2 * p - k) / s + 1
+end
+func _im2col_win(
+px: f32*,
+c: int,
+h: int,
+w: int,
+kh: int,
+kw: int,
+sh: int,
+sw: int,
+pt: int,
+pl: int,
+oh: int,
+ow: int,
+cols: f32*
+):
+p := oh * ow
+zero := 0.0 as f32
+repeat kw in kj:
+mut lo := 0
+mut hi := 0
+_win_span(w, sw, pl - kj, ow, lo, hi)
+repeat c in ci:
+repeat kh in ki:
+row := _p32(cols, ((ci * kh + ki) * kw + kj) * p)
+repeat oh in oi:
+ii := oi * sh - pt + ki
+dst := _p32(row, oi * ow)
+if ii < 0 or ii >= h:
+_fill32(dst, zero, ow)
+else:
+_fill32(dst, zero, lo)
+src := _p32(px, (ci * h + ii) * w + lo * sw - pl + kj)
+_copy_step(_p32(dst, lo), src, sw, hi - lo)
+_fill32(_p32(dst, hi), zero, ow - hi)
+end
+end
+end
+end
+end
 end
 func _im2col_sample(
 px: f32*,
@@ -14190,31 +14801,7 @@ cols: f32*
 ):
 oh := _conv_out(h, kh, sh, ph)
 ow := _conv_out(w, kw, sw, pw)
-p := oh * ow
-zero := 0.0 as f32
-repeat c in ci:
-plane := ci * h * w
-repeat kh in ki:
-repeat kw in kj:
-row := ((ci * kh + ki) * kw + kj) * p
-repeat oh in oi:
-ii := oi * sh - ph + ki
-base := row + oi * ow
-if ii < 0 or ii >= h:
-repeat ow in oj: cols[base + oj] = zero end
-else:
-src := plane + ii * w
-repeat ow in oj:
-jj := oj * sw - pw + kj
-mut v := zero
-if jj >= 0 and jj < w: v = px[src + jj] end
-cols[base + oj] = v
-end
-end
-end
-end
-end
-end
+_im2col_win(px, c, h, w, kh, kw, sh, sw, ph, pw, oh, ow, cols)
 end
 func _col2im_sample(
 cols: f32*,
@@ -14295,44 +14882,7 @@ end
 pub func Conv2DForward(
 x &: Tensor, w &: Tensor, bias &: Tensor, sh: int, sw: int, ph: int, pw: int
 ): Tensor:
-if x.Rank() != 4 or w.Rank() != 4: ret Empty() end
-if x.shape.Get(1) != w.shape.Get(1): ret Empty() end
-n := x.shape.Get(0)
-c := x.shape.Get(1)
-h := x.shape.Get(2)
-wd := x.shape.Get(3)
-oc := w.shape.Get(0)
-kh := w.shape.Get(2)
-kw := w.shape.Get(3)
-oh := _conv_out(h, kh, sh, ph)
-ow := _conv_out(wd, kw, sw, pw)
-if oh <= 0 or ow <= 0: ret Empty() end
-if bias.IsEmpty() == false and bias.Numel() != oc: ret Empty() end
-kdim := c * kh * kw
-p := oh * ow
-t := Zeros4(n, oc, oh, ow)
-mut cols := Vector {} as Vector<f32>
-cols.Alloc(kdim * p)
-px := x.data.data
-pw2 := w.data.data
-pr := t.data.data
-repeat n in i:
-_im2col_sample(_p32(px, i * c * h * wd), c, h, wd, kh, kw, sh, sw, ph, pw, cols.data)
-_gemm_acc(pw2, cols.data, _p32(pr, i * oc * p), oc, kdim, p)
-end
-cols.Free()
-if bias.IsEmpty() == false:
-pb := bias.data.data
-repeat n in i:
-sbase := i * oc * p
-repeat oc in o:
-b := pb[o]
-obase := sbase + o * p
-repeat p in k: pr[obase + k] += b end
-end
-end
-end
-ret t
+ret Conv2DPadded(x, w, bias, sh, sw, ph, pw, ph, pw, 1)
 end
 @en "MaxPool2DForward"
 @fa "بیشینه‌گیری دوبعدی پیشرو"
@@ -14423,6 +14973,115 @@ end
 ret t
 end
 package tensor
+import pool
+const _DW_MIN_MACS := 2000000
+mut _dw_job := _DwJob {}
+mut _dw_planes := 0
+mut _dw_band := 0
+struct _DwJob:
+pub px: f32* = null
+pub pk: f32* = null
+pub po: f32* = null
+pub c: int = 0
+pub h: int = 0
+pub w: int = 0
+pub kh: int = 0
+pub kw: int = 0
+pub sh: int = 0
+pub sw: int = 0
+pub pt: int = 0
+pub pl: int = 0
+pub oh: int = 0
+pub ow: int = 0
+end
+func _dw_row33(r0: f32*, r1: f32*, r2: f32*, k: f32*, o: f32*, n: int):
+k0 := k[0]
+k1 := k[1]
+k2 := k[2]
+k3 := k[3]
+k4 := k[4]
+k5 := k[5]
+k6 := k[6]
+k7 := k[7]
+k8 := k[8]
+repeat n in j:
+o[j] = o[j] + r0[j] * k0 + r0[j + 1] * k1 + r0[j + 2] * k2 + r1[j] * k3 + r1[j + 1] * k4 + r1[j + 2] * k5 + r2[j] * k6 + r2[j + 1] * k7 + r2[j + 2] * k8
+end
+end
+func _dw_tap(k: f32, src: f32*, s: int, o: f32*, n: int):
+if s == 1:
+repeat n in j: o[j] += k * src[j] end
+else:
+repeat n in j: o[j] += k * src[j * s] end
+end
+end
+func _dw_plane(d &: _DwJob, plane: int):
+src := _p32(d.px, plane * d.h * d.w)
+k := _p32(d.pk, (plane % d.c) * d.kh * d.kw)
+mut a := 0
+mut b := 0
+small := d.kh == 3 and d.kw == 3 and d.sw == 1
+if small:
+mut x0 := 0
+mut x1 := 0
+_win_span(d.w, 1, d.pl, d.ow, a, x1)
+_win_span(d.w, 1, d.pl - 2, d.ow, x0, b)
+if b < a: b = a end
+end
+repeat d.oh in oi:
+o := _p32(d.po, (plane * d.oh + oi) * d.ow)
+top := oi * d.sh - d.pt
+fast := small and top >= 0 and top + 3 <= d.h and b > a
+if fast:
+r0 := _p32(src, top * d.w + a - d.pl)
+_dw_row33(r0, _p32(r0, d.w), _p32(r0, 2 * d.w), k, _p32(o, a), b - a)
+end
+repeat d.kh in ki:
+ii := top + ki
+if ii >= 0 and ii < d.h:
+row := _p32(src, ii * d.w)
+repeat d.kw in kj:
+mut lo := 0
+mut hi := 0
+_win_span(d.w, d.sw, d.pl - kj, d.ow, lo, hi)
+v := k[ki * d.kw + kj]
+shift := kj - d.pl
+if fast:
+if lo < a: _dw_tap(v, _p32(row, lo + shift), 1, _p32(o, lo), a - lo) end
+if hi > b: _dw_tap(v, _p32(row, b + shift), 1, _p32(o, b), hi - b) end
+else:
+_dw_tap(v, _p32(row, lo * d.sw + shift), d.sw, _p32(o, lo), hi - lo)
+end
+end
+end
+end
+end
+end
+func _dw_worker(t: i64):
+start := (t as int) * _dw_band
+stop := _gmin(start + _dw_band, _dw_planes)
+mut p := start
+until p < stop:
+_dw_plane(_dw_job, p)
+p++
+end
+end
+func _dw_conv(job: _DwJob, planes: int):
+mut d := job
+t := Threads()
+macs := (planes as f64) * ((d.oh * d.ow) as f64) * ((d.kh * d.kw) as f64)
+if t <= 1 or planes < 2 or macs < (_DW_MIN_MACS as f64) or not _par_claim():
+repeat planes in p: _dw_plane(d, p) end
+ret
+end
+_dw_job = d
+_dw_planes = planes
+_dw_band = (planes + t - 1) / t
+bands := (planes + _dw_band - 1) / _dw_band
+pool.ParallelFor(bands as i64, t as i64, (i: i64): _dw_worker(i) end)
+_par_release()
+end
+package tensor
 const _BC_BAD := -1
 const _BC_SAME := 0
 const _BC_SCALAR := 1
@@ -14439,6 +15098,8 @@ const _U_ABS := 7
 const _U_SQUARE := 8
 const _U_NEG := 9
 const _U_SILU := 10
+const _U_GELU_ERF := 11
+const _U_ERF := 12
 func _k_same(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
 if op == 0:
 repeat n in k: pr[k] = pa[k] + pb[k] end
@@ -14610,7 +15271,11 @@ ret r
 end
 func _bin(a &: Tensor, b &: Tensor, op: int): Tensor:
 if a.IsEmpty() or b.IsEmpty(): ret Empty() end
-if a.Numel() >= b.Numel(): ret _bin_ord(a, b, op, false) end
+if a.Numel() >= b.Numel():
+if _bc_mode(a, b) == _BC_BAD: ret _bc_general(a, b, op) end
+ret _bin_ord(a, b, op, false)
+end
+if _bc_mode(b, a) == _BC_BAD: ret _bc_general(a, b, op) end
 ret _bin_ord(b, a, op, true)
 end
 func _same_into(a &: Tensor, b &: Tensor, out &: Tensor, op: int): bool:
@@ -14620,6 +15285,48 @@ n := a.Numel()
 if n <= 0: ret true end
 _par_zip(a.data.data, b.data.data, out.data.data, n, op)
 ret true
+end
+func _erf_abs(u: f32): f32:
+one := 1.0 as f32
+top := 4.0 as f32
+t := u > top ? top : u
+s := t * t
+inner := t + t * (0.12837915 as f32 + s * (-0.3761249431 as f32 + s * (0.1128180275 as f32 + s * (
+-0.02676556647 as f32 + s * (0.004990979638 as f32 + s * (-0.0005976891208 as f32))
+))))
+outer := t * (-1.128652164 as f32 + t * (-0.6351359039 as f32 + t * (-0.1062631605 as f32 + t * (
+0.02378536023 as f32 + t * (-0.003653770575 as f32 + t * (0.0003256543725 as f32 + t * (
+-0.00001152246383 as f32
+)))
+))))
+x := outer * (0.03125 as f32)
+two := 2.0 as f32
+q0 := x * (one + x * (0.5 as f32 + x * (0.1666666667 as f32 + x * (0.0416666667 as f32 + x * (
+0.0083333333 as f32
+)))))
+q1 := q0 * (q0 + two)
+q2 := q1 * (q1 + two)
+q3 := q2 * (q2 + two)
+q4 := q3 * (q3 + two)
+q5 := q4 * (q4 + two)
+ret t > (0.927734375 as f32) ? -q5 : inner
+end
+func _erf_range(p: f32*, pr: f32*, n: int):
+zero := 0.0 as f32
+repeat n in k:
+v := p[k]
+e := _erf_abs(fabsf(v))
+pr[k] = v < zero ? -e : e
+end
+end
+func _gelu_erf(p: f32*, pr: f32*, n: int):
+half := 0.5 as f32
+s := 0.7071067811865476 as f32
+repeat n in k:
+v := p[k]
+u := fabsf(v)
+pr[k] = half * (v + u * _erf_abs(u * s))
+end
 end
 func _u_range(p: f32*, pr: f32*, n: int, op: int):
 zero := 0.0 as f32
@@ -14648,6 +15355,10 @@ v := p[k]
 inner := c0 * (v + c1 * v * v * v)
 pr[k] = half * v * (one + tanhf(inner))
 end
+else op == _U_GELU_ERF:
+_gelu_erf(p, pr, n)
+else op == _U_ERF:
+_erf_range(p, pr, n)
 else op == _U_SQRT:
 repeat n in k: pr[k] = sqrtf(p[k]) end
 else op == _U_ABS:
@@ -14810,6 +15521,12 @@ pub func Relu(x &: Tensor): Tensor: ret _map(x, _U_RELU) end
 @en "Gelu"
 @fa "گلو"
 pub func Gelu(x &: Tensor): Tensor: ret _map(x, _U_GELU) end
+@en "Erf"
+@fa "تابع خطا"
+pub func Erf(x &: Tensor): Tensor: ret _map(x, _U_ERF) end
+@en "GeluErf"
+@fa "گلو دقیق"
+pub func GeluErf(x &: Tensor): Tensor: ret _map(x, _U_GELU_ERF) end
 @en "Sqrt"
 @fa "ریشه دوم"
 pub func Sqrt(x &: Tensor): Tensor: ret _map(x, _U_SQRT) end
@@ -15214,6 +15931,10 @@ i++
 end
 end
 func _gemm_acc(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
+if n <= 0 or m <= 0 or kn <= 0: ret end
+if not _blas_gemm(px, py, pr, n, kn, m): _gemm_own(px, py, pr, n, kn, m) end
+end
+func _gemm_own(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
 if n <= 0 or m <= 0 or kn <= 0: ret end
 nfull := (n / _MR) * _MR
 mfull := (m / _NR) * _NR
@@ -15908,7 +16629,9 @@ import mem
 import pool
 const _EW_CHUNK := 65536
 const _EW_MIN := 262144
+const _EW_MIN_LIGHT := 2097152
 const _GM_MIN_FLOPS := 32000000.0
+const _BM_MIN_FLOPS := 8000000.0
 mut _tsr_threads := 0
 mut _par_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 mut _ew_pa := null as f32*
@@ -15946,11 +16669,11 @@ start := (t as int) * _gm_band
 mut rows := _gm_n - start
 if rows > _gm_band: rows = _gm_band end
 if rows <= 0: ret end
-_gemm_acc(_p32(_gm_px, start * _gm_k), _gm_py, _p32(_gm_pr, start * _gm_m), rows, _gm_k, _gm_m)
+_gemm_own(_p32(_gm_px, start * _gm_k), _gm_py, _p32(_gm_pr, start * _gm_m), rows, _gm_k, _gm_m)
 end
 func _bm_worker(t: i64):
 i := t as int
-_gemm_acc(
+_gemm_own(
 _p32(_bm_px, i * _bm_n * _bm_k),
 _p32(_bm_py, i * _bm_k * _bm_m),
 _p32(_bm_pr, i * _bm_n * _bm_m),
@@ -15965,8 +16688,11 @@ end
 func _par_release():
 atomic_store(_par_busy, 0 as i64)
 end
+func _ew_light(op: int): bool:
+ret op == _U_RELU or op == _U_SQRT or op == _U_ABS or op == _U_SQUARE or op == _U_NEG
+end
 func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
-if n < _EW_MIN or Threads() <= 1 or not _par_claim():
+if n < _EW_MIN_LIGHT or Threads() <= 1 or not _par_claim():
 _k_same(pa, pb, pr, n, op)
 ret
 end
@@ -15980,7 +16706,8 @@ pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_zip_worker(i) en
 _par_release()
 end
 func _par_map(pa: f32*, pr: f32*, n: int, op: int):
-if n < _EW_MIN or Threads() <= 1 or not _par_claim():
+least := _ew_light(op) ? _EW_MIN_LIGHT : _EW_MIN
+if n < least or Threads() <= 1 or not _par_claim():
 _u_range(pa, pr, n, op)
 ret
 end
@@ -15993,10 +16720,12 @@ pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_map_worker(i) en
 _par_release()
 end
 func _par_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
+if n <= 0 or kn <= 0 or m <= 0: ret end
+if _blas_gemm(px, py, pr, n, kn, m): ret end
 t := Threads()
 flops := 2.0 * (n as f64) * (kn as f64) * (m as f64)
 if t <= 1 or flops < _GM_MIN_FLOPS or n < 2 * _MR or not _par_claim():
-_gemm_acc(px, py, pr, n, kn, m)
+_gemm_own(px, py, pr, n, kn, m)
 ret
 end
 mut band := (n + t - 1) / t
@@ -16014,13 +16743,9 @@ _par_release()
 end
 func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: int):
 t := Threads()
-if t <= 1 or b < 2:
-repeat b in i:
-_par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn, m)
-end
-ret
-end
-if b < t or not _par_claim():
+flops := 2.0 * (b as f64) * (n as f64) * (kn as f64) * (m as f64)
+small := flops < _BM_MIN_FLOPS
+if t <= 1 or b < 2 or b < t or small or _blas_wants(n, kn, m) or not _par_claim():
 repeat b in i:
 _par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn, m)
 end
@@ -16150,6 +16875,34 @@ end
 if s.Len() == 0: s.Push(1) end
 ret s
 end
+func _sum_row(q: f32*, n: int): f32:
+mut a0 := 0.0 as f32
+mut a1 := a0
+mut a2 := a0
+mut a3 := a0
+mut a4 := a0
+mut a5 := a0
+mut a6 := a0
+mut a7 := a0
+repeat n / 8 in i:
+r := _p32(q, i * 8)
+a0 += r[0]
+a1 += r[1]
+a2 += r[2]
+a3 += r[3]
+a4 += r[4]
+a5 += r[5]
+a6 += r[6]
+a7 += r[7]
+end
+mut s := (a0 + a1) + (a2 + a3) + ((a4 + a5) + (a6 + a7))
+mut k := (n / 8) * 8
+until k < n:
+s += q[k]
+k++
+end
+ret s
+end
 func _axis_ok(x &: Tensor, axis: int): bool:
 if x.IsEmpty(): ret false end
 ret axis >= 0 and axis < x.Rank()
@@ -16225,6 +16978,10 @@ t := Zeros(oshape)
 oshape.Free()
 p := t.data.data
 q := x.data.data
+if inner == 1:
+repeat outer in o: p[o] = _sum_row(_p32(q, o * n), n) end
+ret t
+end
 repeat outer in o:
 dbase := o * inner
 repeat n in i:
@@ -16576,6 +17333,211 @@ repeat h in i:
 sbase := splane + i * w
 dbase := dplane + (i + pt) * ow + pl
 repeat w in k: p[dbase + k] = q[sbase + k] end
+end
+end
+ret t
+end
+package tensor
+func _win_out(size: int, k: int, s: int, lo: int, hi: int): int:
+if size <= 0 or k <= 0 or s <= 0 or lo < 0 or hi < 0: ret 0 end
+span := size + lo + hi - k
+if span < 0: ret 0 end
+ret span / s + 1
+end
+func _gmax(a: int, b: int): int:
+if a > b: ret a end
+ret b
+end
+func _win_span(size: int, s: int, back: int, n: int, lo &: int, hi &: int):
+lo = 0
+if back > 0: lo = _gmin((back + s - 1) / s, n) end
+hi = lo
+room := size - 1 + back
+if room >= 0: hi = _gmax(_gmin(room / s + 1, n), lo) end
+end
+func _fill32(p: f32*, v: f32, n: int):
+repeat n in k: p[k] = v end
+end
+func _copy_step(dst: f32*, src: f32*, s: int, n: int):
+if s == 1:
+repeat n in k: dst[k] = src[k] end
+else:
+repeat n in k: dst[k] = src[k * s] end
+end
+end
+func _max_step(dst: f32*, src: f32*, s: int, n: int):
+if s == 1:
+repeat n in k:
+a := dst[k]
+b := src[k]
+dst[k] = b > a ? b : a
+end
+else:
+repeat n in k:
+a := dst[k]
+b := src[k * s]
+dst[k] = b > a ? b : a
+end
+end
+end
+@en "Conv2DPadded"
+@fa "پیچش دوبعدی حاشیه‌دار"
+pub func Conv2DPadded(
+x &: Tensor,
+w &: Tensor,
+bias &: Tensor,
+sh: int,
+sw: int,
+pt: int,
+pl: int,
+pb: int,
+pr: int,
+group: int
+): Tensor:
+if x.Rank() != 4 or w.Rank() != 4 or group < 1: ret Empty() end
+cg := w.shape.Get(1)
+if x.shape.Get(1) != cg * group or w.shape.Get(0) % group != 0: ret Empty() end
+n := x.shape.Get(0)
+c := x.shape.Get(1)
+h := x.shape.Get(2)
+wd := x.shape.Get(3)
+oc := w.shape.Get(0)
+kh := w.shape.Get(2)
+kw := w.shape.Get(3)
+oh := _win_out(h, kh, sh, pt, pb)
+ow := _win_out(wd, kw, sw, pl, pr)
+if oh <= 0 or ow <= 0: ret Empty() end
+if bias.IsEmpty() == false and bias.Numel() != oc: ret Empty() end
+og := oc / group
+kdim := cg * kh * kw
+p := oh * ow
+mut oshape := Shape4(n, oc, oh, ow)
+t := _raw(oshape)
+oshape.Free()
+px := x.data.data
+pk := w.data.data
+po := t.data.data
+repeat n * oc in o:
+mut b := 0.0 as f32
+if bias.IsEmpty() == false: b = bias.data.data[o % oc] end
+_fill32(_p32(po, o * p), b, p)
+end
+if cg == 1 and og == 1:
+_dw_conv(
+_DwJob {
+px = px,
+pk = pk,
+po = po,
+c = c,
+h = h,
+w = wd,
+kh = kh,
+kw = kw,
+sh = sh,
+sw = sw,
+pt = pt,
+pl = pl,
+oh = oh,
+ow = ow
+},
+n * c
+)
+ret t
+end
+direct := kdim == cg and sh == 1 and sw == 1 and pt + pl + pb + pr == 0
+mut cols := Vector {} as Vector<f32>
+if direct == false: cols.Alloc(kdim * p) end
+repeat n in i:
+repeat group in g:
+mut xg := _p32(px, (i * c + g * cg) * h * wd)
+if direct == false:
+_im2col_win(xg, cg, h, wd, kh, kw, sh, sw, pt, pl, oh, ow, cols.data)
+xg = cols.data
+end
+_par_gemm(_p32(pk, g * og * kdim), xg, _p32(po, (i * oc + g * og) * p), og, kdim, p)
+end
+end
+cols.Free()
+ret t
+end
+@en "MaxPool2DPadded"
+@fa "بیشینه‌گیری دوبعدی حاشیه‌دار"
+pub func MaxPool2DPadded(
+x &: Tensor, kh: int, kw: int, sh: int, sw: int, pt: int, pl: int, pb: int, pr: int
+): Tensor:
+if x.Rank() != 4: ret Empty() end
+if pt >= kh or pb >= kh or pl >= kw or pr >= kw: ret Empty() end
+h := x.shape.Get(2)
+w := x.shape.Get(3)
+oh := _win_out(h, kh, sh, pt, pb)
+ow := _win_out(w, kw, sw, pl, pr)
+if oh <= 0 or ow <= 0: ret Empty() end
+planes := x.shape.Get(0) * x.shape.Get(1)
+t := Zeros4(x.shape.Get(0), x.shape.Get(1), oh, ow)
+repeat planes in c:
+src := _p32(x.data.data, c * h * w)
+dst := _p32(t.data.data, c * oh * ow)
+repeat oh in oi:
+i0 := _gmax(oi * sh - pt, 0)
+i1 := _gmin(oi * sh - pt + kh, h)
+row := _p32(dst, oi * ow)
+first := _p32(src, i0 * w)
+repeat ow in oj: row[oj] = first[_gmax(oj * sw - pl, 0)] end
+repeat kw in kj:
+mut lo := 0
+mut hi := 0
+_win_span(w, sw, pl - kj, ow, lo, hi)
+repeat i1 - i0 in i:
+_max_step(
+_p32(row, lo), _p32(src, (i0 + i) * w + lo * sw - pl + kj), sw, hi - lo
+)
+end
+end
+end
+end
+ret t
+end
+@en "AvgPool2DPadded"
+@fa "میانگین‌گیری دوبعدی حاشیه‌دار"
+pub func AvgPool2DPadded(
+x &: Tensor,
+kh: int,
+kw: int,
+sh: int,
+sw: int,
+pt: int,
+pl: int,
+pb: int,
+pr: int,
+count_pad: bool
+): Tensor:
+if x.Rank() != 4: ret Empty() end
+if pt >= kh or pb >= kh or pl >= kw or pr >= kw: ret Empty() end
+h := x.shape.Get(2)
+w := x.shape.Get(3)
+oh := _win_out(h, kh, sh, pt, pb)
+ow := _win_out(w, kw, sw, pl, pr)
+if oh <= 0 or ow <= 0: ret Empty() end
+planes := x.shape.Get(0) * x.shape.Get(1)
+t := Zeros4(x.shape.Get(0), x.shape.Get(1), oh, ow)
+repeat planes in c:
+src := _p32(x.data.data, c * h * w)
+dst := _p32(t.data.data, c * oh * ow)
+repeat oh in oi:
+i0 := _gmax(oi * sh - pt, 0)
+i1 := _gmin(oi * sh - pt + kh, h)
+repeat ow in oj:
+j0 := _gmax(oj * sw - pl, 0)
+j1 := _gmin(oj * sw - pl + kw, w)
+mut s := 0.0 as f32
+repeat i1 - i0 in i:
+row := _p32(src, (i0 + i) * w)
+repeat j1 - j0 in j: s += row[j0 + j] end
+end
+mut cnt := (i1 - i0) * (j1 - j0)
+if count_pad: cnt = kh * kw end
+dst[oi * ow + oj] = s / (cnt as f32)
+end
 end
 end
 ret t
@@ -95263,10 +96225,86 @@ end
 end
 ret true
 end
+func _vt_count(s: str, i &: int): int:
+from := i
+mut v := 0
+until i < s.Len() and _vt_digit(_vt_b(s, i)) and i - from < 3:
+v = v * 10 + _vt_b(s, i) - 48
+i++
+end
+if i == from or (i - from > 1 and _vt_b(s, from) == 48):
+ret -1
+end
+ret v
+end
+pub func _vt_decimal_spec(name: str, precision &: int, scale &: int): bool:
+if name.Len() < 12 or _vt_b(name, 0) != 100 or _vt_b(name, 1) != 101 or _vt_b(name, 2) != 99 or _vt_b(name, 3) != 105 or _vt_b(name, 4) != 109 or _vt_b(name, 5) != 97 or _vt_b(name, 6) != 108 or _vt_b(name, 7) != 40:
+ret false
+end
+mut i := 8
+precision = _vt_count(name, i)
+if i >= name.Len() or _vt_b(name, i) != 44:
+ret false
+end
+i++
+if i < name.Len() and _vt_b(name, i) == 32:
+i++
+end
+scale = _vt_count(name, i)
+if i + 1 != name.Len() or _vt_b(name, i) != 41:
+ret false
+end
+ret precision >= 1 and precision <= 65 and scale >= 0 and scale <= precision
+end
+pub func _vt_decimal(s: str, precision: int, scale: int): bool:
+n := s.Len()
+mut i := 0
+if n > 0 and _vt_b(s, 0) == 45:
+i = 1
+end
+first := i
+mut nonzero := false
+until i < n and _vt_digit(_vt_b(s, i)):
+nonzero = nonzero or _vt_b(s, i) != 48
+i++
+end
+whole := i - first
+if whole < 1 or (whole > 1 and _vt_b(s, first) == 48):
+ret false
+end
+if whole > precision - scale and not (whole == 1 and _vt_b(s, first) == 48):
+ret false
+end
+if scale > 0:
+if i + scale + 1 != n or _vt_b(s, i) != 46:
+ret false
+end
+repeat scale in k:
+c := _vt_b(s, i + 1 + k)
+if not _vt_digit(c):
+ret false
+end
+nonzero = nonzero or c != 48
+end
+else i != n:
+ret false
+end
+ret first == 0 or nonzero
+end
 pub func _vt_format_known(name: str): bool:
+mut precision := 0
+mut scale := 0
+if _vt_decimal_spec(name, precision, scale):
+ret true
+end
 ret name == "email" or name == "url" or name == "uuid" or name == "date" or name == "datetime" or name == "time" or name == "phone" or name == "ip" or name == "hostname" or name == "slug" or name == "national_id_ir" or name == "mobile_ir" or name == "iban_ir" or name == "postal_code_ir" or name == "ulid"
 end
 pub func _vt_format(name: str, s: str): bool:
+mut precision := 0
+mut scale := 0
+if _vt_decimal_spec(name, precision, scale):
+ret _vt_decimal(s, precision, scale)
+end
 if name == "email":
 ret _vt_email(s)
 end
@@ -118581,6 +119619,8 @@ else kind == 4:
 _out_byte(o, 1)
 else kind == 5:
 _out_byte(o, 252)
+else kind == 6:
+_out_byte(o, 246)
 else:
 _out_byte(o, 253)
 end
@@ -118599,7 +119639,7 @@ dp := buf as f64*
 dp[0] = a.floats.Get(i)
 _out_raw(o, buf, 8)
 mem.Free(buf)
-else kind == 3:
+else kind == 3 or kind == 6:
 t := a.texts.Get(i)
 _out_lenenc(o, t.Len() as i64)
 _out_str(o, t)
@@ -125053,6 +126093,70 @@ what = ErrorKind.AlreadyExists
 end
 ret Error.New(what, message).OwnMessage()
 end
+func _scaled(text: str): i64:
+mut v := 0 as i64
+repeat text.Len() in i:
+if text[i] >= '0' and text[i] <= '9':
+v = v * 10 + ((text[i] as int) - 48) as i64
+end
+end
+ret text.Len() > 0 and text[0] == '-' ? -v : v
+end
+func _unscaled(text: str, scale: int, out &: str): bool:
+n := text.Len()
+minus := n > 0 and text[0] == '-'
+first := minus ? 1 : 0
+if n <= first or n - first > 19:
+ret false
+end
+repeat n - first in i:
+if text[first + i] < '0' or text[first + i] > '9':
+ret false
+end
+end
+mut made := str.NewBuilder()
+if minus:
+str.BufAppendChar(made, 45)
+end
+digits := n - first
+if digits <= scale:
+str.BufAppendChar(made, 48)
+if scale > 0:
+str.BufAppendChar(made, 46)
+end
+repeat scale - digits:
+str.BufAppendChar(made, 48)
+end
+end
+repeat digits in i:
+if i > 0 and i == digits - scale:
+str.BufAppendChar(made, 46)
+end
+str.BufAppendChar(made, text[first + i] as int)
+end
+out = str.BufStr(made)
+str.BufFree(made)
+ret true
+end
+func _not_decimal(column: str, precision: int, scale: int): Error:
+message := column + " holds a value that is not a decimal(" + str.FromInt(precision) + "," + str.FromInt(scale) + ")"
+ret Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+end
+func _parse_uint(text: str, out &: u64): bool:
+mut v := 0 as u64
+repeat text.Len() in i:
+if text[i] < '0' or text[i] > '9':
+ret false
+end
+digit := ((text[i] as int) - 48) as u64
+if v > (1844674407370955161 as u64) or (v == (1844674407370955161 as u64) and digit > (5 as u64)):
+ret false
+end
+v = v * (10 as u64) + digit
+end
+out = v
+ret text.Len() > 0
+end
 @en "NewPool"
 @fa "استخر تازه"
 pub func NewPool(limit: int, open: func () dyn db.BoundConnection): Pool:
@@ -125233,6 +126337,70 @@ message := column + " holds text that is not a time"
 throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
 end
 ret time.DateTime { epoch = epoch }
+end
+@en "BindDecimal"
+@fa "افزودن اعشاری دقیق"
+pub func BindDecimal(a &: db.Args, value: str, precision: int, scale: int, scaled: bool) throw:
+if precision > 0 and not core._vt_decimal(value, precision, scale):
+message := "'" + value + "' is not a decimal(" + str.FromInt(precision) + "," + str.FromInt(scale) + ")"
+throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+end
+if scaled:
+sql.AddInt(a, _scaled(value))
+ret
+end
+sql.AddDecimal(a, value)
+if a.kinds.Get(a.kinds.Len() - 1) == 3:
+message := "'" + value + "' is not a number"
+throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+end
+end
+@en "ReadDecimal"
+@fa "خواندن اعشاری دقیق"
+pub func ReadDecimal(
+r: dyn db.Rows, col: int, precision: int, scale: int, scaled: bool, column: str
+): str throw:
+if r.IsNull(col):
+throw _not_decimal(column, precision, scale)
+end
+mut text := r.Text(col)
+if scaled:
+mut made := ""
+ok := _unscaled(text, scale, made)
+mem.Free(text as void*)
+if not ok:
+throw _not_decimal(column, precision, scale)
+end
+text = made
+end
+if not core._vt_decimal(text, precision, scale):
+mem.Free(text as void*)
+throw _not_decimal(column, precision, scale)
+end
+ret db.HeldText(text, false)
+end
+@en "BindUint"
+@fa "افزودن طبیعی۶۴"
+pub func BindUint(a &: db.Args, value: u64):
+text := conv.FormatUint(value)
+sql.AddDecimal(a, text)
+mem.Free(text as void*)
+end
+@en "ReadUint"
+@fa "خواندن طبیعی۶۴"
+pub func ReadUint(r: dyn db.Rows, col: int, column: str): u64 throw:
+mut out := 0 as u64
+mut read := false
+if not r.IsNull(col):
+text := r.Text(col)
+read = _parse_uint(text, out)
+mem.Free(text as void*)
+end
+if not read:
+message := column + " holds a value that is not a u64"
+throw Error.New(ErrorKind.TypeMismatch, message).OwnMessage()
+end
+ret out
 end
 package db
 import sync
@@ -128084,7 +129252,7 @@ if kind == 1:
 values.Push(str.FromInt(a.ints.Get(i)))
 else kind == 2:
 values.Push(str.FromFloat(a.floats.Get(i)))
-else kind == 3:
+else kind == 3 or kind == 6:
 values.Push(str.Clone(a.texts.Get(i)))
 else kind == 4:
 values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
@@ -130606,6 +131774,11 @@ func note_param(ck &: Checker, tok: int, kind: int, not_null: bool, table: str, 
 mut i := 0
 until i < ck.ptoks.Len():
 if ck.ptoks.Get(i) == tok:
+if str.IsEmpty(ck.pcols.Get(i)) and ck.pkinds.Get(i) == TYPE_EXACT and not str.IsEmpty(column):
+ck.pnulls.Set(i, not_null)
+ck.ptables.Set(i, table)
+ck.pcols.Set(i, column)
+end
 ret
 end
 i++
@@ -131079,7 +132252,7 @@ if lit_k == TYPE_NULL:
 ret
 end
 cname := c_name(ck, ck.p.ast.nodes.Get(cnode).tok)
-numeric := col_kind == TYPE_INT or col_kind == TYPE_FLOAT
+numeric := col_kind == TYPE_INT or col_kind == TYPE_FLOAT or col_kind == TYPE_EXACT
 if numeric and lit_k == TYPE_TEXT:
 if lit_is_number_text(ck, lnode):
 ret
@@ -131243,10 +132416,12 @@ until i < n.list.Len():
 tk := ck.p.ast.nodes.Get(n.list.Get(i)).tok
 name := c_name(ck, tk)
 mut left_has := false
+mut left_at_idx := -1
 mut k := left_at
 until k < right_at:
 if str.EqualFold(sc.cols.Get(k), name):
 left_has = true
+left_at_idx = k
 end
 k++
 end
@@ -131257,6 +132432,9 @@ if str.EqualFold(sc.cols.Get(m), name) and right_at_idx < 0:
 right_at_idx = m
 end
 m++
+end
+if ck.cat.exact and left_has and right_at_idx >= 0:
+exact_natural(ck, sc, join, left_at_idx, right_at_idx)
 end
 if not open_scope:
 if not left_has:
@@ -131298,6 +132476,9 @@ end
 end
 func cast_kind(ck &: Checker, id: int): int:
 tn := c_own(ck, type_text(ck.p, id))
+if ck.cat.exact and exact_type(ck.p.d.id, tn):
+ret TYPE_EXACT
+end
 ret kind_from_type(tn)
 end
 func expr_kind(ck &: Checker, sc &: Scope, id: int, nullable &: bool): int:
@@ -131330,6 +132511,10 @@ ret TYPE_INT
 end
 if str.EqualFold(name, "TOTAL"):
 nullable = false
+mut unused := true
+if n.list.Len() > 0 and expr_kind(ck, sc, n.list.Get(0), unused) == TYPE_EXACT:
+ret TYPE_EXACT
+end
 ret TYPE_FLOAT
 end
 if is_aggregate_name(name):
@@ -131339,7 +132524,7 @@ if n.list.Len() > 0:
 arg_kind = expr_kind(ck, sc, n.list.Get(0), inner_null)
 end
 nullable = true
-if str.EqualFold(name, "MIN") or str.EqualFold(name, "MAX"):
+if str.EqualFold(name, "MIN") or str.EqualFold(name, "MAX") or (arg_kind == TYPE_EXACT and (str.EqualFold(name, "SUM") or str.EqualFold(name, "AVG"))):
 ret arg_kind
 end
 agg_kind := func_kind(name)
@@ -131353,9 +132538,21 @@ if n.list.Len() > 0:
 mut inner := true
 kk := expr_kind(ck, sc, n.list.Get(0), inner)
 nullable = false
+repeat n.list.Len() in i:
+mut unused := true
+if ck.cat.exact and expr_kind(ck, sc, n.list.Get(i), unused) == TYPE_EXACT:
+ret TYPE_EXACT
+end
+end
 ret kk
 end
 ret TYPE_UNKNOWN
+end
+if ck.cat.exact and n.list.Len() > 0 and (str.EqualFold(name, "ABS") or str.EqualFold(name, "ROUND")):
+mut unused := true
+if expr_kind(ck, sc, n.list.Get(0), unused) == TYPE_EXACT:
+ret TYPE_EXACT
+end
 end
 kf := func_kind(name)
 if kf != TYPE_UNKNOWN:
@@ -131376,13 +132573,17 @@ end
 if n.op == OP_CONCAT:
 ret TYPE_TEXT
 end
-if n.op == OP_DIV:
-ret TYPE_FLOAT
-end
 mut ln := true
 lk := expr_kind(ck, sc, n.a, ln)
 mut rn := true
 rk := expr_kind(ck, sc, n.b, rn)
+if lk == TYPE_EXACT or rk == TYPE_EXACT:
+nullable = ln or rn
+ret TYPE_EXACT
+end
+if n.op == OP_DIV:
+ret TYPE_FLOAT
+end
 nullable = ln or rn
 if lk == TYPE_FLOAT or rk == TYPE_FLOAT:
 ret TYPE_FLOAT
@@ -131404,6 +132605,9 @@ nullable = false
 ret TYPE_BOOL
 end
 if k == N_CASE:
+if ck.cat.exact and exact_case(ck, sc, id):
+ret TYPE_EXACT
+end
 if n.list.Len() > 0:
 arm := ck.p.ast.nodes.Get(n.list.Get(0))
 ret expr_kind(ck, sc, arm.b, nullable)
@@ -131435,12 +132639,13 @@ if idx < 0:
 ret
 end
 cn := ck.p.ast.nodes.Get(col_node)
+real := sc.reals.Get(idx)
 note_param(
 ck,
 ck.p.ast.nodes.Get(par_node).tok,
 sc.kinds.Get(idx),
 not sc.nulls.Get(idx),
-sc.srcs.Get(idx),
+str.IsEmpty(real) ? (sc.kinds.Get(idx) == TYPE_EXACT ? "" : sc.srcs.Get(idx)) : real,
 c_name(ck, cn.tok)
 )
 end
@@ -131461,6 +132666,7 @@ if k == N_COLUMN_REF:
 resolve_col(ck, sc, id)
 ret
 end
+exact_expr(ck, sc, id)
 if k == N_BINARY:
 if is_cmp_op(n.op):
 bind_param(ck, sc, n.a, n.b)
@@ -131585,6 +132791,17 @@ right_at := sc.cols.Len()
 build_from_scope(ck, sc, n.b, right_null)
 if n.list.Len() > 0:
 check_using(ck, sc, from, left_at, right_at)
+end
+if ck.cat.exact and (n.flags & F_NATURAL) != 0:
+repeat right_at - left_at in i:
+l := left_at + i
+repeat sc.cols.Len() - right_at in j:
+r := right_at + j
+if str.EqualFold(sc.cols.Get(l), sc.cols.Get(r)):
+exact_natural(ck, sc, from, l, r)
+end
+end
+end
 end
 ret
 end
@@ -131840,6 +133057,11 @@ if k == N_SET_OP:
 select_results(ck, n.a, outer, out, want)
 mut right := Vector {} as Vector<ResultCol>
 select_results(ck, n.b, outer, right, true)
+repeat out.Len() in i:
+if i < right.Len():
+exact_union(ck, id, out.Get(i), right.Get(i))
+end
+end
 if out.Len() > 0 and right.Len() > 0 and out.Len() != right.Len():
 c_err(
 ck,
@@ -132083,6 +133305,9 @@ end
 mut j := 0
 until j < row.list.Len():
 v := row.list.Get(j)
+if j < cols.Len() and cols.Get(j) >= 0:
+exact_assign(ck, sc, t.columns.Get(cols.Get(j)), v)
+end
 if j < cols.Len() and cols.Get(j) >= 0 and nd_kind(ck.p.ast, v) == N_PARAM:
 col := t.columns.Get(cols.Get(j))
 note_param(
@@ -132145,6 +133370,12 @@ mut empty := Scope {}
 mut rows := Vector {} as Vector<ResultCol>
 select_results(ck, n.b, empty, rows, true)
 scope_free(empty)
+repeat rows.Len() in i:
+if i < cols.Len() and cols.Get(i) >= 0:
+col := t.columns.Get(cols.Get(i))
+exact_copy(ck, id, col, rows.Get(i))
+end
+end
 if rows.Len() > 0 and rows.Len() != cols.Len() and not t.open:
 c_err(
 ck,
@@ -132170,6 +133401,9 @@ mut i := 0
 until i < list.Len():
 it := ck.p.ast.nodes.Get(list.Get(i))
 ci := check_write_col(ck, t, tname, it.tok)
+if ci >= 0:
+exact_assign(ck, sc, t.columns.Get(ci), it.a)
+end
 if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
 col := t.columns.Get(ci)
 note_param(
@@ -132194,6 +133428,9 @@ mut i := 0
 until i < conf.list.Len():
 it := ck.p.ast.nodes.Get(conf.list.Get(i))
 ci := check_write_col(ck, t, tname, it.tok)
+if ci >= 0:
+exact_assign(ck, sc, t.columns.Get(ci), it.a)
+end
 if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
 col := t.columns.Get(ci)
 note_param(
@@ -132274,6 +133511,9 @@ end
 w++
 end
 written.Push(ci)
+end
+if ci >= 0:
+exact_assign(ck, sc, t.columns.Get(ci), it.a)
 end
 if ci >= 0 and nd_kind(ck.p.ast, it.a) == N_PARAM:
 col := t.columns.Get(ci)
@@ -132668,6 +133908,469 @@ end
 ret "unknown"
 end
 package sql
+import conv
+import str
+@en "TYPE_EXACT"
+@fa "نوع دقیق"
+pub const TYPE_EXACT := 8
+func exact_type(dialect: int, type_name: str): bool:
+upper := type_name.Upper()
+if dialect == SQLITE:
+ret str.StartsWith(upper, "INTEGER(") and str.Contains(upper, ",")
+end
+if str.Contains(upper, "NUMERIC") or str.Contains(upper, "DECIMAL") or str.StartsWith(upper, "DEC("):
+ret true
+end
+ret str.StartsWith(upper, "BIGINT") and str.Contains(upper, "UNSIGNED")
+end
+func exact_scaled(ck &: Checker): bool:
+ret ck.cat.exact and ck.p.d.id == SQLITE
+end
+func exact_is_column(ck &: Checker, id: int): bool:
+ret nd_kind(ck.p.ast, id) == N_COLUMN_REF
+end
+func exact_is(ck &: Checker, sc &: Scope, id: int): bool:
+if nd_kind(ck.p.ast, id) == N_NONE:
+ret false
+end
+mut nullable := true
+ret expr_kind(ck, sc, id, nullable) == TYPE_EXACT
+end
+func exact_within(ck &: Checker, sc &: Scope, id: int): bool:
+k := nd_kind(ck.p.ast, id)
+if k != N_SELECT and k != N_SET_OP and k != N_WITH:
+ret exact_is(ck, sc, id)
+end
+mut rows := Vector {} as Vector<ResultCol>
+select_results(ck, id, sc, rows, true)
+mut found := false
+repeat rows.Len() in i:
+found = found or rows.Get(i).kind == TYPE_EXACT
+end
+rows.Free()
+ret found
+end
+func exact_refuse(ck &: Checker, id: int):
+c_err(
+ck,
+ck.p.ast.nodes.Get(id).tok,
+"SQL340",
+lmsg(
+"SQLite keeps exact decimals as scaled integers, so this would use the wrong scale",
+"SQLite اعشاری دقیق را عدد صحیح مقیاس‌دار نگه می‌دارد و اینجا مقیاس نادرست می‌شود"
+),
+lmsg(
+"compare, add or assign a :name parameter directly to the column, or compute in the program",
+"یک پارامتر :name را مستقیم با ستون مقایسه، جمع یا مقداردهی کنید، یا در برنامه حساب کنید"
+)
+)
+end
+func exact_zero(ck &: Checker, id: int): bool:
+if nd_kind(ck.p.ast, id) != N_LITERAL:
+ret false
+end
+n := ck.p.ast.nodes.Get(id)
+ret n.op == LIT_NULL or (n.op == LIT_INT and lit_int_value(ck, id) == 0)
+end
+func exact_size(type_name: str, precision &: int, scale &: int): bool:
+open := str.Find(type_name, "(")
+comma := str.Find(type_name, ",")
+close := str.Find(type_name, ")")
+if open < 0 or comma < open or close < comma:
+ret false
+end
+precision = conv.ParseIntOr(str.Substr(type_name, open + 1, comma - open - 1).Trim(), -1) as int
+scale = conv.ParseIntOr(str.Substr(type_name, comma + 1, close - comma - 1).Trim(), -1) as int
+ret precision >= 0 and scale >= 0
+end
+func exact_table_size(
+ck &: Checker, table: str, column: str, precision &: int, scale &: int
+): bool:
+mut t := Table {}
+if str.IsEmpty(table) or not lookup_table(ck, table, t):
+ret false
+end
+repeat t.columns.Len() in i:
+if str.EqualFold(t.columns.Get(i).name, column):
+ret exact_size(t.columns.Get(i).type_name, precision, scale)
+end
+end
+ret false
+end
+func exact_find(ck &: Checker, sc &: Scope, id: int): int:
+n := ck.p.ast.nodes.Get(id)
+name := c_name(ck, n.tok)
+qual := n.t1 >= 0 ? c_name(ck, n.t1) : ""
+repeat sc.cols.Len() in k:
+i := (sc.base + k) % sc.cols.Len()
+if str.EqualFold(sc.cols.Get(i), name) and (str.IsEmpty(qual) or str.EqualFold(sc.srcs.Get(i), qual)):
+ret i
+end
+end
+ret -1
+end
+func exact_column_size(
+ck &: Checker, sc &: Scope, id: int, precision &: int, scale &: int
+): bool:
+if not exact_is_column(ck, id):
+ret false
+end
+i := exact_find(ck, sc, id)
+ret i >= 0 and exact_table_size(ck, sc.reals.Get(i), sc.cols.Get(i), precision, scale)
+end
+func exact_same_scale(ck &: Checker, sc &: Scope, a: int, b: int): bool:
+mut ap := 0
+mut as_ := 0
+mut bp := 0
+mut bs := 0
+ret exact_is(ck, sc, a) and exact_is(ck, sc, b) and exact_column_size(ck, sc, a, ap, as_) and exact_column_size(ck, sc, b, bp, bs) and as_ == bs
+end
+func exact_pair(ck &: Checker, sc &: Scope, me: int, other: int): bool:
+if not exact_is(ck, sc, me):
+ret false
+end
+if exact_zero(ck, other):
+ret true
+end
+if not exact_is_column(ck, me):
+ret false
+end
+if nd_kind(ck.p.ast, other) == N_PARAM:
+ret true
+end
+ret exact_same_scale(ck, sc, me, other)
+end
+func exact_mark(ck &: Checker, sc &: Scope, id: int):
+k := nd_kind(ck.p.ast, id)
+if k == N_NONE:
+ret
+end
+n := ck.p.ast.nodes.Get(id)
+if k == N_PARAM:
+note_param(ck, n.tok, TYPE_EXACT, true, "", "")
+else k == N_UNARY or k == N_CAST:
+exact_mark(ck, sc, n.a)
+else k == N_BINARY and not is_cmp_op(n.op) and n.op != OP_AND and n.op != OP_OR:
+exact_mark(ck, sc, n.a)
+exact_mark(ck, sc, n.b)
+else k == N_CASE:
+repeat n.list.Len() in i:
+exact_mark(ck, sc, ck.p.ast.nodes.Get(n.list.Get(i)).b)
+end
+exact_mark(ck, sc, n.b)
+else k == N_FUNC:
+name := c_name(ck, n.tok).Upper()
+mut count := 0
+if str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL") or str.Equals(name, "NULLIF") or str.Equals(name, "GREATEST") or str.Equals(name, "LEAST"):
+count = n.list.Len()
+else (str.Equals(name, "ABS") or str.Equals(name, "ROUND") or str.Equals(name, "SUM") or str.Equals(name, "MIN") or str.Equals(name, "MAX")) and n.list.Len() > 0:
+count = 1
+end
+repeat count in i:
+exact_mark(ck, sc, n.list.Get(i))
+end
+end
+end
+func exact_side(ck &: Checker, sc &: Scope, me: int, other: int, op: int):
+if not exact_is(ck, sc, me):
+ret
+end
+if nd_kind(ck.p.ast, other) != N_PARAM:
+if not exact_scaled(ck):
+exact_mark(ck, sc, other)
+end
+ret
+end
+adds := op == OP_ADD or op == OP_SUB
+if exact_is_column(ck, me) and (adds or is_cmp_op(op)):
+bind_param(ck, sc, me, other)
+ret
+end
+note_param(ck, ck.p.ast.nodes.Get(other).tok, TYPE_EXACT, true, "", "")
+end
+func exact_compare(ck &: Checker, sc &: Scope, id: int, a: int, b: int, op: int):
+if not exact_is(ck, sc, a) and not exact_is(ck, sc, b):
+ret
+end
+exact_side(ck, sc, a, b, op)
+exact_side(ck, sc, b, a, op)
+if not exact_scaled(ck):
+ret
+end
+plain := op == OP_ADD or op == OP_SUB or op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE or op == OP_IS
+if not plain or not (exact_pair(ck, sc, a, b) or exact_pair(ck, sc, b, a)):
+exact_refuse(ck, id)
+end
+end
+func exact_row(ck &: Checker, sc &: Scope, id: int, a: int, b: int, op: int):
+left := ck.p.ast.nodes.Get(a)
+right := ck.p.ast.nodes.Get(b)
+if nd_kind(ck.p.ast, a) == N_ROW and nd_kind(ck.p.ast, b) == N_ROW and left.list.Len() == right.list.Len():
+repeat left.list.Len() in i:
+bind_param(ck, sc, left.list.Get(i), right.list.Get(i))
+bind_param(ck, sc, right.list.Get(i), left.list.Get(i))
+exact_compare(ck, sc, id, left.list.Get(i), right.list.Get(i), op)
+end
+ret
+end
+if not exact_scaled(ck):
+ret
+end
+row := nd_kind(ck.p.ast, a) == N_ROW ? left : right
+if exact_within(ck, sc, nd_kind(ck.p.ast, a) == N_ROW ? b : a):
+exact_refuse(ck, id)
+ret
+end
+repeat row.list.Len() in i:
+if exact_is(ck, sc, row.list.Get(i)):
+exact_refuse(ck, id)
+ret
+end
+end
+end
+func exact_binary(ck &: Checker, sc &: Scope, id: int):
+n := ck.p.ast.nodes.Get(id)
+if n.op == OP_AND or n.op == OP_OR:
+ret
+end
+if nd_kind(ck.p.ast, n.a) == N_ROW or nd_kind(ck.p.ast, n.b) == N_ROW:
+exact_row(ck, sc, id, n.a, n.b, n.op)
+ret
+end
+exact_compare(ck, sc, id, n.a, n.b, n.op)
+end
+func exact_members(ck &: Checker, sc &: Scope, id: int, head: int, items: Vector<int>):
+if nd_kind(ck.p.ast, head) == N_ROW:
+repeat items.Len() in i:
+if nd_kind(ck.p.ast, items.Get(i)) != N_NONE:
+exact_row(ck, sc, id, head, items.Get(i), OP_EQ)
+end
+end
+ret
+end
+wide := exact_is(ck, sc, head)
+repeat items.Len() in i:
+item := items.Get(i)
+if nd_kind(ck.p.ast, item) == N_NONE:
+continue
+end
+if not wide:
+if exact_scaled(ck) and exact_within(ck, sc, item):
+exact_refuse(ck, id)
+ret
+end
+continue
+end
+exact_side(ck, sc, head, item, OP_EQ)
+if exact_scaled(ck) and not exact_pair(ck, sc, head, item):
+exact_refuse(ck, id)
+ret
+end
+end
+end
+func exact_call(ck &: Checker, sc &: Scope, id: int):
+n := ck.p.ast.nodes.Get(id)
+mut first := -1
+repeat n.list.Len() in i:
+if first < 0 and exact_is(ck, sc, n.list.Get(i)):
+first = n.list.Get(i)
+end
+end
+if first < 0:
+ret
+end
+name := c_name(ck, n.tok).Upper()
+if not exact_scaled(ck):
+if str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL") or str.Equals(name, "NULLIF") or str.Equals(name, "GREATEST") or str.Equals(name, "LEAST"):
+repeat n.list.Len() in i:
+if n.list.Get(i) != first:
+exact_mark(ck, sc, n.list.Get(i))
+end
+end
+end
+ret
+end
+if str.Equals(name, "COUNT"):
+ret
+end
+if not (str.Equals(name, "MIN") or str.Equals(name, "MAX") or str.Equals(name, "SUM") or str.Equals(name, "COALESCE") or str.Equals(name, "IFNULL")):
+exact_refuse(ck, id)
+ret
+end
+repeat n.list.Len() in i:
+arg := n.list.Get(i)
+if arg == first or exact_zero(ck, arg):
+continue
+end
+if not exact_same_scale(ck, sc, first, arg):
+exact_refuse(ck, id)
+ret
+end
+end
+end
+func exact_case(ck &: Checker, sc &: Scope, id: int): bool:
+n := ck.p.ast.nodes.Get(id)
+repeat n.list.Len() in i:
+if exact_is(ck, sc, ck.p.ast.nodes.Get(n.list.Get(i)).b):
+ret true
+end
+end
+ret exact_is(ck, sc, n.b)
+end
+func exact_expr(ck &: Checker, sc &: Scope, id: int):
+if not ck.cat.exact:
+ret
+end
+k := nd_kind(ck.p.ast, id)
+n := ck.p.ast.nodes.Get(id)
+if k == N_BINARY:
+exact_binary(ck, sc, id)
+else k == N_IN:
+exact_members(ck, sc, id, n.a, n.list)
+if nd_kind(ck.p.ast, n.b) != N_NONE:
+mut one := Vector {} as Vector<int>
+one.Push(n.b)
+exact_members(ck, sc, id, n.a, one)
+one.Free()
+end
+else k == N_BETWEEN:
+mut ends := Vector {} as Vector<int>
+ends.Push(n.b)
+ends.Push(n.c)
+exact_members(ck, sc, id, n.a, ends)
+ends.Free()
+else k == N_FUNC:
+exact_call(ck, sc, id)
+else k == N_CAST:
+if exact_scaled(ck) and exact_is(ck, sc, n.a):
+exact_refuse(ck, id)
+end
+else k == N_CASE:
+if exact_scaled(ck):
+if exact_is(ck, sc, n.a) or exact_case(ck, sc, id):
+exact_refuse(ck, id)
+end
+else exact_case(ck, sc, id):
+exact_mark(ck, sc, id)
+end
+end
+end
+func exact_fitting(
+ck &: Checker, sc &: Scope, value: int, precision: int, scale: int
+): bool:
+mut p := 0
+mut s := 0
+ret exact_is(ck, sc, value) and exact_column_size(ck, sc, value, p, s) and s == scale and p <= precision
+end
+func exact_value(ck &: Checker, sc &: Scope, col: Column, value: int): bool:
+if exact_zero(ck, value) or nd_kind(ck.p.ast, value) == N_PARAM:
+ret true
+end
+mut precision := 0
+mut scale := 0
+if not exact_is(ck, sc, value) or not exact_size(col.type_name, precision, scale):
+ret false
+end
+if exact_fitting(ck, sc, value, precision, scale):
+ret true
+end
+if nd_kind(ck.p.ast, value) != N_BINARY:
+ret false
+end
+n := ck.p.ast.nodes.Get(value)
+ret (n.op == OP_ADD or n.op == OP_SUB) and (exact_fitting(ck, sc, n.a, precision, scale) or exact_fitting(ck, sc, n.b, precision, scale))
+end
+func exact_assign(ck &: Checker, sc &: Scope, col: Column, value: int):
+if not ck.cat.exact:
+ret
+end
+if not exact_scaled(ck):
+if col.kind == TYPE_EXACT and nd_kind(ck.p.ast, value) != N_PARAM:
+exact_mark(ck, sc, value)
+end
+ret
+end
+fine := col.kind == TYPE_EXACT ? exact_value(ck, sc, col, value) : not exact_is(ck, sc, value)
+if not fine:
+exact_refuse(ck, value)
+end
+end
+func exact_copy(ck &: Checker, id: int, col: Column, result: ResultCol):
+if not exact_scaled(ck) or result.kind == TYPE_NULL:
+ret
+end
+target := col.kind == TYPE_EXACT
+if target != (result.kind == TYPE_EXACT):
+exact_refuse(ck, id)
+ret
+end
+if not target:
+ret
+end
+mut tp := 0
+mut ts := 0
+mut p := 0
+mut s := 0
+if not exact_size(col.type_name, tp, ts) or not exact_table_size(ck, result.source, result.column, p, s) or s != ts or p > tp:
+exact_refuse(ck, id)
+end
+end
+func exact_natural(ck &: Checker, sc &: Scope, join: int, left: int, right: int):
+le := sc.kinds.Get(left) == TYPE_EXACT
+re := sc.kinds.Get(right) == TYPE_EXACT
+if not exact_scaled(ck) or not (le or re):
+ret
+end
+mut lp := 0
+mut ls := 0
+mut rp := 0
+mut rs := 0
+if not (le and re) or not exact_table_size(ck, sc.reals.Get(left), sc.cols.Get(left), lp, ls) or not exact_table_size(ck, sc.reals.Get(right), sc.cols.Get(right), rp, rs) or ls != rs:
+exact_refuse(ck, join)
+end
+end
+func exact_union(ck &: Checker, id: int, left: ResultCol, right: ResultCol):
+if not ck.cat.exact or left.kind == TYPE_NULL or right.kind == TYPE_NULL:
+ret
+end
+mixed := (left.kind == TYPE_EXACT) != (right.kind == TYPE_EXACT)
+mut lp := 0
+mut ls := 0
+mut rp := 0
+mut rs := 0
+renamed := exact_scaled(ck) and left.kind == TYPE_EXACT and (not exact_table_size(ck, left.source, left.column, lp, ls) or not exact_table_size(ck, right.source, right.column, rp, rs) or ls != rs)
+if mixed or renamed:
+c_err(
+ck,
+ck.p.ast.nodes.Get(id).tok,
+"SQL341",
+lmsg(
+"the two sides of this set operation mix an exact decimal column with another type",
+"دو سوی این عمل مجموعه‌ای ستون اعشاری دقیق را با گونه‌ای دیگر می‌آمیزند"
+),
+lmsg(
+"select columns of the same scale on both sides",
+"در هر دو سو ستون‌هایی با مقیاس یکسان برگزینید"
+)
+)
+end
+end
+@en "MarkExact"
+@fa "نشانه‌گذاری دقیق"
+pub func MarkExact(c &: Catalog):
+c.exact = true
+repeat c.tables.Len() in i:
+mut columns := c.tables.Get(i).columns
+repeat columns.Len() in j:
+mut col := columns.Get(j)
+if exact_type(c.d.id, col.type_name):
+col.kind = TYPE_EXACT
+columns.Set(j, col)
+end
+end
+end
+end
+package sql
 import str
 import mem
 import db
@@ -132677,6 +134380,7 @@ const ARG_FLOAT := 2
 const ARG_TEXT := 3
 const ARG_BOOL := 4
 const ARG_BLOB := 5
+const ARG_DECIMAL := 6
 @en "Args"
 @fa "مقدارها"
 pub type Args = db.Args
@@ -132738,6 +134442,9 @@ end
 if kind == ARG_TEXT:
 ret quote_text(a.texts.Get(idx), d)
 end
+if kind == ARG_DECIMAL:
+ret str.Clone(a.texts.Get(idx))
+end
 if kind == ARG_BLOB:
 raw := a.texts.Get(idx) as void*
 ret blob_literal(raw as u8*, a.ints.Get(idx) as int, d)
@@ -132773,6 +134480,24 @@ end
 c := src[t.off]
 ret c == ':' or c == '@'
 end
+func is_decimal_text(v: str): bool:
+n := v.Len()
+mut i := n > 0 and v[0] == '-' ? 1 : 0
+mut digits := 0
+mut points := 0
+until i < n:
+c := v[i]
+if ch_digit(c):
+digits++
+else c == '.' and digits > 0 and points == 0 and i + 1 < n:
+points++
+else:
+ret false
+end
+i++
+end
+ret digits > 0
+end
 @en "NewArgs"
 @fa "مقدارهای تازه"
 pub func NewArgs(): Args:
@@ -132792,6 +134517,12 @@ end
 @fa "افزودن متن"
 pub func AddText(a &: Args, v: str):
 args_push(a, ARG_TEXT, 0 as i64, 0.0, str.Clone(v), false)
+end
+@en "AddDecimal"
+@fa "افزودن عدد دقیق"
+pub func AddDecimal(a &: Args, v: str):
+kind := is_decimal_text(v) ? ARG_DECIMAL : ARG_TEXT
+args_push(a, kind, 0 as i64, 0.0, str.Clone(v), false)
 end
 @en "AddBool"
 @fa "افزودن منطقی"
@@ -132826,7 +134557,7 @@ pub func FreeArgs(a &: Args):
 mut i := 0
 until i < a.texts.Len():
 kind := a.kinds.Get(i)
-if kind == ARG_TEXT or kind == ARG_BLOB:
+if kind == ARG_TEXT or kind == ARG_BLOB or kind == ARG_DECIMAL:
 mem.Free(a.texts.Get(i) as void*)
 end
 i++
@@ -134803,6 +136534,7 @@ end
 package sql
 const F_REPLACE := 16384
 const F_IGNORE := 32768
+const F_NATURAL := 131072
 k_sql_type_words := [
 "BINARY", "CHARACTER", "PRECISION", "SET", "ENUM", "UNSIGNED", "ZEROFILL", "VARYING", "NATIONAL",
 "TIME", "ZONE", "WITH", "WITHOUT", "KEY"
@@ -135936,6 +137668,7 @@ left = j
 continue
 end
 tk := p.i
+natural := p_is_kw(p, "NATURAL")
 kind := parse_join_op(p)
 if kind < 0:
 break
@@ -135945,6 +137678,9 @@ j := nd_new(p.ast, N_JOIN, tk)
 nd_set_op(p.ast, j, kind)
 nd_set_a(p.ast, j, left)
 nd_set_b(p.ast, j, right)
+if natural:
+nd_add_flag(p.ast, j, F_NATURAL)
+end
 if p_eat_kw(p, "ON"):
 nd_set_c(p.ast, j, parse_expr(p))
 else p_eat_kw(p, "USING"):
@@ -137568,6 +139304,9 @@ pub d: Dialect = Dialect {}
 @en "tables"
 @fa "جدول‌ها"
 pub tables: Vector<Table> = Vector {}
+@en "exact"
+@fa "دقیق"
+pub exact: bool = false
 end
 func kind_from_upper(u: str): int:
 if str.Contains(u, "BOOL"):
@@ -138870,6 +140609,9 @@ end
 if k == TYPE_TIME:
 ret "time"
 end
+if k == TYPE_EXACT:
+ret "decimal"
+end
 if k == TYPE_NULL:
 ret "null"
 end
@@ -139296,7 +141038,7 @@ if kind == 1:
 rc = sqlite3_bind_int64(st, i + 1, args.ints.Get(i))
 else kind == 2:
 rc = sqlite3_bind_double(st, i + 1, args.floats.Get(i))
-else kind == 3:
+else kind == 3 or kind == 6:
 rc = sqlite3_bind_text(st, i + 1, args.texts.Get(i), -1, transient)
 else kind == 4:
 mut v := 0 as i64
@@ -402818,7 +404560,7 @@ let core__salam_argv = null;
 core__salam_here29
 let core__salam_here = null;
 3
-10512
+10812
 __salz_Error249
 function __salz_Error() {
     return { kind: 0, code: "", message: "", context: "", path: "", offset: (-1), line: 0, column: 0, heap__message: "", heap__path: "", heap__context: "", owns__message: false, owns__path: false, made__context: false };
@@ -404303,14 +406045,96 @@ function core__vt_ulid(s) {
     }
     return true;
 }
+14
+core__vt_count433
+function core__vt_count(s, i) {
+    let from = i[0];
+    let v = 0;
+    while (i[0] < __sal_len(s) && core__vt_digit(core__vt_b(s, i[0])) && __sal_o32(i[0] - from, 1) < 3) {
+        v = __sal_o32(__sal_o32(__sal_o32(v * 10, 2) + core__vt_b(s, i[0])) - 48, 1);
+        i[0] = __sal_o32(i[0] + 1);
+    }
+    if (i[0] === from || __sal_o32(i[0] - from, 1) > 1 && core__vt_b(s, from) === 48) {
+        return (-1);
+    }
+    return v;
+}
 21
-core__vt_format_known370
+core__vt_decimal_spec1036
+function core__vt_decimal_spec(name, precision, scale) {
+    if (__sal_len(name) < 12 || core__vt_b(name, 0) !== 100 || core__vt_b(name, 1) !== 101 || core__vt_b(name, 2) !== 99 || core__vt_b(name, 3) !== 105 || core__vt_b(name, 4) !== 109 || core__vt_b(name, 5) !== 97 || core__vt_b(name, 6) !== 108 || core__vt_b(name, 7) !== 40) {
+        return false;
+    }
+    let i = 8;
+    precision[0] = (() => { const __ref = [i]; const __r = core__vt_count(name, __ref); i = __ref[0]; return __r; })();
+    if (i >= __sal_len(name) || core__vt_b(name, i) !== 44) {
+        return false;
+    }
+    i = __sal_o32(i + 1);
+    if (i < __sal_len(name) && core__vt_b(name, i) === 32) {
+        i = __sal_o32(i + 1);
+    }
+    scale[0] = (() => { const __ref2 = [i]; const __r2 = core__vt_count(name, __ref2); i = __ref2[0]; return __r2; })();
+    if (__sal_o32(i + 1) !== __sal_len(name) || core__vt_b(name, i) !== 41) {
+        return false;
+    }
+    return precision[0] >= 1 && precision[0] <= 65 && scale[0] >= 0 && scale[0] <= precision[0];
+}
+16
+core__vt_decimal1084
+function core__vt_decimal(s, precision, scale) {
+    let n = __sal_len(s);
+    let i = 0;
+    if (n > 0 && core__vt_b(s, 0) === 45) {
+        i = 1;
+    }
+    let first = i;
+    let nonzero = false;
+    while (i < n && core__vt_digit(core__vt_b(s, i))) {
+        nonzero = nonzero || core__vt_b(s, i) !== 48;
+        i = __sal_o32(i + 1);
+    }
+    let whole = __sal_o32(i - first, 1);
+    if (whole < 1 || whole > 1 && core__vt_b(s, first) === 48) {
+        return false;
+    }
+    if (whole > __sal_o32(precision - scale, 1) && !(whole === 1 && core__vt_b(s, first) === 48)) {
+        return false;
+    }
+    if (scale > 0) {
+        if (__sal_o32(__sal_o32(i + scale) + 1) !== n || core__vt_b(s, i) !== 46) {
+            return false;
+        }
+        for (let k = 0; k < scale; k++) {
+            let c = core__vt_b(s, __sal_o32(__sal_o32(i + 1) + k));
+            if (!core__vt_digit(c)) {
+                return false;
+            }
+            nonzero = nonzero || c !== 48;
+        }
+    } else if (i !== n) {
+        return false;
+    }
+    return first === 0 || nonzero;
+}
+21
+core__vt_format_known624
 function core__vt_format_known(name) {
+    let precision = 0;
+    let scale = 0;
+    if ((() => { const __ref = [precision]; const __ref2 = [scale]; const __r = core__vt_decimal_spec(name, __ref, __ref2); precision = __ref[0]; scale = __ref2[0]; return __r; })()) {
+        return true;
+    }
     return name === "email" || name === "url" || name === "uuid" || name === "date" || name === "datetime" || name === "time" || name === "phone" || name === "ip" || name === "hostname" || name === "slug" || name === "national_id_ir" || name === "mobile_ir" || name === "iban_ir" || name === "postal_code_ir" || name === "ulid";
 }
 15
-core__vt_format1116
+core__vt_format1403
 function core__vt_format(name, s) {
+    let precision = 0;
+    let scale = 0;
+    if ((() => { const __ref = [precision]; const __ref2 = [scale]; const __r = core__vt_decimal_spec(name, __ref, __ref2); precision = __ref[0]; scale = __ref2[0]; return __r; })()) {
+        return core__vt_decimal(s, precision, scale);
+    }
     if (name === "email") {
         return core__vt_email(s);
     }
@@ -624091,7 +625915,6 @@ struct Range:
 pub body: func (i64) = (_i: i64): end
 pub next: i64* = null
 pub n: i64 = 0
-pub mu: sync.Mutex = sync.Mutex {}
 end
 @en "Group"
 @fa "گروه کار"
@@ -624146,10 +625969,7 @@ func range_worker(rp: Range*):
 r := rp[0]
 c := r.next
 until true:
-sync.Lock(r.mu)
-i := c[0]
-c[0] = i + 1
-sync.Unlock(r.mu)
+i := atomic_add(c, 1 as i64) - 1
 if i >= r.n:
 break
 end
@@ -624378,25 +626198,19 @@ if w > n: w = n end
 rp := mem.AllocateZeroed(size(Range) as u64) as Range*
 c := mem.AllocateZeroed(8 as u64) as i64*
 rp[0] = Range {
-body = body,
-next = c,
-n = n,
-mu = sync.NewMutex()
+body = body, next = c, n = n
 }
 mut ts := Vector {} as Vector<thread.Thread>
-mut k := 0 as i64
+mut k := 1 as i64
 until k < w:
 h := spawn(range_worker, rp)
 if h == 0: break end
 ts = thread.Collect(ts, h)
 k++
 end
-if k == 0:
 range_worker(rp)
-end
 thread.JoinAll(ts)
 ts.Free()
-sync.Destroy(rp[0].mu)
 mem.Free(c as void*)
 mem.Free(rp as void*)
 end

@@ -330,6 +330,44 @@ for dialect in sqlite postgres mysql; do
     diff_run unique "$d"
 done
 
+echo "== exact"
+money() {
+    mkdir -p "$1/models"
+    printf '[db]\ndialect = "%s"\n' "$2" >"$1/salam.toml"
+    printf 'include models "models/all.salam"\n\nfunc main:\n    s := models.Sale {}\n    println s.id\nend\n' >"$1/main.salam"
+    printf 'package models\n\npub type Money: str\n    format = "decimal(%s)"\nend\n\npub struct Sale:\n    table = "sales"\n    pub id: int = 0\n%s\nend\n' "$3" "$4" >"$1/models/all.salam"
+}
+for dialect in sqlite postgres mysql; do
+    echo "== exact $dialect"
+    d="exact_$dialect"
+    money "$d" "$dialect" "10,2" '    pub total: Money = "-0.50"'
+    diff_run init "$d"
+    show "$d"/migrations/001_init.sql
+    money "$d" "$dialect" "12,2" '    pub total: Money = "-0.50"'
+    diff_run wider "$d"
+    show "$d"/migrations/002_wider.sql
+    diff_run again "$d"
+    money "$d" "$dialect" "12,2" '    pub total: Money = "2.50"'
+    diff_run changed "$d"
+    show "$d"/migrations/003_changed.sql
+    diff_run same "$d"
+    money "$d" "$dialect" "14,4" '    pub total: Money = "-0.5000"'
+    diff_run scale "$d"
+    money "$d" "$dialect" "12,2" '    pub total: i64 = 0'
+    diff_run whole "$d"
+    money "$d" "$dialect" "12,2" '    pub total: f64 = 0.0'
+    diff_run float "$d"
+    if [ "$dialect" = sqlite ]; then
+        money "$d" "$dialect" "12,2" "    pub total: Money = \"-0.50\"${nl}    pub count: u64 = 0 as u64"
+        diff_run unsigned "$d"
+    else
+        money "$d" "$dialect" "14,4" "    pub total: Money = \"-0.5000\"${nl}    pub count: u64 = 18446744073709551615 as u64"
+        diff_run unsigned "$d"
+        show "$d"/migrations/005_unsigned.sql
+        diff_run again "$d"
+    fi
+done
+
 for lang in en fa; do
     echo "== helpers $lang"
     cp -R "$root/tests/$lang/tools/_migrate_diff/helpers" "helpers_$lang"

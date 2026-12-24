@@ -37,6 +37,8 @@ func default_cast_type(kind: str, name: str): bool:
         list = "double precision|float8|real|float4|numeric|integer|bigint"
     else str.StartsWith(kind, "i"):
         list = "integer|int|int2|int4|int8|smallint|bigint"
+    else str.Equals(kind, "u64") or str.StartsWith(kind, "dec("):
+        list = "numeric|integer|bigint|text|character varying"
     end
     ret model_one_of(name, list)
 end
@@ -134,6 +136,52 @@ func default_float(text: str, out &: str): bool:
     ret true
 end
 
+func default_decimal(scale: int, scaled: bool, text: str, out &: str): bool:
+    n := text.Len()
+    start := n > 0 and (text[0] == '-' or text[0] == '+') ? 1 : 0
+    dot := default_digits(text, start)
+    if dot < n and (scaled or text[dot] != '.' or default_digits(text, dot + 1) != n):
+        ret false
+    end
+    whole := dot - start
+    count := whole + (dot < n ? n - dot - 1 : 0)
+    if count == 0:
+        ret false
+    end
+    point := scaled ? whole - scale : whole
+    mut last := point + scale
+    if count > last:
+        last = count
+    end
+    mut first := 0
+    until first < point - 1 and text[start + first] == '0':
+        first++
+    end
+    mut made := point <= 0 ? "0" : ""
+    mut zero := true
+    mut k := first < point ? first : point
+    until k < last:
+        mut digit := '0'
+        if k >= 0 and k < count:
+            digit = text[start + k + (k < whole ? 0 : 1)]
+        end
+        zero = zero and digit == '0'
+        if k >= point + scale:
+            if digit != '0':
+                ret false
+            end
+        else:
+            if k == point:
+                made += "."
+            end
+            made += str.Substr("0123456789", (digit as int) - ('0' as int), 1)
+        end
+        k++
+    end
+    out = n > 0 and text[0] == '-' and not zero ? "-" + made : made.Copy()
+    ret true
+end
+
 func default_value(dialect: int, kind: str, text: str, out &: str): bool:
     if dialect == sql.POSTGRES:
         ret default_read(dialect, kind, default_uncast(kind, default_bare(text)), out)
@@ -166,7 +214,15 @@ func default_read(dialect: int, kind: str, t: str, out &: str): bool:
         if not default_float(quoted ? inner : t, made):
             ret false
         end
-    else str.StartsWith(kind, "i"):
+    else str.StartsWith(kind, "dec("):
+        mut precision := 0
+        mut scale := 0
+        model_decimal(kind, precision, scale)
+        scaled := dialect == sql.SQLITE and not quoted
+        if not default_decimal(scale, scaled, quoted ? inner : t, made):
+            ret false
+        end
+    else str.StartsWith(kind, "i") or str.Equals(kind, "u64"):
         if not default_int(quoted ? inner : t, made):
             ret false
         end
@@ -189,8 +245,15 @@ func default_zero(kind: str, value: str): bool:
     if str.Equals(kind, "f64"):
         ret conv.ParseFloatOr(str.Substr(value, 1, value.Len() - 1), 1.0) == 0.0
     end
-    if str.Equals(kind, "bool") or str.StartsWith(kind, "i"):
+    if str.Equals(kind, "bool") or str.StartsWith(kind, "i") or str.Equals(kind, "u64"):
         ret str.Equals(value, "=0")
+    end
+    if str.StartsWith(kind, "dec("):
+        mut zero := true
+        repeat value.Len() - 1 in i:
+            zero = zero and (value[i + 1] == '0' or value[i + 1] == '.')
+        end
+        ret zero
     end
     ret str.Equals(value, "=")
 end

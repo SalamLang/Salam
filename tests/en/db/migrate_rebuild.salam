@@ -1,0 +1,85 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db
+import db.sqlite
+
+func count(c: dyn db.Connection, table: str): int:
+    ret db.QueryInt(c, "SELECT COUNT(*) FROM " + table)
+end
+
+func rebuild(column: str, mark: str): str:
+    ret mark + "\n" +
+        "CREATE TABLE new_parents (id INTEGER, note " + column + ", PRIMARY KEY (id));\n" +
+        "INSERT INTO new_parents (id, note) SELECT id, note FROM parents;\n" +
+        "DROP TABLE parents;\n" +
+        "ALTER TABLE new_parents RENAME TO parents;\n"
+end
+
+func report(c: dyn db.Connection, m: db.Migrator):
+    println db.SchemaVersion(m, c), count(c, "parents"), count(c, "children"),
+        db.QueryInt(c, "PRAGMA foreign_keys")
+end
+
+func main:
+    d := sqlite.Open(":memory:")
+    _on := d.SetForeignKeys(true)
+    c := sqlite.Conn(d)
+    c.Exec("CREATE TABLE parents (id INTEGER PRIMARY KEY, note TEXT)")
+    c.Exec(
+        "CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parents (id) ON DELETE CASCADE)"
+    )
+    c.Exec("INSERT INTO parents VALUES (1, 'a'), (2, NULL)")
+    c.Exec("INSERT INTO children VALUES (1, 1), (2, 2)")
+
+    mut m := db.NewMigrator()
+    db.AddMigration(m, 1, "widen", rebuild("BLOB", "-- salam: rebuild"), rebuild("TEXT", "-- salam: rebuild\r"))
+    println db.MigrateUp(m, c)
+    report(c, m)
+    println db.Rollback(m, c)
+    report(c, m)
+
+    db.AddMigration(m, 2, "strict", rebuild("TEXT NOT NULL", "-- salam: rebuild"), "")
+    println db.MigrateUp(m, c)
+    println db.MigrationError().Includes("NOT NULL")
+    report(c, m)
+
+    mut o := db.NewMigratorIn("orphans")
+    db.AddMigration(o, 1, "orphan", "-- salam: rebuild\nDELETE FROM parents WHERE id = 2;", "")
+    println db.MigrateUp(o, c)
+    println db.MigrationError()
+    report(c, o)
+
+    c.Exec("BEGIN")
+    println db.MigrateUp(o, c)
+    println db.MigrationError()
+    c.Exec("ROLLBACK")
+    _off := d.SetForeignKeys(false)
+    mut f := db.NewMigratorIn("unenforced")
+    db.AddMigration(f, 1, "orphan", "-- salam: rebuild\nDELETE FROM parents WHERE id = 2;", "")
+    println db.MigrateUp(f, c)
+    println db.MigrationError()
+
+    c.Exec("INSERT INTO children VALUES (3, 90)")
+    mut k := db.NewMigratorIn("kept")
+    db.AddMigration(k, 1, "widen", rebuild("BLOB", "-- salam: rebuild"), "")
+    println db.MigrateUp(k, c)
+    db.AddMigration(k, 2, "swap", "-- salam: rebuild\nUPDATE children SET parent = 1 WHERE id = 3;\nDELETE FROM parents WHERE id = 2;", "")
+    println db.MigrateUp(k, c)
+    report(c, k)
+    db.FreeMigrator(k)
+    db.FreeMigrator(f)
+    db.FreeMigrator(o)
+    db.FreeMigrator(m)
+    d.Close()
+end

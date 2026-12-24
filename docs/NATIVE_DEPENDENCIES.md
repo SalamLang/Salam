@@ -33,6 +33,16 @@ upstream version. It builds the archive for every platform, publishes a
 and prints the `prebuilt` entries to paste into the manifest. A new upstream
 version is a new release; published archives are never replaced.
 
+## Sysroots for `--target` builds
+
+Linking a C library for a `*-linux-musl` target needs musl's start files and
+`libc.a`. The Linux and Windows releases of the compiler carry them. A
+compiler without them, such as the macOS release, downloads the sysroot for
+that target the first time it needs one, from the `[native.musl-sysroot]`
+entry in `std/libc/salam.toml`, checked against its sha256 and cached like a
+prebuilt library. Run the **Native libraries** workflow with `musl_sysroots`
+set, the name `musl-sysroot` and the date as the version to publish new ones.
+
 ## Large libraries are loaded at runtime
 
 A library too large to bundle, or one the user brings in a version of their

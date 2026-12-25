@@ -1,0 +1,180 @@
+package nativegen
+
+const LV_FIT_OFF := 1099511627776 as i64
+const LV_FIT_MAX := 9223372036854775807 as i64
+
+func lv_fit_src(g &: Ng, r &: Lv, i: int, sgn &: bool): int:
+    op := g.i_op[i]
+    c := lv_cls(r, g.i_res[i])
+    if (op == OP_SEXT or op == OP_ZEXT) and (c == LV_IDX or c == LV_RIDX):
+        sgn = op == OP_SEXT
+        ret g.i_a[i]
+    end
+    if op == OP_ADDR and (c == LV_ADDR or c == LV_RADDR) and g.i_b[i] >= 0 and int_bits(
+        g, g.v_ty[g.i_b[i]]
+    ) < 64:
+        sgn = true
+        ret g.i_b[i]
+    end
+    ret -1
+end
+
+func lv_fit_walk(
+    g &: Ng, r &: Lv, v0: int, off &: i64, inv &: int, rev &: bool, exact &: bool
+): bool:
+    mut v := v0
+    off = 0 as i64
+    inv = -1
+    rev = false
+    exact = true
+    repeat 8:
+        if v == g.i_res[r.ivp]:
+            ret off > (0 as i64) - LV_FIT_OFF and off < LV_FIT_OFF
+        end
+        if r.divp >= 0 and v == g.i_res[r.divp]:
+            rev = true
+            ret off == (0 as i64)
+        end
+        if v < 0 or g.v_kind[v] != VK_INS or rev:
+            ret false
+        end
+        d := g.v_def[v]
+        op := g.i_op[d]
+        if op == OP_SEXT or op == OP_ZEXT:
+            v = g.i_a[d]
+            continue
+        end
+        if op == OP_TRUNC:
+            exact = false
+            v = g.i_a[d]
+            continue
+        end
+        if op != OP_ADD and op != OP_SUB:
+            ret false
+        end
+        if (g.i_f[d] & IF_NSW) == 0:
+            exact = false
+        end
+        if is_cint(g, g.i_b[d]):
+            k := norm_int(g, g.i_ty[d], g.v_i[g.i_b[d]])
+            if k <= (0 as i64) - LV_FIT_OFF or k >= LV_FIT_OFF:
+                ret false
+            end
+            off += op == OP_ADD ? k : (0 as i64) - k
+            v = g.i_a[d]
+        else op == OP_SUB and g.i_b[d] == g.i_res[r.ivp] and lv_inv(g, r, g.i_a[d]):
+            inv = g.i_a[d]
+            rev = true
+            ret off > (0 as i64) - LV_FIT_OFF and off < LV_FIT_OFF
+        else:
+            ret false
+        end
+    end
+    ret false
+end
+
+func lv_fit_range(g &: Ng, r &: Lv, v: int, lo &: i64, hi &: i64):
+    if v >= 0 and val_range(g, v, r.pre, 0, lo, hi):
+        ret
+    end
+    if v < 0 or g.v_ty[v] == T_I32:
+        lo = -2147483648 as i64
+        hi = 2147483647 as i64
+        ret
+    end
+    lo = (0 as i64) - LV_FIT_MAX - (1 as i64)
+    hi = LV_FIT_MAX
+end
+
+func lv_fit_ok(g &: Ng, r &: Lv): bool:
+    each i in r.body:
+        mut sgn := false
+        v := lv_fit_src(g, r, i, sgn)
+        if v < 0:
+            continue
+        end
+        mut off := 0 as i64
+        mut inv := -1
+        mut rev := false
+        mut exact := false
+        if not lv_fit_walk(g, r, v, off, inv, rev, exact):
+            ret false
+        end
+        if not rev or (exact and sgn):
+            continue
+        end
+        if inv < 0:
+            if not sgn or int_bits(g, g.v_ty[v]) != 32:
+                ret false
+            end
+            continue
+        end
+        mut lo := 0 as i64
+        mut hi := 0 as i64
+        lv_fit_range(g, r, inv, lo, hi)
+        if lo <= (0 as i64) - LV_FIT_OFF or hi >= LV_FIT_OFF:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lv_fit_test(g &: Ng, at: int, cond: int, a: int, cc: int, b: int): int:
+    t := lv_emit_before(g, at, OP_ICMP, T_I1, a, b)
+    g.i_x[g.v_def[t]] = cc
+    ret lv_emit_before(g, at, OP_AND, T_I1, cond, t)
+end
+
+func lv_fit_guard(
+    g &: Ng, r &: Lv, ck: int, start: int, lim: int, s64: int, lim64: int, cond0: int
+): int:
+    ckt := g.b_last[ck]
+    mut cond := cond0
+    mut least := (0 as i64) - LV_FIT_MAX - (1 as i64)
+    mut most := LV_FIT_MAX
+    past := r.sle ? 0 as i64 : 1 as i64
+    each i in r.body:
+        mut sgn := false
+        v := lv_fit_src(g, r, i, sgn)
+        if v < 0:
+            continue
+        end
+        mut off := 0 as i64
+        mut inv := -1
+        mut rev := false
+        mut exact := false
+        _ok := lv_fit_walk(g, r, v, off, inv, rev, exact)
+        if (exact and sgn) or (rev and inv < 0):
+            continue
+        end
+        bits := int_bits(g, g.v_ty[v]) as i64
+        span := (1 as i64) << (sgn ? bits - (1 as i64) : bits)
+        low := sgn ? (0 as i64) - span : 0 as i64
+        high := span - (1 as i64)
+        if rev:
+            iv := lv_sext(g, ck, inv)
+            s0 := lv_emit_before(g, ckt, OP_ADD, T_I64, iv, const_int(g, T_I64, off - high))
+            cond = lv_fit_test(g, ckt, cond, s64, CC_SGE, s0)
+            e0 := lv_emit_before(g, ckt, OP_ADD, T_I64, iv, const_int(g, T_I64, off - low + past))
+            cond = lv_fit_test(g, ckt, cond, lim64, CC_SLE, e0)
+            continue
+        end
+        if low - off > least:
+            least = low - off
+        end
+        if high - off + past < most:
+            most = high - off + past
+        end
+    end
+    mut a_lo := 0 as i64
+    mut a_hi := 0 as i64
+    lv_fit_range(g, r, start, a_lo, a_hi)
+    if a_lo < least:
+        cond = lv_fit_test(g, ckt, cond, s64, CC_SGE, const_int(g, T_I64, least))
+    end
+    lv_fit_range(g, r, lim, a_lo, a_hi)
+    if a_hi > most:
+        cond = lv_fit_test(g, ckt, cond, lim64, CC_SLE, const_int(g, T_I64, most))
+    end
+    ret cond
+end

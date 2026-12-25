@@ -493,6 +493,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.
 - Passing the same number twice to a function that stores it in a struct behind a `dyn` value and frees that value is no longer a false "used after its storage was freed" error (E256).
 - Persian code can free a `dyn` value with `آزاد()` or `آزادسازی()`. Before, both were E017.
 - `--ownership=strict` refuses a double free it accepted before: a function that frees a field of the struct it gets, called as `drop_pair(Pair { left = a })`, followed by `a.Free()`. A function that frees a copy of such a field (`mut left := pair.left`, then `left.Free()`) now counts as freeing it.

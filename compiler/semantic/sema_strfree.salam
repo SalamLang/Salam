@@ -2895,6 +2895,31 @@ func sf_try_stmt(a &: at.Ast, st: int, call: int): bool:
         str.StartsWith(n.name, "__tt")
 end
 
+// The expression of 'st' that runs once, before anything else in it.
+func sf_out_head(a &: at.Ast, st: int): int:
+    n := at.At(a, st)
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_EXPR_STMT or n.kind == at.AST_RETURN or
+        n.kind == at.AST_IF:
+        ret n.a
+    end
+    ret n.kind == at.AST_ASSIGN ? n.b : 0
+end
+
+// The statement of a block whose head holds 'r', or 0.
+func sf_out_stmt(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and at.KindOf(a, p) != at.AST_LAMBDA:
+        up := su_parent(pm, p)
+        if up != 0 and at.KindOf(a, up) == at.AST_BLOCK:
+            ret sf_out_head(a, p) == cur ? p : 0
+        end
+        cur = p
+        p = up
+    end
+    ret 0
+end
+
 func sf_out_arg_ok(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, name: str
 ): bool:
@@ -2903,18 +2928,21 @@ func sf_out_arg_ok(
         at.At(a, r).ref_arg_ptr:
         ret false
     end
-    st := su_parent(pm, call)
-    blk := st == 0 ? 0 : su_parent(pm, st)
-    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or
-        (at.KindOf(a, st) != at.AST_EXPR_STMT and not sf_try_stmt(a, st, call)):
+    st := sf_out_stmt(a, pm, r)
+    if st == 0:
         ret false
     end
-    up := su_parent(pm, blk)
+    alone := sf_out_head(a, st) == call
+    plain := su_prim_ts(at.At(a, call).type_str) and (alone or io_takes(s, a, call, r))
+    if not plain and not (alone and at.KindOf(a, st) == at.AST_EXPR_STMT) and not sf_try_stmt(a, st, call):
+        ret false
+    end
+    up := su_parent(pm, su_parent(pm, st))
     if up != 0 and at.KindOf(a, up) == at.AST_MATCH_ARM:
         ret false
     end
     mut inner := Vector {} as Vector<int>
-    su_collect_refs(a, st, name, inner)
+    su_collect_refs(a, at.KindOf(a, st) == at.AST_IF ? sf_out_head(a, st) : st, name, inner)
     once := inner.Len() == 1
     inner.Free()
     fi := su_fn_idx(s, su_call_decl(s, call))
@@ -3039,11 +3067,12 @@ func sf_flag_set(s &: Sema, a &: at.Ast, flag: str, val: bool, sp: co.SrcSpan): 
 end
 
 func sf_out_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand, r: int):
-    st := su_parent(pm, su_parent(pm, r))
+    st := sf_out_stmt(a, pm, r)
     blk := su_parent(pm, st)
     sp := span_of(a, st)
     cu := SfCand { name = c.name, decl = c.decl, use = r }
-    pre := io_takes(s, a, su_parent(pm, r), r) ? io_own_first(s, a, cu, sp) : sf_free_if(
+    takes := io_takes(s, a, su_parent(pm, r), r)
+    pre := takes ? io_own_first(s, a, cu, sp) : sf_free_if(
         s, a, cu, sp
     )
     post := sf_flag_set(s, a, sf_acc_flag(c), true, sp)
@@ -3055,7 +3084,9 @@ func sf_out_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand, 
         end
     end
     bv.list.Insert(pos, pre)
-    if pos + 2 >= bv.list.Len():
+    if takes:
+        bv.list.Insert(pos + 1, post)
+    else pos + 2 >= bv.list.Len():
         bv.list.Push(post)
     else:
         bv.list.Insert(pos + 2, post)

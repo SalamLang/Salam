@@ -29,11 +29,11 @@ project() {
 }
 
 build() {
-    (cd "$work/app" && "$salam" build --platform=web --no-color --log-level=error) >"$work/build.log" 2>&1
+    (cd "$work/app" && "$salam" build --platform=web --no-color --log-level=error "$@") >"$work/build.log" 2>&1
 }
 
 project spa 'router = "hash"' ''
-if build && grep -q '__salam_rt_hash=true' "$work/app/index.js"; then echo "router: ok"; else echo "router: failed"; sed 's/^/  /' "$work/build.log" | head; fi
+if build --no-minify && grep -q '__salam_rt_hash = true' "$work/app/index.js"; then echo "router: ok"; else echo "router: failed"; sed 's/^/  /' "$work/build.log" | head; fi
 
 project ssr 'router = "hash"' ''
 if build; then echo "E310: built anyway"; elif grep -q E310 "$work/build.log"; then echo "E310: ok"; else echo "E310: other failure"; sed 's/^/  /' "$work/build.log" | head; fi

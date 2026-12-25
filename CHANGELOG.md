@@ -496,6 +496,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.
 - `func main` with parameters is now a compile error. It was accepted, but the parameters held no value (a crash or garbage, or an invalid C file with `--asan`); read the command line with `os.Args()`.
 - Passing the same number twice to a function that stores it in a struct behind a `dyn` value and frees that value is no longer a false "used after its storage was freed" error (E256).
 - Persian code can free a `dyn` value with `آزاد()` or `آزادسازی()`. Before, both were E017.

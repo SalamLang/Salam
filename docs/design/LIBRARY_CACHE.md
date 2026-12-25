@@ -438,8 +438,10 @@ A record that does not fit is never used in part. If the program needs a helper
 or a std function the record does not list, has another startup order, or an
 object is missing or damaged, the build starts again without it and writes a new
 record. The records are trimmed with the rest of the cache. They are used only
-by the native backend in checked builds of a page server, and not by the helper
-of `salam serve`, which has std loaded already.
+by the native backend in checked builds of a page server. A build that the helper
+forks after it loaded std does not need them. The first build of a helper does:
+the record also lists the std functions that were generated, which that build has
+to tell the helper.
 
 Anything new that code generation reads from the analysis must go into the
 digest (`sk_node`, `sk_key`). The test `tools/bash/test-std-kept.sh` compares

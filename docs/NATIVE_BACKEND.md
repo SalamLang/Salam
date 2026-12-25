@@ -2471,8 +2471,13 @@ compare directly:
   into an existing compare and at least half of the inputs are known. A loop
   header is left alone.
 
-x86-64 only. Switch: `SALAM_NG_OFF=cmpsel`. Test:
-`tests/en/general/native_compare_select`.
+x86-64 only. Switch: `SALAM_NG_OFF=cmpsel`. Tests:
+`tests/en/general/native_compare_select` and `native_compare_new_value`.
+
+A fold may write a value made in the same pass into an operand before the table
+of replacements has grown. `resolve` returns such a value as it is. A release
+build of the compiler does not check array bounds, so test a new fold with a
+compiler built without `--release` too.
 
 CPU milliseconds on a busy machine, the median over the copies of each copy's
 fastest run:

@@ -1,0 +1,499 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package typesense
+
+import mem
+import str
+import core
+import encoding.json
+
+@en "Store"
+@fa "انبار"
+pub struct Store<K, T>:
+    @en "client"
+    @fa "کلاینت"
+    pub client: Client
+    @en "collection"
+    @fa "مجموعه"
+    pub collection: str = ""
+    @en "key"
+    @fa "فیلد کلید"
+    pub key: str = "id"
+    @en "query_by"
+    @fa "فیلدهای جستجو"
+    pub query_by: str = ""
+
+    @en "Put"
+    @fa "گذاشتن"
+    pub func Put(id: K, value: T) throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        document := try _store_document(json.Marshal(value), this.key, text)
+        defer mem.Free(document as void*)
+        try _store_upsert(this.client, this.collection, document)
+    end
+
+    @en "PutAll"
+    @fa "گذاشتن همه"
+    pub func PutAll(values: Vector<T>) throw:
+        if values.Len() == 0:
+            ret
+        end
+        mut all := Vector {} as Vector<str>
+        defer all.FreeAll()
+        each value in values:
+            all.Push(json.Marshal(value))
+        end
+        try _store_import(this.client, this.collection, this.key, all)
+    end
+
+    @en "Get"
+    @fa "دریافت"
+    pub func Get(id: K): T? throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        body := try _store_fetch(this.client, this.collection, text)
+        defer _store_drop(body)
+        if body.Len() == 0:
+            ret null
+        end
+        mut out := T {}
+        template := json.Marshal(out)
+        defer mem.Free(template as void*)
+        document := _store_typed(body, template)
+        defer mem.Free(document as void*)
+        try json.UnmarshalLenient(document, out)
+        ret out
+    end
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        body := try _store_fetch(this.client, this.collection, text)
+        found := body.Len() > 0
+        _store_drop(body)
+        ret found
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: K): bool throw:
+        text := "" + id
+        defer mem.Free(text as void*)
+        ret try _store_remove(this.client, this.collection, text)
+    end
+
+    @en "Search"
+    @fa "جستجو"
+    pub func Search(query: str, limit: int): Vector<T> throw:
+        if limit <= 0:
+            try _store_invalid("typesense: the limit must be over zero")
+        end
+        ret try this.SearchWith(SearchParams { q = query, per_page = limit })
+    end
+
+    @en "SearchWith"
+    @fa "جستجو با درخواست"
+    pub func SearchWith(request: SearchParams): Vector<T> throw:
+        hits := try _store_hits(this.client, this.collection, this.query_by, request)
+        defer hits.FreeAll()
+        blank := T {}
+        template := json.Marshal(blank)
+        defer mem.Free(template as void*)
+        mut out := Vector {} as Vector<T>
+        each hit in hits:
+            document := _store_typed(hit, template)
+            mut value := T {}
+            try json.UnmarshalLenient(document, value)
+            mem.Free(document as void*)
+            out.Push(value)
+        end
+        ret out
+    end
+end
+
+func _store_drop(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _store_invalid(message: str) throw:
+    throw core.Error.New(ErrorKind.InvalidArgument, message)
+end
+
+func _store_collection(collection: str) throw:
+    if collection.Len() == 0 or collection == "." or collection == "..":
+        try _store_invalid("typesense: the collection name must not be empty, '.' or '..'")
+    end
+end
+
+func _store_id(id: str) throw:
+    reserved := id == "export" or id == "import" or id == "search"
+    if id.Len() == 0 or id == "." or id == ".." or reserved:
+        try _store_invalid("typesense: the id is empty or is a word of the documents API")
+    end
+end
+
+func _store_span(document: str, name: str, from &: int, till &: int): bool:
+    l := str.ByteLen(document)
+    bytes := (document as void*) as u8*
+    mut p := _ws(document, 0)
+    if p >= l or bytes[p] as int != 123:
+        ret false
+    end
+    p = _ws(document, p + 1)
+    until p < l:
+        if bytes[p] as int != 34:
+            ret false
+        end
+        ke := _value_end(document, p)
+        if ke <= p:
+            ret false
+        end
+        member := str.ByteSub(document, p, ke - p)
+        found := json.Unquote(member)
+        wanted := found == name
+        mem.Free(member as void*)
+        mem.Free(found as void*)
+        p = _ws(document, ke)
+        if p >= l or bytes[p] as int != 58:
+            ret false
+        end
+        vs := _ws(document, p + 1)
+        mut ve := _value_end(document, vs)
+        if ve <= vs:
+            ret false
+        end
+        until ve > vs and bytes[ve - 1] as int <= 32:
+            ve--
+        end
+        if wanted:
+            from = vs
+            till = ve
+            ret true
+        end
+        p = _ws(document, ve)
+        if p >= l or bytes[p] as int != 44:
+            ret false
+        end
+        p = _ws(document, p + 1)
+    end
+    ret false
+end
+
+func _store_splice(document: str, from: int, till: int, value: str): str:
+    head := str.ByteSub(document, 0, from)
+    tail := str.ByteSub(document, till, str.ByteLen(document) - till)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, value)
+    str.BufAppend(sb, tail)
+    mem.Free(head as void*)
+    mem.Free(tail as void*)
+    ret str.BufStr(sb)
+end
+
+func _store_prefix(document: str, literal: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "{\"id\":")
+    str.BufAppend(sb, literal)
+    if str.ByteLen(document) > 2:
+        str.BufAppendChar(sb, 44)
+    end
+    bytes := (document as void*) as u8*
+    repeat 1 to str.ByteLen(document) - 1 in i:
+        str.BufAppendChar(sb, bytes[i] as int)
+    end
+    ret str.BufStr(sb)
+end
+
+func _store_holds(document: str, from: int, till: int, id: str): bool:
+    raw := str.ByteSub(document, from, till - from)
+    found := json.Unquote(raw)
+    same := found == id
+    mem.Free(raw as void*)
+    mem.Free(found as void*)
+    ret same
+end
+
+func _store_differs(name: str, id: str) throw:
+    message := "typesense: the '" + name + "' field of the value is not the id " + id
+    throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+end
+
+func _store_document(document: str, key: str, id: str): str throw:
+    defer mem.Free(document as void*)
+    try _store_id(id)
+    mut from := 0
+    mut till := 0
+    if key != "id" and _store_span(document, key, from, till):
+        if not _store_holds(document, from, till, id):
+            try _store_differs(key, id)
+        end
+    end
+    literal := json.Str(id)
+    defer mem.Free(literal as void*)
+    if not _store_span(document, "id", from, till):
+        ret _store_prefix(document, literal)
+    end
+    if not _store_holds(document, from, till, id):
+        try _store_differs("id", id)
+    end
+    ret _store_splice(document, from, till, literal)
+end
+
+func _store_keyed(document: str, key: str): str throw:
+    mut from := 0
+    mut till := 0
+    if not _store_span(document, key, from, till):
+        message := "typesense: the value has no '" + key + "' field"
+        throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+    end
+    raw := str.ByteSub(document, from, till - from)
+    defer mem.Free(raw as void*)
+    id := json.Unquote(raw)
+    defer mem.Free(id as void*)
+    ret try _store_document(str.Clone(document), key, id)
+end
+
+func _store_number(text: str): bool:
+    l := str.ByteLen(text)
+    bytes := (text as void*) as u8*
+    mut i := 0
+    if l > 0 and bytes[0] as int == 45:
+        i = 1
+    end
+    if i >= l:
+        ret false
+    end
+    until i < l:
+        c := bytes[i] as int
+        if c < 48 or c > 57:
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func _store_typed(document: str, template: str): str:
+    mut from := 0
+    mut till := 0
+    if not _store_span(template, "id", from, till):
+        ret str.Clone(document)
+    end
+    bytes := (template as void*) as u8*
+    first := bytes[from] as int
+    if first != 45 and (first < 48 or first > 57):
+        ret str.Clone(document)
+    end
+    if not _store_span(document, "id", from, till):
+        ret str.Clone(document)
+    end
+    raw := str.ByteSub(document, from, till - from)
+    defer mem.Free(raw as void*)
+    id := json.Unquote(raw)
+    defer mem.Free(id as void*)
+    if not _store_number(id):
+        ret str.Clone(document)
+    end
+    ret _store_splice(document, from, till, id)
+end
+
+func _store_release(err: Error):
+    if err.status > 0:
+        _store_drop(err.message)
+    end
+end
+
+func _store_failure(err: Error) throw:
+    mut kind := ErrorKind.Other
+    if err.kind == KIND_NETWORK:
+        kind = ErrorKind.Io
+    else err.kind == KIND_INVALID or err.status == 400 or err.status == 422:
+        kind = ErrorKind.InvalidArgument
+    else err.status == 401 or err.status == 403:
+        kind = ErrorKind.PermissionDenied
+    else err.status == 404:
+        kind = ErrorKind.NotFound
+    else err.status == 409:
+        kind = ErrorKind.AlreadyExists
+    else err.status == 503:
+        kind = ErrorKind.Unavailable
+    end
+    message := "typesense: " + err.message
+    _store_release(err)
+    throw core.Error.New(kind, message).OwnMessage()
+end
+
+func _store_path(collection: str, rest: str, id: str, tail: str): str:
+    name := _esc(collection)
+    defer mem.Free(name as void*)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "/collections/")
+    str.BufAppend(sb, name)
+    str.BufAppend(sb, rest)
+    if id.Len() > 0:
+        segment := _esc(id)
+        str.BufAppend(sb, segment)
+        mem.Free(segment as void*)
+    end
+    str.BufAppend(sb, tail)
+    ret str.BufStr(sb)
+end
+
+func _store_upsert(c: Client, collection: str, document: str) throw:
+    try _store_collection(collection)
+    path := _store_path(collection, "/documents", "", "?action=upsert")
+    defer mem.Free(path as void*)
+    mut err := Error {}
+    answer := _call(c, "POST", path, document, err)
+    defer _store_drop(answer)
+    if not _ts_ok(err):
+        try _store_failure(err)
+    end
+end
+
+func _store_line(out &: str.StringBuilder, key: str, document: str) throw:
+    keyed := try _store_keyed(document, key)
+    line := json.Minify(keyed)
+    if str.BufLen(out) > 0:
+        str.BufAppendChar(out, 10)
+    end
+    str.BufAppend(out, line)
+    mem.Free(keyed as void*)
+    mem.Free(line as void*)
+end
+
+func _store_report(answer: str) throw:
+    mut lines := answer.Split("\n")
+    defer lines.FreeAll()
+    each line in lines:
+        if line.Len() == 0:
+            continue
+        end
+        success := json.GetRaw(line, "success")
+        good := success == "true"
+        mem.Free(success as void*)
+        if not good:
+            reason := json.Get(line, "error")
+            message := "typesense: a document was refused: " + reason
+            mem.Free(reason as void*)
+            throw core.Error.New(ErrorKind.InvalidArgument, message).OwnMessage()
+        end
+    end
+end
+
+func _store_import(c: Client, collection: str, key: str, documents: Vector<str>) throw:
+    try _store_collection(collection)
+    mut lines := str.NewBuilder()
+    defer str.BufFree(lines)
+    each document in documents:
+        try _store_line(lines, key, document)
+    end
+    body := str.BufStr(lines)
+    defer mem.Free(body as void*)
+    path := _store_path(collection, "/documents/import", "", "?action=upsert")
+    defer mem.Free(path as void*)
+    mut err := Error {}
+    answer := _send(c, "POST", path, "text/plain", body, err)
+    defer _store_drop(answer)
+    if not _ts_ok(err):
+        try _store_failure(err)
+    end
+    try _store_report(answer)
+end
+
+func _store_absent(err: Error): bool:
+    ret err.status == 404 and str.StartsWith(err.message, "Could not find a document")
+end
+
+func _store_document_call(c: Client, method: str, collection: str, id: str): str throw:
+    try _store_collection(collection)
+    try _store_id(id)
+    path := _store_path(collection, "/documents/", id, "")
+    defer mem.Free(path as void*)
+    mut err := Error {}
+    answer := _call(c, method, path, "", err)
+    if _store_absent(err):
+        _store_release(err)
+        ret ""
+    end
+    if not _ts_ok(err):
+        try _store_failure(err)
+    end
+    ret answer
+end
+
+func _store_fetch(c: Client, collection: str, id: str): str throw:
+    ret try _store_document_call(c, "GET", collection, id)
+end
+
+func _store_remove(c: Client, collection: str, id: str): bool throw:
+    answer := try _store_document_call(c, "DELETE", collection, id)
+    removed := answer.Len() > 0
+    _store_drop(answer)
+    ret removed
+end
+
+func _store_hits(c: Client, collection: str, query_by: str, request: SearchParams): Vector<str> throw:
+    try _store_collection(collection)
+    mut params := request
+    if params.query_by.Len() == 0:
+        params.query_by = query_by
+    end
+    if params.query_by.Len() == 0 and params.preset.Len() == 0 and params.vector_query.Len() == 0:
+        try _store_invalid("typesense: set query_by to the fields to search")
+    end
+    if params.group_by.Len() > 0:
+        try _store_invalid("typesense: a store search cannot group")
+    end
+    if params.q.Len() == 0:
+        params.q = "*"
+    end
+    mut err := Error {}
+    body := _search_get(c, collection, params, err)
+    defer _store_drop(body)
+    if not _ts_ok(err):
+        try _store_failure(err)
+    end
+    cut := json.GetRaw(body, "search_cutoff")
+    partial := cut == "true"
+    mem.Free(cut as void*)
+    if partial:
+        throw core.Error.New(ErrorKind.Unavailable, "typesense: the search was not complete")
+    end
+    raw := json.GetRaw(body, "hits")
+    defer mem.Free(raw as void*)
+    mut hits := json.Items(raw)
+    defer hits.FreeAll()
+    mut out := Vector {} as Vector<str>
+    each hit in hits:
+        out.Push(json.GetRaw(hit, "document"))
+    end
+    ret out
+end
+
+@en "NewStore"
+@fa "انبار تازه"
+pub func NewStore<K, T>(c: Client, collection: str): Store<K, T>:
+    store := Store { client = c, collection = collection } as Store<K, T>
+    ret store
+end

@@ -444,6 +444,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
   unless the ordinary ownership checks find the leak;
 - the new key and the replaced value of a second `Put()` with the same key, in a map that the
   program frees itself with `FreeAll()`;
+- text from the few `std` functions that hand out text the compiler cannot follow, such as the
+  strings inside a value from `json.Decode`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and

@@ -24,6 +24,7 @@ const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAl
 const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
 mut g_sf_refs := Vector {} as Vector<str>
+mut g_sf_ptrs := Vector {} as Vector<str>
 mut g_sf_structs := Vector {} as Vector<int>
 mut g_sf_fields := HashMap {} as HashMap<str, int>
 
@@ -1405,6 +1406,47 @@ func sf_calls_method_on(a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
+// Collects the names whose text a kept pointer can change: 'p := src as u8*'.
+func sf_ptr_names(a &: at.Ast, nid: int, given: bool, out &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_CAST and not given and str.EndsWith(n.type_str, "*"):
+        name := sf_root_name(a, n.a)
+        if str.Len(name) > 0:
+            out.Push(name)
+        end
+    end
+    sf_ptr_names(a, n.a, false, out)
+    sf_ptr_names(a, n.b, false, out)
+    sf_ptr_names(a, n.c, false, out)
+    sf_ptr_names(a, n.d, false, out)
+    repeat at.ChildCount(a, nid) in i:
+        sf_ptr_names(a, at.Child(a, nid, i), n.kind == at.AST_CALL, out)
+    end
+end
+
+// False when 't' can change the text of 'x' through a pointer to it.
+func sf_no_pointer(a &: at.Ast, x: int, t: int): bool:
+    name := sf_root_name(a, x)
+    each p in g_sf_ptrs:
+        if str.Equals(p, name):
+            ret false
+        end
+    end
+    mut casts := Vector {} as Vector<int>
+    su_collect_kind(a, t, at.AST_CAST, casts)
+    mut ok := true
+    each c in casts:
+        if str.EndsWith(at.At(a, c).type_str, "*") and str.Equals(sf_root_name(a, at.At(a, c).a), name):
+            ok = false
+        end
+    end
+    casts.Free()
+    ret ok
+end
+
 func sf_stable_read(a &: at.Ast, x: int, t: int): bool:
     if t == 0:
         ret true
@@ -1425,7 +1467,7 @@ func sf_stable_read(a &: at.Ast, x: int, t: int): bool:
             ret false
         end
     end
-    ret not sf_calls_method_on(a, t, name)
+    ret not sf_calls_method_on(a, t, name) and sf_no_pointer(a, x, t)
 end
 
 func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int, t: int): bool:
@@ -6632,6 +6674,8 @@ end
 
 func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     g_sf_refs.Clear()
+    g_sf_ptrs.Clear()
+    sf_ptr_names(a, body, false, g_sf_ptrs)
     repeat at.ChildCount(a, owner) in p:
         pc := at.Child(a, owner, p)
         if pc != 0 and at.KindOf(a, pc) == at.AST_PARAM and at.At(a, pc).is_ref:

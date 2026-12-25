@@ -353,7 +353,10 @@ through its own methods, or passed to functions that do not keep it. As soon as 
 frees, returns, stores, copies or replaces it, or passes it to a function that frees a part of
 it, the compiler adds nothing and the usual rules hold: free it on every path, or it is E496.
 
-The same goes when the struct also owns something else, such as a list of texts or of lists,
+A field may not have a global list as its default value: every struct that leaves the field out
+would share that list, and freeing one would free it for all. Such a literal is E491.
+
+Nothing is freed either when the struct also owns something else, such as a list of texts or of lists,
 when a lambda captures it, and in the condition of a loop or an `else`.
 
 A function may give back what it gets, as it came or inside a new struct. When every `ret` does

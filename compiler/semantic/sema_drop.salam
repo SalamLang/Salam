@@ -60,6 +60,10 @@ func ds_parts(s &: Sema, a &: at.Ast, ts: str, depth: int): str:
         end
         name := sym_at(s, f).name
         fts := co.Share(type_to_string(s, sym_at(s, f).ty) + "")
+        if sym_at(s, f).decl != 0 and ds_default_lent(s, a, at.At(a, sym_at(s, f).decl).a, 0):
+            out = "?"
+            break
+        end
         if vf_scalar(s, fts) or str.Equals(fts, "str") and not std:
             continue
         end
@@ -85,6 +89,55 @@ func ds_parts(s &: Sema, a &: at.Ast, ts: str, depth: int): str:
     end
     g_ds_parts.Put(co.Share(ts + ""), co.Share(out + ""))
     ret out
+end
+
+// The default value of a field is, or holds, memory that a global owns.
+func ds_default_lent(s &: Sema, a &: at.Ast, e: int, depth: int): bool:
+    if e == 0 or depth > 6:
+        ret e != 0
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_CAST:
+        ret ds_default_lent(s, a, n.a, depth + 1)
+    end
+    if n.kind == at.AST_TERNARY:
+        ret ds_default_lent(s, a, n.b, depth + 1) or ds_default_lent(s, a, n.c, depth + 1)
+    end
+    if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER or n.kind == at.AST_INDEX:
+        ret ow_is_container(n.type_str) or dy_is(n.type_str) or
+            (not vf_scalar(s, n.type_str) and str.Len(vl_type_paths(s, a, n.type_str)) > 0)
+    end
+    if n.kind != at.AST_STRUCT_LIT:
+        ret false
+    end
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        if f != 0 and ds_default_lent(s, a, at.At(a, f).a, depth + 1):
+            ret true
+        end
+    end
+    ret ds_omits_lent(s, a, e, depth + 1)
+end
+
+// The literal leaves out a field whose default is memory that a global owns.
+func ds_omits_lent(s &: Sema, a &: at.Ast, lit: int, depth: int): bool:
+    sym := ow_is_container(at.At(a, lit).type_str) ? 0 : vl_struct_sym(s, at.At(a, lit).type_str)
+    decl := sym == 0 ? 0 : sym_at(s, sym).decl
+    repeat decl == 0 ? 0 : at.ChildCount(a, decl) in i:
+        c := at.Child(a, decl, i)
+        if c == 0 or at.KindOf(a, c) != at.AST_FIELD or at.At(a, c).a == 0:
+            continue
+        end
+        mut given := false
+        repeat at.ChildCount(a, lit) in j:
+            f := at.Child(a, lit, j)
+            given = given or f != 0 and str.Equals(at.At(a, f).name, at.At(a, c).name)
+        end
+        if not given and ds_default_lent(s, a, at.At(a, c).a, depth):
+            ret true
+        end
+    end
+    ret false
 end
 
 func ds_owns(s &: Sema, a &: at.Ast, ts: str): bool:
@@ -306,38 +359,66 @@ func ds_part_back(s &: Sema, v &: Vf, a &: at.Ast, call: int, slot: int): bool:
     ret su_arg_effect(s, a, call, slot) == SU_READ or su_arg_ret_only(s, call, slot) or ds_only_result(s, a, d, slot)
 end
 
-// Whatever the function keeps of this parameter goes into a local or into the
-// result, and never into another parameter, 'this' or a global.
+// Whatever the function keeps of this parameter goes into the result, and never
+// into another parameter, 'this' or a global, also not through a local.
 func ds_only_result(s &: Sema, a &: at.Ast, d: int, slot: int): bool:
     if slot < 1 or slot > at.ChildCount(a, d):
         ret false
     end
-    name := at.At(a, at.Child(a, d, slot - 1)).name
     mut w := Vf {}
     w.fnid = d
     w.body = at.At(a, d).a
     vf_index(w, a, w.body, 0, 0)
-    mut ok := true
-    each n in w.order:
-        if not ok or at.KindOf(a, n) != at.AST_IDENTIFIER or not str.Equals(at.At(a, n).name, name):
-            continue
-        end
-        p := vf_parent(w, n)
-        k := at.KindOf(a, p)
-        if k == at.AST_ASSIGN and at.At(a, p).b == n:
-            base := co.Share(vf_path_head(vf_path(a, at.At(a, p).a)))
-            ok = str.Len(base) > 0 and vf_decl_of(w, a, base, p) != 0
-        else k == at.AST_CALL and at.At(a, p).a != n:
-            repeat at.ChildCount(a, p) in i:
-                ok = ok and (at.Child(a, p, i) != n or su_arg_effect(s, a, p, i + 1) == SU_READ)
-            end
-        else:
-            ok = k == at.AST_FIELD_INIT or k == at.AST_RETURN or k == at.AST_MEMBER or k == at.AST_INDEX or
-                k == at.AST_EACH
-        end
-    end
+    ok := ds_stays(s, w, a, at.At(a, at.Child(a, d, slot - 1)).name, 0)
     vf_free(w)
     ret ok
+end
+
+func ds_stays(s &: Sema, w &: Vf, a &: at.Ast, name: str, depth: int): bool:
+    if str.Len(name) == 0 or depth > 4:
+        ret false
+    end
+    each n in w.order:
+        if at.KindOf(a, n) == at.AST_IDENTIFIER and str.Equals(at.At(a, n).name, name) and
+            not ds_use_stays(s, w, a, n, depth):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ds_use_stays(s &: Sema, w &: Vf, a &: at.Ast, use: int, depth: int): bool:
+    mut n := use
+    mut p := vf_parent(w, n)
+    until p != 0 and (at.KindOf(a, p) == at.AST_MEMBER or at.KindOf(a, p) == at.AST_INDEX) and at.At(a, p).a == n:
+        n = p
+        p = vf_parent(w, n)
+    end
+    if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a == n or vf_scalar(s, at.At(a, n).type_str):
+        ret true
+    end
+    until p != 0 and (at.KindOf(a, p) == at.AST_FIELD_INIT or at.KindOf(a, p) == at.AST_STRUCT_LIT or
+        at.KindOf(a, p) == at.AST_CAST):
+        n = p
+        p = vf_parent(w, n)
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_VAR_DECL:
+        ret ds_stays(s, w, a, at.At(a, p).name, depth + 1)
+    end
+    if k == at.AST_ASSIGN and at.At(a, p).b == n:
+        base := co.Share(vf_path_head(vf_path(a, at.At(a, p).a)))
+        ret str.Len(base) > 0 and vf_decl_of(w, a, base, p) != 0 and ds_stays(s, w, a, base, depth + 1)
+    end
+    if k != at.AST_CALL:
+        ret k == at.AST_ASSIGN or k == at.AST_RETURN or k == at.AST_EACH
+    end
+    repeat at.ChildCount(a, p) in i:
+        if at.Child(a, p, i) == n and su_arg_effect(s, a, p, i + 1) != SU_READ:
+            ret false
+        end
+    end
+    ret true
 end
 
 // The call builds the struct, and shares nothing with its arguments.
@@ -620,7 +701,7 @@ func ds_place(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, call: in
     end
     repeat at.ChildCount(a, call) in i:
         e := at.Child(a, call, i)
-        if ds_made(s, a, e) and ds_lent(s, a, call, i + 1, e) and sf_tmp_valid(s, a, pm, st, e):
+        if ds_new(s, a, e, 0) and ds_lent(s, a, call, i + 1, e) and sf_tmp_valid(s, a, pm, st, e):
             ret i
         end
     end

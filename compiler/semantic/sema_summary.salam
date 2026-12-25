@@ -236,10 +236,17 @@ func su_counts(a &: at.Ast, call: int): bool:
         str.Equals(at.At(a, callee).name, "hash"))
 end
 
+// A method that the compiler has built in for texts only reads its arguments.
+func su_text_method(a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    ret callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and at.At(a, callee).a != 0 and
+        str.Equals(at.At(a, at.At(a, callee).a).type_str, "str")
+end
+
 func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     d := su_call_decl(s, call)
     if d == 0:
-        ret su_counts(a, call) or fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
+        ret su_counts(a, call) or su_text_method(a, call) or fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
     end
     fi := su_fn_idx(s, d)
     if fi < 0:
@@ -1263,7 +1270,7 @@ func sf_fresh_str_method(key: str): bool:
         key, "upper"
     ) or str.Equals(key, "lower") or str.Equals(
         key, "repeat"
-    ) or str.Equals(key, "__piece")
+    ) or str.Equals(key, "__piece") or str.Equals(key, "char_at") or str.Equals(key, "char_substr")
 end
 
 func su_fields_has(list: str, name: str): bool:
@@ -1451,7 +1458,7 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
         ret su_call_fresh(s, a, e)
     end
     if k == at.AST_MATCH:
-        ret su_unwrap_fresh(s, a, body, e)
+        ret su_unwrap_fresh(s, a, body, e) or (g_sm_strict != 0 and su_match_fresh(s, a, pm, body, e, depth + 1))
     end
     if k == at.AST_TERNARY:
         ret su_fresh_expr(
@@ -1462,6 +1469,20 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
         ret su_local_fresh(s, a, pm, body, e, depth + 1)
     end
     ret false
+end
+
+// Every arm of the 'match' makes a new text.
+func su_match_fresh(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int): bool:
+    if at.At(a, m).synthetic or not at.At(a, m).match_is_expr or not str.Equals(at.At(a, m).type_str, "str"):
+        ret false
+    end
+    mut ys := Vector {} as Vector<int>
+    mut ok := sf_match_yields(a, m, ys)
+    each y in ys:
+        ok = ok and su_fresh_expr(s, a, pm, body, at.At(a, y).a, depth)
+    end
+    ys.Free()
+    ret ok
 end
 
 func su_in_scope(a &: at.Ast, pm &: HashMap<int, int>, decl: int, r: int): bool:
@@ -1513,6 +1534,12 @@ func su_decl_near(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int): int:
     ret near
 end
 
+// A text freed on one path is still new where another path returns it: a use
+// after the free is an error of its own.
+func su_free_apart(a &: at.Ast, r: int, c: int): bool:
+    ret g_sm_strict != 0 and c == SU_FREE and str.Equals(at.At(a, r).type_str, "str")
+end
+
 func su_local_fresh(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, used: int, depth: int
 ): bool:
@@ -1547,6 +1574,9 @@ func su_local_fresh(
         end
         if c == SU_KEEP and su_ok_payload(a, pm, r):
             c = SU_RET
+        end
+        if su_free_apart(a, r, c):
+            continue
         end
         if c == SU_READ or c == SU_RET:
             p := su_parent(pm, r)
@@ -1602,7 +1632,8 @@ func su_grown_local(
     each r in refs:
         c := su_classify(s, a, pm, r)
         if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r) or
-            not (c == SU_READ or c == SU_RET or (c == SU_KEEP and su_ok_payload(a, pm, r))):
+            not (c == SU_READ or c == SU_RET or su_free_apart(a, r, c) or
+            (c == SU_KEEP and su_ok_payload(a, pm, r))):
             ok = false
             break
         end
@@ -1646,7 +1677,7 @@ end
 
 func su_copies_all(s &: Sema, fnid: int): bool:
     fi := su_fn_idx(s, fnid)
-    ret g_sm_strict != 0 and fi >= 0 and not of_std(s.own_file.Get(fi))
+    ret g_sm_strict != 0 and fi >= 0
 end
 
 func su_lit_empty(a &: at.Ast, e: int): bool:

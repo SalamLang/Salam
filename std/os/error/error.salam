@@ -15,6 +15,7 @@
 @fa "خطا"
 package error
 
+import mem
 import str
 
 if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
@@ -24,6 +25,8 @@ if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
     extern:
         func pthread_self(): usize
     end
+else SALAM_OS_WINDOWS:
+    import sync
 end
 
 @en "None"
@@ -66,6 +69,9 @@ if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
     not SALAM_FREESTANDING:
     mut _mu := sync.NewMutex()
     mut _by_thread := HashMap {} as HashMap<i64, OSError>
+else SALAM_OS_WINDOWS:
+    mut _mu := sync.NewMutex()
+    mut _only := OSError {}
 else:
     mut _only := OSError {}
 end
@@ -90,28 +96,68 @@ pub struct OSError:
     pub system_code: int = 0
 end
 
+func _drop(e: OSError):
+    if e.message.Len() > 0: mem.Free(e.message as void*) end
+    if e.operation.Len() > 0: mem.Free(e.operation as void*) end
+    if e.path.Len() > 0: mem.Free(e.path as void*) end
+end
+
+func _copied(e: OSError): OSError:
+    ret OSError {
+        code = e.code,
+        message = e.message.Len() == 0 ? "" : str.Clone(e.message),
+        operation = e.operation.Len() == 0 ? "" : str.Clone(e.operation),
+        path = e.path.Len() == 0 ? "" : str.Clone(e.path),
+        system_code = e.system_code
+    }
+end
+
 if not SALAM_ARCH_WASM and not SALAM_OS_WINDOWS and not defined(SALAM_JS) and
     not SALAM_FREESTANDING:
+    func _hold(): sync.Lock(_mu) end
+
+    func _release(): sync.Unlock(_mu) end
+
     func _tid(): i64: ret pthread_self() as i64 end
 
-    func _store(e: OSError):
-        sync.Lock(_mu)
-        _by_thread.Put(_tid(), e)
-        sync.Unlock(_mu)
-    end
+    func _place(e: OSError): _by_thread.Put(_tid(), e) end
 
-    func _load(): OSError:
-        mut e := OSError {}
-        sync.Lock(_mu)
+    func _here(): OSError:
         id := _tid()
-        if _by_thread.Has(id): e = _by_thread.Get(id) end
-        sync.Unlock(_mu)
-        ret e
+        if _by_thread.Has(id): ret _by_thread.Get(id) end
+        ret OSError {}
     end
-else:
-    func _store(e: OSError): _only = e end
+else SALAM_OS_WINDOWS:
+    func _hold(): sync.Lock(_mu) end
 
-    func _load(): OSError: ret _only end
+    func _release(): sync.Unlock(_mu) end
+
+    func _place(e: OSError): _only = e end
+
+    func _here(): OSError: ret _only end
+else:
+    func _hold(): end
+
+    func _release(): end
+
+    func _place(e: OSError): _only = e end
+
+    func _here(): OSError: ret _only end
+end
+
+func _store(e: OSError):
+    mine := _copied(e)
+    _hold()
+    _drop(_here())
+    _place(mine)
+    _release()
+end
+
+func _load(): OSError:
+    _hold()
+    e := _here()
+    _release()
+    ret e
 end
 
 @en "Set"
@@ -137,7 +183,10 @@ end
 @en "Last"
 @fa "آخرین خطا"
 pub func Last(): OSError:
-    ret _load()
+    _hold()
+    e := _copied(_here())
+    _release()
+    ret e
 end
 
 @en "LastCode"
@@ -146,7 +195,12 @@ pub func LastCode(): int: ret _load().code end
 
 @en "LastMessage"
 @fa "پیام آخرین خطا"
-pub func LastMessage(): str: ret _load().message end
+pub func LastMessage(): str:
+    _hold()
+    text := str.Clone(_here().message)
+    _release()
+    ret text
+end
 
 @en "HasError"
 @fa "خطا دارد"
@@ -154,11 +208,21 @@ pub func HasError(): bool: ret _load().code != None end
 
 @en "LastOperation"
 @fa "عملیات آخرین خطا"
-pub func LastOperation(): str: ret _load().operation end
+pub func LastOperation(): str:
+    _hold()
+    text := str.Clone(_here().operation)
+    _release()
+    ret text
+end
 
 @en "LastPath"
 @fa "مسیر آخرین خطا"
-pub func LastPath(): str: ret _load().path end
+pub func LastPath(): str:
+    _hold()
+    text := str.Clone(_here().path)
+    _release()
+    ret text
+end
 
 @en "LastSystemCode"
 @fa "کد سیستمی آخرین خطا"
@@ -183,19 +247,19 @@ end
 @en "Format"
 @fa "قالب‌بندی خطا"
 pub func Format(e: OSError): str:
-    if e.code == None: ret "ok" end
-    mut out := Name(e.code)
+    if e.code == None: ret str.Clone("ok") end
+    mut out := str.Clone(Name(e.code))
     if str.Len(e.message) > 0:
-        out = out.Concat(": ").Concat(e.message)
+        out += ": " + e.message
     end
     if str.Len(e.operation) > 0:
-        out = out.Concat(" [op=").Concat(e.operation).Concat("]")
+        out += " [op=" + e.operation + "]"
     end
     if str.Len(e.path) > 0:
-        out = out.Concat(" [path=").Concat(e.path).Concat("]")
+        out += " [path=" + e.path + "]"
     end
     if e.system_code != 0:
-        out = out.Concat(" [sys=").Concat(str.FromInt(e.system_code as i64)).Concat("]")
+        out += " [sys=" + e.system_code + "]"
     end
     ret out
 end
@@ -203,5 +267,8 @@ end
 @en "DescribeLast"
 @fa "توصیف آخرین خطا"
 pub func DescribeLast(): str:
-    ret Format(Last())
+    _hold()
+    text := Format(_here())
+    _release()
+    ret text
 end

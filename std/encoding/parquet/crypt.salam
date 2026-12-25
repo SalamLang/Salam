@@ -1,0 +1,302 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import tls
+import crypto
+import compress
+
+const _M_FOOTER := 0
+const _M_META := 1
+const _M_PAGE := 2
+const _M_DICT := 3
+const _M_PAGE_HEAD := 4
+const _M_DICT_HEAD := 5
+const _M_BOUNDS := 6
+const _M_PLACES := 7
+const _M_BLOOM_HEAD := 8
+const _M_BLOOM := 9
+
+const _LOCK_EXTRA := 28
+const _LOCK_FRAME := 32
+
+struct _Crypt:
+    pub on: bool = false
+    pub key: u8* = null
+    pub size: int = 0
+    pub ctr: bool = false
+    pub prefix: compress.ByteBuf = compress.ByteBuf {}
+    pub label: compress.ByteBuf = compress.ByteBuf {}
+    pub asks: bool = false
+end
+
+struct _Spot:
+    pub kind: int = 0
+    pub group: int = 0
+    pub column: int = 0
+    pub page: int = 0
+end
+
+func _crypt_set(c &: _Crypt, key: Key): bool:
+    if key.data == null or (key.size != 16 and key.size != 32): ret false end
+    c.key = mem.MustAllocateZeroed(32 as u64) as u8*
+    mem.Copy(c.key as void*, key.data, key.size as u64)
+    c.size = key.size
+    compress.BufPushBytes(c.prefix, key.prefix as void*, str.Len(key.prefix))
+    c.on = true
+    ret true
+end
+
+func _crypt_free(c &: _Crypt):
+    if c.key != null:
+        mem.Set(c.key as void*, 0, 32 as u64)
+        mem.Free(c.key as void*)
+        c.key = null
+    end
+    compress.BufFree(c.prefix)
+    compress.BufFree(c.label)
+    c.on = false
+end
+
+func _put_short(b &: compress.ByteBuf, v: int):
+    compress.BufPush(b, v & 255)
+    compress.BufPush(b, (v >> 8) & 255)
+end
+
+func _spot_name(c &: _Crypt, at &: _Spot): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    compress.BufPushBuf(b, c.prefix)
+    compress.BufPushBuf(b, c.label)
+    compress.BufPush(b, at.kind)
+    if at.kind == _M_FOOTER: ret b end
+    _put_short(b, at.group)
+    _put_short(b, at.column)
+    if at.kind == _M_PAGE or at.kind == _M_PAGE_HEAD: _put_short(b, at.page) end
+    ret b
+end
+
+func _lock(c &: _Crypt, at &: _Spot, p: void*, n: int): compress.ByteBuf:
+    mut name := _spot_name(c, at)
+    defer compress.BufFree(name)
+    mut out := compress.NewByteBufCap(n + _LOCK_FRAME + 1)
+    _put_le(out, (n + _LOCK_EXTRA) as i64, 4)
+    crypto.RandomBytes(_add(out.data, 4), 12)
+    _ := tls.AesGcmSealRaw(
+        c.key as void*,
+        c.size,
+        _add(out.data, 4),
+        name.data,
+        name.len,
+        n > 0 ? p : out.data,
+        n,
+        _add(out.data, 16)
+    )
+    out.len = n + _LOCK_FRAME
+    ret out
+end
+
+func _wrong_key(): Error:
+    ret _fail(
+        ErrorKind.InvalidArgument, "the key is wrong or the file was changed", "parquet.key"
+    )
+end
+
+func _unlock(c &: _Crypt, at &: _Spot, p: u8*, from: i64, stop: i64, taken &: i64): compress.ByteBuf throw:
+    if from < 0 or stop - from < 4: throw _short() end
+    size := _u32(p, from)
+    plain := c.ctr and (at.kind == _M_PAGE or at.kind == _M_DICT)
+    extra := plain ? 12 : _LOCK_EXTRA
+    if size < extra as i64 or size > stop - from - 4 or size > 2147483000: throw _short() end
+    taken = size + 4
+    n := size as int - extra
+    nonce := _add(p as void*, from + 4)
+    body := _add(p as void*, from + 16)
+    mut out := compress.NewByteBufCap(n + 17)
+    if plain:
+        iv := mem.MustAllocateZeroed(16 as u64) as u8*
+        defer mem.Free(iv as void*)
+        mem.Copy(iv as void*, nonce, 12 as u64)
+        iv[15] = 1 as u8
+        ctx := tls.AesCtrNew(c.key as void*, c.size)
+        if n > 0: tls.AesCtrXor(ctx, iv as void*, body, out.data, n) end
+        tls.AesCtrFree(ctx)
+        out.len = n
+        ret out
+    end
+    mut name := _spot_name(c, at)
+    defer compress.BufFree(name)
+    if not tls.AesGcmOpenRaw(
+        c.key as void*, c.size, nonce, name.data, name.len, body, n + 16, out.data
+    ):
+        compress.BufFree(out)
+        throw _wrong_key()
+    end
+    out.len = n
+    ret out
+end
+
+func _read_way(r &: _Tr, kind: int, c &: _Crypt):
+    if kind != 12:
+        r.bad = true
+        ret
+    end
+    mut way := 0
+    mut sub := 0
+    until _tr_field(r, way, sub):
+        if sub != 12 or way < 1 or way > 2:
+            r.bad = true
+            ret
+        end
+        c.ctr = way == 2
+        mut id := 0
+        mut part := 0
+        until _tr_field(r, id, part):
+            if id == 1 or id == 2:
+                mut n := 0
+                p := _tr_view(r, part, n)
+                if r.bad: ret end
+                if id == 2:
+                    compress.BufReset(c.label)
+                    compress.BufPushBytes(c.label, p as void*, n)
+                else c.prefix.len == 0:
+                    compress.BufPushBytes(c.prefix, p as void*, n)
+                else:
+                    mut same := n == c.prefix.len
+                    have := c.prefix.data as u8*
+                    repeat same ? n : 0 in i: if have[i] != p[i]: same = false end end
+                    if not same: c.asks = true end
+                end
+            else id == 3:
+                if part == 1 and c.prefix.len == 0: c.asks = true end
+            else:
+                _tr_skip(r, part, 0)
+            end
+        end
+    end
+end
+
+func _need_prefix(c &: _Crypt) throw:
+    if c.asks:
+        throw _fail(
+            ErrorKind.InvalidArgument, "the file needs its own key prefix", "parquet.prefix"
+        )
+    end
+end
+
+func _open_footer(c &: _Crypt, p: u8*, n: i64): compress.ByteBuf throw:
+    mut r := _Tr { p = p, n = n }
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        if id == 1: _read_way(r, kind, c) else:
+            _tr_skip(r, kind, 0)
+        end
+    end
+    if r.bad: throw _corrupt("the footer is damaged") end
+    try _need_prefix(c)
+    mut taken := 0 as i64
+    mut at := _Spot {}
+    ret try _unlock(c, at, p, r.pos, n, taken)
+end
+
+func _check_footer(c &: _Crypt, p: u8*, n: i64) throw:
+    size := n as int - _LOCK_EXTRA
+    mut r := _Tr { p = p, n = n }
+    mut id := 0
+    mut kind := 0
+    mut found := false
+    until _tr_field(r, id, kind):
+        if id == 8:
+            _read_way(r, kind, c)
+            found = true
+        else:
+            _tr_skip(r, kind, 0)
+        end
+    end
+    if r.bad: throw _corrupt("the footer is damaged") end
+    if not found:
+        throw _fail(ErrorKind.InvalidArgument, "the file is not encrypted", "parquet.plain")
+    end
+    if r.pos > size as i64: throw _short() end
+    try _need_prefix(c)
+    mut at := _Spot {}
+    mut name := _spot_name(c, at)
+    defer compress.BufFree(name)
+    out := mem.MustAllocate((n + 1) as u64) as u8*
+    defer mem.Free(out as void*)
+    _ := tls.AesGcmSealRaw(
+        c.key as void*,
+        c.size,
+        _add(p as void*, size as i64),
+        name.data,
+        name.len,
+        p as void*,
+        size,
+        out as void*
+    )
+    mut diff := 0
+    repeat 16 in i:
+        diff |= (out[size + i] as int) ^ (p[size + 12 + i] as int)
+    end
+    if diff != 0: throw _wrong_key() end
+end
+
+func _set_key(w: _Writer*, key: Key):
+    if w[0].failed: ret end
+    if w[0].sealed or w[0].done or w[0].crypt.on:
+        _wrong(w, str.Clone("the key must be set once, before the first row"))
+        ret
+    end
+    if not _crypt_set(w[0].crypt, key):
+        _wrong(w, str.Clone("the key must have 16 or 32 bytes"))
+        ret
+    end
+    raw := mem.MustAllocateZeroed(16 as u64)
+    defer mem.Free(raw)
+    crypto.RandomBytes(raw, 16)
+    compress.BufPushBytes(w[0].crypt.label, raw, 16)
+end
+
+func _put_locked(w: _Writer*, kind: int, group: int, column: int, b &: compress.ByteBuf): int:
+    if not w[0].crypt.on:
+        _put(w, b.data, b.len)
+        ret b.len
+    end
+    mut at := _Spot {
+        kind = kind,
+        group = group,
+        column = column,
+        page = w[0].page
+    }
+    mut out := _lock(w[0].crypt, at, b.data, b.len)
+    size := out.len
+    _put(w, out.data, size)
+    compress.BufFree(out)
+    ret size
+end
+
+func _put_way(w: _Writer*):
+    mut t := _Tw {}
+    was := _tw_open(t, 1)
+    way := _tw_open(t, 1)
+    _tw_bytes(t, 2, w[0].crypt.label.data, w[0].crypt.label.len)
+    if w[0].crypt.prefix.len > 0: _tw_bool(t, 3, true) end
+    _tw_close(t, way)
+    _tw_close(t, was)
+    compress.BufPush(t.buf, 0)
+    _put(w, t.buf.data, t.buf.len)
+    compress.BufFree(t.buf)
+end

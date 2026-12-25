@@ -144,6 +144,12 @@ func _read_page_stats(r &: _Tr, kind: int, page &: _Page):
 end
 
 func _read_page_head(r &: _Tr): _Page throw:
+    page := try _read_head(r)
+    if page.stored > r.n - r.pos: throw _short() end
+    ret page
+end
+
+func _read_head(r &: _Tr): _Page throw:
     mut page := _Page {}
     mut id := 0
     mut kind := 0
@@ -180,7 +186,6 @@ func _read_page_head(r &: _Tr): _Page throw:
     if r.bad or page.stored < 0 or page.raw < 0 or page.raw > 2147483647:
         throw _corrupt("bad page header")
     end
-    if page.stored > r.n - r.pos: throw _short() end
     ret page
 end
 
@@ -537,30 +542,72 @@ func _data_page(
     _spread(c, base, count, present)
 end
 
-func _pages(c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64) throw:
+func _open_page(
+    f: _File*, chunk: _Chunk*, spot &: _Spot, r &: _Tr, first: bool, page &: _Page
+): compress.ByteBuf throw:
+    dict := first and chunk[0].dict_at > 0
+    mut taken := 0 as i64
+    mut head := compress.ByteBuf {}
+    defer compress.BufFree(head)
+    spot.kind = dict ? _M_DICT_HEAD : _M_PAGE_HEAD
+    head = try _unlock(f[0].crypt, spot, r.p, r.pos, r.n, taken)
+    r.pos += taken
+    mut own := _Tr { p = head.data as u8*, n = head.len as i64 }
+    page = try _read_head(own)
+    if page.stored > r.n - r.pos: throw _short() end
+    if (page.kind == 2) != dict: throw _corrupt("bad dictionary") end
+    if page.crc >= 0: try _check_sum(r.p, r.pos, page) end
+    spot.kind = dict ? _M_DICT : _M_PAGE
+    out := try _unlock(f[0].crypt, spot, r.p, r.pos, r.pos + page.stored, taken)
+    r.pos += page.stored
+    page.stored = out.len as i64
+    page.crc = -1
+    if not dict: spot.page++ end
+    ret out
+end
+
+func _check_sum(p: u8*, at: i64, page &: _Page) throw:
+    sum := compress.CRC32(_add(p as void*, at), page.stored as int)
+    if sum as i64 != page.crc: throw _corrupt("a page checksum does not match") end
+end
+
+func _pages(
+    f: _File*, c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64, whole: bool, spot &: _Spot
+) throw:
     mut dict := _Vals { kind = c[0].vals.kind }
     defer _vals_free(dict)
     mut seen := 0 as i64
     mut r := _Tr { p = p, n = size }
-    until seen < chunk[0].values:
+    until whole ? seen < chunk[0].values : r.pos < size:
         if r.pos >= size: throw _short() end
-        mut page := try _read_page_head(r)
-        at := r.pos
-        r.pos += page.stored
-        if page.crc >= 0:
-            sum := compress.CRC32(_add(p as void*, at), page.stored as int)
-            if sum as i64 != page.crc: throw _corrupt("a page checksum does not match") end
+        mut page := _Page {}
+        mut open := compress.ByteBuf {}
+        defer compress.BufFree(open)
+        mut src := p
+        mut at := 0 as i64
+        if chunk[0].locked:
+            open = try _open_page(f, chunk, spot, r, r.pos == 0, page)
+            src = open.data as u8*
+        else:
+            page = try _read_page_head(r)
+            at = r.pos
+            r.pos += page.stored
+            if page.crc >= 0: try _check_sum(p, at, page) end
         end
+        stop := at + page.stored
         if page.kind == 2:
             if dict.n > 0 or page.count < 0 or page.count > 2147483647: throw _corrupt("bad dictionary") end
             if page.encoding != _E_PLAIN and page.encoding != _E_PLAIN_DICT:
                 throw _corrupt("bad dictionary")
             end
             if chunk[0].codec == _C_NONE:
-                try _plain(n, c[0].unsigned, p, at, r.pos, page.count as int, dict)
+                try _plain(n, c[0].unsigned, src, at, stop, page.count as int, dict)
             else:
                 mut body := try _unpack(
-                    chunk[0].codec, _add(p as void*, at) as u8*, page.stored as int, page.raw as int
+                    chunk[0].codec,
+                    _add(src as void*, at) as u8*,
+                    page.stored as int,
+                    page.raw as int
                 )
                 defer compress.BufFree(body)
                 try _plain(
@@ -579,7 +626,7 @@ func _pages(c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64) throw:
                     "parquet.too_long"
                 )
             end
-            try _data_page(c, n, chunk[0].codec, page, p, at, dict)
+            try _data_page(c, n, chunk[0].codec, page, src, at, dict)
             seen += page.count
         end
     end
@@ -587,8 +634,7 @@ end
 
 func _read_chunk(f: _File*, c: _Col*, leaf: int, group: int) throw:
     n := _file_node(f, f[0].leaves[leaf])
-    slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
-    chunk := _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+    chunk := _file_chunk(f, group, leaf)
     if chunk[0].outside:
         throw _fail(
             ErrorKind.Unsupported, "the column is stored in another file", "parquet.external"
@@ -602,25 +648,29 @@ func _read_chunk(f: _File*, c: _Col*, leaf: int, group: int) throw:
         if f[0].group_rows[group] != 0: throw _corrupt("the column has too few rows") end
         ret
     end
-    mut at := chunk[0].data_at
-    if chunk[0].dict_at > 0 and chunk[0].dict_at < at: at = chunk[0].dict_at end
+    at := _chunk_start(chunk)
     size := chunk[0].stored
     if size <= 0 or at < 4 or at > f[0].size - size: throw _short() end
     buf := mem.MustAllocateZeroed((size + 1) as u64) as u8*
     defer mem.Free(buf as void*)
     try _read_at(f, at, buf as void*, size)
     base := c[0].vals.n
-    try _pages(c, n, chunk, buf, size)
+    mut spot := _Spot { group = group, column = leaf }
+    try _pages(f, c, n, chunk, buf, size, true, spot)
+    try _count_rows(c, base, f[0].group_rows[group])
+end
+
+func _count_rows(c: _Col*, base: int, want: i64) throw:
     mut rows := c[0].vals.n - base
     if c[0].max_rep > 0:
         reps := c[0].reps.data as u8*
-        if reps[base] != 0 as u8: throw _corrupt("a row group starts inside a row") end
+        if rows == 0 or reps[base] != 0 as u8: throw _corrupt("a row group starts inside a row") end
         rows = 0
         repeat base to c[0].vals.n - 1 in i:
             if reps[i] == 0 as u8: rows++ end
         end
     end
-    if rows as i64 != f[0].group_rows[group]: throw _corrupt("the column has the wrong number of rows") end
+    if rows as i64 != want: throw _corrupt("the column has the wrong number of rows") end
     c[0].rows += rows
 end
 
@@ -634,7 +684,7 @@ func _list_def(f: _File*, leaf: int): int:
     ret out
 end
 
-func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
+func _new_column(f: _File*, leaf: int): _Col*:
     at := f[0].leaves[leaf]
     n := _file_node(f, at)
     c := mem.MustAllocateZeroed(size(_Col)) as _Col*
@@ -647,11 +697,26 @@ func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
     c[0].max_def = n[0].max_def
     c[0].max_rep = n[0].max_rep
     c[0].list_def = _list_def(f, at)
-    if kind == Type.Float or kind == Type.Double or kind == Type.Float16:
-        c[0].vals.kind = _K_DOUBLES
-    else n[0].phys == _P_BYTES or n[0].phys == _P_FIXED:
-        c[0].vals.kind = _K_BYTES
+    c[0].vals.kind = _vals_kind(n)
+    ret c
+end
+
+func _mark_rows(c: _Col*):
+    if c[0].max_rep == 0: ret end
+    c[0].starts = mem.MustAllocateZeroed(((c[0].rows as i64) * 4 + 4) as u64) as int*
+    reps := c[0].reps.data as u8*
+    mut row := 0
+    repeat c[0].vals.n in i:
+        if reps[i] == 0 as u8:
+            c[0].starts[row] = i
+            row++
+        end
     end
+    c[0].starts[row] = c[0].vals.n
+end
+
+func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
+    c := _new_column(f, leaf)
     try:
         if group >= 0:
             _read_chunk(f, c, leaf, group)
@@ -664,18 +729,7 @@ func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
         _col_free(c as void*)
         throw e
     end
-    if c[0].max_rep > 0:
-        c[0].starts = mem.MustAllocateZeroed(((c[0].rows as i64) * 4 + 4) as u64) as int*
-        reps := c[0].reps.data as u8*
-        mut row := 0
-        repeat c[0].vals.n in i:
-            if reps[i] == 0 as u8:
-                c[0].starts[row] = i
-                row++
-            end
-        end
-        c[0].starts[row] = c[0].vals.n
-    end
+    _mark_rows(c)
     ret c
 end
 

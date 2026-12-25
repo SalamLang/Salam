@@ -1,0 +1,151 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package compress
+
+import mem
+
+const _LZ4_SLOTS := 16384
+
+inline func _lz_at(p: void*, step: i64): void*:
+    ret ((p as i64) + step) as void*
+end
+
+func _lz_word(p: u8*, at: int): u32:
+    ret (p[at] as u32) | ((p[at + 1] as u32) << 8) | ((p[at + 2] as u32) << 16) | ((p[at +
+        3] as u32) << 24)
+end
+
+func _lz_extra(out &: ByteBuf, count: int):
+    mut left := count
+    until left >= 255:
+        BufPush(out, 255)
+        left -= 255
+    end
+    BufPush(out, left)
+end
+
+func _lz_emit(out &: ByteBuf, p: u8*, from: int, lits: int, offset: int, length: int):
+    high := lits < 15 ? lits : 15
+    mut low := 0
+    if offset > 0: low = length - 4 < 15 ? length - 4 : 15 end
+    BufPush(out, (high << 4) | low)
+    if high == 15: _lz_extra(out, lits - 15) end
+    if lits > 0: BufPushBytes(out, _lz_at(p as void*, from as i64), lits) end
+    if offset == 0: ret end
+    BufPush(out, offset & 255)
+    BufPush(out, offset >> 8)
+    if low == 15: _lz_extra(out, length - 19) end
+end
+
+@en "Lz4Compress"
+@fa "فشرده سازی ال زد چهار"
+pub func Lz4Compress(p: void*, n: int): ByteBuf:
+    bp := p as u8*
+    mut out := NewByteBufCap(n / 2 + 16)
+    table := mem.MustAllocateZeroed((_LZ4_SLOTS * 4) as u64) as int*
+    defer mem.Free(table as void*)
+    mut at := 0
+    mut pending := 0
+    mut misses := 0
+    until at + 12 < n:
+        slot := ((((_lz_word(bp, at) as u64) * 2654435761) & 4294967295) >> 18) as int
+        found := table[slot] - 1
+        table[slot] = at + 1
+        mut length := 0
+        if found >= 0 and at - found < 65536:
+            until at + length < n - 5 and bp[found + length] == bp[at + length]:
+                length++
+            end
+        end
+        if length >= 4:
+            _lz_emit(out, bp, pending, at - pending, at - found, length)
+            at += length
+            pending = at
+            misses = 0
+        else:
+            at += 1 + (misses >> 6)
+            misses++
+        end
+    end
+    _lz_emit(out, bp, pending, n - pending, 0, 0)
+    ret out
+end
+
+@en "Lz4CompressBuf"
+@fa "فشرده سازی ال زد چهار بافر"
+pub func Lz4CompressBuf(b: ByteBuf): ByteBuf:
+    ret Lz4Compress(b.data, b.len)
+end
+
+@en "Lz4Decompress"
+@fa "کدگشایی ال زد چهار"
+pub func Lz4Decompress(src: void*, n: int, size: int, ok &: bool): ByteBuf:
+    ok = false
+    p := src as u8*
+    if size < 0: ret NewByteBuf() end
+    if size as i64 > (n as i64) * 255 + 64: ret NewByteBuf() end
+    mut out := NewByteBufCap(size + 1)
+    dst := out.data as u8*
+    mut at := 0
+    mut len := 0
+    until at < n:
+        token := p[at] as int
+        at++
+        mut lits := (token >> 4) as i64
+        if lits == 15:
+            mut more := true
+            until more:
+                if at >= n: ret out end
+                lits += p[at] as i64
+                more = p[at] == 255 as u8
+                at++
+            end
+        end
+        if lits > (n - at) as i64 or lits > (size - len) as i64: ret out end
+        if lits > 0:
+            mem.Copy(_lz_at(dst as void*, len as i64), _lz_at(p as void*, at as i64), lits as u64)
+        end
+        at += lits as int
+        len += lits as int
+        if at >= n: break end
+        if at + 2 > n: ret out end
+        offset := (p[at] as int) | ((p[at + 1] as int) << 8)
+        at += 2
+        mut count := ((token & 15) + 4) as i64
+        if count == 19:
+            mut more := true
+            until more:
+                if at >= n: ret out end
+                count += p[at] as i64
+                more = p[at] == 255 as u8
+                at++
+            end
+        end
+        if offset == 0 or offset > len or count > (size - len) as i64: ret out end
+        from := len - offset
+        repeat count as int in i:
+            dst[len + i] = dst[from + i]
+        end
+        len += count as int
+    end
+    ok = len == size
+    if ok: out.len = len end
+    ret out
+end
+
+@en "Lz4DecompressBuf"
+@fa "کدگشایی ال زد چهار بافر"
+pub func Lz4DecompressBuf(b: ByteBuf, size: int, ok &: bool): ByteBuf:
+    ret Lz4Decompress(b.data, b.len, size, ok)
+end

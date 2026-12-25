@@ -233,58 +233,6 @@ func _int96(p: u8*, at: i64): i64:
     ret (days * (86400000000000 as u64) + nanos) as i64
 end
 
-func _lz4_block(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
-    ok = false
-    if size as i64 > (n as i64) * 255 + 64: ret compress.NewByteBuf() end
-    mut out := compress.NewByteBufCap(size + 1)
-    dst := out.data as u8*
-    mut at := 0
-    mut len := 0
-    until at < n:
-        token := p[at] as int
-        at++
-        mut lits := (token >> 4) as i64
-        if lits == 15:
-            mut more := true
-            until more:
-                if at >= n: ret out end
-                lits += p[at] as i64
-                more = p[at] == 255 as u8
-                at++
-            end
-        end
-        if lits > (n - at) as i64 or lits > (size - len) as i64: ret out end
-        if lits > 0:
-            mem.Copy(_add(dst as void*, len as i64), _add(p as void*, at as i64), lits as u64)
-        end
-        at += lits as int
-        len += lits as int
-        if at >= n: break end
-        if at + 2 > n: ret out end
-        offset := (p[at] as int) | ((p[at + 1] as int) << 8)
-        at += 2
-        mut count := ((token & 15) + 4) as i64
-        if count == 19:
-            mut more := true
-            until more:
-                if at >= n: ret out end
-                count += p[at] as i64
-                more = p[at] == 255 as u8
-                at++
-            end
-        end
-        if offset == 0 or offset > len or count > (size - len) as i64: ret out end
-        from := len - offset
-        repeat count as int in i:
-            dst[len + i] = dst[from + i]
-        end
-        len += count as int
-    end
-    out.len = len
-    ok = len == size
-    ret out
-end
-
 func _be32(p: u8*, at: int): i64:
     ret ((p[at] as i64) << 24) | ((p[at + 1] as i64) << 16) | ((p[at + 2] as i64) << 8) | (p[at +
         3] as i64)
@@ -301,7 +249,9 @@ func _lz4_framed(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
         if have > (n - at) as i64 or want > (size - out.len) as i64:
             ok = false
         else:
-            mut part := _lz4_block(_add(p as void*, at as i64) as u8*, have as int, want as int, ok)
+            mut part := compress.Lz4Decompress(
+                _add(p as void*, at as i64), have as int, want as int, ok
+            )
             compress.BufPushBuf(out, part)
             compress.BufFree(part)
             at += have as int
@@ -309,7 +259,7 @@ func _lz4_framed(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
     end
     if ok and at == n and out.len == size: ret out end
     compress.BufFree(out)
-    ret _lz4_block(p, n, size, ok)
+    ret compress.Lz4Decompress(p as void*, n, size, ok)
 end
 
 func _unpack(codec: int, p: u8*, n: int, size: int): compress.ByteBuf throw:
@@ -338,7 +288,7 @@ func _unpack(codec: int, p: u8*, n: int, size: int): compress.ByteBuf throw:
             break
         end
         _C_LZ4_RAW:
-            out = _lz4_block(p, n, size, ok)
+            out = compress.Lz4Decompress(p as void*, n, size, ok)
             break
         end
         else:

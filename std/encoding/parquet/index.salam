@@ -1,0 +1,240 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import compress
+
+const _BLOOM_SALT := [
+    1203114875, 1150766481, 2284105051, 2729912477, 1884591559, 770785867, 2667333959, 1550580529
+]
+const _BLOOM_MAX := 134217728 as i64
+
+struct _WPages:
+    pub count: int = 0
+    pub rows: i64 = 0
+    pub usable: bool = true
+    pub rising: bool = true
+    pub falling: bool = true
+    pub last_low: int = -1
+    pub last_high: int = -1
+    pub low: int = -1
+    pub high: int = -1
+    pub places: _Tw = _Tw {}
+    pub flags: compress.ByteBuf = compress.ByteBuf {}
+    pub lows: compress.ByteBuf = compress.ByteBuf {}
+    pub highs: compress.ByteBuf = compress.ByteBuf {}
+    pub nulls: compress.ByteBuf = compress.ByteBuf {}
+end
+
+func _pages_free(g &: _WPages):
+    compress.BufFree(g.places.buf)
+    compress.BufFree(g.flags)
+    compress.BufFree(g.lows)
+    compress.BufFree(g.highs)
+    compress.BufFree(g.nulls)
+end
+
+func _note_place(g &: _WPages, at: i64, stored: i64, rows: i64):
+    g.places.last = 0
+    _tw_i64(g.places, 1, at)
+    _tw_i32(g.places, 2, stored)
+    _tw_i64(g.places, 3, g.rows)
+    compress.BufPush(g.places.buf, 0)
+    g.count++
+    g.rows += rows
+end
+
+func _note_bound(b &: compress.ByteBuf, c: _WCol*, i: int, low: bool): bool:
+    mut cell := compress.ByteBuf {}
+    defer compress.BufFree(cell)
+    _put_bound(cell, c, i, low)
+    if cell.len > _RANGE_BYTES: ret false end
+    _put_uvar(b, cell.len as u64)
+    compress.BufPushBytes(b, cell.data, cell.len)
+    ret true
+end
+
+func _note_values(g &: _WPages, c: _WCol*, from: int, stop: int, nulls: int):
+    _put_zigzag(g.nulls, nulls as i64)
+    compress.BufPush(g.flags, from == stop ? 1 : 2)
+    if from == stop:
+        compress.BufPush(g.lows, 0)
+        compress.BufPush(g.highs, 0)
+        ret
+    end
+    mut low := 0
+    mut high := 0
+    kind := c[0].field.kind
+    if not _range(kind, c[0].vals, from, stop, low, high):
+        g.usable = false
+        ret
+    end
+    if g.low < 0 or _less(kind, c[0].vals, low, g.low): g.low = low end
+    if g.high < 0 or _less(kind, c[0].vals, g.high, high): g.high = high end
+    if g.last_low >= 0:
+        if _less(kind, c[0].vals, low, g.last_low) or _less(kind, c[0].vals, high, g.last_high):
+            g.rising = false
+        end
+        if _less(kind, c[0].vals, g.last_low, low) or _less(kind, c[0].vals, g.last_high, high):
+            g.falling = false
+        end
+    end
+    g.last_low = low
+    g.last_high = high
+    if g.usable:
+        g.usable = _note_bound(g.lows, c, low, true) and _note_bound(g.highs, c, high, false)
+    end
+end
+
+func _close_pages(g &: _WPages, k: _WChunk*):
+    k[0].pages = g.count
+    mut t := _Tw {}
+    _tw_list(t, 1, 12, g.count)
+    compress.BufPushBuf(t.buf, g.places.buf)
+    compress.BufPush(t.buf, 0)
+    k[0].places = t.buf
+    if not g.usable: ret end
+    mut x := _Tw {}
+    _tw_list(x, 1, 1, g.count)
+    compress.BufPushBuf(x.buf, g.flags)
+    _tw_list(x, 2, 8, g.count)
+    compress.BufPushBuf(x.buf, g.lows)
+    _tw_list(x, 3, 8, g.count)
+    compress.BufPushBuf(x.buf, g.highs)
+    _tw_i32(x, 4, (g.rising ? 1 : (g.falling ? 2 : 0)) as i64)
+    _tw_list(x, 5, 6, g.count)
+    compress.BufPushBuf(x.buf, g.nulls)
+    compress.BufPush(x.buf, 0)
+    k[0].bounds = x.buf
+end
+
+func _drop_index(w: _Writer*, group: int):
+    mut most := 0
+    repeat w[0].ncols in i:
+        pages := _wchunk(w, group, i)[0].pages
+        if pages > most: most = pages end
+    end
+    if most > 1: ret end
+    repeat w[0].ncols in i:
+        k := _wchunk(w, group, i)
+        compress.BufFree(k[0].places)
+        compress.BufFree(k[0].bounds)
+    end
+end
+
+func _write_index(w: _Writer*):
+    repeat w[0].groups in g:
+        repeat w[0].ncols in i:
+            k := _wchunk(w, g, i)
+            if k[0].bounds.len == 0: continue end
+            k[0].bounds_at = w[0].at
+            k[0].bounds_len = _put_locked(w, _M_BOUNDS, g, i, k[0].bounds)
+        end
+    end
+    repeat w[0].groups in g:
+        repeat w[0].ncols in i:
+            k := _wchunk(w, g, i)
+            if k[0].places.len == 0: continue end
+            k[0].places_at = w[0].at
+            k[0].places_len = _put_locked(w, _M_PLACES, g, i, k[0].places)
+        end
+    end
+end
+
+func _tw_index(t &: _Tw, k: _WChunk*):
+    if k[0].places.len > 0:
+        _tw_i64(t, 4, k[0].places_at)
+        _tw_i32(t, 5, k[0].places_len as i64)
+    end
+    if k[0].bounds.len > 0:
+        _tw_i64(t, 6, k[0].bounds_at)
+        _tw_i32(t, 7, k[0].bounds_len as i64)
+    end
+end
+
+func _bloom_block(hash: u64, blocks: i64): i64:
+    ret (((hash >> 32) * (blocks as u64)) >> 32) as i64
+end
+
+func _bloom_bit(hash: u64, word: int): int:
+    ret ((((hash & 4294967295) * (_BLOOM_SALT[word] as u64)) & 4294967295) >> 27) as int
+end
+
+func _bloom_hash(phys: int, v &: _Vals, i: int): u64:
+    switch phys:
+        _P_BYTES, _P_FIXED:
+            at := v.offs[i]
+            ret compress.XXH64(_add(v.buf as void*, at), (v.offs[i + 1] - at) as int, 0)
+        end
+        _P_INT64, _P_DOUBLE: ret compress.XXH64(_add(v.words as void*, (i as i64) * 8), 8, 0) end
+    end
+    mut cell := compress.ByteBuf {}
+    _put_plain(cell, phys, 4, v, i, 1)
+    out := compress.XXH64(cell.data, cell.len, 0)
+    compress.BufFree(cell)
+    ret out
+end
+
+func _make_bloom(c: _WCol*, distinct: int): compress.ByteBuf:
+    need := (distinct as i64) * 21 / 16
+    mut size := 32 as i64
+    until size < need and size < _BLOOM_MAX: size *= 2 end
+    mut out := compress.NewByteBufCap(size as int + 1)
+    mem.Set(out.data, 0, size as u64)
+    out.len = size as int
+    bits := out.data as u8*
+    repeat c[0].vals.n in i:
+        hash := _bloom_hash(c[0].phys, c[0].vals, i)
+        block := _bloom_block(hash, size / 32) * 32
+        repeat 8 in word:
+            bit := _bloom_bit(hash, word)
+            at := block + ((word * 4 + bit / 8) as i64)
+            bits[at] = ((bits[at] as int) | (1 << (bit % 8))) as u8
+        end
+    end
+    ret out
+end
+
+func _write_blooms(w: _Writer*, group: int):
+    repeat w[0].ncols in i:
+        k := _wchunk(w, group, i)
+        if k[0].bloom.len == 0: continue end
+        mut t := _Tw {}
+        _tw_i32(t, 1, k[0].bloom.len as i64)
+        repeat 3 in part:
+            was := _tw_open(t, 2 + part)
+            choice := _tw_open(t, 1)
+            _tw_close(t, choice)
+            _tw_close(t, was)
+        end
+        compress.BufPush(t.buf, 0)
+        k[0].bloom_at = w[0].at
+        _ := _put_locked(w, _M_BLOOM_HEAD, group, i, t.buf)
+        _ := _put_locked(w, _M_BLOOM, group, i, k[0].bloom)
+        k[0].bloom_len = (w[0].at - k[0].bloom_at) as int
+        compress.BufFree(t.buf)
+        compress.BufFree(k[0].bloom)
+    end
+end
+
+func _set_bloom(w: _Writer*, column: int):
+    c := _leaf_at(w, column)
+    if c == null: ret end
+    if c[0].phys == _P_BOOL:
+        _trouble(w, column, "cannot have a bloom filter")
+        ret
+    end
+    c[0].bloom = true
+end

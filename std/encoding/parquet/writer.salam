@@ -24,18 +24,66 @@ const _DICT_LIMIT := 65536
 const _GROUP_BYTES := 134217728 as i64
 const _RANGE_BYTES := 256
 
+const _S_LEAF := 0
+const _S_STRUCT := 1
+const _S_LIST := 2
+const _S_MAP := 3
+const _S_ITEMS := 4
+
+struct _WNode:
+    pub name: str = ""
+    pub shape: int = 0
+    pub up: int = -1
+    pub nullable: bool = false
+    pub kids: int = 0
+    pub def: int = 0
+    pub in_def: int = 0
+    pub in_rep: int = 0
+    pub rep: int = 0
+    pub col: int = -1
+    pub from: int = 0
+    pub stop: int = 0
+end
+
 struct _WCol:
     pub field: Field = Field {}
+    pub node: int = 0
     pub phys: int = 0
     pub len: int = 0
     pub max_def: int = 0
+    pub max_rep: int = 0
     pub vals: _Vals = _Vals {}
     pub defs: compress.ByteBuf = compress.ByteBuf {}
     pub reps: compress.ByteBuf = compress.ByteBuf {}
-    pub rows: int = 0
-    pub open: bool = false
-    pub items: int = 0
+    pub open: int = 0
+    pub counts: int* = null
     pub encoding: Encoding = Encoding.Auto
+    pub bloom: bool = false
+end
+
+struct _WChunk:
+    pub codec: int = 0
+    pub encoding: int = 0
+    pub dict: bool = false
+    pub entries: i64 = 0
+    pub start: i64 = 0
+    pub data: i64 = 0
+    pub raw: i64 = 0
+    pub stored: i64 = 0
+    pub nulls: i64 = 0
+    pub ranged: bool = false
+    pub low: compress.ByteBuf = compress.ByteBuf {}
+    pub high: compress.ByteBuf = compress.ByteBuf {}
+    pub pages: int = 0
+    pub places: compress.ByteBuf = compress.ByteBuf {}
+    pub places_at: i64 = 0
+    pub places_len: int = 0
+    pub bounds: compress.ByteBuf = compress.ByteBuf {}
+    pub bounds_at: i64 = 0
+    pub bounds_len: int = 0
+    pub bloom: compress.ByteBuf = compress.ByteBuf {}
+    pub bloom_at: i64 = 0
+    pub bloom_len: int = 0
 end
 
 struct _Writer:
@@ -43,18 +91,27 @@ struct _Writer:
     pub to_file: bool = false
     pub out: compress.ByteBuf = compress.ByteBuf {}
     pub at: i64 = 0
+    pub nodes: _WNode* = null
+    pub nnodes: int = 0
     pub cols: _WCol* = null
     pub ncols: int = 0
+    pub order: int* = null
+    pub sealed: bool = false
     pub codec: int = _C_SNAPPY
     pub limit: int = 1048576
     pub keys: Vector<str> = Vector {}
     pub texts: Vector<str> = Vector {}
+    pub heavy: bool = false
     pub failed: bool = false
     pub done: bool = false
     pub err: str = ""
     pub rows: i64 = 0
     pub groups: int = 0
-    pub meta: _Tw = _Tw {}
+    pub group_rows: i64* = null
+    pub chunks: _WChunk* = null
+    pub crypt: _Crypt = _Crypt {}
+    pub column: int = 0
+    pub page: int = 0
 end
 
 func _codec_id(codec: Codec): int:
@@ -64,6 +121,7 @@ func _codec_id(codec: Codec): int:
         Codec.Gzip: ret _C_GZIP end
         Codec.Brotli: ret _C_BROTLI end
         Codec.Zstd: ret _C_ZSTD end
+        Codec.Lz4: ret _C_LZ4_RAW end
     end
     ret _C_NONE
 end
@@ -74,6 +132,7 @@ func _pack(codec: int, b &: compress.ByteBuf): compress.ByteBuf:
         _C_GZIP: ret compress.GzipCompress(b.data, b.len) end
         _C_BROTLI: ret compress.BrotliCompress(b.data, b.len) end
         _C_ZSTD: ret compress.ZstdCompressOpts(b.data, b.len, 3, false) end
+        _C_LZ4_RAW: ret compress.Lz4Compress(b.data, b.len) end
     end
     ret compress.BufClone(b)
 end
@@ -89,6 +148,15 @@ end
 
 func _wcol(w: _Writer*, column: int): _WCol*:
     ret _add(w[0].cols as void*, (column as i64) * (size(_WCol) as i64)) as _WCol*
+end
+
+func _wnode(w: _Writer*, node: int): _WNode*:
+    ret _add(w[0].nodes as void*, (node as i64) * (size(_WNode) as i64)) as _WNode*
+end
+
+func _wchunk(w: _Writer*, group: int, column: int): _WChunk*:
+    at := (group as i64) * (w[0].ncols as i64) + (column as i64)
+    ret _add(w[0].chunks as void*, at * (size(_WChunk) as i64)) as _WChunk*
 end
 
 func _alloc_writer(): _Writer*:
@@ -111,11 +179,7 @@ func _put(w: _Writer*, p: void*, n: int):
     w[0].at += n as i64
 end
 
-func _new_writer(): _Writer*:
-    w := _alloc_writer()
-    _put(w, "PAR1" as void*, 4)
-    ret w
-end
+func _new_writer(): _Writer*: ret _alloc_writer() end
 
 func _create(path: str): _Writer* throw:
     w := _alloc_writer()
@@ -127,7 +191,6 @@ func _create(path: str): _Writer* throw:
             ErrorKind.Io, "cannot create file", "parquet.create"
         ).WithPath(path).Wrap("parquet")
     end
-    _put(w, "PAR1" as void*, 4)
     ret w
 end
 
@@ -135,21 +198,37 @@ func _writer_free(w: _Writer*):
     if w == null: ret end
     if w[0].to_file and w[0].sink.fp != null: _ := compress.SinkClose(w[0].sink) end
     compress.BufFree(w[0].out)
-    compress.BufFree(w[0].meta.buf)
     repeat w[0].ncols in i:
         c := _wcol(w, i)
         mem.Free(c[0].field.name as void*)
         _vals_free(c[0].vals)
         compress.BufFree(c[0].defs)
         compress.BufFree(c[0].reps)
+        if c[0].counts != null: mem.Free(c[0].counts as void*) end
     end
+    repeat w[0].groups in g:
+        repeat w[0].ncols in i:
+            k := _wchunk(w, g, i)
+            compress.BufFree(k[0].low)
+            compress.BufFree(k[0].high)
+            compress.BufFree(k[0].places)
+            compress.BufFree(k[0].bounds)
+            compress.BufFree(k[0].bloom)
+        end
+    end
+    repeat w[0].nnodes in i: mem.Free(w[0].nodes[i].name as void*) end
     if w[0].cols != null: mem.Free(w[0].cols as void*) end
+    if w[0].nodes != null: mem.Free(w[0].nodes as void*) end
+    if w[0].order != null: mem.Free(w[0].order as void*) end
+    if w[0].chunks != null: mem.Free(w[0].chunks as void*) end
+    if w[0].group_rows != null: mem.Free(w[0].group_rows as void*) end
     repeat w[0].keys.Len() in i:
         mem.Free(w[0].keys.Get(i) as void*)
         mem.Free(w[0].texts.Get(i) as void*)
     end
     w[0].keys.Free()
     w[0].texts.Free()
+    _crypt_free(w[0].crypt)
     mem.Free(w[0].err as void*)
     mem.Free(w as void*)
 end
@@ -178,6 +257,10 @@ func _phys_of(field: Field, len &: int): int:
             len = 16
             ret _P_FIXED
         end
+        Type.Float16:
+            len = 2
+            ret _P_FIXED
+        end
         Type.Decimal:
             if field.precision <= 9: ret _P_INT32 end
             if field.precision <= 18: ret _P_INT64 end
@@ -188,37 +271,121 @@ func _phys_of(field: Field, len &: int): int:
     end
 end
 
-func _define(w: _Writer*, field: Field): int:
+func _path(w: _Writer*, node: int): str:
+    mut out := str.Clone(w[0].nodes[node].name)
+    mut at := w[0].nodes[node].up
+    until at >= 0:
+        joined := w[0].nodes[at].name + "." + out
+        mem.Free(out as void*)
+        out = joined
+        at = w[0].nodes[at].up
+    end
+    ret out
+end
+
+func _trouble(w: _Writer*, node: int, what: str):
+    path := _path(w, node)
+    _wrong(w, "column '" + path + "' " + what)
+    mem.Free(path as void*)
+end
+
+func _child_name(w: _Writer*, name: str, up: int): str:
+    if up < 0: ret str.Clone(name) end
+    switch w[0].nodes[up].shape:
+        _S_LIST: ret str.Clone("element") end
+        _S_MAP: ret str.Clone(w[0].nodes[up].kids == 0 ? "key" : "value") end
+        else: ret str.Clone(name) end
+    end
+end
+
+func _parent_error(w: _Writer*, up: int, shape: int, nullable: bool): str:
+    if up >= w[0].nnodes: ret "there is no column " + up end
+    kids := w[0].nodes[up].kids
+    switch w[0].nodes[up].shape:
+        _S_STRUCT: ret "" end
+        _S_LIST: ret kids == 0 ? "" : str.Clone("a list has one kind of item") end
+        _S_MAP:
+            if kids == 0 and shape != _S_LEAF: ret str.Clone("a map key must be a plain column") end
+            if kids == 0 and nullable: ret str.Clone("a map key cannot be null") end
+            ret kids < 2 ? "" : str.Clone("a map has one key and one value")
+        end
+        else: ret str.Clone("only a struct, list or map can hold columns") end
+    end
+end
+
+func _add_node(w: _Writer*, given: str, shape: int, nullable: bool, parent: int): int:
     if w == null: ret -1 end
-    if w[0].groups > 0 or w[0].done:
+    if w[0].sealed or w[0].done:
         _wrong(w, str.Clone("columns must be defined before the first row"))
         ret -1
     end
-    if field.name == "":
+    up := parent < 0 ? -1 : parent
+    if up >= 0:
+        problem := _parent_error(w, up, shape, nullable)
+        if problem != "":
+            _wrong(w, problem)
+            ret -1
+        end
+    end
+    name := _child_name(w, given, up)
+    if name == "":
         _wrong(w, str.Clone("a column needs a name"))
+        mem.Free(name as void*)
         ret -1
     end
-    repeat w[0].ncols in i:
-        old := _wcol(w, i)
-        if old[0].rows > 0 or old[0].open:
-            _wrong(w, str.Clone("columns must be defined before the first row"))
-            ret -1
-        end
-        if old[0].field.name == field.name:
-            _wrong(w, "there are two columns named '" + field.name + "'")
+    mut depth := 0
+    mut above := up
+    until above >= 0:
+        above = w[0].nodes[above].up
+        depth++
+    end
+    if depth > 24:
+        _wrong(w, str.Clone("the columns are nested too deep"))
+        mem.Free(name as void*)
+        ret -1
+    end
+    repeat w[0].nnodes in i:
+        if w[0].nodes[i].up == up and w[0].nodes[i].name == name:
+            _wrong(w, "there are two columns named '" + name + "'")
+            mem.Free(name as void*)
             ret -1
         end
     end
+    at := w[0].nnodes
+    w[0].nodes = mem.MustReallocate(
+        w[0].nodes as void*, ((at + 1) as u64) * (size(_WNode) as u64)
+    ) as _WNode*
+    n := _wnode(w, at)
+    mem.Set(n as void*, 0, size(_WNode) as u64)
+    n[0] = _WNode {
+        name = name,
+        shape = shape,
+        up = up,
+        nullable = nullable
+    }
+    if up >= 0:
+        n[0].def = w[0].nodes[up].in_def
+        n[0].rep = w[0].nodes[up].in_rep
+        w[0].nodes[up].kids++
+    end
+    if nullable: n[0].def++ end
+    more := shape == _S_LEAF or shape == _S_STRUCT ? 0 : 1
+    n[0].in_def = n[0].def + more
+    n[0].in_rep = n[0].rep + more
+    w[0].nnodes++
+    ret at
+end
+
+func _define(w: _Writer*, field: Field, parent: int): int:
+    if w == null: ret -1 end
     if field.kind == Type.Decimal and
         (field.precision < 1 or field.precision > 38 or field.scale < 0 or
             field.scale > field.precision):
         _wrong(w, "column '" + field.name + "' needs a precision of 1 to 38 and a scale within it")
         ret -1
     end
-    if field.kind == Type.Float16:
-        _wrong(w, "column '" + field.name + "': Float16 can only be read")
-        ret -1
-    end
+    node := _add_node(w, field.name, field.list ? _S_ITEMS : _S_LEAF, field.nullable, parent)
+    if node < 0: ret -1 end
     at := w[0].ncols
     w[0].cols = mem.MustReallocate(
         w[0].cols as void*, ((at + 1) as u64) * (size(_WCol) as u64)
@@ -227,90 +394,180 @@ func _define(w: _Writer*, field: Field): int:
     phys := _phys_of(field, len)
     c := _wcol(w, at)
     mem.Set(c as void*, 0, size(_WCol) as u64)
-    c[0] = _WCol { field = field, phys = phys, len = len }
-    c[0].field.name = str.Clone(field.name)
-    c[0].max_def = (field.nullable ? 1 : 0) + (field.list ? 2 : 0)
+    n := _wnode(w, node)
+    n[0].col = at
+    c[0] = _WCol {
+        field = field,
+        node = node,
+        phys = phys,
+        len = len,
+        max_def = n[0].in_def + (field.list ? 1 : 0),
+        max_rep = n[0].in_rep
+    }
+    c[0].field.name = str.Clone(n[0].name)
     if phys == _P_FLOAT or phys == _P_DOUBLE:
         c[0].vals.kind = _K_DOUBLES
     else phys == _P_BYTES or phys == _P_FIXED:
         c[0].vals.kind = _K_BYTES
     end
     w[0].ncols++
-    ret at
+    ret node
+end
+
+func _arrange(w: _Writer*, node: int, next &: int):
+    n := _wnode(w, node)
+    n[0].from = next
+    if n[0].col >= 0:
+        w[0].order[next] = n[0].col
+        next++
+    else:
+        mut i := node + 1
+        until i < w[0].nnodes:
+            if w[0].nodes[i].up == node: _arrange(w, i, next) end
+            i++
+        end
+    end
+    n[0].stop = next
+end
+
+func _seal(w: _Writer*): bool:
+    if w[0].sealed or w[0].failed: ret not w[0].failed end
+    repeat w[0].nnodes in i:
+        n := _wnode(w, i)
+        need := n[0].shape == _S_MAP ? 2 : (n[0].col >= 0 ? 0 : 1)
+        if n[0].kids < need:
+            _trouble(w, i, need == 2 ? "needs a key and a value" : "holds no columns")
+            ret false
+        end
+    end
+    w[0].order = mem.MustAllocateZeroed(((w[0].ncols + 1) * 4) as u64) as int*
+    mut next := 0
+    repeat w[0].nnodes in i:
+        if w[0].nodes[i].up < 0: _arrange(w, i, next) end
+    end
+    repeat w[0].ncols in i:
+        c := _wcol(w, i)
+        c[0].counts = mem.MustAllocateZeroed(((c[0].max_rep + 1) * 4) as u64) as int*
+    end
+    if w[0].crypt.on and w[0].ncols > 32767:
+        _wrong(w, str.Clone("an encrypted file has at most 32767 columns"))
+        ret false
+    end
+    w[0].sealed = true
+    _put(w, (w[0].crypt.on ? "PARE" : "PAR1") as void*, 4)
+    ret true
+end
+
+func _leaf_at(w: _Writer*, column: int): _WCol*:
+    if w == null: ret null as _WCol* end
+    if w[0].failed: ret null as _WCol* end
+    if column < 0 or column >= w[0].nnodes:
+        _wrong(w, "there is no column " + column)
+        ret null as _WCol*
+    end
+    if w[0].nodes[column].col < 0:
+        _trouble(w, column, "holds other columns, not values")
+        ret null as _WCol*
+    end
+    ret _wcol(w, w[0].nodes[column].col)
 end
 
 func _set_encoding(w: _Writer*, column: int, encoding: Encoding):
-    if w == null: ret end
-    if column < 0 or column >= w[0].ncols:
-        _wrong(w, "there is no column " + column)
-        ret
-    end
-    c := _wcol(w, column)
+    c := _leaf_at(w, column)
+    if c == null: ret end
     phys := c[0].phys
     mut good := true
     if encoding == Encoding.Delta: good = phys != _P_BOOL and phys != _P_FLOAT and phys != _P_DOUBLE end
     if encoding == Encoding.ByteStreamSplit: good = phys != _P_BOOL and phys != _P_BYTES end
     if not good:
-        _wrong(w, "column '" + c[0].field.name + "' cannot use this encoding")
+        _trouble(w, column, "cannot use this encoding")
         ret
     end
     c[0].encoding = encoding
 end
 
-func _use(w: _Writer*, column: int): _WCol*:
-    if w == null: ret null as _WCol* end
-    if w[0].failed: ret null as _WCol* end
+func _begin(w: _Writer*, column: int): bool:
+    if w == null: ret false end
+    if w[0].failed: ret false end
     if w[0].done:
         _wrong(w, str.Clone("the file is already finished"))
-        ret null as _WCol*
+        ret false
     end
-    if column < 0 or column >= w[0].ncols:
+    if column < 0 or column >= w[0].nnodes:
         _wrong(w, "there is no column " + column)
-        ret null as _WCol*
+        ret false
     end
-    c := _wcol(w, column)
-    if c[0].rows >= w[0].limit or c[0].vals.len >= _GROUP_BYTES:
-        if not c[0].open and _even(w): _write_group(w) end
+    if not _seal(w): ret false end
+    c := _wcol(w, w[0].order[w[0].nodes[column].from])
+    if c[0].open == 0 and
+        (c[0].counts[0] >= w[0].limit or c[0].vals.len >= _GROUP_BYTES or w[0].heavy):
+        if _even(w): _write_group(w) end
     end
-    if c[0].vals.n >= 2147483000 or c[0].defs.len >= 2147483000:
-        _wrong(w, "column '" + c[0].field.name + "' holds too many values, call Flush earlier")
-    end
-    if w[0].failed: ret null as _WCol* end
-    ret c
+    ret not w[0].failed
 end
 
 func _even(w: _Writer*): bool:
-    rows := _wcol(w, 0)[0].rows
+    rows := _wcol(w, 0)[0].counts[0]
     repeat w[0].ncols in i:
         c := _wcol(w, i)
-        if c[0].rows != rows or c[0].open: ret false end
+        if c[0].counts[0] != rows or c[0].open > 0: ret false end
     end
     ret true
 end
 
 func _mark(c: _WCol*, def: int):
-    if c[0].max_def > 0: compress.BufPush(c[0].defs, def) end
-    if c[0].field.list:
-        compress.BufPush(c[0].reps, c[0].items > 0 ? 1 : 0)
-        c[0].items++
-        if not c[0].open: c[0].rows++ end
-    else:
-        c[0].rows++
+    if c[0].max_rep > 0:
+        mut rep := c[0].open
+        until rep > 0 and c[0].counts[rep] == 0: rep-- end
+        compress.BufPush(c[0].reps, rep)
     end
+    if c[0].max_def > 0: compress.BufPush(c[0].defs, def) end
+    c[0].counts[c[0].open]++
 end
 
 func _slot(w: _Writer*, column: int): _WCol*:
-    c := _use(w, column)
+    if not _begin(w, column): ret null as _WCol* end
+    c := _leaf_at(w, column)
     if c == null: ret c end
-    if c[0].field.list and not c[0].open:
-        _wrong(w, "column '" + c[0].field.name + "' is a list, call OpenList first")
+    if c[0].open != c[0].max_rep:
+        _trouble(
+            w,
+            column,
+            c[0].field.list ? "is a list, call OpenList first" : "is in a list, call OpenList first"
+        )
+        ret null as _WCol*
+    end
+    if c[0].vals.n >= 2147483000 or c[0].defs.len >= 2147483000:
+        _trouble(w, column, "holds too many values, call Flush earlier")
         ret null as _WCol*
     end
     ret c
 end
 
+func _level_with(w: _Writer*, node: int, open: int): bool:
+    n := _wnode(w, node)
+    first := _wcol(w, w[0].order[n[0].from])
+    repeat n[0].from to n[0].stop - 1 in i:
+        c := _wcol(w, w[0].order[i])
+        if c[0].open != open: ret false end
+        if c[0].counts[open] != first[0].counts[open]:
+            a := _path(w, first[0].node)
+            b := _path(w, c[0].node)
+            _wrong(
+                w,
+                "column '" + b + "' has " + c[0].counts[open] + " values but '" + a + "' has " +
+                    first[0].counts[open]
+            )
+            mem.Free(a as void*)
+            mem.Free(b as void*)
+            ret false
+        end
+    end
+    ret true
+end
+
 func _mismatch(w: _Writer*, c: _WCol*, what: str):
-    _wrong(w, "column '" + c[0].field.name + "' does not take " + what)
+    _trouble(w, c[0].node, "does not take " + what)
 end
 
 func _word(w: _Writer*, c: _WCol*, v: i64):
@@ -362,11 +619,23 @@ func _word(w: _Writer*, c: _WCol*, v: i64):
     _mark(c, c[0].max_def)
 end
 
+func _add_half(c: _WCol*, v: f64):
+    bits := _to_half(v)
+    raw := mem.MustAllocate(2 as u64) as u8*
+    raw[0] = (bits & 255) as u8
+    raw[1] = (bits >> 8) as u8
+    _vals_bytes(c[0].vals, raw as void*, 2)
+    mem.Free(raw as void*)
+    _mark(c, c[0].max_def)
+end
+
 func _add_long(w: _Writer*, column: int, v: i64):
     c := _slot(w, column)
     if c == null: ret end
     kind := c[0].field.kind
-    if c[0].vals.kind == _K_DOUBLES:
+    if kind == Type.Float16:
+        _add_half(c, v as f64)
+    else c[0].vals.kind == _K_DOUBLES:
         _vals_double(c[0].vals, v as f64)
         _mark(c, c[0].max_def)
     else kind == Type.Decimal:
@@ -383,7 +652,9 @@ end
 func _add_double(w: _Writer*, column: int, v: f64):
     c := _slot(w, column)
     if c == null: ret end
-    if c[0].vals.kind == _K_DOUBLES:
+    if c[0].field.kind == Type.Float16:
+        _add_half(c, v)
+    else c[0].vals.kind == _K_DOUBLES:
         _vals_double(c[0].vals, v)
         _mark(c, c[0].max_def)
     else c[0].field.kind == Type.Decimal and v - v == 0.0:
@@ -410,12 +681,12 @@ func _add_raw(w: _Writer*, column: int, p: void*, n: int):
     c := _slot(w, column)
     if c == null: ret end
     kind := c[0].field.kind
-    if kind == Type.Decimal or c[0].vals.kind != _K_BYTES or n < 0:
+    if kind == Type.Decimal or kind == Type.Float16 or c[0].vals.kind != _K_BYTES or n < 0:
         _mismatch(w, c, "bytes")
         ret
     end
     if kind == Type.Uuid and n != 16:
-        _wrong(w, "column '" + c[0].field.name + "' needs 16 bytes")
+        _trouble(w, column, "needs 16 bytes")
         ret
     end
     _vals_bytes(c[0].vals, p, n as i64)
@@ -473,49 +744,84 @@ func _decimal(w: _Writer*, c: _WCol*, text: str):
 end
 
 func _add_null(w: _Writer*, column: int):
-    c := _use(w, column)
-    if c == null: ret end
-    if c[0].open:
-        _mark(c, c[0].max_def - 1)
-    else c[0].field.nullable:
-        _mark(c, 0)
-        c[0].items = 0
-    else:
-        _wrong(w, "column '" + c[0].field.name + "' cannot be null")
+    if not _begin(w, column): ret end
+    n := _wnode(w, column)
+    if n[0].shape == _S_ITEMS:
+        c := _wcol(w, n[0].col)
+        if c[0].open == c[0].max_rep:
+            _mark(c, c[0].max_def - 1)
+            ret
+        end
+    end
+    if not n[0].nullable:
+        _trouble(w, column, "cannot be null")
+        ret
+    end
+    if not _level_with(w, column, n[0].rep):
+        _trouble(w, column, "cannot be null here")
+        ret
+    end
+    repeat n[0].from to n[0].stop - 1 in i:
+        _mark(_wcol(w, w[0].order[i]), n[0].def - 1)
     end
 end
 
 func _list_open(w: _Writer*, column: int):
-    c := _use(w, column)
-    if c == null: ret end
-    if not c[0].field.list or c[0].open:
-        _wrong(w, "column '" + c[0].field.name + "' cannot open a list here")
+    if not _begin(w, column): ret end
+    n := _wnode(w, column)
+    if n[0].in_rep == n[0].rep or not _level_with(w, column, n[0].rep):
+        _trouble(w, column, "cannot open a list here")
         ret
     end
-    c[0].open = true
-    c[0].items = 0
+    repeat n[0].from to n[0].stop - 1 in i:
+        c := _wcol(w, w[0].order[i])
+        c[0].open++
+        c[0].counts[c[0].open] = 0
+    end
 end
 
 func _list_close(w: _Writer*, column: int):
-    c := _use(w, column)
-    if c == null: ret end
-    if not c[0].open:
-        _wrong(w, "column '" + c[0].field.name + "' has no open list")
+    if not _begin(w, column): ret end
+    n := _wnode(w, column)
+    if n[0].in_rep == n[0].rep or not _level_with(w, column, n[0].in_rep):
+        _trouble(w, column, "has no open list")
         ret
     end
-    if c[0].items == 0: _mark(c, c[0].max_def - 2) end
-    c[0].open = false
-    c[0].items = 0
-    c[0].rows++
+    repeat n[0].from to n[0].stop - 1 in i:
+        c := _wcol(w, w[0].order[i])
+        count := c[0].counts[c[0].open]
+        c[0].open--
+        if count == 0:
+            _mark(c, n[0].def)
+        else:
+            c[0].counts[c[0].open]++
+        end
+        if c[0].vals.len >= _GROUP_BYTES: w[0].heavy = true end
+    end
 end
 
 func _page(w: _Writer*, kind: int, count: int, encoding: int, body &: compress.ByteBuf): i64:
     mut packed := _pack(w[0].codec, body)
+    locked := w[0].crypt.on
+    if locked:
+        if w[0].page > 32767:
+            _wrong(w, str.Clone("a column has too many pages to encrypt, lower SetGroupRows"))
+        end
+        mut at := _Spot {
+            kind = kind == 0 ? _M_PAGE : _M_DICT,
+            group = w[0].groups - 1,
+            column = w[0].column,
+            page = w[0].page
+        }
+        sealed := _lock(w[0].crypt, at, packed.data, packed.len)
+        compress.BufFree(packed)
+        packed = sealed
+    end
     mut t := _Tw {}
     _tw_i32(t, 1, kind as i64)
     _tw_i32(t, 2, body.len as i64)
     _tw_i32(t, 3, packed.len as i64)
-    _tw_i32(t, 4, _narrow(compress.CRC32(packed.data, packed.len) as i64))
+    if not locked: _tw_i32(t, 4, _narrow(compress.CRC32(packed.data, packed.len) as i64)) end
     was := _tw_open(t, kind == 0 ? 5 : 7)
     _tw_i32(t, 1, count as i64)
     _tw_i32(t, 2, encoding as i64)
@@ -525,9 +831,12 @@ func _page(w: _Writer*, kind: int, count: int, encoding: int, body &: compress.B
     end
     _tw_close(t, was)
     compress.BufPush(t.buf, 0)
-    _put(w, t.buf.data, t.buf.len)
+    head := _put_locked(
+        w, kind == 0 ? _M_PAGE_HEAD : _M_DICT_HEAD, w[0].groups - 1, w[0].column, t.buf
+    )
     _put(w, packed.data, packed.len)
-    raw := (t.buf.len as i64) + (body.len as i64)
+    if kind == 0: w[0].page++ end
+    raw := (head as i64) + (body.len as i64)
     compress.BufFree(t.buf)
     compress.BufFree(packed)
     ret raw
@@ -544,12 +853,12 @@ func _plain_size(c: _WCol*): i64:
     ret n * 8
 end
 
-func _dictionary(w: _Writer*, c: _WCol*, codes: int*, width &: int, raw &: i64): bool:
+func _dictionary(w: _Writer*, c: _WCol*, codes: int*, found &: int, raw &: i64): bool:
     if c[0].phys == _P_BOOL or c[0].vals.n == 0: ret false end
     if c[0].encoding != Encoding.Auto and c[0].encoding != Encoding.Dictionary: ret false end
     firsts := mem.MustAllocate(((_DICT_LIMIT + 1) * 4) as u64) as int*
     defer mem.Free(firsts as void*)
-    found := _find_codes(c[0].vals, codes, firsts, _DICT_LIMIT)
+    found = _find_codes(c[0].vals, codes, firsts, _DICT_LIMIT)
     if found < 0: ret false end
     mut size := 0 as i64
     mut dict := _Vals { kind = c[0].vals.kind }
@@ -566,7 +875,7 @@ func _dictionary(w: _Writer*, c: _WCol*, codes: int*, width &: int, raw &: i64):
             size += 8
         end
     end
-    width = _bits_for((found - 1) as i64)
+    width := _bits_for((found - 1) as i64)
     if c[0].encoding == Encoding.Auto:
         total := size + (c[0].vals.n as i64) * (width as i64) / 8
         if total >= _plain_size(c): ret false end
@@ -592,7 +901,9 @@ func _entries(c: _WCol*): int:
     ret c[0].max_def > 0 ? c[0].defs.len : c[0].vals.n
 end
 
-func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int): i64:
+func _data_pages(
+    w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int, g &: _WPages
+): i64:
     total := _entries(c)
     defs := c[0].defs.data as u8*
     reps := c[0].reps.data as u8*
@@ -603,9 +914,11 @@ func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int)
         mut stop := at
         mut last := from
         mut bytes := 0 as i64
+        mut rows := 0
         until stop < total:
-            fresh := not c[0].field.list or reps[stop] == 0 as u8
+            fresh := c[0].max_rep == 0 or reps[stop] == 0 as u8
             if fresh and (stop - at >= _PAGE_ROWS or bytes >= _PAGE_BYTES): break end
+            if fresh: rows++ end
             if c[0].max_def == 0 or defs[stop] as int == c[0].max_def:
                 bytes += c[0].vals.kind == _K_BYTES ? c[0].vals.offs[last +
                     1] - c[0].vals.offs[last] +
@@ -615,7 +928,7 @@ func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int)
             stop++
         end
         mut body := compress.NewByteBuf()
-        if c[0].field.list: _put_levels(body, reps, at, stop - at, 1) end
+        if c[0].max_rep > 0: _put_levels(body, reps, at, stop - at, c[0].max_rep) end
         if c[0].max_def > 0: _put_levels(body, defs, at, stop - at, c[0].max_def) end
         n := last - from
         switch encoding:
@@ -645,7 +958,10 @@ func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int)
             end
             else: _put_plain(body, c[0].phys, c[0].len, c[0].vals, from, n) end
         end
+        start := w[0].at
         raw += _page(w, 0, stop - at, encoding, body)
+        _note_place(g, start, w[0].at - start, rows as i64)
+        _note_values(g, c, from, last, stop - at - n)
         compress.BufFree(body)
         at = stop
         from = last
@@ -653,24 +969,25 @@ func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int)
     ret raw
 end
 
-func _tw_stats(t &: _Tw, c: _WCol*):
+func _keep_range(k: _WChunk*, c: _WCol*, low: int, high: int):
+    if low < 0: ret end
+    _put_bound(k[0].low, c, low, true)
+    _put_bound(k[0].high, c, high, false)
+    k[0].ranged = k[0].low.len <= _RANGE_BYTES and k[0].high.len <= _RANGE_BYTES
+    if not k[0].ranged:
+        compress.BufFree(k[0].low)
+        compress.BufFree(k[0].high)
+    end
+end
+
+func _tw_stats(t &: _Tw, k: _WChunk*):
     was := _tw_open(t, 12)
-    _tw_i64(t, 3, (_entries(c) - c[0].vals.n) as i64)
-    mut low := 0
-    mut high := 0
-    if _range(c[0].field.kind, c[0].vals, low, high):
-        mut b := compress.NewByteBuf()
-        mut top := compress.NewByteBuf()
-        _put_bound(b, c, low, true)
-        _put_bound(top, c, high, false)
-        if b.len <= _RANGE_BYTES and top.len <= _RANGE_BYTES:
-            _tw_bytes(t, 5, top.data, top.len)
-            _tw_bytes(t, 6, b.data, b.len)
-            _tw_bool(t, 7, true)
-            _tw_bool(t, 8, true)
-        end
-        compress.BufFree(b)
-        compress.BufFree(top)
+    _tw_i64(t, 3, k[0].nulls)
+    if k[0].ranged:
+        _tw_bytes(t, 5, k[0].high.data, k[0].high.len)
+        _tw_bytes(t, 6, k[0].low.data, k[0].low.len)
+        _tw_bool(t, 7, true)
+        _tw_bool(t, 8, true)
     end
     _tw_close(t, was)
 end
@@ -686,67 +1003,145 @@ func _put_bound(b &: compress.ByteBuf, c: _WCol*, i: int, low: bool):
     _put_plain(b, c[0].phys, c[0].len, c[0].vals, i, 1)
     if c[0].vals.kind == _K_DOUBLES:
         if c[0].vals.Doubles()[i] == 0.0: compress.BufSet(b, b.len - 1, low ? 128 : 0) end
+    else c[0].field.kind == Type.Float16:
+        if _half_at(c[0].vals, i) == 0.0: compress.BufSet(b, b.len - 1, low ? 128 : 0) end
     end
 end
 
-func _write_column(w: _Writer*, c: _WCol*):
-    start := w[0].at
+func _write_column(w: _Writer*, c: _WCol*, k: _WChunk*):
+    k[0].start = w[0].at
+    k[0].codec = w[0].codec
     codes := mem.MustAllocate(((c[0].vals.n as i64) * 4 + 4) as u64) as int*
     defer mem.Free(codes as void*)
-    mut width := 0
+    mut found := -1
     mut raw := 0 as i64
-    dict := _dictionary(w, c, codes, width, raw)
-    data := w[0].at
-    encoding := _encoding_of(c, dict)
-    raw += _data_pages(w, c, encoding, codes, width)
-    t := w[0].meta
-    mut m := t
-    m.last = 0
-    _tw_i64(m, 2, 0)
-    was := _tw_open(m, 3)
-    _tw_i32(m, 1, c[0].phys as i64)
-    _tw_list(m, 2, 5, dict ? 3 : 2)
-    _put_zigzag(m.buf, _E_RLE as i64)
-    _put_zigzag(m.buf, encoding as i64)
-    if dict: _put_zigzag(m.buf, _E_PLAIN as i64) end
-    _tw_list(m, 3, 8, c[0].field.list ? 3 : 1)
-    _tw_raw(m, c[0].field.name as void*, str.Len(c[0].field.name))
-    if c[0].field.list:
-        _tw_raw(m, "list" as void*, 4)
-        _tw_raw(m, "element" as void*, 7)
-    end
-    _tw_i32(m, 4, w[0].codec as i64)
-    _tw_i64(m, 5, _entries(c) as i64)
-    _tw_i64(m, 6, raw)
-    _tw_i64(m, 7, w[0].at - start)
-    _tw_i64(m, 9, data)
-    if dict: _tw_i64(m, 11, start) end
-    _tw_stats(m, c)
-    _tw_close(m, was)
-    compress.BufPush(m.buf, 0)
-    w[0].meta = m
+    k[0].dict = _dictionary(w, c, codes, found, raw)
+    k[0].data = w[0].at
+    k[0].encoding = _encoding_of(c, k[0].dict)
+    mut g := _WPages {}
+    raw += _data_pages(w, c, k[0].encoding, codes, _bits_for((found - 1) as i64), g)
+    _close_pages(g, k)
+    _keep_range(k, c, g.low, g.high)
+    _pages_free(g)
+    if c[0].bloom and c[0].vals.n > 0: k[0].bloom = _make_bloom(c, found > 0 ? found : c[0].vals.n) end
+    k[0].raw = raw
+    k[0].stored = w[0].at - k[0].start
+    k[0].entries = _entries(c) as i64
+    k[0].nulls = k[0].entries - (c[0].vals.n as i64)
 end
 
 func _write_group(w: _Writer*):
-    rows := _wcol(w, 0)[0].rows
+    rows := _wcol(w, 0)[0].counts[0]
     if rows == 0: ret end
-    start := w[0].at
-    w[0].meta.last = 0
-    _tw_list(w[0].meta, 1, 12, w[0].ncols)
+    if w[0].groups >= 32767:
+        _wrong(w, str.Clone("the file has too many row groups, raise SetGroupRows"))
+        ret
+    end
+    total := ((w[0].groups + 1) as u64) * (w[0].ncols as u64)
+    w[0].chunks = mem.MustReallocate(
+        w[0].chunks as void*, total * (size(_WChunk) as u64)
+    ) as _WChunk*
+    w[0].group_rows = mem.MustReallocate(
+        w[0].group_rows as void*, ((w[0].groups + 1) * 8) as u64
+    ) as i64*
+    w[0].group_rows[w[0].groups] = rows as i64
     repeat w[0].ncols in i:
-        c := _wcol(w, i)
-        _write_column(w, c)
+        k := _wchunk(w, w[0].groups, i)
+        mem.Set(k as void*, 0, size(_WChunk) as u64)
+        k[0] = _WChunk {}
+    end
+    w[0].groups++
+    repeat w[0].ncols in i:
+        c := _wcol(w, w[0].order[i])
+        w[0].column = i
+        w[0].page = 0
+        _write_column(w, c, _wchunk(w, w[0].groups - 1, i))
         _vals_clear(c[0].vals)
         compress.BufReset(c[0].defs)
         compress.BufReset(c[0].reps)
-        c[0].rows = 0
+        c[0].counts[0] = 0
     end
-    w[0].meta.last = 1
-    _tw_i64(w[0].meta, 2, w[0].at - start)
-    _tw_i64(w[0].meta, 3, rows as i64)
-    compress.BufPush(w[0].meta.buf, 0)
+    _drop_index(w, w[0].groups - 1)
+    _write_blooms(w, w[0].groups - 1)
     w[0].rows += rows as i64
-    w[0].groups++
+    w[0].heavy = false
+end
+
+func _tw_path(t &: _Tw, w: _Writer*, node: int):
+    n := _wnode(w, node)
+    if n[0].up >= 0: _tw_path(t, w, n[0].up) end
+    _tw_raw(t, n[0].name as void*, str.Len(n[0].name))
+    if n[0].shape == _S_LIST or n[0].shape == _S_ITEMS: _tw_raw(t, "list" as void*, 4) end
+    if n[0].shape == _S_MAP: _tw_raw(t, "key_value" as void*, 9) end
+    if n[0].shape == _S_ITEMS: _tw_raw(t, "element" as void*, 7) end
+end
+
+func _path_parts(w: _Writer*, node: int): int:
+    mut count := 0
+    mut at := node
+    until at >= 0:
+        shape := w[0].nodes[at].shape
+        count += shape == _S_ITEMS ? 3 : (shape == _S_LIST or shape == _S_MAP ? 2 : 1)
+        at = w[0].nodes[at].up
+    end
+    ret count
+end
+
+func _tw_chunk(t &: _Tw, w: _Writer*, c: _WCol*, k: _WChunk*):
+    t.last = 0
+    _tw_i64(t, 2, 0)
+    was := _tw_open(t, 3)
+    _tw_i32(t, 1, c[0].phys as i64)
+    _tw_list(t, 2, 5, k[0].dict ? 3 : 2)
+    _put_zigzag(t.buf, _E_RLE as i64)
+    _put_zigzag(t.buf, k[0].encoding as i64)
+    if k[0].dict: _put_zigzag(t.buf, _E_PLAIN as i64) end
+    _tw_list(t, 3, 8, _path_parts(w, c[0].node))
+    _tw_path(t, w, c[0].node)
+    _tw_i32(t, 4, k[0].codec as i64)
+    _tw_i64(t, 5, k[0].entries)
+    _tw_i64(t, 6, k[0].raw)
+    _tw_i64(t, 7, k[0].stored)
+    _tw_i64(t, 9, k[0].data)
+    if k[0].dict: _tw_i64(t, 11, k[0].start) end
+    _tw_stats(t, k)
+    if k[0].bloom_len > 0:
+        _tw_i64(t, 14, k[0].bloom_at)
+        _tw_i32(t, 15, k[0].bloom_len as i64)
+    end
+    _tw_close(t, was)
+    _tw_index(t, k)
+    if w[0].crypt.on:
+        lock := _tw_open(t, 8)
+        way := _tw_open(t, 1)
+        _tw_close(t, way)
+        _tw_close(t, lock)
+    end
+    compress.BufPush(t.buf, 0)
+end
+
+func _tw_groups(t &: _Tw, w: _Writer*):
+    _tw_list(t, 4, 12, w[0].groups)
+    repeat w[0].groups in g:
+        mut raw := 0 as i64
+        mut stored := 0 as i64
+        t.last = 0
+        _tw_list(t, 1, 12, w[0].ncols)
+        repeat w[0].ncols in i:
+            k := _wchunk(w, g, i)
+            raw += k[0].raw
+            stored += k[0].stored
+            _tw_chunk(t, w, _wcol(w, w[0].order[i]), k)
+        end
+        t.last = 1
+        _tw_i64(t, 2, raw)
+        _tw_i64(t, 3, w[0].group_rows[g])
+        _tw_i64(t, 5, _wchunk(w, g, 0)[0].start)
+        _tw_i64(t, 6, stored)
+        _tw_i32_short(t, 7, g)
+        compress.BufPush(t.buf, 0)
+    end
+    t.last = 4
 end
 
 func _tw_unit(t &: _Tw, id: int, kind: Type, utc: bool):
@@ -779,6 +1174,10 @@ func _tw_kind(t &: _Tw, field: Field):
         end
         Type.Uuid:
             logical = 14
+            break
+        end
+        Type.Float16:
+            logical = 15
             break
         end
         Type.Date:
@@ -867,45 +1266,70 @@ func _tw_leaf(t &: _Tw, c: _WCol*, name: str, rep: int):
     compress.BufPush(t.buf, 0)
 end
 
-func _tw_group(t &: _Tw, name: str, rep: int, kids: int, list: bool):
+func _tw_group(t &: _Tw, name: str, rep: int, kids: int, conv_id: int):
     t.last = 0
     if rep >= 0: _tw_i32(t, 3, rep as i64) end
     _tw_text(t, 4, name)
     _tw_i32(t, 5, kids as i64)
-    if list:
-        _tw_i32(t, 6, 3)
+    if conv_id > 0:
+        _tw_i32(t, 6, conv_id as i64)
         was := _tw_open(t, 10)
-        part := _tw_open(t, 3)
+        part := _tw_open(t, conv_id == 3 ? 3 : 2)
         _tw_close(t, part)
         _tw_close(t, was)
     end
     compress.BufPush(t.buf, 0)
 end
 
+func _tw_node(t &: _Tw, w: _Writer*, node: int):
+    n := _wnode(w, node)
+    rep := n[0].nullable ? 1 : 0
+    switch n[0].shape:
+        _S_LEAF:
+            _tw_leaf(t, _wcol(w, n[0].col), n[0].name, rep)
+            ret
+        end
+        _S_ITEMS:
+            _tw_group(t, n[0].name, rep, 1, 3)
+            _tw_group(t, "list", 2, 1, 0)
+            _tw_leaf(t, _wcol(w, n[0].col), "element", 1)
+            ret
+        end
+        _S_LIST:
+            _tw_group(t, n[0].name, rep, 1, 3)
+            _tw_group(t, "list", 2, 1, 0)
+            break
+        end
+        _S_MAP:
+            _tw_group(t, n[0].name, rep, 1, 1)
+            _tw_group(t, "key_value", 2, 2, 0)
+            break
+        end
+        else: _tw_group(t, n[0].name, rep, n[0].kids, 0) end
+    end
+    repeat node to w[0].nnodes - 1 in i:
+        if w[0].nodes[i].up == node: _tw_node(t, w, i) end
+    end
+end
+
 func _write_footer(w: _Writer*):
     mut t := _Tw {}
-    mut nodes := 1 + w[0].ncols
-    repeat w[0].ncols in i:
-        if _wcol(w, i)[0].field.list: nodes += 2 end
+    mut nodes := 1
+    mut tops := 0
+    repeat w[0].nnodes in i:
+        shape := w[0].nodes[i].shape
+        nodes += shape == _S_ITEMS ? 3 : (shape == _S_LIST or shape == _S_MAP ? 2 : 1)
+        if w[0].nodes[i].up < 0: tops++ end
     end
     _tw_i32(t, 1, 2)
     _tw_list(t, 2, 12, nodes)
-    _tw_group(t, "schema", -1, w[0].ncols, false)
-    repeat w[0].ncols in i:
-        c := _wcol(w, i)
-        rep := c[0].field.nullable ? 1 : 0
-        if c[0].field.list:
-            _tw_group(t, c[0].field.name, rep, 1, true)
-            _tw_group(t, "list", 2, 1, false)
-            _tw_leaf(t, c, "element", 1)
-        else:
-            _tw_leaf(t, c, c[0].field.name, rep)
-        end
+    _tw_group(t, "schema", -1, tops, 0)
+    repeat w[0].nnodes in i:
+        if w[0].nodes[i].up < 0: _tw_node(t, w, i) end
     end
     t.last = 2
     _tw_i64(t, 3, w[0].rows)
-    _tw_list(t, 4, 12, w[0].groups)
-    compress.BufPushBuf(t.buf, w[0].meta.buf)
+    _tw_groups(t, w)
     if w[0].keys.Len() > 0:
         _tw_list(t, 5, 12, w[0].keys.Len())
         repeat w[0].keys.Len() in i:
@@ -925,9 +1349,12 @@ func _write_footer(w: _Writer*):
         compress.BufPush(t.buf, 0)
     end
     compress.BufPush(t.buf, 0)
-    n := t.buf.len
-    _put_le(t.buf, n as i64, 4)
-    compress.BufPushBytes(t.buf, "PAR1" as void*, 4)
+    start := w[0].at
+    if w[0].crypt.on: _put_way(w) end
+    _ := _put_locked(w, _M_FOOTER, 0, 0, t.buf)
+    compress.BufReset(t.buf)
+    _put_le(t.buf, w[0].at - start, 4)
+    compress.BufPushBytes(t.buf, (w[0].crypt.on ? "PARE" : "PAR1") as void*, 4)
     _put(w, t.buf.data, t.buf.len)
     compress.BufFree(t.buf)
 end
@@ -943,7 +1370,8 @@ end
 
 func _flush(w: _Writer*) throw:
     try _check(w)
-    if w[0].ncols == 0 or w[0].done: ret end
+    if w[0].nnodes == 0 or w[0].done: ret end
+    if not _seal(w): try _check(w) end
     if not _even(w): _wrong(w, _uneven(w)) end
     try _check(w)
     _write_group(w)
@@ -951,13 +1379,18 @@ func _flush(w: _Writer*) throw:
 end
 
 func _uneven(w: _Writer*): str:
-    rows := _wcol(w, 0)[0].rows
+    first := _wcol(w, w[0].order[0])
+    rows := first[0].counts[0]
     repeat w[0].ncols in i:
-        c := _wcol(w, i)
-        if c[0].open: ret "column '" + c[0].field.name + "' has a list that is not closed" end
-        if c[0].rows != rows:
-            ret "column '" + c[0].field.name + "' has " + c[0].rows + " rows but '" +
-                _wcol(w, 0)[0].field.name + "' has " + rows
+        c := _wcol(w, w[0].order[i])
+        path := _path(w, c[0].node)
+        defer mem.Free(path as void*)
+        if c[0].open > 0: ret "column '" + path + "' has a list that is not closed" end
+        if c[0].counts[0] != rows:
+            lead := _path(w, first[0].node)
+            defer mem.Free(lead as void*)
+            ret "column '" + path + "' has " + c[0].counts[0] + " rows but '" + lead + "' has " +
+                rows
         end
     end
     ret str.Clone("the columns do not match")
@@ -966,8 +1399,9 @@ end
 func _finish(w: _Writer*) throw:
     try _check(w)
     if w[0].done: ret end
-    if w[0].ncols == 0: _wrong(w, str.Clone("the file has no columns")) end
+    if w[0].nnodes == 0: _wrong(w, str.Clone("the file has no columns")) end
     try _flush(w)
+    _write_index(w)
     _write_footer(w)
     w[0].done = true
     if w[0].to_file:

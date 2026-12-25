@@ -1,0 +1,430 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import conv
+import compress
+import encoding
+
+struct _Js:
+    pub p: u8* = null
+    pub n: int = 0
+    pub at: int = 0
+    pub w: _Writer* = null
+end
+
+func _js_stop(j &: _Js, what: str):
+    _wrong(j.w, "the JSON " + what + " at byte " + j.at)
+end
+
+func _js_peek(j &: _Js): int:
+    until j.at < j.n:
+        c := j.p[j.at] as int
+        if c != 32 and c != 10 and c != 13 and c != 9: ret c end
+        j.at++
+    end
+    ret 0
+end
+
+func _js_take(j &: _Js, want: int): bool:
+    if _js_peek(j) != want: ret false end
+    j.at++
+    ret true
+end
+
+func _js_hex(j &: _Js): int:
+    if j.at + 4 > j.n: ret -1 end
+    mut v := 0
+    repeat 4:
+        c := j.p[j.at] as int
+        mut d := -1
+        if c >= 48 and c <= 57: d = c - 48 end
+        if c >= 97 and c <= 102: d = c - 87 end
+        if c >= 65 and c <= 70: d = c - 55 end
+        if d < 0: ret -1 end
+        v = v * 16 + d
+        j.at++
+    end
+    ret v
+end
+
+func _js_utf8(b &: compress.ByteBuf, code: int):
+    if code < 128:
+        compress.BufPush(b, code)
+    else code < 2048:
+        compress.BufPush(b, 192 | (code >> 6))
+        compress.BufPush(b, 128 | (code & 63))
+    else code < 65536:
+        compress.BufPush(b, 224 | (code >> 12))
+        compress.BufPush(b, 128 | ((code >> 6) & 63))
+        compress.BufPush(b, 128 | (code & 63))
+    else:
+        compress.BufPush(b, 240 | (code >> 18))
+        compress.BufPush(b, 128 | ((code >> 12) & 63))
+        compress.BufPush(b, 128 | ((code >> 6) & 63))
+        compress.BufPush(b, 128 | (code & 63))
+    end
+end
+
+func _js_escape(j &: _Js, b &: compress.ByteBuf): bool:
+    if j.at >= j.n: ret false end
+    c := j.p[j.at] as int
+    j.at++
+    switch c:
+        34, 47, 92:
+            compress.BufPush(b, c)
+            ret true
+        end
+        98:
+            compress.BufPush(b, 8)
+            ret true
+        end
+        102:
+            compress.BufPush(b, 12)
+            ret true
+        end
+        110:
+            compress.BufPush(b, 10)
+            ret true
+        end
+        114:
+            compress.BufPush(b, 13)
+            ret true
+        end
+        116:
+            compress.BufPush(b, 9)
+            ret true
+        end
+        117: break end
+        else: ret false end
+    end
+    mut code := _js_hex(j)
+    if code >= 55296 and code < 56320:
+        if j.at + 2 > j.n: ret false end
+        if j.p[j.at] as int != 92 or j.p[j.at + 1] as int != 117: ret false end
+        j.at += 2
+        low := _js_hex(j)
+        if low < 56320 or low > 57343: ret false end
+        code = 65536 + ((code - 55296) << 10) + (low - 56320)
+    else code >= 56320 and code < 57344:
+        ret false
+    end
+    if code < 0: ret false end
+    _js_utf8(b, code)
+    ret true
+end
+
+func _js_string(j &: _Js, b &: compress.ByteBuf): bool:
+    compress.BufReset(b)
+    if not _js_take(j, 34):
+        _js_stop(j, "needs a string")
+        ret false
+    end
+    mut from := j.at
+    until j.at < j.n:
+        c := j.p[j.at] as int
+        if c == 34 or c == 92:
+            compress.BufPushBytes(b, _add(j.p as void*, from as i64), j.at - from)
+            j.at++
+            if c == 34: ret true end
+            if not _js_escape(j, b):
+                _js_stop(j, "has a bad escape")
+                ret false
+            end
+            from = j.at
+        else c < 32:
+            _js_stop(j, "has a bad character")
+            ret false
+        else:
+            j.at++
+        end
+    end
+    _js_stop(j, "ends early")
+    ret false
+end
+
+func _js_word(j &: _Js, word: str): bool:
+    size := str.Len(word)
+    if _js_peek(j) == 0 or j.at + size > j.n: ret false end
+    letters := word as void* as u8*
+    repeat size in i:
+        if j.p[j.at + i] != letters[i]: ret false end
+    end
+    j.at += size
+    ret true
+end
+
+func _js_number(j &: _Js, b &: compress.ByteBuf): bool:
+    compress.BufReset(b)
+    _ := _js_peek(j)
+    mut digits := 0
+    until j.at < j.n:
+        c := j.p[j.at] as int
+        digit := c >= 48 and c <= 57
+        if not digit and c != 43 and c != 45 and c != 46 and c != 69 and c != 101: break end
+        if digit: digits++ end
+        compress.BufPush(b, c)
+        j.at++
+    end
+    if digits == 0: _js_stop(j, "has something that is not a value") end
+    ret digits > 0
+end
+
+func _js_text(b &: compress.ByteBuf): str:
+    ret _copy_text(b.data, b.len as i64)
+end
+
+func _js_bytes(w: _Writer*, node: int, b &: compress.ByteBuf):
+    text := _js_text(b)
+    defer mem.Free(text as void*)
+    mut raw := compress.NewByteBufCap(b.len + 4)
+    defer compress.BufFree(raw)
+    try:
+        raw.len = encoding.Base64DecodeBytes(text, raw.data, raw.cap)
+        _add_raw(w, node, raw.data, raw.len)
+    catch _e:
+        _trouble(w, node, "needs Base64 text")
+    end
+end
+
+func _js_figure(w: _Writer*, node: int, kind: Type, text: str):
+    try:
+        if kind == Type.Float16 or kind == Type.Float or kind == Type.Double:
+            _add_double(w, node, conv.ParseFloat(text))
+        else kind == Type.UInt64 and str.Len(text) > 18:
+            mut wide := 0 as i128
+            if _scan_decimal(
+                text, 20, 0, wide
+            ) and wide >= (0 as i128) and (wide >> 64) == (0 as i128):
+                c := _slot(w, node)
+                if c != null:
+                    _vals_word(c[0].vals, wide as i64)
+                    _mark(c, c[0].max_def)
+                end
+            else:
+                _wrong(w, "'" + text + "' is not a number that fits")
+            end
+        else:
+            _add_long(w, node, conv.ParseInt(text))
+        end
+    catch _e:
+        _wrong(w, "'" + text + "' is not a number that fits")
+    end
+end
+
+func _js_scalar(w: _Writer*, node: int, b &: compress.ByteBuf, quoted: bool, key: bool):
+    c := _leaf_at(w, node)
+    if c == null: ret end
+    kind := c[0].field.kind
+    if kind == Type.String or kind == Type.Json:
+        if quoted: _add_raw(w, node, b.data, b.len) else:
+            _mismatch(w, c, "a number")
+        end
+        ret
+    end
+    if kind == Type.Bytes and quoted:
+        _js_bytes(w, node, b)
+        ret
+    end
+    text := _js_text(b)
+    defer mem.Free(text as void*)
+    number := c[0].vals.kind == _K_DOUBLES or kind == Type.Float16 or
+        kind as int >= Type.Int8 as int and kind as int <= Type.UInt64 as int
+    if number:
+        if quoted and not key: _mismatch(w, c, "text") else:
+            _js_figure(w, node, kind, text)
+        end
+    else kind == Type.Bool:
+        if key and (text == "true" or text == "false"): _add_bool(w, node, text == "true") else:
+            _mismatch(w, c, quoted ? "text" : "a number")
+        end
+    else kind == Type.Decimal or quoted:
+        _add_text(w, node, text)
+    else:
+        _js_figure(w, node, kind, text)
+    end
+end
+
+func _js_child(w: _Writer*, up: int, b &: compress.ByteBuf): int:
+    repeat up + 1 to w[0].nnodes - 1 in i:
+        if w[0].nodes[i].up != up: continue end
+        if str.Len(w[0].nodes[i].name) != b.len: continue end
+        name := w[0].nodes[i].name as void* as u8*
+        cells := b.data as u8*
+        mut same := 0
+        until same < b.len and name[same] == cells[same]: same++ end
+        if same == b.len: ret i end
+    end
+    ret -1
+end
+
+func _js_object(j &: _Js, node: int, b &: compress.ByteBuf):
+    w := j.w
+    if not _js_take(j, 123):
+        _js_stop(j, "needs an object")
+        ret
+    end
+    seen := mem.MustAllocateZeroed((w[0].nnodes + 1) as u64) as u8*
+    defer mem.Free(seen as void*)
+    mut more := not _js_take(j, 125)
+    until more and not w[0].failed:
+        if not _js_string(j, b): ret end
+        child := _js_child(w, node, b)
+        if child < 0:
+            name := _js_text(b)
+            _wrong(w, "there is no column '" + name + "'")
+            mem.Free(name as void*)
+            ret
+        end
+        if seen[child] != 0 as u8:
+            _trouble(w, child, "is given twice")
+            ret
+        end
+        seen[child] = 1
+        if not _js_take(j, 58):
+            _js_stop(j, "needs a colon")
+            ret
+        end
+        _js_value(j, child, b)
+        if w[0].failed: ret end
+        more = _js_take(j, 44)
+        if not more and not _js_take(j, 125): _js_stop(j, "needs a comma or a closing brace") end
+    end
+    repeat node + 1 to w[0].nnodes - 1 in i:
+        if w[0].nodes[i].up == node and seen[i] == 0 as u8: _add_null(w, i) end
+    end
+end
+
+func _js_map(j &: _Js, node: int, b &: compress.ByteBuf):
+    w := j.w
+    if not _js_take(j, 123):
+        _js_stop(j, "needs an object")
+        ret
+    end
+    mut key := -1
+    mut value := -1
+    repeat node + 1 to w[0].nnodes - 1 in i:
+        if w[0].nodes[i].up == node:
+            if key < 0: key = i else:
+                value = i
+            end
+        end
+    end
+    _list_open(w, node)
+    mut more := not _js_take(j, 125)
+    until more and not w[0].failed:
+        if not _js_string(j, b): ret end
+        _js_scalar(w, key, b, true, true)
+        if not _js_take(j, 58):
+            _js_stop(j, "needs a colon")
+            ret
+        end
+        _js_value(j, value, b)
+        if w[0].failed: ret end
+        more = _js_take(j, 44)
+        if not more and not _js_take(j, 125): _js_stop(j, "needs a comma or a closing brace") end
+    end
+    _list_close(w, node)
+end
+
+func _js_list(j &: _Js, node: int, b &: compress.ByteBuf):
+    w := j.w
+    if not _js_take(j, 91):
+        _js_stop(j, "needs an array")
+        ret
+    end
+    items := w[0].nodes[node].shape == _S_ITEMS
+    mut kid := node
+    if not items:
+        kid++
+        until w[0].nodes[kid].up != node: kid++ end
+    end
+    _list_open(w, node)
+    mut more := not _js_take(j, 93)
+    until more and not w[0].failed:
+        if items: _js_plain(j, node, b) else:
+            _js_value(j, kid, b)
+        end
+        if w[0].failed: ret end
+        more = _js_take(j, 44)
+        if not more and not _js_take(j, 93): _js_stop(j, "needs a comma or a closing bracket") end
+    end
+    _list_close(w, node)
+end
+
+func _js_plain(j &: _Js, node: int, b &: compress.ByteBuf):
+    head := _js_peek(j)
+    switch head:
+        34:
+            if _js_string(j, b): _js_scalar(j.w, node, b, true, false) end
+            ret
+        end
+        91, 123:
+            _trouble(j.w, node, "takes one value, not an array or object")
+            ret
+        end
+        110:
+            if _js_word(j, "null"):
+                _add_null(j.w, node)
+                ret
+            end
+            break
+        end
+        116, 102:
+            yes := _js_word(j, "true")
+            if yes or _js_word(j, "false"):
+                _add_bool(j.w, node, yes)
+                ret
+            end
+            break
+        end
+    end
+    if _js_number(j, b): _js_scalar(j.w, node, b, false, false) end
+end
+
+func _js_value(j &: _Js, node: int, b &: compress.ByteBuf):
+    if _js_peek(j) == 110 and _js_word(j, "null"):
+        _add_null(j.w, node)
+        ret
+    end
+    switch j.w[0].nodes[node].shape:
+        _S_STRUCT: _js_object(j, node, b) break end
+        _S_MAP: _js_map(j, node, b) break end
+        _S_LIST, _S_ITEMS: _js_list(j, node, b) break end
+        else: _js_plain(j, node, b) end
+    end
+end
+
+func _add_json(w: _Writer*, text: str):
+    if w == null: ret end
+    if w[0].failed: ret end
+    if w[0].nnodes == 0:
+        _wrong(w, str.Clone("define the columns before AddJson"))
+        ret
+    end
+    if not _begin(w, 0): ret end
+    mut j := _Js { p = text as void* as u8*, n = str.Len(text), w = w }
+    mut b := compress.NewByteBuf()
+    defer compress.BufFree(b)
+    many := _js_take(j, 91)
+    mut more := not many or not _js_take(j, 93)
+    until more and not w[0].failed:
+        _js_object(j, -1, b)
+        more = many and _js_take(j, 44)
+        if many and not more and not _js_take(j, 93): _js_stop(j, "needs a comma or a closing bracket") end
+    end
+    if _js_peek(j) != 0 or j.at < j.n: _js_stop(j, "has something after the end") end
+end

@@ -58,6 +58,12 @@ struct _Chunk:
     pub min_len: int = 0
     pub max: u8* = null
     pub max_len: int = 0
+    pub places_at: i64 = 0
+    pub places_len: i64 = 0
+    pub bounds_at: i64 = 0
+    pub bounds_len: i64 = 0
+    pub bloom_at: i64 = 0
+    pub locked: bool = false
 end
 
 struct _File:
@@ -77,6 +83,8 @@ struct _File:
     pub texts: Vector<str> = Vector {}
     pub created: str = ""
     pub owns_created: bool = false
+    pub crypt: _Crypt = _Crypt {}
+    pub extra: Vector<compress.ByteBuf> = Vector {}
 end
 
 func _read_at(f: _File*, at: i64, dst: void*, n: i64) throw:
@@ -429,6 +437,10 @@ func _read_chunk_meta(r &: _Tr, kind: int, c: _Chunk*, legacy: bool):
                 _read_stats(r, sub, c, legacy)
                 break
             end
+            14:
+                c[0].bloom_at = _tr_int(r, sub)
+                break
+            end
             else: _tr_skip(r, sub, 0) end
         end
     end
@@ -443,6 +455,21 @@ func _signed_order(n: _Node*): bool:
         Type.Decimal: ret n[0].phys == _P_INT32 or n[0].phys == _P_INT64 end
         else: ret false end
     end
+end
+
+func _read_locked_meta(
+    f: _File*, r &: _Tr, kind: int, group: int, leaf: int, legacy: bool
+) throw:
+    mut n := 0
+    p := _tr_view(r, kind, n)
+    if r.bad: throw _corrupt("bad row group") end
+    mut at := _Spot { kind = _M_META, group = group, column = leaf }
+    mut taken := 0 as i64
+    part := try _unlock(f[0].crypt, at, p, 0, n as i64, taken)
+    f[0].extra.Push(part)
+    mut own := _Tr { p = part.data as u8*, n = part.len as i64 }
+    _read_chunk_meta(own, 12, _file_chunk(f, group, leaf), legacy)
+    if own.bad: throw _corrupt("bad row group") end
 end
 
 func _read_group(f: _File*, r &: _Tr, group: int) throw:
@@ -470,9 +497,19 @@ func _read_group(f: _File*, r &: _Tr, group: int) throw:
                         _tr_skip(r, sub, 0)
                     else part == 3:
                         _read_chunk_meta(r, sub, c, legacy)
+                    else part == 4:
+                        c[0].places_at = _tr_int(r, sub)
+                    else part == 5:
+                        c[0].places_len = _tr_int(r, sub)
+                    else part == 6:
+                        c[0].bounds_at = _tr_int(r, sub)
+                    else part == 7:
+                        c[0].bounds_len = _tr_int(r, sub)
                     else part == 8:
-                        c[0].ready = false
-                        _tr_skip(r, sub, 0)
+                        c[0].locked = true
+                        if _read_unit(r, sub) != 1 or not f[0].crypt.on: c[0].ready = false end
+                    else part == 9 and f[0].crypt.on and c[0].ready:
+                        try _read_locked_meta(f, r, sub, group, i, legacy)
                     else:
                         _tr_skip(r, sub, 0)
                     end
@@ -566,7 +603,7 @@ func _read_footer(f: _File*, n: int) throw:
     if rows != f[0].rows: throw _corrupt("the row counts do not match") end
 end
 
-func _load(f: _File*) throw:
+func _load(f: _File*, key: Key) throw:
     if f[0].size < 12: throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic") end
     tail := mem.MustAllocateZeroed(8 as u64) as u8*
     defer mem.Free(tail as void*)
@@ -574,16 +611,33 @@ func _load(f: _File*) throw:
     head := _u32(tail, 0)
     try _read_at(f, f[0].size - 8, tail as void*, 8)
     magic := _u32(tail, 4)
-    if magic == 1163018576:
-        throw _fail(ErrorKind.Unsupported, "encrypted files are not supported", "parquet.encrypted")
+    locked := magic == 1163018576
+    keyed := key.size != 0 or key.data != null
+    if locked and not keyed:
+        throw _fail(
+            ErrorKind.InvalidArgument,
+            "the file is encrypted, open it with its key",
+            "parquet.encrypted"
+        )
     end
-    if head != 827474256 or magic != 827474256:
+    if head != magic or (magic != 827474256 and not locked):
         throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic")
+    end
+    if keyed and not _crypt_set(f[0].crypt, key):
+        throw _fail(ErrorKind.InvalidArgument, "the key must have 16 or 32 bytes", "parquet.key")
     end
     n := _u32(tail, 0)
     if n > f[0].size - 12 or n > _MAX_FOOTER as i64: throw _short() end
     f[0].footer = mem.MustAllocateZeroed((n + 1) as u64) as u8*
     try _read_at(f, f[0].size - 8 - n, f[0].footer as void*, n)
+    if locked:
+        part := try _open_footer(f[0].crypt, f[0].footer, n)
+        mem.Free(f[0].footer as void*)
+        f[0].footer = part.data as u8*
+        try _read_footer(f, part.len)
+        ret
+    end
+    if f[0].crypt.on: try _check_footer(f[0].crypt, f[0].footer, n) end
     try _read_footer(f, n as int)
 end
 
@@ -610,6 +664,12 @@ func _file_free(f: _File*):
     end
     f[0].keys.Free()
     f[0].texts.Free()
+    repeat f[0].extra.Len() in i:
+        mut part := f[0].extra.Get(i)
+        compress.BufFree(part)
+    end
+    f[0].extra.Free()
+    _crypt_free(f[0].crypt)
     if f[0].owns_created: mem.Free(f[0].created as void*) end
     mem.Free(f as void*)
 end
@@ -620,7 +680,7 @@ func _new_file(): _File*:
     ret f
 end
 
-func _open_file(path: str): _File* throw:
+func _open_file(path: str, key: Key): _File* throw:
     fp := compress.FileOpenRead(path)
     if fp == null:
         throw _fail(ErrorKind.NotFound, "cannot open file", "parquet.open").WithPath(path).Wrap(
@@ -631,7 +691,7 @@ func _open_file(path: str): _File* throw:
     f[0].fp = fp
     f[0].size = compress.FileSize(fp)
     try:
-        _load(f)
+        _load(f, key)
     catch e:
         _file_free(f)
         throw e.WithPath(path).Wrap("parquet")
@@ -639,13 +699,13 @@ func _open_file(path: str): _File* throw:
     ret f
 end
 
-func _open_bytes(p: void*, n: int): _File* throw:
+func _open_bytes(p: void*, n: int, key: Key): _File* throw:
     f := _new_file()
     f[0].size = (n < 0 ? 0 : n) as i64
     f[0].mem = mem.MustAllocateZeroed((f[0].size + 1) as u64) as u8*
     if n > 0: mem.Copy(f[0].mem as void*, p, n as u64) end
     try:
-        _load(f)
+        _load(f, key)
     catch e:
         _file_free(f)
         throw e.Wrap("parquet")

@@ -83,20 +83,17 @@ func sl_walked(s &: Sema, v &: Vf, a &: at.Ast, cursor: int): int:
 end
 
 func sl_arm(s &: Sema, v &: Vf, a &: at.Ast, nid: int): Slot:
+    mut some := false
     repeat at.ChildCount(a, nid) in i:
-        arm := at.Child(a, nid, i)
-        blk := arm == 0 ? 0 : at.At(a, arm).b
-        n := blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK ? 0 : at.ChildCount(a, blk)
-        tail := n == 0 ? 0 : at.Child(a, blk, n - 1)
-        k := at.KindOf(a, tail)
-        if tail != 0 and (k == at.AST_EXPR_STMT or k == at.AST_RETURN) and at.At(a, tail).a != 0:
-            q := sl_item(s, v, a, at.At(a, tail).a)
-            if q.ok:
-                ret Slot { ok = true, item = nid }
-            end
+        mut ys := Vector {} as Vector<int>
+        mt_yields(a, at.Child(a, nid, i), ys)
+        each y in ys:
+            q := sl_item(s, v, a, y)
+            some = some or q.ok
         end
+        ys.Free()
     end
-    ret Slot {}
+    ret some ? Slot { ok = true, item = nid } : Slot {}
 end
 
 func sl_item(s &: Sema, v &: Vf, a &: at.Ast, nid: int): Slot:
@@ -719,7 +716,8 @@ func sl_twins_settled(s &: Sema, v &: Vf, a &: at.Ast, call: int, q: Slot): str:
 end
 
 func sl_event(s &: Sema, v &: Vf, a &: at.Ast, call: int, nid: int, keep: bool):
-    if not sl_owns(s, a, nid):
+    if not sl_owns(s, a, nid) or keep and at.KindOf(a, call) == at.AST_CALL and dy_is(at.At(a, nid).type_str) and
+        dy_param(s, a, call, nid, false, 0):
         ret
     end
     mut q := sl_of(s, v, a, nid, 0)
@@ -1008,6 +1006,21 @@ func sl_outside(v &: Vf, a &: at.Ast, lhs: int): bool:
     ret at.KindOf(a, lhs) != at.AST_IDENTIFIER or vf_decl_of(v, a, at.At(a, lhs).name, lhs) == 0
 end
 
+// The called function frees a field of the struct that is built for this call,
+// so the name that the field was filled from is freed as well.
+func sl_spent_fields(s &: Sema, v &: Vf, a &: at.Ast, call: int, slot: int, lit: int):
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT or at.At(a, f).a == 0:
+            continue
+        end
+        if str.Len(vf_path(a, vl_bare(a, at.At(a, f).a))) > 0 and
+            not tl_owed(s, v, a, call, slot, lit, at.At(a, f).name):
+            sl_spent(s, v, a, call, at.At(a, f).a, true, 0)
+        end
+    end
+end
+
 func sl_check(s &: Sema, v &: Vf, a &: at.Ast):
     copies := sl_copies(s, v, a)
     mut i := 0
@@ -1048,6 +1061,9 @@ func sl_check(s &: Sema, v &: Vf, a &: at.Ast):
                 end
                 if not boxed and sl_takes(s, a, n, j + 1, c):
                     sl_spent(s, v, a, n, c, not at.At(a, c).ref_arg, 0)
+                end
+                if not boxed and at.KindOf(a, c) == at.AST_STRUCT_LIT and vl_user_fn(a, su_call_decl(s, n)):
+                    sl_spent_fields(s, v, a, n, j + 1, c)
                 end
                 if boxed ? vl_keeps_arg(vf_method(a, n)) : vf_effect(s, a, n, j + 1) != VF_READ:
                     sl_event(s, v, a, n, c, boxed or vf_effect(s, a, n, j + 1) == VF_UNKNOWN)

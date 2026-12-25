@@ -317,6 +317,10 @@ func vf_roots(s &: Sema, v &: Vf, a &: at.Ast, nid: int, out &: Vector<str>, dep
         vf_roots(s, v, a, n.c, out, depth + 1)
         ret
     end
+    if mt_value(a, nid):
+        mt_roots(s, v, a, nid, out, depth)
+        ret
+    end
     if vf_literal(k):
         repeat at.ChildCount(a, nid) in i:
             if vf_holds(s, v, a, nid, i):
@@ -489,6 +493,7 @@ func vf_hands_back(s &: Sema, a &: at.Ast, decl: int): bool:
         end
         mut out := Vector {} as Vector<str>
         vf_roots(s, w, a, e, out, 0)
+        ds_field_roots(s, w, a, e, true, out)
         repeat out.Len() in j:
             x := out.Get(j)
             if str.Equals(x, "this") or str.StartsWith(x, "@") or vf_param(w, a, x):
@@ -588,7 +593,14 @@ func vf_borrows(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
                 ret true
             end
         end
-        ret false
+        ret n.kind == at.AST_STRUCT_LIT and ds_omits_lent(s, a, nid, 0)
+    end
+    if n.kind == at.AST_CAST and dy_is(n.type_str):
+        ret (not dy_box(a, nid) or str.Len(vl_type_paths(s, a, at.At(a, n.a).type_str)) > 0) and
+            vf_borrows(s, v, a, n.a)
+    end
+    if mt_value(a, nid):
+        ret mt_borrows(s, v, a, nid)
     end
     if n.kind != at.AST_CALL:
         ret false
@@ -599,7 +611,10 @@ func vf_borrows(s &: Sema, v &: Vf, a &: at.Ast, nid: int): bool:
         if hd_view(s, a, nid):
             ret true
         end
-        ret d != 0 and at.At(a, d).a != 0 and su_fn_idx(s, d) >= 0 and vf_hands_back(s, a, d)
+        if d == 0 or at.At(a, d).a == 0 or su_fn_idx(s, d) < 0 or not vf_hands_back(s, a, d):
+            ret false
+        end
+        ret not ds_passes_new(s, v, a, nid)
     end
     m := vf_method(a, nid)
     ret str.Equals(m, "get") or str.Equals(m, "first") or str.Equals(m, "last") or
@@ -619,6 +634,9 @@ func vf_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
             rts := at.At(a, recv).type_str
             if str.Equals(rts, "str"):
                 ret VF_READ
+            end
+            if dy_is(rts):
+                ret str.Equals(vf_method(a, call), "free") ? VF_FREE : VF_READ
             end
             if ow_is_container(rts):
                 m := vf_method(a, call)
@@ -2021,6 +2039,17 @@ func vf_node(s &: Sema, v &: Vf, a &: at.Ast, nid: int):
     if vf_literal(k):
         vf_shares(s, v, a, nid)
     end
+    if k == at.AST_STRUCT_LIT and ds_omits_lent(s, a, nid, 0):
+        vf_diag(
+            s,
+            v,
+            a,
+            VF_ESCAPE_CODE,
+            nid,
+            i18.Tr("the default value of a field that is left out here is memory that a global owns"),
+            i18.Tr("give the field a value here, or make its default a new value, such as an empty list")
+        )
+    end
     if k == at.AST_EACH and at.At(a, nid).a != 0:
         n := at.At(a, nid)
         if ow_is_container(at.At(a, n.a).type_str) and n.b != 0:
@@ -2100,6 +2129,7 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
             vl_function(s, v, a)
             if not str.StartsWith(at.At(a, fnid).name, "salamWs"):
                 SemaLostText(s, v, a)
+                dy_check(s, v, a)
             end
         end
         vf_free(v)
@@ -2118,4 +2148,7 @@ pub func SemaVerify(s &: Sema, a &: at.Ast, start: int, total: int):
     g_vl_sum.Free()
     g_vl_sum = HashMap {} as HashMap<str, int>
     g_vl_bits.Clear()
+    g_dy_builds.Free()
+    g_dy_builds = HashMap {} as HashMap<int, bool>
+    g_dy_unsure.Free()
 end

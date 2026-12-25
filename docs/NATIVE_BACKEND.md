@@ -97,7 +97,9 @@ of a value known to be non-negative is such a move (`SALAM_NG_OFF=a64sxz`). A
 logical op without a separate instruction (`SALAM_NG_OFF=a64wfuse`). Atomics
 are `ldaxr`/`stlxr` loops. A scalar float load whose value is then copied to
 every lane, as in a matrix kernel that multiplies a row element into a whole
-vector, is one `ld1r` (`SALAM_NG_OFF=a64ld1r`).
+vector, is one `ld1r` (`SALAM_NG_OFF=a64ld1r`). When a block reaches the same
+`base + index * scale` at several offsets, the sum is computed once and the
+accesses use it with an immediate offset (`SALAM_NG_OFF=a64ash`).
 
 On macOS the same code goes into a Mach-O object with
 `ARM64_RELOC_BRANCH26`, `PAGE21`/`PAGEOFF12` and their GOT forms, and an
@@ -543,7 +545,7 @@ point, plus part files named after it:
 | `ng_lvec.salam`  | `_legal` checks, `_classify` instruction classes, `_iv` loop shape and induction variables, `_match` matching, `_emit` helpers, `_body` vector body, `_transform` tail and rewrite                                                                                                                                                                                                                                                                   |
 | `ng_ra.salam`    | `_live` liveness, `_coalesce` coalescing, `_scan` linear scan, `_rewrite` spill rewrite, `_frame` slots and frame, `_cse` scratch reuse                                                                                                                                                                                                                                                                                                              |
 | `ng_enc.salam`   | `_modrm` ModRM, `_vex` VEX, `_x86` 32-bit x86, `_ins` instructions, `_frame` prologue and unwind, `_peephole` peepholes, `_layout` block layout                                                                                                                                                                                                                                                                                                      |
-| `ng_a64.salam`   | `_enc` words, `_flags` flags, `_ops` memory, ALU, atomics, `_frame` prologue and unwind, `_ins` instructions, `_vec` vectors                                                                                                                                                                                                                                                                                                                         |
+| `ng_a64.salam`   | `_ash` shared addresses, `_enc` words, `_flags` flags, `_ops` memory, ALU, atomics, `_frame` prologue and unwind, `_ins` instructions, `_vec` vectors                                                                                                                                                                                                                                                                                                |
 | `ng_arm.salam`   | `_enc` words, `_mem` memory, `_ops` VFP, ALU, atomics, frame, `_ins` instructions                                                                                                                                                                                                                                                                                                                                                                    |
 | `ng_rv64.salam`  | `_enc` formats, `_mem` memory, `_alu` ALU and fused branches, `_ops` conditions, atomics, frame, `_ins` instructions, `_compress` compressed forms                                                                                                                                                                                                                                                                                                   |
 | `ng_legal.salam` | `_build` builders, `_divmod` and `_math` wide arithmetic, `_ops` shifts, compares, memory, `_call` calls, `_helpers` runtime helpers, `_one` per instruction rewrite, `_narrow` narrowing back to 32 bits                                                                                                                                                                                                                                            |
@@ -1725,7 +1727,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fmadd`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2169,6 +2171,31 @@ In `17_n_queens` the four reloads at the end of every loop turn are gone:
 104.6M instructions become 85.6M (LLVM: 108.3M), and the minimum of 165
 alternating runs goes from 42.3 to 40.4 ms. LLVM needs 38.9 ms.
 
+## Float loops on AArch64
+
+Loops over float arrays use NEON in more cases, with the same results as the
+scalar loop, NaN and signed zero included:
+
+- `lvflt`: comparisons, selects, negation, absolute value, square root and
+  stores of a value that does not change in the loop have vector forms;
+- `lvbase`: `p[base + i]`, where `base` does not change in the loop, counts as
+  an indexed access;
+- `fcsel`: a branch that only picks one of two floats becomes `fcsel`, so the
+  loop has one block and can use vectors. A value carried from one turn to the
+  next keeps its branch;
+- `fabsop`: a call to the C library's `fabsf` or `fabs` is one `fabs`, and on
+  macOS `sqrtf` and `sqrt` are one `fsqrt`;
+- `vf3`: a vector operation writes a third register instead of a copied operand;
+- `fmadd`: a multiplication and the addition or subtraction that uses it become
+  one `fmadd` or `fmla` when both carry `contract` in the IR. The compiler sets
+  it for `std/ai/tensor` and for builds with `--fp-contract`, never for other
+  code.
+
+The check before a vector loop compares the exact address ranges on every
+target, so two buffers that only touch still use vectors. Accesses to the same
+array with the same base share one range. A loop that stores to `p[i]` and
+`p[i + 1]` stays scalar.
+
 ## Loops that read one array from both ends
 
 On x86-64 a loop such as `a[i] = a[i] + a[n - 1 - i]` can now use vectors:
@@ -2176,8 +2203,7 @@ On x86-64 a loop such as `a[i] = a[i] + a[n - 1 - i]` can now use vectors:
 - `revsub`: an index of the form `k - i`, where `k` does not change in the loop,
   counts as a reversed access. When both ends belong to the same array a check
   before the loop compares the two address ranges; if they meet, the scalar loop
-  runs. For accesses as wide as one lane this check is exact, so ranges that only
-  touch still use vectors;
+  runs. The check is exact, so ranges that only touch still use vectors;
 - `sxsub`: `k - i` in 32 bits, known not to overflow, is computed in 64 bits when
   `i` already is a 64 bit value, so the sign extension on every turn is dropped.
 

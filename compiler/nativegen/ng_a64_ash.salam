@@ -1,0 +1,167 @@
+package nativegen
+
+pub struct A64Ash:
+    pub mb: Vector<int> = Vector {}
+    pub mi: Vector<int> = Vector {}
+    pub ms: Vector<int> = Vector {}
+    pub at: Vector<int> = Vector {}
+    pub far: Vector<int> = Vector {}
+    pub reg: Vector<int> = Vector {}
+    pub open: Vector<int> = Vector {}
+end
+
+func a64_ash_size(g &: Ng, i: int): int:
+    op := g.mc.op[i]
+    if op == M_VLD or op == M_VST or op == M_VBLEND:
+        ret 16
+    end
+    if op == M_LDZX or op == M_LDSX:
+        ret g.mc.sz2[i]
+    end
+    ret g.mc.sz[i]
+end
+
+func a64_ash_fits(d: i64, sz: int): bool:
+    if d >= (-256 as i64) and d <= (255 as i64):
+        ret true
+    end
+    s := sz as i64
+    ret s > (0 as i64) and d > (0 as i64) and d % s == (0 as i64) and d / s < (4096 as i64)
+end
+
+func a64_ash_close(s &: A64Ash, r: int):
+    mut k := 0
+    until k < s.open.Len():
+        q := s.open[k]
+        if r < 0 or s.mb[q] == r or s.mi[q] == r:
+            s.open[k] = s.open[s.open.Len() - 1]
+            _p := s.open.Pop()
+        else:
+            k++
+        end
+    end
+end
+
+func a64_ash_add(g &: Ng, s &: A64Ash, i: int): int:
+    if g.mc.mk[i] != MK_BI or g.mc.op[i] == M_LEA or g.mc.mb[i] < VBASE or g.mc.mi[i] < VBASE:
+        ret -1
+    end
+    sz := a64_ash_size(g, i)
+    d := g.mc.md[i]
+    if not a64_ash_fits(d, sz):
+        ret -1
+    end
+    ms := g.mc.ms[i]
+    far := d != (0 as i64) or sz > 8 or (ms != 1 and ms != sz)
+    each q in s.open:
+        if s.mb[q] == g.mc.mb[i] and s.mi[q] == g.mc.mi[i] and s.ms[q] == ms:
+            if far:
+                s.far[q] = s.far[q] + 1
+            end
+            ret q
+        end
+    end
+    if s.open.Len() >= 6:
+        ret -1
+    end
+    s.mb.Push(g.mc.mb[i])
+    s.mi.Push(g.mc.mi[i])
+    s.ms.Push(ms)
+    s.at.Push(i)
+    s.far.Push(far ? 1 : 0)
+    s.reg.Push(-1)
+    s.open.Push(s.mb.Len() - 1)
+    ret s.mb.Len() - 1
+end
+
+func a64_ash_free(s &: A64Ash):
+    s.mb.Free()
+    s.mi.Free()
+    s.ms.Free()
+    s.at.Free()
+    s.far.Free()
+    s.reg.Free()
+    s.open.Free()
+end
+
+func a64_addr_share(g &: Ng):
+    if g.fv_val.Len() > 0 or g.mc.bstart.Len() != g.b_first.Len() or not a64_on(g, A64_OFF_ASH):
+        ret
+    end
+    n := g.mc.op.Len()
+    mut own := Vector {} as Vector<int>
+    repeat n:
+        own.Push(-1)
+    end
+    mut s := A64Ash {}
+    mut uses := Vector {} as Vector<int>
+    mut defs := Vector {} as Vector<int>
+    repeat g.mc.bstart.Len() in b:
+        if g.mc.bstart[b] < 0:
+            continue
+        end
+        a64_ash_close(s, -1)
+        mut i := g.mc.bstart[b]
+        until i < g.mc.bend[b]:
+            op := g.mc.op[i]
+            own[i] = a64_ash_add(g, s, i)
+            if op == M_CALL or op == M_CALLR or op == M_LABEL:
+                a64_ash_close(s, -1)
+            else s.open.Len() > 0:
+                mi_regs(g, i, uses, defs)
+                each d in defs:
+                    if d >= VBASE:
+                        a64_ash_close(s, d)
+                    end
+                end
+            end
+            i++
+        end
+    end
+    uses.Free()
+    defs.Free()
+    mut any := false
+    each f in s.far:
+        any = any or f > 1
+    end
+    if not any:
+        own.Free()
+        a64_ash_free(s)
+        ret
+    end
+    mut o := mc_take(g)
+    mut nidx := Vector {} as Vector<int>
+    g.mc_dv = -1
+    sv_isy := g.isy
+    g.isy = false
+    repeat n in i2:
+        nidx.Push(g.mc.op.Len())
+        g.mc_loc = o.loc[i2]
+        q := own[i2]
+        if q < 0 or s.far[q] < 2:
+            _c := mi_clone(g, o, i2)
+            continue
+        end
+        if s.reg[q] < 0:
+            s.reg[q] = gpr(g)
+            _l := e_rm(g, M_LEA, 8, s.reg[q],
+                Mem { k = MK_BI, b = s.mb[q], i = s.mi[q], s = s.ms[q], d = 0 as i64 })
+        end
+        j := mi_clone(g, o, i2)
+        g.mc.mb[j] = s.reg[q]
+        g.mc.mi[j] = -1
+        g.mc.ms[j] = 1
+    end
+    nidx.Push(g.mc.op.Len())
+    g.isy = sv_isy
+    repeat g.mc.bstart.Len() in bb:
+        if g.mc.bstart[bb] >= 0:
+            g.mc.bstart[bb] = nidx[g.mc.bstart[bb]]
+            g.mc.bend[bb] = nidx[g.mc.bend[bb]]
+        end
+    end
+    mc_free_arrays(o)
+    nidx.Free()
+    own.Free()
+    a64_ash_free(s)
+end

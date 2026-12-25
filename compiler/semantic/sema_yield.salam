@@ -20,7 +20,7 @@ include at "../ast.salam"
 include tok "../token.salam"
 include i18 "../i18n.salam"
 
-// What a 'match' used as a value gives: the last line of every arm. An arm that
+// What a 'match' used as a value gives: the values of every arm. An arm that
 // names a stored value, or a part of the matched value, only shares it.
 
 func mt_value(a &: at.Ast, e: int): bool:
@@ -28,15 +28,37 @@ func mt_value(a &: at.Ast, e: int): bool:
     ret n.kind == at.AST_MATCH and n.match_is_expr and not n.synthetic
 end
 
-// The value that this arm gives, 0 when it leaves in another way.
-func mt_yield(a &: at.Ast, arm: int): int:
+// Every value that this arm gives: its last line, and each 'ret' in it that does
+// not belong to a lambda or to another 'match' value.
+func mt_yields(a &: at.Ast, arm: int, out &: Vector<int>):
     blk := arm == 0 ? 0 : at.At(a, arm).b
     if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or at.ChildCount(a, blk) == 0:
-        ret 0
+        ret
     end
     last := at.Child(a, blk, at.ChildCount(a, blk) - 1)
-    k := at.KindOf(a, last)
-    ret k == at.AST_EXPR_STMT or k == at.AST_RETURN ? at.At(a, last).a : 0
+    if at.KindOf(a, last) == at.AST_EXPR_STMT and at.At(a, last).a != 0:
+        out.Push(at.At(a, last).a)
+    end
+    mt_returns(a, blk, out)
+end
+
+func mt_returns(a &: at.Ast, nid: int, out &: Vector<int>):
+    if nid == 0 or at.KindOf(a, nid) == at.AST_LAMBDA or mt_value(a, nid):
+        ret
+    end
+    if at.KindOf(a, nid) == at.AST_RETURN:
+        if at.At(a, nid).a != 0:
+            out.Push(at.At(a, nid).a)
+        end
+        ret
+    end
+    mt_returns(a, at.At(a, nid).a, out)
+    mt_returns(a, at.At(a, nid).b, out)
+    mt_returns(a, at.At(a, nid).c, out)
+    mt_returns(a, at.At(a, nid).d, out)
+    repeat at.ChildCount(a, nid) in i:
+        mt_returns(a, at.Child(a, nid, i), out)
+    end
 end
 
 func mt_names(a &: at.Ast, nid: int, name: str): bool:
@@ -92,38 +114,48 @@ func mt_source(v &: Vf, a &: at.Ast, m: int, arm: int, y: int): int:
 end
 
 func mt_borrows(s &: Sema, v &: Vf, a &: at.Ast, m: int): bool:
+    mut hit := false
     repeat at.ChildCount(a, m) in i:
-        y := mt_yield(a, at.Child(a, m, i))
-        if y != 0 and vf_borrows(s, v, a, mt_source(v, a, m, at.Child(a, m, i), y)):
-            ret true
+        arm := at.Child(a, m, i)
+        mut ys := Vector {} as Vector<int>
+        mt_yields(a, arm, ys)
+        each y in ys:
+            hit = hit or vf_borrows(s, v, a, mt_source(v, a, m, arm, y))
         end
+        ys.Free()
     end
-    ret false
+    ret hit
 end
 
 func mt_roots(s &: Sema, v &: Vf, a &: at.Ast, m: int, out &: Vector<str>, depth: int):
     repeat at.ChildCount(a, m) in i:
-        y := mt_yield(a, at.Child(a, m, i))
-        from := y == 0 ? 0 : mt_source(v, a, m, at.Child(a, m, i), y)
-        if from != 0 and vf_borrows(s, v, a, from):
-            vf_roots(s, v, a, from, out, depth + 1)
+        arm := at.Child(a, m, i)
+        mut ys := Vector {} as Vector<int>
+        mt_yields(a, arm, ys)
+        each y in ys:
+            from := mt_source(v, a, m, arm, y)
+            if vf_borrows(s, v, a, from):
+                vf_roots(s, v, a, from, out, depth + 1)
+            end
         end
+        ys.Free()
     end
 end
 
 func mt_makes(s &: Sema, v &: Vf, a &: at.Ast, m: int): bool:
+    mut hit := false
     repeat at.ChildCount(a, m) in i:
-        y := mt_yield(a, at.Child(a, m, i))
-        if y == 0:
-            continue
+        arm := at.Child(a, m, i)
+        mut ys := Vector {} as Vector<int>
+        mt_yields(a, arm, ys)
+        each y in ys:
+            from := mt_source(v, a, m, arm, y)
+            own := mt_local(v, a, arm, y) != 0 and sl_owns(s, a, y)
+            hit = hit or tl_makes(s, v, a, from) or own and not vf_borrows(s, v, a, from)
         end
-        from := mt_source(v, a, m, at.Child(a, m, i), y)
-        own := mt_local(v, a, at.Child(a, m, i), y) != 0 and sl_owns(s, a, y)
-        if tl_makes(s, v, a, from) or own and not vf_borrows(s, v, a, from):
-            ret true
-        end
+        ys.Free()
     end
-    ret false
+    ret hit
 end
 
 // One arm makes a new value and another arm shares a stored one, so nobody
@@ -132,22 +164,28 @@ func mt_mixed(s &: Sema, v &: Vf, a &: at.Ast, m: int):
     if not mt_borrows(s, v, a, m) or not mt_makes(s, v, a, m):
         ret
     end
+    mut told := false
     repeat at.ChildCount(a, m) in i:
-        y := mt_yield(a, at.Child(a, m, i))
-        if y == 0 or not vf_borrows(s, v, a, mt_source(v, a, m, at.Child(a, m, i), y)):
-            continue
+        arm := at.Child(a, m, i)
+        mut ys := Vector {} as Vector<int>
+        mt_yields(a, arm, ys)
+        each y in ys:
+            if told or not vf_borrows(s, v, a, mt_source(v, a, m, arm, y)):
+                continue
+            end
+            told = true
+            vf_diag(
+                s, v, a, VF_STALE_CODE, y,
+                i18.Tr("this arm shares a stored value, but another arm makes a new one, so nobody knows what to free"),
+                i18.Tr("take a copy with 'Copy()' in this arm")
+            )
         end
-        vf_diag(
-            s, v, a, VF_STALE_CODE, y,
-            i18.Tr("this arm shares a stored value, but another arm makes a new one, so nobody knows what to free"),
-            i18.Tr("take a copy with 'Copy()' in this arm")
-        )
-        ret
+        ys.Free()
     end
 end
 
-// Every arm starts from the same state, and after the 'match' a place is still
-// owed when one arm leaves it so.
+// Every arm starts from the same state. A 'ret' ends the arm, so its state goes
+// to the end of the 'match', where a place is owed when one way leaves it so.
 func mt_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, m: int, gives: bool):
     vl_walk(s, v, l, a, st, at.At(a, m).a, false)
     mut all := Vector {} as Vector<bool>
@@ -157,21 +195,51 @@ func mt_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, m: in
     repeat at.ChildCount(a, m) in i:
         arm := at.Child(a, m, i)
         blk := arm == 0 ? 0 : at.At(a, arm).b
+        l.arms.Push(arm)
+        l.gives.Push(gives)
+        repeat st.Len():
+            l.left.Push(false)
+        end
         mut one := st.Copy()
         if arm != 0:
             vl_walk(s, v, l, a, one, at.At(a, arm).c, false)
         end
-        y := mt_yield(a, arm)
         n := blk == 0 ? 0 : at.ChildCount(a, blk)
         repeat n in j:
-            whole := y != 0 and j == n - 1
-            vl_walk(s, v, l, a, one, whole ? y : at.Child(a, blk, j), whole and (gives or mt_local(v, a, arm, y) != 0))
+            x := at.Child(a, blk, j)
+            if j == n - 1 and at.KindOf(a, x) == at.AST_EXPR_STMT and not str.StartsWith(at.At(a, x).name, SF_MARK):
+                y := at.At(a, x).a
+                vl_walk(s, v, l, a, one, y, gives or mt_local(v, a, arm, y) != 0)
+            else:
+                vl_walk(s, v, l, a, one, x, false)
+            end
         end
         _j := vl_join(all, one)
         one.Free()
+        repeat all.Len() in k:
+            if l.left.Pop():
+                all.Set(all.Len() - 1 - k, true)
+            end
+        end
+        _a := l.arms.Pop()
+        _g := l.gives.Pop()
     end
     repeat st.Len() in k:
         st.Set(k, all.Get(k))
     end
     all.Free()
+end
+
+// A 'ret' in an arm: the value goes to the 'match', and this way ends here.
+func mt_leave(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: int):
+    top := l.arms.Len() - 1
+    y := at.At(a, nid).a
+    vl_walk(s, v, l, a, st, y, l.gives.Get(top) or mt_local(v, a, l.arms.Get(top), y) != 0)
+    base := l.left.Len() - st.Len()
+    repeat st.Len() in i:
+        if st.Get(i):
+            l.left.Set(base + i, true)
+        end
+        st.Set(i, false)
+    end
 end

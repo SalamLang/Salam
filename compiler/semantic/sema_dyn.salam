@@ -91,6 +91,32 @@ func dy_call_makes(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
     ret not vf_borrows(s, v, a, e)
 end
 
+// A name counts when any value that it gets is new.
+func dy_gives_new(s &: Sema, w &: Vf, a &: at.Ast, x: int, depth: int): bool:
+    if x == 0 or depth > 6:
+        ret false
+    end
+    if at.KindOf(a, x) != at.AST_IDENTIFIER:
+        ret dy_makes(s, w, a, x)
+    end
+    from := vf_decl_of(w, a, at.At(a, x).name, x)
+    if from != 0 and at.KindOf(a, from) == at.AST_VAR_DECL and dy_gives_new(s, w, a, at.At(a, from).a, depth + 1):
+        ret true
+    end
+    mut hit := false
+    each n in w.order:
+        if hit or at.KindOf(a, n) != at.AST_ASSIGN or at.At(a, n).b == x:
+            continue
+        end
+        to_name := at.At(a, n).a
+        if at.KindOf(a, to_name) == at.AST_IDENTIFIER and str.Equals(at.At(a, to_name).name, at.At(a, x).name) and
+            vf_decl_of(w, a, at.At(a, to_name).name, to_name) == from:
+            hit = dy_gives_new(s, w, a, at.At(a, n).b, depth + 1)
+        end
+    end
+    ret hit
+end
+
 // Some 'ret' of the function gives back a new dyn value.
 func dy_builds(s &: Sema, a &: at.Ast, d: int): bool:
     if g_dy_builds.Has(d):
@@ -108,15 +134,8 @@ func dy_builds(s &: Sema, a &: at.Ast, d: int): bool:
         if hit or at.KindOf(a, r) != at.AST_RETURN or w.lamb.Get(i) != 0:
             continue
         end
-        mut x := at.At(a, d).is_throws ? su_ret_payload(a, at.At(a, r).a) : at.At(a, r).a
-        repeat 6:
-            if x == 0 or at.KindOf(a, x) != at.AST_IDENTIFIER:
-                break
-            end
-            from := vf_decl_of(w, a, at.At(a, x).name, x)
-            x = from != 0 and at.KindOf(a, from) == at.AST_VAR_DECL ? at.At(a, from).a : 0
-        end
-        hit = x != 0 and dy_makes(s, w, a, x)
+        x := at.At(a, d).is_throws ? su_ret_payload(a, at.At(a, r).a) : at.At(a, r).a
+        hit = dy_gives_new(s, w, a, x, 0)
     end
     vf_free(w)
     g_dy_builds.Put(d, hit)
@@ -694,12 +713,59 @@ func dy_meets(v &: Vf, a &: at.Ast, x: int, y: int): bool:
     ret true
 end
 
-// The path gets a new value between the two places.
-func dy_renewed(v &: Vf, a &: at.Ast, path: str, from: int, last: int): bool:
+func dy_covers(v &: Vf, nid: int, x: int): bool:
+    ret v.pos.Get(x) >= v.pos.Get(nid) and v.pos.Get(x) <= v.fin.Get(v.pos.Get(nid))
+end
+
+// Every way from 'x' to 'y' passes the assignment. A branch or a loop around it
+// may be skipped, unless 'x' or 'y' is in the same branch.
+func dy_always(v &: Vf, a &: at.Ast, n: int, x: int, y: int, loop: int): bool:
+    mut cur := n
+    mut p := vf_parent(v, n)
+    until p != 0 and p != loop and not (loop == 0 and dy_covers(v, cur, x) and dy_covers(v, cur, y)):
+        k := at.KindOf(a, p)
+        branch := k == at.AST_IF or k == at.AST_TERNARY or k == at.AST_MATCH or k == at.AST_SWITCH or
+            k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH or
+            k == at.AST_TRY_BLOCK or k == at.AST_LAMBDA or k == at.AST_DEFER
+        if branch and not dy_covers(v, cur, x) and not dy_covers(v, cur, y):
+            ret false
+        end
+        cur = p
+        p = vf_parent(v, p)
+    end
+    ret true
+end
+
+// A 'break' or 'continue' jumps over what comes after it, up to 'y'.
+func dy_leaves(v &: Vf, a &: at.Ast, nid: int, y: int, loop: int): bool:
+    k := at.KindOf(a, nid)
+    if k != at.AST_BREAK and k != at.AST_CONTINUE:
+        ret false
+    end
+    mut p := vf_parent(v, nid)
+    until p != 0:
+        pk := at.KindOf(a, p)
+        if pk == at.AST_UNTIL or pk == at.AST_FOR or pk == at.AST_REPEAT or pk == at.AST_EACH or
+            pk == at.AST_SWITCH and k == at.AST_BREAK:
+            ret loop == 0 ? not dy_covers(v, p, y) : pk == at.AST_SWITCH or p == loop and k == at.AST_CONTINUE
+        end
+        p = vf_parent(v, p)
+    end
+    ret false
+end
+
+// The path gets a new value on every way from 'x' to 'y', or, in a loop, from
+// 'x' to the same place in the next round.
+func dy_renewed(v &: Vf, a &: at.Ast, path: str, x: int, y: int, loop: int): bool:
+    from := v.pos.Get(loop == 0 ? x : loop)
+    last := loop == 0 ? v.pos.Get(y) : v.fin.Get(from) + 1
     mut i := from
+    mut skips := false
     until i < last:
         n := v.order.Get(i)
-        if at.KindOf(a, n) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, n).a), path):
+        skips = skips or i > v.pos.Get(x) and dy_leaves(v, a, n, y, loop)
+        if at.KindOf(a, n) == at.AST_ASSIGN and str.Equals(vf_path(a, at.At(a, n).a), path) and
+            not skips and dy_always(v, a, n, x, y, loop):
             ret true
         end
         i++
@@ -723,7 +789,7 @@ func dy_again(v &: Vf, a &: at.Ast, path: str, use: int, d: int): bool:
             end
         end
         if k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH:
-            ret not dy_renewed(v, a, path, v.pos.Get(p), v.fin.Get(v.pos.Get(p)) + 1)
+            ret not dy_renewed(v, a, path, use, use, p)
         end
         p = vf_parent(v, p)
     end
@@ -749,7 +815,7 @@ func dy_twice(s &: Sema, v &: Vf, a &: at.Ast):
             u := takes.Get(j)
             if not bad and str.Equals(vf_path(a, u), path) and vf_decl_of(v, a, root, u) == d and
                 v.lamb.Get(v.pos.Get(u)) == v.lamb.Get(v.pos.Get(t)) and dy_meets(v, a, u, t) and
-                not dy_renewed(v, a, path, v.pos.Get(u), v.pos.Get(t)):
+                not dy_renewed(v, a, path, u, t, 0):
                 bad = true
             end
         end

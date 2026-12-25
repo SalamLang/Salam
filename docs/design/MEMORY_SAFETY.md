@@ -342,10 +342,11 @@ A new list, map or struct with one of them that is only read inside a call, as i
 nothing uses the value at all, it is E496. `try f()` counts like `f()`: a dropped result is
 E496, and so is a local that is alive when a later `try` leaves the function.
 
-The value of a `match` is what its arms give. An arm that names a stored value shares its
-memory, so that value may not be freed while the result is used (E492). When one arm makes a
-new value and another shares a stored one, nobody can say whether to free the result: that is
-E492 as well, and the second arm needs a `Copy()`.
+The value of a `match` is what its arms give, also with a `ret` inside an `if` of the arm. An
+arm that names a stored value shares its memory, so that value may not be freed while the
+result is used (E492). When one arm makes a new value and another shares a stored one, nobody
+can say whether to free the result: that is E492 as well, and the second arm needs a
+`Copy()`.
 
 ### Byte buffers
 

@@ -33,6 +33,11 @@ const DY_CAUGHT := "keep the lambda in a variable that is only called, or push i
 
 mut g_dy_builds := HashMap {} as HashMap<int, bool>
 
+// While a function is looked at, a function that calls it back sees 'false'.
+// Such an answer only holds when the first question also ends in 'false'.
+mut g_dy_unsure := Vector {} as Vector<int>
+mut g_dy_depth := 0
+
 func dy_is(ts: str): bool:
     ret str.StartsWith(ts, "dyn ") and not str.EndsWith(ts, "*") and not str.EndsWith(ts, "]")
 end
@@ -57,6 +62,9 @@ func dy_makes(s &: Sema, v &: Vf, a &: at.Ast, e: int): bool:
     end
     if n.kind == at.AST_CAST and not dy_box(a, e):
         ret dy_makes(s, v, a, n.a)
+    end
+    if mt_value(a, e):
+        ret mt_makes(s, v, a, e)
     end
     call := tl_try_call(v, a, e)
     if call != 0 or n.kind == at.AST_CALL:
@@ -89,6 +97,7 @@ func dy_builds(s &: Sema, a &: at.Ast, d: int): bool:
         ret g_dy_builds.Get(d)
     end
     g_dy_builds.Put(d, false)
+    g_dy_depth++
     mut w := Vf {}
     w.fnid = d
     w.body = at.At(a, d).a
@@ -111,6 +120,18 @@ func dy_builds(s &: Sema, a &: at.Ast, d: int): bool:
     end
     vf_free(w)
     g_dy_builds.Put(d, hit)
+    g_dy_depth--
+    if not hit:
+        g_dy_unsure.Push(d)
+    end
+    if g_dy_depth == 0:
+        each x in g_dy_unsure:
+            if hit:
+                g_dy_builds.Remove(x)
+            end
+        end
+        g_dy_unsure.Clear()
+    end
     ret hit
 end
 
@@ -519,22 +540,40 @@ func dy_caught(s &: Sema, v &: Vf, a &: at.Ast, pm &: HashMap<int, int>, e: int)
         end
         mut refs := Vector {} as Vector<int>
         su_collect_refs(a, vf_block_of(v, a, p), n.name, refs)
-        mut lost := true
+        mut lost := false
+        mut kept := false
         each r in refs:
             q := su_parent(pm, r)
-            if q != 0 and (at.KindOf(a, q) == at.AST_RETURN or (at.KindOf(a, q) == at.AST_CALL and
-                at.At(a, q).a != r)):
-                lost = lost and dy_given(s, v, a, q, r)
+            if q == 0 or dy_only_read(s, a, q, r):
+                continue
+            end
+            if at.KindOf(a, q) == at.AST_RETURN or (at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a != r):
+                given := dy_given(s, v, a, q, r)
+                lost = lost or given
+                kept = kept or not given
             end
         end
         refs.Free()
-        ret lost
+        ret lost or not kept
     end
     if n.kind == at.AST_CALL:
         ret n.a == e or dy_given(s, v, a, p, e)
     end
     ret n.kind == at.AST_FIELD_INIT or n.kind == at.AST_ARRAY_LIT or n.kind == at.AST_ASSIGN or
         n.kind == at.AST_STRUCT_LIT or n.kind == at.AST_EXPR_STMT or n.kind == at.AST_BLOCK
+end
+
+// A user function that only calls or reads the lambda, so the caller keeps it.
+func dy_only_read(s &: Sema, a &: at.Ast, call: int, e: int): bool:
+    if at.KindOf(a, call) != at.AST_CALL or not vl_user_fn(a, su_call_decl(s, call)):
+        ret false
+    end
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == e:
+            ret su_arg_effect(s, a, call, i + 1) == SU_READ
+        end
+    end
+    ret false
 end
 
 // The new lambda 'e' goes to a call or is returned, and is lost there.

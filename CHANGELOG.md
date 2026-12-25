@@ -480,7 +480,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - Passing the same number twice to a function that stores it in a struct behind a `dyn` value and frees that value is no longer a false "used after its storage was freed" error (E256).
-- Persian code can free a `dyn` value with `آزاد()`. Before, it was E017.
+- Persian code can free a `dyn` value with `آزاد()` or `آزادسازی()`. Before, both were E017.
 - `--ownership=strict` refuses a double free it accepted before: a function that frees a field of the struct it gets, called as `drop_pair(Pair { left = a })`, followed by `a.Free()`. A function that frees a copy of such a field (`mut left := pair.left`, then `left.Free()`) now counts as freeing it.
 - `salam migrate diff` no longer fails with E012 or E049 when an included package of the project has its own functions or calls another package's function. A constant used as a column default is written as its value.
 - Fixed: buttons and other events of a server rendered page did nothing before the page script had drawn that part again, when the server used a system library such as SQLite. The server page named an event handler the page script does not have.

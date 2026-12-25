@@ -1,0 +1,296 @@
+package nativegen
+
+const CS_UNKNOWN := -1
+const CS_FALSE := 0
+const CS_TRUE := 1
+const CS_VAL := 2
+const CS_NOT := 3
+
+const CS_LT := 1
+const CS_EQ := 2
+const CS_GT := 4
+
+const CS_DEPTH := 4
+const CS_MAX_PHI := 8
+
+func cs_not_pred(p: int): int:
+    switch p:
+        CC_EQ: ret CC_NE end
+        CC_NE: ret CC_EQ end
+        CC_SLT: ret CC_SGE end
+        CC_SGE: ret CC_SLT end
+        CC_SLE: ret CC_SGT end
+        CC_SGT: ret CC_SLE end
+        CC_ULT: ret CC_UGE end
+        CC_UGE: ret CC_ULT end
+        CC_ULE: ret CC_UGT end
+        CC_UGT: ret CC_ULE end
+    end
+    ret p
+end
+
+func cs_set(p: int): int:
+    switch p:
+        CC_EQ: ret CS_EQ end
+        CC_NE: ret CS_LT | CS_GT end
+        CC_SLT, CC_ULT: ret CS_LT end
+        CC_SLE, CC_ULE: ret CS_LT | CS_EQ end
+        CC_SGT, CC_UGT: ret CS_GT end
+    end
+    ret CS_GT | CS_EQ
+end
+
+func cs_icmp(g &: Ng, v: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS or g.i_op[g.v_def[v]] != OP_ICMP:
+        ret -1
+    end
+    ret g.v_def[v]
+end
+
+func cs_merge(g &: Ng, c: int, ka: int, va: int, kb: int, vb: int, out &: int): int:
+    if ka == CS_UNKNOWN or kb == CS_UNKNOWN:
+        ret CS_UNKNOWN
+    end
+    if ka <= CS_TRUE and kb <= CS_TRUE:
+        if ka == kb:
+            ret ka
+        end
+        out = c
+        ret ka == CS_TRUE ? CS_VAL : CS_NOT
+    end
+    if ka > CS_TRUE and kb > CS_TRUE:
+        ret CS_UNKNOWN
+    end
+    e := ka > CS_TRUE ? va : vb
+    ke := ka > CS_TRUE ? ka : kb
+    dc := cs_icmp(g, c)
+    de := cs_icmp(g, e)
+    if dc < 0 or de < 0:
+        ret CS_UNKNOWN
+    end
+    pc := g.i_x[dc]
+    pe := g.i_x[de]
+    if resolve(
+        g, g.i_a[dc]
+    ) != resolve(g, g.i_a[de]) or resolve(g, g.i_b[dc]) != resolve(g, g.i_b[de]):
+        ret CS_UNKNOWN
+    end
+    if pc > CC_NE and pe > CC_NE and (pc >= CC_ULT) != (pe >= CC_ULT):
+        ret CS_UNKNOWN
+    end
+    sc := cs_set(pc)
+    se := ke == CS_VAL ? cs_set(pe) : 7 - cs_set(pe)
+    sa := ka > CS_TRUE ? se : (ka == CS_TRUE ? 7 : 0)
+    sb := kb > CS_TRUE ? se : (kb == CS_TRUE ? 7 : 0)
+    s := (sc & sa) | ((7 - sc) & sb)
+    if s == 0 or s == 7:
+        ret s == 0 ? CS_FALSE : CS_TRUE
+    end
+    if s == cs_set(pe) or s == 7 - cs_set(pe):
+        out = e
+        ret s == cs_set(pe) ? CS_VAL : CS_NOT
+    end
+    if s == sc or s == 7 - sc:
+        out = c
+        ret s == sc ? CS_VAL : CS_NOT
+    end
+    ret CS_UNKNOWN
+end
+
+func cs_look(g &: Ng, v0: int, p: int, k: i64, depth: int, out &: int): int:
+    v := resolve(g, v0)
+    if v < 0:
+        ret CS_UNKNOWN
+    end
+    t := g.v_ty[v]
+    if is_cint(g, v):
+        ret eval_icmp(g, t, p, g.v_i[v], k) ? CS_TRUE : CS_FALSE
+    end
+    if g.v_kind[v] != VK_INS or depth <= 0:
+        ret CS_UNKNOWN
+    end
+    d := g.v_def[v]
+    if g.i_op[d] == OP_ZEXT:
+        c := resolve(g, g.i_a[d])
+        if c < 0 or g.v_ty[c] != T_I1:
+            ret CS_UNKNOWN
+        end
+        hit := eval_icmp(g, t, p, 1, k)
+        miss := eval_icmp(g, t, p, 0, k)
+        if hit == miss:
+            ret hit ? CS_TRUE : CS_FALSE
+        end
+        out = c
+        ret hit ? CS_VAL : CS_NOT
+    end
+    if g.i_op[d] != OP_SELECT:
+        ret CS_UNKNOWN
+    end
+    sc := resolve(g, g.i_a[d])
+    if sc < 0 or g.v_ty[sc] != T_I1:
+        ret CS_UNKNOWN
+    end
+    mut va := -1
+    mut vb := -1
+    ka := cs_look(g, g.i_b[d], p, k, depth - 1, va)
+    kb := cs_look(g, g.i_c[d], p, k, depth - 1, vb)
+    ret cs_merge(g, sc, ka, va, kb, vb, out)
+end
+
+func cs_bool(g &: Ng, kind: int): int:
+    ret const_int(g, T_I1, kind == CS_TRUE ? 1 : 0)
+end
+
+func cs_new_icmp(g &: Ng, at: int, p: int, a: int, b: int): int:
+    i := ins_new(g, OP_ICMP, T_I1)
+    g.i_x[i] = p
+    g.i_a[i] = a
+    g.i_b[i] = b
+    bump_uses(g, a, 1)
+    bump_uses(g, b, 1)
+    r := new_res(g, i)
+    ins_before(g, at, i)
+    ret r
+end
+
+func cs_phi(g &: Ng, i: int, d: int, k: int): bool:
+    pb := g.i_blk[d]
+    n := g.i_pcount[d]
+    if n < 2 or n > CS_MAX_PHI or n != g.b_npred[pb]:
+        ret false
+    end
+    p := g.i_x[i]
+    ps := g.i_ps[d]
+    mut kinds := Vector {} as Vector<int>
+    mut vals := Vector {} as Vector<int>
+    mut known := 0
+    mut folds := 0
+    mut ok := true
+    repeat n in j:
+        v := resolve(g, g.pool[ps + 2 * j])
+        pr := g.pool[ps + 2 * j + 1]
+        if v < 0 or pr < 0 or g.b_order[pr] < 0 or g.b_order[pr] >= g.b_order[pb] or
+            g.b_last[pr] < 0:
+            ok = false
+            break
+        end
+        mut e := -1
+        mut kd := cs_look(g, v, p, g.v_i[k], CS_DEPTH, e)
+        if kd == CS_NOT and cs_icmp(g, e) < 0:
+            kd = CS_UNKNOWN
+        end
+        if kd != CS_UNKNOWN:
+            known++
+        end
+        if kd >= CS_VAL:
+            folds++
+        end
+        kinds.Push(kd)
+        vals.Push(e)
+    end
+    if ok and folds > 0 and known * 2 >= n:
+        np := ins_new(g, OP_PHI, T_I1)
+        mut pairs := Vector {} as Vector<int>
+        repeat n in q:
+            pr2 := g.pool[ps + 2 * q + 1]
+            kd2 := kinds.Get(q)
+            mut r := vals.Get(q)
+            if kd2 == CS_UNKNOWN:
+                r = cs_new_icmp(g, g.b_last[pr2], p, resolve(g, g.pool[ps + 2 * q]), k)
+            else kd2 <= CS_TRUE:
+                r = cs_bool(g, kd2)
+            else kd2 == CS_NOT:
+                c := cs_icmp(g, r)
+                r = cs_new_icmp(
+                    g,
+                    g.b_last[pr2],
+                    cs_not_pred(g.i_x[c]),
+                    resolve(g, g.i_a[c]),
+                    resolve(g, g.i_b[c])
+                )
+            else:
+                bump_uses(g, r, 1)
+            end
+            pairs.Push(r)
+            pairs.Push(pr2)
+        end
+        g.i_ps[np] = g.pool.Len()
+        g.i_pcount[np] = n
+        each x in pairs:
+            g.pool.Push(x)
+        end
+        pairs.Free()
+        res := new_res(g, np)
+        ins_before(g, g.b_first[pb], np)
+        replace_res(g, i, res)
+    else:
+        ok = false
+    end
+    kinds.Free()
+    vals.Free()
+    ret ok
+end
+
+func cs_unuse(g &: Ng, v0: int):
+    v := resolve(g, v0)
+    if v < 0 or v >= g.v_uses.Len() or g.v_kind[v] != VK_INS or g.v_uses[v] <= 0:
+        ret
+    end
+    g.v_uses[v] = g.v_uses[v] - 1
+    d := g.v_def[v]
+    op := g.i_op[d]
+    if g.v_uses[v] != 0 or (op != OP_SELECT and op != OP_ZEXT and op != OP_ICMP):
+        ret
+    end
+    a := g.i_a[d]
+    b := op == OP_ZEXT ? -1 : g.i_b[d]
+    c := op == OP_SELECT ? g.i_c[d] : -1
+    ins_unlink(g, d)
+    cs_unuse(g, a)
+    cs_unuse(g, b)
+    cs_unuse(g, c)
+end
+
+func cmp_of_select(g &: Ng, i: int): bool:
+    k := g.i_b[i]
+    a := g.i_a[i]
+    if not is_cint(g, k) or a < 0 or g.v_kind[a] != VK_INS:
+        ret false
+    end
+    // Earlier folds of this pass made values that the replacement table lacks.
+    repl_grow(g)
+    bits := int_bits(g, g.v_ty[a])
+    d := g.v_def[a]
+    if bits != 32 and bits != 64:
+        ret false
+    end
+    if g.i_op[d] == OP_PHI:
+        ret one_use(g, a) and cs_phi(g, i, d, k)
+    end
+    if g.i_op[d] != OP_SELECT:
+        ret false
+    end
+    mut e := -1
+    kd := cs_look(g, a, g.i_x[i], g.v_i[k], CS_DEPTH, e)
+    if kd == CS_UNKNOWN:
+        ret false
+    end
+    if kd <= CS_VAL:
+        replace_res(g, i, kd == CS_VAL ? e : cs_bool(g, kd))
+        cs_unuse(g, a)
+        ret true
+    end
+    c := cs_icmp(g, e)
+    if c < 0:
+        ret false
+    end
+    g.i_x[i] = cs_not_pred(g.i_x[c])
+    x := resolve(g, g.i_a[c])
+    y := resolve(g, g.i_b[c])
+    g.i_a[i] = x
+    g.i_b[i] = y
+    bump_uses(g, x, 1)
+    bump_uses(g, y, 1)
+    cs_unuse(g, a)
+    ret true
+end

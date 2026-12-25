@@ -324,6 +324,59 @@ somewhere. What holds for all of them holds for the call:
 - a function that returns a lambda with captured values on every path hands their memory to
   the caller, who frees it when the lambda is only called.
 
+A `dyn` value owns its heap copy like a list owns its elements, wherever it is kept
+(`compiler/semantic/sema_dyn.salam`). In a list, a map, a field, a variable that gets a new
+value or a function result it has to be freed with `d.Free()`, returned, stored or moved, or
+it is E496. Handing the same `dyn` value to two places, or freeing it twice, is E492.
+`d.Free()` frees the copy and not the lists inside the struct, so a new struct that owns a
+list cannot become a `dyn` value directly: that is E496 too.
+
+A local list of `dyn` values or of lambdas that is only filled with new ones and then read is
+freed with everything in it, also when a function returns the list. A lambda with captured
+values that is kept anywhere else has no `Free()`, so nobody could free it: that is E496.
+
+### Structs that own lists
+
+A new struct that only owns lists and maps of plain values, such as `Vector<int>` or
+`HashMap<int, f64>`, is freed by the compiler (`compiler/semantic/sema_drop.salam`). That covers structs of your own and structs of
+`std` such as `bigint.Int`, `decimal.Dec`, `matrix.Matrix` and `tensor.Tensor`, and structs
+inside structs:
+
+```salam
+price := decimal.FromInt(7)
+println decimal.ToStr(decimal.MulInt(price, 3))
+```
+
+Both values are freed at the end of the block. This happens when the struct is new (the result of
+a function, or a literal of new parts) and stays where it is: it is read, filled through `&:` or
+through its own methods, or passed to functions that do not keep it. As soon as the program
+frees, returns, stores, copies or replaces it, or passes it to a function that frees a part of
+it, the compiler adds nothing and the usual rules hold: free it on every path, or it is E496.
+
+A field may not have a global list as its default value: every struct that leaves the field out
+would share that list, and freeing one would free it for all. Such a literal is E491.
+
+Nothing is freed either when the struct also owns something else, such as a list of texts or of lists,
+when a lambda captures it, and in the condition of a loop or an `else`.
+
+A function may give back what it gets, as it came or inside a new struct. When every `ret` does
+so with the same parameter, `same(fill())` and `boxed(fill())` own the new list like `fill()`
+does. When only some do, or when only a part comes back, as in `items(row())`, nobody can free
+the rest: that is E496, and the argument needs its own variable.
+
+### Values without a name
+
+A new list, map or struct with one of them that is only read inside a call, as in
+`size(fill())`, is freed after the call. Where the compiler cannot insert that free, or where
+nothing uses the value at all, it is E496. `try f()` counts like `f()`: a dropped result is
+E496, and so is a local that is alive when a later `try` leaves the function.
+
+The value of a `match` is what its arms give, also with a `ret` inside an `if` of the arm. An
+arm that names a stored value shares its memory, so that value may not be freed while the
+result is used (E492). When one arm makes a new value and another shares a stored one, nobody
+can say whether to free the result: that is E492 as well, and the second arm needs a
+`Copy()`.
+
 ### Byte buffers
 
 `compress.ByteBuf` holds a raw pointer, so strict mode follows it like a `Vector`:
@@ -391,11 +444,12 @@ Not checked yet, so a program that strict mode accepts can still have these:
   unless the ordinary ownership checks find the leak;
 - the new key and the replaced value of a second `Put()` with the same key, in a map that the
   program frees itself with `FreeAll()`;
+- text from the few `std` functions that hand out text the compiler cannot follow, such as the
+  strings inside a value from `json.Decode`;
 - new text that is freed on some ways out of a function only, or whose old value is
   lost when the name gets a new one while another name still holds the old;
 - elements that own a container inside a `std` type other than `Vector` and
   `HashMap`, such as `Slab`: only the outer value is followed;
-- `dyn` values and lambdas with captured values that are kept in a list, a map or a field;
 - an element stored in a field, a global or a new struct inside a function value
   (phase 3);
 - data races inside a `@trusted` function, which has to do its own locking;

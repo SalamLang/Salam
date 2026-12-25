@@ -1,0 +1,853 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+
+// Strict mode frees a new struct that is only read, when all that it owns are
+// lists and maps of plain values. Every such list is freed on its own, so a struct in a
+// struct needs nothing more. Anything else is left to sema_release to report.
+
+const DS_METHODS := " len is_empty get get_or first last contains index_of push set insert clear pop remove remove_at reverse sort size put has "
+
+mut g_ds_parts := HashMap {} as HashMap<str, str>
+mut g_ds_back := HashMap {} as HashMap<int, int>
+mut g_ds_shares := HashMap {} as HashMap<int, bool>
+mut g_ds_frees := HashMap {} as HashMap<int, bool>
+mut g_ds_texts := HashMap {} as HashMap<int, bool>
+
+func ds_plain(s &: Sema, ts: str): bool:
+    if not ow_is_container(ts) or not su_prim_ts(vl_elem_ts(s, ts)):
+        ret false
+    end
+    from := str.IndexOf(ts, "<") + 1
+    to_key := str.IndexOf(ts, ",")
+    ret ow_is_vec(ts) or from > 0 and to_key > from and su_prim_ts(str.Substr(ts, from, to_key - from))
+end
+
+// The lists that a value of this type owns, joined with ',', "" for none and
+// "?" when it owns something else too.
+func ds_parts(s &: Sema, a &: at.Ast, ts: str, depth: int): str:
+    if g_ds_parts.Has(ts):
+        ret g_ds_parts.Get(ts)
+    end
+    sym := depth > 6 or ow_is_container(ts) or dy_is(ts) or hd_is(s, a, ts) ? 0 : vl_struct_sym(s, ts)
+    if sym == 0:
+        ret "?"
+    end
+    std := pkg_in_stdlib(at.At(a, sym_at(s, sym).decl).src_file)
+    mems := sym_at(s, sym).members
+    mut out := ""
+    repeat s.scopes.Ref(mems).symbols.Len() in i:
+        f := s.scopes.Ref(mems).symbols.Get(i)
+        if f == 0 or sym_at(s, f).kind != SYM_FIELD:
+            continue
+        end
+        name := sym_at(s, f).name
+        fts := co.Share(type_to_string(s, sym_at(s, f).ty) + "")
+        if sym_at(s, f).decl != 0 and ds_default_lent(s, a, at.At(a, sym_at(s, f).decl).a, 0):
+            out = "?"
+            break
+        end
+        if vf_scalar(s, fts) or str.Equals(fts, "str") and not std:
+            continue
+        end
+        if ds_plain(s, fts):
+            out = out + (str.Len(out) > 0 ? "," : "") + name
+            continue
+        end
+        inner := ds_parts(s, a, fts, depth + 1)
+        if str.Equals(inner, "?"):
+            out = "?"
+            break
+        end
+        parts := str.Split(inner, ",")
+        each p in parts:
+            if str.Len(p) > 0:
+                out = out + (str.Len(out) > 0 ? "," : "") + name + "." + p
+            end
+        end
+        parts.FreeAll()
+    end
+    if std and str.Len(out) > 0 and str.Len(vl_type_paths(s, a, ts)) == 0:
+        out = "?"
+    end
+    g_ds_parts.Put(co.Share(ts + ""), co.Share(out + ""))
+    ret out
+end
+
+// The default value of a field is, or holds, memory that a global owns.
+func ds_default_lent(s &: Sema, a &: at.Ast, e: int, depth: int): bool:
+    if e == 0 or depth > 6:
+        ret e != 0
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_CAST:
+        ret ds_default_lent(s, a, n.a, depth + 1)
+    end
+    if n.kind == at.AST_TERNARY:
+        ret ds_default_lent(s, a, n.b, depth + 1) or ds_default_lent(s, a, n.c, depth + 1)
+    end
+    if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER or n.kind == at.AST_INDEX:
+        ret ow_is_container(n.type_str) or dy_is(n.type_str) or
+            (not vf_scalar(s, n.type_str) and str.Len(vl_type_paths(s, a, n.type_str)) > 0)
+    end
+    if n.kind != at.AST_STRUCT_LIT:
+        ret false
+    end
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        if f != 0 and ds_default_lent(s, a, at.At(a, f).a, depth + 1):
+            ret true
+        end
+    end
+    ret ds_omits_lent(s, a, e, depth + 1)
+end
+
+// The literal leaves out a field whose default is memory that a global owns.
+func ds_omits_lent(s &: Sema, a &: at.Ast, lit: int, depth: int): bool:
+    sym := ow_is_container(at.At(a, lit).type_str) ? 0 : vl_struct_sym(s, at.At(a, lit).type_str)
+    decl := sym == 0 ? 0 : sym_at(s, sym).decl
+    repeat decl == 0 ? 0 : at.ChildCount(a, decl) in i:
+        c := at.Child(a, decl, i)
+        if c == 0 or at.KindOf(a, c) != at.AST_FIELD or at.At(a, c).a == 0:
+            continue
+        end
+        mut given := false
+        repeat at.ChildCount(a, lit) in j:
+            f := at.Child(a, lit, j)
+            given = given or f != 0 and str.Equals(at.At(a, f).name, at.At(a, c).name)
+        end
+        if not given and ds_default_lent(s, a, at.At(a, c).a, depth):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ds_owns(s &: Sema, a &: at.Ast, ts: str): bool:
+    if str.Len(ts) == 0 or vf_scalar(s, ts) or vf_ptr(ts) or vf_func(ts) or str.Equals(ts, "str"):
+        ret false
+    end
+    parts := ds_parts(s, a, ts, 0)
+    ret str.Len(parts) > 0 and not str.Equals(parts, "?")
+end
+
+// 'o.items = p.items' and later 'ret o': the result shares the list of 'p',
+// unless 'p.items' gets another value after that. With 'all' set, only a result
+// that owns nothing of its own counts, so that nobody has to free it.
+func ds_field_roots(s &: Sema, w &: Vf, a &: at.Ast, e: int, all: bool, out &: Vector<str>):
+    d := at.KindOf(a, e) == at.AST_IDENTIFIER ? vf_decl_of(w, a, at.At(a, e).name, e) : 0
+    if d == 0 or not at.At(a, d).is_mut:
+        ret
+    end
+    mut roots := Vector {} as Vector<str>
+    mut shared := " "
+    each n in w.order:
+        t := at.At(a, n).a
+        x := at.At(a, n).b
+        if at.KindOf(a, n) != at.AST_ASSIGN or at.KindOf(a, t) != at.AST_MEMBER or vf_scalar(s, at.At(a, x).type_str) or
+            str.Equals(at.At(a, x).type_str, "str") or not vf_borrows(s, w, a, x):
+            continue
+        end
+        name := co.Share(vf_path_head(vf_path(a, t)))
+        if str.Equals(name, at.At(a, e).name) and vf_decl_of(w, a, name, t) == d and not ds_renewed(w, a, n, vf_path(a, x)):
+            vf_roots(s, w, a, x, roots, 1)
+            shared = shared + str.SubstrIn(vf_path(a, t), name.Len() + 1, vf_path(a, t).Len()) + " "
+        end
+    end
+    parts := str.Split(ds_parts(s, a, at.At(a, e).type_str, 0), ",")
+    mut whole := true
+    each p in parts:
+        mut hit := false
+        mut cut := p.Len()
+        until cut > 0 and not hit:
+            hit = str.Contains(shared, " " + str.SubstrIn(p, 0, cut) + " ")
+            cut = ds_dot_before(p, cut)
+        end
+        whole = whole and hit
+    end
+    parts.FreeAll()
+    if whole or not all:
+        each r in roots:
+            vf_add(out, r)
+        end
+    end
+    roots.Free()
+end
+
+func ds_dot_before(path: str, last: int): int:
+    mut i := last - 1
+    until i > 0 and not str.Equals(str.SubstrIn(path, i, 1), "."):
+        i--
+    end
+    ret i < 0 ? 0 : i
+end
+
+// Some list in the result belongs to an argument or a global.
+func ds_shares(s &: Sema, a &: at.Ast, d: int): bool:
+    if g_ds_shares.Has(d):
+        ret g_ds_shares.Get(d)
+    end
+    g_ds_shares.Put(d, true)
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut out := Vector {} as Vector<str>
+    repeat w.order.Len() in i:
+        n := w.order.Get(i)
+        if at.KindOf(a, n) == at.AST_RETURN and w.lamb.Get(i) == 0:
+            ds_field_roots(s, w, a, at.At(a, n).a, false, out)
+        end
+    end
+    mut hit := false
+    each r in out:
+        hit = hit or str.Equals(r, "this") or str.StartsWith(r, "@") or str.StartsWith(r, "?") or vf_param(w, a, vf_path_head(r))
+    end
+    out.Free()
+    vf_free(w)
+    g_ds_shares.Put(d, hit)
+    ret hit
+end
+
+func ds_renewed(w &: Vf, a &: at.Ast, from: int, path: str): bool:
+    if str.Len(path) == 0:
+        ret false
+    end
+    mut hit := false
+    each n in w.order:
+        hit = hit or at.KindOf(a, n) == at.AST_ASSIGN and w.pos.Get(n) > w.pos.Get(from) and
+            str.Equals(vf_path(a, at.At(a, n).a), path) and vf_block_of(w, a, n) == vf_block_of(w, a, from)
+    end
+    ret hit
+end
+
+// The parameters that this value holds as they came, one bit for each, or -1
+// when it shares any other memory.
+func ds_holds(s &: Sema, w &: Vf, a &: at.Ast, e: int, depth: int): int:
+    ts := at.At(a, e).type_str
+    if e == 0 or vf_scalar(s, ts) or str.Equals(ts, "str"):
+        ret 0
+    end
+    if depth > 6:
+        ret -1
+    end
+    k := at.KindOf(a, e)
+    if k == at.AST_STRUCT_LIT:
+        mut all := 0
+        repeat at.ChildCount(a, e) in i:
+            part := ds_holds(s, w, a, vf_part(a, e, i), depth + 1)
+            all = part < 0 or all < 0 ? -1 : all | part
+        end
+        ret all
+    end
+    if k != at.AST_IDENTIFIER:
+        ret k == at.AST_CALL and not vf_borrows(s, w, a, e) or sf_empty_lit(a, e) ? 0 : -1
+    end
+    name := at.At(a, e).name
+    d := vf_decl_of(w, a, name, e)
+    slot := vf_param_at(w, a, name)
+    if d == 0:
+        ret slot < 0 or slot > 28 ? -1 : 1 << slot
+    end
+    if at.KindOf(a, d) != at.AST_VAR_DECL:
+        ret -1
+    end
+    mut all := ds_holds(s, w, a, at.At(a, d).a, depth + 1)
+    each n in w.order:
+        t := at.At(a, n).a
+        if all < 0 or at.KindOf(a, n) != at.AST_ASSIGN or not str.Equals(vf_path_head(vf_path(a, t)), name) or
+            vf_decl_of(w, a, name, t) != d:
+            continue
+        end
+        part := ds_holds(s, w, a, at.At(a, n).b, depth + 1)
+        sure := part == 0 or vf_block_of(w, a, n) == vf_block_of(w, a, d) and at.KindOf(a, t) == at.AST_MEMBER
+        all = part < 0 or not sure ? -1 : all | part
+    end
+    ret all
+end
+
+// The parameters that every result of the function holds as they came, one bit
+// for each, or 0.
+func ds_back(s &: Sema, a &: at.Ast, d: int): int:
+    if d == 0 or at.At(a, d).a == 0:
+        ret 0
+    end
+    if g_ds_back.Has(d):
+        ret g_ds_back.Get(d)
+    end
+    g_ds_back.Put(d, 0)
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut all := -1
+    mut ok := true
+    repeat w.order.Len() in i:
+        n := w.order.Get(i)
+        if at.KindOf(a, n) == at.AST_RETURN and w.lamb.Get(i) == 0:
+            one := ds_holds(s, w, a, at.At(a, n).a, 0)
+            ok = ok and one > 0 and (all < 0 or all == one)
+            all = one
+        end
+    end
+    each n in w.order:
+        if at.KindOf(a, n) == at.AST_ASSIGN and vf_param(w, a, vf_path_head(vf_path(a, at.At(a, n).a))):
+            ok = false
+        end
+    end
+    vf_free(w)
+    mask := ok and all > 0 ? all : 0
+    g_ds_back.Put(d, mask)
+    ret mask
+end
+
+func ds_held(s &: Sema, a &: at.Ast, call: int, slot: int): bool:
+    ret slot > 0 and slot < 30 and (ds_back(s, a, su_call_decl(s, call)) & (1 << (slot - 1))) != 0
+end
+
+// Every argument that the result holds is made in the call itself, so the
+// result is as new as they are.
+func ds_passes_new(s &: Sema, v &: Vf, a &: at.Ast, call: int): bool:
+    if ds_back(s, a, su_call_decl(s, call)) == 0:
+        ret false
+    end
+    mut fresh := true
+    repeat at.ChildCount(a, call) in i:
+        fresh = fresh and not (ds_held(s, a, call, i + 1) and vf_borrows(s, v, a, at.Child(a, call, i)) and
+            not ds_moved(s, v, a, call, i))
+    end
+    ret fresh
+end
+
+// A local that owns its memory and goes into the result: it may not be used
+// after the call, so the result is the owner now.
+func ds_moved(s &: Sema, v &: Vf, a &: at.Ast, call: int, i: int): bool:
+    c := at.Child(a, call, i)
+    d := at.KindOf(a, c) == at.AST_IDENTIFIER ? vf_decl_of(v, a, at.At(a, c).name, c) : 0
+    ret d != 0 and not at.At(a, c).ref_arg and not at.At(a, c).ref_arg_ptr and
+        at.KindOf(a, d) == at.AST_VAR_DECL and not vf_borrows(s, v, a, at.At(a, d).a) and
+        su_arg_effect(s, a, call, i + 1) == SU_KEEP and not su_arg_ret_only(s, call, i + 1)
+end
+
+// The call gives back a part of this new argument, or this one or another, or
+// joins it with a value that somebody else owns.
+func ds_part_back(s &: Sema, v &: Vf, a &: at.Ast, call: int, slot: int): bool:
+    d := su_call_decl(s, call)
+    if su_fn_idx(s, d) < 0 or at.At(a, d).a == 0 or not vf_hands_back(s, a, d):
+        ret false
+    end
+    if ds_held(s, a, call, slot):
+        ret not ds_passes_new(s, v, a, call)
+    end
+    ret su_arg_effect(s, a, call, slot) == SU_READ or su_arg_ret_only(s, call, slot) or ds_only_result(s, a, d, slot)
+end
+
+// Whatever the function keeps of this parameter goes into the result, and never
+// into another parameter, 'this' or a global, also not through a local.
+func ds_only_result(s &: Sema, a &: at.Ast, d: int, slot: int): bool:
+    if slot < 1 or slot > at.ChildCount(a, d):
+        ret false
+    end
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    ok := ds_stays(s, w, a, at.At(a, at.Child(a, d, slot - 1)).name, 0)
+    vf_free(w)
+    ret ok
+end
+
+func ds_stays(s &: Sema, w &: Vf, a &: at.Ast, name: str, depth: int): bool:
+    if str.Len(name) == 0 or depth > 4:
+        ret false
+    end
+    each n in w.order:
+        if at.KindOf(a, n) == at.AST_IDENTIFIER and str.Equals(at.At(a, n).name, name) and
+            not ds_use_stays(s, w, a, n, depth):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ds_use_stays(s &: Sema, w &: Vf, a &: at.Ast, use: int, depth: int): bool:
+    mut n := use
+    mut p := vf_parent(w, n)
+    until p != 0 and (at.KindOf(a, p) == at.AST_MEMBER or at.KindOf(a, p) == at.AST_INDEX) and at.At(a, p).a == n:
+        n = p
+        p = vf_parent(w, n)
+    end
+    if at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a == n or vf_scalar(s, at.At(a, n).type_str):
+        ret true
+    end
+    until p != 0 and (at.KindOf(a, p) == at.AST_FIELD_INIT or at.KindOf(a, p) == at.AST_STRUCT_LIT or
+        at.KindOf(a, p) == at.AST_CAST):
+        n = p
+        p = vf_parent(w, n)
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_VAR_DECL:
+        ret ds_stays(s, w, a, at.At(a, p).name, depth + 1)
+    end
+    if k == at.AST_ASSIGN and at.At(a, p).b == n:
+        base := co.Share(vf_path_head(vf_path(a, at.At(a, p).a)))
+        ret str.Len(base) > 0 and vf_decl_of(w, a, base, p) != 0 and ds_stays(s, w, a, base, depth + 1)
+    end
+    if k != at.AST_CALL:
+        ret k == at.AST_ASSIGN or k == at.AST_RETURN or k == at.AST_EACH
+    end
+    repeat at.ChildCount(a, p) in i:
+        if at.Child(a, p, i) == n and su_arg_effect(s, a, p, i + 1) != SU_READ:
+            ret false
+        end
+    end
+    ret true
+end
+
+// The call builds the struct, and shares nothing with its arguments.
+func ds_made(s &: Sema, a &: at.Ast, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL or not ds_owns(s, a, at.At(a, e).type_str):
+        ret false
+    end
+    d := su_call_decl(s, e)
+    ret su_fn_idx(s, d) >= 0 and at.At(a, d).a != 0 and not at.At(a, d).is_throws and not at.At(a, d).is_server and
+        (not vf_hands_back(s, a, d) and not ds_shares(s, a, d) or ds_made_of_new(s, a, e))
+end
+
+func ds_made_of_new(s &: Sema, a &: at.Ast, call: int): bool:
+    mut fresh := ds_back(s, a, su_call_decl(s, call)) != 0
+    repeat at.ChildCount(a, call) in i:
+        c := at.Child(a, call, i)
+        if ds_held(s, a, call, i + 1):
+            fresh = fresh and (ds_new(s, a, c, 1) or ds_plain(s, at.At(a, c).type_str) and su_call_fresh(s, a, c))
+        end
+    end
+    ret fresh
+end
+
+func ds_new(s &: Sema, a &: at.Ast, e: int, depth: int): bool:
+    if e == 0 or depth > 4 or at.KindOf(a, e) != at.AST_STRUCT_LIT:
+        ret ds_made(s, a, e)
+    end
+    if not ds_owns(s, a, at.At(a, e).type_str):
+        ret false
+    end
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        v := f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT ? 0 : at.At(a, f).a
+        if v == 0:
+            ret false
+        end
+        ts := at.At(a, v).type_str
+        if vf_scalar(s, ts) or str.Equals(ts, "str"):
+            continue
+        end
+        fresh := ds_plain(s, ts) ? sf_empty_lit(a, v) or su_call_fresh(s, a, v) : ds_new(s, a, v, depth + 1)
+        if not fresh:
+            ret false
+        end
+    end
+    ret true
+end
+
+// The text is a literal, a new one, or one that a text variable already holds.
+// A cast from a pointer may point into the bytes of a list.
+func ds_text(s &: Sema, w &: Vf, a &: at.Ast, e: int, depth: int): bool:
+    if e == 0 or depth > 8:
+        ret false
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_LITERAL or n.kind == at.AST_MEMBER or sf_is_concat(a, e):
+        ret true
+    end
+    if n.kind == at.AST_TERNARY:
+        ret ds_text(s, w, a, n.b, depth + 1) and ds_text(s, w, a, n.c, depth + 1)
+    end
+    if n.kind == at.AST_CALL:
+        ret su_call_fresh(s, a, e) or ds_texts(s, a, su_call_decl(s, e))
+    end
+    if n.kind != at.AST_IDENTIFIER:
+        ret false
+    end
+    d := vf_decl_of(w, a, n.name, e)
+    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL:
+        ret vf_param(w, a, n.name)
+    end
+    mut ok := at.At(a, d).a == 0 or ds_text(s, w, a, at.At(a, d).a, depth + 1)
+    each x in w.order:
+        t := at.At(a, x).a
+        if ok and at.KindOf(a, x) == at.AST_ASSIGN and at.KindOf(a, t) == at.AST_IDENTIFIER and
+            str.Equals(at.At(a, t).name, n.name) and at.At(a, x).op == tok.TK_ASSIGN:
+            ok = ds_text(s, w, a, at.At(a, x).b, depth + 1)
+        end
+    end
+    ret ok
+end
+
+func ds_texts(s &: Sema, a &: at.Ast, d: int): bool:
+    if d == 0 or at.At(a, d).a == 0:
+        ret false
+    end
+    if g_ds_texts.Has(d):
+        ret g_ds_texts.Get(d)
+    end
+    g_ds_texts.Put(d, false)
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut ok := true
+    repeat w.order.Len() in i:
+        n := w.order.Get(i)
+        if ok and at.KindOf(a, n) == at.AST_RETURN and w.lamb.Get(i) == 0:
+            ok = ds_text(s, w, a, at.At(a, n).a, 0)
+        end
+    end
+    vf_free(w)
+    g_ds_texts.Put(d, ok)
+    ret ok
+end
+
+// Nothing in the result of the call can point into its arguments.
+func ds_apart(s &: Sema, a &: at.Ast, call: int): bool:
+    ts := at.At(a, call).type_str
+    if str.Len(ts) == 0 or str.Equals(ts, "void") or vf_scalar(s, ts):
+        ret true
+    end
+    if str.Equals(ts, "str"):
+        ret su_call_fresh(s, a, call) or ds_texts(s, a, su_call_decl(s, call))
+    end
+    if vf_ptr(ts) or vf_func(ts) or dy_is(ts):
+        ret false
+    end
+    d := su_call_decl(s, call)
+    ret su_fn_idx(s, d) >= 0 and at.At(a, d).a != 0 and not vf_hands_back(s, a, d)
+end
+
+// The use of a parameter, or of a part of it, frees or replaces a list in it.
+func ds_use_frees(s &: Sema, w &: Vf, a &: at.Ast, use: int, depth: int): bool:
+    mut e := use
+    mut p := vf_parent(w, e)
+    until p != 0 and at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == e and
+        not vf_scalar(s, at.At(a, p).type_str) and not (at.KindOf(a, vf_parent(w, p)) == at.AST_CALL and
+            at.At(a, vf_parent(w, p)).a == p):
+        e = p
+        p = vf_parent(w, p)
+    end
+    pn := at.At(a, p)
+    if p == 0 or vf_scalar(s, at.At(a, e).type_str) or str.Equals(at.At(a, e).type_str, "str"):
+        ret false
+    end
+    if vf_ptr(at.At(a, e).type_str):
+        ret su_is_mem_call(s, a, pn.kind == at.AST_CAST ? vf_parent(w, p) : p, "Free")
+    end
+    if pn.kind == at.AST_CALL and pn.a != e:
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == e:
+                ret ds_frees(s, a, su_call_decl(s, p), i + 1, depth + 1)
+            end
+        end
+    end
+    if pn.kind == at.AST_CAST:
+        ret su_is_mem_call(s, a, vf_parent(w, p), "Free")
+    end
+    if pn.kind == at.AST_RETURN or pn.kind == at.AST_FIELD_INIT:
+        ret pn.kind == at.AST_FIELD_INIT
+    end
+    if pn.kind == at.AST_ASSIGN:
+        ret pn.a == e or at.KindOf(a, pn.a) != at.AST_IDENTIFIER or ds_name_frees(s, w, a, at.At(a, pn.a).name, depth)
+    end
+    if pn.kind == at.AST_VAR_DECL:
+        ret ds_name_frees(s, w, a, pn.name, depth)
+    end
+    if pn.kind != at.AST_MEMBER or pn.a != e:
+        ret false
+    end
+    call := vf_parent(w, p)
+    if at.KindOf(a, call) != at.AST_CALL or at.At(a, call).a != p:
+        ret false
+    end
+    if ow_is_container(at.At(a, e).type_str):
+        ret str.StartsWith(su_method_key(pn.name), "free")
+    end
+    ret ds_frees(s, a, su_call_decl(s, call), 0, depth + 1)
+end
+
+func ds_name_frees(s &: Sema, w &: Vf, a &: at.Ast, name: str, depth: int): bool:
+    if depth > 8:
+        ret true
+    end
+    mut hit := false
+    each n in w.order:
+        if not hit and at.KindOf(a, n) == at.AST_IDENTIFIER and str.Equals(at.At(a, n).name, name):
+            hit = ds_use_frees(s, w, a, n, depth + 1)
+        end
+    end
+    ret hit
+end
+
+// The function frees or replaces a list of this parameter, or may do so.
+// Number 0 is the struct that a method is called on.
+func ds_frees(s &: Sema, a &: at.Ast, d: int, slot: int, depth: int): bool:
+    if d == 0 or depth > 8 or slot > 60 or at.At(a, d).a == 0:
+        ret true
+    end
+    key := d * 64 + slot
+    if g_ds_frees.Has(key):
+        ret g_ds_frees.Get(key)
+    end
+    g_ds_frees.Put(key, true)
+    mut w := Vf {}
+    w.fnid = d
+    w.body = at.At(a, d).a
+    vf_index(w, a, w.body, 0, 0)
+    mut hit := false
+    if slot == 0:
+        each n in w.order:
+            hit = hit or at.KindOf(a, n) == at.AST_THIS and ds_use_frees(s, w, a, n, depth)
+        end
+    else slot <= at.ChildCount(a, d):
+        hit = ds_name_frees(s, w, a, at.At(a, at.Child(a, d, slot - 1)).name, depth)
+    end
+    vf_free(w)
+    g_ds_frees.Put(key, hit)
+    ret hit
+end
+
+// The call reads the value in this place, or changes the variable itself.
+func ds_lent(s &: Sema, a &: at.Ast, call: int, slot: int, e: int): bool:
+    if at.At(a, e).ref_arg_ptr or not ds_apart(s, a, call):
+        ret false
+    end
+    eff := su_arg_effect(s, a, call, slot)
+    named := slot == 0 or at.At(a, e).ref_arg
+    if ds_frees(s, a, su_call_decl(s, call), slot, 0):
+        ret false
+    end
+    ret eff == SU_READ or eff == SU_GROW and named and at.KindOf(a, e) != at.AST_CALL
+end
+
+func ds_list_method(key: str): bool:
+    ret str.Len(key) > 0 and str.Contains(DS_METHODS, " " + key + " ")
+end
+
+// The struct, or a part of it, stays where it is.
+func ds_kept(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: int): bool:
+    p := su_parent(pm, e)
+    if p == 0 or depth > 8 or su_in_lambda(a, pm, e):
+        ret false
+    end
+    pn := at.At(a, p)
+    ts := at.At(a, e).type_str
+    if pn.kind == at.AST_CALL and pn.a != e:
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == e:
+                ret ds_lent(s, a, p, i + 1, e)
+            end
+        end
+        ret false
+    end
+    list := ds_plain(s, ts)
+    if list and pn.kind == at.AST_INDEX:
+        ret pn.a == e
+    end
+    if list and pn.kind == at.AST_VAR_DECL:
+        ret str.StartsWith(pn.name, "__ea")
+    end
+    if pn.kind != at.AST_MEMBER or pn.a != e:
+        ret false
+    end
+    q := su_parent(pm, p)
+    if q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p:
+        ret list ? ds_list_method(su_method_key(pn.name)) : ds_lent(s, a, q, 0, e)
+    end
+    if vf_scalar(s, pn.type_str):
+        ret not pn.ref_arg_ptr
+    end
+    if str.Equals(pn.type_str, "str"):
+        ret not pn.ref_arg and not pn.ref_arg_ptr and
+            not (at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p)
+    end
+    ret not list and ds_kept(s, a, pm, p, depth + 1)
+end
+
+// The place of a new struct inside a call: the argument number, -1 for the
+// value that a method is called on, and -2 when there is none.
+func ds_place(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, call: int): int:
+    if su_in_lambda(a, pm, call):
+        ret -2
+    end
+    m := at.At(a, call).a
+    if m != 0 and at.KindOf(a, m) == at.AST_MEMBER and ds_made(s, a, at.At(a, m).a) and
+        ds_lent(s, a, call, 0, at.At(a, m).a) and sf_tmp_valid(s, a, pm, st, call):
+        ret -1
+    end
+    repeat at.ChildCount(a, call) in i:
+        e := at.Child(a, call, i)
+        if ds_new(s, a, e, 0) and ds_lent(s, a, call, i + 1, e) and sf_tmp_valid(s, a, pm, st, e):
+            ret i
+        end
+    end
+    ret -2
+end
+
+// A number that has to be computed before the new value 'e', so that 'e' can
+// move out of the statement, or 0.
+func ds_before(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, e: int): int:
+    mut cur := e
+    mut p := su_parent(pm, e)
+    until p != 0 and p != st:
+        pn := at.At(a, p)
+        if pn.kind == at.AST_BINARY and pn.b == cur and pn.op != tok.TK_AND and pn.op != tok.TK_OR and
+            ds_blocks(s, a, pm, st, pn.a, e):
+            ret pn.a
+        end
+        repeat pn.kind == at.AST_CALL ? at.ChildCount(a, p) : 0 in i:
+            c := at.Child(a, p, i)
+            if c == cur or pn.a == cur:
+                break
+            end
+            if ds_blocks(s, a, pm, st, c, e):
+                ret c
+            end
+        end
+        cur = p
+        p = su_parent(pm, p)
+    end
+    ret 0
+end
+
+func ds_blocks(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, c: int, e: int): bool:
+    ret c != 0 and vf_scalar(s, at.At(a, c).type_str) and not at.At(a, c).ref_arg and
+        not at.At(a, c).ref_arg_ptr and not sf_before_ok(s, a, c, 1, e) and sf_tmp_valid(s, a, pm, st, c)
+end
+
+// The first number that keeps a new struct or list inside the statement, or 0.
+func ds_blocker(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, calls &: Vector<int>): int:
+    each call in calls:
+        if su_in_lambda(a, pm, call):
+            continue
+        end
+        repeat at.ChildCount(a, call) in i:
+            e := at.Child(a, call, i)
+            list := tl_plain_list(s, a, e) and not at.At(a, e).ref_arg and not at.At(a, e).ref_arg_ptr and
+                su_arg_effect(s, a, call, i + 1) == SU_READ
+            if (list or ds_made(s, a, e) and ds_lent(s, a, call, i + 1, e)) and not sf_tmp_valid(s, a, pm, st, e):
+                c := ds_before(s, a, pm, st, e)
+                if c != 0:
+                    ret c
+                end
+            end
+        end
+        m := at.At(a, call).a
+        if m != 0 and at.KindOf(a, m) == at.AST_MEMBER and ds_made(s, a, at.At(a, m).a) and
+            ds_lent(s, a, call, 0, at.At(a, m).a) and not sf_tmp_valid(s, a, pm, st, call):
+            c := ds_before(s, a, pm, st, call)
+            if c != 0:
+                ret c
+            end
+        end
+    end
+    ret 0
+end
+
+// Moves an expression into a local of its own before the statement.
+func ds_own_line(a &: at.Ast, blk: int, idx: int, up: int, e: int):
+    sp := span_of(a, e)
+    ts := at.At(a, e).type_str
+    ty := at.At(a, e).sema_type
+    nm := co.Share("__arg" + str.FromInt(e as i64))
+    decl := ea_decl(a, nm, e, false, sp)
+    sf_typed(a, decl, ts, ty)
+    idn := ea_ident(a, nm, sp)
+    sf_typed(a, idn, ts, ty)
+    mut uv := at.Get(a, up)
+    if uv.a == e:
+        uv.a = idn
+    else uv.b == e:
+        uv.b = idn
+    end
+    repeat uv.list.Len() in i:
+        if uv.list.GetOr(i, 0) == e:
+            uv.list.Set(i, idn)
+        end
+    end
+    at.Put(a, up, uv)
+    mut bv := at.Get(a, blk)
+    bv.list.Insert(idx, decl)
+    at.Put(a, blk, bv)
+end
+
+func ds_part_free(s &: Sema, a &: at.Ast, d: int, path: str): int:
+    mut t := sym_at(s, vl_struct_sym(s, at.At(a, at.At(a, d).a).type_str)).ty
+    mk := sf_path_free(s, a, d, t, path, span_of(a, d))
+    parts := str.Split(path, ".")
+    each p in parts:
+        t = sf_field_ty(s, t, p)
+    end
+    parts.FreeAll()
+    sf_typed(a, at.At(a, mk).a, type_to_string(s, t), t)
+    mut ev := at.Get(a, mk)
+    ev.name = ow_is_vec(type_to_string(s, t)) ? SF_MARK_VEC : SF_MARK_MAP
+    at.Put(a, mk, ev)
+    ret mk
+end
+
+// Frees the lists of a local struct at the end of its block.
+func ds_local(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, blk: int, d: int):
+    if not ds_new(s, a, at.At(a, d).a, 0) or str.Equals(at.At(a, d).name, "_"):
+        ret
+    end
+    mut found := Vector {} as Vector<int>
+    su_decls_named(a, blk, at.At(a, d).name, found)
+    mut uses := Vector {} as Vector<int>
+    su_collect_refs(a, blk, at.At(a, d).name, uses)
+    mut ok := true
+    each o in found:
+        ok = ok and (o == d or su_parent(pm, o) != blk)
+    end
+    each r in uses:
+        mut other := su_parent(pm, r) == 0
+        each o in found:
+            other = other or o != d and su_in_scope(a, pm, o, r)
+        end
+        ok = ok and (other or ds_kept(s, a, pm, r, 0))
+    end
+    uses.Free()
+    found.Free()
+    if not ok:
+        ret
+    end
+    parts := str.Split(ds_parts(s, a, at.At(a, at.At(a, d).a).type_str, 0), ",")
+    each p in parts:
+        sf_defer_after(a, blk, d, ds_part_free(s, a, d, p))
+    end
+    parts.FreeAll()
+end
+
+// A struct of std counts as one value, so freeing its lists frees it.
+func ds_whole(l &: Vl, path: str): str:
+    each p in l.paths:
+        if str.StartsWith(path, co.Share(p + ".")):
+            ret co.Share(p + "")
+        end
+    end
+    ret path
+end

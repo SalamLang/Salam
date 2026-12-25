@@ -335,6 +335,35 @@ A local list of `dyn` values or of lambdas that is only filled with new ones and
 freed with everything in it, also when a function returns the list. A lambda with captured
 values that is kept anywhere else has no `Free()`, so nobody could free it: that is E496.
 
+### Structs that own lists
+
+A new struct that only owns lists and maps of plain values, such as `Vector<int>` or
+`HashMap<int, f64>`, is freed by the compiler (`compiler/semantic/sema_drop.salam`). That covers structs of your own and structs of
+`std` such as `bigint.Int`, `decimal.Dec`, `matrix.Matrix` and `tensor.Tensor`, and structs
+inside structs:
+
+```salam
+price := decimal.FromInt(7)
+println decimal.ToStr(decimal.MulInt(price, 3))
+```
+
+Both values are freed at the end of the block. This happens when the struct is new (the result of
+a function, or a literal of new parts) and stays where it is: it is read, filled through `&:` or
+through its own methods, or passed to functions that do not keep it. As soon as the program
+frees, returns, stores, copies or replaces it, or passes it to a function that frees a part of
+it, the compiler adds nothing and the usual rules hold: free it on every path, or it is E496.
+
+A field may not have a global list as its default value: every struct that leaves the field out
+would share that list, and freeing one would free it for all. Such a literal is E491.
+
+Nothing is freed either when the struct also owns something else, such as a list of texts or of lists,
+when a lambda captures it, and in the condition of a loop or an `else`.
+
+A function may give back what it gets, as it came or inside a new struct. When every `ret` does
+so with the same parameter, `same(fill())` and `boxed(fill())` own the new list like `fill()`
+does. When only some do, or when only a part comes back, as in `items(row())`, nobody can free
+the rest: that is E496, and the argument needs its own variable.
+
 ### Values without a name
 
 A new list, map or struct with one of them that is only read inside a call, as in

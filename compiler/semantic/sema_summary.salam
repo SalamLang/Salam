@@ -1950,13 +1950,38 @@ func su_throw_facts(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret not fresh
 end
 
-func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
+// 'f(out)' where 'f' always gives its own '&:' parameter new text.
+func su_hands_on(s &: Sema, a &: at.Ast, call: int, name: str): bool:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).is_throws or
+        sf_server_call(s, a, call):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, call, name, refs)
+    r := refs.Len() == 1 ? refs.Get(0) : 0
+    refs.Free()
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if r == 0 or fi < 0 or not at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr:
+        ret false
+    end
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            ret i + 1 < su_np(s, fi) and s.sp_out.Get(s.sum_off.Get(fi) + i + 1)
+        end
+    end
+    ret false
+end
+
+func su_sets_first(s &: Sema, a &: at.Ast, nid: int, name: str): bool:
     if nid == 0:
         ret false
     end
     k := at.KindOf(a, nid)
+    if k == at.AST_CALL or k == at.AST_VAR_DECL or k == at.AST_RETURN:
+        ret su_hands_on(s, a, k == at.AST_CALL ? nid : at.At(a, nid).a, name)
+    end
     if k == at.AST_EXPR_STMT:
-        ret su_sets_first(a, at.At(a, nid).a, name)
+        ret su_sets_first(s, a, at.At(a, nid).a, name)
     end
     mut refs := Vector {} as Vector<int>
     if k == at.AST_IF:
@@ -1964,8 +1989,8 @@ func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
         in_cond := refs.Len() > 0
         refs.Free()
         ret not in_cond and su_sets_first(
-            a, at.At(a, nid).b, name
-        ) and su_sets_first(a, at.At(a, nid).c, name)
+            s, a, at.At(a, nid).b, name
+        ) and su_sets_first(s, a, at.At(a, nid).c, name)
     end
     if k == at.AST_ASSIGN:
         lhs := at.At(a, nid).a
@@ -1988,7 +2013,7 @@ func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
         used := found.Len() > 0
         found.Free()
         if used:
-            ret su_sets_first(a, st, name)
+            ret su_sets_first(s, a, st, name)
         end
         mut rets := Vector {} as Vector<int>
         su_collect_kind(a, st, at.AST_RETURN, rets)
@@ -2016,7 +2041,7 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     su_decls_named(a, body, name, decls)
     shadowed := decls.Len() > 0
     decls.Free()
-    if shadowed or not su_sets_first(a, body, name):
+    if shadowed or not su_sets_first(s, a, body, name):
         ret false
     end
     mut all := Vector {} as Vector<int>
@@ -2025,6 +2050,9 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     repeat all.Len() in j:
         r := all.Get(j)
         rn := at.At(a, r)
+        if j == 0 and rn.ref_arg and su_hands_on(s, a, su_parent(pm, r), name):
+            continue
+        end
         if su_in_lambda(a, pm, r) or rn.ref_arg or rn.ref_arg_ptr:
             ok = false
             break

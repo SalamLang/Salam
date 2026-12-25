@@ -72,6 +72,9 @@ struct Vl:
     pub gts: Vector<str> = Vector {}
     pub start: Vector<bool> = Vector {}
     pub site: int = 0
+    pub arms: Vector<int> = Vector {}
+    pub gives: Vector<bool> = Vector {}
+    pub left: Vector<bool> = Vector {}
 end
 
 func vl_type_id(s &: Sema, ts: str): int:
@@ -107,11 +110,10 @@ func vl_struct_sym(s &: Sema, ts: str): int:
 end
 
 func vl_type_paths(s &: Sema, a &: at.Ast, ts: str): str:
-    if str.Len(ts) == 0 or vf_ptr(ts) or su_prim_ts(ts) or str.Equals(ts, "str") or
-        vf_func(ts) or str.StartsWith(ts, "dyn "):
+    if str.Len(ts) == 0 or vf_ptr(ts) or su_prim_ts(ts) or str.Equals(ts, "str") or vf_func(ts):
         ret ""
     end
-    if ow_is_container(ts) or hd_is(s, a, ts):
+    if ow_is_container(ts) or hd_is(s, a, ts) or dy_is(ts):
         ret "."
     end
     if g_vl_paths.Has(ts):
@@ -546,6 +548,9 @@ func vl_free(l &: Vl):
     l.globs.Free()
     l.gts.Free()
     l.start.Free()
+    l.arms.Free()
+    l.gives.Free()
+    l.left.Free()
 end
 
 func vl_tail(full: str, root: str): str:
@@ -595,6 +600,9 @@ func vl_give(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
     user := vl_user_fn(a, callee)
     frees := not user and vl_std_frees(s, a, call, slot)
     if e == VF_READ and not user and not frees:
+        ret
+    end
+    if not user and slot > 0 and dy_is(at.At(a, nid).type_str) and dy_param(s, a, call, nid, false, 0):
         ret
     end
     first := user ? vl_summary(s, a, callee, slot, at.At(a, nid).type_str) : -1
@@ -1123,7 +1131,7 @@ end
 
 func vl_copied_from(v &: Vf, l &: Vl, a &: at.Ast, recv: int, path: str): str:
     d := vl_root_decl(v, l, a, path, recv)
-    if l.sum or d <= 0 or str.Contains(path, ".") or at.KindOf(a, d) != at.AST_VAR_DECL or
+    if d <= 0 or str.Contains(path, ".") or at.KindOf(a, d) != at.AST_VAR_DECL or
         at.KindOf(a, at.At(a, d).a) != at.AST_MEMBER:
         ret ""
     end
@@ -1132,7 +1140,7 @@ func vl_copied_from(v &: Vf, l &: Vl, a &: at.Ast, recv: int, path: str): str:
 end
 
 func vl_take_over(v &: Vf, a &: at.Ast, l &: Vl, st &: Vector<bool>, recv: int, path: str, stores: bool):
-    from := vl_copied_from(v, l, a, recv, path)
+    from := l.sum ? "" : vl_copied_from(v, l, a, recv, path)
     if str.Len(from) == 0:
         ret
     end
@@ -1193,6 +1201,10 @@ func vl_walk_call(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, 
                     vl_take_over(v, a, l, st, recv, path, stores)
                 end
             end
+        else dy_is(rts):
+            if str.Equals(vf_method(a, nid), "free"):
+                vl_set(v, a, l, st, recv, path, -1, false)
+            end
         else not str.Equals(rts, "str"):
             vl_give(s, v, l, a, st, recv, nid, 0)
         end
@@ -1202,6 +1214,16 @@ func vl_walk_call(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, 
     repeat at.ChildCount(a, nid) in i:
         c := at.Child(a, nid, i)
         if c == 0 or at.KindOf(a, c) == at.AST_TYPE:
+            continue
+        end
+        if at.KindOf(a, c) == at.AST_STRUCT_LIT and not stores and vf_effect(s, a, nid, i + 1) == VF_READ:
+            repeat at.ChildCount(a, c) in j:
+                f := at.Child(a, c, j)
+                named := f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT
+                freed := named and vl_user_fn(a, su_call_decl(s, nid)) and
+                    not tl_owed(s, v, a, nid, i + 1, c, at.At(a, f).name)
+                vl_walk(s, v, l, a, st, named ? at.At(a, f).a : f, freed)
+            end
             continue
         end
         vl_walk(s, v, l, a, st, c, stores)
@@ -1284,7 +1306,8 @@ func vl_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
         ret
     end
     if k == at.AST_EXPR_STMT and str.StartsWith(n.name, SF_MARK):
-        vl_set(v, a, l, st, n.a, vf_path(a, n.a), vl_frees_text(n.name) ? -1 : VL_STORE, false)
+        freed := str.Equals(n.name, SF_MARK_BOX) ? vf_receiver(s, a, n.a) : n.a
+        vl_set(v, a, l, st, freed, vf_path(a, freed), vl_frees_text(n.name) ? -1 : VL_STORE, false)
         ret
     end
     if k == at.AST_IF and str.Equals(n.name, SF_MAP_GUARD):
@@ -1300,6 +1323,10 @@ func vl_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
     end
     if k == at.AST_CAST:
         vl_walk(s, v, l, a, st, n.a, gives)
+        ret
+    end
+    if mt_value(a, nid):
+        mt_walk(s, v, l, a, st, nid, gives)
         ret
     end
     if k == at.AST_TERNARY or k == at.AST_IF:
@@ -1335,6 +1362,10 @@ func vl_walk(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
         if l.quiet == 0:
             vl_thrown(s, v, l, a, st, nid)
         end
+        ret
+    end
+    if k == at.AST_RETURN and l.arms.Len() > 0:
+        mt_leave(s, v, l, a, st, nid)
         ret
     end
     holds := k == at.AST_RETURN or k == at.AST_FIELD_INIT or k == at.AST_ARRAY_LIT or
@@ -1397,7 +1428,8 @@ func vl_decl(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
     end
     k := at.KindOf(a, init)
     whole := k == at.AST_IDENTIFIER
-    lent := k == at.AST_CALL and vf_borrows(s, v, a, init)
+    boxed := dy_makes(s, v, a, init)
+    lent := k == at.AST_CALL and not boxed and vf_borrows(s, v, a, init)
     if l.sum and vl_take_copy(l, st, nid):
         ret
     end
@@ -1413,14 +1445,17 @@ func vl_decl(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
     until e != 0 and at.KindOf(a, e) == at.AST_CAST:
         e = at.At(a, e).a
     end
-    lit := at.KindOf(a, e) == at.AST_STRUCT_LIT
-    made := (k == at.AST_CALL and not lent and not vl_dropped(s, a, nid)) or vl_tuple_part(s, v, a, init)
+    lit := at.KindOf(a, e) == at.AST_STRUCT_LIT and not boxed
+    part := k == at.AST_MEMBER and tl_makes(s, v, a, at.At(a, init).a)
+    given := tl_try_call(v, a, init) != 0 or tl_fallback(v, a, init) != 0 or mt_value(a, init)
+    made := boxed or part or given and tl_makes(s, v, a, init) or (k == at.AST_CALL and not lent and not vl_dropped(s, a, nid)) or vl_tuple_part(s, v, a, init)
     shares := made and (str.Equals(vf_method(a, init), "copy") or str.StartsWith(
         at.At(a, at.At(a, init).a).name, "_cpyof_"
     ))
     name := at.At(a, nid).name
     repeat l.decls.Len() in j:
-        if l.decls.Get(j) == nid and shares and l.kinds.Get(j) == VL_ELEMS:
+        if l.decls.Get(j) == nid and shares and l.kinds.Get(j) == VL_ELEMS and
+            not dy_is(vl_elem_ts(s, l.tys.Get(j))):
             st.Set(j, false)
         else l.decls.Get(j) == nid:
             full := l.paths.Get(j)
@@ -1432,7 +1467,7 @@ func vl_decl(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, st &: Vector<bool>, nid: 
                     str.EndsWith(l.paths.Get(i), tail)
                 )
             end
-            st.Set(j, whole or lent ? had : (lit ? vl_field_given(a, init, tail) : made))
+            st.Set(j, (whole or lent) and not made ? had : (lit ? dy_field_given(s, a, init, tail, l.tys.Get(j)) : made))
         end
     end
     before.Free()
@@ -1507,8 +1542,17 @@ func vl_brings(
     s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, before: Vector<bool>, rhs: int, into: int, tail: str
 ): bool:
     e := vl_bare(a, rhs)
+    if dy_box(a, rhs):
+        ret true
+    end
+    if at.KindOf(a, e) == at.AST_STRUCT_LIT and dy_is(l.tys.Get(into)):
+        ret dy_field_given(s, a, e, tail, l.tys.Get(into))
+    end
     if sf_empty_lit(a, e):
         ret false
+    end
+    if tl_fallback(v, a, e) != 0:
+        ret tl_makes(s, v, a, e)
     end
     k := at.KindOf(a, e)
     if k == at.AST_TERNARY:
@@ -2301,7 +2345,7 @@ func vl_begins(s &: Sema, v &: Vf, a &: at.Ast, body: int, decl: int, tail: str)
     if at.KindOf(a, init) == at.AST_STRUCT_LIT and not sf_empty_lit(a, init):
         ret vl_field_given(a, init, tail)
     end
-    ret not sf_empty_lit(a, init)
+    ret dy_box(a, at.At(a, decl).a) or not sf_empty_lit(a, init)
 end
 
 func vl_collect_globals(s &: Sema, v &: Vf, l &: Vl, a &: at.Ast, body: int):

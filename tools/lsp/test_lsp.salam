@@ -2059,8 +2059,12 @@ func orm_project(exe: str, fa: bool):
         jstr(jget(def, "uri")) == quri and jint(jpath(def, "range.start.line")) == 0,
         head(dump(def), 400)
     )
-    no := s.request("textDocument/rename", at_rename(muri, call, "other"))
-    check(tag + "renaming a query is refused", jhas(no, "error"), head(dump(no), 300))
+    ready := res(s.request("textDocument/prepareRename", at(muri, call)))
+    check(
+        tag + "a query can be renamed",
+        jstr(jget(ready, "placeholder")) == query,
+        head(dump(ready), 300)
+    )
     inside := pos(dtext, unique, str.CharCount(unique) + 3)
     refs := json.EncodeDefault(res(s.request("textDocument/references", at_refs(duri, inside))))
     check(
@@ -2939,6 +2943,192 @@ func checked(exe: str, path: str): str:
     ret r.stdout + r.stderr
 end
 
+func write_changes(dir: str, names: Vector<str>, reply: value.Value): int:
+    changes := jget(res(reply), "changes")
+    mut edited := 0
+    each name in names:
+        path := dir + "/" + name
+        edits := jget(changes, uri_of(path))
+        if jlen(edits) == 0:
+            continue
+        end
+        edited += jlen(edits)
+        _w := fs.WriteText(path, apply_edits(fs.ReadText(path), edits))
+    end
+    ret edited
+end
+
+func query_refused(s &: Server, label: str, uri: str, p: Pos, new_name: str, reason: str):
+    reply := s.request("textDocument/rename", at_rename(uri, p, new_name))
+    check(
+        label,
+        jhas(reply, "error") and not jhas(reply, "result") and dump(reply).Includes(reason),
+        head(dump(reply), 600)
+    )
+end
+
+func open_sql(s &: Server, uri: str, text: str):
+    s.notify(
+        "textDocument/didOpen",
+        `{"textDocument":{"uri":` + json.Str(uri) + `,"languageId":"sql","version":1,"text":` +
+            json.Str(text) + `}}`
+    )
+end
+
+func orm_query_rename(exe: str, fa: bool):
+    tag := fa ? "orm fa: " : "orm en: "
+    dir := temp.Directory()
+    mut files := orm_project_files(fa)
+    mut pick := "package helpers\n\nimport queries\n\npub func Pick(r: queries.meRow): str:\n    ret r.email\nend\n"
+    if fa:
+        pick = "// زبان: فارسی\nبسته ابزار\n\nواردسازی پرسمان ها\n\nهمگانی تابع برگزیدن(سطر: پرسمان ها.meRow): رشته:\n    برگشت سطر.email\nپایان\n"
+    end
+    files.Put("helpers/pick.salam", pick)
+    mut second_spelling := "// زبان: فارسی\nبسته دوم\n\nواردسازی پرسمان ها\n\nهمگانی تابع بازهم(سطر: پرسمان ها.meRow): رشته:\n    برگشت سطر.email\nپایان\n"
+    if fa:
+        second_spelling = "package second\n\nimport queries\n\npub func Again(r: queries.meRow): str:\n    ret r.email\nend\n"
+    end
+    files.Put("second/again.salam", second_spelling)
+    files.Put("nested/salam.toml", "")
+    nested := "func main:\n    println \"queries.ByEmail meRow\"\n    nothing\nend\n"
+    files.Put("nested/main.salam", nested)
+    extract_files(dir, files)
+    names := Vector {} as Vector<str>
+    names.Push("main.salam")
+    names.Push("models.salam")
+    names.Push("helpers/pick.salam")
+    names.Push("second/again.salam")
+    names.Push("queries/users.sql")
+    mut s := start_std(exe)
+    _init := initialize(
+        s, json.Str(uri_of(dir)),
+        `{"textDocument":{"synchronization":{"dynamicRegistration":true},"rename":{"dynamicRegistration":true}}}`,
+        "\"initializationOptions\":{\"index\":false}"
+    )
+    mpath := dir + "/main.salam"
+    qpath := dir + "/queries/users.sql"
+    muri := uri_of(mpath)
+    quri := uri_of(qpath)
+    mtext := fs.ReadText(mpath)
+    qtext := fs.ReadText(qpath)
+    query := fa ? "با_رایانامه" : "ByEmail"
+    fresh := fa ? "با_نشانی" : "ByAddress"
+    keyword := fa ? "تابع" : "each"
+    did_open(s, muri, mtext)
+    d1 := jget(s.diagnostics(muri), "diagnostics")
+    check(tag + "the rename project is clean", jlen(d1) == 0, head(dump(d1), 600))
+    mut asked := false
+    each m in s.notes:
+        if jstr(jget(m, "method")) == "client/registerCapability":
+            asked = json.EncodeDefault(m).Includes("*.sql") and json.EncodeDefault(m).Includes("textDocument/rename")
+        end
+    end
+    check(tag + "the server asks to follow the .sql files", asked, "")
+    call := pos(mtext, query, 1)
+    single := pos(mtext, ".me(", 1)
+    query_refused(s, tag + "a keyword is no query name", muri, call, keyword, "")
+    query_refused(s, tag + "a query name cannot start with _", muri, call, "_x", "")
+    query_refused(s, tag + "a query name has no spaces", muri, call, "a b", "")
+    query_refused(s, tag + "another query's name is refused", muri, call, "me", "me")
+    query_refused(s, tag + "a generated package name is refused", muri, call, "orm", "")
+    open_sql(s, quri, qtext + "-- x\n")
+    query_refused(s, tag + "an unsaved .sql file is refused", muri, call, fresh, "users.sql")
+    s.notify("textDocument/didClose", doc_id(quri))
+
+    mut taken := "package other\n\nimport queries\n\npub struct ownerRow:\n    pub id: int = 0\nend\n"
+    if fa:
+        taken = "// زبان: فارسی\nبسته دیگر\n\nواردسازی پرسمان ها\n\nهمگانی ساختار ownerRow:\n    همگانی شناسه: صحیح = 0\nپایان\n"
+    end
+    _a := fs.WriteText(dir + "/helpers/other.salam", taken)
+    query_refused(s, tag + "a row type that exists is refused", muri, single, "owner", "ownerRow")
+    _b := fs.WriteText(dir + "/helpers/other.salam", taken + (fa ? "تابع خراب:\n" : "func broken:\n"))
+    query_refused(s, tag + "a file with errors is refused", muri, single, "owner", "other.salam")
+    _r := os.Remove(dir + "/helpers/other.salam")
+    hint := "package hint\n\npub func Hint(): str:\n    ret \"queries.me\"\nend\n"
+    _h := fs.WriteText(dir + "/helpers/hint.salam", hint)
+    query_refused(s, tag + "a mention that cannot be edited is refused", muri, single, "owner", "hint.salam:4")
+    _r2 := os.Remove(dir + "/helpers/hint.salam")
+    check(
+        tag + "a refused rename changes nothing",
+        fs.ReadText(qpath) == qtext and fs.ReadText(mpath) == mtext, ""
+    )
+
+    first := s.request("textDocument/rename", at_rename(muri, call, fresh))
+    count := write_changes(dir, names, first)
+    check(
+        tag + "renaming a query edits its header and its use",
+        count == 2 and fs.ReadText(qpath).Includes("-- name: " + fresh + " :one") and
+            fs.ReadText(mpath).Includes("." + fresh + "("),
+        head(dump(first), 600)
+    )
+    report := checked(exe, mpath)
+    check(
+        tag + "the project builds after renaming a query",
+        report.Includes("no errors") or report.Includes("بدون خطا"),
+        head(report, 900)
+    )
+    once := fs.ReadText(mpath)
+    did_change(s, muri, 2, once)
+    _d2 := s.diagnostics(muri)
+
+    for_row := pos(once, "meRow", 1)
+    query_refused(s, tag + "a row type keeps its Row ending", muri, for_row, "owner", "Row")
+    second := s.request("textDocument/rename", at_rename(muri, for_row, "ownerRow"))
+    count2 := write_changes(dir, names, second)
+    helper := fs.ReadText(dir + "/helpers/pick.salam")
+    after := fs.ReadText(mpath)
+    check(
+        tag + "renaming through the row type edits closed files too",
+        count2 == 5 and helper.Includes("ownerRow") and after.Includes("ownerRow") and
+            fs.ReadText(dir + "/second/again.salam").Includes("ownerRow") and
+            after.Includes(".owner(") and fs.ReadText(qpath).Includes("-- name: owner\t:one"),
+        head(dump(second), 900)
+    )
+    report2 := checked(exe, mpath)
+    report3 := checked(exe, dir + "/helpers/pick.salam") + checked(exe, dir + "/second/again.salam")
+    check(
+        tag + "the project builds after renaming a row type",
+        (report2.Includes("no errors") or report2.Includes("بدون خطا")) and
+            (report3.Includes("no errors") or report3.Includes("بدون خطا")),
+        head(report2 + report3, 900)
+    )
+    did_change(s, muri, 3, after)
+    _d3 := s.diagnostics(muri)
+
+    sqltext := fs.ReadText(qpath)
+    open_sql(s, quri, sqltext)
+    spot := pos(sqltext, "owner", 1)
+    ready := res(s.request("textDocument/prepareRename", at(quri, spot)))
+    check(
+        tag + "a rename starts on the header in the .sql file",
+        jstr(jget(ready, "placeholder")) == "owner",
+        head(dump(ready), 300)
+    )
+    elsewhere := s.request("textDocument/rename", at_rename(quri, pos(sqltext, "SELECT", 1), "x"))
+    check(
+        tag + "no rename elsewhere in the .sql file",
+        not jhas(elsewhere, "error") and json.EncodeDefault(res(elsewhere)) == "null",
+        head(dump(elsewhere), 300)
+    )
+    third := s.request("textDocument/rename", at_rename(quri, spot, "holder"))
+    count3 := write_changes(dir, names, third)
+    check(
+        tag + "renaming from the header edits every use",
+        count3 == 5 and fs.ReadText(qpath).Includes("-- name: holder") and
+            fs.ReadText(mpath).Includes(".holder(") and
+            fs.ReadText(dir + "/helpers/pick.salam").Includes("holderRow"),
+        head(dump(third), 900)
+    )
+    report4 := checked(exe, mpath)
+    check(
+        tag + "the project builds after renaming from the header",
+        report4.Includes("no errors") or report4.Includes("بدون خطا"),
+        head(report4, 900)
+    )
+    _c := s.stop()
+    _rm := os.RemoveAll(dir)
+end
+
 func same_program(exe: str, label: str, dir: str, text: str, after: str):
     before_path := dir + "/before.salam"
     after_path := dir + "/after.salam"
@@ -3558,6 +3748,8 @@ func main:
     rename_without_index(exe)
     orm_project(exe, false)
     orm_project(exe, true)
+    orm_query_rename(exe, false)
+    orm_query_rename(exe, true)
     refactors(exe)
     check_cli(exe)
     default_std(exe)

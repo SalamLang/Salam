@@ -11,6 +11,19 @@ func spec_ok(op: int): bool:
     ret op == OP_SEXT or op == OP_ZEXT or op == OP_TRUNC or op == OP_PTRTOINT or op == OP_INTTOPTR
 end
 
+func spec_cost(g &: Ng, op: int): int:
+    if spec_ok(op):
+        ret 1
+    end
+    if g.off_fcsel:
+        ret -1
+    end
+    if op == OP_FNEG or op == OP_FABS:
+        ret 1
+    end
+    ret op == OP_FADD or op == OP_FSUB or op == OP_FMUL ? 2 : -1
+end
+
 func div_twin(g &: Ng, b: int, i: int): bool:
     op := g.i_op[i]
     signed := op == OP_SDIV or op == OP_SREM
@@ -53,10 +66,11 @@ func side_ok(g &: Ng, t: int, b: int, j: int): bool:
             i = g.i_next[i]
             continue
         end
-        if not spec_ok(op) or n >= 4:
+        sc := spec_cost(g, op)
+        if sc < 0 or n + sc > 4:
             ret false
         end
-        n++
+        n += sc
         i = g.i_next[i]
     end
     ret false
@@ -154,13 +168,34 @@ func feeds_address(g &: Ng, v: int): bool:
     ret v >= 0 and v < g.addr_taint.Len() and g.addr_taint[v]
 end
 
+func flt_carried(g &: Ng, p: int, v: int): bool:
+    if v < 0 or g.v_kind[v] != VK_INS or g.i_op[g.v_def[v]] != OP_PHI:
+        ret false
+    end
+    d := g.v_def[v]
+    repeat g.i_pcount[d] in k:
+        if g.pool[g.i_ps[d] + 2 * k] == g.i_res[p]:
+            ret true
+        end
+    end
+    ret false
+end
+
 func phis_selectable(g &: Ng, j: int): bool:
     mut i := g.b_first[j]
     mut any := false
     until i >= 0 and g.i_op[i] == OP_PHI:
         t := g.i_ty[i]
-        if is_agg(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64) or feeds_address(g, g.i_res[i]):
+        if is_agg(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64 and g.off_fcsel) or
+            feeds_address(g, g.i_res[i]):
             ret false
+        end
+        if is_flt(g, t) and g.arch == NG_ARCH_A64:
+            repeat g.i_pcount[i] in k:
+                if flt_carried(g, i, g.pool[g.i_ps[i] + 2 * k]):
+                    ret false
+                end
+            end
         end
         any = true
         i = g.i_next[i]
@@ -172,8 +207,10 @@ func flt_phis_minmax(g &: Ng, j: int, c: int, tsrc: int, fsrc: int): bool:
     mut i := g.b_first[j]
     until i >= 0 and g.i_op[i] == OP_PHI:
         t := g.i_ty[i]
+        tv := phi_val_for(g, i, tsrc)
+        fv := phi_val_for(g, i, fsrc)
         if is_flt(g, t) and ((t != T_F32 and t != T_F64) or
-            fminmax_of(g, c, phi_val_for(g, i, tsrc), phi_val_for(g, i, fsrc)) < 0):
+            (g.off_fcsel and fminmax_of(g, c, tv, fv) < 0)):
             ret false
         end
         i = g.i_next[i]
@@ -294,10 +331,11 @@ func pure_small(g &: Ng, t: int, lim: int): bool:
     mut n := 0
     mut i := g.b_first[t]
     until i >= 0 and i != g.b_last[t]:
-        if not spec_ok(g.i_op[i]) or n >= lim:
+        sc := spec_cost(g, g.i_op[i])
+        if sc < 0 or n + sc > lim:
             ret false
         end
-        n++
+        n += sc
         i = g.i_next[i]
     end
     ret true

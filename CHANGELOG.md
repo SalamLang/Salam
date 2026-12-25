@@ -478,6 +478,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler no longer stops with "index out of bounds" while it builds programs with a native window or for a phone. This broke after 0.7.7 and is in no release.
 - `salam migrate diff` no longer fails with E012 or E049 when an included package of the project has its own functions or calls another package's function. A constant used as a column default is written as its value.
 - Fixed: buttons and other events of a server rendered page did nothing before the page script had drawn that part again, when the server used a system library such as SQLite. The server page named an event handler the page script does not have.
 - The native backend widens an unsigned number of less than 64 bits with zeros when it is cast to a pointer, as the C and LLVM backends do. `((4294967295 as u32) as void*) as u64` was 18446744073709551615 and is 4294967295.

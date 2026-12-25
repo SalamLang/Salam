@@ -12449,6 +12449,7 @@ ret outs
 end
 repeat feeds.Len() in i: _env_put(env, feeds.Get(i), inputs.Get(i), false) end
 feeds.Free()
+tensor.ReuseBuffers(true)
 mut plan := _make_plan(model)
 mut good := true
 mut ni := 0
@@ -12480,6 +12481,7 @@ end
 end
 end
 _env_free(env)
+tensor.ReuseBuffers(false)
 if good == false:
 repeat outs.Len() in i:
 mut t := outs.Get(i)
@@ -14290,7 +14292,7 @@ end
 @en "Free"
 @fa "آزادسازی"
 pub func Free():
-this.data.Free()
+_sp_give(this.data)
 this.shape.Free()
 end
 end
@@ -14314,7 +14316,10 @@ func _raw(shape &: Vector<int>): Tensor:
 mut t := Tensor {}
 t.shape = _copy_shape(shape)
 n := _numel_of(shape)
-if n > 0: t.data.Alloc(n) end
+if n > 0:
+_sp_take(n, t.data)
+t.data.Alloc(n)
+end
 ret t
 end
 func _raw_like(x &: Tensor): Tensor:
@@ -14363,7 +14368,10 @@ pub func Zeros(shape &: Vector<int>): Tensor:
 mut t := Tensor {}
 t.shape = _copy_shape(shape)
 n := _numel_of(shape)
-if n > 0: t.data.Zeros(n) end
+if n > 0:
+_sp_take(n, t.data)
+t.data.Zeros(n)
+end
 ret t
 end
 @en "Zeros1"
@@ -14464,7 +14472,7 @@ end
 @en "Free"
 @fa "آزادسازی"
 pub func Free(x &: Tensor):
-x.data.Free()
+_sp_give(x.data)
 x.shape.Free()
 end
 @en "SetAll"
@@ -15321,11 +15329,22 @@ end
 end
 func _gelu_erf(p: f32*, pr: f32*, n: int):
 half := 0.5 as f32
-s := 0.7071067811865476 as f32
+one := 1.0 as f32
+top := 4.0 as f32
+scale := 0.7071067811865476 as f32
 repeat n in k:
 v := p[k]
 u := fabsf(v)
-pr[k] = half * (v + u * _erf_abs(u * s))
+w := u * scale
+t := w > top ? top : w
+s := t * t
+a := 1.128379187 as f32 + s * (0.1925842334 as f32 + s * (0.05583357582 as f32 + s * (
+0.004230245127 as f32 + s * (0.000416672496 as f32 + s * (0.000007010057481 as f32))
+)))
+b := one + s * (0.5040069401 as f32 + s * (0.1174822858 as f32 + s * (0.01632116041 as f32 + s * (0.001428856897 as f32 + s * (0.00007414874755 as f32 + s * (
+0.0000002722814233 as f32
+))))))
+pr[k] = half * (v + u * (t * a / b))
 end
 end
 func _u_range(p: f32*, pr: f32*, n: int, op: int):
@@ -17338,6 +17357,93 @@ end
 ret t
 end
 package tensor
+import mem
+const _SP_MIN := 65536
+const _SP_SLOTS := 12
+const _SP_LOCK := 0
+const _SP_USERS := 1
+mut _sp_c := mem.MustAllocateZeroed(16 as u64) as i64*
+mut _sp_free := Vector {} as Vector<Vector<f32>>
+func _sp_cell(k: int): i64*:
+ret (_sp_c as i64 + (k as i64) * 8) as i64*
+end
+func _sp_lock():
+until atomic_swap(_sp_cell(_SP_LOCK), 1 as i64) != (0 as i64):
+continue
+end
+end
+func _sp_unlock():
+atomic_store(_sp_cell(_SP_LOCK), 0 as i64)
+end
+func _sp_on(): bool:
+ret atomic_load(_sp_cell(_SP_USERS)) > (0 as i64)
+end
+func _sp_take(n: int, out &: Vector<f32>):
+if n < _SP_MIN or not _sp_on(): ret end
+_sp_lock()
+mut best := -1
+mut room := 0
+repeat _sp_free.Len() in i:
+c := _sp_free.Get(i).Cap()
+if c >= n and c / 4 <= n and (best < 0 or c < room):
+best = i
+room = c
+end
+end
+if best >= 0: out = _sp_free.RemoveAt(best) end
+_sp_unlock()
+end
+func _sp_give(v &: Vector<f32>):
+if v.Cap() < _SP_MIN or not _sp_on():
+v.Free()
+ret
+end
+mut old := v
+_sp_lock()
+if _sp_on():
+if _sp_free.Len() < _SP_SLOTS:
+_sp_free.Push(old)
+old = Vector {} as Vector<f32>
+else:
+mut low := 0
+repeat _sp_free.Len() in i:
+if _sp_free.Get(i).Cap() < _sp_free.Get(low).Cap(): low = i end
+end
+if _sp_free.Get(low).Cap() < old.Cap():
+last := _sp_free.Get(low)
+_sp_free.Set(low, old)
+old = last
+end
+end
+end
+_sp_unlock()
+old.Free()
+v = Vector {} as Vector<f32>
+end
+@en "ReuseBuffers"
+@fa "بازکاربرد حافظه"
+pub func ReuseBuffers(enabled: bool):
+mut old := Vector {} as Vector<Vector<f32>>
+users := _sp_cell(_SP_USERS)
+_sp_lock()
+if enabled:
+atomic_store(users, atomic_load(users) + (1 as i64))
+else atomic_load(users) > (0 as i64):
+atomic_store(users, atomic_load(users) - (1 as i64))
+if atomic_load(users) == (0 as i64):
+old = _sp_free
+_sp_free = Vector {} as Vector<Vector<f32>>
+end
+end
+_sp_unlock()
+repeat old.Len() in i:
+mut v := old.Get(i)
+v.Free()
+end
+old.Free()
+end
+package tensor
+const _CV_STRIP := 524288
 func _win_out(size: int, k: int, s: int, lo: int, hi: int): int:
 if size <= 0 or k <= 0 or s <= 0 or lo < 0 or hi < 0: ret 0 end
 span := size + lo + hi - k
@@ -17379,6 +17485,51 @@ b := src[k * s]
 dst[k] = b > a ? b : a
 end
 end
+end
+func _conv_strips(
+xg: f32*,
+pk: f32*,
+po: f32*,
+cg: int,
+h: int,
+wd: int,
+kh: int,
+kw: int,
+sh: int,
+sw: int,
+pt: int,
+pl: int,
+oh: int,
+ow: int,
+og: int,
+rows: int
+):
+kdim := cg * kh * kw
+p := oh * ow
+zero := 0.0 as f32
+mut cols := Vector {} as Vector<f32>
+mut part := Vector {} as Vector<f32>
+_sp_take(
+kdim * rows * ow, cols
+)
+cols.Alloc(kdim * rows * ow)
+_sp_take(og * rows * ow, part)
+part.Alloc(og * rows * ow)
+mut r := 0
+until r < oh:
+m := _gmin(rows, oh - r) * ow
+_im2col_win(xg, cg, h, wd, kh, kw, sh, sw, pt - r * sh, pl, m / ow, ow, cols.data)
+_fill32(part.data, zero, og * m)
+_par_gemm(pk, cols.data, part.data, og, kdim, m)
+repeat og in o:
+dst := _p32(po, o * p + r * ow)
+src := _p32(part.data, o * m)
+repeat m in k: dst[k] += src[k] end
+end
+r += rows
+end
+_sp_give(cols)
+_sp_give(part)
 end
 @en "Conv2DPadded"
 @fa "پیچش دوبعدی حاشیه‌دار"
@@ -17445,8 +17596,37 @@ n * c
 ret t
 end
 direct := kdim == cg and sh == 1 and sw == 1 and pt + pl + pb + pr == 0
+rows := _gmax(_CV_STRIP / (kdim * ow), 1)
+if direct == false and rows < oh and _blas_wants(og, kdim, rows * ow):
+repeat n in i:
+repeat group in g:
+_conv_strips(
+_p32(px, (i * c + g * cg) * h * wd),
+_p32(pk, g * og * kdim),
+_p32(po, (i * oc + g * og) * p),
+cg,
+h,
+wd,
+kh,
+kw,
+sh,
+sw,
+pt,
+pl,
+oh,
+ow,
+og,
+rows
+)
+end
+end
+ret t
+end
 mut cols := Vector {} as Vector<f32>
-if direct == false: cols.Alloc(kdim * p) end
+if direct == false:
+_sp_take(kdim * p, cols)
+cols.Alloc(kdim * p)
+end
 repeat n in i:
 repeat group in g:
 mut xg := _p32(px, (i * c + g * cg) * h * wd)
@@ -17457,7 +17637,7 @@ end
 _par_gemm(_p32(pk, g * og * kdim), xg, _p32(po, (i * oc + g * og) * p), og, kdim, p)
 end
 end
-cols.Free()
+_sp_give(cols)
 ret t
 end
 @en "MaxPool2DPadded"

@@ -1,0 +1,110 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tensor
+
+import mem
+
+const _SP_MIN := 65536
+const _SP_SLOTS := 12
+
+const _SP_LOCK := 0
+const _SP_USERS := 1
+
+mut _sp_c := mem.MustAllocateZeroed(16 as u64) as i64*
+mut _sp_free := Vector {} as Vector<Vector<f32>>
+
+func _sp_cell(k: int): i64*:
+    ret (_sp_c as i64 + (k as i64) * 8) as i64*
+end
+
+func _sp_lock():
+    until atomic_swap(_sp_cell(_SP_LOCK), 1 as i64) != (0 as i64):
+        continue
+    end
+end
+
+func _sp_unlock():
+    atomic_store(_sp_cell(_SP_LOCK), 0 as i64)
+end
+
+func _sp_on(): bool:
+    ret atomic_load(_sp_cell(_SP_USERS)) > (0 as i64)
+end
+
+func _sp_take(n: int, out &: Vector<f32>):
+    if n < _SP_MIN or not _sp_on(): ret end
+    _sp_lock()
+    mut best := -1
+    mut room := 0
+    repeat _sp_free.Len() in i:
+        c := _sp_free.Get(i).Cap()
+        if c >= n and c / 4 <= n and (best < 0 or c < room):
+            best = i
+            room = c
+        end
+    end
+    if best >= 0: out = _sp_free.RemoveAt(best) end
+    _sp_unlock()
+end
+
+func _sp_give(v &: Vector<f32>):
+    if v.Cap() < _SP_MIN or not _sp_on():
+        v.Free()
+        ret
+    end
+    mut old := v
+    _sp_lock()
+    if _sp_on():
+        if _sp_free.Len() < _SP_SLOTS:
+            _sp_free.Push(old)
+            old = Vector {} as Vector<f32>
+        else:
+            mut low := 0
+            repeat _sp_free.Len() in i:
+                if _sp_free.Get(i).Cap() < _sp_free.Get(low).Cap(): low = i end
+            end
+            if _sp_free.Get(low).Cap() < old.Cap():
+                last := _sp_free.Get(low)
+                _sp_free.Set(low, old)
+                old = last
+            end
+        end
+    end
+    _sp_unlock()
+    old.Free()
+    v = Vector {} as Vector<f32>
+end
+
+@en "ReuseBuffers"
+@fa "بازکاربرد حافظه"
+pub func ReuseBuffers(enabled: bool):
+    mut old := Vector {} as Vector<Vector<f32>>
+    users := _sp_cell(_SP_USERS)
+    _sp_lock()
+    if enabled:
+        atomic_store(users, atomic_load(users) + (1 as i64))
+    else atomic_load(users) > (0 as i64):
+        atomic_store(users, atomic_load(users) - (1 as i64))
+        if atomic_load(users) == (0 as i64):
+            old = _sp_free
+            _sp_free = Vector {} as Vector<Vector<f32>>
+        end
+    end
+    _sp_unlock()
+    repeat old.Len() in i:
+        mut v := old.Get(i)
+        v.Free()
+    end
+    old.Free()
+end

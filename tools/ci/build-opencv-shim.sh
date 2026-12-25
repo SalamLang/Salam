@@ -40,6 +40,7 @@ shim_flags=()
 case $key in
 macos-aarch64)
     common+=(-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
+    common+=(-DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=arm64)
     lib=libsalam_opencv_shim.dylib
     ;;
 macos-x86_64)

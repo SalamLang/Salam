@@ -236,10 +236,17 @@ func su_counts(a &: at.Ast, call: int): bool:
         str.Equals(at.At(a, callee).name, "hash"))
 end
 
+// A method that the compiler has built in for texts only reads its arguments.
+func su_text_method(a &: at.Ast, call: int): bool:
+    callee := at.At(a, call).a
+    ret callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and at.At(a, callee).a != 0 and
+        str.Equals(at.At(a, at.At(a, callee).a).type_str, "str")
+end
+
 func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     d := su_call_decl(s, call)
     if d == 0:
-        ret su_counts(a, call) or fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
+        ret su_counts(a, call) or su_text_method(a, call) or fv_reads(s, a, call, slot) ? SU_READ : SU_KEEP
     end
     fi := su_fn_idx(s, d)
     if fi < 0:
@@ -1263,7 +1270,7 @@ func sf_fresh_str_method(key: str): bool:
         key, "upper"
     ) or str.Equals(key, "lower") or str.Equals(
         key, "repeat"
-    ) or str.Equals(key, "__piece")
+    ) or str.Equals(key, "__piece") or str.Equals(key, "char_at") or str.Equals(key, "char_substr")
 end
 
 func su_fields_has(list: str, name: str): bool:
@@ -1451,7 +1458,7 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
         ret su_call_fresh(s, a, e)
     end
     if k == at.AST_MATCH:
-        ret su_unwrap_fresh(s, a, body, e)
+        ret su_unwrap_fresh(s, a, body, e) or (g_sm_strict != 0 and su_match_fresh(s, a, pm, body, e, depth + 1))
     end
     if k == at.AST_TERNARY:
         ret su_fresh_expr(
@@ -1462,6 +1469,20 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
         ret su_local_fresh(s, a, pm, body, e, depth + 1)
     end
     ret false
+end
+
+// Every arm of the 'match' makes a new text.
+func su_match_fresh(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int): bool:
+    if at.At(a, m).synthetic or not at.At(a, m).match_is_expr or not str.Equals(at.At(a, m).type_str, "str"):
+        ret false
+    end
+    mut ys := Vector {} as Vector<int>
+    mut ok := sf_match_yields(a, m, ys)
+    each y in ys:
+        ok = ok and su_fresh_expr(s, a, pm, body, at.At(a, y).a, depth)
+    end
+    ys.Free()
+    ret ok
 end
 
 func su_in_scope(a &: at.Ast, pm &: HashMap<int, int>, decl: int, r: int): bool:
@@ -1513,6 +1534,12 @@ func su_decl_near(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int): int:
     ret near
 end
 
+// A text freed on one path is still new where another path returns it: a use
+// after the free is an error of its own.
+func su_free_apart(a &: at.Ast, r: int, c: int): bool:
+    ret g_sm_strict != 0 and c == SU_FREE and str.Equals(at.At(a, r).type_str, "str")
+end
+
 func su_local_fresh(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, used: int, depth: int
 ): bool:
@@ -1547,6 +1574,9 @@ func su_local_fresh(
         end
         if c == SU_KEEP and su_ok_payload(a, pm, r):
             c = SU_RET
+        end
+        if su_free_apart(a, r, c):
+            continue
         end
         if c == SU_READ or c == SU_RET:
             p := su_parent(pm, r)
@@ -1602,7 +1632,8 @@ func su_grown_local(
     each r in refs:
         c := su_classify(s, a, pm, r)
         if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r) or
-            not (c == SU_READ or c == SU_RET or (c == SU_KEEP and su_ok_payload(a, pm, r))):
+            not (c == SU_READ or c == SU_RET or su_free_apart(a, r, c) or
+            (c == SU_KEEP and su_ok_payload(a, pm, r))):
             ok = false
             break
         end
@@ -1646,7 +1677,7 @@ end
 
 func su_copies_all(s &: Sema, fnid: int): bool:
     fi := su_fn_idx(s, fnid)
-    ret g_sm_strict != 0 and fi >= 0 and not of_std(s.own_file.Get(fi))
+    ret g_sm_strict != 0 and fi >= 0
 end
 
 func su_lit_empty(a &: at.Ast, e: int): bool:
@@ -1727,6 +1758,23 @@ func su_blank_call(s &: Sema, a &: at.Ast, call: int): bool:
     ret fi >= 0 and s.sum_blank.Get(fi) and not su_call_fresh(s, a, call)
 end
 
+// True for a local that another function may replace through '&:'.
+func su_ref_filled(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, name: str
+): bool:
+    if pkg_in_stdlib(s.own_file.Get(su_fn_idx(s, fnid))) or su_local_init(a, body, name) == 0:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut hit := false
+    each r in refs:
+        hit = hit or (at.At(a, r).ref_arg and at.KindOf(a, su_parent(pm, r)) == at.AST_CALL)
+    end
+    refs.Free()
+    ret hit
+end
+
 func su_grown_fn(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, lits &: Vector<int>
 ): bool:
@@ -1774,6 +1822,10 @@ func su_grown_fn(
             break
         end
         nm := at.At(a, e).name
+        if loose and su_ref_filled(s, a, pm, fnid, body, nm):
+            lits.Push(may_throw ? su_parent(pm, e) : r)
+            continue
+        end
         mut had := false
         each other in names:
             if str.Equals(other, nm):
@@ -1898,13 +1950,38 @@ func su_throw_facts(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret not fresh
 end
 
-func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
+// 'f(out)' where 'f' always gives its own '&:' parameter new text.
+func su_hands_on(s &: Sema, a &: at.Ast, call: int, name: str): bool:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).is_throws or
+        sf_server_call(s, a, call):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, call, name, refs)
+    r := refs.Len() == 1 ? refs.Get(0) : 0
+    refs.Free()
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if r == 0 or fi < 0 or not at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr:
+        ret false
+    end
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            ret i + 1 < su_np(s, fi) and s.sp_out.Get(s.sum_off.Get(fi) + i + 1)
+        end
+    end
+    ret false
+end
+
+func su_sets_first(s &: Sema, a &: at.Ast, nid: int, name: str): bool:
     if nid == 0:
         ret false
     end
     k := at.KindOf(a, nid)
+    if k == at.AST_CALL or k == at.AST_VAR_DECL or k == at.AST_RETURN:
+        ret su_hands_on(s, a, k == at.AST_CALL ? nid : at.At(a, nid).a, name)
+    end
     if k == at.AST_EXPR_STMT:
-        ret su_sets_first(a, at.At(a, nid).a, name)
+        ret su_sets_first(s, a, at.At(a, nid).a, name)
     end
     mut refs := Vector {} as Vector<int>
     if k == at.AST_IF:
@@ -1912,8 +1989,8 @@ func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
         in_cond := refs.Len() > 0
         refs.Free()
         ret not in_cond and su_sets_first(
-            a, at.At(a, nid).b, name
-        ) and su_sets_first(a, at.At(a, nid).c, name)
+            s, a, at.At(a, nid).b, name
+        ) and su_sets_first(s, a, at.At(a, nid).c, name)
     end
     if k == at.AST_ASSIGN:
         lhs := at.At(a, nid).a
@@ -1936,7 +2013,7 @@ func su_sets_first(a &: at.Ast, nid: int, name: str): bool:
         used := found.Len() > 0
         found.Free()
         if used:
-            ret su_sets_first(a, st, name)
+            ret su_sets_first(s, a, st, name)
         end
         mut rets := Vector {} as Vector<int>
         su_collect_kind(a, st, at.AST_RETURN, rets)
@@ -1964,7 +2041,7 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     su_decls_named(a, body, name, decls)
     shadowed := decls.Len() > 0
     decls.Free()
-    if shadowed or not su_sets_first(a, body, name):
+    if shadowed or not su_sets_first(s, a, body, name):
         ret false
     end
     mut all := Vector {} as Vector<int>
@@ -1973,6 +2050,9 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     repeat all.Len() in j:
         r := all.Get(j)
         rn := at.At(a, r)
+        if j == 0 and rn.ref_arg and su_hands_on(s, a, su_parent(pm, r), name):
+            continue
+        end
         if su_in_lambda(a, pm, r) or rn.ref_arg or rn.ref_arg_ptr:
             ok = false
             break

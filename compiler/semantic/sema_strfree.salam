@@ -24,6 +24,7 @@ const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAl
 const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
 mut g_sf_refs := Vector {} as Vector<str>
+mut g_sf_ptrs := Vector {} as Vector<str>
 mut g_sf_structs := Vector {} as Vector<int>
 mut g_sf_fields := HashMap {} as HashMap<str, int>
 
@@ -1405,6 +1406,47 @@ func sf_calls_method_on(a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
+// Collects the names whose text a kept pointer can change: 'p := src as u8*'.
+func sf_ptr_names(a &: at.Ast, nid: int, given: bool, out &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_CAST and not given and str.EndsWith(n.type_str, "*"):
+        name := sf_root_name(a, n.a)
+        if str.Len(name) > 0:
+            out.Push(name)
+        end
+    end
+    sf_ptr_names(a, n.a, false, out)
+    sf_ptr_names(a, n.b, false, out)
+    sf_ptr_names(a, n.c, false, out)
+    sf_ptr_names(a, n.d, false, out)
+    repeat at.ChildCount(a, nid) in i:
+        sf_ptr_names(a, at.Child(a, nid, i), n.kind == at.AST_CALL, out)
+    end
+end
+
+// False when 't' can change the text of 'x' through a pointer to it.
+func sf_no_pointer(a &: at.Ast, x: int, t: int): bool:
+    name := sf_root_name(a, x)
+    each p in g_sf_ptrs:
+        if str.Equals(p, name):
+            ret false
+        end
+    end
+    mut casts := Vector {} as Vector<int>
+    su_collect_kind(a, t, at.AST_CAST, casts)
+    mut ok := true
+    each c in casts:
+        if str.EndsWith(at.At(a, c).type_str, "*") and str.Equals(sf_root_name(a, at.At(a, c).a), name):
+            ok = false
+        end
+    end
+    casts.Free()
+    ret ok
+end
+
 func sf_stable_read(a &: at.Ast, x: int, t: int): bool:
     if t == 0:
         ret true
@@ -1425,7 +1467,7 @@ func sf_stable_read(a &: at.Ast, x: int, t: int): bool:
             ret false
         end
     end
-    ret not sf_calls_method_on(a, t, name)
+    ret not sf_calls_method_on(a, t, name) and sf_no_pointer(a, x, t)
 end
 
 func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int, t: int): bool:
@@ -1450,6 +1492,13 @@ func sf_before_ok(s &: Sema, a &: at.Ast, x: int, level: int, t: int): bool:
     if level == 1 and at.KindOf(a, x) == at.AST_BINARY and at.At(a, x).op == tok.TK_PLUS and
         str.Equals(at.At(a, x).type_str, "str"):
         ret sf_before_ok(s, a, at.At(a, x).a, level, t) and sf_before_ok(s, a, at.At(a, x).b, level, t)
+    end
+    if level == 1 and sf_makes_text(a, x):
+        mut ok := sf_before_ok(s, a, at.At(a, at.At(a, x).a).a, level, t)
+        repeat at.ChildCount(a, x) in i:
+            ok = ok and sf_before_ok(s, a, at.Child(a, x, i), level, t)
+        end
+        ret ok
     end
     ret level == 1 and sf_local_ident(s, a, x) and sf_stable_read(a, x, t)
 end
@@ -1898,6 +1947,12 @@ func sf_ok_payload(a &: at.Ast, st: int): int:
     ret pl != rn.a ? pl : 0
 end
 
+// 'a.Concat(b)': the result is new and shares nothing with 'a' or 'b'.
+func sf_makes_text(a &: at.Ast, e: int): bool:
+    ret e != 0 and at.KindOf(a, e) == at.AST_CALL and su_text_method(a, e) and
+        sf_fresh_str_method(su_method_key(at.At(a, at.At(a, e).a).name))
+end
+
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
     jump := sf_ok_payload(a, st)
     mut strict := 0
@@ -1932,9 +1987,11 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
         end
         if k == at.AST_CALL:
             recv_chain := pn.a == cur and at.KindOf(a, cur) == at.AST_MEMBER and
-                (sf_vec_method(a, t) or sf_is_concat(a, at.At(a, cur).a) or
+                (sf_vec_method(a, t) or sf_is_concat(a, at.At(a, cur).a) or sf_makes_text(a, at.At(a, cur).a) or
                     sf_passed_recv(s, a, cur, t))
-            if not recv_chain and (pn.a == cur or not sf_callee_ok(s, a, pn.a, strict)):
+            after_text := strict == 1 and pn.a != cur and at.KindOf(a, pn.a) == at.AST_MEMBER and
+                sf_makes_text(a, at.At(a, pn.a).a) and sf_before_ok(s, a, at.At(a, pn.a).a, strict, t)
+            if not recv_chain and not after_text and (pn.a == cur or not sf_callee_ok(s, a, pn.a, strict)):
                 ret false
             end
             mut seen := false
@@ -2832,10 +2889,29 @@ func sf_clear_flags(
     end
 end
 
-func sf_try_stmt(a &: at.Ast, st: int, call: int): bool:
+// The expression of 'st' that runs once, before anything else in it.
+func sf_out_head(a &: at.Ast, st: int): int:
     n := at.At(a, st)
-    ret n.kind == at.AST_VAR_DECL and n.a == call and at.At(a, call).is_throws and
-        str.StartsWith(n.name, "__tt")
+    if n.kind == at.AST_VAR_DECL or n.kind == at.AST_EXPR_STMT or n.kind == at.AST_RETURN or
+        n.kind == at.AST_IF:
+        ret n.a
+    end
+    ret n.kind == at.AST_ASSIGN ? n.b : 0
+end
+
+// The statement of a block whose head holds 'r', or 0.
+func sf_out_stmt(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and at.KindOf(a, p) != at.AST_LAMBDA:
+        up := su_parent(pm, p)
+        if up != 0 and at.KindOf(a, up) == at.AST_BLOCK:
+            ret sf_out_head(a, p) == cur ? p : 0
+        end
+        cur = p
+        p = up
+    end
+    ret 0
 end
 
 func sf_out_arg_ok(
@@ -2846,18 +2922,20 @@ func sf_out_arg_ok(
         at.At(a, r).ref_arg_ptr:
         ret false
     end
-    st := su_parent(pm, call)
-    blk := st == 0 ? 0 : su_parent(pm, st)
-    if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or
-        (at.KindOf(a, st) != at.AST_EXPR_STMT and not sf_try_stmt(a, st, call)):
+    st := sf_out_stmt(a, pm, r)
+    if st == 0:
         ret false
     end
-    up := su_parent(pm, blk)
+    alone := sf_out_head(a, st) == call
+    if not alone and not io_takes(s, a, call, r):
+        ret false
+    end
+    up := su_parent(pm, su_parent(pm, st))
     if up != 0 and at.KindOf(a, up) == at.AST_MATCH_ARM:
         ret false
     end
     mut inner := Vector {} as Vector<int>
-    su_collect_refs(a, st, name, inner)
+    su_collect_refs(a, at.KindOf(a, st) == at.AST_IF ? sf_out_head(a, st) : st, name, inner)
     once := inner.Len() == 1
     inner.Free()
     fi := su_fn_idx(s, su_call_decl(s, call))
@@ -2982,7 +3060,7 @@ func sf_flag_set(s &: Sema, a &: at.Ast, flag: str, val: bool, sp: co.SrcSpan): 
 end
 
 func sf_out_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand, r: int):
-    st := su_parent(pm, su_parent(pm, r))
+    st := sf_out_stmt(a, pm, r)
     blk := su_parent(pm, st)
     sp := span_of(a, st)
     cu := SfCand { name = c.name, decl = c.decl, use = r }
@@ -2997,12 +3075,8 @@ func sf_out_rewrite(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, c: SfCand, 
             pos = q
         end
     end
+    bv.list.Insert(pos, post)
     bv.list.Insert(pos, pre)
-    if pos + 2 >= bv.list.Len():
-        bv.list.Push(post)
-    else:
-        bv.list.Insert(pos + 2, post)
-    end
     at.Put(a, blk, bv)
 end
 
@@ -4614,6 +4688,9 @@ func sf_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth
     if str.Equals(at.At(a, p).type_str, "str"):
         ret sf_elem_ok(s, a, pm, p, 0)
     end
+    if ds_plain(s, at.At(a, p).type_str):
+        ret true
+    end
     if not su_prim_ts(at.At(a, p).type_str) and sf_cont_kind(at.At(a, p).type_str) == 0:
         ret sf_item_read(s, a, pm, p, depth)
     end
@@ -5072,7 +5149,9 @@ func sf_struct_args(s &: Sema, a &: at.Ast, body: int, nid: int):
             k := st == 0 ? 0 : at.KindOf(a, st)
             if k == at.AST_EXPR_STMT or k == at.AST_VAR_DECL or k == at.AST_ASSIGN or
                 (k == at.AST_RETURN and at.At(a, st).a != 0 and su_prim_ts(at.At(a, at.At(a, st).a).type_str)):
-                j += sf_struct_arg(s, a, body, nid, j)
+                j += sf_struct_arg(s, a, body, nid, j, true)
+            else k == at.AST_IF or k == at.AST_RETURN:
+                j += sf_struct_arg(s, a, body, nid, j, false)
             end
         end
     end
@@ -5106,7 +5185,8 @@ func sf_struct_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret str.Len(own) > 0 and not str.Equals(own, "?") ? e : 0
 end
 
-func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
+// With 'texts' off, only a struct that owns nothing but plain lists counts.
+func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int, texts: bool): int:
     st := at.Child(a, blk, idx)
     mut calls := Vector {} as Vector<int>
     su_collect_kind(a, st, at.AST_CALL, calls)
@@ -5115,6 +5195,14 @@ func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     mut hit := 0
     mut at_arg := 0
     each call in calls:
+        place := hit == 0 ? ds_place(s, a, pm, st, call) : -2
+        if place != -2:
+            hit = place < 0 ? at.At(a, call).a : call
+            at_arg = place
+        end
+        if hit != 0 or not texts:
+            continue
+        end
         recv := sf_struct_recv(s, a, pm, body, call)
         if hit == 0 and recv != 0 and sf_item_method(s, a, call, 0) and sf_tmp_valid(s, a, pm, st, call):
             hit = at.At(a, call).a
@@ -5160,10 +5248,14 @@ func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
             end
         end
     end
+    blocker := hit == 0 ? ds_blocker(s, a, pm, st, calls) : 0
+    if blocker != 0:
+        ds_own_line(a, blk, idx, su_parent(pm, blocker), blocker)
+    end
     pm.Free()
     calls.Free()
     if hit == 0:
-        ret 0
+        ret blocker != 0 ? 2 : 0
     end
     e := at_arg < 0 ? at.At(a, hit).a : at.Child(a, hit, at_arg)
     sp := span_of(a, e)
@@ -5201,7 +5293,10 @@ func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
     each d in decls:
         blk := su_parent(pm, d)
         init := at.At(a, d).a
-        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_lambda(a, pm, d) or not sf_is_struct(s, a, init):
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_lambda(a, pm, d):
+            continue
+        end
+        if not sf_is_struct(s, a, init):
             continue
         end
         own := sf_struct_owned(s, a, pm, body, init)
@@ -5240,6 +5335,12 @@ func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
             sf_say_struct_mixed(s, a, d, name)
         else lent and not other and not has_marker(a, fnid, "trusted"):
             sf_say_struct(s, a, d, at.At(a, d).name)
+        end
+    end
+    each d in decls:
+        blk := su_parent(pm, d)
+        if blk != 0 and at.KindOf(a, blk) == at.AST_BLOCK and not su_in_lambda(a, pm, d):
+            ds_local(s, a, pm, blk, d)
         end
     end
     if not has_marker(a, fnid, "trusted"):
@@ -5312,25 +5413,29 @@ func sf_struct_frees(s &: Sema, a &: at.Ast, blk: int, d: int, own: str):
     parts := str.Split(own, ",")
     each f in parts:
         free := sf_path_free(s, a, d, root, f, sp)
-        df := ea_node(a, at.AST_DEFER, sp)
-        mut dv := at.Get(a, df)
-        dv.a = free
-        at.Put(a, df, dv)
-        mut bv := at.Get(a, blk)
-        mut pos := 0
-        repeat bv.list.Len() in i:
-            if bv.list.GetOr(i, 0) == d:
-                pos = i + 1
-            end
-        end
-        if pos >= bv.list.Len():
-            bv.list.Push(df)
-        else:
-            bv.list.Insert(pos, df)
-        end
-        at.Put(a, blk, bv)
+        sf_defer_after(a, blk, d, free)
     end
     parts.FreeAll()
+end
+
+func sf_defer_after(a &: at.Ast, blk: int, d: int, free: int):
+    df := ea_node(a, at.AST_DEFER, span_of(a, d))
+    mut dv := at.Get(a, df)
+    dv.a = free
+    at.Put(a, df, dv)
+    mut bv := at.Get(a, blk)
+    mut pos := 0
+    repeat bv.list.Len() in i:
+        if bv.list.GetOr(i, 0) == d:
+            pos = i + 1
+        end
+    end
+    if pos >= bv.list.Len():
+        bv.list.Push(df)
+    else:
+        bv.list.Insert(pos, df)
+    end
+    at.Put(a, blk, bv)
 end
 
 func sf_report_struct_args(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int):
@@ -6586,6 +6691,8 @@ end
 
 func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
     g_sf_refs.Clear()
+    g_sf_ptrs.Clear()
+    sf_ptr_names(a, body, false, g_sf_ptrs)
     repeat at.ChildCount(a, owner) in p:
         pc := at.Child(a, owner, p)
         if pc != 0 and at.KindOf(a, pc) == at.AST_PARAM and at.At(a, pc).is_ref:

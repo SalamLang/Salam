@@ -231,6 +231,21 @@ flag needed: `SALAM_VERSION`, `SALAM_VERSION_CODE`, `SALAM_GIT_COMMIT`,
 the moment your program was compiled, so a binary can print its own build
 stamp.
 
+### Faster float code
+
+Float results are exact and repeatable by default. Two options trade that for speed, with the LLVM
+and C backends:
+
+- `--fp-contract` turns a multiplication followed by an addition into one fused multiply-add. It
+  rounds once instead of twice, so the last bits can differ. It needs a CPU with that instruction:
+  every AArch64 one, or x86-64 with `--native-cpu`. The build uses LLVM or C for it, unless you ask
+  for the native backend with `--backend=native`, which has it on AArch64 only.
+- `--fast-math` also lets additions be reordered, so a loop that sums floats can use vector
+  instructions. The native backend supports it too. The C backend only takes the fused part.
+
+`std/ai/tensor` is always compiled as if with `--fp-contract` by the LLVM and C backends, and by
+the native backend on AArch64. Your own code is not affected.
+
 ### Finding your way around the commands
 
 `salam --help` prints a short list of the commands. `salam help build` shows

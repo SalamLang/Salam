@@ -1,0 +1,101 @@
+package main
+
+import ai.tensor
+import pool
+import testing
+
+const BIG := 70000
+
+mut wrong := 0
+
+func fill(t &: tensor.Tensor, seed: int):
+    repeat t.Numel() in k:
+        t.SetAt(k, (((k * 37 + seed * 101) % 2003) as f64) / 1001.5 - 1.0)
+    end
+end
+
+func all_are(t &: tensor.Tensor, v: f64): bool:
+    ret tensor.MinAll(t) == v and tensor.MaxAll(t) == v
+end
+
+func worker(seed: int): bool:
+    mut good := true
+    repeat 6 in r:
+        v := (seed * 10 + r) as f64
+        mut a := tensor.Zeros1(BIG + seed * 100)
+        if not all_are(a, 0.0): good = false end
+        tensor.SetAll(a, v)
+        mut b := tensor.Clone(a)
+        a.Free()
+        mut c := tensor.Zeros1(BIG)
+        if not all_are(b, v) or not all_are(c, 0.0): good = false end
+        b.Free()
+        c.Free()
+    end
+    ret good
+end
+
+func same_conv(oc: int, c: int, k: int, s: int, h: int, w: int, pt: int, pl: int, pb: int, pr: int): bool:
+    mut x := tensor.Zeros4(2, c, h, w)
+    mut kn := tensor.Zeros4(oc, c, k, k)
+    mut b := tensor.Zeros1(oc)
+    fill(x, 1)
+    fill(kn, 2)
+    fill(b, 3)
+    mut fast := tensor.Conv2DPadded(x, kn, b, s, s, pt, pl, pb, pr, 1)
+    tensor.SetBlas(false)
+    mut plain := tensor.Conv2DPadded(x, kn, b, s, s, pt, pl, pb, pr, 1)
+    tensor.SetBlas(true)
+    good := plain.Numel() > 0 and tensor.AllClose(fast, plain, 0.002)
+    x.Free()
+    kn.Free()
+    b.Free()
+    fast.Free()
+    plain.Free()
+    ret good
+end
+
+func gelu(v: f64): f64:
+    mut x := tensor.Zeros1(3)
+    tensor.SetAll(x, v)
+    mut y := tensor.GeluErf(x)
+    r := y.At(1)
+    x.Free()
+    y.Free()
+    ret r
+end
+
+func main:
+    tensor.ReuseBuffers(false)
+    tensor.ReuseBuffers(true)
+    tensor.ReuseBuffers(true)
+    testing.AssertTrue(worker(1))
+    mut kept := tensor.Zeros1(BIG)
+    tensor.SetAll(kept, 5.0)
+    tensor.ReuseBuffers(false)
+    testing.AssertTrue(worker(2))
+    pool.ParallelFor(
+        4 as i64, 4 as i64, (i: i64):
+        if not worker(3 + i as int): wrong = 1 end
+        end
+    )
+    testing.AssertEqInt(wrong, 0)
+    testing.AssertTrue(same_conv(6, 5, 3, 2, 40, 900, 1, 2, 0, 1))
+    tensor.ReuseBuffers(false)
+    testing.AssertTrue(all_are(kept, 5.0))
+    kept.Free()
+    testing.AssertTrue(worker(9))
+
+    testing.AssertTrue(same_conv(7, 16, 3, 1, 23, 400, 1, 1, 1, 1))
+    testing.AssertTrue(same_conv(8, 64, 2, 1, 9, 700, 0, 0, 1, 1))
+
+    testing.AssertEqFloat(gelu(0.0), 0.0, 0.0)
+    testing.AssertEqFloat(gelu(0.5), 0.34573123, 0.0000002)
+    testing.AssertEqFloat(gelu(1.0), 0.84134475, 0.0000003)
+    testing.AssertEqFloat(gelu(-1.0), -0.15865525, 0.0000003)
+    testing.AssertEqFloat(gelu(-3.0), -0.00404969, 0.0000007)
+    testing.AssertEqFloat(gelu(-8.0), 0.0, 0.0)
+    testing.AssertEqFloat(gelu(-20.0), 0.0, 0.0)
+    testing.AssertEqFloat(gelu(20.0), 20.0, 0.0)
+    ret testing.Summary()
+end

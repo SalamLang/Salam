@@ -13,6 +13,8 @@
 
 package tensor
 
+const _CV_STRIP := 524288
+
 func _win_out(size: int, k: int, s: int, lo: int, hi: int): int:
     if size <= 0 or k <= 0 or s <= 0 or lo < 0 or hi < 0: ret 0 end
     span := size + lo + hi - k
@@ -59,6 +61,52 @@ func _max_step(dst: f32*, src: f32*, s: int, n: int):
             dst[k] = b > a ? b : a
         end
     end
+end
+
+func _conv_strips(
+    xg: f32*,
+    pk: f32*,
+    po: f32*,
+    cg: int,
+    h: int,
+    wd: int,
+    kh: int,
+    kw: int,
+    sh: int,
+    sw: int,
+    pt: int,
+    pl: int,
+    oh: int,
+    ow: int,
+    og: int,
+    rows: int
+):
+    kdim := cg * kh * kw
+    p := oh * ow
+    zero := 0.0 as f32
+    mut cols := Vector {} as Vector<f32>
+    mut part := Vector {} as Vector<f32>
+    _sp_take(
+        kdim * rows * ow, cols
+    )
+    cols.Alloc(kdim * rows * ow)
+    _sp_take(og * rows * ow, part)
+    part.Alloc(og * rows * ow)
+    mut r := 0
+    until r < oh:
+        m := _gmin(rows, oh - r) * ow
+        _im2col_win(xg, cg, h, wd, kh, kw, sh, sw, pt - r * sh, pl, m / ow, ow, cols.data)
+        _fill32(part.data, zero, og * m)
+        _par_gemm(pk, cols.data, part.data, og, kdim, m)
+        repeat og in o:
+            dst := _p32(po, o * p + r * ow)
+            src := _p32(part.data, o * m)
+            repeat m in k: dst[k] += src[k] end
+        end
+        r += rows
+    end
+    _sp_give(cols)
+    _sp_give(part)
 end
 
 @en "Conv2DPadded"
@@ -126,8 +174,37 @@ pub func Conv2DPadded(
         ret t
     end
     direct := kdim == cg and sh == 1 and sw == 1 and pt + pl + pb + pr == 0
+    rows := _gmax(_CV_STRIP / (kdim * ow), 1)
+    if direct == false and rows < oh and _blas_wants(og, kdim, rows * ow):
+        repeat n in i:
+            repeat group in g:
+                _conv_strips(
+                    _p32(px, (i * c + g * cg) * h * wd),
+                    _p32(pk, g * og * kdim),
+                    _p32(po, (i * oc + g * og) * p),
+                    cg,
+                    h,
+                    wd,
+                    kh,
+                    kw,
+                    sh,
+                    sw,
+                    pt,
+                    pl,
+                    oh,
+                    ow,
+                    og,
+                    rows
+                )
+            end
+        end
+        ret t
+    end
     mut cols := Vector {} as Vector<f32>
-    if direct == false: cols.Alloc(kdim * p) end
+    if direct == false:
+        _sp_take(kdim * p, cols)
+        cols.Alloc(kdim * p)
+    end
     repeat n in i:
         repeat group in g:
             mut xg := _p32(px, (i * c + g * cg) * h * wd)
@@ -138,7 +215,7 @@ pub func Conv2DPadded(
             _par_gemm(_p32(pk, g * og * kdim), xg, _p32(po, (i * oc + g * og) * p), og, kdim, p)
         end
     end
-    cols.Free()
+    _sp_give(cols)
     ret t
 end
 

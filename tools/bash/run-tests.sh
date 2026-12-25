@@ -1390,6 +1390,7 @@ if want tools; then
     add_job script "tools/fa/panic-location" "tools/bash/test-panic-location.sh" "fa" "tests/fa/tools/panic_location.out"
     add_job script "tools/en/diag-clean" "tools/bash/test-diag-clean.sh" "en" "tests/en/tools/diag_clean.out"
     add_job script "tools/fa/diag-clean" "tools/bash/test-diag-clean.sh" "fa" "tests/fa/tools/diag_clean.out"
+    add_job script "tools/en/fp-contract" "tools/bash/test-fp-contract.sh" "en" "tests/en/tools/fp_contract.out"
     add_job script "tools/en/explain" "tools/bash/test-explain.sh" "en" "tests/en/tools/explain.out"
     add_job script "tools/fa/explain" "tools/bash/test-explain.sh" "fa" "tests/fa/tools/explain.out"
     add_job script "tools/en/help" "tools/bash/test-help.sh" "en" "tests/en/tools/help.out"

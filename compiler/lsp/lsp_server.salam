@@ -1326,17 +1326,10 @@ func valid_name(n: str): bool:
     ret lp.LookupKeyword(lp.Load("fa"), n) == tok.TK_IDENT
 end
 
-func query_rename_refusal(): str:
-    if str.Equals(g_messages, "fa"):
-        ret "نام پرسمان را در خط name فایل sql عوض کنید و سپس فراخوانی ها و نام نوع سطر آن را اصلاح کنید"
-    end
-    ret "rename a query on its '-- name:' line in the .sql file, then fix the calls and its Row type"
-end
-
 func on_prepare_rename(id: str, params: value.Value):
     i := text_doc(params)
     if i < 0:
-        send_result(id, "null")
+        prepare_header_rename(id, params)
         ret
     end
     mut line := 0
@@ -1349,10 +1342,6 @@ func on_prepare_rename(id: str, params: value.Value):
         ret
     end
     dv := decl_at(d.snap, h.decl)
-    if str.EndsWith(vstr(dv, "file"), ".sql"):
-        send_error(id, -32803, query_rename_refusal())
-        ret
-    end
     if vbool(dv, "std") or not value.ObjectHas(dv, "loc"):
         send_error(
             id, -32803, "this symbol is defined outside the project and cannot be renamed"
@@ -1374,16 +1363,16 @@ end
 
 func on_rename(id: str, params: value.Value):
     i := text_doc(params)
-    if i < 0:
-        send_result(id, "null")
-        ret
-    end
     mut line := 0
     mut ch := 0
     pos_of(params, line, ch)
     newname := str.Trim(vstr(params, "newName"))
     if not valid_name(newname):
         send_error(id, -32602, "'" + newname + "' is not a valid Salam name")
+        ret
+    end
+    if i < 0:
+        rename_header(id, params, newname)
         ret
     end
     d := g_docs.Get(i)
@@ -1394,7 +1383,8 @@ func on_rename(id: str, params: value.Value):
     end
     dv := decl_at(d.snap, h.decl)
     if str.EndsWith(vstr(dv, "file"), ".sql"):
-        send_error(id, -32803, query_rename_refusal())
+        kind := vint(dv, "kind", 0)
+        rename_query(id, vstr(dv, "file"), vstr(dv, "name"), kind == sm.SYM_STRUCT, newname)
         ret
     end
     if vbool(dv, "std") or not value.ObjectHas(dv, "loc"):
@@ -2160,6 +2150,7 @@ func on_did_open(params: value.Value):
     d.uri = uri
     d.path = uri_to_path(uri)
     if str.EndsWith(d.path, ".sql"):
+        sql_opened(uri, vstr(td, "text"))
         mark_all_dirty()
         ret
     end
@@ -2179,6 +2170,10 @@ end
 
 func on_did_change(params: value.Value):
     td := obj(params, "textDocument")
+    if str.EndsWith(vstr(td, "uri"), ".sql"):
+        sql_changed(vstr(td, "uri"), obj(params, "contentChanges"))
+        ret
+    end
     i := doc_index(vstr(td, "uri"))
     if i < 0:
         ret
@@ -2201,6 +2196,7 @@ func on_did_change(params: value.Value):
 end
 
 func on_did_close(params: value.Value):
+    sql_closed(vstr(obj(params, "textDocument"), "uri"))
     i := text_doc(params)
     if i < 0:
         ret
@@ -2352,6 +2348,7 @@ func handle(text: str): int:
             obj(obj(params, "capabilities"), "textDocument"), "diagnostic"
         )
         note_roots(params)
+        note_sql_sync(obj(params, "capabilities"))
         g_create_files = creates_files(
             obj(obj(obj(params, "capabilities"), "workspace"), "workspaceEdit")
         )
@@ -2365,6 +2362,7 @@ func handle(text: str): int:
         send_result(id, caps_json())
     else str.Equals(method, "initialized"):
         g_index_wanted = true
+        register_sql_sync()
         ret -1
     else str.Equals(method, "shutdown"):
         cancel_job()

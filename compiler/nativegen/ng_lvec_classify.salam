@@ -80,12 +80,23 @@ func lv_classify(g &: Ng, r &: Lv, i: int): bool:
         r.cls[res] = LV_IDX
         ret true
     end
+    if op == OP_ADD and not g.off_lvbase and lv_base_idx(g, r, i) and
+        lv_feeds_addr(g, r, res, 0):
+        r.cls[res] = LV_IDX
+        ret true
+    end
     if op == OP_SUB and lv_rev_sub(g, r, i):
         r.cls[res] = LV_RIDX
         ret true
     end
     if op == OP_ADDR:
         if not lv_inv(g, r, g.i_a[i]) or g.i_b[i] < 0 or not lv_idx_val(g, r, g.i_b[i]):
+            ret false
+        end
+        mut off := 0 as i64
+        mut inv := -1
+        mut rev := false
+        if not lv_idx_walk(g, r, g.i_b[i], off, inv, rev):
             ret false
         end
         r.cls[res] = LV_ADDR
@@ -127,6 +138,9 @@ func lv_classify(g &: Ng, r &: Lv, i: int): bool:
             end
         end
         mut sc := lv_cls(r, g.i_a[i])
+        if not g.off_lvflt and lv_inv(g, r, g.i_a[i]) and lv_lane_of(g.v_ty[g.i_a[i]]) >= 4:
+            sc = LV_VEC
+        end
         if lv_idx_data(g, r, g.i_a[i]):
             sc = LV_VEC
         end
@@ -219,6 +233,28 @@ func lv_classify(g &: Ng, r &: Lv, i: int): bool:
         r.cls[res] = LV_VEC
         ret lv_set_lane(r, lv_lane_of(t))
     end
+    if not g.off_lvflt and not g.off_fabsop and (op == OP_FNEG or op == OP_FABS or op == OP_FSQRT):
+        if (t != T_F32 and t != T_F64) or not lv_data_ok(g, r, g.i_a[i]):
+            ret false
+        end
+        r.cls[res] = LV_VEC
+        ret lv_set_lane(r, lv_lane_of(t))
+    end
+    if not g.off_lvflt and op == OP_FCMP:
+        ft := g.v_ty[g.i_a[i]]
+        fp := g.i_x[i]
+        if (ft != T_F32 and ft != T_F64) or fp == FC_FALSE or fp == FC_ONE or fp == FC_ORD or
+            fp == FC_UEQ or fp == FC_UNO or fp == FC_TRUE or not lv_data_ok(
+                g, r, g.i_a[i]
+            ) or not lv_data_ok(g, r, g.i_b[i]):
+            ret false
+        end
+        if lv_inv(g, r, g.i_a[i]) and lv_inv(g, r, g.i_b[i]):
+            ret false
+        end
+        r.cls[res] = LV_VEC
+        ret lv_set_lane(r, lv_lane_of(ft))
+    end
     if op == OP_SITOFP and lv_ordered(r):
         if t != T_F64 or g.v_ty[g.i_a[i]] != T_I64 or not lv_data_ok(g, r, g.i_a[i]):
             ret false
@@ -271,7 +307,8 @@ func lv_classify(g &: Ng, r &: Lv, i: int): bool:
         )):
             ret false
         end
-        if (t != T_I32 and t != T_I64 and t != T_I16) or not lv_data_ok(
+        fsel := not g.off_lvflt and (t == T_F32 or t == T_F64)
+        if (t != T_I32 and t != T_I64 and t != T_I16 and not fsel) or not lv_data_ok(
             g, r, g.i_b[i]
         ) or not lv_data_ok(g, r, g.i_c[i]):
             ret false
@@ -280,6 +317,58 @@ func lv_classify(g &: Ng, r &: Lv, i: int): bool:
         ret lv_set_lane(r, lv_lane_of(t))
     end
     ret false
+end
+
+func lv_base_idx(g &: Ng, r &: Lv, i: int): bool:
+    t := g.i_ty[i]
+    if t != T_I64 and (t != T_I32 or (g.i_f[i] & IF_NSW) == 0):
+        ret false
+    end
+    a := g.i_a[i]
+    b := g.i_b[i]
+    ret (lv_idx_val(g, r, a) and lv_inv(g, r, b)) or (lv_idx_val(g, r, b) and lv_inv(g, r, a))
+end
+
+func lv_feeds_addr(g &: Ng, r &: Lv, v: int, depth: int): bool:
+    if v < 0 or depth > 4:
+        ret false
+    end
+    mut n := 0
+    each b in [r.h, r.w == r.h ? -1 : r.w, r.latch]:
+        if b < 0:
+            continue
+        end
+        mut i := g.b_first[b]
+        until i >= 0:
+            m := val_mask(g.i_op[i])
+            op := g.i_op[i]
+            if (m & 1) != 0 and g.i_a[i] == v:
+                if op != OP_SEXT and op != OP_ZEXT and op != OP_TRUNC and op != OP_ADD and
+                    op != OP_SUB:
+                    ret false
+                end
+                if not lv_feeds_addr(g, r, g.i_res[i], depth + 1):
+                    ret false
+                end
+                n++
+            end
+            if (m & 2) != 0 and g.i_b[i] == v:
+                if op == OP_ADD:
+                    if not lv_feeds_addr(g, r, g.i_res[i], depth + 1):
+                        ret false
+                    end
+                else op != OP_ADDR:
+                    ret false
+                end
+                n++
+            end
+            if (m & 4) != 0 and g.i_c[i] == v:
+                ret false
+            end
+            i = g.i_next[i]
+        end
+    end
+    ret n > 0
 end
 
 func lv_add_red(g &: Ng, r &: Lv, p: int, w: int): bool:

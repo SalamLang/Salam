@@ -4614,6 +4614,9 @@ func sf_item_read(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth
     if str.Equals(at.At(a, p).type_str, "str"):
         ret sf_elem_ok(s, a, pm, p, 0)
     end
+    if ds_plain(s, at.At(a, p).type_str):
+        ret true
+    end
     if not su_prim_ts(at.At(a, p).type_str) and sf_cont_kind(at.At(a, p).type_str) == 0:
         ret sf_item_read(s, a, pm, p, depth)
     end
@@ -5072,7 +5075,9 @@ func sf_struct_args(s &: Sema, a &: at.Ast, body: int, nid: int):
             k := st == 0 ? 0 : at.KindOf(a, st)
             if k == at.AST_EXPR_STMT or k == at.AST_VAR_DECL or k == at.AST_ASSIGN or
                 (k == at.AST_RETURN and at.At(a, st).a != 0 and su_prim_ts(at.At(a, at.At(a, st).a).type_str)):
-                j += sf_struct_arg(s, a, body, nid, j)
+                j += sf_struct_arg(s, a, body, nid, j, true)
+            else k == at.AST_IF or k == at.AST_RETURN:
+                j += sf_struct_arg(s, a, body, nid, j, false)
             end
         end
     end
@@ -5106,7 +5111,8 @@ func sf_struct_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret str.Len(own) > 0 and not str.Equals(own, "?") ? e : 0
 end
 
-func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
+// With 'texts' off, only a struct that owns nothing but plain lists counts.
+func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int, texts: bool): int:
     st := at.Child(a, blk, idx)
     mut calls := Vector {} as Vector<int>
     su_collect_kind(a, st, at.AST_CALL, calls)
@@ -5115,6 +5121,14 @@ func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     mut hit := 0
     mut at_arg := 0
     each call in calls:
+        place := hit == 0 ? ds_place(s, a, pm, st, call) : -2
+        if place != -2:
+            hit = place < 0 ? at.At(a, call).a : call
+            at_arg = place
+        end
+        if hit != 0 or not texts:
+            continue
+        end
         recv := sf_struct_recv(s, a, pm, body, call)
         if hit == 0 and recv != 0 and sf_item_method(s, a, call, 0) and sf_tmp_valid(s, a, pm, st, call):
             hit = at.At(a, call).a
@@ -5160,10 +5174,14 @@ func sf_struct_arg(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
             end
         end
     end
+    blocker := hit == 0 ? ds_blocker(s, a, pm, st, calls) : 0
+    if blocker != 0:
+        ds_own_line(a, blk, idx, su_parent(pm, blocker), blocker)
+    end
     pm.Free()
     calls.Free()
     if hit == 0:
-        ret 0
+        ret blocker != 0 ? 2 : 0
     end
     e := at_arg < 0 ? at.At(a, hit).a : at.Child(a, hit, at_arg)
     sp := span_of(a, e)
@@ -5201,7 +5219,10 @@ func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
     each d in decls:
         blk := su_parent(pm, d)
         init := at.At(a, d).a
-        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_lambda(a, pm, d) or not sf_is_struct(s, a, init):
+        if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or su_in_lambda(a, pm, d):
+            continue
+        end
+        if not sf_is_struct(s, a, init):
             continue
         end
         own := sf_struct_owned(s, a, pm, body, init)
@@ -5240,6 +5261,12 @@ func sf_free_structs(s &: Sema, a &: at.Ast, fnid: int, body: int):
             sf_say_struct_mixed(s, a, d, name)
         else lent and not other and not has_marker(a, fnid, "trusted"):
             sf_say_struct(s, a, d, at.At(a, d).name)
+        end
+    end
+    each d in decls:
+        blk := su_parent(pm, d)
+        if blk != 0 and at.KindOf(a, blk) == at.AST_BLOCK and not su_in_lambda(a, pm, d):
+            ds_local(s, a, pm, blk, d)
         end
     end
     if not has_marker(a, fnid, "trusted"):
@@ -5312,25 +5339,29 @@ func sf_struct_frees(s &: Sema, a &: at.Ast, blk: int, d: int, own: str):
     parts := str.Split(own, ",")
     each f in parts:
         free := sf_path_free(s, a, d, root, f, sp)
-        df := ea_node(a, at.AST_DEFER, sp)
-        mut dv := at.Get(a, df)
-        dv.a = free
-        at.Put(a, df, dv)
-        mut bv := at.Get(a, blk)
-        mut pos := 0
-        repeat bv.list.Len() in i:
-            if bv.list.GetOr(i, 0) == d:
-                pos = i + 1
-            end
-        end
-        if pos >= bv.list.Len():
-            bv.list.Push(df)
-        else:
-            bv.list.Insert(pos, df)
-        end
-        at.Put(a, blk, bv)
+        sf_defer_after(a, blk, d, free)
     end
     parts.FreeAll()
+end
+
+func sf_defer_after(a &: at.Ast, blk: int, d: int, free: int):
+    df := ea_node(a, at.AST_DEFER, span_of(a, d))
+    mut dv := at.Get(a, df)
+    dv.a = free
+    at.Put(a, df, dv)
+    mut bv := at.Get(a, blk)
+    mut pos := 0
+    repeat bv.list.Len() in i:
+        if bv.list.GetOr(i, 0) == d:
+            pos = i + 1
+        end
+    end
+    if pos >= bv.list.Len():
+        bv.list.Push(df)
+    else:
+        bv.list.Insert(pos, df)
+    end
+    at.Put(a, blk, bv)
 end
 
 func sf_report_struct_args(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int):

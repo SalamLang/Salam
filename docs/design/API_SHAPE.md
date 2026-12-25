@@ -1359,8 +1359,10 @@ How it works:
   output are freed when each of those structs is a literal, or a local that is
   handed to the output once and otherwise only read, and its lists are fresh in
   the same way.
-- The texts of rows read through `db.orm` or `queries/` are freed after the
-  answer is sent when nothing can keep them past the call. The compiler decides
+- The texts and blobs of rows read through `db.orm` or `queries/` are freed
+  after the answer is sent when nothing can keep them past the call. A blob is
+  handed out lent, so a handler may call `Free` on it, or grow a copy, without
+  freeing it twice. The compiler decides
   this per route, over every function of the project the route calls and every
   method the project defines (operators are called without their name), and keeps
   them when in doubt: when a global that is not a number or a `bool` is written,
@@ -1370,7 +1372,8 @@ How it works:
   `orm.Acquire` and `Begin`; when a global text is passed by reference; on a
   call of a function value, a `dyn` method of the project, an `extern`
   function, `Free` of a text, `FreeAll`, destructuring, or a std function
-  outside the packages that are known not to keep their arguments. A returned
+  outside the packages that are known not to keep their arguments, and on a
+  cast of a pointer such as `row.data.data` to any other type. A returned
   `Vector<str>` that the wrapper frees with `FreeAll` also turns it off.
   `tools/bash/test-api-rows.sh` checks these cases with the address sanitizer.
 - `tools/bash/test-api-rss.sh` builds the starter,

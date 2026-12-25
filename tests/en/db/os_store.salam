@@ -1,0 +1,211 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import str
+import sync
+import net.tcp
+import db.opensearch
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := Vector {} as Vector<str>
+
+struct Movie:
+    pub id: int = 0
+    pub title: str = ""
+end
+
+struct Note:
+    pub text: str = ""
+end
+
+func read_request(c: tcp.Conn): str:
+    mut buf := ""
+    until true:
+        at := buf.Find("\r\n\r\n")
+        if at >= 0:
+            mut want := 0
+            mark := buf.Find("Content-Length: ")
+            if mark >= 0:
+                rest := buf.Substr(mark + 16, buf.Len() - mark - 16)
+                want = rest.Substr(0, rest.Find("\r\n")).ToInt()
+            end
+            if str.ByteLen(buf) - at - 4 >= want: break end
+        end
+        chunk := tcp.Read(c, 65536)
+        if chunk.Len() == 0: break end
+        buf += chunk
+    end
+    ret buf
+end
+
+func respond(c: tcp.Conn, status: str, body: str):
+    tcp.Write(c, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+        str.ByteLen(body) + "\r\nConnection: close\r\n\r\n" + body)
+end
+
+func route(c: tcp.Conn, method: str, target: str):
+    if str.StartsWith(target, "/gone/"):
+        respond(
+            c,
+            "404 Not Found",
+            `{"error":{"type":"index_not_found_exception","reason":"no such index [gone]"},"status":404}`
+        )
+    else method == "GET" and str.StartsWith(target, "/movies/_doc/7"):
+        respond(c, "200 OK", `{"_id":"7","found":true,"_source":{"id":7,"title":"Seven"}}`)
+    else method == "GET" and str.StartsWith(target, "/movies/_doc/"):
+        respond(c, "404 Not Found", `{"_index":"movies","found":false}`)
+    else method == "DELETE" and str.StartsWith(target, "/movies/_doc/7"):
+        respond(c, "200 OK", `{"result":"deleted"}`)
+    else method == "DELETE":
+        respond(c, "404 Not Found", `{"result":"not_found"}`)
+    else str.StartsWith(target, "/strict/_bulk"):
+        respond(
+            c,
+            "200 OK",
+            `{"errors":true,"items":[{"index":{"status":400,"error":{"reason":"bad field"}}}]}`
+        )
+    else str.StartsWith(target, "/movies/_bulk"):
+        respond(c, "200 OK", `{"errors":false,"items":[]}`)
+    else str.StartsWith(target, "/slow/_search"):
+        respond(c, "200 OK", `{"timed_out":true,"hits":{"hits":[]}}`)
+    else str.EndsWith(target, "/_search"):
+        respond(
+            c,
+            "200 OK",
+            `{"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_source":{"id":7,"title":"Seven"}},{"_source":{"id":8,"title":"Eight"}}]}}`
+        )
+    else:
+        respond(c, "201 Created", `{"result":"created"}`)
+    end
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): running = false
+        else:
+            request := read_request(c)
+            line := request.Substr(0, request.Find("\r\n"))
+            parts := line.Split(" ")
+            if parts.Get(1) == "/stop":
+                running = false
+                respond(c, "200 OK", "{}")
+            else:
+                body := request.Substr(
+                    request.Find("\r\n\r\n") + 4, request.Len() - request.Find("\r\n\r\n") - 4
+                )
+                mut entry := parts.Get(0) + " " + parts.Get(1)
+                if body.Len() > 0:
+                    entry = entry + " " + body
+                end
+                seen.Push(entry)
+                route(c, parts.Get(0), parts.Get(1))
+            end
+            tcp.Close(c)
+        end
+    end
+    tcp.CloseServer(srv)
+end
+
+func run(client: opensearch.Client) throw:
+    movies := opensearch.NewStore<int, Movie>(client, "movies")
+    try movies.Put(7, Movie { id = 7, title = "Seven" })
+    println (try movies.Get(7)).Unwrap().title
+    println (try movies.Get(9)).IsNone(), try movies.Has(7), try movies.Has(9)
+    println try movies.Delete(7), try movies.Delete(9)
+    mut both := Vector {} as Vector<Movie>
+    both.Push(Movie { id = 1, title = "One" })
+    both.Push(Movie { id = 2, title = "Two" })
+    try movies.PutAll(both)
+    found := try movies.Search("se\"ven", 2)
+    each m in found:
+        println m.title
+    end
+    every := try movies.Search("", 1)
+    println every.Len()
+    wanted := opensearch.SearchRequest { query = `{"term":{"id":7}}`, size = 1 }
+    println (try movies.SearchWith(wanted)).Len()
+    notes := opensearch.NewStore<str, Note>(client, "notes")
+    try notes.Put("a b/c?d#e%2F", Note { text = "hi" })
+    try:
+        try movies.Put(5, Movie { id = 6 })
+    catch e:
+        println e.message
+    end
+    each bad in ["", ".", ".."]:
+        try:
+            _a := try notes.Get(bad)
+        catch e:
+            println e.kind == ErrorKind.InvalidArgument, e.message
+        end
+    end
+    each name in ["", "a,b", "*", "_all", "a/b", ".."]:
+        try:
+            _b := try opensearch.NewStore<str, Note>(client, name).Delete("1")
+        catch e:
+            println "refused", name, e.kind == ErrorKind.InvalidArgument
+        end
+    end
+    try:
+        mut plain := Vector {} as Vector<Note>
+        plain.Push(Note {})
+        try notes.PutAll(plain)
+    catch e:
+        println e.message
+    end
+    try:
+        try opensearch.NewStore<int, Movie>(client, "strict").PutAll(both)
+    catch e:
+        println e.message
+    end
+    try:
+        _s := try opensearch.NewStore<int, Movie>(client, "slow").Search("x", 1)
+    catch e:
+        println e.kind == ErrorKind.Unavailable, e.message
+    end
+    try:
+        _g := try opensearch.NewStore<str, Note>(client, "gone").Get("1")
+    catch e:
+        println e.kind == ErrorKind.NotFound, e.message
+    end
+    mut now := notes
+    now.refresh = "soon"
+    try:
+        try now.Put("1", Note {})
+    catch e:
+        println e.message
+    end
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    client := opensearch.Connect("http://127.0.0.1:" + PORT)
+    try:
+        try run(client)
+    catch e:
+        println "failed:", e.message
+    end
+    opensearch.Perform(client, "GET", "/stop", "")
+    join(t)
+    each request in seen:
+        println request
+    end
+end

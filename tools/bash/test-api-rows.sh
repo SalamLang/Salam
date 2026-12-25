@@ -4,7 +4,8 @@
 # the operator one in a second build because one such method keeps every text)
 # and asks for them again after other calls, once with the address sanitizer, so
 # a text freed too early fails. Without the sanitizer it then checks that the
-# starter's list and find routes no longer grow the resident set.
+# starter's list and find routes, and routes that read a large blob, no longer
+# grow the resident set.
 #   usage: SALAM_TEST_LANG=fa test-api-rows.sh [salam]
 
 set -u
@@ -39,6 +40,9 @@ routes="users/1 users?limit=5"
 if [ "$lang" = en ]; then
     cp -R "$root/tests/en/api/orm_rows/." "$work/shop/"
     for r in row last byref field method cross lambda boom names column plain; do
+        routes="$routes $r?id=1"
+    done
+    for r in bvec brow bstruct bref blist blambda bcross bquery baddress bpeek bfree bpush bqueried bboom bnone bsize bout bdirect; do
         routes="$routes $r?id=1"
     done
 fi
@@ -83,7 +87,7 @@ ask_again() {
     for r in $routes; do
         first=$(curl -s -g -m 60 "$base/$r" | sed 's/"request_id":"[^"]*"//')
         case "$first" in
-        *"user number 1"*) ;;
+        *"user number 1"* | *"117,115,101,114,32,110,117,109,98,101,114,32,49"*) ;;
         *)
             echo "FAIL $r: unexpected answer: $first"
             failed=1
@@ -112,9 +116,11 @@ ask_again
 
 if [ -r /proc/self/status ]; then
     start plain
-    for r in "users/1 8000" "users?limit=5 4000"; do
-        path=${r% *}
-        calls=${r#* }
+    loads="users/1:8000 users?limit=5:4000"
+    [ "$lang" != en ] || loads="$loads bsize?id=2:2000"
+    for r in $loads; do
+        path=${r%:*}
+        calls=${r##*:}
         awk -v n="$calls" -v url="$base/$path" 'BEGIN {
             for (i = 0; i < n; i++) {
                 if (i) print "next"

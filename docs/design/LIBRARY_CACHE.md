@@ -174,6 +174,10 @@ pays only for the page itself.
 - The note also lists the std functions the build reached, each after a `+`. The
   helper checks their bodies in advance, so a save checks only the code of the
   project.
+- The generated std text is a few megabytes. The helper keeps it with 2 MB of
+  room at its end, so a save adds its own code in place and the rest of the text
+  stays shared memory. Stored objects are linked from the cache folder after
+  their digest was checked, without a copy.
 - Before each build the helper compares the size and time of every std file with
   what it loaded. If one differs, or was written in the last two seconds, it
   answers `again` and ends, and the server starts a new one.

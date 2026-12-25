@@ -670,8 +670,52 @@ The rules both follow:
 - A store holds no state of its own besides the client. A Redis client is one
   connection and belongs to one thread.
 
-Not done: stores for Elasticsearch, OpenSearch, Typesense and MongoDB, which
-have their clients in `std`, and a Redis index for searching.
+Elasticsearch, OpenSearch, Typesense and MongoDB have the same store, made
+with `NewStore<K, T>` of their package:
+
+```
+films := elasticsearch.NewStore<str, Film>(client, "films")
+docs := opensearch.NewStore<int, Film>(search, "films")
+shows := typesense.NewStore<str, Film>(ts, "films")
+people := mongodb.NewStore<int, User>(mc.DB("app").Coll("users"))
+```
+
+| method   | Elasticsearch, OpenSearch           | Typesense                | MongoDB                  |
+| -------- | ----------------------------------- | ------------------------ | ------------------------ |
+| `Put`    | index, waits for the refresh        | upsert                   | `ReplaceOne` with upsert |
+| `PutAll` | `_bulk`                             | import, action upsert    | one batch of upserts     |
+| `Get`    | get the source                      | get a document           | `FindOne`                |
+| `Has`    | get without the source              | get a document           | `FindOne` of `_id`       |
+| `Delete` | delete                              | delete                   | `DeleteOne`              |
+| `Search` | `multi_match`, `SearchWith` any DSL | `query_by`, `SearchWith` | `$text`, `SearchWith`    |
+
+The rules above hold for them too, with these differences:
+
+- Elasticsearch and OpenSearch use the id as `_id`, percent encoded in the
+  path, and keep it in the field `key` too. An empty id, `.` and `..` are
+  refused. An index name that is empty or could name several indices or another
+  route (`, * / ? #`, a leading `_`, `-` or `+`, spaces) is refused. A 404 is a
+  missing document only when the server says so; a missing index is thrown.
+  A search that timed out or lost a shard is thrown. `refresh` is `wait_for`
+  by default.
+- Typesense wants `id` to be a string, so the store writes it as one and turns
+  it back into a number when the struct's `id` is a number. With another `key`
+  field the value's field must equal the id. An empty id, `.`, `..`, `export`,
+  `import` and `search` are refused, since they are other routes.
+- MongoDB maps a struct through its JSON form into BSON, so there is one mapping
+  for all stores and the field names are the JSON ones. The cost: a
+  `time.DateTime` or a byte list is stored as JSON writes it, not as a BSON date
+  or binary; a whole decimal such as `1.0` is stored as an integer; NaN and
+  Infinity become null; a `u64` above the signed 64 bit range is refused. A
+  document from another program that holds a BSON date, ObjectId, decimal128 or
+  a double in an integer field may not decode, and that is thrown.
+- No value of a MongoDB filter is built from text: the id is one BSON value, so
+  `$ne` as an id is only a string. A key that starts with `$` is refused at any
+  depth of a stored value. The filter given to `SearchWith` is the caller's own.
+- `Search` on MongoDB needs a text index on the collection and throws without
+  one.
+
+Not done: a Redis index for searching.
 
 ## 12. Risks
 
@@ -700,7 +744,7 @@ Each row is one pull request from `main`. None is stacked on another.
 | 7   | compiler: `queries/`                                                                                                                            |
 | 8   | `salam migrate diff` and embedded migrations                                                                                                    |
 | 9   | freeing of rows, `salam init` starters, `salam new model` and `query`, LSP, docs in `en` and `fa`                                               |
-| 10  | later: non-SQL adapters (Redis and Meilisearch done, section 11), blob columns                                                                  |
+| 10  | later: non-SQL adapters (done, section 11; a Redis search index is not), blob columns                                                           |
 
 Done means:
 

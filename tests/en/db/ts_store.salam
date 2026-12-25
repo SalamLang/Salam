@@ -1,0 +1,191 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import str
+import sync
+import net.tcp
+import db.typesense
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut seen := Vector {} as Vector<str>
+
+struct Movie:
+    pub id: int = 0
+    pub title: str = ""
+end
+
+struct Note:
+    pub id: str = ""
+    pub text: str = ""
+end
+
+struct Bare:
+    pub text: str = ""
+end
+
+func read_request(c: tcp.Conn): str:
+    mut buf := ""
+    until true:
+        at := buf.Find("\r\n\r\n")
+        if at >= 0:
+            mut want := 0
+            mark := buf.Find("Content-Length: ")
+            if mark >= 0:
+                rest := buf.Substr(mark + 16, buf.Len() - mark - 16)
+                want = rest.Substr(0, rest.Find("\r\n")).ToInt()
+            end
+            if str.ByteLen(buf) - at - 4 >= want: break end
+        end
+        chunk := tcp.Read(c, 65536)
+        if chunk.Len() == 0: break end
+        buf += chunk
+    end
+    ret buf
+end
+
+func respond(c: tcp.Conn, status: str, body: str):
+    tcp.Write(c, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+        str.ByteLen(body) + "\r\nConnection: close\r\n\r\n" + body)
+end
+
+func route(c: tcp.Conn, _method: str, target: str):
+    if str.StartsWith(target, "/collections/gone/"):
+        respond(c, "404 Not Found", `{"message": "Collection not found"}`)
+    else str.StartsWith(target, "/collections/movies/documents/search"):
+        respond(c, "200 OK", `{"search_cutoff":false,"hits":[{"document":{"id":"7","title":"Seven"}},{"document":{"id":"8","title":"Eight"}}]}`)
+    else str.StartsWith(target, "/collections/movies/documents/import"):
+        respond(c, "200 OK", `{"success":true}`)
+    else str.StartsWith(target, "/collections/strict/documents/import"):
+        respond(c, "200 OK", "{\"success\":true}\n{\"success\":false,\"error\":\"bad field\"}")
+    else target == "/collections/movies/documents/7":
+        respond(c, "200 OK", `{"id":"7","title":"Seven"}`)
+    else str.StartsWith(target, "/collections/movies/documents/"):
+        respond(c, "404 Not Found", `{"message": "Could not find a document with id: 9"}`)
+    else:
+        respond(c, "201 Created", "{}")
+    end
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): running = false
+        else:
+            request := read_request(c)
+            line := request.Substr(0, request.Find("\r\n"))
+            parts := line.Split(" ")
+            if parts.Get(1) == "/stop":
+                running = false
+                respond(c, "200 OK", "{}")
+            else:
+                body := request.Substr(
+                    request.Find("\r\n\r\n") + 4, request.Len() - request.Find("\r\n\r\n") - 4
+                )
+                mut entry := parts.Get(0) + " " + parts.Get(1)
+                if body.Len() > 0:
+                    entry = entry + " " + body
+                end
+                seen.Push(entry)
+                route(c, parts.Get(0), parts.Get(1))
+            end
+            tcp.Close(c)
+        end
+    end
+    tcp.CloseServer(srv)
+end
+
+func run(client: typesense.Client) throw:
+    movies := typesense.NewStore<int, Movie>(client, "movies")
+    try movies.Put(7, Movie { id = 7, title = "Seven" })
+    got := (try movies.Get(7)).Unwrap()
+    println got.id, got.title
+    println (try movies.Get(9)).IsNone(), try movies.Has(7), try movies.Has(9)
+    println try movies.Delete(7), try movies.Delete(9)
+    mut both := Vector {} as Vector<Movie>
+    both.Push(Movie { id = 1, title = "One" })
+    both.Push(Movie { id = 2, title = "Two" })
+    try movies.PutAll(both)
+    try:
+        _n := try movies.Search("se", 2)
+    catch e:
+        println e.message
+    end
+    mut searching := movies
+    searching.query_by = "title"
+    found := try searching.Search("se ven&x", 2)
+    each m in found:
+        println m.id, m.title
+    end
+    wanted := typesense.SearchParams { filter_by = "id:>0" }
+    println (try searching.SearchWith(wanted)).Len()
+    notes := typesense.NewStore<str, Note>(client, "notes")
+    try notes.Put("a b/c?d#e%2F", Note { id = "a b/c?d#e%2F", text = "hi" })
+    bare := typesense.NewStore<int, Bare>(client, "notes")
+    try bare.Put(3, Bare { text = "b" })
+    try:
+        try movies.Put(5, Movie { id = 6 })
+    catch e:
+        println e.message
+    end
+    each bad in ["", ".", "..", "export", "import", "search"]:
+        try:
+            _a := try notes.Delete(bad)
+        catch e:
+            println "refused", bad, e.kind == ErrorKind.InvalidArgument
+        end
+    end
+    try:
+        mut plain := Vector {} as Vector<Bare>
+        plain.Push(Bare {})
+        try bare.PutAll(plain)
+    catch e:
+        println e.message
+    end
+    try:
+        mut two := Vector {} as Vector<Note>
+        two.Push(Note { id = "1" })
+        two.Push(Note { id = "2" })
+        try typesense.NewStore<str, Note>(client, "strict").PutAll(two)
+    catch e:
+        println e.message
+    end
+    try:
+        _g := try typesense.NewStore<str, Note>(client, "gone").Get("1")
+    catch e:
+        println e.kind == ErrorKind.NotFound, e.message
+    end
+end
+
+func main:
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    client := typesense.New("http://127.0.0.1:" + PORT, "key")
+    try:
+        try run(client)
+    catch e:
+        println "failed:", e.message
+    end
+    mut err := typesense.Error {}
+    typesense.Request(client, "GET", "/stop", "", err)
+    join(t)
+    each request in seen:
+        println request
+    end
+end

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The editor support (`salam lsp`) renames a query: renaming `queries.X`, or the name on the `-- name:` line in editors that allow it, changes the `-- name: X` line in the `.sql` file, every `queries.X` and every `XRow` of the project. It is refused, changing nothing, when the new name cannot be used, when a `.sql` file has unsaved changes, or when the project does not build before and after with every use edited.
 - `db.elasticsearch`, `db.opensearch`, `db.typesense` and `db.mongodb` have a typed store, `NewStore<K, T>`, like the Redis and Meilisearch ones: put, get, delete and search structs by id. Also fixes memory that the Elasticsearch, OpenSearch and Typesense clients did not free.
 - Exact decimals and `u64` in the built-in ORM: a `str` type with `format = "decimal(p,s)"` is `NUMERIC(p,s)`, `DECIMAL(p,s)` or a scaled `INTEGER(p,s)` on SQLite, and a `u64` field is `NUMERIC(20,0)` or `BIGINT UNSIGNED` (refused on SQLite). Values are never floating point, `migrate diff` only widens such columns, and `queries/` keep them exact: on PostgreSQL and MySQL a `NUMERIC` or `DECIMAL` expression that was read as `f64` there is now a `str`. `db.Args` takes exact numbers with `sql.AddDecimal`.
 - New package `encoding.parquet` (Persian `پارکت`) reads and writes Apache Parquet files: typed columns, nulls, lists, decimals, dates and times, statistics, and Snappy, gzip, Brotli or Zstandard compression. It also reads LZ4 and nested files (structs, maps, lists of lists); encrypted files are refused.
@@ -493,6 +494,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `func main` with parameters is now a compile error. It was accepted, but the parameters held no value (a crash or garbage, or an invalid C file with `--asan`); read the command line with `os.Args()`.
 - Passing the same number twice to a function that stores it in a struct behind a `dyn` value and frees that value is no longer a false "used after its storage was freed" error (E256).
 - Persian code can free a `dyn` value with `آزاد()` or `آزادسازی()`. Before, both were E017.
 - `--ownership=strict` refuses a double free it accepted before: a function that frees a field of the struct it gets, called as `drop_pair(Pair { left = a })`, followed by `a.Free()`. A function that frees a copy of such a field (`mut left := pair.left`, then `left.Free()`) now counts as freeing it.

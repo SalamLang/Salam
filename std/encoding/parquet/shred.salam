@@ -167,24 +167,53 @@ func _js_word(j &: _Js, word: str): bool:
     ret true
 end
 
+func _js_digits(p: u8*, n: int, at &: int): bool:
+    from := at
+    until at < n and _digit(p[at]) >= 0: at++ end
+    ret at > from
+end
+
+func _js_proper(b &: compress.ByteBuf): bool:
+    p := b.data as u8*
+    n := b.len
+    mut at := 0
+    _ := _scan_char(p, n, at, 45)
+    from := at
+    if not _js_digits(p, n, at): ret false end
+    if p[from] as int == 48 and at > from + 1: ret false end
+    if _scan_char(p, n, at, 46) and not _js_digits(p, n, at): ret false end
+    if _scan_char(p, n, at, 101) or _scan_char(p, n, at, 69):
+        if not _scan_char(p, n, at, 45): _ := _scan_char(p, n, at, 43) end
+        if not _js_digits(p, n, at): ret false end
+    end
+    ret at == n
+end
+
 func _js_number(j &: _Js, b &: compress.ByteBuf): bool:
     compress.BufReset(b)
     _ := _js_peek(j)
-    mut digits := 0
     until j.at < j.n:
         c := j.p[j.at] as int
         digit := c >= 48 and c <= 57
         if not digit and c != 43 and c != 45 and c != 46 and c != 69 and c != 101: break end
-        if digit: digits++ end
         compress.BufPush(b, c)
         j.at++
     end
-    if digits == 0: _js_stop(j, "has something that is not a value") end
-    ret digits > 0
+    good := _js_proper(b)
+    if not good: _js_stop(j, "has something that is not a value") end
+    ret good
 end
 
 func _js_text(b &: compress.ByteBuf): str:
     ret _copy_text(b.data, b.len as i64)
+end
+
+func _js_zero(b &: compress.ByteBuf): bool:
+    p := b.data as u8*
+    repeat b.len in i:
+        if p[i] == 0 as u8: ret true end
+    end
+    ret false
 end
 
 func _js_bytes(w: _Writer*, node: int, b &: compress.ByteBuf):
@@ -195,7 +224,8 @@ func _js_bytes(w: _Writer*, node: int, b &: compress.ByteBuf):
     try:
         raw.len = encoding.Base64DecodeBytes(text, raw.data, raw.cap)
         _add_raw(w, node, raw.data, raw.len)
-    catch _e:
+    catch e:
+        e.Release()
         _trouble(w, node, "needs Base64 text")
     end
 end
@@ -220,7 +250,8 @@ func _js_figure(w: _Writer*, node: int, kind: Type, text: str):
         else:
             _add_long(w, node, conv.ParseInt(text))
         end
-    catch _e:
+    catch e:
+        e.Release()
         _wrong(w, "'" + text + "' is not a number that fits")
     end
 end
@@ -233,6 +264,10 @@ func _js_scalar(w: _Writer*, node: int, b &: compress.ByteBuf, quoted: bool, key
         if quoted: _add_raw(w, node, b.data, b.len) else:
             _mismatch(w, c, "a number")
         end
+        ret
+    end
+    if _js_zero(b):
+        _trouble(w, node, "does not take a zero character")
         ret
     end
     if kind == Type.Bytes and quoted:

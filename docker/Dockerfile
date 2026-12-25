@@ -38,6 +38,7 @@ COPY --from=tcc /opt/tcc /opt/tcc
 
 ENV SALAM_STD=/opt/salam/std \
     SALAM_CACHE=/tmp \
+    SALAM_PKG=/tmp/salam-pkg \
     PATH=/opt/salam:/opt/tcc/bin:$PATH
 
 WORKDIR /work

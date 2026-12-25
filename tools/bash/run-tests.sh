@@ -327,8 +327,8 @@ EOF_AMSGS
                     return
                 fi
             done
-            if ! grep -q 'HOST=0.0.0.0' "$proj/Dockerfile" || ! grep -q 'docker compose up' "$proj/README.md"; then
-                echo "FAIL $label (Dockerfile does not bind 0.0.0.0 or README does not name docker compose)"
+            if ! grep -q 'HOST=0.0.0.0' "$proj/Dockerfile" || ! grep -q 'SALAM_PKG=' "$proj/Dockerfile" || ! grep -q 'docker compose up' "$proj/README.md"; then
+                echo "FAIL $label (Dockerfile does not bind 0.0.0.0 or set SALAM_PKG, or README does not name docker compose)"
                 rm -rf "$jobdir"
                 return
             fi

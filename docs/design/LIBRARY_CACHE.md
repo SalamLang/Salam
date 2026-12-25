@@ -178,7 +178,7 @@ pays only for the page itself.
   that reaches a new one reads it itself, and the helper adds it afterwards.
 - The packages in the note have the names the build looks them up by. A name
   that is only spelled another way would load the package again on every save.
-- The page schema, its value names and the minified built in scripts are loaded
+- The page schema, its value names and the minified built-in scripts are loaded
   once too (`warm_keep_page`).
 - The generated std text is a few megabytes. The helper keeps it with 2 MB of
   room at its end, so a save adds its own code in place and the rest of the text

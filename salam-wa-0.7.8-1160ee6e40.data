@@ -148409,6 +148409,11 @@ end
 href := dom.GetStr(dom.GetProp(_web_popup, "location"), "href")
 if _same_target(href, _callback):
 _web_result = href
+_later := dom.SetTimeout((): _web_arrived() end, 0 as i64)
+end
+end
+func _web_arrived():
+if _web_state == 1:
 _web_end(2, "")
 end
 end
@@ -246902,8 +246907,8 @@ end
 func _os_vibrate(_ms: int): bool:
 ret false
 end
-func _os_haptic(_kind: int): bool:
-ret false
+func _os_haptic(kind: int): bool:
+ret _dk_haptic(kind)
 end
 func _os_haptic_caps(): int:
 ret 0
@@ -246914,8 +246919,8 @@ end
 func _os_haptic_stop(): bool:
 ret false
 end
-func _os_haptic_effect(_kind: int): bool:
-ret false
+func _os_haptic_effect(kind: int): bool:
+ret _dk_haptic_effect(kind)
 end
 func _os_path(kind: int): str:
 ret match kind:
@@ -249573,6 +249578,12 @@ ret false
 end
 ret true
 end
+func _dk_haptic(_kind: int): bool:
+ret false
+end
+func _dk_haptic_effect(_kind: int): bool:
+ret false
+end
 func _dk_media_permission(_camera: bool): int:
 ret 1
 end
@@ -249638,6 +249649,7 @@ mut _m_ports := ""
 mut _m_batt := ""
 mut _m_batt_at := 0 as i64
 mut _m_net := 0
+mut _m_haptics := -1
 mut _m_net_at := 0 as i64
 func _m_msg(recv: void*, name: str): void*:
 if recv == null:
@@ -249900,6 +249912,42 @@ if state == 0 as i64:
 ret 0
 end
 ret 2
+end
+func _m_has_actuator(): bool:
+if _m_haptics < 0:
+mut args := Vector {} as Vector<str>
+args.Push("-r")
+args.Push("-c")
+args.Push("AppleMultitouchDevice")
+found := _dk_output("/usr/sbin/ioreg", args)
+_m_haptics = str.Contains(found, "\"ActuationSupported\" = Yes") ? 1 : 0
+args.Free()
+end
+ret _m_haptics == 1
+end
+func _m_feedback(pattern: int): bool:
+if not _m_has_actuator():
+ret false
+end
+_lib := dl.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+performer := _m_msg(objc_getClass("NSHapticFeedbackManager"), "defaultPerformer")
+if performer == null:
+ret false
+end
+f := (&objc_msgSend) as extern func (void*, void*, i64, i64) void
+f(performer, sel_registerName("performFeedbackPattern:performanceTime:"), pattern as i64, 1 as i64)
+ret true
+end
+func _dk_haptic(kind: int): bool:
+ret _m_feedback(kind == 0 or kind == 2 ? 0 : 2)
+end
+func _dk_haptic_effect(kind: int): bool:
+ret match kind:
+0: _m_feedback(0) end
+2: _m_feedback(2) end
+3: _m_feedback(1) end
+else: false end
+end
 end
 func _dk_auth_available(): bool:
 ret false
@@ -251512,6 +251560,12 @@ end
 f := p as extern stdcall func (u32) u32
 flags := enable ? 0x80000003 as u32 : 0x80000000 as u32
 ret f(flags) != (0 as u32)
+end
+func _dk_haptic(_kind: int): bool:
+ret false
+end
+func _dk_haptic_effect(_kind: int): bool:
+ret false
 end
 func _dk_media_permission(camera: bool): int:
 ret _w_consent(camera ? "webcam" : "microphone")
@@ -556116,6 +556170,15 @@ import mem
 import net.http
 import net.oauth.pkce
 import str
+if defined(SALAM_JS):
+extern:
+func salam_js_global(name: str): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_get_num(obj: i64, name: str): f64
+func salam_js_get_str(obj: i64, name: str): str
+end
+end
 @en "Request"
 @fa "درخواست ورود"
 pub struct Request:
@@ -556310,6 +556373,28 @@ if f.errors > 0: ret "oauth.provider_error" end
 if f.codes != 1 or f.code.Len() == 0: ret "oauth.missing_code" end
 ret ""
 end
+if defined(SALAM_JS):
+func _post(url: str, body: str, status &: int): str:
+x := salam_js_new(salam_js_global("XMLHttpRequest"))
+_o := salam_js_call(x, "open", "POST", url, false)
+_t := salam_js_call(x, "setRequestHeader", "Content-Type", "application/x-www-form-urlencoded")
+_a := salam_js_call(x, "setRequestHeader", "Accept", "application/json")
+sent := salam_js_new(salam_js_global("Promise"), (_yes: i64, _no: i64): _s := salam_js_call(x, "send", body) end)
+_quiet := salam_js_call(sent, "catch", (_e: i64): ret end)
+status = salam_js_get_num(x, "status") as int
+ret salam_js_get_str(x, "responseText")
+end
+else:
+func _post(url: str, body: str, status &: int): str:
+mut headers := http.NewHeaders()
+defer headers.Free()
+headers.Put("Content-Type", "application/x-www-form-urlencoded")
+headers.Put("Accept", "application/json")
+response := http.PostWith(url, body, headers)
+status = http.Status(response)
+ret str.Clone(http.Body(response))
+end
+end
 @en "AuthorizeURL"
 @fa "نشانی ورود"
 pub func AuthorizeURL(endpoint: str, client_id: str, redirect_uri: str, scope: str): Request throw:
@@ -556375,17 +556460,14 @@ _append(body, "code", code)
 _append(body, "redirect_uri", redirect_uri)
 _append(body, "client_id", client_id)
 _append(body, "code_verifier", verifier)
-mut headers := http.NewHeaders()
-defer headers.Free()
-headers.Put("Content-Type", "application/x-www-form-urlencoded")
-headers.Put("Accept", "application/json")
-response := http.PostWith(token_url, body, headers)
+mut status := 0
+text := _post(token_url, body, status)
+defer mem.Free(text as void*)
 mem.Free(body as void*)
-text := http.Body(response)
-if not http.Ok(response):
+if status < 200 or status >= 300:
 reason := json.Get(text, "error")
 if reason.Len() == 0:
-throw _fail(ErrorKind.Unavailable, "oauth.token_failed", "the token endpoint answered " + str.FromInt(http.Status(response) as i64))
+throw _fail(ErrorKind.Unavailable, "oauth.token_failed", "the token endpoint answered " + str.FromInt(status as i64))
 end
 throw _fail(ErrorKind.PermissionDenied, "oauth.token_refused", "the token endpoint refused: " + reason)
 end

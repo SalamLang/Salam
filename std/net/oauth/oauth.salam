@@ -23,6 +23,16 @@ import net.http
 import net.oauth.pkce
 import str
 
+if defined(SALAM_JS):
+    extern:
+        func salam_js_global(name: str): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_get_num(obj: i64, name: str): f64
+        func salam_js_get_str(obj: i64, name: str): str
+    end
+end
+
 @en "Request"
 @fa "درخواست ورود"
 pub struct Request:
@@ -234,6 +244,29 @@ func _refusal(f: _Fields, state: str): str:
     ret ""
 end
 
+if defined(SALAM_JS):
+    func _post(url: str, body: str, status &: int): str:
+        x := salam_js_new(salam_js_global("XMLHttpRequest"))
+        _o := salam_js_call(x, "open", "POST", url, false)
+        _t := salam_js_call(x, "setRequestHeader", "Content-Type", "application/x-www-form-urlencoded")
+        _a := salam_js_call(x, "setRequestHeader", "Accept", "application/json")
+        sent := salam_js_new(salam_js_global("Promise"), (_yes: i64, _no: i64): _s := salam_js_call(x, "send", body) end)
+        _quiet := salam_js_call(sent, "catch", (_e: i64): ret end)
+        status = salam_js_get_num(x, "status") as int
+        ret salam_js_get_str(x, "responseText")
+    end
+else:
+    func _post(url: str, body: str, status &: int): str:
+        mut headers := http.NewHeaders()
+        defer headers.Free()
+        headers.Put("Content-Type", "application/x-www-form-urlencoded")
+        headers.Put("Accept", "application/json")
+        response := http.PostWith(url, body, headers)
+        status = http.Status(response)
+        ret str.Clone(http.Body(response))
+    end
+end
+
 @en "AuthorizeURL"
 @fa "نشانی ورود"
 pub func AuthorizeURL(endpoint: str, client_id: str, redirect_uri: str, scope: str): Request throw:
@@ -301,17 +334,14 @@ pub func ExchangeCode(token_url: str, client_id: str, redirect_uri: str, code: s
     _append(body, "redirect_uri", redirect_uri)
     _append(body, "client_id", client_id)
     _append(body, "code_verifier", verifier)
-    mut headers := http.NewHeaders()
-    defer headers.Free()
-    headers.Put("Content-Type", "application/x-www-form-urlencoded")
-    headers.Put("Accept", "application/json")
-    response := http.PostWith(token_url, body, headers)
+    mut status := 0
+    text := _post(token_url, body, status)
+    defer mem.Free(text as void*)
     mem.Free(body as void*)
-    text := http.Body(response)
-    if not http.Ok(response):
+    if status < 200 or status >= 300:
         reason := json.Get(text, "error")
         if reason.Len() == 0:
-            throw _fail(ErrorKind.Unavailable, "oauth.token_failed", "the token endpoint answered " + str.FromInt(http.Status(response) as i64))
+            throw _fail(ErrorKind.Unavailable, "oauth.token_failed", "the token endpoint answered " + str.FromInt(status as i64))
         end
         throw _fail(ErrorKind.PermissionDenied, "oauth.token_refused", "the token endpoint refused: " + reason)
     end

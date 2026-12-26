@@ -83712,6 +83712,135 @@ mut ok := false
 ret HuffmanDecompressMax(p, n, 0, ok)
 end
 package compress
+import mem
+const _LZ4_SLOTS := 16384
+const _LZ4_MAX := 2147483640
+inline func _lz_at(p: void*, step: i64): void*:
+ret ((p as i64) + step) as void*
+end
+func _lz_word(p: u8*, at: int): u32:
+ret (p[at] as u32) | ((p[at + 1] as u32) << 8) | ((p[at + 2] as u32) << 16) | ((p[at + 3] as u32) << 24)
+end
+func _lz_extra(out &: ByteBuf, count: int):
+mut left := count
+until left >= 255:
+BufPush(out, 255)
+left -= 255
+end
+BufPush(out, left)
+end
+func _lz_emit(out &: ByteBuf, p: u8*, from: int, lits: int, offset: int, length: int):
+high := lits < 15 ? lits : 15
+mut low := 0
+if offset > 0: low = length - 4 < 15 ? length - 4 : 15 end
+BufPush(out, (high << 4) | low)
+if high == 15: _lz_extra(out, lits - 15) end
+if lits > 0: BufPushBytes(out, _lz_at(p as void*, from as i64), lits) end
+if offset == 0: ret end
+BufPush(out, offset & 255)
+BufPush(out, offset >> 8)
+if low == 15: _lz_extra(out, length - 19) end
+end
+@en "Lz4Compress"
+@fa "فشرده سازی ال زد چهار"
+pub func Lz4Compress(p: void*, n: int): ByteBuf:
+bp := p as u8*
+mut out := NewByteBufCap(n / 2 + 16)
+table := mem.MustAllocateZeroed((_LZ4_SLOTS * 4) as u64) as int*
+defer mem.Free(table as void*)
+mut at := 0
+mut pending := 0
+mut misses := 0
+until at + 12 < n:
+slot := ((((_lz_word(bp, at) as u64) * 2654435761) & 4294967295) >> 18) as int
+found := table[slot] - 1
+table[slot] = at + 1
+mut length := 0
+if found >= 0 and at - found < 65536:
+until at + length < n - 5 and bp[found + length] == bp[at + length]:
+length++
+end
+end
+if length >= 4:
+_lz_emit(out, bp, pending, at - pending, at - found, length)
+at += length
+pending = at
+misses = 0
+else:
+at += 1 + (misses >> 6)
+misses++
+end
+end
+_lz_emit(out, bp, pending, n - pending, 0, 0)
+ret out
+end
+@en "Lz4CompressBuf"
+@fa "فشرده سازی ال زد چهار بافر"
+pub func Lz4CompressBuf(b: ByteBuf): ByteBuf:
+ret Lz4Compress(b.data, b.len)
+end
+@en "Lz4Decompress"
+@fa "کدگشایی ال زد چهار"
+pub func Lz4Decompress(src: void*, n: int, size: int, ok &: bool): ByteBuf:
+ok = false
+p := src as u8*
+if size < 0: ret NewByteBuf() end
+if size as i64 > (n as i64) * 255 + 64: ret NewByteBuf() end
+if size >= _LZ4_MAX: ret NewByteBuf() end
+mut out := NewByteBufCap(size + 1)
+dst := out.data as u8*
+mut at := 0
+mut len := 0
+until at < n:
+token := p[at] as int
+at++
+mut lits := (token >> 4) as i64
+if lits == 15:
+mut more := true
+until more:
+if at >= n: ret out end
+lits += p[at] as i64
+more = p[at] == 255 as u8
+at++
+end
+end
+if lits > (n - at) as i64 or lits > (size - len) as i64: ret out end
+if lits > 0:
+mem.Copy(_lz_at(dst as void*, len as i64), _lz_at(p as void*, at as i64), lits as u64)
+end
+at += lits as int
+len += lits as int
+if at >= n: break end
+if at + 2 > n: ret out end
+offset := (p[at] as int) | ((p[at + 1] as int) << 8)
+at += 2
+mut count := ((token & 15) + 4) as i64
+if count == 19:
+mut more := true
+until more:
+if at >= n: ret out end
+count += p[at] as i64
+more = p[at] == 255 as u8
+at++
+end
+end
+if offset == 0 or offset > len or count > (size - len) as i64: ret out end
+from := len - offset
+repeat count as int in i:
+dst[len + i] = dst[from + i]
+end
+len += count as int
+end
+ok = len == size
+if ok: out.len = len end
+ret out
+end
+@en "Lz4DecompressBuf"
+@fa "کدگشایی ال زد چهار بافر"
+pub func Lz4DecompressBuf(b: ByteBuf, size: int, ok &: bool): ByteBuf:
+ret Lz4Decompress(b.data, b.len, size, ok)
+end
+package compress
 const _LZ_WINDOW := 4096
 const _LZ_MIN_MATCH := 3
 const _LZ_MAX_MATCH := 18
@@ -189427,6 +189556,11 @@ end
 end
 end
 func _read_page_head(r &: _Tr): _Page throw:
+page := try _read_head(r)
+if page.stored > r.n - r.pos: throw _short() end
+ret page
+end
+func _read_head(r &: _Tr): _Page throw:
 mut page := _Page {}
 mut id := 0
 mut kind := 0
@@ -189462,7 +189596,6 @@ end
 if r.bad or page.stored < 0 or page.raw < 0 or page.raw > 2147483647:
 throw _corrupt("bad page header")
 end
-if page.stored > r.n - r.pos: throw _short() end
 ret page
 end
 func _plain(n: _Node*, unsigned: bool, p: u8*, from: i64, stop: i64, k: int, out &: _Vals) throw:
@@ -189810,30 +189943,70 @@ base := c[0].vals.n
 try _values(n, c[0].unsigned, page.encoding, src, from, last, present, dict, c[0].vals)
 _spread(c, base, count, present)
 end
-func _pages(c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64) throw:
+func _open_page(
+f: _File*, chunk: _Chunk*, spot &: _Spot, r &: _Tr, first: bool, page &: _Page
+): compress.ByteBuf throw:
+dict := first and chunk[0].dict_at > 0
+mut taken := 0 as i64
+mut head := compress.ByteBuf {}
+defer compress.BufFree(head)
+spot.kind = dict ? _M_DICT_HEAD : _M_PAGE_HEAD
+head = try _unlock(f[0].crypt, spot, r.p, r.pos, r.n, taken)
+r.pos += taken
+mut own := _Tr { p = head.data as u8*, n = head.len as i64 }
+page = try _read_head(own)
+if page.stored > r.n - r.pos: throw _short() end
+if (page.kind == 2) != dict: throw _corrupt("bad dictionary") end
+if page.crc >= 0: try _check_sum(r.p, r.pos, page) end
+spot.kind = dict ? _M_DICT : _M_PAGE
+out := try _unlock(f[0].crypt, spot, r.p, r.pos, r.pos + page.stored, taken)
+r.pos += page.stored
+page.stored = out.len as i64
+page.crc = -1
+if not dict: spot.page++ end
+ret out
+end
+func _check_sum(p: u8*, at: i64, page &: _Page) throw:
+sum := compress.CRC32(_add(p as void*, at), page.stored as int)
+if sum as i64 != page.crc: throw _corrupt("a page checksum does not match") end
+end
+func _pages(
+f: _File*, c: _Col*, n: _Node*, chunk: _Chunk*, p: u8*, size: i64, whole: bool, spot &: _Spot
+) throw:
 mut dict := _Vals { kind = c[0].vals.kind }
 defer _vals_free(dict)
 mut seen := 0 as i64
 mut r := _Tr { p = p, n = size }
-until seen < chunk[0].values:
+until whole ? seen < chunk[0].values : r.pos < size:
 if r.pos >= size: throw _short() end
-mut page := try _read_page_head(r)
-at := r.pos
+mut page := _Page {}
+mut open := compress.ByteBuf {}
+defer compress.BufFree(open)
+mut src := p
+mut at := 0 as i64
+if chunk[0].locked:
+open = try _open_page(f, chunk, spot, r, r.pos == 0, page)
+src = open.data as u8*
+else:
+page = try _read_page_head(r)
+at = r.pos
 r.pos += page.stored
-if page.crc >= 0:
-sum := compress.CRC32(_add(p as void*, at), page.stored as int)
-if sum as i64 != page.crc: throw _corrupt("a page checksum does not match") end
+if page.crc >= 0: try _check_sum(p, at, page) end
 end
+stop := at + page.stored
 if page.kind == 2:
 if dict.n > 0 or page.count < 0 or page.count > 2147483647: throw _corrupt("bad dictionary") end
 if page.encoding != _E_PLAIN and page.encoding != _E_PLAIN_DICT:
 throw _corrupt("bad dictionary")
 end
 if chunk[0].codec == _C_NONE:
-try _plain(n, c[0].unsigned, p, at, r.pos, page.count as int, dict)
+try _plain(n, c[0].unsigned, src, at, stop, page.count as int, dict)
 else:
 mut body := try _unpack(
-chunk[0].codec, _add(p as void*, at) as u8*, page.stored as int, page.raw as int
+chunk[0].codec,
+_add(src as void*, at) as u8*,
+page.stored as int,
+page.raw as int
 )
 defer compress.BufFree(body)
 try _plain(
@@ -189852,15 +190025,14 @@ ErrorKind.Unsupported,
 "parquet.too_long"
 )
 end
-try _data_page(c, n, chunk[0].codec, page, p, at, dict)
+try _data_page(c, n, chunk[0].codec, page, src, at, dict)
 seen += page.count
 end
 end
 end
 func _read_chunk(f: _File*, c: _Col*, leaf: int, group: int) throw:
 n := _file_node(f, f[0].leaves[leaf])
-slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
-chunk := _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+chunk := _file_chunk(f, group, leaf)
 if chunk[0].outside:
 throw _fail(
 ErrorKind.Unsupported, "the column is stored in another file", "parquet.external"
@@ -189874,25 +190046,28 @@ if chunk[0].values == 0:
 if f[0].group_rows[group] != 0: throw _corrupt("the column has too few rows") end
 ret
 end
-mut at := chunk[0].data_at
-if chunk[0].dict_at > 0 and chunk[0].dict_at < at: at = chunk[0].dict_at end
+at := _chunk_start(chunk)
 size := chunk[0].stored
 if size <= 0 or at < 4 or at > f[0].size - size: throw _short() end
 buf := mem.MustAllocateZeroed((size + 1) as u64) as u8*
 defer mem.Free(buf as void*)
 try _read_at(f, at, buf as void*, size)
 base := c[0].vals.n
-try _pages(c, n, chunk, buf, size)
+mut spot := _Spot { group = group, column = leaf }
+try _pages(f, c, n, chunk, buf, size, true, spot)
+try _count_rows(c, base, f[0].group_rows[group])
+end
+func _count_rows(c: _Col*, base: int, want: i64) throw:
 mut rows := c[0].vals.n - base
 if c[0].max_rep > 0:
 reps := c[0].reps.data as u8*
-if reps[base] != 0 as u8: throw _corrupt("a row group starts inside a row") end
+if rows == 0 or reps[base] != 0 as u8: throw _corrupt("a row group starts inside a row") end
 rows = 0
 repeat base to c[0].vals.n - 1 in i:
 if reps[i] == 0 as u8: rows++ end
 end
 end
-if rows as i64 != f[0].group_rows[group]: throw _corrupt("the column has the wrong number of rows") end
+if rows as i64 != want: throw _corrupt("the column has the wrong number of rows") end
 c[0].rows += rows
 end
 func _list_def(f: _File*, leaf: int): int:
@@ -189904,7 +190079,7 @@ at = f[0].nodes[at].up
 end
 ret out
 end
-func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
+func _new_column(f: _File*, leaf: int): _Col*:
 at := f[0].leaves[leaf]
 n := _file_node(f, at)
 c := mem.MustAllocateZeroed(size(_Col)) as _Col*
@@ -189917,11 +190092,24 @@ c[0].utc = _utc_of(n)
 c[0].max_def = n[0].max_def
 c[0].max_rep = n[0].max_rep
 c[0].list_def = _list_def(f, at)
-if kind == Type.Float or kind == Type.Double or kind == Type.Float16:
-c[0].vals.kind = _K_DOUBLES
-else n[0].phys == _P_BYTES or n[0].phys == _P_FIXED:
-c[0].vals.kind = _K_BYTES
+c[0].vals.kind = _vals_kind(n)
+ret c
 end
+func _mark_rows(c: _Col*):
+if c[0].max_rep == 0: ret end
+c[0].starts = mem.MustAllocateZeroed(((c[0].rows as i64) * 4 + 4) as u64) as int*
+reps := c[0].reps.data as u8*
+mut row := 0
+repeat c[0].vals.n in i:
+if reps[i] == 0 as u8:
+c[0].starts[row] = i
+row++
+end
+end
+c[0].starts[row] = c[0].vals.n
+end
+func _load_column(f: _File*, leaf: int, group: int): _Col* throw:
+c := _new_column(f, leaf)
 try:
 if group >= 0:
 _read_chunk(f, c, leaf, group)
@@ -189934,18 +190122,7 @@ catch e:
 _col_free(c as void*)
 throw e
 end
-if c[0].max_rep > 0:
-c[0].starts = mem.MustAllocateZeroed(((c[0].rows as i64) * 4 + 4) as u64) as int*
-reps := c[0].reps.data as u8*
-mut row := 0
-repeat c[0].vals.n in i:
-if reps[i] == 0 as u8:
-c[0].starts[row] = i
-row++
-end
-end
-c[0].starts[row] = c[0].vals.n
-end
+_mark_rows(c)
 ret c
 end
 func _need_leaf(f: _File*, name: str): int throw:
@@ -189965,6 +190142,276 @@ ret _load_column(f, leaf, group)
 catch e:
 throw e.Wrap("parquet column").Wrap("parquet")
 end
+end
+package parquet
+import mem
+import str
+import tls
+import crypto
+import compress
+const _M_FOOTER := 0
+const _M_META := 1
+const _M_PAGE := 2
+const _M_DICT := 3
+const _M_PAGE_HEAD := 4
+const _M_DICT_HEAD := 5
+const _M_BOUNDS := 6
+const _M_PLACES := 7
+const _M_BLOOM_HEAD := 8
+const _M_BLOOM := 9
+const _LOCK_EXTRA := 28
+const _LOCK_FRAME := 32
+struct _Crypt:
+pub on: bool = false
+pub key: u8* = null
+pub size: int = 0
+pub ctr: bool = false
+pub prefix: compress.ByteBuf = compress.ByteBuf {}
+pub label: compress.ByteBuf = compress.ByteBuf {}
+pub asks: bool = false
+end
+struct _Spot:
+pub kind: int = 0
+pub group: int = 0
+pub column: int = 0
+pub page: int = 0
+end
+func _crypt_set(c &: _Crypt, key: Key): bool:
+if key.data == null or (key.size != 16 and key.size != 32): ret false end
+c.key = mem.MustAllocateZeroed(32 as u64) as u8*
+mem.Copy(c.key as void*, key.data, key.size as u64)
+c.size = key.size
+compress.BufPushBytes(c.prefix, key.prefix as void*, str.Len(key.prefix))
+c.on = true
+ret true
+end
+func _crypt_free(c &: _Crypt):
+if c.key != null:
+mem.Set(c.key as void*, 0, 32 as u64)
+mem.Free(c.key as void*)
+c.key = null
+end
+compress.BufFree(c.prefix)
+compress.BufFree(c.label)
+c.on = false
+end
+func _put_short(b &: compress.ByteBuf, v: int):
+compress.BufPush(b, v & 255)
+compress.BufPush(b, (v >> 8) & 255)
+end
+func _spot_name(c &: _Crypt, at &: _Spot): compress.ByteBuf:
+mut b := compress.NewByteBuf()
+compress.BufPushBuf(b, c.prefix)
+compress.BufPushBuf(b, c.label)
+compress.BufPush(b, at.kind)
+if at.kind == _M_FOOTER: ret b end
+_put_short(b, at.group)
+_put_short(b, at.column)
+if at.kind == _M_PAGE or at.kind == _M_PAGE_HEAD: _put_short(b, at.page) end
+ret b
+end
+func _lock(c &: _Crypt, at &: _Spot, p: void*, n: int): compress.ByteBuf:
+mut name := _spot_name(c, at)
+defer compress.BufFree(name)
+mut out := compress.NewByteBufCap(n + _LOCK_FRAME + 1)
+_put_le(out, (n + _LOCK_EXTRA) as i64, 4)
+crypto.RandomBytes(_add(out.data, 4), 12)
+_ := tls.AesGcmSealRaw(
+c.key as void*,
+c.size,
+_add(out.data, 4),
+name.data,
+name.len,
+n > 0 ? p : out.data,
+n,
+_add(out.data, 16)
+)
+out.len = n + _LOCK_FRAME
+ret out
+end
+func _wrong_key(): Error:
+ret _fail(
+ErrorKind.InvalidArgument, "the key is wrong or the file was changed", "parquet.key"
+)
+end
+func _unlock(c &: _Crypt, at &: _Spot, p: u8*, from: i64, stop: i64, taken &: i64): compress.ByteBuf throw:
+if from < 0 or stop - from < 4: throw _short() end
+size := _u32(p, from)
+plain := c.ctr and (at.kind == _M_PAGE or at.kind == _M_DICT)
+extra := plain ? 12 : _LOCK_EXTRA
+if size < extra as i64 or size > stop - from - 4 or size > 2147483000: throw _short() end
+taken = size + 4
+n := size as int - extra
+nonce := _add(p as void*, from + 4)
+body := _add(p as void*, from + 16)
+mut out := compress.NewByteBufCap(n + 17)
+if plain:
+iv := mem.MustAllocateZeroed(16 as u64) as u8*
+defer mem.Free(iv as void*)
+mem.Copy(iv as void*, nonce, 12 as u64)
+iv[15] = 1 as u8
+ctx := tls.AesCtrNew(c.key as void*, c.size)
+if n > 0: tls.AesCtrXor(ctx, iv as void*, body, out.data, n) end
+tls.AesCtrFree(ctx)
+out.len = n
+ret out
+end
+mut name := _spot_name(c, at)
+defer compress.BufFree(name)
+if not tls.AesGcmOpenRaw(
+c.key as void*, c.size, nonce, name.data, name.len, body, n + 16, out.data
+):
+compress.BufFree(out)
+throw _wrong_key()
+end
+out.len = n
+ret out
+end
+func _read_way(r &: _Tr, kind: int, c &: _Crypt):
+if kind != 12:
+r.bad = true
+ret
+end
+mut way := 0
+mut sub := 0
+until _tr_field(r, way, sub):
+if sub != 12 or way < 1 or way > 2:
+r.bad = true
+ret
+end
+c.ctr = way == 2
+mut id := 0
+mut part := 0
+until _tr_field(r, id, part):
+if id == 1 or id == 2:
+mut n := 0
+p := _tr_view(r, part, n)
+if r.bad: ret end
+if id == 2:
+compress.BufReset(c.label)
+compress.BufPushBytes(c.label, p as void*, n)
+else c.prefix.len == 0:
+compress.BufPushBytes(c.prefix, p as void*, n)
+else:
+mut same := n == c.prefix.len
+have := c.prefix.data as u8*
+repeat same ? n : 0 in i: if have[i] != p[i]: same = false end end
+if not same: c.asks = true end
+end
+else id == 3:
+if part == 1 and c.prefix.len == 0: c.asks = true end
+else:
+_tr_skip(r, part, 0)
+end
+end
+end
+end
+func _need_prefix(c &: _Crypt) throw:
+if c.asks:
+throw _fail(
+ErrorKind.InvalidArgument, "the file needs its own key prefix", "parquet.prefix"
+)
+end
+end
+func _open_footer(c &: _Crypt, p: u8*, n: i64): compress.ByteBuf throw:
+mut r := _Tr { p = p, n = n }
+mut id := 0
+mut kind := 0
+until _tr_field(r, id, kind):
+if id == 1: _read_way(r, kind, c) else:
+_tr_skip(r, kind, 0)
+end
+end
+if r.bad: throw _corrupt("the footer is damaged") end
+try _need_prefix(c)
+mut taken := 0 as i64
+mut at := _Spot {}
+ret try _unlock(c, at, p, r.pos, n, taken)
+end
+func _check_footer(c &: _Crypt, p: u8*, n: i64) throw:
+size := n as int - _LOCK_EXTRA
+mut r := _Tr { p = p, n = n }
+mut id := 0
+mut kind := 0
+mut found := false
+until _tr_field(r, id, kind):
+if id == 8:
+_read_way(r, kind, c)
+found = true
+else:
+_tr_skip(r, kind, 0)
+end
+end
+if r.bad: throw _corrupt("the footer is damaged") end
+if not found:
+throw _fail(ErrorKind.InvalidArgument, "the file is not encrypted", "parquet.plain")
+end
+if r.pos > size as i64: throw _short() end
+try _need_prefix(c)
+mut at := _Spot {}
+mut name := _spot_name(c, at)
+defer compress.BufFree(name)
+out := mem.MustAllocate((n + 1) as u64) as u8*
+defer mem.Free(out as void*)
+_ := tls.AesGcmSealRaw(
+c.key as void*,
+c.size,
+_add(p as void*, size as i64),
+name.data,
+name.len,
+p as void*,
+size,
+out as void*
+)
+mut diff := 0
+repeat 16 in i:
+diff |= (out[size + i] as int) ^ (p[size + 12 + i] as int)
+end
+if diff != 0: throw _wrong_key() end
+end
+func _set_key(w: _Writer*, key: Key):
+if w[0].failed: ret end
+if w[0].sealed or w[0].done or w[0].crypt.on:
+_wrong(w, str.Clone("the key must be set once, before the first row"))
+ret
+end
+if not _crypt_set(w[0].crypt, key):
+_wrong(w, str.Clone("the key must have 16 or 32 bytes"))
+ret
+end
+raw := mem.MustAllocateZeroed(16 as u64)
+defer mem.Free(raw)
+crypto.RandomBytes(raw, 16)
+compress.BufPushBytes(w[0].crypt.label, raw, 16)
+end
+func _put_locked(w: _Writer*, kind: int, group: int, column: int, b &: compress.ByteBuf): int:
+if not w[0].crypt.on:
+_put(w, b.data, b.len)
+ret b.len
+end
+mut at := _Spot {
+kind = kind,
+group = group,
+column = column,
+page = w[0].page
+}
+mut out := _lock(w[0].crypt, at, b.data, b.len)
+size := out.len
+_put(w, out.data, size)
+compress.BufFree(out)
+ret size
+end
+func _put_way(w: _Writer*):
+mut t := _Tw {}
+was := _tw_open(t, 1)
+way := _tw_open(t, 1)
+_tw_bytes(t, 2, w[0].crypt.label.data, w[0].crypt.label.len)
+if w[0].crypt.prefix.len > 0: _tw_bool(t, 3, true) end
+_tw_close(t, way)
+_tw_close(t, was)
+compress.BufPush(t.buf, 0)
+_put(w, t.buf.data, t.buf.len)
+compress.BufFree(t.buf)
 end
 package parquet
 import mem
@@ -190177,57 +190624,6 @@ nanos := _i64(p, at) as u64
 days := (_i32(p, at + 8) - 2440588) as u64
 ret (days * (86400000000000 as u64) + nanos) as i64
 end
-func _lz4_block(p: u8*, n: int, size: int, ok &: bool): compress.ByteBuf:
-ok = false
-if size as i64 > (n as i64) * 255 + 64: ret compress.NewByteBuf() end
-mut out := compress.NewByteBufCap(size + 1)
-dst := out.data as u8*
-mut at := 0
-mut len := 0
-until at < n:
-token := p[at] as int
-at++
-mut lits := (token >> 4) as i64
-if lits == 15:
-mut more := true
-until more:
-if at >= n: ret out end
-lits += p[at] as i64
-more = p[at] == 255 as u8
-at++
-end
-end
-if lits > (n - at) as i64 or lits > (size - len) as i64: ret out end
-if lits > 0:
-mem.Copy(_add(dst as void*, len as i64), _add(p as void*, at as i64), lits as u64)
-end
-at += lits as int
-len += lits as int
-if at >= n: break end
-if at + 2 > n: ret out end
-offset := (p[at] as int) | ((p[at + 1] as int) << 8)
-at += 2
-mut count := ((token & 15) + 4) as i64
-if count == 19:
-mut more := true
-until more:
-if at >= n: ret out end
-count += p[at] as i64
-more = p[at] == 255 as u8
-at++
-end
-end
-if offset == 0 or offset > len or count > (size - len) as i64: ret out end
-from := len - offset
-repeat count as int in i:
-dst[len + i] = dst[from + i]
-end
-len += count as int
-end
-out.len = len
-ok = len == size
-ret out
-end
 func _be32(p: u8*, at: int): i64:
 ret ((p[at] as i64) << 24) | ((p[at + 1] as i64) << 16) | ((p[at + 2] as i64) << 8) | (p[at + 3] as i64)
 end
@@ -190242,7 +190638,9 @@ at += 8
 if have > (n - at) as i64 or want > (size - out.len) as i64:
 ok = false
 else:
-mut part := _lz4_block(_add(p as void*, at as i64) as u8*, have as int, want as int, ok)
+mut part := compress.Lz4Decompress(
+_add(p as void*, at as i64), have as int, want as int, ok
+)
 compress.BufPushBuf(out, part)
 compress.BufFree(part)
 at += have as int
@@ -190250,7 +190648,7 @@ end
 end
 if ok and at == n and out.len == size: ret out end
 compress.BufFree(out)
-ret _lz4_block(p, n, size, ok)
+ret compress.Lz4Decompress(p as void*, n, size, ok)
 end
 func _unpack(codec: int, p: u8*, n: int, size: int): compress.ByteBuf throw:
 if size == 0: ret compress.NewByteBuf() end
@@ -190278,7 +190676,7 @@ out = _lz4_framed(p, n, size, ok)
 break
 end
 _C_LZ4_RAW:
-out = _lz4_block(p, n, size, ok)
+out = compress.Lz4Decompress(p as void*, n, size, ok)
 break
 end
 else:
@@ -190547,6 +190945,33 @@ codes[i] = table[slot] - 1
 end
 ret found
 end
+func _to_half(v: f64): int:
+if math.IsNaN(v): ret 32256 end
+minus := v < 0.0 or (v == 0.0 and 1.0 / v < 0.0)
+sign := minus ? 32768 : 0
+x := minus ? -v : v
+if x >= 65520.0: ret sign | 31744 end
+if x == 0.0: ret sign end
+mut power := 15
+mut scale := 1.0
+until x >= scale * 2.0:
+scale *= 2.0
+power++
+end
+until x < scale and power > 1:
+scale /= 2.0
+power--
+end
+exact := x / scale * 1024.0
+mut whole := exact as int
+rest := exact - (whole as f64)
+if rest > 0.5 or (rest == 0.5 and whole % 2 == 1): whole++ end
+ret sign | ((power - 1) * 1024 + whole)
+end
+func _half_at(v &: _Vals, i: int): f64:
+at := v.offs[i]
+ret _half((v.buf[at] as int) | ((v.buf[at + 1] as int) << 8))
+end
 func _less(kind: Type, v &: _Vals, a: int, b: int): bool:
 if v.kind == _K_DOUBLES:
 d := v.Doubles()
@@ -190556,6 +190981,7 @@ if v.kind == _K_WORDS:
 if kind == Type.UInt64: ret (v.words[a] as u64) < (v.words[b] as u64) end
 ret v.words[a] < v.words[b]
 end
+if kind == Type.Float16: ret _half_at(v, a) < _half_at(v, b) end
 x := v.offs[a]
 y := v.offs[b]
 n := v.offs[a + 1] - x
@@ -190570,18 +190996,230 @@ i++
 end
 ret n < m
 end
-func _range(kind: Type, v &: _Vals, low &: int, high &: int): bool:
+func _range(kind: Type, v &: _Vals, from: int, stop: int, low &: int, high &: int): bool:
 low = -1
 high = -1
-repeat v.n in i:
+repeat from to stop - 1 in i:
 if v.kind == _K_DOUBLES:
 x := v.Doubles()[i]
 if math.IsNaN(x): continue end
+else kind == Type.Float16:
+if math.IsNaN(_half_at(v, i)): continue end
 end
 if low < 0 or _less(kind, v, i, low): low = i end
 if high < 0 or _less(kind, v, high, i): high = i end
 end
 ret low >= 0
+end
+package parquet
+import mem
+import compress
+const _BLOOM_SALT := [
+1203114875, 1150766481, 2284105051, 2729912477, 1884591559, 770785867, 2667333959, 1550580529
+]
+const _BLOOM_MAX := 134217728 as i64
+struct _WPages:
+pub count: int = 0
+pub rows: i64 = 0
+pub usable: bool = true
+pub rising: bool = true
+pub falling: bool = true
+pub last_low: int = -1
+pub last_high: int = -1
+pub low: int = -1
+pub high: int = -1
+pub places: _Tw = _Tw {}
+pub flags: compress.ByteBuf = compress.ByteBuf {}
+pub lows: compress.ByteBuf = compress.ByteBuf {}
+pub highs: compress.ByteBuf = compress.ByteBuf {}
+pub nulls: compress.ByteBuf = compress.ByteBuf {}
+end
+func _pages_free(g &: _WPages):
+compress.BufFree(g.places.buf)
+compress.BufFree(g.flags)
+compress.BufFree(g.lows)
+compress.BufFree(g.highs)
+compress.BufFree(g.nulls)
+end
+func _note_place(g &: _WPages, at: i64, stored: i64, rows: i64):
+g.places.last = 0
+_tw_i64(g.places, 1, at)
+_tw_i32(g.places, 2, stored)
+_tw_i64(g.places, 3, g.rows)
+compress.BufPush(g.places.buf, 0)
+g.count++
+g.rows += rows
+end
+func _note_bound(b &: compress.ByteBuf, c: _WCol*, i: int, low: bool): bool:
+mut cell := compress.ByteBuf {}
+defer compress.BufFree(cell)
+_put_bound(cell, c, i, low)
+if cell.len > _RANGE_BYTES: ret false end
+_put_uvar(b, cell.len as u64)
+compress.BufPushBytes(b, cell.data, cell.len)
+ret true
+end
+func _note_values(g &: _WPages, c: _WCol*, from: int, stop: int, nulls: int):
+_put_zigzag(g.nulls, nulls as i64)
+compress.BufPush(g.flags, from == stop ? 1 : 2)
+if from == stop:
+compress.BufPush(g.lows, 0)
+compress.BufPush(g.highs, 0)
+ret
+end
+mut low := 0
+mut high := 0
+kind := c[0].field.kind
+if not _range(kind, c[0].vals, from, stop, low, high):
+g.usable = false
+ret
+end
+if g.low < 0 or _less(kind, c[0].vals, low, g.low): g.low = low end
+if g.high < 0 or _less(kind, c[0].vals, g.high, high): g.high = high end
+if g.last_low >= 0:
+if _less(kind, c[0].vals, low, g.last_low) or _less(kind, c[0].vals, high, g.last_high):
+g.rising = false
+end
+if _less(kind, c[0].vals, g.last_low, low) or _less(kind, c[0].vals, g.last_high, high):
+g.falling = false
+end
+end
+g.last_low = low
+g.last_high = high
+if g.usable:
+g.usable = _note_bound(g.lows, c, low, true) and _note_bound(g.highs, c, high, false)
+end
+end
+func _close_pages(g &: _WPages, k: _WChunk*):
+k[0].pages = g.count
+mut t := _Tw {}
+_tw_list(t, 1, 12, g.count)
+compress.BufPushBuf(t.buf, g.places.buf)
+compress.BufPush(t.buf, 0)
+k[0].places = t.buf
+if not g.usable: ret end
+mut x := _Tw {}
+_tw_list(x, 1, 1, g.count)
+compress.BufPushBuf(x.buf, g.flags)
+_tw_list(x, 2, 8, g.count)
+compress.BufPushBuf(x.buf, g.lows)
+_tw_list(x, 3, 8, g.count)
+compress.BufPushBuf(x.buf, g.highs)
+_tw_i32(x, 4, (g.rising ? 1 : (g.falling ? 2 : 0)) as i64)
+_tw_list(x, 5, 6, g.count)
+compress.BufPushBuf(x.buf, g.nulls)
+compress.BufPush(x.buf, 0)
+k[0].bounds = x.buf
+end
+func _drop_index(w: _Writer*, group: int):
+mut most := 0
+repeat w[0].ncols in i:
+pages := _wchunk(w, group, i)[0].pages
+if pages > most: most = pages end
+end
+if most > 1: ret end
+repeat w[0].ncols in i:
+k := _wchunk(w, group, i)
+compress.BufFree(k[0].places)
+compress.BufFree(k[0].bounds)
+end
+end
+func _write_index(w: _Writer*):
+repeat w[0].groups in g:
+repeat w[0].ncols in i:
+k := _wchunk(w, g, i)
+if k[0].bounds.len == 0: continue end
+k[0].bounds_at = w[0].at
+k[0].bounds_len = _put_locked(w, _M_BOUNDS, g, i, k[0].bounds)
+end
+end
+repeat w[0].groups in g:
+repeat w[0].ncols in i:
+k := _wchunk(w, g, i)
+if k[0].places.len == 0: continue end
+k[0].places_at = w[0].at
+k[0].places_len = _put_locked(w, _M_PLACES, g, i, k[0].places)
+end
+end
+end
+func _tw_index(t &: _Tw, k: _WChunk*):
+if k[0].places.len > 0:
+_tw_i64(t, 4, k[0].places_at)
+_tw_i32(t, 5, k[0].places_len as i64)
+end
+if k[0].bounds.len > 0:
+_tw_i64(t, 6, k[0].bounds_at)
+_tw_i32(t, 7, k[0].bounds_len as i64)
+end
+end
+func _bloom_block(hash: u64, blocks: i64): i64:
+ret (((hash >> 32) * (blocks as u64)) >> 32) as i64
+end
+func _bloom_bit(hash: u64, word: int): int:
+ret ((((hash & 4294967295) * (_BLOOM_SALT[word] as u64)) & 4294967295) >> 27) as int
+end
+func _bloom_hash(phys: int, v &: _Vals, i: int): u64:
+switch phys:
+_P_BYTES, _P_FIXED:
+at := v.offs[i]
+ret compress.XXH64(_add(v.buf as void*, at), (v.offs[i + 1] - at) as int, 0)
+end
+_P_INT64, _P_DOUBLE: ret compress.XXH64(_add(v.words as void*, (i as i64) * 8), 8, 0) end
+end
+mut cell := compress.ByteBuf {}
+_put_plain(cell, phys, 4, v, i, 1)
+out := compress.XXH64(cell.data, cell.len, 0)
+compress.BufFree(cell)
+ret out
+end
+func _make_bloom(c: _WCol*, distinct: int): compress.ByteBuf:
+need := (distinct as i64) * 21 / 16
+mut size := 32 as i64
+until size < need and size < _BLOOM_MAX: size *= 2 end
+mut out := compress.NewByteBufCap(size as int + 1)
+mem.Set(out.data, 0, size as u64)
+out.len = size as int
+bits := out.data as u8*
+repeat c[0].vals.n in i:
+hash := _bloom_hash(c[0].phys, c[0].vals, i)
+block := _bloom_block(hash, size / 32) * 32
+repeat 8 in word:
+bit := _bloom_bit(hash, word)
+at := block + ((word * 4 + bit / 8) as i64)
+bits[at] = ((bits[at] as int) | (1 << (bit % 8))) as u8
+end
+end
+ret out
+end
+func _write_blooms(w: _Writer*, group: int):
+repeat w[0].ncols in i:
+k := _wchunk(w, group, i)
+if k[0].bloom.len == 0: continue end
+mut t := _Tw {}
+_tw_i32(t, 1, k[0].bloom.len as i64)
+repeat 3 in part:
+was := _tw_open(t, 2 + part)
+choice := _tw_open(t, 1)
+_tw_close(t, choice)
+_tw_close(t, was)
+end
+compress.BufPush(t.buf, 0)
+k[0].bloom_at = w[0].at
+_ := _put_locked(w, _M_BLOOM_HEAD, group, i, t.buf)
+_ := _put_locked(w, _M_BLOOM, group, i, k[0].bloom)
+k[0].bloom_len = (w[0].at - k[0].bloom_at) as int
+compress.BufFree(t.buf)
+compress.BufFree(k[0].bloom)
+end
+end
+func _set_bloom(w: _Writer*, column: int):
+c := _leaf_at(w, column)
+if c == null: ret end
+if c[0].phys == _P_BOOL:
+_trouble(w, column, "cannot have a bloom filter")
+ret
+end
+c[0].bloom = true
 end
 package parquet
 import mem
@@ -190747,21 +191385,21 @@ high := last < base + rows ? last - base : rows
 if leaves > 0 and low < high:
 try:
 repeat leaves in i:
-j.cols[i] = _load_column(f, i, g) as void*
+j.cols[i] = _load_range(f, i, base + low, base + high, g, base) as void*
 end
 catch e:
 _drop_columns(j)
 throw e.Wrap("parquet")
 end
-mut row := low
-until row < high:
+mut row := 0 as i64
+until row < high - low:
 repeat leaves in i:
 c := j.cols[i] as _Col*
 flat := c[0].max_rep == 0
 j.at[i] = flat ? row as int : c[0].starts[row]
 j.stop[i] = flat ? row as int + 1 : c[0].starts[row + 1]
 end
-if base + row > from: str.BufAppend(j.b, ",\n") end
+if base + low + row > from: str.BufAppend(j.b, ",\n") end
 _emit_body(j, 0)
 row++
 end
@@ -190815,6 +191453,12 @@ pub min: u8* = null
 pub min_len: int = 0
 pub max: u8* = null
 pub max_len: int = 0
+pub places_at: i64 = 0
+pub places_len: i64 = 0
+pub bounds_at: i64 = 0
+pub bounds_len: i64 = 0
+pub bloom_at: i64 = 0
+pub locked: bool = false
 end
 struct _File:
 pub fp: void* = null
@@ -190833,6 +191477,8 @@ pub keys: Vector<str> = Vector {}
 pub texts: Vector<str> = Vector {}
 pub created: str = ""
 pub owns_created: bool = false
+pub crypt: _Crypt = _Crypt {}
+pub extra: Vector<compress.ByteBuf> = Vector {}
 end
 func _read_at(f: _File*, at: i64, dst: void*, n: i64) throw:
 if at < 0 or n < 0 or at > f[0].size - n: throw _short() end
@@ -191167,6 +191813,10 @@ end
 _read_stats(r, sub, c, legacy)
 break
 end
+14:
+c[0].bloom_at = _tr_int(r, sub)
+break
+end
 else: _tr_skip(r, sub, 0) end
 end
 end
@@ -191180,6 +191830,20 @@ end
 Type.Decimal: ret n[0].phys == _P_INT32 or n[0].phys == _P_INT64 end
 else: ret false end
 end
+end
+func _read_locked_meta(
+f: _File*, r &: _Tr, kind: int, group: int, leaf: int, legacy: bool
+) throw:
+mut n := 0
+p := _tr_view(r, kind, n)
+if r.bad: throw _corrupt("bad row group") end
+mut at := _Spot { kind = _M_META, group = group, column = leaf }
+mut taken := 0 as i64
+part := try _unlock(f[0].crypt, at, p, 0, n as i64, taken)
+f[0].extra.Push(part)
+mut own := _Tr { p = part.data as u8*, n = part.len as i64 }
+_read_chunk_meta(own, 12, _file_chunk(f, group, leaf), legacy)
+if own.bad: throw _corrupt("bad row group") end
 end
 func _read_group(f: _File*, r &: _Tr, group: int) throw:
 mut id := 0
@@ -191206,9 +191870,19 @@ c[0].outside = true
 _tr_skip(r, sub, 0)
 else part == 3:
 _read_chunk_meta(r, sub, c, legacy)
+else part == 4:
+c[0].places_at = _tr_int(r, sub)
+else part == 5:
+c[0].places_len = _tr_int(r, sub)
+else part == 6:
+c[0].bounds_at = _tr_int(r, sub)
+else part == 7:
+c[0].bounds_len = _tr_int(r, sub)
 else part == 8:
-c[0].ready = false
-_tr_skip(r, sub, 0)
+c[0].locked = true
+if _read_unit(r, sub) != 1 or not f[0].crypt.on: c[0].ready = false end
+else part == 9 and f[0].crypt.on and c[0].ready:
+try _read_locked_meta(f, r, sub, group, i, legacy)
 else:
 _tr_skip(r, sub, 0)
 end
@@ -191298,7 +191972,7 @@ rows += f[0].group_rows[g]
 end
 if rows != f[0].rows: throw _corrupt("the row counts do not match") end
 end
-func _load(f: _File*) throw:
+func _load(f: _File*, key: Key) throw:
 if f[0].size < 12: throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic") end
 tail := mem.MustAllocateZeroed(8 as u64) as u8*
 defer mem.Free(tail as void*)
@@ -191306,16 +191980,33 @@ try _read_at(f, 0, tail as void*, 4)
 head := _u32(tail, 0)
 try _read_at(f, f[0].size - 8, tail as void*, 8)
 magic := _u32(tail, 4)
-if magic == 1163018576:
-throw _fail(ErrorKind.Unsupported, "encrypted files are not supported", "parquet.encrypted")
+locked := magic == 1163018576
+keyed := key.size != 0 or key.data != null
+if locked and not keyed:
+throw _fail(
+ErrorKind.InvalidArgument,
+"the file is encrypted, open it with its key",
+"parquet.encrypted"
+)
 end
-if head != 827474256 or magic != 827474256:
+if head != magic or (magic != 827474256 and not locked):
 throw _fail(ErrorKind.Syntax, "not a Parquet file", "parquet.magic")
+end
+if keyed and not _crypt_set(f[0].crypt, key):
+throw _fail(ErrorKind.InvalidArgument, "the key must have 16 or 32 bytes", "parquet.key")
 end
 n := _u32(tail, 0)
 if n > f[0].size - 12 or n > _MAX_FOOTER as i64: throw _short() end
 f[0].footer = mem.MustAllocateZeroed((n + 1) as u64) as u8*
 try _read_at(f, f[0].size - 8 - n, f[0].footer as void*, n)
+if locked:
+part := try _open_footer(f[0].crypt, f[0].footer, n)
+mem.Free(f[0].footer as void*)
+f[0].footer = part.data as u8*
+try _read_footer(f, part.len)
+ret
+end
+if f[0].crypt.on: try _check_footer(f[0].crypt, f[0].footer, n) end
 try _read_footer(f, n as int)
 end
 func _file_free(f: _File*):
@@ -191341,6 +192032,12 @@ mem.Free(f[0].texts.Get(i) as void*)
 end
 f[0].keys.Free()
 f[0].texts.Free()
+repeat f[0].extra.Len() in i:
+mut part := f[0].extra.Get(i)
+compress.BufFree(part)
+end
+f[0].extra.Free()
+_crypt_free(f[0].crypt)
 if f[0].owns_created: mem.Free(f[0].created as void*) end
 mem.Free(f as void*)
 end
@@ -191349,7 +192046,7 @@ f := mem.MustAllocateZeroed(size(_File)) as _File*
 f[0] = _File {}
 ret f
 end
-func _open_file(path: str): _File* throw:
+func _open_file(path: str, key: Key): _File* throw:
 fp := compress.FileOpenRead(path)
 if fp == null:
 throw _fail(ErrorKind.NotFound, "cannot open file", "parquet.open").WithPath(path).Wrap(
@@ -191360,20 +192057,20 @@ f := _new_file()
 f[0].fp = fp
 f[0].size = compress.FileSize(fp)
 try:
-_load(f)
+_load(f, key)
 catch e:
 _file_free(f)
 throw e.WithPath(path).Wrap("parquet")
 end
 ret f
 end
-func _open_bytes(p: void*, n: int): _File* throw:
+func _open_bytes(p: void*, n: int, key: Key): _File* throw:
 f := _new_file()
 f[0].size = (n < 0 ? 0 : n) as i64
 f[0].mem = mem.MustAllocateZeroed((f[0].size + 1) as u64) as u8*
 if n > 0: mem.Copy(f[0].mem as void*, p, n as u64) end
 try:
-_load(f)
+_load(f, key)
 catch e:
 _file_free(f)
 throw e.Wrap("parquet")
@@ -191538,6 +192235,9 @@ Brotli
 @en "Zstd"
 @fa "زستد"
 Zstd
+@en "Lz4"
+@fa "ال‌زد۴"
+Lz4
 end
 @en "Encoding"
 @fa "کدگذاری"
@@ -191607,6 +192307,29 @@ pub stored: i64 = 0
 @en "raw"
 @fa "اندازه خام"
 pub raw: i64 = 0
+end
+@en "Span"
+@fa "بازه"
+pub struct Span:
+@en "first"
+@fa "نخست"
+pub first: i64 = 0
+@en "count"
+@fa "تعداد"
+pub count: i64 = 0
+end
+@en "Key"
+@fa "کلید"
+pub struct Key:
+@en "data"
+@fa "داده"
+pub data: void* = null
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "prefix"
+@fa "پیشوند"
+pub prefix: str = ""
 end
 @en "Column"
 @fa "ستون"
@@ -191779,6 +192502,16 @@ ErrorKind.InvalidArgument, "there is no row group " + group, "parquet.group"
 end
 ret Column { handle = try _read_column(this.handle as _File*, name, group) as void* }
 end
+@en "ReadRows"
+@fa "خواندن سطرها"
+pub func ReadRows(first: i64, count: i64, name: str): Column throw:
+ret Column { handle = try _read_rows(this.handle as _File*, name, first, count) as void* }
+end
+@en "Spans"
+@fa "بازه‌ها"
+pub func Spans(name: str, low: str = "", high: str = ""): Vector<Span> throw:
+ret try _spans(this.handle as _File*, name, low, high)
+end
 @en "Stats"
 @fa "آمار"
 pub func Stats(group: int, name: str): Stats throw:
@@ -191813,6 +192546,18 @@ end
 pub func SetEncoding(column: int, encoding: Encoding):
 _set_encoding(this.handle as _Writer*, column, encoding)
 end
+@en "SetBloom"
+@fa "تنظیم صافی بلوم"
+pub func SetBloom(column: int):
+if this.handle == null: ret end
+_set_bloom(this.handle as _Writer*, column)
+end
+@en "SetKey"
+@fa "تنظیم کلید"
+pub func SetKey(key: Key):
+if this.handle == null: ret end
+_set_key(this.handle as _Writer*, key)
+end
 @en "SetGroupRows"
 @fa "تنظیم سطرهای گروه"
 pub func SetGroupRows(rows: int):
@@ -191829,18 +192574,40 @@ w[0].texts.Push(str.Clone(value))
 end
 @en "Define"
 @fa "تعریف"
-pub func Define(field: Field): int:
-ret _define(this.handle as _Writer*, field)
+pub func Define(field: Field, parent: int = -1): int:
+ret _define(this.handle as _Writer*, field, parent)
 end
 @en "Column"
 @fa "ستون"
-pub func Column(name: str, kind: Type): int:
-ret _define(this.handle as _Writer*, Field { name = name, kind = kind })
+pub func Column(name: str, kind: Type, parent: int = -1): int:
+ret _define(this.handle as _Writer*, Field { name = name, kind = kind }, parent)
 end
 @en "Optional"
 @fa "اختیاری"
-pub func Optional(name: str, kind: Type): int:
-ret _define(this.handle as _Writer*, Field { name = name, kind = kind, nullable = true })
+pub func Optional(name: str, kind: Type, parent: int = -1): int:
+ret _define(
+this.handle as _Writer*, Field { name = name, kind = kind, nullable = true }, parent
+)
+end
+@en "Struct"
+@fa "ساختار"
+pub func Struct(name: str, nullable: bool = false, parent: int = -1): int:
+ret _add_node(this.handle as _Writer*, name, _S_STRUCT, nullable, parent)
+end
+@en "List"
+@fa "فهرست"
+pub func List(name: str, nullable: bool = false, parent: int = -1): int:
+ret _add_node(this.handle as _Writer*, name, _S_LIST, nullable, parent)
+end
+@en "Map"
+@fa "نگاشت"
+pub func Map(name: str, nullable: bool = false, parent: int = -1): int:
+ret _add_node(this.handle as _Writer*, name, _S_MAP, nullable, parent)
+end
+@en "AddJson"
+@fa "بیفزا جیسون"
+pub func AddJson(text: str):
+_add_json(this.handle as _Writer*, text)
 end
 @en "Add"
 @fa "بیفزا"
@@ -191933,13 +192700,13 @@ end
 end
 @en "Open"
 @fa "بازکردن"
-pub func Open(path: str): Reader throw:
-ret Reader { handle = try _open_file(path) as void* }
+pub func Open(path: str, key: Key = Key {}): Reader throw:
+ret Reader { handle = try _open_file(path, key) as void* }
 end
 @en "FromBytes"
 @fa "از بایت‌ها"
-pub func FromBytes(p: void*, n: int): Reader throw:
-ret Reader { handle = try _open_bytes(p, n) as void* }
+pub func FromBytes(p: void*, n: int, key: Key = Key {}): Reader throw:
+ret Reader { handle = try _open_bytes(p, n, key) as void* }
 end
 @en "Create"
 @fa "ایجاد"
@@ -192029,12 +192796,21 @@ if p[at] as int != c: ret false end
 at++
 ret true
 end
+func _scan_year(p: u8*, n: int, at &: int, out &: i64): bool:
+if not _scan_number(p, n, at, 4, out): ret false end
+until at < n and _digit(p[at]) >= 0:
+out = out * 10 + (_digit(p[at]) as i64)
+if out > 999999999: ret false end
+at++
+end
+ret true
+end
 func _scan_date(p: u8*, n: int, at &: int, days &: i64): bool:
 mut year := 0 as i64
 mut month := 0 as i64
 mut day := 0 as i64
 minus := _scan_char(p, n, at, 45)
-if not _scan_number(p, n, at, 4, year) or not _scan_char(p, n, at, 45): ret false end
+if not _scan_year(p, n, at, year) or not _scan_char(p, n, at, 45): ret false end
 if not _scan_number(p, n, at, 2, month) or not _scan_char(p, n, at, 45): ret false end
 if not _scan_number(p, n, at, 2, day): ret false end
 if minus: year = -year end
@@ -192092,29 +192868,1054 @@ if not _scan_char(p, n, at, 84) and not _scan_char(p, n, at, 32): ret false end
 if not _scan_clock(p, n, at, per, clock): ret false end
 if at < n and not _scan_char(p, n, at, 90): ret false end
 end
-if kind == Type.TimestampNanos and (days > 106750 or days < -106750): ret false end
-out = days * 86400 * per + clock
-ret at == n
+whole := (days as i128) * (86400 as i128) * (per as i128) + (clock as i128)
+out = whole as i64
+ret at == n and (out as i128) == whole
 end
 package parquet
 import mem
 import str
-func _bound_text(n: _Node*, p: u8*, size: int): str throw:
-mut v := _Vals {}
-defer _vals_free(v)
+import conv
+import math
+import compress
+struct _Places:
+pub n: int = 0
+pub at: i64* = null
+pub size: i64* = null
+pub row: i64* = null
+end
+struct _Bounds:
+pub n: int = 0
+pub empty: u8* = null
+pub low: _Vals = _Vals {}
+pub high: _Vals = _Vals {}
+end
+struct _Query:
+pub node: _Node* = null
+pub vals: _Vals = _Vals {}
+pub low: bool = false
+pub high: bool = false
+pub point: bool = false
+end
+func _places_free(g &: _Places):
+if g.at != null: mem.Free(g.at as void*) end
+if g.size != null: mem.Free(g.size as void*) end
+if g.row != null: mem.Free(g.row as void*) end
+end
+func _bounds_free(b &: _Bounds):
+if b.empty != null: mem.Free(b.empty as void*) end
+_vals_free(b.low)
+_vals_free(b.high)
+end
+func _file_chunk(f: _File*, group: int, leaf: int): _Chunk*:
+slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
+ret _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+end
+func _chunk_start(k: _Chunk*): i64:
+ret k[0].dict_at > 0 and k[0].dict_at < k[0].data_at ? k[0].dict_at : k[0].data_at
+end
+func _part(f: _File*, at: i64, n: i64): u8* throw:
+if n < 0 or at < 4 or at > f[0].size - n: throw _short() end
+out := mem.MustAllocateZeroed((n + 1) as u64) as u8*
+try:
+_read_at(f, at, out as void*, n)
+catch e:
+mem.Free(out as void*)
+throw e
+end
+ret out
+end
+func _index_part(f: _File*, k: _Chunk*, spot &: _Spot, at: i64, size: i64): compress.ByteBuf throw:
+p := try _part(f, at, size)
+if not k[0].locked: ret compress.ByteBuf { data = p as void*, len = size as int, cap = size as int + 1 } end
+defer mem.Free(p as void*)
+mut taken := 0 as i64
+ret try _unlock(f[0].crypt, spot, p, 0, size, taken)
+end
+func _read_place(r &: _Tr, g &: _Places, i: int):
+mut id := 0
+mut kind := 0
+until _tr_field(r, id, kind):
+switch id:
+1:
+g.at[i] = _tr_int(r, kind)
+break
+end
+2:
+g.size[i] = _tr_int(r, kind)
+break
+end
+3:
+g.row[i] = _tr_int(r, kind)
+break
+end
+else: _tr_skip(r, kind, 0) end
+end
+end
+end
+func _places_fit(g &: _Places, k: _Chunk*, rows: i64): bool:
+mut at := _chunk_start(k)
+stop := at + k[0].stored
+mut row := -1 as i64
+repeat g.n in i:
+if g.at[i] < at or g.size[i] <= 0 or g.at[i] > stop - g.size[i]: ret false end
+if g.row[i] <= row or (i == 0 and g.row[i] != 0): ret false end
+at = g.at[i] + g.size[i]
+row = g.row[i]
+end
+ret g.n > 0 and row < rows
+end
+func _load_places(f: _File*, k: _Chunk*, rows: i64, spot &: _Spot, g &: _Places): bool throw:
+if k[0].places_at <= 0 or k[0].places_len <= 0: ret false end
+spot.kind = _M_PLACES
+mut raw := try _index_part(f, k, spot, k[0].places_at, k[0].places_len)
+defer compress.BufFree(raw)
+mut r := _Tr { p = raw.data as u8*, n = raw.len as i64 }
+mut id := 0
+mut kind := 0
+until _tr_field(r, id, kind):
+if id == 1 and g.at == null:
+g.n = _tr_list(r, kind, 12)
+room := ((g.n + 1) as u64) * 8
+g.at = mem.MustAllocateZeroed(room) as i64*
+g.size = mem.MustAllocateZeroed(room) as i64*
+g.row = mem.MustAllocateZeroed(room) as i64*
+repeat g.n in i: _read_place(r, g, i) end
+else:
+_tr_skip(r, kind, 0)
+end
+end
+if r.bad or not _places_fit(g, k, rows): throw _corrupt("bad page index") end
+ret true
+end
+func _read_flags(r &: _Tr, kind: int, b &: _Bounds):
+bytes := r.pos < r.n ? (r.p[r.pos] as int) & 15 : 0
+count := _tr_list(r, kind, bytes == 2 ? 2 : 1)
+if count != b.n or b.empty != null: r.bad = true end
+if r.bad: ret end
+b.empty = mem.MustAllocateZeroed((count + 1) as u64) as u8*
+repeat count in i: b.empty[i] = (_tr_byte(r) == 1 ? 1 : 0) as u8 end
+end
+func _read_bounds(r &: _Tr, kind: int, n: _Node*, b &: _Bounds, out &: _Vals) throw:
+count := _tr_list(r, kind, 8)
+if count != b.n or b.empty == null or out.n > 0: r.bad = true end
+if r.bad: throw _corrupt("bad page index") end
+repeat count in i:
+mut size := 0
+p := _tr_view(r, 8, size)
+if r.bad: throw _corrupt("bad page index") end
+if b.empty[i] == 0 as u8:
+try _bound_value(n, p, size, out)
+else out.kind == _K_BYTES:
+_vals_bytes(out, null, 0)
+else:
+_vals_word(out, 0)
+end
+end
+end
+func _load_bounds(f: _File*, k: _Chunk*, n: _Node*, spot &: _Spot, b &: _Bounds): bool throw:
+if k[0].bounds_at <= 0 or k[0].bounds_len <= 0: ret false end
+spot.kind = _M_BOUNDS
+mut raw := try _index_part(f, k, spot, k[0].bounds_at, k[0].bounds_len)
+defer compress.BufFree(raw)
+mut r := _Tr { p = raw.data as u8*, n = raw.len as i64 }
+b.low.kind = _vals_kind(n)
+b.high.kind = b.low.kind
+mut id := 0
+mut kind := 0
+until _tr_field(r, id, kind):
+switch id:
+1:
+_read_flags(r, kind, b)
+break
+end
+2:
+try _read_bounds(r, kind, n, b, b.low)
+break
+end
+3:
+try _read_bounds(r, kind, n, b, b.high)
+break
+end
+else: _tr_skip(r, kind, 0) end
+end
+end
+if r.bad or b.low.n != b.n or b.high.n != b.n: throw _corrupt("bad page index") end
+ret true
+end
+func _load_rows(f: _File*, c: _Col*, leaf: int, group: int, low: i64, high: i64): i64 throw:
+k := _file_chunk(f, group, leaf)
+n := _file_node(f, f[0].leaves[leaf])
+rows := f[0].group_rows[group]
+whole := low <= 0 and high >= rows
+if whole or k[0].outside or not k[0].ready or k[0].phys != n[0].phys:
+try _read_chunk(f, c, leaf, group)
+ret 0
+end
+mut g := _Places {}
+defer _places_free(g)
+mut spot := _Spot { group = group, column = leaf }
+if not try _load_places(f, k, rows, spot, g):
+try _read_chunk(f, c, leaf, group)
+ret 0
+end
+mut first := 0
+until first + 1 < g.n and g.row[first + 1] <= low: first++ end
+mut stop := first + 1
+until stop < g.n and g.row[stop] < high: stop++ end
+start := _chunk_start(k)
+head := first == 0 ? 0 as i64 : g.at[0] - start
+from := first == 0 ? start : g.at[first]
+body := g.at[stop - 1] + g.size[stop - 1] - from
+if start < 4 or head < 0 or body <= 0 or head > f[0].size or body > f[0].size: throw _short() end
+buf := mem.MustAllocateZeroed((head + body + 1) as u64) as u8*
+defer mem.Free(buf as void*)
+try _read_at(f, start, buf as void*, head)
+try _read_at(f, from, _add(buf as void*, head), body)
+base := c[0].vals.n
+spot.page = first
+try _pages(f, c, n, k, buf, head + body, false, spot)
+last := stop < g.n ? g.row[stop] : rows
+try _count_rows(c, base, last - g.row[first])
+ret g.row[first]
+end
+func _cut(c: _Col*, from: int, stop: int):
+keep := stop - from
+if c[0].max_def > 0:
+defs := c[0].defs.data as u8*
+mut nulls := 0
+repeat keep in i:
+defs[i] = defs[from + i]
+if defs[i] as int != c[0].max_def: nulls++ end
+end
+c[0].defs.len = keep
+c[0].nulls = nulls
+end
+if c[0].max_rep > 0:
+reps := c[0].reps.data as u8*
+repeat keep in i: reps[i] = reps[from + i] end
+c[0].reps.len = keep
+end
+if c[0].vals.kind == _K_BYTES:
+if c[0].vals.offs != null:
+base := c[0].vals.offs[from]
+repeat keep + 1 in i: c[0].vals.offs[i] = c[0].vals.offs[from + i] - base end
+c[0].vals.len = c[0].vals.offs[keep]
+if c[0].vals.len > 0:
+mem.MemMove(
+c[0].vals.buf as void*, _add(c[0].vals.buf as void*, base), c[0].vals.len as u64
+)
+end
+end
+else:
+repeat keep in i: c[0].vals.words[i] = c[0].vals.words[from + i] end
+end
+c[0].vals.n = keep
+end
+func _keep_rows(c: _Col*, skip: i64, count: i64):
+if skip == 0 and count == c[0].rows as i64: ret end
+mut from := skip as int
+mut stop := (skip + count) as int
+if c[0].max_rep > 0:
+reps := c[0].reps.data as u8*
+mut row := -1 as i64
+from = c[0].vals.n
+stop = c[0].vals.n
+repeat c[0].vals.n in i:
+if reps[i] != 0 as u8: continue end
+row++
+if row == skip: from = i end
+if row == skip + count:
+stop = i
+break
+end
+end
+end
+_cut(c, from, stop)
+c[0].rows = count as int
+end
+func _load_range(
+f: _File*, leaf: int, first: i64, last: i64, group: int = 0, start: i64 = 0
+): _Col* throw:
+c := _new_column(f, leaf)
+mut base := start
+mut g := group
+mut skip := -1 as i64
+try:
+until g < f[0].groups and base < last:
+rows := f[0].group_rows[g]
+low := first > base ? first - base : 0
+high := last < base + rows ? last - base : rows
+if low < high:
+at := _load_rows(f, c, leaf, g, low, high)
+if skip < 0: skip = low - at end
+end
+base += rows
+g++
+end
+catch e:
+_col_free(c as void*)
+throw e
+end
+if skip >= 0: _keep_rows(c, skip, last - first) end
+_mark_rows(c)
+ret c
+end
+func _read_rows(f: _File*, name: str, first: i64, count: i64): _Col* throw:
+leaf := try _need_leaf(f, name)
+if first < 0 or count < 0:
+throw _fail(
+ErrorKind.InvalidArgument, "rows cannot be negative", "parquet.rows"
+).Wrap("parquet")
+end
+from := first > f[0].rows ? f[0].rows : first
+left := f[0].rows - from
+try:
+ret _load_range(f, leaf, from, from + (count > left ? left : count))
+catch e:
+throw e.Wrap("parquet column").Wrap("parquet")
+end
+end
+func _comparable(n: _Node*): bool:
+if n[0].phys == _P_INT96 or n[0].conv == 21: ret false end
+ret n[0].kind != Type.Decimal or n[0].phys != _P_BYTES
+end
+func _whole_number(text: str, out &: i64): bool:
+mut wide := 0 as i128
+if not _scan_decimal(text, 20, 0, wide): ret false end
+if wide > (18446744073709551615 as u64) as i128: ret false end
+if wide < (-9223372036854775807 as i128) - (1 as i128): ret false end
+out = wide as i64
+ret true
+end
+func _query_word(n: _Node*, text: str, out &: i64): bool:
+kind := n[0].kind
+if kind == Type.Bool:
+out = text == "true" ? 1 : 0
+ret text == "true" or text == "false"
+end
+if kind == Type.Decimal:
+mut v := 0 as i128
+if not _scan_decimal(text, 18, n[0].scale, v): ret false end
+out = v as i64
+ret true
+end
+if kind == Type.Date or _is_time(kind) or _is_stamp(kind): ret _scan_when(text, kind, out) end
+if not _whole_number(text, out): ret false end
+ret kind == Type.UInt64 or out >= 0 or str.IndexOf(text, "-") == 0
+end
+func _query_bytes(n: _Node*, text: str, out &: _Vals): bool:
+if n[0].kind != Type.Uuid and n[0].kind != Type.Decimal:
+_vals_bytes(out, text as void*, str.Len(text) as i64)
+ret true
+end
+raw := mem.MustAllocateZeroed((n[0].len + 16) as u64) as u8*
+defer mem.Free(raw as void*)
+if n[0].kind == Type.Uuid:
+if not _scan_uuid(text, raw): ret false end
+else:
+mut v := 0 as i128
+if not _scan_decimal(text, 38, n[0].scale, v): ret false end
+repeat n[0].len in i:
+raw[n[0].len - 1 - i] = ((v >> (i < 16 ? 8 * i : 127)) & (255 as i128)) as u8
+end
+if n[0].len < 16 and _signed_wide(raw, n[0].len) != v: ret false end
+end
+_vals_bytes(out, raw as void*, n[0].len as i64)
+ret true
+end
+func _signed_wide(p: u8*, n: int): i128:
+mut v := (p[0] >= 128 as u8 ? -1 : 0) as i128
+repeat n in i: v = (v << 8) | (p[i] as i128) end
+ret v
+end
+func _query_value(n: _Node*, text: str, out &: _Vals): bool:
+if out.kind == _K_BYTES: ret _query_bytes(n, text, out) end
+if out.kind == _K_WORDS:
+mut word := 0 as i64
+if not _query_word(n, text, word): ret false end
+_vals_word(out, word)
+ret true
+end
+mut v := 0.0
+try:
+v = conv.ParseFloat(text)
+catch e:
+e.Release()
+ret false
+end
+if math.IsNaN(v): ret false end
+if n[0].kind == Type.Float: v = (v as f32) as f64 end
+if n[0].kind == Type.Float16: v = _half(_to_half(v)) end
+_vals_double(out, v)
+ret true
+end
+func _query_side(n: _Node*, text: str, out &: _Vals): bool throw:
+if text == "":
+if out.kind == _K_BYTES: _vals_bytes(out, null, 0) else:
+_vals_word(out, 0)
+end
+ret false
+end
+if not _query_value(n, text, out):
+throw _fail(
+ErrorKind.InvalidArgument, "'" + text + "' does not fit the column", "parquet.value"
+).Wrap("parquet").OwnMessage()
+end
+ret true
+end
+func _outside(q &: _Query, low &: _Vals, high &: _Vals, i: int): bool:
+if low.kind == _K_DOUBLES:
+if math.IsNaN(low.Doubles()[i]) or math.IsNaN(high.Doubles()[i]): ret false end
+end
+kind := q.node[0].kind
+mut four := _Vals { kind = q.vals.kind }
+defer _vals_free(four)
+_copy_value(four, q.vals, 0)
+_copy_value(four, q.vals, 1)
+_copy_value(four, low, i)
+_copy_value(four, high, i)
+if q.high and _less(kind, four, 1, 2): ret true end
+ret q.low and _less(kind, four, 3, 0)
+end
+func _copy_value(out &: _Vals, v &: _Vals, i: int):
+if v.kind != _K_BYTES:
+_vals_word(out, v.words[i])
+ret
+end
+at := v.offs[i]
+_vals_bytes(out, _add(v.buf as void*, at), v.offs[i + 1] - at)
+end
+func _bloom_size(p: u8*, n: i64, head &: i64): i64:
+mut r := _Tr { p = p, n = n }
+mut id := 0
+mut kind := 0
+mut bytes := 0 as i64
+mut known := 0
+until _tr_field(r, id, kind):
+if id == 1:
+bytes = _tr_int(r, kind)
+else id >= 2 and id <= 4:
+if _read_unit(r, kind) == 1: known++ end
+else:
+_tr_skip(r, kind, 0)
+end
+end
+head = r.pos
+if r.bad or known != 3 or bytes < 32 or bytes % 32 != 0: ret 0 end
+ret bytes
+end
+func _locked_block(f: _File*, k: _Chunk*, spot &: _Spot, hash: u64): compress.ByteBuf throw:
+mut at := k[0].bloom_at
+mut head := compress.ByteBuf {}
+defer compress.BufFree(head)
+repeat 2 in step:
+spot.kind = step == 0 ? _M_BLOOM_HEAD : _M_BLOOM
+lead := try _part(f, at, 4)
+size := _u32(lead, 0) + 4
+mem.Free(lead as void*)
+if step == 0 and size > 4096: throw _corrupt("bad bloom filter") end
+mut part := try _index_part(f, k, spot, at, size)
+if step == 0:
+head = part
+at += size
+else:
+defer compress.BufFree(part)
+mut used := 0 as i64
+bytes := _bloom_size(head.data as u8*, head.len as i64, used)
+mut out := compress.ByteBuf {}
+if bytes == 0: ret out end
+if bytes != part.len as i64: throw _corrupt("bad bloom filter") end
+from := _bloom_block(hash, bytes / 32) * 32
+compress.BufPushBytes(out, _add(part.data, from), 32)
+ret out
+end
+end
+ret compress.ByteBuf {}
+end
+func _open_block(f: _File*, k: _Chunk*, hash: u64): compress.ByteBuf throw:
+room := f[0].size - k[0].bloom_at
+want := room > 256 ? 256 as i64 : room
+p := try _part(f, k[0].bloom_at, want)
+defer mem.Free(p as void*)
+mut head := 0 as i64
+bytes := _bloom_size(p, want, head)
+if bytes == 0: ret compress.ByteBuf {} end
+block := try _part(f, k[0].bloom_at + head + _bloom_block(hash, bytes / 32) * 32, 32)
+ret compress.ByteBuf { data = block as void*, len = 32, cap = 33 }
+end
+func _bloom_denies(f: _File*, k: _Chunk*, n: _Node*, spot &: _Spot, q &: _Query): bool throw:
+if not q.point or k[0].bloom_at <= 0 or n[0].phys == _P_BOOL: ret false end
+mut hash := 0 as u64
+if n[0].kind == Type.Float16:
+mut raw := _Vals { kind = _K_BYTES }
+defer _vals_free(raw)
+bits := _to_half(q.vals.Doubles()[0])
+if bits & 32767 == 0: ret false end
+cell := mem.MustAllocateZeroed(2 as u64) as u8*
+cell[0] = (bits & 255) as u8
+cell[1] = (bits >> 8) as u8
+_vals_bytes(raw, cell as void*, 2)
+mem.Free(cell as void*)
+hash = _bloom_hash(n[0].phys, raw, 0)
+else:
+if q.vals.kind == _K_DOUBLES:
+if q.vals.Doubles()[0] == 0.0: ret false end
+else n[0].phys == _P_INT32:
+v := q.vals.words[0]
+if v < -2147483648 or v > 4294967295: ret false end
+end
+hash = _bloom_hash(n[0].phys, q.vals, 0)
+end
+mut found := compress.ByteBuf {}
+defer compress.BufFree(found)
+if k[0].locked: found = try _locked_block(f, k, spot, hash) else:
+found = try _open_block(f, k, hash)
+end
+if found.len != 32: ret false end
+block := found.data as u8*
+repeat 8 in word:
+bit := _bloom_bit(hash, word)
+if ((block[word * 4 + bit / 8] as int) >> (bit % 8)) & 1 == 0: ret true end
+end
+ret false
+end
+func _stats_deny(k: _Chunk*, q &: _Query): bool:
+if k[0].nulls == k[0].values and k[0].values > 0: ret true end
+if k[0].min == null or k[0].max == null: ret false end
+mut low := _Vals { kind = q.vals.kind }
+defer _vals_free(low)
+mut high := _Vals { kind = q.vals.kind }
+defer _vals_free(high)
+try:
+_bound_value(q.node, k[0].min, k[0].min_len, low)
+_bound_value(q.node, k[0].max, k[0].max_len, high)
+catch e:
+e.Release()
+ret false
+end
+ret _outside(q, low, high, 0)
+end
+func _push_span(out &: Vector<Span>, first: i64, count: i64):
+if count <= 0: ret end
+n := out.Len()
+if n > 0:
+last := out.Get(n - 1)
+if last.first + last.count == first:
+out.Set(n - 1, Span { first = last.first, count = last.count + count })
+ret
+end
+end
+out.Push(Span { first = first, count = count })
+end
+func _group_spans(
+f: _File*, leaf: int, group: int, base: i64, q &: _Query, out &: Vector<Span>
+) throw:
+k := _file_chunk(f, group, leaf)
+rows := f[0].group_rows[group]
+if k[0].outside or not k[0].ready or k[0].phys != q.node[0].phys or not _comparable(q.node):
+_push_span(out, base, rows)
+ret
+end
+if _stats_deny(k, q): ret end
+mut spot := _Spot { group = group, column = leaf }
+if try _bloom_denies(f, k, q.node, spot, q): ret end
+mut g := _Places {}
+defer _places_free(g)
+mut b := _Bounds {}
+defer _bounds_free(b)
+mut paged := try _load_places(f, k, rows, spot, g)
+b.n = g.n
+if paged: paged = try _load_bounds(f, k, q.node, spot, b) end
+if not paged:
+_push_span(out, base, rows)
+ret
+end
+repeat g.n in i:
+if b.empty[i] != 0 as u8: continue end
+if _outside(q, b.low, b.high, i): continue end
+stop := i + 1 < g.n ? g.row[i + 1] : rows
+_push_span(out, base + g.row[i], stop - g.row[i])
+end
+end
+func _spans(f: _File*, name: str, low: str, high: str): Vector<Span> throw:
+leaf := try _need_leaf(f, name)
+mut out := Vector {} as Vector<Span>
+if low == "" and high == "":
+_push_span(out, 0, f[0].rows)
+ret out
+end
+n := _file_node(f, f[0].leaves[leaf])
+if not _comparable(n):
+_push_span(out, 0, f[0].rows)
+ret out
+end
+mut q := _Query { node = n }
+defer _vals_free(q.vals)
+q.vals.kind = _vals_kind(n)
+q.low = try _query_side(n, low, q.vals)
+q.high = try _query_side(n, high, q.vals)
+q.point = q.low and q.high and low == high
+mut base := 0 as i64
+try:
+repeat f[0].groups in g:
+_group_spans(f, leaf, g, base, q, out)
+base += f[0].group_rows[g]
+end
+catch e:
+out.Free()
+throw e.Wrap("parquet column").Wrap("parquet")
+end
+ret out
+end
+package parquet
+import mem
+import str
+import conv
+import compress
+import encoding
+struct _Js:
+pub p: u8* = null
+pub n: int = 0
+pub at: int = 0
+pub w: _Writer* = null
+end
+func _js_stop(j &: _Js, what: str):
+_wrong(j.w, "the JSON " + what + " at byte " + j.at)
+end
+func _js_peek(j &: _Js): int:
+until j.at < j.n:
+c := j.p[j.at] as int
+if c != 32 and c != 10 and c != 13 and c != 9: ret c end
+j.at++
+end
+ret 0
+end
+func _js_take(j &: _Js, want: int): bool:
+if _js_peek(j) != want: ret false end
+j.at++
+ret true
+end
+func _js_hex(j &: _Js): int:
+if j.at + 4 > j.n: ret -1 end
+mut v := 0
+repeat 4:
+c := j.p[j.at] as int
+mut d := -1
+if c >= 48 and c <= 57: d = c - 48 end
+if c >= 97 and c <= 102: d = c - 87 end
+if c >= 65 and c <= 70: d = c - 55 end
+if d < 0: ret -1 end
+v = v * 16 + d
+j.at++
+end
+ret v
+end
+func _js_utf8(b &: compress.ByteBuf, code: int):
+if code < 128:
+compress.BufPush(b, code)
+else code < 2048:
+compress.BufPush(b, 192 | (code >> 6))
+compress.BufPush(b, 128 | (code & 63))
+else code < 65536:
+compress.BufPush(b, 224 | (code >> 12))
+compress.BufPush(b, 128 | ((code >> 6) & 63))
+compress.BufPush(b, 128 | (code & 63))
+else:
+compress.BufPush(b, 240 | (code >> 18))
+compress.BufPush(b, 128 | ((code >> 12) & 63))
+compress.BufPush(b, 128 | ((code >> 6) & 63))
+compress.BufPush(b, 128 | (code & 63))
+end
+end
+func _js_escape(j &: _Js, b &: compress.ByteBuf): bool:
+if j.at >= j.n: ret false end
+c := j.p[j.at] as int
+j.at++
+switch c:
+34, 47, 92:
+compress.BufPush(b, c)
+ret true
+end
+98:
+compress.BufPush(b, 8)
+ret true
+end
+102:
+compress.BufPush(b, 12)
+ret true
+end
+110:
+compress.BufPush(b, 10)
+ret true
+end
+114:
+compress.BufPush(b, 13)
+ret true
+end
+116:
+compress.BufPush(b, 9)
+ret true
+end
+117: break end
+else: ret false end
+end
+mut code := _js_hex(j)
+if code >= 55296 and code < 56320:
+if j.at + 2 > j.n: ret false end
+if j.p[j.at] as int != 92 or j.p[j.at + 1] as int != 117: ret false end
+j.at += 2
+low := _js_hex(j)
+if low < 56320 or low > 57343: ret false end
+code = 65536 + ((code - 55296) << 10) + (low - 56320)
+else code >= 56320 and code < 57344:
+ret false
+end
+if code < 0: ret false end
+_js_utf8(b, code)
+ret true
+end
+func _js_string(j &: _Js, b &: compress.ByteBuf): bool:
+compress.BufReset(b)
+if not _js_take(j, 34):
+_js_stop(j, "needs a string")
+ret false
+end
+mut from := j.at
+until j.at < j.n:
+c := j.p[j.at] as int
+if c == 34 or c == 92:
+compress.BufPushBytes(b, _add(j.p as void*, from as i64), j.at - from)
+j.at++
+if c == 34: ret true end
+if not _js_escape(j, b):
+_js_stop(j, "has a bad escape")
+ret false
+end
+from = j.at
+else c < 32:
+_js_stop(j, "has a bad character")
+ret false
+else:
+j.at++
+end
+end
+_js_stop(j, "ends early")
+ret false
+end
+func _js_word(j &: _Js, word: str): bool:
+size := str.Len(word)
+if _js_peek(j) == 0 or j.at + size > j.n: ret false end
+letters := word as void* as u8*
+repeat size in i:
+if j.p[j.at + i] != letters[i]: ret false end
+end
+j.at += size
+ret true
+end
+func _js_digits(p: u8*, n: int, at &: int): bool:
+from := at
+until at < n and _digit(p[at]) >= 0: at++ end
+ret at > from
+end
+func _js_proper(b &: compress.ByteBuf): bool:
+p := b.data as u8*
+n := b.len
+mut at := 0
+_ := _scan_char(p, n, at, 45)
+from := at
+if not _js_digits(p, n, at): ret false end
+if p[from] as int == 48 and at > from + 1: ret false end
+if _scan_char(p, n, at, 46) and not _js_digits(p, n, at): ret false end
+if _scan_char(p, n, at, 101) or _scan_char(p, n, at, 69):
+if not _scan_char(p, n, at, 45): _ := _scan_char(p, n, at, 43) end
+if not _js_digits(p, n, at): ret false end
+end
+ret at == n
+end
+func _js_number(j &: _Js, b &: compress.ByteBuf): bool:
+compress.BufReset(b)
+_ := _js_peek(j)
+until j.at < j.n:
+c := j.p[j.at] as int
+digit := c >= 48 and c <= 57
+if not digit and c != 43 and c != 45 and c != 46 and c != 69 and c != 101: break end
+compress.BufPush(b, c)
+j.at++
+end
+good := _js_proper(b)
+if not good: _js_stop(j, "has something that is not a value") end
+ret good
+end
+func _js_text(b &: compress.ByteBuf): str:
+ret _copy_text(b.data, b.len as i64)
+end
+func _js_zero(b &: compress.ByteBuf): bool:
+p := b.data as u8*
+repeat b.len in i:
+if p[i] == 0 as u8: ret true end
+end
+ret false
+end
+func _js_bytes(w: _Writer*, node: int, b &: compress.ByteBuf):
+text := _js_text(b)
+defer mem.Free(text as void*)
+mut raw := compress.NewByteBufCap(b.len + 4)
+defer compress.BufFree(raw)
+try:
+raw.len = encoding.Base64DecodeBytes(text, raw.data, raw.cap)
+_add_raw(w, node, raw.data, raw.len)
+catch e:
+e.Release()
+_trouble(w, node, "needs Base64 text")
+end
+end
+func _js_figure(w: _Writer*, node: int, kind: Type, text: str):
+try:
+if kind == Type.Float16 or kind == Type.Float or kind == Type.Double:
+_add_double(w, node, conv.ParseFloat(text))
+else kind == Type.UInt64 and str.Len(text) > 18:
+mut wide := 0 as i128
+if _scan_decimal(
+text, 20, 0, wide
+) and wide >= (0 as i128) and (wide >> 64) == (0 as i128):
+c := _slot(w, node)
+if c != null:
+_vals_word(c[0].vals, wide as i64)
+_mark(c, c[0].max_def)
+end
+else:
+_wrong(w, "'" + text + "' is not a number that fits")
+end
+else:
+_add_long(w, node, conv.ParseInt(text))
+end
+catch e:
+e.Release()
+_wrong(w, "'" + text + "' is not a number that fits")
+end
+end
+func _js_scalar(w: _Writer*, node: int, b &: compress.ByteBuf, quoted: bool, key: bool):
+c := _leaf_at(w, node)
+if c == null: ret end
+kind := c[0].field.kind
+if kind == Type.String or kind == Type.Json:
+if quoted: _add_raw(w, node, b.data, b.len) else:
+_mismatch(w, c, "a number")
+end
+ret
+end
+if _js_zero(b):
+_trouble(w, node, "does not take a zero character")
+ret
+end
+if kind == Type.Bytes and quoted:
+_js_bytes(w, node, b)
+ret
+end
+text := _js_text(b)
+defer mem.Free(text as void*)
+number := c[0].vals.kind == _K_DOUBLES or kind == Type.Float16 or kind as int >= Type.Int8 as int and kind as int <= Type.UInt64 as int
+if number:
+if quoted and not key: _mismatch(w, c, "text") else:
+_js_figure(w, node, kind, text)
+end
+else kind == Type.Bool:
+if key and (text == "true" or text == "false"): _add_bool(w, node, text == "true") else:
+_mismatch(w, c, quoted ? "text" : "a number")
+end
+else kind == Type.Decimal or quoted:
+_add_text(w, node, text)
+else:
+_js_figure(w, node, kind, text)
+end
+end
+func _js_child(w: _Writer*, up: int, b &: compress.ByteBuf): int:
+repeat up + 1 to w[0].nnodes - 1 in i:
+if w[0].nodes[i].up != up: continue end
+if str.Len(w[0].nodes[i].name) != b.len: continue end
+name := w[0].nodes[i].name as void* as u8*
+cells := b.data as u8*
+mut same := 0
+until same < b.len and name[same] == cells[same]: same++ end
+if same == b.len: ret i end
+end
+ret -1
+end
+func _js_object(j &: _Js, node: int, b &: compress.ByteBuf):
+w := j.w
+if not _js_take(j, 123):
+_js_stop(j, "needs an object")
+ret
+end
+seen := mem.MustAllocateZeroed((w[0].nnodes + 1) as u64) as u8*
+defer mem.Free(seen as void*)
+mut more := not _js_take(j, 125)
+until more and not w[0].failed:
+if not _js_string(j, b): ret end
+child := _js_child(w, node, b)
+if child < 0:
+name := _js_text(b)
+_wrong(w, "there is no column '" + name + "'")
+mem.Free(name as void*)
+ret
+end
+if seen[child] != 0 as u8:
+_trouble(w, child, "is given twice")
+ret
+end
+seen[child] = 1
+if not _js_take(j, 58):
+_js_stop(j, "needs a colon")
+ret
+end
+_js_value(j, child, b)
+if w[0].failed: ret end
+more = _js_take(j, 44)
+if not more and not _js_take(j, 125): _js_stop(j, "needs a comma or a closing brace") end
+end
+repeat node + 1 to w[0].nnodes - 1 in i:
+if w[0].nodes[i].up == node and seen[i] == 0 as u8: _add_null(w, i) end
+end
+end
+func _js_map(j &: _Js, node: int, b &: compress.ByteBuf):
+w := j.w
+if not _js_take(j, 123):
+_js_stop(j, "needs an object")
+ret
+end
+mut key := -1
+mut value := -1
+repeat node + 1 to w[0].nnodes - 1 in i:
+if w[0].nodes[i].up == node:
+if key < 0: key = i else:
+value = i
+end
+end
+end
+_list_open(w, node)
+mut more := not _js_take(j, 125)
+until more and not w[0].failed:
+if not _js_string(j, b): ret end
+_js_scalar(w, key, b, true, true)
+if not _js_take(j, 58):
+_js_stop(j, "needs a colon")
+ret
+end
+_js_value(j, value, b)
+if w[0].failed: ret end
+more = _js_take(j, 44)
+if not more and not _js_take(j, 125): _js_stop(j, "needs a comma or a closing brace") end
+end
+_list_close(w, node)
+end
+func _js_list(j &: _Js, node: int, b &: compress.ByteBuf):
+w := j.w
+if not _js_take(j, 91):
+_js_stop(j, "needs an array")
+ret
+end
+items := w[0].nodes[node].shape == _S_ITEMS
+mut kid := node
+if not items:
+kid++
+until w[0].nodes[kid].up != node: kid++ end
+end
+_list_open(w, node)
+mut more := not _js_take(j, 93)
+until more and not w[0].failed:
+if items: _js_plain(j, node, b) else:
+_js_value(j, kid, b)
+end
+if w[0].failed: ret end
+more = _js_take(j, 44)
+if not more and not _js_take(j, 93): _js_stop(j, "needs a comma or a closing bracket") end
+end
+_list_close(w, node)
+end
+func _js_plain(j &: _Js, node: int, b &: compress.ByteBuf):
+head := _js_peek(j)
+switch head:
+34:
+if _js_string(j, b): _js_scalar(j.w, node, b, true, false) end
+ret
+end
+91, 123:
+_trouble(j.w, node, "takes one value, not an array or object")
+ret
+end
+110:
+if _js_word(j, "null"):
+_add_null(j.w, node)
+ret
+end
+break
+end
+116, 102:
+yes := _js_word(j, "true")
+if yes or _js_word(j, "false"):
+_add_bool(j.w, node, yes)
+ret
+end
+break
+end
+end
+if _js_number(j, b): _js_scalar(j.w, node, b, false, false) end
+end
+func _js_value(j &: _Js, node: int, b &: compress.ByteBuf):
+if _js_peek(j) == 110 and _js_word(j, "null"):
+_add_null(j.w, node)
+ret
+end
+switch j.w[0].nodes[node].shape:
+_S_STRUCT: _js_object(j, node, b) break end
+_S_MAP: _js_map(j, node, b) break end
+_S_LIST, _S_ITEMS: _js_list(j, node, b) break end
+else: _js_plain(j, node, b) end
+end
+end
+func _add_json(w: _Writer*, text: str):
+if w == null: ret end
+if w[0].failed: ret end
+if w[0].nnodes == 0:
+_wrong(w, str.Clone("define the columns before AddJson"))
+ret
+end
+if not _begin(w, 0): ret end
+mut j := _Js { p = text as void* as u8*, n = str.Len(text), w = w }
+mut b := compress.NewByteBuf()
+defer compress.BufFree(b)
+many := _js_take(j, 91)
+mut more := not many or not _js_take(j, 93)
+until more and not w[0].failed:
+_js_object(j, -1, b)
+more = many and _js_take(j, 44)
+if many and not more and not _js_take(j, 93): _js_stop(j, "needs a comma or a closing bracket") end
+end
+if _js_peek(j) != 0 or j.at < j.n: _js_stop(j, "has something after the end") end
+end
+package parquet
+import mem
+import str
+func _vals_kind(n: _Node*): int:
+kind := n[0].kind
+if kind == Type.Float or kind == Type.Double or kind == Type.Float16: ret _K_DOUBLES end
+ret n[0].phys == _P_BYTES or n[0].phys == _P_FIXED ? _K_BYTES : _K_WORDS
+end
+func _bound_value(n: _Node*, p: u8*, size: int, v &: _Vals) throw:
 kind := n[0].kind
 unsigned := kind == Type.UInt8 or kind == Type.UInt16 or kind == Type.UInt32
-if kind == Type.Float or kind == Type.Double or kind == Type.Float16:
-v.kind = _K_DOUBLES
-else n[0].phys == _P_BYTES or n[0].phys == _P_FIXED:
-v.kind = _K_BYTES
-end
 if n[0].phys == _P_BYTES:
 _vals_bytes(v, p as void*, size as i64)
 else:
 try _plain(n, unsigned, p, 0, size as i64, 1, v)
 end
-ret _text_of(kind, n[0].scale, _utc_of(n), v, 0)
+end
+func _bound_text(n: _Node*, p: u8*, size: int): str throw:
+mut v := _Vals { kind = _vals_kind(n) }
+defer _vals_free(v)
+try _bound_value(n, p, size, v)
+ret _text_of(n[0].kind, n[0].scale, _utc_of(n), v, 0)
 end
 func _stats(f: _File*, group: int, name: str): Stats throw:
 leaf := try _need_leaf(f, name)
@@ -192126,8 +193927,7 @@ ErrorKind.InvalidArgument, "there is no row group " + group, "parquet.group"
 ).OwnMessage()
 end
 n := _file_node(f, f[0].leaves[leaf])
-slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
-c := _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+c := _file_chunk(f, group, leaf)
 mut out := Stats {
 values = c[0].values,
 nulls = c[0].nulls,
@@ -192145,7 +193945,8 @@ high := _bound_text(n, c[0].max, c[0].max_len)
 mem.Free(out.max as void*)
 out.max = high
 out.has_range = true
-catch _e:
+catch e:
+e.Release()
 out.has_range = false
 end
 ret out
@@ -192643,6 +194444,10 @@ func _tw_i64(w &: _Tw, id: int, v: i64):
 _tw_field(w, id, 6)
 _put_zigzag(w.buf, v)
 end
+func _tw_i32_short(w &: _Tw, id: int, v: int):
+_tw_field(w, id, 4)
+_put_zigzag(w.buf, v as i64)
+end
 func _tw_bool(w &: _Tw, id: int, v: bool):
 _tw_field(w, id, v ? 1 : 2)
 end
@@ -192809,36 +194614,91 @@ const _PAGE_BYTES := 1048576 as i64
 const _DICT_LIMIT := 65536
 const _GROUP_BYTES := 134217728 as i64
 const _RANGE_BYTES := 256
+const _S_LEAF := 0
+const _S_STRUCT := 1
+const _S_LIST := 2
+const _S_MAP := 3
+const _S_ITEMS := 4
+struct _WNode:
+pub name: str = ""
+pub shape: int = 0
+pub up: int = -1
+pub nullable: bool = false
+pub kids: int = 0
+pub def: int = 0
+pub in_def: int = 0
+pub in_rep: int = 0
+pub rep: int = 0
+pub col: int = -1
+pub from: int = 0
+pub stop: int = 0
+end
 struct _WCol:
 pub field: Field = Field {}
+pub node: int = 0
 pub phys: int = 0
 pub len: int = 0
 pub max_def: int = 0
+pub max_rep: int = 0
 pub vals: _Vals = _Vals {}
 pub defs: compress.ByteBuf = compress.ByteBuf {}
 pub reps: compress.ByteBuf = compress.ByteBuf {}
-pub rows: int = 0
-pub open: bool = false
-pub items: int = 0
+pub open: int = 0
+pub counts: int* = null
 pub encoding: Encoding = Encoding.Auto
+pub bloom: bool = false
+end
+struct _WChunk:
+pub codec: int = 0
+pub encoding: int = 0
+pub dict: bool = false
+pub entries: i64 = 0
+pub start: i64 = 0
+pub data: i64 = 0
+pub raw: i64 = 0
+pub stored: i64 = 0
+pub nulls: i64 = 0
+pub ranged: bool = false
+pub low: compress.ByteBuf = compress.ByteBuf {}
+pub high: compress.ByteBuf = compress.ByteBuf {}
+pub pages: int = 0
+pub places: compress.ByteBuf = compress.ByteBuf {}
+pub places_at: i64 = 0
+pub places_len: int = 0
+pub bounds: compress.ByteBuf = compress.ByteBuf {}
+pub bounds_at: i64 = 0
+pub bounds_len: int = 0
+pub bloom: compress.ByteBuf = compress.ByteBuf {}
+pub bloom_at: i64 = 0
+pub bloom_len: int = 0
 end
 struct _Writer:
 pub sink: compress.FileSink = compress.FileSink {}
 pub to_file: bool = false
 pub out: compress.ByteBuf = compress.ByteBuf {}
 pub at: i64 = 0
+pub nodes: _WNode* = null
+pub nnodes: int = 0
 pub cols: _WCol* = null
 pub ncols: int = 0
+pub order: int* = null
+pub sealed: bool = false
 pub codec: int = _C_SNAPPY
 pub limit: int = 1048576
 pub keys: Vector<str> = Vector {}
 pub texts: Vector<str> = Vector {}
+pub heavy: bool = false
+pub dotted: bool = false
 pub failed: bool = false
 pub done: bool = false
 pub err: str = ""
 pub rows: i64 = 0
 pub groups: int = 0
-pub meta: _Tw = _Tw {}
+pub group_rows: i64* = null
+pub chunks: _WChunk* = null
+pub crypt: _Crypt = _Crypt {}
+pub column: int = 0
+pub page: int = 0
 end
 func _codec_id(codec: Codec): int:
 switch codec:
@@ -192847,6 +194707,7 @@ Codec.Snappy: ret _C_SNAPPY end
 Codec.Gzip: ret _C_GZIP end
 Codec.Brotli: ret _C_BROTLI end
 Codec.Zstd: ret _C_ZSTD end
+Codec.Lz4: ret _C_LZ4_RAW end
 end
 ret _C_NONE
 end
@@ -192856,6 +194717,7 @@ _C_SNAPPY: ret compress.SnappyCompress(b.data, b.len) end
 _C_GZIP: ret compress.GzipCompress(b.data, b.len) end
 _C_BROTLI: ret compress.BrotliCompress(b.data, b.len) end
 _C_ZSTD: ret compress.ZstdCompressOpts(b.data, b.len, 3, false) end
+_C_LZ4_RAW: ret compress.Lz4Compress(b.data, b.len) end
 end
 ret compress.BufClone(b)
 end
@@ -192869,6 +194731,13 @@ mem.Free(message as void*)
 end
 func _wcol(w: _Writer*, column: int): _WCol*:
 ret _add(w[0].cols as void*, (column as i64) * (size(_WCol) as i64)) as _WCol*
+end
+func _wnode(w: _Writer*, node: int): _WNode*:
+ret _add(w[0].nodes as void*, (node as i64) * (size(_WNode) as i64)) as _WNode*
+end
+func _wchunk(w: _Writer*, group: int, column: int): _WChunk*:
+at := (group as i64) * (w[0].ncols as i64) + (column as i64)
+ret _add(w[0].chunks as void*, at * (size(_WChunk) as i64)) as _WChunk*
 end
 func _alloc_writer(): _Writer*:
 w := mem.MustAllocateZeroed(size(_Writer)) as _Writer*
@@ -192888,11 +194757,7 @@ compress.BufPushBytes(w[0].out, p, n)
 end
 w[0].at += n as i64
 end
-func _new_writer(): _Writer*:
-w := _alloc_writer()
-_put(w, "PAR1" as void*, 4)
-ret w
-end
+func _new_writer(): _Writer*: ret _alloc_writer() end
 func _create(path: str): _Writer* throw:
 w := _alloc_writer()
 w[0].to_file = true
@@ -192903,28 +194768,43 @@ throw _fail(
 ErrorKind.Io, "cannot create file", "parquet.create"
 ).WithPath(path).Wrap("parquet")
 end
-_put(w, "PAR1" as void*, 4)
 ret w
 end
 func _writer_free(w: _Writer*):
 if w == null: ret end
 if w[0].to_file and w[0].sink.fp != null: _ := compress.SinkClose(w[0].sink) end
 compress.BufFree(w[0].out)
-compress.BufFree(w[0].meta.buf)
 repeat w[0].ncols in i:
 c := _wcol(w, i)
 mem.Free(c[0].field.name as void*)
 _vals_free(c[0].vals)
 compress.BufFree(c[0].defs)
 compress.BufFree(c[0].reps)
+if c[0].counts != null: mem.Free(c[0].counts as void*) end
 end
+repeat w[0].groups in g:
+repeat w[0].ncols in i:
+k := _wchunk(w, g, i)
+compress.BufFree(k[0].low)
+compress.BufFree(k[0].high)
+compress.BufFree(k[0].places)
+compress.BufFree(k[0].bounds)
+compress.BufFree(k[0].bloom)
+end
+end
+repeat w[0].nnodes in i: mem.Free(w[0].nodes[i].name as void*) end
 if w[0].cols != null: mem.Free(w[0].cols as void*) end
+if w[0].nodes != null: mem.Free(w[0].nodes as void*) end
+if w[0].order != null: mem.Free(w[0].order as void*) end
+if w[0].chunks != null: mem.Free(w[0].chunks as void*) end
+if w[0].group_rows != null: mem.Free(w[0].group_rows as void*) end
 repeat w[0].keys.Len() in i:
 mem.Free(w[0].keys.Get(i) as void*)
 mem.Free(w[0].texts.Get(i) as void*)
 end
 w[0].keys.Free()
 w[0].texts.Free()
+_crypt_free(w[0].crypt)
 mem.Free(w[0].err as void*)
 mem.Free(w as void*)
 end
@@ -192951,6 +194831,10 @@ Type.Uuid:
 len = 16
 ret _P_FIXED
 end
+Type.Float16:
+len = 2
+ret _P_FIXED
+end
 Type.Decimal:
 if field.precision <= 9: ret _P_INT32 end
 if field.precision <= 18: ret _P_INT64 end
@@ -192960,35 +194844,151 @@ end
 else: ret _P_INT64 end
 end
 end
-func _define(w: _Writer*, field: Field): int:
+func _path(w: _Writer*, node: int): str:
+mut out := str.Clone(w[0].nodes[node].name)
+mut at := w[0].nodes[node].up
+until at >= 0:
+joined := w[0].nodes[at].name + "." + out
+mem.Free(out as void*)
+out = joined
+at = w[0].nodes[at].up
+end
+ret out
+end
+func _trouble(w: _Writer*, node: int, what: str):
+path := _path(w, node)
+_wrong(w, "column '" + path + "' " + what)
+mem.Free(path as void*)
+end
+func _child_name(w: _Writer*, name: str, up: int): str:
+if up < 0: ret str.Clone(name) end
+switch w[0].nodes[up].shape:
+_S_LIST: ret str.Clone("element") end
+_S_MAP: ret str.Clone(w[0].nodes[up].kids == 0 ? "key" : "value") end
+else: ret str.Clone(name) end
+end
+end
+func _parent_error(w: _Writer*, up: int, shape: int, nullable: bool): str:
+if up >= w[0].nnodes: ret "there is no column " + up end
+kids := w[0].nodes[up].kids
+switch w[0].nodes[up].shape:
+_S_STRUCT: ret "" end
+_S_LIST: ret kids == 0 ? "" : str.Clone("a list has one kind of item") end
+_S_MAP:
+if kids == 0 and shape != _S_LEAF: ret str.Clone("a map key must be a plain column") end
+if kids == 0 and nullable: ret str.Clone("a map key cannot be null") end
+ret kids < 2 ? "" : str.Clone("a map has one key and one value")
+end
+else: ret str.Clone("only a struct, list or map can hold columns") end
+end
+end
+func _read_name(w: _Writer*, node: int): str:
+mut out := str.Clone("")
+mut at := node
+until at >= 0:
+up := w[0].nodes[at].up
+if up < 0 or w[0].nodes[up].shape != _S_LIST:
+joined := out == "" ? str.Clone(w[0].nodes[at].name) : w[0].nodes[at].name + "." + out
+mem.Free(out as void*)
+out = joined
+end
+at = up
+end
+ret out
+end
+func _holds(w: _Writer*, node: int): bool:
+ret w[0].nodes[node].shape == _S_LEAF or w[0].nodes[node].shape == _S_ITEMS
+end
+func _same_name(w: _Writer*, node: int): bool:
+mine := _read_name(w, node)
+defer mem.Free(mine as void*)
+if not str.Contains(mine, "."): ret false end
+repeat node in i:
+if not _holds(w, i) or w[0].nodes[i].up == w[0].nodes[node].up: continue end
+other := _read_name(w, i)
+same := other == mine
+mem.Free(other as void*)
+if same: ret true end
+end
+ret false
+end
+func _add_node(w: _Writer*, given: str, shape: int, nullable: bool, parent: int): int:
 if w == null: ret -1 end
-if w[0].groups > 0 or w[0].done:
+if w[0].sealed or w[0].done:
 _wrong(w, str.Clone("columns must be defined before the first row"))
 ret -1
 end
-if field.name == "":
+up := parent < 0 ? -1 : parent
+if up >= 0:
+problem := _parent_error(w, up, shape, nullable)
+if problem != "":
+_wrong(w, problem)
+ret -1
+end
+end
+name := _child_name(w, given, up)
+if name == "":
 _wrong(w, str.Clone("a column needs a name"))
+mem.Free(name as void*)
 ret -1
 end
-repeat w[0].ncols in i:
-old := _wcol(w, i)
-if old[0].rows > 0 or old[0].open:
-_wrong(w, str.Clone("columns must be defined before the first row"))
+mut depth := 0
+mut above := up
+until above >= 0:
+above = w[0].nodes[above].up
+depth++
+end
+if depth > 24:
+_wrong(w, str.Clone("the columns are nested too deep"))
+mem.Free(name as void*)
 ret -1
 end
-if old[0].field.name == field.name:
-_wrong(w, "there are two columns named '" + field.name + "'")
+repeat w[0].nnodes in i:
+if w[0].nodes[i].up == up and w[0].nodes[i].name == name:
+_wrong(w, "there are two columns named '" + name + "'")
+mem.Free(name as void*)
 ret -1
 end
 end
+at := w[0].nnodes
+w[0].nodes = mem.MustReallocate(
+w[0].nodes as void*, ((at + 1) as u64) * (size(_WNode) as u64)
+) as _WNode*
+n := _wnode(w, at)
+mem.Set(n as void*, 0, size(_WNode) as u64)
+n[0] = _WNode {
+name = name,
+shape = shape,
+up = up,
+nullable = nullable
+}
+if up >= 0:
+n[0].def = w[0].nodes[up].in_def
+n[0].rep = w[0].nodes[up].in_rep
+w[0].nodes[up].kids++
+end
+if nullable: n[0].def++ end
+more := shape == _S_LEAF or shape == _S_STRUCT ? 0 : 1
+n[0].in_def = n[0].def + more
+n[0].in_rep = n[0].rep + more
+w[0].nnodes++
+if str.Contains(name, "."): w[0].dotted = true end
+if w[0].dotted and _holds(w, at) and _same_name(w, at):
+full := _read_name(w, at)
+_wrong(w, "there are two columns named '" + full + "'")
+mem.Free(full as void*)
+ret -1
+end
+ret at
+end
+func _define(w: _Writer*, field: Field, parent: int): int:
+if w == null: ret -1 end
 if field.kind == Type.Decimal and (field.precision < 1 or field.precision > 38 or field.scale < 0 or field.scale > field.precision):
 _wrong(w, "column '" + field.name + "' needs a precision of 1 to 38 and a scale within it")
 ret -1
 end
-if field.kind == Type.Float16:
-_wrong(w, "column '" + field.name + "': Float16 can only be read")
-ret -1
-end
+node := _add_node(w, field.name, field.list ? _S_ITEMS : _S_LEAF, field.nullable, parent)
+if node < 0: ret -1 end
 at := w[0].ncols
 w[0].cols = mem.MustReallocate(
 w[0].cols as void*, ((at + 1) as u64) * (size(_WCol) as u64)
@@ -192997,84 +194997,168 @@ mut len := 0
 phys := _phys_of(field, len)
 c := _wcol(w, at)
 mem.Set(c as void*, 0, size(_WCol) as u64)
-c[0] = _WCol { field = field, phys = phys, len = len }
-c[0].field.name = str.Clone(field.name)
-c[0].max_def = (field.nullable ? 1 : 0) + (field.list ? 2 : 0)
+n := _wnode(w, node)
+n[0].col = at
+c[0] = _WCol {
+field = field,
+node = node,
+phys = phys,
+len = len,
+max_def = n[0].in_def + (field.list ? 1 : 0),
+max_rep = n[0].in_rep
+}
+c[0].field.name = str.Clone(n[0].name)
 if phys == _P_FLOAT or phys == _P_DOUBLE:
 c[0].vals.kind = _K_DOUBLES
 else phys == _P_BYTES or phys == _P_FIXED:
 c[0].vals.kind = _K_BYTES
 end
 w[0].ncols++
-ret at
+ret node
+end
+func _arrange(w: _Writer*, node: int, next &: int):
+n := _wnode(w, node)
+n[0].from = next
+if n[0].col >= 0:
+w[0].order[next] = n[0].col
+next++
+else:
+mut i := node + 1
+until i < w[0].nnodes:
+if w[0].nodes[i].up == node: _arrange(w, i, next) end
+i++
+end
+end
+n[0].stop = next
+end
+func _seal(w: _Writer*): bool:
+if w[0].sealed or w[0].failed: ret not w[0].failed end
+repeat w[0].nnodes in i:
+n := _wnode(w, i)
+need := n[0].shape == _S_MAP ? 2 : (n[0].col >= 0 ? 0 : 1)
+if n[0].kids < need:
+_trouble(w, i, need == 2 ? "needs a key and a value" : "holds no columns")
+ret false
+end
+end
+w[0].order = mem.MustAllocateZeroed(((w[0].ncols + 1) * 4) as u64) as int*
+mut next := 0
+repeat w[0].nnodes in i:
+if w[0].nodes[i].up < 0: _arrange(w, i, next) end
+end
+repeat w[0].ncols in i:
+c := _wcol(w, i)
+c[0].counts = mem.MustAllocateZeroed(((c[0].max_rep + 1) * 4) as u64) as int*
+end
+if w[0].crypt.on and w[0].ncols > 32767:
+_wrong(w, str.Clone("an encrypted file has at most 32767 columns"))
+ret false
+end
+w[0].sealed = true
+_put(w, (w[0].crypt.on ? "PARE" : "PAR1") as void*, 4)
+ret true
+end
+func _leaf_at(w: _Writer*, column: int): _WCol*:
+if w == null: ret null as _WCol* end
+if w[0].failed: ret null as _WCol* end
+if column < 0 or column >= w[0].nnodes:
+_wrong(w, "there is no column " + column)
+ret null as _WCol*
+end
+if w[0].nodes[column].col < 0:
+_trouble(w, column, "holds other columns, not values")
+ret null as _WCol*
+end
+ret _wcol(w, w[0].nodes[column].col)
 end
 func _set_encoding(w: _Writer*, column: int, encoding: Encoding):
-if w == null: ret end
-if column < 0 or column >= w[0].ncols:
-_wrong(w, "there is no column " + column)
-ret
-end
-c := _wcol(w, column)
+c := _leaf_at(w, column)
+if c == null: ret end
 phys := c[0].phys
 mut good := true
 if encoding == Encoding.Delta: good = phys != _P_BOOL and phys != _P_FLOAT and phys != _P_DOUBLE end
 if encoding == Encoding.ByteStreamSplit: good = phys != _P_BOOL and phys != _P_BYTES end
 if not good:
-_wrong(w, "column '" + c[0].field.name + "' cannot use this encoding")
+_trouble(w, column, "cannot use this encoding")
 ret
 end
 c[0].encoding = encoding
 end
-func _use(w: _Writer*, column: int): _WCol*:
-if w == null: ret null as _WCol* end
-if w[0].failed: ret null as _WCol* end
+func _begin(w: _Writer*, column: int): bool:
+if w == null: ret false end
+if w[0].failed: ret false end
 if w[0].done:
 _wrong(w, str.Clone("the file is already finished"))
-ret null as _WCol*
+ret false
 end
-if column < 0 or column >= w[0].ncols:
+if column < 0 or column >= w[0].nnodes:
 _wrong(w, "there is no column " + column)
-ret null as _WCol*
+ret false
 end
-c := _wcol(w, column)
-if c[0].rows >= w[0].limit or c[0].vals.len >= _GROUP_BYTES:
-if not c[0].open and _even(w): _write_group(w) end
+if not _seal(w): ret false end
+c := _wcol(w, w[0].order[w[0].nodes[column].from])
+if c[0].open == 0 and (c[0].counts[0] >= w[0].limit or c[0].vals.len >= _GROUP_BYTES or w[0].heavy):
+if _even(w): _write_group(w) end
 end
-if c[0].vals.n >= 2147483000 or c[0].defs.len >= 2147483000:
-_wrong(w, "column '" + c[0].field.name + "' holds too many values, call Flush earlier")
-end
-if w[0].failed: ret null as _WCol* end
-ret c
+ret not w[0].failed
 end
 func _even(w: _Writer*): bool:
-rows := _wcol(w, 0)[0].rows
+rows := _wcol(w, 0)[0].counts[0]
 repeat w[0].ncols in i:
 c := _wcol(w, i)
-if c[0].rows != rows or c[0].open: ret false end
+if c[0].counts[0] != rows or c[0].open > 0: ret false end
 end
 ret true
 end
 func _mark(c: _WCol*, def: int):
-if c[0].max_def > 0: compress.BufPush(c[0].defs, def) end
-if c[0].field.list:
-compress.BufPush(c[0].reps, c[0].items > 0 ? 1 : 0)
-c[0].items++
-if not c[0].open: c[0].rows++ end
-else:
-c[0].rows++
+if c[0].max_rep > 0:
+mut rep := c[0].open
+until rep > 0 and c[0].counts[rep] == 0: rep-- end
+compress.BufPush(c[0].reps, rep)
 end
+if c[0].max_def > 0: compress.BufPush(c[0].defs, def) end
+c[0].counts[c[0].open]++
 end
 func _slot(w: _Writer*, column: int): _WCol*:
-c := _use(w, column)
+if not _begin(w, column): ret null as _WCol* end
+c := _leaf_at(w, column)
 if c == null: ret c end
-if c[0].field.list and not c[0].open:
-_wrong(w, "column '" + c[0].field.name + "' is a list, call OpenList first")
+if c[0].open != c[0].max_rep:
+_trouble(
+w,
+column,
+c[0].field.list ? "is a list, call OpenList first" : "is in a list, call OpenList first"
+)
+ret null as _WCol*
+end
+if c[0].vals.n >= 2147483000 or c[0].defs.len >= 2147483000:
+_trouble(w, column, "holds too many values, call Flush earlier")
 ret null as _WCol*
 end
 ret c
 end
+func _level_with(w: _Writer*, node: int, open: int): bool:
+n := _wnode(w, node)
+first := _wcol(w, w[0].order[n[0].from])
+repeat n[0].from to n[0].stop - 1 in i:
+c := _wcol(w, w[0].order[i])
+if c[0].open != open: ret false end
+if c[0].counts[open] != first[0].counts[open]:
+a := _path(w, first[0].node)
+b := _path(w, c[0].node)
+_wrong(
+w,
+"column '" + b + "' has " + c[0].counts[open] + " values but '" + a + "' has " + first[0].counts[open]
+)
+mem.Free(a as void*)
+mem.Free(b as void*)
+ret false
+end
+end
+ret true
+end
 func _mismatch(w: _Writer*, c: _WCol*, what: str):
-_wrong(w, "column '" + c[0].field.name + "' does not take " + what)
+_trouble(w, c[0].node, "does not take " + what)
 end
 func _word(w: _Writer*, c: _WCol*, v: i64):
 mut low := 0 as i64
@@ -193124,11 +195208,22 @@ end
 _vals_word(c[0].vals, v)
 _mark(c, c[0].max_def)
 end
+func _add_half(c: _WCol*, v: f64):
+bits := _to_half(v)
+raw := mem.MustAllocate(2 as u64) as u8*
+raw[0] = (bits & 255) as u8
+raw[1] = (bits >> 8) as u8
+_vals_bytes(c[0].vals, raw as void*, 2)
+mem.Free(raw as void*)
+_mark(c, c[0].max_def)
+end
 func _add_long(w: _Writer*, column: int, v: i64):
 c := _slot(w, column)
 if c == null: ret end
 kind := c[0].field.kind
-if c[0].vals.kind == _K_DOUBLES:
+if kind == Type.Float16:
+_add_half(c, v as f64)
+else c[0].vals.kind == _K_DOUBLES:
 _vals_double(c[0].vals, v as f64)
 _mark(c, c[0].max_def)
 else kind == Type.Decimal:
@@ -193144,7 +195239,9 @@ end
 func _add_double(w: _Writer*, column: int, v: f64):
 c := _slot(w, column)
 if c == null: ret end
-if c[0].vals.kind == _K_DOUBLES:
+if c[0].field.kind == Type.Float16:
+_add_half(c, v)
+else c[0].vals.kind == _K_DOUBLES:
 _vals_double(c[0].vals, v)
 _mark(c, c[0].max_def)
 else c[0].field.kind == Type.Decimal and v - v == 0.0:
@@ -193169,12 +195266,12 @@ func _add_raw(w: _Writer*, column: int, p: void*, n: int):
 c := _slot(w, column)
 if c == null: ret end
 kind := c[0].field.kind
-if kind == Type.Decimal or c[0].vals.kind != _K_BYTES or n < 0:
+if kind == Type.Decimal or kind == Type.Float16 or c[0].vals.kind != _K_BYTES or n < 0:
 _mismatch(w, c, "bytes")
 ret
 end
 if kind == Type.Uuid and n != 16:
-_wrong(w, "column '" + c[0].field.name + "' needs 16 bytes")
+_trouble(w, column, "needs 16 bytes")
 ret
 end
 _vals_bytes(c[0].vals, p, n as i64)
@@ -193229,46 +195326,81 @@ end
 _mark(c, c[0].max_def)
 end
 func _add_null(w: _Writer*, column: int):
-c := _use(w, column)
-if c == null: ret end
-if c[0].open:
+if not _begin(w, column): ret end
+n := _wnode(w, column)
+if n[0].shape == _S_ITEMS:
+c := _wcol(w, n[0].col)
+if c[0].open == c[0].max_rep:
 _mark(c, c[0].max_def - 1)
-else c[0].field.nullable:
-_mark(c, 0)
-c[0].items = 0
-else:
-_wrong(w, "column '" + c[0].field.name + "' cannot be null")
+ret
+end
+end
+if not n[0].nullable:
+_trouble(w, column, "cannot be null")
+ret
+end
+if not _level_with(w, column, n[0].rep):
+_trouble(w, column, "cannot be null here")
+ret
+end
+repeat n[0].from to n[0].stop - 1 in i:
+_mark(_wcol(w, w[0].order[i]), n[0].def - 1)
 end
 end
 func _list_open(w: _Writer*, column: int):
-c := _use(w, column)
-if c == null: ret end
-if not c[0].field.list or c[0].open:
-_wrong(w, "column '" + c[0].field.name + "' cannot open a list here")
+if not _begin(w, column): ret end
+n := _wnode(w, column)
+if n[0].in_rep == n[0].rep or not _level_with(w, column, n[0].rep):
+_trouble(w, column, "cannot open a list here")
 ret
 end
-c[0].open = true
-c[0].items = 0
+repeat n[0].from to n[0].stop - 1 in i:
+c := _wcol(w, w[0].order[i])
+c[0].open++
+c[0].counts[c[0].open] = 0
+end
 end
 func _list_close(w: _Writer*, column: int):
-c := _use(w, column)
-if c == null: ret end
-if not c[0].open:
-_wrong(w, "column '" + c[0].field.name + "' has no open list")
+if not _begin(w, column): ret end
+n := _wnode(w, column)
+if n[0].in_rep == n[0].rep or not _level_with(w, column, n[0].in_rep):
+_trouble(w, column, "has no open list")
 ret
 end
-if c[0].items == 0: _mark(c, c[0].max_def - 2) end
-c[0].open = false
-c[0].items = 0
-c[0].rows++
+repeat n[0].from to n[0].stop - 1 in i:
+c := _wcol(w, w[0].order[i])
+count := c[0].counts[c[0].open]
+c[0].open--
+if count == 0:
+_mark(c, n[0].def)
+else:
+c[0].counts[c[0].open]++
+end
+if c[0].vals.len >= _GROUP_BYTES: w[0].heavy = true end
+end
 end
 func _page(w: _Writer*, kind: int, count: int, encoding: int, body &: compress.ByteBuf): i64:
 mut packed := _pack(w[0].codec, body)
+locked := w[0].crypt.on
+if locked:
+if w[0].page > 32767:
+_wrong(w, str.Clone("a column has too many pages to encrypt, lower SetGroupRows"))
+end
+mut at := _Spot {
+kind = kind == 0 ? _M_PAGE : _M_DICT,
+group = w[0].groups - 1,
+column = w[0].column,
+page = w[0].page
+}
+sealed := _lock(w[0].crypt, at, packed.data, packed.len)
+compress.BufFree(packed)
+packed = sealed
+end
 mut t := _Tw {}
 _tw_i32(t, 1, kind as i64)
 _tw_i32(t, 2, body.len as i64)
 _tw_i32(t, 3, packed.len as i64)
-_tw_i32(t, 4, _narrow(compress.CRC32(packed.data, packed.len) as i64))
+if not locked: _tw_i32(t, 4, _narrow(compress.CRC32(packed.data, packed.len) as i64)) end
 was := _tw_open(t, kind == 0 ? 5 : 7)
 _tw_i32(t, 1, count as i64)
 _tw_i32(t, 2, encoding as i64)
@@ -193278,9 +195410,12 @@ _tw_i32(t, 4, _E_RLE as i64)
 end
 _tw_close(t, was)
 compress.BufPush(t.buf, 0)
-_put(w, t.buf.data, t.buf.len)
+head := _put_locked(
+w, kind == 0 ? _M_PAGE_HEAD : _M_DICT_HEAD, w[0].groups - 1, w[0].column, t.buf
+)
 _put(w, packed.data, packed.len)
-raw := (t.buf.len as i64) + (body.len as i64)
+if kind == 0: w[0].page++ end
+raw := (head as i64) + (body.len as i64)
 compress.BufFree(t.buf)
 compress.BufFree(packed)
 ret raw
@@ -193295,12 +195430,12 @@ _P_FIXED: ret c[0].vals.len end
 end
 ret n * 8
 end
-func _dictionary(w: _Writer*, c: _WCol*, codes: int*, width &: int, raw &: i64): bool:
+func _dictionary(w: _Writer*, c: _WCol*, codes: int*, found &: int, raw &: i64): bool:
 if c[0].phys == _P_BOOL or c[0].vals.n == 0: ret false end
 if c[0].encoding != Encoding.Auto and c[0].encoding != Encoding.Dictionary: ret false end
 firsts := mem.MustAllocate(((_DICT_LIMIT + 1) * 4) as u64) as int*
 defer mem.Free(firsts as void*)
-found := _find_codes(c[0].vals, codes, firsts, _DICT_LIMIT)
+found = _find_codes(c[0].vals, codes, firsts, _DICT_LIMIT)
 if found < 0: ret false end
 mut size := 0 as i64
 mut dict := _Vals { kind = c[0].vals.kind }
@@ -193317,7 +195452,7 @@ _vals_word(dict, c[0].vals.words[at])
 size += 8
 end
 end
-width = _bits_for((found - 1) as i64)
+width := _bits_for((found - 1) as i64)
 if c[0].encoding == Encoding.Auto:
 total := size + (c[0].vals.n as i64) * (width as i64) / 8
 if total >= _plain_size(c): ret false end
@@ -193340,7 +195475,9 @@ end
 func _entries(c: _WCol*): int:
 ret c[0].max_def > 0 ? c[0].defs.len : c[0].vals.n
 end
-func _data_pages(w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int): i64:
+func _data_pages(
+w: _Writer*, c: _WCol*, encoding: int, codes: int*, width: int, g &: _WPages
+): i64:
 total := _entries(c)
 defs := c[0].defs.data as u8*
 reps := c[0].reps.data as u8*
@@ -193351,9 +195488,11 @@ until at < total:
 mut stop := at
 mut last := from
 mut bytes := 0 as i64
+mut rows := 0
 until stop < total:
-fresh := not c[0].field.list or reps[stop] == 0 as u8
+fresh := c[0].max_rep == 0 or reps[stop] == 0 as u8
 if fresh and (stop - at >= _PAGE_ROWS or bytes >= _PAGE_BYTES): break end
+if fresh: rows++ end
 if c[0].max_def == 0 or defs[stop] as int == c[0].max_def:
 bytes += c[0].vals.kind == _K_BYTES ? c[0].vals.offs[last + 1] - c[0].vals.offs[last] + 4 : 8
 last++
@@ -193361,7 +195500,7 @@ end
 stop++
 end
 mut body := compress.NewByteBuf()
-if c[0].field.list: _put_levels(body, reps, at, stop - at, 1) end
+if c[0].max_rep > 0: _put_levels(body, reps, at, stop - at, c[0].max_rep) end
 if c[0].max_def > 0: _put_levels(body, defs, at, stop - at, c[0].max_def) end
 n := last - from
 switch encoding:
@@ -193390,31 +195529,34 @@ break
 end
 else: _put_plain(body, c[0].phys, c[0].len, c[0].vals, from, n) end
 end
+start := w[0].at
 raw += _page(w, 0, stop - at, encoding, body)
+_note_place(g, start, w[0].at - start, rows as i64)
+_note_values(g, c, from, last, stop - at - n)
 compress.BufFree(body)
 at = stop
 from = last
 end
 ret raw
 end
-func _tw_stats(t &: _Tw, c: _WCol*):
+func _keep_range(k: _WChunk*, c: _WCol*, low: int, high: int):
+if low < 0: ret end
+_put_bound(k[0].low, c, low, true)
+_put_bound(k[0].high, c, high, false)
+k[0].ranged = k[0].low.len <= _RANGE_BYTES and k[0].high.len <= _RANGE_BYTES
+if not k[0].ranged:
+compress.BufFree(k[0].low)
+compress.BufFree(k[0].high)
+end
+end
+func _tw_stats(t &: _Tw, k: _WChunk*):
 was := _tw_open(t, 12)
-_tw_i64(t, 3, (_entries(c) - c[0].vals.n) as i64)
-mut low := 0
-mut high := 0
-if _range(c[0].field.kind, c[0].vals, low, high):
-mut b := compress.NewByteBuf()
-mut top := compress.NewByteBuf()
-_put_bound(b, c, low, true)
-_put_bound(top, c, high, false)
-if b.len <= _RANGE_BYTES and top.len <= _RANGE_BYTES:
-_tw_bytes(t, 5, top.data, top.len)
-_tw_bytes(t, 6, b.data, b.len)
+_tw_i64(t, 3, k[0].nulls)
+if k[0].ranged:
+_tw_bytes(t, 5, k[0].high.data, k[0].high.len)
+_tw_bytes(t, 6, k[0].low.data, k[0].low.len)
 _tw_bool(t, 7, true)
 _tw_bool(t, 8, true)
-end
-compress.BufFree(b)
-compress.BufFree(top)
 end
 _tw_close(t, was)
 end
@@ -193429,65 +195571,139 @@ end
 _put_plain(b, c[0].phys, c[0].len, c[0].vals, i, 1)
 if c[0].vals.kind == _K_DOUBLES:
 if c[0].vals.Doubles()[i] == 0.0: compress.BufSet(b, b.len - 1, low ? 128 : 0) end
+else c[0].field.kind == Type.Float16:
+if _half_at(c[0].vals, i) == 0.0: compress.BufSet(b, b.len - 1, low ? 128 : 0) end
 end
 end
-func _write_column(w: _Writer*, c: _WCol*):
-start := w[0].at
+func _write_column(w: _Writer*, c: _WCol*, k: _WChunk*):
+k[0].start = w[0].at
+k[0].codec = w[0].codec
 codes := mem.MustAllocate(((c[0].vals.n as i64) * 4 + 4) as u64) as int*
 defer mem.Free(codes as void*)
-mut width := 0
+mut found := -1
 mut raw := 0 as i64
-dict := _dictionary(w, c, codes, width, raw)
-data := w[0].at
-encoding := _encoding_of(c, dict)
-raw += _data_pages(w, c, encoding, codes, width)
-t := w[0].meta
-mut m := t
-m.last = 0
-_tw_i64(m, 2, 0)
-was := _tw_open(m, 3)
-_tw_i32(m, 1, c[0].phys as i64)
-_tw_list(m, 2, 5, dict ? 3 : 2)
-_put_zigzag(m.buf, _E_RLE as i64)
-_put_zigzag(m.buf, encoding as i64)
-if dict: _put_zigzag(m.buf, _E_PLAIN as i64) end
-_tw_list(m, 3, 8, c[0].field.list ? 3 : 1)
-_tw_raw(m, c[0].field.name as void*, str.Len(c[0].field.name))
-if c[0].field.list:
-_tw_raw(m, "list" as void*, 4)
-_tw_raw(m, "element" as void*, 7)
-end
-_tw_i32(m, 4, w[0].codec as i64)
-_tw_i64(m, 5, _entries(c) as i64)
-_tw_i64(m, 6, raw)
-_tw_i64(m, 7, w[0].at - start)
-_tw_i64(m, 9, data)
-if dict: _tw_i64(m, 11, start) end
-_tw_stats(m, c)
-_tw_close(m, was)
-compress.BufPush(m.buf, 0)
-w[0].meta = m
+k[0].dict = _dictionary(w, c, codes, found, raw)
+k[0].data = w[0].at
+k[0].encoding = _encoding_of(c, k[0].dict)
+mut g := _WPages {}
+raw += _data_pages(w, c, k[0].encoding, codes, _bits_for((found - 1) as i64), g)
+_close_pages(g, k)
+_keep_range(k, c, g.low, g.high)
+_pages_free(g)
+if c[0].bloom and c[0].vals.n > 0: k[0].bloom = _make_bloom(c, found > 0 ? found : c[0].vals.n) end
+k[0].raw = raw
+k[0].stored = w[0].at - k[0].start
+k[0].entries = _entries(c) as i64
+k[0].nulls = k[0].entries - (c[0].vals.n as i64)
 end
 func _write_group(w: _Writer*):
-rows := _wcol(w, 0)[0].rows
+rows := _wcol(w, 0)[0].counts[0]
 if rows == 0: ret end
-start := w[0].at
-w[0].meta.last = 0
-_tw_list(w[0].meta, 1, 12, w[0].ncols)
+if w[0].groups >= 32767:
+_wrong(w, str.Clone("the file has too many row groups, raise SetGroupRows"))
+ret
+end
+total := ((w[0].groups + 1) as u64) * (w[0].ncols as u64)
+w[0].chunks = mem.MustReallocate(
+w[0].chunks as void*, total * (size(_WChunk) as u64)
+) as _WChunk*
+w[0].group_rows = mem.MustReallocate(
+w[0].group_rows as void*, ((w[0].groups + 1) * 8) as u64
+) as i64*
+w[0].group_rows[w[0].groups] = rows as i64
 repeat w[0].ncols in i:
-c := _wcol(w, i)
-_write_column(w, c)
+k := _wchunk(w, w[0].groups, i)
+mem.Set(k as void*, 0, size(_WChunk) as u64)
+k[0] = _WChunk {}
+end
+w[0].groups++
+repeat w[0].ncols in i:
+c := _wcol(w, w[0].order[i])
+w[0].column = i
+w[0].page = 0
+_write_column(w, c, _wchunk(w, w[0].groups - 1, i))
 _vals_clear(c[0].vals)
 compress.BufReset(c[0].defs)
 compress.BufReset(c[0].reps)
-c[0].rows = 0
+c[0].counts[0] = 0
 end
-w[0].meta.last = 1
-_tw_i64(w[0].meta, 2, w[0].at - start)
-_tw_i64(w[0].meta, 3, rows as i64)
-compress.BufPush(w[0].meta.buf, 0)
+_drop_index(w, w[0].groups - 1)
+_write_blooms(w, w[0].groups - 1)
 w[0].rows += rows as i64
-w[0].groups++
+w[0].heavy = false
+end
+func _tw_path(t &: _Tw, w: _Writer*, node: int):
+n := _wnode(w, node)
+if n[0].up >= 0: _tw_path(t, w, n[0].up) end
+_tw_raw(t, n[0].name as void*, str.Len(n[0].name))
+if n[0].shape == _S_LIST or n[0].shape == _S_ITEMS: _tw_raw(t, "list" as void*, 4) end
+if n[0].shape == _S_MAP: _tw_raw(t, "key_value" as void*, 9) end
+if n[0].shape == _S_ITEMS: _tw_raw(t, "element" as void*, 7) end
+end
+func _path_parts(w: _Writer*, node: int): int:
+mut count := 0
+mut at := node
+until at >= 0:
+shape := w[0].nodes[at].shape
+count += shape == _S_ITEMS ? 3 : (shape == _S_LIST or shape == _S_MAP ? 2 : 1)
+at = w[0].nodes[at].up
+end
+ret count
+end
+func _tw_chunk(t &: _Tw, w: _Writer*, c: _WCol*, k: _WChunk*):
+t.last = 0
+_tw_i64(t, 2, 0)
+was := _tw_open(t, 3)
+_tw_i32(t, 1, c[0].phys as i64)
+_tw_list(t, 2, 5, k[0].dict ? 3 : 2)
+_put_zigzag(t.buf, _E_RLE as i64)
+_put_zigzag(t.buf, k[0].encoding as i64)
+if k[0].dict: _put_zigzag(t.buf, _E_PLAIN as i64) end
+_tw_list(t, 3, 8, _path_parts(w, c[0].node))
+_tw_path(t, w, c[0].node)
+_tw_i32(t, 4, k[0].codec as i64)
+_tw_i64(t, 5, k[0].entries)
+_tw_i64(t, 6, k[0].raw)
+_tw_i64(t, 7, k[0].stored)
+_tw_i64(t, 9, k[0].data)
+if k[0].dict: _tw_i64(t, 11, k[0].start) end
+_tw_stats(t, k)
+if k[0].bloom_len > 0:
+_tw_i64(t, 14, k[0].bloom_at)
+_tw_i32(t, 15, k[0].bloom_len as i64)
+end
+_tw_close(t, was)
+_tw_index(t, k)
+if w[0].crypt.on:
+lock := _tw_open(t, 8)
+way := _tw_open(t, 1)
+_tw_close(t, way)
+_tw_close(t, lock)
+end
+compress.BufPush(t.buf, 0)
+end
+func _tw_groups(t &: _Tw, w: _Writer*):
+_tw_list(t, 4, 12, w[0].groups)
+repeat w[0].groups in g:
+mut raw := 0 as i64
+mut stored := 0 as i64
+t.last = 0
+_tw_list(t, 1, 12, w[0].ncols)
+repeat w[0].ncols in i:
+k := _wchunk(w, g, i)
+raw += k[0].raw
+stored += k[0].stored
+_tw_chunk(t, w, _wcol(w, w[0].order[i]), k)
+end
+t.last = 1
+_tw_i64(t, 2, raw)
+_tw_i64(t, 3, w[0].group_rows[g])
+_tw_i64(t, 5, _wchunk(w, g, 0)[0].start)
+_tw_i64(t, 6, stored)
+_tw_i32_short(t, 7, g)
+compress.BufPush(t.buf, 0)
+end
+t.last = 4
 end
 func _tw_unit(t &: _Tw, id: int, kind: Type, utc: bool):
 was := _tw_open(t, id)
@@ -193518,6 +195734,10 @@ break
 end
 Type.Uuid:
 logical = 14
+break
+end
+Type.Float16:
+logical = 15
 break
 end
 Type.Date:
@@ -193604,44 +195824,68 @@ _tw_text(t, 4, name)
 _tw_kind(t, c[0].field)
 compress.BufPush(t.buf, 0)
 end
-func _tw_group(t &: _Tw, name: str, rep: int, kids: int, list: bool):
+func _tw_group(t &: _Tw, name: str, rep: int, kids: int, conv_id: int):
 t.last = 0
 if rep >= 0: _tw_i32(t, 3, rep as i64) end
 _tw_text(t, 4, name)
 _tw_i32(t, 5, kids as i64)
-if list:
-_tw_i32(t, 6, 3)
+if conv_id > 0:
+_tw_i32(t, 6, conv_id as i64)
 was := _tw_open(t, 10)
-part := _tw_open(t, 3)
+part := _tw_open(t, conv_id == 3 ? 3 : 2)
 _tw_close(t, part)
 _tw_close(t, was)
 end
 compress.BufPush(t.buf, 0)
 end
+func _tw_node(t &: _Tw, w: _Writer*, node: int):
+n := _wnode(w, node)
+rep := n[0].nullable ? 1 : 0
+switch n[0].shape:
+_S_LEAF:
+_tw_leaf(t, _wcol(w, n[0].col), n[0].name, rep)
+ret
+end
+_S_ITEMS:
+_tw_group(t, n[0].name, rep, 1, 3)
+_tw_group(t, "list", 2, 1, 0)
+_tw_leaf(t, _wcol(w, n[0].col), "element", 1)
+ret
+end
+_S_LIST:
+_tw_group(t, n[0].name, rep, 1, 3)
+_tw_group(t, "list", 2, 1, 0)
+break
+end
+_S_MAP:
+_tw_group(t, n[0].name, rep, 1, 1)
+_tw_group(t, "key_value", 2, 2, 0)
+break
+end
+else: _tw_group(t, n[0].name, rep, n[0].kids, 0) end
+end
+repeat node to w[0].nnodes - 1 in i:
+if w[0].nodes[i].up == node: _tw_node(t, w, i) end
+end
+end
 func _write_footer(w: _Writer*):
 mut t := _Tw {}
-mut nodes := 1 + w[0].ncols
-repeat w[0].ncols in i:
-if _wcol(w, i)[0].field.list: nodes += 2 end
+mut nodes := 1
+mut tops := 0
+repeat w[0].nnodes in i:
+shape := w[0].nodes[i].shape
+nodes += shape == _S_ITEMS ? 3 : (shape == _S_LIST or shape == _S_MAP ? 2 : 1)
+if w[0].nodes[i].up < 0: tops++ end
 end
 _tw_i32(t, 1, 2)
 _tw_list(t, 2, 12, nodes)
-_tw_group(t, "schema", -1, w[0].ncols, false)
-repeat w[0].ncols in i:
-c := _wcol(w, i)
-rep := c[0].field.nullable ? 1 : 0
-if c[0].field.list:
-_tw_group(t, c[0].field.name, rep, 1, true)
-_tw_group(t, "list", 2, 1, false)
-_tw_leaf(t, c, "element", 1)
-else:
-_tw_leaf(t, c, c[0].field.name, rep)
-end
+_tw_group(t, "schema", -1, tops, 0)
+repeat w[0].nnodes in i:
+if w[0].nodes[i].up < 0: _tw_node(t, w, i) end
 end
 t.last = 2
 _tw_i64(t, 3, w[0].rows)
-_tw_list(t, 4, 12, w[0].groups)
-compress.BufPushBuf(t.buf, w[0].meta.buf)
+_tw_groups(t, w)
 if w[0].keys.Len() > 0:
 _tw_list(t, 5, 12, w[0].keys.Len())
 repeat w[0].keys.Len() in i:
@@ -193661,9 +195905,12 @@ _tw_close(t, part)
 compress.BufPush(t.buf, 0)
 end
 compress.BufPush(t.buf, 0)
-n := t.buf.len
-_put_le(t.buf, n as i64, 4)
-compress.BufPushBytes(t.buf, "PAR1" as void*, 4)
+start := w[0].at
+if w[0].crypt.on: _put_way(w) end
+_ := _put_locked(w, _M_FOOTER, 0, 0, t.buf)
+compress.BufReset(t.buf)
+_put_le(t.buf, w[0].at - start, 4)
+compress.BufPushBytes(t.buf, (w[0].crypt.on ? "PARE" : "PAR1") as void*, 4)
 _put(w, t.buf.data, t.buf.len)
 compress.BufFree(t.buf)
 end
@@ -193677,19 +195924,25 @@ end
 end
 func _flush(w: _Writer*) throw:
 try _check(w)
-if w[0].ncols == 0 or w[0].done: ret end
+if w[0].nnodes == 0 or w[0].done: ret end
+if not _seal(w): try _check(w) end
 if not _even(w): _wrong(w, _uneven(w)) end
 try _check(w)
 _write_group(w)
 try _check(w)
 end
 func _uneven(w: _Writer*): str:
-rows := _wcol(w, 0)[0].rows
+first := _wcol(w, w[0].order[0])
+rows := first[0].counts[0]
 repeat w[0].ncols in i:
-c := _wcol(w, i)
-if c[0].open: ret "column '" + c[0].field.name + "' has a list that is not closed" end
-if c[0].rows != rows:
-ret "column '" + c[0].field.name + "' has " + c[0].rows + " rows but '" + _wcol(w, 0)[0].field.name + "' has " + rows
+c := _wcol(w, w[0].order[i])
+path := _path(w, c[0].node)
+defer mem.Free(path as void*)
+if c[0].open > 0: ret "column '" + path + "' has a list that is not closed" end
+if c[0].counts[0] != rows:
+lead := _path(w, first[0].node)
+defer mem.Free(lead as void*)
+ret "column '" + path + "' has " + c[0].counts[0] + " rows but '" + lead + "' has " + rows
 end
 end
 ret str.Clone("the columns do not match")
@@ -193697,8 +195950,9 @@ end
 func _finish(w: _Writer*) throw:
 try _check(w)
 if w[0].done: ret end
-if w[0].ncols == 0: _wrong(w, str.Clone("the file has no columns")) end
+if w[0].nnodes == 0: _wrong(w, str.Clone("the file has no columns")) end
 try _flush(w)
+_write_index(w)
 _write_footer(w)
 w[0].done = true
 if w[0].to_file:
@@ -411003,7 +413257,7 @@ std/mem/mem.salam27
 std/encoding/encoding.salam17
 std/str/str.salam23
 std/crypto/crypto.salam3
-14619
+14819
 compress_MethodNone31
 const compress_MethodNone = 0;
 18
@@ -411210,6 +413464,12 @@ const compress__HUFF_ALPHA = 256;
 24
 compress__HUFF_MAX_NODES38
 const compress__HUFF_MAX_NODES = 512;
+19
+compress__LZ4_SLOTS35
+const compress__LZ4_SLOTS = 16384;
+17
+compress__LZ4_MAX38
+const compress__LZ4_MAX = 2147483640;
 19
 compress__LZ_WINDOW34
 const compress__LZ_WINDOW = 4096;
@@ -411442,7 +413702,7 @@ const compress__ZSF_DEFAULT_WINDOW = 1073741824;
 compress__ZSF_CLAMP40
 const compress__ZSF_CLAMP = 2147000000;
 3
-49914
+50714
 __salz_ByteBuf73
 function __salz_ByteBuf() {
     return { data: null, len: 0, cap: 0 };
@@ -416784,6 +419044,172 @@ function compress_HuffmanDecompress(p, n) {
     let ok = false;
     return (() => { const __ref = [ok]; const __r = compress_HuffmanDecompressMax(p, n, 0, __ref); ok = __ref[0]; return __r; })();
 }
+15
+compress__lz_at80
+function compress__lz_at(p, step) {
+    return __sal_ptradd(p, Number(step));
+}
+17
+compress__lz_word242
+function compress__lz_word(p, at) {
+    return ((((((((p[at]) >>> 0) | ((((p[__sal_o32(at + 1)]) >>> 0) << 8) >>> 0)) >>> 0) | ((((p[__sal_o32(at + 2)]) >>> 0) << 16) >>> 0)) >>> 0) | ((((p[__sal_o32(at + 3)]) >>> 0) << 24) >>> 0)) >>> 0);
+}
+18
+compress__lz_extra208
+function compress__lz_extra(out, count) {
+    let left = count;
+    while (left >= 255) {
+        compress_BufPush(out, 255);
+        left = __sal_o32(left - 255, 1);
+    }
+    compress_BufPush(out, left);
+}
+17
+compress__lz_emit1082
+function compress__lz_emit(out, p, from, lits, offset, length) {
+    let high = lits < 15 ? lits : 15;
+    let low = 0;
+    if (offset > 0) {
+        low = __sal_o32(length - 4, 1) < 15 ? __sal_o32(length - 4, 1) : 15;
+    }
+    (() => { const __a = ((((high << 4) | 0) | low) | 0); const __r = compress_BufPush(out, __a); return __r; })();
+    if (high === 15) {
+        (() => { const __a2 = __sal_o32(lits - 15, 1); const __r2 = compress__lz_extra(out, __a2); return __r2; })();
+    }
+    if (lits > 0) {
+        (() => { const __a3 = compress__lz_at(p, BigInt(from)); const __a4 = lits; const __r3 = compress_BufPushBytes(out, __a3, __a4); return __r3; })();
+    }
+    if (offset === 0) {
+        return;
+    }
+    (() => { const __a5 = ((offset & 255) | 0); const __r4 = compress_BufPush(out, __a5); return __r4; })();
+    (() => { const __a6 = ((offset >> 8) | 0); const __r5 = compress_BufPush(out, __a6); return __r5; })();
+    if (low === 15) {
+        (() => { const __a7 = __sal_o32(length - 19, 1); const __r6 = compress__lz_extra(out, __a7); return __r6; })();
+    }
+}
+20
+compress_Lz4Compress1601
+function compress_Lz4Compress(p, n) {
+    let bp = p;
+    let out = __salc_compress_2eByteBuf_270625131(compress_NewByteBufCap(__sal_o32(((Math.trunc(n / 2)) | 0) + 16)));
+    let table = __sal_parr(mem_MustAllocateZeroed(65536n), 4, 3);
+    let at = 0;
+    let pending = 0;
+    let misses = 0;
+    while (__sal_o32(at + 12) < n) {
+        let slot = Number(BigInt.asIntN(32, ((BigInt.asUintN(64, BigInt(compress__lz_word(bp, at)) * 2654435761n) & 4294967295n) >> __sal_wsh(18, 6))));
+        let found = __sal_o32(table[slot] - 1, 1);
+        table[slot] = __sal_o32(at + 1);
+        let length = 0;
+        if (found >= 0 && __sal_o32(at - found, 1) < 65536) {
+            while (__sal_o32(at + length) < __sal_o32(n - 5, 1) && bp[__sal_o32(found + length)] === bp[__sal_o32(at + length)]) {
+                length = __sal_o32(length + 1);
+            }
+        }
+        if (length >= 4) {
+            (() => { const __ref = [out]; const __a = __sal_o32(at - pending, 1); const __a2 = __sal_o32(at - found, 1); const __r = compress__lz_emit(__ref, bp, pending, __a, __a2, length); out = __ref[0]; return __r; })();
+            at = __sal_o32(at + length);
+            pending = at;
+            misses = 0;
+        } else {
+            at = __sal_o32(at + __sal_o32(1 + ((misses >> 6) | 0)));
+            misses = __sal_o32(misses + 1);
+        }
+    }
+    (() => { const __ref2 = [out]; const __a3 = __sal_o32(n - pending, 1); const __r2 = compress__lz_emit(__ref2, bp, pending, __a3, 0, 0); out = __ref2[0]; return __r2; })();
+    const __retv17 = out;
+    mem_Free(table);
+    return __retv17;
+}
+23
+compress_Lz4CompressBuf136
+function compress_Lz4CompressBuf(b) {
+    b = __salc_compress_2eByteBuf_270625131(b);
+    return compress_Lz4Compress(b.data, b.len);
+}
+22
+compress_Lz4Decompress2502
+function compress_Lz4Decompress(src, n, size, ok) {
+    ok[0] = false;
+    let p = src;
+    if (size < 0) {
+        return compress_NewByteBuf();
+    }
+    if ((BigInt(size) > __sal_o64(__sal_o64(BigInt(n) * 255n, 2) + 64n))) {
+        return compress_NewByteBuf();
+    }
+    if (size >= compress__LZ4_MAX) {
+        return compress_NewByteBuf();
+    }
+    let out = __salc_compress_2eByteBuf_270625131(compress_NewByteBufCap(__sal_o32(size + 1)));
+    let dst = out.data;
+    let at = 0;
+    let len = 0;
+    while (at < n) {
+        let token = ((p[at]) | 0);
+        at = __sal_o32(at + 1);
+        let lits = BigInt(((token >> 4) | 0));
+        if ((lits === 15n)) {
+            let more = true;
+            while (more) {
+                if (at >= n) {
+                    return out;
+                }
+                lits = __sal_o64(lits + BigInt(p[at]));
+                more = p[at] === 255;
+                at = __sal_o32(at + 1);
+            }
+        }
+        if ((lits > BigInt(__sal_o32(n - at, 1))) || (lits > BigInt(__sal_o32(size - len, 1)))) {
+            return out;
+        }
+        if ((lits > 0n)) {
+            mem_Copy(compress__lz_at(dst, BigInt(len)), compress__lz_at(p, BigInt(at)), BigInt.asUintN(64, lits));
+        }
+        at = __sal_o32(at + Number(BigInt.asIntN(32, lits)));
+        len = __sal_o32(len + Number(BigInt.asIntN(32, lits)));
+        if (at >= n) {
+            break;
+        }
+        if (__sal_o32(at + 2) > n) {
+            return out;
+        }
+        let offset = ((((p[at]) | 0) | ((((p[__sal_o32(at + 1)]) | 0) << 8) | 0)) | 0);
+        at = __sal_o32(at + 2);
+        let count = BigInt(__sal_o32(((token & 15) | 0) + 4));
+        if ((count === 19n)) {
+            let more = true;
+            while (more) {
+                if (at >= n) {
+                    return out;
+                }
+                count = __sal_o64(count + BigInt(p[at]));
+                more = p[at] === 255;
+                at = __sal_o32(at + 1);
+            }
+        }
+        if (offset === 0 || offset > len || (count > BigInt(__sal_o32(size - len, 1)))) {
+            return out;
+        }
+        let from = __sal_o32(len - offset, 1);
+        for (let i = 0, count2 = Number(BigInt.asIntN(32, count)); i < count2; i++) {
+            dst[__sal_o32(len + i)] = dst[__sal_o32(from + i)];
+        }
+        len = __sal_o32(len + Number(BigInt.asIntN(32, count)));
+    }
+    ok[0] = len === size;
+    if (ok[0]) {
+        out.len = len;
+    }
+    return out;
+}
+25
+compress_Lz4DecompressBuf160
+function compress_Lz4DecompressBuf(b, size, ok) {
+    b = __salc_compress_2eByteBuf_270625131(b);
+    return compress_Lz4Decompress(b.data, b.len, size, ok);
+}
 25
 compress__lz77_find_match672
 function compress__lz77_find_match(p, n, pos, bestlen, bestdist) {
@@ -418817,9 +421243,9 @@ function compress_LZWCompress(p, n) {
     (() => { const __ref4 = [w]; const __r4 = compress_BitFlush(__ref4); w = __ref4[0]; return __r4; })();
     (() => { const __ref5 = [out]; const __r5 = compress_BufPushBuf(__ref5, w.buf); out = __ref5[0]; return __r5; })();
     (() => { const __ref6 = [w]; const __r6 = compress_BitWriterFree(__ref6); w = __ref6[0]; return __r6; })();
-    const __retv17 = out;
+    const __retv18 = out;
     dict, undefined;
-    return __retv17;
+    return __retv18;
 }
 25
 compress_LZWDecompressMax3365
@@ -419494,9 +421920,9 @@ function compress__build_raw_huff_table(lengths) {
     let s = 0;
     while (s < n) {
         {
-            const __ixr18 = cnt;
-            const __ixi18 = __sal_vget(lengths, s);
-            __ixr18[__ixi18] = __sal_o32(__ixr18[__ixi18] + 1);
+            const __ixr19 = cnt;
+            const __ixi19 = __sal_vget(lengths, s);
+            __ixr19[__ixi19] = __sal_o32(__ixr19[__ixi19] + 1);
         }
         s = __sal_o32(s + 1);
     }
@@ -419756,9 +422182,9 @@ function compress__raw_inflate_dynamic_block(r, out, max, d64, sink, stream) {
     let cltable = __salc_compress_2e__RawHuffTable_1940856709(compress__build_raw_huff_table(clvec));
     if (!cltable.ok) {
         (() => { const __ref = [cltable]; const __r5 = compress__raw_huff_table_free(__ref); cltable = __ref[0]; return __r5; })();
-        const __retv19 = false;
+        const __retv20 = false;
         clvec, undefined;
-        return __retv19;
+        return __retv20;
     }
     let lengths = [];
     let total = __sal_o32(hlit + hdist);
@@ -419767,9 +422193,9 @@ function compress__raw_inflate_dynamic_block(r, out, max, d64, sink, stream) {
         if (sym < 0 || r[0].bad) {
             (() => { const __ref2 = [cltable]; const __r7 = compress__raw_huff_table_free(__ref2); cltable = __ref2[0]; return __r7; })();
             lengths, undefined;
-            const __retv20 = false;
+            const __retv21 = false;
             clvec, undefined;
-            return __retv20;
+            return __retv21;
         }
         if (sym <= 15) {
             lengths.push(sym);
@@ -419778,9 +422204,9 @@ function compress__raw_inflate_dynamic_block(r, out, max, d64, sink, stream) {
                 if (__sal_len(lengths) === 0) {
                     (() => { const __ref3 = [cltable]; const __r8 = compress__raw_huff_table_free(__ref3); cltable = __ref3[0]; return __r8; })();
                     lengths, undefined;
-                    const __retv21 = false;
+                    const __retv22 = false;
                     clvec, undefined;
-                    return __retv21;
+                    return __retv22;
                 }
                 let prev = __sal_vget(lengths, __sal_o32(__sal_len(lengths) - 1, 1));
                 let rep = __sal_o32(compress_BitReadBits(r, 2) + 3);
@@ -419826,22 +422252,22 @@ function compress__raw_inflate_dynamic_block(r, out, max, d64, sink, stream) {
     if (!littable.ok || !disttable.ok) {
         (() => { const __ref5 = [littable]; const __r13 = compress__raw_huff_table_free(__ref5); littable = __ref5[0]; return __r13; })();
         (() => { const __ref6 = [disttable]; const __r14 = compress__raw_huff_table_free(__ref6); disttable = __ref6[0]; return __r14; })();
-        const __retv22 = false;
+        const __retv23 = false;
         distlengths, undefined;
         litlengths, undefined;
         lengths, undefined;
         clvec, undefined;
-        return __retv22;
+        return __retv23;
     }
     let ok = compress__raw_inflate_block(r, out, littable, disttable, max, d64, sink, stream);
     (() => { const __ref7 = [littable]; const __r16 = compress__raw_huff_table_free(__ref7); littable = __ref7[0]; return __r16; })();
     (() => { const __ref8 = [disttable]; const __r17 = compress__raw_huff_table_free(__ref8); disttable = __ref8[0]; return __r17; })();
-    const __retv23 = ok;
+    const __retv24 = ok;
     distlengths, undefined;
     litlengths, undefined;
     lengths, undefined;
     clvec, undefined;
-    return __retv23;
+    return __retv24;
 }
 22
 compress__inflate_core3146
@@ -420213,9 +422639,9 @@ function compress_SnappyCompress(p, n) {
         }
     }
     (() => { const __ref5 = [out]; const __a4 = __sal_o32(n - pending, 1); const __r5 = compress__sn_literal(__ref5, bp, pending, __a4); out = __ref5[0]; return __r5; })();
-    const __retv24 = out;
+    const __retv25 = out;
     mem_Free(table);
-    return __retv24;
+    return __retv25;
 }
 26
 compress_SnappyCompressBuf142

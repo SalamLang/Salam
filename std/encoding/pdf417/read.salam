@@ -1,0 +1,644 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package pdf417
+
+import str
+
+const _MOST_ROWS := 90
+
+const _MOST_COLUMNS := 30
+
+const _CHOICES := 3
+
+const _ALPHA := 0
+
+const _LOWER := 1
+
+const _MIXED := 2
+
+const _PUNCT := 3
+
+const _MIXED_CHARS := [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 38, 13, 9, 44, 58, 35, 45, 46, 36, 47, 43, 37, 42, 61,
+    94
+]
+
+const _PUNCT_CHARS := [
+    59, 60, 62, 64, 91, 92, 93, 95, 96, 126, 33, 13, 9, 44, 58, 10, 45, 46, 36, 47, 34, 124, 42, 40,
+    41, 63, 123, 125, 39
+]
+
+const _WINDOWS_1256 := [
+    8364, 1662, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 1657, 8249, 338, 1670, 1688, 1672,
+    1711, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 1705, 8482, 1681, 8250, 339, 8204, 8205, 1722,
+    160, 1548, 162, 163, 164, 165, 166, 167, 168, 169, 1726, 171, 172, 173, 174, 175, 176, 177, 178,
+    179, 180, 181, 182, 183, 184, 185, 1563, 187, 188, 189, 190, 1567, 1729, 1569, 1570, 1571, 1572,
+    1573, 1574, 1575, 1576, 1577, 1578, 1579, 1580, 1581, 1582, 1583, 1584, 1585, 1586, 1587, 1588,
+    1589, 1590, 215, 1591, 1592, 1593, 1594, 1600, 1601, 1602, 1603, 224, 1604, 226, 1605, 1606,
+    1607, 1608, 231, 232, 233, 234, 235, 1609, 1610, 238, 239, 1611, 1612, 1613, 1614, 244, 1615,
+    1616, 247, 1617, 249, 1618, 251, 252, 8206, 8207, 1746
+]
+
+@en "Decoded"
+@fa "خوانده‌شده"
+pub struct Decoded:
+    @en "found"
+    @fa "یافت شد"
+    pub found: bool = false
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "corrected"
+    @fa "تصحیح‌شده"
+    pub corrected: int = 0
+end
+
+struct _Votes:
+    pub lut: Vector<int> = Vector {}
+    pub rows: Vector<int> = Vector {}
+    pub level: Vector<int> = Vector {}
+    pub cols: Vector<int> = Vector {}
+    pub value: Vector<int> = Vector {}
+    pub count: Vector<int> = Vector {}
+    pub right_row: Vector<int> = Vector {}
+    pub right_back: Vector<int> = Vector {}
+    pub right_value: Vector<int> = Vector {}
+end
+
+struct _Text:
+    pub latch: int = 0
+    pub shift: int = -1
+end
+
+func _votes_new(): _Votes:
+    mut v := _Votes {}
+    repeat 32768:
+        v.lut.Push(-1)
+    end
+    repeat 2787 in i:
+        v.lut.Set((_TABLE[i] >> 1) & 32767, i)
+    end
+    repeat 30:
+        v.rows.Push(0)
+        v.level.Push(0)
+        v.cols.Push(0)
+    end
+    repeat _MOST_ROWS * _MOST_COLUMNS * _CHOICES:
+        v.value.Push(0)
+        v.count.Push(0)
+    end
+    ret v
+end
+
+func _votes_reset(v &: _Votes):
+    repeat 30 in i:
+        v.rows.Set(i, 0)
+        v.level.Set(i, 0)
+        v.cols.Set(i, 0)
+    end
+    repeat v.count.Len() in k:
+        v.count.Set(k, 0)
+    end
+    v.right_row.Clear()
+    v.right_back.Clear()
+    v.right_value.Clear()
+end
+
+func _votes_free(v &: _Votes):
+    v.lut.Free()
+    v.rows.Free()
+    v.level.Free()
+    v.cols.Free()
+    v.value.Free()
+    v.count.Free()
+    v.right_row.Free()
+    v.right_back.Free()
+    v.right_value.Free()
+end
+
+func _lookup(v &: _Votes, pattern: int): int:
+    if (pattern >> 16) != 1 or (pattern & 1) != 0: ret -1 end
+    ret v.lut.Get((pattern >> 1) & 32767)
+end
+
+func _vote_cell(v &: _Votes, row: int, col: int, value: int):
+    if row < 0 or row >= _MOST_ROWS or col < 0 or col >= _MOST_COLUMNS: ret end
+    base := (row * _MOST_COLUMNS + col) * _CHOICES
+    repeat _CHOICES in i:
+        n := v.count.Get(base + i)
+        if n == 0 or v.value.Get(base + i) == value:
+            v.value.Set(base + i, value)
+            v.count.Set(base + i, n + 1)
+            ret
+        end
+    end
+end
+
+func _vote_line(v &: _Votes, line &: Vector<int>, from_right: bool):
+    n := line.Len()
+    if n == 0: ret end
+    mut prev := -1
+    head := line.Get(0)
+    if head >= 0:
+        cluster := head / 929
+        x := head % 929
+        row := 3 * (x / 30) + cluster
+        if row < _MOST_ROWS:
+            prev = row
+            kind := (cluster + (if from_right: 2 else: 0 end)) % 3
+            low := x % 30
+            if kind == 0:
+                v.rows.Set(low, v.rows.Get(low) + 1)
+            else kind == 1:
+                v.level.Set(low, v.level.Get(low) + 1)
+            else:
+                v.cols.Set(low, v.cols.Get(low) + 1)
+            end
+        end
+    end
+    if prev < 0: ret end
+    mut k := 1
+    until k < n:
+        item := line.Get(k)
+        if item >= 0:
+            step := (item / 929 - prev % 3 + 3) % 3
+            row := prev + (if step == 2: -1 else: step end)
+            if row >= 0 and row < _MOST_ROWS:
+                prev = row
+                if from_right:
+                    v.right_row.Push(row)
+                    v.right_back.Push(k)
+                    v.right_value.Push(item % 929)
+                else:
+                    _vote_cell(v, row, k - 1, item % 929)
+                end
+            end
+        end
+        k++
+    end
+end
+
+func _winner(votes &: Vector<int>): int:
+    mut best := -1
+    mut most := 0
+    repeat votes.Len() in i:
+        if votes.Get(i) > most:
+            most = votes.Get(i)
+            best = i
+        end
+    end
+    ret best
+end
+
+func _power(base: int, e: int): int:
+    mut out := 1
+    mut b := base
+    mut k := e
+    until k > 0:
+        if (k & 1) != 0: out = out * b % 929 end
+        b = b * b % 929
+        k >>= 1
+    end
+    ret out
+end
+
+func _inverse(a: int): int:
+    ret _power(a, 927)
+end
+
+func _eval(poly &: Vector<int>, x: int): int:
+    mut out := 0
+    mut k := poly.Len() - 1
+    until k >= 0:
+        out = (out * x + poly.Get(k)) % 929
+        k--
+    end
+    ret out
+end
+
+func _syndromes(words &: Vector<int>, ecc: int, out &: Vector<int>): bool:
+    out.Clear()
+    mut any := false
+    mut root := 1
+    n := words.Len()
+    repeat ecc:
+        root = root * 3 % 929
+        mut s := 0
+        repeat n in i:
+            s = (s * root + words.Get(i)) % 929
+        end
+        out.Push(s)
+        if s != 0: any = true end
+    end
+    ret any
+end
+
+func _correct(words &: Vector<int>, erased &: Vector<int>, ecc: int): int:
+    n := words.Len()
+    f := erased.Len()
+    if f > 0 and f > ecc - 2: ret -1 end
+    mut syn := Vector {} as Vector<int>
+    defer syn.Free()
+    if not _syndromes(words, ecc, syn): ret f end
+    mut cur := Vector {} as Vector<int>
+    mut prev := Vector {} as Vector<int>
+    mut next := Vector {} as Vector<int>
+    mut omega := Vector {} as Vector<int>
+    defer cur.Free()
+    defer prev.Free()
+    defer next.Free()
+    defer omega.Free()
+    repeat ecc + 1:
+        cur.Push(0)
+        prev.Push(0)
+        next.Push(0)
+    end
+    cur.Set(0, 1)
+    repeat f in e:
+        x := _power(3, n - 1 - erased.Get(e))
+        mut k := e + 1
+        until k > 0:
+            cur.Set(k, (cur.Get(k) + (929 - x) * cur.Get(k - 1)) % 929)
+            k--
+        end
+    end
+    repeat ecc + 1 in k:
+        prev.Set(k, cur.Get(k))
+    end
+    mut len := f
+    mut r := f + 1
+    until r <= ecc:
+        mut d := 0
+        repeat len + 1 in i:
+            if i < r: d = (d + cur.Get(i) * syn.Get(r - i - 1)) % 929 end
+        end
+        mut grow := false
+        if d != 0:
+            repeat ecc + 1 in k:
+                below := if k > 0: prev.Get(k - 1) else: 0 end
+                next.Set(k, (cur.Get(k) + (929 - d) * below) % 929)
+            end
+            grow = 2 * len <= r + f - 1
+        end
+        if grow:
+            scale := _inverse(d)
+            repeat ecc + 1 in k:
+                prev.Set(k, cur.Get(k) * scale % 929)
+            end
+            len = r + f - len
+        else:
+            mut k := ecc
+            until k > 0:
+                prev.Set(k, prev.Get(k - 1))
+                k--
+            end
+            prev.Set(0, 0)
+        end
+        if d != 0:
+            repeat ecc + 1 in k:
+                cur.Set(k, next.Get(k))
+            end
+        end
+        r++
+    end
+    errors := len - f
+    if len > ecc or errors < 0 or 2 * errors + f > ecc - 2: ret -1 end
+    repeat ecc in k:
+        mut s := 0
+        repeat k + 1 in i:
+            s = (s + cur.Get(i) * syn.Get(k - i)) % 929
+        end
+        omega.Push(s)
+    end
+    mut slope := Vector {} as Vector<int>
+    defer slope.Free()
+    repeat ecc in k:
+        slope.Push((k + 1) * cur.Get(k + 1) % 929)
+    end
+    mut roots := 0
+    repeat n in p:
+        inv := _inverse(_power(3, n - 1 - p))
+        if _eval(cur, inv) == 0:
+            below := _eval(slope, inv)
+            if below == 0: ret -1 end
+            fix := (929 - _eval(omega, inv)) % 929 * _inverse(below) % 929
+            words.Set(p, (words.Get(p) + 929 - fix) % 929)
+            roots++
+        end
+    end
+    if roots != len: ret -1 end
+    if _syndromes(words, ecc, syn): ret -1 end
+    ret len
+end
+
+func _utf8_ok(b &: Vector<u8>): bool:
+    n := b.Len()
+    mut i := 0
+    until i < n:
+        c := b.Get(i) as int
+        mut extra := 0
+        if c >= 0xC2 and c < 0xE0:
+            extra = 1
+        else c >= 0xE0 and c < 0xF0:
+            extra = 2
+        else c >= 0xF0 and c < 0xF5:
+            extra = 3
+        else c >= 0x80:
+            ret false
+        end
+        if i + extra >= n and extra > 0: ret false end
+        repeat extra in q:
+            if ((b.Get(i + 1 + q) as int) & 0xC0) != 0x80: ret false end
+        end
+        i += extra + 1
+    end
+    ret true
+end
+
+func _text_value(t &: _Text, v: int, out &: Vector<u8>):
+    mode := if t.shift >= 0: t.shift else: t.latch end
+    shifted := t.shift >= 0
+    t.shift = -1
+    if mode == _PUNCT:
+        if v < 29:
+            out.Push(_PUNCT_CHARS[v] as u8)
+        else not shifted:
+            t.latch = _ALPHA
+        end
+        ret
+    end
+    if v == 26:
+        out.Push(32 as u8)
+        ret
+    end
+    if mode == _MIXED:
+        if v < 25:
+            out.Push(_MIXED_CHARS[v] as u8)
+        else v == 25:
+            t.latch = _PUNCT
+        else v == 27:
+            t.latch = _LOWER
+        else v == 28:
+            t.latch = _ALPHA
+        else:
+            t.shift = _PUNCT
+        end
+        ret
+    end
+    if v < 26:
+        out.Push(((if mode == _LOWER: 97 else: 65 end) + v) as u8)
+    else v == 27:
+        if shifted: ret end
+        if mode == _LOWER:
+            t.shift = _ALPHA
+        else:
+            t.latch = _LOWER
+        end
+    else v == 28:
+        if not shifted: t.latch = _MIXED end
+    else:
+        if not shifted: t.shift = _PUNCT end
+    end
+end
+
+func _byte_run(words &: Vector<int>, start: int, stop: int, six: bool, out &: Vector<u8>): bool:
+    mut i := start
+    count := stop - start
+    mut groups := count / 5
+    if not six: groups = (count - 1) / 5 end
+    repeat groups:
+        mut v := 0 as i64
+        repeat 5 in q:
+            v = v * 900 + (words.Get(i + q) as i64)
+        end
+        if (v >> 48) != 0: ret false end
+        repeat 6 in q:
+            out.Push(((v >> (40 - 8 * q)) & 255) as u8)
+        end
+        i += 5
+    end
+    until i < stop:
+        if words.Get(i) > 255: ret false end
+        out.Push(words.Get(i) as u8)
+        i++
+    end
+    ret true
+end
+
+func _numeric_run(words &: Vector<int>, start: int, stop: int, out &: Vector<u8>): bool:
+    digits := Vector {} as Vector<int>
+    defer digits.Free()
+    mut i := start
+    until i < stop:
+        mut take := stop - i
+        if take > 15: take = 15 end
+        digits.Clear()
+        repeat take in q:
+            mut carry := words.Get(i + q)
+            repeat digits.Len() in d:
+                cur := digits.Get(d) * 900 + carry
+                digits.Set(d, cur % 10)
+                carry = cur / 10
+            end
+            until carry > 0:
+                digits.Push(carry % 10)
+                carry /= 10
+            end
+        end
+        mut d := digits.Len() - 1
+        if d < 0 or digits.Get(d) != 1: ret false end
+        d--
+        until d >= 0:
+            out.Push((48 + digits.Get(d)) as u8)
+            d--
+        end
+        i += take
+    end
+    ret true
+end
+
+func _parse(words &: Vector<int>, n: int, out &: Vector<u8>, eci &: int): bool:
+    mut i := 1
+    mut mode := 900
+    mut text := _Text {}
+    until i < n:
+        cw := words.Get(i)
+        if cw < 900:
+            if mode == 900:
+                _text_value(text, cw / 30, out)
+                _text_value(text, cw % 30, out)
+                i++
+            else:
+                mut e := i + 1
+                until e < n and words.Get(e) < 900:
+                    e++
+                end
+                if mode == 902:
+                    if not _numeric_run(words, i, e, out): ret false end
+                else:
+                    if not _byte_run(words, i, e, mode == 924, out): ret false end
+                end
+                i = e
+            end
+            continue
+        end
+        i++
+        if cw == 900:
+            mode = 900
+            text = _Text {}
+        else cw == 901 or cw == 902 or cw == 924:
+            mode = cw
+        else cw == 913:
+            if i >= n or words.Get(i) > 255: ret false end
+            out.Push(words.Get(i) as u8)
+            text.shift = -1
+            i++
+        else cw == 927 or cw == 925:
+            if i >= n: ret false end
+            if cw == 927:
+                value := words.Get(i)
+                if value != 1 and value != 3 and value != 8 and value != 24 and value != 26 and
+                    value != 899: ret false end
+                if value != 899: eci = value end
+            end
+            i++
+        else cw == 926:
+            i += 2
+        else cw == 922 or cw == 923 or cw == 928:
+            break
+        else cw != 921:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _iso_arabic(ch: int): int:
+    if ch == 0xAC or ch == 0xBB or ch == 0xBF or (ch >= 0xC1 and ch <= 0xDA) or
+        (ch >= 0xE0 and ch <= 0xF2): ret ch + 0x560 end
+    if ch == 0xA0 or ch == 0xA4 or ch == 0xAD: ret ch end
+    ret 0xFFFD
+end
+
+func _finish(v &: _Votes, out &: Decoded):
+    a := _winner(v.rows)
+    b := _winner(v.level)
+    c := _winner(v.cols)
+    if a < 0 or b < 0 or c < 0: ret end
+    rows := a * 3 + b % 3 + 1
+    level := b / 3
+    cols := c + 1
+    if rows < 3 or rows > _MOST_ROWS or level > 8: ret end
+    total := rows * cols
+    ecc := 2 << level
+    if total > 928 or ecc >= total: ret end
+    repeat v.right_row.Len() in i:
+        col := cols - v.right_back.Get(i)
+        if col >= 0: _vote_cell(v, v.right_row.Get(i), col, v.right_value.Get(i)) end
+    end
+    v.right_row.Clear()
+    v.right_back.Clear()
+    v.right_value.Clear()
+    mut words := Vector {} as Vector<int>
+    mut erased := Vector {} as Vector<int>
+    defer words.Free()
+    defer erased.Free()
+    repeat rows in r:
+        repeat cols in col:
+            base := (r * _MOST_COLUMNS + col) * _CHOICES
+            mut best := 0
+            mut most := 0
+            repeat _CHOICES in q:
+                if v.count.Get(base + q) > most:
+                    most = v.count.Get(base + q)
+                    best = v.value.Get(base + q)
+                end
+            end
+            if most == 0: erased.Push(words.Len()) end
+            words.Push(best)
+        end
+    end
+    fixed := _correct(words, erased, ecc)
+    if fixed < 0: ret end
+    n := words.Get(0)
+    if n < 1 or n > total - ecc: ret end
+    mut bytes := Vector {} as Vector<u8>
+    defer bytes.Free()
+    mut eci := -1
+    if not _parse(words, n, bytes, eci): ret end
+    mut sb := str.NewBuilder()
+    mut latin := eci == 1 or eci == 3
+    if eci == -1 and not _utf8_ok(bytes): latin = true end
+    repeat bytes.Len() in i:
+        ch := bytes.Get(i) as int
+        if eci == 24 and ch >= 128:
+            str.BufAppendCp(sb, _WINDOWS_1256[ch - 128])
+        else eci == 8 and ch >= 128:
+            str.BufAppendCp(sb, _iso_arabic(ch))
+        else latin and ch >= 128:
+            str.BufAppendCp(sb, ch)
+        else:
+            str.BufAppendChar(sb, ch)
+        end
+    end
+    out.found = true
+    out.text = str.BufStr(sb)
+    out.corrected = fixed
+    str.BufFree(sb)
+end
+
+func _bits(code: Code, at: int, count: int): int:
+    mut out := 0
+    repeat count in i:
+        out = (out << 1) | (if code.modules.Get(at + i) != (0 as u8): 1 else: 0 end)
+    end
+    ret out
+end
+
+@en "Decode"
+@fa "خواندن"
+pub func Decode(code: Code): Decoded:
+    mut out := Decoded {}
+    w := code.width
+    h := code.height
+    if w < 52 or w > 579 or h < 3 or h > 2000 or (w - 35) % 17 != 0: ret out end
+    if code.modules.Len() != w * h: ret out end
+    mut stops := 0
+    if w >= 86:
+        repeat h in y:
+            if _bits(code, y * w + w - 18, 18) == _STOP: stops++ end
+        end
+    end
+    full := w >= 86 and stops * 4 >= h
+    count := (if full: w - 35 else: w - 18 end) / 17
+    mut votes := _votes_new()
+    mut line := Vector {} as Vector<int>
+    defer line.Free()
+    repeat h in y:
+        line.Clear()
+        repeat count in k:
+            line.Push(_lookup(votes, _bits(code, y * w + 17 + 17 * k, 17)))
+        end
+        _vote_line(votes, line, false)
+        if full:
+            line.Clear()
+            repeat count in k:
+                line.Push(_lookup(votes, _bits(code, y * w + w - 35 - 17 * k, 17)))
+            end
+            _vote_line(votes, line, true)
+        end
+    end
+    _finish(votes, out)
+    _votes_free(votes)
+    ret out
+end

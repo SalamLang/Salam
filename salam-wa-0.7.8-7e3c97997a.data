@@ -10764,6 +10764,11 @@ pub pt: int = 0
 pub pl: int = 0
 pub pb: int = 0
 pub pr: int = 0
+pub dh: int = 1
+pub dw: int = 1
+pub count_pb: int = 0
+pub count_pr: int = 0
+pub ceiled: bool = false
 end
 func _norm_axis(axis: i64, rank: int): int:
 mut a := axis as int
@@ -10947,10 +10952,14 @@ end
 _emit(node, env, 0, y)
 ret true
 end
-func _ceil_adds(size: int, k: int, s: int, lo: int, hi: int): bool:
+func _ceil_pad(size: int, k: int, s: int, lo: int, hi &: int): bool:
 span := size + lo + hi - k
-if span < 0 or span % s == 0: ret false end
-ret (span / s + 1) * s < size + lo
+if span < 0: ret false end
+mut count := (span + s - 1) / s + 1
+if (count - 1) * s >= size + lo: count-- end
+if count == span / s + 1: ret false end
+hi = (count - 1) * s + k - size - lo
+ret true
 end
 func _same_pads(size: int, k: int, s: int, upper: bool, lo &: int, hi &: int):
 mut total := ((size + s - 1) / s - 1) * s + k - size
@@ -10974,16 +10983,9 @@ end
 func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
 if _two_ints(node, "strides", win.sh, win.sw, msg) == false: ret false end
 if _two_ints(node, "kernel_shape", win.kh, win.kw, msg) == false: ret false end
-kd := node.AttrIndex("dilations")
-if kd >= 0:
-d := node.attrs.Get(kd)
-repeat d.ints.Len() in i:
-if d.ints.Get(i) != 1:
-msg = node.op + ": dilations are not supported"
-ret false
-end
-end
-end
+if _two_ints(node, "dilations", win.dh, win.dw, msg) == false: ret false end
+ekh := (win.kh - 1) * win.dh + 1
+ekw := (win.kw - 1) * win.dw + 1
 mut mode := "NOTSET"
 ka := node.AttrIndex("auto_pad")
 if ka >= 0:
@@ -10992,8 +10994,8 @@ if str.Len(a.s) > 0: mode = a.s end
 end
 if str.Equals(mode, "SAME_UPPER") or str.Equals(mode, "SAME_LOWER"):
 upper := str.Equals(mode, "SAME_UPPER")
-_same_pads(h, win.kh, win.sh, upper, win.pt, win.pb)
-_same_pads(w, win.kw, win.sw, upper, win.pl, win.pr)
+_same_pads(h, ekh, win.sh, upper, win.pt, win.pb)
+_same_pads(w, ekw, win.sw, upper, win.pl, win.pr)
 else str.Equals(mode, "NOTSET"):
 kp := node.AttrIndex("pads")
 if kp >= 0:
@@ -11015,15 +11017,73 @@ else str.Equals(mode, "VALID") == false:
 msg = node.op + ": unknown auto_pad " + mode
 ret false
 end
+win.count_pb = win.pb
+win.count_pr = win.pr
 if node.AttrInt("ceil_mode", 0) != 0:
-if _ceil_adds(
-h, win.kh, win.sh, win.pt, win.pb
-) or _ceil_adds(w, win.kw, win.sw, win.pl, win.pr):
-msg = node.op + ": ceil_mode is not supported for this input size"
-ret false
-end
+high := _ceil_pad(h, ekh, win.sh, win.pt, win.pb)
+wide := _ceil_pad(w, ekw, win.sw, win.pl, win.pr)
+win.ceiled = high or wide
 end
 ret true
+end
+func _dilate(w &: tensor.Tensor, dh: int, dw: int): tensor.Tensor:
+kh := w.shape.Get(2)
+kw := w.shape.Get(3)
+eh := (kh - 1) * dh + 1
+ew := (kw - 1) * dw + 1
+planes := w.shape.Get(0) * w.shape.Get(1)
+out := tensor.Zeros4(w.shape.Get(0), w.shape.Get(1), eh, ew)
+p := w.data.data
+q := out.data.data
+repeat planes in c:
+repeat kh in i:
+repeat kw in j: q[(c * eh + i * dh) * ew + j * dw] = p[(c * kh + i) * kw + j] end
+end
+end
+ret out
+end
+func _window_pool(x &: tensor.Tensor, win &: _Window, is_max: bool, count_pad: bool): tensor.Tensor:
+h := x.shape.Get(2)
+w := x.shape.Get(3)
+ekh := (win.kh - 1) * win.dh + 1
+ekw := (win.kw - 1) * win.dw + 1
+if win.pt >= ekh or win.pl >= ekw: ret tensor.Empty() end
+if h + win.pt + win.pb < ekh or w + win.pl + win.pr < ekw: ret tensor.Empty() end
+oh := (h + win.pt + win.pb - ekh) / win.sh + 1
+ow := (w + win.pl + win.pr - ekw) / win.sw + 1
+planes := x.shape.Get(0) * x.shape.Get(1)
+out := tensor.Zeros4(x.shape.Get(0), x.shape.Get(1), oh, ow)
+p := x.data.data
+q := out.data.data
+repeat planes in c:
+repeat oh in oi:
+repeat ow in oj:
+mut best := -3.4028234e38 as f32
+mut sum := 0.0 as f32
+mut count := 0
+repeat win.kh in ki:
+i := oi * win.sh - win.pt + ki * win.dh
+if i >= h + win.count_pb: continue end
+repeat win.kw in kj:
+j := oj * win.sw - win.pl + kj * win.dw
+if j >= w + win.count_pr: continue end
+if i >= 0 and i < h and j >= 0 and j < w:
+v := p[(c * h + i) * w + j]
+if v > best: best = v end
+sum += v
+count++
+else count_pad and i >= -win.pt and j >= -win.pl:
+count++
+end
+end
+end
+mut got := best
+if not is_max: got = count > 0 ? sum / (count as f32) : 0.0 as f32 end
+q[(c * oh + oi) * ow + oj] = got
+end
+end
+end
+ret out
 end
 func _conv(model &: Model, node &: Node, env &: _Env): bool:
 mut x := tensor.Empty()
@@ -11048,9 +11108,16 @@ if node.inputs.Len() > 2 and str.Len(node.inputs.Get(2)) > 0:
 if _in(model, node, env, 2, bias) == false: ret false end
 end
 group := node.AttrInt("group", 1) as int
+dilated := win.dh > 1 or win.dw > 1
+mut kernel := tensor.Empty()
+if dilated: kernel = _dilate(w, win.dh, win.dw) else:
+kernel.data = w.data
+kernel.shape = w.shape
+end
 mut y := tensor.Conv2DPadded(
-x, w, bias, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr, group
+x, kernel, bias, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr, group
 )
+if dilated: kernel.Free() end
 if y.IsEmpty():
 model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w) + ", group " + group
 ret false
@@ -11072,22 +11139,17 @@ model.error = msg
 ret false
 end
 mut y := tensor.Empty()
-if str.Equals(node.op, "MaxPool"):
+is_max := str.Equals(node.op, "MaxPool")
+count_pad := node.AttrInt("count_include_pad", 0) != 0
+if win.dh > 1 or win.dw > 1 or win.ceiled:
+y = _window_pool(x, win, is_max, count_pad)
+else is_max:
 y = tensor.MaxPool2DPadded(
 x, win.kh, win.kw, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr
 )
 else:
 y = tensor.AvgPool2DPadded(
-x,
-win.kh,
-win.kw,
-win.sh,
-win.sw,
-win.pt,
-win.pl,
-win.pb,
-win.pr,
-node.AttrInt("count_include_pad", 0) != 0
+x, win.kh, win.kw, win.sh, win.sw, win.pt, win.pl, win.pb, win.pr, count_pad
 )
 end
 if y.IsEmpty():

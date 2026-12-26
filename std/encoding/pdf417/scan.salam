@@ -1,0 +1,556 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package pdf417
+
+import image
+import math
+import mem
+
+const _MOST_BYTES := 2147483647
+
+const _MOST_PIXELS_SIDE := 65535
+
+const _LEAST_SIDE := 30
+
+const _BLOCK := 32
+
+const _MOST_LINES := 900
+
+const _START_GAPS := [9, 2, 2, 2, 2, 2, 4]
+
+const _STOP_GAPS := [8, 2, 4, 4, 2, 2, 3, 3]
+
+const _SLOPES := [0.09, -0.09, 0.18, -0.18, 0.27, -0.27, 0.36, -0.36, 0.46, -0.46]
+
+struct _Pic:
+    pub gray: u8* = null
+    pub width: int = 0
+    pub height: int = 0
+    pub stride: int = 0
+    pub turn: int = 0
+    pub wide: int = 0
+    pub high: int = 0
+    pub cut: int = 128
+    pub local: bool = false
+end
+
+struct _Line:
+    pub pix: Vector<int> = Vector {}
+    pub low: Vector<int> = Vector {}
+    pub top: Vector<int> = Vector {}
+    pub edges: Vector<f64> = Vector {}
+    pub words: Vector<int> = Vector {}
+    pub start_x: Vector<f64> = Vector {}
+    pub start_y: Vector<f64> = Vector {}
+    pub stop_x: Vector<f64> = Vector {}
+    pub stop_y: Vector<f64> = Vector {}
+    pub module: f64 = 0.0
+end
+
+func _line_free(l &: _Line):
+    l.pix.Free()
+    l.low.Free()
+    l.top.Free()
+    l.edges.Free()
+    l.words.Free()
+    l.start_x.Free()
+    l.start_y.Free()
+    l.stop_x.Free()
+    l.stop_y.Free()
+end
+
+func _pixel(s &: _Pic, x: int, y: int): int:
+    if x < 0 or y < 0 or x >= s.wide or y >= s.high: ret 255 end
+    mut px := x
+    mut py := y
+    if s.turn == 1:
+        px = y
+        py = s.height - 1 - x
+    else s.turn == 2:
+        px = s.width - 1 - x
+        py = s.height - 1 - y
+    else s.turn == 3:
+        px = s.width - 1 - y
+        py = x
+    end
+    ret s.gray[py * s.stride + px] as int
+end
+
+func _sample(s &: _Pic, x: f64, y: f64): int:
+    mut x0 := x as int
+    if x < (x0 as f64): x0-- end
+    mut y0 := y as int
+    if y < (y0 as f64): y0-- end
+    fx := x - (x0 as f64)
+    fy := y - (y0 as f64)
+    a := _pixel(s, x0, y0) as f64
+    b := _pixel(s, x0 + 1, y0) as f64
+    c := _pixel(s, x0, y0 + 1) as f64
+    d := _pixel(s, x0 + 1, y0 + 1) as f64
+    above := a + (b - a) * fx
+    below := c + (d - c) * fx
+    ret (above + (below - above) * fy + 0.5) as int
+end
+
+func _global_cut(gray: u8*, width: int, height: int, stride: int): int:
+    mut hist := Vector {} as Vector<int>
+    defer hist.Free()
+    repeat 256:
+        hist.Push(0)
+    end
+    mut step := height / 400
+    if step < 1: step = 1 end
+    mut total := 0
+    mut y := 0
+    until y < height:
+        repeat width in x:
+            v := gray[y * stride + x] as int
+            hist.Set(v, hist.Get(v) + 1)
+            total++
+        end
+        y += step
+    end
+    mut sum := 0.0
+    repeat 256 in i:
+        sum += (i as f64) * (hist.Get(i) as f64)
+    end
+    mut below := 0
+    mut below_sum := 0.0
+    mut best := 0.0
+    mut first := 127
+    mut last := 127
+    repeat 256 in i:
+        below += hist.Get(i)
+        below_sum += (i as f64) * (hist.Get(i) as f64)
+        above := total - below
+        if below > 0 and above > 0:
+            gap := below_sum / (below as f64) - (sum - below_sum) / (above as f64)
+            spread := (below as f64) * (above as f64) * gap * gap
+            if spread > best:
+                best = spread
+                first = i
+                last = i
+            else spread == best:
+                last = i
+            end
+        end
+    end
+    ret (first + last) / 2 + 1
+end
+
+func _find_edges(s &: _Pic, l &: _Line):
+    n := l.pix.Len()
+    l.edges.Clear()
+    if n == 0: ret end
+    if s.local:
+        l.low.Clear()
+        l.top.Clear()
+        mut at := 0
+        until at < n:
+            mut lo := 255
+            mut hi := 0
+            mut i := at
+            until i < n and i < at + _BLOCK:
+                v := l.pix.Get(i)
+                if v < lo: lo = v end
+                if v > hi: hi = v end
+                i++
+            end
+            l.low.Push(lo)
+            l.top.Push(hi)
+            at += _BLOCK
+        end
+    end
+    blocks := l.low.Len()
+    mut cut := s.cut
+    mut dark := false
+    mut last := 255
+    repeat n in i:
+        if s.local and i % _BLOCK == 0:
+            b := i / _BLOCK
+            mut lo := 255
+            mut hi := 0
+            mut k := b - 1
+            until k <= b + 1:
+                if k >= 0 and k < blocks:
+                    if l.low.Get(k) < lo: lo = l.low.Get(k) end
+                    if l.top.Get(k) > hi: hi = l.top.Get(k) end
+                end
+                k++
+            end
+            cut = if hi - lo >= 32: (lo + hi + 1) / 2 else: s.cut end
+        end
+        v := l.pix.Get(i)
+        if (v < cut) != dark:
+            mut part := 0.5
+            if v != last: part = ((cut as f64) - 0.5 - (last as f64)) / ((v - last) as f64) end
+            if part < 0.0: part = 0.0 end
+            if part > 1.0: part = 1.0 end
+            l.edges.Push((i as f64) - 1.0 + part)
+            dark = not dark
+        end
+        last = v
+    end
+    if dark: l.edges.Push((n as f64) - 0.5) end
+end
+
+func _is_start(l &: _Line, i: int): bool:
+    if i < 0 or i + 8 >= l.edges.Len(): ret false end
+    unit := (l.edges.Get(i + 8) - l.edges.Get(i)) / 17.0
+    if unit < 0.9 or l.edges.Get(i + 1) - l.edges.Get(i) < 5.0 * unit: ret false end
+    repeat 7 in j:
+        gap := l.edges.Get(i + j + 2) - l.edges.Get(i + j)
+        slack := if j == 0: unit else: 0.65 * unit end
+        if math.Abs(gap - (_START_GAPS[j] as f64) * unit) > slack: ret false end
+    end
+    ret true
+end
+
+func _is_stop(l &: _Line, i: int): bool:
+    if i < 0 or i + 9 >= l.edges.Len(): ret false end
+    unit := (l.edges.Get(i + 9) - l.edges.Get(i)) / 18.0
+    if unit < 0.9 or l.edges.Get(i + 1) - l.edges.Get(i) < 4.5 * unit: ret false end
+    repeat 8 in j:
+        gap := l.edges.Get(i + j + 2) - l.edges.Get(i + j)
+        slack := if j == 0: unit else: 0.65 * unit end
+        if math.Abs(gap - (_STOP_GAPS[j] as f64) * unit) > slack: ret false end
+    end
+    ret true
+end
+
+func _codeword(v &: _Votes, l &: _Line, p: int): int:
+    total := l.edges.Get(p + 8) - l.edges.Get(p)
+    if total <= 0.0: ret -1 end
+    mut wide := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    repeat 8 in i:
+        wide[i] = (l.edges.Get(p + i + 1) - l.edges.Get(p + i)) * 17.0 / total
+    end
+    mut gaps := [0, 0, 0, 0, 0, 0, 0]
+    repeat 7 in i:
+        gaps[i] = (wide[i] + wide[i + 1] + 0.5) as int
+    end
+    mut best := -1
+    mut least := 2.5
+    mut size := [0, 0, 0, 0, 0, 0, 0, 0]
+    mut first := 1
+    until first <= 6:
+        size[0] = first
+        mut sum := first
+        mut fits := true
+        repeat 7 in i:
+            size[i + 1] = gaps[i] - size[i]
+            if size[i + 1] < 1 or size[i + 1] > 6: fits = false end
+            sum += size[i + 1]
+        end
+        first++
+        if not fits or sum != 17: continue end
+        mut pattern := 0
+        repeat 8 in i:
+            repeat size[i]:
+                pattern = (pattern << 1) | (if i % 2 == 0: 1 else: 0 end)
+            end
+        end
+        found := _lookup(v, pattern)
+        if found < 0: continue end
+        mut bias := 0.0
+        repeat 8 in i:
+            d := wide[i] - (size[i] as f64)
+            bias += if i % 2 == 0: d else: -d end
+        end
+        bias /= 8.0
+        mut miss := 0.0
+        repeat 8 in i:
+            d := wide[i] - (size[i] as f64) - (if i % 2 == 0: bias else: -bias end)
+            miss += d * d
+        end
+        if miss < least:
+            least = miss
+            best = found
+        end
+    end
+    ret best
+end
+
+func _nearest_edge(l &: _Line, target: f64, reach: f64): int:
+    mut lo := 0
+    mut hi := l.edges.Len()
+    until lo < hi:
+        mid := (lo + hi) / 2
+        if l.edges.Get(mid) < target:
+            lo = mid + 1
+        else:
+            hi = mid
+        end
+    end
+    mut best := -1
+    mut least := reach
+    mut k := lo - 3
+    until k <= lo + 2:
+        if k >= 0 and k < l.edges.Len() and k % 2 == 0:
+            off := math.Abs(l.edges.Get(k) - target)
+            if off <= least:
+                least = off
+                best = k
+            end
+        end
+        k++
+    end
+    ret best
+end
+
+func _read_right(v &: _Votes, l &: _Line, from: int, unit: f64):
+    l.words.Clear()
+    mut p := from
+    mut wide := unit
+    mut missed := 0
+    until l.words.Len() < _MOST_COLUMNS + 2 and missed < 4:
+        if _is_stop(l, p): break end
+        span := if p + 8 < l.edges.Len(): l.edges.Get(p + 8) - l.edges.Get(p) else: -1.0 end
+        if math.Abs(span - 17.0 * wide) <= 2.0 * wide:
+            word := _codeword(v, l, p)
+            l.words.Push(word)
+            missed = if word < 0: missed + 1 else: 0 end
+            wide = (wide + span / 17.0) / 2.0
+            p += 8
+        else:
+            next := _nearest_edge(l, l.edges.Get(p) + 17.0 * wide, 2.5 * wide)
+            if next <= p: break end
+            l.words.Push(-1)
+            missed++
+            p = next
+        end
+    end
+    _vote_line(v, l.words, false)
+end
+
+func _read_left(v &: _Votes, l &: _Line, from: int, unit: f64):
+    l.words.Clear()
+    mut p := from
+    mut wide := unit
+    mut missed := 0
+    until l.words.Len() < _MOST_COLUMNS + 2 and missed < 4 and p >= 8:
+        if _is_start(l, p - 8): break end
+        span := l.edges.Get(p) - l.edges.Get(p - 8)
+        if math.Abs(span - 17.0 * wide) <= 2.0 * wide:
+            word := _codeword(v, l, p - 8)
+            l.words.Push(word)
+            missed = if word < 0: missed + 1 else: 0 end
+            wide = (wide + span / 17.0) / 2.0
+            p -= 8
+        else:
+            next := _nearest_edge(l, l.edges.Get(p) - 17.0 * wide, 2.5 * wide)
+            if next < 0 or next >= p: break end
+            l.words.Push(-1)
+            missed++
+            p = next
+        end
+    end
+    _vote_line(v, l.words, true)
+end
+
+func _read_line(v &: _Votes, l &: _Line, origin: f64, dx: f64, dy: f64):
+    mut i := 0
+    until i + 8 < l.edges.Len():
+        if _is_start(l, i):
+            unit := (l.edges.Get(i + 8) - l.edges.Get(i)) / 17.0
+            l.start_x.Push(l.edges.Get(i) * dx)
+            l.start_y.Push(origin + l.edges.Get(i) * dy)
+            l.module = unit
+            _read_right(v, l, i + 8, unit)
+            i += 8
+        else _is_stop(l, i):
+            unit := (l.edges.Get(i + 9) - l.edges.Get(i)) / 18.0
+            l.stop_x.Push(l.edges.Get(i + 9) * dx)
+            l.stop_y.Push(origin + l.edges.Get(i + 9) * dy)
+            l.module = unit
+            _read_left(v, l, i, unit)
+            i += 2
+        else:
+            i += 2
+        end
+    end
+end
+
+func _scan(s &: _Pic, v &: _Votes, l &: _Line, slope: f64):
+    l.start_x.Clear()
+    l.start_y.Clear()
+    l.stop_x.Clear()
+    l.stop_y.Clear()
+    norm := math.Sqrt(1.0 + slope * slope)
+    dx := 1.0 / norm
+    dy := -slope / norm
+    drop := slope * (s.wide as f64)
+    mut origin := if slope < 0.0: drop else: 0.0 end
+    last := (s.high as f64) + (if slope > 0.0: drop else: 0.0 end)
+    step := s.high / _MOST_LINES + 1
+    count := (s.wide as f64) * norm
+    until origin < last:
+        l.pix.Clear()
+        if slope == 0.0:
+            y := origin as int
+            repeat s.wide in x:
+                l.pix.Push(_pixel(s, x, y))
+            end
+        else:
+            mut t := 0.0
+            until t < count:
+                l.pix.Push(_sample(s, t * dx, origin + t * dy))
+                t++
+            end
+        end
+        _find_edges(s, l)
+        _read_line(v, l, origin, dx, dy)
+        origin += step as f64
+    end
+end
+
+func _fit(xs &: Vector<f64>, ys &: Vector<f64>, unit: f64, slope &: f64): bool:
+    n := xs.Len()
+    if n < 6: ret false end
+    mut a := 0.0
+    mut b := 0.0
+    mut reach := 1000000.0
+    repeat 5 in round:
+        mut count := 0.0
+        mut sx := 0.0
+        mut sy := 0.0
+        mut syy := 0.0
+        mut sxy := 0.0
+        repeat n in i:
+            x := xs.Get(i)
+            y := ys.Get(i)
+            if math.Abs(x - a - b * y) <= reach:
+                count++
+                sx += x
+                sy += y
+                syy += y * y
+                sxy += x * y
+            end
+        end
+        below := count * syy - sy * sy
+        if count < 6.0 or below <= 0.0: ret false end
+        b = (count * sxy - sx * sy) / below
+        a = (sx - b * sy) / count
+        reach = unit * (if round == 0: 6.0 else round == 1: 3.0 else: 1.5 end)
+    end
+    if math.Abs(b) > 0.8: ret false end
+    slope = b
+    ret true
+end
+
+func _slope_of(l &: _Line, slope &: f64): bool:
+    if l.start_x.Len() >= l.stop_x.Len(): ret _fit(l.start_x, l.start_y, l.module, slope) end
+    ret _fit(l.stop_x, l.stop_y, l.module, slope)
+end
+
+func _attempt(s &: _Pic, v &: _Votes, l &: _Line, slope: f64, out &: Decoded):
+    _votes_reset(v)
+    _scan(s, v, l, slope)
+    if l.start_x.Len() > 0 or l.stop_x.Len() > 0: _finish(v, out) end
+end
+
+func _tilted(s &: _Pic, v &: _Votes, l &: _Line, out &: Decoded):
+    mut guess := 0.0
+    fitted := _slope_of(l, guess)
+    mut k := if fitted: 0 else: 1 end
+    until k <= _SLOPES.len and not out.found:
+        slope := if k == 0: guess else: _SLOPES[k - 1] end
+        k++
+        if math.Abs(slope) <= 0.004: continue end
+        _attempt(s, v, l, slope, out)
+        mut again := 0.0
+        if not out.found and _slope_of(l, again) and math.Abs(again - slope) > 0.01:
+            _attempt(s, v, l, again, out)
+        end
+    end
+end
+
+func _picture(gray: u8*, width: int, height: int, stride: int): Decoded:
+    mut out := Decoded {}
+    mut s := _Pic {
+        gray = gray,
+        width = width,
+        height = height,
+        stride = stride,
+        cut = _global_cut(gray, width, height, stride)
+    }
+    mut votes := _votes_new()
+    mut line := _Line {}
+    turns := [0, 2, 1, 3]
+    mut hits := [false, false, false, false, false, false, false, false]
+    mut pass := 0
+    until pass < 16 and not out.found:
+        s.local = pass % 8 >= 4
+        s.turn = turns[pass % 4]
+        s.wide = if s.turn % 2 == 0: width else: height end
+        s.high = if s.turn % 2 == 0: height else: width end
+        if pass < 8:
+            _attempt(s, votes, line, 0.0, out)
+            hits[pass] = line.start_x.Len() > 0 or line.stop_x.Len() > 0
+        else hits[pass - 8]:
+            _votes_reset(votes)
+            _scan(s, votes, line, 0.0)
+            _tilted(s, votes, line, out)
+        end
+        pass++
+    end
+    _line_free(line)
+    _votes_free(votes)
+    ret out
+end
+
+func _side(n: int): bool:
+    ret n >= _LEAST_SIDE and n <= _MOST_PIXELS_SIDE
+end
+
+@en "DecodeLuma"
+@fa "خواندن روشنایی"
+pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _side(width) or not _side(height) or stride < width: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    ret _picture(pixels, width, height, stride)
+end
+
+@en "DecodeRGBA"
+@fa "خواندن آر جی بی ای"
+pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _side(width) or not _side(height): ret Decoded {} end
+    if stride < width * 4: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    buf := mem.Allocate((width * height) as u64)
+    if buf == null: ret Decoded {} end
+    gray := buf as u8*
+    repeat height in y:
+        row := y * stride
+        repeat width in x:
+            off := row + x * 4
+            r := pixels[off] as int
+            g := pixels[off + 1] as int
+            b := pixels[off + 2] as int
+            a := pixels[off + 3] as int
+            mut v := (r * 77 + g * 150 + b * 29) >> 8
+            if a < 255: v = (v * a + 255 * (255 - a)) / 255 end
+            gray[y * width + x] = v as u8
+        end
+    end
+    out := _picture(gray, width, height, width)
+    mem.Free(buf)
+    ret out
+end
+
+@en "Decode"
+@fa "خواندن"
+pub func Decode(img: image.Image): Decoded:
+    if image.IsEmpty(img) or not _side(img.width): ret Decoded {} end
+    ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
+end

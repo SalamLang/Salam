@@ -1,0 +1,203 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import encoding.parquet
+import mem
+
+const ROWS := `[{"id": 1, "who": {"name": "Sara", "born": "1999-04-01"}, "marks": {"math": 19.5, "art": null}, "grid": [[1, 2], [], null, [3]]}, {"id": 2, "who": {"name": "Omid \u0633"}, "marks": {}, "grid": []}, {"id": 3}]`
+
+func show(w: parquet.Writer) throw:
+    mut f := try parquet.FromBytes(w.Data(), w.Size())
+    defer f.Free()
+    repeat f.Len() in i:
+        c := f.At(i)
+        println c.name, c.kind, c.nullable, c.list
+    end
+    text := try f.ToJson()
+    println text
+    mem.Free(text as void*)
+end
+
+func by_hand() throw:
+    mut w := parquet.NewWriter()
+    defer w.Free()
+    w.SetCodec(parquet.Codec.Lz4)
+    w.SetGroupRows(2)
+    id := w.Column("id", parquet.Type.Int32)
+    who := w.Struct("who", true)
+    name := w.Column("name", parquet.Type.String, who)
+    age := w.Optional("age", parquet.Type.Int8, who)
+    shelf := w.Map("shelf", true)
+    key := w.Column("", parquet.Type.String, shelf)
+    books := w.List("", true, shelf)
+    book := w.Struct("", false, books)
+    title := w.Column("title", parquet.Type.String, book)
+    stars := w.Optional("stars", parquet.Type.Float16, book)
+    repeat 5 in i:
+        w.Add(id, i)
+        if i == 1: w.AddNull(who) else:
+            w.Add(name, "n" + i)
+            if i == 2: w.AddNull(age) else:
+                w.Add(age, 20 + i)
+            end
+        end
+        if i == 3: w.AddNull(shelf) else:
+            w.OpenList(shelf)
+            repeat i in k:
+                w.Add(key, "k" + k)
+                if k == 1: w.AddNull(books) else:
+                    w.OpenList(books)
+                    repeat k in n:
+                        w.Add(title, "b" + n)
+                        if n == 1: w.AddNull(stars) else:
+                            w.Add(stars, 1.5 + (n as f64))
+                        end
+                    end
+                    w.CloseList(books)
+                end
+            end
+            w.CloseList(shelf)
+        end
+    end
+    try w.Finish()
+    try show(w)
+end
+
+func from_json() throw:
+    mut w := parquet.NewWriter()
+    defer w.Free()
+    w.Column("id", parquet.Type.UInt64)
+    who := w.Struct("who", true)
+    w.Column("name", parquet.Type.String, who)
+    w.Optional("born", parquet.Type.Date, who)
+    marks := w.Map("marks", true)
+    w.Column("key", parquet.Type.String, marks)
+    w.Optional("value", parquet.Type.Double, marks)
+    grid := w.List("grid", true)
+    row := w.List("row", true, grid)
+    w.Column("cell", parquet.Type.Int16, row)
+    w.AddJson(ROWS)
+    w.AddJson(`{"who": null, "id": 18446744073709551615, "grid": [null]}`)
+    try w.Finish()
+    try show(w)
+    mut f := try parquet.FromBytes(w.Data(), w.Size())
+    defer f.Free()
+    mut c := try f.Read("grid")
+    defer c.Free()
+    println c.Rows(), c.Len(), c.Nulls(), c.Start(3), c.End(3)
+end
+
+func halves() throw:
+    mut w := parquet.NewWriter()
+    defer w.Free()
+    h := w.Column("h", parquet.Type.Float16)
+    values := [
+        0.0, 1.0, -2.5, 65504.0, 65520.0, 0.1, 0.00006103515625, 0.000000059604644775390625, 1.0e-9
+    ]
+    each v in values: w.Add(h, v) end
+    w.Add(h, 7)
+    try w.Finish()
+    mut f := try parquet.FromBytes(w.Data(), w.Size())
+    defer f.Free()
+    mut c := try f.Read("h")
+    defer c.Free()
+    repeat c.Len() in i: println c.Text(i) end
+    s := try f.Stats(0, "h")
+    println s.min, s.max
+    mem.Free(s.min as void*)
+    mem.Free(s.max as void*)
+end
+
+func finish(label: str, w &: parquet.Writer):
+    try:
+        w.Finish()
+        println label + ": ok"
+    catch e:
+        println label + ":", e.ToStr()
+        e.Release()
+    end
+    w.Free()
+end
+
+func shapes():
+    mut a := parquet.NewWriter()
+    s := a.Struct("s")
+    x := a.Column("x", parquet.Type.Int32, s)
+    a.Column("y", parquet.Type.Int32, s)
+    a.Add(x, 1)
+    finish("half a struct", a)
+
+    mut b := parquet.NewWriter()
+    m := b.Map("m")
+    b.Optional("key", parquet.Type.String, m)
+    finish("null key", b)
+
+    mut c := parquet.NewWriter()
+    c.Struct("s")
+    c.Column("i", parquet.Type.Int32)
+    c.Add(1, 5)
+    finish("empty struct", c)
+
+    mut d := parquet.NewWriter()
+    i := d.Column("i", parquet.Type.Int32)
+    d.Column("j", parquet.Type.Int32, i)
+    finish("child of a plain column", d)
+
+    mut e := parquet.NewWriter()
+    l := e.List("l")
+    n := e.Column("n", parquet.Type.Int32, l)
+    e.Add(n, 5)
+    finish("value outside its list", e)
+
+    mut g := parquet.NewWriter()
+    g.Add(g.Column("i", parquet.Type.Int32), 5)
+    g.Column("late", parquet.Type.Int32)
+    finish("late column", g)
+
+    mut h := parquet.NewWriter()
+    h.Column("s.x", parquet.Type.Int32)
+    h.Column("x", parquet.Type.Int32, h.Struct("s"))
+    finish("same dotted name", h)
+
+    mut k := parquet.NewWriter()
+    k.Column("t.x", parquet.Type.Int32)
+    k.Column("", parquet.Type.Int32, k.List("t.y"))
+    k.Column("x", parquet.Type.Int32, k.Struct("s"))
+    finish("other dotted names", k)
+end
+
+func bad_json():
+    each text in [
+        "", "{", `[{"a": 1},]`, `{"a": 1, "a": 2}`, `{"z": 1}`, `{"a": 1.5}`, `{"a": "1"}`,
+        `{"a": 99999999999}`, `{"a": 1} x`, "{}", `{"a": [1]}`, `{"a": 1, "b": "\ud83d"}`,
+        `{"a": 1, "b": "tab\tquote\" \ud83d\ude00"}`, "[]", `{"a": +1}`, `{"a": 01}`, `{"a": 1.}`,
+        `{"a": -}`, `{"a": 1, "c": "!"}`, `{"a": 1, "c": "YQ==\u0000YQ=="}`,
+        `{"a": 1, "d": "12345-01-01"}`, `{"a": 1, "d": "9999999999-01-01"}`
+    ]:
+        mut w := parquet.NewWriter()
+        w.Column("a", parquet.Type.Int32)
+        w.Optional("b", parquet.Type.String)
+        w.Optional("c", parquet.Type.Bytes)
+        w.Optional("d", parquet.Type.Date)
+        w.AddJson(text)
+        finish(text, w)
+    end
+end
+
+func main throw:
+    try by_hand()
+    try from_json()
+    try halves()
+    shapes()
+    bad_json()
+end

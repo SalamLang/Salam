@@ -1,9 +1,9 @@
 pkg.en = encoding/parquet
 pkg.name = encoding.parquet
 pkg.group = Encoding and data
-pkg.summary = Apache Parquet files: columnar tables with types, nulls, lists and compression.
+pkg.summary = Apache Parquet files: columnar tables with types, nulls, nested data and compression.
 pkg.title = The encoding.parquet package in Salam | Read and write Apache Parquet
-pkg.description = The encoding.parquet package in Salam: read and write Apache Parquet files with typed columns, nulls, lists, decimals, dates and Snappy, gzip, Brotli or Zstandard compression, with a tutorial.
+pkg.description = The encoding.parquet package in Salam: read and write Apache Parquet files with typed columns, nulls, lists, structs, maps, decimals, dates, encryption and Snappy, LZ4, gzip, Brotli or Zstandard compression, with a tutorial.
 pkg.import = encoding.parquet
 pkg.intro <<
 <p>Apache Parquet is a file format for tables. It stores each column together, with its type, encoded and compressed, so a program can read two columns out of fifty without touching the rest. Spark, pandas, DuckDB, BigQuery and most data tools read and write it. This package does both in pure Salam, with no outside library.</p>
@@ -24,15 +24,30 @@ pkg.intro <<
 <h2 id="guide-lists">4. Lists</h2>
 <p>A list column holds any number of values per row. Reading gives all items in one sequence, and <code>Start</code> and <code>End</code> give the items of one row.</p>
 {{example.encoding-parquet-guide-lists}}
-<p>Files from other tools may also hold structs, maps and lists of lists. Their inner columns have dotted names such as <code>author.name</code>, and <code>ToJson</code> rebuilds the whole rows.</p>
+
+<h2 id="guide-nested">5. Structs, maps and nested lists</h2>
+<p><code>Struct</code>, <code>List</code> and <code>Map</code> return a number too. Pass it as the last argument of a definition to put a column inside. A list holds one column, and a map holds its key and then its value. The simplest way to fill nested columns is <code>AddJson</code>, which takes one row as an object or many rows as an array.</p>
+{{example.encoding-parquet-guide-nested}}
+<p>You can also add the values one by one. <code>OpenList</code> and <code>CloseList</code> work on lists and maps, and <code>AddNull</code> on a struct, list or map makes the whole of it null. When you read, the inner columns have dotted names such as <code>author.name</code>, and <code>ToJson</code> rebuilds the whole rows.</p>
+
+<h2 id="guide-find">6. Find rows without reading everything</h2>
+<p><code>Spans</code> says which rows may hold the values you look for, and <code>ReadRows</code> reads just those rows of a column. Between them a search in a large file touches only a few pages of the disk. The answer may hold rows that do not match, so check the values, but it never leaves out one that does. Text or binary values that contain a zero byte cannot be searched for.</p>
+{{example.encoding-parquet-Index}}
+<p>This works best on a column whose values are in order, such as a time or a growing number. To look up single values in a column without order, such as a user name, call <code>SetBloom</code> for it when you write the file.</p>
+
+<h2 id="guide-key">7. Encrypt a file</h2>
+<p>Call <code>SetKey</code> before the first row, and give the same <code>Key</code> to <code>Open</code> or <code>FromBytes</code>. The data, the column names, the statistics and the indexes are all encrypted with AES-GCM, and a file that was changed or a wrong key gives an error. The optional prefix says what the file is, such as the table and the date. It is not stored in the file, so a reader that expects one file does not accept another that has the same key.</p>
+{{example.encoding-parquet-Key}}
+<p>Keep the key somewhere safe: without it nothing can be recovered. Do not use a password as the key. Make a random key, or derive one with a function such as <code>crypto.Pbkdf2HmacSha256Hex</code>.</p>
 
 <h2 id="limits">Limits</h2>
 <ul>
-<li>Writing covers plain columns and lists of plain values. Structs, maps and lists of lists can be read but not written.</li>
-<li>Encrypted files, LZO compression, the ALP encoding, and columns kept in a separate file are not supported and give an error with a code such as <code>parquet.encrypted</code>. LZ4 can be read but not written.</li>
+<li>Columns can be nested up to 24 levels deep when writing, and a map key must be a plain column that is never null.</li>
+<li>One key encrypts the whole file. Columns that have their own key, and keys of 24 bytes, are not supported. Some tools write files in the AES_GCM_CTR_V1 form: these can be read, but the format itself does not notice changes to their page data. DuckDB 2.0 cannot open an encrypted file, from this package or from pyarrow, when a column has more than one data page in a row group. For files that DuckDB must read, call <code>SetGroupRows(20000)</code> or a smaller number when the text is long: a page ends at 20,000 values or 1 MB.</li>
+<li>LZO compression, the ALP encoding, and columns kept in a separate file are not supported and give an error with a code such as <code>parquet.codec</code>.</li>
 <li>A column in memory holds at most about two billion values; read larger files with <code>ReadGroup</code>.</li>
 <li>The writer keeps the current row group in memory. It starts a new one after 1,048,576 rows, or 128 MB of text or binary data in one column.</li>
-<li>Bloom filters and page indexes are neither used nor written.</li>
+<li>Text and binary values longer than 256 bytes keep a column out of the page index, so a search in it has to look at more rows.</li>
 </ul>
 >>
 
@@ -46,7 +61,7 @@ doc.Type.UInt8 = An integer from 0 to 255.
 doc.Type.UInt16 = An integer from 0 to 65,535.
 doc.Type.UInt32 = An integer from 0 to 4,294,967,295.
 doc.Type.UInt64 = A 64 bit integer that is never negative. <code>Long</code> gives large ones as negative numbers; <code>Text</code> is always right.
-doc.Type.Float16 = A 16 bit floating point number. It can be read but not written.
+doc.Type.Float16 = A 16 bit floating point number. A number too large for it becomes infinity.
 doc.Type.Float = A 32 bit floating point number.
 doc.Type.Double = A 64 bit floating point number.
 doc.Type.String = UTF-8 text.
@@ -67,6 +82,7 @@ doc.Codec.Snappy = Fast, with moderate compression. This is the default.
 doc.Codec.Gzip = Slower and smaller than Snappy.
 doc.Codec.Brotli = Slower to write, with small files.
 doc.Codec.Zstd = A good balance of size and speed.
+doc.Codec.Lz4 = Very fast to read, with files about as large as with Snappy. Written in the form called LZ4_RAW, which tools from before 2021 may not read.
 doc.Encoding = How the writer lays out the values of a column before compression. The default suits most data.
 doc.Encoding.Auto = Uses a dictionary when that makes the column smaller, and plain values otherwise.
 doc.Encoding.Plain = Values one after another.
@@ -89,6 +105,13 @@ doc.Stats.min = The smallest value as text. The string is yours to free.
 doc.Stats.max = The largest value as text. The string is yours to free. Some writers shorten long text, so take both as bounds.
 doc.Stats.stored = How many bytes the column takes in the file.
 doc.Stats.raw = How many bytes it has before compression.
+doc.Span = A stretch of rows, as <code>Spans</code> gives it.
+doc.Span.first = The number of its first row, counted from the start of the file.
+doc.Span.count = How many rows it has.
+doc.Key = The key of an encrypted file.
+doc.Key.data = Where the bytes of the key start. They are copied, so you may clear them afterwards.
+doc.Key.size = How many bytes the key has: 16 or 32.
+doc.Key.prefix = A text that names the file and that a reader must know too; it is not secret. Empty means none.
 doc.Column = The values of one column in memory. An index outside the column reads as null.
 doc.Column.handle = The column's memory. You never need to touch it.
 doc.Column.Len = How many values there are, nulls included. For a list column this counts items, not rows.
@@ -120,23 +143,31 @@ doc.Reader.Meta = The text stored under a key in the file's own metadata, or an 
 doc.Reader.CreatedBy = The program that wrote the file.
 doc.Reader.Read = Reads one column of the whole file.
 doc.Reader.ReadGroup = Reads one column of one row group.
+doc.Reader.ReadRows = Reads one column for <code>count</code> rows from row <code>first</code> of the file, across row groups. With a page index it reads only the pages it needs. Rows after the end of the file are left out.
+doc.Reader.Spans = Where in the file a value from <code>low</code> to <code>high</code>, both included, may be found. Give them as text in the form <code>Text</code> returns, and leave one empty for no limit. It uses the statistics, page index and bloom filters the file has, and reads no data. Rows outside the spans surely have no such value. Free the vector.
 doc.Reader.Stats = The statistics of a column in a row group.
-doc.Reader.ToJson = Rows as a JSON array, starting at row <code>first</code>; with no arguments, the whole file. Binary data is written as Base64, and decimals and dates as strings. It reads each row group it touches in full.
+doc.Reader.ToJson = Rows as a JSON array, starting at row <code>first</code>; with no arguments, the whole file. Binary data is written as Base64, and decimals and dates as strings.
 doc.Reader.Free = Closes the file and releases its memory.
 doc.Writer = A Parquet file being written.
 doc.Writer.handle = The writer's memory. You never need to touch it.
 doc.Writer.SetCodec = Chooses the compression for the pages written from now on.
 doc.Writer.SetEncoding = Chooses the encoding of one column.
+doc.Writer.SetBloom = Adds a bloom filter to a column, which lets readers skip row groups that do not hold a value. It takes about 1.3 to 2.6 bytes for each different value and is wrong for about one value in a hundred, never by missing one. Not for boolean columns. Call it before adding rows.
+doc.Writer.SetKey = Encrypts the file with this key. Call it before the first row.
 doc.Writer.SetGroupRows = Sets after how many rows a new row group starts.
 doc.Writer.SetMeta = Stores a text under a key in the file's metadata.
-doc.Writer.Define = Adds a column with all its options and returns its number.
+doc.Writer.Define = Adds a column with all its options and returns its number. Give the number of a struct, list or map as <code>parent</code> to put the column inside it; the other definitions take it too.
 doc.Writer.Column = Adds a column whose values are always present.
 doc.Writer.Optional = Adds a column that may hold nulls.
+doc.Writer.Struct = Adds a struct, a group of named columns, and returns its number. Define its columns with that number as <code>parent</code>. With <code>nullable</code> the whole struct may be null.
+doc.Writer.List = Adds a list whose items may be anything, also structs or other lists. Define one column inside it; its name in the file is always <code>element</code>. For a list of plain values, <code>Define</code> with <code>list = true</code> is shorter.
+doc.Writer.Map = Adds a map. Define its key and then its value inside it; their names in the file are always <code>key</code> and <code>value</code>.
+doc.Writer.AddJson = Adds one row from a JSON object, or many from an array of objects. A nullable column that is missing becomes null; an unknown name or a value that does not fit is an error. Binary data is given as Base64, dates and decimals as text. Its shape is that of <code>ToJson</code>. Before the call all columns must have the same number of rows.
 doc.Writer.Add = Adds one value to a column: a number, text or a boolean. It must suit the type of the column.
 doc.Writer.AddBytes = Adds binary data to a text, binary or UUID column.
-doc.Writer.AddNull = Adds a null. Inside an open list it is a null item; outside it, a missing list.
-doc.Writer.OpenList = Starts the list of the next row in a list column.
-doc.Writer.CloseList = Ends that list. A list with nothing added is empty.
+doc.Writer.AddNull = Adds a null. Inside an open list it is a null item; outside it, a missing list. For a struct or a map the whole of it is null, so add nothing to its columns in that row.
+doc.Writer.OpenList = Starts the next list of a list column, or the next map of a map. In a list of lists, open the outer one first.
+doc.Writer.CloseList = Ends that list or map. One with nothing added is empty.
 doc.Writer.Ok = False when something went wrong.
 doc.Writer.Error = The first thing that went wrong, or an empty string.
 doc.Writer.Flush = Ends the current row group and writes it. All columns must have the same number of rows.
@@ -144,8 +175,8 @@ doc.Writer.Finish = Writes what is left and completes the file. Without it the f
 doc.Writer.Data = The finished file's bytes, for a writer made with <code>NewWriter</code>.
 doc.Writer.Size = How many bytes that is.
 doc.Writer.Free = Releases the writer's memory. It does not finish the file.
-doc.Open = Opens a Parquet file. It reads only the description of the file, not the data.
-doc.FromBytes = Reads a Parquet file that is already in memory. The bytes are copied.
+doc.Open = Opens a Parquet file. It reads only the description of the file, not the data. An encrypted file needs its key, and with a key a file that is not encrypted is refused.
+doc.FromBytes = Reads a Parquet file that is already in memory. The bytes are copied. The key works as in <code>Open</code>.
 doc.Create = Starts writing a file at a path, replacing any file there.
 doc.NewWriter = Starts writing a file in memory.
 
@@ -180,6 +211,7 @@ ex.Codec.Snappy = encoding-parquet-Field
 ex.Codec.Gzip = encoding-parquet-Field
 ex.Codec.Brotli = encoding-parquet-Field
 ex.Codec.Zstd = encoding-parquet-Field
+ex.Codec.Lz4 = encoding-parquet-Field
 ex.Encoding = encoding-parquet-Field
 ex.Encoding.Auto = encoding-parquet-Field
 ex.Encoding.Plain = encoding-parquet-Field
@@ -202,6 +234,13 @@ ex.Stats.min = encoding-parquet-Reader
 ex.Stats.max = encoding-parquet-Reader
 ex.Stats.stored = encoding-parquet-Reader
 ex.Stats.raw = encoding-parquet-Reader
+ex.Span = encoding-parquet-Index
+ex.Span.first = encoding-parquet-Index
+ex.Span.count = encoding-parquet-Index
+ex.Key = encoding-parquet-Key
+ex.Key.data = encoding-parquet-Key
+ex.Key.size = encoding-parquet-Key
+ex.Key.prefix = encoding-parquet-Key
 ex.Column = encoding-parquet-Column
 ex.Column.handle = encoding-parquet-Column
 ex.Column.Len = encoding-parquet-Column
@@ -233,6 +272,8 @@ ex.Reader.Meta = encoding-parquet-Reader
 ex.Reader.CreatedBy = encoding-parquet-Reader
 ex.Reader.Read = encoding-parquet-Reader
 ex.Reader.ReadGroup = encoding-parquet-Reader
+ex.Reader.ReadRows = encoding-parquet-Index
+ex.Reader.Spans = encoding-parquet-Index
 ex.Reader.Stats = encoding-parquet-Reader
 ex.Reader.ToJson = encoding-parquet-Reader
 ex.Reader.Free = encoding-parquet-Reader
@@ -240,11 +281,17 @@ ex.Writer = encoding-parquet-Writer
 ex.Writer.handle = encoding-parquet-Writer
 ex.Writer.SetCodec = encoding-parquet-Writer
 ex.Writer.SetEncoding = encoding-parquet-Writer
+ex.Writer.SetBloom = encoding-parquet-Index
+ex.Writer.SetKey = encoding-parquet-Key
 ex.Writer.SetGroupRows = encoding-parquet-Writer
 ex.Writer.SetMeta = encoding-parquet-Writer
 ex.Writer.Define = encoding-parquet-Writer
 ex.Writer.Column = encoding-parquet-Writer
 ex.Writer.Optional = encoding-parquet-Writer
+ex.Writer.Struct = encoding-parquet-Nested
+ex.Writer.List = encoding-parquet-Nested
+ex.Writer.Map = encoding-parquet-Nested
+ex.Writer.AddJson = encoding-parquet-Nested
 ex.Writer.Add = encoding-parquet-Writer
 ex.Writer.AddBytes = encoding-parquet-Writer
 ex.Writer.AddNull = encoding-parquet-Writer

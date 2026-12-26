@@ -16,22 +16,27 @@ package parquet
 import mem
 import str
 
-func _bound_text(n: _Node*, p: u8*, size: int): str throw:
-    mut v := _Vals {}
-    defer _vals_free(v)
+func _vals_kind(n: _Node*): int:
+    kind := n[0].kind
+    if kind == Type.Float or kind == Type.Double or kind == Type.Float16: ret _K_DOUBLES end
+    ret n[0].phys == _P_BYTES or n[0].phys == _P_FIXED ? _K_BYTES : _K_WORDS
+end
+
+func _bound_value(n: _Node*, p: u8*, size: int, v &: _Vals) throw:
     kind := n[0].kind
     unsigned := kind == Type.UInt8 or kind == Type.UInt16 or kind == Type.UInt32
-    if kind == Type.Float or kind == Type.Double or kind == Type.Float16:
-        v.kind = _K_DOUBLES
-    else n[0].phys == _P_BYTES or n[0].phys == _P_FIXED:
-        v.kind = _K_BYTES
-    end
     if n[0].phys == _P_BYTES:
         _vals_bytes(v, p as void*, size as i64)
     else:
         try _plain(n, unsigned, p, 0, size as i64, 1, v)
     end
-    ret _text_of(kind, n[0].scale, _utc_of(n), v, 0)
+end
+
+func _bound_text(n: _Node*, p: u8*, size: int): str throw:
+    mut v := _Vals { kind = _vals_kind(n) }
+    defer _vals_free(v)
+    try _bound_value(n, p, size, v)
+    ret _text_of(n[0].kind, n[0].scale, _utc_of(n), v, 0)
 end
 
 func _stats(f: _File*, group: int, name: str): Stats throw:
@@ -44,8 +49,7 @@ func _stats(f: _File*, group: int, name: str): Stats throw:
         ).OwnMessage()
     end
     n := _file_node(f, f[0].leaves[leaf])
-    slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
-    c := _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+    c := _file_chunk(f, group, leaf)
     mut out := Stats {
         values = c[0].values,
         nulls = c[0].nulls,
@@ -63,7 +67,8 @@ func _stats(f: _File*, group: int, name: str): Stats throw:
         mem.Free(out.max as void*)
         out.max = high
         out.has_range = true
-    catch _e:
+    catch e:
+        e.Release()
         out.has_range = false
     end
     ret out

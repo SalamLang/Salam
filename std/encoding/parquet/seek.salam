@@ -1,0 +1,647 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package parquet
+
+import mem
+import str
+import conv
+import math
+import compress
+
+struct _Places:
+    pub n: int = 0
+    pub at: i64* = null
+    pub size: i64* = null
+    pub row: i64* = null
+end
+
+struct _Bounds:
+    pub n: int = 0
+    pub empty: u8* = null
+    pub low: _Vals = _Vals {}
+    pub high: _Vals = _Vals {}
+end
+
+struct _Query:
+    pub node: _Node* = null
+    pub vals: _Vals = _Vals {}
+    pub low: bool = false
+    pub high: bool = false
+    pub point: bool = false
+end
+
+func _places_free(g &: _Places):
+    if g.at != null: mem.Free(g.at as void*) end
+    if g.size != null: mem.Free(g.size as void*) end
+    if g.row != null: mem.Free(g.row as void*) end
+end
+
+func _bounds_free(b &: _Bounds):
+    if b.empty != null: mem.Free(b.empty as void*) end
+    _vals_free(b.low)
+    _vals_free(b.high)
+end
+
+func _file_chunk(f: _File*, group: int, leaf: int): _Chunk*:
+    slot := (group as i64) * (f[0].nleaves as i64) + (leaf as i64)
+    ret _add(f[0].chunks as void*, slot * (size(_Chunk) as i64)) as _Chunk*
+end
+
+func _chunk_start(k: _Chunk*): i64:
+    ret k[0].dict_at > 0 and k[0].dict_at < k[0].data_at ? k[0].dict_at : k[0].data_at
+end
+
+func _part(f: _File*, at: i64, n: i64): u8* throw:
+    if n < 0 or at < 4 or at > f[0].size - n: throw _short() end
+    out := mem.MustAllocateZeroed((n + 1) as u64) as u8*
+    try:
+        _read_at(f, at, out as void*, n)
+    catch e:
+        mem.Free(out as void*)
+        throw e
+    end
+    ret out
+end
+
+func _index_part(f: _File*, k: _Chunk*, spot &: _Spot, at: i64, size: i64): compress.ByteBuf throw:
+    p := try _part(f, at, size)
+    if not k[0].locked: ret compress.ByteBuf { data = p as void*, len = size as int, cap = size as int + 1 } end
+    defer mem.Free(p as void*)
+    mut taken := 0 as i64
+    ret try _unlock(f[0].crypt, spot, p, 0, size, taken)
+end
+
+func _read_place(r &: _Tr, g &: _Places, i: int):
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        switch id:
+            1:
+                g.at[i] = _tr_int(r, kind)
+                break
+            end
+            2:
+                g.size[i] = _tr_int(r, kind)
+                break
+            end
+            3:
+                g.row[i] = _tr_int(r, kind)
+                break
+            end
+            else: _tr_skip(r, kind, 0) end
+        end
+    end
+end
+
+func _places_fit(g &: _Places, k: _Chunk*, rows: i64): bool:
+    mut at := _chunk_start(k)
+    stop := at + k[0].stored
+    mut row := -1 as i64
+    repeat g.n in i:
+        if g.at[i] < at or g.size[i] <= 0 or g.at[i] > stop - g.size[i]: ret false end
+        if g.row[i] <= row or (i == 0 and g.row[i] != 0): ret false end
+        at = g.at[i] + g.size[i]
+        row = g.row[i]
+    end
+    ret g.n > 0 and row < rows
+end
+
+func _load_places(f: _File*, k: _Chunk*, rows: i64, spot &: _Spot, g &: _Places): bool throw:
+    if k[0].places_at <= 0 or k[0].places_len <= 0: ret false end
+    spot.kind = _M_PLACES
+    mut raw := try _index_part(f, k, spot, k[0].places_at, k[0].places_len)
+    defer compress.BufFree(raw)
+    mut r := _Tr { p = raw.data as u8*, n = raw.len as i64 }
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        if id == 1 and g.at == null:
+            g.n = _tr_list(r, kind, 12)
+            room := ((g.n + 1) as u64) * 8
+            g.at = mem.MustAllocateZeroed(room) as i64*
+            g.size = mem.MustAllocateZeroed(room) as i64*
+            g.row = mem.MustAllocateZeroed(room) as i64*
+            repeat g.n in i: _read_place(r, g, i) end
+        else:
+            _tr_skip(r, kind, 0)
+        end
+    end
+    if r.bad or not _places_fit(g, k, rows): throw _corrupt("bad page index") end
+    ret true
+end
+
+func _read_flags(r &: _Tr, kind: int, b &: _Bounds):
+    bytes := r.pos < r.n ? (r.p[r.pos] as int) & 15 : 0
+    count := _tr_list(r, kind, bytes == 2 ? 2 : 1)
+    if count != b.n or b.empty != null: r.bad = true end
+    if r.bad: ret end
+    b.empty = mem.MustAllocateZeroed((count + 1) as u64) as u8*
+    repeat count in i: b.empty[i] = (_tr_byte(r) == 1 ? 1 : 0) as u8 end
+end
+
+func _read_bounds(r &: _Tr, kind: int, n: _Node*, b &: _Bounds, out &: _Vals) throw:
+    count := _tr_list(r, kind, 8)
+    if count != b.n or b.empty == null or out.n > 0: r.bad = true end
+    if r.bad: throw _corrupt("bad page index") end
+    repeat count in i:
+        mut size := 0
+        p := _tr_view(r, 8, size)
+        if r.bad: throw _corrupt("bad page index") end
+        if b.empty[i] == 0 as u8:
+            try _bound_value(n, p, size, out)
+        else out.kind == _K_BYTES:
+            _vals_bytes(out, null, 0)
+        else:
+            _vals_word(out, 0)
+        end
+    end
+end
+
+func _load_bounds(f: _File*, k: _Chunk*, n: _Node*, spot &: _Spot, b &: _Bounds): bool throw:
+    if k[0].bounds_at <= 0 or k[0].bounds_len <= 0: ret false end
+    spot.kind = _M_BOUNDS
+    mut raw := try _index_part(f, k, spot, k[0].bounds_at, k[0].bounds_len)
+    defer compress.BufFree(raw)
+    mut r := _Tr { p = raw.data as u8*, n = raw.len as i64 }
+    b.low.kind = _vals_kind(n)
+    b.high.kind = b.low.kind
+    mut id := 0
+    mut kind := 0
+    until _tr_field(r, id, kind):
+        switch id:
+            1:
+                _read_flags(r, kind, b)
+                break
+            end
+            2:
+                try _read_bounds(r, kind, n, b, b.low)
+                break
+            end
+            3:
+                try _read_bounds(r, kind, n, b, b.high)
+                break
+            end
+            else: _tr_skip(r, kind, 0) end
+        end
+    end
+    if r.bad or b.low.n != b.n or b.high.n != b.n: throw _corrupt("bad page index") end
+    ret true
+end
+
+func _load_rows(f: _File*, c: _Col*, leaf: int, group: int, low: i64, high: i64): i64 throw:
+    k := _file_chunk(f, group, leaf)
+    n := _file_node(f, f[0].leaves[leaf])
+    rows := f[0].group_rows[group]
+    whole := low <= 0 and high >= rows
+    if whole or k[0].outside or not k[0].ready or k[0].phys != n[0].phys:
+        try _read_chunk(f, c, leaf, group)
+        ret 0
+    end
+    mut g := _Places {}
+    defer _places_free(g)
+    mut spot := _Spot { group = group, column = leaf }
+    if not try _load_places(f, k, rows, spot, g):
+        try _read_chunk(f, c, leaf, group)
+        ret 0
+    end
+    mut first := 0
+    until first + 1 < g.n and g.row[first + 1] <= low: first++ end
+    mut stop := first + 1
+    until stop < g.n and g.row[stop] < high: stop++ end
+    start := _chunk_start(k)
+    head := first == 0 ? 0 as i64 : g.at[0] - start
+    from := first == 0 ? start : g.at[first]
+    body := g.at[stop - 1] + g.size[stop - 1] - from
+    if start < 4 or head < 0 or body <= 0 or head > f[0].size or body > f[0].size: throw _short() end
+    buf := mem.MustAllocateZeroed((head + body + 1) as u64) as u8*
+    defer mem.Free(buf as void*)
+    try _read_at(f, start, buf as void*, head)
+    try _read_at(f, from, _add(buf as void*, head), body)
+    base := c[0].vals.n
+    spot.page = first
+    try _pages(f, c, n, k, buf, head + body, false, spot)
+    last := stop < g.n ? g.row[stop] : rows
+    try _count_rows(c, base, last - g.row[first])
+    ret g.row[first]
+end
+
+func _cut(c: _Col*, from: int, stop: int):
+    keep := stop - from
+    if c[0].max_def > 0:
+        defs := c[0].defs.data as u8*
+        mut nulls := 0
+        repeat keep in i:
+            defs[i] = defs[from + i]
+            if defs[i] as int != c[0].max_def: nulls++ end
+        end
+        c[0].defs.len = keep
+        c[0].nulls = nulls
+    end
+    if c[0].max_rep > 0:
+        reps := c[0].reps.data as u8*
+        repeat keep in i: reps[i] = reps[from + i] end
+        c[0].reps.len = keep
+    end
+    if c[0].vals.kind == _K_BYTES:
+        if c[0].vals.offs != null:
+            base := c[0].vals.offs[from]
+            repeat keep + 1 in i: c[0].vals.offs[i] = c[0].vals.offs[from + i] - base end
+            c[0].vals.len = c[0].vals.offs[keep]
+            if c[0].vals.len > 0:
+                mem.MemMove(
+                    c[0].vals.buf as void*, _add(c[0].vals.buf as void*, base), c[0].vals.len as u64
+                )
+            end
+        end
+    else:
+        repeat keep in i: c[0].vals.words[i] = c[0].vals.words[from + i] end
+    end
+    c[0].vals.n = keep
+end
+
+func _keep_rows(c: _Col*, skip: i64, count: i64):
+    if skip == 0 and count == c[0].rows as i64: ret end
+    mut from := skip as int
+    mut stop := (skip + count) as int
+    if c[0].max_rep > 0:
+        reps := c[0].reps.data as u8*
+        mut row := -1 as i64
+        from = c[0].vals.n
+        stop = c[0].vals.n
+        repeat c[0].vals.n in i:
+            if reps[i] != 0 as u8: continue end
+            row++
+            if row == skip: from = i end
+            if row == skip + count:
+                stop = i
+                break
+            end
+        end
+    end
+    _cut(c, from, stop)
+    c[0].rows = count as int
+end
+
+func _load_range(
+    f: _File*, leaf: int, first: i64, last: i64, group: int = 0, start: i64 = 0
+): _Col* throw:
+    c := _new_column(f, leaf)
+    mut base := start
+    mut g := group
+    mut skip := -1 as i64
+    try:
+        until g < f[0].groups and base < last:
+            rows := f[0].group_rows[g]
+            low := first > base ? first - base : 0
+            high := last < base + rows ? last - base : rows
+            if low < high:
+                at := _load_rows(f, c, leaf, g, low, high)
+                if skip < 0: skip = low - at end
+            end
+            base += rows
+            g++
+        end
+    catch e:
+        _col_free(c as void*)
+        throw e
+    end
+    if skip >= 0: _keep_rows(c, skip, last - first) end
+    _mark_rows(c)
+    ret c
+end
+
+func _read_rows(f: _File*, name: str, first: i64, count: i64): _Col* throw:
+    leaf := try _need_leaf(f, name)
+    if first < 0 or count < 0:
+        throw _fail(
+            ErrorKind.InvalidArgument, "rows cannot be negative", "parquet.rows"
+        ).Wrap("parquet")
+    end
+    from := first > f[0].rows ? f[0].rows : first
+    left := f[0].rows - from
+    try:
+        ret _load_range(f, leaf, from, from + (count > left ? left : count))
+    catch e:
+        throw e.Wrap("parquet column").Wrap("parquet")
+    end
+end
+
+func _comparable(n: _Node*): bool:
+    if n[0].phys == _P_INT96 or n[0].conv == 21: ret false end
+    ret n[0].kind != Type.Decimal or n[0].phys != _P_BYTES
+end
+
+func _whole_number(text: str, out &: i64): bool:
+    mut wide := 0 as i128
+    if not _scan_decimal(text, 20, 0, wide): ret false end
+    if wide > (18446744073709551615 as u64) as i128: ret false end
+    if wide < (-9223372036854775807 as i128) - (1 as i128): ret false end
+    out = wide as i64
+    ret true
+end
+
+func _query_word(n: _Node*, text: str, out &: i64): bool:
+    kind := n[0].kind
+    if kind == Type.Bool:
+        out = text == "true" ? 1 : 0
+        ret text == "true" or text == "false"
+    end
+    if kind == Type.Decimal:
+        mut v := 0 as i128
+        if not _scan_decimal(text, 18, n[0].scale, v): ret false end
+        out = v as i64
+        ret true
+    end
+    if kind == Type.Date or _is_time(kind) or _is_stamp(kind): ret _scan_when(text, kind, out) end
+    if not _whole_number(text, out): ret false end
+    ret kind == Type.UInt64 or out >= 0 or str.IndexOf(text, "-") == 0
+end
+
+func _query_bytes(n: _Node*, text: str, out &: _Vals): bool:
+    if n[0].kind != Type.Uuid and n[0].kind != Type.Decimal:
+        _vals_bytes(out, text as void*, str.Len(text) as i64)
+        ret true
+    end
+    raw := mem.MustAllocateZeroed((n[0].len + 16) as u64) as u8*
+    defer mem.Free(raw as void*)
+    if n[0].kind == Type.Uuid:
+        if not _scan_uuid(text, raw): ret false end
+    else:
+        mut v := 0 as i128
+        if not _scan_decimal(text, 38, n[0].scale, v): ret false end
+        repeat n[0].len in i:
+            raw[n[0].len - 1 - i] = ((v >> (i < 16 ? 8 * i : 127)) & (255 as i128)) as u8
+        end
+        if n[0].len < 16 and _signed_wide(raw, n[0].len) != v: ret false end
+    end
+    _vals_bytes(out, raw as void*, n[0].len as i64)
+    ret true
+end
+
+func _signed_wide(p: u8*, n: int): i128:
+    mut v := (p[0] >= 128 as u8 ? -1 : 0) as i128
+    repeat n in i: v = (v << 8) | (p[i] as i128) end
+    ret v
+end
+
+func _query_value(n: _Node*, text: str, out &: _Vals): bool:
+    if out.kind == _K_BYTES: ret _query_bytes(n, text, out) end
+    if out.kind == _K_WORDS:
+        mut word := 0 as i64
+        if not _query_word(n, text, word): ret false end
+        _vals_word(out, word)
+        ret true
+    end
+    mut v := 0.0
+    try:
+        v = conv.ParseFloat(text)
+    catch e:
+        e.Release()
+        ret false
+    end
+    if math.IsNaN(v): ret false end
+    if n[0].kind == Type.Float: v = (v as f32) as f64 end
+    if n[0].kind == Type.Float16: v = _half(_to_half(v)) end
+    _vals_double(out, v)
+    ret true
+end
+
+func _query_side(n: _Node*, text: str, out &: _Vals): bool throw:
+    if text == "":
+        if out.kind == _K_BYTES: _vals_bytes(out, null, 0) else:
+            _vals_word(out, 0)
+        end
+        ret false
+    end
+    if not _query_value(n, text, out):
+        throw _fail(
+            ErrorKind.InvalidArgument, "'" + text + "' does not fit the column", "parquet.value"
+        ).Wrap("parquet").OwnMessage()
+    end
+    ret true
+end
+
+func _outside(q &: _Query, low &: _Vals, high &: _Vals, i: int): bool:
+    if low.kind == _K_DOUBLES:
+        if math.IsNaN(low.Doubles()[i]) or math.IsNaN(high.Doubles()[i]): ret false end
+    end
+    kind := q.node[0].kind
+    mut four := _Vals { kind = q.vals.kind }
+    defer _vals_free(four)
+    _copy_value(four, q.vals, 0)
+    _copy_value(four, q.vals, 1)
+    _copy_value(four, low, i)
+    _copy_value(four, high, i)
+    if q.high and _less(kind, four, 1, 2): ret true end
+    ret q.low and _less(kind, four, 3, 0)
+end
+
+func _copy_value(out &: _Vals, v &: _Vals, i: int):
+    if v.kind != _K_BYTES:
+        _vals_word(out, v.words[i])
+        ret
+    end
+    at := v.offs[i]
+    _vals_bytes(out, _add(v.buf as void*, at), v.offs[i + 1] - at)
+end
+
+func _bloom_size(p: u8*, n: i64, head &: i64): i64:
+    mut r := _Tr { p = p, n = n }
+    mut id := 0
+    mut kind := 0
+    mut bytes := 0 as i64
+    mut known := 0
+    until _tr_field(r, id, kind):
+        if id == 1:
+            bytes = _tr_int(r, kind)
+        else id >= 2 and id <= 4:
+            if _read_unit(r, kind) == 1: known++ end
+        else:
+            _tr_skip(r, kind, 0)
+        end
+    end
+    head = r.pos
+    if r.bad or known != 3 or bytes < 32 or bytes % 32 != 0: ret 0 end
+    ret bytes
+end
+
+func _locked_block(f: _File*, k: _Chunk*, spot &: _Spot, hash: u64): compress.ByteBuf throw:
+    mut at := k[0].bloom_at
+    mut head := compress.ByteBuf {}
+    defer compress.BufFree(head)
+    repeat 2 in step:
+        spot.kind = step == 0 ? _M_BLOOM_HEAD : _M_BLOOM
+        lead := try _part(f, at, 4)
+        size := _u32(lead, 0) + 4
+        mem.Free(lead as void*)
+        if step == 0 and size > 4096: throw _corrupt("bad bloom filter") end
+        mut part := try _index_part(f, k, spot, at, size)
+        if step == 0:
+            head = part
+            at += size
+        else:
+            defer compress.BufFree(part)
+            mut used := 0 as i64
+            bytes := _bloom_size(head.data as u8*, head.len as i64, used)
+            mut out := compress.ByteBuf {}
+            if bytes == 0: ret out end
+            if bytes != part.len as i64: throw _corrupt("bad bloom filter") end
+            from := _bloom_block(hash, bytes / 32) * 32
+            compress.BufPushBytes(out, _add(part.data, from), 32)
+            ret out
+        end
+    end
+    ret compress.ByteBuf {}
+end
+
+func _open_block(f: _File*, k: _Chunk*, hash: u64): compress.ByteBuf throw:
+    room := f[0].size - k[0].bloom_at
+    want := room > 256 ? 256 as i64 : room
+    p := try _part(f, k[0].bloom_at, want)
+    defer mem.Free(p as void*)
+    mut head := 0 as i64
+    bytes := _bloom_size(p, want, head)
+    if bytes == 0: ret compress.ByteBuf {} end
+    block := try _part(f, k[0].bloom_at + head + _bloom_block(hash, bytes / 32) * 32, 32)
+    ret compress.ByteBuf { data = block as void*, len = 32, cap = 33 }
+end
+
+func _bloom_denies(f: _File*, k: _Chunk*, n: _Node*, spot &: _Spot, q &: _Query): bool throw:
+    if not q.point or k[0].bloom_at <= 0 or n[0].phys == _P_BOOL: ret false end
+    mut hash := 0 as u64
+    if n[0].kind == Type.Float16:
+        mut raw := _Vals { kind = _K_BYTES }
+        defer _vals_free(raw)
+        bits := _to_half(q.vals.Doubles()[0])
+        if bits & 32767 == 0: ret false end
+        cell := mem.MustAllocateZeroed(2 as u64) as u8*
+        cell[0] = (bits & 255) as u8
+        cell[1] = (bits >> 8) as u8
+        _vals_bytes(raw, cell as void*, 2)
+        mem.Free(cell as void*)
+        hash = _bloom_hash(n[0].phys, raw, 0)
+    else:
+        if q.vals.kind == _K_DOUBLES:
+            if q.vals.Doubles()[0] == 0.0: ret false end
+        else n[0].phys == _P_INT32:
+            v := q.vals.words[0]
+            if v < -2147483648 or v > 4294967295: ret false end
+        end
+        hash = _bloom_hash(n[0].phys, q.vals, 0)
+    end
+    mut found := compress.ByteBuf {}
+    defer compress.BufFree(found)
+    if k[0].locked: found = try _locked_block(f, k, spot, hash) else:
+        found = try _open_block(f, k, hash)
+    end
+    if found.len != 32: ret false end
+    block := found.data as u8*
+    repeat 8 in word:
+        bit := _bloom_bit(hash, word)
+        if ((block[word * 4 + bit / 8] as int) >> (bit % 8)) & 1 == 0: ret true end
+    end
+    ret false
+end
+
+func _stats_deny(k: _Chunk*, q &: _Query): bool:
+    if k[0].nulls == k[0].values and k[0].values > 0: ret true end
+    if k[0].min == null or k[0].max == null: ret false end
+    mut low := _Vals { kind = q.vals.kind }
+    defer _vals_free(low)
+    mut high := _Vals { kind = q.vals.kind }
+    defer _vals_free(high)
+    try:
+        _bound_value(q.node, k[0].min, k[0].min_len, low)
+        _bound_value(q.node, k[0].max, k[0].max_len, high)
+    catch e:
+        e.Release()
+        ret false
+    end
+    ret _outside(q, low, high, 0)
+end
+
+func _push_span(out &: Vector<Span>, first: i64, count: i64):
+    if count <= 0: ret end
+    n := out.Len()
+    if n > 0:
+        last := out.Get(n - 1)
+        if last.first + last.count == first:
+            out.Set(n - 1, Span { first = last.first, count = last.count + count })
+            ret
+        end
+    end
+    out.Push(Span { first = first, count = count })
+end
+
+func _group_spans(
+    f: _File*, leaf: int, group: int, base: i64, q &: _Query, out &: Vector<Span>
+) throw:
+    k := _file_chunk(f, group, leaf)
+    rows := f[0].group_rows[group]
+    if k[0].outside or not k[0].ready or k[0].phys != q.node[0].phys or not _comparable(q.node):
+        _push_span(out, base, rows)
+        ret
+    end
+    if _stats_deny(k, q): ret end
+    mut spot := _Spot { group = group, column = leaf }
+    if try _bloom_denies(f, k, q.node, spot, q): ret end
+    mut g := _Places {}
+    defer _places_free(g)
+    mut b := _Bounds {}
+    defer _bounds_free(b)
+    mut paged := try _load_places(f, k, rows, spot, g)
+    b.n = g.n
+    if paged: paged = try _load_bounds(f, k, q.node, spot, b) end
+    if not paged:
+        _push_span(out, base, rows)
+        ret
+    end
+    repeat g.n in i:
+        if b.empty[i] != 0 as u8: continue end
+        if _outside(q, b.low, b.high, i): continue end
+        stop := i + 1 < g.n ? g.row[i + 1] : rows
+        _push_span(out, base + g.row[i], stop - g.row[i])
+    end
+end
+
+func _spans(f: _File*, name: str, low: str, high: str): Vector<Span> throw:
+    leaf := try _need_leaf(f, name)
+    mut out := Vector {} as Vector<Span>
+    if low == "" and high == "":
+        _push_span(out, 0, f[0].rows)
+        ret out
+    end
+    n := _file_node(f, f[0].leaves[leaf])
+    if not _comparable(n):
+        _push_span(out, 0, f[0].rows)
+        ret out
+    end
+    mut q := _Query { node = n }
+    defer _vals_free(q.vals)
+    q.vals.kind = _vals_kind(n)
+    q.low = try _query_side(n, low, q.vals)
+    q.high = try _query_side(n, high, q.vals)
+    q.point = q.low and q.high and low == high
+    mut base := 0 as i64
+    try:
+        repeat f[0].groups in g:
+            _group_spans(f, leaf, g, base, q, out)
+            base += f[0].group_rows[g]
+        end
+    catch e:
+        out.Free()
+        throw e.Wrap("parquet column").Wrap("parquet")
+    end
+    ret out
+end

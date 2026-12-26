@@ -1,0 +1,142 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import encoding.parquet
+import mem
+
+func build(rows: int, bloom: bool): parquet.Writer throw:
+    mut w := parquet.NewWriter()
+    w.SetGroupRows(50000)
+    id := w.Column("id", parquet.Type.Int64)
+    rate := w.Optional("rate", parquet.Type.Double)
+    name := w.Column("name", parquet.Type.String)
+    code := w.Column("code", parquet.Type.UInt32)
+    tags := w.Define(parquet.Field {
+        name = "tags",
+        kind = parquet.Type.Int32,
+        list = true,
+        nullable = true
+    })
+    if bloom:
+        w.SetBloom(rate)
+        w.SetBloom(name)
+        w.SetBloom(code)
+        w.SetBloom(tags)
+    end
+    repeat rows in i:
+        w.Add(id, (i as i64) * 3 - 1000)
+        if i % 5 == 0 or (i >= 20000 and i < 40000): w.AddNull(rate) else:
+            w.Add(rate, ((rows - i) as f64) / 4.0)
+        end
+        w.Add(name, "n" + (1000000 + (i as i64) * 7919 % 80021))
+        w.Add(code, (i as i64) * 48271 % 4294967291)
+        if i % 11 == 0: w.AddNull(tags) else:
+            w.OpenList(tags)
+            repeat i % 4 in k: w.Add(tags, i + k) end
+            w.CloseList(tags)
+        end
+    end
+    try w.Finish()
+    ret w
+end
+
+func spans(r: parquet.Reader, name: str, low: str, high: str):
+    print name, "[" + low + ", " + high + "]:"
+    try:
+        mut found := r.Spans(name, low, high)
+        each span in found: print "", span.first, "+", span.count end
+        println ""
+        found.Free()
+    catch e:
+        println "", e.ToStr()
+        e.Release()
+    end
+end
+
+func same_rows(r: parquet.Reader, name: str, first: i64, count: i64): bool throw:
+    mut all := try r.Read(name)
+    defer all.Free()
+    mut part := try r.ReadRows(first, count, name)
+    defer part.Free()
+    if part.Rows() as i64 != count: ret false end
+    repeat part.Rows() in row:
+        a := part.Start(row)
+        b := all.Start(first as int + row)
+        if part.End(row) - a != all.End(first as int + row) - b: ret false end
+        repeat part.End(row) - a in i:
+            if part.IsNull(a + i) != all.IsNull(b + i): ret false end
+            x := part.Text(a + i)
+            defer mem.Free(x as void*)
+            y := all.Text(b + i)
+            defer mem.Free(y as void*)
+            if x != y: ret false end
+        end
+    end
+    ret true
+end
+
+func main throw:
+    mut w := try build(80000, true)
+    defer w.Free()
+    mut r := try parquet.FromBytes(w.Data(), w.Size())
+    defer r.Free()
+    spans(r, "id", "", "")
+    spans(r, "id", "59000", "59001")
+    spans(r, "id", "119000", "149001")
+    spans(r, "id", "239000", "")
+    spans(r, "id", "", "-1001")
+    spans(r, "rate", "", "2.5")
+    spans(r, "rate", "10000", "15000")
+    spans(r, "name", "n1000000", "n1000000")
+    spans(r, "name", "n1000000x", "n1000000x")
+    spans(r, "code", "4294967295", "4294967295")
+    spans(r, "code", "48271", "48271")
+    spans(r, "tags", "79999", "79999")
+    spans(r, "id", "1.5", "")
+    spans(r, "nope", "1", "")
+
+    each name in ["id", "rate", "name", "code", "tags"]:
+        println name,
+            try same_rows(r, name, 0, 80000),
+            try same_rows(r, name, 19998, 5),
+            try same_rows(r, name, 49990, 20),
+            try same_rows(r, name, 79999, 1),
+            try same_rows(r, name, 12345, 0)
+    end
+    mut past := try r.ReadRows(79998, 100, "id")
+    println past.Rows(), past.Long(0), past.Long(1)
+    past.Free()
+    try:
+        mut bad := r.ReadRows(-1, 2, "id")
+        bad.Free()
+    catch e:
+        println e.code, e.ToStr()
+        e.Release()
+    end
+    text := try r.ToJson(49999, 2)
+    println text
+    mem.Free(text as void*)
+
+    mut plain := try build(100, false)
+    defer plain.Free()
+    mut p := try parquet.FromBytes(plain.Data(), plain.Size())
+    defer p.Free()
+    spans(p, "id", "5", "6")
+    spans(p, "id", "5000", "6000")
+    spans(p, "name", "n1000000x", "n1000000x")
+
+    mut b := parquet.NewWriter()
+    b.SetBloom(b.Column("yes", parquet.Type.Bool))
+    println b.Error()
+    b.Free()
+end

@@ -1879,11 +1879,15 @@ end
   its out-params; generated `Unmarshal<Msg>(data, n)` throws and rejects packed repeated fields).
 - **`parquet`** (`import encoding.parquet`): Apache Parquet. `Open(path)`/`FromBytes(p, n): Reader`
   with `Rows Groups GroupRows Len At Find Meta Read(name) ReadGroup(g, name) Stats(g, name) ToJson(first, count)`;
-  `Read` gives a `Column` (`IsNull Bool Int Long Double Text Data Size`, `Rows Start End` for lists).
+  `Spans(name, low, high)` lists the rows that may hold a value in a range (text, inclusive, empty for no
+  limit) and `ReadRows(first, count, name)` reads just those. `Read` gives a `Column` (`IsNull Bool Int Long Double Text Data Size`, `Rows Start End` for lists).
   `Create(path)`/`NewWriter(): Writer`: `Column(name, Type)`, `Optional`, or `Define(Field { ... })` for
   lists and decimals, return a column number for `Add AddNull AddBytes OpenList CloseList`; `Finish`
-  throws the first mistake. Writes lists of plain values only; reads structs and maps through
-  dotted names (`author.name`) or `ToJson`. Free every `Reader`, `Writer` and `Column`.
+  throws the first mistake. `Struct List Map(name, nullable, parent)` nest: pass their number as the
+  last argument (`parent`) of an inner definition (a map takes its key, then its value).
+  `AddJson(text)` adds an object as one row or an array as many. Inner columns read through
+  dotted names (`author.name`) or `ToJson`. `SetKey(Key { data, size, prefix })` before the first row
+  encrypts the file (16 or 32 byte key); give the same `Key` to `Open`/`FromBytes`. `SetBloom(column)` helps later lookups of single values. Free every `Reader`, `Writer` and `Column`.
 - **`url`** (`import encoding.url`): `Parse(s): URL HostPort Hostname Query SetParam RemoveParam KeepParams Join Domain Subdomain PublicSuffix IsIP`.
   `Parse` throws on text that is not a URL (empty, space, bad scheme,
   missing host, bad port or host character, unclosed `[` IPv6, a `%` not

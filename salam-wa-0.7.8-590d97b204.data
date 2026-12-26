@@ -219037,6 +219037,44 @@ ret target.Substr(1, target.Len() - 1)
 end
 ret "xl/".Concat(target)
 end
+func _xlsx_plain_names(xml: str): str:
+mut pos := 0
+until true:
+open_at := str.IndexFrom(xml, "<", pos)
+if open_at < 0 or open_at + 1 >= xml.Len(): ret xml end
+next := xml.Substr(open_at + 1, 1)
+if next == "?" or next == "!":
+pos = open_at + 1
+continue
+end
+mut i := open_at + 1
+until i < xml.Len():
+c := xml.Substr(i, 1)
+if c == ":": break end
+if c == " " or c == ">" or c == "/" or c == "\n" or c == "\r" or c == "\t": ret xml end
+i++
+end
+if i >= xml.Len(): ret xml end
+prefix := xml.Substr(open_at + 1, i - open_at)
+opened := str.Replace(xml, "<".Concat(prefix), "<")
+ret str.Replace(opened, "</".Concat(prefix), "</")
+end
+end
+func _xlsx_part(buf &: compress.ByteBuf): str:
+ret _xlsx_plain_names(compress.BufToStrUnsafe(buf))
+end
+func _xlsx_rel_id(xml: str, start: int): str:
+rid := _xml_attr(xml, start, "r:id")
+if rid.Len() > 0: ret rid end
+tag := _xml_slice(xml, start, _xml_tag_end(xml, start))
+at_pos := str.IndexOf(tag, ":id=")
+if at_pos < 0: ret _xml_attr(xml, start, "id") end
+mut from := at_pos
+until from > 0 and tag.Substr(from - 1, 1) != " ":
+from--
+end
+ret _xml_attr(xml, start, tag.Substr(from, at_pos + 3 - from))
+end
 func _xlsx_parse_rels(xml: str): HashMap<str, str>:
 mut out := HashMap {} as HashMap<str, str>
 mut pos := 0
@@ -219429,28 +219467,28 @@ compress.BufFree(wbbuf)
 compress.BufFree(data)
 ret book
 end
-wbxml := compress.BufToStrUnsafe(wbbuf)
+wbxml := _xlsx_part(wbbuf)
 mut rels_ok := false
 mut relsbuf := archive.ZipExtractByName(
 data.data, data.len, "xl/_rels/workbook.xml.rels", rels_ok
 )
 mut rels := HashMap {} as HashMap<str, str>
 if rels_ok:
-rels = _xlsx_parse_rels(compress.BufToStrUnsafe(relsbuf))
+rels = _xlsx_parse_rels(_xlsx_part(relsbuf))
 end
 compress.BufFree(relsbuf)
 mut shared := Vector {} as Vector<str>
 mut ss_ok := false
 mut ssbuf := archive.ZipExtractByName(data.data, data.len, "xl/sharedStrings.xml", ss_ok)
 if ss_ok:
-shared = _xlsx_parse_shared_strings(compress.BufToStrUnsafe(ssbuf))
+shared = _xlsx_parse_shared_strings(_xlsx_part(ssbuf))
 end
 compress.BufFree(ssbuf)
 mut date_flags := Vector {} as Vector<bool>
 mut styles_ok := false
 mut stylesbuf := archive.ZipExtractByName(data.data, data.len, "xl/styles.xml", styles_ok)
 if styles_ok:
-stylesxml := compress.BufToStrUnsafe(stylesbuf)
+stylesxml := _xlsx_part(stylesbuf)
 numfmt_codes := _xlsx_parse_numfmts(stylesxml)
 date_flags = _xlsx_parse_cellxfs_date_flags(stylesxml, numfmt_codes)
 book.styles = _xlsx_parse_styles(stylesxml)
@@ -219462,8 +219500,7 @@ until true:
 sidx := _xml_find(wbxml, "sheet", pos, _XML_NO_LIMIT)
 if sidx < 0: break end
 name := _xml_attr(wbxml, sidx, "name")
-mut rid := _xml_attr(wbxml, sidx, "r:id")
-if rid.Len() == 0: rid = _xml_attr(wbxml, sidx, "id") end
+rid := _xlsx_rel_id(wbxml, sidx)
 mut sh := NewSheet(name)
 if rels.Has(rid):
 target := rels.Get(rid)
@@ -219472,9 +219509,7 @@ partpath := _xlsx_resolve_target(target)
 mut sheet_ok := false
 mut sheetbuf := archive.ZipExtractByName(data.data, data.len, partpath, sheet_ok)
 if sheet_ok:
-_xlsx_parse_sheet_into(
-compress.BufToStrUnsafe(sheetbuf), sh, date_flags, shared
-)
+_xlsx_parse_sheet_into(_xlsx_part(sheetbuf), sh, date_flags, shared)
 end
 compress.BufFree(sheetbuf)
 end
@@ -219489,6 +219524,10 @@ compress.BufFree(wbbuf)
 compress.BufFree(data)
 book.format = FormatXLSX
 book.source_path = path
+if book.sheets.Len() == 0:
+err = "not a valid .xlsx file (no sheet found in xl/workbook.xml)"
+ret book
+end
 ok = true
 ret book
 end

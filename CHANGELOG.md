@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
 - The editor support (`salam lsp`) renames a query: renaming `queries.X`, or the name on the `-- name:` line in editors that allow it, changes the `-- name: X` line in the `.sql` file, every `queries.X` and every `XRow` of the project. It is refused, changing nothing, when the new name cannot be used, when a `.sql` file has unsaved changes, or when the project does not build before and after with every use edited.
 - `db.elasticsearch`, `db.opensearch`, `db.typesense` and `db.mongodb` have a typed store, `NewStore<K, T>`, like the Redis and Meilisearch ones: put, get, delete and search structs by id. Also fixes memory that the Elasticsearch, OpenSearch and Typesense clients did not free.
 - Exact decimals and `u64` in the built-in ORM: a `str` type with `format = "decimal(p,s)"` is `NUMERIC(p,s)`, `DECIMAL(p,s)` or a scaled `INTEGER(p,s)` on SQLite, and a `u64` field is `NUMERIC(20,0)` or `BIGINT UNSIGNED` (refused on SQLite). Values are never floating point, `migrate diff` only widens such columns, and `queries/` keep them exact: on PostgreSQL and MySQL a `NUMERIC` or `DECIMAL` expression that was read as `f64` there is now a `str`. `db.Args` takes exact numbers with `sql.AddDecimal`.

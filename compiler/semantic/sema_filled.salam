@@ -1,0 +1,893 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+
+// Strict mode proves who frees a text for locals and for struct literals. A
+// struct that gets its texts one by one, 'p.host = x', is brought into that
+// form first: each such field becomes a local of its own, and the struct is
+// built where the whole value is used. The names below show up as 'p.host'.
+
+const FL_MARK := "__of"
+
+mut g_fl_any := false
+mut g_fl_depth := 0
+
+func fl_name(a &: at.Ast, d: int, field: str): str:
+    ret co.Share(at.At(a, d).name + FL_MARK + str.FromInt(d as i64) + "_" + field)
+end
+
+// The message with 'p.host' for the local that stands for that field.
+func fl_plain(msg: str): str:
+    if not g_fl_any or not str.Contains(msg, FL_MARK):
+        ret msg
+    end
+    mut out := ""
+    mut from := 0
+    mut i := 0
+    n := str.Len(msg)
+    m := str.Len(FL_MARK)
+    until i < n:
+        mut j := i + m
+        if j < n and str.Equals(str.SubstrIn(msg, i, m), FL_MARK):
+            until j < n and (msg[j] as int) >= 48 and (msg[j] as int) <= 57:
+                j++
+            end
+            if j > i + m and j < n and (msg[j] as int) == 95:
+                out = out + str.SubstrIn(msg, from, i - from) + "."
+                from = j + 1
+                i = from
+                continue
+            end
+        end
+        i++
+    end
+    ret co.Share(out + str.SubstrIn(msg, from, n - from))
+end
+
+// A variable that holds a struct, by its type name: 'ret p' may carry no more.
+func fl_struct_name(s &: Sema, a &: at.Ast, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret false
+    end
+    ts := at.At(a, e).type_str
+    ret sf_cont_kind(ts) == 0 and not vf_scalar(s, ts) and not str.Equals(ts, "str") and vl_struct_sym(s, ts) != 0
+end
+
+func fl_literal(a &: at.Ast, e: int): int:
+    mut cur := e
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    ret cur != 0 and at.KindOf(a, cur) == at.AST_STRUCT_LIT and sf_cont_kind(at.At(a, cur).type_str) == 0 ? cur : 0
+end
+
+func fl_fields(s &: Sema, a &: at.Ast, lit: int, out &: Vector<int>): bool:
+    t := at.At(a, lit).sema_type
+    if t < 0 or ty_at(s, t).kind != TY_STRUCT or ty_at(s, t).decl == 0:
+        ret false
+    end
+    sym := sym_at(s, ty_at(s, t).decl)
+    if sym.kind != SYM_STRUCT:
+        ret false
+    end
+    all := scope_at(s, sym.members).symbols
+    repeat all.Len() in i:
+        if sym_at(s, all.Get(i)).kind == SYM_FIELD:
+            out.Push(all.Get(i))
+        end
+    end
+    ret out.Len() > 0
+end
+
+func fl_given(a &: at.Ast, lit: int, name: str): int:
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and str.Equals(at.At(a, f).name, name):
+            ret f
+        end
+    end
+    ret 0
+end
+
+func fl_has(names &: Vector<str>, name: str): bool:
+    each x in names:
+        if str.Equals(x, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+// A default that can be written again: a literal, or none.
+func fl_default_ok(s &: Sema, a &: at.Ast, field: int): bool:
+    d := sym_at(s, field).decl
+    v := d == 0 ? 0 : at.At(a, d).a
+    if d != 0 and ty_at(s, sym_at(s, field).ty).kind != TY_STR:
+        ret fl_literal(a, v) != 0 and at.ChildCount(a, fl_literal(a, v)) == 0
+    end
+    ret d != 0 and (v == 0 or su_str_lit(a, v))
+end
+
+func fl_default(s &: Sema, a &: at.Ast, field: int, sp: co.SrcSpan): int:
+    v := at.At(a, sym_at(s, field).decl).a
+    if ty_at(s, sym_at(s, field).ty).kind != TY_STR:
+        lit := ea_node(a, at.AST_STRUCT_LIT, sp)
+        mut n := at.Get(a, fl_literal(a, v))
+        n.list = Vector {} as Vector<int>
+        at.Put(a, lit, n)
+        ret lit
+    end
+    id := sf_zero(s, a, "str", sema_ty(s, TY_STR), sp)
+    if v != 0:
+        mut n := at.Get(a, id)
+        n.value_str = at.At(a, v).value_str
+        at.Put(a, id, n)
+    end
+    ret id
+end
+
+// What takes the value of the struct 'r': the 'ret', declaration or call that
+// it goes into, also inside another literal, or 0 for any other use.
+func fl_taker(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+    if at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr:
+        ret 0
+    end
+    mut cur := r
+    mut p := su_parent(pm, r)
+    until p != 0 and (at.KindOf(a, p) == at.AST_FIELD_INIT or fl_literal(a, p) != 0):
+        cur = p
+        p = su_parent(pm, p)
+    end
+    k := at.KindOf(a, p)
+    if k == at.AST_RETURN or (k == at.AST_CALL and at.At(a, p).a != cur) or
+        (k == at.AST_VAR_DECL and at.At(a, p).a == cur):
+        ret p
+    end
+    ret 0
+end
+
+func fl_in_defer(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := su_parent(pm, r)
+    until cur != 0:
+        if at.KindOf(a, cur) == at.AST_DEFER or at.KindOf(a, cur) == at.AST_LAMBDA:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+// The statement of 'blk' that holds 'n', as its place in the block, or -1.
+func fl_place(a &: at.Ast, pm &: HashMap<int, int>, blk: int, n: int): int:
+    mut cur := n
+    until cur != 0 and su_parent(pm, cur) != blk:
+        cur = su_parent(pm, cur)
+    end
+    repeat cur == 0 ? 0 : at.ChildCount(a, blk) in i:
+        if at.Child(a, blk, i) == cur:
+            ret i
+        end
+    end
+    ret -1
+end
+
+// The only write of the field, when it comes before every other use of it: it
+// can then declare the local, and nothing is copied. 0 when there is none.
+func fl_first_write(
+    a &: at.Ast, pm &: HashMap<int, int>, blk: int, refs &: Vector<int>, field: str
+): int:
+    mut set := 0
+    each r in refs:
+        p := su_parent(pm, r)
+        q := su_parent(pm, p)
+        if at.KindOf(a, p) != at.AST_MEMBER or not str.Equals(at.At(a, p).name, field):
+            continue
+        end
+        if at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p:
+            if set != 0 or at.At(a, q).op != tok.TK_ASSIGN or su_parent(pm, q) != blk:
+                ret 0
+            end
+            set = q
+        else at.At(a, p).ref_arg or at.At(a, p).ref_arg_ptr:
+            ret 0
+        end
+    end
+    at_set := set == 0 ? -1 : fl_place(a, pm, blk, set)
+    each r in refs:
+        p := su_parent(pm, r)
+        whole := at.KindOf(a, p) != at.AST_MEMBER
+        mine := not whole and str.Equals(at.At(a, p).name, field)
+        if (whole or mine) and p != at.At(a, set).a and fl_place(a, pm, blk, r) <= at_set:
+            ret 0
+        end
+    end
+    ret set
+end
+
+// 'p.a.b = x', where 'part' is 'p.a': a struct that gets a text.
+func fl_nested(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, part: int): bool:
+    ts := at.At(a, part).type_str
+    if str.Equals(ts, "str") or vf_scalar(s, ts) or vf_ptr(ts) or sf_cont_kind(ts) != 0:
+        ret false
+    end
+    mut under := part
+    mut m := su_parent(pm, part)
+    until m != 0 and at.KindOf(a, m) == at.AST_MEMBER and at.At(a, m).a == under:
+        under = m
+        m = su_parent(pm, m)
+    end
+    ret under != part and str.Equals(at.At(a, under).type_str, "str") and
+        (at.At(a, under).ref_arg or at.KindOf(a, m) == at.AST_ASSIGN and at.At(a, m).a == under)
+end
+
+// The statement is in this block itself, and nothing leaves the block before it.
+func fl_always(a &: at.Ast, pm &: HashMap<int, int>, blk: int, st: int): bool:
+    if su_parent(pm, st) != blk:
+        ret false
+    end
+    mut outs := Vector {} as Vector<int>
+    su_collect_kind(a, blk, at.AST_RETURN, outs)
+    su_collect_kind(a, blk, at.AST_BREAK, outs)
+    su_collect_kind(a, blk, at.AST_CONTINUE, outs)
+    mut ok := true
+    each o in outs:
+        ok = ok and (su_in_lambda(a, pm, o) or fl_place(a, pm, blk, o) >= fl_place(a, pm, blk, st))
+    end
+    outs.Free()
+    ret ok
+end
+
+// The struct is given away, but not on every way out of its block, or more
+// than once.
+func fl_some_paths(
+    a &: at.Ast, pm &: HashMap<int, int>, blk: int, lit: int, wholes &: Vector<int>
+): bool:
+    mut news := false
+    repeat at.ChildCount(a, lit) in i:
+        v := at.At(a, at.Child(a, lit, i)).a
+        news = news or v != 0 and str.Equals(at.At(a, v).type_str, "str") and not su_str_lit(a, v)
+    end
+    if not news or wholes.Len() == 0:
+        ret false
+    end
+    mut last := 0
+    mut takes := 0
+    each w in wholes:
+        mut t := fl_taker(a, pm, w)
+        if at.KindOf(a, t) == at.AST_RETURN:
+            takes++
+        else at.KindOf(a, t) == at.AST_CALL and sf_keeps_arg(at.At(a, at.At(a, t).a).name, 1):
+            takes++
+            t = su_parent(pm, t)
+        else:
+            continue
+        end
+        last = t
+    end
+    if takes == 0:
+        ret false
+    end
+    ret takes > 1 or not fl_always(a, pm, blk, last)
+end
+
+func fl_split(s &: Sema, a &: at.Ast, fnid: int, body: int, pm &: HashMap<int, int>, d: int): bool:
+    blk := su_parent(pm, d)
+    lit := fl_literal(a, at.At(a, d).a)
+    name := at.At(a, d).name
+    if lit == 0 or blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK or str.StartsWith(name, "_") or
+        su_in_lambda(a, pm, d) or fl_other_name(a, fnid, body, name):
+        ret false
+    end
+    mut fields := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    mut set := Vector {} as Vector<str>
+    defer fields.Free()
+    defer refs.Free()
+    defer set.Free()
+    if not fl_fields(s, a, lit, fields):
+        ret false
+    end
+    su_collect_refs(a, body, name, refs)
+    mut wholes := Vector {} as Vector<int>
+    defer wholes.Free()
+    mut given_back := true
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or fl_in_defer(a, pm, r):
+            ret false
+        end
+        if at.KindOf(a, p) != at.AST_MEMBER:
+            taker := fl_taker(a, pm, r)
+            if taker == 0:
+                ret false
+            end
+            given_back = given_back and at.KindOf(a, taker) == at.AST_RETURN
+            wholes.Push(r)
+            continue
+        end
+        field := at.At(a, p).name
+        q := su_parent(pm, p)
+        writes := q != 0 and at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p
+        if at.At(a, p).a != r or (q != 0 and at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p):
+            ret false
+        end
+        if str.Equals(at.At(a, p).type_str, "str") and (writes or at.At(a, p).ref_arg or
+            at.At(a, p).ref_arg_ptr) and not fl_has(set, field):
+            set.Push(field)
+        end
+        if fl_nested(s, a, pm, p) and not fl_has(set, field):
+            set.Push(field)
+        end
+    end
+    if set.Len() == 0 and not fl_some_paths(a, pm, blk, lit, wholes):
+        ret false
+    end
+    mut given := false
+    each f in fields:
+        nm := sym_at(s, f).name
+        init := fl_given(a, lit, nm)
+        ts := type_to_string(s, sym_at(s, f).ty)
+        if str.Equals(ts, "str") and init != 0 and not su_str_lit(a, at.At(a, init).a) and not fl_has(set, nm):
+            set.Push(nm)
+        end
+        if fl_has(set, nm):
+            given = given or init != 0 and not su_str_lit(a, at.At(a, init).a)
+            if init == 0 and not fl_default_ok(s, a, f):
+                ret false
+            end
+        else not given_back and not str.Equals(ts, "str") and not vf_scalar(s, ts):
+            ret false
+        end
+    end
+    if set.Len() == 0:
+        ret false
+    end
+    each f in fields:
+        init := fl_given(a, lit, sym_at(s, f).name)
+        if given and init != 0 and not fl_has(set, sym_at(s, f).name) and not sf_expr_pure(s, a, at.At(a, init).a):
+            ret false
+        end
+    end
+    fl_apply(s, a, pm, body, blk, d, lit, fields, refs, wholes, set)
+    ret true
+end
+
+// More than one variable, or a parameter, has this name.
+func fl_other_name(a &: at.Ast, fnid: int, body: int, name: str): bool:
+    repeat at.ChildCount(a, fnid) in i:
+        c := at.Child(a, fnid, i)
+        if c != 0 and str.Equals(at.At(a, c).name, name):
+            ret true
+        end
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, name, decls)
+    many := decls.Len() != 1
+    decls.Free()
+    ret many
+end
+
+// Some value of the field may be a new text.
+func fl_field_new(
+    a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int, refs &: Vector<int>, field: str
+): bool:
+    init := fl_given(a, lit, field)
+    mut hit := init != 0 and fl_may_new(a, pm, body, at.At(a, init).a, 0)
+    each r in refs:
+        p := su_parent(pm, r)
+        q := su_parent(pm, p)
+        if at.KindOf(a, p) != at.AST_MEMBER or not str.Equals(at.At(a, p).name, field):
+            continue
+        end
+        hit = hit or at.At(a, p).ref_arg or at.At(a, p).ref_arg_ptr or
+            (at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p and
+            (at.At(a, q).op != tok.TK_ASSIGN or fl_may_new(a, pm, body, at.At(a, q).b, 0)))
+    end
+    ret hit
+end
+
+func fl_apply(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, blk: int, d: int, lit: int, fields &: Vector<int>,
+    refs &: Vector<int>, wholes &: Vector<int>, set &: Vector<str>
+):
+    g_fl_any = true
+    txt := sema_ty(s, TY_STR)
+    sp := span_of(a, d)
+    mut before := Vector {} as Vector<int>
+    mut news := Vector {} as Vector<str>
+    defer before.Free()
+    defer news.Free()
+    each f in fields:
+        if fl_field_new(a, pm, body, lit, refs, sym_at(s, f).name):
+            news.Push(sym_at(s, f).name)
+        end
+    end
+    each f in fields:
+        nm := sym_at(s, f).name
+        if not fl_has(set, nm):
+            continue
+        end
+        init := fl_given(a, lit, nm)
+        mut v := init == 0 ? 0 : at.At(a, init).a
+        text := ty_at(s, sym_at(s, f).ty).kind == TY_STR
+        first := text and (v == 0 or su_str_lit(a, v)) ? fl_first_write(a, pm, blk, refs, nm) : 0
+        if first != 0:
+            mut n := at.Get(a, first)
+            v = n.b
+            n.kind = at.AST_VAR_DECL
+            n.op = 0
+            n.name = fl_name(a, d, nm)
+            n.a = v
+            n.b = 0
+            n.is_mut = false
+            n.synthetic = true
+            n.type_str = "str"
+            n.sema_type = txt
+            at.Put(a, first, n)
+            continue
+        end
+        if v == 0:
+            v = fl_default(s, a, f, sp)
+        end
+        mut changes := false
+        each r in refs:
+            p := su_parent(pm, r)
+            changes = changes or at.KindOf(a, p) == at.AST_MEMBER and str.Equals(at.At(a, p).name, nm) and
+                (not text or at.At(a, p).ref_arg or at.At(a, p).ref_arg_ptr or
+                    at.KindOf(a, su_parent(pm, p)) == at.AST_ASSIGN and at.At(a, su_parent(pm, p)).a == p)
+        end
+        decl := ea_decl(a, fl_name(a, d, nm), v, changes, sp)
+        sf_typed(a, decl, co.Share(type_to_string(s, sym_at(s, f).ty) + ""), sym_at(s, f).ty)
+        before.Push(decl)
+    end
+    each r in refs:
+        p := su_parent(pm, r)
+        if at.KindOf(a, p) == at.AST_MEMBER and fl_has(set, at.At(a, p).name):
+            mut n := at.Get(a, p)
+            n.kind = at.AST_IDENTIFIER
+            n.name = fl_name(a, d, n.name)
+            n.a = 0
+            n.b = 0
+            at.Put(a, p, n)
+        end
+    end
+    each w in wholes:
+        lent := at.KindOf(a, fl_taker(a, pm, w)) != at.AST_RETURN
+        mut n := at.Get(a, lit)
+        n.list = Vector {} as Vector<int>
+        at.Put(a, w, n)
+        each f in fields:
+            fd := sym_at(s, f)
+            init := ea_node(a, at.AST_FIELD_INIT, sp)
+            at.SetName(a, init, fd.name)
+            ts := co.Share(type_to_string(s, fd.ty) + "")
+            mut from := 0
+            if fl_has(set, fd.name):
+                from = ea_ident(a, fl_name(a, d, fd.name), sp)
+            else:
+                from = ea_node(a, at.AST_MEMBER, sp)
+                at.SetName(a, from, fd.name)
+                base := ea_ident(a, at.At(a, d).name, sp)
+                sf_typed(a, base, at.At(a, lit).type_str, at.At(a, lit).sema_type)
+                mut m := at.Get(a, from)
+                m.a = base
+                at.Put(a, from, m)
+            end
+            sf_typed(a, from, ts, fd.ty)
+            if str.Equals(ts, "str") and not fl_has(set, fd.name):
+                old := fl_given(a, lit, fd.name)
+                if old != 0:
+                    at.Put(a, from, at.Get(a, at.At(a, old).a))
+                else fl_default_ok(s, a, f):
+                    from = fl_default(s, a, f, sp)
+                end
+            else lent and str.Equals(ts, "str") and fl_has(news, fd.name):
+                from = sf_dup(s, a, from)
+            end
+            mut iv := at.Get(a, init)
+            iv.a = from
+            at.Put(a, init, iv)
+            sf_typed(a, init, ts, fd.ty)
+            at.AddChild(a, w, init)
+        end
+    end
+    mut kept := Vector {} as Vector<int>
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if not fl_has(set, at.At(a, f).name):
+            kept.Push(f)
+        end
+    end
+    mut lv := at.Get(a, lit)
+    lv.list = kept
+    at.Put(a, lit, lv)
+    mut bv := at.Get(a, blk)
+    mut pos := 0
+    repeat bv.list.Len() in i:
+        if bv.list.Get(i) == d:
+            pos = i
+        end
+    end
+    repeat before.Len() in i:
+        bv.list.Insert(pos + i, before.Get(i))
+    end
+    at.Put(a, blk, bv)
+end
+
+// The text may be a new one, so somebody has to free it.
+func fl_may_new(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int): bool:
+    if e == 0 or depth > 6:
+        ret e != 0
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_LITERAL or n.kind == at.AST_THIS or n.kind == at.AST_INDEX:
+        ret false
+    end
+    if n.kind == at.AST_CAST:
+        ret fl_may_new(a, pm, body, n.a, depth + 1)
+    end
+    if n.kind == at.AST_TERNARY:
+        ret fl_may_new(a, pm, body, n.b, depth + 1) or fl_may_new(a, pm, body, n.c, depth + 1)
+    end
+    if n.kind == at.AST_MEMBER:
+        ret false
+    end
+    if n.kind != at.AST_IDENTIFIER:
+        ret true
+    end
+    mut decls := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    su_decls_named(a, body, n.name, decls)
+    mut hit := false
+    each d in decls:
+        hit = hit or fl_may_new(a, pm, body, at.At(a, d).a, depth + 1)
+    end
+    if decls.Len() > 0 and not hit:
+        su_collect_refs(a, body, n.name, refs)
+    end
+    each r in refs:
+        p := su_parent(pm, r)
+        if at.At(a, r).ref_arg:
+            hit = true
+        else at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r and at.At(a, p).b != e:
+            hit = hit or at.At(a, p).op != tok.TK_ASSIGN or fl_may_new(a, pm, body, at.At(a, p).b, depth + 1)
+        end
+    end
+    refs.Free()
+    decls.Free()
+    ret hit
+end
+
+// A local that never changes, holds one new text, and is used here last.
+func fl_moves(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
+    mut decls := Vector {} as Vector<int>
+    mut refs := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    d := decls.Len() == 1 ? decls.Get(0) : 0
+    mut ok := d != 0 and not at.At(a, d).is_mut
+    if ok:
+        k := at.KindOf(a, at.At(a, d).a)
+        su_collect_refs(a, body, at.At(a, e).name, refs)
+        ok = (k == at.AST_CALL or k == at.AST_BINARY) and refs.Last() == e and
+            sf_loop_of(a, pm, d) == sf_loop_of(a, pm, e)
+        mut kept := 0
+        each r in refs:
+            kept += at.KindOf(a, su_parent(pm, r)) == at.AST_FIELD_INIT ? 1 : 0
+        end
+        mut st := e
+        until st != 0 and at.KindOf(a, su_parent(pm, st)) != at.AST_BLOCK:
+            st = su_parent(pm, st)
+        end
+        ok = ok and kept == 1 and fl_always(a, pm, su_parent(pm, d), st)
+    end
+    refs.Free()
+    decls.Free()
+    ret ok
+end
+
+func fl_owned(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
+    k := at.KindOf(a, e)
+    if k == at.AST_TERNARY:
+        mut n := at.Get(a, e)
+        n.b = fl_owned(s, a, pm, body, n.b)
+        n.c = fl_owned(s, a, pm, body, n.c)
+        at.Put(a, e, n)
+        ret e
+    end
+    if k == at.AST_IDENTIFIER and fl_moves(a, pm, body, e):
+        ret e
+    end
+    if k == at.AST_LITERAL or k == at.AST_IDENTIFIER or k == at.AST_MEMBER or k == at.AST_INDEX:
+        ret sf_dup(s, a, e)
+    end
+    ret e
+end
+
+func fl_texts(a &: at.Ast, lit: int, prefix: str, names &: Vector<str>, inits &: Vector<int>):
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        v := f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT ? 0 : at.At(a, f).a
+        if v == 0:
+            continue
+        end
+        path := co.Share(prefix + at.At(a, f).name)
+        if str.Equals(at.At(a, v).type_str, "str"):
+            names.Push(path)
+            inits.Push(f)
+        else fl_literal(a, v) != 0:
+            fl_texts(a, fl_literal(a, v), co.Share(path + "."), names, inits)
+        end
+    end
+end
+
+// Writes the default of an owned text field that the literal leaves out.
+func fl_fill(s &: Sema, a &: at.Ast, lit: int, prefix: str, owned &: Vector<str>):
+    if owned.Len() == 0:
+        ret
+    end
+    mut fields := Vector {} as Vector<int>
+    _ok := fl_fields(s, a, lit, fields)
+    each f in fields:
+        fd := sym_at(s, f)
+        path := co.Share(prefix + fd.name)
+        init := fl_given(a, lit, fd.name)
+        if init != 0:
+            inner := fl_literal(a, at.At(a, init).a)
+            if inner != 0:
+                fl_fill(s, a, inner, co.Share(path + "."), owned)
+            end
+            continue
+        end
+        if ty_at(s, fd.ty).kind != TY_STR or not fl_has(owned, path) or not fl_default_ok(s, a, f):
+            continue
+        end
+        sp := span_of(a, lit)
+        id := ea_node(a, at.AST_FIELD_INIT, sp)
+        at.SetName(a, id, fd.name)
+        mut n := at.Get(a, id)
+        n.a = fl_default(s, a, f, sp)
+        at.Put(a, id, n)
+        sf_typed(a, id, "str", sema_ty(s, TY_STR))
+        at.AddChild(a, lit, id)
+    end
+    fields.Free()
+end
+
+// The struct behind a result: the literal, or that of a local that only has
+// its fields read before it is returned.
+func fl_result(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret fl_literal(a, e)
+    end
+    mut found := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, found)
+    lit := found.Len() == 1 ? fl_literal(a, at.At(a, found.Get(0)).a) : 0
+    found.Clear()
+    if lit != 0:
+        su_collect_refs(a, body, at.At(a, e).name, found)
+    end
+    mut ok := lit != 0
+    each r in found:
+        p := su_parent(pm, r)
+        q := su_parent(pm, p)
+        read := at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == r and not at.At(a, p).ref_arg and
+            not (at.KindOf(a, q) == at.AST_ASSIGN and at.At(a, q).a == p) and
+            not (at.KindOf(a, q) == at.AST_CALL and at.At(a, q).a == p)
+        ok = ok and (read or at.KindOf(a, p) == at.AST_RETURN)
+    end
+    found.Free()
+    ret ok ? lit : 0
+end
+
+// A text field that is new in one result is new in all of them.
+func fl_results(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>):
+    mut rets := Vector {} as Vector<int>
+    mut names := Vector {} as Vector<str>
+    mut inits := Vector {} as Vector<int>
+    mut lits := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    each r in rets:
+        lit := su_in_lambda(a, pm, r) ? 0 : fl_result(a, pm, body, at.At(a, r).a)
+        if lit != 0 and not ow_has(lits, lit):
+            lits.Push(lit)
+            fl_texts(a, lit, "", names, inits)
+        end
+    end
+    mut owns := Vector {} as Vector<bool>
+    repeat inits.Len() in i:
+        mut hit := false
+        repeat inits.Len() in j:
+            hit = hit or str.Equals(names.Get(j), names.Get(i)) and
+                fl_may_new(a, pm, body, at.At(a, inits.Get(j)).a, 0)
+        end
+        owns.Push(hit)
+    end
+    mut owned := Vector {} as Vector<str>
+    repeat names.Len() in i:
+        if owns.Get(i) and not fl_has(owned, names.Get(i)):
+            owned.Push(names.Get(i))
+        end
+    end
+    each lit in lits:
+        fl_fill(s, a, lit, "", owned)
+    end
+    owned.Free()
+    mut news := Vector {} as Vector<int>
+    repeat inits.Len() in i:
+        v := at.At(a, inits.Get(i)).a
+        news.Push(owns.Get(i) and not su_str_lit(a, v) ? fl_owned(s, a, pm, body, v) : v)
+    end
+    repeat inits.Len() in i:
+        mut n := at.Get(a, inits.Get(i))
+        n.a = news.Get(i)
+        at.Put(a, inits.Get(i), n)
+    end
+    news.Free()
+    owns.Free()
+    lits.Free()
+    inits.Free()
+    names.Free()
+    rets.Free()
+end
+
+// A text local that is new on some paths only, in a struct that does not go
+// back to the caller: the struct gets a text of its own.
+func fl_copies(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>):
+    mut inits := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_FIELD_INIT, inits)
+    each f in inits:
+        v := at.At(a, f).a
+        if v == 0 or at.KindOf(a, v) != at.AST_IDENTIFIER or not str.Equals(at.At(a, v).type_str, "str"):
+            continue
+        end
+        taker := fl_taker(a, pm, f)
+        if taker == 0 or at.KindOf(a, taker) == at.AST_RETURN or fl_in_defer(a, pm, f) or
+            not fl_changes(a, body, v) or not fl_may_new(a, pm, body, v, 0):
+            continue
+        end
+        mut n := at.Get(a, f)
+        n.a = sf_dup(s, a, v)
+        at.Put(a, f, n)
+    end
+    inits.Free()
+end
+
+func fl_changes(a &: at.Ast, body: int, v: int): bool:
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, v).name, decls)
+    ok := decls.Len() == 1 and at.At(a, decls.GetOr(0, 0)).is_mut
+    decls.Free()
+    ret ok
+end
+
+// 'h := a', where 'a' gets another text: 'h' takes a text of its own.
+func fl_second_name(s &: Sema, a &: at.Ast, body: int, pm &: HashMap<int, int>, d: int):
+    e := at.At(a, d).a
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not str.Equals(at.At(a, e).type_str, "str") or
+        str.StartsWith(at.At(a, d).name, "__") or not fl_changes(a, body, e) or
+        not fl_may_new(a, pm, body, e, 0):
+        ret
+    end
+    mut n := at.Get(a, d)
+    n.a = sf_dup(s, a, e)
+    at.Put(a, d, n)
+end
+
+func fl_function(s &: Sema, a &: at.Ast, fnid: int):
+    body := at.At(a, fnid).a
+    if body == 0 or at.KindOf(a, body) != at.AST_BLOCK or has_marker(a, fnid, "leak"):
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut more := true
+    until more:
+        more = false
+        decls.Clear()
+        su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+        each d in decls:
+            if fl_split(s, a, fnid, body, pm, d):
+                more = true
+                pm.Free()
+                pm = HashMap {} as HashMap<int, int>
+                su_par_build(a, body, 0, pm)
+            end
+        end
+    end
+    each d in decls:
+        fl_second_name(s, a, body, pm, d)
+    end
+    fl_copies(s, a, body, pm)
+    fl_results(s, a, body, pm)
+    pm.Free()
+    decls.Free()
+end
+
+func fl_rewrite(s &: Sema, a &: at.Ast, start: int):
+    if g_sm_strict == 0 or wide_is_js(s):
+        ret
+    end
+    repeat s.own_fns.Len() - start in k:
+        path := s.own_file.Get(start + k)
+        if not pkg_in_stdlib(path) and not sf_in_compiler_tree(path) and not s.own_derive.Get(start + k):
+            fl_function(s, a, s.own_fns.Get(start + k))
+        end
+    end
+end
+
+// The method or function may give the struct a new text: 'arg' is the argument,
+// or 0 for the struct that the method is called on.
+func fl_call_brings(s &: Sema, a &: at.Ast, call: int, arg: int): bool:
+    d := su_call_decl(s, call)
+    fi := su_fn_idx(s, d)
+    if d == 0 or fi < 0 or at.At(a, d).a == 0 or pkg_in_stdlib(s.own_file.Get(fi)) or g_fl_depth > 3:
+        ret false
+    end
+    mut name := "this"
+    repeat arg == 0 ? 0 : at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == arg and i < at.ChildCount(a, d):
+            name = at.At(a, at.Child(a, d, i)).name
+        end
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, at.At(a, d).a, 0, pm)
+    g_fl_depth++
+    hit := fl_brings(s, a, pm, at.At(a, d).a, name)
+    g_fl_depth--
+    pm.Free()
+    ret hit
+end
+
+// 'p.name = x', 'f(&p.name)', 'p = f()', and a method or function that does
+// this to 'p', give a struct a new text.
+func fl_brings(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut hit := false
+    each r in refs:
+        mut m := su_parent(pm, r)
+        mut under := r
+        until m != 0 and at.KindOf(a, m) == at.AST_MEMBER and at.At(a, m).a == under:
+            under = m
+            m = su_parent(pm, m)
+        end
+        if under == r and at.KindOf(a, m) == at.AST_ASSIGN and at.At(a, m).a == r:
+            if g_fl_depth < 4:
+                g_fl_depth++
+                hit = hit or sf_item_brings(s, a, pm, body, at.At(a, m).b, 0)
+                g_fl_depth--
+            end
+        end
+        if at.KindOf(a, m) == at.AST_CALL and not hit and
+            (under == r and at.At(a, r).ref_arg or under != r and at.At(a, m).a == under and at.At(a, under).a == r):
+            hit = fl_call_brings(s, a, m, under == r ? r : 0)
+        end
+        if under == r or not str.Equals(at.At(a, under).type_str, "str"):
+            continue
+        end
+        if at.KindOf(a, m) == at.AST_ASSIGN and at.At(a, m).a == under:
+            hit = hit or at.At(a, m).op != tok.TK_ASSIGN or sf_put_owned(s, a, body, pm, at.At(a, m).b)
+        end
+        hit = hit or at.At(a, under).ref_arg
+    end
+    refs.Free()
+    ret hit
+end

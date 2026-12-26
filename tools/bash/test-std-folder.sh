@@ -20,7 +20,7 @@ printf 'import nosuch.pkg\n\nfunc main:\n    mut y := 1\n    pkg.change(y)\nend\
 
 errors() {
     "$salam" check "$@" --no-color 2>&1 | grep -E '^error|\[ERROR\]|E0[0-9][0-9]' |
-        grep -v 'build aborted' | sed -e "s|'[^']*stdA'|'stdA'|" -e 's|^.*E0|E0|'
+        grep -v 'build aborted' | sed -e "s|'[^']*stdA'|'stdA'|" -e 's|^.*E0|E0|' -e 's|\]:|:|'
 }
 
 echo "== folder not named std"

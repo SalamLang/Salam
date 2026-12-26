@@ -11,6 +11,7 @@ include lg "../logger.salam"
 include dg "../diag.salam"
 include at "../ast.salam"
 include dk "../diskcache.salam"
+include i18 "../i18n.salam"
 include lp "../langpack.salam"
 include cc "../condcomp.salam"
 include pth "../sal_path.salam"
@@ -143,8 +144,13 @@ func warm_wrote(
         if str.Len(core) > 0:
             str.BufAppend(b, core + "\n")
         end
+        mut asked := HashMap {} as HashMap<str, bool>
+        defer asked.Free()
         each p in paths:
-            if sm.IsStdSource(p):
+            asked.Put(p, true)
+        end
+        each p in sm.StdPaths(s):
+            if not str.Equals(p, core) and asked.Has(pth.PathNormalize(p)):
                 str.BufAppend(b, p + "\n")
             end
         end
@@ -160,8 +166,8 @@ func warm_wrote(
     end
 end
 
-func page_std_mode(s &: sm.Sema, skip_std: bool, std_wanted: bool, kept: bool):
-    if skip_std or std_wanted or kept:
+func page_std_mode(s &: sm.Sema, skip_std: bool, std_wanted: bool):
+    if skip_std or std_wanted:
         sm.SetSkipStdBodies(s, skip_std)
     else:
         sm.SetSkipUnreachedStd(s, true)
@@ -252,7 +258,9 @@ func warm_load(wants: str):
         sm.DceReset()
         sm.DceEnable()
     else:
-        sm.SetSkipStdBodies(g_warm_sema, str.Equals(head.Get(0), "skip"))
+        page_std_mode(
+            g_warm_sema, str.Equals(head.Get(0), "skip"), not str.Equals(head.Get(1), "quick")
+        )
         sm.SetServerMode(1)
     end
     g_warm_ready = sm.Preload(g_warm_sema, g_warm_ast, paths, reached)
@@ -650,6 +658,20 @@ func warm_std_moved(): bool:
     ret not same
 end
 
+// warm_keep_page loads what every page build needs besides std packages: the
+// page schema, its value names, the built-in scripts and the generators.
+func warm_keep_page():
+    mut opt := Dr {}
+    opt.pkg_cache = true
+    page_cache_open(opt)
+    sm.LayoutSchemaInit(sm.GetStdlibRoot())
+    sm.LayoutSchemaKeep()
+    dk.Close()
+    _v := i18.LayoutValue("auto")
+    js_small_keep()
+    lo.KeepGenerators()
+end
+
 // WarmSettingUp is true while the helper runs a command line only for the
 // settings it makes, so std is loaded with those of the build it is for.
 pub func WarmSettingUp(): bool:
@@ -704,7 +726,7 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
                 _e := run(early)
                 g_warm_setup = false
                 warm_load(kept)
-                lo.KeepGenerators()
+                warm_keep_page()
                 generators = true
             end
         end
@@ -730,7 +752,7 @@ pub func WarmLoop(run: func (Vector<str>) int): int:
             warm_load(wants)
         end
         if not generators:
-            lo.KeepGenerators()
+            warm_keep_page()
             generators = true
         end
         if code == K_WARM_ANSWERED and str.Len(wants) > 0 and not str.Equals(wants, kept):

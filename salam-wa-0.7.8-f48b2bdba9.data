@@ -328549,6 +328549,417 @@ ret SaveQuality(img, path, 90)
 end
 package image
 import math
+const _DOC_SIDE := 400
+const _DOC_CONTRAST := 30
+@en "Corner"
+@fa "گوشه"
+pub struct Corner:
+@en "x"
+@fa "ایکس"
+pub x: f64 = 0.0
+@en "y"
+@fa "ایگرگ"
+pub y: f64 = 0.0
+end
+@en "Outline"
+@fa "دور سند"
+pub struct Outline:
+@en "found"
+@fa "پیدا شد"
+pub found: bool = false
+@en "top_left"
+@fa "بالا چپ"
+pub top_left: Corner = Corner {}
+@en "top_right"
+@fa "بالا راست"
+pub top_right: Corner = Corner {}
+@en "bottom_right"
+@fa "پایین راست"
+pub bottom_right: Corner = Corner {}
+@en "bottom_left"
+@fa "پایین چپ"
+pub bottom_left: Corner = Corner {}
+end
+struct _Gray:
+pub width: int = 0
+pub height: int = 0
+pub values: Vector<int> = Vector {}
+end
+func _shrink(img: Image): _Gray:
+longest := img.width > img.height ? img.width : img.height
+step := (longest + _DOC_SIDE - 1) / _DOC_SIDE
+mut g := _Gray { width = img.width / step, height = img.height / step }
+p := img.pixels as u8*
+repeat g.height in y:
+repeat g.width in x:
+mut sum := 0
+repeat step in dy:
+repeat step in dx:
+at := _px_off(img, x * step + dx, y * step + dy)
+sum += ((p[at] as int) * 77 + (p[at + 1] as int) * 150 + (p[at + 2] as int) * 29) >> 8
+end
+end
+g.values.Push(sum / (step * step))
+end
+end
+ret g
+end
+func _blur(g: _Gray): Vector<int>:
+mut out := Vector {} as Vector<int>
+repeat g.height in y:
+repeat g.width in x:
+mut sum := 0
+repeat 3 in j:
+yy := _clampi(y + j - 1, 0, g.height - 1)
+repeat 3 in i:
+xx := _clampi(x + i - 1, 0, g.width - 1)
+sum += g.values.Get(yy * g.width + xx)
+end
+end
+out.Push(sum / 9)
+end
+end
+ret out
+end
+func _split_level(values: Vector<int>): int:
+mut counts := Vector {} as Vector<int>
+defer counts.Free()
+repeat 256:
+counts.Push(0)
+end
+mut total_sum := 0.0
+each v in values:
+counts.Set(v, counts.Get(v) + 1)
+total_sum += v as f64
+end
+total := values.Len() as f64
+mut low_count := 0.0
+mut low_sum := 0.0
+mut best := 0.0
+mut level := -1
+repeat 256 in t:
+low_count += counts.Get(t) as f64
+low_sum += (t * counts.Get(t)) as f64
+high_count := total - low_count
+if low_count <= 0.0 or high_count <= 0.0:
+continue
+end
+gap := (total_sum - low_sum) / high_count - low_sum / low_count
+between := low_count * high_count * gap * gap
+if between > best and gap >= (_DOC_CONTRAST as f64):
+best = between
+level = t
+end
+end
+ret level
+end
+func _largest_region(values: Vector<int>, width: int, level: int): Vector<int>:
+total := values.Len()
+mut marks := Vector {} as Vector<int>
+defer marks.Free()
+each v in values:
+marks.Push(v > level ? -1 : 0)
+end
+mut stack := Vector {} as Vector<int>
+defer stack.Free()
+mut best := 0
+mut best_size := 0
+mut label := 0
+repeat total in start:
+if marks.Get(start) != -1:
+continue
+end
+label++
+mut size := 0
+marks.Set(start, label)
+stack.Push(start)
+until stack.Len() > 0:
+at := stack.Pop()
+size++
+x := at % width
+if x > 0 and marks.Get(at - 1) == -1:
+marks.Set(at - 1, label)
+stack.Push(at - 1)
+end
+if x < width - 1 and marks.Get(at + 1) == -1:
+marks.Set(at + 1, label)
+stack.Push(at + 1)
+end
+if at >= width and marks.Get(at - width) == -1:
+marks.Set(at - width, label)
+stack.Push(at - width)
+end
+if at + width < total and marks.Get(at + width) == -1:
+marks.Set(at + width, label)
+stack.Push(at + width)
+end
+end
+if size > best_size:
+best_size = size
+best = label
+end
+end
+mut out := Vector {} as Vector<int>
+repeat total in i:
+out.Push(best > 0 and marks.Get(i) == best ? 1 : 0)
+end
+ret out
+end
+func _cross(a: Corner, b: Corner, c: Corner): f64:
+ret (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+end
+func _hull_add(hull &: Vector<Corner>, keep: int, p: Corner):
+until hull.Len() > keep and _cross(hull.Get(hull.Len() - 2), hull.Get(hull.Len() - 1), p) <= 0.0:
+hull.Pop()
+end
+hull.Push(p)
+end
+func _hull(region: Vector<int>, width: int, height: int): Vector<Corner>:
+mut tops := Vector {} as Vector<int>
+defer tops.Free()
+mut bottoms := Vector {} as Vector<int>
+defer bottoms.Free()
+repeat width + 1:
+tops.Push(height + 1)
+bottoms.Push(-1)
+end
+repeat height in y:
+repeat width in x:
+if region.Get(y * width + x) != 1:
+continue
+end
+repeat 2 in side:
+column := x + side
+if y < tops.Get(column): tops.Set(column, y) end
+if y + 1 > bottoms.Get(column): bottoms.Set(column, y + 1) end
+end
+end
+end
+mut hull := Vector {} as Vector<Corner>
+repeat width + 1 in x:
+if bottoms.Get(x) >= 0:
+_hull_add(hull, 1, Corner { x = x as f64, y = tops.Get(x) as f64 })
+end
+end
+keep := hull.Len()
+mut x := width
+until x >= 0:
+if bottoms.Get(x) >= 0:
+_hull_add(hull, keep, Corner { x = x as f64, y = bottoms.Get(x) as f64 })
+end
+x--
+end
+ret hull
+end
+func _widest_quad(hull: Vector<Corner>): Vector<Corner>:
+n := hull.Len()
+mut best := -1.0
+mut picks := [0, 1, 2, 3]
+repeat n - 2 in i:
+mut k := i + 2
+until k < n:
+mut left := 0.0
+mut left_at := -1
+mut right := 0.0
+mut right_at := -1
+repeat n in m:
+area := _cross(hull.Get(i), hull.Get(m), hull.Get(k))
+if m > i and m < k:
+if area > left or area < -left:
+left = area < 0.0 ? -area : area
+left_at = m
+end
+else m < i or m > k:
+if area > right or area < -right:
+right = area < 0.0 ? -area : area
+right_at = m
+end
+end
+end
+if left_at >= 0 and right_at >= 0 and left + right > best:
+best = left + right
+picks[0] = i
+picks[1] = left_at
+picks[2] = k
+picks[3] = right_at
+end
+k++
+end
+end
+mut out := Vector {} as Vector<Corner>
+if best > 0.0:
+repeat 4 in j:
+out.Push(hull.Get(picks[j]))
+end
+end
+ret out
+end
+func _length(a: Corner, b: Corner): f64:
+dx := b.x - a.x
+dy := b.y - a.y
+ret math.Sqrt(dx * dx + dy * dy)
+end
+func _is_sheet(quad: Vector<Corner>, filled: f64, frame: f64): bool:
+mut twice := 0.0
+repeat 4 in i:
+a := quad.Get(i)
+b := quad.Get((i + 1) % 4)
+twice += a.x * b.y - b.x * a.y
+end
+area := (twice < 0.0 ? -twice : twice) / 2.0
+if area < frame * 0.1: ret false end
+fill := filled / area
+if fill < 0.85 or fill > 1.15: ret false end
+repeat 4 in i:
+a := quad.Get((i + 3) % 4)
+b := quad.Get(i)
+c := quad.Get((i + 1) % 4)
+sides := _length(a, b) * _length(b, c)
+if sides <= 0.0: ret false end
+cosine := ((a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y)) / sides
+if cosine > 0.82 or cosine < -0.82: ret false end
+end
+ret true
+end
+func _filled_area(region: Vector<int>, width: int, height: int): int:
+mut total := 0
+repeat height in y:
+mut first := -1
+mut last := -1
+repeat width in x:
+if region.Get(y * width + x) == 1:
+if first < 0: first = x end
+last = x
+end
+end
+if first >= 0: total += last - first + 1 end
+end
+ret total
+end
+func _sample(img: Image, x: f64, y: f64): Color:
+fx := x < 0.0 ? 0.0 : x
+fy := y < 0.0 ? 0.0 : y
+x0 := _clampi(fx as int, 0, img.width - 1)
+y0 := _clampi(fy as int, 0, img.height - 1)
+x1 := _clampi(x0 + 1, 0, img.width - 1)
+y1 := _clampi(y0 + 1, 0, img.height - 1)
+tx := fx - (x0 as f64)
+ty := fy - (y0 as f64)
+top := LerpColor(GetPixel(img, x0, y0), GetPixel(img, x1, y0), tx)
+bottom := LerpColor(GetPixel(img, x0, y1), GetPixel(img, x1, y1), tx)
+ret LerpColor(top, bottom, ty)
+end
+@en "FindDocument"
+@fa "یافتن سند"
+pub func FindDocument(img: Image): Outline:
+none := Outline {}
+if IsEmpty(img) or img.width < 16 or img.height < 16:
+ret none
+end
+mut gray := _shrink(img)
+defer gray.values.Free()
+if gray.width < 8 or gray.height < 8:
+ret none
+end
+mut smooth := _blur(gray)
+defer smooth.Free()
+level := _split_level(smooth)
+if level < 0:
+ret none
+end
+mut region := _largest_region(smooth, gray.width, level)
+defer region.Free()
+mut hull := _hull(region, gray.width, gray.height)
+defer hull.Free()
+if hull.Len() < 4:
+ret none
+end
+mut quad := _widest_quad(hull)
+defer quad.Free()
+if quad.Len() < 4:
+ret none
+end
+filled := _filled_area(region, gray.width, gray.height) as f64
+if not _is_sheet(quad, filled, (gray.width * gray.height) as f64):
+ret none
+end
+mut first := 0
+repeat 4 in i:
+p := quad.Get(i)
+best := quad.Get(first)
+if p.x + p.y < best.x + best.y: first = i end
+end
+sx := (img.width as f64) / (gray.width as f64)
+sy := (img.height as f64) / (gray.height as f64)
+mut corners := Vector {} as Vector<Corner>
+defer corners.Free()
+repeat 4 in i:
+p := quad.Get((first + i) % 4)
+corners.Push(Corner { x = p.x * sx, y = p.y * sy })
+end
+ret Outline {
+found = true,
+top_left = corners.Get(0),
+top_right = corners.Get(1),
+bottom_right = corners.Get(2),
+bottom_left = corners.Get(3)
+}
+end
+@en "Straighten"
+@fa "صاف کردن"
+pub func Straighten(img: Image, outline: Outline, width: int = 0, height: int = 0): Image:
+if IsEmpty(img):
+ret New(0, 0)
+end
+p0 := outline.top_left
+p1 := outline.top_right
+p2 := outline.bottom_right
+p3 := outline.bottom_left
+mut w := width
+if w <= 0:
+top := _length(p0, p1)
+bottom := _length(p3, p2)
+w = ((top > bottom ? top : bottom) + 0.5) as int
+end
+mut h := height
+if h <= 0:
+left := _length(p0, p3)
+right := _length(p1, p2)
+h = ((left > right ? left : right) + 0.5) as int
+end
+mut g := 0.0
+mut k := 0.0
+sum_x := p0.x - p1.x + p2.x - p3.x
+sum_y := p0.y - p1.y + p2.y - p3.y
+den := (p1.x - p2.x) * (p3.y - p2.y) - (p3.x - p2.x) * (p1.y - p2.y)
+if den > -0.000001 and den < 0.000001:
+ret New(0, 0)
+end
+g = (sum_x * (p3.y - p2.y) - (p3.x - p2.x) * sum_y) / den
+k = ((p1.x - p2.x) * sum_y - sum_x * (p1.y - p2.y)) / den
+a := p1.x - p0.x + g * p1.x
+b := p3.x - p0.x + k * p3.x
+d := p1.y - p0.y + g * p1.y
+e := p3.y - p0.y + k * p3.y
+mut out := New(w, h)
+if IsEmpty(out):
+ret out
+end
+repeat out.height in row:
+v := ((row as f64) + 0.5) / (out.height as f64)
+repeat out.width in col:
+u := ((col as f64) + 0.5) / (out.width as f64)
+scale := g * u + k * v + 1.0
+if scale > -0.000001 and scale < 0.000001:
+continue
+end
+SetPixel(out, col, row, _sample(img, (a * u + b * v + p0.x) / scale - 0.5, (d * u + e * v + p0.y) / scale - 0.5))
+end
+end
+ret out
+end
+package image
+import math
 func _iabs(v: int): int:
 if v < 0: ret -v end
 ret v
@@ -390264,7 +390675,7 @@ std/filepath/filepath.salam15
 std/os/os.salam29
 std/gui/typeset/typeset.salam23
 std/video/vp8/vp8.salam2
-3417
+3617
 image__NEW_PIXELS37
 const image__NEW_PIXELS = 536870912;
 18
@@ -390297,6 +390708,12 @@ const image_FormatWebP = 4;
 15
 image_FormatGIF27
 const image_FormatGIF = 5;
+15
+image__DOC_SIDE29
+const image__DOC_SIDE = 400;
+19
+image__DOC_CONTRAST32
+const image__DOC_CONTRAST = 30;
 9
 image__PI38
 const image__PI = 3.1415926535897931;
@@ -390367,7 +390784,7 @@ const image__WPD_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 
 image__WP_CLC_ORDER96
 const image__WP_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 3
-33912
+35912
 __salz_Image78
 function __salz_Image() {
     return { width: 0, height: 0, pixels: null };
@@ -391366,6 +391783,470 @@ image_Save127
 function image_Save(img, path) {
     img = __salc_image_2eImage_953159192(img);
     return image_SaveQuality(img, path, 90);
+}
+13
+__salz_Corner56
+function __salz_Corner() {
+    return { x: 0, y: 0 };
+}
+14
+__salz_Outline175
+function __salz_Outline() {
+    return { found: false, top__left: { x: 0, y: 0 }, top__right: { x: 0, y: 0 }, bottom__right: { x: 0, y: 0 }, bottom__left: { x: 0, y: 0 } };
+}
+13
+__salz___Gray77
+function __salz___Gray() {
+    return { width: 0, height: 0, values: [] };
+}
+13
+image__shrink1201
+function image__shrink(img) {
+    img = __salc_image_2eImage_953159192(img);
+    let longest = img.width > img.height ? img.width : img.height;
+    let step = __sal_o32(Math.trunc(__sal_o32(__sal_o32(longest + image__DOC_SIDE) - 1, 1) / __sal_nz(image__DOC_SIDE, 0)), 4);
+    let g = { width: __sal_o32(Math.trunc(img.width / __sal_nz(step, 0)), 4), height: __sal_o32(Math.trunc(img.height / __sal_nz(step, 0)), 4), values: [] };
+    let p = img.pixels;
+    for (let y = 0, count = g.height; y < count; y++) {
+        for (let x = 0, count2 = g.width; x < count2; x++) {
+            let sum = 0;
+            for (let dy = 0; dy < step; dy++) {
+                for (let dx = 0; dx < step; dx++) {
+                    let at = image__px_off(img, __sal_o32(__sal_o32(x * step, 2) + dx), __sal_o32(__sal_o32(y * step, 2) + dy));
+                    sum = __sal_o32(sum + ((__sal_o32(__sal_o32(__sal_o32(((p[at]) | 0) * 77, 2) + __sal_o32(((p[__sal_o32(at + 1)]) | 0) * 150, 2)) + __sal_o32(((p[__sal_o32(at + 2)]) | 0) * 29, 2)) >> 8) | 0));
+                }
+            }
+            g.values.push(__sal_o32(Math.trunc(sum / __sal_nz(__sal_o32(step * step, 2), 0)), 4));
+        }
+    }
+    return g;
+}
+11
+image__blur762
+function image__blur(g) {
+    g = __salc_image_2e__Gray_1658527042(g);
+    let out = [];
+    for (let y = 0, count = g.height; y < count; y++) {
+        for (let x = 0, count2 = g.width; x < count2; x++) {
+            let sum = 0;
+            for (let j = 0; j < 3; j++) {
+                let yy = image__clampi(__sal_o32(__sal_o32(y + j) - 1, 1), 0, __sal_o32(g.height - 1, 1));
+                for (let i = 0; i < 3; i++) {
+                    let xx = image__clampi(__sal_o32(__sal_o32(x + i) - 1, 1), 0, __sal_o32(g.width - 1, 1));
+                    sum = __sal_o32(sum + __sal_vget(g.values, __sal_o32(__sal_o32(yy * g.width, 2) + xx)));
+                }
+            }
+            out.push(((Math.trunc(sum / 9)) | 0));
+        }
+    }
+    return out;
+}
+18
+image__split_level1087
+function image__split_level(values) {
+    let counts = [];
+    for (let i = 0; i < 256; i++) {
+        counts.push(0);
+    }
+    let total_sum = 0;
+    for (let i2 = 0; i2 < __sal_len(values); i2 = ((i2 + 1) | 0)) {
+        let v = __sal_vget(values, i2);
+        __sal_vput(counts, v, __sal_o32(__sal_vget(counts, v) + 1));
+        total_sum += Number(v);
+    }
+    let total = Number(__sal_len(values));
+    let low_count = 0;
+    let low_sum = 0;
+    let best = 0;
+    let level = (-1);
+    for (let t = 0; t < 256; t++) {
+        low_count += Number(__sal_vget(counts, t));
+        low_sum += Number(__sal_o32(t * __sal_vget(counts, t), 2));
+        let high_count = total - low_count;
+        if (low_count <= 0 || high_count <= 0) {
+            continue;
+        }
+        let gap = (total_sum - low_sum) / high_count - low_sum / low_count;
+        let between = low_count * high_count * gap * gap;
+        if (between > best && gap >= 30) {
+            best = between;
+            level = t;
+        }
+    }
+    const __retv1 = level;
+    counts, undefined;
+    return __retv1;
+}
+21
+image__largest_region2002
+function image__largest_region(values, width, level) {
+    let total = __sal_len(values);
+    let marks = [];
+    for (let i = 0; i < __sal_len(values); i = ((i + 1) | 0)) {
+        let v = __sal_vget(values, i);
+        marks.push(v > level ? (-1) : 0);
+    }
+    let stack = [];
+    let best = 0;
+    let best_size = 0;
+    let label = 0;
+    for (let start = 0; start < total; start++) {
+        if (__sal_vget(marks, start) !== (-1)) {
+            continue;
+        }
+        label = __sal_o32(label + 1);
+        let size = 0;
+        __sal_vput(marks, start, label);
+        stack.push(start);
+        while (__sal_len(stack) > 0) {
+            let at = __sal_vpop(stack);
+            size = __sal_o32(size + 1);
+            let x = __sal_omod(at, __sal_nz(width, 1), -2147483648);
+            if (x > 0 && __sal_vget(marks, __sal_o32(at - 1, 1)) === (-1)) {
+                __sal_vput(marks, __sal_o32(at - 1, 1), label);
+                stack.push(__sal_o32(at - 1, 1));
+            }
+            if (x < __sal_o32(width - 1, 1) && __sal_vget(marks, __sal_o32(at + 1)) === (-1)) {
+                __sal_vput(marks, __sal_o32(at + 1), label);
+                stack.push(__sal_o32(at + 1));
+            }
+            if (at >= width && __sal_vget(marks, __sal_o32(at - width, 1)) === (-1)) {
+                __sal_vput(marks, __sal_o32(at - width, 1), label);
+                stack.push(__sal_o32(at - width, 1));
+            }
+            if (__sal_o32(at + width) < total && __sal_vget(marks, __sal_o32(at + width)) === (-1)) {
+                __sal_vput(marks, __sal_o32(at + width), label);
+                stack.push(__sal_o32(at + width));
+            }
+        }
+        if (size > best_size) {
+            best_size = size;
+            best = label;
+        }
+    }
+    let out = [];
+    for (let i = 0; i < total; i++) {
+        out.push(best > 0 && __sal_vget(marks, i) === best ? 1 : 0);
+    }
+    const __retv2 = out;
+    stack, undefined;
+    marks, undefined;
+    return __retv2;
+}
+12
+image__cross233
+function image__cross(a, b, c) {
+    a = __salc_image_2eCorner_951012204(a);
+    b = __salc_image_2eCorner_951012204(b);
+    c = __salc_image_2eCorner_951012204(c);
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+15
+image__hull_add326
+function image__hull_add(hull, keep, p) {
+    p = __salc_image_2eCorner_951012204(p);
+    while (__sal_len(hull[0]) > keep && image__cross(__sal_vget(hull[0], __sal_o32(__sal_len(hull[0]) - 2, 1)), __sal_vget(hull[0], __sal_o32(__sal_len(hull[0]) - 1, 1)), p) <= 0) {
+        __sal_vpop(hull[0]);
+    }
+    hull[0].push(p);
+}
+11
+image__hull1646
+function image__hull(region, width, height) {
+    let tops = [];
+    let bottoms = [];
+    for (let i = 0, count = __sal_o32(width + 1); i < count; i++) {
+        tops.push(__sal_o32(height + 1));
+        bottoms.push((-1));
+    }
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            if (__sal_vget(region, __sal_o32(__sal_o32(y * width, 2) + x)) !== 1) {
+                continue;
+            }
+            for (let side = 0; side < 2; side++) {
+                let column = __sal_o32(x + side);
+                if (y < __sal_vget(tops, column)) {
+                    __sal_vput(tops, column, y);
+                }
+                if (__sal_o32(y + 1) > __sal_vget(bottoms, column)) {
+                    __sal_vput(bottoms, column, __sal_o32(y + 1));
+                }
+            }
+        }
+    }
+    let hull = [];
+    for (let x = 0, count2 = __sal_o32(width + 1); x < count2; x++) {
+        if (__sal_vget(bottoms, x) >= 0) {
+            (() => { const __ref = [hull]; const __a = { x: Number(x), y: Number(__sal_vget(tops, x)) }; const __r = image__hull_add(__ref, 1, __a); hull = __ref[0]; return __r; })();
+        }
+    }
+    let keep = __sal_len(hull);
+    let x = width;
+    while (x >= 0) {
+        if (__sal_vget(bottoms, x) >= 0) {
+            (() => { const __ref2 = [hull]; const __a2 = keep; const __a3 = { x: Number(x), y: Number(__sal_vget(bottoms, x)) }; const __r2 = image__hull_add(__ref2, __a2, __a3); hull = __ref2[0]; return __r2; })();
+        }
+        x = __sal_o32(x - 1, 1);
+    }
+    const __retv3 = hull;
+    bottoms, undefined;
+    tops, undefined;
+    return __retv3;
+}
+18
+image__widest_quad1428
+function image__widest_quad(hull) {
+    let n = __sal_len(hull);
+    let best = -1;
+    let picks = [0, 1, 2, 3];
+    for (let i = 0, count = __sal_o32(n - 2, 1); i < count; i++) {
+        let k = __sal_o32(i + 2);
+        while (k < n) {
+            let left = 0;
+            let left_at = (-1);
+            let right = 0;
+            let right_at = (-1);
+            for (let m = 0; m < n; m++) {
+                let area = image__cross(__sal_vget(hull, i), __sal_vget(hull, m), __sal_vget(hull, k));
+                if (m > i && m < k) {
+                    if (area > left || area < -left) {
+                        left = area < 0 ? -area : area;
+                        left_at = m;
+                    }
+                } else if (m < i || m > k) {
+                    if (area > right || area < -right) {
+                        right = area < 0 ? -area : area;
+                        right_at = m;
+                    }
+                }
+            }
+            if (left_at >= 0 && right_at >= 0 && left + right > best) {
+                best = left + right;
+                picks[0] = i;
+                picks[1] = left_at;
+                picks[2] = k;
+                picks[3] = right_at;
+            }
+            k = __sal_o32(k + 1);
+        }
+    }
+    let out = [];
+    if (best > 0) {
+        for (let j = 0; j < 4; j++) {
+            out.push(__sal_vget(hull, picks[j]));
+        }
+    }
+    return out;
+}
+13
+image__length205
+function image__length(a, b) {
+    a = __salc_image_2eCorner_951012204(a);
+    b = __salc_image_2eCorner_951012204(b);
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    return sqrt(dx * dx + dy * dy);
+}
+15
+image__is_sheet1209
+function image__is_sheet(quad, filled, frame) {
+    let twice = 0;
+    for (let i = 0; i < 4; i++) {
+        let a = __salc_image_2eCorner_951012204(__sal_vget(quad, i));
+        let b = __salc_image_2eCorner_951012204(__sal_vget(quad, ((__sal_o32(i + 1) % 4) | 0)));
+        twice += a.x * b.y - b.x * a.y;
+    }
+    let area = (twice < 0 ? -twice : twice) / 2;
+    if (area < frame * 0.10000000000000001) {
+        return false;
+    }
+    let fill = filled / area;
+    if (fill < 0.84999999999999998 || fill > 1.1499999999999999) {
+        return false;
+    }
+    for (let i = 0; i < 4; i++) {
+        let a = __salc_image_2eCorner_951012204(__sal_vget(quad, ((__sal_o32(i + 3) % 4) | 0)));
+        let b = __salc_image_2eCorner_951012204(__sal_vget(quad, i));
+        let c = __salc_image_2eCorner_951012204(__sal_vget(quad, ((__sal_o32(i + 1) % 4) | 0)));
+        let sides = image__length(a, b) * image__length(b, c);
+        if (sides <= 0) {
+            return false;
+        }
+        let cosine = ((a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y)) / sides;
+        if (cosine > 0.81999999999999995 || cosine < -0.81999999999999995) {
+            return false;
+        }
+    }
+    return true;
+}
+18
+image__filled_area564
+function image__filled_area(region, width, height) {
+    let total = 0;
+    for (let y = 0; y < height; y++) {
+        let first = (-1);
+        let last = (-1);
+        for (let x = 0; x < width; x++) {
+            if (__sal_vget(region, __sal_o32(__sal_o32(y * width, 2) + x)) === 1) {
+                if (first < 0) {
+                    first = x;
+                }
+                last = x;
+            }
+        }
+        if (first >= 0) {
+            total = __sal_o32(total + __sal_o32(__sal_o32(last - first, 1) + 1));
+        }
+    }
+    return total;
+}
+13
+image__sample911
+function image__sample(img, x, y) {
+    img = __salc_image_2eImage_953159192(img);
+    let fx = x < 0 ? 0 : x;
+    let fy = y < 0 ? 0 : y;
+    let x0 = image__clampi(Math.min(Math.max(Math.trunc(fx) || 0, -2147483648), 2147483647), 0, __sal_o32(img.width - 1, 1));
+    let y0 = image__clampi(Math.min(Math.max(Math.trunc(fy) || 0, -2147483648), 2147483647), 0, __sal_o32(img.height - 1, 1));
+    let x1 = image__clampi(__sal_o32(x0 + 1), 0, __sal_o32(img.width - 1, 1));
+    let y1 = image__clampi(__sal_o32(y0 + 1), 0, __sal_o32(img.height - 1, 1));
+    let tx = fx - Number(x0);
+    let ty = fy - Number(y0);
+    let top = __salc_image_2eColor_703796795(image_LerpColor(image_GetPixel(img, x0, y0), image_GetPixel(img, x1, y0), tx));
+    let bottom = __salc_image_2eColor_703796795(image_LerpColor(image_GetPixel(img, x0, y1), image_GetPixel(img, x1, y1), tx));
+    return image_LerpColor(top, bottom, ty);
+}
+18
+image_FindDocument2797
+function image_FindDocument(img) {
+    img = __salc_image_2eImage_953159192(img);
+    let none = { found: false, top__left: { x: 0, y: 0 }, top__right: { x: 0, y: 0 }, bottom__right: { x: 0, y: 0 }, bottom__left: { x: 0, y: 0 } };
+    if (image_IsEmpty(img) || img.width < 16 || img.height < 16) {
+        return none;
+    }
+    let gray = __salc_image_2e__Gray_1658527042(image__shrink(img));
+    if (gray.width < 8 || gray.height < 8) {
+        const __retv4 = none;
+        gray.values, undefined;
+        return __retv4;
+    }
+    let smooth = image__blur(gray);
+    let level = image__split_level(smooth);
+    if (level < 0) {
+        const __retv5 = none;
+        smooth, undefined;
+        gray.values, undefined;
+        return __retv5;
+    }
+    let region = image__largest_region(smooth, gray.width, level);
+    let hull = image__hull(region, gray.width, gray.height);
+    if (__sal_len(hull) < 4) {
+        const __retv6 = none;
+        hull, undefined;
+        region, undefined;
+        smooth, undefined;
+        gray.values, undefined;
+        return __retv6;
+    }
+    let quad = image__widest_quad(hull);
+    if (__sal_len(quad) < 4) {
+        const __retv7 = none;
+        quad, undefined;
+        hull, undefined;
+        region, undefined;
+        smooth, undefined;
+        gray.values, undefined;
+        return __retv7;
+    }
+    let filled = Number(image__filled_area(region, gray.width, gray.height));
+    if (!image__is_sheet(quad, filled, Number(__sal_o32(gray.width * gray.height, 2)))) {
+        const __retv8 = none;
+        quad, undefined;
+        hull, undefined;
+        region, undefined;
+        smooth, undefined;
+        gray.values, undefined;
+        return __retv8;
+    }
+    let first = 0;
+    for (let i = 0; i < 4; i++) {
+        let p = __salc_image_2eCorner_951012204(__sal_vget(quad, i));
+        let best = __salc_image_2eCorner_951012204(__sal_vget(quad, first));
+        if (p.x + p.y < best.x + best.y) {
+            first = i;
+        }
+    }
+    let sx = Number(img.width) / Number(gray.width);
+    let sy = Number(img.height) / Number(gray.height);
+    let corners = [];
+    for (let i = 0; i < 4; i++) {
+        let p = __salc_image_2eCorner_951012204(__sal_vget(quad, ((__sal_o32(first + i) % 4) | 0)));
+        corners.push({ x: p.x * sx, y: p.y * sy });
+    }
+    const __retv9 = { found: true, top__left: __salc_image_2eCorner_951012204(__sal_vget(corners, 0)), top__right: __salc_image_2eCorner_951012204(__sal_vget(corners, 1)), bottom__right: __salc_image_2eCorner_951012204(__sal_vget(corners, 2)), bottom__left: __salc_image_2eCorner_951012204(__sal_vget(corners, 3)) };
+    corners, undefined;
+    quad, undefined;
+    hull, undefined;
+    region, undefined;
+    smooth, undefined;
+    gray.values, undefined;
+    return __retv9;
+}
+16
+image_Straighten2395
+function image_Straighten(img, outline, width, height) {
+    img = __salc_image_2eImage_953159192(img);
+    outline = __salc_image_2eOutline_738050506(outline);
+    if (image_IsEmpty(img)) {
+        return image_New(0, 0);
+    }
+    let p0 = __salc_image_2eCorner_951012204(outline.top__left);
+    let p1 = __salc_image_2eCorner_951012204(outline.top__right);
+    let p2 = __salc_image_2eCorner_951012204(outline.bottom__right);
+    let p3 = __salc_image_2eCorner_951012204(outline.bottom__left);
+    let w = width;
+    if (w <= 0) {
+        let top = image__length(p0, p1);
+        let bottom = image__length(p3, p2);
+        w = Math.min(Math.max(Math.trunc((top > bottom ? top : bottom) + 0.5) || 0, -2147483648), 2147483647);
+    }
+    let h = height;
+    if (h <= 0) {
+        let left = image__length(p0, p3);
+        let right = image__length(p1, p2);
+        h = Math.min(Math.max(Math.trunc((left > right ? left : right) + 0.5) || 0, -2147483648), 2147483647);
+    }
+    let g = 0;
+    let k = 0;
+    let sum_x = p0.x - p1.x + p2.x - p3.x;
+    let sum_y = p0.y - p1.y + p2.y - p3.y;
+    let den = (p1.x - p2.x) * (p3.y - p2.y) - (p3.x - p2.x) * (p1.y - p2.y);
+    if (den > -9.9999999999999995e-07 && den < 9.9999999999999995e-07) {
+        return image_New(0, 0);
+    }
+    g = (sum_x * (p3.y - p2.y) - (p3.x - p2.x) * sum_y) / den;
+    k = ((p1.x - p2.x) * sum_y - sum_x * (p1.y - p2.y)) / den;
+    let a = p1.x - p0.x + g * p1.x;
+    let b = p3.x - p0.x + k * p3.x;
+    let d = p1.y - p0.y + g * p1.y;
+    let e = p3.y - p0.y + k * p3.y;
+    let out = __salc_image_2eImage_953159192(image_New(w, h));
+    if (image_IsEmpty(out)) {
+        return out;
+    }
+    for (let row = 0, count = out.height; row < count; row++) {
+        let v = (Number(row) + 0.5) / Number(out.height);
+        for (let col = 0, count2 = out.width; col < count2; col++) {
+            let u = (Number(col) + 0.5) / Number(out.width);
+            let scale = g * u + k * v + 1;
+            if (scale > -9.9999999999999995e-07 && scale < 9.9999999999999995e-07) {
+                continue;
+            }
+            (() => { const __ref = [out]; const __a = col; const __a2 = row; const __a3 = image__sample(img, (a * u + b * v + p0.x) / scale - 0.5, (d * u + e * v + p0.y) / scale - 0.5); const __r = image_SetPixel(__ref, __a, __a2, __a3); out = __ref[0]; return __r; })();
+        }
+    }
+    return out;
 }
 11
 image__iabs98
@@ -398027,6 +398908,21 @@ function __salc_compress_2eByteBuf_270625131(o) {
 __salc_image_2eReadOptions_135101806497
 function __salc_image_2eReadOptions_1351018064(o) {
     return { max__pixels: o.max__pixels };
+}
+32
+__salc_image_2e__Gray_1658527042116
+function __salc_image_2e__Gray_1658527042(o) {
+    return { width: o.width, height: o.height, values: o.values };
+}
+31
+__salc_image_2eCorner_95101220479
+function __salc_image_2eCorner_951012204(o) {
+    return { x: o.x, y: o.y };
+}
+32
+__salc_image_2eOutline_738050506324
+function __salc_image_2eOutline_738050506(o) {
+    return { found: o.found, top__left: __salc_image_2eCorner_951012204(o.top__left), top__right: __salc_image_2eCorner_951012204(o.top__right), bottom__right: __salc_image_2eCorner_951012204(o.bottom__right), bottom__left: __salc_image_2eCorner_951012204(o.bottom__left) };
 }
 37
 __salc_compress_2eBitReader_860431909185

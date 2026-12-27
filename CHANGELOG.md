@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
 - `encoding.pdf417` reads PDF417 symbols: `Decode` takes the modules of a `Code` or a picture, and `DecodeLuma` and `DecodeRGBA` take pixels. Damaged codewords are repaired; MicroPDF417 is not read and pictures should be flat and nearly straight.
 - The editor support (`salam lsp`) renames a query: renaming `queries.X`, or the name on the `-- name:` line in editors that allow it, changes the `-- name: X` line in the `.sql` file, every `queries.X` and every `XRow` of the project. It is refused, changing nothing, when the new name cannot be used, when a `.sql` file has unsaved changes, or when the project does not build before and after with every use edited.
 - `db.elasticsearch`, `db.opensearch`, `db.typesense` and `db.mongodb` have a typed store, `NewStore<K, T>`, like the Redis and Meilisearch ones: put, get, delete and search structs by id. Also fixes memory that the Elasticsearch, OpenSearch and Typesense clients did not free.

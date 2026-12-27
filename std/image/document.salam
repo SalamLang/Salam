@@ -1,0 +1,446 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package image
+
+import math
+
+const _DOC_SIDE := 400
+
+const _DOC_CONTRAST := 30
+
+@en "Corner"
+@fa "گوشه"
+pub struct Corner:
+    @en "x"
+    @fa "ایکس"
+    pub x: f64 = 0.0
+    @en "y"
+    @fa "ایگرگ"
+    pub y: f64 = 0.0
+end
+
+@en "Outline"
+@fa "دور سند"
+pub struct Outline:
+    @en "found"
+    @fa "پیدا شد"
+    pub found: bool = false
+    @en "top_left"
+    @fa "بالا چپ"
+    pub top_left: Corner = Corner {}
+    @en "top_right"
+    @fa "بالا راست"
+    pub top_right: Corner = Corner {}
+    @en "bottom_right"
+    @fa "پایین راست"
+    pub bottom_right: Corner = Corner {}
+    @en "bottom_left"
+    @fa "پایین چپ"
+    pub bottom_left: Corner = Corner {}
+end
+
+struct _Gray:
+    pub width: int = 0
+    pub height: int = 0
+    pub values: Vector<int> = Vector {}
+end
+
+func _shrink(img: Image): _Gray:
+    longest := img.width > img.height ? img.width : img.height
+    step := (longest + _DOC_SIDE - 1) / _DOC_SIDE
+    mut g := _Gray { width = img.width / step, height = img.height / step }
+    p := img.pixels as u8*
+    repeat g.height in y:
+        repeat g.width in x:
+            mut sum := 0
+            repeat step in dy:
+                repeat step in dx:
+                    at := _px_off(img, x * step + dx, y * step + dy)
+                    sum += ((p[at] as int) * 77 + (p[at + 1] as int) * 150 +
+                        (p[at + 2] as int) * 29) >> 8
+                end
+            end
+            g.values.Push(sum / (step * step))
+        end
+    end
+    ret g
+end
+
+func _blur(g: _Gray): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat g.height in y:
+        repeat g.width in x:
+            mut sum := 0
+            repeat 3 in j:
+                yy := _clampi(y + j - 1, 0, g.height - 1)
+                repeat 3 in i:
+                    xx := _clampi(x + i - 1, 0, g.width - 1)
+                    sum += g.values.Get(yy * g.width + xx)
+                end
+            end
+            out.Push(sum / 9)
+        end
+    end
+    ret out
+end
+
+func _split_level(values: Vector<int>): int:
+    mut counts := Vector {} as Vector<int>
+    defer counts.Free()
+    repeat 256:
+        counts.Push(0)
+    end
+    mut total_sum := 0.0
+    each v in values:
+        counts.Set(v, counts.Get(v) + 1)
+        total_sum += v as f64
+    end
+    total := values.Len() as f64
+    mut low_count := 0.0
+    mut low_sum := 0.0
+    mut best := 0.0
+    mut level := -1
+    repeat 256 in t:
+        low_count += counts.Get(t) as f64
+        low_sum += (t * counts.Get(t)) as f64
+        high_count := total - low_count
+        if low_count <= 0.0 or high_count <= 0.0:
+            continue
+        end
+        gap := (total_sum - low_sum) / high_count - low_sum / low_count
+        between := low_count * high_count * gap * gap
+        if between > best and gap >= (_DOC_CONTRAST as f64):
+            best = between
+            level = t
+        end
+    end
+    ret level
+end
+
+func _largest_region(values: Vector<int>, width: int, level: int): Vector<int>:
+    total := values.Len()
+    mut marks := Vector {} as Vector<int>
+    defer marks.Free()
+    each v in values:
+        marks.Push(v > level ? -1 : 0)
+    end
+    mut stack := Vector {} as Vector<int>
+    defer stack.Free()
+    mut best := 0
+    mut best_size := 0
+    mut label := 0
+    repeat total in start:
+        if marks.Get(start) != -1:
+            continue
+        end
+        label++
+        mut size := 0
+        marks.Set(start, label)
+        stack.Push(start)
+        until stack.Len() > 0:
+            at := stack.Pop()
+            size++
+            x := at % width
+            if x > 0 and marks.Get(at - 1) == -1:
+                marks.Set(at - 1, label)
+                stack.Push(at - 1)
+            end
+            if x < width - 1 and marks.Get(at + 1) == -1:
+                marks.Set(at + 1, label)
+                stack.Push(at + 1)
+            end
+            if at >= width and marks.Get(at - width) == -1:
+                marks.Set(at - width, label)
+                stack.Push(at - width)
+            end
+            if at + width < total and marks.Get(at + width) == -1:
+                marks.Set(at + width, label)
+                stack.Push(at + width)
+            end
+        end
+        if size > best_size:
+            best_size = size
+            best = label
+        end
+    end
+    mut out := Vector {} as Vector<int>
+    repeat total in i:
+        out.Push(best > 0 and marks.Get(i) == best ? 1 : 0)
+    end
+    ret out
+end
+
+func _cross(a: Corner, b: Corner, c: Corner): f64:
+    ret (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+end
+
+func _hull_add(hull &: Vector<Corner>, keep: int, p: Corner):
+    until hull.Len() > keep and _cross(hull.Get(hull.Len() - 2), hull.Get(hull.Len() - 1), p) <= 0.0:
+        hull.Pop()
+    end
+    hull.Push(p)
+end
+
+func _hull(region: Vector<int>, width: int, height: int): Vector<Corner>:
+    mut tops := Vector {} as Vector<int>
+    defer tops.Free()
+    mut bottoms := Vector {} as Vector<int>
+    defer bottoms.Free()
+    repeat width + 1:
+        tops.Push(height + 1)
+        bottoms.Push(-1)
+    end
+    repeat height in y:
+        repeat width in x:
+            if region.Get(y * width + x) != 1:
+                continue
+            end
+            repeat 2 in side:
+                column := x + side
+                if y < tops.Get(column): tops.Set(column, y) end
+                if y + 1 > bottoms.Get(column): bottoms.Set(column, y + 1) end
+            end
+        end
+    end
+    mut hull := Vector {} as Vector<Corner>
+    repeat width + 1 in x:
+        if bottoms.Get(x) >= 0:
+            _hull_add(hull, 1, Corner { x = x as f64, y = tops.Get(x) as f64 })
+        end
+    end
+    keep := hull.Len()
+    mut x := width
+    until x >= 0:
+        if bottoms.Get(x) >= 0:
+            _hull_add(hull, keep, Corner { x = x as f64, y = bottoms.Get(x) as f64 })
+        end
+        x--
+    end
+    ret hull
+end
+
+func _widest_quad(hull: Vector<Corner>): Vector<Corner>:
+    n := hull.Len()
+    mut best := -1.0
+    mut picks := [0, 1, 2, 3]
+    repeat n - 2 in i:
+        mut k := i + 2
+        until k < n:
+            mut left := 0.0
+            mut left_at := -1
+            mut right := 0.0
+            mut right_at := -1
+            repeat n in m:
+                area := _cross(hull.Get(i), hull.Get(m), hull.Get(k))
+                if m > i and m < k:
+                    if area > left or area < -left:
+                        left = area < 0.0 ? -area : area
+                        left_at = m
+                    end
+                else m < i or m > k:
+                    if area > right or area < -right:
+                        right = area < 0.0 ? -area : area
+                        right_at = m
+                    end
+                end
+            end
+            if left_at >= 0 and right_at >= 0 and left + right > best:
+                best = left + right
+                picks[0] = i
+                picks[1] = left_at
+                picks[2] = k
+                picks[3] = right_at
+            end
+            k++
+        end
+    end
+    mut out := Vector {} as Vector<Corner>
+    if best > 0.0:
+        repeat 4 in j:
+            out.Push(hull.Get(picks[j]))
+        end
+    end
+    ret out
+end
+
+func _length(a: Corner, b: Corner): f64:
+    dx := b.x - a.x
+    dy := b.y - a.y
+    ret math.Sqrt(dx * dx + dy * dy)
+end
+
+func _is_sheet(quad: Vector<Corner>, filled: f64, frame: f64): bool:
+    mut twice := 0.0
+    repeat 4 in i:
+        a := quad.Get(i)
+        b := quad.Get((i + 1) % 4)
+        twice += a.x * b.y - b.x * a.y
+    end
+    area := (twice < 0.0 ? -twice : twice) / 2.0
+    if area < frame * 0.1: ret false end
+    fill := filled / area
+    if fill < 0.85 or fill > 1.15: ret false end
+    repeat 4 in i:
+        a := quad.Get((i + 3) % 4)
+        b := quad.Get(i)
+        c := quad.Get((i + 1) % 4)
+        sides := _length(a, b) * _length(b, c)
+        if sides <= 0.0: ret false end
+        cosine := ((a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y)) / sides
+        if cosine > 0.82 or cosine < -0.82: ret false end
+    end
+    ret true
+end
+
+func _filled_area(region: Vector<int>, width: int, height: int): int:
+    mut total := 0
+    repeat height in y:
+        mut first := -1
+        mut last := -1
+        repeat width in x:
+            if region.Get(y * width + x) == 1:
+                if first < 0: first = x end
+                last = x
+            end
+        end
+        if first >= 0: total += last - first + 1 end
+    end
+    ret total
+end
+
+func _sample(img: Image, x: f64, y: f64): Color:
+    fx := x < 0.0 ? 0.0 : x
+    fy := y < 0.0 ? 0.0 : y
+    x0 := _clampi(fx as int, 0, img.width - 1)
+    y0 := _clampi(fy as int, 0, img.height - 1)
+    x1 := _clampi(x0 + 1, 0, img.width - 1)
+    y1 := _clampi(y0 + 1, 0, img.height - 1)
+    tx := fx - (x0 as f64)
+    ty := fy - (y0 as f64)
+    top := LerpColor(GetPixel(img, x0, y0), GetPixel(img, x1, y0), tx)
+    bottom := LerpColor(GetPixel(img, x0, y1), GetPixel(img, x1, y1), tx)
+    ret LerpColor(top, bottom, ty)
+end
+
+@en "FindDocument"
+@fa "یافتن سند"
+pub func FindDocument(img: Image): Outline:
+    none := Outline {}
+    if IsEmpty(img) or img.width < 16 or img.height < 16:
+        ret none
+    end
+    mut gray := _shrink(img)
+    defer gray.values.Free()
+    if gray.width < 8 or gray.height < 8:
+        ret none
+    end
+    mut smooth := _blur(gray)
+    defer smooth.Free()
+    level := _split_level(smooth)
+    if level < 0:
+        ret none
+    end
+    mut region := _largest_region(smooth, gray.width, level)
+    defer region.Free()
+    mut hull := _hull(region, gray.width, gray.height)
+    defer hull.Free()
+    if hull.Len() < 4:
+        ret none
+    end
+    mut quad := _widest_quad(hull)
+    defer quad.Free()
+    if quad.Len() < 4:
+        ret none
+    end
+    filled := _filled_area(region, gray.width, gray.height) as f64
+    if not _is_sheet(quad, filled, (gray.width * gray.height) as f64):
+        ret none
+    end
+    mut first := 0
+    repeat 4 in i:
+        p := quad.Get(i)
+        best := quad.Get(first)
+        if p.x + p.y < best.x + best.y: first = i end
+    end
+    sx := (img.width as f64) / (gray.width as f64)
+    sy := (img.height as f64) / (gray.height as f64)
+    mut corners := Vector {} as Vector<Corner>
+    defer corners.Free()
+    repeat 4 in i:
+        p := quad.Get((first + i) % 4)
+        corners.Push(Corner { x = p.x * sx, y = p.y * sy })
+    end
+    ret Outline {
+        found = true,
+        top_left = corners.Get(0),
+        top_right = corners.Get(1),
+        bottom_right = corners.Get(2),
+        bottom_left = corners.Get(3)
+    }
+end
+
+@en "Straighten"
+@fa "صاف کردن"
+pub func Straighten(img: Image, outline: Outline, width: int = 0, height: int = 0): Image:
+    if IsEmpty(img):
+        ret New(0, 0)
+    end
+    p0 := outline.top_left
+    p1 := outline.top_right
+    p2 := outline.bottom_right
+    p3 := outline.bottom_left
+    mut w := width
+    if w <= 0:
+        top := _length(p0, p1)
+        bottom := _length(p3, p2)
+        w = ((top > bottom ? top : bottom) + 0.5) as int
+    end
+    mut h := height
+    if h <= 0:
+        left := _length(p0, p3)
+        right := _length(p1, p2)
+        h = ((left > right ? left : right) + 0.5) as int
+    end
+    mut g := 0.0
+    mut k := 0.0
+    sum_x := p0.x - p1.x + p2.x - p3.x
+    sum_y := p0.y - p1.y + p2.y - p3.y
+    den := (p1.x - p2.x) * (p3.y - p2.y) - (p3.x - p2.x) * (p1.y - p2.y)
+    if den > -0.000001 and den < 0.000001:
+        ret New(0, 0)
+    end
+    g = (sum_x * (p3.y - p2.y) - (p3.x - p2.x) * sum_y) / den
+    k = ((p1.x - p2.x) * sum_y - sum_x * (p1.y - p2.y)) / den
+    a := p1.x - p0.x + g * p1.x
+    b := p3.x - p0.x + k * p3.x
+    d := p1.y - p0.y + g * p1.y
+    e := p3.y - p0.y + k * p3.y
+    mut out := New(w, h)
+    if IsEmpty(out):
+        ret out
+    end
+    repeat out.height in row:
+        v := ((row as f64) + 0.5) / (out.height as f64)
+        repeat out.width in col:
+            u := ((col as f64) + 0.5) / (out.width as f64)
+            scale := g * u + k * v + 1.0
+            if scale > -0.000001 and scale < 0.000001:
+                continue
+            end
+            SetPixel(out, col, row, _sample(img, (a * u + b * v + p0.x) / scale - 0.5,
+                (d * u + e * v + p0.y) / scale - 0.5))
+        end
+    end
+    ret out
+end

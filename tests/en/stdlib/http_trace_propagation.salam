@@ -1,0 +1,127 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http
+import net.router
+import str
+
+const CALLER := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+mut upstream := ""
+
+func echo(c: i64):
+    http.Text(c, "[" + http.Header(c, "traceparent") + "]")
+end
+
+func ask(url: str): str:
+    r := http.Do("GET", url, http.NewHeaders(), "", http.RequestOptions {})
+    text := http.Body(r)
+    ret text.Substr(1, text.Len() - 2)
+end
+
+func describe(sent: str): str:
+    if sent.Len() == 0: ret "none" end
+    if sent.Len() != 55: ret "bad " + sent end
+    mut trace := "other"
+    if sent.Substr(3, 32) == CALLER.Substr(3, 32): trace = "caller" end
+    mut span := "new"
+    if sent.Substr(36, 16) == CALLER.Substr(36, 16): span = "caller" end
+    ret "trace " + trace + " span " + span + " flags " + sent.Substr(53, 2)
+end
+
+func front(c: i64):
+    a := ask(upstream)
+    b := ask(upstream)
+    mut twice := "same"
+    if a != b: twice = "differ" end
+    http.Text(c, describe(a) + "; two calls " + twice)
+end
+
+func chosen(c: i64):
+    mut client := http.NewClient()
+    _set := client.SetTraceParent("00-11111111111111111111111111111111-2222222222222222-00")
+    r := client.Get(upstream)
+    http.Text(c, http.Body(r).Concat(""))
+    client.Free()
+end
+
+func off(c: i64):
+    http.SetTracePropagation(false)
+    a := ask(upstream)
+    http.SetTracePropagation(true)
+    http.Text(c, describe(a))
+end
+
+func proxied(c: i64):
+    _ok := http.ReverseProxy(c, upstream, "/")
+end
+
+func traced(c: i64):
+    req := api.Begin(c, "GET", "/api")
+    id := req.TraceId()
+    a := ask(upstream)
+    mut same := "no"
+    if a.Len() == 55 and a.Substr(3, 32) == id: same = "yes" end
+    mut spans := "same"
+    if req.TraceParent() != req.TraceParent(): spans = "differ" end
+    http.Text(c, "api id on the call " + same + "; TraceParent twice " + spans)
+    api.End(req)
+end
+
+func visit(label: str, url: str, parent: str):
+    mut client := http.NewClient()
+    if parent.Len() > 0:
+        _set := client.SetTraceParent(parent)
+    end
+    r := client.Get(url)
+    println label + ":", http.Body(r)
+    client.Free()
+end
+
+func main:
+    mut back := router.NewRouter()
+    router.Get(back, "/", echo)
+    mut bs := http.NewServer(0)
+    http.Use(bs, back)
+    upstream = "http://127.0.0.1:" + http.RunBackgroundPort(bs) + "/"
+    mut r := router.NewRouter()
+    router.Get(r, "/plain", front)
+    router.Get(r, "/chosen", chosen)
+    router.Get(r, "/off", off)
+    router.Get(r, "/proxy", proxied)
+    router.Get(r, "/api", traced)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    base := "http://127.0.0.1:" + http.RunBackgroundPort(s)
+    println "outside a request:", describe(ask(upstream))
+    visit("with a trace", base + "/plain", CALLER)
+    visit("without one", base + "/plain", "")
+    println "outside again:", describe(ask(upstream))
+    visit("chosen header wins", base + "/chosen", CALLER)
+    visit("turned off", base + "/off", CALLER)
+    mut client := http.NewClient()
+    _set := client.SetTraceParent(CALLER)
+    got := client.Get(base + "/proxy")
+    body := http.Body(got)
+    println "proxy:", describe(body.Substr(1, body.Len() - 2))
+    client.Free()
+    mut settings := api.Settings { access_log = false }
+    settings.errors.log = false
+    api.Configure(settings)
+    visit("api", base + "/api", "")
+    println "after the api call:", describe(ask(upstream))
+    ret 0
+end

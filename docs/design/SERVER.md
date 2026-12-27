@@ -112,7 +112,7 @@ response  {"ok": true,  "value": {...}}
   the setting `server = "https://front.example.com"` of the app names the
   server.
 - Only functions marked `server func` are registered. The name list is
-  generated at build time; nothing is looked up by string at run time.
+  generated at build time; nothing is looked up by string at runtime.
 
 ### Plain form posts
 
@@ -237,7 +237,7 @@ therefore never given to another visitor, however the route is configured.
 A cached answer carries a weak `ETag` of its body, `Cache-Control: public, max-age=0, s-maxage=ttl,
 must-revalidate` and `X-Salam-Cache: miss|hit|stale`. `If-None-Match` gets a 304. After the render gate is taken the
 cache is looked at once more, so visitors that queued for the same page render it once. `stale: n` means the old
-page is sent at once for `n` more seconds after the ttl (`X-Salam-Cache: stale`) while one background thread renders
+page is sent at once for `n` more seconds after the TTL (`X-Salam-Cache: stale`) while one background thread renders
 it again (stale while revalidate). One refresh runs at a time, it renders with only `Host` and `Accept-Language` (no
 cookie, no session), and when the new render cannot be stored (not 200, or it read the request) the old page is
 dropped.
@@ -287,15 +287,26 @@ Measured on one machine over loopback with a server function that sleeps one sec
 first byte 0.5 to 10 ms streamed, 1001 to 1008 ms not streamed; total time about 1.00 s for both; 880 bytes against
 743.
 
+#### Streaming and the render cache
+
+A route that has a rule in `public/_cache` is never streamed, also when `public/_stream` lists it. Every
+answer of such a route (miss, hit and stale) is sent whole, with its status, `ETag`, `Cache-Control` and
+`X-Salam-Cache`, so tags and stale while revalidate work the same as for any cached route: a purge by tag or
+prefix drops the page, the next request renders and sends it whole, and the refresh behind a stale answer has
+no client to stream to. This is deliberate. A streamed answer sends its headers before the render, when the
+server does not yet know the status, the `ETag`, or whether the render read the cookie or session and so must
+not be stored, and streaming is only worth it for the slow render that a cached route mostly avoids. Use
+`stale:` to hide a slow render of a cached page, and `_stream` for pages that cannot be cached.
+
 #### Flushing the head and layout (design, not built)
 
 Only the preload links leave early today. Sending the head and the layout as well needs an answer to three questions,
-and one condition that the server cannot check at run time.
+and one condition that the server cannot check at runtime.
 
 The condition: after the render, `_pg_head_apply` rewrites `<title>`, the `<meta>` and `<link>` entries, `lang` and the
 alternate links of the shell from the `data-salam-meta` markers that the page body produced, and those values often come
 from server functions (`title = "slow " + n`). A head sent before the render is therefore right only when the route, its
-layout chain and every component they call contain no head statement that can run. Guessing at run time (for example
+layout chain and every component they call contain no head statement that can run. Guessing at runtime (for example
 from the previous render of the route) is not sound, because bytes that left cannot be taken back and the next request
 may take another branch. Only the compiler can prove it, from the call graph of the route.
 
@@ -338,11 +349,21 @@ of `metrics.UpdateProcess()` (uptime, start time, resident memory, threads).
 
 `SALAM_SSR_ACCESS_LOG=1` makes the generated server write one `log` line per request it counts: method, path
 (control bytes replaced), kind, status and time in milliseconds. When the request carries a valid W3C
-`traceparent` header the line also has its trace id as `trace`. An outgoing call does not send the header by
-itself. A server function passes it on explicitly:
-`client.SetTraceParent(ssr.Header(ssr.Request(), "traceparent"))`. `SetTraceParent` copies the value, returns
-false for a value that is not a `traceparent` (the header is then left out) and removes the header for `""`.
-The header stays on the client until it is changed, so use one client per request, not a shared one.
+`traceparent` header the line also has its trace id as `trace`.
+
+While a request with a valid `traceparent` is handled, `net.http` keeps it for the thread that handles the
+request, and every `http.Client` and `http.Do` call made on that thread sends a `traceparent` with the same
+trace id, the same flags and a new span id. `http.ReverseProxy` does the same for the call it forwards. A
+request without the header gets a trace only where the server starts one (`request_id` in an API project, the
+access log of a page server), and that trace is sent on in the same way. A `traceparent` the caller puts in the
+headers, or with `client.SetTraceParent(value)`, is sent instead of the automatic one.
+`http.SetTracePropagation(false)` turns the automatic header off for the whole program, for example before
+calls to a service that must not see trace IDs. Work handed to another thread (`go`, `pool`) has no current
+trace; take `req.TraceParent()` or `ssr.TraceParent()` first and set it on the client.
+
+`SetTraceParent` copies the value, returns false for a value that is not a `traceparent` (the header is then
+left out) and removes the header for `""`. The header stays on the client until it is changed, so use one
+client per request, not a shared one.
 
 ## Generated server
 
@@ -387,7 +408,7 @@ What was built (the smallest design that works):
 - The scope is the region, not the element. Every reactive region is already
   wrapped in `<!--salam:N-->` and `<!--/salam:N-->` markers, and the markers are
   the same in the server HTML and in the client render, because both come from
-  the same lowering. There are no per element `data-s` ids: event handlers are
+  the same lowering. There are no per element `data-s` IDs: event handlers are
   inline (`onclick="__sl_ev_3()"`) and survive in the server HTML, and the
   client finds a region by its marker.
 - The bundle reads `<script type="application/json" id="__salam">` when it
@@ -505,7 +526,7 @@ before function bodies are checked.
 | web (`salam build --platform=web` and `--platform=js`) | `F` keeps its signature; its body is replaced by a stub that posts to the server |
 | native page (`ui_target` native) | same stub, using `net/ssrclient` (HTTP client) |
 
-Server side. For every server func the compiler adds, as ordinary checked
+Server-side. For every server func the compiler adds, as ordinary checked
 Salam code, `__salam_srv_<n>(c: i64)`: it reads the JSON `args` object with
 `ssr.Args(c)`, decodes each parameter by name with `json.Unmarshal` (a missing
 required key, a wrong type or an unknown enum member answers 400 through
@@ -525,7 +546,7 @@ are added when the program does not import them. Wire types are the JSON
 mapping of `std/encoding/json`: `int` and `float` are numbers, enums are their
 member name, structs are objects, `Vector<T>` is an array.
 
-Client side. The stub body builds `{"name": value, ...}` with `json.Marshal`,
+Client-side. The stub body builds `{"name": value, ...}` with `json.Marshal`,
 calls `ssrweb.Call(name, args)` (web) or `ssrclient.Call(name, args)`
 (native), and decodes the value. On failure a function declared `throw`
 throws the server's error text; any other function returns the zero value.
@@ -588,14 +609,14 @@ the language yet; when it is, it wraps the same stub.
 | SV3 | wire is JSON over POST `/_salam/fn/<Name>`, same origin plus a token |
 | SV4 | `env` and server bodies never reach a client output (E286) |
 | SV5 | SSR is opt in (`--ssr`); static stays the default |
-| SV6 | hydration by stable site ids and an embedded state and call cache; mismatch re-renders one scope |
+| SV6 | hydration by stable site IDs and an embedded state and call cache; mismatch re-renders one scope |
 | SV7 | native calls the front server through the same protocol |
 
 ## First implementation steps
 
 1. `server func` parse and checks (E285, E287, E288), no output change yet.
-2. Server side runtime package `net/ssr`: registry, endpoints, token, `request()`, `env`.
+2. Server-side runtime package `net/ssr`: registry, endpoints, token, `request()`, `env`.
 3. `salam build --platform=web --ssr`: generated server, render per route, guards, 404 (done).
 4. Stubs: JS stub and native stub; `load(...)` integration; E286, W280.
 5. Hydration: embedded state, call cache keys, per scope warning (done).
-6. `salam serve --render` with rebuild (done, no browser reload); docs and website pages (en and fa).
+6. `salam serve --render` with rebuild (done, no browser reload); docs and site pages (en and fa).

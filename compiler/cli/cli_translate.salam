@@ -47,6 +47,7 @@ const TR_DECL_PKG := 32
 const TR_DECL_FFI := 64
 const TR_STATE_WORDS := "hover|اشاره|focus within|تمرکز درون|focus visible|تمرکز آشکار|focus|تمرکز|active|فشردن|disabled|غیرفعال|checked|تیک\xE2\x80\x8Cخورده|invalid|نامعتبر|placeholder|جای\xE2\x80\x8Cنوشته|selection|گزینش|open|باز"
 const TR_PROTOCOL_NAMES := "iter|پیمایش|has_next|داردبعدی"
+const TR_JS_NAMES := "js|جاوااسکریپت|Value|مقدار|Get|دریافت|SetAt|تنظیم خانه|Show|نمایش|At|خانه|Set|تنظیم|Call0|فراخوانی ساده|CallWith|فراخوانی با|TryCall|فراخوانی امن|Invoke0|اجرای ساده|InvokeWith|اجرا با|New0|ساخت ساده|NewWith|ساخت با|Await|منتظر ماندن|TryAwait|انتظار امن|Str|به رشته|Float|عدد اعشاری|Int|عدد صحیح|I64|عدد بزرگ|Bool|مقدار منطقی|IsNull|تهی است|IsUndefined|تعریف نشده است|IsNullish|خالی است|IsFunction|تابع است|TypeOf|نوع مقدار|Len|طول|Items|اعضا|Keys|کلیدها|Json|جیسون|Release|آزادسازی|Require|واردکردن|Global|سراسری|Undefined|تعریف نشده|Null|تهی|Object|شیء|Array|آرایه|EmptyArray|آرایه تهی|Parse|تجزیه|Of|از|Fn0|تابع بی ورودی|Fn1|تابع یک ورودی|Fn2|تابع دو ورودی|Fn3|تابع سه ورودی|Pr0|روال بی ورودی|Pr1|روال یک ورودی|Pr2|روال دو ورودی|Pr3|روال سه ورودی|Func|تابع جاوااسکریپت|Sleep|خواب|Run|اجرا|Stop|توقف"
 const TR_PAGE_API := "route|مسیر"
 const TR_ROUTE_FIELDS := "path|نشانی|query|پرسمان|pattern|الگو|Param|پارامتر|Query|مقدار پرسمان|GoTo|برو|Redirect|هدایت|Back|عقب|Forward|جلو"
 const TR_ROUTE_ATTRS := "mode|حالت|base|پایه|guard|نگهبان|title|عنوان"
@@ -268,6 +269,55 @@ func tr_ffi_names(toks: tok.TokenStream, n: int, vars &: Vector<int>): Vector<st
         else:
             i++
         end
+    end
+    ret out
+end
+
+func tr_js_method(toks: tok.TokenStream, at: int, n: int, to_fa: bool, last &: int): str:
+    mut phrase := tok.StreamAt(toks, at).lexeme
+    mut out := tr_pair_list(phrase, TR_JS_NAMES, to_fa)
+    last = at
+    mut j := at + 1
+    until j < n and j < at + 3 and not to_fa:
+        word := tok.StreamAt(toks, j)
+        if word.begin_line != tok.StreamAt(toks, at).begin_line or word.kind == tok.TK_LPAREN:
+            break
+        end
+        phrase = co.Share(phrase + " " + word.lexeme)
+        longer := tr_pair_list(phrase, TR_JS_NAMES, to_fa)
+        if longer.Len() > 0:
+            out = longer
+            last = j
+        end
+        j++
+    end
+    ret out
+end
+
+func tr_js_member(word: str): bool:
+    if word.Len() == 0:
+        ret false
+    end
+    first := byte_at(word, 0)
+    ret first >= 97 and first <= 122
+end
+
+func tr_npm_names(toks: tok.TokenStream, n: int): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    repeat n - 2 in i:
+        if tok.StreamAt(toks, i).kind != tok.TK_KW_IMPORT:
+            continue
+        end
+        alias := tok.StreamAt(toks, i + 1)
+        at := alias.kind == tok.TK_IDENT ? i + 2 : i + 1
+        if tok.StreamAt(toks, at).kind != tok.TK_STRING:
+            continue
+        end
+        spec := tr_unquote(tok.StreamAt(toks, at).lexeme)
+        if not str.StartsWith(spec, co.NPM_PREFIX):
+            continue
+        end
+        out.Push(alias.kind == tok.TK_IDENT ? alias.lexeme : co.NpmLocalName(co.NpmSpec(spec)))
     end
     ret out
 end
@@ -4050,6 +4100,8 @@ pub func translate_source(
     tr_compare_gaps(srcpack, sfile, gaps)
     mut ffi_vars := Vector {} as Vector<int>
     defer ffi_vars.Free()
+    npm_names := tr_npm_names(toks, n)
+    defer npm_names.Free()
     mut ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
     mut setting_at := tr_setting_words(toks, n)
@@ -4061,6 +4113,7 @@ pub func translate_source(
     mut in_rule := false
     mut i := 0
     until i < n:
+        head := i
         t := tok.StreamAt(toks, i)
         if t.kind == tok.TK_EOF:
             break
@@ -4670,6 +4723,20 @@ pub func translate_source(
             tr_ident := tr_safe_name(targetpack, name_word)
             if str.Len(tr_ident) > 0 and not str.Equals(tr_ident, name_word):
                 lexeme = tr_ident
+            end
+        end
+        if t.kind == tok.TK_IDENT and prev_kind != tok.TK_DOT and tr_has_ident(npm_names, t.lexeme):
+            lexeme = t.lexeme
+        end
+        if npm_names.Len() > 0 and prev_kind == tok.TK_DOT and not tr_has(names, t.lexeme):
+            mut last := head
+            paired := tr_js_method(toks, head, n, targetpack == lp.LP_FA, last)
+            if paired.Len() > 0:
+                lexeme = paired
+                ei = tok.StreamAt(toks, last).end_index as int
+                i = last
+            else tr_js_member(t.lexeme):
+                lexeme = t.lexeme
             end
         end
         if not skip_emit:

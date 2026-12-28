@@ -1,0 +1,148 @@
+---
+name: 🛢️ Database - tests against real servers
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/db-live-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-live-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: Database tests with live servers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      typesense:
+        image: typesense/typesense:30.2
+        ports:
+          - 8108:8108
+        env:
+          TYPESENSE_API_KEY: salam-ci-typesense-key
+          TYPESENSE_DATA_DIR: /tmp
+          TYPESENSE_ANALYTICS_MINUTE_RATE_LIMIT: '1000'
+        options: >-
+          --health-cmd "bash -c 'echo > /dev/tcp/127.0.0.1/8108'"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      meilisearch:
+        image: getmeili/meilisearch:v1.55.0
+        ports:
+          - 7700:7700
+        env:
+          MEILI_MASTER_KEY: salam-ci-meili-master-key
+          MEILI_NO_ANALYTICS: 'true'
+        options: >-
+          --health-cmd "wget -qO- http://127.0.0.1:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the compiler built from this compiler source
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: salam
+          key: ui-gate-compiler-0.6.18-${{ hashFiles('compiler/**', 'std/**', 'VERSION', 'tools/bash/build-selfhost.sh') }}
+
+      - name: Install the pinned seed compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+        with:
+          version: '0.6.18'
+
+      - name: Install the C libraries
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential redis-tools libsqlite3-dev libpq-dev libmysqlclient-dev
+
+      - name: Build the compiler
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sh tools/bash/build-selfhost.sh
+
+      - name: Start MySQL and PostgreSQL
+        run: |
+          set -eu
+          sudo systemctl start mysql
+          mysql -uroot -proot -e "CREATE DATABASE IF NOT EXISTS salamtest"
+          sudo systemctl start postgresql
+          sudo -u postgres psql -qc "ALTER USER postgres PASSWORD 'postgres'"
+
+      - name: Start Elasticsearch, OpenSearch and MongoDB
+        run: |
+          set -eu
+          docker run -d --name salam-es -p 127.0.0.1:9200:9200 -e discovery.type=single-node \
+            -e xpack.security.enabled=false -e path.repo=/tmp -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
+            docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+          docker run -d --name salam-es-secure -p 127.0.0.1:9202:9202 -e discovery.type=single-node \
+            -e http.port=9202 -e ELASTIC_PASSWORD=salam-ci-es-password -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
+            docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+          docker run -d --name salam-opensearch -p 127.0.0.1:9201:9200 -e discovery.type=single-node \
+            -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" opensearchproject/opensearch:2.17.1
+          docker run -d --name salam-mongo -p 127.0.0.1:27017:27017 mongo:8.0 --setParameter enableTestCommands=1
+          docker run -d --name salam-mongo-rs -p 127.0.0.1:27018:27018 mongo:8.0 \
+            --replSet rs0 --port 27018 --setParameter enableTestCommands=1
+          docker run -d --name salam-mongo-auth -p 127.0.0.1:27019:27017 \
+            -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=salam-ci-mongo-password mongo:8.0
+          timeout 180 sh -c 'until curl -sf "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
+          timeout 180 sh -c 'until curl -sfk -u elastic:salam-ci-es-password "https://127.0.0.1:9202/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
+          docker cp salam-es-secure:/usr/share/elasticsearch/config/certs/http_ca.crt /tmp/es_http_ca.crt
+          timeout 240 sh -c 'until curl -sf "http://127.0.0.1:9201/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
+          timeout 120 sh -c 'until docker exec salam-mongo-rs mongosh --port 27018 --quiet --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
+          docker exec salam-mongo-rs mongosh --port 27018 --quiet \
+            --eval "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27018'}]})"
+          timeout 120 sh -c 'until docker exec salam-mongo-rs mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" | grep -q true; do sleep 2; done'
+          timeout 120 sh -c 'until docker exec salam-mongo mongosh --quiet --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
+          timeout 120 sh -c 'until docker exec salam-mongo-auth mongosh --quiet -u root -p salam-ci-mongo-password --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
+
+      - name: Run the database tests
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_TEST_MYSQL: 127.0.0.1 3306 root root salamtest
+          SALAM_TEST_PG: host=localhost user=postgres password=postgres dbname=postgres
+          SALAM_TEST_TYPESENSE: http://127.0.0.1:8108 salam-ci-typesense-key
+          SALAM_TEST_MEILI: http://127.0.0.1:7700 salam-ci-meili-master-key
+          SALAM_TEST_ES: http://127.0.0.1:9200
+          SALAM_TEST_ES_SECURE: https://localhost:9202 elastic salam-ci-es-password /tmp/es_http_ca.crt
+          SALAM_TEST_OPENSEARCH: http://127.0.0.1:9201
+          SALAM_TEST_MONGODB: mongodb://127.0.0.1:27017/
+          SALAM_TEST_MONGODB_REPLICA: mongodb://127.0.0.1:27018/?replicaSet=rs0
+          SALAM_TEST_MONGODB_AUTH: mongodb://root:salam-ci-mongo-password@127.0.0.1:27019/?authSource=admin
+        run: |
+          set -u
+          chmod +x salam
+          status=0
+          SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/run-tests.sh db >/tmp/tests.log 2>&1 || status=$?
+          cat /tmp/tests.log
+          if grep -E '^SKIP db/' /tmp/tests.log | grep -vE '/(mongolive_balanced|oslivesec_)'; then
+            echo "::error::database tests were skipped although their servers should be running"
+            status=1
+          fi
+          exit "$status"

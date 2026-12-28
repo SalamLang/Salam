@@ -38,3 +38,13 @@ for way in default c vm js; do
         diff default.out "$way.out" | head -10
     fi
 done
+
+if command -v esbuild >/dev/null 2>&1 || command -v bun >/dev/null 2>&1; then
+    printf 'import js\nimport "npm:demo"\n\nfunc add():\n    println demo.add(2, 3).Int()\n    println demo.tag\nend\n\npage:\n    button:\n        content = "go"\n        click = add()\n    end\nend\n' >page.salam
+    printf 'global.window = global;\nglobal.document = { addEventListener() {}, querySelectorAll() { return []; } };\nrequire("vm").runInThisContext(require("fs").readFileSync("page.html", "utf8").split("<script>")[1].split("</script>")[0]);\nwindow.add();\n' >dom.js
+    "$salam" build page.salam --platform=web --output=page.html --log-level=error >web.txt 2>&1 && node dom.js >web.txt 2>&1
+    if [ "$(tr -d '\r' <web.txt | tr '\n' ' ')" != "5 </script> " ]; then
+        echo "the web page does not run its npm package:"
+        head -10 web.txt
+    fi
+fi

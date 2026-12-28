@@ -502,6 +502,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.
 - `docker build` of a project from `salam init` with SQLite no longer fails: the Salam image's user has no home folder, so the Dockerfiles and the image now keep downloaded native libraries under `/tmp`.
 - `func main` with parameters is now a compile error. It was accepted, but the parameters held no value (a crash or garbage, or an invalid C file with `--asan`); read the command line with `os.Args()`.

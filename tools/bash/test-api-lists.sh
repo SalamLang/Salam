@@ -37,6 +37,7 @@ write_test() {
         "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed", "/twin", "/twin_kept",
         "/counted", "/counted_kept", "/reused", "/taller", "/taller_kept",
         "/names", "/names_lit", "/names_kept",
+        "/names_throw", "/names_try", "/names_try_kept", "/names_throw_borrowed", "/names_throw_lit",
         "/pair", "/pair_kept", "/pair_top", "/points", "/points_struct"]:
         تکرار $1:
             ن := رابط‌برنامه.تماس("GET"، مسیر، ""، "fa")
@@ -56,6 +57,7 @@ func test_lists():
         "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed", "/twin", "/twin_kept",
         "/counted", "/counted_kept", "/reused", "/taller", "/taller_kept",
         "/names", "/names_lit", "/names_kept",
+        "/names_throw", "/names_try", "/names_try_kept", "/names_throw_borrowed", "/names_throw_lit",
         "/pair", "/pair_kept", "/pair_top", "/points", "/points_struct"]:
         repeat $1:
             res := api.Call("GET", path, "", "en")

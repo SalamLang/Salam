@@ -1,0 +1,536 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "js"
+@fa "جاوااسکریپت"
+package js
+
+import conv
+import core
+import encoding.json
+import os
+import os.process
+import str
+
+const _UNDEFINED := 0
+const _NULL := 1
+const _BOOL := 2
+const _NUMBER := 3
+const _STRING := 4
+const _OBJECT := 5
+const _FUNCTION := 6
+const _BIGINT := 7
+const _CALLBACK := 8
+
+mut _host := process.Child {}
+mut _started := false
+mut _failed := false
+mut _message := ""
+mut _callbacks := Vector {} as Vector<func (Vector<Value>) Value>
+
+@en "Value"
+@fa "مقدار"
+pub struct Value:
+    pub js_kind: int = 0
+    pub js_num: f64 = 0.0
+    pub js_text: str = ""
+    pub js_id: i64 = 0
+
+    pub func _wire(): str:
+        if this.js_kind == _UNDEFINED: ret "{\"u\":1}" end
+        if this.js_kind == _NULL: ret "null" end
+        if this.js_kind == _BOOL: ret this.js_num != 0.0 ? "true" : "false" end
+        if this.js_kind == _NUMBER: ret "{\"d\":\"" + this.js_text + "\"}" end
+        if this.js_kind == _STRING: ret json.Str(this.js_text) end
+        if this.js_kind == _BIGINT: ret "{\"b\":\"" + this.js_text + "\"}" end
+        if this.js_kind == _CALLBACK: ret "{\"f\":" + str.FromInt(this.js_id as int) + "}" end
+        ret "{\"h\":" + str.FromInt(this.js_id as int) + "}"
+    end
+
+    @en "Get"
+    @fa "دریافت"
+    pub func Get(name: str): Value:
+        ret _must("[\"get\"," + this._wire() + "," + json.Str(name) + "]")
+    end
+
+    @en "SetAt"
+    @fa "تنظیم خانه"
+    pub func SetAt(index: int, value: Value):
+        this.Set(str.FromInt(index), value)
+    end
+
+    @en "Show"
+    @fa "نمایش"
+    pub func Show(): str:
+        if this.js_kind == _OBJECT or this.js_kind == _FUNCTION:
+            ret _must("[\"show\"," + this._wire() + "]").js_text
+        end
+        ret this.Str()
+    end
+
+    @en "At"
+    @fa "خانه"
+    pub func At(index: int): Value:
+        ret this.Get(str.FromInt(index))
+    end
+
+    @en "Set"
+    @fa "تنظیم"
+    pub func Set(name: str, value: Value):
+        _done := _must(
+            "[\"set\"," + this._wire() + "," + json.Str(name) + "," + value._wire() + "]"
+        )
+    end
+
+    @en "Call0"
+    @fa "فراخوانی ساده"
+    pub func Call0(name: str): Value:
+        ret _must("[\"call\"," + this._wire() + "," + json.Str(name) + ",[]]")
+    end
+
+    @en "CallWith"
+    @fa "فراخوانی با"
+    pub func CallWith(name: str, args: Value[]): Value:
+        ret _must("[\"call\"," + this._wire() + "," + json.Str(name) + "," + _list(args) + "]")
+    end
+
+    @en "TryCall"
+    @fa "تلاش فراخوانی"
+    pub func TryCall(name: str, args: Value[]): Value throw:
+        out := _ask("[\"call\"," + this._wire() + "," + json.Str(name) + "," + _list(args) + "]")
+        if _failed: throw Error { message = _message } end
+        ret out
+    end
+
+    @en "Invoke0"
+    @fa "اجرای ساده"
+    pub func Invoke0(): Value:
+        ret _must("[\"invoke\"," + this._wire() + ",[]]")
+    end
+
+    @en "InvokeWith"
+    @fa "اجرا با"
+    pub func InvokeWith(args: Value[]): Value:
+        ret _must("[\"invoke\"," + this._wire() + "," + _list(args) + "]")
+    end
+
+    @en "New0"
+    @fa "ساخت ساده"
+    pub func New0(): Value:
+        ret _must("[\"new\"," + this._wire() + ",[]]")
+    end
+
+    @en "NewWith"
+    @fa "ساخت با"
+    pub func NewWith(args: Value[]): Value:
+        ret _must("[\"new\"," + this._wire() + "," + _list(args) + "]")
+    end
+
+    @en "Await"
+    @fa "منتظر ماندن"
+    pub func Await(): Value:
+        ret _must("[\"await\"," + this._wire() + "]")
+    end
+
+    @en "TryAwait"
+    @fa "تلاش انتظار"
+    pub func TryAwait(): Value throw:
+        out := _ask("[\"await\"," + this._wire() + "]")
+        if _failed: throw Error { message = _message } end
+        ret out
+    end
+
+    @en "Str"
+    @fa "رشته"
+    pub func Str(): str:
+        if this.js_kind == _STRING or this.js_kind == _BIGINT: ret this.js_text end
+        if this.js_kind == _UNDEFINED: ret "undefined" end
+        if this.js_kind == _NULL: ret "null" end
+        if this.js_kind == _BOOL: ret this.js_num != 0.0 ? "true" : "false" end
+        ret _must("[\"str\"," + this._wire() + "]").js_text
+    end
+
+    @en "Float"
+    @fa "اعشاری"
+    pub func Float(): f64:
+        if this.js_kind == _NUMBER or this.js_kind == _BOOL: ret this.js_num end
+        if this.js_kind == _STRING or this.js_kind == _BIGINT: ret _float(this.js_text) end
+        ret 0.0
+    end
+
+    @en "Int"
+    @fa "عدد"
+    pub func Int(): int:
+        ret this.Float() as int
+    end
+
+    @en "I64"
+    @fa "عدد بزرگ"
+    pub func I64(): i64:
+        if this.js_kind == _BIGINT or this.js_kind == _STRING: ret _int(this.js_text) end
+        ret this.Float() as i64
+    end
+
+    @en "Bool"
+    @fa "منطقی"
+    pub func Bool(): bool:
+        if this.js_kind == _UNDEFINED or this.js_kind == _NULL: ret false end
+        if this.js_kind == _BOOL or this.js_kind == _NUMBER: ret this.js_num != 0.0 and this.js_num == this.js_num end
+        if this.js_kind == _STRING: ret this.js_text.Len() > 0 end
+        if this.js_kind == _BIGINT: ret not str.Equals(this.js_text, "0") end
+        ret true
+    end
+
+    @en "IsNull"
+    @fa "تهی است"
+    pub func IsNull(): bool: ret this.js_kind == _NULL end
+
+    @en "IsUndefined"
+    @fa "تعریف نشده است"
+    pub func IsUndefined(): bool: ret this.js_kind == _UNDEFINED end
+
+    @en "IsNullish"
+    @fa "خالی است"
+    pub func IsNullish(): bool: ret this.js_kind == _UNDEFINED or this.js_kind == _NULL end
+
+    @en "IsFunction"
+    @fa "تابع است"
+    pub func IsFunction(): bool: ret this.js_kind == _FUNCTION end
+
+    @en "TypeOf"
+    @fa "نوع مقدار"
+    pub func TypeOf(): str:
+        ret _must("[\"typeof\"," + this._wire() + "]").js_text
+    end
+
+    @en "Len"
+    @fa "طول"
+    pub func Len(): int:
+        ret this.Get("length").Int()
+    end
+
+    @en "Items"
+    @fa "اعضا"
+    pub func Items(): Vector<Value>:
+        mut out := Vector {} as Vector<Value>
+        repeat this.Len() in i:
+            out.Push(this.At(i))
+        end
+        ret out
+    end
+
+    @en "Keys"
+    @fa "کلیدها"
+    pub func Keys(): Vector<str>:
+        names := _must("[\"keys\"," + this._wire() + "]")
+        mut out := Vector {} as Vector<str>
+        repeat names.Len() in i:
+            out.Push(names.At(i).Str())
+        end
+        names.Release()
+        ret out
+    end
+
+    @en "Json"
+    @fa "جیسون"
+    pub func Json(): str:
+        ret _must("[\"json\"," + this._wire() + "]").Str()
+    end
+
+    @en "Release"
+    @fa "آزادسازی"
+    pub func Release():
+        if this.js_kind == _OBJECT or this.js_kind == _FUNCTION:
+            _done := _must("[\"release\"," + str.FromInt(this.js_id as int) + "]")
+        end
+    end
+end
+
+func _float(text: str): f64:
+    if str.Equals(text, "NaN"): ret 0.0 / _zero() end
+    if str.Equals(text, "Infinity"): ret 1.0 / _zero() end
+    if str.Equals(text, "-Infinity"): ret -1.0 / _zero() end
+    ret conv.ParseFloatOr(text, 0.0)
+end
+
+func _zero(): f64: ret 0.0 end
+
+func _int(text: str): i64:
+    ret conv.ParseIntOr(text, _float(text) as i64)
+end
+
+func _list(args: Value[]): str:
+    mut parts := Vector {} as Vector<str>
+    repeat args.len as int in i:
+        parts.Push(args[i]._wire())
+    end
+    ret json.Array(parts)
+end
+
+func _start():
+    if _started: ret end
+    mut program := os.Env("SALAM_NODE")
+    if program.Len() == 0: program = "node" end
+    mut c := process.NewCommand(program)
+    c.Arg("-e")
+    c.Arg(_HOST)
+    c.stdin_mode = process.Pipe
+    c.stdout_mode = process.Pipe
+    _host = process.Launch(c)
+    if not _host.ok:
+        core.Panic("js: cannot start '" + program + "'; install Node.js or set SALAM_NODE: " + _host.error)
+    end
+    _started = true
+end
+
+func _send(line: str):
+    if not _host.Write(line + "\n"):
+        core.Panic("js: the JavaScript process has stopped")
+    end
+end
+
+func _reply(): str:
+    until true:
+        chunk := _host.ReadLine(-1)
+        if chunk.eof and chunk.len == 0:
+            core.Panic("js: the JavaScript process has stopped")
+        end
+        line := str.TrimRight(chunk.data)
+        mark := str.IndexOf(line, "\x01")
+        if mark < 0:
+            println line
+            continue
+        end
+        if mark > 0:
+            print str.Substr(line, 0, mark)
+        end
+        ret str.Substr(line, mark + 1, line.Len() - mark - 1)
+    end
+end
+
+func _parse(line: str): Value:
+    tag := str.Substr(line, 0, 1)
+    rest := str.Substr(line, 1, line.Len() - 1)
+    if str.Equals(tag, "u"): ret Value {} end
+    if str.Equals(tag, "n"): ret Value { js_kind = _NULL } end
+    if str.Equals(tag, "t"): ret Value { js_kind = _BOOL, js_num = 1.0 } end
+    if str.Equals(tag, "f"): ret Value { js_kind = _BOOL } end
+    if str.Equals(tag, "d"): ret Value { js_kind = _NUMBER, js_num = _float(rest), js_text = rest } end
+    if str.Equals(tag, "s"): ret Value { js_kind = _STRING, js_text = json.Unquote(rest) } end
+    if str.Equals(tag, "b"): ret Value { js_kind = _BIGINT, js_text = rest } end
+    kind := str.Equals(tag, "F") ? _FUNCTION : _OBJECT
+    ret Value { js_kind = kind, js_id = _int(rest) }
+end
+
+func _ask(request: str): Value:
+    _start()
+    _send(request)
+    until true:
+        line := _reply()
+        if str.StartsWith(line, "e"):
+            _failed = true
+            _message = json.Unquote(str.Substr(line, 1, line.Len() - 1))
+            ret Value {}
+        end
+        if str.StartsWith(line, "c"):
+            _serve_callback(line)
+            continue
+        end
+        _failed = false
+        ret _parse(line)
+    end
+end
+
+func _serve_callback(line: str):
+    space := str.IndexOf(line, " ")
+    fid := _int(str.Substr(line, 1, space - 1)) as int
+    count := _int(str.Substr(line, space + 1, line.Len() - space - 1)) as int
+    mut args := Vector {} as Vector<Value>
+    repeat count:
+        args.Push(_parse(_reply()))
+    end
+    callback := _callbacks.Get(fid)
+    result := callback(args)
+    _send("[\"ret\"," + result._wire() + "]")
+end
+
+func _must(request: str): Value:
+    out := _ask(request)
+    if _failed: core.Panic("js: " + _message) end
+    ret out
+end
+
+func _arg(args: Vector<Value>, index: int): Value:
+    if index < args.Len(): ret args.Get(index) end
+    ret Value {}
+end
+
+@en "Require"
+@fa "واردکردن"
+pub func Require(name: str, dir: str = ""): Value:
+    ret _must("[\"require\"," + json.Str(name) + "," + json.Str(dir) + "]")
+end
+
+@en "Global"
+@fa "سراسری"
+pub func Global(name: str): Value:
+    ret _must("[\"global\"," + json.Str(name) + "]")
+end
+
+@en "Undefined"
+@fa "تعریف نشده"
+pub func Undefined(): Value: ret Value {} end
+
+@en "Null"
+@fa "تهی"
+pub func Null(): Value: ret Value { js_kind = _NULL } end
+
+@en "Object"
+@fa "شیء"
+pub func Object(): Value:
+    ret _must("[\"object\"]")
+end
+
+@en "Array"
+@fa "آرایه"
+pub func Array(items: Value[]): Value:
+    ret _must("[\"array\"," + _list(items) + "]")
+end
+
+@en "EmptyArray"
+@fa "آرایه تهی"
+pub func EmptyArray(): Value:
+    ret _must("[\"array\",[]]")
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Value:
+    ret _must("[\"parse\"," + json.Str(text) + "]")
+end
+
+@en "Of"
+@fa "از"
+pub func Of(value: Value): Value: ret value end
+
+pub func Of(value: str): Value: ret Value { js_kind = _STRING, js_text = value } end
+
+pub func Of(value: bool): Value: ret Value { js_kind = _BOOL, js_num = value ? 1.0 : 0.0 } end
+
+pub func Of(value: int): Value: ret Value { js_kind = _NUMBER, js_num = value as f64, js_text = str.FromInt(value) } end
+
+pub func Of(value: i64): Value: ret Value { js_kind = _NUMBER, js_num = value as f64, js_text = conv.FormatInt(value) } end
+
+pub func Of(value: f64): Value: ret Value { js_kind = _NUMBER, js_num = value, js_text = conv.FormatFloat(value) } end
+
+pub func Of(value: Vector<Value>): Value:
+    mut out := EmptyArray()
+    repeat value.Len() in i:
+        _n := out.CallWith("push", [value.Get(i)])
+    end
+    ret out
+end
+
+pub func Of(value: Vector<str>): Value:
+    mut out := EmptyArray()
+    repeat value.Len() in i:
+        _n := out.CallWith("push", [Of(value.Get(i))])
+    end
+    ret out
+end
+
+pub func Of(value: Vector<int>): Value:
+    mut out := EmptyArray()
+    repeat value.Len() in i:
+        _n := out.CallWith("push", [Of(value.Get(i))])
+    end
+    ret out
+end
+
+pub func Of(value: Vector<f64>): Value:
+    mut out := EmptyArray()
+    repeat value.Len() in i:
+        _n := out.CallWith("push", [Of(value.Get(i))])
+    end
+    ret out
+end
+
+pub func Fn0<R>(body: func () R): Value:
+    ret Func((_args: Vector<Value>): ret Of(body()) end)
+end
+
+pub func Fn1<R>(body: func (Value) R): Value:
+    ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0))) end)
+end
+
+pub func Fn2<R>(body: func (Value, Value) R): Value:
+    ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1))) end)
+end
+
+pub func Fn3<R>(body: func (Value, Value, Value) R): Value:
+    ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1), _arg(args, 2))) end)
+end
+
+pub func Pr0(body: func ()): Value:
+    ret Func((_args: Vector<Value>):
+        body()
+        ret Value {}
+    end)
+end
+
+pub func Pr1(body: func (Value)): Value:
+    ret Func((args: Vector<Value>):
+        body(_arg(args, 0))
+        ret Value {}
+    end)
+end
+
+pub func Pr2(body: func (Value, Value)): Value:
+    ret Func((args: Vector<Value>):
+        body(_arg(args, 0), _arg(args, 1))
+        ret Value {}
+    end)
+end
+
+pub func Pr3(body: func (Value, Value, Value)): Value:
+    ret Func((args: Vector<Value>):
+        body(_arg(args, 0), _arg(args, 1), _arg(args, 2))
+        ret Value {}
+    end)
+end
+
+@en "Func"
+@fa "تابع جاوااسکریپت"
+pub func Func(body: func (Vector<Value>) Value): Value:
+    id := _callbacks.Len()
+    _callbacks.Push(body)
+    ret Value { js_kind = _CALLBACK, js_id = id as i64 }
+end
+
+@en "Sleep"
+@fa "خواب"
+pub func Sleep(ms: int):
+    _done := _must("[\"sleep\"," + str.FromInt(ms) + "]")
+end
+
+@en "Run"
+@fa "اجرا"
+pub func Run():
+    _done := _must("[\"run\"]")
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    _done := _must("[\"stop\"]")
+end

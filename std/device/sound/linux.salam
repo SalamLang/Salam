@@ -137,7 +137,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret out
     end
 
-    func _record(hint: void*, out &: str):
+    func _record(hint: void*, b &: str.StringBuilder, count &: int):
         id := _hint(hint, "NAME")
         defer mem.Free(id as void*)
         if id == "" or id == "null":
@@ -149,19 +149,21 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         defer mem.Free(way as void*)
         label := str.Replace(desc == "" ? id : desc, "\n", ", ")
         defer mem.Free(label as void*)
-        captures := way == "Output" ? "0" : "1"
-        plays := way == "Input" ? "0" : "1"
-        record := id + "\x1f" + label + "\x1f" + captures + "\x1f" + plays
-        old := out
-        out = old == "" ? str.Clone(record) : old + "\x1e" + record
-        mem.Free(record as void*)
-        if old != "":
-            mem.Free(old as void*)
+        if count > 0:
+            str.BufAppend(b, "\x1e")
         end
+        str.BufAppend(b, id)
+        str.BufAppend(b, "\x1f")
+        str.BufAppend(b, label)
+        str.BufAppend(b, way == "Output" ? "\x1f0" : "\x1f1")
+        str.BufAppend(b, way == "Input" ? "\x1f0" : "\x1f1")
+        count++
     end
 
     func _os_devices(): str:
-        mut out := ""
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        mut count := 0
         if _lib_ready():
             cell := mem.AllocateZeroed(8 as u64) as size*
             ask := _a("snd_device_name_hint") as extern func (int, str, void*) int
@@ -170,7 +172,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 hints := list as size*
                 mut i := 0
                 until hints[i] != (0 as size):
-                    _record(hints[i] as void*, out)
+                    _record(hints[i] as void*, b, count)
                     i++
                 end
                 release := _a("snd_device_name_free_hint") as extern func (void*) int
@@ -178,14 +180,30 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
             mem.Free(cell as void*)
         end
-        ret out == "" ? str.Clone("") : out
+        ret str.BufStr(b)
+    end
+
+    func _listed(recording: bool, id: str): bool:
+        all := _os_devices()
+        records := all.Split("\x1e")
+        mem.Free(all as void*)
+        defer records.FreeAll()
+        mut found := false
+        each record in records:
+            fields := record.Split("\x1f")
+            if fields.Len() == 4 and fields[0] == id and fields[recording ? 2 : 3] == "1":
+                found = true
+            end
+            fields.FreeAll()
+        end
+        ret found
     end
 
     func _os_select(recording: bool, id: str): bool:
-        if not _lib_ready():
+        if not _lib_ready() or (id != "" and not _listed(recording, id)):
             ret false
         end
-        copy := str.Clone(id)
+        copy := id == "" ? "" : str.Clone(id)
         if recording:
             if _cap_name != "":
                 mem.Free(_cap_name as void*)
@@ -197,6 +215,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
             _play_name = copy
         end
+        _found = -1
         ret true
     end
 
@@ -318,7 +337,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if _found < 0:
             _found = 0
             repeat 2 in stream:
-                p := _pcm_open(stream, "")
+                p := _pcm_open(stream, stream == 1 ? _cap_name : _play_name)
                 if p != null:
                     _pcm_close(p)
                     _found = 1

@@ -83,9 +83,67 @@ func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
     ret s.sum_cfresh.Get(fi)
 end
 
-func ao_elems_callee(s &: Sema, call: int): bool:
-    fi := su_fn_idx(s, su_call_decl(s, call))
-    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi)
+func ao_elems_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    ret ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), 0)
+end
+
+// sum_elemf is never set for a function that throws, and setting it would make
+// every caller of one responsible for the texts. The wrapper asks on its own.
+// A text that the return would have to copy is refused, so nothing is rewritten.
+func ao_throw_elems(s &: Sema, a &: at.Ast, fi: int, depth: int): bool:
+    if fi < 0 or depth > 8 or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    if not at.At(a, fnid).is_throws:
+        ret fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and (depth == 0 or s.sum_fresh.Get(fi))
+    end
+    body := at.At(a, fnid).a
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    io_place(s, fi)
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut lits := Vector {} as Vector<int>
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        e := su_ret_payload(a, at.At(a, r).a)
+        if e == 0 and su_in_value_match(a, pm, r):
+            continue
+        end
+        if e == 0:
+            bad = true
+        else at.KindOf(a, e) == at.AST_IDENTIFIER:
+            bad = not su_elem_local(s, a, pm, body, at.At(a, e).name, lits) or lits.Len() > 0
+        else:
+            call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
+            bad = call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call) or
+                not ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), depth + 1)
+            io_place(s, fi)
+        end
+        if bad:
+            break
+        end
+        ok = true
+    end
+    lits.Free()
+    rets.Free()
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    pm.Free()
+    ret ok and not bad
 end
 
 func ao_in_ret(a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
@@ -745,12 +803,14 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         if at.KindOf(a, init) == at.AST_MATCH:
             call = su_unwrap_call(a, body, init)
         end
-        if flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
-            ao_set_true(a, flag)
-        end
-        if whole != 0 and at.KindOf(a, whole) == at.AST_LITERAL and ao_cf_callee(s, a, call) and
-            ao_elems_callee(s, call):
+        // Only a handler that throws has both flags. With a database, its row
+        // texts are worth more than its result texts, and FreeAll keeps them.
+        keep_rows := flag != 0 and su_local_init(a, body, AH_FLAG) != 0
+        if whole != 0 and not keep_rows and at.KindOf(a, whole) == at.AST_LITERAL and
+            ao_cf_callee(s, a, call) and ao_elems_callee(s, a, call):
             ao_set_true(a, whole)
+        else flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
+            ao_set_true(a, flag)
         end
         if nested != 0 and at.KindOf(a, nested) == at.AST_LITERAL and ao_nested_callee(s, a, call):
             ao_set_true(a, nested)

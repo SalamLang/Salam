@@ -518,6 +518,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- API projects: a handler that can throw and returns a `Vector<str>` of texts it made now frees the texts, not only the list, in projects without a database. A list that `store/` holds, borrowed texts and literals are left as before. Part of #5873.
 - Native pages: an element with a `transition` no longer loses its text when the transition changes something that affects layout, and the list of a native `select` in a dark page now has a background its text can be read on. Part of #6872.
 - A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.

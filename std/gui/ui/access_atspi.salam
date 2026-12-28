@@ -1,0 +1,1283 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package ui
+
+import str
+import math
+import mem
+import os
+import os.dbus
+import time
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut _spi_mode := 0
+    mut _spi_bus := dbus.Bus {}
+    mut _spi_self := ""
+    mut _spi_up_name := ""
+    mut _spi_up_path := ""
+    mut _spi_app_id := 0
+    mut _spi_tree := Vector {} as Vector<_AxNode>
+    mut _spi_todo := Vector {} as Vector<_SpiTodo>
+    mut _spi_served := 0
+    mut _spi_active := false
+    mut _spi_heard := HashMap {} as HashMap<int, str>
+
+    struct _SpiTodo:
+        pub id: int = 0
+        pub action: str = ""
+        pub text: str = ""
+        pub number: f64 = 0.0
+    end
+
+    func _spi_root_path(): str:
+        ret "/org/a11y/atspi/accessible/root"
+    end
+
+    func _spi_ref(path: str): dbus.Value:
+        ret dbus.StructOf([dbus.String(_spi_self), dbus.ObjectPath(path)])
+    end
+
+    func _spi_node_ref(id: int): dbus.Value:
+        number := str.FromInt(id as i64)
+        path := "/org/a11y/atspi/accessible/" + number
+        v := _spi_ref(path)
+        _sfree(number)
+        _sfree(path)
+        ret v
+    end
+
+    func _spi_null_ref(): dbus.Value:
+        ret dbus.StructOf([dbus.String(""), dbus.ObjectPath("/org/a11y/atspi/null")])
+    end
+
+    func _spi_index(id: int): int:
+        each i, n in _spi_tree:
+            if n.id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _spi_children(tree &: Vector<_AxNode>, id: int): Vector<int>:
+        mut out := Vector {} as Vector<int>
+        each n in tree:
+            if n.parent == id:
+                out.Push(n.id)
+            end
+        end
+        ret out
+    end
+
+    func _spi_role(n: _AxNode): int:
+        if n.password:
+            ret 40
+        end
+        ret match n.role:
+            "window": 23 end
+            "button": 43 end
+            "link": 88 end
+            "checkbox": 7 end
+            "switch": 62 end
+            "radio": 44 end
+            "textbox", "searchbox": 79 end
+            "combobox": 11 end
+            "option": 32 end
+            "slider": 51 end
+            "spinbutton": 52 end
+            "progressbar": 42 end
+            "meter": 103 end
+            "dialog": 16 end
+            "alertdialog", "alert": 2 end
+            "status": 54 end
+            "heading": 83 end
+            "text": 116 end
+            "image": 27 end
+            "list": 31 end
+            "listbox": 98 end
+            "listitem": 32 end
+            "table": 55 end
+            "row": 90 end
+            "cell": 56 end
+            "columnheader": 10 end
+            "rowheader": 47 end
+            "form": 87 end
+            "article": 109 end
+            "tab": 37 end
+            "tablist": 38 end
+            "tooltip": 64 end
+            "menu": 33 end
+            "menuitem": 35 end
+            "menuitemcheckbox": 8 end
+            "menuitemradio": 45 end
+            "separator": 50 end
+            "toolbar": 63 end
+            "video": 107 end
+            "audio": 106 end
+            "tree": 65 end
+            "treeitem": 91 end
+            "navigation", "main", "banner", "contentinfo", "complementary", "search", "region": 110 end
+            else: 39 end
+        end
+    end
+
+    func _spi_role_name(role: int): str:
+        ret match role:
+            2: "alert" end
+            7: "check box" end
+            8: "check menu item" end
+            10: "column header" end
+            11: "combo box" end
+            16: "dialog" end
+            23: "frame" end
+            27: "image" end
+            31: "list" end
+            32: "list item" end
+            33: "menu" end
+            35: "menu item" end
+            37: "page tab" end
+            38: "page tab list" end
+            40: "password text" end
+            42: "progress bar" end
+            43: "button" end
+            44: "radio button" end
+            45: "radio menu item" end
+            47: "row header" end
+            50: "separator" end
+            51: "slider" end
+            52: "spin button" end
+            54: "status bar" end
+            55: "table" end
+            56: "table cell" end
+            62: "toggle button" end
+            63: "tool bar" end
+            64: "tool tip" end
+            65: "tree" end
+            75: "application" end
+            79: "entry" end
+            83: "heading" end
+            87: "form" end
+            88: "link" end
+            90: "table row" end
+            91: "tree item" end
+            98: "list box" end
+            103: "level bar" end
+            106: "audio" end
+            107: "video" end
+            109: "article" end
+            110: "landmark" end
+            116: "static" end
+            else: "panel" end
+        end
+    end
+
+    func _spi_bit(mask: u64, state: int): u64:
+        ret mask | ((1 as u64) << (state as u64))
+    end
+
+    func _spi_states(n: _AxNode): u64:
+        mut s := 0 as u64
+        s = _spi_bit(s, 30)
+        if n.width > 0.0 and n.height > 0.0 and n.x < _e.width and n.y < _e.height and n.x + n.width > 0.0 and n.y + n.height > 0.0:
+            s = _spi_bit(s, 25)
+        end
+        if not n.disabled:
+            s = _spi_bit(s, 8)
+            s = _spi_bit(s, 24)
+        end
+        if n.parent < 0 and _spi_active:
+            s = _spi_bit(s, 1)
+        end
+        if n.focusable:
+            s = _spi_bit(s, 11)
+        end
+        if n.focused:
+            s = _spi_bit(s, 12)
+        end
+        if n.selected:
+            s = _spi_bit(s, 23)
+        end
+        if n.role == "option" or n.role == "tab":
+            s = _spi_bit(s, 22)
+        end
+        if n.required:
+            s = _spi_bit(s, 33)
+        end
+        if n.invalid:
+            s = _spi_bit(s, 36)
+        end
+        if n.role == "textbox" or n.role == "searchbox":
+            s = _spi_bit(s, 38)
+            s = _spi_bit(s, n.multiline ? 17 : 26)
+            s = _spi_bit(s, n.editable ? 7 : 43)
+        end
+        if n.role == "checkbox" or n.role == "radio" or n.role == "switch" or n.checked >= 0:
+            s = _spi_bit(s, 41)
+            if n.checked == 1:
+                s = _spi_bit(s, n.role == "switch" or n.role == "button" ? 20 : 4)
+            else n.checked == 2:
+                s = _spi_bit(s, 32)
+            end
+        end
+        if n.expanded >= 0:
+            s = _spi_bit(s, 9)
+            s = _spi_bit(s, n.expanded == 1 ? 10 : 5)
+        end
+        if n.role == "dialog" or n.role == "alertdialog":
+            s = _spi_bit(s, 16)
+        end
+        ret s
+    end
+
+    func _spi_has_text(n: _AxNode): bool:
+        ret n.role == "textbox" or n.role == "searchbox"
+    end
+
+    func _spi_has_value(n: _AxNode): bool:
+        ret n.role == "slider" or n.role == "progressbar" or n.role == "meter"
+    end
+
+    func _spi_interfaces(i: int): dbus.Value:
+        mut names := Vector {} as Vector<str>
+        defer names.Free()
+        names.Push("org.a11y.atspi.Accessible")
+        if i < 0:
+            names.Push("org.a11y.atspi.Application")
+        else:
+            n := _spi_tree[i]
+            names.Push("org.a11y.atspi.Component")
+            if n.clickable:
+                names.Push("org.a11y.atspi.Action")
+            end
+            if _spi_has_text(n):
+                names.Push("org.a11y.atspi.Text")
+                if n.editable:
+                    names.Push("org.a11y.atspi.EditableText")
+                end
+            end
+            if _spi_has_value(n):
+                names.Push("org.a11y.atspi.Value")
+            end
+        end
+        ret dbus.StringArray(names)
+    end
+
+    func _spi_name(i: int): str:
+        if i < 0:
+            title := _e.has_win ? _e.win.Title() : ""
+            ret title.Len() > 0 ? title : "salam"
+        end
+        n := _spi_tree[i]
+        if n.parent < 0 and n.name.Len() == 0 and _e.has_win:
+            ret _e.win.Title()
+        end
+        ret n.name
+    end
+
+    func _spi_description(n: _AxNode): str:
+        ret n.role == "combobox" and n.hint.Len() == 0 ? n.value : n.hint
+    end
+
+    func _spi_parent(i: int): dbus.Value:
+        if i < 0:
+            ret dbus.StructOf([dbus.String(_spi_up_name), dbus.ObjectPath(_spi_up_path)])
+        end
+        p := _spi_tree[i].parent
+        if p < 0:
+            ret _spi_ref(_spi_root_path())
+        end
+        ret _spi_node_ref(p)
+    end
+
+    func _spi_child_count(i: int): int:
+        if i < 0:
+            ret _spi_tree.Len() > 0 ? 1 : 0
+        end
+        mut kids := _spi_children(_spi_tree, _spi_tree[i].id)
+        defer kids.Free()
+        ret kids.Len()
+    end
+
+    func _spi_child(i: int, at: int): dbus.Value:
+        if i < 0:
+            if at == 0 and _spi_tree.Len() > 0:
+                ret _spi_node_ref(_spi_tree[0].id)
+            end
+            ret _spi_null_ref()
+        end
+        mut kids := _spi_children(_spi_tree, _spi_tree[i].id)
+        defer kids.Free()
+        if at >= 0 and at < kids.Len():
+            ret _spi_node_ref(kids[at])
+        end
+        ret _spi_null_ref()
+    end
+
+    func _spi_index_in_parent(i: int): int:
+        if i < 0:
+            ret -1
+        end
+        n := _spi_tree[i]
+        if n.parent < 0:
+            ret 0
+        end
+        mut kids := _spi_children(_spi_tree, n.parent)
+        defer kids.Free()
+        each at, id in kids:
+            if id == n.id:
+                ret at
+            end
+        end
+        ret -1
+    end
+
+    func _spi_chars(s: str): int:
+        p := (s as void*) as u8*
+        mut n := 0
+        repeat s.Len() in i:
+            c := _hb(p, i)
+            if c < 128 or c >= 192:
+                n++
+            end
+        end
+        ret n
+    end
+
+    func _spi_byte_at(s: str, chars: int): int:
+        p := (s as void*) as u8*
+        mut n := 0
+        repeat s.Len() in i:
+            c := _hb(p, i)
+            if c < 128 or c >= 192:
+                if n == chars:
+                    ret i
+                end
+                n++
+            end
+        end
+        ret s.Len()
+    end
+
+    func _spi_slice(s: str, start: int, end_at: int): str:
+        total := _spi_chars(s)
+        a := math.ClampI(start, 0, total)
+        b := end_at < 0 or end_at > total ? total : math.MaxI(end_at, a)
+        from := _spi_byte_at(s, a)
+        length := _spi_byte_at(s, b) - from
+        ret length > 0 ? s.Substr(from, length) : ""
+    end
+
+    func _spi_splice(s: str, start: int, end_at: int, middle: str): str:
+        head := _spi_slice(s, 0, start)
+        tail := _spi_slice(s, end_at, -1)
+        mut b := str.NewBuilder()
+        str.BufAppend(b, head)
+        str.BufAppend(b, middle)
+        str.BufAppend(b, tail)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        _sfree(head)
+        _sfree(tail)
+        ret out
+    end
+
+    func _spi_rune(s: str, at: int): int:
+        p := (s as void*) as u8*
+        lead := _hb(p, at)
+        more := lead >= 240 ? 3 : (lead >= 224 ? 2 : (lead >= 192 ? 1 : 0))
+        mut code := more == 0 ? lead : lead & (63 >> more)
+        repeat more in i:
+            if at + 1 + i < s.Len():
+                code = (code << 6) | (_hb(p, at + 1 + i) & 63)
+            end
+        end
+        ret code
+    end
+
+    func _spi_control(id: int): int:
+        repeat _e.ctl.Len() in n:
+            if _e.ctl[n].uid == id and _live(n):
+                ret n
+            end
+        end
+        ret -1
+    end
+
+    func _spi_caret(n: _AxNode): int:
+        node := _spi_control(n.id)
+        if node < 0 or not n.focused:
+            ret 0
+        end
+        v := _control_value(node)
+        head := v.Substr(0, math.ClampI(_e.ctl[node].caret, 0, v.Len()))
+        count := _spi_chars(head)
+        _sfree(head)
+        ret count
+    end
+
+    func _spi_one(v: dbus.Value): dbus.Reply:
+        mut out := Vector {} as Vector<dbus.Value>
+        out.Push(v)
+        ret dbus.ReturnOwned(out)
+    end
+
+    func _spi_bool(v: bool): dbus.Reply:
+        ret _spi_one(dbus.Bool(v))
+    end
+
+    func _spi_int(v: int): dbus.Reply:
+        ret _spi_one(dbus.Int32(v))
+    end
+
+    func _spi_text(v: str): dbus.Reply:
+        ret _spi_one(dbus.String(v))
+    end
+
+    func _spi_unknown(): dbus.Reply:
+        ret dbus.Fail(
+            "org.freedesktop.DBus.Error.UnknownMethod", "not offered by this accessible object"
+        )
+    end
+
+    func _spi_queue(n: _AxNode, action: str, text: str, number: f64): dbus.Reply:
+        if n.disabled and action != "reveal":
+            ret _spi_bool(false)
+        end
+        _spi_todo.Push(
+            _SpiTodo {
+                id = n.id,
+                action = str.Clone(action),
+                text = text.Len() > 0 ? str.Clone(text) : "",
+                number = number
+            }
+        )
+        ret _spi_bool(true)
+    end
+
+    func _spi_arg_int(m: dbus.Message, at: int): int:
+        if at >= m.body.Len():
+            ret 0
+        end
+        v := m.body.Get(at)
+        ret v.IsInteger() ? v.n as int : 0
+    end
+
+    func _spi_arg_str(m: dbus.Message, at: int): str:
+        if at >= m.body.Len():
+            ret ""
+        end
+        v := m.body.Get(at)
+        ret v.sig == "s" ? v.s : ""
+    end
+
+    func _spi_property(i: int, iface: str, name: str): dbus.Value:
+        switch iface:
+            "org.a11y.atspi.Accessible":
+                switch name:
+                    "Name": ret dbus.String(_spi_name(i)) end
+                    "Description", "HelpText":
+                        ret dbus.String(i < 0 ? "" : _spi_description(_spi_tree[i]))
+                    end
+                    "Parent": ret _spi_parent(i) end
+                    "ChildCount": ret dbus.Int32(_spi_child_count(i)) end
+                    "Locale", "AccessibleId": ret dbus.String("") end
+                    else: break end
+                end
+                break
+            end
+            "org.a11y.atspi.Application":
+                switch name:
+                    "ToolkitName": ret dbus.String("Salam") end
+                    "Version", "ToolkitVersion": ret dbus.String("1") end
+                    "AtspiVersion": ret dbus.String("2.1") end
+                    "Id": ret dbus.Int32(_spi_app_id) end
+                    else: break end
+                end
+                break
+            end
+            "org.a11y.atspi.Action":
+                if name == "NActions" and i >= 0:
+                    ret dbus.Int32(_spi_tree[i].clickable ? 1 : 0)
+                end
+                break
+            end
+            "org.a11y.atspi.Value":
+                if i >= 0 and _spi_has_value(_spi_tree[i]):
+                    n := _spi_tree[i]
+                    switch name:
+                        "MinimumValue": ret dbus.Double(n.low) end
+                        "MaximumValue": ret dbus.Double(n.high) end
+                        "MinimumIncrement": ret dbus.Double(0.0) end
+                        "CurrentValue": ret dbus.Double(n.value.ToFloat()) end
+                        "Text": ret dbus.String(n.value) end
+                        else: break end
+                    end
+                end
+                break
+            end
+            "org.a11y.atspi.Text":
+                if i >= 0 and _spi_has_text(_spi_tree[i]):
+                    switch name:
+                        "CharacterCount":
+                            ret dbus.Int32(_spi_chars(_spi_tree[i].value))
+                        end
+                        "CaretOffset": ret dbus.Int32(_spi_caret(_spi_tree[i])) end
+                        else: break end
+                    end
+                end
+                break
+            end
+            else:
+                break
+            end
+        end
+        ret dbus.Value {}
+    end
+
+    func _spi_properties(m: dbus.Message, i: int): dbus.Reply:
+        iface := _spi_arg_str(m, 0)
+        switch m.member:
+            "Get":
+                v := _spi_property(i, iface, _spi_arg_str(m, 1))
+                if v.sig == "":
+                    ret dbus.Fail("org.freedesktop.DBus.Error.UnknownProperty", "no such property")
+                end
+                ret _spi_one(dbus.Variant(v))
+            end
+            "GetAll":
+                names := match iface:
+                    "org.a11y.atspi.Accessible": "Name Description Parent ChildCount Locale AccessibleId HelpText" end
+                    "org.a11y.atspi.Application": "ToolkitName Version ToolkitVersion AtspiVersion Id" end
+                    "org.a11y.atspi.Action": "NActions" end
+                    "org.a11y.atspi.Value": "MinimumValue MaximumValue MinimumIncrement CurrentValue Text" end
+                    "org.a11y.atspi.Text": "CharacterCount CaretOffset" end
+                    else: "" end
+                end
+                mut all := dbus.Dict("s", "v")
+                mut parts := str.Split(names, " ")
+                defer parts.Free()
+                each name in parts:
+                    v := _spi_property(i, iface, name)
+                    if v.sig != "":
+                        all.Put(dbus.String(name), dbus.Variant(v))
+                    end
+                    _sfree(name)
+                end
+                ret _spi_one(all)
+            end
+            "Set":
+                name := _spi_arg_str(m, 1)
+                if m.body.Len() > 2 and m.body.Get(2).sig == "v" and m.body.Get(2).items.Len() == 1:
+                    v := m.body.Get(2).items.Get(0)
+                    if iface == "org.a11y.atspi.Application" and name == "Id":
+                        _spi_app_id = v.n as int
+                        ret dbus.Reply {}
+                    end
+                    if iface == "org.a11y.atspi.Value" and name == "CurrentValue" and i >= 0:
+                        _queued := _spi_queue(_spi_tree[i], "value", "", v.sig == "d" ? v.f : v.n as f64)
+                        _release_reply(_queued)
+                        ret dbus.Reply {}
+                    end
+                end
+                ret dbus.Fail("org.freedesktop.DBus.Error.PropertyReadOnly", "read only")
+            end
+            else:
+                break
+            end
+        end
+        ret _spi_unknown()
+    end
+
+    func _release_reply(r: dbus.Reply):
+        dbus.FreeValues(r.values)
+    end
+
+    func _spi_accessible(m: dbus.Message, i: int): dbus.Reply:
+        switch m.member:
+            "GetRole": ret _spi_one(dbus.Uint32((i < 0 ? 75 : _spi_role(_spi_tree[i])) as u32)) end
+            "GetRoleName", "GetLocalizedRoleName":
+                ret _spi_text(_spi_role_name(i < 0 ? 75 : _spi_role(_spi_tree[i])))
+            end
+            "GetState":
+                s := i < 0 ? 0 as u64 : _spi_states(_spi_tree[i])
+                mut words := Vector {} as Vector<dbus.Value>
+                words.Push(dbus.Uint32((s & (0xFFFFFFFF as u64)) as u32))
+                words.Push(dbus.Uint32((s >> (32 as u64)) as u32))
+                ret _spi_one(dbus.Array("u", words))
+            end
+            "GetChildAtIndex": ret _spi_one(_spi_child(i, _spi_arg_int(m, 0))) end
+            "GetChildren":
+                mut refs := Vector {} as Vector<dbus.Value>
+                repeat _spi_child_count(i) in at:
+                    refs.Push(_spi_child(i, at))
+                end
+                ret _spi_one(dbus.Array("(so)", refs))
+            end
+            "GetIndexInParent": ret _spi_int(_spi_index_in_parent(i)) end
+            "GetRelationSet":
+                none := Vector {} as Vector<dbus.Value>
+                ret _spi_one(dbus.Array("(ua(so))", none))
+            end
+            "GetAttributes":
+                mut all := dbus.Dict("s", "s")
+                all.Put(dbus.String("toolkit"), dbus.String("Salam"))
+                if i >= 0:
+                    n := _spi_tree[i]
+                    if n.level > 0:
+                        level := str.FromInt(n.level as i64)
+                        all.Put(dbus.String("level"), dbus.String(level))
+                        _sfree(level)
+                    end
+                    if _spi_role(n) == 110:
+                        all.Put(dbus.String("xml-roles"), dbus.String(n.role))
+                    end
+                end
+                ret _spi_one(all)
+            end
+            "GetApplication": ret _spi_one(_spi_ref(_spi_root_path())) end
+            "GetInterfaces": ret _spi_one(_spi_interfaces(i)) end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_extents(n: _AxNode): dbus.Value:
+        ret dbus.StructOf(
+            [
+                dbus.Int32(_ax_px(n.x)),
+                dbus.Int32(_ax_px(n.y)),
+                dbus.Int32(_ax_px(n.width)),
+                dbus.Int32(_ax_px(n.height))
+            ]
+        )
+    end
+
+    func _spi_inside(n: _AxNode, x: int, y: int): bool:
+        left := _ax_px(n.x)
+        top := _ax_px(n.y)
+        ret x >= left and y >= top and x < left + _ax_px(n.width) and y < top + _ax_px(n.height)
+    end
+
+    func _spi_pair(a: int, b: int): dbus.Reply:
+        mut out := Vector {} as Vector<dbus.Value>
+        out.Push(dbus.Int32(a))
+        out.Push(dbus.Int32(b))
+        ret dbus.ReturnOwned(out)
+    end
+
+    func _spi_component(m: dbus.Message, i: int): dbus.Reply:
+        n := _spi_tree[i]
+        switch m.member:
+            "GetExtents": ret _spi_one(_spi_extents(n)) end
+            "GetPosition": ret _spi_pair(_ax_px(n.x), _ax_px(n.y)) end
+            "GetSize": ret _spi_pair(_ax_px(n.width), _ax_px(n.height)) end
+            "Contains": ret _spi_bool(_spi_inside(n, _spi_arg_int(m, 0), _spi_arg_int(m, 1))) end
+            "GetAccessibleAtPoint":
+                mut under := Vector {} as Vector<int>
+                defer under.Free()
+                under.Push(n.id)
+                mut hit := -1
+                each other in _spi_tree:
+                    mut inside := false
+                    each id in under:
+                        if id == other.parent:
+                            inside = true
+                        end
+                    end
+                    if inside:
+                        under.Push(other.id)
+                        if _spi_inside(other, _spi_arg_int(m, 0), _spi_arg_int(m, 1)):
+                            hit = other.id
+                        end
+                    end
+                end
+                ret _spi_one(hit < 0 ? _spi_null_ref() : _spi_node_ref(hit))
+            end
+            "GetLayer": ret _spi_one(dbus.Uint32((n.parent < 0 ? 7 : 3) as u32)) end
+            "GetMDIZOrder": ret _spi_one(dbus.Int16(0 as i16)) end
+            "GetAlpha": ret _spi_one(dbus.Double(1.0)) end
+            "GrabFocus":
+                if not n.focusable:
+                    ret _spi_bool(false)
+                end
+                ret _spi_queue(n, "focus", "", 0.0)
+            end
+            "ScrollTo", "ScrollToPoint": ret _spi_queue(n, "reveal", "", 0.0) end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_action(m: dbus.Message, i: int): dbus.Reply:
+        n := _spi_tree[i]
+        first := n.clickable and _spi_arg_int(m, 0) == 0
+        switch m.member:
+            "GetName", "GetLocalizedName": ret _spi_text(first ? "click" : "") end
+            "GetDescription", "GetKeyBinding": ret _spi_text("") end
+            "GetActions":
+                mut all := Vector {} as Vector<dbus.Value>
+                if n.clickable:
+                    all.Push(
+                        dbus.StructOf([dbus.String("click"), dbus.String(""), dbus.String("")])
+                    )
+                end
+                ret _spi_one(dbus.Array("(sss)", all))
+            end
+            "DoAction":
+                if not first:
+                    ret _spi_bool(false)
+                end
+                ret _spi_queue(n, "click", "", 0.0)
+            end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_chunk(value: str, offset: int, lines: bool): dbus.Reply:
+        total := _spi_chars(value)
+        mut start := 0
+        mut end_at := total
+        if lines:
+            p := (value as void*) as u8*
+            mut n := 0
+            repeat value.Len() in i:
+                c := _hb(p, i)
+                if c < 128 or c >= 192:
+                    n++
+                    if c == 10:
+                        if n <= offset:
+                            start = n
+                        else n < end_at:
+                            end_at = n
+                        end
+                    end
+                end
+            end
+        end
+        piece := _spi_slice(value, start, end_at)
+        mut out := Vector {} as Vector<dbus.Value>
+        out.Push(dbus.String(piece))
+        out.Push(dbus.Int32(start))
+        out.Push(dbus.Int32(end_at))
+        _sfree(piece)
+        ret dbus.ReturnOwned(out)
+    end
+
+    func _spi_read_text(m: dbus.Message, i: int): dbus.Reply:
+        n := _spi_tree[i]
+        switch m.member:
+            "GetText":
+                piece := _spi_slice(n.value, _spi_arg_int(m, 0), _spi_arg_int(m, 1))
+                r := _spi_text(piece)
+                _sfree(piece)
+                ret r
+            end
+            "GetStringAtOffset":
+                ret _spi_chunk(n.value, _spi_arg_int(m, 0), _spi_arg_int(m, 1) == 3)
+            end
+            "GetTextAtOffset":
+                ret _spi_chunk(n.value, _spi_arg_int(m, 0), _spi_arg_int(m, 1) >= 5)
+            end
+            "GetCharacterAtOffset":
+                at := _spi_arg_int(m, 0)
+                if at < 0 or at >= _spi_chars(n.value):
+                    ret _spi_int(0)
+                end
+                ret _spi_int(_spi_rune(n.value, _spi_byte_at(n.value, at)))
+            end
+            "GetNSelections": ret _spi_int(0) end
+            "SetCaretOffset":
+                node := _spi_control(n.id)
+                if node < 0 or not _is_text_input(node):
+                    ret _spi_bool(false)
+                end
+                v := _control_value(node)
+                mut c := _e.ctl.Ref(node)
+                c.caret = _spi_byte_at(v, math.ClampI(_spi_arg_int(m, 0), 0, _spi_chars(v)))
+                c.anchor = c.caret
+                _e.dirty_dom = true
+                ret _spi_bool(true)
+            end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_edit(m: dbus.Message, i: int): dbus.Reply:
+        n := _spi_tree[i]
+        if n.password and m.member != "SetTextContents":
+            ret _spi_bool(false)
+        end
+        switch m.member:
+            "SetTextContents": ret _spi_queue(n, "set", _spi_arg_str(m, 0), 0.0) end
+            "InsertText":
+                at := _spi_arg_int(m, 0)
+                whole := _spi_splice(n.value, at, at, _spi_arg_str(m, 1))
+                r := _spi_queue(n, "set", whole, 0.0)
+                _sfree(whole)
+                ret r
+            end
+            "DeleteText":
+                whole := _spi_splice(n.value, _spi_arg_int(m, 0), _spi_arg_int(m, 1), "")
+                r := _spi_queue(n, "set", whole, 0.0)
+                _sfree(whole)
+                ret r
+            end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_call(m: dbus.Message): dbus.Reply:
+        _spi_served++
+        if m.path == "/org/a11y/atspi/cache":
+            if m.member == "GetItems":
+                none := Vector {} as Vector<dbus.Value>
+                ret _spi_one(dbus.Array("((so)(so)(so)iiassusau)", none))
+            end
+            ret _spi_unknown()
+        end
+        mut i := -1
+        if m.path != _spi_root_path():
+            mut slash := -1
+            repeat m.path.Len() in at:
+                if m.path[at] == '/':
+                    slash = at
+                end
+            end
+            tail := m.path.Substr(slash + 1, m.path.Len() - slash - 1)
+            i = _spi_index(tail.ToInt())
+            _sfree(tail)
+            if i < 0:
+                ret dbus.Fail("org.freedesktop.DBus.Error.UnknownObject", "the element is gone")
+            end
+        end
+        if m.iface == dbus.properties_interface:
+            ret _spi_properties(m, i)
+        end
+        if m.iface == "org.a11y.atspi.Accessible":
+            ret _spi_accessible(m, i)
+        end
+        if i < 0:
+            ret _spi_unknown()
+        end
+        switch m.iface:
+            "org.a11y.atspi.Component": ret _spi_component(m, i) end
+            "org.a11y.atspi.Action": ret _spi_action(m, i) end
+            "org.a11y.atspi.Text":
+                if _spi_has_text(_spi_tree[i]):
+                    ret _spi_read_text(m, i)
+                end
+                break
+            end
+            "org.a11y.atspi.EditableText":
+                if _spi_has_text(_spi_tree[i]) and _spi_tree[i].editable:
+                    ret _spi_edit(m, i)
+                end
+                break
+            end
+            else: break end
+        end
+        ret _spi_unknown()
+    end
+
+    func _spi_emit(
+        path: str, iface: str, member: str, detail: str, first: int, second: int, data: dbus.Value
+    ):
+        mut args := Vector {} as Vector<dbus.Value>
+        args.Push(dbus.String(detail))
+        args.Push(dbus.Int32(first))
+        args.Push(dbus.Int32(second))
+        args.Push(dbus.Variant(data))
+        args.Push(dbus.Dict("s", "v"))
+        try:
+            try _spi_bus.Emit(path, iface, member, args)
+        catch e:
+            e.Release()
+        end
+        dbus.FreeValues(args)
+    end
+
+    func _spi_event(id: int, member: str, detail: str, first: int, second: int, data: dbus.Value):
+        number := str.FromInt(id as i64)
+        path := id < 0 ? str.Clone(_spi_root_path()) : "/org/a11y/atspi/accessible/" + number
+        _spi_emit(path, "org.a11y.atspi.Event.Object", member, detail, first, second, data)
+        _sfree(number)
+        _sfree(path)
+    end
+
+    func _spi_state_event(id: int, name: str, set: bool):
+        _spi_event(id, "StateChanged", name, set ? 1 : 0, 0, dbus.Int32(0))
+    end
+
+    func _spi_said(tree &: Vector<_AxNode>, at: int): str:
+        mut b := str.NewBuilder()
+        mut under := Vector {} as Vector<int>
+        defer under.Free()
+        under.Push(tree[at].id)
+        str.BufAppend(b, tree[at].name)
+        each n in tree:
+            mut inside := false
+            each id in under:
+                if id == n.parent:
+                    inside = true
+                end
+            end
+            if inside:
+                under.Push(n.id)
+                _ax_space(b)
+                str.BufAppend(b, n.name)
+            end
+        end
+        r := _ax_take(b)
+        str.BufFree(b)
+        ret r
+    end
+
+    func _spi_announce(tree &: Vector<_AxNode>, aloud: bool):
+        mut present := Vector {} as Vector<int>
+        defer present.Free()
+        mut covered := false
+        each at, n in tree:
+            if n.role == "dialog" or n.role == "alertdialog":
+                covered = true
+            end
+            if n.live == 0:
+                continue
+            end
+            present.Push(n.id)
+            said := _spi_said(tree, at)
+            if _spi_heard.Has(n.id):
+                before := _spi_heard.Get(n.id)
+                if before == said:
+                    _sfree(said)
+                    continue
+                end
+                _sfree(before)
+            end
+            if aloud and said.Len() > 0:
+                _spi_event(n.id, "Announcement", "", n.live, 0, dbus.String(said))
+            end
+            _spi_heard.Put(n.id, said)
+        end
+        if covered:
+            ret
+        end
+        mut gone := Vector {} as Vector<int>
+        defer gone.Free()
+        mut it := _spi_heard.Iter()
+        until it.HasNext():
+            mut found := false
+            each other in present:
+                if other == it.Key():
+                    found = true
+                end
+            end
+            if not found:
+                gone.Push(it.Key())
+            end
+            it.Next()
+        end
+        each id in gone:
+            before := _spi_heard.Get(id)
+            _sfree(before)
+            _removed := _spi_heard.Remove(id)
+        end
+    end
+
+    func _spi_changed(o: _AxNode, n: _AxNode):
+        if o.name != n.name:
+            _spi_event(n.id, "PropertyChange", "accessible-name", 0, 0, dbus.String(n.name))
+        end
+        said := _spi_description(n)
+        if _spi_description(o) != said:
+            _spi_event(n.id, "PropertyChange", "accessible-description", 0, 0, dbus.String(said))
+        end
+        if o.value != n.value:
+            if _spi_has_text(n):
+                if o.value.Len() > 0:
+                    _spi_event(
+                        n.id, "TextChanged", "delete", 0, _spi_chars(o.value), dbus.String(o.value)
+                    )
+                end
+                if n.value.Len() > 0:
+                    _spi_event(
+                        n.id, "TextChanged", "insert", 0, _spi_chars(n.value), dbus.String(n.value)
+                    )
+                end
+            else _spi_has_value(n):
+                _spi_event(
+                    n.id, "PropertyChange", "accessible-value", 0, 0, dbus.Double(n.value.ToFloat())
+                )
+            end
+        end
+        if o.focused != n.focused:
+            _spi_state_event(n.id, "focused", n.focused)
+        end
+        if o.checked != n.checked:
+            _spi_state_event(
+                n.id, n.role == "switch" or n.role == "button" ? "pressed" : "checked", n.checked == 1
+            )
+        end
+        if o.expanded != n.expanded:
+            _spi_state_event(n.id, "expanded", n.expanded == 1)
+        end
+        if o.selected != n.selected:
+            _spi_state_event(n.id, "selected", n.selected)
+        end
+        if o.disabled != n.disabled:
+            _spi_state_event(n.id, "enabled", not n.disabled)
+            _spi_state_event(n.id, "sensitive", not n.disabled)
+        end
+    end
+
+    func _spi_moved(before &: Vector<_AxNode>, after &: Vector<_AxNode>, detail: str):
+        total := before.Len()
+        repeat total in step:
+            n := before[detail == "remove" ? total - 1 - step : step]
+            mut kept := false
+            each other in after:
+                if other.id == n.id and other.parent == n.parent:
+                    kept = true
+                end
+            end
+            if kept:
+                continue
+            end
+            mut kids := _spi_children(before, n.parent)
+            mut at := 0
+            each i, id in kids:
+                if id == n.id:
+                    at = i
+                end
+            end
+            kids.Free()
+            _spi_event(n.parent, "ChildrenChanged", detail, at, 0, _spi_node_ref(n.id))
+        end
+    end
+
+    func _spi_refresh():
+        mut old := _spi_tree
+        mut fresh := _ax_build()
+        _spi_moved(old, fresh, "remove")
+        _spi_moved(fresh, old, "add")
+        each n in fresh:
+            each o in old:
+                if o.id == n.id:
+                    _spi_changed(o, n)
+                end
+            end
+        end
+        _spi_announce(fresh, true)
+        _ax_free(old)
+        _spi_tree = fresh
+    end
+
+    func _spi_window_state():
+        active := _e.has_win and _e.win.IsFocused()
+        if active == _spi_active or _spi_tree.Len() == 0:
+            ret
+        end
+        _spi_active = active
+        number := str.FromInt(_spi_tree[0].id as i64)
+        path := "/org/a11y/atspi/accessible/" + number
+        _spi_emit(
+            path,
+            "org.a11y.atspi.Event.Window",
+            active ? "Activate" : "Deactivate",
+            "",
+            0,
+            0,
+            dbus.String(_spi_name(0))
+        )
+        _spi_state_event(_spi_tree[0].id, "active", active)
+        _sfree(number)
+        _sfree(path)
+    end
+
+    func _spi_asked(session &: dbus.Bus, name: str): bool throw:
+        v := try session.GetProperty("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", name)
+        ret v.sig == "b" and v.n != 0
+    end
+
+    func _spi_address(forced: bool): str throw:
+        mut session := try dbus.SessionBus()
+        defer session.Close()
+        session.timeout_ms = 2000
+        if not forced:
+            if not (try _spi_asked(session, "IsEnabled")):
+                if not (try _spi_asked(session, "ScreenReaderEnabled")):
+                    ret ""
+                end
+            end
+        end
+        out := try session.Call(
+            "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", Vector {} as Vector<dbus.Value>
+        )
+        address := out.Len() == 1 and out.Get(0).sig == "s" ? str.Clone(out.Get(0).s) : ""
+        dbus.FreeValues(out)
+        ret address
+    end
+
+    func _spi_join(address: str) throw:
+        _spi_bus = try dbus.Open(address)
+        _spi_bus.timeout_ms = 2000
+        _spi_self = str.Clone(_spi_bus.unique_name)
+        _spi_tree = _ax_build()
+        _spi_announce(_spi_tree, false)
+        try _spi_bus.ExportTree("/org/a11y/atspi", _spi_call)
+        args := dbus.Values([_spi_ref(_spi_root_path())])
+        out := try _spi_bus.Call(
+            "org.a11y.atspi.Registry", _spi_root_path(), "org.a11y.atspi.Socket", "Embed", args
+        )
+        dbus.FreeValues(args)
+        if out.Len() == 1 and out.Get(0).items.Len() == 2:
+            _spi_up_name = str.Clone(out.Get(0).items.Get(0).s)
+            _spi_up_path = str.Clone(out.Get(0).items.Get(1).s)
+        end
+        dbus.FreeValues(out)
+    end
+
+    func _spi_start():
+        _spi_mode = -1
+        wish := os.Env("SALAM_A11Y")
+        forced := wish == "1"
+        refused := wish == "0"
+        mem.Free(wish as void*)
+        if refused or not _e.has_win or _e.win.IsHeadless():
+            ret
+        end
+        try:
+            address := try _spi_address(forced)
+            if address.Len() == 0:
+                ret
+            end
+            try _spi_join(address)
+            _sfree(address)
+            _spi_mode = 1
+        catch e:
+            e.Release()
+            _spi_bus.Close()
+        end
+    end
+
+    func _spi_stop():
+        if _spi_mode != 1:
+            ret
+        end
+        _spi_mode = -1
+        _spi_bus.Close()
+        mut it := _spi_heard.Iter()
+        until it.HasNext():
+            said := it.Value()
+            _sfree(said)
+            it.Next()
+        end
+        _spi_heard.Free()
+        _ax_free(_spi_tree)
+        _spi_tree = Vector {} as Vector<_AxNode>
+    end
+
+    func _spi_serve() throw:
+        limit := time.MonoMillis() + (40 as i64)
+        mut wait := 0
+        until true:
+            before := _spi_served
+            mut m := try _spi_bus.Next(wait)
+            if m.kind != dbus.MessageKind.Invalid:
+                dbus.FreeMessage(m)
+            else _spi_served == before:
+                break
+            end
+            if time.MonoMillis() >= limit:
+                break
+            end
+            wait = 3
+        end
+    end
+
+    func _spi_slide(t: _SpiTodo):
+        node := _spi_control(t.id)
+        if node < 0:
+            ret
+        end
+        mut now := _control_value(node).ToFloat()
+        up := t.number > now
+        repeat 10000:
+            if now == t.number or (up and now > t.number) or (not up and now < t.number):
+                break
+            end
+            if not _ax_action(t.id, up ? "increase" : "decrease", ""):
+                break
+            end
+            next := _control_value(node).ToFloat()
+            if next == now:
+                break
+            end
+            now = next
+        end
+    end
+
+    func _spi_perform(): bool:
+        if _spi_todo.Len() == 0:
+            ret false
+        end
+        mut todo := _spi_todo
+        _spi_todo = Vector {} as Vector<_SpiTodo>
+        each t in todo:
+            if t.action == "value":
+                _spi_slide(t)
+            else:
+                _done := _ax_action(t.id, t.action, t.text)
+            end
+            _frame_update()
+            _sfree(t.action)
+            _sfree(t.text)
+        end
+        todo.Free()
+        ret true
+    end
+
+    func _spi_pump(changed: bool):
+        if _spi_mode == 0:
+            _spi_start()
+        end
+        if _spi_mode != 1:
+            ret
+        end
+        if changed:
+            _spi_refresh()
+        end
+        _spi_window_state()
+        try:
+            try _spi_serve()
+        catch e:
+            e.Release()
+            _spi_stop()
+            ret
+        end
+        if _spi_perform():
+            _spi_refresh()
+        end
+    end
+
+    func _spi_wait(ms: int): int:
+        if _spi_mode != 1:
+            ret ms
+        end
+        ret ms >= 0 and ms < 30 ? ms : 30
+    end
+end

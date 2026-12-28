@@ -529,6 +529,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The C backend builds a program whose own file is named like a standard package it loads, such as `map.salam` or `thread.salam` with `import collections`. It stopped with "package name is claimed by two different files" (#6898).
 - Web Bluetooth backend of `device.ble`: a program that uses only `device.ble` now receives its notifications and is redrawn on changes, a connect that is cancelled or times out no longer leaves the link open, notifications that arrive during a read are delivered, and a read or write cut off by a disconnect reports `Failed` while the last value stays readable, as on Linux.
 - `salam format` no longer under-indents the rest of a lambda argument after the `else:` arm of a `switch` or `match` inside it.
 - JavaScript builds: pointer arithmetic written through an integer, `((p as i64) + offset) as T*`, works for number pointers as it already did for bytes, so `image.ResizeArea` no longer crashes, and `(p as i64) == 0` is now true for a null pointer. A pointer sum cast to a type with no JavaScript view (a struct, `usize`, another pointer) is reported as a build warning and throws if it runs. Arithmetic on an address that cannot be turned into a pointer and an offset, such as `(p as i64) % 8`, fails the build instead of the running program. An address first stored in a variable and used in arithmetic later still fails at runtime (Part of #6911).

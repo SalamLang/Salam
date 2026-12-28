@@ -26,7 +26,20 @@ build_once() {
         --no-color --log-level=error --lang="$lang" "$@") >"$buildlog" 2>&1
 }
 
+want=$(tr -d '\r' <"$exp")
 build_once "$@"
+case "$want" in
+"build error: "*)
+    if [ ! -s "$bundle" ] && grep -qF -- "${want#build error: }" "$buildlog"; then
+        echo "PASS $label"
+    else
+        echo "FAIL $label (want $want)"
+        sed 's/^/  /' "$buildlog" 2>/dev/null | head -20
+    fi
+    rm -rf "$jobdir"
+    exit 0
+    ;;
+esac
 _btry=1
 while [ ! -s "$bundle" ] && [ "$_btry" -le 3 ]; do
     sleep "$_btry"
@@ -40,7 +53,6 @@ if [ ! -s "$bundle" ]; then
     exit 0
 fi
 
-want=$(tr -d '\r' <"$exp")
 got=$(node "$RUNNER" "$bundle" 2>&1 | tr -d '\r' | sed -E 's|(<meta name="generator" content="Salam/)[^"]*"|\1VERSION"|g')
 if [ "$got" = "$want" ]; then
     echo "PASS $label"

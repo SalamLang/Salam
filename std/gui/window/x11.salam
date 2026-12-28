@@ -1422,6 +1422,111 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not SALAM_BACKEND_WAYLAND:
         ret dark ? ColorScheme.Dark : ColorScheme.Light
     end
 
+    func _xs_u(data: u8*, at: int, bytes: int, big: bool): int:
+        mut value := 0
+        repeat bytes in i:
+            shift := (big ? bytes - 1 - i : i) * 8
+            value |= (data[at + i] as int) << shift
+        end
+        ret value
+    end
+
+    func _xs_named(data: u8*, at: int, length: int, name: str): bool:
+        if name.Len() != length:
+            ret false
+        end
+        want := (name as void*) as u8*
+        repeat length in i:
+            if data[at + i] != want[i]:
+                ret false
+            end
+        end
+        ret true
+    end
+
+    // _xs_int reads one integer of an XSETTINGS block, or returns 'missing'.
+    func _xs_int(data: u8*, size_: int, name: str, missing: int): int:
+        if size_ < 12:
+            ret missing
+        end
+        big := data[0] != (0 as u8)
+        count := _xs_u(data, 8, 4, big)
+        mut at := 12
+        repeat count:
+            if at + 4 > size_:
+                break
+            end
+            kind := data[at] as int
+            length := _xs_u(data, at + 2, 2, big)
+            start := at + 4
+            at = start + ((length + 3) / 4) * 4 + 4
+            if at + 4 > size_:
+                break
+            end
+            if kind == 0:
+                if _xs_named(data, start, length, name):
+                    ret _xs_u(data, at, 4, big)
+                end
+                at += 4
+            else kind == 1:
+                text := _xs_u(data, at, 4, big)
+                if text < 0 or text > size_:
+                    break
+                end
+                at += 4 + ((text + 3) / 4) * 4
+            else kind == 2:
+                at += 8
+            else:
+                break
+            end
+        end
+        ret missing
+    end
+
+    // _nat_reduced_motion reads the GTK animation setting that the desktop
+    // publishes, which is what browsers on X11 follow.
+    func _nat_reduced_motion(): bool:
+        selection := _x_atom("_XSETTINGS_S" + XDefaultScreen(_xd))
+        owner := XGetSelectionOwner(_xd, selection)
+        if owner == (0 as usize):
+            ret false
+        end
+        property := _x_atom("_XSETTINGS_SETTINGS")
+        holder := mem.AllocateZeroed(64 as u64)
+        defer mem.Free(holder)
+        format := ((holder as i64) + (8 as i64)) as void*
+        count := ((holder as i64) + (16 as i64)) as void*
+        after := ((holder as i64) + (24 as i64)) as void*
+        data := ((holder as i64) + (32 as i64)) as void*
+        if XGetWindowProperty(
+            _xd,
+            owner,
+            property,
+            0 as size,
+            65536 as size,
+            0,
+            property,
+            holder,
+            format,
+            count,
+            after,
+            data
+        ) != 0:
+            ret false
+        end
+        found := (data as void**)[0]
+        if found == null:
+            ret false
+        end
+        mut still := false
+        if _x_int(format, 0) == 8:
+            total := (count as usize*)[0] as int
+            still = _xs_int(found as u8*, total, "Gtk/EnableAnimations", 1) == 0
+        end
+        _f := XFree(found)
+        ret still
+    end
+
     func _nat_shown(id: int, x: int, y: int): u32:
         image := XGetImage(
             _xd, _x_wins[id].win, x, y, 1 as u32, 1 as u32, (0 as usize) - (1 as usize), 2

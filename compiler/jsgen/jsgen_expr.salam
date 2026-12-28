@@ -339,27 +339,124 @@ func jsg_template_text(b &: str.StringBuilder, s: str):
     end
 end
 
+func jsg_is_addr_cast(a &: at.Ast, id: int): bool:
+    if id == 0 or at.KindOf(a, id) != at.AST_CAST:
+        ret false
+    end
+    n := at.Get(a, id)
+    if n.a == 0 or not (cg_is_int_typestr(n.type_str) or jsg_wide_ts(n.type_str)):
+        ret false
+    end
+    sts := at.Get(a, n.a).type_str
+    ret str.EndsWith(sts, "*") and not str.StartsWith(sts, "func(")
+end
+
+func jsg_is_addr_math(a &: at.Ast, op: int, lhs: int, rhs: int): bool:
+    if op != tok.TK_PLUS and op != tok.TK_MINUS and op != tok.TK_STAR and op != tok.TK_SLASH and
+        op != tok.TK_PERCENT and op != tok.TK_AMP and op != tok.TK_PIPE and op != tok.TK_CARET and
+        op != tok.TK_SHL and op != tok.TK_SHR:
+        ret false
+    end
+    ret jsg_is_addr_cast(a, lhs) or jsg_is_addr_cast(a, rhs)
+end
+
+func jsg_addr_unsupported(a &: at.Ast, id: int): str:
+    n := at.Get(a, id)
+    file := n.src_file
+    mut start := 0
+    repeat str.Len(file) in i:
+        c := byte_at(file, i)
+        if c == 47 or c == 92:
+            start = i + 1
+        end
+    end
+    if start >= str.Len(file):
+        ret jsg_unsupported(k_jsg_addr_int)
+    end
+    ret jsg_unsupported(
+        k_jsg_addr_int + " at " + str.Substr(file, start, str.Len(file) - start) + ":" +
+            co.I64Toa(n.begin_line as i64)
+    )
+end
+
+func jsg_addr_terms(
+    a &: at.Ast, id: int, minus: bool, base &: int, bases &: int, offs &: Vector<int>,
+    negs &: Vector<bool>
+):
+    if jsg_is_addr_cast(a, id):
+        base = at.Get(a, id).a
+        bases += minus ? 2 : 1
+        ret
+    end
+    if at.KindOf(a, id) == at.AST_BINARY:
+        n := at.Get(a, id)
+        if n.op == tok.TK_PLUS or n.op == tok.TK_MINUS:
+            jsg_addr_terms(a, n.a, minus, base, bases, offs, negs)
+            jsg_addr_terms(a, n.b, n.op == tok.TK_MINUS ? not minus : minus, base, bases, offs, negs)
+            ret
+        end
+    end
+    offs.Push(id)
+    negs.Push(minus)
+end
+
 func jsg_ptr_add(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
     inner := at.Get(a, id).a
     if inner == 0 or at.KindOf(a, inner) != at.AST_BINARY:
         ret ""
     end
-    bn := at.Get(a, inner)
-    if bn.op != tok.TK_PLUS:
+    mut base := 0
+    mut bases := 0
+    mut offs := Vector {} as Vector<int>
+    mut negs := Vector {} as Vector<bool>
+    defer offs.Free()
+    defer negs.Free()
+    jsg_addr_terms(a, inner, false, base, bases, offs, negs)
+    if bases != 1:
         ret ""
     end
-    mut base := jsg_ptr_operand(a, bn.a)
-    mut off := bn.b
-    if base == 0:
-        base = jsg_ptr_operand(a, bn.b)
-        off = bn.a
+    mut off := str.NewBuilder()
+    repeat offs.Len() in i:
+        if i > 0:
+            str.BufAppend(off, negs.Get(i) ? " - " : " + ")
+        else negs.Get(i):
+            str.BufAppend(off, "-")
+        end
+        str.BufAppend(off, "__sal_hn(")
+        str.BufAppend(off, jsg_expr_p(g, s, a, offs.Get(i), 0))
+        str.BufAppend(off, ")")
     end
-    if base == 0:
+    if offs.Len() == 0:
+        str.BufAppend(off, "0")
+    end
+    out := "__sal_ptradd(" + jsg_expr_p(g, s, a, base, 0) + ", " + str.BufStr(off) + ")"
+    str.BufFree(off)
+    ret out
+end
+
+func jsg_addr_null_test(g &: Jg, s &: sm.Sema, a &: at.Ast, id: int): str:
+    n := at.Get(a, id)
+    if n.op != tok.TK_EQ and n.op != tok.TK_NE:
         ret ""
     end
-    ret "__sal_ptradd(" + jsg_expr_p(g, s, a, base, JSP_MEMBER) + ", " + jsg_num(
-        g, s, a, off, 0
-    ) + ")"
+    mut cast := n.a
+    mut zero := n.b
+    if not jsg_is_addr_cast(a, cast):
+        cast = n.b
+        zero = n.a
+    end
+    if not jsg_is_addr_cast(a, cast):
+        ret ""
+    end
+    if at.KindOf(a, zero) == at.AST_CAST:
+        zero = at.Get(a, zero).a
+    end
+    z := at.Get(a, zero)
+    if z.kind != at.AST_LITERAL or z.op != tok.TK_INT or z.value_int != 0:
+        ret ""
+    end
+    ptr := jsg_expr_p(g, s, a, at.Get(a, cast).a, JSP_UNARY)
+    ret (n.op == tok.TK_EQ ? "(!" : "(!!") + ptr + ")"
 end
 
 func jsg_zero(s &: sm.Sema, ts: str): str:

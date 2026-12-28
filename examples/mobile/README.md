@@ -15,6 +15,7 @@ single `page:` file next to a `salam.toml`.
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch, recording an MP4        | camera                                          |
 | [midi](midi/main.salam)               | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
+| [webview](webview/main.salam)         | a web page inside the app: change its address, loaded and error messages, back button          | none                                            |
 | [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
@@ -30,6 +31,7 @@ single `page:` file next to a `salam.toml`.
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
 | [cast](cast/main.salam)               | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
 | [widget](widget/main.salam)           | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
+| [track](track/main.salam)             | live track on a map with speed, heading and distance                                           | location                                        |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
 ([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a
@@ -84,9 +86,11 @@ salam build --platform=web main.salam --output=index.html
 | files       | Works as on a phone, on files kept in the browser.                                                               |
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
+| track       | Follows the position the browser gives. A computer usually has no speed or compass.                              |
 | camera      | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
 | scan        | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
+| bluetooth   | Scanning opens the browser's device chooser. Needs Web Bluetooth (Chrome, Edge).                                 |
 | nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
 | transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |

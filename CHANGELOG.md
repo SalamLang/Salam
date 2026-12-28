@@ -534,6 +534,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` and `salam build` use less memory on large programs: the ownership summaries keep the parent of each syntax node in a flat table in place of a hash map. Diagnostics do not change. Fixes the memory regression in #6940.
 - Native builds order `layer` across the whole page, as browsers do: an element with a layer is painted and clicked above the content that follows its parent, so a dropdown or a popover can float. Before, `layer` only ordered siblings. Part of #6872.
 - A `try:` block with `catch e:` parses inside a lambda argument; the call with `try` on the line above took the `catch` as its own default value and the build stopped with E400 (#6946).
 - `salam check --target=<triple>` on a page file checks it as a native build for that system, so errors in code compiled only there are reported; before, the target was ignored and the page was checked as a web page (#6928).

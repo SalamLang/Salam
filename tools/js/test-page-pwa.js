@@ -304,15 +304,19 @@ async function push(browser, site) {
         .map((n) => [n.title, n.body, n.tag, n.data.url].join(","))
         .sort();
     });
+  let seen = [];
+  const shown = async (count) => {
+    for (let i = 0; i < 50 && seen.length < count; i++) {
+      await page.waitForTimeout(100);
+      seen = await notices();
+    }
+  };
   await deliver(
     JSON.stringify({ title: "New", body: "Order", tag: "a", url: "./about" }),
   );
+  await shown(1);
   await deliver("plain words");
-  let seen = [];
-  for (let i = 0; i < 50 && seen.length < 2; i++) {
-    seen = await notices();
-    await page.waitForTimeout(100);
-  }
+  await shown(2);
   const app = seen.find((n) => n.includes("plain words")) || "";
   check(
     "a push message is shown",

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New package `device.pip` (Persian `دستگاه.قاب شناور`) moves an Android app into picture in picture, by a call or when the user leaves it. The manifest allows it only for apps that use the package. Built into an APK, not tried on a phone. Part of #5675.
 <<<<<<< HEAD
 
 - `net.sane` can use the scanners plugged into this machine: `OpenLocal` (`نشست محلی`) loads libsane and every other function of the package works on it, so USB scanners need no `saned`. Checked with the libsane test backend on Linux, not with a real scanner. Not available on Windows. Part of #5695.

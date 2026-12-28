@@ -303,6 +303,13 @@ The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
 manifests. There is no iOS half yet.
 [design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
 
+## Picture in picture
+
+`device.pip` moves the whole app into Android picture in picture (Android 8 or
+later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
+The manifest allows it only when the program uses the package. There is no iOS
+half yet, and it has not been tried on a phone.
+
 ## iOS
 
 ```

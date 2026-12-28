@@ -78,6 +78,8 @@ struct FmtCtx:
     pub block_line: Vector<int> = Vector {}
     pub blk_kind: Vector<int> = Vector {}
     pub blk_br: Vector<int> = Vector {}
+    pub br_blocks: Vector<int> = Vector {}
+    pub br_base: int = 0
     pub layout_break: bool = false
     pub plan: Vector<int> = Vector {}
     pub pl_stack: Vector<int> = Vector {}
@@ -391,6 +393,14 @@ func server_word(ts: tok.TokenStream, i: int): bool:
         ret false
     end
     ret tok.StreamAt(ts, i + 1).kind == tok.TK_KW_FUNC
+end
+
+func mut_modifier(ts: tok.TokenStream, i: int): bool:
+    if tok.StreamAt(ts, i).kind != tok.TK_KW_MUT or i + 1 >= tok.StreamCount(ts):
+        ret false
+    end
+    k := tok.StreamAt(ts, i + 1).kind
+    ret k == tok.TK_KW_FUNC or head_modifier(k) or server_word(ts, i + 1)
 end
 
 func block_runs_past_line(ts: tok.TokenStream, colon_idx: int): bool:
@@ -1098,7 +1108,53 @@ func block_catch(c &: FmtCtx, k: int): bool:
     ret k == tok.TK_KW_CATCH and c.bracket == 0 and c.stmt_head == tok.TK_EOF
 end
 
+func ends_line(ts: tok.TokenStream, i: int): bool:
+    line := tok.StreamAt(ts, i).end_line
+    mut j := i + 1
+    until j < tok.StreamCount(ts):
+        t := tok.StreamAt(ts, j)
+        if t.kind != tok.TK_STMT_END and t.kind != tok.TK_COMMENT_LINE and
+            t.kind != tok.TK_COMMENT_BLOCK:
+            ret t.begin_line > line
+        end
+        j++
+    end
+    ret false
+end
+
+func dedent_in_bracket(c &: FmtCtx, t: tok.Token):
+    if c.ml_top <= 0 or c.ml_top > FMT_MAX_BRACKET or c.br_base <= 0 or
+        c.br_blocks[c.ml_top - 1] >= c.br_base or (t.begin_line as int) <= c.prev_end_line:
+        ret
+    end
+    c.br_base--
+    if c.bracket_indent > 0:
+        c.bracket_indent--
+    end
+    c.stmt_cont = 0
+    c.item_cont = 0
+end
+
+func drop_bracket_blocks(c &: FmtCtx):
+    if c.ml_top <= 0 or c.ml_top > FMT_MAX_BRACKET:
+        ret
+    end
+    until c.br_base > c.br_blocks[c.ml_top - 1]:
+        c.br_base--
+        if c.bracket_indent > 0:
+            c.bracket_indent--
+        end
+    end
+end
+
 func step_dedent(c &: FmtCtx, out &: str.StringBuilder, t: tok.Token, k: int):
+    if c.bracket > 0 and (k == tok.TK_KW_END or k == tok.TK_KW_ELSE):
+        dedent_in_bracket(c, t)
+        ret
+    end
+    if is_close(k):
+        drop_bracket_blocks(c)
+    end
     if k == tok.TK_KW_ELSE and in_match_arms_now(c):
         ret
     end
@@ -1332,7 +1388,7 @@ func step_state_after(
     end
     if c.stmt_head == tok.TK_EOF and c.bracket == 0 and k != tok.TK_KW_END and k != tok.TK_COLON and
         k != tok.TK_COMMENT_LINE and k != tok.TK_COMMENT_BLOCK and not head_modifier(k) and
-        not static_word(ts, i) and not server_word(ts, i):
+        not static_word(ts, i) and not server_word(ts, i) and not mut_modifier(ts, i):
         c.stmt_head = k
     end
 
@@ -1377,6 +1433,10 @@ func step_state_after(
     end
     if k == tok.TK_COLON and c.bracket <= FMT_MAX_BRACKET and c.q_open[c.bracket] > 0:
         c.q_open[c.bracket] = c.q_open[c.bracket] - 1
+    else k == tok.TK_COLON and c.bracket > 0 and c.ml_top > 0 and c.ml_top <= FMT_MAX_BRACKET and
+        c.blk_br[c.ml_top - 1] != 0 and ends_line(ts, i):
+        c.br_base++
+        c.bracket_indent++
     else c.bracket == 0 and c.angle == 0 and k == tok.TK_COLON:
         mut opener := false
         was_match_subject := c.match_pending
@@ -1468,6 +1528,7 @@ func step_state_after(
                 c, ts, i, match_close(ts, i), c.bracket_indent
             )) ? 1 : 0
             c.blk_br[c.ml_top] = bracket_has_end(ts, i) ? 1 : 0
+            c.br_blocks[c.ml_top] = c.br_base
         end
         c.ml_top++
         c.bracket++
@@ -1891,6 +1952,7 @@ pub func Tokens(ts: tok.TokenStream, style: FmtStyle, out &: str.StringBuilder):
     defer c.block_line.Free()
     defer c.blk_kind.Free()
     defer c.blk_br.Free()
+    defer c.br_blocks.Free()
     defer c.plan.Free()
     defer c.pl_stack.Free()
     defer c.in_match_arms.Free()
@@ -1902,6 +1964,7 @@ pub func Tokens(ts: tok.TokenStream, style: FmtStyle, out &: str.StringBuilder):
         c.block_line.Push(0)
         c.blk_kind.Push(0)
         c.blk_br.Push(0)
+        c.br_blocks.Push(0)
         c.pl_stack.Push(0)
         c.in_match_arms.Push(0)
         c.q_open.Push(0)

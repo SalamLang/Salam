@@ -9,6 +9,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - The `web view` element (`نمایش وب`) works in Android apps: the same page source as on the web, shown by an `android.webkit.WebView` that follows the layout, scrolling and navigation, with no JavaScript bridge or file access. iOS and desktop show a placeholder that opens the address in the browser. Compiled into the app shell and checked headlessly, not run on a phone or an emulator (Part of #5696).
+- An Android plugin package can ship compiled vendor files: `libs/*.jar`, `libs/*.aar` and `jniLibs/<abi>/*.so` in its `android/` folder go into the APK. Checked by building an APK with one of each, not run on a phone. Part of #5685.
 - New package `device.agenda` (Persian `دستگاه.دفتر قرار`) lists calendars, reads the events of a range and adds, edits and deletes events, using the types of `encoding.ical`. On Android it uses the system calendar, on Linux `.ics` files. The Linux half has tests; the Android half is built into an APK and was not tried on a phone. Part of #5678.
 - `device.screen` (Persian `دستگاه.حفاظت تصویر`) has one screen capture API for every platform and now works in the browser: `Start`, `Capture`, `Screenshot`, `SaveScreenshot`, `Show`, `Record`, `Save`, `Stop`, `OnStop` and `LastError`. A browser asks the person what to share and can record it; Linux X11 starts at once and takes screenshots; other platforms return false with an error name. Earlier `device.screen` calls are unchanged. Checked in Chromium on a virtual X display and on X11; Firefox and Safari were not tried. Part of #5671.
 - `device.sound` reports sound devices being plugged in or pulled out with `OnDevicesChange` (`هنگام تغییر دستگاه‌ها`) on Linux and Windows, and returns false elsewhere. Checked on Linux with ALSA test configurations; not run on Windows (Part of #5662).
@@ -519,6 +520,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Native keyframe animations: a removed or hidden element no longer keeps an animation running, a hidden one starts over when shown as on the web, a `transition` on the same element no longer takes over a property the animation is setting, and starting an animation no longer leaks memory. The UI script command `busy` prints whether the window still wants frames.
+- `salam format` no longer collapses a `mut func` method onto its header line and shifts the rest of the struct left. `std/os/desktop/appearance`, `std/os/desktop/capabilities` and `std/os/updater`, which had been formatted that way, are repaired (#6914).
+- `salam format` indents the body of a multi-line lambda, and the blocks in it, when the lambda is an argument inside parentheses; all of it used to sit at the level of the argument (#6915).
 - Native pages: an element with a `transition` no longer loses its text when the transition changes something that affects layout, and the list of a native `select` in a dark page now has a background its text can be read on. Part of #6872.
 - A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.

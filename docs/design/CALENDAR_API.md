@@ -84,10 +84,10 @@ Rules:
 
 As in `DEVICE_APIS.md`: one string per list, `\x1f` between fields and `\x1e`
 between records, host memory freed by the Salam side. Event record fields, in
-order: uid, source, summary, description, location, start (unix seconds UTC),
-end, all_day (0 or 1), zone, rrule, exdates (comma list of unix seconds),
+order: uid, source, summary, description, location, start (Unix seconds UTC),
+end, all_day (0 or 1), zone, rrule, exdates (comma list of Unix seconds),
 alarm_minutes. Strings carry no separators; the host replaces them with a
-space. Times cross as unix seconds so the host needs no date parsing; the
+space. Times cross as Unix seconds so the host needs no date parsing; the
 Salam side builds `ical.Time` with `ical.FromUnix` and `ical.ToZone`.
 
 Event kind block for the change hook: 290 to 299 (take the next free block of

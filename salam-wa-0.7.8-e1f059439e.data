@@ -295203,6 +295203,9 @@ end
 func _paint_children(cv &: paint.Canvas, node: int):
 mut ord := _kid_order(node)
 each k in ord:
+if _e.layered and _e.fid[k] >= 0 and _e.cs[k].layer != 0:
+continue
+end
 ri := _e.node_run[k]
 if ri >= 0 and not _e.runs[ri].control:
 f := _e.runs[ri]
@@ -295243,7 +295246,19 @@ if cri >= 0 and _e.runs[cri].control and _e.runs[cri].has_lay:
 _paint_run(cv, cri)
 end
 _paint_marker(cv, node, b, s, u)
+mut over := _layered_of(node)
+each k in over:
+if _e.cs[k].layer < 0:
+_paint_hoisted(cv, node, k)
+end
+end
 _paint_children(cv, node)
+each k in over:
+if _e.cs[k].layer > 0:
+_paint_hoisted(cv, node, k)
+end
+end
+over.Free()
 repeat n:
 _px_pop_clip(cv)
 end
@@ -295306,7 +295321,12 @@ _px_begin_layer(cv, lrect)
 end
 end
 if nd.k == _K_DIALOG:
-_px_fill_rect(cv, _rect(0.0, 0.0, _e.width, _e.height), paint.Color { r = 0, g = 0, b = 0, a = 110 })
+_px_fill_rect(cv, _rect(0.0, 0.0, _e.width, _e.height), paint.Color {
+r = 0,
+g = 0,
+b = 0,
+a = 110
+})
 end
 _px_node(node, b)
 mut own := [0.0, 0.0, 0.0, 0.0]
@@ -295357,6 +295377,7 @@ a = 255
 })
 end
 if _e.dom.nodes.Len() > 0 and _e.boxes.Len() > 0:
+_find_layers()
 _paint_node(cv, 0)
 if not _px_on:
 _paint_popup(cv)
@@ -297525,40 +297546,6 @@ n = p
 end
 ret n == 0
 end
-func _paint_before(a: int, b: int): bool:
-if a == b:
-ret false
-end
-mut x := a
-mut y := b
-mut da := _depth(a)
-mut db := _depth(b)
-until da > db:
-x = _e.dom.nodes[x].parent
-da--
-end
-if x == b:
-ret false
-end
-until db > da:
-y = _e.dom.nodes[y].parent
-db--
-end
-if y == a:
-ret true
-end
-until _e.dom.nodes[x].parent != _e.dom.nodes[y].parent and _e.dom.nodes[x].parent >= 0 and _e.dom.nodes[y].parent >= 0:
-x = _e.dom.nodes[x].parent
-y = _e.dom.nodes[y].parent
-end
-la := _e.cs[x].layer
-lb := _e.cs[y].layer
-if la != lb:
-ret la < lb
-end
-p := _e.dom.nodes[x].parent
-ret _kid_pos(p, x) < _kid_pos(p, y)
-end
 func _inside(b: _Box, x: f64, y: f64): bool:
 ret b.shown and x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h and x >= b.clip_x0 and x < b.clip_x1 and y >= b.clip_y0 and y < b.clip_y1
 end
@@ -298964,7 +298951,9 @@ ret str.Clone(_clip_text)
 end
 func _fill(text: str, config: int):
 f := _e.focus
-if f < 0 or not _is_text_input(f) or _has_attr(_e.dom, f, "readonly") or _is_disabled(f) or _ime_config(f) != config:
+if f < 0 or not _is_text_input(f) or _has_attr(
+_e.dom, f, "readonly"
+) or _is_disabled(f) or _ime_config(f) != config:
 ret
 end
 mut c := _e.ctl.Ref(f)
@@ -303182,7 +303171,13 @@ func _px_add(op: PaintOp):
 _px_ops.Push(op)
 end
 func _px_rectop(kind: int, r: paint.Rect): PaintOp:
-ret PaintOp { kind = kind, x = r.x, y = r.y, w = r.width, h = r.height }
+ret PaintOp {
+kind = kind,
+x = r.x,
+y = r.y,
+w = r.width,
+h = r.height
+}
 end
 func _px_fill_rect(cv &: paint.Canvas, r: paint.Rect, c: paint.Color):
 if not _px_on:
@@ -303460,7 +303455,13 @@ func _px_link(node: int, x: f64, y: f64, w: f64, h: f64):
 if not _px_on or node < 0:
 ret
 end
-mut op := PaintOp { kind = OpLink, x = x, y = y, w = w, h = h }
+mut op := PaintOp {
+kind = OpLink,
+x = x,
+y = y,
+w = w,
+h = h
+}
 op.text = str.Clone(_attr(_e.dom, node, "href"))
 _px_add(op)
 end
@@ -303526,7 +303527,12 @@ font := typeset.FaceFont(_fc, gr.face)
 if not typeset.FontValid(font) or col.a <= 0:
 ret
 end
-mut op := PaintOp { kind = OpGlyphs, color = col, font = font, size = gr.size }
+mut op := PaintOp {
+kind = OpGlyphs,
+color = col,
+font = font,
+size = gr.size
+}
 op.ids = Vector {} as Vector<int>
 op.xs = Vector {} as Vector<f64>
 op.ys = Vector {} as Vector<f64>
@@ -303610,6 +303616,7 @@ _px_ops = Vector {} as Vector<PaintOp>
 _px_on = true
 mut dummy := paint.Canvas {}
 if _e.dom.nodes.Len() > 0 and _e.boxes.Len() > 0:
+_find_layers()
 _paint_node(dummy, 0)
 end
 _px_on = false
@@ -307261,6 +307268,169 @@ _loose_at = 512
 end
 end
 package ui
+import gui.style
+import gui.paint
+func _makes_context(node: int): bool:
+if _e.dom.nodes[node].parent < 0:
+ret true
+end
+s := _e.cs.Ref(node)
+if s.layer != 0 or s.opacity < 1.0 or s.blend != style.KW_NORMAL or _xf_has(node):
+ret true
+end
+if s.position == style.KW_FIXED or s.position == style.KW_STICKY:
+ret true
+end
+font := _e.us[node].font
+mut chain := _chain_of(_e.cs[node], font)
+mut back := _backdrop_chain_of(_e.cs[node], font)
+out := not chain.IsEmpty() or not back.IsEmpty()
+chain.Free()
+back.Free()
+ret out
+end
+func _find_layers():
+_e.layered = false
+repeat _e.dom.nodes.Len() in n:
+if n < _e.cs.Len() and _e.cs[n].layer != 0:
+_e.layered = true
+ret
+end
+end
+end
+func _gather_layers(node: int, out &: Vector<int>):
+each k in _e.dom.nodes[node].kids:
+if _e.fid[k] < 0 or not _e.boxes[k].shown:
+continue
+end
+if _e.cs[k].layer != 0:
+out.Push(k)
+else not _makes_context(k):
+_gather_layers(k, out)
+end
+end
+end
+func _layered_of(node: int): Vector<int>:
+mut out := Vector {} as Vector<int>
+if not _e.layered or not _makes_context(node):
+ret out
+end
+_gather_layers(node, out)
+repeat out.Len() in i:
+mut j := i
+until j > 0 and _e.cs[out[j - 1]].layer > _e.cs[out[j]].layer:
+t := out[j - 1]
+out[j - 1] = out[j]
+out[j] = t
+j--
+end
+end
+ret out
+end
+func _paint_hoisted(cv &: paint.Canvas, context: int, node: int):
+mut rects := Vector {} as Vector<paint.Rect>
+mut rads := Vector {} as Vector<paint.Radii>
+mut up := _e.dom.nodes[node].parent
+until up >= 0 and up != context:
+mut s := _e.cs[up]
+b := _e.boxes[up]
+font := _e.us[up].font
+g := _geo(s, font, b.w, b.h)
+_ := _clip_rect_of(up, b, g, s, _radii_of(g, b), rects, rads)
+up = _e.dom.nodes[up].parent
+end
+repeat rects.Len() in i:
+if _has_radius(rads[i]):
+_px_push_rounded_clip(cv, rects[i], rads[i])
+else:
+_px_push_clip(cv, rects[i])
+end
+end
+_paint_node(cv, node)
+repeat rects.Len():
+_px_pop_clip(cv)
+end
+rects.Free()
+rads.Free()
+end
+func _stack_chain(node: int): Vector<int>:
+mut out := Vector {} as Vector<int>
+out.Push(node)
+mut up := _e.dom.nodes[node].parent
+until up >= 0 and _e.dom.nodes[up].parent >= 0:
+if _makes_context(up):
+out.Push(up)
+end
+up = _e.dom.nodes[up].parent
+end
+ret out
+end
+func _tree_before(a: int, b: int): bool:
+mut x := a
+mut y := b
+mut da := 0
+mut db := 0
+mut n := a
+until n >= 0:
+n = _e.dom.nodes[n].parent
+da++
+end
+n = b
+until n >= 0:
+n = _e.dom.nodes[n].parent
+db++
+end
+until da > db:
+x = _e.dom.nodes[x].parent
+da--
+end
+if x == b:
+ret false
+end
+until db > da:
+y = _e.dom.nodes[y].parent
+db--
+end
+if y == a:
+ret true
+end
+until _e.dom.nodes[x].parent != _e.dom.nodes[y].parent and _e.dom.nodes[x].parent >= 0 and _e.dom.nodes[y].parent >= 0:
+x = _e.dom.nodes[x].parent
+y = _e.dom.nodes[y].parent
+end
+p := _e.dom.nodes[x].parent
+ret _kid_pos(p, x) < _kid_pos(p, y)
+end
+func _paint_before(a: int, b: int): bool:
+if a == b:
+ret false
+end
+mut ca := _stack_chain(a)
+mut cb := _stack_chain(b)
+defer ca.Free()
+defer cb.Free()
+mut i := ca.Len() - 1
+mut j := cb.Len() - 1
+until i >= 0 and j >= 0 and ca[i] == cb[j]:
+i--
+j--
+end
+if i < 0:
+ret true
+end
+if j < 0:
+ret false
+end
+x := ca[i]
+y := cb[j]
+la := _e.cs[x].layer
+lb := _e.cs[y].layer
+if la != lb:
+ret la < lb
+end
+ret _tree_before(x, y)
+end
+package ui
 import math
 import gui.device
 import gui.paint
@@ -308321,6 +308491,7 @@ pub boxes: Vector<_Box> = Vector {}
 pub xf: Vector<paint.Transform> = Vector {}
 pub xf_on: Vector<bool> = Vector {}
 pub xf_any: bool = false
+pub layered: bool = false
 pub tree: flow.Tree = flow.Tree {}
 pub has_tree: bool = false
 pub width: f64 = 1024.0
@@ -340533,8 +340704,8 @@ const ui__K_QR = 27;
 ui__K_FRAME24
 const ui__K_FRAME = 28;
 5
-ui__e2688
-let ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+ui__e2704
+let ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
 6
 ui__bd98
 let ui__bd = { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] };
@@ -340740,8 +340911,8 @@ let ui__kind_mk = [];
 ui__kind_minl24
 let ui__kind_minl = [];
 13
-ui__off_saved2696
-let ui__off_saved = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+ui__off_saved2712
+let ui__off_saved = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
 12
 ui__off_open26
 let ui__off_open = false;
@@ -341163,7 +341334,7 @@ let ui__wv_asked = false;
 ui__wv_traced27
 let ui__wv_traced = false;
 4
-102314
+103014
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -341219,9 +341390,9 @@ function __salz___Anim() {
     return { node: (-1), uid: 0, prop: 0, start: 0n, duration: 0, delay: 0, ease: { kind: 2, x1: 0, y1: 0, x2: 0, y2: 0, steps: 1, stiffness: 0, damping: 0 }, from: { items: [], starts: [] }, to: { items: [], starts: [] }, done: false };
 }
 15
-__salz___Engine2718
+__salz___Engine2734
 function __salz___Engine() {
-    return { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+    return { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
 }
 15
 __salz___AxNode379
@@ -342735,12 +342906,12 @@ function ui__page_setup(patches, view) {
     ui__e.view__set = true;
 }
 13
-ui__open_page3291
+ui__open_page3307
 function ui__open_page(patches, view, options) {
     options = __salc_ui_2eOptions_1301838436(options);
     if (ui__e.ready) {
         ui__free_engine();
-        ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+        ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
     }
     ui__e.width = options.width;
     ui__e.height = options.height;
@@ -342801,16 +342972,16 @@ function ui_RenderPage(patches, view, width, height) {
     return ui_RenderPageScaled(patches, view, width, height, 1);
 }
 19
-ui_RenderPageScaled4726
+ui_RenderPageScaled4742
 function ui_RenderPageScaled(patches, view, width, height, scale) {
     if (ui__e.ready && ui__sc_on) {
         return { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } };
     }
-    let saved = __salc_ui_2e__Engine_1502788789(ui__e);
+    let saved = __salc_ui_2e__Engine_1278888609(ui__e);
     let saved_patches = ui__patches;
     let saved_env_on = ui__env_on;
     let saved_env_fn = ui__env_fn;
-    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
     ui__e.width = Number(width);
     ui__e.height = Number(height);
     ui__e.scale = scale;
@@ -342820,23 +342991,23 @@ function ui_RenderPageScaled(patches, view, width, height, scale) {
     let out = __salc_paint_2eCanvas_1602673403(ui__e.canvas);
     ui__e.has__canvas = false;
     ui__free_engine();
-    ui__e = __salc_ui_2e__Engine_1502788789(saved);
+    ui__e = __salc_ui_2e__Engine_1278888609(saved);
     ui__patches = saved_patches;
     ui__env_on = saved_env_on;
     ui__env_fn = saved_env_fn;
     return out;
 }
 11
-ui_DumpPage3490
+ui_DumpPage3506
 function ui_DumpPage(patches, view, width, height) {
     if (ui__e.ready && ui__sc_on) {
         return "";
     }
-    let saved = __salc_ui_2e__Engine_1502788789(ui__e);
+    let saved = __salc_ui_2e__Engine_1278888609(ui__e);
     let saved_patches = ui__patches;
     let saved_env_on = ui__env_on;
     let saved_env_fn = ui__env_fn;
-    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
     ui__e.width = Number(width);
     ui__e.height = Number(height);
     ui__page_setup(patches, view);
@@ -342848,7 +343019,7 @@ function ui_DumpPage(patches, view, width, height) {
         ui__e.has__canvas = false;
     }
     ui__free_engine();
-    ui__e = __salc_ui_2e__Engine_1502788789(saved);
+    ui__e = __salc_ui_2e__Engine_1278888609(saved);
     ui__patches = saved_patches;
     ui__env_on = saved_env_on;
     ui__env_fn = saved_env_fn;
@@ -344900,11 +345071,14 @@ function ui__paint_box(cv, node, b, g, s, u, radii) {
     ui__paint_state_overlay(cv, node, b, radii);
 }
 18
-ui__paint_children772
+ui__paint_children922
 function ui__paint_children(cv, node) {
     let ord = ui__kid_order(node);
     for (let i = 0; i < __sal_len(ord); i = ((i + 1) | 0)) {
         let k = __sal_vget(ord, i);
+        if (ui__e.layered && ui__e.fid[__sal_vi(ui__e.fid, k)] >= 0 && ui__e.cs[__sal_vi(ui__e.cs, k)].layer !== 0) {
+            continue;
+        }
         let ri = ui__e.node__run[__sal_vi(ui__e.node__run, k)];
         if (ri >= 0 && !ui__e.runs[__sal_vi(ui__e.runs, ri)].control) {
             let f = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
@@ -344920,7 +345094,7 @@ function ui__paint_children(cv, node) {
     ord, undefined;
 }
 17
-ui__paint_content1193
+ui__paint_content1691
 function ui__paint_content(cv, node, b, g, s, u, radii) {
     b = __salc_ui_2e__Box_565749729(b);
     g = __salc_ui_2e__Geo_544899722(g);
@@ -344941,8 +345115,22 @@ function ui__paint_content(cv, node, b, g, s, u, radii) {
         ui__paint_run(cv, cri);
     }
     ui__paint_marker(cv, node, b, s, u);
+    let over = ui__layered_of(node);
+    for (let i = 0; i < __sal_len(over); i = ((i + 1) | 0)) {
+        let k = __sal_vget(over, i);
+        if (ui__e.cs[__sal_vi(ui__e.cs, k)].layer < 0) {
+            ui__paint_hoisted(cv, node, k);
+        }
+    }
     ui__paint_children(cv, node);
-    for (let i = 0; i < n; i++) {
+    for (let i2 = 0; i2 < __sal_len(over); i2 = ((i2 + 1) | 0)) {
+        let k = __sal_vget(over, i2);
+        if (ui__e.cs[__sal_vi(ui__e.cs, k)].layer > 0) {
+            ui__paint_hoisted(cv, node, k);
+        }
+    }
+    over, undefined;
+    for (let i3 = 0; i3 < n; i3++) {
         ui__px_pop_clip(cv);
     }
     rects, undefined;
@@ -345034,7 +345222,7 @@ function ui__paint_node(cv, node) {
     paint_FilterChain_Free(chain);
 }
 13
-ui__paint_all743
+ui__paint_all770
 function ui__paint_all(cv) {
     ui__ensure_gcache();
     if (ui__e.full) {
@@ -345048,6 +345236,7 @@ function ui__paint_all(cv) {
         (() => { const __a2 = ui__e.dark ? { r: 18, g: 18, b: 18, a: 255 } : { r: 255, g: 255, b: 255, a: 255 }; const __r4 = ui__px_clear(cv, __a2); return __r4; })();
     }
     if (__sal_len(ui__e.dom.nodes) > 0 && __sal_len(ui__e.boxes) > 0) {
+        ui__find_layers();
         ui__paint_node(cv, 0);
         if (!ui__px_on) {
             ui__paint_popup(cv);
@@ -347300,42 +347489,6 @@ function ui__live(node) {
         n = p;
     }
     return n === 0;
-}
-16
-ui__paint_before1173
-function ui__paint_before(a, b) {
-    if (a === b) {
-        return false;
-    }
-    let x = a;
-    let y = b;
-    let da = ui__depth(a);
-    let db = ui__depth(b);
-    while (da > db) {
-        x = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
-        da = __sal_o32(da - 1, 1);
-    }
-    if (x === b) {
-        return false;
-    }
-    while (db > da) {
-        y = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent;
-        db = __sal_o32(db - 1, 1);
-    }
-    if (y === a) {
-        return true;
-    }
-    while (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent !== ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent >= 0 && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent >= 0) {
-        x = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
-        y = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent;
-    }
-    let la = ui__e.cs[__sal_vi(ui__e.cs, x)].layer;
-    let lb = ui__e.cs[__sal_vi(ui__e.cs, y)].layer;
-    if (la !== lb) {
-        return la < lb;
-    }
-    let p = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
-    return ui__kid_pos(p, x) < ui__kid_pos(p, y);
 }
 10
 ui__inside225
@@ -352164,14 +352317,14 @@ function ui_AddFontDir(dir) {
     return n;
 }
 16
-ui_OffscreenOpen3175
+ui_OffscreenOpen3191
 function ui_OffscreenOpen(patches, view, width, height, scale) {
     if (ui__off_open || ui__e.ready && ui__sc_on) {
         return false;
     }
-    ui__off_saved = __salc_ui_2e__Engine_1502788789(ui__e);
+    ui__off_saved = __salc_ui_2e__Engine_1278888609(ui__e);
     ui__off_patches = ui__patches;
-    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
     ui__page_setup(patches, view);
     let nd = __salc_ui_2e__Dom_494499104(ui__build_view());
     ui__render_dom(nd, width, height, scale);
@@ -352222,7 +352375,7 @@ function ui_OffscreenClose() {
     }
     ui__off_open = false;
     ui__free_engine();
-    ui__e = __salc_ui_2e__Engine_1502788789(ui__off_saved);
+    ui__e = __salc_ui_2e__Engine_1278888609(ui__off_saved);
     ui__patches = ui__off_patches;
 }
 14
@@ -353889,7 +354042,7 @@ function ui__px_glyphs(l, gr, ox, oy, col) {
     ui__px_add(op);
 }
 17
-ui__px_record_dom3472
+ui__px_record_dom3499
 function ui__px_record_dom(nd, width, height) {
     nd = __salc_ui_2e__Dom_494499104(nd);
     ui__e.dom = __salc_ui_2e__Dom_494499104(nd);
@@ -353940,6 +354093,7 @@ function ui__px_record_dom(nd, width, height) {
     ui__px_on = true;
     let dummy = { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } };
     if (__sal_len(ui__e.dom.nodes) > 0 && __sal_len(ui__e.boxes) > 0) {
+        ui__find_layers();
         (() => { const __ref3 = [dummy]; const __r2 = ui__paint_node(__ref3, 0); dummy = __ref3[0]; return __r2; })();
     }
     ui__px_on = false;
@@ -353952,21 +354106,21 @@ function ui__px_record_dom(nd, width, height) {
     return out;
 }
 13
-ui_RecordPage3390
+ui_RecordPage3406
 function ui_RecordPage(patches, view, width, height) {
     if (ui__e.ready && ui__sc_on || ui__px_on) {
         return { ops: [], width: 0, height: 0, ok: false };
     }
-    let saved = __salc_ui_2e__Engine_1502788789(ui__e);
+    let saved = __salc_ui_2e__Engine_1278888609(ui__e);
     let saved_patches = ui__patches;
     let saved_env_on = ui__env_on;
     let saved_env_fn = ui__env_fn;
-    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+    ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
     ui__page_setup(patches, view);
     let nd = __salc_ui_2e__Dom_494499104(ui__build_view());
     let out = __salc_ui_2ePageRecord_121686576(ui__px_record_dom(nd, width, height));
     ui__free_engine();
-    ui__e = __salc_ui_2e__Engine_1502788789(saved);
+    ui__e = __salc_ui_2e__Engine_1278888609(saved);
     ui__patches = saved_patches;
     ui__env_on = saved_env_on;
     ui__env_fn = saved_env_fn;
@@ -354034,7 +354188,7 @@ function ui__env() {
     }
 }
 13
-ui__start_dom3925
+ui__start_dom3941
 function ui__start_dom(nd, o) {
     nd = __salc_ui_2e__Dom_494499104(nd);
     o = __salc_ui_2eOptions_1301838436(o);
@@ -354042,7 +354196,7 @@ function ui__start_dom(nd, o) {
         let view = ui__e.view;
         let had = ui__e.view__set;
         ui__free_engine();
-        ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
+        ui__e = { ready: false, dom: { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] }, ctl: [], interned: new Map(), cs: [], us: [], fid: [], flow__node: [], flow__run: [], node__run: [], in__run: [], runs: [], boxes: [], xf: [], xf__on: [], xf__any: false, layered: false, tree: { e: { nodes: [], free: [], roots: [], vw: -1, vh: -1, layout__calls: 0, measure__calls: 0 } }, has__tree: false, width: 1024, height: 768, scale: 1, dark: false, reduced: false, inset__t: 0, inset__r: 0, inset__b: 0, inset__l: 0, touch: false, ime__on: false, root__font: 16, recs: [], sink: [], sink__ok: false, ext: [], ext__ok: false, damage: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, full: true, hover: (-1), focus: (-1), active: (-1), capture: (-1), popup: (-1), popup__off: 0, last__click: (-1), anims: [], plays: [], view__set: false, view: (_b) => __sal_vclear(ui__bstack), win: { id: (-1) }, has__win: false, canvas: { pixels: null, width: 0, height: 0, stride: 0, owned: false, state: { clips: [], rclips: [], xforms: [], layers: [], ready: false, cx0: 0, cy0: 0, cx1: 0, cy1: 0, xa: 65536, xb: 0, xc: 0, xd: 65536, xe: 0, xf: 0, tpix: null, tox: 0, toy: 0, tw: 0, th: 0, tspx: 0, has__region: false, region: { n: 0, ax: 0, ay: 0, aw: 0, ah: 0, bx: 0, by: 0, bw: 0, bh: 0, qx: 0, qy: 0, qw: 0, qh: 0 }, ra: null, rb: null, rc: null, run__cap: 0, col: null, col__cap: 0, sh: null, lut: null, prof: null, prof__cap: 0, bands: null, band__cap: 0, cells: null, cell__cap: 0, heads: null, head__cap: 0, edges: null, edge__cap: 0, tmp: null, tmp__cap: 0, kind: 0, g__kind: 0, g__ox: 0n, g__oy: 0n, g__dx: 0n, g__dy: 0n, g__vx: 0n, g__vy: 0n, g__a0: 0, g__rep: false, g__lo: 0n, g__span: 0n, s__n: 0, s__px0: 0, s__pw: 0, s__sig: 0, s__inset: false, s__col: 0, s__lasty: (-2147483647), s__act: 0, s__inv: 0n, s__fa: 0, s__fb: 0, s__sum: 0, i__pix: null, i__spx: 0, i__w: 0, i__h: 0, i__ox: 0, i__oy: 0, i__op: 255, i__tile: false, i__affine: false, i__live: false, i__m: [], r__n: 0, r__cur: (-1), r__curx: 0, r__cury: 0, r__ymin: 0, r__ymax: 0, f__n: 0, rc__base: 0, masks: [], mk__base: 0, lxs: [], lxf: [], rg__x0: 0, rg__y0: 0, rg__x1: 0, rg__y1: 0 } }, has__canvas: false, frames: 0, handlers__run: 0, dirty__view: false, dirty__layout: false, dirty__style: false, dirty__place: false, dirty__dom: false, states__dirty: false, mx: 0, my: 0, drag__sel: false, order: [], quit: false, last__damage__n: 0, last__damage__area: 0, last__layout__calls: 0, last__layout__ms: 0, last__paint__ms: 0, last__style__ms: 0, timer__id: (-1), script: "", restyled: [], sync__stamp: 0, syncing: false, surfaces: [], players: [], frames__web: [] };
         __sal_vclear(ui__pen_steps);
         ui__e.view = view;
         ui__e.view__set = had;
@@ -357850,6 +358004,194 @@ function ui__loose_sweep() {
     }
 }
 17
+ui__makes_context1117
+function ui__makes_context(node) {
+    if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent < 0) {
+        return true;
+    }
+    let s = ui__e.cs[node];
+    if (__sal_obj(s).layer !== 0 || __sal_obj(s).opacity < 1 || __sal_obj(s).blend !== style_KW_NORMAL || ui__xf_has(node)) {
+        return true;
+    }
+    if (__sal_obj(s).position === style_KW_FIXED || __sal_obj(s).position === style_KW_STICKY) {
+        return true;
+    }
+    let font = ui__e.us[__sal_vi(ui__e.us, node)].font;
+    let chain = __salc_paint_2eFilterChain_552389837((() => { const __ref = [ui__e.cs[__sal_vi(ui__e.cs, node)]]; const __r = ui__chain_of(__ref, font); ui__e.cs[__sal_vi(ui__e.cs, node)] = __ref[0]; return __r; })());
+    let back = __salc_paint_2eFilterChain_552389837((() => { const __ref2 = [ui__e.cs[__sal_vi(ui__e.cs, node)]]; const __r2 = ui__backdrop_chain_of(__ref2, font); ui__e.cs[__sal_vi(ui__e.cs, node)] = __ref2[0]; return __r2; })());
+    let out = !paint_FilterChain_IsEmpty(chain) || !paint_FilterChain_IsEmpty(back);
+    paint_FilterChain_Free(chain);
+    paint_FilterChain_Free(back);
+    return out;
+}
+15
+ui__find_layers288
+function ui__find_layers() {
+    ui__e.layered = false;
+    for (let n = 0, count = __sal_len(ui__e.dom.nodes); n < count; n++) {
+        if (n < __sal_len(ui__e.cs) && ui__e.cs[__sal_vi(ui__e.cs, n)].layer !== 0) {
+            ui__e.layered = true;
+            return;
+        }
+    }
+}
+17
+ui__gather_layers526
+function ui__gather_layers(node, out) {
+    let i = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].kids;
+    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+        let k = __sal_vget(i, i2);
+        if (ui__e.fid[__sal_vi(ui__e.fid, k)] < 0 || !ui__e.boxes[__sal_vi(ui__e.boxes, k)].shown) {
+            continue;
+        }
+        if (ui__e.cs[__sal_vi(ui__e.cs, k)].layer !== 0) {
+            out[0].push(k);
+        } else if (!ui__makes_context(k)) {
+            ui__gather_layers(k, out);
+        }
+    }
+}
+14
+ui__layered_of740
+function ui__layered_of(node) {
+    let out = [];
+    if (!ui__e.layered || !ui__makes_context(node)) {
+        return out;
+    }
+    (() => { const __ref = [out]; const __r = ui__gather_layers(node, __ref); out = __ref[0]; return __r; })();
+    for (let i = 0, count = __sal_len(out); i < count; i++) {
+        let j = i;
+        while (j > 0 && ui__e.cs[__sal_vi(ui__e.cs, out[__sal_vi(out, __sal_o32(j - 1, 1))])].layer > ui__e.cs[__sal_vi(ui__e.cs, out[__sal_vi(out, j)])].layer) {
+            let t = out[__sal_vi(out, __sal_o32(j - 1, 1))];
+            out[__sal_vi(out, __sal_o32(j - 1, 1), 1)] = out[__sal_vi(out, j)];
+            out[__sal_vi(out, j, 1)] = t;
+            j = __sal_o32(j - 1, 1);
+        }
+    }
+    return out;
+}
+17
+ui__paint_hoisted1450
+function ui__paint_hoisted(cv, context, node) {
+    let rects = [];
+    let rads = [];
+    let up = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent;
+    while (up >= 0 && up !== context) {
+        let s = __salc_style_2eStyle_1807171233(ui__e.cs[__sal_vi(ui__e.cs, up)]);
+        let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, up)]);
+        let font = ui__e.us[__sal_vi(ui__e.us, up)].font;
+        let g = __salc_ui_2e__Geo_544899722((() => { const __ref = [s]; const __r = ui__geo(__ref, font, b.w, b.h); s = __ref[0]; return __r; })());
+        void ((() => { const __a = up; const __a2 = b; const __a3 = g; const __ref2 = [s]; const __a4 = ui__radii_of(g, b); const __ref3 = [rects]; const __ref4 = [rads]; const __r2 = ui__clip_rect_of(__a, __a2, __a3, __ref2, __a4, __ref3, __ref4); s = __ref2[0]; rects = __ref3[0]; rads = __ref4[0]; return __r2; })());
+        up = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, up)].parent;
+    }
+    for (let i = 0, count = __sal_len(rects); i < count; i++) {
+        if (ui__has_radius(rads[__sal_vi(rads, i)])) {
+            ui__px_push_rounded_clip(cv, rects[__sal_vi(rects, i)], rads[__sal_vi(rads, i)]);
+        } else {
+            ui__px_push_clip(cv, rects[__sal_vi(rects, i)]);
+        }
+    }
+    ui__paint_node(cv, node);
+    for (let i = 0, count2 = __sal_len(rects); i < count2; i++) {
+        ui__px_pop_clip(cv);
+    }
+    rects, undefined;
+    rads, undefined;
+}
+15
+ui__stack_chain390
+function ui__stack_chain(node) {
+    let out = [];
+    out.push(node);
+    let up = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent;
+    while (up >= 0 && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, up)].parent >= 0) {
+        if (ui__makes_context(up)) {
+            out.push(up);
+        }
+        up = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, up)].parent;
+    }
+    return out;
+}
+15
+ui__tree_before1224
+function ui__tree_before(a, b) {
+    let x = a;
+    let y = b;
+    let da = 0;
+    let db = 0;
+    let n = a;
+    while (n >= 0) {
+        n = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].parent;
+        da = __sal_o32(da + 1);
+    }
+    n = b;
+    while (n >= 0) {
+        n = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].parent;
+        db = __sal_o32(db + 1);
+    }
+    while (da > db) {
+        x = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
+        da = __sal_o32(da - 1, 1);
+    }
+    if (x === b) {
+        return false;
+    }
+    while (db > da) {
+        y = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent;
+        db = __sal_o32(db - 1, 1);
+    }
+    if (y === a) {
+        return true;
+    }
+    while (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent !== ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent >= 0 && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent >= 0) {
+        x = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
+        y = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, y)].parent;
+    }
+    let p = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, x)].parent;
+    return ui__kid_pos(p, x) < ui__kid_pos(p, y);
+}
+16
+ui__paint_before1045
+function ui__paint_before(a, b) {
+    if (a === b) {
+        return false;
+    }
+    let ca = ui__stack_chain(a);
+    let cb = ui__stack_chain(b);
+    let i = __sal_o32(__sal_len(ca) - 1, 1);
+    let j = __sal_o32(__sal_len(cb) - 1, 1);
+    while (i >= 0 && j >= 0 && ca[__sal_vi(ca, i)] === cb[__sal_vi(cb, j)]) {
+        i = __sal_o32(i - 1, 1);
+        j = __sal_o32(j - 1, 1);
+    }
+    if (i < 0) {
+        const __retv91 = true;
+        cb, undefined;
+        ca, undefined;
+        return __retv91;
+    }
+    if (j < 0) {
+        const __retv92 = false;
+        cb, undefined;
+        ca, undefined;
+        return __retv92;
+    }
+    let x = ca[__sal_vi(ca, i)];
+    let y = cb[__sal_vi(cb, j)];
+    let la = ui__e.cs[__sal_vi(ui__e.cs, x)].layer;
+    let lb = ui__e.cs[__sal_vi(ui__e.cs, y)].layer;
+    if (la !== lb) {
+        const __retv93 = la < lb;
+        cb, undefined;
+        ca, undefined;
+        return __retv93;
+    }
+    const __retv94 = ui__tree_before(x, y);
+    cb, undefined;
+    ca, undefined;
+    return __retv94;
+}
+17
 __salz_VideoFrame133
 function __salz_VideoFrame() {
     return { pixels: null, width: 0, height: 0, stride: 0, format: 0, rotation: 0, mirror: false };
@@ -357995,32 +358337,32 @@ function ui__sf_fill(f, stride, turn, out) {
     let base = 0;
     let dx = 1;
     let dy = w;
-    __swend91: {
-        let __swsubj91 = turn;
-        if ((__swsubj91 === (90))) {
+    __swend95: {
+        let __swsubj95 = turn;
+        if ((__swsubj95 === (90))) {
             base = f.mirror ? 0 : __sal_o32(h - 1, 1);
             dx = h;
             dy = f.mirror ? 1 : (-1);
-            break __swend91;
+            break __swend95;
         }
-        if ((__swsubj91 === (180))) {
+        if ((__swsubj95 === (180))) {
             base = f.mirror ? __sal_o32(__sal_o32(h - 1, 1) * w, 2) : __sal_o32(__sal_o32(w * h, 2) - 1, 1);
             dx = f.mirror ? 1 : (-1);
             dy = __sal_o32(-w, 3);
-            break __swend91;
+            break __swend95;
         }
-        if ((__swsubj91 === (270))) {
+        if ((__swsubj95 === (270))) {
             base = f.mirror ? __sal_o32(__sal_o32(w * h, 2) - 1, 1) : __sal_o32(__sal_o32(w - 1, 1) * h, 2);
             dx = __sal_o32(-h, 3);
             dy = f.mirror ? (-1) : 1;
-            break __swend91;
+            break __swend95;
         }
         if (true) {
             if (f.mirror) {
                 base = __sal_o32(w - 1, 1);
                 dx = (-1);
             }
-            break __swend91;
+            break __swend95;
         }
     }
     if (f.format === 1) {
@@ -358318,18 +358660,18 @@ ui__touch_event5145
 function ui__touch_event(ev) {
     ev = __salc_window_2eEvent_570611292(ev);
     let now = window_Clock();
-    __swend92: {
-        let __swsubj92 = ev.kind;
-        if ((__swsubj92 === (9))) {
+    __swend96: {
+        let __swsubj96 = ev.kind;
+        if ((__swsubj96 === (9))) {
             ui__touch_cancel(ev.pointer);
-            break __swend92;
+            break __swend96;
         }
-        if ((__swsubj92 === (10))) {
+        if ((__swsubj96 === (10))) {
             if (ui__tid >= 0) {
                 if (!ui__tpinch && ev.pointer !== ui__tid) {
                     ui__pinch_start(ev);
                 }
-                break __swend92;
+                break __swend96;
             }
             ui__touch_reset();
             ui__tid = ev.pointer;
@@ -358346,18 +358688,18 @@ function ui__touch_event(ev) {
                     ui__sh_drag_start(hh);
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend92;
+                    break __swend96;
                 }
                 if (bb >= 0) {
                     ui__sh_btn = bb;
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend92;
+                    break __swend96;
                 }
                 if (ui__sh_in_selection(ev.x, ev.y)) {
                     ui__sh_tap = true;
                     ui__e.capture = (-2);
-                    break __swend92;
+                    break __swend96;
                 }
             }
             ui__sh_hide();
@@ -358365,24 +358707,24 @@ function ui__touch_event(ev) {
             ui__sh_touch = true;
             ui__pointer_down(ev.x, ev.y, 0, ev.clicks, ev.modifiers);
             ui__sh_touch = false;
-            break __swend92;
+            break __swend96;
         }
-        if ((__swsubj92 === (7))) {
+        if ((__swsubj96 === (7))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_move(ev);
                 }
-                break __swend92;
+                break __swend96;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend92;
+                break __swend96;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag_to(ev.x, ev.y);
-                break __swend92;
+                break __swend96;
             }
             if (ui__sh_btn >= 0) {
-                break __swend92;
+                break __swend96;
             }
             let dx = ev.x - ui__tx;
             let dy = ev.y - ui__ty;
@@ -358408,24 +358750,24 @@ function ui__touch_event(ev) {
             ui__tx = ev.x;
             ui__ty = ev.y;
             ui__ttm = now;
-            break __swend92;
+            break __swend96;
         }
-        if ((__swsubj92 === (11))) {
+        if ((__swsubj96 === (11))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_end();
                 }
-                break __swend92;
+                break __swend96;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend92;
+                break __swend96;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag = 0;
                 ui__sh_tb = ui__sh_back;
                 ui__e.full = true;
                 ui__touch_reset();
-                break __swend92;
+                break __swend96;
             }
             if (ui__sh_btn >= 0) {
                 let id = ui__sh_bar_hit(ev.x, ev.y);
@@ -358435,7 +358777,7 @@ function ui__touch_event(ev) {
                     ui__sh_do(id);
                 }
                 ui__touch_reset();
-                break __swend92;
+                break __swend96;
             }
             let wasdrag = ui__tdrag;
             if (wasdrag) {
@@ -358449,7 +358791,7 @@ function ui__touch_event(ev) {
                     ui__tfling = true;
                     ui__tft = now;
                     ui__touch_release_hover();
-                    break __swend92;
+                    break __swend96;
                 }
             } else {
                 if (ui__sh_tap && !ui__tlong) {
@@ -358460,10 +358802,10 @@ function ui__touch_event(ev) {
             ui__sh_tap = false;
             ui__touch_release_hover();
             ui__touch_reset();
-            break __swend92;
+            break __swend96;
         }
         if (true) {
-            break __swend92;
+            break __swend96;
         }
     }
 }
@@ -358546,159 +358888,159 @@ function ui__web_name(el) {
 12
 ui__web_kind4435
 function ui__web_kind(tag) {
-    __swend93: {
-        let __swsubj93 = tag;
-        if ((__swsubj93 === ("body"))) {
+    __swend97: {
+        let __swsubj97 = tag;
+        if ((__swsubj97 === ("body"))) {
             return "page";
         }
-        if ((__swsubj93 === ("div"))) {
+        if ((__swsubj97 === ("div"))) {
             return "box";
         }
-        if ((__swsubj93 === ("h1")) || (__swsubj93 === ("h2")) || (__swsubj93 === ("h3")) || (__swsubj93 === ("h4")) || (__swsubj93 === ("h5")) || (__swsubj93 === ("h6"))) {
+        if ((__swsubj97 === ("h1")) || (__swsubj97 === ("h2")) || (__swsubj97 === ("h3")) || (__swsubj97 === ("h4")) || (__swsubj97 === ("h5")) || (__swsubj97 === ("h6"))) {
             return "heading";
         }
-        if ((__swsubj93 === ("p"))) {
+        if ((__swsubj97 === ("p"))) {
             return "paragraph";
         }
-        if ((__swsubj93 === ("a"))) {
+        if ((__swsubj97 === ("a"))) {
             return "link";
         }
-        if ((__swsubj93 === ("b"))) {
+        if ((__swsubj97 === ("b"))) {
             return "bold";
         }
-        if ((__swsubj93 === ("i"))) {
+        if ((__swsubj97 === ("i"))) {
             return "italic";
         }
-        if ((__swsubj93 === ("em"))) {
+        if ((__swsubj97 === ("em"))) {
             return "emphasis";
         }
-        if ((__swsubj93 === ("var"))) {
+        if ((__swsubj97 === ("var"))) {
             return "variable";
         }
-        if ((__swsubj93 === ("dfn"))) {
+        if ((__swsubj97 === ("dfn"))) {
             return "definition";
         }
-        if ((__swsubj93 === ("kbd"))) {
+        if ((__swsubj97 === ("kbd"))) {
             return "keyboard";
         }
-        if ((__swsubj93 === ("samp"))) {
+        if ((__swsubj97 === ("samp"))) {
             return "sample";
         }
-        if ((__swsubj93 === ("sub"))) {
+        if ((__swsubj97 === ("sub"))) {
             return "subscript";
         }
-        if ((__swsubj93 === ("sup"))) {
+        if ((__swsubj97 === ("sup"))) {
             return "superscript";
         }
-        if ((__swsubj93 === ("del"))) {
+        if ((__swsubj97 === ("del"))) {
             return "deleted";
         }
-        if ((__swsubj93 === ("s"))) {
+        if ((__swsubj97 === ("s"))) {
             return "strikethrough";
         }
-        if ((__swsubj93 === ("ins"))) {
+        if ((__swsubj97 === ("ins"))) {
             return "inserted";
         }
-        if ((__swsubj93 === ("u"))) {
+        if ((__swsubj97 === ("u"))) {
             return "underline";
         }
-        if ((__swsubj93 === ("abbr"))) {
+        if ((__swsubj97 === ("abbr"))) {
             return "abbreviation";
         }
-        if ((__swsubj93 === ("bdi"))) {
+        if ((__swsubj97 === ("bdi"))) {
             return "isolate";
         }
-        if ((__swsubj93 === ("bdo"))) {
+        if ((__swsubj97 === ("bdo"))) {
             return "direction override";
         }
-        if ((__swsubj93 === ("q"))) {
+        if ((__swsubj97 === ("q"))) {
             return "quote";
         }
-        if ((__swsubj93 === ("br"))) {
+        if ((__swsubj97 === ("br"))) {
             return "break";
         }
-        if ((__swsubj93 === ("wbr"))) {
+        if ((__swsubj97 === ("wbr"))) {
             return "word break";
         }
-        if ((__swsubj93 === ("textarea"))) {
+        if ((__swsubj97 === ("textarea"))) {
             return "input";
         }
-        if ((__swsubj93 === ("optgroup"))) {
+        if ((__swsubj97 === ("optgroup"))) {
             return "option group";
         }
-        if ((__swsubj93 === ("datalist"))) {
+        if ((__swsubj97 === ("datalist"))) {
             return "data list";
         }
-        if ((__swsubj93 === ("img"))) {
+        if ((__swsubj97 === ("img"))) {
             return "image";
         }
-        if ((__swsubj93 === ("map"))) {
+        if ((__swsubj97 === ("map"))) {
             return "image map";
         }
-        if ((__swsubj93 === ("fieldset"))) {
+        if ((__swsubj97 === ("fieldset"))) {
             return "field set";
         }
-        if ((__swsubj93 === ("li"))) {
+        if ((__swsubj97 === ("li"))) {
             return "item";
         }
-        if ((__swsubj93 === ("ul"))) {
+        if ((__swsubj97 === ("ul"))) {
             return "list";
         }
-        if ((__swsubj93 === ("ol"))) {
+        if ((__swsubj97 === ("ol"))) {
             return "ordered list";
         }
-        if ((__swsubj93 === ("dl"))) {
+        if ((__swsubj97 === ("dl"))) {
             return "description list";
         }
-        if ((__swsubj93 === ("dt"))) {
+        if ((__swsubj97 === ("dt"))) {
             return "term";
         }
-        if ((__swsubj93 === ("dd"))) {
+        if ((__swsubj97 === ("dd"))) {
             return "description";
         }
-        if ((__swsubj93 === ("thead"))) {
+        if ((__swsubj97 === ("thead"))) {
             return "table header";
         }
-        if ((__swsubj93 === ("tbody"))) {
+        if ((__swsubj97 === ("tbody"))) {
             return "table body";
         }
-        if ((__swsubj93 === ("tfoot"))) {
+        if ((__swsubj97 === ("tfoot"))) {
             return "table footer";
         }
-        if ((__swsubj93 === ("tr"))) {
+        if ((__swsubj97 === ("tr"))) {
             return "row";
         }
-        if ((__swsubj93 === ("td"))) {
+        if ((__swsubj97 === ("td"))) {
             return "column";
         }
-        if ((__swsubj93 === ("th"))) {
+        if ((__swsubj97 === ("th"))) {
             return "header column";
         }
-        if ((__swsubj93 === ("colgroup"))) {
+        if ((__swsubj97 === ("colgroup"))) {
             return "column group";
         }
-        if ((__swsubj93 === ("col"))) {
+        if ((__swsubj97 === ("col"))) {
             return "column definition";
         }
-        if ((__swsubj93 === ("hgroup"))) {
+        if ((__swsubj97 === ("hgroup"))) {
             return "heading group";
         }
-        if ((__swsubj93 === ("blockquote"))) {
+        if ((__swsubj97 === ("blockquote"))) {
             return "block quote";
         }
-        if ((__swsubj93 === ("pre"))) {
+        if ((__swsubj97 === ("pre"))) {
             return "preformatted";
         }
-        if ((__swsubj93 === ("figcaption"))) {
+        if ((__swsubj97 === ("figcaption"))) {
             return "figure caption";
         }
-        if ((__swsubj93 === ("hr"))) {
+        if ((__swsubj97 === ("hr"))) {
             return "line";
         }
-        if ((__swsubj93 === ("rt"))) {
+        if ((__swsubj97 === ("rt"))) {
             return "ruby text";
         }
-        if ((__swsubj93 === ("rp"))) {
+        if ((__swsubj97 === ("rp"))) {
             return "ruby parenthesis";
         }
     }
@@ -360092,9 +360434,9 @@ function __salc_paint_2eCanvas_1602673403(o) {
     return { pixels: o.pixels, width: o.width, height: o.height, stride: o.stride, owned: o.owned, state: __salc_paint_2e____State_777078251(o.state) };
 }
 31
-__salc_ui_2e__Engine_15027887891884
-function __salc_ui_2e__Engine_1502788789(o) {
-    return { ready: o.ready, dom: __salc_ui_2e__Dom_494499104(o.dom), ctl: o.ctl, interned: o.interned, cs: o.cs, us: o.us, fid: o.fid, flow__node: o.flow__node, flow__run: o.flow__run, node__run: o.node__run, in__run: o.in__run, runs: o.runs, boxes: o.boxes, xf: o.xf, xf__on: o.xf__on, xf__any: o.xf__any, tree: __salc_flow_2eTree_1548904128(o.tree), has__tree: o.has__tree, width: o.width, height: o.height, scale: o.scale, dark: o.dark, reduced: o.reduced, inset__t: o.inset__t, inset__r: o.inset__r, inset__b: o.inset__b, inset__l: o.inset__l, touch: o.touch, ime__on: o.ime__on, root__font: o.root__font, recs: o.recs, sink: o.sink, sink__ok: o.sink__ok, ext: o.ext, ext__ok: o.ext__ok, damage: __salc_paint_2eRegion_2106831169(o.damage), full: o.full, hover: o.hover, focus: o.focus, active: o.active, capture: o.capture, popup: o.popup, popup__off: o.popup__off, last__click: o.last__click, anims: o.anims, plays: o.plays, view__set: o.view__set, view: o.view, win: __salc_window_2eWindow_1585225271(o.win), has__win: o.has__win, canvas: __salc_paint_2eCanvas_1602673403(o.canvas), has__canvas: o.has__canvas, frames: o.frames, handlers__run: o.handlers__run, dirty__view: o.dirty__view, dirty__layout: o.dirty__layout, dirty__style: o.dirty__style, dirty__place: o.dirty__place, dirty__dom: o.dirty__dom, states__dirty: o.states__dirty, mx: o.mx, my: o.my, drag__sel: o.drag__sel, order: o.order, quit: o.quit, last__damage__n: o.last__damage__n, last__damage__area: o.last__damage__area, last__layout__calls: o.last__layout__calls, last__layout__ms: o.last__layout__ms, last__paint__ms: o.last__paint__ms, last__style__ms: o.last__style__ms, timer__id: o.timer__id, script: o.script, restyled: o.restyled, sync__stamp: o.sync__stamp, syncing: o.syncing, surfaces: o.surfaces, players: o.players, frames__web: o.frames__web };
+__salc_ui_2e__Engine_12788886091904
+function __salc_ui_2e__Engine_1278888609(o) {
+    return { ready: o.ready, dom: __salc_ui_2e__Dom_494499104(o.dom), ctl: o.ctl, interned: o.interned, cs: o.cs, us: o.us, fid: o.fid, flow__node: o.flow__node, flow__run: o.flow__run, node__run: o.node__run, in__run: o.in__run, runs: o.runs, boxes: o.boxes, xf: o.xf, xf__on: o.xf__on, xf__any: o.xf__any, layered: o.layered, tree: __salc_flow_2eTree_1548904128(o.tree), has__tree: o.has__tree, width: o.width, height: o.height, scale: o.scale, dark: o.dark, reduced: o.reduced, inset__t: o.inset__t, inset__r: o.inset__r, inset__b: o.inset__b, inset__l: o.inset__l, touch: o.touch, ime__on: o.ime__on, root__font: o.root__font, recs: o.recs, sink: o.sink, sink__ok: o.sink__ok, ext: o.ext, ext__ok: o.ext__ok, damage: __salc_paint_2eRegion_2106831169(o.damage), full: o.full, hover: o.hover, focus: o.focus, active: o.active, capture: o.capture, popup: o.popup, popup__off: o.popup__off, last__click: o.last__click, anims: o.anims, plays: o.plays, view__set: o.view__set, view: o.view, win: __salc_window_2eWindow_1585225271(o.win), has__win: o.has__win, canvas: __salc_paint_2eCanvas_1602673403(o.canvas), has__canvas: o.has__canvas, frames: o.frames, handlers__run: o.handlers__run, dirty__view: o.dirty__view, dirty__layout: o.dirty__layout, dirty__style: o.dirty__style, dirty__place: o.dirty__place, dirty__dom: o.dirty__dom, states__dirty: o.states__dirty, mx: o.mx, my: o.my, drag__sel: o.drag__sel, order: o.order, quit: o.quit, last__damage__n: o.last__damage__n, last__damage__area: o.last__damage__area, last__layout__calls: o.last__layout__calls, last__layout__ms: o.last__layout__ms, last__paint__ms: o.last__paint__ms, last__style__ms: o.last__style__ms, timer__id: o.timer__id, script: o.script, restyled: o.restyled, sync__stamp: o.sync__stamp, syncing: o.syncing, surfaces: o.surfaces, players: o.players, frames__web: o.frames__web };
 }
 30
 __salc_image_2eImage_953159192114

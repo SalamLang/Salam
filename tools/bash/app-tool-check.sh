@@ -100,6 +100,26 @@ expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation("com.
 expect "$plug/out/project/salam_my_dep_0/src/main/java/ir/test/dep/Empty.java" 'class Empty'
 expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'compileOnly(project(":salam_bridge"))'
 expect "$plug/out/project/salam_bridge/src/main/java/ir/salamlang/plugin/SalamEvents.kt" 'object SalamEvents'
+mkdir -p "$plug/dep/android/libs" "$plug/dep/android/jniLibs/x86_64"
+: >"$plug/dep/android/libs/vendor-1.0.jar"
+: >"$plug/dep/android/libs/reader.aar"
+: >"$plug/dep/android/jniLibs/x86_64/libvendor.so"
+sh "$ROOT/tools/bash/build-android-app.sh" "$plug/app/main.salam" --out "$plug/out" --abi x86_64 --no-apk >"$WORK/plug.txt" 2>&1 || {
+    cat "$WORK/plug.txt" >&2
+    exit 1
+}
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation(files("libs/vendor-1.0.jar"))'
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'compileOnly(files("libs/reader.aar"))'
+expect "$plug/out/project/app/build.gradle.kts" 'implementation(files("../salam_my_dep_0/libs/reader.aar"))'
+for file in libs/vendor-1.0.jar libs/reader.aar src/main/jniLibs/x86_64/libvendor.so; do
+    [ -f "$plug/out/project/salam_my_dep_0/$file" ] || {
+        echo "app-tool-check: the plugin file $file was not copied" >&2
+        failed=1
+    }
+done
+mv "$plug/dep/android/libs/reader.aar" "$plug/dep/android/libs/a b.aar"
+refuse "rename it" "$plug/app/main.salam" --out "$plug/out" --no-apk
+rm "$plug/dep/android/libs/a b.aar"
 printf '[plugin.android]\ndependencies = ["a:b:1\\")"]\n' >"$plug/dep/salam.toml"
 refuse "group:artifact:version" "$plug/app/main.salam" --out "$plug/out" --no-apk
 printf '[plugin.android]\ndir = "../app"\n' >"$plug/dep/salam.toml"

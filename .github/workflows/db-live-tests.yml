@@ -107,24 +107,29 @@ jobs:
             -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
             -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" opensearchproject/opensearch:2.17.1
           docker run -d --name salam-mongo -p 127.0.0.1:27017:27017 mongo:8.0 --setParameter enableTestCommands=1
-          docker run -d --name salam-mongo-rs -p 127.0.0.1:27018:27018 mongo:8.0 \
-            --replSet rs0 --port 27018 --setParameter enableTestCommands=1
+          for port in 27018 27028 27038; do
+            docker run -d --name "salam-mongo-rs-$port" --network host mongo:8.0 --replSet rs0 \
+              --bind_ip 127.0.0.1 --port "$port" --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
+          done
           docker run -d --name salam-mongo-auth -p 127.0.0.1:27019:27017 \
             -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=salam-ci-mongo-password mongo:8.0
           timeout 180 sh -c 'until curl -sf "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
           timeout 180 sh -c 'until curl -sfk -u elastic:salam-ci-es-password "https://127.0.0.1:9202/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
           docker cp salam-es-secure:/usr/share/elasticsearch/config/certs/http_ca.crt /tmp/es_http_ca.crt
           timeout 240 sh -c 'until curl -sf "http://127.0.0.1:9201/_cluster/health?wait_for_status=yellow&timeout=5s" >/dev/null; do sleep 3; done'
-          timeout 120 sh -c 'until docker exec salam-mongo-rs mongosh --port 27018 --quiet --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
-          docker exec salam-mongo-rs mongosh --port 27018 --quiet \
-            --eval "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27018'}]})"
-          timeout 120 sh -c 'until docker exec salam-mongo-rs mongosh --port 27018 --quiet --eval "db.hello().isWritablePrimary" | grep -q true; do sleep 2; done'
+          for port in 27018 27028 27038; do
+            timeout 120 sh -c "until docker exec salam-mongo-rs-$port mongosh --port $port --quiet --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1; do sleep 2; done"
+          done
+          docker exec salam-mongo-rs-27018 mongosh --port 27018 --quiet \
+            --eval "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27018'},{_id:1,host:'127.0.0.1:27028'},{_id:2,host:'127.0.0.1:27038'}]})"
+          timeout 180 sh -c 'until docker exec salam-mongo-rs-27018 mongosh --port 27018 --quiet --eval "rs.status().members.filter(m => m.state === 1 || m.state === 2).length" | grep -qx 3; do sleep 2; done'
           timeout 120 sh -c 'until docker exec salam-mongo mongosh --quiet --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
           timeout 120 sh -c 'until docker exec salam-mongo-auth mongosh --quiet -u root -p salam-ci-mongo-password --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; do sleep 2; done'
 
       - name: Run the database tests
         env:
           SALAM_STD: ${{ github.workspace }}/std
+          SALAM_TEST_TIMEOUT: '180'
           SALAM_TEST_MYSQL: 127.0.0.1 3306 root root salamtest
           SALAM_TEST_PG: host=localhost user=postgres password=postgres dbname=postgres
           SALAM_TEST_TYPESENSE: http://127.0.0.1:8108 salam-ci-typesense-key

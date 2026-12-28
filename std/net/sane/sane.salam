@@ -67,6 +67,8 @@ pub const ConstraintStringList := 3
 
 const _VERSION := 16777219
 
+const _LOCAL_HOST := "libsane"
+
 const _CALL_INIT := 0
 
 const _CALL_DEVICES := 1
@@ -236,6 +238,10 @@ func _at(p: void*, off: int): void*:
     ret ((p as i64) + (off as i64)) as void*
 end
 
+func _is_local(s: Session): bool:
+    ret not tcp.ConnOk(s.conn) and s.host == _LOCAL_HOST
+end
+
 func _status_text(status: int): str:
     if status == 1: ret "the operation is not supported" end
     if status == 2: ret "the operation was cancelled" end
@@ -398,6 +404,12 @@ func _read_option(s: Session, index: int): Option throw:
 end
 
 func _control(s: Session, h: int, opt: Option, action: int, words: Vector<int>, text: str, out_words &: Vector<int>, out_text &: str): int throw:
+    if _is_local(s):
+        if opt.kind == TypeString and action == _ACTION_SET and text.Len() + 1 > opt.size:
+            throw Error.New(ErrorKind.InvalidArgument, "the text is longer than the option allows").Wrap("sane")
+        end
+        ret try _local_control(h, opt, action, words, text, out_words, out_text)
+    end
     mut b := compress.NewByteBuf()
     is_text := opt.kind == TypeString
     size := is_text ? opt.size : words.Len() * 4
@@ -569,9 +581,19 @@ pub func Connect(host: str, port: int, user: str): Session throw:
     ret s
 end
 
+@en "OpenLocal"
+@fa "نشست محلی"
+pub func OpenLocal(): Session throw:
+    ret try _local_open()
+end
+
 @en "Close"
 @fa "بستن"
 pub func Close(s &: Session):
+    if _is_local(s):
+        _local_close(s)
+        ret
+    end
     if tcp.ConnOk(s.conn):
         mut b := compress.NewByteBuf()
         _put_word(b, _CALL_EXIT)
@@ -602,6 +624,9 @@ end
 @en "Devices"
 @fa "دستگاه‌ها"
 pub func Devices(s: Session): Vector<Device> throw:
+    if _is_local(s):
+        ret try _local_devices()
+    end
     mut b := compress.NewByteBuf()
     _put_word(b, _CALL_DEVICES)
     try _ask(s, b)
@@ -633,6 +658,9 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(s: Session, name: str): int throw:
+    if _is_local(s):
+        ret try _local_device_open(name)
+    end
     mut b := compress.NewByteBuf()
     _put_word(b, _CALL_OPEN)
     _put_text(b, name)
@@ -652,6 +680,10 @@ end
 @en "Release"
 @fa "رها کردن"
 pub func Release(s: Session, handle: int) throw:
+    if _is_local(s):
+        _local_release(handle)
+        ret
+    end
     try _simple(s, _CALL_CLOSE, handle)
     _w := try _word(s.conn)
 end
@@ -669,6 +701,9 @@ end
 @en "Options"
 @fa "گزینه‌ها"
 pub func Options(s: Session, handle: int): Vector<Option> throw:
+    if _is_local(s):
+        ret try _local_options(handle)
+    end
     try _simple(s, _CALL_OPTIONS, handle)
     n := try _count(s.conn, _MOST_ITEMS)
     mut out := Vector {} as Vector<Option>
@@ -774,6 +809,9 @@ end
 @en "GetParameters"
 @fa "گرفتن پارامترها"
 pub func GetParameters(s: Session, handle: int): Parameters throw:
+    if _is_local(s):
+        ret try _local_parameters(handle)
+    end
     try _simple(s, _CALL_PARAMETERS, handle)
     code := try _word(s.conn)
     mut p := Parameters {}
@@ -803,14 +841,18 @@ pub func Scan(s: Session, handle: int): Frame throw:
     try:
         until not done and guard < 4:
             guard++
-            p := try GetParameters(s, handle)
+            mut p := try GetParameters(s, handle)
             if p.pixels_per_line <= 0 or p.depth < 1 or p.depth > 16 or p.format < 0 or p.format > 4:
                 throw _fail("the scanner sent odd image parameters")
             end
             mut raw := compress.NewByteBuf()
             mut swap := false
             try:
-                swap = try _grab(s, handle, p, raw)
+                if _is_local(s):
+                    swap = try _local_grab(handle, p, raw)
+                else:
+                    swap = try _grab(s, handle, p, raw)
+                end
             catch e:
                 compress.BufFree(raw)
                 throw e

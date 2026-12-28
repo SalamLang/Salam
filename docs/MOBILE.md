@@ -296,6 +296,11 @@ The folder is laid out like an Android library without its build file:
 reply := try plugin.Call("ir.example.battery.Level", "read")
 ```
 
+The code sends something later with
+`ir.salamlang.plugin.SalamEvents.post(name, text)`, and the program receives it
+with `plugin.On(name, hook)`. `examples/mobile/plugin` is a complete package and
+app.
+
 The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
 manifests. There is no iOS half yet.
 [design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.

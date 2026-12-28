@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new example, `examples/mobile/track`, follows the location and draws the track on a map with speed, heading and distance. Checked in headless Chromium with emulated positions and built for the Linux desktop, not tried on a phone. Part of #5655.
 - `device.ble` and the Bluetooth calls of `gui.device` work in the browser through Web Bluetooth (Chrome and Edge): `ScanBluetooth` opens the device chooser, and connect, read, write and subscribe work as on phones. Tested in Node against a stand-in for the browser, not with a real Bluetooth device. Part of #5656.
 - One element can run several keyframe animations: `play = [Slide, Fade]` (`پخش = [لغزش، محو]`), on web and native builds. When two set the same property the later one wins, as in CSS. Part of #6888.
 - Native pages follow the system reduced motion setting as web pages do: `play` does nothing while it is on and `if reduced motion:` applies (before it was always false natively). `window.ReducedMotion()` (`کاهش حرکت`) reads it. Checked on Linux with a headless window and an XSETTINGS daemon on a virtual X display; the Windows, macOS, Android and iOS queries were not run. Part of #6888.

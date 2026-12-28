@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
+- A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.
 - A running native page can be saved or printed as PDF as it is on screen: `render.SaveCurrent(path, id, options)` and `render.FromCurrent(id, options)` (`ذخیره صفحه کنونی`, `از صفحه کنونی`) of `pdf.render` take the whole page or the one element with that id, with what the user typed; `ui.RecordCurrent` is the step under them. `SavePage` could not do this from a button of a page app. Checked on Linux with headless windows; not run on Windows, macOS or phones. Part of #5672.
 - A web build warns (W177) when a component with variables that change is used more than 500 times in one page, since every use is compiled on its own. Checking pages with thousands of component uses is faster and takes less memory. Part of #6895.
 - `rand` has the seeded generator `Rng` with `NewRng`, which `matrix` and `ai.tensor` each had a copy of. `matrix.Rng` and `tensor.Rng` are now aliases of `rand.Rng` and give the same numbers as before. Part of #6386.
@@ -538,6 +540,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Linux program that uses `device.speech` builds with the C backend again: its declarations of `connect`, `send` and `recv` disagreed with those of `os.dbus`, so the C compiler refused the output. Part of #5669.
+- From review: ONNX `Conv` with dilations refuses a kernel that would be too large and no longer gives NaN for an infinite input, a dilated or `ceil_mode` `MaxPool` keeps `-inf`, an import or include that fails no longer brings the unused `mut` error E069, and `net.webrtc.peer` `ReadVideo` no longer copies the whole queue on every call.
+- From review: a native file input whose `accept` holds a word that is not a type opens the chooser for every file instead of saying there is no picker, the chooser no longer leaks the picked texts, and a strongly tilted element no longer makes a damage box too large for an integer.
+- TLS clients built for iOS check the server certificate with the system trust evaluation (`SecTrustEvaluateWithError`), including the hostname, since iOS does not let a program read the root certificates. Every error rejects the connection. A `ca_file` or `SSL_CERT_FILE` still selects your own roots instead. Checked on the iOS simulator in CI, not on a device (#6964).
 - Web pages write an animation with `easing = spring(...)` as a `linear()` curve. The browser dropped the whole `animation` declaration before, because CSS has no `spring()`. A spring with no stiffness is now reported as an invalid value.
 - The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.
 - `tools/salam/gen-style-table.salam` reproduces the committed style tables again; it dropped the alternative Persian spellings and the `open` state, and the build failed after running it.
@@ -547,6 +553,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
 - A cached build that fails to link and is built again without the cache no longer logs an error; a real link error is still reported by the second build. A test now removes cached objects between their reuse and the link. #6961.
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
+- JavaScript builds: memory from `mem.Allocate` whose address is kept only as a number stays until `mem.Free`, as in a native build; `usize` addresses compare equal after arithmetic; and a sum stored in a local first and then cast to a struct pointer is a build error instead of failing when it runs (Part of #6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
 - `salam check` and `salam build` use less memory on large programs: the ownership summaries keep the parent of each syntax node in a flat table in place of a hash map. Diagnostics do not change. Fixes the memory regression in #6940.
 - Native builds order `layer` across the whole page, as browsers do: an element with a layer is painted and clicked above the content that follows its parent, so a dropdown or a popover can float. Before, `layer` only ordered siblings. Part of #6872.

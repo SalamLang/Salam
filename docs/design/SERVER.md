@@ -218,7 +218,7 @@ Not freed:
 when the resident set grows by more than 1 MB; it is not part of the default
 runner.
 
-Incremental regeneration is out of the first version. Streaming has a first step, see Streamed routes.
+Incremental regeneration is out of the first version. For streaming see Streamed routes.
 
 ### Render cache
 
@@ -269,8 +269,9 @@ region are sent as a chunk of their own before the render. That holds when no pa
 a server call or a local value (no head markers) and no standard style is rendered on the server (the style block
 is added to the head after the render). The route title of a literal or of a route parameter is already known at that
 point. A route with a prerendered no-state page, and the 404 page, are not flushed early. If the final head ever differs from
-what was sent, the page is sent whole after it and the server logs `early head differs from the final page`. Load
-regions are not streamed one by one: `load(...)` has no streaming yet.
+what was sent, the page is sent whole after it and the server logs `early head differs from the final page`.
+
+In a route that flushes its head early, the page is then sent region by region, see Load regions below.
 
 The status line and the headers leave before the render, so a streamed route has these limits:
 
@@ -279,7 +280,8 @@ The status line and the headers leave before the render, so a streamed route has
 - A redirect asked for during the render becomes `<meta http-equiv="refresh">`, not `Location`.
 - A header or cookie set during the render is lost. Do not list such a route.
 - The page is not compressed.
-- A render over its budget sends the 504 page under status `200`.
+- A render over its budget sends the 504 page under status `200`. When a region of the page was already sent, the
+  finished page is sent instead, since the reader has seen part of it and the render is over.
 
 A request is answered without streaming when it is not an HTTP/1.1 `GET`, when the route has a render cache rule, or
 under the development server. A proxy that buffers answers hides the gain; `X-Accel-Buffering: no` is sent for nginx.
@@ -298,27 +300,40 @@ server does not yet know the status, the `ETag`, or whether the render read the 
 not be stored, and streaming is only worth it for the slow render that a cached route mostly avoids. Use
 `stale:` to hide a slow render of a cached page, and `_stream` for pages that cannot be cached.
 
-#### Early head and per load streaming
+#### Early head
 
-The early flush of the head and the layout described above is built. Its condition is checked by the compiler: a
-program where a page sets a title, meta or status from a server call or a local value, or where a standard style
-is rendered on the server, never flushes early. After the render the server compares the start of the finished
-page with what it sent and, on a difference, sends the whole page after it and logs a warning. The condition is
-for the whole program, not per route, so one dynamic title turns the early flush off everywhere.
+The head and the layout are flushed early only when the head cannot change during the render. The compiler checks
+this: a program where a page sets a title, meta or status from a server call or a local value, or where a standard
+style is rendered on the server, never flushes early. After the render the server compares what it sent with the
+finished page and, on a difference, sends the whole page after it and logs a warning. The condition is for the
+whole program, not per route, so one dynamic title turns the early flush off everywhere.
 
-The three questions for streaming:
+#### Load regions
+
+A streamed route that flushed its head, in a program that reads a server func while rendering, sends the page in
+order, region by region. A region is a part of the page with its own state, for example a component that holds a
+`load(...)`. Before the server renders a region it sends everything in front of it, so the text above a slow
+`load` is on screen while the call runs, and the result of each earlier `load` arrives before the next call
+starts. Nothing is reordered:
+
+- A `load` gives its bytes to the browser as soon as it and everything before it are done. A slow call holds back
+  what follows it, also a fast one. Put slow calls low on the page.
+- Two `load` values in one component are one region and arrive together.
+- The loading branch is not sent first. The server waits for the call and sends the ready page, as before.
+
+The questions this answers:
 
 - Status and headers: they leave before the render, so the status is `200` and no later header or cookie
   reaches the client. A route that can fail, redirect or set a cookie stays off `public/_stream`.
-- Hydration: nothing changes. The client takes over after the whole page has arrived.
-- A browser without JavaScript: it sees the same HTML in the same order, only earlier. Content that arrives late
-  must be in the HTML itself, not in a script that inserts it.
-
-Not built: sending each `load(...)` region as its data arrives. The server awaits `load` inside the function
-that renders a view, and a view is returned as one text that is then put into the shell. Only the regions of the
-shell are spliced in order, so a `load` inside a component has no point where the bytes before it can be sent.
-It needs the generated view functions to write to the response as they go, with the same rules as above, or to
-render the loading state first and send the late content after it in a form that works without a script.
+- Redirect: one asked for during the render follows the content already sent, as `<meta http-equiv="refresh">`.
+- Failure: a server func used by `load` cannot `throw` (E309), so an error is part of its result and is drawn by
+  the page. A render that runs past its budget still sends the finished page.
+- Hydration: nothing changes. The late regions are ordinary HTML with the same region markers, the script and
+  the state (with every call result) come at the end of the body, and the client takes over after that.
+- A browser without JavaScript: it sees the same HTML, only earlier. No script moves content into place.
+- Caching: a route with a render cache rule is rendered and sent whole.
+- A slow reader: the server never waits for the reader while it renders. What the socket does not take is kept
+  and sent after the render, so one slow connection does not hold up other renders.
 
 ### Metrics
 

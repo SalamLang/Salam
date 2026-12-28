@@ -311,8 +311,66 @@ manifests. There is no iOS half yet.
 
 `device.pip` is one API for Android and the web. On Android it moves the whole
 app into picture in picture (Android 8 or later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
-The manifest allows it only when the program uses the package. There is no iOS
+The manifest allows it only when the program uses the package.
+A floating app is on screen, so the camera and media players keep going until
+it is hidden, although `OnPause` handlers still run (`pip.IsActive()` is true
+in them). A file picker or share sheet that the app opens does not count as the
+user leaving. There is no iOS
 half yet, and it has not been tried on a phone.
+
+## Web view
+
+The `web view` element (`نمایش وب`) is the same on the web and on Android. On
+the web it is an `iframe`; on Android it is an `android.webkit.WebView` laid
+over the element's box. The source of the page does not change.
+
+```
+web view:
+    url = "https://www.salamlang.ir"
+    width = 100%
+    height = 70vh
+    load = (): state = "Loaded" end
+    error = (): state = "Could not load the page" end
+end
+```
+
+It is 300 by 150 when no size is set. It follows the layout, scrolling and
+clipping of the page, appears in `each` rows like any element, and is closed
+when its element leaves the page. A new `url` loads into the same view, so its
+history carries on, and Back goes back in that history before it reaches the
+page router.
+
+What `url` may be: `https://`, `http://` (Android refuses clear text traffic by
+default, so most `http` addresses fail), `data:text/html`, `about:blank`, or a
+file packaged with `--assets DIR` (`url = "help.html"` or `"asset:help.html"`).
+`file:`, `content:`, `intent:` and `javascript:` are refused.
+
+What a page inside it may do:
+
+- Run its own JavaScript and keep storage, like in a frame. With `sandbox` set,
+  scripts need `allow-scripts` and storage needs `allow-same-origin`; the other
+  `sandbox` words and `allow` are not read, and camera, microphone and location
+  are always refused.
+- Nothing of the app: there is no JavaScript bridge, no file or content access,
+  no mixed content and no third party cookies. App files are served only to the
+  app's own pages.
+- Open `mailto:`, `tel:`, `sms:` and `geo:` links in their apps, only after a
+  touch. Other schemes are dropped. New windows, downloads and file upload
+  buttons do nothing.
+
+The view is a native one above the page, so it moves a frame after the page
+while scrolling, and does not follow CSS transforms or rounded corners. A
+dialog, an open list, or a positioned box with a background drawn over it cuts
+it back or hides it. A drag that starts inside it scrolls the web page, not
+yours.
+
+On iOS and desktop there is no embedded browser yet: the element shows a
+placeholder with the address, and pressing it opens an `http` or `https`
+address in the system browser. The `INTERNET` permission is already part of
+every Android app Salam builds. The Android view is compiled into the app
+shell; it has not been run on a phone or an emulator yet.
+
+`examples/mobile/webview` is a small app that uses it.
 
 ## Home screen widgets
 

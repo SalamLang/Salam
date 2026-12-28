@@ -89,13 +89,21 @@ package. The build prints the name of every package whose Android code it adds.
 The `dir` must stay inside the package, and a dependency must be exactly
 `group:artifact:version`, so a manifest cannot write Gradle code.
 
+## Compiled vendor files
+
+`libs/*.jar`, `libs/*.aar` and `jniLibs/<abi>/*.so` under the plugin folder are
+copied into its module. A `.jar` is an `implementation` dependency of the module.
+Gradle cannot pack a local `.aar` into another library, so the module only
+compiles against it and the app depends on it. `.jar` and `.aar` filenames are limited to letters,
+digits, `.`, `-`, `_` and `+`, so a name cannot write Gradle code.
+
 ## Not built
 
 - iOS: the same `plugin.Call` on a `[plugin.ios]` folder of Swift sources, with
   `@objc` classes, `Info.plist` keys merged into the app's (two packages setting
   one key to different values is an error that names both) and Swift packages.
   It needs Xcode, so only CI can check it.
-- Prebuilt `.aar` and `.so` files inside a package.
+- Desktop equivalents: Objective-C sources on macOS and C++/WinRT on Windows.
 
 `examples/mobile/plugin` is a package with its own Java code and an app that
 uses it, and is a starting point for a new plugin.

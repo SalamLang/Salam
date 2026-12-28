@@ -215,8 +215,40 @@ func add_bridge(project: str, min_sdk: int):
     Write(project + "/" + BRIDGE + "/src/main/AndroidManifest.xml", XML_HEAD + "<manifest " + ANDROID_NS + " />\n")
 end
 
-func module_gradle(p: Plugin): str:
+func plain_name(name: str): bool:
+    bytes := name as void* as u8*
+    repeat name.Len() in i:
+        c := bytes[i] as int
+        plain := (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57
+        if not plain and c != 43 and c != 45 and c != 46 and c != 95:
+            ret false
+        end
+    end
+    ret true
+end
+
+func copy_libraries(p: Plugin, module: str): Vector<str>:
+    mut names := Vector {} as Vector<str>
+    each name in os.ListDir(p.dir + "/libs"):
+        if not str.EndsWith(name, ".jar") and not str.EndsWith(name, ".aar"):
+            continue
+        end
+        if not plain_name(name):
+            Stop(2, p.dir + "/libs/" + name + ": rename it using letters, digits, '.', '-', '_' and '+'")
+        end
+        MakeDir(module + "/libs")
+        CopyFile(p.dir + "/libs/" + name, module + "/libs/" + name)
+        names.Push(str.Clone(name))
+    end
+    ret names
+end
+
+func module_gradle(p: Plugin, libraries: Vector<str>): str:
     mut out := "\ndependencies {\n    compileOnly(project(\":" + BRIDGE + "\"))\n"
+    each name in libraries:
+        kind := str.EndsWith(name, ".aar") ? "compileOnly" : "implementation"
+        out += "    " + kind + "(files(\"libs/" + name + "\"))\n"
+    end
     each dep in p.deps:
         out += "    implementation(\"" + dep + "\")\n"
     end
@@ -233,7 +265,7 @@ func AddPlugins(plugins: Vector<Plugin>, project: str, min_sdk: int):
         module := project + "/" + name
         main := module + "/src/main"
         add_module(project, name, "salam.plugin." + name, min_sdk)
-        each sub in ["java", "kotlin", "res", "assets"]:
+        each sub in ["java", "kotlin", "res", "assets", "jniLibs"]:
             if os.IsDir(p.dir + "/" + sub):
                 CopyDir(p.dir + "/" + sub, main + "/" + sub)
             end
@@ -243,10 +275,18 @@ func AddPlugins(plugins: Vector<Plugin>, project: str, min_sdk: int):
         else:
             Write(main + "/AndroidManifest.xml", XML_HEAD + "<manifest " + ANDROID_NS + " />\n")
         end
+        libraries := copy_libraries(p, module)
         gradle := module + "/build.gradle.kts"
-        Write(gradle, os.ReadFile(gradle) + module_gradle(p))
+        Write(gradle, os.ReadFile(gradle) + module_gradle(p, libraries))
         app_gradle := project + "/app/build.gradle.kts"
-        Write(app_gradle, os.ReadFile(app_gradle) + "\ndependencies {\n    implementation(project(\":" + name + "\"))\n}\n")
+        mut wired := "\ndependencies {\n    implementation(project(\":" + name + "\"))\n"
+        each library in libraries:
+            if str.EndsWith(library, ".aar"):
+                wired += "    implementation(files(\"../" + name + "/libs/" + library + "\"))\n"
+            end
+        end
+        Write(app_gradle, os.ReadFile(app_gradle) + wired + "}\n")
+        libraries.FreeAll()
         Say("adding the Android code of " + p.owner)
     end
 end

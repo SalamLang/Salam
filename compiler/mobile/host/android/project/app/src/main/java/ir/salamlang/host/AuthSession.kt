@@ -76,7 +76,7 @@ object AuthSession {
         }
         a.runOnUiThread {
             try {
-                a.startActivity(view)
+                a.startActivity(view.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION))
             } catch (e: ActivityNotFoundException) {
                 synchronized(this) { if (state == RUNNING) set(FAILED, "no browser can open the page") }
             } catch (e: SecurityException) {

@@ -11,9 +11,6 @@ object Pip {
     private const val WIDEST = 2.39
 
     @Volatile
-    private var active = false
-
-    @Volatile
     private var onLeave: Rational? = null
 
     @JvmStatic
@@ -26,12 +23,18 @@ object Pip {
                 val shape = shape(width, height)
                 a.runOnUiThread { enter(a, shape) }
             }
-            2 -> return active
+            2 -> return floating(a)
             3 -> onLeave = shape(width, height)
             4 -> onLeave = null
         }
         return true
     }
+
+    // A floating app is paused but still on screen.
+    fun floating(a: Activity?): Boolean =
+        a != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && a.isInPictureInPictureMode
+
+    fun inSight(): Boolean = Host.resumed || floating(Host.activity)
 
     private fun shape(width: Int, height: Int): Rational {
         val ratio = width.toDouble() / height
@@ -57,8 +60,7 @@ object Pip {
         onLeave?.let { enter(a, it) }
     }
 
-    fun changed(now: Boolean) {
-        active = now
+    fun changed() {
         Host.nativeDevice(CHANGED)
     }
 }

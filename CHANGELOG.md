@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.
+- `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.
+- `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
 - `encoding.pdf417` reads PDF417 symbols: `Decode` takes the modules of a `Code` or a picture, and `DecodeLuma` and `DecodeRGBA` take pixels. Damaged codewords are repaired; MicroPDF417 is not read and pictures should be flat and nearly straight.
 - The editor support (`salam lsp`) renames a query: renaming `queries.X`, or the name on the `-- name:` line in editors that allow it, changes the `-- name: X` line in the `.sql` file, every `queries.X` and every `XRow` of the project. It is refused, changing nothing, when the new name cannot be used, when a `.sql` file has unsaved changes, or when the project does not build before and after with every use edited.
 - `db.elasticsearch`, `db.opensearch`, `db.typesense` and `db.mongodb` have a typed store, `NewStore<K, T>`, like the Redis and Meilisearch ones: put, get, delete and search structs by id. Also fixes memory that the Elasticsearch, OpenSearch and Typesense clients did not free.
@@ -501,6 +504,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.
 - `docker build` of a project from `salam init` with SQLite no longer fails: the Salam image's user has no home folder, so the Dockerfiles and the image now keep downloaded native libraries under `/tmp`.
 - `func main` with parameters is now a compile error. It was accepted, but the parameters held no value (a crash or garbage, or an invalid C file with `--asan`); read the command line with `os.Args()`.

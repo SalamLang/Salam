@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The `web view` element (`نمایش وب`) works in Android apps: the same page source as on the web, shown by an `android.webkit.WebView` that follows the layout, scrolling and navigation, with no JavaScript bridge or file access. iOS and desktop show a placeholder that opens the address in the browser. Compiled into the app shell and checked headlessly, not run on a phone or an emulator (Part of #5696).
 - `device.sound` reports sound devices being plugged in or pulled out with `OnDevicesChange` (`هنگام تغییر دستگاه‌ها`) on Linux and Windows, and returns false elsewhere. Checked on Linux with ALSA test configurations; not run on Windows (Part of #5662).
 - The native renderer (desktop, Android and iOS) draws `map line` and `map polygon`, which until now showed only on the web, and map tiles from files (`tile url = "tiles/{z}/{x}/{y}.png"`). It does not fetch tiles over HTTP.
 - Native pages run keyframe animations: `animation Name:` with `play = Name` now works in `--ui=native` builds, with duration, delay, easing, repeat, alternate and fill. It failed before with `call to undefined function`. Native pages do not read the system's reduced motion setting yet. Part of #6888.

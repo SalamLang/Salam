@@ -136,6 +136,7 @@ class SalamView(context: Context) : SurfaceView(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val a = event.actionMasked
+        if (a == MotionEvent.ACTION_DOWN && !isFocused) requestFocus()
         when (a) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(0, event, event.actionIndex)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(1, event, event.actionIndex)

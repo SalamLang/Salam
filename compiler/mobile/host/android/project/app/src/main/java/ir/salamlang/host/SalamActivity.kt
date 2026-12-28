@@ -303,6 +303,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         Host.resumed = false
         AuthSession.paused()
+        Web.paused()
         super.onPause()
         if (Host.gamepads) Gamepads.release()
         Host.nativeLifecycle(0)
@@ -321,8 +322,14 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         Host.resumed = true
         AuthSession.resumed()
+        Web.resumed()
         super.onResume()
         Host.nativeLifecycle(1)
+    }
+
+    override fun onDestroy() {
+        Web.released(this)
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

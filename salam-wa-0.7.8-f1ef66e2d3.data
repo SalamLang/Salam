@@ -681472,13 +681472,26 @@ h.ok = true
 c.open = true
 ret true
 end
+func _verify_system_chain(c &: Conn, h &: Handshake, cfg: Config, chain: Reader[8]): bool:
+check_host := not cfg.skip_hostname_check
+code := _system_verify(chain, h.ncerts, c.host, check_host)
+if code != SYSTRUST_OK:
+_rec_send_alert(h.rec, 2, ALERT_BAD_CERTIFICATE)
+why := "certificate verification failed: system trust rejected the chain (code "
+ret _conn_fail_text(c, why + str.FromInt(code) + ")")
+end
+if check_host:
+leaf := _cert_parse(chain[0].p, chain[0].len)
+if not leaf.ok or not _cert_match_host(leaf, c.host):
+_rec_send_alert(h.rec, 2, ALERT_BAD_CERTIFICATE)
+ret _conn_fail_text(c, "certificate verification failed: " + _verr_str(VERR_HOSTNAME))
+end
+end
+ret true
+end
 func _verify_peer_chain(c &: Conn, h &: Handshake, cfg: Config): bool:
 if cfg.insecure_skip_verify:
 ret true
-end
-roots := _roots_shared(cfg.ca_file)
-if roots.count == 0:
-ret _conn_fail(c, "no trusted roots available")
 end
 mut chain: Reader[8]
 repeat 8 in i:
@@ -681486,6 +681499,13 @@ chain[i] = _newreader(null, 0)
 end
 repeat h.ncerts in i:
 chain[i] = _newreader(_bufptr(h.certs, _cert_start(h, i)), _cert_len(h, i))
+end
+if _use_system_trust(cfg.ca_file):
+ret _verify_system_chain(c, h, cfg, chain)
+end
+roots := _roots_shared(cfg.ca_file)
+if roots.count == 0:
+ret _conn_fail(c, "no trusted roots available")
 end
 vr := _verify_chain_host(
 chain, h.ncerts, roots, c.host, _now_stamp(), not cfg.skip_hostname_check, true
@@ -695651,6 +695671,137 @@ func _sha512(p: void*, n: int, out: void*):
 mut s := _sha512_init()
 _sha512_update(s, p, n)
 _sha512_final(s, out)
+end
+package tls
+if defined(SALAM_OS_IOS):
+link framework "Security"
+link framework "CoreFoundation"
+extern:
+func CFDataCreate(alloc: void*, bytes: void*, length: i64): void*
+func CFStringCreateWithCString(allocator: void*, text: str, encoding: u32): void*
+func CFArrayCreate(alloc: void*, values: void*, count: i64, callbacks: void*): void*
+func CFErrorGetCode(err: void*): i64
+func CFRelease(obj: void*)
+func SecCertificateCreateWithData(alloc: void*, data: void*): void*
+func SecPolicyCreateSSL(server: u8, hostname: void*): void*
+func SecTrustCreateWithCertificates(certs: void*, policies: void*, trust: void*): int
+func SecTrustEvaluateWithError(trust: void*, error: void*): int
+func SecTrustGetTrustResult(trust: void*, result: void*): int
+end
+end
+const SYSTRUST_OK := 0
+const SYSTRUST_FAILED := -1
+const SYSTRUST_UTF8 := 134217984
+const SYSTRUST_PROCEED := 1
+const SYSTRUST_UNSPECIFIED := 4
+if defined(SALAM_OS_IOS):
+func _use_system_trust(ca_file: str): bool:
+if ca_file.Len() > 0:
+ret false
+end
+env := os.Env("SSL_CERT_FILE")
+given := str.Len(env) > 0
+mem.Free(env as void*)
+ret not given
+end
+func _system_evaluate(certs: void*, policy: void*): i64:
+slot := mem.Allocate(8 as u64)
+defer mem.Free(slot)
+slotp := slot as i64*
+slotp[0] = 0
+status := SecTrustCreateWithCertificates(certs, policy, slot)
+trust := slotp[0] as void*
+if status != 0 or trust == null:
+if trust != null:
+CFRelease(trust)
+end
+ret status != 0 ? status as i64 : SYSTRUST_FAILED
+end
+defer CFRelease(trust)
+eslot := mem.Allocate(8 as u64)
+defer mem.Free(eslot)
+errp := eslot as i64*
+errp[0] = 0
+passed := (SecTrustEvaluateWithError(trust, eslot) & 255) == 1
+failure := errp[0] as void*
+mut code := 0 as i64
+if failure != null:
+code = CFErrorGetCode(failure)
+CFRelease(failure)
+end
+rslot := mem.Allocate(8 as u64)
+defer mem.Free(rslot)
+resp := rslot as i64*
+resp[0] = 0
+rstatus := SecTrustGetTrustResult(trust, rslot)
+result := (rslot as int*)[0]
+trusted := rstatus == 0 and (result == SYSTRUST_PROCEED or result == SYSTRUST_UNSPECIFIED)
+if passed and trusted and failure == null:
+ret SYSTRUST_OK
+end
+ret code != 0 ? code : SYSTRUST_FAILED
+end
+func _system_verify(chain: Reader[8], nchain: int, host: str, check_host: bool): i64:
+if nchain < 1 or nchain > MAX_CHAIN_DEPTH:
+ret SYSTRUST_FAILED
+end
+if check_host and host.Len() == 0:
+ret SYSTRUST_FAILED
+end
+listbuf := mem.Allocate(64 as u64)
+defer mem.Free(listbuf)
+list := listbuf as i64*
+mut made := 0
+mut broken := false
+until made < nchain and not broken:
+mut cert := null as void*
+data := CFDataCreate(null, chain[made].p, chain[made].len as i64)
+if data != null:
+cert = SecCertificateCreateWithData(null, data)
+CFRelease(data)
+end
+if cert == null:
+broken = true
+else:
+list[made] = cert as i64
+made++
+end
+end
+mut verdict := SYSTRUST_FAILED as i64
+if not broken:
+mut name := null as void*
+if check_host:
+name = CFStringCreateWithCString(null, host, SYSTRUST_UTF8 as u32)
+end
+if not check_host or name != null:
+policy := SecPolicyCreateSSL(1 as u8, name)
+certs := CFArrayCreate(null, listbuf, made as i64, null)
+if policy != null and certs != null:
+verdict = _system_evaluate(certs, policy)
+end
+if certs != null:
+CFRelease(certs)
+end
+if policy != null:
+CFRelease(policy)
+end
+end
+if name != null:
+CFRelease(name)
+end
+end
+repeat made in i:
+CFRelease(list[i] as void*)
+end
+ret verdict
+end
+else:
+func _use_system_trust(_ca_file: str): bool:
+ret false
+end
+func _system_verify(_chain: Reader[8], _nchain: int, _host: str, _check_host: bool): i64:
+ret SYSTRUST_FAILED
+end
 end
 package tls
 const TC_ROOT := "308202d5308201bda003020102020101300d06092a864886f70d01010b0500301a3118301606035504030c0f53616c616d205465737420526f6f74301e170d3236303130313030303030305a170d3330303130313030303030305a301a3118301606035504030c0f53616c616d205465737420526f6f7430820122300d06092a864886f70d01010105000382010f003082010a02820101009a46b4e8e71f4fc9c5186af72dfe61570b8751ac01a96f560ecb6b3c2dd815180d7bb4f7481b14b955fd4201df5b9de5d08f8e7139802433f521eb3def9d0b22ed5039388bfaf932e76345e954227965093d48d4e7559ec11c13408f438d635c517042c881d97d21191f2c567cc66e3d5d80d1099edb540a0c111077be4b969b848b51ebbb3be0b41757f8bf1632b5214d7fb1cd9c4705af56c16dd19c8047230732503279f4346a507dae1154d66673c07807ac7291f421e7bb9f7b7b9df7f74477da2e0d4637758850870b3988e618c918cebf3c467b21e12e429edf43331c34e3d5be20a42eb8a2f87fc3e06b5f5be38d08ec6898d1125a72db433a8b2ae70203010001a326302430120603551d130101ff040830060101ff020101300e0603551d0f0101ff040403020186300d06092a864886f70d01010b0500038201010039e34cf15f723241fd8bdc03ad4885fa3d0add8b4461e2076e1d735e601572748a3c6fe39c7287842e780c5ca774b1dc5036e4f82cfee68ac8c7a2b7360d08b020de031e2049d0ba613c3e05f20b2254dbf527f1bad2c917147492dd9202c2743e890e0ca0e16310cf48b144b292a56a2af179fbc8edfda803bf9e6ea450ee5bc07168ac85cd5a450f2aa5b51a028ce6fa3cb5869e0145985f8c578dfba9dd95037099819292671c9eaa4dba33e8751bfe394a5b7ee291de4869c4f9c446db551e7dff27e3f7c2d0f1d9706e2ce7479f41d49f03ec83a097ebab669ecfdd19edd6aa9a0c1a330a604a4e9123a5f73c51bcb9fdcd9a4533a765232a7e711e0923"

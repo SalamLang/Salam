@@ -143,7 +143,7 @@ object Camera {
             torchOn = false
             watch(a)
             // Opened in the background: onActivityResumed starts it.
-            paused = !Host.resumed
+            paused = !Pip.inSight()
             return paused || startLocked()
         }
     }
@@ -365,32 +365,40 @@ object Camera {
         a.application.registerActivityLifecycleCallbacks(
             object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityPaused(activity: Activity) {
-                    synchronized(lock) {
-                        if (wanted == null || paused) return
-                        paused = true
-                        stopLocked()
-                        nativeState(STARTING)
-                    }
+                    if (!Pip.floating(activity)) suspendCamera()
                 }
 
-                override fun onActivityResumed(activity: Activity) {
-                    synchronized(lock) {
-                        if (wanted == null || !paused) return
-                        paused = false
-                        startLocked()
-                    }
-                }
+                override fun onActivityResumed(activity: Activity) = resumeCamera()
 
                 override fun onActivityCreated(activity: Activity, state: Bundle?) {}
 
-                override fun onActivityStarted(activity: Activity) {}
+                override fun onActivityStarted(activity: Activity) {
+                    if (Pip.floating(activity)) resumeCamera()
+                }
 
-                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivityStopped(activity: Activity) = suspendCamera()
 
                 override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
 
                 override fun onActivityDestroyed(activity: Activity) {}
             },
         )
+    }
+
+    private fun suspendCamera() {
+        synchronized(lock) {
+            if (wanted == null || paused) return
+            paused = true
+            stopLocked()
+            nativeState(STARTING)
+        }
+    }
+
+    private fun resumeCamera() {
+        synchronized(lock) {
+            if (wanted == null || !paused) return
+            paused = false
+            startLocked()
+        }
     }
 }

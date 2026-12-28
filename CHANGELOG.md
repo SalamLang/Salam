@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New package `web.screencapture` (Persian `وب.ضبط صفحه`) captures a screen, window or tab in the browser, shows it, takes PNG screenshots and records it to a file. Checked in Chromium on a virtual X display; Firefox and Safari were not tried. Part of #5671.
 - A new example, `examples/mobile/cast`, plays a video on a DLNA TV or speaker with `device.cast`. Tried against a fake renderer on the same machine, not against a real TV. Part of #5694.
 - `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.
 - `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.

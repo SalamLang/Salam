@@ -50,6 +50,9 @@ struct _St:
     pub depth: int = 0
     pub y0: f64 = 0.0
     pub y1: f64 = 0.0
+    pub x0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub bottom: f64 = 0.0
     pub keys: Vector<i64> = Vector {}
     pub ids: Vector<int> = Vector {}
     pub starts: Vector<f64> = Vector {}
@@ -652,9 +655,29 @@ func _span(op: ui.PaintOp, lo &: f64, hi &: f64): bool:
     ret false
 end
 
+func _beside(st: _St, op: ui.PaintOp): bool:
+    switch op.kind:
+        ui.OpFill, ui.OpBorder, ui.OpGradient, ui.OpImage, ui.OpImageTiled, ui.OpLink:
+            ret op.x + op.w > st.x0 - 1.0 and op.x < st.x1 + 1.0
+        end
+        ui.OpGlyphs:
+            each x in op.xs:
+                if x > st.x0 - op.size and x < st.x1 + 1.0:
+                    ret true
+                end
+            end
+            ret false
+        end
+    end
+    ret true
+end
+
 func _visible(st: _St, op: ui.PaintOp): bool:
     if st.depth > 0:
         ret true
+    end
+    if not _beside(st, op):
+        ret false
     end
     mut lo := 0.0
     mut hi := 0.0
@@ -680,12 +703,12 @@ end
 func _link(doc &: pdf.Document, st: _St, op: ui.PaintOp):
     top := op.y
     bottom := op.y + op.h
-    if bottom <= st.y0 or top >= st.y1:
+    if bottom <= st.y0 or top >= st.y1 or not _beside(st, op):
         ret
     end
     t := math.Max(top, st.y0)
     b := math.Min(bottom, st.y1)
-    x := st.margin + op.x * _PX
+    x := st.margin + (op.x - st.x0) * _PX
     y := st.margin + (t - st.y0) * _PX
     w := op.w * _PX
     h := (b - t) * _PX
@@ -693,7 +716,7 @@ func _link(doc &: pdf.Document, st: _St, op: ui.PaintOp):
     if target.Len() > 0 and target.Substr(0, 1) == "#":
         name := target.Substr(1, target.Len() - 1)
         repeat st.anchors.Len() in i:
-            if st.anchors[i] == name:
+            if st.anchors[i] == name and st.anchor_y[i] >= st.starts[0] and st.anchor_y[i] < st.bottom:
                 ay := st.anchor_y[i]
                 pg := _page_of(st, ay)
                 pdf.AddPageLink(doc, x, y, w, h, pg, st.margin + (ay - st.starts[pg]) * _PX)
@@ -706,10 +729,10 @@ func _link(doc &: pdf.Document, st: _St, op: ui.PaintOp):
 end
 
 func _choose_breaks(rec: ui.PageRecord, page_px: f64, starts &: Vector<f64>):
-    starts.Push(0.0)
-    mut y0 := 0.0
+    starts.Push(rec.top)
+    mut y0 := rec.top
     mut guard := 0
-    until y0 + page_px < rec.height - 0.5 and guard < 5000:
+    until y0 + page_px < rec.top + rec.height - 0.5 and guard < 5000:
         guard++
         mut cut := y0 + page_px
         mut moved := true
@@ -743,14 +766,19 @@ end
 
 func _run_page(doc &: pdf.Document, st &: _St, rec: ui.PageRecord, opts: Options):
     pdf.PushState(doc)
-    aw := opts.page_width - 2.0 * opts.margin
+    mut aw := opts.page_width - 2.0 * opts.margin
+    if rec.part:
+        aw = math.Min(aw, rec.width * _PX + 1.0)
+    end
     pdf.MoveTo(doc, opts.margin, opts.margin)
     pdf.LineTo(doc, opts.margin + aw, opts.margin)
     pdf.LineTo(doc, opts.margin + aw, opts.margin + (st.y1 - st.y0) * _PX)
     pdf.LineTo(doc, opts.margin, opts.margin + (st.y1 - st.y0) * _PX)
     pdf.ClosePath(doc)
     pdf.ClipPath(doc)
-    pdf.Concat(doc, _PX, 0.0, 0.0, _PX, opts.margin, opts.margin - st.y0 * _PX)
+    pdf.Concat(
+        doc, _PX, 0.0, 0.0, _PX, opts.margin - st.x0 * _PX, opts.margin - st.y0 * _PX
+    )
     st.depth = 0
     st.alphas = Vector {} as Vector<f64>
     each op in rec.ops:
@@ -830,6 +858,9 @@ pub func FromRecord(rec: ui.PageRecord, opts: Options): pdf.Document:
     end
     mut st := _St {}
     st.margin = opts.margin
+    st.x0 = rec.left
+    st.x1 = rec.part ? rec.left + rec.width : 1.0e9
+    st.bottom = rec.top + rec.height
     each op in rec.ops:
         if op.kind == ui.OpAnchor:
             st.anchors.Push(op.text)
@@ -842,7 +873,7 @@ pub func FromRecord(rec: ui.PageRecord, opts: Options): pdf.Document:
     n := st.starts.Len()
     repeat n in i:
         st.y0 = st.starts[i]
-        st.y1 = i + 1 < n ? st.starts[i + 1] : math.Max(rec.height, st.y0 + 1.0)
+        st.y1 = i + 1 < n ? st.starts[i + 1] : math.Max(st.bottom, st.y0 + 1.0)
         st.page = i
         _ := pdf.AddPage(doc, opts.page_width, opts.page_height)
         _run_page(doc, st, rec, opts)
@@ -870,6 +901,26 @@ pub func SavePage(
 ): bool:
     mut doc := FromPage(patches, view, opts)
     ok := pdf.Save(doc, path)
+    pdf.Free(doc)
+    ret ok
+end
+
+@en "FromCurrent"
+@fa "از صفحه کنونی"
+pub func FromCurrent(id: str, opts: Options): pdf.Document:
+    aw := opts.page_width - 2.0 * opts.margin
+    ch := opts.page_height - 2.0 * opts.margin
+    width := math.MaxI(64, math.Floor(aw / _PX) as int)
+    height := math.MaxI(64, math.Floor(ch / _PX) as int)
+    rec := ui.RecordCurrent(id, width, height)
+    ret FromRecord(rec, opts)
+end
+
+@en "SaveCurrent"
+@fa "ذخیره صفحه کنونی"
+pub func SaveCurrent(path: str, id: str, opts: Options): bool:
+    mut doc := FromCurrent(id, opts)
+    ok := pdf.PageCount(doc) > 0 and pdf.Save(doc, path)
     pdf.Free(doc)
     ret ok
 end

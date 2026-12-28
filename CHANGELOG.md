@@ -8,6 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A running native page can be saved or printed as PDF as it is on screen: `render.SaveCurrent(path, id, options)` and `render.FromCurrent(id, options)` (`ذخیره صفحه کنونی`, `از صفحه کنونی`) of `pdf.render` take the whole page or the one element with that id, with what the user typed; `ui.RecordCurrent` is the step under them. `SavePage` could not do this from a button of a page app. Checked on Linux with headless windows; not run on Windows, macOS or phones. Part of #5672.
+- A web build warns (W177) when a component with variables that change is used more than 500 times in one page, since every use is compiled on its own. Checking pages with thousands of component uses is faster and takes less memory. Part of #6895.
+- `rand` has the seeded generator `Rng` with `NewRng`, which `matrix` and `ai.tensor` each had a copy of. `matrix.Rng` and `tensor.Rng` are now aliases of `rand.Rng` and give the same numbers as before. Part of #6386.
+- `ai.nn` has `MatrixDataset`, `BatchIter`, `XTensor`, `YLabels` and `LoadImageFolder`, which moved there from `data`. The `data` names still work and are deprecated; `data.MatrixDataset` and `data.BatchIter` are aliases of the `ai.nn` types. Part of #6386.
 - Native pages run `drag enter`, `drag over`, `drag leave`, `drop` and `paste`, which never ran before. Files dragged from the file manager onto the window reach `files.EventFiles()` on Linux (X11) and 64 bit Windows, elements with `draggable` can be dragged within the page, and Ctrl+V passes clipboard files or an image. On the web a page with a `drop` handler no longer needs its own `dragover` code to stop the browser opening the file. macOS, Wayland, Android and iOS do not take dropped files; `ui.CanDropFiles()` says so. `gui.window` gains `AcceptFiles` and `ClipboardFiles`, `gui.ui` gains `NativeHandle`, and `gui.drop` on Windows now returns the dropped files instead of an empty list. Part of #6941.
 - A route listed in `public/_stream` now also sends its page region by region: what stands above a slow `load(...)` reaches the browser while the call runs, and each result follows before the next call starts, with no script and no change to hydration. A route with a render cache rule is still sent whole. It needs the early head flush, so a page that sets its title or status from server data does not stream. Checked over loopback on Linux in English and Persian; not tried behind a proxy (#6240).
 - A `tilt` style property (`شیب`) turns an element in 3D around its x and y axes with perspective, in web pages and native builds alike: `tilt = 10, -5` or `tilt = 10, -5, 600` for the viewing distance in pixels. It can be animated and used with `transition`; clicks follow the turned shape. `gui.paint` has `Projection`, `Tilting` and `Canvas.BeginProjection` for the same drawing by hand. Closes #6871.
@@ -534,6 +538,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Web pages write an animation with `easing = spring(...)` as a `linear()` curve. The browser dropped the whole `animation` declaration before, because CSS has no `spring()`. A spring with no stiffness is now reported as an invalid value.
+- The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.
+- `tools/salam/gen-style-table.salam` reproduces the committed style tables again; it dropped the alternative Persian spellings and the `open` state, and the build failed after running it.
+- `salam format` indents `catch` under its `try` inside a lambda argument; it was one level too deep.
 - A build for JavaScript, a web page included, no longer stops with E345: memory is collected there, so it is the warning W344. The message no longer speaks of a split where nothing is split, and names the call instead of a compiler temporary such as `__tmp150` (#6892).
 - A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
@@ -950,6 +958,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.
 - `net.http`: on macOS and 64-bit x86 Windows a server now serves its connections from a pool of worker threads, as on Linux, not one thread per connection. A worker may take several ready connections and serve them one after another, so a request can wait for another handler that blocks for long. Start such a server with `SALAM_HTTP_EVENTS=0` (#6115).

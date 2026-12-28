@@ -88,6 +88,7 @@ salam build --platform=web main.salam --output=index.html
 | camera      | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
 | scan        | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
+| bluetooth   | Scanning opens the browser's device chooser. Needs Web Bluetooth (Chrome, Edge).                                 |
 | nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
 | transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |

@@ -125,7 +125,12 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
 1. Parse `animation` declarations and `play`; web `@keyframes`; E200 to E203.
    Done for the web: frames, settings, `play = Name[, duration[, delay]]`
    under `prefers-reduced-motion: no-preference`; errors are E200 and E295.
-   `play` inside `when`/`if` and `animated` are not built yet.
+   `play = [A, B]` runs several at once on both targets; the list holds names,
+   and each takes its duration and delay from its declaration. `play` inside
+   `if` and `animated` are not built yet: `if` changes style properties only,
+   so put the animated element itself under the `if`. Allowing it needs the
+   animation to be chosen at runtime: an attribute holding the chosen name,
+   with one CSS rule per name on the web and one timeline per name natively.
 2. Native keyframe track. Done in `std/gui/ui/play.salam` for frames,
    settings and `play = Name[, duration[, delay]]`. While the system asks for
    less motion nothing plays and `if reduced motion:` applies; `gui.ui` reads

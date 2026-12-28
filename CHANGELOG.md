@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
 - A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.
 - A running native page can be saved or printed as PDF as it is on screen: `render.SaveCurrent(path, id, options)` and `render.FromCurrent(id, options)` (`ذخیره صفحه کنونی`, `از صفحه کنونی`) of `pdf.render` take the whole page or the one element with that id, with what the user typed; `ui.RecordCurrent` is the step under them. `SavePage` could not do this from a button of a page app. Checked on Linux with headless windows; not run on Windows, macOS or phones. Part of #5672.
 - A web build warns (W177) when a component with variables that change is used more than 500 times in one page, since every use is compiled on its own. Checking pages with thousands of component uses is faster and takes less memory. Part of #6895.

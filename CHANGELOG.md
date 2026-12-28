@@ -518,6 +518,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Native keyframe animations: a removed or hidden element no longer keeps an animation running, a hidden one starts over when shown as on the web, a `transition` on the same element no longer takes over a property the animation is setting, and starting an animation no longer leaks memory. The UI script command `busy` prints whether the window still wants frames.
 - `salam format` no longer collapses a `mut func` method onto its header line and shifts the rest of the struct left. `std/os/desktop/appearance`, `std/os/desktop/capabilities` and `std/os/updater`, which had been formatted that way, are repaired (#6914).
 - `salam format` indents the body of a multi-line lambda, and the blocks in it, when the lambda is an argument inside parentheses; all of it used to sit at the level of the argument (#6915).
 - Native pages: an element with a `transition` no longer loses its text when the transition changes something that affects layout, and the list of a native `select` in a dark page now has a background its text can be read on. Part of #6872.

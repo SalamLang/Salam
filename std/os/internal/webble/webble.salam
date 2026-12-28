@@ -1,0 +1,654 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/internal/webble"
+@fa "بلوتوث مرورگر"
+package webble
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_obj0(): i64
+        func salam_js_array0(): i64
+        func salam_js_to_bool(value: i64): bool
+    end
+
+    const _common := "00001800,0000180a,0000180d,0000180f,00001805,00001809,00001810,00001816,00001818,0000181a,0000181d,0000ffe0"
+    const _base := "-0000-1000-8000-00805f9b34fb"
+    const _serial := "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+    const _connect_ms := 30000
+
+    mut _hook := (): ret end
+    mut _asked := false
+    mut _state := 0
+    mut _turn := 0
+    mut _scanning := false
+    mut _wanted := Vector {} as Vector<str>
+    mut _ids := Vector {} as Vector<str>
+    mut _names := Vector {} as Vector<str>
+    mut _devs := Vector {} as Vector<i64>
+    mut _links := Vector {} as Vector<int>
+    mut _rounds := Vector {} as Vector<int>
+    mut _tails := Vector {} as Vector<i64>
+    mut _timers := Vector {} as Vector<i64>
+    mut _heard := Vector {} as Vector<bool>
+    mut _listed := Vector {} as Vector<str>
+    mut _keys := Vector {} as Vector<str>
+    mut _chars := Vector {} as Vector<i64>
+    mut _props := Vector {} as Vector<int>
+    mut _reads := Vector {} as Vector<int>
+    mut _read_ends := Vector {} as Vector<int>
+    mut _writes := Vector {} as Vector<int>
+    mut _write_ends := Vector {} as Vector<int>
+    mut _values := Vector {} as Vector<str>
+    mut _subbed := Vector {} as Vector<bool>
+    mut _hearing := Vector {} as Vector<bool>
+    mut _inbox := Vector {} as Vector<str>
+
+    func _api(): i64:
+        nav := dom.Global("navigator")
+        ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "bluetooth")
+    end
+
+    func _wake():
+        _hook()
+    end
+
+    func _available(yes: bool):
+        next := yes ? 3 : 2
+        if next != _state:
+            _state = next
+            _wake()
+        end
+    end
+
+    func _ask():
+        if _asked:
+            ret
+        end
+        _asked = true
+        api := _api()
+        if salam_js_typeof(dom.GetProp(api, "getAvailability")) != "function":
+            _state = 3
+            ret
+        end
+        _p := salam_js_call(dom.Call0(api, "getAvailability"), "then", (v: i64):
+            _available(salam_js_to_bool(v))
+        end, (_e: i64): _available(false) end)
+        if salam_js_typeof(dom.GetProp(api, "addEventListener")) == "function":
+            _a := salam_js_call(api, "addEventListener", "availabilitychanged", (ev: i64):
+                _available(dom.GetBool(ev, "value"))
+            end)
+        end
+    end
+
+    func _clean(text: str): str:
+        ret str.Replace(str.Replace(text, "\x1f", " "), "\x1e", " ")
+    end
+
+    func _device(id: str): int:
+        repeat _ids.Len() in i:
+            if _ids[i] == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _char(id: str, svc: str, chr: str): int:
+        key := id + "|" + svc + "|" + chr
+        repeat _keys.Len() in i:
+            if _keys[i] == key:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _resolved(): i64:
+        ret dom.Call0(dom.Global("Promise"), "resolve")
+    end
+
+    func _settle(i: int):
+        if _timers[i] != 0:
+            dom.ClearTimeout(_timers[i])
+            _timers.Set(i, 0)
+        end
+    end
+
+    func _forget(i: int):
+        _settle(i)
+        _rounds.Set(i, _rounds[i] + 1)
+        _tails.Set(i, _resolved())
+        _listed.Set(i, "")
+        prefix := _ids[i] + "|"
+        repeat _keys.Len() in k:
+            if _keys[k].StartsWith(prefix):
+                _keys.Set(k, "")
+                _subbed.Set(k, false)
+                if _reads[k] == 1:
+                    _reads.Set(k, 4)
+                end
+                if _writes[k] == 1:
+                    _writes.Set(k, 4)
+                end
+            end
+        end
+    end
+
+    func _drop_link(i: int, state: int):
+        _links.Set(i, state)
+        _forget(i)
+        server := dom.GetProp(_devs[i], "gatt")
+        if not salam_js_is_nullish(server) and dom.GetBool(server, "connected"):
+            _d := dom.Call0(server, "disconnect")
+        end
+        _wake()
+    end
+
+    func _remember(dev: i64):
+        id := dom.GetStr(dev, "id")
+        name := salam_js_is_nullish(dom.GetProp(dev, "name")) ? "" : _clean(dom.GetStr(dev, "name"))
+        i := _device(id)
+        if i >= 0:
+            _names.Set(i, name)
+            if _devs[i] == dev:
+                ret
+            end
+            _forget(i)
+            _links.Set(i, 0)
+            _devs.Set(i, dev)
+            _heard.Set(i, false)
+        else:
+            _ids.Push(id)
+            _names.Push(name)
+            _devs.Push(dev)
+            _links.Push(0)
+            _rounds.Push(0)
+            _tails.Push(_resolved())
+            _timers.Push(0)
+            _heard.Push(false)
+            _listed.Push("")
+        end
+    end
+
+    func _optional(): i64:
+        list := salam_js_array0()
+        common := _common.Split(",")
+        each one in common:
+            _a := salam_js_call(list, "push", one + _base)
+        end
+        _b := salam_js_call(list, "push", _serial)
+        each one in _wanted:
+            _c := salam_js_call(list, "push", one)
+        end
+        ret list
+    end
+
+    func _want(uuid: str):
+        each one in _wanted:
+            if one == uuid:
+                ret
+            end
+        end
+        _wanted.Push(str.Clone(uuid))
+    end
+
+    func _gesture(): bool:
+        nav := dom.Global("navigator")
+        activation := dom.GetProp(nav, "userActivation")
+        ret salam_js_is_nullish(activation) or dom.GetBool(activation, "isActive")
+    end
+
+    func _scan_over(turn: int):
+        if turn == _turn:
+            _scanning = false
+            _wake()
+        end
+    end
+
+    func _connected(i: int, turn: int):
+        if _rounds[i] != turn:
+            ret
+        end
+        _settle(i)
+        _links.Set(i, 2)
+        _wake()
+    end
+
+    func _broken(i: int, turn: int):
+        if _rounds[i] == turn and _links[i] == 1:
+            _drop_link(i, 3)
+        end
+    end
+
+    func _flags(props: i64): int:
+        mut out := 0
+        if dom.GetBool(props, "broadcast"):
+            out |= 1
+        end
+        if dom.GetBool(props, "read"):
+            out |= 2
+        end
+        if dom.GetBool(props, "writeWithoutResponse"):
+            out |= 4
+        end
+        if dom.GetBool(props, "write"):
+            out |= 8
+        end
+        if dom.GetBool(props, "notify"):
+            out |= 16
+        end
+        if dom.GetBool(props, "indicate"):
+            out |= 32
+        end
+        if dom.GetBool(props, "authenticatedSignedWrites"):
+            out |= 64
+        end
+        ret out
+    end
+
+    func _add_record(i: int, record: str):
+        old := _listed[i]
+        _listed.Set(i, old == "" ? record : old + "\x1e" + record)
+    end
+
+    func _add_char(i: int, svc: str, obj: i64):
+        uuid := dom.GetStr(obj, "uuid")
+        flags := _flags(dom.GetProp(obj, "properties"))
+        _add_record(i, svc + "\x1f" + uuid + "\x1f" + str.FromInt(flags))
+        _keys.Push(_ids[i] + "|" + svc + "|" + uuid)
+        _chars.Push(obj)
+        _props.Push(flags)
+        _reads.Push(0)
+        _read_ends.Push(0)
+        _writes.Push(0)
+        _write_ends.Push(0)
+        _values.Push("")
+        _subbed.Push(false)
+        _hearing.Push(false)
+    end
+
+    func _walk(i: int, turn: int, services: i64, at: int):
+        if _rounds[i] != turn:
+            ret
+        end
+        if at >= dom.CountOf(services) as int:
+            _connected(i, turn)
+            ret
+        end
+        service := dom.ItemAt(services, at as i64)
+        svc := dom.GetStr(service, "uuid")
+        _p := salam_js_call(dom.Call0(service, "getCharacteristics"), "then", (list: i64):
+            if _rounds[i] == turn:
+                count := dom.CountOf(list) as int
+                if count == 0:
+                    _add_record(i, svc + "\x1f\x1f0")
+                end
+                repeat count in k:
+                    _add_char(i, svc, dom.ItemAt(list, k as i64))
+                end
+                _walk(i, turn, services, at + 1)
+            end
+        end, (_e: i64):
+            if _rounds[i] == turn:
+                _add_record(i, svc + "\x1f\x1f0")
+                _walk(i, turn, services, at + 1)
+            end
+        end)
+    end
+
+    func _hex(view: i64): str:
+        if salam_js_is_nullish(view):
+            ret ""
+        end
+        n := dom.GetNum(view, "byteLength") as int
+        bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(view, "buffer"), dom.GetNum(view, "byteOffset"), n)
+        digits := "0123456789abcdef"
+        mut out := ""
+        repeat n in i:
+            v := dom.GetNum(bytes, str.FromInt(i)) as int
+            out = out + digits.Substr(v >> 4, 1) + digits.Substr(v & 15, 1)
+        end
+        ret out
+    end
+
+    func _nibble(c: int): int:
+        ret c >= 97 ? c - 87 : c - 48
+    end
+
+    func _bytes(hex: str): i64:
+        n := hex.Len() / 2
+        out := salam_js_new(dom.Global("Uint8Array"), n)
+        raw := hex as u8*
+        repeat n in i:
+            v := (_nibble(raw[i * 2] as int) << 4) | _nibble(raw[i * 2 + 1] as int)
+            dom.SetNum(out, str.FromInt(i), v as f64)
+        end
+        ret out
+    end
+
+    func _fault(e: i64): int:
+        if salam_js_is_nullish(e):
+            ret 4
+        end
+        name := dom.GetStr(e, "name")
+        ret name == "SecurityError" or name == "NotAllowedError" or name == "NotPermittedError" ? 3 : 4
+    end
+
+    func _queue(i: int, turn: int, start: func (i64) i64):
+        run := (v: i64):
+            if _rounds[i] != turn:
+                ret v
+            end
+            ret start(v)
+        end
+        _tails.Set(i, salam_js_call(_tails[i], "then", run, run))
+    end
+
+    func _read_end(k: int, key: str, state: int):
+        if _keys[k] != key:
+            ret
+        end
+        _read_ends.Set(k, _read_ends[k] - 1)
+        if _read_ends[k] == 0:
+            _reads.Set(k, state)
+        end
+        _wake()
+    end
+
+    func _write_end(k: int, key: str, state: int):
+        if _keys[k] != key:
+            ret
+        end
+        _write_ends.Set(k, _write_ends[k] - 1)
+        if _write_ends[k] == 0:
+            _writes.Set(k, state)
+        end
+        _wake()
+    end
+
+    func _changed(k: int, key: str, view: i64):
+        if _keys[k] != key or _read_ends[k] > 0 or not _subbed[k]:
+            ret
+        end
+        value := _hex(view)
+        _values.Set(k, value)
+        _inbox.Push(str.Replace(key, "|", "\x1f") + "\x1f" + value)
+        _wake()
+    end
+
+    @en "OnWake"
+    @fa "هنگام بیدار شدن"
+    pub func OnWake(hook: func ()):
+        _hook = hook
+    end
+
+    @en "Supported"
+    @fa "پشتیبانی"
+    pub func Supported(): bool:
+        if salam_js_is_nullish(_api()):
+            ret false
+        end
+        _ask()
+        ret _state != 2
+    end
+
+    @en "State"
+    @fa "وضعیت"
+    pub func State(): int:
+        if salam_js_is_nullish(_api()):
+            ret 1
+        end
+        _ask()
+        ret _state
+    end
+
+    @en "ScanFor"
+    @fa "جستجوی ویژه"
+    pub func ScanFor(filter: str): bool:
+        state := State()
+        if state == 1 or state == 2 or not _gesture():
+            ret false
+        end
+        how := salam_js_obj0()
+        if filter == "":
+            dom.SetBool(how, "acceptAllDevices", true)
+        else:
+            filters := salam_js_array0()
+            parts := filter.Split("|")
+            each part in parts:
+                if part.Len() > 0:
+                    one := salam_js_obj0()
+                    list := salam_js_array0()
+                    _a := salam_js_call(list, "push", part)
+                    dom.SetProp(one, "services", list)
+                    _b := salam_js_call(filters, "push", one)
+                    _want(part)
+                end
+            end
+            dom.SetProp(how, "filters", filters)
+        end
+        dom.SetProp(how, "optionalServices", _optional())
+        _turn++
+        turn := _turn
+        _scanning = true
+        _p := salam_js_call(salam_js_call(_api(), "requestDevice", how), "then", (dev: i64):
+            if turn == _turn:
+                _remember(dev)
+                _scan_over(turn)
+            end
+        end, (_e: i64): _scan_over(turn) end)
+        ret true
+    end
+
+    @en "StopScan"
+    @fa "توقف جستجو"
+    pub func StopScan(): bool:
+        if not _scanning:
+            ret false
+        end
+        _turn++
+        _scanning = false
+        ret true
+    end
+
+    @en "Scanning"
+    @fa "در حال جستجو"
+    pub func Scanning(): bool:
+        ret _scanning
+    end
+
+    @en "Devices"
+    @fa "دستگاه ها"
+    pub func Devices(): str:
+        mut out := ""
+        repeat _ids.Len() in i:
+            out = out + (i > 0 ? "\x1e" : "") + _ids[i] + "\x1f" + _names[i] + "\x1f0\x1f0"
+        end
+        ret out
+    end
+
+    @en "Connect"
+    @fa "وصل کردن"
+    pub func Connect(id: str): bool:
+        i := _device(id)
+        if i < 0 or State() == 2:
+            ret false
+        end
+        if _links[i] == 1 or _links[i] == 2:
+            ret true
+        end
+        dev := _devs[i]
+        server := dom.GetProp(dev, "gatt")
+        if salam_js_is_nullish(server):
+            ret false
+        end
+        _forget(i)
+        _links.Set(i, 1)
+        turn := _rounds[i]
+        if not _heard[i]:
+            _heard.Set(i, true)
+            _a := salam_js_call(dev, "addEventListener", "gattserverdisconnected", (_e: i64):
+                k := _device(dom.GetStr(dev, "id"))
+                if k >= 0 and _devs[k] == dev and (_links[k] == 1 or _links[k] == 2):
+                    _drop_link(k, _links[k] == 1 ? 3 : 0)
+                end
+            end)
+        end
+        _timers.Set(i, dom.SetTimeout((): _broken(i, turn) end, _connect_ms as i64))
+        linked := salam_js_call(dom.Call0(server, "connect"), "then", (_v: i64):
+            ret dom.Call0(server, "getPrimaryServices")
+        end)
+        _p := salam_js_call(linked, "then", (services: i64):
+            _walk(i, turn, services, 0)
+        end, (_e: i64): _broken(i, turn) end)
+        ret true
+    end
+
+    @en "Disconnect"
+    @fa "قطع کردن"
+    pub func Disconnect(id: str): bool:
+        i := _device(id)
+        if i < 0 or (_links[i] != 1 and _links[i] != 2):
+            ret false
+        end
+        _drop_link(i, 0)
+        ret true
+    end
+
+    @en "LinkState"
+    @fa "وضعیت پیوند"
+    pub func LinkState(id: str): int:
+        i := _device(id)
+        ret i < 0 ? 0 : _links[i]
+    end
+
+    @en "Services"
+    @fa "سرویس ها"
+    pub func Services(id: str): str:
+        i := _device(id)
+        if i < 0 or _links[i] != 2:
+            ret ""
+        end
+        ret str.Clone(_listed[i])
+    end
+
+    @en "Read"
+    @fa "خواندن"
+    pub func Read(id: str, svc: str, chr: str): bool:
+        i := _device(id)
+        k := _char(id, svc, chr)
+        if i < 0 or k < 0 or _links[i] != 2:
+            ret false
+        end
+        key := str.Clone(_keys[k])
+        obj := _chars[k]
+        _reads.Set(k, 1)
+        _read_ends.Set(k, _read_ends[k] + 1)
+        _queue(i, _rounds[i], (_v: i64):
+            ret salam_js_call(salam_js_call(obj, "readValue"), "then", (view: i64):
+                if _keys[k] == key:
+                    _values.Set(k, _hex(view))
+                end
+                _read_end(k, key, 2)
+            end, (e: i64): _read_end(k, key, _fault(e)) end)
+        end)
+        ret true
+    end
+
+    @en "Write"
+    @fa "نوشتن"
+    pub func Write(id: str, svc: str, chr: str, hex: str, response: bool): bool:
+        i := _device(id)
+        k := _char(id, svc, chr)
+        if i < 0 or k < 0 or _links[i] != 2:
+            ret false
+        end
+        key := str.Clone(_keys[k])
+        obj := _chars[k]
+        data := _bytes(hex)
+        method := response ? "writeValueWithResponse" : "writeValueWithoutResponse"
+        _writes.Set(k, 1)
+        _write_ends.Set(k, _write_ends[k] + 1)
+        _queue(i, _rounds[i], (_v: i64):
+            ret salam_js_call(salam_js_call(obj, method, data), "then", (_d: i64):
+                _write_end(k, key, 2)
+            end, (e: i64): _write_end(k, key, _fault(e)) end)
+        end)
+        ret true
+    end
+
+    @en "Subscribe"
+    @fa "مشترک شدن"
+    pub func Subscribe(id: str, svc: str, chr: str, enable: bool): bool:
+        i := _device(id)
+        k := _char(id, svc, chr)
+        if i < 0 or k < 0 or _links[i] != 2 or (_props[k] & 48) == 0:
+            ret false
+        end
+        key := str.Clone(_keys[k])
+        obj := _chars[k]
+        if enable and not _hearing[k]:
+            _hearing.Set(k, true)
+            _a := salam_js_call(obj, "addEventListener", "characteristicvaluechanged", (ev: i64):
+                _changed(k, key, dom.GetProp(dom.GetProp(ev, "target"), "value"))
+            end)
+        end
+        _subbed.Set(k, enable)
+        _queue(i, _rounds[i], (_v: i64):
+            done := salam_js_call(obj, enable ? "startNotifications" : "stopNotifications")
+            ret salam_js_call(done, "catch", (_e: i64):
+                if enable and _keys[k] == key:
+                    _subbed.Set(k, false)
+                    _wake()
+                end
+            end)
+        end)
+        ret true
+    end
+
+    @en "OpState"
+    @fa "وضعیت عملیات"
+    pub func OpState(id: str, svc: str, chr: str, kind: int): int:
+        k := _char(id, svc, chr)
+        if k < 0:
+            ret 0
+        end
+        ret kind == 0 ? _reads[k] : _writes[k]
+    end
+
+    @en "LastValue"
+    @fa "آخرین مقدار"
+    pub func LastValue(id: str, svc: str, chr: str): str:
+        k := _char(id, svc, chr)
+        ret k < 0 ? "" : str.Clone(_values[k])
+    end
+
+    @en "Take"
+    @fa "برداشتن"
+    pub func Take(): str:
+        mut out := ""
+        repeat _inbox.Len() in i:
+            out = out + (i > 0 ? "\x1e" : "") + _inbox[i]
+        end
+        _inbox.Clear()
+        ret out
+    end
+end

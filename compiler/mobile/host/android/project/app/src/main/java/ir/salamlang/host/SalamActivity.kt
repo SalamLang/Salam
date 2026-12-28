@@ -308,6 +308,14 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.nativeLifecycle(0)
     }
 
+    // A picker or chooser the app opens itself is not the user leaving (see Pip.leaving).
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        if (requestCode >= 0 || intent.action == Intent.ACTION_CHOOSER) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+        }
+        super.startActivityForResult(intent, requestCode, options)
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         Pip.leaving(this)
@@ -315,7 +323,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        Pip.changed(isInPictureInPictureMode)
+        Pip.changed()
     }
 
     override fun onResume() {
@@ -323,6 +331,22 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         AuthSession.resumed()
         super.onResume()
         Host.nativeLifecycle(1)
+    }
+
+    // Stopped, not paused: a floating window is paused but still on screen.
+    override fun onStop() {
+        Web.paused()
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Web.resumed()
+    }
+
+    override fun onDestroy() {
+        Web.released(this)
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

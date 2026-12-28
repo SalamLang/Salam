@@ -1,0 +1,224 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import str
+import gui.paint
+import gui.typeset
+
+const _MAP_WHEEL := 40.0
+const _MAP_SLOP := 3.0
+
+mut _mpan := false
+mut _mpanned := false
+mut _mpan_x := 0.0
+mut _mpan_y := 0.0
+mut _mwheel := 0.0
+mut _mpinch := -1
+
+// A map keeps where the person moved it until the page asks for another place.
+func _map_sig(map: int): i64:
+    mut h := 1 as i64
+    h = _hstr(_hstr(h, _attr(_e.dom, map, "data-lat")), "|")
+    h = _hstr(_hstr(h, _attr(_e.dom, map, "data-lon")), "|")
+    ret _hstr(h, _attr(_e.dom, map, "data-zoom"))
+end
+
+func _map_view(map: int, lat &: f64, lon &: f64, zoom &: int):
+    if map < _e.ctl.Len():
+        c := _e.ctl[map]
+        if c.map_sig != (0 as i64) and c.map_sig == _map_sig(map):
+            lat = c.map_lat
+            lon = c.map_lon
+            zoom = c.map_zoom
+            ret
+        end
+    end
+    lat = _attr_f(map, "data-lat", 0.0)
+    lon = _attr_f(map, "data-lon", 0.0)
+    zoom = math.Round(math.Max(0.0, math.Min(19.0, _attr_f(map, "data-zoom", 2.0)))) as int
+end
+
+func _map_world(zoom: int): f64:
+    ret 256.0 * math.Pow(2.0, zoom as f64)
+end
+
+func _map_set(map: int, lat: f64, lon: f64, zoom: int):
+    if map >= _e.ctl.Len():
+        ret
+    end
+    mut c := _e.ctl.Ref(map)
+    c.map_sig = _map_sig(map)
+    c.map_lat = lat
+    c.map_lon = lon
+    c.map_zoom = zoom
+    each k in _e.dom.nodes[map].kids:
+        if _e.dom.nodes[k].kind == "map marker":
+            _restyle_tree(k)
+        end
+    end
+    _e.dirty_layout = true
+    _damage_node(map)
+end
+
+func _map_move(map: int, dx: f64, dy: f64):
+    mut lat := 0.0
+    mut lon := 0.0
+    mut zoom := 0
+    _map_view(map, lat, lon, zoom)
+    world := _map_world(zoom)
+    mut x := _map_x(lon, world) + dx
+    x -= math.Floor(x / world) * world
+    y := math.Max(0.0, math.Min(world, _map_y(lat, world) + dy))
+    n := math.PI * (1.0 - 2.0 * y / world)
+    north := math.Atan((math.Exp(n) - math.Exp(-n)) / 2.0) * 180.0 / math.PI
+    _map_set(map, north, x / world * 360.0 - 180.0, zoom)
+end
+
+func _map_zoom_to(map: int, level: int):
+    mut lat := 0.0
+    mut lon := 0.0
+    mut zoom := 0
+    _map_view(map, lat, lon, zoom)
+    want := math.MaxI(0, math.MinI(19, level))
+    if want != zoom:
+        _map_set(map, lat, lon, want)
+    end
+end
+
+func _map_zoom(map: int): int:
+    mut lat := 0.0
+    mut lon := 0.0
+    mut zoom := 0
+    _map_view(map, lat, lon, zoom)
+    ret zoom
+end
+
+func _map_at(node: int): int:
+    mut n := node
+    until n < 0 or n >= _e.dom.nodes.Len():
+        if _e.dom.nodes[n].kind == "map view":
+            ret n
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret -1
+end
+
+// A marker or a control on a map takes the press itself.
+func _map_drag_target(node: int): int:
+    mut n := node
+    until n < 0 or n >= _e.dom.nodes.Len():
+        if _e.dom.nodes[n].kind == "map view":
+            ret n
+        end
+        if _e.dom.nodes[n].kind == "map marker" or _is_control(n) or
+            _e.dom.nodes[n].k == _K_BUTTON:
+            break
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret -1
+end
+
+func _map_press(node: int, x: f64, y: f64):
+    _mpan = _map_drag_target(node) >= 0
+    _mpanned = false
+    _mpan_x = x
+    _mpan_y = y
+end
+
+func _map_drag(x: f64, y: f64): bool:
+    if not _mpan:
+        ret false
+    end
+    map := _map_drag_target(_e.capture)
+    if map < 0:
+        ret false
+    end
+    dx := _mpan_x - x
+    dy := _mpan_y - y
+    if not _mpanned and math.Abs(dx) + math.Abs(dy) <= _MAP_SLOP:
+        ret false
+    end
+    _mpanned = true
+    _mpan_x = x
+    _mpan_y = y
+    _map_move(map, dx, dy)
+    ret true
+end
+
+// True when the press that ends here moved a map, so it is not a click.
+func _map_release(): bool:
+    moved := _mpan and _mpanned
+    _mpan = false
+    _mpanned = false
+    ret moved
+end
+
+func _map_wheel(node: int, dy: f64): bool:
+    map := _map_at(node)
+    if map < 0:
+        ret false
+    end
+    _mwheel += dy
+    if math.Abs(_mwheel) >= _MAP_WHEEL:
+        _map_zoom_to(map, _map_zoom(map) + (_mwheel < 0.0 ? 1 : -1))
+        _mwheel = 0.0
+    end
+    ret true
+end
+
+func _map_pinch_start(node: int):
+    map := _map_at(node)
+    _mpinch = map < 0 ? -1 : _map_zoom(map)
+end
+
+func _map_pinch(node: int, scale: f64):
+    map := _map_at(node)
+    if map < 0 or _mpinch < 0 or scale <= 0.0:
+        ret
+    end
+    _map_zoom_to(map, _mpinch + (math.Round(math.Log(scale) / math.Log(2.0)) as int))
+end
+
+func _paint_attribution(cv &: paint.Canvas, map: int):
+    text := _attr(_e.dom, map, "data-attribution")
+    if text.Len() == 0:
+        ret
+    end
+    b := _e.boxes[map]
+    k := _e.scale
+    mut spans := Vector {} as Vector<typeset.TextSpan>
+    mut span := _span_for(map, text)
+    span.size = 11.0 * k
+    spans.Push(span)
+    mut p := typeset.NewParagraph(_fc, spans, typeset.ParagraphStyle {})
+    mut l := typeset.LayoutParagraph(p, _fc, 0.0)
+    w := l.width + 12.0 * k
+    h := l.height + 2.0 * k
+    x := (b.x + b.w) * k - w
+    y := (b.y + b.h) * k - h
+    _px_fill_rect(cv, paint.Rect { x = x, y = y, width = w, height = h }, paint.Color {
+        r = 255,
+        g = 255,
+        b = 255,
+        a = 204
+    })
+    _draw_layout(cv, l, x + 6.0 * k, y + 1.0 * k, _grey(17))
+    typeset.FreeLayout(l)
+    typeset.FreeParagraph(p)
+    spans.Free()
+end

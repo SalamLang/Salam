@@ -532,6 +532,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A build that reuses cached library objects links its own copies, so another build running at the same time can no longer remove one before the linker opens it (`cannot open ... .o`). A failed cached link that is built again without the cache is no longer logged as an error. #6961.
 - A `try:` block with `catch e:` parses inside a lambda argument; the call with `try` on the line above took the `catch` as its own default value and the build stopped with E400 (#6946).
 - `salam check --target=<triple>` on a page file checks it as a native build for that system, so errors in code compiled only there are reported; before, the target was ignored and the page was checked as a web page (#6928).
 - API projects: a handler that can throw and returns a `Vector<str>` of texts it made now frees the texts, not only the list, in projects without a database. A list that `store/` holds, borrowed texts and literals are left as before. Part of #5873.

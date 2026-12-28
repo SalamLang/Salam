@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A web build warns (W177) when a component with variables that change is used more than 500 times in one page, since every use is compiled on its own. Checking pages with thousands of component uses is faster and takes less memory. Part of #6895.
 - `rand` has the seeded generator `Rng` with `NewRng`, which `matrix` and `ai.tensor` each had a copy of. `matrix.Rng` and `tensor.Rng` are now aliases of `rand.Rng` and give the same numbers as before. Part of #6386.
 - `ai.nn` has `MatrixDataset`, `BatchIter`, `XTensor`, `YLabels` and `LoadImageFolder`, which moved there from `data`. The `data` names still work and are deprecated; `data.MatrixDataset` and `data.BatchIter` are aliases of the `ai.nn` types. Part of #6386.
 - Native pages run `drag enter`, `drag over`, `drag leave`, `drop` and `paste`, which never ran before. Files dragged from the file manager onto the window reach `files.EventFiles()` on Linux (X11) and 64 bit Windows, elements with `draggable` can be dragged within the page, and Ctrl+V passes clipboard files or an image. On the web a page with a `drop` handler no longer needs its own `dragover` code to stop the browser opening the file. macOS, Wayland, Android and iOS do not take dropped files; `ui.CanDropFiles()` says so. `gui.window` gains `AcceptFiles` and `ClipboardFiles`, `gui.ui` gains `NativeHandle`, and `gui.drop` on Windows now returns the dropped files instead of an empty list. Part of #6941.

@@ -128,7 +128,10 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
    `play` inside `when`/`if` and `animated` are not built yet.
 2. Native keyframe track. Done in `std/gui/ui/play.salam` for frames,
    settings and `play = Name[, duration[, delay]]`; native pages do not read a
-   reduced motion setting yet. Tests are `keyframes` under `tests/*/ui`.
+   reduced motion setting yet. As in a browser, an element that is not
+   displayed runs nothing and starts over when shown, and a property an
+   animation is setting does not start a transition. Tests are `keyframes` and
+   `keyframes_state` under `tests/*/ui`.
 3. `enter` and `exit` with delayed removal in the patch step (web and
    native), then `shared`.
 

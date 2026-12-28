@@ -1480,15 +1480,9 @@ func lay_play_part(a &: at.Ast, v: int, out &: str): bool:
     ret false
 end
 
-// lay_check_play checks `play = Name`, `play = Name, 2s` and
-// `play = Name, 2s, 300ms` (the animation, its duration and its delay) and
-// stores the parts as one string, split by \x1f, for the generator. The
-// animation itself is looked up when the page is put together.
-func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
-    v := at.Get(a, aid).a
-    if v == 0:
-        ret
-    end
+// lay_play_one reads one animation of a `play` value, a name or a name with
+// its duration and delay, as parts split by \x1f.
+func lay_play_one(a &: at.Ast, v: int, out &: str): bool:
     mut parts := Vector {} as Vector<int>
     defer parts.Free()
     if at.KindOf(a, v) == at.AST_TUPLE:
@@ -1498,16 +1492,52 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
     else:
         parts.Push(v)
     end
+    if parts.Len() > 3:
+        ret false
+    end
     mut pieces := Vector {} as Vector<str>
     defer pieces.Free()
-    mut ok := parts.Len() <= 3
     repeat parts.Len() in i:
         mut t := ""
         if not lay_play_part(a, parts.Get(i), t) or str.Len(str.Trim(t)) == 0:
+            ret false
+        end
+        pieces.Push(str.Trim(t))
+    end
+    out = str.Join(pieces, "\x1f")
+    ret true
+end
+
+// lay_check_play checks `play = Name`, `play = Name, 2s` and
+// `play = Name, 2s, 300ms` (the animation, its duration and its delay) and
+// stores the parts as one string, split by \x1f, for the generator. The
+// animation itself is looked up when the page is put together.
+func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
+    v := at.Get(a, aid).a
+    if v == 0:
+        ret
+    end
+    // `play = [Slide, Fade]` runs several at once; the animations are stored
+    // split by \x1e.
+    mut items := Vector {} as Vector<int>
+    defer items.Free()
+    if at.KindOf(a, v) == at.AST_ARRAY_LIT:
+        repeat at.ChildCount(a, v) in i:
+            items.Push(at.Child(a, v, i))
+        end
+    else:
+        items.Push(v)
+    end
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut ok := items.Len() > 0
+    repeat items.Len() in i:
+        mut one := ""
+        if not lay_play_one(a, items.Get(i), one):
             ok = false
             break
         end
-        pieces.Push(str.Trim(t))
+        names.Push(one)
     end
     if not ok:
         serr(
@@ -1520,7 +1550,7 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
         )
         ret
     end
-    text := str.Join(pieces, "\x1f")
+    text := str.Join(names, "\x1e")
     lit := lay_mk_literal(a, v, LayVal { kind = LV_STR, s = text })
     mut an := at.Get(a, aid)
     an.a = lit
@@ -3672,7 +3702,7 @@ pub func LayoutPlayIsAnimation(a &: at.Ast, vid: int): bool:
         ret false
     end
     v := at.Get(a, vid)
-    if v.kind == at.AST_TUPLE or v.kind == at.AST_IDENTIFIER:
+    if v.kind == at.AST_TUPLE or v.kind == at.AST_IDENTIFIER or v.kind == at.AST_ARRAY_LIT:
         ret true
     end
     if v.kind != at.AST_LITERAL:

@@ -100,6 +100,26 @@ expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation("com.
 expect "$plug/out/project/salam_my_dep_0/src/main/java/ir/test/dep/Empty.java" 'class Empty'
 expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'compileOnly(project(":salam_bridge"))'
 expect "$plug/out/project/salam_bridge/src/main/java/ir/salamlang/plugin/SalamEvents.kt" 'object SalamEvents'
+mkdir -p "$plug/dep/android/libs" "$plug/dep/android/jniLibs/x86_64"
+: >"$plug/dep/android/libs/vendor-1.0.jar"
+: >"$plug/dep/android/libs/reader.aar"
+: >"$plug/dep/android/jniLibs/x86_64/libvendor.so"
+sh "$ROOT/tools/bash/build-android-app.sh" "$plug/app/main.salam" --out "$plug/out" --abi x86_64 --no-apk >"$WORK/plug.txt" 2>&1 || {
+    cat "$WORK/plug.txt" >&2
+    exit 1
+}
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation(files("libs/vendor-1.0.jar"))'
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'compileOnly(files("libs/reader.aar"))'
+expect "$plug/out/project/app/build.gradle.kts" 'implementation(files("../salam_my_dep_0/libs/reader.aar"))'
+for file in libs/vendor-1.0.jar libs/reader.aar src/main/jniLibs/x86_64/libvendor.so; do
+    [ -f "$plug/out/project/salam_my_dep_0/$file" ] || {
+        echo "app-tool-check: the plugin file $file was not copied" >&2
+        failed=1
+    }
+done
+mv "$plug/dep/android/libs/reader.aar" "$plug/dep/android/libs/a b.aar"
+refuse "rename it" "$plug/app/main.salam" --out "$plug/out" --no-apk
+rm "$plug/dep/android/libs/a b.aar"
 printf '[plugin.android]\ndependencies = ["a:b:1\\")"]\n' >"$plug/dep/salam.toml"
 refuse "group:artifact:version" "$plug/app/main.salam" --out "$plug/out" --no-apk
 printf '[plugin.android]\ndir = "../app"\n' >"$plug/dep/salam.toml"
@@ -120,7 +140,7 @@ fi
 widget=$WORK/widget
 mkdir -p "$widget"
 cp "$WORK/app/main.salam" "$widget/main.salam"
-printf '[widget.today]\ntitle = "Today & tomorrow"\nsize = "3x2"\n' >"$widget/salam.toml"
+printf '[widget.today]\ntitle = "Today & tomorrow"\ndescription = "%%s of %%d"\nsize = "3x2"\n' >"$widget/salam.toml"
 sh "$ROOT/tools/bash/build-android-app.sh" "$widget/main.salam" --out "$widget/out" --abi x86_64 --no-apk >"$WORK/widget.txt" 2>&1 || {
     cat "$WORK/widget.txt" >&2
     exit 1
@@ -129,6 +149,7 @@ src=$widget/out/project/app/src/main
 expect "$src/AndroidManifest.xml" 'ir.salamlang.widget.Widget_today'
 expect "$src/res/xml/salam_widget_today.xml" 'android:minWidth="180dp"'
 expect "$src/res/values/salam_widget_strings.xml" 'Today &amp; tomorrow'
+expect "$src/res/values/salam_widget_strings.xml" 'formatted="false">"%s of %d"'
 expect "$src/java/ir/salamlang/widget/Widget_today.kt" 'SalamWidget("today")'
 printf '[widget.Today]\ntitle = "x"\n' >"$widget/salam.toml"
 refuse "lower case" "$widget/main.salam" --out "$widget/out" --no-apk

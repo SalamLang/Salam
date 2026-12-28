@@ -18,7 +18,8 @@ import math
 import gui.style
 
 // Keyframe animations of native pages. 'play = Name' reaches the element as
-// the 'salam-play' attribute: a line with the timing, the number of runs,
+// the 'salam-play' attribute, the animations of a list split by \x1e. Each one
+// is a line with the timing, the number of runs,
 // whether to alternate and the fill, then one line for each value of each
 // frame with its percentage, style property and text.
 
@@ -32,6 +33,7 @@ struct _Play:
     pub node: int = -1
     pub uid: int = 0
     pub spec: str = ""
+    pub slot: int = 0
     pub started: bool = false
     pub start: i64 = 0
     pub duration: f64 = 0.0
@@ -91,6 +93,7 @@ func _play_timing(text: str, p &: _Play):
         p.delay = t.delay
         p.ease = t.easing
     end
+    s.transition.Free()
     _free_value(v)
 end
 
@@ -123,13 +126,13 @@ func _play_parse(spec: str, p &: _Play):
     end
 end
 
-// _play_find returns the state of the animation of a node, starting a new one
-// for a new element or a changed animation.
-func _play_find(node: int, spec: str): int:
+// _play_find returns the state of one animation of a node, starting a new one
+// for a new element or a changed 'play'.
+func _play_find(node: int, spec: str, slot: int, one: str): int:
     uid := _e.ctl[node].uid
     mut k := -1
     repeat _e.plays.Len() in i:
-        if _e.plays[i].uid == uid:
+        if _e.plays[i].uid == uid and _e.plays[i].slot == slot:
             k = i
             break
         end
@@ -141,9 +144,9 @@ func _play_find(node: int, spec: str): int:
     mut p := _e.plays.Ref(k)
     if p.spec != spec:
         _play_free(p)
-        _e.plays[k] = _Play { uid = uid, spec = str.Clone(spec) }
+        _e.plays[k] = _Play { uid = uid, slot = slot, spec = str.Clone(spec) }
         p = _e.plays.Ref(k)
-        _play_parse(spec, p)
+        _play_parse(one, p)
     end
     p.node = node
     ret k
@@ -222,10 +225,21 @@ end
 
 func _play_apply(node: int, s &: style.Style):
     spec := _attr(_e.dom, node, "salam-play")
-    if spec.Len() == 0:
+    if spec.Len() == 0 or _e.reduced:
         ret
     end
-    k := _play_find(node, spec)
+    mut all := str.Split(spec, "\x1e")
+    defer all.Free()
+    repeat all.Len() in i:
+        // The later one wins a property two of them set, as in a browser.
+        _play_one(_play_find(node, spec, i, all[i]), s)
+    end
+    each one in all:
+        _sfree(one)
+    end
+end
+
+func _play_one(k: int, s &: style.Style):
     mut p := _e.plays.Ref(k)
     t := _play_point(p)
     if t < 0.0:
@@ -246,7 +260,22 @@ func _play_at_node(p &: _Play, node: int): bool:
     if node < 0 or node >= _e.cs.Len() or node >= _e.ctl.Len():
         ret false
     end
-    ret _e.ctl[node].uid == p.uid
+    // A scoped rerender keeps removed elements in the tree, so the uid alone
+    // does not tell that an element is still there.
+    ret _e.ctl[node].uid == p.uid and _live(node)
+end
+
+// _play_displayed tells whether the element is displayed. As in a browser, an
+// animation does not run on one that is not, and starts over when it is shown.
+func _play_displayed(node: int): bool:
+    mut n := node
+    until n >= 0:
+        if not _shown_by_parent(n) or not _e.cs[n].visible:
+            ret false
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret true
 end
 
 // _play_alive tells whether the element of an animation is still on the page,
@@ -281,10 +310,24 @@ end
 
 // _play_tick starts new animations and restyles the elements still moving.
 func _play_tick():
+    // As under the web's 'no-preference' rule, nothing plays while the system
+    // asks for less motion, and everything starts over when it stops asking.
+    if _e.reduced:
+        _play_free_all()
+        ret
+    end
     _play_sweep()
     repeat _e.plays.Len() in i:
         mut p := _e.plays.Ref(i)
-        if p.done or not _play_alive(p):
+        if not _play_alive(p):
+            continue
+        end
+        if not _play_displayed(p.node):
+            p.started = false
+            p.done = false
+            continue
+        end
+        if p.done:
             continue
         end
         // A scripted run switches to its own clock after the first frame.
@@ -301,7 +344,7 @@ func _play_running(): bool:
     mut any := false
     repeat _e.plays.Len() in i:
         mut p := _e.plays.Ref(i)
-        if p.done or not _play_alive(p):
+        if p.done or not _play_alive(p) or not _play_displayed(p.node):
             continue
         end
         if p.started and _play_over(p):
@@ -317,7 +360,7 @@ end
 func _play_pending(): bool:
     repeat _e.plays.Len() in i:
         p := _e.plays.Ref(i)
-        if not p.done and _play_alive(p):
+        if not p.done and _play_alive(p) and _play_displayed(p.node):
             ret true
         end
     end

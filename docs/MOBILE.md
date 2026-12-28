@@ -311,7 +311,11 @@ manifests. There is no iOS half yet.
 
 `device.pip` is one API for Android and the web. On Android it moves the whole
 app into picture in picture (Android 8 or later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
-The manifest allows it only when the program uses the package. There is no iOS
+The manifest allows it only when the program uses the package.
+A floating app is on screen, so the camera and media players keep going until
+it is hidden, although `OnPause` handlers still run (`pip.IsActive()` is true
+in them). A file picker or share sheet that the app opens does not count as the
+user leaving. There is no iOS
 half yet, and it has not been tried on a phone.
 
 ## Web view

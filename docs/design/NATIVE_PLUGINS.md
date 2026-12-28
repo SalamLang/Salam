@@ -94,7 +94,7 @@ The `dir` must stay inside the package, and a dependency must be exactly
 `libs/*.jar`, `libs/*.aar` and `jniLibs/<abi>/*.so` under the plugin folder are
 copied into its module. A `.jar` is an `implementation` dependency of the module.
 Gradle cannot pack a local `.aar` into another library, so the module only
-compiles against it and the app depends on it. Filenames are limited to letters,
+compiles against it and the app depends on it. `.jar` and `.aar` filenames are limited to letters,
 digits, `.`, `-`, `_` and `+`, so a name cannot write Gradle code.
 
 ## Not built

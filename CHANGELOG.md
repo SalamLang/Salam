@@ -534,6 +534,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- More growth through a callback is E258, where the program used to read freed storage: a lambda kept in a struct field that grows a container it captured, a lambda that grows a container held by a captured struct, and a callback passed down through several callers before the row is handed to it (part of #5391).
 - Web pages write an animation with `easing = spring(...)` as a `linear()` curve. The browser dropped the whole `animation` declaration before, because CSS has no `spring()`. A spring with no stiffness is now reported as an invalid value.
 - The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.
 - `tools/salam/gen-style-table.salam` reproduces the committed style tables again; it dropped the alternative Persian spellings and the `open` state, and the build failed after running it.

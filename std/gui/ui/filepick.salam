@@ -1,0 +1,198 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import os
+import net.mime
+import gui.device
+import device.files
+
+mut _fp_node := -1
+mut _fp_counts := HashMap {} as HashMap<int, int>
+mut _fp_warned := false
+
+const _FP_PREFIX := "C:\\fakepath\\"
+
+func _fp_label(node: int): str:
+    v := _control_value(node)
+    if v.StartsWith(_FP_PREFIX):
+        name := v.Substr(_FP_PREFIX.Len(), v.Len() - _FP_PREFIX.Len())
+        n := _fp_counts.GetOr(node, 1)
+        if n <= 1:
+            ret name
+        end
+        more := str.FromInt((n - 1) as i64)
+        out := name + " +" + more
+        _sfree(name)
+        _sfree(more)
+        ret out
+    end
+    ret str.Clone(_lang_of(node).StartsWith("fa") ? "انتخاب پرونده" : "Choose file")
+end
+
+func _fp_types(accept: str): str:
+    if accept.Len() == 0:
+        ret str.Clone("*/*")
+    end
+    parts := accept.Split(",")
+    defer parts.FreeAll()
+    mut out := ""
+    each part in parts:
+        t := str.Trim(part)
+        mut kind := ""
+        if t.StartsWith("."):
+            probe := "f" + t
+            found := mime.MimeType(probe)
+            semi := str.IndexOf(found, ";")
+            kind = semi >= 0 ? found.Substr(0, semi) : str.Clone(found)
+            _sfree(probe)
+            _sfree(t)
+        else:
+            kind = t
+        end
+        if kind.Len() == 0 or kind == "application/octet-stream":
+            _sfree(out)
+            ret str.Clone("*/*")
+        end
+        out = out.Len() == 0 ? str.Clone(kind) : out + "," + kind
+    end
+    ret out
+end
+
+func _fp_open(node: int):
+    if _fp_node >= 0 and files.PickState() == files.State.Waiting:
+        ret
+    end
+    _fp_node = node
+    if _e.has_win and _e.win.IsHeadless():
+        ret
+    end
+    types := _fp_types(_attr(_e.dom, node, "accept"))
+    if not files.RequestOpen(types, _has_attr(_e.dom, node, "multiple")):
+        _fp_node = -1
+        if not _fp_warned:
+            _fp_warned = true
+            println "gui.ui: this system has no file picker, so input type=file cannot open one"
+        end
+    end
+    _sfree(types)
+end
+
+func _fp_record(path: str, name: str, kind: str, size: i64): str:
+    n := str.FromInt(size)
+    out := path + "\x1f" + name + "\x1f" + kind + "\x1f" + n
+    _sfree(n)
+    ret out
+end
+
+func _fp_is_input(node: int): bool:
+    ret node >= 0 and node < _e.dom.nodes.Len() and _live(node) and _input_type(node) == "file"
+end
+
+func _fp_deliver(node: int, records: str, name: str, count: int):
+    if not _fp_is_input(node) or _is_disabled(node):
+        ret
+    end
+    value := _FP_PREFIX + name
+    _set_value(node, value)
+    _sfree(value)
+    _fp_counts.Put(node, count)
+    _e.dirty_view = true
+    _e.dirty_dom = true
+    device.SetEventFiles(records)
+    _fire(node, "input", true)
+    _fire(node, "change", true)
+    device.SetEventFiles("")
+end
+
+func _fp_poll():
+    if _fp_node < 0 or (_e.has_win and _e.win.IsHeadless()):
+        ret
+    end
+    state := files.PickState()
+    if state == files.State.Waiting:
+        ret
+    end
+    node := _fp_node
+    _fp_node = -1
+    if state != files.State.Ready:
+        if _fp_is_input(node):
+            _fire(node, "cancel", true)
+        end
+        ret
+    end
+    mut picked := files.Picked()
+    mut records := ""
+    each f in picked:
+        one := _fp_record(f.path, f.name, f.mime, f.size)
+        records = records.Len() == 0 ? one : records + "\x1e" + one
+    end
+    if picked.Len() > 0:
+        _fp_deliver(node, records, picked[0].name, picked.Len())
+    end
+    picked.Free()
+end
+
+func _fp_base(path: str): str:
+    mut start := 0
+    repeat path.Len() in i:
+        if path[i] == '/' or path[i] == '\\':
+            start = i + 1
+        end
+    end
+    ret path.Substr(start, path.Len() - start)
+end
+
+func _fp_path_records(paths: Vector<str>, from: int, first &: str, count &: int): str:
+    mut records := ""
+    count = 0
+    repeat paths.Len() - from in i:
+        path := paths[from + i]
+        if not os.Exists(path) or os.IsDir(path):
+            println "ui script: no such file", path
+            continue
+        end
+        name := _fp_base(path)
+        if count == 0:
+            first = str.Clone(name)
+        end
+        one := _fp_record(path, name, mime.MimeType(name), os.FileSize(path))
+        records = records.Len() == 0 ? one : records + "\x1e" + one
+        count++
+    end
+    ret records
+end
+
+func _fp_script(parts: Vector<str>):
+    if parts.Len() == 0:
+        println "ui script: files needs an element"
+        ret
+    end
+    node := _selector_node(parts[0])
+    if not _fp_is_input(node) or _fp_node != node:
+        println "ui script: no file chooser is open for", parts[0]
+        ret
+    end
+    _fp_node = -1
+    mut first := ""
+    mut count := 0
+    records := _fp_path_records(parts, 1, first, count)
+    if count == 0:
+        _fire(node, "cancel", true)
+        ret
+    end
+    _fp_deliver(node, records, first, count)
+end

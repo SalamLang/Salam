@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.
+- `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.
 - `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
 - `encoding.pdf417` reads PDF417 symbols: `Decode` takes the modules of a `Code` or a picture, and `DecodeLuma` and `DecodeRGBA` take pixels. Damaged codewords are repaired; MicroPDF417 is not read and pictures should be flat and nearly straight.
 - The editor support (`salam lsp`) renames a query: renaming `queries.X`, or the name on the `-- name:` line in editors that allow it, changes the `-- name: X` line in the `.sql` file, every `queries.X` and every `XRow` of the project. It is refused, changing nothing, when the new name cannot be used, when a `.sql` file has unsaved changes, or when the project does not build before and after with every use edited.
@@ -452,6 +454,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
+- A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
 - Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.
@@ -500,6 +504,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.
 - `docker build` of a project from `salam init` with SQLite no longer fails: the Salam image's user has no home folder, so the Dockerfiles and the image now keep downloaded native libraries under `/tmp`.
 - `func main` with parameters is now a compile error. It was accepted, but the parameters held no value (a crash or garbage, or an invalid C file with `--asan`); read the command line with `os.Args()`.

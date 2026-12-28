@@ -520826,7 +520826,8 @@ pub lang_header: bool = false
 pub raw: bool = false
 pub id: str = ""
 pub trace: str = ""
-pub span: str = ""
+pub outer_trace: str = ""
+pub traced: bool = false
 pub flags: str = ""
 pub input: str = ""
 pub embeds: Vector<str> = Vector {}
@@ -521128,7 +521129,8 @@ ret true
 end
 func _traceparent_out(c: _Call*): str:
 if c.trace.Len() == 0: ret "" end
-ret _own(c, "00-" + c.trace + "-" + c.span + "-" + c.flags)
+span := _own(c, crypto.RandomHex(8))
+ret _own(c, "00-" + c.trace + "-" + span + "-" + c.flags)
 end
 func _trace_begin(c: _Call*, ctx: i64):
 given := http.Header(ctx, "traceparent")
@@ -521141,7 +521143,9 @@ c.flags = _own(c, str.Clone("01"))
 else:
 ret
 end
-c.span = _own(c, crypto.RandomHex(8))
+head := _traceparent_out(c)
+c.outer_trace = http._TraceEnter(head)
+c.traced = true
 end
 @en "Configure"
 @fa "پیکربندی"
@@ -521192,6 +521196,8 @@ end
 pub func End(req: Request):
 if req.st == 0: ret end
 _edge_end(req.st as _Call*)
+c := req.st as _Call*
+if c.traced: http._TraceLeave(c.outer_trace) end
 _free_call(req.st as _Call*)
 end
 @en "IsRaw"
@@ -530598,6 +530604,14 @@ str.BufFree(b)
 ret out
 end
 func _dispatch(r: router.Router, ctx: i64): bool:
+given := salam_ctx_kv_get(ctx, 0, "traceparent")
+if not _trace_valid(given): ret _route(r, ctx) end
+before := _TraceEnter(given)
+hit := _route(r, ctx)
+_TraceLeave(before)
+ret hit
+end
+func _route(r: router.Router, ctx: i64): bool:
 method := salam_ctx_get(ctx, 0)
 path := salam_ctx_get(ctx, 1)
 mut m := router.Dispatch(r, method, path)
@@ -534077,6 +534091,15 @@ else:
 str.BufAppend(b, user_block)
 end
 end
+child := _trace_child()
+if child.Len() > 0:
+if _header_at(base, "traceparent") < 0 and _header_at(user_block, "traceparent") < 0:
+str.BufAppend(b, "traceparent: ")
+str.BufAppend(b, child)
+str.BufAppend(b, "\r\n")
+end
+mem.Free(child as void*)
+end
 if base.Len() > 0:
 mem.Free(base as void*)
 end
@@ -535485,6 +535508,7 @@ ret str.Contains(flat, "/../")
 end
 func _px_request_block(h: i64): str:
 mut b := str.NewBuilder()
+child := _trace_child()
 c := _rc(h)
 raw := c.raw
 e := c.hdr_end
@@ -535499,7 +535523,7 @@ colon := _scan_byte(raw, pos, line_end, 58)
 if colon > pos and colon < line_end:
 name := raw.Substr(pos, colon - pos)
 low := str.Lower(name)
-if not _px_drop_request(low):
+if not _px_drop_request(low) and not (low == "traceparent" and child.Len() > 0):
 line := raw.Substr(pos, line_end - pos)
 str.BufAppend(b, line)
 str.BufAppend(b, "\r\n")
@@ -535510,6 +535534,12 @@ mem.Free(name as void*)
 end
 pos = line_end + 2
 end
+end
+if child.Len() > 0:
+str.BufAppend(b, "traceparent: ")
+str.BufAppend(b, child)
+str.BufAppend(b, "\r\n")
+mem.Free(child as void*)
 end
 ip := ClientAddr(h)
 if ip.Len() > 0:
@@ -539700,6 +539730,93 @@ end
 pub func Page(title: str, spec_url: str): str:
 out := str.Replace(_PAGE_HEAD, "__TITLE__", _escape_html(title))
 ret str.Replace(out, "__SPEC_JS__", _escape_js(spec_url))
+end
+package http
+import crypto
+import mem
+import net.internal.rendergate
+import str
+import sync
+mut _trace_mu := sync.NewMutex()
+mut _trace_tids := Vector {} as Vector<i64>
+mut _trace_heads := Vector {} as Vector<str>
+mut _trace_count := 0
+mut _trace_on := true
+func _trace_at(tid: i64): int:
+repeat _trace_tids.Len() in i:
+if _trace_tids.Get(i) == tid: ret i end
+end
+ret -1
+end
+func _trace_put(head: str): str:
+tid := rendergate.ThreadId()
+mut old := ""
+sync.Lock(_trace_mu)
+i := _trace_at(tid)
+if i >= 0:
+old = _trace_heads.Get(i)
+if head.Len() > 0:
+_trace_heads.Set(i, head)
+else:
+last := _trace_tids.Len() - 1
+_trace_tids.Set(i, _trace_tids.Get(last))
+_trace_heads.Set(i, _trace_heads.Get(last))
+_trace_tids.Pop()
+_trace_heads.Pop()
+end
+else head.Len() > 0:
+_trace_tids.Push(tid)
+_trace_heads.Push(head)
+end
+_trace_count = _trace_tids.Len()
+sync.Unlock(_trace_mu)
+ret old
+end
+func _trace_valid(head: str): bool:
+id := TraceIdOf(head)
+if id.Len() == 0: ret false end
+mem.Free(id as void*)
+ret true
+end
+func _trace_child(): str:
+if not _trace_on or _trace_count == 0: ret "" end
+tid := rendergate.ThreadId()
+mut head := ""
+sync.Lock(_trace_mu)
+i := _trace_at(tid)
+if i >= 0: head = str.Clone(_trace_heads.Get(i)) end
+sync.Unlock(_trace_mu)
+if head.Len() == 0: ret "" end
+span := crypto.RandomHex(8)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+start := head.Substr(0, 36)
+flags := head.Substr(52, 3)
+str.BufAppend(b, start)
+str.BufAppend(b, span)
+str.BufAppend(b, flags)
+mem.Free(start as void*)
+mem.Free(flags as void*)
+mem.Free(span as void*)
+mem.Free(head as void*)
+ret str.BufStr(b)
+end
+@en "SetTracePropagation"
+@fa "تنظیم انتشار ردیابی"
+pub func SetTracePropagation(enabled: bool):
+_trace_on = enabled
+end
+@en "_TraceEnter"
+@fa "_ورود ردیابی"
+pub func _TraceEnter(head: str): str:
+if not _trace_valid(head): ret "" end
+ret _trace_put(str.Clone(head))
+end
+@en "_TraceLeave"
+@fa "_خروج ردیابی"
+pub func _TraceLeave(previous: str):
+old := _trace_put(previous)
+if old.Len() > 0: mem.Free(old as void*) end
 end
 @en "validate"
 @fa "اعتبارسنجی"
@@ -549920,6 +550037,11 @@ func _tid(): i64:
 ret pthread_self() as i64
 end
 end
+end
+@en "ThreadId"
+@fa "شناسه ریسه"
+pub func ThreadId(): i64:
+ret _tid()
 end
 @en "Budget"
 @fa "بودجه"
@@ -572292,12 +572414,14 @@ sync.Lock(_mu)
 _tr_tid.Push(tid)
 _tr_head.Push(head)
 sync.Unlock(_mu)
+_outer := http._TraceEnter(head)
 end
 func _trace_end():
 tid := _tid()
 sync.Lock(_mu)
 i := _trace_find(tid)
-if i >= 0:
+made := i >= 0
+if made:
 _free(_tr_head.Get(i))
 last := _tr_tid.Len() - 1
 _tr_tid.Set(i, _tr_tid.Get(last))
@@ -572306,6 +572430,7 @@ _tr_tid.Pop()
 _tr_head.Pop()
 end
 sync.Unlock(_mu)
+if made: http._TraceLeave("") end
 end
 func _trace_of(c: i64): str:
 tid := _tid()

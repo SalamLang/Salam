@@ -31,6 +31,7 @@ import crypto
 import net.webrtc
 import net.webrtc.rtp
 import net.webrtc.srtp
+import video.vp8
 
 const _DATAGRAM := 2048
 
@@ -45,6 +46,14 @@ const _OPUS := 111
 const _OPUS_PARAMS := "minptime=10;useinbandfec=1"
 
 const _MAX_NAMES := 8
+
+const _VP8 := 96
+
+const _VIDEO_PAYLOAD := 1100
+
+const _VIDEO_QUEUE := 60
+
+const _PLI_MILLIS := 300
 
 @en "PeerState"
 @fa "حالت همتا"
@@ -95,6 +104,26 @@ pub struct AudioStats:
     pub control: int = 0
 end
 
+@en "VideoStats"
+@fa "آمار ویدیو"
+pub struct VideoStats:
+    @en "sent"
+    @fa "فرستاده"
+    pub sent: int = 0
+    @en "received"
+    @fa "دریافتی"
+    pub received: int = 0
+    @en "dropped"
+    @fa "دورریخته"
+    pub dropped: int = 0
+    @en "asked"
+    @fa "درخواست‌شده"
+    pub asked: int = 0
+    @en "wanted"
+    @fa "خواسته‌شده"
+    pub wanted: int = 0
+end
+
 @en "Config"
 @fa "پیکربندی"
 pub struct Config:
@@ -107,6 +136,9 @@ pub struct Config:
     @en "audio"
     @fa "صدا"
     pub audio: bool = false
+    @en "video"
+    @fa "ویدیو"
+    pub video: bool = false
     @en "stun_host"
     @fa "میزبان استان"
     pub stun_host: str = ""
@@ -146,6 +178,25 @@ pub struct Peer:
     pub _fingerprint: Vector<u8> = Vector {}
     pub _audio: bool = false
     pub _audio_on: bool = false
+    pub _video: bool = false
+    pub _video_on: bool = false
+    pub _video_pt: int = 96
+    pub _video_ssrc: u32 = 0 as u32
+    pub _video_seq: int = 0
+    pub _video_base: u32 = 0 as u32
+    pub _joiner: vp8.Joiner = vp8.Joiner {}
+    pub _frames: Vector<u8> = Vector {}
+    pub _frame_sizes: Vector<int> = Vector {}
+    pub _need_key: bool = true
+    pub _ask_key: bool = false
+    pub _asked_at: i64 = 0 as i64
+    pub _key_wanted: bool = false
+    pub _video_sent: int = 0
+    pub _video_heard: int = 0
+    pub _video_dropped: int = 0
+    pub _video_asked: int = 0
+    pub _video_wanted: int = 0
+    pub _remote_video: u32 = 0 as u32
     pub _has_data: bool = true
     pub _kinds: Vector<str> = Vector {}
     pub _mids: Vector<str> = Vector {}
@@ -224,6 +275,7 @@ pub struct Peer:
         mut at := -1
         mut app_at := -1
         mut audio_at := -1
+        mut video_at := -1
         this._forget_sections()
         repeat session.media.Len() in i:
             media := session.media.Get(i)
@@ -245,26 +297,39 @@ pub struct Peer:
                 end
                 sdp.FreeCodecs(offered)
             end
+            if video_at < 0 and this._video and media.kind == "video":
+                mut offered := try media.Codecs()
+                at_vp8 := _vp8_of(offered)
+                if at_vp8 >= 0:
+                    video_at = i
+                    this._video_pt = offered.Get(at_vp8).payload
+                end
+                sdp.FreeCodecs(offered)
+            end
         end
         repeat this._kinds.Len() in i:
             keep := (i == app_at and this._kinds.Get(i) == "application") or
-                (i == audio_at and this._kinds.Get(i) == "audio")
+                (i == audio_at and this._kinds.Get(i) == "audio") or
+                (i == video_at and this._kinds.Get(i) == "video")
             if not keep:
                 this._directions.Set(i, str.Clone("rejected"))
             end
         end
         if app_at >= 0:
             at = app_at
-        else:
+        else audio_at >= 0:
             at = audio_at
+        else:
+            at = video_at
         end
         if at < 0:
             throw Error.New(
-                ErrorKind.InvalidArgument, "the description has no data channel or audio section"
+                ErrorKind.InvalidArgument, "the description has no data channel, audio or video section"
             )
         end
         this._has_data = app_at >= 0
         this._audio_on = audio_at >= 0
+        this._video_on = video_at >= 0
         mut transport := try session.GetTransport(at)
         defer transport.Free()
         this._fingerprint.Clear()
@@ -476,6 +541,9 @@ pub struct Peer:
         this._labels.Free()
         this._ids.Free()
         this._fingerprint.Free()
+        this._joiner.Free()
+        this._frames.Free()
+        this._frame_sizes.Free()
         if this._reason.Len() > 0:
             mem.Free(this._reason as void*)
             this._reason = ""
@@ -524,6 +592,9 @@ pub struct Peer:
         this._srtp_out = try srtp.NewSender(which, mine_key, mine_salt)
         this._srtp_in = try srtp.NewReceiver(which, their_key, their_salt)
         this._has_srtp = true
+        if not this._audio_on:
+            ret
+        end
         this._decoder = opus.NewDecoder(48000, 1)
         this._encoder = opus.NewEncoder(48000, 1)
         if not this._decoder.Ready() or not this._encoder.Ready():
@@ -545,15 +616,20 @@ pub struct Peer:
         try:
             if control:
                 mut plain := try this._srtp_in.OpenControl(wire)
-                plain.Free()
+                defer plain.Free()
                 this._control++
+                try this._control_in(plain)
                 ret
             end
             mut plain := try this._srtp_in.Open(wire)
             defer plain.Free()
             mut packet := try rtp.Decode(plain)
             defer packet.Free()
-            if packet.payload_type != this._audio_pt:
+            if this._video_on and packet.payload_type == this._video_pt:
+                this._video_in(packet)
+                ret
+            end
+            if not this._audio_on or packet.payload_type != this._audio_pt:
                 this._rejected++
                 ret
             end
@@ -654,6 +730,168 @@ pub struct Peer:
         }
     end
 
+    @en "SendVideo"
+    @fa "فرستادن ویدیو"
+    pub func SendVideo(frame: Vector<u8>) throw:
+        if not this._has_srtp or not this._video_on:
+            throw Error.New(ErrorKind.Unavailable, "the video connection is not up")
+        end
+        if frame.Len() == 0:
+            throw Error.New(ErrorKind.InvalidArgument, "a video frame is a whole VP8 frame")
+        end
+        clock := ((time.MonoMillis() as u64) * (90 as u64)) as u32
+        stamp := this._video_base + clock
+        mut splitter := vp8.Splitter { max_payload = _VIDEO_PAYLOAD }
+        count := splitter.Split(vp8.Packet { data = frame.data, size = frame.Len() })
+        repeat count in i:
+            mut part := splitter.Payload(i)
+            mut packet := rtp.Packet {
+                marker = i == count - 1,
+                payload_type = this._video_pt,
+                sequence = this._video_seq,
+                timestamp = stamp,
+                ssrc = this._video_ssrc
+            }
+            each b in part:
+                packet.payload.Push(b)
+            end
+            part.Free()
+            mut wire := try packet.Encode()
+            packet.Free()
+            mut sealed := try this._srtp_out.Protect(wire)
+            wire.Free()
+            try this._agent.Send(sealed)
+            sealed.Free()
+            this._flush_agent()
+            this._video_seq = (this._video_seq + 1) & 65535
+        end
+        this._video_sent++
+    end
+
+    @en "ReadVideo"
+    @fa "خواندن ویدیو"
+    pub func ReadVideo(): Vector<u8>:
+        mut out := Vector {} as Vector<u8>
+        if this._frame_sizes.Len() == 0:
+            ret out
+        end
+        size := this._frame_sizes.Get(0)
+        repeat size in i:
+            out.Push(this._frames.Get(i))
+        end
+        mut rest := Vector {} as Vector<u8>
+        repeat this._frames.Len() - size in i:
+            rest.Push(this._frames.Get(size + i))
+        end
+        this._frames.Free()
+        this._frames = rest
+        mut sizes := Vector {} as Vector<int>
+        repeat this._frame_sizes.Len() - 1 in i:
+            sizes.Push(this._frame_sizes.Get(i + 1))
+        end
+        this._frame_sizes.Free()
+        this._frame_sizes = sizes
+        ret out
+    end
+
+    @en "KeyFrameWanted"
+    @fa "قاب کلیدی خواسته شده"
+    pub func KeyFrameWanted(): bool:
+        was := this._key_wanted
+        this._key_wanted = false
+        ret was
+    end
+
+    @en "RequestKeyFrame"
+    @fa "درخواست قاب کلیدی"
+    pub func RequestKeyFrame():
+        this._need_key = true
+        this._ask_key = true
+    end
+
+    @en "VideoStats"
+    @fa "آمار ویدیو"
+    pub func VideoStats(): VideoStats:
+        ret VideoStats {
+            sent = this._video_sent,
+            received = this._video_heard,
+            dropped = this._video_dropped,
+            asked = this._video_asked,
+            wanted = this._video_wanted
+        }
+    end
+
+    func _video_in(packet: rtp.Packet):
+        this._remote_video = packet.ssrc
+        whole := this._joiner.Push(
+            packet.payload, packet.sequence, packet.timestamp, packet.marker
+        )
+        if this._joiner.TakeLost():
+            this._need_key = true
+            this._ask_key = true
+            this._video_dropped++
+        end
+        if not whole or this._joiner.data.Len() == 0:
+            ret
+        end
+        key := (this._joiner.data.Get(0) as int & 1) == 0
+        if this._need_key and not key:
+            this._ask_key = true
+            this._video_dropped++
+            ret
+        end
+        if this._frame_sizes.Len() >= _VIDEO_QUEUE:
+            this._video_dropped += this._frame_sizes.Len()
+            this._frames.Clear()
+            this._frame_sizes.Clear()
+            if not key:
+                this._need_key = true
+                this._ask_key = true
+                this._video_dropped++
+                ret
+            end
+        end
+        this._need_key = false
+        this._ask_key = false
+        this._video_heard++
+        each b in this._joiner.data:
+            this._frames.Push(b)
+        end
+        this._frame_sizes.Push(this._joiner.data.Len())
+    end
+
+    func _control_in(plain: Vector<u8>) throw:
+        mut list := try rtp.DecodeControl(plain)
+        defer rtp.FreeControl(list)
+        repeat list.Len() in i:
+            kind := list.Get(i).Kind()
+            if kind == rtp.ControlKind.PictureLoss or kind == rtp.ControlKind.FullIntra:
+                this._key_wanted = true
+                this._video_wanted++
+            end
+        end
+    end
+
+    func _ask_for_key(now: i64) throw:
+        if not this._ask_key or this._remote_video == 0 as u32 or
+            now - this._asked_at < (_PLI_MILLIS as i64):
+            ret
+        end
+        mut list := Vector {} as Vector<rtp.Control>
+        defer rtp.FreeControl(list)
+        mut report := rtp.Report { ssrc = this._video_ssrc }
+        list.Push(try rtp.NewReport(report))
+        report.Free()
+        list.Push(rtp.NewPictureLoss(this._video_ssrc, this._remote_video))
+        mut wire := try rtp.EncodeControl(list)
+        defer wire.Free()
+        mut sealed := try this._srtp_out.ProtectControl(wire)
+        defer sealed.Free()
+        try this._agent.Send(sealed)
+        this._asked_at = now
+        this._video_asked++
+    end
+
     func _forget_sections():
         each k in this._kinds:
             mem.Free(k as void*)
@@ -713,23 +951,33 @@ pub struct Peer:
                 ways.Push(this._directions.Get(i))
             end
         else:
+            media_wanted := this._audio or this._video
             if this._audio:
                 kinds.Push("audio")
-                mids.Push("0")
+                mids.Push(_mid(mids.Len()))
                 ways.Push("sendrecv")
             end
-            if not this._audio or this._labels.Len() > 0:
+            if this._video:
+                kinds.Push("video")
+                mids.Push(_mid(mids.Len()))
+                ways.Push("sendrecv")
+            end
+            if not media_wanted or this._labels.Len() > 0:
                 kinds.Push("application")
-                mids.Push(kinds.Len() == 1 ? "0" : "1")
+                mids.Push(_mid(mids.Len()))
                 ways.Push("sendrecv")
             end
             this._audio_on = this._audio
-            this._has_data = not this._audio or this._labels.Len() > 0
+            this._video_on = this._video
+            this._has_data = not media_wanted or this._labels.Len() > 0
         end
         if this._ssrc == 0 as u32:
             this._ssrc = _random32()
             this._out_seq = (_random32() & (65535 as u32)) as int
             this._out_time = _random32()
+            this._video_ssrc = _random32()
+            this._video_seq = (_random32() & (65535 as u32)) as int
+            this._video_base = _random32()
         end
         mut bundle := Vector {} as Vector<int>
         defer bundle.Free()
@@ -757,6 +1005,19 @@ pub struct Peer:
             if kinds.Get(i) == "application":
                 media.attributes.Add("sctp-port", "5000")
                 media.attributes.Add("max-message-size", "262144")
+            else kinds.Get(i) == "video":
+                media.attributes.Add(_mirror(ways.Get(i), this._remote), "")
+                mut picture := sdp.Codec {
+                    payload = this._remote ? this._video_pt : _VP8, name = "VP8", clock_rate = 90000
+                }
+                picture.feedback.Push("nack pli")
+                picture.feedback.Push("ccm fir")
+                media.AddCodec(picture)
+                picture.Free()
+                name := "salam" + this._ssrc
+                media.attributes.Add("ssrc", this._video_ssrc + " cname:" + name)
+                media.attributes.Add("ssrc", this._video_ssrc + " msid:" + name + " video0")
+                mem.Free(name as void*)
             else:
                 media.attributes.Add(_mirror(ways.Get(i), this._remote), "")
                 mut codec := sdp.Codec {
@@ -926,7 +1187,7 @@ pub struct Peer:
                     try this._link.Connect(now)
                 end
                 this._state = PeerState.Connected
-                if this._audio_on:
+                if this._audio_on or this._video_on:
                     try this._start_media()
                 end
             end
@@ -943,6 +1204,9 @@ pub struct Peer:
                 if this._has_link:
                     this._link.Tick(now)
                     try this._flush_link()
+                end
+                if this._has_srtp and this._video_on:
+                    try this._ask_for_key(now)
                 end
                 if this._secure.Closed():
                     this._state = PeerState.Closed
@@ -1047,6 +1311,24 @@ func _opus_of(codecs: Vector<sdp.Codec>): int:
     ret -1
 end
 
+func _vp8_of(codecs: Vector<sdp.Codec>): int:
+    repeat codecs.Len() in i:
+        c := codecs.Get(i)
+        if c.clock_rate == 90000 and c.name.Lower() == "vp8":
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _mid(at: int): str:
+    switch at:
+        0: ret "0" end
+        1: ret "1" end
+    end
+    ret "2"
+end
+
 func _number(text: str): int:
     mut out := 0
     repeat text.Len() in i:
@@ -1083,6 +1365,7 @@ pub func NewPeer(config: Config): Peer throw:
     end
     mut out := Peer {
         _audio = config.audio,
+        _video = config.video,
         _names = names,
         _resolve_ms = mdns.IsSupported() ? config.resolve_ms : 0,
         _sock = sock,

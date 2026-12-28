@@ -1,0 +1,189 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import mem
+import net.webrtc.peer
+import time
+import video.vp8
+
+const WIDE := 320
+
+const HIGH := 240
+
+func paint(pixels: u8*, step: int):
+    repeat HIGH in y:
+        repeat WIDE in x:
+            pixels[y * WIDE + x] = ((x * 3 + y * 2 + step * 5) % 256) as u8
+        end
+    end
+    repeat WIDE * HIGH / 2 in i:
+        pixels[WIDE * HIGH + i] = 128 as u8
+    end
+end
+
+func pair(a &: peer.Peer, b &: peer.Peer) throw:
+    offer := try a.CreateOffer()
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    try a.SetRemoteDescription(answer)
+    println offer.Includes("m=video"), offer.Includes("VP8/90000"), offer.Includes("nack pli"), offer.Includes("m=application")
+    println answer.Includes("m=video"), answer.Includes("VP8/90000")
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+end
+
+func turn(a &: peer.Peer, b &: peer.Peer) throw:
+    mut one := try a.Step(2)
+    one.Free()
+    mut two := try b.Step(2)
+    two.Free()
+end
+
+func connect(a &: peer.Peer, b &: peer.Peer) throw:
+    ends := time.MonoMillis() + (30000 as i64)
+    until time.MonoMillis() < ends and
+        (a.Status() != peer.PeerState.Connected or b.Status() != peer.PeerState.Connected):
+        try turn(a, b)
+    end
+    println a.Status(), b.Status()
+end
+
+func receive(a &: peer.Peer, b &: peer.Peer): Vector<u8> throw:
+    ends := time.MonoMillis() + (2000 as i64)
+    until time.MonoMillis() < ends:
+        mut got := b.ReadVideo()
+        if got.Len() > 0:
+            ret got
+        end
+        got.Free()
+        try turn(a, b)
+    end
+    ret Vector {} as Vector<u8>
+end
+
+func stream() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1", video = true })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1", video = true })
+    mut early := Vector {} as Vector<u8>
+    early.Push(1 as u8)
+    try:
+        try a.SendVideo(early)
+    catch e:
+        println "early", e.kind
+    end
+    early.Free()
+    try pair(a, b)
+    try connect(a, b)
+    settings := vp8.EncoderSettings { width = WIDE, height = HIGH, quality = 60 }
+    mut encoder := vp8.NewEncoder(settings)
+    mut decoder := vp8.NewDecoder(WIDE, HIGH)
+    pixels := mem.Allocate((WIDE * HIGH * 3 / 2) as u64) as u8*
+    mut shown := 0
+    mut keys := 0
+    mut largest := 0
+    mut same := 0
+    repeat 30 in step:
+        if step == 10:
+            b.RequestKeyFrame()
+        end
+        ends := time.MonoMillis() + (200 as i64)
+        if step == 11:
+            until time.MonoMillis() < ends:
+                try turn(a, b)
+            end
+        end
+        if a.KeyFrameWanted():
+            encoder.RequestKeyFrame()
+            println "key frame asked for"
+        end
+        paint(pixels, step)
+        mut ok := false
+        packet := encoder.Encode(pixels, WIDE, ok)
+        mut coded := Vector {} as Vector<u8>
+        repeat packet.size in i:
+            coded.Push(packet.data[i])
+        end
+        if coded.Len() > largest:
+            largest = coded.Len()
+        end
+        try a.SendVideo(coded)
+        mut got := try receive(a, b)
+        if got.Len() > 0:
+            mut good := false
+            frame := decoder.Decode(got.data as void*, got.Len(), good)
+            if good and frame.width == WIDE and frame.height == HIGH:
+                shown++
+                if frame.key:
+                    keys++
+                end
+            end
+            mut equal := got.Len() == coded.Len()
+            repeat got.Len() in i:
+                if equal and got.Get(i) != coded.Get(i):
+                    equal = false
+                end
+            end
+            if equal:
+                same++
+            end
+        end
+        got.Free()
+        coded.Free()
+    end
+    sa := a.VideoStats()
+    sb := b.VideoStats()
+    println "several packets", largest > 1100
+    println "shown", shown, "same", same, "keys", keys > 0
+    println "sent", sa.sent, "received", sb.received, "dropped", sb.dropped
+    println "asked", sb.asked > 0, "wanted", sa.wanted > 0
+    mem.Free(pixels as void*)
+    encoder.Free()
+    decoder.Free()
+    a.Free()
+    b.Free()
+end
+
+func refused() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1", video = true, audio = true })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    offer := try a.CreateOffer()
+    println offer.Includes("a=group:BUNDLE 0 1")
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    println "video refused", answer.Includes("m=video 0 ")
+    try a.SetRemoteDescription(answer)
+    try connect(a, b)
+    mut x := Vector {} as Vector<u8>
+    x.Push(0 as u8)
+    try:
+        try a.SendVideo(x)
+    catch e:
+        println "no video", e.kind
+    end
+    x.Free()
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+    a.Free()
+    b.Free()
+end
+
+func main:
+    try:
+        try stream()
+        try refused()
+    catch e:
+        println "failed", e.message
+    end
+end

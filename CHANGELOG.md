@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Android home screen widgets: `[widget.<name>]` in `salam.toml` adds one to the app, and `widget.Update` of the new `gui.widget` package (Persian `رابط گرافیکی.ابزارک`) fills it with a title, lines and a progress bar. A tap opens the app with a `salam-widget://` link. Built into an APK, not yet placed on a real home screen; iOS is not built. Part of #5674.
+
 - Native pages on Linux desktops work with screen readers: `gui.ui` serves its accessibility tree over AT-SPI when assistive technology is on (`SALAM_A11Y=1` forces it, `0` turns it off).
 - `os.dbus` serves a whole object subtree with one handler: `Bus.ExportTree` (`صادر کردن شاخه`).
 - `net.sane` can use the scanners plugged into this machine: `OpenLocal` (`نشست محلی`) loads libsane and every other function of the package works on it, so USB scanners need no `saned`. Checked with the libsane test backend on Linux, not with a real scanner. Not available on Windows. Part of #5695.

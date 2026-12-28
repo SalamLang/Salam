@@ -142,7 +142,7 @@ and wrapped onto lines, baseline aligned; text elements use it.
 | `position` | `normal` `absolute` `fixed` `sticky` | `normal` |
 | `top` `bottom` `start` `end` `left` `right` | len | `auto` |
 | `inset` | 1-4 len | `auto` |
-| `layer` | integer (paint order and hit testing) | 0 |
+| `layer` | integer (paint order and hit testing, like CSS `z-index`: ordered against everything in the nearest ancestor that has a layer, opacity, transform, filter, blend or a fixed or sticky position) | 0 |
 
 ### Box
 
@@ -173,6 +173,7 @@ and wrapped onto lines, baseline aligned; text elements use it.
 | `backdrop blur` (and the same filters with `backdrop`) | filters on what is behind it |
 | `blend` | `normal` `multiply` `screen` `overlay` `darken` `lighten` ... |
 | `translate` (1-2 len), `rotate` (angle), `scale` (1-2 numbers), `skew` (1-2 angles), `origin` (1-2 len or keywords) | transforms, applied after layout |
+| `tilt` (2 angles and an optional distance) | 3D turn around the x and y axes, seen from `distance` pixels (800 by default, 0 for no perspective); `tilt = 10, -5, 600` is CSS `transform: perspective(600px) rotateX(10deg) rotateY(-5deg)`. It and `skew` are both `transform` on the web, so give an element one of the two |
 | `cursor` | `default` `pointer` `text` `move` `grab` `not allowed` `wait` `crosshair` `resize x` `resize y` ... |
 | `interactive` | `true` `false` (false: the element ignores the pointer) |
 | `selectable` | `true` `false` (text selection) |

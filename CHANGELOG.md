@@ -220,7 +220,6 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `db.mongodb` works with replica sets and sharded clusters: it finds the members and follows the primary through elections, has read preference with tags and maximum staleness, per collection settings (`With`), `Topology`, and retries reads and single writes once. Fixes `readPreference=secondary` sending writes to a secondary.
 - `db.mongodb` has sessions and transactions: `StartSession`, causal consistency, `StartTransaction`, `CommitTransaction`, `AbortTransaction` and `WithTransaction`, which runs a transaction again after a passing failure, on replica sets and sharded clusters.
 - `db.mongodb` has change streams (`Watch` on a collection, a database or the deployment, resuming by itself) and GridFS (`Bucket` with streaming uploads and downloads, file helpers, revisions, `Find`, `Delete`, `Rename`).
-- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
 
 - `tls`: a client can present a certificate (mutual TLS) with the new `Config.cert_file` and `Config.key_file`, over TLS 1.2 and 1.3 with RSA, P-256 and P-384 keys. A TLS 1.2 server that rejects a handshake now gives its reason instead of `encrypted record shorter than its tag`.
 - `db.mongodb` logs in with a certificate (`authMechanism=MONGODB-X509`) and reads `tlsCertificateKeyFile`.
@@ -278,7 +277,6 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Pages on the site, in English and Persian, for `fs.meta` and `fs.watcher`, with examples that run
 - Site pages and examples (English and Persian) for `os.shell.open` and `os.winreg`. The examples that open windows or touch the registry are only compiled by the checker.
 - Site pages and examples (English and Persian) for `os.autostart`, `os.lockfile`, `os.power` and `os.service`. The members of `autostart.Scope` and `service.Kind` got Persian names (`کاربر`, `سیستم`, `عامل‌کاربر`, `سرویس‌سیستمی`); the English spellings still work.
-- Site pages in English and Persian for `gui.notify` and `gui.shortcut`, with examples and guides, and tests for both. The Persian name of `shortcut.Registration` is now `نتیجه‌ثبت`, because `ثبت` was also the name of `Register`. Showing real notifications and Windows hotkeys were not tried here; the tests cover the builders, the permission path and the tracked IDs.
 - Site pages, examples and tests (English and Persian) for `os.applog`, `os.diagnostics`, `os.settings` and `os.updater`. Fixes found on the way: `os.settings` freed the text of a number or a section key it had just stored, so `SetInt`, `SetIntSection` and `SetBoolSection` wrote garbage into the file; and the Persian names of the diagnostic bundle (`گزینه‌های‌گزارش`, `نتیجه‌گزارش`, `ایجاد گزارش`) no longer contain the keyword `بسته`, which made them unusable in Persian code.
 - Site pages in English and Persian for `gui.clipboard`, `gui.drag` and `gui.drop`, with examples and guides, and a test for `gui.drop`. The drop handlers are checked without a window by sending events by hand; real drags, the clipboard helpers and drag helpers were not tried on a desktop here.
 - The playground shows a "Fix" button under a compile error when the compiler offers a repair, and applies it to the code in one click (`salam_web_fixes` in the Wasm bundle returns the compiler's own edits). Part of #1255.
@@ -537,6 +535,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A build for JavaScript, a web page included, no longer stops with E345: memory is collected there, so it is the warning W344. The message no longer speaks of a split where nothing is split, and names the call instead of a compiler temporary such as `__tmp150` (#6892).
+- A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
+- An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
 - A cached build that fails to link and is built again without the cache no longer logs an error; a real link error is still reported by the second build. A test now removes cached objects between their reuse and the link. #6961.
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).

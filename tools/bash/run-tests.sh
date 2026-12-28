@@ -860,6 +860,10 @@ EOF_LNOTS
             html="$WORK/page_warn_${jobid}_$$.html"
             # shellcheck disable=SC2086
             extra_out=$("$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=warn --lang="$lang" $ptflags 2>&1)
+            wrc=$?
+            if grep -qE '^// BUILDS' "$f" && { [ "$wrc" != 0 ] || [ ! -s "$html" ]; }; then
+                lfail="the page did not build, and $lcode is only a warning"
+            fi
             rm -f "$html"
             ;;
         esac

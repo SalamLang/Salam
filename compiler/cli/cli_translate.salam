@@ -127,6 +127,15 @@ mut tr_dep_first := Vector {} as Vector<int>
 mut tr_dep_end := Vector {} as Vector<int>
 mut tr_dep_to := Vector {} as Vector<int>
 
+struct TrJs:
+    pub names: Vector<str> = Vector {}
+    pub at: Vector<int> = Vector {}
+    pub plain: Vector<str> = Vector {}
+    pub plain_at: Vector<int> = Vector {}
+    pub scopes: Vector<int> = Vector {}
+    pub parents: Vector<int> = Vector {}
+end
+
 struct TrBind:
     pub name: str = ""
     pub at: int = 0
@@ -322,7 +331,30 @@ func tr_npm_names(toks: tok.TokenStream, n: int): Vector<str>:
     ret out
 end
 
-func tr_chain_uses(toks: tok.TokenStream, dot: int, names: Vector<str>): bool:
+func tr_js_has(names: Vector<str>, at: Vector<int>, name: str, sc: int): bool:
+    repeat names.Len() in i:
+        if at.Get(i) == sc and str.Equals(names.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func tr_js_sees(js &: TrJs, name: str, at: int): bool:
+    mut sc := js.scopes.Get(at)
+    until true:
+        if tr_js_has(js.names, js.at, name, sc):
+            ret true
+        end
+        if sc < 0 or tr_js_has(js.plain, js.plain_at, name, sc):
+            break
+        end
+        sc = js.parents.Get(sc)
+    end
+    ret false
+end
+
+func tr_chain_uses(toks: tok.TokenStream, dot: int, js &: TrJs): bool:
     mut i := dot - 1
     until i >= 0:
         kind := tok.StreamAt(toks, i).kind
@@ -347,7 +379,7 @@ func tr_chain_uses(toks: tok.TokenStream, dot: int, names: Vector<str>): bool:
         if kind != tok.TK_IDENT:
             ret false
         end
-        if tr_has_ident(names, tok.StreamAt(toks, i).lexeme):
+        if tr_js_sees(js, tok.StreamAt(toks, i).lexeme, i):
             ret true
         end
         if i == 0:
@@ -374,7 +406,7 @@ func tr_is_value_type(toks: tok.TokenStream, at: int, n: int): bool:
         (str.Equals(member, "Value") or str.Equals(member, "مقدار"))
 end
 
-func tr_bound_name(toks: tok.TokenStream, i: int, n: int, names: Vector<str>): str:
+func tr_bound_name(toks: tok.TokenStream, i: int, n: int, js &: TrJs): str:
     t := tok.StreamAt(toks, i)
     if t.kind == tok.TK_KW_FUNC and i + 2 < n:
         mut j := i + 2
@@ -413,7 +445,7 @@ func tr_bound_name(toks: tok.TokenStream, i: int, n: int, names: Vector<str>): s
     line := tok.StreamAt(toks, i).begin_line
     mut j := source
     until j < n and tok.StreamAt(toks, j).begin_line == line:
-        if tr_has_ident(names, tok.StreamAt(toks, j).lexeme):
+        if tr_js_sees(js, tok.StreamAt(toks, j).lexeme, j):
             ret t.lexeme
         end
         if tok.StreamAt(toks, j).kind != tok.TK_IDENT and tok.StreamAt(toks, j).kind != tok.TK_DOT:
@@ -424,8 +456,33 @@ func tr_bound_name(toks: tok.TokenStream, i: int, n: int, names: Vector<str>): s
     ret ""
 end
 
-func tr_js_values(toks: tok.TokenStream, n: int, npm: Vector<str>): Vector<str>:
-    mut out := Vector {} as Vector<str>
+func tr_declares(toks: tok.TokenStream, i: int, n: int): bool:
+    if tok.StreamAt(toks, i).kind != tok.TK_IDENT or i + 1 >= n:
+        ret false
+    end
+    next := tok.StreamAt(toks, i + 1).lexeme
+    if str.Equals(next, ":=") or str.Equals(next, "in") or str.Equals(next, "در"):
+        ret true
+    end
+    if not str.Equals(next, ":"):
+        ret false
+    end
+    if i == 0 or tok.StreamAt(toks, i - 1).begin_line != tok.StreamAt(toks, i).begin_line:
+        ret true
+    end
+    prev := tok.StreamAt(toks, i - 1).kind
+    ret prev == tok.TK_LPAREN or prev == tok.TK_COMMA or prev == tok.TK_KW_MUT or
+        prev == tok.TK_KW_PUB or prev == tok.TK_KW_CONST
+end
+
+func tr_js_values(
+    toks: tok.TokenStream,
+    n: int,
+    npm: Vector<str>,
+    scopes: Vector<int>,
+    parents: Vector<int>,
+    js &: TrJs
+):
     mut uses := npm.Len() > 0
     repeat n - 1 in i:
         if tok.StreamAt(toks, i).kind == tok.TK_KW_IMPORT:
@@ -434,25 +491,37 @@ func tr_js_values(toks: tok.TokenStream, n: int, npm: Vector<str>): Vector<str>:
         end
     end
     if not uses:
-        ret out
+        ret
     end
-    out.Push("js")
-    out.Push("جاوااسکریپت")
+    repeat n in i:
+        js.scopes.Push(scopes.Get(i))
+        js.parents.Push(parents.Get(i))
+        if tr_declares(toks, i, n):
+            js.plain.Push(tok.StreamAt(toks, i).lexeme)
+            js.plain_at.Push(scopes.Get(i))
+        end
+    end
+    js.names.Push("js")
+    js.at.Push(-1)
+    js.names.Push("جاوااسکریپت")
+    js.at.Push(-1)
     each name in npm:
-        out.Push(name)
+        js.names.Push(name)
+        js.at.Push(-1)
     end
     mut grew := true
     until grew:
         grew = false
         repeat n in i:
-            found := tr_bound_name(toks, i, n, out)
-            if found.Len() > 0 and not tr_has_ident(out, found):
-                out.Push(found)
+            found := tr_bound_name(toks, i, n, js)
+            sc := js.scopes.Get(i)
+            if found.Len() > 0 and not tr_js_has(js.names, js.at, found, sc):
+                js.names.Push(found)
+                js.at.Push(sc)
                 grew = true
             end
         end
     end
-    ret out
 end
 
 func tr_safe_name_raw(targetpack: int, name: str): str:
@@ -4234,7 +4303,8 @@ pub func translate_source(
     mut ffi_vars := Vector {} as Vector<int>
     defer ffi_vars.Free()
     npm_names := tr_npm_names(toks, n)
-    js_values := tr_js_values(toks, n, npm_names)
+    mut js_values := TrJs {}
+    tr_js_values(toks, n, npm_names, scopes, parents, js_values)
     defer npm_names.Free()
     mut ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
@@ -4862,7 +4932,7 @@ pub func translate_source(
         if t.kind == tok.TK_IDENT and prev_kind != tok.TK_DOT and tr_has_ident(npm_names, t.lexeme):
             lexeme = t.lexeme
         end
-        if js_values.Len() > 0 and prev_kind == tok.TK_DOT and tr_chain_uses(toks, head - 1, js_values):
+        if js_values.names.Len() > 0 and prev_kind == tok.TK_DOT and tr_chain_uses(toks, head - 1, js_values):
             if tr_js_member(t.lexeme):
                 lexeme = t.lexeme
             end

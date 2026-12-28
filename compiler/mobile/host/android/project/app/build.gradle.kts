@@ -20,6 +20,12 @@ android {
         versionCode = appVersionCode
         versionName = appVersion
         resValue("string", "app_name", appName)
+        val onlyAbis = project.findProperty("abiFilters")?.toString()
+        if (!onlyAbis.isNullOrBlank()) {
+            ndk {
+                abiFilters.addAll(onlyAbis.split(","))
+            }
+        }
     }
 
     val storeFilePath = project.findProperty("storeFile")?.toString()

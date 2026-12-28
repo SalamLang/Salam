@@ -1945,6 +1945,8 @@ const char *salam_host_info(const char *key)
             r = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
         } else if ([k isEqualToString:@"build"]) {
             r = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"";
+        } else if ([k isEqualToString:@"reduced_motion"]) {
+            r = UIAccessibilityIsReduceMotionEnabled() ? @"1" : @"0";
         } else if ([k isEqualToString:@"dark"]) {
             UITraitCollection *t = g_view != nil ? g_view.traitCollection : UIScreen.mainScreen.traitCollection;
             r = t.userInterfaceStyle == UIUserInterfaceStyleDark ? @"1" : @"0";

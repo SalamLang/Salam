@@ -2797,7 +2797,8 @@ evenly`), `wrap`, `reverse`, `columns`/`rows` (`200, 1fr`,
 - Look: `background` (colour, `linear(...)`, `radial(...)`, `image("x.png")`),
   `border = 2, solid, red`, `radius`, `outline`, `shadow = 0, 4, 8, #00000040`,
   `opacity`, filters (`blur`, `grayscale`...), transforms (`translate`, `rotate`,
-  `scale`, `skew`), `cursor`.
+  `scale`, `skew`, and 3D `tilt = x angle, y angle, distance`, Persian `شیب`),
+  `cursor`.
 - Text (inherited): `color`, `font`, `font size`, `font weight`, `italic`,
   `line height`, `text align`, `decoration`, `max lines`, `ellipsis`.
 - Motion: `transition = 200ms, ease out`, `transition properties`.
@@ -2959,7 +2960,8 @@ in code with `page.route.GoTo(path)`, `Redirect`, `Back`, `Forward`; read
 File errors: E280 same route twice, E281 `[id]` without that parameter, E284
 bad filename. Page project layout: `components/` holds the `pub` components
 (every `.salam` file in it, recursively, imports its `pub components` by name,
-no `include`), `pages/` holds the routes, and everything else is included
+no `include`; an `animation` there is read too, even in a file with no
+component), `pages/` holds the routes, and everything else is included
 explicitly, in one of two ways. A component file elsewhere needs the line
 `include = "ui/price_card.salam"` inside the `page:` block or a component
 body (Persian `بگنجان`; the path is relative to that file). Functions come from a top-level

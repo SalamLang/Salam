@@ -104,17 +104,11 @@ func _m_bbox(m: f64[], x0 &: f64, y0 &: f64, x1 &: f64, y1 &: f64):
     y1 = byy
 end
 
-func _own_transform(node: int, b: _Box): bool:
+func _origin_of(node: int, b: _Box, ox &: f64, oy &: f64):
     s := _e.cs.Ref(node)
-    if s.rotate == 0.0 and s.scale_x == 1.0 and s.scale_y == 1.0 and s.skew_x == 0.0 and
-        s.skew_y == 0.0 and _zero_len(
-            s.translate_x
-        ) and _zero_len(s.translate_y):
-        ret false
-    end
     font := _e.us[node].font
-    mut ox := _abs_len(s.origin_x.len, font, b.w)
-    mut oy := _abs_len(s.origin_y.len, font, b.h)
+    ox = _abs_len(s.origin_x.len, font, b.w)
+    oy = _abs_len(s.origin_y.len, font, b.h)
     if s.origin_x.word == style.KW_START or s.origin_x.word == style.KW_LEFT:
         ox = 0.0
     else s.origin_x.word == style.KW_END or s.origin_x.word == style.KW_RIGHT:
@@ -129,10 +123,50 @@ func _own_transform(node: int, b: _Box): bool:
     else s.origin_y.word == style.KW_CENTER:
         oy = b.h / 2.0
     end
+    ox += b.x
+    oy += b.y
+end
+
+func _tilted(node: int): bool:
+    if node < 0 or node >= _e.cs.Len() or node >= _e.boxes.Len():
+        ret false
+    end
+    s := _e.cs.Ref(node)
+    ret s.tilt_x != 0.0 or s.tilt_y != 0.0
+end
+
+func _tilt_of(node: int): paint.Projection:
+    b := _e.boxes[node]
+    s := _e.cs.Ref(node)
+    mut px := 0.0
+    mut py := 0.0
+    _origin_of(node, b, px, py)
+    ret paint.AsProjection(paint.Translation(-px, -py)).Then(
+        paint.Tilting(s.tilt_x, s.tilt_y, s.tilt_distance)
+    ).Then(paint.AsProjection(paint.Translation(px, py)))
+end
+
+func _dev_tilt(node: int): paint.Projection:
+    sc := _e.scale
+    ret paint.AsProjection(paint.Scaling(1.0 / sc, 1.0 / sc)).Then(_tilt_of(node)).Then(
+        paint.AsProjection(paint.Scaling(sc, sc))
+    )
+end
+
+func _own_transform(node: int, b: _Box): bool:
+    s := _e.cs.Ref(node)
+    if s.rotate == 0.0 and s.scale_x == 1.0 and s.scale_y == 1.0 and s.skew_x == 0.0 and
+        s.skew_y == 0.0 and _zero_len(
+            s.translate_x
+        ) and _zero_len(s.translate_y):
+        ret false
+    end
+    font := _e.us[node].font
+    mut px := 0.0
+    mut py := 0.0
+    _origin_of(node, b, px, py)
     tx := _abs_len(s.translate_x, font, b.w)
     ty := _abs_len(s.translate_y, font, b.h)
-    px := b.x + ox
-    py := b.y + oy
     mut m := paint.Translation(-px, -py)
     if s.skew_x != 0.0 or s.skew_y != 0.0:
         m = m.Then(paint.Skewing(s.skew_x, s.skew_y))
@@ -172,12 +206,17 @@ end
 func _xf_update():
     _xf_resize()
     _e.xf_any = false
+    _e.tilt_any = false
     repeat _e.dom.nodes.Len() in node:
         if node >= _e.boxes.Len() or not _e.boxes[node].shown:
             continue
         end
         if _own_transform(node, _e.boxes[node]):
             _e.xf_on[node] = true
+            _e.xf_any = true
+        end
+        if _tilted(node):
+            _e.tilt_any = true
             _e.xf_any = true
         end
     end
@@ -188,11 +227,19 @@ func _xf_has(node: int): bool:
 end
 
 func _xf_hash(node: int, h: i64): i64:
+    mut r := h
+    if _tilted(node):
+        s := _e.cs.Ref(node)
+        r = _hf(_hf(_hf(r, s.tilt_x), s.tilt_y), s.tilt_distance)
+        mut ox := 0.0
+        mut oy := 0.0
+        _origin_of(node, _e.boxes[node], ox, oy)
+        r = _hf(_hf(r, ox), oy)
+    end
     if not _xf_has(node):
-        ret h
+        ret r
     end
     t := _e.xf[node]
-    mut r := h
     r = _hf(r, t.a)
     r = _hf(r, t.b)
     r = _hf(r, t.c)
@@ -214,10 +261,36 @@ func _ancestor_transform(node: int): paint.Transform:
     ret m
 end
 
+func _ancestor_projection(node: int): paint.Projection:
+    mut m := paint.Projection {}
+    mut n := node
+    until n >= 0:
+        if _tilted(n):
+            m = m.Then(_tilt_of(n))
+        end
+        if _xf_has(n):
+            m = m.Then(paint.AsProjection(_e.xf[n]))
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret m
+end
+
+func _to_screen(node: int, p: paint.Point): paint.Point:
+    if _e.tilt_any:
+        ret _ancestor_projection(node).Apply(p)
+    end
+    ret _ancestor_transform(node).Apply(p)
+end
+
 func _screen_bbox(node: int, x0 &: f64, y0 &: f64, x1 &: f64, y1 &: f64):
     r := paint.RectOf(x0, y0, x1 - x0, y1 - y0)
-    m := _ancestor_transform(node)
-    o := m.MapRect(r)
+    mut o := r
+    if _e.tilt_any:
+        o = _ancestor_projection(node).MapRect(r)
+    else:
+        o = _ancestor_transform(node).MapRect(r)
+    end
     x0 = o.x
     y0 = o.y
     x1 = o.x + o.width
@@ -225,9 +298,13 @@ func _screen_bbox(node: int, x0 &: f64, y0 &: f64, x1 &: f64, y1 &: f64):
 end
 
 func _to_local(node: int, x: f64, y: f64, ox &: f64, oy &: f64):
-    m := _ancestor_transform(node)
-    inv := m.Invert()
-    p := inv.Apply(paint.Point { x = x, y = y })
+    at := paint.Point { x = x, y = y }
+    mut p := at
+    if _e.tilt_any:
+        p = _ancestor_projection(node).Invert().Apply(at)
+    else:
+        p = _ancestor_transform(node).Invert().Apply(at)
+    end
     ox = p.x
     oy = p.y
 end

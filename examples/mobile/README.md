@@ -29,6 +29,11 @@ single `page:` file next to a `salam.toml`.
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
 
+[plugin](plugin/app/main.salam) is different: a package with its own Java code
+([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a
+template for [native plugins](../../docs/design/NATIVE_PLUGINS.md). It builds for
+Android only and needs a JDK 21 and Gradle.
+
 ## Run one
 
 You need a Salam release folder; Android needs nothing more. `salam run` also

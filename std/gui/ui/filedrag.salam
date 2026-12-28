@@ -1,0 +1,314 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import str
+import gui.device
+import gui.window
+
+const _DD_SLOP := 4.0
+
+mut _dd_wanted := false
+mut _dd_asked := false
+mut _dd_able := false
+mut _dd_over := -1
+mut _dd_candidate := -1
+mut _dd_source := -1
+mut _dd_x0 := 0.0
+mut _dd_y0 := 0.0
+
+func _dd_remap(oc: Vector<_Ctl>, nc: Vector<_Ctl>):
+    _dd_over = _remap(_dd_over, oc, nc)
+    _dd_candidate = _remap(_dd_candidate, oc, nc)
+    _dd_source = _remap(_dd_source, oc, nc)
+    _fp_node = _remap(_fp_node, oc, nc)
+end
+
+func _dd_drop_marked(d: int, marks: Vector<bool>):
+    _dd_over = _sc_in_marked(_dd_over, d, marks) ? -1 : _dd_over
+    _dd_candidate = _sc_in_marked(_dd_candidate, d, marks) ? -1 : _dd_candidate
+    _dd_source = _sc_in_marked(_dd_source, d, marks) ? -1 : _dd_source
+    _fp_node = _sc_in_marked(_fp_node, d, marks) ? -1 : _fp_node
+end
+
+func _dd_sc_remap(d: int, tops: Vector<int>, from: int):
+    _dd_over = _sc_remap_uid(_dd_over, d, tops, from)
+    _dd_candidate = _sc_remap_uid(_dd_candidate, d, tops, from)
+    _dd_source = _sc_remap_uid(_dd_source, d, tops, from)
+    _fp_node = _sc_remap_uid(_fp_node, d, tops, from)
+end
+
+func _dd_note(event: str):
+    if event == "drop" or event == "dragover" or event == "dragenter" or event == "dragleave":
+        _dd_wanted = true
+    end
+end
+
+func _dd_accept():
+    if _dd_asked or not _e.has_win:
+        ret
+    end
+    _dd_asked = true
+    _dd_able = _e.win.AcceptFiles(true)
+end
+
+func _dd_sync():
+    if not _dd_wanted or _dd_asked or not _e.has_win:
+        ret
+    end
+    _dd_accept()
+    if not _dd_able:
+        println "gui.ui: files cannot be dropped onto a window on this system; use input type=file"
+    end
+end
+
+func _dd_takes(node: int, kind: str): bool:
+    mut n := node
+    until n >= 0:
+        if _has_handler(n, kind):
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _dd_leave():
+    old := _dd_over
+    _dd_over = -1
+    if old >= 0 and _live(old):
+        _fire(old, "dragleave", true)
+    end
+end
+
+func _dd_move(t: int):
+    old := _dd_over
+    if t != old:
+        _dd_over = t
+        _fire(t, "dragenter", true)
+        if old >= 0 and _live(old):
+            _fire(old, "dragleave", true)
+        end
+    end
+    _fire(t, "dragover", true)
+end
+
+func _dd_files(t: int, paths: Vector<str>):
+    mut first := ""
+    mut count := 0
+    records := _fp_path_records(paths, 0, first, count)
+    if count == 0:
+        ret
+    end
+    if _dd_takes(t, "drop"):
+        device.SetEventFiles(records)
+        _fire(t, "drop", true)
+        device.SetEventFiles("")
+    else _fp_is_input(t):
+        if count > 1 and not _has_attr(_e.dom, t, "multiple"):
+            one := records.Split("\x1e")
+            _fp_deliver(t, one[0], first, 1)
+            one.FreeAll()
+        else:
+            _fp_deliver(t, records, first, count)
+        end
+    end
+end
+
+func _dd_window(kind: window.EventKind, x: f64, y: f64, text: str):
+    _e.mx = x
+    _e.my = y
+    if kind == window.EventKind.DragLeave:
+        _dd_leave()
+        ret
+    end
+    t := _hit(x, y)
+    if kind != window.EventKind.FileDrop:
+        _dd_move(t)
+        ret
+    end
+    _dd_over = -1
+    paths := text.Split("\n")
+    _dd_files(t, paths)
+    paths.FreeAll()
+end
+
+func _dd_draggable(node: int): int:
+    mut n := node
+    until n >= 0:
+        if _has_attr(_e.dom, n, "draggable"):
+            ret _attr(_e.dom, n, "draggable") == "false" ? -1 : n
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret -1
+end
+
+func _dd_press(t: int, x: f64, y: f64):
+    _dd_source = -1
+    _dd_candidate = t >= 0 and not _is_text_input(t) ? _dd_draggable(t) : -1
+    _dd_x0 = x
+    _dd_y0 = y
+end
+
+func _dd_drag(x: f64, y: f64): bool:
+    if _dd_source < 0:
+        if _dd_candidate < 0 or _e.capture == -1 or
+            math.Max(math.Abs(x - _dd_x0), math.Abs(y - _dd_y0)) < _DD_SLOP:
+            ret false
+        end
+        _dd_source = _dd_candidate
+        _dd_over = -1
+        _set_active(-1)
+        _fire(_dd_source, "dragstart", true)
+    end
+    if not _live(_dd_source):
+        _dd_cancel()
+        ret true
+    end
+    _fire(_dd_source, "drag", true)
+    _dd_move(_hit(x, y))
+    ret true
+end
+
+func _dd_end():
+    source := _dd_source
+    _dd_source = -1
+    _dd_candidate = -1
+    if source >= 0 and _live(source):
+        _fire(source, "dragend", true)
+    end
+end
+
+func _dd_cancel():
+    _dd_leave()
+    _dd_end()
+    _e.capture = -2
+    _e.drag_sel = false
+end
+
+func _dd_release(x: f64, y: f64): bool:
+    _dd_candidate = -1
+    if _dd_source < 0:
+        ret false
+    end
+    t := _hit(x, y)
+    if _dd_takes(t, "drop"):
+        _dd_over = -1
+        _fire(t, "drop", true)
+    else:
+        _dd_leave()
+    end
+    _dd_end()
+    _e.capture = -1
+    _e.drag_sel = false
+    ret true
+end
+
+func _dd_script(cmd: str, parts: Vector<str>):
+    if parts.Len() == 0:
+        println "ui script:", cmd, "needs an element or 'leave'"
+        ret
+    end
+    if parts[0] == "leave":
+        _inject(window.Event { kind = window.EventKind.DragLeave })
+        ret
+    end
+    node := _selector_node(parts[0])
+    if node < 0 or node >= _e.boxes.Len() or not _e.boxes[node].shown:
+        println "ui script: no element matches", parts[0]
+        ret
+    end
+    mut x := 0.0
+    mut y := 0.0
+    _center(node, x, y)
+    mut paths := ""
+    repeat parts.Len() - 1 in i:
+        paths = paths.Len() == 0 ? str.Clone(parts[i + 1]) : paths + "\n" + parts[i + 1]
+    end
+    kind := cmd == "dropfile" ? window.EventKind.FileDrop : window.EventKind.DragMove
+    _inject(window.Event { kind = kind, x = x, y = y, text = paths })
+end
+
+func _dd_script_drag(parts: Vector<str>):
+    from_node := parts.Len() >= 2 ? _selector_node(parts[0]) : -1
+    to_node := parts.Len() >= 2 ? _selector_node(parts[1]) : -1
+    if from_node < 0 or to_node < 0:
+        println "ui script: dragto needs two elements"
+        ret
+    end
+    mut x0 := 0.0
+    mut y0 := 0.0
+    mut x1 := 0.0
+    mut y1 := 0.0
+    _center(from_node, x0, y0)
+    _center(to_node, x1, y1)
+    _inject(window.Event { kind = window.EventKind.PointerMove, x = x0, y = y0 })
+    _inject(window.Event { kind = window.EventKind.PointerDown, x = x0, y = y0, button = window.MouseButton.Left })
+    _inject(window.Event { kind = window.EventKind.PointerMove, x = x1, y = y1 })
+    _inject(window.Event { kind = window.EventKind.PointerUp, x = x1, y = y1, button = window.MouseButton.Left })
+end
+
+func _dd_clipboard(): str:
+    if not _e.has_win or _e.win.IsHeadless():
+        ret str.Clone("")
+    end
+    ret window.ClipboardFiles()
+end
+
+func _dd_paste(text: str): bool:
+    target := _e.focus >= 0 ? _e.focus : 0
+    mut first := ""
+    mut count := 0
+    mut records := ""
+    if text.Len() > 0:
+        paths := text.Split("\n")
+        records = _fp_path_records(paths, 0, first, count)
+        paths.FreeAll()
+    end
+    if count > 0:
+        device.SetEventFiles(records)
+    end
+    _fire(target, "paste", true)
+    device.SetEventFiles("")
+    ret count > 0
+end
+
+func _dd_script_paste(parts: Vector<str>):
+    mut paths := ""
+    each part in parts:
+        paths = paths.Len() == 0 ? str.Clone(part) : paths + "\n" + part
+    end
+    _had := _dd_paste(paths)
+end
+
+@en "CanDropFiles"
+@fa "رها کردن پرونده ممکن است"
+pub func CanDropFiles(): bool:
+    if _web_live():
+        ret true
+    end
+    _dd_accept()
+    ret _dd_able
+end
+
+@en "NativeHandle"
+@fa "دستگیره بومی"
+pub func NativeHandle(): void*:
+    if not _e.has_win:
+        ret null
+    end
+    ret _e.win.Handle()
+end

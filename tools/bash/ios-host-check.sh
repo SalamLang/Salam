@@ -58,6 +58,7 @@ grep -q "needs Xcode" "$OUT/old.txt"
 if [ "$EXAMPLES" = --examples ]; then
     for app in "$ROOT"/examples/mobile/*/; do
         name=$(basename "$app" | tr -d _)
+        [ -f "$app/main.salam" ] || app="${app}app"
         cd "$app"
         build "$name" main.salam --ipa
         cp "$OUT/work $name/App.ipa" "$OUT/$name.ipa"

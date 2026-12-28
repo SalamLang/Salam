@@ -680,6 +680,17 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   shortcuts of the icon (Android 7.1 and newer, and iOS), and
   `launcher.SetBadge` puts a number on it (iOS, with the notification
   permission).
+  `launcher.RequestReview` asks for a store rating on Android through Play's
+  in-app review, for apps that add the library: keep an `android/` folder next
+  to `salam.toml` and name it there.
+
+  ```toml
+  [plugin.android]
+  dependencies = ["com.google.android.play:review:2.0.2"]
+  ```
+
+  `launcher.HasReview` is false without it and on every other platform. Play
+  decides whether the dialog appears, and does not say if it did.
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).

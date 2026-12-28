@@ -1,5 +1,7 @@
 # Animation, navigation, forms, testing and touch
 
+<!-- markdownlint-disable MD024 -->
+
 Status: proposed design (2026-11-16), extends `UI_DSL.md`. Uses `when`
 conditions and tokens from `UI_STATES_THEMES.md` and the kit from
 `UI_COMPONENTS.md`. Codes continue from there: E200 to E229 and W200 to W229
@@ -64,7 +66,7 @@ list:
 end
 ```
 
-- `enter = Name` and `exit = Name` take an animation (built ins: `Fade`,
+- `enter = Name` and `exit = Name` take an animation (built-ins: `Fade`,
   `Slide up`, `Slide down`, `Slide start`, `Slide end`, `Scale`, `Grow`) and
   apply when an element enters the tree through `if` or `each`, or leaves it.
   An exiting element stays in layout and hit testing off until its animation
@@ -332,7 +334,7 @@ end
 ### Rules and state
 
 - `rules = a, b, c` is a comma list of rule calls: `required`, `min length(n)`,
-  `max length(n)`, `pattern("...")` (regex of `std/regex`), `email`, `url`,
+  `max length(n)`, `pattern("...")` (regular expression of `std/regex`), `email`, `url`,
   `range(a, b)`, `same as(x)`, `one of(list)`, and a lambda
   `(v: str): str` that returns the error text or `""` (also `load` based
   for server checks, R9: the field is `pending` meanwhile). Rules run in order;
@@ -437,7 +439,7 @@ end
 - Queries by what users see: `Role(role, name)`, `Label(text)`, `Text(text)`,
   `Id(id)`; the tree they search is the accessibility tree of section 4, so a
   test that cannot find a control by role shows a real accessibility gap. No
-  CSS selectors exist. A query matches exactly one element (E216 at run time
+  CSS selectors exist. A query matches exactly one element (E216 at runtime
   when none or more than one; `All(...)` returns a list).
 - Actions: `Click`, `DoubleClick`, `Type(text)`, `Key("ctrl a")`, `Hover`,
   `Focus`, `Drag(x, y)`, `Scroll(dy)`, `Press`/`Move`/`Release` for touch;
@@ -481,7 +483,7 @@ end
 
 | code | kind | message |
 | --- | --- | --- |
-| E216 | run time | `test query Role("button", "Save") matched 0 elements; the tree has: ...` |
+| E216 | runtime | `test query Role("button", "Save") matched 0 elements; the tree has: ...` |
 | E217 | error | `preview 'Seg' names a parameter that does not exist` |
 | W218 | warning | `snapshot 'counter' not found; written, review it` |
 

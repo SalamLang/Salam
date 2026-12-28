@@ -1,0 +1,141 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package agenda
+
+import encoding.ical
+import str
+
+if SALAM_OS_ANDROID:
+    import conv
+
+    extern:
+        func salam_host_calendar(op: int, record: str): str
+    end
+
+    func _number(text: str): i64:
+        mut value := 0 as i64
+        try:
+            value = try conv.ParseInt(text)
+        catch _e:
+            value = 0 as i64
+        end
+        ret value
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_access(): int:
+        reply := salam_host_calendar(4, "")
+        ret reply.StartsWith("+") ? _number(reply.Substr(1, reply.Len() - 1)) as int : 0
+    end
+
+    func _os_request(): bool:
+        ret salam_host_calendar(5, "").StartsWith("+")
+    end
+
+    func _ask(op: int, record: str): str throw:
+        reply := str.Clone(salam_host_calendar(op, record))
+        if not reply.StartsWith("+"):
+            throw Error.New(ErrorKind.Other, reply.Len() > 1 ? reply.Substr(1, reply.Len() - 1) : "the calendar did not answer").OwnMessage().Wrap("agenda")
+        end
+        ret reply.Substr(1, reply.Len() - 1)
+    end
+
+    func _records(text: str): Vector<str>:
+        if text == "":
+            ret Vector {}
+        end
+        ret text.Split("\x1e")
+    end
+
+    func _clean(text: str): str:
+        ret str.Replace(str.Replace(text, "\x1f", " "), "\x1e", " ")
+    end
+
+    func _when(t: ical.Time): str:
+        ret str.FromInt(ical.ToUnix(t)) + "\x1f" + (t.utc ? "1" : "0") + "\x1f" + _clean(t.zone)
+    end
+
+    func _time(seconds: str, all_day: bool, zone: str): ical.Time:
+        mut out := ical.FromUnix(_number(seconds))
+        out.date_only = all_day
+        out.utc = not all_day and zone == ""
+        out.zone = all_day ? "" : str.Clone(zone)
+        ret out
+    end
+
+    func _os_sources(): Vector<Source> throw:
+        mut out := Vector {} as Vector<Source>
+        each line in _records(try _ask(0, "")):
+            part := line.Split("\x1f")
+            if part.Len() < 5:
+                continue
+            end
+            out.Push(Source {
+                id = str.Clone(part.Get(0)),
+                name = str.Clone(part.Get(1)),
+                account = str.Clone(part.Get(2)),
+                writable = part.Get(3) == "1",
+                color = _number(part.Get(4)) as int
+            })
+        end
+        ret out
+    end
+
+    func _os_events(first: ical.Time, last: ical.Time, source: str, limit: int): Vector<ical.Event> throw:
+        record := _when(first) + "\x1f" + _when(last) + "\x1f" + _clean(source) + "\x1f" + str.FromInt(limit as i64)
+        mut out := Vector {} as Vector<ical.Event>
+        each line in _records(try _ask(1, record)):
+            part := line.Split("\x1f")
+            if part.Len() < 10:
+                continue
+            end
+            all_day := part.Get(6) == "1"
+            zone := part.Get(7)
+            out.Push(ical.Event {
+                uid = str.Clone(part.Get(0)),
+                summary = str.Clone(part.Get(1)),
+                description = str.Clone(part.Get(2)),
+                location = str.Clone(part.Get(3)),
+                start = _time(part.Get(4), all_day, zone),
+                finish = _time(part.Get(5), all_day, zone),
+                rrule = str.Clone(part.Get(8)),
+                alarm_minutes = _number(part.Get(9)) as int
+            })
+        end
+        ret out
+    end
+
+    func _os_save(event: ical.Event, source: str): str throw:
+        if event.exdates.Len() > 0 or event.rdates.Len() > 0:
+            throw Error.New(ErrorKind.Other, "excluded and added dates cannot be saved on Android yet").Wrap("agenda")
+        end
+        start := event.start
+        mut finish := event.finish
+        if not finish.IsSet():
+            finish = try _at(start, try ical.Instant(start) + try _length(event))
+        end
+        record := _clean(event.uid) + "\x1f" + _clean(source) + "\x1f" + _clean(event.summary) + "\x1f" +
+            _clean(event.description) + "\x1f" + _clean(event.location) + "\x1f" + _when(start) + "\x1f" +
+            _when(finish) + "\x1f" + (start.date_only ? "1" : "0") + "\x1f" + _clean(event.rrule) + "\x1f" +
+            str.FromInt(event.alarm_minutes as i64)
+        ret try _ask(2, record)
+    end
+
+    func _os_delete(uid: str) throw:
+        _reply := try _ask(3, _clean(uid))
+    end
+end

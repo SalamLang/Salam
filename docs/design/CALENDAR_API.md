@@ -1,7 +1,9 @@
 # System calendar and reminders API (design)
 
-Status: design only. Part of #5678. Nothing in this note is implemented or
-was run on a phone. The pure Salam half already exists: `encoding.ical` reads
+Status: events are built as `device.agenda` (the name `calendar` is taken by the
+date package that `encoding.ical` imports) for Android and Linux; reminders, the
+change hook, editing repeating events, iOS, macOS and Windows are not. The
+Android half was not run on a phone. The pure Salam half already exists: `encoding.ical` reads
 and writes `.ics` files and, with `Occurrences`, expands repeat rules, `EXDATE`,
 `RDATE` and time zones. The host half (Android, iOS, macOS) needs a compiler
 for each system, so it is listed here and not started.
@@ -82,10 +84,10 @@ Rules:
 
 As in `DEVICE_APIS.md`: one string per list, `\x1f` between fields and `\x1e`
 between records, host memory freed by the Salam side. Event record fields, in
-order: uid, source, summary, description, location, start (unix seconds UTC),
-end, all_day (0 or 1), zone, rrule, exdates (comma list of unix seconds),
+order: uid, source, summary, description, location, start (Unix seconds UTC),
+end, all_day (0 or 1), zone, rrule, exdates (comma list of Unix seconds),
 alarm_minutes. Strings carry no separators; the host replaces them with a
-space. Times cross as unix seconds so the host needs no date parsing; the
+space. Times cross as Unix seconds so the host needs no date parsing; the
 Salam side builds `ical.Time` with `ical.FromUnix` and `ical.ToZone`.
 
 Event kind block for the change hook: 290 to 299 (take the next free block of

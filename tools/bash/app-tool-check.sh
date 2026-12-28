@@ -135,4 +135,22 @@ refuse "lower case" "$widget/main.salam" --out "$widget/out" --no-apk
 printf '[widget.today]\ntitle = "x"\nsize = "9x1"\n' >"$widget/salam.toml"
 refuse "size is from" "$widget/main.salam" --out "$widget/out" --no-apk
 
+agenda=$WORK/agenda
+mkdir -p "$agenda"
+printf 'import device.agenda\n\nfunc main:\n    println agenda.RequestAccess()\nend\n' >"$agenda/main.salam"
+sh "$ROOT/tools/bash/build-android-app.sh" "$agenda/main.salam" --out "$agenda/out" --abi x86_64 --no-apk >"$WORK/agenda.txt" 2>&1 || {
+    cat "$WORK/agenda.txt" >&2
+    exit 1
+}
+for permission in READ_CALENDAR WRITE_CALENDAR; do
+    if ! grep -qF "$permission" "$agenda/out/project/app/src/main/AndroidManifest.xml"; then
+        echo "app-tool-check: an app that only asks for calendar access does not declare $permission" >&2
+        failed=1
+    fi
+done
+if grep -qF READ_CALENDAR "$manifest"; then
+    echo "app-tool-check: an app without device.agenda asks for the calendar" >&2
+    failed=1
+fi
+
 exit "$failed"

@@ -1,0 +1,491 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import math
+import os
+import gui.paint
+import gui.style
+import gui.window
+import gui.typeset
+
+const _WV_FIRST := 190
+const _WV_LAST := 199
+const _WV_LOADING := 1
+const _WV_FAILED := 3
+const _WV_SCRIPTS := 1
+const _WV_STORAGE := 2
+
+mut _wv_cells := null as f64*
+mut _wv_next := 1
+
+struct _Frame:
+    pub uid: int = 0
+    pub number: int = 0
+    pub src: str = ""
+    pub state: int = 1
+    pub told: int = 1
+    pub loads: int = 0
+    pub back: bool = false
+    pub focused: bool = false
+    pub shown: bool = false
+    pub placed: i64 = 0
+end
+
+func _wv_is(node: int): bool:
+    ret node >= 0 and node < _e.dom.nodes.Len() and _e.dom.nodes[node].k == _K_FRAME
+end
+
+func _wv_of(uid: int): int:
+    repeat _e.frames_web.Len() in i:
+        if _e.frames_web[i].uid == uid:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _wv_find(node: int): int:
+    if node < 0 or node >= _e.ctl.Len():
+        ret -1
+    end
+    ret _wv_of(_e.ctl[node].uid)
+end
+
+func _wv_node(uid: int): int:
+    repeat math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()) in n:
+        if _e.ctl[n].uid == uid and _wv_is(n) and _live(n):
+            ret n
+        end
+    end
+    ret -1
+end
+
+/* Only addresses a web view may be given: the web, inline HTML and files the app carries. */
+func _wv_allowed(src: str): bool:
+    mut colon := -1
+    mut slash := -1
+    p := (src as void*) as u8*
+    repeat src.Len() in i:
+        if colon < 0 and p[i] as int == 58:
+            colon = i
+        end
+        if slash < 0 and (p[i] as int == 47 or p[i] as int == 63 or p[i] as int == 35):
+            slash = i
+        end
+    end
+    if colon < 0 or (slash >= 0 and slash < colon):
+        ret not src.StartsWith("//")
+    end
+    ret src.StartsWith("https://") or src.StartsWith("http://") or src.StartsWith("asset:") or
+        src.StartsWith("data:text/html") or src == "about:blank"
+end
+
+func _wv_external(src: str): bool:
+    ret src.StartsWith("https://") or src.StartsWith("http://")
+end
+
+func _wv_flags(node: int): int:
+    if not _has_attr(_e.dom, node, "sandbox"):
+        ret _WV_SCRIPTS + _WV_STORAGE
+    end
+    rules := _attr(_e.dom, node, "sandbox")
+    scripts := str.Contains(rules, "allow-scripts") ? _WV_SCRIPTS : 0
+    storage := str.Contains(rules, "allow-same-origin") ? _WV_STORAGE : 0
+    ret scripts + storage
+end
+
+func _wv_drop(i: int):
+    f := _e.frames_web[i]
+    if f.number > 0:
+        _wv_host_close(f.number)
+    end
+    _sfree(f.src)
+    _e.frames_web.RemoveAt(i)
+end
+
+func _wv_free():
+    until _e.frames_web.Len() > 0:
+        _wv_drop(_e.frames_web.Len() - 1)
+    end
+    _e.frames_web.Free()
+    mem.Free(_wv_cells as void*)
+    _wv_cells = null as f64*
+end
+
+/* The host may have lost its views while the app was away, so every one is placed again. */
+func _wv_forget():
+    repeat _e.frames_web.Len() in i:
+        mut f := _e.frames_web.Ref(i)
+        f.placed = 0
+    end
+end
+
+func _wv_inside(node: int, top: int): bool:
+    mut n := node
+    until n >= 0:
+        if n == top:
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _wv_positioned(node: int, web: int): bool:
+    mut n := node
+    until n >= 0 and not _wv_inside(web, n):
+        p := _e.cs[n].position
+        if p == style.KW_FIXED or p == style.KW_STICKY or p == style.KW_ABSOLUTE:
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _wv_paints(node: int): bool:
+    s := _e.cs.Ref(node)
+    ret s.background.Len() > 0 or s.border_top_style != style.KW_NONE or
+        s.border_bottom_style != style.KW_NONE
+end
+
+/* A native view sits above everything the page draws. What the page puts over it cuts the view
+ * back from the top or bottom edge, or hides it. */
+func _wv_uncover(node: int, c &: _Box):
+    top := _top_dialog()
+    if top >= 0 and not _wv_inside(node, top):
+        c.shown = false
+        ret
+    end
+    if _e.popup >= 0:
+        mut px := 0.0
+        mut py := 0.0
+        mut pw := 0.0
+        mut ih := 0.0
+        mut n := 0
+        _pp_geo(px, py, pw, ih, n)
+        if px < c.x + c.w and px + pw > c.x and py < c.y + c.h and py + ih * (n as f64) > c.y:
+            c.shown = false
+            ret
+        end
+    end
+    repeat math.MinI(_e.dom.nodes.Len(), _e.boxes.Len()) in n:
+        o := _e.boxes[n]
+        if not c.shown:
+            ret
+        end
+        if not o.shown or _e.dom.nodes[n].k == _K_TEXT or not _wv_positioned(n, node) or
+            not _wv_paints(n) or not _e.cs[n].visible or not _paint_before(node, n):
+            continue
+        end
+        x0 := math.Max(o.x, o.clip_x0)
+        y0 := math.Max(o.y, o.clip_y0)
+        x1 := math.Min(o.x + o.w, o.clip_x1)
+        y1 := math.Min(o.y + o.h, o.clip_y1)
+        if x1 <= x0 or y1 <= y0 or x1 <= c.x or x0 >= c.x + c.w or y1 <= c.y or y0 >= c.y + c.h:
+            continue
+        end
+        across := x0 <= c.x + 0.5 and x1 >= c.x + c.w - 0.5
+        if across and y0 <= c.y + 0.5 and y1 < c.y + c.h:
+            c.h = c.y + c.h - y1
+            c.y = y1
+        else across and y1 >= c.y + c.h - 0.5 and y0 > c.y:
+            c.h = y0 - c.y
+        else:
+            c.shown = false
+        end
+    end
+end
+
+func _wv_opacity(node: int): f64:
+    mut n := node
+    mut a := 1.0
+    until n >= 0:
+        a *= math.Max(0.0, math.Min(1.0, _e.cs[n].opacity))
+        n = _e.dom.nodes[n].parent
+    end
+    ret a
+end
+
+/* The content box carries no clip, so the limits its ancestors set come from the node's box. */
+func _wv_clip(node: int, b: _Box): _Box:
+    a := _e.boxes[node]
+    x0 := math.Max(math.Max(b.x, a.clip_x0), 0.0)
+    y0 := math.Max(math.Max(b.y, a.clip_y0), 0.0)
+    x1 := math.Min(math.Min(b.x + b.w, a.clip_x1), _e.width)
+    y1 := math.Min(math.Min(b.y + b.h, a.clip_y1), _e.height - _kb_h)
+    mut c := _Box {
+        x = x0,
+        y = y0,
+        w = x1 - x0,
+        h = y1 - y0,
+        shown = b.shown and x1 > x0 and y1 > y0 and _e.cs[node].visible
+    }
+    if c.shown:
+        _wv_uncover(node, c)
+    end
+    ret c
+end
+
+func _wv_place(i: int, node: int):
+    f := _e.frames_web[i]
+    mut b := _content_box(node)
+    c := _wv_clip(node, b)
+    alpha := math.Round(_wv_opacity(node) * 100.0) as int
+    shown := c.shown and alpha > 0
+    if _kb_h > 0.0 and f.focused and shown:
+        b.h = math.Max(0.0, c.y + c.h - b.y)
+    end
+    if _wv_cells == null:
+        _wv_cells = mem.AllocateZeroed(64 as u64) as f64*
+    end
+    sc := _e.scale
+    _wv_cells[0] = math.Round(b.x * sc)
+    _wv_cells[1] = math.Round(b.y * sc)
+    _wv_cells[2] = math.Round(b.w * sc)
+    _wv_cells[3] = math.Round(b.h * sc)
+    _wv_cells[4] = math.Round(c.x * sc)
+    _wv_cells[5] = math.Round(c.y * sc)
+    _wv_cells[6] = shown ? math.Round(c.w * sc) : 0.0
+    _wv_cells[7] = shown ? math.Round(c.h * sc) : 0.0
+    flags := _wv_flags(node)
+    mut h := _hmix(_hmix(14695981039346656 as i64, flags as i64), alpha as i64)
+    repeat 8 in k:
+        h = _hf(h, _wv_cells[k])
+    end
+    if h == f.placed:
+        ret
+    end
+    mut r := _e.frames_web.Ref(i)
+    r.placed = h
+    r.shown = shown
+    _wv_host_place(f.number, f.src, flags, _wv_cells, alpha)
+end
+
+func _wv_sync():
+    mut i := _e.frames_web.Len() - 1
+    until i >= 0:
+        n := _wv_node(_e.frames_web[i].uid)
+        if n < 0 or _attr(_e.dom, n, "src") != _e.frames_web[i].src:
+            _wv_drop_or_load(i, n)
+        end
+        i--
+    end
+    if not _wv_supported():
+        ret
+    end
+    repeat math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()) in n:
+        if n >= _e.boxes.Len() or not _wv_is(n) or not _live(n):
+            continue
+        end
+        mut at := _wv_find(n)
+        if at < 0:
+            src := _attr(_e.dom, n, "src")
+            if src.Len() == 0:
+                continue
+            end
+            at = _wv_open(n, src)
+        end
+        if _e.frames_web[at].number > 0:
+            _wv_place(at, n)
+        end
+    end
+end
+
+func _wv_open(node: int, src: str): int:
+    ok := _wv_allowed(src)
+    _e.frames_web.Push(
+        _Frame {
+            uid = _e.ctl[node].uid,
+            number = ok ? _wv_next : 0,
+            src = str.Clone(src),
+            state = ok ? _WV_LOADING : _WV_FAILED
+        }
+    )
+    if ok:
+        _wv_next++
+    else:
+        println "ui: web view: this address is not allowed: " + src
+        window.Wake()
+    end
+    ret _e.frames_web.Len() - 1
+end
+
+/* A new address is loaded into the same view, so its history carries on. */
+func _wv_drop_or_load(i: int, node: int):
+    f := _e.frames_web[i]
+    src := node >= 0 ? _attr(_e.dom, node, "src") : ""
+    if src.Len() == 0 or f.number == 0 or not _wv_allowed(src):
+        _wv_drop(i)
+        ret
+    end
+    mut r := _e.frames_web.Ref(i)
+    r.src = str.Clone(src)
+    r.state = _WV_LOADING
+    r.told = _WV_LOADING
+    r.placed = 0
+    _sfree(f.src)
+end
+
+func _wv_news(i: int):
+    f := _e.frames_web[i]
+    if f.number == 0:
+        if f.told != f.state:
+            mut r := _e.frames_web.Ref(i)
+            r.told = f.state
+            _wv_tell(f.uid, "error")
+        end
+        ret
+    end
+    word := _wv_host_info(f.number)
+    state := word % 4
+    if state == 0:
+        ret
+    end
+    back := word / 4 % 2 == 1
+    focused := word / 8 % 2 == 1
+    loads := word / 16
+    mut r := _e.frames_web.Ref(i)
+    r.state = state
+    r.told = state
+    r.back = back
+    r.focused = focused
+    r.loads = loads
+    if focused and not f.focused:
+        r.placed = 0
+        _set_focus(-1, false)
+    end
+    if state != f.state:
+        n := _wv_node(f.uid)
+        if n >= 0:
+            _damage_node(n)
+        end
+    end
+    if loads > f.loads:
+        _wv_tell(f.uid, "load")
+    end
+    if state == _WV_FAILED and f.told != _WV_FAILED:
+        _wv_tell(f.uid, "error")
+    end
+end
+
+func _wv_tell(uid: int, kind: str):
+    n := _wv_node(uid)
+    if n >= 0:
+        _fire(n, kind, false)
+    end
+end
+
+func _wv_poll():
+    mut uids := Vector {} as Vector<int>
+    repeat _e.frames_web.Len() in i:
+        uids.Push(_e.frames_web[i].uid)
+    end
+    each uid in uids:
+        at := _wv_of(uid)
+        if at >= 0:
+            _wv_news(at)
+        end
+    end
+    uids.Free()
+end
+
+func _wv_settle():
+    repeat _e.frames_web.Len() in i:
+        f := _e.frames_web[i]
+        if f.number == 0 and f.told != f.state or f.number > 0 and f.loads == 0 and _wv_host_silent():
+            _wv_poll()
+            ret
+        end
+    end
+end
+
+/* The back button goes back inside a web view on screen before it leaves the page. */
+func _wv_back(): bool:
+    mut best := -1
+    repeat _e.frames_web.Len() in i:
+        f := _e.frames_web[i]
+        if f.back and f.shown and (best < 0 or f.focused):
+            best = i
+        end
+    end
+    if best < 0:
+        ret false
+    end
+    _wv_host_back(_e.frames_web[best].number)
+    ret true
+end
+
+func _wv_opens(node: int): bool:
+    ret _wv_is(node) and not _wv_supported() and _wv_external(_attr(_e.dom, node, "src"))
+end
+
+func _wv_press(node: int):
+    _navigate(_attr(_e.dom, node, "src"))
+end
+
+func _wv_key(node: int): i64:
+    at := _wv_find(node)
+    ret at < 0 ? 0 as i64 : _e.frames_web[at].state as i64
+end
+
+func _wv_line(cv &: paint.Canvas, node: int, text: str, x: f64, y: f64, w: f64, col: paint.Color): f64:
+    mut spans := Vector {} as Vector<typeset.TextSpan>
+    spans.Push(_span_for(node, text))
+    mut p := typeset.NewParagraph(_fc, spans, typeset.ParagraphStyle {})
+    mut l := typeset.LayoutParagraph(p, _fc, w)
+    _draw_layout(cv, l, x + math.Max(0.0, (w - l.width) / 2.0), y, col)
+    h := l.height
+    typeset.FreeLayout(l)
+    typeset.FreeParagraph(p)
+    spans.Free()
+    ret h
+end
+
+/* What shows where no native view does: while it loads, when it fails and where there is none. */
+func _wv_paint(cv &: paint.Canvas, node: int):
+    c := _content_box(node)
+    if c.w <= 0.0 or c.h <= 0.0:
+        ret
+    end
+    _px_fill_rect(cv, _rect(c.x, c.y, c.w, c.h), _e.dark ? _grey(40) : _grey(236))
+    src := _attr(_e.dom, node, "src")
+    at := _wv_find(node)
+    state := at < 0 ? _WV_LOADING : _e.frames_web[at].state
+    fa := _is_rtl(_e.cs[node])
+    mut note := ""
+    if src.Len() == 0:
+        ret
+    else not _wv_supported():
+        note = fa ? "نمایش وب اینجا در دسترس نیست" : "Web view is not available here"
+    else state == _WV_FAILED:
+        note = fa ? "این صفحه بارگذاری نشد" : "This page could not be loaded"
+    else:
+        note = fa ? "در حال بارگذاری" : "Loading"
+    end
+    ink := _e.dark ? _grey(200) : _grey(70)
+    x := c.x + 8.0
+    w := math.Max(1.0, c.w - 16.0)
+    mut y := c.y + math.Max(8.0, c.h / 2.0 - _e.us[node].line)
+    y += _wv_line(cv, node, note, x, y, w, ink)
+    if src.Len() <= 200 and not src.StartsWith("data:"):
+        y += _wv_line(cv, node, src, x, y, w, ink)
+    end
+    if _wv_opens(node):
+        _h := _wv_line(cv, node, fa ? "برای باز کردن در مرورگر فشار دهید" : "Press to open it in the browser", x, y, w, ink)
+    end
+end

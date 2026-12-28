@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- One element can run several keyframe animations: `play = [Slide, Fade]` (`پخش = [لغزش، محو]`), on web and native builds. When two set the same property the later one wins, as in CSS. Part of #6888.
 - Native pages follow the system reduced motion setting as web pages do: `play` does nothing while it is on and `if reduced motion:` applies (before it was always false natively). `window.ReducedMotion()` (`کاهش حرکت`) reads it. Checked on Linux with a headless window and an XSETTINGS daemon on a virtual X display; the Windows, macOS, Android and iOS queries were not run. Part of #6888.
 - `gui.ui` has page timers, `SetInterval`, `SetTimeout`, `ClearInterval` and `ClearTimeout` (`تنظیم بازه`, `تنظیم مهلت`), with the names and arguments of `dom`, so one program counts time the same way on web, desktop, Android and iOS. Part of #6872 and #6888.
 - An Android plugin package can ship compiled vendor files: `libs/*.jar`, `libs/*.aar` and `jniLibs/<abi>/*.so` in its `android/` folder go into the APK. Checked by building an APK with one of each, not run on a phone. Part of #5685.

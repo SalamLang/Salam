@@ -18,6 +18,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     import gui.device
     import mem
     import os.dl
+    import str
 end
 
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
@@ -27,6 +28,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     const _RUNNING := 3
 
     mut _lib := null as void*
+    mut _cap_name := ""
+    mut _play_name := ""
     mut _lib_tried := false
     mut _found := -1
     mut _watch := 0
@@ -75,20 +78,20 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _c := close(p)
     end
 
-    func _pcm_open(stream: int): void*:
+    func _pcm_open(stream: int, name: str): void*:
         if not _lib_ready():
             ret null
         end
         cell := mem.AllocateZeroed(8 as u64) as size*
         open := _a("snd_pcm_open") as extern func (void*, str, int, int) int
-        r := open(cell as void*, "default", stream, 1)
+        r := open(cell as void*, name == "" ? "default" : name, stream, 1)
         p := cell[0] as void*
         mem.Free(cell as void*)
         ret r < 0 ? null as void* : p
     end
 
     func _pcm_start(stream: int, rate: int, channels: int, voice: bool): void*:
-        p := _pcm_open(stream)
+        p := _pcm_open(stream, stream == 1 ? _cap_name : _play_name)
         if p == null:
             ret null
         end
@@ -121,6 +124,80 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _pcm_avail(p: void*): int:
         f := _a("snd_pcm_avail_update") as extern func (void*) size
         ret f(p) as int
+    end
+
+    func _hint(hint: void*, key: str): str:
+        get := _a("snd_device_name_get_hint") as extern func (void*, str) void*
+        raw := get(hint, key)
+        if raw == null:
+            ret str.Clone("")
+        end
+        out := str.Clone(raw as str)
+        mem.Free(raw)
+        ret out
+    end
+
+    func _record(hint: void*, out &: str):
+        id := _hint(hint, "NAME")
+        defer mem.Free(id as void*)
+        if id == "" or id == "null":
+            ret
+        end
+        desc := _hint(hint, "DESC")
+        defer mem.Free(desc as void*)
+        way := _hint(hint, "IOID")
+        defer mem.Free(way as void*)
+        label := str.Replace(desc == "" ? id : desc, "\n", ", ")
+        defer mem.Free(label as void*)
+        captures := way == "Output" ? "0" : "1"
+        plays := way == "Input" ? "0" : "1"
+        record := id + "\x1f" + label + "\x1f" + captures + "\x1f" + plays
+        old := out
+        out = old == "" ? str.Clone(record) : old + "\x1e" + record
+        mem.Free(record as void*)
+        if old != "":
+            mem.Free(old as void*)
+        end
+    end
+
+    func _os_devices(): str:
+        mut out := ""
+        if _lib_ready():
+            cell := mem.AllocateZeroed(8 as u64) as size*
+            ask := _a("snd_device_name_hint") as extern func (int, str, void*) int
+            if ask(-1, "pcm", cell as void*) >= 0:
+                list := cell[0] as void*
+                hints := list as size*
+                mut i := 0
+                until hints[i] != (0 as size):
+                    _record(hints[i] as void*, out)
+                    i++
+                end
+                release := _a("snd_device_name_free_hint") as extern func (void*) int
+                _r := release(list)
+            end
+            mem.Free(cell as void*)
+        end
+        ret out == "" ? str.Clone("") : out
+    end
+
+    func _os_select(recording: bool, id: str): bool:
+        if not _lib_ready():
+            ret false
+        end
+        copy := str.Clone(id)
+        if recording:
+            if _cap_name != "":
+                mem.Free(_cap_name as void*)
+            end
+            _cap_name = copy
+        else:
+            if _play_name != "":
+                mem.Free(_play_name as void*)
+            end
+            _play_name = copy
+        end
+        ret true
     end
 
     func _follow():
@@ -241,7 +318,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if _found < 0:
             _found = 0
             repeat 2 in stream:
-                p := _pcm_open(stream)
+                p := _pcm_open(stream, "")
                 if p != null:
                     _pcm_close(p)
                     _found = 1

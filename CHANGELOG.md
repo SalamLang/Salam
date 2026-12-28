@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.sound` lists the sound devices and lets a program choose one (`Devices`, `SelectInput`, `SelectOutput`; `دستگاه‌ها`, `انتخاب میکروفون`, `انتخاب بلندگو`) through ALSA on Linux and `winmm` on Windows. Checked on Linux with ALSA test devices; the Windows part cross builds and has not been run (Part of #5662).
 <<<<<<< HEAD
 
 - `net.sane` can use the scanners plugged into this machine: `OpenLocal` (`نشست محلی`) loads libsane and every other function of the package works on it, so USB scanners need no `saned`. Checked with the libsane test backend on Linux, not with a real scanner. Not available on Windows. Part of #5695.

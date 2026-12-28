@@ -28,7 +28,7 @@ single `page:` file next to a `salam.toml`.
 | [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
-| [cast](cast/main.salam) | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume | none |
+| [cast](cast/main.salam)               | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
 
 ## Run one
 
@@ -91,7 +91,7 @@ salam build --platform=web main.salam --output=index.html
 | share       | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
 | telephony   | Opens the dialer and the message app. Everything else needs an Android phone.                                    |
 | pages       | Works with a webcam as on a phone, and the PDF is kept in the page's own storage.                                |
-| cast | Casting is not available in a browser, and the app says so. |
+| cast        | Casting is not available in a browser, and the app says so.                                                      |
 
 The last three stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.

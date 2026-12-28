@@ -23,4 +23,5 @@
 #include "feature_system.c"
 #include "feature_telephony.c"
 #include "feature_transfer.c"
+#include "feature_web.c"
 #include "feature_widget.c"

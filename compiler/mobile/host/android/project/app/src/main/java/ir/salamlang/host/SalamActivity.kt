@@ -333,6 +333,22 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.nativeLifecycle(1)
     }
 
+    // Stopped, not paused: a floating window is paused but still on screen.
+    override fun onStop() {
+        Web.paused()
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Web.resumed()
+    }
+
+    override fun onDestroy() {
+        Web.released(this)
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         Host.nativeLifecycle(2)

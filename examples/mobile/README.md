@@ -15,6 +15,7 @@ single `page:` file next to a `salam.toml`.
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                          | camera                                          |
 | [midi](midi/main.salam)               | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
+| [webview](webview/main.salam)         | a web page inside the app: change its address, loaded and error messages, back button          | none                                            |
 | [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |

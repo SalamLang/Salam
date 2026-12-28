@@ -50,9 +50,15 @@ func _fp_types(accept: str): str:
     end
     parts := accept.Split(",")
     defer parts.FreeAll()
-    mut out := ""
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut count := 0
     each part in parts:
         t := str.Trim(part)
+        defer mem.Free(t as void*)
+        if t.Len() == 0:
+            continue
+        end
         mut kind := ""
         if t.StartsWith("."):
             probe := "f" + t
@@ -60,17 +66,20 @@ func _fp_types(accept: str): str:
             semi := str.IndexOf(found, ";")
             kind = semi >= 0 ? found.Substr(0, semi) : str.Clone(found)
             _sfree(probe)
-            _sfree(t)
         else:
-            kind = t
+            kind = str.Clone(t)
         end
-        if kind.Len() == 0 or kind == "application/octet-stream":
-            _sfree(out)
+        defer mem.Free(kind as void*)
+        if not str.Contains(kind, "/") or kind == "application/octet-stream":
             ret str.Clone("*/*")
         end
-        out = out.Len() == 0 ? str.Clone(kind) : out + "," + kind
+        if count > 0:
+            str.BufAppend(out, ",")
+        end
+        str.BufAppend(out, kind)
+        count++
     end
-    ret out
+    ret count == 0 ? str.Clone("*/*") : str.BufStr(out)
 end
 
 func _fp_open(node: int):
@@ -84,7 +93,7 @@ func _fp_open(node: int):
     types := _fp_types(_attr(_e.dom, node, "accept"))
     if not files.RequestOpen(types, _has_attr(_e.dom, node, "multiple")):
         _fp_node = -1
-        if not _fp_warned:
+        if not files.IsSupported() and not _fp_warned:
             _fp_warned = true
             println "gui.ui: this system has no file picker, so input type=file cannot open one"
         end
@@ -92,11 +101,20 @@ func _fp_open(node: int):
     _sfree(types)
 end
 
-func _fp_record(path: str, name: str, kind: str, size: i64): str:
+func _fp_add(b &: str.StringBuilder, count &: int, path: str, name: str, kind: str, size: i64):
     n := str.FromInt(size)
-    out := path + "\x1f" + name + "\x1f" + kind + "\x1f" + n
-    _sfree(n)
-    ret out
+    defer mem.Free(n as void*)
+    if count > 0:
+        str.BufAppend(b, "\x1e")
+    end
+    str.BufAppend(b, path)
+    str.BufAppend(b, "\x1f")
+    str.BufAppend(b, name)
+    str.BufAppend(b, "\x1f")
+    str.BufAppend(b, kind)
+    str.BufAppend(b, "\x1f")
+    str.BufAppend(b, n)
+    count++
 end
 
 func _fp_is_input(node: int): bool:
@@ -136,13 +154,21 @@ func _fp_poll():
         ret
     end
     mut picked := files.Picked()
-    mut records := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut count := 0
     each f in picked:
-        one := _fp_record(f.path, f.name, f.mime, f.size)
-        records = records.Len() == 0 ? one : records + "\x1e" + one
+        _fp_add(b, count, f.path, f.name, f.mime, f.size)
     end
-    if picked.Len() > 0:
-        _fp_deliver(node, records, picked[0].name, picked.Len())
+    if count > 0:
+        records := str.BufStr(b)
+        _fp_deliver(node, records, picked[0].name, count)
+        mem.Free(records as void*)
+    end
+    each f in picked:
+        mem.Free(f.path as void*)
+        mem.Free(f.name as void*)
+        mem.Free(f.mime as void*)
     end
     picked.Free()
 end
@@ -158,7 +184,8 @@ func _fp_base(path: str): str:
 end
 
 func _fp_path_records(paths: Vector<str>, from: int, first &: str, count &: int): str:
-    mut records := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     count = 0
     repeat paths.Len() - from in i:
         path := paths[from + i]
@@ -167,14 +194,13 @@ func _fp_path_records(paths: Vector<str>, from: int, first &: str, count &: int)
             continue
         end
         name := _fp_base(path)
+        defer mem.Free(name as void*)
         if count == 0:
             first = str.Clone(name)
         end
-        one := _fp_record(path, name, mime.MimeType(name), os.FileSize(path))
-        records = records.Len() == 0 ? one : records + "\x1e" + one
-        count++
+        _fp_add(b, count, path, name, mime.MimeType(name), os.FileSize(path))
     end
-    ret records
+    ret str.BufStr(b)
 end
 
 func _fp_script(parts: Vector<str>):
@@ -193,7 +219,9 @@ func _fp_script(parts: Vector<str>):
     records := _fp_path_records(parts, 1, first, count)
     if count == 0:
         _fire(node, "cancel", true)
-        ret
+    else:
+        _fp_deliver(node, records, first, count)
+        mem.Free(first as void*)
     end
-    _fp_deliver(node, records, first, count)
+    mem.Free(records as void*)
 end

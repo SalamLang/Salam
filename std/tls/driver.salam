@@ -226,13 +226,27 @@ func _do_handshake12(c &: Conn, h &: Handshake, cfg: Config, buf &: Buf): bool:
     ret true
 end
 
+func _verify_system_chain(c &: Conn, h &: Handshake, cfg: Config, chain: Reader[8]): bool:
+    check_host := not cfg.skip_hostname_check
+    code := _system_verify(chain, h.ncerts, c.host, check_host)
+    if code != SYSTRUST_OK:
+        _rec_send_alert(h.rec, 2, ALERT_BAD_CERTIFICATE)
+        why := "certificate verification failed: system trust rejected the chain (code "
+        ret _conn_fail_text(c, why + str.FromInt(code) + ")")
+    end
+    if check_host:
+        leaf := _cert_parse(chain[0].p, chain[0].len)
+        if not leaf.ok or not _cert_match_host(leaf, c.host):
+            _rec_send_alert(h.rec, 2, ALERT_BAD_CERTIFICATE)
+            ret _conn_fail_text(c, "certificate verification failed: " + _verr_str(VERR_HOSTNAME))
+        end
+    end
+    ret true
+end
+
 func _verify_peer_chain(c &: Conn, h &: Handshake, cfg: Config): bool:
     if cfg.insecure_skip_verify:
         ret true
-    end
-    roots := _roots_shared(cfg.ca_file)
-    if roots.count == 0:
-        ret _conn_fail(c, "no trusted roots available")
     end
     mut chain: Reader[8]
     repeat 8 in i:
@@ -240,6 +254,13 @@ func _verify_peer_chain(c &: Conn, h &: Handshake, cfg: Config): bool:
     end
     repeat h.ncerts in i:
         chain[i] = _newreader(_bufptr(h.certs, _cert_start(h, i)), _cert_len(h, i))
+    end
+    if _use_system_trust(cfg.ca_file):
+        ret _verify_system_chain(c, h, cfg, chain)
+    end
+    roots := _roots_shared(cfg.ca_file)
+    if roots.count == 0:
+        ret _conn_fail(c, "no trusted roots available")
     end
     vr := _verify_chain_host(
         chain, h.ncerts, roots, c.host, _now_stamp(), not cfg.skip_hostname_check,

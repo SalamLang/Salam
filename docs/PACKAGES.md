@@ -179,14 +179,14 @@ for `@babel/core`); write `import other "npm:name"` to choose one. A name is
 `js.Value`, and every member, call, index and assignment on it is passed to
 JavaScript:
 
-| You write                  | What happens                               |
-| -------------------------- | ------------------------------------------ |
-| `pkg.member`, `pkg[0]`     | read a property                            |
-| `pkg.member = v`           | write a property                           |
-| `pkg.call(a, b)`, `pkg(a)` | call a method or a function                |
-| `pkg.Class.New(a)`         | `new pkg.Class(a)`                         |
-| `each x in value:`         | walk an array                              |
-| `(x: js.Value): ... end`   | pass a Salam closure as a callback         |
+| You write                  | What happens                       |
+| -------------------------- | ---------------------------------- |
+| `pkg.member`, `pkg[0]`     | read a property                    |
+| `pkg.member = v`           | write a property                   |
+| `pkg.call(a, b)`, `pkg(a)` | call a method or a function        |
+| `pkg.Class.New(a)`         | `new pkg.Class(a)`                 |
+| `each x in value:`         | walk an array                      |
+| `(x: js.Value): ... end`   | pass a Salam closure as a callback |
 
 Turn a result into a Salam value with `.Int()`, `.Float()`, `.Bool()`,
 `.Str()` or `.Json()`, and build JavaScript values with `js.Of`, `js.Array`,
@@ -205,11 +205,11 @@ belong to the npm package keep their JavaScript spelling.
 
 ### Where it runs
 
-| Build                                 | How packages are used                                         |
-| ------------------------------------- | ------------------------------------------------------------- |
-| `salam run`, `salam build` (native)   | the program talks to a Node.js process it starts              |
-| `--platform=js`                       | the output calls `require` directly                           |
-| `--platform=web` (`page:` programs)   | esbuild or bun bundles the packages into the page script      |
+| Build                               | How packages are used                                    |
+| ----------------------------------- | -------------------------------------------------------- |
+| `salam run`, `salam build` (native) | the program talks to a Node.js process it starts         |
+| `--platform=js`                     | the output calls `require` directly                      |
+| `--platform=web` (`page:` programs) | esbuild or bun bundles the packages into the page script |
 
 A native program needs Node.js installed where it runs (`SALAM_NODE` names
 the binary, `SALAM_NODE_ROOT` adds a folder to search for `node_modules`),

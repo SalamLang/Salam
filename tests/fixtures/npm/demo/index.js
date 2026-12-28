@@ -2,8 +2,20 @@ exports.add = (a, b) => a + b;
 exports.greet = (n) => "سلام " + n;
 exports.map = (xs, f) => xs.map((x) => f(x));
 exports.later = (v) => new Promise((r) => setTimeout(() => r(v), 10));
-exports.fail = () => { throw new Error("boom"); };
-exports.Box = class { constructor(v) { this.v = v; } get() { return this.v; } };
-exports.noisy = () => { console.log("from js"); process.stdout.write("part "); };
+exports.fail = () => {
+  throw new Error("boom");
+};
+exports.Box = class {
+  constructor(v) {
+    this.v = v;
+  }
+  get() {
+    return this.v;
+  }
+};
+exports.noisy = () => {
+  console.log("from js");
+  process.stdout.write("part ");
+};
 exports.adder = (a) => (b) => a + b;
 exports.tag = "</script>";

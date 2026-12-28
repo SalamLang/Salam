@@ -2476,7 +2476,7 @@ General mapping that applies to all source languages:
 closures `(x: js.Value): ... end` as callbacks. Results are `js.Value`:
 convert with `.Int()`, `.Float()`, `.Bool()`, `.Str()`, `.Json()`; await with
 `.Await()` or `try v.TryAwait()`; catch exceptions with
-`try pkg.TryCall("name", [js.Of(1)])`. Native builds need Node.js at run time;
+`try pkg.TryCall("name", [js.Of(1)])`. Native builds need Node.js at runtime;
 `--platform=js` calls `require` directly; `page:` builds bundle with esbuild
 or bun. Details: `docs/PACKAGES.md`.
 

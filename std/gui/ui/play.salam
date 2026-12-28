@@ -1,0 +1,325 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import gui.style
+
+// Keyframe animations of native pages. 'play = Name' reaches the element as
+// the 'salam-play' attribute: a line with the timing, the number of runs,
+// whether to alternate and the fill, then one line for each value of each
+// frame with its percentage, style property and text.
+
+struct _PlayStop:
+    pub at: f64 = 0.0
+    pub prop: int = 0
+    pub value: style.Value = style.Value {}
+end
+
+struct _Play:
+    pub node: int = -1
+    pub uid: int = 0
+    pub spec: str = ""
+    pub started: bool = false
+    pub start: i64 = 0
+    pub duration: f64 = 0.0
+    pub delay: f64 = 0.0
+    pub ease: style.Easing = style.Easing {}
+    pub count: f64 = 1.0
+    pub alternate: bool = false
+    pub fill_before: bool = false
+    pub fill_after: bool = false
+    pub stops: Vector<_PlayStop> = Vector {}
+    pub done: bool = false
+end
+
+func _play_free(p &: _Play):
+    each s in p.stops:
+        mut v := s.value
+        _free_owned(v)
+    end
+    p.stops.Free()
+    _sfree(p.spec)
+    p.spec = ""
+end
+
+func _play_free_all():
+    repeat _e.plays.Len() in i:
+        mut p := _e.plays.Ref(i)
+        _play_free(p)
+    end
+    _e.plays.Clear()
+end
+
+// _play_add keeps the stops ordered by property, then by percentage.
+func _play_add(stops &: Vector<_PlayStop>, s: _PlayStop):
+    stops.Push(s)
+    mut i := stops.Len() - 1
+    until i > 0:
+        prev := stops[i - 1]
+        if prev.prop < s.prop or (prev.prop == s.prop and prev.at <= s.at):
+            break
+        end
+        stops[i] = prev
+        i--
+    end
+    stops[i] = s
+end
+
+func _play_timing(text: str, p &: _Play):
+    mut v := style.Value {}
+    if not style.Parse(style.PropByName("transition"), text, v):
+        ret
+    end
+    mut s := style.Style {}
+    style.Set(s, style.PropByName("transition"), v)
+    if s.transition.Len() > 0:
+        t := s.transition[0]
+        p.duration = t.duration
+        p.delay = t.delay
+        p.ease = t.easing
+    end
+    _free_value(v)
+end
+
+func _play_parse(spec: str, p &: _Play):
+    mut lines := str.Split(spec, "\n")
+    defer lines.Free()
+    repeat lines.Len() in i:
+        mut parts := str.Split(lines[i], "\t")
+        if i == 0 and parts.Len() >= 4:
+            _play_timing(parts[0], p)
+            p.count = str.ToFloat(parts[1])
+            p.alternate = parts[2] == "1"
+            fill := str.ToInt(parts[3])
+            p.fill_before = fill == 1 or fill == 3
+            p.fill_after = fill >= 2
+        else i > 0 and parts.Len() >= 3:
+            prop := str.ToInt(parts[1])
+            mut v := style.Value {}
+            if style.Parse(prop, parts[2], v):
+                _play_add(p.stops, _PlayStop { at = str.ToFloat(parts[0]) / 100.0, prop = prop, value = v })
+            end
+        end
+        each part in parts:
+            _sfree(part)
+        end
+        parts.Free()
+    end
+    each line in lines:
+        _sfree(line)
+    end
+end
+
+// _play_find returns the state of the animation of a node, starting a new one
+// for a new element or a changed animation.
+func _play_find(node: int, spec: str): int:
+    uid := _e.ctl[node].uid
+    mut k := -1
+    repeat _e.plays.Len() in i:
+        if _e.plays[i].uid == uid:
+            k = i
+            break
+        end
+    end
+    if k < 0:
+        k = _e.plays.Len()
+        _e.plays.Push(_Play {})
+    end
+    mut p := _e.plays.Ref(k)
+    if p.spec != spec:
+        _play_free(p)
+        _e.plays[k] = _Play { uid = uid, spec = str.Clone(spec) }
+        p = _e.plays.Ref(k)
+        _play_parse(spec, p)
+    end
+    p.node = node
+    ret k
+end
+
+func _play_elapsed(p &: _Play): f64:
+    if not p.started:
+        ret -p.delay
+    end
+    ret (_now() - p.start) as f64 - p.delay
+end
+
+func _play_over(p &: _Play): bool:
+    if p.duration <= 0.0:
+        ret true
+    end
+    ret p.count >= 0.0 and _play_elapsed(p) >= p.duration * p.count
+end
+
+// _play_point returns how far through one run the animation is, from 0 to 1,
+// or -1 while it leaves the element as it is.
+func _play_point(p &: _Play): f64:
+    el := _play_elapsed(p)
+    if el < 0.0:
+        ret p.fill_before ? 0.0 : -1.0
+    end
+    mut runs := 0.0
+    over := _play_over(p)
+    if over:
+        if not p.fill_after:
+            ret -1.0
+        end
+        runs = p.count < 0.0 ? 1.0 : p.count
+    else:
+        runs = el / p.duration
+    end
+    mut n := math.Floor(runs)
+    mut t := runs - n
+    if over and t == 0.0 and n > 0.0:
+        t = 1.0
+        n--
+    end
+    if p.alternate and math.Floor(n / 2.0) * 2.0 != n:
+        t = 1.0 - t
+    end
+    ret t
+end
+
+func _play_set(s &: style.Style, p &: _Play, first: int, last: int, t: f64):
+    prop := p.stops[first].prop
+    mut lo := -1
+    mut hi := -1
+    repeat last - first in d:
+        i := first + d
+        if p.stops[i].at <= t:
+            lo = i
+        end
+        if hi < 0 and p.stops[i].at >= t:
+            hi = i
+        end
+    end
+    mut now := _prop_of(s, prop)
+    mut base := _clone_owned(now)
+    _free_value(now)
+    from := lo >= 0 ? p.stops[lo].value : base
+    upto := hi >= 0 ? p.stops[hi].value : base
+    a := lo >= 0 ? p.stops[lo].at : 0.0
+    b := hi >= 0 ? p.stops[hi].at : 1.0
+    part := b > a ? style.EaseAt(p.ease, (t - a) / (b - a)) : 0.0
+    mut v := style.Lerp(prop, from, upto, part)
+    style.Set(s, prop, v)
+    _adopt_frame(s, prop)
+    _free_value(v)
+    _free_owned(base)
+end
+
+func _play_apply(node: int, s &: style.Style):
+    spec := _attr(_e.dom, node, "salam-play")
+    if spec.Len() == 0:
+        ret
+    end
+    k := _play_find(node, spec)
+    mut p := _e.plays.Ref(k)
+    t := _play_point(p)
+    if t < 0.0:
+        ret
+    end
+    mut first := 0
+    until first < p.stops.Len():
+        mut last := first + 1
+        until last < p.stops.Len() and p.stops[last].prop == p.stops[first].prop:
+            last++
+        end
+        _play_set(s, p, first, last, t)
+        first = last
+    end
+end
+
+func _play_at_node(p &: _Play, node: int): bool:
+    if node < 0 or node >= _e.cs.Len() or node >= _e.ctl.Len():
+        ret false
+    end
+    ret _e.ctl[node].uid == p.uid
+end
+
+// _play_alive tells whether the element of an animation is still on the page,
+// following it when a rerender moved it.
+func _play_alive(p &: _Play): bool:
+    if not _play_at_node(p, p.node):
+        p.node = -1
+        repeat _e.ctl.Len() in i:
+            if _play_at_node(p, i):
+                p.node = i
+                break
+            end
+        end
+    end
+    ret p.node >= 0 and _attr(_e.dom, p.node, "salam-play") == p.spec
+end
+
+// _play_sweep forgets the animations of removed elements.
+func _play_sweep():
+    mut i := 0
+    until i < _e.plays.Len():
+        mut p := _e.plays.Ref(i)
+        if _play_alive(p):
+            i++
+            continue
+        end
+        _play_free(p)
+        _e.plays[i] = _e.plays[_e.plays.Len() - 1]
+        _last := _e.plays.Pop()
+    end
+end
+
+// _play_tick starts new animations and restyles the elements still moving.
+func _play_tick():
+    _play_sweep()
+    repeat _e.plays.Len() in i:
+        mut p := _e.plays.Ref(i)
+        if p.done or not _play_alive(p):
+            continue
+        end
+        // A scripted run switches to its own clock after the first frame.
+        if not p.started or _now() < p.start:
+            p.started = true
+            p.start = _now()
+        end
+        node := p.node
+        _anim_recompute(node)
+    end
+end
+
+func _play_running(): bool:
+    mut any := false
+    repeat _e.plays.Len() in i:
+        mut p := _e.plays.Ref(i)
+        if p.done or not _play_alive(p):
+            continue
+        end
+        if p.started and _play_over(p):
+            p.done = true
+        else:
+            any = true
+        end
+        _damage_node(p.node)
+    end
+    ret any
+end
+
+func _play_pending(): bool:
+    repeat _e.plays.Len() in i:
+        p := _e.plays.Ref(i)
+        if not p.done and _play_alive(p):
+            ret true
+        end
+    end
+    ret false
+end

@@ -105,6 +105,18 @@ refuse "group:artifact:version" "$plug/app/main.salam" --out "$plug/out" --no-ap
 printf '[plugin.android]\ndir = "../app"\n' >"$plug/dep/salam.toml"
 refuse "inside the package" "$plug/app/main.salam" --out "$plug/out" --no-apk
 
+pip=$WORK/pip
+mkdir -p "$pip"
+printf 'import device.pip\n\nfunc main:\n    println pip.Enter()\nend\n' >"$pip/main.salam"
+sh "$ROOT/tools/bash/build-android-app.sh" "$pip/main.salam" --out "$pip/out" --abi x86_64 --no-apk >"$WORK/pip.txt" 2>&1 || {
+    cat "$WORK/pip.txt" >&2
+    exit 1
+}
+expect "$pip/out/project/app/src/main/AndroidManifest.xml" 'android:supportsPictureInPicture="true"'
+if grep -qF supportsPictureInPicture "$manifest"; then
+    echo "app-tool-check: an app without device.pip asks for picture in picture" >&2
+    failed=1
+fi
 widget=$WORK/widget
 mkdir -p "$widget"
 cp "$WORK/app/main.salam" "$widget/main.salam"

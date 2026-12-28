@@ -209,7 +209,7 @@ func ocb_effect(s &: Sema, o &: Ow, a &: at.Ast, lam: int, name: str): int:
         o.cbe.Put(co.Share(key), OCB_UNKNOWN)
         ret OCB_UNKNOWN
     end
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, lb, 0, pm)
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, lb, name, refs)
@@ -255,7 +255,7 @@ func ocb_stable(a &: at.Ast, body: int, name: str): bool:
     if ocb_named(a, body, name):
         ret false
     end
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, body, 0, pm)
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, body, name, refs)
@@ -319,7 +319,7 @@ func ocb_reaches(
     if not ocb_stable(a, fn.a, name):
         ret OCB_READ
     end
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, fn.a, 0, pm)
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, fn.a, name, refs)
@@ -365,6 +365,22 @@ func ocb_reaches(
     ret hit
 end
 
+func ocb_bound(s &: Sema, o &: Ow, a &: at.Ast, arg: int): int:
+    if at.KindOf(a, arg) != at.AST_IDENTIFIER or su_call_decl(s, arg) != 0:
+        ret 0
+    end
+    decl := ocb_local(a, o.body, at.At(a, arg).name, false)
+    val := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
+    if val == 0 or at.KindOf(a, val) != at.AST_LAMBDA:
+        ret 0
+    end
+    if not o.pm_ready:
+        su_par_build(a, o.body, 0, o.pm)
+        o.pm_ready = true
+    end
+    ret su_in_scope(a, o.pm, decl, arg) ? val : 0
+end
+
 func ocb_site_lambdas(
     s &: Sema, o &: Ow, a &: at.Ast, call: int, d: int, names &: Vector<str>,
     lams &: Vector<int>, each_of &: Vector<int>
@@ -379,16 +395,8 @@ func ocb_site_lambdas(
             continue
         end
         mut lam := at.KindOf(a, arg) == at.AST_LAMBDA ? arg : 0
-        if at.KindOf(a, arg) == at.AST_IDENTIFIER and su_call_decl(s, arg) == 0:
-            decl := ocb_local(a, o.body, at.At(a, arg).name, false)
-            val := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
-            if val != 0 and at.KindOf(a, val) == at.AST_LAMBDA:
-                if not o.pm_ready:
-                    su_par_build(a, o.body, 0, o.pm)
-                    o.pm_ready = true
-                end
-                lam = su_in_scope(a, o.pm, decl, arg) ? val : 0
-            end
+        if lam == 0:
+            lam = ocb_bound(s, o, a, arg)
         end
         pname := at.At(a, at.Child(a, d, i)).name
         if not ocb_stable(a, at.At(a, d).a, pname):
@@ -583,43 +591,70 @@ func ocb_relevant(
     end
 end
 
-func ocb_lit_grows(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int, cap: int): bool:
-    arg := ow_strip_cast(a, at.Child(a, call, i))
-    if arg == 0 or at.KindOf(a, arg) != at.AST_LAMBDA or not ocb_held(a, cap):
-        ret false
-    end
-    ret ocb_grows(ocb_effect(s, o, a, arg, at.At(a, cap).name))
+func ocb_cap_grows(s &: Sema, o &: Ow, a &: at.Ast, lam: int, cap: int): bool:
+    ret ocb_held(a, cap) and ocb_grows(ocb_effect(s, o, a, lam, at.At(a, cap).name))
 end
 
-func ocb_lit_relevant(s &: Sema, o &: Ow, a &: at.Ast, call: int):
+func ocb_passed_relevant(
+    s &: Sema, o &: Ow, a &: at.Ast, call: int, el &: Vector<str>, er &: Vector<str>
+):
     if not s.sum_ready or su_call_decl(s, call) == 0:
         ret
     end
     repeat at.ChildCount(a, call) in i:
         arg := ow_strip_cast(a, at.Child(a, call, i))
-        if arg == 0 or at.KindOf(a, arg) != at.AST_LAMBDA:
+        if arg == 0:
             continue
         end
-        each cap in at.Captures(a, at.At(a, arg).ext):
-            if ocb_lit_grows(s, o, a, call, i, cap) and not ow_str_in(o.rel, at.At(a, cap).name):
-                o.rel.Push(at.At(a, cap).name)
+        literal := at.KindOf(a, arg) == at.AST_LAMBDA
+        lam := literal ? arg : ocb_bound(s, o, a, arg)
+        if lam == 0:
+            continue
+        end
+        each cap in at.Captures(a, at.At(a, lam).ext):
+            if not ocb_cap_grows(s, o, a, lam, cap):
+                continue
+            end
+            name := at.At(a, cap).name
+            if not ow_str_in(o.rel, name):
+                o.rel.Push(name)
+            end
+            if not literal:
+                el.Push(at.At(a, arg).name)
+                er.Push(name)
             end
         end
     end
 end
 
-func ocb_lit_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int):
+func ocb_passed_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int):
     if o.mode < 2 or not s.sum_ready or su_call_decl(s, call) == 0:
         ret
     end
     repeat at.ChildCount(a, call) in i:
         arg := ow_strip_cast(a, at.Child(a, call, i))
-        if arg == 0 or at.KindOf(a, arg) != at.AST_LAMBDA:
+        if arg == 0:
             continue
         end
-        each cap in at.Captures(a, at.At(a, arg).ext):
+        literal := at.KindOf(a, arg) == at.AST_LAMBDA
+        lam := literal ? arg : ocb_bound(s, o, a, arg)
+        if lam == 0:
+            continue
+        end
+        fkey := literal ? -1 : ow_path(o, a, arg)
+        if not literal and (fkey < 0 or not ow_rel(o, fkey)):
+            continue
+        end
+        each cap in at.Captures(a, at.At(a, lam).ext):
+            if not ocb_cap_grows(s, o, a, lam, cap):
+                continue
+            end
+            if not literal:
+                ow_move(o, st, call, ocb_cap_key(o, fkey, at.At(a, cap).name))
+                continue
+            end
             key := ow_path(o, a, cap)
-            if key >= 0 and ow_rel(o, key) and ocb_lit_grows(s, o, a, call, i, cap):
+            if key >= 0 and ow_rel(o, key):
                 ow_move_deep(o, st, call, key, false)
             end
         end

@@ -21,6 +21,9 @@ import sync
 import gui.drag
 
 if SALAM_OS_WINDOWS:
+    link dynamic "ole32"
+    link dynamic "shell32"
+    link dynamic "user32"
     extern:
         func LoadLibraryW(name: void*): void*
         func GetProcAddress(module: void*, name: str): void*
@@ -41,6 +44,7 @@ if SALAM_OS_WINDOWS:
         func GlobalLock(hmem: void*): void*
         func GlobalUnlock(hmem: void*): int
         func ReleaseStgMedium(medium: void*)
+        func ScreenToClient(window: void*, point: void*): int
     end
 end
 
@@ -244,6 +248,7 @@ if SALAM_OS_WINDOWS:
         pub vtbl: void* = null
         pub hwnd: void* = null
         pub refs: i32 = 1
+        pub files: bool = false
     end
 end
 
@@ -383,35 +388,20 @@ if SALAM_OS_WINDOWS:
             ret left as u32
         end
 
-        func salam_drop_enter(this_: void*, _data: void*, _keys: u32, pt: i64, effect: void*): i32:
+        func salam_drop_enter(this_: void*, data: void*, _keys: u32, pt: i64, effect: void*): i32:
             obj := this_ as _ComObj*
-            e := NewFileEvent(
-                ((pt as u64) & (0xFFFFFFFF as u64)) as int,
-                (((pt as u64) >> 32) & (0xFFFFFFFF as u64)) as int,
-                Vector {} as Vector<str>,
-                EFFECT_ALL
-            )
+            obj[0].files = _w_has_files(data)
+            e := _w_event(obj[0].hwnd, pt, Vector {} as Vector<str>)
             out := _dispatch_enter(obj[0].hwnd, e)
-            if effect != null:
-                mask := _w_allowed((effect as u32*)[0])
-                (effect as u32*)[0] = out.accepted ? _DROPEFFECT_COPY : _DROPEFFECT_NONE
-                _keep := mask
-            end
+            _w_answer(effect, obj[0].files and out.accepted)
             ret _S_OK
         end
 
         func salam_drop_over(this_: void*, _keys: u32, pt: i64, effect: void*): i32:
             obj := this_ as _ComObj*
-            e := NewFileEvent(
-                ((pt as u64) & (0xFFFFFFFF as u64)) as int,
-                (((pt as u64) >> 32) & (0xFFFFFFFF as u64)) as int,
-                Vector {} as Vector<str>,
-                EFFECT_ALL
-            )
+            e := _w_event(obj[0].hwnd, pt, Vector {} as Vector<str>)
             out := _dispatch_over(obj[0].hwnd, e)
-            if effect != null:
-                (effect as u32*)[0] = out.accepted ? _DROPEFFECT_COPY : _DROPEFFECT_NONE
-            end
+            _w_answer(effect, obj[0].files and out.accepted)
             ret _S_OK
         end
 
@@ -423,23 +413,73 @@ if SALAM_OS_WINDOWS:
 
         func salam_drop_drop(this_: void*, data: void*, _keys: u32, pt: i64, effect: void*): i32:
             obj := this_ as _ComObj*
-            mut files := Vector {} as Vector<str>
-            // Best-effort: try to read CF_HDROP (15) from IDataObject::GetData(slot 3) layout varies;
-            // full FORMATETC/STGMEDIUM handling is complex across 32/64-bit - we expose the hook and
-            // callers can also feed files via platform-specific integration.
-            _keep_data := data
-            e := NewFileEvent(
-                ((pt as u64) & (0xFFFFFFFF as u64)) as int,
-                (((pt as u64) >> 32) & (0xFFFFFFFF as u64)) as int,
-                files,
-                EFFECT_ALL
-            )
+            e := _w_event(obj[0].hwnd, pt, _w_files_of(data))
             _dispatch_drop(obj[0].hwnd, e)
-            if effect != null:
-                (effect as u32*)[0] = _DROPEFFECT_COPY
-            end
+            _w_answer(effect, e.data.files.Len() > 0)
             ret _S_OK
         end
+    end
+
+    func _w_answer(effect: void*, yes: bool):
+        if effect != null:
+            (effect as u32*)[0] = yes ? _DROPEFFECT_COPY : _DROPEFFECT_NONE
+        end
+    end
+
+    func _w_event(hwnd: void*, pt: i64, files: Vector<str>): DropEvent:
+        point := mem.AllocateZeroed(8 as u64)
+        (point as i64*)[0] = pt
+        _r := ScreenToClient(hwnd, point)
+        x := (point as i32*)[0]
+        y := (point as i32*)[1]
+        mem.Free(point)
+        ret NewFileEvent(x, y, files, EFFECT_ALL)
+    end
+
+    func _w_format(): void*:
+        format := mem.AllocateZeroed(40 as u64)
+        (format as u16*)[0] = 15 as u16
+        base := (format as i64) + ((size(usize) as int) * 2) as i64
+        (base as void* as i32*)[0] = 1 as i32
+        ((base + (4 as i64)) as void* as i32*)[0] = -1 as i32
+        ((base + (8 as i64)) as void* as i32*)[0] = 1 as i32
+        ret format
+    end
+
+    func _w_method(object: void*, slot: int): void*:
+        table := (object as void**)[0]
+        ret (table as void**)[slot]
+    end
+
+    func _w_has_files(data: void*): bool:
+        if data == null:
+            ret false
+        end
+        query := _w_method(data, 5) as extern stdcall func (void*, void*) i32
+        format := _w_format()
+        found := query(data, format) == (0 as i32)
+        mem.Free(format)
+        ret found
+    end
+
+    func _w_files_of(data: void*): Vector<str>:
+        mut files := Vector {} as Vector<str>
+        if data == null:
+            ret files
+        end
+        get := _w_method(data, 3) as extern stdcall func (void*, void*, void*) i32
+        format := _w_format()
+        medium := mem.AllocateZeroed(32 as u64)
+        if get(data, format, medium) == (0 as i32):
+            handle := (medium as void**)[1]
+            if handle != null:
+                files = _w_files_from_hdrop(handle)
+            end
+            ReleaseStgMedium(medium)
+        end
+        mem.Free(medium)
+        mem.Free(format)
+        ret files
     end
 
     func _w_init_com():

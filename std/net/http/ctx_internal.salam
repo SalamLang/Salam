@@ -146,6 +146,7 @@ struct _ReqCtx:
     pub bad_framing: bool = false
     pub bad_version: int = 0
     pub streamed: bool = false
+    pub held: str = ""
 end
 
 @en "Context"
@@ -415,6 +416,10 @@ func salam_ctx_reset(h: i64):
     c.bad_framing = false
     c.bad_version = 0
     c.streamed = false
+    if c.held.Len() > 0:
+        mem.Free(c.held as void *)
+    end
+    c.held = ""
     c.method = ""
     c.path = ""
     c.query = ""
@@ -907,16 +912,24 @@ func _binary_body(ctx: i64, n &: int): void *:
     ret c.resp_body as void *
 end
 
-func _chunk_send(fd: i64, p: void *, n: int):
-    if n <= 0: ret end
-    mut b := str.NewBuilder()
+func _chunk_size(b &: str.StringBuilder, n: int):
+    mut digits := false
     mut shift := 28
     until shift >= 0:
         d := (n >> shift) & 15
-        if b.len > 0 or d != 0: str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d) end
+        if digits or d != 0:
+            str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d)
+            digits = true
+        end
         shift -= 4
     end
     str.BufAppend(b, "\r\n")
+end
+
+func _chunk_send(fd: i64, p: void *, n: int):
+    if n <= 0: ret end
+    mut b := str.NewBuilder()
+    _chunk_size(b, n)
     _io_send(fd, b.data, b.len as int)
     str.BufFree(b)
     _io_send(fd, p, n)
@@ -924,6 +937,8 @@ func _chunk_send(fd: i64, p: void *, n: int):
 end
 
 func _stream_finish(fd: i64, ctx: i64):
+    held := _rc(ctx).held
+    if held.Len() > 0: _io_send(fd, held as void *, held.Len()) end
     mut n := 0
     p := _binary_body(ctx, n)
     if n > 0: _chunk_send(fd, p, n) end

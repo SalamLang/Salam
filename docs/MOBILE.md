@@ -298,6 +298,25 @@ The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
 manifests. There is no iOS half yet.
 [design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
 
+## Home screen widgets
+
+A widget is declared in the project's `salam.toml` and filled by the program
+with `gui.widget`:
+
+```toml
+[widget.today]
+title = "Today"
+description = "The next task"
+size = "2x1"
+```
+
+```salam fragment
+_shown := widget.Update("today", widget.Content { title = "3 tasks", progress = 0.4 })
+```
+
+Android only for now, built through Gradle.
+[design/HOME_WIDGETS.md](design/HOME_WIDGETS.md) has the details.
+
 ## iOS
 
 ```

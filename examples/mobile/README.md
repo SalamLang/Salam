@@ -28,6 +28,7 @@ single `page:` file next to a `salam.toml`.
 | [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
+| [widget](widget/main.salam)           | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
 
 ## Run one
 

@@ -9,6 +9,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - Android home screen widgets: `[widget.<name>]` in `salam.toml` adds one to the app, and `widget.Update` of the new `gui.widget` package (Persian `رابط گرافیکی.ابزارک`) fills it with a title, lines and a progress bar. A tap opens the app with a `salam-widget://` link. Built into an APK, not yet placed on a real home screen; iOS is not built. Part of #5674.
+
+- `net.sane` can use the scanners plugged into this machine: `OpenLocal` (`نشست محلی`) loads libsane and every other function of the package works on it, so USB scanners need no `saned`. Checked with the libsane test backend on Linux, not with a real scanner. Not available on Windows. Part of #5695.
+  \=======
+- Android code of a package can now send events back to the program: `ir.salamlang.plugin.SalamEvents.post(name, text)` in Java or Kotlin reaches `plugin.On` (Persian `افزونه.هنگام`) on the UI thread. `examples/mobile/plugin` is a template package with a battery level and temperature reader. Built into an APK, not yet run on a phone. Part of #5685.
+
+> > > > > > > origin/main
+
+- A new example, `examples/mobile/cast`, plays a video on a DLNA TV or speaker with `device.cast`. Tried against a fake renderer on the same machine, not against a real TV. Part of #5694.
 - `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.
 - `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.
 - `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
@@ -505,6 +513,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Native pages: an element with a `transition` no longer loses its text when the transition changes something that affects layout, and the list of a native `select` in a dark page now has a background its text can be read on. Part of #6872.
 - A Persian program that imports `نخ` is now compiled as a threaded one, so its printed lines are no longer sometimes written twice.
 - The native backend could give wrong results with `--release` for a loop that stores to two neighbouring elements, such as `p[i]` and `p[i + 1]`, or that reaches one buffer at different offsets. The vector loop's test for overlapping memory now uses the exact range of every access.
 - `docker build` of a project from `salam init` with SQLite no longer fails: the Salam image's user has no home folder, so the Dockerfiles and the image now keep downloaded native libraries under `/tmp`.

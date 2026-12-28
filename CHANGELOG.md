@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `examples/mobile/camera` records: the Record button writes the camera frames to `camera.mp4` in the app folder with `video.h264` and `video.mp4`, about ten frames a second and without sound. Checked in a Linux window with the test pattern camera and decoded with ffmpeg; not tried on a phone, where the software encoder may manage fewer frames. Part of #5652.
 - `net.webrtc.peer` carries VP8 video: `Config.video` adds a video section, `SendVideo` and `ReadVideo` move whole encoded frames (encode and decode them with `video.vp8`), and key frames are asked for and reported with RTCP PLI (`RequestKeyFrame`, `KeyFrameWanted`). Checked between two Salam peers and against headless Chromium in both roles on one machine. No bandwidth estimation, no resending of lost packets, no H.264, and not tried across networks, with Firefox or on phones. Part of #5653.
 - A new example, `examples/hid`, lists the HID and USB devices and shows the reports of a chosen HID device, on the Linux desktop and in the browser. Built for both and run without a device attached, not tried with real hardware. Part of #5659.
 - A new example, `examples/mobile/track`, follows the location and draws the track on a map with speed, heading and distance. Checked in headless Chromium with emulated positions and built for the Linux desktop, not tried on a phone. Part of #5655.

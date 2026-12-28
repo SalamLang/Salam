@@ -142,7 +142,7 @@ and wrapped onto lines, baseline aligned; text elements use it.
 | `position` | `normal` `absolute` `fixed` `sticky` | `normal` |
 | `top` `bottom` `start` `end` `left` `right` | len | `auto` |
 | `inset` | 1-4 len | `auto` |
-| `layer` | integer (paint order and hit testing) | 0 |
+| `layer` | integer (paint order and hit testing, like CSS `z-index`: ordered against everything in the nearest ancestor that has a layer, opacity, transform, filter, blend or a fixed or sticky position) | 0 |
 
 ### Box
 

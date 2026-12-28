@@ -1,0 +1,178 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package upload
+
+if not defined(SALAM_JS):
+    import compress
+    import conv
+    import fs
+    import gui.device
+    import mem
+    import net.http
+    import net.mime
+    import str
+    import sync
+    import thread
+
+    mut _mu := sync.NewMutex()
+    mut _waiting := Vector {} as Vector<_Job>
+    mut _ready := Vector {} as Vector<_Job>
+    mut _worker := thread.Thread {}
+    mut _busy := false
+    mut _watch := 0
+
+    struct _Job:
+        pub url: str = ""
+        pub kind: str = ""
+        pub body: compress.ByteBuf = compress.ByteBuf {}
+        pub done: func (Result)
+        pub status: int = 0
+        pub text: str = ""
+
+    end
+
+    func _web_url(url: str): bool:
+        ret str.StartsWithFold(url, "http://") or str.StartsWithFold(url, "https://")
+    end
+
+    func _copy(data: void*, n: int): str:
+        buf := mem.MustAllocateZeroed((n + 1) as u64)
+        mem.Copy(buf, data, n as u64)
+        ret buf as str
+    end
+
+    func _post(job &: _Job):
+        mut client := http.NewClient()
+        client.options.body_len = job.body.len
+        client.SetTimeout(600000)
+        block := "Content-Type: " + job.kind + "\r\n"
+        mut r := client.RequestBytes("POST", job.url, block, job.body.data as str)
+        job.status = r.err.Len() == 0 ? r.status : 0
+        if r.err.Len() > 0:
+            job.text = str.Clone(r.err)
+        else r.body.len > 0:
+            job.text = _copy(r.body.data, r.body.len)
+        end
+        if r.head.Len() > 0:
+            mem.Free(r.head as void*)
+        end
+        http.FreeResponseText(r)
+        compress.BufFree(r.body)
+        client.Free()
+    end
+
+    func _work(_arg: void*):
+        until true:
+            sync.Lock(_mu)
+            if _waiting.Len() == 0:
+                _busy = false
+                sync.Unlock(_mu)
+                break
+            end
+            mut job := _waiting[0]
+            _waiting.RemoveAt(0)
+            sync.Unlock(_mu)
+            _post(job)
+            compress.BufFree(job.body)
+            job.body = compress.ByteBuf {}
+            sync.Lock(_mu)
+            _ready.Push(job)
+            sync.Unlock(_mu)
+        end
+    end
+
+    func _deliver(): bool:
+        mut any := false
+        until true:
+            sync.Lock(_mu)
+            if _ready.Len() == 0:
+                if not _busy and _waiting.Len() == 0 and _watch != 0:
+                    device.Unwatch(_watch)
+                    _watch = 0
+                end
+                sync.Unlock(_mu)
+                break
+            end
+            job := _ready[0]
+            _ready.RemoveAt(0)
+            sync.Unlock(_mu)
+            done := job.done
+            done(_result(job.status, job.text))
+            any = true
+        end
+        ret any
+    end
+
+    func _queue(job: _Job): bool:
+        sync.Lock(_mu)
+        _waiting.Push(job)
+        start := not _busy
+        _busy = true
+        sync.Unlock(_mu)
+        if start:
+            if thread.Valid(_worker):
+                thread.Join(_worker)
+            end
+            _worker = thread.SpawnStack(_work, null, 0 as u64)
+            if not thread.Valid(_worker):
+                sync.Lock(_mu)
+                _busy = false
+                _waiting.Clear()
+                sync.Unlock(_mu)
+                ret false
+            end
+        end
+        if _watch == 0:
+            _watch = device.Watch(100, (): ret _deliver() end)
+        end
+        ret true
+    end
+
+    func _fail(url: str, done: func (Result), why: str): bool:
+        job := _Job { url = url, done = done, text = why }
+        sync.Lock(_mu)
+        _ready.Push(job)
+        sync.Unlock(_mu)
+        if _watch == 0:
+            _watch = device.Watch(100, (): ret _deliver() end)
+        end
+        ret true
+    end
+
+    func _os_send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str): bool:
+        if not _web_url(url):
+            ret _fail(url, done, "upload needs a full http or https address outside a web page")
+        end
+        mut w := mime.NewMultipartWriter()
+        each f in picked:
+            data := fs.ReadAllBytes(f.path)
+            if (data.Len() as i64) != f.size:
+                data.Free()
+                ret _fail(url, done, "a chosen file cannot be read")
+            end
+            n := data.Len()
+            buf := mem.MustAllocateZeroed((n + 1) as u64)
+            bytes := buf as u8*
+            repeat n in i:
+                bytes[i] = data.Get(i)
+            end
+            data.Free()
+            mime.WriteFileBytes(w, field, f.name, f.mime, buf, n)
+            mem.Free(buf)
+        end
+        body := mime.CloseWriter(w)
+        kind := mime.ContentTypeHeader(w)
+        ret _queue(_Job { url = str.Clone(url), kind = kind, body = body, done = done })
+    end
+end

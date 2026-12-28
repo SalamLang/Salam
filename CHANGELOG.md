@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `os.events` (`سیستم عامل.رویدادهای سیستم`) tells a Linux program about system changes: sleep and wake, shutdown, screen lock, user switching and the power saver over D-Bus, and lid, power source, low battery, heat, memory pressure, displays, mounted drives, network, locale, time zone and clock changes from `/sys`, `/proc` and `/etc`. Other platforms report that it is not supported (Part of #5693).
 - `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.
 - `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.
 - `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.

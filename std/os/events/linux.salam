@@ -1,0 +1,669 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package events
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import conv
+    import env
+    import filepath
+    import fs
+    import io
+    import mem
+    import os
+    import os.dbus
+    import str
+    import time
+
+    const _login_name := "org.freedesktop.login1"
+    const _login_path := "/org/freedesktop/login1"
+    const _login_manager := "org.freedesktop.login1.Manager"
+    const _login_session := "org.freedesktop.login1.Session"
+    const _power_name := "net.hadess.PowerProfiles"
+    const _power_path := "/net/hadess/PowerProfiles"
+
+    func _text(dir: str, name: str): str:
+        path := filepath.Join(dir, name)
+        defer mem.Free(path as void*)
+        raw := io.ReadFile(path)
+        defer mem.Free(raw as void*)
+        ret str.Trim(raw)
+    end
+
+    func _keep(held &: str, value: str):
+        if held == value:
+            ret
+        end
+        if held != "":
+            mem.Free(held as void*)
+        end
+        held = value == "" ? "" : str.Clone(value)
+    end
+
+    func _number(dir: str, name: str, fallback: i64): i64:
+        value := _text(dir, name)
+        defer mem.Free(value as void*)
+        ret conv.ParseIntOr(value, fallback)
+    end
+
+    func _is(dir: str, name: str, want: str): bool:
+        value := _text(dir, name)
+        defer mem.Free(value as void*)
+        ret value == want
+    end
+
+    func _power(c &: _Core, tell: bool):
+        root := filepath.Join(c.options.sys_dir, "class/power_supply")
+        defer mem.Free(root as void*)
+        names := os.ListDir(root)
+        defer names.FreeAll()
+        mut has_mains := false
+        mut online := false
+        mut has_battery := false
+        mut discharging := false
+        mut percent := -1
+        each name in names:
+            dir := filepath.Join(root, name)
+            defer mem.Free(dir as void*)
+            if _is(dir, "type", "Battery"):
+                if not _is(dir, "scope", "Device"):
+                    has_battery = true
+                    level := _number(dir, "capacity", -1 as i64) as int
+                    if level > percent:
+                        percent = level
+                    end
+                    if _is(dir, "status", "Discharging"):
+                        discharging = true
+                    end
+                end
+            else:
+                plugged := _number(dir, "online", -1 as i64)
+                if plugged >= 0:
+                    has_mains = true
+                    if plugged > 0:
+                        online = true
+                    end
+                end
+            end
+        end
+        mut unplugged := false
+        if has_battery:
+            unplugged = has_mains ? not online : discharging
+        end
+        now := unplugged ? 1 : 0
+        if tell and now != c.state.mains:
+            _emit(c, Event { kind = Kind.PowerSource, active = unplugged, level = percent })
+        end
+        c.state.mains = now
+        mut low := 0
+        if unplugged and percent >= 0:
+            if percent <= c.options.critical_percent:
+                low = 2
+            else percent <= c.options.low_percent:
+                low = 1
+            end
+        end
+        if tell and low != c.state.low:
+            _emit(c, Event { kind = Kind.BatteryLow, active = low > 0, level = low })
+        end
+        c.state.low = low
+    end
+
+    func _lid(c &: _Core, tell: bool):
+        root := filepath.Join(c.options.proc_dir, "acpi/button/lid")
+        defer mem.Free(root as void*)
+        names := os.ListDir(root)
+        defer names.FreeAll()
+        mut now := -1
+        each name in names:
+            dir := filepath.Join(root, name)
+            defer mem.Free(dir as void*)
+            value := _text(dir, "state")
+            defer mem.Free(value as void*)
+            if value != "":
+                now = str.Contains(value, "closed") ? 1 : 0
+            end
+        end
+        if tell and now >= 0 and c.state.lid >= 0 and now != c.state.lid:
+            _emit(c, Event { kind = Kind.Lid, active = now == 1 })
+        end
+        c.state.lid = now
+    end
+
+    func _heat(temp: i64, passive: i64, critical: i64): int:
+        if critical > 0 and temp >= critical - 5000:
+            ret 3
+        end
+        if passive > 0 and temp >= passive:
+            ret 2
+        end
+        if passive > 0 and temp >= passive - 10000:
+            ret 1
+        end
+        ret 0
+    end
+
+    func _zone_level(dir: str, extra: i64): int:
+        temp := _number(dir, "temp", 0 as i64)
+        if temp <= 0:
+            ret 0
+        end
+        mut passive := 0 as i64
+        mut critical := 0 as i64
+        repeat 12 in i:
+            index := str.FromInt(i as i64)
+            defer mem.Free(index as void*)
+            type_name := "trip_point_" + index + "_type"
+            temp_name := "trip_point_" + index + "_temp"
+            kind := _text(dir, type_name)
+            defer mem.Free(kind as void*)
+            if kind == "":
+                break
+            end
+            at := _number(dir, temp_name, 0 as i64)
+            if at <= 0:
+                continue
+            end
+            if kind == "critical" or kind == "hot":
+                if critical == 0 or at < critical:
+                    critical = at
+                end
+            else kind == "passive":
+                if passive == 0 or at < passive:
+                    passive = at
+                end
+            end
+        end
+        if passive == 0 and critical > 0:
+            passive = critical - 20000
+        end
+        ret _heat(temp + extra, passive, critical)
+    end
+
+    func _thermal(c &: _Core, tell: bool):
+        root := filepath.Join(c.options.sys_dir, "class/thermal")
+        defer mem.Free(root as void*)
+        names := os.ListDir(root)
+        defer names.FreeAll()
+        mut now := 0
+        mut held := 0
+        each name in names:
+            if not str.StartsWith(name, "thermal_zone"):
+                continue
+            end
+            dir := filepath.Join(root, name)
+            defer mem.Free(dir as void*)
+            level := _zone_level(dir, 0 as i64)
+            near := _zone_level(dir, 2000 as i64)
+            if level > now:
+                now = level
+            end
+            if near > held:
+                held = near
+            end
+        end
+        if c.state.thermal > now:
+            now = held < c.state.thermal ? held : c.state.thermal
+        end
+        if tell and now != c.state.thermal:
+            _emit(c, Event { kind = Kind.Thermal, active = now > 0, level = now })
+        end
+        c.state.thermal = now
+    end
+
+    func _stall(text: str, line_start: str): int:
+        lines := str.Split(text, "\n")
+        defer lines.FreeAll()
+        each line in lines:
+            if not str.StartsWith(line, line_start):
+                continue
+            end
+            at := str.IndexOf(line, "avg10=")
+            if at < 0:
+                continue
+            end
+            dot := str.IndexFrom(line, ".", at)
+            if dot < 0:
+                continue
+            end
+            whole := line.Substr(at + 6, dot - at - 6)
+            defer mem.Free(whole as void*)
+            ret conv.ParseIntOr(whole, 0 as i64) as int
+        end
+        ret 0
+    end
+
+    func _memory(c &: _Core, tell: bool):
+        text := _text(c.options.proc_dir, "pressure/memory")
+        defer mem.Free(text as void*)
+        some := _stall(text, "some")
+        full := _stall(text, "full")
+        mut now := 0
+        if full >= 10 or some >= 40:
+            now = 2
+        else some >= 10:
+            now = 1
+        end
+        if tell and now != c.state.memory:
+            _emit(c, Event { kind = Kind.MemoryPressure, active = now > 0, level = now })
+        end
+        c.state.memory = now
+    end
+
+    func _find(items: Vector<_Item>, name: str): int:
+        repeat items.Len() in i:
+            if items.Get(i).name == name:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _changes(c &: _Core, kind: Kind, before: Vector<_Item>, after: Vector<_Item>):
+        each old in before:
+            if _find(after, old.name) < 0:
+                _emit(c, Event { kind = kind, active = false, name = old.name })
+            end
+        end
+        each item in after:
+            at := _find(before, item.name)
+            if at < 0 or before.Get(at).value != item.value:
+                _emit(c, Event { kind = kind, active = true, name = item.name })
+            end
+        end
+    end
+
+    func _displays(c &: _Core, tell: bool):
+        root := filepath.Join(c.options.sys_dir, "class/drm")
+        defer mem.Free(root as void*)
+        names := os.ListDir(root)
+        defer names.FreeAll()
+        mut now := Vector {} as Vector<_Item>
+        each name in names:
+            dash := str.IndexOf(name, "-")
+            if not str.StartsWith(name, "card") or dash < 0:
+                continue
+            end
+            dir := filepath.Join(root, name)
+            defer mem.Free(dir as void*)
+            if not _is(dir, "status", "connected"):
+                continue
+            end
+            modes := _text(dir, "modes")
+            defer mem.Free(modes as void*)
+            end_of_first := str.IndexOf(modes, "\n")
+            mode := modes.Substr(0, end_of_first < 0 ? modes.Len() : end_of_first)
+            connector := name.Substr(dash + 1, name.Len() - dash - 1)
+            now.Push(_Item { name = connector, value = mode })
+        end
+        if tell:
+            _changes(c, Kind.Display, c.state.displays, now)
+        end
+        _free_items(c.state.displays)
+        c.state.displays = now
+    end
+
+    func _unescape(s: str): str:
+        space := str.Replace(s, "\\040", " ")
+        defer mem.Free(space as void*)
+        tab := str.Replace(space, "\\011", "\t")
+        defer mem.Free(tab as void*)
+        ret str.Replace(tab, "\\134", "\\")
+    end
+
+    func _removable(path: str): bool:
+        ret str.StartsWith(path, "/media/") or str.StartsWith(
+            path, "/run/media/"
+        ) or str.StartsWith(
+            path, "/mnt/"
+        )
+    end
+
+    func _drives(c &: _Core, tell: bool):
+        text := _text(c.options.proc_dir, "self/mounts")
+        defer mem.Free(text as void*)
+        lines := str.Split(text, "\n")
+        defer lines.FreeAll()
+        mut now := Vector {} as Vector<_Item>
+        each line in lines:
+            parts := str.Split(line, " ")
+            defer parts.FreeAll()
+            if parts.Len() < 2 or not str.StartsWith(parts.Get(0), "/dev/"):
+                continue
+            end
+            path := _unescape(parts.Get(1))
+            if _removable(path) and _find(now, path) < 0:
+                now.Push(_Item { name = path, value = str.Clone(parts.Get(0)) })
+            else:
+                mem.Free(path as void*)
+            end
+        end
+        if tell:
+            _changes(c, Kind.Drive, c.state.drives, now)
+        end
+        _free_items(c.state.drives)
+        c.state.drives = now
+    end
+
+    func _default_route(text: str, v6: bool): bool:
+        lines := str.Split(text, "\n")
+        defer lines.FreeAll()
+        each line in lines:
+            parts := str.Fields(line)
+            defer parts.FreeAll()
+            if v6:
+                if parts.Len() >= 10 and parts.Get(0) == "00000000000000000000000000000000" and
+                    parts.Get(1) == "00" and parts.Get(9) != "lo":
+                    ret true
+                end
+            else parts.Len() >= 8 and parts.Get(0) != "lo":
+                if parts.Get(1) == "00000000" and parts.Get(7) == "00000000":
+                    ret true
+                end
+            end
+        end
+        ret false
+    end
+
+    func _network(c &: _Core, tell: bool):
+        four := _text(c.options.proc_dir, "net/route")
+        defer mem.Free(four as void*)
+        six := _text(c.options.proc_dir, "net/ipv6_route")
+        defer mem.Free(six as void*)
+        up := _default_route(four, false) or _default_route(six, true)
+        now := up ? 1 : 0
+        if tell and now != c.state.network:
+            _emit(c, Event { kind = Kind.Network, active = up })
+        end
+        c.state.network = now
+    end
+
+    func _zone(c &: _Core, tell: bool):
+        name := _text(c.options.etc_dir, "timezone")
+        defer mem.Free(name as void*)
+        path := filepath.Join(c.options.etc_dir, "localtime")
+        defer mem.Free(path as void*)
+        mut hash := 2166136261 as u32
+        if os.Exists(path):
+            bytes := fs.ReadAllBytes(path)
+            defer bytes.Free()
+            repeat bytes.Len() in i:
+                hash = (hash ^ (bytes.Get(i) as u32)) * (16777619 as u32)
+            end
+        end
+        digits := str.FromInt(hash as i64)
+        defer mem.Free(digits as void*)
+        now := name + ":" + digits
+        defer mem.Free(now as void*)
+        if tell and now != c.state.zone:
+            _emit(c, Event { kind = Kind.TimeZone, active = true, name = name })
+        end
+        _keep(c.state.zone, now)
+    end
+
+    func _language(text: str): str:
+        lines := str.Split(text, "\n")
+        defer lines.FreeAll()
+        each line in lines:
+            if str.StartsWith(line, "LANG="):
+                value := line.Substr(5, line.Len() - 5)
+                defer mem.Free(value as void*)
+                ret str.Replace(value, "\"", "")
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _locale(c &: _Core, tell: bool):
+        mut text := _text(c.options.etc_dir, "locale.conf")
+        if text == "":
+            mem.Free(text as void*)
+            text = _text(c.options.etc_dir, "default/locale")
+        end
+        defer mem.Free(text as void*)
+        if tell and text != c.state.locale:
+            name := _language(text)
+            defer mem.Free(name as void*)
+            _emit(c, Event { kind = Kind.Locale, active = true, name = name })
+        end
+        _keep(c.state.locale, text)
+    end
+
+    func _clock(c &: _Core, tell: bool):
+        offset := time.Now() - time.MonoMillis() / (1000 as i64)
+        moved := offset - c.state.clock
+        if tell and (moved > 5 or moved < -5):
+            _emit(c, Event { kind = Kind.Clock, active = true, level = moved as int })
+        end
+        c.state.clock = offset
+    end
+
+    func _scan(c &: _Core, tell: bool):
+        _power(c, tell)
+        _lid(c, tell)
+        _thermal(c, tell)
+        _memory(c, tell)
+        _displays(c, tell)
+        _drives(c, tell)
+        _network(c, tell)
+        _zone(c, tell)
+        _locale(c, tell)
+        _clock(c, tell)
+    end
+
+    func _poll(c &: _Core, timeout_ms: int):
+        deadline := time.MonoMillis() + (timeout_ms as i64)
+        until c.started:
+            if time.MonoMillis() >= c.next_scan:
+                _scan(c, true)
+                c.next_scan = time.MonoMillis() + (c.options.poll_ms as i64)
+            end
+            now := time.MonoMillis()
+            mut wait := c.delivered > 0 ? 0 as i64 : deadline - now
+            if wait > c.next_scan - now:
+                wait = c.next_scan - now
+            end
+            if wait < 0:
+                wait = 0 as i64
+            end
+            _wait(c, wait as int)
+            if c.delivered > 0 or time.MonoMillis() >= deadline:
+                break
+            end
+        end
+    end
+
+    func _match(c &: _Core, sender: str, path: str, iface: str) throw:
+        rule := dbus.SignalRule(sender, path, iface, "")
+        defer mem.Free(rule as void*)
+        try c.bus.AddMatch(rule)
+    end
+
+    func _session_path(c &: _Core): str:
+        try:
+            mut args := Vector {} as Vector<dbus.Value>
+            defer args.Free()
+            args.Push(dbus.Value { sig = "u", n = os.Pid() as i64 })
+            out := try c.bus.Call(_login_name, _login_path, _login_manager, "GetSessionByPID", args)
+            defer dbus.FreeValues(out)
+            if out.Len() == 1 and out.Get(0).sig == "o":
+                ret str.Clone(out.Get(0).s)
+            end
+        catch e:
+            e.Release()
+        end
+        id := env.GetOr("XDG_SESSION_ID", "")
+        if id == "":
+            ret ""
+        end
+        try:
+            mut args := Vector {} as Vector<dbus.Value>
+            defer args.Free()
+            args.Push(dbus.Value { sig = "s", s = id })
+            out := try c.bus.Call(_login_name, _login_path, _login_manager, "GetSession", args)
+            defer dbus.FreeValues(out)
+            if out.Len() == 1 and out.Get(0).sig == "o":
+                ret str.Clone(out.Get(0).s)
+            end
+        catch e:
+            e.Release()
+        end
+        ret ""
+    end
+
+    func _profile(c &: _Core):
+        try:
+            mut value := try c.bus.GetProperty(
+                _power_name, _power_path, _power_name, "ActiveProfile"
+            )
+            if value.sig == "s":
+                c.saver = value.s == "power-saver" ? 1 : 0
+            end
+            dbus.FreeValue(value)
+        catch e:
+            e.Release()
+        end
+    end
+
+    func _open_bus(c &: _Core):
+        try:
+            c.bus = try dbus.SystemBus()
+            c.bus.timeout_ms = 2000
+            try _match(c, _login_name, _login_path, _login_manager)
+            c.session = _session_path(c)
+            if c.session != "":
+                try _match(c, _login_name, c.session, dbus.properties_interface)
+            end
+            try _match(c, _power_name, _power_path, dbus.properties_interface)
+            _profile(c)
+        catch e:
+            e.Release()
+            c.bus.Close()
+        end
+    end
+
+    func _owned_by(c &: _Core, name: str, sender: str): bool:
+        try:
+            mut args := Vector {} as Vector<dbus.Value>
+            defer args.Free()
+            args.Push(dbus.Value { sig = "s", s = name })
+            out := try c.bus.Call(dbus.bus_name, dbus.bus_path, dbus.bus_name, "GetNameOwner", args)
+            defer dbus.FreeValues(out)
+            ret out.Len() == 1 and out.Get(0).s == sender
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    func _flag(changed: dbus.Value, key: str): int:
+        if not changed.Has(key):
+            ret -1
+        end
+        try:
+            value := try changed.Get(key)
+            flag := try value.Bool()
+            ret flag ? 1 : 0
+        catch e:
+            e.Release()
+        end
+        ret -1
+    end
+
+    func _properties(c &: _Core, m: dbus.Message):
+        if m.body.Len() < 2 or not m.body.Get(1).IsDict():
+            ret
+        end
+        iface := m.body.Get(0).s
+        changed := m.body.Get(1)
+        if iface == _login_session and m.path == c.session and _owned_by(c, _login_name, m.sender):
+            locked := _flag(changed, "LockedHint")
+            if locked >= 0:
+                _emit(c, Event { kind = Kind.ScreenLock, active = locked == 1 })
+            end
+            active := _flag(changed, "Active")
+            if active >= 0:
+                _emit(c, Event { kind = Kind.Session, active = active == 1 })
+            end
+        else iface == _power_name and m.path == _power_path and changed.Has(
+            "ActiveProfile"
+        ) and _owned_by(
+            c, _power_name, m.sender
+        ):
+            try:
+                value := try changed.Get("ActiveProfile")
+                saver := value.s == "power-saver" ? 1 : 0
+                if saver != c.saver:
+                    tell := saver == 1 or c.saver == 1
+                    c.saver = saver
+                    if tell:
+                        _emit(c, Event { kind = Kind.PowerSaver, active = saver == 1 })
+                    end
+                end
+            catch e:
+                e.Release()
+            end
+        end
+    end
+
+    func _signal(c &: _Core, m: dbus.Message):
+        if m.kind != dbus.MessageKind.Signal:
+            ret
+        end
+        if m.iface == dbus.properties_interface and m.member == "PropertiesChanged":
+            _properties(c, m)
+            ret
+        end
+        if m.iface != _login_manager or m.body.Len() != 1:
+            ret
+        end
+        sleeping := m.member == "PrepareForSleep"
+        if not sleeping and m.member != "PrepareForShutdown":
+            ret
+        end
+        if not _owned_by(c, _login_name, m.sender):
+            ret
+        end
+        begins := m.body.Get(0).n != 0
+        if not sleeping:
+            _emit(c, Event { kind = Kind.Shutdown, active = begins })
+        else begins:
+            _emit(c, Event { kind = Kind.Sleep, active = true })
+        else:
+            _clock(c, false)
+            _emit(c, Event { kind = Kind.Wake, active = true })
+        end
+    end
+
+    func _wait(c &: _Core, ms: int):
+        if not c.bus.IsOpen():
+            time.Sleep(ms)
+            ret
+        end
+        try:
+            mut limit := ms
+            until c.bus.IsOpen():
+                mut m := try c.bus.Next(limit)
+                if m.kind == dbus.MessageKind.Invalid:
+                    break
+                end
+                _signal(c, m)
+                dbus.FreeMessage(m)
+                limit = 0
+            end
+        catch e:
+            e.Release()
+            c.bus.Close()
+        end
+    end
+end

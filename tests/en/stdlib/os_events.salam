@@ -1,0 +1,379 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import os.events
+import os.dbus
+import fs
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import fs.dir
+    import filepath
+    import mem
+    import os
+    import os.temp
+    import str
+    import thread
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+
+    const session := "/org/freedesktop/login1/session/_31"
+
+    mut listener := -1
+    mut peer := -1
+    mut root := ""
+    mut log := Vector {} as Vector<str>
+    mut lids := 0
+    mut quitter := events.Watcher {}
+    mut quits := 0
+end
+
+mut passed := 0
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func answer(fd: int, m: dbus.Message):
+        mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+        switch m.member:
+            "Hello":
+                reply.body.Push(dbus.String(":1.1"))
+                break
+            end
+            "GetSessionByPID":
+                reply.body.Push(dbus.ObjectPath(session))
+                break
+            end
+            "GetNameOwner":
+                reply.body.Push(dbus.String(":1.7"))
+                break
+            end
+            "Get":
+                reply.body.Push(dbus.Variant(dbus.String("balanced")))
+                break
+            end
+            else:
+                break
+            end
+        end
+        send(fd, reply)
+    end
+
+    func talk(fd: int):
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        mut going := read_line(fd)
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                fields := word(data, 12)
+                going = read_bytes(fd, (fields + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+    end
+
+    func serve():
+        fd := accept(listener, null, null)
+        if fd >= 0 and read_line(fd):
+            peer = fd
+            talk(fd)
+        end
+        _c := close(fd)
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-events-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 1) == 0)
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func put(name: str, text: str):
+        path := filepath.Join(root, name)
+        folder := filepath.Dir(path)
+        _made := dir.MkdirAll(folder)
+        check("write " + name, fs.WriteText(path, text) >= 0)
+    end
+
+    func seen(e: events.Event):
+        mut line := events.KindName(e.kind) + " " + (e.active ? "on" : "off")
+        if e.level != 0:
+            line = line + " " + str.FromInt(e.level as i64)
+        end
+        if e.name != "":
+            line = line + " " + e.name
+        end
+        log.Push(str.Clone(line))
+    end
+
+    func expect(w &: events.Watcher, what: str, wanted: str):
+        log.Clear()
+        _n := w.Poll(300)
+        got := str.Join(log, ",")
+        if got != wanted:
+            println "got:", got
+        end
+        check(what, got == wanted)
+    end
+
+    func battery(status: str, percent: str, plugged: str):
+        put("sys/class/power_supply/BAT0/type", "Battery\n")
+        put("sys/class/power_supply/BAT0/status", status)
+        put("sys/class/power_supply/BAT0/capacity", percent)
+        put("sys/class/power_supply/AC/type", "Mains\n")
+        put("sys/class/power_supply/AC/online", plugged)
+    end
+
+    func signal(path: str, iface: str, member: str, value: dbus.Value, sender: str):
+        mut m := dbus.NewSignal(path, iface, member)
+        m.sender = str.Clone(sender)
+        m.body.Push(value)
+        send(peer, m)
+    end
+
+    func changed(path: str, iface: str, key: str, value: dbus.Value):
+        mut d := dbus.Dict("s", "v")
+        d.Put(dbus.String(key), dbus.Variant(value))
+        mut m := dbus.NewSignal(path, dbus.properties_interface, "PropertiesChanged")
+        m.sender = str.Clone(":1.7")
+        m.body.Push(dbus.String(iface))
+        m.body.Push(d)
+        send(peer, m)
+    end
+
+    func files(w &: events.Watcher):
+        expect(w, "quiet", "")
+        battery("Discharging\n", "50\n", "0\n")
+        expect(w, "unplugged", "power-source on 50")
+        battery("Discharging\n", "12\n", "0\n")
+        expect(w, "low", "battery-low on 1")
+        battery("Discharging\n", "4\n", "0\n")
+        expect(w, "critical", "battery-low on 2")
+        battery("Charging\n", "5\n", "1\n")
+        expect(w, "plugged", "power-source off 5,battery-low off")
+        put("proc/acpi/button/lid/LID0/state", "state:      closed\n")
+        expect(w, "lid closed", "lid on")
+        put("proc/acpi/button/lid/LID0/state", "state:      open\n")
+        expect(w, "lid open", "lid off")
+        put("sys/class/thermal/thermal_zone0/temp", "91000\n")
+        expect(w, "hot", "thermal on 2")
+        put("sys/class/thermal/thermal_zone0/temp", "89000\n")
+        expect(w, "held", "")
+        put("sys/class/thermal/thermal_zone0/temp", "96000\n")
+        expect(w, "critical heat", "thermal on 3")
+        put("sys/class/thermal/thermal_zone0/temp", "40000\n")
+        expect(w, "cool", "thermal off")
+        put(
+            "proc/pressure/memory",
+            "some avg10=22.50 avg60=1.00 total=1\nfull avg10=0.00 avg60=0.00 total=0\n"
+        )
+        expect(w, "pressure", "memory-pressure on 1")
+        put("sys/class/drm/card0-HDMI-A-1/status", "connected\n")
+        put("sys/class/drm/card0-HDMI-A-1/modes", "1920x1080\n1280x720\n")
+        expect(w, "display in", "display on HDMI-A-1")
+        put("sys/class/drm/card0-HDMI-A-1/status", "disconnected\n")
+        expect(w, "display out", "display off HDMI-A-1")
+        put(
+            "proc/self/mounts",
+            "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /media/me/MY\\040STICK vfat rw 0 0\n"
+        )
+        expect(w, "drive in", "drive on /media/me/MY STICK")
+        put("proc/self/mounts", "/dev/sda1 / ext4 rw 0 0\n")
+        expect(w, "drive out", "drive off /media/me/MY STICK")
+        put(
+            "proc/net/route",
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\neth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\n"
+        )
+        expect(w, "online", "network on")
+        put("proc/net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n")
+        expect(w, "offline", "network off")
+        put("etc/timezone", "Asia/Tehran\n")
+        expect(w, "zone", "time-zone on Asia/Tehran")
+        put("etc/locale.conf", "LANG=\"fa_IR.UTF-8\"\n")
+        expect(w, "locale", "locale on fa_IR.UTF-8")
+    end
+
+    func bus(w &: events.Watcher):
+        check("bus", w.HasSystemBus())
+        check("supports sleep", w.Supports(events.Kind.Sleep))
+        manager := "org.freedesktop.login1.Manager"
+        login := "/org/freedesktop/login1"
+        signal(login, manager, "PrepareForSleep", dbus.Bool(true), ":1.7")
+        expect(w, "sleep", "sleep on")
+        signal(login, manager, "PrepareForSleep", dbus.Bool(false), ":1.7")
+        expect(w, "wake", "wake on")
+        signal(login, manager, "PrepareForSleep", dbus.Bool(true), ":1.99")
+        expect(w, "stranger", "")
+        signal(login, manager, "PrepareForShutdown", dbus.Bool(true), ":1.7")
+        expect(w, "shutdown", "shutdown on")
+        changed(session, "org.freedesktop.login1.Session", "LockedHint", dbus.Bool(true))
+        expect(w, "locked", "screen-lock on")
+        changed(session, "org.freedesktop.login1.Session", "Active", dbus.Bool(false))
+        expect(w, "switched away", "session off")
+        changed(
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+            "ActiveProfile",
+            dbus.String("power-saver")
+        )
+        expect(w, "saver", "power-saver on")
+        changed(
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+            "ActiveProfile",
+            dbus.String("performance")
+        )
+        expect(w, "saver off", "power-saver off")
+    end
+
+    func quit():
+        quits++
+        quitter.Close()
+    end
+
+    func closing():
+        put("proc/self/mounts", "")
+        quitter = events.NewWatcher()
+        quitter.options.proc_dir = filepath.Join(root, "proc")
+        quitter.options.sys_dir = filepath.Join(root, "sys")
+        quitter.options.etc_dir = filepath.Join(root, "etc")
+        quitter.options.poll_ms = 1
+        quitter.On(events.Kind.Drive, (_e: events.Event): quit() end)
+        check("start again", quitter.Start())
+        put("proc/self/mounts", "/dev/sdb1 /mnt/a vfat rw 0 0\n/dev/sdc1 /mnt/b vfat rw 0 0\n")
+        _n := quitter.Poll(300)
+        check("closed in a handler", quits == 1)
+        check("nothing after close", quitter.Poll(0) == 0)
+    end
+
+    func run():
+        root = filepath.Join(temp.Directory(), "salam-events-" + os.Pid())
+        battery("Charging\n", "50\n", "1\n")
+        put("proc/acpi/button/lid/LID0/state", "state:      open\n")
+        put("sys/class/thermal/thermal_zone0/temp", "40000\n")
+        put("sys/class/thermal/thermal_zone0/trip_point_0_type", "passive\n")
+        put("sys/class/thermal/thermal_zone0/trip_point_0_temp", "90000\n")
+        put("sys/class/thermal/thermal_zone0/trip_point_1_type", "critical\n")
+        put("sys/class/thermal/thermal_zone0/trip_point_1_temp", "100000\n")
+        server := start_bus()
+        mut w := events.NewWatcher()
+        w.options.sys_dir = filepath.Join(root, "sys")
+        w.options.proc_dir = filepath.Join(root, "proc")
+        w.options.etc_dir = filepath.Join(root, "etc")
+        w.options.poll_ms = 20
+        w.OnAny((e: events.Event): seen(e) end)
+        w.On(events.Kind.Lid, (_e: events.Event): lids++ end)
+        check("start", w.Start())
+        files(w)
+        bus(w)
+        check("one kind", lids == 2)
+        w.Close()
+        check("closed", w.Poll(0) == 0)
+        thread.Join(server)
+        closing()
+        _removed := dir.RemoveAll(root)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        check("supported", events.IsSupported())
+        run()
+        println "events", passed
+    else:
+        println "events skipped"
+    end
+end

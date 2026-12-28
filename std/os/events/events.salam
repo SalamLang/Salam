@@ -1,0 +1,352 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/events"
+@fa "رویدادهای سیستم"
+package events
+
+import os.dbus
+import time
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+end
+
+/*
+ * Changes of the system a running program may want to react to.
+ *
+ * A Watcher is polled from the program's own loop: register handlers with
+ * On, call Start once and then Poll. Handlers run inside Poll, on the
+ * thread that calls it. Only Linux desktops report events for now.
+ */
+
+@en "Kind"
+@fa "دسته"
+pub enum Kind:
+    @en "Sleep"
+    @fa "خواب"
+    Sleep, @en "Wake"
+    @fa "بیداری"
+    Wake, @en "Shutdown"
+    @fa "خاموشی"
+    Shutdown, @en "ScreenLock"
+    @fa "قفل صفحه"
+    ScreenLock, @en "Session"
+    @fa "نشست کاربر"
+    Session, @en "Lid"
+    @fa "درپوش"
+    Lid, @en "PowerSource"
+    @fa "منبع برق"
+    PowerSource, @en "BatteryLow"
+    @fa "باتری کم"
+    BatteryLow, @en "PowerSaver"
+    @fa "صرفه‌جویی برق"
+    PowerSaver, @en "Thermal"
+    @fa "دما"
+    Thermal, @en "MemoryPressure"
+    @fa "فشار حافظه"
+    MemoryPressure, @en "Display"
+    @fa "نمایشگر"
+    Display, @en "Drive"
+    @fa "گرداننده"
+    Drive, @en "Locale"
+    @fa "محلی‌سازی"
+    Locale, @en "Network"
+    @fa "شبکه"
+    Network, @en "TimeZone"
+    @fa "منطقه زمانی"
+    TimeZone, @en "Clock"
+    @fa "ساعت سیستم"
+    Clock
+end
+
+@en "Event"
+@fa "رویداد سیستم"
+pub struct Event:
+    @en "kind"
+    @fa "دسته"
+    pub kind: Kind = Kind.Sleep
+    @en "active"
+    @fa "برقرار"
+    pub active: bool = false
+    @en "level"
+    @fa "سطح"
+    pub level: int = 0
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "poll_ms"
+    @fa "فاصله وارسی"
+    pub poll_ms: int = 2000
+    @en "low_percent"
+    @fa "درصد کم"
+    pub low_percent: int = 15
+    @en "critical_percent"
+    @fa "درصد بحرانی"
+    pub critical_percent: int = 5
+    @en "sys_dir"
+    @fa "پوشه سیس"
+    pub sys_dir: str = "/sys"
+    @en "proc_dir"
+    @fa "پوشه پراک"
+    pub proc_dir: str = "/proc"
+    @en "etc_dir"
+    @fa "پوشه تنظیمات"
+    pub etc_dir: str = "/etc"
+end
+
+struct _Handler:
+    pub every: bool = false
+    pub kind: Kind = Kind.Sleep
+    pub call: func (Event)
+end
+
+struct _Item:
+    pub name: str = ""
+    pub value: str = ""
+end
+
+struct _State:
+    pub mains: int = -1
+    pub low: int = 0
+    pub lid: int = -1
+    pub thermal: int = -1
+    pub memory: int = -1
+    pub network: int = -1
+    pub zone: str = ""
+    pub locale: str = ""
+    pub clock: i64 = 0
+    pub displays: Vector<_Item> = Vector {}
+    pub drives: Vector<_Item> = Vector {}
+end
+
+struct _Core:
+    pub options: Options = Options {}
+    pub handlers: Vector<_Handler> = Vector {}
+    pub state: _State = _State {}
+    pub bus: dbus.Bus = dbus.Bus {}
+    pub started: bool = false
+    pub polling: bool = false
+    pub next_scan: i64 = 0
+    pub delivered: int = 0
+    pub saver: int = -1
+    pub session: str = ""
+end
+
+@en "Watcher"
+@fa "دیده‌بان"
+pub struct Watcher:
+    @en "options"
+    @fa "تنظیم‌ها"
+    pub options: Options = Options {}
+    core: _Core = _Core {}
+
+    @en "On"
+    @fa "هنگام"
+    pub mut func On(kind: Kind, handler: func (Event)):
+        this.core.handlers.Push(_Handler { kind = kind, call = handler })
+    end
+
+    @en "OnAny"
+    @fa "هنگام همه"
+    pub mut func OnAny(handler: func (Event)):
+        this.core.handlers.Push(_Handler { every = true, call = handler })
+    end
+
+    @en "Start"
+    @fa "آغاز"
+    pub mut func Start(): bool:
+        if this.core.started:
+            ret true
+        end
+        if not IsSupported():
+            ret false
+        end
+        this.core.options = this.options
+        if this.core.options.poll_ms < 10:
+            this.core.options.poll_ms = 10
+        end
+        if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+            _open_bus(this.core)
+            _scan(this.core, false)
+        end
+        this.core.next_scan = time.MonoMillis() + (this.core.options.poll_ms as i64)
+        this.core.started = true
+        ret true
+    end
+
+    @en "HasSystemBus"
+    @fa "گذرگاه سیستم دارد"
+    pub func HasSystemBus(): bool:
+        ret this.core.bus.IsOpen()
+    end
+
+    @en "Supports"
+    @fa "پشتیبانی می‌کند"
+    pub func Supports(kind: Kind): bool:
+        if not this.core.started:
+            ret false
+        end
+        if kind == Kind.Sleep or kind == Kind.Wake or kind == Kind.Shutdown or kind == Kind.ScreenLock or kind == Kind.Session or kind == Kind.PowerSaver:
+            ret this.HasSystemBus()
+        end
+        ret true
+    end
+
+    @en "Poll"
+    @fa "وارسی"
+    pub mut func Poll(timeout_ms: int): int:
+        if not this.core.started or this.core.polling:
+            ret 0
+        end
+        this.core.polling = true
+        this.core.delivered = 0
+        if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+            _poll(this.core, timeout_ms)
+        end
+        this.core.polling = false
+        if not this.core.started:
+            _release(this.core)
+        end
+        ret this.core.delivered
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub mut func Close():
+        this.core.started = false
+        if not this.core.polling:
+            _release(this.core)
+        end
+    end
+end
+
+func _release(c &: _Core):
+    c.bus.Close()
+    c.handlers.Free()
+    c.handlers = Vector {} as Vector<_Handler>
+    _free_items(c.state.displays)
+    _free_items(c.state.drives)
+    _drop(c.state.zone)
+    _drop(c.state.locale)
+    _drop(c.session)
+    c.session = ""
+    c.state = _State {}
+    c.saver = -1
+end
+
+func _emit(c &: _Core, e: Event):
+    if not c.started:
+        ret
+    end
+    c.delivered++
+    mut i := 0
+    until i < c.handlers.Len():
+        h := c.handlers.Get(i)
+        i++
+        if h.every or h.kind == e.kind:
+            h.call(e)
+        end
+    end
+end
+
+func _free_items(items: Vector<_Item>):
+    each item in items:
+        _drop(item.name)
+        _drop(item.value)
+    end
+    items.Free()
+end
+
+func _drop(s: str):
+    if s != "":
+        if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+            mem.Free(s as void*)
+        end
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        ret true
+    else:
+        ret false
+    end
+end
+
+@en "NewWatcher"
+@fa "دیده‌بان تازه"
+pub func NewWatcher(): Watcher:
+    ret Watcher {}
+end
+
+@en "KindName"
+@fa "نام دسته"
+pub func KindName(kind: Kind): str:
+    if kind == Kind.Sleep:
+        ret "sleep"
+    end
+    if kind == Kind.Wake:
+        ret "wake"
+    end
+    if kind == Kind.Shutdown:
+        ret "shutdown"
+    end
+    if kind == Kind.ScreenLock:
+        ret "screen-lock"
+    end
+    if kind == Kind.Session:
+        ret "session"
+    end
+    if kind == Kind.Lid:
+        ret "lid"
+    end
+    if kind == Kind.PowerSource:
+        ret "power-source"
+    end
+    if kind == Kind.BatteryLow:
+        ret "battery-low"
+    end
+    if kind == Kind.PowerSaver:
+        ret "power-saver"
+    end
+    if kind == Kind.Thermal:
+        ret "thermal"
+    end
+    if kind == Kind.MemoryPressure:
+        ret "memory-pressure"
+    end
+    if kind == Kind.Display:
+        ret "display"
+    end
+    if kind == Kind.Drive:
+        ret "drive"
+    end
+    if kind == Kind.Locale:
+        ret "locale"
+    end
+    if kind == Kind.Network:
+        ret "network"
+    end
+    if kind == Kind.TimeZone:
+        ret "time-zone"
+    end
+    ret "clock"
+end

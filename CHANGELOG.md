@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new example, `examples/mobile/cast`, plays a video on a DLNA TV or speaker with `device.cast`. Tried against a fake renderer on the same machine, not against a real TV. Part of #5694.
 - `std/image` finds a sheet of paper in a photo and straightens it: `image.FindDocument` (`تصویر.یافتن سند`) returns its four corners and `image.Straighten` (`تصویر.صاف کردن`) removes the slant and perspective. It needs a light sheet on a darker background. The new `examples/mobile/pages` app uses them with `device.camera` to save a multi page PDF. Tested with drawn pictures and the camera test pattern, not with real photographs. `examples/scanner/network_scan.salam` scans from a network scanner to a PDF. Part of #5695.
 - `device.printer` receipts print barcodes with `Barcode` (UPC-A, EAN-13, EAN-8, Code 39, ITF, Code 128) and one bit pictures from gray bytes with `GrayImage`.
 - `encoding.pdf417` reads PDF417 symbols: `Decode` takes the modules of a `Code` or a picture, and `DecodeLuma` and `DecodeRGBA` take pixels. Damaged codewords are repaired; MicroPDF417 is not read and pictures should be flat and nearly straight.

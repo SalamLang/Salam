@@ -451,6 +451,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
+- A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
 - Development builds on macOS, x86-64 Windows and 64-bit ARM Linux keep the compiled std code between builds, as x86-64 Linux already did, so building a program or a page server again compiles only its own code. Releases for macOS and 64-bit ARM Linux ship the std code of page servers too. The built-in linker leaves out std functions that nothing calls on Windows and macOS.
 - A page with routes is built with less work: only the std functions the page reaches are read and checked, not all of them.

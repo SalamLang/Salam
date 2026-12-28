@@ -239,7 +239,11 @@ object Host {
                     (if (android.os.Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong()).toString()
                 }
                 "reduced_motion" -> {
-                    val scale = android.provider.Settings.Global.getFloat(a.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+                    val scale = if (android.os.Build.VERSION.SDK_INT >= 17) {
+                        android.provider.Settings.Global.getFloat(a.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+                    } else {
+                        1f
+                    }
                     if (scale == 0f) "1" else "0"
                 }
                 "dark" -> {

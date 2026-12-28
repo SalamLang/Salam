@@ -1,0 +1,420 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package window
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not SALAM_BACKEND_WAYLAND:
+    import fs
+    import os
+    import time
+
+    extern:
+        func XTranslateCoordinates(
+            display: void*, source: usize, target: usize, x: int, y: int, out_x: void*, out_y: void*, child: void*
+        ): int
+    end
+
+    mut _dnd_atoms := Vector {} as Vector<usize>
+    mut _dnd_source := 0 as usize
+    mut _dnd_target := 0 as usize
+    mut _dnd_offers := false
+    mut _dnd_inside := false
+    mut _dnd_x := 0.0
+    mut _dnd_y := 0.0
+    mut _clip_waiting := false
+    mut _clip_reply := 0 as usize
+    mut _clip_dir := ""
+    mut _clip_pastes := 0
+
+    func _dnd_atom(index: int): usize:
+        if _dnd_atoms.Len() == 0:
+            each name in [
+                "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop",
+                "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy", "text/uri-list",
+                "SALAM_XDND", "INCR", "image/png"
+            ]:
+                _dnd_atoms.Push(_x_atom(name))
+            end
+        end
+        ret _dnd_atoms[index]
+    end
+
+    func _nat_accept_files(id: int, enable: bool): bool:
+        aware := _dnd_atom(0)
+        if enable:
+            version := mem.AllocateZeroed(16 as u64) as usize*
+            version[0] = 5 as usize
+            XChangeProperty(_xd, _x_wins[id].win, aware, 4 as usize, 32, 0, version as void*, 1)
+            mem.Free(version as void*)
+        else:
+            XDeleteProperty(_xd, _x_wins[id].win, aware)
+        end
+        XFlush(_xd)
+        ret true
+    end
+
+    func _dnd_property(win: usize, property: usize, delete: int, count_out &: int): void*:
+        holder := mem.AllocateZeroed(64 as u64)
+        defer mem.Free(holder)
+        base := holder as i64
+        count_out = 0
+        if XGetWindowProperty(
+            _xd,
+            win,
+            property,
+            0 as size,
+            262144 as size,
+            delete,
+            0 as usize,
+            holder,
+            (base + (8 as i64)) as void*,
+            (base + (16 as i64)) as void*,
+            (base + (24 as i64)) as void*,
+            (base + (32 as i64)) as void*
+        ) != 0:
+            ret null
+        end
+        count_out = ((base + (16 as i64)) as usize*)[0] as int
+        ret ((base + (32 as i64)) as void**)[0]
+    end
+
+    func _dnd_offered(ev: void*): bool:
+        wanted := _dnd_atom(10)
+        if (_x_long(ev, 8) & (1 as usize)) == (0 as usize):
+            ret _x_long(ev, 9) == wanted or _x_long(ev, 10) == wanted or _x_long(ev, 11) == wanted
+        end
+        mut n := 0
+        data := _dnd_property(_dnd_source, _dnd_atom(8), 0, n)
+        if data == null:
+            ret false
+        end
+        mut found := false
+        list := data as usize*
+        repeat n in i:
+            found = found or list[i] == wanted
+        end
+        _f := XFree(data)
+        ret found
+    end
+
+    func _dnd_send(kind: usize, a: usize, b: usize, c: usize, d: usize):
+        msg := _x_tmp
+        mem.Set(msg, 0, 256 as u64)
+        _x_set_int(msg, 0, 33)
+        _x_set_long(msg, 4, _dnd_source)
+        _x_set_long(msg, 5, kind)
+        _x_set_int(msg, _x_word() * 6, 32)
+        _x_set_long(msg, 7, _dnd_target)
+        _x_set_long(msg, 8, a)
+        _x_set_long(msg, 9, b)
+        _x_set_long(msg, 10, c)
+        _x_set_long(msg, 11, d)
+        XSendEvent(_xd, _dnd_source, 0, 0 as size, msg)
+        XFlush(_xd)
+    end
+
+    func _dnd_status():
+        yes := _dnd_offers ? 1 : 0
+        action := _dnd_offers ? _dnd_atom(9) : 0 as usize
+        _dnd_send(_dnd_atom(3), (yes | 2) as usize, 0 as usize, 0 as usize, action)
+    end
+
+    func _dnd_finish(ok: bool):
+        action := ok ? _dnd_atom(9) : 0 as usize
+        _dnd_send(_dnd_atom(6), (ok ? 1 : 0) as usize, action, 0 as usize, 0 as usize)
+        _dnd_source = 0 as usize
+        _dnd_inside = false
+    end
+
+    func _dnd_leave(id: int):
+        if _dnd_inside:
+            _push(Event { kind = EventKind.DragLeave, window = id, x = _dnd_x, y = _dnd_y })
+        end
+        _dnd_inside = false
+    end
+
+    func _dnd_position(id: int, packed: usize):
+        rx := ((packed >> 16) & (0xFFFF as usize)) as int
+        ry := (packed & (0xFFFF as usize)) as int
+        out := mem.AllocateZeroed(32 as u64)
+        defer mem.Free(out)
+        base := out as i64
+        _r := XTranslateCoordinates(
+            _xd,
+            _x_root,
+            _dnd_target,
+            rx,
+            ry,
+            out,
+            (base + (8 as i64)) as void*,
+            (base + (16 as i64)) as void*
+        )
+        scale := _wins[id].scale
+        _dnd_x = (_x_int(out, 0) as f64) / scale
+        _dnd_y = (_x_int(out, 8) as f64) / scale
+        if _dnd_offers:
+            kind := _dnd_inside ? EventKind.DragMove : EventKind.DragEnter
+            _dnd_inside = true
+            _push(Event { kind = kind, window = id, x = _dnd_x, y = _dnd_y })
+        end
+        _dnd_status()
+    end
+
+    func _dnd_message(ev: void*): bool:
+        kind := _x_long(ev, 5)
+        if kind != _dnd_atom(1) and kind != _dnd_atom(2) and kind != _dnd_atom(4) and kind != _dnd_atom(5):
+            ret false
+        end
+        target := _x_long(ev, 4)
+        id := _x_find(target)
+        if id < 0 or not _alive(id):
+            ret true
+        end
+        source := _x_long(ev, 7)
+        if kind == _dnd_atom(1):
+            _dnd_source = source
+            _dnd_target = target
+            _dnd_inside = false
+            _dnd_offers = _dnd_offered(ev)
+        else source != _dnd_source or target != _dnd_target:
+            ret true
+        else kind == _dnd_atom(2):
+            _dnd_position(id, _x_long(ev, 9))
+        else kind == _dnd_atom(4):
+            _dnd_leave(id)
+            _dnd_source = 0 as usize
+        else _dnd_offers:
+            XConvertSelection(_xd, _dnd_atom(7), _dnd_atom(10), _dnd_atom(11), target, _x_long(ev, 9))
+            XFlush(_xd)
+        else:
+            _dnd_finish(false)
+        end
+        ret true
+    end
+
+    func _dnd_hex(c: int): int:
+        if c >= 48 and c <= 57:
+            ret c - 48
+        end
+        if c >= 65 and c <= 70:
+            ret c - 55
+        end
+        if c >= 97 and c <= 102:
+            ret c - 87
+        end
+        ret -1
+    end
+
+    func _dnd_path(uri: str): str:
+        if not uri.StartsWith("file://"):
+            ret ""
+        end
+        mut i := 7
+        until i < uri.Len() and uri[i] != '/':
+            i++
+        end
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        until i < uri.Len():
+            mut c := (uri[i] as u8) as int
+            if c == 37 and i + 2 < uri.Len():
+                high := _dnd_hex((uri[i + 1] as u8) as int)
+                low := _dnd_hex((uri[i + 2] as u8) as int)
+                if high >= 0 and low >= 0:
+                    c = high * 16 + low
+                    i += 2
+                end
+            end
+            if c < 32:
+                ret ""
+            end
+            str.BufAppendChar(b, c)
+            i++
+        end
+        ret str.BufStr(b)
+    end
+
+    func _dnd_paths(list: str): str:
+        lines := list.Split("\n")
+        defer lines.FreeAll()
+        mut out := ""
+        each line in lines:
+            uri := str.Trim(line)
+            path := _dnd_path(uri)
+            if path.Len() > 0:
+                out = out.Len() == 0 ? path : out + "\n" + path
+            end
+            mem.Free(uri as void*)
+        end
+        ret out
+    end
+
+    func _clip_chunk(wait: bool, out &: Vector<u8>, kind &: usize): int:
+        mut n := 0
+        holder := mem.AllocateZeroed(64 as u64)
+        defer mem.Free(holder)
+        base := holder as i64
+        start := time.MonoMillis()
+        until true:
+            XSync(_xd, 0)
+            if XGetWindowProperty(
+                _xd,
+                _x_helper,
+                _dnd_atom(11),
+                0 as size,
+                4194304 as size,
+                0,
+                0 as usize,
+                holder,
+                (base + (8 as i64)) as void*,
+                (base + (16 as i64)) as void*,
+                (base + (24 as i64)) as void*,
+                (base + (32 as i64)) as void*
+            ) != 0:
+                ret -1
+            end
+            kind = (holder as usize*)[0]
+            if kind != (0 as usize) or not wait:
+                break
+            end
+            if time.MonoMillis() - start > (2000 as i64):
+                ret -1
+            end
+            time.Sleep(5)
+        end
+        if kind == (0 as usize):
+            ret -1
+        end
+        format := ((base + (8 as i64)) as i32*)[0]
+        n = ((base + (16 as i64)) as usize*)[0] as int
+        data := ((base + (32 as i64)) as void**)[0]
+        if data != null:
+            if format == 8 and kind != _dnd_atom(12):
+                bytes := data as u8*
+                repeat n in i:
+                    out.Push(bytes[i])
+                end
+            end
+            _f := XFree(data)
+        end
+        XDeleteProperty(_xd, _x_helper, _dnd_atom(11))
+        XFlush(_xd)
+        ret n
+    end
+
+    func _clip_fetch(target: usize, out &: Vector<u8>): bool:
+        _clip_waiting = true
+        _clip_reply = 0 as usize
+        XDeleteProperty(_xd, _x_helper, _dnd_atom(11))
+        XConvertSelection(_xd, _x_atoms[11], target, _dnd_atom(11), _x_helper, 0 as usize)
+        XFlush(_xd)
+        start := time.MonoMillis()
+        until _clip_waiting and time.MonoMillis() - start < (1000 as i64):
+            _nat_pump(20)
+        end
+        if _clip_waiting or _clip_reply == (0 as usize):
+            _clip_waiting = false
+            ret false
+        end
+        mut kind := 0 as usize
+        if _clip_chunk(false, out, kind) < 0:
+            ret false
+        end
+        if kind != _dnd_atom(12):
+            ret out.Len() > 0
+        end
+        until out.Len() < 67108864:
+            n := _clip_chunk(true, out, kind)
+            if n <= 0:
+                ret n == 0 and out.Len() > 0
+            end
+        end
+        ret false
+    end
+
+    func _clip_image(bytes: Vector<u8>): str:
+        if _clip_dir.Len() == 0:
+            dir := os.TempDir() + "/salam-paste-" + str.FromInt(os.Pid() as i64)
+            if os.Mkdir(dir) != 0:
+                ret ""
+            end
+            _m := fs.Chmod(dir, 448)
+            _clip_dir = str.Clone(dir)
+        end
+        _clip_pastes++
+        folder := _clip_dir + "/" + str.FromInt(_clip_pastes as i64)
+        if os.Mkdir(folder) != 0:
+            ret ""
+        end
+        path := folder + "/image.png"
+        if fs.WriteAllBytes(path, bytes) != 0:
+            ret ""
+        end
+        ret path
+    end
+
+    func _nat_clip_files(): str:
+        mut list := Vector {} as Vector<u8>
+        if _clip_fetch(_dnd_atom(10), list):
+            list.Push(0 as u8)
+            mut text := str.NewBuilder()
+            defer str.BufFree(text)
+            repeat list.Len() - 1 in i:
+                str.BufAppendChar(text, list[i] as int)
+            end
+            list.Free()
+            ret _dnd_paths(str.BufStr(text))
+        end
+        list.Free()
+        mut image := Vector {} as Vector<u8>
+        defer image.Free()
+        if _clip_fetch(_dnd_atom(13), image):
+            ret _clip_image(image)
+        end
+        ret ""
+    end
+
+    func _dnd_selection(ev: void*): bool:
+        if _clip_waiting and _x_long(ev, 4) == _x_helper and _x_long(ev, 5) == _x_atoms[11]:
+            _clip_waiting = false
+            _clip_reply = _x_long(ev, 7)
+            ret true
+        end
+        if _x_long(ev, 5) != _dnd_atom(7):
+            ret false
+        end
+        target := _x_long(ev, 4)
+        id := _x_find(target)
+        if _dnd_source == (0 as usize) or target != _dnd_target or id < 0 or not _alive(id):
+            ret true
+        end
+        property := _x_long(ev, 7)
+        mut paths := ""
+        if property != (0 as usize):
+            mut n := 0
+            data := _dnd_property(target, property, 1, n)
+            if data != null:
+                paths = _dnd_paths(data as str)
+                _f := XFree(data)
+            end
+        end
+        if paths.Len() > 0:
+            _push(Event { kind = EventKind.FileDrop, window = id, x = _dnd_x, y = _dnd_y, text = paths })
+            _dnd_finish(true)
+        else:
+            _dnd_leave(id)
+            _dnd_finish(false)
+        end
+        ret true
+    end
+end

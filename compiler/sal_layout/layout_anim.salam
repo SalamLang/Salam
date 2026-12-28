@@ -194,7 +194,7 @@ func lo_anim_setting(
         delay = t.Copy()
     else str.Equals(nm, "easing") or str.Equals(nm, "نرمش"):
         ease = lo_anim_ease(t)
-        ok = str.Len(ease) > 0
+        ok = str.Len(lo_css_ease(ease)) > 0
     else str.Equals(nm, "repeat") or str.Equals(nm, "تکرار"):
         if str.Equals(t, "forever") or str.Equals(t, "همیشه"):
             iter = "infinite"
@@ -485,17 +485,24 @@ end
 
 // lo_play_resolve finds the animation of a `play` value and the duration and
 // delay it runs with, reporting a wrong name or time.
-func lo_play_resolve(cx &: LoCtx, v: str, k &: int, dur &: str, delay &: str): bool:
+func lo_play_resolve(
+    cx &: LoCtx, a &: at.Ast, aid: int, v: str, k &: int, dur &: str, delay &: str
+): bool:
     parts := str.Split(v, char_from_code(31))
     if parts.Len() == 0:
         ret false
     end
     k = lo_anim_find(parts.Get(0))
     if k < 0:
-        lg.Log(
+        n := at.Get(a, aid)
+        lg.LogAtHelp(
             cx.log,
             lg.PH_CODEGEN,
             lg.LOG_ERROR,
+            lo_load_file(n),
+            n.begin_line as int,
+            n.begin_col as int,
+            i18.Tr("declare the animation in main.salam or in a file of components/, or include its file"),
             co.Format1(
                 "E295: " + i18.Tr("'play' names animation '%s', but no animation has that name"),
                 co.ArgStr(parts.Get(0))
@@ -543,10 +550,10 @@ end
 // by \x1e. Each one is a line with the
 // timing, the number of runs, whether to alternate and the fill, then a line
 // for each value of each frame.
-func lo_play_spec(cx &: LoCtx, a &: at.Ast, v: str): str:
+func lo_play_spec(cx &: LoCtx, a &: at.Ast, aid: int, v: str): str:
     mut all := ""
     each one in str.Split(v, char_from_code(30)):
-        spec := lo_play_one(cx, a, one)
+        spec := lo_play_one(cx, a, aid, one)
         if str.Len(spec) == 0:
             continue
         end
@@ -558,11 +565,11 @@ func lo_play_spec(cx &: LoCtx, a &: at.Ast, v: str): str:
     ret all
 end
 
-func lo_play_one(cx &: LoCtx, a &: at.Ast, v: str): str:
+func lo_play_one(cx &: LoCtx, a &: at.Ast, aid: int, v: str): str:
     mut k := -1
     mut dur := ""
     mut delay := ""
-    if not lo_play_resolve(cx, v, k, dur, delay):
+    if not lo_play_resolve(cx, a, aid, v, k, dur, delay):
         ret ""
     end
     tail := str.Split(g_lo_anim_tail.Get(k), " ")
@@ -608,23 +615,42 @@ func lo_play_one(cx &: LoCtx, a &: at.Ast, v: str): str:
     ret out
 end
 
+// lo_css_ease writes an easing as CSS. CSS has no spring(), so a spring
+// becomes the linear() curve the style standard samples for transitions;
+// "" for a spring the standard rejects.
+func lo_css_ease(ease: str): str:
+    if not str.StartsWith(ease, "spring("):
+        ret ease.Copy()
+    end
+    prop := style.PropByName("transition")
+    mut v := style.Value {}
+    if not style.Parse(prop, "0s, " + ease, v):
+        ret ""
+    end
+    head := "transition-timing-function:"
+    css := style.Css(prop, v)
+    from := str.IndexOf(css, head) + str.Len(head)
+    rest := str.Substr(css, from, str.Len(css) - from)
+    ret str.Substr(rest, 0, str.IndexOf(rest, ";"))
+end
+
 // lo_play_rule turns `play = Name[, duration[, delay]]`, or a list of them
 // (checked and joined in the semantic pass), into an animation declaration. It
 // is kept to users who allow motion, as a media rule on the element's class.
-func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
+func lo_play_rule(cx &: LoCtx, a &: at.Ast, aid: int, la &: LoAttrs, v: str):
     mut decl := ""
     each one in str.Split(v, char_from_code(30)):
         mut k := -1
         mut dur := ""
         mut delay := ""
-        if not lo_play_resolve(cx, one, k, dur, delay):
+        if not lo_play_resolve(cx, a, aid, one, k, dur, delay):
             ret
         end
         if str.Len(decl) > 0:
             decl += cx.compact ? "," : ", "
         end
-        decl += g_lo_anim_cssname.Get(k) + " " + dur + " " + g_lo_anim_ease.Get(k) + " " + delay +
-            " " + g_lo_anim_tail.Get(k)
+        decl += g_lo_anim_cssname.Get(k) + " " + dur + " " + lo_css_ease(g_lo_anim_ease.Get(k)) + " " +
+            delay + " " + g_lo_anim_tail.Get(k)
     end
     sel := char_from_code(29) + char_from_code(30)
     if cx.compact:

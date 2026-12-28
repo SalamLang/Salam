@@ -21,6 +21,7 @@ const SF_ITEMS_HELP := "the compiler frees a local list of structs with its text
 const SF_MAP_ITEMS_HELP := "keep the structs in a list and put their index into the map, because the compiler does not free the texts of structs in a map"
 const SF_FIELD_HELP := "fill a local list and let the compiler free it, or free the texts in a small @trusted function: with FreeAll() for a list of texts, or field by field for structs"
 const SF_KEEP_PIECE := "copy the piece you keep with str.Clone() and call FreeAll() on the container, free the other pieces yourself, or mark the function with @leak when it is meant to live for the whole run"
+const SF_KEEP_RESULT := "keep the result of this call in a variable, copy the text you keep with str.Clone() and call FreeAll() on the variable, or mark the function with @leak when it is meant to live for the whole run"
 const SF_KEEP_LOOSE := "some elements may be string literals or borrowed text, which crash when freed: put a str.Clone() of each of those into the container, copy the piece you keep with str.Clone() too, and then call FreeAll() on it, or mark the function with @leak when it is meant to live for the whole run"
 
 mut g_sf_refs := Vector {} as Vector<str>
@@ -4244,12 +4245,38 @@ func sf_from_split(a &: at.Ast, init: int): bool:
     until e != 0 and at.KindOf(a, e) == at.AST_CAST:
         e = at.At(a, e).a
     end
-    if g_sm_strict == 0 or e == 0 or at.KindOf(a, e) != at.AST_CALL:
-        ret true
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL:
+        ret false
     end
     callee := at.At(a, e).a
     nm := callee == 0 ? "" : at.At(a, callee).name
     ret str.Equals(su_method_key(nm), "split")
+end
+
+func sf_temp_call(a &: at.Ast, d: int): str:
+    mut e := at.At(a, d).a
+    until e != 0 and at.KindOf(a, e) == at.AST_CAST:
+        e = at.At(a, e).a
+    end
+    if e == 0 or at.KindOf(a, e) != at.AST_CALL or at.At(a, e).a == 0:
+        ret ""
+    end
+    callee := at.At(a, e).a
+    nm := at.At(a, callee).name
+    if at.KindOf(a, callee) == at.AST_MEMBER and at.At(a, callee).a != 0 and
+        at.KindOf(a, at.At(a, callee).a) == at.AST_IDENTIFIER:
+        ret at.At(a, at.At(a, callee).a).name + "." + nm + "()"
+    end
+    ret nm + "()"
+end
+
+func sf_shown_name(a &: at.Ast, d: int): str:
+    name := at.At(a, d).name
+    if not str.StartsWith(name, "__"):
+        ret name
+    end
+    call := sf_temp_call(a, d)
+    ret str.Len(call) > 0 ? call : i18.Tr("this list")
 end
 
 func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand, loose: bool):
@@ -4261,13 +4288,12 @@ func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand, loose: b
         i18.Tr(
             "'%s' owns the pieces of a split, but a piece is handed out, so only the backing array is freed here and the other pieces leak"
         ),
-        co.ArgStr(c.name)
+        co.ArgStr(sf_shown_name(a, c.decl))
     )
     if not sf_from_split(a, at.At(a, c.decl).a):
-        named := not str.StartsWith(c.name, "__")
         msg = co.Format1(
             i18.Tr("'%s' owns its texts, but one of them is handed out, so nobody frees the others"),
-            co.ArgStr(named ? c.name : i18.Tr("this list"))
+            co.ArgStr(sf_shown_name(a, c.decl))
         )
     end
     mut help := i18.Tr(
@@ -4277,6 +4303,9 @@ func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand, loose: b
         help = i18.Tr(
             SF_KEEP_LOOSE
         )
+    end
+    if not loose and str.StartsWith(c.name, "__") and str.Len(sf_temp_call(a, c.decl)) > 0:
+        help = i18.Tr(SF_KEEP_RESULT)
     end
     if g_sm_leak_strict and g_sm_strict != 2:
         serr_help(s, 345, span_of(a, c.decl), msg, help)
@@ -4290,7 +4319,7 @@ func sf_say_unfreed(s &: Sema, a &: at.Ast, d: int, loose: bool, kind: int):
         i18.Tr(
             "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak"
         ),
-        co.ArgStr(at.At(a, d).name)
+        co.ArgStr(sf_shown_name(a, d))
     )
     mut help := i18.Tr(
         "copy the elements you keep with str.Clone() and call FreeAll() on the container, return or store the container, or mark the function with @leak when it is meant to live for the whole run"

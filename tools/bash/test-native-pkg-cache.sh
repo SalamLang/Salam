@@ -425,6 +425,30 @@ echo "temporary files left: $leftover"
 native c1
 summary c1
 
+echo "== an object dropped while a build holds it"
+rm -rf "$SALAM_CACHE" "$work/kept"
+mkdir -p "$work/kept"
+prog held
+native held
+# shellcheck disable=SC2046
+set -- $(counts held)
+root=$(($1 + $2))
+(
+    n=0
+    while [ "$n" -lt 1200 ]; do
+        ls "$work"/kept/salam-unit-*-"$root".o.ll >/dev/null 2>&1 && break
+        sleep 0.01
+        n=$((n + 1))
+    done
+    find "$SALAM_CACHE" -name '*.o' -delete
+) &
+TMPDIR="$work/kept" native held --keep-temp
+wait
+grep -Ec 'cannot open|building again without it' held.log
+summary held
+run held | head -n 1
+native held
+
 echo "== clean"
 "$salam" deps clean-build --no-color | sed -n 's/^removed [1-9][0-9]* cached object.*/removed cached objects/p'
 [ -e "$SALAM_CACHE/salam/pkgcache" ] || echo "cache directory gone"

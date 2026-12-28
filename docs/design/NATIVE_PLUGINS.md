@@ -60,7 +60,8 @@ SalamEvents.post("battery", "80 312");
 plugin.On("battery", (text: str): show(text) end)
 ```
 
-The hook runs on the Salam UI thread, and the page is drawn again after it. Each
+Call `On` from the page code. Hooks then run on the Salam UI thread, and the page
+is drawn again after them. Each
 name has one hook; a second `On` replaces it. Events wait in the app's memory,
 the newest 256 of each name, until the program asks for them, so one posted
 before `On` is not lost. They do not survive the process: a receiver that the

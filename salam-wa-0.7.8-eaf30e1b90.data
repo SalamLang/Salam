@@ -164007,7 +164007,7 @@ _drop(result)
 result = Result {}
 end
 package screen
-if SALAM_OS_ANDROID:
+if SALAM_OS_ANDROID and not defined(SALAM_JS):
 extern:
 func salam_host_screen_protect(enabled: int): int
 end
@@ -164020,7 +164020,7 @@ end
 end
 package screen
 import image
-if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 link dynamic "X11"
 extern:
 func XOpenDisplay(name: void*): void*
@@ -164041,6 +164041,7 @@ format: int
 ): void*
 func XDestroyImage(img: void*): int
 end
+mut _open := false
 inline func _field_int(base: void*, offset: int): int:
 ret (((base as i64) + (offset as i64)) as i32*)[0]
 end
@@ -164071,6 +164072,7 @@ func _os_capture(ok &: bool): image.Image:
 ok = false
 display := XOpenDisplay(null)
 if display == null:
+_error = "NotFoundError"
 ret image.New(0, 0)
 end
 screen := XDefaultScreen(display)
@@ -164087,6 +164089,7 @@ height as u32,
 2
 )
 if shot == null:
+_error = "NotReadableError"
 XCloseDisplay(display)
 ret image.New(0, 0)
 end
@@ -164094,6 +164097,7 @@ bits := _field_int(shot, 48)
 stride := _field_int(shot, 44)
 data := (((shot as i64) + (16 as i64)) as void**)[0]
 if bits != 32 or data == null or stride < width * 4:
+_error = "NotReadableError"
 XDestroyImage(shot)
 XCloseDisplay(display)
 ret image.New(0, 0)
@@ -164106,6 +164110,7 @@ gs := _shift_of(green)
 bs := _shift_of(blue)
 out := image.New(width, height)
 if out.pixels == null:
+_error = "NotReadableError"
 XDestroyImage(shot)
 XCloseDisplay(display)
 ret out
@@ -164125,20 +164130,88 @@ end
 XDestroyImage(shot)
 XCloseDisplay(display)
 ok = true
+_error = ""
 ret out
 end
+func _os_start(done: func (bool), _audio: bool):
+_open = _os_can_capture()
+_error = _open ? "" : "NotFoundError"
+done(_open)
 end
-if not SALAM_OS_LINUX or SALAM_OS_ANDROID:
+func _os_active(): bool:
+ret _open
+end
+func _os_stop(): bool:
+was := _open
+_open = false
+ret was
+end
+func _os_on_stop(hook: func ()):
+_kept := hook
+end
+func _os_show(_selector: str): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_can_record(): bool:
+ret false
+end
+func _os_record(): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_recording(): bool:
+ret false
+end
+func _os_save(_name: str, done: func (bool)):
+_error = "NotSupportedError"
+done(false)
+end
+end
+package screen
+import image
+if not defined(SALAM_JS) and (not SALAM_OS_LINUX or SALAM_OS_ANDROID):
 func _os_can_capture(): bool:
 ret false
 end
 func _os_capture(ok &: bool): image.Image:
 ok = false
+_error = "NotSupportedError"
 ret image.New(0, 0)
 end
+func _os_start(done: func (bool), _audio: bool):
+_error = "NotSupportedError"
+done(false)
 end
-package screen
-if not SALAM_OS_ANDROID and not SALAM_OS_WINDOWS:
+func _os_active(): bool:
+ret false
+end
+func _os_stop(): bool:
+ret false
+end
+func _os_on_stop(hook: func ()):
+_kept := hook
+end
+func _os_show(_selector: str): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_can_record(): bool:
+ret false
+end
+func _os_record(): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_recording(): bool:
+ret false
+end
+func _os_save(_name: str, done: func (bool)):
+_error = "NotSupportedError"
+done(false)
+end
+end
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not SALAM_OS_WINDOWS:
 func _os_can_protect(): bool:
 ret false
 end
@@ -164149,8 +164222,37 @@ end
 @en "screen"
 @fa "حفاظت تصویر"
 package screen
+import compress
 import image
 mut _protected := false
+mut _error := ""
+if not defined(SALAM_JS):
+func _os_screenshot(): str:
+mut ok := false
+mut shot := _os_capture(ok)
+if not ok:
+ret ""
+end
+mut png := image.EncodePNG(shot)
+url := "data:image/png;base64," + compress.BufToBase64(png)
+compress.BufFree(png)
+image.Free(shot)
+ret url
+end
+func _os_save_screenshot(path: str): bool:
+mut ok := false
+mut shot := _os_capture(ok)
+if not ok:
+ret false
+end
+saved := image.SavePNG(shot, path)
+image.Free(shot)
+if not saved:
+_error = "NoModificationAllowedError"
+end
+ret saved
+end
+end
 @en "IsSupported"
 @fa "پشتیبانی می‌شود"
 pub func IsSupported(): bool:
@@ -164160,8 +164262,10 @@ end
 @fa "محافظت"
 pub func Protect(enabled: bool): bool:
 if not _os_protect(enabled):
+_error = _os_can_protect() ? "InvalidStateError" : "NotSupportedError"
 ret false
 end
+_error = ""
 _protected = enabled
 ret true
 end
@@ -164175,25 +164279,387 @@ end
 pub func CanCapture(): bool:
 ret _os_can_capture()
 end
+@en "CanRecord"
+@fa "می‌تواند ضبط کند"
+pub func CanRecord(): bool:
+ret _os_can_record()
+end
+@en "Start"
+@fa "آغاز"
+pub func Start(done: func (bool), audio: bool = false):
+_os_start(done, audio)
+end
+@en "IsActive"
+@fa "در جریان است"
+pub func IsActive(): bool:
+ret _os_active()
+end
 @en "Capture"
 @fa "عکس گرفتن"
 pub func Capture(ok &: bool): image.Image:
 ret _os_capture(ok)
 end
+@en "Screenshot"
+@fa "عکس صفحه"
+pub func Screenshot(): str:
+ret _os_screenshot()
+end
 @en "SaveScreenshot"
 @fa "ذخیره عکس صفحه"
 pub func SaveScreenshot(path: str): bool:
-mut ok := false
-mut shot := _os_capture(ok)
-if not ok:
-ret false
+ret _os_save_screenshot(path)
 end
-saved := image.SavePNG(shot, path)
-image.Free(shot)
-ret saved
+@en "Show"
+@fa "نمایش"
+pub func Show(selector: str): bool:
+ret _os_show(selector)
+end
+@en "Record"
+@fa "ضبط"
+pub func Record(): bool:
+ret _os_record()
+end
+@en "IsRecording"
+@fa "در حال ضبط است"
+pub func IsRecording(): bool:
+ret _os_recording()
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(name: str, done: func (bool)):
+_os_save(name, done)
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+_closed := _os_stop()
+end
+@en "OnStop"
+@fa "هنگام توقف"
+pub func OnStop(hook: func ()):
+_os_on_stop(hook)
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+ret _error
 end
 package screen
-if SALAM_OS_WINDOWS:
+if defined(SALAM_JS):
+import dom
+import image
+import str
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_invoke(fn: i64, ...): i64
+func salam_js_is_nullish(v: i64): bool
+func salam_js_typeof(v: i64): str
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+func salam_js_null(): i64
+end
+mut _run := 0
+mut _asking := false
+mut _live := false
+mut _stream := 0 as i64
+mut _video := 0 as i64
+mut _recorder := 0 as i64
+mut _chunks := 0 as i64
+mut _stop_hook := (): ret end
+func _bound(hook: func (i64)): i64:
+binder := dom.Global("__salam_bind")
+if salam_js_is_nullish(binder):
+ret salam_js_invoke(dom.Global("Object"), hook)
+end
+ret salam_js_invoke(binder, hook)
+end
+func _then(promise: i64, good: func (i64), bad: func (i64)):
+_p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+end
+func _wake():
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _failed(why: i64):
+_error = salam_js_is_nullish(why) ? "" : dom.GetStr(why, "name")
+end
+func _devices(): i64:
+nav := dom.Global("navigator")
+ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
+end
+func _os_can_capture(): bool:
+media := _devices()
+ret not salam_js_is_nullish(media) and salam_js_typeof(dom.GetProp(media, "getDisplayMedia")) == "function"
+end
+func _end_tracks(stream: i64):
+tracks := dom.Call0(stream, "getTracks")
+repeat dom.CountOf(tracks) as int in i:
+_r := dom.Call0(dom.ItemAt(tracks, i as i64), "stop")
+end
+end
+func _release():
+_run++
+_asking = false
+if _live:
+_live = false
+_end_tracks(_stream)
+dom.SetProp(_video, "srcObject", salam_js_null())
+end
+end
+func _watch_end(track: i64, run: int):
+_a := salam_js_call(
+track,
+"addEventListener",
+"ended",
+_bound(
+(_event: i64):
+if run == _run:
+_release()
+_stop_hook()
+_wake()
+end
+end
+)
+)
+end
+func _play(stream: i64, run: int, done: func (bool)):
+_video = dom.Create("video")
+dom.SetBool(_video, "muted", true)
+dom.SetProp(_video, "srcObject", stream)
+_then(
+dom.Call0(_video, "play"),
+(_v: i64):
+done(run == _run)
+_wake()
+end,
+(why: i64):
+if run == _run:
+_failed(why)
+_release()
+end
+done(false)
+_wake()
+end
+)
+end
+func _os_start(done: func (bool), audio: bool):
+if _live:
+done(true)
+ret
+end
+if _asking or not _os_can_capture():
+_error = _asking ? "InvalidStateError" : "NotSupportedError"
+done(false)
+ret
+end
+_asking = true
+_run++
+run := _run
+_error = ""
+options := salam_js_obj0()
+dom.SetBool(options, "video", true)
+dom.SetBool(options, "audio", audio)
+_then(
+salam_js_call(_devices(), "getDisplayMedia", options),
+(stream: i64):
+if run != _run:
+_end_tracks(stream)
+done(false)
+ret
+end
+_asking = false
+_live = true
+_stream = stream
+_watch_end(dom.ItemAt(dom.Call0(stream, "getVideoTracks"), 0 as i64), run)
+_play(stream, run, done)
+end,
+(why: i64):
+if run == _run:
+_asking = false
+_failed(why)
+end
+done(false)
+_wake()
+end
+)
+end
+func _os_active(): bool:
+ret _live
+end
+func _os_show(selector: str): bool:
+if not _live:
+_error = "InvalidStateError"
+ret false
+end
+element := dom.Query(selector)
+if salam_js_is_nullish(element):
+_error = "NotFoundError"
+ret false
+end
+dom.SetBool(element, "muted", true)
+dom.SetBool(element, "autoplay", true)
+dom.SetProp(element, "srcObject", _stream)
+_error = ""
+ret true
+end
+func _frame(): i64:
+if not _live:
+_error = "InvalidStateError"
+ret 0
+end
+width := dom.GetNum(_video, "videoWidth")
+height := dom.GetNum(_video, "videoHeight")
+if width < 1.0 or height < 1.0:
+_error = "InvalidStateError"
+ret 0
+end
+canvas := dom.Create("canvas")
+dom.SetNum(canvas, "width", width)
+dom.SetNum(canvas, "height", height)
+context := dom.GetContext(canvas, "2d")
+_d := salam_js_call(context, "drawImage", _video, 0, 0)
+ret canvas
+end
+func _os_capture(ok &: bool): image.Image:
+ok = false
+canvas := _frame()
+if canvas == 0:
+ret image.New(0, 0)
+end
+width := dom.GetNum(canvas, "width")
+height := dom.GetNum(canvas, "height")
+out := image.New(width as int, height as int)
+if out.pixels == null:
+_error = "NotReadableError"
+ret out
+end
+context := dom.GetContext(canvas, "2d")
+picture := dom.Call4(context, "getImageData", 0.0, 0.0, width, height)
+data := dom.GetProp(picture, "data")
+bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(data, "buffer"))
+put := dom.GetProp(dom.GetProp(dom.Global("Uint8Array"), "prototype"), "set")
+_r := salam_js_call(put, "call", out.pixels, bytes)
+ok = true
+_error = ""
+ret out
+end
+func _os_screenshot(): str:
+canvas := _frame()
+if canvas == 0:
+ret ""
+end
+holder := salam_js_obj0()
+dom.SetProp(holder, "url", dom.Call0(canvas, "toDataURL"))
+_error = ""
+ret dom.GetStr(holder, "url")
+end
+func _offer(url: str, name: str):
+link := dom.Create("a")
+dom.SetStr(link, "href", url)
+dom.SetStr(link, "download", name)
+_c := dom.Call0(link, "click")
+end
+func _os_save_screenshot(path: str): bool:
+url := _os_screenshot()
+if url.Len() == 0:
+ret false
+end
+_offer(url, path)
+ret true
+end
+func _os_recording(): bool:
+ret _recorder != 0 and dom.GetStr(_recorder, "state") == "recording"
+end
+func _os_can_record(): bool:
+ret _os_can_capture() and not salam_js_is_nullish(dom.Global("MediaRecorder"))
+end
+func _os_record(): bool:
+ctor := dom.Global("MediaRecorder")
+if salam_js_is_nullish(ctor):
+_error = "NotSupportedError"
+ret false
+end
+if not _live or _os_recording():
+_error = "InvalidStateError"
+ret false
+end
+_recorder = salam_js_new(ctor, _stream)
+chunks := salam_js_array0()
+_chunks = chunks
+dom.SetProp(
+_recorder,
+"ondataavailable",
+_bound(
+(event: i64):
+_r := salam_js_call(chunks, "push", dom.GetProp(event, "data"))
+end
+)
+)
+_s := dom.Call0(_recorder, "start")
+_error = ""
+ret true
+end
+func _download(recorder: i64, chunks: i64, name: str): bool:
+if dom.CountOf(chunks) == 0 as i64:
+ret false
+end
+kind := salam_js_obj0()
+dom.SetStr(kind, "type", dom.GetStr(recorder, "mimeType"))
+blob := salam_js_new(dom.Global("Blob"), chunks, kind)
+urls := dom.Global("URL")
+url := salam_js_call(urls, "createObjectURL", blob)
+link := dom.Create("a")
+dom.SetProp(link, "href", url)
+dom.SetStr(link, "download", name)
+_c := dom.Call0(link, "click")
+_timer := dom.SetTimeout((): _r := salam_js_call(urls, "revokeObjectURL", url) end, 60000 as i64)
+ret true
+end
+func _os_save(name: str, done: func (bool)):
+if _recorder == 0:
+_error = "InvalidStateError"
+done(false)
+ret
+end
+_error = ""
+recorder := _recorder
+chunks := _chunks
+_recorder = 0
+_chunks = 0
+file := str.Clone(name)
+finish := (_event: i64):
+done(_download(recorder, chunks, file))
+_wake()
+end
+if dom.GetStr(recorder, "state") == "inactive":
+finish(0 as i64)
+ret
+end
+_a := salam_js_call(recorder, "addEventListener", "stop", _bound(finish))
+_s := dom.Call0(recorder, "stop")
+end
+func _os_stop(): bool:
+was := _live
+_recorder = 0
+_chunks = 0
+_release()
+ret was
+end
+func _os_on_stop(hook: func ()):
+_stop_hook = hook
+end
+func _os_can_protect(): bool:
+ret false
+end
+func _os_protect(_enabled: bool): bool:
+ret false
+end
+end
+package screen
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 import mem
 link dynamic "user32"
 link dynamic "kernel32"
@@ -715351,347 +715817,6 @@ _r := salam_js_call(
 dom.Window(), "addEventListener", "salam-pwa", _bound((_event: i64): hook() end)
 )
 ret true
-end
-end
-package screencapture
-if not defined(SALAM_JS):
-func _os_supported(): bool:
-ret false
-end
-func _os_start(done: func (bool), _audio: bool):
-done(false)
-end
-func _os_active(): bool:
-ret false
-end
-func _os_show(_selector: str): bool:
-ret false
-end
-func _os_screenshot(): str:
-ret ""
-end
-func _os_record(): bool:
-ret false
-end
-func _os_recording(): bool:
-ret false
-end
-func _os_save(_name: str, done: func (bool)):
-done(false)
-end
-func _os_stop(): bool:
-ret false
-end
-func _os_on_stop(hook: func ()):
-_kept := hook
-end
-func _os_last_error(): str:
-ret "NotSupportedError"
-end
-end
-@en "web/screencapture"
-@fa "ضبط صفحه"
-package screencapture
-@en "IsSupported"
-@fa "پشتیبانی می‌شود"
-pub func IsSupported(): bool:
-ret _os_supported()
-end
-@en "Start"
-@fa "آغاز"
-pub func Start(done: func (bool), audio: bool = false):
-_os_start(done, audio)
-end
-@en "IsActive"
-@fa "در جریان است"
-pub func IsActive(): bool:
-ret _os_active()
-end
-@en "Show"
-@fa "نمایش"
-pub func Show(selector: str): bool:
-ret _os_show(selector)
-end
-@en "Screenshot"
-@fa "عکس صفحه"
-pub func Screenshot(): str:
-ret _os_screenshot()
-end
-@en "Record"
-@fa "ضبط"
-pub func Record(): bool:
-ret _os_record()
-end
-@en "IsRecording"
-@fa "در حال ضبط است"
-pub func IsRecording(): bool:
-ret _os_recording()
-end
-@en "Save"
-@fa "ذخیره"
-pub func Save(name: str, done: func (bool)):
-_os_save(name, done)
-end
-@en "Stop"
-@fa "توقف"
-pub func Stop():
-_closed := _os_stop()
-end
-@en "OnStop"
-@fa "هنگام توقف"
-pub func OnStop(hook: func ()):
-_os_on_stop(hook)
-end
-@en "LastError"
-@fa "آخرین خطا"
-pub func LastError(): str:
-ret _os_last_error()
-end
-package screencapture
-if defined(SALAM_JS):
-import dom
-import str
-extern:
-func salam_js_new(ctor: i64, ...): i64
-func salam_js_call(obj: i64, method: str, ...): i64
-func salam_js_invoke(fn: i64, ...): i64
-func salam_js_is_nullish(v: i64): bool
-func salam_js_typeof(v: i64): str
-func salam_js_obj0(): i64
-func salam_js_array0(): i64
-func salam_js_null(): i64
-end
-mut _run := 0
-mut _asking := false
-mut _live := false
-mut _stream := 0 as i64
-mut _video := 0 as i64
-mut _recorder := 0 as i64
-mut _chunks := 0 as i64
-mut _error := ""
-mut _stop_hook := (): ret end
-func _bound(hook: func (i64)): i64:
-binder := dom.Global("__salam_bind")
-if salam_js_is_nullish(binder):
-ret salam_js_invoke(dom.Global("Object"), hook)
-end
-ret salam_js_invoke(binder, hook)
-end
-func _then(promise: i64, good: func (i64), bad: func (i64)):
-_p := salam_js_call(promise, "then", _bound(good), _bound(bad))
-end
-func _wake():
-win := dom.Window()
-if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
-_r := dom.Call0(win, "__salam_invalidate")
-end
-end
-func _failed(why: i64):
-_error = salam_js_is_nullish(why) ? "" : dom.GetStr(why, "name")
-end
-func _devices(): i64:
-nav := dom.Global("navigator")
-ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
-end
-func _os_supported(): bool:
-media := _devices()
-ret not salam_js_is_nullish(media) and salam_js_typeof(dom.GetProp(media, "getDisplayMedia")) == "function"
-end
-func _end_tracks(stream: i64):
-tracks := dom.Call0(stream, "getTracks")
-repeat dom.CountOf(tracks) as int in i:
-_r := dom.Call0(dom.ItemAt(tracks, i as i64), "stop")
-end
-end
-func _release():
-_run++
-_asking = false
-if _live:
-_live = false
-_end_tracks(_stream)
-dom.SetProp(_video, "srcObject", salam_js_null())
-end
-end
-func _watch_end(track: i64, run: int):
-_a := salam_js_call(
-track,
-"addEventListener",
-"ended",
-_bound(
-(_event: i64):
-if run == _run:
-_release()
-_stop_hook()
-_wake()
-end
-end
-)
-)
-end
-func _play(stream: i64, run: int, done: func (bool)):
-_video = dom.Create("video")
-dom.SetBool(_video, "muted", true)
-dom.SetProp(_video, "srcObject", stream)
-_then(
-dom.Call0(_video, "play"),
-(_v: i64):
-done(run == _run)
-_wake()
-end,
-(why: i64):
-if run == _run:
-_failed(why)
-_release()
-end
-done(false)
-_wake()
-end
-)
-end
-func _os_start(done: func (bool), audio: bool):
-if _live:
-done(true)
-ret
-end
-if _asking or not _os_supported():
-_error = _asking ? "InvalidStateError" : "NotSupportedError"
-done(false)
-ret
-end
-_asking = true
-_run++
-run := _run
-_error = ""
-options := salam_js_obj0()
-dom.SetBool(options, "video", true)
-dom.SetBool(options, "audio", audio)
-_then(
-salam_js_call(_devices(), "getDisplayMedia", options),
-(stream: i64):
-if run != _run:
-_end_tracks(stream)
-done(false)
-ret
-end
-_asking = false
-_live = true
-_stream = stream
-_watch_end(dom.ItemAt(dom.Call0(stream, "getVideoTracks"), 0 as i64), run)
-_play(stream, run, done)
-end,
-(why: i64):
-if run == _run:
-_asking = false
-_failed(why)
-end
-done(false)
-_wake()
-end
-)
-end
-func _os_active(): bool:
-ret _live
-end
-func _os_show(selector: str): bool:
-element := dom.Query(selector)
-if not _live or salam_js_is_nullish(element):
-ret false
-end
-dom.SetBool(element, "muted", true)
-dom.SetBool(element, "autoplay", true)
-dom.SetProp(element, "srcObject", _stream)
-ret true
-end
-func _os_screenshot(): str:
-if not _live:
-ret ""
-end
-width := dom.GetNum(_video, "videoWidth")
-height := dom.GetNum(_video, "videoHeight")
-if width < 1.0 or height < 1.0:
-ret ""
-end
-canvas := dom.Create("canvas")
-dom.SetNum(canvas, "width", width)
-dom.SetNum(canvas, "height", height)
-context := dom.GetContext(canvas, "2d")
-_d := salam_js_call(context, "drawImage", _video, 0, 0)
-holder := salam_js_obj0()
-dom.SetProp(holder, "url", dom.Call0(canvas, "toDataURL"))
-ret dom.GetStr(holder, "url")
-end
-func _os_recording(): bool:
-ret _recorder != 0 and dom.GetStr(_recorder, "state") == "recording"
-end
-func _os_record(): bool:
-ctor := dom.Global("MediaRecorder")
-if not _live or salam_js_is_nullish(ctor) or _os_recording():
-ret false
-end
-_recorder = salam_js_new(ctor, _stream)
-chunks := salam_js_array0()
-_chunks = chunks
-dom.SetProp(
-_recorder,
-"ondataavailable",
-_bound(
-(event: i64):
-_r := salam_js_call(chunks, "push", dom.GetProp(event, "data"))
-end
-)
-)
-_s := dom.Call0(_recorder, "start")
-ret true
-end
-func _download(recorder: i64, chunks: i64, name: str): bool:
-if dom.CountOf(chunks) == 0 as i64:
-ret false
-end
-kind := salam_js_obj0()
-dom.SetStr(kind, "type", dom.GetStr(recorder, "mimeType"))
-blob := salam_js_new(dom.Global("Blob"), chunks, kind)
-urls := dom.Global("URL")
-url := salam_js_call(urls, "createObjectURL", blob)
-link := dom.Create("a")
-dom.SetProp(link, "href", url)
-dom.SetStr(link, "download", name)
-_c := dom.Call0(link, "click")
-_timer := dom.SetTimeout((): _r := salam_js_call(urls, "revokeObjectURL", url) end, 60000 as i64)
-ret true
-end
-func _os_save(name: str, done: func (bool)):
-if _recorder == 0:
-done(false)
-ret
-end
-recorder := _recorder
-chunks := _chunks
-_recorder = 0
-_chunks = 0
-file := str.Clone(name)
-finish := (_event: i64):
-done(_download(recorder, chunks, file))
-_wake()
-end
-if dom.GetStr(recorder, "state") == "inactive":
-finish(0 as i64)
-ret
-end
-_a := salam_js_call(recorder, "addEventListener", "stop", _bound(finish))
-_s := dom.Call0(recorder, "stop")
-end
-func _os_stop(): bool:
-was := _live
-_recorder = 0
-_chunks = 0
-_release()
-ret was
-end
-func _os_on_stop(hook: func ()):
-_stop_hook = hook
-end
-func _os_last_error(): str:
-ret _error
 end
 end
 package storage

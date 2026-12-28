@@ -11041,6 +11041,8 @@ end
 package onnx
 import str
 import ai.tensor
+const _MAX_WINDOW := 1048576 as i64
+const _MAX_KERNEL := 67108864 as i64
 struct _Window:
 pub kh: int = 1
 pub kw: int = 1
@@ -11270,6 +11272,10 @@ func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
 if _two_ints(node, "strides", win.sh, win.sw, msg) == false: ret false end
 if _two_ints(node, "kernel_shape", win.kh, win.kw, msg) == false: ret false end
 if _two_ints(node, "dilations", win.dh, win.dw, msg) == false: ret false end
+if ((win.kh - 1) as i64) * (win.dh as i64) >= _MAX_WINDOW or ((win.kw - 1) as i64) * (win.dw as i64) >= _MAX_WINDOW:
+msg = node.op + ": the window is too large"
+ret false
+end
 ekh := (win.kh - 1) * win.dh + 1
 ekw := (win.kw - 1) * win.dw + 1
 mut mode := "NOTSET"
@@ -11312,6 +11318,55 @@ win.ceiled = high or wide
 end
 ret true
 end
+func _dilated_fits(w &: tensor.Tensor, win &: _Window): bool:
+eh := ((win.kh - 1) as i64) * (win.dh as i64) + (1 as i64)
+ew := ((win.kw - 1) as i64) * (win.dw as i64) + (1 as i64)
+planes := (w.shape.Get(0) as i64) * (w.shape.Get(1) as i64)
+ret planes <= _MAX_KERNEL / (eh * ew)
+end
+func _all_finite(x &: tensor.Tensor): bool:
+p := x.data.data
+repeat x.data.Len() in i:
+v := p[i]
+if v - v != 0.0 as f32: ret false end
+end
+ret true
+end
+func _sum_dilated(x &: tensor.Tensor, w &: tensor.Tensor, bias &: tensor.Tensor, win &: _Window, y &: tensor.Tensor):
+h := x.shape.Get(2)
+wide := x.shape.Get(3)
+outs := w.shape.Get(0)
+inputs := w.shape.Get(1)
+per_group := outs / (x.shape.Get(1) / inputs)
+oh := y.shape.Get(2)
+ow := y.shape.Get(3)
+p := x.data.data
+k := w.data.data
+q := y.data.data
+repeat x.shape.Get(0) in b:
+repeat outs in o:
+first := b * x.shape.Get(1) + (o / per_group) * inputs
+repeat oh in oi:
+repeat ow in oj:
+mut total := 0.0 as f32
+if not bias.IsEmpty(): total = bias.data.data[o] end
+repeat inputs in c:
+repeat win.kh in ki:
+i := oi * win.sh - win.pt + ki * win.dh
+if i < 0 or i >= h: continue end
+repeat win.kw in kj:
+j := oj * win.sw - win.pl + kj * win.dw
+if j < 0 or j >= wide: continue end
+total += p[((first + c) * h + i) * wide + j] * k[((o * inputs + c) * win.kh + ki) * win.kw + kj]
+end
+end
+end
+q[((b * outs + o) * oh + oi) * ow + oj] = total
+end
+end
+end
+end
+end
 func _dilate(w &: tensor.Tensor, dh: int, dw: int): tensor.Tensor:
 kh := w.shape.Get(2)
 kw := w.shape.Get(3)
@@ -11347,6 +11402,7 @@ repeat ow in oj:
 mut best := -3.4028234e38 as f32
 mut sum := 0.0 as f32
 mut count := 0
+mut tapped := false
 repeat win.kh in ki:
 i := oi * win.sh - win.pt + ki * win.dh
 if i >= h + win.count_pb: continue end
@@ -11355,7 +11411,8 @@ j := oj * win.sw - win.pl + kj * win.dw
 if j >= w + win.count_pr: continue end
 if i >= 0 and i < h and j >= 0 and j < w:
 v := p[(c * h + i) * w + j]
-if v > best: best = v end
+if not tapped or v > best: best = v end
+tapped = true
 sum += v
 count++
 else count_pad and i >= -win.pt and j >= -win.pl:
@@ -11395,6 +11452,10 @@ if _in(model, node, env, 2, bias) == false: ret false end
 end
 group := node.AttrInt("group", 1) as int
 dilated := win.dh > 1 or win.dw > 1
+if dilated and not _dilated_fits(w, win):
+model.error = str.Clone("Conv: the dilated kernel is too large")
+ret false
+end
 mut kernel := tensor.Empty()
 if dilated: kernel = _dilate(w, win.dh, win.dw) else:
 kernel.data = w.data
@@ -11408,6 +11469,7 @@ if y.IsEmpty():
 model.error = "Conv: shapes " + tensor.ShapeString(x) + " and " + tensor.ShapeString(w) + ", group " + group
 ret false
 end
+if dilated and not _all_finite(x): _sum_dilated(x, w, bias, win, y) end
 _emit(node, env, 0, y)
 ret true
 end
@@ -266722,10 +266784,12 @@ Point {
 x = (k & 1) == 0 ? r.x : r.x + r.width, y = (k & 2) == 0 ? r.y : r.y + r.height
 }
 )
-x0 = _minf(x0, p.x)
-y0 = _minf(y0, p.y)
-x1 = _maxf(x1, p.x)
-y1 = _maxf(y1, p.y)
+px := _maxf(-1000000.0, _minf(1000000.0, p.x))
+py := _maxf(-1000000.0, _minf(1000000.0, p.y))
+x0 = _minf(x0, px)
+y0 = _minf(y0, py)
+x1 = _maxf(x1, px)
+y1 = _maxf(y1, py)
 end
 ret Rect {
 x = x0,
@@ -299880,9 +299944,15 @@ ret str.Clone("*/*")
 end
 parts := accept.Split(",")
 defer parts.FreeAll()
-mut out := ""
+mut out := str.NewBuilder()
+defer str.BufFree(out)
+mut count := 0
 each part in parts:
 t := str.Trim(part)
+defer mem.Free(t as void*)
+if t.Len() == 0:
+continue
+end
 mut kind := ""
 if t.StartsWith("."):
 probe := "f" + t
@@ -299890,17 +299960,20 @@ found := mime.MimeType(probe)
 semi := str.IndexOf(found, ";")
 kind = semi >= 0 ? found.Substr(0, semi) : str.Clone(found)
 _sfree(probe)
-_sfree(t)
 else:
-kind = t
+kind = str.Clone(t)
 end
-if kind.Len() == 0 or kind == "application/octet-stream":
-_sfree(out)
+defer mem.Free(kind as void*)
+if not str.Contains(kind, "/") or kind == "application/octet-stream":
 ret str.Clone("*/*")
 end
-out = out.Len() == 0 ? str.Clone(kind) : out + "," + kind
+if count > 0:
+str.BufAppend(out, ",")
 end
-ret out
+str.BufAppend(out, kind)
+count++
+end
+ret count == 0 ? str.Clone("*/*") : str.BufStr(out)
 end
 func _fp_open(node: int):
 if _fp_node >= 0 and files.PickState() == files.State.Waiting:
@@ -299913,18 +299986,27 @@ end
 types := _fp_types(_attr(_e.dom, node, "accept"))
 if not files.RequestOpen(types, _has_attr(_e.dom, node, "multiple")):
 _fp_node = -1
-if not _fp_warned:
+if not files.IsSupported() and not _fp_warned:
 _fp_warned = true
 println "gui.ui: this system has no file picker, so input type=file cannot open one"
 end
 end
 _sfree(types)
 end
-func _fp_record(path: str, name: str, kind: str, size: i64): str:
+func _fp_add(b &: str.StringBuilder, count &: int, path: str, name: str, kind: str, size: i64):
 n := str.FromInt(size)
-out := path + "\x1f" + name + "\x1f" + kind + "\x1f" + n
-_sfree(n)
-ret out
+defer mem.Free(n as void*)
+if count > 0:
+str.BufAppend(b, "\x1e")
+end
+str.BufAppend(b, path)
+str.BufAppend(b, "\x1f")
+str.BufAppend(b, name)
+str.BufAppend(b, "\x1f")
+str.BufAppend(b, kind)
+str.BufAppend(b, "\x1f")
+str.BufAppend(b, n)
+count++
 end
 func _fp_is_input(node: int): bool:
 ret node >= 0 and node < _e.dom.nodes.Len() and _live(node) and _input_type(node) == "file"
@@ -299961,13 +300043,21 @@ end
 ret
 end
 mut picked := files.Picked()
-mut records := ""
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+mut count := 0
 each f in picked:
-one := _fp_record(f.path, f.name, f.mime, f.size)
-records = records.Len() == 0 ? one : records + "\x1e" + one
+_fp_add(b, count, f.path, f.name, f.mime, f.size)
 end
-if picked.Len() > 0:
-_fp_deliver(node, records, picked[0].name, picked.Len())
+if count > 0:
+records := str.BufStr(b)
+_fp_deliver(node, records, picked[0].name, count)
+mem.Free(records as void*)
+end
+each f in picked:
+mem.Free(f.path as void*)
+mem.Free(f.name as void*)
+mem.Free(f.mime as void*)
 end
 picked.Free()
 end
@@ -299981,7 +300071,8 @@ end
 ret path.Substr(start, path.Len() - start)
 end
 func _fp_path_records(paths: Vector<str>, from: int, first &: str, count &: int): str:
-mut records := ""
+mut b := str.NewBuilder()
+defer str.BufFree(b)
 count = 0
 repeat paths.Len() - from in i:
 path := paths[from + i]
@@ -299990,14 +300081,13 @@ println "gui.ui: no such file", path
 continue
 end
 name := _fp_base(path)
+defer mem.Free(name as void*)
 if count == 0:
 first = str.Clone(name)
 end
-one := _fp_record(path, name, mime.MimeType(name), os.FileSize(path))
-records = records.Len() == 0 ? one : records + "\x1e" + one
-count++
+_fp_add(b, count, path, name, mime.MimeType(name), os.FileSize(path))
 end
-ret records
+ret str.BufStr(b)
 end
 func _fp_script(parts: Vector<str>):
 if parts.Len() == 0:
@@ -300015,9 +300105,11 @@ mut count := 0
 records := _fp_path_records(parts, 1, first, count)
 if count == 0:
 _fire(node, "cancel", true)
-ret
-end
+else:
 _fp_deliver(node, records, first, count)
+mem.Free(first as void*)
+end
+mem.Free(records as void*)
 end
 package ui
 import gui.flow
@@ -351387,44 +351479,54 @@ function ui__fp_label(node) {
     return str_Clone(ui__lang_of(node).startsWith("fa") ? "انتخاب پرونده" : "Choose file");
 }
 12
-ui__fp_types1102
+ui__fp_types1395
 function ui__fp_types(accept) {
     if (__sal_len(accept) === 0) {
         return str_Clone("*/*");
     }
     let parts = accept.split(",");
-    let out = "";
+    let out = ({ s: "" });
+    let count = 0;
     for (let i = 0; i < __sal_len(parts); i = ((i + 1) | 0)) {
         let part = __sal_vget(parts, i);
         let t = str_Trim(part);
+        if (__sal_len(t) === 0) {
+            mem_Free(__sal_bytes(t));
+            continue;
+        }
         let kind = "";
         if (t.startsWith(".")) {
             let probe = `f${t}`;
             let found = mime_MimeType(probe);
             let semi = str_IndexOf(found, ";");
-            let i2 = semi >= 0 ? __sal_bsub(found, 0, semi) : str_Clone(found);
-            kind = i2;
+            kind = semi >= 0 ? __sal_bsub(found, 0, semi) : str_Clone(found);
             ui__sfree(probe);
-            ui__sfree(t);
         } else {
-            let i3 = t;
-            kind = i3;
+            kind = str_Clone(t);
         }
-        if (__sal_len(kind) === 0 || kind === "application/octet-stream") {
-            ui__sfree(out);
+        if (!str_Contains(kind, "/") || kind === "application/octet-stream") {
             const __retv50 = str_Clone("*/*");
+            mem_Free(__sal_bytes(kind));
+            mem_Free(__sal_bytes(t));
+            undefined;
             parts, undefined;
             return __retv50;
         }
-        let i4 = __sal_len(out) === 0 ? str_Clone(kind) : `${out},${kind}`;
-        out = i4;
+        if (count > 0) {
+            out.s += ",";
+        }
+        out.s += kind;
+        count = __sal_o32(count + 1);
+        mem_Free(__sal_bytes(kind));
+        mem_Free(__sal_bytes(t));
     }
-    const __retv51 = out;
+    const __retv51 = count === 0 ? str_Clone("*/*") : out.s;
+    undefined;
     parts, undefined;
     return __retv51;
 }
 11
-ui__fp_open610
+ui__fp_open634
 function ui__fp_open(node) {
     if (ui__fp_node >= 0 && files_PickState() === 1) {
         return;
@@ -351436,20 +351538,29 @@ function ui__fp_open(node) {
     let types = ui__fp_types(ui__attr(ui__e.dom, node, "accept"));
     if (!files_RequestOpen(types, ui__has_attr(ui__e.dom, node, "multiple"))) {
         ui__fp_node = (-1);
-        if (!ui__fp_warned) {
+        if (!files_IsSupported() && !ui__fp_warned) {
             ui__fp_warned = true;
             __sal_out("gui.ui: this system has no file picker, so input type=file cannot open one", true, false);
         }
     }
     ui__sfree(types);
 }
-13
-ui__fp_record177
-function ui__fp_record(path, name, kind, size) {
+10
+ui__fp_add366
+function ui__fp_add(b, count, path, name, kind, size) {
     let n = str_FromInt(size);
-    let out = `${path}\u001f${name}\u001f${kind}\u001f${n}`;
-    ui__sfree(n);
-    return out;
+    if (count[0] > 0) {
+        b[0].s += "\u001e";
+    }
+    b[0].s += path;
+    b[0].s += "\u001f";
+    b[0].s += name;
+    b[0].s += "\u001f";
+    b[0].s += kind;
+    b[0].s += "\u001f";
+    b[0].s += n;
+    count[0] = __sal_o32(count[0] + 1);
+    mem_Free(__sal_bytes(n));
 }
 15
 ui__fp_is_input147
@@ -351474,7 +351585,7 @@ function ui__fp_deliver(node, records, name, count) {
     device_SetEventFiles("");
 }
 11
-ui__fp_poll898
+ui__fp_poll1286
 function ui__fp_poll() {
     if (ui__fp_node < 0 || ui__e.has__win && window_Window_IsHeadless(ui__e.win)) {
         return;
@@ -351492,16 +351603,25 @@ function ui__fp_poll() {
         return;
     }
     let picked = files_Picked();
-    let records = "";
+    let b = ({ s: "" });
+    let count = 0;
     for (let i = 0; i < __sal_len(picked); i = ((i + 1) | 0)) {
         let f = __salc_files_2ePickedFile_700906752(__sal_vget(picked, i));
-        let one = ui__fp_record(f.path, f.name, f.mime, f.size);
-        records = __sal_len(records) === 0 ? one : `${records}\u001e${one}`;
+        (() => { const __ref = [b]; const __ref2 = [count]; const __r = ui__fp_add(__ref, __ref2, f.path, f.name, f.mime, f.size); b = __ref[0]; count = __ref2[0]; return __r; })();
     }
-    if (__sal_len(picked) > 0) {
-        ui__fp_deliver(node, records, picked[__sal_vi(picked, 0)].name, __sal_len(picked));
+    if (count > 0) {
+        let records = b.s;
+        ui__fp_deliver(node, records, picked[__sal_vi(picked, 0)].name, count);
+        mem_Free(__sal_bytes(records));
+    }
+    for (let i2 = 0; i2 < __sal_len(picked); i2 = ((i2 + 1) | 0)) {
+        let f = __salc_files_2ePickedFile_700906752(__sal_vget(picked, i2));
+        mem_Free(__sal_bytes(f.path));
+        mem_Free(__sal_bytes(f.name));
+        mem_Free(__sal_bytes(f.mime));
     }
     picked, undefined;
+    undefined;
 }
 11
 ui__fp_base310
@@ -351515,9 +351635,9 @@ function ui__fp_base(path) {
     return __sal_bsub(path, start, __sal_o32(__sal_len(path) - start, 1));
 }
 19
-ui__fp_path_records761
+ui__fp_path_records869
 function ui__fp_path_records(paths, from, first, count) {
-    let records = "";
+    let b = ({ s: "" });
     count[0] = 0;
     for (let i = 0, count2 = __sal_o32(__sal_len(paths) - from, 1); i < count2; i++) {
         let path = paths[__sal_vi(paths, __sal_o32(from + i))];
@@ -351529,14 +351649,15 @@ function ui__fp_path_records(paths, from, first, count) {
         if (count[0] === 0) {
             first[0] = str_Clone(name);
         }
-        let one = ui__fp_record(path, name, mime_MimeType(name), os_FileSize(path));
-        records = __sal_len(records) === 0 ? one : `${records}\u001e${one}`;
-        count[0] = __sal_o32(count[0] + 1);
+        (() => { const __ref = [b]; const __a = path; const __a2 = name; const __a3 = mime_MimeType(name); const __a4 = os_FileSize(path); const __r = ui__fp_add(__ref, count, __a, __a2, __a3, __a4); b = __ref[0]; return __r; })();
+        mem_Free(__sal_bytes(name));
     }
-    return records;
+    const __retv52 = b.s;
+    undefined;
+    return __retv52;
 }
 13
-ui__fp_script797
+ui__fp_script872
 function ui__fp_script(parts) {
     if (__sal_len(parts) === 0) {
         __sal_out("ui script: files needs an element", true, false);
@@ -351553,9 +351674,11 @@ function ui__fp_script(parts) {
     let records = (() => { const __ref = [first]; const __ref2 = [count]; const __r = ui__fp_path_records(parts, 1, __ref, __ref2); first = __ref[0]; count = __ref2[0]; return __r; })();
     if (count === 0) {
         ui__fire(node, "cancel", true);
-        return;
+    } else {
+        ui__fp_deliver(node, records, first, count);
+        mem_Free(__sal_bytes(first));
     }
-    ui__fp_deliver(node, records, first, count);
+    mem_Free(__sal_bytes(records));
 }
 6
 ui__fl150
@@ -351567,27 +351690,27 @@ function ui__fl(l, font) {
 ui__fdim806
 function ui__fdim(d, font) {
     d = __salc_style_2eDim_1835656796(d);
-    __swend52: {
-        let __swsubj52 = d.word;
-        if ((__swsubj52 === (0))) {
+    __swend53: {
+        let __swsubj53 = d.word;
+        if ((__swsubj53 === (0))) {
             return ui__fl(d.len, font);
         }
-        if ((__swsubj52 === (style_KW_AUTO))) {
+        if ((__swsubj53 === (style_KW_AUTO))) {
             return flow_Auto();
         }
-        if ((__swsubj52 === (style_KW_FILL))) {
+        if ((__swsubj53 === (style_KW_FILL))) {
             return flow_Fill();
         }
-        if ((__swsubj52 === (style_KW_FIT))) {
+        if ((__swsubj53 === (style_KW_FIT))) {
             return flow_Fit();
         }
-        if ((__swsubj52 === (style_KW_MIN_CONTENT))) {
+        if ((__swsubj53 === (style_KW_MIN_CONTENT))) {
             return flow_MinContent();
         }
-        if ((__swsubj52 === (style_KW_MAX_CONTENT))) {
+        if ((__swsubj53 === (style_KW_MAX_CONTENT))) {
             return flow_MaxContent();
         }
-        if ((__swsubj52 === (style_KW_NONE))) {
+        if ((__swsubj53 === (style_KW_NONE))) {
             return flow_NoLimit();
         }
     }
@@ -351605,33 +351728,33 @@ function ui__finset(d, font) {
 10
 ui__falign984
 function ui__falign(w) {
-    __swend53: {
-        let __swsubj53 = w;
-        if ((__swsubj53 === (style_KW_AUTO))) {
+    __swend54: {
+        let __swsubj54 = w;
+        if ((__swsubj54 === (style_KW_AUTO))) {
             return flow_ALIGN_AUTO;
         }
-        if ((__swsubj53 === (style_KW_START))) {
+        if ((__swsubj54 === (style_KW_START))) {
             return flow_ALIGN_START;
         }
-        if ((__swsubj53 === (style_KW_CENTER))) {
+        if ((__swsubj54 === (style_KW_CENTER))) {
             return flow_ALIGN_CENTER;
         }
-        if ((__swsubj53 === (style_KW_END))) {
+        if ((__swsubj54 === (style_KW_END))) {
             return flow_ALIGN_END;
         }
-        if ((__swsubj53 === (style_KW_STRETCH))) {
+        if ((__swsubj54 === (style_KW_STRETCH))) {
             return flow_ALIGN_STRETCH;
         }
-        if ((__swsubj53 === (style_KW_BASELINE))) {
+        if ((__swsubj54 === (style_KW_BASELINE))) {
             return flow_ALIGN_BASELINE;
         }
-        if ((__swsubj53 === (style_KW_BETWEEN))) {
+        if ((__swsubj54 === (style_KW_BETWEEN))) {
             return flow_ALIGN_BETWEEN;
         }
-        if ((__swsubj53 === (style_KW_AROUND))) {
+        if ((__swsubj54 === (style_KW_AROUND))) {
             return flow_ALIGN_AROUND;
         }
-        if ((__swsubj53 === (style_KW_EVENLY))) {
+        if ((__swsubj54 === (style_KW_EVENLY))) {
             return flow_ALIGN_EVENLY;
         }
     }
@@ -351640,15 +351763,15 @@ function ui__falign(w) {
 9
 ui__fover410
 function ui__fover(w) {
-    __swend54: {
-        let __swsubj54 = w;
-        if ((__swsubj54 === (style_KW_HIDDEN))) {
+    __swend55: {
+        let __swsubj55 = w;
+        if ((__swsubj55 === (style_KW_HIDDEN))) {
             return flow_OVERFLOW_HIDDEN;
         }
-        if ((__swsubj54 === (style_KW_SCROLL))) {
+        if ((__swsubj55 === (style_KW_SCROLL))) {
             return flow_OVERFLOW_SCROLL;
         }
-        if ((__swsubj54 === (style_KW_AUTO))) {
+        if ((__swsubj55 === (style_KW_AUTO))) {
             return flow_OVERFLOW_AUTO;
         }
     }
@@ -351658,18 +351781,18 @@ function ui__fover(w) {
 ui__track_side540
 function ui__track_side(word, l, font) {
     l = __salc_style_2eLen_738237232(l);
-    __swend55: {
-        let __swsubj55 = word;
-        if ((__swsubj55 === (0))) {
+    __swend56: {
+        let __swsubj56 = word;
+        if ((__swsubj56 === (0))) {
             return ui__fl(l, font);
         }
-        if ((__swsubj55 === (style_KW_AUTO))) {
+        if ((__swsubj56 === (style_KW_AUTO))) {
             return flow_Auto();
         }
-        if ((__swsubj55 === (style_KW_MIN_CONTENT))) {
+        if ((__swsubj56 === (style_KW_MIN_CONTENT))) {
             return flow_MinContent();
         }
-        if ((__swsubj55 === (style_KW_MAX_CONTENT))) {
+        if ((__swsubj56 === (style_KW_MAX_CONTENT))) {
             return flow_MaxContent();
         }
     }
@@ -351738,27 +351861,27 @@ function ui__flow_style(node) {
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, node)]);
     let font = ui__e.us[__sal_vi(ui__e.us, node)].font;
     let f = { layout: flow_LAYOUT_COLUMN, row__gap: { px: 0, pct: 0, kind: 0 }, column__gap: { px: 0, pct: 0, kind: 0 }, align: flow_ALIGN_STRETCH, justify: flow_ALIGN_START, align__content: flow_ALIGN_START, wrap: false, reverse: false, columns: [], rows: [], auto__columns: { min: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max: { px: 0, pct: 0, kind: flow_LEN_AUTO }, fr: 0, fit: false, count: 0, tracks: [] }, auto__rows: { min: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max: { px: 0, pct: 0, kind: flow_LEN_AUTO }, fr: 0, fit: false, count: 0, tracks: [] }, auto__flow: flow_AUTO_FLOW_ROW, grow: 0, shrink: 1, basis: { px: 0, pct: 0, kind: flow_LEN_AUTO }, align__self: flow_ALIGN_AUTO, justify__self: flow_ALIGN_AUTO, column: 0, row: 0, column__span: 1, row__span: 1, order: 0, position: flow_POS_NORMAL, inset: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, layer: 0, width: { px: 0, pct: 0, kind: flow_LEN_AUTO }, height: { px: 0, pct: 0, kind: flow_LEN_AUTO }, min__width: { px: 0, pct: 0, kind: flow_LEN_AUTO }, min__height: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max__width: { px: 0, pct: 0, kind: flow_LEN_NONE }, max__height: { px: 0, pct: 0, kind: flow_LEN_NONE }, aspect__ratio: 0, padding: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, margin: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, border: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, overflow__x: flow_OVERFLOW_VISIBLE, overflow__y: flow_OVERFLOW_VISIBLE, visible: true, direction: flow_DIR_INHERIT, text__align: flow_TEXT_START };
-    __swend56: {
-        let __swsubj56 = s.layout__kind;
-        if ((__swsubj56 === (style_KW_ROW))) {
+    __swend57: {
+        let __swsubj57 = s.layout__kind;
+        if ((__swsubj57 === (style_KW_ROW))) {
             f.layout = flow_LAYOUT_ROW;
-            break __swend56;
+            break __swend57;
         }
-        if ((__swsubj56 === (style_KW_GRID))) {
+        if ((__swsubj57 === (style_KW_GRID))) {
             f.layout = flow_LAYOUT_GRID;
-            break __swend56;
+            break __swend57;
         }
-        if ((__swsubj56 === (style_KW_STACK))) {
+        if ((__swsubj57 === (style_KW_STACK))) {
             f.layout = flow_LAYOUT_STACK;
-            break __swend56;
+            break __swend57;
         }
-        if ((__swsubj56 === (style_KW_FLOW))) {
+        if ((__swsubj57 === (style_KW_FLOW))) {
             f.layout = flow_LAYOUT_FLOW;
-            break __swend56;
+            break __swend57;
         }
         if (true) {
             f.layout = flow_LAYOUT_COLUMN;
-            break __swend56;
+            break __swend57;
         }
     }
     f.row__gap = __salc_flow_2eLen_2028400516(ui__fl(s.gap__row, font));
@@ -351782,23 +351905,23 @@ function ui__flow_style(node) {
         }
         ar, undefined;
     }
-    __swend57: {
-        let __swsubj57 = s.auto__flow;
-        if ((__swsubj57 === (style_KW_COLUMN))) {
+    __swend58: {
+        let __swsubj58 = s.auto__flow;
+        if ((__swsubj58 === (style_KW_COLUMN))) {
             f.auto__flow = flow_AUTO_FLOW_COLUMN;
-            break __swend57;
+            break __swend58;
         }
-        if ((__swsubj57 === (style_KW_DENSE)) || (__swsubj57 === (style_KW_ROW_DENSE))) {
+        if ((__swsubj58 === (style_KW_DENSE)) || (__swsubj58 === (style_KW_ROW_DENSE))) {
             f.auto__flow = flow_AUTO_FLOW_ROW_DENSE;
-            break __swend57;
+            break __swend58;
         }
-        if ((__swsubj57 === (style_KW_COLUMN_DENSE))) {
+        if ((__swsubj58 === (style_KW_COLUMN_DENSE))) {
             f.auto__flow = flow_AUTO_FLOW_COLUMN_DENSE;
-            break __swend57;
+            break __swend58;
         }
         if (true) {
             f.auto__flow = flow_AUTO_FLOW_ROW;
-            break __swend57;
+            break __swend58;
         }
     }
     f.grow = s.grow;
@@ -351811,23 +351934,23 @@ function ui__flow_style(node) {
     f.column__span = s.column__span;
     f.row__span = s.row__span;
     f.order = s.order;
-    __swend58: {
-        let __swsubj58 = s.position;
-        if ((__swsubj58 === (style_KW_ABSOLUTE))) {
+    __swend59: {
+        let __swsubj59 = s.position;
+        if ((__swsubj59 === (style_KW_ABSOLUTE))) {
             f.position = flow_POS_ABSOLUTE;
-            break __swend58;
+            break __swend59;
         }
-        if ((__swsubj58 === (style_KW_FIXED))) {
+        if ((__swsubj59 === (style_KW_FIXED))) {
             f.position = flow_POS_FIXED;
-            break __swend58;
+            break __swend59;
         }
-        if ((__swsubj58 === (style_KW_STICKY))) {
+        if ((__swsubj59 === (style_KW_STICKY))) {
             f.position = flow_POS_STICKY;
-            break __swend58;
+            break __swend59;
         }
         if (true) {
             f.position = flow_POS_NORMAL;
-            break __swend58;
+            break __swend59;
         }
     }
     f.inset = { top: __salc_flow_2eLen_2028400516(ui__finset(s.inset__top, font)), end: __salc_flow_2eLen_2028400516(ui__finset(s.inset__end, font)), bottom: __salc_flow_2eLen_2028400516(ui__finset(s.inset__bottom, font)), start: __salc_flow_2eLen_2028400516(ui__finset(s.inset__start, font)), left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } };
@@ -351855,46 +351978,46 @@ function ui__flow_style(node) {
     if (!ui__shown_by_parent(node)) {
         f.visible = false;
     }
-    __swend59: {
-        let __swsubj59 = s.direction;
-        if ((__swsubj59 === (style_KW_RTL))) {
+    __swend60: {
+        let __swsubj60 = s.direction;
+        if ((__swsubj60 === (style_KW_RTL))) {
             f.direction = flow_DIR_RTL;
-            break __swend59;
+            break __swend60;
         }
-        if ((__swsubj59 === (style_KW_LTR))) {
+        if ((__swsubj60 === (style_KW_LTR))) {
             f.direction = flow_DIR_LTR;
-            break __swend59;
+            break __swend60;
         }
         if (true) {
             f.direction = flow_DIR_INHERIT;
-            break __swend59;
+            break __swend60;
         }
     }
-    __swend60: {
-        let __swsubj60 = s.text__align;
-        if ((__swsubj60 === (style_KW_CENTER))) {
+    __swend61: {
+        let __swsubj61 = s.text__align;
+        if ((__swsubj61 === (style_KW_CENTER))) {
             f.text__align = flow_TEXT_CENTER;
-            break __swend60;
+            break __swend61;
         }
-        if ((__swsubj60 === (style_KW_END))) {
+        if ((__swsubj61 === (style_KW_END))) {
             f.text__align = flow_TEXT_END;
-            break __swend60;
+            break __swend61;
         }
-        if ((__swsubj60 === (style_KW_JUSTIFY))) {
+        if ((__swsubj61 === (style_KW_JUSTIFY))) {
             f.text__align = flow_TEXT_JUSTIFY;
-            break __swend60;
+            break __swend61;
         }
-        if ((__swsubj60 === (style_KW_LEFT))) {
+        if ((__swsubj61 === (style_KW_LEFT))) {
             f.text__align = flow_TEXT_LEFT;
-            break __swend60;
+            break __swend61;
         }
-        if ((__swsubj60 === (style_KW_RIGHT))) {
+        if ((__swsubj61 === (style_KW_RIGHT))) {
             f.text__align = flow_TEXT_RIGHT;
-            break __swend60;
+            break __swend61;
         }
         if (true) {
             f.text__align = flow_TEXT_START;
-            break __swend60;
+            break __swend61;
         }
     }
     if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent < 0) {
@@ -352133,15 +352256,15 @@ function ui__inline_content(node) {
 18
 ui__transform_text414
 function ui__transform_text(s, t) {
-    __swend61: {
-        let __swsubj61 = s[0].transform__text;
-        if ((__swsubj61 === (style_KW_UPPER))) {
+    __swend62: {
+        let __swsubj62 = s[0].transform__text;
+        if ((__swsubj62 === (style_KW_UPPER))) {
             return str_Upper(t);
         }
-        if ((__swsubj61 === (style_KW_LOWER))) {
+        if ((__swsubj62 === (style_KW_LOWER))) {
             return str_Lower(t);
         }
-        if ((__swsubj61 === (style_KW_CAPITALIZE))) {
+        if ((__swsubj62 === (style_KW_CAPITALIZE))) {
             return str_Title(t);
         }
     }
@@ -352184,31 +352307,31 @@ function ui__pstyle_of(owner) {
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, owner)]);
     let ps = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "" };
     let rtl = s.direction === style_KW_RTL;
-    __swend62: {
-        let __swsubj62 = s.text__align;
-        if ((__swsubj62 === (style_KW_END))) {
+    __swend63: {
+        let __swsubj63 = s.text__align;
+        if ((__swsubj63 === (style_KW_END))) {
             ps.align = 1;
-            break __swend62;
+            break __swend63;
         }
-        if ((__swsubj62 === (style_KW_LEFT))) {
+        if ((__swsubj63 === (style_KW_LEFT))) {
             ps.align = 2;
-            break __swend62;
+            break __swend63;
         }
-        if ((__swsubj62 === (style_KW_RIGHT))) {
+        if ((__swsubj63 === (style_KW_RIGHT))) {
             ps.align = 3;
-            break __swend62;
+            break __swend63;
         }
-        if ((__swsubj62 === (style_KW_CENTER))) {
+        if ((__swsubj63 === (style_KW_CENTER))) {
             ps.align = 4;
-            break __swend62;
+            break __swend63;
         }
-        if ((__swsubj62 === (style_KW_JUSTIFY))) {
+        if ((__swsubj63 === (style_KW_JUSTIFY))) {
             ps.align = 5;
-            break __swend62;
+            break __swend63;
         }
         if (true) {
             ps.align = 0;
-            break __swend62;
+            break __swend63;
         }
     }
     ps.direction = rtl ? typeset_TextDirRTL : s.direction === style_KW_LTR ? typeset_TextDirLTR : typeset_TextDirAuto;
@@ -353599,369 +353722,369 @@ function ui__canon(name) {
 12
 ui__kind_key15056
 function ui__kind_key(n) {
-    __swend63: {
-        let __swsubj63 = n;
-        if ((__swsubj63 === ("#text"))) {
+    __swend64: {
+        let __swsubj64 = n;
+        if ((__swsubj64 === ("#text"))) {
             return "#text";
         }
-        if ((__swsubj63 === ("page")) || (__swsubj63 === ("صفحه"))) {
+        if ((__swsubj64 === ("page")) || (__swsubj64 === ("صفحه"))) {
             return "page";
         }
-        if ((__swsubj63 === ("box")) || (__swsubj63 === ("جعبه"))) {
+        if ((__swsubj64 === ("box")) || (__swsubj64 === ("جعبه"))) {
             return "box";
         }
-        if ((__swsubj63 === ("heading")) || (__swsubj63 === ("سرتیتر"))) {
+        if ((__swsubj64 === ("heading")) || (__swsubj64 === ("سرتیتر"))) {
             return "heading";
         }
-        if ((__swsubj63 === ("paragraph")) || (__swsubj63 === ("پاراگراف"))) {
+        if ((__swsubj64 === ("paragraph")) || (__swsubj64 === ("پاراگراف"))) {
             return "paragraph";
         }
-        if ((__swsubj63 === ("span")) || (__swsubj63 === ("تکه"))) {
+        if ((__swsubj64 === ("span")) || (__swsubj64 === ("تکه"))) {
             return "span";
         }
-        if ((__swsubj63 === ("bold")) || (__swsubj63 === ("پررنگ"))) {
+        if ((__swsubj64 === ("bold")) || (__swsubj64 === ("پررنگ"))) {
             return "bold";
         }
-        if ((__swsubj63 === ("strong")) || (__swsubj63 === ("قوی"))) {
+        if ((__swsubj64 === ("strong")) || (__swsubj64 === ("قوی"))) {
             return "strong";
         }
-        if ((__swsubj63 === ("italic")) || (__swsubj63 === ("کج"))) {
+        if ((__swsubj64 === ("italic")) || (__swsubj64 === ("کج"))) {
             return "italic";
         }
-        if ((__swsubj63 === ("emphasis")) || (__swsubj63 === ("تاکید"))) {
+        if ((__swsubj64 === ("emphasis")) || (__swsubj64 === ("تاکید"))) {
             return "emphasis";
         }
-        if ((__swsubj63 === ("cite")) || (__swsubj63 === ("نام اثر"))) {
+        if ((__swsubj64 === ("cite")) || (__swsubj64 === ("نام اثر"))) {
             return "cite";
         }
-        if ((__swsubj63 === ("variable")) || (__swsubj63 === ("متغیر"))) {
+        if ((__swsubj64 === ("variable")) || (__swsubj64 === ("متغیر"))) {
             return "variable";
         }
-        if ((__swsubj63 === ("definition")) || (__swsubj63 === ("تعریف"))) {
+        if ((__swsubj64 === ("definition")) || (__swsubj64 === ("تعریف"))) {
             return "definition";
         }
-        if ((__swsubj63 === ("code")) || (__swsubj63 === ("کد"))) {
+        if ((__swsubj64 === ("code")) || (__swsubj64 === ("کد"))) {
             return "code";
         }
-        if ((__swsubj63 === ("keyboard")) || (__swsubj63 === ("صفحه کلید"))) {
+        if ((__swsubj64 === ("keyboard")) || (__swsubj64 === ("صفحه کلید"))) {
             return "keyboard";
         }
-        if ((__swsubj63 === ("sample")) || (__swsubj63 === ("نمونه خروجی"))) {
+        if ((__swsubj64 === ("sample")) || (__swsubj64 === ("نمونه خروجی"))) {
             return "sample";
         }
-        if ((__swsubj63 === ("small")) || (__swsubj63 === ("ریز"))) {
+        if ((__swsubj64 === ("small")) || (__swsubj64 === ("ریز"))) {
             return "small";
         }
-        if ((__swsubj63 === ("subscript")) || (__swsubj63 === ("زیرنویس"))) {
+        if ((__swsubj64 === ("subscript")) || (__swsubj64 === ("زیرنویس"))) {
             return "subscript";
         }
-        if ((__swsubj63 === ("superscript")) || (__swsubj63 === ("بالانویس"))) {
+        if ((__swsubj64 === ("superscript")) || (__swsubj64 === ("بالانویس"))) {
             return "superscript";
         }
-        if ((__swsubj63 === ("mark")) || (__swsubj63 === ("highlight")) || (__swsubj63 === ("برجسته"))) {
+        if ((__swsubj64 === ("mark")) || (__swsubj64 === ("highlight")) || (__swsubj64 === ("برجسته"))) {
             return "mark";
         }
-        if ((__swsubj63 === ("deleted")) || (__swsubj63 === ("حذف شده"))) {
+        if ((__swsubj64 === ("deleted")) || (__swsubj64 === ("حذف شده"))) {
             return "deleted";
         }
-        if ((__swsubj63 === ("strikethrough")) || (__swsubj63 === ("خط خورده"))) {
+        if ((__swsubj64 === ("strikethrough")) || (__swsubj64 === ("خط خورده"))) {
             return "strikethrough";
         }
-        if ((__swsubj63 === ("inserted")) || (__swsubj63 === ("افزوده"))) {
+        if ((__swsubj64 === ("inserted")) || (__swsubj64 === ("افزوده"))) {
             return "inserted";
         }
-        if ((__swsubj63 === ("underline")) || (__swsubj63 === ("زیرخط"))) {
+        if ((__swsubj64 === ("underline")) || (__swsubj64 === ("زیرخط"))) {
             return "underline";
         }
-        if ((__swsubj63 === ("abbreviation")) || (__swsubj63 === ("کوته نوشت"))) {
+        if ((__swsubj64 === ("abbreviation")) || (__swsubj64 === ("کوته نوشت"))) {
             return "abbreviation";
         }
-        if ((__swsubj63 === ("isolate")) || (__swsubj63 === ("جداساز جهت"))) {
+        if ((__swsubj64 === ("isolate")) || (__swsubj64 === ("جداساز جهت"))) {
             return "isolate";
         }
-        if ((__swsubj63 === ("direction override")) || (__swsubj63 === ("جهت اجباری"))) {
+        if ((__swsubj64 === ("direction override")) || (__swsubj64 === ("جهت اجباری"))) {
             return "direction override";
         }
-        if ((__swsubj63 === ("data")) || (__swsubj63 === ("داده"))) {
+        if ((__swsubj64 === ("data")) || (__swsubj64 === ("داده"))) {
             return "data";
         }
-        if ((__swsubj63 === ("time")) || (__swsubj63 === ("زمان"))) {
+        if ((__swsubj64 === ("time")) || (__swsubj64 === ("زمان"))) {
             return "time";
         }
-        if ((__swsubj63 === ("output")) || (__swsubj63 === ("خروجی"))) {
+        if ((__swsubj64 === ("output")) || (__swsubj64 === ("خروجی"))) {
             return "output";
         }
-        if ((__swsubj63 === ("quote")) || (__swsubj63 === ("نقل قول"))) {
+        if ((__swsubj64 === ("quote")) || (__swsubj64 === ("نقل قول"))) {
             return "quote";
         }
-        if ((__swsubj63 === ("link")) || (__swsubj63 === ("پیوند"))) {
+        if ((__swsubj64 === ("link")) || (__swsubj64 === ("پیوند"))) {
             return "link";
         }
-        if ((__swsubj63 === ("label")) || (__swsubj63 === ("برچسب"))) {
+        if ((__swsubj64 === ("label")) || (__swsubj64 === ("برچسب"))) {
             return "label";
         }
-        if ((__swsubj63 === ("break")) || (__swsubj63 === ("شکست"))) {
+        if ((__swsubj64 === ("break")) || (__swsubj64 === ("شکست"))) {
             return "break";
         }
-        if ((__swsubj63 === ("word break")) || (__swsubj63 === ("شکست واژه"))) {
+        if ((__swsubj64 === ("word break")) || (__swsubj64 === ("شکست واژه"))) {
             return "word break";
         }
-        if ((__swsubj63 === ("button")) || (__swsubj63 === ("دکمه"))) {
+        if ((__swsubj64 === ("button")) || (__swsubj64 === ("دکمه"))) {
             return "button";
         }
-        if ((__swsubj63 === ("input")) || (__swsubj63 === ("ورودی"))) {
+        if ((__swsubj64 === ("input")) || (__swsubj64 === ("ورودی"))) {
             return "input";
         }
-        if ((__swsubj63 === ("checkbox")) || (__swsubj63 === ("جعبه تیک"))) {
+        if ((__swsubj64 === ("checkbox")) || (__swsubj64 === ("جعبه تیک"))) {
             return "checkbox";
         }
-        if ((__swsubj63 === ("radio")) || (__swsubj63 === ("دکمه رادیویی"))) {
+        if ((__swsubj64 === ("radio")) || (__swsubj64 === ("دکمه رادیویی"))) {
             return "radio";
         }
-        if ((__swsubj63 === ("text area")) || (__swsubj63 === ("متن بلند"))) {
+        if ((__swsubj64 === ("text area")) || (__swsubj64 === ("متن بلند"))) {
             return "text area";
         }
-        if ((__swsubj63 === ("textarea input"))) {
+        if ((__swsubj64 === ("textarea input"))) {
             return "textarea input";
         }
-        if ((__swsubj63 === ("select")) || (__swsubj63 === ("dropdown")) || (__swsubj63 === ("انتخاب"))) {
+        if ((__swsubj64 === ("select")) || (__swsubj64 === ("dropdown")) || (__swsubj64 === ("انتخاب"))) {
             return "select";
         }
-        if ((__swsubj63 === ("option")) || (__swsubj63 === ("گزینه"))) {
+        if ((__swsubj64 === ("option")) || (__swsubj64 === ("گزینه"))) {
             return "option";
         }
-        if ((__swsubj63 === ("option group")) || (__swsubj63 === ("گروه گزینه"))) {
+        if ((__swsubj64 === ("option group")) || (__swsubj64 === ("گروه گزینه"))) {
             return "option group";
         }
-        if ((__swsubj63 === ("data list")) || (__swsubj63 === ("فهرست پیشنهاد"))) {
+        if ((__swsubj64 === ("data list")) || (__swsubj64 === ("فهرست پیشنهاد"))) {
             return "data list";
         }
-        if ((__swsubj63 === ("image")) || (__swsubj63 === ("تصویر"))) {
+        if ((__swsubj64 === ("image")) || (__swsubj64 === ("تصویر"))) {
             return "image";
         }
-        if ((__swsubj63 === ("picture")) || (__swsubj63 === ("عکس"))) {
+        if ((__swsubj64 === ("picture")) || (__swsubj64 === ("عکس"))) {
             return "picture";
         }
-        if ((__swsubj63 === ("image map")) || (__swsubj63 === ("نقشه تصویر"))) {
+        if ((__swsubj64 === ("image map")) || (__swsubj64 === ("نقشه تصویر"))) {
             return "image map";
         }
-        if ((__swsubj63 === ("area")) || (__swsubj63 === ("ناحیه"))) {
+        if ((__swsubj64 === ("area")) || (__swsubj64 === ("ناحیه"))) {
             return "area";
         }
-        if ((__swsubj63 === ("summary")) || (__swsubj63 === ("خلاصه"))) {
+        if ((__swsubj64 === ("summary")) || (__swsubj64 === ("خلاصه"))) {
             return "summary";
         }
-        if ((__swsubj63 === ("details")) || (__swsubj63 === ("جزئیات"))) {
+        if ((__swsubj64 === ("details")) || (__swsubj64 === ("جزئیات"))) {
             return "details";
         }
-        if ((__swsubj63 === ("dialog")) || (__swsubj63 === ("پنجره گفتگو"))) {
+        if ((__swsubj64 === ("dialog")) || (__swsubj64 === ("پنجره گفتگو"))) {
             return "dialog";
         }
-        if ((__swsubj63 === ("form")) || (__swsubj63 === ("فرم"))) {
+        if ((__swsubj64 === ("form")) || (__swsubj64 === ("فرم"))) {
             return "form";
         }
-        if ((__swsubj63 === ("field set")) || (__swsubj63 === ("گروه فیلد"))) {
+        if ((__swsubj64 === ("field set")) || (__swsubj64 === ("گروه فیلد"))) {
             return "field set";
         }
-        if ((__swsubj63 === ("legend")) || (__swsubj63 === ("عنوان گروه"))) {
+        if ((__swsubj64 === ("legend")) || (__swsubj64 === ("عنوان گروه"))) {
             return "legend";
         }
-        if ((__swsubj63 === ("item")) || (__swsubj63 === ("مورد"))) {
+        if ((__swsubj64 === ("item")) || (__swsubj64 === ("مورد"))) {
             return "item";
         }
-        if ((__swsubj63 === ("list")) || (__swsubj63 === ("فهرست"))) {
+        if ((__swsubj64 === ("list")) || (__swsubj64 === ("فهرست"))) {
             return "list";
         }
-        if ((__swsubj63 === ("menu")) || (__swsubj63 === ("منو"))) {
+        if ((__swsubj64 === ("menu")) || (__swsubj64 === ("منو"))) {
             return "menu";
         }
-        if ((__swsubj63 === ("ordered list")) || (__swsubj63 === ("numbered list")) || (__swsubj63 === ("فهرست شماره دار"))) {
+        if ((__swsubj64 === ("ordered list")) || (__swsubj64 === ("numbered list")) || (__swsubj64 === ("فهرست شماره دار"))) {
             return "ordered list";
         }
-        if ((__swsubj63 === ("description list")) || (__swsubj63 === ("فهرست تعریف"))) {
+        if ((__swsubj64 === ("description list")) || (__swsubj64 === ("فهرست تعریف"))) {
             return "description list";
         }
-        if ((__swsubj63 === ("term")) || (__swsubj63 === ("واژه"))) {
+        if ((__swsubj64 === ("term")) || (__swsubj64 === ("واژه"))) {
             return "term";
         }
-        if ((__swsubj63 === ("term in box"))) {
+        if ((__swsubj64 === ("term in box"))) {
             return "term in box";
         }
-        if ((__swsubj63 === ("description")) || (__swsubj63 === ("شرح"))) {
+        if ((__swsubj64 === ("description")) || (__swsubj64 === ("شرح"))) {
             return "description";
         }
-        if ((__swsubj63 === ("description in box"))) {
+        if ((__swsubj64 === ("description in box"))) {
             return "description in box";
         }
-        if ((__swsubj63 === ("progress")) || (__swsubj63 === ("پیشرفت"))) {
+        if ((__swsubj64 === ("progress")) || (__swsubj64 === ("پیشرفت"))) {
             return "progress";
         }
-        if ((__swsubj63 === ("meter")) || (__swsubj63 === ("gauge")) || (__swsubj63 === ("سنجه"))) {
+        if ((__swsubj64 === ("meter")) || (__swsubj64 === ("gauge")) || (__swsubj64 === ("سنجه"))) {
             return "meter";
         }
-        if ((__swsubj63 === ("video")) || (__swsubj63 === ("ویدیو"))) {
+        if ((__swsubj64 === ("video")) || (__swsubj64 === ("ویدیو"))) {
             return "video";
         }
-        if ((__swsubj63 === ("audio")) || (__swsubj63 === ("صدا"))) {
+        if ((__swsubj64 === ("audio")) || (__swsubj64 === ("صدا"))) {
             return "audio";
         }
-        if ((__swsubj63 === ("canvas")) || (__swsubj63 === ("بوم"))) {
+        if ((__swsubj64 === ("canvas")) || (__swsubj64 === ("بوم"))) {
             return "canvas";
         }
-        if ((__swsubj63 === ("qr code")) || (__swsubj63 === ("کد کیوآر"))) {
+        if ((__swsubj64 === ("qr code")) || (__swsubj64 === ("کد کیوآر"))) {
             return "qr code";
         }
-        if ((__swsubj63 === ("map view")) || (__swsubj63 === ("نمای نقشه"))) {
+        if ((__swsubj64 === ("map view")) || (__swsubj64 === ("نمای نقشه"))) {
             return "map view";
         }
-        if ((__swsubj63 === ("map marker")) || (__swsubj63 === ("نشانگر نقشه"))) {
+        if ((__swsubj64 === ("map marker")) || (__swsubj64 === ("نشانگر نقشه"))) {
             return "map marker";
         }
-        if ((__swsubj63 === ("map line")) || (__swsubj63 === ("خط نقشه"))) {
+        if ((__swsubj64 === ("map line")) || (__swsubj64 === ("خط نقشه"))) {
             return "map line";
         }
-        if ((__swsubj63 === ("map polygon")) || (__swsubj63 === ("چندضلعی نقشه"))) {
+        if ((__swsubj64 === ("map polygon")) || (__swsubj64 === ("چندضلعی نقشه"))) {
             return "map polygon";
         }
-        if ((__swsubj63 === ("source")) || (__swsubj63 === ("منبع"))) {
+        if ((__swsubj64 === ("source")) || (__swsubj64 === ("منبع"))) {
             return "source";
         }
-        if ((__swsubj63 === ("track")) || (__swsubj63 === ("شیار"))) {
+        if ((__swsubj64 === ("track")) || (__swsubj64 === ("شیار"))) {
             return "track";
         }
-        if ((__swsubj63 === ("table")) || (__swsubj63 === ("جدول"))) {
+        if ((__swsubj64 === ("table")) || (__swsubj64 === ("جدول"))) {
             return "table";
         }
-        if ((__swsubj63 === ("caption")) || (__swsubj63 === ("عنوان جدول"))) {
+        if ((__swsubj64 === ("caption")) || (__swsubj64 === ("عنوان جدول"))) {
             return "caption";
         }
-        if ((__swsubj63 === ("table header"))) {
+        if ((__swsubj64 === ("table header"))) {
             return "table header";
         }
-        if ((__swsubj63 === ("table body"))) {
+        if ((__swsubj64 === ("table body"))) {
             return "table body";
         }
-        if ((__swsubj63 === ("table footer"))) {
+        if ((__swsubj64 === ("table footer"))) {
             return "table footer";
         }
-        if ((__swsubj63 === ("row")) || (__swsubj63 === ("ردیف"))) {
+        if ((__swsubj64 === ("row")) || (__swsubj64 === ("ردیف"))) {
             return "row";
         }
-        if ((__swsubj63 === ("column")) || (__swsubj63 === ("cell")) || (__swsubj63 === ("ستون")) || (__swsubj63 === ("سلول"))) {
+        if ((__swsubj64 === ("column")) || (__swsubj64 === ("cell")) || (__swsubj64 === ("ستون")) || (__swsubj64 === ("سلول"))) {
             return "column";
         }
-        if ((__swsubj63 === ("header column"))) {
+        if ((__swsubj64 === ("header column"))) {
             return "header column";
         }
-        if ((__swsubj63 === ("heading column"))) {
+        if ((__swsubj64 === ("heading column"))) {
             return "heading column";
         }
-        if ((__swsubj63 === ("column group")) || (__swsubj63 === ("گروه ستون"))) {
+        if ((__swsubj64 === ("column group")) || (__swsubj64 === ("گروه ستون"))) {
             return "column group";
         }
-        if ((__swsubj63 === ("column definition")) || (__swsubj63 === ("تعریف ستون"))) {
+        if ((__swsubj64 === ("column definition")) || (__swsubj64 === ("تعریف ستون"))) {
             return "column definition";
         }
-        if ((__swsubj63 === ("header")) || (__swsubj63 === ("سرصفحه"))) {
+        if ((__swsubj64 === ("header")) || (__swsubj64 === ("سرصفحه"))) {
             return "header";
         }
-        if ((__swsubj63 === ("footer")) || (__swsubj63 === ("پاورقی"))) {
+        if ((__swsubj64 === ("footer")) || (__swsubj64 === ("پاورقی"))) {
             return "footer";
         }
-        if ((__swsubj63 === ("main")) || (__swsubj63 === ("اصلی"))) {
+        if ((__swsubj64 === ("main")) || (__swsubj64 === ("اصلی"))) {
             return "main";
         }
-        if ((__swsubj63 === ("nav")) || (__swsubj63 === ("ناوبری"))) {
+        if ((__swsubj64 === ("nav")) || (__swsubj64 === ("ناوبری"))) {
             return "nav";
         }
-        if ((__swsubj63 === ("section")) || (__swsubj63 === ("بخش"))) {
+        if ((__swsubj64 === ("section")) || (__swsubj64 === ("بخش"))) {
             return "section";
         }
-        if ((__swsubj63 === ("article")) || (__swsubj63 === ("مقاله"))) {
+        if ((__swsubj64 === ("article")) || (__swsubj64 === ("مقاله"))) {
             return "article";
         }
-        if ((__swsubj63 === ("aside")) || (__swsubj63 === ("sidebar")) || (__swsubj63 === ("کناری"))) {
+        if ((__swsubj64 === ("aside")) || (__swsubj64 === ("sidebar")) || (__swsubj64 === ("کناری"))) {
             return "aside";
         }
-        if ((__swsubj63 === ("search")) || (__swsubj63 === ("جستجو"))) {
+        if ((__swsubj64 === ("search")) || (__swsubj64 === ("جستجو"))) {
             return "search";
         }
-        if ((__swsubj63 === ("address")) || (__swsubj63 === ("آدرس"))) {
+        if ((__swsubj64 === ("address")) || (__swsubj64 === ("آدرس"))) {
             return "address";
         }
-        if ((__swsubj63 === ("heading group")) || (__swsubj63 === ("گروه سرتیتر"))) {
+        if ((__swsubj64 === ("heading group")) || (__swsubj64 === ("گروه سرتیتر"))) {
             return "heading group";
         }
-        if ((__swsubj63 === ("block quote")) || (__swsubj63 === ("نقل قول بلند"))) {
+        if ((__swsubj64 === ("block quote")) || (__swsubj64 === ("نقل قول بلند"))) {
             return "block quote";
         }
-        if ((__swsubj63 === ("preformatted")) || (__swsubj63 === ("پیش قالب"))) {
+        if ((__swsubj64 === ("preformatted")) || (__swsubj64 === ("پیش قالب"))) {
             return "preformatted";
         }
-        if ((__swsubj63 === ("figure")) || (__swsubj63 === ("شکل"))) {
+        if ((__swsubj64 === ("figure")) || (__swsubj64 === ("شکل"))) {
             return "figure";
         }
-        if ((__swsubj63 === ("figure caption")) || (__swsubj63 === ("زیرنویس شکل"))) {
+        if ((__swsubj64 === ("figure caption")) || (__swsubj64 === ("زیرنویس شکل"))) {
             return "figure caption";
         }
-        if ((__swsubj63 === ("line")) || (__swsubj63 === ("خط"))) {
+        if ((__swsubj64 === ("line")) || (__swsubj64 === ("خط"))) {
             return "line";
         }
-        if ((__swsubj63 === ("ruby")) || (__swsubj63 === ("آوانما")) || (__swsubj63 === ("روبی"))) {
+        if ((__swsubj64 === ("ruby")) || (__swsubj64 === ("آوانما")) || (__swsubj64 === ("روبی"))) {
             return "ruby";
         }
-        if ((__swsubj63 === ("ruby text")) || (__swsubj63 === ("متن آوانما")) || (__swsubj63 === ("متن روبی"))) {
+        if ((__swsubj64 === ("ruby text")) || (__swsubj64 === ("متن آوانما")) || (__swsubj64 === ("متن روبی"))) {
             return "ruby text";
         }
-        if ((__swsubj63 === ("ruby parenthesis")) || (__swsubj63 === ("پرانتز آوانما")) || (__swsubj63 === ("پرانتز روبی"))) {
+        if ((__swsubj64 === ("ruby parenthesis")) || (__swsubj64 === ("پرانتز آوانما")) || (__swsubj64 === ("پرانتز روبی"))) {
             return "ruby parenthesis";
         }
-        if ((__swsubj63 === ("web view")) || (__swsubj63 === ("نمایش وب"))) {
+        if ((__swsubj64 === ("web view")) || (__swsubj64 === ("نمایش وب"))) {
             return "iframe";
         }
-        if ((__swsubj63 === ("embed")) || (__swsubj63 === ("جاسازی"))) {
+        if ((__swsubj64 === ("embed")) || (__swsubj64 === ("جاسازی"))) {
             return "embed";
         }
-        if ((__swsubj63 === ("object")) || (__swsubj63 === ("شیء"))) {
+        if ((__swsubj64 === ("object")) || (__swsubj64 === ("شیء"))) {
             return "object";
         }
-        if ((__swsubj63 === ("svg")) || (__swsubj63 === ("اس وی جی"))) {
+        if ((__swsubj64 === ("svg")) || (__swsubj64 === ("اس وی جی"))) {
             return "svg";
         }
-        if ((__swsubj63 === ("math")) || (__swsubj63 === ("ریاضی"))) {
+        if ((__swsubj64 === ("math")) || (__swsubj64 === ("ریاضی"))) {
             return "math";
         }
-        if ((__swsubj63 === ("slot")) || (__swsubj63 === ("جایگاه"))) {
+        if ((__swsubj64 === ("slot")) || (__swsubj64 === ("جایگاه"))) {
             return "slot";
         }
-        if ((__swsubj63 === ("template")) || (__swsubj63 === ("قالب"))) {
+        if ((__swsubj64 === ("template")) || (__swsubj64 === ("قالب"))) {
             return "template";
         }
-        if ((__swsubj63 === ("noscript")) || (__swsubj63 === ("no script")) || (__swsubj63 === ("بدون اسکریپت"))) {
+        if ((__swsubj64 === ("noscript")) || (__swsubj64 === ("no script")) || (__swsubj64 === ("بدون اسکریپت"))) {
             return "noscript";
         }
-        if ((__swsubj63 === ("script")) || (__swsubj63 === ("اسکریپت سفارشی"))) {
+        if ((__swsubj64 === ("script")) || (__swsubj64 === ("اسکریپت سفارشی"))) {
             return "script";
         }
-        if ((__swsubj63 === ("style")) || (__swsubj63 === ("style tag")) || (__swsubj63 === ("ظاهر سفارشی")) || (__swsubj63 === ("سبک"))) {
+        if ((__swsubj64 === ("style")) || (__swsubj64 === ("style tag")) || (__swsubj64 === ("ظاهر سفارشی")) || (__swsubj64 === ("سبک"))) {
             return "style";
         }
-        if ((__swsubj63 === ("global")) || (__swsubj63 === ("global style")) || (__swsubj63 === ("سراسری"))) {
+        if ((__swsubj64 === ("global")) || (__swsubj64 === ("global style")) || (__swsubj64 === ("سراسری"))) {
             return "global";
         }
-        if ((__swsubj63 === ("media")) || (__swsubj63 === ("رسانه"))) {
+        if ((__swsubj64 === ("media")) || (__swsubj64 === ("رسانه"))) {
             return "media";
         }
-        if ((__swsubj63 === ("font")) || (__swsubj63 === ("قلم"))) {
+        if ((__swsubj64 === ("font")) || (__swsubj64 === ("قلم"))) {
             return "font";
         }
-        if ((__swsubj63 === ("meta")) || (__swsubj63 === ("متا"))) {
+        if ((__swsubj64 === ("meta")) || (__swsubj64 === ("متا"))) {
             return "meta";
         }
-        if ((__swsubj63 === ("base")) || (__swsubj63 === ("پایه نشانی"))) {
+        if ((__swsubj64 === ("base")) || (__swsubj64 === ("پایه نشانی"))) {
             return "base";
         }
-        if ((__swsubj63 === ("head link")) || (__swsubj63 === ("پیوند سر"))) {
+        if ((__swsubj64 === ("head link")) || (__swsubj64 === ("پیوند سر"))) {
             return "head link";
         }
     }
@@ -353970,174 +354093,174 @@ function ui__kind_key(n) {
 13
 ui__kind_hint5695
 function ui__kind_hint(n) {
-    __swend64: {
-        let __swsubj64 = n;
-        if ((__swsubj64 === ("div"))) {
+    __swend65: {
+        let __swsubj65 = n;
+        if ((__swsubj65 === ("div"))) {
             return "box (جعبه)";
         }
-        if ((__swsubj64 === ("h1"))) {
+        if ((__swsubj65 === ("h1"))) {
             return "heading (سرتیتر)";
         }
-        if ((__swsubj64 === ("h2"))) {
+        if ((__swsubj65 === ("h2"))) {
             return "heading (سرتیتر) with level 2";
         }
-        if ((__swsubj64 === ("h3"))) {
+        if ((__swsubj65 === ("h3"))) {
             return "heading (سرتیتر) with level 3";
         }
-        if ((__swsubj64 === ("h4"))) {
+        if ((__swsubj65 === ("h4"))) {
             return "heading (سرتیتر) with level 4";
         }
-        if ((__swsubj64 === ("h5"))) {
+        if ((__swsubj65 === ("h5"))) {
             return "heading (سرتیتر) with level 5";
         }
-        if ((__swsubj64 === ("h6"))) {
+        if ((__swsubj65 === ("h6"))) {
             return "heading (سرتیتر) with level 6";
         }
-        if ((__swsubj64 === ("p"))) {
+        if ((__swsubj65 === ("p"))) {
             return "paragraph (پاراگراف)";
         }
-        if ((__swsubj64 === ("body")) || (__swsubj64 === ("html"))) {
+        if ((__swsubj65 === ("body")) || (__swsubj65 === ("html"))) {
             return "page (صفحه)";
         }
-        if ((__swsubj64 === ("a"))) {
+        if ((__swsubj65 === ("a"))) {
             return "link (پیوند)";
         }
-        if ((__swsubj64 === ("b"))) {
+        if ((__swsubj65 === ("b"))) {
             return "bold (پررنگ)";
         }
-        if ((__swsubj64 === ("i"))) {
+        if ((__swsubj65 === ("i"))) {
             return "italic (کج)";
         }
-        if ((__swsubj64 === ("em"))) {
+        if ((__swsubj65 === ("em"))) {
             return "emphasis (تاکید)";
         }
-        if ((__swsubj64 === ("u"))) {
+        if ((__swsubj65 === ("u"))) {
             return "underline (زیرخط)";
         }
-        if ((__swsubj64 === ("s"))) {
+        if ((__swsubj65 === ("s"))) {
             return "strikethrough (خط خورده)";
         }
-        if ((__swsubj64 === ("q"))) {
+        if ((__swsubj65 === ("q"))) {
             return "quote (نقل قول)";
         }
-        if ((__swsubj64 === ("abbr"))) {
+        if ((__swsubj65 === ("abbr"))) {
             return "abbreviation (کوته‌نوشت)";
         }
-        if ((__swsubj64 === ("bdi"))) {
+        if ((__swsubj65 === ("bdi"))) {
             return "isolate (جداساز جهت)";
         }
-        if ((__swsubj64 === ("bdo"))) {
+        if ((__swsubj65 === ("bdo"))) {
             return "direction override (جهت اجباری)";
         }
-        if ((__swsubj64 === ("del"))) {
+        if ((__swsubj65 === ("del"))) {
             return "deleted (حذف شده)";
         }
-        if ((__swsubj64 === ("ins"))) {
+        if ((__swsubj65 === ("ins"))) {
             return "inserted (افزوده)";
         }
-        if ((__swsubj64 === ("dfn"))) {
+        if ((__swsubj65 === ("dfn"))) {
             return "definition (تعریف)";
         }
-        if ((__swsubj64 === ("var"))) {
+        if ((__swsubj65 === ("var"))) {
             return "variable (متغیر)";
         }
-        if ((__swsubj64 === ("kbd"))) {
+        if ((__swsubj65 === ("kbd"))) {
             return "keyboard (صفحه کلید)";
         }
-        if ((__swsubj64 === ("samp"))) {
+        if ((__swsubj65 === ("samp"))) {
             return "sample (نمونه خروجی)";
         }
-        if ((__swsubj64 === ("sub"))) {
+        if ((__swsubj65 === ("sub"))) {
             return "subscript (زیرنویس)";
         }
-        if ((__swsubj64 === ("sup"))) {
+        if ((__swsubj65 === ("sup"))) {
             return "superscript (بالانویس)";
         }
-        if ((__swsubj64 === ("br"))) {
+        if ((__swsubj65 === ("br"))) {
             return "break (شکست)";
         }
-        if ((__swsubj64 === ("wbr"))) {
+        if ((__swsubj65 === ("wbr"))) {
             return "word break (شکست واژه)";
         }
-        if ((__swsubj64 === ("hr"))) {
+        if ((__swsubj65 === ("hr"))) {
             return "line (خط)";
         }
-        if ((__swsubj64 === ("img"))) {
+        if ((__swsubj65 === ("img"))) {
             return "image (تصویر)";
         }
-        if ((__swsubj64 === ("map"))) {
+        if ((__swsubj65 === ("map"))) {
             return "image map (نقشه تصویر)";
         }
-        if ((__swsubj64 === ("ul"))) {
+        if ((__swsubj65 === ("ul"))) {
             return "list (فهرست)";
         }
-        if ((__swsubj64 === ("ol"))) {
+        if ((__swsubj65 === ("ol"))) {
             return "ordered list (فهرست شماره‌دار)";
         }
-        if ((__swsubj64 === ("li"))) {
+        if ((__swsubj65 === ("li"))) {
             return "item (مورد)";
         }
-        if ((__swsubj64 === ("dl"))) {
+        if ((__swsubj65 === ("dl"))) {
             return "description list (فهرست تعریف)";
         }
-        if ((__swsubj64 === ("dt"))) {
+        if ((__swsubj65 === ("dt"))) {
             return "term (واژه)";
         }
-        if ((__swsubj64 === ("dd"))) {
+        if ((__swsubj65 === ("dd"))) {
             return "description (شرح)";
         }
-        if ((__swsubj64 === ("pre"))) {
+        if ((__swsubj65 === ("pre"))) {
             return "preformatted (پیش‌قالب)";
         }
-        if ((__swsubj64 === ("blockquote"))) {
+        if ((__swsubj65 === ("blockquote"))) {
             return "block quote (نقل قول بلند)";
         }
-        if ((__swsubj64 === ("figcaption"))) {
+        if ((__swsubj65 === ("figcaption"))) {
             return "figure caption (زیرنویس شکل)";
         }
-        if ((__swsubj64 === ("hgroup"))) {
+        if ((__swsubj65 === ("hgroup"))) {
             return "heading group (گروه سرتیتر)";
         }
-        if ((__swsubj64 === ("fieldset"))) {
+        if ((__swsubj65 === ("fieldset"))) {
             return "field set (گروه فیلد)";
         }
-        if ((__swsubj64 === ("optgroup"))) {
+        if ((__swsubj65 === ("optgroup"))) {
             return "option group (گروه گزینه)";
         }
-        if ((__swsubj64 === ("datalist"))) {
+        if ((__swsubj65 === ("datalist"))) {
             return "data list (فهرست پیشنهاد)";
         }
-        if ((__swsubj64 === ("textarea"))) {
+        if ((__swsubj65 === ("textarea"))) {
             return "input (ورودی) with type textarea";
         }
-        if ((__swsubj64 === ("tr"))) {
+        if ((__swsubj65 === ("tr"))) {
             return "row (ردیف)";
         }
-        if ((__swsubj64 === ("td"))) {
+        if ((__swsubj65 === ("td"))) {
             return "column (ستون)";
         }
-        if ((__swsubj64 === ("th"))) {
+        if ((__swsubj65 === ("th"))) {
             return "header column";
         }
-        if ((__swsubj64 === ("thead"))) {
+        if ((__swsubj65 === ("thead"))) {
             return "table header";
         }
-        if ((__swsubj64 === ("tbody"))) {
+        if ((__swsubj65 === ("tbody"))) {
             return "table body";
         }
-        if ((__swsubj64 === ("tfoot"))) {
+        if ((__swsubj65 === ("tfoot"))) {
             return "table footer";
         }
-        if ((__swsubj64 === ("col"))) {
+        if ((__swsubj65 === ("col"))) {
             return "column definition (تعریف ستون)";
         }
-        if ((__swsubj64 === ("colgroup"))) {
+        if ((__swsubj65 === ("colgroup"))) {
             return "column group (گروه ستون)";
         }
-        if ((__swsubj64 === ("rt"))) {
+        if ((__swsubj65 === ("rt"))) {
             return "ruby text (متن آوانما)";
         }
-        if ((__swsubj64 === ("rp"))) {
+        if ((__swsubj65 === ("rp"))) {
             return "ruby parenthesis (پرانتز آوانما)";
         }
     }
@@ -354164,91 +354287,91 @@ function ui__kind_report(n) {
 ui__kind_class3616
 function ui__kind_class(n, inl) {
     inl[0] = false;
-    __swend65: {
-        let __swsubj65 = n;
-        if ((__swsubj65 === ("#text"))) {
+    __swend66: {
+        let __swsubj66 = n;
+        if ((__swsubj66 === ("#text"))) {
             return ui__K_TEXT;
         }
-        if ((__swsubj65 === ("page"))) {
+        if ((__swsubj66 === ("page"))) {
             return ui__K_PAGE;
         }
-        if ((__swsubj65 === ("span")) || (__swsubj65 === ("bold")) || (__swsubj65 === ("strong")) || (__swsubj65 === ("italic")) || (__swsubj65 === ("emphasis")) || (__swsubj65 === ("cite")) || (__swsubj65 === ("variable")) || (__swsubj65 === ("definition")) || (__swsubj65 === ("code")) || (__swsubj65 === ("keyboard")) || (__swsubj65 === ("sample")) || (__swsubj65 === ("small")) || (__swsubj65 === ("subscript")) || (__swsubj65 === ("superscript")) || (__swsubj65 === ("mark")) || (__swsubj65 === ("deleted")) || (__swsubj65 === ("strikethrough")) || (__swsubj65 === ("inserted")) || (__swsubj65 === ("underline")) || (__swsubj65 === ("abbreviation")) || (__swsubj65 === ("isolate")) || (__swsubj65 === ("direction override")) || (__swsubj65 === ("data")) || (__swsubj65 === ("time")) || (__swsubj65 === ("output")) || (__swsubj65 === ("quote"))) {
+        if ((__swsubj66 === ("span")) || (__swsubj66 === ("bold")) || (__swsubj66 === ("strong")) || (__swsubj66 === ("italic")) || (__swsubj66 === ("emphasis")) || (__swsubj66 === ("cite")) || (__swsubj66 === ("variable")) || (__swsubj66 === ("definition")) || (__swsubj66 === ("code")) || (__swsubj66 === ("keyboard")) || (__swsubj66 === ("sample")) || (__swsubj66 === ("small")) || (__swsubj66 === ("subscript")) || (__swsubj66 === ("superscript")) || (__swsubj66 === ("mark")) || (__swsubj66 === ("deleted")) || (__swsubj66 === ("strikethrough")) || (__swsubj66 === ("inserted")) || (__swsubj66 === ("underline")) || (__swsubj66 === ("abbreviation")) || (__swsubj66 === ("isolate")) || (__swsubj66 === ("direction override")) || (__swsubj66 === ("data")) || (__swsubj66 === ("time")) || (__swsubj66 === ("output")) || (__swsubj66 === ("quote"))) {
             inl[0] = true;
             return ui__K_INLINE;
         }
-        if ((__swsubj65 === ("link"))) {
+        if ((__swsubj66 === ("link"))) {
             inl[0] = true;
             return ui__K_LINK;
         }
-        if ((__swsubj65 === ("label"))) {
+        if ((__swsubj66 === ("label"))) {
             inl[0] = true;
             return ui__K_LABEL;
         }
-        if ((__swsubj65 === ("break")) || (__swsubj65 === ("word break"))) {
+        if ((__swsubj66 === ("break")) || (__swsubj66 === ("word break"))) {
             inl[0] = true;
             return ui__K_BR;
         }
-        if ((__swsubj65 === ("button"))) {
+        if ((__swsubj66 === ("button"))) {
             return ui__K_BUTTON;
         }
-        if ((__swsubj65 === ("input")) || (__swsubj65 === ("checkbox")) || (__swsubj65 === ("radio"))) {
+        if ((__swsubj66 === ("input")) || (__swsubj66 === ("checkbox")) || (__swsubj66 === ("radio"))) {
             return ui__K_INPUT;
         }
-        if ((__swsubj65 === ("text area")) || (__swsubj65 === ("textarea input"))) {
+        if ((__swsubj66 === ("text area")) || (__swsubj66 === ("textarea input"))) {
             return ui__K_TEXTAREA;
         }
-        if ((__swsubj65 === ("select"))) {
+        if ((__swsubj66 === ("select"))) {
             return ui__K_SELECT;
         }
-        if ((__swsubj65 === ("option"))) {
+        if ((__swsubj66 === ("option"))) {
             return ui__K_OPTION;
         }
-        if ((__swsubj65 === ("option group"))) {
+        if ((__swsubj66 === ("option group"))) {
             return ui__K_OPTGROUP;
         }
-        if ((__swsubj65 === ("image")) || (__swsubj65 === ("picture"))) {
+        if ((__swsubj66 === ("image")) || (__swsubj66 === ("picture"))) {
             return ui__K_IMAGE;
         }
-        if ((__swsubj65 === ("summary"))) {
+        if ((__swsubj66 === ("summary"))) {
             return ui__K_SUMMARY;
         }
-        if ((__swsubj65 === ("details"))) {
+        if ((__swsubj66 === ("details"))) {
             return ui__K_DETAILS;
         }
-        if ((__swsubj65 === ("dialog"))) {
+        if ((__swsubj66 === ("dialog"))) {
             return ui__K_DIALOG;
         }
-        if ((__swsubj65 === ("form"))) {
+        if ((__swsubj66 === ("form"))) {
             return ui__K_FORM;
         }
-        if ((__swsubj65 === ("item"))) {
+        if ((__swsubj66 === ("item"))) {
             return ui__K_ITEM;
         }
-        if ((__swsubj65 === ("list")) || (__swsubj65 === ("menu"))) {
+        if ((__swsubj66 === ("list")) || (__swsubj66 === ("menu"))) {
             return ui__K_LIST;
         }
-        if ((__swsubj65 === ("ordered list"))) {
+        if ((__swsubj66 === ("ordered list"))) {
             return ui__K_OLIST;
         }
-        if ((__swsubj65 === ("progress"))) {
+        if ((__swsubj66 === ("progress"))) {
             return ui__K_PROGRESS;
         }
-        if ((__swsubj65 === ("meter"))) {
+        if ((__swsubj66 === ("meter"))) {
             return ui__K_METER;
         }
-        if ((__swsubj65 === ("video")) || (__swsubj65 === ("canvas")) || (__swsubj65 === ("audio"))) {
+        if ((__swsubj66 === ("video")) || (__swsubj66 === ("canvas")) || (__swsubj66 === ("audio"))) {
             return ui__K_MEDIA;
         }
-        if ((__swsubj65 === ("iframe"))) {
+        if ((__swsubj66 === ("iframe"))) {
             return ui__K_FRAME;
         }
-        if ((__swsubj65 === ("qr code"))) {
+        if ((__swsubj66 === ("qr code"))) {
             return ui__K_QR;
         }
-        if ((__swsubj65 === ("field set"))) {
+        if ((__swsubj66 === ("field set"))) {
             return ui__K_FIELDSET;
         }
-        if ((__swsubj65 === ("row"))) {
+        if ((__swsubj66 === ("row"))) {
             return ui__K_TABLE_ROW;
         }
     }
@@ -354500,9 +354623,9 @@ function ui__is_text_input(node) {
     if (k !== ui__K_INPUT) {
         return false;
     }
-    __swend66: {
-        let __swsubj66 = ui__input_type(node);
-        if ((__swsubj66 === ("checkbox")) || (__swsubj66 === ("radio")) || (__swsubj66 === ("range")) || (__swsubj66 === ("color")) || (__swsubj66 === ("submit")) || (__swsubj66 === ("reset")) || (__swsubj66 === ("button")) || (__swsubj66 === ("hidden")) || (__swsubj66 === ("image")) || (__swsubj66 === ("file"))) {
+    __swend67: {
+        let __swsubj67 = ui__input_type(node);
+        if ((__swsubj67 === ("checkbox")) || (__swsubj67 === ("radio")) || (__swsubj67 === ("range")) || (__swsubj67 === ("color")) || (__swsubj67 === ("submit")) || (__swsubj67 === ("reset")) || (__swsubj67 === ("button")) || (__swsubj67 === ("hidden")) || (__swsubj67 === ("image")) || (__swsubj67 === ("file"))) {
             return false;
         }
         if (true) {
@@ -354541,21 +354664,21 @@ function ui__style_key(node) {
         return "page";
     }
     if (nd.kind === "heading") {
-        __swend67: {
-            let __swsubj67 = ui__attr(ui__e.dom, node, "level");
-            if ((__swsubj67 === ("2"))) {
+        __swend68: {
+            let __swsubj68 = ui__attr(ui__e.dom, node, "level");
+            if ((__swsubj68 === ("2"))) {
                 return "heading 2";
             }
-            if ((__swsubj67 === ("3"))) {
+            if ((__swsubj68 === ("3"))) {
                 return "heading 3";
             }
-            if ((__swsubj67 === ("4"))) {
+            if ((__swsubj68 === ("4"))) {
                 return "heading 4";
             }
-            if ((__swsubj67 === ("5"))) {
+            if ((__swsubj68 === ("5"))) {
                 return "heading 5";
             }
-            if ((__swsubj67 === ("6"))) {
+            if ((__swsubj68 === ("6"))) {
                 return "heading 6";
             }
         }
@@ -354689,9 +354812,9 @@ function ui__qr_of(node) {
     for (let i3 = 0; i3 < 1; i3++) {
         let i4 = qrcode_Encode(text, ui__qr_level(level));
         {
-            const __msubj68 = i4;
-            if ((__msubj68.tag === 1)) {
-                let i5 = __salc_____Throws____Err__qrcode__Code_1913291378(__msubj68.value);
+            const __msubj69 = i4;
+            if ((__msubj69.tag === 1)) {
+                let i5 = __salc_____Throws____Err__qrcode__Code_1913291378(__msubj69.value);
                 let i6 = __salc_core_2eError_1781453041(i5.error);
                 i2 = __salc_core_2eError_1781453041(i6);
                 i = true;
@@ -354703,9 +354826,9 @@ function ui__qr_of(node) {
             break;
         }
         code = __salc_qrcode_2eCode_1320050466((() => {
-const __msubj69 = i4;
-if ((__msubj69.tag === 0)) {
-    let i7 = __salc_____Throws____Ok__qrcode__Code_777902743(__msubj69.value);
+const __msubj70 = i4;
+if ((__msubj70.tag === 0)) {
+    let i7 = __salc_____Throws____Ok__qrcode__Code_777902743(__msubj70.value);
     let i8 = __salc_qrcode_2eCode_1320050466(i7.value);
     return i8;
 }
@@ -354857,9 +354980,9 @@ function ui__map_path(node, map, world, out) {
         pair, undefined;
         ui__sfree(part);
     }
-    const __retv70 = count;
+    const __retv71 = count;
     parts, undefined;
-    return __retv70;
+    return __retv71;
 }
 13
 ui__map_tiles2369
@@ -355109,24 +355232,24 @@ function ui__pen_step(parts) {
     }
     let kind = 7;
     let button = 0;
-    __swend71: {
-        let __swsubj71 = parts[__sal_vi(parts, 0)];
-        if ((__swsubj71 === ("down"))) {
+    __swend72: {
+        let __swsubj72 = parts[__sal_vi(parts, 0)];
+        if ((__swsubj72 === ("down"))) {
             kind = 10;
             button = 1;
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === ("up"))) {
+        if ((__swsubj72 === ("up"))) {
             kind = 11;
             button = 1;
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === ("leave"))) {
+        if ((__swsubj72 === ("leave"))) {
             kind = 9;
-            break __swend71;
+            break __swend72;
         }
         if (true) {
-            break __swend71;
+            break __swend72;
         }
     }
     window_InjectPoints({ kind: kind, window: ui__e.win.id, x: v[0], y: v[1], width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 2, pressure: v[2], tilt__x: v[3], tilt__y: v[4], twist: v[5], hover: false, eraser: parts[__sal_vi(parts, __sal_o32(__sal_len(parts) - 1, 1))] === "eraser", inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: button, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 }, ui__pen_steps);
@@ -356732,18 +356855,18 @@ function ui__paint_frame() {
 13
 ui__button_of419
 function ui__button_of(b) {
-    __swend72: {
-        let __swsubj72 = b;
-        if ((__swsubj72 === (3))) {
+    __swend73: {
+        let __swsubj73 = b;
+        if ((__swsubj73 === (3))) {
             return 1;
         }
-        if ((__swsubj72 === (2))) {
+        if ((__swsubj73 === (2))) {
             return 2;
         }
-        if ((__swsubj72 === (4))) {
+        if ((__swsubj73 === (4))) {
             return 3;
         }
-        if ((__swsubj72 === (5))) {
+        if ((__swsubj73 === (5))) {
             return 4;
         }
         if (true) {
@@ -356777,24 +356900,24 @@ function ui__handle(ev) {
         ui__e.touch = true;
         ui__env_push();
     }
-    __swend73: {
-        let __swsubj73 = ev.kind;
-        if ((__swsubj73 === (22))) {
+    __swend74: {
+        let __swsubj74 = ev.kind;
+        if ((__swsubj74 === (22))) {
             ui__pause_hook();
             return;
         }
-        if ((__swsubj73 === (23))) {
+        if ((__swsubj74 === (23))) {
             ui__set_reduced(window_ReducedMotion());
             ui__resume_hook();
             ui__wv_forget();
             ui__e.full = true;
             return;
         }
-        if ((__swsubj73 === (25))) {
+        if ((__swsubj74 === (25))) {
             ui__memory_hook();
             return;
         }
-        if ((__swsubj73 === (26))) {
+        if ((__swsubj74 === (26))) {
             if (ui__kb_back()) {
                 return;
             }
@@ -356811,11 +356934,11 @@ function ui__handle(ev) {
             }
             return;
         }
-        if ((__swsubj73 === (24))) {
+        if ((__swsubj74 === (24))) {
             window_SetSavedState(ui__save_hook());
             return;
         }
-        if ((__swsubj73 === (27))) {
+        if ((__swsubj74 === (27))) {
             if (ev.code >= ui__MD_FIRST && ev.code <= ui__MD_LAST) {
                 ui__md_poll();
             } else if (ev.code >= ui__WV_FIRST && ev.code <= ui__WV_LAST) {
@@ -356826,7 +356949,7 @@ function ui__handle(ev) {
             return;
         }
         if (true) {
-            break __swend73;
+            break __swend74;
         }
     }
     if (ev.kind === 21) {
@@ -356837,15 +356960,15 @@ function ui__handle(ev) {
         ui__touch_event(ev);
         return;
     }
-    __swend74: {
-        let __swsubj74 = ev.kind;
-        if ((__swsubj74 === (1))) {
+    __swend75: {
+        let __swsubj75 = ev.kind;
+        if ((__swsubj75 === (1))) {
             if (!ui__close_set || ui__close_hook()) {
                 ui__e.quit = true;
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (2))) {
+        if ((__swsubj75 === (2))) {
             if (ev.width > 0 && ev.height > 0) {
                 ui__e.width = ev.width;
                 ui__e.height = ev.height;
@@ -356853,28 +356976,28 @@ function ui__handle(ev) {
                 ui__e.full = true;
                 ui__env_push();
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (3))) {
+        if ((__swsubj75 === (3))) {
             if (ev.scale > 0) {
                 ui__e.scale = ev.scale;
                 ui__e.full = true;
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (4))) {
+        if ((__swsubj75 === (4))) {
             ui__e.full = true;
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (7)) || (__swsubj74 === (8))) {
+        if ((__swsubj75 === (7)) || (__swsubj75 === (8))) {
             ui__pointer_move(ev.x, ev.y);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (28)) || (__swsubj74 === (29)) || (__swsubj74 === (30)) || (__swsubj74 === (31))) {
+        if ((__swsubj75 === (28)) || (__swsubj75 === (29)) || (__swsubj75 === (30)) || (__swsubj75 === (31))) {
             ui__dd_window(ev.kind, ev.x, ev.y, ev.text);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (9))) {
+        if ((__swsubj75 === (9))) {
             if (ev.pointer__kind === 2) {
                 ui__pen_gone();
             }
@@ -356882,45 +357005,45 @@ function ui__handle(ev) {
                 ui__fire(ui__e.hover, "mouseleave", false);
                 ui__set_hover((-1));
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (10))) {
+        if ((__swsubj75 === (10))) {
             ui__pointer_down(ev.x, ev.y, ui__button_of(ev.button), ev.clicks, ev.modifiers);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (11))) {
+        if ((__swsubj75 === (11))) {
             ui__pointer_up(ev.x, ev.y, ui__button_of(ev.button), ev.clicks, ev.modifiers);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (12))) {
+        if ((__swsubj75 === (12))) {
             ui__wheel(ev.delta__x, ev.delta__y, ev.delta__mode === 1);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (13))) {
+        if ((__swsubj75 === (13))) {
             ui__key_down(ev.key, ev.modifiers, "");
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (14))) {
+        if ((__swsubj75 === (14))) {
             ui__key_up(ev.key, ev.modifiers);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (15))) {
+        if ((__swsubj75 === (15))) {
             ui__text_input(ev.text);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (16))) {
+        if ((__swsubj75 === (16))) {
             ui__ime(ev.text, false);
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (17))) {
+        if ((__swsubj75 === (17))) {
             if (ev.code !== 0) {
                 ui__fill(ev.text, ev.code);
             } else {
                 ui__ime(ev.text, true);
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (18))) {
+        if ((__swsubj75 === (18))) {
             let dark = ev.scheme === 1;
             if (dark !== ui__e.dark) {
                 ui__e.dark = dark;
@@ -356929,22 +357052,22 @@ function ui__handle(ev) {
                 ui__e.dirty__layout = true;
                 ui__e.full = true;
             }
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (5))) {
+        if ((__swsubj75 === (5))) {
             ui__set_reduced(window_ReducedMotion());
             ui__e.states__dirty = true;
-            break __swend74;
+            break __swend75;
         }
-        if ((__swsubj74 === (19))) {
-            break __swend74;
+        if ((__swsubj75 === (19))) {
+            break __swend75;
         }
-        if ((__swsubj74 === (6))) {
+        if ((__swsubj75 === (6))) {
             ui__e.states__dirty = true;
-            break __swend74;
+            break __swend75;
         }
         if (true) {
-            break __swend74;
+            break __swend75;
         }
     }
 }
@@ -358001,17 +358124,17 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     for (let j = 0, count2 = __sal_len(olds); j < count2; j++) {
         let o = olds[__sal_vi(olds, j)];
         if (o >= __sal_len(ui__e.fid) || ui__e.fid[__sal_vi(ui__e.fid, o)] < 0 || flow_Tree_Parent(ui__e.tree, ui__e.fid[__sal_vi(ui__e.fid, o)]) !== dfid) {
-            const __retv75 = false;
+            const __retv76 = false;
             keys, undefined;
             (() => { const __ref = [made]; const __r = ui__sc_free_keys(__ref); made = __ref[0]; return __r; })();
-            return __retv75;
+            return __retv76;
         }
         let k = (() => { const __ref2 = [made]; const __r2 = ui__sc_top_key(o, __ref2); made = __ref2[0]; return __r2; })();
         if (__sal_len(k) === 0 || keys.has(k)) {
-            const __retv76 = false;
+            const __retv77 = false;
             keys, undefined;
             (() => { const __ref3 = [made]; const __r3 = ui__sc_free_keys(__ref3); made = __ref3[0]; return __r3; })();
-            return __retv76;
+            return __retv77;
         }
         keys.set(k, j);
     }
@@ -358030,53 +358153,53 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     for (let i3 = 0; i3 < __sal_len(news); i3 = ((i3 + 1) | 0)) {
         let nw = __sal_vget(news, i3);
         if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].k === ui__K_TEXT || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].k === ui__K_BR) {
-            const __retv77 = false;
-            kinds, undefined;
-            seen, undefined;
-            used, undefined;
-            pair, undefined;
-            keys, undefined;
-            (() => { const __ref4 = [made]; const __r4 = ui__sc_free_keys(__ref4); made = __ref4[0]; return __r4; })();
-            return __retv77;
-        }
-        let k = (() => { const __ref5 = [made]; const __r5 = ui__sc_top_key(nw, __ref5); made = __ref5[0]; return __r5; })();
-        if (__sal_len(k) === 0 || seen.has(k)) {
             const __retv78 = false;
             kinds, undefined;
             seen, undefined;
             used, undefined;
             pair, undefined;
             keys, undefined;
-            (() => { const __ref6 = [made]; const __r6 = ui__sc_free_keys(__ref6); made = __ref6[0]; return __r6; })();
+            (() => { const __ref4 = [made]; const __r4 = ui__sc_free_keys(__ref4); made = __ref4[0]; return __r4; })();
             return __retv78;
+        }
+        let k = (() => { const __ref5 = [made]; const __r5 = ui__sc_top_key(nw, __ref5); made = __ref5[0]; return __r5; })();
+        if (__sal_len(k) === 0 || seen.has(k)) {
+            const __retv79 = false;
+            kinds, undefined;
+            seen, undefined;
+            used, undefined;
+            pair, undefined;
+            keys, undefined;
+            (() => { const __ref6 = [made]; const __r6 = ui__sc_free_keys(__ref6); made = __ref6[0]; return __r6; })();
+            return __retv79;
         }
         seen.set(k, 1);
         let j = (-1);
         if (keys.has(k)) {
             j = __sal_mget(keys, k, 0);
             if (used[__sal_vi(used, j)] || !ui__sc_same_shape(olds[__sal_vi(olds, j)], nw)) {
-                const __retv79 = false;
-                kinds, undefined;
-                seen, undefined;
-                used, undefined;
-                pair, undefined;
-                keys, undefined;
-                (() => { const __ref7 = [made]; const __r7 = ui__sc_free_keys(__ref7); made = __ref7[0]; return __r7; })();
-                return __retv79;
-            }
-        }
-        if (j >= 0) {
-            used[__sal_vi(used, j, 1)] = true;
-        } else {
-            if (!kinds.has(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].kind)) {
                 const __retv80 = false;
                 kinds, undefined;
                 seen, undefined;
                 used, undefined;
                 pair, undefined;
                 keys, undefined;
-                (() => { const __ref8 = [made]; const __r8 = ui__sc_free_keys(__ref8); made = __ref8[0]; return __r8; })();
+                (() => { const __ref7 = [made]; const __r7 = ui__sc_free_keys(__ref7); made = __ref7[0]; return __r7; })();
                 return __retv80;
+            }
+        }
+        if (j >= 0) {
+            used[__sal_vi(used, j, 1)] = true;
+        } else {
+            if (!kinds.has(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].kind)) {
+                const __retv81 = false;
+                kinds, undefined;
+                seen, undefined;
+                used, undefined;
+                pair, undefined;
+                keys, undefined;
+                (() => { const __ref8 = [made]; const __r8 = ui__sc_free_keys(__ref8); made = __ref8[0]; return __r8; })();
+                return __retv81;
             }
             fresh = __sal_o32(fresh + 1);
         }
@@ -358222,7 +358345,7 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     }
     ui__e.dirty__layout = true;
     ui__e.full = true;
-    const __retv81 = true;
+    const __retv82 = true;
     order, undefined;
     gone, undefined;
     map, undefined;
@@ -358232,7 +358355,7 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     pair, undefined;
     keys, undefined;
     (() => { const __ref10 = [made]; const __r10 = ui__sc_free_keys(__ref10); made = __ref10[0]; return __r10; })();
-    return __retv81;
+    return __retv82;
 }
 12
 ui__sc_rerun7933
@@ -358815,52 +358938,52 @@ function ui__inject(ev0) {
 10
 ui__key_of1982
 function ui__key_of(name) {
-    __swend82: {
-        let __swsubj82 = name;
-        if ((__swsubj82 === ("Tab"))) {
+    __swend83: {
+        let __swsubj83 = name;
+        if ((__swsubj83 === ("Tab"))) {
             return 51;
         }
-        if ((__swsubj82 === ("Enter")) || (__swsubj82 === ("Return"))) {
+        if ((__swsubj83 === ("Enter")) || (__swsubj83 === ("Return"))) {
             return 50;
         }
-        if ((__swsubj82 === ("Escape")) || (__swsubj82 === ("Esc"))) {
+        if ((__swsubj83 === ("Escape")) || (__swsubj83 === ("Esc"))) {
             return 49;
         }
-        if ((__swsubj82 === ("Backspace"))) {
+        if ((__swsubj83 === ("Backspace"))) {
             return 52;
         }
-        if ((__swsubj82 === ("Delete"))) {
+        if ((__swsubj83 === ("Delete"))) {
             return 55;
         }
-        if ((__swsubj82 === ("Space")) || (__swsubj82 === (" "))) {
+        if ((__swsubj83 === ("Space")) || (__swsubj83 === (" "))) {
             return 53;
         }
-        if ((__swsubj82 === ("Left")) || (__swsubj82 === ("ArrowLeft"))) {
+        if ((__swsubj83 === ("Left")) || (__swsubj83 === ("ArrowLeft"))) {
             return 60;
         }
-        if ((__swsubj82 === ("Right")) || (__swsubj82 === ("ArrowRight"))) {
+        if ((__swsubj83 === ("Right")) || (__swsubj83 === ("ArrowRight"))) {
             return 61;
         }
-        if ((__swsubj82 === ("Up")) || (__swsubj82 === ("ArrowUp"))) {
+        if ((__swsubj83 === ("Up")) || (__swsubj83 === ("ArrowUp"))) {
             return 62;
         }
-        if ((__swsubj82 === ("Down")) || (__swsubj82 === ("ArrowDown"))) {
+        if ((__swsubj83 === ("Down")) || (__swsubj83 === ("ArrowDown"))) {
             return 63;
         }
-        if ((__swsubj82 === ("Home"))) {
+        if ((__swsubj83 === ("Home"))) {
             return 56;
         }
-        if ((__swsubj82 === ("End"))) {
+        if ((__swsubj83 === ("End"))) {
             return 57;
         }
-        if ((__swsubj82 === ("PageUp"))) {
+        if ((__swsubj83 === ("PageUp"))) {
             return 58;
         }
-        if ((__swsubj82 === ("PageDown"))) {
+        if ((__swsubj83 === ("PageDown"))) {
             return 59;
         }
         if (true) {
-            break __swend82;
+            break __swend83;
         }
     }
     if (__sal_len(name) === 1) {
@@ -358938,21 +359061,21 @@ function ui__script_line(line0) {
     let arg = ui__script_arg(line, sp);
     let parts = str_Fields(arg);
     let typed_key = "";
-    __swend83: {
-        let __swsubj83 = cmd;
-        if ((__swsubj83 === ("dragfile")) || (__swsubj83 === ("dropfile"))) {
+    __swend84: {
+        let __swsubj84 = cmd;
+        if ((__swsubj84 === ("dragfile")) || (__swsubj84 === ("dropfile"))) {
             ui__dd_script(cmd, parts);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("files"))) {
+        if ((__swsubj84 === ("files"))) {
             ui__fp_script(parts);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("click")) || (__swsubj83 === ("dblclick")) || (__swsubj83 === ("tripleclick")) || (__swsubj83 === ("hover")) || (__swsubj83 === ("press")) || (__swsubj83 === ("release"))) {
+        if ((__swsubj84 === ("click")) || (__swsubj84 === ("dblclick")) || (__swsubj84 === ("tripleclick")) || (__swsubj84 === ("hover")) || (__swsubj84 === ("press")) || (__swsubj84 === ("release"))) {
             let n = ui__selector_node(arg);
             if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                 __sal_out(["ui script: no element matches", arg].join(" "), true, false);
-                break __swend83;
+                break __swend84;
             }
             ui__reveal(n);
             let x = 0;
@@ -358970,25 +359093,25 @@ function ui__script_line(line0) {
                     ui__click_at(x, y, cmd === "dblclick" ? 2 : cmd === "tripleclick" ? 3 : 1);
                 }
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("back")) || (__swsubj83 === ("forward"))) {
+        if ((__swsubj84 === ("back")) || (__swsubj84 === ("forward"))) {
             let mb = cmd === "back" ? 4 : 5;
             ui__inject({ kind: 10, window: (-1), x: 1, y: 1, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: mb, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             ui__inject({ kind: 11, window: (-1), x: 1, y: 1, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: mb, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("move"))) {
+        if ((__swsubj84 === ("move"))) {
             if (__sal_len(parts) >= 2) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("pen"))) {
+        if ((__swsubj84 === ("pen"))) {
             ui__pen_step(parts);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("touch"))) {
+        if ((__swsubj84 === ("touch"))) {
             if (__sal_len(parts) >= 3) {
                 let x = 0;
                 let y = 0;
@@ -358999,7 +359122,7 @@ function ui__script_line(line0) {
                     let n = ui__selector_node(parts[__sal_vi(parts, 2)]);
                     if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                         __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 2)]].join(" "), true, false);
-                        break __swend83;
+                        break __swend84;
                     }
                     ui__reveal(n);
                     (() => { const __ref3 = [x]; const __ref4 = [y]; const __r2 = ui__center(n, __ref3, __ref4); x = __ref3[0]; y = __ref4[0]; return __r2; })();
@@ -359008,14 +359131,14 @@ function ui__script_line(line0) {
                 let btn = parts[__sal_vi(parts, 0)] === "move" ? 0 : 1;
                 ui__inject({ kind: kind, window: (-1), x: x, y: y, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)), pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: btn, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("pinch"))) {
+        if ((__swsubj84 === ("pinch"))) {
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                     __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 0)]].join(" "), true, false);
-                    break __swend83;
+                    break __swend84;
                 }
                 ui__reveal(n);
                 let cx = 0;
@@ -359028,49 +359151,49 @@ function ui__script_line(line0) {
                 ui__inject({ kind: 7, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("lifecycle"))) {
+        if ((__swsubj84 === ("lifecycle"))) {
             let k = arg === "pause" ? 22 : arg === "resume" ? 23 : arg === "save" ? 24 : 25;
             ui__inject({ kind: k, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("systemback"))) {
+        if ((__swsubj84 === ("systemback"))) {
             ui__inject({ kind: 26, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("insets"))) {
+        if ((__swsubj84 === ("insets"))) {
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 21, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__right: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__bottom: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__left: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), keyboard: __sal_len(parts) >= 5 ? __sal_strtod(String(parts[__sal_vi(parts, 4)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true) : 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("key"))) {
+        if ((__swsubj84 === ("key"))) {
             let mods = 0;
             let name = str_Clone(arg);
             while (__sal_bidx_in(name, name.indexOf("+")) > 0) {
                 let pre = __sal_bsub(name, 0, __sal_bidx_in(name, name.indexOf("+")));
-                __swend84: {
-                    let __swsubj84 = pre;
-                    if ((__swsubj84 === ("ctrl")) || (__swsubj84 === ("Ctrl")) || (__swsubj84 === ("control"))) {
+                __swend85: {
+                    let __swsubj85 = pre;
+                    if ((__swsubj85 === ("ctrl")) || (__swsubj85 === ("Ctrl")) || (__swsubj85 === ("control"))) {
                         mods = ((mods | window_mod_control) | 0);
-                        break __swend84;
+                        break __swend85;
                     }
-                    if ((__swsubj84 === ("shift")) || (__swsubj84 === ("Shift"))) {
+                    if ((__swsubj85 === ("shift")) || (__swsubj85 === ("Shift"))) {
                         mods = ((mods | window_mod_shift) | 0);
-                        break __swend84;
+                        break __swend85;
                     }
-                    if ((__swsubj84 === ("alt")) || (__swsubj84 === ("Alt"))) {
+                    if ((__swsubj85 === ("alt")) || (__swsubj85 === ("Alt"))) {
                         mods = ((mods | window_mod_alt) | 0);
-                        break __swend84;
+                        break __swend85;
                     }
-                    if ((__swsubj84 === ("remote")) || (__swsubj84 === ("Remote"))) {
+                    if ((__swsubj85 === ("remote")) || (__swsubj85 === ("Remote"))) {
                         mods = ((mods | window_mod_remote) | 0);
-                        break __swend84;
+                        break __swend85;
                     }
                     if (true) {
                         mods = ((mods | window_mod_super) | 0);
-                        break __swend84;
+                        break __swend85;
                     }
                 }
                 let rest = __sal_bsub(name, __sal_o32(__sal_bidx_in(name, name.indexOf("+")) + 1), __sal_o32(__sal_o32(__sal_len(name) - __sal_bidx_in(name, name.indexOf("+")), 1) - 1, 1));
@@ -359086,47 +359209,47 @@ function ui__script_line(line0) {
             ui__inject({ kind: 14, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: mods, delta__x: 0, delta__y: 0, delta__mode: 1, key: k, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             let i = name;
             typed_key = i;
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("type"))) {
+        if ((__swsubj84 === ("type"))) {
             ui__inject({ kind: 15, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("ime"))) {
+        if ((__swsubj84 === ("ime"))) {
             ui__inject({ kind: 16, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("commit"))) {
+        if ((__swsubj84 === ("commit"))) {
             ui__inject({ kind: 17, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("drag"))) {
+        if ((__swsubj84 === ("drag"))) {
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 10, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("pastefile"))) {
+        if ((__swsubj84 === ("pastefile"))) {
             ui__dd_script_paste(parts);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("dragto"))) {
+        if ((__swsubj84 === ("dragto"))) {
             ui__dd_script_drag(parts);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("sel"))) {
+        if ((__swsubj84 === ("sel"))) {
             if (ui__e.focus >= 0) {
                 let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
                 __sal_out(["sel", c.anchor, c.caret, "scroll", __sal_fmtf(math_Round(c.text__scroll)), __sal_fmtf(math_Round(c.text__scroll__y)), "pre", c.preedit].join(" "), true, false);
             } else {
                 __sal_out("sel none", true, false);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("scroll"))) {
+        if ((__swsubj84 === ("scroll"))) {
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n >= 0 && n < __sal_len(ui__e.boxes)) {
@@ -359135,27 +359258,27 @@ function ui__script_line(line0) {
                 }
                 ui__inject({ kind: 12, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), delta__mode: 0, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("resize"))) {
+        if ((__swsubj84 === ("resize"))) {
             if (__sal_len(parts) >= 2) {
                 window_Window_SetSize(ui__e.win, __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true));
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("wait"))) {
+        if ((__swsubj84 === ("wait"))) {
             window_Advance(Math.max(-2147483648, Math.min(2147483647, parseInt(String(arg).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)));
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("reduced"))) {
+        if ((__swsubj84 === ("reduced"))) {
             ui__set_reduced(arg === "on");
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("scheme"))) {
+        if ((__swsubj84 === ("scheme"))) {
             ui__inject({ kind: 18, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: arg === "dark" ? 1 : 0, timer: 0 });
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("style"))) {
+        if ((__swsubj84 === ("style"))) {
             if (__sal_len(parts) >= 2) {
                 ui__step(0);
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
@@ -359167,47 +359290,47 @@ function ui__script_line(line0) {
                     ui__sfree(shown);
                 }
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("dump"))) {
+        if ((__swsubj84 === ("dump"))) {
             let d = ui_Dump();
             __sal_out(d, false, false);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("shot"))) {
+        if ((__swsubj84 === ("shot"))) {
             ui__step(0);
             let _ok = paint_SavePNG(ui__e.canvas, arg);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("imeconfig"))) {
+        if ((__swsubj84 === ("imeconfig"))) {
             ui__step(0);
             __sal_out(["imeconfig", ((window_Window_ImeConfig(ui__e.win) & 1048575) | 0)].join(" "), true, false);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("busy"))) {
+        if ((__swsubj84 === ("busy"))) {
             ui__step(0);
             __sal_out(["busy", ui__frames_wanted() ? "yes" : "no"].join(" "), true, false);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("rect"))) {
+        if ((__swsubj84 === ("rect"))) {
             ui__step(0);
             let n = ui__selector_node(arg);
             if (n < 0 || n >= __sal_len(ui__e.boxes)) {
                 __sal_out(["ui script: no element matches", arg].join(" "), true, false);
-                break __swend83;
+                break __swend84;
             }
             let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, n)]);
             __sal_out(["rect", arg, __sal_fmtf(b.x), __sal_fmtf(b.y), __sal_fmtf(b.w), __sal_fmtf(b.h)].join(" "), true, false);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("selui"))) {
+        if ((__swsubj84 === ("selui"))) {
             ui__step(0);
             let report = ui__sh_report();
             __sal_out(report, true, false);
             mem_Free(__sal_bytes(report));
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("seltap"))) {
+        if ((__swsubj84 === ("seltap"))) {
             ui__step(0);
             let items = [];
             let btx = 0;
@@ -359228,9 +359351,9 @@ function ui__script_line(line0) {
                 __sal_out("ui script: no toolbar", true, false);
             }
             items, undefined;
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("selhandle"))) {
+        if ((__swsubj84 === ("selhandle"))) {
             ui__step(0);
             let hx = 0;
             let hy = 0;
@@ -359241,16 +359364,16 @@ function ui__script_line(line0) {
             } else {
                 __sal_out("ui script: no handle", true, false);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("hash"))) {
+        if ((__swsubj84 === ("hash"))) {
             ui__step(0);
             let sum = paint_Canvas_Hash(ui__e.canvas);
             __sal_out(["hash", sum].join(" "), true, false);
             mem_Free(__sal_bytes(sum));
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("ink"))) {
+        if ((__swsubj84 === ("ink"))) {
             if (__sal_len(parts) >= 4) {
                 ui__step(0);
                 let x0 = Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0));
@@ -359268,39 +359391,39 @@ function ui__script_line(line0) {
                 }
                 __sal_out(["ink", arg, any].join(" "), true, false);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("reveal"))) {
+        if ((__swsubj84 === ("reveal"))) {
             let n = ui__selector_node(arg);
             if (n >= 0) {
                 ui__reveal(n);
                 ui__step(0);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("focus"))) {
+        if ((__swsubj84 === ("focus"))) {
             if (ui__e.focus >= 0) {
                 let i3 = `${ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, ui__e.focus)].kind}#${ui__attr(ui__e.dom, ui__e.focus, "id")}`;
                 __sal_out(["focus", i3].join(" "), true, false);
             } else {
                 __sal_out("focus none", true, false);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("a11y"))) {
+        if ((__swsubj84 === ("a11y"))) {
             ui__step(0);
             let tree = ui_AccessDump();
             __sal_out(tree, false, false);
             ui__sfree(tree);
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("access"))) {
+        if ((__swsubj84 === ("access"))) {
             ui__step(0);
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n < 0) {
                     __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 0)]].join(" "), true, false);
-                    break __swend83;
+                    break __swend84;
                 }
                 let rest = "";
                 for (let i = 0, count3 = __sal_o32(__sal_len(parts) - 2, 1); i < count3; i++) {
@@ -359310,15 +359433,15 @@ function ui__script_line(line0) {
                 let done = ui__ax_action(ui__e.ctl[__sal_vi(ui__e.ctl, n)].uid, parts[__sal_vi(parts, 1)], rest);
                 __sal_out(["access", parts[__sal_vi(parts, 0)], parts[__sal_vi(parts, 1)], done].join(" "), true, false);
             }
-            break __swend83;
+            break __swend84;
         }
-        if ((__swsubj83 === ("quit"))) {
+        if ((__swsubj84 === ("quit"))) {
             ui__e.quit = true;
-            break __swend83;
+            break __swend84;
         }
         if (true) {
             __sal_out(["ui script: unknown step", cmd].join(" "), true, false);
-            break __swend83;
+            break __swend84;
         }
     }
     ui__step(0);
@@ -359505,12 +359628,12 @@ ui__sh_label387
 function ui__sh_label(id) {
     let fa = ui__sh_fa();
     return (() => {
-const __msubj85 = id;
-if ((__msubj85 === 0)) {
+const __msubj86 = id;
+if ((__msubj86 === 0)) {
     return fa ? "برش" : "Cut";
-} else if ((__msubj85 === 1)) {
+} else if ((__msubj86 === 1)) {
     return fa ? "رونوشت" : "Copy";
-} else if ((__msubj85 === 2)) {
+} else if ((__msubj86 === 2)) {
     return fa ? "چسباندن" : "Paste";
 } else if (true) {
     return fa ? "انتخاب همه" : "Select all";
@@ -359521,12 +359644,12 @@ if ((__msubj85 === 0)) {
 ui__sh_name262
 function ui__sh_name(id) {
     return (() => {
-const __msubj86 = id;
-if ((__msubj86 === 0)) {
+const __msubj87 = id;
+if ((__msubj87 === 0)) {
     return "cut";
-} else if ((__msubj86 === 1)) {
+} else if ((__msubj87 === 1)) {
     return "copy";
-} else if ((__msubj86 === 2)) {
+} else if ((__msubj87 === 2)) {
     return "paste";
 } else if (true) {
     return "all";
@@ -359618,29 +359741,29 @@ function ui__sh_bar_hit(px, py) {
     let bty = 0;
     let btw = 0;
     if (!(() => { const __ref = [btx]; const __ref2 = [bty]; const __ref3 = [btw]; const __ref4 = [items]; const __r = ui__sh_bar(__ref, __ref2, __ref3, __ref4); btx = __ref[0]; bty = __ref2[0]; btw = __ref3[0]; items = __ref4[0]; return __r; })()) {
-        const __retv87 = (-1);
-        items, undefined;
-        return __retv87;
-    }
-    if (px < btx || px > btx + btw || py < bty || py > bty + ui__SH_BAR) {
         const __retv88 = (-1);
         items, undefined;
         return __retv88;
+    }
+    if (px < btx || px > btx + btw || py < bty || py > bty + ui__SH_BAR) {
+        const __retv89 = (-1);
+        items, undefined;
+        return __retv89;
     }
     let cx = btx;
     for (let i = 0; i < __sal_len(items); i = ((i + 1) | 0)) {
         let id = __sal_vget(items, i);
         let w = ui__sh_width(id);
         if (px >= cx && px < cx + w) {
-            const __retv89 = id;
+            const __retv90 = id;
             items, undefined;
-            return __retv89;
+            return __retv90;
         }
         cx += w;
     }
-    const __retv90 = (-1);
+    const __retv91 = (-1);
     items, undefined;
-    return __retv90;
+    return __retv91;
 }
 9
 ui__sh_do1034
@@ -360065,114 +360188,114 @@ function ui__set_style(s, prop, v) {
         return;
     }
     style_Set(s, prop, v);
-    __swend91: {
-        let __swsubj91 = prop;
-        if ((__swsubj91 === (style_P_BACKGROUND))) {
+    __swend92: {
+        let __swsubj92 = prop;
+        if ((__swsubj92 === (style_P_BACKGROUND))) {
             (() => { const __ref = [s[0].background]; const __r2 = ui__share_background(__ref); s[0].background = __ref[0]; return __r2; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_MASK_IMAGE))) {
+        if ((__swsubj92 === (style_P_MASK_IMAGE))) {
             (() => { const __ref2 = [s[0].mask__image]; const __r3 = ui__share_background(__ref2); s[0].mask__image = __ref2[0]; return __r3; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_SHADOW))) {
+        if ((__swsubj92 === (style_P_SHADOW))) {
             (() => { const __ref3 = [s[0].shadow]; const __r4 = ui__share_shadows(__ref3); s[0].shadow = __ref3[0]; return __r4; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_TEXT_SHADOW))) {
+        if ((__swsubj92 === (style_P_TEXT_SHADOW))) {
             (() => { const __ref4 = [s[0].text__shadow]; const __r5 = ui__share_shadows(__ref4); s[0].text__shadow = __ref4[0]; return __r5; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_DROP_SHADOW))) {
+        if ((__swsubj92 === (style_P_DROP_SHADOW))) {
             (() => { const __ref5 = [s[0].drop__shadow]; const __r6 = ui__share_shadows(__ref5); s[0].drop__shadow = __ref5[0]; return __r6; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_TRANSITION))) {
+        if ((__swsubj92 === (style_P_TRANSITION))) {
             ui__share_transition(s);
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_TRANSITION_PROPERTIES))) {
+        if ((__swsubj92 === (style_P_TRANSITION_PROPERTIES))) {
             (() => { const __ref6 = [s[0].transition__props]; const __r8 = ui__share_props(__ref6); s[0].transition__props = __ref6[0]; return __r8; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_FONT))) {
+        if ((__swsubj92 === (style_P_FONT))) {
             (() => { const __ref7 = [s[0].font]; const __r9 = ui__share_names(__ref7); s[0].font = __ref7[0]; return __r9; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_FONT_FEATURES))) {
+        if ((__swsubj92 === (style_P_FONT_FEATURES))) {
             (() => { const __ref8 = [s[0].font__features]; const __r10 = ui__share_names(__ref8); s[0].font__features = __ref8[0]; return __r10; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_CLIP_PATH))) {
+        if ((__swsubj92 === (style_P_CLIP_PATH))) {
             (() => { const __ref9 = [s[0].clip__path]; const __r11 = ui__share_names(__ref9); s[0].clip__path = __ref9[0]; return __r11; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_FONT_PALETTE))) {
+        if ((__swsubj92 === (style_P_FONT_PALETTE))) {
             (() => { const __ref10 = [s[0].font__palette]; const __r12 = ui__share_names(__ref10); s[0].font__palette = __ref10[0]; return __r12; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_LIST_STYLE))) {
+        if ((__swsubj92 === (style_P_LIST_STYLE))) {
             (() => { const __ref11 = [s[0].list__style]; const __r13 = ui__share_names(__ref11); s[0].list__style = __ref11[0]; return __r13; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_COLUMNS))) {
+        if ((__swsubj92 === (style_P_COLUMNS))) {
             (() => { const __ref12 = [s[0].columns]; const __r14 = ui__share_tracks(__ref12); s[0].columns = __ref12[0]; return __r14; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_ROWS))) {
+        if ((__swsubj92 === (style_P_ROWS))) {
             (() => { const __ref13 = [s[0].rows]; const __r15 = ui__share_tracks(__ref13); s[0].rows = __ref13[0]; return __r15; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_AUTO_COLUMNS))) {
+        if ((__swsubj92 === (style_P_AUTO_COLUMNS))) {
             (() => { const __ref14 = [s[0].auto__columns]; const __r16 = ui__share_tracks(__ref14); s[0].auto__columns = __ref14[0]; return __r16; })();
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (style_P_AUTO_ROWS))) {
+        if ((__swsubj92 === (style_P_AUTO_ROWS))) {
             (() => { const __ref15 = [s[0].auto__rows]; const __r17 = ui__share_tracks(__ref15); s[0].auto__rows = __ref15[0]; return __r17; })();
-            break __swend91;
+            break __swend92;
         }
         if (true) {
-            break __swend91;
+            break __swend92;
         }
     }
 }
 15
 ui__adopt_frame1214
 function ui__adopt_frame(s, prop) {
-    __swend92: {
-        let __swsubj92 = prop;
-        if ((__swsubj92 === (style_P_BACKGROUND))) {
+    __swend93: {
+        let __swsubj93 = prop;
+        if ((__swsubj93 === (style_P_BACKGROUND))) {
             if (__sal_len(s[0].background) > 0) {
                 ui__loose_paints.push(s[0].background);
             }
-            break __swend92;
+            break __swend93;
         }
-        if ((__swsubj92 === (style_P_SHADOW))) {
+        if ((__swsubj93 === (style_P_SHADOW))) {
             if (__sal_len(s[0].shadow) > 0) {
                 ui__loose_shadows.push(s[0].shadow);
             }
-            break __swend92;
+            break __swend93;
         }
-        if ((__swsubj92 === (style_P_TEXT_SHADOW))) {
+        if ((__swsubj93 === (style_P_TEXT_SHADOW))) {
             if (__sal_len(s[0].text__shadow) > 0) {
                 ui__loose_shadows.push(s[0].text__shadow);
             }
-            break __swend92;
+            break __swend93;
         }
-        if ((__swsubj92 === (style_P_DROP_SHADOW))) {
+        if ((__swsubj93 === (style_P_DROP_SHADOW))) {
             if (__sal_len(s[0].drop__shadow) > 0) {
                 ui__loose_shadows.push(s[0].drop__shadow);
             }
-            break __swend92;
+            break __swend93;
         }
-        if ((__swsubj92 === (style_P_MASK_IMAGE))) {
+        if ((__swsubj93 === (style_P_MASK_IMAGE))) {
             if (__sal_len(s[0].mask__image) > 0) {
                 ui__loose_paints.push(s[0].mask__image);
             }
-            break __swend92;
+            break __swend93;
         }
         if (true) {
-            break __swend92;
+            break __swend93;
         }
     }
 }
@@ -360515,31 +360638,31 @@ function ui__paint_before(a, b) {
         j = __sal_o32(j - 1, 1);
     }
     if (i < 0) {
-        const __retv93 = true;
-        cb, undefined;
-        ca, undefined;
-        return __retv93;
-    }
-    if (j < 0) {
-        const __retv94 = false;
+        const __retv94 = true;
         cb, undefined;
         ca, undefined;
         return __retv94;
+    }
+    if (j < 0) {
+        const __retv95 = false;
+        cb, undefined;
+        ca, undefined;
+        return __retv95;
     }
     let x = ca[__sal_vi(ca, i)];
     let y = cb[__sal_vi(cb, j)];
     let la = ui__e.cs[__sal_vi(ui__e.cs, x)].layer;
     let lb = ui__e.cs[__sal_vi(ui__e.cs, y)].layer;
     if (la !== lb) {
-        const __retv95 = la < lb;
+        const __retv96 = la < lb;
         cb, undefined;
         ca, undefined;
-        return __retv95;
+        return __retv96;
     }
-    const __retv96 = ui__tree_before(x, y);
+    const __retv97 = ui__tree_before(x, y);
     cb, undefined;
     ca, undefined;
-    return __retv96;
+    return __retv97;
 }
 17
 __salz_VideoFrame133
@@ -360687,32 +360810,32 @@ function ui__sf_fill(f, stride, turn, out) {
     let base = 0;
     let dx = 1;
     let dy = w;
-    __swend97: {
-        let __swsubj97 = turn;
-        if ((__swsubj97 === (90))) {
+    __swend98: {
+        let __swsubj98 = turn;
+        if ((__swsubj98 === (90))) {
             base = f.mirror ? 0 : __sal_o32(h - 1, 1);
             dx = h;
             dy = f.mirror ? 1 : (-1);
-            break __swend97;
+            break __swend98;
         }
-        if ((__swsubj97 === (180))) {
+        if ((__swsubj98 === (180))) {
             base = f.mirror ? __sal_o32(__sal_o32(h - 1, 1) * w, 2) : __sal_o32(__sal_o32(w * h, 2) - 1, 1);
             dx = f.mirror ? 1 : (-1);
             dy = __sal_o32(-w, 3);
-            break __swend97;
+            break __swend98;
         }
-        if ((__swsubj97 === (270))) {
+        if ((__swsubj98 === (270))) {
             base = f.mirror ? __sal_o32(__sal_o32(w * h, 2) - 1, 1) : __sal_o32(__sal_o32(w - 1, 1) * h, 2);
             dx = __sal_o32(-h, 3);
             dy = f.mirror ? (-1) : 1;
-            break __swend97;
+            break __swend98;
         }
         if (true) {
             if (f.mirror) {
                 base = __sal_o32(w - 1, 1);
                 dx = (-1);
             }
-            break __swend97;
+            break __swend98;
         }
     }
     if (f.format === 1) {
@@ -361010,18 +361133,18 @@ ui__touch_event5145
 function ui__touch_event(ev) {
     ev = __salc_window_2eEvent_570611292(ev);
     let now = window_Clock();
-    __swend98: {
-        let __swsubj98 = ev.kind;
-        if ((__swsubj98 === (9))) {
+    __swend99: {
+        let __swsubj99 = ev.kind;
+        if ((__swsubj99 === (9))) {
             ui__touch_cancel(ev.pointer);
-            break __swend98;
+            break __swend99;
         }
-        if ((__swsubj98 === (10))) {
+        if ((__swsubj99 === (10))) {
             if (ui__tid >= 0) {
                 if (!ui__tpinch && ev.pointer !== ui__tid) {
                     ui__pinch_start(ev);
                 }
-                break __swend98;
+                break __swend99;
             }
             ui__touch_reset();
             ui__tid = ev.pointer;
@@ -361038,18 +361161,18 @@ function ui__touch_event(ev) {
                     ui__sh_drag_start(hh);
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend98;
+                    break __swend99;
                 }
                 if (bb >= 0) {
                     ui__sh_btn = bb;
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend98;
+                    break __swend99;
                 }
                 if (ui__sh_in_selection(ev.x, ev.y)) {
                     ui__sh_tap = true;
                     ui__e.capture = (-2);
-                    break __swend98;
+                    break __swend99;
                 }
             }
             ui__sh_hide();
@@ -361057,24 +361180,24 @@ function ui__touch_event(ev) {
             ui__sh_touch = true;
             ui__pointer_down(ev.x, ev.y, 0, ev.clicks, ev.modifiers);
             ui__sh_touch = false;
-            break __swend98;
+            break __swend99;
         }
-        if ((__swsubj98 === (7))) {
+        if ((__swsubj99 === (7))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_move(ev);
                 }
-                break __swend98;
+                break __swend99;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend98;
+                break __swend99;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag_to(ev.x, ev.y);
-                break __swend98;
+                break __swend99;
             }
             if (ui__sh_btn >= 0) {
-                break __swend98;
+                break __swend99;
             }
             let dx = ev.x - ui__tx;
             let dy = ev.y - ui__ty;
@@ -361100,24 +361223,24 @@ function ui__touch_event(ev) {
             ui__tx = ev.x;
             ui__ty = ev.y;
             ui__ttm = now;
-            break __swend98;
+            break __swend99;
         }
-        if ((__swsubj98 === (11))) {
+        if ((__swsubj99 === (11))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_end();
                 }
-                break __swend98;
+                break __swend99;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend98;
+                break __swend99;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag = 0;
                 ui__sh_tb = ui__sh_back;
                 ui__e.full = true;
                 ui__touch_reset();
-                break __swend98;
+                break __swend99;
             }
             if (ui__sh_btn >= 0) {
                 let id = ui__sh_bar_hit(ev.x, ev.y);
@@ -361127,7 +361250,7 @@ function ui__touch_event(ev) {
                     ui__sh_do(id);
                 }
                 ui__touch_reset();
-                break __swend98;
+                break __swend99;
             }
             let wasdrag = ui__tdrag;
             if (wasdrag) {
@@ -361141,7 +361264,7 @@ function ui__touch_event(ev) {
                     ui__tfling = true;
                     ui__tft = now;
                     ui__touch_release_hover();
-                    break __swend98;
+                    break __swend99;
                 }
             } else {
                 if (ui__sh_tap && !ui__tlong) {
@@ -361152,10 +361275,10 @@ function ui__touch_event(ev) {
             ui__sh_tap = false;
             ui__touch_release_hover();
             ui__touch_reset();
-            break __swend98;
+            break __swend99;
         }
         if (true) {
-            break __swend98;
+            break __swend99;
         }
     }
 }
@@ -361236,161 +361359,161 @@ function ui__web_name(el) {
     return str_Lower(String(__sal_hn(el)["tagName"] || ""));
 }
 12
-ui__web_kind4435
+ui__web_kind4493
 function ui__web_kind(tag) {
-    __swend99: {
-        let __swsubj99 = tag;
-        if ((__swsubj99 === ("body"))) {
+    __swend100: {
+        let __swsubj100 = tag;
+        if ((__swsubj100 === ("body"))) {
             return "page";
         }
-        if ((__swsubj99 === ("div"))) {
+        if ((__swsubj100 === ("div"))) {
             return "box";
         }
-        if ((__swsubj99 === ("h1")) || (__swsubj99 === ("h2")) || (__swsubj99 === ("h3")) || (__swsubj99 === ("h4")) || (__swsubj99 === ("h5")) || (__swsubj99 === ("h6"))) {
+        if ((__swsubj100 === ("h1")) || (__swsubj100 === ("h2")) || (__swsubj100 === ("h3")) || (__swsubj100 === ("h4")) || (__swsubj100 === ("h5")) || (__swsubj100 === ("h6"))) {
             return "heading";
         }
-        if ((__swsubj99 === ("p"))) {
+        if ((__swsubj100 === ("p"))) {
             return "paragraph";
         }
-        if ((__swsubj99 === ("a"))) {
+        if ((__swsubj100 === ("a"))) {
             return "link";
         }
-        if ((__swsubj99 === ("b"))) {
+        if ((__swsubj100 === ("b"))) {
             return "bold";
         }
-        if ((__swsubj99 === ("i"))) {
+        if ((__swsubj100 === ("i"))) {
             return "italic";
         }
-        if ((__swsubj99 === ("em"))) {
+        if ((__swsubj100 === ("em"))) {
             return "emphasis";
         }
-        if ((__swsubj99 === ("var"))) {
+        if ((__swsubj100 === ("var"))) {
             return "variable";
         }
-        if ((__swsubj99 === ("dfn"))) {
+        if ((__swsubj100 === ("dfn"))) {
             return "definition";
         }
-        if ((__swsubj99 === ("kbd"))) {
+        if ((__swsubj100 === ("kbd"))) {
             return "keyboard";
         }
-        if ((__swsubj99 === ("samp"))) {
+        if ((__swsubj100 === ("samp"))) {
             return "sample";
         }
-        if ((__swsubj99 === ("sub"))) {
+        if ((__swsubj100 === ("sub"))) {
             return "subscript";
         }
-        if ((__swsubj99 === ("sup"))) {
+        if ((__swsubj100 === ("sup"))) {
             return "superscript";
         }
-        if ((__swsubj99 === ("del"))) {
+        if ((__swsubj100 === ("del"))) {
             return "deleted";
         }
-        if ((__swsubj99 === ("s"))) {
+        if ((__swsubj100 === ("s"))) {
             return "strikethrough";
         }
-        if ((__swsubj99 === ("ins"))) {
+        if ((__swsubj100 === ("ins"))) {
             return "inserted";
         }
-        if ((__swsubj99 === ("u"))) {
+        if ((__swsubj100 === ("u"))) {
             return "underline";
         }
-        if ((__swsubj99 === ("abbr"))) {
+        if ((__swsubj100 === ("abbr"))) {
             return "abbreviation";
         }
-        if ((__swsubj99 === ("bdi"))) {
+        if ((__swsubj100 === ("bdi"))) {
             return "isolate";
         }
-        if ((__swsubj99 === ("bdo"))) {
+        if ((__swsubj100 === ("bdo"))) {
             return "direction override";
         }
-        if ((__swsubj99 === ("q"))) {
+        if ((__swsubj100 === ("q"))) {
             return "quote";
         }
-        if ((__swsubj99 === ("br"))) {
+        if ((__swsubj100 === ("br"))) {
             return "break";
         }
-        if ((__swsubj99 === ("wbr"))) {
+        if ((__swsubj100 === ("wbr"))) {
             return "word break";
         }
-        if ((__swsubj99 === ("textarea"))) {
+        if ((__swsubj100 === ("textarea"))) {
             return "input";
         }
-        if ((__swsubj99 === ("optgroup"))) {
+        if ((__swsubj100 === ("optgroup"))) {
             return "option group";
         }
-        if ((__swsubj99 === ("datalist"))) {
+        if ((__swsubj100 === ("datalist"))) {
             return "data list";
         }
-        if ((__swsubj99 === ("img"))) {
+        if ((__swsubj100 === ("img"))) {
             return "image";
         }
-        if ((__swsubj99 === ("map"))) {
+        if ((__swsubj100 === ("map"))) {
             return "image map";
         }
-        if ((__swsubj99 === ("fieldset"))) {
+        if ((__swsubj100 === ("fieldset"))) {
             return "field set";
         }
-        if ((__swsubj99 === ("li"))) {
+        if ((__swsubj100 === ("li"))) {
             return "item";
         }
-        if ((__swsubj99 === ("ul"))) {
+        if ((__swsubj100 === ("ul"))) {
             return "list";
         }
-        if ((__swsubj99 === ("ol"))) {
+        if ((__swsubj100 === ("ol"))) {
             return "ordered list";
         }
-        if ((__swsubj99 === ("dl"))) {
+        if ((__swsubj100 === ("dl"))) {
             return "description list";
         }
-        if ((__swsubj99 === ("dt"))) {
+        if ((__swsubj100 === ("dt"))) {
             return "term";
         }
-        if ((__swsubj99 === ("dd"))) {
+        if ((__swsubj100 === ("dd"))) {
             return "description";
         }
-        if ((__swsubj99 === ("thead"))) {
+        if ((__swsubj100 === ("thead"))) {
             return "table header";
         }
-        if ((__swsubj99 === ("tbody"))) {
+        if ((__swsubj100 === ("tbody"))) {
             return "table body";
         }
-        if ((__swsubj99 === ("tfoot"))) {
+        if ((__swsubj100 === ("tfoot"))) {
             return "table footer";
         }
-        if ((__swsubj99 === ("tr"))) {
+        if ((__swsubj100 === ("tr"))) {
             return "row";
         }
-        if ((__swsubj99 === ("td"))) {
+        if ((__swsubj100 === ("td"))) {
             return "column";
         }
-        if ((__swsubj99 === ("th"))) {
+        if ((__swsubj100 === ("th"))) {
             return "header column";
         }
-        if ((__swsubj99 === ("colgroup"))) {
+        if ((__swsubj100 === ("colgroup"))) {
             return "column group";
         }
-        if ((__swsubj99 === ("col"))) {
+        if ((__swsubj100 === ("col"))) {
             return "column definition";
         }
-        if ((__swsubj99 === ("hgroup"))) {
+        if ((__swsubj100 === ("hgroup"))) {
             return "heading group";
         }
-        if ((__swsubj99 === ("blockquote"))) {
+        if ((__swsubj100 === ("blockquote"))) {
             return "block quote";
         }
-        if ((__swsubj99 === ("pre"))) {
+        if ((__swsubj100 === ("pre"))) {
             return "preformatted";
         }
-        if ((__swsubj99 === ("figcaption"))) {
+        if ((__swsubj100 === ("figcaption"))) {
             return "figure caption";
         }
-        if ((__swsubj99 === ("hr"))) {
+        if ((__swsubj100 === ("hr"))) {
             return "line";
         }
-        if ((__swsubj99 === ("rt"))) {
+        if ((__swsubj100 === ("rt"))) {
             return "ruby text";
         }
-        if ((__swsubj99 === ("rp"))) {
+        if ((__swsubj100 === ("rp"))) {
             return "ruby parenthesis";
         }
     }
@@ -372871,7 +372994,7 @@ function paint_Projection_Invert(__self) {
     return { a: ca / det, b: cb / det, c: (__self.e * __self.h - __self.c * __self.i) / det, d: (__self.a * __self.i - __self.e * __self.g) / det, e: (__self.c * __self.f - __self.e * __self.d) / det, f: (__self.e * __self.b - __self.a * __self.f) / det, g: cg / det, h: (__self.c * __self.g - __self.a * __self.h) / det, i: (__self.a * __self.d - __self.c * __self.b) / det };
 }
 24
-paint_Projection_MapRect664
+paint_Projection_MapRect794
 function paint_Projection_MapRect(__self, r) {
     r = __salc_paint_2eRect_330055285(r);
     let x0 = 1.0000000000000001e+300;
@@ -372880,10 +373003,12 @@ function paint_Projection_MapRect(__self, r) {
     let y1 = -1.0000000000000001e+300;
     for (let k = 0; k < 4; k++) {
         let p = __salc_paint_2ePoint_951012204(paint_Projection_Apply(__self, { x: ((k & 1) | 0) === 0 ? r.x : r.x + r.width, y: ((k & 2) | 0) === 0 ? r.y : r.y + r.height }));
-        x0 = paint__minf(x0, p.x);
-        y0 = paint__minf(y0, p.y);
-        x1 = paint__maxf(x1, p.x);
-        y1 = paint__maxf(y1, p.y);
+        let px = paint__maxf(-1000000, paint__minf(1000000, p.x));
+        let py = paint__maxf(-1000000, paint__minf(1000000, p.y));
+        x0 = paint__minf(x0, px);
+        y0 = paint__minf(y0, py);
+        x1 = paint__maxf(x1, px);
+        y1 = paint__maxf(y1, py);
     }
     return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
@@ -613122,6 +613247,7 @@ pub _video_seq: int = 0
 pub _video_base: u32 = 0 as u32
 pub _joiner: vp8.Joiner = vp8.Joiner {}
 pub _frames: Vector<u8> = Vector {}
+pub _frames_read: int = 0
 pub _frame_sizes: Vector<int> = Vector {}
 pub _need_key: bool = true
 pub _ask_key: bool = false
@@ -613696,14 +613822,21 @@ ret out
 end
 size := this._frame_sizes.Get(0)
 repeat size in i:
-out.Push(this._frames.Get(i))
+out.Push(this._frames.Get(this._frames_read + i))
 end
+this._frames_read += size
+left := this._frames.Len() - this._frames_read
+if left == 0:
+this._clear_frames()
+else this._frames_read > left:
 mut rest := Vector {} as Vector<u8>
-repeat this._frames.Len() - size in i:
-rest.Push(this._frames.Get(size + i))
+repeat left in i:
+rest.Push(this._frames.Get(this._frames_read + i))
 end
 this._frames.Free()
 this._frames = rest
+this._frames_read = 0
+end
 mut sizes := Vector {} as Vector<int>
 repeat this._frame_sizes.Len() - 1 in i:
 sizes.Push(this._frame_sizes.Get(i + 1))
@@ -613723,7 +613856,7 @@ end
 @fa "درخواست قاب کلیدی"
 pub func RequestKeyFrame():
 this._video_dropped += this._frame_sizes.Len()
-this._frames.Clear()
+this._clear_frames()
 this._frame_sizes.Clear()
 this._need_key = true
 this._ask_key = true
@@ -613738,6 +613871,10 @@ dropped = this._video_dropped,
 asked = this._video_asked,
 wanted = this._video_wanted
 }
+end
+func _clear_frames():
+this._frames.Clear()
+this._frames_read = 0
 end
 func _video_in(packet: rtp.Packet):
 this._remote_video = packet.ssrc
@@ -613760,7 +613897,7 @@ ret
 end
 if this._frame_sizes.Len() >= _VIDEO_QUEUE:
 this._video_dropped += this._frame_sizes.Len()
-this._frames.Clear()
+this._clear_frames()
 this._frame_sizes.Clear()
 if not key:
 this._need_key = true

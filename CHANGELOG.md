@@ -8,7 +8,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+<<<<<<< HEAD
+
 - Native pages run `drag enter`, `drag over`, `drag leave`, `drop` and `paste`, which never ran before. Files dragged from the file manager onto the window reach `files.EventFiles()` on Linux (X11) and 64 bit Windows, elements with `draggable` can be dragged within the page, and Ctrl+V passes clipboard files or an image. On the web a page with a `drop` handler no longer needs its own `dragover` code to stop the browser opening the file. macOS, Wayland, Android and iOS do not take dropped files; `ui.CanDropFiles()` says so. `gui.window` gains `AcceptFiles` and `ClipboardFiles`, `gui.ui` gains `NativeHandle`, and `gui.drop` on Windows now returns the dropped files instead of an empty list. Part of #6941.
+  \=======
+- A `tilt` style property (`شیب`) turns an element in 3D around its x and y axes with perspective, in web pages and native builds alike: `tilt = 10, -5` or `tilt = 10, -5, 600` for the viewing distance in pixels. It can be animated and used with `transition`; clicks follow the turned shape. `gui.paint` has `Projection`, `Tilting` and `Canvas.BeginProjection` for the same drawing by hand. Closes #6871.
+
+> > > > > > > origin/main
+
 - Native pages (desktop, Android and iOS) open the system file chooser for `input: type = "file"`, which did nothing before, and run `change` (or `cancel`) as web pages do. In every build `files.EventFiles()` (`پرونده های رویداد`) of `device.files` returns the chosen files with their path, name, type and size. Checked with a headless window and in the browser; the chooser itself was not opened on a desktop session or a phone. Part of #6941.
 - On Linux desktops a scheduled notification of `gui.device` now also appears if the program has closed by then, through a small shell process left to wait for it; `CancelNotification` works from a later run too. `NotificationsOutliveApp` says whether the platform does this (also true on Android and iOS). It does not survive a restart or logout, and Windows and macOS still show it only while the program runs. Checked on Linux with a stand-in notification command. Part of #5664.
 - `gui.device` can keep one copy of a program: `SingleInstance` returns false when another copy is already running, after handing it the link this one was started with, which arrives through `OnOpenURL`. It works on Linux desktops with a session bus and on phones; elsewhere `HasSingleInstance` is false and every copy runs. Part of #5664.
@@ -534,6 +541,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
+- JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
+- `salam check` and `salam build` use less memory on large programs: the ownership summaries keep the parent of each syntax node in a flat table in place of a hash map. Diagnostics do not change. Fixes the memory regression in #6940.
 - Native builds order `layer` across the whole page, as browsers do: an element with a layer is painted and clicked above the content that follows its parent, so a dropdown or a popover can float. Before, `layer` only ordered siblings. Part of #6872.
 - A `try:` block with `catch e:` parses inside a lambda argument; the call with `try` on the line above took the `catch` as its own default value and the build stopped with E400 (#6946).
 - `salam check --target=<triple>` on a page file checks it as a native build for that system, so errors in code compiled only there are reported; before, the target was ignored and the page was checked as a web page (#6928).

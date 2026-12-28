@@ -55,13 +55,13 @@ One program handles files the same way everywhere: a `change` handler of an
 `input: type = "file"`, a `drop` handler or a `paste` handler calls
 `files.EventFiles()` of `device.files`.
 
-| | choose | drop from the system | paste a file |
-| --- | --- | --- | --- |
-| Web | yes | yes | yes |
-| Linux | xdg desktop portal | X11 (XDND), not Wayland | X11 |
-| Windows | yes | 64 bit | yes |
-| macOS | no chooser yet | no | no |
-| Android, iOS | system picker | no | no |
+|              | choose             | drop from the system    | paste a file |
+| ------------ | ------------------ | ----------------------- | ------------ |
+| Web          | yes                | yes                     | yes          |
+| Linux        | xdg desktop portal | X11 (XDND), not Wayland | X11          |
+| Windows      | yes                | 64 bit                  | yes          |
+| macOS        | no chooser yet     | no                      | no           |
+| Android, iOS | system picker      | no                      | no           |
 
 A `draggable` element is dragged inside the page with a mouse or pen, not by
 touch. `ui.CanDropFiles()` answers false where a window cannot take dropped

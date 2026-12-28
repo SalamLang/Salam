@@ -529,6 +529,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam translate` spells animation easing values in the other language (`easing = linear` and `نرمش = خطی`, the quoted forms and `ease()`, `steps()`, `spring()`); they were transliterated, so the translated file did not build (#6927).
 - The C backend builds a program whose own file is named like a standard package it loads, such as `map.salam` or `thread.salam` with `import collections`. It stopped with "package name is claimed by two different files" (#6898).
 - Web Bluetooth backend of `device.ble`: a program that uses only `device.ble` now receives its notifications and is redrawn on changes, a connect that is cancelled or times out no longer leaves the link open, notifications that arrive during a read are delivered, and a read or write cut off by a disconnect reports `Failed` while the last value stays readable, as on Linux.
 - `salam format` no longer under-indents the rest of a lambda argument after the `else:` arm of a `switch` or `match` inside it.

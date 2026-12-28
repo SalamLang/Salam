@@ -19,3 +19,12 @@ exports.noisy = () => {
 };
 exports.adder = (a) => (b) => a + b;
 exports.tag = "</script>";
+exports.apply = (f, ...rest) => f(...rest);
+exports.negativeZero = () => -0;
+exports.reciprocal = (x) => 1 / x;
+exports.boxed = () => ({ pending: Promise.resolve(1), kind: "data" });
+exports.List = class {
+  constructor(items) {
+    this.size = items.length;
+  }
+};

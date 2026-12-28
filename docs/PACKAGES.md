@@ -211,6 +211,10 @@ belong to the npm package keep their JavaScript spelling.
 | `--platform=js`                     | the output calls `require` directly                      |
 | `--platform=web` (`page:` programs) | esbuild or bun bundles the packages into the page script |
 
+In `--platform=js` and web builds, a Salam function that awaits must be called
+by its name or handed to JavaScript as a callback. Calling it through a Salam
+function value gives back the promise instead of the result.
+
 A native program needs Node.js installed where it runs (`SALAM_NODE` names
 the binary, `SALAM_NODE_ROOT` adds a folder to search for `node_modules`),
 and each call crosses a process boundary, so avoid calls in hot loops. In a

@@ -3,6 +3,7 @@ package driver
 import os
 import str
 import mem
+import os.platform
 import os.process
 
 include pth "../sal_path.salam"
@@ -866,13 +867,23 @@ func js_build_bundle(
 
     boot := mods.entry_name
     mut no_more := Vector {} as Vector<str>
-    jg.AsyncColor(seg_texts, no_more)
+    mut no_code := ""
+    mut inits := Vector {} as Vector<str>
+    repeat mods.global_texts.Len() in ii:
+        inits.Push(mods.global_texts.Get(ii))
+    end
+    waits := jg.AsyncColor(
+        seg_texts,
+        len(k_dr_js_prelude_names) + len(k_dr_js_browser_names),
+        no_more,
+        inits,
+        no_code
+    )
+    mods.global_texts = inits
     js_shake(mods, boot + "\n", seg_names, seg_texts, seg_used, entries.Len(), len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
 
     mut js := str.NewBuilder()
-    str.BufAppend(
-        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
-    )
+    str.BufAppend(js, js_wrapper_open(minify_ws, waits))
     mut used_code := boot + "\n"
     repeat seg_names.Len() in ui:
         if seg_used.Get(ui) != 0:
@@ -1126,6 +1137,13 @@ func js_expose_text(handlers: Vector<str>, minify_ws: bool): str:
     ret str.BufStr(text)
 end
 
+func js_wrapper_open(minify_ws: bool, waits: bool): str:
+    if waits:
+        ret minify_ws ? `(async function(){"use strict";` : "(async function () {\n\"use strict\";\n\n"
+    end
+    ret minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
+end
+
 func js_npm_names(text: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     parts := str.Split(text, `require("`)
@@ -1199,7 +1217,18 @@ func js_run_bundler(tool: str, entry: str, bundle: str, minify_ws: bool, err &: 
     if minify_ws:
         args.Push("--minify")
     end
-    result := process.RunTimeout(tool, args, "", 120000)
+    mut program := tool
+    if platform.IsWindows():
+        mut wrapped := Vector {} as Vector<str>
+        wrapped.Push("/c")
+        wrapped.Push(tool)
+        each part in args:
+            wrapped.Push(part)
+        end
+        program = "cmd.exe"
+        args = wrapped
+    end
+    result := process.RunTimeout(program, args, "", 120000)
     if result.started:
         err = result.stderr
     end
@@ -1405,13 +1434,22 @@ func collect_event_js(
     end
     roots := str.BufStr(roots_buf)
     str.BufFree(roots_buf)
-    jg.AsyncColor(seg_texts, out.fn_texts)
+    mut inits := Vector {} as Vector<str>
+    repeat mods.global_texts.Len() in ii:
+        inits.Push(mods.global_texts.Get(ii))
+    end
+    waits := jg.AsyncColor(
+        seg_texts,
+        len(k_dr_js_prelude_names) + len(k_dr_js_browser_names),
+        out.fn_texts,
+        inits,
+        out.globals_src
+    )
+    mods.global_texts = inits
     js_shake(mods, roots, seg_names, seg_texts, seg_used, 0, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
 
     mut js := str.NewBuilder()
-    str.BufAppend(
-        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
-    )
+    str.BufAppend(js, js_wrapper_open(minify_ws, waits))
     mut code_buf := str.NewBuilder()
     str.BufAppend(code_buf, out.globals_src)
     repeat out.fn_texts.Len() in pi3:

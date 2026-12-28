@@ -82,7 +82,7 @@ function encode(v) {
   switch (typeof v) {
     case "undefined": return "u";
     case "boolean": return v ? "t" : "f";
-    case "number": return "d" + (Object.is(v, -0) ? "0" : String(v));
+    case "number": return "d" + (Object.is(v, -0) ? "-0" : String(v));
     case "bigint": return "b" + v.toString();
     case "string": return "s" + JSON.stringify(v);
     case "function": return "F" + hold(v);
@@ -114,9 +114,13 @@ function proxy(fid) {
         if (line === null) process.exit(0);
         const req = JSON.parse(line);
         if (req[0] === "ret") return decode(req[1]);
-        const r = run(req);
-        if (r && r.pending) reply(new Error("cannot wait inside a callback that JavaScript is calling"));
-        else answer(r);
+        try {
+          const r = run(req);
+          if (r instanceof Pending) reply(new Error("cannot wait inside a callback that JavaScript is calling"));
+          else answer(r);
+        } catch (e) {
+          reply(e);
+        }
       }
     } finally {
       depth--;
@@ -166,10 +170,10 @@ function load(name, dir) {
         if (e.code !== "ERR_REQUIRE_ESM" && e.code !== "ERR_REQUIRE_ASYNC_MODULE") throw e;
       }
     }
-    return { pending: import(found !== null ? url.pathToFileURL(found).href : esmEntry(root, name)).then((m) => {
+    return new Pending(import(found !== null ? url.pathToFileURL(found).href : esmEntry(root, name)).then((m) => {
       loaded.set(key, m);
       return m;
-    }) };
+    }));
   }
   throw new Error("npm package '" + name + "' is not installed (run: salam add npm:" + name + ")" +
     (missing && missing.code !== "MODULE_NOT_FOUND" ? ": " + missing.message : ""));
@@ -198,6 +202,10 @@ function esmEntry(root, name) {
     if (up === dir) return name;
     dir = up;
   }
+}
+
+class Pending {
+  constructor(promise) { this.promise = promise; }
 }
 
 function run(req) {
@@ -237,9 +245,10 @@ function run(req) {
       }
       return undefined;
     }
-    case "await": return { pending: Promise.resolve(decode(req[1])) };
-    case "sleep": return { pending: new Promise((done) => setTimeout(done, req[1])) };
-    case "run": return { pending: new Promise((done) => { waiting = done; }) };
+    case "await": return new Pending(Promise.resolve(decode(req[1])));
+    case "sleep": return new Pending(new Promise((done) => setTimeout(done, req[1])));
+    case "run": return new Pending(new Promise((done) => { waiting = done; }));
+    case "num": return Number(decode(req[1]));
     case "stop":
       if (waiting) {
         waiting();
@@ -276,10 +285,10 @@ async function serve() {
     if (line === null) break;
     try {
       let r = run(JSON.parse(line));
-      if (r && r.pending instanceof Promise) {
+      if (r instanceof Pending) {
         const boxed = await new Promise((done, fail) => {
           unsettled = fail;
-          r.pending.then((v) => done([v]), fail);
+          r.promise.then((v) => done([v]), fail);
         });
         unsettled = null;
         answer(boxed[0]);

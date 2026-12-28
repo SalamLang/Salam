@@ -288,6 +288,53 @@ func as_mark(scopes &: Vector<AsyncScope>, calls: Vector<int>, locals &: HashMap
     ret grew
 end
 
+func as_wrapper_end(text: str, sc: AsyncScope, n: int, open &: int): int:
+    before := as_back_blank(text, sc.start - 1)
+    if before < 0 or byte_at(text, before) != 40:
+        ret -1
+    end
+    ahead := as_back_blank(text, before - 1)
+    if ahead >= 0:
+        c := byte_at(text, ahead)
+        if as_word(c) or c == 41 or c == 93:
+            ret -1
+        end
+    end
+    open = before
+    close := as_close(text, before, n)
+    after := as_ahead_blank(text, close + 1, n)
+    if after < n and byte_at(text, after) == 40:
+        ret as_close(text, after, n)
+    end
+    inner := as_ahead_blank(text, sc.stop + 1, n)
+    if inner < n and byte_at(text, inner) == 40:
+        ret close
+    end
+    ret -1
+end
+
+func as_wrappers(
+    text: str, scopes: Vector<AsyncScope>, seen &: HashMap<int, bool>, wraps &: Vector<int>
+): bool:
+    n := str.Len(text)
+    mut grew := false
+    repeat scopes.Len() in i:
+        sc := scopes.Get(i)
+        if not sc.waits or seen.Has(sc.start):
+            continue
+        end
+        mut open := 0
+        stop := as_wrapper_end(text, sc, n, open)
+        if stop >= 0:
+            seen.Put(sc.start, true)
+            wraps.Push(open)
+            wraps.Push(stop)
+            grew = true
+        end
+    end
+    ret grew
+end
+
 func as_color(text: str, names &: HashMap<str, bool>, apply: bool, changed &: bool): str:
     mut locals := HashMap {} as HashMap<str, bool>
     defer locals.Free()
@@ -296,9 +343,22 @@ func as_color(text: str, names &: HashMap<str, bool>, apply: bool, changed &: bo
     defer scopes.Free()
     mut calls := as_calls(mask, names, locals)
     defer calls.Free()
-    until as_mark(scopes, calls, locals):
-        calls.Free()
-        calls = as_calls(mask, names, locals)
+    mut wraps := Vector {} as Vector<int>
+    mut seen := HashMap {} as HashMap<int, bool>
+    defer wraps.Free()
+    defer seen.Free()
+    mut more := true
+    until more:
+        grew := as_mark(scopes, calls, locals)
+        added := as_wrappers(mask, scopes, seen, wraps)
+        more = grew or added
+        if more:
+            calls.Free()
+            calls = as_calls(mask, names, locals)
+            each position in wraps:
+                calls.Push(position)
+            end
+        end
     end
     if scopes.Len() > 0:
         top := scopes.Get(0)
@@ -318,7 +378,8 @@ func as_color(text: str, names &: HashMap<str, bool>, apply: bool, changed &: bo
     repeat scopes.Len() in i:
         sc := scopes.Get(i)
         if sc.waits:
-            before.Put(sc.start, "async ")
+            glued := sc.start > 0 and as_word(byte_at(mask, sc.start - 1))
+            before.Put(sc.start, glued ? " async " : "async ")
         end
     end
     mut k := 0
@@ -349,16 +410,21 @@ func as_color(text: str, names &: HashMap<str, bool>, apply: bool, changed &: bo
     ret str.BufStr(out)
 end
 
-pub func AsyncColor(first &: Vector<str>, second &: Vector<str>):
-    mut used := false
+pub func AsyncColor(
+    first &: Vector<str>, runtime: int, second &: Vector<str>, globals &: Vector<str>, more &: str
+): bool:
+    mut used := str.Contains(more, "__sal_await(")
     repeat first.Len() in i:
         used = used or str.Contains(first.Get(i), "__sal_await(")
     end
     repeat second.Len() in i:
         used = used or str.Contains(second.Get(i), "__sal_await(")
     end
+    repeat globals.Len() in i:
+        used = used or str.Contains(globals.Get(i), "__sal_await(")
+    end
     if not used:
-        ret
+        ret false
     end
     mut names := HashMap {} as HashMap<str, bool>
     defer names.Free()
@@ -367,7 +433,9 @@ pub func AsyncColor(first &: Vector<str>, second &: Vector<str>):
     until changed:
         changed = false
         repeat first.Len() in i:
-            _a := as_color(first.Get(i), names, false, changed)
+            if i >= runtime:
+                _a := as_color(first.Get(i), names, false, changed)
+            end
         end
         repeat second.Len() in i:
             _b := as_color(second.Get(i), names, false, changed)
@@ -375,9 +443,21 @@ pub func AsyncColor(first &: Vector<str>, second &: Vector<str>):
     end
     mut ignored := false
     repeat first.Len() in i:
-        first.Set(i, as_color(first.Get(i), names, true, ignored))
+        if i >= runtime:
+            first.Set(i, as_color(first.Get(i), names, true, ignored))
+        end
     end
     repeat second.Len() in i:
         second.Set(i, as_color(second.Get(i), names, true, ignored))
     end
+    mut waits := false
+    repeat globals.Len() in i:
+        globals.Set(i, as_color(globals.Get(i), names, true, ignored))
+        waits = waits or str.Contains(globals.Get(i), "(await ")
+    end
+    if more.Len() > 0:
+        more = as_color(more, names, true, ignored)
+        waits = waits or str.Contains(more, "(await ")
+    end
+    ret waits
 end

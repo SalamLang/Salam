@@ -30,6 +30,12 @@ for way in default c vm js; do
     js) "$salam" build main.salam --platform=js --output=main.js --log-level=error >"$way.txt" 2>&1 && node main.js >"$way.txt" 2>&1 ;;
     *) "$salam" run main.salam --backend="$way" --log-level=error >"$way.txt" 2>&1 ;;
     esac
+    status=$?
+    if [ "$status" != 0 ]; then
+        echo "$way failed with exit code $status:"
+        head -10 "$way.txt"
+        exit 1
+    fi
     grep -v '^(function' "$way.txt" | tr -d '\r' >"$way.out"
     if [ "$way" = default ]; then
         cat "$way.out"

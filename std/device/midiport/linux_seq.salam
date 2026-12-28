@@ -1,0 +1,546 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func ioctl(fd: int, req: usize, ...): int
+    end
+
+    mut _seq_fd := -1
+    mut _seq_me := 0
+    mut _seq_port := 0
+    mut _seq_buf := null as u8*
+    mut _seq_links := Vector {} as Vector<_Link>
+
+    struct _Link:
+        pub id: str = ""
+        pub own: bool = false
+        pub client: int = 0
+        pub port: int = 0
+        pub rest: Vector<u8> = Vector {}
+        pub sent: int = 0
+        pub parser: Parser = Parser {}
+        pub ready: Vector<Message> = Vector {}
+    end
+
+    func _at(p: u8*, n: int): void*:
+        ret ((p as i64) + (n as i64)) as void*
+    end
+
+    func _word(p: u8*, n: int): int:
+        ret (_at(p, n) as int*)[0]
+    end
+
+    func _set_word(p: u8*, n: int, v: int):
+        cell := _at(p, n) as int*
+        cell[0] = v
+    end
+
+    func _set_text(p: u8*, n: int, text: str):
+        repeat 63 in i:
+            p[n + i] = i < text.Len() ? (((text as void*) as u8*)[i]) : 0 as u8
+        end
+        p[n + 63] = 0 as u8
+    end
+
+    func _seq_ask(request: usize, block: u8*): bool:
+        ret ioctl(_seq_fd, request, block as void*) >= 0
+    end
+
+    func _seq_new_port(name: str, capability: int, kind: int): int:
+        info := mem.AllocateZeroed(168 as u64) as u8*
+        info[0] = _seq_me as u8
+        _set_text(info, 2, name)
+        _set_word(info, 68, capability)
+        _set_word(info, 72, kind)
+        _set_word(info, 76, 16)
+        ok := _seq_ask(0xc0a85320 as usize, info)
+        port := ok ? info[1] as int : -1
+        mem.Free(info as void*)
+        ret port
+    end
+
+    func _seq_join(client: int, port: int, joined: bool): bool:
+        sub := mem.AllocateZeroed(80 as u64) as u8*
+        sub[0] = client as u8
+        sub[1] = port as u8
+        sub[2] = _seq_me as u8
+        sub[3] = _seq_port as u8
+        ok := _seq_ask((joined ? 0x40505330 : 0x40505331) as usize, sub)
+        mem.Free(sub as void*)
+        ret ok
+    end
+
+    func _seq_name_self():
+        mut name := str.Trim(_small("/proc/self/comm"))
+        if name.Len() == 0:
+            name = "Salam"
+        end
+        info := mem.AllocateZeroed(188 as u64) as u8*
+        _set_word(info, 0, _seq_me)
+        if _seq_ask(0xc0bc5310 as usize, info):
+            _set_text(info, 8, name)
+            _named := _seq_ask(0x40bc5311 as usize, info)
+        end
+        mem.Free(info as void*)
+    end
+
+    func _seq_room():
+        pool := mem.AllocateZeroed(88 as u64) as u8*
+        _set_word(pool, 0, _seq_me)
+        if _seq_ask(0xc058534b as usize, pool):
+            _set_word(pool, 8, 2000)
+            _grown := _seq_ask(0x4058534c as usize, pool)
+        end
+        mem.Free(pool as void*)
+    end
+
+    func _seq_start():
+        if _seq_fd >= 0:
+            ret
+        end
+        _seq_fd = open(_root("/dev/snd/seq"), 0x80802)
+        if _seq_fd < 0:
+            ret
+        end
+        if _seq_buf == null:
+            _seq_buf = mem.AllocateZeroed(65548 as u64) as u8*
+        end
+        cell := mem.AllocateZeroed(4 as u64) as u8*
+        ok := _seq_ask(0x80045301 as usize, cell)
+        _seq_me = _word(cell, 0)
+        mem.Free(cell as void*)
+        _seq_port = ok ? _seq_new_port("input", 0x83, 0x100002) : -1
+        if _seq_port < 0:
+            close(_seq_fd)
+            _seq_fd = -1
+            ret
+        end
+        _seq_name_self()
+        _seq_room()
+        _heard := _seq_join(0, 1, true)
+    end
+
+    func _seq_client_rows(client: int, owner: str, out &: str):
+        info := mem.AllocateZeroed(168 as u64) as u8*
+        info[0] = client as u8
+        info[1] = 255 as u8
+        repeat 256:
+            if not _seq_ask(0xc0a85352 as usize, info) or (info[0] as int) != client:
+                break
+            end
+            caps := _word(info, 68)
+            if (caps & 0x180) != 0:
+                continue
+            end
+            name := str.Trim((_at(info, 2)) as str)
+            full := name.StartsWith(owner) ? str.Clone(name) : owner + ": " + name
+            tail := "S" + str.FromInt(client) + ":" + str.FromInt(info[1] as int)
+            if (caps & 0x21) == 0x21:
+                out += (out.Len() > 0 ? "\x1e" : "") + _row("in:" + tail, full, true)
+            end
+            if (caps & 0x42) == 0x42:
+                out += (out.Len() > 0 ? "\x1e" : "") + _row("out:" + tail, full, false)
+            end
+        end
+        mem.Free(info as void*)
+    end
+
+    func _seq_rows(out &: str):
+        if _seq_fd < 0:
+            ret
+        end
+        info := mem.AllocateZeroed(188 as u64) as u8*
+        _set_word(info, 0, -1)
+        repeat 192:
+            if not _seq_ask(0xc0bc5351 as usize, info):
+                break
+            end
+            client := _word(info, 0)
+            if client == 0 or client == _seq_me or (_word(info, 4) != 1 and _word(info, 124) >= 0):
+                continue
+            end
+            _seq_client_rows(client, str.Clone(str.Trim((_at(info, 8)) as str)), out)
+        end
+        mem.Free(info as void*)
+    end
+
+    func _seq_find(id: str): int:
+        repeat _seq_links.Len() in i:
+            if _seq_links[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _seq_drop(i: int):
+        mut l := _seq_links.Get(i)
+        if l.own:
+            info := mem.AllocateZeroed(168 as u64) as u8*
+            info[0] = _seq_me as u8
+            info[1] = l.port as u8
+            _deleted := _seq_ask(0x40a85321 as usize, info)
+            mem.Free(info as void*)
+        else l.id.StartsWith("in:"):
+            _left := _seq_join(l.client, l.port, false)
+        end
+        l.rest.Free()
+        l.parser._data.Free()
+        each m in l.ready:
+            mut gone := m
+            gone.data.Free()
+        end
+        l.ready.Free()
+        _raw_dead.Push(l.id)
+        _seq_links.Set(i, l)
+        _seq_links.RemoveAt(i)
+        _raw_flags |= 2
+    end
+
+    func _seq_prune():
+        mut i := _seq_links.Len() - 1
+        until i >= 0:
+            if not _seq_links[i].own and not _listed_now(_seq_links[i].id):
+                _seq_drop(i)
+            end
+            i--
+        end
+    end
+
+    func _seq_end():
+        until _seq_links.Len() > 0:
+            _seq_drop(_seq_links.Len() - 1)
+        end
+        if _seq_fd >= 0:
+            close(_seq_fd)
+            _seq_fd = -1
+        end
+    end
+
+    func _seq_open(id: str): bool:
+        if _seq_find(id) >= 0:
+            ret true
+        end
+        if not _listed_now(id):
+            ret false
+        end
+        at := id.Find(":S") + 2
+        parts := id.Substr(at, id.Len() - at).Split(":")
+        client := str.ToInt(parts[0]) as int
+        port := str.ToInt(parts[1]) as int
+        parts.FreeAll()
+        if id.StartsWith("in:") and not _seq_join(client, port, true):
+            ret false
+        end
+        _seq_links.Push(_Link { id = str.Clone(id), client = client, port = port })
+        ret true
+    end
+
+    func _seq_open_virtual(name: str, receives: bool): str:
+        if _seq_fd < 0:
+            ret ""
+        end
+        port := _seq_new_port(name, receives ? 0x42 : 0x21, 0x100002)
+        if port < 0:
+            ret ""
+        end
+        id := (receives ? "in:V" : "out:V") + str.FromInt(port)
+        _seq_links.Push(_Link { id = str.Clone(id), own = true, client = _seq_me, port = port })
+        ret id
+    end
+
+    func _wire(b: u8*, out &: Vector<u8>, length: int):
+        kind := b[0] as int
+        channel := b[16] as int & 15
+        value := _word(b, 24)
+        param := _word(b, 20)
+        switch kind:
+            6, 7, 8:
+                status := kind == 6 ? 0x90 : (kind == 7 ? 0x80 : 0xa0)
+                _three(out, status | channel, b[17] as int, b[18] as int)
+                break
+            end
+            10:
+                _three(out, 0xb0 | channel, param, value)
+                break
+            end
+            11, 12:
+                out.Push(((kind == 11 ? 0xc0 : 0xd0) | channel) as u8)
+                out.Push((value & 127) as u8)
+                break
+            end
+            13:
+                v := value + 8192
+                _three(out, 0xe0 | channel, v, v >> 7)
+                break
+            end
+            14:
+                if param < 32:
+                    _three(out, 0xb0 | channel, param, value >> 7)
+                    _three(out, 0xb0 | channel, param + 32, value)
+                else:
+                    _three(out, 0xb0 | channel, param, value)
+                end
+                break
+            end
+            15, 16:
+                _three(out, 0xb0 | channel, kind == 15 ? 99 : 101, param >> 7)
+                _three(out, 0xb0 | channel, kind == 15 ? 98 : 100, param)
+                _three(out, 0xb0 | channel, 6, value >> 7)
+                _three(out, 0xb0 | channel, 38, value)
+                break
+            end
+            20:
+                _three(out, 0xf2, value, value >> 7)
+                break
+            end
+            21, 22:
+                out.Push((kind == 21 ? 0xf3 : 0xf1) as u8)
+                out.Push((value & 127) as u8)
+                break
+            end
+            30: out.Push(0xfa as u8) break end
+            31: out.Push(0xfb as u8) break end
+            32: out.Push(0xfc as u8) break end
+            36: out.Push(0xf8 as u8) break end
+            40: out.Push(0xf6 as u8) break end
+            41: out.Push(0xff as u8) break end
+            42: out.Push(0xfe as u8) break end
+            130:
+                repeat length in k:
+                    out.Push(b[28 + k])
+                end
+                break
+            end
+            else: break end
+        end
+    end
+
+    func _three(out &: Vector<u8>, status: int, a: int, b: int):
+        out.Push(status as u8)
+        out.Push((a & 127) as u8)
+        out.Push((b & 127) as u8)
+    end
+
+    func _seq_source(client: int, port: int, mine: int): int:
+        repeat _seq_links.Len() in i:
+            l := _seq_links[i]
+            if mine == _seq_port:
+                if not l.own and l.client == client and l.port == port and l.id.StartsWith("in:"):
+                    ret i
+                end
+            else l.own and l.port == mine and l.id.StartsWith("in:"):
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _seq_take_in(b: u8*, length: int): bool:
+        kind := b[0] as int
+        if (b[12] as int) == 0 and (b[13] as int) == 1:
+            ret kind >= 60 and kind <= 65
+        end
+        i := _seq_source(b[12] as int, b[13] as int, b[15] as int)
+        if i < 0:
+            ret false
+        end
+        mut bytes := Vector {} as Vector<u8>
+        _wire(b, bytes, length)
+        mut l := _seq_links.Get(i)
+        now := (time.MonoMicros() as f64) / 1000000.0
+        each x in bytes:
+            _feed(l.parser, x as int, l.id, now, l.ready)
+        end
+        bytes.Free()
+        if l.ready.Len() > 0:
+            _raw_flags |= 1
+        end
+        _seq_links.Set(i, l)
+        ret false
+    end
+
+    func _seq_hear():
+        mut changed := false
+        repeat 64:
+            got := read(_seq_fd, _seq_buf as void*, 65548 as usize) as int
+            if got < 0 and _errno() == 28:
+                continue
+            end
+            if got < 28:
+                break
+            end
+            mut at := 0
+            until at + 28 <= got:
+                b := _at(_seq_buf, at) as u8*
+                mut length := 0
+                mut step := 28
+                if (b[1] as int & 0x0c) == 0x04:
+                    length = _word(b, 16) & 0x3fffffff
+                    step += (length + 27) / 28 * 28
+                    if at + step > got:
+                        break
+                    end
+                end
+                if _seq_take_in(b, length):
+                    changed = true
+                end
+                at += step
+            end
+        end
+        if changed:
+            _refresh()
+        end
+    end
+
+    func _seq_put(l: _Link, bytes: Vector<u8>, at: int, n: int): bool:
+        b := _seq_buf
+        repeat 28 + n in k:
+            b[k] = 0 as u8
+        end
+        status := bytes[at] as int
+        d1 := n > 1 ? bytes[at + 1] as int : 0
+        d2 := n > 2 ? bytes[at + 2] as int : 0
+        kind := status < 0xf0 ? status & 0xf0 : status
+        b[3] = 253 as u8
+        b[13] = (l.own ? l.port : _seq_port) as u8
+        b[14] = (l.own ? 254 : l.client) as u8
+        b[15] = (l.own ? 253 : l.port) as u8
+        b[16] = (status & 15) as u8
+        mut total := 28
+        if status == 0xf0 or status < 0x80 or status == 0xf7:
+            b[0] = 130 as u8
+            b[1] = 0x04 as u8
+            _set_word(b, 16, n)
+            repeat n in k:
+                b[28 + k] = bytes[at + k]
+            end
+            total += n
+        else kind == 0x80 or kind == 0x90 or kind == 0xa0:
+            b[0] = (kind == 0x90 ? 6 : (kind == 0x80 ? 7 : 8)) as u8
+            b[17] = d1 as u8
+            b[18] = d2 as u8
+        else kind == 0xb0:
+            b[0] = 10 as u8
+            _set_word(b, 20, d1)
+            _set_word(b, 24, d2)
+        else kind == 0xc0 or kind == 0xd0:
+            b[0] = (kind == 0xc0 ? 11 : 12) as u8
+            _set_word(b, 24, d1)
+        else kind == 0xe0:
+            b[0] = 13 as u8
+            _set_word(b, 24, (d1 | (d2 << 7)) - 8192)
+        else status == 0xf2:
+            b[0] = 20 as u8
+            _set_word(b, 24, d1 | (d2 << 7))
+        else status == 0xf1 or status == 0xf3:
+            b[0] = (status == 0xf1 ? 22 : 21) as u8
+            _set_word(b, 24, d1)
+        else:
+            b[0] = match status:
+                0xf6: 40 end
+                0xf8: 36 end
+                0xfa: 30 end
+                0xfb: 31 end
+                0xfc: 32 end
+                0xfe: 42 end
+                else: 41 end
+            end as u8
+        end
+        ret write(_seq_fd, b as void*, total as usize) == (total as size)
+    end
+
+    func _seq_say(i: int): bool:
+        mut l := _seq_links.Get(i)
+        mut alive := true
+        mut pieces := 0
+        until l.sent < l.rest.Len() and pieces < 8:
+            status := l.rest[l.sent] as int
+            mut n := _msg_end(l.rest, l.sent) - l.sent
+            if status == 0xf0 or status < 0x80 or status == 0xf7:
+                pieces++
+                n = 1
+                until l.sent + n < l.rest.Len() and n < 256 and (l.rest[l.sent + n - 1] as int) != 0xf7:
+                    n++
+                end
+            end
+            if not _seq_put(l, l.rest, l.sent, n):
+                code := _errno()
+                alive = code == 11 or code == 4 or code == 12
+                break
+            end
+            l.sent += n
+        end
+        if l.sent >= l.rest.Len():
+            l.rest.Clear()
+            l.sent = 0
+        end
+        _seq_links.Set(i, l)
+        ret alive
+    end
+
+    func _seq_pump():
+        if _seq_fd < 0:
+            ret
+        end
+        _seq_hear()
+        mut i := _seq_links.Len() - 1
+        until i >= 0:
+            if not _seq_say(i):
+                _seq_drop(i)
+            end
+            i--
+        end
+    end
+
+    func _seq_collect(out &: Vector<Message>):
+        repeat _seq_links.Len() in i:
+            mut l := _seq_links.Get(i)
+            each m in l.ready:
+                out.Push(m)
+            end
+            l.ready.Clear()
+            _seq_links.Set(i, l)
+        end
+    end
+
+    func _seq_send(id: str, bytes: Vector<u8>): bool:
+        i := _seq_find(id)
+        if i < 0:
+            ret false
+        end
+        mut l := _seq_links.Get(i)
+        if l.rest.Len() - l.sent + bytes.Len() > _LIMIT * 2:
+            ret false
+        end
+        each x in bytes:
+            l.rest.Push(x)
+        end
+        _seq_links.Set(i, l)
+        if not _seq_say(i):
+            _seq_drop(i)
+            ret false
+        end
+        ret true
+    end
+end

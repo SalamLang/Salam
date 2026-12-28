@@ -12,9 +12,13 @@
  */
 
 import device.camera
+import filepath
+import gui.device
 import gui.ui
 import mem
 import str
+import video.h264
+import video.mp4
 
 mut ready := false
 mut frames := 0
@@ -25,6 +29,12 @@ mut torch := false
 mut note := ""
 mut found := ""
 mut selfie := false
+mut recording := false
+mut encoder := h264.Encoder {}
+mut movie := mp4.Writer {}
+mut began := 0 as i64
+mut taken := 0 as i64
+mut saved := 0
 
 @trusted "the canvas copies the picture before this returns"
 func preview(f: camera.Frame):
@@ -38,8 +48,68 @@ func preview(f: camera.Frame):
     })
 end
 
+func movie_path(): str:
+    ret filepath.Join(device.DataDir(), "camera.mp4")
+end
+
+@trusted "the frame is encoded before the camera makes the next one"
+func record(f: camera.Frame):
+    if not recording or (began != 0 and f.timestamp - taken < 90000000):
+        ret
+    end
+    raw := camera.LastNV12()
+    if raw.pixels == null or raw.width % 2 != 0 or raw.height % 2 != 0:
+        ret
+    end
+    if began == 0:
+        encoder = h264.NewEncoder(h264.EncoderSettings { width = raw.width, height = raw.height, frame_rate = 10 })
+        movie = mp4.CreateFile(movie_path(), mp4.Settings { width = raw.width, height = raw.height, rotation = raw.rotation })
+        began = f.timestamp
+    end
+    taken = f.timestamp
+    mut good := false
+    packet := encoder.Encode(raw.pixels, raw.stride, good)
+    if good and movie.Video(packet.data, packet.size, (f.timestamp - began) / 1000000, packet.key):
+        saved++
+    else:
+        finish_recording()
+        note = "The recording stopped: the video could not be written."
+    end
+end
+
+func finish_recording():
+    if not recording:
+        ret
+    end
+    recording = false
+    if began == 0:
+        note = "Nothing was recorded."
+        ret
+    end
+    ok := movie.Close()
+    movie.Free()
+    encoder.Free()
+    note = ok ? "Saved " + str.FromInt(saved) + " frames to " + movie_path() : "The video file could not be finished."
+end
+
+func record_button():
+    if recording:
+        finish_recording()
+        ret
+    end
+    if camera.State() != camera.CameraState.Running:
+        note = "Start a camera first."
+        ret
+    end
+    recording = true
+    began = 0
+    saved = 0
+    note = "Recording..."
+end
+
 func count(f: camera.Frame):
     preview(f)
+    record(f)
     frames++
     if since == 0:
         since = f.timestamp
@@ -130,6 +200,7 @@ func opened(facing: camera.Facing): camera.Facing:
 end
 
 func open(facing: camera.Facing):
+    finish_recording()
     frames = 0
     since = 0
     fps = 0
@@ -140,10 +211,11 @@ func open(facing: camera.Facing):
 end
 
 func stop():
+    note = ""
+    finish_recording()
     camera.Close()
     ui.ById("preview").ClearFrame()
     torch = false
-    note = ""
 end
 
 func flip_torch():
@@ -203,6 +275,13 @@ page:
                 radius = 8
                 click = (): open(camera.Facing.Front) end
                 content = "Front camera"
+            end
+            button:
+                id = "record"
+                padding = 10, 14
+                radius = 8
+                click = record_button
+                content = recording ? "Stop recording" : "Record"
             end
             button:
                 id = "torch"

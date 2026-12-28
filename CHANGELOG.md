@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `rand` has the seeded generator `Rng` with `NewRng`, which `matrix` and `ai.tensor` each had a copy of. `matrix.Rng` and `tensor.Rng` are now aliases of `rand.Rng` and give the same numbers as before. Part of #6386.
 - `ai.nn` has `MatrixDataset`, `BatchIter`, `XTensor`, `YLabels` and `LoadImageFolder`, which moved there from `data`. The `data` names still work and are deprecated; `data.MatrixDataset` and `data.BatchIter` are aliases of the `ai.nn` types. Part of #6386.
 - Native pages run `drag enter`, `drag over`, `drag leave`, `drop` and `paste`, which never ran before. Files dragged from the file manager onto the window reach `files.EventFiles()` on Linux (X11) and 64 bit Windows, elements with `draggable` can be dragged within the page, and Ctrl+V passes clipboard files or an image. On the web a page with a `drop` handler no longer needs its own `dragover` code to stop the browser opening the file. macOS, Wayland, Android and iOS do not take dropped files; `ui.CanDropFiles()` says so. `gui.window` gains `AcceptFiles` and `ClipboardFiles`, `gui.ui` gains `NativeHandle`, and `gui.drop` on Windows now returns the dropped files instead of an empty list. Part of #6941.
 - A route listed in `public/_stream` now also sends its page region by region: what stands above a slow `load(...)` reaches the browser while the call runs, and each result follows before the next call starts, with no script and no change to hydration. A route with a render cache rule is still sent whole. It needs the early head flush, so a page that sets its title or status from server data does not stream. Checked over loopback on Linux in English and Persian; not tried behind a proxy (#6240).
@@ -955,6 +956,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.
 - `net.http`: on macOS and 64-bit x86 Windows a server now serves its connections from a pool of worker threads, as on Linux, not one thread per connection. A worker may take several ready connections and serve them one after another, so a request can wait for another handler that blocks for long. Start such a server with `SALAM_HTTP_EVENTS=0` (#6115).

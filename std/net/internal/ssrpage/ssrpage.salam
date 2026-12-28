@@ -77,6 +77,14 @@ mut _pg_title_heap := false
 
 mut _pg_early := ""
 
+mut _pg_conn := 0 as i64
+
+mut _pg_flushed := 0
+
+mut _pg_open_html := Vector {} as Vector<i64>
+
+mut _pg_open_len := Vector {} as Vector<int>
+
 mut _pg_write := ""
 
 mut _pg_write_heap := false
@@ -134,6 +142,9 @@ func _pg_clear_text():
     _pg_write_heap = false
     if _pg_early.Len() > 0: mem.Free(_pg_early as void*) end
     _pg_early = ""
+    _pg_flushed = 0
+    _pg_open_html.Clear()
+    _pg_open_len.Clear()
 end
 
 func _pg_free_temps():
@@ -922,6 +933,34 @@ func _pg_ns_find(pattern: str): int:
     ret -1
 end
 
+func _pg_flush():
+    if _pg_early.Len() == 0 or _pg_open_len.Len() == 0: ret end
+    mark := _pg_shell.Find("<!--salam:")
+    if mark < 0: ret end
+    mut skip := mark + _pg_flushed
+    mut sb := str.NewBuilder()
+    repeat _pg_open_len.Len() in i:
+        n := _pg_open_len.Get(i)
+        if skip >= n:
+            skip -= n
+        else:
+            html := (_pg_open_html.Get(i) as void*) as str
+            piece := html.Substr(skip, n - skip)
+            str.BufAppend(sb, piece)
+            mem.Free(piece as void*)
+            skip = 0
+        end
+    end
+    added := str.BufStr(sb)
+    str.BufFree(sb)
+    if added.Len() > 0 and http._StreamPush(_pg_conn, added):
+        _pg_flushed += added.Len()
+        _pg_early = PageTake(_pg_early, added)
+    else:
+        mem.Free(added as void*)
+    end
+end
+
 @en "PageInit"
 @fa "آماده سازی صفحه"
 pub func PageInit(dir: str, base: str): bool:
@@ -1462,15 +1501,33 @@ pub func PageEarly(c: i64, pattern: str):
     end
     if http._StreamChunk(c, part):
         _pg_early = part
+        _pg_conn = c
     else:
         mem.Free(part as void*)
     end
 end
 
+@en "PageOpen"
+@fa "گشایش ناحیه"
+pub func PageOpen(html: str, at: int, num: int):
+    nt := str.FromInt(num as i64)
+    _pg_open_html.Push((html as void*) as i64)
+    _pg_open_len.Push(at + 13 + nt.Len())
+    mem.Free(nt as void*)
+    _pg_flush()
+end
+
+@en "PageClose"
+@fa "بستن ناحیه"
+pub func PageClose():
+    _h := _pg_open_html.Pop()
+    _n := _pg_open_len.Pop()
+end
+
 @en "PageRespond"
 @fa "پاسخ صفحه کامل"
 pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
-    if _pg_over_budget():
+    if _pg_over_budget() and _pg_flushed == 0:
         ssr.Respond(
             c,
             504,

@@ -98,6 +98,8 @@ expect "$plug/out/project/settings.gradle.kts" 'include(":salam_my_dep_0")'
 expect "$plug/out/project/app/build.gradle.kts" 'implementation(project(":salam_my_dep_0"))'
 expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation("com.google.code.gson:gson:2.11.0")'
 expect "$plug/out/project/salam_my_dep_0/src/main/java/ir/test/dep/Empty.java" 'class Empty'
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'compileOnly(project(":salam_bridge"))'
+expect "$plug/out/project/salam_bridge/src/main/java/ir/salamlang/plugin/SalamEvents.kt" 'object SalamEvents'
 printf '[plugin.android]\ndependencies = ["a:b:1\\")"]\n' >"$plug/dep/salam.toml"
 refuse "group:artifact:version" "$plug/app/main.salam" --out "$plug/out" --no-apk
 printf '[plugin.android]\ndir = "../app"\n' >"$plug/dep/salam.toml"

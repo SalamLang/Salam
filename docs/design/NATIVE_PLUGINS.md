@@ -1,7 +1,6 @@
 # Packages with native Android and iOS code
 
-Status: the Android half is built. The iOS half and events from a plugin to the
-program are not.
+Status: the Android half is built, both calls and events. The iOS half is not.
 
 ## A package
 
@@ -46,6 +45,32 @@ A call runs on the thread that made it, which for a page is the Salam UI thread,
 never the Android main thread. Code that touches views uses
 `activity.runOnUiThread`. A call blocks the page until it returns.
 
+## Events
+
+A call answers once. What happens later (a sensor value, a finished purchase) is
+posted by name from the plugin, from any thread:
+
+```java
+import ir.salamlang.plugin.SalamEvents;
+
+SalamEvents.post("battery", "80 312");
+```
+
+```salam fragment
+plugin.On("battery", (text: str): show(text) end)
+```
+
+Call `On` from the page code. Hooks then run on the Salam UI thread, and the page
+is drawn again after them. Each
+name has one hook; a second `On` replaces it. Events wait in the app's memory,
+the newest 256 of each name, until the program asks for them, so one posted
+before `On` is not lost. They do not survive the process: a receiver that the
+system starts while the app is closed has to store its data itself.
+
+`SalamEvents` is part of the app. A plugin module compiles against a copy of it
+(`salam_bridge`, `compileOnly`), so there is one class in the APK. Hooks are
+delivered by the native page loop; a program without a `page:` gets none.
+
 ## The app build
 
 The tool reads the `salam.toml` of the project, of its `path` dependencies and
@@ -70,7 +95,7 @@ The `dir` must stay inside the package, and a dependency must be exactly
   `@objc` classes, `Info.plist` keys merged into the app's (two packages setting
   one key to different values is an error that names both) and Swift packages.
   It needs Xcode, so only CI can check it.
-- Events from a plugin to the program (callbacks). The plan is a
-  `Plugins.post(name, text)` on the host that queues and wakes the UI thread,
-  delivered to a `plugin.On(name, hook)` on that thread.
 - Prebuilt `.aar` and `.so` files inside a package.
+
+`examples/mobile/plugin` is a package with its own Java code and an app that
+uses it, and is a starting point for a new plugin.

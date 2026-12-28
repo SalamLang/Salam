@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.webrtc.peer` carries VP8 video: `Config.video` adds a video section, `SendVideo` and `ReadVideo` move whole encoded frames (encode and decode them with `video.vp8`), and key frames are asked for and reported with RTCP PLI (`RequestKeyFrame`, `KeyFrameWanted`). Checked between two Salam peers and against headless Chromium in both roles on one machine. No bandwidth estimation, no resending of lost packets, no H.264, and not tried across networks, with Firefox or on phones. Part of #5653.
 - A new example, `examples/hid`, lists the HID and USB devices and shows the reports of a chosen HID device, on the Linux desktop and in the browser. Built for both and run without a device attached, not tried with real hardware. Part of #5659.
 - A new example, `examples/mobile/track`, follows the location and draws the track on a map with speed, heading and distance. Checked in headless Chromium with emulated positions and built for the Linux desktop, not tried on a phone. Part of #5655.
 - The `web view` element (`نمایش وب`) works in Android apps: the same page source as on the web, shown by an `android.webkit.WebView` that follows the layout, scrolling and navigation, with no JavaScript bridge or file access. iOS and desktop show a placeholder that opens the address in the browser. Compiled into the app shell and checked headlessly, not run on a phone or an emulator (Part of #5696).

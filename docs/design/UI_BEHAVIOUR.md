@@ -127,8 +127,12 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
    under `prefers-reduced-motion: no-preference`; errors are E200 and E295.
    `play` inside `when`/`if` and `animated` are not built yet.
 2. Native keyframe track. Done in `std/gui/ui/play.salam` for frames,
-   settings and `play = Name[, duration[, delay]]`; native pages do not read a
-   reduced motion setting yet. As in a browser, an element that is not
+   settings and `play = Name[, duration[, delay]]`. While the system asks for
+   less motion nothing plays and `if reduced motion:` applies; `gui.ui` reads
+   the setting when the page opens and again when the window gets the focus or
+   the app resumes (the GTK animation setting on X11, "show animations" on
+   Windows, the accessibility setting on macOS and iOS, a zero animator
+   duration on Android). As in a browser, an element that is not
    displayed runs nothing and starts over when shown, and a property an
    animation is setting does not start a transition. Tests are `keyframes` and
    `keyframes_state` under `tests/*/ui`.

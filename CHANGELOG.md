@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.files` can pick a folder on Linux desktops: `HasFolders` says whether the platform can, `RequestFolder` asks through the file chooser portal (version 3 or newer) and `Picked` gives the folder's path with the type `inode/directory`. Other platforms return false for now. Checked against a stand-in portal, not with a real desktop dialog. Part of #5666.
 - `net.webrtc.peer` carries VP8 video: `Config.video` adds a video section, `SendVideo` and `ReadVideo` move whole encoded frames (encode and decode them with `video.vp8`), and key frames are asked for and reported with RTCP PLI (`RequestKeyFrame`, `KeyFrameWanted`). Checked between two Salam peers and against headless Chromium in both roles on one machine. No bandwidth estimation, no resending of lost packets, no H.264, and not tried across networks, with Firefox or on phones. Part of #5653.
 - A new example, `examples/hid`, lists the HID and USB devices and shows the reports of a chosen HID device, on the Linux desktop and in the browser. Built for both and run without a device attached, not tried with real hardware. Part of #5659.
 - A new example, `examples/mobile/track`, follows the location and draws the track on a map with speed, heading and distance. Checked in headless Chromium with emulated positions and built for the Linux desktop, not tried on a phone. Part of #5655.

@@ -482,6 +482,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Builds with the native and LLVM backends check only the std function bodies a program reaches, as the C backend and `salam check` already did, so a std body nothing calls is no longer checked (`--check-std` checks all of them). A hello world with `--libc=system` builds in about 225 ms instead of 335 ms, and with the default libc in about 625 ms instead of 670 ms, on a 6 core x86-64 Linux machine held to two cores. Part of #5160.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.

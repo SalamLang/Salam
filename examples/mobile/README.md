@@ -31,6 +31,7 @@ single `page:` file next to a `salam.toml`.
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
 | [cast](cast/main.salam)               | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
 | [widget](widget/main.salam)           | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
+| [track](track/main.salam)             | live track on a map with speed, heading and distance                                           | location                                        |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
 ([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a
@@ -85,6 +86,7 @@ salam build --platform=web main.salam --output=index.html
 | files       | Works as on a phone, on files kept in the browser.                                                               |
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
+| track       | Follows the position the browser gives. A computer usually has no speed or compass.                              |
 | camera      | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
 | scan        | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |

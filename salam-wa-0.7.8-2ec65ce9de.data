@@ -147826,6 +147826,596 @@ st[0].order.Free()
 st[0].resolving.Free()
 mem.Free(st as void*)
 end
+@en "device/agenda"
+@fa "دفتر قرار"
+package agenda
+import encoding.ical
+import str
+@en "AccessState"
+@fa "وضعیت دسترسی"
+pub enum AccessState:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Ready"
+@fa "آماده"
+Ready, @en "Denied"
+@fa "رد شده"
+Denied
+end
+@en "Source"
+@fa "منبع"
+pub struct Source:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "account"
+@fa "حساب"
+pub account: str = ""
+@en "writable"
+@fa "نوشتنی"
+pub writable: bool = false
+@en "color"
+@fa "رنگ"
+pub color: int = 0
+end
+func _unsupported(): Error:
+ret Error.New(ErrorKind.Other, "no calendar store on this platform").Wrap("agenda")
+end
+func _length(event: ical.Event): i64 throw:
+if event.finish.IsSet():
+span := try ical.Instant(event.finish) - try ical.Instant(event.start)
+if span >= 0:
+ret span
+end
+end
+ret event.start.date_only ? 86400 as i64 : 3600 as i64
+end
+func _moved(like: ical.Time, seconds: i64): ical.Time:
+mut out := ical.FromUnix(seconds)
+out.utc = like.utc
+out.date_only = like.date_only
+out.zone = str.Clone(like.zone)
+ret out
+end
+func _same(t: ical.Time): ical.Time:
+if not t.IsSet():
+ret ical.Time {}
+end
+ret _moved(t, ical.ToUnix(t))
+end
+func _at(like: ical.Time, instant: i64): ical.Time throw:
+if like.utc or like.date_only or like.zone == "":
+ret _moved(like, instant)
+end
+mut utc := ical.FromUnix(instant)
+utc.utc = true
+mut out := try ical.ToZone(utc, like.zone)
+out.zone = str.Clone(like.zone)
+ret out
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "Access"
+@fa "دسترسی"
+pub func Access(): AccessState:
+ret match _os_access():
+1: AccessState.Ready end
+2: AccessState.Denied end
+else: AccessState.Idle end
+end
+end
+@en "RequestAccess"
+@fa "درخواست دسترسی"
+pub func RequestAccess(): bool:
+ret _os_request()
+end
+@en "Sources"
+@fa "منبع ها"
+pub func Sources(): Vector<Source> throw:
+if not _os_supported():
+throw _unsupported()
+end
+ret try _os_sources()
+end
+@en "Events"
+@fa "رویداد ها"
+pub func Events(first: ical.Time, last: ical.Time, source: str = "", limit: int = 200): Vector<ical.Event> throw:
+if not _os_supported():
+throw _unsupported()
+end
+if not first.IsSet() or not last.IsSet() or limit <= 0:
+throw Error.New(ErrorKind.Other, "a range and a limit above zero are needed").Wrap("agenda")
+end
+ret try _os_events(first, last, source, limit)
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(event: ical.Event, source: str = ""): str throw:
+if not _os_supported():
+throw _unsupported()
+end
+if not event.start.IsSet():
+throw Error.New(ErrorKind.Other, "an event needs a start").Wrap("agenda")
+end
+if event.finish.IsSet():
+starts := try ical.Instant(event.start)
+ends := try ical.Instant(event.finish)
+if ends < starts:
+throw Error.New(ErrorKind.Other, "the event ends before it starts").Wrap("agenda")
+end
+end
+ret try _os_save(event, source)
+end
+@en "Delete"
+@fa "حذف"
+pub func Delete(uid: str) throw:
+if not _os_supported():
+throw _unsupported()
+end
+if str.Equals(uid, ""):
+throw Error.New(ErrorKind.Other, "the uid is empty").Wrap("agenda")
+end
+try _os_delete(uid)
+end
+package agenda
+import encoding.ical
+import str
+if SALAM_OS_ANDROID:
+import conv
+extern:
+func salam_host_calendar(op: int, record: str): str
+end
+func _number(text: str): i64:
+mut value := 0 as i64
+try:
+value = try conv.ParseInt(text)
+catch _e:
+value = 0 as i64
+end
+ret value
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_access(): int:
+reply := salam_host_calendar(4, "")
+ret reply.StartsWith("+") ? _number(reply.Substr(1, reply.Len() - 1)) as int : 0
+end
+func _os_request(): bool:
+ret salam_host_calendar(5, "").StartsWith("+")
+end
+func _ask(op: int, record: str): str throw:
+reply := str.Clone(salam_host_calendar(op, record))
+if not reply.StartsWith("+"):
+throw Error.New(ErrorKind.Other, reply.Len() > 1 ? reply.Substr(1, reply.Len() - 1) : "the calendar did not answer").OwnMessage().Wrap("agenda")
+end
+ret reply.Substr(1, reply.Len() - 1)
+end
+func _records(text: str): Vector<str>:
+if text == "":
+ret Vector {}
+end
+ret text.Split("\x1e")
+end
+func _clean(text: str): str:
+ret str.Replace(str.Replace(text, "\x1f", " "), "\x1e", " ")
+end
+func _when(t: ical.Time): str:
+ret str.FromInt(ical.ToUnix(t)) + "\x1f" + (t.utc ? "1" : "0") + "\x1f" + _clean(t.zone)
+end
+func _time(seconds: str, all_day: bool, zone: str): ical.Time:
+mut out := ical.FromUnix(_number(seconds))
+out.date_only = all_day
+out.utc = not all_day and zone == ""
+out.zone = all_day ? "" : str.Clone(zone)
+ret out
+end
+func _os_sources(): Vector<Source> throw:
+mut out := Vector {} as Vector<Source>
+each line in _records(try _ask(0, "")):
+part := line.Split("\x1f")
+if part.Len() < 5:
+continue
+end
+out.Push(Source {
+id = str.Clone(part.Get(0)),
+name = str.Clone(part.Get(1)),
+account = str.Clone(part.Get(2)),
+writable = part.Get(3) == "1",
+color = _number(part.Get(4)) as int
+})
+end
+ret out
+end
+func _os_events(first: ical.Time, last: ical.Time, source: str, limit: int): Vector<ical.Event> throw:
+record := _when(first) + "\x1f" + _when(last) + "\x1f" + _clean(source) + "\x1f" + str.FromInt(limit as i64)
+mut out := Vector {} as Vector<ical.Event>
+each line in _records(try _ask(1, record)):
+part := line.Split("\x1f")
+if part.Len() < 10:
+continue
+end
+all_day := part.Get(6) == "1"
+zone := part.Get(7)
+out.Push(ical.Event {
+uid = str.Clone(part.Get(0)),
+summary = str.Clone(part.Get(1)),
+description = str.Clone(part.Get(2)),
+location = str.Clone(part.Get(3)),
+start = _time(part.Get(4), all_day, zone),
+finish = _time(part.Get(5), all_day, zone),
+rrule = str.Clone(part.Get(8)),
+alarm_minutes = _number(part.Get(9)) as int
+})
+end
+ret out
+end
+func _os_save(event: ical.Event, source: str): str throw:
+if event.exdates.Len() > 0 or event.rdates.Len() > 0:
+throw Error.New(ErrorKind.Other, "excluded and added dates cannot be saved on Android yet").Wrap("agenda")
+end
+start := event.start
+mut finish := event.finish
+if not finish.IsSet():
+finish = try _at(start, try ical.Instant(start) + try _length(event))
+end
+record := _clean(event.uid) + "\x1f" + _clean(source) + "\x1f" + _clean(event.summary) + "\x1f" + _clean(event.description) + "\x1f" + _clean(event.location) + "\x1f" + _when(start) + "\x1f" + _when(finish) + "\x1f" + (start.date_only ? "1" : "0") + "\x1f" + _clean(event.rrule) + "\x1f" + str.FromInt(event.alarm_minutes as i64)
+ret try _ask(2, record)
+end
+func _os_delete(uid: str) throw:
+_reply := try _ask(3, _clean(uid))
+end
+end
+package agenda
+import encoding.ical
+import encoding.uuid
+import os
+import str
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+extern:
+func open(path: str, flags: int, ...): int
+func flock(fd: int, operation: int): int
+func close(fd: int): int
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_access(): int:
+ret 1
+end
+func _os_request(): bool:
+ret true
+end
+func _dir(): str:
+base := os.Env("XDG_DATA_HOME")
+if base.Len() > 0:
+ret base + "/salam-agenda"
+end
+ret os.Env("HOME") + "/.local/share/salam-agenda"
+end
+func _name_ok(source: str): bool:
+ret source.Len() > 0 and not str.Contains(source, "/") and not str.StartsWith(source, ".")
+end
+func _path(source: str): str:
+ret _dir() + "/" + source + ".ics"
+end
+func _names(): Vector<str>:
+mut out := Vector {} as Vector<str>
+each name in os.ListDir(_dir()):
+if str.EndsWith(name, ".ics") and not str.StartsWith(name, "."):
+mut at := out.Len()
+out.Push(str.Clone(name.Substr(0, name.Len() - 4)))
+until at > 0 and str.Compare(out.Get(at), out.Get(at - 1)) < 0:
+held := out.Get(at)
+out.Set(at, out.Get(at - 1))
+out.Set(at - 1, held)
+at--
+end
+end
+end
+ret out
+end
+func _lock(): int throw:
+_made := os.MkdirAll(_dir())
+fd := open(_dir() + "/.lock", 2 | 64 | 0x80000, 384)
+if fd < 0:
+throw Error.New(ErrorKind.Other, "cannot lock " + _dir()).OwnMessage().Wrap("agenda")
+end
+if flock(fd, 2) != 0:
+_closed := close(fd)
+throw Error.New(ErrorKind.Other, "cannot lock " + _dir()).OwnMessage().Wrap("agenda")
+end
+ret fd
+end
+func _kept(block: str, name: str): bool:
+if block == "VCALENDAR":
+ret name == "VERSION" or name == "PRODID" or name == "X-WR-CALNAME"
+end
+if block == "VALARM":
+ret name == "ACTION" or name == "DESCRIPTION" or name == "TRIGGER"
+end
+if block == "VEVENT":
+known := " UID DTSTAMP DTSTART DTEND DURATION SUMMARY DESCRIPTION LOCATION URL STATUS RRULE EXDATE RDATE "
+ret known.Includes(" " + name + " ")
+end
+ret false
+end
+func _lossless(text: str): bool:
+mut blocks := Vector {} as Vector<str>
+mut alarms := 0
+each raw in text.Split("\n"):
+line := raw.Trim()
+if line.Len() == 0 or raw.StartsWith(" ") or raw.StartsWith("\t"):
+continue
+end
+mut end_at := 0
+until end_at < line.Len() and line[end_at] as int != 58 and line[end_at] as int != 59:
+end_at++
+end
+name := line.Substr(0, end_at).Upper()
+value := end_at < line.Len() ? line.Substr(end_at + 1, line.Len() - end_at - 1) : ""
+if name == "BEGIN":
+block := value.Upper()
+if block != "VCALENDAR" and block != "VEVENT" and block != "VALARM":
+ret false
+end
+if block == "VEVENT":
+alarms = 0
+end
+if block == "VALARM":
+alarms++
+if alarms > 1:
+ret false
+end
+end
+blocks.Push(block)
+else name == "END":
+if blocks.Len() > 0:
+_left := blocks.Pop()
+end
+else blocks.Len() == 0 or not _kept(blocks.Get(blocks.Len() - 1), name):
+ret false
+end
+end
+ret true
+end
+func _editable(source: str) throw:
+file := _path(source)
+if os.Exists(file) and not _lossless(os.ReadFile(file)):
+throw Error.New(ErrorKind.Other, file + " holds data that saving would drop, so it is left as it is").OwnMessage().Wrap("agenda")
+end
+end
+func _load(source: str): ical.Calendar throw:
+file := _path(source)
+if not os.Exists(file):
+ret ical.Calendar {}
+end
+ret try ical.Parse(os.ReadFile(file))
+end
+func _store(source: str, cal &: ical.Calendar) throw:
+scratch := _dir() + "/." + source + ".new"
+text := ical.Format(cal)
+wrote := os.WriteFile(scratch, text)
+if wrote < 0 or not str.Equals(os.ReadFile(scratch), text) or os.Move(scratch, _path(source)) != 0:
+_gone := os.Remove(scratch)
+throw Error.New(ErrorKind.Other, "cannot write " + _path(source)).OwnMessage().Wrap("agenda")
+end
+end
+func _times(list: Vector<ical.Time>): Vector<ical.Time>:
+mut out := Vector {} as Vector<ical.Time>
+each t in list:
+out.Push(_same(t))
+end
+ret out
+end
+func _copy(e: ical.Event): ical.Event:
+ret ical.Event {
+uid = str.Clone(e.uid),
+summary = str.Clone(e.summary),
+description = str.Clone(e.description),
+location = str.Clone(e.location),
+url = str.Clone(e.url),
+status = str.Clone(e.status),
+rrule = str.Clone(e.rrule),
+exdates = _times(e.exdates),
+rdates = _times(e.rdates),
+start = _same(e.start),
+finish = _same(e.finish),
+stamp = _same(e.stamp),
+alarm_minutes = e.alarm_minutes
+}
+end
+func _os_sources(): Vector<Source> throw:
+mut out := Vector {} as Vector<Source>
+each name in _names():
+out.Push(Source { id = name, name = name, writable = true })
+end
+if out.Len() == 0:
+out.Push(Source { id = "default", name = "default", writable = true })
+end
+ret out
+end
+func _overlapping(e: ical.Event, first: i64, last: ical.Time, limit: int, out &: Vector<ical.Event>) throw:
+length := try _length(e)
+mut lower := ical.FromUnix(length > 0 ? first - length + 1 : first)
+lower.utc = true
+starts := try ical.Occurrences(e, lower, last, limit)
+each at in starts:
+mut one := _copy(e)
+one.start = _same(at)
+like := e.finish.IsSet() ? e.finish : e.start
+if like.utc or like.zone != "":
+one.finish = try _at(like, try ical.Instant(at) + length)
+else:
+one.finish = _moved(at, ical.ToUnix(at) + length)
+end
+out.Push(one)
+end
+end
+func _os_events(first: ical.Time, last: ical.Time, source: str, limit: int): Vector<ical.Event> throw:
+mut found := Vector {} as Vector<ical.Event>
+begin := try ical.Instant(first)
+each name in _names():
+if source != "" and not str.Equals(source, name):
+continue
+end
+mut cal := try _load(name)
+each e in cal.events:
+try _overlapping(e, begin, last, limit, found)
+end
+ical.Free(cal)
+end
+mut at := Vector {} as Vector<i64>
+each e in found:
+at.Push(try ical.Instant(e.start))
+end
+mut out := Vector {} as Vector<ical.Event>
+mut taken := Vector {} as Vector<bool>
+repeat found.Len():
+taken.Push(false)
+end
+until out.Len() < limit and out.Len() < found.Len():
+mut best := -1
+repeat found.Len() in i:
+if not taken.Get(i) and (best < 0 or at.Get(i) < at.Get(best)):
+best = i
+end
+end
+taken.Set(best, true)
+out.Push(found.Get(best))
+end
+ret out
+end
+func _find(cal: ical.Calendar, uid: str): int:
+each i, e in cal.events:
+if str.Equals(e.uid, uid):
+ret i
+end
+end
+ret -1
+end
+func _holder(uid: str): str throw:
+each name in _names():
+mut cal := try _load(name)
+at := _find(cal, uid)
+ical.Free(cal)
+if at >= 0:
+ret name
+end
+end
+ret ""
+end
+func _fresh(event: ical.Event, uid: str): ical.Event throw:
+mut one := _copy(event)
+one.uid = str.Clone(uid)
+if not one.finish.IsSet():
+one.finish = try _at(one.start, try ical.Instant(one.start) + try _length(event))
+end
+ret one
+end
+func _os_save(event: ical.Event, source: str): str throw:
+fd := try _lock()
+mut uid := ""
+try:
+uid = try _write(event, source)
+catch e:
+_closed := close(fd)
+throw e
+end
+_done := close(fd)
+ret uid
+end
+func _write(event: ical.Event, source: str): str throw:
+editing := not str.Equals(event.uid, "")
+mut name := str.Clone(source)
+if editing:
+name = try _holder(event.uid)
+end
+if editing and name == "":
+throw Error.New(ErrorKind.Other, "no event has this uid").Wrap("agenda")
+end
+if name == "":
+name = "default"
+end
+if not _name_ok(name):
+throw Error.New(ErrorKind.Other, "a source name has no / and does not start with a dot").Wrap("agenda")
+end
+uid := editing ? str.Clone(event.uid) : uuid.String(uuid.NewV4())
+try _editable(name)
+mut cal := try _load(name)
+if editing:
+at := _find(cal, uid)
+if cal.events.Get(at).rrule != "" or cal.events.Get(at).rdates.Len() > 0:
+ical.Free(cal)
+throw Error.New(ErrorKind.Other, "a repeating event cannot be edited yet").Wrap("agenda")
+end
+cal.events.Set(at, try _fresh(event, uid))
+else:
+cal.events.Push(try _fresh(event, uid))
+end
+try _store(name, cal)
+ical.Free(cal)
+ret uid
+end
+func _os_delete(uid: str) throw:
+fd := try _lock()
+try:
+try _drop(uid)
+catch e:
+_closed := close(fd)
+throw e
+end
+_done := close(fd)
+end
+func _drop(uid: str) throw:
+name := try _holder(uid)
+if name == "":
+throw Error.New(ErrorKind.Other, "no event has this uid").Wrap("agenda")
+end
+try _editable(name)
+mut cal := try _load(name)
+mut rest := Vector {} as Vector<ical.Event>
+each e in cal.events:
+if not str.Equals(e.uid, uid):
+rest.Push(e)
+end
+end
+cal.events = rest
+try _store(name, cal)
+ical.Free(cal)
+end
+end
+package agenda
+import encoding.ical
+if not SALAM_OS_ANDROID and not (SALAM_OS_LINUX and not defined(SALAM_JS)):
+func _os_supported(): bool:
+ret false
+end
+func _os_access(): int:
+ret 0
+end
+func _os_request(): bool:
+ret false
+end
+func _os_sources(): Vector<Source> throw:
+throw _unsupported()
+end
+func _os_events(_first: ical.Time, _last: ical.Time, _source: str, _limit: int): Vector<ical.Event> throw:
+throw _unsupported()
+end
+func _os_save(_event: ical.Event, _source: str): str throw:
+throw _unsupported()
+end
+func _os_delete(_uid: str) throw:
+throw _unsupported()
+end
+end
 @en "authsession"
 @fa "نشست احراز هویت"
 package authsession

@@ -1,0 +1,264 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package screencapture
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_invoke(fn: i64, ...): i64
+        func salam_js_is_nullish(v: i64): bool
+        func salam_js_typeof(v: i64): str
+        func salam_js_obj0(): i64
+        func salam_js_array0(): i64
+        func salam_js_null(): i64
+    end
+
+    mut _run := 0
+    mut _asking := false
+    mut _live := false
+    mut _stream := 0 as i64
+    mut _video := 0 as i64
+    mut _recorder := 0 as i64
+    mut _chunks := 0 as i64
+    mut _error := ""
+    mut _stop_hook := (): ret end
+
+    func _bound(hook: func (i64)): i64:
+        binder := dom.Global("__salam_bind")
+        if salam_js_is_nullish(binder):
+            ret salam_js_invoke(dom.Global("Object"), hook)
+        end
+        ret salam_js_invoke(binder, hook)
+    end
+
+    func _then(promise: i64, good: func (i64), bad: func (i64)):
+        _p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+    end
+
+    func _wake():
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _failed(why: i64):
+        _error = salam_js_is_nullish(why) ? "" : dom.GetStr(why, "name")
+    end
+
+    func _devices(): i64:
+        nav := dom.Global("navigator")
+        ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
+    end
+
+    func _os_supported(): bool:
+        media := _devices()
+        ret not salam_js_is_nullish(media) and
+            salam_js_typeof(dom.GetProp(media, "getDisplayMedia")) == "function"
+    end
+
+    func _end_tracks(stream: i64):
+        tracks := dom.Call0(stream, "getTracks")
+        repeat dom.CountOf(tracks) as int in i:
+            _r := dom.Call0(dom.ItemAt(tracks, i as i64), "stop")
+        end
+    end
+
+    func _release():
+        _run++
+        _asking = false
+        if _live:
+            _live = false
+            _end_tracks(_stream)
+            dom.SetProp(_video, "srcObject", salam_js_null())
+        end
+    end
+
+    func _watch_end(track: i64, run: int):
+        _a := salam_js_call(track, "addEventListener", "ended", _bound((_event: i64):
+            if run == _run:
+                _release()
+                _stop_hook()
+                _wake()
+            end
+        end))
+    end
+
+    func _play(stream: i64, run: int, done: func (bool)):
+        _video = dom.Create("video")
+        dom.SetBool(_video, "muted", true)
+        dom.SetProp(_video, "srcObject", stream)
+        _then(dom.Call0(_video, "play"), (_v: i64):
+            done(run == _run)
+            _wake()
+        end, (why: i64):
+            if run == _run:
+                _failed(why)
+                _release()
+            end
+            done(false)
+            _wake()
+        end)
+    end
+
+    func _os_start(done: func (bool), audio: bool):
+        if _live:
+            done(true)
+            ret
+        end
+        if _asking or not _os_supported():
+            _error = _asking ? "InvalidStateError" : "NotSupportedError"
+            done(false)
+            ret
+        end
+        _asking = true
+        _run++
+        run := _run
+        _error = ""
+        options := salam_js_obj0()
+        dom.SetBool(options, "video", true)
+        dom.SetBool(options, "audio", audio)
+        _then(salam_js_call(_devices(), "getDisplayMedia", options), (stream: i64):
+            if run != _run:
+                _end_tracks(stream)
+                done(false)
+                ret
+            end
+            _asking = false
+            _live = true
+            _stream = stream
+            _watch_end(dom.ItemAt(dom.Call0(stream, "getVideoTracks"), 0 as i64), run)
+            _play(stream, run, done)
+        end, (why: i64):
+            if run == _run:
+                _asking = false
+                _failed(why)
+            end
+            done(false)
+            _wake()
+        end)
+    end
+
+    func _os_active(): bool:
+        ret _live
+    end
+
+    func _os_show(selector: str): bool:
+        element := dom.Query(selector)
+        if not _live or salam_js_is_nullish(element):
+            ret false
+        end
+        dom.SetBool(element, "muted", true)
+        dom.SetBool(element, "autoplay", true)
+        dom.SetProp(element, "srcObject", _stream)
+        ret true
+    end
+
+    func _os_screenshot(): str:
+        if not _live:
+            ret ""
+        end
+        width := dom.GetNum(_video, "videoWidth")
+        height := dom.GetNum(_video, "videoHeight")
+        if width < 1.0 or height < 1.0:
+            ret ""
+        end
+        canvas := dom.Create("canvas")
+        dom.SetNum(canvas, "width", width)
+        dom.SetNum(canvas, "height", height)
+        context := dom.GetContext(canvas, "2d")
+        _d := salam_js_call(context, "drawImage", _video, 0, 0)
+        holder := salam_js_obj0()
+        dom.SetProp(holder, "url", dom.Call0(canvas, "toDataURL"))
+        ret dom.GetStr(holder, "url")
+    end
+
+    func _os_recording(): bool:
+        ret _recorder != 0 and dom.GetStr(_recorder, "state") == "recording"
+    end
+
+    func _os_record(): bool:
+        ctor := dom.Global("MediaRecorder")
+        if not _live or salam_js_is_nullish(ctor) or _os_recording():
+            ret false
+        end
+        _recorder = salam_js_new(ctor, _stream)
+        chunks := salam_js_array0()
+        _chunks = chunks
+        dom.SetProp(_recorder, "ondataavailable", _bound((event: i64):
+            _r := salam_js_call(chunks, "push", dom.GetProp(event, "data"))
+        end))
+        _s := dom.Call0(_recorder, "start")
+        ret true
+    end
+
+    func _download(recorder: i64, chunks: i64, name: str): bool:
+        if dom.CountOf(chunks) == 0 as i64:
+            ret false
+        end
+        kind := salam_js_obj0()
+        dom.SetStr(kind, "type", dom.GetStr(recorder, "mimeType"))
+        blob := salam_js_new(dom.Global("Blob"), chunks, kind)
+        urls := dom.Global("URL")
+        url := salam_js_call(urls, "createObjectURL", blob)
+        link := dom.Create("a")
+        dom.SetProp(link, "href", url)
+        dom.SetStr(link, "download", name)
+        _c := dom.Call0(link, "click")
+        _timer := dom.SetTimeout((): _r := salam_js_call(urls, "revokeObjectURL", url) end, 60000 as i64)
+        ret true
+    end
+
+    func _os_save(name: str, done: func (bool)):
+        if _recorder == 0:
+            done(false)
+            ret
+        end
+        recorder := _recorder
+        chunks := _chunks
+        _recorder = 0
+        _chunks = 0
+        file := str.Clone(name)
+        finish := (_event: i64):
+            done(_download(recorder, chunks, file))
+            _wake()
+        end
+        if dom.GetStr(recorder, "state") == "inactive":
+            finish(0 as i64)
+            ret
+        end
+        _a := salam_js_call(recorder, "addEventListener", "stop", _bound(finish))
+        _s := dom.Call0(recorder, "stop")
+    end
+
+    func _os_stop(): bool:
+        was := _live
+        _recorder = 0
+        _chunks = 0
+        _release()
+        ret was
+    end
+
+    func _os_on_stop(hook: func ()):
+        _stop_hook = hook
+    end
+
+    func _os_last_error(): str:
+        ret _error
+    end
+end

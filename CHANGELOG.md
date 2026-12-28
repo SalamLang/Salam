@@ -9,6 +9,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - New package `device.pip` (Persian `دستگاه.قاب شناور`) is one API for picture in picture: on Android the app floats, by a call or when the user leaves it, and on the web the playing video does. The manifest allows it only for apps that use the package. The web half was checked in Chromium; the Android half is built into an APK, not tried on a phone. Part of #5675.
+- New package `web.screencapture` (Persian `وب.ضبط صفحه`) captures a screen, window or tab in the browser, shows it, takes PNG screenshots and records it to a file. Checked in Chromium on a virtual X display; Firefox and Safari were not tried. Part of #5671.
 - Android home screen widgets: `[widget.<name>]` in `salam.toml` adds one to the app, and `widget.Update` of the new `gui.widget` package (Persian `رابط گرافیکی.ابزارک`) fills it with a title, lines and a progress bar. A tap opens the app with a `salam-widget://` link. Built into an APK, not yet placed on a real home screen; iOS is not built. Part of #5674.
 
 - Native pages on Linux desktops work with screen readers: `gui.ui` serves its accessibility tree over AT-SPI when assistive technology is on (`SALAM_A11Y=1` forces it, `0` turns it off).

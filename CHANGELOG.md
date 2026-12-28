@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New package `device.agenda` (Persian `دستگاه.دفتر قرار`) lists calendars, reads the events of a range and adds, edits and deletes events, using the types of `encoding.ical`. On Android it uses the system calendar, on Linux `.ics` files. The Linux half has tests; the Android half is built into an APK and was not tried on a phone. Part of #5678.
 - `device.screen` (Persian `دستگاه.حفاظت تصویر`) has one screen capture API for every platform and now works in the browser: `Start`, `Capture`, `Screenshot`, `SaveScreenshot`, `Show`, `Record`, `Save`, `Stop`, `OnStop` and `LastError`. A browser asks the person what to share and can record it; Linux X11 starts at once and takes screenshots; other platforms return false with an error name. Earlier `device.screen` calls are unchanged. Checked in Chromium on a virtual X display and on X11; Firefox and Safari were not tried. Part of #5671.
 - `device.sound` reports sound devices being plugged in or pulled out with `OnDevicesChange` (`هنگام تغییر دستگاه‌ها`) on Linux and Windows, and returns false elsewhere. Checked on Linux with ALSA test configurations; not run on Windows (Part of #5662).
 - The native renderer (desktop, Android and iOS) draws `map line` and `map polygon`, which until now showed only on the web, and map tiles from files (`tile url = "tiles/{z}/{x}/{y}.png"`). It does not fetch tiles over HTTP.

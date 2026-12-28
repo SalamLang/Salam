@@ -656,6 +656,7 @@ object Host {
     private fun androidPermissions(name: String): List<String> =
         when (name) {
             "contacts" -> listOf("android.permission.READ_CONTACTS")
+            "calendar" -> listOf("android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR")
             "phone" -> listOf("android.permission.READ_PHONE_STATE")
             "sms" -> listOf("android.permission.SEND_SMS")
             "ussd" -> listOf("android.permission.CALL_PHONE")
@@ -677,7 +678,7 @@ object Host {
         android.os.Build.VERSION.SDK_INT < 23 || a.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     private fun granted(a: Activity, perms: List<String>): Boolean =
-        if (perms.any { it.startsWith("android.permission.BLUETOOTH_") }) {
+        if (perms.any { it.startsWith("android.permission.BLUETOOTH_") || it.endsWith("_CALENDAR") }) {
             perms.all { has(a, it) }
         } else {
             perms.any { has(a, it) }

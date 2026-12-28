@@ -49,6 +49,29 @@ naming a file of steps (`click #id`, `type text`, `key Tab`, `dump`,
 `shot out.png`, `quit`). The `ui` section of `tools/bash/run-tests.sh` builds
 each `tests/<lang>/ui/X.salam` with `--ui=native` and runs it with `X.script`.
 
+### Files: choosing, dropping and pasting
+
+One program handles files the same way everywhere: a `change` handler of an
+`input: type = "file"`, a `drop` handler or a `paste` handler calls
+`files.EventFiles()` of `device.files`.
+
+|              | choose             | drop from the system    | paste a file |
+| ------------ | ------------------ | ----------------------- | ------------ |
+| Web          | yes                | yes                     | yes          |
+| Linux        | xdg desktop portal | X11 (XDND), not Wayland | X11          |
+| Windows      | yes                | 64 bit                  | yes          |
+| macOS        | no chooser yet     | no                      | no           |
+| Android, iOS | system picker      | no                      | no           |
+
+A `draggable` element is dragged inside the page with a mouse or pen, not by
+touch. `ui.CanDropFiles()` answers false where a window cannot take dropped
+files.
+
+The UI script has steps for these: `files #id path...` answers an open file
+chooser, `dragfile #id` and `dragfile leave` move a file drag, `dropfile #id
+path...` drops files, `pastefile path...` pastes them and `dragto #a #b` drags
+one element onto another.
+
 ## `gui.ui` in a web build
 
 A web build has no native engine: the browser holds the elements and the web

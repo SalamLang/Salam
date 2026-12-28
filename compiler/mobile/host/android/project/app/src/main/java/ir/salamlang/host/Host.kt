@@ -942,7 +942,7 @@ object Host {
             if (show) {
                 target.requestFocus()
                 imm.showSoftInput(target, 0)
-            } else {
+            } else if (!Web.hasFocus()) {
                 imm.hideSoftInputFromWindow(target.windowToken, 0)
             }
             (target as? SalamView)?.autofillField(if (show) imeCfg else 0)

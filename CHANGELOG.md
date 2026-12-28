@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The native renderer (desktop, Android and iOS) draws `map line` and `map polygon`, which until now showed only on the web, and map tiles from files (`tile url = "tiles/{z}/{x}/{y}.png"`). It does not fetch tiles over HTTP.
 - New package `web.screencapture` (Persian `وب.ضبط صفحه`) captures a screen, window or tab in the browser, shows it, takes PNG screenshots and records it to a file. Checked in Chromium on a virtual X display; Firefox and Safari were not tried. Part of #5671.
 - Android home screen widgets: `[widget.<name>]` in `salam.toml` adds one to the app, and `widget.Update` of the new `gui.widget` package (Persian `رابط گرافیکی.ابزارک`) fills it with a title, lines and a progress bar. A tap opens the app with a `salam-widget://` link. Built into an APK, not yet placed on a real home screen; iOS is not built. Part of #5674.
 

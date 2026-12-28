@@ -298,39 +298,27 @@ server does not yet know the status, the `ETag`, or whether the render read the 
 not be stored, and streaming is only worth it for the slow render that a cached route mostly avoids. Use
 `stale:` to hide a slow render of a cached page, and `_stream` for pages that cannot be cached.
 
-#### Flushing the head and layout (design, not built)
+#### Early head and per load streaming
 
-Only the preload links leave early today. Sending the head and the layout as well needs an answer to three questions,
-and one condition that the server cannot check at runtime.
+The early flush of the head and the layout described above is built. Its condition is checked by the compiler: a
+program where a page sets a title, meta or status from a server call or a local value, or where a standard style
+is rendered on the server, never flushes early. After the render the server compares the start of the finished
+page with what it sent and, on a difference, sends the whole page after it and logs a warning. The condition is
+for the whole program, not per route, so one dynamic title turns the early flush off everywhere.
 
-The condition: after the render, `_pg_head_apply` rewrites `<title>`, the `<meta>` and `<link>` entries, `lang` and the
-alternate links of the shell from the `data-salam-meta` markers that the page body produced, and those values often come
-from server functions (`title = "slow " + n`). A head sent before the render is therefore right only when the route, its
-layout chain and every component they call contain no head statement that can run. Guessing at runtime (for example
-from the previous render of the route) is not sound, because bytes that left cannot be taken back and the next request
-may take another branch. Only the compiler can prove it, from the call graph of the route.
+The three questions for streaming:
 
-The design that stays sound:
+- Status and headers: they leave before the render, so the status is `200` and no later header or cookie
+  reaches the client. A route that can fail, redirect or set a cookie stays off `public/_stream`.
+- Hydration: nothing changes. The client takes over after the whole page has arrived.
+- A browser without JavaScript: it sees the same HTML in the same order, only earlier. Content that arrives late
+  must be in the HTML itself, not in a script that inserts it.
 
-- The compiler writes the list of routes it proved head-static next to `public/_stream`. A route with any head
-  statement in its closure, or a call it cannot follow, is not on the list.
-- `public/_stream` gets an opt-in word per pattern (`/about/* head`). The head is flushed only for a route that matches
-  the pattern and is on the proven list. Every other route keeps today's behaviour (preload links only).
-- As a guard, the server compares the head of the finished render with the flushed one. A difference is a compiler bug,
-  so it is logged and counted in the metrics, and the test run fails on it.
-
-The three questions:
-
-- Status and headers: the same limits as for a streamed route. The status is `200` and no later header or cookie
-  reaches the client, so a route that can fail, redirect or set a cookie stays off the list of streamed routes. A
-  static head does not change that.
-- Hydration: nothing changes. The head and the layout are plain HTML that the page already has, and the client takes
-  over after the whole page is there. A region that arrives late (per `load` streaming) needs the language to have
-  `load(...)`, which it has not, so that part waits for the language.
-- A browser without JavaScript: it sees the same HTML in the same order, only earlier; nothing in it depends on a
-  script. A late region must carry its content in the HTML, not in a script that inserts it.
-
-Not built: the compiler analysis, the list file and the `head` word.
+Not built: sending each `load(...)` region as its data arrives. The server awaits `load` inside the function
+that renders a view, and a view is returned as one text that is then put into the shell. Only the regions of the
+shell are spliced in order, so a `load` inside a component has no point where the bytes before it can be sent.
+It needs the generated view functions to write to the response as they go, with the same rules as above, or to
+render the loading state first and send the late content after it in a form that works without a script.
 
 ### Metrics
 

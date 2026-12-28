@@ -1114,6 +1114,8 @@ that escapes, is the same move (W163 by default for now), and a move on only
 some paths is W346; an explicit `--ownership=error` makes both errors (E259,
 E347). `--ownership=off|on|warn|error`, error by default; `warn` turns E256 to
 E259 back into W142, W143, W144 and W163. See `docs/design/OWNERSHIP.md`.)
+Freeing a string literal is E378, and freeing the result of a function that
+returns a non-empty literal on some path is W378.
 
 **Generic enums and `?`:** an enum with data may take type
 parameters (`enum Maybe<T>: Some(v: T), Nothing end`). A generic member is

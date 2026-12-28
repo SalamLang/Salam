@@ -50,6 +50,8 @@ Look at how `by_class` adds a name. `groups.get(c)` returns a copy of the Vector
 
 A string literal such as `"hello"` is part of the program and is never freed. A string that is built while the program runs lives on the heap. The rule in the standard library is simple: a function that returns a `str` returns a new string that the caller owns, on every path, so you free it with `mem.Free(s as void*)` when you are done. Follow the same rule in your own functions.
 
+The compiler reports freeing a literal as `E378`, and freeing the result of a function that returns a non-empty literal on some path as `W378`.
+
 {{example.mem-str}}
 
 - `tag` frees the result of `slug` after using it. Writing `ret "#" + slug(title)` instead would leave that string with no owner, and it would never be freed.

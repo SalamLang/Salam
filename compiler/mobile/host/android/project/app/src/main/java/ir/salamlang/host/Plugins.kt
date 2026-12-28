@@ -2,10 +2,14 @@ package ir.salamlang.host
 
 import android.app.Activity
 import android.util.Log
+import ir.salamlang.plugin.SalamEvents
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Modifier
 
 object Plugins {
+    @JvmStatic
+    fun take(name: String): String = SalamEvents.take(name)?.let { "+$it" } ?: ""
+
     @JvmStatic
     fun call(type: String, method: String, arg: String): String {
         val activity = Host.activity ?: return "-the app has no activity"

@@ -20,6 +20,8 @@ import os
 import os.user
 import str
 
+const BRIDGE := "salam_bridge"
+
 struct Plugin:
     pub owner: str = ""
     pub dir: str = ""
@@ -188,12 +190,33 @@ func module_name(owner: str, index: int): str:
     ret str.Clone(str.BufStr(sb))
 end
 
-func module_gradle(p: Plugin, name: str, min_sdk: int): str:
-    mut out := "plugins {\n    alias(libs.plugins.android.library)\n}\n\nandroid {\n" +
-        "    namespace = \"salam.plugin." + name + "\"\n    compileSdk = 36\n" +
+func library_gradle(namespace: str, min_sdk: int): str:
+    ret "plugins {\n    alias(libs.plugins.android.library)\n}\n\nandroid {\n" +
+        "    namespace = \"" + namespace + "\"\n    compileSdk = 36\n" +
         "    defaultConfig {\n        minSdk = " + str.FromInt(min_sdk as i64) + "\n    }\n" +
         "    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n" +
-        "        targetCompatibility = JavaVersion.VERSION_17\n    }\n}\n\ndependencies {\n"
+        "        targetCompatibility = JavaVersion.VERSION_17\n    }\n}\n"
+end
+
+func add_module(project: str, name: str, namespace: str, min_sdk: int):
+    MakeDir(project + "/" + name + "/src/main")
+    Write(project + "/" + name + "/build.gradle.kts", library_gradle(namespace, min_sdk))
+    settings := project + "/settings.gradle.kts"
+    Write(settings, os.ReadFile(settings) + "include(\":" + name + "\")\n")
+end
+
+func add_bridge(project: str, min_sdk: int):
+    add_module(project, BRIDGE, "salam.bridge", min_sdk)
+    source := "/src/main/java/ir/salamlang/plugin"
+    MakeDir(project + "/" + BRIDGE + source)
+    CopyFile(
+        project + "/app" + source + "/SalamEvents.kt", project + "/" + BRIDGE + source + "/SalamEvents.kt"
+    )
+    Write(project + "/" + BRIDGE + "/src/main/AndroidManifest.xml", XML_HEAD + "<manifest " + ANDROID_NS + " />\n")
+end
+
+func module_gradle(p: Plugin): str:
+    mut out := "\ndependencies {\n    compileOnly(project(\":" + BRIDGE + "\"))\n"
     each dep in p.deps:
         out += "    implementation(\"" + dep + "\")\n"
     end
@@ -201,12 +224,15 @@ func module_gradle(p: Plugin, name: str, min_sdk: int): str:
 end
 
 func AddPlugins(plugins: Vector<Plugin>, project: str, min_sdk: int):
+    if plugins.Len() > 0:
+        add_bridge(project, min_sdk)
+    end
     repeat plugins.Len() in i:
         p := plugins.Get(i)
         name := module_name(p.owner, i)
         module := project + "/" + name
         main := module + "/src/main"
-        MakeDir(main)
+        add_module(project, name, "salam.plugin." + name, min_sdk)
         each sub in ["java", "kotlin", "res", "assets"]:
             if os.IsDir(p.dir + "/" + sub):
                 CopyDir(p.dir + "/" + sub, main + "/" + sub)
@@ -217,9 +243,8 @@ func AddPlugins(plugins: Vector<Plugin>, project: str, min_sdk: int):
         else:
             Write(main + "/AndroidManifest.xml", XML_HEAD + "<manifest " + ANDROID_NS + " />\n")
         end
-        Write(module + "/build.gradle.kts", module_gradle(p, name, min_sdk))
-        settings := project + "/settings.gradle.kts"
-        Write(settings, os.ReadFile(settings) + "include(\":" + name + "\")\n")
+        gradle := module + "/build.gradle.kts"
+        Write(gradle, os.ReadFile(gradle) + module_gradle(p))
         app_gradle := project + "/app/build.gradle.kts"
         Write(app_gradle, os.ReadFile(app_gradle) + "\ndependencies {\n    implementation(project(\":" + name + "\"))\n}\n")
         Say("adding the Android code of " + p.owner)

@@ -2468,6 +2468,17 @@ General mapping that applies to all source languages:
 
 ## 8. FFI, concurrency, conditional compilation
 
+**npm packages** (any package, no bindings): `import js`, then
+`import "npm:lodash"` or `import dj "npm:dayjs@^1"`; install with
+`salam add npm:lodash`. Use the name like a JavaScript object:
+`lodash.chunk(a, 2)`, `pkg.Class.New(x)`, `v.prop = 1`, `each x in v:`,
+closures `(x: js.Value): ... end` as callbacks. Results are `js.Value`:
+convert with `.Int()`, `.Float()`, `.Bool()`, `.Str()`, `.Json()`; await with
+`.Await()` or `try v.TryAwait()`; catch exceptions with
+`try pkg.TryCall("name", [js.Of(1)])`. Native builds need Node.js at runtime;
+`--platform=js` calls `require` directly; `page:` builds bundle with esbuild
+or bun. Details: `docs/PACKAGES.md`.
+
 **FFI (call C directly):**
 
 ```salam

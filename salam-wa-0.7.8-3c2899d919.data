@@ -293056,6 +293056,15 @@ end
 repeat nd.names.Len() in k:
 h = _hstr(_hstr(h, nd.names[k]), nd.values[k])
 end
+if nd.kind == "map view":
+each k in nd.kids:
+kid := _e.dom.nodes[k]
+h = _hmix(h, kid.names.Len() as i64)
+repeat kid.names.Len() in j:
+h = _hstr(_hstr(h, kid.names[j]), kid.values[j])
+end
+end
+end
 ri := node < _e.node_run.Len() ? _e.node_run[node] : -1
 if ri >= 0:
 h = _run_hash(h, ri)
@@ -294544,6 +294553,9 @@ end
 func _paint_chrome(cv &: paint.Canvas, node: int, b: _Box, g: _Geo, s &: style.Style, u: _Used):
 nd := _e.dom.nodes[node]
 c := _content_box(node)
+if nd.kind == "map view":
+_paint_map(cv, node)
+end
 switch nd.k:
 _K_IMAGE:
 _paint_image(cv, node, b, g, s)
@@ -300243,8 +300255,10 @@ ret _shell_open(url)
 end
 package ui
 import encoding.qrcode
+import fs
 import math
 import str
+import gui.color
 import gui.paint
 import gui.style
 const _QR_SIDE := 200.0
@@ -300370,6 +300384,133 @@ lon := _attr_f(node, "data-lon", 0.0)
 dx = _map_x(lon, world) - _map_x(_attr_f(map, "data-lon", 0.0), world)
 dx -= math.Round(dx / world) * world
 dy = _map_y(lat, world) - _map_y(_attr_f(map, "data-lat", 0.0), world)
+end
+func _map_color(node: int, name: str, dflt: str): paint.Color:
+mut c := color.Color {}
+text := _attr(_e.dom, node, name)
+if text.Len() == 0 or not color.Parse(text, c):
+_ok := color.Parse(dflt, c)
+end
+ret _ucol(c, paint.Color { a = 255 })
+end
+func _map_path(node: int, map: int, world: f64, out &: paint.Path): int:
+mut parts := str.Split(_attr(_e.dom, node, "data-points"), ";")
+defer parts.Free()
+b := _e.boxes[map]
+cx := _map_x(_attr_f(map, "data-lon", 0.0), world)
+cy := _map_y(_attr_f(map, "data-lat", 0.0), world)
+mut count := 0
+mut prev := 0.0
+each part in parts:
+mut pair := str.Split(part, ",")
+if pair.Len() >= 2:
+lat_text := str.Trim(pair[0])
+lon_text := str.Trim(pair[1])
+if lat_text.Len() > 0 and lon_text.Len() > 0:
+mut x := _map_x(lon_text.ToFloat(), world) - cx
+x -= math.Round((x - (count == 0 ? 0.0 : prev)) / world) * world
+prev = x
+px := (b.x + b.w / 2.0 + x) * _e.scale
+py := (b.y + b.h / 2.0 + _map_y(lat_text.ToFloat(), world) - cy) * _e.scale
+if count == 0:
+out.MoveTo(px, py)
+else:
+out.LineTo(px, py)
+end
+count++
+end
+_sfree(lat_text)
+_sfree(lon_text)
+end
+each piece in pair:
+_sfree(piece)
+end
+pair.Free()
+_sfree(part)
+end
+ret count
+end
+func _map_tiles(cv &: paint.Canvas, map: int, zoom: int, world: f64):
+source := _attr(_e.dom, map, "data-tiles")
+if source.Len() == 0 or source.StartsWith("http:") or source.StartsWith("https:"):
+ret
+end
+b := _e.boxes[map]
+left := _map_x(_attr_f(map, "data-lon", 0.0), world) - b.w / 2.0
+top := _map_y(_attr_f(map, "data-lat", 0.0), world) - b.h / 2.0
+count := 1 << zoom
+first_x := math.Floor(left / 256.0) as int
+last_x := math.Floor((left + b.w) / 256.0) as int
+first_y := math.MaxI(0, math.Floor(top / 256.0) as int)
+last_y := math.MinI(count - 1, math.Floor((top + b.h) / 256.0) as int)
+z := str.FromInt(zoom as i64)
+ty := first_y
+repeat math.MaxI(0, last_y - ty + 1) in row:
+repeat math.MaxI(0, last_x - first_x + 1) in col:
+x := first_x + col
+y := ty + row
+across := str.FromInt(((x % count + count) % count) as i64)
+down := str.FromInt(y as i64)
+with_z := str.Replace(source, "{z}", z)
+with_x := str.Replace(with_z, "{x}", across)
+path := str.Replace(with_x, "{y}", down)
+file := _file_of(path)
+if fs.Exists(file):
+k := _image_index(path)
+if _img_ok[k]:
+dst := _rect(
+b.x + (x as f64) * 256.0 - left,
+b.y + (y as f64) * 256.0 - top,
+256.0,
+256.0
+)
+_px_draw_image(cv, _img_canvas[k], dst, 1.0)
+end
+end
+_sfree(file)
+_sfree(path)
+_sfree(with_x)
+_sfree(with_z)
+_sfree(down)
+_sfree(across)
+end
+end
+_sfree(z)
+end
+func _paint_map(cv &: paint.Canvas, map: int):
+b := _e.boxes[map]
+zoom := math.Max(0.0, math.Min(19.0, math.Round(_attr_f(map, "data-zoom", 2.0)))) as int
+world := 256.0 * math.Pow(2.0, zoom as f64)
+_px_push_clip(cv, _rect(b.x, b.y, b.w, b.h))
+_map_tiles(cv, map, zoom, world)
+each k in _e.dom.nodes[map].kids:
+kind := _e.dom.nodes[k].kind
+area := kind == "map polygon"
+if not area and kind != "map line":
+continue
+end
+mut path := paint.Path {}
+if _map_path(k, map, world, path) >= 2:
+if area:
+path.Close()
+_px_fill_path(
+cv,
+path,
+paint.FillRule.NonZero,
+_map_color(k, "data-fill", "rgba(37,99,235,.25)")
+)
+end
+stroke := paint.Stroke {
+width = math.Max(0.0, _attr_f(k, "data-stroke-width", 4.0)) * _e.scale,
+cap = paint.LineCap.Round,
+join = paint.LineJoin.Round
+}
+_px_stroke_path(cv, path, stroke, _map_color(k, "data-stroke", "#2563eb"))
+end
+path.verbs.Free()
+path.points.Free()
+end
+_px_pop_clip(cv)
 end
 func _part_style(node: int, s &: style.Style):
 nd := _e.dom.nodes[node]
@@ -337820,7 +337961,7 @@ end
 salam-js-cache-319
 std/gui/ui/ui.salam19
 std/core/core.salam2
-1823
+1923
 std/gui/flow/flow.salam25
 std/gui/paint/paint.salam25
 std/gui/style/style.salam29
@@ -337836,7 +337977,8 @@ std/gui/reactive/reactive.salam21
 std/image/image.salam25
 std/gui/color/color.salam31
 std/os/internal/tool/tool.salam32
-std/encoding/qrcode/qrcode.salam27
+std/encoding/qrcode/qrcode.salam15
+std/fs/fs.salam27
 std/gui/device/device.salam15
 std/io/io.salam3
 24013
@@ -338563,7 +338705,7 @@ let ui__web_spare = 0n;
 ui__web_ruled27
 let ui__web_ruled = false;
 3
-97414
+97814
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -341683,7 +341825,7 @@ function ui__run_hash(seed, ri) {
     return h;
 }
 12
-ui__node_key2081
+ui__node_key2631
 function ui__node_key(node, ups) {
     let h = 1469598103934665603n;
     let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, node)]);
@@ -341708,13 +341850,24 @@ function ui__node_key(node, ups) {
     for (let k = 0, count = __sal_len(nd.names); k < count; k++) {
         h = ui__hstr(ui__hstr(h, nd.names[__sal_vi(nd.names, k)]), nd.values[__sal_vi(nd.values, k)]);
     }
+    if (nd.kind === "map view") {
+        let i = nd.kids;
+        for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+            let k = __sal_vget(i, i2);
+            let kid = __salc_ui_2e__Node_1963005337(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, k)]);
+            h = ui__hmix(h, BigInt(__sal_len(kid.names)));
+            for (let j = 0, count2 = __sal_len(kid.names); j < count2; j++) {
+                h = ui__hstr(ui__hstr(h, kid.names[__sal_vi(kid.names, j)]), kid.values[__sal_vi(kid.values, j)]);
+            }
+        }
+    }
     let ri = node < __sal_len(ui__e.node__run) ? ui__e.node__run[__sal_vi(ui__e.node__run, node)] : (-1);
     if (ri >= 0) {
         h = ui__run_hash(h, ri);
     }
-    let i = nd.kids;
-    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
-        let k = __sal_vget(i, i2);
+    let i3 = nd.kids;
+    for (let i4 = 0; i4 < __sal_len(i3); i4 = ((i4 + 1) | 0)) {
+        let k = __sal_vget(i3, i4);
         let kr = k < __sal_len(ui__e.node__run) ? ui__e.node__run[__sal_vi(ui__e.node__run, k)] : (-1);
         if (kr >= 0 && !ui__e.runs[__sal_vi(ui__e.runs, kr)].control) {
             h = ui__run_hash(h, kr);
@@ -343290,13 +343443,16 @@ function ui__paint_fitted(cv, node, img, b, g, s) {
     ui__px_pop_clip(cv);
 }
 16
-ui__paint_chrome2268
+ui__paint_chrome2341
 function ui__paint_chrome(cv, node, b, g, s, u) {
     b = __salc_ui_2e__Box_565749729(b);
     g = __salc_ui_2e__Geo_544899722(g);
     u = __salc_ui_2e__Used_890254990(u);
     let nd = __salc_ui_2e__Node_1963005337(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)]);
     let c = __salc_ui_2e__Box_565749729(ui__content_box(node));
+    if (nd.kind === "map view") {
+        ui__paint_map(cv, node);
+    }
     __swend32: {
         let __swsubj32 = nd.k;
         if ((__swsubj32 === (11))) {
@@ -349744,6 +349900,132 @@ function ui__map_offset(node, map, dx, dy) {
     dx[0] -= math_Round(dx[0] / world) * world;
     dy[0] = ui__map_y(lat, world) - ui__map_y(ui__attr_f(map, "data-lat", 0), world);
 }
+13
+ui__map_color552
+function ui__map_color(node, name, dflt) {
+    let c = { r: 0, g: 0, b: 0, a: 1, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false };
+    let text = ui__attr(ui__e.dom, node, name);
+    if (__sal_len(text) === 0 || !(() => { const __ref = [c]; const __r = color_Parse(text, __ref); c = __ref[0]; return __r; })()) {
+        let _ok = (() => { const __ref2 = [c]; const __r2 = color_Parse(dflt, __ref2); c = __ref2[0]; return __r2; })();
+    }
+    return ui__ucol(c, { r: 0, g: 0, b: 0, a: 255 });
+}
+12
+ui__map_path1924
+function ui__map_path(node, map, world, out) {
+    let parts = str_Split(ui__attr(ui__e.dom, node, "data-points"), ";");
+    let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
+    let cx = ui__map_x(ui__attr_f(map, "data-lon", 0), world);
+    let cy = ui__map_y(ui__attr_f(map, "data-lat", 0), world);
+    let count = 0;
+    let prev = 0;
+    for (let i = 0; i < __sal_len(parts); i = ((i + 1) | 0)) {
+        let part = __sal_vget(parts, i);
+        let pair = str_Split(part, ",");
+        if (__sal_len(pair) >= 2) {
+            let lat_text = str_Trim(pair[__sal_vi(pair, 0)]);
+            let lon_text = str_Trim(pair[__sal_vi(pair, 1)]);
+            if (__sal_len(lat_text) > 0 && __sal_len(lon_text) > 0) {
+                let x = ui__map_x(__sal_strtod(String(lon_text).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), world) - cx;
+                x -= math_Round((x - (count === 0 ? 0 : prev)) / world) * world;
+                prev = x;
+                let px = (b.x + b.w / 2 + x) * ui__e.scale;
+                let py = (b.y + b.h / 2 + ui__map_y(__sal_strtod(String(lat_text).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), world) - cy) * ui__e.scale;
+                if (count === 0) {
+                    paint_Path_MoveTo(out[0], px, py);
+                } else {
+                    paint_Path_LineTo(out[0], px, py);
+                }
+                count = __sal_o32(count + 1);
+            }
+            ui__sfree(lat_text);
+            ui__sfree(lon_text);
+        }
+        for (let i2 = 0; i2 < __sal_len(pair); i2 = ((i2 + 1) | 0)) {
+            let piece = __sal_vget(pair, i2);
+            ui__sfree(piece);
+        }
+        pair, undefined;
+        ui__sfree(part);
+    }
+    const __retv68 = count;
+    parts, undefined;
+    return __retv68;
+}
+13
+ui__map_tiles2369
+function ui__map_tiles(cv, map, zoom, world) {
+    let source = ui__attr(ui__e.dom, map, "data-tiles");
+    if (__sal_len(source) === 0 || source.startsWith("http:") || source.startsWith("https:")) {
+        return;
+    }
+    let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
+    let left = ui__map_x(ui__attr_f(map, "data-lon", 0), world) - b.w / 2;
+    let top = ui__map_y(ui__attr_f(map, "data-lat", 0), world) - b.h / 2;
+    let count = ((1 << zoom) | 0);
+    let first_x = Math.min(Math.max(Math.trunc(floor(left / 256)) || 0, -2147483648), 2147483647);
+    let last_x = Math.min(Math.max(Math.trunc(floor((left + b.w) / 256)) || 0, -2147483648), 2147483647);
+    let first_y = math_MaxI(0, Math.min(Math.max(Math.trunc(floor(top / 256)) || 0, -2147483648), 2147483647));
+    let last_y = math_MinI(__sal_o32(count - 1, 1), Math.min(Math.max(Math.trunc(floor((top + b.h) / 256)) || 0, -2147483648), 2147483647));
+    let z = str_FromInt(BigInt(zoom));
+    let ty = first_y;
+    for (let row = 0, count2 = math_MaxI(0, __sal_o32(__sal_o32(last_y - ty, 1) + 1)); row < count2; row++) {
+        for (let col = 0, count3 = math_MaxI(0, __sal_o32(__sal_o32(last_x - first_x, 1) + 1)); col < count3; col++) {
+            let x = __sal_o32(first_x + col);
+            let y = __sal_o32(ty + row);
+            let across = str_FromInt(BigInt(__sal_omod(__sal_o32(__sal_omod(x, __sal_nz(count, 1), -2147483648) + count), __sal_nz(count, 1), -2147483648)));
+            let down = str_FromInt(BigInt(y));
+            let with_z = str_Replace(source, "{z}", z);
+            let with_x = str_Replace(with_z, "{x}", across);
+            let path = str_Replace(with_x, "{y}", down);
+            let file = ui__file_of(path);
+            if (fs_Exists(file)) {
+                let k = ui__image_index(path);
+                if (ui__img_ok[__sal_vi(ui__img_ok, k)]) {
+                    let dst = __salc_paint_2eRect_330055285(ui__rect(b.x + Number(x) * 256 - left, b.y + Number(y) * 256 - top, 256, 256));
+                    ui__px_draw_image(cv, ui__img_canvas[__sal_vi(ui__img_canvas, k)], dst, 1);
+                }
+            }
+            ui__sfree(file);
+            ui__sfree(path);
+            ui__sfree(with_x);
+            ui__sfree(with_z);
+            ui__sfree(down);
+            ui__sfree(across);
+        }
+    }
+    ui__sfree(z);
+}
+13
+ui__paint_map1742
+function ui__paint_map(cv, map) {
+    let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
+    let zoom = Math.min(Math.max(Math.trunc(math_Max(0, math_Min(19, math_Round(ui__attr_f(map, "data-zoom", 2))))) || 0, -2147483648), 2147483647);
+    let world = 256 * pow(2, Number(zoom));
+    (() => { const __a = ui__rect(b.x, b.y, b.w, b.h); const __r = ui__px_push_clip(cv, __a); return __r; })();
+    ui__map_tiles(cv, map, zoom, world);
+    let i = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, map)].kids;
+    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+        let k = __sal_vget(i, i2);
+        let kind = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, k)].kind;
+        let area = kind === "map polygon";
+        if (!area && kind !== "map line") {
+            continue;
+        }
+        let path = { verbs: [], points: [] };
+        if ((() => { const __ref = [path]; const __r3 = ui__map_path(k, map, world, __ref); path = __ref[0]; return __r3; })() >= 2) {
+            if (area) {
+                paint_Path_Close(path);
+                (() => { const __a2 = path; const __a3 = 0; const __a4 = ui__map_color(k, "data-fill", "rgba(37,99,235,.25)"); const __r4 = ui__px_fill_path(cv, __a2, __a3, __a4); return __r4; })();
+            }
+            let stroke = { width: math_Max(0, ui__attr_f(k, "data-stroke-width", 4)) * ui__e.scale, cap: 1, join: 1, miter__limit: 4, dash: 0, gap: 0, dash__offset: 0 };
+            (() => { const __a5 = path; const __a6 = stroke; const __a7 = ui__map_color(k, "data-stroke", "#2563eb"); const __r5 = ui__px_stroke_path(cv, __a5, __a6, __a7); return __r5; })();
+        }
+        path.verbs, undefined;
+        path.points, undefined;
+    }
+    ui__px_pop_clip(cv);
+}
 14
 ui__part_style1566
 function ui__part_style(node, s) {
@@ -349918,24 +350200,24 @@ function ui__pen_step(parts) {
     }
     let kind = 7;
     let button = 0;
-    __swend68: {
-        let __swsubj68 = parts[__sal_vi(parts, 0)];
-        if ((__swsubj68 === ("down"))) {
+    __swend69: {
+        let __swsubj69 = parts[__sal_vi(parts, 0)];
+        if ((__swsubj69 === ("down"))) {
             kind = 10;
             button = 1;
-            break __swend68;
+            break __swend69;
         }
-        if ((__swsubj68 === ("up"))) {
+        if ((__swsubj69 === ("up"))) {
             kind = 11;
             button = 1;
-            break __swend68;
+            break __swend69;
         }
-        if ((__swsubj68 === ("leave"))) {
+        if ((__swsubj69 === ("leave"))) {
             kind = 9;
-            break __swend68;
+            break __swend69;
         }
         if (true) {
-            break __swend68;
+            break __swend69;
         }
     }
     window_InjectPoints({ kind: kind, window: ui__e.win.id, x: v[0], y: v[1], width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 2, pressure: v[2], tilt__x: v[3], tilt__y: v[4], twist: v[5], hover: false, eraser: parts[__sal_vi(parts, __sal_o32(__sal_len(parts) - 1, 1))] === "eraser", inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: button, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 }, ui__pen_steps);
@@ -351426,18 +351708,18 @@ function ui__paint_frame() {
 13
 ui__button_of419
 function ui__button_of(b) {
-    __swend69: {
-        let __swsubj69 = b;
-        if ((__swsubj69 === (3))) {
+    __swend70: {
+        let __swsubj70 = b;
+        if ((__swsubj70 === (3))) {
             return 1;
         }
-        if ((__swsubj69 === (2))) {
+        if ((__swsubj70 === (2))) {
             return 2;
         }
-        if ((__swsubj69 === (4))) {
+        if ((__swsubj70 === (4))) {
             return 3;
         }
-        if ((__swsubj69 === (5))) {
+        if ((__swsubj70 === (5))) {
             return 4;
         }
         if (true) {
@@ -351471,22 +351753,22 @@ function ui__handle(ev) {
         ui__e.touch = true;
         ui__env_push();
     }
-    __swend70: {
-        let __swsubj70 = ev.kind;
-        if ((__swsubj70 === (22))) {
+    __swend71: {
+        let __swsubj71 = ev.kind;
+        if ((__swsubj71 === (22))) {
             ui__pause_hook();
             return;
         }
-        if ((__swsubj70 === (23))) {
+        if ((__swsubj71 === (23))) {
             ui__resume_hook();
             ui__e.full = true;
             return;
         }
-        if ((__swsubj70 === (25))) {
+        if ((__swsubj71 === (25))) {
             ui__memory_hook();
             return;
         }
-        if ((__swsubj70 === (26))) {
+        if ((__swsubj71 === (26))) {
             if (ui__kb_back()) {
                 return;
             }
@@ -351503,11 +351785,11 @@ function ui__handle(ev) {
             }
             return;
         }
-        if ((__swsubj70 === (24))) {
+        if ((__swsubj71 === (24))) {
             window_SetSavedState(ui__save_hook());
             return;
         }
-        if ((__swsubj70 === (27))) {
+        if ((__swsubj71 === (27))) {
             if (ev.code >= ui__MD_FIRST && ev.code <= ui__MD_LAST) {
                 ui__md_poll();
             } else {
@@ -351516,7 +351798,7 @@ function ui__handle(ev) {
             return;
         }
         if (true) {
-            break __swend70;
+            break __swend71;
         }
     }
     if (ev.kind === 21) {
@@ -351527,15 +351809,15 @@ function ui__handle(ev) {
         ui__touch_event(ev);
         return;
     }
-    __swend71: {
-        let __swsubj71 = ev.kind;
-        if ((__swsubj71 === (1))) {
+    __swend72: {
+        let __swsubj72 = ev.kind;
+        if ((__swsubj72 === (1))) {
             if (!ui__close_set || ui__close_hook()) {
                 ui__e.quit = true;
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (2))) {
+        if ((__swsubj72 === (2))) {
             if (ev.width > 0 && ev.height > 0) {
                 ui__e.width = ev.width;
                 ui__e.height = ev.height;
@@ -351543,24 +351825,24 @@ function ui__handle(ev) {
                 ui__e.full = true;
                 ui__env_push();
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (3))) {
+        if ((__swsubj72 === (3))) {
             if (ev.scale > 0) {
                 ui__e.scale = ev.scale;
                 ui__e.full = true;
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (4))) {
+        if ((__swsubj72 === (4))) {
             ui__e.full = true;
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (7)) || (__swsubj71 === (8))) {
+        if ((__swsubj72 === (7)) || (__swsubj72 === (8))) {
             ui__pointer_move(ev.x, ev.y);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (9))) {
+        if ((__swsubj72 === (9))) {
             if (ev.pointer__kind === 2) {
                 ui__pen_gone();
             }
@@ -351568,45 +351850,45 @@ function ui__handle(ev) {
                 ui__fire(ui__e.hover, "mouseleave", false);
                 ui__set_hover((-1));
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (10))) {
+        if ((__swsubj72 === (10))) {
             ui__pointer_down(ev.x, ev.y, ui__button_of(ev.button), ev.clicks, ev.modifiers);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (11))) {
+        if ((__swsubj72 === (11))) {
             ui__pointer_up(ev.x, ev.y, ui__button_of(ev.button), ev.clicks, ev.modifiers);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (12))) {
+        if ((__swsubj72 === (12))) {
             ui__wheel(ev.delta__x, ev.delta__y, ev.delta__mode === 1);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (13))) {
+        if ((__swsubj72 === (13))) {
             ui__key_down(ev.key, ev.modifiers, "");
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (14))) {
+        if ((__swsubj72 === (14))) {
             ui__key_up(ev.key, ev.modifiers);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (15))) {
+        if ((__swsubj72 === (15))) {
             ui__text_input(ev.text);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (16))) {
+        if ((__swsubj72 === (16))) {
             ui__ime(ev.text, false);
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (17))) {
+        if ((__swsubj72 === (17))) {
             if (ev.code !== 0) {
                 ui__fill(ev.text, ev.code);
             } else {
                 ui__ime(ev.text, true);
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (18))) {
+        if ((__swsubj72 === (18))) {
             let dark = ev.scheme === 1;
             if (dark !== ui__e.dark) {
                 ui__e.dark = dark;
@@ -351615,14 +351897,14 @@ function ui__handle(ev) {
                 ui__e.dirty__layout = true;
                 ui__e.full = true;
             }
-            break __swend71;
+            break __swend72;
         }
-        if ((__swsubj71 === (6))) {
+        if ((__swsubj72 === (6))) {
             ui__e.states__dirty = true;
-            break __swend71;
+            break __swend72;
         }
         if (true) {
-            break __swend71;
+            break __swend72;
         }
     }
 }
@@ -352676,17 +352958,17 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     for (let j = 0, count2 = __sal_len(olds); j < count2; j++) {
         let o = olds[__sal_vi(olds, j)];
         if (o >= __sal_len(ui__e.fid) || ui__e.fid[__sal_vi(ui__e.fid, o)] < 0 || flow_Tree_Parent(ui__e.tree, ui__e.fid[__sal_vi(ui__e.fid, o)]) !== dfid) {
-            const __retv72 = false;
+            const __retv73 = false;
             keys, undefined;
             (() => { const __ref = [made]; const __r = ui__sc_free_keys(__ref); made = __ref[0]; return __r; })();
-            return __retv72;
+            return __retv73;
         }
         let k = (() => { const __ref2 = [made]; const __r2 = ui__sc_top_key(o, __ref2); made = __ref2[0]; return __r2; })();
         if (__sal_len(k) === 0 || keys.has(k)) {
-            const __retv73 = false;
+            const __retv74 = false;
             keys, undefined;
             (() => { const __ref3 = [made]; const __r3 = ui__sc_free_keys(__ref3); made = __ref3[0]; return __r3; })();
-            return __retv73;
+            return __retv74;
         }
         keys.set(k, j);
     }
@@ -352705,53 +352987,53 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     for (let i3 = 0; i3 < __sal_len(news); i3 = ((i3 + 1) | 0)) {
         let nw = __sal_vget(news, i3);
         if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].k === ui__K_TEXT || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].k === ui__K_BR) {
-            const __retv74 = false;
-            kinds, undefined;
-            seen, undefined;
-            used, undefined;
-            pair, undefined;
-            keys, undefined;
-            (() => { const __ref4 = [made]; const __r4 = ui__sc_free_keys(__ref4); made = __ref4[0]; return __r4; })();
-            return __retv74;
-        }
-        let k = (() => { const __ref5 = [made]; const __r5 = ui__sc_top_key(nw, __ref5); made = __ref5[0]; return __r5; })();
-        if (__sal_len(k) === 0 || seen.has(k)) {
             const __retv75 = false;
             kinds, undefined;
             seen, undefined;
             used, undefined;
             pair, undefined;
             keys, undefined;
-            (() => { const __ref6 = [made]; const __r6 = ui__sc_free_keys(__ref6); made = __ref6[0]; return __r6; })();
+            (() => { const __ref4 = [made]; const __r4 = ui__sc_free_keys(__ref4); made = __ref4[0]; return __r4; })();
             return __retv75;
+        }
+        let k = (() => { const __ref5 = [made]; const __r5 = ui__sc_top_key(nw, __ref5); made = __ref5[0]; return __r5; })();
+        if (__sal_len(k) === 0 || seen.has(k)) {
+            const __retv76 = false;
+            kinds, undefined;
+            seen, undefined;
+            used, undefined;
+            pair, undefined;
+            keys, undefined;
+            (() => { const __ref6 = [made]; const __r6 = ui__sc_free_keys(__ref6); made = __ref6[0]; return __r6; })();
+            return __retv76;
         }
         seen.set(k, 1);
         let j = (-1);
         if (keys.has(k)) {
             j = __sal_mget(keys, k, 0);
             if (used[__sal_vi(used, j)] || !ui__sc_same_shape(olds[__sal_vi(olds, j)], nw)) {
-                const __retv76 = false;
-                kinds, undefined;
-                seen, undefined;
-                used, undefined;
-                pair, undefined;
-                keys, undefined;
-                (() => { const __ref7 = [made]; const __r7 = ui__sc_free_keys(__ref7); made = __ref7[0]; return __r7; })();
-                return __retv76;
-            }
-        }
-        if (j >= 0) {
-            used[__sal_vi(used, j, 1)] = true;
-        } else {
-            if (!kinds.has(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].kind)) {
                 const __retv77 = false;
                 kinds, undefined;
                 seen, undefined;
                 used, undefined;
                 pair, undefined;
                 keys, undefined;
-                (() => { const __ref8 = [made]; const __r8 = ui__sc_free_keys(__ref8); made = __ref8[0]; return __r8; })();
+                (() => { const __ref7 = [made]; const __r7 = ui__sc_free_keys(__ref7); made = __ref7[0]; return __r7; })();
                 return __retv77;
+            }
+        }
+        if (j >= 0) {
+            used[__sal_vi(used, j, 1)] = true;
+        } else {
+            if (!kinds.has(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, nw)].kind)) {
+                const __retv78 = false;
+                kinds, undefined;
+                seen, undefined;
+                used, undefined;
+                pair, undefined;
+                keys, undefined;
+                (() => { const __ref8 = [made]; const __r8 = ui__sc_free_keys(__ref8); made = __ref8[0]; return __r8; })();
+                return __retv78;
             }
             fresh = __sal_o32(fresh + 1);
         }
@@ -352896,7 +353178,7 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     }
     ui__e.dirty__layout = true;
     ui__e.full = true;
-    const __retv78 = true;
+    const __retv79 = true;
     order, undefined;
     gone, undefined;
     map, undefined;
@@ -352906,7 +353188,7 @@ function ui__sc_try_keyed(id, d, pos, olds, news, nbefore, evbefore) {
     pair, undefined;
     keys, undefined;
     (() => { const __ref10 = [made]; const __r10 = ui__sc_free_keys(__ref10); made = __ref10[0]; return __r10; })();
-    return __retv78;
+    return __retv79;
 }
 12
 ui__sc_rerun7890
@@ -353488,52 +353770,52 @@ function ui__inject(ev0) {
 10
 ui__key_of1982
 function ui__key_of(name) {
-    __swend79: {
-        let __swsubj79 = name;
-        if ((__swsubj79 === ("Tab"))) {
+    __swend80: {
+        let __swsubj80 = name;
+        if ((__swsubj80 === ("Tab"))) {
             return 51;
         }
-        if ((__swsubj79 === ("Enter")) || (__swsubj79 === ("Return"))) {
+        if ((__swsubj80 === ("Enter")) || (__swsubj80 === ("Return"))) {
             return 50;
         }
-        if ((__swsubj79 === ("Escape")) || (__swsubj79 === ("Esc"))) {
+        if ((__swsubj80 === ("Escape")) || (__swsubj80 === ("Esc"))) {
             return 49;
         }
-        if ((__swsubj79 === ("Backspace"))) {
+        if ((__swsubj80 === ("Backspace"))) {
             return 52;
         }
-        if ((__swsubj79 === ("Delete"))) {
+        if ((__swsubj80 === ("Delete"))) {
             return 55;
         }
-        if ((__swsubj79 === ("Space")) || (__swsubj79 === (" "))) {
+        if ((__swsubj80 === ("Space")) || (__swsubj80 === (" "))) {
             return 53;
         }
-        if ((__swsubj79 === ("Left")) || (__swsubj79 === ("ArrowLeft"))) {
+        if ((__swsubj80 === ("Left")) || (__swsubj80 === ("ArrowLeft"))) {
             return 60;
         }
-        if ((__swsubj79 === ("Right")) || (__swsubj79 === ("ArrowRight"))) {
+        if ((__swsubj80 === ("Right")) || (__swsubj80 === ("ArrowRight"))) {
             return 61;
         }
-        if ((__swsubj79 === ("Up")) || (__swsubj79 === ("ArrowUp"))) {
+        if ((__swsubj80 === ("Up")) || (__swsubj80 === ("ArrowUp"))) {
             return 62;
         }
-        if ((__swsubj79 === ("Down")) || (__swsubj79 === ("ArrowDown"))) {
+        if ((__swsubj80 === ("Down")) || (__swsubj80 === ("ArrowDown"))) {
             return 63;
         }
-        if ((__swsubj79 === ("Home"))) {
+        if ((__swsubj80 === ("Home"))) {
             return 56;
         }
-        if ((__swsubj79 === ("End"))) {
+        if ((__swsubj80 === ("End"))) {
             return 57;
         }
-        if ((__swsubj79 === ("PageUp"))) {
+        if ((__swsubj80 === ("PageUp"))) {
             return 58;
         }
-        if ((__swsubj79 === ("PageDown"))) {
+        if ((__swsubj80 === ("PageDown"))) {
             return 59;
         }
         if (true) {
-            break __swend79;
+            break __swend80;
         }
     }
     if (__sal_len(name) === 1) {
@@ -353616,13 +353898,13 @@ function ui__script_line(line0) {
     let arg = ui__script_arg(line, sp);
     let parts = str_Fields(arg);
     let typed_key = "";
-    __swend80: {
-        let __swsubj80 = cmd;
-        if ((__swsubj80 === ("click")) || (__swsubj80 === ("dblclick")) || (__swsubj80 === ("tripleclick")) || (__swsubj80 === ("hover")) || (__swsubj80 === ("press")) || (__swsubj80 === ("release"))) {
+    __swend81: {
+        let __swsubj81 = cmd;
+        if ((__swsubj81 === ("click")) || (__swsubj81 === ("dblclick")) || (__swsubj81 === ("tripleclick")) || (__swsubj81 === ("hover")) || (__swsubj81 === ("press")) || (__swsubj81 === ("release"))) {
             let n = ui__selector_node(arg);
             if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                 __sal_out(["ui script: no element matches", arg].join(" "), true, false);
-                break __swend80;
+                break __swend81;
             }
             ui__reveal(n);
             let x = 0;
@@ -353640,25 +353922,25 @@ function ui__script_line(line0) {
                     ui__click_at(x, y, cmd === "dblclick" ? 2 : cmd === "tripleclick" ? 3 : 1);
                 }
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("back")) || (__swsubj80 === ("forward"))) {
+        if ((__swsubj81 === ("back")) || (__swsubj81 === ("forward"))) {
             let mb = cmd === "back" ? 4 : 5;
             ui__inject({ kind: 10, window: (-1), x: 1, y: 1, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: mb, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             ui__inject({ kind: 11, window: (-1), x: 1, y: 1, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: mb, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("move"))) {
+        if ((__swsubj81 === ("move"))) {
             if (__sal_len(parts) >= 2) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("pen"))) {
+        if ((__swsubj81 === ("pen"))) {
             ui__pen_step(parts);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("touch"))) {
+        if ((__swsubj81 === ("touch"))) {
             if (__sal_len(parts) >= 3) {
                 let x = 0;
                 let y = 0;
@@ -353669,7 +353951,7 @@ function ui__script_line(line0) {
                     let n = ui__selector_node(parts[__sal_vi(parts, 2)]);
                     if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                         __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 2)]].join(" "), true, false);
-                        break __swend80;
+                        break __swend81;
                     }
                     ui__reveal(n);
                     (() => { const __ref3 = [x]; const __ref4 = [y]; const __r2 = ui__center(n, __ref3, __ref4); x = __ref3[0]; y = __ref4[0]; return __r2; })();
@@ -353678,14 +353960,14 @@ function ui__script_line(line0) {
                 let btn = parts[__sal_vi(parts, 0)] === "move" ? 0 : 1;
                 ui__inject({ kind: kind, window: (-1), x: x, y: y, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)), pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: btn, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("pinch"))) {
+        if ((__swsubj81 === ("pinch"))) {
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n < 0 || n >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, n)].shown) {
                     __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 0)]].join(" "), true, false);
-                    break __swend80;
+                    break __swend81;
                 }
                 ui__reveal(n);
                 let cx = 0;
@@ -353698,49 +353980,49 @@ function ui__script_line(line0) {
                 ui__inject({ kind: 7, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: cx + r, y: cy, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 1, pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("lifecycle"))) {
+        if ((__swsubj81 === ("lifecycle"))) {
             let k = arg === "pause" ? 22 : arg === "resume" ? 23 : arg === "save" ? 24 : 25;
             ui__inject({ kind: k, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("systemback"))) {
+        if ((__swsubj81 === ("systemback"))) {
             ui__inject({ kind: 26, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("insets"))) {
+        if ((__swsubj81 === ("insets"))) {
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 21, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__right: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__bottom: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), inset__left: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), keyboard: __sal_len(parts) >= 5 ? __sal_strtod(String(parts[__sal_vi(parts, 4)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true) : 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("key"))) {
+        if ((__swsubj81 === ("key"))) {
             let mods = 0;
             let name = str_Clone(arg);
             while (__sal_bidx_in(name, name.indexOf("+")) > 0) {
                 let pre = __sal_bsub(name, 0, __sal_bidx_in(name, name.indexOf("+")));
-                __swend81: {
-                    let __swsubj81 = pre;
-                    if ((__swsubj81 === ("ctrl")) || (__swsubj81 === ("Ctrl")) || (__swsubj81 === ("control"))) {
+                __swend82: {
+                    let __swsubj82 = pre;
+                    if ((__swsubj82 === ("ctrl")) || (__swsubj82 === ("Ctrl")) || (__swsubj82 === ("control"))) {
                         mods = ((mods | window_mod_control) | 0);
-                        break __swend81;
+                        break __swend82;
                     }
-                    if ((__swsubj81 === ("shift")) || (__swsubj81 === ("Shift"))) {
+                    if ((__swsubj82 === ("shift")) || (__swsubj82 === ("Shift"))) {
                         mods = ((mods | window_mod_shift) | 0);
-                        break __swend81;
+                        break __swend82;
                     }
-                    if ((__swsubj81 === ("alt")) || (__swsubj81 === ("Alt"))) {
+                    if ((__swsubj82 === ("alt")) || (__swsubj82 === ("Alt"))) {
                         mods = ((mods | window_mod_alt) | 0);
-                        break __swend81;
+                        break __swend82;
                     }
-                    if ((__swsubj81 === ("remote")) || (__swsubj81 === ("Remote"))) {
+                    if ((__swsubj82 === ("remote")) || (__swsubj82 === ("Remote"))) {
                         mods = ((mods | window_mod_remote) | 0);
-                        break __swend81;
+                        break __swend82;
                     }
                     if (true) {
                         mods = ((mods | window_mod_super) | 0);
-                        break __swend81;
+                        break __swend82;
                     }
                 }
                 let rest = __sal_bsub(name, __sal_o32(__sal_bidx_in(name, name.indexOf("+")) + 1), __sal_o32(__sal_o32(__sal_len(name) - __sal_bidx_in(name, name.indexOf("+")), 1) - 1, 1));
@@ -353756,39 +354038,39 @@ function ui__script_line(line0) {
             ui__inject({ kind: 14, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: mods, delta__x: 0, delta__y: 0, delta__mode: 1, key: k, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             let i = name;
             typed_key = i;
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("type"))) {
+        if ((__swsubj81 === ("type"))) {
             ui__inject({ kind: 15, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("ime"))) {
+        if ((__swsubj81 === ("ime"))) {
             ui__inject({ kind: 16, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("commit"))) {
+        if ((__swsubj81 === ("commit"))) {
             ui__inject({ kind: 17, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: arg, cursor: 0, scheme: 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("drag"))) {
+        if ((__swsubj81 === ("drag"))) {
             if (__sal_len(parts) >= 4) {
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 10, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 7, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
                 ui__inject({ kind: 11, window: (-1), x: __sal_strtod(String(parts[__sal_vi(parts, 2)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), y: __sal_strtod(String(parts[__sal_vi(parts, 3)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("sel"))) {
+        if ((__swsubj81 === ("sel"))) {
             if (ui__e.focus >= 0) {
                 let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
                 __sal_out(["sel", c.anchor, c.caret, "scroll", __sal_fmtf(math_Round(c.text__scroll)), __sal_fmtf(math_Round(c.text__scroll__y)), "pre", c.preedit].join(" "), true, false);
             } else {
                 __sal_out("sel none", true, false);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("scroll"))) {
+        if ((__swsubj81 === ("scroll"))) {
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n >= 0 && n < __sal_len(ui__e.boxes)) {
@@ -353797,23 +354079,23 @@ function ui__script_line(line0) {
                 }
                 ui__inject({ kind: 12, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), delta__mode: 0, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("resize"))) {
+        if ((__swsubj81 === ("resize"))) {
             if (__sal_len(parts) >= 2) {
                 window_Window_SetSize(ui__e.win, __sal_strtod(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true), __sal_strtod(String(parts[__sal_vi(parts, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true));
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("wait"))) {
+        if ((__swsubj81 === ("wait"))) {
             window_Advance(Math.max(-2147483648, Math.min(2147483647, parseInt(String(arg).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)));
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("scheme"))) {
+        if ((__swsubj81 === ("scheme"))) {
             ui__inject({ kind: 18, window: (-1), x: 0, y: 0, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 0, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: arg === "dark" ? 1 : 0, timer: 0 });
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("style"))) {
+        if ((__swsubj81 === ("style"))) {
             if (__sal_len(parts) >= 2) {
                 ui__step(0);
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
@@ -353825,42 +354107,42 @@ function ui__script_line(line0) {
                     ui__sfree(shown);
                 }
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("dump"))) {
+        if ((__swsubj81 === ("dump"))) {
             let d = ui_Dump();
             __sal_out(d, false, false);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("shot"))) {
+        if ((__swsubj81 === ("shot"))) {
             ui__step(0);
             let _ok = paint_SavePNG(ui__e.canvas, arg);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("imeconfig"))) {
+        if ((__swsubj81 === ("imeconfig"))) {
             ui__step(0);
             __sal_out(["imeconfig", ((window_Window_ImeConfig(ui__e.win) & 1048575) | 0)].join(" "), true, false);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("rect"))) {
+        if ((__swsubj81 === ("rect"))) {
             ui__step(0);
             let n = ui__selector_node(arg);
             if (n < 0 || n >= __sal_len(ui__e.boxes)) {
                 __sal_out(["ui script: no element matches", arg].join(" "), true, false);
-                break __swend80;
+                break __swend81;
             }
             let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, n)]);
             __sal_out(["rect", arg, __sal_fmtf(b.x), __sal_fmtf(b.y), __sal_fmtf(b.w), __sal_fmtf(b.h)].join(" "), true, false);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("selui"))) {
+        if ((__swsubj81 === ("selui"))) {
             ui__step(0);
             let report = ui__sh_report();
             __sal_out(report, true, false);
             mem_Free(__sal_bytes(report));
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("seltap"))) {
+        if ((__swsubj81 === ("seltap"))) {
             ui__step(0);
             let items = [];
             let btx = 0;
@@ -353881,9 +354163,9 @@ function ui__script_line(line0) {
                 __sal_out("ui script: no toolbar", true, false);
             }
             items, undefined;
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("selhandle"))) {
+        if ((__swsubj81 === ("selhandle"))) {
             ui__step(0);
             let hx = 0;
             let hy = 0;
@@ -353894,16 +354176,16 @@ function ui__script_line(line0) {
             } else {
                 __sal_out("ui script: no handle", true, false);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("hash"))) {
+        if ((__swsubj81 === ("hash"))) {
             ui__step(0);
             let sum = paint_Canvas_Hash(ui__e.canvas);
             __sal_out(["hash", sum].join(" "), true, false);
             mem_Free(__sal_bytes(sum));
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("ink"))) {
+        if ((__swsubj81 === ("ink"))) {
             if (__sal_len(parts) >= 4) {
                 ui__step(0);
                 let x0 = Math.max(-2147483648, Math.min(2147483647, parseInt(String(parts[__sal_vi(parts, 0)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0));
@@ -353921,39 +354203,39 @@ function ui__script_line(line0) {
                 }
                 __sal_out(["ink", arg, any].join(" "), true, false);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("reveal"))) {
+        if ((__swsubj81 === ("reveal"))) {
             let n = ui__selector_node(arg);
             if (n >= 0) {
                 ui__reveal(n);
                 ui__step(0);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("focus"))) {
+        if ((__swsubj81 === ("focus"))) {
             if (ui__e.focus >= 0) {
                 let i3 = `${ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, ui__e.focus)].kind}#${ui__attr(ui__e.dom, ui__e.focus, "id")}`;
                 __sal_out(["focus", i3].join(" "), true, false);
             } else {
                 __sal_out("focus none", true, false);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("a11y"))) {
+        if ((__swsubj81 === ("a11y"))) {
             ui__step(0);
             let tree = ui_AccessDump();
             __sal_out(tree, false, false);
             ui__sfree(tree);
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("access"))) {
+        if ((__swsubj81 === ("access"))) {
             ui__step(0);
             if (__sal_len(parts) >= 2) {
                 let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
                 if (n < 0) {
                     __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 0)]].join(" "), true, false);
-                    break __swend80;
+                    break __swend81;
                 }
                 let rest = "";
                 for (let i = 0, count3 = __sal_o32(__sal_len(parts) - 2, 1); i < count3; i++) {
@@ -353963,15 +354245,15 @@ function ui__script_line(line0) {
                 let done = ui__ax_action(ui__e.ctl[__sal_vi(ui__e.ctl, n)].uid, parts[__sal_vi(parts, 1)], rest);
                 __sal_out(["access", parts[__sal_vi(parts, 0)], parts[__sal_vi(parts, 1)], done].join(" "), true, false);
             }
-            break __swend80;
+            break __swend81;
         }
-        if ((__swsubj80 === ("quit"))) {
+        if ((__swsubj81 === ("quit"))) {
             ui__e.quit = true;
-            break __swend80;
+            break __swend81;
         }
         if (true) {
             __sal_out(["ui script: unknown step", cmd].join(" "), true, false);
-            break __swend80;
+            break __swend81;
         }
     }
     ui__step(0);
@@ -354158,12 +354440,12 @@ ui__sh_label387
 function ui__sh_label(id) {
     let fa = ui__sh_fa();
     return (() => {
-const __msubj82 = id;
-if ((__msubj82 === 0)) {
+const __msubj83 = id;
+if ((__msubj83 === 0)) {
     return fa ? "برش" : "Cut";
-} else if ((__msubj82 === 1)) {
+} else if ((__msubj83 === 1)) {
     return fa ? "رونوشت" : "Copy";
-} else if ((__msubj82 === 2)) {
+} else if ((__msubj83 === 2)) {
     return fa ? "چسباندن" : "Paste";
 } else if (true) {
     return fa ? "انتخاب همه" : "Select all";
@@ -354174,12 +354456,12 @@ if ((__msubj82 === 0)) {
 ui__sh_name262
 function ui__sh_name(id) {
     return (() => {
-const __msubj83 = id;
-if ((__msubj83 === 0)) {
+const __msubj84 = id;
+if ((__msubj84 === 0)) {
     return "cut";
-} else if ((__msubj83 === 1)) {
+} else if ((__msubj84 === 1)) {
     return "copy";
-} else if ((__msubj83 === 2)) {
+} else if ((__msubj84 === 2)) {
     return "paste";
 } else if (true) {
     return "all";
@@ -354271,29 +354553,29 @@ function ui__sh_bar_hit(px, py) {
     let bty = 0;
     let btw = 0;
     if (!(() => { const __ref = [btx]; const __ref2 = [bty]; const __ref3 = [btw]; const __ref4 = [items]; const __r = ui__sh_bar(__ref, __ref2, __ref3, __ref4); btx = __ref[0]; bty = __ref2[0]; btw = __ref3[0]; items = __ref4[0]; return __r; })()) {
-        const __retv84 = (-1);
-        items, undefined;
-        return __retv84;
-    }
-    if (px < btx || px > btx + btw || py < bty || py > bty + ui__SH_BAR) {
         const __retv85 = (-1);
         items, undefined;
         return __retv85;
+    }
+    if (px < btx || px > btx + btw || py < bty || py > bty + ui__SH_BAR) {
+        const __retv86 = (-1);
+        items, undefined;
+        return __retv86;
     }
     let cx = btx;
     for (let i = 0; i < __sal_len(items); i = ((i + 1) | 0)) {
         let id = __sal_vget(items, i);
         let w = ui__sh_width(id);
         if (px >= cx && px < cx + w) {
-            const __retv86 = id;
+            const __retv87 = id;
             items, undefined;
-            return __retv86;
+            return __retv87;
         }
         cx += w;
     }
-    const __retv87 = (-1);
+    const __retv88 = (-1);
     items, undefined;
-    return __retv87;
+    return __retv88;
 }
 9
 ui__sh_do1034
@@ -354718,114 +355000,114 @@ function ui__set_style(s, prop, v) {
         return;
     }
     style_Set(s, prop, v);
-    __swend88: {
-        let __swsubj88 = prop;
-        if ((__swsubj88 === (style_P_BACKGROUND))) {
+    __swend89: {
+        let __swsubj89 = prop;
+        if ((__swsubj89 === (style_P_BACKGROUND))) {
             (() => { const __ref = [s[0].background]; const __r2 = ui__share_background(__ref); s[0].background = __ref[0]; return __r2; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_MASK_IMAGE))) {
+        if ((__swsubj89 === (style_P_MASK_IMAGE))) {
             (() => { const __ref2 = [s[0].mask__image]; const __r3 = ui__share_background(__ref2); s[0].mask__image = __ref2[0]; return __r3; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_SHADOW))) {
+        if ((__swsubj89 === (style_P_SHADOW))) {
             (() => { const __ref3 = [s[0].shadow]; const __r4 = ui__share_shadows(__ref3); s[0].shadow = __ref3[0]; return __r4; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_TEXT_SHADOW))) {
+        if ((__swsubj89 === (style_P_TEXT_SHADOW))) {
             (() => { const __ref4 = [s[0].text__shadow]; const __r5 = ui__share_shadows(__ref4); s[0].text__shadow = __ref4[0]; return __r5; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_DROP_SHADOW))) {
+        if ((__swsubj89 === (style_P_DROP_SHADOW))) {
             (() => { const __ref5 = [s[0].drop__shadow]; const __r6 = ui__share_shadows(__ref5); s[0].drop__shadow = __ref5[0]; return __r6; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_TRANSITION))) {
+        if ((__swsubj89 === (style_P_TRANSITION))) {
             ui__share_transition(s);
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_TRANSITION_PROPERTIES))) {
+        if ((__swsubj89 === (style_P_TRANSITION_PROPERTIES))) {
             (() => { const __ref6 = [s[0].transition__props]; const __r8 = ui__share_props(__ref6); s[0].transition__props = __ref6[0]; return __r8; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_FONT))) {
+        if ((__swsubj89 === (style_P_FONT))) {
             (() => { const __ref7 = [s[0].font]; const __r9 = ui__share_names(__ref7); s[0].font = __ref7[0]; return __r9; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_FONT_FEATURES))) {
+        if ((__swsubj89 === (style_P_FONT_FEATURES))) {
             (() => { const __ref8 = [s[0].font__features]; const __r10 = ui__share_names(__ref8); s[0].font__features = __ref8[0]; return __r10; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_CLIP_PATH))) {
+        if ((__swsubj89 === (style_P_CLIP_PATH))) {
             (() => { const __ref9 = [s[0].clip__path]; const __r11 = ui__share_names(__ref9); s[0].clip__path = __ref9[0]; return __r11; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_FONT_PALETTE))) {
+        if ((__swsubj89 === (style_P_FONT_PALETTE))) {
             (() => { const __ref10 = [s[0].font__palette]; const __r12 = ui__share_names(__ref10); s[0].font__palette = __ref10[0]; return __r12; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_LIST_STYLE))) {
+        if ((__swsubj89 === (style_P_LIST_STYLE))) {
             (() => { const __ref11 = [s[0].list__style]; const __r13 = ui__share_names(__ref11); s[0].list__style = __ref11[0]; return __r13; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_COLUMNS))) {
+        if ((__swsubj89 === (style_P_COLUMNS))) {
             (() => { const __ref12 = [s[0].columns]; const __r14 = ui__share_tracks(__ref12); s[0].columns = __ref12[0]; return __r14; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_ROWS))) {
+        if ((__swsubj89 === (style_P_ROWS))) {
             (() => { const __ref13 = [s[0].rows]; const __r15 = ui__share_tracks(__ref13); s[0].rows = __ref13[0]; return __r15; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_AUTO_COLUMNS))) {
+        if ((__swsubj89 === (style_P_AUTO_COLUMNS))) {
             (() => { const __ref14 = [s[0].auto__columns]; const __r16 = ui__share_tracks(__ref14); s[0].auto__columns = __ref14[0]; return __r16; })();
-            break __swend88;
+            break __swend89;
         }
-        if ((__swsubj88 === (style_P_AUTO_ROWS))) {
+        if ((__swsubj89 === (style_P_AUTO_ROWS))) {
             (() => { const __ref15 = [s[0].auto__rows]; const __r17 = ui__share_tracks(__ref15); s[0].auto__rows = __ref15[0]; return __r17; })();
-            break __swend88;
+            break __swend89;
         }
         if (true) {
-            break __swend88;
+            break __swend89;
         }
     }
 }
 15
 ui__adopt_frame1214
 function ui__adopt_frame(s, prop) {
-    __swend89: {
-        let __swsubj89 = prop;
-        if ((__swsubj89 === (style_P_BACKGROUND))) {
+    __swend90: {
+        let __swsubj90 = prop;
+        if ((__swsubj90 === (style_P_BACKGROUND))) {
             if (__sal_len(s[0].background) > 0) {
                 ui__loose_paints.push(s[0].background);
             }
-            break __swend89;
+            break __swend90;
         }
-        if ((__swsubj89 === (style_P_SHADOW))) {
+        if ((__swsubj90 === (style_P_SHADOW))) {
             if (__sal_len(s[0].shadow) > 0) {
                 ui__loose_shadows.push(s[0].shadow);
             }
-            break __swend89;
+            break __swend90;
         }
-        if ((__swsubj89 === (style_P_TEXT_SHADOW))) {
+        if ((__swsubj90 === (style_P_TEXT_SHADOW))) {
             if (__sal_len(s[0].text__shadow) > 0) {
                 ui__loose_shadows.push(s[0].text__shadow);
             }
-            break __swend89;
+            break __swend90;
         }
-        if ((__swsubj89 === (style_P_DROP_SHADOW))) {
+        if ((__swsubj90 === (style_P_DROP_SHADOW))) {
             if (__sal_len(s[0].drop__shadow) > 0) {
                 ui__loose_shadows.push(s[0].drop__shadow);
             }
-            break __swend89;
+            break __swend90;
         }
-        if ((__swsubj89 === (style_P_MASK_IMAGE))) {
+        if ((__swsubj90 === (style_P_MASK_IMAGE))) {
             if (__sal_len(s[0].mask__image) > 0) {
                 ui__loose_paints.push(s[0].mask__image);
             }
-            break __swend89;
+            break __swend90;
         }
         if (true) {
-            break __swend89;
+            break __swend90;
         }
     }
 }
@@ -355152,32 +355434,32 @@ function ui__sf_fill(f, stride, turn, out) {
     let base = 0;
     let dx = 1;
     let dy = w;
-    __swend90: {
-        let __swsubj90 = turn;
-        if ((__swsubj90 === (90))) {
+    __swend91: {
+        let __swsubj91 = turn;
+        if ((__swsubj91 === (90))) {
             base = f.mirror ? 0 : __sal_o32(h - 1, 1);
             dx = h;
             dy = f.mirror ? 1 : (-1);
-            break __swend90;
+            break __swend91;
         }
-        if ((__swsubj90 === (180))) {
+        if ((__swsubj91 === (180))) {
             base = f.mirror ? __sal_o32(__sal_o32(h - 1, 1) * w, 2) : __sal_o32(__sal_o32(w * h, 2) - 1, 1);
             dx = f.mirror ? 1 : (-1);
             dy = __sal_o32(-w, 3);
-            break __swend90;
+            break __swend91;
         }
-        if ((__swsubj90 === (270))) {
+        if ((__swsubj91 === (270))) {
             base = f.mirror ? __sal_o32(__sal_o32(w * h, 2) - 1, 1) : __sal_o32(__sal_o32(w - 1, 1) * h, 2);
             dx = __sal_o32(-h, 3);
             dy = f.mirror ? (-1) : 1;
-            break __swend90;
+            break __swend91;
         }
         if (true) {
             if (f.mirror) {
                 base = __sal_o32(w - 1, 1);
                 dx = (-1);
             }
-            break __swend90;
+            break __swend91;
         }
     }
     if (f.format === 1) {
@@ -355455,18 +355737,18 @@ ui__touch_event5145
 function ui__touch_event(ev) {
     ev = __salc_window_2eEvent_570611292(ev);
     let now = window_Clock();
-    __swend91: {
-        let __swsubj91 = ev.kind;
-        if ((__swsubj91 === (9))) {
+    __swend92: {
+        let __swsubj92 = ev.kind;
+        if ((__swsubj92 === (9))) {
             ui__touch_cancel(ev.pointer);
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (10))) {
+        if ((__swsubj92 === (10))) {
             if (ui__tid >= 0) {
                 if (!ui__tpinch && ev.pointer !== ui__tid) {
                     ui__pinch_start(ev);
                 }
-                break __swend91;
+                break __swend92;
             }
             ui__touch_reset();
             ui__tid = ev.pointer;
@@ -355483,18 +355765,18 @@ function ui__touch_event(ev) {
                     ui__sh_drag_start(hh);
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend91;
+                    break __swend92;
                 }
                 if (bb >= 0) {
                     ui__sh_btn = bb;
                     ui__tlong = true;
                     ui__e.capture = (-2);
-                    break __swend91;
+                    break __swend92;
                 }
                 if (ui__sh_in_selection(ev.x, ev.y)) {
                     ui__sh_tap = true;
                     ui__e.capture = (-2);
-                    break __swend91;
+                    break __swend92;
                 }
             }
             ui__sh_hide();
@@ -355502,24 +355784,24 @@ function ui__touch_event(ev) {
             ui__sh_touch = true;
             ui__pointer_down(ev.x, ev.y, 0, ev.clicks, ev.modifiers);
             ui__sh_touch = false;
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (7))) {
+        if ((__swsubj92 === (7))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_move(ev);
                 }
-                break __swend91;
+                break __swend92;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend91;
+                break __swend92;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag_to(ev.x, ev.y);
-                break __swend91;
+                break __swend92;
             }
             if (ui__sh_btn >= 0) {
-                break __swend91;
+                break __swend92;
             }
             let dx = ev.x - ui__tx;
             let dy = ev.y - ui__ty;
@@ -355545,24 +355827,24 @@ function ui__touch_event(ev) {
             ui__tx = ev.x;
             ui__ty = ev.y;
             ui__ttm = now;
-            break __swend91;
+            break __swend92;
         }
-        if ((__swsubj91 === (11))) {
+        if ((__swsubj92 === (11))) {
             if (ui__tpinch) {
                 if (ev.pointer === ui__tid || ev.pointer === ui__tid2) {
                     ui__pinch_end();
                 }
-                break __swend91;
+                break __swend92;
             }
             if (ev.pointer !== ui__tid) {
-                break __swend91;
+                break __swend92;
             }
             if (ui__sh_drag > 0) {
                 ui__sh_drag = 0;
                 ui__sh_tb = ui__sh_back;
                 ui__e.full = true;
                 ui__touch_reset();
-                break __swend91;
+                break __swend92;
             }
             if (ui__sh_btn >= 0) {
                 let id = ui__sh_bar_hit(ev.x, ev.y);
@@ -355572,7 +355854,7 @@ function ui__touch_event(ev) {
                     ui__sh_do(id);
                 }
                 ui__touch_reset();
-                break __swend91;
+                break __swend92;
             }
             let wasdrag = ui__tdrag;
             if (wasdrag) {
@@ -355586,7 +355868,7 @@ function ui__touch_event(ev) {
                     ui__tfling = true;
                     ui__tft = now;
                     ui__touch_release_hover();
-                    break __swend91;
+                    break __swend92;
                 }
             } else {
                 if (ui__sh_tap && !ui__tlong) {
@@ -355597,10 +355879,10 @@ function ui__touch_event(ev) {
             ui__sh_tap = false;
             ui__touch_release_hover();
             ui__touch_reset();
-            break __swend91;
+            break __swend92;
         }
         if (true) {
-            break __swend91;
+            break __swend92;
         }
     }
 }
@@ -355683,159 +355965,159 @@ function ui__web_name(el) {
 12
 ui__web_kind4435
 function ui__web_kind(tag) {
-    __swend92: {
-        let __swsubj92 = tag;
-        if ((__swsubj92 === ("body"))) {
+    __swend93: {
+        let __swsubj93 = tag;
+        if ((__swsubj93 === ("body"))) {
             return "page";
         }
-        if ((__swsubj92 === ("div"))) {
+        if ((__swsubj93 === ("div"))) {
             return "box";
         }
-        if ((__swsubj92 === ("h1")) || (__swsubj92 === ("h2")) || (__swsubj92 === ("h3")) || (__swsubj92 === ("h4")) || (__swsubj92 === ("h5")) || (__swsubj92 === ("h6"))) {
+        if ((__swsubj93 === ("h1")) || (__swsubj93 === ("h2")) || (__swsubj93 === ("h3")) || (__swsubj93 === ("h4")) || (__swsubj93 === ("h5")) || (__swsubj93 === ("h6"))) {
             return "heading";
         }
-        if ((__swsubj92 === ("p"))) {
+        if ((__swsubj93 === ("p"))) {
             return "paragraph";
         }
-        if ((__swsubj92 === ("a"))) {
+        if ((__swsubj93 === ("a"))) {
             return "link";
         }
-        if ((__swsubj92 === ("b"))) {
+        if ((__swsubj93 === ("b"))) {
             return "bold";
         }
-        if ((__swsubj92 === ("i"))) {
+        if ((__swsubj93 === ("i"))) {
             return "italic";
         }
-        if ((__swsubj92 === ("em"))) {
+        if ((__swsubj93 === ("em"))) {
             return "emphasis";
         }
-        if ((__swsubj92 === ("var"))) {
+        if ((__swsubj93 === ("var"))) {
             return "variable";
         }
-        if ((__swsubj92 === ("dfn"))) {
+        if ((__swsubj93 === ("dfn"))) {
             return "definition";
         }
-        if ((__swsubj92 === ("kbd"))) {
+        if ((__swsubj93 === ("kbd"))) {
             return "keyboard";
         }
-        if ((__swsubj92 === ("samp"))) {
+        if ((__swsubj93 === ("samp"))) {
             return "sample";
         }
-        if ((__swsubj92 === ("sub"))) {
+        if ((__swsubj93 === ("sub"))) {
             return "subscript";
         }
-        if ((__swsubj92 === ("sup"))) {
+        if ((__swsubj93 === ("sup"))) {
             return "superscript";
         }
-        if ((__swsubj92 === ("del"))) {
+        if ((__swsubj93 === ("del"))) {
             return "deleted";
         }
-        if ((__swsubj92 === ("s"))) {
+        if ((__swsubj93 === ("s"))) {
             return "strikethrough";
         }
-        if ((__swsubj92 === ("ins"))) {
+        if ((__swsubj93 === ("ins"))) {
             return "inserted";
         }
-        if ((__swsubj92 === ("u"))) {
+        if ((__swsubj93 === ("u"))) {
             return "underline";
         }
-        if ((__swsubj92 === ("abbr"))) {
+        if ((__swsubj93 === ("abbr"))) {
             return "abbreviation";
         }
-        if ((__swsubj92 === ("bdi"))) {
+        if ((__swsubj93 === ("bdi"))) {
             return "isolate";
         }
-        if ((__swsubj92 === ("bdo"))) {
+        if ((__swsubj93 === ("bdo"))) {
             return "direction override";
         }
-        if ((__swsubj92 === ("q"))) {
+        if ((__swsubj93 === ("q"))) {
             return "quote";
         }
-        if ((__swsubj92 === ("br"))) {
+        if ((__swsubj93 === ("br"))) {
             return "break";
         }
-        if ((__swsubj92 === ("wbr"))) {
+        if ((__swsubj93 === ("wbr"))) {
             return "word break";
         }
-        if ((__swsubj92 === ("textarea"))) {
+        if ((__swsubj93 === ("textarea"))) {
             return "input";
         }
-        if ((__swsubj92 === ("optgroup"))) {
+        if ((__swsubj93 === ("optgroup"))) {
             return "option group";
         }
-        if ((__swsubj92 === ("datalist"))) {
+        if ((__swsubj93 === ("datalist"))) {
             return "data list";
         }
-        if ((__swsubj92 === ("img"))) {
+        if ((__swsubj93 === ("img"))) {
             return "image";
         }
-        if ((__swsubj92 === ("map"))) {
+        if ((__swsubj93 === ("map"))) {
             return "image map";
         }
-        if ((__swsubj92 === ("fieldset"))) {
+        if ((__swsubj93 === ("fieldset"))) {
             return "field set";
         }
-        if ((__swsubj92 === ("li"))) {
+        if ((__swsubj93 === ("li"))) {
             return "item";
         }
-        if ((__swsubj92 === ("ul"))) {
+        if ((__swsubj93 === ("ul"))) {
             return "list";
         }
-        if ((__swsubj92 === ("ol"))) {
+        if ((__swsubj93 === ("ol"))) {
             return "ordered list";
         }
-        if ((__swsubj92 === ("dl"))) {
+        if ((__swsubj93 === ("dl"))) {
             return "description list";
         }
-        if ((__swsubj92 === ("dt"))) {
+        if ((__swsubj93 === ("dt"))) {
             return "term";
         }
-        if ((__swsubj92 === ("dd"))) {
+        if ((__swsubj93 === ("dd"))) {
             return "description";
         }
-        if ((__swsubj92 === ("thead"))) {
+        if ((__swsubj93 === ("thead"))) {
             return "table header";
         }
-        if ((__swsubj92 === ("tbody"))) {
+        if ((__swsubj93 === ("tbody"))) {
             return "table body";
         }
-        if ((__swsubj92 === ("tfoot"))) {
+        if ((__swsubj93 === ("tfoot"))) {
             return "table footer";
         }
-        if ((__swsubj92 === ("tr"))) {
+        if ((__swsubj93 === ("tr"))) {
             return "row";
         }
-        if ((__swsubj92 === ("td"))) {
+        if ((__swsubj93 === ("td"))) {
             return "column";
         }
-        if ((__swsubj92 === ("th"))) {
+        if ((__swsubj93 === ("th"))) {
             return "header column";
         }
-        if ((__swsubj92 === ("colgroup"))) {
+        if ((__swsubj93 === ("colgroup"))) {
             return "column group";
         }
-        if ((__swsubj92 === ("col"))) {
+        if ((__swsubj93 === ("col"))) {
             return "column definition";
         }
-        if ((__swsubj92 === ("hgroup"))) {
+        if ((__swsubj93 === ("hgroup"))) {
             return "heading group";
         }
-        if ((__swsubj92 === ("blockquote"))) {
+        if ((__swsubj93 === ("blockquote"))) {
             return "block quote";
         }
-        if ((__swsubj92 === ("pre"))) {
+        if ((__swsubj93 === ("pre"))) {
             return "preformatted";
         }
-        if ((__swsubj92 === ("figcaption"))) {
+        if ((__swsubj93 === ("figcaption"))) {
             return "figure caption";
         }
-        if ((__swsubj92 === ("hr"))) {
+        if ((__swsubj93 === ("hr"))) {
             return "line";
         }
-        if ((__swsubj92 === ("rt"))) {
+        if ((__swsubj93 === ("rt"))) {
             return "ruby text";
         }
-        if ((__swsubj92 === ("rp"))) {
+        if ((__swsubj93 === ("rp"))) {
             return "ruby parenthesis";
         }
     }
@@ -416303,6 +416585,488 @@ __salc_qrcode_2e__MqFit_1526053841174
 function __salc_qrcode_2e__MqFit_1526053841(o) {
     return { x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1, x2: o.x2, y2: o.y2, x3: o.x3, y3: o.y3, dim: o.dim, score: o.score };
 }
+15
+std/fs/fs.salam0
+1
+717
+std/mem/mem.salam17
+std/str/str.salam15
+std/io/io.salam15
+std/os/os.salam23
+std/crypto/crypto.salam27
+std/filepath/filepath.salam24
+std/os/error/error.salam1
+212
+fs__IO_CHUNK28
+const fs__IO_CHUNK = 65536;
+13
+fs__MAX_BYTES34
+const fs__MAX_BYTES = 2147483647;
+2
+4913
+__salz___Meta107
+function __salz___Meta() {
+    return { ok: false, size: 0n, mode: 0, atime: 0n, mtime: 0n, btime: 0n };
+}
+6
+fs__at83
+function fs__at(base, off) {
+    return __sal_ptradd(base, Number(BigInt(off)));
+}
+10
+fs__i64_at86
+function fs__i64_at(base, off) {
+    return __sal_parr(fs__at(base, off), 8, 7)[0];
+}
+10
+fs__u16_at94
+function fs__u16_at(base, off) {
+    return ((__sal_parr(fs__at(base, off), 2, 2)[0]) | 0);
+}
+10
+fs__u32_at94
+function fs__u32_at(base, off) {
+    return ((__sal_parr(fs__at(base, off), 4, 4)[0]) | 0);
+}
+15
+fs__u32_wide_at99
+function fs__u32_wide_at(base, off) {
+    return BigInt(__sal_parr(fs__at(base, off), 4, 4)[0]);
+}
+8
+fs__meta107
+function fs__meta(_path) {
+    return { ok: false, size: 0n, mode: 0, atime: 0n, mtime: 0n, btime: 0n };
+}
+14
+fs__chmod_path59
+function fs__chmod_path(_path, _mode) {
+    return (-1);
+}
+10
+fs_ModTime163
+function fs_ModTime(path) {
+    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
+    if (m.ok === false) {
+        return (-1n);
+    }
+    return m.mtime;
+}
+15
+fs_AccessedTime168
+function fs_AccessedTime(path) {
+    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
+    if (m.ok === false) {
+        return (-1n);
+    }
+    return m.atime;
+}
+14
+fs_CreatedTime218
+function fs_CreatedTime(path) {
+    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
+    if (m.ok === false) {
+        return (-1n);
+    }
+    if ((m.btime < 0n)) {
+        return 0n;
+    }
+    return m.btime;
+}
+8
+fs_Chmod134
+function fs_Chmod(path, mode) {
+    if (fs__chmod_path(path, ((mode & 4095) | 0)) === 0) {
+        return 0;
+    }
+    return (-1);
+}
+14
+fs_Permissions180
+function fs_Permissions(path) {
+    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
+    if (m.ok === false) {
+        return (-1);
+    }
+    return ((m.mode & 4095) | 0);
+}
+15
+__salz_FileInfo141
+function __salz_FileInfo() {
+    return { size: 0n, mod__time: 0n, accessed__time: 0n, created__time: 0n, permissions: 0, exists: false };
+}
+13
+fs__sync_file181
+function fs__sync_file(fp) {
+    if (__salam_unsupported("fflush") !== 0) {
+        return (-1);
+    }
+    if (fsync(fileno(fp)) !== 0) {
+        return (-1);
+    }
+    return 0;
+}
+17
+fs__atomic_rename127
+function fs__atomic_rename(tmp, path) {
+    if (salam_fs_rename(tmp, path) !== 0) {
+        return (-1);
+    }
+    return 0;
+}
+12
+fs__strip_cr158
+function fs__strip_cr(s) {
+    if (str_EndsWith(s, "\r")) {
+        return __sal_bsub(s, 0, __sal_o32(__sal_len(s) - 1, 1));
+    }
+    return str_Clone(s);
+}
+12
+fs__free_all187
+function fs__free_all(parts) {
+    for (let i = 0, count = __sal_len(parts[0]); i < count; i++) {
+        mem_Free(__sal_bytes(__sal_vget(parts[0], i)));
+    }
+    parts[0], undefined;
+}
+12
+fs__tmp_name104
+function fs__tmp_name(path) {
+    let token = crypto_RandomHex(8);
+    return `${path}.${token}.tmp`;
+}
+16
+fs__write_binary162
+function fs__write_binary(path, mode, data) {
+    if (mode === "ab") {
+        return salam_fs_append(path, data);
+    }
+    return salam_fs_write(path, data);
+}
+18
+fs__read_all_bytes275
+function fs__read_all_bytes(path, ok) {
+    ok[0] = false;
+    let out = [];
+    let n = salam_fs_load(path);
+    if (n < 0) {
+        return out;
+    }
+    for (let i = 0; i < n; i++) {
+        out.push(((salam_fs_byte(i)) & 255));
+    }
+    ok[0] = true;
+    return out;
+}
+14
+fs__hex_digest412
+function fs__hex_digest(d, n) {
+    let sb = ({ s: "" });
+    let bp = d;
+    for (let i = 0; i < n; i++) {
+        let b = ((bp[i]) | 0);
+        let hi = ((b >> 4) | 0);
+        let lo = ((b & 15) | 0);
+        __sal_bch(sb, hi < 10 ? __sal_o32(48 + hi) : __sal_o32(87 + hi));
+        __sal_bch(sb, lo < 10 ? __sal_o32(48 + lo) : __sal_o32(87 + lo));
+    }
+    let out = sb.s;
+    undefined;
+    return out;
+}
+15
+fs__file_digest949
+function fs__file_digest(p, kind, op) {
+    let ok = false;
+    let data = (() => { const __ref = [ok]; const __r = fs__read_all_bytes(p, __ref); ok = __ref[0]; return __r; })();
+    if (ok === false) {
+        error_Set(error_IOError, "read failed", op, p, 0);
+        const __retv1 = str_Clone("");
+        data, undefined;
+        return __retv1;
+    }
+    let out = mem_MustAllocateZeroed(64n);
+    let src = data;
+    let n = __sal_len(data);
+    let size = 0;
+    if (kind === 0) {
+        crypto_Md5Bytes(src, n, out);
+        size = 16;
+    } else if (kind === 1) {
+        crypto_Sha1Bytes(src, n, out);
+        size = 20;
+    } else {
+        if (kind === 2) {
+            crypto_Sha256Bytes(src, n, out);
+            size = 32;
+        } else {
+            crypto_Sha512Bytes(src, n, out);
+            size = 64;
+        }
+    }
+    const __retv2 = fs__hex_digest(out, size);
+    mem_Free(out);
+    data, undefined;
+    return __retv2;
+}
+7
+fs_Open69
+function fs_Open(path, mode) {
+    return salam__open(path, mode);
+}
+8
+fs_Close42
+function fs_Close(f) {
+    io_Close(f);
+}
+11
+fs_ReadText63
+function fs_ReadText(path) {
+    return salam_fs_read(path);
+}
+10
+fs_ReadAll62
+function fs_ReadAll(path) {
+    return salam_fs_read(path);
+}
+12
+fs_ReadBytes174
+function fs_ReadBytes(path, n) {
+    let text = salam_fs_read(path);
+    if (n < 0 || n >= __sal_len(text)) {
+        return text;
+    }
+    return __sal_bsub(text, 0, n);
+}
+12
+fs_ReadLines377
+function fs_ReadLines(path) {
+    let raw = io_Lines(path);
+    let out = [];
+    let n = __sal_len(raw);
+    let i = 0;
+    while (i < n) {
+        out.push(fs__strip_cr(__sal_vget(raw, i)));
+        i = __sal_o32(i + 1);
+    }
+    const __retv3 = out;
+    (() => { const __ref = [raw]; const __r = fs__free_all(__ref); raw = __ref[0]; return __r; })();
+    return __retv3;
+}
+12
+fs_WriteText85
+function fs_WriteText(path, data) {
+    return fs__write_binary(path, "wb", data);
+}
+13
+fs_WriteBytes86
+function fs_WriteBytes(path, data) {
+    return fs__write_binary(path, "wb", data);
+}
+15
+fs_ReadAllBytes296
+function fs_ReadAllBytes(path) {
+    let ok = false;
+    let out = (() => { const __ref = [ok]; const __r = fs__read_all_bytes(path, __ref); ok = __ref[0]; return __r; })();
+    if (ok === false) {
+        error_Set(error_IOError, "read failed", "ReadAllBytes", path, 0);
+    }
+    return out;
+}
+16
+fs_WriteAllBytes332
+function fs_WriteAllBytes(path, data) {
+    salam_fs_begin();
+    for (let i = 0, count = __sal_len(data); i < count; i++) {
+        salam_fs_put(((__sal_vget(data, i)) | 0));
+    }
+    let n = salam_fs_commit(path);
+    if (n < 0) {
+        error_Set(error_IOError, "write failed", "WriteAllBytes", path, 0);
+    }
+    return n;
+}
+9
+fs_Append82
+function fs_Append(path, data) {
+    return fs__write_binary(path, "ab", data);
+}
+14
+fs_AtomicWrite204
+function fs_AtomicWrite(path, data) {
+    if (salam_fs_write(path, data) < 0) {
+        error_Set(error_IOError, "atomic write failed", "AtomicWrite", path, 0);
+        return (-1);
+    }
+    return 0;
+}
+7
+fs_Size51
+function fs_Size(p) {
+    return os_FileSize(p);
+}
+12
+fs_Extension57
+function fs_Extension(p) {
+    return filepath_Ext(p);
+}
+11
+fs_MimeType3328
+function fs_MimeType(p) {
+    let j = filepath_Ext(p);
+    let ext = str_Lower(j);
+    if (ext === ".txt") {
+        return "text/plain";
+    } else if (ext === ".html") {
+        return "text/html";
+    } else {
+        if (ext === ".htm") {
+            return "text/html";
+        } else if (ext === ".css") {
+            return "text/css";
+        } else {
+            if (ext === ".js") {
+                return "text/javascript";
+            } else if (ext === ".json") {
+                return "application/json";
+            } else {
+                if (ext === ".xml") {
+                    return "application/xml";
+                } else if (ext === ".csv") {
+                    return "text/csv";
+                } else {
+                    if (ext === ".md") {
+                        return "text/markdown";
+                    } else if (ext === ".pdf") {
+                        return "application/pdf";
+                    } else {
+                        if (ext === ".zip") {
+                            return "application/zip";
+                        } else if (ext === ".gz") {
+                            return "application/gzip";
+                        } else {
+                            if (ext === ".tar") {
+                                return "application/x-tar";
+                            } else if (ext === ".png") {
+                                return "image/png";
+                            } else {
+                                if (ext === ".jpg") {
+                                    return "image/jpeg";
+                                } else if (ext === ".jpeg") {
+                                    return "image/jpeg";
+                                } else {
+                                    if (ext === ".gif") {
+                                        return "image/gif";
+                                    } else if (ext === ".svg") {
+                                        return "image/svg+xml";
+                                    } else {
+                                        if (ext === ".webp") {
+                                            return "image/webp";
+                                        } else if (ext === ".ico") {
+                                            return "image/x-icon";
+                                        } else {
+                                            if (ext === ".mp3") {
+                                                return "audio/mpeg";
+                                            } else if (ext === ".wav") {
+                                                return "audio/wav";
+                                            } else {
+                                                if (ext === ".mp4") {
+                                                    return "video/mp4";
+                                                } else if (ext === ".wasm") {
+                                                    return "application/wasm";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return "application/octet-stream";
+}
+7
+fs_Stat616
+function fs_Stat(p) {
+    if (os_Exists(p) === false) {
+        return { size: 0n, mod__time: 0n, accessed__time: 0n, created__time: 0n, permissions: 0, exists: false };
+    }
+    let m = __salc_fs_2e__Meta_1271922892(fs__meta(p));
+    if (m.ok === false) {
+        return { size: fs_Size(p), mod__time: (-1n), accessed__time: (-1n), created__time: (-1n), permissions: (-1), exists: true };
+    }
+    let born = m.btime;
+    if ((born < 0n)) {
+        born = 0n;
+    }
+    return { size: m.size, mod__time: m.mtime, accessed__time: m.atime, created__time: born, permissions: ((m.mode & 4095) | 0), exists: true };
+}
+7
+fs_Copy178
+function fs_Copy(src, dst) {
+    if (salam_fs_copy(src, dst) !== 0) {
+        error_Set(error_IOError, "copy failed", "Copy", src, 0);
+        return (-1);
+    }
+    return 0;
+}
+7
+fs_Move180
+function fs_Move(src, dst) {
+    if (salam_fs_rename(src, dst) !== 0) {
+        error_Set(error_IOError, "move failed", "Move", src, 0);
+        return (-1);
+    }
+    return 0;
+}
+9
+fs_Rename63
+function fs_Rename(src, dst) {
+    return fs_Move(src, dst);
+}
+9
+fs_Delete175
+function fs_Delete(p) {
+    if (salam_fs_remove(p) !== 0) {
+        error_Set(error_FileNotFound, "delete failed", "Delete", p, 0);
+        return (-1);
+    }
+    return 0;
+}
+9
+fs_Exists51
+function fs_Exists(p) {
+    return os_Exists(p);
+}
+9
+fs_Md5Hex70
+function fs_Md5Hex(p) {
+    return fs__file_digest(p, 0, "Md5Hex");
+}
+10
+fs_Sha1Hex72
+function fs_Sha1Hex(p) {
+    return fs__file_digest(p, 1, "Sha1Hex");
+}
+12
+fs_Sha256Hex76
+function fs_Sha256Hex(p) {
+    return fs__file_digest(p, 2, "Sha256Hex");
+}
+12
+fs_Sha512Hex76
+function fs_Sha512Hex(p) {
+    return fs__file_digest(p, 3, "Sha512Hex");
+}
+29
+__salc_fs_2e__Meta_1271922892147
+function __salc_fs_2e__Meta_1271922892(o) {
+    return { ok: o.ok, size: o.size, mode: o.mode, atime: o.atime, mtime: o.mtime, btime: o.btime };
+}
 27
 std/gui/device/device.salam0
 1
@@ -464731,1407 +465495,6 @@ __salc_shell_2eCmdResult_2006569884105
 function __salc_shell_2eCmdResult_2006569884(o) {
     return { code: o.code, out: o.out, err: o.err };
 }
-17
-std/map/map.salam0
-1
-117
-std/mem/mem.salam1
-02
-3211
-map__ptrstr68
-function map__ptrstr(p) {
-    let v = p;
-    return __sal_str(v);
-}
-14
-map__m_keykind81
-function map__m_keykind(m) {
-    let p = __sal_parr(m, 4, 3);
-    return p[0];
-}
-10
-map__m_cap77
-function map__m_cap(m) {
-    let p = __sal_parr(m, 8, 7);
-    return p[1];
-}
-12
-map__m_count79
-function map__m_count(m) {
-    let p = __sal_parr(m, 8, 7);
-    return p[2];
-}
-12
-map__m_state114
-function map__m_state(m) {
-    let p = __sal_parr(m, 8, 7);
-    let sp = p[3];
-    return __sal_parr(sp, 4, 3);
-}
-11
-map__m_keys113
-function map__m_keys(m) {
-    let p = __sal_parr(m, 8, 7);
-    let kp = p[4];
-    return __sal_parr(kp, 8, 7);
-}
-11
-map__m_vals113
-function map__m_vals(m) {
-    let p = __sal_parr(m, 8, 7);
-    let vp = p[5];
-    return __sal_parr(vp, 8, 7);
-}
-14
-map__m_set_cap81
-function map__m_set_cap(m, v) {
-    let p = __sal_parr(m, 8, 7);
-    p[1] = v;
-}
-16
-map__m_set_count83
-function map__m_set_count(m, v) {
-    let p = __sal_parr(m, 8, 7);
-    p[2] = v;
-}
-16
-map__m_set_state93
-function map__m_set_state(m, v) {
-    let p = __sal_parr(m, 8, 7);
-    p[3] = __sal_hb(v);
-}
-15
-map__m_set_keys92
-function map__m_set_keys(m, v) {
-    let p = __sal_parr(m, 8, 7);
-    p[4] = __sal_hb(v);
-}
-15
-map__m_set_vals92
-function map__m_set_vals(m, v) {
-    let p = __sal_parr(m, 8, 7);
-    p[5] = __sal_hb(v);
-}
-11
-map__m_hash511
-function map__m_hash(m, key) {
-    if (map__m_keykind(m) === 1) {
-        let bp = key;
-        let h = 5381n;
-        let j = 0;
-        while (bp[j] !== 0) {
-            let c = ((bp[j]) | 0);
-            if (c < 0) {
-                c = __sal_o32(c + 256);
-            }
-            h = BigInt.asUintN(64, BigInt.asUintN(64, h * 33n) + BigInt.asUintN(64, BigInt(c)));
-            j = __sal_o32(j + 1);
-        }
-        return h;
-    }
-    return BigInt.asUintN(64, BigInt.asUintN(64, key) * 2654435761n);
-}
-10
-map__m_keq146
-function map__m_keq(m, a, b) {
-    if (map__m_keykind(m) === 1) {
-        return map__ptrstr(a) === map__ptrstr(b);
-    }
-    return (a === b);
-}
-11
-map__m_find904
-function map__m_find(m, key) {
-    let cap = map__m_cap(m);
-    let st = map__m_state(m);
-    let keys = map__m_keys(m);
-    let h = map__m_hash(m, key);
-    let i = BigInt.asIntN(64, h % __sal_wnz(BigInt.asUintN(64, cap), 1));
-    let free_slot = (-1n);
-    for (let j = 0n; j < cap; j++) {
-        let s = st[Number(i)];
-        if (s === 0) {
-            if ((free_slot !== (-1n))) {
-                return __sal_o64(free_slot * 2n, 2);
-            }
-            return __sal_o64(i * 2n, 2);
-        } else if (s === 2) {
-            if ((free_slot === (-1n))) {
-                free_slot = i;
-            }
-        } else {
-            if (map__m_keq(m, keys[Number(i)], key)) {
-                return __sal_o64(__sal_o64(i * 2n, 2) + 1n);
-            }
-        }
-        i = __sal_o64(i + 1n);
-        if ((i >= cap)) {
-            i = 0n;
-        }
-    }
-    return __sal_o64(free_slot * 2n, 2);
-}
-17
-map__m_raw_insert328
-function map__m_raw_insert(m, key, val) {
-    let i = BigInt.asIntN(64, map__m_find(m, key) / 2n);
-    let st = map__m_state(m);
-    let keys = map__m_keys(m);
-    let vals = map__m_vals(m);
-    st[Number(i)] = 1;
-    keys[Number(i)] = key;
-    vals[Number(i)] = val;
-    map__m_set_count(m, __sal_o64(map__m_count(m) + 1n));
-}
-11
-map__m_grow758
-function map__m_grow(m) {
-    let oc = map__m_cap(m);
-    let ost = map__m_state(m);
-    let okeys = map__m_keys(m);
-    let ovals = map__m_vals(m);
-    let ncap = __sal_o64(oc * 2n, 2);
-    map__m_set_cap(m, ncap);
-    map__m_set_count(m, 0n);
-    map__m_set_state(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 4n, 2))));
-    map__m_set_keys(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 8n, 2))));
-    map__m_set_vals(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 8n, 2))));
-    for (let idx = 0n; idx < oc; idx++) {
-        if (ost[Number(idx)] === 1) {
-            map__m_raw_insert(m, okeys[Number(idx)], ovals[Number(idx)]);
-        }
-    }
-    mem_Free(ost);
-    mem_Free(okeys);
-    mem_Free(ovals);
-}
-15
-salam__map__new465
-function salam__map__new(key_kind, val_size) {
-    let m = mem_MustAllocateZeroed(48n);
-    let mi32 = __sal_parr(m, 4, 3);
-    mi32[0] = key_kind;
-    let vs = val_size;
-    if (vs <= 0) {
-        vs = 1;
-    }
-    mi32[1] = vs;
-    map__m_set_cap(m, 16n);
-    map__m_set_count(m, 0n);
-    map__m_set_state(m, mem_MustAllocateZeroed(64n));
-    map__m_set_keys(m, mem_MustAllocateZeroed(128n));
-    map__m_set_vals(m, mem_MustAllocateZeroed(128n));
-    return m;
-}
-15
-salam__map__put519
-function salam__map__put(m, key, val) {
-    if ((__sal_o64(__sal_o64(map__m_count(m) + 1n) * 10n, 2) >= __sal_o64(map__m_cap(m) * 7n, 2))) {
-        map__m_grow(m);
-    }
-    let r = map__m_find(m, key);
-    let i = BigInt.asIntN(64, r / 2n);
-    let st = map__m_state(m);
-    let keys = map__m_keys(m);
-    let vals = map__m_vals(m);
-    if (((r % 2n) === 0n)) {
-        st[Number(i)] = 1;
-        keys[Number(i)] = key;
-        map__m_set_count(m, __sal_o64(map__m_count(m) + 1n));
-    }
-    vals[Number(i)] = val;
-}
-15
-salam__map__get207
-function salam__map__get(m, key) {
-    let r = map__m_find(m, key);
-    if (((r % 2n) === 0n)) {
-        return 0n;
-    }
-    let vals = map__m_vals(m);
-    return vals[Number(BigInt.asIntN(64, r / 2n))];
-}
-15
-salam__map__has116
-function salam__map__has(m, key) {
-    let r = map__m_find(m, key);
-    return Number(BigInt.asIntN(32, r % 2n));
-}
-18
-salam__map__remove278
-function salam__map__remove(m, key) {
-    let r = map__m_find(m, key);
-    if (((r % 2n) === 0n)) {
-        return 0;
-    }
-    let st = map__m_state(m);
-    st[Number(BigInt.asIntN(64, r / 2n))] = 2;
-    map__m_set_count(m, __sal_o64(map__m_count(m) - 1n, 1));
-    return 1;
-}
-16
-salam__map__size88
-function salam__map__size(m) {
-    return Number(BigInt.asIntN(32, map__m_count(m)));
-}
-11
-map__it_map80
-function map__it_map(it) {
-    let p = __sal_parr(it, 8, 7);
-    return p[0];
-}
-9
-map__it_i78
-function map__it_i(it) {
-    let p = __sal_parr(it, 8, 7);
-    return p[1];
-}
-13
-map__it_set_i82
-function map__it_set_i(it, v) {
-    let p = __sal_parr(it, 8, 7);
-    p[1] = v;
-}
-12
-map__it_seek333
-function map__it_seek(it) {
-    let m = map__it_map(it);
-    let cap = map__m_cap(m);
-    let st = map__m_state(m);
-    let i = map__it_i(it);
-    while ((i < cap)) {
-        if (st[Number(i)] === 1) {
-            map__it_set_i(it, i);
-            return;
-        }
-        i = __sal_o64(i + 1n);
-    }
-    map__it_set_i(it, cap);
-}
-21
-salam__map__iter__new190
-function salam__map__iter__new(m) {
-    let it = mem_MustAllocateZeroed(16n);
-    let p = __sal_parr(it, 8, 7);
-    p[0] = __sal_hb(m);
-    p[1] = 0n;
-    map__it_seek(it);
-    return it;
-}
-23
-salam__map__iter__valid151
-function salam__map__iter__valid(it) {
-    let m = map__it_map(it);
-    if ((map__it_i(it) < map__m_cap(m))) {
-        return 1;
-    }
-    return 0;
-}
-21
-salam__map__iter__key139
-function salam__map__iter__key(it) {
-    let m = map__it_map(it);
-    let keys = map__m_keys(m);
-    return keys[Number(map__it_i(it))];
-}
-23
-salam__map__iter__value141
-function salam__map__iter__value(it) {
-    let m = map__it_map(it);
-    let vals = map__m_vals(m);
-    return vals[Number(map__it_i(it))];
-}
-22
-salam__map__iter__next116
-function salam__map__iter__next(it) {
-    map__it_set_i(it, __sal_o64(map__it_i(it) + 1n));
-    map__it_seek(it);
-}
-19
-std/text/text.salam0
-1
-317
-std/mem/mem.salam17
-std/str/str.salam28
-std/conv/numfmt/numfmt.salam1
-02
-2312
-text__strptr81
-function text__strptr(s) {
-    let v = __sal_bytes(s);
-    return __sal_hb(v);
-}
-15
-salam__fmt__f64350
-function salam__fmt__f64(v) {
-    let t = __sal_fmtf(v);
-    let n = BigInt.asUintN(64, BigInt(__sal_len(t)));
-    let r = new Uint8Array(__sal_hn(BigInt.asUintN(64, n + 1n)));
-    if (r === null) {
-        mem_OutOfMemory();
-    }
-    mem_Copy(r, __sal_bytes(t), BigInt.asUintN(64, n + 1n));
-    mem_Free(__sal_bytes(t));
-    return __sal_str(r);
-}
-15
-salam__fmt__f32352
-function salam__fmt__f32(v) {
-    let t = __sal_fmtf32(v);
-    let n = BigInt.asUintN(64, BigInt(__sal_len(t)));
-    let r = new Uint8Array(__sal_hn(BigInt.asUintN(64, n + 1n)));
-    if (r === null) {
-        mem_OutOfMemory();
-    }
-    mem_Copy(r, __sal_bytes(t), BigInt.asUintN(64, n + 1n));
-    mem_Free(__sal_bytes(t));
-    return __sal_str(r);
-}
-18
-salam__str__repeat952
-function salam__str__repeat(s, n) {
-    let slen = BigInt(__sal_len(s));
-    if (n <= 1 || (slen === 0n)) {
-        if (n === 1) {
-            let one = mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(slen + 1n)));
-            mem_Copy(one, __sal_bytes(s), BigInt.asUintN(64, slen));
-            return __sal_str(one);
-        }
-        let r = mem_MustAllocateZeroed(1n);
-        return __sal_str(r);
-    }
-    let total = __sal_o64(slen * BigInt(n), 2);
-    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(total + 1n)));
-    mem_Copy(r, __sal_bytes(s), BigInt.asUintN(64, slen));
-    let filled = slen;
-    while ((filled < total)) {
-        let chunk = filled;
-        if ((chunk > __sal_o64(total - filled, 1))) {
-            chunk = __sal_o64(total - filled, 1);
-        }
-        mem_Copy(__sal_ptradd(r, Number(filled)), r, BigInt.asUintN(64, chunk));
-        filled = __sal_o64(filled + chunk);
-    }
-    return __sal_str(r);
-}
-17
-salam__str__upper468
-function salam__str__upper(s) {
-    let n = __sal_len(s);
-    let bp = __sal_bytes(s);
-    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(n + 1))));
-    let rp = r;
-    for (let i = 0; i < n; i++) {
-        let c = ((bp[i]) | 0);
-        if (c < 0) {
-            c = __sal_o32(c + 256);
-        }
-        if (c >= 97 && c <= 122) {
-            c = __sal_o32(c - 32, 1);
-        }
-        rp[i] = ((c) << 24 >> 24);
-    }
-    return __sal_str(r);
-}
-17
-salam__str__lower464
-function salam__str__lower(s) {
-    let n = __sal_len(s);
-    let bp = __sal_bytes(s);
-    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(n + 1))));
-    let rp = r;
-    for (let i = 0; i < n; i++) {
-        let c = ((bp[i]) | 0);
-        if (c < 0) {
-            c = __sal_o32(c + 256);
-        }
-        if (c >= 65 && c <= 90) {
-            c = __sal_o32(c + 32);
-        }
-        rp[i] = ((c) << 24 >> 24);
-    }
-    return __sal_str(r);
-}
-11
-text__is_ws89
-function text__is_ws(ch) {
-    return ch === 32 || ch === 9 || ch === 10 || ch === 13;
-}
-16
-text__copy_range244
-function text__copy_range(s, start, ln) {
-    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(ln + 1))));
-    mem_Copy(r, __sal_o64(text__strptr(s) + BigInt(start)), BigInt.asUintN(64, BigInt(ln)));
-    return __sal_hb(r);
-}
-15
-text__find_from246
-function text__find_from(s, sub, from) {
-    let tail = __sal_str(__sal_o64(text__strptr(s) + BigInt(from)));
-    let idx = __sal_bidx_in(tail, tail.indexOf(sub));
-    if (idx < 0) {
-        return (-1);
-    }
-    return __sal_o32(from + idx);
-}
-16
-salam__str__trim387
-function salam__str__trim(s) {
-    let bp = __sal_bytes(s);
-    let slen = __sal_len(s);
-    let a = 0;
-    while (a < slen && text__is_ws(((bp[a]) | 0))) {
-        a = __sal_o32(a + 1);
-    }
-    let e = slen;
-    while (e > a && text__is_ws(((bp[__sal_o32(e - 1, 1)]) | 0))) {
-        e = __sal_o32(e - 1, 1);
-    }
-    return __sal_str(text__copy_range(s, a, __sal_o32(e - a, 1)));
-}
-17
-salam__str__split1094
-function salam__str__split(s, delim, out_count) {
-    let oc = __sal_parr(out_count, 4, 3);
-    let dl = __sal_len(delim);
-    let n = __sal_len(s);
-    if (dl === 0) {
-        let arr = __sal_parr(mem_MustAllocate(BigInt.asUintN(64, __sal_wfrom(8))), 8, 0);
-        arr[0] = __sal_str(text__copy_range(s, 0, n));
-        oc[0] = 1;
-        return arr;
-    }
-    let count = 1;
-    let idx = text__find_from(s, delim, 0);
-    while (idx >= 0) {
-        count = __sal_o32(count + 1);
-        idx = text__find_from(s, delim, __sal_o32(idx + dl));
-    }
-    let arr = __sal_parr(mem_MustAllocate(BigInt.asUintN(64, BigInt.asUintN(64, BigInt(count)) * BigInt.asUintN(64, __sal_wfrom(8)))), 8, 0);
-    let k = 0;
-    let off = 0;
-    idx = text__find_from(s, delim, 0);
-    while (idx >= 0) {
-        arr[k] = __sal_str(text__copy_range(s, off, __sal_o32(idx - off, 1)));
-        k = __sal_o32(k + 1);
-        off = __sal_o32(idx + dl);
-        idx = text__find_from(s, delim, off);
-    }
-    arr[k] = __sal_str(text__copy_range(s, off, __sal_o32(n - off, 1)));
-    oc[0] = count;
-    return arr;
-}
-23
-salam__str__split__drop192
-function salam__str__split__drop(arr, count) {
-    let items = __sal_parr(arr, 8, 0);
-    for (let i = 0; i < count; i++) {
-        mem_Free(__sal_bytes(items[i]));
-    }
-    mem_Free(arr);
-}
-23
-salam__str__field__drop278
-function salam__str__field__drop(first, next, field, count) {
-    let step = __sal_o64(__sal_hb(next) - __sal_hb(first), 1);
-    for (let i = 0; i < count; i++) {
-        let text = __sal_o64(__sal_hb(field) + __sal_o64(BigInt(i) * step, 2));
-        mem_Free(text[0]);
-    }
-}
-21
-salam__str__map__drop533
-function salam__str__map__drop(keys, vals, state, cap, zero, what) {
-    let used = state;
-    let ks = __sal_parr(keys, 8, 0);
-    let vs = __sal_parr(vals, 8, 0);
-    for (let i = 0; i < cap; i++) {
-        if (used[i] === 1) {
-            if (((what & 1) | 0) !== 0) {
-                mem_Free(__sal_bytes(ks[i]));
-            }
-            if (((what & 2) | 0) !== 0) {
-                mem_Free(__sal_bytes(vs[i]));
-            }
-        }
-    }
-    mem_Free(keys);
-    mem_Free(vals);
-    mem_Free(state);
-    mem_Free(zero);
-}
-13
-text__seq_len231
-function text__seq_len(b0) {
-    if (b0 >= 240) {
-        return 4;
-    } else if (b0 >= 224) {
-        return 3;
-    } else {
-        if (b0 >= 192) {
-            return 2;
-        } else {
-            return 1;
-        }
-    }
-}
-8
-text__ub125
-function text__ub(bp, i) {
-    let v = ((bp[i]) | 0);
-    if (v < 0) {
-        v = __sal_o32(v + 256);
-    }
-    return v;
-}
-12
-text__decode858
-function text__decode(bp, i, char_len) {
-    let b0 = text__ub(bp, i);
-    if (char_len === 1) {
-        return b0;
-    } else if (char_len === 2) {
-        return __sal_o32(__sal_o32(__sal_o32(b0 - 192, 1) * 64, 2) + __sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1));
-    } else {
-        if (char_len === 3) {
-            return __sal_o32(__sal_o32(__sal_o32(__sal_o32(b0 - 224, 1) * 4096, 2) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1) * 64, 2)) + __sal_o32(text__ub(bp, __sal_o32(i + 2)) - 128, 1));
-        } else {
-            return __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(b0 - 240, 1) * 262144, 2) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1) * 4096, 2)) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 2)) - 128, 1) * 64, 2)) + __sal_o32(text__ub(bp, __sal_o32(i + 3)) - 128, 1));
-        }
-    }
-}
-10
-text__unit131
-function text__unit(src, i) {
-    let u = ((src[i]) | 0);
-    if (u < 0) {
-        u = __sal_o32(u + 65536);
-    }
-    return u;
-}
-12
-text__buf_cp836
-function text__buf_cp(sb, cp) {
-    if (cp < 128) {
-        __sal_bch(sb[0], cp);
-        return;
-    }
-    if (cp < 2048) {
-        __sal_bch(sb[0], __sal_o32(192 + ((Math.trunc(cp / 64)) | 0)));
-        __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
-        return;
-    }
-    if (cp < 65536) {
-        __sal_bch(sb[0], __sal_o32(224 + ((Math.trunc(cp / 4096)) | 0)));
-        __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 64)) | 0) % 64) | 0)));
-        __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
-        return;
-    }
-    __sal_bch(sb[0], __sal_o32(240 + ((Math.trunc(cp / 262144)) | 0)));
-    __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 4096)) | 0) % 64) | 0)));
-    __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 64)) | 0) % 64) | 0)));
-    __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
-}
-13
-text_Utf16Len537
-function text_Utf16Len(s) {
-    let n = __sal_len(s);
-    let bp = __sal_bytes(s);
-    let i = 0;
-    let units = 0;
-    while (i < n) {
-        let char_len = text__seq_len(text__ub(bp, i));
-        if (__sal_o32(i + char_len) > n) {
-            char_len = __sal_o32(n - i, 1);
-        }
-        let cp = text__decode(bp, i, char_len);
-        if (cp > 65535) {
-            units = __sal_o32(units + 2);
-        } else {
-            units = __sal_o32(units + 1);
-        }
-        i = __sal_o32(i + char_len);
-    }
-    return units;
-}
-12
-text_ToUtf16952
-function text_ToUtf16(s) {
-    let units = text_Utf16Len(s);
-    let buf = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(units + 1) * 2, 2))));
-    let w = __sal_parr(buf, 2, 2);
-    let bp = __sal_bytes(s);
-    let n = __sal_len(s);
-    let i = 0;
-    let k = 0;
-    while (i < n) {
-        let char_len = text__seq_len(text__ub(bp, i));
-        if (__sal_o32(i + char_len) > n) {
-            char_len = __sal_o32(n - i, 1);
-        }
-        let cp = text__decode(bp, i, char_len);
-        if (cp > 65535) {
-            let c = __sal_o32(cp - 65536, 1);
-            w[k] = ((__sal_o32(55296 + ((Math.trunc(c / 1024)) | 0))) & 65535);
-            k = __sal_o32(k + 1);
-            w[k] = ((__sal_o32(56320 + ((c % 1024) | 0))) & 65535);
-            k = __sal_o32(k + 1);
-        } else {
-            w[k] = ((cp) & 65535);
-            k = __sal_o32(k + 1);
-        }
-        i = __sal_o32(i + char_len);
-    }
-    return buf;
-}
-16
-text_Utf16UnitAt83
-function text_Utf16UnitAt(w, i) {
-    return text__unit(__sal_parr(w, 2, 2), i);
-}
-14
-text_FromUtf16809
-function text_FromUtf16(w) {
-    if (w === null) {
-        return "";
-    }
-    let src = __sal_parr(w, 2, 2);
-    let sb = ({ s: "" });
-    let i = 0;
-    let u = text__unit(src, i);
-    while (u !== 0) {
-        let cp = u;
-        if (u >= 55296 && u < 56320) {
-            let lo = text__unit(src, __sal_o32(i + 1));
-            if (lo >= 56320 && lo < 57344) {
-                cp = __sal_o32(__sal_o32(65536 + __sal_o32(__sal_o32(u - 55296, 1) * 1024, 2)) + __sal_o32(lo - 56320, 1));
-                i = __sal_o32(i + 1);
-            }
-        }
-        (() => { const __ref = [sb]; const __r = text__buf_cp(__ref, cp); sb = __ref[0]; return __r; })();
-        i = __sal_o32(i + 1);
-        u = text__unit(src, i);
-    }
-    let out = sb.s;
-    const __retv1 = out;
-    undefined;
-    return __retv1;
-}
-25
-std/console/console.salam0
-1
-317
-std/mem/mem.salam28
-std/conv/numfmt/numfmt.salam17
-std/str/str.salam1
-02
-1217
-salam__tostr__i3264
-function salam__tostr__i32(x) {
-    return String(BigInt(x));
-}
-17
-salam__tostr__i6456
-function salam__tostr__i64(x) {
-    return String(x);
-}
-17
-salam__tostr__u3264
-function salam__tostr__u32(x) {
-    return String(BigInt(x));
-}
-17
-salam__tostr__u6456
-function salam__tostr__u64(x) {
-    return String(x);
-}
-18
-salam__tostr__bool79
-function salam__tostr__bool(b) {
-    return str_Clone(numfmt_FormatBool(b));
-}
-18
-salam__tostr__char79
-function salam__tostr__char(c) {
-    return salam_char_from_code(((c) | 0));
-}
-17
-salam__tostr__f6460
-function salam__tostr__f64(x) {
-    return __sal_fmtf(x);
-}
-17
-salam__tostr__f3262
-function salam__tostr__f32(x) {
-    return __sal_fmtf32(x);
-}
-16
-console__err_raw125
-function console__err_raw(s) {
-    __sal_hb(write(2, __sal_bytes(s), __sal_hn(BigInt.asUintN(64, BigInt(__sal_len(s))))));
-}
-16
-console__out_raw125
-function console__out_raw(s) {
-    __sal_hb(write(1, __sal_bytes(s), __sal_hn(BigInt.asUintN(64, BigInt(__sal_len(s))))));
-}
-11
-salam__emit141
-function salam__emit(s, err) {
-    if (err !== 0) {
-        console__err_raw(s);
-    } else {
-        __salam_unsupported("printf");
-    }
-}
-18
-salam__emit__owned95
-function salam__emit__owned(s, err) {
-    salam__emit(s, err);
-    mem_Free(__sal_bytes(s));
-}
-23
-std/thread/thread.salam0
-1
-217
-std/mem/mem.salam33
-std/collections/collections.salam1
-213
-thread_tcells66
-let thread_tcells = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
-13
-thread_tlimit66
-let thread_tlimit = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
-2
-1913
-__salz_Thread56
-function __salz_Thread() {
-    return { handle: 0n };
-}
-20
-salam__thread__spawn96
-function salam__thread__spawn(fn) {
-    return __sal_hb(salam__thread__spawn__arg(fn, null));
-}
-15
-raw__spawn__arg251
-function raw__spawn__arg(fn, arg) {
-    if (fn === null) {
-        return 0n;
-    }
-    let t = mem_MustAllocateZeroed(8n);
-    if (__salam_unsupported("pthread_create") !== 0) {
-        mem_Free(t);
-        return 0n;
-    }
-    return __sal_hb(t);
-}
-17
-raw__spawn__stack724
-function raw__spawn__stack(fn, arg, stack) {
-    if (fn === null) {
-        return 0n;
-    }
-    let t = mem_MustAllocateZeroed(8n);
-    let attr = mem_MustAllocateZeroed(256n);
-    if (__salam_unsupported("pthread_attr_init") !== 0) {
-        mem_Free(attr);
-        mem_Free(t);
-        return 0n;
-    }
-    if ((stack > 0n) && __salam_unsupported("pthread_attr_setstacksize") !== 0) {
-        __salam_unsupported("pthread_attr_destroy");
-        mem_Free(attr);
-        mem_Free(t);
-        return 0n;
-    }
-    let rc = __salam_unsupported("pthread_create");
-    __salam_unsupported("pthread_attr_destroy");
-    mem_Free(attr);
-    if (rc !== 0) {
-        mem_Free(t);
-        return 0n;
-    }
-    return __sal_hb(t);
-}
-9
-raw__join162
-function raw__join(h) {
-    if ((h === 0n)) {
-        return;
-    }
-    let tp = __sal_parr(h, 8, 7);
-    __salam_unsupported("pthread_join");
-    mem_Free(h);
-}
-16
-thread_slot_take223
-function thread_slot_take() {
-    let lim = (thread_tlimit)[0];
-    if ((lim > 0n) && ((thread_tcells)[0] >= lim)) {
-        return false;
-    }
-    ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,1n);
-    return true;
-}
-25
-salam__thread__spawn__arg260
-function salam__thread__spawn__arg(fn, arg) {
-    if (!thread_slot_take()) {
-        return 0n;
-    }
-    let h = __sal_hb(raw__spawn__arg(fn, arg));
-    if ((h === 0n)) {
-        ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
-    }
-    return h;
-}
-27
-salam__thread__spawn__stack288
-function salam__thread__spawn__stack(fn, arg, stack) {
-    if (!thread_slot_take()) {
-        return 0n;
-    }
-    let h = __sal_hb(raw__spawn__stack(fn, arg, __sal_hn(stack)));
-    if ((h === 0n)) {
-        ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
-    }
-    return h;
-}
-19
-salam__thread__join170
-function salam__thread__join(h) {
-    if ((h === 0n)) {
-        return;
-    }
-    raw__join(__sal_hn(h));
-    ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
-}
-10
-thread_New53
-function thread_New(h) {
-    return { handle: h };
-}
-17
-thread_SpawnStack135
-function thread_SpawnStack(fn, arg, stack) {
-    return { handle: __sal_hb(salam__thread__spawn__stack(fn, arg, __sal_hn(stack))) };
-}
-11
-thread_Join106
-function thread_Join(t) {
-    t = __salc_thread_2eThread_578338197(t);
-    salam_thread_join(t.handle);
-}
-14
-thread_JoinAll167
-function thread_JoinAll(threads) {
-    for (let i = 0, count = __sal_len(threads); i < count; i++) {
-        salam_thread_join(__sal_vget(threads, i).handle);
-    }
-}
-12
-thread_Valid104
-function thread_Valid(t) {
-    t = __salc_thread_2eThread_578338197(t);
-    return (t.handle !== 0n);
-}
-13
-thread_Handle96
-function thread_Handle(t) {
-    t = __salc_thread_2eThread_578338197(t);
-    return t.handle;
-}
-14
-thread_Collect93
-function thread_Collect(threads, h) {
-    threads.push({ handle: h });
-    return threads;
-}
-15
-thread_SetLimit73
-function thread_SetLimit(n) {
-    ((a,b)=>{a[0]=b;})(thread_tlimit,n);
-}
-11
-thread_Live58
-function thread_Live() {
-    return (thread_tcells)[0];
-}
-32
-__salc_thread_2eThread_57833819782
-function __salc_thread_2eThread_578338197(o) {
-    return { handle: o.handle };
-}
-27
-std/encoding/encoding.salam19
-std/core/core.salam1
-117
-std/str/str.salam1
-02
-2612
-encoding__bp56
-function encoding__bp(s) {
-    return __sal_bytes(s);
-}
-12
-encoding__ub129
-function encoding__ub(bp, i) {
-    let v = ((bp[i]) | 0);
-    if (v < 0) {
-        v = __sal_o32(v + 256);
-    }
-    return v;
-}
-16
-encoding__b64val531
-function encoding__b64val(code) {
-    if (code >= 65 && code <= 90) {
-        return __sal_o32(code - 65, 1);
-    } else if (code >= 97 && code <= 122) {
-        return __sal_o32(code - 71, 1);
-    } else {
-        if (code >= 48 && code <= 57) {
-            return __sal_o32(code + 4);
-        } else if (code === 43 || code === 45) {
-            return 62;
-        } else {
-            if (code === 47 || code === 95) {
-                return 63;
-            } else {
-                return (-1);
-            }
-        }
-    }
-}
-16
-encoding__hexval351
-function encoding__hexval(code) {
-    if (code >= 48 && code <= 57) {
-        return __sal_o32(code - 48, 1);
-    } else if (code >= 97 && code <= 102) {
-        return __sal_o32(code - 87, 1);
-    } else {
-        if (code >= 65 && code <= 70) {
-            return __sal_o32(code - 55, 1);
-        } else {
-            return (-1);
-        }
-    }
-}
-18
-encoding__url_safe402
-function encoding__url_safe(code) {
-    if (code >= 65 && code <= 90) {
-        return true;
-    } else if (code >= 97 && code <= 122) {
-        return true;
-    } else {
-        if (code >= 48 && code <= 57) {
-            return true;
-        } else if (code === 45 || code === 95 || code === 46 || code === 126) {
-            return true;
-        } else {
-            return false;
-        }
-    }
-}
-19
-encoding__byte_desc606
-function encoding__byte_desc(code) {
-    let sb = ({ s: "" });
-    if (code === 32) {
-        sb.s += "space";
-    } else if (code > 32 && code < 127) {
-        sb.s += "character ";
-        __sal_bch(sb, 39);
-        __sal_bch(sb, code);
-        __sal_bch(sb, 39);
-    } else {
-        let digits = "0123456789ABCDEF";
-        let hp = encoding__bp(digits);
-        sb.s += "byte 0x";
-        __sal_bch(sb, encoding__ub(hp, ((Math.trunc(code / 16)) | 0)));
-        __sal_bch(sb, encoding__ub(hp, ((code % 16) | 0)));
-    }
-    let out = sb.s;
-    const __retv1 = out;
-    undefined;
-    return __retv1;
-}
-17
-encoding__enc_err236
-function encoding__enc_err(text, kind, message, offset, context) {
-    return core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_Locate(__salc_core_2eError_1781453041(core___Error__At(kind, message, offset)), text)), context);
-}
-25
-encoding__b64_decode_into3373
-function encoding__b64_decode_into(s, sb, op, cap) {
-    let n = __sal_len(s);
-    let bp = encoding__bp(s);
-    let written = 0;
-    let acc = 0;
-    let nbits = 0;
-    let digits = 0;
-    let pad = 0;
-    let pad_at = (-1);
-    let extra_pad_at = (-1);
-    let i = 0;
-    while (i < n) {
-        let code = encoding__ub(bp, i);
-        if (code === 32 || code === 9 || code === 10 || code === 13) {
-            i = __sal_o32(i + 1);
-            continue;
-        }
-        if (code === 61) {
-            if (pad === 0) {
-                pad_at = i;
-            }
-            pad = __sal_o32(pad + 1);
-            if (pad === 3) {
-                extra_pad_at = i;
-            }
-            i = __sal_o32(i + 1);
-            continue;
-        }
-        let v = encoding__b64val(code);
-        if (v < 0) {
-            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(code)}`, i, "base64"))));
-            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
-        }
-        if (pad > 0) {
-            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "data after '=' padding", i, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
-        }
-        digits = __sal_o32(digits + 1);
-        acc = ((((acc << 6) | 0) | v) | 0);
-        nbits = __sal_o32(nbits + 6);
-        if (nbits >= 8) {
-            nbits = __sal_o32(nbits - 8, 1);
-            let b = ((((acc >> nbits) | 0) & 255) | 0);
-            if (cap < 0) {
-                __sal_bch(sb[0], b);
-            } else if (written < cap) {
-                op[written] = ((b) & 255);
-            }
-            written = __sal_o32(written + 1);
-            acc = ((acc & __sal_o32(((1 << nbits) | 0) - 1, 1)) | 0);
-        }
-        i = __sal_o32(i + 1);
-    }
-    let r = ((digits % 4) | 0);
-    if (r === 1) {
-        let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "input ends one character into a group of four", n, "base64"));
-        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
-    }
-    if (pad > 0) {
-        let need = 0;
-        if (r === 2) {
-            need = 2;
-        }
-        if (r === 3) {
-            need = 1;
-        }
-        if (need === 0) {
-            let i2 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "unexpected '=' padding", pad_at, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
-        }
-        if (pad < need) {
-            let i3 = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "missing '=' padding", n, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
-        }
-        if (pad > need) {
-            let at = extra_pad_at;
-            if (need === 1) {
-                let j = __sal_o32(pad_at + 1);
-                while (j < n && encoding__ub(bp, j) !== 61) {
-                    j = __sal_o32(j + 1);
-                }
-                at = j;
-            }
-            let i4 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "too much '=' padding", at, "base64"));
-            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
-        }
-    }
-    return ({ tag: 0, value: { value: written } });
-}
-26
-encoding__b64_encode_bytes1320
-function encoding__b64_encode_bytes(p, n, url) {
-    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if (url) {
-        alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    }
-    let ap = encoding__bp(alpha);
-    let dp = p;
-    let sb = ({ s: "" });
-    let i = 0;
-    while (i < n) {
-        let b0 = encoding__ub(dp, i);
-        let b1 = 0;
-        let b2 = 0;
-        if (__sal_o32(i + 1) < n) {
-            b1 = encoding__ub(dp, __sal_o32(i + 1));
-        }
-        if (__sal_o32(i + 2) < n) {
-            b2 = encoding__ub(dp, __sal_o32(i + 2));
-        }
-        __sal_bch(sb, encoding__ub(ap, ((Math.trunc(b0 / 4)) | 0)));
-        __sal_bch(sb, encoding__ub(ap, __sal_o32(__sal_o32(((b0 % 4) | 0) * 16, 2) + ((Math.trunc(b1 / 16)) | 0))));
-        if (__sal_o32(i + 1) < n) {
-            __sal_bch(sb, encoding__ub(ap, __sal_o32(__sal_o32(((b1 % 16) | 0) * 4, 2) + ((Math.trunc(b2 / 64)) | 0))));
-        } else if (!url) {
-            __sal_bch(sb, 61);
-        }
-        if (__sal_o32(i + 2) < n) {
-            __sal_bch(sb, encoding__ub(ap, ((b2 % 64) | 0)));
-        } else if (!url) {
-            __sal_bch(sb, 61);
-        }
-        i = __sal_o32(i + 3);
-    }
-    let out = sb.s;
-    const __retv2 = out;
-    undefined;
-    return __retv2;
-}
-21
-encoding_Base64Encode123
-function encoding_Base64Encode(data) {
-    return encoding__b64_encode_bytes(__sal_bytes(data), __sal_len(data), false);
-}
-26
-encoding_Base64EncodeBytes104
-function encoding_Base64EncodeBytes(data, n) {
-    return encoding__b64_encode_bytes(data, n, false);
-}
-29
-encoding_Base64UrlEncodeBytes106
-function encoding_Base64UrlEncodeBytes(data, n) {
-    return encoding__b64_encode_bytes(data, n, true);
-}
-21
-encoding_Base64Decode731
-function encoding_Base64Decode(s) {
-    let sb = ({ s: "" });
-    let k = (() => { const __ref = [sb]; const __r = encoding__b64_decode_into(s, __ref, null, (-1)); sb = __ref[0]; return __r; })();
-    {
-        const __msubj3 = k;
-        if ((__msubj3.tag === 1)) {
-            let t = __salc_____Throws____Err__i32_1913291378(__msubj3.value);
-            let u = __salc_core_2eError_1781453041(t.error);
-            const __retv4 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
-            undefined;
-            return __retv4;
-        } else if (true) {
-            void (0);
-        }
-    }
-    let out = sb.s;
-    const __retv5 = ({ tag: 0, value: { value: out } });
-    undefined;
-    return __retv5;
-}
-18
-encoding_HexEncode481
-function encoding_HexEncode(data) {
-    let digits = "0123456789abcdef";
-    let hp = encoding__bp(digits);
-    let dp = encoding__bp(data);
-    let n = __sal_len(data);
-    let sb = ({ s: "" });
-    for (let i = 0; i < n; i++) {
-        let b = encoding__ub(dp, i);
-        __sal_bch(sb, encoding__ub(hp, ((Math.trunc(b / 16)) | 0)));
-        __sal_bch(sb, encoding__ub(hp, ((b % 16) | 0)));
-    }
-    let out = sb.s;
-    const __retv6 = out;
-    undefined;
-    return __retv6;
-}
-15
-encoding_HexVal78
-function encoding_HexVal(c) {
-    return encoding__hexval(c.charCodeAt(0));
-}
-18
-encoding_HexDecode1579
-function encoding_HexDecode(s) {
-    let n = __sal_len(s);
-    let bp = encoding__bp(s);
-    let sb = ({ s: "" });
-    let i = 0;
-    while (i < n) {
-        let hi = encoding__hexval(encoding__ub(bp, i));
-        if (hi < 0) {
-            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, i))}`, i, "hex"))));
-            const __retv7 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
-            undefined;
-            return __retv7;
-        }
-        if (__sal_o32(i + 1) >= n) {
-            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "odd number of hex digits", n, "hex"));
-            const __retv8 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
-            undefined;
-            return __retv8;
-        }
-        let lo = encoding__hexval(encoding__ub(bp, __sal_o32(i + 1)));
-        if (lo < 0) {
-            let u = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, __sal_o32(i + 1)))}`, __sal_o32(i + 1), "hex"))));
-            const __retv9 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
-            undefined;
-            return __retv9;
-        }
-        __sal_bch(sb, __sal_o32(__sal_o32(hi * 16, 2) + lo));
-        i = __sal_o32(i + 2);
-    }
-    let out = sb.s;
-    const __retv10 = ({ tag: 0, value: { value: out } });
-    undefined;
-    return __retv10;
-}
-18
-encoding_URLEncode622
-function encoding_URLEncode(s) {
-    let digits = "0123456789ABCDEF";
-    let hp = encoding__bp(digits);
-    let bp = encoding__bp(s);
-    let n = __sal_len(s);
-    let sb = ({ s: "" });
-    for (let i = 0; i < n; i++) {
-        let code = encoding__ub(bp, i);
-        if (encoding__url_safe(code)) {
-            __sal_bch(sb, code);
-        } else {
-            __sal_bch(sb, 37);
-            __sal_bch(sb, encoding__ub(hp, ((Math.trunc(code / 16)) | 0)));
-            __sal_bch(sb, encoding__ub(hp, ((code % 16) | 0)));
-        }
-    }
-    let out = sb.s;
-    const __retv11 = out;
-    undefined;
-    return __retv11;
-}
-18
-encoding_URLDecode1859
-function encoding_URLDecode(s) {
-    let n = __sal_len(s);
-    let bp = encoding__bp(s);
-    let sb = ({ s: "" });
-    let i = 0;
-    while (i < n) {
-        let code = encoding__ub(bp, i);
-        if (code === 37) {
-            if (__sal_o32(i + 1) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) < 0) {
-                let k = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
-                const __retv12 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
-                undefined;
-                return __retv12;
-            }
-            if (__sal_o32(i + 2) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 2))) < 0) {
-                let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
-                const __retv13 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
-                undefined;
-                return __retv13;
-            }
-            if (__sal_o32(i + 2) >= n) {
-                let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "incomplete percent escape", i, "url"));
-                const __retv14 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
-                undefined;
-                return __retv14;
-            }
-            __sal_bch(sb, __sal_o32(__sal_o32(encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) * 16, 2) + encoding__hexval(encoding__ub(bp, __sal_o32(i + 2)))));
-            i = __sal_o32(i + 3);
-        } else {
-            if (code === 43) {
-                __sal_bch(sb, 32);
-            } else {
-                __sal_bch(sb, code);
-            }
-            i = __sal_o32(i + 1);
-        }
-    }
-    let out = sb.s;
-    const __retv15 = ({ tag: 0, value: { value: out } });
-    undefined;
-    return __retv15;
-}
-26
-encoding_Base64DecodeBytes1431
-function encoding_Base64DecodeBytes(s, out, cap) {
-    let sb = ({ s: "" });
-    let room = cap;
-    if (room < 0) {
-        room = 0;
-    }
-    let k = (() => { const __ref = [sb]; const __a = out; const __r = encoding__b64_decode_into(s, __ref, __a, room); sb = __ref[0]; return __r; })();
-    {
-        const __msubj16 = k;
-        if ((__msubj16.tag === 1)) {
-            let t = __salc_____Throws____Err__i32_1913291378(__msubj16.value);
-            let u = __salc_core_2eError_1781453041(t.error);
-            const __retv17 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
-            undefined;
-            return __retv17;
-        } else if (true) {
-            void (0);
-        }
-    }
-    let written = (() => {
-const __msubj18 = k;
-if ((__msubj18.tag === 0)) {
-    let i = __salc_____Throws____Ok__i32_1224532483(__msubj18.value);
-    let i2 = i.value;
-    return i2;
-}
-})();
-    if (written > room) {
-        let i3 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core___Error__New(5, `decoded data needs ${written} bytes but the buffer holds ${room}`)), "base64"))));
-        const __retv19 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
-        undefined;
-        return __retv19;
-    }
-    const __retv20 = ({ tag: 0, value: { value: written } });
-    undefined;
-    return __retv20;
-}
-28
-__salz_____Throws____Ok__i3269
-function __salz_____Throws____Ok__i32() {
-    return { value: 0 };
-}
-29
-__salz_____Throws____Err__i3283
-function __salz_____Throws____Err__i32() {
-    return { error: __salz_Error() };
-}
-28
-__salz_____Throws____Ok__str70
-function __salz_____Throws____Ok__str() {
-    return { value: "" };
-}
-29
-__salz_____Throws____Err__str83
-function __salz_____Throws____Err__str() {
-    return { error: __salz_Error() };
-}
-30
-__salc_core_2eError_1781453041374
-function __salc_core_2eError_1781453041(o) {
-    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
-}
-40
-__salc_____Throws____Err__i32_1913291378120
-function __salc_____Throws____Err__i32_1913291378(o) {
-    return { error: __salc_core_2eError_1781453041(o.error) };
-}
-39
-__salc_____Throws____Ok__i32_122453248387
-function __salc_____Throws____Ok__i32_1224532483(o) {
-    return { value: o.value };
-}
 23
 std/crypto/crypto.salam0
 1
@@ -468289,488 +467652,6 @@ __salc_crypto_2eMd5_595798973131
 function __salc_crypto_2eMd5_595798973(o) {
     return { h: (o.h).slice(), blk: (o.blk).slice(), blen: o.blen, total: o.total };
 }
-15
-std/fs/fs.salam0
-1
-717
-std/mem/mem.salam17
-std/str/str.salam15
-std/io/io.salam15
-std/os/os.salam23
-std/crypto/crypto.salam27
-std/filepath/filepath.salam24
-std/os/error/error.salam1
-212
-fs__IO_CHUNK28
-const fs__IO_CHUNK = 65536;
-13
-fs__MAX_BYTES34
-const fs__MAX_BYTES = 2147483647;
-2
-4913
-__salz___Meta107
-function __salz___Meta() {
-    return { ok: false, size: 0n, mode: 0, atime: 0n, mtime: 0n, btime: 0n };
-}
-6
-fs__at83
-function fs__at(base, off) {
-    return __sal_ptradd(base, Number(BigInt(off)));
-}
-10
-fs__i64_at86
-function fs__i64_at(base, off) {
-    return __sal_parr(fs__at(base, off), 8, 7)[0];
-}
-10
-fs__u16_at94
-function fs__u16_at(base, off) {
-    return ((__sal_parr(fs__at(base, off), 2, 2)[0]) | 0);
-}
-10
-fs__u32_at94
-function fs__u32_at(base, off) {
-    return ((__sal_parr(fs__at(base, off), 4, 4)[0]) | 0);
-}
-15
-fs__u32_wide_at99
-function fs__u32_wide_at(base, off) {
-    return BigInt(__sal_parr(fs__at(base, off), 4, 4)[0]);
-}
-8
-fs__meta107
-function fs__meta(_path) {
-    return { ok: false, size: 0n, mode: 0, atime: 0n, mtime: 0n, btime: 0n };
-}
-14
-fs__chmod_path59
-function fs__chmod_path(_path, _mode) {
-    return (-1);
-}
-10
-fs_ModTime163
-function fs_ModTime(path) {
-    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
-    if (m.ok === false) {
-        return (-1n);
-    }
-    return m.mtime;
-}
-15
-fs_AccessedTime168
-function fs_AccessedTime(path) {
-    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
-    if (m.ok === false) {
-        return (-1n);
-    }
-    return m.atime;
-}
-14
-fs_CreatedTime218
-function fs_CreatedTime(path) {
-    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
-    if (m.ok === false) {
-        return (-1n);
-    }
-    if ((m.btime < 0n)) {
-        return 0n;
-    }
-    return m.btime;
-}
-8
-fs_Chmod134
-function fs_Chmod(path, mode) {
-    if (fs__chmod_path(path, ((mode & 4095) | 0)) === 0) {
-        return 0;
-    }
-    return (-1);
-}
-14
-fs_Permissions180
-function fs_Permissions(path) {
-    let m = __salc_fs_2e__Meta_1271922892(fs__meta(path));
-    if (m.ok === false) {
-        return (-1);
-    }
-    return ((m.mode & 4095) | 0);
-}
-15
-__salz_FileInfo141
-function __salz_FileInfo() {
-    return { size: 0n, mod__time: 0n, accessed__time: 0n, created__time: 0n, permissions: 0, exists: false };
-}
-13
-fs__sync_file181
-function fs__sync_file(fp) {
-    if (__salam_unsupported("fflush") !== 0) {
-        return (-1);
-    }
-    if (fsync(fileno(fp)) !== 0) {
-        return (-1);
-    }
-    return 0;
-}
-17
-fs__atomic_rename127
-function fs__atomic_rename(tmp, path) {
-    if (salam_fs_rename(tmp, path) !== 0) {
-        return (-1);
-    }
-    return 0;
-}
-12
-fs__strip_cr158
-function fs__strip_cr(s) {
-    if (str_EndsWith(s, "\r")) {
-        return __sal_bsub(s, 0, __sal_o32(__sal_len(s) - 1, 1));
-    }
-    return str_Clone(s);
-}
-12
-fs__free_all187
-function fs__free_all(parts) {
-    for (let i = 0, count = __sal_len(parts[0]); i < count; i++) {
-        mem_Free(__sal_bytes(__sal_vget(parts[0], i)));
-    }
-    parts[0], undefined;
-}
-12
-fs__tmp_name104
-function fs__tmp_name(path) {
-    let token = crypto_RandomHex(8);
-    return `${path}.${token}.tmp`;
-}
-16
-fs__write_binary162
-function fs__write_binary(path, mode, data) {
-    if (mode === "ab") {
-        return salam_fs_append(path, data);
-    }
-    return salam_fs_write(path, data);
-}
-18
-fs__read_all_bytes275
-function fs__read_all_bytes(path, ok) {
-    ok[0] = false;
-    let out = [];
-    let n = salam_fs_load(path);
-    if (n < 0) {
-        return out;
-    }
-    for (let i = 0; i < n; i++) {
-        out.push(((salam_fs_byte(i)) & 255));
-    }
-    ok[0] = true;
-    return out;
-}
-14
-fs__hex_digest412
-function fs__hex_digest(d, n) {
-    let sb = ({ s: "" });
-    let bp = d;
-    for (let i = 0; i < n; i++) {
-        let b = ((bp[i]) | 0);
-        let hi = ((b >> 4) | 0);
-        let lo = ((b & 15) | 0);
-        __sal_bch(sb, hi < 10 ? __sal_o32(48 + hi) : __sal_o32(87 + hi));
-        __sal_bch(sb, lo < 10 ? __sal_o32(48 + lo) : __sal_o32(87 + lo));
-    }
-    let out = sb.s;
-    undefined;
-    return out;
-}
-15
-fs__file_digest949
-function fs__file_digest(p, kind, op) {
-    let ok = false;
-    let data = (() => { const __ref = [ok]; const __r = fs__read_all_bytes(p, __ref); ok = __ref[0]; return __r; })();
-    if (ok === false) {
-        error_Set(error_IOError, "read failed", op, p, 0);
-        const __retv1 = str_Clone("");
-        data, undefined;
-        return __retv1;
-    }
-    let out = mem_MustAllocateZeroed(64n);
-    let src = data;
-    let n = __sal_len(data);
-    let size = 0;
-    if (kind === 0) {
-        crypto_Md5Bytes(src, n, out);
-        size = 16;
-    } else if (kind === 1) {
-        crypto_Sha1Bytes(src, n, out);
-        size = 20;
-    } else {
-        if (kind === 2) {
-            crypto_Sha256Bytes(src, n, out);
-            size = 32;
-        } else {
-            crypto_Sha512Bytes(src, n, out);
-            size = 64;
-        }
-    }
-    const __retv2 = fs__hex_digest(out, size);
-    mem_Free(out);
-    data, undefined;
-    return __retv2;
-}
-7
-fs_Open69
-function fs_Open(path, mode) {
-    return salam__open(path, mode);
-}
-8
-fs_Close42
-function fs_Close(f) {
-    io_Close(f);
-}
-11
-fs_ReadText63
-function fs_ReadText(path) {
-    return salam_fs_read(path);
-}
-10
-fs_ReadAll62
-function fs_ReadAll(path) {
-    return salam_fs_read(path);
-}
-12
-fs_ReadBytes174
-function fs_ReadBytes(path, n) {
-    let text = salam_fs_read(path);
-    if (n < 0 || n >= __sal_len(text)) {
-        return text;
-    }
-    return __sal_bsub(text, 0, n);
-}
-12
-fs_ReadLines377
-function fs_ReadLines(path) {
-    let raw = io_Lines(path);
-    let out = [];
-    let n = __sal_len(raw);
-    let i = 0;
-    while (i < n) {
-        out.push(fs__strip_cr(__sal_vget(raw, i)));
-        i = __sal_o32(i + 1);
-    }
-    const __retv3 = out;
-    (() => { const __ref = [raw]; const __r = fs__free_all(__ref); raw = __ref[0]; return __r; })();
-    return __retv3;
-}
-12
-fs_WriteText85
-function fs_WriteText(path, data) {
-    return fs__write_binary(path, "wb", data);
-}
-13
-fs_WriteBytes86
-function fs_WriteBytes(path, data) {
-    return fs__write_binary(path, "wb", data);
-}
-15
-fs_ReadAllBytes296
-function fs_ReadAllBytes(path) {
-    let ok = false;
-    let out = (() => { const __ref = [ok]; const __r = fs__read_all_bytes(path, __ref); ok = __ref[0]; return __r; })();
-    if (ok === false) {
-        error_Set(error_IOError, "read failed", "ReadAllBytes", path, 0);
-    }
-    return out;
-}
-16
-fs_WriteAllBytes332
-function fs_WriteAllBytes(path, data) {
-    salam_fs_begin();
-    for (let i = 0, count = __sal_len(data); i < count; i++) {
-        salam_fs_put(((__sal_vget(data, i)) | 0));
-    }
-    let n = salam_fs_commit(path);
-    if (n < 0) {
-        error_Set(error_IOError, "write failed", "WriteAllBytes", path, 0);
-    }
-    return n;
-}
-9
-fs_Append82
-function fs_Append(path, data) {
-    return fs__write_binary(path, "ab", data);
-}
-14
-fs_AtomicWrite204
-function fs_AtomicWrite(path, data) {
-    if (salam_fs_write(path, data) < 0) {
-        error_Set(error_IOError, "atomic write failed", "AtomicWrite", path, 0);
-        return (-1);
-    }
-    return 0;
-}
-7
-fs_Size51
-function fs_Size(p) {
-    return os_FileSize(p);
-}
-12
-fs_Extension57
-function fs_Extension(p) {
-    return filepath_Ext(p);
-}
-11
-fs_MimeType3328
-function fs_MimeType(p) {
-    let j = filepath_Ext(p);
-    let ext = str_Lower(j);
-    if (ext === ".txt") {
-        return "text/plain";
-    } else if (ext === ".html") {
-        return "text/html";
-    } else {
-        if (ext === ".htm") {
-            return "text/html";
-        } else if (ext === ".css") {
-            return "text/css";
-        } else {
-            if (ext === ".js") {
-                return "text/javascript";
-            } else if (ext === ".json") {
-                return "application/json";
-            } else {
-                if (ext === ".xml") {
-                    return "application/xml";
-                } else if (ext === ".csv") {
-                    return "text/csv";
-                } else {
-                    if (ext === ".md") {
-                        return "text/markdown";
-                    } else if (ext === ".pdf") {
-                        return "application/pdf";
-                    } else {
-                        if (ext === ".zip") {
-                            return "application/zip";
-                        } else if (ext === ".gz") {
-                            return "application/gzip";
-                        } else {
-                            if (ext === ".tar") {
-                                return "application/x-tar";
-                            } else if (ext === ".png") {
-                                return "image/png";
-                            } else {
-                                if (ext === ".jpg") {
-                                    return "image/jpeg";
-                                } else if (ext === ".jpeg") {
-                                    return "image/jpeg";
-                                } else {
-                                    if (ext === ".gif") {
-                                        return "image/gif";
-                                    } else if (ext === ".svg") {
-                                        return "image/svg+xml";
-                                    } else {
-                                        if (ext === ".webp") {
-                                            return "image/webp";
-                                        } else if (ext === ".ico") {
-                                            return "image/x-icon";
-                                        } else {
-                                            if (ext === ".mp3") {
-                                                return "audio/mpeg";
-                                            } else if (ext === ".wav") {
-                                                return "audio/wav";
-                                            } else {
-                                                if (ext === ".mp4") {
-                                                    return "video/mp4";
-                                                } else if (ext === ".wasm") {
-                                                    return "application/wasm";
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return "application/octet-stream";
-}
-7
-fs_Stat616
-function fs_Stat(p) {
-    if (os_Exists(p) === false) {
-        return { size: 0n, mod__time: 0n, accessed__time: 0n, created__time: 0n, permissions: 0, exists: false };
-    }
-    let m = __salc_fs_2e__Meta_1271922892(fs__meta(p));
-    if (m.ok === false) {
-        return { size: fs_Size(p), mod__time: (-1n), accessed__time: (-1n), created__time: (-1n), permissions: (-1), exists: true };
-    }
-    let born = m.btime;
-    if ((born < 0n)) {
-        born = 0n;
-    }
-    return { size: m.size, mod__time: m.mtime, accessed__time: m.atime, created__time: born, permissions: ((m.mode & 4095) | 0), exists: true };
-}
-7
-fs_Copy178
-function fs_Copy(src, dst) {
-    if (salam_fs_copy(src, dst) !== 0) {
-        error_Set(error_IOError, "copy failed", "Copy", src, 0);
-        return (-1);
-    }
-    return 0;
-}
-7
-fs_Move180
-function fs_Move(src, dst) {
-    if (salam_fs_rename(src, dst) !== 0) {
-        error_Set(error_IOError, "move failed", "Move", src, 0);
-        return (-1);
-    }
-    return 0;
-}
-9
-fs_Rename63
-function fs_Rename(src, dst) {
-    return fs_Move(src, dst);
-}
-9
-fs_Delete175
-function fs_Delete(p) {
-    if (salam_fs_remove(p) !== 0) {
-        error_Set(error_FileNotFound, "delete failed", "Delete", p, 0);
-        return (-1);
-    }
-    return 0;
-}
-9
-fs_Exists51
-function fs_Exists(p) {
-    return os_Exists(p);
-}
-9
-fs_Md5Hex70
-function fs_Md5Hex(p) {
-    return fs__file_digest(p, 0, "Md5Hex");
-}
-10
-fs_Sha1Hex72
-function fs_Sha1Hex(p) {
-    return fs__file_digest(p, 1, "Sha1Hex");
-}
-12
-fs_Sha256Hex76
-function fs_Sha256Hex(p) {
-    return fs__file_digest(p, 2, "Sha256Hex");
-}
-12
-fs_Sha512Hex76
-function fs_Sha512Hex(p) {
-    return fs__file_digest(p, 3, "Sha512Hex");
-}
-29
-__salc_fs_2e__Meta_1271922892147
-function __salc_fs_2e__Meta_1271922892(o) {
-    return { ok: o.ok, size: o.size, mode: o.mode, atime: o.atime, mtime: o.mtime, btime: o.btime };
-}
 24
 std/os/error/error.salam0
 1
@@ -468998,6 +467879,1407 @@ function error_DescribeLast() {
 __salc_error_2eOSError_1425010701167
 function __salc_error_2eOSError_1425010701(o) {
     return { code: o.code, message: o.message, operation: o.operation, path: o.path, system__code: o.system__code };
+}
+17
+std/map/map.salam0
+1
+117
+std/mem/mem.salam1
+02
+3211
+map__ptrstr68
+function map__ptrstr(p) {
+    let v = p;
+    return __sal_str(v);
+}
+14
+map__m_keykind81
+function map__m_keykind(m) {
+    let p = __sal_parr(m, 4, 3);
+    return p[0];
+}
+10
+map__m_cap77
+function map__m_cap(m) {
+    let p = __sal_parr(m, 8, 7);
+    return p[1];
+}
+12
+map__m_count79
+function map__m_count(m) {
+    let p = __sal_parr(m, 8, 7);
+    return p[2];
+}
+12
+map__m_state114
+function map__m_state(m) {
+    let p = __sal_parr(m, 8, 7);
+    let sp = p[3];
+    return __sal_parr(sp, 4, 3);
+}
+11
+map__m_keys113
+function map__m_keys(m) {
+    let p = __sal_parr(m, 8, 7);
+    let kp = p[4];
+    return __sal_parr(kp, 8, 7);
+}
+11
+map__m_vals113
+function map__m_vals(m) {
+    let p = __sal_parr(m, 8, 7);
+    let vp = p[5];
+    return __sal_parr(vp, 8, 7);
+}
+14
+map__m_set_cap81
+function map__m_set_cap(m, v) {
+    let p = __sal_parr(m, 8, 7);
+    p[1] = v;
+}
+16
+map__m_set_count83
+function map__m_set_count(m, v) {
+    let p = __sal_parr(m, 8, 7);
+    p[2] = v;
+}
+16
+map__m_set_state93
+function map__m_set_state(m, v) {
+    let p = __sal_parr(m, 8, 7);
+    p[3] = __sal_hb(v);
+}
+15
+map__m_set_keys92
+function map__m_set_keys(m, v) {
+    let p = __sal_parr(m, 8, 7);
+    p[4] = __sal_hb(v);
+}
+15
+map__m_set_vals92
+function map__m_set_vals(m, v) {
+    let p = __sal_parr(m, 8, 7);
+    p[5] = __sal_hb(v);
+}
+11
+map__m_hash511
+function map__m_hash(m, key) {
+    if (map__m_keykind(m) === 1) {
+        let bp = key;
+        let h = 5381n;
+        let j = 0;
+        while (bp[j] !== 0) {
+            let c = ((bp[j]) | 0);
+            if (c < 0) {
+                c = __sal_o32(c + 256);
+            }
+            h = BigInt.asUintN(64, BigInt.asUintN(64, h * 33n) + BigInt.asUintN(64, BigInt(c)));
+            j = __sal_o32(j + 1);
+        }
+        return h;
+    }
+    return BigInt.asUintN(64, BigInt.asUintN(64, key) * 2654435761n);
+}
+10
+map__m_keq146
+function map__m_keq(m, a, b) {
+    if (map__m_keykind(m) === 1) {
+        return map__ptrstr(a) === map__ptrstr(b);
+    }
+    return (a === b);
+}
+11
+map__m_find904
+function map__m_find(m, key) {
+    let cap = map__m_cap(m);
+    let st = map__m_state(m);
+    let keys = map__m_keys(m);
+    let h = map__m_hash(m, key);
+    let i = BigInt.asIntN(64, h % __sal_wnz(BigInt.asUintN(64, cap), 1));
+    let free_slot = (-1n);
+    for (let j = 0n; j < cap; j++) {
+        let s = st[Number(i)];
+        if (s === 0) {
+            if ((free_slot !== (-1n))) {
+                return __sal_o64(free_slot * 2n, 2);
+            }
+            return __sal_o64(i * 2n, 2);
+        } else if (s === 2) {
+            if ((free_slot === (-1n))) {
+                free_slot = i;
+            }
+        } else {
+            if (map__m_keq(m, keys[Number(i)], key)) {
+                return __sal_o64(__sal_o64(i * 2n, 2) + 1n);
+            }
+        }
+        i = __sal_o64(i + 1n);
+        if ((i >= cap)) {
+            i = 0n;
+        }
+    }
+    return __sal_o64(free_slot * 2n, 2);
+}
+17
+map__m_raw_insert328
+function map__m_raw_insert(m, key, val) {
+    let i = BigInt.asIntN(64, map__m_find(m, key) / 2n);
+    let st = map__m_state(m);
+    let keys = map__m_keys(m);
+    let vals = map__m_vals(m);
+    st[Number(i)] = 1;
+    keys[Number(i)] = key;
+    vals[Number(i)] = val;
+    map__m_set_count(m, __sal_o64(map__m_count(m) + 1n));
+}
+11
+map__m_grow758
+function map__m_grow(m) {
+    let oc = map__m_cap(m);
+    let ost = map__m_state(m);
+    let okeys = map__m_keys(m);
+    let ovals = map__m_vals(m);
+    let ncap = __sal_o64(oc * 2n, 2);
+    map__m_set_cap(m, ncap);
+    map__m_set_count(m, 0n);
+    map__m_set_state(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 4n, 2))));
+    map__m_set_keys(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 8n, 2))));
+    map__m_set_vals(m, mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(ncap * 8n, 2))));
+    for (let idx = 0n; idx < oc; idx++) {
+        if (ost[Number(idx)] === 1) {
+            map__m_raw_insert(m, okeys[Number(idx)], ovals[Number(idx)]);
+        }
+    }
+    mem_Free(ost);
+    mem_Free(okeys);
+    mem_Free(ovals);
+}
+15
+salam__map__new465
+function salam__map__new(key_kind, val_size) {
+    let m = mem_MustAllocateZeroed(48n);
+    let mi32 = __sal_parr(m, 4, 3);
+    mi32[0] = key_kind;
+    let vs = val_size;
+    if (vs <= 0) {
+        vs = 1;
+    }
+    mi32[1] = vs;
+    map__m_set_cap(m, 16n);
+    map__m_set_count(m, 0n);
+    map__m_set_state(m, mem_MustAllocateZeroed(64n));
+    map__m_set_keys(m, mem_MustAllocateZeroed(128n));
+    map__m_set_vals(m, mem_MustAllocateZeroed(128n));
+    return m;
+}
+15
+salam__map__put519
+function salam__map__put(m, key, val) {
+    if ((__sal_o64(__sal_o64(map__m_count(m) + 1n) * 10n, 2) >= __sal_o64(map__m_cap(m) * 7n, 2))) {
+        map__m_grow(m);
+    }
+    let r = map__m_find(m, key);
+    let i = BigInt.asIntN(64, r / 2n);
+    let st = map__m_state(m);
+    let keys = map__m_keys(m);
+    let vals = map__m_vals(m);
+    if (((r % 2n) === 0n)) {
+        st[Number(i)] = 1;
+        keys[Number(i)] = key;
+        map__m_set_count(m, __sal_o64(map__m_count(m) + 1n));
+    }
+    vals[Number(i)] = val;
+}
+15
+salam__map__get207
+function salam__map__get(m, key) {
+    let r = map__m_find(m, key);
+    if (((r % 2n) === 0n)) {
+        return 0n;
+    }
+    let vals = map__m_vals(m);
+    return vals[Number(BigInt.asIntN(64, r / 2n))];
+}
+15
+salam__map__has116
+function salam__map__has(m, key) {
+    let r = map__m_find(m, key);
+    return Number(BigInt.asIntN(32, r % 2n));
+}
+18
+salam__map__remove278
+function salam__map__remove(m, key) {
+    let r = map__m_find(m, key);
+    if (((r % 2n) === 0n)) {
+        return 0;
+    }
+    let st = map__m_state(m);
+    st[Number(BigInt.asIntN(64, r / 2n))] = 2;
+    map__m_set_count(m, __sal_o64(map__m_count(m) - 1n, 1));
+    return 1;
+}
+16
+salam__map__size88
+function salam__map__size(m) {
+    return Number(BigInt.asIntN(32, map__m_count(m)));
+}
+11
+map__it_map80
+function map__it_map(it) {
+    let p = __sal_parr(it, 8, 7);
+    return p[0];
+}
+9
+map__it_i78
+function map__it_i(it) {
+    let p = __sal_parr(it, 8, 7);
+    return p[1];
+}
+13
+map__it_set_i82
+function map__it_set_i(it, v) {
+    let p = __sal_parr(it, 8, 7);
+    p[1] = v;
+}
+12
+map__it_seek333
+function map__it_seek(it) {
+    let m = map__it_map(it);
+    let cap = map__m_cap(m);
+    let st = map__m_state(m);
+    let i = map__it_i(it);
+    while ((i < cap)) {
+        if (st[Number(i)] === 1) {
+            map__it_set_i(it, i);
+            return;
+        }
+        i = __sal_o64(i + 1n);
+    }
+    map__it_set_i(it, cap);
+}
+21
+salam__map__iter__new190
+function salam__map__iter__new(m) {
+    let it = mem_MustAllocateZeroed(16n);
+    let p = __sal_parr(it, 8, 7);
+    p[0] = __sal_hb(m);
+    p[1] = 0n;
+    map__it_seek(it);
+    return it;
+}
+23
+salam__map__iter__valid151
+function salam__map__iter__valid(it) {
+    let m = map__it_map(it);
+    if ((map__it_i(it) < map__m_cap(m))) {
+        return 1;
+    }
+    return 0;
+}
+21
+salam__map__iter__key139
+function salam__map__iter__key(it) {
+    let m = map__it_map(it);
+    let keys = map__m_keys(m);
+    return keys[Number(map__it_i(it))];
+}
+23
+salam__map__iter__value141
+function salam__map__iter__value(it) {
+    let m = map__it_map(it);
+    let vals = map__m_vals(m);
+    return vals[Number(map__it_i(it))];
+}
+22
+salam__map__iter__next116
+function salam__map__iter__next(it) {
+    map__it_set_i(it, __sal_o64(map__it_i(it) + 1n));
+    map__it_seek(it);
+}
+19
+std/text/text.salam0
+1
+317
+std/mem/mem.salam17
+std/str/str.salam28
+std/conv/numfmt/numfmt.salam1
+02
+2312
+text__strptr81
+function text__strptr(s) {
+    let v = __sal_bytes(s);
+    return __sal_hb(v);
+}
+15
+salam__fmt__f64350
+function salam__fmt__f64(v) {
+    let t = __sal_fmtf(v);
+    let n = BigInt.asUintN(64, BigInt(__sal_len(t)));
+    let r = new Uint8Array(__sal_hn(BigInt.asUintN(64, n + 1n)));
+    if (r === null) {
+        mem_OutOfMemory();
+    }
+    mem_Copy(r, __sal_bytes(t), BigInt.asUintN(64, n + 1n));
+    mem_Free(__sal_bytes(t));
+    return __sal_str(r);
+}
+15
+salam__fmt__f32352
+function salam__fmt__f32(v) {
+    let t = __sal_fmtf32(v);
+    let n = BigInt.asUintN(64, BigInt(__sal_len(t)));
+    let r = new Uint8Array(__sal_hn(BigInt.asUintN(64, n + 1n)));
+    if (r === null) {
+        mem_OutOfMemory();
+    }
+    mem_Copy(r, __sal_bytes(t), BigInt.asUintN(64, n + 1n));
+    mem_Free(__sal_bytes(t));
+    return __sal_str(r);
+}
+18
+salam__str__repeat952
+function salam__str__repeat(s, n) {
+    let slen = BigInt(__sal_len(s));
+    if (n <= 1 || (slen === 0n)) {
+        if (n === 1) {
+            let one = mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(slen + 1n)));
+            mem_Copy(one, __sal_bytes(s), BigInt.asUintN(64, slen));
+            return __sal_str(one);
+        }
+        let r = mem_MustAllocateZeroed(1n);
+        return __sal_str(r);
+    }
+    let total = __sal_o64(slen * BigInt(n), 2);
+    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, __sal_o64(total + 1n)));
+    mem_Copy(r, __sal_bytes(s), BigInt.asUintN(64, slen));
+    let filled = slen;
+    while ((filled < total)) {
+        let chunk = filled;
+        if ((chunk > __sal_o64(total - filled, 1))) {
+            chunk = __sal_o64(total - filled, 1);
+        }
+        mem_Copy(__sal_ptradd(r, Number(filled)), r, BigInt.asUintN(64, chunk));
+        filled = __sal_o64(filled + chunk);
+    }
+    return __sal_str(r);
+}
+17
+salam__str__upper468
+function salam__str__upper(s) {
+    let n = __sal_len(s);
+    let bp = __sal_bytes(s);
+    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(n + 1))));
+    let rp = r;
+    for (let i = 0; i < n; i++) {
+        let c = ((bp[i]) | 0);
+        if (c < 0) {
+            c = __sal_o32(c + 256);
+        }
+        if (c >= 97 && c <= 122) {
+            c = __sal_o32(c - 32, 1);
+        }
+        rp[i] = ((c) << 24 >> 24);
+    }
+    return __sal_str(r);
+}
+17
+salam__str__lower464
+function salam__str__lower(s) {
+    let n = __sal_len(s);
+    let bp = __sal_bytes(s);
+    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(n + 1))));
+    let rp = r;
+    for (let i = 0; i < n; i++) {
+        let c = ((bp[i]) | 0);
+        if (c < 0) {
+            c = __sal_o32(c + 256);
+        }
+        if (c >= 65 && c <= 90) {
+            c = __sal_o32(c + 32);
+        }
+        rp[i] = ((c) << 24 >> 24);
+    }
+    return __sal_str(r);
+}
+11
+text__is_ws89
+function text__is_ws(ch) {
+    return ch === 32 || ch === 9 || ch === 10 || ch === 13;
+}
+16
+text__copy_range244
+function text__copy_range(s, start, ln) {
+    let r = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(ln + 1))));
+    mem_Copy(r, __sal_o64(text__strptr(s) + BigInt(start)), BigInt.asUintN(64, BigInt(ln)));
+    return __sal_hb(r);
+}
+15
+text__find_from246
+function text__find_from(s, sub, from) {
+    let tail = __sal_str(__sal_o64(text__strptr(s) + BigInt(from)));
+    let idx = __sal_bidx_in(tail, tail.indexOf(sub));
+    if (idx < 0) {
+        return (-1);
+    }
+    return __sal_o32(from + idx);
+}
+16
+salam__str__trim387
+function salam__str__trim(s) {
+    let bp = __sal_bytes(s);
+    let slen = __sal_len(s);
+    let a = 0;
+    while (a < slen && text__is_ws(((bp[a]) | 0))) {
+        a = __sal_o32(a + 1);
+    }
+    let e = slen;
+    while (e > a && text__is_ws(((bp[__sal_o32(e - 1, 1)]) | 0))) {
+        e = __sal_o32(e - 1, 1);
+    }
+    return __sal_str(text__copy_range(s, a, __sal_o32(e - a, 1)));
+}
+17
+salam__str__split1094
+function salam__str__split(s, delim, out_count) {
+    let oc = __sal_parr(out_count, 4, 3);
+    let dl = __sal_len(delim);
+    let n = __sal_len(s);
+    if (dl === 0) {
+        let arr = __sal_parr(mem_MustAllocate(BigInt.asUintN(64, __sal_wfrom(8))), 8, 0);
+        arr[0] = __sal_str(text__copy_range(s, 0, n));
+        oc[0] = 1;
+        return arr;
+    }
+    let count = 1;
+    let idx = text__find_from(s, delim, 0);
+    while (idx >= 0) {
+        count = __sal_o32(count + 1);
+        idx = text__find_from(s, delim, __sal_o32(idx + dl));
+    }
+    let arr = __sal_parr(mem_MustAllocate(BigInt.asUintN(64, BigInt.asUintN(64, BigInt(count)) * BigInt.asUintN(64, __sal_wfrom(8)))), 8, 0);
+    let k = 0;
+    let off = 0;
+    idx = text__find_from(s, delim, 0);
+    while (idx >= 0) {
+        arr[k] = __sal_str(text__copy_range(s, off, __sal_o32(idx - off, 1)));
+        k = __sal_o32(k + 1);
+        off = __sal_o32(idx + dl);
+        idx = text__find_from(s, delim, off);
+    }
+    arr[k] = __sal_str(text__copy_range(s, off, __sal_o32(n - off, 1)));
+    oc[0] = count;
+    return arr;
+}
+23
+salam__str__split__drop192
+function salam__str__split__drop(arr, count) {
+    let items = __sal_parr(arr, 8, 0);
+    for (let i = 0; i < count; i++) {
+        mem_Free(__sal_bytes(items[i]));
+    }
+    mem_Free(arr);
+}
+23
+salam__str__field__drop278
+function salam__str__field__drop(first, next, field, count) {
+    let step = __sal_o64(__sal_hb(next) - __sal_hb(first), 1);
+    for (let i = 0; i < count; i++) {
+        let text = __sal_o64(__sal_hb(field) + __sal_o64(BigInt(i) * step, 2));
+        mem_Free(text[0]);
+    }
+}
+21
+salam__str__map__drop533
+function salam__str__map__drop(keys, vals, state, cap, zero, what) {
+    let used = state;
+    let ks = __sal_parr(keys, 8, 0);
+    let vs = __sal_parr(vals, 8, 0);
+    for (let i = 0; i < cap; i++) {
+        if (used[i] === 1) {
+            if (((what & 1) | 0) !== 0) {
+                mem_Free(__sal_bytes(ks[i]));
+            }
+            if (((what & 2) | 0) !== 0) {
+                mem_Free(__sal_bytes(vs[i]));
+            }
+        }
+    }
+    mem_Free(keys);
+    mem_Free(vals);
+    mem_Free(state);
+    mem_Free(zero);
+}
+13
+text__seq_len231
+function text__seq_len(b0) {
+    if (b0 >= 240) {
+        return 4;
+    } else if (b0 >= 224) {
+        return 3;
+    } else {
+        if (b0 >= 192) {
+            return 2;
+        } else {
+            return 1;
+        }
+    }
+}
+8
+text__ub125
+function text__ub(bp, i) {
+    let v = ((bp[i]) | 0);
+    if (v < 0) {
+        v = __sal_o32(v + 256);
+    }
+    return v;
+}
+12
+text__decode858
+function text__decode(bp, i, char_len) {
+    let b0 = text__ub(bp, i);
+    if (char_len === 1) {
+        return b0;
+    } else if (char_len === 2) {
+        return __sal_o32(__sal_o32(__sal_o32(b0 - 192, 1) * 64, 2) + __sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1));
+    } else {
+        if (char_len === 3) {
+            return __sal_o32(__sal_o32(__sal_o32(__sal_o32(b0 - 224, 1) * 4096, 2) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1) * 64, 2)) + __sal_o32(text__ub(bp, __sal_o32(i + 2)) - 128, 1));
+        } else {
+            return __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(b0 - 240, 1) * 262144, 2) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 1)) - 128, 1) * 4096, 2)) + __sal_o32(__sal_o32(text__ub(bp, __sal_o32(i + 2)) - 128, 1) * 64, 2)) + __sal_o32(text__ub(bp, __sal_o32(i + 3)) - 128, 1));
+        }
+    }
+}
+10
+text__unit131
+function text__unit(src, i) {
+    let u = ((src[i]) | 0);
+    if (u < 0) {
+        u = __sal_o32(u + 65536);
+    }
+    return u;
+}
+12
+text__buf_cp836
+function text__buf_cp(sb, cp) {
+    if (cp < 128) {
+        __sal_bch(sb[0], cp);
+        return;
+    }
+    if (cp < 2048) {
+        __sal_bch(sb[0], __sal_o32(192 + ((Math.trunc(cp / 64)) | 0)));
+        __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
+        return;
+    }
+    if (cp < 65536) {
+        __sal_bch(sb[0], __sal_o32(224 + ((Math.trunc(cp / 4096)) | 0)));
+        __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 64)) | 0) % 64) | 0)));
+        __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
+        return;
+    }
+    __sal_bch(sb[0], __sal_o32(240 + ((Math.trunc(cp / 262144)) | 0)));
+    __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 4096)) | 0) % 64) | 0)));
+    __sal_bch(sb[0], __sal_o32(128 + ((((Math.trunc(cp / 64)) | 0) % 64) | 0)));
+    __sal_bch(sb[0], __sal_o32(128 + ((cp % 64) | 0)));
+}
+13
+text_Utf16Len537
+function text_Utf16Len(s) {
+    let n = __sal_len(s);
+    let bp = __sal_bytes(s);
+    let i = 0;
+    let units = 0;
+    while (i < n) {
+        let char_len = text__seq_len(text__ub(bp, i));
+        if (__sal_o32(i + char_len) > n) {
+            char_len = __sal_o32(n - i, 1);
+        }
+        let cp = text__decode(bp, i, char_len);
+        if (cp > 65535) {
+            units = __sal_o32(units + 2);
+        } else {
+            units = __sal_o32(units + 1);
+        }
+        i = __sal_o32(i + char_len);
+    }
+    return units;
+}
+12
+text_ToUtf16952
+function text_ToUtf16(s) {
+    let units = text_Utf16Len(s);
+    let buf = mem_MustAllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(units + 1) * 2, 2))));
+    let w = __sal_parr(buf, 2, 2);
+    let bp = __sal_bytes(s);
+    let n = __sal_len(s);
+    let i = 0;
+    let k = 0;
+    while (i < n) {
+        let char_len = text__seq_len(text__ub(bp, i));
+        if (__sal_o32(i + char_len) > n) {
+            char_len = __sal_o32(n - i, 1);
+        }
+        let cp = text__decode(bp, i, char_len);
+        if (cp > 65535) {
+            let c = __sal_o32(cp - 65536, 1);
+            w[k] = ((__sal_o32(55296 + ((Math.trunc(c / 1024)) | 0))) & 65535);
+            k = __sal_o32(k + 1);
+            w[k] = ((__sal_o32(56320 + ((c % 1024) | 0))) & 65535);
+            k = __sal_o32(k + 1);
+        } else {
+            w[k] = ((cp) & 65535);
+            k = __sal_o32(k + 1);
+        }
+        i = __sal_o32(i + char_len);
+    }
+    return buf;
+}
+16
+text_Utf16UnitAt83
+function text_Utf16UnitAt(w, i) {
+    return text__unit(__sal_parr(w, 2, 2), i);
+}
+14
+text_FromUtf16809
+function text_FromUtf16(w) {
+    if (w === null) {
+        return "";
+    }
+    let src = __sal_parr(w, 2, 2);
+    let sb = ({ s: "" });
+    let i = 0;
+    let u = text__unit(src, i);
+    while (u !== 0) {
+        let cp = u;
+        if (u >= 55296 && u < 56320) {
+            let lo = text__unit(src, __sal_o32(i + 1));
+            if (lo >= 56320 && lo < 57344) {
+                cp = __sal_o32(__sal_o32(65536 + __sal_o32(__sal_o32(u - 55296, 1) * 1024, 2)) + __sal_o32(lo - 56320, 1));
+                i = __sal_o32(i + 1);
+            }
+        }
+        (() => { const __ref = [sb]; const __r = text__buf_cp(__ref, cp); sb = __ref[0]; return __r; })();
+        i = __sal_o32(i + 1);
+        u = text__unit(src, i);
+    }
+    let out = sb.s;
+    const __retv1 = out;
+    undefined;
+    return __retv1;
+}
+25
+std/console/console.salam0
+1
+317
+std/mem/mem.salam28
+std/conv/numfmt/numfmt.salam17
+std/str/str.salam1
+02
+1217
+salam__tostr__i3264
+function salam__tostr__i32(x) {
+    return String(BigInt(x));
+}
+17
+salam__tostr__i6456
+function salam__tostr__i64(x) {
+    return String(x);
+}
+17
+salam__tostr__u3264
+function salam__tostr__u32(x) {
+    return String(BigInt(x));
+}
+17
+salam__tostr__u6456
+function salam__tostr__u64(x) {
+    return String(x);
+}
+18
+salam__tostr__bool79
+function salam__tostr__bool(b) {
+    return str_Clone(numfmt_FormatBool(b));
+}
+18
+salam__tostr__char79
+function salam__tostr__char(c) {
+    return salam_char_from_code(((c) | 0));
+}
+17
+salam__tostr__f6460
+function salam__tostr__f64(x) {
+    return __sal_fmtf(x);
+}
+17
+salam__tostr__f3262
+function salam__tostr__f32(x) {
+    return __sal_fmtf32(x);
+}
+16
+console__err_raw125
+function console__err_raw(s) {
+    __sal_hb(write(2, __sal_bytes(s), __sal_hn(BigInt.asUintN(64, BigInt(__sal_len(s))))));
+}
+16
+console__out_raw125
+function console__out_raw(s) {
+    __sal_hb(write(1, __sal_bytes(s), __sal_hn(BigInt.asUintN(64, BigInt(__sal_len(s))))));
+}
+11
+salam__emit141
+function salam__emit(s, err) {
+    if (err !== 0) {
+        console__err_raw(s);
+    } else {
+        __salam_unsupported("printf");
+    }
+}
+18
+salam__emit__owned95
+function salam__emit__owned(s, err) {
+    salam__emit(s, err);
+    mem_Free(__sal_bytes(s));
+}
+23
+std/thread/thread.salam0
+1
+217
+std/mem/mem.salam33
+std/collections/collections.salam1
+213
+thread_tcells66
+let thread_tcells = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
+13
+thread_tlimit66
+let thread_tlimit = __sal_parr(mem_MustAllocateZeroed(8n), 8, 7);
+2
+1913
+__salz_Thread56
+function __salz_Thread() {
+    return { handle: 0n };
+}
+20
+salam__thread__spawn96
+function salam__thread__spawn(fn) {
+    return __sal_hb(salam__thread__spawn__arg(fn, null));
+}
+15
+raw__spawn__arg251
+function raw__spawn__arg(fn, arg) {
+    if (fn === null) {
+        return 0n;
+    }
+    let t = mem_MustAllocateZeroed(8n);
+    if (__salam_unsupported("pthread_create") !== 0) {
+        mem_Free(t);
+        return 0n;
+    }
+    return __sal_hb(t);
+}
+17
+raw__spawn__stack724
+function raw__spawn__stack(fn, arg, stack) {
+    if (fn === null) {
+        return 0n;
+    }
+    let t = mem_MustAllocateZeroed(8n);
+    let attr = mem_MustAllocateZeroed(256n);
+    if (__salam_unsupported("pthread_attr_init") !== 0) {
+        mem_Free(attr);
+        mem_Free(t);
+        return 0n;
+    }
+    if ((stack > 0n) && __salam_unsupported("pthread_attr_setstacksize") !== 0) {
+        __salam_unsupported("pthread_attr_destroy");
+        mem_Free(attr);
+        mem_Free(t);
+        return 0n;
+    }
+    let rc = __salam_unsupported("pthread_create");
+    __salam_unsupported("pthread_attr_destroy");
+    mem_Free(attr);
+    if (rc !== 0) {
+        mem_Free(t);
+        return 0n;
+    }
+    return __sal_hb(t);
+}
+9
+raw__join162
+function raw__join(h) {
+    if ((h === 0n)) {
+        return;
+    }
+    let tp = __sal_parr(h, 8, 7);
+    __salam_unsupported("pthread_join");
+    mem_Free(h);
+}
+16
+thread_slot_take223
+function thread_slot_take() {
+    let lim = (thread_tlimit)[0];
+    if ((lim > 0n) && ((thread_tcells)[0] >= lim)) {
+        return false;
+    }
+    ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,1n);
+    return true;
+}
+25
+salam__thread__spawn__arg260
+function salam__thread__spawn__arg(fn, arg) {
+    if (!thread_slot_take()) {
+        return 0n;
+    }
+    let h = __sal_hb(raw__spawn__arg(fn, arg));
+    if ((h === 0n)) {
+        ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
+    }
+    return h;
+}
+27
+salam__thread__spawn__stack288
+function salam__thread__spawn__stack(fn, arg, stack) {
+    if (!thread_slot_take()) {
+        return 0n;
+    }
+    let h = __sal_hb(raw__spawn__stack(fn, arg, __sal_hn(stack)));
+    if ((h === 0n)) {
+        ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
+    }
+    return h;
+}
+19
+salam__thread__join170
+function salam__thread__join(h) {
+    if ((h === 0n)) {
+        return;
+    }
+    raw__join(__sal_hn(h));
+    ((a,b)=>{a[0]=a[0]+b;return a[0];})(thread_tcells,(-1n));
+}
+10
+thread_New53
+function thread_New(h) {
+    return { handle: h };
+}
+17
+thread_SpawnStack135
+function thread_SpawnStack(fn, arg, stack) {
+    return { handle: __sal_hb(salam__thread__spawn__stack(fn, arg, __sal_hn(stack))) };
+}
+11
+thread_Join106
+function thread_Join(t) {
+    t = __salc_thread_2eThread_578338197(t);
+    salam_thread_join(t.handle);
+}
+14
+thread_JoinAll167
+function thread_JoinAll(threads) {
+    for (let i = 0, count = __sal_len(threads); i < count; i++) {
+        salam_thread_join(__sal_vget(threads, i).handle);
+    }
+}
+12
+thread_Valid104
+function thread_Valid(t) {
+    t = __salc_thread_2eThread_578338197(t);
+    return (t.handle !== 0n);
+}
+13
+thread_Handle96
+function thread_Handle(t) {
+    t = __salc_thread_2eThread_578338197(t);
+    return t.handle;
+}
+14
+thread_Collect93
+function thread_Collect(threads, h) {
+    threads.push({ handle: h });
+    return threads;
+}
+15
+thread_SetLimit73
+function thread_SetLimit(n) {
+    ((a,b)=>{a[0]=b;})(thread_tlimit,n);
+}
+11
+thread_Live58
+function thread_Live() {
+    return (thread_tcells)[0];
+}
+32
+__salc_thread_2eThread_57833819782
+function __salc_thread_2eThread_578338197(o) {
+    return { handle: o.handle };
+}
+27
+std/encoding/encoding.salam19
+std/core/core.salam1
+117
+std/str/str.salam1
+02
+2612
+encoding__bp56
+function encoding__bp(s) {
+    return __sal_bytes(s);
+}
+12
+encoding__ub129
+function encoding__ub(bp, i) {
+    let v = ((bp[i]) | 0);
+    if (v < 0) {
+        v = __sal_o32(v + 256);
+    }
+    return v;
+}
+16
+encoding__b64val531
+function encoding__b64val(code) {
+    if (code >= 65 && code <= 90) {
+        return __sal_o32(code - 65, 1);
+    } else if (code >= 97 && code <= 122) {
+        return __sal_o32(code - 71, 1);
+    } else {
+        if (code >= 48 && code <= 57) {
+            return __sal_o32(code + 4);
+        } else if (code === 43 || code === 45) {
+            return 62;
+        } else {
+            if (code === 47 || code === 95) {
+                return 63;
+            } else {
+                return (-1);
+            }
+        }
+    }
+}
+16
+encoding__hexval351
+function encoding__hexval(code) {
+    if (code >= 48 && code <= 57) {
+        return __sal_o32(code - 48, 1);
+    } else if (code >= 97 && code <= 102) {
+        return __sal_o32(code - 87, 1);
+    } else {
+        if (code >= 65 && code <= 70) {
+            return __sal_o32(code - 55, 1);
+        } else {
+            return (-1);
+        }
+    }
+}
+18
+encoding__url_safe402
+function encoding__url_safe(code) {
+    if (code >= 65 && code <= 90) {
+        return true;
+    } else if (code >= 97 && code <= 122) {
+        return true;
+    } else {
+        if (code >= 48 && code <= 57) {
+            return true;
+        } else if (code === 45 || code === 95 || code === 46 || code === 126) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+}
+19
+encoding__byte_desc606
+function encoding__byte_desc(code) {
+    let sb = ({ s: "" });
+    if (code === 32) {
+        sb.s += "space";
+    } else if (code > 32 && code < 127) {
+        sb.s += "character ";
+        __sal_bch(sb, 39);
+        __sal_bch(sb, code);
+        __sal_bch(sb, 39);
+    } else {
+        let digits = "0123456789ABCDEF";
+        let hp = encoding__bp(digits);
+        sb.s += "byte 0x";
+        __sal_bch(sb, encoding__ub(hp, ((Math.trunc(code / 16)) | 0)));
+        __sal_bch(sb, encoding__ub(hp, ((code % 16) | 0)));
+    }
+    let out = sb.s;
+    const __retv1 = out;
+    undefined;
+    return __retv1;
+}
+17
+encoding__enc_err236
+function encoding__enc_err(text, kind, message, offset, context) {
+    return core_Error_Wrap(__salc_core_2eError_1781453041(core_Error_Locate(__salc_core_2eError_1781453041(core___Error__At(kind, message, offset)), text)), context);
+}
+25
+encoding__b64_decode_into3373
+function encoding__b64_decode_into(s, sb, op, cap) {
+    let n = __sal_len(s);
+    let bp = encoding__bp(s);
+    let written = 0;
+    let acc = 0;
+    let nbits = 0;
+    let digits = 0;
+    let pad = 0;
+    let pad_at = (-1);
+    let extra_pad_at = (-1);
+    let i = 0;
+    while (i < n) {
+        let code = encoding__ub(bp, i);
+        if (code === 32 || code === 9 || code === 10 || code === 13) {
+            i = __sal_o32(i + 1);
+            continue;
+        }
+        if (code === 61) {
+            if (pad === 0) {
+                pad_at = i;
+            }
+            pad = __sal_o32(pad + 1);
+            if (pad === 3) {
+                extra_pad_at = i;
+            }
+            i = __sal_o32(i + 1);
+            continue;
+        }
+        let v = encoding__b64val(code);
+        if (v < 0) {
+            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(code)}`, i, "base64"))));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
+        }
+        if (pad > 0) {
+            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "data after '=' padding", i, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
+        }
+        digits = __sal_o32(digits + 1);
+        acc = ((((acc << 6) | 0) | v) | 0);
+        nbits = __sal_o32(nbits + 6);
+        if (nbits >= 8) {
+            nbits = __sal_o32(nbits - 8, 1);
+            let b = ((((acc >> nbits) | 0) & 255) | 0);
+            if (cap < 0) {
+                __sal_bch(sb[0], b);
+            } else if (written < cap) {
+                op[written] = ((b) & 255);
+            }
+            written = __sal_o32(written + 1);
+            acc = ((acc & __sal_o32(((1 << nbits) | 0) - 1, 1)) | 0);
+        }
+        i = __sal_o32(i + 1);
+    }
+    let r = ((digits % 4) | 0);
+    if (r === 1) {
+        let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "input ends one character into a group of four", n, "base64"));
+        return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
+    }
+    if (pad > 0) {
+        let need = 0;
+        if (r === 2) {
+            need = 2;
+        }
+        if (r === 3) {
+            need = 1;
+        }
+        if (need === 0) {
+            let i2 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "unexpected '=' padding", pad_at, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i2) } });
+        }
+        if (pad < need) {
+            let i3 = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "missing '=' padding", n, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
+        }
+        if (pad > need) {
+            let at = extra_pad_at;
+            if (need === 1) {
+                let j = __sal_o32(pad_at + 1);
+                while (j < n && encoding__ub(bp, j) !== 61) {
+                    j = __sal_o32(j + 1);
+                }
+                at = j;
+            }
+            let i4 = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "too much '=' padding", at, "base64"));
+            return ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i4) } });
+        }
+    }
+    return ({ tag: 0, value: { value: written } });
+}
+26
+encoding__b64_encode_bytes1320
+function encoding__b64_encode_bytes(p, n, url) {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (url) {
+        alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    }
+    let ap = encoding__bp(alpha);
+    let dp = p;
+    let sb = ({ s: "" });
+    let i = 0;
+    while (i < n) {
+        let b0 = encoding__ub(dp, i);
+        let b1 = 0;
+        let b2 = 0;
+        if (__sal_o32(i + 1) < n) {
+            b1 = encoding__ub(dp, __sal_o32(i + 1));
+        }
+        if (__sal_o32(i + 2) < n) {
+            b2 = encoding__ub(dp, __sal_o32(i + 2));
+        }
+        __sal_bch(sb, encoding__ub(ap, ((Math.trunc(b0 / 4)) | 0)));
+        __sal_bch(sb, encoding__ub(ap, __sal_o32(__sal_o32(((b0 % 4) | 0) * 16, 2) + ((Math.trunc(b1 / 16)) | 0))));
+        if (__sal_o32(i + 1) < n) {
+            __sal_bch(sb, encoding__ub(ap, __sal_o32(__sal_o32(((b1 % 16) | 0) * 4, 2) + ((Math.trunc(b2 / 64)) | 0))));
+        } else if (!url) {
+            __sal_bch(sb, 61);
+        }
+        if (__sal_o32(i + 2) < n) {
+            __sal_bch(sb, encoding__ub(ap, ((b2 % 64) | 0)));
+        } else if (!url) {
+            __sal_bch(sb, 61);
+        }
+        i = __sal_o32(i + 3);
+    }
+    let out = sb.s;
+    const __retv2 = out;
+    undefined;
+    return __retv2;
+}
+21
+encoding_Base64Encode123
+function encoding_Base64Encode(data) {
+    return encoding__b64_encode_bytes(__sal_bytes(data), __sal_len(data), false);
+}
+26
+encoding_Base64EncodeBytes104
+function encoding_Base64EncodeBytes(data, n) {
+    return encoding__b64_encode_bytes(data, n, false);
+}
+29
+encoding_Base64UrlEncodeBytes106
+function encoding_Base64UrlEncodeBytes(data, n) {
+    return encoding__b64_encode_bytes(data, n, true);
+}
+21
+encoding_Base64Decode731
+function encoding_Base64Decode(s) {
+    let sb = ({ s: "" });
+    let k = (() => { const __ref = [sb]; const __r = encoding__b64_decode_into(s, __ref, null, (-1)); sb = __ref[0]; return __r; })();
+    {
+        const __msubj3 = k;
+        if ((__msubj3.tag === 1)) {
+            let t = __salc_____Throws____Err__i32_1913291378(__msubj3.value);
+            let u = __salc_core_2eError_1781453041(t.error);
+            const __retv4 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
+            undefined;
+            return __retv4;
+        } else if (true) {
+            void (0);
+        }
+    }
+    let out = sb.s;
+    const __retv5 = ({ tag: 0, value: { value: out } });
+    undefined;
+    return __retv5;
+}
+18
+encoding_HexEncode481
+function encoding_HexEncode(data) {
+    let digits = "0123456789abcdef";
+    let hp = encoding__bp(digits);
+    let dp = encoding__bp(data);
+    let n = __sal_len(data);
+    let sb = ({ s: "" });
+    for (let i = 0; i < n; i++) {
+        let b = encoding__ub(dp, i);
+        __sal_bch(sb, encoding__ub(hp, ((Math.trunc(b / 16)) | 0)));
+        __sal_bch(sb, encoding__ub(hp, ((b % 16) | 0)));
+    }
+    let out = sb.s;
+    const __retv6 = out;
+    undefined;
+    return __retv6;
+}
+15
+encoding_HexVal78
+function encoding_HexVal(c) {
+    return encoding__hexval(c.charCodeAt(0));
+}
+18
+encoding_HexDecode1579
+function encoding_HexDecode(s) {
+    let n = __sal_len(s);
+    let bp = encoding__bp(s);
+    let sb = ({ s: "" });
+    let i = 0;
+    while (i < n) {
+        let hi = encoding__hexval(encoding__ub(bp, i));
+        if (hi < 0) {
+            let k = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, i))}`, i, "hex"))));
+            const __retv7 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
+            undefined;
+            return __retv7;
+        }
+        if (__sal_o32(i + 1) >= n) {
+            let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "odd number of hex digits", n, "hex"));
+            const __retv8 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
+            undefined;
+            return __retv8;
+        }
+        let lo = encoding__hexval(encoding__ub(bp, __sal_o32(i + 1)));
+        if (lo < 0) {
+            let u = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(encoding__enc_err(s, 1, `invalid ${encoding__byte_desc(encoding__ub(bp, __sal_o32(i + 1)))}`, __sal_o32(i + 1), "hex"))));
+            const __retv9 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
+            undefined;
+            return __retv9;
+        }
+        __sal_bch(sb, __sal_o32(__sal_o32(hi * 16, 2) + lo));
+        i = __sal_o32(i + 2);
+    }
+    let out = sb.s;
+    const __retv10 = ({ tag: 0, value: { value: out } });
+    undefined;
+    return __retv10;
+}
+18
+encoding_URLEncode622
+function encoding_URLEncode(s) {
+    let digits = "0123456789ABCDEF";
+    let hp = encoding__bp(digits);
+    let bp = encoding__bp(s);
+    let n = __sal_len(s);
+    let sb = ({ s: "" });
+    for (let i = 0; i < n; i++) {
+        let code = encoding__ub(bp, i);
+        if (encoding__url_safe(code)) {
+            __sal_bch(sb, code);
+        } else {
+            __sal_bch(sb, 37);
+            __sal_bch(sb, encoding__ub(hp, ((Math.trunc(code / 16)) | 0)));
+            __sal_bch(sb, encoding__ub(hp, ((code % 16) | 0)));
+        }
+    }
+    let out = sb.s;
+    const __retv11 = out;
+    undefined;
+    return __retv11;
+}
+18
+encoding_URLDecode1859
+function encoding_URLDecode(s) {
+    let n = __sal_len(s);
+    let bp = encoding__bp(s);
+    let sb = ({ s: "" });
+    let i = 0;
+    while (i < n) {
+        let code = encoding__ub(bp, i);
+        if (code === 37) {
+            if (__sal_o32(i + 1) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) < 0) {
+                let k = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
+                const __retv12 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(k) } });
+                undefined;
+                return __retv12;
+            }
+            if (__sal_o32(i + 2) < n && encoding__hexval(encoding__ub(bp, __sal_o32(i + 2))) < 0) {
+                let t = __salc_core_2eError_1781453041(encoding__enc_err(s, 1, "malformed percent escape", i, "url"));
+                const __retv13 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(t) } });
+                undefined;
+                return __retv13;
+            }
+            if (__sal_o32(i + 2) >= n) {
+                let u = __salc_core_2eError_1781453041(encoding__enc_err(s, 2, "incomplete percent escape", i, "url"));
+                const __retv14 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
+                undefined;
+                return __retv14;
+            }
+            __sal_bch(sb, __sal_o32(__sal_o32(encoding__hexval(encoding__ub(bp, __sal_o32(i + 1))) * 16, 2) + encoding__hexval(encoding__ub(bp, __sal_o32(i + 2)))));
+            i = __sal_o32(i + 3);
+        } else {
+            if (code === 43) {
+                __sal_bch(sb, 32);
+            } else {
+                __sal_bch(sb, code);
+            }
+            i = __sal_o32(i + 1);
+        }
+    }
+    let out = sb.s;
+    const __retv15 = ({ tag: 0, value: { value: out } });
+    undefined;
+    return __retv15;
+}
+26
+encoding_Base64DecodeBytes1431
+function encoding_Base64DecodeBytes(s, out, cap) {
+    let sb = ({ s: "" });
+    let room = cap;
+    if (room < 0) {
+        room = 0;
+    }
+    let k = (() => { const __ref = [sb]; const __a = out; const __r = encoding__b64_decode_into(s, __ref, __a, room); sb = __ref[0]; return __r; })();
+    {
+        const __msubj16 = k;
+        if ((__msubj16.tag === 1)) {
+            let t = __salc_____Throws____Err__i32_1913291378(__msubj16.value);
+            let u = __salc_core_2eError_1781453041(t.error);
+            const __retv17 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(u) } });
+            undefined;
+            return __retv17;
+        } else if (true) {
+            void (0);
+        }
+    }
+    let written = (() => {
+const __msubj18 = k;
+if ((__msubj18.tag === 0)) {
+    let i = __salc_____Throws____Ok__i32_1224532483(__msubj18.value);
+    let i2 = i.value;
+    return i2;
+}
+})();
+    if (written > room) {
+        let i3 = __salc_core_2eError_1781453041(core_Error_OwnMessage(__salc_core_2eError_1781453041(core_Error_Wrap(__salc_core_2eError_1781453041(core___Error__New(5, `decoded data needs ${written} bytes but the buffer holds ${room}`)), "base64"))));
+        const __retv19 = ({ tag: 1, value: { error: __salc_core_2eError_1781453041(i3) } });
+        undefined;
+        return __retv19;
+    }
+    const __retv20 = ({ tag: 0, value: { value: written } });
+    undefined;
+    return __retv20;
+}
+28
+__salz_____Throws____Ok__i3269
+function __salz_____Throws____Ok__i32() {
+    return { value: 0 };
+}
+29
+__salz_____Throws____Err__i3283
+function __salz_____Throws____Err__i32() {
+    return { error: __salz_Error() };
+}
+28
+__salz_____Throws____Ok__str70
+function __salz_____Throws____Ok__str() {
+    return { value: "" };
+}
+29
+__salz_____Throws____Err__str83
+function __salz_____Throws____Err__str() {
+    return { error: __salz_Error() };
+}
+30
+__salc_core_2eError_1781453041374
+function __salc_core_2eError_1781453041(o) {
+    return { kind: o.kind, code: o.code, message: o.message, context: o.context, path: o.path, offset: o.offset, line: o.line, column: o.column, heap__message: o.heap__message, heap__path: o.heap__path, heap__context: o.heap__context, owns__message: o.owns__message, owns__path: o.owns__path, made__context: o.made__context };
+}
+40
+__salc_____Throws____Err__i32_1913291378120
+function __salc_____Throws____Err__i32_1913291378(o) {
+    return { error: __salc_core_2eError_1781453041(o.error) };
+}
+39
+__salc_____Throws____Ok__i32_122453248387
+function __salc_____Throws____Ok__i32_1224532483(o) {
+    return { value: o.value };
 }
 22
 std/os/temp/temp.salam0

@@ -274,7 +274,9 @@ window "Sign up"
 
 Names come from `aria label`, `aria labelledby`, a `label`, `alt`, the content, `title` or `placeholder`. A password field only gives one dot per character.
 
-On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows, macOS or Linux desktops yet.
+On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows or macOS yet.
+
+On Linux desktops the same tree is served to Orca and other AT-SPI clients. A page joins the accessibility bus when the desktop says that assistive technology is on (`org.a11y.Status`); `SALAM_A11Y=1` turns it on regardless and `SALAM_A11Y=0` keeps it off. Elements have their role, name, value and states, actions, text entry, sliders and announcements of live regions. Positions are relative to the window, not the screen. It is tested with the AT-SPI library that Orca uses, not yet by listening to Orca.
 
 ## Packages with Android code
 

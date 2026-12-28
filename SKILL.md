@@ -1556,7 +1556,8 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
   `LastStep`, the `Layer` interface with `Sequential` and the
   `ReluLayer GeluLayer TanhLayer` wrappers, `Flatten SinusoidalPositions`,
   init `XavierUniform XavierNormal KaimingUniform KaimingNormal`, checkpoints `SaveCheckpoint LoadCheckpoint`
-  (SLMT, `.gz` aware) and the `*Buf` forms; the loaders `throw` (`nn.crc`,
+  (SLMT, `.gz` aware) and the `*Buf` forms; training data `MatrixDataset.batches` → `BatchIter`
+  (`next next_tensor reset`), `XTensor YLabels LoadImageFolder` (also reachable through `data`, deprecated); the loaders `throw` (`nn.crc`,
   `nn.param_count`, `nn.shape`, ...) and write nothing unless the whole file matches.
 - **`ai.optim`**: `SGD` (momentum, nesterov, weight decay) `Adam` `NewAdamW`
   `RMSProp` with `step(ps)`, `ClipGradNorm ClipGradValue`, schedules `StepLR CosineLR WarmupCosine`.
@@ -1567,9 +1568,7 @@ learning half is `f32` on `std/ai/tensor`; the classical half is `f64` on
   `Accuracy ConfusionMatrix Precision Recall F1 RocAuc RocCurve LogLoss MSE MAE RMSE R2Score SilhouetteScore ...`; selection `TrainTestSplit KFold StratifiedKFold CrossValScore GridSearch`; seeded toy data `MakeBlobs MakeMoons MakeCircles MakeRegression MakeClassification` (also forwarded by `data`, deprecated). Labels are a one-column matrix of
   0, 1, 2...; `fit` returns false on bad shapes; fit scalers on the training
   rows only.
-- **`data`**: `LoadCsv LoadCsvFile` → `Table` (`kinds ToMatrix SplitXy cat_levels`), `MatrixDataset.batches` → `BatchIter`
-  (`next next_tensor reset`), `LoadIdx LoadMnist ParseIdx`, `LoadImageFolder`,
-  `XTensor YLabels`. `LoadCsv LoadCsvFile LoadIdx LoadMnist ParseIdx` are `throw`.
+- **`data`**: `LoadCsv LoadCsvFile` → `Table` (`kinds ToMatrix SplitXy cat_levels`), `LoadIdx LoadMnist ParseIdx`. `LoadCsv LoadCsvFile LoadIdx LoadMnist ParseIdx` are `throw`.
 - **`npy`**: `ReadNpy ReadNpyFile WriteNpy WriteNpyFile ToMatrix FromMatrix NpzList NpzRead NpzWrite`;
   every reader and `ToMatrix` `throw` (`npy.bad_magic`, `npy.dtype`, `npy.truncated`, `npy.missing_key`).
 - **`ai.onnx`**: `LoadOnnx ParseOnnx Run` for MLP, CNN and transformer-style
@@ -2960,7 +2959,8 @@ in code with `page.route.GoTo(path)`, `Redirect`, `Back`, `Forward`; read
 File errors: E280 same route twice, E281 `[id]` without that parameter, E284
 bad filename. Page project layout: `components/` holds the `pub` components
 (every `.salam` file in it, recursively, imports its `pub components` by name,
-no `include`), `pages/` holds the routes, and everything else is included
+no `include`; an `animation` there is read too, even in a file with no
+component), `pages/` holds the routes, and everything else is included
 explicitly, in one of two ways. A component file elsewhere needs the line
 `include = "ui/price_card.salam"` inside the `page:` block or a component
 body (Persian `بگنجان`; the path is relative to that file). Functions come from a top-level

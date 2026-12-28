@@ -308,6 +308,16 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.nativeLifecycle(0)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        Pip.leaving(this)
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        Pip.changed(isInPictureInPictureMode)
+    }
+
     override fun onResume() {
         Host.resumed = true
         AuthSession.resumed()

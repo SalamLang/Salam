@@ -17,6 +17,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     import env
     import gui.device
     import mem
+    import str
+    import text
 end
 
 if SALAM_OS_WINDOWS and not defined(SALAM_JS):
@@ -39,6 +41,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 
     mut _lib := null as void*
     mut _lib_tried := false
+    mut _cap_device := _MAPPER
+    mut _play_device := _MAPPER
     mut _watch := 0
     mut _changed := false
     mut _cap := null as void*
@@ -118,7 +122,81 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret f(handle, header as void*, _HEADER_BYTES as u32) == (0 as u32)
     end
 
-    func _wave_open(name: str, rate: int, channels: int): void*:
+    func _wave_name(caps: str, id: int, bytes: int): str:
+        p := _a(caps)
+        if p == null:
+            ret str.Clone("")
+        end
+        block := mem.AllocateZeroed(bytes as u64) as u8*
+        defer mem.Free(block as void*)
+        f := p as extern stdcall func (usize, void*, u32) u32
+        if f(id as usize, block as void*, bytes as u32) != (0 as u32):
+            ret str.Clone("")
+        end
+        ret text.FromUtf16((block as i64 + (8 as i64)) as void*)
+    end
+
+    func _wave_list(recording: bool, b &: str.StringBuilder, listed &: int):
+        count := _count(recording ? "waveInGetNumDevs" : "waveOutGetNumDevs")
+        repeat count in i:
+            name := recording ? _wave_name("waveInGetDevCapsW", i, 80) : _wave_name("waveOutGetDevCapsW", i, 84)
+            defer mem.Free(name as void*)
+            index := str.FromInt(i as i64)
+            defer mem.Free(index as void*)
+            if listed > 0:
+                str.BufAppend(b, "\x1e")
+            end
+            str.BufAppend(b, recording ? "in:" : "out:")
+            str.BufAppend(b, index)
+            str.BufAppend(b, "\x1f")
+            str.BufAppend(b, name)
+            str.BufAppend(b, recording ? "\x1f1\x1f0" : "\x1f0\x1f1")
+            listed++
+        end
+    end
+
+    func _os_hotplug(): bool:
+        ret _a("waveInGetNumDevs") != null
+    end
+
+    func _os_devices(): str:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        mut listed := 0
+        _wave_list(true, b, listed)
+        _wave_list(false, b, listed)
+        ret str.BufStr(b)
+    end
+
+    func _os_select(recording: bool, id: str): bool:
+        mut chosen := _MAPPER
+        if id != "":
+            prefix := recording ? "in:" : "out:"
+            count := _count(recording ? "waveInGetNumDevs" : "waveOutGetNumDevs")
+            mut found := false
+            repeat count in i:
+                index := str.FromInt(i as i64)
+                defer mem.Free(index as void*)
+                want := prefix + index
+                defer mem.Free(want as void*)
+                if id == want:
+                    chosen = i
+                    found = true
+                end
+            end
+            if not found:
+                ret false
+            end
+        end
+        if recording:
+            _cap_device = chosen
+        else:
+            _play_device = chosen
+        end
+        ret true
+    end
+
+    func _wave_open(name: str, chosen: i64, rate: int, channels: int): void*:
         p := _a(name)
         if p == null:
             ret null
@@ -133,7 +211,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         format[0].extra = 0 as u16
         cell := mem.AllocateZeroed(8 as u64) as size*
         f := p as extern stdcall func (void*, u32, void*, usize, usize, u32) u32
-        r := f(cell as void*, _MAPPER as u32, format as void*, 0 as usize, 0 as usize, 0 as u32)
+        r := f(cell as void*, chosen as u32, format as void*, 0 as usize, 0 as usize, 0 as u32)
         handle := cell[0] as void*
         mem.Free(cell as void*)
         mem.Free(format as void*)
@@ -270,7 +348,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     func _os_capture_start(rate: int, channels: int, _voice: bool): bool:
         _cap_end(0)
         _cap_lost = 0
-        _cap = _wave_open("waveInOpen", rate, channels)
+        _cap = _wave_open("waveInOpen", _cap_device, rate, channels)
         if _cap == null:
             _cap_state = _os_supported() ? 4 : 0
             ret false
@@ -324,7 +402,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     func _os_play_start(rate: int, channels: int, voice: bool): bool:
         _play_end(0)
         _play_dry = 0
-        _play = _wave_open("waveOutOpen", rate, channels)
+        _play = _wave_open("waveOutOpen", _play_device, rate, channels)
         if _play == null:
             _play_state = _os_supported() ? 4 : 0
             ret false

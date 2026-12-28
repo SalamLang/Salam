@@ -14,8 +14,10 @@
 package ui
 
 import encoding.qrcode
+import fs
 import math
 import str
+import gui.color
 import gui.paint
 import gui.style
 
@@ -150,6 +152,131 @@ func _map_offset(node: int, map: int, dx &: f64, dy &: f64):
     dx = _map_x(lon, world) - _map_x(_attr_f(map, "data-lon", 0.0), world)
     dx -= math.Round(dx / world) * world
     dy = _map_y(lat, world) - _map_y(_attr_f(map, "data-lat", 0.0), world)
+end
+
+func _map_color(node: int, name: str, dflt: str): paint.Color:
+    mut c := color.Color {}
+    text := _attr(_e.dom, node, name)
+    if text.Len() == 0 or not color.Parse(text, c):
+        _ok := color.Parse(dflt, c)
+    end
+    ret _ucol(c, paint.Color { a = 255 })
+end
+
+func _map_path(node: int, map: int, world: f64, out &: paint.Path): int:
+    mut parts := str.Split(_attr(_e.dom, node, "data-points"), ";")
+    defer parts.Free()
+    b := _e.boxes[map]
+    cx := _map_x(_attr_f(map, "data-lon", 0.0), world)
+    cy := _map_y(_attr_f(map, "data-lat", 0.0), world)
+    mut count := 0
+    mut prev := 0.0
+    each part in parts:
+        mut pair := str.Split(part, ",")
+        if pair.Len() >= 2:
+            lat_text := str.Trim(pair[0])
+            lon_text := str.Trim(pair[1])
+            if lat_text.Len() > 0 and lon_text.Len() > 0:
+                mut x := _map_x(lon_text.ToFloat(), world) - cx
+                x -= math.Round((x - (count == 0 ? 0.0 : prev)) / world) * world
+                prev = x
+                px := (b.x + b.w / 2.0 + x) * _e.scale
+                py := (b.y + b.h / 2.0 + _map_y(lat_text.ToFloat(), world) - cy) * _e.scale
+                if count == 0:
+                    out.MoveTo(px, py)
+                else:
+                    out.LineTo(px, py)
+                end
+                count++
+            end
+            _sfree(lat_text)
+            _sfree(lon_text)
+        end
+        each piece in pair:
+            _sfree(piece)
+        end
+        pair.Free()
+        _sfree(part)
+    end
+    ret count
+end
+
+func _map_tiles(cv &: paint.Canvas, map: int, zoom: int, world: f64):
+    source := _attr(_e.dom, map, "data-tiles")
+    if source.Len() == 0 or source.StartsWith("http:") or source.StartsWith("https:"):
+        ret
+    end
+    b := _e.boxes[map]
+    left := _map_x(_attr_f(map, "data-lon", 0.0), world) - b.w / 2.0
+    top := _map_y(_attr_f(map, "data-lat", 0.0), world) - b.h / 2.0
+    count := 1 << zoom
+    first_x := math.Floor(left / 256.0) as int
+    last_x := math.Floor((left + b.w) / 256.0) as int
+    first_y := math.MaxI(0, math.Floor(top / 256.0) as int)
+    last_y := math.MinI(count - 1, math.Floor((top + b.h) / 256.0) as int)
+    z := str.FromInt(zoom as i64)
+    ty := first_y
+    repeat math.MaxI(0, last_y - ty + 1) in row:
+        repeat math.MaxI(0, last_x - first_x + 1) in col:
+            x := first_x + col
+            y := ty + row
+            across := str.FromInt(((x % count + count) % count) as i64)
+            down := str.FromInt(y as i64)
+            with_z := str.Replace(source, "{z}", z)
+            with_x := str.Replace(with_z, "{x}", across)
+            path := str.Replace(with_x, "{y}", down)
+            file := _file_of(path)
+            if fs.Exists(file):
+                k := _image_index(path)
+                if _img_ok[k]:
+                    dst := _rect(
+                        b.x + (x as f64) * 256.0 - left, b.y + (y as f64) * 256.0 - top, 256.0, 256.0
+                    )
+                    _px_draw_image(cv, _img_canvas[k], dst, 1.0)
+                end
+            end
+            _sfree(file)
+            _sfree(path)
+            _sfree(with_x)
+            _sfree(with_z)
+            _sfree(down)
+            _sfree(across)
+        end
+    end
+    _sfree(z)
+end
+
+func _paint_map(cv &: paint.Canvas, map: int):
+    b := _e.boxes[map]
+    zoom := math.Max(0.0, math.Min(19.0, math.Round(_attr_f(map, "data-zoom", 2.0)))) as int
+    world := 256.0 * math.Pow(2.0, zoom as f64)
+    _px_push_clip(cv, _rect(b.x, b.y, b.w, b.h))
+    _map_tiles(cv, map, zoom, world)
+    each k in _e.dom.nodes[map].kids:
+        kind := _e.dom.nodes[k].kind
+        area := kind == "map polygon"
+        if not area and kind != "map line":
+            continue
+        end
+        mut path := paint.Path {}
+        if _map_path(k, map, world, path) >= 2:
+            if area:
+                path.Close()
+                _px_fill_path(
+                    cv, path, paint.FillRule.NonZero, _map_color(k, "data-fill", "rgba(37,99,235,.25)")
+                )
+            end
+            stroke := paint.Stroke {
+                width = math.Max(0.0, _attr_f(k, "data-stroke-width", 4.0)) * _e.scale,
+                cap = paint.LineCap.Round,
+                join = paint.LineJoin.Round
+            }
+            _px_stroke_path(cv, path, stroke, _map_color(k, "data-stroke", "#2563eb"))
+        end
+        path.verbs.Free()
+        path.points.Free()
+    end
+    _px_pop_clip(cv)
 end
 
 func _part_style(node: int, s &: style.Style):

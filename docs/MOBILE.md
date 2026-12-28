@@ -318,6 +318,60 @@ in them). A file picker or share sheet that the app opens does not count as the
 user leaving. There is no iOS
 half yet, and it has not been tried on a phone.
 
+## Web view
+
+The `web view` element (`نمایش وب`) is the same on the web and on Android. On
+the web it is an `iframe`; on Android it is an `android.webkit.WebView` laid
+over the element's box. The source of the page does not change.
+
+```
+web view:
+    url = "https://www.salamlang.ir"
+    width = 100%
+    height = 70vh
+    load = (): state = "Loaded" end
+    error = (): state = "Could not load the page" end
+end
+```
+
+It is 300 by 150 when no size is set. It follows the layout, scrolling and
+clipping of the page, appears in `each` rows like any element, and is closed
+when its element leaves the page. A new `url` loads into the same view, so its
+history carries on, and Back goes back in that history before it reaches the
+page router.
+
+What `url` may be: `https://`, `http://` (Android refuses clear text traffic by
+default, so most `http` addresses fail), `data:text/html`, `about:blank`, or a
+file packaged with `--assets DIR` (`url = "help.html"` or `"asset:help.html"`).
+`file:`, `content:`, `intent:` and `javascript:` are refused.
+
+What a page inside it may do:
+
+- Run its own JavaScript and keep storage, like in a frame. With `sandbox` set,
+  scripts need `allow-scripts` and storage needs `allow-same-origin`; the other
+  `sandbox` words and `allow` are not read, and camera, microphone and location
+  are always refused.
+- Nothing of the app: there is no JavaScript bridge, no file or content access,
+  no mixed content and no third party cookies. App files are served only to the
+  app's own pages.
+- Open `mailto:`, `tel:`, `sms:` and `geo:` links in their apps, only after a
+  touch. Other schemes are dropped. New windows, downloads and file upload
+  buttons do nothing.
+
+The view is a native one above the page, so it moves a frame after the page
+while scrolling, and does not follow CSS transforms or rounded corners. A
+dialog, an open list, or a positioned box with a background drawn over it cuts
+it back or hides it. A drag that starts inside it scrolls the web page, not
+yours.
+
+On iOS and desktop there is no embedded browser yet: the element shows a
+placeholder with the address, and pressing it opens an `http` or `https`
+address in the system browser. The `INTERNET` permission is already part of
+every Android app Salam builds. The Android view is compiled into the app
+shell; it has not been run on a phone or an emulator yet.
+
+`examples/mobile/webview` is a small app that uses it.
+
 ## Home screen widgets
 
 A widget is declared in the project's `salam.toml` and filled by the program
@@ -626,6 +680,17 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   shortcuts of the icon (Android 7.1 and newer, and iOS), and
   `launcher.SetBadge` puts a number on it (iOS, with the notification
   permission).
+  `launcher.RequestReview` asks for a store rating on Android through Play's
+  in-app review, for apps that add the library: keep an `android/` folder next
+  to `salam.toml` and name it there.
+
+  ```toml
+  [plugin.android]
+  dependencies = ["com.google.android.play:review:2.0.2"]
+  ```
+
+  `launcher.HasReview` is false without it and on every other platform. Play
+  decides whether the dialog appears, and does not say if it did.
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).

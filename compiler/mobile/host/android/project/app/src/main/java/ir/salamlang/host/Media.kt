@@ -52,7 +52,7 @@ object Media {
         val a = Host.activity
         if (a != null) watch(a)
         handler.post {
-            background = !Host.resumed
+            background = !Pip.inSight()
             val p = Player(id, video)
             players[id] = p
             p.open(a, src)
@@ -121,15 +121,19 @@ object Media {
         }
         a.application.registerActivityLifecycleCallbacks(
             object : Application.ActivityLifecycleCallbacks {
-                override fun onActivityPaused(activity: Activity) = away(true)
+                override fun onActivityPaused(activity: Activity) {
+                    if (!Pip.floating(activity)) away(true)
+                }
 
                 override fun onActivityResumed(activity: Activity) = away(false)
 
                 override fun onActivityCreated(activity: Activity, state: Bundle?) {}
 
-                override fun onActivityStarted(activity: Activity) {}
+                override fun onActivityStarted(activity: Activity) {
+                    if (Pip.floating(activity)) away(false)
+                }
 
-                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivityStopped(activity: Activity) = away(true)
 
                 override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
 

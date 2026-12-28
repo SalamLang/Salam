@@ -305,6 +305,13 @@ The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
 manifests. There is no iOS half yet.
 [design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
 
+## Picture in picture
+
+`device.pip` is one API for Android and the web. On Android it moves the whole
+app into picture in picture (Android 8 or later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
+The manifest allows it only when the program uses the package. There is no iOS
+half yet, and it has not been tried on a phone.
+
 ## Home screen widgets
 
 A widget is declared in the project's `salam.toml` and filled by the program

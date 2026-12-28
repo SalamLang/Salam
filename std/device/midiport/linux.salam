@@ -18,6 +18,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     import env
     import gui.device
     import mem
+    import os
     import str
     import time
 end
@@ -56,6 +57,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _errno(): int:
         ret (__errno_location() as int*)[0]
+    end
+
+    func _is_seq(id: str): bool:
+        ret id.Includes(":S") or id.Includes(":V")
     end
 
     func _root(tail: str): str:
@@ -109,7 +114,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _refresh():
-        now := _scan()
+        mut now := _scan()
+        _seq_rows(now)
         if now != _raw_ports:
             _raw_ports = now
             _raw_flags |= 2
@@ -120,6 +126,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 end
                 i--
             end
+            _seq_prune()
         end
     end
 
@@ -260,6 +267,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _pump():
         _hotplug()
+        _seq_pump()
         mut i := _raw_files.Len() - 1
         until i >= 0:
             if not (_raw_files[i].id.StartsWith("in:") ? _hear(i) : _say(i)):
@@ -271,6 +279,15 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _os_supported(): bool:
         ret true
+    end
+
+    func _os_can_virtual(): bool:
+        path := env.Get("SALAM_MIDI") + "/dev/snd/seq"
+        ret os.Exists(path)
+    end
+
+    func _os_open_virtual(name: str, receives: bool): str:
+        ret _seq_open_virtual(name, receives)
     end
 
     func _os_request(_long: bool): int:
@@ -286,6 +303,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _raw_wait = 0
             _raw_ports = ""
             _raw_root = env.Get("SALAM_MIDI")
+            _seq_start()
             _refresh()
             _raw_flags |= 2
             _raw_watch = device.Watch(4, ():
@@ -308,6 +326,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         until _raw_files.Len() > 0:
             _drop(_raw_files.Len() - 1)
         end
+        _seq_end()
         if _raw_notify >= 0:
             close(_raw_notify)
             _raw_notify = -1
@@ -334,6 +353,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if _raw_watched:
             _hotplug()
         end
+        if _is_seq(id):
+            ret _seq_open(id)
+        end
         if _find(id) >= 0:
             ret true
         end
@@ -353,6 +375,13 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_close(id: str):
+        k := _seq_find(id)
+        if k >= 0:
+            _said := _seq_say(k)
+            kept := _raw_flags
+            _seq_drop(k)
+            _raw_flags = kept
+        end
         i := _find(id)
         if i >= 0:
             if not id.StartsWith("in:"):
@@ -365,7 +394,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_is_open(id: str): bool:
-        ret _find(id) >= 0
+        ret _find(id) >= 0 or _seq_find(id) >= 0
     end
 
     func _os_take(): Vector<Message>:
@@ -378,10 +407,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             f.ready.Clear()
             _raw_files.Set(i, f)
         end
+        _seq_collect(out)
         ret out
     end
 
     func _os_send(id: str, bytes: Vector<u8>): bool:
+        if _is_seq(id):
+            ret _seq_send(id, bytes)
+        end
         i := _find(id)
         if i < 0:
             ret false

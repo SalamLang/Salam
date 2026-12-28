@@ -219,6 +219,22 @@ become typed:
 4. Virtual `List` and `Table` (needs `gui.flow` scroll windowing).
 5. `Windows` theme pair and a same look check against the web output.
 
+### Cost of component uses
+
+The compiler expands a component at every place that uses it: each use gets its
+own variables, handlers, elements and class names. The cost of a page follows
+the number of uses in the expanded tree, not the number of component files. A
+component that uses the next one twice, ten levels deep, is compiled 1023
+times.
+
+- A row inside `each` is compiled once, however many rows the data has. Draw
+  repeated content with `each`.
+- A component without variables that change is cheaper, and in a minified web
+  build a large one with only plain parameters is compiled once.
+- A component that uses itself is compiled once.
+- A component with variables that change that is used more than 500 times in
+  one page gets the warning W177.
+
 ## 4. Accessibility
 
 ### What React and QML do

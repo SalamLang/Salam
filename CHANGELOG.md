@@ -535,6 +535,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.
+- `tools/salam/gen-style-table.salam` reproduces the committed style tables again; it dropped the alternative Persian spellings and the `open` state, and the build failed after running it.
+- `salam format` indents `catch` under its `try` inside a lambda argument; it was one level too deep.
 - A build for JavaScript, a web page included, no longer stops with E345: memory is collected there, so it is the warning W344. The message no longer speaks of a split where nothing is split, and names the call instead of a compiler temporary such as `__tmp150` (#6892).
 - A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).

@@ -559141,6 +559141,309 @@ end
 pub func FreeMatch(m &: Match):
 _free_params(m.params)
 end
+package sane
+import os.dl
+const _EOF := 5
+const _CHUNK := 65536
+mut _lib := null as void*
+mut _users := 0
+mut _handles := Vector {} as Vector<i64>
+func _ptr_size(): int:
+ret ((~(0 as usize)) as u64) > 0xFFFFFFFF as u64 ? 8 : 4
+end
+func _sym(name: str): void* throw:
+f := dl.Sym(_lib, name)
+if f == null:
+throw _fail("libsane is missing a function")
+end
+ret f
+end
+func _load() throw:
+if _lib != null:
+ret
+end
+names := ["libsane.so.1", "libsane.1.dylib", "libsane.dylib", "/opt/homebrew/lib/libsane.1.dylib"]
+each name in names:
+_lib = dl.Open(name)
+if _lib != null:
+ret
+end
+end
+throw Error.New(ErrorKind.Unavailable, "libsane is not installed").Wrap("sane")
+end
+@trusted "libsane writes into buffers allocated here"
+func _local_open(): Session throw:
+try _load()
+if _users == 0:
+init := (try _sym("sane_init")) as extern func (void*, void*) int
+version := mem.AllocateZeroed(4 as u64)
+defer mem.Free(version)
+try _check(init(version, null))
+end
+_users++
+ret Session { host = str.Clone(_LOCAL_HOST) }
+end
+@trusted "closes the handles libsane gave out"
+func _local_close(s &: Session):
+_drop(s.host)
+s.host = ""
+_users--
+if _users > 0 or _lib == null:
+ret
+end
+repeat _handles.Len() in i:
+_local_release(i + 1)
+end
+_handles.Clear()
+f := dl.Sym(_lib, "sane_exit")
+if f != null:
+stop := f as extern func ()
+stop()
+end
+end
+func _pointer(p: void*, i: int): void*:
+ret (p as void**)[i]
+end
+func _c_text(p: void*): str:
+if p == null or (p as u8*)[0] == 0:
+ret ""
+end
+ret str.Clone(p as str)
+end
+func _int_at_off(p: void*, off: int): int:
+ret (_at(p, off) as int*)[0]
+end
+@trusted "reads the device list libsane owns"
+func _local_devices(): Vector<Device> throw:
+ask := (try _sym("sane_get_devices")) as extern func (void*, int) int
+slot := mem.AllocateZeroed(_ptr_size() as u64)
+defer mem.Free(slot)
+try _check(ask(slot, 0))
+list := _pointer(slot, 0)
+mut out := Vector {} as Vector<Device>
+if list == null:
+ret out
+end
+mut i := 0
+until i < _MOST_ITEMS and _pointer(list, i) != null:
+d := _pointer(list, i)
+out.Push(
+Device {
+name = _c_text(_pointer(d, 0)),
+vendor = _c_text(_pointer(d, 1)),
+model = _c_text(_pointer(d, 2)),
+kind = _c_text(_pointer(d, 3))
+}
+)
+i++
+end
+ret out
+end
+func _handle(h: int): void* throw:
+if h < 1 or h > _handles.Len() or _handles.Get(h - 1) == 0 as i64:
+throw _fail("the scanner is not open")
+end
+ret _handles.Get(h - 1) as void*
+end
+@trusted "stores the handle libsane returns"
+func _local_device_open(name: str): int throw:
+open := (try _sym("sane_open")) as extern func (str, void*) int
+slot := mem.AllocateZeroed(_ptr_size() as u64)
+defer mem.Free(slot)
+try _check(open(name, slot))
+_handles.Push(_pointer(slot, 0) as i64)
+ret _handles.Len()
+end
+@trusted "closes one libsane handle once"
+func _local_release(h: int):
+if h < 1 or h > _handles.Len() or _handles.Get(h - 1) == 0 as i64:
+ret
+end
+f := dl.Sym(_lib, "sane_close")
+if f != null:
+close := f as extern func (void*)
+close(_handles.Get(h - 1) as void*)
+end
+_handles.Set(h - 1, 0 as i64)
+end
+@trusted "reads one option descriptor libsane owns"
+func _local_option(d: void*, index: int): Option:
+ptr := _ptr_size()
+ints := 3 * ptr
+mut o := Option {
+index = index,
+name = _c_text(_pointer(d, 0)),
+title = _c_text(_pointer(d, 1)),
+description = _c_text(_pointer(d, 2)),
+kind = _int_at_off(d, ints),
+unit = _int_at_off(d, ints + 4),
+size = _int_at_off(d, ints + 8),
+caps = _int_at_off(d, ints + 12),
+constraint = _int_at_off(d, ints + 16)
+}
+union_at := (ints + 20 + ptr - 1) / ptr * ptr
+data := (_at(d, union_at) as void**)[0]
+if data == null:
+ret o
+end
+if o.constraint == ConstraintRange:
+repeat 3 in k:
+o.numbers.Push(_int_at_off(data, k * 4))
+end
+else o.constraint == ConstraintIntList:
+n := _int_at_off(data, 0)
+if n > 0 and n <= _MOST_ITEMS:
+repeat n in k:
+o.numbers.Push(_int_at_off(data, (k + 1) * 4))
+end
+end
+else o.constraint == ConstraintStringList:
+mut i := 0
+until i < _MOST_ITEMS and _pointer(data, i) != null:
+o.choices.Push(_c_text(_pointer(data, i)))
+i++
+end
+end
+ret o
+end
+@trusted "libsane owns the descriptors"
+func _local_options(h: int): Vector<Option> throw:
+handle := try _handle(h)
+describe := (try _sym("sane_get_option_descriptor")) as extern func (void*, int) void* mut out := Vector {} as Vector<Option>
+mut i := 0
+until i < _MOST_ITEMS:
+d := describe(handle, i)
+if d == null:
+break
+end
+out.Push(_local_option(d, i))
+i++
+end
+ret out
+end
+@trusted "asks libsane to work out the options again"
+func _reload(handle: void*):
+f := dl.Sym(_lib, "sane_get_option_descriptor")
+if f == null:
+ret
+end
+describe := f as extern func (void*, int) void* mut i := 0
+until i < _MOST_ITEMS and describe(handle, i) != null:
+i++
+end
+end
+@trusted "the value buffer is as large as the option asks"
+func _local_control(h: int, opt: Option, action: int, words: Vector<int>, text: str, out_words &: Vector<int>, out_text &: str): int throw:
+handle := try _handle(h)
+control := (try _sym("sane_control_option")) as extern func (void*, int, int, void*, void*) int
+is_text := opt.kind == TypeString
+mut size := opt.size > words.Len() * 4 ? opt.size : words.Len() * 4
+if size < 4:
+size = 4
+end
+if size > _MOST_TEXT:
+throw _fail("the option is too large")
+end
+value := mem.AllocateZeroed((size + 1) as u64)
+defer mem.Free(value)
+if is_text:
+bytes := value as u8*
+repeat text.Len() in i:
+if i < opt.size:
+bytes[i] = text[i] as u8
+end
+end
+else:
+numbers := value as int*
+repeat words.Len() in i:
+numbers[i] = words.Get(i)
+end
+end
+info := mem.AllocateZeroed(4 as u64)
+defer mem.Free(info)
+try _check(control(handle, opt.index, action, value, info))
+if (_int_at_off(info, 0) & 2) != 0:
+_reload(handle)
+end
+if is_text:
+out_text = _c_text(value)
+else:
+numbers := value as int*
+repeat opt.size / 4 in i:
+out_words.Push(numbers[i])
+end
+end
+ret _int_at_off(info, 0)
+end
+@trusted "libsane fills six integers"
+func _local_parameters(h: int): Parameters throw:
+handle := try _handle(h)
+ask := (try _sym("sane_get_parameters")) as extern func (void*, void*) int
+block := mem.AllocateZeroed(24 as u64)
+defer mem.Free(block)
+try _check(ask(handle, block))
+ret Parameters {
+format = _int_at_off(block, 0),
+last_frame = _int_at_off(block, 4) != 0,
+bytes_per_line = _int_at_off(block, 8),
+pixels_per_line = _int_at_off(block, 12),
+lines = _int_at_off(block, 16),
+depth = _int_at_off(block, 20)
+}
+end
+@trusted "libsane writes at most the size given"
+func _local_read(handle: void*, raw &: compress.ByteBuf) throw:
+read := (try _sym("sane_read")) as extern func (void*, void*, int, void*) int
+chunk := mem.Allocate(_CHUNK as u64)
+defer mem.Free(chunk)
+length := mem.AllocateZeroed(4 as u64)
+defer mem.Free(length)
+mut idle := 0
+until true:
+status := read(handle, chunk, _CHUNK, length)
+n := _int_at_off(length, 0)
+if status == _EOF:
+break
+end
+try _check(status)
+if n < 0 or n > _CHUNK or raw.len + n > _MOST_BYTES:
+throw _fail("the scanner sent too much data")
+end
+if n == 0:
+idle++
+if idle > 100000:
+throw _fail("the scanner stopped sending")
+end
+continue
+end
+idle = 0
+compress.BufPushBytes(raw, chunk, n)
+end
+end
+func _local_stop(handle: void*):
+f := dl.Sym(_lib, "sane_cancel")
+if f != null:
+cancel := f as extern func (void*)
+cancel(handle)
+end
+end
+@trusted "starts one frame and reads it to the end"
+func _local_grab(h: int, p &: Parameters, raw &: compress.ByteBuf): bool throw:
+handle := try _handle(h)
+start := (try _sym("sane_start")) as extern func (void*) int
+try _check(start(handle))
+try:
+p = try _local_parameters(h)
+try _local_read(handle, raw)
+catch e:
+_local_stop(handle)
+throw e
+end
+if p.last_frame:
+_local_stop(handle)
+end
+ret p.depth == 16
+end
 @en "net/sane"
 @fa "اسکنر ساین"
 package sane
@@ -559183,6 +559486,7 @@ pub const ConstraintIntList := 2
 @fa "محدودیت فهرست رشته"
 pub const ConstraintStringList := 3
 const _VERSION := 16777219
+const _LOCAL_HOST := "libsane"
 const _CALL_INIT := 0
 const _CALL_DEVICES := 1
 const _CALL_OPEN := 2
@@ -559325,6 +559629,9 @@ end
 end
 func _at(p: void*, off: int): void*:
 ret ((p as i64) + (off as i64)) as void*
+end
+func _is_local(s: Session): bool:
+ret not tcp.ConnOk(s.conn) and s.host == _LOCAL_HOST
 end
 func _status_text(status: int): str:
 if status == 1: ret "the operation is not supported" end
@@ -559475,6 +559782,12 @@ end
 ret o
 end
 func _control(s: Session, h: int, opt: Option, action: int, words: Vector<int>, text: str, out_words &: Vector<int>, out_text &: str): int throw:
+if _is_local(s):
+if opt.kind == TypeString and action == _ACTION_SET and text.Len() + 1 > opt.size:
+throw Error.New(ErrorKind.InvalidArgument, "the text is longer than the option allows").Wrap("sane")
+end
+ret try _local_control(h, opt, action, words, text, out_words, out_text)
+end
 mut b := compress.NewByteBuf()
 is_text := opt.kind == TypeString
 size := is_text ? opt.size : words.Len() * 4
@@ -559637,9 +559950,18 @@ throw e
 end
 ret s
 end
+@en "OpenLocal"
+@fa "نشست محلی"
+pub func OpenLocal(): Session throw:
+ret try _local_open()
+end
 @en "Close"
 @fa "بستن"
 pub func Close(s &: Session):
+if _is_local(s):
+_local_close(s)
+ret
+end
 if tcp.ConnOk(s.conn):
 mut b := compress.NewByteBuf()
 _put_word(b, _CALL_EXIT)
@@ -559668,6 +559990,9 @@ end
 @en "Devices"
 @fa "دستگاه‌ها"
 pub func Devices(s: Session): Vector<Device> throw:
+if _is_local(s):
+ret try _local_devices()
+end
 mut b := compress.NewByteBuf()
 _put_word(b, _CALL_DEVICES)
 try _ask(s, b)
@@ -559698,6 +560023,9 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(s: Session, name: str): int throw:
+if _is_local(s):
+ret try _local_device_open(name)
+end
 mut b := compress.NewByteBuf()
 _put_word(b, _CALL_OPEN)
 _put_text(b, name)
@@ -559716,6 +560044,10 @@ end
 @en "Release"
 @fa "رها کردن"
 pub func Release(s: Session, handle: int) throw:
+if _is_local(s):
+_local_release(handle)
+ret
+end
 try _simple(s, _CALL_CLOSE, handle)
 _w := try _word(s.conn)
 end
@@ -559731,6 +560063,9 @@ end
 @en "Options"
 @fa "گزینه‌ها"
 pub func Options(s: Session, handle: int): Vector<Option> throw:
+if _is_local(s):
+ret try _local_options(handle)
+end
 try _simple(s, _CALL_OPTIONS, handle)
 n := try _count(s.conn, _MOST_ITEMS)
 mut out := Vector {} as Vector<Option>
@@ -559827,6 +560162,9 @@ end
 @en "GetParameters"
 @fa "گرفتن پارامترها"
 pub func GetParameters(s: Session, handle: int): Parameters throw:
+if _is_local(s):
+ret try _local_parameters(handle)
+end
 try _simple(s, _CALL_PARAMETERS, handle)
 code := try _word(s.conn)
 mut p := Parameters {}
@@ -559854,14 +560192,18 @@ mut guard := 0
 try:
 until not done and guard < 4:
 guard++
-p := try GetParameters(s, handle)
+mut p := try GetParameters(s, handle)
 if p.pixels_per_line <= 0 or p.depth < 1 or p.depth > 16 or p.format < 0 or p.format > 4:
 throw _fail("the scanner sent odd image parameters")
 end
 mut raw := compress.NewByteBuf()
 mut swap := false
 try:
+if _is_local(s):
+swap = try _local_grab(handle, p, raw)
+else:
 swap = try _grab(s, handle, p, raw)
+end
 catch e:
 compress.BufFree(raw)
 throw e

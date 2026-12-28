@@ -1,0 +1,248 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package agenda
+
+import encoding.ical
+import encoding.uuid
+import os
+import str
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_access(): int:
+        ret 1
+    end
+
+    func _os_request(): bool:
+        ret true
+    end
+
+    func _dir(): str:
+        base := os.Env("XDG_DATA_HOME")
+        if base.Len() > 0:
+            ret base + "/salam-agenda"
+        end
+        ret os.Env("HOME") + "/.local/share/salam-agenda"
+    end
+
+    func _name_ok(source: str): bool:
+        ret source.Len() > 0 and not str.Contains(source, "/") and not str.StartsWith(source, ".")
+    end
+
+    func _path(source: str): str:
+        ret _dir() + "/" + source + ".ics"
+    end
+
+    func _names(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        each name in os.ListDir(_dir()):
+            if str.EndsWith(name, ".ics") and not str.StartsWith(name, "."):
+                mut at := out.Len()
+                out.Push(str.Clone(name.Substr(0, name.Len() - 4)))
+                until at > 0 and str.Compare(out.Get(at), out.Get(at - 1)) < 0:
+                    held := out.Get(at)
+                    out.Set(at, out.Get(at - 1))
+                    out.Set(at - 1, held)
+                    at--
+                end
+            end
+        end
+        ret out
+    end
+
+    func _load(source: str): ical.Calendar throw:
+        file := _path(source)
+        if not os.Exists(file):
+            ret ical.Calendar {}
+        end
+        ret try ical.Parse(os.ReadFile(file))
+    end
+
+    func _store(source: str, cal &: ical.Calendar) throw:
+        _made := os.MkdirAll(_dir())
+        scratch := _dir() + "/." + source + ".new"
+        if os.WriteFile(scratch, ical.Format(cal)) < 0 or os.Move(scratch, _path(source)) != 0:
+            throw Error.New(ErrorKind.Other, "cannot write " + _path(source)).OwnMessage().Wrap("agenda")
+        end
+    end
+
+    func _times(list: Vector<ical.Time>): Vector<ical.Time>:
+        mut out := Vector {} as Vector<ical.Time>
+        each t in list:
+            out.Push(_moved(t, ical.ToUnix(t)))
+        end
+        ret out
+    end
+
+    func _copy(e: ical.Event): ical.Event:
+        ret ical.Event {
+            uid = str.Clone(e.uid),
+            summary = str.Clone(e.summary),
+            description = str.Clone(e.description),
+            location = str.Clone(e.location),
+            url = str.Clone(e.url),
+            status = str.Clone(e.status),
+            rrule = str.Clone(e.rrule),
+            exdates = _times(e.exdates),
+            rdates = _times(e.rdates),
+            start = _moved(e.start, ical.ToUnix(e.start)),
+            finish = _moved(e.finish, ical.ToUnix(e.finish)),
+            alarm_minutes = e.alarm_minutes
+        }
+    end
+
+    func _os_sources(): Vector<Source> throw:
+        mut out := Vector {} as Vector<Source>
+        each name in _names():
+            out.Push(Source { id = name, name = name, writable = true })
+        end
+        if out.Len() == 0:
+            out.Push(Source { id = "default", name = "default", writable = true })
+        end
+        ret out
+    end
+
+    func _overlapping(e: ical.Event, first: i64, last: ical.Time, limit: int, out &: Vector<ical.Event>) throw:
+        length := _length(e)
+        mut lower := ical.FromUnix(first - length)
+        lower.utc = true
+        starts := try ical.Occurrences(e, lower, last, limit)
+        each at in starts:
+            if try ical.Instant(at) + length <= first:
+                continue
+            end
+            mut one := _copy(e)
+            one.start = _moved(at, ical.ToUnix(at))
+            one.finish = _moved(at, ical.ToUnix(at) + length)
+            out.Push(one)
+        end
+    end
+
+    func _os_events(first: ical.Time, last: ical.Time, source: str, limit: int): Vector<ical.Event> throw:
+        mut found := Vector {} as Vector<ical.Event>
+        begin := try ical.Instant(first)
+        each name in _names():
+            if source != "" and not str.Equals(source, name):
+                continue
+            end
+            mut cal := try _load(name)
+            each e in cal.events:
+                try _overlapping(e, begin, last, limit, found)
+            end
+            ical.Free(cal)
+        end
+        mut at := Vector {} as Vector<i64>
+        each e in found:
+            at.Push(try ical.Instant(e.start))
+        end
+        mut out := Vector {} as Vector<ical.Event>
+        mut taken := Vector {} as Vector<bool>
+        repeat found.Len():
+            taken.Push(false)
+        end
+        until out.Len() < limit and out.Len() < found.Len():
+            mut best := -1
+            repeat found.Len() in i:
+                if not taken.Get(i) and (best < 0 or at.Get(i) < at.Get(best)):
+                    best = i
+                end
+            end
+            taken.Set(best, true)
+            out.Push(found.Get(best))
+        end
+        ret out
+    end
+
+    func _find(cal: ical.Calendar, uid: str): int:
+        each i, e in cal.events:
+            if str.Equals(e.uid, uid):
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _holder(uid: str): str throw:
+        each name in _names():
+            mut cal := try _load(name)
+            at := _find(cal, uid)
+            ical.Free(cal)
+            if at >= 0:
+                ret name
+            end
+        end
+        ret ""
+    end
+
+    func _fresh(event: ical.Event, uid: str): ical.Event:
+        mut one := _copy(event)
+        one.uid = str.Clone(uid)
+        if not one.finish.IsSet():
+            one.finish = _moved(one.start, ical.ToUnix(one.start) + _length(event))
+        end
+        ret one
+    end
+
+    func _os_save(event: ical.Event, source: str): str throw:
+        editing := not str.Equals(event.uid, "")
+        mut name := str.Clone(source)
+        if editing:
+            name = try _holder(event.uid)
+        end
+        if editing and name == "":
+            throw Error.New(ErrorKind.Other, "no event has this uid").Wrap("agenda")
+        end
+        if name == "":
+            name = "default"
+        end
+        if not _name_ok(name):
+            throw Error.New(ErrorKind.Other, "a source name has no / and does not start with a dot").Wrap("agenda")
+        end
+        uid := editing ? str.Clone(event.uid) : uuid.String(uuid.NewV4())
+        mut cal := try _load(name)
+        if editing:
+            at := _find(cal, uid)
+            if cal.events.Get(at).rrule != "":
+                ical.Free(cal)
+                throw Error.New(ErrorKind.Other, "a repeating event cannot be edited yet").Wrap("agenda")
+            end
+            cal.events.Set(at, _fresh(event, uid))
+        else:
+            cal.events.Push(_fresh(event, uid))
+        end
+        try _store(name, cal)
+        ical.Free(cal)
+        ret uid
+    end
+
+    func _os_delete(uid: str) throw:
+        name := try _holder(uid)
+        if name == "":
+            throw Error.New(ErrorKind.Other, "no event has this uid").Wrap("agenda")
+        end
+        mut cal := try _load(name)
+        mut rest := Vector {} as Vector<ical.Event>
+        each e in cal.events:
+            if not str.Equals(e.uid, uid):
+                rest.Push(e)
+            end
+        end
+        cal.events = rest
+        try _store(name, cal)
+        ical.Free(cal)
+    end
+end

@@ -153,6 +153,72 @@ import g2 "github.com/owner/greet/v2"
 the real project path by asking GitLab (or Git) for the longest path that
 exists, so a subgroup is not mistaken for a folder.
 
+## npm packages
+
+A program can use any npm package directly. There is no binding file and no
+declaration to write:
+
+```salam fragment
+import js
+import "npm:lodash"
+import dayjs "npm:dayjs@^1"
+
+func main:
+    println lodash.chunk([1, 2, 3, 4], 2)
+    println dayjs("2026-01-02").format("DD/MM/YYYY")
+end
+```
+
+`salam add npm:dayjs` installs a package into the project's `node_modules`
+with npm, `salam remove npm:dayjs` takes it out, and `package.json` records
+it as in any npm project. Set `SALAM_NPM` to use another installer.
+CommonJS and ES module packages both work.
+
+`import "npm:name"` binds the package to its own name (`lodash`, or `core`
+for `@babel/core`); write `import other "npm:name"` to choose one. A name is
+`js.Value`, and every member, call, index and assignment on it is passed to
+JavaScript:
+
+| You write                  | What happens                               |
+| -------------------------- | ------------------------------------------ |
+| `pkg.member`, `pkg[0]`     | read a property                            |
+| `pkg.member = v`           | write a property                           |
+| `pkg.call(a, b)`, `pkg(a)` | call a method or a function                |
+| `pkg.Class.New(a)`         | `new pkg.Class(a)`                         |
+| `each x in value:`         | walk an array                              |
+| `(x: js.Value): ... end`   | pass a Salam closure as a callback         |
+
+Turn a result into a Salam value with `.Int()`, `.Float()`, `.Bool()`,
+`.Str()` or `.Json()`, and build JavaScript values with `js.Of`, `js.Array`,
+`js.Object` and `js.Parse`.
+
+A JavaScript exception stops the program. Use `try pkg.TryCall("name", args)`
+to catch one, and `.Await()` or `try value.TryAwait()` for promises.
+`.Then(body)` waits for the promise and then runs `body`. `js.Run()` keeps a
+server or timer program alive until `js.Stop()` or until nothing is left to
+run. In `--platform=js` builds Node's own event loop does this and
+`js.Stop()` has no effect.
+
+In Persian source the package is `واردسازی جاوااسکریپت` and the methods have
+Persian names (`منتظر ماندن`, `عدد صحیح`, `به رشته`, `جدید`). Names that
+belong to the npm package keep their JavaScript spelling.
+
+### Where it runs
+
+| Build                                 | How packages are used                                         |
+| ------------------------------------- | ------------------------------------------------------------- |
+| `salam run`, `salam build` (native)   | the program talks to a Node.js process it starts              |
+| `--platform=js`                       | the output calls `require` directly                           |
+| `--platform=web` (`page:` programs)   | esbuild or bun bundles the packages into the page script      |
+
+A native program needs Node.js installed where it runs (`SALAM_NODE` names
+the binary, `SALAM_NODE_ROOT` adds a folder to search for `node_modules`),
+and each call crosses a process boundary, so avoid calls in hot loops. In a
+native program a callback cannot await a promise, and packages cannot read the
+program's standard input. Web builds look for esbuild in `node_modules`, then
+`esbuild` and `bun` on `PATH`; `SALAM_BUNDLER` overrides it. A package that
+needs Node.js built-ins cannot run in a browser.
+
 ## Commands
 
 | Command                                 | What it does                                                                                |

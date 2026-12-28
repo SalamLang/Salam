@@ -275,11 +275,18 @@ object Web {
 
     /* Web and inline pages stay in the view. Mail, phone, message and map links open their own
      * app, only after a touch. Everything else, intent: and file: included, is dropped. */
-    private fun leaves(f: Frame, url: String): Boolean {
+    private fun leaves(f: Frame, url: String, main: Boolean): Boolean {
         return when (Uri.parse(url).scheme?.lowercase()) {
             "http", "https" -> {
-                if (!url.startsWith(APP_FILES)) f.local = false
-                false
+                when {
+                    /* A page from the web may not go to an app file. */
+                    url.startsWith(APP_FILES) -> !f.local
+                    /* A frame inside an app page does not change whose page it is. */
+                    else -> {
+                        if (main) f.local = false
+                        false
+                    }
+                }
             }
             "about", "data", "blob" -> false
             "mailto", "tel", "sms", "geo" -> {
@@ -301,7 +308,12 @@ object Web {
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     private fun client(f: Frame, number: Int): WebViewClient = object : WebViewClient() {
-        override fun shouldOverrideUrlLoading(v: WebView, url: String): Boolean = leaves(f, url)
+        /* Only reached before API 24, which does not say which frame is moving. */
+        override fun shouldOverrideUrlLoading(v: WebView, url: String): Boolean = leaves(f, url, true)
+
+        @TargetApi(24)
+        override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean =
+            leaves(f, request.url.toString(), request.isForMainFrame)
 
         override fun shouldInterceptRequest(v: WebView, url: String): WebResourceResponse? {
             if (!url.startsWith(APP_FILES)) return null

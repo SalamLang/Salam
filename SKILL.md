@@ -2959,7 +2959,8 @@ in code with `page.route.GoTo(path)`, `Redirect`, `Back`, `Forward`; read
 File errors: E280 same route twice, E281 `[id]` without that parameter, E284
 bad filename. Page project layout: `components/` holds the `pub` components
 (every `.salam` file in it, recursively, imports its `pub components` by name,
-no `include`), `pages/` holds the routes, and everything else is included
+no `include`; an `animation` there is read too, even in a file with no
+component), `pages/` holds the routes, and everything else is included
 explicitly, in one of two ways. A component file elsewhere needs the line
 `include = "ui/price_card.salam"` inside the `page:` block or a component
 body (Persian `بگنجان`; the path is relative to that file). Functions come from a top-level

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A `tilt` style property (`شیب`) turns an element in 3D around its x and y axes with perspective, in web pages and native builds alike: `tilt = 10, -5` or `tilt = 10, -5, 600` for the viewing distance in pixels. It can be animated and used with `transition`; clicks follow the turned shape. `gui.paint` has `Projection`, `Tilting` and `Canvas.BeginProjection` for the same drawing by hand. Closes #6871.
 - Native pages (desktop, Android and iOS) open the system file chooser for `input: type = "file"`, which did nothing before, and run `change` (or `cancel`) as web pages do. In every build `files.EventFiles()` (`پرونده های رویداد`) of `device.files` returns the chosen files with their path, name, type and size. Checked with a headless window and in the browser; the chooser itself was not opened on a desktop session or a phone. Part of #6941.
 - On Linux desktops a scheduled notification of `gui.device` now also appears if the program has closed by then, through a small shell process left to wait for it; `CancelNotification` works from a later run too. `NotificationsOutliveApp` says whether the platform does this (also true on Android and iOS). It does not survive a restart or logout, and Windows and macOS still show it only while the program runs. Checked on Linux with a stand-in notification command. Part of #5664.
 - `gui.device` can keep one copy of a program: `SingleInstance` returns false when another copy is already running, after handing it the link this one was started with, which arrives through `OnOpenURL`. It works on Linux desktops with a session bus and on phones; elsewhere `HasSingleInstance` is false and every copy runs. Part of #5664.
@@ -534,6 +535,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - From review: ONNX `Conv` with dilations refuses a kernel that would be too large and no longer gives NaN for an infinite input, a dilated or `ceil_mode` `MaxPool` keeps `-inf`, an import or include that fails no longer brings the unused `mut` error E069, and `net.webrtc.peer` `ReadVideo` no longer copies the whole queue on every call.
+- `salam check` and `salam build` use less memory on large programs: the ownership summaries keep the parent of each syntax node in a flat table in place of a hash map. Diagnostics do not change. Fixes the memory regression in #6940.
 - Native builds order `layer` across the whole page, as browsers do: an element with a layer is painted and clicked above the content that follows its parent, so a dropdown or a popover can float. Before, `layer` only ordered siblings. Part of #6872.
 - A `try:` block with `catch e:` parses inside a lambda argument; the call with `try` on the line above took the `catch` as its own default value and the build stopped with E400 (#6946).
 - `salam check --target=<triple>` on a page file checks it as a native build for that system, so errors in code compiled only there are reported; before, the target was ignored and the page was checked as a web page (#6928).

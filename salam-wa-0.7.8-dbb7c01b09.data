@@ -9933,6 +9933,144 @@ s.Free()
 ret out
 end
 package nn
+import matrix
+import ai.tensor
+@en "BatchIter"
+@fa "پیمایشگر دسته"
+pub struct BatchIter:
+@en "x"
+@fa "ویژگی‌ها"
+pub x: matrix.Matrix = matrix.Matrix {}
+@en "y"
+@fa "برچسب‌ها"
+pub y: matrix.Matrix = matrix.Matrix {}
+@en "batch"
+@fa "اندازه دسته"
+pub batch: int = 32
+@en "shuffle"
+@fa "درهم‌ریزی"
+pub shuffle: bool = true
+@en "seed"
+@fa "بذر"
+pub seed: i64 = 0
+@en "order"
+@fa "ترتیب"
+pub order: Vector<int> = Vector {}
+@en "pos"
+@fa "جایگاه"
+pub pos: int = 0
+@en "Reset"
+@fa "بازنشانی"
+pub func Reset(epoch: i64):
+n := this.x.rows
+this.order.Clear()
+repeat n in i: this.order.Push(i) end
+if this.shuffle:
+mut g := matrix.NewRng(this.seed + epoch)
+mut i := n - 1
+until i > 0:
+j := (g.next_float() * ((i + 1) as f64)) as int
+t := this.order.Get(i)
+this.order.Set(i, this.order.Get(j))
+this.order.Set(j, t)
+i--
+end
+end
+this.pos = 0
+end
+@en "Next"
+@fa "بعدی"
+pub func Next(x_out &: matrix.Matrix, y_out &: matrix.Matrix): bool:
+n := this.order.Len()
+if this.pos >= n: ret false end
+mut cnt := this.batch
+if this.pos + cnt > n: cnt = n - this.pos end
+matrix.Free(x_out)
+matrix.Free(y_out)
+x_out = matrix.Zeros(cnt, this.x.cols)
+y_out = matrix.Zeros(cnt, this.y.cols)
+repeat cnt in i:
+src := this.order.Get(this.pos + i)
+repeat this.x.cols in j: x_out.Set(i, j, this.x.at(src, j)) end
+repeat this.y.cols in j: y_out.Set(i, j, this.y.at(src, j)) end
+end
+this.pos += cnt
+ret true
+end
+@en "NextTensor"
+@fa "بعدی تانسور"
+pub func NextTensor(x_out &: tensor.Tensor, labels_out &: Vector<int>): bool:
+n := this.order.Len()
+if this.pos >= n: ret false end
+mut cnt := this.batch
+if this.pos + cnt > n: cnt = n - this.pos end
+x_out.Free()
+x_out = tensor.Zeros2(cnt, this.x.cols)
+labels_out.Clear()
+p := x_out.data.data
+repeat cnt in i:
+src := this.order.Get(this.pos + i)
+repeat this.x.cols in j: p[i * this.x.cols + j] = this.x.at(src, j) as f32 end
+labels_out.Push(this.y.at(src, 0) as int)
+end
+this.pos += cnt
+ret true
+end
+@en "BatchesPerEpoch"
+@fa "شمار دسته در دور"
+pub func BatchesPerEpoch(): int:
+n := this.x.rows
+if this.batch <= 0: ret 0 end
+ret (n + this.batch - 1) / this.batch
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(): this.order.Free() end
+end
+@en "MatrixDataset"
+@fa "مجموعه‌داده ماتریسی"
+pub struct MatrixDataset:
+@en "x"
+@fa "ویژگی‌ها"
+pub x: matrix.Matrix = matrix.Matrix {}
+@en "y"
+@fa "برچسب‌ها"
+pub y: matrix.Matrix = matrix.Matrix {}
+@en "Len"
+@fa "طول"
+pub func Len(): int: ret this.x.rows end
+@en "Batches"
+@fa "دسته‌ها"
+pub func Batches(batch: int, shuffle: bool, seed: i64): BatchIter:
+mut it := BatchIter {}
+it.x = this.x
+it.y = this.y
+it.batch = batch
+it.shuffle = shuffle
+it.seed = seed
+it.Reset(0)
+ret it
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+matrix.Free(this.x)
+matrix.Free(this.y)
+end
+end
+@en "XTensor"
+@fa "تانسور ویژگی"
+pub func XTensor(x &: matrix.Matrix): tensor.Tensor:
+ret tensor.FromMatrix(x)
+end
+@en "YLabels"
+@fa "برچسب‌ها"
+pub func YLabels(y &: matrix.Matrix): Vector<int>:
+mut out := Vector {} as Vector<int>
+repeat y.rows in i: out.Push(y.at(i, 0) as int) end
+ret out
+end
+package nn
 import ai.autograd
 import mem
 import math
@@ -9987,6 +10125,154 @@ end
 end
 end
 ret t
+end
+package nn
+import filepath
+import image
+import os
+import str
+import ai.tensor
+inline pure func _sbp(s: str): i8*: ret (s as void*) as i8* end
+inline pure func _sub(bp: i8*, i: int): int:
+mut v := bp[i] as int
+if v < 0: v += 256 end
+ret v
+end
+func _str_less(a: str, b: str): bool:
+na := str.Len(a)
+nb := str.Len(b)
+pa := _sbp(a)
+pb := _sbp(b)
+mut i := 0
+until i < na and i < nb:
+ca := _sub(pa, i)
+cb := _sub(pb, i)
+if ca != cb: ret ca < cb end
+i++
+end
+ret na < nb
+end
+func _sort_names(v &: Vector<str>):
+n := v.Len()
+mut i := 1
+until i < n:
+key := v.Get(i)
+mut j := i - 1
+until j >= 0 and _str_less(key, v.Get(j)):
+v.Set(j + 1, v.Get(j))
+j--
+end
+v.Set(j + 1, key)
+i++
+end
+end
+func _listing(dir: str): Vector<str>:
+mut raw := os.ListDir(dir)
+mut out := Vector {} as Vector<str>
+repeat raw.Len() in i:
+e := raw.Get(i)
+if str.Equals(e, ".") or str.Equals(e, ".."): continue end
+if os.Exists(e) and str.StartsWith(e, dir):
+out.Push(e)
+else:
+out.Push(filepath.Join(dir, e))
+end
+end
+raw.Free()
+_sort_names(out)
+ret out
+end
+func _base_name(path: str): str:
+n := str.Len(path)
+bp := _sbp(path)
+mut i := n - 1
+until i >= 0 and _sub(bp, i) != 47 and _sub(bp, i) != 92: i-- end
+ret str.Substr(path, i + 1, n - i - 1)
+end
+func _pack(img: image.Image, p: f32*, s: int, c: int, h: int, w: int):
+inv := (1.0 / 255.0) as f32
+repeat h in y:
+repeat w in x:
+px := image.GetPixel(img, x, y)
+r := (px.r as int) as f32
+g := (px.g as int) as f32
+b := (px.b as int) as f32
+base := s * c * h * w
+if c == 1:
+lum := (0.299 as f32) * r + (0.587 as f32) * g + (0.114 as f32) * b
+p[base + y * w + x] = lum * inv
+else:
+p[base + y * w + x] = r * inv
+p[base + h * w + y * w + x] = g * inv
+p[base + 2 * h * w + y * w + x] = b * inv
+end
+end
+end
+end
+@en "LoadImageFolder"
+@fa "بارگذاری پوشه تصویر"
+pub func LoadImageFolder(
+root: str,
+width: int,
+height: int,
+gray: bool,
+x &: tensor.Tensor,
+labels &: Vector<int>,
+classes &: Vector<str>
+): bool:
+labels.Clear()
+classes.Clear()
+if width <= 0 or height <= 0 or os.IsDir(root) == false: ret false end
+mut dirs := _listing(root)
+mut files := Vector {} as Vector<str>
+mut file_class := Vector {} as Vector<int>
+repeat dirs.Len() in d:
+dpath := dirs.Get(d)
+if os.IsDir(dpath) == false: continue end
+cls := classes.Len()
+classes.Push(_base_name(dpath))
+mut inner := _listing(dpath)
+repeat inner.Len() in f:
+if os.IsDir(inner.Get(f)) == false:
+files.Push(inner.Get(f))
+file_class.Push(cls)
+end
+end
+inner.Free()
+end
+dirs.Free()
+mut c := 3
+if gray: c = 1 end
+mut imgs := Vector {} as Vector<image.Image>
+repeat files.Len() in f:
+mut ok := false
+mut img := image.Open(files.Get(f), ok)
+if ok and img.width > 0 and img.height > 0:
+sized := image.ResizeNearestNeighbor(img, width, height)
+image.Free(img)
+imgs.Push(sized)
+labels.Push(file_class.Get(f))
+else:
+image.Free(img)
+end
+end
+files.Free()
+file_class.Free()
+n := imgs.Len()
+x.Free()
+if n == 0:
+imgs.Free()
+ret false
+end
+x = tensor.Zeros4(n, c, height, width)
+p := x.data.data
+repeat n in s:
+mut img := imgs.Get(s)
+_pack(img, p, s, c, height, width)
+image.Free(img)
+end
+imgs.Free()
+ret true
 end
 package nn
 import math
@@ -16876,47 +17162,14 @@ if c > 8: ret 8 end
 ret c
 end
 package tensor
-import math
-const _RNG_MULT := 2685821657736338717 as u64
-const _RNG_ODD := 1442695040888963407 as u64
+import rand
 @en "Rng"
 @fa "مولد تصادفی"
-pub struct Rng:
-@en "s"
-@fa "حالت داخلی"
-pub s: u64 = 0
-@en "NextBits"
-@fa "بیت بعدی"
-pub func NextBits(): u64:
-mut x := this.s
-x ^= (x >> 12)
-x ^= (x << 25)
-x ^= (x >> 27)
-this.s = x
-ret x * _RNG_MULT
-end
-@en "NextFloat"
-@fa "اعشاری بعدی"
-pub func NextFloat(): f64:
-v := this.NextBits() >> 11
-ret (v as f64) / 9007199254740992.0
-end
-@en "NextNormal"
-@fa "نرمال بعدی"
-pub func NextNormal(): f64:
-mut u := this.NextFloat()
-if u <= 0.0: u = 1.0e-15 end
-v := this.NextFloat()
-ret math.Sqrt(-(2.0 * math.Log(u))) * math.Cos(6.283185307179586 * v)
-end
-end
+pub type Rng = rand.Rng
 @en "NewRng"
 @fa "مولد تصادفی جدید"
 pub func NewRng(seed: i64): Rng:
-mut g := Rng {}
-g.s = (seed as u64) + _RNG_ODD
-if g.s == 0: g.s = _RNG_ODD end
-ret g
+ret rand.NewRng(seed)
 end
 @en "DeriveSeed"
 @fa "بذر مشتق"
@@ -100711,142 +100964,24 @@ throw e.WithPath(path)
 end
 end
 package data
+import ai.nn
 import matrix
 import ai.tensor
 @en "BatchIter"
 @fa "پیمایشگر دسته"
-pub struct BatchIter:
-@en "x"
-@fa "ویژگی‌ها"
-pub x: matrix.Matrix = matrix.Matrix {}
-@en "y"
-@fa "برچسب‌ها"
-pub y: matrix.Matrix = matrix.Matrix {}
-@en "batch"
-@fa "اندازه دسته"
-pub batch: int = 32
-@en "shuffle"
-@fa "درهم‌ریزی"
-pub shuffle: bool = true
-@en "seed"
-@fa "بذر"
-pub seed: i64 = 0
-@en "order"
-@fa "ترتیب"
-pub order: Vector<int> = Vector {}
-@en "pos"
-@fa "جایگاه"
-pub pos: int = 0
-@en "Reset"
-@fa "بازنشانی"
-pub func Reset(epoch: i64):
-n := this.x.rows
-this.order.Clear()
-repeat n in i: this.order.Push(i) end
-if this.shuffle:
-mut g := matrix.NewRng(this.seed + epoch)
-mut i := n - 1
-until i > 0:
-j := (g.next_float() * ((i + 1) as f64)) as int
-t := this.order.Get(i)
-this.order.Set(i, this.order.Get(j))
-this.order.Set(j, t)
-i--
-end
-end
-this.pos = 0
-end
-@en "Next"
-@fa "بعدی"
-pub func Next(x_out &: matrix.Matrix, y_out &: matrix.Matrix): bool:
-n := this.order.Len()
-if this.pos >= n: ret false end
-mut cnt := this.batch
-if this.pos + cnt > n: cnt = n - this.pos end
-matrix.Free(x_out)
-matrix.Free(y_out)
-x_out = matrix.Zeros(cnt, this.x.cols)
-y_out = matrix.Zeros(cnt, this.y.cols)
-repeat cnt in i:
-src := this.order.Get(this.pos + i)
-repeat this.x.cols in j: x_out.Set(i, j, this.x.at(src, j)) end
-repeat this.y.cols in j: y_out.Set(i, j, this.y.at(src, j)) end
-end
-this.pos += cnt
-ret true
-end
-@en "NextTensor"
-@fa "بعدی تانسور"
-pub func NextTensor(x_out &: tensor.Tensor, labels_out &: Vector<int>): bool:
-n := this.order.Len()
-if this.pos >= n: ret false end
-mut cnt := this.batch
-if this.pos + cnt > n: cnt = n - this.pos end
-x_out.Free()
-x_out = tensor.Zeros2(cnt, this.x.cols)
-labels_out.Clear()
-p := x_out.data.data
-repeat cnt in i:
-src := this.order.Get(this.pos + i)
-repeat this.x.cols in j: p[i * this.x.cols + j] = this.x.at(src, j) as f32 end
-labels_out.Push(this.y.at(src, 0) as int)
-end
-this.pos += cnt
-ret true
-end
-@en "BatchesPerEpoch"
-@fa "شمار دسته در دور"
-pub func BatchesPerEpoch(): int:
-n := this.x.rows
-if this.batch <= 0: ret 0 end
-ret (n + this.batch - 1) / this.batch
-end
-@en "Free"
-@fa "آزادسازی"
-pub func Free(): this.order.Free() end
-end
+pub type BatchIter = nn.BatchIter
 @en "MatrixDataset"
 @fa "مجموعه‌داده ماتریسی"
-pub struct MatrixDataset:
-@en "x"
-@fa "ویژگی‌ها"
-pub x: matrix.Matrix = matrix.Matrix {}
-@en "y"
-@fa "برچسب‌ها"
-pub y: matrix.Matrix = matrix.Matrix {}
-@en "Len"
-@fa "طول"
-pub func Len(): int: ret this.x.rows end
-@en "Batches"
-@fa "دسته‌ها"
-pub func Batches(batch: int, shuffle: bool, seed: i64): BatchIter:
-mut it := BatchIter {}
-it.x = this.x
-it.y = this.y
-it.batch = batch
-it.shuffle = shuffle
-it.seed = seed
-it.Reset(0)
-ret it
-end
-@en "Free"
-@fa "آزادسازی"
-pub func Free():
-matrix.Free(this.x)
-matrix.Free(this.y)
-end
-end
+pub type MatrixDataset = nn.MatrixDataset
 @en "XTensor"
 @fa "تانسور ویژگی"
 pub func XTensor(x &: matrix.Matrix): tensor.Tensor:
-ret tensor.FromMatrix(x)
+ret nn.XTensor(x)
 end
 @en "YLabels"
 @fa "برچسب‌ها"
 pub func YLabels(y &: matrix.Matrix): Vector<int>:
-mut out := Vector {} as Vector<int>
-repeat y.rows in i: out.Push(y.at(i, 0) as int) end
-ret out
+ret nn.YLabels(y)
 end
 package data
 import archive
@@ -100994,88 +101129,8 @@ x = xi
 y = yl
 end
 package data
-import filepath
-import image
-import os
-import str
+import ai.nn
 import ai.tensor
-inline pure func _sbp(s: str): i8*: ret (s as void*) as i8* end
-inline pure func _sub(bp: i8*, i: int): int:
-mut v := bp[i] as int
-if v < 0: v += 256 end
-ret v
-end
-func _str_less(a: str, b: str): bool:
-na := str.Len(a)
-nb := str.Len(b)
-pa := _sbp(a)
-pb := _sbp(b)
-mut i := 0
-until i < na and i < nb:
-ca := _sub(pa, i)
-cb := _sub(pb, i)
-if ca != cb: ret ca < cb end
-i++
-end
-ret na < nb
-end
-func _sort_names(v &: Vector<str>):
-n := v.Len()
-mut i := 1
-until i < n:
-key := v.Get(i)
-mut j := i - 1
-until j >= 0 and _str_less(key, v.Get(j)):
-v.Set(j + 1, v.Get(j))
-j--
-end
-v.Set(j + 1, key)
-i++
-end
-end
-func _listing(dir: str): Vector<str>:
-mut raw := os.ListDir(dir)
-mut out := Vector {} as Vector<str>
-repeat raw.Len() in i:
-e := raw.Get(i)
-if str.Equals(e, ".") or str.Equals(e, ".."): continue end
-if os.Exists(e) and str.StartsWith(e, dir):
-out.Push(e)
-else:
-out.Push(filepath.Join(dir, e))
-end
-end
-raw.Free()
-_sort_names(out)
-ret out
-end
-func _base_name(path: str): str:
-n := str.Len(path)
-bp := _sbp(path)
-mut i := n - 1
-until i >= 0 and _sub(bp, i) != 47 and _sub(bp, i) != 92: i-- end
-ret str.Substr(path, i + 1, n - i - 1)
-end
-func _pack(img: image.Image, p: f32*, s: int, c: int, h: int, w: int):
-inv := (1.0 / 255.0) as f32
-repeat h in y:
-repeat w in x:
-px := image.GetPixel(img, x, y)
-r := (px.r as int) as f32
-g := (px.g as int) as f32
-b := (px.b as int) as f32
-base := s * c * h * w
-if c == 1:
-lum := (0.299 as f32) * r + (0.587 as f32) * g + (0.114 as f32) * b
-p[base + y * w + x] = lum * inv
-else:
-p[base + y * w + x] = r * inv
-p[base + h * w + y * w + x] = g * inv
-p[base + 2 * h * w + y * w + x] = b * inv
-end
-end
-end
-end
 @en "LoadImageFolder"
 @fa "بارگذاری پوشه تصویر"
 pub func LoadImageFolder(
@@ -101087,59 +101142,7 @@ x &: tensor.Tensor,
 labels &: Vector<int>,
 classes &: Vector<str>
 ): bool:
-labels.Clear()
-classes.Clear()
-if width <= 0 or height <= 0 or os.IsDir(root) == false: ret false end
-mut dirs := _listing(root)
-mut files := Vector {} as Vector<str>
-mut file_class := Vector {} as Vector<int>
-repeat dirs.Len() in d:
-dpath := dirs.Get(d)
-if os.IsDir(dpath) == false: continue end
-cls := classes.Len()
-classes.Push(_base_name(dpath))
-mut inner := _listing(dpath)
-repeat inner.Len() in f:
-if os.IsDir(inner.Get(f)) == false:
-files.Push(inner.Get(f))
-file_class.Push(cls)
-end
-end
-inner.Free()
-end
-dirs.Free()
-mut c := 3
-if gray: c = 1 end
-mut imgs := Vector {} as Vector<image.Image>
-repeat files.Len() in f:
-mut ok := false
-mut img := image.Open(files.Get(f), ok)
-if ok and img.width > 0 and img.height > 0:
-sized := image.ResizeNearestNeighbor(img, width, height)
-image.Free(img)
-imgs.Push(sized)
-labels.Push(file_class.Get(f))
-else:
-image.Free(img)
-end
-end
-files.Free()
-file_class.Free()
-n := imgs.Len()
-x.Free()
-if n == 0:
-imgs.Free()
-ret false
-end
-x = tensor.Zeros4(n, c, height, width)
-p := x.data.data
-repeat n in s:
-mut img := imgs.Get(s)
-_pack(img, p, s, c, height, width)
-image.Free(img)
-end
-imgs.Free()
-ret true
+ret nn.LoadImageFolder(root, width, height, gray, x, labels, classes)
 end
 package data
 import ai.ml
@@ -525458,39 +525461,10 @@ repeat x.MinDim() in i: x.add_at(i, i, c) end
 end
 package matrix
 import math
-const _RNG_MULT := 2685821657736338717 as u64
-const _RNG_ODD := 1442695040888963407 as u64
+import rand
 @en "Rng"
 @fa "مولد تصادفی"
-pub struct Rng:
-@en "s"
-@fa "حالت"
-pub s: u64 = 0
-@en "next_bits"
-@fa "بیت بعدی"
-pub func NextBits(): u64:
-mut x := this.s
-x ^= (x >> 12)
-x ^= (x << 25)
-x ^= (x >> 27)
-this.s = x
-ret x * _RNG_MULT
-end
-@en "next_float"
-@fa "اعشاری بعدی"
-pub func NextFloat(): f64:
-v := this.NextBits() >> 11
-ret (v as f64) / 9007199254740992.0
-end
-@en "next_normal"
-@fa "نرمال بعدی"
-pub func NextNormal(): f64:
-mut u := this.NextFloat()
-if u <= 0.0: u = 1.0e-15 end
-v := this.NextFloat()
-ret math.Sqrt(-(2.0 * math.Log(u))) * math.Cos(6.283185307179586 * v)
-end
-end
+pub type Rng = rand.Rng
 func _fill_random(m &: Matrix, g &: Rng, lo: f64, hi: f64):
 repeat m.count() in k: m.a.Set(k, lo + (hi - lo) * g.next_float()) end
 end
@@ -525527,10 +525501,7 @@ end
 @en "NewRng"
 @fa "مولد جدید"
 pub func NewRng(seed: i64): Rng:
-mut g := Rng {}
-g.s = (seed as u64) + _RNG_ODD
-if g.s == 0: g.s = _RNG_ODD end
-ret g
+ret rand.NewRng(seed)
 end
 @en "Hilbert"
 @fa "هیلبرت"
@@ -652611,6 +652582,49 @@ out.Set(j, tmp)
 k--
 end
 ret out
+end
+package rand
+import math
+const _RNG_MULT := 2685821657736338717 as u64
+const _RNG_ODD := 1442695040888963407 as u64
+@en "Rng"
+@fa "مولد تصادفی"
+pub struct Rng:
+@en "s"
+@fa "حالت"
+pub s: u64 = 0
+@en "next_bits"
+@fa "بیت بعدی"
+pub func NextBits(): u64:
+mut x := this.s
+x ^= (x >> 12)
+x ^= (x << 25)
+x ^= (x >> 27)
+this.s = x
+ret x * _RNG_MULT
+end
+@en "next_float"
+@fa "اعشاری بعدی"
+pub func NextFloat(): f64:
+v := this.NextBits() >> 11
+ret (v as f64) / 9007199254740992.0
+end
+@en "next_normal"
+@fa "نرمال بعدی"
+pub func NextNormal(): f64:
+mut u := this.NextFloat()
+if u <= 0.0: u = 1.0e-15 end
+v := this.NextFloat()
+ret math.Sqrt(-(2.0 * math.Log(u))) * math.Cos(6.283185307179586 * v)
+end
+end
+@en "NewRng"
+@fa "مولد جدید"
+pub func NewRng(seed: i64): Rng:
+mut g := Rng {}
+g.s = (seed as u64) + _RNG_ODD
+if g.s == 0: g.s = _RNG_ODD end
+ret g
 end
 package regex
 import mem

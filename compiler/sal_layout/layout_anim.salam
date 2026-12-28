@@ -470,15 +470,14 @@ func lo_is_play(name: str): bool:
     ret str.Equals(name, "play") or str.Equals(name, "پخش")
 end
 
-// lo_play_rule turns `play = Name[, duration[, delay]]` (checked and joined
-// by \x1f in the semantic pass) into an animation declaration. It is kept
-// to users who allow motion, as a media rule on the element's class.
-func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
+// lo_play_resolve finds the animation of a `play` value and the duration and
+// delay it runs with, reporting a wrong name or time.
+func lo_play_resolve(cx &: LoCtx, v: str, k &: int, dur &: str, delay &: str): bool:
     parts := str.Split(v, char_from_code(31))
     if parts.Len() == 0:
-        ret
+        ret false
     end
-    k := lo_anim_find(parts.Get(0))
+    k = lo_anim_find(parts.Get(0))
     if k < 0:
         lg.Log(
             cx.log,
@@ -490,10 +489,10 @@ func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
             )
         )
         g_lo_expand_errors++
-        ret
+        ret false
     end
-    mut dur := g_lo_anim_dur.Get(k)
-    mut delay := g_lo_anim_delay.Get(k)
+    dur = g_lo_anim_dur.Get(k)
+    delay = g_lo_anim_delay.Get(k)
     if parts.Len() > 1:
         dur = lo_anim_ascii(parts.Get(1))
     end
@@ -511,6 +510,83 @@ func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
             )
         )
         g_lo_expand_errors++
+        ret false
+    end
+    ret true
+end
+
+// lo_play_ease writes a CSS easing the way the native style standard reads it.
+func lo_play_ease(ease: str): str:
+    if str.StartsWith(ease, "cubic-bezier("):
+        ret "ease" + str.Substr(ease, 12, str.Len(ease) - 12)
+    end
+    if str.IndexOf(ease, "(") >= 0:
+        ret ease.Copy()
+    end
+    ret str.Replace(ease, "-", " ")
+end
+
+// lo_play_spec is what a native element gets for `play`: a line with the
+// timing, the number of runs, whether to alternate and the fill, then a line
+// for each value of each frame.
+func lo_play_spec(cx &: LoCtx, a &: at.Ast, v: str): str:
+    mut k := -1
+    mut dur := ""
+    mut delay := ""
+    if not lo_play_resolve(cx, v, k, dur, delay):
+        ret ""
+    end
+    tail := str.Split(g_lo_anim_tail.Get(k), " ")
+    count := str.Equals(tail.Get(0), "infinite") ? "-1" : tail.Get(0)
+    alternate := str.Equals(tail.Get(1), "alternate") ? "1" : "0"
+    mut fill := "0"
+    if str.Equals(tail.Get(2), "backwards"):
+        fill = "1"
+    else str.Equals(tail.Get(2), "forwards"):
+        fill = "2"
+    else str.Equals(tail.Get(2), "both"):
+        fill = "3"
+    end
+    mut out := dur + ", " + lo_play_ease(g_lo_anim_ease.Get(k)) + ", " + delay + "\t" + count + "\t" +
+        alternate + "\t" + fill
+    body := at.Get(a, g_lo_anim_node.Get(k)).a
+    repeat at.ChildCount(a, body) in i:
+        frame := at.Get(a, at.Child(a, body, i))
+        if frame.kind != at.AST_LAYOUT_ELEMENT:
+            continue
+        end
+        mut bad := ""
+        sel := lo_anim_frame_sel(frame.name, bad)
+        if str.Len(sel) == 0:
+            continue
+        end
+        stops := str.Split(sel, ",")
+        each stop in stops:
+            pct := str.Substr(stop, 0, str.Len(stop) - 1)
+            repeat at.ChildCount(a, at.Child(a, body, i)) in j:
+                c := at.Get(a, at.Child(a, at.Child(a, body, i), j))
+                if c.kind != at.AST_LAYOUT_ATTR:
+                    continue
+                end
+                sa := sm.ResolveStyleAttr(c.name)
+                if sa.ok:
+                    out += "\n" + pct + "\t" + co.I64Toa(sa.prop as i64) + "\t" +
+                        sm.StyleAttrTextFor(a, c.a, sa.prop)
+                end
+            end
+        end
+    end
+    ret out
+end
+
+// lo_play_rule turns `play = Name[, duration[, delay]]` (checked and joined
+// by \x1f in the semantic pass) into an animation declaration. It is kept
+// to users who allow motion, as a media rule on the element's class.
+func lo_play_rule(cx &: LoCtx, la &: LoAttrs, v: str):
+    mut k := -1
+    mut dur := ""
+    mut delay := ""
+    if not lo_play_resolve(cx, v, k, dur, delay):
         ret
     end
     decl := g_lo_anim_cssname.Get(k) + " " + dur + " " + g_lo_anim_ease.Get(k) + " " + delay +

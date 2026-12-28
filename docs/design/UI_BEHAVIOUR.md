@@ -124,8 +124,9 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
    Done for the web: frames, settings, `play = Name[, duration[, delay]]`
    under `prefers-reduced-motion: no-preference`; errors are E200 and E295.
    `play` inside `when`/`if` and `animated` are not built yet.
-2. Native keyframe track in `std/gui/ui/anim.salam`; test with script steps
-   `advance 100ms` and `dump` on both targets.
+2. Native keyframe track. Done in `std/gui/ui/play.salam` for frames,
+   settings and `play = Name[, duration[, delay]]`; native pages do not read a
+   reduced motion setting yet. Tests are `keyframes` under `tests/*/ui`.
 3. `enter` and `exit` with delayed removal in the patch step (web and
    native), then `shared`.
 

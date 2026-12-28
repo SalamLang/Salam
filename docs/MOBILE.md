@@ -289,7 +289,9 @@ dependencies = ["com.google.code.gson:gson:2.11.0"]
 ```
 
 The folder is laid out like an Android library without its build file:
-`AndroidManifest.xml` (optional), `java/`, `kotlin/`, `res/`, `assets/`.
+`AndroidManifest.xml` (optional), `java/`, `kotlin/`, `res/`, `assets/`, and
+for a vendor SDK that ships compiled files, `libs/*.jar`, `libs/*.aar` and
+`jniLibs/<abi>/*.so`.
 `import gui.plugin` calls a `public static String method(Activity, String)` of it:
 
 ```salam fragment

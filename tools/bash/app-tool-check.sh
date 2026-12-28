@@ -140,7 +140,7 @@ fi
 widget=$WORK/widget
 mkdir -p "$widget"
 cp "$WORK/app/main.salam" "$widget/main.salam"
-printf '[widget.today]\ntitle = "Today & tomorrow"\nsize = "3x2"\n' >"$widget/salam.toml"
+printf '[widget.today]\ntitle = "Today & tomorrow"\ndescription = "%%s of %%d"\nsize = "3x2"\n' >"$widget/salam.toml"
 sh "$ROOT/tools/bash/build-android-app.sh" "$widget/main.salam" --out "$widget/out" --abi x86_64 --no-apk >"$WORK/widget.txt" 2>&1 || {
     cat "$WORK/widget.txt" >&2
     exit 1
@@ -149,6 +149,7 @@ src=$widget/out/project/app/src/main
 expect "$src/AndroidManifest.xml" 'ir.salamlang.widget.Widget_today'
 expect "$src/res/xml/salam_widget_today.xml" 'android:minWidth="180dp"'
 expect "$src/res/values/salam_widget_strings.xml" 'Today &amp; tomorrow'
+expect "$src/res/values/salam_widget_strings.xml" 'formatted="false">"%s of %d"'
 expect "$src/java/ir/salamlang/widget/Widget_today.kt" 'SalamWidget("today")'
 printf '[widget.Today]\ntitle = "x"\n' >"$widget/salam.toml"
 refuse "lower case" "$widget/main.salam" --out "$widget/out" --no-apk

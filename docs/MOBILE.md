@@ -307,8 +307,8 @@ manifests. There is no iOS half yet.
 
 ## Picture in picture
 
-`device.pip` moves the whole app into Android picture in picture (Android 8 or
-later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
+`device.pip` is one API for Android and the web. On Android it moves the whole
+app into picture in picture (Android 8 or later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
 The manifest allows it only when the program uses the package. There is no iOS
 half yet, and it has not been tried on a phone.
 

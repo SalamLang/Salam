@@ -238,6 +238,10 @@ object Host {
                     val p = a.packageManager.getPackageInfo(a.packageName, 0)
                     (if (android.os.Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong()).toString()
                 }
+                "reduced_motion" -> {
+                    val scale = android.provider.Settings.Global.getFloat(a.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+                    if (scale == 0f) "1" else "0"
+                }
                 "dark" -> {
                     val m = a.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
                     if (m == android.content.res.Configuration.UI_MODE_NIGHT_YES) "1" else "0"

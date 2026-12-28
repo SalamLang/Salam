@@ -11,10 +11,11 @@
  *
  */
 
-package screencapture
+package screen
 
 if defined(SALAM_JS):
     import dom
+    import image
     import str
 
     extern:
@@ -35,7 +36,6 @@ if defined(SALAM_JS):
     mut _video := 0 as i64
     mut _recorder := 0 as i64
     mut _chunks := 0 as i64
-    mut _error := ""
     mut _stop_hook := (): ret end
 
     func _bound(hook: func (i64)): i64:
@@ -66,7 +66,7 @@ if defined(SALAM_JS):
         ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
     end
 
-    func _os_supported(): bool:
+    func _os_can_capture(): bool:
         media := _devices()
         ret not salam_js_is_nullish(media) and
             salam_js_typeof(dom.GetProp(media, "getDisplayMedia")) == "function"
@@ -121,7 +121,7 @@ if defined(SALAM_JS):
             done(true)
             ret
         end
-        if _asking or not _os_supported():
+        if _asking or not _os_can_capture():
             _error = _asking ? "InvalidStateError" : "NotSupportedError"
             done(false)
             ret
@@ -159,8 +159,13 @@ if defined(SALAM_JS):
     end
 
     func _os_show(selector: str): bool:
+        if not _live:
+            _error = "InvalidStateError"
+            ret false
+        end
         element := dom.Query(selector)
-        if not _live or salam_js_is_nullish(element):
+        if salam_js_is_nullish(element):
+            _error = "NotFoundError"
             ret false
         end
         dom.SetBool(element, "muted", true)
@@ -169,32 +174,92 @@ if defined(SALAM_JS):
         ret true
     end
 
-    func _os_screenshot(): str:
+    func _frame(): i64:
         if not _live:
-            ret ""
+            _error = "InvalidStateError"
+            ret 0
         end
         width := dom.GetNum(_video, "videoWidth")
         height := dom.GetNum(_video, "videoHeight")
         if width < 1.0 or height < 1.0:
-            ret ""
+            _error = "InvalidStateError"
+            ret 0
         end
         canvas := dom.Create("canvas")
         dom.SetNum(canvas, "width", width)
         dom.SetNum(canvas, "height", height)
         context := dom.GetContext(canvas, "2d")
         _d := salam_js_call(context, "drawImage", _video, 0, 0)
+        ret canvas
+    end
+
+    func _os_capture(ok &: bool): image.Image:
+        ok = false
+        canvas := _frame()
+        if canvas == 0:
+            ret image.New(0, 0)
+        end
+        width := dom.GetNum(canvas, "width")
+        height := dom.GetNum(canvas, "height")
+        out := image.New(width as int, height as int)
+        if out.pixels == null:
+            _error = "NotReadableError"
+            ret out
+        end
+        context := dom.GetContext(canvas, "2d")
+        picture := dom.Call4(context, "getImageData", 0.0, 0.0, width, height)
+        data := dom.GetProp(picture, "data")
+        bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(data, "buffer"))
+        put := dom.GetProp(dom.GetProp(dom.Global("Uint8Array"), "prototype"), "set")
+        _r := salam_js_call(put, "call", out.pixels, bytes)
+        ok = true
+        _error = ""
+        ret out
+    end
+
+    func _os_screenshot(): str:
+        canvas := _frame()
+        if canvas == 0:
+            ret ""
+        end
         holder := salam_js_obj0()
         dom.SetProp(holder, "url", dom.Call0(canvas, "toDataURL"))
+        _error = ""
         ret dom.GetStr(holder, "url")
+    end
+
+    func _offer(url: str, name: str):
+        link := dom.Create("a")
+        dom.SetStr(link, "href", url)
+        dom.SetStr(link, "download", name)
+        _c := dom.Call0(link, "click")
+    end
+
+    func _os_save_screenshot(path: str): bool:
+        url := _os_screenshot()
+        if url.Len() == 0:
+            ret false
+        end
+        _offer(url, path)
+        ret true
     end
 
     func _os_recording(): bool:
         ret _recorder != 0 and dom.GetStr(_recorder, "state") == "recording"
     end
 
+    func _os_can_record(): bool:
+        ret _os_can_capture() and not salam_js_is_nullish(dom.Global("MediaRecorder"))
+    end
+
     func _os_record(): bool:
         ctor := dom.Global("MediaRecorder")
-        if not _live or salam_js_is_nullish(ctor) or _os_recording():
+        if salam_js_is_nullish(ctor):
+            _error = "NotSupportedError"
+            ret false
+        end
+        if not _live or _os_recording():
+            _error = "InvalidStateError"
             ret false
         end
         _recorder = salam_js_new(ctor, _stream)
@@ -226,6 +291,7 @@ if defined(SALAM_JS):
 
     func _os_save(name: str, done: func (bool)):
         if _recorder == 0:
+            _error = "InvalidStateError"
             done(false)
             ret
         end
@@ -258,7 +324,11 @@ if defined(SALAM_JS):
         _stop_hook = hook
     end
 
-    func _os_last_error(): str:
-        ret _error
+    func _os_can_protect(): bool:
+        ret false
+    end
+
+    func _os_protect(_enabled: bool): bool:
+        ret false
     end
 end

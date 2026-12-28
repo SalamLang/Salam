@@ -665,7 +665,7 @@ write instead.
 `group-hover:`, `peer-*:`, `focus-visible:` and `@keyframes` have their own
 forms. `group = true` marks the element whose state the descendants follow,
 `peer = true` the element whose state the later siblings follow, and
-`animation Name:` with `play = Name` runs keyframes (in web builds).
+`animation Name:` with `play = Name` runs keyframes (in web and native builds).
 
 ```salam
 animation Pulse:

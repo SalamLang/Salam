@@ -27,6 +27,7 @@ single `page:` file next to a `salam.toml`.
 | [login](login/main.salam)             | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
 | [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
+| [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
 
 ## Run one
 
@@ -88,6 +89,7 @@ salam build --platform=web main.salam --output=index.html
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |
 | share       | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
 | telephony   | Opens the dialer and the message app. Everything else needs an Android phone.                                    |
+| pages       | Works with a webcam as on a phone, and the PDF is kept in the page's own storage.                                |
 
 The last three stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.

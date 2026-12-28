@@ -1,0 +1,185 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import fs
+    import gui.device
+    import mem
+    import os
+    import os.process
+    import str
+    import time
+end
+
+mut passed := 0
+mut got := ""
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func child(mode: str):
+        switch mode:
+            "salamtest://later":
+                os.Exit(device.SingleInstance() ? 3 : 0)
+            end
+            "schedule":
+                ok := device.ScheduleNotification(7, "Later", "it's \"here\" $HOME", 1)
+                os.Exit(ok ? 0 : 3)
+            end
+            "cancelled":
+                ok := device.ScheduleNotification(8, "Never", "shown", 1)
+                os.Exit(ok ? 0 : 3)
+            end
+            "cancel":
+                os.Exit(device.CancelNotification(8) ? 0 : 3)
+            end
+        end
+    end
+
+    func turn():
+        time.Sleep(20)
+        if device.WatchReady():
+            device.Notify()
+        end
+    end
+
+    func run_self(exe: str, mode: str): int:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone(mode))
+        mut p := process.Start(exe, args)
+        args.FreeAll()
+        mut turns := 0
+        until turns < 500 and not process.TryWait(p):
+            turn()
+            turns++
+        end
+        code := turns < 500 ? process.ExitCode(p) : -1
+        process.Cleanup(p)
+        ret code
+    end
+
+    func shown(log: str, title: str): int:
+        text := os.ReadFile(log)
+        defer mem.Free(text as void*)
+        parts := text.Split("\"" + title + "\"")
+        n := parts.Len() - 1
+        parts.FreeAll()
+        ret n
+    end
+
+    func start_bus(folder: str): process.Process:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--session"))
+        args.Push(str.Clone("--nofork"))
+        args.Push("--address=unix:path=" + folder + "/bus")
+        bus := process.Start("dbus-daemon", args)
+        args.FreeAll()
+        mut turns := 0
+        until turns < 250 and not os.Exists(folder + "/bus"):
+            time.Sleep(20)
+            turns++
+        end
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + folder + "/bus")
+        ret bus
+    end
+
+    func run(exe: str):
+        folder := "/tmp/salam-instance-" + os.Pid()
+        log := folder + "/log"
+        _d := os.MkdirAll(folder + "/bin")
+        _w := os.WriteFile(folder + "/bin/gdbus", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + log + "\necho '(uint32 5,)'\n")
+        _e := os.WriteFile(log, "")
+        _c := fs.Chmod(folder + "/bin/gdbus", 0o755)
+        _p := env.Set("PATH", folder + "/bin:" + os.Env("PATH"))
+        _x := env.Set("XDG_DATA_HOME", folder + "/data")
+
+        mut bus := start_bus(folder)
+        if bus.pid <= 0:
+            println "FAIL no bus"
+            ret
+        end
+        device.OnOpenURL((url: str): got = str.Clone(url) end)
+        check("has", device.HasSingleInstance())
+        check("first", device.SingleInstance())
+        check("still first", device.SingleInstance())
+        check("second leaves", run_self(exe, "salamtest://later") == 0)
+        mut turns := 0
+        until turns < 200 and got == "":
+            turn()
+            turns++
+        end
+        check("link handed over", got == "salamtest://later")
+
+        check("outlives", device.NotificationsOutliveApp())
+        check("child schedules", run_self(exe, "schedule") == 0)
+        check("child schedules again", run_self(exe, "cancelled") == 0)
+        check("cancel from a later run", run_self(exe, "cancel") == 0)
+        check("not yet", shown(log, "Later") == 0)
+        time.Sleep(5000)
+        check("shown after exit", shown(log, "Later") == 1)
+        check("cancelled stays hidden", shown(log, "Never") == 0)
+        check("text kept as written", shown(log, "it's \\\"here\\\" $HOME") == 1)
+
+        check("running schedules", device.ScheduleNotification(9, "Once", "only", 1))
+        time.Sleep(5000)
+        check("shown once", shown(log, "Once") == 1)
+        check("schedule to cancel", device.ScheduleNotification(10, "Dropped", "x", 1))
+        check("cancel", device.CancelNotification(10))
+        time.Sleep(4000)
+        check("dropped", shown(log, "Dropped") == 0)
+
+        process.Kill(bus)
+        _b := process.Wait(bus)
+        process.Cleanup(bus)
+        _r := os.RemoveAll(folder)
+    end
+
+    func have_bus(): bool:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--version"))
+        mut p := process.StartCaptured("dbus-daemon", args)
+        args.FreeAll()
+        found := p.pid > 0 and process.Wait(p) == 0
+        process.Cleanup(p)
+        ret found
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        args := os.Args()
+        if args.Len() == 2:
+            child(args.Get(1))
+            ret 2
+        end
+        if have_bus():
+            run(args.Get(0))
+            check("count", passed == 18)
+        else:
+            passed++
+        end
+    else:
+        passed++
+    end
+    println passed > 0 ? "instance ok" : "nothing ran"
+    ret 0
+end

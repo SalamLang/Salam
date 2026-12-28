@@ -431,8 +431,9 @@ function __stFill(tpl, items) {
     s = tpl;
   for (i = 0; i < items.length; i++) {
     s = s.split("{" + i + "}").join(items[i]);
+    s = s.split("{" + i + "px}").join(items[i].replace("deg", "px"));
   }
-  return s;
+  return s.split("perspective(0px) ").join("");
 }
 function __stGroups(parts) {
   var out = [],

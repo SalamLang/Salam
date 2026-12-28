@@ -2797,7 +2797,8 @@ evenly`), `wrap`, `reverse`, `columns`/`rows` (`200, 1fr`,
 - Look: `background` (colour, `linear(...)`, `radial(...)`, `image("x.png")`),
   `border = 2, solid, red`, `radius`, `outline`, `shadow = 0, 4, 8, #00000040`,
   `opacity`, filters (`blur`, `grayscale`...), transforms (`translate`, `rotate`,
-  `scale`, `skew`), `cursor`.
+  `scale`, `skew`, and 3D `tilt = x angle, y angle, distance`, Persian `شیب`),
+  `cursor`.
 - Text (inherited): `color`, `font`, `font size`, `font weight`, `italic`,
   `line height`, `text align`, `decoration`, `max lines`, `ellipsis`.
 - Motion: `transition = 200ms, ease out`, `transition properties`.

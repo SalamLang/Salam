@@ -845,6 +845,10 @@ const char *salam_host_info(const char *key)
     jstring jk = jstring_from_utf8(env, key);
     if (jk != NULL) {
         jstring js = (jstring)(*env)->CallStaticObjectMethod(env, host_cls, info_mid, jk);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            js = NULL;
+        }
         if (js != NULL) {
             char *u = utf8_from_jstring(env, js);
             if (u != NULL) {

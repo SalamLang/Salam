@@ -538,6 +538,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- From review: ONNX `Conv` with dilations refuses a kernel that would be too large and no longer gives NaN for an infinite input, a dilated or `ceil_mode` `MaxPool` keeps `-inf`, an import or include that fails no longer brings the unused `mut` error E069, and `net.webrtc.peer` `ReadVideo` no longer copies the whole queue on every call.
+- From review: a native file input whose `accept` holds a word that is not a type opens the chooser for every file instead of saying there is no picker, the chooser no longer leaks the picked texts, and a strongly tilted element no longer makes a damage box too large for an integer.
 - TLS clients built for iOS check the server certificate with the system trust evaluation (`SecTrustEvaluateWithError`), including the hostname, since iOS does not let a program read the root certificates. Every error rejects the connection. A `ca_file` or `SSL_CERT_FILE` still selects your own roots instead. Checked on the iOS simulator in CI, not on a device (#6964).
 - Web pages write an animation with `easing = spring(...)` as a `linear()` curve. The browser dropped the whole `animation` declaration before, because CSS has no `spring()`. A spring with no stiffness is now reported as an invalid value.
 - The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.

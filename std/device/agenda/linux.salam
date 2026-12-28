@@ -19,6 +19,12 @@ import os
 import str
 
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func flock(fd: int, operation: int): int
+        func close(fd: int): int
+    end
+
     func _os_supported(): bool:
         ret true
     end
@@ -64,6 +70,80 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret out
     end
 
+    func _lock(): int throw:
+        _made := os.MkdirAll(_dir())
+        fd := open(_dir() + "/.lock", 2 | 64 | 0x80000, 384)
+        if fd < 0:
+            throw Error.New(ErrorKind.Other, "cannot lock " + _dir()).OwnMessage().Wrap("agenda")
+        end
+        if flock(fd, 2) != 0:
+            _closed := close(fd)
+            throw Error.New(ErrorKind.Other, "cannot lock " + _dir()).OwnMessage().Wrap("agenda")
+        end
+        ret fd
+    end
+
+    func _kept(block: str, name: str): bool:
+        if block == "VCALENDAR":
+            ret name == "VERSION" or name == "PRODID" or name == "X-WR-CALNAME"
+        end
+        if block == "VALARM":
+            ret name == "ACTION" or name == "DESCRIPTION" or name == "TRIGGER"
+        end
+        if block == "VEVENT":
+            known := " UID DTSTAMP DTSTART DTEND DURATION SUMMARY DESCRIPTION LOCATION URL STATUS RRULE EXDATE RDATE "
+            ret known.Includes(" " + name + " ")
+        end
+        ret false
+    end
+
+    func _lossless(text: str): bool:
+        mut blocks := Vector {} as Vector<str>
+        mut alarms := 0
+        each raw in text.Split("\n"):
+            line := raw.Trim()
+            if line.Len() == 0 or raw.StartsWith(" ") or raw.StartsWith("\t"):
+                continue
+            end
+            mut end_at := 0
+            until end_at < line.Len() and line[end_at] as int != 58 and line[end_at] as int != 59:
+                end_at++
+            end
+            name := line.Substr(0, end_at).Upper()
+            value := end_at < line.Len() ? line.Substr(end_at + 1, line.Len() - end_at - 1) : ""
+            if name == "BEGIN":
+                block := value.Upper()
+                if block != "VCALENDAR" and block != "VEVENT" and block != "VALARM":
+                    ret false
+                end
+                if block == "VEVENT":
+                    alarms = 0
+                end
+                if block == "VALARM":
+                    alarms++
+                    if alarms > 1:
+                        ret false
+                    end
+                end
+                blocks.Push(block)
+            else name == "END":
+                if blocks.Len() > 0:
+                    _left := blocks.Pop()
+                end
+            else blocks.Len() == 0 or not _kept(blocks.Get(blocks.Len() - 1), name):
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _editable(source: str) throw:
+        file := _path(source)
+        if os.Exists(file) and not _lossless(os.ReadFile(file)):
+            throw Error.New(ErrorKind.Other, file + " holds data that saving would drop, so it is left as it is").OwnMessage().Wrap("agenda")
+        end
+    end
+
     func _load(source: str): ical.Calendar throw:
         file := _path(source)
         if not os.Exists(file):
@@ -73,9 +153,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _store(source: str, cal &: ical.Calendar) throw:
-        _made := os.MkdirAll(_dir())
         scratch := _dir() + "/." + source + ".new"
-        if os.WriteFile(scratch, ical.Format(cal)) < 0 or os.Move(scratch, _path(source)) != 0:
+        text := ical.Format(cal)
+        wrote := os.WriteFile(scratch, text)
+        if wrote < 0 or not str.Equals(os.ReadFile(scratch), text) or os.Move(scratch, _path(source)) != 0:
+            _gone := os.Remove(scratch)
             throw Error.New(ErrorKind.Other, "cannot write " + _path(source)).OwnMessage().Wrap("agenda")
         end
     end
@@ -83,7 +165,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _times(list: Vector<ical.Time>): Vector<ical.Time>:
         mut out := Vector {} as Vector<ical.Time>
         each t in list:
-            out.Push(_moved(t, ical.ToUnix(t)))
+            out.Push(_same(t))
         end
         ret out
     end
@@ -99,8 +181,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             rrule = str.Clone(e.rrule),
             exdates = _times(e.exdates),
             rdates = _times(e.rdates),
-            start = _moved(e.start, ical.ToUnix(e.start)),
-            finish = _moved(e.finish, ical.ToUnix(e.finish)),
+            start = _same(e.start),
+            finish = _same(e.finish),
+            stamp = _same(e.stamp),
             alarm_minutes = e.alarm_minutes
         }
     end
@@ -117,17 +200,19 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _overlapping(e: ical.Event, first: i64, last: ical.Time, limit: int, out &: Vector<ical.Event>) throw:
-        length := _length(e)
-        mut lower := ical.FromUnix(first - length)
+        length := try _length(e)
+        mut lower := ical.FromUnix(length > 0 ? first - length + 1 : first)
         lower.utc = true
         starts := try ical.Occurrences(e, lower, last, limit)
         each at in starts:
-            if try ical.Instant(at) + length <= first:
-                continue
-            end
             mut one := _copy(e)
-            one.start = _moved(at, ical.ToUnix(at))
-            one.finish = _moved(at, ical.ToUnix(at) + length)
+            one.start = _same(at)
+            like := e.finish.IsSet() ? e.finish : e.start
+            if like.utc or like.zone != "":
+                one.finish = try _at(like, try ical.Instant(at) + length)
+            else:
+                one.finish = _moved(at, ical.ToUnix(at) + length)
+            end
             out.Push(one)
         end
     end
@@ -188,16 +273,29 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret ""
     end
 
-    func _fresh(event: ical.Event, uid: str): ical.Event:
+    func _fresh(event: ical.Event, uid: str): ical.Event throw:
         mut one := _copy(event)
         one.uid = str.Clone(uid)
         if not one.finish.IsSet():
-            one.finish = _moved(one.start, ical.ToUnix(one.start) + _length(event))
+            one.finish = try _at(one.start, try ical.Instant(one.start) + try _length(event))
         end
         ret one
     end
 
     func _os_save(event: ical.Event, source: str): str throw:
+        fd := try _lock()
+        mut uid := ""
+        try:
+            uid = try _write(event, source)
+        catch e:
+            _closed := close(fd)
+            throw e
+        end
+        _done := close(fd)
+        ret uid
+    end
+
+    func _write(event: ical.Event, source: str): str throw:
         editing := not str.Equals(event.uid, "")
         mut name := str.Clone(source)
         if editing:
@@ -213,16 +311,17 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             throw Error.New(ErrorKind.Other, "a source name has no / and does not start with a dot").Wrap("agenda")
         end
         uid := editing ? str.Clone(event.uid) : uuid.String(uuid.NewV4())
+        try _editable(name)
         mut cal := try _load(name)
         if editing:
             at := _find(cal, uid)
-            if cal.events.Get(at).rrule != "":
+            if cal.events.Get(at).rrule != "" or cal.events.Get(at).rdates.Len() > 0:
                 ical.Free(cal)
                 throw Error.New(ErrorKind.Other, "a repeating event cannot be edited yet").Wrap("agenda")
             end
-            cal.events.Set(at, _fresh(event, uid))
+            cal.events.Set(at, try _fresh(event, uid))
         else:
-            cal.events.Push(_fresh(event, uid))
+            cal.events.Push(try _fresh(event, uid))
         end
         try _store(name, cal)
         ical.Free(cal)
@@ -230,10 +329,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_delete(uid: str) throw:
+        fd := try _lock()
+        try:
+            try _drop(uid)
+        catch e:
+            _closed := close(fd)
+            throw e
+        end
+        _done := close(fd)
+    end
+
+    func _drop(uid: str) throw:
         name := try _holder(uid)
         if name == "":
             throw Error.New(ErrorKind.Other, "no event has this uid").Wrap("agenda")
         end
+        try _editable(name)
         mut cal := try _load(name)
         mut rest := Vector {} as Vector<ical.Event>
         each e in cal.events:

@@ -678,7 +678,7 @@ object Host {
         android.os.Build.VERSION.SDK_INT < 23 || a.checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     private fun granted(a: Activity, perms: List<String>): Boolean =
-        if (perms.any { it.startsWith("android.permission.BLUETOOTH_") }) {
+        if (perms.any { it.startsWith("android.permission.BLUETOOTH_") || it.endsWith("_CALENDAR") }) {
             perms.all { has(a, it) }
         } else {
             perms.any { has(a, it) }

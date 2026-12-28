@@ -18,6 +18,8 @@ object Agenda {
 
     @JvmStatic
     fun run(op: Int, record: String): String {
+        if (op == 4) return "+" + Host.permState("calendar")
+        if (op == 5) return if (Host.permRequest("calendar")) "+" else "-the permission cannot be asked for"
         val resolver = Host.activity?.contentResolver ?: return "-the app has no activity"
         return try {
             "+" +
@@ -143,10 +145,20 @@ object Agenda {
     }
 
     private fun repeats(resolver: ContentResolver, address: Uri): Boolean {
-        resolver.query(address, arrayOf(Events.RRULE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) return !c.getString(0).isNullOrEmpty()
+        resolver.query(address, arrayOf(Events.RRULE, Events.RDATE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return !c.getString(0).isNullOrEmpty() || !c.getString(1).isNullOrEmpty()
         }
         throw IllegalStateException("no event has this uid")
+    }
+
+    private fun unchanged(resolver: ContentResolver, address: Uri, column: String, seconds: String, zone: String): Long? {
+        resolver.query(address, arrayOf(column, Events.EVENT_TIMEZONE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0) && c.getString(1) == zone) {
+                val old = c.getLong(0)
+                if (wall(old, zone, false) == seconds.toLong()) return old
+            }
+        }
+        return null
     }
 
     private fun save(resolver: ContentResolver, part: List<String>): String {
@@ -155,14 +167,20 @@ object Agenda {
         val allDay = part[11] == "1"
         val rule = part[12]
         val minutes = part[13].toInt()
-        val begin = instant(part[5], part[6], part[7], allDay)
-        val end = instant(part[8], part[9], part[10], allDay)
+        var begin = instant(part[5], part[6], part[7], allDay)
+        var end = instant(part[8], part[9], part[10], allDay)
         val zone =
             when {
                 allDay || part[6] == "1" -> "UTC"
                 part[7].isEmpty() -> TimeZone.getDefault().id
                 else -> part[7]
             }
+        val existing = if (uid.isEmpty()) null else uid.toLongOrNull() ?: throw IllegalStateException("no event has this uid")
+        if (existing != null && !allDay) {
+            val address = ContentUris.withAppendedId(Events.CONTENT_URI, existing)
+            if (part[6] != "1") begin = unchanged(resolver, address, Events.DTSTART, part[5], zone) ?: begin
+            if (part[9] != "1") end = unchanged(resolver, address, Events.DTEND, part[8], zone) ?: end
+        }
         val values = ContentValues()
         values.put(Events.TITLE, part[2])
         values.put(Events.DESCRIPTION, part[3])
@@ -178,23 +196,31 @@ object Agenda {
             values.put(Events.DURATION, if (allDay) "P${length / 86400}D" else "PT${length}S")
         }
         val id: Long
-        if (uid.isEmpty()) {
-            values.put(Events.CALENDAR_ID, source.toLongOrNull() ?: writableCalendar(resolver))
+        if (existing == null) {
+            val calendar =
+                if (source.isEmpty()) {
+                    writableCalendar(resolver)
+                } else {
+                    source.toLongOrNull() ?: throw IllegalStateException("no calendar has this id")
+                }
+            values.put(Events.CALENDAR_ID, calendar)
             val made = resolver.insert(Events.CONTENT_URI, values) ?: throw IllegalStateException("the event was not added")
             id = ContentUris.parseId(made)
         } else {
-            id = uid.toLongOrNull() ?: throw IllegalStateException("no event has this uid")
+            id = existing
             val address = ContentUris.withAppendedId(Events.CONTENT_URI, id)
             if (repeats(resolver, address)) throw IllegalStateException("a repeating event cannot be edited yet")
             if (resolver.update(address, values, null, null) == 0) throw IllegalStateException("the event was not changed")
         }
-        if (minutes >= 0) {
+        if (minutes != alarm(resolver, id)) {
             resolver.delete(Reminders.CONTENT_URI, "${Reminders.EVENT_ID}=?", arrayOf(id.toString()))
-            val reminder = ContentValues()
-            reminder.put(Reminders.EVENT_ID, id)
-            reminder.put(Reminders.MINUTES, minutes)
-            reminder.put(Reminders.METHOD, Reminders.METHOD_ALERT)
-            resolver.insert(Reminders.CONTENT_URI, reminder)
+            if (minutes >= 0) {
+                val reminder = ContentValues()
+                reminder.put(Reminders.EVENT_ID, id)
+                reminder.put(Reminders.MINUTES, minutes)
+                reminder.put(Reminders.METHOD, Reminders.METHOD_ALERT)
+                resolver.insert(Reminders.CONTENT_URI, reminder)
+            }
         }
         return id.toString()
     }

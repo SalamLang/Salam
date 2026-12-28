@@ -142,6 +142,12 @@ sh "$ROOT/tools/bash/build-android-app.sh" "$agenda/main.salam" --out "$agenda/o
     cat "$WORK/agenda.txt" >&2
     exit 1
 }
+for permission in READ_CALENDAR WRITE_CALENDAR; do
+    if ! grep -qF "$permission" "$agenda/out/project/app/src/main/AndroidManifest.xml"; then
+        echo "app-tool-check: an app that only asks for calendar access does not declare $permission" >&2
+        failed=1
+    fi
+done
 if grep -qF READ_CALENDAR "$manifest"; then
     echo "app-tool-check: an app without device.agenda asks for the calendar" >&2
     failed=1

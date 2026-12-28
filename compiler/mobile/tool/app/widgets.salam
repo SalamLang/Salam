@@ -1,0 +1,161 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import encoding.value
+import os
+import str
+
+struct Widget:
+    pub name: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub columns: int = 2
+    pub rows: int = 1
+end
+
+func widget_name_ok(text: str): bool:
+    bytes := text as void* as u8*
+    repeat text.Len() in i:
+        c := bytes[i] as int
+        if not (c >= 97 and c <= 122 or c >= 48 and c <= 57 and i > 0 or c == 95 and i > 0):
+            ret false
+        end
+    end
+    ret text.Len() > 0 and text.Len() <= 32
+end
+
+func widget_cell(c: int): int:
+    ret c >= 49 and c <= 52 ? c - 48 : 0
+end
+
+func FindWidgets(app: str): Vector<Widget>:
+    mut found := Vector {} as Vector<Widget>
+    root := project_root(app)
+    if root.Len() == 0:
+        ret found
+    end
+    path := root + "/salam.toml"
+    table := field(toml_file(path), "widget")
+    if not value.IsObject(table):
+        ret found
+    end
+    each name in value.ObjectKeys(table):
+        entry := value.ObjectGet(table, name)
+        where := path + ": [widget." + name + "]"
+        if not widget_name_ok(name):
+            Stop(2, where + " a widget name is lower case letters, digits and _, starting with a letter")
+        end
+        mut w := Widget { name = str.Clone(name), title = text_of(field(entry, "title")) }
+        w.description = text_of(field(entry, "description"))
+        if w.title.Len() == 0:
+            Stop(2, where + " needs a title")
+        end
+        size := text_of(field(entry, "size"))
+        if size.Len() > 0:
+            bytes := size as void* as u8*
+            w.columns = size.Len() == 3 ? widget_cell(bytes[0] as int) : 0
+            w.rows = size.Len() == 3 and bytes[1] as int == 120 ? widget_cell(bytes[2] as int) : 0
+            if w.columns == 0 or w.rows == 0:
+                Stop(2, where + " size is from \"1x1\" to \"4x4\", not '" + size + "'")
+            end
+        end
+        found.Push(w)
+    end
+    ret found
+end
+
+func resource_text(text: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "\"")
+    bytes := text as void* as u8*
+    repeat text.Len() in i:
+        c := bytes[i] as int
+        if c == 38:
+            str.BufAppend(b, "&amp;")
+        else c == 60:
+            str.BufAppend(b, "&lt;")
+        else c == 34 or c == 92:
+            str.BufAppendChar(b, 92)
+            str.BufAppendChar(b, c)
+        else:
+            str.BufAppendChar(b, c < 32 ? 32 : c)
+        end
+    end
+    str.BufAppend(b, "\"")
+    ret str.Clone(str.BufStr(b))
+end
+
+func widget_info(w: Widget): str:
+    ret XML_HEAD + "<appwidget-provider " + ANDROID_NS + "\n" +
+        "    android:minWidth=\"" + str.FromInt((70 * w.columns - 30) as i64) + "dp\"\n" +
+        "    android:minHeight=\"" + str.FromInt((70 * w.rows - 30) as i64) + "dp\"\n" +
+        "    android:targetCellWidth=\"" + str.FromInt(w.columns as i64) + "\"\n" +
+        "    android:targetCellHeight=\"" + str.FromInt(w.rows as i64) + "\"\n" +
+        "    android:updatePeriodMillis=\"0\"\n" +
+        "    android:description=\"@string/salam_widget_" + w.name + "_description\"\n" +
+        "    android:initialLayout=\"@layout/salam_widget\"\n" +
+        "    android:resizeMode=\"horizontal|vertical\"\n" +
+        "    android:widgetCategory=\"home_screen\" />\n"
+end
+
+func widget_receiver(w: Widget): str:
+    ret "        <receiver\n            android:name=\"ir.salamlang.widget.Widget_" + w.name + "\"\n" +
+        "            android:label=\"@string/salam_widget_" + w.name + "_title\"\n" +
+        "            android:exported=\"false\">\n            <intent-filter>\n" +
+        "                <action android:name=\"android.appwidget.action.APPWIDGET_UPDATE\" />\n" +
+        "            </intent-filter>\n            <meta-data\n" +
+        "                android:name=\"android.appwidget.provider\"\n" +
+        "                android:resource=\"@xml/salam_widget_" + w.name + "\" />\n        </receiver>\n"
+end
+
+func AddWidgets(widgets: Vector<Widget>, host: str, project: str):
+    if widgets.Len() == 0:
+        ret
+    end
+    main := project + "/app/src/main"
+    res := main + "/res"
+    each sub in ["layout", "drawable", "values", "values-night"]:
+        MakeDir(res + "/" + sub)
+        each name in os.ListDir(host + "/widget/res/" + sub):
+            CopyFile(host + "/widget/res/" + sub + "/" + name, res + "/" + sub + "/" + name)
+        end
+    end
+    MakeDir(res + "/xml")
+    MakeDir(main + "/java/ir/salamlang/widget")
+    mut strings := XML_HEAD + "<resources>\n"
+    mut receivers := ""
+    each w in widgets:
+        prefix := "    <string name=\"salam_widget_" + w.name
+        strings += prefix + "_title\">" + resource_text(w.title) + "</string>\n"
+        strings += prefix + "_description\">" + resource_text(w.description) + "</string>\n"
+        receivers += widget_receiver(w)
+        Write(res + "/xml/salam_widget_" + w.name + ".xml", widget_info(w))
+        Write(
+            main + "/java/ir/salamlang/widget/Widget_" + w.name + ".kt",
+            "package ir.salamlang.widget\n\nimport ir.salamlang.host.SalamWidget\n\nclass Widget_" + w.name +
+                " : SalamWidget(\"" + w.name + "\")\n"
+        )
+        Say("adding the home screen widget " + w.name)
+    end
+    Write(res + "/values/salam_widget_strings.xml", strings + "</resources>\n")
+    manifest := main + "/AndroidManifest.xml"
+    text := os.ReadFile(manifest)
+    at := str.LastIndex(text, "    </application>")
+    if at < 0:
+        Stop(1, "the host manifest has no </application>")
+    end
+    Write(manifest, text.Substr(0, at) + receivers + text.Substr(at, text.Len() - at))
+end

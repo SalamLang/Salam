@@ -2,8 +2,11 @@ package ir.salamlang.host
 
 import android.app.Activity
 import android.view.Surface
+import ir.salamlang.plugin.SalamEvents
 
 object Host {
+    private const val PLUGIN_EVENT = 320
+
     @Volatile
     var activity: Activity? = null
 
@@ -15,6 +18,7 @@ object Host {
 
     init {
         System.loadLibrary("salamapp")
+        SalamEvents.wake = Runnable { nativeDevice(PLUGIN_EVENT) }
     }
 
     @JvmStatic external fun nativeStart(files: String, cache: String)

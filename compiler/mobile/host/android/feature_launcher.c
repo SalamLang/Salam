@@ -148,3 +148,38 @@ int salam_host_launcher_set_shortcuts(const char *list)
     salam_jni_done(attached);
     return r ? 1 : 0;
 }
+
+static int review_call(const char *method)
+{
+    static jclass review_cls;
+    int attached;
+    jboolean r = JNI_FALSE;
+    JNIEnv *env = salam_jni_env(&attached);
+    if (env == NULL) {
+        return 0;
+    }
+    if (review_cls == NULL) {
+        review_cls = salam_jni_class(env, "ir.salamlang.host.Review");
+    }
+    if (review_cls != NULL) {
+        jmethodID mid = (*env)->GetStaticMethodID(env, review_cls, method, "()Z");
+        if (!launcher_failed(env) && mid != NULL) {
+            r = (*env)->CallStaticBooleanMethod(env, review_cls, mid);
+            if (launcher_failed(env)) {
+                r = JNI_FALSE;
+            }
+        }
+    }
+    salam_jni_done(attached);
+    return r ? 1 : 0;
+}
+
+int salam_host_launcher_has_review(void)
+{
+    return review_call("available");
+}
+
+int salam_host_launcher_review(void)
+{
+    return review_call("request");
+}

@@ -59,6 +59,10 @@ if defined(SALAM_JS):
     mut _values := Vector {} as Vector<str>
     mut _subbed := Vector {} as Vector<bool>
     mut _hearing := Vector {} as Vector<bool>
+    mut _live := Vector {} as Vector<bool>
+    mut _reading := Vector {} as Vector<bool>
+    mut _held_at := Vector {} as Vector<int>
+    mut _held := Vector {} as Vector<i64>
     mut _inbox := Vector {} as Vector<str>
 
     func _api(): i64:
@@ -132,6 +136,44 @@ if defined(SALAM_JS):
         end
     end
 
+    func _hex(view: i64): str:
+        if salam_js_is_nullish(view):
+            ret ""
+        end
+        n := dom.GetNum(view, "byteLength") as int
+        bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(view, "buffer"), dom.GetNum(view, "byteOffset"), n)
+        digits := "0123456789abcdef"
+        mut out := ""
+        repeat n in i:
+            v := dom.GetNum(bytes, str.FromInt(i)) as int
+            out = out + digits.Substr(v >> 4, 1) + digits.Substr(v & 15, 1)
+        end
+        ret out
+    end
+
+    func _hear(k: int, view: i64):
+        value := _hex(view)
+        _values.Set(k, value)
+        _inbox.Push(str.Replace(_keys[k], "|", "\x1f") + "\x1f" + value)
+    end
+
+    func _release(k: int, answer: i64):
+        _reading.Set(k, false)
+        mut at := 0
+        until at < _held_at.Len():
+            if _held_at[at] == k:
+                view := _held[at]
+                _held_at.RemoveAt(at)
+                _held.RemoveAt(at)
+                if view != answer:
+                    _hear(k, view)
+                end
+            else:
+                at++
+            end
+        end
+    end
+
     func _forget(i: int):
         _settle(i)
         _rounds.Set(i, _rounds[i] + 1)
@@ -140,8 +182,11 @@ if defined(SALAM_JS):
         prefix := _ids[i] + "|"
         repeat _keys.Len() in k:
             if _keys[k].StartsWith(prefix):
-                _keys.Set(k, "")
+                _release(k, 0 as i64)
+                _live.Set(k, false)
                 _subbed.Set(k, false)
+                _read_ends.Set(k, 0)
+                _write_ends.Set(k, 0)
                 if _reads[k] == 1:
                     _reads.Set(k, 4)
                 end
@@ -156,7 +201,7 @@ if defined(SALAM_JS):
         _links.Set(i, state)
         _forget(i)
         server := dom.GetProp(_devs[i], "gatt")
-        if not salam_js_is_nullish(server) and dom.GetBool(server, "connected"):
+        if not salam_js_is_nullish(server):
             _d := dom.Call0(server, "disconnect")
         end
         _wake()
@@ -273,6 +318,18 @@ if defined(SALAM_JS):
         uuid := dom.GetStr(obj, "uuid")
         flags := _flags(dom.GetProp(obj, "properties"))
         _add_record(i, svc + "\x1f" + uuid + "\x1f" + str.FromInt(flags))
+        k := _char(_ids[i], svc, uuid)
+        if k >= 0:
+            if not _live[k]:
+                if _chars[k] != obj:
+                    _chars.Set(k, obj)
+                    _hearing.Set(k, false)
+                end
+                _props.Set(k, flags)
+                _live.Set(k, true)
+            end
+            ret
+        end
         _keys.Push(_ids[i] + "|" + svc + "|" + uuid)
         _chars.Push(obj)
         _props.Push(flags)
@@ -283,6 +340,8 @@ if defined(SALAM_JS):
         _values.Push("")
         _subbed.Push(false)
         _hearing.Push(false)
+        _live.Push(true)
+        _reading.Push(false)
     end
 
     func _walk(i: int, turn: int, services: i64, at: int):
@@ -312,21 +371,6 @@ if defined(SALAM_JS):
                 _walk(i, turn, services, at + 1)
             end
         end)
-    end
-
-    func _hex(view: i64): str:
-        if salam_js_is_nullish(view):
-            ret ""
-        end
-        n := dom.GetNum(view, "byteLength") as int
-        bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(view, "buffer"), dom.GetNum(view, "byteOffset"), n)
-        digits := "0123456789abcdef"
-        mut out := ""
-        repeat n in i:
-            v := dom.GetNum(bytes, str.FromInt(i)) as int
-            out = out + digits.Substr(v >> 4, 1) + digits.Substr(v & 15, 1)
-        end
-        ret out
     end
 
     func _nibble(c: int): int:
@@ -362,10 +406,7 @@ if defined(SALAM_JS):
         _tails.Set(i, salam_js_call(_tails[i], "then", run, run))
     end
 
-    func _read_end(k: int, key: str, state: int):
-        if _keys[k] != key:
-            ret
-        end
+    func _read_end(k: int, state: int):
         _read_ends.Set(k, _read_ends[k] - 1)
         if _read_ends[k] == 0:
             _reads.Set(k, state)
@@ -373,10 +414,7 @@ if defined(SALAM_JS):
         _wake()
     end
 
-    func _write_end(k: int, key: str, state: int):
-        if _keys[k] != key:
-            ret
-        end
+    func _write_end(k: int, state: int):
         _write_ends.Set(k, _write_ends[k] - 1)
         if _write_ends[k] == 0:
             _writes.Set(k, state)
@@ -384,13 +422,16 @@ if defined(SALAM_JS):
         _wake()
     end
 
-    func _changed(k: int, key: str, view: i64):
-        if _keys[k] != key or _read_ends[k] > 0 or not _subbed[k]:
+    func _changed(k: int, obj: i64, view: i64):
+        if _chars[k] != obj or not _live[k] or not _subbed[k]:
             ret
         end
-        value := _hex(view)
-        _values.Set(k, value)
-        _inbox.Push(str.Replace(key, "|", "\x1f") + "\x1f" + value)
+        if _reading[k]:
+            _held_at.Push(k)
+            _held.Push(view)
+            ret
+        end
+        _hear(k, view)
         _wake()
     end
 
@@ -514,6 +555,9 @@ if defined(SALAM_JS):
         end
         _timers.Set(i, dom.SetTimeout((): _broken(i, turn) end, _connect_ms as i64))
         linked := salam_js_call(dom.Call0(server, "connect"), "then", (_v: i64):
+            if _rounds[i] != turn and (_devs[i] != dev or (_links[i] != 1 and _links[i] != 2)):
+                _d := dom.Call0(server, "disconnect")
+            end
             ret dom.Call0(server, "getPrimaryServices")
         end)
         _p := salam_js_call(linked, "then", (services: i64):
@@ -555,20 +599,27 @@ if defined(SALAM_JS):
     pub func Read(id: str, svc: str, chr: str): bool:
         i := _device(id)
         k := _char(id, svc, chr)
-        if i < 0 or k < 0 or _links[i] != 2:
+        if i < 0 or k < 0 or _links[i] != 2 or not _live[k]:
             ret false
         end
-        key := str.Clone(_keys[k])
         obj := _chars[k]
+        turn := _rounds[i]
         _reads.Set(k, 1)
         _read_ends.Set(k, _read_ends[k] + 1)
-        _queue(i, _rounds[i], (_v: i64):
+        _queue(i, turn, (_v: i64):
+            _reading.Set(k, true)
             ret salam_js_call(salam_js_call(obj, "readValue"), "then", (view: i64):
-                if _keys[k] == key:
+                if _rounds[i] == turn:
+                    _release(k, view)
                     _values.Set(k, _hex(view))
+                    _read_end(k, 2)
                 end
-                _read_end(k, key, 2)
-            end, (e: i64): _read_end(k, key, _fault(e)) end)
+            end, (e: i64):
+                if _rounds[i] == turn:
+                    _release(k, 0 as i64)
+                    _read_end(k, _fault(e))
+                end
+            end)
         end)
         ret true
     end
@@ -578,19 +629,25 @@ if defined(SALAM_JS):
     pub func Write(id: str, svc: str, chr: str, hex: str, response: bool): bool:
         i := _device(id)
         k := _char(id, svc, chr)
-        if i < 0 or k < 0 or _links[i] != 2:
+        if i < 0 or k < 0 or _links[i] != 2 or not _live[k]:
             ret false
         end
-        key := str.Clone(_keys[k])
         obj := _chars[k]
+        turn := _rounds[i]
         data := _bytes(hex)
         method := response ? "writeValueWithResponse" : "writeValueWithoutResponse"
         _writes.Set(k, 1)
         _write_ends.Set(k, _write_ends[k] + 1)
-        _queue(i, _rounds[i], (_v: i64):
+        _queue(i, turn, (_v: i64):
             ret salam_js_call(salam_js_call(obj, method, data), "then", (_d: i64):
-                _write_end(k, key, 2)
-            end, (e: i64): _write_end(k, key, _fault(e)) end)
+                if _rounds[i] == turn:
+                    _write_end(k, 2)
+                end
+            end, (e: i64):
+                if _rounds[i] == turn:
+                    _write_end(k, _fault(e))
+                end
+            end)
         end)
         ret true
     end
@@ -600,22 +657,22 @@ if defined(SALAM_JS):
     pub func Subscribe(id: str, svc: str, chr: str, enable: bool): bool:
         i := _device(id)
         k := _char(id, svc, chr)
-        if i < 0 or k < 0 or _links[i] != 2 or (_props[k] & 48) == 0:
+        if i < 0 or k < 0 or _links[i] != 2 or not _live[k] or (_props[k] & 48) == 0:
             ret false
         end
-        key := str.Clone(_keys[k])
         obj := _chars[k]
+        turn := _rounds[i]
         if enable and not _hearing[k]:
             _hearing.Set(k, true)
             _a := salam_js_call(obj, "addEventListener", "characteristicvaluechanged", (ev: i64):
-                _changed(k, key, dom.GetProp(dom.GetProp(ev, "target"), "value"))
+                _changed(k, obj, dom.GetProp(dom.GetProp(ev, "target"), "value"))
             end)
         end
         _subbed.Set(k, enable)
-        _queue(i, _rounds[i], (_v: i64):
+        _queue(i, turn, (_v: i64):
             done := salam_js_call(obj, enable ? "startNotifications" : "stopNotifications")
             ret salam_js_call(done, "catch", (_e: i64):
-                if enable and _keys[k] == key:
+                if enable and _rounds[i] == turn:
                     _subbed.Set(k, false)
                     _wake()
                 end

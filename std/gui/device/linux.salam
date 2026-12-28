@@ -19,6 +19,8 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     import io
     import mem
     import os
+    import os.dbus
+    import os.desktop.paths
     import os.internal.bluez
     import os.power
     import os.process
@@ -489,13 +491,20 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 
     func _lx_bus_args(method: str): Vector<str>:
         mut args := Vector {} as Vector<str>
-        args.Push("call")
-        args.Push("--session")
-        args.Push("--timeout=3")
-        args.Push("--dest=org.freedesktop.Notifications")
-        args.Push("--object-path=/org/freedesktop/Notifications")
-        args.Push("--method=org.freedesktop.Notifications." + method)
+        args.Push(str.Clone("call"))
+        args.Push(str.Clone("--session"))
+        args.Push(str.Clone("--timeout=3"))
+        args.Push(str.Clone("--dest=org.freedesktop.Notifications"))
+        args.Push(str.Clone("--object-path=/org/freedesktop/Notifications"))
+        args.Push(str.Concat("--method=org.freedesktop.Notifications.", method))
         ret args
+    end
+
+    func _lx_uint32(n: i64): str:
+        digits := str.FromInt(n)
+        out := str.Concat("uint32 ", digits)
+        mem.Free(digits as void*)
+        ret out
     end
 
     func _lx_native_id(id: int): i64:
@@ -509,18 +518,23 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret native
     end
 
-    func _dk_notify_show(id: int, title: str, body: str): bool:
+    func _lx_notify_args(id: int, title: str, body: str): Vector<str>:
         mut args := _lx_bus_args("Notify")
         args.Push(_lx_quote(_dk_app_id()))
-        args.Push("uint32 " + str.FromInt(_lx_native_id(id)))
-        args.Push("\"\"")
+        args.Push(_lx_uint32(_lx_native_id(id)))
+        args.Push(str.Clone("\"\""))
         args.Push(_lx_quote(title))
         args.Push(_lx_quote(body))
-        args.Push("@as []")
-        args.Push("@a{sv} {}")
-        args.Push("int32 -1")
+        args.Push(str.Clone("@as []"))
+        args.Push(str.Clone("@a{sv} {}"))
+        args.Push(str.Clone("int32 -1"))
+        ret args
+    end
+
+    func _dk_notify_show(id: int, title: str, body: str): bool:
+        args := _lx_notify_args(id, title, body)
         reply := _dk_output("gdbus", args)
-        args.Free()
+        args.FreeAll()
         if reply.StartsWith("(uint32 "):
             end_at := str.IndexOf(reply, ",")
             if end_at > 8:
@@ -541,6 +555,92 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret code == 0
     end
 
+    func _lx_armed_dir(): str:
+        data := paths.AppDataDir(_dk_app_id())
+        out := filepath.Join(data, "scheduled")
+        mem.Free(data as void*)
+        ret out
+    end
+
+    func _dk_can_outlive(): bool:
+        mut args := Vector {} as Vector<str>
+        args.Push("-c")
+        args.Push("command -v gdbus >/dev/null 2>&1 || command -v notify-send >/dev/null 2>&1")
+        code := _dk_run("/bin/sh", args)
+        args.Free()
+        ret code == 0
+    end
+
+    func _dk_arm(id: int, title: str, body: str, delay_ms: int): str:
+        if not _dk_can_outlive():
+            ret ""
+        end
+        dir := _lx_armed_dir()
+        defer mem.Free(dir as void*)
+        _made := os.MkdirAll(dir)
+        number := str.FromInt(id)
+        stamp := str.FromInt(time.NowNanos())
+        owner := str.FromInt(os.Pid())
+        name := number + "." + owner + "-" + stamp
+        marker := filepath.Join(dir, name)
+        mem.Free(number as void*)
+        mem.Free(stamp as void*)
+        mem.Free(owner as void*)
+        mem.Free(name as void*)
+        if io.WriteFile(marker, "") < 0:
+            mem.Free(marker as void*)
+            ret ""
+        end
+        script := "end=$(($(date +%s)+$1)); while [ $(date +%s) -lt $end ]; do [ -e \"$2\" ] || exit 0; left=$((end-$(date +%s))); [ $left -gt 20 ] && left=20; sleep $left; done; rm \"$2\" 2>/dev/null || exit 0; a=$3; t=$4; b=$5; shift 5; gdbus \"$@\" || notify-send \"--app-name=$a\" -- \"$t\" \"$b\""
+        launch := "s=setsid; command -v setsid >/dev/null 2>&1 || s=nohup; $s /bin/sh -c \"$0\" salam-notify \"$@\" </dev/null >/dev/null 2>&1 & exit 0"
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("-c"))
+        args.Push(str.Clone(launch))
+        args.Push(str.Clone(script))
+        args.Push(str.FromInt((delay_ms + 999) / 1000 + 2))
+        args.Push(str.Clone(marker))
+        args.Push(str.Clone(_dk_app_id()))
+        args.Push(str.Clone(title))
+        args.Push(str.Clone(body))
+        send := _lx_notify_args(id, title, body)
+        each a in send:
+            args.Push(a)
+        end
+        send.Free()
+        code := _dk_run("/bin/sh", args)
+        args.FreeAll()
+        if code != 0:
+            _r := os.Remove(marker)
+            mem.Free(marker as void*)
+            ret ""
+        end
+        ret marker
+    end
+
+    func _dk_disarm(id: int): bool:
+        dir := _lx_armed_dir()
+        defer mem.Free(dir as void*)
+        if not os.IsDir(dir):
+            ret false
+        end
+        number := str.FromInt(id)
+        front := str.Concat(number, ".")
+        mem.Free(number as void*)
+        defer mem.Free(front as void*)
+        names := os.ListDir(dir)
+        mut found := false
+        each name in names:
+            if name.StartsWith(front):
+                path := filepath.Join(dir, name)
+                found = os.Remove(path) == 0 or found
+                mem.Free(path as void*)
+            end
+            mem.Free(name as void*)
+        end
+        names.Free()
+        ret found
+    end
+
     func _dk_notify_close(id: int): bool:
         native := _lx_native_id(id)
         if native == 0 as i64:
@@ -550,9 +650,9 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         _gone := _lx_ids.Remove(id)
         sync.Unlock(_dk_lock)
         mut args := _lx_bus_args("CloseNotification")
-        args.Push("uint32 " + str.FromInt(native))
+        args.Push(_lx_uint32(native))
         code := _dk_run("gdbus", args)
-        args.Free()
+        args.FreeAll()
         ret code == 0
     end
 

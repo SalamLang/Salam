@@ -274,7 +274,9 @@ window "Sign up"
 
 Names come from `aria label`, `aria labelledby`, a `label`, `alt`, the content, `title` or `placeholder`. A password field only gives one dot per character.
 
-On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows, macOS or Linux desktops yet.
+On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows or macOS yet.
+
+On Linux desktops the same tree is served to Orca and other AT-SPI clients. A page joins the accessibility bus when the desktop says that assistive technology is on (`org.a11y.Status`); `SALAM_A11Y=1` turns it on regardless and `SALAM_A11Y=0` keeps it off. Elements have their role, name, value and states, actions, text entry, sliders and announcements of live regions. Positions are relative to the window, not the screen. It is tested with the AT-SPI library that Orca uses, not yet by listening to Orca.
 
 ## Packages with Android code
 
@@ -309,6 +311,25 @@ manifests. There is no iOS half yet.
 later): `pip.Enter()`, or `pip.EnterOnLeave(true)` to do it when the user leaves.
 The manifest allows it only when the program uses the package. There is no iOS
 half yet, and it has not been tried on a phone.
+
+## Home screen widgets
+
+A widget is declared in the project's `salam.toml` and filled by the program
+with `gui.widget`:
+
+```toml
+[widget.today]
+title = "Today"
+description = "The next task"
+size = "2x1"
+```
+
+```salam fragment
+_shown := widget.Update("today", widget.Content { title = "3 tasks", progress = 0.4 })
+```
+
+Android only for now, built through Gradle.
+[design/HOME_WIDGETS.md](design/HOME_WIDGETS.md) has the details.
 
 ## iOS
 

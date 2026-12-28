@@ -29,6 +29,7 @@ single `page:` file next to a `salam.toml`.
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
 | [cast](cast/main.salam)               | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
+| [widget](widget/main.salam)           | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
 ([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a

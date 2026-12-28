@@ -11,10 +11,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `os.events` (`سیستم عامل.رویدادهای سیستم`) tells a Linux program about system changes: sleep and wake, shutdown, screen lock, user switching and the power saver over D-Bus, and lid, power source, low battery, heat, memory pressure, displays, mounted drives, network, locale, time zone and clock changes from `/sys`, `/proc` and `/etc`. Other platforms report that it is not supported (Part of #5693).
 
 - `net.sane` can use the scanners plugged into this machine: `OpenLocal` (`نشست محلی`) loads libsane and every other function of the package works on it, so USB scanners need no `saned`. Checked with the libsane test backend on Linux, not with a real scanner. Not available on Windows. Part of #5695.
-  \=======
 - Android code of a package can now send events back to the program: `ir.salamlang.plugin.SalamEvents.post(name, text)` in Java or Kotlin reaches `plugin.On` (Persian `افزونه.هنگام`) on the UI thread. `examples/mobile/plugin` is a template package with a battery level and temperature reader. Built into an APK, not yet run on a phone. Part of #5685.
 
-> > > > > > > origin/main
 
 - A new example, `examples/mobile/cast`, plays a video on a DLNA TV or speaker with `device.cast`. Tried against a fake renderer on the same machine, not against a real TV. Part of #5694.
 - `net.http` passes the trace of the request it is handling on to outgoing calls: `http.Client`, `http.Do` and `http.ReverseProxy` send a `traceparent` header with the same trace id and a new span id, unless the call already has one. `http.SetTracePropagation(false)` turns this off. On an API server `req.TraceParent()` now gives a new span id on every call.

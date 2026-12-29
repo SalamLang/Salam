@@ -556,7 +556,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
 - A cached build that fails to link and is built again without the cache no longer logs an error; a real link error is still reported by the second build. A test now removes cached objects between their reuse and the link. #6961.
-- JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs, and an address of string bytes or other memory kept only as a number is no longer lost between events (the last 4096 such buffers are kept) (#6911).
+- JavaScript builds: an address of string bytes or other memory kept only as a number is no longer lost between events (the last 4096 such buffers are kept) (#6911, #7026).
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
 - JavaScript builds: memory from `mem.Allocate` whose address is kept only as a number stays until `mem.Free`, as in a native build; `usize` addresses compare equal after arithmetic; and a sum stored in a local first and then cast to a struct pointer is a build error instead of failing when it runs (Part of #6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
@@ -970,6 +970,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.

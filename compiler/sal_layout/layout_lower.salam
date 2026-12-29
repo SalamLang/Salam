@@ -67,6 +67,7 @@ struct LoLower:
     pub funcs: Vector<str> = Vector {}
     pub loop: int = 0
     pub web: str = "web"
+    pub log: lg.Logger = lg.Logger {}
     pub live: bool = false
     // Each generated loop and the loop it was written as, so that the generated
     // one can be given its position.
@@ -403,8 +404,9 @@ end
 
 func lo_length_unit(unit: str): bool:
     ret str.Len(unit) > 0 and not str.Equals(unit, "ms") and not str.Equals(unit, "s") and
-        not str.Equals(unit, "deg") and not str.Equals(unit, "turn") and
-        not str.Equals(unit, "rad") and not str.Equals(unit, "grad")
+        not str.Equals(unit, "deg") and not str.Equals(
+            unit, "turn"
+        ) and not str.Equals(unit, "rad") and not str.Equals(unit, "grad")
 end
 
 func lo_call_unit(lw &: LoLower, a &: at.Ast, nid: int): str:
@@ -429,8 +431,9 @@ func lo_has_unit(lw &: LoLower, a &: at.Ast, nid: int): bool:
     if n.kind == at.AST_UNARY:
         ret lo_has_unit(lw, a, n.a)
     end
-    if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS or
-        n.op == tok.TK_STAR or n.op == tok.TK_SLASH):
+    if n.kind == at.AST_BINARY and
+        (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS or n.op == tok.TK_STAR or
+            n.op == tok.TK_SLASH):
         ret lo_has_unit(lw, a, n.a) or lo_has_unit(lw, a, n.b)
     end
     ret false
@@ -615,13 +618,15 @@ end
 func lo_json_script(a &: at.Ast, el: int): bool:
     repeat at.ChildCount(a, el) in i:
         item := at.Get(a, at.Child(a, el, i))
-        if item.kind != at.AST_LAYOUT_ATTR or item.a == 0 or
-            not str.Equals(sm.LayoutAttrKey(item.name), "type"):
+        if item.kind != at.AST_LAYOUT_ATTR or item.a == 0 or not str.Equals(
+            sm.LayoutAttrKey(item.name), "type"
+        ):
             continue
         end
         v := at.Get(a, item.a)
-        ret v.kind == at.AST_LITERAL and v.value_kind == tok.TV_STRING and
-            str.EndsWith(v.value_str, "json")
+        ret v.kind == at.AST_LITERAL and v.value_kind == tok.TV_STRING and str.EndsWith(
+            v.value_str, "json"
+        )
     end
     ret false
 end
@@ -758,7 +763,14 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         end
     end
     v := at.Get(a, vid)
-    if v.kind == at.AST_LITERAL or (lo_is_play(an.name) and sm.LayoutPlayIsAnimation(a, vid)):
+    mut play_state := 0
+    if sm.LayoutPlayState(an.name, play_state) and sm.LayoutPlayIsAnimation(a, vid):
+        if v.kind == at.AST_TERNARY:
+            lo_play_dyn(lw, a, attr, vid, play_state)
+        end
+        ret
+    end
+    if v.kind == at.AST_LITERAL:
         ret
     end
     if v.kind == at.AST_TUPLE or v.kind == at.AST_ARRAY_LIT:
@@ -783,8 +795,8 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         at.Put(a, attr, n1)
         ret
     end
-    if not unknown and not lo_refs_runtime(lw, a, vid) and not (g_lo_analysis and
-        (v.kind == at.AST_BINARY or v.kind == at.AST_UNARY)):
+    if not unknown and not lo_refs_runtime(lw, a, vid) and
+        not (g_lo_analysis and (v.kind == at.AST_BINARY or v.kind == at.AST_UNARY)):
         ret
     end
     if lo_std_slot(lw, a, attr, el, vid):
@@ -851,6 +863,53 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
     mut n2 := at.Get(a, attr)
     n2.a = mark
     at.Put(a, attr, n2)
+end
+
+// lo_play_dyn lowers `play` chosen by a condition: each branch becomes what
+// the running page needs, the keyframes natively and a class on the web.
+func lo_play_dyn(lw &: LoLower, a &: at.Ast, attr: int, vid: int, state: int):
+    mut texts := Vector {} as Vector<str>
+    mut nodes := Vector {} as Vector<int>
+    defer texts.Free()
+    defer nodes.Free()
+    if not sm.LayoutPlayBranches(a, vid, texts, nodes):
+        lg.Log(
+            lw.log,
+            lg.PH_CODEGEN,
+            lg.LOG_ERROR,
+            i18.Tr(
+                "'play' takes an animation name, then maybe its duration and its delay (play = Pulse, 2s, 300ms)"
+            )
+        )
+        g_lo_expand_errors++
+        ret
+    end
+    repeat nodes.Len() in i:
+        text := texts.Get(i)
+        mut out := ""
+        if str.Len(text) > 0:
+            if sm.LayoutNativeTarget():
+                out = lo_play_spec(lw.log, a, text)
+            else:
+                out = "salam-play-" + co.I64Toa(g_lo_playdyn_class.Len() as i64)
+                g_lo_playdyn_attr.Push(attr)
+                g_lo_playdyn_text.Push(text)
+                g_lo_playdyn_class.Push(out)
+                g_lo_playdyn_state.Push(state)
+            end
+        end
+        lit := mk_str(a, out, nodes.Get(i))
+        at.Put(a, nodes.Get(i), at.Get(a, lit))
+    end
+    // Natively the attribute is known by this entry even with no class.
+    g_lo_playdyn_attr.Push(attr)
+    g_lo_playdyn_text.Push("")
+    g_lo_playdyn_class.Push("")
+    g_lo_playdyn_state.Push(state)
+    mark := lo_add_slot(lw, a, vid, LoSlot { kind = SL_ATTR, expr = vid })
+    mut n := at.Get(a, attr)
+    n.a = mark
+    at.Put(a, attr, n)
 end
 
 func lo_walk(lw &: LoLower, a &: at.Ast, container: int, el: int, ei: int):
@@ -1201,9 +1260,9 @@ func lo_build_source(lw &: LoLower, a &: at.Ast, doc: str, chunks &: Vector<str>
             if not lo_rec_made(made, t):
                 made.Push(t)
                 funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, "int") +
-                    "__salam_depth: int, __salam_left &: int): str:\n" +
-                    lo_rec_guard(t, lw.web + ".PageDeep") + body + "ret " + lw.web +
-                    ".PagePart(_salam_b)\nend\n\n"
+                    "__salam_depth: int, __salam_left &: int): str:\n" + lo_rec_guard(
+                        t, lw.web + ".PageDeep"
+                    ) + body + "ret " + lw.web + ".PagePart(_salam_b)\nend\n\n"
             end
             body = outer.Pop() + lo_rec_static_call(lw, a, node, open_nodes.Len() > 0)
         else str.Equals(tag, "rec"):
@@ -1446,6 +1505,7 @@ func lo_lower_one(
     end
     mut lw := LoLower { prog = prog }
     lw.web = lo_web_pkg(pack)
+    lw.log = log
     defer lw.slots.Free()
     defer lw.shadow.Free()
     defer lw.funcs.Free()
@@ -1970,7 +2030,9 @@ func lo_em_owner(a &: at.Ast, prog: int, owner: int, names: Vector<str>):
                 break
             end
             if not empty:
-                queries.Push(str.Len(blocked) > 0 ? lo_em_group(q) + " and " + lo_em_group(blocked) : q)
+                queries.Push(
+                    str.Len(blocked) > 0 ? lo_em_group(q) + " and " + lo_em_group(blocked) : q
+                )
                 vals.Push(t.b)
             end
             nq := "not " + lo_em_group(q)

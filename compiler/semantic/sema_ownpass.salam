@@ -232,6 +232,96 @@ func ocp_reaching(body: int, name: str, out &: Vector<int>):
     end
 end
 
+func ocp_forwarded(
+    s &: Sema, a &: at.Ast, c: IoCand, t: IoSite, out &: Vector<int>
+): bool:
+    lam := ocp_value(s, a, c, t)
+    if lam != 0:
+        if not ow_has(out, lam):
+            out.Push(lam)
+        end
+        ret true
+    end
+    if t.lam or at.ChildCount(a, t.call) != at.ChildCount(a, c.fnid):
+        ret false
+    end
+    arg := ow_strip_cast(a, at.Child(a, t.call, c.slot - 1))
+    if arg == 0 or at.KindOf(a, arg) != at.AST_IDENTIFIER:
+        ret false
+    end
+    mut more := Vector {} as Vector<int>
+    ocp_reaching(at.At(a, s.own_fns.Get(t.fi)).a, at.At(a, arg).name, more)
+    each m in more:
+        if not ow_has(out, m):
+            out.Push(m)
+        end
+    end
+    found := more.Len() > 0
+    more.Free()
+    ret found
+end
+
+func ocp_install(
+    ci: int, calls: Vector<int>, lams: Vector<int>, at_call: Vector<int>
+):
+    each inner in calls:
+        g_ocp_inner.Put(inner, ci)
+    end
+    repeat lams.Len() in k:
+        g_ocp_cand.Push(ci)
+        g_ocp_fill.Push(lams.Get(k))
+    end
+    repeat at_call.Len() in j:
+        g_ocp_sites.Put(at_call.Get(j), 1)
+    end
+end
+
+func ocp_chain(
+    s &: Sema, a &: at.Ast, cands: Vector<IoCand>, sites: Vector<IoSite>, done &: Vector<int>
+):
+    mut grew := true
+    mut hops := OCB_HOPS
+    until grew and hops > 0:
+        grew = false
+        hops--
+        repeat cands.Len() in ci:
+            c := cands.Get(ci)
+            if not c.ok or c.sites == 0 or ow_has(done, ci):
+                continue
+            end
+            mut lams := Vector {} as Vector<int>
+            mut known := true
+            each t in sites:
+                if known and t.cand == ci:
+                    known = ocp_forwarded(s, a, c, t, lams)
+                end
+            end
+            if known:
+                mut calls := Vector {} as Vector<int>
+                if ocp_called_only(s, a, c, calls):
+                    mut at_call := Vector {} as Vector<int>
+                    each t in sites:
+                        lam := t.cand == ci ? ocp_value(s, a, c, t) : 0
+                        if lam != 0:
+                            at_call.Push(t.call)
+                            g_ocp_lam.Put(io_key(t.call, c.slot), lam)
+                        end
+                    end
+                    ocp_install(ci, calls, lams, at_call)
+                    at_call.Free()
+                else:
+                    before := g_ocp_rlam.Len()
+                    ocp_note(s, a, c, lams)
+                    grew = grew or g_ocp_rlam.Len() > before
+                end
+                done.Push(ci)
+                calls.Free()
+            end
+            lams.Free()
+        end
+    end
+end
+
 func ocp_cands(s &: Sema, a &: at.Ast, start: int, total: int, cands &: Vector<IoCand>):
     mut fi := start
     until fi < total:
@@ -295,6 +385,7 @@ func ocp_run(s &: Sema, a &: at.Ast, start: int, total: int):
     io_mentions(a, cands, known)
     known.Free()
     firsts.Free()
+    mut done := Vector {} as Vector<int>
     repeat cands.Len() in ci:
         c := cands.Get(ci)
         mut calls := Vector {} as Vector<int>
@@ -312,22 +403,21 @@ func ocp_run(s &: Sema, a &: at.Ast, start: int, total: int):
         end
         if known_sites and not called:
             ocp_note(s, a, c, lams)
+            done.Push(ci)
         end
         if known_sites and called:
-            each inner in calls:
-                g_ocp_inner.Put(inner, ci)
-            end
             repeat lams.Len() in k:
-                g_ocp_cand.Push(ci)
-                g_ocp_fill.Push(lams.Get(k))
-                g_ocp_sites.Put(at_call.Get(k), 1)
                 g_ocp_lam.Put(io_key(at_call.Get(k), c.slot), lams.Get(k))
             end
+            ocp_install(ci, calls, lams, at_call)
+            done.Push(ci)
         end
         calls.Free()
         lams.Free()
         at_call.Free()
     end
+    ocp_chain(s, a, cands, sites, done)
+    done.Free()
     cands.Free()
     sites.Free()
 end

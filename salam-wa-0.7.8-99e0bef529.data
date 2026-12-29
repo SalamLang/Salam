@@ -152505,6 +152505,11 @@ end
 mem.Free(given as void*)
 ret _parse_records(_os_event_files())
 end
+@en "WebFile"
+@fa "پرونده وب"
+pub func WebFile(path: str): i64:
+ret _os_web_file(path)
+end
 @en "ClearPicked"
 @fa "پاک کردن انتخاب شده ها"
 pub func ClearPicked():
@@ -152841,6 +152846,9 @@ end
 func _os_pick_state(): int:
 ret _lx_pick
 end
+func _os_web_file(_path: str): i64:
+ret 0
+end
 func _os_event_files(): str:
 ret str.Clone("")
 end
@@ -152921,6 +152929,9 @@ end
 func _os_pick_state(): int:
 ret salam_host_files_pick_state()
 end
+func _os_web_file(_path: str): i64:
+ret 0
+end
 func _os_event_files(): str:
 ret str.Clone("")
 end
@@ -152971,6 +152982,9 @@ end
 func _os_pick_state(): int:
 ret 0
 end
+func _os_web_file(_path: str): i64:
+ret 0
+end
 func _os_event_files(): str:
 ret str.Clone("")
 end
@@ -153010,6 +153024,7 @@ mut _web_gen := 0
 mut _web_state := 0
 mut _web_records := ""
 mut _web_urls := Vector {} as Vector<str>
+mut _web_files := Vector {} as Vector<i64>
 mut _web_gone := 0
 mut _web_save_state := 0
 func _web_finish(gen: int, state: int, records: str):
@@ -153039,6 +153054,7 @@ repeat count in i:
 f := dom.Call1(list, "item", i as f64)
 url := salam_js_to_str(salam_js_call(api, "createObjectURL", f))
 _web_urls.Push(str.Clone(url))
+_web_files.Push(f)
 size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
 record := url + "\x1f" + _web_plain(dom.GetStr(f, "name")) + "\x1f" + _web_plain(dom.GetStr(f, "type")) + "\x1f" + size
 out = i == 0 ? record : out + "\x1e" + record
@@ -153060,6 +153076,14 @@ ret dom.GetProp(holder, "files")
 end
 end
 ret dom.GetProp(e, "files")
+end
+func _os_web_file(path: str): i64:
+repeat _web_urls.Len() in i:
+if i >= _web_gone and _web_urls[i] == path:
+ret _web_files[i]
+end
+end
+ret dom.Global("__salam_no_file")
 end
 func _os_event_files(): str:
 e := dom.Global("event")
@@ -153183,6 +153207,7 @@ _web_state = 0
 _web_records = ""
 until _web_gone < _web_urls.Len():
 _web_revoke(_web_urls[_web_gone])
+_web_files[_web_gone] = 0
 _web_gone++
 end
 ret true
@@ -153614,6 +153639,9 @@ ret shown
 end
 func _os_pick_state(): int:
 ret _win_pick
+end
+func _os_web_file(_path: str): i64:
+ret 0
 end
 func _os_event_files(): str:
 ret str.Clone("")
@@ -174921,6 +174949,276 @@ pub func OnChange(hook: func ()):
 _change_hook = hook
 _change_set = true
 _listen()
+end
+package upload
+if not defined(SALAM_JS):
+import compress
+import conv
+import os
+import gui.device
+import mem
+import net.http
+import net.mime
+import str
+import sync
+import thread
+extern:
+func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+func ferror(stream: void*): int
+func fclose(stream: void*): int
+end
+mut _mu := sync.NewMutex()
+mut _waiting := Vector {} as Vector<_Job>
+mut _ready := Vector {} as Vector<_Job>
+mut _worker := thread.Thread {}
+mut _busy := false
+mut _watch := 0
+struct _Job:
+pub url: str = ""
+pub field: str = ""
+pub picked: Vector<files.PickedFile> = Vector {}
+pub done: func (Result)
+pub status: int = 0
+pub text: str = ""
+end
+func _web_url(url: str): bool:
+ret str.StartsWithFold(url, "http://") or str.StartsWithFold(url, "https://")
+end
+func _copy(data: void*, n: int): str:
+buf := mem.MustAllocateZeroed((n + 1) as u64)
+mem.Copy(buf, data, n as u64)
+ret buf as str
+end
+func _release(job &: _Job):
+each f in job.picked:
+mem.Free(f.path as void*)
+mem.Free(f.name as void*)
+mem.Free(f.mime as void*)
+end
+job.picked.Free()
+job.picked = Vector {} as Vector<files.PickedFile>
+mem.Free(job.url as void*)
+mem.Free(job.field as void*)
+end
+func _read_exact(path: str, size: int): void*:
+file := os.Open(path, "rb")
+if file == null:
+ret null
+end
+buf := mem.MustAllocateZeroed((size + 1) as u64)
+got := fread(buf, 1 as u64, (size + 1) as u64, file as void*)
+failed := ferror(file as void*) != 0
+_shut := fclose(file as void*)
+if failed or got != (size as u64):
+mem.Free(buf)
+ret null
+end
+ret buf
+end
+func _write_files(w &: mime.MultipartWriter, field: str, picked: Vector<files.PickedFile>): bool:
+each f in picked:
+size := f.size as int
+buf := _read_exact(f.path, size)
+if buf == null:
+ret false
+end
+mime.WriteFileBytes(w, field, f.name, f.mime, buf, size)
+mem.Free(buf)
+end
+ret true
+end
+func _post(job &: _Job):
+mut w := mime.NewMultipartWriter()
+if not _write_files(w, job.field, job.picked):
+compress.BufFree(w.buf)
+job.text = str.Clone("a chosen file cannot be read")
+ret
+end
+mut body := mime.CloseWriter(w)
+kind := mime.ContentTypeHeader(w)
+mut client := http.NewClient()
+client.options.body_len = body.len
+client.SetTimeout(600000)
+block := "Content-Type: " + kind + "\r\n"
+mut r := client.RequestBytes("POST", job.url, block, body.data as str)
+job.status = r.err.Len() == 0 ? r.status : 0
+if r.err.Len() > 0:
+job.text = str.Clone(r.err)
+else r.body.len > 0:
+job.text = _copy(r.body.data, r.body.len)
+else:
+job.text = str.Clone("")
+end
+if r.head.Len() > 0:
+mem.Free(r.head as void*)
+end
+http.FreeResponseText(r)
+compress.BufFree(r.body)
+client.Free()
+compress.BufFree(body)
+end
+func _work(_arg: void*):
+until true:
+sync.Lock(_mu)
+if _waiting.Len() == 0:
+_busy = false
+sync.Unlock(_mu)
+break
+end
+mut job := _waiting[0]
+_waiting.RemoveAt(0)
+sync.Unlock(_mu)
+_post(job)
+_release(job)
+sync.Lock(_mu)
+_ready.Push(job)
+sync.Unlock(_mu)
+end
+end
+func _deliver(): bool:
+mut any := false
+until true:
+sync.Lock(_mu)
+if _ready.Len() == 0:
+if not _busy and _waiting.Len() == 0 and _watch != 0:
+device.Unwatch(_watch)
+_watch = 0
+end
+sync.Unlock(_mu)
+break
+end
+job := _ready[0]
+_ready.RemoveAt(0)
+sync.Unlock(_mu)
+done := job.done
+done(_result(job.status, job.text))
+any = true
+end
+ret any
+end
+func _queue(job: _Job): bool:
+sync.Lock(_mu)
+_waiting.Push(job)
+if not _busy:
+if thread.Valid(_worker):
+thread.Join(_worker)
+end
+_worker = thread.SpawnStack(_work, null, 0 as u64)
+if not thread.Valid(_worker):
+mut dropped := _waiting[_waiting.Len() - 1]
+_waiting.RemoveAt(_waiting.Len() - 1)
+sync.Unlock(_mu)
+_release(dropped)
+ret false
+end
+_busy = true
+end
+sync.Unlock(_mu)
+if _watch == 0:
+_watch = device.Watch(100, (): ret _deliver() end)
+end
+ret true
+end
+func _fail(done: func (Result), why: str): bool:
+job := _Job { done = done, text = str.Clone(why) }
+sync.Lock(_mu)
+_ready.Push(job)
+sync.Unlock(_mu)
+if _watch == 0:
+_watch = device.Watch(100, (): ret _deliver() end)
+end
+ret true
+end
+func _os_send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str): bool:
+if not _web_url(url):
+ret _fail(done, "upload needs a full http or https address outside a web page")
+end
+mut own := Vector {} as Vector<files.PickedFile>
+each f in picked:
+own.Push(files.PickedFile {
+path = str.Clone(f.path),
+name = str.Clone(f.name),
+mime = str.Clone(f.mime),
+size = f.size
+})
+end
+ret _queue(_Job { url = str.Clone(url), field = str.Clone(field), picked = own, done = done })
+end
+end
+@en "upload"
+@fa "فرستنده پرونده"
+package upload
+import device.files
+import str
+const _LIMIT := 67108864
+@en "Result"
+@fa "نتیجه"
+pub struct Result:
+@en "ok"
+@fa "موفق"
+pub ok: bool = false
+@en "status"
+@fa "وضعیت"
+pub status: int = 0
+@en "text"
+@fa "متن"
+pub text: str = ""
+end
+func _result(status: int, text: str): Result:
+ret Result { ok = status >= 200 and status < 300, status = status, text = text }
+end
+func _field_ok(field: str): bool:
+if field.Len() == 0 or field.Len() > 200:
+ret false
+end
+repeat field.Len() in i:
+c := (field[i] as u8) as int
+if c < 32 or c == 34 or c == 92 or c == 127:
+ret false
+end
+end
+ret true
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str = "file"): bool:
+if url.Len() == 0 or picked.Len() == 0 or not _field_ok(field):
+ret false
+end
+mut total := 0 as i64
+each f in picked:
+total += f.size
+end
+if total > (_LIMIT as i64):
+ret false
+end
+ret _os_send(url, picked, done, field)
+end
+package upload
+if defined(SALAM_JS):
+import dom
+import web.browser
+extern:
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_set_prop(obj: i64, name: str, value: i64)
+end
+func _os_send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str): bool:
+list := salam_js_array0()
+each f in picked:
+blob := files.WebFile(f.path)
+if salam_js_is_nullish(blob):
+ret false
+end
+_n := salam_js_call(list, "push", blob)
+end
+picker := salam_js_obj0()
+salam_js_set_prop(picker, "files", list)
+browser.Upload(url, field, picker, 0, (r: browser.Response): done(_result(r.status, r.text)) end)
+ret true
+end
 end
 package usb
 const _size_max := 1048576
@@ -227294,6 +227592,7 @@ func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 func ferror(stream: void*): int
 func fseek(fp: void*, off: int, whence: int): int
 func ftell(fp: void*): int
+func fclose(fp: void*): int
 end
 extern:
 func fflush(stream: void*): int
@@ -227591,7 +227890,7 @@ if put != (k as u64): failed = true end
 off += k
 end
 mem.Free(buf)
-io.Close(f)
+if fclose(f as void*) != 0: failed = true end
 if failed:
 error.Set(error.IOError, "write failed", "WriteAllBytes", path, 0)
 ret -1
@@ -424182,7 +424481,7 @@ const mime__MP_CAP = 131072;
 mime__MP_FIELD_LIMIT38
 const mime__MP_FIELD_LIMIT = 1048576;
 2
-4923
+5023
 __salz_ContentTypeParam74
 function __salz_ContentTypeParam() {
     return { key: "", value: "" };
@@ -424270,6 +424569,23 @@ function mime__mem_find(hay, hay_len, needle, needle_len, start) {
         i = __sal_o32(i + 1);
     }
     return (-1);
+}
+20
+mime__find_delimiter656
+function mime__find_delimiter(hay, hay_len, needle, needle_len, start) {
+    let from = start;
+    while (true) {
+        let at = mime__mem_find(hay, hay_len, needle, needle_len, from);
+        if (at < 0 || __sal_o32(__sal_o32(at + needle_len) + 2) > hay_len) {
+            return at;
+        }
+        let first = __sal_ptradd(hay, __sal_hn(BigInt(at)) + __sal_hn(BigInt(needle_len)))[0];
+        let second = __sal_ptradd(hay, __sal_hn(BigInt(at)) + __sal_hn(BigInt(needle_len)) + __sal_hn(1n))[0];
+        if (first === 45 && second === 45 || first === 13 && second === 10) {
+            return at;
+        }
+        from = __sal_o32(at + 1);
+    }
 }
 12
 mime__is_pad136
@@ -424772,15 +425088,17 @@ function mime_ParamGet(ct, key) {
     return "";
 }
 19
-mime_ParseMultipart3594
+mime_ParseMultipart3637
 function mime_ParseMultipart(data, n, boundary) {
     let out = { items: [], owned: [] };
     let delim = `--${boundary}`;
     let dbytes = __sal_bytes(delim);
     let dlen = __sal_len(delim);
+    let needle = `\r\n--${boundary}`;
     let pos = mime__mem_find(data, n, dbytes, dlen, 0);
     if (pos < 0) {
         const __retv3 = out;
+        mem_Free(__sal_bytes(needle));
         mem_Free(__sal_bytes(delim));
         return __retv3;
     }
@@ -424806,7 +425124,7 @@ function mime_ParseMultipart(data, n, boundary) {
             done = true;
             continue;
         }
-        let next_boundary = mime__mem_find(data, n, dbytes, dlen, header_start);
+        let next_boundary = mime__find_delimiter(data, n, __sal_bytes(needle), __sal_len(needle), __sal_o32(sep + 4));
         if (next_boundary < 0) {
             done = true;
             continue;
@@ -424837,24 +425155,22 @@ function mime_ParseMultipart(data, n, boundary) {
         (() => { const __ref = [lines]; const __r = mime__free_strs(__ref); lines = __ref[0]; return __r; })();
         mem_Free(__sal_bytes(header_text));
         let body_start = __sal_o32(sep + 4);
-        let body_end = next_boundary;
-        if (__sal_o32(body_end - 2, 1) >= body_start) {
-            body_end = __sal_o32(body_end - 2, 1);
-        }
-        let blen = __sal_o32(body_end - body_start, 1);
+        let blen = __sal_o32(next_boundary - body_start, 1);
         if (blen > 0) {
             let src = __sal_ptradd(data, __sal_hn(BigInt(body_start)));
             (() => { const __ref2 = [part.body]; const __r2 = compress_BufPushBytes(__ref2, src, blen); part.body = __ref2[0]; return __r2; })();
+            part.size = blen;
         }
         out.items.push(part);
-        pos = __sal_o32(next_boundary + dlen);
+        pos = __sal_o32(next_boundary + __sal_len(needle));
     }
     const __retv4 = out;
+    mem_Free(__sal_bytes(needle));
     mem_Free(__sal_bytes(delim));
     return __retv4;
 }
 23
-mime_ParseMultipartFile9163
+mime_ParseMultipartFile9261
 function mime_ParseMultipartFile(path, boundary, prefix) {
     let out = { items: [], owned: [] };
     let fp = compress_FileOpenRead(path);
@@ -424952,7 +425268,8 @@ function mime_ParseMultipartFile(path, boundary, prefix) {
                     state = 3;
                 }
             } else {
-                let at = mime__mem_find(base, avail, __sal_bytes(needle), nlen, 0);
+                let at = mime__find_delimiter(base, avail, __sal_bytes(needle), nlen, 0);
+                let found = at >= 0 && (eof || __sal_o32(__sal_o32(at + nlen) + 2) <= avail);
                 let take = 0;
                 if (at >= 0) {
                     take = at;
@@ -424994,7 +425311,7 @@ function mime_ParseMultipartFile(path, boundary, prefix) {
                     }
                     pos = __sal_o32(pos + take);
                 }
-                if (at >= 0) {
+                if (found) {
                     pos = __sal_o32(pos + nlen);
                     if (to_disk) {
                         (() => { const __ref27 = [sink]; const __r11 = compress_SinkClose(__ref27); sink = __ref27[0]; return __r11; })();
@@ -425188,7 +425505,7 @@ std/net/mime/mime.salam15
 std/os/os.salam17
 std/str/str.salam17
 std/dom/dom.salam2
-1111
+1211
 files__hook41
 let files__hook = () => {
     return;
@@ -425217,6 +425534,9 @@ let files__web_records = "";
 15
 files__web_urls26
 let files__web_urls = [];
+16
+files__web_files27
+let files__web_files = [];
 15
 files__web_gone25
 let files__web_gone = 0;
@@ -425224,7 +425544,7 @@ let files__web_gone = 0;
 files__web_save_state31
 let files__web_save_state = 0;
 2
-5817
+6017
 __salz_PickedFile88
 function __salz_PickedFile() {
     return { path: "", name: "", mime: "", size: 0n };
@@ -425637,6 +425957,11 @@ function files_EventFiles() {
     mem_Free(__sal_bytes(given));
     return files__parse_records(files__os_event_files());
 }
+13
+files_WebFile70
+function files_WebFile(path) {
+    return files__os_web_file(path);
+}
 17
 files_ClearPicked113
 function files_ClearPicked() {
@@ -425702,7 +426027,7 @@ function files__web_plain(s) {
     return str_Replace(a, "\u001f", "");
 }
 21
-files__web_records_of843
+files__web_records_of877
 function files__web_records_of(list) {
     let count = (__sal_hn(list) === null || __sal_hn(list) === undefined) ? 0 : Math.min(Math.max(Math.trunc(Number(__sal_hn(list)["length"] || 0)) || 0, -2147483648), 2147483647);
     let api = __sal_hb(globalThis["URL"]);
@@ -425711,6 +426036,7 @@ function files__web_records_of(list) {
         let f = __sal_hb(__sal_hn(list)["item"](Number(i)));
         let url = String(__sal_hn(__sal_hb(__sal_hn(api)["createObjectURL"](__sal_hn(f)))));
         files__web_urls.push(str_Clone(url));
+        files__web_files.push(f);
         let size = conv_FormatFloatPrec(Number(__sal_hn(f)["size"] || 0), 0);
         let record = `${url}\u001f${files__web_plain(String(__sal_hn(f)["name"] || ""))}\u001f${files__web_plain(String(__sal_hn(f)["type"] || ""))}\u001f${size}`;
         out = i === 0 ? record : `${out}\u001e${record}`;
@@ -425738,6 +426064,16 @@ function files__web_event_list(e) {
         }
     }
     return __sal_hb(__sal_hn(e)["files"]);
+}
+18
+files__os_web_file342
+function files__os_web_file(path) {
+    for (let i = 0, count = __sal_len(files__web_urls); i < count; i++) {
+        if (i >= files__web_gone && files__web_urls[__sal_vi(files__web_urls, i)] === path) {
+            return files__web_files[__sal_vi(files__web_files, i)];
+        }
+    }
+    return __sal_hb(globalThis["__salam_no_file"]);
 }
 21
 files__os_event_files476
@@ -425888,7 +426224,7 @@ function files__os_cancel() {
     return true;
 }
 15
-files__os_clear376
+files__os_clear455
 function files__os_clear() {
     if (files__web_state === 1) {
         return false;
@@ -425897,6 +426233,7 @@ function files__os_clear() {
     files__web_records = "";
     while (files__web_gone < __sal_len(files__web_urls)) {
         files__web_revoke(files__web_urls[__sal_vi(files__web_urls, files__web_gone)]);
+        files__web_files[__sal_vi(files__web_files, files__web_gone, 1)] = 0n;
         files__web_gone = __sal_o32(files__web_gone + 1);
     }
     return true;
@@ -577449,6 +577786,21 @@ i++
 end
 ret -1
 end
+func _find_delimiter(hay: void*, hay_len: int, needle: void*, needle_len: int, start: int): int:
+mut from := start
+until true:
+at := _mem_find(hay, hay_len, needle, needle_len, from)
+if at < 0 or at + needle_len + 2 > hay_len:
+ret at
+end
+first := ((hay as i64 + at + needle_len) as i8*)[0]
+second := ((hay as i64 + at + needle_len + 1) as i8*)[0]
+if (first == 45 and second == 45) or (first == 13 and second == 10):
+ret at
+end
+from = at + 1
+end
+end
 func _is_pad(c: int, tail: bool): bool:
 if c == 32 or c == 9: ret true end
 ret tail and (c == 13 or c == 10)
@@ -577742,6 +578094,8 @@ delim := "--" + boundary
 dbytes := delim as void*
 dlen := delim.Len()
 defer mem.Free(delim as void*)
+needle := "\r\n--" + boundary
+defer mem.Free(needle as void*)
 mut pos := _mem_find(data, n, dbytes, dlen, 0)
 if pos < 0: ret out end
 pos += dlen
@@ -577766,7 +578120,7 @@ if sep < 0:
 done = true
 continue
 end
-next_boundary := _mem_find(data, n, dbytes, dlen, header_start)
+next_boundary := _find_delimiter(data, n, needle as void*, needle.Len(), sep + 4)
 if next_boundary < 0:
 done = true
 continue
@@ -577797,17 +578151,14 @@ out.owned.Push((part.content_type as void*) as i64)
 _free_strs(lines)
 mem.Free(header_text as void*)
 body_start := sep + 4
-mut body_end := next_boundary
-if body_end - 2 >= body_start:
-body_end -= 2
-end
-blen := body_end - body_start
+blen := next_boundary - body_start
 if blen > 0:
 src := (data as i64 + body_start) as void*
 compress.BufPushBytes(part.body, src, blen)
+part.size = blen
 end
 out.items.Push(part)
-pos = next_boundary + dlen
+pos = next_boundary + needle.Len()
 end
 ret out
 end
@@ -577902,7 +578253,8 @@ end
 state = 3
 end
 else:
-at := _mem_find(base, avail, needle as void*, nlen, 0)
+at := _find_delimiter(base, avail, needle as void*, nlen, 0)
+found := at >= 0 and (eof or at + nlen + 2 <= avail)
 mut take := 0
 if at >= 0: take = at
 else:
@@ -577936,7 +578288,7 @@ part.size += take
 end
 pos += take
 end
-if at >= 0:
+if found:
 pos += nlen
 if to_disk: compress.SinkClose(sink) end
 out.items.Push(part)

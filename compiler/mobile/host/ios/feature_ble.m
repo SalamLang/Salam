@@ -416,6 +416,23 @@ int salam_host_ble_supported(void)
     return r;
 }
 
+int salam_host_ble_scan(const char *filter, int seconds)
+{
+#if SALAM_HOST_BLUETOOTH
+    NSMutableArray<CBUUID *> *services = [NSMutableArray new];
+    for (NSString *part in [ble_str(filter) componentsSeparatedByString:@"|"]) {
+        if (part.length > 0) {
+            [services addObject:[CBUUID UUIDWithString:part]];
+        }
+    }
+    return services.count > 0 ? bt_start(seconds, services) : 0;
+#else
+    (void)filter;
+    (void)seconds;
+    return 0;
+#endif
+}
+
 int salam_host_ble_connect(const char *id)
 {
     __block int r = 0;

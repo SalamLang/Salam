@@ -777,22 +777,29 @@ object Host {
 
     @JvmStatic
     @Synchronized
-    fun btScan(seconds: Int): Boolean {
+    fun btScan(seconds: Int): Boolean = btScanFor("", seconds)
+
+    @Synchronized
+    fun btScanFor(filter: String, seconds: Int): Boolean {
         val a = activity ?: return false
         if (android.os.Build.VERSION.SDK_INT < 21) return false
         if (!granted(a, androidPermissions("bluetooth"))) return false
-        return scanLe(a, seconds)
+        val services = filter.split('|').filter { it.isNotEmpty() }
+        return scanLe(a, services, seconds)
     }
 
     @android.annotation.TargetApi(21)
-    private fun scanLe(a: Activity, seconds: Int): Boolean {
+    private fun scanLe(a: Activity, services: List<String>, seconds: Int): Boolean {
         return try {
             val ad = adapter(a) ?: return false
             if (!ad.isEnabled) return false
             val scanner = ad.bluetoothLeScanner ?: return false
             btStop()
             synchronized(found) { found.clear() }
-            for (d in ad.bondedDevices ?: emptySet()) remember(d.address, field(d.name), 0, true)
+            val wanted = services.map { android.os.ParcelUuid(java.util.UUID.fromString(it)) }
+            for (d in ad.bondedDevices ?: emptySet()) {
+                if (wanted.isEmpty() || d.uuids?.any { it in wanted } == true) remember(d.address, field(d.name), 0, true)
+            }
             val callback = object : android.bluetooth.le.ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: android.bluetooth.le.ScanResult) {
                     val name = try {
@@ -808,7 +815,12 @@ object Host {
                 }
             }
             scanCallback = callback
-            scanner.startScan(callback)
+            if (wanted.isEmpty()) {
+                scanner.startScan(callback)
+            } else {
+                val filters = wanted.map { android.bluetooth.le.ScanFilter.Builder().setServiceUuid(it).build() }
+                scanner.startScan(filters, android.bluetooth.le.ScanSettings.Builder().build(), callback)
+            }
             val round = ++scanRound
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 if (round == scanRound) btStop()

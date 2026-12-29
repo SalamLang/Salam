@@ -1,0 +1,416 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include tok "../token.salam"
+include i18 "../i18n.salam"
+
+const OL_CODE := 378
+const OL_OTHER := 0
+const OL_LIT := 1
+const OL_MAYBE := 2
+
+func ol_strip(a &: at.Ast, nid: int): int:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    ret cur
+end
+
+func ol_lit_line(a &: at.Ast, nid: int): u64:
+    ret at.At(a, nid).begin_line
+end
+
+func ol_text(a &: at.Ast, e: int): bool:
+    ret su_str_lit(a, e) and not su_lit_empty(a, e)
+end
+
+func ol_fn_returns(s &: Sema, a &: at.Ast, call: int, line &: u64): int:
+    decl := su_call_decl(s, call)
+    if decl == 0 or at.KindOf(a, decl) != at.AST_FUNC_DEF or at.At(a, decl).is_extern or
+        at.At(a, decl).a == 0 or not str.Equals(at.At(a, call).type_str, "str"):
+        ret OL_OTHER
+    end
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, at.At(a, decl).a, at.AST_RETURN, rets)
+    mut lit := false
+    mut other := false
+    each r in rets:
+        if at.At(a, decl).is_throws and at.At(a, r).is_throws:
+            continue
+        end
+        h := om_holder(a, decl, r)
+        if h == 0:
+            other = true
+            continue
+        end
+        e := ol_strip(a, at.At(a, h).a)
+        if ol_text(a, e):
+            lit = true
+            line = ol_lit_line(a, r)
+        else e != 0 and at.KindOf(a, e) == at.AST_TERNARY:
+            b := ol_text(a, ol_strip(a, at.At(a, e).b))
+            c := ol_text(a, ol_strip(a, at.At(a, e).c))
+            if b or c:
+                lit = true
+                line = ol_lit_line(a, r)
+            end
+            if not b or not c:
+                other = true
+            end
+        else:
+            other = true
+        end
+    end
+    rets.Free()
+    if not lit:
+        ret OL_OTHER
+    end
+    ret other ? OL_MAYBE : OL_LIT
+end
+
+func ol_value(s &: Sema, a &: at.Ast, e0: int, line &: u64, fname &: str): int:
+    e := ol_strip(a, e0)
+    if e == 0:
+        ret OL_OTHER
+    end
+    if su_str_lit(a, e):
+        line = ol_lit_line(a, e)
+        ret OL_LIT
+    end
+    if at.KindOf(a, e) == at.AST_TERNARY:
+        x := ol_value(s, a, at.At(a, e).b, line, fname)
+        y := ol_value(s, a, at.At(a, e).c, line, fname)
+        if x == y:
+            ret x
+        end
+        ret OL_OTHER
+    end
+    if at.KindOf(a, e) != at.AST_CALL:
+        ret OL_OTHER
+    end
+    v := ol_fn_returns(s, a, e, line)
+    callee := at.At(a, e).a
+    if v != OL_OTHER and callee != 0:
+        fname = at.At(a, callee).name
+    end
+    ret v
+end
+
+func ol_binds(a &: at.Ast, nid: int, name: str, values &: Vector<int>): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if n.ref_arg and k == at.AST_IDENTIFIER and str.Equals(n.name, name):
+        ret false
+    end
+    if k == at.AST_DESTRUCT:
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, nid, name, refs)
+        used := refs.Len() > 0
+        refs.Free()
+        if used:
+            ret false
+        end
+    end
+    if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
+        if str.Equals(n.name, name):
+            if n.a == 0:
+                ret false
+            end
+            values.Push(n.a)
+        end
+    else k == at.AST_ASSIGN:
+        l := n.a
+        if l != 0 and at.KindOf(a, l) == at.AST_IDENTIFIER and str.Equals(at.At(a, l).name, name):
+            if n.op != tok.TK_ASSIGN:
+                ret false
+            end
+            values.Push(n.b)
+        end
+    else k != at.AST_IDENTIFIER and k != at.AST_MEMBER and k != at.AST_FIELD_INIT and
+        k != at.AST_LITERAL and k != at.AST_CALL and k != at.AST_STRUCT_LIT and
+        str.Equals(n.name, name):
+        ret false
+    end
+    if not ol_binds(a, n.a, name, values) or not ol_binds(a, n.b, name, values) or
+        not ol_binds(a, n.c, name, values) or not ol_binds(a, n.d, name, values):
+        ret false
+    end
+    repeat at.ChildCount(a, nid) in i:
+        if not ol_binds(a, at.Child(a, nid, i), name, values):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ol_is_local(a &: at.Ast, fnid: int, name: str): bool:
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, at.At(a, fnid).a, at.AST_VAR_DECL, decls)
+    su_collect_kind(a, at.At(a, fnid).a, at.AST_CONST_DECL, decls)
+    mut found := false
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            found = true
+        end
+    end
+    decls.Free()
+    ret found
+end
+
+func ol_freed(s &: Sema, a &: at.Ast, fnid: int, arg: int, line &: u64, fname &: str): int:
+    e := ol_strip(a, arg)
+    if e == 0:
+        ret OL_OTHER
+    end
+    if at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret ol_value(s, a, e, line, fname)
+    end
+    name := at.At(a, e).name
+    mut values := Vector {} as Vector<int>
+    mut ok := ol_is_local(a, fnid, name)
+    repeat at.ChildCount(a, fnid) in i:
+        c := at.Child(a, fnid, i)
+        if c != 0 and str.Equals(at.At(a, c).name, name):
+            ok = false
+        end
+    end
+    ok = ok and ol_binds(a, at.At(a, fnid).a, name, values)
+    mut lits := 0
+    mut maybe := false
+    mut maybe_line := 0 as u64
+    mut maybe_name := ""
+    if ok:
+        each v in values:
+            mut at_line := 0 as u64
+            mut owner := ""
+            got := ol_value(s, a, v, at_line, owner)
+            if got == OL_LIT:
+                lits++
+                line = at_line
+                fname = owner
+            else got == OL_MAYBE:
+                maybe = true
+                maybe_line = at_line
+                maybe_name = owner
+            end
+        end
+    end
+    total := values.Len()
+    values.Free()
+    if total > 0 and lits == total:
+        ret OL_LIT
+    end
+    if maybe:
+        line = maybe_line
+        fname = maybe_name
+        ret OL_MAYBE
+    end
+    ret OL_OTHER
+end
+
+func ol_report(s &: Sema, a &: at.Ast, nid: int, kind: int, line: u64, fname: str):
+    if s.lit_hold:
+        s.lit_files.Push(s.file)
+        s.lit_nids.Push(nid)
+        s.lit_kinds.Push(kind)
+        s.lit_lines.Push(line)
+        s.lit_names.Push(fname)
+        ret
+    end
+    help := i18.Tr("free only strings built at run time; to return a literal from a function whose result is freed, return a copy of it")
+    saved_file := sema_use_decl_file(s, a, nid)
+    if kind == OL_MAYBE:
+        swarn_help(
+            s,
+            OL_CODE,
+            span_of(a, nid),
+            co.Format2(
+                i18.Tr("'%s' can return a string literal (line %u), and freeing a literal crashes"),
+                co.ArgStr(fname),
+                co.ArgUint(line)
+            ),
+            help
+        )
+    else:
+        serr_help(
+            s,
+            OL_CODE,
+            span_of(a, nid),
+            co.Format1(
+                i18.Tr("this frees a string literal (line %u), which crashes at run time"),
+                co.ArgUint(line)
+            ),
+            help
+        )
+    end
+    s.file = saved_file
+end
+
+func ol_read_only(key: str): bool:
+    ret str.Equals(key, "len") or str.Equals(key, "get") or str.Equals(key, "has") or
+        str.Equals(key, "contains") or str.Equals(key, "index_of") or str.Equals(key, "is_empty") or
+        str.Equals(key, "size") or str.Equals(key, "join") or str.Equals(key, "reserve")
+end
+
+func ol_scan_container(
+    s &: Sema,
+    a &: at.Ast,
+    nid: int,
+    name: str,
+    lit_line &: u64,
+    all &: Vector<int>,
+    bad &: bool
+):
+    if nid == 0 or bad:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if k == at.AST_IDENTIFIER and str.Equals(n.name, name):
+        bad = true
+        ret
+    end
+    if k == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
+        recv := at.At(a, n.a).a
+        if recv != 0 and at.KindOf(a, recv) == at.AST_IDENTIFIER and
+            str.Equals(at.At(a, recv).name, name):
+            mn := at.At(a, n.a).name
+            key := su_method_key(mn)
+            argc := at.ChildCount(a, nid)
+            if su_is_free_name(mn):
+                if not str.Equals(key, "free"):
+                    all.Push(nid)
+                end
+            else str.Equals(key, "push") or str.Equals(key, "insert") or str.Equals(key, "put"):
+                repeat argc in i:
+                    e := ol_strip(a, at.Child(a, nid, i))
+                    if lit_line == (0 as u64) and e != 0 and su_str_lit(a, e) and not at.WasJoined(a, e):
+                        lit_line = ol_lit_line(a, e)
+                    end
+                end
+            else not ol_read_only(key):
+                bad = true
+                ret
+            end
+            repeat argc in j:
+                ol_scan_container(s, a, at.Child(a, nid, j), name, lit_line, all, bad)
+            end
+            ret
+        end
+    end
+    ol_scan_container(s, a, n.a, name, lit_line, all, bad)
+    ol_scan_container(s, a, n.b, name, lit_line, all, bad)
+    ol_scan_container(s, a, n.c, name, lit_line, all, bad)
+    ol_scan_container(s, a, n.d, name, lit_line, all, bad)
+    repeat at.ChildCount(a, nid) in ci:
+        ol_scan_container(s, a, at.Child(a, nid, ci), name, lit_line, all, bad)
+    end
+end
+
+func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
+    name := at.At(a, decl).name
+    init := at.At(a, decl).a
+    if init == 0 or str.Len(name) == 0:
+        ret
+    end
+    ts := at.At(a, init).type_str
+    if not ow_is_container(ts) or str.EndsWith(ts, "*"):
+        ret
+    end
+    e := ol_strip(a, init)
+    if at.KindOf(a, e) != at.AST_STRUCT_LIT or not sf_empty_lit(a, e):
+        ret
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, at.At(a, fnid).a, at.AST_VAR_DECL, decls)
+    mut same := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            same++
+        end
+    end
+    decls.Free()
+    if same != 1:
+        ret
+    end
+    mut line := 0 as u64
+    mut all := Vector {} as Vector<int>
+    mut bad := false
+    ol_scan_container(s, a, at.At(a, fnid).a, name, line, all, bad)
+    if not bad and line != (0 as u64):
+        each c in all:
+            if at.At(a, c).begin_line >= (line as u32):
+                ol_report(s, a, c, OL_LIT, line, "")
+            end
+        end
+    end
+    all.Free()
+end
+
+func ol_calls(s &: Sema, a &: at.Ast, fnid: int):
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, at.At(a, fnid).a, at.AST_CALL, calls)
+    each c in calls:
+        callee := at.At(a, c).a
+        if callee == 0:
+            continue
+        end
+        is_free := at.KindOf(a, callee) == at.AST_MEMBER and str.Equals(at.At(a, callee).name, "Free") and
+            at.ChildCount(a, c) == 1 and ow_is_mem_pkg(s, a, at.At(a, callee).a)
+        repeat at.ChildCount(a, c) in i:
+            arg := at.Child(a, c, i)
+            if arg == 0 or not (is_free or SuArgMustFree(s, c, i + 1)):
+                continue
+            end
+            mut line := 0 as u64
+            mut fname := ""
+            kind := ol_freed(s, a, fnid, arg, line, fname)
+            if kind == OL_LIT or (kind == OL_MAYBE and is_free):
+                ol_report(s, a, c, kind, line, fname)
+            end
+        end
+    end
+    calls.Free()
+end
+
+func SemaReportLiteralFree(s &: Sema, a &: at.Ast):
+    repeat s.lit_nids.Len() in i:
+        s.file = s.lit_files.Get(i)
+        ol_report(s, a, s.lit_nids.Get(i), s.lit_kinds.Get(i), s.lit_lines.Get(i), s.lit_names.Get(i))
+    end
+    s.lit_files.Clear()
+    s.lit_nids.Clear()
+    s.lit_kinds.Clear()
+    s.lit_lines.Clear()
+    s.lit_names.Clear()
+end
+
+func SemaCheckLiteralFree(s &: Sema, a &: at.Ast, fnid: int):
+    body := at.At(a, fnid).a
+    ol_calls(s, a, fnid)
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    each d in decls:
+        ol_container(s, a, fnid, d)
+    end
+    decls.Free()
+end

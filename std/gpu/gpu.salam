@@ -29,6 +29,7 @@ const _GL_RENDERER := 7937
 
 mut _egl := null as void*
 mut _gles := null as void*
+mut _serial := 0
 
 @en "Buffer"
 @fa "میانگیر"
@@ -42,6 +43,9 @@ pub struct Buffer:
     @en "owner"
     @fa "صاحب"
     pub owner: void* = null
+    @en "serial"
+    @fa "سریال"
+    pub serial: int = 0
 end
 
 @en "Pipeline"
@@ -53,6 +57,9 @@ pub struct Pipeline:
     @en "owner"
     @fa "صاحب"
     pub owner: void* = null
+    @en "serial"
+    @fa "سریال"
+    pub serial: int = 0
 end
 
 struct _Previous:
@@ -60,6 +67,7 @@ struct _Previous:
     pub context: void* = null
     pub draw: void* = null
     pub read: void* = null
+    pub api: u32 = 0
 end
 
 @en "Device"
@@ -68,11 +76,16 @@ pub struct Device:
     display: void* = null
     surface: void* = null
     context: void* = null
+    live: Vector<int> = Vector {}
 
     func _enter(): _Previous throw:
         if this.context == null:
             try _fail("the device is closed")
         end
+        query := _egl_fn("eglQueryAPI") as extern func () u32
+        api := query()
+        bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+        _b := bind(12448 as u32)
         display := _egl_fn("eglGetCurrentDisplay") as extern func () void*
         context := _egl_fn("eglGetCurrentContext") as extern func () void*
         surface := _egl_fn("eglGetCurrentSurface") as extern func (int) void*
@@ -80,12 +93,12 @@ pub struct Device:
             display = display(),
             context = context(),
             draw = surface(12377),
-            read = surface(12378)
+            read = surface(12378),
+            api = api
         }
-        bind := _egl_fn("eglBindAPI") as extern func (u32) u32
-        _b := bind(12448 as u32)
         current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
         if current(this.display, this.surface, this.surface, this.context) == 0:
+            _restore_api(api)
             try _fail("the device could not be used on this thread")
         end
         _clear_errors()
@@ -99,11 +112,37 @@ pub struct Device:
         else:
             _b := current(previous.display, previous.draw, previous.read, previous.context)
         end
+        _restore_api(previous.api)
     end
 
-    func _owns(owner: void*, id: u32) throw:
+    func _owns(owner: void*, id: u32, serial: int) throw:
         if id == 0 or owner != this.context:
             try _fail("the buffer or pipeline does not belong to this device")
+        end
+        if this._slot(serial) < 0:
+            try _fail("the buffer or pipeline was deleted")
+        end
+    end
+
+    func _track(): int:
+        _serial++
+        this.live.Push(_serial)
+        ret _serial
+    end
+
+    func _slot(serial: int): int:
+        repeat this.live.Len() in i:
+            if this.live.Get(i) == serial:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _forget(serial: int):
+        i := this._slot(serial)
+        if i >= 0:
+            this.live.RemoveAt(i)
         end
     end
 
@@ -131,15 +170,23 @@ pub struct Device:
         generate := _gl_fn("glGenBuffers") as extern func (int, void*)
         bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
         data := _gl_fn("glBufferData") as extern func (u32, size, void*, u32)
+        zeros := mem.AllocateZeroed((count * 4) as u64)
+        defer mem.Free(zeros)
+        if zeros == null:
+            try _fail("not enough memory for the buffer")
+        end
         cell := mem.AllocateZeroed(4 as u64) as u32*
         defer mem.Free(cell as void*)
         generate(1, cell as void*)
-        zeros := mem.AllocateZeroed((count * 4) as u64)
-        defer mem.Free(zeros)
         bind(_GL_STORAGE_BUFFER as u32, cell[0])
         data(_GL_STORAGE_BUFFER as u32, (count * 4) as size, zeros, _GL_DYNAMIC_COPY as u32)
-        try _check("the buffer could not be created")
-        ret Buffer { id = cell[0], count = count, owner = this.context }
+        get_error := _gl_fn("glGetError") as extern func () u32
+        if get_error() != 0:
+            remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
+            remove(1, cell as void*)
+            try _fail("the buffer could not be created")
+        end
+        ret Buffer { id = cell[0], count = count, owner = this.context, serial = this._track() }
     end
 
     func _map(buffer: Buffer, count: int, access: int): f32* throw:
@@ -163,7 +210,7 @@ pub struct Device:
     @en "WriteF32"
     @fa "نوشتن اعشاری"
     pub func WriteF32(buffer: Buffer, values &: Vector<f32>) throw:
-        try this._owns(buffer.owner, buffer.id)
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
         count := values.Len()
         if count > buffer.count:
             try _fail("the values do not fit in the buffer")
@@ -183,7 +230,7 @@ pub struct Device:
     @en "ReadF32"
     @fa "خواندن اعشاری"
     pub func ReadF32(buffer: Buffer): Vector<f32> throw:
-        try this._owns(buffer.owner, buffer.id)
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
         previous := try this._enter()
         defer this._leave(previous)
         source := try this._map(buffer, buffer.count, 1)
@@ -237,15 +284,15 @@ pub struct Device:
             delete_program(program)
             throw Error.New(ErrorKind.Syntax, message).OwnMessage().Wrap("gpu")
         end
-        ret Pipeline { program = program, owner = this.context }
+        ret Pipeline { program = program, owner = this.context, serial = this._track() }
     end
 
     @en "Run"
     @fa "اجرا"
     pub func Run(pipeline: Pipeline, buffers &: Vector<Buffer>, x: int, y: int, z: int) throw:
-        try this._owns(pipeline.owner, pipeline.program)
+        try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
         each buffer in buffers:
-            try this._owns(buffer.owner, buffer.id)
+            try this._owns(buffer.owner, buffer.id, buffer.serial)
         end
         if x <= 0 or y <= 0 or z <= 0:
             try _fail("the number of work groups must be above zero")
@@ -268,7 +315,7 @@ pub struct Device:
     @en "DeleteBuffer"
     @fa "حذف میانگیر"
     pub func DeleteBuffer(buffer: Buffer) throw:
-        try this._owns(buffer.owner, buffer.id)
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
         previous := try this._enter()
         defer this._leave(previous)
         remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
@@ -276,16 +323,18 @@ pub struct Device:
         defer mem.Free(cell as void*)
         cell[0] = buffer.id
         remove(1, cell as void*)
+        this._forget(buffer.serial)
     end
 
     @en "DeletePipeline"
     @fa "حذف خط پردازش"
     pub func DeletePipeline(pipeline: Pipeline) throw:
-        try this._owns(pipeline.owner, pipeline.program)
+        try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
         previous := try this._enter()
         defer this._leave(previous)
         remove := _gl_fn("glDeleteProgram") as extern func (u32)
         remove(pipeline.program)
+        this._forget(pipeline.serial)
     end
 
     @en "Close"
@@ -300,6 +349,7 @@ pub struct Device:
         _s := destroy_surface(this.display, this.surface)
         this.context = null
         this.surface = null
+        this.live.Free()
     end
 end
 

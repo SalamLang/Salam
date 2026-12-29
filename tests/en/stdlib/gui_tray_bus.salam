@@ -1,0 +1,426 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.tray
+    import image
+    import mem
+    import os
+    import os.dbus
+    import os.process
+    import str
+    import sync
+    import thread
+    import time
+
+    const WATCHER := "org.kde.StatusNotifierWatcher"
+    const SNI := "org.kde.StatusNotifierItem"
+    const MENU := "com.canonical.dbusmenu"
+    const ITEM_PATH := "/StatusNotifierItem"
+    const MENU_PATH := "/MenuBar"
+
+    mut watcher := dbus.Bus {}
+    mut guard := sync.NewMutex()
+    mut stopping := false
+    mut registered := ""
+    mut registrations := 0
+    mut again := false
+    mut signals := ""
+
+    func check(name: str, got: str, want: str):
+        if got != want:
+            println "FAIL", name
+            println "  got ", got
+            println "  want", want
+        end
+    end
+
+    func yes(value: bool): str:
+        ret value ? "yes" : "no"
+    end
+
+    func register(m: dbus.Message): dbus.Reply:
+        try:
+            name := try (try m.Arg(0)).Str()
+            sync.Lock(guard)
+            registered = str.Clone(name)
+            registrations++
+            sync.Unlock(guard)
+        catch e:
+            println "FAIL register", e.message
+        end
+        ret dbus.Return(Vector {} as Vector<dbus.Value>)
+    end
+
+    func restart_watcher():
+        try:
+            _a := try watcher.ReleaseName(WATCHER)
+            _b := try watcher.RequestName(WATCHER, dbus.name_do_not_queue)
+        catch e:
+            println "FAIL restart", e.message
+        end
+    end
+
+    func serve():
+        until not stopping:
+            try:
+                _n := try watcher.Dispatch(20)
+            catch e:
+                println "FAIL serve", e.message
+                ret
+            end
+            sync.Lock(guard)
+            restart := again
+            again = false
+            sync.Unlock(guard)
+            if restart:
+                restart_watcher()
+            end
+        end
+    end
+
+    func seen(): int:
+        sync.Lock(guard)
+        n := registrations
+        sync.Unlock(guard)
+        ret n
+    end
+
+    func wait_registrations(n: int): bool:
+        mut turns := 0
+        until turns < 250 and seen() < n:
+            time.Sleep(20)
+            turns++
+        end
+        ret seen() >= n
+    end
+
+    func call(bus &: dbus.Bus, path: str, iface: str, member: str, args: Vector<dbus.Value>): str:
+        mut text := ""
+        try:
+            out := try bus.Call(registered, path, iface, member, args)
+            repeat out.Len() in i:
+                text += out.Get(i).Text() + ";"
+            end
+            dbus.FreeValues(out)
+        catch e:
+            text = "error " + e.code
+            e.Release()
+        end
+        dbus.FreeValues(args)
+        ret text
+    end
+
+    func no_args(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func get(bus &: dbus.Bus, path: str, iface: str, name: str): str:
+        ret call(
+            bus,
+            path,
+            dbus.properties_interface,
+            "Get",
+            dbus.Values([dbus.String(iface), dbus.String(name)])
+        )
+    end
+
+    func ints(items: int[]): dbus.Value:
+        mut v := Vector {} as Vector<dbus.Value>
+        each n in items:
+            v.Push(dbus.Int32(n))
+        end
+        ret dbus.Array("i", v)
+    end
+
+    func clicked(bus &: dbus.Bus, id: int, event: str): str:
+        args := dbus.Values([
+            dbus.Int32(id), dbus.String(event), dbus.Variant(
+                dbus.Int32(0 as i32)
+            ), dbus.Uint32(0 as u32)
+        ])
+        ret call(bus, MENU_PATH, MENU, "Event", args)
+    end
+
+    func taken(): str:
+        mut out := ""
+        mut ev := tray.Event {}
+        until tray.Take(ev):
+            if ev.kind == tray.EventKind.Click:
+                out += "click;"
+            else ev.kind == tray.EventKind.DoubleClick:
+                out += "double;"
+            else:
+                out += "menu " + ev.id + ";"
+            end
+        end
+        ret out
+    end
+
+    func host(bus &: dbus.Bus):
+        check(
+            "owner", str.FromInt(registered.StartsWith("org.kde.StatusNotifierItem-") ? 1 : 0), "1"
+        )
+        check("category", get(bus, ITEM_PATH, SNI, "Category"), "<'ApplicationStatus'>;")
+        check("title", get(bus, ITEM_PATH, SNI, "Title"), "<'Idle'>;")
+        check("menu path", get(bus, ITEM_PATH, SNI, "Menu"), "<objectpath '/MenuBar'>;")
+        check("tooltip", get(bus, ITEM_PATH, SNI, "ToolTip"), "<('', @a(iiay) [], 'Idle', '')>;")
+        check("pixmap", get(bus, ITEM_PATH, SNI, "IconPixmap"), "<[(2, 1, [byte 0xff, byte 0x10, byte 0x20, byte 0x30, byte 0xff, byte 0x10, byte 0x20, byte 0x30])]>;")
+        check(
+            "unknown property",
+            get(bus, ITEM_PATH, SNI, "Nope"),
+            "error org.freedesktop.DBus.Error.InvalidArgs"
+        )
+        check("version", get(bus, MENU_PATH, MENU, "Version"), "<uint32 3>;")
+        all := call(
+            bus, ITEM_PATH, dbus.properties_interface, "GetAll", dbus.Values([dbus.String(SNI)])
+        )
+        check("all", yes(all.Includes("IconName") and all.Includes("ItemIsMenu")), "yes")
+        xml := call(bus, ITEM_PATH, dbus.introspectable_interface, "Introspect", no_args())
+        check(
+            "introspect item",
+            yes(
+                xml.Includes(
+                    "NewToolTip"
+                ) and xml.Includes("IconPixmap") and not xml.Includes("dbusmenu")
+            ),
+            "yes"
+        )
+        menu_xml := call(bus, MENU_PATH, dbus.introspectable_interface, "Introspect", no_args())
+        check("introspect menu", yes(menu_xml.Includes("LayoutUpdated")), "yes")
+        layout := call(
+            bus,
+            MENU_PATH,
+            MENU,
+            "GetLayout",
+            dbus.Values(
+                [
+                    dbus.Int32(0 as i32), dbus.Int32(-1 as i32), dbus.Array(
+                        "s", Vector {} as Vector<dbus.Value>
+                    )
+                ]
+            )
+        )
+        check("layout", layout, "uint32 2;(0, {'children-display': <'submenu'>}, [<(1, {'label': <'Show'>, 'enabled': <true>, 'visible': <true>}, @av [])>, <(2, {'type': <'separator'>, 'visible': <true>}, @av [])>, <(3, {'label': <'Auto'>, 'enabled': <true>, 'toggle-type': <'checkmark'>, 'toggle-state': <1>, 'visible': <true>}, @av [])>]);")
+        check(
+            "group",
+            call(
+                bus,
+                MENU_PATH,
+                MENU,
+                "GetGroupProperties",
+                dbus.Values([ints([1, 3]), dbus.Array("s", Vector {} as Vector<dbus.Value>)])
+            ), "[(1, {'label': <'Show'>, 'enabled': <true>, 'visible': <true>}), (3, {'label': <'Auto'>, 'enabled': <true>, 'toggle-type': <'checkmark'>, 'toggle-state': <1>, 'visible': <true>})];")
+        check(
+            "property",
+            call(
+                bus,
+                MENU_PATH,
+                MENU,
+                "GetProperty",
+                dbus.Values([dbus.Int32(1 as i32), dbus.String("label")])
+            ), "<'Show'>;")
+        check(
+            "about",
+            call(bus, MENU_PATH, MENU, "AboutToShow", dbus.Values([dbus.Int32(0 as i32)])), "false;")
+        check(
+            "about group",
+            call(bus, MENU_PATH, MENU, "AboutToShowGroup", dbus.Values([ints([0])])), "@ai [];@ai [];")
+        check(
+            "bad arguments",
+            call(bus, MENU_PATH, MENU, "GetLayout", no_args()),
+            "error org.freedesktop.DBus.Error.InvalidArgs"
+        )
+        check("click item", clicked(bus, 1, "clicked") + clicked(bus, 3, "hovered"), "")
+        entry := dbus.StructOf(
+            [
+                dbus.Int32(3 as i32), dbus.String("clicked"), dbus.Variant(
+                    dbus.Int32(0 as i32)
+                ), dbus.Uint32(0 as u32)
+            ]
+        )
+        check(
+            "group event",
+            call(
+                bus, MENU_PATH, MENU, "EventGroup", dbus.Values([dbus.ArrayOf("(isvu)", [entry])])
+            ), "@ai [];")
+        check(
+            "activate",
+            call(
+                bus,
+                ITEM_PATH,
+                SNI,
+                "Activate",
+                dbus.Values([dbus.Int32(1 as i32), dbus.Int32(2 as i32)])
+            ),
+            ""
+        )
+        check(
+            "second",
+            call(
+                bus,
+                ITEM_PATH,
+                SNI,
+                "SecondaryActivate",
+                dbus.Values([dbus.Int32(1 as i32), dbus.Int32(2 as i32)])
+            ),
+            ""
+        )
+        check("events", taken(), "menu show;menu auto;click;double;")
+    end
+
+    func listen_for(bus &: dbus.Bus) throw:
+        try bus.AddMatch(dbus.SignalRule("", "", SNI, ""))
+        try bus.AddMatch(dbus.SignalRule("", "", MENU, ""))
+        bus.OnSignal(SNI, "", (m: dbus.Message): signals += m.member + ";" end)
+        bus.OnSignal(MENU, "", (m: dbus.Message): signals += m.member + ";" end)
+    end
+
+    func drain(bus &: dbus.Bus):
+        try:
+            repeat 15:
+                _n := try bus.Dispatch(20)
+            end
+        catch e:
+            println "FAIL drain", e.message
+        end
+    end
+
+    func owned(bus &: dbus.Bus, name: str): bool:
+        try:
+            names := try bus.ListNames()
+            mut found := false
+            each n in names:
+                if n == name:
+                    found = true
+                end
+            end
+            names.FreeAll()
+            ret found
+        catch e:
+            e.Release()
+            ret false
+        end
+    end
+
+    func scenario(bus &: dbus.Bus, icon: str) throw:
+        mut items := Vector {} as Vector<tray.Item>
+        items.Push(tray.NewItem("show", "Show"))
+        items.Push(tray.Separator())
+        items.Push(tray.CheckItem("auto", "Auto", true))
+        check("supported", yes(tray.Supported()), "yes")
+        check("show", yes(tray.Show(icon, "Idle", items)), "yes")
+        check("registers", yes(wait_registrations(1)), "yes")
+        host(bus)
+        try listen_for(bus)
+        tray.SetTooltip("Busy")
+        drain(bus)
+        check("tooltip signals", signals, "NewToolTip;NewTitle;")
+        check("new title", get(bus, ITEM_PATH, SNI, "Title"), "<'Busy'>;")
+        signals = ""
+        tray.SetMenu(items)
+        drain(bus)
+        check("menu signal", signals, "LayoutUpdated;")
+        sync.Lock(guard)
+        again = true
+        sync.Unlock(guard)
+        check("registers again", yes(wait_registrations(2)), "yes")
+        name := str.Clone(registered)
+        tray.Hide()
+        drain(bus)
+        check("released", yes(owned(bus, name)), "no")
+        check("hidden", yes(tray.IsShown()), "no")
+        check("shown again", yes(tray.Show(icon, "Back", items)), "yes")
+        check("registers after hide", yes(wait_registrations(3)), "yes")
+        check("back", get(bus, ITEM_PATH, SNI, "Title"), "<'Back'>;")
+        tray.Hide()
+    end
+
+    func start_bus(folder: str): process.Process:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--session"))
+        args.Push(str.Clone("--nofork"))
+        args.Push("--address=unix:path=" + folder + "/bus")
+        bus := process.Start("dbus-daemon", args)
+        args.FreeAll()
+        mut turns := 0
+        until turns < 250 and not os.Exists(folder + "/bus"):
+            time.Sleep(20)
+            turns++
+        end
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + folder + "/bus")
+        ret bus
+    end
+
+    func have_bus(): bool:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--version"))
+        mut p := process.StartCaptured("dbus-daemon", args)
+        args.FreeAll()
+        found := p.pid > 0 and process.Wait(p) == 0
+        process.Cleanup(p)
+        ret found
+    end
+
+    func run():
+        folder := "/tmp/salam-tray-" + os.Pid()
+        _d := os.MkdirAll(folder)
+        mut picture := image.New(2, 1)
+        image.FillHex(picture, "#102030")
+        icon := folder + "/icon.png"
+        _p := image.SavePNG(picture, icon)
+        mut daemon := start_bus(folder)
+        check("no host", yes(tray.Supported()), "no")
+        check(
+            "why",
+            tray.LastError(),
+            "no tray host: nothing owns org.kde.StatusNotifierWatcher on the session bus"
+        )
+        mut bus := dbus.Bus {}
+        try:
+            watcher = try dbus.SessionBus()
+            try watcher.Export("/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", (m: dbus.Message): ret register(m) end)
+            _code := try watcher.RequestName(WATCHER, dbus.name_do_not_queue)
+            bus = try dbus.SessionBus()
+        catch e:
+            println "FAIL watcher", e.message
+        end
+        worker := thread.New(spawn(serve))
+        try:
+            try scenario(bus, icon)
+        catch e:
+            println "FAIL scenario", e.message
+        end
+        stopping = true
+        thread.Join(worker)
+        bus.Close()
+        watcher.Close()
+        process.Kill(daemon)
+        _b := process.Wait(daemon)
+        process.Cleanup(daemon)
+        _r := os.RemoveAll(folder)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        if have_bus():
+            run()
+        end
+    end
+    println "tray bus checked"
+    ret 0
+end

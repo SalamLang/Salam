@@ -171,6 +171,22 @@ func _mem_find(hay: void*, hay_len: int, needle: void*, needle_len: int, start: 
     ret -1
 end
 
+func _find_delimiter(hay: void*, hay_len: int, needle: void*, needle_len: int, start: int): int:
+    mut from := start
+    until true:
+        at := _mem_find(hay, hay_len, needle, needle_len, from)
+        if at < 0 or at + needle_len + 2 > hay_len:
+            ret at
+        end
+        first := ((hay as i64 + at + needle_len) as i8*)[0]
+        second := ((hay as i64 + at + needle_len + 1) as i8*)[0]
+        if (first == 45 and second == 45) or (first == 13 and second == 10):
+            ret at
+        end
+        from = at + 1
+    end
+end
+
 func _is_pad(c: int, tail: bool): bool:
     if c == 32 or c == 9: ret true end
     ret tail and (c == 13 or c == 10)
@@ -482,6 +498,8 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
     dbytes := delim as void*
     dlen := delim.Len()
     defer mem.Free(delim as void*)
+    needle := "\r\n--" + boundary
+    defer mem.Free(needle as void*)
     mut pos := _mem_find(data, n, dbytes, dlen, 0)
     if pos < 0: ret out end
     pos += dlen
@@ -508,7 +526,7 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
             done = true
             continue
         end
-        next_boundary := _mem_find(data, n, dbytes, dlen, header_start)
+        next_boundary := _find_delimiter(data, n, needle as void*, needle.Len(), sep + 4)
         if next_boundary < 0:
             done = true
             continue
@@ -541,17 +559,14 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
         mem.Free(header_text as void*)
 
         body_start := sep + 4
-        mut body_end := next_boundary
-        if body_end - 2 >= body_start:
-            body_end -= 2
-        end
-        blen := body_end - body_start
+        blen := next_boundary - body_start
         if blen > 0:
             src := (data as i64 + body_start) as void*
             compress.BufPushBytes(part.body, src, blen)
+            part.size = blen
         end
         out.items.Push(part)
-        pos = next_boundary + dlen
+        pos = next_boundary + needle.Len()
     end
     ret out
 end
@@ -645,7 +660,8 @@ pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartPar
                 state = 3
             end
         else:
-            at := _mem_find(base, avail, needle as void*, nlen, 0)
+            at := _find_delimiter(base, avail, needle as void*, nlen, 0)
+            found := at >= 0 and (eof or at + nlen + 2 <= avail)
             mut take := 0
             if at >= 0: take = at
             else:
@@ -679,7 +695,7 @@ pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartPar
                 end
                 pos += take
             end
-            if at >= 0:
+            if found:
                 pos += nlen
                 if to_disk: compress.SinkClose(sink) end
                 out.items.Push(part)

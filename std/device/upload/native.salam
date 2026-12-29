@@ -1,0 +1,221 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package upload
+
+if not defined(SALAM_JS):
+    import compress
+    import conv
+    import os
+    import gui.device
+    import mem
+    import net.http
+    import net.mime
+    import str
+    import sync
+    import thread
+
+    extern:
+        func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+        func ferror(stream: void*): int
+        func fclose(stream: void*): int
+    end
+
+    mut _mu := sync.NewMutex()
+    mut _waiting := Vector {} as Vector<_Job>
+    mut _ready := Vector {} as Vector<_Job>
+    mut _worker := thread.Thread {}
+    mut _busy := false
+    mut _watch := 0
+
+    struct _Job:
+        pub url: str = ""
+        pub field: str = ""
+        pub picked: Vector<files.PickedFile> = Vector {}
+        pub done: func (Result)
+        pub status: int = 0
+        pub text: str = ""
+
+    end
+
+    func _web_url(url: str): bool:
+        ret str.StartsWithFold(url, "http://") or str.StartsWithFold(url, "https://")
+    end
+
+    func _copy(data: void*, n: int): str:
+        buf := mem.MustAllocateZeroed((n + 1) as u64)
+        mem.Copy(buf, data, n as u64)
+        ret buf as str
+    end
+
+    func _release(job &: _Job):
+        each f in job.picked:
+            mem.Free(f.path as void*)
+            mem.Free(f.name as void*)
+            mem.Free(f.mime as void*)
+        end
+        job.picked.Free()
+        job.picked = Vector {} as Vector<files.PickedFile>
+        mem.Free(job.url as void*)
+        mem.Free(job.field as void*)
+    end
+
+    func _read_exact(path: str, size: int): void*:
+        file := os.Open(path, "rb")
+        if file == null:
+            ret null
+        end
+        buf := mem.MustAllocateZeroed((size + 1) as u64)
+        got := fread(buf, 1 as u64, (size + 1) as u64, file as void*)
+        failed := ferror(file as void*) != 0
+        _shut := fclose(file as void*)
+        if failed or got != (size as u64):
+            mem.Free(buf)
+            ret null
+        end
+        ret buf
+    end
+
+    func _write_files(w &: mime.MultipartWriter, field: str, picked: Vector<files.PickedFile>): bool:
+        each f in picked:
+            size := f.size as int
+            buf := _read_exact(f.path, size)
+            if buf == null:
+                ret false
+            end
+            mime.WriteFileBytes(w, field, f.name, f.mime, buf, size)
+            mem.Free(buf)
+        end
+        ret true
+    end
+
+    func _post(job &: _Job):
+        mut w := mime.NewMultipartWriter()
+        if not _write_files(w, job.field, job.picked):
+            compress.BufFree(w.buf)
+            job.text = str.Clone("a chosen file cannot be read")
+            ret
+        end
+        mut body := mime.CloseWriter(w)
+        kind := mime.ContentTypeHeader(w)
+        mut client := http.NewClient()
+        client.options.body_len = body.len
+        client.SetTimeout(600000)
+        block := "Content-Type: " + kind + "\r\n"
+        mut r := client.RequestBytes("POST", job.url, block, body.data as str)
+        job.status = r.err.Len() == 0 ? r.status : 0
+        if r.err.Len() > 0:
+            job.text = str.Clone(r.err)
+        else r.body.len > 0:
+            job.text = _copy(r.body.data, r.body.len)
+        else:
+            job.text = str.Clone("")
+        end
+        if r.head.Len() > 0:
+            mem.Free(r.head as void*)
+        end
+        http.FreeResponseText(r)
+        compress.BufFree(r.body)
+        client.Free()
+        compress.BufFree(body)
+    end
+
+    func _work(_arg: void*):
+        until true:
+            sync.Lock(_mu)
+            if _waiting.Len() == 0:
+                _busy = false
+                sync.Unlock(_mu)
+                break
+            end
+            mut job := _waiting[0]
+            _waiting.RemoveAt(0)
+            sync.Unlock(_mu)
+            _post(job)
+            _release(job)
+            sync.Lock(_mu)
+            _ready.Push(job)
+            sync.Unlock(_mu)
+        end
+    end
+
+    func _deliver(): bool:
+        mut any := false
+        until true:
+            sync.Lock(_mu)
+            if _ready.Len() == 0:
+                if not _busy and _waiting.Len() == 0 and _watch != 0:
+                    device.Unwatch(_watch)
+                    _watch = 0
+                end
+                sync.Unlock(_mu)
+                break
+            end
+            job := _ready[0]
+            _ready.RemoveAt(0)
+            sync.Unlock(_mu)
+            done := job.done
+            done(_result(job.status, job.text))
+            any = true
+        end
+        ret any
+    end
+
+    func _queue(job: _Job): bool:
+        sync.Lock(_mu)
+        _waiting.Push(job)
+        if not _busy:
+            if thread.Valid(_worker):
+                thread.Join(_worker)
+            end
+            _worker = thread.SpawnStack(_work, null, 0 as u64)
+            if not thread.Valid(_worker):
+                mut dropped := _waiting[_waiting.Len() - 1]
+                _waiting.RemoveAt(_waiting.Len() - 1)
+                sync.Unlock(_mu)
+                _release(dropped)
+                ret false
+            end
+            _busy = true
+        end
+        sync.Unlock(_mu)
+        if _watch == 0:
+            _watch = device.Watch(100, (): ret _deliver() end)
+        end
+        ret true
+    end
+
+    func _fail(done: func (Result), why: str): bool:
+        job := _Job { done = done, text = str.Clone(why) }
+        sync.Lock(_mu)
+        _ready.Push(job)
+        sync.Unlock(_mu)
+        if _watch == 0:
+            _watch = device.Watch(100, (): ret _deliver() end)
+        end
+        ret true
+    end
+
+    func _os_send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str): bool:
+        if not _web_url(url):
+            ret _fail(done, "upload needs a full http or https address outside a web page")
+        end
+        mut own := Vector {} as Vector<files.PickedFile>
+        each f in picked:
+            own.Push(files.PickedFile {
+                path = str.Clone(f.path), name = str.Clone(f.name), mime = str.Clone(f.mime), size = f.size
+            })
+        end
+        ret _queue(_Job { url = str.Clone(url), field = str.Clone(field), picked = own, done = done })
+    end
+end

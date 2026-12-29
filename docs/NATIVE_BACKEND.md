@@ -456,6 +456,11 @@ calling convention, which is what UEFI specifies, so the generator runs in its
 Windows mode with stack probes (`__chkstk`) turned off, since the firmware
 stack is already committed.
 
+Objects and archives passed to `--link-object` must be COFF, built for example
+with `clang --target=x86_64-unknown-windows-gnu -c` (or
+`aarch64-unknown-windows-gnu`). The built-in PE linker stops with an error on
+an ELF or Mach-O object.
+
 There is no C library to link, so `ng_uefi.salam` holds a small runtime as
 LLVM IR text that the driver appends to the program before it goes through
 the generator:

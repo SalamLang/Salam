@@ -150510,6 +150510,7 @@ package camera
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 import env
 import gui.device
+import image
 import mem
 import str
 end
@@ -150536,6 +150537,7 @@ const _STREAMON := 0x40045612
 const _STREAMOFF := 0x40045613
 const _NV12 := 0x3231564e
 const _YUYV := 0x56595559
+const _MJPEG := 0x47504a4d
 const _BUFFERS := 4
 mut _cam_found := -1
 mut _cam_fd := -1
@@ -150550,6 +150552,7 @@ mut _cam_time := 0.0
 mut _cam_w := 0
 mut _cam_h := 0
 mut _cam_stride := 0
+mut _cam_used := 0
 mut _cam_format := 0
 mut _cam_full := false
 mut _cam_luma := null as u8*
@@ -150627,7 +150630,10 @@ func _best_format(fd: int): int:
 if _has_format(fd, _NV12):
 ret _NV12
 end
-ret _has_format(fd, _YUYV) ? _YUYV : 0
+if _has_format(fd, _YUYV):
+ret _YUYV
+end
+ret _has_format(fd, _MJPEG) ? _MJPEG : 0
 end
 func _first(): int:
 mut refused := false
@@ -150837,13 +150843,15 @@ break
 end
 i := buf[0]
 used := buf[2]
-if (buf[3] & 0x40) != 0 or used < least or i >= _cam_maps.Len():
+short := used < (_cam_format == _MJPEG ? 4 : least)
+if (buf[3] & 0x40) != 0 or short or i >= _cam_maps.Len():
 _again := _queue(_cam_fd, i)
 else:
 if _cam_held >= 0:
 _again := _queue(_cam_fd, _cam_held)
 end
 _cam_held = i
+_cam_used = used < _cam_lens[i] ? used : _cam_lens[i]
 _cam_seq++
 stamp := (buf as void*) as i64*
 _cam_time = (stamp[3] * 1000000000 + stamp[4] * 1000) as f64
@@ -150907,6 +150915,53 @@ out[o + 1] = _cam_chroma[src[line + i * 2 + 1]]
 end
 end
 end
+end
+func _rgba_to_nv12(src: u8*, out: u8*):
+row := ((_cam_w + 1) / 2) * 2
+plane := _cam_w * _cam_h
+repeat _cam_h in j:
+repeat _cam_w in i:
+o := (j * _cam_w + i) * 4
+y := 19595 * (src[o] as int) + 38470 * (src[o + 1] as int) + 7471 * (src[o + 2] as int)
+out[j * _cam_w + i] = ((y + 32768) >> 16) as u8
+end
+end
+repeat (_cam_h + 1) / 2 in j:
+repeat row / 2 in i:
+mut r := 0
+mut g := 0
+mut b := 0
+repeat 2 in dy:
+repeat 2 in dx:
+x := i * 2 + dx < _cam_w ? i * 2 + dx : _cam_w - 1
+line := j * 2 + dy < _cam_h ? j * 2 + dy : _cam_h - 1
+o := (line * _cam_w + x) * 4
+r += src[o] as int
+g += src[o + 1] as int
+b += src[o + 2] as int
+end
+end
+u := (32768 * b - 11059 * r - 21709 * g + 33685504) / 262144
+v := (32768 * r - 27439 * g - 5329 * b + 33685504) / 262144
+k := plane + j * row + i * 2
+out[k] = (u < 0 ? 0 : (u > 255 ? 255 : u)) as u8
+out[k + 1] = (v < 0 ? 0 : (v > 255 ? 255 : v)) as u8
+end
+end
+end
+func _jpeg_read(out: u8*, format: int): bool:
+mut ok := false
+mut picture := image.DecodeJPEG(_cam_maps[_cam_held], _cam_used, ok)
+fits := ok and picture.width == _cam_w and picture.height == _cam_h
+if fits:
+if format == 1:
+_rgba_to_nv12(picture.pixels as u8*, out)
+else:
+mem.Copy(out as void*, picture.pixels, (_cam_w * _cam_h * 4) as u64)
+end
+end
+image.Free(picture)
+ret fits
 end
 func _os_supported(): bool:
 if _cam_fd >= 0:
@@ -150987,7 +151042,11 @@ need := format == 1 ? yuv : _cam_w * _cam_h * 4
 if out == null or cap < need:
 ret -need
 end
-if format == 1:
+if _cam_format == _MJPEG:
+if not _jpeg_read(out, format):
+ret 0
+end
+else format == 1:
 _to_nv12(out)
 else:
 if _cam_pack_cap < yuv:
@@ -159390,6 +159449,9 @@ func _os_commands(): bool:
 _lx_changed(["CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"])
 ret true
 end
+func _os_devices(): bool:
+ret false
+end
 func _os_tick(): bool:
 ret _lx_pump()
 end
@@ -159418,6 +159480,8 @@ mut _marked := 0 as i64
 mut _rate := 1.0
 mut _accepted := (1 << (Command.Play as int)) | (1 << (Command.Pause as int))
 mut _skip := 10.0
+mut _microphone := false
+mut _camera := false
 mut _queue := Vector {} as Vector<Request>
 mut _last := Request {}
 mut _hook := (_r: Request): ret end
@@ -159445,7 +159509,13 @@ SeekTo, @en "SkipForward"
 @fa "پرش جلو"
 SkipForward, @en "SkipBack"
 @fa "پرش عقب"
-SkipBack
+SkipBack, @en "HangUp"
+@fa "قطع تماس"
+HangUp, @en "ToggleMicrophone"
+@fa "تغییر میکروفون"
+ToggleMicrophone, @en "ToggleCamera"
+@fa "تغییر دوربین"
+ToggleCamera
 end
 @en "Playback"
 @fa "وضعیت‌پخش"
@@ -159688,6 +159758,8 @@ _drop_info()
 _state = Playback.Stopped
 _position = 0.0
 _rate = 1.0
+_microphone = false
+_camera = false
 _last = Request {}
 end
 @en "IsRunning"
@@ -159768,6 +159840,25 @@ _accepted = mask
 if _running:
 _s := _os_commands()
 end
+end
+@en "SetCallDevices"
+@fa "گذاشتن وسیله های تماس"
+pub func SetCallDevices(microphone: bool, camera: bool):
+_microphone = microphone
+_camera = camera
+if _running:
+_s := _os_devices()
+end
+end
+@en "MicrophoneOn"
+@fa "میکروفون روشن است"
+pub func MicrophoneOn(): bool:
+ret _microphone
+end
+@en "CameraOn"
+@fa "دوربین روشن است"
+pub func CameraOn(): bool:
+ret _camera
 end
 @en "Accepts"
 @fa "می‌پذیرد"
@@ -159858,6 +159949,9 @@ func _os_commands(): bool:
 _ph_send()
 ret true
 end
+func _os_devices(): bool:
+ret false
+end
 func _os_tick(): bool:
 seconds := mem.MustAllocateZeroed(8 as u64) as f64*
 defer mem.Free(seconds as void*)
@@ -159893,6 +159987,9 @@ func _os_playback(_jumped: bool): bool:
 ret false
 end
 func _os_commands(): bool:
+ret false
+end
+func _os_devices(): bool:
 ret false
 end
 func _os_tick(): bool:
@@ -159971,6 +160068,9 @@ _web_handle("previoustrack", Command.Previous, is_on and _accepts(Command.Previo
 _web_handle("seekto", Command.SeekTo, jump)
 _web_handle("seekforward", Command.SkipForward, jump or (is_on and _accepts(Command.SkipForward)))
 _web_handle("seekbackward", Command.SkipBack, jump or (is_on and _accepts(Command.SkipBack)))
+_web_handle("hangup", Command.HangUp, is_on and _accepts(Command.HangUp))
+_web_handle("togglemicrophone", Command.ToggleMicrophone, is_on and _accepts(Command.ToggleMicrophone))
+_web_handle("togglecamera", Command.ToggleCamera, is_on and _accepts(Command.ToggleCamera))
 end
 func _web_place():
 session := _web_session()
@@ -159991,15 +160091,29 @@ ret false
 end
 ret not salam_js_is_nullish(_web_session()) and not salam_js_is_nullish(dom.Global("MediaMetadata"))
 end
+func _web_device(setter: str, active: bool):
+session := _web_session()
+if salam_js_typeof(dom.GetProp(session, setter)) == "function":
+_web_guard((): _r := salam_js_call(session, setter, active) end)
+end
+end
+func _os_devices(): bool:
+_web_device("setMicrophoneActive", _microphone)
+_web_device("setCameraActive", _camera)
+ret true
+end
 func _os_start(_name: str): bool:
 _web_gen++
 _c := _os_commands()
+_d := _os_devices()
 _i := _os_info()
 ret true
 end
 func _os_stop(): bool:
 _web_gen++
 _web_handlers(false)
+_web_device("setMicrophoneActive", false)
+_web_device("setCameraActive", false)
 session := _web_session()
 dom.SetProp(session, "metadata", dom.GetProp(salam_js_obj0(), "metadata"))
 dom.SetStr(session, "playbackState", "none")
@@ -167004,6 +167118,8 @@ func salam_js_is_nullish(value: i64): bool
 func salam_js_typeof(value: i64): str
 func salam_js_to_str(value: i64): str
 func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_obj0(): i64
 end
 mut _web_vals := Vector {} as Vector<Reading>
 mut _web_counts := Vector {} as Vector<int>
@@ -167012,6 +167128,8 @@ mut _web_orient := false
 mut _web_frame := false
 mut _web_motion_asked := false
 mut _web_orient_asked := false
+mut _web_generic := Vector {} as Vector<i64>
+mut _web_generic_on := Vector {} as Vector<bool>
 func _web_init():
 if _web_vals.Len() > 0:
 ret
@@ -167019,6 +167137,8 @@ end
 repeat 10:
 _web_vals.Push(Reading {})
 _web_counts.Push(0)
+_web_generic.Push(0 as i64)
+_web_generic_on.Push(false)
 end
 end
 func _web_has(name: str): bool:
@@ -167104,6 +167224,57 @@ r.accuracy = accuracy
 r.timestamp = dom.GetNum(ev, "timeStamp") / 1000.0
 _web_put(5, r)
 end
+func _web_class(kind: int): str:
+ret match kind:
+2: "Magnetometer" end
+7: "AmbientLightSensor" end
+else: "" end
+end
+end
+func _web_on_reading(kind: int, sensor: i64):
+if not _web_generic_on.Get(kind) or _web_generic.Get(kind) != sensor:
+ret
+end
+t := dom.GetNum(sensor, "timestamp") / 1000.0
+if kind == 7:
+_web_put(kind, Reading { x = dom.GetNum(sensor, "illuminance"), accuracy = 3, timestamp = t })
+else:
+_web_put(kind, _web_vec(sensor, 1.0, t))
+end
+end
+func _web_on_error(kind: int, sensor: i64):
+if not _web_generic_on.Get(kind) or _web_generic.Get(kind) != sensor:
+ret
+end
+_web_generic_on.Set(kind, false)
+_running.Set(kind, false)
+if not _web_frame:
+_web_frame = true
+dom.RequestFrame((t: f64): _web_flush(t) end)
+end
+end
+func _web_open(kind: int, hz: int):
+options := salam_js_obj0()
+dom.SetNum(options, "frequency", hz as f64)
+sensor := salam_js_new(dom.Global(_web_class(kind)), options)
+_a := salam_js_call(sensor, "addEventListener", "reading", (_e: i64): _web_on_reading(kind, sensor) end)
+_b := salam_js_call(sensor, "addEventListener", "error", (_e: i64): _web_on_error(kind, sensor) end)
+_c := salam_js_call(sensor, "start")
+_web_generic.Set(kind, sensor)
+_web_generic_on.Set(kind, true)
+end
+func _web_close(kind: int):
+if _web_generic_on.Get(kind):
+_web_generic_on.Set(kind, false)
+_a := salam_js_call(_web_generic.Get(kind), "stop")
+end
+end
+func _web_start_generic(kind: int, hz: int): bool:
+_web_close(kind)
+tried := salam_js_new(dom.Global("Promise"), (_done: i64): _web_open(kind, hz) end)
+_r := salam_js_call(tried, "catch", (_e: i64): ret end)
+ret _web_generic_on.Get(kind)
+end
 func _web_retry(motion: bool):
 if motion:
 _web_motion_asked = false
@@ -167131,7 +167302,9 @@ end,
 end
 end
 func _os_supported(): bool:
-ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent")
+ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent") or _web_has("Magnetometer") or _web_has(
+"AmbientLightSensor"
+)
 end
 func _os_available(kind: int): bool:
 if kind == 5:
@@ -167140,13 +167313,19 @@ end
 if kind == 0 or kind == 1 or kind == 3 or kind == 4:
 ret _web_has("DeviceMotionEvent")
 end
+if kind == 2 or kind == 7:
+ret _web_has(_web_class(kind))
+end
 ret false
 end
-func _os_start(kind: int, _hz: int): bool:
+func _os_start(kind: int, hz: int): bool:
 if not _os_available(kind):
 ret false
 end
 _web_init()
+if kind == 2 or kind == 7:
+ret _web_start_generic(kind, hz)
+end
 if kind == 5:
 if not _web_orient_asked:
 _web_orient_asked = true
@@ -167173,7 +167352,9 @@ end
 end
 ret true
 end
-func _os_stop(_kind: int): bool:
+func _os_stop(kind: int): bool:
+_web_init()
+_web_close(kind)
 ret true
 end
 func _os_poll():
@@ -232012,6 +232193,395 @@ end
 @fa "سرآیند مجوز"
 pub func Authorization(token: str): str:
 ret "Bearer " + token
+end
+@en "gpu"
+@fa "پردازنده گرافیکی"
+package gpu
+import mem
+import str
+import os.dl
+const _EGL_NONE := 12344
+const _GL_COMPUTE_SHADER := 37305
+const _GL_COMPILE_STATUS := 35713
+const _GL_LINK_STATUS := 35714
+const _GL_STORAGE_BUFFER := 37074
+const _GL_DYNAMIC_COPY := 35050
+const _GL_RENDERER := 7937
+mut _egl := null as void*
+mut _gles := null as void*
+@en "Buffer"
+@fa "میانگیر"
+pub struct Buffer:
+@en "id"
+@fa "شناسه"
+pub id: u32 = 0
+@en "count"
+@fa "تعداد"
+pub count: int = 0
+@en "owner"
+@fa "صاحب"
+pub owner: void* = null
+end
+@en "Pipeline"
+@fa "خط پردازش"
+pub struct Pipeline:
+@en "program"
+@fa "برنامه"
+pub program: u32 = 0
+@en "owner"
+@fa "صاحب"
+pub owner: void* = null
+end
+struct _Previous:
+pub display: void* = null
+pub context: void* = null
+pub draw: void* = null
+pub read: void* = null
+end
+@en "Device"
+@fa "دستگاه"
+pub struct Device:
+display: void* = null
+surface: void* = null
+context: void* = null
+func _enter(): _Previous throw:
+if this.context == null:
+try _fail("the device is closed")
+end
+display := _egl_fn("eglGetCurrentDisplay") as extern func () void* context := _egl_fn("eglGetCurrentContext") as extern func () void* surface := _egl_fn("eglGetCurrentSurface") as extern func (int) void* previous := _Previous {
+display = display(),
+context = context(),
+draw = surface(12377),
+read = surface(12378)
+}
+bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+_b := bind(12448 as u32)
+current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
+if current(this.display, this.surface, this.surface, this.context) == 0:
+try _fail("the device could not be used on this thread")
+end
+_clear_errors()
+ret previous
+end
+func _leave(previous: _Previous):
+current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
+if previous.context == null:
+_a := current(this.display, null, null, null)
+else:
+_b := current(previous.display, previous.draw, previous.read, previous.context)
+end
+end
+func _owns(owner: void*, id: u32) throw:
+if id == 0 or owner != this.context:
+try _fail("the buffer or pipeline does not belong to this device")
+end
+end
+@en "Name"
+@fa "نام"
+pub func Name(): str throw:
+previous := try this._enter()
+defer this._leave(previous)
+get := _gl_fn("glGetString") as extern func (u32) void* text := get(_GL_RENDERER as u32)
+if text == null:
+ret ""
+end
+ret str.Clone(text as str)
+end
+@en "NewBuffer"
+@fa "ساخت میانگیر"
+pub func NewBuffer(count: int): Buffer throw:
+if count <= 0 or count > 134217728:
+try _fail("a buffer holds between 1 and 134217728 numbers")
+end
+previous := try this._enter()
+defer this._leave(previous)
+generate := _gl_fn("glGenBuffers") as extern func (int, void*)
+bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
+data := _gl_fn("glBufferData") as extern func (u32, size, void*, u32)
+cell := mem.AllocateZeroed(4 as u64) as u32*
+defer mem.Free(cell as void*)
+generate(1, cell as void*)
+zeros := mem.AllocateZeroed((count * 4) as u64)
+defer mem.Free(zeros)
+bind(_GL_STORAGE_BUFFER as u32, cell[0])
+data(_GL_STORAGE_BUFFER as u32, (count * 4) as size, zeros, _GL_DYNAMIC_COPY as u32)
+try _check("the buffer could not be created")
+ret Buffer { id = cell[0], count = count, owner = this.context }
+end
+func _map(buffer: Buffer, count: int, access: int): f32* throw:
+bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
+map := _gl_fn("glMapBufferRange") as extern func (u32, size, size, u32) void* bind(_GL_STORAGE_BUFFER as u32, buffer.id)
+mapped := map(_GL_STORAGE_BUFFER as u32, 0 as size, (count * 4) as size, access as u32)
+if mapped == null:
+try _fail("the buffer could not be mapped")
+end
+ret mapped as f32*
+end
+func _unmap() throw:
+unmap := _gl_fn("glUnmapBuffer") as extern func (u32) u8
+if unmap(_GL_STORAGE_BUFFER as u32) == 0:
+try _fail("the buffer contents were lost")
+end
+end
+@en "WriteF32"
+@fa "نوشتن اعشاری"
+pub func WriteF32(buffer: Buffer, values &: Vector<f32>) throw:
+try this._owns(buffer.owner, buffer.id)
+count := values.Len()
+if count > buffer.count:
+try _fail("the values do not fit in the buffer")
+end
+if count == 0:
+ret
+end
+previous := try this._enter()
+defer this._leave(previous)
+target := try this._map(buffer, count, 2)
+repeat count in i:
+target[i] = values.Get(i)
+end
+try this._unmap()
+end
+@en "ReadF32"
+@fa "خواندن اعشاری"
+pub func ReadF32(buffer: Buffer): Vector<f32> throw:
+try this._owns(buffer.owner, buffer.id)
+previous := try this._enter()
+defer this._leave(previous)
+source := try this._map(buffer, buffer.count, 1)
+mut values := Vector {} as Vector<f32>
+repeat buffer.count in i:
+values.Push(source[i])
+end
+try this._unmap()
+ret values
+end
+@en "GlslPipeline"
+@fa "ساخت خط پردازش"
+pub func GlslPipeline(source: str): Pipeline throw:
+previous := try this._enter()
+defer this._leave(previous)
+create := _gl_fn("glCreateShader") as extern func (u32) u32
+set_source := _gl_fn("glShaderSource") as extern func (u32, int, void*, void*)
+compile := _gl_fn("glCompileShader") as extern func (u32)
+shader_status := _gl_fn("glGetShaderiv") as extern func (u32, u32, void*)
+new_program := _gl_fn("glCreateProgram") as extern func () u32
+attach := _gl_fn("glAttachShader") as extern func (u32, u32)
+link_program := _gl_fn("glLinkProgram") as extern func (u32)
+program_status := _gl_fn("glGetProgramiv") as extern func (u32, u32, void*)
+delete_shader := _gl_fn("glDeleteShader") as extern func (u32)
+delete_program := _gl_fn("glDeleteProgram") as extern func (u32)
+shader := create(_GL_COMPUTE_SHADER as u32)
+if shader == 0:
+try _fail("the shader could not be created")
+end
+defer delete_shader(shader)
+text := mem.AllocateZeroed(size(void*) as u64) as size*
+defer mem.Free(text as void*)
+text[0] = source as void* as size
+set_source(shader, 1, text as void*, null)
+compile(shader)
+status := mem.AllocateZeroed(4 as u64) as i32*
+defer mem.Free(status as void*)
+shader_status(shader, _GL_COMPILE_STATUS as u32, status as void*)
+if status[0] == 0:
+throw Error.New(ErrorKind.Syntax, _info_log(shader, "glGetShaderInfoLog")).OwnMessage().Wrap("gpu")
+end
+program := new_program()
+attach(program, shader)
+link_program(program)
+status[0] = 0
+program_status(program, _GL_LINK_STATUS as u32, status as void*)
+if status[0] == 0:
+message := _info_log(program, "glGetProgramInfoLog")
+delete_program(program)
+throw Error.New(ErrorKind.Syntax, message).OwnMessage().Wrap("gpu")
+end
+ret Pipeline { program = program, owner = this.context }
+end
+@en "Run"
+@fa "اجرا"
+pub func Run(pipeline: Pipeline, buffers &: Vector<Buffer>, x: int, y: int, z: int) throw:
+try this._owns(pipeline.owner, pipeline.program)
+each buffer in buffers:
+try this._owns(buffer.owner, buffer.id)
+end
+if x <= 0 or y <= 0 or z <= 0:
+try _fail("the number of work groups must be above zero")
+end
+previous := try this._enter()
+defer this._leave(previous)
+use_program := _gl_fn("glUseProgram") as extern func (u32)
+bind_base := _gl_fn("glBindBufferBase") as extern func (u32, u32, u32)
+dispatch := _gl_fn("glDispatchCompute") as extern func (u32, u32, u32)
+barrier := _gl_fn("glMemoryBarrier") as extern func (u32)
+use_program(pipeline.program)
+repeat buffers.Len() in i:
+bind_base(_GL_STORAGE_BUFFER as u32, i as u32, buffers.Get(i).id)
+end
+dispatch(x as u32, y as u32, z as u32)
+barrier(4294967295 as u32)
+try _check("the pipeline could not run")
+end
+@en "DeleteBuffer"
+@fa "حذف میانگیر"
+pub func DeleteBuffer(buffer: Buffer) throw:
+try this._owns(buffer.owner, buffer.id)
+previous := try this._enter()
+defer this._leave(previous)
+remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
+cell := mem.AllocateZeroed(4 as u64) as u32*
+defer mem.Free(cell as void*)
+cell[0] = buffer.id
+remove(1, cell as void*)
+end
+@en "DeletePipeline"
+@fa "حذف خط پردازش"
+pub func DeletePipeline(pipeline: Pipeline) throw:
+try this._owns(pipeline.owner, pipeline.program)
+previous := try this._enter()
+defer this._leave(previous)
+remove := _gl_fn("glDeleteProgram") as extern func (u32)
+remove(pipeline.program)
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+if this.context == null:
+ret
+end
+destroy_context := _egl_fn("eglDestroyContext") as extern func (void*, void*) u32
+destroy_surface := _egl_fn("eglDestroySurface") as extern func (void*, void*) u32
+_c := destroy_context(this.display, this.context)
+_s := destroy_surface(this.display, this.surface)
+this.context = null
+this.surface = null
+end
+end
+func _fail(message: str) throw:
+throw Error.New(ErrorKind.Other, message).Wrap("gpu")
+end
+func _open_first(first: str, second: str): void*:
+lib := dl.Open(first)
+if lib != null:
+ret lib
+end
+ret dl.Open(second)
+end
+func _load(): bool:
+if _egl == null:
+_egl = _open_first("libEGL.so.1", "libEGL.so")
+end
+if _gles == null:
+_gles = _open_first("libGLESv3.so", "libGLESv2.so.2")
+end
+ret _egl != null and _gles != null and dl.Sym(_gles, "glDispatchCompute") != null
+end
+func _egl_fn(name: str): void*:
+ret dl.Sym(_egl, name)
+end
+func _gl_fn(name: str): void*:
+ret dl.Sym(_gles, name)
+end
+func _ints(values: int[]): i32*:
+cells := mem.AllocateZeroed((len(values) * 4) as u64) as i32*
+each i, value in values:
+cells[i] = value
+end
+ret cells
+end
+func _clear_errors():
+get := _gl_fn("glGetError") as extern func () u32
+repeat 16:
+if get() == 0:
+break
+end
+end
+end
+func _check(what: str) throw:
+get := _gl_fn("glGetError") as extern func () u32
+if get() != 0:
+try _fail(what)
+end
+end
+func _display(): void*:
+platform := _egl_fn("eglGetPlatformDisplay") as extern func (u32, void*, void*) void* initialize := _egl_fn("eglInitialize") as extern func (void*, void*, void*) u32
+if _egl_fn("eglGetPlatformDisplay") != null:
+surfaceless := platform(12765 as u32, null, null)
+if surfaceless != null and initialize(surfaceless, null, null) != 0:
+ret surfaceless
+end
+end
+default_display := _egl_fn("eglGetDisplay") as extern func (void*) void* display := default_display(null)
+if display != null and initialize(display, null, null) != 0:
+ret display
+end
+ret null
+end
+func _info_log(object: u32, getter: str): str:
+text := mem.AllocateZeroed(4096 as u64)
+defer mem.Free(text)
+log := _gl_fn(getter) as extern func (u32, int, void*, void*)
+log(object, 4095, null, text)
+ret str.Clone(text as str)
+end
+func _restore_api(api: u32):
+bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+_r := bind(api)
+end
+@en "Open"
+@fa "گشودن"
+pub func Open(): Device throw:
+if not _load():
+try _fail("OpenGL ES 3.1 is not available on this system")
+end
+display := _display()
+if display == null:
+try _fail("no graphics display could be opened")
+end
+bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+query := _egl_fn("eglQueryAPI") as extern func () u32
+previous_api := query()
+defer _restore_api(previous_api)
+if bind(12448 as u32) == 0:
+try _fail("OpenGL ES is not available")
+end
+choose := _egl_fn("eglChooseConfig") as extern func (void*, void*, void*, int, void*) u32
+wanted := _ints([12339, 1, 12352, 64, _EGL_NONE])
+defer mem.Free(wanted as void*)
+config := mem.AllocateZeroed(size(void*) as u64) as size*
+defer mem.Free(config as void*)
+found := mem.AllocateZeroed(4 as u64) as i32*
+defer mem.Free(found as void*)
+if choose(display, wanted as void*, config as void*, 1, found as void*) == 0 or found[0] < 1:
+try _fail("no suitable graphics configuration")
+end
+create_context := _egl_fn("eglCreateContext") as extern func (void*, void*, void*, void*) void* version := _ints([12440, 3, 12539, 1, _EGL_NONE])
+defer mem.Free(version as void*)
+context := create_context(display, config[0] as void*, null, version as void*)
+if context == null:
+try _fail("OpenGL ES 3.1 is not supported by this graphics device")
+end
+create_surface := _egl_fn("eglCreatePbufferSurface") as extern func (void*, void*, void*) void* shape := _ints([12375, 1, 12374, 1, _EGL_NONE])
+defer mem.Free(shape as void*)
+surface := create_surface(display, config[0] as void*, shape as void*)
+if surface == null:
+destroy := _egl_fn("eglDestroyContext") as extern func (void*, void*) u32
+_d := destroy(display, context)
+try _fail("the graphics surface could not be created")
+end
+ret Device { display = display, surface = surface, context = context }
+end
+@en "Supported"
+@fa "پشتیبانی می شود"
+pub func Supported(): bool:
+try:
+mut device := try Open()
+device.Close()
+ret true
+catch _err:
+ret false
+end
 end
 package graph
 import matrix
@@ -333404,7 +333974,8 @@ end
 @en "PointerSize"
 @fa "اندازه اشاره‌گر"
 pub func PointerSize(): int:
-wide := (~(0 as usize)) as u64
+all := ~(0 as usize)
+wide := all as u64
 ret wide > 0xFFFFFFFF as u64 ? 8 : 4
 end
 @en "LineFlags"
@@ -338390,6 +338961,31 @@ end
 t.maxcode.Set(17, 2147483647)
 ret t
 end
+func _jd_default(
+tables &: Vector<_JdHuff>,
+at: int,
+count: int,
+bits_fn: func (int) int,
+values_fn: func (int) int
+):
+mut bits := Vector {} as Vector<int>
+mut vals := Vector {} as Vector<int>
+repeat 16 in i:
+bits.Push(bits_fn(i))
+end
+repeat count in i:
+vals.Push(values_fn(i))
+end
+tables.Set(at, _jd_build(bits, vals))
+bits.Free()
+vals.Free()
+end
+func _jd_defaults(tables &: Vector<_JdHuff>):
+_jd_default(tables, 0, 12, (i: int): ret _dc_luma_bits(i) end, (i: int): ret _dc_luma_values(i) end)
+_jd_default(tables, 1, 12, (i: int): ret _dc_chroma_bits(i) end, (i: int): ret _dc_chroma_values(i) end)
+_jd_default(tables, 4, 162, (i: int): ret _ac_luma_bits(i) end, (i: int): ret _ac_luma_values(i) end)
+_jd_default(tables, 5, 162, (i: int): ret _ac_chroma_bits(i) end, (i: int): ret _ac_chroma_values(i) end)
+end
 func _jd_fill(b &: _JdBits):
 until b.nbits <= 32:
 mut v := 0
@@ -338852,6 +339448,7 @@ mut vmax := 1
 mut mcux := 0
 mut mcuy := 0
 mut scans := 0
+mut coded := false
 mut bad := false
 mut pos := 2
 mut done := false
@@ -338894,6 +339491,7 @@ end
 at += 64 * (pq + 1)
 end
 else marker == 196:
+coded = true
 mut at := seg
 until at + 17 <= send:
 tc := (bp[at] as int) >> 4
@@ -338944,7 +339542,9 @@ prog = marker == 194
 height = _jd_u16(bp, seg + 1)
 width = _jd_u16(bp, seg + 3)
 nc := bp[seg + 5] as int
-if (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or not _fits(width, height, limit):
+if (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or not _fits(
+width, height, limit
+):
 bad = true
 break
 end
@@ -339040,6 +339640,10 @@ if bad or (prog and (ss > se or se > 63 or (ss == 0 and se != 0) or (ss > 0 and 
 sc.Free()
 bad = true
 break
+end
+if not coded:
+_jd_defaults(tables)
+coded = true
 end
 repeat ns in i:
 cp := comps.Get(sc.Get(i))
@@ -409081,7 +409685,7 @@ const image__WPD_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 
 image__WP_CLC_ORDER96
 const image__WP_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 3
-35912
+36112
 __salz_Image78
 function __salz_Image() {
     return { width: 0, height: 0, pixels: null };
@@ -412426,6 +413030,29 @@ function image__jd_build(bits, vals) {
     __sal_vput(t.maxcode, 17, 2147483647);
     return t;
 }
+17
+image__jd_default359
+function image__jd_default(tables, at, count, bits_fn, values_fn) {
+    let bits = [];
+    let vals = [];
+    for (let i = 0; i < 16; i++) {
+        bits.push(bits_fn(i));
+    }
+    for (let i = 0; i < count; i++) {
+        vals.push(values_fn(i));
+    }
+    __sal_vput(tables[0], at, image__jd_build(bits, vals));
+    bits, undefined;
+    vals, undefined;
+}
+18
+image__jd_defaults770
+function image__jd_defaults(tables) {
+    (() => { const __a = (i) => image__dc_luma_bits(i); const __a2 = (i) => image__dc_luma_values(i); const __r = image__jd_default(tables, 0, 12, __a, __a2); return __r; })();
+    (() => { const __a3 = (i) => image__dc_chroma_bits(i); const __a4 = (i) => image__dc_chroma_values(i); const __r2 = image__jd_default(tables, 1, 12, __a3, __a4); return __r2; })();
+    (() => { const __a5 = (i) => image__ac_luma_bits(i); const __a6 = (i) => image__ac_luma_values(i); const __r3 = image__jd_default(tables, 4, 162, __a5, __a6); return __r3; })();
+    (() => { const __a7 = (i) => image__ac_chroma_bits(i); const __a8 = (i) => image__ac_chroma_values(i); const __r4 = image__jd_default(tables, 5, 162, __a7, __a8); return __r4; })();
+}
 14
 image__jd_fill790
 function image__jd_fill(b) {
@@ -412878,7 +413505,7 @@ function image__jd_u16(bp, at) {
     return ((((((bp[at]) | 0) << 8) | 0) | ((bp[__sal_o32(at + 1)]) | 0)) | 0);
 }
 20
-image__jd_decode_all20551
+image__jd_decode_all20853
 function image__jd_decode_all(p, n, limit, ok) {
     ok[0] = false;
     let bp = p;
@@ -412909,6 +413536,7 @@ function image__jd_decode_all(p, n, limit, ok) {
     let mcux = 0;
     let mcuy = 0;
     let scans = 0;
+    let coded = false;
     let bad = false;
     let pos = 2;
     let done = false;
@@ -412951,6 +413579,7 @@ function image__jd_decode_all(p, n, limit, ok) {
                 at = __sal_o32(at + __sal_o32(64 * __sal_o32(pq + 1), 2));
             }
         } else if (marker === 196) {
+            coded = true;
             let at = seg;
             while (__sal_o32(at + 17) <= send) {
                 let tc = ((((bp[at]) | 0) >> 4) | 0);
@@ -413096,6 +413725,10 @@ function image__jd_decode_all(p, n, limit, ok) {
                             bad = true;
                             break;
                         }
+                        if (!coded) {
+                            (() => { const __ref = [tables]; const __r = image__jd_defaults(__ref); tables = __ref[0]; return __r; })();
+                            coded = true;
+                        }
                         for (let i = 0; i < ns; i++) {
                             let cp = __salc_image_2e__JdComp_1558820402(__sal_vget(comps, __sal_vget(sc, i)));
                             let needs_dc = !prog || ss === 0 && ah === 0;
@@ -413122,14 +413755,14 @@ function image__jd_decode_all(p, n, limit, ok) {
                                 for (let bx = 0; bx < bw; bx++) {
                                     if (restart > 0) {
                                         if (togo === 0) {
-                                            (() => { const __ref = [b]; const __r = image__jd_restart(__ref); b = __ref[0]; return __r; })();
+                                            (() => { const __ref2 = [b]; const __r2 = image__jd_restart(__ref2); b = __ref2[0]; return __r2; })();
                                             cp.pred = 0;
                                             eobrun = 0;
                                             togo = restart;
                                         }
                                         togo = __sal_o32(togo - 1, 1);
                                     }
-                                    (() => { const __ref2 = [b]; const __ref3 = [cp]; const __a = __sal_o32(__sal_o32(__sal_o32(yb * cp.bw, 2) + bx) * 64, 2); const __ref4 = [eobrun]; const __r2 = image__jd_block(__ref2, __ref3, __a, dct, act, prog, ss, se, ah, al, __ref4); b = __ref2[0]; cp = __ref3[0]; eobrun = __ref4[0]; return __r2; })();
+                                    (() => { const __ref3 = [b]; const __ref4 = [cp]; const __a = __sal_o32(__sal_o32(__sal_o32(yb * cp.bw, 2) + bx) * 64, 2); const __ref5 = [eobrun]; const __r3 = image__jd_block(__ref3, __ref4, __a, dct, act, prog, ss, se, ah, al, __ref5); b = __ref3[0]; cp = __ref4[0]; eobrun = __ref5[0]; return __r3; })();
                                 }
                             }
                             __sal_vput(comps, ci, cp);
@@ -413138,7 +413771,7 @@ function image__jd_decode_all(p, n, limit, ok) {
                                 for (let mx = 0, count4 = mcux; mx < count4; mx++) {
                                     if (restart > 0) {
                                         if (togo === 0) {
-                                            (() => { const __ref5 = [b]; const __r3 = image__jd_restart(__ref5); b = __ref5[0]; return __r3; })();
+                                            (() => { const __ref6 = [b]; const __r4 = image__jd_restart(__ref6); b = __ref6[0]; return __r4; })();
                                             for (let i = 0; i < ns; i++) {
                                                 let cp = __salc_image_2e__JdComp_1558820402(__sal_vget(comps, __sal_vget(sc, i)));
                                                 cp.pred = 0;
@@ -413156,7 +413789,7 @@ function image__jd_decode_all(p, n, limit, ok) {
                                         let act = __salc_image_2e__JdHuff_324119024(__sal_vget(tables, __sal_o32(4 + cp.ta)));
                                         for (let vy = 0, count5 = cp.v; vy < count5; vy++) {
                                             for (let hx = 0, count6 = cp.h; hx < count6; hx++) {
-                                                (() => { const __ref6 = [b]; const __ref7 = [cp]; const __a2 = __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(my * cp.v, 2) + vy) * cp.bw, 2) + __sal_o32(mx * cp.h, 2)) + hx) * 64, 2); const __ref8 = [eobrun]; const __r4 = image__jd_block(__ref6, __ref7, __a2, dct, act, prog, ss, se, ah, al, __ref8); b = __ref6[0]; cp = __ref7[0]; eobrun = __ref8[0]; return __r4; })();
+                                                (() => { const __ref7 = [b]; const __ref8 = [cp]; const __a2 = __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(my * cp.v, 2) + vy) * cp.bw, 2) + __sal_o32(mx * cp.h, 2)) + hx) * 64, 2); const __ref9 = [eobrun]; const __r5 = image__jd_block(__ref7, __ref8, __a2, dct, act, prog, ss, se, ah, al, __ref9); b = __ref7[0]; cp = __ref8[0]; eobrun = __ref9[0]; return __r5; })();
                                             }
                                         }
                                         __sal_vput(comps, ci, cp);
@@ -413178,8 +413811,8 @@ function image__jd_decode_all(p, n, limit, ok) {
         pos = send;
     }
     if (bad || !frame || scans === 0) {
-        (() => { const __ref9 = [comps]; const __r5 = image__jd_free_comps(__ref9); comps = __ref9[0]; return __r5; })();
-        (() => { const __ref10 = [tables]; const __r6 = image__jd_free_tables(__ref10); tables = __ref10[0]; return __r6; })();
+        (() => { const __ref10 = [comps]; const __r6 = image__jd_free_comps(__ref10); comps = __ref10[0]; return __r6; })();
+        (() => { const __ref11 = [tables]; const __r7 = image__jd_free_tables(__ref11); tables = __ref11[0]; return __r7; })();
         for (let i = 0; i < 4; i++) {
             let q = __sal_vget(qt, i);
             q, undefined;
@@ -413224,8 +413857,8 @@ function image__jd_decode_all(p, n, limit, ok) {
             mem_Free(__sal_ptr(__sal_vget(planes, i)));
         }
         planes, undefined;
-        (() => { const __ref11 = [comps]; const __r7 = image__jd_free_comps(__ref11); comps = __ref11[0]; return __r7; })();
-        (() => { const __ref12 = [tables]; const __r8 = image__jd_free_tables(__ref12); tables = __ref12[0]; return __r8; })();
+        (() => { const __ref12 = [comps]; const __r8 = image__jd_free_comps(__ref12); comps = __ref12[0]; return __r8; })();
+        (() => { const __ref13 = [tables]; const __r9 = image__jd_free_tables(__ref13); tables = __ref13[0]; return __r9; })();
         for (let i = 0; i < 4; i++) {
             let q = __sal_vget(qt, i);
             q, undefined;
@@ -413276,8 +413909,8 @@ function image__jd_decode_all(p, n, limit, ok) {
         mem_Free(__sal_ptr(__sal_vget(planes, i)));
     }
     planes, undefined;
-    (() => { const __ref13 = [comps]; const __r9 = image__jd_free_comps(__ref13); comps = __ref13[0]; return __r9; })();
-    (() => { const __ref14 = [tables]; const __r10 = image__jd_free_tables(__ref14); tables = __ref14[0]; return __r10; })();
+    (() => { const __ref14 = [comps]; const __r10 = image__jd_free_comps(__ref14); comps = __ref14[0]; return __r10; })();
+    (() => { const __ref15 = [tables]; const __r11 = image__jd_free_tables(__ref15); tables = __ref15[0]; return __r11; })();
     for (let i = 0; i < 4; i++) {
         let q = __sal_vget(qt, i);
         q, undefined;
@@ -566665,6 +567298,7 @@ end
 ret "unknown"
 end
 package iap
+import encoding
 import encoding.json
 import google
 import mem
@@ -566674,6 +567308,7 @@ import time
 const PLAY_API := "https://androidpublisher.googleapis.com"
 const PLAY_SCOPE := "https://www.googleapis.com/auth/androidpublisher"
 const PLAY_REPLY_MAX := 1048576
+const PLAY_NOTICE_MAX := 65536
 @en "PlayConfig"
 @fa "پیکربندی گوگل پلی"
 pub struct PlayConfig:
@@ -566689,6 +567324,53 @@ pub api_base: str = "https://androidpublisher.googleapis.com"
 @en "at"
 @fa "زمان"
 pub at: i64 = 0
+end
+@en "PlayNoticeKind"
+@fa "نوع خبر گوگل پلی"
+pub enum PlayNoticeKind:
+@en "Unknown"
+@fa "نامعلوم"
+Unknown
+@en "Subscription"
+@fa "اشتراک"
+Subscription
+@en "Product"
+@fa "محصول"
+Product
+@en "Voided"
+@fa "باطل شده"
+Voided
+@en "RefundReview"
+@fa "بررسی بازپرداخت"
+RefundReview
+@en "Test"
+@fa "آزمایش"
+Test
+end
+@en "PlayNotice"
+@fa "خبر گوگل پلی"
+pub struct PlayNotice:
+@en "kind"
+@fa "نوع"
+pub kind: PlayNoticeKind = PlayNoticeKind.Unknown
+@en "code"
+@fa "کد"
+pub code: int = 0
+@en "token"
+@fa "توکن خرید"
+pub token: str = ""
+@en "product_id"
+@fa "شناسه محصول"
+pub product_id: str = ""
+@en "order_id"
+@fa "شناسه سفارش"
+pub order_id: str = ""
+@en "message_id"
+@fa "شناسه پیام"
+pub message_id: str = ""
+@en "event_ms"
+@fa "زمان رویداد"
+pub event_ms: i64 = 0
 end
 func _play_path(cfg: PlayConfig, tail: str): str:
 ret cfg.api_base + "/androidpublisher/v3/applications/" + _url_part(cfg.package_name) + "/" + tail
@@ -566824,6 +567506,28 @@ end
 p.entitled = Entitled(p, cfg.at)
 ret p
 end
+func _play_message(body: str): str throw:
+if body.Len() > PLAY_NOTICE_MAX:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the message is too large")
+end
+if not json.Valid(body):
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the message is not JSON")
+end
+data := json.Get(json.GetRaw(body, "message"), "data")
+if data.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the message has no data")
+end
+mut text := ""
+try:
+text = encoding.Base64Decode(data)
+catch:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the message data is not base64")
+end
+if not json.Valid(text):
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the message data is not JSON")
+end
+ret text
+end
 @en "VerifyProduct"
 @fa "تایید محصول گوگل"
 pub func VerifyProduct(cfg: PlayConfig, product_id: str, token: str): Purchase throw:
@@ -566863,6 +567567,55 @@ pub func ConsumeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
 try _play_check(cfg, token)
 url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":consume")
 _reply := try _play_call(cfg, "POST", url, "{}")
+end
+@en "PlayNotification"
+@fa "اعلان گوگل پلی"
+pub func PlayNotification(cfg: PlayConfig, body: str): PlayNotice throw:
+doc := try _play_message(body)
+package_name := json.Get(doc, "packageName")
+if package_name.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no package name")
+end
+if package_name != cfg.package_name:
+throw _fail(ErrorKind.PermissionDenied, "iap.package", "the notification belongs to another app")
+end
+mut n := PlayNotice {
+message_id = json.Get(json.GetRaw(body, "message"), "messageId"),
+event_ms = _field_number(doc, "eventTimeMillis")
+}
+if json.Has(doc, "subscriptionNotification"):
+part := json.GetRaw(doc, "subscriptionNotification")
+n.kind = PlayNoticeKind.Subscription
+n.code = json.GetInt(part, "notificationType")
+n.token = json.Get(part, "purchaseToken")
+else json.Has(doc, "oneTimeProductNotification"):
+part := json.GetRaw(doc, "oneTimeProductNotification")
+n.kind = PlayNoticeKind.Product
+n.code = json.GetInt(part, "notificationType")
+n.token = json.Get(part, "purchaseToken")
+n.product_id = json.Get(part, "sku")
+else json.Has(doc, "voidedPurchaseNotification"):
+part := json.GetRaw(doc, "voidedPurchaseNotification")
+n.kind = PlayNoticeKind.Voided
+n.code = json.GetInt(part, "refundType")
+n.token = json.Get(part, "purchaseToken")
+n.order_id = json.Get(part, "orderId")
+else json.Has(doc, "pendingRefundReviewNotification"):
+part := json.GetRaw(doc, "pendingRefundReviewNotification")
+n.kind = PlayNoticeKind.RefundReview
+n.code = json.GetInt(part, "refundReason")
+n.token = json.Get(part, "pendingRefundToken")
+n.order_id = json.Get(part, "orderId")
+else json.Has(doc, "testNotification"):
+n.kind = PlayNoticeKind.Test
+end
+if (n.kind == PlayNoticeKind.Subscription or n.kind == PlayNoticeKind.Product) and n.code <= 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no type")
+end
+if n.kind != PlayNoticeKind.Unknown and n.kind != PlayNoticeKind.Test and n.token.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no token")
+end
+ret n
 end
 @en "net/internal/dnswire"
 @fa "سیم‌دی‌ان‌اس"
@@ -578855,7 +579608,8 @@ mut _lib := null as void*
 mut _users := 0
 mut _handles := Vector {} as Vector<i64>
 func _ptr_size(): int:
-ret ((~(0 as usize)) as u64) > 0xFFFFFFFF as u64 ? 8 : 4
+all := ~(0 as usize)
+ret (all as u64) > 0xFFFFFFFF as u64 ? 8 : 4
 end
 func _sym(name: str): void* throw:
 f := dl.Sym(_lib, name)
@@ -634299,7 +635053,8 @@ func sendmsg(fd: int, msg: void*, flags: int): i64
 func recvmsg(fd: int, msg: void*, flags: int): i64
 end
 func _ptr_size(): int:
-wide := (~(0 as usize)) as u64
+all := ~(0 as usize)
+wide := all as u64
 ret wide > 0xFFFFFFFF as u64 ? 8 : 4
 end
 func _put_word(p: u8*, at: int, value: i64, size: int):

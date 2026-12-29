@@ -243,10 +243,12 @@ object Audio {
         if (focusListener != null) return
         val l = object : AudioManager.OnAudioFocusChangeListener {
             override fun onAudioFocusChange(change: Int) {
-                if (focusListener !== this) return
-                when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeInterrupted(1)
-                    AudioManager.AUDIOFOCUS_GAIN -> nativeInterrupted(0)
+                synchronized(lock) {
+                    if (focusListener !== this) return
+                    when (change) {
+                        AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeInterrupted(1)
+                        AudioManager.AUDIOFOCUS_GAIN -> nativeInterrupted(0)
+                    }
                 }
             }
         }

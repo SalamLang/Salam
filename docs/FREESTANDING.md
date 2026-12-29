@@ -44,6 +44,12 @@ built with `-march=rv64gc -mabi=lp64d -mcmodel=medany`, so code can live at
 `0x80000000` and floating point uses the hardware registers; build your own
 assembly and C objects with the same flags.
 
+On `x86_64` the code does not use the red zone, so an interrupt that arrives
+without a stack switch cannot overwrite locals. Build your own C objects with
+`-mno-red-zone`, and keep hand written assembly from storing below `%rsp`. The
+compiler still uses the SSE registers, so an interrupt handler that calls Salam
+or C code has to save them.
+
 ## What the built-in runtime provides
 
 `std/baremetal/runtime.c` is compiled for the chosen target and linked into the

@@ -1345,8 +1345,12 @@ How it works:
   where the return clones it. In a project with a database a handler that throws
   keeps the texts, because a `FreeAll` would stop the wrapper from freeing the
   row texts. Otherwise a handler that throws frees the buffer
-  only, and so does a `Vector<str>` field of an output struct, so those texts
-  stay in memory. An output
+  only, so those texts stay in memory. The texts of the `Vector<str>` fields of
+  an output struct are freed with the lists when the project has no database,
+  every return of the handler writes the struct at the `ret`, and every such
+  field is given a local list of fresh texts or the result of a function with
+  that proof. A literal text, a borrowed list, or a struct kept in a local
+  first keeps the texts of all its fields. An output
   struct of the project (not a generic one) frees each of its public `Vector`
   fields the same way, when every field the handler sets is fresh. One local
   `Vector` named in two fields of the same struct is freed once (the wrapper
@@ -1397,6 +1401,8 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `__api_own_all` and the call is `r.FreeAll()`; the compiler also needs the
   summary to say that the texts are owned. A handler that
   throws gets both locals, and the compiler turns on at most one of them.
+  An output struct with `Vector<str>` fields also gets `__api_own_txt`, which
+  turns their `Free` into `FreeAll`.
 - `try req.Input() as T` becomes a call to a helper per input type,
   `__api_in_N(req)`, which builds `T {}` and calls
   `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes

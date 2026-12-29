@@ -22,76 +22,116 @@ const k_jsg_plain := 0
 const k_jsg_address := 1
 const k_jsg_sum := 2
 
+// Keys are hashes, so that following the flow allocates no strings.
+const k_jsg_local := 1
+const k_jsg_field := 2
+const k_jsg_global := 3
+const k_jsg_param := 4
+const k_jsg_result := 5
+const k_jsg_func := 6
+
 struct JgFlow:
-    pub kinds: HashMap<str, int> = HashMap {}
+    pub kinds: HashMap<u64, int> = HashMap {}
     pub casts: Vector<int> = Vector {}
     pub owner: str = ""
-    pub func_name: str = ""
+    pub func_key: u64 = 0 as u64
     pub changed: bool = false
     pub report: bool = false
 end
 
-func jsg_flow_get(f &: JgFlow, key: str): int:
+func jsg_mix(h: u64, v: u64): u64:
+    ret (h ^ v) * (1099511628211 as u64)
+end
+
+func jsg_mix_str(h: u64, s: str, n: int): u64:
+    mut out := h
+    repeat n in i:
+        out = jsg_mix(out, s[i] as u64)
+    end
+    ret jsg_mix(out, 255 as u64)
+end
+
+func jsg_key(scope: int, h: u64, name: str): u64:
+    ret jsg_mix_str(jsg_mix(h, scope as u64), name, str.Len(name))
+end
+
+// The length of a type name without its trailing stars.
+func jsg_flow_bare(ts: str): int:
+    mut n := str.Len(ts)
+    until n > 0 and ts[n - 1] as int == 42:
+        n--
+    end
+    ret n
+end
+
+func jsg_field_key(owner: str, name: str): u64:
+    scope := jsg_mix_str(k_jsg_field as u64, owner, jsg_flow_bare(owner))
+    ret jsg_key(k_jsg_field, scope, name)
+end
+
+func jsg_func_key(owner: str, name: str): u64:
+    ret jsg_key(k_jsg_func, jsg_mix_str(k_jsg_func as u64, owner, jsg_flow_bare(owner)), name)
+end
+
+func jsg_param_key(func_key: u64, at_param: int): u64:
+    ret jsg_mix(jsg_mix(func_key, k_jsg_param as u64), at_param as u64)
+end
+
+func jsg_result_key(func_key: u64): u64:
+    ret jsg_mix(func_key, k_jsg_result as u64)
+end
+
+func jsg_flow_get(f &: JgFlow, key: u64): int:
     ret f.kinds.Has(key) ? f.kinds.Get(key) : k_jsg_plain
 end
 
-func jsg_flow_put(f &: JgFlow, key: str, kind: int):
+func jsg_flow_put(f &: JgFlow, key: u64, kind: int):
     if not f.kinds.Has(key) or f.kinds.Get(key) < kind:
         f.kinds.Put(key, kind)
         f.changed = true
     end
 end
 
-func jsg_flow_struct(ts: str): str:
-    mut n := str.Len(ts)
-    until n > 0 and ts[n - 1] as int == 42:
-        n--
-    end
-    ret str.Substr(ts, 0, n)
-end
-
-func jsg_flow_field(owner: str, name: str): str:
-    ret "F" + owner + "." + name
-end
-
 // The key a bare name stands for inside the current function.
-func jsg_flow_name(f &: JgFlow, name: str): str:
-    if f.kinds.Has(f.func_name + " " + name):
-        ret f.func_name + " " + name
+func jsg_flow_name(f &: JgFlow, name: str): u64:
+    local := jsg_key(k_jsg_local, f.func_key, name)
+    if f.kinds.Has(local):
+        ret local
     end
-    if str.Len(f.owner) > 0 and f.kinds.Has(jsg_flow_field(f.owner, name)):
-        ret jsg_flow_field(f.owner, name)
+    field := jsg_field_key(f.owner, name)
+    if str.Len(f.owner) > 0 and f.kinds.Has(field):
+        ret field
     end
-    ret "G" + name
+    ret jsg_key(k_jsg_global, 0 as u64, name)
 end
 
-func jsg_flow_target(f &: JgFlow, a &: at.Ast, id: int): str:
+// 0 when the expression is not something a value can be kept in.
+func jsg_flow_target(f &: JgFlow, a &: at.Ast, id: int): u64:
     if id == 0:
-        ret ""
+        ret 0 as u64
     end
     n := at.Get(a, id)
     if n.kind == at.AST_IDENTIFIER:
         ret jsg_flow_name(f, n.name)
     end
     if n.kind == at.AST_MEMBER and n.a != 0:
-        ret jsg_flow_field(jsg_flow_struct(at.Get(a, n.a).type_str), n.name)
+        ret jsg_field_key(at.Get(a, n.a).type_str, n.name)
     end
-    ret ""
+    ret 0 as u64
 end
 
-func jsg_flow_callee(a &: at.Ast, id: int): str:
+func jsg_flow_callee(a &: at.Ast, id: int): u64:
     if id == 0:
-        ret ""
+        ret 0 as u64
     end
     n := at.Get(a, id)
     if n.kind == at.AST_IDENTIFIER:
-        ret n.name
+        ret jsg_func_key("", n.name)
     end
     if n.kind != at.AST_MEMBER or n.a == 0:
-        ret ""
+        ret 0 as u64
     end
-    owner := jsg_flow_struct(at.Get(a, n.a).type_str)
-    ret str.Len(owner) > 0 ? owner + "." + n.name : n.name
+    ret jsg_func_key(at.Get(a, n.a).type_str, n.name)
 end
 
 func jsg_flow_value(f &: JgFlow, a &: at.Ast, id: int): int:
@@ -109,7 +149,7 @@ func jsg_flow_value(f &: JgFlow, a &: at.Ast, id: int): int:
         ret jsg_flow_get(f, jsg_flow_target(f, a, id))
     end
     if n.kind == at.AST_CALL:
-        ret jsg_flow_get(f, "R" + jsg_flow_callee(a, n.a))
+        ret jsg_flow_get(f, jsg_result_key(jsg_flow_callee(a, n.a)))
     end
     if n.kind == at.AST_TERNARY:
         yes := jsg_flow_value(f, a, n.b)
@@ -135,26 +175,28 @@ func jsg_flow_walk(f &: JgFlow, a &: at.Ast, id: int):
     end
     n := at.Get(a, id)
     saved_owner := f.owner
-    saved_func := f.func_name
+    saved_func := f.func_key
     if n.kind == at.AST_STRUCT_DEF:
         f.owner = n.name
     else n.kind == at.AST_FUNC_DEF:
-        f.func_name = str.Len(f.owner) > 0 ? f.owner + "." + n.name : n.name
+        f.func_key = jsg_func_key(f.owner, n.name)
         mut at_param := 0
         each c in n.list:
             p := at.Get(a, c)
             if p.kind == at.AST_PARAM:
-                passed := jsg_flow_get(f, "P" + f.func_name + " " + str.FromInt(at_param))
-                jsg_flow_put(f, f.func_name + " " + p.name, passed)
+                passed := jsg_flow_get(f, jsg_param_key(f.func_key, at_param))
+                jsg_flow_put(f, jsg_key(k_jsg_local, f.func_key, p.name), passed)
                 at_param++
             end
         end
     else n.kind == at.AST_VAR_DECL:
-        key := str.Len(f.func_name) > 0 ? f.func_name + " " + n.name : "G" + n.name
+        inside := f.func_key != 0 as u64
+        key := inside ? jsg_key(k_jsg_local, f.func_key, n.name) :
+            jsg_key(k_jsg_global, 0 as u64, n.name)
         jsg_flow_put(f, key, jsg_flow_value(f, a, n.a))
     else n.kind == at.AST_ASSIGN:
         key := jsg_flow_target(f, a, n.a)
-        if str.Len(key) > 0:
+        if key != 0 as u64:
             mut kind := jsg_flow_value(f, a, n.b)
             if n.op != tok.TK_ASSIGN:
                 stepped := n.op == tok.TK_PLUS_EQ or n.op == tok.TK_MINUS_EQ
@@ -164,15 +206,12 @@ func jsg_flow_walk(f &: JgFlow, a &: at.Ast, id: int):
             jsg_flow_put(f, key, kind)
         end
     else n.kind == at.AST_RETURN:
-        jsg_flow_put(f, "R" + f.func_name, jsg_flow_value(f, a, n.a))
+        jsg_flow_put(f, jsg_result_key(f.func_key), jsg_flow_value(f, a, n.a))
     else n.kind == at.AST_STRUCT_LIT:
-        owner := jsg_flow_struct(n.type_str)
         each c in n.list:
             init := at.Get(a, c)
             if init.kind == at.AST_FIELD_INIT:
-                jsg_flow_put(
-                    f, jsg_flow_field(owner, init.name), jsg_flow_value(f, a, init.a)
-                )
+                jsg_flow_put(f, jsg_field_key(n.type_str, init.name), jsg_flow_value(f, a, init.a))
             end
         end
     else n.kind == at.AST_CALL:
@@ -180,7 +219,7 @@ func jsg_flow_walk(f &: JgFlow, a &: at.Ast, id: int):
         repeat n.list.Len() in i:
             kind := jsg_flow_value(f, a, n.list.Get(i))
             if kind != k_jsg_plain:
-                jsg_flow_put(f, "P" + callee + " " + str.FromInt(i), kind)
+                jsg_flow_put(f, jsg_param_key(callee, i), kind)
             end
         end
     else n.kind == at.AST_CAST and f.report:
@@ -196,7 +235,7 @@ func jsg_flow_walk(f &: JgFlow, a &: at.Ast, id: int):
         jsg_flow_walk(f, a, c)
     end
     f.owner = saved_owner
-    f.func_name = saved_func
+    f.func_key = saved_func
 end
 
 func jsg_has_addr_cast(a &: at.Ast, id: int): bool:

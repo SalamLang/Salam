@@ -15,7 +15,7 @@ export SALAM_STD="$root/std"
 cd "$work" || exit 1
 
 build() {
-    if ! "$salam" build "$@" --force --no-color >build.log 2>&1; then
+    if ! "$salam" build "$@" --force --no-color --log-level=info >build.log 2>&1; then
         echo "failed: salam build $*"
         sed 's/^/  /' build.log | head -20
         exit 1

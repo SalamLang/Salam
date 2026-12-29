@@ -60,6 +60,8 @@ A page that does not import `gui.device` has none of this; a page that does stil
 
 `device.RequestLocation()` asks for one position; `device.LocationStatus()` and `device.LastLocation()` read the answer. For a stream there are `CanWatchLocation`, `WatchLocation`, `StopWatch`, `IsWatching`, `WatchedLocation` and `OnLocation`, and for the compass `WatchHeading`, `Heading` and `OnHeading`. `DistanceBetween` and `BearingBetween` compute on two positions with no sensor at all.
 
+For regions, `AddGeofence(id, center, radius)` and `OnGeofence` report when a watched position enters or leaves a circle, `IsInsideGeofence` answers for one of them, and `RemoveGeofence` and `ClearGeofences` take them away. Positions are only checked while the app is running and watching. `CheckGeofences(fix)` checks a position you supply yourself, for example one from `LastLocation` or a made-up one in a test.
+
 {{example.phone-location}}
 
 ## Photos and camera {#photos}

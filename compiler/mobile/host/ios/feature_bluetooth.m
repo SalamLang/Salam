@@ -15,6 +15,7 @@ static NSMutableDictionary<NSString *, NSString *> *g_bt_records;
 static int g_bt_scanning;
 static int g_bt_wanted;
 static int g_bt_round;
+static NSArray<CBUUID *> *g_bt_filter;
 static void ble_radio_changed(void);
 
 static void bt_end(void)
@@ -32,7 +33,7 @@ static void bt_begin(void)
 {
     int round = ++g_bt_round;
     g_bt_scanning = 1;
-    [g_central scanForPeripheralsWithServices:nil options:nil];
+    [g_central scanForPeripheralsWithServices:g_bt_filter options:nil];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_bt_wanted * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (round == g_bt_round) {
             bt_end();
@@ -143,10 +144,10 @@ int salam_host_bt_state(void)
     return r;
 }
 
-int salam_host_bt_scan(int seconds)
+#if SALAM_HOST_BLUETOOTH
+static int bt_start(int seconds, NSArray<CBUUID *> *services)
 {
     __block int r = 0;
-#if SALAM_HOST_BLUETOOTH
     run_main_sync(^{
         if (bt_auth_state() == 2) {
             return;
@@ -157,6 +158,7 @@ int salam_host_bt_scan(int seconds)
         }
         [g_bt_ids removeAllObjects];
         [g_bt_records removeAllObjects];
+        g_bt_filter = services;
         g_bt_wanted = seconds;
         if (g_central.state == CBManagerStatePoweredOn) {
             bt_begin();
@@ -167,10 +169,18 @@ int salam_host_bt_scan(int seconds)
             g_bt_wanted = 0;
         }
     });
+    return r;
+}
+#endif
+
+int salam_host_bt_scan(int seconds)
+{
+#if SALAM_HOST_BLUETOOTH
+    return bt_start(seconds, nil);
 #else
     (void)seconds;
+    return 0;
 #endif
-    return r;
 }
 
 int salam_host_bt_stop(void)

@@ -275,6 +275,8 @@ object Audio {
         }
         focusListener = null
         focusRequest = null
+        // The focus gain that would end an interruption never arrives now.
+        nativeInterrupted(0)
     }
 
     private fun listen(am: AudioManager) {

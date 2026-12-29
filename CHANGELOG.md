@@ -551,6 +551,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.sound`: an Android app that stops playing while another app has the audio focus now gets `OnInterrupt(false)`, and an iOS app starts its streams again after the media services are reset. Built for both, not tried on a phone. Part of #5650.
 - The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
 - A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.
 - Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).

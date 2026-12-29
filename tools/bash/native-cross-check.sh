@@ -12,8 +12,7 @@
 # stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
 # which have no static archive in the musl sysroot. So do match/qualified_names, the stdlib/ai_ort,
 # stdlib/gui_drop, stdlib/gui_notify, stdlib/net_sane_*, stdlib/net_wifi_access and stdlib/pdf_page tests.
-# The stdlib/device_*_linux tests use Linux calls and are skipped for Windows, and stdlib/device_hid_linux
-# for Apple targets too.
+# The stdlib/device_*_linux tests use Linux calls and are skipped for Windows and Apple targets.
 # The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
 # A test with a name.alsa file needs the Linux sound library and is skipped for other systems.
@@ -68,7 +67,7 @@ esac
 case "$TRIPLE" in
 *windows*) DEFAULT_SKIP="$DEFAULT_SKIP general/extern_builtin_protos general/extern_int128 stdlib/net_udprelay
 stdlib/device_*_linux stdlib/device_screen_capture" ;;
-*apple*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/device_hid_linux" ;;
+*apple*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/device_*_linux" ;;
 esac
 case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray

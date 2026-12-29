@@ -16,6 +16,11 @@ package webview
 import str
 import mem
 import os
+import sync
+
+if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
+    import os.dbus
+end
 
 if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
     link dynamic "dl"
@@ -25,41 +30,7 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
         func dlopen(path: void*, flags: int): void*
         func dlsym(handle: void*, name: str): void*
         func g_error_free(error: void*)
-        func g_variant_new(format: str, ...): void*
-        func g_variant_new_string(text: str): void*
-        func g_variant_new_boolean(value: int): void*
-        func g_variant_type_new(text: str): void*
-        func g_variant_builder_new(kind: void*): void*
-        func g_variant_builder_add(builder: void*, format: str, ...)
-        func g_variant_builder_unref(builder: void*)
-        func g_dbus_connection_signal_subscribe(
-            connection: void*,
-            sender: void*,
-            iface: str,
-            member: str,
-            path: str,
-            arg0: void*,
-            flags: int,
-            callback: void*,
-            data: void*,
-            free_data: void*
-        ): u32
-        func g_variant_unref(value: void*)
-        func g_variant_print(value: void*, annotate: int): void*
-        func g_bus_get_sync(kind: int, cancellable: void*, error: void*): void*
-        func g_dbus_connection_call_sync(
-            connection: void*,
-            destination: str,
-            path: str,
-            iface: str,
-            method: str,
-            params: void*,
-            reply: void*,
-            flags: int,
-            timeout: int,
-            cancellable: void*,
-            error: void*
-        ): void*
+        func g_timeout_add(ms: u32, handler: void*, data: void*): u32
         func g_app_info_launch_default_for_uri(uri: str, context: void*, error: void*): int
         func gtk_file_chooser_dialog_new(title: str, parent: void*, action: int, first: str, ...): void*
         func gtk_file_chooser_get_filename(chooser: void*): void*
@@ -109,12 +80,18 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
         end
     end
 
+    const _LX_NOTIFY := "org.freedesktop.Notifications"
+    const _LX_NOTIFY_PATH := "/org/freedesktop/Notifications"
+
     mut _lx_tray_menu := null as void*
     mut _lx_tray_status := null as void*
     mut _lx_tray_indicator := null as void*
     mut _lx_tray_lib := null as void*
     mut _lx_instance_fd := -1
-    mut _lx_click_listening := false
+    mut _lx_notify_bus := dbus.Bus {}
+    mut _lx_notify_guard := sync.NewMutex()
+    mut _lx_notify_timer := false
+    mut _lx_clicked := 0
     mut _lx_server_sounds := -1
 
     export:
@@ -122,16 +99,9 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
             _fire_menu((data as i64) as int)
         end
 
-        func salam_desktop_lx_notify_action(
-            _connection: void*,
-            _sender: str,
-            _path: str,
-            _iface: str,
-            _signal: str,
-            _params: void*,
-            _data: void*
-        ):
-            _on_notify_click()
+        func salam_desktop_lx_notify_tick(_data: void*): int:
+            _lx_notify_deliver()
+            ret 1
         end
 
         func salam_desktop_lx_tray_activate(_icon: void*, _data: void*):
@@ -267,32 +237,71 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
         ret answer == -8 or answer == -5
     end
 
-    func _lx_server_plays_sound(bus: void*): bool:
+    func _lx_notify_open(): bool:
+        if _lx_notify_bus.IsOpen():
+            ret true
+        end
+        try:
+            _lx_notify_bus.Close()
+            _lx_notify_bus = try dbus.SessionBus()
+            rule := dbus.SignalRule("", _LX_NOTIFY_PATH, _LX_NOTIFY, "ActionInvoked")
+            defer mem.Free(rule as void*)
+            try _lx_notify_bus.AddMatch(rule)
+            _lx_notify_bus.OnSignal(_LX_NOTIFY, "ActionInvoked", (_m: dbus.Message): _lx_clicked++ end)
+        catch e:
+            e.Release()
+            _lx_notify_bus.Close()
+            ret false
+        end
+        if not _lx_notify_timer:
+            _lx_notify_timer = true
+            _t := g_timeout_add(100 as u32, &salam_desktop_lx_notify_tick, null)
+        end
+        ret true
+    end
+
+    func _lx_notify_deliver():
+        sync.Lock(_lx_notify_guard)
+        if _lx_notify_bus.IsOpen():
+            try:
+                _n := try _lx_notify_bus.Dispatch(0)
+            catch e:
+                e.Release()
+                _lx_notify_bus.Close()
+            end
+        end
+        clicks := _lx_clicked
+        _lx_clicked = 0
+        sync.Unlock(_lx_notify_guard)
+        repeat clicks:
+            _on_notify_click()
+        end
+    end
+
+    func _lx_server_plays_sound(): bool:
         if _lx_server_sounds >= 0:
             ret _lx_server_sounds == 1
         end
-        reply := g_dbus_connection_call_sync(
-            bus,
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "GetCapabilities",
-            null,
-            null,
-            0,
-            2000,
-            null,
-            null
-        )
-        if reply == null:
-            ret false
-        end
-        raw := g_variant_print(reply, 0)
-        g_variant_unref(reply)
         mut found := false
-        if raw != null:
-            found = str.Contains(raw as str, "'sound'")
-            g_free(raw)
+        try:
+            _lx_notify_bus.timeout_ms = 2000
+            none := Vector {} as Vector<dbus.Value>
+            out := try _lx_notify_bus.Call(
+                _LX_NOTIFY, _LX_NOTIFY_PATH, _LX_NOTIFY, "GetCapabilities", none
+            )
+            defer dbus.FreeValues(out)
+            if out.Len() > 0:
+                names := out.Get(0).Strings()
+                each name in names:
+                    if name == "sound":
+                        found = true
+                    end
+                end
+                names.Free()
+            end
+        catch e:
+            e.Release()
+            ret false
         end
         _lx_server_sounds = found ? 1 : 0
         ret found
@@ -303,7 +312,10 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
         script := "( if command -v canberra-gtk-play >/dev/null 2>&1; then canberra-gtk-play -i " +
             name +
             " -d salam; elif command -v paplay >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" +
-            name + ".oga ]; then paplay /usr/share/sounds/freedesktop/stereo/" + name + ".oga; elif command -v pw-play >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" + name + ".oga ]; then pw-play /usr/share/sounds/freedesktop/stereo/" + name + ".oga; fi ) >/dev/null 2>&1 &"
+            name + ".oga ]; then paplay /usr/share/sounds/freedesktop/stereo/" + name +
+            ".oga; elif command -v pw-play >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" +
+            name + ".oga ]; then pw-play /usr/share/sounds/freedesktop/stereo/" + name +
+            ".oga; fi ) >/dev/null 2>&1 &"
         mut args := Vector {} as Vector<str>
         defer args.Free()
         args.Push("-c")
@@ -311,63 +323,50 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
         _result := shell.Run("/bin/sh", args)
     end
 
-    func _os_notify(title: str, body: str, sound: str): bool:
-        bus := g_bus_get_sync(2, null, null)
-        if bus == null:
-            ret false
-        end
-        if not _lx_click_listening:
-            _lx_click_listening = true
-            _id := g_dbus_connection_signal_subscribe(
-                bus,
-                null,
-                "org.freedesktop.Notifications",
-                "ActionInvoked",
-                "/org/freedesktop/Notifications",
-                null,
-                0,
-                &salam_desktop_lx_notify_action,
-                null,
-                null
-            )
-        end
-        actions := g_variant_builder_new(g_variant_type_new("as"))
-        g_variant_builder_add(actions, "s", "default")
-        g_variant_builder_add(actions, "s", "Open")
-        hints := g_variant_builder_new(g_variant_type_new("a{sv}"))
+    func _lx_notify_send(title: str, body: str, sound: str): bool:
+        mut actions := Vector {} as Vector<dbus.Value>
+        actions.Push(dbus.String("default"))
+        actions.Push(dbus.String("Open"))
+        mut hints := dbus.Dict("s", "v")
         if sound.Len() == 0:
-            g_variant_builder_add(hints, "{sv}", "suppress-sound", g_variant_new_boolean(1))
+            hints.Put(dbus.String("suppress-sound"), dbus.Variant(dbus.Bool(true)))
         else:
             name := sound == "alert" ? "dialog-warning" : "message-new-instant"
-            g_variant_builder_add(hints, "{sv}", "sound-name", g_variant_new_string(name))
+            hints.Put(dbus.String("sound-name"), dbus.Variant(dbus.String(name)))
         end
         app_name := _cfg.name.Len() > 0 ? _cfg.name : _secret_id()
-        params := g_variant_new(
-            "(susssasa{sv}i)", app_name, 0 as u32, _cfg.icon, title, body, actions, hints, -1
-        )
-        g_variant_builder_unref(actions)
-        g_variant_builder_unref(hints)
-        reply := g_dbus_connection_call_sync(
-            bus,
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "Notify",
-            params,
-            null,
-            0,
-            5000,
-            null,
-            null
-        )
-        if reply == null:
+        mut args := Vector {} as Vector<dbus.Value>
+        args.Push(dbus.String(app_name))
+        args.Push(dbus.Uint32(0 as u32))
+        args.Push(dbus.String(_cfg.icon))
+        args.Push(dbus.String(title))
+        args.Push(dbus.String(body))
+        args.Push(dbus.Array("s", actions))
+        args.Push(hints)
+        args.Push(dbus.Int32(-1 as i32))
+        defer dbus.FreeValues(args)
+        try:
+            _lx_notify_bus.timeout_ms = 5000
+            dbus.FreeValues(
+                try _lx_notify_bus.Call(_LX_NOTIFY, _LX_NOTIFY_PATH, _LX_NOTIFY, "Notify", args)
+            )
+        catch e:
+            e.Release()
             ret false
         end
-        g_variant_unref(reply)
-        if sound.Len() > 0 and not _lx_server_plays_sound(bus):
+        if sound.Len() > 0 and not _lx_server_plays_sound():
             _lx_play_sound(sound)
         end
         ret true
+    end
+
+    func _os_notify(title: str, body: str, sound: str): bool:
+        sync.Lock(_lx_notify_guard)
+        defer sync.Unlock(_lx_notify_guard)
+        if not _lx_notify_open():
+            ret false
+        end
+        ret _lx_notify_send(title, body, sound)
     end
 
     func _os_attention(window: void*):

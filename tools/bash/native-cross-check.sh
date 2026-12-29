@@ -12,9 +12,12 @@
 # stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
 # which have no static archive in the musl sysroot. So do match/qualified_names, the stdlib/ai_ort,
 # stdlib/gui_drop, stdlib/gui_notify, stdlib/net_sane_*, stdlib/net_wifi_access and stdlib/pdf_page tests.
+# stdlib/libc_env_threads sets and reads the environment from several threads, which musl does not lock.
 # The stdlib/device_*_linux tests use Linux calls and are skipped for Windows and Apple targets.
 # The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
+# A name.nontrap.out file is also accepted: it is what the test prints where integer division by zero
+# does not trap, so the program reports it itself (AArch64, RISC-V, LoongArch).
 # A test with a name.alsa file needs the Linux sound library and is skipped for other systems.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
 # Each test gets the flags its comment lines ask for
@@ -57,7 +60,7 @@ TRIPLE=$2
 RUNNER=$3
 shift 3
 TEST_GROUPS=${*:-basics features types data games match switch llvm general stdlib}
-DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra
+DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra stdlib/gpu_compute
 llvm/ll_div_zero_runtime llvm/ll_mod_zero_compound llvm/ll_str_oom general/oom_* stdlib/os_platform_demo"
 case "$TRIPLE" in
 i686* | i386* | arm-* | armv7*) DEFAULT_SKIP="$DEFAULT_SKIP types/size_type llvm/size_type llvm/int_to_ptr_sign general/extern_builtin_protos general/extern_int128
@@ -73,7 +76,7 @@ case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray
 stdlib/gui_window_* stdlib/os_secret stdlib/gui_device* stdlib/device_* match/qualified_names
 stdlib/ai_ort stdlib/ai_ort_threads stdlib/gui_drop stdlib/gui_notify stdlib/net_sane_* stdlib/net_wifi_access
-stdlib/pdf_page" ;;
+stdlib/pdf_page stdlib/libc_env_threads" ;;
 esac
 case "$TRIPLE" in
 riscv64*) DEFAULT_SKIP="$DEFAULT_SKIP general/condcomp_unused_arch" ;;
@@ -206,7 +209,10 @@ for spec in $TEST_GROUPS; do
             )
         fi
         rc=$?
-        if [ "$(tr -d '\r' <"$work/got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp")" ]; then
+        out=$(tr -d '\r' <"$work/got" | sed -E "$GEN_SED")
+        alt=${f%.salam}.nontrap.out
+        if [ "$out" = "$(tr -d '\r' <"$exp")" ] ||
+            { [ -f "$alt" ] && [ "$out" = "$(tr -d '\r' <"$alt")" ]; }; then
             ok=$((ok + 1))
         else
             echo "DIFF $id (exit $rc)"

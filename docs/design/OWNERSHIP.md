@@ -628,6 +628,11 @@ Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are
 left alone; blocks nested deeper inside them are handled.
 
+In a statement `match` arm a local can also be assigned or passed to an out
+parameter, like in any other block. A function that returns a local which it
+filled through an out parameter counts as returning new text, so the caller
+frees it.
+
 A condition of an `until` loop that holds such a temporary is moved into the
 body: the loop becomes `until true` and starts with `if not cond: break end`,
 so the hoisting above applies to it and the temporary is freed on every pass,
@@ -995,7 +1000,7 @@ A local qualifies when:
 - it is declared once in the function and is not captured by a lambda;
 - every use only reads it (the read-only rules of the immutable case), or is
   `ret` of it, or is an assignment `x = e` / `x += e` that is a statement of a
-  block (not a match arm). `x += e` needs a `str`, number, `char` or `bool`
+  block (not an arm of a `match` that yields a value). `x += e` needs a `str`, number, `char` or `bool`
   right side, which the rewrite joins as `x + e`;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;
@@ -1237,6 +1242,18 @@ that holds a borrowed value and gets a fresh one in only one branch is not
 owned after the join, so handing it on there is not a move. A ternary whose
 two arms name the same local moves it on some paths only, so a later use is
 W346 rather than E259.
+
+## Keys kept by maps and sets
+
+A `HashMap`, `Set`, `Counter` and `OrderedMap` keep the `str` pointer they are
+given as a key, as a `Vector<str>` keeps the strings pushed into it. Copying
+every key instead would allocate on each insert, leak the copies of every
+program that frees only with `.Free()`, and leave the caller's string behind in
+programs that hand keys over to `.FreeAll()`. The checker therefore remembers
+which string each container took as a key, and reports W379 when the container
+is used, or returned, after that string was freed. `Remove`, `Free` and a new
+value of the container end the tracking. A key that reaches the container
+through a function call or a field of another object is not tracked.
 
 ## What is not checked yet
 

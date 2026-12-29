@@ -29,6 +29,11 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
     end
 
     const _WIN_CHARS := 65536
+    const _WIN_CLSID_OPEN := "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}"
+    const _WIN_IID_OPEN := "{D57C7288-D4AD-4768-BE02-9D969532D960}"
+    const _WIN_FOLDERS := 0x860
+    const _WIN_PATH_NAME := 0x80058000
+    const _WIN_CLOSED := 0x800704C7
     const _WIN_OPEN := 0x8180C
     const _WIN_MANY := 0x200
     const _WIN_SAVE := 0x8080E
@@ -41,6 +46,11 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
     mut _win_save_proc := null as void*
     mut _win_error_proc := null as void*
     mut _win_owner_proc := null as void*
+    mut _win_start_proc := null as void*
+    mut _win_stop_proc := null as void*
+    mut _win_make_proc := null as void*
+    mut _win_class_proc := null as void*
+    mut _win_free_proc := null as void*
     mut _win_loaded := false
     mut _win_pick := 0
     mut _win_store := 0
@@ -68,6 +78,14 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
             user := LoadLibraryA("user32.dll")
             if user != null:
                 _win_owner_proc = GetProcAddress(user, "GetActiveWindow")
+            end
+            com := LoadLibraryA("ole32.dll")
+            if com != null:
+                _win_start_proc = GetProcAddress(com, "CoInitializeEx")
+                _win_stop_proc = GetProcAddress(com, "CoUninitialize")
+                _win_make_proc = GetProcAddress(com, "CoCreateInstance")
+                _win_class_proc = GetProcAddress(com, "CLSIDFromString")
+                _win_free_proc = GetProcAddress(com, "CoTaskMemFree")
             end
         end
         ret _win_open_proc != null and _win_save_proc != null and _win_error_proc != null
@@ -275,16 +293,142 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         ret ok
     end
 
+    func _win_slot(obj: void*, n: int): void*:
+        table := (obj as usize*)[0] as usize*
+        ret table[n] as void*
+    end
+
+    func _win_taken(cell: void*): void*:
+        value := (cell as usize*)[0] as void*
+        mem.Free(cell)
+        ret value
+    end
+
+    func _win_guid(value: str): void*:
+        out := mem.AllocateZeroed(16 as u64)
+        wide := text.ToUtf16(value)
+        parse := _win_class_proc as extern stdcall func (void*, void*) i32
+        _r := parse(wide, out)
+        mem.Free(wide)
+        ret out
+    end
+
+    func _win_release(obj: void*):
+        release := _win_slot(obj, 2) as extern stdcall func (void*) u32
+        _r := release(obj)
+    end
+
+    func _win_dialog(): void*:
+        kind := _win_guid(_WIN_CLSID_OPEN)
+        face := _win_guid(_WIN_IID_OPEN)
+        cell := mem.AllocateZeroed(8 as u64)
+        make := _win_make_proc as extern stdcall func (void*, void*, u32, void*, void*) i32
+        _r := make(kind, null, 1 as u32, face, cell)
+        mem.Free(face)
+        mem.Free(kind)
+        ret _win_taken(cell)
+    end
+
+    func _win_item_path(item: void*): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        ask := _win_slot(item, 5) as extern stdcall func (void*, u32, void*) i32
+        _r := ask(item, _WIN_PATH_NAME as u32, cell)
+        raw := _win_taken(cell)
+        if raw == null:
+            ret ""
+        end
+        path := text.FromUtf16(raw)
+        free := _win_free_proc as extern stdcall func (void*)
+        free(raw)
+        ret path
+    end
+
+    func _win_chosen(dialog: void*): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        result := _win_slot(dialog, 20) as extern stdcall func (void*, void*) i32
+        _r := result(dialog, cell)
+        item := _win_taken(cell)
+        if item == null:
+            ret ""
+        end
+        path := _win_item_path(item)
+        _win_release(item)
+        ret path
+    end
+
+    func _win_choose_folder(dialog: void*): i32:
+        cell := mem.AllocateZeroed(8 as u64)
+        read := _win_slot(dialog, 10) as extern stdcall func (void*, void*) i32
+        _r := read(dialog, cell)
+        options := (cell as u32*)[0]
+        mem.Free(cell)
+        write := _win_slot(dialog, 9) as extern stdcall func (void*, u32) i32
+        status := write(dialog, options | (_WIN_FOLDERS as u32))
+        if status < (0 as i32):
+            ret status
+        end
+        mut owner := null as void*
+        if _win_owner_proc != null:
+            active := _win_owner_proc as extern stdcall func () void*
+            owner = active()
+        end
+        show := _win_slot(dialog, 3) as extern stdcall func (void*, void*) i32
+        ret show(dialog, owner)
+    end
+
+    func _win_take_folder(path: str): bool:
+        if path == "" or not os.IsDir(path):
+            ret false
+        end
+        record := path + "\x1f" + path + "\x1finode/directory\x1f0"
+        _win_drop(_win_records)
+        _win_records = record
+        ret true
+    end
+
     func _os_supported(): bool:
         ret _win_ready()
     end
 
     func _os_folders(): bool:
-        ret false
+        ret _win_start_proc != null and _win_stop_proc != null and _win_make_proc != null and _win_class_proc != null and _win_free_proc != null
     end
 
     func _os_folder(): bool:
-        ret false
+        _win_drop(_win_records)
+        _win_records = ""
+        _win_pick = 1
+        _win_asks++
+        asked := _win_asks
+        start := _win_start_proc as extern stdcall func (void*, u32) i32
+        started := start(null, 2 as u32)
+        dialog := _win_dialog()
+        mut shown := false
+        mut path := ""
+        if dialog != null:
+            status := _win_choose_folder(dialog)
+            shown = status >= (0 as i32) or (status as u32) == (_WIN_CLOSED as u32)
+            if status >= (0 as i32):
+                path = _win_chosen(dialog)
+            end
+            _win_release(dialog)
+        end
+        if _win_pick == 1 and asked == _win_asks:
+            if path != "":
+                _win_pick = _win_take_folder(path) ? 2 : 5
+            else:
+                _win_pick = shown ? 3 : 5
+            end
+            if shown:
+                _win_tell()
+            end
+        end
+        _win_drop(path)
+        if started >= (0 as i32):
+            stop := _win_stop_proc as extern stdcall func ()
+            stop()
+        end
+        ret shown
     end
 
     func _os_gallery(): bool:

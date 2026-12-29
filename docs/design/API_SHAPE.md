@@ -1347,10 +1347,11 @@ How it works:
   row texts. Otherwise a handler that throws frees the buffer
   only, so those texts stay in memory. The texts of the `Vector<str>` fields of
   an output struct are freed with the lists when the project has no database,
-  every return of the handler writes the struct at the `ret`, and every such
+  every return of the handler writes the struct at the `ret` or returns a local
+  struct that is only read and written in its other fields, and every such
   field is given a local list of fresh texts or the result of a function with
-  that proof. A literal text, a borrowed list, or a struct kept in a local
-  first keeps the texts of all its fields. An output
+  that proof. A literal text, a borrowed list, or a local struct whose lists or
+  methods are used before the `ret` keeps the texts of all its fields. An output
   struct of the project (not a generic one) frees each of its public `Vector`
   fields the same way, when every field the handler sets is fresh. One local
   `Vector` named in two fields of the same struct is freed once (the wrapper

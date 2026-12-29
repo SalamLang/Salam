@@ -1,0 +1,243 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package jsgen
+
+import str
+
+include tok "../token.salam"
+include at "../ast.salam"
+
+const k_jsg_plain := 0
+const k_jsg_address := 1
+const k_jsg_sum := 2
+
+struct JgFlow:
+    pub kinds: HashMap<str, int> = HashMap {}
+    pub casts: Vector<int> = Vector {}
+    pub owner: str = ""
+    pub func_name: str = ""
+    pub changed: bool = false
+    pub report: bool = false
+end
+
+func jsg_flow_get(f &: JgFlow, key: str): int:
+    ret f.kinds.Has(key) ? f.kinds.Get(key) : k_jsg_plain
+end
+
+func jsg_flow_put(f &: JgFlow, key: str, kind: int):
+    if not f.kinds.Has(key) or f.kinds.Get(key) < kind:
+        f.kinds.Put(key, kind)
+        f.changed = true
+    end
+end
+
+func jsg_flow_struct(ts: str): str:
+    mut n := str.Len(ts)
+    until n > 0 and ts[n - 1] as int == 42:
+        n--
+    end
+    ret str.Substr(ts, 0, n)
+end
+
+func jsg_flow_field(owner: str, name: str): str:
+    ret "F" + owner + "." + name
+end
+
+// The key a bare name stands for inside the current function.
+func jsg_flow_name(f &: JgFlow, name: str): str:
+    local := f.func_name + " " + name
+    if f.kinds.Has(local):
+        ret local
+    end
+    field := jsg_flow_field(f.owner, name)
+    if str.Len(f.owner) > 0 and f.kinds.Has(field):
+        ret field
+    end
+    ret "G" + name
+end
+
+func jsg_flow_target(f &: JgFlow, a &: at.Ast, id: int): str:
+    if id == 0:
+        ret ""
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_IDENTIFIER:
+        ret jsg_flow_name(f, n.name)
+    end
+    if n.kind == at.AST_MEMBER and n.a != 0:
+        ret jsg_flow_field(jsg_flow_struct(at.Get(a, n.a).type_str), n.name)
+    end
+    ret ""
+end
+
+func jsg_flow_callee(a &: at.Ast, id: int): str:
+    if id == 0:
+        ret ""
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_IDENTIFIER:
+        ret n.name
+    end
+    if n.kind != at.AST_MEMBER or n.a == 0:
+        ret ""
+    end
+    owner := jsg_flow_struct(at.Get(a, n.a).type_str)
+    ret str.Len(owner) > 0 ? owner + "." + n.name : n.name
+end
+
+func jsg_flow_value(f &: JgFlow, a &: at.Ast, id: int): int:
+    if id == 0:
+        ret k_jsg_plain
+    end
+    n := at.Get(a, id)
+    if n.kind == at.AST_CAST:
+        if jsg_is_addr_cast(a, id):
+            ret k_jsg_address
+        end
+        ret str.EndsWith(n.type_str, "*") ? k_jsg_plain : jsg_flow_value(f, a, n.a)
+    end
+    if n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER:
+        ret jsg_flow_get(f, jsg_flow_target(f, a, id))
+    end
+    if n.kind == at.AST_CALL:
+        ret jsg_flow_get(f, "R" + jsg_flow_callee(a, n.a))
+    end
+    if n.kind == at.AST_TERNARY:
+        yes := jsg_flow_value(f, a, n.b)
+        no := jsg_flow_value(f, a, n.c)
+        ret yes > no ? yes : no
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_PLUS or n.op == tok.TK_MINUS):
+        lhs := jsg_flow_value(f, a, n.a)
+        rhs := jsg_flow_value(f, a, n.b)
+        if lhs == k_jsg_plain and rhs == k_jsg_plain:
+            ret k_jsg_plain
+        end
+        // The distance between two addresses is an ordinary number.
+        both := lhs != k_jsg_plain and rhs != k_jsg_plain
+        ret both and n.op == tok.TK_MINUS ? k_jsg_plain : k_jsg_sum
+    end
+    ret k_jsg_plain
+end
+
+func jsg_flow_walk(f &: JgFlow, a &: at.Ast, id: int):
+    if id == 0:
+        ret
+    end
+    n := at.Get(a, id)
+    saved_owner := f.owner
+    saved_func := f.func_name
+    if n.kind == at.AST_STRUCT_DEF:
+        f.owner = n.name
+    else n.kind == at.AST_FUNC_DEF:
+        f.func_name = str.Len(f.owner) > 0 ? f.owner + "." + n.name : n.name
+        mut at_param := 0
+        each c in n.list:
+            p := at.Get(a, c)
+            if p.kind == at.AST_PARAM:
+                passed := jsg_flow_get(f, "P" + f.func_name + " " + str.FromInt(at_param))
+                jsg_flow_put(f, f.func_name + " " + p.name, passed)
+                at_param++
+            end
+        end
+    else n.kind == at.AST_VAR_DECL:
+        key := str.Len(f.func_name) > 0 ? f.func_name + " " + n.name : "G" + n.name
+        jsg_flow_put(f, key, jsg_flow_value(f, a, n.a))
+    else n.kind == at.AST_ASSIGN:
+        key := jsg_flow_target(f, a, n.a)
+        if str.Len(key) > 0:
+            mut kind := jsg_flow_value(f, a, n.b)
+            if n.op != tok.TK_ASSIGN:
+                stepped := n.op == tok.TK_PLUS_EQ or n.op == tok.TK_MINUS_EQ
+                moved := kind != k_jsg_plain or jsg_flow_get(f, key) != k_jsg_plain
+                kind = stepped and moved ? k_jsg_sum : k_jsg_plain
+            end
+            jsg_flow_put(f, key, kind)
+        end
+    else n.kind == at.AST_RETURN:
+        jsg_flow_put(f, "R" + f.func_name, jsg_flow_value(f, a, n.a))
+    else n.kind == at.AST_STRUCT_LIT:
+        owner := jsg_flow_struct(n.type_str)
+        each c in n.list:
+            init := at.Get(a, c)
+            if init.kind == at.AST_FIELD_INIT:
+                jsg_flow_put(
+                    f, jsg_flow_field(owner, init.name), jsg_flow_value(f, a, init.a)
+                )
+            end
+        end
+    else n.kind == at.AST_CALL:
+        callee := jsg_flow_callee(a, n.a)
+        repeat n.list.Len() in i:
+            kind := jsg_flow_value(f, a, n.list.Get(i))
+            if kind != k_jsg_plain:
+                jsg_flow_put(f, "P" + callee + " " + str.FromInt(i), kind)
+            end
+        end
+    else n.kind == at.AST_CAST and f.report:
+        if str.EndsWith(n.type_str, "*") and jsg_flow_value(f, a, n.a) == k_jsg_sum:
+            f.casts.Push(id)
+        end
+    end
+    jsg_flow_walk(f, a, n.a)
+    jsg_flow_walk(f, a, n.b)
+    jsg_flow_walk(f, a, n.c)
+    jsg_flow_walk(f, a, n.d)
+    each c in n.list:
+        jsg_flow_walk(f, a, c)
+    end
+    f.owner = saved_owner
+    f.func_name = saved_func
+end
+
+func jsg_has_addr_cast(a &: at.Ast, id: int): bool:
+    if id == 0:
+        ret false
+    end
+    if jsg_is_addr_cast(a, id):
+        ret true
+    end
+    n := at.Get(a, id)
+    if jsg_has_addr_cast(a, n.a) or jsg_has_addr_cast(a, n.b) or jsg_has_addr_cast(a, n.c) or
+        jsg_has_addr_cast(a, n.d):
+        ret true
+    end
+    each c in n.list:
+        if jsg_has_addr_cast(a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+// Finds the pointer casts whose operand is a sum over an address, however the
+// sum got there: locals, parameters, fields, globals and results.
+func jsg_note_addr_sums(g &: Jg, a &: at.Ast, program: int):
+    if not jsg_has_addr_cast(a, program):
+        ret
+    end
+    mut f := JgFlow {}
+    defer f.kinds.Free()
+    defer f.casts.Free()
+    f.changed = true
+    until f.changed:
+        f.changed = false
+        jsg_flow_walk(f, a, program)
+    end
+    f.report = true
+    jsg_flow_walk(f, a, program)
+    each id in f.casts:
+        g.sum_casts.Put(id, true)
+    end
+end

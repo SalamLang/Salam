@@ -9,6 +9,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.
+- Any npm package can be used directly: `import "npm:lodash"` in English and Persian, on the native, C, VM and JavaScript backends and in web pages, and `salam add npm:name` / `salam remove npm:name` manage them. Native programs run packages in a Node.js process, so Node is needed at runtime; web builds bundle them with esbuild or bun. In JavaScript and web builds a function that awaits has to be called by name or passed to JavaScript as a callback. See [docs/PACKAGES.md](docs/PACKAGES.md) (#7005).
+- `device.screen` takes screenshots on Windows: `CanCapture`, `Capture`, `Screenshot` and `SaveScreenshot` copy the whole desktop, all monitors at their real pixel size, with GDI. A window protected with `Protect` is left out by Windows. Recording is not done there. Part of #5671.
 - A `map view` in native builds (desktop, Android and iOS) can be moved by dragging and zoomed with the wheel or two fingers, keeps that place until the page asks for another one, and shows its `attribution` text in the corner. A press that moved the map is not a click. Checked with a headless window on Linux; not run on Windows, macOS or phones. Part of #5677.
 - `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
 - A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.
@@ -492,6 +494,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.

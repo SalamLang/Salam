@@ -8,6 +8,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.
+- Pen strokes have a predicted point: `ui.PredictedCount` and `ui.PredictedPoint` (`شمار نقطه های پیش بینی شده`, `نقطه پیش بینی شده`), and the same pair in `gui.window`, give where a drawing pen is expected to be next, to shorten the visible lag of ink. In a browser these are its own predicted events; elsewhere it is one point continued in a straight line from the last two. Checked with made-up pen events, not with a real pen. Part of #5692.
+- `launcher.RequestReview` also works on iOS, where it shows the StoreKit review prompt; `HasReview` is true there. StoreKit is loaded when first used, so no project setting is needed. Built for iOS in CI, not tried on a device. Part of #5673.
+- Any npm package can be used directly: `import "npm:lodash"` in English and Persian, on the native, C, VM and JavaScript backends and in web pages, and `salam add npm:name` / `salam remove npm:name` manage them. Native programs run packages in a Node.js process, so Node is needed at runtime; web builds bundle them with esbuild or bun. In JavaScript and web builds a function that awaits has to be called by name or passed to JavaScript as a callback. See [docs/PACKAGES.md](docs/PACKAGES.md) (#7005).
+- `examples/mobile/signin` signs in with GitHub through `device.authsession` and `net.oauth` on Android, iOS and the desktop, up to the code that a server exchanges. Checked in a headless window on Linux, not run against GitHub or on a phone. Part of #5696.
+- Android apps that use `net.mdns` hold the Wi-Fi multicast lock while they search or answer, and get the `CHANGE_WIFI_MULTICAST_STATE` permission; without the lock phones drop the replies. `examples/mobile/discovery` finds the server of `examples/lan-discovery` from a phone. Built into an APK, not run on a phone. Part of #5682.
+- `device.screen` takes screenshots on Windows: `CanCapture`, `Capture`, `Screenshot` and `SaveScreenshot` copy the whole desktop, all monitors at their real pixel size, with GDI. A window protected with `Protect` is left out by Windows. Recording is not done there. Part of #5671.
+- A new example, `examples/mobile/system_events`, logs every event of `device.system` and lists which ones the platform reports. Built for the Linux desktop and the web and run headless on Linux, not tried on a phone, Windows or macOS. Part of #5693.
 - A `map view` in native builds (desktop, Android and iOS) can be moved by dragging and zoomed with the wheel or two fingers, keeps that place until the page asks for another one, and shows its `attribution` text in the corner. A press that moved the map is not a click. Checked with a headless window on Linux; not run on Windows, macOS or phones. Part of #5677.
 - `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
 - A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.
@@ -491,6 +499,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- The compiler reads its syntax tree nodes with less work. Measured with a compiler built by the C backend at `-O2` on x86-64 Linux: a hello world build runs about 10% fewer instructions, and `salam check compiler/main.salam` used about 14% less CPU time (one run each). Built programs and C output were the same. Part of #5160.
+- A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
@@ -542,6 +552,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - An `export:` function in an included package is emitted even when no Salam code refers to it. It was silently dropped by the native and LLVM backends (#6991).
+- The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
+- A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.
 - Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).
 - An API handler that returns a struct with `Vector<str>` fields now has the texts in them freed after the answer is sent, not only the lists, when every text is made in the call: the struct is written at the `ret` and each field gets a local list of fresh texts or a function result with that proof. Projects with a database behave as before. Part of #5873.
 - More growth through a callback is E258, where the program used to read freed storage: a lambda kept in a struct field that grows a container it captured, a lambda that grows a container held by a captured struct, and a callback passed down through several callers before the row is handed to it (part of #5391).
@@ -557,6 +569,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
 - A cached build that fails to link and is built again without the cache no longer logs an error; a real link error is still reported by the second build. A test now removes cached objects between their reuse and the link. #6961.
+- JavaScript builds: an address of string bytes or other memory kept only as a number is no longer lost between events (the last 4096 such buffers are kept) (#6911, #7026).
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
 - JavaScript builds: memory from `mem.Allocate` whose address is kept only as a number stays until `mem.Free`, as in a native build; `usize` addresses compare equal after arithmetic; and a sum stored in a local first and then cast to a struct pointer is a build error instead of failing when it runs (Part of #6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
@@ -970,6 +983,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.

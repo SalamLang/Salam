@@ -12,6 +12,7 @@
 # stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
 # which have no static archive in the musl sysroot. So do match/qualified_names, the stdlib/ai_ort,
 # stdlib/gui_drop, stdlib/gui_notify, stdlib/net_sane_*, stdlib/net_wifi_access and stdlib/pdf_page tests.
+# stdlib/libc_env_threads sets and reads the environment from several threads, which musl does not lock.
 # The stdlib/device_*_linux tests use Linux calls and are skipped for Windows and Apple targets.
 # The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
@@ -75,7 +76,7 @@ case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray
 stdlib/gui_window_* stdlib/os_secret stdlib/gui_device* stdlib/device_* match/qualified_names
 stdlib/ai_ort stdlib/ai_ort_threads stdlib/gui_drop stdlib/gui_notify stdlib/net_sane_* stdlib/net_wifi_access
-stdlib/pdf_page" ;;
+stdlib/pdf_page stdlib/libc_env_threads" ;;
 esac
 case "$TRIPLE" in
 riscv64*) DEFAULT_SKIP="$DEFAULT_SKIP general/condcomp_unused_arch" ;;

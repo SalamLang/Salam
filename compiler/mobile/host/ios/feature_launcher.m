@@ -3,6 +3,8 @@
 #include "salam_host_ios.h"
 
 #if SALAM_HOST_LAUNCHER
+#include <dlfcn.h>
+#include <objc/message.h>
 #define LAUNCHER_SHORTCUT 231
 
 static pthread_mutex_t launcher_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -60,6 +62,46 @@ int salam_host_launcher_set_shortcuts(const char *list)
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         UIApplication.sharedApplication.shortcutItems = items;
+    });
+    return 1;
+}
+
+/* StoreKit is loaded on first use, so apps that never ask do not link it. */
+static Class launcher_review_class(void)
+{
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/Frameworks/StoreKit.framework/StoreKit", RTLD_LAZY);
+        cls = NSClassFromString(@"SKStoreReviewController");
+    });
+    return cls;
+}
+
+int salam_host_launcher_has_review(void)
+{
+    return launcher_review_class() != Nil;
+}
+
+/* iOS decides whether the prompt appears, and does not say if it did. */
+int salam_host_launcher_review(void)
+{
+    Class cls = launcher_review_class();
+    if (cls == Nil) {
+        return 0;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (@available(iOS 14.0, *)) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (scene.activationState == UISceneActivationStateForegroundActive &&
+                    [scene isKindOfClass:UIWindowScene.class]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(cls, NSSelectorFromString(@"requestReviewInScene:"), scene);
+                    break;
+                }
+            }
+        } else {
+            ((void (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"requestReview"));
+        }
     });
     return 1;
 }

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.
 - Any npm package can be used directly: `import "npm:lodash"` in English and Persian, on the native, C, VM and JavaScript backends and in web pages, and `salam add npm:name` / `salam remove npm:name` manage them. Native programs run packages in a Node.js process, so Node is needed at runtime; web builds bundle them with esbuild or bun. In JavaScript and web builds a function that awaits has to be called by name or passed to JavaScript as a callback. See [docs/PACKAGES.md](docs/PACKAGES.md) (#7005).
 - `device.screen` takes screenshots on Windows: `CanCapture`, `Capture`, `Screenshot` and `SaveScreenshot` copy the whole desktop, all monitors at their real pixel size, with GDI. A window protected with `Protect` is left out by Windows. Recording is not done there. Part of #5671.
 - A `map view` in native builds (desktop, Android and iOS) can be moved by dragging and zoomed with the wheel or two fingers, keeps that place until the page asks for another one, and shows its `attribution` text in the corner. A press that moved the map is not a click. Checked with a headless window on Linux; not run on Windows, macOS or phones. Part of #5677.

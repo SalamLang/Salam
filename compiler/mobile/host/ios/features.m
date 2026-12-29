@@ -6,6 +6,7 @@
 #if !SALAM_HOST_SPLIT
 #include "feature_authsession.m"
 #include "feature_bluetooth.m"
+#include "feature_calendar.m"
 #include "feature_camera.m"
 #include "feature_contacts.m"
 #include "feature_files.m"

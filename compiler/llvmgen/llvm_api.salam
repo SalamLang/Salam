@@ -85,6 +85,22 @@ func div_traps(triple: str): bool:
     ) or str.StartsWith(triple, "arm64") or str.StartsWith(triple, "riscv"))
 end
 
+func line_after(p: u8*, from: int, total: int): int:
+    mut i := from
+    until i < total and p[i] as int != 10:
+        i++
+    end
+    ret i < total ? i + 1 : total
+end
+
+func append_range(out &: str.StringBuilder, src: str, from: int, stop: int):
+    if stop > from:
+        part := ba_copy(src, from, stop - from)
+        str.BufAppend(out, part)
+        mem.Free(part as void*)
+    end
+end
+
 func x86_64_bare(triple: str): bool:
     ret TargetIsFreestanding(triple) and str.Equals(nt_bare_arch(triple), "x86_64")
 end
@@ -558,6 +574,7 @@ pub func RunOpts(
     end
     if ready:
         emit_struct_types(v, s, a, program)
+        emit_globals(v, s, a, program)
     else:
         lv_header(v)
         if v.ib.debug:
@@ -569,10 +586,10 @@ pub func RunOpts(
             lv_use_tracked_mem(v, s, a)
         end
         emit_struct_types(v, s, a, program)
+        emit_globals(v, s, a, program)
         lv_essentials(v, s, a)
     end
     emit_externs(v, s, a)
-    emit_globals(v, s, a, program)
     repeat sm.PackageCount(s) in pi:
         pkid := sm.PackageAt(s, pi)
         pky := sm.SymAt(s, pkid)
@@ -608,6 +625,7 @@ pub func RunOpts(
     if v.lib_mode and not v.freestanding:
         emit_lib_init(v, s, a)
     end
+    emit_package_exports(v, s, a)
     emit_named_exports(v, s, a, program)
     sk_stage(v, s, a, 2)
     debug_finalize(v)
@@ -628,6 +646,13 @@ pub func RunOpts(
     if x86_64_bare(v.triple):
         o.ll_src = NoRedZone(o.ll_src)
     end
+    if not opts.mark_units:
+        raw := o.ll_src
+        o.ll_src = TypesFirst(raw)
+        if o.ll_src as void* != raw as void* and raw as void* != g_ba_kept.room.data:
+            mem.Free(raw as void*)
+        end
+    end
     o.ok = v.ok
     o.error = v.first_error
     o.unchecked = v.unchecked
@@ -645,6 +670,51 @@ pub func RunOpts(
         free_lv(v)
     end
     ret o
+end
+
+pub func TypesFirst(src: str): str:
+    p := (src as void*) as u8*
+    total := str.Len(src)
+    mut body := -1
+    mut late := Vector {} as Vector<int>
+    defer late.Free()
+    mut pos := 0
+    until pos < total:
+        mut eol := pos
+        mut named := false
+        until eol < total and p[eol] as int != 10:
+            named = named or (eol + 8 <= total and ba_is_type_kw(src, eol))
+            eol++
+        end
+        if body < 0:
+            if p[pos] as int == 64 or ba_is(p, pos, total, "define ") or ba_is(p, pos, total, "declare "):
+                body = pos
+            end
+        else named and p[pos] as int == 37:
+            late.Push(pos)
+        end
+        pos = eol + 1
+    end
+    if late.Len() == 0:
+        ret src
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    append_range(out, src, 0, body)
+    each at_line in late:
+        stop := line_after(p, at_line, total)
+        append_range(out, src, at_line, stop)
+        if p[stop - 1] as int != 10:
+            str.BufAppend(out, "\n")
+        end
+    end
+    mut from := body
+    each skipped in late:
+        append_range(out, src, from, skipped)
+        from = line_after(p, skipped, total)
+    end
+    append_range(out, src, from, total)
+    ret str.BufStr(out)
 end
 
 pub func Run(

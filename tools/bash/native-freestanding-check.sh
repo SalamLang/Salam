@@ -160,9 +160,9 @@ for arch in $ARCHES; do
     [ "$arch" = riscv64 ] && norelax="--no-relax"
     ld.lld -m $emu -static --build-id=none $norelax -e _start -T "$script" -o lld_$arch.elf \
         main_$arch.o boot_$arch.o rt_$arch.o || {
-        bad "$arch: ld.lld could not link the native object"
-        continue
-    }
+            bad "$arch: ld.lld could not link the native object"
+            continue
+        }
 
     llvm-readelf -hW native_$arch.elf | grep -E "Type:|Machine:|Entry|Flags:" >n.h
     llvm-readelf -hW lld_$arch.elf | grep -E "Type:|Machine:|Entry|Flags:" >l.h

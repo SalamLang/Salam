@@ -11,6 +11,7 @@ single `page:` file next to a `salam.toml`.
 | [vault](vault/main.salam)                 | fingerprint or face prompt, encrypted storage                                                  | biometric                                       |
 | [permissions](permissions/main.salam)     | asking for permissions, location, notifications, camera                                        | camera, microphone, location, notifications     |
 | [contacts](contacts/main.salam)           | reading and searching the contact list, copy, share                                            | contacts                                        |
+| [calendar](calendar/main.salam)           | events of the next seven days from the system calendar, adding and deleting one                | calendar                                        |
 | [bluetooth](bluetooth/main.salam)         | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)           | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)               | live camera frames: back and front camera, frame size and rate, torch, recording an MP4        | camera                                          |
@@ -86,6 +87,7 @@ salam build --platform=web main.salam --output=index.html
 | ------------- | ---------------------------------------------------------------------------------------------------------------- |
 | gallery       | Takes photos with the webcam or picks a file, then saves, shows and deletes them.                                |
 | files         | Works as on a phone, on files kept in the browser.                                                               |
+| calendar      | Builds, and says that there is no calendar.                                                                      |
 | device_info   | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions   | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
 | track         | Follows the position the browser gives. A computer usually has no speed or compass.                              |

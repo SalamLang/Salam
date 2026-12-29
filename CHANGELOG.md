@@ -494,6 +494,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- The compiler reads its syntax tree nodes with less work. Measured with a compiler built by the C backend at `-O2` on x86-64 Linux: a hello world build runs about 10% fewer instructions, and `salam check compiler/main.salam` used about 14% less CPU time (one run each). Built programs and C output were the same. Part of #5160.
 - A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.

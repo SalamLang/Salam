@@ -541,6 +541,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.
 - Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).
 - An API handler that returns a struct with `Vector<str>` fields now has the texts in them freed after the answer is sent, not only the lists, when every text is made in the call: the struct is written at the `ret` and each field gets a local list of fresh texts or a function result with that proof. Projects with a database behave as before. Part of #5873.
 - More growth through a callback is E258, where the program used to read freed storage: a lambda kept in a struct field that grows a container it captured, a lambda that grows a container held by a captured struct, and a callback passed down through several callers before the row is handed to it (part of #5391).

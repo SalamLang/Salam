@@ -38,8 +38,10 @@ salam build kernel.salam \
   a kernel that provides all the symbols itself.
 
 The compiler compiles the LLVM IR to an object and links it with `ld.lld`
-(`-m elf_i386`, `-m elf_x86_64`, `-m aarch64elf`, `-m elf64lriscv`). It does
-not link libc, crt files or `-lm`. For riscv64 the program and the runtime are
+(`-m elf_i386`, `-m elf_x86_64`, `-m aarch64elf`, `-m elf64lriscv`). Without
+`ld.lld` the built-in linker is used for `x86_64`, `i686`, `aarch64` and
+riscv. The host's own linker is never used. It does not link libc, crt files
+or `-lm`. For riscv64 the program and the runtime are
 built with `-march=rv64gc -mabi=lp64d -mcmodel=medany`, so code can live at
 `0x80000000` and floating point uses the hardware registers; build your own
 assembly and C objects with the same flags.

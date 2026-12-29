@@ -52,6 +52,8 @@ A string literal such as `"hello"` is part of the program and is never freed. A 
 
 The compiler reports freeing a literal as `E378`, and freeing the result of a function that returns a non-empty literal on some path as `W378`.
 
+A HashMap, Set, Counter or OrderedMap keeps the `str` pointer you give it as a key; it does not copy the text, just as a Vector does not copy the strings pushed into it. Free such a key only after the last use of the container (or use `.FreeAll()` when the container owns its keys), or remove the entry first. Freeing it earlier is reported as `W379`.
+
 {{example.mem-str}}
 
 - `tag` frees the result of `slug` after using it. Writing `ret "#" + slug(title)` instead would leave that string with no owner, and it would never be freed.

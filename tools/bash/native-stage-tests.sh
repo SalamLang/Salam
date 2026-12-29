@@ -4,6 +4,7 @@
 # AArch64 Linux). Each <dir>/<group>/<name>[.exe] runs from the repository
 # root, like the cross check runs them, and its output is compared with
 # tests/en/<group>/<name>.out, ignoring carriage returns and trailing newlines.
+# A name.nontrap.out file is accepted too, as in native-cross-check.sh.
 #
 # NATIVE_STAGE_SKIP lists group/name patterns that do not apply on this kind
 # of machine; NATIVE_CROSS_TIMEOUT is the time each program gets (180 by
@@ -16,7 +17,7 @@ set -u
 GEN_SED='s|(<meta name="generator" content="Salam/)[^"]*"|\1VERSION"|g;/^timeout: the monitored command dumped core$/d;/^Aborted( \(core dumped\))?$/d'
 # macOS has no timeout, and the shell that waits for perl reports an abort into
 # the output it captures.
-GEN_SED="$GEN_SED"';/native-stage-tests\.sh: line [0-9]+: +[0-9]+ Abort trap: 6 /d'
+GEN_SED="$GEN_SED"';/native-stage-tests\.sh: line [0-9]+: +[0-9]+ (Abort trap: 6|Floating point exception: 8) /d'
 DIR=$(cd "$1" && pwd)
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LIMIT=${NATIVE_CROSS_TIMEOUT:-180}
@@ -97,7 +98,10 @@ for exe in "$DIR"/*/*; do
         )
     fi
     rc=$?
-    if [ "$(tr -d '\r' <"$got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp" | sed -E "$GEN_SED")" ]; then
+    out=$(tr -d '\r' <"$got" | sed -E "$GEN_SED")
+    alt=$ROOT/tests/en/$id.nontrap.out
+    if [ "$out" = "$(tr -d '\r' <"$exp" | sed -E "$GEN_SED")" ] ||
+        { [ -f "$alt" ] && [ "$out" = "$(tr -d '\r' <"$alt" | sed -E "$GEN_SED")" ]; }; then
         ok=$((ok + 1))
     else
         echo "DIFF $id (exit $rc)"

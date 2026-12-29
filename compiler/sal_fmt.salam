@@ -1712,6 +1712,38 @@ func ord_is_entry_point(a &: at.Ast, d: int, entry: str): bool:
     ret str.Len(entry) > 0 and str.Equals(n.name, entry)
 end
 
+func ord_is_export(a &: at.Ast, d: int): bool:
+    if d == 0:
+        ret false
+    end
+    n := at.Get(a, d)
+    ret n.kind == at.AST_FUNC_DEF and n.is_extern and n.a != 0 and not n.synthetic
+end
+
+func ord_export_opener(toks: tok.TokenStream, tok_idx: int, floor: int): int:
+    mut i := tok_idx - 1
+    until i >= 0 and (tok.StreamAt(toks, i).begin_index as int) >= floor:
+        if tok.StreamAt(toks, i).kind == tok.TK_KW_EXPORT:
+            ret i
+        end
+        i--
+    end
+    ret -1
+end
+
+func ord_export_closer(toks: tok.TokenStream, tok_idx: int, after: int): int:
+    n := tok.StreamCount(toks)
+    mut i := tok_idx
+    until i < n:
+        t := tok.StreamAt(toks, i)
+        if t.kind == tok.TK_KW_END and (t.begin_index as int) >= after:
+            ret t.end_index as int
+        end
+        i++
+    end
+    ret -1
+end
+
 func ord_is_movable(a &: at.Ast, d: int, entry: str): bool:
     if d == 0:
         ret false
@@ -2113,6 +2145,45 @@ pub func ReorderToplevel(
         end
         if (at.Get(a, d).end_index as int) > seen_end:
             seen_end = at.Get(a, d).end_index as int
+        end
+        if ord_is_export(a, d):
+            mut first_cursor := tok_cursor
+            first := ord_find_token_for_begin(toks, first_cursor, dbegin)
+            opener := first < tok.StreamCount(toks) ? ord_export_opener(toks, first, 0) : -1
+            if opener >= 0:
+                mut last_end := at.Get(a, d).end_index as int
+                mut has_entry := ord_is_entry_point(a, d, entry)
+                mut lj := li + 1
+                until lj < prog.list.Len() and ord_is_export(a, prog.list.Get(lj)):
+                    m := prog.list.Get(lj)
+                    mut next_cursor := first_cursor
+                    at_tok := ord_find_token_for_begin(toks, next_cursor, at.Get(a, m).begin_index as int)
+                    if at_tok >= tok.StreamCount(toks) or
+                        ord_export_opener(toks, at_tok, last_end) >= 0:
+                        break
+                    end
+                    last_end = at.Get(a, m).end_index as int
+                    has_entry = has_entry or ord_is_entry_point(a, m, entry)
+                    lj++
+                end
+                close := ord_export_closer(toks, first, last_end)
+                mut block_bail := false
+                block_start := ord_scan_leading_trivia(
+                    text, tok.StreamAt(toks, opener).begin_index as int, block_bail
+                )
+                if close >= 0:
+                    seen_end = close
+                    if block_bail or has_entry:
+                        ord_push(items, d, at.AST_ORDER_NONE, 0, 0)
+                    else:
+                        stop := ord_extend_trailing_comment(
+                            text, len0, ord_rtrim_end(text, block_start, close)
+                        )
+                        ord_push(items, d, at.AST_ORDER_FUNC, block_start, stop)
+                    end
+                    continue
+                end
+            end
         end
         if not ord_is_movable(a, d, entry):
             ord_push(items, d, at.AST_ORDER_NONE, 0, 0)

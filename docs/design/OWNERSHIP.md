@@ -1253,6 +1253,18 @@ W378 reports freeing a value that may be a literal because the function that
 returned it has a `ret "..."` path. An empty literal does not count there,
 since `if s.Len() == 0: ret` guards are how such results are normally used.
 
+## Keys kept by maps and sets
+
+A `HashMap`, `Set`, `Counter` and `OrderedMap` keep the `str` pointer they are
+given as a key, as a `Vector<str>` keeps the strings pushed into it. Copying
+every key instead would allocate on each insert, leak the copies of every
+program that frees only with `.Free()`, and leave the caller's string behind in
+programs that hand keys over to `.FreeAll()`. The checker therefore remembers
+which string each container took as a key, and reports W379 when the container
+is used, or returned, after that string was freed. `Remove`, `Free` and a new
+value of the container end the tracking. A key that reaches the container
+through a function call or a field of another object is not tracked.
+
 ## What is not checked yet
 
 Each item below is a phase on the roadmap, or a deliberate limit:

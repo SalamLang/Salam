@@ -559,6 +559,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A freestanding `--backend=llvm` build is linked with `ld.lld`, or the built-in linker when there is none, and never with the host linker. On macOS this printed linker errors for a program that built correctly (#6989).
 - The LLVM and native backends rejected an `export:` function with the name of a function the standard packages declare (`free`, `write`, `raise`, ...) when it used a global or constant of its own file, with "unknown identifier". Such a function is now generated after those globals. Fixes #7002.
 - JPEG pictures without Huffman tables, as MJPEG cameras send them, are decoded with the standard tables instead of being refused.
 - On 32 bit targets the native backend read the pointer size as 8 in `os.dbus`, `net.sane` and the Linux hardware packages, so D-Bus connections that pass no descriptors failed to open. Part of #5949.

@@ -1,152 +1,147 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { api, ApiError, type AssistantPart, type AssistantQuery } from "./api";
-import { AssistantChart, type ChartKind, type Series } from "./AssistantChart";
+import { api, ApiError, type AssistantPart, type AssistantQuery, type AssistantSql } from "./api";
+import { QueryCard } from "./AssistantResult";
 import { fmtNum } from "./format";
-import { IconDownload, IconSend } from "./icons";
+import { IconClose, IconRefresh, IconSend, IconStop } from "./icons";
 import { CopyButton, Markdown } from "./Markdown";
 import { t } from "./i18n";
 
-type Turn = { role: "user"; content: string } | { role: "assistant"; content: string; parts: AssistantPart[] };
+type Turn = { role: "user"; content: string } | { role: "assistant"; content: string; parts: AssistantPart[]; seconds: number };
 
-const EXAMPLES = [
-  t("چند تا کاربر داریم؟", "How many users do we have?"),
-  t("چند کاربر در ۲۴ ساعت اخیر پیام داشته‌اند؟", "How many users sent a message in the last 24 hours?"),
-  t("مصرف توکن روزانه در ۳۰ روز اخیر را نمودار کن", "Chart daily token usage over the last 30 days"),
-  t("آیا کسی از ایجنت سلام در تلگرام استفاده می‌کند؟", "Is anyone using the Salam agent on Telegram?"),
+const PINS_KEY = "salam-ai-admin-pins";
+const ASKED_KEY = "salam-ai-admin-asked";
+const MAX_PINS = 16;
+
+const TOPICS = [
+  {
+    title: t("کاربران", "People"),
+    questions: [
+      t("چند کاربر داریم و روند ثبت‌نام در ۳۰ روز اخیر چطور بوده؟", "How many users do we have, and how did signups go over the last 30 days?"),
+      t("کاربران فعال امروز، ۷ روز و ۳۰ روز اخیر چند نفرند؟", "How many active users today, in 7 days and in 30 days?"),
+      t("پرمصرف‌ترین کاربران این ماه چه کسانی هستند؟", "Who are the heaviest users this month?"),
+    ],
+  },
+  {
+    title: t("مصرف", "Usage"),
+    questions: [
+      t("مصرف توکن روزانه در ۳۰ روز اخیر را نمودار کن", "Chart daily token usage over the last 30 days"),
+      t("هزینه‌ی این هفته در برابر هفته‌ی قبل چقدر است؟", "What did this week cost compared with last week?"),
+      t("نرخ خطا و زمان پاسخ درخواست‌ها در ۱۴ روز اخیر", "Error rate and response time over the last 14 days"),
+    ],
+  },
+  {
+    title: t("کانال‌ها و فروش", "Channels and sales"),
+    questions: [
+      t("کاربرها بیشتر از وب استفاده می‌کنند، تلگرام، ایجنت یا API؟", "Do people use the web, Telegram, the agent or the API most?"),
+      t("پرداخت‌های موفق ماه به ماه چقدر بوده؟", "Successful payments month by month"),
+      t("کدام پلن‌ها بیشترین مشترک فعال را دارند؟", "Which plans have the most active subscribers?"),
+    ],
+  },
 ];
 
-const NUMBER = /^-?\d+(\.\d+)?$/;
+function load<T>(key: string): T[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function save(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+function errText(e: unknown, fallback: string): string {
+  return e instanceof ApiError ? e.message : fallback;
+}
 
 let kept: Turn[] = [];
 
-function shown(cell: string | null): string {
-  if (cell === null) return "-";
-  return NUMBER.test(cell) && !/^-?0\d/.test(cell) && cell.length < 16 ? fmtNum(Number(cell)) : cell;
-}
+type CardProps = { pins: AssistantSql[]; onPin: (q: AssistantQuery) => void; onRepin: (sql: string, next: AssistantQuery) => void; onNavigate: (path: string) => void };
 
-function chartOf(q: AssistantQuery): { kind: ChartKind; labels: string[]; series: Series[] } | null {
-  const kind = q.view as ChartKind;
-  if (!["bar", "hbar", "line", "area", "donut"].includes(kind)) return null;
-  const columns = q.columns ?? [];
-  const rows = q.rows ?? [];
-  if (columns.length < 2 || columns.length > 7 || rows.length === 0) return null;
-  if (rows.some((r) => r.slice(1).some((c) => c !== null && !NUMBER.test(c)))) return null;
-  if (kind === "donut" && (rows.length > 6 || columns.length !== 2)) return null;
-  return {
-    kind: kind === "bar" && rows.length > 62 ? "line" : kind,
-    labels: rows.map((r) => r[0] ?? "-"),
-    series: columns.slice(1).map((name, i) => ({ name, values: rows.map((r) => Number(r[i + 1] ?? 0)) })),
-  };
-}
+function Dashboard({ pins, onPin, onRepin, onNavigate }: CardProps) {
+  const [cards, setCards] = useState<AssistantQuery[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [round, setRound] = useState(0);
+  const latest = useRef(pins);
+  latest.current = pins;
+  const queries = pins.map((p) => p.sql).join("\n;\n");
 
-function downloadCsv(q: AssistantQuery) {
-  const cell = (c: string | null) => {
-    const v = c ?? "";
-    const safe = /^[=+\-@\t\r]/.test(v) && !NUMBER.test(v) ? `'${v}` : v;
-    return `"${safe.replace(/"/g, '""')}"`;
-  };
-  const text = [q.columns ?? [], ...(q.rows ?? [])].map((r) => r.map(cell).join(",")).join("\r\n");
-  const url = URL.createObjectURL(new Blob(["\ufeff" + text], { type: "text/csv;charset=utf-8" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "result.csv";
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+  useEffect(() => {
+    let alive = true;
+    setBusy(true);
+    setError("");
+    api
+      .adminAssistantRun(latest.current)
+      .then((res) => alive && setCards(res.parts))
+      .catch((e) => alive && setError(errText(e, t("به‌روزرسانی داشبورد ناموفق بود.", "Could not refresh the dashboard."))))
+      .finally(() => alive && setBusy(false));
+    return () => {
+      alive = false;
+    };
+  }, [queries, round]);
 
-function DataTable({ q }: { q: AssistantQuery }) {
   return (
-    <div className="table-wrap viz-table">
-      <table className="data-table">
-        <thead>
-          <tr>
-            {q.columns?.map((c, i) => (
-              <th key={i} scope="col" dir="auto">
-                {c}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {q.rows?.map((r, i) => (
-            <tr key={i}>
-              {r.map((c, j) => (
-                <td key={j} dir="auto">
-                  {shown(c)}
-                </td>
-              ))}
-            </tr>
+    <section className="assist-dashboard" aria-label={t("داشبورد سنجاق‌شده", "Pinned dashboard")}>
+      <div className="assist-section-head">
+        <h3>{t("داشبورد من", "My dashboard")}</h3>
+        <button type="button" className="button ghost small" disabled={busy} onClick={() => setRound(round + 1)}>
+          <IconRefresh width={14} height={14} />
+          {t("به‌روزرسانی", "Refresh")}
+        </button>
+      </div>
+      {error && <p className="assist-error">{error}</p>}
+      <div className="assist-grid">
+        {cards
+          .filter((c) => pins.some((p) => p.sql === c.sql))
+          .map((c) => (
+            <QueryCard
+              key={c.sql}
+              q={c}
+              pinned
+              onPin={() => onPin(c)}
+              onNavigate={onNavigate}
+              onChange={(next) => {
+                setCards((all) => all.map((x) => (x.sql === c.sql ? next : x)));
+                if (!next.error) onRepin(c.sql, next);
+              }}
+            />
           ))}
-          {q.rows?.length === 0 && (
-            <tr>
-              <td colSpan={q.columns?.length || 1} className="empty-cell">
-                {t("نتیجه‌ای نبود.", "No rows.")}
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+        {busy && cards.length === 0 && <div className="card assist-card wide assist-skeleton" />}
+      </div>
+    </section>
+  );
+}
+
+function Thinking() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="assist-thinking" role="status">
+      <span className="spinner" />
+      <span>{seconds < 8 ? t("در حال نوشتن پرس‌وجو...", "Writing the queries...") : t("هنوز در حال کار است...", "Still working on it...")}</span>
+      <span className="muted">{t(`${fmtNum(seconds)} ثانیه`, `${fmtNum(seconds)}s`)}</span>
+      <div className="card assist-card assist-skeleton" />
     </div>
   );
 }
 
-function QueryCard({ q }: { q: AssistantQuery }) {
-  const [asTable, setAsTable] = useState(false);
-  const chart = q.error ? null : chartOf(q);
-  const stat = !q.error && q.view === "stat" && q.rows?.length === 1;
-  return (
-    <figure className="assist-result">
-      <div className="assist-result-head">
-        <figcaption dir="auto">{q.title}</figcaption>
-        {chart && (
-          <button type="button" className="button ghost small" aria-pressed={asTable} onClick={() => setAsTable(!asTable)}>
-            {asTable ? t("نمودار", "Chart") : t("جدول", "Table")}
-          </button>
-        )}
-        {!q.error && (q.rows?.length ?? 0) > 0 && (
-          <button type="button" className="icon-button small" title={t("دریافت CSV", "Download CSV")} aria-label={t("دریافت CSV", "Download CSV")} onClick={() => downloadCsv(q)}>
-            <IconDownload width={16} height={16} />
-          </button>
-        )}
-      </div>
-      {q.error ? (
-        <p className="assist-error">
-          {t("این پرس‌وجو اجرا نشد:", "This query did not run:")} <bdi>{q.error}</bdi>
-        </p>
-      ) : stat ? (
-        <div className="assist-stats">
-          {q.columns?.map((c, i) => (
-            <div key={i} dir="auto">
-              <span>{c}</span>
-              <strong>{shown(q.rows![0][i])}</strong>
-            </div>
-          ))}
-        </div>
-      ) : chart && !asTable ? (
-        <AssistantChart {...chart} />
-      ) : (
-        <DataTable q={q} />
-      )}
-      {q.truncated && <p className="muted small">{t(`فقط ${fmtNum(q.rows?.length ?? 0)} ردیف اول نشان داده شده است.`, `Only the first ${fmtNum(q.rows?.length ?? 0)} rows are shown.`)}</p>}
-      <details className="assist-sql" open={!!q.error}>
-        <summary>
-          SQL <span className="muted">{t(`${fmtNum(q.ms)} میلی‌ثانیه`, `${fmtNum(q.ms)} ms`)}</span>
-        </summary>
-        <pre dir="ltr">
-          <code>{q.sql}</code>
-        </pre>
-        <CopyButton text={q.sql} />
-      </details>
-    </figure>
-  );
-}
-
-export function AdminAssistant() {
+export function AdminAssistant({ onNavigate }: { onNavigate: (path: string) => void }) {
   const [turns, setTurns] = useState<Turn[]>(kept);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const end = useRef<HTMLDivElement>(null);
+  const [pins, setPins] = useState<AssistantSql[]>(() => load<AssistantSql>(PINS_KEY));
+  const [asked, setAsked] = useState<string[]>(() => load<string>(ASKED_KEY));
+  const last = useRef<HTMLParagraphElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
   const run = useRef(0);
 
   useEffect(() => {
@@ -154,33 +149,79 @@ export function AdminAssistant() {
   }, [turns]);
 
   useEffect(() => {
-    if (turns.length || busy) end.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [turns.length, busy]);
+    if (turns.length) last.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [turns.length]);
 
   useEffect(() => () => void run.current++, []);
 
-  const ask = async (question: string) => {
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft]);
+
+  const pinned = (sql: string) => pins.some((p) => p.sql === sql);
+
+  const onPin = (q: AssistantQuery) => {
+    setPins((all) => {
+      const entry = { view: q.view, title: q.title, sql: q.sql };
+      const at = all.findIndex((p) => p.sql === q.sql);
+      const next = at < 0 ? [...all, entry].slice(-MAX_PINS) : all.filter((_, i) => i !== at);
+      save(PINS_KEY, next);
+      return next;
+    });
+  };
+
+  const onRepin = (sql: string, q: AssistantQuery) => {
+    setPins((all) => {
+      if (!all.some((p) => p.sql === sql)) return all;
+      const next = all.map((p) => (p.sql === sql ? { view: q.view, title: q.title, sql: q.sql } : p));
+      save(PINS_KEY, next);
+      return next;
+    });
+  };
+
+  const ask = async (question: string, history: Turn[] = turns) => {
     const content = question.trim();
     if (!content || busy) return;
-    const next: Turn[] = [...turns, { role: "user", content }];
+    const next: Turn[] = [...history, { role: "user", content }];
     const mine = ++run.current;
+    const started = Date.now();
     setTurns(next);
     setDraft("");
     setError("");
     setBusy(true);
+    setAsked((all) => {
+      const list = [content, ...all.filter((x) => x !== content)].slice(0, 6);
+      save(ASKED_KEY, list);
+      return list;
+    });
     try {
       const res = await api.adminAssistant(next.map((m) => ({ role: m.role, content: m.content.slice(0, 4000) })));
-      kept = [...next, { role: "assistant", content: res.content, parts: res.parts }];
-      if (mine === run.current) setTurns(kept);
-    } catch (e) {
-      kept = turns;
       if (mine !== run.current) return;
-      setTurns(turns);
+      setTurns([...next, { role: "assistant", content: res.content, parts: res.parts, seconds: Math.round((Date.now() - started) / 1000) }]);
+    } catch (e) {
+      if (mine !== run.current) return;
+      setTurns(history);
       setDraft(content);
-      setError(e instanceof ApiError ? e.message : t("پرسش ناموفق بود.", "The question failed."));
+      setError(errText(e, t("پرسش ناموفق بود.", "The question failed.")));
     } finally {
       if (mine === run.current) setBusy(false);
     }
+  };
+
+  const stop = () => {
+    run.current++;
+    const question = turns[turns.length - 1];
+    setTurns(turns.slice(0, -1));
+    if (question?.role === "user") setDraft(question.content);
+    setBusy(false);
+  };
+
+  const change = (turn: number, part: number, sql: string, next: AssistantQuery) => {
+    if (!next.error) onRepin(sql, next);
+    setTurns((all) => all.map((m, i) => (i === turn && m.role === "assistant" ? { ...m, parts: m.parts.map((p, j) => (j === part ? next : p)) } : m)));
   };
 
   const submit = (e: FormEvent) => {
@@ -194,39 +235,82 @@ export function AdminAssistant() {
     void ask(draft);
   };
 
+  const chips = (list: string[]) =>
+    list.map((x) => (
+      <button key={x} type="button" className="assist-chip" dir="auto" disabled={busy} onClick={() => void ask(x)}>
+        {x}
+      </button>
+    ));
+
   return (
     <div className="assist">
+      {pins.length > 0 && <Dashboard pins={pins} onPin={onPin} onRepin={onRepin} onNavigate={onNavigate} />}
       {turns.length === 0 && (
-        <section className="card panel assist-intro">
+        <section className="assist-intro">
           <h3>{t("از داده‌های سرویس بپرسید", "Ask about your service data")}</h3>
-          <p className="muted">
-            {t(
-              "دستیار برای پرسش شما کوئری SQL می‌نویسد و کوئری فقط به صورت خواندنی روی پایگاه داده اجرا می‌شود. پرسش و ساختار جدول‌ها برای مدل فرستاده می‌شود، ولی نتیجه‌ها نه.",
-              "The assistant writes SQL for your question and it runs read-only on the database. Your question and the table layout go to the model; the results do not.",
-            )}
-          </p>
-          <div className="assist-examples">
-            {EXAMPLES.map((x) => (
-              <button key={x} type="button" className="button ghost small" onClick={() => void ask(x)}>
-                {x}
-              </button>
+          <p className="muted">{t("پرسش و ساختار جدول‌ها برای مدل فرستاده می‌شود، نتیجه‌ها نه. هر نتیجه را می‌توانید سنجاق کنید تا در داشبورد بماند.", "Your question and the table layout go to the model, the results do not. Pin any result to keep it on your dashboard.")}</p>
+          <div className="assist-topics">
+            {TOPICS.map((topic) => (
+              <div key={topic.title} className="card assist-topic">
+                <h4>{topic.title}</h4>
+                {chips(topic.questions)}
+              </div>
             ))}
           </div>
+          {asked.length > 0 && (
+            <div className="assist-recent">
+              <span className="muted">{t("پرسش‌های اخیر", "Recent questions")}</span>
+              {chips(asked)}
+              <button
+                type="button"
+                className="assist-tool"
+                title={t("پاک کردن", "Clear")}
+                aria-label={t("پاک کردن", "Clear")}
+                onClick={() => {
+                  setAsked([]);
+                  save(ASKED_KEY, []);
+                }}
+              >
+                <IconClose width={14} height={14} />
+              </button>
+            </div>
+          )}
         </section>
       )}
       <div className="assist-thread" aria-live="polite">
         {turns.map((m, i) =>
           m.role === "user" ? (
-            <p key={i} className="assist-question" dir="auto">
+            <p key={i} ref={i >= turns.length - 2 ? last : undefined} className="assist-question" dir="auto">
               {m.content}
             </p>
           ) : (
-            <div key={i} className="card panel assist-answer">
-              {m.parts.map((p, j) => (p.type === "text" ? <Markdown key={j} text={p.text} /> : <QueryCard key={j} q={p} />))}
+            <div key={i} className="assist-answer">
+              <div className="assist-grid">
+                {m.parts.map((p, j) =>
+                  p.type === "query" ? (
+                    <QueryCard key={j} q={p} pinned={pinned(p.sql)} onPin={() => onPin(p)} onChange={(next) => change(i, j, p.sql, next)} onNavigate={onNavigate} />
+                  ) : p.type === "text" ? (
+                    <div key={j} className="assist-text" dir="auto">
+                      <Markdown text={p.text} />
+                    </div>
+                  ) : null,
+                )}
+              </div>
+              <div className="assist-foot">
+                <CopyButton text={m.content} />
+                {i === turns.length - 1 && (
+                  <button type="button" className="icon-button small" disabled={busy} onClick={() => void ask(turns[i - 1].content, turns.slice(0, i - 1))}>
+                    <IconRefresh width={16} height={16} />
+                    <span>{t("پرسیدن دوباره", "Ask again")}</span>
+                  </button>
+                )}
+                <span className="muted small">{t(`${fmtNum(m.seconds)} ثانیه`, `${fmtNum(m.seconds)}s`)}</span>
+              </div>
+              {i === turns.length - 1 && <div className="assist-follow">{m.parts.map((p) => (p.type === "suggest" ? chips(p.items) : null))}</div>}
             </div>
           ),
         )}
-        {busy && <p className="muted assist-busy">{t("در حال بررسی داده‌ها...", "Looking at the data...")}</p>}
+        {busy && <Thinking />}
       </div>
       {error && (
         <p className="assist-error" role="alert">
@@ -234,17 +318,22 @@ export function AdminAssistant() {
         </p>
       )}
       <form className="assist-form card" onSubmit={submit}>
-        <textarea dir="auto" rows={2} maxLength={4000} value={draft} placeholder={t("پرسش خود را بنویسید...", "Write your question...")} aria-label={t("پرسش", "Question")} onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} />
-        <button type="submit" className="button primary" disabled={busy || !draft.trim()} aria-label={t("فرستادن", "Send")}>
-          <IconSend width={18} height={18} />
-        </button>
+        <textarea ref={input} dir="auto" rows={1} maxLength={4000} value={draft} placeholder={t("پرسش خود را بنویسید...", "Ask a question about users, usage, sales...")} aria-label={t("پرسش", "Question")} onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} />
         {turns.length > 0 && (
           <button type="button" className="button ghost small" disabled={busy} onClick={() => setTurns([])}>
             {t("گفت‌وگوی تازه", "New chat")}
           </button>
         )}
+        {busy ? (
+          <button type="button" className="button primary" aria-label={t("توقف", "Stop")} onClick={stop}>
+            <IconStop width={18} height={18} />
+          </button>
+        ) : (
+          <button type="submit" className="button primary" disabled={!draft.trim()} aria-label={t("فرستادن", "Send")}>
+            <IconSend width={18} height={18} />
+          </button>
+        )}
       </form>
-      <div ref={end} />
     </div>
   );
 }

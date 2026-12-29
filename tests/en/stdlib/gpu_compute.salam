@@ -1,0 +1,92 @@
+import gpu
+
+const SIDE := 32
+
+func kernel(): str:
+    ret "#version 310 es\nlayout(local_size_x = 8, local_size_y = 8) in;\nlayout(std430, binding = 0) readonly buffer A { float a[]; };\nlayout(std430, binding = 1) readonly buffer B { float b[]; };\nlayout(std430, binding = 2) writeonly buffer C { float c[]; };\nvoid main() {\n    uint row = gl_GlobalInvocationID.y;\n    uint col = gl_GlobalInvocationID.x;\n    float sum = 0.0;\n    for (uint k = 0u; k < 32u; k++) {\n        sum += a[row * 32u + k] * b[k * 32u + col];\n    }\n    c[row * 32u + col] = sum;\n}\n"
+end
+
+func matrix(step: int): Vector<f32>:
+    mut values := Vector {} as Vector<f32>
+    repeat SIDE * SIDE in i:
+        values.Push((i * step % 7) as f32)
+    end
+    ret values
+end
+
+func count_wrong(a &: Vector<f32>, b &: Vector<f32>, c &: Vector<f32>): int:
+    mut wrong := 0
+    repeat SIDE in row:
+        repeat SIDE in col:
+            mut sum := 0.0 as f32
+            repeat SIDE in k:
+                sum += a.Get(row * SIDE + k) * b.Get(k * SIDE + col)
+            end
+            if c.Get(row * SIDE + col) != sum:
+                wrong++
+            end
+        end
+    end
+    ret wrong
+end
+
+func run() throw:
+    mut device := try gpu.Open()
+    defer device.Close()
+    name := try device.Name()
+    println "named", name.Len() > 0
+    mut a := matrix(3)
+    mut b := matrix(5)
+    first := try device.NewBuffer(SIDE * SIDE)
+    second := try device.NewBuffer(SIDE * SIDE)
+    product := try device.NewBuffer(SIDE * SIDE)
+    println "length", product.count
+    try device.WriteF32(first, a)
+    try device.WriteF32(second, b)
+    pipeline := try device.GlslPipeline(kernel())
+    mut bound := Vector {} as Vector<gpu.Buffer>
+    bound.Push(first)
+    bound.Push(second)
+    bound.Push(product)
+    try device.Run(pipeline, bound, SIDE / 8, SIDE / 8, 1)
+    mut c := try device.ReadF32(product)
+    println "read", c.Len()
+    println "wrong", count_wrong(a, b, c)
+
+    try:
+        _bad := try device.GlslPipeline("#version 310 es\nnot a shader\n")
+        println "bad shader accepted"
+    catch _e:
+        println "bad shader rejected"
+    end
+    try:
+        _none := try device.NewBuffer(0)
+        println "empty buffer accepted"
+    catch e:
+        println e.message
+    end
+    try:
+        try device.Run(pipeline, bound, 0, 1, 1)
+        println "no groups accepted"
+    catch e:
+        println e.message
+    end
+    try device.DeleteBuffer(first)
+    try device.DeletePipeline(pipeline)
+    device.Close()
+    try:
+        _late := try device.NewBuffer(4)
+        println "closed device accepted"
+    catch e:
+        println e.message
+    end
+end
+
+func main:
+    println "supported", gpu.Supported()
+    try:
+        try run()
+    catch e:
+        println "failed", e.message
+    end
+end

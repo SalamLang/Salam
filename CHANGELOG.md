@@ -557,6 +557,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On 32 bit targets the native backend read the pointer size as 8 in `os.dbus`, `net.sane` and the Linux hardware packages, so D-Bus connections that pass no descriptors failed to open. Part of #5949.
 - In an API project without a database, a handler that keeps its output struct in a local first (`mut out := Tags { names = names }`, then `ret out`) now frees the texts of its `Vector<str>` fields after the answer is sent, not only the lists. Using a list or a method of that local before the `ret` keeps the texts as before. Part of #5873.
 - The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
 - A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.

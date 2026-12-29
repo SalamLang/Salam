@@ -566,6 +566,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.sound`: an Android app that stops playing while another app has the audio focus now gets `OnInterrupt(false)`, and an iOS app starts its streams again after the media services are reset. Built for both, not tried on a phone. Part of #5650.
 - The built-in PE linker stops with an error on an ELF or Mach-O object, such as one given to `--link-object` for a UEFI build. It was accepted on `aarch64` and the program crashed (#6990).
 - `salam format` moves a whole `export:` block above the first `pub func`, as error E088 says it does (#6992).
 - An `export:` function in an included package is emitted even when no Salam code refers to it. It was silently dropped by the native and LLVM backends (#6991).

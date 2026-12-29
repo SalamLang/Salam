@@ -286,6 +286,17 @@ static void audio_observe(void)
                         audio_restart();
                     }
                 }];
+    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    /* The old engine died with the media server: drop it without touching it. */
+                    audio_tapped = 0;
+                    audio_source = nil;
+                    audio_engine = nil;
+                    audio_resume();
+                }];
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
                      queue:NSOperationQueue.mainQueue

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Warning `W379` reports a `HashMap`, `Set`, `Counter` or `OrderedMap` that still holds a `str` key whose storage was freed. The containers keep the pointer and do not copy the text (#6897).
 - `device.camera` on Linux reads webcams that only send MJPEG, which were left out before. Tried with a stand-in V4L2 device, not with a real webcam. Part of #5649.
 - `net.iap` reads Google Play real-time developer notifications on the server: `PlayNotification(cfg, body)` (`اعلان گوگل پلی`) decodes the Pub/Sub push body and returns the kind of event, its code, the purchase token and the product or order id, and refuses another app's package. The body is not authenticated, so check a purchase token with `VerifyProduct` or `VerifySubscription` before changing what a user owns (a refund review carries a pending refund token instead). Tested with messages written after Google's documented format, not with a real Play account. Part of #5676.
 - `device.mediasession` has call controls: the commands `HangUp`, `ToggleMicrophone` and `ToggleCamera` (`قطع تماس`, `تغییر میکروفون`, `تغییر دوربین`), and `SetCallDevices(microphone, camera)` (`گذاشتن وسیله های تماس`) with `MicrophoneOn` and `CameraOn`. In a browser that supports them these are the hang up and mute buttons of the picture in picture window. Android, iOS and Linux do not show them yet. Part of #5675.

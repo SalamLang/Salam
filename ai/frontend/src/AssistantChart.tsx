@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { fmtCompact, fmtNum } from "./format";
+import { fmtCompact, fmtDay, fmtNum } from "./format";
 import { t } from "./i18n";
 
 export type ChartKind = "bar" | "hbar" | "line" | "area" | "donut";
@@ -7,6 +7,10 @@ export type Series = { name: string; values: number[] };
 
 const HEIGHT = 260;
 const PAD = { top: 12, right: 12, bottom: 28, left: 46 };
+
+export function axisLabel(label: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(label) ? fmtDay(label) : label;
+}
 
 function color(i: number): string {
   return `var(--viz-${(i % 6) + 1})`;
@@ -181,7 +185,8 @@ function Donut({ labels, series }: { labels: string[]; series: Series }) {
   );
 }
 
-export function AssistantChart({ kind, labels, series }: { kind: ChartKind; labels: string[]; series: Series[] }) {
+export function AssistantChart({ kind, labels: raw, series }: { kind: ChartKind; labels: string[]; series: Series[] }) {
+  const labels = raw.map(axisLabel);
   if (kind === "donut") return <Donut labels={labels} series={series[0]} />;
   return (
     <>

@@ -3636,7 +3636,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
         {section === "api" && sub?.id === "keys" && <KeyPolicies picked={picked} notify={notify} />}
         {section === "api" && sub?.id === "apps" && <AppsTable picked={picked} notify={notify} />}
         {section === "events" && <Events picked={picked} onPick={setPicked} />}
-        {section === "ai" && <AdminAssistant />}
+        {section === "ai" && <AdminAssistant onNavigate={onNavigate} />}
       </div>
     </div>
   );

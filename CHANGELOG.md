@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.usb` opens a device on Linux and moves data: `Open` gives a `Connection` with `Claim`, `Release`, `SetAlternate`, `ControlIn`, `ControlOut`, `Read`, `Write` (bulk and interrupt endpoints), `ClearHalt` and `Close`, and `TransferStatus` says why a call failed. A kernel driver is detached for a claimed interface and attached again on release. The requests were checked against the kernel headers with a stand-in device, not with real hardware. Part of #5659.
 - Warning `W379` reports a `HashMap`, `Set`, `Counter` or `OrderedMap` that still holds a `str` key whose storage was freed. The containers keep the pointer and do not copy the text (#6897).
 - `device.camera` on Linux reads webcams that only send MJPEG, which were left out before. Tried with a stand-in V4L2 device, not with a real webcam. Part of #5649.
 - `net.iap` reads Google Play real-time developer notifications on the server: `PlayNotification(cfg, body)` (`اعلان گوگل پلی`) decodes the Pub/Sub push body and returns the kind of event, its code, the purchase token and the product or order id, and refuses another app's package. The body is not authenticated, so check a purchase token with `VerifyProduct` or `VerifySubscription` before changing what a user owns (a refund review carries a pending refund token instead). Tested with messages written after Google's documented format, not with a real Play account. Part of #5676.
@@ -560,6 +561,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `device.sound`: an Android app that stops playing while another app has the audio focus now gets `OnInterrupt(false)`, and an iOS app starts its streams again after the media services are reset. Built for both, not tried on a phone. Part of #5650.
+- The built-in PE linker stops with an error on an ELF or Mach-O object, such as one given to `--link-object` for a UEFI build. It was accepted on `aarch64` and the program crashed (#6990).
 - `salam format` moves a whole `export:` block above the first `pub func`, as error E088 says it does (#6992).
 - An `export:` function in an included package is emitted even when no Salam code refers to it. It was silently dropped by the native and LLVM backends (#6991).
 - A freestanding `--backend=llvm` build is linked with `ld.lld`, or the built-in linker when there is none, and never with the host linker. On macOS this printed linker errors for a program that built correctly (#6989).

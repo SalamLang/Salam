@@ -1,0 +1,448 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import math
+import gui.paint
+import gui.style
+
+// 'clip path' of native pages. The shape is read from the text of the style
+// property, in logical pixels of the page. 'path()' and 'url()' are not drawn
+// natively, so such an element is left whole.
+
+const _CLIP_RECT := 1
+const _CLIP_ELLIPSE := 2
+const _CLIP_POLYGON := 3
+
+struct _Clip:
+    pub kind: int = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub radii: paint.Radii = paint.Radii {}
+    pub even_odd: bool = false
+    pub points: Vector<f64> = Vector {}
+end
+
+func _clip_free(c &: _Clip):
+    c.points.Free()
+end
+
+func _clip_words(list &: Vector<str>):
+    each w in list:
+        mem.Free(w as void*)
+    end
+    list.Free()
+end
+
+// _clip_len reads a length, a percentage of basis or a side keyword.
+func _clip_len(t: str, basis: f64, font: f64): f64:
+    switch t:
+        "left", "top": ret 0.0 end
+        "center": ret basis / 2.0 end
+        "right", "bottom": ret basis end
+    end
+    n := t.Len()
+    mut digits := 0
+    until digits < n:
+        c := (t[digits] as u8) as int
+        if not ((c >= 48 and c <= 57) or c == 46 or c == 45 or c == 43):
+            break
+        end
+        digits++
+    end
+    number := t.Substr(0, digits)
+    unit := t.Substr(digits, n - digits)
+    v := str.ToFloat(number)
+    mut l := style.Len {}
+    switch unit:
+        "%": l.pct = v break end
+        "em": l.em = v break end
+        "rem": l.rem = v break end
+        "vw": l.vw = v break end
+        "vh": l.vh = v break end
+        "vmin": l.vmin = v break end
+        "vmax": l.vmax = v break end
+        else: l.px = v break end
+    end
+    mem.Free(number as void*)
+    mem.Free(unit as void*)
+    ret _abs_len(l, font, basis)
+end
+
+// _clip_position reads the words after 'at', the centre when there are none.
+func _clip_position(
+    words: Vector<str>, from: int, w: f64, h: f64, font: f64, x &: f64, y &: f64
+):
+    x = w / 2.0
+    y = h / 2.0
+    n := words.Len() - from
+    if n == 1:
+        one := words[from]
+        if one == "top" or one == "bottom":
+            y = _clip_len(one, h, font)
+        else:
+            x = _clip_len(one, w, font)
+        end
+    else n >= 2:
+        mut a := words[from]
+        mut b := words[from + 1]
+        if a == "top" or a == "bottom" or b == "left" or b == "right":
+            a = words[from + 1]
+            b = words[from]
+        end
+        x = _clip_len(a, w, font)
+        y = _clip_len(b, h, font)
+    end
+end
+
+// _clip_radius reads the radius of a circle or ellipse along one axis, from a
+// centre at 'at' on a side of length 'side'.
+func _clip_radius(t: str, at: f64, side: f64, basis: f64, font: f64): f64:
+    if t == "closest-side":
+        ret math.Max(0.0, math.Min(at, side - at))
+    end
+    if t == "farthest-side":
+        ret math.Max(at, side - at)
+    end
+    ret math.Max(0.0, _clip_len(t, basis, font))
+end
+
+// _clip_corners reads the radii after 'round': one to four values, a second
+// group after '/' for the vertical ones.
+func _clip_corners(
+    words: Vector<str>, from: int, w: f64, h: f64, font: f64
+): paint.Radii:
+    mut across := Vector {} as Vector<str>
+    mut down := Vector {} as Vector<str>
+    defer across.Free()
+    defer down.Free()
+    mut second := false
+    repeat words.Len() in i:
+        if i < from:
+            continue
+        end
+        if words[i] == "/":
+            second = true
+        else second:
+            down.Push(words[i])
+        else:
+            across.Push(words[i])
+        end
+    end
+    mut r := paint.Radii {}
+    n := across.Len()
+    if n == 0:
+        ret r
+    end
+    tl := across[0]
+    tr := n > 1 ? across[1] : tl
+    br := n > 2 ? across[2] : tl
+    bl := n > 3 ? across[3] : tr
+    m := down.Len()
+    vtl := m > 0 ? down[0] : tl
+    vtr := m == 0 ? tr : (m > 1 ? down[1] : vtl)
+    vbr := m == 0 ? br : (m > 2 ? down[2] : vtl)
+    vbl := m == 0 ? bl : (m > 3 ? down[3] : vtr)
+    r.top_left_x = _clip_len(tl, w, font)
+    r.top_left_y = _clip_len(vtl, h, font)
+    r.top_right_x = _clip_len(tr, w, font)
+    r.top_right_y = _clip_len(vtr, h, font)
+    r.bottom_right_x = _clip_len(br, w, font)
+    r.bottom_right_y = _clip_len(vbr, h, font)
+    r.bottom_left_x = _clip_len(bl, w, font)
+    r.bottom_left_y = _clip_len(vbl, h, font)
+    ret r
+end
+
+// _clip_box is the box a shape is measured in, named after the shape.
+func _clip_box(b: _Box, s &: style.Style, font: f64, name: str): _Box:
+    mut r := _Box {
+        x = b.x,
+        y = b.y,
+        w = b.w,
+        h = b.h,
+        shown = true
+    }
+    if name == "padding-box" or name == "content-box":
+        g := _geo(s, font, b.w, b.h)
+        r = _pad_box(g, b)
+    end
+    if name == "content-box":
+        left := _is_rtl(s) ? s.padding_end : s.padding_start
+        right := _is_rtl(s) ? s.padding_start : s.padding_end
+        l := _abs_len(left, font, b.w)
+        t := _abs_len(s.padding_top, font, b.w)
+        r.x += l
+        r.y += t
+        r.w = math.Max(0.0, r.w - l - _abs_len(right, font, b.w))
+        r.h = math.Max(0.0, r.h - t - _abs_len(s.padding_bottom, font, b.w))
+    end
+    ret r
+end
+
+func _clip_edges(c &: _Clip, x: f64, y: f64, w: f64, h: f64):
+    c.kind = _CLIP_RECT
+    c.x = x
+    c.y = y
+    c.w = math.Max(0.0, w)
+    c.h = math.Max(0.0, h)
+end
+
+func _clip_inset(c &: _Clip, words: Vector<str>, b: _Box, font: f64, name: str): bool:
+    mut n := 0
+    until n < words.Len() and words[n] != "round":
+        n++
+    end
+    if n == 0:
+        ret false
+    end
+    if name == "xywh":
+        if n != 4:
+            ret false
+        end
+        _clip_edges(
+            c,
+            b.x + _clip_len(words[0], b.w, font),
+            b.y + _clip_len(words[1], b.h, font),
+            _clip_len(words[2], b.w, font),
+            _clip_len(words[3], b.h, font)
+        )
+    else name == "rect":
+        if n != 4:
+            ret false
+        end
+        top := words[0] == "auto" ? 0.0 : _clip_len(words[0], b.h, font)
+        right := words[1] == "auto" ? b.w : _clip_len(words[1], b.w, font)
+        bottom := words[2] == "auto" ? b.h : _clip_len(words[2], b.h, font)
+        left := words[3] == "auto" ? 0.0 : _clip_len(words[3], b.w, font)
+        _clip_edges(c, b.x + left, b.y + top, right - left, bottom - top)
+    else:
+        top := _clip_len(words[0], b.h, font)
+        right := n > 1 ? _clip_len(words[1], b.w, font) : _clip_len(words[0], b.w, font)
+        bottom := n > 2 ? _clip_len(words[2], b.h, font) : top
+        left := n > 3 ? _clip_len(words[3], b.w, font) : right
+        _clip_edges(c, b.x + left, b.y + top, b.w - left - right, b.h - top - bottom)
+    end
+    c.radii = _clip_corners(words, n + 1, b.w, b.h, font)
+    ret true
+end
+
+func _clip_round_shape(c &: _Clip, words: Vector<str>, b: _Box, font: f64, circle: bool): bool:
+    mut n := 0
+    until n < words.Len() and words[n] != "at":
+        n++
+    end
+    mut cx := 0.0
+    mut cy := 0.0
+    _clip_position(words, n + 1, b.w, b.h, font, cx, cy)
+    c.kind = _CLIP_ELLIPSE
+    c.x = b.x + cx
+    c.y = b.y + cy
+    if circle:
+        t := n > 0 ? words[0] : "closest-side"
+        mut r := 0.0
+        if t == "closest-side":
+            r = math.Min(
+                math.Min(math.Abs(cx), math.Abs(b.w - cx)),
+                math.Min(math.Abs(cy), math.Abs(b.h - cy))
+            )
+        else t == "farthest-side":
+            r = math.Max(
+                math.Max(math.Abs(cx), math.Abs(b.w - cx)),
+                math.Max(math.Abs(cy), math.Abs(b.h - cy))
+            )
+        else:
+            r = math.Max(0.0, _clip_len(t, math.Sqrt((b.w * b.w + b.h * b.h) / 2.0), font))
+        end
+        c.w = r
+        c.h = r
+    else:
+        c.w = _clip_radius(n > 0 ? words[0] : "closest-side", cx, b.w, b.w, font)
+        c.h = _clip_radius(n > 1 ? words[1] : "closest-side", cy, b.h, b.h, font)
+    end
+    ret true
+end
+
+func _clip_polygon(c &: _Clip, args: str, b: _Box, font: f64): bool:
+    mut pairs := str.Split(args, ",")
+    defer _clip_words(pairs)
+    repeat pairs.Len() in i:
+        mut words := str.Fields(pairs[i])
+        if words.Len() == 1 and i == 0:
+            c.even_odd = words[0] == "evenodd"
+        else words.Len() == 2:
+            c.points.Push(b.x + _clip_len(words[0], b.w, font))
+            c.points.Push(b.y + _clip_len(words[1], b.h, font))
+        end
+        _clip_words(words)
+    end
+    c.kind = _CLIP_POLYGON
+    ret c.points.Len() >= 6
+end
+
+// _clip_of reads the clip path of an element, and tells whether there is one
+// this renderer draws.
+func _clip_of(node: int, s &: style.Style, font: f64, c &: _Clip): bool:
+    if s.clip_path.Len() == 0:
+        ret false
+    end
+    text := s.clip_path[0]
+    open := text.Find("(")
+    last := str.LastIndex(text, ")")
+    if open < 0 or last < open:
+        ret false
+    end
+    mut at := 0
+    until at < open and text[open - 1 - at] != ' ':
+        at++
+    end
+    name := text.Substr(open - at, at)
+    before := text.Substr(0, open - at)
+    after := text.Substr(last + 1, text.Len() - last - 1)
+    head := str.Trim(before)
+    tail := str.Trim(after)
+    args := text.Substr(open + 1, last - open - 1)
+    b := _clip_box(_e.boxes[node], s, font, head.Len() > 0 ? head : tail)
+    mut words := str.Fields(args)
+    mut ok := false
+    switch name:
+        "inset", "rect", "xywh": ok = _clip_inset(c, words, b, font, name) break end
+        "circle": ok = _clip_round_shape(c, words, b, font, true) break end
+        "ellipse": ok = _clip_round_shape(c, words, b, font, false) break end
+        "polygon": ok = _clip_polygon(c, args, b, font) break end
+        else: break end
+    end
+    _clip_words(words)
+    mem.Free(name as void*)
+    mem.Free(args as void*)
+    mem.Free(head as void*)
+    mem.Free(tail as void*)
+    mem.Free(before as void*)
+    mem.Free(after as void*)
+    ret ok
+end
+
+func _clip_empty(c &: _Clip): bool:
+    ret c.kind != _CLIP_POLYGON and (c.w <= 0.0 or c.h <= 0.0)
+end
+
+// _clip_path_of is the outline of a shape in device pixels.
+func _clip_path_of(c &: _Clip): paint.Path:
+    sc := _e.scale
+    mut p := paint.NewPath()
+    switch c.kind:
+        _CLIP_RECT:
+            r := _rect(c.x, c.y, c.w, c.h)
+            radii := paint.Radii {
+                top_left_x = c.radii.top_left_x * sc,
+                top_left_y = c.radii.top_left_y * sc,
+                top_right_x = c.radii.top_right_x * sc,
+                top_right_y = c.radii.top_right_y * sc,
+                bottom_right_x = c.radii.bottom_right_x * sc,
+                bottom_right_y = c.radii.bottom_right_y * sc,
+                bottom_left_x = c.radii.bottom_left_x * sc,
+                bottom_left_y = c.radii.bottom_left_y * sc
+            }
+            if _has_radius(radii):
+                p.AddRoundedRect(r, radii)
+            else:
+                p.AddRect(r)
+            end
+            break
+        end
+        _CLIP_ELLIPSE:
+            p.AddEllipse(c.x * sc, c.y * sc, c.w * sc, c.h * sc)
+            break
+        end
+        else:
+            mut i := 0
+            until i + 1 < c.points.Len():
+                if i == 0:
+                    p.MoveTo(c.points[i] * sc, c.points[i + 1] * sc)
+                else:
+                    p.LineTo(c.points[i] * sc, c.points[i + 1] * sc)
+                end
+                i += 2
+            end
+            p.Close()
+            break
+        end
+    end
+    ret p
+end
+
+// _clip_contains tells whether a point is inside the shape, taking rounded
+// corners as square.
+func _clip_contains(c &: _Clip, x: f64, y: f64): bool:
+    if _clip_empty(c):
+        ret false
+    end
+    if c.kind == _CLIP_RECT:
+        ret x >= c.x and x < c.x + c.w and y >= c.y and y < c.y + c.h
+    end
+    if c.kind == _CLIP_ELLIPSE:
+        dx := (x - c.x) / c.w
+        dy := (y - c.y) / c.h
+        ret dx * dx + dy * dy <= 1.0
+    end
+    mut winding := 0
+    mut crossings := 0
+    n := c.points.Len() / 2
+    repeat n in i:
+        j := (i + 1) % n
+        ax := c.points[i * 2]
+        ay := c.points[i * 2 + 1]
+        bx := c.points[j * 2]
+        by_ := c.points[j * 2 + 1]
+        if (ay <= y) == (by_ <= y):
+            continue
+        end
+        if ax + (y - ay) * (bx - ax) / (by_ - ay) <= x:
+            continue
+        end
+        crossings++
+        winding += by_ > ay ? 1 : -1
+    end
+    ret c.even_odd ? crossings % 2 == 1 : winding != 0
+end
+
+// _clip_hit tells whether a point of the page is inside every clip path on the
+// way from an element to the root.
+func _clip_hit(node: int, x0: f64, y0: f64): bool:
+    mut n := node
+    until n >= 0:
+        if n < _e.cs.Len() and n < _e.boxes.Len() and _e.cs[n].clip_path.Len() > 0:
+            mut s := _e.cs[n]
+            mut c := _Clip {}
+            if _clip_of(n, s, _e.us[n].font, c):
+                mut x := x0
+                mut y := y0
+                if _e.xf_any:
+                    _to_local(n, x0, y0, x, y)
+                end
+                inside := _clip_contains(c, x, y)
+                _clip_free(c)
+                if not inside:
+                    ret false
+                end
+            end
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret true
+end

@@ -1,12 +1,12 @@
 # System calendar and reminders API (design)
 
 Status: events are built as `device.agenda` (the name `calendar` is taken by the
-date package that `encoding.ical` imports) for Android and Linux; reminders, the
-change hook, editing repeating events, iOS, macOS and Windows are not. The
-Android half was not run on a phone. The pure Salam half already exists: `encoding.ical` reads
-and writes `.ics` files and, with `Occurrences`, expands repeat rules, `EXDATE`,
-`RDATE` and time zones. The host half (Android, iOS, macOS) needs a compiler
-for each system, so it is listed here and not started.
+date package that `encoding.ical` imports) for Android, iOS and Linux;
+reminders, the change hook, editing repeating events, macOS and Windows are not.
+The Android and iOS halves were built but not run on a phone. On iOS a rule of
+a repeating event is read, but saving one is refused. The pure Salam half
+already exists: `encoding.ical` reads and writes `.ics` files and, with
+`Occurrences`, expands repeat rules, `EXDATE`, `RDATE` and time zones.
 
 The package follows `docs/design/DEVICE_APIS.md`.
 

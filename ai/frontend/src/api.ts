@@ -692,6 +692,25 @@ export type RequestUsage = {
   cost: number;
   tools: number;
 };
+export type AssistantQuery = {
+  type: "query";
+  view: string;
+  title: string;
+  sql: string;
+  ms: number;
+  columns?: string[];
+  rows?: (string | null)[][];
+  truncated?: boolean;
+  error?: string;
+};
+
+export type AssistantPart =
+  | { type: "text"; text: string }
+  | { type: "suggest"; items: string[] }
+  | AssistantQuery;
+
+export type AssistantSql = { view: string; title: string; sql: string };
+
 export type AdminSummary = {
   users: number;
   users_7d: number;
@@ -1708,6 +1727,16 @@ export const api = {
       "GET",
       `/apps/${id}/events${query({ before })}`,
     ),
+  adminAssistant: (messages: { role: string; content: string }[]) =>
+    call<{ content: string; parts: AssistantPart[] }>(
+      "POST",
+      "/admin/assistant",
+      { messages },
+    ),
+  adminAssistantRun: (queries: AssistantSql[]) =>
+    call<{ parts: AssistantQuery[] }>("POST", "/admin/assistant/run", {
+      queries,
+    }),
   adminSummary: () => call<AdminSummary>("GET", "/admin/summary"),
   adminUsers: (q: string, offset: number) =>
     call<{

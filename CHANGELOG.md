@@ -568,6 +568,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `device.sound`: an Android app that stops playing while another app has the audio focus now gets `OnInterrupt(false)`, and an iOS app starts its streams again after the media services are reset. Built for both, not tried on a phone. Part of #5650.
 - The built-in PE linker stops with an error on an ELF or Mach-O object, such as one given to `--link-object` for a UEFI build. It was accepted on `aarch64` and the program crashed (#6990).
 - `salam format` moves a whole `export:` block above the first `pub func`, as error E088 says it does (#6992).

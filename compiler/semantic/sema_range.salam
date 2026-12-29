@@ -357,6 +357,36 @@ func rg_signed_ts(ts: str): bool:
         str.Equals(ts, "i64") or str.Equals(ts, "size")
 end
 
+func rg_unsigned_ts(ts: str): bool:
+    ret str.Equals(ts, "u8") or str.Equals(ts, "u16") or str.Equals(ts, "u32") or
+        str.Equals(ts, "u64") or str.Equals(ts, "usize") or str.Equals(ts, "u128")
+end
+
+func rg_typed(v: RgV, ts: str): RgV:
+    if not rg_unsigned_ts(ts) or v.big > 0 or (v.big == 0 and v.hlo and v.lo >= 0):
+        ret v
+    end
+    mut w := v
+    if v.big < 0 or v.hlo:
+        w = RgV {}
+    end
+    w.hlo = true
+    w.lo = 0 as i64
+    ret w
+end
+
+func rg_keeps(src: str, ts: str, v: RgV): bool:
+    if (str.Equals(src, "u64") or str.Equals(src, "usize")) and rg_signed_ts(ts):
+        ret v.big == 0 and (v.hhi or v.hs >= 0)
+    end
+    mut tlo := 0 as i64
+    mut type_hi := 0 as i64
+    mut slo := 0 as i64
+    mut shi := 0 as i64
+    ret cv_int_range(ts, tlo, type_hi) and cv_int_range(src, slo, shi) and
+        slo >= tlo and shi <= type_hi
+end
+
 func rg_ptr_ts(ts: str): bool:
     ret str.EndsWith(ts, "*") and not str.StartsWith(ts, "(")
 end
@@ -1654,9 +1684,7 @@ func rg_cast(r &: Rg, a &: at.Ast, nid: int, v: RgV): RgV:
     if rg_is_exact(v):
         ret rg_exact(fold_wrap(ts, v.lo))
     end
-    mut slo := 0 as i64
-    mut shi := 0 as i64
-    if cv_int_range(src, slo, shi) and slo >= tlo and shi <= type_hi:
+    if rg_keeps(src, ts, v):
         ret v
     end
     ret RgV {}
@@ -2709,6 +2737,11 @@ func rg_match_expr(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
 end
 
 func rg_eval(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
+    v := rg_eval_node(s, r, a, st, nid)
+    ret nid == 0 ? v : rg_typed(v, at.At(a, nid).type_str)
+end
+
+func rg_eval_node(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
     if nid == 0 or not st.live or r.budget <= 0:
         ret RgV {}
     end
@@ -2932,6 +2965,10 @@ func rg_len_recv(a &: at.Ast, nid: int): int:
 end
 
 func rg_peek(r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
+    ret nid == 0 ? RgV {} : rg_typed(rg_peek_node(r, a, st, nid), at.At(a, nid).type_str)
+end
+
+func rg_peek_node(r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
     if nid == 0:
         ret RgV {}
     end
@@ -2960,9 +2997,7 @@ func rg_peek(r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         ) and iv.hlo and iv.hhi and iv.lo >= tlo and iv.hi <= type_hi:
             ret iv
         end
-        mut slo := 0 as i64
-        mut shi := 0 as i64
-        if cv_int_range(at.At(a, n.a).type_str, slo, shi) and slo >= tlo and shi <= type_hi:
+        if rg_keeps(at.At(a, n.a).type_str, n.type_str, iv):
             ret iv
         end
         ret RgV {}
@@ -3125,13 +3160,7 @@ func rg_refine_side(r &: Rg, a &: at.Ast, st &: RgSt, tnode: int, op: int, e: Rg
     end
     tn := at.At(a, tnode)
     if tn.kind == at.AST_CAST and rg_int_ts(tn.type_str) and rg_int_ts(at.At(a, tn.a).type_str):
-        mut tlo := 0 as i64
-        mut type_hi := 0 as i64
-        mut slo := 0 as i64
-        mut shi := 0 as i64
-        if cv_int_range(tn.type_str, tlo, type_hi) and cv_int_range(
-            at.At(a, tn.a).type_str, slo, shi
-        ) and slo >= tlo and shi <= type_hi:
+        if rg_keeps(at.At(a, tn.a).type_str, tn.type_str, rg_peek(r, a, st, tn.a)):
             rg_refine_side(r, a, st, tn.a, op, e)
         end
         ret
@@ -3162,7 +3191,7 @@ func rg_refine_side(r &: Rg, a &: at.Ast, st &: RgSt, tnode: int, op: int, e: Rg
     if k < 0:
         ret
     end
-    cur := st.v.Get(k)
+    cur := rg_typed(st.v.Get(k), tn.type_str)
     if rg_ptr_ts(tn.type_str):
         if e.nul == RG_NUL_NULL:
             mut pv := cur
@@ -3320,7 +3349,7 @@ func rg_assign(s &: Sema, r &: Rg, a &: at.Ast, st &: RgSt, nid: int):
         end
         ts := at.At(a, lhs).type_str
         if rg_int_ts(ts) and k >= 0:
-            nv := rg_arith(r, a, nid, n.op, st.v.Get(k), rv, ts, n.b)
+            nv := rg_arith(r, a, nid, n.op, rg_typed(st.v.Get(k), ts), rv, ts, n.b)
             rg_put(r, st, k, nv)
             ret
         end

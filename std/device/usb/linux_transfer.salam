@@ -1,0 +1,194 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package usb
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import mem
+    import str
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func ioctl(fd: int, req: usize, ...): int
+        func __errno_location(): void*
+    end
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        const _data_at := 12
+        const _transfer_size := 16
+        const _control_data_at := 12
+        const _ioctl_size := 12
+        const _control_code := 0xc0105500
+        const _bulk_code := 0xc0105502
+        const _driver_code := 0xc00c5512
+    else:
+        const _data_at := 16
+        const _transfer_size := 24
+        const _control_data_at := 16
+        const _ioctl_size := 16
+        const _control_code := 0xc0185500
+        const _bulk_code := 0xc0185502
+        const _driver_code := 0xc0105512
+    end
+
+    const _alternate_code := 0x80085504
+    const _claim_code := 0x8004550f
+    const _release_code := 0x80045510
+    const _halt_code := 0x80045515
+    const _attach_code := 0x5517
+    const _take_code := 0x8108551b
+    const _take_size := 264
+
+    func _errno(): int:
+        ret (__errno_location() as int*)[0]
+    end
+
+    func _at(base: u8*, offset: int): void*:
+        ret ((base as i64) + (offset as i64)) as void*
+    end
+
+    func _word_at(base: u8*, offset: int, value: int):
+        (_at(base, offset) as u32*)[0] = value as u32
+    end
+
+    func _pointer_at(base: u8*, offset: int, value: void*):
+        (_at(base, offset) as void**)[0] = value
+    end
+
+    func _ask(fd: int, code: i64, arg: void*): int:
+        got := ioctl(fd, code as usize, arg)
+        if got < 0:
+            why := _errno()
+            ret why > 0 ? -why : -5
+        end
+        ret got
+    end
+
+    func _number_ask(fd: int, code: i64, value: int): int:
+        cell := mem.AllocateZeroed(4 as u64) as u8*
+        _word_at(cell, 0, value)
+        got := _ask(fd, code, cell as void*)
+        mem.Free(cell as void*)
+        ret got
+    end
+
+    func _three(n: int): str:
+        text := str.FromInt(n)
+        if n < 10:
+            ret "00" + text
+        end
+        ret n < 100 ? "0" + text : text
+    end
+
+    func _os_open(bus: int, address: int): int:
+        if bus <= 0 or address <= 0:
+            ret -2
+        end
+        path := env.Get("SALAM_USB") + "/dev/bus/usb/" + _three(bus) + "/" + _three(address)
+        fd := open(path, 0x80002)
+        if fd < 0:
+            why := _errno()
+            ret why > 0 ? -why : -5
+        end
+        ret fd
+    end
+
+    func _os_close(fd: int):
+        close(fd)
+    end
+
+    func _os_claim(fd: int, number: int, detach: bool): int:
+        if not detach:
+            ret _number_ask(fd, _claim_code, number)
+        end
+        take := mem.AllocateZeroed(_take_size as u64) as u8*
+        _word_at(take, 0, number)
+        _word_at(take, 4, 2)
+        name := "usbfs"
+        repeat name.Len() in i:
+            take[8 + i] = (name as u8*)[i]
+        end
+        got := _ask(fd, _take_code, take as void*)
+        mem.Free(take as void*)
+        ret got
+    end
+
+    func _os_release(fd: int, number: int): int:
+        ret _number_ask(fd, _release_code, number)
+    end
+
+    func _os_attach(fd: int, number: int):
+        cell := mem.AllocateZeroed(_ioctl_size as u64) as u8*
+        _word_at(cell, 0, number)
+        _word_at(cell, 4, _attach_code)
+        _got := _ask(fd, _driver_code, cell as void*)
+        mem.Free(cell as void*)
+    end
+
+    func _os_alternate(fd: int, number: int, alternate: int): int:
+        cell := mem.AllocateZeroed(8 as u64) as u8*
+        _word_at(cell, 0, number)
+        _word_at(cell, 4, alternate)
+        got := _ask(fd, _alternate_code, cell as void*)
+        mem.Free(cell as void*)
+        ret got
+    end
+
+    func _os_clear(fd: int, endpoint: int): int:
+        ret _number_ask(fd, _halt_code, endpoint)
+    end
+
+    func _move(fd: int, code: i64, head: u8*, pointer_at: int, data &: Vector<u8>, size: int, reads: bool): int:
+        bytes := mem.AllocateZeroed((size + 1) as u64) as u8*
+        if not reads:
+            repeat size in i:
+                bytes[i] = data[i]
+            end
+        end
+        _pointer_at(head, pointer_at, bytes as void*)
+        got := _ask(fd, code, head as void*)
+        if reads:
+            repeat got in i:
+                data.Push(bytes[i])
+            end
+        end
+        mem.Free(bytes as void*)
+        ret got
+    end
+
+    func _os_control(fd: int, kind: int, request: int, value: int, index: int, data &: Vector<u8>, size: int, timeout: int): int:
+        head := mem.AllocateZeroed(_transfer_size as u64) as u8*
+        head[0] = kind as u8
+        head[1] = request as u8
+        (_at(head, 2) as u16*)[0] = value as u16
+        (_at(head, 4) as u16*)[0] = index as u16
+        (_at(head, 6) as u16*)[0] = size as u16
+        _word_at(head, 8, timeout > 0 ? timeout : 0)
+        got := _move(fd, _control_code, head, _control_data_at, data, size, (kind & 0x80) != 0)
+        mem.Free(head as void*)
+        ret got
+    end
+
+    func _os_bulk(fd: int, endpoint: int, data &: Vector<u8>, size: int, timeout: int): int:
+        head := mem.AllocateZeroed(_transfer_size as u64) as u8*
+        _word_at(head, 0, endpoint)
+        _word_at(head, 4, size)
+        _word_at(head, 8, timeout > 0 ? timeout : 0)
+        got := _move(fd, _bulk_code, head, _data_at, data, size, (endpoint & 0x80) != 0)
+        mem.Free(head as void*)
+        ret got
+    end
+end

@@ -1243,6 +1243,16 @@ owned after the join, so handing it on there is not a move. A ternary whose
 two arms name the same local moves it on some paths only, so a later use is
 W346 rather than E259.
 
+## Freeing a literal
+
+A string literal was never allocated, so freeing it crashes. E378 reports a
+free whose value is certainly a literal: the literal itself, a variable that
+only ever holds literals, a literal passed to a function that always frees that
+parameter, or `FreeAll()` on a local list or map that a literal was put into.
+W378 reports freeing a value that may be a literal because the function that
+returned it has a `ret "..."` path. An empty literal does not count there,
+since `if s.Len() == 0: ret` guards are how such results are normally used.
+
 ## Keys kept by maps and sets
 
 A `HashMap`, `Set`, `Counter` and `OrderedMap` keep the `str` pointer they are

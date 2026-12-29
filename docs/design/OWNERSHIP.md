@@ -1248,10 +1248,15 @@ W346 rather than E259.
 A string literal was never allocated, so freeing it crashes. E378 reports a
 free whose value is certainly a literal: the literal itself, a variable that
 only ever holds literals, a literal passed to a function that always frees that
-parameter, or `FreeAll()` on a local list or map that a literal was put into.
-W378 reports freeing a value that may be a literal because the function that
-returned it has a `ret "..."` path. An empty literal does not count there,
-since `if s.Len() == 0: ret` guards are how such results are normally used.
+parameter, or `FreeAll()` on a local list or map that still holds a literal. A
+`Free()` before it, a `Put()` that may replace the value, or a push in the other
+arm of the same branch keeps it quiet. W378 reports freeing a value that may be
+a literal: the result of a function with a `ret "..."` path (also through an
+immutable local), or a ternary with a literal in one arm, whether it is freed
+directly or by a function that always frees its parameter. An empty literal
+does not count there, since `if s.Len() == 0: ret` guards are how such results
+are normally used. A `mut` local that is given both a literal and a built string
+is not reported, since that needs the order of the assignments.
 
 ## Keys kept by maps and sets
 

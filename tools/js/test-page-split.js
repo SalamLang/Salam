@@ -111,6 +111,10 @@ const name = (r) => (r === "/" ? "index" : r.slice(1));
       ),
     ),
   );
+  check(
+    "a client only build ships no code for server rendered markup",
+    !/hydration mismatch|embedded page state/.test(source("index.js")),
+  );
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = "http://127.0.0.1:" + server.address().port;
   const browser = await chromium.launch({ executablePath: browserPath() });

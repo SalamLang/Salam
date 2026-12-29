@@ -19,6 +19,7 @@ single `page:` file next to a `salam.toml`.
 | [player](player/main.salam)               | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)                 | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)             | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
+| [haptics](haptics/main.salam)             | predefined effects, repeated and one-off vibration patterns, what the device supports          | vibrate                                         |
 | [scan](scan/main.salam)                   | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
 | [documents](documents/main.salam)         | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 | [share](share/main.salam)                 | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
@@ -119,6 +120,21 @@ Things that differ in a browser:
 - A scheduled notification only arrives while the page stays open.
 - `os.Open` and the `File` type are not available. Use the whole-file calls such
   as `fs.ReadText`, `fs.WriteText` and `fs.ReadAllBytes`.
+
+## Discovery
+
+`discovery` finds the server of `examples/lan-discovery` over mDNS: run
+`server.salam` there on a computer on the same Wi-Fi, then press the button. It
+has not been tried on a phone.
+
+## Sign in with GitHub
+
+`signin` opens GitHub in the system sign-in session (`device.authsession` with
+`net.oauth`) and checks the redirect that comes back, on Android, iOS and the
+desktop. Make an OAuth app on GitHub with the callback `salam-signin://callback`
+for phones or `http://127.0.0.1/callback` for the desktop, and type its client
+ID. The app stops at the code: GitHub wants the client secret to exchange it, so
+that step belongs on your server. It has not been run against GitHub.
 
 ## Good to know
 

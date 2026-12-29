@@ -3,36 +3,37 @@
 Small apps written in Salam that run on Android and iOS. Each one is a
 single `page:` file next to a `salam.toml`.
 
-| App                                   | What it shows                                                                                  | Permissions asked on Android                    |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| [gallery](gallery/main.salam)         | camera app, photo picker, saving photos, grid, share, delete                                   | none                                            |
-| [files](files/main.salam)             | folders and text files: create, edit, rename, delete                                           | none                                            |
-| [device_info](device_info/main.salam) | model, system, language, battery, network, clipboard, share, vibration, keeping the screen on  | network state, vibrate                          |
-| [vault](vault/main.salam)             | fingerprint or face prompt, encrypted storage                                                  | biometric                                       |
-| [permissions](permissions/main.salam) | asking for permissions, location, notifications, camera                                        | camera, microphone, location, notifications     |
-| [contacts](contacts/main.salam)       | reading and searching the contact list, copy, share                                            | contacts                                        |
-| [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
-| [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
-| [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch, recording an MP4        | camera                                          |
-| [midi](midi/main.salam)               | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
-| [webview](webview/main.salam)         | a web page inside the app: change its address, loaded and error messages, back button          | none                                            |
-| [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
-| [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
-| [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
-| [haptics](haptics/main.salam)         | predefined effects, repeated and one-off vibration patterns, what the device supports          | vibrate                                         |
-| [scan](scan/main.salam)               | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
-| [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
-| [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
-| [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
-| [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
-| [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
-| [login](login/main.salam)             | sign-in and sign-up forms for password managers, and a code field for the code from an SMS     | none                                            |
-| [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
-| [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
-| [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
-| [cast](cast/main.salam)               | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
-| [widget](widget/main.salam)           | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
-| [track](track/main.salam)             | live track on a map with speed, heading and distance                                           | location                                        |
+| App                                       | What it shows                                                                                  | Permissions asked on Android                    |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| [gallery](gallery/main.salam)             | camera app, photo picker, saving photos, grid, share, delete                                   | none                                            |
+| [files](files/main.salam)                 | folders and text files: create, edit, rename, delete                                           | none                                            |
+| [device_info](device_info/main.salam)     | model, system, language, battery, network, clipboard, share, vibration, keeping the screen on  | network state, vibrate                          |
+| [vault](vault/main.salam)                 | fingerprint or face prompt, encrypted storage                                                  | biometric                                       |
+| [permissions](permissions/main.salam)     | asking for permissions, location, notifications, camera                                        | camera, microphone, location, notifications     |
+| [contacts](contacts/main.salam)           | reading and searching the contact list, copy, share                                            | contacts                                        |
+| [bluetooth](bluetooth/main.salam)         | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
+| [recorder](recorder/main.salam)           | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
+| [camera](camera/main.salam)               | live camera frames: back and front camera, frame size and rate, torch, recording an MP4        | camera                                          |
+| [midi](midi/main.salam)                   | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
+| [webview](webview/main.salam)             | a web page inside the app: change its address, loaded and error messages, back button          | none                                            |
+| [player](player/main.salam)               | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
+| [music](music/main.salam)                 | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
+| [gamepad](gamepad/main.salam)             | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
+| [haptics](haptics/main.salam)             | predefined effects, repeated and one-off vibration patterns, what the device supports          | vibrate                                         |
+| [scan](scan/main.salam)                   | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
+| [documents](documents/main.salam)         | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
+| [share](share/main.salam)                 | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
+| [nfc](nfc/main.salam)                     | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
+| [keystore](keystore/main.salam)           | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
+| [transfer](transfer/main.salam)           | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
+| [login](login/main.salam)                 | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
+| [speech](speech/main.salam)               | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
+| [telephony](telephony/main.salam)         | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
+| [pages](pages/main.salam)                 | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
+| [cast](cast/main.salam)                   | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
+| [widget](widget/main.salam)               | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
+| [track](track/main.salam)                 | live track on a map with speed, heading and distance                                           | location                                        |
+| [system_events](system_events/main.salam) | log of sleep, power, heat, memory, display, drive, network and locale events                   | none                                            |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
 ([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a
@@ -81,30 +82,31 @@ Most of the apps also run in a browser from the same source file:
 salam build --platform=web main.salam --output=index.html
 ```
 
-| App         | In a browser                                                                                                     |
-| ----------- | ---------------------------------------------------------------------------------------------------------------- |
-| gallery     | Takes photos with the webcam or picks a file, then saves, shows and deletes them.                                |
-| files       | Works as on a phone, on files kept in the browser.                                                               |
-| device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
-| permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
-| track       | Follows the position the browser gives. A computer usually has no speed or compass.                              |
-| camera      | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
-| scan        | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
-| documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
-| bluetooth   | Scanning opens the browser's device chooser. Needs Web Bluetooth (Chrome, Edge).                                 |
-| nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
-| keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
-| transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
-| login       | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
-| vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
-| contacts    | Does not build. A page cannot read the contact list.                                                             |
-| bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |
-| share       | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
-| telephony   | Opens the dialer and the message app. Everything else needs an Android phone.                                    |
-| pages       | Works with a webcam as on a phone, and the PDF is kept in the page's own storage.                                |
-| cast        | Casting is not available in a browser, and the app says so.                                                      |
+| App           | In a browser                                                                                                     |
+| ------------- | ---------------------------------------------------------------------------------------------------------------- |
+| gallery       | Takes photos with the webcam or picks a file, then saves, shows and deletes them.                                |
+| files         | Works as on a phone, on files kept in the browser.                                                               |
+| device_info   | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
+| permissions   | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
+| track         | Follows the position the browser gives. A computer usually has no speed or compass.                              |
+| camera        | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
+| scan          | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
+| documents     | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
+| bluetooth     | Scanning opens the browser's device chooser. Needs Web Bluetooth (Chrome, Edge).                                 |
+| nfc           | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
+| keystore      | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
+| transfer      | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
+| login         | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
+| vault         | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
+| contacts      | Does not build. A page cannot read the contact list.                                                             |
+| bluetooth     | Does not build. A page cannot scan for Bluetooth devices.                                                        |
+| share         | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
+| telephony     | Opens the dialer and the message app. Everything else needs an Android phone.                                    |
+| pages         | Works with a webcam as on a phone, and the PDF is kept in the page's own storage.                                |
+| cast          | Casting is not available in a browser, and the app says so.                                                      |
+| system_events | Logs what the browser tells: power, heat, displays, network and language.                                        |
 
-The last three stop with error E350, which names the call. To share a program
+`vault`, `contacts` and `bluetooth` stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.
 
 Things that differ in a browser:

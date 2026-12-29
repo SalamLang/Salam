@@ -62,6 +62,8 @@ lead: هرچه موبایل می‌تواند و صفحه وب نمی‌توان
 
 `device.RequestLocation()` یک موقعیت می‌خواهد؛ `device.LocationStatus()` و `device.LastLocation()` پاسخ را می‌خوانند. برای جریان موقعیت `CanWatchLocation`، `WatchLocation`، `StopWatch`، `IsWatching`، `WatchedLocation` و `OnLocation` هستند، و برای قطب‌نما `WatchHeading`، `Heading` و `OnHeading`. `DistanceBetween` و `BearingBetween` روی دو موقعیت حساب می‌کنند، بدون هیچ حسگری.
 
+برای محدوده‌ها، `AddGeofence(id, center, radius)` و `OnGeofence` خبر می‌دهند که موقعیتِ پاییده‌شده کی به یک دایره وارد یا از آن خارج شده است، `IsInsideGeofence` وضعیت یک محدوده را می‌گوید و `RemoveGeofence` و `ClearGeofences` محدوده‌ها را برمی‌دارند. موقعیت فقط وقتی بررسی می‌شود که برنامه در حال اجرا و پاییدن باشد. `CheckGeofences(fix)` موقعیتی را که خودتان می‌دهید بررسی می‌کند، مثلاً پاسخ `LastLocation` یا موقعیتی ساختگی در یک آزمون.
+
 {{example.phone-location}}
 
 ## عکس و دوربین {#photos}

@@ -13,6 +13,7 @@
 
 package iap
 
+import encoding
 import encoding.json
 import google
 import mem
@@ -23,6 +24,7 @@ import time
 const PLAY_API := "https://androidpublisher.googleapis.com"
 const PLAY_SCOPE := "https://www.googleapis.com/auth/androidpublisher"
 const PLAY_REPLY_MAX := 1048576
+const PLAY_NOTICE_MAX := 65536
 
 @en "PlayConfig"
 @fa "پیکربندی گوگل پلی"
@@ -39,6 +41,55 @@ pub struct PlayConfig:
     @en "at"
     @fa "زمان"
     pub at: i64 = 0
+end
+
+@en "PlayNoticeKind"
+@fa "نوع خبر گوگل پلی"
+pub enum PlayNoticeKind:
+    @en "Unknown"
+    @fa "نامعلوم"
+    Unknown
+    @en "Subscription"
+    @fa "اشتراک"
+    Subscription
+    @en "Product"
+    @fa "محصول"
+    Product
+    @en "Voided"
+    @fa "باطل شده"
+    Voided
+    @en "RefundReview"
+    @fa "بررسی بازپرداخت"
+    RefundReview
+    @en "Test"
+    @fa "آزمایش"
+    Test
+end
+
+@en "PlayNotice"
+@fa "خبر گوگل پلی"
+pub struct PlayNotice:
+    @en "kind"
+    @fa "نوع"
+    pub kind: PlayNoticeKind = PlayNoticeKind.Unknown
+    @en "code"
+    @fa "کد"
+    pub code: int = 0
+    @en "token"
+    @fa "توکن خرید"
+    pub token: str = ""
+    @en "product_id"
+    @fa "شناسه محصول"
+    pub product_id: str = ""
+    @en "order_id"
+    @fa "شناسه سفارش"
+    pub order_id: str = ""
+    @en "message_id"
+    @fa "شناسه پیام"
+    pub message_id: str = ""
+    @en "event_ms"
+    @fa "زمان رویداد"
+    pub event_ms: i64 = 0
 end
 
 func _play_path(cfg: PlayConfig, tail: str): str:
@@ -183,6 +234,23 @@ func _play_subscription(doc: str, token: str, cfg: PlayConfig): Purchase throw:
     ret p
 end
 
+func _play_message(body: str): str throw:
+    if body.Len() > PLAY_NOTICE_MAX:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the message is too large")
+    end
+    data := json.Get(json.GetRaw(body, "message"), "data")
+    if data.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the message has no data")
+    end
+    mut text := ""
+    try:
+        text = encoding.Base64Decode(data)
+    catch:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the message data is not base64")
+    end
+    ret text
+end
+
 @en "VerifyProduct"
 @fa "تایید محصول گوگل"
 pub func VerifyProduct(cfg: PlayConfig, product_id: str, token: str): Purchase throw:
@@ -226,4 +294,51 @@ pub func ConsumeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
     try _play_check(cfg, token)
     url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":consume")
     _reply := try _play_call(cfg, "POST", url, "{}")
+end
+
+@en "PlayNotification"
+@fa "اعلان گوگل پلی"
+pub func PlayNotification(cfg: PlayConfig, body: str): PlayNotice throw:
+    doc := try _play_message(body)
+    package_name := json.Get(doc, "packageName")
+    if package_name.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no package name")
+    end
+    if package_name != cfg.package_name:
+        throw _fail(ErrorKind.PermissionDenied, "iap.package", "the notification belongs to another app")
+    end
+    mut n := PlayNotice {
+        message_id = json.Get(json.GetRaw(body, "message"), "messageId"),
+        event_ms = _field_number(doc, "eventTimeMillis")
+    }
+    if json.Has(doc, "subscriptionNotification"):
+        part := json.GetRaw(doc, "subscriptionNotification")
+        n.kind = PlayNoticeKind.Subscription
+        n.code = json.GetInt(part, "notificationType")
+        n.token = json.Get(part, "purchaseToken")
+    else json.Has(doc, "oneTimeProductNotification"):
+        part := json.GetRaw(doc, "oneTimeProductNotification")
+        n.kind = PlayNoticeKind.Product
+        n.code = json.GetInt(part, "notificationType")
+        n.token = json.Get(part, "purchaseToken")
+        n.product_id = json.Get(part, "sku")
+    else json.Has(doc, "voidedPurchaseNotification"):
+        part := json.GetRaw(doc, "voidedPurchaseNotification")
+        n.kind = PlayNoticeKind.Voided
+        n.code = json.GetInt(part, "refundType")
+        n.token = json.Get(part, "purchaseToken")
+        n.order_id = json.Get(part, "orderId")
+    else json.Has(doc, "pendingRefundReviewNotification"):
+        part := json.GetRaw(doc, "pendingRefundReviewNotification")
+        n.kind = PlayNoticeKind.RefundReview
+        n.code = json.GetInt(part, "refundReason")
+        n.token = json.Get(part, "pendingRefundToken")
+        n.order_id = json.Get(part, "orderId")
+    else json.Has(doc, "testNotification"):
+        n.kind = PlayNoticeKind.Test
+    end
+    if n.kind != PlayNoticeKind.Unknown and n.kind != PlayNoticeKind.Test and n.token.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no token")
+    end
+    ret n
 end

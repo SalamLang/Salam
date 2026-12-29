@@ -31,6 +31,7 @@ end
 const _MP_CAP := 131072
 
 const _MP_FIELD_LIMIT := 1048576
+const _MP_PAD_LIMIT := 1024
 
 @en "ContentTypeParam"
 @fa "پارامتر نوع محتوا"
@@ -171,16 +172,29 @@ func _mem_find(hay: void*, hay_len: int, needle: void*, needle_len: int, start: 
     ret -1
 end
 
+func _delimiter_state(hay: void*, hay_len: int, after: int): int:
+    p := hay as u8*
+    if after >= hay_len: ret -1 end
+    if p[after] == (45 as u8):
+        if after + 1 >= hay_len: ret -1 end
+        ret p[after + 1] == (45 as u8) ? 1 : 0
+    end
+    mut i := after
+    until i < hay_len and (p[i] == (32 as u8) or p[i] == (9 as u8)):
+        if i - after >= _MP_PAD_LIMIT: ret 0 end
+        i++
+    end
+    if i >= hay_len: ret -1 end
+    if p[i] != (13 as u8): ret 0 end
+    if i + 1 >= hay_len: ret -1 end
+    ret p[i + 1] == (10 as u8) ? 1 : 0
+end
+
 func _find_delimiter(hay: void*, hay_len: int, needle: void*, needle_len: int, start: int): int:
     mut from := start
     until true:
         at := _mem_find(hay, hay_len, needle, needle_len, from)
-        if at < 0 or at + needle_len + 2 > hay_len:
-            ret at
-        end
-        first := ((hay as i64 + at + needle_len) as i8*)[0]
-        second := ((hay as i64 + at + needle_len + 1) as i8*)[0]
-        if (first == 45 and second == 45) or (first == 13 and second == 10):
+        if at < 0 or _delimiter_state(hay, hay_len, at + needle_len) != 0:
             ret at
         end
         from = at + 1
@@ -500,7 +514,7 @@ pub func ParseMultipart(data: void*, n: int, boundary: str): MultipartParts:
     defer mem.Free(delim as void*)
     needle := "\r\n--" + boundary
     defer mem.Free(needle as void*)
-    mut pos := _mem_find(data, n, dbytes, dlen, 0)
+    mut pos := _find_delimiter(data, n, dbytes, dlen, 0)
     if pos < 0: ret out end
     pos += dlen
 
@@ -579,6 +593,7 @@ end
 @fa "تجزیه چندبخشی از پرونده"
 pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartParts:
     mut out := MultipartParts {}
+    if boundary.Len() > _MP_CAP / 2: ret out end
     fp := compress.FileOpenRead(path)
     if fp == null: ret out end
     defer compress.FileClose(fp)
@@ -606,15 +621,15 @@ pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartPar
         avail := have - pos
         base := (buf as i64 + pos) as void*
         if state == 0:
-            at := _mem_find(base, avail, delim as void*, dlen, 0)
-            if at >= 0:
+            at := _find_delimiter(base, avail, delim as void*, dlen, 0)
+            if at >= 0 and (eof or _delimiter_state(base, avail, at + dlen) == 1):
                 pos += at + dlen
                 state = 1
             else:
                 if eof: done = true
                 else:
-                    keep := dlen - 1
-                    if avail > keep: pos += avail - keep end
+                    skip := at >= 0 ? at : avail - (dlen - 1)
+                    if skip > 0: pos += skip end
                     _mp_refill(fp, buf, pos, have, off, eof)
                 end
             end
@@ -661,7 +676,7 @@ pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartPar
             end
         else:
             at := _find_delimiter(base, avail, needle as void*, nlen, 0)
-            found := at >= 0 and (eof or at + nlen + 2 <= avail)
+            found := at >= 0 and (eof or _delimiter_state(base, avail, at + nlen) == 1)
             mut take := 0
             if at >= 0: take = at
             else:

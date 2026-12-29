@@ -25,6 +25,10 @@ include aiguard "sqlguard.salam"
 include aischema "schema.salam"
 include aiweb "web.salam"
 
+const BILLING := "# Plans and billing\n\nThe list below is read live from the plans table, so you may state its figures directly, in text or a markdown table, without a query. Anything about people (how many subscribe, who paid, how much was earned, who is near a limit) still needs a query.\n\n- Limits are counted per account: chat_* are chat messages sent, api_* are API requests. 5h is a rolling window of the last 5 hours, daily resets at midnight Tehran time, weekly on Saturday. 0 means no limit.\n- parallel is how many answers may run at once. max_input and max_output are token caps, 0 for the normal ones. salam_only = 1 means the plan only helps with the Salam programming language.\n- price is in toman (the gateway charges rial). usd is for display only.\n- A plan lasts `days` days, or `hours` hours when that is above 0; both 0 means it never expires.\n- tiers, when present, lets the buyer choose the number of parallel sessions; each tier has its own price, and `off` is a discount in toman taken from that price.\n- enabled = 0 or retired = 1 means the plan is not for sale.\n- An account without an active subscription is on the free plan. Buying the same plan again adds its days to what is left. An admin can give any plan for free, and discount codes lower the price at checkout.\n- Cloud sandbox memory and disk: free 1 GB, trial 2 GB, plus 3 GB, pro 4 GB, unlimited 5 GB.\n- Users see and buy plans at https://ai.salamlang.ir/plans.\n\n"
+
+const PLAN_SQL := "SELECT id, name, name_en, note_en, price, usd, days, hours, chat_5h, chat_daily, chat_weekly, api_5h, api_daily, api_weekly, parallel, salam_only, max_input, max_output, enabled, retired, tiers FROM plans ORDER BY sort, id"
+
 const MAX_TURNS := 12
 const MAX_TURN_CHARS := 12000
 const ANSWER_MS := 45000
@@ -294,6 +298,33 @@ func close_block(
     end
 end
 
+func plan_facts(): str:
+    db := open_readonly()
+    defer mysql.Close(db)
+    if not prepare(db):
+        ret ""
+    end
+    mut rows := mysql.Query(db, PLAN_SQL)
+    if not mysql.QueryOk(rows):
+        println "admin assistant could not read the plans"
+        ret ""
+    end
+    count := mysql.ColumnCount(rows)
+    mut out := BILLING
+    until mysql.Next(rows):
+        mut fields := Vector {} as Vector<str>
+        repeat count in i:
+            value := mysql.IsNull(rows, i) ? "" : mysql.Text(rows, i)
+            if value.Len() > 0:
+                fields.Push(mysql.ColumnName(rows, i) + "=" + value)
+            end
+        end
+        out += str.Join(fields, "; ") + "\n"
+    end
+    mysql.Finish(rows)
+    ret out
+end
+
 func build(markdown: str): Answer:
     db := open_readonly()
     defer mysql.Close(db)
@@ -374,7 +405,9 @@ func ask(ctx: i64):
     end
     mut turns := Vector {} as Vector<str>
     turns.Push(
-        turn("system", RULES + "\n\n# Database schema\n" + aischema.TEXT)
+        turn(
+            "system", RULES + "\n\n" + plan_facts() + "\n# Database schema\n" + aischema.TEXT
+        )
     )
     if not conversation(http.Body(ctx), turns):
         aiweb.Fail(ctx, 400, "invalid", "پرسش خالی یا بیش از حد بلند است.")

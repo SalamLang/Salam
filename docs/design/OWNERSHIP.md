@@ -628,6 +628,11 @@ Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are
 left alone; blocks nested deeper inside them are handled.
 
+In a statement `match` arm a local can also be assigned or passed to an out
+parameter, like in any other block. A function that returns a local which it
+filled through an out parameter counts as returning new text, so the caller
+frees it.
+
 A condition of an `until` loop that holds such a temporary is moved into the
 body: the loop becomes `until true` and starts with `if not cond: break end`,
 so the hoisting above applies to it and the temporary is freed on every pass,
@@ -995,7 +1000,7 @@ A local qualifies when:
 - it is declared once in the function and is not captured by a lambda;
 - every use only reads it (the read-only rules of the immutable case), or is
   `ret` of it, or is an assignment `x = e` / `x += e` that is a statement of a
-  block (not a match arm). `x += e` needs a `str`, number, `char` or `bool`
+  block (not an arm of a `match` that yields a value). `x += e` needs a `str`, number, `char` or `bool`
   right side, which the rewrite joins as `x + e`;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;

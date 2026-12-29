@@ -40,6 +40,43 @@ func ol_text(a &: at.Ast, e: int): bool:
     ret su_str_lit(a, e) and not su_lit_empty(a, e)
 end
 
+func ol_decl_of(a &: at.Ast, pm &: SuParents, body: int, r: int): int:
+    name := at.At(a, r).name
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    su_collect_kind(a, body, at.AST_CONST_DECL, decls)
+    mut near := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name) and su_in_scope(a, pm, d, r) and
+            (near == 0 or su_in_scope(a, pm, near, d)):
+            near = d
+        end
+    end
+    decls.Free()
+    ret near
+end
+
+// The value an immutable local returned by 'ret' was declared with, or 'r'.
+func ol_local_value(a &: at.Ast, fnid: int, r: int): int:
+    if r == 0 or at.KindOf(a, r) != at.AST_IDENTIFIER:
+        ret r
+    end
+    body := at.At(a, fnid).a
+    mut pm := SuParents {}
+    su_par_build(a, body, 0, pm)
+    decl := ol_decl_of(a, pm, body, r)
+    mut out := r
+    if decl != 0 and not at.At(a, decl).is_mut:
+        mut values := Vector {} as Vector<int>
+        if ol_binds(a, pm, body, body, decl, values) and values.Len() == 1:
+            out = ol_strip(a, values.Get(0))
+        end
+        values.Free()
+    end
+    pm.Free()
+    ret out
+end
+
 func ol_fn_returns(s &: Sema, a &: at.Ast, call: int, line &: u64): int:
     decl := su_call_decl(s, call)
     if decl == 0 or at.KindOf(a, decl) != at.AST_FUNC_DEF or at.At(a, decl).is_extern or
@@ -59,7 +96,7 @@ func ol_fn_returns(s &: Sema, a &: at.Ast, call: int, line &: u64): int:
             other = true
             continue
         end
-        e := ol_strip(a, at.At(a, h).a)
+        e := ol_local_value(a, decl, ol_strip(a, at.At(a, h).a))
         if ol_text(a, e):
             lit = true
             line = ol_lit_line(a, r)
@@ -112,7 +149,37 @@ func ol_value(s &: Sema, a &: at.Ast, e0: int, line &: u64, fname &: str): int:
     ret v
 end
 
-func ol_binds(a &: at.Ast, nid: int, name: str, values &: Vector<int>): bool:
+func ol_arg(s &: Sema, a &: at.Ast, e0: int, line &: u64, fname &: str): int:
+    e := ol_strip(a, e0)
+    if e == 0 or at.KindOf(a, e) != at.AST_TERNARY:
+        ret ol_value(s, a, e, line, fname)
+    end
+    mut xline := 0 as u64
+    mut yline := 0 as u64
+    mut xname := ""
+    mut yname := ""
+    x := ol_arg(s, a, at.At(a, e).b, xline, xname)
+    y := ol_arg(s, a, at.At(a, e).c, yline, yname)
+    // An empty literal arm is usually guarded by the caller.
+    hx := x != OL_OTHER and not su_lit_empty(a, ol_strip(a, at.At(a, e).b))
+    hy := y != OL_OTHER and not su_lit_empty(a, ol_strip(a, at.At(a, e).c))
+    line = hx ? xline : yline
+    fname = hx ? xname : yname
+    if x == OL_LIT and y == OL_LIT:
+        ret OL_LIT
+    end
+    ret hx or hy ? OL_MAYBE : OL_OTHER
+end
+
+func ol_binds(
+    a &: at.Ast,
+    pm &: SuParents,
+    body: int,
+    nid: int,
+    decl: int,
+    values &: Vector<int>
+): bool:
+    name := at.At(a, decl).name
     if nid == 0:
         ret true
     end
@@ -131,7 +198,7 @@ func ol_binds(a &: at.Ast, nid: int, name: str, values &: Vector<int>): bool:
         end
     end
     if k == at.AST_VAR_DECL or k == at.AST_CONST_DECL:
-        if str.Equals(n.name, name):
+        if nid == decl:
             if n.a == 0:
                 ret false
             end
@@ -139,7 +206,8 @@ func ol_binds(a &: at.Ast, nid: int, name: str, values &: Vector<int>): bool:
         end
     else k == at.AST_ASSIGN:
         l := n.a
-        if l != 0 and at.KindOf(a, l) == at.AST_IDENTIFIER and str.Equals(at.At(a, l).name, name):
+        if l != 0 and at.KindOf(a, l) == at.AST_IDENTIFIER and str.Equals(at.At(a, l).name, name) and
+            ol_decl_of(a, pm, body, l) == decl:
             if n.op != tok.TK_ASSIGN:
                 ret false
             end
@@ -150,30 +218,16 @@ func ol_binds(a &: at.Ast, nid: int, name: str, values &: Vector<int>): bool:
         str.Equals(n.name, name):
         ret false
     end
-    if not ol_binds(a, n.a, name, values) or not ol_binds(a, n.b, name, values) or
-        not ol_binds(a, n.c, name, values) or not ol_binds(a, n.d, name, values):
+    if not ol_binds(a, pm, body, n.a, decl, values) or not ol_binds(a, pm, body, n.b, decl, values) or
+        not ol_binds(a, pm, body, n.c, decl, values) or not ol_binds(a, pm, body, n.d, decl, values):
         ret false
     end
     repeat at.ChildCount(a, nid) in i:
-        if not ol_binds(a, at.Child(a, nid, i), name, values):
+        if not ol_binds(a, pm, body, at.Child(a, nid, i), decl, values):
             ret false
         end
     end
     ret true
-end
-
-func ol_is_local(a &: at.Ast, fnid: int, name: str): bool:
-    mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, at.At(a, fnid).a, at.AST_VAR_DECL, decls)
-    su_collect_kind(a, at.At(a, fnid).a, at.AST_CONST_DECL, decls)
-    mut found := false
-    each d in decls:
-        if str.Equals(at.At(a, d).name, name):
-            found = true
-        end
-    end
-    decls.Free()
-    ret found
 end
 
 func ol_freed(s &: Sema, a &: at.Ast, fnid: int, arg: int, line &: u64, fname &: str): int:
@@ -182,18 +236,23 @@ func ol_freed(s &: Sema, a &: at.Ast, fnid: int, arg: int, line &: u64, fname &:
         ret OL_OTHER
     end
     if at.KindOf(a, e) != at.AST_IDENTIFIER:
-        ret ol_value(s, a, e, line, fname)
+        ret ol_arg(s, a, e, line, fname)
     end
     name := at.At(a, e).name
+    body := at.At(a, fnid).a
+    mut pm := SuParents {}
+    su_par_build(a, body, 0, pm)
+    decl := ol_decl_of(a, pm, body, e)
     mut values := Vector {} as Vector<int>
-    mut ok := ol_is_local(a, fnid, name)
+    mut ok := decl != 0
     repeat at.ChildCount(a, fnid) in i:
         c := at.Child(a, fnid, i)
         if c != 0 and str.Equals(at.At(a, c).name, name):
             ok = false
         end
     end
-    ok = ok and ol_binds(a, at.At(a, fnid).a, name, values)
+    ok = ok and ol_binds(a, pm, body, body, decl, values)
+    pm.Free()
     mut lits := 0
     mut maybe := false
     mut maybe_line := 0 as u64
@@ -238,7 +297,18 @@ func ol_report(s &: Sema, a &: at.Ast, nid: int, kind: int, line: u64, fname: st
     end
     help := i18.Tr("free only strings built at run time; to return a literal from a function whose result is freed, return a copy of it")
     saved_file := sema_use_decl_file(s, a, nid)
-    if kind == OL_MAYBE:
+    if kind == OL_MAYBE and str.Len(fname) == 0:
+        swarn_help(
+            s,
+            OL_CODE,
+            span_of(a, nid),
+            co.Format1(
+                i18.Tr("this can free a string literal (line %u), which crashes at run time"),
+                co.ArgUint(line)
+            ),
+            help
+        )
+    else kind == OL_MAYBE:
         swarn_help(
             s,
             OL_CODE,
@@ -272,12 +342,12 @@ func ol_read_only(key: str): bool:
 end
 
 func ol_scan_container(
-    s &: Sema,
     a &: at.Ast,
     nid: int,
     name: str,
-    lit_line &: u64,
+    pushes &: Vector<int>,
     all &: Vector<int>,
+    resets &: Vector<int>,
     bad &: bool
 ):
     if nid == 0 or bad:
@@ -295,35 +365,110 @@ func ol_scan_container(
             str.Equals(at.At(a, recv).name, name):
             mn := at.At(a, n.a).name
             key := su_method_key(mn)
-            argc := at.ChildCount(a, nid)
             if su_is_free_name(mn):
-                if not str.Equals(key, "free"):
+                if str.Equals(key, "free"):
+                    resets.Push(nid)
+                else:
                     all.Push(nid)
                 end
             else str.Equals(key, "push") or str.Equals(key, "insert") or str.Equals(key, "put"):
-                repeat argc in i:
-                    e := ol_strip(a, at.Child(a, nid, i))
-                    if lit_line == (0 as u64) and e != 0 and su_str_lit(a, e) and not at.WasJoined(a, e):
-                        lit_line = ol_lit_line(a, e)
-                    end
-                end
+                pushes.Push(nid)
             else not ol_read_only(key):
                 bad = true
                 ret
             end
-            repeat argc in j:
-                ol_scan_container(s, a, at.Child(a, nid, j), name, lit_line, all, bad)
+            repeat at.ChildCount(a, nid) in j:
+                ol_scan_container(a, at.Child(a, nid, j), name, pushes, all, resets, bad)
             end
             ret
         end
     end
-    ol_scan_container(s, a, n.a, name, lit_line, all, bad)
-    ol_scan_container(s, a, n.b, name, lit_line, all, bad)
-    ol_scan_container(s, a, n.c, name, lit_line, all, bad)
-    ol_scan_container(s, a, n.d, name, lit_line, all, bad)
+    ol_scan_container(a, n.a, name, pushes, all, resets, bad)
+    ol_scan_container(a, n.b, name, pushes, all, resets, bad)
+    ol_scan_container(a, n.c, name, pushes, all, resets, bad)
+    ol_scan_container(a, n.d, name, pushes, all, resets, bad)
     repeat at.ChildCount(a, nid) in ci:
-        ol_scan_container(s, a, at.Child(a, nid, ci), name, lit_line, all, bad)
+        ol_scan_container(a, at.Child(a, nid, ci), name, pushes, all, resets, bad)
     end
+end
+
+func ol_literal(a &: at.Ast, nid: int): bool:
+    e := ol_strip(a, nid)
+    ret e != 0 and su_str_lit(a, e) and not at.WasJoined(a, e)
+end
+
+func ol_other_key(a &: at.Ast, x: int, y: int): bool:
+    k := ol_strip(a, at.Child(a, x, 0))
+    j := ol_strip(a, at.Child(a, y, 0))
+    ret su_str_lit(a, k) and su_str_lit(a, j) and not str.Equals(at.At(a, k).value_str, at.At(a, j).value_str)
+end
+
+// The line of a literal that the call 'push' leaves in the container, or 0.
+// A map keeps a key for good, but a later 'Put' can replace its value.
+func ol_kept_line(a &: at.Ast, push: int, pushes &: Vector<int>, is_map: bool): u64:
+    repeat at.ChildCount(a, push) in i:
+        arg := at.Child(a, push, i)
+        if not ol_literal(a, arg):
+            continue
+        end
+        mut replaced := false
+        if is_map and i == 1:
+            each p in pushes:
+                if p != push and at.ChildCount(a, p) == 2 and at.At(a, p).begin_line >= at.At(a, push).begin_line and
+                    not ol_literal(a, at.Child(a, p, 1)) and not ol_other_key(a, push, p):
+                    replaced = true
+                end
+            end
+        end
+        if not replaced:
+            ret ol_lit_line(a, ol_strip(a, arg))
+        end
+    end
+    ret 0
+end
+
+func ol_inside(pm &: SuParents, outer: int, inner: int): bool:
+    mut cur := inner
+    until cur != 0 and cur != outer:
+        cur = su_parent(pm, cur)
+    end
+    ret cur != 0
+end
+
+// Whether the two calls sit in different arms of one branch.
+func ol_apart(a &: at.Ast, pm &: SuParents, x: int, y: int): bool:
+    mut cur := x
+    until cur != 0 and not ol_inside(pm, cur, y):
+        cur = su_parent(pm, cur)
+    end
+    if cur == 0:
+        ret false
+    end
+    k := at.KindOf(a, cur)
+    ret k == at.AST_IF or k == at.AST_SWITCH or k == at.AST_MATCH
+end
+
+func ol_reaches(a &: at.Ast, pm &: SuParents, push: int, free: int, resets &: Vector<int>): bool:
+    first := at.At(a, push).begin_line
+    last := at.At(a, free).begin_line
+    mut later := last >= first
+    mut cur := free
+    until cur != 0:
+        if at.KindOf(a, cur) == at.AST_DEFER and ol_inside(pm, su_parent(pm, cur), push):
+            later = true
+        end
+        cur = su_parent(pm, cur)
+    end
+    if not later or ol_apart(a, pm, push, free):
+        ret false
+    end
+    each r in resets:
+        line := at.At(a, r).begin_line
+        if line >= first and line <= last:
+            ret false
+        end
+    end
+    ret true
 end
 
 func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
@@ -340,8 +485,9 @@ func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
     if at.KindOf(a, e) != at.AST_STRUCT_LIT or not sf_empty_lit(a, e):
         ret
     end
+    body := at.At(a, fnid).a
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, at.At(a, fnid).a, at.AST_VAR_DECL, decls)
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
     mut same := 0
     each d in decls:
         if str.Equals(at.At(a, d).name, name):
@@ -352,18 +498,38 @@ func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
     if same != 1:
         ret
     end
-    mut line := 0 as u64
+    mut pushes := Vector {} as Vector<int>
     mut all := Vector {} as Vector<int>
+    mut resets := Vector {} as Vector<int>
     mut bad := false
-    ol_scan_container(s, a, at.At(a, fnid).a, name, line, all, bad)
-    if not bad and line != (0 as u64):
-        each c in all:
-            if at.At(a, c).begin_line >= (line as u32):
-                ol_report(s, a, c, OL_LIT, line, "")
+    ol_scan_container(a, body, name, pushes, all, resets, bad)
+    if not bad and pushes.Len() > 0 and all.Len() > 0:
+        mut pm := SuParents {}
+        su_par_build(a, body, 0, pm)
+        // A use outside the block of the declaration names a global.
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, body, name, refs)
+        each r in refs:
+            if not su_in_scope(a, pm, decl, r):
+                bad = true
             end
         end
+        refs.Free()
+        is_map := ow_is_map(ts)
+        each c in all:
+            each p in pushes:
+                line := ol_kept_line(a, p, pushes, is_map)
+                if not bad and line != (0 as u64) and ol_reaches(a, pm, p, c, resets):
+                    ol_report(s, a, c, OL_LIT, line, "")
+                    break
+                end
+            end
+        end
+        pm.Free()
     end
+    pushes.Free()
     all.Free()
+    resets.Free()
 end
 
 func ol_calls(s &: Sema, a &: at.Ast, fnid: int):
@@ -384,7 +550,7 @@ func ol_calls(s &: Sema, a &: at.Ast, fnid: int):
             mut line := 0 as u64
             mut fname := ""
             kind := ol_freed(s, a, fnid, arg, line, fname)
-            if kind == OL_LIT or (kind == OL_MAYBE and is_free):
+            if kind != OL_OTHER:
                 ol_report(s, a, c, kind, line, fname)
             end
         end

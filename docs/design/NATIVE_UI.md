@@ -53,7 +53,8 @@ each `tests/<lang>/ui/X.salam` with `--ui=native` and runs it with `X.script`.
 
 One program handles files the same way everywhere: a `change` handler of an
 `input: type = "file"`, a `drop` handler or a `paste` handler calls
-`files.EventFiles()` of `device.files`.
+`files.EventFiles()` of `device.files`, and `upload.Send` of `device.upload`
+sends them to a server. `examples/upload` has a page and its server.
 
 |              | choose             | drop from the system    | paste a file |
 | ------------ | ------------------ | ----------------------- | ------------ |

@@ -130,7 +130,9 @@ func ao_throw_elems(s &: Sema, a &: at.Ast, fi: int, depth: int): bool:
         else:
             call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
             bad = call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call) or
-                not ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), depth + 1)
+                not ao_throw_elems(
+                    s, a, su_fn_idx(s, su_call_decl(s, call)), depth + 1
+                )
             io_place(s, fi)
         end
         if bad:
@@ -166,12 +168,16 @@ func ao_field_texts(
         mut ok := false
         if at.KindOf(a, e) == at.AST_IDENTIFIER:
             mut lits := Vector {} as Vector<int>
-            ok = su_elem_local(s, a, pm, body, at.At(a, e).name, lits, lit) and lits.Len() == 0
+            ok = su_elem_local(
+                s, a, pm, body, at.At(a, e).name, lits, lit
+            ) and lits.Len() == 0
             lits.Free()
         else:
             call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
-            ok = call != 0 and at.KindOf(a, call) == at.AST_CALL and not sf_server_call(s, a, call) and
-                ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), 1)
+            ok = call != 0 and at.KindOf(a, call) == at.AST_CALL and
+                not sf_server_call(s, a, call) and ao_throw_elems(
+                    s, a, su_fn_idx(s, su_call_decl(s, call)), 1
+                )
             io_place(s, fi)
         end
         if not ok:
@@ -181,8 +187,57 @@ func ao_field_texts(
     ret true
 end
 
+// A local struct may be filled first and returned later, as long as nothing
+// reaches its lists between the two.
+func ao_text_holder(
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int
+): int:
+    v := ow_strip_cast(a, e)
+    if at.KindOf(a, v) != at.AST_IDENTIFIER:
+        ret at.KindOf(a, v) == at.AST_STRUCT_LIT ? v : 0
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, v).name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
+    decls.Free()
+    if found != 1 or su_parent(pm, decl) != body or at.At(a, decl).a == 0:
+        ret 0
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, v).name, refs)
+    mut ok := true
+    repeat refs.Len() in k:
+        r := refs.Get(k)
+        up := su_parent(pm, r)
+        if up == 0 or su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
+            ok = false
+            break
+        end
+        if at.KindOf(a, up) == at.AST_RETURN or su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r):
+            continue
+        end
+        if at.KindOf(a, up) != at.AST_MEMBER or at.At(a, up).a != r or ao_method_on(a, pm, r) or
+            ao_container(a, up):
+            ok = false
+            break
+        end
+        t := type_undistinct(s, at.At(a, up).sema_type)
+        if t >= 0 and ao_deep_lists(s, t, 0):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    if not ok:
+        ret 0
+    end
+    lit := ow_strip_cast(a, at.At(a, decl).a)
+    ret at.KindOf(a, lit) == at.AST_STRUCT_LIT ? lit : 0
+end
+
 // FreeAll on a text list field is only sound when every return builds the struct
-// in place, so nothing can put a borrowed text into the field afterwards.
+// in place or in an untouched local, so no borrowed text can get into the field.
 func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
     fi := su_fn_idx(s, su_call_decl(s, call))
     if fi < 0 or pkg_in_stdlib(s.own_file.Get(fi)):
@@ -216,9 +271,8 @@ func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
                 continue
             end
         end
-        lit := e == 0 ? 0 : ow_strip_cast(a, e)
-        if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT or
-            not ao_field_texts(s, a, pm, fi, body, lit):
+        lit := e == 0 ? 0 : ao_text_holder(s, a, pm, body, e)
+        if lit == 0 or not ao_field_texts(s, a, pm, fi, body, lit):
             bad = true
             break
         end
@@ -324,8 +378,9 @@ func ao_lit_local(
             continue
         end
         if relax and up != 0 and at.KindOf(a, up) == at.AST_FIELD_INIT and at.At(a, up).a == r and
-            at.KindOf(a, su_parent(pm, up)) == at.AST_STRUCT_LIT and
-            ow_is_vec(at.At(a, r).type_str):
+            at.KindOf(
+                a, su_parent(pm, up)
+            ) == at.AST_STRUCT_LIT and ow_is_vec(at.At(a, r).type_str):
             others.Push(su_parent(pm, up))
             continue
         end
@@ -342,8 +397,9 @@ func ao_lit_local(
             break
         end
         if up != 0 and at.KindOf(a, up) == at.AST_ASSIGN and at.At(a, up).a == r:
-            if at.At(a, up).op != tok.TK_ASSIGN or
-                not su_fresh_expr(s, a, pm, body, at.At(a, up).b, depth + 1):
+            if at.At(a, up).op != tok.TK_ASSIGN or not su_fresh_expr(
+                s, a, pm, body, at.At(a, up).b, depth + 1
+            ):
                 ok = false
                 break
             end
@@ -365,7 +421,9 @@ func ao_cf_lit(
     end
     mut taken := Vector {} as Vector<str>
     mut no_others := Vector {} as Vector<int>
-    repeat at.ChildCount(a, e) in i:
+    repeat at.ChildCount(
+        a, e
+    ) in i:
         f := at.Child(a, e, i)
         if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
             continue
@@ -375,8 +433,9 @@ func ao_cf_lit(
             continue
         end
         if not su_fresh_expr(s, a, pm, body, v, depth + 1) and not (
-            at.KindOf(a, v) == at.AST_IDENTIFIER and
-            ao_lit_local(s, a, pm, body, at.At(a, v).name, e, depth, no_others, false)
+            at.KindOf(a, v) == at.AST_IDENTIFIER and ao_lit_local(
+                s, a, pm, body, at.At(a, v).name, e, depth, no_others, false
+            )
         ):
             taken.Free()
             no_others.Free()
@@ -455,7 +514,9 @@ func ao_this_fn(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int): 
         r := refs.Get(j)
         up := su_parent(pm, r)
         if su_in_lambda(a, pm, r) or up == 0 or at.KindOf(a, up) != at.AST_MEMBER or
-            at.At(a, up).a != r or ao_method_on(a, pm, r) or not ao_member_safe(s, a, pm, body, up, 0):
+            at.At(a, up).a != r or ao_method_on(a, pm, r) or not ao_member_safe(
+                s, a, pm, body, up, 0
+            ):
             ok = false
             break
         end
@@ -629,8 +690,9 @@ func ao_owned_lists(
             continue
         end
         local := at.KindOf(a, v) == at.AST_IDENTIFIER
-        if not su_fresh_expr(s, a, pm, body, v, 1) and
-            not (local and ao_lit_local(s, a, pm, body, at.At(a, v).name, lit, 0, others, true)):
+        if not su_fresh_expr(
+            s, a, pm, body, v, 1
+        ) and not (local and ao_lit_local(s, a, pm, body, at.At(a, v).name, lit, 0, others, true)):
             mine.Free()
             ret false
         end
@@ -701,8 +763,9 @@ func ao_sole_lit(
     found := decls.Len()
     decl := found > 0 ? decls.Get(found - 1) : 0
     decls.Free()
-    if found != 1 or su_parent(pm, decl) != body or not su_in_scope(a, pm, decl, v) or
-        at.At(a, decl).a == 0:
+    if found != 1 or su_parent(pm, decl) != body or not su_in_scope(
+        a, pm, decl, v
+    ) or at.At(a, decl).a == 0:
         ret 0
     end
     mut refs := Vector {} as Vector<int>
@@ -719,7 +782,9 @@ func ao_sole_lit(
         end
         up := su_parent(pm, r)
         if up == 0 or at.KindOf(a, up) != at.AST_MEMBER or at.At(a, up).a != r or
-            ao_method_on(a, pm, r) or not ao_member_safe(s, a, pm, body, up, 0):
+            ao_method_on(a, pm, r) or not ao_member_safe(
+                s, a, pm, body, up, 0
+            ):
             ok = false
             break
         end
@@ -793,7 +858,9 @@ func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int): 
     mut taken := Vector {} as Vector<str>
     mut inner := Vector {} as Vector<int>
     mut others := Vector {} as Vector<int>
-    mut ok := ao_deep_lit(s, a, pm, body, lit, taken, inner, others, 0)
+    mut ok := ao_deep_lit(
+        s, a, pm, body, lit, taken, inner, others, 0
+    )
     ok = ok and inner.Len() > 0
     each o in others:
         if o != lit and not ao_has_int(inner, o):

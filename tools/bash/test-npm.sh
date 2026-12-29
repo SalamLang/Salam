@@ -28,7 +28,7 @@ for way in default c vm js; do
     case "$way" in
     default) "$salam" run main.salam --log-level=error >"$way.txt" 2>&1 ;;
     js) "$salam" build main.salam --platform=js --output=main.js --log-level=error >"$way.txt" 2>&1 && node main.js >"$way.txt" 2>&1 ;;
-    *) "$salam" run main.salam --backend="$way" --log-level=error >"$way.txt" 2>&1 ;;
+    *) "$salam" run main.salam --backend="$way" ${SALAM_TEST_CC:+"--cc=$SALAM_TEST_CC"} --log-level=error >"$way.txt" 2>&1 ;;
     esac
     status=$?
     if [ "$status" != 0 ]; then

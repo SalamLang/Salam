@@ -538,6 +538,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The LLVM backend (`--backend=llvm` and the default of release builds) could write a struct type after the first function that uses it, so LLVM rejected the module with "base element of getelementptr must be sized". It happened when one package declared a function in `extern:` and another package defined it in `export:`. All type definitions are now written before the first global, declaration or function. Fixes #7000.
 - Web pages write an animation with `easing = spring(...)` as a `linear()` curve. The browser dropped the whole `animation` declaration before, because CSS has no `spring()`. A spring with no stiffness is now reported as an invalid value.
 - The Persian chat test project wrote invalid UTF-8: the avatar initial took the first byte of a name instead of the first character.
 - `tools/salam/gen-style-table.salam` reproduces the committed style tables again; it dropped the alternative Persian spellings and the `open` state, and the build failed after running it.

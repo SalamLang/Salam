@@ -689,8 +689,10 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   dependencies = ["com.google.android.play:review:2.0.2"]
   ```
 
-  `launcher.HasReview` is false without it and on every other platform. Play
-  decides whether the dialog appears, and does not say if it did.
+  On iOS the same call shows the StoreKit prompt and needs no setup. Android
+  apps without the library and every other platform have `launcher.HasReview`
+  false. The store decides whether the dialog appears, and does not say if it
+  did.
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).

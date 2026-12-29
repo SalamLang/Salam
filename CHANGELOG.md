@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Warning `W379` reports a `HashMap`, `Set`, `Counter` or `OrderedMap` that still holds a `str` key whose storage was freed. The containers keep the pointer and do not copy the text (#6897).
+- `device.camera` on Linux reads webcams that only send MJPEG, which were left out before. Tried with a stand-in V4L2 device, not with a real webcam. Part of #5649.
+- `net.iap` reads Google Play real-time developer notifications on the server: `PlayNotification(cfg, body)` (`اعلان گوگل پلی`) decodes the Pub/Sub push body and returns the kind of event, its code, the purchase token and the product or order id, and refuses another app's package. The body is not authenticated, so check a purchase token with `VerifyProduct` or `VerifySubscription` before changing what a user owns (a refund review carries a pending refund token instead). Tested with messages written after Google's documented format, not with a real Play account. Part of #5676.
 - `device.mediasession` has call controls: the commands `HangUp`, `ToggleMicrophone` and `ToggleCamera` (`قطع تماس`, `تغییر میکروفون`, `تغییر دوربین`), and `SetCallDevices(microphone, camera)` (`گذاشتن وسیله های تماس`) with `MicrophoneOn` and `CameraOn`. In a browser that supports them these are the hang up and mute buttons of the picture in picture window. Android, iOS and Linux do not show them yet. Part of #5675.
 - `device.sensor` has `Magnetometer` and `Light` on the web, through the Generic Sensor API where the browser has it (Chromium with the extra sensor classes flag). Checked in headless Chromium with its virtual sensors, not on a phone. Part of #5654.
 - A new package `gpu` (`پردازنده گرافیکی`) runs compute shaders on the graphics processor through OpenGL ES 3.1 on Linux and Android: `Open`, buffers of `f32`, GLSL ES 3.10 pipelines and `Run`. Elsewhere `Supported` is false. Checked on Linux with Mesa's software device; not run on a real graphics card or on Android. No drawing, canvas or GPU presentation yet. Part of #5670.
@@ -556,6 +559,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- JPEG pictures without Huffman tables, as MJPEG cameras send them, are decoded with the standard tables instead of being refused.
+- On 32 bit targets the native backend read the pointer size as 8 in `os.dbus`, `net.sane` and the Linux hardware packages, so D-Bus connections that pass no descriptors failed to open. Part of #5949.
 - In an API project without a database, a handler that keeps its output struct in a local first (`mut out := Tags { names = names }`, then `ret out`) now frees the texts of its `Vector<str>` fields after the answer is sent, not only the lists. Using a list or a method of that local before the `ret` keeps the texts as before. Part of #5873.
 - The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
 - A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.

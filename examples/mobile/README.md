@@ -118,6 +118,15 @@ Things that differ in a browser:
 - `os.Open` and the `File` type are not available. Use the whole-file calls such
   as `fs.ReadText`, `fs.WriteText` and `fs.ReadAllBytes`.
 
+## Sign in with GitHub
+
+`signin` opens GitHub in the system sign-in session (`device.authsession` with
+`net.oauth`) and checks the redirect that comes back, on Android, iOS and the
+desktop. Make an OAuth app on GitHub with the callback `salam-signin://callback`
+for phones or `http://127.0.0.1/callback` for the desktop, and type its client
+ID. The app stops at the code: GitHub wants the client secret to exchange it, so
+that step belongs on your server. It has not been run against GitHub.
+
 ## Good to know
 
 - The file manager works inside the app's own folders (data, documents and

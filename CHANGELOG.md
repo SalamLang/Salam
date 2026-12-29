@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.camera` on Linux reads webcams that only send MJPEG, which were left out before. Tried with a stand-in V4L2 device, not with a real webcam. Part of #5649.
 - `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.
 - Pen strokes have a predicted point: `ui.PredictedCount` and `ui.PredictedPoint` (`شمار نقطه های پیش بینی شده`, `نقطه پیش بینی شده`), and the same pair in `gui.window`, give where a drawing pen is expected to be next, to shorten the visible lag of ink. In a browser these are its own predicted events; elsewhere it is one point continued in a straight line from the last two. Checked with made-up pen events, not with a real pen. Part of #5692.
 - `launcher.RequestReview` also works on iOS, where it shows the StoreKit review prompt; `HasReview` is true there. StoreKit is loaded when first used, so no project setting is needed. Built for iOS in CI, not tried on a device. Part of #5673.
@@ -551,6 +552,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- JPEG pictures without Huffman tables, as MJPEG cameras send them, are decoded with the standard tables instead of being refused.
 - The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
 - A `str` local can be assigned or passed to an out parameter inside an arm of a statement `match`; before, this was rejected with E345 or leaked the text. A function that returns a local which it filled through an out parameter no longer leaks it.
 - Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).

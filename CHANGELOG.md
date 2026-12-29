@@ -559,6 +559,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam format` moves a whole `export:` block above the first `pub func`, as error E088 says it does (#6992).
 - An `export:` function in an included package is emitted even when no Salam code refers to it. It was silently dropped by the native and LLVM backends (#6991).
 - A freestanding `--backend=llvm` build is linked with `ld.lld`, or the built-in linker when there is none, and never with the host linker. On macOS this printed linker errors for a program that built correctly (#6989).
 - The LLVM and native backends rejected an `export:` function with the name of a function the standard packages declare (`free`, `write`, `raise`, ...) when it used a global or constant of its own file, with "unknown identifier". Such a function is now generated after those globals. Fixes #7002.

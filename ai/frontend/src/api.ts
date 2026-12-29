@@ -704,7 +704,12 @@ export type AssistantQuery = {
   error?: string;
 };
 
-export type AssistantPart = { type: "text"; text: string } | AssistantQuery;
+export type AssistantPart =
+  | { type: "text"; text: string }
+  | { type: "suggest"; items: string[] }
+  | AssistantQuery;
+
+export type AssistantSql = { view: string; title: string; sql: string };
 
 export type AdminSummary = {
   users: number;
@@ -1728,6 +1733,10 @@ export const api = {
       "/admin/assistant",
       { messages },
     ),
+  adminAssistantRun: (queries: AssistantSql[]) =>
+    call<{ parts: AssistantQuery[] }>("POST", "/admin/assistant/run", {
+      queries,
+    }),
   adminSummary: () => call<AdminSummary>("GET", "/admin/summary"),
   adminUsers: (q: string, offset: number) =>
     call<{

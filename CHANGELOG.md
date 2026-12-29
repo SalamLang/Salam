@@ -540,6 +540,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).
 - A Linux program that uses `device.speech` builds with the C backend again: its declarations of `connect`, `send` and `recv` disagreed with those of `os.dbus`, so the C compiler refused the output. Part of #5669.
 - From review: ONNX `Conv` with dilations refuses a kernel that would be too large and no longer gives NaN for an infinite input, a dilated or `ceil_mode` `MaxPool` keeps `-inf`, an import or include that fails no longer brings the unused `mut` error E069, and `net.webrtc.peer` `ReadVideo` no longer copies the whole queue on every call.
 - From review: a native file input whose `accept` holds a word that is not a type opens the chooser for every file instead of saying there is no picker, the chooser no longer leaks the picked texts, and a strongly tilted element no longer makes a damage box too large for an integer.

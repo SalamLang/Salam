@@ -174922,6 +174922,214 @@ _change_set = true
 _listen()
 end
 package usb
+const _size_max := 1048576
+const _control_max := 4096
+@en "TransferStatus"
+@fa "نتیجه انتقال"
+pub enum TransferStatus:
+@en "Ok"
+@fa "موفق"
+Ok, @en "NotOpen"
+@fa "باز نیست"
+NotOpen, @en "Unsupported"
+@fa "پشتیبانی نشده"
+Unsupported, @en "NotFound"
+@fa "پیدا نشد"
+NotFound, @en "Denied"
+@fa "اجازه داده نشد"
+Denied, @en "Busy"
+@fa "مشغول"
+Busy, @en "Gone"
+@fa "جدا شده"
+Gone, @en "TimedOut"
+@fa "زمان تمام شد"
+TimedOut, @en "Stalled"
+@fa "گیر کرده"
+Stalled, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Connection"
+@fa "اتصال"
+pub struct Connection:
+fd: int = -1
+claimed: int = 0
+detached: int = 0
+last: TransferStatus = TransferStatus.NotOpen
+@en "IsOpen"
+@fa "باز است"
+pub func IsOpen(): bool:
+ret this.fd >= 0
+end
+@en "Status"
+@fa "وضعیت"
+pub func Status(): TransferStatus:
+ret this.last
+end
+func _ready(): bool:
+if this.fd < 0:
+this.last = TransferStatus.NotOpen
+ret false
+end
+ret true
+end
+func _done(result: int): bool:
+this.last = _status_of(result < 0 ? -result : 0)
+ret result >= 0
+end
+func _refuse(): bool:
+this.last = TransferStatus.Failed
+ret false
+end
+@en "Claim"
+@fa "گرفتن رابط"
+pub func Claim(number: int, detach: bool = true): bool:
+if not this._ready():
+ret false
+end
+if number < 0 or number > 30:
+ret this._refuse()
+end
+if not this._done(_os_claim(this.fd, number, detach)):
+ret false
+end
+this.claimed |= (1 << number)
+if detach:
+this.detached |= (1 << number)
+end
+ret true
+end
+@en "Release"
+@fa "رها کردن رابط"
+pub func Release(number: int): bool:
+if not this._ready():
+ret false
+end
+if number < 0 or number > 30 or (this.claimed & (1 << number)) == 0:
+ret this._refuse()
+end
+mut good := this._done(_os_release(this.fd, number))
+if good and (this.detached & (1 << number)) != 0:
+good = this._done(_os_attach(this.fd, number))
+end
+this.claimed &= ~(1 << number)
+this.detached &= ~(1 << number)
+ret good
+end
+@en "SetAlternate"
+@fa "گزینش حالت رابط"
+pub func SetAlternate(number: int, alternate: int): bool:
+if not this._ready():
+ret false
+end
+ret this._done(_os_alternate(this.fd, number, alternate))
+end
+@en "ControlIn"
+@fa "دریافت کنترلی"
+pub func ControlIn(kind: int, request: int, value: int, index: int, size: int, timeout: int = 1000): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+if not this._ready():
+ret out
+end
+if (kind & 0x80) == 0 or size < 0 or size > _control_max or timeout < 0:
+_no := this._refuse()
+ret out
+end
+_good := this._done(_os_control(this.fd, kind, request, value, index, out, size, timeout))
+ret out
+end
+@en "ControlOut"
+@fa "فرستادن کنترلی"
+pub func ControlOut(kind: int, request: int, value: int, index: int, data: Vector<u8>, timeout: int = 1000): bool:
+if not this._ready():
+ret false
+end
+if (kind & 0x80) != 0 or data.Len() > _control_max or timeout < 0:
+ret this._refuse()
+end
+mut bytes := data.Copy()
+good := this._done(_os_control(this.fd, kind, request, value, index, bytes, data.Len(), timeout))
+bytes.Free()
+ret good
+end
+@en "Read"
+@fa "خواندن"
+pub func Read(endpoint: int, size: int, timeout: int = 1000): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+if not this._ready():
+ret out
+end
+if (endpoint & 0x80) == 0 or size < 0 or size > _size_max or timeout < 0:
+_no := this._refuse()
+ret out
+end
+_good := this._done(_os_bulk(this.fd, endpoint, out, size, timeout))
+ret out
+end
+@en "Write"
+@fa "نوشتن"
+pub func Write(endpoint: int, data: Vector<u8>, timeout: int = 1000): int:
+if not this._ready():
+ret -1
+end
+if (endpoint & 0x80) != 0 or data.Len() > _size_max or timeout < 0:
+_no := this._refuse()
+ret -1
+end
+mut bytes := data.Copy()
+sent := _os_bulk(this.fd, endpoint, bytes, data.Len(), timeout)
+bytes.Free()
+ret this._done(sent) ? sent : -1
+end
+@en "ClearHalt"
+@fa "رفع گیر"
+pub func ClearHalt(endpoint: int): bool:
+if not this._ready():
+ret false
+end
+ret this._done(_os_clear(this.fd, endpoint))
+end
+@en "Close"
+@fa "بستن"
+pub func Close():
+if this.fd < 0:
+ret
+end
+repeat 31 in number:
+if (this.claimed & (1 << number)) != 0:
+_good := this.Release(number)
+end
+end
+_os_close(this.fd)
+this.fd = -1
+this.last = TransferStatus.NotOpen
+end
+end
+func _status_of(code: int): TransferStatus:
+ret match code:
+0: TransferStatus.Ok end
+1: TransferStatus.Denied end
+2: TransferStatus.NotFound end
+13: TransferStatus.Denied end
+16: TransferStatus.Busy end
+19: TransferStatus.Gone end
+32: TransferStatus.Stalled end
+108: TransferStatus.Gone end
+110: TransferStatus.TimedOut end
+else: TransferStatus.Failed end
+end
+end
+@en "Open"
+@fa "باز کردن"
+pub func Open(found: Device): Connection:
+fd := _os_open(found.bus, found.address)
+if fd < 0:
+status := _os_supported() ? _status_of(-fd) : TransferStatus.Unsupported
+ret Connection { last = status }
+end
+ret Connection { fd = fd, last = TransferStatus.Ok }
+end
+package usb
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 import env
 import gui.device
@@ -175120,6 +175328,166 @@ ret cell as str
 end
 end
 package usb
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import env
+import mem
+import str
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+extern:
+func ioctl(fd: int, req: usize, ...): int
+func __errno_location(): void*
+end
+if SALAM_ARCH_X64 or SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64:
+const _data_at := 16
+const _transfer_size := 24
+const _control_data_at := 16
+const _ioctl_size := 16
+const _control_code := 0xc0185500
+const _bulk_code := 0xc0185502
+const _driver_code := 0xc0105512
+else:
+const _data_at := 12
+const _transfer_size := 16
+const _control_data_at := 12
+const _ioctl_size := 12
+const _control_code := 0xc0105500
+const _bulk_code := 0xc0105502
+const _driver_code := 0xc00c5512
+end
+const _alternate_code := 0x80085504
+const _claim_code := 0x8004550f
+const _release_code := 0x80045510
+const _halt_code := 0x80045515
+const _attach_code := 0x5517
+const _take_code := 0x8108551b
+const _take_size := 264
+func _errno(): int:
+ret (__errno_location() as int*)[0]
+end
+func _at(base: u8*, offset: int): void*:
+ret ((base as i64) + (offset as i64)) as void*
+end
+func _word_at(base: u8*, offset: int, value: int):
+(_at(base, offset) as u32*)[0] = value as u32
+end
+func _pointer_at(base: u8*, offset: int, value: void*):
+(_at(base, offset) as void**)[0] = value
+end
+func _ask(fd: int, code: i64, arg: void*): int:
+got := ioctl(fd, code as usize, arg)
+if got < 0:
+why := _errno()
+ret why > 0 ? -why : -5
+end
+ret got
+end
+func _number_ask(fd: int, code: i64, value: int): int:
+cell := mem.AllocateZeroed(4 as u64) as u8*
+_word_at(cell, 0, value)
+got := _ask(fd, code, cell as void*)
+mem.Free(cell as void*)
+ret got
+end
+func _three(n: int): str:
+text := str.FromInt(n)
+if n < 10:
+ret "00" + text
+end
+ret n < 100 ? "0" + text : text
+end
+func _os_open(bus: int, address: int): int:
+if bus <= 0 or address <= 0:
+ret -2
+end
+path := env.Get("SALAM_USB") + "/dev/bus/usb/" + _three(bus) + "/" + _three(address)
+fd := open(path, 0x80002)
+if fd < 0:
+why := _errno()
+ret why > 0 ? -why : -5
+end
+ret fd
+end
+func _os_close(fd: int):
+close(fd)
+end
+func _os_claim(fd: int, number: int, detach: bool): int:
+if not detach:
+ret _number_ask(fd, _claim_code, number)
+end
+take := mem.AllocateZeroed(_take_size as u64) as u8*
+_word_at(take, 0, number)
+_word_at(take, 4, 2)
+name := "usbfs"
+repeat name.Len() in i:
+take[8 + i] = (name as u8*)[i]
+end
+got := _ask(fd, _take_code, take as void*)
+mem.Free(take as void*)
+ret got
+end
+func _os_release(fd: int, number: int): int:
+ret _number_ask(fd, _release_code, number)
+end
+func _os_attach(fd: int, number: int): int:
+cell := mem.AllocateZeroed(_ioctl_size as u64) as u8*
+_word_at(cell, 0, number)
+_word_at(cell, 4, _attach_code)
+got := _ask(fd, _driver_code, cell as void*)
+mem.Free(cell as void*)
+ret got
+end
+func _os_alternate(fd: int, number: int, alternate: int): int:
+cell := mem.AllocateZeroed(8 as u64) as u8*
+_word_at(cell, 0, number)
+_word_at(cell, 4, alternate)
+got := _ask(fd, _alternate_code, cell as void*)
+mem.Free(cell as void*)
+ret got
+end
+func _os_clear(fd: int, endpoint: int): int:
+ret _number_ask(fd, _halt_code, endpoint)
+end
+func _move(fd: int, code: i64, head: u8*, pointer_at: int, data &: Vector<u8>, size: int, reads: bool): int:
+bytes := mem.AllocateZeroed((size + 1) as u64) as u8*
+if not reads:
+repeat size in i:
+bytes[i] = data[i]
+end
+end
+_pointer_at(head, pointer_at, bytes as void*)
+got := _ask(fd, code, head as void*)
+if reads:
+repeat got in i:
+data.Push(bytes[i])
+end
+end
+mem.Free(bytes as void*)
+ret got
+end
+func _os_control(fd: int, kind: int, request: int, value: int, index: int, data &: Vector<u8>, size: int, timeout: int): int:
+head := mem.AllocateZeroed(_transfer_size as u64) as u8*
+head[0] = kind as u8
+head[1] = request as u8
+(_at(head, 2) as u16*)[0] = value as u16
+(_at(head, 4) as u16*)[0] = index as u16
+(_at(head, 6) as u16*)[0] = size as u16
+_word_at(head, 8, timeout > 0 ? timeout : 0)
+got := _move(fd, _control_code, head, _control_data_at, data, size, (kind & 0x80) != 0)
+mem.Free(head as void*)
+ret got
+end
+func _os_bulk(fd: int, endpoint: int, data &: Vector<u8>, size: int, timeout: int): int:
+head := mem.AllocateZeroed(_transfer_size as u64) as u8*
+_word_at(head, 0, endpoint)
+_word_at(head, 4, size)
+_word_at(head, 8, timeout > 0 ? timeout : 0)
+got := _move(fd, _bulk_code, head, _data_at, data, size, (endpoint & 0x80) != 0)
+mem.Free(head as void*)
+ret got
+end
+end
+package usb
 if not SALAM_OS_LINUX or SALAM_OS_ANDROID or defined(SALAM_JS):
 func _os_supported(): bool:
 ret false
@@ -175135,6 +175503,33 @@ ret false
 end
 func _os_list(): str:
 ret ""
+end
+func _os_open(_bus: int, _address: int): int:
+ret -1
+end
+func _os_close(_fd: int):
+_nothing := false
+end
+func _os_claim(_fd: int, _iface: int, _detach: bool): int:
+ret -1
+end
+func _os_release(_fd: int, _iface: int): int:
+ret -1
+end
+func _os_attach(_fd: int, _iface: int): int:
+ret -95
+end
+func _os_alternate(_fd: int, _iface: int, _alternate: int): int:
+ret -1
+end
+func _os_clear(_fd: int, _endpoint: int): int:
+ret -1
+end
+func _os_control(_fd: int, _kind: int, _request: int, _value: int, _index: int, _data &: Vector<u8>, _size: int, _timeout: int): int:
+ret -1
+end
+func _os_bulk(_fd: int, _endpoint: int, _data &: Vector<u8>, _size: int, _timeout: int): int:
+ret -1
 end
 end
 @en "usb"
@@ -232209,6 +232604,7 @@ const _GL_DYNAMIC_COPY := 35050
 const _GL_RENDERER := 7937
 mut _egl := null as void*
 mut _gles := null as void*
+mut _serial := 0
 @en "Buffer"
 @fa "میانگیر"
 pub struct Buffer:
@@ -232221,6 +232617,9 @@ pub count: int = 0
 @en "owner"
 @fa "صاحب"
 pub owner: void* = null
+@en "serial"
+@fa "سریال"
+pub serial: int = 0
 end
 @en "Pipeline"
 @fa "خط پردازش"
@@ -232231,12 +232630,16 @@ pub program: u32 = 0
 @en "owner"
 @fa "صاحب"
 pub owner: void* = null
+@en "serial"
+@fa "سریال"
+pub serial: int = 0
 end
 struct _Previous:
 pub display: void* = null
 pub context: void* = null
 pub draw: void* = null
 pub read: void* = null
+pub api: u32 = 0
 end
 @en "Device"
 @fa "دستگاه"
@@ -232244,20 +232647,25 @@ pub struct Device:
 display: void* = null
 surface: void* = null
 context: void* = null
+live: Vector<int> = Vector {}
 func _enter(): _Previous throw:
 if this.context == null:
 try _fail("the device is closed")
 end
+query := _egl_fn("eglQueryAPI") as extern func () u32
+api := query()
+bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+_b := bind(12448 as u32)
 display := _egl_fn("eglGetCurrentDisplay") as extern func () void* context := _egl_fn("eglGetCurrentContext") as extern func () void* surface := _egl_fn("eglGetCurrentSurface") as extern func (int) void* previous := _Previous {
 display = display(),
 context = context(),
 draw = surface(12377),
-read = surface(12378)
+read = surface(12378),
+api = api
 }
-bind := _egl_fn("eglBindAPI") as extern func (u32) u32
-_b := bind(12448 as u32)
 current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
 if current(this.display, this.surface, this.surface, this.context) == 0:
+_restore_api(api)
 try _fail("the device could not be used on this thread")
 end
 _clear_errors()
@@ -232270,10 +232678,33 @@ _a := current(this.display, null, null, null)
 else:
 _b := current(previous.display, previous.draw, previous.read, previous.context)
 end
+_restore_api(previous.api)
 end
-func _owns(owner: void*, id: u32) throw:
+func _owns(owner: void*, id: u32, serial: int) throw:
 if id == 0 or owner != this.context:
 try _fail("the buffer or pipeline does not belong to this device")
+end
+if this._slot(serial) < 0:
+try _fail("the buffer or pipeline was deleted")
+end
+end
+func _track(): int:
+_serial++
+this.live.Push(_serial)
+ret _serial
+end
+func _slot(serial: int): int:
+repeat this.live.Len() in i:
+if this.live.Get(i) == serial:
+ret i
+end
+end
+ret -1
+end
+func _forget(serial: int):
+i := this._slot(serial)
+if i >= 0:
+this.live.RemoveAt(i)
 end
 end
 @en "Name"
@@ -232298,15 +232729,23 @@ defer this._leave(previous)
 generate := _gl_fn("glGenBuffers") as extern func (int, void*)
 bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
 data := _gl_fn("glBufferData") as extern func (u32, size, void*, u32)
+zeros := mem.AllocateZeroed((count * 4) as u64)
+defer mem.Free(zeros)
+if zeros == null:
+try _fail("not enough memory for the buffer")
+end
 cell := mem.AllocateZeroed(4 as u64) as u32*
 defer mem.Free(cell as void*)
 generate(1, cell as void*)
-zeros := mem.AllocateZeroed((count * 4) as u64)
-defer mem.Free(zeros)
 bind(_GL_STORAGE_BUFFER as u32, cell[0])
 data(_GL_STORAGE_BUFFER as u32, (count * 4) as size, zeros, _GL_DYNAMIC_COPY as u32)
-try _check("the buffer could not be created")
-ret Buffer { id = cell[0], count = count, owner = this.context }
+get_error := _gl_fn("glGetError") as extern func () u32
+if get_error() != 0:
+remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
+remove(1, cell as void*)
+try _fail("the buffer could not be created")
+end
+ret Buffer { id = cell[0], count = count, owner = this.context, serial = this._track() }
 end
 func _map(buffer: Buffer, count: int, access: int): f32* throw:
 bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
@@ -232326,7 +232765,7 @@ end
 @en "WriteF32"
 @fa "نوشتن اعشاری"
 pub func WriteF32(buffer: Buffer, values &: Vector<f32>) throw:
-try this._owns(buffer.owner, buffer.id)
+try this._owns(buffer.owner, buffer.id, buffer.serial)
 count := values.Len()
 if count > buffer.count:
 try _fail("the values do not fit in the buffer")
@@ -232345,7 +232784,7 @@ end
 @en "ReadF32"
 @fa "خواندن اعشاری"
 pub func ReadF32(buffer: Buffer): Vector<f32> throw:
-try this._owns(buffer.owner, buffer.id)
+try this._owns(buffer.owner, buffer.id, buffer.serial)
 previous := try this._enter()
 defer this._leave(previous)
 source := try this._map(buffer, buffer.count, 1)
@@ -232397,14 +232836,14 @@ message := _info_log(program, "glGetProgramInfoLog")
 delete_program(program)
 throw Error.New(ErrorKind.Syntax, message).OwnMessage().Wrap("gpu")
 end
-ret Pipeline { program = program, owner = this.context }
+ret Pipeline { program = program, owner = this.context, serial = this._track() }
 end
 @en "Run"
 @fa "اجرا"
 pub func Run(pipeline: Pipeline, buffers &: Vector<Buffer>, x: int, y: int, z: int) throw:
-try this._owns(pipeline.owner, pipeline.program)
+try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
 each buffer in buffers:
-try this._owns(buffer.owner, buffer.id)
+try this._owns(buffer.owner, buffer.id, buffer.serial)
 end
 if x <= 0 or y <= 0 or z <= 0:
 try _fail("the number of work groups must be above zero")
@@ -232426,7 +232865,7 @@ end
 @en "DeleteBuffer"
 @fa "حذف میانگیر"
 pub func DeleteBuffer(buffer: Buffer) throw:
-try this._owns(buffer.owner, buffer.id)
+try this._owns(buffer.owner, buffer.id, buffer.serial)
 previous := try this._enter()
 defer this._leave(previous)
 remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
@@ -232434,15 +232873,17 @@ cell := mem.AllocateZeroed(4 as u64) as u32*
 defer mem.Free(cell as void*)
 cell[0] = buffer.id
 remove(1, cell as void*)
+this._forget(buffer.serial)
 end
 @en "DeletePipeline"
 @fa "حذف خط پردازش"
 pub func DeletePipeline(pipeline: Pipeline) throw:
-try this._owns(pipeline.owner, pipeline.program)
+try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
 previous := try this._enter()
 defer this._leave(previous)
 remove := _gl_fn("glDeleteProgram") as extern func (u32)
 remove(pipeline.program)
+this._forget(pipeline.serial)
 end
 @en "Close"
 @fa "بستن"
@@ -232456,6 +232897,7 @@ _c := destroy_context(this.display, this.context)
 _s := destroy_surface(this.display, this.surface)
 this.context = null
 this.surface = null
+this.live.Free()
 end
 end
 func _fail(message: str) throw:
@@ -567609,7 +568051,7 @@ n.order_id = json.Get(part, "orderId")
 else json.Has(doc, "testNotification"):
 n.kind = PlayNoticeKind.Test
 end
-if (n.kind == PlayNoticeKind.Subscription or n.kind == PlayNoticeKind.Product) and n.code <= 0:
+if n.kind != PlayNoticeKind.Unknown and n.kind != PlayNoticeKind.Test and n.code <= 0:
 throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no type")
 end
 if n.kind != PlayNoticeKind.Unknown and n.kind != PlayNoticeKind.Test and n.token.Len() == 0:

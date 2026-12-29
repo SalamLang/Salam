@@ -33,8 +33,9 @@ end
 
 page:
     box: id = "dot"
-        play = "none"
-        when busy: play = Pulse end
+        if busy:
+            play = Pulse
+        end
     end
 end
 ```
@@ -45,7 +46,8 @@ end
   style attributes (`from` and `to` are `at 0%` and `at 100%`).
 - `play = Name` (also `play = Name, 2s` to override the duration, or a list to
   play several) is a normal attribute: its value is part of the element's
-  style, so `when`, state prefixes and expressions work. The animation runs
+  style, so `if`, `busy ? Pulse : none` and state blocks (`hover: play = Pulse
+  end`) work. The animation runs
   while the value is set and stops when it becomes `none`; changing to the
   same value does not restart it. Not an imperative handle: there is no
   `start()` or `stop()`.
@@ -54,7 +56,55 @@ end
   (`width`, `padding`) is allowed with warning W201, because it costs a layout
   per frame; `translate`, `rotate`, `scale`, `opacity`, `blur` and colours
   are cheap (paint only) on both targets.
-- `animated = (): ... end` runs when one cycle ends (not for `forever`).
+- `animated = handler` (`پویانمایی شد`) runs when an animation of the element
+  has finished all its runs, so never for `forever`. It is the `animation end`
+  event of the web: it bubbles up from children, and nothing fires while the
+  system asks for less motion.
+
+### Reveals with clip path
+
+`clip path` (`مسیر برش`) can be animated and used with `transition`. A line
+chart is drawn in from one side with `inset()`, and a donut arc by sweeping a
+`polygon()` that keeps the same number of points in every frame:
+
+```salam
+animation Reveal:
+    duration = 800ms
+    from:
+        clip path = "inset(0 100% 0 0)"
+    end
+    to:
+        clip path = "inset(0)"
+    end
+end
+
+animation Sweep:
+    duration = 800ms
+    easing = linear
+    at 0%:
+        clip path = "polygon(50% 50%, 50% 0, 50% 0, 50% 0, 50% 0, 50% 0, 50% 0)"
+    end
+    at 25%:
+        clip path = "polygon(50% 50%, 50% 0, 100% 0, 100% 50%, 100% 50%, 100% 50%, 100% 50%)"
+    end
+    at 50%:
+        clip path = "polygon(50% 50%, 50% 0, 100% 0, 100% 100%, 50% 100%, 50% 100%, 50% 100%)"
+    end
+    at 75%:
+        clip path = "polygon(50% 50%, 50% 0, 100% 0, 100% 100%, 0 100%, 0 50%, 0 50%)"
+    end
+    at 100%:
+        clip path = "polygon(50% 50%, 50% 0, 100% 0, 100% 100%, 0 100%, 0 0, 50% 0)"
+    end
+end
+```
+
+Two shapes are mixed when they are the same function with the same count of
+numbers and matching units (a bare `0` matches any); otherwise the value
+switches half way, as in CSS. Native pages draw `inset()`, `rect()`, `xywh()`,
+`circle()`, `ellipse()` and `polygon()`, and clicks outside the shape miss the
+element. `path()` and `url()` are not drawn natively, and the recorded display
+list used for PDF export ignores the clip.
 
 ### Enter, exit, shared elements and springs
 
@@ -126,11 +176,10 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
    Done for the web: frames, settings, `play = Name[, duration[, delay]]`
    under `prefers-reduced-motion: no-preference`; errors are E200 and E295.
    `play = [A, B]` runs several at once on both targets; the list holds names,
-   and each takes its duration and delay from its declaration. `play` inside
-   `if` and `animated` are not built yet: `if` changes style properties only,
-   so put the animated element itself under the `if`. Allowing it needs the
-   animation to be chosen at runtime: an attribute holding the chosen name,
-   with one CSS rule per name on the web and one timeline per name natively.
+   and each takes its duration and delay from its declaration. A condition
+   (`if`, `?:`) and a state block choose the animation at runtime on both
+   targets: the web puts a class with its own rule on the element, a native
+   page gets the keyframes as an attribute. `animated` fires on both.
 2. Native keyframe track. Done in `std/gui/ui/play.salam` for frames,
    settings and `play = Name[, duration[, delay]]`. While the system asks for
    less motion nothing plays and `if reduced motion:` applies; `gui.ui` reads
@@ -140,7 +189,8 @@ scopes (R1): `SALAM_UI_TRACE` shows `anim Pulse dot` lines instead.
    duration on Android). As in a browser, an element that is not
    displayed runs nothing and starts over when shown, and a property an
    animation is setting does not start a transition. Tests are `keyframes` and
-   `keyframes_state` under `tests/*/ui`.
+   `keyframes_state` under `tests/*/ui`; conditions, state blocks and
+   `animated` are in `play_condition`, clip reveals in `clip_reveal`.
 3. `enter` and `exit` with delayed removal in the patch step (web and
    native), then `shared`.
 

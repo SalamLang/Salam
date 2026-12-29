@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- On Linux `gui.notify`, `gui.tray` and the notifications of `gui.webview` talk to D-Bus through `os.dbus` instead of GIO, with the same API; `gui.notify` and `gui.tray` no longer link GIO. Click and close signals still arrive while a GLib main loop runs. An `os.dbus` program can now export its own `org.freedesktop.DBus.Introspectable.Introspect` to answer introspection with its own XML. Checked on a private session bus with stand-in notification and tray services, not with a real notification daemon or panel. Part of #5686.
 - `ble.ScanServices` works on Android and iOS: the scan keeps only devices that advertise one of the given services. Built for both in CI, not tried with a real Bluetooth device. Part of #5656.
 - Freeing a string literal is reported: `E378` when the freed value is certainly a literal (directly, through a variable, or by `FreeAll()` on a list it was pushed into), and `W378` when it comes from a function that returns a literal on some path (#6896).
 - `device.usb` opens a device on Linux and moves data: `Open` gives a `Connection` with `Claim`, `Release`, `SetAlternate`, `ControlIn`, `ControlOut`, `Read`, `Write` (bulk and interrupt endpoints), `ClearHalt` and `Close`, and `TransferStatus` says why a call failed. A kernel driver is detached for a claimed interface and attached again on release. The requests were checked against the kernel headers with a stand-in device, not with real hardware. Part of #5659.

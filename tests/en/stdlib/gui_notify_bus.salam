@@ -1,0 +1,242 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.notify
+    import mem
+    import os
+    import os.dbus
+    import os.process
+    import str
+    import thread
+    import time
+
+    link dynamic "glib-2.0"
+
+    extern:
+        func g_main_context_iteration(context: void*, may_block: int): int
+    end
+
+    const NAME := "org.freedesktop.Notifications"
+    const PATH := "/org/freedesktop/Notifications"
+
+    mut server := dbus.Bus {}
+    mut stopping := false
+    mut next_id := 0
+    mut events := ""
+    mut seen := ""
+
+    func check(name: str, got: str, want: str):
+        if got != want:
+            println "FAIL", name
+            println "  got ", got
+            println "  want", want
+        end
+    end
+
+    func yes(value: bool): str:
+        ret value ? "yes" : "no"
+    end
+
+    func emit(member: str, args: Vector<dbus.Value>):
+        try:
+            try server.Emit(PATH, NAME, member, args)
+        catch e:
+            println "FAIL emit", e.message
+        end
+        dbus.FreeValues(args)
+    end
+
+    func notified(m: dbus.Message): dbus.Reply:
+        next_id++
+        try:
+            title := try (try m.Arg(3)).Str()
+            mut line := ""
+            repeat 8 in i:
+                line += (try m.Arg(i)).Text() + ";"
+            end
+            seen = line
+            if title == "click":
+                emit(
+                    "ActionInvoked",
+                    dbus.Values([dbus.Uint32(next_id as u32), dbus.String("default")])
+                )
+            else title == "act":
+                emit(
+                    "ActionInvoked",
+                    dbus.Values([dbus.Uint32(next_id as u32), dbus.String("reply")])
+                )
+            else title == "gone":
+                emit(
+                    "NotificationClosed",
+                    dbus.Values([dbus.Uint32(next_id as u32), dbus.Uint32(2 as u32)])
+                )
+            end
+        catch e:
+            println "FAIL notify", e.message
+        end
+        ret dbus.ReturnOwned(dbus.Values([dbus.Uint32(next_id as u32)]))
+    end
+
+    func closed(m: dbus.Message): dbus.Reply:
+        try:
+            events += "close " + (try m.Arg(0)).Text() + ";"
+        catch e:
+            println "FAIL close", e.message
+        end
+        ret dbus.Return(Vector {} as Vector<dbus.Value>)
+    end
+
+    func serve():
+        until not stopping:
+            try:
+                _n := try server.Dispatch(20)
+            catch e:
+                println "FAIL serve", e.message
+                ret
+            end
+        end
+    end
+
+    func pump(turns: int):
+        repeat turns:
+            time.Sleep(20)
+            mut more := true
+            until more:
+                more = g_main_context_iteration(null, 0) != 0
+            end
+        end
+    end
+
+    func start_bus(folder: str): process.Process:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--session"))
+        args.Push(str.Clone("--nofork"))
+        args.Push("--address=unix:path=" + folder + "/bus")
+        bus := process.Start("dbus-daemon", args)
+        args.FreeAll()
+        mut turns := 0
+        until turns < 250 and not os.Exists(folder + "/bus"):
+            time.Sleep(20)
+            turns++
+        end
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + folder + "/bus")
+        ret bus
+    end
+
+    func have_bus(): bool:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--version"))
+        mut p := process.StartCaptured("dbus-daemon", args)
+        args.FreeAll()
+        found := p.pid > 0 and process.Wait(p) == 0
+        process.Cleanup(p)
+        ret found
+    end
+
+    func without_bus():
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/salam-bus")
+        asked := notify.RequestPermission()
+        check("no bus", yes(asked.granted) + " " + asked.reason, "no no D-Bus session bus")
+        notify.SetPermission(true)
+        check(
+            "no bus show",
+            yes(notify.Send("a", "b").Len() == 0) + " " + notify.LastError(),
+            "yes failed to show notification"
+        )
+    end
+
+    func with_bus():
+        notify.OnInteraction(
+            (id: str): events += "click " + id + ";" end,
+            (id: str, action: str): events += "action " + id + " " + action + ";" end
+        )
+        check("permission", yes(notify.RequestPermission().granted), "yes")
+        mut note := notify.Simple("Hello", "Body", "mail", notify.SOUND_NONE)
+        note.id = "first"
+        note.actions.Push(notify.NewAction("reply", "Reply"))
+        note.category = "email"
+        note.progress = 40
+        note.timeout_ms = 1500
+        note.data = "payload"
+        note.urgency = notify.URGENCY_CRITICAL
+        first := notify.Show(note)
+        check(
+            "shown",
+            first + yes(notify.IsActive(first)) + yes(notify.LastError().Len() == 0),
+            "firstyesyes"
+        )
+        check("sent", seen, "'Salam';uint32 0;'mail';'Hello';'Body';['default', 'Open', 'reply', 'Reply'];{'urgency': <byte 0x02>, 'category': <'email'>, 'value': <40>, 'suppress-sound': <true>, 'image-path': <'mail'>, 'x-salam-data': <'payload'>};1500;")
+        note_click := notify.Text("click", "b")
+        note_click.id = "second"
+        _c := notify.Show(note_click)
+        pump(15)
+        check("click", events, "click second;")
+        events = ""
+        note_act := notify.Text("act", "b")
+        note_act.id = "third"
+        _a := notify.Show(note_act)
+        pump(15)
+        check("action", events, "action third reply;")
+        events = ""
+        note_gone := notify.Text("gone", "b")
+        note_gone.id = "fourth"
+        gone := notify.Show(note_gone)
+        check("before closed", yes(notify.IsActive(gone)), "yes")
+        pump(15)
+        check("after closed", yes(notify.IsActive(gone)), "no")
+        check("closing", yes(notify.Close(first)) + yes(notify.Close(first)), "yesno")
+        check("closed on the server", events, "close uint32 1;")
+        events = ""
+        notify.CloseAll()
+        check("left", str.FromInt(notify.ActiveCount() as i64), "0")
+        check("closed all", str.FromInt(events.Len() as i64), "30")
+    end
+
+    func run():
+        folder := "/tmp/salam-notify-" + os.Pid()
+        _d := os.MkdirAll(folder)
+        without_bus()
+        mut daemon := start_bus(folder)
+        try:
+            server = try dbus.SessionBus()
+            try server.Export(PATH, NAME, "Notify", (m: dbus.Message): ret notified(m) end)
+            try server.Export(PATH, NAME, "CloseNotification", (m: dbus.Message): ret closed(m) end)
+            _code := try server.RequestName(NAME, dbus.name_do_not_queue)
+        catch e:
+            println "FAIL server", e.message
+        end
+        worker := thread.New(spawn(serve))
+        with_bus()
+        stopping = true
+        thread.Join(worker)
+        server.Close()
+        process.Kill(daemon)
+        _b := process.Wait(daemon)
+        process.Cleanup(daemon)
+        _r := os.RemoveAll(folder)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        if have_bus():
+            run()
+        end
+    end
+    println "notify bus checked"
+    ret 0
+end

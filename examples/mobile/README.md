@@ -26,7 +26,7 @@ single `page:` file next to a `salam.toml`.
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
 | [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
-| [login](login/main.salam)             | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
+| [login](login/main.salam)             | sign-in and sign-up forms for password managers, and a code field for the code from an SMS     | none                                            |
 | [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |

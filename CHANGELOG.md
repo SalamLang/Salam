@@ -8,7 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- A new example, `examples/mobile/haptics`, plays the predefined effects and three vibration patterns and says what the device supports. Not yet felt on a phone. Part of #5698.
+- Any npm package can be used directly: `import "npm:lodash"` in English and Persian, on the native, C, VM and JavaScript backends and in web pages, and `salam add npm:name` / `salam remove npm:name` manage them. Native programs run packages in a Node.js process, so Node is needed at runtime; web builds bundle them with esbuild or bun. In JavaScript and web builds a function that awaits has to be called by name or passed to JavaScript as a callback. See [docs/PACKAGES.md](docs/PACKAGES.md) (#7005).
+- `device.screen` takes screenshots on Windows: `CanCapture`, `Capture`, `Screenshot` and `SaveScreenshot` copy the whole desktop, all monitors at their real pixel size, with GDI. A window protected with `Protect` is left out by Windows. Recording is not done there. Part of #5671.
 - A `map view` in native builds (desktop, Android and iOS) can be moved by dragging and zoomed with the wheel or two fingers, keeps that place until the page asks for another one, and shows its `attribution` text in the corner. A press that moved the map is not a click. Checked with a headless window on Linux; not run on Windows, macOS or phones. Part of #5677.
 - `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
 - A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.
@@ -492,6 +493,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.
@@ -557,6 +559,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A variable in a `component` or `page:` body can use `and`, `or` and `not` without parentheses, as in `flip := not ltr and ready`. It was rejected as a layout value, with follow-up errors about other things (#6893).
 - An `animation` in a file of `components/` is read even when the file declares no component; `play = Name` failed with E295 before. That E295 now names the file and line of the `play` (#6894).
 - A cached build that fails to link and is built again without the cache no longer logs an error; a real link error is still reported by the second build. A test now removes cached objects between their reuse and the link. #6961.
+- JavaScript builds: an address of string bytes or other memory kept only as a number is no longer lost between events (the last 4096 such buffers are kept) (#6911, #7026).
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
 - JavaScript builds: memory from `mem.Allocate` whose address is kept only as a number stays until `mem.Free`, as in a native build; `usize` addresses compare equal after arithmetic; and a sum stored in a local first and then cast to a struct pointer is a build error instead of failing when it runs (Part of #6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
@@ -970,6 +973,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.
 - Code that relied on the fix above behaves differently: `==` between two struct pointers is now false when they point at different values, and comparing two struct values (or arrays) now compares their struct pointer fields by address instead of ignoring them. A struct with its own `==` no longer has it called when both sides are pointers.

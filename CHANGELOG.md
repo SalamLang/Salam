@@ -559,6 +559,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The LLVM and native backends rejected an `export:` function with the name of a function the standard packages declare (`free`, `write`, `raise`, ...) when it used a global or constant of its own file, with "unknown identifier". Such a function is now generated after those globals. Fixes #7002.
 - JPEG pictures without Huffman tables, as MJPEG cameras send them, are decoded with the standard tables instead of being refused.
 - On 32 bit targets the native backend read the pointer size as 8 in `os.dbus`, `net.sane` and the Linux hardware packages, so D-Bus connections that pass no descriptors failed to open. Part of #5949.
 - In an API project without a database, a handler that keeps its output struct in a local first (`mut out := Tags { names = names }`, then `ret out`) now frees the texts of its `Vector<str>` fields after the answer is sent, not only the lists. Using a list or a method of that local before the `ret` keeps the texts as before. Part of #5873.

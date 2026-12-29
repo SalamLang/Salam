@@ -181,8 +181,58 @@ func ao_field_texts(
     ret true
 end
 
+// A local struct may be filled first and returned later, as long as nothing
+// reaches its lists between the two.
+func ao_text_holder(
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int
+): int:
+    v := ow_strip_cast(a, e)
+    if at.KindOf(a, v) != at.AST_IDENTIFIER:
+        ret at.KindOf(a, v) == at.AST_STRUCT_LIT ? v : 0
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, v).name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
+    decls.Free()
+    if found != 1 or su_parent(pm, decl) != body or at.At(a, decl).a == 0:
+        ret 0
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, v).name, refs)
+    mut ok := true
+    repeat refs.Len() in k:
+        r := refs.Get(k)
+        up := su_parent(pm, r)
+        if up == 0 or su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
+            ok = false
+            break
+        end
+        if at.KindOf(a, up) == at.AST_RETURN or su_payload_dir(a, pm, r) or
+            su_ok_payload(a, pm, r):
+            continue
+        end
+        if at.KindOf(a, up) != at.AST_MEMBER or at.At(a, up).a != r or
+            ao_method_on(a, pm, r) or ao_container(a, up):
+            ok = false
+            break
+        end
+        t := type_undistinct(s, at.At(a, up).sema_type)
+        if t >= 0 and ao_deep_lists(s, t, 0):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    if not ok:
+        ret 0
+    end
+    lit := ow_strip_cast(a, at.At(a, decl).a)
+    ret at.KindOf(a, lit) == at.AST_STRUCT_LIT ? lit : 0
+end
+
 // FreeAll on a text list field is only sound when every return builds the struct
-// in place, so nothing can put a borrowed text into the field afterwards.
+// in place or in an untouched local, so no borrowed text can get into the field.
 func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
     fi := su_fn_idx(s, su_call_decl(s, call))
     if fi < 0 or pkg_in_stdlib(s.own_file.Get(fi)):
@@ -216,9 +266,8 @@ func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
                 continue
             end
         end
-        lit := e == 0 ? 0 : ow_strip_cast(a, e)
-        if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT or
-            not ao_field_texts(s, a, pm, fi, body, lit):
+        lit := e == 0 ? 0 : ao_text_holder(s, a, pm, body, e)
+        if lit == 0 or not ao_field_texts(s, a, pm, fi, body, lit):
             bad = true
             break
         end

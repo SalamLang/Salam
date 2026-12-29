@@ -21,6 +21,8 @@ if defined(SALAM_JS):
         func salam_js_typeof(value: i64): str
         func salam_js_to_str(value: i64): str
         func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_obj0(): i64
     end
 
     mut _web_vals := Vector {} as Vector<Reading>
@@ -30,6 +32,8 @@ if defined(SALAM_JS):
     mut _web_frame := false
     mut _web_motion_asked := false
     mut _web_orient_asked := false
+    mut _web_generic := Vector {} as Vector<i64>
+    mut _web_generic_on := Vector {} as Vector<bool>
 
     func _web_init():
         if _web_vals.Len() > 0:
@@ -38,6 +42,8 @@ if defined(SALAM_JS):
         repeat 10:
             _web_vals.Push(Reading {})
             _web_counts.Push(0)
+            _web_generic.Push(0 as i64)
+            _web_generic_on.Push(false)
         end
     end
 
@@ -131,6 +137,63 @@ if defined(SALAM_JS):
         _web_put(5, r)
     end
 
+    func _web_class(kind: int): str:
+        ret match kind:
+            2: "Magnetometer" end
+            7: "AmbientLightSensor" end
+            else: "" end
+        end
+    end
+
+    func _web_on_reading(kind: int, sensor: i64):
+        if not _web_generic_on.Get(kind) or _web_generic.Get(kind) != sensor:
+            ret
+        end
+        t := dom.GetNum(sensor, "timestamp") / 1000.0
+        if kind == 7:
+            _web_put(kind, Reading { x = dom.GetNum(sensor, "illuminance"), accuracy = 3, timestamp = t })
+        else:
+            _web_put(kind, _web_vec(sensor, 1.0, t))
+        end
+    end
+
+    func _web_on_error(kind: int, sensor: i64):
+        if not _web_generic_on.Get(kind) or _web_generic.Get(kind) != sensor:
+            ret
+        end
+        _web_generic_on.Set(kind, false)
+        _running.Set(kind, false)
+        if not _web_frame:
+            _web_frame = true
+            dom.RequestFrame((t: f64): _web_flush(t) end)
+        end
+    end
+
+    func _web_open(kind: int, hz: int):
+        options := salam_js_obj0()
+        dom.SetNum(options, "frequency", hz as f64)
+        sensor := salam_js_new(dom.Global(_web_class(kind)), options)
+        _a := salam_js_call(sensor, "addEventListener", "reading", (_e: i64): _web_on_reading(kind, sensor) end)
+        _b := salam_js_call(sensor, "addEventListener", "error", (_e: i64): _web_on_error(kind, sensor) end)
+        _c := salam_js_call(sensor, "start")
+        _web_generic.Set(kind, sensor)
+        _web_generic_on.Set(kind, true)
+    end
+
+    func _web_close(kind: int):
+        if _web_generic_on.Get(kind):
+            _web_generic_on.Set(kind, false)
+            _a := salam_js_call(_web_generic.Get(kind), "stop")
+        end
+    end
+
+    func _web_start_generic(kind: int, hz: int): bool:
+        _web_close(kind)
+        tried := salam_js_new(dom.Global("Promise"), (_done: i64): _web_open(kind, hz) end)
+        _r := salam_js_call(tried, "catch", (_e: i64): ret end)
+        ret _web_generic_on.Get(kind)
+    end
+
     func _web_retry(motion: bool):
         if motion:
             _web_motion_asked = false
@@ -155,7 +218,9 @@ if defined(SALAM_JS):
     end
 
     func _os_supported(): bool:
-        ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent")
+        ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent") or _web_has("Magnetometer") or _web_has(
+            "AmbientLightSensor"
+        )
     end
 
     func _os_available(kind: int): bool:
@@ -165,14 +230,20 @@ if defined(SALAM_JS):
         if kind == 0 or kind == 1 or kind == 3 or kind == 4:
             ret _web_has("DeviceMotionEvent")
         end
+        if kind == 2 or kind == 7:
+            ret _web_has(_web_class(kind))
+        end
         ret false
     end
 
-    func _os_start(kind: int, _hz: int): bool:
+    func _os_start(kind: int, hz: int): bool:
         if not _os_available(kind):
             ret false
         end
         _web_init()
+        if kind == 2 or kind == 7:
+            ret _web_start_generic(kind, hz)
+        end
         if kind == 5:
             if not _web_orient_asked:
                 _web_orient_asked = true
@@ -200,7 +271,9 @@ if defined(SALAM_JS):
         ret true
     end
 
-    func _os_stop(_kind: int): bool:
+    func _os_stop(kind: int): bool:
+        _web_init()
+        _web_close(kind)
         ret true
     end
 

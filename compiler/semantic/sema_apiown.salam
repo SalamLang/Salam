@@ -20,6 +20,7 @@ include tok "../token.salam"
 const AO_FLAG := "__api_own"
 const AO_NESTED := "__api_own_in"
 const AO_ALL := "__api_own_all"
+const AO_TEXTS := "__api_own_txt"
 const AO_MAX_DEPTH := 16
 const AO_SEARCH_DEPTH := 32
 
@@ -83,12 +84,155 @@ func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
     ret s.sum_cfresh.Get(fi)
 end
 
-func ao_elems_callee(s &: Sema, call: int): bool:
-    fi := su_fn_idx(s, su_call_decl(s, call))
-    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi)
+func ao_elems_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    ret ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), 0)
 end
 
-func ao_in_ret(a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
+// sum_elemf is never set for a function that throws, and setting it would make
+// every caller of one responsible for the texts. The wrapper asks on its own.
+// A text that the return would have to copy is refused, so nothing is rewritten.
+func ao_throw_elems(s &: Sema, a &: at.Ast, fi: int, depth: int): bool:
+    if fi < 0 or depth > 8 or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    if not at.At(a, fnid).is_throws:
+        ret fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi) and (depth == 0 or s.sum_fresh.Get(fi))
+    end
+    body := at.At(a, fnid).a
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    mut pm := SuParents {}
+    su_par_build(a, body, 0, pm)
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    io_place(s, fi)
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut lits := Vector {} as Vector<int>
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        e := su_ret_payload(a, at.At(a, r).a)
+        if e == 0 and su_in_value_match(a, pm, r):
+            continue
+        end
+        if e == 0:
+            bad = true
+        else at.KindOf(a, e) == at.AST_IDENTIFIER:
+            bad = not su_elem_local(s, a, pm, body, at.At(a, e).name, lits, 0) or lits.Len() > 0
+        else:
+            call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
+            bad = call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call) or
+                not ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), depth + 1)
+            io_place(s, fi)
+        end
+        if bad:
+            break
+        end
+        ok = true
+    end
+    lits.Free()
+    rets.Free()
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    pm.Free()
+    ret ok and not bad
+end
+
+func ao_field_texts(
+    s &: Sema, a &: at.Ast, pm &: SuParents, fi: int, body: int, lit: int
+): bool:
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
+            continue
+        end
+        v := at.At(a, f).a
+        if v == 0 or not su_vec_str(at.At(a, v).type_str):
+            continue
+        end
+        e := ow_strip_cast(a, v)
+        if at.KindOf(a, e) == at.AST_STRUCT_LIT and sf_empty_lit(a, e):
+            continue
+        end
+        mut ok := false
+        if at.KindOf(a, e) == at.AST_IDENTIFIER:
+            mut lits := Vector {} as Vector<int>
+            ok = su_elem_local(s, a, pm, body, at.At(a, e).name, lits, lit) and lits.Len() == 0
+            lits.Free()
+        else:
+            call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
+            ok = call != 0 and at.KindOf(a, call) == at.AST_CALL and not sf_server_call(s, a, call) and
+                ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), 1)
+            io_place(s, fi)
+        end
+        if not ok:
+            ret false
+        end
+    end
+    ret true
+end
+
+// FreeAll on a text list field is only sound when every return builds the struct
+// in place, so nothing can put a borrowed text into the field afterwards.
+func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    mut pm := SuParents {}
+    su_par_build(a, body, 0, pm)
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    io_place(s, fi)
+    fn_throws := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        mut e := at.At(a, r).a
+        if fn_throws:
+            e = su_ret_payload(a, e)
+            if e == 0 and su_in_value_match(a, pm, r):
+                continue
+            end
+        end
+        lit := e == 0 ? 0 : ow_strip_cast(a, e)
+        if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT or
+            not ao_field_texts(s, a, pm, fi, body, lit):
+            bad = true
+            break
+        end
+        ok = true
+    end
+    rets.Free()
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    pm.Free()
+    ret ok and not bad
+end
+
+func ao_in_ret(a &: at.Ast, pm &: SuParents, e: int): bool:
     mut cur := su_parent(pm, e)
     until cur != 0 and at.KindOf(a, cur) != at.AST_BLOCK:
         if at.KindOf(a, cur) == at.AST_RETURN:
@@ -108,7 +252,7 @@ func ao_stmt_index(a &: at.Ast, body: int, stmt: int): int:
     ret -1
 end
 
-func ao_bound_at(a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int): int:
+func ao_bound_at(a &: at.Ast, pm &: SuParents, body: int, lit: int): int:
     mut cur := lit
     until cur != 0 and at.KindOf(a, su_parent(pm, cur)) == at.AST_CAST:
         cur = su_parent(pm, cur)
@@ -121,7 +265,7 @@ func ao_bound_at(a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int): int
     ret ao_stmt_index(a, body, d)
 end
 
-func ao_runs_before(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, limit: int): bool:
+func ao_runs_before(a &: at.Ast, pm &: SuParents, body: int, r: int, limit: int): bool:
     mut cur := r
     until cur != 0 and su_parent(pm, cur) != body:
         if at.KindOf(a, cur) == at.AST_DEFER:
@@ -139,7 +283,7 @@ end
 func ao_lit_local(
     s &: Sema,
     a &: at.Ast,
-    pm &: HashMap<int, int>,
+    pm &: SuParents,
     body: int,
     name: str,
     lit: int,
@@ -214,7 +358,7 @@ func ao_lit_local(
 end
 
 func ao_cf_lit(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int, depth: int
 ): bool:
     if not ao_struct_ok(s, a, at.At(a, e).sema_type):
         ret false
@@ -256,7 +400,7 @@ func ao_cf_lit(
 end
 
 func ao_assign_ok(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, m: int, depth: int
 ): bool:
     p := su_parent(pm, m)
     if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).a != m:
@@ -265,7 +409,7 @@ func ao_assign_ok(
     ret at.At(a, p).op == tok.TK_ASSIGN and su_fresh_expr(s, a, pm, body, at.At(a, p).b, depth + 1)
 end
 
-func ao_method_on(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func ao_method_on(a &: at.Ast, pm &: SuParents, r: int): bool:
     m := su_parent(pm, r)
     if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != r:
         ret false
@@ -274,7 +418,7 @@ func ao_method_on(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret call != 0 and at.KindOf(a, call) == at.AST_CALL and at.At(a, call).a == m
 end
 
-func ao_field_or_ret(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func ao_field_or_ret(a &: at.Ast, pm &: SuParents, r: int): bool:
     mut cur := r
     until cur != 0 and at.KindOf(a, su_parent(pm, cur)) == at.AST_CAST:
         cur = su_parent(pm, cur)
@@ -290,7 +434,7 @@ func ao_field_or_ret(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
 end
 
 func ao_member_safe(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, m: int, depth: int
 ): bool:
     if ao_container(a, m):
         mc := su_classify(s, a, pm, m)
@@ -300,7 +444,7 @@ func ao_member_safe(
     ret t < 0 or not ao_deep_lists(s, t, 0)
 end
 
-func ao_this_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+func ao_this_fn(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int): bool:
     if body == 0 or at.At(a, fnid).is_extern:
         ret false
     end
@@ -320,7 +464,7 @@ func ao_this_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body
     ret ok
 end
 
-func ao_clean_method(s &: Sema, pm &: HashMap<int, int>, r: int): bool:
+func ao_clean_method(s &: Sema, pm &: SuParents, r: int): bool:
     call := su_parent(pm, su_parent(pm, r))
     if su_dyn_first(s, call) >= 0:
         ret false
@@ -333,7 +477,7 @@ func ao_clean_method(s &: Sema, pm &: HashMap<int, int>, r: int): bool:
 end
 
 func ao_cf_local(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, name: str, depth: int
 ): bool:
     if depth > 8 or str.Len(name) == 0:
         ret false
@@ -389,7 +533,7 @@ func ao_cf_local(
 end
 
 func ao_cf_expr(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int, depth: int
 ): bool:
     if e == 0 or depth > 8:
         ret false
@@ -423,7 +567,7 @@ func ao_cf_chain(s &: Sema, a &: at.Ast, body: int, e: int): bool:
     ret at.KindOf(a, e) == at.AST_CALL and ao_cf_callee(s, a, e)
 end
 
-func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int): bool:
     if body == 0 or at.At(a, fnid).is_extern:
         ret false
     end
@@ -468,7 +612,7 @@ end
 func ao_owned_lists(
     s &: Sema,
     a &: at.Ast,
-    pm &: HashMap<int, int>,
+    pm &: SuParents,
     body: int,
     lit: int,
     taken &: Vector<str>,
@@ -540,7 +684,7 @@ func ao_deep_lists(s &: Sema, t: int, depth: int): bool:
 end
 
 func ao_sole_lit(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int
 ): int:
     if e == 0:
         ret 0
@@ -591,7 +735,7 @@ end
 func ao_deep_lit(
     s &: Sema,
     a &: at.Ast,
-    pm &: HashMap<int, int>,
+    pm &: SuParents,
     body: int,
     lit: int,
     taken &: Vector<str>,
@@ -641,7 +785,7 @@ func ao_has_int(v &: Vector<int>, x: int): bool:
     ret false
 end
 
-func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
+func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int): bool:
     lit := ao_sole_lit(s, a, pm, body, e)
     if lit == 0:
         ret false
@@ -662,7 +806,7 @@ func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
     ret ok
 end
 
-func ao_nested_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+func ao_nested_fn(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int): bool:
     if body == 0 or at.At(a, fnid).is_extern:
         ret false
     end
@@ -704,7 +848,7 @@ func ao_nested_callee(s &: Sema, a &: at.Ast, call: int): bool:
     end
     fnid := s.own_fns.Get(fi)
     body := at.At(a, fnid).a
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, body, 0, pm)
     saved_file := s.file
     saved_global := s.global
@@ -737,6 +881,7 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         flag := su_local_init(a, body, AO_FLAG)
         nested := su_local_init(a, body, AO_NESTED)
         whole := su_local_init(a, body, AO_ALL)
+        texts := su_local_init(a, body, AO_TEXTS)
         init := su_local_init(a, body, "r")
         if init == 0:
             continue
@@ -745,12 +890,18 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         if at.KindOf(a, init) == at.AST_MATCH:
             call = su_unwrap_call(a, body, init)
         end
-        if flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
+        // Only a handler that throws has both flags. With a database, its row
+        // texts are worth more than its result texts, and FreeAll keeps them.
+        keep_rows := flag != 0 and su_local_init(a, body, AH_FLAG) != 0
+        if whole != 0 and not keep_rows and at.KindOf(a, whole) == at.AST_LITERAL and
+            ao_cf_callee(s, a, call) and ao_elems_callee(s, a, call):
+            ao_set_true(a, whole)
+        else flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
             ao_set_true(a, flag)
         end
-        if whole != 0 and at.KindOf(a, whole) == at.AST_LITERAL and ao_cf_callee(s, a, call) and
-            ao_elems_callee(s, call):
-            ao_set_true(a, whole)
+        if texts != 0 and at.KindOf(a, texts) == at.AST_LITERAL and ao_cf_callee(s, a, call) and
+            ao_texts_callee(s, a, call):
+            ao_set_true(a, texts)
         end
         if nested != 0 and at.KindOf(a, nested) == at.AST_LITERAL and ao_nested_callee(s, a, call):
             ao_set_true(a, nested)

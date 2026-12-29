@@ -1,0 +1,317 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "js"
+@fa "جاوااسکریپت"
+package js
+
+const _HOST := `
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const util = require("util");
+const url = require("url");
+const { createRequire } = require("module");
+
+const objects = [null];
+const ids = new Map();
+const freed = [];
+const loaded = new Map();
+let inbuf = Buffer.alloc(0);
+let depth = 0;
+let waiting = null;
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+function pause() { Atomics.wait(sleeper, 0, 0, 1); }
+
+function readLine() {
+  for (;;) {
+    const nl = inbuf.indexOf(10);
+    if (nl >= 0) {
+      const line = inbuf.toString("utf8", 0, nl);
+      inbuf = inbuf.subarray(nl + 1);
+      return line;
+    }
+    const chunk = Buffer.alloc(65536);
+    let n = 0;
+    try {
+      n = fs.readSync(0, chunk, 0, chunk.length, null);
+    } catch (e) {
+      if (e.code === "EAGAIN") { pause(); continue; }
+      if (e.code !== "EOF") throw e;
+    }
+    if (n === 0) return null;
+    inbuf = Buffer.concat([inbuf, chunk.subarray(0, n)]);
+  }
+}
+
+function send(text) {
+  const data = Buffer.from("\u0001" + text + "\n", "utf8");
+  let off = 0;
+  while (off < data.length) {
+    try {
+      off += fs.writeSync(1, data, off, data.length - off);
+    } catch (e) {
+      if (e.code !== "EAGAIN") throw e;
+      pause();
+    }
+  }
+}
+
+function hold(v) {
+  let id = ids.get(v);
+  if (id === undefined) {
+    id = freed.length ? freed.pop() : objects.length;
+    objects[id] = v;
+    ids.set(v, id);
+  }
+  return id;
+}
+
+function encode(v) {
+  switch (typeof v) {
+    case "undefined": return "u";
+    case "boolean": return v ? "t" : "f";
+    case "number": return "d" + (Object.is(v, -0) ? "-0" : String(v));
+    case "bigint": return "b" + v.toString();
+    case "string": return "s" + JSON.stringify(v);
+    case "function": return "F" + hold(v);
+    default: return v === null ? "n" : "h" + hold(v);
+  }
+}
+
+function decode(x) {
+  if (x === null || typeof x !== "object") return x;
+  if (x.h !== undefined) return objects[x.h];
+  if (x.u !== undefined) return undefined;
+  if (x.d !== undefined) return Number(x.d);
+  if (x.b !== undefined) return BigInt(x.b);
+  return proxy(x.f);
+}
+
+const proxies = new Map();
+
+function proxy(fid) {
+  let p = proxies.get(fid);
+  if (p) return p;
+  p = function (...args) {
+    send("c" + fid + " " + args.length);
+    for (const a of args) send(encode(a));
+    depth++;
+    try {
+      for (;;) {
+        const line = readLine();
+        if (line === null) process.exit(0);
+        const req = JSON.parse(line);
+        if (req[0] === "ret") return decode(req[1]);
+        try {
+          const r = run(req);
+          if (r instanceof Pending) reply(new Error("cannot wait inside a callback that JavaScript is calling"));
+          else answer(r);
+        } catch (e) {
+          reply(e);
+        }
+      }
+    } finally {
+      depth--;
+    }
+  };
+  proxies.set(fid, p);
+  return p;
+}
+
+function isNamespace(o) {
+  return o !== null && typeof o === "object" && Object.prototype.toString.call(o) === "[object Module]";
+}
+
+function member(o, k) {
+  if (isNamespace(o) && !(k in o) && o.default !== undefined && o.default !== null) return o.default[k];
+  return o[k];
+}
+
+function callable(f) {
+  return isNamespace(f) && typeof f.default === "function" ? f.default : f;
+}
+
+function load(name, dir) {
+  const key = dir + "\u0000" + name;
+  if (loaded.has(key)) return loaded.get(key);
+  const roots = [];
+  if (process.env.SALAM_NODE_ROOT) roots.push(process.env.SALAM_NODE_ROOT);
+  roots.push(process.cwd());
+  if (dir) roots.push(dir);
+  if (process.env.SALAM_NODE_EXE_DIR) roots.push(process.env.SALAM_NODE_EXE_DIR);
+  let missing = null;
+  for (const root of roots) {
+    const req = createRequire(path.join(path.resolve(root), "salam-entry.js"));
+    let found = null;
+    try {
+      found = req.resolve(name);
+    } catch (e) {
+      missing = e;
+      if (e.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") continue;
+    }
+    if (found !== null) {
+      try {
+        const m = req(name);
+        loaded.set(key, m);
+        return m;
+      } catch (e) {
+        if (e.code !== "ERR_REQUIRE_ESM" && e.code !== "ERR_REQUIRE_ASYNC_MODULE") throw e;
+      }
+    }
+    return new Pending(import(found !== null ? url.pathToFileURL(found).href : esmEntry(root, name)).then((m) => {
+      loaded.set(key, m);
+      return m;
+    }));
+  }
+  throw new Error("npm package '" + name + "' is not installed (run: salam add npm:" + name + ")" +
+    (missing && missing.code !== "MODULE_NOT_FOUND" ? ": " + missing.message : ""));
+}
+
+function esmEntry(root, name) {
+  const parts = name.split("/");
+  const scoped = name.startsWith("@") ? 2 : 1;
+  const base = parts.slice(0, scoped).join("/");
+  const sub = "./" + parts.slice(scoped).join("/");
+  let dir = path.resolve(root);
+  for (;;) {
+    const pkg = path.join(dir, "node_modules", base);
+    const manifest = path.join(pkg, "package.json");
+    if (fs.existsSync(manifest)) {
+      const json = JSON.parse(fs.readFileSync(manifest, "utf8"));
+      let e = json.exports;
+      let star = null;
+      const key = sub === "./" ? "." : sub;
+      if (e && typeof e === "object" && Object.keys(e)[0].startsWith(".")) {
+        if (key in e) e = e[key];
+        else {
+          const best = Object.keys(e).filter((k) => {
+            const at = k.indexOf("*");
+            return at >= 0 && key.length >= k.length && key.startsWith(k.slice(0, at)) && key.endsWith(k.slice(at + 1));
+          }).sort((a, b) => b.indexOf("*") - a.indexOf("*"))[0];
+          if (best) star = key.slice(best.indexOf("*"), key.length - (best.length - best.indexOf("*") - 1));
+          e = best ? e[best] : undefined;
+        }
+      } else if (key !== ".") e = null;
+      while (e && typeof e === "object") e = Array.isArray(e) ? e[0] : e.node || e.import || e.default;
+      const rel = typeof e === "string" ? (star === null ? e : e.split("*").join(star)) : key === "." ? json.module || json.main || "index.js" : key;
+      return url.pathToFileURL(path.join(pkg, rel)).href;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return name;
+    dir = up;
+  }
+}
+
+class Pending {
+  constructor(promise) { this.promise = promise; }
+}
+
+function run(req) {
+  const op = req[0];
+  switch (op) {
+    case "require": return load(req[1], req[2]);
+    case "global": return globalThis[req[1]];
+    case "get": return member(decode(req[1]), req[2]);
+    case "set": decode(req[1])[req[2]] = decode(req[3]); return undefined;
+    case "call": {
+      const t = decode(req[1]);
+      if (t === null || t === undefined) throw new TypeError("cannot call '" + req[2] + "' on " + t);
+      const f = callable(member(t, req[2]));
+      if (typeof f !== "function") throw new TypeError("'" + req[2] + "' is not a function");
+      return Reflect.apply(f, isNamespace(t) && !(req[2] in t) ? t.default : t, req[3].map(decode));
+    }
+    case "invoke": {
+      const f = callable(decode(req[1]));
+      if (typeof f !== "function") throw new TypeError("value is not a function");
+      return Reflect.apply(f, undefined, req[2].map(decode));
+    }
+    case "new": return Reflect.construct(callable(decode(req[1])), req[2].map(decode));
+    case "object": return {};
+    case "array": return req[1].map(decode);
+    case "parse": return JSON.parse(req[1]);
+    case "json": return JSON.stringify(decode(req[1]));
+    case "str": return String(decode(req[1]));
+    case "show": return util.inspect(decode(req[1]), { breakLength: Infinity, depth: 4 });
+    case "typeof": return typeof decode(req[1]);
+    case "keys": return Object.keys(decode(req[1]));
+    case "release": {
+      const id = req[1];
+      if (objects[id] !== undefined && objects[id] !== null) {
+        ids.delete(objects[id]);
+        objects[id] = null;
+        freed.push(id);
+      }
+      return undefined;
+    }
+    case "await": return new Pending(Promise.resolve(decode(req[1])));
+    case "sleep": return new Pending(new Promise((done) => setTimeout(done, req[1])));
+    case "run": return new Pending(new Promise((done) => { waiting = done; }));
+    case "num": return Number(decode(req[1]));
+    case "stop":
+      if (waiting) {
+        waiting();
+        waiting = null;
+      }
+      return undefined;
+    default: throw new Error("unknown request " + op);
+  }
+}
+
+function reply(error) {
+  const message = error && error.message !== undefined ? String(error.message) : String(error);
+  send("e" + JSON.stringify(message));
+}
+
+function answer(value) {
+  send(encode(value));
+}
+
+let unsettled = null;
+process.on("beforeExit", () => {
+  if (waiting) {
+    const done = waiting;
+    waiting = null;
+    done();
+  } else if (unsettled) unsettled(new Error("the promise can never settle: nothing is left to run"));
+});
+process.on("uncaughtException", (e) => process.stderr.write("uncaught JavaScript error: " + (e && e.stack || e) + "\n"));
+process.on("unhandledRejection", (e) => process.stderr.write("unhandled JavaScript rejection: " + (e && e.stack || e) + "\n"));
+
+async function serve() {
+  for (;;) {
+    const line = readLine();
+    if (line === null) break;
+    try {
+      let r = run(JSON.parse(line));
+      if (r instanceof Pending) {
+        const boxed = await new Promise((done, fail) => {
+          unsettled = fail;
+          r.promise.then((v) => done([v]), fail);
+        });
+        unsettled = null;
+        answer(boxed[0]);
+      } else {
+        answer(r);
+      }
+    } catch (e) {
+      unsettled = null;
+      reply(e);
+    }
+  }
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+serve();
+`

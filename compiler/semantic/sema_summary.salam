@@ -28,11 +28,39 @@ mut g_su_on := false
 mut g_su_names := HashMap {} as HashMap<str, int>
 mut g_su_idx := HashMap {} as HashMap<i64, int>
 mut g_su_pool := Vector {} as Vector<int>
-mut g_su_pm := HashMap {} as HashMap<int, int>
+mut g_su_pm := SuParents {}
 mut g_su_saw_lambda := false
 mut g_su_wide := 0
 mut g_su_soft := false
 mut g_su_blank := false
+
+pub struct SuParents:
+    pages: HashMap<int, int> = HashMap {} as HashMap<int, int>
+    slots: Vector<int> = Vector {}
+
+    pub func Put(id: int, parent: int):
+        key := id >> 8
+        mut base := this.pages.GetOr(key, -1)
+        if base < 0:
+            base = this.slots.Len()
+            repeat 256:
+                this.slots.Push(0)
+            end
+            this.pages.Put(key, base)
+        end
+        this.slots.Set(base + (id & 255), parent)
+    end
+
+    pub func Of(id: int): int:
+        base := this.pages.GetOr(id >> 8, -1)
+        ret base < 0 ? 0 : this.slots.Get(base + (id & 255))
+    end
+
+    pub func Free():
+        this.pages.Free()
+        this.slots.Free()
+    end
+end
 
 struct SuSrc:
     pub slot: int = -1
@@ -124,7 +152,7 @@ func su_flag(v: Vector<bool>, s &: Sema, fi: int, slot: int): bool:
     ret v.Get(s.sum_off.Get(fi) + slot)
 end
 
-func su_par_build(a &: at.Ast, nid: int, parent: int, pm &: HashMap<int, int>):
+func su_par_build(a &: at.Ast, nid: int, parent: int, pm &: SuParents):
     if nid == 0:
         ret
     end
@@ -154,11 +182,11 @@ func su_par_build(a &: at.Ast, nid: int, parent: int, pm &: HashMap<int, int>):
     end
 end
 
-func su_parent(pm &: HashMap<int, int>, nid: int): int:
-    ret pm.GetOr(nid, 0)
+func su_parent(pm &: SuParents, nid: int): int:
+    ret pm.Of(nid)
 end
 
-func su_in_lambda(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+func su_in_lambda(a &: at.Ast, pm &: SuParents, nid: int): bool:
     mut cur := su_parent(pm, nid)
     until cur != 0:
         if at.KindOf(a, cur) == at.AST_LAMBDA:
@@ -344,7 +372,7 @@ func su_may_take_held(s &: Sema, a &: at.Ast, call: int): bool:
     ret (ow_copy_shares(a, call) or not ow_reader_call(s, a, call)) and not su_prim_ts(ts)
 end
 
-func su_held_escapes(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_held_escapes(s &: Sema, a &: at.Ast, pm &: SuParents, r: int): bool:
     value := su_field_value(a, pm, r)
     p := su_parent(pm, value)
     if p == 0:
@@ -362,7 +390,7 @@ func su_held_escapes(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): b
         at.At(a, q).a == p and su_may_take_held(s, a, q)
 end
 
-func su_field_value(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
+func su_field_value(a &: at.Ast, pm &: SuParents, r: int): int:
     mut cur := r
     until true:
         p := su_parent(pm, cur)
@@ -377,7 +405,7 @@ func su_field_value(a &: at.Ast, pm &: HashMap<int, int>, r: int): int:
     end
 end
 
-func su_in_value_match(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+func su_in_value_match(a &: at.Ast, pm &: SuParents, nid: int): bool:
     mut cur := su_parent(pm, nid)
     until cur != 0:
         if at.KindOf(a, cur) == at.AST_MATCH:
@@ -391,7 +419,7 @@ func su_in_value_match(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
     ret false
 end
 
-func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_ret_direct(s &: Sema, a &: at.Ast, pm &: SuParents, r: int): bool:
     if not str.Equals(at.At(a, r).type_str, "str"):
         ret false
     end
@@ -437,7 +465,7 @@ func su_ret_direct(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): boo
 end
 
 func su_tt_direct(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, name: str, call: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, name: str, call: int
 ): bool:
     body := su_root(pm, call)
     mut refs := Vector {} as Vector<int>
@@ -466,7 +494,7 @@ func su_tt_direct(
     ret ok and unwrapped
 end
 
-func su_tail_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
+func su_tail_ok(s &: Sema, a &: at.Ast, pm &: SuParents, m: int): bool:
     if su_ret_direct(s, a, pm, m):
         ret true
     end
@@ -505,7 +533,7 @@ func su_tail_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
     ret ok
 end
 
-func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_payload_dir(a &: at.Ast, pm &: SuParents, r: int): bool:
     mut cur := r
     mut steps := 0
     until steps < 8:
@@ -527,7 +555,7 @@ func su_payload_dir(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret false
 end
 
-func su_try_arg(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_try_arg(a &: at.Ast, pm &: SuParents, r: int): bool:
     p := su_parent(pm, r)
     ret p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and at.At(a, p).is_throws
 end
@@ -537,7 +565,7 @@ func su_try_unwrap(a &: at.Ast, u: int, subj: int): bool:
         at.KindOf(a, subj) == at.AST_IDENTIFIER and str.StartsWith(at.At(a, subj).name, "__tt")
 end
 
-func su_try_value(a &: at.Ast, pm &: HashMap<int, int>, u: int): int:
+func su_try_value(a &: at.Ast, pm &: SuParents, u: int): int:
     mut m := su_parent(pm, u)
     mut steps := 0
     until m != 0 and at.KindOf(a, m) != at.AST_MATCH and steps < 8:
@@ -570,7 +598,7 @@ func su_alias_ts(ts: str): bool:
     ret str.Equals(ts, "str") or str.Equals(ts, "i8*") or str.Equals(ts, "u8*")
 end
 
-func su_asg_alias(a &: at.Ast, pm &: HashMap<int, int>, asg: int): int:
+func su_asg_alias(a &: at.Ast, pm &: SuParents, asg: int): int:
     n := at.At(a, asg)
     if n.op != tok.TK_ASSIGN or n.a == 0 or at.KindOf(a, n.a) != at.AST_IDENTIFIER or
         not str.Equals(at.At(a, n.a).type_str, "str"):
@@ -585,7 +613,7 @@ func su_asg_alias(a &: at.Ast, pm &: HashMap<int, int>, asg: int): int:
     ret found == 1 and su_in_scope(a, pm, decl, asg) ? decl : 0
 end
 
-func su_scope_within(a &: at.Ast, pm &: HashMap<int, int>, outer: int, inner: int): bool:
+func su_scope_within(a &: at.Ast, pm &: SuParents, outer: int, inner: int): bool:
     if at.KindOf(a, outer) != at.AST_IDENTIFIER:
         ret false
     end
@@ -601,8 +629,7 @@ end
 func su_classify0(
     s &: Sema,
     a &: at.Ast,
-    pm &: HashMap<int,
-    int>,
+    pm &: SuParents,
     id: int,
     decl_out &: int,
     via &: bool,
@@ -873,7 +900,7 @@ func su_classify0(
     ret SU_KEEP
 end
 
-func su_read_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+func su_read_arg(s &: Sema, a &: at.Ast, pm &: SuParents, call: int): bool:
     if su_call_fresh(s, a, call):
         ret false
     end
@@ -889,7 +916,7 @@ func su_read_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bo
     ret false
 end
 
-func su_passed_on(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+func su_passed_on(s &: Sema, a &: at.Ast, pm &: SuParents, call: int): bool:
     if su_call_fresh(s, a, call):
         ret false
     end
@@ -905,7 +932,7 @@ func su_passed_on(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): b
     ret false
 end
 
-func su_read_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): bool:
+func su_read_recv(s &: Sema, a &: at.Ast, pm &: SuParents, call: int): bool:
     mem := su_parent(pm, call)
     if mem == 0 or at.KindOf(a, mem) != at.AST_MEMBER or at.At(a, mem).a != call:
         ret false
@@ -917,7 +944,7 @@ func su_read_recv(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, call: int): b
     ret sf_recv_read_key(su_method_key(at.At(a, mem).name))
 end
 
-func su_root(pm &: HashMap<int, int>, id: int): int:
+func su_root(pm &: SuParents, id: int): int:
     mut cur := id
     mut p := su_parent(pm, cur)
     until p != 0:
@@ -927,7 +954,7 @@ func su_root(pm &: HashMap<int, int>, id: int): int:
     ret cur
 end
 
-func su_name_home(a &: at.Ast, pm &: HashMap<int, int>, body: int, decl: int): int:
+func su_name_home(a &: at.Ast, pm &: SuParents, body: int, decl: int): int:
     blk := su_parent(pm, decl)
     mut home := body
     repeat 2:
@@ -949,8 +976,7 @@ end
 func su_classify_d(
     s &: Sema,
     a &: at.Ast,
-    pm &: HashMap<int,
-    int>,
+    pm &: SuParents,
     id: int,
     depth: int,
     held: str,
@@ -1020,7 +1046,7 @@ func su_classify_d(
     ret worst
 end
 
-func su_classify(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, id: int): int:
+func su_classify(s &: Sema, a &: at.Ast, pm &: SuParents, id: int): int:
     ret su_classify_d(s, a, pm, id, 0, "", id)
 end
 
@@ -1433,7 +1459,7 @@ func su_pass_fresh(s &: Sema, a &: at.Ast, call: int, fi: int): bool:
     ret at.KindOf(a, arg) == at.AST_CALL and su_call_fresh(s, a, arg) and not sf_server_call(s, a, arg)
 end
 
-func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int): bool:
+func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, e: int, depth: int): bool:
     if e == 0 or depth > 8:
         ret false
     end
@@ -1472,7 +1498,7 @@ func su_fresh_expr(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
 end
 
 // Every arm of the 'match' makes a new text.
-func su_match_fresh(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int): bool:
+func su_match_fresh(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, m: int, depth: int): bool:
     if at.At(a, m).synthetic or not at.At(a, m).match_is_expr or not str.Equals(at.At(a, m).type_str, "str"):
         ret false
     end
@@ -1485,7 +1511,7 @@ func su_match_fresh(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, 
     ret ok
 end
 
-func su_in_scope(a &: at.Ast, pm &: HashMap<int, int>, decl: int, r: int): bool:
+func su_in_scope(a &: at.Ast, pm &: SuParents, decl: int, r: int): bool:
     blk := su_parent(pm, decl)
     if blk == 0 or at.KindOf(a, blk) != at.AST_BLOCK:
         ret false
@@ -1507,7 +1533,7 @@ func su_in_scope(a &: at.Ast, pm &: HashMap<int, int>, decl: int, r: int): bool:
     ret false
 end
 
-func su_ok_payload(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_ok_payload(a &: at.Ast, pm &: SuParents, r: int): bool:
     mut cur := r
     until cur != 0 and at.KindOf(a, cur) != at.AST_RETURN:
         cur = su_parent(pm, cur)
@@ -1519,7 +1545,7 @@ func su_ok_payload(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret rn.synthetic and not rn.is_throws and su_ret_payload(a, rn.a) == r
 end
 
-func su_decl_near(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int): int:
+func su_decl_near(a &: at.Ast, pm &: SuParents, body: int, r: int): int:
     mut decls := Vector {} as Vector<int>
     su_decls_named(a, body, at.At(a, r).name, decls)
     mut near := decls.Len() == 1 ? decls.Get(0) : 0
@@ -1541,7 +1567,7 @@ func su_free_apart(a &: at.Ast, r: int, c: int): bool:
 end
 
 func su_local_fresh(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, used: int, depth: int
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, used: int, depth: int
 ): bool:
     name := at.At(a, used).name
     if depth > 8 or str.Len(name) == 0:
@@ -1578,6 +1604,9 @@ func su_local_fresh(
         if su_free_apart(a, r, c):
             continue
         end
+        if at.At(a, r).ref_arg and su_hands_on(s, a, su_parent(pm, r), name):
+            continue
+        end
         if c == SU_READ or c == SU_RET:
             p := su_parent(pm, r)
             if c == SU_READ and p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r:
@@ -1607,7 +1636,7 @@ func su_text_borrowed(a &: at.Ast, e: int): bool:
 end
 
 func su_grown_local(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lits &: Vector<int>
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, name: str, lits &: Vector<int>
 ): bool:
     mut decls := Vector {} as Vector<int>
     su_decls_named(a, body, name, decls)
@@ -1727,7 +1756,7 @@ func su_lent_ret(s &: Sema, a &: at.Ast, fnid: int, e: int): bool:
         not om_renamed(a, at.At(a, fnid).a, at.At(a, root).name)
 end
 
-func su_blank_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int): bool:
+func su_blank_fn(s &: Sema, a &: at.Ast, pm &: SuParents, body: int): bool:
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
     mut ok := rets.Len() > 0
@@ -1760,7 +1789,7 @@ end
 
 // True for a local that another function may replace through '&:'.
 func su_ref_filled(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, name: str
+    s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int, name: str
 ): bool:
     if pkg_in_stdlib(s.own_file.Get(su_fn_idx(s, fnid))) or su_local_init(a, body, name) == 0:
         ret false
@@ -1776,7 +1805,7 @@ func su_ref_filled(
 end
 
 func su_grown_fn(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int, lits &: Vector<int>
+    s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int, lits &: Vector<int>
 ): bool:
     may_throw := at.At(a, fnid).is_throws
     mut rets := Vector {} as Vector<int>
@@ -1923,7 +1952,7 @@ func su_numbered(name: str, prefix: str): bool:
     ret true
 end
 
-func su_throw_facts(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, fi: int): bool:
+func su_throw_facts(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, fi: int): bool:
     if not s.sum_tfresh.Get(fi):
         ret false
     end
@@ -2026,7 +2055,7 @@ func su_sets_first(s &: Sema, a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
-func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
+func su_out_param(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, slot: int): bool:
     if slot < 1 or at.At(a, fnid).is_throws:
         ret false
     end
@@ -2084,7 +2113,7 @@ end
 // True for a 'v &: Vector<str>' that the function only gives new text to
 // and otherwise reads, also through other functions of this kind. A list
 // of the caller that starts empty then owns every text in it.
-func su_fill_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
+func su_fill_param(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, slot: int): bool:
     if slot < 1:
         ret false
     end
@@ -2118,13 +2147,13 @@ func su_fill_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, s
     ret ok
 end
 
-func su_gives_arg(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, call: int): bool:
+func su_gives_arg(s &: Sema, a &: at.Ast, pm &: SuParents, body: int, call: int): bool:
     arg := sf_call_child(a, call, 0)
     ret su_elem_push_ok(s, a, arg) == 1 or
         (str.Equals(at.At(a, arg).type_str, "str") and sf_given_name(s, a, body, pm, arg))
 end
 
-func su_gives_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, slot: int): bool:
+func su_gives_param(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, slot: int): bool:
     if slot < 1 or not at.At(a, at.Child(a, fnid, slot - 1)).is_ref:
         ret false
     end
@@ -2248,7 +2277,7 @@ func su_find_items(s &: Sema, a &: at.Ast, start: int):
 end
 
 func su_ref_fact(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int, facts: Vector<bool>
+    s &: Sema, a &: at.Ast, pm &: SuParents, r: int, facts: Vector<bool>
 ): bool:
     call := su_parent(pm, r)
     if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.At(a, call).a == r or g_sm_strict == 0:
@@ -2373,7 +2402,7 @@ func su_gf_merge(cur: str, add: str): str:
     ret out
 end
 
-func su_grow_field(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): str:
+func su_grow_field(s &: Sema, a &: at.Ast, pm &: SuParents, r: int): str:
     p := su_parent(pm, r)
     if p == 0:
         ret "*"
@@ -2401,7 +2430,7 @@ func su_grow_field(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): str
     ret "*"
 end
 
-func su_free_then_set(a &: at.Ast, pm &: HashMap<int, int>, r: int, name: str): bool:
+func su_free_then_set(a &: at.Ast, pm &: SuParents, r: int, name: str): bool:
     mut stmt := r
     mut blk := su_parent(pm, stmt)
     until blk != 0 and at.KindOf(a, blk) != at.AST_BLOCK:
@@ -2431,7 +2460,7 @@ func su_behind_pointer(a &: at.Ast, nid: int): bool:
     ret str.EndsWith(at.At(a, nid).type_str, "*")
 end
 
-func su_ref_adds(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+func su_ref_adds(s &: Sema, a &: at.Ast, pm &: SuParents, r: int): bool:
     mut cur := r
     mut p := su_parent(pm, cur)
     until p != 0 and (at.KindOf(a, p) == at.AST_CAST or
@@ -2728,8 +2757,15 @@ func su_elem_push_ok(s &: Sema, a &: at.Ast, arg: int): int:
     ret 0
 end
 
+// holder is a struct literal that may take the list as a field, or 0.
 func su_elem_local(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lits &: Vector<int>
+    s &: Sema,
+    a &: at.Ast,
+    pm &: SuParents,
+    body: int,
+    name: str,
+    lits &: Vector<int>,
+    holder: int
 ): bool:
     mut decls := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_VAR_DECL, decls)
@@ -2774,7 +2810,10 @@ func su_elem_local(
             break
         end
         pk := at.KindOf(a, p)
-        if pk == at.AST_RETURN:
+        if pk == at.AST_RETURN or su_ok_payload(a, pm, r):
+            continue
+        end
+        if holder != 0 and pk == at.AST_FIELD_INIT and su_parent(pm, p) == holder:
             continue
         end
         q := su_parent(pm, p)
@@ -2821,7 +2860,7 @@ func su_elem_local(
 end
 
 func su_elem_fn(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, lits &: Vector<int>
+    s &: Sema, a &: at.Ast, pm &: SuParents, body: int, lits &: Vector<int>
 ): bool:
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
@@ -2834,7 +2873,7 @@ func su_elem_fn(
         end
         k := at.KindOf(a, e)
         if k == at.AST_IDENTIFIER:
-            if not su_elem_local(s, a, pm, body, at.At(a, e).name, lits):
+            if not su_elem_local(s, a, pm, body, at.At(a, e).name, lits, 0):
                 ok = false
                 break
             end
@@ -3311,7 +3350,7 @@ func su_infer(s &: Sema, a &: at.Ast, start: int):
     end
 end
 
-func su_ret_dup(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int):
+func su_ret_dup(s &: Sema, a &: at.Ast, pm &: SuParents, fnid: int, body: int):
     may_throw := at.At(a, fnid).is_throws
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
@@ -3432,7 +3471,7 @@ pub func SuElemDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
         pkg_in_stdlib(s.own_file.Get(fi)):
         ret
     end
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, body, 0, pm)
     mut lits := Vector {} as Vector<int>
     ok := su_elem_fn(s, a, pm, body, lits)
@@ -3458,7 +3497,7 @@ pub func SuGrownDup(s &: Sema, a &: at.Ast, fnid: int, body: int):
     if fi < 0 or fi >= s.sum_grown.Len() or not s.sum_grown.Get(fi):
         ret
     end
-    mut pm := HashMap {} as HashMap<int, int>
+    mut pm := SuParents {}
     su_par_build(a, body, 0, pm)
     mut lits := Vector {} as Vector<int>
     if su_grown_fn(s, a, pm, fnid, body, lits):

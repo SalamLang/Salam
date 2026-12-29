@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new example, `examples/mobile/haptics`, plays the predefined effects and three vibration patterns and says what the device supports. Not yet felt on a phone. Part of #5698.
 - A `map view` in native builds (desktop, Android and iOS) can be moved by dragging and zoomed with the wheel or two fingers, keeps that place until the page asks for another one, and shows its `attribution` text in the corner. A press that moved the map is not a click. Checked with a headless window on Linux; not run on Windows, macOS or phones. Part of #5677.
 - `device.midiport` on Linux uses the ALSA sequencer as well as the raw devices: `Ports` also lists the ports of other programs (software synthesizers, sequencers, Midi Through), and `OpenVirtual` and `CanOpenVirtual` (`گشودن درگاه مجازی`, `درگاه مجازی دارد`) make virtual ports other programs can connect to. No library is needed. Checked in a Linux 7.0 virtual machine against `aseqsend`, `aseqdump`, `aconnect` and the `snd-virmidi` driver; not tried with real hardware. Other systems have no virtual ports yet. Part of #5663.
 - A web build with `storage = "indexeddb"` keeps a click made while the saved files are still being read and delivers it once the page has started, instead of losing it. Links work as before. Part of #5679.

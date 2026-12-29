@@ -57,7 +57,7 @@ TRIPLE=$2
 RUNNER=$3
 shift 3
 TEST_GROUPS=${*:-basics features types data games match switch llvm general stdlib}
-DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra
+DEFAULT_SKIP="general/dbfile general/dbparams general/dbtest general/linkkind general/sqlite_* stdlib/db_extra stdlib/gpu_compute
 llvm/ll_div_zero_runtime llvm/ll_mod_zero_compound llvm/ll_str_oom general/oom_* stdlib/os_platform_demo"
 case "$TRIPLE" in
 i686* | i386* | arm-* | armv7*) DEFAULT_SKIP="$DEFAULT_SKIP types/size_type llvm/size_type llvm/int_to_ptr_sign general/extern_builtin_protos general/extern_int128

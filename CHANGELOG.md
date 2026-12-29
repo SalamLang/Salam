@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.sensor` has `Magnetometer` and `Light` on the web, through the Generic Sensor API where the browser has it (Chromium with the extra sensor classes flag). Checked in headless Chromium with its virtual sensors, not on a phone. Part of #5654.
 - `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.
 - Pen strokes have a predicted point: `ui.PredictedCount` and `ui.PredictedPoint` (`شمار نقطه های پیش بینی شده`, `نقطه پیش بینی شده`), and the same pair in `gui.window`, give where a drawing pen is expected to be next, to shorten the visible lag of ink. In a browser these are its own predicted events; elsewhere it is one point continued in a straight line from the last two. Checked with made-up pen events, not with a real pen. Part of #5692.
 - `launcher.RequestReview` also works on iOS, where it shows the StoreKit review prompt; `HasReview` is true there. StoreKit is loaded when first used, so no project setting is needed. Built for iOS in CI, not tried on a device. Part of #5673.

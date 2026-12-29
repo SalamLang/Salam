@@ -18,6 +18,36 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 SRC=$ROOT/examples/uefi/hello.salam
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+fail=0
+
+if command -v clang >/dev/null 2>&1; then
+    printf '.globl ng_probe\nng_probe:\n    ret\n' >"$work/h.s"
+    for arch in x86_64 aarch64; do
+        clang --target="$arch-unknown-none-elf" -c "$work/h.s" -o "$work/h.o" || exit 1
+        if (cd "$work" && SALAM_STD="$ROOT/std" "$SALAM" build "$SRC" --backend=native \
+            --target="$arch-unknown-uefi" --link-object="$work/h.o" --output="$work/bad.efi" \
+            --log-level=error) >"$work/bad.log" 2>&1; then
+            echo "FAIL: $arch: an ELF object was accepted by a UEFI link"
+            exit 1
+        fi
+        grep -q "is an ELF object; a UEFI program needs a COFF object" "$work/bad.log" || {
+            cat "$work/bad.log"
+            echo "FAIL: $arch: the ELF object error is not the expected one"
+            exit 1
+        }
+        clang --target="$arch-unknown-windows-gnu" -c "$work/h.s" -o "$work/h.o" || exit 1
+        (cd "$work" && SALAM_STD="$ROOT/std" "$SALAM" build "$SRC" --backend=native \
+            --target="$arch-unknown-uefi" --link-object="$work/h.o" --output="$work/good.efi" \
+            --log-level=error) || {
+                echo "FAIL: $arch: a COFF object was refused by a UEFI link"
+                exit 1
+            }
+    done
+    echo "native-uefi-check: object format errors ok"
+fi
+
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
     echo "native-uefi-check: qemu-system-x86_64 not found, skipped"
     exit 0
@@ -47,9 +77,6 @@ if [ -z "$code" ] || [ -z "$vars" ]; then
     exit 0
 fi
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT INT TERM
-fail=0
 mkdir -p "$work/disk/EFI/BOOT"
 efi=$work/disk/EFI/BOOT/BOOTX64.EFI
 
@@ -68,11 +95,26 @@ opt=$((peoff + 24))
 subsystem=$(hex $((opt + 68)) 2)
 imports=$(hex $((opt + 112 + 8)) 4)
 relocs=$(hex $((opt + 112 + 5 * 8)) 4)
-[ "$magic" = 17744 ] || { echo "FAIL: not a PE file"; fail=1; }
-[ "$machine" = 34404 ] || { echo "FAIL: machine $machine, want x86-64"; fail=1; }
-[ "$subsystem" = 10 ] || { echo "FAIL: subsystem $subsystem, want 10 (EFI application)"; fail=1; }
-[ "$imports" = 0 ] || { echo "FAIL: the image has an import table"; fail=1; }
-[ "$relocs" != 0 ] || { echo "FAIL: the image has no base relocations"; fail=1; }
+[ "$magic" = 17744 ] || {
+    echo "FAIL: not a PE file"
+    fail=1
+}
+[ "$machine" = 34404 ] || {
+    echo "FAIL: machine $machine, want x86-64"
+    fail=1
+}
+[ "$subsystem" = 10 ] || {
+    echo "FAIL: subsystem $subsystem, want 10 (EFI application)"
+    fail=1
+}
+[ "$imports" = 0 ] || {
+    echo "FAIL: the image has an import table"
+    fail=1
+}
+[ "$relocs" != 0 ] || {
+    echo "FAIL: the image has no base relocations"
+    fail=1
+}
 
 cp "$vars" "$work/vars.fd"
 timeout "$LIMIT" qemu-system-x86_64 -machine q35 -m 256 \

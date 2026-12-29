@@ -25,49 +25,15 @@ import str
 import sync
 
 if SALAM_OS_LINUX:
-    link dynamic "gio-2.0"
-    link dynamic "gobject-2.0"
+    import os.dbus
+
     link dynamic "glib-2.0"
     extern:
-        func g_bus_get_sync(kind: int, cancellable: void*, error: void*): void*
-        func g_variant_new(format: str, ...): void*
-        func g_variant_new_string(text: str): void*
-        func g_variant_new_int32(value: i32): void*
-        func g_variant_new_byte(value: u8): void*
-        func g_variant_new_boolean(value: int): void*
-        func g_variant_type_new(text: str): void*
-        func g_variant_builder_new(kind: void*): void*
-        func g_variant_builder_add(builder: void*, format: str, ...)
-        func g_variant_builder_unref(builder: void*)
-        func g_dbus_connection_call_sync(
-            connection: void*,
-            destination: str,
-            path: str,
-            iface: str,
-            method: str,
-            params: void*,
-            reply: void*,
-            flags: int,
-            timeout: int,
-            cancellable: void*,
-            error: void*
-        ): void*
-        func g_dbus_connection_signal_subscribe(
-            connection: void*,
-            sender: void*,
-            iface: str,
-            member: str,
-            path: str,
-            arg0: void*,
-            flags: int,
-            callback: void*,
-            data: void*,
-            free_data: void*
-        ): u32
-        func g_variant_get(reply: void*, format: str, ...)
-        func g_variant_unref(value: void*)
-        func g_free(p: void*)
+        func g_timeout_add(ms: u32, handler: void*, data: void*): u32
     end
+
+    const _LX_NAME := "org.freedesktop.Notifications"
+    const _LX_PATH := "/org/freedesktop/Notifications"
 end
 
 if SALAM_OS_WINDOWS:
@@ -114,8 +80,10 @@ mut _permission := Permission {
 mut _last_error := ""
 
 if SALAM_OS_LINUX:
-    mut _lx_bus := null as void*
-    mut _lx_listening := false
+    mut _lx_bus := dbus.Bus {}
+    mut _lx_guard := sync.NewMutex()
+    mut _lx_timer := false
+    mut _lx_clicks := Vector {} as Vector<_LxClick>
 end
 
 if SALAM_OS_WINDOWS:
@@ -216,6 +184,13 @@ pub struct Notification:
     @en "data"
     @fa "داده"
     pub data: str = ""
+end
+
+if SALAM_OS_LINUX:
+    struct _LxClick:
+        pub id: str = ""
+        pub action: str = ""
+    end
 end
 
 if SALAM_OS_WINDOWS:
@@ -321,95 +296,97 @@ func _urgency_byte(note: Notification): u8:
 end
 
 if SALAM_OS_LINUX:
-    export:
-        func salam_notify_lx_action(
-            _connection: void*,
-            _sender: str,
-            _path: str,
-            _iface: str,
-            _signal: str,
-            params: void*,
-            _data: void*
-        ):
-            if params == null:
-                ret
-            end
-            // Params: (u id, s action_key)
-            nid_slot := mem.AllocateZeroed(8 as u64) as u32*
-            key_slot := mem.AllocateZeroed(8 as u64) as void**
-            g_variant_get(params, "(u&s)", nid_slot, key_slot)
-            nid := nid_slot[0]
-            key_ptr := key_slot[0]
-            mem.Free(nid_slot as void*)
-            mem.Free(key_slot as void*)
-            if key_ptr != null:
-                action_key := key_ptr as str
-                fallback := str.FromInt(nid as i64)
-                id := _logical_for(nid as int, fallback)
-                if action_key == "default":
-                    _fire_click(id)
-                else:
-                    _fire_action(id, action_key)
-                end
-                mem.Free(id as void*)
-                mem.Free(fallback as void*)
-            end
+    func _lx_action(m: dbus.Message):
+        if m.path != _LX_PATH:
+            ret
         end
+        try:
+            nid := (try (try m.Arg(0)).Uint()) as int
+            key := try (try m.Arg(1)).Str()
+            fallback := str.FromInt(nid as i64)
+            defer mem.Free(fallback as void*)
+            _lx_clicks.Push(_LxClick { id = _logical_for(nid, fallback), action = str.Clone(key) })
+        catch e:
+            e.Release()
+        end
+    end
 
-        func salam_notify_lx_closed(
-            _connection: void*,
-            _sender: str,
-            _path: str,
-            _iface: str,
-            _signal: str,
-            params: void*,
-            _data: void*
-        ):
-            if params == null:
-                ret
-            end
-            nid_slot := mem.AllocateZeroed(8 as u64) as u32*
-            g_variant_get(params, "(uu)", nid_slot, ((nid_slot as i64) + 4) as u32*)
-            nid := nid_slot[0]
-            mem.Free(nid_slot as void*)
-            id := _find_by_native(nid as int)
+    func _lx_closed(m: dbus.Message):
+        if m.path != _LX_PATH:
+            ret
+        end
+        try:
+            nid := (try (try m.Arg(0)).Uint()) as int
+            id := _find_by_native(nid)
             if id.Len() > 0:
                 _gone := _forget(id)
             end
             mem.Free(id as void*)
+        catch e:
+            e.Release()
         end
     end
 
-    func _lx_ensure():
-        if _lx_bus == null:
-            _lx_bus = g_bus_get_sync(2, null, null)
+    func _lx_listen() throw:
+        acted := dbus.SignalRule("", _LX_PATH, _LX_NAME, "ActionInvoked")
+        defer mem.Free(acted as void*)
+        try _lx_bus.AddMatch(acted)
+        closed := dbus.SignalRule("", _LX_PATH, _LX_NAME, "NotificationClosed")
+        defer mem.Free(closed as void*)
+        try _lx_bus.AddMatch(closed)
+        _lx_bus.OnSignal(_LX_NAME, "ActionInvoked", (m: dbus.Message): _lx_action(m) end)
+        _lx_bus.OnSignal(_LX_NAME, "NotificationClosed", (m: dbus.Message): _lx_closed(m) end)
+    end
+
+    func _lx_open(): bool:
+        if _lx_bus.IsOpen():
+            ret true
         end
-        if _lx_bus != null and not _lx_listening:
-            _lx_listening = true
-            _a := g_dbus_connection_signal_subscribe(
-                _lx_bus,
-                null,
-                "org.freedesktop.Notifications",
-                "ActionInvoked",
-                "/org/freedesktop/Notifications",
-                null,
-                0,
-                &salam_notify_lx_action,
-                null,
-                null
-            )
-            _c := g_dbus_connection_signal_subscribe(
-                _lx_bus,
-                null,
-                "org.freedesktop.Notifications",
-                "NotificationClosed",
-                "/org/freedesktop/Notifications",
-                null,
-                0,
-                &salam_notify_lx_closed,
-                null,
-                null
-            )
+        try:
+            _lx_bus.Close()
+            _lx_bus = try dbus.SessionBus()
+            try _lx_listen()
+        catch e:
+            e.Release()
+            _lx_bus.Close()
+            ret false
+        end
+        if not _lx_timer:
+            _lx_timer = true
+            _t := g_timeout_add(100 as u32, &salam_notify_lx_tick, null)
+        end
+        ret true
+    end
+
+    func _lx_deliver():
+        sync.Lock(_lx_guard)
+        if _lx_bus.IsOpen():
+            try:
+                _n := try _lx_bus.Dispatch(0)
+            catch e:
+                e.Release()
+                _lx_bus.Close()
+            end
+        end
+        clicks := _lx_clicks
+        _lx_clicks = Vector {} as Vector<_LxClick>
+        sync.Unlock(_lx_guard)
+        each c in clicks:
+            if c.action == "default":
+                _fire_click(c.id)
+            else:
+                _fire_action(c.id, c.action)
+            end
+            mem.Free(c.id as void*)
+            mem.Free(c.action as void*)
+        end
+        clicks.Free()
+    end
+
+    export:
+        func salam_notify_lx_tick(_data: void*): int:
+            _lx_deliver()
+            ret 1
         end
     end
 
@@ -418,7 +395,10 @@ if SALAM_OS_LINUX:
         script := "( if command -v canberra-gtk-play >/dev/null 2>&1; then canberra-gtk-play -i " +
             name +
             " -d salam; elif command -v paplay >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" +
-            name + ".oga ]; then paplay /usr/share/sounds/freedesktop/stereo/" + name + ".oga; elif command -v pw-play >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" + name + ".oga ]; then pw-play /usr/share/sounds/freedesktop/stereo/" + name + ".oga; fi ) >/dev/null 2>&1 &"
+            name + ".oga ]; then paplay /usr/share/sounds/freedesktop/stereo/" + name +
+            ".oga; elif command -v pw-play >/dev/null 2>&1 && [ -r /usr/share/sounds/freedesktop/stereo/" +
+            name + ".oga ]; then pw-play /usr/share/sounds/freedesktop/stereo/" + name +
+            ".oga; fi ) >/dev/null 2>&1 &"
         mut args := Vector {} as Vector<str>
         args.Push("-c")
         args.Push(script)
@@ -436,8 +416,10 @@ if SALAM_OS_LINUX:
     end
 
     func _os_request_permission(): Permission:
-        _lx_ensure()
-        if _lx_bus == null:
+        sync.Lock(_lx_guard)
+        opened := _lx_open()
+        sync.Unlock(_lx_guard)
+        if not opened:
             ret Permission {
                 granted = false,
                 denied = true,
@@ -448,34 +430,23 @@ if SALAM_OS_LINUX:
         ret Permission { granted = true }
     end
 
-    func _os_show(note: Notification): int:
-        _lx_ensure()
-        if _lx_bus == null:
-            ret -1
-        end
-        actions := g_variant_builder_new(g_variant_type_new("as"))
-        g_variant_builder_add(actions, "s", "default")
-        g_variant_builder_add(actions, "s", "Open")
-        each a in note.actions:
-            g_variant_builder_add(actions, "s", a.id)
-            g_variant_builder_add(actions, "s", a.label)
-        end
-        hints := g_variant_builder_new(g_variant_type_new("a{sv}"))
-        g_variant_builder_add(hints, "{sv}", "urgency", g_variant_new_byte(_urgency_byte(note)))
+    func _lx_hints(note: Notification): dbus.Value:
+        mut hints := dbus.Dict("s", "v")
+        hints.Put(dbus.String("urgency"), dbus.Variant(dbus.Byte(_urgency_byte(note))))
         if note.tag.Len() > 0 or note.group.Len() > 0:
-            g_variant_builder_add(hints, "{sv}", "x-canonical-append", g_variant_new_string("true"))
+            hints.Put(dbus.String("x-canonical-append"), dbus.Variant(dbus.String("true")))
         end
         if note.category.Len() > 0:
-            g_variant_builder_add(hints, "{sv}", "category", g_variant_new_string(note.category))
+            hints.Put(dbus.String("category"), dbus.Variant(dbus.String(note.category)))
         end
         if note.progress >= 0:
-            g_variant_builder_add(hints, "{sv}", "value", g_variant_new_int32(note.progress))
+            hints.Put(dbus.String("value"), dbus.Variant(dbus.Int32(note.progress)))
         end
         if note.sound.Len() == 0:
-            g_variant_builder_add(hints, "{sv}", "suppress-sound", g_variant_new_boolean(1))
+            hints.Put(dbus.String("suppress-sound"), dbus.Variant(dbus.Bool(true)))
         else:
             name := note.sound == "alert" ? "dialog-warning" : "message-new-instant"
-            g_variant_builder_add(hints, "{sv}", "sound-name", g_variant_new_string(name))
+            hints.Put(dbus.String("sound-name"), dbus.Variant(dbus.String(name)))
         end
         mut image_path := note.image
         if image_path.Len() == 0:
@@ -485,79 +456,89 @@ if SALAM_OS_LINUX:
             image_path = note.icon
         end
         if image_path.Len() > 0:
-            g_variant_builder_add(hints, "{sv}", "image-path", g_variant_new_string(image_path))
+            hints.Put(dbus.String("image-path"), dbus.Variant(dbus.String(image_path)))
         end
         if note.data.Len() > 0:
-            g_variant_builder_add(hints, "{sv}", "x-salam-data", g_variant_new_string(note.data))
+            hints.Put(dbus.String("x-salam-data"), dbus.Variant(dbus.String(note.data)))
+        end
+        ret hints
+    end
+
+    func _lx_call(
+        member: str, args: Vector<dbus.Value>, timeout_ms: int, out &: Vector<dbus.Value>
+    ): bool:
+        sync.Lock(_lx_guard)
+        defer sync.Unlock(_lx_guard)
+        if not _lx_open():
+            ret false
+        end
+        _lx_bus.timeout_ms = timeout_ms
+        try:
+            out = try _lx_bus.Call(_LX_NAME, _LX_PATH, _LX_NAME, member, args)
+            ret true
+        catch e:
+            e.Release()
+            ret false
+        end
+    end
+
+    func _os_show(note: Notification): int:
+        mut actions := Vector {} as Vector<dbus.Value>
+        actions.Push(dbus.String("default"))
+        actions.Push(dbus.String("Open"))
+        each a in note.actions:
+            actions.Push(dbus.String(a.id))
+            actions.Push(dbus.String(a.label))
         end
         title := _full_title(note)
         defer mem.Free(title as void*)
-        app_name := "Salam"
-        timeout := note.timeout_ms
-        params := g_variant_new(
-            "(susssasa{sv}i)",
-            app_name,
-            0 as u32,
-            note.icon,
-            title,
-            note.body,
-            actions,
-            hints,
-            timeout
-        )
-        g_variant_builder_unref(actions)
-        g_variant_builder_unref(hints)
-        reply := g_dbus_connection_call_sync(
-            _lx_bus,
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "Notify",
-            params,
-            null,
-            0,
-            5000,
-            null,
-            null
-        )
-        if reply == null:
+        mut args := Vector {} as Vector<dbus.Value>
+        args.Push(dbus.String("Salam"))
+        args.Push(dbus.Uint32(0 as u32))
+        args.Push(dbus.String(note.icon))
+        args.Push(dbus.String(title))
+        args.Push(dbus.String(note.body))
+        args.Push(dbus.Array("s", actions))
+        args.Push(_lx_hints(note))
+        args.Push(dbus.Int32(note.timeout_ms))
+        defer dbus.FreeValues(args)
+        mut out := Vector {} as Vector<dbus.Value>
+        if not _lx_call("Notify", args, 5000, out):
             ret -1
         end
-        nid_slot := mem.AllocateZeroed(8 as u64) as u32*
-        g_variant_get(reply, "(u)", nid_slot)
-        nid := nid_slot[0]
-        mem.Free(nid_slot as void*)
-        g_variant_unref(reply)
+        defer dbus.FreeValues(out)
+        mut nid := -1
+        if out.Len() > 0:
+            try:
+                nid = (try out.Get(0).Uint()) as int
+            catch e:
+                e.Release()
+            end
+        end
+        if nid < 0:
+            ret -1
+        end
         if note.sound.Len() > 0:
             _lx_play(note.sound)
         end
-        ret nid as int
+        ret nid
     end
 
     func _os_close(_id: str, native: int): bool:
-        _lx_ensure()
-        if _lx_bus == null or native < 0:
+        if native < 0:
             ret false
         end
-        params := g_variant_new("(u)", native as u32)
-        reply := g_dbus_connection_call_sync(
-            _lx_bus,
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "CloseNotification",
-            params,
-            null,
-            0,
-            3000,
-            null,
-            null
-        )
-        if reply != null:
-            g_variant_unref(reply)
-            ret true
+        mut args := Vector {} as Vector<dbus.Value>
+        args.Push(dbus.Uint32(native as u32))
+        defer dbus.FreeValues(args)
+        mut out := Vector {} as Vector<dbus.Value>
+        if not _lx_call(
+            "CloseNotification", args, 3000, out
+        ):
+            ret false
         end
-        ret false
+        dbus.FreeValues(out)
+        ret true
     end
 end
 

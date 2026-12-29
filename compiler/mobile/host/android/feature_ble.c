@@ -21,6 +21,7 @@ enum {
     BLE_MTU,
     BLE_REQUEST_RSSI,
     BLE_RSSI,
+    BLE_SCAN,
     BLE_METHODS
 };
 
@@ -40,6 +41,7 @@ static const char *const ble_names[BLE_METHODS][2] = {
     {"mtu", "(" BLE_STR ")I"},
     {"requestRssi", "(" BLE_STR ")Z"},
     {"rssi", "(" BLE_STR ")I"},
+    {"scan", "(" BLE_STR "I)Z"},
 };
 
 static jclass ble_cls;
@@ -122,6 +124,17 @@ int salam_host_ble_supported(void)
     int r = 0;
     if (ble_begin(&c, BLE_SUPPORTED, NULL, NULL, NULL, NULL)) {
         r = (*c.env)->CallStaticBooleanMethod(c.env, ble_cls, c.mid) ? 1 : 0;
+    }
+    ble_end(&c);
+    return r;
+}
+
+int salam_host_ble_scan(const char *filter, int seconds)
+{
+    ble_call c;
+    int r = 0;
+    if (ble_begin(&c, BLE_SCAN, filter, NULL, NULL, NULL)) {
+        r = (*c.env)->CallStaticBooleanMethod(c.env, ble_cls, c.mid, c.s[0], (jint)seconds) ? 1 : 0;
     }
     ble_end(&c);
     return r;

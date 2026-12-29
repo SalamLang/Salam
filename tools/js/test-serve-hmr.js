@@ -156,7 +156,7 @@ async function mustListen(port, name, log) {
   fs.mkdirSync(site);
   const src = path.join(site, "app.salam");
   fs.writeFileSync(src, appSource("v1", "count", "0"));
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = 20000 + Math.floor(Math.random() * 12000);
   const log = path.join(dir, "serve.log");
   let server = start(["serve", src], dir, port, log);
   let browser = null;
@@ -419,7 +419,11 @@ async function mustListen(port, name, log) {
         const r = await fetch("http://127.0.0.1:" + port3 + C.page);
         return r.status === 200;
       }, 240000);
-      check("the " + C.lang + " server rendered project starts", !!up);
+      check(
+        "the " + C.lang + " server rendered project starts",
+        !!up,
+        up ? undefined : fs.readFileSync(log, "utf8").slice(-3000),
+      );
       await page.goto("http://127.0.0.1:" + port3 + C.page);
       await page.evaluate(() => {
         window.__marker = "alive";

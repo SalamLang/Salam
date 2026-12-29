@@ -204,8 +204,15 @@ lambda body does (`sema_owncb.salam`):
   is returning while `this`, a parameter or a global still names that storage.
 
 A parameter or capture that the lambda assigns, uses in a nested lambda or
-shadows is not followed, and neither is a captured struct that holds a
-container.
+shadows is not followed.
+
+A captured struct that holds a `Vector` or `HashMap` is followed through its
+fields: `holder.items.Push(n)` in the lambda counts as growth of
+`holder.items`. This needs the lambda to use the struct only through fields,
+without assigning them, passing them by reference, taking their address or
+calling a method of a struct; otherwise the struct is not followed. A field
+reached through a pointer is shared with the outer name, so growing it is not
+a problem.
 
 A callback parameter is followed when the program shows every value it can get
 (`sema_ownpass.salam`): the function is private, not generic, not a method and
@@ -225,8 +232,8 @@ Then
 A callback in a struct field is followed when the struct is a local built from
 a literal that gives the field a lambda, and is only used to read fields, to
 call them and, for a `mut` struct, to assign other fields. Assigning the struct
-again or assigning the callback field ends this. Containers that such a lambda captures are not
-followed in either case.
+again or assigning the callback field ends this. A container that the lambda of
+such a field captures and grows is moved when the field is called.
 
 A lambda passed to a function or method declared in the program is also checked
 for the containers it captures. The lambda may be written at the call
@@ -248,13 +255,13 @@ callback it reaches only reads and grows the row.
 The lambda of the handing call may also be a parameter of the calling function,
 as in `apply(f, row)` where `f` was passed in. That function must be private,
 not generic, not a method and not `throw`, only called directly, every call must
-pass a lambda or a name bound once to one for `f`, and `f` may only be called or
-passed by value to a declared function. The growth is reported when every one of
-those lambdas grows the row.
+pass a lambda, a name bound once to one, or its own callback parameter that
+follows the same rules (four steps at most) for `f`, and `f` may only be called
+or passed by value to a declared function. The growth is reported when every one
+of those lambdas grows the row.
 
 Not covered: growth through any other function value (a parameter or a field
-outside these cases, a `mut` or reassigned variable, a lambda handed on through
-two or more callers' parameters) is not
+outside these cases, a `mut` or reassigned variable) is not
 summarized, because the callee is not known, so passing a row to one is treated
 as a read.
 
@@ -620,6 +627,11 @@ happens under the ordering rules above, in the same statements and in
 Statement `match` arms are handled like any other block. The arm blocks of a
 `match` that yields a value, and of a statement `match` inside such an arm, are
 left alone; blocks nested deeper inside them are handled.
+
+In a statement `match` arm a local can also be assigned or passed to an out
+parameter, like in any other block. A function that returns a local which it
+filled through an out parameter counts as returning new text, so the caller
+frees it.
 
 A condition of an `until` loop that holds such a temporary is moved into the
 body: the loop becomes `until true` and starts with `if not cond: break end`,
@@ -988,7 +1000,7 @@ A local qualifies when:
 - it is declared once in the function and is not captured by a lambda;
 - every use only reads it (the read-only rules of the immutable case), or is
   `ret` of it, or is an assignment `x = e` / `x += e` that is a statement of a
-  block (not a match arm). `x += e` needs a `str`, number, `char` or `bool`
+  block (not an arm of a `match` that yields a value). `x += e` needs a `str`, number, `char` or `bool`
   right side, which the rewrite joins as `x + e`;
 - an assignment whose right side reads `x` must have a fresh right side, so
   the new value can never alias the one being freed;

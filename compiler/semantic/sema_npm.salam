@@ -1,0 +1,588 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package semantic
+
+import str
+
+include at "../ast.salam"
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include tok "../token.salam"
+
+const NPM_JS := "__salam_js"
+const NPM_MAX_PARAMS := 6
+
+func npm_remember(s &: Sema, nid: int, t: int):
+    s.npm_nodes.Push(nid)
+    s.npm_types.Push(t)
+end
+
+func npm_recall(s &: Sema, nid: int): int:
+    mut i := s.npm_nodes.Len() - 1
+    until i >= 0:
+        if s.npm_nodes.Get(i) == nid:
+            t := s.npm_types.Get(i)
+            last := s.npm_nodes.Len() - 1
+            s.npm_nodes.Set(i, s.npm_nodes.Get(last))
+            s.npm_types.Set(i, s.npm_types.Get(last))
+            s.npm_nodes.Pop()
+            s.npm_types.Pop()
+            ret t
+        end
+        i--
+    end
+    ret TYPE_NONE
+end
+
+func npm_checked(s &: Sema, a &: at.Ast, nid: int): int:
+    t := sema_check_expr(s, a, nid)
+    npm_remember(s, nid, t)
+    ret t
+end
+
+func npm_string_node(a &: at.Ast, text: str, sp: co.SrcSpan): int:
+    id := new_node_at(a, at.AST_LITERAL, sp)
+    mut n := at.Get(a, id)
+    n.op = tok.TK_STRING
+    n.value_kind = tok.TV_STRING
+    n.value_str = text
+    at.Put(a, id, n)
+    escaped := str.Replace(str.Replace(text, "\\", "\\\\"), "\"", "\\\"")
+    at.SetName(a, id, co.Share("\"" + escaped + "\""))
+    ret id
+end
+
+func npm_ident(a &: at.Ast, name: str, sp: co.SrcSpan): int:
+    id := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, id, name)
+    ret id
+end
+
+func npm_member_call(a &: at.Ast, obj: int, method: str, args: Vector<int>, sp: co.SrcSpan): int:
+    callee := new_node_at(a, at.AST_MEMBER, sp)
+    mut cn := at.Get(a, callee)
+    cn.a = obj
+    at.Put(a, callee, cn)
+    at.SetName(a, callee, method)
+    call := new_node_at(a, at.AST_CALL, sp)
+    mut n := at.Get(a, call)
+    n.a = callee
+    n.list = args
+    at.Put(a, call, n)
+    ret call
+end
+
+func npm_replace(a &: at.Ast, nid: int, with_node: int):
+    src := at.Get(a, with_node)
+    mut n := at.Get(a, nid)
+    n.kind = src.kind
+    n.a = src.a
+    n.b = src.b
+    n.list = src.list
+    n.name = src.name
+    n.value_kind = src.value_kind
+    n.value_str = src.value_str
+    n.op = src.op
+    at.Put(a, nid, n)
+    npm_disown(a, with_node)
+end
+
+func npm_disown(a &: at.Ast, nid: int):
+    mut n := at.Get(a, nid)
+    n.list = Vector {} as Vector<int>
+    at.Put(a, nid, n)
+end
+
+func npm_expand_imports(
+    a &: at.Ast, prog: int, dir: str, lang: str, for_js: bool, seen &: str
+):
+    mut pn := at.Get(a, prog)
+    mut imports := Vector {} as Vector<int>
+    mut rest := Vector {} as Vector<int>
+    mut globals := Vector {} as Vector<int>
+    mut found := false
+    mut lib_name := ""
+    repeat pn.list.Len() in i:
+        d := at.Get(a, pn.list.Get(i))
+        if d.kind == at.AST_IMPORT and d.value_kind != tok.TV_STRING and (str.Equals(
+            d.name, "js"
+        ) or str.Equals(
+            d.name, "جاوااسکریپت"
+        )):
+            lib_name = d.name
+        end
+    end
+    mut add_lib := lib_name.Len() == 0
+    if add_lib:
+        lib_name = lang.Len() > 0 and str.Equals(lang, "fa") ? "جاوااسکریپت" : "js"
+    end
+    repeat pn.list.Len() in i:
+        id := pn.list.Get(i)
+        d := at.Get(a, id)
+        if d.kind != at.AST_IMPORT or d.value_kind != tok.TV_STRING or not str.StartsWith(
+            d.value_str, co.NPM_PREFIX
+        ):
+            if d.kind == at.AST_IMPORT or d.kind == at.AST_LINK:
+                imports.Push(id)
+            else:
+                rest.Push(id)
+            end
+            continue
+        end
+        found = true
+        sp := span_of(a, id)
+        spec := co.NpmSpec(d.value_str)
+        local := d.name.Len() > 0 ? d.name : co.NpmLocalName(spec)
+        key := co.Share("\n" + dir + "\t" + local + "\t" + spec + "\n")
+        if str.Contains(seen, key):
+            continue
+        end
+        seen = co.Share(seen + key)
+        if add_lib:
+            add_lib = false
+            lib := new_node_at(a, at.AST_IMPORT, sp)
+            at.SetName(a, lib, lib_name)
+            imports.Push(lib)
+        end
+        mut call_args := Vector {} as Vector<int>
+        mut maker := str.Equals(
+            lib_name, "js"
+        ) ? "Require" : "واردکردن"
+        if for_js:
+            maker = str.Equals(lib_name, "js") ? "Adopt" : "پذیرفتن"
+            mut literal := Vector {} as Vector<int>
+            literal.Push(npm_string_node(a, spec, sp))
+            call_args.Push(
+                npm_member_call(a, npm_ident(a, lib_name, sp), "salam_js_require", literal, sp)
+            )
+        else:
+            call_args.Push(npm_string_node(a, spec, sp))
+            own_dir := str.Substr(dir, 0, dir.Len())
+            call_args.Push(npm_string_node(a, co.Share(own_dir), sp))
+        end
+        decl := new_node_at(a, at.AST_VAR_DECL, sp)
+        mut vn := at.Get(a, decl)
+        vn.a = npm_member_call(a, npm_ident(a, lib_name, sp), maker, call_args, sp)
+        vn.file_boundary = d.file_boundary
+        at.Put(a, decl, vn)
+        at.SetName(a, decl, local)
+        globals.Push(decl)
+    end
+    if not found:
+        imports.Free()
+        rest.Free()
+        globals.Free()
+        ret
+    end
+    repeat globals.Len() in g:
+        imports.Push(globals.Get(g))
+    end
+    repeat rest.Len() in r:
+        imports.Push(rest.Get(r))
+    end
+    rest.Free()
+    globals.Free()
+    pn.list.Free()
+    pn.list = imports
+    at.Put(a, prog, pn)
+end
+
+func npm_is_value(s &: Sema, t: int): bool:
+    if s.js_pk == 0 or t < 0 or ty_at(s, t).kind != TY_STRUCT:
+        ret false
+    end
+    ssym := struct_sym_of(s, t)
+    if ssym == 0:
+        ret false
+    end
+    sv := sym_at(s, ssym)
+    ret str.Equals(sv.name, "Value") and str.Equals(sv.pkgname, "js")
+end
+
+func npm_method_declared(s &: Sema, a &: at.Ast, t: int, name: str): bool:
+    ssym := struct_sym_of(s, t)
+    members := sym_at(s, ssym).members
+    if scope_lookup_local(s, members, name) != 0:
+        ret true
+    end
+    all := scope_at(s, members)
+    repeat all.symbols.Len() in i:
+        m := sym_at(s, all.symbols.Get(i))
+        if m.decl != 0 and at.Get(a, m.decl).ext != 0 and aliases_have(
+            at.Aliases(a, at.Get(a, m.decl).ext), s.lang, name
+        ):
+            ret true
+        end
+    end
+    ret false
+end
+
+func npm_spell(s &: Sema, a &: at.Ast, members: int, name: str): str:
+    m := scope_lookup_local(s, members, name)
+    if m == 0:
+        ret name
+    end
+    decl := sym_at(s, m).decl
+    if decl == 0 or at.Get(a, decl).ext == 0:
+        ret name
+    end
+    local := alias_for_lang(at.Aliases(a, at.Get(a, decl).ext), s.lang)
+    ret local.Len() > 0 ? local : name
+end
+
+func npm_spell_value(s &: Sema, a &: at.Ast, t: int, name: str): str:
+    ret npm_spell(s, a, sym_at(s, struct_sym_of(s, t)).members, name)
+end
+
+func npm_spell_lib(s &: Sema, a &: at.Ast, name: str): str:
+    ret npm_spell(s, a, sym_at(s, s.js_pk).members, name)
+end
+
+func npm_bind_lib(s &: Sema):
+    if scope_lookup(s, s.cur, NPM_JS) != 0:
+        ret
+    end
+    pkv := sym_at(s, s.js_pk)
+    bind := symbol_new(s, SYM_PACKAGE, NPM_JS)
+    mut bv := sym_at(s, bind)
+    bv.members = pkv.members
+    bv.pkgname = pkv.pkgname
+    bv.decl = pkv.decl
+    sym_put(s, bind, bv)
+    _d := scope_define(s, s.global, bind)
+end
+
+func npm_value_of(s &: Sema, a &: at.Ast, arg: int): int:
+    if at.KindOf(a, arg) == at.AST_ARRAY_LIT:
+        ret npm_literal_array(s, a, arg)
+    end
+    t := npm_checked(s, a, arg)
+    if type_is_error(s, t) or npm_is_value(s, t):
+        ret arg
+    end
+    npm_bind_lib(s)
+    sp := span_of(a, arg)
+    mut wrapper := "Of"
+    if t >= 0 and ty_at(s, t).kind == TY_FUNC:
+        fv := ty_at(s, t)
+        returns := fv.elem >= 0 and ty_at(s, fv.elem).kind != TY_VOID
+        if fv.params.Len() > NPM_MAX_PARAMS:
+            serr(s, 12, sp, i18.Tr("a callback passed to JavaScript takes at most 6 parameters"))
+        end
+        wrapper = co.Share((returns ? "Fn" : "Pr") + str.FromInt(fv.params.Len()))
+    end
+    mut one := Vector {} as Vector<int>
+    one.Push(arg)
+    ret npm_member_call(a, npm_ident(a, NPM_JS, sp), npm_spell_lib(s, a, wrapper), one, sp)
+end
+
+func npm_literal_array(s &: Sema, a &: at.Ast, arg: int): int:
+    npm_bind_lib(s)
+    sp := span_of(a, arg)
+    n := at.Get(a, arg)
+    mut items := Vector {} as Vector<int>
+    repeat n.list.Len() in i:
+        items.Push(npm_value_of(s, a, n.list.Get(i)))
+    end
+    empty := items.Len() == 0
+    mut args := Vector {} as Vector<int>
+    if not empty:
+        args.Push(npm_array_node(a, items, sp))
+    end
+    method := npm_spell_lib(s, a, empty ? "EmptyArray" : "Array")
+    ret npm_member_call(a, npm_ident(a, NPM_JS, sp), method, args, sp)
+end
+
+func npm_array_node(a &: at.Ast, items: Vector<int>, sp: co.SrcSpan): int:
+    id := new_node_at(a, at.AST_ARRAY_LIT, sp)
+    mut n := at.Get(a, id)
+    n.list = items
+    at.Put(a, id, n)
+    ret id
+end
+
+func npm_shape_args(
+    s &: Sema, a &: at.Ast, call: int, t: int, with_args: str, without: str, name: str
+):
+    mut n := at.Get(a, call)
+    sp := span_of(a, call)
+    mut wrapped := Vector {} as Vector<int>
+    repeat n.list.Len() in i:
+        wrapped.Push(npm_value_of(s, a, n.list.Get(i)))
+    end
+    mut args := Vector {} as Vector<int>
+    if name.Len() > 0:
+        args.Push(npm_string_node(a, name, sp))
+    end
+    has_args := wrapped.Len() > 0
+    if has_args:
+        args.Push(npm_array_node(a, wrapped, sp))
+    end
+    method := npm_spell_value(s, a, t, has_args ? with_args : without)
+    at.SetName(a, n.a, method)
+    n = at.Get(a, call)
+    n.list = args
+    at.Put(a, call, n)
+end
+
+func npm_rewrite_call(s &: Sema, a &: at.Ast, call: int): bool:
+    if s.js_pk == 0:
+        ret false
+    end
+    callee := at.Get(a, call).a
+    if callee == 0:
+        ret false
+    end
+    if at.KindOf(a, callee) == at.AST_IDENTIFIER:
+        sy := scope_lookup(s, s.cur, at.Get(a, callee).name)
+        if sy == 0:
+            ret false
+        end
+        sv := sym_at(s, sy)
+        if (sv.kind != SYM_VAR and sv.kind != SYM_PARAM and sv.kind != SYM_CONST) or
+            not npm_is_value(s, sv.ty):
+            ret false
+        end
+        sp := span_of(a, callee)
+        member := new_node_at(a, at.AST_MEMBER, sp)
+        mut mn := at.Get(a, member)
+        mn.a = callee
+        at.Put(a, member, mn)
+        at.SetName(a, member, "InvokeWith")
+        mut n := at.Get(a, call)
+        n.a = member
+        at.Put(a, call, n)
+        npm_shape_args(s, a, call, sym_at(s, sy).ty, "InvokeWith", "Invoke0", "")
+        ret true
+    end
+    if at.KindOf(a, callee) == at.AST_CALL or at.KindOf(a, callee) == at.AST_INDEX:
+        ct := npm_checked(s, a, callee)
+        if not npm_is_value(s, ct):
+            ret false
+        end
+        sp2 := span_of(a, callee)
+        invoke := new_node_at(a, at.AST_MEMBER, sp2)
+        mut iv := at.Get(a, invoke)
+        iv.a = callee
+        at.Put(a, invoke, iv)
+        at.SetName(a, invoke, "InvokeWith")
+        mut cn := at.Get(a, call)
+        cn.a = invoke
+        at.Put(a, call, cn)
+        npm_shape_args(s, a, call, ct, "InvokeWith", "Invoke0", "")
+        ret true
+    end
+    if at.KindOf(a, callee) != at.AST_MEMBER:
+        ret false
+    end
+    obj := at.Get(a, callee).a
+    if obj == 0:
+        ret false
+    end
+    if at.KindOf(a, obj) == at.AST_IDENTIFIER:
+        osy := scope_lookup(s, s.cur, at.Get(a, obj).name)
+        if osy == 0:
+            ret false
+        end
+        okind := sym_at(s, osy).kind
+        if okind != SYM_VAR and okind != SYM_PARAM and okind != SYM_CONST:
+            ret false
+        end
+    end
+    t := npm_checked(s, a, obj)
+    if not npm_is_value(s, t):
+        ret false
+    end
+    name := written_name(a, callee)
+    current := at.Get(a, callee).name
+    if str.Equals(current, "New") or str.Equals(current, "جدید"):
+        npm_shape_args(s, a, call, t, "NewWith", "New0", "")
+        ret true
+    end
+    if not npm_method_declared(s, a, t, at.Get(a, callee).name):
+        npm_shape_args(s, a, call, t, "CallWith", "Call0", name)
+        ret true
+    end
+    if (str.Equals(current, "Set") or str.Equals(current, "تنظیم")) and at.ChildCount(a, call) == 2:
+        mut n := at.Get(a, call)
+        mut args := Vector {} as Vector<int>
+        args.Push(n.list.Get(0))
+        args.Push(npm_value_of(s, a, n.list.Get(1)))
+        n = at.Get(a, call)
+        n.list = args
+        at.Put(a, call, n)
+    end
+    ret false
+end
+
+
+func npm_rewrite_member(s &: Sema, a &: at.Ast, nid: int, obj_type: int, name: str): bool:
+    if str.Equals(s.pkg, "js") or not npm_is_value(s, obj_type):
+        ret false
+    end
+    sp := span_of(a, nid)
+    mut args := Vector {} as Vector<int>
+    args.Push(npm_string_node(a, name, sp))
+    npm_remember(s, at.Get(a, nid).a, obj_type)
+    call := npm_member_call(a, at.Get(a, nid).a, npm_spell_value(s, a, obj_type, "Get"), args, sp)
+    npm_replace(a, nid, call)
+    ret true
+end
+
+func npm_statement(a &: at.Ast, nid: int, expr: int):
+    mut st := at.Get(a, nid)
+    st.kind = at.AST_EXPR_STMT
+    st.a = expr
+    st.b = 0
+    st.op = 0
+    at.Put(a, nid, st)
+end
+
+func npm_rewrite_index(s &: Sema, a &: at.Ast, nid: int, obj_type: int, key_type: int): bool:
+    if str.Equals(s.pkg, "js") or not npm_is_value(s, obj_type):
+        ret false
+    end
+    n := at.Get(a, nid)
+    npm_remember(s, n.a, obj_type)
+    npm_remember(s, n.b, key_type)
+    mut args := Vector {} as Vector<int>
+    args.Push(n.b)
+    method := type_is_integer(s, key_type) ? "At" : "Get"
+    npm_replace(
+        a,
+        nid,
+        npm_member_call(a, n.a, npm_spell_value(s, a, obj_type, method), args, span_of(a, nid))
+    )
+    ret true
+end
+
+func npm_reads_part(a &: at.Ast, call: int): bool:
+    callee := at.Get(a, call).a
+    if callee == 0:
+        ret false
+    end
+    name := at.Get(a, callee).name
+    ret str.Equals(name, "Get") or str.Equals(name, "At") or str.Equals(name, "دریافت") or
+        str.Equals(name, "خانه")
+end
+
+func npm_refuses_const(s &: Sema, a &: at.Ast, nid: int, target: int): bool:
+    mut root := target
+    until root != 0 and at.KindOf(a, root) != at.AST_IDENTIFIER:
+        if at.KindOf(a, root) == at.AST_CALL and not npm_reads_part(a, root):
+            ret false
+        end
+        root = at.Get(a, root).a
+    end
+    if root == 0:
+        ret false
+    end
+    sy := scope_lookup(s, s.cur, at.Get(a, root).name)
+    if sy == 0 or sym_at(s, sy).kind != SYM_CONST:
+        ret false
+    end
+    serr(
+        s,
+        13,
+        span_of(a, nid),
+        co.Format1(
+            i18.Tr(
+                "cannot assign to '%s': a 'const' binding is fully immutable, including its elements and fields"
+            ),
+            co.ArgStr(sym_at(s, sy).name)
+        )
+    )
+    ret true
+end
+
+func npm_rewrite_assign(s &: Sema, a &: at.Ast, nid: int): bool:
+    if s.js_pk == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.op == tok.TK_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_INDEX:
+        target := at.Get(a, n.a)
+        if target.a == 0:
+            ret false
+        end
+        base := npm_checked(s, a, target.a)
+        if not npm_is_value(s, base):
+            ret false
+        end
+        if npm_refuses_const(s, a, nid, target.a):
+            ret true
+        end
+        mut pair := Vector {} as Vector<int>
+        pair.Push(target.b)
+        pair.Push(npm_value_of(s, a, n.b))
+        key := npm_checked(s, a, target.b)
+        method := type_is_integer(s, key) ? "SetAt" : "Set"
+        npm_statement(
+            a,
+            nid,
+            npm_member_call(
+                a,
+                target.a,
+                npm_spell_value(s, a, base, method),
+                pair,
+                span_of(a, nid)
+            )
+        )
+        ret true
+    end
+    if n.op != tok.TK_ASSIGN or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    lhs := at.Get(a, n.a)
+    if lhs.a == 0:
+        ret false
+    end
+    if at.KindOf(a, lhs.a) == at.AST_IDENTIFIER:
+        sy := scope_lookup(s, s.cur, at.Get(a, lhs.a).name)
+        if sy == 0:
+            ret false
+        end
+        kind := sym_at(s, sy).kind
+        if kind != SYM_VAR and kind != SYM_PARAM and kind != SYM_CONST:
+            ret false
+        end
+    end
+    t := npm_checked(s, a, lhs.a)
+    if not npm_is_value(s, t):
+        ret false
+    end
+    if npm_refuses_const(s, a, nid, lhs.a):
+        ret true
+    end
+    sp := span_of(a, nid)
+    mut args := Vector {} as Vector<int>
+    args.Push(npm_string_node(a, written_name(a, n.a), sp))
+    args.Push(npm_value_of(s, a, n.b))
+    npm_statement(a, nid, npm_member_call(a, lhs.a, npm_spell_value(s, a, t, "Set"), args, sp))
+    ret true
+end
+
+func npm_call_on(s &: Sema, a &: at.Ast, expr: int, t: int, method: str): int:
+    npm_bind_lib(s)
+    spelled := npm_spell_value(s, a, t, method)
+    moved := new_node_at(a, at.KindOf(a, expr), span_of(a, expr))
+    at.Put(a, moved, at.Get(a, expr))
+    npm_remember(s, moved, t)
+    call := npm_member_call(a, moved, spelled, Vector {} as Vector<int>, span_of(a, expr))
+    mut owner := at.Get(a, expr)
+    owner.list = Vector {} as Vector<int>
+    at.Put(a, expr, owner)
+    npm_replace(a, expr, call)
+    ret sema_check_expr(s, a, expr)
+end

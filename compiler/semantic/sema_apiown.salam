@@ -20,6 +20,7 @@ include tok "../token.salam"
 const AO_FLAG := "__api_own"
 const AO_NESTED := "__api_own_in"
 const AO_ALL := "__api_own_all"
+const AO_TEXTS := "__api_own_txt"
 const AO_MAX_DEPTH := 16
 const AO_SEARCH_DEPTH := 32
 
@@ -125,7 +126,7 @@ func ao_throw_elems(s &: Sema, a &: at.Ast, fi: int, depth: int): bool:
         if e == 0:
             bad = true
         else at.KindOf(a, e) == at.AST_IDENTIFIER:
-            bad = not su_elem_local(s, a, pm, body, at.At(a, e).name, lits) or lits.Len() > 0
+            bad = not su_elem_local(s, a, pm, body, at.At(a, e).name, lits, 0) or lits.Len() > 0
         else:
             call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
             bad = call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call) or
@@ -138,6 +139,91 @@ func ao_throw_elems(s &: Sema, a &: at.Ast, fi: int, depth: int): bool:
         ok = true
     end
     lits.Free()
+    rets.Free()
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    pm.Free()
+    ret ok and not bad
+end
+
+func ao_field_texts(
+    s &: Sema, a &: at.Ast, pm &: SuParents, fi: int, body: int, lit: int
+): bool:
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
+            continue
+        end
+        v := at.At(a, f).a
+        if v == 0 or not su_vec_str(at.At(a, v).type_str):
+            continue
+        end
+        e := ow_strip_cast(a, v)
+        if at.KindOf(a, e) == at.AST_STRUCT_LIT and sf_empty_lit(a, e):
+            continue
+        end
+        mut ok := false
+        if at.KindOf(a, e) == at.AST_IDENTIFIER:
+            mut lits := Vector {} as Vector<int>
+            ok = su_elem_local(s, a, pm, body, at.At(a, e).name, lits, lit) and lits.Len() == 0
+            lits.Free()
+        else:
+            call := at.KindOf(a, e) == at.AST_MATCH ? su_unwrap_call(a, body, e) : e
+            ok = call != 0 and at.KindOf(a, call) == at.AST_CALL and not sf_server_call(s, a, call) and
+                ao_throw_elems(s, a, su_fn_idx(s, su_call_decl(s, call)), 1)
+            io_place(s, fi)
+        end
+        if not ok:
+            ret false
+        end
+    end
+    ret true
+end
+
+// FreeAll on a text list field is only sound when every return builds the struct
+// in place, so nothing can put a borrowed text into the field afterwards.
+func ao_texts_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    mut pm := SuParents {}
+    su_par_build(a, body, 0, pm)
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    io_place(s, fi)
+    fn_throws := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        mut e := at.At(a, r).a
+        if fn_throws:
+            e = su_ret_payload(a, e)
+            if e == 0 and su_in_value_match(a, pm, r):
+                continue
+            end
+        end
+        lit := e == 0 ? 0 : ow_strip_cast(a, e)
+        if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT or
+            not ao_field_texts(s, a, pm, fi, body, lit):
+            bad = true
+            break
+        end
+        ok = true
+    end
     rets.Free()
     s.file = saved_file
     s.global = saved_global
@@ -795,6 +881,7 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         flag := su_local_init(a, body, AO_FLAG)
         nested := su_local_init(a, body, AO_NESTED)
         whole := su_local_init(a, body, AO_ALL)
+        texts := su_local_init(a, body, AO_TEXTS)
         init := su_local_init(a, body, "r")
         if init == 0:
             continue
@@ -811,6 +898,10 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
             ao_set_true(a, whole)
         else flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
             ao_set_true(a, flag)
+        end
+        if texts != 0 and at.KindOf(a, texts) == at.AST_LITERAL and ao_cf_callee(s, a, call) and
+            ao_texts_callee(s, a, call):
+            ao_set_true(a, texts)
         end
         if nested != 0 and at.KindOf(a, nested) == at.AST_LITERAL and ao_nested_callee(s, a, call):
             ao_set_true(a, nested)

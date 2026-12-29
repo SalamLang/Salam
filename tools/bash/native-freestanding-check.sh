@@ -139,6 +139,7 @@ for arch in $ARCHES; do
         emu=elf64lriscv
         ;;
     esac
+    [ "$arch" = x86_64 ] && mc="-mno-red-zone"
     clang --target=$ctriple $rt_flags $mc -c "$ROOT/std/baremetal/runtime.c" -o rt_$arch.o || exit 1
 
     if ! SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tests/kernel/main.salam" --backend=native \
@@ -198,6 +199,21 @@ for arch in $ARCHES; do
         else
             bad "$arch: branch or call targets differ from lld ($(cat t.out))"
         fi
+    fi
+
+    if [ "$arch" = x86_64 ]; then
+        if ! SALAM_STD="$ROOT/std" "$SALAM" build "$ROOT/tests/kernel/main.salam" --backend=llvm \
+            --target=$triple --entry=_start --linker-script="$script" --link-object=boot_$arch.o \
+            --output=llvm_$arch.elf --log-level=error >llvm.log 2>&1; then
+            cat llvm.log
+            bad "$arch: the LLVM build failed"
+            continue
+        fi
+        for f in native_$arch.elf llvm_$arch.elf; do
+            below=$(llvm-objdump -d --no-show-raw-insn $f | grep -cE -e '-0x[0-9a-f]+\(%rsp[,)]')
+            [ "$below" = 0 ] || bad "$f: $below accesses below %rsp, an interrupt would overwrite them"
+        done
+        echo "red zone: unused by both backends"
     fi
 
     if [ "$arch" = i686 ]; then

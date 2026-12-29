@@ -1,0 +1,179 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aisqlguard
+
+import str
+
+const MAX_SQL := 6000
+const MAX_LIMIT := 1000
+
+const BLOCKED := " pass token hash code token_hash token_enc refresh_enc secret_enc secret bridge_token engine_sid state poll challenge vault oauth_codes oauth_tokens oauth_requests integration_states integration_clients telegram_codes telegram_state mysql information_schema performance_schema sys into outfile dumpfile load load_file sleep benchmark get_lock release_lock release_all_locks is_free_lock is_used_lock master_pos_wait master_gtid_wait nextval setval lastval procedure natural lock update delete insert drop alter create truncate grant revoke set call handler prepare execute do "
+
+const BEFORE_STAR := " select distinct distinctrow all unique high_priority straight_join "
+
+func word_byte(c: int): bool:
+    ret (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+end
+
+func space_byte(c: int): bool:
+    ret c == 32 or c == 9 or c == 10 or c == 13
+end
+
+func blocked(word: str): bool:
+    ret BLOCKED.Find(" " + word + " ") >= 0
+end
+
+func digit_byte(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func plain_name(name: str): bool:
+    mut i := 0
+    until i < name.Len():
+        c := name[i] as int
+        if c >= 32 and c < 127:
+            i++
+        else c >= 216 and c <= 219:
+            i += 2
+        else c == 226 and i + 2 < name.Len() and name[i + 1] as int == 128 and
+            name[i + 2] as int == 140:
+            i += 3
+        else:
+            ret false
+        end
+    end
+    ret true
+end
+
+func close_of(sql: str, from: int, quote: int): int:
+    mut i := from
+    until i < sql.Len():
+        if sql[i] as int == quote:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func tokens_of(sql: str, out &: Vector<str>): str:
+    mut i := 0
+    until i < sql.Len():
+        c := sql[i] as int
+        next := i + 1 < sql.Len() ? sql[i + 1] as int : 0
+        if space_byte(c):
+            i++
+        else c < 32 or c == 127:
+            ret "control characters are not allowed"
+        else c == 92 or c == 34 or c == 35 or c == 64 or c == 123 or c == 125:
+            ret "the characters \\ \" # @ { } are not allowed"
+        else (c == 45 and next == 45) or (c == 47 and next == 42):
+            ret "comments are not allowed"
+        else c == 39 or c == 96:
+            end_at := close_of(sql, i + 1, c)
+            if end_at < 0:
+                ret "a quote is not closed"
+            end
+            if c == 39:
+                out.Push("'")
+            else:
+                name := str.Lower(sql.Substr(i + 1, end_at - i - 1))
+                if not plain_name(name):
+                    ret "names may use only English or Persian letters"
+                end
+                if blocked(str.Trim(name)):
+                    ret "`" + name + "` is not readable"
+                end
+                out.Push("`")
+            end
+            i = end_at + 1
+        else c == 59:
+            if str.Trim(sql.Substr(i + 1, sql.Len() - i - 1)).Len() > 0:
+                ret "only one statement is allowed"
+            end
+            break
+        else c >= 128:
+            ret "non-English names must be inside backticks or quotes"
+        else word_byte(c):
+            mut j := i
+            mut digits := true
+            until j < sql.Len() and word_byte(sql[j] as int):
+                digits = digits and digit_byte(sql[j] as int)
+                j++
+            end
+            if digit_byte(c) and not digits:
+                ret "numbers must be written with digits only"
+            end
+            word := str.Lower(sql.Substr(i, j - i))
+            if blocked(word):
+                ret "`" + word + "` is not readable"
+            end
+            out.Push(word)
+            i = j
+        else:
+            out.Push(sql.Substr(i, 1))
+            i++
+        end
+    end
+    ret ""
+end
+
+func plain_star(t &: Vector<str>, i: int): bool:
+    if i == 0:
+        ret false
+    end
+    prev := t.Get(i - 1)
+    if prev == "(":
+        ret i >= 2 and t.Get(i - 2) == "count"
+    end
+    if prev == ")" or prev == "`" or prev == "'":
+        ret true
+    end
+    if not word_byte(prev[0] as int) or str.StartsWith(prev, "sql_"):
+        ret false
+    end
+    ret BEFORE_STAR.Find(" " + prev + " ") < 0
+end
+
+pub func Check(sql: str): str:
+    if sql.Len() == 0 or sql.Len() > MAX_SQL:
+        ret "the query is empty or too long"
+    end
+    mut t := Vector {} as Vector<str>
+    problem := tokens_of(sql, t)
+    if problem.Len() > 0:
+        ret problem
+    end
+    if t.Len() == 0 or (t.Get(0) != "select" and t.Get(0) != "with"):
+        ret "only SELECT queries are allowed"
+    end
+    mut limit := false
+    mut i := 0
+    until i < t.Len():
+        word := t.Get(i)
+        if word == "*" and not plain_star(t, i):
+            ret "name the columns instead of using *"
+        end
+        if word == "limit" or word == "offset":
+            limit = true
+        else limit and word != ",":
+            if word.Len() > 4 or word.ToInt() > MAX_LIMIT:
+                ret "LIMIT and OFFSET must be numbers up to 1000"
+            end
+            limit = i + 1 < t.Len() and t.Get(i + 1) == ","
+        end
+        i++
+    end
+    ret ""
+end

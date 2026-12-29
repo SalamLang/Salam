@@ -153143,6 +153143,11 @@ func LoadLibraryA(name: str): void*
 func GetProcAddress(module: void*, name: str): void*
 end
 const _WIN_CHARS := 65536
+const _WIN_CLSID_OPEN := "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}"
+const _WIN_IID_OPEN := "{D57C7288-D4AD-4768-BE02-9D969532D960}"
+const _WIN_FOLDERS := 0x860
+const _WIN_PATH_NAME := 0x80058000
+const _WIN_CLOSED := 0x800704C7
 const _WIN_OPEN := 0x8180C
 const _WIN_MANY := 0x200
 const _WIN_SAVE := 0x8080E
@@ -153154,6 +153159,11 @@ mut _win_open_proc := null as void*
 mut _win_save_proc := null as void*
 mut _win_error_proc := null as void*
 mut _win_owner_proc := null as void*
+mut _win_start_proc := null as void*
+mut _win_stop_proc := null as void*
+mut _win_make_proc := null as void*
+mut _win_class_proc := null as void*
+mut _win_free_proc := null as void*
 mut _win_loaded := false
 mut _win_pick := 0
 mut _win_store := 0
@@ -153179,6 +153189,14 @@ end
 user := LoadLibraryA("user32.dll")
 if user != null:
 _win_owner_proc = GetProcAddress(user, "GetActiveWindow")
+end
+com := LoadLibraryA("ole32.dll")
+if com != null:
+_win_start_proc = GetProcAddress(com, "CoInitializeEx")
+_win_stop_proc = GetProcAddress(com, "CoUninitialize")
+_win_make_proc = GetProcAddress(com, "CoCreateInstance")
+_win_class_proc = GetProcAddress(com, "CLSIDFromString")
+_win_free_proc = GetProcAddress(com, "CoTaskMemFree")
 end
 end
 ret _win_open_proc != null and _win_save_proc != null and _win_error_proc != null
@@ -153371,14 +153389,130 @@ _r := os.Remove(part)
 end
 ret ok
 end
+func _win_slot(obj: void*, n: int): void*:
+table := (obj as usize*)[0] as usize*
+ret table[n] as void*
+end
+func _win_taken(cell: void*): void*:
+value := (cell as usize*)[0] as void*
+mem.Free(cell)
+ret value
+end
+func _win_guid(value: str): void*:
+out := mem.AllocateZeroed(16 as u64)
+wide := text.ToUtf16(value)
+parse := _win_class_proc as extern stdcall func (void*, void*) i32
+_r := parse(wide, out)
+mem.Free(wide)
+ret out
+end
+func _win_release(obj: void*):
+release := _win_slot(obj, 2) as extern stdcall func (void*) u32
+_r := release(obj)
+end
+func _win_dialog(): void*:
+kind := _win_guid(_WIN_CLSID_OPEN)
+face := _win_guid(_WIN_IID_OPEN)
+cell := mem.AllocateZeroed(8 as u64)
+make := _win_make_proc as extern stdcall func (void*, void*, u32, void*, void*) i32
+_r := make(kind, null, 1 as u32, face, cell)
+mem.Free(face)
+mem.Free(kind)
+ret _win_taken(cell)
+end
+func _win_item_path(item: void*): str:
+cell := mem.AllocateZeroed(8 as u64)
+ask := _win_slot(item, 5) as extern stdcall func (void*, u32, void*) i32
+_r := ask(item, _WIN_PATH_NAME as u32, cell)
+raw := _win_taken(cell)
+if raw == null:
+ret ""
+end
+path := text.FromUtf16(raw)
+free := _win_free_proc as extern stdcall func (void*)
+free(raw)
+ret path
+end
+func _win_chosen(dialog: void*): str:
+cell := mem.AllocateZeroed(8 as u64)
+result := _win_slot(dialog, 20) as extern stdcall func (void*, void*) i32
+_r := result(dialog, cell)
+item := _win_taken(cell)
+if item == null:
+ret ""
+end
+path := _win_item_path(item)
+_win_release(item)
+ret path
+end
+func _win_choose_folder(dialog: void*): i32:
+cell := mem.AllocateZeroed(8 as u64)
+read := _win_slot(dialog, 10) as extern stdcall func (void*, void*) i32
+_r := read(dialog, cell)
+options := (cell as u32*)[0]
+mem.Free(cell)
+write := _win_slot(dialog, 9) as extern stdcall func (void*, u32) i32
+status := write(dialog, options | (_WIN_FOLDERS as u32))
+if status < (0 as i32):
+ret status
+end
+mut owner := null as void*
+if _win_owner_proc != null:
+active := _win_owner_proc as extern stdcall func () void* owner = active()
+end
+show := _win_slot(dialog, 3) as extern stdcall func (void*, void*) i32
+ret show(dialog, owner)
+end
+func _win_take_folder(path: str): bool:
+if path == "" or not os.IsDir(path):
+ret false
+end
+record := path + "\x1f" + path + "\x1finode/directory\x1f0"
+_win_drop(_win_records)
+_win_records = record
+ret true
+end
 func _os_supported(): bool:
 ret _win_ready()
 end
 func _os_folders(): bool:
-ret false
+ret _win_start_proc != null and _win_stop_proc != null and _win_make_proc != null and _win_class_proc != null and _win_free_proc != null
 end
 func _os_folder(): bool:
-ret false
+_win_drop(_win_records)
+_win_records = ""
+_win_pick = 1
+_win_asks++
+asked := _win_asks
+start := _win_start_proc as extern stdcall func (void*, u32) i32
+started := start(null, 2 as u32)
+dialog := _win_dialog()
+mut shown := false
+mut path := ""
+if dialog != null:
+status := _win_choose_folder(dialog)
+shown = status >= (0 as i32) or (status as u32) == (_WIN_CLOSED as u32)
+if status >= (0 as i32):
+path = _win_chosen(dialog)
+end
+_win_release(dialog)
+end
+if _win_pick == 1 and asked == _win_asks:
+if path != "":
+_win_pick = _win_take_folder(path) ? 2 : 5
+else:
+_win_pick = shown ? 3 : 5
+end
+if shown:
+_win_tell()
+end
+end
+_win_drop(path)
+if started >= (0 as i32):
+stop := _win_stop_proc as extern stdcall func ()
+stop()
+end
+ret shown
 end
 func _os_gallery(): bool:
 ret false
@@ -158281,6 +158415,8 @@ func salam_host_launcher_shortcut_count(): int
 func salam_host_launcher_shortcut(): str
 func salam_host_launcher_set_shortcuts(list: str): int
 func salam_host_launcher_badge(n: int): int
+func salam_host_launcher_has_review(): int
+func salam_host_launcher_review(): int
 end
 func _os_receives(): bool:
 ret false
@@ -158316,10 +158452,10 @@ func _os_badge(shown: int): bool:
 ret salam_host_launcher_badge(shown) != 0
 end
 func _os_has_review(): bool:
-ret false
+ret salam_host_launcher_has_review() != 0
 end
 func _os_review(): bool:
-ret false
+ret salam_host_launcher_review() != 0
 end
 func _os_set_shortcuts(list: str): bool:
 ret salam_host_launcher_set_shortcuts(list) != 0
@@ -304325,15 +304461,24 @@ end
 kind := salam_js_get_str(e, "type")
 ret (kind == "pointermove" or kind == "pointerdown" or kind == "pointerup") ? 1 : 0
 end
-func _web_point(index: int): window.PointerPoint:
-if index < 0 or index >= _web_point_count():
+func _web_predicted(): i64:
+e := salam_js_global("event")
+if salam_js_is_nullish(e) or salam_js_get_str(e, "type") != "pointermove" or salam_js_get_str(e, "pointerType") != "pen" or (salam_js_get_num(e, "buttons") as int) == 0 or salam_js_is_nullish(salam_js_get_prop(e, "getPredictedEvents")):
+ret salam_js_global("")
+end
+ret salam_js_call(e, "getPredictedEvents")
+end
+func _web_predicted_count(): int:
+list := _web_predicted()
+ret salam_js_is_nullish(list) ? 0 : salam_js_count_of(list) as int
+end
+func _web_predicted_point(index: int): window.PointerPoint:
+if index < 0 or index >= _web_predicted_count():
 ret window.PointerPoint {}
 end
-list := _web_points()
-mut p := salam_js_global("event")
-if not salam_js_is_nullish(list) and salam_js_count_of(list) > (0 as i64):
-p = salam_js_item_at(list, index as i64)
+ret _web_read(salam_js_item_at(_web_predicted(), index as i64))
 end
+func _web_read(p: i64): window.PointerPoint:
 ret window.PointerPoint {
 x = salam_js_get_num(p, "clientX"),
 y = salam_js_get_num(p, "clientY"),
@@ -304343,6 +304488,17 @@ tilt_y = salam_js_get_num(p, "tiltY"),
 twist = salam_js_get_num(p, "twist")
 }
 end
+func _web_point(index: int): window.PointerPoint:
+if index < 0 or index >= _web_point_count():
+ret window.PointerPoint {}
+end
+list := _web_points()
+mut p := salam_js_global("event")
+if not salam_js_is_nullish(list) and salam_js_count_of(list) > (0 as i64):
+p = salam_js_item_at(list, index as i64)
+end
+ret _web_read(p)
+end
 else:
 func _web_pen(): Pen:
 ret Pen {}
@@ -304351,6 +304507,12 @@ func _web_point_count(): int:
 ret 0
 end
 func _web_point(_index: int): window.PointerPoint:
+ret window.PointerPoint {}
+end
+func _web_predicted_count(): int:
+ret 0
+end
+func _web_predicted_point(_index: int): window.PointerPoint:
 ret window.PointerPoint {}
 end
 end
@@ -304377,6 +304539,22 @@ if _web_live():
 ret _web_point(index)
 end
 ret window.CoalescedPoint(index)
+end
+@en "PredictedCount"
+@fa "شمار نقطه های پیش بینی شده"
+pub func PredictedCount(): int:
+if _web_live():
+ret _web_predicted_count()
+end
+ret window.PredictedCount()
+end
+@en "PredictedPoint"
+@fa "نقطه پیش بینی شده"
+pub func PredictedPoint(index: int): window.PointerPoint:
+if _web_live():
+ret _web_predicted_point(index)
+end
+ret window.PredictedPoint(index)
 end
 package ui
 import str
@@ -325014,6 +325192,12 @@ mut _pool_head := 0
 mut _pool_counts := Vector {} as Vector<int>
 mut _staged := Vector {} as Vector<PointerPoint>
 mut _points := Vector {} as Vector<PointerPoint>
+mut _trail_last := PointerPoint {}
+mut _trail_before := PointerPoint {}
+mut _trail_count := 0
+mut _trail_window := -1
+mut _trail_pointer := 0
+mut _predicted := false
 mut _last_owned := false
 mut _scheme_dark := false
 mut _inset_top := 0.0
@@ -326069,14 +326253,36 @@ _pool_counts.Clear()
 _pool.Clear()
 _pool_head = 0
 end
+_trail_note(e)
 if e.text.Len() > 0:
 _last_text = e.text
 _last_owned = true
 end
 ret e
 end
+func _trail_note(e: Event):
+if e.pointer_kind != PointerKind.Pen or not _pointer_kind_event(e.kind):
+ret
+end
+if e.kind == EventKind.PointerUp or e.kind == EventKind.PointerLeave or e.hover or _points.Len() == 0:
+_trail_count = 0
+ret
+end
+if e.kind == EventKind.PointerDown or e.window != _trail_window or e.pointer != _trail_pointer:
+_trail_count = 0
+end
+_trail_window = e.window
+_trail_pointer = e.pointer
+each p in _points:
+_trail_before = _trail_last
+_trail_last = p
+_trail_count++
+end
+_predicted = _trail_count > 1
+end
 func _drop_last():
 _points.Clear()
+_predicted = false
 if _last_owned:
 mem.Free(_last_text as void*)
 _last_text = ""
@@ -327055,6 +327261,22 @@ if index < 0 or index >= _points.Len():
 ret PointerPoint {}
 end
 ret _points[index]
+end
+@en "PredictedCount"
+@fa "شمار نقطه های پیش بینی شده"
+pub func PredictedCount(): int:
+ret _predicted ? 1 : 0
+end
+@en "PredictedPoint"
+@fa "نقطه پیش بینی شده"
+pub func PredictedPoint(index: int): PointerPoint:
+if index != 0 or not _predicted:
+ret PointerPoint {}
+end
+mut p := _trail_last
+p.x = _trail_last.x + (_trail_last.x - _trail_before.x)
+p.y = _trail_last.y + (_trail_last.y - _trail_before.y)
+ret p
 end
 @en "SetTimer"
 @fa "تنظیم زمان سنج"
@@ -344054,7 +344276,7 @@ let ui__wv_asked = false;
 ui__wv_traced27
 let ui__wv_traced = false;
 4
-109314
+109914
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -356427,8 +356649,36 @@ function ui__web_point_count() {
     let kind = String(__sal_hn(e)["type"] || "");
     return kind === "pointermove" || kind === "pointerdown" || kind === "pointerup" ? 1 : 0;
 }
+17
+ui__web_predicted599
+function ui__web_predicted() {
+    let e = __sal_hb(globalThis["event"]);
+    if ((__sal_hn(e) === null || __sal_hn(e) === undefined) || String(__sal_hn(e)["type"] || "") !== "pointermove" || String(__sal_hn(e)["pointerType"] || "") !== "pen" || Math.min(Math.max(Math.trunc(Number(__sal_hn(e)["buttons"] || 0)) || 0, -2147483648), 2147483647) === 0 || (__sal_hn(__sal_hb(__sal_hn(e)["getPredictedEvents"])) === null || __sal_hn(__sal_hb(__sal_hn(e)["getPredictedEvents"])) === undefined)) {
+        return __sal_hb(globalThis[""]);
+    }
+    return __sal_hb(__sal_hn(e)["getPredictedEvents"]());
+}
+23
+ui__web_predicted_count223
+function ui__web_predicted_count() {
+    let list = ui__web_predicted();
+    return (__sal_hn(list) === null || __sal_hn(list) === undefined) ? 0 : Number(BigInt.asIntN(32, __sal_hb(Number(__sal_hn(list).length || 0))));
+}
+23
+ui__web_predicted_point278
+function ui__web_predicted_point(index) {
+    if (index < 0 || index >= ui__web_predicted_count()) {
+        return { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
+    }
+    return ui__web_read(__sal_hb(__sal_hn(ui__web_predicted())[__sal_hn(BigInt(index))]));
+}
+12
+ui__web_read302
+function ui__web_read(p) {
+    return { x: Number(__sal_hn(p)["clientX"] || 0), y: Number(__sal_hn(p)["clientY"] || 0), pressure: Number(__sal_hn(p)["pressure"] || 0), tilt__x: Number(__sal_hn(p)["tiltX"] || 0), tilt__y: Number(__sal_hn(p)["tiltY"] || 0), twist: Number(__sal_hn(p)["twist"] || 0) };
+}
 13
-ui__web_point716
+ui__web_point471
 function ui__web_point(index) {
     if (index < 0 || index >= ui__web_point_count()) {
         return { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
@@ -356438,7 +356688,7 @@ function ui__web_point(index) {
     if (!(__sal_hn(list) === null || __sal_hn(list) === undefined) && (__sal_hb(Number(__sal_hn(list).length || 0)) > 0n)) {
         p = __sal_hb(__sal_hn(list)[__sal_hn(BigInt(index))]);
     }
-    return { x: Number(__sal_hn(p)["clientX"] || 0), y: Number(__sal_hn(p)["clientY"] || 0), pressure: Number(__sal_hn(p)["pressure"] || 0), tilt__x: Number(__sal_hn(p)["tiltX"] || 0), tilt__y: Number(__sal_hn(p)["tiltY"] || 0), twist: Number(__sal_hn(p)["twist"] || 0) };
+    return ui__web_read(p);
 }
 13
 ui_CurrentPen111
@@ -356463,6 +356713,22 @@ function ui_CoalescedPoint(index) {
         return ui__web_point(index);
     }
     return window_CoalescedPoint(index);
+}
+17
+ui_PredictedCount143
+function ui_PredictedCount() {
+    if (ui__web_live()) {
+        return ui__web_predicted_count();
+    }
+    return window_PredictedCount();
+}
+17
+ui_PredictedPoint158
+function ui_PredictedPoint(index) {
+    if (ui__web_live()) {
+        return ui__web_predicted_point(index);
+    }
+    return window_PredictedPoint(index);
 }
 17
 __salz___PlayStop98
@@ -393629,7 +393895,7 @@ std/mem/mem.salam17
 std/str/str.salam15
 std/os/os.salam19
 std/time/time.salam2
-4816
+5416
 window_mod_shift28
 const window_mod_shift = 1;
 18
@@ -393692,6 +393958,24 @@ let window__staged = [];
 14
 window__points25
 let window__points = [];
+18
+window__trail_last88
+let window__trail_last = { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
+20
+window__trail_before90
+let window__trail_before = { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
+19
+window__trail_count29
+let window__trail_count = 0;
+20
+window__trail_window33
+let window__trail_window = (-1);
+21
+window__trail_pointer31
+let window__trail_pointer = 0;
+17
+window__predicted31
+let window__predicted = false;
 18
 window__last_owned32
 let window__last_owned = false;
@@ -393774,7 +394058,7 @@ let window__forced = 0;
 window__requested_backend40
 let window__requested_backend = "auto";
 3
-15812
+16112
 __salz___Win611
 function __salz___Win() {
     return { open: false, headless: false, lw: 0, lh: 0, pw: 0, ph: 0, scale: 1, min__w: 0, min__h: 0, max__w: 0, max__h: 0, resizable: true, buf: null, buf__w: 0, buf__h: 0, redraw: false, focused: false, inside: false, held: 0, pen__held: 0, pen__out: false, cursor: 0, fullscreen: false, minimized: false, maximized: false, hidden: false, title: "", ime__x: 0, ime__y: 0, ime__w: 0, ime__h: 0, ime__config: 0, last__down: (-100000n), last__x: 0, last__y: 0, last__button: 0, clicks: 0, presents: 0, dmg__x: 0, dmg__y: 0, dmg__w: 0, dmg__h: 0, dmg__n: 0, icon__w: 0, icon__h: 0 };
@@ -394196,7 +394480,7 @@ function window__queue_len() {
     return __sal_o32(__sal_len(window__queue) - window__queue_head, 1);
 }
 11
-window__pop831
+window__pop858
 function window__pop() {
     let e = __salc_window_2eEvent_570611292(window__queue[__sal_vi(window__queue, window__queue_head)]);
     for (let i = 0, count = window__pool_counts[__sal_vi(window__pool_counts, window__queue_head)]; i < count; i++) {
@@ -394211,16 +394495,42 @@ function window__pop() {
         __sal_vclear(window__pool);
         window__pool_head = 0;
     }
+    window__trail_note(e);
     if (__sal_len(e.text) > 0) {
         window__last_text = e.text;
         window__last_owned = true;
     }
     return e;
 }
+18
+window__trail_note977
+function window__trail_note(e) {
+    e = __salc_window_2eEvent_570611292(e);
+    if (e.pointer__kind !== 2 || !window__pointer_kind_event(e.kind)) {
+        return;
+    }
+    if (e.kind === 11 || e.kind === 9 || e.hover || __sal_len(window__points) === 0) {
+        window__trail_count = 0;
+        return;
+    }
+    if (e.kind === 10 || e.window !== window__trail_window || e.pointer !== window__trail_pointer) {
+        window__trail_count = 0;
+    }
+    window__trail_window = e.window;
+    window__trail_pointer = e.pointer;
+    for (let j = 0; j < __sal_len(window__points); j = ((j + 1) | 0)) {
+        let p = __salc_window_2ePointerPoint_2044178147(__sal_vget(window__points, j));
+        window__trail_before = __salc_window_2ePointerPoint_2044178147(window__trail_last);
+        window__trail_last = __salc_window_2ePointerPoint_2044178147(p);
+        window__trail_count = __sal_o32(window__trail_count + 1);
+    }
+    window__predicted = window__trail_count > 1;
+}
 17
-window__drop_last221
+window__drop_last252
 function window__drop_last() {
     __sal_vclear(window__points);
+    window__predicted = false;
     if (window__last_owned) {
         mem_Free(__sal_bytes(window__last_text));
         window__last_text = "";
@@ -395242,6 +395552,22 @@ function window_CoalescedPoint(index) {
         return { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
     }
     return window__points[__sal_vi(window__points, index)];
+}
+21
+window_PredictedCount75
+function window_PredictedCount() {
+    return window__predicted ? 1 : 0;
+}
+21
+window_PredictedPoint422
+function window_PredictedPoint(index) {
+    if (index !== 0 || !window__predicted) {
+        return { x: 0, y: 0, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0 };
+    }
+    let p = __salc_window_2ePointerPoint_2044178147(window__trail_last);
+    p.x = window__trail_last.x + (window__trail_last.x - window__trail_before.x);
+    p.y = window__trail_last.y + (window__trail_last.y - window__trail_before.y);
+    return p;
 }
 15
 window_SetTimer353
@@ -572993,6 +573319,8 @@ if not rawsock.Ok(sock):
 throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
 end
 defer rawsock.Close(sock)
+_group_lock(true)
+defer _group_lock(false)
 try _ask(sock, config, wanted, dns.TypePTR)
 mut held := Vector {} as Vector<Record>
 buf := mem.Allocate(_MAX_PACKET as u64)
@@ -573072,6 +573400,8 @@ if not rawsock.Ok(sock):
 throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
 end
 defer rawsock.Close(sock)
+_group_lock(true)
+defer _group_lock(false)
 try _ask(sock, config, wanted, dns.TypeA)
 mut held := Vector {} as Vector<Record>
 buf := mem.Allocate(_MAX_PACKET as u64)
@@ -573116,6 +573446,20 @@ _free_record(h)
 end
 held.Free()
 ret out.Len() > 0 ? out : str.Clone("")
+end
+package mdns
+if SALAM_OS_ANDROID and defined(SALAM_UI_NATIVE):
+extern:
+func salam_host_multicast(held: int): int
+end
+func _group_lock(held: bool):
+_done := salam_host_multicast(held ? 1 : 0)
+end
+end
+if not SALAM_OS_ANDROID or not defined(SALAM_UI_NATIVE):
+func _group_lock(held: bool):
+_unused := held
+end
 end
 @en "net/mdns"
 @fa "ام‌دی‌ان‌اس"
@@ -573373,6 +573717,7 @@ FreePacket(p)
 end
 rawsock.Close(sock)
 this.fd = -1
+_group_lock(false)
 FreeServices(this.services)
 end
 end
@@ -573453,6 +573798,7 @@ if not rawsock.Ok(sock) or not _prepare(sock, config, true):
 rawsock.Close(sock)
 throw Error.New(ErrorKind.Unavailable, "the discovery port could not be opened").Wrap("mdns")
 end
+_group_lock(true)
 mut own := config
 own.port = rawsock.LocalPort(sock)
 ret Responder { fd = sock.fd, config = own }

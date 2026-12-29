@@ -34,6 +34,7 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         pub id: int = 0
         pub ms: int = 0
         pub cancel: i64* = null
+        pub marker: str = ""
         pub title: str = ""
         pub body: str = ""
     end
@@ -122,6 +123,9 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         mem.Free(j.cancel as void*)
         mem.Free(j.title as void*)
         mem.Free(j.body as void*)
+        if j.marker != "":
+            mem.Free(j.marker as void*)
+        end
         mem.Free(job as void*)
     end
 
@@ -133,7 +137,7 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             sync.SleepMs(step)
             left -= step
         end
-        if atomic_load(j.cancel) == 0:
+        if atomic_load(j.cancel) == 0 and (j.marker == "" or os.Remove(j.marker) == 0):
             _shown := _dk_notify_show(j.id, j.title, j.body)
         end
         sync.Lock(_dk_lock)
@@ -158,7 +162,7 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         ret found
     end
 
-    func _dk_schedule(id: int, title: str, body: str, ms: int): bool:
+    func _dk_schedule(id: int, title: str, body: str, ms: int, marker: str): bool:
         _cancelled := _dk_cancel_job(id)
         _name := _dk_app_id()
         cell := mem.AllocateZeroed(8 as u64) as i64*
@@ -167,6 +171,7 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             id = id,
             ms = ms,
             cancel = cell,
+            marker = marker == "" ? "" : str.Clone(marker),
             title = str.Clone(title),
             body = str.Clone(body)
         }
@@ -311,15 +316,32 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
 
     func _os_take_url(): str:
         if _dk_url_taken:
-            ret ""
+            ret _dk_next_url()
         end
         _dk_url_taken = true
         url := _os_launch_url()
         if url.Len() == 0:
             mem.Free(url as void*)
-            ret ""
+            ret _dk_next_url()
         end
         ret url
+    end
+
+    func _os_has_single_instance(): bool:
+        ret _dk_has_single_instance()
+    end
+
+    func _os_single_instance(): bool:
+        url := _os_launch_url()
+        first := _dk_single_instance(url)
+        if url.Len() > 0:
+            mem.Free(url as void*)
+        end
+        ret first
+    end
+
+    func _os_notify_outlives(): bool:
+        ret _dk_can_outlive()
     end
 
     func _dk_url_due(): bool:
@@ -413,13 +435,23 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             ret _dk_notify_show(id, title, body)
         end
         _dk_locked()
-        ret _dk_schedule(id, title, body, delay_ms)
+        _dropped := _dk_disarm(id)
+        marker := _dk_arm(id, title, body, delay_ms)
+        scheduled := _dk_schedule(id, title, body, delay_ms, marker)
+        if not scheduled:
+            _again := _dk_disarm(id)
+        end
+        if marker != "":
+            mem.Free(marker as void*)
+        end
+        ret scheduled
     end
 
     func _os_notify_cancel(id: int): bool:
         pending := _dk_cancel_job(id)
+        armed := _dk_disarm(id)
         closed := _dk_notify_close(id)
-        ret pending or closed
+        ret pending or armed or closed
     end
 
     func _os_location_request(): bool:

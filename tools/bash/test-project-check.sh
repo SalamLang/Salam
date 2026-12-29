@@ -348,13 +348,13 @@ if [ "$lang" = fa ]; then
 // زبان: فارسی
 بسته رادیو
 
-واردسازی رابط گرافیکی.دستگاه
+@web "none"
+تابع خواندن درگاه(): صحیح:
+    برگشت ۱
+پایان
 
 همگانی تابع نزدیک(): صحیح:
-    یافته := دستگاه.دستگاه های بلوتوث()
-    ن := یافته.طول()
-    یافته.آزاد()
-    برگشت ن
+    برگشت خواندن درگاه()
 پایان
 SRC
     cat >"$app/components/receiver.salam" <<'SRC'
@@ -375,13 +375,13 @@ else
     cat >"$app/lib/radio.salam" <<'SRC'
 package radio
 
-import gui.device
+@web "none"
+func read_port(): int:
+    ret 1
+end
 
 pub func nearby(): int:
-    found := device.BluetoothDevices()
-    n := found.Len()
-    found.Free()
-    ret n
+    ret read_port()
 end
 SRC
     cat >"$app/components/receiver.salam" <<'SRC'
@@ -704,13 +704,13 @@ if [ "$lang" = fa ]; then
 // زبان: فارسی
 بسته سایه
 
-واردسازی رابط گرافیکی.دستگاه
+@web "none"
+تابع خواندن درگاه(): صحیح:
+    برگشت ۱
+پایان
 
 همگانی تابع نزدیک(ن: صحیح): صحیح:
-    یافته := دستگاه.دستگاه های بلوتوث()
-    ک := یافته.طول()
-    یافته.آزاد()
-    برگشت ن + ک
+    برگشت ن + خواندن درگاه()
 پایان
 SRC
     for side in left right; do
@@ -742,13 +742,13 @@ else
     cat >"$app/lib/shade.salam" <<'SRC'
 package shade
 
-import gui.device
+@web "none"
+func read_port(): int:
+    ret 1
+end
 
 pub func nearby(n: int): int:
-    found := device.BluetoothDevices()
-    k := found.Len()
-    found.Free()
-    ret n + k
+    ret n + read_port()
 end
 SRC
     for side in left right; do

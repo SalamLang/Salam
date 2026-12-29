@@ -30,6 +30,7 @@ const WS_REGION := 2
 
 mut g_lo_ws_std := false
 mut g_lo_dev_names := ""
+mut g_lo_ws_mark_at := HashMap {} as HashMap<int, int>
 
 struct WsUse:
     pub url: bool = false
@@ -157,12 +158,30 @@ func ws_mark_index(nid0: int): int:
             nid = g_lo_ws_alias_of.Get(k)
         end
     end
+    if g_lo_ws_mark_at.Size() > 0:
+        ret g_lo_ws_mark_at.Has(nid) ? g_lo_ws_mark_at.Get(nid) : -1
+    end
     repeat g_lo_wi_mark.Len() in i:
         if g_lo_wi_mark.Get(i) == nid:
             ret i
         end
     end
     ret -1
+end
+
+func ws_drop_mark_index():
+    g_lo_ws_mark_at.Free()
+    g_lo_ws_mark_at = HashMap {} as HashMap<int, int>
+end
+
+func ws_index_marks():
+    ws_drop_mark_index()
+    repeat g_lo_wi_mark.Len() in i:
+        m := g_lo_wi_mark.Get(i)
+        if not g_lo_ws_mark_at.Has(m):
+            g_lo_ws_mark_at.Put(m, i)
+        end
+    end
 end
 
 func ws_owner_of(wc &: WsCtx, inst0: int): int:
@@ -2036,6 +2055,15 @@ func ws_zero_global(a &: at.Ast, vid: int):
     at.Put(a, vid, vn)
 end
 
+func ws_append_list(b &: str.StringBuilder, items: Vector<str>):
+    repeat items.Len() in i:
+        if i > 0:
+            str.BufAppend(b, ", ")
+        end
+        str.BufAppend(b, items.Get(i))
+    end
+end
+
 func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): str:
     s := nm.t_str
     mut t := ""
@@ -2103,33 +2131,59 @@ func ws_header(lw &: LoLower, a &: at.Ast, nm: LnNames, count: int, wu: WsUse): 
         t += "func salamWsVal<T>(__salam_o: T?): T:\n    ret __salam_o.value\nend\n\n"
         t += "func salamWsVal<T>(__salam_o: T): T:\n    ret __salam_o\nend\n\n"
     end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, t)
+    mut first := Vector {} as Vector<int>
+    defer first.Free()
+    mut last := Vector {} as Vector<int>
+    defer last.Free()
+    mut next := Vector {} as Vector<int>
+    defer next.Free()
+    repeat count:
+        first.Push(-1)
+        last.Push(-1)
+    end
     repeat g_lo_ws_inst.Len() in n:
-        if ws_kind(g_lo_ws_inst.Get(n)) == WS_MULTI:
-            t += "mut " + ws_name(n) + " := " + nm.vec + " {} as " + nm.vec + "<" +
-                ws_type_text(nm, n) + ">\n"
+        next.Push(-1)
+        owner := g_lo_ws_inst.Get(n)
+        if owner >= 0 and owner < count:
+            if first.Get(owner) < 0:
+                first[owner] = n
+            else:
+                next[last.Get(owner)] = n
+            end
+            last[owner] = n
+        end
+        if ws_kind(owner) == WS_MULTI:
+            str.BufAppend(b, "mut " + ws_name(n) + " := " + nm.vec + " {} as " + nm.vec + "<" +
+                ws_type_text(nm, n) + ">\n")
             continue
         end
         decl := g_lo_ws_decl.Get(n)
         if ws_constant_init(a, at.Get(a, decl).a):
-            t += "mut " + ws_name(n) + " := " + ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n"
+            str.BufAppend(b, "mut " + ws_name(n) + " := " +
+                ws_slot(lw, at.Clone(a, at.Get(a, decl).a)) + "\n")
         else:
-            t += "mut " + ws_name(n) + " := 0 as " + ws_type_text(nm, n) + "\n"
+            str.BufAppend(b, "mut " + ws_name(n) + " := 0 as " + ws_type_text(nm, n) + "\n")
         end
     end
-    t += "\n"
+    str.BufAppend(b, "\n")
     repeat count in i:
         if ws_kind(i) != WS_SINGLE:
             continue
         end
-        t += "func __salam_init_" + co.U64Toa(i as u64) + "():\n"
-        repeat g_lo_ws_inst.Len() in n2:
-            if g_lo_ws_inst.Get(n2) == i and ws_init_needs(a, i, n2):
-                t += ws_assign(lw, a, i, n2)
+        str.BufAppend(b, "func __salam_init_" + co.U64Toa(i as u64) + "():\n")
+        mut n2 := first.Get(i)
+        until n2 >= 0:
+            if ws_init_needs(a, i, n2):
+                str.BufAppend(b, ws_assign(lw, a, i, n2))
             end
+            n2 = next.Get(n2)
         end
-        t += "end\n\n"
+        str.BufAppend(b, "end\n\n")
     end
-    ret t
+    ret str.BufStr(b)
 end
 
 func ws_mentions(a &: at.Ast, nid: int, name: str): bool:
@@ -2446,6 +2500,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
     if count == 0:
         ret 0
     end
+    ws_index_marks()
     nm := ln_names(pack)
     is_fa := str.Equals(lp.Code(pack), "fa")
     mut wc := WsCtx {}
@@ -2462,7 +2517,8 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
     mut chunks := Vector {} as Vector<str>
     defer chunks.Free()
     mut wu := WsUse {}
-    mut views := ""
+    mut views := str.NewBuilder()
+    defer str.BufFree(views)
     mut quiet := dg.NewDefault(0, false, 0)
     lw.live = true
     gen_std_open()
@@ -2511,7 +2567,7 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         g_lo_skip_base = false
         g_lo_cls_prefix = ""
         g_lo_ws_css += res.css
-        views += ws_view_source(lw, wc, a, nm, i, res.html, chunks, wu)
+        str.BufAppend(views, ws_view_source(lw, wc, a, nm, i, res.html, chunks, wu))
         mut bn := at.Get(a, body)
         mut oldk := bn.list
         bn.list = kept
@@ -2529,9 +2585,10 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         end
     end
     gen_std_close()
+    ws_drop_mark_index()
     dg.Free(quiet)
     ws_mark_program(r, wc, a, prog)
-    mut text := ws_header(lw, a, nm, count, wu) + views
+    mut text := ws_header(lw, a, nm, count, wu) + str.BufStr(views)
     if is_fa:
         text = ln_to_fa(text, pack)
     end
@@ -2599,6 +2656,7 @@ pub func WebStateCacheRuntime(): str:
 var __salam_static = false;
 var __salam_calls = {};
 var __salam_call_seen = {};
+//<served
 (function () {
     if (typeof document === "undefined" || !document.getElementById) {
         return;
@@ -2619,6 +2677,7 @@ var __salam_call_seen = {};
         }
     }
 })();
+//>served
 function __salam_call_hash(text) {
     var h = 2166136261;
     var bytes = unescape(encodeURIComponent(String(text)));
@@ -2699,27 +2758,15 @@ window.__salam_load_start = function (key, url, body, token) {
 end
 
 pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<str>): str:
-    mut s := "var __salam_views = ["
-    repeat views.Len() in i:
-        if i > 0:
-            s += ", "
-        end
-        s += views.Get(i)
-    end
-    s += "];\nvar __salam_inits = ["
-    repeat inits.Len() in j:
-        if j > 0:
-            s += ", "
-        end
-        s += inits.Get(j)
-    end
-    s += "];\nvar __salam_hooks = ["
-    repeat hooks.Len() in h:
-        if h > 0:
-            s += ", "
-        end
-        s += hooks.Get(h)
-    end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, "var __salam_views = [")
+    ws_append_list(b, views)
+    str.BufAppend(b, "];\nvar __salam_inits = [")
+    ws_append_list(b, inits)
+    str.BufAppend(b, "];\nvar __salam_hooks = [")
+    ws_append_list(b, hooks)
+    mut s := str.BufStr(b)
+    str.BufFree(b)
     s += "];\nvar __salam_hk_n = " + co.U64Toa(hooks.Len() as u64) + ";\n"
     if hooks.Len() > 0:
         s += ws_hook_js()
@@ -2820,6 +2867,7 @@ window.__salam_server_failed = function () {
     }
 };
 var __salam_busy = 0;
+//<served
 function __salam_strip(list) {
     var box = document.createElement("div");
     for (var a = 0; a < list.length; a++) {
@@ -2858,6 +2906,7 @@ function __salam_check(i, s, e, fresh) {
         }
     }
 }
+//>served
 function salamWsHtml(s) {
     s = String(s);
     if (!/[&<>"'\u0001\u0003\u0004]/.test(s)) {
@@ -4480,9 +4529,11 @@ function __salam_render(i, fresh) {
     var t = __salam_tpl(html);
     __salam_declared(t.content);
     var made = Array.prototype.slice.call(t.content.childNodes);
+//<served
     if (__salam_hydrating) {
         __salam_check(i, s, e, made);
     }
+//>served
     __salam_kids(s.parentNode, s.nextSibling, e, made, fresh);
     __salam_keeping = false;
     __salam_keep = [];

@@ -860,6 +860,10 @@ EOF_LNOTS
             html="$WORK/page_warn_${jobid}_$$.html"
             # shellcheck disable=SC2086
             extra_out=$("$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=warn --lang="$lang" $ptflags 2>&1)
+            wrc=$?
+            if grep -qE '^// BUILDS' "$f" && { [ "$wrc" != 0 ] || [ ! -s "$html" ]; }; then
+                lfail="the page did not build, and $lcode is only a warning"
+            fi
             rm -f "$html"
             ;;
         esac
@@ -911,11 +915,17 @@ EOF_LNOTS
             else
                 tout=$("$SALAM_ABS" translate "$other" "$f" --lang="$lang" --output="$tdir/$tin" --no-color 2>&1) || trc=$?
             fi
-            # shellcheck disable=SC2086
-            got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
-            case "$got" in
-            *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
-            esac
+            if grep -qE '^// TRANSLATE-PAGE' "$f"; then
+                thtml="$tdir/t.html"
+                got=$("$SALAM_ABS" build "$tdir/$tin" --platform=web --inline --no-minify --output="$thtml" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+                [ -f "$thtml" ] && got=$(grep -oE 'animation: [^;}]+' "$thtml")
+            else
+                # shellcheck disable=SC2086
+                got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
+                case "$got" in
+                *"'salam run'"*) got=$("$SALAM_ABS" run "$tdir/$tin" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r') ;;
+                esac
+            fi
             rm -rf "$tdir"
             [ "$trc" = 0 ] || got="$tout"
             wk_check "$expabs" "$got"
@@ -1366,6 +1376,8 @@ if want tools; then
     add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/npm" "tools/bash/test-npm.sh" "en" "tests/en/npm/flow.out"
+    add_job script "tools/fa/npm" "tools/bash/test-npm.sh" "fa" "tests/fa/npm/flow.out"
     add_job script "tools/en/migrate-diff" "tools/bash/test-migrate-diff.sh" "en" "tests/en/tools/migrate_diff.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
@@ -1471,6 +1483,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/cache" "tools/bash/test-ssr-cache.sh" "$lang" "tests/$lang/ssr/cache.out"
         add_job script "ssr/$lang/stream" "tools/bash/test-ssr-stream.sh" "$lang" "tests/$lang/ssr/stream.out"
         add_job script "ssr/$lang/early" "tools/bash/test-ssr-early.sh" "$lang" "tests/$lang/ssr/early.out"
+        add_job script "ssr/$lang/regions" "tools/bash/test-ssr-regions.sh" "$lang" "tests/$lang/ssr/regions.out"
         if [ -n "${SALAM_PW:-}" ] && [ -x "${SALAM_CHROME:-}" ] && command -v node >/dev/null 2>&1; then
             add_job script "ssr/$lang/csp-browser" "tools/bash/test-ssr-csp-browser.sh" "$lang" "tests/$lang/ssr/csp_browser.out"
         fi

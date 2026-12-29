@@ -3,6 +3,8 @@ package driver
 import os
 import str
 import mem
+import os.platform
+import os.process
 
 include pth "../sal_path.salam"
 include tok "../token.salam"
@@ -437,6 +439,28 @@ func js_shake(
     end
 end
 
+func js_awaits(
+    seg_texts: Vector<str>,
+    seg_used: Vector<int>,
+    runtime_segs: int,
+    globals: Vector<str>,
+    page_fns: Vector<str>,
+    page_code: str
+): bool:
+    mut found := str.Contains(page_code, "__sal_await(")
+    repeat seg_texts.Len() in i:
+        found = found or (i >= runtime_segs and seg_used.Get(i) != 0 and
+            str.Contains(seg_texts.Get(i), "__sal_await("))
+    end
+    repeat globals.Len() in i:
+        found = found or str.Contains(globals.Get(i), "__sal_await(")
+    end
+    repeat page_fns.Len() in i:
+        found = found or str.Contains(page_fns.Get(i), "__sal_await(")
+    end
+    ret found
+end
+
 func js_mods_free(mods &: JsMods):
     mods.globals.Free()
     mods.seg_mod.Free()
@@ -864,12 +888,28 @@ func js_build_bundle(
     end
 
     boot := mods.entry_name
+    mut no_more := Vector {} as Vector<str>
+    mut no_code := ""
     js_shake(mods, boot + "\n", seg_names, seg_texts, seg_used, entries.Len(), len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
+    mut waits := false
+    if js_awaits(seg_texts, seg_used, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names), mods.globals, no_more, no_code):
+        mut inits := Vector {} as Vector<str>
+        repeat mods.global_texts.Len() in ii:
+            inits.Push(mods.global_texts.Get(ii))
+        end
+        waits = jg.AsyncColor(
+            seg_texts,
+            len(k_dr_js_prelude_names) + len(k_dr_js_browser_names),
+            no_more,
+            inits,
+            no_code
+        )
+        mods.global_texts = inits
+        js_shake(mods, boot + "\n", seg_names, seg_texts, seg_used, entries.Len(), len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
+    end
 
     mut js := str.NewBuilder()
-    str.BufAppend(
-        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
-    )
+    str.BufAppend(js, js_wrapper_open(minify_ws, waits))
     mut used_code := boot + "\n"
     repeat seg_names.Len() in ui:
         if seg_used.Get(ui) != 0:
@@ -997,11 +1037,13 @@ func js_braces_close(line: str): bool:
     ret seen and depth == 0 and str.EndsWith(line, "}")
 end
 
-func js_shake_runtime(runtime: str, page: str): str:
+func js_shake_runtime(runtime: str, page: str, served: bool): str:
+    hydrated := js_runtime_gate(runtime, "served", served)
+    defer mem.Free(hydrated as void*)
     rows := js_refs(page, "salamWsRow") or js_refs(page, "salamWsRowIn") or js_refs(
         page, "salamWsRowOut"
     )
-    gated := js_runtime_gate(runtime, "rows", rows)
+    gated := js_runtime_gate(hydrated, "rows", rows)
     called := js_runtime_gate(gated, "calls", str.Contains(page, "__salam_call_"))
     mem.Free(gated as void*)
     text := js_runtime_gate(called, "loads", str.Contains(page, "__salam_load_take"))
@@ -1119,7 +1161,166 @@ func js_expose_text(handlers: Vector<str>, minify_ws: bool): str:
     if lo.CspStrict():
         str.BufAppend(text, lo.CspScript())
     end
+    str.BufAppend(text, lo.DropScript())
     ret str.BufStr(text)
+end
+
+func js_wrapper_open(minify_ws: bool, waits: bool): str:
+    if waits:
+        ret minify_ws ? `(async function(){"use strict";` : "(async function () {\n\"use strict\";\n\n"
+    end
+    ret minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
+end
+
+func js_npm_names(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    parts := str.Split(text, `require("`)
+    defer parts.Free()
+    repeat parts.Len() - 1 in i:
+        before := parts.Get(i)
+        if not before.EndsWith("=>") and not before.EndsWith("=> "):
+            continue
+        end
+        part := parts.Get(i + 1)
+        stop := str.IndexOf(part, "\"")
+        if stop <= 0:
+            continue
+        end
+        name := str.Substr(part, 0, stop)
+        mut known := false
+        each other in out:
+            known = known or str.Equals(other, name)
+        end
+        if not known:
+            out.Push(name)
+        end
+    end
+    ret out
+end
+
+func js_bundlers(dir: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    chosen := os.Env("SALAM_BUNDLER")
+    if str.Len(chosen) > 0:
+        out.Push(chosen)
+        ret out
+    end
+    mut at_dir := dir
+    until true:
+        if platform.IsWindows():
+            each arch in ["x64", "arm64", "ia32"]:
+                exe := join_path2(at_dir, "node_modules/@esbuild/win32-" + arch + "/esbuild.exe")
+                if os.Exists(exe):
+                    out.Push(exe)
+                end
+            end
+        end
+        each tool in [`node_modules/.bin/esbuild`, `node_modules/.bin/esbuild.cmd`]:
+            local := join_path2(at_dir, tool)
+            if os.Exists(local):
+                out.Push(local)
+            end
+        end
+        up := pth.PathDir(at_dir)
+        if str.Equals(up, at_dir) or str.Len(up) == 0:
+            break
+        end
+        at_dir = up
+    end
+    out.Push("esbuild")
+    out.Push("bun")
+    ret out
+end
+
+func js_run_bundler(tool: str, entry: str, bundle: str, minify_ws: bool, err &: str): bool:
+    mut args := Vector {} as Vector<str>
+    defer args.Free()
+    if tool.EndsWith("bun") or tool.EndsWith("bun.exe"):
+        args.Push("build")
+        args.Push(entry)
+        args.Push("--target=browser")
+        args.Push("--define")
+        args.Push(`process.env.NODE_ENV="production"`)
+    else:
+        args.Push(entry)
+        args.Push("--bundle")
+        args.Push("--platform=browser")
+        args.Push("--log-level=warning")
+        args.Push(`--define:process.env.NODE_ENV="production"`)
+    end
+    args.Push("--format=iife")
+    args.Push("--outfile=" + bundle)
+    if minify_ws:
+        args.Push("--minify")
+    end
+    mut program := tool
+    if platform.IsWindows() and not tool.EndsWith(".exe"):
+        mut wrapped := Vector {} as Vector<str>
+        wrapped.Push("/c")
+        wrapped.Push("call")
+        wrapped.Push(tool)
+        each part in args:
+            wrapped.Push(part)
+        end
+        program = "cmd.exe"
+        args.Free()
+        args = wrapped
+    end
+    result := process.RunTimeout(program, args, "", 120000)
+    if result.started:
+        if not result.status.Success():
+            err = err + "\n" + tool + ": " + str.Trim(result.stderr)
+        end
+    else:
+        err = err + "\n" + tool + ": could not be started"
+    end
+    ret result.started and result.status.Success()
+end
+
+func js_bundle_npm(lgr &: lg.Logger, text: str, path: str, minify_ws: bool, ok &: bool): str:
+    names := js_npm_names(text)
+    defer names.Free()
+    if names.Len() == 0:
+        ret text
+    end
+    full := pth.PathIsAbs(path) ? path : join_path2(os.Cwd(), path)
+    dir := pth.PathDir(full)
+    entry := join_path2(dir, "." + base_name(full) + ".npm-entry.js")
+    bundle := join_path2(dir, "." + base_name(full) + ".npm-bundle.js")
+    mut source := "export {};\nglobalThis.__salam_npm={};\n"
+    mut page := text
+    each name in names:
+        source += `globalThis.__salam_npm["` + name + `"]=require("` + name + `");` + "\n"
+        page = str.Replace(page, `=>require("` + name + `")`, `=>globalThis.__salam_npm["` + name + `"]`)
+        page = str.Replace(page, `=> require("` + name + `")`, `=> globalThis.__salam_npm["` + name + `"]`)
+    end
+    _w := os.WriteFile(entry, source)
+    tools := js_bundlers(dir)
+    defer tools.Free()
+    mut built := false
+    mut why := ""
+    each tool in tools:
+        if not built:
+            built = js_run_bundler(tool, entry, bundle, minify_ws, why)
+        end
+    end
+    if built:
+        page = str.Replace(os.ReadFile(bundle), "</script", `<\/script`) + "\n" + page
+    else:
+        ok = false
+        lg.Log(
+            lgr,
+            lg.PH_CODEGEN,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("cannot bundle npm packages for the browser, run: salam add npm:esbuild%s"),
+                co.ArgStr(str.Len(why) > 0 ? "\n" + why : "")
+            )
+        )
+    end
+    _a := os.Remove(entry)
+    _b := os.Remove(bundle)
+    ret ok ? page : ""
 end
 
 func collect_event_js(
@@ -1256,11 +1457,12 @@ func collect_event_js(
         table.Free()
     end
     prune_page := minify_ws and not lo.LazyActive()
-    mut roots := out.globals_src
+    mut roots_buf := str.NewBuilder()
+    str.BufAppend(roots_buf, out.globals_src)
     if prune_page:
         rt_roots := str.BufStr(runtime)
-        roots += rt_roots
-        roots += expose
+        str.BufAppend(roots_buf, rt_roots)
+        str.BufAppend(roots_buf, expose)
         mem.Free(rt_roots as void*)
         repeat out.fn_texts.Len() in pgi:
             seg_names.Push(out.fn_names.Get(pgi))
@@ -1269,26 +1471,51 @@ func collect_event_js(
         end
     else:
         repeat out.fn_texts.Len() in ri:
-            roots += out.fn_texts.Get(ri)
+            str.BufAppend(roots_buf, out.fn_texts.Get(ri))
         end
     end
+    roots := str.BufStr(roots_buf)
+    str.BufFree(roots_buf)
     js_shake(mods, roots, seg_names, seg_texts, seg_used, 0, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
+    mut waits := false
+    mut kept_fns := Vector {} as Vector<str>
+    if not prune_page:
+        repeat out.fn_texts.Len() in ki:
+            kept_fns.Push(out.fn_texts.Get(ki))
+        end
+    end
+    if js_awaits(seg_texts, seg_used, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names), mods.globals, kept_fns, out.globals_src):
+        mut inits := Vector {} as Vector<str>
+        repeat mods.global_texts.Len() in ii:
+            inits.Push(mods.global_texts.Get(ii))
+        end
+        waits = jg.AsyncColor(
+            seg_texts,
+            len(k_dr_js_prelude_names) + len(k_dr_js_browser_names),
+            out.fn_texts,
+            inits,
+            out.globals_src
+        )
+        mods.global_texts = inits
+        js_shake(mods, roots, seg_names, seg_texts, seg_used, 0, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
+    end
 
     mut js := str.NewBuilder()
-    str.BufAppend(
-        js, minify_ws ? `(function(){"use strict";` : "(function () {\n\"use strict\";\n\n"
-    )
-    mut page_code := out.globals_src
+    str.BufAppend(js, js_wrapper_open(minify_ws, waits))
+    mut code_buf := str.NewBuilder()
+    str.BufAppend(code_buf, out.globals_src)
     repeat out.fn_texts.Len() in pi3:
         if not prune_page or seg_used.Get(nbase + pi3) != 0:
-            page_code += out.fn_texts.Get(pi3)
+            str.BufAppend(code_buf, out.fn_texts.Get(pi3))
         end
     end
     repeat nbase in ui2:
         if seg_used.Get(ui2) != 0:
-            page_code += seg_texts.Get(ui2)
+            str.BufAppend(code_buf, seg_texts.Get(ui2))
         end
     end
+    page_code := str.BufStr(code_buf)
+    str.BufFree(code_buf)
     mut hoisted := ""
     pruned := js_prune_globals(mods.globals, page_code, hoisted)
     repeat nbase in sgi2:
@@ -1331,7 +1558,8 @@ func collect_event_js(
             if split:
                 page_text += g_dr_split_loader
             end
-            shaken := js_shake_runtime(rt, page_text)
+            served := opt.ssr or opt.prerender or opt.inline_mode or opt.spa_dist
+            shaken := js_shake_runtime(rt, page_text, served)
             mem.Free(rt as void*)
             rt = shaken
         end
@@ -1358,9 +1586,12 @@ func collect_event_js(
         end
     end
     ok = js_report_unsupported(lgr, shipped)
-    text := ok ? str.BufStr(js) : ""
+    mut text := ok ? str.BufStr(js) : ""
     str.BufFree(js)
     jg.FreeOutput(out)
+    if ok:
+        text = js_bundle_npm(lgr, text, path, minify_ws, ok)
+    end
     ret text
 end
 

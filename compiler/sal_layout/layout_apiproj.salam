@@ -349,12 +349,9 @@ func api_is_page(t: str): bool:
     ret lp.IdentEqual(api_short(api_head(t)), "Page") or lp.IdentEqual(api_short(api_head(t)), "برگه")
 end
 
-func api_own_free(p &: LoApiProj, output: str, raises: bool): str:
+func api_own_free(p &: LoApiProj, output: str): str:
     if api_is_page(output) and str.IndexOf(api_head(output), ".") > 0:
         ret "r.items.Free()"
-    end
-    if api_is_vector(output) and not raises and api_owned_elems(api_arg(output)):
-        ret "r.FreeAll()"
     end
     if api_is_vector(output):
         ret "r.Free()"
@@ -1984,6 +1981,34 @@ func api_own_block(pad: str, flag: str, body: str): str:
     ret head + str.Replace(body, "\n", "\n" + pad + "    ") + "\n" + pad + "end\n"
 end
 
+// A database project keeps its row texts, so it never gets a FreeAll here.
+func api_own_fields(p &: LoApiProj, pad: str, output: str): str:
+    mut body := api_own_free(p, output)
+    st := api_struct_index(p, output)
+    mut texts := false
+    if st >= 0 and not p.has_db and body.Len() > 0:
+        each name in p.st_lists.Get(st):
+            fty := api_field_type(p, st, name, 0)
+            if not api_is_vector(fty) or not api_owned_elems(api_arg(fty)):
+                continue
+            end
+            ref := "r." + api_field_ref(p, name)
+            all := "if __api_own_txt:\n    " + ref + ".FreeAll()\nelse:\n    " + ref + ".Free()\nend"
+            body = str.Replace(body, ref + ".Free()", all)
+            texts = true
+        end
+    end
+    head := texts ? pad + "__api_own_txt := false\n" : ""
+    ret head + api_own_block(pad, "__api_own", body)
+end
+
+// The compiler turns on at most one of the two flags.
+func api_own_texts(pad: str): str:
+    head := pad + "__api_own := false\n" + pad + "__api_own_all := false\n"
+    whole := pad + "if __api_own_all:\n" + pad + "    r.FreeAll()\n"
+    ret head + whole + pad + "else __api_own:\n" + pad + "    r.Free()\n" + pad + "end\n"
+end
+
 func api_wrapper(p &: LoApiProj, c: LoApiCall, i: int): str:
     n := str.FromInt(i as i64)
     mut guards := Vector {} as Vector<int>
@@ -2082,11 +2107,11 @@ func api_wrapper(p &: LoApiProj, c: LoApiCall, i: int): str:
         sender := api_is_file(c.output) ? "api.SendFile" : "api.Send"
         text += inner + "r := " + fname + "(req)\n"
         text += inner + "if not api.IsRaw(req):\n" + inner + "    " + sender + "(req, r)\n" + inner + "end\n"
-        mut own_flag := "__api_own"
-        if api_is_vector(c.output) and not c.throws and api_owned_elems(api_arg(c.output)):
-            own_flag = "__api_own_all"
+        if api_is_vector(c.output) and api_owned_elems(api_arg(c.output)):
+            text += c.throws ? api_own_texts(inner) : api_own_block(inner, "__api_own_all", "r.FreeAll()")
+        else:
+            text += api_own_fields(p, inner, c.output)
         end
-        text += api_own_block(inner, own_flag, api_own_free(p, c.output, c.throws))
         text += api_own_block(inner, "__api_own_in", api_own_nested(p, c.output))
     else:
         text += inner + fname + "(req)\n"

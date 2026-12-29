@@ -310,6 +310,82 @@ func llvm_link_salam_libc(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Option
     ret rc
 end
 
+func llvm_bare_exec(opt &: Dr, o: lv.Options): bool:
+    if o.output_mode != lv.LV_OUT_EXEC or str.Len(opt.lib_kind) > 0:
+        ret false
+    end
+    t := opt.llvm_target
+    if not target_is_freestanding(t) or str.Contains(t, "uefi") or str.Contains(t, "wasm"):
+        ret false
+    end
+    ret str.Len(lv.LldEmulationFor(t)) > 0
+end
+
+func bare_lld_path(out &: str): bool:
+    each name in ["ld.lld", "ld.lld-22"]:
+        if sm.FindBundledTool(name, out) or sm.FindPathTool(name, out):
+            ret true
+        end
+    end
+    ret false
+end
+
+func bare_lld_command(lld: str, obj: str, exe: str, triple: str, o: lv.Options): str:
+    entry := str.Len(o.entry_symbol) > 0 ? o.entry_symbol : "_start"
+    mut cmd := shell_arg(lld) + " -m " + lv.LldEmulationFor(triple) +
+        " -static --build-id=none -e " + shell_arg(entry)
+    if str.Len(o.linker_script) > 0:
+        cmd += " -T " + shell_arg(o.linker_script)
+    end
+    cmd += " -o " + shell_arg(exe) + " " + shell_arg(obj)
+    each extra in o.extra_objects:
+        cmd += " " + shell_arg(extra)
+    end
+    ret cmd
+end
+
+func llvm_link_bare(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
+    final_exe := o.output_file
+    g_ll_tmp_seq++
+    tobj := os.TempDir() + "/salam-obj-" + driver_pid() + "-" + time.NowMicros() + "-" +
+        g_ll_tmp_seq + ".o"
+    o.output_mode = lv.LV_OUT_OBJ
+    o.output_file = tobj.Copy()
+    mut rc := lv.NativeRun(lgr, llpath, o)
+    o.output_mode = lv.LV_OUT_EXEC
+    o.output_file = final_exe
+    if rc == 0:
+        mode := linker_mode(opt)
+        mut lld := ""
+        if (str.Equals(mode, "auto") or str.Equals(mode, "system")) and bare_lld_path(lld):
+            cmd := bare_lld_command(lld, tobj, final_exe, opt.llvm_target, o)
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "linking: " + cmd)
+            rc = os.Run(cmd) == 0 ? 0 : 1
+        else str.Equals(mode, "system"):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, "--linker=system needs ld.lld for this target, and it was not found")
+            rc = 1
+        else:
+            rc = builtin_link_mode(lgr, tobj, final_exe, opt.llvm_target, o, mode)
+            if rc == -1:
+                lg.Log(
+                    lgr,
+                    lg.PH_DRIVER,
+                    lg.LOG_ERROR,
+                    co.Format1(
+                        i18.Tr("the built-in linker does not handle target '%s'"),
+                        co.ArgStr(opt.llvm_target)
+                    )
+                )
+                rc = 1
+            end
+        end
+    end
+    if not opt.keep_temp:
+        _rmo := os.Remove(tobj)
+    end
+    ret rc
+end
+
 func llvm_link_with_fallback(lgr: lg.Logger, opt &: Dr, llpath: str, o &: lv.Options): int:
     if str.Equals(o.libc, "salam") and o.output_mode == lv.LV_OUT_EXEC and str.Len(opt.lib_kind) == 0:
         ret llvm_link_salam_libc(lgr, opt, llpath, o)
@@ -919,7 +995,7 @@ pub func Llvm(opt &: Dr): int:
             g_ll_tmp_seq + ".ll"
     end
     _pt_w := pf.Begin(pf.TP_WRITE, llpath)
-    wrote := os.WriteFile(llpath, out.ll_src)
+    wrote := os.WriteFile(llpath, lv.TypesFirst(out.ll_src))
     pf.End(pf.TP_WRITE, _pt_w)
     if wrote < 0:
         lg.Log(
@@ -1009,6 +1085,8 @@ pub func Llvm(opt &: Dr): int:
             rc = 0
         else g_libc_gap:
             rc = 1
+        else not is_lib and llvm_bare_exec(opt, o):
+            rc = llvm_link_bare(lgr, opt, llpath, o)
         else o.output_mode == lv.LV_OUT_EXEC and not is_lib and str.Equals(
             linker_mode(opt), "builtin"
         ):

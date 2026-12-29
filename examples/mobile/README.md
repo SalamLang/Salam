@@ -19,6 +19,7 @@ single `page:` file next to a `salam.toml`.
 | [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
+| [haptics](haptics/main.salam)         | predefined effects, repeated and one-off vibration patterns, what the device supports          | vibrate                                         |
 | [scan](scan/main.salam)               | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 | [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |

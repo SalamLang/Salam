@@ -15,6 +15,8 @@
 # The stdlib/device_*_linux tests use Linux calls and are skipped for Windows and Apple targets.
 # The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
+# A name.nontrap.out file is also accepted: it is what the test prints where integer division by zero
+# does not trap, so the program reports it itself (AArch64, RISC-V, LoongArch).
 # A test with a name.alsa file needs the Linux sound library and is skipped for other systems.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
 # Each test gets the flags its comment lines ask for
@@ -206,7 +208,10 @@ for spec in $TEST_GROUPS; do
             )
         fi
         rc=$?
-        if [ "$(tr -d '\r' <"$work/got" | sed -E "$GEN_SED")" = "$(tr -d '\r' <"$exp")" ]; then
+        out=$(tr -d '\r' <"$work/got" | sed -E "$GEN_SED")
+        alt=${f%.salam}.nontrap.out
+        if [ "$out" = "$(tr -d '\r' <"$exp")" ] ||
+            { [ -f "$alt" ] && [ "$out" = "$(tr -d '\r' <"$alt")" ]; }; then
             ok=$((ok + 1))
         else
             echo "DIFF $id (exit $rc)"

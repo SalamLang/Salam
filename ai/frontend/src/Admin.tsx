@@ -3,7 +3,8 @@ import { api, ApiError, PAGE_SIZE, type AdminApp, type AdminChatRow, type AdminP
 import { EventList } from "./Events";
 import { fmtCompact, fmtCost, fmtDate, fmtDateTime, fmtDay, fmtMonth, fmtNum, fmtRelative, tokenSplit } from "./format";
 import { Select } from "./Select";
-import { IconActivity, IconBadgeCheck, IconChart, IconChat, IconClose, IconDownload, IconKey, IconSearch, IconShield, IconUsers } from "./icons";
+import { IconActivity, IconBadgeCheck, IconChart, IconChat, IconClose, IconDownload, IconKey, IconSearch, IconShield, IconSpark, IconUsers } from "./icons";
+import { AdminAssistant } from "./AdminAssistant";
 import { fmtSize } from "./Attach";
 import { Markdown } from "./Markdown";
 import { RequestList } from "./Requests";
@@ -3331,12 +3332,13 @@ export function NoAccess() {
   );
 }
 
-type Section = "overview" | "users" | "chats" | "billing" | "api" | "events";
+type Section = "overview" | "ai" | "users" | "chats" | "billing" | "api" | "events";
 
 type Sub = { id: string; label: () => string; hint: () => string };
 
 const SECTIONS: { id: Section; icon: typeof IconActivity; label: () => string; hint: () => string; subs: Sub[] }[] = [
   { id: "overview", icon: IconChart, label: () => t("نمای کلی", "Overview"), hint: () => t("آمار، مصرف و روند", "Stats, usage and trends"), subs: [] },
+  { id: "ai", icon: IconSpark, label: () => t("هوش مصنوعی", "AI"), hint: () => t("پرسش از داده‌های سرویس", "Ask about the service data"), subs: [] },
   {
     id: "users",
     icon: IconUsers,
@@ -3579,7 +3581,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
       </header>
       <TabBar active={section} onNavigate={onNavigate} />
       {sub && <SubBar section={section} active={sub.id} onNavigate={onNavigate} />}
-      {picked && section !== "overview" && (
+      {picked && section !== "overview" && section !== "ai" && (
         <div className="picked-bar" role="status">
           {t("نمایش داده‌های", "Showing data for")} <bdi className="strong">{picked.name}</bdi>
           <button type="button" className="link" onClick={() => setPicked(null)}>
@@ -3634,6 +3636,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
         {section === "api" && sub?.id === "keys" && <KeyPolicies picked={picked} notify={notify} />}
         {section === "api" && sub?.id === "apps" && <AppsTable picked={picked} notify={notify} />}
         {section === "events" && <Events picked={picked} onPick={setPicked} />}
+        {section === "ai" && <AdminAssistant />}
       </div>
     </div>
   );

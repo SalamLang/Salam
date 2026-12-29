@@ -1,0 +1,462 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aiassist
+
+import net.http
+import net.router
+import encoding.json
+import encoding.value
+import db.mysql
+import str
+import time
+
+include aiguard "sqlguard.salam"
+include aischema "schema.salam"
+include aiweb "web.salam"
+
+const BILLING := "# Plans and billing\n\nThe list below is read live from the plans table, so you may state its figures directly, in text or a markdown table, without a query. Anything about people (how many subscribe, who paid, how much was earned, who is near a limit) still needs a query.\n\n- Limits are counted per account: chat_* are chat messages sent, api_* are API requests. 5h is a rolling window of the last 5 hours, daily resets at midnight Tehran time, weekly on Saturday. 0 means no limit.\n- parallel is how many answers may run at once. max_input and max_output are token caps, 0 for the normal ones. salam_only = 1 means the plan only helps with the Salam programming language.\n- price is in toman (the gateway charges rial). usd is for display only.\n- A plan lasts `days` days, or `hours` hours when that is above 0; both 0 means it never expires.\n- tiers, when present, lets the buyer choose the number of parallel sessions; each tier has its own price, and `off` is a discount in toman taken from that price.\n- enabled = 0 or retired = 1 means the plan is not for sale.\n- An account without an active subscription is on the free plan. Buying the same plan again adds its days to what is left. An admin can give any plan for free, and discount codes lower the price at checkout.\n- Cloud sandbox memory and disk: free 1 GB, trial 2 GB, plus 3 GB, pro 4 GB, unlimited 5 GB.\n- Users see and buy plans at https://ai.salamlang.ir/plans.\n\n"
+
+const PLAN_SQL := "SELECT id, name, name_en, note_en, price, usd, days, hours, chat_5h, chat_daily, chat_weekly, api_5h, api_daily, api_weekly, parallel, salam_only, max_input, max_output, enabled, retired, tiers FROM plans ORDER BY sort, id"
+
+const MAX_TURNS := 12
+const MAX_TURN_CHARS := 12000
+const ANSWER_MS := 45000
+const MAX_QUERIES := 8
+const MAX_RERUN := 16
+const MAX_SUGGESTIONS := 3
+const MAX_ROWS := 200
+const MAX_CELL := 300
+
+const RULES := "You are the data analyst inside the admin panel of Salam AI Assistant. The administrator asks about the service in Persian or English; answer in the language of the question. You answer with read-only MariaDB SELECT queries that the server runs on the live database. The server draws each result right where you put the query, and you never see the rows, so never state, guess or invent a number yourself: say in one short sentence what the result shows and let it speak. Do not explain SQL.\n\nPut every query in its own block, and start it with one directive line:\n\n```sql\n-- view: stat | title: Users\nSELECT COUNT(id) AS `Total users`, SUM(created >= UNIX_TIMESTAMP() - 604800) AS `New in 7 days` FROM users\n```\n\nview is one of: stat (a single row, every column a headline figure), table, bar, hbar (ranked categories with long names), line, area (trends over time), donut (parts of a whole, at most 6 rows). For charts the first column is the label and every other column is a numeric series on the same scale; put series of very different size in separate blocks.\n\nMake the answer useful: a headline figure comes with its context in the same stat row (the previous period, the last 7 days, a share in percent), and a question about a trend or a distribution gets a chart. Do not add queries that were not asked for beyond that. When a question has several parts write one block for each.\n\nQuery rules: one SELECT (or WITH) per block, at most 8 blocks. Never use *, name the columns. No comments besides the directive line. Strings in single quotes, column aliases in backticks, written in the language of the question. No double quotes and no backslashes. LIMIT at most 1000 (at most 200 rows are shown). Use only the tables and columns in the schema. Secrets (passwords, tokens, hashes, codes) are not readable.\n\nTime columns are unix seconds. Keep queries fast: filter on the bare column (created >= UNIX_TIMESTAMP() - 2592000), never on a function of it, aggregate each table once, and avoid correlated subqueries. The last 24 hours is created >= UNIX_TIMESTAMP() - 86400. Days are Tehran days: DATE(FROM_UNIXTIME(created + 12600)). Money is Iranian toman unless the column is a cost, which is US dollars.\n\nA daily series must have every day, with 0 where nothing happened. Join the sequence engine to do it, for the last 30 days:\n\nWITH d AS (SELECT DATE(FROM_UNIXTIME(UNIX_TIMESTAMP() + 12600)) - INTERVAL seq DAY AS day FROM seq_0_to_29), n AS (SELECT DATE(FROM_UNIXTIME(created + 12600)) AS day, COUNT(id) AS n FROM users WHERE created >= UNIX_TIMESTAMP() - 2592000 GROUP BY 1) SELECT d.day AS `Day`, COALESCE(n.n, 0) AS `Signups` FROM d LEFT JOIN n ON n.day = d.day ORDER BY d.day\n\nAn active user is one who sent a chat message, an API request or an MCP call. Count them like this, with the wanted period:\n\nSELECT COUNT(DISTINCT u) AS `Active users` FROM (SELECT IF(m.sender_user_id > 0, m.sender_user_id, c.user_id) AS u FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.role = 'user' AND m.created >= UNIX_TIMESTAMP() - 86400 UNION ALL SELECT user_id FROM api_requests WHERE created >= UNIX_TIMESTAMP() - 86400 UNION ALL SELECT user_id FROM mcp_events WHERE created >= UNIX_TIMESTAMP() - 86400) a\n\nWhen you list people, join users, show their name and email, and select the account id under the exact alias `user_id` so the panel can link to the profile.\n\nEnd with up to three short follow-up questions the administrator is likely to ask next, one per line in the language of the question, in this block:\n\n```suggest\nHow many of them paid?\n```"
+
+mut URL := ""
+mut KEY := ""
+mut DB_HOST := ""
+mut DB_USER := ""
+mut DB_PASS := ""
+mut DB_NAME := ""
+mut DB_PORT := 3306
+
+struct Answer:
+    pub parts: str = ""
+    pub failures: str = ""
+end
+
+struct Query:
+    pub view: str = "table"
+    pub title: str = ""
+    pub sql: str = ""
+end
+
+func text_of(v: value.Value, key: str): str:
+    if not value.IsObject(v) or not value.ObjectHas(v, key):
+        ret ""
+    end
+    f := value.ObjectGet(v, key)
+    ret value.IsString(f) ? value.AsString(f) : ""
+end
+
+func turn(role: str, content: str): str:
+    ret `{"role": ` + json.Str(role) + `, "content": ` + json.Str(content) + "}"
+end
+
+func conversation(body: str, turns &: Vector<str>): bool:
+    req := try json.Decode(body) catch value.ValueNull()
+    if not value.IsObject(req) or not value.ObjectHas(req, "messages"):
+        ret false
+    end
+    messages := value.ObjectGet(req, "messages")
+    if not value.IsArray(messages):
+        ret false
+    end
+    mut i := value.ArrayLen(messages) - MAX_TURNS
+    if i < 0:
+        i = 0
+    end
+    mut asked := false
+    until i < value.ArrayLen(messages):
+        m := value.ArrayGet(messages, i)
+        role := text_of(m, "role")
+        content := str.Trim(text_of(m, "content"))
+        if (role == "user" or role == "assistant") and content.Len() > 0:
+            if content.Len() > MAX_TURN_CHARS:
+                ret false
+            end
+            turns.Push(turn(role, content))
+            asked = role == "user"
+        end
+        i++
+    end
+    ret asked
+end
+
+func answer_of(body: str): str:
+    root := try json.Decode(str.Trim(body)) catch value.ValueNull()
+    if not value.IsObject(root) or not value.ObjectHas(root, "choices"):
+        ret ""
+    end
+    choices := value.ObjectGet(root, "choices")
+    if not value.IsArray(choices) or value.ArrayLen(choices) == 0:
+        ret ""
+    end
+    first := value.ArrayGet(choices, 0)
+    if not value.IsObject(first) or not value.ObjectHas(first, "message"):
+        ret ""
+    end
+    ret text_of(value.ObjectGet(first, "message"), "content")
+end
+
+func complete(turns &: Vector<str>): str:
+    body := `{"model": "salam", "stream": false, "messages": ` + json.Array(turns) + "}"
+    mut headers := http.NewHeaders()
+    headers.Put("Content-Type", "application/json")
+    headers.Put("Authorization", "Bearer " + KEY)
+    mut opts := http.RequestOptions {}
+    opts.timeout_ms = ANSWER_MS
+    opts.idle_ms = ANSWER_MS
+    r := http.Do("POST", URL, headers, body, opts)
+    answer := r.status == 200 ? answer_of(r.body) : ""
+    if answer.Len() == 0:
+        println "admin assistant got no answer, status", r.status
+    end
+    ret answer
+end
+
+func clip(s: str): str:
+    if s.Len() <= MAX_CELL:
+        ret s
+    end
+    mut at := MAX_CELL
+    until at > 0 and (s[at] as int & 192) == 128:
+        at--
+    end
+    ret s.Substr(0, at) + "…"
+end
+
+func open_readonly(): mysql.Database:
+    db := mysql.Open(DB_HOST, DB_USER, DB_PASS, DB_NAME, DB_PORT)
+    if mysql.Ok(db):
+        _c := mysql.SetCharset(db, "utf8mb4")
+    end
+    ret db
+end
+
+func run_query(db: mysql.Database, sql: str, m &: Vector<str>): str:
+    mut rows := mysql.Query(db, sql)
+    if not mysql.QueryOk(rows):
+        ret mysql.Error(db)
+    end
+    count := mysql.ColumnCount(rows)
+    mut columns := Vector {} as Vector<str>
+    repeat count in i:
+        columns.Push(json.Str(mysql.ColumnName(rows, i)))
+    end
+    mut out := Vector {} as Vector<str>
+    mut more := false
+    until mysql.Next(rows):
+        if out.Len() == MAX_ROWS:
+            more = true
+            break
+        end
+        mut cells := Vector {} as Vector<str>
+        repeat count in i:
+            cells.Push(mysql.IsNull(rows, i) ? "null" : json.Str(clip(mysql.Text(rows, i))))
+        end
+        out.Push(json.Array(cells))
+    end
+    mysql.Finish(rows)
+    m.Push(json.MemberRaw("columns", json.Array(columns)))
+    m.Push(json.MemberRaw("rows", json.Array(out)))
+    m.Push(json.MemberBool("truncated", more))
+    ret ""
+end
+
+func prepare(db: mysql.Database): bool:
+    if not mysql.Ok(db):
+        ret false
+    end
+    each setup in [
+        "SET SESSION TRANSACTION READ ONLY", "SET SESSION max_statement_time = 10",
+        "SET SESSION sql_select_limit = 201"
+    ]:
+        if mysql.Exec(db, setup) != 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func execute(db: mysql.Database, ready: bool, sql: str, m &: Vector<str>): str:
+    problem := aiguard.Check(sql)
+    if problem.Len() > 0:
+        ret problem
+    end
+    if not ready:
+        ret "could not open a read-only database session"
+    end
+    ret run_query(db, sql, m)
+end
+
+func query_part(db: mysql.Database, ready: bool, q: Query, a &: Answer): str:
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("type", "query"))
+    m.Push(json.Member("view", q.view))
+    m.Push(json.Member("title", q.title))
+    m.Push(json.Member("sql", q.sql))
+    started := time.NowMillis()
+    problem := execute(db, ready, q.sql, m)
+    m.Push(json.MemberInt("ms", time.NowMillis() - started))
+    if problem.Len() > 0:
+        m.Push(json.Member("error", problem))
+        a.failures += "\nQuery:\n" + q.sql + "\nError: " + problem + "\n"
+    end
+    ret json.Object(m)
+end
+
+func directive(line: str, name: str): str:
+    at := line.Find(name + ":")
+    if at < 0:
+        ret ""
+    end
+    start := at + name.Len() + 1
+    rest := line.Substr(start, line.Len() - start)
+    bar := rest.Find("|")
+    ret str.Trim(bar < 0 ? rest : rest.Substr(0, bar))
+end
+
+func parse_block(block: str): Query:
+    mut q := Query {}
+    mut sql := ""
+    each line in str.Split(block, "\n"):
+        bare := str.Trim(line)
+        if sql.Len() == 0 and str.StartsWith(bare, "--"):
+            v := directive(bare, "view")
+            if v.Len() > 0:
+                q.view = v
+            end
+            q.title = directive(bare, "title")
+        else sql.Len() > 0 or bare.Len() > 0:
+            sql += line + "\n"
+        end
+    end
+    q.sql = str.Trim(sql)
+    ret q
+end
+
+func suggest_part(block: str, parts &: Vector<str>):
+    mut items := Vector {} as Vector<str>
+    each line in str.Split(block, "\n"):
+        bare := str.Trim(str.TrimPrefix(str.Trim(line), "- "))
+        if bare.Len() > 0 and items.Len() < MAX_SUGGESTIONS:
+            items.Push(json.Str(bare))
+        end
+    end
+    if items.Len() == 0:
+        ret
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("type", "suggest"))
+    m.Push(json.MemberRaw("items", json.Array(items)))
+    parts.Push(json.Object(m))
+end
+
+func text_part(text: str, parts &: Vector<str>):
+    if str.Trim(text).Len() == 0:
+        ret
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("type", "text"))
+    m.Push(json.Member("text", str.Trim(text)))
+    parts.Push(json.Object(m))
+end
+
+func close_block(
+    fence: str,
+    block: str,
+    db: mysql.Database,
+    ready: bool,
+    parts &: Vector<str>,
+    queries &: int,
+    a &: Answer
+):
+    if fence == "```suggest":
+        suggest_part(block, parts)
+    else queries < MAX_QUERIES:
+        parts.Push(query_part(db, ready, parse_block(block), a))
+        queries++
+    end
+end
+
+func plan_facts(): str:
+    db := open_readonly()
+    defer mysql.Close(db)
+    if not prepare(db):
+        ret ""
+    end
+    mut rows := mysql.Query(db, PLAN_SQL)
+    if not mysql.QueryOk(rows):
+        println "admin assistant could not read the plans"
+        ret ""
+    end
+    count := mysql.ColumnCount(rows)
+    mut out := BILLING
+    until mysql.Next(rows):
+        mut fields := Vector {} as Vector<str>
+        repeat count in i:
+            value := mysql.IsNull(rows, i) ? "" : mysql.Text(rows, i)
+            if value.Len() > 0:
+                fields.Push(mysql.ColumnName(rows, i) + "=" + value)
+            end
+        end
+        out += str.Join(fields, "; ") + "\n"
+    end
+    mysql.Finish(rows)
+    ret out
+end
+
+func build(markdown: str): Answer:
+    db := open_readonly()
+    defer mysql.Close(db)
+    ready := prepare(db)
+    mut a := Answer {}
+    mut parts := Vector {} as Vector<str>
+    mut text := ""
+    mut block := ""
+    mut fence := ""
+    mut queries := 0
+    each line in str.Split(markdown, "\n"):
+        bare := str.Trim(line)
+        opening := str.Lower(bare)
+        if fence.Len() == 0 and (opening == "```sql" or opening == "```suggest"):
+            text_part(text, parts)
+            text = ""
+            fence = str.Clone(opening)
+        else fence.Len() > 0 and bare == "```":
+            close_block(fence, block, db, ready, parts, queries, a)
+            block = ""
+            fence = ""
+        else fence.Len() > 0:
+            block += line + "\n"
+        else:
+            text += line + "\n"
+        end
+    end
+    if fence.Len() > 0:
+        close_block(fence, block, db, ready, parts, queries, a)
+    end
+    text_part(text, parts)
+    a.parts = json.Array(parts)
+    ret a
+end
+
+func rerun(ctx: i64):
+    if aiweb.NeedAdmin(ctx) == 0:
+        ret
+    end
+    req := try json.Decode(http.Body(ctx)) catch value.ValueNull()
+    if not value.IsObject(req) or not value.ObjectHas(req, "queries"):
+        aiweb.Fail(ctx, 400, "invalid", "پرس‌وجویی فرستاده نشد.")
+        ret
+    end
+    list := value.ObjectGet(req, "queries")
+    if not value.IsArray(list) or value.ArrayLen(list) > MAX_RERUN:
+        aiweb.Fail(ctx, 400, "invalid", "پرس‌وجویی فرستاده نشد.")
+        ret
+    end
+    db := open_readonly()
+    defer mysql.Close(db)
+    ready := prepare(db)
+    mut a := Answer {}
+    mut parts := Vector {} as Vector<str>
+    mut i := 0
+    until i < value.ArrayLen(list):
+        item := value.ArrayGet(list, i)
+        q := Query {
+            view = text_of(item, "view"),
+            title = text_of(item, "title"),
+            sql = str.Trim(text_of(item, "sql"))
+        }
+        parts.Push(query_part(db, ready, q, a))
+        i++
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.MemberRaw("parts", json.Array(parts)))
+    aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+func ask(ctx: i64):
+    if aiweb.NeedAdmin(ctx) == 0:
+        ret
+    end
+    if KEY.Len() == 0:
+        aiweb.Fail(ctx, 503, "unconfigured", "دستیار مدیریت هنوز تنظیم نشده است.")
+        ret
+    end
+    mut turns := Vector {} as Vector<str>
+    turns.Push(
+        turn(
+            "system", RULES + "\n\n" + plan_facts() + "\n# Database schema\n" + aischema.TEXT
+        )
+    )
+    if not conversation(http.Body(ctx), turns):
+        aiweb.Fail(ctx, 400, "invalid", "پرسش خالی یا بیش از حد بلند است.")
+        ret
+    end
+    started := time.NowMillis()
+    mut content := complete(turns)
+    if content.Len() == 0:
+        aiweb.Fail(ctx, 502, "no_answer", "دستیار پاسخی نداد. دوباره تلاش کنید.")
+        ret
+    end
+    mut answer := build(content)
+    if answer.failures.Len() > 0 and time.NowMillis() - started < 40000:
+        turns.Push(turn("assistant", content))
+        turns.Push(
+            turn(
+                "user",
+                "Some queries failed. Write your whole answer again with them corrected.\n" +
+                    answer.failures
+            )
+        )
+        again := complete(turns)
+        if again.Len() > 0:
+            content = again
+            answer = build(content)
+        end
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("content", content))
+    m.Push(json.MemberRaw("parts", answer.parts))
+    aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+pub func Configure(url: str, key: str):
+    URL = str.Trim(url)
+    KEY = str.Trim(key)
+end
+
+pub func Database(host: str, user: str, pass: str, name: str, port: int):
+    DB_HOST = host
+    DB_USER = user
+    DB_PASS = pass
+    DB_NAME = name
+    DB_PORT = port
+end
+
+pub func Routes(r &: router.Router):
+    router.Post(r, "/admin/assistant", ask)
+    router.Options(r, "/admin/assistant", aiweb.Preflight)
+    router.Post(r, "/admin/assistant/run", rerun)
+    router.Options(r, "/admin/assistant/run", aiweb.Preflight)
+end

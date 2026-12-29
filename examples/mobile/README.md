@@ -119,6 +119,12 @@ Things that differ in a browser:
 - `os.Open` and the `File` type are not available. Use the whole-file calls such
   as `fs.ReadText`, `fs.WriteText` and `fs.ReadAllBytes`.
 
+## Discovery
+
+`discovery` finds the server of `examples/lan-discovery` over mDNS: run
+`server.salam` there on a computer on the same Wi-Fi, then press the button. It
+has not been tried on a phone.
+
 ## Sign in with GitHub
 
 `signin` opens GitHub in the system sign-in session (`device.authsession` with

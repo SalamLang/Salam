@@ -175187,10 +175187,10 @@ ret false
 end
 mut total := 0 as i64
 each f in picked:
-total += f.size
-end
-if total > (_LIMIT as i64):
+if f.size < (0 as i64) or f.size > (_LIMIT as i64) - total:
 ret false
+end
+total += f.size
 end
 ret _os_send(url, picked, done, field)
 end
@@ -401277,7 +401277,7 @@ std/filepath/filepath.salam1
 os_COPY_CHUNK29
 const os_COPY_CHUNK = 65536;
 2
-4815
+4915
 __salz_FileInfo87
 function __salz_FileInfo() {
     return { size: 0n, is__dir: false, exists: false };
@@ -401286,6 +401286,11 @@ function __salz_FileInfo() {
 __salz_CmdResult65
 function __salz_CmdResult() {
     return { code: 0, out: "" };
+}
+8
+os__tell75
+function os__tell(fp) {
+    return BigInt(__salam_unsupported("ftell"));
 }
 16
 os__fopen_compat83
@@ -424474,14 +424479,17 @@ std/filepath/filepath.salam23
 std/crypto/crypto.salam15
 std/fs/fs.salam27
 std/compress/compress.salam1
-212
+312
 mime__MP_CAP29
 const mime__MP_CAP = 131072;
 20
 mime__MP_FIELD_LIMIT38
 const mime__MP_FIELD_LIMIT = 1048576;
+18
+mime__MP_PAD_LIMIT33
+const mime__MP_PAD_LIMIT = 1024;
 2
-5023
+5123
 __salz_ContentTypeParam74
 function __salz_ContentTypeParam() {
     return { key: "", value: "" };
@@ -424570,18 +424578,44 @@ function mime__mem_find(hay, hay_len, needle, needle_len, start) {
     }
     return (-1);
 }
+21
+mime__delimiter_state714
+function mime__delimiter_state(hay, hay_len, after) {
+    let p = hay;
+    if (after >= hay_len) {
+        return (-1);
+    }
+    if (p[after] === 45) {
+        if (__sal_o32(after + 1) >= hay_len) {
+            return (-1);
+        }
+        return p[__sal_o32(after + 1)] === 45 ? 1 : 0;
+    }
+    let i = after;
+    while (i < hay_len && (p[i] === 32 || p[i] === 9)) {
+        if (__sal_o32(i - after, 1) >= mime__MP_PAD_LIMIT) {
+            return 0;
+        }
+        i = __sal_o32(i + 1);
+    }
+    if (i >= hay_len) {
+        return (-1);
+    }
+    if (p[i] !== 13) {
+        return 0;
+    }
+    if (__sal_o32(i + 1) >= hay_len) {
+        return (-1);
+    }
+    return p[__sal_o32(i + 1)] === 10 ? 1 : 0;
+}
 20
-mime__find_delimiter656
+mime__find_delimiter357
 function mime__find_delimiter(hay, hay_len, needle, needle_len, start) {
     let from = start;
     while (true) {
         let at = mime__mem_find(hay, hay_len, needle, needle_len, from);
-        if (at < 0 || __sal_o32(__sal_o32(at + needle_len) + 2) > hay_len) {
-            return at;
-        }
-        let first = __sal_ptradd(hay, __sal_hn(BigInt(at)) + __sal_hn(BigInt(needle_len)))[0];
-        let second = __sal_ptradd(hay, __sal_hn(BigInt(at)) + __sal_hn(BigInt(needle_len)) + __sal_hn(1n))[0];
-        if (first === 45 && second === 45 || first === 13 && second === 10) {
+        if (at < 0 || mime__delimiter_state(hay, hay_len, __sal_o32(at + needle_len)) !== 0) {
             return at;
         }
         from = __sal_o32(at + 1);
@@ -425088,14 +425122,14 @@ function mime_ParamGet(ct, key) {
     return "";
 }
 19
-mime_ParseMultipart3637
+mime_ParseMultipart3643
 function mime_ParseMultipart(data, n, boundary) {
     let out = { items: [], owned: [] };
     let delim = `--${boundary}`;
     let dbytes = __sal_bytes(delim);
     let dlen = __sal_len(delim);
     let needle = `\r\n--${boundary}`;
-    let pos = mime__mem_find(data, n, dbytes, dlen, 0);
+    let pos = mime__find_delimiter(data, n, dbytes, dlen, 0);
     if (pos < 0) {
         const __retv3 = out;
         mem_Free(__sal_bytes(needle));
@@ -425170,9 +425204,12 @@ function mime_ParseMultipart(data, n, boundary) {
     return __retv4;
 }
 23
-mime_ParseMultipartFile9261
+mime_ParseMultipartFile9436
 function mime_ParseMultipartFile(path, boundary, prefix) {
     let out = { items: [], owned: [] };
+    if (__sal_len(boundary) > 65536) {
+        return out;
+    }
     let fp = compress_FileOpenRead(path);
     if (fp === null) {
         return out;
@@ -425198,17 +425235,17 @@ function mime_ParseMultipartFile(path, boundary, prefix) {
         let avail = __sal_o32(have - pos, 1);
         let base = __sal_ptradd(buf, __sal_hn(BigInt(pos)));
         if (state === 0) {
-            let at = mime__mem_find(base, avail, __sal_bytes(delim), dlen, 0);
-            if (at >= 0) {
+            let at = mime__find_delimiter(base, avail, __sal_bytes(delim), dlen, 0);
+            if (at >= 0 && (eof || mime__delimiter_state(base, avail, __sal_o32(at + dlen)) === 1)) {
                 pos = __sal_o32(pos + __sal_o32(at + dlen));
                 state = 1;
             } else {
                 if (eof) {
                     done = true;
                 } else {
-                    let keep = __sal_o32(dlen - 1, 1);
-                    if (avail > keep) {
-                        pos = __sal_o32(pos + __sal_o32(avail - keep, 1));
+                    let skip = at >= 0 ? at : __sal_o32(avail - __sal_o32(dlen - 1, 1), 1);
+                    if (skip > 0) {
+                        pos = __sal_o32(pos + skip);
                     }
                     (() => { const __ref5 = [pos]; const __ref6 = [have]; const __ref7 = [off]; const __ref8 = [eof]; const __r2 = mime__mp_refill(fp, buf, __ref5, __ref6, __ref7, __ref8); pos = __ref5[0]; have = __ref6[0]; off = __ref7[0]; eof = __ref8[0]; return __r2; })();
                 }
@@ -425269,7 +425306,7 @@ function mime_ParseMultipartFile(path, boundary, prefix) {
                 }
             } else {
                 let at = mime__find_delimiter(base, avail, __sal_bytes(needle), nlen, 0);
-                let found = at >= 0 && (eof || __sal_o32(__sal_o32(at + nlen) + 2) <= avail);
+                let found = at >= 0 && (eof || mime__delimiter_state(base, avail, __sal_o32(at + nlen)) === 1);
                 let take = 0;
                 if (at >= 0) {
                     take = at;
@@ -577658,6 +577695,7 @@ func fclose(fp: void*): int
 end
 const _MP_CAP := 131072
 const _MP_FIELD_LIMIT := 1048576
+const _MP_PAD_LIMIT := 1024
 @en "ContentTypeParam"
 @fa "پارامتر نوع محتوا"
 pub struct ContentTypeParam:
@@ -577786,16 +577824,28 @@ i++
 end
 ret -1
 end
+func _delimiter_state(hay: void*, hay_len: int, after: int): int:
+p := hay as u8*
+if after >= hay_len: ret -1 end
+if p[after] == (45 as u8):
+if after + 1 >= hay_len: ret -1 end
+ret p[after + 1] == (45 as u8) ? 1 : 0
+end
+mut i := after
+until i < hay_len and (p[i] == (32 as u8) or p[i] == (9 as u8)):
+if i - after >= _MP_PAD_LIMIT: ret 0 end
+i++
+end
+if i >= hay_len: ret -1 end
+if p[i] != (13 as u8): ret 0 end
+if i + 1 >= hay_len: ret -1 end
+ret p[i + 1] == (10 as u8) ? 1 : 0
+end
 func _find_delimiter(hay: void*, hay_len: int, needle: void*, needle_len: int, start: int): int:
 mut from := start
 until true:
 at := _mem_find(hay, hay_len, needle, needle_len, from)
-if at < 0 or at + needle_len + 2 > hay_len:
-ret at
-end
-first := ((hay as i64 + at + needle_len) as i8*)[0]
-second := ((hay as i64 + at + needle_len + 1) as i8*)[0]
-if (first == 45 and second == 45) or (first == 13 and second == 10):
+if at < 0 or _delimiter_state(hay, hay_len, at + needle_len) != 0:
 ret at
 end
 from = at + 1
@@ -578096,7 +578146,7 @@ dlen := delim.Len()
 defer mem.Free(delim as void*)
 needle := "\r\n--" + boundary
 defer mem.Free(needle as void*)
-mut pos := _mem_find(data, n, dbytes, dlen, 0)
+mut pos := _find_delimiter(data, n, dbytes, dlen, 0)
 if pos < 0: ret out end
 pos += dlen
 mut done := false
@@ -578166,6 +578216,7 @@ end
 @fa "تجزیه چندبخشی از پرونده"
 pub func ParseMultipartFile(path: str, boundary: str, prefix: str): MultipartParts:
 mut out := MultipartParts {}
+if boundary.Len() > _MP_CAP / 2: ret out end
 fp := compress.FileOpenRead(path)
 if fp == null: ret out end
 defer compress.FileClose(fp)
@@ -578193,15 +578244,15 @@ until not done:
 avail := have - pos
 base := (buf as i64 + pos) as void*
 if state == 0:
-at := _mem_find(base, avail, delim as void*, dlen, 0)
-if at >= 0:
+at := _find_delimiter(base, avail, delim as void*, dlen, 0)
+if at >= 0 and (eof or _delimiter_state(base, avail, at + dlen) == 1):
 pos += at + dlen
 state = 1
 else:
 if eof: done = true
 else:
-keep := dlen - 1
-if avail > keep: pos += avail - keep end
+skip := at >= 0 ? at : avail - (dlen - 1)
+if skip > 0: pos += skip end
 _mp_refill(fp, buf, pos, have, off, eof)
 end
 end
@@ -578254,7 +578305,7 @@ state = 3
 end
 else:
 at := _find_delimiter(base, avail, needle as void*, nlen, 0)
-found := at >= 0 and (eof or at + nlen + 2 <= avail)
+found := at >= 0 and (eof or _delimiter_state(base, avail, at + nlen) == 1)
 mut take := 0
 if at >= 0: take = at
 else:
@@ -647001,6 +647052,7 @@ used: void*
 func _popen(cmd: str, mode: str): void*
 func _pclose(fp: void*): int
 func _getpid(): int
+func _ftelli64(fp: void*): i64
 end
 else:
 extern:
@@ -647017,6 +647069,7 @@ func free(ptr: void*)
 func popen(cmd: str, mode: str): void*
 func pclose(fp: void*): int
 func getpid(): int
+func ftello(fp: void*): i64
 end
 end
 const COPY_CHUNK := 65536
@@ -647042,6 +647095,13 @@ pub code: int = 0
 @en "out"
 @fa "خروجی"
 pub out: str = ""
+end
+if SALAM_OS_WINDOWS:
+func _tell(fp: void*): i64: ret _ftelli64(fp) end
+else SALAM_ARCH_X64 or SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64:
+func _tell(fp: void*): i64: ret ftello(fp) end
+else:
+func _tell(fp: void*): i64: ret ftell(fp) end
 end
 if SALAM_OS_WINDOWS:
 func _str_to_wide(s: str): void*:
@@ -647452,7 +647512,7 @@ else:
 fp := _fopen_compat(path, "rb")
 if fp == null: ret -1 end
 fseek(fp, 0, 2)
-n := ftell(fp)
+n := _tell(fp)
 fclose(fp)
 ret n
 end

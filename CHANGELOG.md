@@ -491,6 +491,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
 - A struct literal can name a type alias: `type Area = Size`, then `Area { w = 4 }`, also for a `pub type` that renames a struct of another package. A function of a package can now return such an alias when it is declared in a later file.
 - `salam serve` no longer lists the whole standard library before each rebuild, only when a folder in it changed.

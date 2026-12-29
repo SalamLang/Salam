@@ -165466,6 +165466,44 @@ ret salam_host_screen_protect(enabled ? 1 : 0) != 0
 end
 end
 package screen
+if (SALAM_OS_WINDOWS or (SALAM_OS_LINUX and not SALAM_OS_ANDROID)) and not defined(SALAM_JS):
+mut _open := false
+func _os_start(done: func (bool), _audio: bool):
+_open = _os_can_capture()
+_error = _open ? "" : "NotFoundError"
+done(_open)
+end
+func _os_active(): bool:
+ret _open
+end
+func _os_stop(): bool:
+was := _open
+_open = false
+ret was
+end
+func _os_on_stop(hook: func ()):
+_kept := hook
+end
+func _os_show(_selector: str): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_can_record(): bool:
+ret false
+end
+func _os_record(): bool:
+_error = "NotSupportedError"
+ret false
+end
+func _os_recording(): bool:
+ret false
+end
+func _os_save(_name: str, done: func (bool)):
+_error = "NotSupportedError"
+done(false)
+end
+end
+package screen
 import image
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 link dynamic "X11"
@@ -165488,7 +165526,6 @@ format: int
 ): void*
 func XDestroyImage(img: void*): int
 end
-mut _open := false
 inline func _field_int(base: void*, offset: int): int:
 ret (((base as i64) + (offset as i64)) as i32*)[0]
 end
@@ -165580,44 +165617,10 @@ ok = true
 _error = ""
 ret out
 end
-func _os_start(done: func (bool), _audio: bool):
-_open = _os_can_capture()
-_error = _open ? "" : "NotFoundError"
-done(_open)
-end
-func _os_active(): bool:
-ret _open
-end
-func _os_stop(): bool:
-was := _open
-_open = false
-ret was
-end
-func _os_on_stop(hook: func ()):
-_kept := hook
-end
-func _os_show(_selector: str): bool:
-_error = "NotSupportedError"
-ret false
-end
-func _os_can_record(): bool:
-ret false
-end
-func _os_record(): bool:
-_error = "NotSupportedError"
-ret false
-end
-func _os_recording(): bool:
-ret false
-end
-func _os_save(_name: str, done: func (bool)):
-_error = "NotSupportedError"
-done(false)
-end
 end
 package screen
 import image
-if not defined(SALAM_JS) and (not SALAM_OS_LINUX or SALAM_OS_ANDROID):
+if not defined(SALAM_JS) and not SALAM_OS_WINDOWS and (not SALAM_OS_LINUX or SALAM_OS_ANDROID):
 func _os_can_capture(): bool:
 ret false
 end
@@ -166107,15 +166110,106 @@ end
 end
 package screen
 if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import image
 import mem
 link dynamic "user32"
 link dynamic "kernel32"
+link dynamic "gdi32"
 extern:
 func FindWindowExW(parent: void*, after: void*, class_name: void*, title: void*): void*
 func GetWindowThreadProcessId(window: void*, process: u32*): u32
 func GetCurrentProcessId(): u32
 func IsWindowVisible(window: void*): int
 func SetWindowDisplayAffinity(window: void*, affinity: u32): int
+func LoadLibraryA(name: str): void*
+func GetProcAddress(module: void*, name: str): void*
+func GetSystemMetrics(index: int): int
+func GetDC(window: void*): void*
+func ReleaseDC(window: void*, dc: void*): int
+func CreateCompatibleDC(dc: void*): void*
+func CreateCompatibleBitmap(dc: void*, width: int, height: int): void*
+func SelectObject(dc: void*, object: void*): void*
+func BitBlt(
+target: void*,
+x: int,
+y: int,
+width: int,
+height: int,
+source: void*,
+source_x: int,
+source_y: int,
+op: u32
+): int
+func GetDIBits(
+dc: void*, bitmap: void*, start: u32, lines: u32, bits: void*, info: void*, usage: u32
+): int
+func DeleteObject(object: void*): int
+func DeleteDC(dc: void*): int
+end
+func _dpi_context(context: void*): void*:
+module := LoadLibraryA("user32.dll")
+proc := module == null ? null : GetProcAddress(module, "SetThreadDpiAwarenessContext")
+if proc == null:
+ret null
+end
+set := proc as extern stdcall func (void*) void* ret set(context)
+end
+func _os_can_capture(): bool:
+ret GetSystemMetrics(78) > 0 and GetSystemMetrics(79) > 0
+end
+func _read_screen(ok &: bool): image.Image:
+left := GetSystemMetrics(76)
+top := GetSystemMetrics(77)
+width := GetSystemMetrics(78)
+height := GetSystemMetrics(79)
+screen := GetDC(null)
+if screen == null or width <= 0 or height <= 0:
+ret image.New(0, 0)
+end
+canvas := CreateCompatibleDC(screen)
+bitmap := CreateCompatibleBitmap(screen, width, height)
+out := image.New(width, height)
+if canvas != null and bitmap != null and out.pixels != null:
+before := SelectObject(canvas, bitmap)
+copied := BitBlt(canvas, 0, 0, width, height, screen, left, top, 0x40CC0020 as u32) != 0
+SelectObject(canvas, before)
+info := mem.AllocateZeroed(44 as u64)
+head := info as i32*
+head[0] = 40 as i32
+head[1] = width
+head[2] = -height
+head[3] = (1 + (32 << 16)) as i32
+if copied and GetDIBits(screen, bitmap, 0 as u32, height as u32, out.pixels, info, 0 as u32) == height:
+px := out.pixels as u8*
+repeat width * height in i:
+o := i * 4
+blue := px[o]
+px[o] = px[o + 2]
+px[o + 2] = blue
+px[o + 3] = 255 as u8
+end
+ok = true
+end
+mem.Free(info)
+end
+if bitmap != null:
+DeleteObject(bitmap)
+end
+if canvas != null:
+DeleteDC(canvas)
+end
+ReleaseDC(null, screen)
+ret out
+end
+func _os_capture(ok &: bool): image.Image:
+ok = false
+previous := _dpi_context(-4 as i64 as void*)
+out := _read_screen(ok)
+if previous != null:
+_restored := _dpi_context(previous)
+end
+_error = ok ? "" : "NotReadableError"
+ret out
 end
 func _os_can_protect(): bool:
 ret true

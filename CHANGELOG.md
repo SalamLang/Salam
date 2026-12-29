@@ -560,6 +560,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The built-in PE linker stops with an error on an ELF or Mach-O object, such as one given to `--link-object` for a UEFI build. It was accepted on `aarch64` and the program crashed (#6990).
 - `salam format` moves a whole `export:` block above the first `pub func`, as error E088 says it does (#6992).
 - An `export:` function in an included package is emitted even when no Salam code refers to it. It was silently dropped by the native and LLVM backends (#6991).
 - A freestanding `--backend=llvm` build is linked with `ld.lld`, or the built-in linker when there is none, and never with the host linker. On macOS this printed linker errors for a program that built correctly (#6989).

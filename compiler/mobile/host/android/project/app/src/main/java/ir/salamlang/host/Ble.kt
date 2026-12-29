@@ -368,6 +368,9 @@ object Ble {
     private fun openLe(a: Activity, dev: BluetoothDevice): BluetoothGatt? = dev.connectGatt(a, false, callback, BluetoothDevice.TRANSPORT_LE)
 
     @JvmStatic
+    fun scan(filter: String, seconds: Int): Boolean = Host.btScanFor(filter, seconds)
+
+    @JvmStatic
     fun connect(id: String): Boolean {
         val a = Host.activity ?: return false
         if (Build.VERSION.SDK_INT < 21 || !allowed(a)) return false

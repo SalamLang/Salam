@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `ble.ScanServices` works on Android and iOS: the scan keeps only devices that advertise one of the given services. Built for both in CI, not tried with a real Bluetooth device. Part of #5656.
 - Freeing a string literal is reported: `E378` when the freed value is certainly a literal (directly, through a variable, or by `FreeAll()` on a list it was pushed into), and `W378` when it comes from a function that returns a literal on some path (#6896).
 - `device.usb` opens a device on Linux and moves data: `Open` gives a `Connection` with `Claim`, `Release`, `SetAlternate`, `ControlIn`, `ControlOut`, `Read`, `Write` (bulk and interrupt endpoints), `ClearHalt` and `Close`, and `TransferStatus` says why a call failed. A kernel driver is detached for a claimed interface and attached again on release. The requests were checked against the kernel headers with a stand-in device, not with real hardware. Part of #5659.
 - Warning `W379` reports a `HashMap`, `Set`, `Counter` or `OrderedMap` that still holds a `str` key whose storage was freed. The containers keep the pointer and do not copy the text (#6897).

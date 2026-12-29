@@ -544,6 +544,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The AI chat API frees what it allocates while opening a chat, a shared chat, the chat list, the queue, the device list, the plan and summary admin pages and `/capabilities`, and no longer keeps the body of every request on the streaming port, including the tool results with screenshots that a desktop agent sends back. Part of #4898.
 - Freestanding `x86_64` builds with the LLVM backend no longer use the red zone, so an interrupt cannot overwrite the locals of a leaf function. The bare-metal runtime is built with `-mno-red-zone` too (#6988).
 - An API handler that returns a struct with `Vector<str>` fields now has the texts in them freed after the answer is sent, not only the lists, when every text is made in the call: the struct is written at the `ret` and each field gets a local list of fresh texts or a function result with that proof. Projects with a database behave as before. Part of #5873.
 - More growth through a callback is E258, where the program used to read freed storage: a lambda kept in a struct field that grows a container it captured, a lambda that grows a container held by a captured struct, and a callback passed down through several callers before the row is handed to it (part of #5391).

@@ -535,6 +535,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- An API handler that returns a struct with `Vector<str>` fields now has the texts in them freed after the answer is sent, not only the lists, when every text is made in the call: the struct is written at the `ret` and each field gets a local list of fresh texts or a function result with that proof. Projects with a database behave as before. Part of #5873.
 - JavaScript builds: an address kept in a variable, parameter or field and used in arithmetic later (`hp := p as i64` ... `(hp + i) as u8*`, as in `net.mime`) works; it threw at runtime. A pointer sum cast to a struct pointer or another type with no typed view is now a build error with file and line instead of a warning (#6911).
 - JavaScript builds: arithmetic on a number carried in a `void*` (`(arg as i64) + 1`) works again; it was a build error (#6947).
 - `salam check` and `salam build` use less memory on large programs: the ownership summaries keep the parent of each syntax node in a flat table in place of a hash map. Diagnostics do not change. Fixes the memory regression in #6940.

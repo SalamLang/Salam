@@ -16,6 +16,9 @@ package onnx
 import str
 import ai.tensor
 
+const _MAX_WINDOW := 1048576 as i64
+const _MAX_KERNEL := 67108864 as i64
+
 struct _Window:
     pub kh: int = 1
     pub kw: int = 1
@@ -264,6 +267,11 @@ func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
     if _two_ints(node, "strides", win.sh, win.sw, msg) == false: ret false end
     if _two_ints(node, "kernel_shape", win.kh, win.kw, msg) == false: ret false end
     if _two_ints(node, "dilations", win.dh, win.dw, msg) == false: ret false end
+    if ((win.kh - 1) as i64) * (win.dh as i64) >= _MAX_WINDOW or
+        ((win.kw - 1) as i64) * (win.dw as i64) >= _MAX_WINDOW:
+        msg = node.op + ": the window is too large"
+        ret false
+    end
     ekh := (win.kh - 1) * win.dh + 1
     ekw := (win.kw - 1) * win.dw + 1
     mut mode := "NOTSET"
@@ -307,6 +315,61 @@ func _window(node &: Node, h: int, w: int, win &: _Window, msg &: str): bool:
     ret true
 end
 
+func _dilated_fits(w &: tensor.Tensor, win &: _Window): bool:
+    eh := ((win.kh - 1) as i64) * (win.dh as i64) + (1 as i64)
+    ew := ((win.kw - 1) as i64) * (win.dw as i64) + (1 as i64)
+    planes := (w.shape.Get(0) as i64) * (w.shape.Get(1) as i64)
+    ret planes <= _MAX_KERNEL / (eh * ew)
+end
+
+func _all_finite(x &: tensor.Tensor): bool:
+    p := x.data.data
+    repeat x.data.Len() in i:
+        v := p[i]
+        if v - v != 0.0 as f32: ret false end
+    end
+    ret true
+end
+
+// The inserted zeros of a dilated kernel turn an infinite input into NaN, so
+// such an input is summed again over the real weights only.
+func _sum_dilated(x &: tensor.Tensor, w &: tensor.Tensor, bias &: tensor.Tensor, win &: _Window, y &: tensor.Tensor):
+    h := x.shape.Get(2)
+    wide := x.shape.Get(3)
+    outs := w.shape.Get(0)
+    inputs := w.shape.Get(1)
+    per_group := outs / (x.shape.Get(1) / inputs)
+    oh := y.shape.Get(2)
+    ow := y.shape.Get(3)
+    p := x.data.data
+    k := w.data.data
+    q := y.data.data
+    repeat x.shape.Get(0) in b:
+        repeat outs in o:
+            first := b * x.shape.Get(1) + (o / per_group) * inputs
+            repeat oh in oi:
+                repeat ow in oj:
+                    mut total := 0.0 as f32
+                    if not bias.IsEmpty(): total = bias.data.data[o] end
+                    repeat inputs in c:
+                        repeat win.kh in ki:
+                            i := oi * win.sh - win.pt + ki * win.dh
+                            if i < 0 or i >= h: continue end
+                            repeat win.kw in kj:
+                                j := oj * win.sw - win.pl + kj * win.dw
+                                if j < 0 or j >= wide: continue end
+                                total += p[((first + c) * h + i) * wide + j] *
+                                    k[((o * inputs + c) * win.kh + ki) * win.kw + kj]
+                            end
+                        end
+                    end
+                    q[((b * outs + o) * oh + oi) * ow + oj] = total
+                end
+            end
+        end
+    end
+end
+
 // A dilated kernel is the same convolution with zeros between its weights.
 func _dilate(w &: tensor.Tensor, dh: int, dw: int): tensor.Tensor:
     kh := w.shape.Get(2)
@@ -346,6 +409,7 @@ func _window_pool(x &: tensor.Tensor, win &: _Window, is_max: bool, count_pad: b
                 mut best := -3.4028234e38 as f32
                 mut sum := 0.0 as f32
                 mut count := 0
+                mut tapped := false
                 repeat win.kh in ki:
                     i := oi * win.sh - win.pt + ki * win.dh
                     if i >= h + win.count_pb: continue end
@@ -354,7 +418,8 @@ func _window_pool(x &: tensor.Tensor, win &: _Window, is_max: bool, count_pad: b
                         if j >= w + win.count_pr: continue end
                         if i >= 0 and i < h and j >= 0 and j < w:
                             v := p[(c * h + i) * w + j]
-                            if v > best: best = v end
+                            if not tapped or v > best: best = v end
+                            tapped = true
                             sum += v
                             count++
                         else count_pad and i >= -win.pt and j >= -win.pl:
@@ -395,6 +460,10 @@ func _conv(model &: Model, node &: Node, env &: _Env): bool:
     end
     group := node.AttrInt("group", 1) as int
     dilated := win.dh > 1 or win.dw > 1
+    if dilated and not _dilated_fits(w, win):
+        model.error = str.Clone("Conv: the dilated kernel is too large")
+        ret false
+    end
     mut kernel := tensor.Empty()
     if dilated: kernel = _dilate(w, win.dh, win.dw) else:
         kernel.data = w.data
@@ -409,6 +478,7 @@ func _conv(model &: Model, node &: Node, env &: _Env): bool:
             ", group " + group
         ret false
     end
+    if dilated and not _all_finite(x): _sum_dilated(x, w, bias, win, y) end
     _emit(node, env, 0, y)
     ret true
 end

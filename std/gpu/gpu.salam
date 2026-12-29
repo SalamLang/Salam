@@ -1,0 +1,496 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "gpu"
+@fa "پردازنده گرافیکی"
+package gpu
+
+import mem
+import str
+import os.dl
+
+const _EGL_NONE := 12344
+const _GL_COMPUTE_SHADER := 37305
+const _GL_COMPILE_STATUS := 35713
+const _GL_LINK_STATUS := 35714
+const _GL_STORAGE_BUFFER := 37074
+const _GL_DYNAMIC_COPY := 35050
+const _GL_RENDERER := 7937
+
+mut _egl := null as void*
+mut _gles := null as void*
+mut _serial := 0
+
+@en "Buffer"
+@fa "میانگیر"
+pub struct Buffer:
+    @en "id"
+    @fa "شناسه"
+    pub id: u32 = 0
+    @en "count"
+    @fa "تعداد"
+    pub count: int = 0
+    @en "owner"
+    @fa "صاحب"
+    pub owner: void* = null
+    @en "serial"
+    @fa "سریال"
+    pub serial: int = 0
+end
+
+@en "Pipeline"
+@fa "خط پردازش"
+pub struct Pipeline:
+    @en "program"
+    @fa "برنامه"
+    pub program: u32 = 0
+    @en "owner"
+    @fa "صاحب"
+    pub owner: void* = null
+    @en "serial"
+    @fa "سریال"
+    pub serial: int = 0
+end
+
+struct _Previous:
+    pub display: void* = null
+    pub context: void* = null
+    pub draw: void* = null
+    pub read: void* = null
+    pub api: u32 = 0
+end
+
+@en "Device"
+@fa "دستگاه"
+pub struct Device:
+    display: void* = null
+    surface: void* = null
+    context: void* = null
+    live: Vector<int> = Vector {}
+
+    func _enter(): _Previous throw:
+        if this.context == null:
+            try _fail("the device is closed")
+        end
+        query := _egl_fn("eglQueryAPI") as extern func () u32
+        api := query()
+        bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+        _b := bind(12448 as u32)
+        display := _egl_fn("eglGetCurrentDisplay") as extern func () void*
+        context := _egl_fn("eglGetCurrentContext") as extern func () void*
+        surface := _egl_fn("eglGetCurrentSurface") as extern func (int) void*
+        previous := _Previous {
+            display = display(),
+            context = context(),
+            draw = surface(12377),
+            read = surface(12378),
+            api = api
+        }
+        current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
+        if current(this.display, this.surface, this.surface, this.context) == 0:
+            _restore_api(api)
+            try _fail("the device could not be used on this thread")
+        end
+        _clear_errors()
+        ret previous
+    end
+
+    func _leave(previous: _Previous):
+        current := _egl_fn("eglMakeCurrent") as extern func (void*, void*, void*, void*) u32
+        if previous.context == null:
+            _a := current(this.display, null, null, null)
+        else:
+            _b := current(previous.display, previous.draw, previous.read, previous.context)
+        end
+        _restore_api(previous.api)
+    end
+
+    func _owns(owner: void*, id: u32, serial: int) throw:
+        if id == 0 or owner != this.context:
+            try _fail("the buffer or pipeline does not belong to this device")
+        end
+        if this._slot(serial) < 0:
+            try _fail("the buffer or pipeline was deleted")
+        end
+    end
+
+    func _track(): int:
+        _serial++
+        this.live.Push(_serial)
+        ret _serial
+    end
+
+    func _slot(serial: int): int:
+        repeat this.live.Len() in i:
+            if this.live.Get(i) == serial:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _forget(serial: int):
+        i := this._slot(serial)
+        if i >= 0:
+            this.live.RemoveAt(i)
+        end
+    end
+
+    @en "Name"
+    @fa "نام"
+    pub func Name(): str throw:
+        previous := try this._enter()
+        defer this._leave(previous)
+        get := _gl_fn("glGetString") as extern func (u32) void*
+        text := get(_GL_RENDERER as u32)
+        if text == null:
+            ret ""
+        end
+        ret str.Clone(text as str)
+    end
+
+    @en "NewBuffer"
+    @fa "ساخت میانگیر"
+    pub func NewBuffer(count: int): Buffer throw:
+        if count <= 0 or count > 134217728:
+            try _fail("a buffer holds between 1 and 134217728 numbers")
+        end
+        previous := try this._enter()
+        defer this._leave(previous)
+        generate := _gl_fn("glGenBuffers") as extern func (int, void*)
+        bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
+        data := _gl_fn("glBufferData") as extern func (u32, size, void*, u32)
+        zeros := mem.AllocateZeroed((count * 4) as u64)
+        defer mem.Free(zeros)
+        if zeros == null:
+            try _fail("not enough memory for the buffer")
+        end
+        cell := mem.AllocateZeroed(4 as u64) as u32*
+        defer mem.Free(cell as void*)
+        generate(1, cell as void*)
+        bind(_GL_STORAGE_BUFFER as u32, cell[0])
+        data(_GL_STORAGE_BUFFER as u32, (count * 4) as size, zeros, _GL_DYNAMIC_COPY as u32)
+        get_error := _gl_fn("glGetError") as extern func () u32
+        if get_error() != 0:
+            remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
+            remove(1, cell as void*)
+            try _fail("the buffer could not be created")
+        end
+        ret Buffer { id = cell[0], count = count, owner = this.context, serial = this._track() }
+    end
+
+    func _map(buffer: Buffer, count: int, access: int): f32* throw:
+        bind := _gl_fn("glBindBuffer") as extern func (u32, u32)
+        map := _gl_fn("glMapBufferRange") as extern func (u32, size, size, u32) void*
+        bind(_GL_STORAGE_BUFFER as u32, buffer.id)
+        mapped := map(_GL_STORAGE_BUFFER as u32, 0 as size, (count * 4) as size, access as u32)
+        if mapped == null:
+            try _fail("the buffer could not be mapped")
+        end
+        ret mapped as f32*
+    end
+
+    func _unmap() throw:
+        unmap := _gl_fn("glUnmapBuffer") as extern func (u32) u8
+        if unmap(_GL_STORAGE_BUFFER as u32) == 0:
+            try _fail("the buffer contents were lost")
+        end
+    end
+
+    @en "WriteF32"
+    @fa "نوشتن اعشاری"
+    pub func WriteF32(buffer: Buffer, values &: Vector<f32>) throw:
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
+        count := values.Len()
+        if count > buffer.count:
+            try _fail("the values do not fit in the buffer")
+        end
+        if count == 0:
+            ret
+        end
+        previous := try this._enter()
+        defer this._leave(previous)
+        target := try this._map(buffer, count, 2)
+        repeat count in i:
+            target[i] = values.Get(i)
+        end
+        try this._unmap()
+    end
+
+    @en "ReadF32"
+    @fa "خواندن اعشاری"
+    pub func ReadF32(buffer: Buffer): Vector<f32> throw:
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
+        previous := try this._enter()
+        defer this._leave(previous)
+        source := try this._map(buffer, buffer.count, 1)
+        mut values := Vector {} as Vector<f32>
+        repeat buffer.count in i:
+            values.Push(source[i])
+        end
+        try this._unmap()
+        ret values
+    end
+
+    @en "GlslPipeline"
+    @fa "ساخت خط پردازش"
+    pub func GlslPipeline(source: str): Pipeline throw:
+        previous := try this._enter()
+        defer this._leave(previous)
+        create := _gl_fn("glCreateShader") as extern func (u32) u32
+        set_source := _gl_fn("glShaderSource") as extern func (u32, int, void*, void*)
+        compile := _gl_fn("glCompileShader") as extern func (u32)
+        shader_status := _gl_fn("glGetShaderiv") as extern func (u32, u32, void*)
+        new_program := _gl_fn("glCreateProgram") as extern func () u32
+        attach := _gl_fn("glAttachShader") as extern func (u32, u32)
+        link_program := _gl_fn("glLinkProgram") as extern func (u32)
+        program_status := _gl_fn("glGetProgramiv") as extern func (u32, u32, void*)
+        delete_shader := _gl_fn("glDeleteShader") as extern func (u32)
+        delete_program := _gl_fn("glDeleteProgram") as extern func (u32)
+
+        shader := create(_GL_COMPUTE_SHADER as u32)
+        if shader == 0:
+            try _fail("the shader could not be created")
+        end
+        defer delete_shader(shader)
+        text := mem.AllocateZeroed(size(void*) as u64) as size*
+        defer mem.Free(text as void*)
+        text[0] = source as void* as size
+        set_source(shader, 1, text as void*, null)
+        compile(shader)
+        status := mem.AllocateZeroed(4 as u64) as i32*
+        defer mem.Free(status as void*)
+        shader_status(shader, _GL_COMPILE_STATUS as u32, status as void*)
+        if status[0] == 0:
+            throw Error.New(ErrorKind.Syntax, _info_log(shader, "glGetShaderInfoLog")).OwnMessage().Wrap("gpu")
+        end
+        program := new_program()
+        attach(program, shader)
+        link_program(program)
+        status[0] = 0
+        program_status(program, _GL_LINK_STATUS as u32, status as void*)
+        if status[0] == 0:
+            message := _info_log(program, "glGetProgramInfoLog")
+            delete_program(program)
+            throw Error.New(ErrorKind.Syntax, message).OwnMessage().Wrap("gpu")
+        end
+        ret Pipeline { program = program, owner = this.context, serial = this._track() }
+    end
+
+    @en "Run"
+    @fa "اجرا"
+    pub func Run(pipeline: Pipeline, buffers &: Vector<Buffer>, x: int, y: int, z: int) throw:
+        try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
+        each buffer in buffers:
+            try this._owns(buffer.owner, buffer.id, buffer.serial)
+        end
+        if x <= 0 or y <= 0 or z <= 0:
+            try _fail("the number of work groups must be above zero")
+        end
+        previous := try this._enter()
+        defer this._leave(previous)
+        use_program := _gl_fn("glUseProgram") as extern func (u32)
+        bind_base := _gl_fn("glBindBufferBase") as extern func (u32, u32, u32)
+        dispatch := _gl_fn("glDispatchCompute") as extern func (u32, u32, u32)
+        barrier := _gl_fn("glMemoryBarrier") as extern func (u32)
+        use_program(pipeline.program)
+        repeat buffers.Len() in i:
+            bind_base(_GL_STORAGE_BUFFER as u32, i as u32, buffers.Get(i).id)
+        end
+        dispatch(x as u32, y as u32, z as u32)
+        barrier(4294967295 as u32)
+        try _check("the pipeline could not run")
+    end
+
+    @en "DeleteBuffer"
+    @fa "حذف میانگیر"
+    pub func DeleteBuffer(buffer: Buffer) throw:
+        try this._owns(buffer.owner, buffer.id, buffer.serial)
+        previous := try this._enter()
+        defer this._leave(previous)
+        remove := _gl_fn("glDeleteBuffers") as extern func (int, void*)
+        cell := mem.AllocateZeroed(4 as u64) as u32*
+        defer mem.Free(cell as void*)
+        cell[0] = buffer.id
+        remove(1, cell as void*)
+        this._forget(buffer.serial)
+    end
+
+    @en "DeletePipeline"
+    @fa "حذف خط پردازش"
+    pub func DeletePipeline(pipeline: Pipeline) throw:
+        try this._owns(pipeline.owner, pipeline.program, pipeline.serial)
+        previous := try this._enter()
+        defer this._leave(previous)
+        remove := _gl_fn("glDeleteProgram") as extern func (u32)
+        remove(pipeline.program)
+        this._forget(pipeline.serial)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        if this.context == null:
+            ret
+        end
+        destroy_context := _egl_fn("eglDestroyContext") as extern func (void*, void*) u32
+        destroy_surface := _egl_fn("eglDestroySurface") as extern func (void*, void*) u32
+        _c := destroy_context(this.display, this.context)
+        _s := destroy_surface(this.display, this.surface)
+        this.context = null
+        this.surface = null
+        this.live.Free()
+    end
+end
+
+func _fail(message: str) throw:
+    throw Error.New(ErrorKind.Other, message).Wrap("gpu")
+end
+
+func _open_first(first: str, second: str): void*:
+    lib := dl.Open(first)
+    if lib != null:
+        ret lib
+    end
+    ret dl.Open(second)
+end
+
+func _load(): bool:
+    if _egl == null:
+        _egl = _open_first("libEGL.so.1", "libEGL.so")
+    end
+    if _gles == null:
+        _gles = _open_first("libGLESv3.so", "libGLESv2.so.2")
+    end
+    ret _egl != null and _gles != null and dl.Sym(_gles, "glDispatchCompute") != null
+end
+
+func _egl_fn(name: str): void*:
+    ret dl.Sym(_egl, name)
+end
+
+func _gl_fn(name: str): void*:
+    ret dl.Sym(_gles, name)
+end
+
+func _ints(values: int[]): i32*:
+    cells := mem.AllocateZeroed((len(values) * 4) as u64) as i32*
+    each i, value in values:
+        cells[i] = value
+    end
+    ret cells
+end
+
+func _clear_errors():
+    get := _gl_fn("glGetError") as extern func () u32
+    repeat 16:
+        if get() == 0:
+            break
+        end
+    end
+end
+
+func _check(what: str) throw:
+    get := _gl_fn("glGetError") as extern func () u32
+    if get() != 0:
+        try _fail(what)
+    end
+end
+
+func _display(): void*:
+    platform := _egl_fn("eglGetPlatformDisplay") as extern func (u32, void*, void*) void*
+    initialize := _egl_fn("eglInitialize") as extern func (void*, void*, void*) u32
+    if _egl_fn("eglGetPlatformDisplay") != null:
+        surfaceless := platform(12765 as u32, null, null)
+        if surfaceless != null and initialize(surfaceless, null, null) != 0:
+            ret surfaceless
+        end
+    end
+    default_display := _egl_fn("eglGetDisplay") as extern func (void*) void*
+    display := default_display(null)
+    if display != null and initialize(display, null, null) != 0:
+        ret display
+    end
+    ret null
+end
+
+func _info_log(object: u32, getter: str): str:
+    text := mem.AllocateZeroed(4096 as u64)
+    defer mem.Free(text)
+    log := _gl_fn(getter) as extern func (u32, int, void*, void*)
+    log(object, 4095, null, text)
+    ret str.Clone(text as str)
+end
+
+func _restore_api(api: u32):
+    bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+    _r := bind(api)
+end
+
+@en "Open"
+@fa "گشودن"
+pub func Open(): Device throw:
+    if not _load():
+        try _fail("OpenGL ES 3.1 is not available on this system")
+    end
+    display := _display()
+    if display == null:
+        try _fail("no graphics display could be opened")
+    end
+    bind := _egl_fn("eglBindAPI") as extern func (u32) u32
+    query := _egl_fn("eglQueryAPI") as extern func () u32
+    previous_api := query()
+    defer _restore_api(previous_api)
+    if bind(12448 as u32) == 0:
+        try _fail("OpenGL ES is not available")
+    end
+    choose := _egl_fn("eglChooseConfig") as extern func (void*, void*, void*, int, void*) u32
+    wanted := _ints([12339, 1, 12352, 64, _EGL_NONE])
+    defer mem.Free(wanted as void*)
+    config := mem.AllocateZeroed(size(void*) as u64) as size*
+    defer mem.Free(config as void*)
+    found := mem.AllocateZeroed(4 as u64) as i32*
+    defer mem.Free(found as void*)
+    if choose(display, wanted as void*, config as void*, 1, found as void*) == 0 or found[0] < 1:
+        try _fail("no suitable graphics configuration")
+    end
+    create_context := _egl_fn("eglCreateContext") as extern func (void*, void*, void*, void*) void*
+    version := _ints([12440, 3, 12539, 1, _EGL_NONE])
+    defer mem.Free(version as void*)
+    context := create_context(display, config[0] as void*, null, version as void*)
+    if context == null:
+        try _fail("OpenGL ES 3.1 is not supported by this graphics device")
+    end
+    create_surface := _egl_fn("eglCreatePbufferSurface") as extern func (void*, void*, void*) void*
+    shape := _ints([12375, 1, 12374, 1, _EGL_NONE])
+    defer mem.Free(shape as void*)
+    surface := create_surface(display, config[0] as void*, shape as void*)
+    if surface == null:
+        destroy := _egl_fn("eglDestroyContext") as extern func (void*, void*) u32
+        _d := destroy(display, context)
+        try _fail("the graphics surface could not be created")
+    end
+    ret Device { display = display, surface = surface, context = context }
+end
+
+@en "Supported"
+@fa "پشتیبانی می شود"
+pub func Supported(): bool:
+    try:
+        mut device := try Open()
+        device.Close()
+        ret true
+    catch _err:
+        ret false
+    end
+end

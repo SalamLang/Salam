@@ -1615,6 +1615,14 @@ alsa_available() {
     return 1
 }
 
+gles_available() {
+    [ "$HOST_OS" = linux ] || return 1
+    libs=$(for ldir in /sbin /usr/sbin ""; do "${ldir:+$ldir/}ldconfig" -p 2>/dev/null; done)
+    echo "$libs" | grep -q 'libEGL\.so\.1' || return 1
+    echo "$libs" | grep -q 'libGLESv2\.so\.2' || return 1
+    echo "$libs" | grep -q 'libEGL_mesa\.so\.0'
+}
+
 collect_example_dir() {
     dir="$1"
     for lang in $LANGS; do
@@ -1642,6 +1650,8 @@ collect_example_dir() {
                 skip="needs an X server: set DISPLAY or install xvfb-run"
             elif [ -f "$base.alsa" ] && ! alsa_available; then
                 skip="needs a Linux host with libasound.so.2"
+            elif [ -f "$base.gles" ] && ! gles_available; then
+                skip="needs a Linux host with libEGL, libGLESv2 and the Mesa EGL driver"
             fi
             if [ -f "$exp" ]; then
                 if [ -n "$skip" ]; then

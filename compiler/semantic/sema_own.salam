@@ -28,6 +28,7 @@ const OW_WEAK := 4
 
 const OW_MAYBE_MOVED_W := 346
 const OW_MAYBE_MOVED_E := 347
+const OW_FREED_KEY_W := 379
 
 const OW_ENTRY := 0
 const OW_EXIT := 1
@@ -2309,7 +2310,173 @@ func ow_elem_store(o &: Ow, a &: at.Ast, st &: OwSt, rkey: int, val: int, replac
     vt.Free()
 end
 
+func ow_is_keyed(ts: str): bool:
+    ret ow_is_map(ts) or str.StartsWith(ts, "Set_") or str.StartsWith(ts, "Set<") or
+        str.StartsWith(ts, "Counter_") or str.StartsWith(ts, "Counter<") or
+        str.Equals(ts, "OrderedMap")
+end
+
+func ow_key_stores(mkey: str, ts: str): bool:
+    if str.Equals(mkey, "put") or str.Equals(mkey, "insert"):
+        ret ow_is_map(ts)
+    end
+    if str.Equals(mkey, "add") or str.Equals(mkey, "add_n"):
+        ret not ow_is_map(ts)
+    end
+    ret str.Equals(mkey, "set") and str.Equals(ts, "OrderedMap")
+end
+
+func ow_key_slot(o &: Ow, rkey: int): int:
+    ret ow_key(o, rkey, "{key}")
+end
+
+func ow_keys_freed(st &: OwSt, ek: int, t: int): bool:
+    mut i := ow_lb(st, ek)
+    mut freed := false
+    until i < st.pk.Len() and st.pk.Get(i) == ek:
+        if st.pt.Get(i) == t:
+            if st.pf.Get(i) != OW_FREED:
+                ret false
+            end
+            freed = true
+        end
+        i++
+    end
+    ret freed
+end
+
+func ow_keys_report(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, rkey: int):
+    if not o.report:
+        ret
+    end
+    ek := ow_key_slot(o, rkey)
+    mut i := ow_lb(st, ek)
+    until i < st.pk.Len() and st.pk.Get(i) == ek:
+        t := st.pt.Get(i)
+        if ow_keys_freed(st, ek, t) and not ow_has(o.rep, t):
+            o.rep.Push(t)
+            name := ow_key_str(o, rkey)
+            saved_file := sema_use_decl_file(s, a, nid)
+            swarn_help(
+                s,
+                OW_FREED_KEY_W,
+                span_of(a, nid),
+                co.Format2(
+                    i18.Tr(
+                        "'%s' still holds a str key whose storage was freed on line %u; the key is not copied"
+                    ),
+                    co.ArgStr(name),
+                    co.ArgUint(ow_line(a, ow_site_nid(o, st, t)))
+                ),
+                i18.Tr(
+                    "free a key only after the last use of the map or set that holds it, or remove the entry first"
+                )
+            )
+            s.file = saved_file
+        end
+        i++
+    end
+end
+
+func ow_keys_save(
+    o &: Ow, st &: OwSt, rkey: int, ts &: Vector<int>, fs &: Vector<int>
+):
+    ow_elem_pairs(st, ow_key_slot(o, rkey), ts, fs)
+end
+
+func ow_keys_restore(
+    o &: Ow, st &: OwSt, rkey: int, ts &: Vector<int>, fs &: Vector<int>
+):
+    ek := ow_key_slot(o, rkey)
+    repeat ts.Len() in i:
+        _p := ow_pair_add(st, ek, ts.Get(i), fs.Get(i))
+    end
+end
+
+func ow_keys_call(
+    s &: Sema,
+    o &: Ow,
+    a &: at.Ast,
+    st &: OwSt,
+    nid: int,
+    rkey: int,
+    mkey: str,
+    rts: str,
+    ts &: Vector<int>,
+    fs &: Vector<int>
+):
+    argc := at.ChildCount(a, nid)
+    if str.Equals(mkey, "free"):
+        ret
+    end
+    if su_is_free_name(mkey):
+        ow_keys_report(s, o, a, st, nid, rkey)
+        ret
+    end
+    ow_keys_restore(o, st, rkey, ts, fs)
+    if str.Equals(mkey, "size") or str.Equals(mkey, "len") or str.Equals(mkey, "is_empty") or
+        str.Equals(mkey, "distinct"):
+        ret
+    end
+    if str.Equals(mkey, "remove"):
+        ow_elem_drop(st, ow_key_slot(o, rkey), -1)
+        ret
+    end
+    ow_keys_report(s, o, a, st, nid, rkey)
+    if argc == 0 or not ow_key_stores(mkey, rts):
+        ret
+    end
+    karg := at.Child(a, nid, 0)
+    if karg == 0 or not str.Equals(at.At(a, karg).type_str, "str"):
+        ret
+    end
+    kkey := ow_path(o, a, karg)
+    if kkey < 0 or not ow_rel(o, kkey):
+        ret
+    end
+    mut kt := Vector {} as Vector<int>
+    ow_toks(o, st, kkey, kt)
+    ek := ow_key_slot(o, rkey)
+    repeat kt.Len() in i:
+        t := kt.Get(i)
+        if o.tkind.Get(t) != OW_TK_NULL:
+            _p := ow_pair_add(st, ek, t, ow_tflag(o, st, t))
+        end
+    end
+    kt.Free()
+end
+
 func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>:
+    mut kt := Vector {} as Vector<int>
+    mut kf := Vector {} as Vector<int>
+    mut rkey := -1
+    mut mkey := ""
+    mut rts := ""
+    callee := at.At(a, nid).a
+    if callee != 0 and at.KindOf(a, callee) == at.AST_MEMBER and
+        not ow_is_pkg_obj(s, a, at.At(a, callee).a):
+        obj := at.At(a, callee).a
+        rts = at.At(a, obj).type_str
+        if ow_is_keyed(rts):
+            rkey = ow_path(o, a, obj)
+        end
+        if rkey >= 0 and ow_rel(o, rkey):
+            mkey = su_method_key(at.At(a, callee).name)
+            ow_keys_save(o, st, rkey, kt, kf)
+        else:
+            rkey = -1
+        end
+    end
+    out := ow_call_effects(s, o, a, st, nid)
+    if rkey >= 0:
+        ow_keys_call(s, o, a, st, nid, rkey, mkey, rts, kt, kf)
+    end
+    kt.Free()
+    kf.Free()
+    ret out
+end
+
+func ow_call_effects(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>:
     mut out := Vector {} as Vector<int>
     callee := at.At(a, nid).a
     if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or ow_is_pkg_obj(
@@ -2762,6 +2929,13 @@ end
 
 func ow_ret(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     ts := ow_expr(s, o, a, st, at.At(a, nid).a)
+    rv := at.At(a, nid).a
+    if rv != 0 and ow_is_keyed(at.At(a, rv).type_str):
+        mk := ow_path(o, a, rv)
+        if mk >= 0 and ow_rel(o, mk):
+            ow_keys_report(s, o, a, st, nid, mk)
+        end
+    end
     st.rt.Free()
     st.rt = ts
 end
@@ -3390,6 +3564,19 @@ func ow_rel_walk(
             end
         end
     end
+    if k == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER and
+        at.ChildCount(a, nid) > 0:
+        recv := at.At(a, n.a).a
+        rts := at.At(a, recv).type_str
+        if ow_is_keyed(rts) and ow_key_stores(su_method_key(at.At(a, n.a).name), rts):
+            mr := ow_path_root(a, recv)
+            kr := ow_path_root(a, at.Child(a, nid, 0))
+            if str.Len(mr) > 0 and str.Len(kr) > 0:
+                el.Push(mr)
+                er.Push(kr)
+            end
+        end
+    end
     if k == at.AST_CALL and warn:
         ocb_relevant(s, o, a, nid, el, er)
         ocb_passed_relevant(s, o, a, nid, el, er)
@@ -3513,6 +3700,9 @@ pub func SemaCheckOwnership(s &: Sema, a &: at.Ast, fnid: int):
     body := at.At(a, fnid).a
     if body == 0:
         ret
+    end
+    if g_sm_ownership < 2:
+        SemaCheckLiteralFree(s, a, fnid)
     end
     if g_sm_ownership < 2 and not ow_worth(s, a, body, false):
         ret

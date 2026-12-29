@@ -79,8 +79,8 @@ func lay_pseudo_index(name: str, plen &: int): int:
     prefixes := [
         "hover", "focus within", "focus", "active", "disabled", "checked", "invalid", "placeholder",
         "selection", "before", "after", "اشاره", "تمرکز درون", "تمرکز", "فشردن", "غیرفعال",
-        "تیک\xE2\x80\x8Cخورده", "نامعتبر", "جای\xE2\x80\x8Cنوشته", "گزینش",
-        "پیش\xE2\x80\x8Cاز", "پس\xE2\x80\x8Cاز"
+        "تیک\xE2\x80\x8Cخورده", "نامعتبر", "جای\xE2\x80\x8Cنوشته", "گزینش", "پیش\xE2\x80\x8Cاز",
+        "پس\xE2\x80\x8Cاز"
     ]
     repeat len(prefixes) in i:
         p := prefixes[i]
@@ -934,7 +934,9 @@ func lay_fold_style_strings(s &: Sema, a &: at.Ast, nid: int, gradient: bool): i
     end
     if n.kind == at.AST_CALL or n.kind == at.AST_TUPLE or n.kind == at.AST_ARRAY_LIT:
         inner := n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
-            StyleIsGradientFunction(at.Get(a, n.a).name)
+            StyleIsGradientFunction(
+                at.Get(a, n.a).name
+            )
         mut list := n.list
         repeat at.ChildCount(a, nid) in i:
             list.Set(i, lay_fold_style_strings(s, a, at.Child(a, nid, i), inner))
@@ -1060,7 +1062,8 @@ func lay_condition_runtime(s &: Sema, a &: at.Ast, nid: int): bool:
         ret false
     end
     t := at.Get(a, nid)
-    ret lay_list_runtime(s, a, t.a) != 0 or lay_condition_runtime(s, a, t.b) or lay_condition_runtime(s, a, t.c)
+    ret lay_list_runtime(s, a, t.a) != 0 or lay_condition_runtime(s, a, t.b) or
+        lay_condition_runtime(s, a, t.c)
 end
 
 func lay_take_known_branch(s &: Sema, a &: at.Ast, aid: int): int:
@@ -1194,7 +1197,9 @@ func lay_check_style_attr(
     end
     mut val := style.Value {}
     if not style.Parse(sa.prop, text, val):
-        instead := str.Equals(style.PropName(sa.prop), "white space") ? lay_white_space_instead(text) : ""
+        instead := str.Equals(
+            style.PropName(sa.prop), "white space"
+        ) ? lay_white_space_instead(text) : ""
         if str.Len(instead) > 0:
             serr(
                 s,
@@ -1356,8 +1361,9 @@ func lay_bare_value_walk(s &: Sema, a &: at.Ast, nid: int):
     end
     n := at.Get(a, nid)
     if n.kind == at.AST_IDENTIFIER:
-        if scope_lookup(s, s.cur, n.name) <= 0 and not lay_is_local(n.name) and
-            const_lookup(n.name) < 0:
+        if scope_lookup(
+            s, s.cur, n.name
+        ) <= 0 and not lay_is_local(n.name) and const_lookup(n.name) < 0:
             lay_bare_value_report(s, a, nid, n.name)
         end
         ret
@@ -1508,17 +1514,30 @@ func lay_play_one(a &: at.Ast, v: int, out &: str): bool:
     ret true
 end
 
-// lay_check_play checks `play = Name`, `play = Name, 2s` and
-// `play = Name, 2s, 300ms` (the animation, its duration and its delay) and
-// stores the parts as one string, split by \x1f, for the generator. The
-// animation itself is looked up when the page is put together.
-func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
-    v := at.Get(a, aid).a
+// lay_play_leaf reports a branch that plays nothing: `none` or the empty value
+// an `if` without `else` leaves.
+func lay_play_is_none(a &: at.Ast, v: int): bool:
     if v == 0:
-        ret
+        ret true
     end
-    // `play = [Slide, Fade]` runs several at once; the animations are stored
-    // split by \x1e.
+    vv := at.Get(a, v)
+    if vv.kind == at.AST_IDENTIFIER:
+        ret str.Equals(vv.name, "none") or str.Equals(vv.name, "هیچ")
+    end
+    if vv.kind != at.AST_LITERAL:
+        ret false
+    end
+    if vv.op == tok.TK_KW_NULL:
+        ret true
+    end
+    ret vv.value_kind == tok.TV_STRING and (str.Len(vv.value_str) == 0 or str.Equals(
+        vv.value_str, "none"
+    ) or str.Equals(vv.value_str, "هیچ"))
+end
+
+// lay_play_text reads one branch of a `play` value, a name or a list, as the
+// text the generator takes: the animations split by \x1e, the parts by \x1f.
+func lay_play_text(a &: at.Ast, v: int, out &: str): bool:
     mut items := Vector {} as Vector<int>
     defer items.Free()
     if at.KindOf(a, v) == at.AST_ARRAY_LIT:
@@ -1530,16 +1549,33 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
     end
     mut names := Vector {} as Vector<str>
     defer names.Free()
-    mut ok := items.Len() > 0
     repeat items.Len() in i:
         mut one := ""
         if not lay_play_one(a, items.Get(i), one):
-            ok = false
-            break
+            ret false
         end
         names.Push(one)
     end
-    if not ok:
+    out = str.Join(names, "\x1e")
+    ret items.Len() > 0
+end
+
+// lay_check_play checks `play = Name`, `play = Name, 2s` and
+// `play = Name, 2s, 300ms` (the animation, its duration and its delay) and
+// stores the parts as one string, split by \x1f, for the generator. The
+// animation itself is looked up when the page is put together.
+func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
+    v := at.Get(a, aid).a
+    if v == 0:
+        ret
+    end
+    // `play = [Slide, Fade]` runs several at once; the animations are stored
+    // split by \x1e. A condition chooses between such values at run time.
+    mut texts := Vector {} as Vector<str>
+    mut nodes := Vector {} as Vector<int>
+    defer texts.Free()
+    defer nodes.Free()
+    if not LayoutPlayBranches(a, v, texts, nodes):
         serr(
             s,
             18,
@@ -1550,12 +1586,19 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
         )
         ret
     end
-    text := str.Join(names, "\x1e")
-    lit := lay_mk_literal(a, v, LayVal { kind = LV_STR, s = text })
-    mut an := at.Get(a, aid)
-    an.a = lit
-    at.Put(a, aid, an)
-    decls.Push("play=" + text)
+    if at.KindOf(a, v) == at.AST_TERNARY:
+        lay_bare_value_walk(s, a, at.Get(a, v).a)
+        repeat nodes.Len() in i:
+            lit := lay_mk_literal(a, nodes.Get(i), LayVal { kind = LV_STR, s = texts.Get(i) })
+            at.Put(a, nodes.Get(i), at.Get(a, lit))
+        end
+    else:
+        lit := lay_mk_literal(a, v, LayVal { kind = LV_STR, s = texts.Get(0) })
+        mut an := at.Get(a, aid)
+        an.a = lit
+        at.Put(a, aid, an)
+    end
+    decls.Push(at.Get(a, aid).name + "=" + str.Join(texts, "|"))
 end
 
 func lay_report_unknown_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: str, key: str):
@@ -1791,7 +1834,8 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             continue
         end
         seen.Push(dkey)
-        if lay_is_play(name) and LayoutPlayIsAnimation(a, at.Get(a, aid).a):
+        mut play_state := 0
+        if LayoutPlayState(name, play_state) and LayoutPlayIsAnimation(a, at.Get(a, aid).a):
             lay_check_play(s, a, aid, decls)
             continue
         end
@@ -2633,7 +2677,8 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
         end
         if k == at.AST_LAYOUT_ATTR:
             name := at.Get(a, cid).name
-            if lay_is_play(name) and LayoutPlayIsAnimation(a, at.Get(a, cid).a):
+            mut play_state := 0
+            if LayoutPlayState(name, play_state) and LayoutPlayIsAnimation(a, at.Get(a, cid).a):
                 mut pdecls := Vector {} as Vector<str>
                 lay_check_play(s, a, cid, pdecls)
                 pdecls.Free()
@@ -3183,7 +3228,8 @@ func lay_check_body_names(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
             ei = lay_resolve_elem(a, cid, ck.stack)
             if ei >= 0:
                 lay_check_body_attrs(s, a, cid, ei)
-            else not ck.unexpanded and (head >= 97 and head <= 122 or (g_lay_bodies_complete and head >= 128)):
+            else not ck.unexpanded and
+                (head >= 97 and head <= 122 or (g_lay_bodies_complete and head >= 128)):
                 lay_report_unknown(s, a, cid, cn.name)
             end
         end
@@ -3705,11 +3751,15 @@ pub func LayoutPlayIsAnimation(a &: at.Ast, vid: int): bool:
     if v.kind == at.AST_TUPLE or v.kind == at.AST_IDENTIFIER or v.kind == at.AST_ARRAY_LIT:
         ret true
     end
+    if v.kind == at.AST_TERNARY:
+        ret LayoutPlayIsAnimation(a, v.b) and LayoutPlayIsAnimation(a, v.c)
+    end
     if v.kind != at.AST_LITERAL:
         ret false
     end
-    ret v.value_kind != tok.TV_STRING or
-        not (str.Contains(v.value_str, "(") or str.Contains(v.value_str, "="))
+    ret v.value_kind != tok.TV_STRING or not (str.Contains(
+        v.value_str, "("
+    ) or str.Contains(v.value_str, "="))
 end
 
 pub func LayoutLooseAttrs(a &: at.Ast, body: int, settings: bool, out &: Vector<int>):
@@ -3744,4 +3794,55 @@ end
 pub func LayoutCheckComponentBodies(all_known: bool):
     g_lay_check_bodies = true
     g_lay_bodies_complete = all_known
+end
+
+// LayoutPlayBranches rewrites each branch of a `play` chosen by a condition as
+// a text, "" for none, and collects the texts.
+pub func LayoutPlayBranches(a &: at.Ast, v: int, texts &: Vector<str>, nodes &: Vector<int>): bool:
+    n := at.Get(a, v)
+    if n.kind == at.AST_TERNARY:
+        ret LayoutPlayBranches(a, n.b, texts, nodes) and LayoutPlayBranches(a, n.c, texts, nodes)
+    end
+    mut text := ""
+    if not lay_play_is_none(a, v) and not lay_play_text(a, v, text):
+        ret false
+    end
+    texts.Push(text)
+    nodes.Push(v)
+    ret true
+end
+
+// LayoutPlayState tells whether an attribute is `play`, or `play` under a state
+// prefix as in `hover: play = Pulse`, and gives the state.
+pub func LayoutPlayState(name: str, state &: int): bool:
+    state = 0
+    if lay_is_play(name):
+        ret true
+    end
+    mut word := ""
+    if str.EndsWith(name, "play"):
+        word = "play"
+    else str.EndsWith(name, "پخش"):
+        word = "پخش"
+    else:
+        ret false
+    end
+    cut := str.Len(name) - str.Len(word)
+    if cut < 2:
+        ret false
+    end
+    sep := str.Substr(name, cut - 1, 1)
+    if not str.Equals(sep, " ") and not str.Equals(sep, "_"):
+        ret false
+    end
+    head := str.Substr(name, 0, cut)
+    mut sa := ResolveStyleAttr(head + "opacity")
+    if not sa.ok:
+        sa = ResolveStyleAttr(head + style.Info(style.PropByName("opacity")).fa)
+    end
+    if not sa.ok or sa.state <= 0 or sa.rel != 0:
+        ret false
+    end
+    state = sa.state
+    ret true
 end

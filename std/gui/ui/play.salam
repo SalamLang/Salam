@@ -18,7 +18,8 @@ import math
 import gui.style
 
 // Keyframe animations of native pages. 'play = Name' reaches the element as
-// the 'salam-play' attribute, the animations of a list split by \x1e. Each one
+// the 'salam-play' attribute ('salam-play-N' when it plays only in state N),
+// the animations of a list split by \x1e. Each one
 // is a line with the timing, the number of runs,
 // whether to alternate and the fill, then one line for each value of each
 // frame with its percentage, style property and text.
@@ -45,6 +46,59 @@ struct _Play:
     pub fill_after: bool = false
     pub stops: Vector<_PlayStop> = Vector {}
     pub done: bool = false
+end
+
+// _play_attr_state tells the state a 'salam-play-N' attribute plays in.
+func _play_attr_state(name: str): int:
+    if not name.StartsWith("salam-play-"):
+        ret 0
+    end
+    st := str.ToInt(name.Substr(11, name.Len() - 11))
+    ret st > 0 and st < _STATES ? st : 0
+end
+
+// _play_spec_of returns what the element plays now. As on the web, a state the
+// element is in overrides what it plays otherwise.
+func _play_spec_of(node: int): str:
+    mut spec := _attr(_e.dom, node, "salam-play")
+    if node >= _e.ctl.Len() or _e.dom.nodes[node].smask <= 1:
+        ret spec
+    end
+    states := _e.ctl[node].states
+    names := [
+        "", "salam-play-1", "salam-play-2", "salam-play-3", "salam-play-4", "salam-play-5",
+        "salam-play-6", "salam-play-7", "salam-play-8", "salam-play-9", "salam-play-10",
+        "salam-play-11"
+    ]
+    repeat len(names) in st:
+        if st > 0 and (states & (1 << st)) != 0:
+            own := _attr(_e.dom, node, names[st])
+            if own.Len() > 0:
+                spec = own
+            end
+        end
+    end
+    ret spec
+end
+
+// _play_forget drops the animations of an element that plays nothing now, so
+// that they start over when it plays again.
+func _play_forget(node: int):
+    if _e.plays.Len() == 0 or node >= _e.ctl.Len():
+        ret
+    end
+    uid := _e.ctl[node].uid
+    mut i := 0
+    until i < _e.plays.Len():
+        mut p := _e.plays.Ref(i)
+        if p.uid != uid:
+            i++
+            continue
+        end
+        _play_free(p)
+        _e.plays[i] = _e.plays[_e.plays.Len() - 1]
+        _last := _e.plays.Pop()
+    end
 end
 
 func _play_free(p &: _Play):
@@ -113,7 +167,10 @@ func _play_parse(spec: str, p &: _Play):
             prop := str.ToInt(parts[1])
             mut v := style.Value {}
             if style.Parse(prop, parts[2], v):
-                _play_add(p.stops, _PlayStop { at = str.ToFloat(parts[0]) / 100.0, prop = prop, value = v })
+                _play_add(
+                    p.stops,
+                    _PlayStop { at = str.ToFloat(parts[0]) / 100.0, prop = prop, value = v }
+                )
             end
         end
         each part in parts:
@@ -224,8 +281,12 @@ func _play_set(s &: style.Style, p &: _Play, first: int, last: int, t: f64):
 end
 
 func _play_apply(node: int, s &: style.Style):
-    spec := _attr(_e.dom, node, "salam-play")
-    if spec.Len() == 0 or _e.reduced:
+    spec := _play_spec_of(node)
+    if spec.Len() == 0:
+        _play_forget(node)
+        ret
+    end
+    if _e.reduced:
         ret
     end
     mut all := str.Split(spec, "\x1e")
@@ -290,7 +351,7 @@ func _play_alive(p &: _Play): bool:
             end
         end
     end
-    ret p.node >= 0 and _attr(_e.dom, p.node, "salam-play") == p.spec
+    ret p.node >= 0 and _play_spec_of(p.node) == p.spec
 end
 
 // _play_sweep forgets the animations of removed elements.
@@ -342,6 +403,8 @@ end
 
 func _play_running(): bool:
     mut any := false
+    mut ended := Vector {} as Vector<int>
+    defer ended.Free()
     repeat _e.plays.Len() in i:
         mut p := _e.plays.Ref(i)
         if p.done or not _play_alive(p) or not _play_displayed(p.node):
@@ -349,10 +412,15 @@ func _play_running(): bool:
         end
         if p.started and _play_over(p):
             p.done = true
+            ended.Push(p.node)
         else:
             any = true
         end
         _damage_node(p.node)
+    end
+    // Handlers run after the walk, as they may change the list.
+    each node in ended:
+        _ := _fire(node, "animationend", true)
     end
     ret any
 end

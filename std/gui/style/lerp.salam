@@ -46,7 +46,8 @@ end
 
 func _lerp_paint(a: Paint, b: Paint, t: f64, out &: Paint): bool:
     if a.kind != b.kind or a.kind == PAINT_IMAGE or a.stops.Len() != b.stops.Len() or
-        a.side != b.side or a.circle != b.circle or a.has_at != b.has_at or a.has_size != b.has_size:
+        a.side != b.side or a.circle != b.circle or a.has_at != b.has_at or
+        a.has_size != b.has_size:
         ret false
     end
     mut p := Paint {
@@ -319,6 +320,184 @@ func _pad_over(v &: Value, groups: int, text: bool, like: Value, blank: bool):
     v = padded
 end
 
+// _inset_full writes the one to four sides of 'inset()' as four, so that two
+// spellings of it can be mixed. The result is the caller's to free.
+func _inset_full(t: str): str:
+    if not t.StartsWith("inset(") or t[t.Len() - 1] != ')':
+        ret str.Clone(t)
+    end
+    body := t.Substr(6, t.Len() - 7)
+    defer mem.Free(body as void*)
+    if body.Includes("("):
+        ret str.Clone(t)
+    end
+    mut words := str.Fields(body)
+    mut n := 0
+    until n < words.Len() and words[n] != "round":
+        n++
+    end
+    mut out := str.Clone(t)
+    if n >= 1 and n <= 3:
+        mut b := str.NewBuilder()
+        str.BufAppend(b, "inset(")
+        str.BufAppend(b, words[0])
+        str.BufAppend(b, " ")
+        str.BufAppend(b, n > 1 ? words[1] : words[0])
+        str.BufAppend(b, " ")
+        str.BufAppend(b, n > 2 ? words[2] : words[0])
+        str.BufAppend(b, " ")
+        str.BufAppend(b, n > 1 ? words[1] : words[0])
+        repeat words.Len() in i:
+            if i >= n:
+                str.BufAppend(b, " ")
+                str.BufAppend(b, words[i])
+            end
+        end
+        str.BufAppend(b, ")")
+        mem.Free(out as void*)
+        out = str.BufStr(b)
+        str.BufFree(b)
+    end
+    each w in words:
+        mem.Free(w as void*)
+    end
+    words.Free()
+    ret out
+end
+
+func _is_digit(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func _shape_unit(t: str, at: int): str:
+    each u in ["%", "px", "rem", "em", "vmin", "vmax", "vw", "vh"]:
+        mut same := at + u.Len() <= t.Len()
+        mut k := 0
+        until same and k < u.Len():
+            same = t[at + k] == u[k]
+            k++
+        end
+        if same:
+            ret u
+        end
+    end
+    ret ""
+end
+
+// _shape_numbers splits a shape into the text between its numbers and the
+// numbers with their units.
+func _shape_numbers(
+    t: str, texts &: Vector<str>, nums &: Vector<f64>, units &: Vector<str>
+):
+    n := t.Len()
+    mut from := 0
+    mut i := 0
+    until i < n:
+        c := (t[i] as u8) as int
+        next := i + 1 < n ? (t[i + 1] as u8) as int : 0
+        starts := _is_digit(c) or (c == 46 and _is_digit(next)) or
+            ((c == 45 or c == 43) and (_is_digit(next) or next == 46))
+        if not starts:
+            i++
+            continue
+        end
+        mut j := i + 1
+        until j < n and (_is_digit((t[j] as u8) as int) or t[j] == '.'):
+            j++
+        end
+        texts.Push(t.Substr(from, i - from))
+        number := t.Substr(i, j - i)
+        nums.Push(str.ToFloat(number))
+        mem.Free(number as void*)
+        unit := _shape_unit(t, j)
+        units.Push(unit)
+        i = j + unit.Len()
+        from = i
+    end
+    texts.Push(t.Substr(from, n - from))
+end
+
+func _free_pieces(list &: Vector<str>):
+    each t in list:
+        mem.Free(t as void*)
+    end
+    list.Free()
+end
+
+// _lerp_shape mixes two shapes written alike: the same function, the same
+// count of numbers and units that agree, where a bare 0 takes any unit.
+func _lerp_shape(a: str, b: str, t: f64, out &: str): bool:
+    if a.StartsWith("url(") or a.StartsWith("path(") or b.StartsWith("url(") or
+        b.StartsWith("path("):
+        ret false
+    end
+    fa := _inset_full(a)
+    fb := _inset_full(b)
+    mut at := Vector {} as Vector<str>
+    mut bt := Vector {} as Vector<str>
+    mut an := Vector {} as Vector<f64>
+    mut bn := Vector {} as Vector<f64>
+    mut aunit := Vector {} as Vector<str>
+    mut bunit := Vector {} as Vector<str>
+    _shape_numbers(
+        fa, at, an, aunit
+    )
+    _shape_numbers(fb, bt, bn, bunit)
+    mem.Free(fa as void*)
+    mem.Free(fb as void*)
+    mut ok := an.Len() == bn.Len()
+    repeat at.Len() in i:
+        if ok and at[i] != bt[i]:
+            ok = false
+        end
+    end
+    mut text := str.NewBuilder()
+    if ok:
+        str.BufAppend(text, at[0])
+        repeat an.Len() in i:
+            mut unit := aunit[i]
+            if aunit[i] != bunit[i]:
+                if aunit[i] == "" and an[i] == 0.0:
+                    unit = bunit[i]
+                else not (bunit[i] == "" and bn[i] == 0.0):
+                    ok = false
+                    break
+                end
+            end
+            number := str.FromFloat(math.Round(_mix(an[i], bn[i], t) * 1000.0) / 1000.0)
+            str.BufAppend(text, number)
+            mem.Free(number as void*)
+            str.BufAppend(text, unit)
+            str.BufAppend(text, at[i + 1])
+        end
+    end
+    if ok:
+        out = str.BufStr(text)
+    end
+    str.BufFree(text)
+    _free_pieces(at)
+    _free_pieces(bt)
+    an.Free()
+    bn.Free()
+    aunit.Free()
+    bunit.Free()
+    ret ok
+end
+
+func _lerp_shape_value(a: Value, b: Value, t: f64): Value:
+    x := a.items.Get(0)
+    y := b.items.Get(0)
+    mut text := ""
+    if x.kind == ITEM_STR and y.kind == ITEM_STR and _lerp_shape(x.text, y.text, t, text):
+        ret One(OfStr(text))
+    end
+    near := t < 0.5 ? x : y
+    if near.kind != ITEM_STR:
+        ret _copy_value(t < 0.5 ? a : b)
+    end
+    ret One(OfStr(str.Clone(near.text)))
+end
+
 @en "EaseAt"
 @fa "نرمش در"
 pub func EaseAt(e: Easing, t: f64): f64:
@@ -347,6 +526,9 @@ pub func Lerp(prop: int, a: Value, b: Value, t: f64): Value:
     if a.items.Len() == 0 or b.items.Len() == 0 or prop < 0 or prop >= PROP_COUNT or
         not _prop_info(prop).animatable:
         ret _copy_value(t < 0.5 ? a : b)
+    end
+    if _prop_info(prop).kind == KIND_SHAPE:
+        ret _lerp_shape_value(a, b, t)
     end
     mut ca := _canonical(prop, a)
     mut cb := _canonical(prop, b)

@@ -34,8 +34,8 @@ if not defined(SALAM_JS):
 
     struct _Job:
         pub url: str = ""
-        pub kind: str = ""
-        pub body: compress.ByteBuf = compress.ByteBuf {}
+        pub field: str = ""
+        pub picked: Vector<files.PickedFile> = Vector {}
         pub done: func (Result)
         pub status: int = 0
         pub text: str = ""
@@ -52,17 +52,59 @@ if not defined(SALAM_JS):
         ret buf as str
     end
 
+    func _release(job &: _Job):
+        each f in job.picked:
+            mem.Free(f.path as void*)
+            mem.Free(f.name as void*)
+            mem.Free(f.mime as void*)
+        end
+        job.picked.Free()
+        job.picked = Vector {} as Vector<files.PickedFile>
+        mem.Free(job.url as void*)
+        mem.Free(job.field as void*)
+    end
+
+    func _write_files(w &: mime.MultipartWriter, field: str, picked: Vector<files.PickedFile>): bool:
+        each f in picked:
+            data := fs.ReadAllBytes(f.path)
+            if not fs.Exists(f.path) or (data.Len() as i64) != f.size:
+                data.Free()
+                ret false
+            end
+            n := data.Len()
+            buf := mem.MustAllocateZeroed((n + 1) as u64)
+            bytes := buf as u8*
+            repeat n in i:
+                bytes[i] = data.Get(i)
+            end
+            data.Free()
+            mime.WriteFileBytes(w, field, f.name, f.mime, buf, n)
+            mem.Free(buf)
+        end
+        ret true
+    end
+
     func _post(job &: _Job):
+        mut w := mime.NewMultipartWriter()
+        if not _write_files(w, job.field, job.picked):
+            compress.BufFree(w.buf)
+            job.text = str.Clone("a chosen file cannot be read")
+            ret
+        end
+        mut body := mime.CloseWriter(w)
+        kind := mime.ContentTypeHeader(w)
         mut client := http.NewClient()
-        client.options.body_len = job.body.len
+        client.options.body_len = body.len
         client.SetTimeout(600000)
-        block := "Content-Type: " + job.kind + "\r\n"
-        mut r := client.RequestBytes("POST", job.url, block, job.body.data as str)
+        block := "Content-Type: " + kind + "\r\n"
+        mut r := client.RequestBytes("POST", job.url, block, body.data as str)
         job.status = r.err.Len() == 0 ? r.status : 0
         if r.err.Len() > 0:
             job.text = str.Clone(r.err)
         else r.body.len > 0:
             job.text = _copy(r.body.data, r.body.len)
+        else:
+            job.text = str.Clone("")
         end
         if r.head.Len() > 0:
             mem.Free(r.head as void*)
@@ -70,6 +112,7 @@ if not defined(SALAM_JS):
         http.FreeResponseText(r)
         compress.BufFree(r.body)
         client.Free()
+        compress.BufFree(body)
     end
 
     func _work(_arg: void*):
@@ -84,8 +127,7 @@ if not defined(SALAM_JS):
             _waiting.RemoveAt(0)
             sync.Unlock(_mu)
             _post(job)
-            compress.BufFree(job.body)
-            job.body = compress.ByteBuf {}
+            _release(job)
             sync.Lock(_mu)
             _ready.Push(job)
             sync.Unlock(_mu)
@@ -128,8 +170,10 @@ if not defined(SALAM_JS):
             if not thread.Valid(_worker):
                 sync.Lock(_mu)
                 _busy = false
-                _waiting.Clear()
+                mut dropped := _waiting[_waiting.Len() - 1]
+                _waiting.RemoveAt(_waiting.Len() - 1)
                 sync.Unlock(_mu)
+                _release(dropped)
                 ret false
             end
         end
@@ -139,8 +183,8 @@ if not defined(SALAM_JS):
         ret true
     end
 
-    func _fail(url: str, done: func (Result), why: str): bool:
-        job := _Job { url = url, done = done, text = why }
+    func _fail(done: func (Result), why: str): bool:
+        job := _Job { done = done, text = str.Clone(why) }
         sync.Lock(_mu)
         _ready.Push(job)
         sync.Unlock(_mu)
@@ -152,27 +196,14 @@ if not defined(SALAM_JS):
 
     func _os_send(url: str, picked: Vector<files.PickedFile>, done: func (Result), field: str): bool:
         if not _web_url(url):
-            ret _fail(url, done, "upload needs a full http or https address outside a web page")
+            ret _fail(done, "upload needs a full http or https address outside a web page")
         end
-        mut w := mime.NewMultipartWriter()
+        mut own := Vector {} as Vector<files.PickedFile>
         each f in picked:
-            data := fs.ReadAllBytes(f.path)
-            if (data.Len() as i64) != f.size:
-                data.Free()
-                ret _fail(url, done, "a chosen file cannot be read")
-            end
-            n := data.Len()
-            buf := mem.MustAllocateZeroed((n + 1) as u64)
-            bytes := buf as u8*
-            repeat n in i:
-                bytes[i] = data.Get(i)
-            end
-            data.Free()
-            mime.WriteFileBytes(w, field, f.name, f.mime, buf, n)
-            mem.Free(buf)
+            own.Push(files.PickedFile {
+                path = str.Clone(f.path), name = str.Clone(f.name), mime = str.Clone(f.mime), size = f.size
+            })
         end
-        body := mime.CloseWriter(w)
-        kind := mime.ContentTypeHeader(w)
-        ret _queue(_Job { url = str.Clone(url), kind = kind, body = body, done = done })
+        ret _queue(_Job { url = str.Clone(url), field = str.Clone(field), picked = own, done = done })
     end
 end

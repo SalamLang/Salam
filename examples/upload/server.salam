@@ -18,16 +18,19 @@ import device.files
 import fs
 import os
 import str
+import sync
 
 const PORT := 8080
 
-func save(path: str, data: void*, n: int):
+mut saving := sync.NewMutex()
+
+func save(path: str, data: void*, n: int): bool:
     mut bytes := Vector {} as Vector<u8>
     defer bytes.Free()
     repeat n in i:
         bytes.Push((data as u8*)[i])
     end
-    fs.WriteAllBytes(path, bytes)
+    ret fs.WriteAllBytes(path, bytes) >= 0
 end
 
 func preflight(ctx: i64):
@@ -43,12 +46,14 @@ func receive(ctx: i64):
     mut parts := http.Multipart(ctx)
     defer mime.FreeMultipart(parts)
     mut saved := 0
+    mut failed := 0
     repeat parts.items.Len() in i:
         p := parts.items.Get(i)
         if p.filename.Len() == 0:
             continue
         end
         name := files.SafeName(p.filename)
+        sync.Lock(saving)
         mut target := "uploads/" + name
         mut copy := 1
         until fs.Exists(target):
@@ -56,12 +61,21 @@ func receive(ctx: i64):
             target = "uploads/" + copy + "-" + name
         end
         println "got", target, p.size, p.content_type
+        mut ok := false
         if p.path.Len() > 0:
-            os.Move(p.path, target)
+            ok = os.Move(p.path, target) == 0 or os.Copy(p.path, target) == 0
         else:
-            save(target, p.body.data, p.body.len)
+            ok = save(target, p.body.data, p.body.len)
         end
-        saved++
+        sync.Unlock(saving)
+        if ok:
+            saved++
+        else:
+            failed++
+        end
+    end
+    if failed > 0:
+        http.SetStatus(ctx, 500)
     end
     http.Text(ctx, "saved " + saved)
 end

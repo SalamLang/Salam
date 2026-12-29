@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `gpu` (`پردازنده گرافیکی`) runs compute shaders on the graphics processor through OpenGL ES 3.1 on Linux and Android: `Open`, buffers of `f32`, GLSL ES 3.10 pipelines and `Run`. Elsewhere `Supported` is false. Checked on Linux with Mesa's software device; not run on a real graphics card or on Android. No drawing, canvas or GPU presentation yet. Part of #5670.
 - A new example, `examples/mobile/haptics`, plays the predefined effects and three vibration patterns and says what the device supports. Not yet felt on a phone. Part of #5698.
 - `examples/mobile/login` has a sign-up form with two `new-password` inputs, where a password manager or iOS can offer a new password, and the phone page lesson says how codes from an SMS reach an app without Google Play services. Not tried on a phone. Part of #5697.
 - `device.files` can pick a folder on Windows: `HasFolders` is true there and `RequestFolder` opens the system folder dialog. Checked under Wine, not on Windows. Part of #5666.

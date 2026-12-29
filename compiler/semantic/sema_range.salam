@@ -357,6 +357,37 @@ func rg_signed_ts(ts: str): bool:
         str.Equals(ts, "i64") or str.Equals(ts, "size")
 end
 
+func rg_unsigned_ts(ts: str): bool:
+    ret str.Equals(ts, "u8") or str.Equals(ts, "u16") or str.Equals(ts, "u32") or
+        str.Equals(ts, "u64") or str.Equals(ts, "usize") or str.Equals(ts, "u128")
+end
+
+func rg_typed(v: RgV, ts: str): RgV:
+    if not rg_unsigned_ts(ts) or v.big > 0 or (v.big == 0 and v.hlo and v.lo >= 0):
+        ret v
+    end
+    mut w := v
+    if v.big < 0 or v.hlo:
+        w = RgV {}
+    end
+    w.hlo = true
+    w.lo = 0 as i64
+    ret w
+end
+
+func rg_keeps(src: str, ts: str, v: RgV): bool:
+    if (str.Equals(src, "u64") or str.Equals(src, "usize")) and
+        (str.Equals(ts, "i64") or str.Equals(ts, "size")):
+        ret v.big == 0 and (v.hhi or v.hs >= 0)
+    end
+    mut tlo := 0 as i64
+    mut type_hi := 0 as i64
+    mut slo := 0 as i64
+    mut shi := 0 as i64
+    ret cv_int_range(ts, tlo, type_hi) and cv_int_range(src, slo, shi) and
+        slo >= tlo and shi <= type_hi
+end
+
 func rg_ptr_ts(ts: str): bool:
     ret str.EndsWith(ts, "*") and not str.StartsWith(ts, "(")
 end
@@ -927,7 +958,7 @@ func rg_will(r &: Rg, sev: int): bool:
 end
 
 func rg_check_index(
-    r &: Rg, a &: at.Ast, nid: int, cnode: int, cv: RgV, inode: int, iv: RgV, incl: bool
+    r &: Rg, a &: at.Ast, nid: int, cnode: int, cv: RgV, inode: int, raw: RgV, incl: bool
 ):
     if not r.report or cnode == 0:
         ret
@@ -936,6 +967,7 @@ func rg_check_index(
     if ow_is_map(cts):
         ret
     end
+    iv := inode != 0 ? rg_typed(raw, at.At(a, inode).type_str) : raw
     rg_prove(r, a, nid, cnode, cv, iv, incl)
     isptr := rg_ptr_ts(cts)
     alen := rg_arr_len(cts)
@@ -1507,9 +1539,10 @@ func rg_arith(r &: Rg, a &: at.Ast, nid: int, op: int, x: RgV, y: RgV, ts: str, 
         rg_check_div(r, a, nid, dnode, y, ts)
         if y.hlo and y.hhi and y.big == 0 and y.lo > fold_i64_min() and (y.lo > 0 or y.hi < 0):
             m := rg_max(y.hi < 0 ? -y.lo : y.hi, y.lo < 0 ? -y.lo : y.lo) - 1
-            if x.hlo and x.lo >= 0:
+            u := rg_typed(x, ts)
+            if u.hlo and u.lo >= 0:
                 mut rv := rg_exact(0 as i64)
-                rv.hi = x.hhi ? rg_min(m, x.hi) : m
+                rv.hi = u.hhi ? rg_min(m, u.hi) : m
                 ret rv
             end
             mut rv2 := rg_exact(-m)
@@ -1654,10 +1687,8 @@ func rg_cast(r &: Rg, a &: at.Ast, nid: int, v: RgV): RgV:
     if rg_is_exact(v):
         ret rg_exact(fold_wrap(ts, v.lo))
     end
-    mut slo := 0 as i64
-    mut shi := 0 as i64
-    if cv_int_range(src, slo, shi) and slo >= tlo and shi <= type_hi:
-        ret v
+    if rg_keeps(src, ts, v):
+        ret rg_typed(v, src)
     end
     ret RgV {}
 end
@@ -2960,10 +2991,8 @@ func rg_peek(r &: Rg, a &: at.Ast, st &: RgSt, nid: int): RgV:
         ) and iv.hlo and iv.hhi and iv.lo >= tlo and iv.hi <= type_hi:
             ret iv
         end
-        mut slo := 0 as i64
-        mut shi := 0 as i64
-        if cv_int_range(at.At(a, n.a).type_str, slo, shi) and slo >= tlo and shi <= type_hi:
-            ret iv
+        if rg_keeps(at.At(a, n.a).type_str, n.type_str, iv):
+            ret rg_typed(iv, at.At(a, n.a).type_str)
         end
         ret RgV {}
     end
@@ -3125,13 +3154,7 @@ func rg_refine_side(r &: Rg, a &: at.Ast, st &: RgSt, tnode: int, op: int, e: Rg
     end
     tn := at.At(a, tnode)
     if tn.kind == at.AST_CAST and rg_int_ts(tn.type_str) and rg_int_ts(at.At(a, tn.a).type_str):
-        mut tlo := 0 as i64
-        mut type_hi := 0 as i64
-        mut slo := 0 as i64
-        mut shi := 0 as i64
-        if cv_int_range(tn.type_str, tlo, type_hi) and cv_int_range(
-            at.At(a, tn.a).type_str, slo, shi
-        ) and slo >= tlo and shi <= type_hi:
+        if rg_keeps(at.At(a, tn.a).type_str, tn.type_str, rg_peek(r, a, st, tn.a)):
             rg_refine_side(r, a, st, tn.a, op, e)
         end
         ret

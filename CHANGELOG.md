@@ -569,6 +569,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `os.FileSize` (and `fs.Size`) reports files of 2 GiB and more correctly on 64-bit systems and Windows, where the size was cut to 32 bits. `upload.Send` returns false for a file with a negative size.
 - `net.mime` accepts spaces and tabs after a multipart boundary, no longer takes a longer boundary as the opening one, and `ParseMultipartFile` returns no parts for a boundary over 64 KiB instead of looping forever.
 - `device.sound`: an Android app that stops playing while another app has the audio focus now gets `OnInterrupt(false)`, and an iOS app starts its streams again after the media services are reset. Built for both, not tried on a phone. Part of #5650.

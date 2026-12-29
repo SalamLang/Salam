@@ -24,11 +24,11 @@ cp -R "$root"/tests/fixtures/npm/. "$work/node_modules/"
 cp "$root/tests/$lang/npm/main.salam" "$work/main.salam"
 cd "$work" || exit 1
 
-for way in default c vm js; do
+for way in ${SALAM_TEST_WAYS:-default c vm js}; do
     case "$way" in
     default) "$salam" run main.salam --log-level=error >"$way.txt" 2>&1 ;;
     js) "$salam" build main.salam --platform=js --output=main.js --log-level=error >"$way.txt" 2>&1 && node main.js >"$way.txt" 2>&1 ;;
-    *) "$salam" run main.salam --backend="$way" --log-level=error >"$way.txt" 2>&1 ;;
+    *) "$salam" run main.salam --backend="$way" ${SALAM_TEST_CC:+"--cc=$SALAM_TEST_CC"} --log-level=error >"$way.txt" 2>&1 ;;
     esac
     status=$?
     if [ "$status" != 0 ]; then

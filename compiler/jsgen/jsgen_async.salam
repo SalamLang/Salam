@@ -1,0 +1,463 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package jsgen
+
+import str
+
+struct AsyncScope:
+    pub start: int = 0
+    pub body: int = 0
+    pub stop: int = 0
+    pub named: str = ""
+    pub waits: bool = false
+end
+
+func as_word(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+        c == 36 or c >= 128
+end
+
+func as_mask_text(
+    text: str, at: int, n: int, quote: int, out &: str.StringBuilder
+): int:
+    str.BufAppendChar(out, quote)
+    mut i := at + 1
+    until i < n:
+        c := byte_at(text, i)
+        if c == 92 and i + 1 < n:
+            str.BufAppend(out, "  ")
+            i += 2
+            continue
+        end
+        if c == quote:
+            str.BufAppendChar(out, quote)
+            ret i + 1
+        end
+        if quote == 96 and c == 36 and i + 1 < n and byte_at(text, i + 1) == 123:
+            str.BufAppend(out, " {")
+            i = as_mask_code(text, i + 2, n, true, out)
+            continue
+        end
+        str.BufAppendChar(out, 32)
+        i++
+    end
+    ret n
+end
+
+func as_mask_code(
+    text: str, at: int, n: int, inner: bool, out &: str.StringBuilder
+): int:
+    mut depth := 0
+    mut i := at
+    until i < n:
+        c := byte_at(text, i)
+        if c == 34 or c == 39 or c == 96:
+            i = as_mask_text(text, i, n, c, out)
+            continue
+        end
+        str.BufAppendChar(out, c)
+        if c == 123:
+            depth++
+        else c == 125:
+            if inner and depth == 0:
+                ret i + 1
+            end
+            depth--
+        end
+        i++
+    end
+    ret n
+end
+
+func as_mask(text: str): str:
+    mut out := str.NewBuilder()
+    _end := as_mask_code(text, 0, str.Len(text), false, out)
+    ret str.BufStr(out)
+end
+
+func as_close(text: str, at: int, n: int): int:
+    mut depth := 0
+    mut i := at
+    until i < n:
+        c := byte_at(text, i)
+        if c == 40 or c == 91 or c == 123:
+            depth++
+        else c == 41 or c == 93 or c == 125:
+            depth--
+            if depth == 0:
+                ret i
+            end
+        end
+        i++
+    end
+    ret n - 1
+end
+
+func as_expression_end(text: str, at: int, n: int): int:
+    mut depth := 0
+    mut i := at
+    until i < n:
+        c := byte_at(text, i)
+        if c == 40 or c == 91 or c == 123:
+            depth++
+        else c == 41 or c == 93 or c == 125:
+            if depth == 0:
+                ret i - 1
+            end
+            depth--
+        else depth == 0 and (c == 44 or c == 59):
+            ret i - 1
+        end
+        i++
+    end
+    ret n - 1
+end
+
+func as_back_blank(text: str, at: int): int:
+    mut i := at
+    until i >= 0 and (byte_at(text, i) == 32 or byte_at(text, i) == 10):
+        i--
+    end
+    ret i
+end
+
+func as_ahead_blank(text: str, at: int, n: int): int:
+    mut i := at
+    until i < n and (byte_at(text, i) == 32 or byte_at(text, i) == 10):
+        i++
+    end
+    ret i
+end
+
+func as_word_start(text: str, at: int): int:
+    mut i := at
+    until i > 0 and as_word(byte_at(text, i - 1)):
+        i--
+    end
+    ret i
+end
+
+func as_bound_name(text: str, start: int): str:
+    sign := as_back_blank(text, start - 1)
+    if sign < 1 or byte_at(text, sign) != 61:
+        ret ""
+    end
+    last := as_back_blank(text, sign - 1)
+    if last < 0 or not as_word(byte_at(text, last)):
+        ret ""
+    end
+    first := as_word_start(text, last)
+    ret str.Substr(text, first, last + 1 - first)
+end
+
+func as_arrow_scope(text: str, arrow: int, n: int, opens: HashMap<int, int>): AsyncScope:
+    before := as_back_blank(text, arrow - 1)
+    mut start := before
+    if before >= 0 and byte_at(text, before) == 41:
+        start = opens.Has(before) ? opens.Get(before) : before
+    else before >= 0:
+        start = as_word_start(text, before)
+    end
+    body := as_ahead_blank(text, arrow + 2, n)
+    stop := body < n and byte_at(text, body) == 123 ? as_close(text, body, n) : as_expression_end(
+        text, body, n
+    )
+    ret AsyncScope {
+        start = start,
+        body = body,
+        stop = stop,
+        named = as_bound_name(text, start)
+    }
+end
+
+func as_scopes(text: str): Vector<AsyncScope>:
+    n := str.Len(text)
+    mut out := Vector {} as Vector<AsyncScope>
+    mut stack := Vector {} as Vector<int>
+    mut opens := HashMap {} as HashMap<int, int>
+    defer stack.Free()
+    defer opens.Free()
+    mut i := 0
+    until i < n:
+        c := byte_at(text, i)
+        if c == 40:
+            stack.Push(i)
+        else c == 41 and stack.Len() > 0:
+            opens.Put(i, stack.Get(stack.Len() - 1))
+            stack.Pop()
+        else c == 61 and i + 1 < n and byte_at(text, i + 1) == 62:
+            out.Push(as_arrow_scope(text, i, n, opens))
+            i++
+        else as_word(c):
+            mut j := i
+            until j < n and as_word(byte_at(text, j)):
+                j++
+            end
+            if j - i == 8 and str.Equals(str.Substr(text, i, 8), "function"):
+                mut p := as_ahead_blank(text, j, n)
+                first := p
+                until p < n and as_word(byte_at(text, p)):
+                    p++
+                end
+                named := str.Substr(text, first, p - first)
+                params := as_ahead_blank(text, p, n)
+                body := as_ahead_blank(text, as_close(text, params, n) + 1, n)
+                out.Push(
+                    AsyncScope {
+                        start = i,
+                        body = body,
+                        stop = as_close(text, body, n),
+                        named = named
+                    }
+                )
+            end
+            i = j - 1
+        end
+        i++
+    end
+    ret out
+end
+
+func as_is_declaration(text: str, start: int): bool:
+    last := as_back_blank(text, start - 1)
+    if last < 7:
+        ret false
+    end
+    ret str.Equals(str.Substr(text, last - 7, 8), "function")
+end
+
+func as_calls(text: str, names: HashMap<str, bool>, locals: HashMap<str, bool>): Vector<int>:
+    n := str.Len(text)
+    mut out := Vector {} as Vector<int>
+    mut i := 0
+    until i < n:
+        c := byte_at(text, i)
+        if as_word(c):
+            mut j := i
+            until j < n and as_word(byte_at(text, j)):
+                j++
+            end
+            if j < n and byte_at(text, j) == 40 and (i == 0 or byte_at(text, i - 1) != 46):
+                word := str.Substr(text, i, j - i)
+                if (names.Has(word) or locals.Has(word)) and not as_is_declaration(text, i):
+                    out.Push(i)
+                    out.Push(as_close(text, j, n))
+                end
+            end
+            i = j - 1
+        end
+        i++
+    end
+    ret out
+end
+
+func as_mark(scopes &: Vector<AsyncScope>, calls: Vector<int>, locals &: HashMap<str, bool>): bool:
+    mut grew := false
+    mut k := 0
+    until k + 1 < calls.Len():
+        at := calls.Get(k)
+        mut best := -1
+        repeat scopes.Len() in i:
+            sc := scopes.Get(i)
+            if at >= sc.body and at <= sc.stop and (best < 0 or sc.body > scopes.Get(best).body):
+                best = i
+            end
+        end
+        if best >= 0:
+            mut hit := scopes.Get(best)
+            hit.waits = true
+            scopes.Set(best, hit)
+            if hit.named.Len() > 0 and best > 0 and not locals.Has(hit.named):
+                locals.Put(hit.named, true)
+                grew = true
+            end
+        end
+        k += 2
+    end
+    ret grew
+end
+
+func as_wrapper_end(text: str, sc: AsyncScope, n: int, open &: int): int:
+    before := as_back_blank(text, sc.start - 1)
+    if before < 0 or byte_at(text, before) != 40:
+        ret -1
+    end
+    ahead := as_back_blank(text, before - 1)
+    if ahead >= 0:
+        c := byte_at(text, ahead)
+        if as_word(c) or c == 41 or c == 93:
+            ret -1
+        end
+    end
+    open = before
+    close := as_close(text, before, n)
+    after := as_ahead_blank(text, close + 1, n)
+    if after < n and byte_at(text, after) == 40:
+        ret as_close(text, after, n)
+    end
+    inner := as_ahead_blank(text, sc.stop + 1, n)
+    if inner < n and byte_at(text, inner) == 40:
+        ret close
+    end
+    ret -1
+end
+
+func as_wrappers(
+    text: str, scopes: Vector<AsyncScope>, seen &: HashMap<int, bool>, wraps &: Vector<int>
+): bool:
+    n := str.Len(text)
+    mut grew := false
+    repeat scopes.Len() in i:
+        sc := scopes.Get(i)
+        if not sc.waits or seen.Has(sc.start):
+            continue
+        end
+        mut open := 0
+        stop := as_wrapper_end(text, sc, n, open)
+        if stop >= 0:
+            seen.Put(sc.start, true)
+            wraps.Push(open)
+            wraps.Push(stop)
+            grew = true
+        end
+    end
+    ret grew
+end
+
+func as_color(text: str, names &: HashMap<str, bool>, apply: bool, changed &: bool): str:
+    mut locals := HashMap {} as HashMap<str, bool>
+    defer locals.Free()
+    mask := as_mask(text)
+    mut scopes := as_scopes(mask)
+    defer scopes.Free()
+    mut calls := as_calls(mask, names, locals)
+    defer calls.Free()
+    mut wraps := Vector {} as Vector<int>
+    mut seen := HashMap {} as HashMap<int, bool>
+    defer wraps.Free()
+    defer seen.Free()
+    mut more := true
+    until more:
+        grew := as_mark(scopes, calls, locals)
+        added := as_wrappers(mask, scopes, seen, wraps)
+        more = grew or added
+        if more:
+            calls.Free()
+            calls = as_calls(mask, names, locals)
+            each position in wraps:
+                calls.Push(position)
+            end
+        end
+    end
+    if scopes.Len() > 0:
+        top := scopes.Get(0)
+        if top.waits and top.start == 0 and top.named.Len() > 0 and not names.Has(top.named):
+            names.Put(top.named, true)
+            changed = true
+        end
+    end
+    if not apply or calls.Len() == 0:
+        ret text
+    end
+    n := str.Len(text)
+    mut before := HashMap {} as HashMap<int, str>
+    mut after := HashMap {} as HashMap<int, int>
+    defer before.Free()
+    defer after.Free()
+    repeat scopes.Len() in i:
+        sc := scopes.Get(i)
+        if sc.waits:
+            glued := sc.start > 0 and as_word(byte_at(mask, sc.start - 1))
+            before.Put(sc.start, glued ? " async " : "async ")
+        end
+    end
+    mut k := 0
+    until k + 1 < calls.Len():
+        at := calls.Get(k)
+        stop := calls.Get(k + 1)
+        before.Put(at, before.Has(at) ? before.Get(at) + "(await " : "(await ")
+        after.Put(stop, after.Has(stop) ? after.Get(stop) + 1 : 1)
+        k += 2
+    end
+    mut out := str.NewBuilder()
+    mut from := 0
+    repeat n in i:
+        if before.Has(i):
+            str.BufAppend(out, str.Substr(text, from, i - from))
+            str.BufAppend(out, before.Get(i))
+            from = i
+        end
+        if after.Has(i):
+            str.BufAppend(out, str.Substr(text, from, i + 1 - from))
+            repeat after.Get(i):
+                str.BufAppendChar(out, 41)
+            end
+            from = i + 1
+        end
+    end
+    str.BufAppend(out, str.Substr(text, from, n - from))
+    ret str.BufStr(out)
+end
+
+pub func AsyncColor(
+    first &: Vector<str>, runtime: int, second &: Vector<str>, globals &: Vector<str>, more &: str
+): bool:
+    mut used := str.Contains(more, "__sal_await(")
+    repeat first.Len() in i:
+        used = used or (i >= runtime and str.Contains(first.Get(i), "__sal_await("))
+    end
+    repeat second.Len() in i:
+        used = used or str.Contains(second.Get(i), "__sal_await(")
+    end
+    repeat globals.Len() in i:
+        used = used or str.Contains(globals.Get(i), "__sal_await(")
+    end
+    if not used:
+        ret false
+    end
+    mut names := HashMap {} as HashMap<str, bool>
+    defer names.Free()
+    names.Put("__sal_await", true)
+    mut changed := true
+    until changed:
+        changed = false
+        repeat first.Len() in i:
+            if i >= runtime:
+                _a := as_color(first.Get(i), names, false, changed)
+            end
+        end
+        repeat second.Len() in i:
+            _b := as_color(second.Get(i), names, false, changed)
+        end
+    end
+    mut ignored := false
+    repeat first.Len() in i:
+        if i >= runtime:
+            first.Set(i, as_color(first.Get(i), names, true, ignored))
+        end
+    end
+    repeat second.Len() in i:
+        second.Set(i, as_color(second.Get(i), names, true, ignored))
+    end
+    mut waits := false
+    repeat globals.Len() in i:
+        globals.Set(i, as_color(globals.Get(i), names, true, ignored))
+        waits = waits or str.Contains(globals.Get(i), "(await ")
+    end
+    if more.Len() > 0:
+        more = as_color(more, names, true, ignored)
+        waits = waits or str.Contains(more, "(await ")
+    end
+    ret waits
+end

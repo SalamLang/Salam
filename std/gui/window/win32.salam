@@ -18,6 +18,12 @@ if SALAM_OS_WINDOWS:
     link dynamic "kernel32"
     link dynamic "gdi32"
     link dynamic "imm32"
+    link dynamic "shell32"
+
+    import fs
+    import gui.drop
+    import os
+    import time
 
     extern:
         func GetModuleHandleW(name: void*): void*
@@ -80,6 +86,9 @@ if SALAM_OS_WINDOWS:
         func CloseClipboard(): int
         func EmptyClipboard(): int
         func GetClipboardData(format: u32): void*
+        func RegisterClipboardFormatW(name: void*): u32
+        func GlobalSize(mem_handle: void*): usize
+        func DragQueryFileW(hdrop: void*, index: u32, file: void*, count: u32): u32
         func SetClipboardData(format: u32, data: void*): void*
         func GlobalAlloc(flags: u32, bytes: usize): void*
         func GlobalLock(mem_handle: void*): void*
@@ -136,6 +145,7 @@ if SALAM_OS_WINDOWS:
     mut _ws := Vector {} as Vector<_WWin>
     mut _w32_class := null as void*
     mut _w32_msgwnd := null as void*
+    mut _w32_pastes := 0
     mut _w32_msg := null as void*
     mut _w32_proc := null as void*
     mut _w32_dpi_for_window := null as void*
@@ -667,6 +677,9 @@ if SALAM_OS_WINDOWS:
             v.brush = null
         end
         _ws[id] = v
+        if drop.IsEnabled(hwnd):
+            drop.Disable(hwnd)
+        end
         DestroyWindow(hwnd)
     end
 
@@ -1494,6 +1507,60 @@ if SALAM_OS_WINDOWS:
         end
     end
 
+    func _w32_clip_png(): str:
+        name := _w32_wide("PNG")
+        format := RegisterClipboardFormatW(name)
+        mem.Free(name)
+        handle := GetClipboardData(format)
+        if handle == null:
+            ret ""
+        end
+        size := GlobalSize(handle) as int
+        data := GlobalLock(handle)
+        if data == null or size <= 0 or size > 67108864:
+            ret ""
+        end
+        mut bytes := Vector {} as Vector<u8>
+        defer bytes.Free()
+        repeat size in i:
+            bytes.Push((data as u8*)[i])
+        end
+        GlobalUnlock(handle)
+        _w32_pastes++
+        dir := os.TempDir() + "/salam-paste-" + str.FromInt(time.MonoMillis()) + "-" + str.FromInt(_w32_pastes as i64)
+        if os.Mkdir(dir) != 0:
+            ret ""
+        end
+        path := dir + "/image.png"
+        if fs.WriteAllBytes(path, bytes) < 0:
+            ret ""
+        end
+        ret path
+    end
+
+    func _nat_clip_files(): str:
+        if OpenClipboard(_w32_msgwnd) == 0:
+            ret str.Clone("")
+        end
+        mut out := ""
+        drop_handle := GetClipboardData(15 as u32)
+        if drop_handle != null:
+            count := DragQueryFileW(drop_handle, 0xFFFFFFFF as u32, null, 0 as u32) as int
+            repeat count in i:
+                need := DragQueryFileW(drop_handle, i as u32, null, 0 as u32)
+                buf := mem.AllocateZeroed(((need + (1 as u32)) as u64) * (2 as u64))
+                _n := DragQueryFileW(drop_handle, i as u32, buf, need + (1 as u32))
+                path := _w32_utf8(buf, need as int)
+                mem.Free(buf)
+                out = out.Len() == 0 ? path : out + "\n" + path
+            end
+        else:
+            out = _w32_clip_png()
+        end
+        CloseClipboard()
+        ret out
+    end
+
     func _nat_clip_get(): str:
         if OpenClipboard(_w32_msgwnd) == 0:
             ret str.Clone("")
@@ -1561,6 +1628,55 @@ if SALAM_OS_WINDOWS:
         g := (value >> 8) & (255 as u32)
         b := (value >> 16) & (255 as u32)
         ret (0xFF000000 as u32) | (r << 16) | (g << 8) | b
+    end
+
+    func _w32_drag(id: int, what: EventKind, e: drop.DropEvent):
+        if not _alive(id):
+            ret
+        end
+        mut paths := ""
+        each path in e.data.files:
+            paths = paths.Len() == 0 ? path : paths + "\n" + path
+        end
+        kind := what == EventKind.FileDrop and paths.Len() == 0 ? EventKind.DragLeave : what
+        scale := _wins[id].scale
+        _push(Event {
+            kind = kind,
+            window = id,
+            x = (e.x as f64) / scale,
+            y = (e.y as f64) / scale,
+            text = paths
+        })
+    end
+
+    func _nat_accept_files(id: int, enable: bool): bool:
+        hwnd := _ws[id].hwnd
+        if not enable:
+            if drop.IsEnabled(hwnd):
+                drop.Disable(hwnd)
+            end
+            ret true
+        end
+        if size(usize) < (8 as usize):
+            ret false
+        end
+        drop.SetHandlers(hwnd, drop.DropHandlers {
+            on_enter = (e: drop.DropEvent):
+                _w32_drag(id, EventKind.DragEnter, e)
+                ret e.Accept()
+            end,
+            on_over = (e: drop.DropEvent):
+                _w32_drag(id, EventKind.DragMove, e)
+                ret e.Accept()
+            end,
+            on_leave = ():
+                if _alive(id):
+                    _push(Event { kind = EventKind.DragLeave, window = id })
+                end
+            end,
+            on_drop = (e: drop.DropEvent): _w32_drag(id, EventKind.FileDrop, e) end
+        })
+        ret drop.Enable(hwnd)
     end
 
     func _nat_handle(id: int): void*:

@@ -860,6 +860,10 @@ EOF_LNOTS
             html="$WORK/page_warn_${jobid}_$$.html"
             # shellcheck disable=SC2086
             extra_out=$("$SALAM_ABS" build "$f" --platform=web --inline --no-minify --output="$html" --no-color --log-level=warn --lang="$lang" $ptflags 2>&1)
+            wrc=$?
+            if grep -qE '^// BUILDS' "$f" && { [ "$wrc" != 0 ] || [ ! -s "$html" ]; }; then
+                lfail="the page did not build, and $lcode is only a warning"
+            fi
             rm -f "$html"
             ;;
         esac
@@ -1372,6 +1376,8 @@ if want tools; then
     add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
+    add_job script "tools/en/npm" "tools/bash/test-npm.sh" "en" "tests/en/npm/flow.out"
+    add_job script "tools/fa/npm" "tools/bash/test-npm.sh" "fa" "tests/fa/npm/flow.out"
     add_job script "tools/en/migrate-diff" "tools/bash/test-migrate-diff.sh" "en" "tests/en/tools/migrate_diff.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"

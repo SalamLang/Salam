@@ -299396,7 +299396,7 @@ end
 func _pointer_move(x: f64, y: f64):
 _e.mx = x
 _e.my = y
-if _dd_drag(x, y):
+if _dd_drag(x, y) or _map_drag(x, y):
 ret
 end
 if _e.capture >= 0 and _e.drag_sel and _is_text_input(_e.capture):
@@ -299517,6 +299517,7 @@ _e.last_click = t
 _set_active(t)
 if button == 0:
 _dd_press(t, x, y)
+_map_press(t, x, y)
 end
 mut ev := _make_event("mousedown", t)
 ev.button = button
@@ -299573,7 +299574,8 @@ _e.my = y
 if button == 0 and _dd_release(x, y):
 ret
 end
-down := _e.capture
+panned := button == 0 and _map_release()
+down := panned ? -2 : _e.capture
 _e.capture = -1
 _e.drag_sel = false
 _set_active(-1)
@@ -299638,6 +299640,9 @@ ret
 end
 t := _hit(_e.mx, _e.my)
 _fire_ev(t, _make_event("wheel", t), true)
+if _map_wheel(t, dy):
+ret
+end
 mut n := t
 until n >= 0:
 if _is_textarea(n) and _scroll_text(n, dx, dy):
@@ -301994,6 +301999,200 @@ func _paint_rect(b: _Box): paint.Rect:
 ret paint.RectOf(b.x, b.y, b.w, b.h)
 end
 package ui
+import math
+import str
+import gui.paint
+import gui.typeset
+const _MAP_WHEEL := 40.0
+const _MAP_SLOP := 3.0
+mut _mpan := false
+mut _mpanned := false
+mut _mpan_x := 0.0
+mut _mpan_y := 0.0
+mut _mwheel := 0.0
+mut _mpinch := -1
+func _map_sig(map: int): i64:
+mut h := 1 as i64
+h = _hstr(_hstr(h, _attr(_e.dom, map, "data-lat")), "|")
+h = _hstr(_hstr(h, _attr(_e.dom, map, "data-lon")), "|")
+ret _hstr(h, _attr(_e.dom, map, "data-zoom"))
+end
+func _map_view(map: int, lat &: f64, lon &: f64, zoom &: int):
+if map < _e.ctl.Len():
+c := _e.ctl[map]
+if c.map_sig != (0 as i64) and c.map_sig == _map_sig(map):
+lat = c.map_lat
+lon = c.map_lon
+zoom = c.map_zoom
+ret
+end
+end
+lat = _attr_f(map, "data-lat", 0.0)
+lon = _attr_f(map, "data-lon", 0.0)
+zoom = math.Round(math.Max(0.0, math.Min(19.0, _attr_f(map, "data-zoom", 2.0)))) as int
+end
+func _map_world(zoom: int): f64:
+ret 256.0 * math.Pow(2.0, zoom as f64)
+end
+func _map_set(map: int, lat: f64, lon: f64, zoom: int):
+if map >= _e.ctl.Len():
+ret
+end
+mut c := _e.ctl.Ref(map)
+c.map_sig = _map_sig(map)
+c.map_lat = lat
+c.map_lon = lon
+c.map_zoom = zoom
+each k in _e.dom.nodes[map].kids:
+if _e.dom.nodes[k].kind == "map marker":
+_restyle_tree(k)
+end
+end
+_sync_restyled()
+_e.dirty_layout = true
+_damage_node(map)
+end
+func _map_move(map: int, dx: f64, dy: f64):
+mut lat := 0.0
+mut lon := 0.0
+mut zoom := 0
+_map_view(map, lat, lon, zoom)
+world := _map_world(zoom)
+mut x := _map_x(lon, world) + dx
+x -= math.Floor(x / world) * world
+y := math.Max(0.0, math.Min(world, _map_y(lat, world) + dy))
+n := math.PI * (1.0 - 2.0 * y / world)
+north := math.Atan((math.Exp(n) - math.Exp(-n)) / 2.0) * 180.0 / math.PI
+_map_set(map, north, x / world * 360.0 - 180.0, zoom)
+end
+func _map_zoom_to(map: int, level: int):
+mut lat := 0.0
+mut lon := 0.0
+mut zoom := 0
+_map_view(map, lat, lon, zoom)
+want := math.MaxI(0, math.MinI(19, level))
+if want != zoom:
+_map_set(map, lat, lon, want)
+end
+end
+func _map_zoom(map: int): int:
+mut lat := 0.0
+mut lon := 0.0
+mut zoom := 0
+_map_view(map, lat, lon, zoom)
+ret zoom
+end
+func _map_at(node: int): int:
+mut n := node
+until n >= 0 and n < _e.dom.nodes.Len():
+if _e.dom.nodes[n].kind == "map view":
+ret n
+end
+n = _e.dom.nodes[n].parent
+end
+ret -1
+end
+func _map_drag_target(node: int): int:
+mut n := node
+until n >= 0 and n < _e.dom.nodes.Len():
+if _e.dom.nodes[n].kind == "map view":
+ret n
+end
+if _e.dom.nodes[n].kind == "map marker" or _is_control(n) or _e.dom.nodes[n].k == _K_BUTTON:
+break
+end
+n = _e.dom.nodes[n].parent
+end
+ret -1
+end
+func _map_press(node: int, x: f64, y: f64):
+_mpan = _map_drag_target(node) >= 0
+_mpanned = false
+_mpan_x = x
+_mpan_y = y
+end
+func _map_drag(x: f64, y: f64): bool:
+if not _mpan:
+ret false
+end
+map := _map_drag_target(_e.capture)
+if map < 0:
+ret false
+end
+dx := _mpan_x - x
+dy := _mpan_y - y
+if not _mpanned and math.Abs(dx) + math.Abs(dy) <= _MAP_SLOP:
+ret false
+end
+_mpanned = true
+_mpan_x = x
+_mpan_y = y
+_map_move(map, dx, dy)
+ret true
+end
+func _map_release(): bool:
+moved := _mpan and _mpanned
+_mpan = false
+_mpanned = false
+ret moved
+end
+func _map_wheel(node: int, dy: f64): bool:
+map := _map_at(node)
+if map < 0:
+ret false
+end
+_mwheel += dy
+if math.Abs(_mwheel) >= _MAP_WHEEL:
+_map_zoom_to(map, _map_zoom(map) + (_mwheel < 0.0 ? 1 : -1))
+_mwheel = 0.0
+end
+ret true
+end
+func _map_pinch_start(node: int):
+map := _map_at(node)
+_mpinch = map < 0 ? -1 : _map_zoom(map)
+end
+func _map_pinch(node: int, scale: f64):
+map := _map_at(node)
+if map < 0 or _mpinch < 0 or scale <= 0.0:
+ret
+end
+_map_zoom_to(map, _mpinch + (math.Round(math.Log(scale) / math.Log(2.0)) as int))
+end
+func _paint_attribution(cv &: paint.Canvas, map: int):
+text := _attr(_e.dom, map, "data-attribution")
+if text.Len() == 0:
+ret
+end
+b := _e.boxes[map]
+k := _e.scale
+mut spans := Vector {} as Vector<typeset.TextSpan>
+mut span := _span_for(map, text)
+span.size = 11.0 * k
+spans.Push(span)
+mut p := typeset.NewParagraph(_fc, spans, typeset.ParagraphStyle {})
+mut l := typeset.LayoutParagraph(p, _fc, 0.0)
+w := l.width + 12.0 * k
+h := l.height + 2.0 * k
+x := (b.x + b.w) * k - w
+y := (b.y + b.h) * k - h
+_px_fill_rect(cv, paint.Rect {
+x = x,
+y = y,
+width = w,
+height = h
+}, paint.Color {
+r = 255,
+g = 255,
+b = 255,
+a = 204
+})
+_draw_layout(cv, l, x + 6.0 * k, y + 1.0 * k, _grey(17))
+typeset.FreeLayout(l)
+typeset.FreeParagraph(p)
+spans.Free()
+end
+package ui
 import str
 import mem
 import math
@@ -303599,13 +303798,16 @@ r := math.Max(-_MAP_LIMIT, math.Min(_MAP_LIMIT, lat)) * math.PI / 180.0
 ret (1.0 - math.Log(math.Tan(r) + 1.0 / math.Cos(r)) / math.PI) / 2.0 * world
 end
 func _map_offset(node: int, map: int, dx &: f64, dy &: f64):
-zoom := math.Max(0.0, math.Min(19.0, math.Round(_attr_f(map, "data-zoom", 2.0))))
-world := 256.0 * math.Pow(2.0, zoom)
+mut mlat := 0.0
+mut mlon := 0.0
+mut zoom := 0
+_map_view(map, mlat, mlon, zoom)
+world := _map_world(zoom)
 lat := _attr_f(node, "data-lat", 0.0)
 lon := _attr_f(node, "data-lon", 0.0)
-dx = _map_x(lon, world) - _map_x(_attr_f(map, "data-lon", 0.0), world)
+dx = _map_x(lon, world) - _map_x(mlon, world)
 dx -= math.Round(dx / world) * world
-dy = _map_y(lat, world) - _map_y(_attr_f(map, "data-lat", 0.0), world)
+dy = _map_y(lat, world) - _map_y(mlat, world)
 end
 func _map_color(node: int, name: str, dflt: str): paint.Color:
 mut c := color.Color {}
@@ -303619,8 +303821,12 @@ func _map_path(node: int, map: int, world: f64, out &: paint.Path): int:
 mut parts := str.Split(_attr(_e.dom, node, "data-points"), ";")
 defer parts.Free()
 b := _e.boxes[map]
-cx := _map_x(_attr_f(map, "data-lon", 0.0), world)
-cy := _map_y(_attr_f(map, "data-lat", 0.0), world)
+mut mlat := 0.0
+mut mlon := 0.0
+mut zoom := 0
+_map_view(map, mlat, mlon, zoom)
+cx := _map_x(mlon, world)
+cy := _map_y(mlat, world)
 mut count := 0
 mut prev := 0.0
 each part in parts:
@@ -303658,8 +303864,12 @@ if source.Len() == 0 or source.StartsWith("http:") or source.StartsWith("https:"
 ret
 end
 b := _e.boxes[map]
-left := _map_x(_attr_f(map, "data-lon", 0.0), world) - b.w / 2.0
-top := _map_y(_attr_f(map, "data-lat", 0.0), world) - b.h / 2.0
+mut mlat := 0.0
+mut mlon := 0.0
+mut shown := 0
+_map_view(map, mlat, mlon, shown)
+left := _map_x(mlon, world) - b.w / 2.0
+top := _map_y(mlat, world) - b.h / 2.0
 count := 1 << zoom
 first_x := math.Floor(left / 256.0) as int
 last_x := math.Floor((left + b.w) / 256.0) as int
@@ -303701,8 +303911,11 @@ _sfree(z)
 end
 func _paint_map(cv &: paint.Canvas, map: int):
 b := _e.boxes[map]
-zoom := math.Max(0.0, math.Min(19.0, math.Round(_attr_f(map, "data-zoom", 2.0)))) as int
-world := 256.0 * math.Pow(2.0, zoom as f64)
+mut mlat := 0.0
+mut mlon := 0.0
+mut zoom := 0
+_map_view(map, mlat, mlon, zoom)
+world := _map_world(zoom)
 _px_push_clip(cv, _rect(b.x, b.y, b.w, b.h))
 _map_tiles(cv, map, zoom, world)
 each k in _e.dom.nodes[map].kids:
@@ -303732,6 +303945,7 @@ end
 path.verbs.Free()
 path.points.Free()
 end
+_paint_attribution(cv, map)
 _px_pop_clip(cv)
 end
 func _part_style(node: int, s &: style.Style):
@@ -309562,6 +309776,7 @@ _pnode = -1
 _sh_tap = false
 _sh_btn = -1
 _sh_drag = 0
+_mpan = false
 end
 func _pinch_dist(): f64:
 dx := _t2x - _tx
@@ -309590,6 +309805,8 @@ _e.capture = -2
 _set_active(-1)
 _touch_release_hover()
 _pnode = _hit((_tx + _t2x) / 2.0, (_ty + _t2y) / 2.0)
+_mpan = false
+_map_pinch_start(_pnode)
 end
 func _pinch_move(ev: window.Event):
 if ev.pointer == _tid:
@@ -309605,6 +309822,7 @@ end
 s := _pinch_dist() / _pd0
 if s != _pscale:
 _pscale = s
+_map_pinch(_pnode, s)
 _pinch_fire("pinch")
 end
 end
@@ -309619,6 +309837,11 @@ if _e.popup >= 0 and _popup_hit(_tx0, _ty0) >= 0:
 ret _popup_scroll(dy)
 end
 mut n := _hit(_tx0, _ty0)
+map := _map_drag_target(n)
+if map >= 0:
+_map_move(map, dx, dy)
+ret true
+end
 until n >= 0:
 if _is_textarea(n) and _scroll_text(n, dx, dy):
 ret true
@@ -310103,6 +310326,10 @@ pub undo: Vector<str> = Vector {}
 pub text_scroll: f64 = 0.0
 pub text_scroll_y: f64 = 0.0
 pub states: int = 0
+pub map_sig: i64 = 0
+pub map_lat: f64 = 0.0
+pub map_lon: f64 = 0.0
+pub map_zoom: int = 0
 end
 struct _Box:
 pub x: f64 = 0.0
@@ -342910,7 +343137,7 @@ std/encoding/qrcode/qrcode.salam15
 std/fs/fs.salam15
 std/io/io.salam17
 std/dom/dom.salam3
-26513
+27313
 ui_STATE_BASE25
 const ui_STATE_BASE = 0;
 14
@@ -343252,6 +343479,30 @@ let ui__kb_h = 0;
 14
 ui__rv_pending28
 let ui__rv_pending = false;
+13
+ui__MAP_WHEEL26
+const ui__MAP_WHEEL = 40;
+12
+ui__MAP_SLOP24
+const ui__MAP_SLOP = 3;
+8
+ui__mpan22
+let ui__mpan = false;
+11
+ui__mpanned25
+let ui__mpanned = false;
+10
+ui__mpan_x20
+let ui__mpan_x = 0;
+10
+ui__mpan_y20
+let ui__mpan_y = 0;
+10
+ui__mwheel20
+let ui__mwheel = 0;
+10
+ui__mpinch23
+let ui__mpinch = (-1);
 12
 ui__MD_FIRST26
 const ui__MD_FIRST = 180;
@@ -343709,7 +343960,7 @@ let ui__wv_asked = false;
 ui__wv_traced27
 let ui__wv_traced = false;
 4
-107714
+109314
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -343735,9 +343986,9 @@ function __salz___Dom() {
     return { nodes: [], title: "", lang: "", dir: "", ev__node: [], ev__kind: [], ev__fn: [] };
 }
 12
-__salz___Ctl373
+__salz___Ctl427
 function __salz___Ctl() {
-    return { uid: 0, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0 };
+    return { uid: 0, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0, map__sig: 0n, map__lat: 0, map__lon: 0, map__zoom: 0 };
 }
 12
 __salz___Box171
@@ -345489,7 +345740,7 @@ function ui__option_nodes(node, out) {
 16
 ui__select_index1072
 function ui__select_index(node) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (c.selected >= 0) {
         return c.selected;
     }
@@ -345547,7 +345798,7 @@ function ui__intern(s) {
 17
 ui__control_value1604
 function ui__control_value(node) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (c.has__value) {
         return c.value;
     }
@@ -345618,7 +345869,7 @@ function ui__is_checked(node) {
     if (nd.k !== ui__K_INPUT) {
         return false;
     }
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (c.has__checked) {
         return c.checked;
     }
@@ -345693,7 +345944,7 @@ function ui__control_text(node) {
 15
 ui__preedit_len262
 function ui__preedit_len(node) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (__sal_len(c.preedit) === 0 || !c.focused || ui__input_type(node) === "password") {
         return 0;
     }
@@ -345790,7 +346041,7 @@ function ui__scroll_caret(node) {
         return;
     }
     let f = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let x = 0;
     let y = 0;
     let h = 0;
@@ -345838,7 +346089,7 @@ function ui__scroll_text(node, dx, dy) {
         return false;
     }
     let f = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let maxx = ui__wraps(node) ? 0 : math_Max(0, f.lay.width - f.w + 1);
     let maxy = math_Max(0, f.lay.height - f.h);
     let nx = math_Max(0, math_Min(maxx, c.text__scroll + dx));
@@ -346014,7 +346265,7 @@ function ui__replace_selection(node, text) {
 ui__insert_selection497
 function ui__insert_selection(node, ins) {
     let v = ui__control_value(node);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let a = math_MaxI(0, math_MinI(math_MinI(c.caret, c.anchor), __sal_len(v)));
     let b = math_MinI(__sal_len(v), math_MaxI(c.caret, c.anchor));
     ui__adopt_value(node, ui__splice(v, a, b, ins));
@@ -346026,7 +346277,7 @@ function ui__insert_selection(node, ins) {
 ui__selected_text369
 function ui__selected_text(node) {
     let v = ui__control_value(node);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let a = math_MaxI(0, math_MinI(c.caret, c.anchor));
     let b = math_MinI(__sal_len(v), math_MaxI(c.caret, c.anchor));
     if (b <= a) {
@@ -346446,7 +346697,7 @@ function ui__is_invalid(node) {
 13
 ui__states_of733
 function ui__states_of(node) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let m = 1;
     if (c.hovered) {
         m = ((m | 2) | 0);
@@ -346848,7 +347099,7 @@ function ui__node_key(node, ups) {
     h = ui__hmix(h, ui__e.us[__sal_vi(ui__e.us, node)].ihash);
     h = ui__hmix(h, ui__e.us[__sal_vi(ui__e.us, node)].phash);
     h = ui__hmix(h, ups);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     h = ui__hmix(h, BigInt(__sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32((c.hovered ? 1 : 0) + (c.focused ? 2 : 0)) + (c.pressed ? 4 : 0)) + (c.focus__visible ? 8 : 0)) + (ui__is_open(node) ? 16 : 0)) + (ui__is_checked(node) ? 32 : 0))));
     h = ui__hf(ui__hf(h, c.scroll__x), c.scroll__y);
     h = ui__hmix(ui__hmix(ui__hmix(h, BigInt(c.caret)), BigInt(c.anchor)), BigInt(c.selected));
@@ -348195,7 +348446,7 @@ function ui__outline_draw(cv, b, radii, w, off, c, st) {
 ui__focus_ring246
 function ui__focus_ring(node, u) {
     u = __salc_ui_2e__Used_890254990(u);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     return c.focused && c.focus__visible && !u.outline__set && !ui__is_text_input(node);
 }
 17
@@ -348576,7 +348827,7 @@ function ui__paint_state_overlay(cv, node, b, radii) {
     if (!(nd.k === ui__K_BUTTON || ui__is_button_input(node))) {
         return;
     }
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let styled = ((nd.smask & 18) | 0) !== 0;
     if (styled || ui__is_disabled_state(node)) {
         return;
@@ -348620,7 +348871,7 @@ function ui__paint_scrollbars(cv, node, b, g, s, u) {
     if (!sx && !sy) {
         return;
     }
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let rtl = ui__is_rtl(s);
     let track = __salc_paint_2eColor_703796795(ui__ucol(s[0].scrollbar__track, u.color));
     let thumb = __salc_paint_2eColor_703796795(ui__ucol(s[0].scrollbar__thumb, u.color));
@@ -348712,7 +348963,7 @@ function ui__paint_popup(cv) {
     let opts = [];
     (() => { const __ref6 = [opts]; const __r5 = ui__option_nodes(node, __ref6); opts = __ref6[0]; return __r5; })();
     let sel = ui__select_index(node);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let u = __salc_ui_2e__Used_890254990(ui__e.us[__sal_vi(ui__e.us, node)]);
     let rtl = (() => { const __ref7 = [ui__e.cs[__sal_vi(ui__e.cs, node)]]; const __r6 = ui__is_rtl(__ref7); ui__e.cs[__sal_vi(ui__e.cs, node)] = __ref7[0]; return __r6; })();
     let top = ui__popup_top();
@@ -349012,7 +349263,7 @@ function ui__paint_inline_bgs(cv, f, ox, oy) {
 ui__paint_selection1719
 function ui__paint_selection(cv, node, f, ox, oy) {
     f = __salc_ui_2e__Run_1334302429(f);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (!c.focused || c.caret === c.anchor || ui__control_shows_placeholder(node) || !ui__is_text_input(node) || !f.has__para) {
         return;
     }
@@ -349039,7 +349290,7 @@ function ui__paint_selection(cv, node, f, ox, oy) {
 ui__paint_caret1526
 function ui__paint_caret(cv, node, f, ox, oy) {
     f = __salc_ui_2e__Run_1334302429(f);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (!c.focused || !ui__is_text_input(node) || !f.has__para) {
         return;
     }
@@ -349081,7 +349332,7 @@ function ui__paint_run(cv, ri) {
     let oy = f.y;
     let pushed = false;
     if (ctl) {
-        let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, f.owner)]);
+        let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, f.owner)]);
         ox -= c.text__scroll;
         if (ui__is_textarea(f.owner)) {
             oy -= c.text__scroll__y;
@@ -350268,7 +350519,7 @@ function ui__reveal_box(node, b0) {
                 pb.y += ui__e.inset__t;
                 pb.h -= ui__e.inset__t + ui__e.inset__b;
             }
-            let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, a)]);
+            let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, a)]);
             let nx = c.scroll__x;
             let ny = c.scroll__y;
             if (b.y < pb.y) {
@@ -350754,11 +351005,11 @@ function ui__cursor_for(node) {
     return 0;
 }
 16
-ui__pointer_move1701
+ui__pointer_move1723
 function ui__pointer_move(x, y) {
     ui__e.mx = x;
     ui__e.my = y;
-    if (ui__dd_drag(x, y)) {
+    if (ui__dd_drag(x, y) || ui__map_drag(x, y)) {
         return;
     }
     if (ui__e.capture >= 0 && ui__e.drag__sel && ui__is_text_input(ui__e.capture)) {
@@ -350848,7 +351099,7 @@ function ui__range_set(node, x0) {
     ui__sfree(nv);
 }
 16
-ui__pointer_down2915
+ui__pointer_down2947
 function ui__pointer_down(x, y, button, clicks, mods) {
     if (button === 3 || button === 4) {
         if (ui__history(button === 3 ? (-1) : 1)) {
@@ -350885,6 +351136,7 @@ function ui__pointer_down(x, y, button, clicks, mods) {
     ui__set_active(t);
     if (button === 0) {
         ui__dd_press(t, x, y);
+        ui__map_press(t, x, y);
     }
     let ev = __salc_ui_2eEvent_1362215747(ui__make_event("mousedown", t));
     ev.button = button;
@@ -350936,14 +351188,15 @@ function ui__pointer_down(x, y, button, clicks, mods) {
     }
 }
 14
-ui__pointer_up1146
+ui__pointer_up1214
 function ui__pointer_up(x, y, button, clicks, mods) {
     ui__e.mx = x;
     ui__e.my = y;
     if (button === 0 && ui__dd_release(x, y)) {
         return;
     }
-    let down = ui__e.capture;
+    let panned = button === 0 && ui__map_release();
+    let down = panned ? (-2) : ui__e.capture;
     ui__e.capture = (-1);
     ui__e.drag__sel = false;
     ui__set_active((-1));
@@ -350999,7 +351252,7 @@ function ui__click(t, mods, clicks) {
     ui__activate(t);
 }
 9
-ui__wheel789
+ui__wheel843
 function ui__wheel(dx0, dy0, line) {
     let dx = dx0;
     let dy = dy0;
@@ -351012,13 +351265,16 @@ function ui__wheel(dx0, dy0, line) {
     }
     let t = ui__hit(ui__e.mx, ui__e.my);
     ui__fire_ev(t, ui__make_event("wheel", t), true);
+    if (ui__map_wheel(t, dy)) {
+        return;
+    }
     let n = t;
     while (n >= 0) {
         if (ui__is_textarea(n) && ui__scroll_text(n, dx, dy)) {
             return;
         }
         if (ui__is_scroller(n)) {
-            let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
+            let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
             if (ui__set_scroll(n, c.scroll__x + dx, c.scroll__y + dy)) {
                 ui__fire(n, "scroll", false);
                 return;
@@ -351132,7 +351388,7 @@ function ui__page_scroll(dy) {
 17
 ui__wheel_at_root215
 function ui__wheel_at_root(dy) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, 0)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, 0)]);
     if (ui__set_scroll(0, c.scroll__x, c.scroll__y + dy)) {
         ui__fire(0, "scroll", false);
     }
@@ -351179,7 +351435,7 @@ function ui__key_down(k, mods, text) {
         (() => { const __ref = [opts]; const __r = ui__option_nodes(p, __ref); opts = __ref[0]; return __r; })();
         let n = __sal_len(opts);
         opts, undefined;
-        let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, p)]);
+        let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, p)]);
         if (k === 63) {
             let cc = ui__e.ctl[p];
             __sal_obj(cc).anchor = math_MinI(__sal_o32(n - 1, 1), __sal_o32(c.anchor + 1));
@@ -351346,7 +351602,7 @@ function ui__type_into(f, clean) {
 ui__edit_key5541
 function ui__edit_key(f, k, ctrl, shift) {
     let v = ui__control_value(f);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, f)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, f)]);
     let readonly = ui__has_attr(ui__e.dom, f, "readonly") || ui__is_disabled(f);
     let caret = c.caret;
     let anchor = c.anchor;
@@ -351712,7 +351968,7 @@ function ui__update_ime() {
         return;
     }
     let f = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
     let r = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(f.para, f.lay, { offset: ui__display_offset(ui__e.focus, c.caret), upstream: false, line: 0 }));
     window_Window_SetImeRect(ui__e.win, f.x + r.x - c.text__scroll, f.y + r.y - c.text__scroll__y, 1, r.height);
 }
@@ -352691,7 +352947,7 @@ function ui__reveal_caret(f) {
     let ri = ui__ctl_run(f);
     if (ui__is_textarea(f) && ri >= 0 && ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay && !ui__control_shows_placeholder(f)) {
         let r = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
-        let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, f)]);
+        let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, f)]);
         let cr = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(r.para, r.lay, { offset: ui__display_offset(f, c.caret), upstream: false, line: 0 }));
         b.x = r.x + cr.x - c.text__scroll;
         b.y = r.y + cr.y - c.text__scroll__y - 6;
@@ -353398,7 +353654,7 @@ function ui__apply_scrolls() {
         if (n >= __sal_len(ui__e.ctl) || n >= __sal_len(ui__e.fid) || ui__e.fid[__sal_vi(ui__e.fid, n)] < 0) {
             continue;
         }
-        let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
+        let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
         if (c.scroll__x !== 0 || c.scroll__y !== 0) {
             let id = ui__e.fid[__sal_vi(ui__e.fid, n)];
             let mx = math_Max(0, flow_Tree_ContentW(ui__e.tree, id) - flow_Tree_W(ui__e.tree, id));
@@ -353759,7 +354015,7 @@ function ui__set_scroll(node, x, y) {
     (() => { const __ref = [mx]; const __ref2 = [my]; const __r = ui__scroll_max(node, __ref, __ref2); mx = __ref[0]; my = __ref2[0]; return __r; })();
     let nx = math_Max(0, math_Min(mx, x));
     let ny = math_Max(0, math_Min(my, y));
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (nx === c.scroll__x && ny === c.scroll__y) {
         return false;
     }
@@ -353775,6 +354031,211 @@ ui__paint_rect116
 function ui__paint_rect(b) {
     b = __salc_ui_2e__Box_565749729(b);
     return paint_RectOf(b.x, b.y, b.w, b.h);
+}
+11
+ui__map_sig257
+function ui__map_sig(map) {
+    let h = 1n;
+    h = ui__hstr(ui__hstr(h, ui__attr(ui__e.dom, map, "data-lat")), "|");
+    h = ui__hstr(ui__hstr(h, ui__attr(ui__e.dom, map, "data-lon")), "|");
+    return ui__hstr(h, ui__attr(ui__e.dom, map, "data-zoom"));
+}
+12
+ui__map_view634
+function ui__map_view(map, lat, lon, zoom) {
+    if (map < __sal_len(ui__e.ctl)) {
+        let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, map)]);
+        if ((c.map__sig !== 0n) && (__sal_av(c.map__sig) === __sal_av(ui__map_sig(map)))) {
+            lat[0] = c.map__lat;
+            lon[0] = c.map__lon;
+            zoom[0] = c.map__zoom;
+            return;
+        }
+    }
+    lat[0] = ui__attr_f(map, "data-lat", 0);
+    lon[0] = ui__attr_f(map, "data-lon", 0);
+    zoom[0] = Math.min(Math.max(Math.trunc(math_Round(math_Max(0, math_Min(19, ui__attr_f(map, "data-zoom", 2))))) || 0, -2147483648), 2147483647);
+}
+13
+ui__map_world72
+function ui__map_world(zoom) {
+    return 256 * pow(2, Number(zoom));
+}
+11
+ui__map_set661
+function ui__map_set(map, lat, lon, zoom) {
+    if (map >= __sal_len(ui__e.ctl)) {
+        return;
+    }
+    let c = ui__e.ctl[map];
+    __sal_obj(c).map__sig = ui__map_sig(map);
+    __sal_obj(c).map__lat = lat;
+    __sal_obj(c).map__lon = lon;
+    __sal_obj(c).map__zoom = zoom;
+    let i = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, map)].kids;
+    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+        let k = __sal_vget(i, i2);
+        if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, k)].kind === "map marker") {
+            ui__restyle_tree(k);
+        }
+    }
+    ui__sync_restyled();
+    ui__e.dirty__layout = true;
+    ui__damage_node(map);
+}
+12
+ui__map_move638
+function ui__map_move(map, dx, dy) {
+    let lat = 0;
+    let lon = 0;
+    let zoom = 0;
+    (() => { const __ref = [lat]; const __ref2 = [lon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); lat = __ref[0]; lon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    let world = ui__map_world(zoom);
+    let x = ui__map_x(lon, world) + dx;
+    x -= floor(x / world) * world;
+    let y = math_Max(0, math_Min(world, ui__map_y(lat, world) + dy));
+    let n = math_PI * (1 - 2 * y / world);
+    let north = atan((exp(n) - exp(-n)) / 2) * 180 / math_PI;
+    ui__map_set(map, north, x / world * 360 - 180, zoom);
+}
+15
+ui__map_zoom_to419
+function ui__map_zoom_to(map, level) {
+    let lat = 0;
+    let lon = 0;
+    let zoom = 0;
+    (() => { const __ref = [lat]; const __ref2 = [lon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); lat = __ref[0]; lon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    let want = math_MaxI(0, math_MinI(19, level));
+    if (want !== zoom) {
+        ui__map_set(map, lat, lon, want);
+    }
+}
+12
+ui__map_zoom302
+function ui__map_zoom(map) {
+    let lat = 0;
+    let lon = 0;
+    let zoom = 0;
+    (() => { const __ref = [lat]; const __ref2 = [lon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); lat = __ref[0]; lon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    return zoom;
+}
+10
+ui__map_at305
+function ui__map_at(node) {
+    let n = node;
+    while (n >= 0 && n < __sal_len(ui__e.dom.nodes)) {
+        if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].kind === "map view") {
+            return n;
+        }
+        n = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].parent;
+    }
+    return (-1);
+}
+19
+ui__map_drag_target515
+function ui__map_drag_target(node) {
+    let n = node;
+    while (n >= 0 && n < __sal_len(ui__e.dom.nodes)) {
+        if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].kind === "map view") {
+            return n;
+        }
+        if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].kind === "map marker" || ui__is_control(n) || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].k === ui__K_BUTTON) {
+            break;
+        }
+        n = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].parent;
+    }
+    return (-1);
+}
+13
+ui__map_press151
+function ui__map_press(node, x, y) {
+    ui__mpan = ui__map_drag_target(node) >= 0;
+    ui__mpanned = false;
+    ui__mpan_x = x;
+    ui__mpan_y = y;
+}
+12
+ui__map_drag439
+function ui__map_drag(x, y) {
+    if (!ui__mpan) {
+        return false;
+    }
+    let map = ui__map_drag_target(ui__e.capture);
+    if (map < 0) {
+        return false;
+    }
+    let dx = ui__mpan_x - x;
+    let dy = ui__mpan_y - y;
+    if (!ui__mpanned && fabs(dx) + fabs(dy) <= ui__MAP_SLOP) {
+        return false;
+    }
+    ui__mpanned = true;
+    ui__mpan_x = x;
+    ui__mpan_y = y;
+    ui__map_move(map, dx, dy);
+    return true;
+}
+15
+ui__map_release137
+function ui__map_release() {
+    let moved = ui__mpan && ui__mpanned;
+    ui__mpan = false;
+    ui__mpanned = false;
+    return moved;
+}
+13
+ui__map_wheel320
+function ui__map_wheel(node, dy) {
+    let map = ui__map_at(node);
+    if (map < 0) {
+        return false;
+    }
+    ui__mwheel += dy;
+    if (fabs(ui__mwheel) >= ui__MAP_WHEEL) {
+        ui__map_zoom_to(map, __sal_o32(ui__map_zoom(map) + (ui__mwheel < 0 ? 1 : (-1))));
+        ui__mwheel = 0;
+    }
+    return true;
+}
+19
+ui__map_pinch_start124
+function ui__map_pinch_start(node) {
+    let map = ui__map_at(node);
+    ui__mpinch = map < 0 ? (-1) : ui__map_zoom(map);
+}
+13
+ui__map_pinch290
+function ui__map_pinch(node, scale) {
+    let map = ui__map_at(node);
+    if (map < 0 || ui__mpinch < 0 || scale <= 0) {
+        return;
+    }
+    ui__map_zoom_to(map, __sal_o32(ui__mpinch + Math.min(Math.max(Math.trunc(math_Round(log(scale) / log(2))) || 0, -2147483648), 2147483647)));
+}
+21
+ui__paint_attribution1645
+function ui__paint_attribution(cv, map) {
+    let text = ui__attr(ui__e.dom, map, "data-attribution");
+    if (__sal_len(text) === 0) {
+        return;
+    }
+    let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
+    let k = ui__e.scale;
+    let spans = [];
+    let span = __salc_typeset_2eTextSpan_1903362178(ui__span_for(map, text));
+    span.size = 11 * k;
+    spans.push(span);
+    let p = __salc_typeset_2eParagraph_2034133872((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "" }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let l = __salc_typeset_2eTextLayout_283175278((() => { const __ref2 = [p]; const __ref3 = [ui__fc]; const __r2 = typeset_LayoutParagraph(__ref2, __ref3, 0); p = __ref2[0]; ui__fc = __ref3[0]; return __r2; })());
+    let w = l.width + 12 * k;
+    let h = l.height + 2 * k;
+    let x = (b.x + b.w) * k - w;
+    let y = (b.y + b.h) * k - h;
+    (() => { const __a2 = { x: x, y: y, width: w, height: h }; const __a3 = { r: 255, g: 255, b: 255, a: 204 }; const __r3 = ui__px_fill_rect(cv, __a2, __a3); return __r3; })();
+    (() => { const __a4 = l; const __a5 = x + 6 * k; const __a6 = y + 1 * k; const __a7 = ui__grey(17); const __r4 = ui__draw_layout(cv, __a4, __a5, __a6, __a7); return __r4; })();
+    (() => { const __ref4 = [l]; const __r5 = typeset_FreeLayout(__ref4); l = __ref4[0]; return __r5; })();
+    (() => { const __ref5 = [p]; const __r6 = typeset_FreeParagraph(__ref5); p = __ref5[0]; return __r6; })();
+    spans, undefined;
 }
 15
 __salz___Player217
@@ -355486,15 +355947,18 @@ function ui__map_y(lat, world) {
     return (1 - log(tan(r) + 1 / cos(r)) / math_PI) / 2 * world;
 }
 14
-ui__map_offset484
+ui__map_offset606
 function ui__map_offset(node, map, dx, dy) {
-    let zoom = math_Max(0, math_Min(19, math_Round(ui__attr_f(map, "data-zoom", 2))));
-    let world = 256 * pow(2, zoom);
+    let mlat = 0;
+    let mlon = 0;
+    let zoom = 0;
+    (() => { const __ref = [mlat]; const __ref2 = [mlon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); mlat = __ref[0]; mlon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    let world = ui__map_world(zoom);
     let lat = ui__attr_f(node, "data-lat", 0);
     let lon = ui__attr_f(node, "data-lon", 0);
-    dx[0] = ui__map_x(lon, world) - ui__map_x(ui__attr_f(map, "data-lon", 0), world);
+    dx[0] = ui__map_x(lon, world) - ui__map_x(mlon, world);
     dx[0] -= math_Round(dx[0] / world) * world;
-    dy[0] = ui__map_y(lat, world) - ui__map_y(ui__attr_f(map, "data-lat", 0), world);
+    dy[0] = ui__map_y(lat, world) - ui__map_y(mlat, world);
 }
 13
 ui__map_color552
@@ -355507,12 +355971,16 @@ function ui__map_color(node, name, dflt) {
     return ui__ucol(c, { r: 0, g: 0, b: 0, a: 255 });
 }
 12
-ui__map_path1924
+ui__map_path2132
 function ui__map_path(node, map, world, out) {
     let parts = str_Split(ui__attr(ui__e.dom, node, "data-points"), ";");
     let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
-    let cx = ui__map_x(ui__attr_f(map, "data-lon", 0), world);
-    let cy = ui__map_y(ui__attr_f(map, "data-lat", 0), world);
+    let mlat = 0;
+    let mlon = 0;
+    let zoom = 0;
+    (() => { const __ref = [mlat]; const __ref2 = [mlon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); mlat = __ref[0]; mlon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    let cx = ui__map_x(mlon, world);
+    let cy = ui__map_y(mlat, world);
     let count = 0;
     let prev = 0;
     for (let i = 0; i < __sal_len(parts); i = ((i + 1) | 0)) {
@@ -355549,15 +356017,19 @@ function ui__map_path(node, map, world, out) {
     return __retv71;
 }
 13
-ui__map_tiles2369
+ui__map_tiles2580
 function ui__map_tiles(cv, map, zoom, world) {
     let source = ui__attr(ui__e.dom, map, "data-tiles");
     if (__sal_len(source) === 0 || source.startsWith("http:") || source.startsWith("https:")) {
         return;
     }
     let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
-    let left = ui__map_x(ui__attr_f(map, "data-lon", 0), world) - b.w / 2;
-    let top = ui__map_y(ui__attr_f(map, "data-lat", 0), world) - b.h / 2;
+    let mlat = 0;
+    let mlon = 0;
+    let shown = 0;
+    (() => { const __ref = [mlat]; const __ref2 = [mlon]; const __ref3 = [shown]; const __r = ui__map_view(map, __ref, __ref2, __ref3); mlat = __ref[0]; mlon = __ref2[0]; shown = __ref3[0]; return __r; })();
+    let left = ui__map_x(mlon, world) - b.w / 2;
+    let top = ui__map_y(mlat, world) - b.h / 2;
     let count = ((1 << zoom) | 0);
     let first_x = Math.min(Math.max(Math.trunc(floor(left / 256)) || 0, -2147483648), 2147483647);
     let last_x = Math.min(Math.max(Math.trunc(floor((left + b.w) / 256)) || 0, -2147483648), 2147483647);
@@ -355593,12 +356065,15 @@ function ui__map_tiles(cv, map, zoom, world) {
     ui__sfree(z);
 }
 13
-ui__paint_map1742
+ui__paint_map1887
 function ui__paint_map(cv, map) {
     let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, map)]);
-    let zoom = Math.min(Math.max(Math.trunc(math_Max(0, math_Min(19, math_Round(ui__attr_f(map, "data-zoom", 2))))) || 0, -2147483648), 2147483647);
-    let world = 256 * pow(2, Number(zoom));
-    (() => { const __a = ui__rect(b.x, b.y, b.w, b.h); const __r = ui__px_push_clip(cv, __a); return __r; })();
+    let mlat = 0;
+    let mlon = 0;
+    let zoom = 0;
+    (() => { const __ref = [mlat]; const __ref2 = [mlon]; const __ref3 = [zoom]; const __r = ui__map_view(map, __ref, __ref2, __ref3); mlat = __ref[0]; mlon = __ref2[0]; zoom = __ref3[0]; return __r; })();
+    let world = ui__map_world(zoom);
+    (() => { const __a = ui__rect(b.x, b.y, b.w, b.h); const __r2 = ui__px_push_clip(cv, __a); return __r2; })();
     ui__map_tiles(cv, map, zoom, world);
     let i = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, map)].kids;
     for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
@@ -355609,17 +356084,18 @@ function ui__paint_map(cv, map) {
             continue;
         }
         let path = { verbs: [], points: [] };
-        if ((() => { const __ref = [path]; const __r3 = ui__map_path(k, map, world, __ref); path = __ref[0]; return __r3; })() >= 2) {
+        if ((() => { const __ref4 = [path]; const __r4 = ui__map_path(k, map, world, __ref4); path = __ref4[0]; return __r4; })() >= 2) {
             if (area) {
                 paint_Path_Close(path);
-                (() => { const __a2 = path; const __a3 = 0; const __a4 = ui__map_color(k, "data-fill", "rgba(37,99,235,.25)"); const __r4 = ui__px_fill_path(cv, __a2, __a3, __a4); return __r4; })();
+                (() => { const __a2 = path; const __a3 = 0; const __a4 = ui__map_color(k, "data-fill", "rgba(37,99,235,.25)"); const __r5 = ui__px_fill_path(cv, __a2, __a3, __a4); return __r5; })();
             }
             let stroke = { width: math_Max(0, ui__attr_f(k, "data-stroke-width", 4)) * ui__e.scale, cap: 1, join: 1, miter__limit: 4, dash: 0, gap: 0, dash__offset: 0 };
-            (() => { const __a5 = path; const __a6 = stroke; const __a7 = ui__map_color(k, "data-stroke", "#2563eb"); const __r5 = ui__px_stroke_path(cv, __a5, __a6, __a7); return __r5; })();
+            (() => { const __a5 = path; const __a6 = stroke; const __a7 = ui__map_color(k, "data-stroke", "#2563eb"); const __r6 = ui__px_stroke_path(cv, __a5, __a6, __a7); return __r6; })();
         }
         path.verbs, undefined;
         path.points, undefined;
     }
+    ui__paint_attribution(cv, map);
     ui__px_pop_clip(cv);
 }
 14
@@ -356237,9 +356713,9 @@ function ui__play_pending() {
     return false;
 }
 11
-ui__new_ctl463
+ui__new_ctl517
 function ui__new_ctl() {
-    let c = { uid: ui__uid_next, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0 };
+    let c = { uid: ui__uid_next, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0, map__sig: 0n, map__lat: 0, map__lon: 0, map__zoom: 0 };
     ui__uid_next = __sal_o32(ui__uid_next + 1);
     c.undo = [];
     return c;
@@ -356283,7 +356759,7 @@ ui__carry1328
 function ui__carry(od, oc, o, nd, nc, n) {
     od = __salc_ui_2e__Dom_494499104(od);
     nd = __salc_ui_2e__Dom_494499104(nd);
-    let c = __salc_ui_2e__Ctl_845789410(oc[__sal_vi(oc, o)]);
+    let c = __salc_ui_2e__Ctl_665263286(oc[__sal_vi(oc, o)]);
     let k = nd.nodes[__sal_vi(nd.nodes, n)].k;
     if (k === ui__K_INPUT || k === ui__K_TEXTAREA || k === ui__K_SELECT) {
         let ov = k === ui__K_TEXTAREA ? ui__text_of(od, o) : str_Clone(ui__attr(od, o, "value"));
@@ -356407,13 +356883,13 @@ function ui__remap(old_node, oc, nc) {
     return (-1);
 }
 12
-ui__load_dom2199
+ui__load_dom2253
 function ui__load_dom(nd0) {
     nd0 = __salc_ui_2e__Dom_494499104(nd0);
     let nd = __salc_ui_2e__Dom_494499104(nd0);
     let nc = [];
     for (let i = 0, count = __sal_len(nd.nodes); i < count; i++) {
-        nc.push({ uid: 0, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0 });
+        nc.push({ uid: 0, hovered: false, focused: false, focus__visible: false, pressed: false, scroll__x: 0, scroll__y: 0, has__value: false, value: "", value__attr: "", has__checked: false, checked: false, caret: 0, anchor: 0, preedit: "", open: false, has__open: false, selected: (-1), undo: [], text__scroll: 0, text__scroll__y: 0, states: 0, map__sig: 0n, map__lat: 0, map__lon: 0, map__zoom: 0 });
     }
     if (ui__e.ready) {
         (() => { const __ref = [nc]; const __r = ui__rec_match(ui__e.dom, ui__e.ctl, 0, nd, __ref, 0); nc = __ref[0]; return __r; })();
@@ -359806,7 +360282,7 @@ function ui__script_line(line0) {
         }
         if ((__swsubj84 === ("sel"))) {
             if (ui__e.focus >= 0) {
-                let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
+                let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
                 __sal_out(["sel", c.anchor, c.caret, "scroll", __sal_fmtf(math_Round(c.text__scroll)), __sal_fmtf(math_Round(c.text__scroll__y)), "pre", c.preedit].join(" "), true, false);
             } else {
                 __sal_out("sel none", true, false);
@@ -360105,7 +360581,7 @@ function ui__sh_valid() {
 12
 ui__sh_range200
 function ui__sh_range(a, b) {
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, ui__sh_node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, ui__sh_node)]);
     a[0] = math_MinI(c.anchor, c.caret);
     b[0] = math_MaxI(c.anchor, c.caret);
 }
@@ -360135,7 +360611,7 @@ function ui__sh_point(node, off, x, y, h) {
         return false;
     }
     let f = __salc_ui_2e__Run_1334302429(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
-    let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
+    let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let r = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(f.para, f.lay, { offset: ui__display_offset(node, off), upstream: false, line: 0 }));
     x[0] = f.x + r.x - c.text__scroll;
     y[0] = f.y + r.y - c.text__scroll__y;
@@ -361562,7 +362038,7 @@ function ui_ClearTimeout(id) {
     clearTimeout(__sal_hn(id));
 }
 15
-ui__touch_reset310
+ui__touch_reset332
 function ui__touch_reset() {
     ui__tid = (-1);
     ui__tdrag = false;
@@ -361577,6 +362053,7 @@ function ui__touch_reset() {
     ui__sh_tap = false;
     ui__sh_btn = (-1);
     ui__sh_drag = 0;
+    ui__mpan = false;
 }
 14
 ui__pinch_dist128
@@ -361595,7 +362072,7 @@ function ui__pinch_fire(kind) {
     ui__fire_ev(ui__pnode, ev, true);
 }
 15
-ui__pinch_start456
+ui__pinch_start514
 function ui__pinch_start(ev) {
     ev = __salc_window_2eEvent_570611292(ev);
     ui__tid2 = ev.pointer;
@@ -361612,9 +362089,11 @@ function ui__pinch_start(ev) {
     ui__set_active((-1));
     ui__touch_release_hover();
     ui__pnode = ui__hit((ui__tx + ui__t2x) / 2, (ui__ty + ui__t2y) / 2);
+    ui__mpan = false;
+    ui__map_pinch_start(ui__pnode);
 }
 14
-ui__pinch_move401
+ui__pinch_move438
 function ui__pinch_move(ev) {
     ev = __salc_window_2eEvent_570611292(ev);
     if (ev.pointer === ui__tid) {
@@ -361630,6 +362109,7 @@ function ui__pinch_move(ev) {
     let s = ui__pinch_dist() / ui__pd0;
     if (s !== ui__pscale) {
         ui__pscale = s;
+        ui__map_pinch(ui__pnode, s);
         ui__pinch_fire("pinch");
     }
 }
@@ -361642,18 +362122,23 @@ function ui__pinch_end() {
     ui__touch_reset();
 }
 16
-ui__touch_scroll688
+ui__touch_scroll808
 function ui__touch_scroll(dx, dy) {
     if (ui__e.popup >= 0 && ui__popup_hit(ui__tx0, ui__ty0) >= 0) {
         return ui__popup_scroll(dy);
     }
     let n = ui__hit(ui__tx0, ui__ty0);
+    let map = ui__map_drag_target(n);
+    if (map >= 0) {
+        ui__map_move(map, dx, dy);
+        return true;
+    }
     while (n >= 0) {
         if (ui__is_textarea(n) && ui__scroll_text(n, dx, dy)) {
             return true;
         }
         if (ui__is_scroller(n)) {
-            let c = __salc_ui_2e__Ctl_845789410(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
+            let c = __salc_ui_2e__Ctl_665263286(ui__e.ctl[__sal_vi(ui__e.ctl, n)]);
             if (ui__set_scroll(n, c.scroll__x + dx, c.scroll__y + dy)) {
                 ui__fire(n, "scroll", false);
                 return true;
@@ -363562,9 +364047,9 @@ function __salc_image_2eImage_953159192(o) {
     return { width: o.width, height: o.height, pixels: o.pixels };
 }
 27
-__salc_ui_2e__Ctl_845789410545
-function __salc_ui_2e__Ctl_845789410(o) {
-    return { uid: o.uid, hovered: o.hovered, focused: o.focused, focus__visible: o.focus__visible, pressed: o.pressed, scroll__x: o.scroll__x, scroll__y: o.scroll__y, has__value: o.has__value, value: o.value, value__attr: o.value__attr, has__checked: o.has__checked, checked: o.checked, caret: o.caret, anchor: o.anchor, preedit: o.preedit, open: o.open, has__open: o.has__open, selected: o.selected, undo: o.undo, text__scroll: o.text__scroll, text__scroll__y: o.text__scroll__y, states: o.states };
+__salc_ui_2e__Ctl_665263286635
+function __salc_ui_2e__Ctl_665263286(o) {
+    return { uid: o.uid, hovered: o.hovered, focused: o.focused, focus__visible: o.focus__visible, pressed: o.pressed, scroll__x: o.scroll__x, scroll__y: o.scroll__y, has__value: o.has__value, value: o.value, value__attr: o.value__attr, has__checked: o.has__checked, checked: o.checked, caret: o.caret, anchor: o.anchor, preedit: o.preedit, open: o.open, has__open: o.has__open, selected: o.selected, undo: o.undo, text__scroll: o.text__scroll, text__scroll__y: o.text__scroll__y, states: o.states, map__sig: o.map__sig, map__lat: o.map__lat, map__lon: o.map__lon, map__zoom: o.map__zoom };
 }
 42
 __salc_typeset_2eParagraphStyle_1360698231240
@@ -479989,6 +480474,1157 @@ path_HasMeta73
 function path_HasMeta(pattern) {
     return filepath_HasMeta(pattern);
 }
+@en "js"
+@fa "جاوااسکریپت"
+package js
+const _HOST := `
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const util = require("util");
+const url = require("url");
+const { createRequire } = require("module");
+
+const objects = [null];
+const ids = new Map();
+const freed = [];
+const loaded = new Map();
+let inbuf = Buffer.alloc(0);
+let depth = 0;
+let waiting = null;
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+function pause() { Atomics.wait(sleeper, 0, 0, 1); }
+
+function readLine() {
+  for (;;) {
+    const nl = inbuf.indexOf(10);
+    if (nl >= 0) {
+      const line = inbuf.toString("utf8", 0, nl);
+      inbuf = inbuf.subarray(nl + 1);
+      return line;
+    }
+    const chunk = Buffer.alloc(65536);
+    let n = 0;
+    try {
+      n = fs.readSync(0, chunk, 0, chunk.length, null);
+    } catch (e) {
+      if (e.code === "EAGAIN") { pause(); continue; }
+      if (e.code !== "EOF") throw e;
+    }
+    if (n === 0) return null;
+    inbuf = Buffer.concat([inbuf, chunk.subarray(0, n)]);
+  }
+}
+
+function send(text) {
+  const data = Buffer.from("\u0001" + text + "\n", "utf8");
+  let off = 0;
+  while (off < data.length) {
+    try {
+      off += fs.writeSync(1, data, off, data.length - off);
+    } catch (e) {
+      if (e.code !== "EAGAIN") throw e;
+      pause();
+    }
+  }
+}
+
+function hold(v) {
+  let id = ids.get(v);
+  if (id === undefined) {
+    id = freed.length ? freed.pop() : objects.length;
+    objects[id] = v;
+    ids.set(v, id);
+  }
+  return id;
+}
+
+function encode(v) {
+  switch (typeof v) {
+    case "undefined": return "u";
+    case "boolean": return v ? "t" : "f";
+    case "number": return "d" + (Object.is(v, -0) ? "-0" : String(v));
+    case "bigint": return "b" + v.toString();
+    case "string": return "s" + JSON.stringify(v);
+    case "function": return "F" + hold(v);
+    default: return v === null ? "n" : "h" + hold(v);
+  }
+}
+
+function decode(x) {
+  if (x === null || typeof x !== "object") return x;
+  if (x.h !== undefined) return objects[x.h];
+  if (x.u !== undefined) return undefined;
+  if (x.d !== undefined) return Number(x.d);
+  if (x.b !== undefined) return BigInt(x.b);
+  return proxy(x.f);
+}
+
+const proxies = new Map();
+
+function proxy(fid) {
+  let p = proxies.get(fid);
+  if (p) return p;
+  p = function (...args) {
+    send("c" + fid + " " + args.length);
+    for (const a of args) send(encode(a));
+    depth++;
+    try {
+      for (;;) {
+        const line = readLine();
+        if (line === null) process.exit(0);
+        const req = JSON.parse(line);
+        if (req[0] === "ret") return decode(req[1]);
+        try {
+          const r = run(req);
+          if (r instanceof Pending) reply(new Error("cannot wait inside a callback that JavaScript is calling"));
+          else answer(r);
+        } catch (e) {
+          reply(e);
+        }
+      }
+    } finally {
+      depth--;
+    }
+  };
+  proxies.set(fid, p);
+  return p;
+}
+
+function isNamespace(o) {
+  return o !== null && typeof o === "object" && Object.prototype.toString.call(o) === "[object Module]";
+}
+
+function member(o, k) {
+  if (isNamespace(o) && !(k in o) && o.default !== undefined && o.default !== null) return o.default[k];
+  return o[k];
+}
+
+function callable(f) {
+  return isNamespace(f) && typeof f.default === "function" ? f.default : f;
+}
+
+function load(name, dir) {
+  const key = dir + "\u0000" + name;
+  if (loaded.has(key)) return loaded.get(key);
+  const roots = [];
+  if (process.env.SALAM_NODE_ROOT) roots.push(process.env.SALAM_NODE_ROOT);
+  roots.push(process.cwd());
+  if (dir) roots.push(dir);
+  if (process.env.SALAM_NODE_EXE_DIR) roots.push(process.env.SALAM_NODE_EXE_DIR);
+  let missing = null;
+  for (const root of roots) {
+    const req = createRequire(path.join(path.resolve(root), "salam-entry.js"));
+    let found = null;
+    try {
+      found = req.resolve(name);
+    } catch (e) {
+      missing = e;
+      if (e.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") continue;
+    }
+    if (found !== null) {
+      try {
+        const m = req(name);
+        loaded.set(key, m);
+        return m;
+      } catch (e) {
+        if (e.code !== "ERR_REQUIRE_ESM" && e.code !== "ERR_REQUIRE_ASYNC_MODULE") throw e;
+      }
+    }
+    return new Pending(import(found !== null ? url.pathToFileURL(found).href : esmEntry(root, name)).then((m) => {
+      loaded.set(key, m);
+      return m;
+    }));
+  }
+  throw new Error("npm package '" + name + "' is not installed (run: salam add npm:" + name + ")" +
+    (missing && missing.code !== "MODULE_NOT_FOUND" ? ": " + missing.message : ""));
+}
+
+function esmEntry(root, name) {
+  const parts = name.split("/");
+  const scoped = name.startsWith("@") ? 2 : 1;
+  const base = parts.slice(0, scoped).join("/");
+  const sub = "./" + parts.slice(scoped).join("/");
+  let dir = path.resolve(root);
+  for (;;) {
+    const pkg = path.join(dir, "node_modules", base);
+    const manifest = path.join(pkg, "package.json");
+    if (fs.existsSync(manifest)) {
+      const json = JSON.parse(fs.readFileSync(manifest, "utf8"));
+      let e = json.exports;
+      let star = null;
+      const key = sub === "./" ? "." : sub;
+      if (e && typeof e === "object" && Object.keys(e)[0].startsWith(".")) {
+        if (key in e) e = e[key];
+        else {
+          const best = Object.keys(e).filter((k) => {
+            const at = k.indexOf("*");
+            return at >= 0 && key.length >= k.length && key.startsWith(k.slice(0, at)) && key.endsWith(k.slice(at + 1));
+          }).sort((a, b) => b.indexOf("*") - a.indexOf("*"))[0];
+          if (best) star = key.slice(best.indexOf("*"), key.length - (best.length - best.indexOf("*") - 1));
+          e = best ? e[best] : undefined;
+        }
+      } else if (key !== ".") e = null;
+      while (e && typeof e === "object") e = Array.isArray(e) ? e[0] : e.node || e.import || e.default;
+      const rel = typeof e === "string" ? (star === null ? e : e.split("*").join(star)) : key === "." ? json.module || json.main || "index.js" : key;
+      return url.pathToFileURL(path.join(pkg, rel)).href;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return name;
+    dir = up;
+  }
+}
+
+class Pending {
+  constructor(promise) { this.promise = promise; }
+}
+
+function run(req) {
+  const op = req[0];
+  switch (op) {
+    case "require": return load(req[1], req[2]);
+    case "global": return globalThis[req[1]];
+    case "get": return member(decode(req[1]), req[2]);
+    case "set": decode(req[1])[req[2]] = decode(req[3]); return undefined;
+    case "call": {
+      const t = decode(req[1]);
+      if (t === null || t === undefined) throw new TypeError("cannot call '" + req[2] + "' on " + t);
+      const f = callable(member(t, req[2]));
+      if (typeof f !== "function") throw new TypeError("'" + req[2] + "' is not a function");
+      return Reflect.apply(f, isNamespace(t) && !(req[2] in t) ? t.default : t, req[3].map(decode));
+    }
+    case "invoke": {
+      const f = callable(decode(req[1]));
+      if (typeof f !== "function") throw new TypeError("value is not a function");
+      return Reflect.apply(f, undefined, req[2].map(decode));
+    }
+    case "new": return Reflect.construct(callable(decode(req[1])), req[2].map(decode));
+    case "object": return {};
+    case "array": return req[1].map(decode);
+    case "parse": return JSON.parse(req[1]);
+    case "json": return JSON.stringify(decode(req[1]));
+    case "str": return String(decode(req[1]));
+    case "show": return util.inspect(decode(req[1]), { breakLength: Infinity, depth: 4 });
+    case "typeof": return typeof decode(req[1]);
+    case "keys": return Object.keys(decode(req[1]));
+    case "release": {
+      const id = req[1];
+      if (objects[id] !== undefined && objects[id] !== null) {
+        ids.delete(objects[id]);
+        objects[id] = null;
+        freed.push(id);
+      }
+      return undefined;
+    }
+    case "await": return new Pending(Promise.resolve(decode(req[1])));
+    case "sleep": return new Pending(new Promise((done) => setTimeout(done, req[1])));
+    case "run": return new Pending(new Promise((done) => { waiting = done; }));
+    case "num": return Number(decode(req[1]));
+    case "stop":
+      if (waiting) {
+        waiting();
+        waiting = null;
+      }
+      return undefined;
+    default: throw new Error("unknown request " + op);
+  }
+}
+
+function reply(error) {
+  const message = error && error.message !== undefined ? String(error.message) : String(error);
+  send("e" + JSON.stringify(message));
+}
+
+function answer(value) {
+  send(encode(value));
+}
+
+let unsettled = null;
+process.on("beforeExit", () => {
+  if (waiting) {
+    const done = waiting;
+    waiting = null;
+    done();
+  } else if (unsettled) unsettled(new Error("the promise can never settle: nothing is left to run"));
+});
+process.on("uncaughtException", (e) => process.stderr.write("uncaught JavaScript error: " + (e && e.stack || e) + "\n"));
+process.on("unhandledRejection", (e) => process.stderr.write("unhandled JavaScript rejection: " + (e && e.stack || e) + "\n"));
+
+async function serve() {
+  for (;;) {
+    const line = readLine();
+    if (line === null) break;
+    try {
+      let r = run(JSON.parse(line));
+      if (r instanceof Pending) {
+        const boxed = await new Promise((done, fail) => {
+          unsettled = fail;
+          r.promise.then((v) => done([v]), fail);
+        });
+        unsettled = null;
+        answer(boxed[0]);
+      } else {
+        answer(r);
+      }
+    } catch (e) {
+      unsettled = null;
+      reply(e);
+    }
+  }
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+serve();
+`
+@en "js"
+@fa "جاوااسکریپت"
+package js
+func _arg(args: Vector<Value>, index: int): Value:
+if index < args.Len(): ret args.Get(index) end
+ret Undefined()
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Vector<Value>): Value:
+mut out := EmptyArray()
+repeat value.Len() in i:
+_n := out.CallWith("push", [value.Get(i)])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Vector<str>): Value:
+mut out := EmptyArray()
+repeat value.Len() in i:
+_n := out.CallWith("push", [Of(value.Get(i))])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Vector<int>): Value:
+mut out := EmptyArray()
+repeat value.Len() in i:
+_n := out.CallWith("push", [Of(value.Get(i))])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Vector<f64>): Value:
+mut out := EmptyArray()
+repeat value.Len() in i:
+_n := out.CallWith("push", [Of(value.Get(i))])
+end
+ret out
+end
+@en "Fn0"
+@fa "تابع بی ورودی"
+pub func Fn0<R>(body: func () R): Value:
+ret Func((_args: Vector<Value>): ret Of(body()) end)
+end
+@en "Fn1"
+@fa "تابع یک ورودی"
+pub func Fn1<R>(body: func (Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0))) end)
+end
+@en "Fn2"
+@fa "تابع دو ورودی"
+pub func Fn2<R>(body: func (Value, Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1))) end)
+end
+@en "Fn3"
+@fa "تابع سه ورودی"
+pub func Fn3<R>(body: func (Value, Value, Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1), _arg(args, 2))) end)
+end
+@en "Pr0"
+@fa "روال بی ورودی"
+pub func Pr0(body: func ()): Value:
+ret Func(
+(_args: Vector<Value>):
+body()
+ret Undefined()
+end
+)
+end
+@en "Pr1"
+@fa "روال یک ورودی"
+pub func Pr1(body: func (Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0))
+ret Undefined()
+end
+)
+end
+@en "Pr2"
+@fa "روال دو ورودی"
+pub func Pr2(body: func (Value, Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0), _arg(args, 1))
+ret Undefined()
+end
+)
+end
+@en "Pr3"
+@fa "روال سه ورودی"
+pub func Pr3(body: func (Value, Value, Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0), _arg(args, 1), _arg(args, 2))
+ret Undefined()
+end
+)
+end
+@en "Fn4"
+@fa "تابع چهار ورودی"
+pub func Fn4<R>(body: func (Value, Value, Value, Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3))) end)
+end
+@en "Fn5"
+@fa "تابع پنج ورودی"
+pub func Fn5<R>(body: func (Value, Value, Value, Value, Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3), _arg(args, 4))) end)
+end
+@en "Fn6"
+@fa "تابع شش ورودی"
+pub func Fn6<R>(body: func (Value, Value, Value, Value, Value, Value) R): Value:
+ret Func((args: Vector<Value>): ret Of(body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3), _arg(args, 4), _arg(args, 5))) end)
+end
+@en "Pr4"
+@fa "روال چهار ورودی"
+pub func Pr4(body: func (Value, Value, Value, Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3))
+ret Undefined()
+end
+)
+end
+@en "Pr5"
+@fa "روال پنج ورودی"
+pub func Pr5(body: func (Value, Value, Value, Value, Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3), _arg(args, 4))
+ret Undefined()
+end
+)
+end
+@en "Pr6"
+@fa "روال شش ورودی"
+pub func Pr6(body: func (Value, Value, Value, Value, Value, Value)): Value:
+ret Func(
+(args: Vector<Value>):
+body(_arg(args, 0), _arg(args, 1), _arg(args, 2), _arg(args, 3), _arg(args, 4), _arg(args, 5))
+ret Undefined()
+end
+)
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Value[]): Value:
+mut out := EmptyArray()
+repeat value.len as int in i:
+_n := out.CallWith("push", [value[i]])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: str[]): Value:
+mut out := EmptyArray()
+repeat value.len as int in i:
+_n := out.CallWith("push", [Of(value[i])])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: int[]): Value:
+mut out := EmptyArray()
+repeat value.len as int in i:
+_n := out.CallWith("push", [Of(value[i])])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: f64[]): Value:
+mut out := EmptyArray()
+repeat value.len as int in i:
+_n := out.CallWith("push", [Of(value[i])])
+end
+ret out
+end
+@en "Of"
+@fa "از"
+pub func Of(value: bool[]): Value:
+mut out := EmptyArray()
+repeat value.len as int in i:
+_n := out.CallWith("push", [Of(value[i])])
+end
+ret out
+end
+package js
+if not defined(SALAM_JS):
+import conv
+import core
+import encoding.json
+import os
+import os.process
+import str
+const _UNDEFINED := 0
+const _NULL := 1
+const _BOOL := 2
+const _NUMBER := 3
+const _STRING := 4
+const _OBJECT := 5
+const _FUNCTION := 6
+const _BIGINT := 7
+const _CALLBACK := 8
+mut _host := process.Child {}
+mut _started := false
+mut _failed := false
+mut _message := ""
+mut _callbacks := Vector {} as Vector<func (Vector<Value>) Value>
+@en "Value"
+@fa "مقدار"
+pub struct Value:
+js_kind: int = 0
+js_num: f64 = 0.0
+js_text: str = ""
+js_id: i64 = 0
+pub func _wire(): str:
+if this.js_kind == _UNDEFINED: ret "{\"u\":1}" end
+if this.js_kind == _NULL: ret "null" end
+if this.js_kind == _BOOL: ret this.js_num != 0.0 ? "true" : "false" end
+if this.js_kind == _NUMBER: ret "{\"d\":\"" + this.js_text + "\"}" end
+if this.js_kind == _STRING: ret json.Str(this.js_text) end
+if this.js_kind == _BIGINT: ret "{\"b\":\"" + this.js_text + "\"}" end
+if this.js_kind == _CALLBACK: ret "{\"f\":" + str.FromInt(this.js_id as int) + "}" end
+ret "{\"h\":" + str.FromInt(this.js_id as int) + "}"
+end
+@en "Get"
+@fa "دریافت"
+pub func Get(name: str): Value:
+ret _must("[\"get\"," + this._wire() + "," + json.Str(name) + "]")
+end
+@en "SetAt"
+@fa "تنظیم خانه"
+pub func SetAt(index: int, value: Value):
+this.Set(str.FromInt(index), value)
+end
+@en "Show"
+@fa "نمایش"
+pub func Show(): str:
+if this.js_kind == _OBJECT or this.js_kind == _FUNCTION:
+ret _must("[\"show\"," + this._wire() + "]").js_text
+end
+ret this.Str()
+end
+@en "At"
+@fa "خانه"
+pub func At(index: int): Value:
+ret this.Get(str.FromInt(index))
+end
+@en "Set"
+@fa "تنظیم"
+pub func Set(name: str, value: Value):
+_done := _must(
+"[\"set\"," + this._wire() + "," + json.Str(name) + "," + value._wire() + "]"
+)
+end
+@en "Call0"
+@fa "فراخوانی ساده"
+pub func Call0(name: str): Value:
+ret _must("[\"call\"," + this._wire() + "," + json.Str(name) + ",[]]")
+end
+@en "CallWith"
+@fa "فراخوانی با"
+pub func CallWith(name: str, args: Value[]): Value:
+ret _must("[\"call\"," + this._wire() + "," + json.Str(name) + "," + _list(args) + "]")
+end
+@en "TryCall"
+@fa "فراخوانی امن"
+pub func TryCall(name: str, args: Value[]): Value throw:
+out := _ask(
+"[\"call\"," + this._wire() + "," + json.Str(name) + "," + _list(args) + "]"
+)
+if _failed: throw Error { message = _message } end
+ret out
+end
+@en "Invoke0"
+@fa "اجرای ساده"
+pub func Invoke0(): Value:
+ret _must("[\"invoke\"," + this._wire() + ",[]]")
+end
+@en "InvokeWith"
+@fa "اجرا با"
+pub func InvokeWith(args: Value[]): Value:
+ret _must("[\"invoke\"," + this._wire() + "," + _list(args) + "]")
+end
+@en "New0"
+@fa "ساخت ساده"
+pub func New0(): Value:
+ret _must("[\"new\"," + this._wire() + ",[]]")
+end
+@en "NewWith"
+@fa "ساخت با"
+pub func NewWith(args: Value[]): Value:
+ret _must("[\"new\"," + this._wire() + "," + _list(args) + "]")
+end
+@en "Await"
+@fa "منتظر ماندن"
+pub func Await(): Value:
+ret _must("[\"await\"," + this._wire() + "]")
+end
+@en "TryAwait"
+@fa "انتظار امن"
+pub func TryAwait(): Value throw:
+out := _ask("[\"await\"," + this._wire() + "]")
+if _failed: throw Error { message = _message } end
+ret out
+end
+@en "Then"
+@fa "سپس"
+pub func Then(body: func (Value)):
+body(this.Await())
+end
+@en "Str"
+@fa "به رشته"
+pub func Str(): str:
+if this.js_kind == _STRING or this.js_kind == _BIGINT: ret this.js_text end
+if this.js_kind == _UNDEFINED: ret "undefined" end
+if this.js_kind == _NULL: ret "null" end
+if this.js_kind == _BOOL: ret this.js_num != 0.0 ? "true" : "false" end
+ret _must("[\"str\"," + this._wire() + "]").js_text
+end
+@en "Float"
+@fa "عدد اعشاری"
+pub func Float(): f64:
+if this.js_kind == _NUMBER or this.js_kind == _BOOL: ret this.js_num end
+if this.js_kind == _BIGINT: ret _float(this.js_text) end
+if this.js_kind == _UNDEFINED: ret 0.0 / _zero() end
+if this.js_kind == _NULL: ret 0.0 end
+number := _ask("[\"num\"," + this._wire() + "]")
+if number.js_kind == _NUMBER: ret number.js_num end
+ret 0.0 / _zero()
+end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(): int:
+number := this.Float()
+if number != number: ret 0 end
+ret number as int
+end
+@en "I64"
+@fa "عدد بزرگ"
+pub func I64(): i64:
+if this.js_kind == _BIGINT or this.js_kind == _STRING: ret _int(this.js_text) end
+ret this.Float() as i64
+end
+@en "Bool"
+@fa "مقدار منطقی"
+pub func Bool(): bool:
+if this.js_kind == _UNDEFINED or this.js_kind == _NULL: ret false end
+if this.js_kind == _BOOL or this.js_kind == _NUMBER: ret this.js_num != 0.0 and this.js_num == this.js_num end
+if this.js_kind == _STRING: ret this.js_text.Len() > 0 end
+if this.js_kind == _BIGINT: ret not str.Equals(this.js_text, "0") end
+ret true
+end
+@en "IsNull"
+@fa "تهی است"
+pub func IsNull(): bool: ret this.js_kind == _NULL end
+@en "IsUndefined"
+@fa "تعریف نشده است"
+pub func IsUndefined(): bool: ret this.js_kind == _UNDEFINED end
+@en "IsNullish"
+@fa "خالی است"
+pub func IsNullish(): bool: ret this.js_kind == _UNDEFINED or this.js_kind == _NULL end
+@en "IsFunction"
+@fa "تابع است"
+pub func IsFunction(): bool: ret this.js_kind == _FUNCTION or this.js_kind == _CALLBACK end
+@en "TypeOf"
+@fa "نوع مقدار"
+pub func TypeOf(): str:
+ret _must("[\"typeof\"," + this._wire() + "]").js_text
+end
+@en "Len"
+@fa "طول"
+pub func Len(): int:
+ret this.Get("length").Int()
+end
+@en "Items"
+@fa "اعضا"
+pub func Items(): Vector<Value>:
+mut out := Vector {} as Vector<Value>
+repeat this.Len() in i:
+out.Push(this.At(i))
+end
+ret out
+end
+@en "Keys"
+@fa "کلیدها"
+pub func Keys(): Vector<str>:
+names := _must("[\"keys\"," + this._wire() + "]")
+mut out := Vector {} as Vector<str>
+repeat names.Len() in i:
+out.Push(names.At(i).Str())
+end
+names.Release()
+ret out
+end
+@en "Json"
+@fa "جیسون"
+pub func Json(): str:
+ret _must("[\"json\"," + this._wire() + "]").Str()
+end
+@en "Release"
+@fa "آزادسازی"
+pub func Release():
+if this.js_kind == _OBJECT or this.js_kind == _FUNCTION:
+_done := _must("[\"release\"," + str.FromInt(this.js_id as int) + "]")
+end
+end
+end
+func _float(text: str): f64:
+if str.Equals(text, "NaN"): ret 0.0 / _zero() end
+if str.Equals(text, "Infinity"): ret 1.0 / _zero() end
+if str.Equals(text, "-Infinity"): ret -1.0 / _zero() end
+ret conv.ParseFloatOr(text, 0.0)
+end
+func _zero(): f64: ret 0.0 end
+func _int(text: str): i64:
+ret conv.ParseIntOr(text, _float(text) as i64)
+end
+func _list(args: Value[]): str:
+mut parts := Vector {} as Vector<str>
+defer parts.Free()
+repeat args.len as int in i:
+parts.Push(args[i]._wire())
+end
+ret json.Array(parts)
+end
+func _start():
+if _started: ret end
+mut program := os.Env("SALAM_NODE")
+if program.Len() == 0: program = "node" end
+mut c := process.NewCommand(program)
+c.Arg("-e")
+c.Arg(_HOST)
+c.stdin_mode = process.Pipe
+c.stdout_mode = process.Pipe
+_host = process.Launch(c)
+if not _host.ok:
+core.Panic(
+"js: cannot start '" + program + "'; install Node.js or set SALAM_NODE: " + _host.error
+)
+end
+_started = true
+end
+func _send(line: str):
+if not _host.Write(line + "\n"):
+core.Panic("js: the JavaScript process has stopped")
+end
+end
+func _reply(): str:
+until true:
+chunk := _host.ReadLine(-1)
+if chunk.eof and chunk.len == 0:
+core.Panic("js: the JavaScript process has stopped")
+end
+line := str.TrimRight(chunk.data)
+mark := str.IndexOf(line, "\x01")
+if mark < 0:
+println line
+continue
+end
+if mark > 0:
+print str.Substr(line, 0, mark)
+end
+ret str.Substr(line, mark + 1, line.Len() - mark - 1)
+end
+end
+func _parse(line: str): Value:
+tag := str.Substr(line, 0, 1)
+rest := str.Substr(line, 1, line.Len() - 1)
+if str.Equals(tag, "u"): ret Value {} end
+if str.Equals(tag, "n"): ret Value { js_kind = _NULL } end
+if str.Equals(tag, "t"): ret Value { js_kind = _BOOL, js_num = 1.0 } end
+if str.Equals(tag, "f"): ret Value { js_kind = _BOOL } end
+if str.Equals(tag, "d"): ret Value { js_kind = _NUMBER, js_num = _float(rest), js_text = rest } end
+if str.Equals(tag, "s"): ret Value { js_kind = _STRING, js_text = json.Unquote(rest) } end
+if str.Equals(tag, "b"): ret Value { js_kind = _BIGINT, js_text = rest } end
+kind := str.Equals(tag, "F") ? _FUNCTION : _OBJECT
+ret Value { js_kind = kind, js_id = _int(rest) }
+end
+func _ask(request: str): Value:
+_start()
+_send(request)
+until true:
+line := _reply()
+if str.StartsWith(line, "e"):
+_failed = true
+_message = json.Unquote(str.Substr(line, 1, line.Len() - 1))
+ret Value {}
+end
+if str.StartsWith(line, "c"):
+_serve_callback(line)
+continue
+end
+_failed = false
+ret _parse(line)
+end
+end
+func _serve_callback(line: str):
+space := str.IndexOf(line, " ")
+fid := _int(str.Substr(line, 1, space - 1)) as int
+count := _int(str.Substr(line, space + 1, line.Len() - space - 1)) as int
+mut args := Vector {} as Vector<Value>
+repeat count:
+args.Push(_parse(_reply()))
+end
+callback := _callbacks.Get(fid)
+result := callback(args)
+_send("[\"ret\"," + result._wire() + "]")
+end
+func _must(request: str): Value:
+out := _ask(request)
+if _failed: core.Panic("js: " + _message) end
+ret out
+end
+@en "Require"
+@fa "واردکردن"
+pub func Require(name: str, dir: str = ""): Value:
+ret _must("[\"require\"," + json.Str(name) + "," + json.Str(dir) + "]")
+end
+@en "Global"
+@fa "سراسری"
+pub func Global(name: str): Value:
+ret _must("[\"global\"," + json.Str(name) + "]")
+end
+@en "Undefined"
+@fa "تعریف نشده"
+pub func Undefined(): Value: ret Value {} end
+@en "Null"
+@fa "تهی"
+pub func Null(): Value: ret Value { js_kind = _NULL } end
+@en "Object"
+@fa "شیء"
+pub func Object(): Value:
+ret _must("[\"object\"]")
+end
+@en "Array"
+@fa "آرایه"
+pub func Array(items: Value[]): Value:
+ret _must("[\"array\"," + _list(items) + "]")
+end
+@en "EmptyArray"
+@fa "آرایه تهی"
+pub func EmptyArray(): Value:
+ret _must("[\"array\",[]]")
+end
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Value:
+ret _must("[\"parse\"," + json.Str(text) + "]")
+end
+@en "Of"
+@fa "از"
+pub func Of(value: Value): Value: ret value end
+@en "Of"
+@fa "از"
+pub func Of(value: str): Value: ret Value { js_kind = _STRING, js_text = value } end
+@en "Of"
+@fa "از"
+pub func Of(value: bool): Value: ret Value { js_kind = _BOOL, js_num = value ? 1.0 : 0.0 } end
+@en "Of"
+@fa "از"
+pub func Of(value: int): Value: ret Value { js_kind = _NUMBER, js_num = value as f64, js_text = str.FromInt(value) } end
+@en "Of"
+@fa "از"
+pub func Of(value: i64): Value: ret Value { js_kind = _NUMBER, js_num = value as f64, js_text = conv.FormatInt(value) } end
+@en "Of"
+@fa "از"
+pub func Of(value: f64): Value: ret Value { js_kind = _NUMBER, js_num = value, js_text = conv.FormatFloat(value) } end
+@en "Func"
+@fa "تابع جاوااسکریپت"
+pub func Func(body: func (Vector<Value>) Value): Value:
+id := _callbacks.Len()
+_callbacks.Push(body)
+ret Value { js_kind = _CALLBACK, js_id = id as i64 }
+end
+@en "Sleep"
+@fa "خواب"
+pub func Sleep(ms: int):
+_done := _must("[\"sleep\"," + str.FromInt(ms) + "]")
+end
+@en "Run"
+@fa "اجرا"
+pub func Run():
+_done := _must("[\"run\"]")
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+_done := _must("[\"stop\"]")
+end
+end
+package js
+if defined(SALAM_JS):
+import str
+extern:
+pub func salam_js_require(name: str): int
+func salam_js_global(name: str): int
+func salam_js_array0(): int
+func salam_js_obj0(): int
+func salam_js_call(obj: int, method: str, ...): int
+func salam_js_to_str(value: int): str
+func salam_js_to_num(value: int): f64
+func salam_js_to_bool(value: int): bool
+func salam_js_typeof(value: int): str
+func salam_js_null(): int
+func salam_js_undefined(): int
+func salam_js_get_prop(obj: int, name: str): int
+func salam_js_jget(obj: int, name: str): int
+func salam_js_jset(obj: int, name: str, value: int)
+func salam_js_jcall(obj: int, name: str, args: int): int
+func salam_js_jinvoke(fn: int, args: int): int
+func salam_js_jnew(fn: int, args: int): int
+func salam_js_jtry(obj: int, name: str, args: int): int
+func salam_js_jfunc(body: func (int) int): int
+func salam_js_jshow(value: int): str
+func salam_js_jjson(value: int): str
+func salam_js_jparse(text: str): int
+func salam_js_jkeys(value: int): int
+func salam_js_jis(value: int, what: str): bool
+func salam_js_jstr(value: str): int
+func salam_js_jnum(value: f64): int
+func salam_js_jint(value: i64): int
+func salam_js_jbool(value: bool): int
+func salam_js_jawait(value: int): int
+func salam_js_jsettle(value: int): int
+func salam_js_jtimer(ms: int): int
+end
+@en "Value"
+@fa "مقدار"
+pub struct Value:
+pub js_raw: int = 0
+@en "Get"
+@fa "دریافت"
+pub func Get(name: str): Value: ret Value { js_raw = salam_js_jget(this.js_raw, name) } end
+@en "At"
+@fa "خانه"
+pub func At(index: int): Value: ret this.Get(str.FromInt(index)) end
+@en "SetAt"
+@fa "تنظیم خانه"
+pub func SetAt(index: int, value: Value): this.Set(str.FromInt(index), value) end
+@en "Set"
+@fa "تنظیم"
+pub func Set(name: str, value: Value): salam_js_jset(this.js_raw, name, value.js_raw) end
+@en "Call0"
+@fa "فراخوانی ساده"
+pub func Call0(name: str): Value:
+ret Value { js_raw = salam_js_jcall(this.js_raw, name, salam_js_array0()) }
+end
+@en "CallWith"
+@fa "فراخوانی با"
+pub func CallWith(name: str, args: Value[]): Value:
+ret Value { js_raw = salam_js_jcall(this.js_raw, name, _list(args)) }
+end
+@en "TryCall"
+@fa "فراخوانی امن"
+pub func TryCall(name: str, args: Value[]): Value throw:
+pair := salam_js_jtry(this.js_raw, name, _list(args))
+if salam_js_to_bool(salam_js_get_prop(pair, "0")):
+ret Value { js_raw = salam_js_get_prop(pair, "1") }
+end
+throw Error { message = salam_js_to_str(salam_js_get_prop(pair, "1")) }
+end
+@en "Invoke0"
+@fa "اجرای ساده"
+pub func Invoke0(): Value:
+ret Value { js_raw = salam_js_jinvoke(this.js_raw, salam_js_array0()) }
+end
+@en "InvokeWith"
+@fa "اجرا با"
+pub func InvokeWith(args: Value[]): Value:
+ret Value { js_raw = salam_js_jinvoke(this.js_raw, _list(args)) }
+end
+@en "New0"
+@fa "ساخت ساده"
+pub func New0(): Value: ret Value { js_raw = salam_js_jnew(this.js_raw, salam_js_array0()) } end
+@en "NewWith"
+@fa "ساخت با"
+pub func NewWith(args: Value[]): Value:
+ret Value { js_raw = salam_js_jnew(this.js_raw, _list(args)) }
+end
+@en "Await"
+@fa "منتظر ماندن"
+pub func Await(): Value: ret Value { js_raw = salam_js_jawait(this.js_raw) } end
+@en "TryAwait"
+@fa "انتظار امن"
+pub func TryAwait(): Value throw:
+pair := salam_js_jawait(salam_js_jsettle(this.js_raw))
+if salam_js_to_bool(salam_js_get_prop(pair, "0")):
+ret Value { js_raw = salam_js_get_prop(pair, "1") }
+end
+throw Error { message = salam_js_to_str(salam_js_get_prop(pair, "1")) }
+end
+@en "Then"
+@fa "سپس"
+pub func Then(body: func (Value)):
+body(this.Await())
+end
+@en "Str"
+@fa "به رشته"
+pub func Str(): str: ret salam_js_to_str(this.js_raw) end
+@en "Show"
+@fa "نمایش"
+pub func Show(): str: ret salam_js_jshow(this.js_raw) end
+@en "Float"
+@fa "عدد اعشاری"
+pub func Float(): f64: ret salam_js_to_num(this.js_raw) end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(): int: ret this.Float() as int end
+@en "I64"
+@fa "عدد بزرگ"
+pub func I64(): i64: ret this.Float() as i64 end
+@en "Bool"
+@fa "مقدار منطقی"
+pub func Bool(): bool: ret salam_js_to_bool(this.js_raw) end
+@en "IsNull"
+@fa "تهی است"
+pub func IsNull(): bool: ret salam_js_jis(this.js_raw, "null") end
+@en "IsUndefined"
+@fa "تعریف نشده است"
+pub func IsUndefined(): bool: ret salam_js_jis(this.js_raw, "undefined") end
+@en "IsNullish"
+@fa "خالی است"
+pub func IsNullish(): bool: ret this.IsNull() or this.IsUndefined() end
+@en "IsFunction"
+@fa "تابع است"
+pub func IsFunction(): bool: ret salam_js_jis(this.js_raw, "function") end
+@en "TypeOf"
+@fa "نوع مقدار"
+pub func TypeOf(): str: ret salam_js_typeof(this.js_raw) end
+@en "Len"
+@fa "طول"
+pub func Len(): int: ret this.Get("length").Int() end
+@en "Items"
+@fa "اعضا"
+pub func Items(): Vector<Value>:
+mut out := Vector {} as Vector<Value>
+repeat this.Len() in i:
+out.Push(this.At(i))
+end
+ret out
+end
+@en "Keys"
+@fa "کلیدها"
+pub func Keys(): Vector<str>:
+names := Value { js_raw = salam_js_jkeys(this.js_raw) }
+mut out := Vector {} as Vector<str>
+repeat names.Len() in i:
+out.Push(names.At(i).Str())
+end
+ret out
+end
+@en "Json"
+@fa "جیسون"
+pub func Json(): str: ret salam_js_jjson(this.js_raw) end
+@en "Release"
+@fa "آزادسازی"
+pub func Release(): this.js_raw = salam_js_undefined() end
+end
+func _list(args: Value[]): int:
+out := salam_js_array0()
+repeat args.len as int in i:
+_pushed := salam_js_call(out, "push", args[i].js_raw)
+end
+ret out
+end
+@en "Adopt"
+@fa "پذیرفتن"
+pub func Adopt(raw: int): Value: ret Value { js_raw = raw } end
+@en "Require"
+@fa "واردکردن"
+pub func Require(name: str, _dir: str = ""): Value: ret Value { js_raw = salam_js_require(name) } end
+@en "Global"
+@fa "سراسری"
+pub func Global(name: str): Value: ret Value { js_raw = salam_js_global(name) } end
+@en "Undefined"
+@fa "تعریف نشده"
+pub func Undefined(): Value: ret Value { js_raw = salam_js_undefined() } end
+@en "Null"
+@fa "تهی"
+pub func Null(): Value: ret Value { js_raw = salam_js_null() } end
+@en "Object"
+@fa "شیء"
+pub func Object(): Value: ret Value { js_raw = salam_js_obj0() } end
+@en "Array"
+@fa "آرایه"
+pub func Array(items: Value[]): Value: ret Value { js_raw = _list(items) } end
+@en "EmptyArray"
+@fa "آرایه تهی"
+pub func EmptyArray(): Value: ret Value { js_raw = salam_js_array0() } end
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Value: ret Value { js_raw = salam_js_jparse(text) } end
+@en "Of"
+@fa "از"
+pub func Of(value: Value): Value: ret value end
+@en "Of"
+@fa "از"
+pub func Of(value: str): Value: ret Value { js_raw = salam_js_jstr(value) } end
+@en "Of"
+@fa "از"
+pub func Of(value: bool): Value: ret Value { js_raw = salam_js_jbool(value) } end
+@en "Of"
+@fa "از"
+pub func Of(value: int): Value: ret Value { js_raw = salam_js_jnum(value as f64) } end
+@en "Of"
+@fa "از"
+pub func Of(value: i64): Value: ret Value { js_raw = salam_js_jint(value) } end
+@en "Of"
+@fa "از"
+pub func Of(value: f64): Value: ret Value { js_raw = salam_js_jnum(value) } end
+@en "Func"
+@fa "تابع جاوااسکریپت"
+pub func Func(body: func (Vector<Value>) Value): Value:
+ret Value {
+js_raw = salam_js_jfunc(
+(raw: int):
+list := Value { js_raw = raw }
+args := list.Items()
+out := body(args)
+ret out.js_raw
+end
+)
+}
+end
+@en "Sleep"
+@fa "خواب"
+pub func Sleep(ms: int):
+_done := salam_js_jawait(salam_js_jtimer(ms))
+end
+@en "Run"
+@fa "اجرا"
+pub func Run():
+_event_loop_runs_after_main := true
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+_event_loop_runs_after_main := true
+end
+end
 @en "jwt/eddsa"
 @fa "ای دی دی اس ای"
 package eddsa
@@ -645133,7 +646769,7 @@ bytes := arg as u8*
 mut plain := n > 0
 repeat n in i:
 c := bytes[i] as int
-if c == 32 or c == 9 or c == 34:
+if c == 32 or c == 9 or c == 34 or c == 38 or c == 124 or c == 60 or c == 62 or c == 94:
 plain = false
 end
 end

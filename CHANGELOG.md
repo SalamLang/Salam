@@ -541,6 +541,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- An API handler that returns a struct with `Vector<str>` fields now has the texts in them freed after the answer is sent, not only the lists, when every text is made in the call: the struct is written at the `ret` and each field gets a local list of fresh texts or a function result with that proof. Projects with a database behave as before. Part of #5873.
 - More growth through a callback is E258, where the program used to read freed storage: a lambda kept in a struct field that grows a container it captured, a lambda that grows a container held by a captured struct, and a callback passed down through several callers before the row is handed to it (part of #5391).
 - A Linux program that uses `device.speech` builds with the C backend again: its declarations of `connect`, `send` and `recv` disagreed with those of `os.dbus`, so the C compiler refused the output. Part of #5669.
 - From review: ONNX `Conv` with dilations refuses a kernel that would be too large and no longer gives NaN for an infinite input, a dilated or `ceil_mode` `MaxPool` keeps `-inf`, an import or include that fails no longer brings the unused `mut` error E069, and `net.webrtc.peer` `ReadVideo` no longer copies the whole queue on every call.

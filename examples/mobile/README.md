@@ -19,13 +19,14 @@ single `page:` file next to a `salam.toml`.
 | [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
+| [haptics](haptics/main.salam)         | predefined effects, repeated and one-off vibration patterns, what the device supports          | vibrate                                         |
 | [scan](scan/main.salam)               | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 | [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
 | [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
-| [login](login/main.salam)             | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
+| [login](login/main.salam)             | sign-in and sign-up forms for password managers, and a code field for the code from an SMS     | none                                            |
 | [speech](speech/main.salam)           | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)     | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
 | [pages](pages/main.salam)             | photographs sheets of paper, straightens each one and saves them as a multi-page PDF           | camera                                          |
@@ -123,6 +124,15 @@ Things that differ in a browser:
 `discovery` finds the server of `examples/lan-discovery` over mDNS: run
 `server.salam` there on a computer on the same Wi-Fi, then press the button. It
 has not been tried on a phone.
+
+## Sign in with GitHub
+
+`signin` opens GitHub in the system sign-in session (`device.authsession` with
+`net.oauth`) and checks the redirect that comes back, on Android, iOS and the
+desktop. Make an OAuth app on GitHub with the callback `salam-signin://callback`
+for phones or `http://127.0.0.1/callback` for the desktop, and type its client
+ID. The app stops at the code: GitHub wants the client secret to exchange it, so
+that step belongs on your server. It has not been run against GitHub.
 
 ## Good to know
 

@@ -19,6 +19,12 @@ object LocationWatch {
     @JvmStatic external fun nativeHeading(gen: Int, magnetic: Double, trueNorth: Double, accuracy: Double, time: Double)
 
     private var watching = false
+    private var background = false
+
+    var wantsService = false
+        private set
+    var notice = ""
+        private set
     private var watchGen = 0
     private var accuracy = 0
     private var minDistance = 0f
@@ -148,6 +154,34 @@ object LocationWatch {
         }
     }
 
+    private fun startService(a: Activity) {
+        wantsService = true
+        try {
+            val i = android.content.Intent(a, LocationService::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= 26) a.startForegroundService(i) else a.startService(i)
+        } catch (e: Exception) {
+            wantsService = false
+        }
+    }
+
+    private fun stopService() {
+        wantsService = false
+        LocationService.running?.stopSelf()
+    }
+
+    fun serviceFailed() {
+        wantsService = false
+        val a = Host.activity ?: return
+        if (!Host.resumed) pause(a)
+    }
+
+    // The app was swiped away: nobody is left to follow for.
+    fun leave() {
+        watching = false
+        wantsService = false
+        Host.activity?.let { pause(it) }
+    }
+
     private fun follow(a: Activity) {
         if (lifecycle != null) return
         val cb = object : android.app.Application.ActivityLifecycleCallbacks {
@@ -157,6 +191,7 @@ object LocationWatch {
                     watching = false
                     nativeFailed(watchGen)
                 }
+                if (watching && background) startService(act)
                 if (heading && sensorListener == null && !sensorResume(act)) {
                     heading = false
                     nativeHeadingFailed(headingGen)
@@ -165,7 +200,7 @@ object LocationWatch {
 
             override fun onActivityPaused(act: Activity) {
                 if (act !== Host.activity) return
-                pause(act)
+                if (!(watching && wantsService)) pause(act)
                 sensorPause(act)
             }
 
@@ -182,6 +217,9 @@ object LocationWatch {
             }
 
             override fun onActivityDestroyed(act: Activity) {
+                if (act !== Host.activity || !wantsService) return
+                stopService()
+                pause(act)
             }
         }
         a.application.registerActivityLifecycleCallbacks(cb)
@@ -222,10 +260,12 @@ object LocationWatch {
             follow(a)
             // While the activity is paused, onActivityResumed starts the updates.
             watching = !Host.resumed || resume(a)
+            if (watching && background && Host.resumed) startService(a)
             watching
         }, {
             watching = false
             pause(a)
+            stopService()
         })
     }
 
@@ -235,6 +275,23 @@ object LocationWatch {
         a.runOnUiThread {
             watching = false
             pause(a)
+            stopService()
+        }
+        return true
+    }
+
+    @JvmStatic
+    fun background(on: Boolean, text: String): Boolean {
+        val a = Host.activity ?: return false
+        a.runOnUiThread {
+            background = on
+            notice = text
+            if (!on) {
+                stopService()
+                if (!Host.resumed) pause(a)
+            } else if (watching && Host.resumed) {
+                startService(a)
+            }
         }
         return true
     }

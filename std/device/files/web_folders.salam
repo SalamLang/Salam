@@ -1,0 +1,393 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package files
+
+// A folder is a handle of the File System Access API ("folder:N"), or the files a
+// webkitdirectory input gave, told apart by the start of their path ("tree:PREFIX").
+
+if defined(SALAM_JS):
+    import dom
+    import sort
+
+    mut _dir_state := 0
+    mut _dir_records := ""
+    mut _dir_gen := 0
+    mut _dir_handles := Vector {} as Vector<i64>
+    mut _tree_paths := Vector {} as Vector<str>
+    mut _tree_files := Vector {} as Vector<i64>
+
+    extern:
+        func salam_js_set_prop(obj: i64, name: str, ...)
+        func salam_js_to_bool(value: i64): bool
+    end
+
+    func _dir_record(path: str, name: str, kind: str, size: str): str:
+        ret path + "\x1f" + _web_plain(name) + "\x1f" + _web_plain(kind) + "\x1f" + size
+    end
+
+    func _dir_finish(gen: int, state: int, records: str):
+        if gen != _dir_gen or _dir_state != 1:
+            ret
+        end
+        _dir_state = state
+        _dir_records = records
+        _web_wake()
+    end
+
+    func _dir_start(): int:
+        _dir_gen++
+        _dir_state = 1
+        _dir_records = ""
+        ret _dir_gen
+    end
+
+    func _dir_now(records: str, good: bool): bool:
+        _dir_start()
+        _dir_state = good ? 2 : 5
+        _dir_records = records
+        ret true
+    end
+
+    func _dir_keep(handle: i64): str:
+        _dir_handles.Push(handle)
+        ret str.FromInt(_dir_handles.Len() - 1)
+    end
+
+    func _dir_handle(path: str, scheme: str): i64:
+        if not path.StartsWith(scheme):
+            ret dom.Global("__salam_no_handle")
+        end
+        rest := path.Substr(scheme.Len(), path.Len() - scheme.Len())
+        at := conv.AtoiOr(rest, -1)
+        ret at >= 0 and at < _dir_handles.Len() ? _dir_handles[at] : dom.Global("__salam_no_handle")
+    end
+
+    func _dir_picker(): bool:
+        ret not salam_js_is_nullish(dom.GetProp(dom.Window(), "showDirectoryPicker"))
+    end
+
+    func _os_folders(): bool:
+        if not _os_supported():
+            ret false
+        end
+        if _dir_picker():
+            ret true
+        end
+        probe := dom.Create("input")
+        ret not salam_js_is_nullish(dom.GetProp(probe, "webkitdirectory"))
+    end
+
+    func _dir_picked(gen: int, handle: i64):
+        _web_finish(
+            gen,
+            2,
+            _dir_record("folder:" + _dir_keep(handle), dom.GetStr(handle, "name"), "inode/directory", "0")
+        )
+    end
+
+    func _tree_take(gen: int, box: i64):
+        if gen != _web_gen or _web_state != 1:
+            ret
+        end
+        list := dom.GetProp(box, "files")
+        count := salam_js_is_nullish(list) ? 0 : dom.GetNum(list, "length") as int
+        _tree_paths = Vector {} as Vector<str>
+        _tree_files = Vector {} as Vector<i64>
+        mut top := ""
+        repeat count in i:
+            f := dom.Call1(list, "item", i as f64)
+            path := str.Clone(dom.GetStr(f, "webkitRelativePath"))
+            if top == "":
+                slash := path.Find("/")
+                top = slash > 0 ? path.Substr(0, slash) : ""
+            end
+            _tree_paths.Push(path)
+            _tree_files.Push(f)
+        end
+        if top == "":
+            _web_finish(gen, 3, "")
+        else:
+            _web_finish(gen, 2, _dir_record("tree:" + top, top, "inode/directory", "0"))
+        end
+    end
+
+    func _os_folder(): bool:
+        _web_gen++
+        _web_state = 1
+        _web_records = ""
+        gen := _web_gen
+        if _dir_picker():
+            options := salam_js_obj0()
+            dom.SetStr(options, "mode", "readwrite")
+            asked := salam_js_call(dom.Window(), "showDirectoryPicker", options)
+            _a := salam_js_call(
+                asked, "then", (handle: i64): _dir_picked(gen, handle) end, (_e: i64): _web_finish(gen, 3, "") end
+            )
+            ret true
+        end
+        box := dom.Create("input")
+        dom.SetAttr(box, "type", "file")
+        dom.SetAttr(box, "webkitdirectory", "")
+        dom.OnEvent(box, "change", (): _tree_take(gen, box) end)
+        dom.OnEvent(box, "cancel", (): _web_finish(gen, 3, "") end)
+        _r := dom.Call0(box, "click")
+        ret true
+    end
+
+    func _os_folder_state(): int:
+        ret _dir_state
+    end
+
+    func _os_entries(): str:
+        ret str.Clone(_dir_records)
+    end
+
+    func _os_folder_cancel(): bool:
+        _dir_gen++
+        _dir_state = 0
+        _dir_records = ""
+        ret true
+    end
+
+    func _dir_sorted(gen: int, out: Vector<str>):
+        sort.Sort(out)
+        mut records := Vector {} as Vector<str>
+        each line in out:
+            at := line.Find("\x1f")
+            records.Push(line.Substr(at + 1, line.Len() - at - 1))
+        end
+        _dir_finish(gen, 2, str.Join(records, "\x1e"))
+    end
+
+    func _dir_step(gen: int, walk: i64, out: Vector<str>):
+        next := salam_js_call(walk, "next")
+        _a := salam_js_call(
+            next, "then", (result: i64): _dir_entry(gen, walk, result, out) end, (_e: i64): _dir_finish(gen, 5, "") end
+        )
+    end
+
+    // Entries are kept by name first, so that sorting the records sorts by name.
+    func _dir_add(gen: int, walk: i64, out: Vector<str>, name: str, record: str):
+        mut kept := out
+        kept.Push(_web_plain(name) + "\x1f" + record)
+        _dir_step(gen, walk, kept)
+    end
+
+    func _dir_entry(gen: int, walk: i64, result: i64, out: Vector<str>):
+        if gen != _dir_gen:
+            ret
+        end
+        if salam_js_to_bool(dom.GetProp(result, "done")):
+            _dir_sorted(gen, out)
+            ret
+        end
+        handle := dom.GetProp(result, "value")
+        name := str.Clone(dom.GetStr(handle, "name"))
+        if dom.GetStr(handle, "kind") == "directory":
+            _dir_add(
+                gen, walk, out, name, _dir_record("folder:" + _dir_keep(handle), name, "inode/directory", "0")
+            )
+            ret
+        end
+        path := "entry:" + _dir_keep(handle)
+        got := salam_js_call(handle, "getFile")
+        _a := salam_js_call(
+            got,
+            "then",
+            (f: i64):
+                size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+                _dir_add(gen, walk, out, name, _dir_record(path, name, dom.GetStr(f, "type"), size))
+            end,
+            (_e: i64): _dir_step(gen, walk, out) end
+        )
+    end
+
+    // The files below prefix, and one entry for each folder directly in it.
+    func _tree_list(prefix: str): bool:
+        head := prefix + "/"
+        mut out := Vector {} as Vector<str>
+        mut seen := Vector {} as Vector<str>
+        mut any := false
+        repeat _tree_paths.Len() in i:
+            path := _tree_paths[i]
+            if not path.StartsWith(head):
+                continue
+            end
+            any = true
+            rest := path.Substr(head.Len(), path.Len() - head.Len())
+            slash := rest.Find("/")
+            name := slash < 0 ? rest : rest.Substr(0, slash)
+            if slash >= 0:
+                mut known := false
+                each other in seen:
+                    known = known or other == name
+                end
+                if not known:
+                    seen.Push(str.Clone(name))
+                    out.Push(
+                        _web_plain(name) + "\x1f" + _dir_record("tree:" + head + name, name, "inode/directory", "0")
+                    )
+                end
+                continue
+            end
+            f := _tree_files[i]
+            size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+            out.Push(_web_plain(name) + "\x1f" + _dir_record("treefile:" + str.FromInt(i), name, dom.GetStr(f, "type"), size))
+        end
+        gen := _dir_start()
+        if any:
+            _dir_sorted(gen, out)
+        else:
+            _dir_finish(gen, 5, "")
+        end
+        ret true
+    end
+
+    func _os_list(folder: str): bool:
+        if folder.StartsWith("tree:"):
+            ret _tree_list(folder.Substr(5, folder.Len() - 5))
+        end
+        handle := _dir_handle(folder, "folder:")
+        if salam_js_is_nullish(handle):
+            ret _dir_now("", false)
+        end
+        gen := _dir_start()
+        _dir_step(gen, salam_js_call(handle, "values"), Vector {} as Vector<str>)
+        ret true
+    end
+
+    // A read file gets a blob address, the same as a picked one.
+    func _dir_give(gen: int, f: i64):
+        if gen != _dir_gen or _dir_state != 1:
+            ret
+        end
+        url := salam_js_to_str(salam_js_call(dom.Global("URL"), "createObjectURL", f))
+        _web_urls.Push(str.Clone(url))
+        _web_files.Push(f)
+        size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+        _dir_finish(gen, 2, _dir_record(url, dom.GetStr(f, "name"), dom.GetStr(f, "type"), size))
+    end
+
+    func _os_read(entry: str): bool:
+        if entry.StartsWith("treefile:"):
+            at := conv.AtoiOr(entry.Substr(9, entry.Len() - 9), -1)
+            if at < 0 or at >= _tree_files.Len():
+                ret _dir_now("", false)
+            end
+            gen := _dir_start()
+            _dir_give(gen, _tree_files[at])
+            ret true
+        end
+        handle := _dir_handle(entry, "entry:")
+        if salam_js_is_nullish(handle):
+            ret _dir_now("", false)
+        end
+        gen := _dir_start()
+        got := salam_js_call(handle, "getFile")
+        _a := salam_js_call(got, "then", (f: i64): _dir_give(gen, f) end, (_e: i64): _dir_finish(gen, 5, "") end)
+        ret true
+    end
+
+    func _dir_numbered(name: str, n: int): str:
+        if n == 0:
+            ret str.Clone(name)
+        end
+        dot := str.LastIndex(name, ".")
+        stem := dot > 0 ? name.Substr(0, dot) : str.Clone(name)
+        ext := dot > 0 ? name.Substr(dot, name.Len() - dot) : ""
+        ret stem + " (" + str.FromInt(n) + ")" + ext
+    end
+
+    func _dir_failed(gen: int, _e: i64):
+        _dir_finish(gen, 5, "")
+    end
+
+    func _dir_closed(gen: int, path: str, name: str, mime: str, body: i64):
+        size := conv.FormatFloatPrec(dom.GetNum(body, "size"), 0)
+        _dir_finish(gen, 2, _dir_record(path, name, mime, size))
+    end
+
+    func _dir_write(gen: int, file: i64, name: str, mime: str, body: i64):
+        made := salam_js_call(file, "createWritable")
+        _a := salam_js_call(
+            made,
+            "then",
+            (sink: i64):
+                written := salam_js_call(sink, "write", body)
+                _b := salam_js_call(
+                    written,
+                    "then",
+                    (_v: i64):
+                        closed := salam_js_call(sink, "close")
+                        _c := salam_js_call(
+                            closed,
+                            "then",
+                            (_w: i64): _dir_closed(gen, "entry:" + _dir_keep(file), name, mime, body) end,
+                            (e: i64): _dir_failed(gen, e) end
+                        )
+                    end,
+                    (e: i64): _dir_failed(gen, e) end
+                )
+            end,
+            (e: i64): _dir_failed(gen, e) end
+        )
+    end
+
+    // A name that is not there yet: an entry already in the folder is kept.
+    func _dir_create(gen: int, folder: i64, name: str, mime: str, body: i64, n: int):
+        if gen != _dir_gen or n >= 1000:
+            _dir_finish(gen, 5, "")
+            ret
+        end
+        wanted := _dir_numbered(name, n)
+        looked := salam_js_call(folder, "getFileHandle", wanted)
+        _a := salam_js_call(
+            looked,
+            "then",
+            (_there: i64): _dir_create(gen, folder, name, mime, body, n + 1) end,
+            (e: i64):
+                why := dom.GetStr(e, "name")
+                if why == "TypeMismatchError":
+                    _dir_create(gen, folder, name, mime, body, n + 1)
+                else why != "NotFoundError":
+                    _dir_finish(gen, 5, "")
+                else:
+                    options := salam_js_obj0()
+                    salam_js_set_prop(options, "create", true)
+                    made := salam_js_call(folder, "getFileHandle", wanted, options)
+                    _b := salam_js_call(
+                        made,
+                        "then",
+                        (file: i64): _dir_write(gen, file, wanted, mime, body) end,
+                        (e2: i64): _dir_failed(gen, e2) end
+                    )
+                end
+            end
+        )
+    end
+
+    func _os_save_into(folder: str, path: str, name: str, mime: str): bool:
+        handle := _dir_handle(folder, "folder:")
+        mut body := _os_web_file(path)
+        if salam_js_is_nullish(body) and salam_fs_load(path) >= 0:
+            body = _web_blob(path, mime)
+        end
+        if salam_js_is_nullish(handle) or salam_js_is_nullish(body):
+            ret _dir_now("", false)
+        end
+        gen := _dir_start()
+        _dir_create(gen, handle, str.Clone(name), str.Clone(mime), body, 0)
+        ret true
+    end
+end

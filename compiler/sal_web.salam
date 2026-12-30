@@ -37,6 +37,10 @@ include tr "cli/cli_translate.salam"
 include dr "driver/driver.salam"
 include fm "sal_fmt.salam"
 
+extern:
+    func emscripten_run_script_string(script: str): str
+end
+
 mut g_wb_schema_ready := false
 mut g_wb_failed := false
 mut g_wb_parse_us := -1
@@ -44,6 +48,9 @@ mut g_wb_exec_us := -1
 mut g_wb_stdin := ""
 mut g_wb_reply := ""
 mut g_wb_replied := false
+mut g_wb_shown := ""
+mut g_wb_starved := false
+mut g_wb_wait_us := 0 as i64
 
 struct FrontEnd:
     pub ok: bool = false
@@ -52,6 +59,17 @@ struct FrontEnd:
     pub s: sm.Sema = sm.Sema {}
     pub entry: str = ""
     pub diag: str = ""
+end
+
+func read_live_line(shown: str): str:
+    g_wb_starved = true
+    g_wb_shown = shown
+    started := dr.ClockMicros()
+    got := str.Clone(
+        emscripten_run_script_string("typeof salamReadLine === 'function' ? salamReadLine() : ''")
+    )
+    g_wb_wait_us += dr.ClockMicros() - started
+    ret got
 end
 
 func ensure_schema():
@@ -162,6 +180,14 @@ export:
 
     func salam_web_set_stdin(text: str, suffix: str): str:
         ret reply(SetStdin(text, suffix))
+    end
+
+    func salam_web_shown(): str:
+        ret g_wb_shown
+    end
+
+    func salam_web_starved(): int:
+        ret g_wb_starved ? 1 : 0
     end
 
     func salam_web_format(source: str, lang: str): str:
@@ -353,6 +379,8 @@ pub func RunApp(source: str, lang: str): str:
     g_wb_failed = false
     g_wb_parse_us = -1
     g_wb_exec_us = -1
+    g_wb_starved = false
+    g_wb_wait_us = 0 as i64
     src.ForgetLoaded()
     if page_without_entry(source, lang):
         g_wb_failed = true
@@ -379,10 +407,12 @@ pub func RunApp(source: str, lang: str): str:
     opts.timeout_ms = 3000
     opts.has_input = true
     opts.input_data = g_wb_stdin
+    opts.live_input = true
+    ip.SetInputHook(read_live_line)
     mut vm := ip.New(lgr, fe.entry, opts)
     exec_start := dr.ClockMicros()
     _rc := ip.Run(vm, fe.a, fe.s, fe.program)
-    g_wb_exec_us = (dr.ClockMicros() - exec_start) as int
+    g_wb_exec_us = (dr.ClockMicros() - exec_start - g_wb_wait_us) as int
 
     mut b := str.NewBuilder()
     defer str.BufFree(b)
@@ -601,9 +631,13 @@ pub func Fixes(source: str, lang: str): str:
         end
         str.BufAppend(
             b,
-            str.FromInt(r.line as i64) + "\t" + str.FromInt(r.col as i64) + "\t" +
-                str.FromInt(from as i64) + "\t" + str.FromInt(upto as i64) + "\t" +
-                (f.preferred ? "1" : "0") + "\t" + fix_field(f.title) + "\t" + fix_field(new_text) + "\n"
+            str.FromInt(
+                r.line as i64
+            ) + "\t" + str.FromInt(
+                r.col as i64
+            ) + "\t" + str.FromInt(from as i64) + "\t" + str.FromInt(upto as i64) + "\t" +
+                (f.preferred ? "1" : "0") + "\t" + fix_field(f.title) + "\t" + fix_field(new_text) +
+                "\n"
         )
     end
     lg.SetRecord(false)
@@ -616,7 +650,7 @@ pub func Fixes(source: str, lang: str): str:
 end
 
 pub func SetStdin(text: str, suffix: str): str:
-    g_wb_stdin = str.Clone(text + suffix)
+    g_wb_stdin = str.Clone(str.Len(text) == 0 ? "" : text + suffix)
     ret str.Clone("")
 end
 

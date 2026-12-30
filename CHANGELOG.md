@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- On Android 8 and newer every input with an `autocomplete` value takes part in Autofill at once, as virtual views, so a password manager can fill a username and a password together. `ui.AutofillCommit()` (`ثبت پرکردن خودکار`) says a sign-in succeeded, so Android may offer to save it. Built by CI only, not tried with a password manager or on a phone. Part of #5697.
 - `device.speech` turns speech into text on Windows: `StartListening` uses the speech recognizer of the system (SAPI) with partial and final results, on the machine. It works only for languages with an installed recognizer, and Windows has none for Persian or Arabic. Tried on a Windows runner with a WAV file in place of the microphone, not with a real microphone. Part of #5669.
 - `sound.SetRoute` on Android also moves media playback, not only call audio. Compiled by CI only, not tried on a phone. Part of #5650.
 - `ble.ScanManufacturer` scans by manufacturer data on Android and iOS, and iOS queues writes without a response until the system has room for them. Compiled by CI only, not tried with a Bluetooth device. Part of #5656.

@@ -194,6 +194,7 @@ async function settle(registration, state) {
     record.done = record.upload ? registration.uploaded : registration.downloaded;
     const total = record.upload ? registration.uploadTotal : registration.downloadTotal;
     record.total = total > 0 ? total : state === 5 ? record.done : -1;
+    if (!(await cache.match(place))) return;
     await cache.put(place, new Response(JSON.stringify(record)));
     for (const one of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
         one.postMessage({ salam: "transfer", id: id });
@@ -309,11 +310,12 @@ const k_pwa_start := `(function () {
         });
     };
     app.transfers = (function () {
-        if (!window.BackgroundFetchManager || !window.caches) return null;
+        if (!window.BackgroundFetchManager || !window.caches || !navigator.locks) return null;
         const scope = new URL("./", new URL(@WORKER@, document.baseURI));
         const moves = "salam-transfer " + scope.href;
         const moved = new URL("salam-transfer/", scope).href;
         const items = new Map();
+        const forgotten = new Set();
         const changed = function () {
             window.dispatchEvent(new Event("salam-transfer"));
         };
@@ -345,7 +347,7 @@ const k_pwa_start := `(function () {
         };
         const check = function (cache, place) {
             return read(cache, place).then(function (record) {
-                if (!record) return;
+                if (!record || forgotten.has(record.id)) return;
                 items.set(record.id, record);
                 if (record.state > 4) return;
                 return worker.ready.then(function (made) {
@@ -364,15 +366,26 @@ const k_pwa_start := `(function () {
                 }).then(changed);
             });
         };
-        caches.has(moves).then(function (kept) {
-            return kept ? caches.open(moves) : null;
-        }).then(function (cache) {
-            return cache && cache.keys().then(function (keys) {
-                return Promise.all(keys.filter(function (key) {
+        const records = function (cache) {
+            return cache.keys().then(function (keys) {
+                return keys.filter(function (key) {
                     return key.url.startsWith(moved + "record/");
-                }).map(function (key) {
-                    return check(cache, key.url);
-                }));
+                });
+            });
+        };
+        // Every window of the app takes this lock, so none sees a transfer half made.
+        const alone = function (job) {
+            return navigator.locks.request(moves, job);
+        };
+        alone(function () {
+            return caches.has(moves).then(function (kept) {
+                return kept ? caches.open(moves) : null;
+            }).then(function (cache) {
+                return cache && records(cache).then(function (keys) {
+                    return Promise.all(keys.map(function (key) {
+                        return check(cache, key.url);
+                    }));
+                });
             });
         }).then(changed, quiet);
         worker.addEventListener("message", function (event) {
@@ -380,7 +393,7 @@ const k_pwa_start := `(function () {
             caches.open(moves).then(function (cache) {
                 return read(cache, moved + "record/" + event.data.id);
             }).then(function (record) {
-                if (!record || !items.has(record.id)) return;
+                if (!record || forgotten.has(record.id)) return;
                 items.set(record.id, record);
                 changed();
             }, quiet);
@@ -389,24 +402,73 @@ const k_pwa_start := `(function () {
         const text = function (r) {
             return [r.id, r.url, r.path, r.state, r.done, r.total, r.error, r.upload ? "1" : "0"].join("\x1f");
         };
+        const abort = function (id) {
+            return worker.ready.then(function (made) {
+                return made.backgroundFetch.get("salam-" + id);
+            }).then(function (fetching) {
+                return fetching ? fetching.abort() : false;
+            });
+        };
+        // The worker may have saved how it ended before this window heard of it.
+        const stop = function (record) {
+            return abort(record.id).then(function (stopped) {
+                return caches.open(moves).then(function (cache) {
+                    return read(cache, moved + "record/" + record.id);
+                }).then(function (late) {
+                    if (!items.has(record.id)) return;
+                    if (!stopped && late && late.state > 4) items.set(late.id, late);
+                    else return keep(record);
+                });
+            });
+        };
+        const taken = function (made, record) {
+            return caches.open(moves).then(function (cache) {
+                return records(cache).then(function (keys) {
+                    return Promise.all(keys.map(function (key) {
+                        return read(cache, key.url).then(function (other) {
+                            if (!other || other.id === record.id || other.path !== record.path || other.state > 4) return false;
+                            return made.backgroundFetch.get("salam-" + other.id).then(Boolean);
+                        });
+                    }));
+                });
+            }).then(function (found) {
+                return found.indexOf(true) >= 0;
+            });
+        };
         const start = function (url, path, headers, title, method, body) {
             const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), function (b) {
                 return b.toString(16).padStart(2, "0");
             }).join("");
             const record = { id: id, url: url, path: path, state: 1, done: 0, total: -1, error: "", upload: body !== null };
             items.set(id, record);
-            Promise.all([worker.ready, keep(record)]).then(function (ready) {
-                if (!items.has(id) || record.state !== 1) return;
+            const waiting = function () {
+                return items.get(id) === record && record.state === 1;
+            };
+            const fetch = function (made) {
                 const head = new Headers();
                 for (const line of headers.split("\n")) {
                     const at = line.indexOf(":");
                     if (at > 0) head.append(line.slice(0, at), line.slice(at + 1).trim());
                 }
                 const request = new Request(url, body === null ? { headers: head } : { method: method, headers: head, body: body });
-                return ready[0].backgroundFetch.fetch("salam-" + id, [request], { title: title || path }).then(function (fetching) {
+                return made.backgroundFetch.fetch("salam-" + id, [request], { title: title || path }).then(function (fetching) {
+                    const now = items.get(id);
+                    if (!now || now.state === 7) return fetching.abort();
                     watch(record, fetching);
                 });
+            };
+            worker.ready.then(function (made) {
+                return alone(function () {
+                    return taken(made, record).then(function (busy) {
+                        if (!waiting()) return;
+                        if (busy) throw new Error("another transfer uses this path");
+                        return keep(record).then(function () {
+                            if (waiting()) return fetch(made);
+                        });
+                    });
+                });
             }).catch(function (error) {
+                if (items.get(id) !== record) return;
                 record.state = 6;
                 record.error = String(error && error.message || error);
                 keep(record).then(changed, changed);
@@ -434,21 +496,18 @@ const k_pwa_start := `(function () {
                 const record = items.get(id);
                 if (!record || record.state > 4) return false;
                 record.state = 7;
-                keep(record).then(function () {
-                    return worker.ready;
-                }).then(function (made) {
-                    return made.backgroundFetch.get("salam-" + id);
-                }).then(function (fetching) {
-                    return fetching ? fetching.abort() : false;
-                }).then(changed, changed);
+                stop(record).then(changed, changed);
                 return true;
             },
             forget: function (id) {
                 const record = items.get(id);
-                if (!record || record.state < 5) return false;
+                if (!record) return false;
                 items.delete(id);
+                forgotten.add(id);
                 caches.open(moves).then(function (cache) {
                     return cache.delete(moved + "record/" + id);
+                }).then(function () {
+                    if (record.state <= 4) return abort(id);
                 }).then(changed, quiet);
                 return true;
             }

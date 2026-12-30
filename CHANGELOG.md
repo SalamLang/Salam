@@ -8,9 +8,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Native `map view`: zoom buttons, keyboard zoom and panning, a current position dot (`show location`), and the new `gui.mapview` package with opt-in online tiles kept in a disk cache, and `gui.mapfile` for offline tiles from MBTiles files. Apps that use `db.sqlite` now link SQLite on iOS. Checked headless on macOS. Part of #5677.
 - On Android 8 and newer every input with an `autocomplete` value takes part in Autofill at once, as virtual views, so a password manager can fill a username and a password together. `ui.AutofillCommit()` (`ثبت پرکردن خودکار`) says a sign-in succeeded, so Android may offer to save it. Built by CI only, not tried with a password manager or on a phone. Part of #5697.
 - `ble.ScanManufacturer` works in the browser, and the Bluetooth phone example connects: it shows the beats per minute of a heart rate sensor and talks to an ESP32-C3 running `examples/esp32c3/ble_board.salam`. The MIDI phone example plays the notes of a keyboard. Checked in headless Chromium with stand-in devices, not with real ones. Part of #5656 and #5663.
 - `device.files` reads and writes a folder the user picked, also on Android (tree URIs), iOS and the web: `RequestList`, `RequestRead`, `RequestSaveInto`, `FolderState` and `FolderEntries`. #5666.
+- `device.transfer` has resumable uploads: with `resumable = true` an upload speaks tus 1.0 and goes on from where the server is after a break, a pause or a restart, on Android, iOS, Linux, Windows and macOS. Checked on macOS, in the iOS simulator and in the Android emulator against a test server, not on a real phone. #5691.
 - `device.speech` turns speech into text on Windows: `StartListening` uses the speech recognizer of the system (SAPI) with partial and final results, on the machine. It works only for languages with an installed recognizer, and Windows has none for Persian or Arabic. Tried on a Windows runner with a WAV file in place of the microphone, not with a real microphone. Part of #5669.
 - `sound.SetRoute` on Android also moves media playback, not only call audio. Compiled by CI only, not tried on a phone. Part of #5650.
 - `ble.ScanManufacturer` scans by manufacturer data on Android and iOS, and iOS queues writes without a response until the system has room for them. Compiled by CI only, not tried with a Bluetooth device. Part of #5656.
@@ -584,6 +586,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `transfer.Upload` returned no id on Android 14 and later unless the app also used `device.network`: the app tool now declares `ACCESS_NETWORK_STATE`, which a job that waits for a network needs.
 - The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `os.FileSize` (and `fs.Size`) reports files of 2 GiB and more correctly on 64-bit systems and Windows, where the size was cut to 32 bits. `upload.Send` returns false for a file with a negative size.
 - `net.mime` accepts spaces and tabs after a multipart boundary, no longer takes a longer boundary as the opening one, and `ParseMultipartFile` returns no parts for a boundary over 64 KiB instead of looping forever.
@@ -1028,6 +1031,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.

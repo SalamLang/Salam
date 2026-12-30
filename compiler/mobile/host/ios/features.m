@@ -18,6 +18,7 @@
 #include "feature_media.m"
 #include "feature_midi.m"
 #include "feature_nfc.m"
+#include "feature_print.m"
 #include "feature_sensor.m"
 #include "feature_session.m"
 #include "feature_speech.m"

@@ -26,7 +26,7 @@ single `page:` file next to a `salam.toml`.
 | [share](share/main.salam)                 | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
 | [nfc](nfc/main.salam)                     | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)           | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
-| [transfer](transfer/main.salam)           | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
+| [transfer](transfer/main.salam)           | a download or upload that goes on in the background and after the app is closed, with cancel   | network state                                   |
 | [login](login/main.salam)                 | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
 | [speech](speech/main.salam)               | reading a text aloud, turning what you say into text, what speaking and listening are doing    | microphone                                      |
 | [telephony](telephony/main.salam)         | SIM cards, a USSD code and its reply, call state, the dialer and messages                      | phone state and phone calls, send SMS           |
@@ -34,6 +34,7 @@ single `page:` file next to a `salam.toml`.
 | [cast](cast/main.salam)                   | plays a video on a DLNA TV or speaker: search, play, pause, seek and volume                    | none                                            |
 | [widget](widget/main.salam)               | a counter shown in a home screen widget (Android only, built with Gradle)                      | none                                            |
 | [track](track/main.salam)                 | live track on a map with speed, heading and distance                                           | location                                        |
+| [map](map/main.salam)                     | a map with markers and a route, online tiles kept on the device, your position                 | location                                        |
 | [system_events](system_events/main.salam) | log of sleep, power, heat, memory, display, drive, network and locale events                   | none                                            |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
@@ -91,6 +92,7 @@ salam build --platform=web main.salam --output=index.html
 | device_info   | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions   | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
 | track         | Follows the position the browser gives. A computer usually has no speed or compass.                              |
+| map           | The browser loads the tiles itself, and the map shows the position with its own button.                          |
 | camera        | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
 | scan          | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
 | documents     | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |

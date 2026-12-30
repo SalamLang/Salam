@@ -130,8 +130,51 @@ const types = {
   o = await settle(p, (t) => t.trim() === "p-q");
   ok(o.trim() === "p-q", "changing the box reruns");
   await p.fill("#stdin", "");
-  o = await settle(p, (t) => t.trim() === "-");
-  ok(o.trim() === "-", "empty input gives empty lines, no hang");
+  await p.waitForFunction(() => navigator.serviceWorker.controller);
+  const waiting = () =>
+    p.waitForSelector("#livebox", { state: "visible", timeout: 30000 });
+  const answer = async (line) => {
+    await waiting();
+    await p.fill("#live-input", line);
+    await p.press("#live-input", "Enter");
+  };
+  const chat =
+    'func main:\n    println "name?"\n    name := input ""\n    println "age?"\n    age := input ""\n    if age == "7":\n        println "small " + name\n    else:\n        println "big " + name\n    end\nend\n';
+  await setCode(p, chat);
+  await p.click("#run");
+  await waiting();
+  o = await out(p);
+  ok(o.trim() === "name?", "prompt is shown while waiting: " + o);
+  await answer("Sara");
+  o = await settle(p, (t) => t.includes("age?"));
+  ok(o.includes("name?\nSara\nage?"), "typed line is echoed: " + o);
+  await p.waitForTimeout(4000);
+  await answer("7");
+  o = await settle(p, (t) => t.includes("small Sara"));
+  ok(o.includes("small Sara"), "typed lines drive the program: " + o);
+  ok(await p.$eval("#livebox", (e) => e.hidden), "prompt closes at the end");
+  await p.click("#run");
+  await answer("علی");
+  await answer("40");
+  o = await settle(p, (t) => t.includes("big علی"));
+  ok(o.includes("big علی"), "non-ASCII lines arrive intact: " + o);
+  await p.click("#run");
+  await waiting();
+  await p.click("#live-stop");
+  o = await settle(p, (t) => t.includes("run stopped"));
+  ok(o.includes("name?") && o.includes("run stopped"), "stop ends the run");
+  ok(await p.$eval("#livebox", (e) => e.hidden), "prompt closes on stop");
+  await p.fill("#stdin", "Mina");
+  await answer("7");
+  o = await settle(p, (t) => t.includes("small Mina"));
+  ok(o.includes("small Mina"), "box lines go first, then the prompt: " + o);
+  await p.fill("#stdin", "");
+  await waiting();
+  await setCode(p, 'func main:\n    println "edited"\nend\n');
+  o = await settle(p, (t) => t.trim() === "edited", 30000);
+  ok(o.trim() === "edited", "editing while waiting reruns: " + o);
+  ok(await p.$eval("#livebox", (e) => e.hidden), "old prompt is gone");
+  await setCode(p, ask);
   await p.fill("#stdin", "k\nm");
   await p.reload();
   await p.waitForSelector("#code");
@@ -144,6 +187,20 @@ const types = {
       /[\u0600-\u06ff]/.test(await p.textContent("#stdin-label")),
     "label in Persian",
   );
+  await p.fill("#stdin", "");
+  await setCode(
+    p,
+    'تابع ریشه:\n    نام := ورودی "نام: "\n    سرچاپ "سلام " + نام\nپایان\n',
+  );
+  await p.click("#run");
+  await waiting();
+  ok(
+    /[\u0600-\u06ff]/.test(await p.textContent("#live-send")),
+    "prompt buttons in Persian",
+  );
+  await answer("مینا");
+  o = await settle(p, (t) => t.includes("سلام مینا"));
+  ok(o.includes("سلام مینا"), "Persian program reads live input: " + o);
   await p.click("#mode-seg [data-value=layout]");
   await p.waitForTimeout(300);
   ok(

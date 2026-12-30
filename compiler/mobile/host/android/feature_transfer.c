@@ -27,7 +27,7 @@ static JNIEnv *transfer_env(int *attached)
             transfer_download_mid = (*env)->GetStaticMethodID(
                 env, cls, "download", "(" TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR "ZZ)" TRANSFER_STR);
             transfer_upload_mid = (*env)->GetStaticMethodID(
-                env, cls, "upload", "(" TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR "ZZ)" TRANSFER_STR);
+                env, cls, "upload", "(" TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR "ZZZ)" TRANSFER_STR);
             transfer_pause_mid = (*env)->GetStaticMethodID(env, cls, "pause", "(" TRANSFER_STR ")Z");
             transfer_resume_mid = (*env)->GetStaticMethodID(env, cls, "resume", "(" TRANSFER_STR ")Z");
             transfer_cancel_mid = (*env)->GetStaticMethodID(env, cls, "cancel", "(" TRANSFER_STR ")Z");
@@ -143,7 +143,7 @@ const char *salam_host_transfer_download(const char *url, const char *path, cons
 }
 
 const char *salam_host_transfer_upload(const char *path, const char *url, const char *headers, const char *title,
-                                       const char *method, int wifi, int charging)
+                                       const char *method, int wifi, int charging, int resumable)
 {
     static char *copy;
     int attached;
@@ -161,7 +161,8 @@ const char *salam_host_transfer_upload(const char *path, const char *url, const 
     jstring s = NULL;
     if (jm != NULL) {
         s = (jstring)(*env)->CallStaticObjectMethod(env, transfer_cls, transfer_upload_mid, jp, ju, jh, jt, jm,
-                                                    wifi ? JNI_TRUE : JNI_FALSE, charging ? JNI_TRUE : JNI_FALSE);
+                                                    wifi ? JNI_TRUE : JNI_FALSE, charging ? JNI_TRUE : JNI_FALSE,
+                                                    resumable ? JNI_TRUE : JNI_FALSE);
     }
     const char *r = transfer_keep(env, s, &copy);
     (*env)->DeleteLocalRef(env, jp);

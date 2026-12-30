@@ -736,6 +736,122 @@ func sema_check_unused_funcs(s &: Sema, a &: at.Ast):
         )
     end
     s.file = save_file
+    sema_check_unused_globals(s, a)
+end
+
+func sema_global_candidate(s &: Sema, a &: at.Ast, v &: Symbol): bool:
+    if v.kind != SYM_VAR or v.is_pub or v.decl == 0 or at.KindOf(a, v.decl) != at.AST_VAR_DECL:
+        ret false
+    end
+    if str.Len(v.name) == 0 or byte_at(v.name, 0) == 95 or at.NameIsErr(v.name):
+        ret false
+    end
+    d := at.At(a, v.decl)
+    ret not d.synthetic and not d.is_extern and not d.is_pub and not pruned_somewhere(s, a, v.name)
+end
+
+func sema_mark_self_writes(a &: at.Ast, nid: int, name: str, writes &: HashMap<int, bool>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        if str.Equals(n.name, name):
+            writes.Put(nid, true)
+        end
+        ret
+    end
+    sema_mark_self_writes(a, n.a, name, writes)
+    sema_mark_self_writes(a, n.b, name, writes)
+    sema_mark_self_writes(a, n.c, name, writes)
+end
+
+func sema_mark_incdec(
+    a &: at.Ast, stmt: int, writes &: HashMap<int, bool>, names &: HashMap<str, bool>
+):
+    mut nid := stmt
+    if nid != 0 and at.KindOf(a, nid) == at.AST_EXPR_STMT:
+        nid = at.At(a, nid).a
+    end
+    if nid == 0 or at.KindOf(a, nid) != at.AST_INCDEC:
+        ret
+    end
+    target := at.At(a, nid).a
+    if target != 0 and at.KindOf(a, target) == at.AST_IDENTIFIER:
+        writes.Put(target, true)
+        names.Put(at.At(a, target).name, true)
+    end
+end
+
+func sema_check_unused_globals(s &: Sema, a &: at.Ast):
+    if at.PoisonedCount(a) > 0 or s.missing_import or s.has_layout_block or a.components.Len() > 0:
+        ret
+    end
+    gsc := scope_at(s, s.global)
+    mut found := Vector {} as Vector<int>
+    defer found.Free()
+    repeat gsc.symbols.Len() in i:
+        mut v := sym_at(s, gsc.symbols.Get(i))
+        if sema_global_candidate(s, a, v):
+            found.Push(gsc.symbols.Get(i))
+        end
+    end
+    if found.Len() == 0:
+        ret
+    end
+    mut writes := HashMap {} as HashMap<int, bool>
+    mut written := HashMap {} as HashMap<str, bool>
+    mut reads := HashMap {} as HashMap<str, bool>
+    own_std := pkg_in_stdlib(at.At(a, sym_at(s, found.Get(0)).decl).src_file)
+    repeat a.total in nid:
+        n := at.At(a, nid)
+        if not own_std and pkg_in_stdlib(n.src_file):
+            continue
+        end
+        if n.kind == at.AST_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+            name := at.At(a, n.a).name
+            writes.Put(n.a, true)
+            written.Put(name, true)
+            if wo_pure_value(a, n.b):
+                sema_mark_self_writes(a, n.b, name, writes)
+            end
+        else n.kind == at.AST_BLOCK:
+            each child in n.list:
+                sema_mark_incdec(a, child, writes, written)
+            end
+        else n.kind == at.AST_FOR:
+            sema_mark_incdec(a, n.c, writes, written)
+        end
+    end
+    repeat a.total in nid2:
+        n2 := at.At(a, nid2)
+        if n2.kind != at.AST_IDENTIFIER or writes.Has(nid2):
+            continue
+        end
+        if own_std or not pkg_in_stdlib(n2.src_file):
+            reads.Put(n2.name, true)
+        end
+    end
+    save_file := s.file
+    each id in found:
+        v2 := sym_at(s, id)
+        if not written.Has(v2.name) or reads.Has(v2.name):
+            continue
+        end
+        _sgu := sema_use_decl_file(s, a, v2.decl)
+        serr(
+            s,
+            59,
+            span_of(a, v2.decl),
+            co.Format1(
+                i18.Tr(
+                    "global '%s' is changed but nothing in the program reads it; remove it together with the statements that change it, or read it where it was meant to be used; mark it 'pub' only if other packages should read it"
+                ),
+                co.ArgStr(v2.name)
+            )
+        )
+    end
+    s.file = save_file
 end
 
 func check_toplevel(s &: Sema, a &: at.Ast, did: int):

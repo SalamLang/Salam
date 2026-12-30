@@ -1038,7 +1038,19 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
     end
     if k == at.AST_ASSIGN:
         n2 := at.Get(a, nid)
+        mut wsym := wo_target(s, a, n2.a)
+        was_used := wsym != 0 and sym_at(s, wsym).used
         tt := sema_check_expr(s, a, n2.a)
+        if wsym != 0 and tt >= 0:
+            tk := ty_at(s, tt).kind
+            if (n2.op != tok.TK_ASSIGN and tk == TY_STRUCT) or
+                (tk == TY_PTR and n2.b != 0 and at.KindOf(a, n2.b) != at.AST_LITERAL):
+                wsym = 0
+            end
+        end
+        if wsym != 0:
+            wo_record(s, wsym, was_used)
+        end
         if tt >= 0 and n2.b != 0 and (at.KindOf(a, n2.b) == at.AST_LITERAL or
             (at.KindOf(a, n2.b) == at.AST_LAMBDA and n2.op == tok.TK_ASSIGN)):
             s.expected = tt
@@ -1046,6 +1058,9 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
         mut vt := sema_check_expr(s, a, n2.b)
         if n2.op == tok.TK_ASSIGN:
             vt = retype_const_if_needed(s, a, n2.b, vt, tt)
+        end
+        if wsym != 0 and wo_pure_value(a, n2.b):
+            wo_record(s, wsym, was_used)
         end
         mut wroot := 0
         if n2.a != 0 and at.KindOf(a, n2.a) == at.AST_INDEX:
@@ -1852,7 +1867,11 @@ func check_stmt_body(s &: Sema, a &: at.Ast, nid: int):
             check_stmt(s, a, ea)
             ret
         end
-        th_check_try_stmt(s, a, nid, ea)
+        if ea != 0 and at.KindOf(a, ea) == at.AST_INCDEC:
+            wo_check_incdec(s, a, nid, ea)
+        else:
+            th_check_try_stmt(s, a, nid, ea)
+        end
         must_use_note(s, a, ea)
         ret
     end
@@ -1926,6 +1945,9 @@ func sema_check_block(s &: Sema, a &: at.Ast, block: int):
             _skip0 := 0
         else check_unused_loop_bind(s, a, v):
             _skip2 := 0
+        else v.kind == SYM_VAR and v.wrote and not v.used and v.decl != 0 and
+            str.Len(v.name) > 0 and byte_at(v.name, 0) != 95:
+            report_write_only(s, a, block, v)
         else v.kind == SYM_VAR and not v.used and v.decl != 0 and str.Len(v.name) > 0 and
             byte_at(v.name, 0) != 95 and not at.WasPruned(
                 a, s.file, v.name
@@ -1973,6 +1995,33 @@ func sema_check_block(s &: Sema, a &: at.Ast, block: int):
     end
     s.cur = saved
     lg.Log(s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, "exit block scope")
+end
+
+func wo_check_incdec(s &: Sema, a &: at.Ast, stmt: int, ea: int):
+    wsym := s.match_yield_active ? 0 : wo_target(s, a, at.At(a, ea).a)
+    was_used := wsym != 0 and sym_at(s, wsym).used
+    th_check_try_stmt(s, a, stmt, ea)
+    if wsym != 0:
+        wo_record(s, wsym, was_used)
+    end
+end
+
+func report_write_only(s &: Sema, a &: at.Ast, block: int, v &: Symbol):
+    if s.missing_import or at.Get(a, v.decl).synthetic or at.WasPruned(a, s.file, v.name) or
+        at.PoisonedCount(a) > 0 or wo_has_read(a, block, v.name):
+        ret
+    end
+    serr(
+        s,
+        59,
+        span_of(a, v.decl),
+        co.Format1(
+            i18.Tr(
+                "variable '%s' is changed but its value is never read; remove it together with the statements that change it, keeping any call you still need, or use the value where it was meant to be used"
+            ),
+            co.ArgStr(v.name)
+        )
+    )
 end
 
 func sema_check_var_decl(s &: Sema, a &: at.Ast, nid: int): int:

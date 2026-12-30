@@ -148,6 +148,18 @@ global.Module.onRuntimeInitialized = () => {
       fmt("تابع نمایش:\nسرچاپ 1\nپایان\n", "fa"),
     );
     check("format rejects an unclosed string", fmt('x := "a', "en") === "");
+    run("func main:\n    println 1\nend\n", "en");
+    check(
+      "a run reports parse and execution time",
+      Module._salam_web_parse_micros() >= 0 &&
+        Module._salam_web_exec_micros() >= 0,
+    );
+    lay('page:\n    title = "t"\nend\n', "en");
+    check(
+      "a page build reports parse time and no execution time",
+      Module._salam_web_parse_micros() >= 0 &&
+        Module._salam_web_exec_micros() === -1,
+    );
     const times = [];
     for (const c of cases) {
       const t0 = Date.now();

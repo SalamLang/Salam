@@ -110,7 +110,10 @@ and column of the first error, the compiler's message and its fix text. Click
 it to select the failing name in the editor; the line number in the gutter is
 marked red until the next run. The status line ends with the time of the last
 run in milliseconds, measured around the whole call into the compiler (it
-includes the worker round trip, and compile and run are not told apart).
+includes the worker round trip). Under the recent runs, a second line shows
+the time to lex and parse the open file, the time the interpreter spent running
+the program (console programs only) and the current size of the WebAssembly
+heap, which covers the compiler and the program and only grows.
 
 ## ↩️ Undo and redo
 

@@ -39,7 +39,10 @@
       }
       const out = compile[mode](src, lang);
       const failed = Module._salam_web_last_failed() === 1;
-      self.postMessage({ type: "done", id, out, failed });
+      const parse = Module._salam_web_parse_micros();
+      const exec = Module._salam_web_exec_micros();
+      const heap = Math.round((Module._sbrk(0) >>> 0) / 1024);
+      self.postMessage({ type: "done", id, out, failed, parse, exec, heap });
     } catch (error) {
       self.postMessage({ type: "crash", id, out: String(error) });
     }

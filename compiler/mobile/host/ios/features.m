@@ -20,5 +20,6 @@
 #include "feature_sensor.m"
 #include "feature_session.m"
 #include "feature_speech.m"
+#include "feature_system.m"
 #include "feature_transfer.m"
 #endif

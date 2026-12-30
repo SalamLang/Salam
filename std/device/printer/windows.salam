@@ -82,12 +82,79 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
     end
 
     func _os_has_dialog(): bool:
-        ret false
+        ret size(usize) as int == 8 and _w_proc("comdlg32.dll", "PrintDlgW") != null
     end
 
-    func _os_dialog(): bool:
-        _set_error("there is no print window here")
-        ret false
+    func _w_chosen(names: void*): str:
+        lock_at := _w_proc("kernel32.dll", "GlobalLock")
+        unlock_at := _w_proc("kernel32.dll", "GlobalUnlock")
+        if names == null or lock_at == null or unlock_at == null:
+            ret str.Clone("")
+        end
+        lock_memory := lock_at as extern stdcall func (void*) void* unlock := unlock_at as extern stdcall func (void*) i32
+        block := lock_memory(names)
+        if block == null:
+            ret str.Clone("")
+        end
+        offset := (block as u16*)[1] as int
+        out := _w_text(((block as i64) + ((offset * 2) as i64)) as void*)
+        _u := unlock(names)
+        ret out
+    end
+
+    func _w_free_global(block: void*):
+        free_at := _w_proc("kernel32.dll", "GlobalFree")
+        if block != null and free_at != null:
+            free := free_at as extern stdcall func (void*) void* _f := free(block)
+        end
+    end
+
+    func _os_dialog(path: str, job: Job): bool:
+        if path.Len() == 0:
+            _set_error("give the print window a file to print")
+            ret false
+        end
+        if not fs.Exists(path):
+            _set_error("there is no file " + path)
+            ret false
+        end
+        show_at := _w_proc("comdlg32.dll", "PrintDlgW")
+        why_at := _w_proc("comdlg32.dll", "CommDlgExtendedError")
+        owner_at := _w_proc("user32.dll", "GetActiveWindow")
+        if not _os_has_dialog() or why_at == null or owner_at == null:
+            _set_error("there is no print window here")
+            ret false
+        end
+        show := show_at as extern stdcall func (void*) i32
+        why := why_at as extern stdcall func () u32
+        owner := owner_at as extern stdcall func () void* ask := mem.AllocateZeroed(120 as u64)
+        base := ask as i64
+        (ask as u32*)[0] = 120 as u32
+        ((base + (8 as i64)) as usize*)[0] = owner() as usize
+        ((base + (40 as i64)) as u32*)[0] = 0x10000c as u32
+        copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
+        ((base + (52 as i64)) as u16*)[0] = copies as u16
+        mut ok := show(ask) != (0 as i32)
+        mode := ((base + (16 as i64)) as usize*)[0] as void*
+        names := ((base + (24 as i64)) as usize*)[0] as void*
+        if ok:
+            chosen := _w_chosen(names)
+            times := ((base + (52 as i64)) as u16*)[0] as int
+            plain := Job { printer = chosen, title = job.title }
+            ok = chosen.Len() > 0 and _w_shell_print(path, plain, times < 1 ? 1 : times)
+            if chosen.Len() == 0:
+                _set_error("the print window gave no printer")
+            end
+            mem.Free(chosen as void*)
+        else why() == (0 as u32):
+            _set_error("the print window was closed")
+        else:
+            _set_error("Windows cannot show the print window")
+        end
+        _w_free_global(mode)
+        _w_free_global(names)
+        mem.Free(ask)
+        ret ok
     end
 
     func _w_default(): str:

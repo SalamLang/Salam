@@ -1027,7 +1027,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
-- A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global that no function in the program reads. A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
+- A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.
 - An unknown marker such as `@unsafe "x"` is an error now. It was accepted and ignored before, so a misspelled `@leak` or `@must_use` had no effect.

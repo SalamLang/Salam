@@ -28,7 +28,7 @@ Fix the first error first. One mistake can cause others further down: misspell a
 
 ## Nothing unused {#unused}
 
-A variable, parameter, private function or import that nothing uses is an error: `E059`, `E062`, `E066` and `E082`. Usually the right fix is to delete it, or to notice that you forgot to use it. Starting the name with `_` silences the error, but keep that for the one real case: a signature you do not control. Changing a variable is not using it: a variable that is only assigned or counted up (`=`, `+=`, `++`) and never read is `E059` too, and so is a private global that no function reads. Writes through a field, an index or a method call, such as `items.Push(1)`, count as a use. Here every handler must take a user and a text, and `Shout` has no use for the user:
+A variable, parameter, private function or import that nothing uses is an error: `E059`, `E062`, `E066` and `E082`. Usually the right fix is to delete it, or to notice that you forgot to use it. Starting the name with `_` silences the error, but keep that for the one real case: a signature you do not control. Changing a variable is not using it: a variable that is only assigned or counted up (`=`, `+=`, `++`) and never read is `E059` too, and so is a private global of your program that no function reads (globals inside imported packages are not checked). Writes through a field, an index or a method call, such as `items.Push(1)`, count as a use. Here every handler must take a user and a text, and `Shout` has no use for the user:
 
 {{example.rules-unused}}
 

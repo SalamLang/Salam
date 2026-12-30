@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Native `map view`: zoom buttons, keyboard zoom and panning, a current position dot (`show location`), and the new `gui.mapview` package with opt-in online tiles kept in a disk cache, and `gui.mapfile` for offline tiles from MBTiles files. Apps that use `db.sqlite` now link SQLite on iOS. Checked headless on macOS. Part of #5677.
 - On Android 8 and newer every input with an `autocomplete` value takes part in Autofill at once, as virtual views, so a password manager can fill a username and a password together. `ui.AutofillCommit()` (`ثبت پرکردن خودکار`) says a sign-in succeeded, so Android may offer to save it. Built by CI only, not tried with a password manager or on a phone. Part of #5697.
 - `ble.ScanManufacturer` works in the browser, and the Bluetooth phone example connects: it shows the beats per minute of a heart rate sensor and talks to an ESP32-C3 running `examples/esp32c3/ble_board.salam`. The MIDI phone example plays the notes of a keyboard. Checked in headless Chromium with stand-in devices, not with real ones. Part of #5656 and #5663.
 - `device.files` reads and writes a folder the user picked, also on Android (tree URIs), iOS and the web: `RequestList`, `RequestRead`, `RequestSaveInto`, `FolderState` and `FolderEntries`. #5666.

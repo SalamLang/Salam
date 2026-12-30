@@ -5,8 +5,11 @@ import android.content.Intent
 import android.nfc.NdefMessage
 import android.nfc.NfcAdapter
 import android.nfc.Tag
+import android.nfc.tech.IsoDep
 import android.nfc.tech.Ndef
 import android.nfc.tech.NdefFormatable
+import android.nfc.tech.NfcA
+import android.nfc.tech.TagTechnology
 import android.os.Build
 
 @android.annotation.TargetApi(19)
@@ -31,6 +34,15 @@ object Nfc {
     private var message: NdefMessage? = null
     private var sequence = 0
     private var last = ""
+
+    private var raw = false
+    private var link: TagTechnology? = null
+    private var busy = false
+    private var answers = 0
+    private var answer = ""
+
+    // All talk with a raw tag happens here, one call at a time.
+    private val worker by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
 
     private fun adapter(): NfcAdapter? {
         val a = Host.activity ?: return null
@@ -71,7 +83,12 @@ object Nfc {
 
     /* The system turns reader mode off while the activity is paused and on again when it resumes. */
     @JvmStatic
-    fun start(): Boolean {
+    fun start(): Boolean = begin(false)
+
+    @JvmStatic
+    fun startRaw(): Boolean = begin(true)
+
+    private fun begin(rawTags: Boolean): Boolean {
         val a = Host.activity ?: return false
         val n = adapter() ?: return false
         if (!n.isEnabled) return false
@@ -80,11 +97,14 @@ object Nfc {
                 state = RUNNING
                 writeState = WRITE_IDLE
                 message = null
+                raw = rawTags
+                busy = false
                 ++generation
             }
         val flags =
             NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
-                NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V
+                NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V or
+                if (rawTags) NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK else 0
         a.runOnUiThread {
             if (!live(gen)) return@runOnUiThread
             try {
@@ -110,8 +130,11 @@ object Nfc {
                 state = IDLE
                 message = null
                 if (writeState == WRITE_WAITING) writeState = WRITE_IDLE
+                raw = false
+                busy = false
                 ++generation
             }
+        worker.execute { unlink(true) }
         val n = adapter()
         if (a != null && n != null) {
             a.runOnUiThread {
@@ -145,6 +168,88 @@ object Nfc {
         return true
     }
 
+    @JvmStatic
+    fun response(): String = synchronized(lock) { answer }
+
+    @JvmStatic
+    fun transceive(hex: String): Boolean {
+        val data =
+            try {
+                bytes(hex)
+            } catch (e: Exception) {
+                return false
+            }
+        val gen =
+            synchronized(lock) {
+                if (state != RUNNING || !raw || link == null || busy) return false
+                busy = true
+                generation
+            }
+        worker.execute {
+            val reply =
+                try {
+                    when (val t = synchronized(lock) { link }) {
+                        is IsoDep -> t.transceive(data)
+                        is NfcA -> t.transceive(data)
+                        else -> null
+                    }
+                } catch (e: Exception) {
+                    null
+                }
+            synchronized(lock) {
+                if (generation != gen) return@execute
+                busy = false
+                answers++
+                answer = answers.toString() + "\u001f" + (if (reply != null) "1" else "0") + "\u001f" + (if (reply != null) hex(reply) else "")
+            }
+            Host.nativeDevice(EVENT)
+        }
+        return true
+    }
+
+    private fun unlink(ignore: Boolean) {
+        val old =
+            synchronized(lock) {
+                val t = link
+                link = null
+                t
+            } ?: return
+        try {
+            old.close()
+        } catch (e: Exception) {
+        }
+        if (ignore) release(old.tag)
+    }
+
+    // Keeps the tag connected so that transceive can reach it.
+    private fun open(gen: Int, tag: Tag) {
+        unlink(false)
+        if (!live(gen)) return
+        val t: TagTechnology? = IsoDep.get(tag) ?: NfcA.get(tag)
+        if (t != null) {
+            try {
+                t.connect()
+                if (t is IsoDep) t.timeout = 5000
+            } catch (e: Exception) {
+                return
+            }
+        }
+        val text =
+            try {
+                describe(tag, null)
+            } catch (e: Exception) {
+                return
+            }
+        synchronized(lock) {
+            if (generation == gen && state == RUNNING) {
+                link = t
+                sequence++
+                last = sequence.toString() + "\u001f" + text
+            }
+        }
+        if (live(gen)) Host.nativeDevice(EVENT)
+    }
+
     private fun live(gen: Int): Boolean = synchronized(lock) { generation == gen && state == RUNNING }
 
     private fun bytes(hex: String): ByteArray = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -159,6 +264,10 @@ object Nfc {
     }
 
     private fun found(gen: Int, tag: Tag) {
+        if (synchronized(lock) { raw && generation == gen }) {
+            worker.execute { open(gen, tag) }
+            return
+        }
         val m = synchronized(lock) { if (generation == gen && state == RUNNING) message else return }
         val written = if (m != null) put(tag, m) else WRITE_IDLE
         val text =

@@ -4,6 +4,7 @@ import str
 
 include co "../sal_core.salam"
 include at "../ast.salam"
+include tok "../token.salam"
 include i18 "../i18n.salam"
 
 func analyze_lvalue(
@@ -38,6 +39,99 @@ func analyze_lvalue(
             is_proj = true
         end
     end
+end
+
+func wo_target(s &: Sema, a &: at.Ast, nid: int): int:
+    if nid == 0 or at.KindOf(a, nid) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name := at.At(a, nid).name
+    sym := scope_lookup(s, s.cur, name)
+    if sym == 0 or scope_lookup_local(s, s.global, name) == sym:
+        ret 0
+    end
+    v := sym_at(s, sym)
+    if v.kind != SYM_VAR or v.is_ref or v.loop_bind:
+        ret 0
+    end
+    if s.lam.Len() > 0:
+        top := s.lam.Get(s.lam.Len() - 1)
+        if not defined_within(s, s.cur, top.boundary, name):
+            ret 0
+        end
+    end
+    ret sym
+end
+
+func wo_pure_value(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_LITERAL or n.kind == at.AST_IDENTIFIER:
+        ret true
+    end
+    if n.kind == at.AST_CAST:
+        ret wo_pure_value(a, n.a)
+    end
+    if n.kind == at.AST_UNARY:
+        ret n.op != tok.TK_AMP and n.op != tok.TK_STAR and wo_pure_value(a, n.a)
+    end
+    if n.kind == at.AST_BINARY:
+        ret wo_pure_value(a, n.a) and wo_pure_value(a, n.b)
+    end
+    if n.kind == at.AST_TERNARY:
+        ret wo_pure_value(a, n.a) and wo_pure_value(a, n.b) and wo_pure_value(a, n.c)
+    end
+    ret false
+end
+
+func wo_stmt_is_incdec_of(a &: at.Ast, stmt: int, name: str): bool:
+    mut nid := stmt
+    if nid != 0 and at.KindOf(a, nid) == at.AST_EXPR_STMT:
+        nid = at.At(a, nid).a
+    end
+    if nid == 0 or at.KindOf(a, nid) != at.AST_INCDEC:
+        ret false
+    end
+    target := at.At(a, nid).a
+    ret target != 0 and at.KindOf(a, target) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, target).name, name)
+end
+
+func wo_has_read(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret str.Equals(n.name, name)
+    end
+    if n.kind == at.AST_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, n.a).name, name):
+        ret not wo_pure_value(a, n.b) and wo_has_read(a, n.b, name)
+    end
+    if n.kind == at.AST_FOR and wo_stmt_is_incdec_of(a, n.c, name):
+        ret wo_has_read(a, n.a, name) or wo_has_read(a, n.b, name) or wo_has_read(a, n.d, name)
+    end
+    if wo_has_read(a, n.a, name) or wo_has_read(a, n.b, name) or wo_has_read(a, n.c, name) or
+        wo_has_read(a, n.d, name):
+        ret true
+    end
+    each child in n.list:
+        if (n.kind != at.AST_BLOCK or not wo_stmt_is_incdec_of(a, child, name)) and
+            wo_has_read(a, child, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func wo_record(s &: Sema, sym: int, was_used: bool):
+    mut v := sym_at(s, sym)
+    v.used = was_used
+    v.wrote = true
+    sym_put(s, sym, v)
 end
 
 func sema_classify_write(s &: Sema, a &: at.Ast, nid: int, root_out &: int): int:

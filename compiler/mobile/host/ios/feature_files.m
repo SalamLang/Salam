@@ -162,6 +162,7 @@ static void files_deliver(int gen, NSString *dir, NSArray *records)
 @interface SalamFilesDelegate : NSObject <UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverPresentationControllerDelegate>
 @property(nonatomic) int gen;
 @property(nonatomic) BOOL saving;
+@property(nonatomic) BOOL folder;
 @property(nonatomic, weak) UIViewController *shown;
 @end
 
@@ -188,6 +189,14 @@ static SalamFilesDelegate *files_save_delegate;
     }
     if (urls.count == 0) {
         [self cancelled];
+        return;
+    }
+    if (self.folder) {
+        /* Access to the granted folder is held until the app ends, so its files are ordinary paths. */
+        NSURL *url = urls.firstObject;
+        [url startAccessingSecurityScopedResource];
+        NSString *name = files_plain(url.lastPathComponent);
+        files_finish_pick(gen, FILES_READY, [@[ url.path, name, @"inode/directory", @"0" ] componentsJoinedByString:@"\x1f"]);
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -367,6 +376,47 @@ static UIViewController *files_document_picker(NSArray<NSString *> *types, int m
     p.allowsMultipleSelection = multiple != 0;
     p.delegate = d;
     return p;
+}
+
+int salam_host_files_folder(void)
+{
+    pthread_mutex_lock(&files_mu);
+    int gen = 0;
+    if (files_pick_state != FILES_WAITING) {
+        files_pick_state = FILES_WAITING;
+        files_records = @"";
+        gen = ++files_pick_gen;
+    }
+    pthread_mutex_unlock(&files_mu);
+    if (gen == 0) {
+        return 0;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!files_live(gen, NO)) {
+            return;
+        }
+        UIDocumentPickerViewController *p = nil;
+        if (@available(iOS 14.0, *)) {
+            p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ files_type(@"public.folder") ]];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            if (@available(iOS 13.0, *)) {
+                p = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[ @"public.folder" ]
+                                                                           inMode:UIDocumentPickerModeOpen];
+            }
+#pragma clang diagnostic pop
+        }
+        SalamFilesDelegate *d = [SalamFilesDelegate new];
+        d.gen = gen;
+        d.folder = YES;
+        files_pick_delegate = d;
+        p.delegate = d;
+        if (p == nil || !files_present(p, d)) {
+            files_finish_pick(gen, FILES_FAILED, @"");
+        }
+    });
+    return 1;
 }
 
 int salam_host_files_open(const char *types, int multiple, int media)
@@ -577,6 +627,11 @@ void salam_host_files_clear(void)
     pthread_mutex_unlock(&files_mu);
 }
 #else
+int salam_host_files_folder(void)
+{
+    return 0;
+}
+
 int salam_host_files_open(const char *types, int multiple, int media)
 {
     (void)types;

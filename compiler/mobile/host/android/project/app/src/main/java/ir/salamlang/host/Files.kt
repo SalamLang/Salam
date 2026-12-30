@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -40,6 +41,10 @@ object Files {
     private var saveState = IDLE
     private var job: Job? = null
     private var swept = false
+    private var treeGen = -1
+    private var folderGen = 0
+    private var folderState = IDLE
+    private var entryRecords = ""
 
     private fun pickLive(gen: Int): Boolean = synchronized(lock) { pickGen == gen && pickState == WAITING }
 
@@ -143,6 +148,11 @@ object Files {
         if (code in PICK until PICK + SLOTS) {
             val gen = synchronized(lock) { pickGen }
             if (gen % SLOTS != code - PICK || !pickLive(gen)) return
+            if (synchronized(lock) { treeGen == gen }) {
+                val tree = if (ok) data?.data else null
+                if (tree == null) finishPick(gen, CANCELLED, "") else Thread { grant(gen, tree) }.start()
+                return
+            }
             val uris = if (ok) urisOf(data) else emptyList()
             if (uris.isEmpty()) {
                 finishPick(gen, CANCELLED, "")
@@ -157,6 +167,169 @@ object Files {
             } else {
                 Thread { copyOut(j, uri) }.start()
             }
+        }
+    }
+
+    @JvmStatic
+    fun folderState(): Int = synchronized(lock) { folderState }
+
+    @JvmStatic
+    fun entries(): String = synchronized(lock) { entryRecords }
+
+    /* Asks the user for a folder. The grant is kept, so the folder can be used again later. */
+    @JvmStatic
+    fun folder(): Boolean {
+        val a = Host.activity ?: return false
+        if (Build.VERSION.SDK_INT < 21) return false
+        val gen =
+            synchronized(lock) {
+                if (pickState == WAITING) return false
+                pickState = WAITING
+                records = ""
+                treeGen = ++pickGen
+                pickGen
+            }
+        a.runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                intent.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                )
+                a.startActivityForResult(intent, PICK + gen % SLOTS)
+            } catch (e: Exception) {
+                finishPick(gen, FAILED, "")
+            }
+        }
+        return true
+    }
+
+    @android.annotation.TargetApi(21)
+    private fun grant(gen: Int, tree: Uri) {
+        val a = Host.activity
+        try {
+            if (a == null || !foreign(a, tree)) throw IOException("bad uri")
+            val r = a.contentResolver
+            try {
+                r.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            } catch (e: SecurityException) {
+                r.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val folder = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            val name = plain(displayName(r, folder))
+            finishPick(gen, READY, folder.toString() + "\u001f" + name + "\u001finode/directory\u001f0")
+        } catch (e: Exception) {
+            finishPick(gen, FAILED, "")
+        }
+    }
+
+    /* Runs one folder request off the UI thread and keeps its answer unless it was cancelled. */
+    private fun folderJob(work: (Activity) -> String): Boolean {
+        val a = Host.activity ?: return false
+        if (Build.VERSION.SDK_INT < 21) return false
+        val gen =
+            synchronized(lock) {
+                if (folderState == WAITING) return false
+                folderState = WAITING
+                entryRecords = ""
+                ++folderGen
+            }
+        Thread {
+            var state = READY
+            var list = ""
+            try {
+                list = work(a)
+            } catch (e: Exception) {
+                state = FAILED
+            }
+            val live =
+                synchronized(lock) {
+                    val live = folderGen == gen && folderState == WAITING
+                    if (live) {
+                        folderState = state
+                        entryRecords = list
+                    }
+                    live
+                }
+            if (live) Host.nativeDevice(EVENT)
+        }.start()
+        return true
+    }
+
+    private fun document(a: Activity, text: String): Uri {
+        val uri = Uri.parse(text)
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT || !foreign(a, uri)) throw IOException("bad uri")
+        return uri
+    }
+
+    @JvmStatic
+    fun list(folder: String): Boolean =
+        folderJob { a ->
+            val dir = document(a, folder)
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(dir, DocumentsContract.getDocumentId(dir))
+            val columns =
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                )
+            val cursor = a.contentResolver.query(children, columns, null, null, null) ?: throw IOException("no list")
+            val found = ArrayList<Pair<String, String>>()
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    val child = DocumentsContract.buildDocumentUriUsingTree(dir, c.getString(0))
+                    val name = plain(c.getString(1) ?: "")
+                    val type = c.getString(2) ?: ""
+                    val isDir = type == DocumentsContract.Document.MIME_TYPE_DIR
+                    val mime = if (isDir) "inode/directory" else plain(type)
+                    val size = if (isDir || c.isNull(3)) 0L else c.getLong(3)
+                    found.add(name to (child.toString() + "\u001f" + name + "\u001f" + mime + "\u001f" + size))
+                }
+            }
+            found.sortedBy { it.first }.joinToString("\u001e") { it.second }
+        }
+
+    @JvmStatic
+    fun read(entry: String): Boolean =
+        folderJob { a ->
+            val uri = document(a, entry)
+            val dir = File(pickedDir(a), "read_" + System.currentTimeMillis())
+            if (!dir.mkdirs()) throw IOException("no cache")
+            val r = a.contentResolver
+            val mime = plain(r.getType(uri) ?: "")
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) throw IOException("a folder")
+            val name = plain(displayName(r, uri))
+            val out = File(dir, "0" + extension(mime, name))
+            val input = r.openInputStream(uri) ?: throw IOException("no stream")
+            val size = input.use { i -> out.outputStream().use { o -> copy(i, o) { true } } }
+            out.absolutePath + "\u001f" + name + "\u001f" + mime + "\u001f" + size
+        }
+
+    @JvmStatic
+    fun saveInto(folder: String, path: String, name: String, mime: String): Boolean =
+        folderJob { a ->
+            val dir = document(a, folder)
+            val from = File(path)
+            if (!from.isFile) throw IOException("no file")
+            val r = a.contentResolver
+            val made = DocumentsContract.createDocument(r, dir, mime, name) ?: throw IOException("no entry")
+            try {
+                val output = r.openOutputStream(made) ?: throw IOException("no stream")
+                val size = output.use { o -> from.inputStream().use { i -> copy(i, o) { true } } }
+                made.toString() + "\u001f" + plain(displayName(r, made)) + "\u001f" + mime + "\u001f" + size
+            } catch (e: Exception) {
+                DocumentsContract.deleteDocument(r, made)
+                throw e
+            }
+        }
+
+    @JvmStatic
+    fun folderCancel() {
+        synchronized(lock) {
+            folderGen++
+            folderState = IDLE
+            entryRecords = ""
         }
     }
 

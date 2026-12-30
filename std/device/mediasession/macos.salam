@@ -1,0 +1,506 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mediasession
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os
+    import os.dl
+    import str
+end
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    link dynamic "objc"
+    link framework "CoreFoundation"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+        func objc_allocateClassPair(superclass: void*, name: str, extra: usize): void*
+        func objc_registerClassPair(cls: void*)
+        func class_addMethod(cls: void*, selector: void*, imp: void*, types: str): i8
+        func objc_retain(value: void*): void*
+        func objc_release(value: void*)
+        func objc_autoreleasePoolPush(): void*
+        func objc_autoreleasePoolPop(pool: void*)
+        func CFRunLoopRunInMode(mode: void*, seconds: f64, once: u8): i32
+    end
+
+    const _MC_COMMANDS := 9
+
+    mut _mc_tried := false
+    mut _mc_lib := null as void*
+    mut _mc_target := null as void*
+    mut _mc_on := false
+    mut _mc_watch := 0
+    mut _mc_info := null as void*
+    mut _mc_address := null as void*
+    mut _mc_image := null as void*
+    mut _mc_old_image := null as void*
+    mut _mc_block := null as void*
+    mut _mc_heard := Vector {} as Vector<void*>
+
+    struct _McSize:
+        pub w: f64 = 0.0
+        pub h: f64 = 0.0
+    end
+
+    func _mc0(recv: void*, name: str): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+    end
+
+    func _mc1(recv: void*, name: str, a: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(
+            recv, sel_registerName(name), a
+        )
+    end
+
+    func _mc2(recv: void*, name: str, a: void*, b: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*, void*) void* ret f(
+            recv, sel_registerName(name), a, b
+        )
+    end
+
+    func _mc_long(recv: void*, name: str, a: i64):
+        if recv != null:
+            f := (&objc_msgSend) as extern func (void*, void*, i64) void* _r := f(
+                recv, sel_registerName(name), a
+            )
+        end
+    end
+
+    func _mc_flag(recv: void*, name: str, a: bool):
+        if recv != null:
+            f := (&objc_msgSend) as extern func (void*, void*, i8) void* _r := f(
+                recv, sel_registerName(name), a ? 1 as i8 : 0 as i8
+            )
+        end
+    end
+
+    func _mc_yes(recv: void*, name: str, a: void*): bool:
+        if recv == null:
+            ret false
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) u8
+        ret (f(recv, sel_registerName(name), a) as int) != 0
+    end
+
+    func _mc_double(recv: void*, name: str): f64:
+        if not _mc_yes(recv, "respondsToSelector:", sel_registerName(name)):
+            ret 0.0
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) f64
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _mc_text(s: str): void*:
+        f := (&objc_msgSend) as extern func (void*, void*, str) void* ret f(
+            objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), s
+        )
+    end
+
+    func _mc_number(v: f64): void*:
+        f := (&objc_msgSend) as extern func (void*, void*, f64) void* ret f(
+            objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"), v
+        )
+    end
+
+    func _mc_key(name: str): void*:
+        cell := dl.Sym(_mc_lib, name)
+        ret cell == null ? null as void* : (cell as void**)[0]
+    end
+
+    func _mc_put(key: str, value: void*):
+        name := _mc_key(key)
+        if _mc_info == null or name == null:
+            ret
+        end
+        if value == null:
+            _r := _mc1(_mc_info, "removeObjectForKey:", name)
+        else:
+            _r := _mc2(_mc_info, "setObject:forKey:", value, name)
+        end
+    end
+
+    func _mc_center(): void*:
+        ret _mc0(objc_getClass("MPNowPlayingInfoCenter"), "defaultCenter")
+    end
+
+    func _mc_commander(): void*:
+        ret _mc0(objc_getClass("MPRemoteCommandCenter"), "sharedCommandCenter")
+    end
+
+    func _mc_command_name(i: int): str:
+        names := [
+            "playCommand", "pauseCommand", "togglePlayPauseCommand", "stopCommand",
+            "nextTrackCommand", "previousTrackCommand", "changePlaybackPositionCommand",
+            "skipForwardCommand", "skipBackwardCommand"
+        ]
+        ret names[i]
+    end
+
+    func _mc_ready(): bool:
+        if not _mc_tried:
+            _mc_tried = true
+            _app := dl.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+            _mc_lib = dl.Open("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
+        end
+        ret _mc_lib != null and objc_getClass("MPNowPlayingInfoCenter") != null
+    end
+
+    export:
+        func salam_media_mac_command(_this: void*, _cmd: void*, event: void*): i64:
+            if not _mc_on:
+                ret 200
+            end
+            command := _mc0(event, "command")
+            each i, one in _mc_heard:
+                if one == command:
+                    seconds := i == 6 ? _mc_double(
+                        event, "positionTime"
+                    ) : _mc_double(event, "interval")
+                    ret _give((i + 1) as Command, seconds) ? 0 : 200
+                end
+            end
+            ret 200
+        end
+
+        func salam_media_mac_load(self: void*, _cmd: void*, address: void*):
+            pool := objc_autoreleasePoolPush()
+            text := _mc0(address, "UTF8String")
+            path := text != null and (text as u8*)[0] == (47 as u8)
+            url := path ? _mc1(
+                objc_getClass("NSURL"), "fileURLWithPath:", address
+            ) : _mc1(objc_getClass("NSURL"), "URLWithString:", address)
+            data := url == null ? null as void* : _mc1(
+                objc_getClass("NSData"), "dataWithContentsOfURL:", url
+            )
+            mut loaded := false
+            if data != null:
+                image := _mc1(_mc0(objc_getClass("NSImage"), "alloc"), "initWithData:", data)
+                if image != null:
+                    loaded = true
+                    pair := _mc2(
+                        objc_getClass("NSDictionary"),
+                        "dictionaryWithObject:forKey:",
+                        image,
+                        address
+                    )
+                    send := (&objc_msgSend) as extern func (void*, void*, void*, void*, i8) void* _r := send(
+                        self,
+                        sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+                        sel_registerName("salamMediaArt:"),
+                        pair,
+                        0 as i8
+                    )
+                    objc_release(image)
+                end
+            end
+            if not loaded:
+                send := (&objc_msgSend) as extern func (void*, void*, void*, void*, i8) void* _r := send(
+                    self,
+                    sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+                    sel_registerName("salamMediaFailed:"),
+                    address,
+                    0 as i8
+                )
+            end
+            objc_autoreleasePoolPop(pool)
+        end
+
+        func salam_media_mac_failed(_this: void*, _cmd: void*, address: void*):
+            if address == _mc_address and _mc_address != null:
+                objc_release(_mc_address)
+                _mc_address = null
+            end
+        end
+
+        func salam_media_mac_art(_this: void*, _cmd: void*, pair: void*):
+            image := _mc1(pair, "objectForKey:", _mc_address)
+            if not _mc_on or _mc_address == null or image == null:
+                ret
+            end
+            if _mc_old_image != null:
+                objc_release(_mc_old_image)
+            end
+            _mc_old_image = _mc_image
+            _mc_image = objc_retain(image)
+            size := _McSize { w = 600.0, h = 600.0 }
+            make := (&objc_msgSend) as extern func (void*, void*, _McSize, void*) void* art := make(
+                _mc0(objc_getClass("MPMediaItemArtwork"), "alloc"),
+                sel_registerName("initWithBoundsSize:requestHandler:"),
+                size,
+                _mc_block
+            )
+            if art != null:
+                _mc_put("MPMediaItemPropertyArtwork", art)
+                objc_release(art)
+                _mc_show()
+            end
+        end
+
+        func salam_media_mac_picture(_block: void*, _w: f64, _h: f64): void*:
+            ret _mc_image
+        end
+    end
+
+    func _mc_make_block(): void*:
+        kind := dl.Sym(dl.Open("/usr/lib/libSystem.B.dylib"), "_NSConcreteGlobalBlock")
+        if kind == null:
+            ret null
+        end
+        descriptor := mem.MustAllocateZeroed(16 as u64) as u64*
+        descriptor[1] = 32 as u64
+        block := mem.MustAllocateZeroed(32 as u64) as void**
+        block[0] = kind
+        (block as i32*)[2] = (1 << 28) as i32
+        block[2] = &salam_media_mac_picture
+        block[3] = descriptor as void*
+        ret block as void*
+    end
+
+    func _mc_make_target(): void*:
+        cls := objc_allocateClassPair(objc_getClass("NSObject"), "SalamMediaTarget", 0 as usize)
+        if cls == null:
+            ret null
+        end
+        _a := class_addMethod(
+            cls, sel_registerName("salamMediaCommand:"), &salam_media_mac_command, "q@:@"
+        )
+        _b := class_addMethod(
+            cls, sel_registerName("salamMediaLoad:"), &salam_media_mac_load, "v@:@"
+        )
+        _c := class_addMethod(cls, sel_registerName("salamMediaArt:"), &salam_media_mac_art, "v@:@")
+        _d := class_addMethod(
+            cls, sel_registerName("salamMediaFailed:"), &salam_media_mac_failed, "v@:@"
+        )
+        objc_registerClassPair(cls)
+        ret _mc0(_mc0(cls, "alloc"), "init")
+    end
+
+    func _mc_elapsed():
+        _mc_put("MPNowPlayingInfoPropertyElapsedPlaybackTime", _mc_number(_now_at()))
+        _mc_put(
+            "MPNowPlayingInfoPropertyPlaybackRate",
+            _mc_number(_state == Playback.Playing ? _rate : 0.0)
+        )
+    end
+
+    func _mc_show():
+        pool := objc_autoreleasePoolPush()
+        _mc_elapsed()
+        center := _mc_center()
+        shown := _state == Playback.Stopped ? null as void* : _mc_info
+        _a := _mc1(center, "setNowPlayingInfo:", shown)
+        state := match _state:
+            Playback.Playing: 1 end
+            Playback.Paused: 2 end
+            else: 3 end
+        end
+        _mc_long(center, "setPlaybackState:", state as i64)
+        objc_autoreleasePoolPop(pool)
+    end
+
+    func _mc_pump():
+        mode := dl.Sym(
+            dl.Open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"),
+            "kCFRunLoopDefaultMode"
+        )
+        if mode != null:
+            pool := objc_autoreleasePoolPush()
+            _r := CFRunLoopRunInMode((mode as void**)[0], 0.0, 0 as u8)
+            objc_autoreleasePoolPop(pool)
+        end
+    end
+
+    func _os_supported(): bool:
+        ret _mc_ready()
+    end
+
+    func _os_start(_name: str): bool:
+        if not _mc_ready():
+            ret false
+        end
+        pool := objc_autoreleasePoolPush()
+        if _mc_target == null:
+            _mc_target = _mc_make_target()
+            _mc_block = _mc_make_block()
+        end
+        commander := _mc_commander()
+        if _mc_target == null or commander == null:
+            objc_autoreleasePoolPop(pool)
+            ret false
+        end
+        _mc_info = objc_retain(_mc0(objc_getClass("NSMutableDictionary"), "dictionary"))
+        action := sel_registerName("salamMediaCommand:")
+        repeat _MC_COMMANDS in i:
+            one := _mc0(commander, _mc_command_name(i))
+            _mc_heard.Push(one)
+            _r := _mc2(one, "addTarget:action:", _mc_target, action)
+        end
+        _mc_on = true
+        _c := _os_commands()
+        _i := _os_info()
+        objc_autoreleasePoolPop(pool)
+        _mc_watch = device.Watch(
+            100, ():
+            _mc_pump()
+            ret _queue.Len() > 0
+            end
+        )
+        ret true
+    end
+
+    func _os_stop(): bool:
+        if not _mc_on:
+            ret true
+        end
+        _mc_on = false
+        if _mc_watch != 0:
+            device.Unwatch(_mc_watch)
+            _mc_watch = 0
+        end
+        pool := objc_autoreleasePoolPush()
+        each one in _mc_heard:
+            _r := _mc1(one, "removeTarget:", _mc_target)
+        end
+        _mc_heard.Clear()
+        center := _mc_center()
+        _a := _mc1(center, "setNowPlayingInfo:", null)
+        _mc_long(center, "setPlaybackState:", 3 as i64)
+        objc_release(_mc_info)
+        _mc_info = null
+        if _mc_address != null:
+            objc_release(_mc_address)
+            _mc_address = null
+        end
+        objc_autoreleasePoolPop(pool)
+        ret true
+    end
+
+    func _os_alive(): bool:
+        ret _mc_on
+    end
+
+    func _mc_artwork():
+        mut address := str.Clone("")
+        each scheme in ["/", "https://", "http://", "file://", "data:image/"]:
+            if _info.artwork.StartsWith(scheme):
+                mem.Free(address as void*)
+                address = str.Clone(_info.artwork)
+                break
+            end
+        end
+        if address.Len() == 0 and _info.artwork.Len() > 0 and not _info.artwork.Includes(":"):
+            mem.Free(address as void*)
+            here := os.Cwd()
+            address = here + "/" + _info.artwork
+            mem.Free(here as void*)
+        end
+        wanted := address.Len() == 0 ? null as void* : _mc_text(address)
+        mem.Free(address as void*)
+        if wanted != null and _mc_address != null and _mc_yes(
+            _mc_address, "isEqualToString:", wanted
+        ):
+            ret
+        end
+        if _mc_address != null:
+            objc_release(_mc_address)
+            _mc_address = null
+        end
+        _mc_put("MPMediaItemPropertyArtwork", null)
+        if wanted != null and _mc_block != null:
+            _mc_address = objc_retain(wanted)
+            _r := _mc2(
+                _mc_target,
+                "performSelectorInBackground:withObject:",
+                sel_registerName("salamMediaLoad:"),
+                _mc_address
+            )
+        end
+    end
+
+    func _os_info(): bool:
+        if not _mc_on:
+            ret false
+        end
+        pool := objc_autoreleasePoolPush()
+        _mc_put("MPMediaItemPropertyTitle", _mc_text(_info.title))
+        _mc_put("MPMediaItemPropertyArtist", _mc_text(_info.artist))
+        _mc_put("MPMediaItemPropertyAlbumTitle", _mc_text(_info.album))
+        _mc_put(
+            "MPMediaItemPropertyPlaybackDuration",
+            _info.duration > 0.0 ? _mc_number(_info.duration) : null
+        )
+        _mc_artwork()
+        _mc_show()
+        objc_autoreleasePoolPop(pool)
+        ret true
+    end
+
+    func _os_playback(_jumped: bool): bool:
+        if not _mc_on:
+            ret false
+        end
+        _mc_show()
+        ret true
+    end
+
+    func _os_commands(): bool:
+        if not _mc_on:
+            ret false
+        end
+        pool := objc_autoreleasePoolPush()
+        either := _accepts(Command.Toggle)
+        seeks := _accepts(Command.SeekTo)
+        repeat _MC_COMMANDS in i:
+            command := (i + 1) as Command
+            mut live := _accepts(command)
+            if command == Command.Play or command == Command.Pause:
+                live = live or either
+            end
+            if command == Command.Toggle:
+                live = either or _accepts(Command.Play) or _accepts(Command.Pause)
+            end
+            if command == Command.SkipForward or command == Command.SkipBack:
+                live = live or seeks
+                steps := _mc1(objc_getClass("NSArray"), "arrayWithObject:", _mc_number(_skip))
+                _r := _mc1(_mc_heard[i], "setPreferredIntervals:", steps)
+            end
+            _mc_flag(_mc_heard[i], "setEnabled:", live)
+        end
+        objc_autoreleasePoolPop(pool)
+        ret true
+    end
+
+    func _os_devices(): bool:
+        ret false
+    end
+
+    func _os_tick(): bool:
+        _mc_pump()
+        ret _queue.Len() > 0
+    end
+end

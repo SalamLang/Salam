@@ -105,6 +105,7 @@ mut g_names := Vector {} as Vector<str>
 mut g_texts := Vector {} as Vector<str>
 mut g_active := -1
 mut g_main_text := ""
+mut g_renaming := -1
 mut g_err_file := -1
 mut g_fs_written := Vector {} as Vector<str>
 mut el_stdin := 0 as i64
@@ -244,6 +245,10 @@ func T(key: str): str:
         "file_add":
             if g_lang == "fa": ret "فایل تازه" end
             ret "New file"
+        end
+        "file_rename":
+            if g_lang == "fa": ret "تغییر نام پرونده" end
+            ret "Rename file"
         end
         "file_delete":
             if g_lang == "fa": ret "پاک کردن فایل" end
@@ -1381,7 +1386,9 @@ func render_tabs():
     until i < g_names.Len():
         html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + "\"><button type=\"button\" class=\"tab" +
             (g_active == i ? " on" : "") + "\" data-tab=\"" + i + "\">" + esc_html(g_names.Get(i)) +
-            "</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
+            "</button><button type=\"button\" class=\"tab-ren\" data-ren=\"" + i + "\" aria-label=\"" +
+            esc_html(T("file_rename")) + "\" title=\"" + esc_html(T("file_rename")) +
+            "\">✎</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
             esc_html(T("file_delete")) + "\">x</button></span>"
         i++
     end
@@ -1404,6 +1411,13 @@ func render_tabs():
         dom.OnEvent(dom.ItemAt(xs, k), "click", (): ret delete_file(which) end)
         k++
     end
+    rens := dom.QueryAll("#tabs .tab-ren")
+    k = 0
+    until k < dom.CountOf(rens):
+        which := dom.GetAttr(dom.ItemAt(rens, k), "data-ren").ToInt()
+        dom.OnEvent(dom.ItemAt(rens, k), "click", (): ret show_rename(which) end)
+        k++
+    end
     add := dom.QueryAll("#tabs .tab-add")
     if dom.CountOf(add) > 0:
         dom.OnEvent(dom.ItemAt(add, 0), "click", (): ret show_new_file() end)
@@ -1412,6 +1426,7 @@ end
 
 func switch_tab(which: int):
     if which == g_active: ret end
+    hide_new_file()
     sync_active()
     g_active = which
     text := which == -1 ? g_main_text : g_texts.Get(which)
@@ -1423,12 +1438,47 @@ func switch_tab(which: int):
 end
 
 func show_new_file():
+    g_renaming = -1
+    dom.RemoveClass(el_newfile, "bad")
     dom.SetBool(el_newfile, "hidden", false)
     dom.SetValue(el_newfile, "")
     dom.Call0(el_newfile, "focus")
 end
 
+func show_rename(which: int):
+    if which < 0 or which >= g_names.Len(): ret end
+    show_new_file()
+    g_renaming = which
+    dom.SetValue(el_newfile, g_names.Get(which))
+    dom.Call0(el_newfile, "select")
+end
+
+func typed_name(typed: str): str:
+    mut name := str.Trim(typed)
+    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    ret name
+end
+
+func rename_file(typed: str):
+    which := g_renaming
+    if which < 0 or which >= g_names.Len(): ret end
+    name := typed_name(typed)
+    if name != g_names.Get(which):
+        if snippet.ValidName(name) == false or file_exists(name):
+            dom.AddClass(el_newfile, "bad")
+            ret
+        end
+        sync_active()
+        g_names.Set(which, name)
+        render_tabs()
+        save_files()
+        schedule_run()
+    end
+    hide_new_file()
+end
+
 func hide_new_file():
+    g_renaming = -1
     dom.SetBool(el_newfile, "hidden", true)
 end
 
@@ -1443,8 +1493,7 @@ func file_exists(name: str): bool:
 end
 
 func add_file(typed: str):
-    mut name := str.Trim(typed)
-    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    name := typed_name(typed)
     if snippet.ValidName(name) == false or file_exists(name) or g_names.Len() >= snippet.MaxFiles() - 1:
         dom.AddClass(el_newfile, "bad")
         ret
@@ -1466,6 +1515,7 @@ end
 
 func delete_file(which: int):
     if which < 0 or which >= g_names.Len(): ret end
+    hide_new_file()
     sync_active()
     if g_active == which: g_active = -1 end
     if g_active > which: g_active-- end
@@ -1481,6 +1531,7 @@ func delete_file(which: int):
 end
 
 func reset_files():
+    hide_new_file()
     g_names.Clear()
     g_texts.Clear()
     g_active = -1
@@ -1493,7 +1544,11 @@ func on_newfile_key(ev: i64):
     key := dom.GetStr(ev, "key")
     if key == "Enter":
         dom.PreventDefault(ev)
-        add_file(dom.GetValue(el_newfile))
+        if g_renaming >= 0:
+            rename_file(dom.GetValue(el_newfile))
+        else:
+            add_file(dom.GetValue(el_newfile))
+        end
     else key == "Escape":
         dom.PreventDefault(ev)
         hide_new_file()
@@ -1856,7 +1911,7 @@ func jump_to_error():
 end
 
 func show_result(view: str, src: str, force: bool):
-    key := view + "|" + cache_base(src)
+    key := view + "|" + g_cache_base
     out := cache_out(view)
     failed := g_cache.failed
     if view == "run" and g_mode == "layout":

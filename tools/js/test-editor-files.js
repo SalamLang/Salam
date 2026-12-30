@@ -2,6 +2,13 @@ const { chromium } = require("playwright-core");
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const chrome = [
+  process.env.CHROME,
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+].find((f) => f && fs.existsSync(f));
 const dir = process.argv[2];
 if (!dir) {
   console.error(
@@ -35,7 +42,7 @@ const types = {
     .listen(0);
   const base = `http://127.0.0.1:${srv.address().port}/`;
   const b = await chromium.launch({
-    executablePath: process.env.CHROME,
+    executablePath: chrome,
     args: ["--no-sandbox"],
   });
   let fail = 0;
@@ -161,6 +168,44 @@ const types = {
   );
   o = await settle(q, (t) => t.trim() === "42");
   ok(o.trim() === "42", "shared workspace runs");
+
+  await p.click("#tabs .tab-ren");
+  ok(
+    (await p.inputValue("#newfile")) === "util.salam",
+    "rename starts with the old name",
+  );
+  await p.fill("#newfile", "main");
+  await p.press("#newfile", "Enter");
+  ok(
+    (
+      await p.$$eval("#tabs .tab", (e) => e.map((x) => x.textContent))
+    ).join() === "main.salam,util.salam",
+    "rename to a taken name refused",
+  );
+  await p.fill("#newfile", "maths");
+  await p.press("#newfile", "Enter");
+  await p.waitForTimeout(300);
+  ok(
+    (
+      await p.$$eval("#tabs .tab", (e) => e.map((x) => x.textContent))
+    ).join() === "main.salam,maths.salam",
+    "file renamed",
+  );
+  o = await settle(p, (t) => /not found/.test(t));
+  ok(/included file not found/.test(o), "old name is gone from the compiler");
+  await p.click("#tabs .tab[data-tab='-1']");
+  await setCode(p, mainSrc.replace('"util.salam"', '"maths.salam"'));
+  o = await settle(p, (t) => t.trim() === "42");
+  ok(o.trim() === "42", "program includes the renamed file: " + o.slice(0, 80));
+  await p.reload();
+  await p.waitForSelector("#code");
+  await p.waitForTimeout(800);
+  ok(
+    (
+      await p.$$eval("#tabs .tab", (e) => e.map((x) => x.textContent))
+    ).join() === "main.salam,maths.salam",
+    "new name survives a reload",
+  );
 
   await p.click("#tabs .tab-x");
   await p.waitForTimeout(300);

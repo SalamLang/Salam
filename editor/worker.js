@@ -5,10 +5,11 @@
   let live = false;
   let job = 0;
   let asked = 0;
+  const tag = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   self.salamReadLine = () => {
     if (!live) return "";
-    const key = `${live}-${job}-${++asked}`;
+    const key = `${live}-${tag}-${job}-${++asked}`;
     const out = Module.UTF8ToString(Module._salam_web_shown());
     self.postMessage({ type: "input", id: job, key, out });
     for (;;) {

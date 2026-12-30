@@ -81,6 +81,29 @@ int salam_host_location_unwatch(void)
     return was;
 }
 
+int salam_host_location_background(int on, const char *notice)
+{
+    int attached;
+    int r = 0;
+    JNIEnv *env = salam_jni_env(&attached);
+    if (env == NULL) {
+        return 0;
+    }
+    jclass cls = location_class(env);
+    jmethodID mid = cls != NULL ? (*env)->GetStaticMethodID(env, cls, "background", "(ZLjava/lang/String;)Z") : NULL;
+    jstring text = mid != NULL ? salam_jni_str(env, notice != NULL ? notice : "") : NULL;
+    if (text != NULL) {
+        r = (*env)->CallStaticBooleanMethod(env, cls, mid, (jboolean)(on != 0), text) ? 1 : 0;
+        (*env)->DeleteLocalRef(env, text);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        r = 0;
+    }
+    salam_jni_done(attached);
+    return r;
+}
+
 int salam_host_location_fix_get(double *out)
 {
     pthread_mutex_lock(&location_mu);

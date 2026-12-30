@@ -403,7 +403,10 @@ xcrun simctl launch booted app.salam.app
 (`camera`, `microphone`, `location`, `notifications`, `contacts`, `bluetooth`) for the usage description
 the system shows in its permission dialog. The build adds
 `NSLocationWhenInUseUsageDescription` when the program calls
-`device.RequestLocation`, and the camera and photo library descriptions when
+`device.RequestLocation`. `device.SetBackgroundLocation` keeps a location watch going
+in the background; only a program that calls it gets the foreground service and
+its permissions on Android, or the `location` background mode and
+`NSLocationAlwaysAndWhenInUseUsageDescription` on iOS. The camera and photo library descriptions when
 it calls `device.PickPhoto` or `device.TakePhoto`. The default target is the
 simulator; `--device` builds for a phone (see below). `--icon icon.png` (one square PNG, 1024 px is best) is compiled into an
 AppIcon asset catalog with actool, or written as loose PNG files when actool is missing.

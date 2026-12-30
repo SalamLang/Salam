@@ -261,6 +261,12 @@ server.listen(0, "127.0.0.1", async () => {
       (await page.textContent("#output")).indexOf("line 2") >= 0,
       await page.textContent("#output"),
     );
+    const metrics = await page.textContent("#metrics");
+    check(
+      "a run shows parse time, execution time and Wasm memory",
+      /Parse .+ · Execution .+ · Wasm memory \d+ MB/.test(metrics),
+      metrics,
+    );
     await page.click('#mode-seg [data-value="layout"]');
     await page.waitForFunction(
       () => /ok|err/.test(document.querySelector("#status").className),
@@ -610,6 +616,60 @@ server.listen(0, "127.0.0.1", async () => {
       /done · \d+ ms$/.test(b.status),
       b.status,
     );
+  }
+
+  for (const lang of ["en", "fa"]) {
+    const chart = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await chart.addInitScript((l) => {
+      try {
+        localStorage.setItem("salam_lang", l);
+        localStorage.setItem("salam_runs", "100,400x,200");
+        localStorage.setItem("salam_autorun", "0");
+      } catch (error) {}
+    }, lang);
+    await chart.goto(url, { waitUntil: "load" });
+    if (wantWasm)
+      await chart.waitForSelector("#run:not([disabled])", { timeout: 120000 });
+    await chart.waitForSelector("#runs-bars .rbar");
+    const bars = await chart.$$eval("#runs-bars .rbar", (list) =>
+      list.map((e) => e.getBoundingClientRect().toJSON()),
+    );
+    const first = bars.slice(0, 3);
+    check(
+      lang + ": the run time bars share a baseline",
+      first.every((b) => Math.abs(b.bottom - first[0].bottom) < 1),
+      JSON.stringify(first),
+    );
+    check(
+      lang + ": the run time bars follow the reading direction",
+      lang === "fa"
+        ? first[0].x > first[1].x && first[1].x > first[2].x
+        : first[0].x < first[1].x && first[1].x < first[2].x,
+      JSON.stringify(first.map((b) => b.x)),
+    );
+    check(
+      lang + ": a longer run draws a taller bar",
+      first[1].height > first[2].height && first[2].height > first[0].height,
+      JSON.stringify(first.map((b) => b.height)),
+    );
+    await chart.hover('#runs-bars .rcol[data-i="1"]');
+    const readout = await chart.textContent("#runs-readout");
+    check(
+      lang + ": pointing at a bar shows its time",
+      readout.includes("400"),
+      readout,
+    );
+    await chart.focus('#runs-bars .rcol[data-i="1"]');
+    await chart.keyboard.press(lang === "fa" ? "ArrowRight" : "ArrowLeft");
+    const older = await chart.textContent("#runs-readout");
+    check(
+      lang + ": the arrow keys walk through the runs",
+      older.includes("100"),
+      older,
+    );
+    await chart.close();
   }
 
   await page.setViewportSize({ width: 390, height: 844 });

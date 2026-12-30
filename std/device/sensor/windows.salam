@@ -40,6 +40,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     mut _win_string_proc := null as void*
     mut _win_delete_proc := null as void*
     mut _win_sleep_proc := null as void*
+    mut _win_clock_proc := null as void*
     mut _win_trace := false
     mut _win_objects := Vector {} as Vector<void*>
     mut _win_on := Vector {} as Vector<bool>
@@ -173,6 +174,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             _win_string_proc = _win_proc("combase.dll", "WindowsCreateString")
             _win_delete_proc = _win_proc("combase.dll", "WindowsDeleteString")
             _win_sleep_proc = _win_proc("kernel32.dll", "Sleep")
+            _win_clock_proc = _win_proc("kernel32.dll", "GetSystemTimeAsFileTime")
             keep := _win_proc("combase.dll", "CoIncrementMTAUsage")
             if _win_guid_proc != null and _win_factory_proc != null and _win_string_proc != null and _win_delete_proc != null and _win_sleep_proc != null and keep != null:
                 cookie := _win_cell()
@@ -383,7 +385,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         _r := f(obj, want as u32)
     end
 
-    func _win_steps(obj: void*, ok &: bool): f64:
+    func _win_steps(obj: void*, ok &: bool, stamp &: i64): f64:
         second := _win_query(obj, "{E5A406DF-2B81-4ADD-B2FF-77AB6C98BA19}")
         mut total := 0
         mut found := false
@@ -397,6 +399,10 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
                     one := _win_take(cell)
                     if r >= (0 as i32) and one != null:
                         total += _win_int(one, 7)
+                        at := _win_ticks(one, 8)
+                        if at > stamp:
+                            stamp = at
+                        end
                         found = true
                         _win_release(one)
                     end
@@ -407,6 +413,33 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         end
         ok = found
         ret total as f64
+    end
+
+    func _win_accuracy(level: int): int:
+        ret level < 2 ? 0 : (level > 3 ? 3 : level)
+    end
+
+    func _win_yaw_accuracy(reading: void*): int:
+        more := _win_query(reading, "{D1AC9824-3F5A-49A2-BC7B-1180BC38CD2B}")
+        if more == null:
+            ret 0
+        end
+        level := _win_int(more, 6)
+        _win_release(more)
+        ret _win_accuracy(level)
+    end
+
+    func _win_time(stamp: i64): f64:
+        now := (time.MonoMillis() as f64) / 1000.0
+        if stamp <= (0 as i64) or _win_clock_proc == null:
+            ret now
+        end
+        cell := _win_cell()
+        read := _win_clock_proc as extern stdcall func (void*)
+        read(cell)
+        age := ((cell as i64*)[0] - stamp) as f64 / 10000000.0
+        mem.Free(cell)
+        ret age > 0.0 ? now - age : now
     end
 
     func _win_distance(reading: void*, near: bool): f64:
@@ -433,7 +466,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             r.x = _win_f32(reading, 7, ok)
             r.y = _win_f32(reading, 8, ok)
             r.z = _win_f32(reading, 9, ok)
-            r.accuracy = _win_int(reading, 10)
+            r.accuracy = _win_accuracy(_win_int(reading, 10))
         else kind == 5:
             turn := _win_object(reading, 8)
             if turn == null:
@@ -445,6 +478,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             r.y = _win_f32(turn, 8, ok)
             r.z = _win_f32(turn, 9, ok)
             _win_release(turn)
+            r.accuracy = _win_yaw_accuracy(reading)
         else kind == 6:
             r.x = _win_f64(reading, 7, ok)
             if ok and r.x > 0.0:
@@ -475,10 +509,11 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 
     func _win_sample(kind: int): bool:
         obj := _win_objects.Get(kind)
-        mut r := Reading { accuracy = 3, timestamp = (time.MonoMillis() as f64) / 1000.0 }
+        mut r := Reading { accuracy = 3 }
         mut ok := true
         if kind == 9:
-            total := _win_steps(obj, ok)
+            mut counted := 0 as i64
+            total := _win_steps(obj, ok, counted)
             if not ok:
                 ret false
             end
@@ -489,6 +524,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             if not _win_fresh.Get(kind) and r.x == _win_vals.Get(kind).x:
                 ret false
             end
+            r.timestamp = _win_time(counted)
             _win_keep(kind, r)
             ret true
         end
@@ -500,6 +536,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         mut new_one := _win_fresh.Get(kind) or stamp != _win_stamps.Get(kind)
         if new_one:
             _win_fill(kind, reading, r, ok)
+            r.timestamp = _win_time(stamp)
             new_one = ok
         end
         _win_release(reading)
@@ -508,6 +545,26 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             _win_keep(kind, r)
         end
         ret new_one
+    end
+
+    func _win_baseline(kind: int):
+        obj := _win_objects.Get(kind)
+        mut ok := true
+        if kind == 6:
+            _win_pressure_base = 0.0
+            reading := _win_object(obj, 6)
+            if reading != null:
+                value := _win_f64(reading, 7, ok)
+                if ok and value > 0.0:
+                    _win_pressure_base = value
+                end
+                _win_release(reading)
+            end
+        else kind == 9:
+            mut counted := 0 as i64
+            total := _win_steps(obj, ok, counted)
+            _win_step_base = ok ? total : -1.0
+        end
     end
 
     func _win_read_all(): bool:
@@ -558,17 +615,12 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         if _win_sensor(kind) == null:
             ret false
         end
-        if not _win_on.Get(kind):
-            if kind == 6:
-                _win_pressure_base = 0.0
-            end
-            if kind == 9:
-                _win_step_base = -1.0
-            end
-        end
         every := 1000 / hz
         _win_every.Set(kind, every < 10 ? 10 : every)
         _win_set_interval(kind, _win_every.Get(kind))
+        if not _win_on.Get(kind):
+            _win_baseline(kind)
+        end
         _win_on.Set(kind, true)
         _win_fresh.Set(kind, true)
         _win_pace()

@@ -1238,7 +1238,7 @@ export function App() {
             />
           </div>
         ) : route === "admin-user" ? (
-          <div className="scroller page-scroller">{user.admin ? <AdminUser id={adminUserIdFromPath()} notify={notify} onNavigate={navigate} /> : <NoAccess />}</div>
+          <div className="scroller page-scroller">{user.admin ? <AdminUser key={adminUserIdFromPath()} id={adminUserIdFromPath()} notify={notify} onNavigate={navigate} /> : <NoAccess />}</div>
         ) : route === "admin-chat" ? (
           <div className="scroller page-scroller">{user.admin ? <AdminChat id={adminChatIdFromPath()} /> : <NoAccess />}</div>
         ) : route === "connections" || route === "keys" || route === "plans" || route === "usage" || route === "memory" || route === "admin" ? (

@@ -2,6 +2,31 @@
   const version = new URL(self.location.href).searchParams.get("v");
   const compile = {};
   let written = [];
+  let live = false;
+  let job = 0;
+  let asked = 0;
+
+  self.salamReadLine = () => {
+    if (!live) return "";
+    const key = `${live}-${job}-${++asked}`;
+    const out = Module.UTF8ToString(Module._salam_web_shown());
+    self.postMessage({ type: "input", id: job, key, out });
+    for (;;) {
+      const request = new XMLHttpRequest();
+      try {
+        request.open("GET", `__stdin__?key=${encodeURIComponent(key)}`, false);
+        request.send();
+      } catch (error) {
+        break;
+      }
+      if (request.status === 200 && request.getResponseHeader("x-salam-stdin"))
+        return "+" + request.responseText;
+      if (request.status !== 204) break;
+    }
+    live = false;
+    self.postMessage({ type: "input-lost", id: job });
+    return "";
+  };
 
   function sync(files) {
     const FS = Module.FS;
@@ -32,6 +57,8 @@
 
   self.addEventListener("message", (event) => {
     const { id, src, lang, mode, stdin, files } = event.data;
+    job = id;
+    live = event.data.live;
     try {
       if (mode === "app") {
         compile.stdin(stdin || "", "\n");

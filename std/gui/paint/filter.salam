@@ -16,49 +16,91 @@ package paint
 import mem
 import math
 
-func _box_pass(
-    src: u32*, dst: u32*, n: int, stride: int, count: int, cstride: int, lo: int, hi: int
-):
+inline func _box_div(sum: int, half: int, inv: u64): u32:
+    ret ((((sum + half) as u64) * inv) >> 40) as u32
+end
+
+inline func _box_inv(w: int): u64:
+    ret ((1 as u64) << 40) / (w as u64) + (1 as u64)
+end
+
+func _box_across(src: u32*, dst: u32*, n: int, count: int, lo: int, hi: int):
     w := lo + hi + 1
     half := w / 2
+    inv := _box_inv(w)
     repeat count in line:
-        base := line * cstride
+        base := line * n
         mut s0 := 0
         mut s1 := 0
         mut s2 := 0
         mut s3 := 0
-        repeat hi in k:
-            if k < n:
-                v := src[base + k * stride]
-                s0 += (v & (255 as u32)) as int
-                s1 += ((v >> 8) & (255 as u32)) as int
-                s2 += ((v >> 16) & (255 as u32)) as int
-                s3 += (v >> 24) as int
-            end
+        repeat math.MinI(hi, n) in k:
+            v := src[base + k]
+            s0 += (v & (255 as u32)) as int
+            s1 += ((v >> 8) & (255 as u32)) as int
+            s2 += ((v >> 16) & (255 as u32)) as int
+            s3 += (v >> 24) as int
         end
         repeat n in i:
             ka := i + hi
             if ka < n:
-                v := src[base + ka * stride]
+                v := src[base + ka]
                 s0 += (v & (255 as u32)) as int
                 s1 += ((v >> 8) & (255 as u32)) as int
                 s2 += ((v >> 16) & (255 as u32)) as int
                 s3 += (v >> 24) as int
             end
-            o0 := (s0 + half) / w
-            o1 := (s1 + half) / w
-            o2 := (s2 + half) / w
-            o3 := (s3 + half) / w
-            dst[base +
-                i * stride] = ((o3 as u32) << 24) | ((o2 as u32) << 16) | ((o1 as u32) << 8) | (o0 as u32)
+            dst[base + i] = (_box_div(
+                s3, half, inv
+            ) << 24) | (_box_div(s2, half, inv) << 16) | (_box_div(s1, half, inv) << 8) | _box_div(
+                s0, half, inv
+            )
             kr := i - lo
             if kr >= 0:
-                v := src[base + kr * stride]
+                v := src[base + kr]
                 s0 -= (v & (255 as u32)) as int
                 s1 -= ((v >> 8) & (255 as u32)) as int
                 s2 -= ((v >> 16) & (255 as u32)) as int
                 s3 -= (v >> 24) as int
             end
+        end
+    end
+end
+
+inline func _box_row(sum: int*, src: u32*, at: int, w: int, sign: int):
+    repeat w in x:
+        v := src[at + x]
+        sum[x * 4] += ((v & (255 as u32)) as int) * sign
+        sum[x * 4 + 1] += (((v >> 8) & (255 as u32)) as int) * sign
+        sum[x * 4 + 2] += (((v >> 16) & (255 as u32)) as int) * sign
+        sum[x * 4 + 3] += ((v >> 24) as int) * sign
+    end
+end
+
+func _box_down(src: u32*, dst: u32*, w: int, h: int, sum: int*, lo: int, hi: int):
+    size := lo + hi + 1
+    half := size / 2
+    inv := _box_inv(size)
+    mem.Set(sum as void*, 0, (w as u64) * (16 as u64))
+    repeat math.MinI(hi, h) in k:
+        _box_row(sum, src, k * w, w, 1)
+    end
+    repeat h in y:
+        if y + hi < h:
+            _box_row(sum, src, (y + hi) * w, w, 1)
+        end
+        at := y * w
+        repeat w in x:
+            dst[at + x] = (_box_div(
+                sum[x * 4 + 3], half, inv
+            ) << 24) | (_box_div(
+                sum[x * 4 + 2], half, inv
+            ) << 16) | (_box_div(sum[x * 4 + 1], half, inv) << 8) | _box_div(
+                sum[x * 4], half, inv
+            )
+        end
+        if y - lo >= 0:
+            _box_row(sum, src, (y - lo) * w, w, -1)
         end
     end
 end
@@ -92,17 +134,19 @@ func _blur_buf(buf: u32*, w: int, h: int, sx: f64, sy: f64):
     if sx >= 0.25:
         mut bs := [0, 0, 0, 0, 0, 0]
         _blur_sizes(sx, bs)
-        _box_pass(buf, tmp, w, 1, h, w, bs[0], bs[1])
-        _box_pass(tmp, buf, w, 1, h, w, bs[2], bs[3])
-        _box_pass(buf, tmp, w, 1, h, w, bs[4], bs[5])
+        _box_across(buf, tmp, w, h, bs[0], bs[1])
+        _box_across(tmp, buf, w, h, bs[2], bs[3])
+        _box_across(buf, tmp, w, h, bs[4], bs[5])
         mem.Copy(buf as void*, tmp as void*, ((w as i64) * (h as i64) * (4 as i64)) as u64)
     end
     if sy >= 0.25:
         mut bs := [0, 0, 0, 0, 0, 0]
         _blur_sizes(sy, bs)
-        _box_pass(buf, tmp, h, w, w, 1, bs[0], bs[1])
-        _box_pass(tmp, buf, h, w, w, 1, bs[2], bs[3])
-        _box_pass(buf, tmp, h, w, w, 1, bs[4], bs[5])
+        sum := mem.Allocate((w as u64) * (16 as u64)) as int*
+        _box_down(buf, tmp, w, h, sum, bs[0], bs[1])
+        _box_down(tmp, buf, w, h, sum, bs[2], bs[3])
+        _box_down(buf, tmp, w, h, sum, bs[4], bs[5])
+        mem.Free(sum as void*)
         mem.Copy(buf as void*, tmp as void*, ((w as i64) * (h as i64) * (4 as i64)) as u64)
     end
     mem.Free(tmp as void*)
@@ -195,7 +239,8 @@ func _filter_matrix(f: Filter, n: f64[]): bool:
                         0.7874 * t, 0.7152 - 0.7152 * t, 0.0722 - 0.0722 * t, 0.2126 - 0.2126 * t,
                     0.7152 +
                         0.2848 * t, 0.0722 - 0.0722 * t, 0.2126 - 0.2126 * t, 0.7152 - 0.7152 * t,
-                    0.0722 + 0.9278 * t
+                    0.0722 +
+                        0.9278 * t
                 ]
             )
             ret true

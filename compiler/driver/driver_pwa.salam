@@ -157,6 +157,91 @@ self.addEventListener("notificationclick", function (event) {
     })());
 });
 
+// Background Fetch keeps a transfer going after the tab is closed. The page writes
+// a record for it and this worker writes how it ended.
+const moves = "salam-transfer " + scope;
+const moved = new URL("salam-transfer/", scope);
+
+async function settle(registration, state) {
+    if (!registration.id.startsWith("salam-")) return;
+    const id = registration.id.slice(6);
+    const cache = await caches.open(moves);
+    const place = moved.href + "record/" + id;
+    const kept = await cache.match(place);
+    if (!kept) return;
+    const record = await kept.json();
+    let error = state === 6 ? registration.failureReason : "";
+    const records = state === 7 ? [] : await registration.matchAll();
+    const answer = records.length ? await records[0].responseReady.catch(function () {
+        return null;
+    }) : null;
+    if (answer && !answer.ok) {
+        state = 6;
+        error = "HTTP " + answer.status;
+    } else if (state === 5 && !answer) {
+        state = 6;
+        error = "no answer";
+    } else if (state === 5 && !record.upload) {
+        try {
+            await cache.put(moved.href + "file/" + record.path.split("/").map(encodeURIComponent).join("/"), answer);
+        } catch (e) {
+            state = 6;
+            error = "no room to save the file";
+        }
+    }
+    record.state = state;
+    record.error = error;
+    record.done = record.upload ? registration.uploaded : registration.downloaded;
+    const total = record.upload ? registration.uploadTotal : registration.downloadTotal;
+    record.total = total > 0 ? total : state === 5 ? record.done : -1;
+    await cache.put(place, new Response(JSON.stringify(record)));
+    for (const one of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
+        one.postMessage({ salam: "transfer", id: id });
+    }
+}
+
+self.addEventListener("backgroundfetchsuccess", function (event) {
+    event.waitUntil(settle(event.registration, 5));
+});
+self.addEventListener("backgroundfetchfail", function (event) {
+    event.waitUntil(settle(event.registration, 6));
+});
+self.addEventListener("backgroundfetchabort", function (event) {
+    event.waitUntil(settle(event.registration, 7));
+});
+self.addEventListener("backgroundfetchclick", function (event) {
+    event.waitUntil(self.clients.openWindow(scope));
+});
+
+// A downloaded file is someone else's data on this origin, so it never runs as a page here.
+async function served(request) {
+    const url = new URL(request.url);
+    const saved = await (await caches.open(moves)).match(url.origin + url.pathname);
+    if (!saved) return new Response("not found", { status: 404 });
+    const headers = new Headers(saved.headers);
+    headers.delete("content-encoding");
+    headers.set("content-security-policy", "sandbox");
+    headers.set("x-content-type-options", "nosniff");
+    const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get("range") || "");
+    const body = await saved.blob();
+    const from = range ? Number(range[1]) : 0;
+    if (!range || from >= body.size) {
+        headers.set("content-length", String(body.size));
+        return new Response(body, { status: 200, headers: headers });
+    }
+    const last = range[2] ? Math.min(Number(range[2]), body.size - 1) : body.size - 1;
+    headers.set("content-length", String(last - from + 1));
+    headers.set("content-range", "bytes " + from + "-" + last + "/" + body.size);
+    return new Response(body.slice(from, last + 1), { status: 206, headers: headers });
+}
+
+self.addEventListener("fetch", function (event) {
+    const url = new URL(event.request.url);
+    if (event.request.method !== "GET" || url.origin !== moved.origin || !url.pathname.startsWith(moved.pathname + "file/")) return;
+    event.stopImmediatePropagation();
+    event.respondWith(served(event.request));
+});
+
 @SHARE@self.addEventListener("install", function (event) {
     event.waitUntil(install());
 });
@@ -185,7 +270,8 @@ self.addEventListener("install", function () {
 self.addEventListener("activate", function (event) {
     event.waitUntil((async function () {
         for (const name of await caches.keys()) {
-            if (name.startsWith(prefix) || name === "salam-share " + self.registration.scope) await caches.delete(name);
+            const scope = self.registration.scope;
+            if (name.startsWith(prefix) || name === "salam-share " + scope || name === "salam-transfer " + scope) await caches.delete(name);
         }
         await self.registration.unregister();
     })());
@@ -222,6 +308,150 @@ const k_pwa_start := `(function () {
             }
         });
     };
+    app.transfers = (function () {
+        if (!window.BackgroundFetchManager || !window.caches) return null;
+        const scope = new URL("./", new URL(@WORKER@, document.baseURI));
+        const moves = "salam-transfer " + scope.href;
+        const moved = new URL("salam-transfer/", scope).href;
+        const items = new Map();
+        const changed = function () {
+            window.dispatchEvent(new Event("salam-transfer"));
+        };
+        const keep = function (record) {
+            return caches.open(moves).then(function (cache) {
+                return cache.put(moved + "record/" + record.id, new Response(JSON.stringify(record)));
+            });
+        };
+        const read = function (cache, place) {
+            return cache.match(place).then(function (kept) {
+                return kept ? kept.json() : null;
+            });
+        };
+        const watch = function (record, fetching) {
+            fetching.addEventListener("progress", function () {
+                const now = items.get(record.id);
+                if (!now || now.state > 4) return;
+                now.state = 2;
+                now.done = now.upload ? fetching.uploaded : fetching.downloaded;
+                const total = now.upload ? fetching.uploadTotal : fetching.downloadTotal;
+                if (total > 0) now.total = total;
+                changed();
+            });
+        };
+        const lose = function (record) {
+            record.state = 6;
+            record.error = "the browser dropped the transfer";
+            return keep(record);
+        };
+        const check = function (cache, place) {
+            return read(cache, place).then(function (record) {
+                if (!record) return;
+                items.set(record.id, record);
+                if (record.state > 4) return;
+                return worker.ready.then(function (made) {
+                    return made.backgroundFetch.get("salam-" + record.id).then(function (fetching) {
+                        if (!fetching) return made.backgroundFetch.getIds().then(function () {
+                            return read(cache, place).then(function (late) {
+                                if (late && late.state > 4) items.set(late.id, late);
+                                else return lose(record);
+                            });
+                        });
+                        if (!fetching.result) {
+                            record.state = 2;
+                            watch(record, fetching);
+                        }
+                    });
+                }).then(changed);
+            });
+        };
+        caches.open(moves).then(function (cache) {
+            return cache.keys().then(function (keys) {
+                return Promise.all(keys.filter(function (key) {
+                    return key.url.startsWith(moved + "record/");
+                }).map(function (key) {
+                    return check(cache, key.url);
+                }));
+            });
+        }).then(changed, quiet);
+        worker.addEventListener("message", function (event) {
+            if (!event.data || event.data.salam !== "transfer") return;
+            caches.open(moves).then(function (cache) {
+                return read(cache, moved + "record/" + event.data.id);
+            }).then(function (record) {
+                if (!record || !items.has(record.id)) return;
+                items.set(record.id, record);
+                changed();
+            }, quiet);
+        });
+        worker.startMessages();
+        const text = function (r) {
+            return [r.id, r.url, r.path, r.state, r.done, r.total, r.error, r.upload ? "1" : "0"].join("\x1f");
+        };
+        const start = function (url, path, headers, title, method, body) {
+            const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), function (b) {
+                return b.toString(16).padStart(2, "0");
+            }).join("");
+            const record = { id: id, url: url, path: path, state: 1, done: 0, total: -1, error: "", upload: body !== null };
+            items.set(id, record);
+            Promise.all([worker.ready, keep(record)]).then(function (ready) {
+                if (!items.has(id) || record.state !== 1) return;
+                const head = new Headers();
+                for (const line of headers.split("\n")) {
+                    const at = line.indexOf(":");
+                    if (at > 0) head.append(line.slice(0, at), line.slice(at + 1).trim());
+                }
+                const request = new Request(url, body === null ? { headers: head } : { method: method, headers: head, body: body });
+                return ready[0].backgroundFetch.fetch("salam-" + id, [request], { title: title || path }).then(function (fetching) {
+                    watch(record, fetching);
+                });
+            }).catch(function (error) {
+                record.state = 6;
+                record.error = String(error && error.message || error);
+                keep(record).then(changed, changed);
+            });
+            return id;
+        };
+        return {
+            download: function (url, path, headers, title) {
+                return start(url, path, headers, title, "GET", null);
+            },
+            upload: function (url, path, headers, title, method, body) {
+                return start(url, path, headers, title, method, body);
+            },
+            get: function (id) {
+                const record = items.get(id);
+                return record ? text(record) : "";
+            },
+            list: function () {
+                return Array.from(items.values(), text).join("\x1e");
+            },
+            file: function (path) {
+                return moved + "file/" + path.split("/").map(encodeURIComponent).join("/");
+            },
+            cancel: function (id) {
+                const record = items.get(id);
+                if (!record || record.state > 4) return false;
+                record.state = 7;
+                keep(record).then(function () {
+                    return worker.ready;
+                }).then(function (made) {
+                    return made.backgroundFetch.get("salam-" + id);
+                }).then(function (fetching) {
+                    return fetching ? fetching.abort() : false;
+                }).then(changed, changed);
+                return true;
+            },
+            forget: function (id) {
+                const record = items.get(id);
+                if (!record || record.state < 5) return false;
+                items.delete(id);
+                caches.open(moves).then(function (cache) {
+                    return cache.delete(moved + "record/" + id);
+                }).then(changed, quiet);
+                return true;
+            }
+        };
+    })();
     app.check = function () {
         checked = Date.now();
         if (reg) reg.update().catch(quiet);
@@ -269,13 +499,14 @@ const k_pwa_start := `(function () {
         if (!reg) return;
         const prefix = "salam-pwa " + reg.scope + " ";
         const shares = "salam-share " + reg.scope;
+        const moves = "salam-transfer " + reg.scope;
         app.ready = false;
         app.update = false;
         reg.unregister().then(function () {
             return caches.keys();
         }).then(function (names) {
             return Promise.all(names.filter(function (name) {
-                return name.startsWith(prefix) || name === shares;
+                return name.startsWith(prefix) || name === shares || name === moves;
             }).map(function (name) {
                 return caches.delete(name);
             }));

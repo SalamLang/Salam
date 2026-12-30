@@ -1,0 +1,173 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package gamepad
+
+import mem
+import str
+
+const _SONY := 0x054c
+const _SONY_DS4 := 1
+const _SONY_DS5 := 2
+
+func _sony_model(vendor: int, product: int): int:
+    if vendor != _SONY:
+        ret 0
+    end
+    ret match product:
+        0x05c4, 0x09cc, 0x0ba0: _SONY_DS4 end
+        0x0ce6, 0x0df2: _SONY_DS5 end
+        else: 0 end
+    end
+end
+
+func _sony_axis(v: int): f64:
+    ret v < 128 ? (v - 128) as f64 / 128.0 : (v - 128) as f64 / 127.0
+end
+
+func _sony_start(model: int, raw: u8*, n: int): int:
+    if n < 1:
+        ret -1
+    end
+    id := raw[0] as int
+    mut at := -1
+    mut need := 10
+    if id == 0x01:
+        at = 1
+    else model == _SONY_DS4 and id == 0x11:
+        at = 3
+        need = 12
+    else model == _SONY_DS5 and id == 0x31:
+        at = 2
+        need = 12
+    end
+    ret n >= need ? at : -1
+end
+
+func _shape_sony(model: int, raw: u8*, n: int, long_form: bool, out: f64*): bool:
+    at := _sony_start(model, raw, n)
+    if at < 0:
+        ret false
+    end
+    simple := model == _SONY_DS4 or ((raw[0] as int) == 0x01 and not long_form)
+    face := raw[at + (simple ? 4 : 7)] as int
+    more := raw[at + (simple ? 5 : 8)] as int
+    last := raw[at + (simple ? 6 : 9)] as int
+    repeat 17 in i:
+        out[i] = 0.0
+    end
+    out[0] = (face & 0x20) != 0 ? 1.0 : 0.0
+    out[1] = (face & 0x40) != 0 ? 1.0 : 0.0
+    out[2] = (face & 0x10) != 0 ? 1.0 : 0.0
+    out[3] = (face & 0x80) != 0 ? 1.0 : 0.0
+    out[4] = (more & 0x01) != 0 ? 1.0 : 0.0
+    out[5] = (more & 0x02) != 0 ? 1.0 : 0.0
+    out[6] = (raw[at + (simple ? 7 : 4)] as int) as f64 / 255.0
+    out[7] = (raw[at + (simple ? 8 : 5)] as int) as f64 / 255.0
+    out[8] = (more & 0x10) != 0 ? 1.0 : 0.0
+    out[9] = (more & 0x20) != 0 ? 1.0 : 0.0
+    out[10] = (more & 0x40) != 0 ? 1.0 : 0.0
+    out[11] = (more & 0x80) != 0 ? 1.0 : 0.0
+    hat := face & 0x0f
+    out[12] = hat == 7 or hat == 0 or hat == 1 ? 1.0 : 0.0
+    out[13] = hat >= 3 and hat <= 5 ? 1.0 : 0.0
+    out[14] = hat >= 5 and hat <= 7 ? 1.0 : 0.0
+    out[15] = hat >= 1 and hat <= 3 ? 1.0 : 0.0
+    out[16] = (last & 0x01) != 0 ? 1.0 : 0.0
+    repeat 4 in i:
+        v := _sony_axis(raw[at + i] as int)
+        out[_BUTTONS + i] = v
+        out[_STANDARD + _RAW_BUTTONS + i] = v
+    end
+    repeat 4 in i:
+        out[_STANDARD + i] = (face & (0x10 << i)) != 0 ? 1.0 : 0.0
+    end
+    repeat 8 in i:
+        out[_STANDARD + 4 + i] = (more & (1 << i)) != 0 ? 1.0 : 0.0
+    end
+    out[_STANDARD + 12] = (last & 0x01) != 0 ? 1.0 : 0.0
+    out[_STANDARD + 13] = (last & 0x02) != 0 ? 1.0 : 0.0
+    out[_STANDARD + _RAW_BUTTONS + 4] = out[6]
+    out[_STANDARD + _RAW_BUTTONS + 5] = out[7]
+    ret true
+end
+
+func _sony_rumble_size(model: int): int:
+    ret model == _SONY_DS4 ? 32 : 63
+end
+
+func _sony_rumble_fill(model: int, strong: f64, weak: f64, out: u8*):
+    n := _sony_rumble_size(model)
+    repeat n in i:
+        out[i] = 0 as u8
+    end
+    light := (weak * 255.0) as int as u8
+    heavy := (strong * 255.0) as int as u8
+    if model == _SONY_DS4:
+        out[0] = 0x05 as u8
+        out[1] = 0x01 as u8
+        out[4] = light
+        out[5] = heavy
+    else:
+        out[0] = 0x02 as u8
+        out[1] = 0x03 as u8
+        out[3] = light
+        out[4] = heavy
+        out[39] = 0x04 as u8
+    end
+end
+
+@en "DecodeSony"
+@fa "خواندن گزارش سونی"
+pub func DecodeSony(product: int, report: Vector<int>): Standard:
+    mut out := Standard {}
+    model := _sony_model(_SONY, product)
+    n := report.Len()
+    if model == 0 or n < 1 or n > 128:
+        ret out
+    end
+    raw := mem.MustAllocateZeroed(128 as u64) as u8*
+    values := mem.MustAllocateZeroed((_STRIDE * 8) as u64) as f64*
+    each i, b in report:
+        raw[i] = b as u8
+    end
+    full := n >= 64 and not (n == 78 and report[0] == 0x01)
+    if _shape_sony(model, raw, n, full, values):
+        repeat _BUTTONS in i:
+            out.buttons.Push(values[i])
+        end
+        repeat 4 in i:
+            out.axes.Push(values[_BUTTONS + i])
+        end
+    end
+    mem.Free(raw as void*)
+    mem.Free(values as void*)
+    ret out
+end
+
+@en "SonyRumbleReport"
+@fa "گزارش لرزش سونی"
+pub func SonyRumbleReport(product: int, strong: f64, weak: f64): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    model := _sony_model(_SONY, product)
+    if model == 0:
+        ret out
+    end
+    bytes := mem.MustAllocateZeroed(64 as u64) as u8*
+    _sony_rumble_fill(model, _unit(strong, 0.0), _unit(weak, 0.0), bytes)
+    repeat _sony_rumble_size(model) in i:
+        out.Push(bytes[i] as int)
+    end
+    mem.Free(bytes as void*)
+    ret out
+end

@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, ApiError, rememberOAuth, type Integration, type Integrations, type McpServer, type McpServers, type TelegramLinkInfo, type TelegramStatus, type User } from "./api";
+import { api, ApiError, rememberOAuth, type Integration, type Integrations, type McpServer, type McpServers, type SignInMethods, type TelegramLinkInfo, type TelegramStatus, type User } from "./api";
 import { AuthForm } from "./Auth";
 import { Notice, Shell } from "./Connect";
 import { AppsPanel } from "./Apps";
 import { confirmDialog } from "./Confirm";
 import { fmtDate, fmtNum, initial } from "./format";
-import { IconFigma, IconGithub, IconKey, IconPlug, IconTelegram, IconTerminal } from "./icons";
+import { IconFigma, IconGithub, IconGoogle, IconKey, IconPlug, IconTelegram, IconTerminal } from "./icons";
 import type { Theme } from "./theme";
 import { t } from "./i18n";
 import { Select } from "./Select";
 import { sharedLoader } from "./shared";
-import { useReturnReset } from "./desktop";
+import { isDesktop, useReturnReset } from "./desktop";
+import { GoogleButton } from "./GoogleButton";
 
 export const integrationsLoader = sharedLoader(() => api.integrations());
 const telegramLoader = sharedLoader(() => api.telegramStatus());
@@ -583,6 +584,106 @@ function McpCard({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
   );
 }
 
+function SignInCard({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
+  const [methods, setMethods] = useState<SignInMethods | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setMethods(await api.signInMethods());
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const p = new URLSearchParams(location.search);
+    const result = p.get("linked");
+    if (result) {
+      const text: Record<string, string> = {
+        ok: t("حساب Google وصل شد.", "Google account linked."),
+        taken: t("این حساب Google به حساب سلام دیگری وصل است.", "This Google account is linked to another Salam account."),
+        already: t("یک حساب Google دیگر از قبل وصل است.", "A different Google account is already linked."),
+      };
+      notify(text[result] ?? t("وصل کردن Google انجام نشد. دوباره تلاش کنید.", "Google could not be linked. Try again."), result === "ok");
+      history.replaceState(null, "", "/connections");
+    }
+  }, [load, notify]);
+
+  const google = methods?.identities.find((i) => i.provider === "google");
+  if (methods && !methods.google && !google) return null;
+
+  const link = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const r = await api.linkGoogle(password);
+      rememberOAuth({ provider: "google", state: r.state, purpose: "link", next: "" });
+      location.assign(r.url);
+    } catch (err) {
+      setBusy(false);
+      notify(err instanceof ApiError ? err.message : t("وصل کردن ناموفق بود.", "Could not link."));
+    }
+  };
+
+  const unlink = async () => {
+    const ok = await confirmDialog({
+      title: t("جدا کردن Google", "Unlink Google"),
+      subject: google?.email ?? "",
+      message: t("دیگر نمی‌توانید با این حساب Google وارد شوید.", "You will no longer be able to sign in with this Google account."),
+      confirmLabel: t("جدا کردن", "Unlink"),
+      icon: "alert",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api.unlinkGoogle();
+      notify(t("حساب Google جدا شد.", "Google account unlinked."), true);
+      await load();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t("جدا کردن ناموفق بود.", "Could not disconnect."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ConnCard id="sign-in-methods" icon={<IconGoogle width={22} height={22} />} title={t("ورود با Google", "Sign in with Google")} on={Boolean(google)} label={google ? t("وصل است", "Connected") : t("وصل نیست", "Not connected")} pending={methods ? undefined : failed ? "error" : "loading"} onRetry={load}>
+      {google ? (
+        <>
+          <p className="conn-about" dir="ltr">{google.email}</p>
+          <div className="conn-actions">
+            <button type="button" className="button ghost" disabled={busy} onClick={unlink}>
+              {t("جدا کردن", "Unlink")}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="conn-about">{t("حساب Google خود را وصل کنید تا با یک کلیک وارد شوید.", "Link your Google account to sign in with one click.")}</p>
+          {isDesktop ? (
+            <p className="muted small">{t("برای وصل کردن، این صفحه را در مرورگر باز کنید.", "To link it, open this page in your browser.")}</p>
+          ) : (
+            <form className="integration-form" onSubmit={link}>
+              {methods?.password && (
+                <label className="field">
+                  <span>{t("گذرواژه‌ی فعلی", "Current password")}</span>
+                  <input type="password" dir="ltr" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+                </label>
+              )}
+              <GoogleButton busy={busy} disabled={busy || Boolean(methods?.password && !password)} submit />
+            </form>
+          )}
+        </>
+      )}
+    </ConnCard>
+  );
+}
+
 export function Connections({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
   const [integrations, setIntegrations] = useState<Integrations | null>(() => integrationsLoader.peek());
   const [status, setStatus] = useState<TelegramStatus | null>(() => telegramLoader.peek());
@@ -729,6 +830,7 @@ export function Connections({ notify }: { notify: (msg: string, ok?: boolean) =>
               <ConnCard key={id} id={`connect-${id}`} icon={PROVIDERS[id].icon} title={PROVIDERS[id].name} on={false} label="" highlight={focus === id} pending={integError ? "error" : "loading"} onRetry={loadIntegrations} />
             ))}
         <McpCard notify={notify} />
+        <SignInCard notify={notify} />
         {integrations?.sandbox && (
           <ConnCard id="sandbox" icon={<IconTerminal width={22} height={22} />} title={t("محیط اجرای ابری", "Cloud sandbox")} on label={t("فعال", "On")}>
             <p className="conn-about">{t("هر گفت‌وگو یک محیط لینوکسی خصوصی دارد که دستورها در آن اجرا می‌شوند. در تلگرام همه‌ی گفت‌وگوها و در سایت گفت‌وگوهایی که گزینه‌اش را روشن کنید از آن استفاده می‌کنند.", "Every chat has its own private Linux sandbox where commands run. In Telegram every chat uses it; on the site, chats where you turn the option on do.")}</p>

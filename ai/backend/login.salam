@@ -24,6 +24,7 @@ import mem
 include aistore "store.salam"
 include aiweb "web.salam"
 include aicloud "cloud.salam"
+include aigoogle "google.salam"
 
 const STATE_SECONDS := 900
 const STATE_KEEP_SECONDS := 3600
@@ -72,7 +73,7 @@ func clip(s: str, max: int): str:
 end
 
 func provider_ok(p: str): bool:
-    ret p == "github" or p == "figma" or p == "figma-mcp"
+    ret p == "github" or p == "figma" or p == "figma-mcp" or p == "google"
 end
 
 func safe_next(next: str): str:
@@ -129,7 +130,22 @@ func providers(ctx: i64):
         json.MemberBool("github", aicloud.OauthReady("github"))
     )
     m.Push(json.MemberBool("figma", aicloud.OauthReady("figma")))
+    m.Push(json.MemberBool("google", aigoogle.Ready()))
     aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+func ready(provider: str): bool:
+    if provider == "google":
+        ret aigoogle.Ready()
+    end
+    ret provider_ok(provider) and provider != "figma-mcp" and aicloud.OauthReady(provider)
+end
+
+func authorize_url(provider: str, state: str): str:
+    if provider == "google":
+        ret aigoogle.AuthorizeUrl(state)
+    end
+    ret aicloud.AuthorizeUrl(provider, state, true)
 end
 
 func start(ctx: i64):
@@ -137,7 +153,7 @@ func start(ctx: i64):
     body := http.Body(ctx)
     next := safe_next(json.Get(body, "next"))
     poll := json.Get(body, "poll")
-    if not provider_ok(provider) or provider == "figma-mcp" or not aicloud.OauthReady(provider):
+    if not ready(provider):
         refuse(ctx, "unavailable")
         ret
     end
@@ -164,9 +180,7 @@ func start(ctx: i64):
         ret
     end
     mut m := Vector {} as Vector<str>
-    m.Push(
-        json.Member("url", aicloud.AuthorizeUrl(provider, state, true))
-    )
+    m.Push(json.Member("url", authorize_url(provider, state)))
     m.Push(json.Member("state", state))
     aiweb.Reply(ctx, 200, json.Object(m))
 end
@@ -201,13 +215,45 @@ func session_for(ctx: i64, uid: str): str:
     ret token
 end
 
-func identify(provider: str, code: str, uid &: str): str:
+func joinable(existing: str, email: str): bool:
+    if not str.StartsWith(
+        aistore.OneText("SELECT pass FROM users WHERE id = ?1", one(existing)), "oauth$"
+    ):
+        ret false
+    end
+    proven := aistore.OneText(
+        "SELECT user_id FROM identities WHERE user_id = ?1 AND provider = 'github' AND email = ?2",
+        two(existing, email)
+    )
+    other := aistore.OneText(
+        "SELECT user_id FROM identities WHERE user_id = ?1 AND provider IN ('figma', 'google')",
+        one(existing)
+    )
+    ret proven.Len() > 0 and other.Len() == 0
+end
+
+func identify(provider: str, code: str, state: str, uid &: str): str:
     mut subject := ""
     mut login := ""
     mut name := ""
     mut email := ""
     mut verified := false
-    if not aicloud.Identity(provider, code, subject, login, name, email, verified):
+    mut authoritative := false
+    if provider == "google":
+        if not aigoogle.Ready():
+            ret "unavailable"
+        end
+        mut p := aigoogle.Profile {}
+        if not aigoogle.Identity(code, state, p):
+            ret "failed"
+        end
+        subject = p.subject
+        login = p.email
+        name = p.name
+        email = p.email
+        verified = p.verified
+        authoritative = p.authoritative
+    else not aicloud.Identity(provider, code, subject, login, name, email, verified):
         ret "failed"
     end
     email = str.Lower(str.Trim(email))
@@ -223,13 +269,18 @@ func identify(provider: str, code: str, uid &: str): str:
             "SELECT id FROM users WHERE email = ?1", one(email)
         ) : ""
         if existing.Len() > 0:
-            if not verified or aiweb.IsAdmin(existing, email):
+            mut safe := verified and not aiweb.IsAdmin(existing, email)
+            if safe and provider == "google":
+                safe = authoritative and joinable(existing, email)
+            end
+            if not safe:
                 problem = "email_exists"
             else:
                 uid = existing
             end
         else:
-            if not valid_email(email) or aiweb.ReservedEmail(email):
+            if not valid_email(email) or aiweb.ReservedEmail(email) or
+                (provider == "google" and not verified):
                 problem = "no_email"
             else:
                 mut shown := str.Trim(name)
@@ -271,9 +322,9 @@ func identify(provider: str, code: str, uid &: str): str:
     ret uid.Len() == 0 ? "server" : ""
 end
 
-func finish_login(ctx: i64, provider: str, code: str, next: str):
+func finish_login(ctx: i64, provider: str, code: str, state: str, next: str):
     mut uid := ""
-    problem := identify(provider, code, uid)
+    problem := identify(provider, code, state, uid)
     if problem.Len() > 0:
         refuse(ctx, problem)
         ret
@@ -283,6 +334,137 @@ func finish_login(ctx: i64, provider: str, code: str, next: str):
     m.Push(json.Member("token", session_for(ctx, uid)))
     m.Push(json.Member("next", next))
     aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+func link(uid: str, code: str, state: str): str:
+    if not aigoogle.Ready():
+        ret "unavailable"
+    end
+    mut p := aigoogle.Profile {}
+    if not aigoogle.Identity(code, state, p):
+        ret "failed"
+    end
+    mut a := four("google", p.subject, uid, clip(p.email, 120))
+    a.Push(clip(p.email, 200))
+    a.Push(i64s(aistore.Now()))
+    mut why := ""
+    aistore.Lock()
+    owner := aistore.OneText(
+        "SELECT user_id FROM identities WHERE provider = 'google' AND subject = ?1", one(p.subject)
+    )
+    mine := aistore.OneText(
+        "SELECT subject FROM identities WHERE provider = 'google' AND user_id = ?1", one(uid)
+    )
+    if owner.Len() > 0:
+        why = owner == uid ? "" : "taken"
+    else mine.Len() > 0:
+        why = "already"
+    else not aistore.Run(
+        "INSERT INTO identities (provider, subject, user_id, login, email, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        a
+    ):
+        why = "server"
+    end
+    aistore.Unlock()
+    ret why
+end
+
+func password_of(uid: str): str:
+    stored := aistore.OneText("SELECT pass FROM users WHERE id = ?1", one(uid))
+    ret str.StartsWith(stored, "pbkdf2") ? stored : ""
+end
+
+func list_identities(ctx: i64):
+    uid := aiweb.NeedUser(ctx)
+    if uid == 0:
+        ret
+    end
+    mut items := Vector {} as Vector<str>
+    aistore.Lock()
+    password := password_of(i64s(uid)).Len() > 0
+    mut q := aistore.Stmt(
+        "SELECT provider, login, email FROM identities WHERE user_id = ?1 ORDER BY created",
+        one(i64s(uid))
+    )
+    until aistore.Next(q):
+        mut row := Vector {} as Vector<str>
+        row.Push(json.Member("provider", aistore.Text(q, 0)))
+        row.Push(json.Member("login", aistore.Text(q, 1)))
+        row.Push(json.Member("email", aistore.Text(q, 2)))
+        items.Push(json.Object(row))
+    end
+    aistore.Finish(q)
+    aistore.Unlock()
+    mut m := Vector {} as Vector<str>
+    m.Push(json.MemberBool("google", aigoogle.Ready()))
+    m.Push(json.MemberBool("password", password))
+    m.Push(json.MemberRaw("identities", json.Array(items)))
+    aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+func start_link(ctx: i64):
+    uid := aiweb.NeedUser(ctx)
+    if uid == 0:
+        ret
+    end
+    if not aigoogle.Ready():
+        aiweb.Fail(ctx, 400, "unavailable", "ورود با Google فعال نیست.")
+        ret
+    end
+    aistore.Lock()
+    stored := password_of(i64s(uid))
+    aistore.Unlock()
+    if stored.Len() > 0 and not crypto.VerifyPassword(json.Get(http.Body(ctx), "password"), stored):
+        aiweb.Fail(ctx, 403, "password", "گذرواژه درست نیست.")
+        ret
+    end
+    state := crypto.RandomHex(24)
+    now := aistore.Now()
+    aistore.Lock()
+    ok := aistore.Run(
+        "INSERT INTO integration_states (state, user_id, provider, expires, purpose) VALUES (?1, ?2, 'google', ?3, 'link')",
+        three(aiweb.Hash(state), i64s(uid), i64s(now + STATE_SECONDS))
+    )
+    aistore.Unlock()
+    if not ok:
+        aiweb.Fail(ctx, 500, "server", "ساخت اتصال ناموفق بود. دوباره تلاش کنید.")
+        ret
+    end
+    mut m := Vector {} as Vector<str>
+    m.Push(json.Member("url", aigoogle.AuthorizeUrl(state)))
+    m.Push(json.Member("state", state))
+    aiweb.Reply(ctx, 200, json.Object(m))
+end
+
+func unlink(ctx: i64):
+    uid := aiweb.NeedUser(ctx)
+    if uid == 0:
+        ret
+    end
+    mut last := false
+    aistore.Lock()
+    if password_of(i64s(uid)).Len() == 0:
+        last = aistore.OneText(
+            "SELECT provider FROM identities WHERE user_id = ?1 AND provider != 'google'",
+            one(i64s(uid))
+        ).Len() == 0
+    end
+    if not last:
+        _d := aistore.Run(
+            "DELETE FROM identities WHERE user_id = ?1 AND provider = 'google'", one(i64s(uid))
+        )
+    end
+    aistore.Unlock()
+    if last:
+        aiweb.Fail(
+            ctx,
+            409,
+            "last_method",
+            "این تنها راه ورود شما است. برای قطع اتصال، اول باید گذرواژه داشته باشید."
+        )
+        ret
+    end
+    aiweb.Reply(ctx, 200, `{"ok": true}`)
 end
 
 func park(hash: str, used: int, uid: str, note: str):
@@ -308,6 +490,7 @@ func complete(ctx: i64):
     end
     hash := aiweb.Hash(state)
     now := aistore.Now()
+    caller := i64s(aiweb.UserFromToken(aiweb.Bearer(ctx)))
     aistore.Lock()
     mut q := aistore.Stmt(
         "SELECT user_id, purpose, next_path, expires, used, poll FROM integration_states WHERE state = ?1 AND provider = ?2",
@@ -325,9 +508,11 @@ func complete(ctx: i64):
         handoff = aistore.Text(q, 5).Len() > 0
         if aistore.Text(q, 4) != "0":
             status = "used"
-        else  aistore.Text(q, 3).ToInt() <= now:
+        else aistore.Text(q, 3).ToInt() <= now:
             status = "expired"
-        else  purpose == "login" and not handoff and not bound:
+        else purpose == "login" and not handoff and not bound:
+            status = "unbound"
+        else purpose == "link" and caller != uid:
             status = "unbound"
         else:
             status = ""
@@ -354,6 +539,17 @@ func complete(ctx: i64):
         refuse_why(ctx, "denied", detail, handoff)
         ret
     end
+    if purpose == "link":
+        why := link(uid, code, state)
+        mut m := Vector {} as Vector<str>
+        m.Push(json.Member("purpose", "link"))
+        m.Push(json.MemberBool("ok", why.Len() == 0))
+        if why.Len() > 0:
+            m.Push(json.Member("reason", why))
+        end
+        aiweb.Reply(ctx, 200, json.Object(m))
+        ret
+    end
     if purpose == "connect":
         mut m := Vector {} as Vector<str>
         m.Push(json.Member("purpose", "connect"))
@@ -367,11 +563,11 @@ func complete(ctx: i64):
         ret
     end
     if not handoff:
-        finish_login(ctx, provider, code, next)
+        finish_login(ctx, provider, code, state, next)
         ret
     end
     mut who := ""
-    problem := identify(provider, code, who)
+    problem := identify(provider, code, state, who)
     if problem.Len() > 0:
         park(hash, 3, "0", problem)
         refuse_why(ctx, problem, "", true)
@@ -407,11 +603,11 @@ func poll_login(ctx: i64):
         used := aistore.Text(q, 3)
         if aistore.Text(q, 2).ToInt() <= now and used != "1":
             status = "expired"
-        else  used == "0":
+        else used == "0":
             status = "pending"
-        else  used == "2":
+        else used == "2":
             status = "done"
-        else  used == "3":
+        else used == "3":
             status = "failed"
         end
     end
@@ -445,6 +641,12 @@ pub func Routes(r &: router.Router):
     router.Post(r, "/auth/provider/:provider/start", start)
     router.Post(r, "/auth/provider/:provider/complete", complete)
     router.Post(r, "/auth/provider-poll", poll_login)
+    router.Get(r, "/me/identities", list_identities)
+    router.Post(r, "/me/identities/google/start", start_link)
+    router.Delete(r, "/me/identities/google", unlink)
+    router.Options(r, "/me/identities", aiweb.Preflight)
+    router.Options(r, "/me/identities/google/start", aiweb.Preflight)
+    router.Options(r, "/me/identities/google", aiweb.Preflight)
     router.Options(r, "/auth/providers", aiweb.Preflight)
     router.Options(r, "/auth/provider/:provider/start", aiweb.Preflight)
     router.Options(r, "/auth/provider/:provider/complete", aiweb.Preflight)

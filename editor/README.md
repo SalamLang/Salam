@@ -116,7 +116,8 @@ The recent runs panel keeps the last 20 run times and draws one bar each,
 taller for slower, in reading order with the newest marked. Failed runs are
 red and striped. Pointing at a bar, tapping it or reaching it with the arrow
 keys shows its time; the minimum, average and maximum sit next to the latest
-one. Under the chart, a line shows the time to lex and parse the open file,
+one. Under the chart, a line shows the time to lex and parse `main.salam` (the file
+the run starts from, whichever tab is open),
 the time the interpreter spent running the program (console programs only)
 and the current size of the WebAssembly heap, which covers the compiler and
 the program; it usually grows between runs and is reset when it gets too

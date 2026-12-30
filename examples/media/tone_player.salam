@@ -1,0 +1,149 @@
+import device.mediasession
+import device.sound
+import gui.device
+import gui.ui
+import math
+
+const RATE := 48000
+const NOTE := 24000
+
+mut track := 0
+mut playing := false
+mut sent := 0
+mut feeder := 0
+
+func title(): str:
+    ret track == 0 ? "Rising notes" : "Falling notes"
+end
+
+func length(): int:
+    ret NOTE * 8
+end
+
+func seconds(): f64:
+    ret ((sent % length()) as f64) / (RATE as f64)
+end
+
+func pitch(note: int): f64:
+    steps := [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25]
+    ret steps[track == 0 ? note : 7 - note]
+end
+
+func fill():
+    until sound.Buffered() < RATE / 5:
+        mut samples := Vector {} as Vector<i16>
+        repeat 2400 in i:
+            at := (sent + i) % length()
+            phase := (at as f64) * pitch(at / NOTE) / (RATE as f64)
+            wave := math.Sin(phase * 6.283185307179586)
+            samples.Push((wave * 6000.0) as int as i16)
+        end
+        took := sound.Write(samples)
+        samples.Free()
+        if took <= 0:
+            break
+        end
+        sent += took
+    end
+end
+
+func tell():
+    mediasession.SetPlayback(
+        playing ? mediasession.Playback.Playing : mediasession.Playback.Paused, seconds()
+    )
+    ui.ById("state").SetText((playing ? "Playing: " : "Paused: ") + title())
+end
+
+func describe():
+    mediasession.SetInfo(mediasession.Info {
+        title = title(),
+        artist = "Salam",
+        album = "Notes",
+        duration = (length() as f64) / (RATE as f64)
+    })
+end
+
+func play():
+    if playing:
+        ret
+    end
+    if not sound.StartPlayback(RATE, 1):
+        ui.ById("state").SetText("This system cannot play sound.")
+        ret
+    end
+    playing = true
+    feeder = device.Watch(
+        40, ():
+        fill()
+        ret false
+        end
+    )
+    tell()
+end
+
+func pause():
+    if not playing:
+        ret
+    end
+    playing = false
+    device.Unwatch(feeder)
+    sound.StopPlayback()
+    tell()
+end
+
+func step():
+    track = 1 - track
+    sent = 0
+    describe()
+    tell()
+end
+
+func obey(r: mediasession.Request):
+    if r.command == mediasession.Command.Play:
+        play()
+    else r.command == mediasession.Command.Pause:
+        pause()
+    else r.command == mediasession.Command.Next or r.command == mediasession.Command.Previous:
+        step()
+    else r.command == mediasession.Command.SeekTo:
+        sent = (r.seconds * (RATE as f64)) as int
+        tell()
+    end
+end
+
+func toggle():
+    if not mediasession.IsRunning():
+        mediasession.OnCommand((r: mediasession.Request): obey(r) end)
+        mediasession.SetCommands([
+            mediasession.Command.Play, mediasession.Command.Pause, mediasession.Command.Next,
+            mediasession.Command.Previous, mediasession.Command.SeekTo
+        ])
+        _started := mediasession.Start("Salam Tones")
+        describe()
+    end
+    if playing:
+        pause()
+    else:
+        play()
+    end
+end
+
+page:
+    title = "Tone player"
+    box:
+        padding = 16
+        gap = 10
+        paragraph:
+            id = "state"
+            content = "Press play"
+        end
+        button:
+            click = toggle
+            content = "Play or pause"
+        end
+        button:
+            click = (): step() end
+            content = "Next"
+        end
+    end
+end

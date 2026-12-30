@@ -17,6 +17,10 @@ static int nfc_write_state;
 static int nfc_seq;
 static NSData *nfc_message;
 static NSString *nfc_last;
+static int nfc_linked;
+static int nfc_busy;
+static int nfc_answers;
+static NSString *nfc_answer;
 
 static void nfc_post(void)
 {
@@ -118,6 +122,8 @@ static void nfc_ended(int gen, int state)
     if (live) {
         nfc_state = state;
         nfc_message = nil;
+        nfc_linked = 0;
+        nfc_busy = 0;
         if (nfc_write_state == NFC_WRITE_WAITING) {
             nfc_write_state = state == NFC_CANCELLED ? NFC_WRITE_IDLE : NFC_WRITE_FAILED;
         }
@@ -219,6 +225,204 @@ static SalamNfc *nfc_reader;
 
 @end
 
+static void nfc_answered(int gen, NSData *reply)
+{
+    pthread_mutex_lock(&nfc_mu);
+    BOOL live = nfc_gen == gen && nfc_state == NFC_RUNNING;
+    if (live) {
+        nfc_busy = 0;
+        nfc_answers++;
+        nfc_answer = [NSString stringWithFormat:@"%d\x1f%d\x1f%@", nfc_answers, reply != nil ? 1 : 0, reply != nil ? nfc_hex(reply) : @""];
+    }
+    pthread_mutex_unlock(&nfc_mu);
+    if (live) {
+        nfc_post();
+    }
+}
+
+/* Raw access: a tag reader session that stays connected to the tag it found. */
+API_AVAILABLE(ios(13.0))
+@interface SalamNfcRaw : NSObject <NFCTagReaderSessionDelegate>
+@property(nonatomic) int gen;
+@property(nonatomic, strong) NFCTagReaderSession *session;
+@property(nonatomic, strong) id<NFCTag> tag;
+@end
+
+API_AVAILABLE(ios(13.0))
+static SalamNfcRaw *nfc_raw;
+
+@implementation SalamNfcRaw
+
+- (void)tagReaderSessionDidBecomeActive:(NFCTagReaderSession *)session
+{
+}
+
+- (void)tagReaderSession:(NFCTagReaderSession *)session didInvalidateWithError:(NSError *)error
+{
+    BOOL closed = error.code == NFCReaderSessionInvalidationErrorUserCanceled || error.code == NFCReaderSessionInvalidationErrorSessionTimeout;
+    nfc_ended(self.gen, closed ? NFC_CANCELLED : (error.code == NFCReaderErrorSecurityViolation ? NFC_DENIED : NFC_FAILED));
+}
+
+- (void)tagReaderSession:(NFCTagReaderSession *)session didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags
+{
+    int gen = self.gen;
+    id<NFCTag> tag = tags.firstObject;
+    if (tag == nil || !nfc_live(gen)) {
+        return;
+    }
+    [session connectToTag:tag
+        completionHandler:^(NSError *err) {
+            if (err != nil) {
+                [session restartPolling];
+                return;
+            }
+            NSData *ident = nil;
+            NSString *kinds = @"";
+            if (tag.type == NFCTagTypeISO7816Compatible) {
+                ident = [tag asNFCISO7816Tag].identifier;
+                kinds = @"IsoDep";
+            } else if (tag.type == NFCTagTypeMiFare) {
+                ident = [tag asNFCMiFareTag].identifier;
+                kinds = @"NfcA,MiFare";
+            }
+            self.tag = tag;
+            pthread_mutex_lock(&nfc_mu);
+            BOOL live = nfc_gen == gen && nfc_state == NFC_RUNNING;
+            if (live) {
+                nfc_linked = kinds.length > 0;
+                nfc_busy = 0;
+                nfc_seq++;
+                nfc_last = [NSString stringWithFormat:@"%d\x1f%@\x1f" "0\x1f" "0\x1f%@\x1f", nfc_seq, ident != nil ? nfc_hex(ident) : @"", kinds];
+            }
+            pthread_mutex_unlock(&nfc_mu);
+            if (live) {
+                nfc_post();
+            }
+        }];
+}
+
+- (void)failed:(NSError *)error
+{
+    int gen = self.gen;
+    if (error.code == NFCReaderTransceiveErrorTagConnectionLost || error.code == NFCReaderTransceiveErrorTagNotConnected) {
+        pthread_mutex_lock(&nfc_mu);
+        if (nfc_gen == gen) {
+            nfc_linked = 0;
+        }
+        pthread_mutex_unlock(&nfc_mu);
+        [self.session restartPolling];
+    }
+    nfc_answered(gen, nil);
+}
+
+- (void)send:(NSData *)data
+{
+    int gen = self.gen;
+    if (self.tag.type == NFCTagTypeMiFare) {
+        [[self.tag asNFCMiFareTag] sendMiFareCommand:data
+                                   completionHandler:^(NSData *reply, NSError *error) {
+                                       if (error != nil) {
+                                           [self failed:error];
+                                           return;
+                                       }
+                                       nfc_answered(gen, reply);
+                                   }];
+        return;
+    }
+    NFCISO7816APDU *apdu = [[NFCISO7816APDU alloc] initWithData:data];
+    id<NFCISO7816Tag> iso = [self.tag asNFCISO7816Tag];
+    if (apdu == nil || iso == nil) {
+        nfc_answered(gen, nil);
+        return;
+    }
+    [iso sendCommandAPDU:apdu
+        completionHandler:^(NSData *reply, uint8_t sw1, uint8_t sw2, NSError *error) {
+            if (error != nil) {
+                [self failed:error];
+                return;
+            }
+            /* Android hands the status word over at the end of the answer, so do the same. */
+            unsigned char status[2] = {sw1, sw2};
+            NSMutableData *all = [NSMutableData dataWithData:reply];
+            [all appendBytes:status length:2];
+            nfc_answered(gen, all);
+        }];
+}
+
+@end
+
+int salam_host_nfc_start_raw(const char *message)
+{
+    if (@available(iOS 13.0, *)) {
+        if (!NFCTagReaderSession.readingAvailable) {
+            return 0;
+        }
+        NSString *text = [NSString stringWithUTF8String:message];
+        pthread_mutex_lock(&nfc_mu);
+        nfc_state = NFC_RUNNING;
+        nfc_write_state = NFC_WRITE_IDLE;
+        nfc_message = nil;
+        nfc_linked = 0;
+        nfc_busy = 0;
+        int gen = ++nfc_gen;
+        pthread_mutex_unlock(&nfc_mu);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!nfc_live(gen)) {
+                return;
+            }
+            SalamNfcRaw *r = [SalamNfcRaw new];
+            r.gen = gen;
+            r.session = [[NFCTagReaderSession alloc] initWithPollingOption:NFCPollingISO14443 delegate:r queue:dispatch_get_main_queue()];
+            if (r.session == nil) {
+                nfc_ended(gen, NFC_FAILED);
+                return;
+            }
+            if (text.length > 0) {
+                r.session.alertMessage = text;
+            }
+            nfc_raw = r;
+            [r.session beginSession];
+        });
+        return 1;
+    }
+    return 0;
+}
+
+int salam_host_nfc_transceive(const char *hex)
+{
+    if (@available(iOS 13.0, *)) {
+        NSData *data = nfc_unhex(hex);
+        pthread_mutex_lock(&nfc_mu);
+        BOOL live = nfc_state == NFC_RUNNING && nfc_linked && !nfc_busy && data.length > 0;
+        if (live) {
+            nfc_busy = 1;
+        }
+        int gen = nfc_gen;
+        pthread_mutex_unlock(&nfc_mu);
+        if (!live) {
+            return 0;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (nfc_raw != nil && nfc_raw.gen == gen) {
+                [nfc_raw send:data];
+            }
+        });
+        return 1;
+    }
+    return 0;
+}
+
+const char *salam_host_nfc_response(void)
+{
+    static char *copy;
+    pthread_mutex_lock(&nfc_mu);
+    NSString *s = nfc_answer;
+    pthread_mutex_unlock(&nfc_mu);
+    free(copy);
+    copy = s.length > 0 ? strdup(s.UTF8String) : NULL;
+    return copy != NULL ? copy : "";
+}
+
 int salam_host_nfc_status(void)
 {
     if (@available(iOS 11.0, *)) {
@@ -268,6 +472,8 @@ int salam_host_nfc_stop(void)
     nfc_gen++;
     nfc_state = NFC_IDLE;
     nfc_message = nil;
+    nfc_linked = 0;
+    nfc_busy = 0;
     if (nfc_write_state == NFC_WRITE_WAITING) {
         nfc_write_state = NFC_WRITE_IDLE;
     }
@@ -277,6 +483,12 @@ int salam_host_nfc_stop(void)
             if (nfc_reader != nil && !nfc_live(nfc_reader.gen)) {
                 [nfc_reader.session invalidateSession];
                 nfc_reader = nil;
+            }
+        }
+        if (@available(iOS 13.0, *)) {
+            if (nfc_raw != nil && !nfc_live(nfc_raw.gen)) {
+                [nfc_raw.session invalidateSession];
+                nfc_raw = nil;
             }
         }
     });
@@ -367,5 +579,22 @@ int salam_host_nfc_write(const char *hex)
 {
     (void)hex;
     return 0;
+}
+
+int salam_host_nfc_start_raw(const char *message)
+{
+    (void)message;
+    return 0;
+}
+
+int salam_host_nfc_transceive(const char *hex)
+{
+    (void)hex;
+    return 0;
+}
+
+const char *salam_host_nfc_response(void)
+{
+    return "";
 }
 #endif

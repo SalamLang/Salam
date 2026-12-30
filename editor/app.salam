@@ -165,6 +165,9 @@ struct Outputs:
     pub css: str = ""
     pub js: str = ""
     pub failed: bool = false
+    pub parse_us: int = -1
+    pub exec_us: int = -1
+    pub heap_kb: int = -1
 end
 
 func T(key: str): str:
@@ -256,6 +259,22 @@ func T(key: str): str:
         "runs":
             if g_lang == "fa": ret "اجراهای اخیر" end
             ret "Recent runs"
+        end
+        "metric_parse":
+            if g_lang == "fa": ret "تجزیه" end
+            ret "Parse"
+        end
+        "metric_exec":
+            if g_lang == "fa": ret "اجرای برنامه" end
+            ret "Execution"
+        end
+        "metric_memory":
+            if g_lang == "fa": ret "حافظه‌ی Wasm" end
+            ret "Wasm memory"
+        end
+        "metric_help":
+            if g_lang == "fa": ret "تجزیه: خواندن واژه‌ای و نحوی همین پرونده، بدون پرونده‌های افزوده. اجرای برنامه: زمان مفسر. حافظه: اندازه‌ی کنونی حافظه‌ی WebAssembly کامپایلر و برنامه، که فقط بزرگ می‌شود." end
+            ret "Parse: lexing and parsing this file, not the files it includes. Execution: time in the interpreter. Memory: current size of the WebAssembly heap of the compiler and your program; it only grows."
         end
         "runs_clear":
             if g_lang == "fa": ret "پاک کردن" end
@@ -1134,6 +1153,25 @@ func save_runs():
     dom.StoreSetStr("salam_runs", b)
 end
 
+func fmt_micros(us: int): str:
+    if us < 10: ret "<0.01" + T("ms") end
+    cents := (us % 1000) / 10
+    ret "" + (us / 1000) + (cents < 10 ? ".0" : ".") + cents + T("ms")
+end
+
+func render_metrics():
+    mut parts := ""
+    if g_cache.parse_us >= 0: parts += T("metric_parse") + " " + fmt_micros(g_cache.parse_us) end
+    if g_cache.exec_us >= 0: parts += " · " + T("metric_exec") + " " + fmt_micros(g_cache.exec_us) end
+    if g_cache.heap_kb > 0:
+        if parts != "": parts += " · " end
+        parts += T("metric_memory") + " " + (g_cache.heap_kb / 1024) + " MB"
+    end
+    el := query("#metrics")
+    dom.SetText(el, parts)
+    dom.SetAttr(el, "title", T("metric_help"))
+end
+
 func render_runs():
     n := g_runs_ms.Len()
     dom.SetBool(el_runsbox, "hidden", n == 0 or g_view != "run")
@@ -1168,6 +1206,7 @@ func render_runs():
     dom.SetText(el_runs_text, shown + T("ms") + " · " + T("runs_min") + " " + lo + " · " + T("runs_avg") + " " + (sum / n) + " · " + T("runs_max") + " " + top)
     dom.SetText(query("#runs-label"), T("runs"))
     dom.SetText(query("#runs-clear"), T("runs_clear"))
+    render_metrics()
 end
 
 func record_run(ms: int, failed: bool):
@@ -1579,7 +1618,11 @@ func call_compiler(src: str, lang: str, mode: str): Outputs:
         write_files_inline()
         out = fn_run_app(src, lang)
     end
-    ret outputs_of(out, last_failed(), mode)
+    mut outputs := outputs_of(out, last_failed(), mode)
+    outputs.parse_us = dom.Call0(g_module, "_salam_web_parse_micros") as int
+    outputs.exec_us = dom.Call0(g_module, "_salam_web_exec_micros") as int
+    outputs.heap_kb = (dom.Call1(g_module, "_sbrk", 0.0) as int) / 1024
+    ret outputs
 end
 
 func store_outputs(base: str, outputs: Outputs):
@@ -1889,6 +1932,7 @@ func show_result(view: str, src: str, force: bool):
         dom.SetText(el_status, T(failed ? "error" : "done") + " · " + g_cache_ms + T("ms"))
     end
     show_error_bar(view == "run" and g_mode == "app" and failed, out, src)
+    render_metrics()
 end
 
 func show_fresh(src: str, force: bool):
@@ -2006,7 +2050,11 @@ func on_worker_message(gen: int, ev: i64):
         fail_worker("compiler_crashed")
     else g_job_busy and dom.GetNum(data, "id") == (g_job_id as f64):
         out := dom.GetStr(data, "out")
-        finish_job(outputs_of(out, dom.GetBool(data, "failed"), g_job_mode))
+        mut outputs := outputs_of(out, dom.GetBool(data, "failed"), g_job_mode)
+        outputs.parse_us = dom.GetNum(data, "parse") as int
+        outputs.exec_us = dom.GetNum(data, "exec") as int
+        outputs.heap_kb = dom.GetNum(data, "heap") as int
+        finish_job(outputs)
     end
 end
 

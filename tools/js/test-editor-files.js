@@ -352,6 +352,20 @@ const types = {
       (await p.getAttribute("#tab-add", "title")) === "At most 8 files",
     "+ is off at eight files",
   );
+  await p.setViewportSize({ width: 420, height: 700 });
+  await p.click("#tabs .tab[data-tab='-1']");
+  await p.click("#tabs .tab[data-tab='6']");
+  await p.waitForTimeout(200);
+  ok(
+    await p.$eval(
+      "#tabs .tab-wrap.on .tab-x",
+      (x) =>
+        x.getBoundingClientRect().right <=
+        document.getElementById("tab-add").getBoundingClientRect().left + 1,
+    ),
+    "the last tab's buttons are not under +",
+  );
+  await p.setViewportSize({ width: 1280, height: 720 });
 
   await p.click("#share-code");
   await p.waitForTimeout(300);

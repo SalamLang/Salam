@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `geocode.SystemSearch` and `SystemReverse` use the geocoder of Android and iOS. A web build that imports `geocode` compiles again. The phone code is compiled by CI only, not tried on a phone. Part of #5677.
 - New package `device.upload` (`دستگاه.فرستنده پرونده`) sends chosen, dropped or pasted files to a server as `multipart/form-data` with one call, `upload.Send(url, files, done)`, on web and native builds. `examples/upload` has the page and the Salam server that receives them. `mime.ParseMultipart`, which `http.Multipart` uses for a body kept in memory, now sets the `size` of each part (it was always 0) and no longer cuts a part short at boundary text inside its content. `fs.WriteAllBytes` returns -1 when closing the file fails. Part of #6941.
 - `play` can depend on a condition or a state: inside `if`, as `busy ? Pulse : none`, and in blocks such as `hover:`, on web and native builds. `animated` (`پویانمایی شد`) runs a handler when an animation has finished, and native pages now fire `animation end`. Part of #6888.
 - `clip path` (`مسیر برش`) can be animated and used with `transition`, and native pages draw it (`inset`, `rect`, `xywh`, `circle`, `ellipse` and `polygon`; not `path()` or `url()`), so line and donut reveals look the same on web and native. Checked with a headless window on Linux; not run on Windows, macOS, Android or iOS. Part of #6888.

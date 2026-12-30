@@ -290,28 +290,21 @@ static NSURL *transfer_slice(NSString *tid, NSString *file, unsigned long long o
         return [NSURL fileURLWithPath:file];
     }
     NSString *slice = transfer_slice_file(tid);
-    NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:file];
-    [NSFileManager.defaultManager createFileAtPath:slice contents:nil attributes:nil];
-    NSFileHandle *out = [NSFileHandle fileHandleForWritingAtPath:slice];
-    BOOL good = in != nil && out != nil;
-    if (good) {
-        @try {
-            [in seekToFileOffset:offset];
-            while (good) {
-                @autoreleasepool {
-                    NSData *chunk = [in readDataOfLength:1048576];
-                    if (chunk.length == 0) {
-                        break;
-                    }
-                    [out writeData:chunk];
-                }
-            }
-        } @catch (NSException *e) {
-            good = NO;
-        }
+    FILE *in = fopen(file.fileSystemRepresentation, "rb");
+    FILE *out = fopen(slice.fileSystemRepresentation, "wb");
+    BOOL good = in != NULL && out != NULL && fseeko(in, (off_t)offset, SEEK_SET) == 0;
+    NSMutableData *chunk = [NSMutableData dataWithLength:65536];
+    size_t got = 0;
+    while (good && (got = fread(chunk.mutableBytes, 1, chunk.length, in)) > 0) {
+        good = fwrite(chunk.bytes, 1, got, out) == got;
     }
-    [in closeFile];
-    [out closeFile];
+    good = good && !ferror(in);
+    if (in != NULL) {
+        fclose(in);
+    }
+    if (out != NULL && fclose(out) != 0) {
+        good = NO;
+    }
     return good ? [NSURL fileURLWithPath:slice] : nil;
 }
 

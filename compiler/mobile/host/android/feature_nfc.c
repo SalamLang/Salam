@@ -8,6 +8,9 @@ static jmethodID nfc_state_mid;
 static jmethodID nfc_tag_mid;
 static jmethodID nfc_write_mid;
 static jmethodID nfc_write_state_mid;
+static jmethodID nfc_start_raw_mid;
+static jmethodID nfc_transceive_mid;
+static jmethodID nfc_response_mid;
 
 static JNIEnv *nfc_env(int *attached)
 {
@@ -26,6 +29,9 @@ static JNIEnv *nfc_env(int *attached)
             nfc_tag_mid = (*env)->GetStaticMethodID(env, cls, "tag", "()Ljava/lang/String;");
             nfc_write_mid = (*env)->GetStaticMethodID(env, cls, "write", "(Ljava/lang/String;)Z");
             nfc_write_state_mid = (*env)->GetStaticMethodID(env, cls, "writeState", "()I");
+            nfc_start_raw_mid = (*env)->GetStaticMethodID(env, cls, "startRaw", "()Z");
+            nfc_transceive_mid = (*env)->GetStaticMethodID(env, cls, "transceive", "(Ljava/lang/String;)Z");
+            nfc_response_mid = (*env)->GetStaticMethodID(env, cls, "response", "()Ljava/lang/String;");
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
             } else {
@@ -141,6 +147,52 @@ int salam_host_nfc_write(const char *hex)
     jstring jh = salam_jni_str(env, hex);
     if (jh != NULL) {
         r = (*env)->CallStaticBooleanMethod(env, nfc_cls, nfc_write_mid, jh);
+    }
+    if (nfc_failed(env)) {
+        r = JNI_FALSE;
+    }
+    (*env)->DeleteLocalRef(env, jh);
+    salam_jni_done(attached);
+    return r ? 1 : 0;
+}
+
+int salam_host_nfc_start_raw(const char *message)
+{
+    (void)message;
+    return nfc_bool(&nfc_start_raw_mid);
+}
+
+/* Static buffer, valid until the next call. */
+const char *salam_host_nfc_response(void)
+{
+    static char *copy;
+    int attached;
+    JNIEnv *env = nfc_env(&attached);
+    free(copy);
+    copy = NULL;
+    if (env == NULL) {
+        return "";
+    }
+    jstring s = (jstring)(*env)->CallStaticObjectMethod(env, nfc_cls, nfc_response_mid);
+    if (!nfc_failed(env) && s != NULL) {
+        copy = salam_jni_utf8(env, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    salam_jni_done(attached);
+    return copy != NULL ? copy : "";
+}
+
+int salam_host_nfc_transceive(const char *hex)
+{
+    int attached;
+    jboolean r = JNI_FALSE;
+    JNIEnv *env = nfc_env(&attached);
+    if (env == NULL) {
+        return 0;
+    }
+    jstring jh = salam_jni_str(env, hex);
+    if (jh != NULL) {
+        r = (*env)->CallStaticBooleanMethod(env, nfc_cls, nfc_transceive_mid, jh);
     }
     if (nfc_failed(env)) {
         r = JNI_FALSE;

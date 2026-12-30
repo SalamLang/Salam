@@ -7,13 +7,17 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
+import java.util.concurrent.atomic.AtomicReference
 
 object Audio {
     private const val ROUTE_DEFAULT = 0
@@ -46,6 +50,8 @@ object Audio {
     private var voiceCapture = false
     private var voicePlay = false
     private var routeSet = ROUTE_DEFAULT
+
+    private val playTrack = AtomicReference<AudioTrack?>(null)
     private var listening = false
     private var deviceCallback: Any? = null
     private var focusRequest: Any? = null
@@ -109,6 +115,7 @@ object Audio {
             voiceCapture = voice != 0
             updateMode(am)
             listen(am)
+            reapplyRoute(am)
             // Without playback nobody holds a focus whose return would clear it.
             if (focusListener == null) nativeInterrupted(0)
             val run = captureRun
@@ -186,9 +193,17 @@ object Audio {
                 return 0
             }
             voicePlay = voice != 0
+            playTrack.set(track)
             updateMode(am)
             listen(am)
             requestFocus(am, attrs)
+            reapplyRoute(am)
+            if (Build.VERSION.SDK_INT >= 24) {
+                track.addOnRoutingChangedListener(
+                    AudioRouting.OnRoutingChangedListener { nativeRoute() },
+                    Handler(Looper.getMainLooper()),
+                )
+            }
             val run = playRun
             val t = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -205,6 +220,8 @@ object Audio {
                     track.stop()
                 } catch (e: Exception) {
                 }
+                // A newer stream may have taken the place already.
+                playTrack.compareAndSet(track, null)
                 track.release()
             }, "salam-audio-out")
             playThread = t
@@ -215,6 +232,7 @@ object Audio {
 
     private fun stopPlay() {
         playRun++
+        playTrack.set(null)
         playThread?.join(1000)
         playThread = null
         voicePlay = false
@@ -286,6 +304,15 @@ object Audio {
         listening = true
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) {
+                synchronized(lock) {
+                    val media = mediaTrack()
+                    if (media != null && routeSet != ROUTE_DEFAULT) {
+                        try {
+                            routeMedia(am, media, routeSet)
+                        } catch (e: Exception) {
+                        }
+                    }
+                }
                 nativeRoute()
             }
 
@@ -302,7 +329,8 @@ object Audio {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> ROUTE_SPEAKER
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> ROUTE_EARPIECE
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET -> ROUTE_HEADSET
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> ROUTE_BLUETOOTH
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> ROUTE_BLUETOOTH
             else -> ROUTE_DEFAULT
         }
 
@@ -311,40 +339,95 @@ object Audio {
             ROUTE_SPEAKER -> intArrayOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
             ROUTE_EARPIECE -> intArrayOf(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
             ROUTE_HEADSET -> intArrayOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)
-            ROUTE_BLUETOOTH -> intArrayOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            ROUTE_BLUETOOTH -> intArrayOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET)
             else -> intArrayOf()
         }
 
-    @JvmStatic
+    private fun wantedMedia(route: Int): IntArray =
+        if (route == ROUTE_BLUETOOTH) {
+            intArrayOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER)
+        } else {
+            wanted(route)
+        }
+
+    // The playing stream when it is media, which the communication device does
+    // not move.
+    private fun mediaTrack(): AudioTrack? = if (voicePlay || Build.VERSION.SDK_INT < 23) null else playTrack.get()
+
+    private fun mediaOutput(am: AudioManager, route: Int): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < 23) return null
+        val types = wantedMedia(route)
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { types.contains(it.type) }
+    }
+
+    private fun routeMedia(am: AudioManager, track: AudioTrack, route: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 23) return false
+        if (route == ROUTE_DEFAULT) return track.setPreferredDevice(null)
+        val dev = mediaOutput(am, route) ?: return false
+        return track.setPreferredDevice(dev)
+    }
+
     @Suppress("DEPRECATION")
+    private fun routeCommunication(am: AudioManager, route: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (route == ROUTE_DEFAULT) {
+                am.clearCommunicationDevice()
+                return true
+            }
+            val types = wanted(route)
+            val dev = am.availableCommunicationDevices.firstOrNull { types.contains(it.type) } ?: return false
+            return am.setCommunicationDevice(dev)
+        }
+        if (route != ROUTE_BLUETOOTH && am.isBluetoothScoOn) {
+            am.isBluetoothScoOn = false
+            am.stopBluetoothSco()
+        }
+        when (route) {
+            ROUTE_SPEAKER -> am.isSpeakerphoneOn = true
+            ROUTE_BLUETOOTH -> {
+                if (!am.isBluetoothScoAvailableOffCall) return false
+                am.isSpeakerphoneOn = false
+                am.startBluetoothSco()
+                am.isBluetoothScoOn = true
+            }
+            else -> am.isSpeakerphoneOn = false
+        }
+        return true
+    }
+
+    private fun reapplyRoute(am: AudioManager) {
+        if (routeSet == ROUTE_DEFAULT) return
+        try {
+            val media = mediaTrack()
+            if (media != null) {
+                routeMedia(am, media, routeSet)
+                routeCommunication(am, if (voiceCapture) routeSet else ROUTE_DEFAULT)
+            } else if (voiceCapture || voicePlay) {
+                routeCommunication(am, routeSet)
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    @JvmStatic
     fun route(route: Int): Boolean {
         val am = manager() ?: return false
         return try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                if (route == ROUTE_DEFAULT) {
-                    am.clearCommunicationDevice()
-                } else {
-                    val types = wanted(route)
-                    val dev = am.availableCommunicationDevices.firstOrNull { types.contains(it.type) } ?: return false
-                    if (!am.setCommunicationDevice(dev)) return false
+            synchronized(lock) {
+                val media = mediaTrack()
+                if (media != null && voiceCapture) {
+                    // The microphone moves even when media has no such output.
+                    if (!routeCommunication(am, route)) return false
+                    if (!routeMedia(am, media, route)) routeMedia(am, media, ROUTE_DEFAULT)
+                } else if (media != null) {
+                    if (!routeMedia(am, media, route)) return false
+                    routeCommunication(am, ROUTE_DEFAULT)
+                } else if (!routeCommunication(am, route)) {
+                    // With nothing open the route is kept for the next stream.
+                    if (voiceCapture || voicePlay || mediaOutput(am, route) == null) return false
                 }
-            } else {
-                if (route != ROUTE_BLUETOOTH && am.isBluetoothScoOn) {
-                    am.isBluetoothScoOn = false
-                    am.stopBluetoothSco()
-                }
-                when (route) {
-                    ROUTE_SPEAKER -> am.isSpeakerphoneOn = true
-                    ROUTE_BLUETOOTH -> {
-                        if (!am.isBluetoothScoAvailableOffCall) return false
-                        am.isSpeakerphoneOn = false
-                        am.startBluetoothSco()
-                        am.isBluetoothScoOn = true
-                    }
-                    else -> am.isSpeakerphoneOn = false
-                }
+                routeSet = route
             }
-            routeSet = route
             nativeRoute()
             true
         } catch (e: Exception) {
@@ -357,6 +440,11 @@ object Audio {
     fun currentRoute(): Int {
         val am = manager() ?: return ROUTE_DEFAULT
         return try {
+            val media = mediaTrack()
+            if (media != null && Build.VERSION.SDK_INT >= 23) {
+                val routed = media.routedDevice
+                if (routed != null) return typeRoute(routed.type)
+            }
             if (Build.VERSION.SDK_INT >= 31) {
                 val dev = am.communicationDevice
                 if (dev != null && (voiceCapture || voicePlay || routeSet != ROUTE_DEFAULT)) return typeRoute(dev.type)

@@ -149923,8 +149923,9 @@ func _os_scan_services(filter: str, _seconds: int): bool:
 _arm()
 ret webble.ScanFor(filter)
 end
-func _os_scan_maker(_company: int, _data: str, _seconds: int): bool:
-ret false
+func _os_scan_maker(company: int, data: str, _seconds: int): bool:
+_arm()
+ret webble.ScanMaker(company, data)
 end
 func _os_connect(id: str): bool:
 _arm()
@@ -166179,6 +166180,210 @@ _w_close(handle)
 ret reason
 end
 end
+package scanner
+if not defined(SALAM_JS) and SALAM_OS_MAC:
+import mem
+import os.dl
+import str
+link framework "Foundation"
+link dynamic "objc"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func objc_autoreleasePoolPush(): void*
+func objc_autoreleasePoolPop(pool: void*)
+end
+const _VISION := "/System/Library/Frameworks/Vision.framework/Vision"
+const _GRAPHICS := "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+mut _looked := false
+mut _ready := false
+mut _space_new := null as void*
+mut _context_new := null as void*
+mut _image_new := null as void*
+mut _context_free := null as void*
+mut _image_free := null as void*
+mut _space := null as void*
+func _msg(recv: void*, name: str): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+end
+func _msg1(recv: void*, name: str, arg: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(recv, sel_registerName(name), arg)
+end
+func _os_platform(): bool:
+if not _looked:
+_looked = true
+graphics := dl.Open(_GRAPHICS)
+vision := dl.Open(_VISION)
+if graphics != null and vision != null:
+_space_new = dl.Sym(graphics, "CGColorSpaceCreateDeviceRGB")
+_context_new = dl.Sym(graphics, "CGBitmapContextCreate")
+_image_new = dl.Sym(graphics, "CGBitmapContextCreateImage")
+_context_free = dl.Sym(graphics, "CGContextRelease")
+_image_free = dl.Sym(graphics, "CGImageRelease")
+if _space_new != null and _context_new != null and _image_new != null and _context_free != null and _image_free != null and objc_getClass("VNDetectBarcodesRequest") != null:
+make := _space_new as extern func () void* _space = make()
+_ready = _space != null
+end
+end
+end
+ret _ready
+end
+func _os_direct(): bool:
+ret _os_platform()
+end
+func _os_deferred(): bool:
+ret false
+end
+func _picture(f: camera.Frame): void*:
+make := _context_new as extern func (void*, usize, usize, usize, usize, void*, u32) void* pen := make(
+f.pixels as void*,
+f.width as usize,
+f.height as usize,
+8 as usize,
+f.stride as usize,
+_space,
+5 as u32
+)
+if pen == null:
+ret null
+end
+snap := _image_new as extern func (void*) void* image := snap(pen)
+drop := _context_free as extern func (void*)
+drop(pen)
+ret image
+end
+func _text(value: void*): str:
+raw := _msg(value, "UTF8String")
+ret raw == null ? str.Clone("") : str.Clone(raw as str)
+end
+func _found(one: void*, qr_codes: bool, barcodes: bool): Result:
+payload := _msg(one, "payloadStringValue")
+if payload == null:
+ret Result {}
+end
+symbology := _text(_msg(one, "symbology"))
+defer mem.Free(symbology as void*)
+name := str.Replace(symbology, "VNBarcodeSymbology", "")
+defer mem.Free(name as void*)
+if name == "QR" or name == "MicroQR":
+ret qr_codes ? Result { found = true, kind = Kind.QRCode, text = _text(payload) } : Result {}
+end
+if not barcodes:
+ret Result {}
+end
+if name == "Code128":
+ret _linear(barcode.Format.Code128, _text(payload))
+end
+if str.Contains(name, "Code39"):
+ret _linear(barcode.Format.Code39, _text(payload))
+end
+if name == "EAN13":
+ret _linear(barcode.Format.EAN13, _text(payload))
+end
+if name == "EAN8":
+ret _linear(barcode.Format.EAN8, _text(payload))
+end
+if name == "UPCE":
+ret _linear(barcode.Format.UPCE, _text(payload))
+end
+ret Result {}
+end
+func _pick(list: void*, qr_codes: bool, barcodes: bool): Result:
+count := (&objc_msgSend) as extern func (void*, void*) usize
+at := (&objc_msgSend) as extern func (void*, void*, usize) void* total := list == null ? 0 : count(list, sel_registerName("count")) as int
+mut best := Result {}
+repeat total in i:
+r := _found(at(list, sel_registerName("objectAtIndex:"), i as usize), qr_codes, barcodes)
+if r.found and (not best.found or (r.kind == Kind.QRCode and best.kind != Kind.QRCode)):
+_drop(best)
+best = r
+else:
+_drop(r)
+end
+end
+ret best
+end
+func _os_read(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
+if not _os_platform() or f.width <= 0 or f.height <= 0 or f.stride < f.width * 4:
+ret Result {}
+end
+pool := objc_autoreleasePoolPush()
+defer objc_autoreleasePoolPop(pool)
+image := _picture(f)
+if image == null:
+ret Result {}
+end
+options := _msg(objc_getClass("NSDictionary"), "dictionary")
+open := (&objc_msgSend) as extern func (void*, void*, void*, void*) void* handler := open(
+_msg(objc_getClass("VNImageRequestHandler"), "alloc"),
+sel_registerName("initWithCGImage:options:"),
+image,
+options
+)
+request := _msg(_msg(objc_getClass("VNDetectBarcodesRequest"), "alloc"), "init")
+perform := (&objc_msgSend) as extern func (void*, void*, void*, void*) i8
+mut out := Result {}
+if handler != null and request != null:
+list := _msg1(objc_getClass("NSArray"), "arrayWithObject:", request)
+if perform(handler, sel_registerName("performRequests:error:"), list, null) != (0 as i8):
+out = _pick(_msg(request, "results"), qr_codes, barcodes)
+else:
+_ready = false
+end
+end
+_r := _msg(request, "release")
+_h := _msg(handler, "release")
+free := _image_free as extern func (void*)
+free(image)
+ret out
+end
+func _os_prepare(_qr_codes: bool, _barcodes: bool):
+_nothing := false
+end
+func _os_cancel():
+_nothing := false
+end
+func _os_ask(_f: camera.Frame):
+_nothing := false
+end
+func _os_answer(_r &: Result): bool:
+ret false
+end
+end
+package scanner
+if not defined(SALAM_JS) and not SALAM_OS_MAC:
+func _os_platform(): bool:
+ret false
+end
+func _os_direct(): bool:
+ret false
+end
+func _os_deferred(): bool:
+ret false
+end
+func _os_read(_f: camera.Frame, _qr_codes: bool, _barcodes: bool): Result:
+ret Result {}
+end
+func _os_prepare(_qr_codes: bool, _barcodes: bool):
+_nothing := false
+end
+func _os_cancel():
+_nothing := false
+end
+func _os_ask(_f: camera.Frame):
+_nothing := false
+end
+func _os_answer(_r &: Result): bool:
+ret false
+end
+end
 @en "scanner"
 @fa "اسکنر"
 package scanner
@@ -166197,6 +166402,7 @@ mut _next := 0 as i64
 mut _seen := 0 as i64
 mut _gone := 0 as i64
 mut _last := Result {}
+mut _misses := 0
 @en "Kind"
 @fa "نوع‌کد"
 pub enum Kind:
@@ -166280,10 +166486,19 @@ if r.found:
 mem.Free(r.text as void*)
 end
 end
-func _decode(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
-if f.pixels == null or f.format != camera.PixelFormat.RGBA:
-ret Result {}
+func _linear(format: barcode.Format, text: str): Result:
+mut out := Result { found = true, kind = Kind.Barcode, text = text, format = format }
+if (format == barcode.Format.EAN13 or format == barcode.Format.UPCA) and text.Len() == 13 and (text[0] as int) == 48:
+out.text = text.Substr(1, 12)
+out.format = barcode.Format.UPCA
+mem.Free(text as void*)
 end
+ret out
+end
+func _usable(f: camera.Frame): bool:
+ret f.pixels != null and f.format == camera.PixelFormat.RGBA
+end
+func _own(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
 if qr_codes:
 code := qrcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
 if code.found:
@@ -166298,20 +166513,24 @@ end
 end
 ret Result {}
 end
-func _search(f: camera.Frame): bool:
-from := time.MonoNanos()
-r := _decode(f, _options.qr_codes, _options.barcodes)
-cost := (time.MonoNanos() - from) * 2
-_next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+func _second(f: camera.Frame, r: Result): Result:
+if r.found:
+_misses = 0
+ret r
+end
+_misses++
+ret _misses % 4 == 0 ? _own(f, _options.qr_codes, _options.barcodes) : r
+end
+func _accept(r: Result, at: i64): bool:
 if not r.found:
 if _gone == 0:
-_gone = f.timestamp
+_gone = at
 end
 ret false
 end
-stayed := _gone == 0 or f.timestamp - _gone < 2000000000
+stayed := _gone == 0 or at - _gone < 2000000000
 again := stayed and _last.found and _last.kind == r.kind and _last.text == r.text
-_seen = f.timestamp
+_seen = at
 _gone = 0
 if again:
 _drop(r)
@@ -166321,11 +166540,50 @@ _drop(_last)
 _last = r
 ret true
 end
+func _pause(f: camera.Frame, from: i64):
+cost := (time.MonoNanos() - from) * 2
+_next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+end
+func _search(f: camera.Frame): bool:
+if not _usable(f):
+ret false
+end
+from := time.MonoNanos()
+mut r := Result {}
+if _os_direct():
+r = _second(f, _os_read(f, _options.qr_codes, _options.barcodes))
+else:
+r = _own(f, _options.qr_codes, _options.barcodes)
+end
+_pause(f, from)
+ret _accept(r, f.timestamp)
+end
+func _later(f: camera.Frame): bool:
+if not _usable(f):
+ret false
+end
+mut r := Result {}
+mut fresh := false
+if _os_answer(r):
+fresh = _accept(_second(f, r), f.timestamp)
+end
+if not fresh and f.timestamp >= _next:
+from := time.MonoNanos()
+_os_ask(f)
+_pause(f, from)
+end
+ret fresh
+end
 func _look(f: camera.Frame):
 if not _running:
 ret
 end
-fresh := f.timestamp >= _next ? _search(f) : false
+mut fresh := false
+if _os_deferred():
+fresh = _later(f)
+else f.timestamp >= _next:
+fresh = _search(f)
+end
 if _options.guide:
 _corners(f, _last.found and f.timestamp - _seen < 600000000)
 end
@@ -166361,6 +166619,8 @@ _options = options
 _next = 0
 _seen = 0
 _gone = 0
+_misses = 0
+_os_prepare(options.qr_codes, options.barcodes)
 camera.OnFrame((f: camera.Frame): _look(f) end)
 _running = camera.Open(options.facing, 1280, 720, 30)
 ret _running
@@ -166369,6 +166629,7 @@ end
 @fa "توقف"
 pub func Stop():
 _running = false
+_os_cancel()
 camera.Close()
 if _canvas != "":
 ui.ById(_canvas).ClearFrame()
@@ -166382,13 +166643,207 @@ end
 @en "Read"
 @fa "خواندن"
 pub func Read(frame: camera.Frame): Result:
-ret _decode(frame, true, true)
+if not _usable(frame):
+ret Result {}
+end
+r := _os_read(frame, true, true)
+ret r.found ? r : _own(frame, true, true)
+end
+@en "HasPlatformDecoder"
+@fa "خواننده سامانه دارد"
+pub func HasPlatformDecoder(): bool:
+ret _os_platform()
 end
 @en "Free"
 @fa "آزادسازی"
 pub func Free(result &: Result):
 _drop(result)
 result = Result {}
+end
+package scanner
+if defined(SALAM_JS):
+import dom
+import str
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_typeof(value: i64): str
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+end
+const _FORMATS := "qr_code,code_128,code_39,ean_13,ean_8,upc_a,upc_e"
+mut _web_known := false
+mut _web_asked := false
+mut _web_formats := ""
+mut _web_broken := false
+mut _web_detector := 0 as i64
+mut _web_busy := false
+mut _web_ready := false
+mut _web_result := Result {}
+mut _web_run := 0
+mut _web_qr := true
+mut _web_bars := true
+func _web_class(): i64:
+ret dom.Global("BarcodeDetector")
+end
+func _web_present(): bool:
+ctor := _web_class()
+ret not salam_js_is_nullish(ctor) and salam_js_typeof(ctor) == "function"
+end
+func _web_has(format: str): bool:
+ret str.Contains("," + _web_formats + ",", "," + format + ",")
+end
+func _web_build():
+_web_detector = 0 as i64
+if not _web_known or _web_broken:
+ret
+end
+list := salam_js_array0()
+names := _FORMATS.Split(",")
+mut wanted := 0
+each name in names:
+take := name == "qr_code" ? _web_qr : _web_bars
+if take:
+if _web_has(name):
+_p := salam_js_call(list, "push", name)
+wanted++
+else name != "upc_a" or not _web_has("ean_13"):
+ret
+end
+end
+end
+if wanted == 0:
+ret
+end
+how := salam_js_obj0()
+dom.SetProp(how, "formats", list)
+_web_detector = salam_js_new(_web_class(), how)
+end
+func _web_listed(list: i64):
+mut out := ""
+repeat dom.CountOf(list) as int in i:
+one := dom.GetStr(list, str.FromInt(i))
+out = out.Len() > 0 ? out + "," + one : one
+end
+_web_formats = out
+_web_known = true
+_web_build()
+end
+func _web_query():
+if _web_asked or not _web_present():
+ret
+end
+ctor := _web_class()
+if salam_js_typeof(dom.GetProp(ctor, "getSupportedFormats")) != "function":
+ret
+end
+_web_asked = true
+_r := salam_js_call(
+dom.Call0(ctor, "getSupportedFormats"),
+"then",
+(list: i64): _web_listed(list) end,
+(_e: i64): _web_listed(salam_js_array0()) end
+)
+end
+func _os_platform(): bool:
+if not _web_present() or _web_broken:
+ret false
+end
+_web_query()
+ret not _web_known or _web_formats.Len() > 0
+end
+func _os_direct(): bool:
+ret false
+end
+func _os_deferred(): bool:
+ret _web_detector != 0 and not _web_broken
+end
+func _os_read(_f: camera.Frame, _qr_codes: bool, _barcodes: bool): Result:
+ret Result {}
+end
+func _os_cancel():
+_web_run++
+_web_busy = false
+_web_ready = false
+_web_result = Result {}
+end
+func _os_prepare(qr_codes: bool, barcodes: bool):
+_os_cancel()
+_web_qr = qr_codes
+_web_bars = barcodes
+_web_query()
+_web_build()
+end
+func _web_format(name: str): barcode.Format:
+ret match name:
+"code_39": barcode.Format.Code39 end
+"ean_13": barcode.Format.EAN13 end
+"ean_8": barcode.Format.EAN8 end
+"upc_a": barcode.Format.UPCA end
+"upc_e": barcode.Format.UPCE end
+else: barcode.Format.Code128 end
+end
+end
+func _web_done(run: int, list: i64):
+if run != _web_run:
+ret
+end
+mut best := Result {}
+repeat dom.CountOf(list) as int in i:
+one := dom.ItemAt(list, i as i64)
+format := dom.GetStr(one, "format")
+text := dom.GetStr(one, "rawValue")
+if format == "qr_code":
+if _web_qr and (not best.found or best.kind != Kind.QRCode):
+best = Result { found = true, kind = Kind.QRCode, text = text }
+end
+else _web_bars and not best.found:
+best = _linear(_web_format(format), text)
+end
+end
+_web_busy = false
+_web_ready = true
+_web_result = best
+end
+func _web_failed(run: int):
+if run == _web_run:
+_web_busy = false
+_web_broken = true
+end
+end
+func _web_copy(f: camera.Frame): i64:
+row := f.width * 4
+data := salam_js_new(dom.Global("Uint8ClampedArray"), row * f.height)
+cut := dom.GetProp(dom.GetProp(dom.Global("Uint8Array"), "prototype"), "subarray")
+repeat f.height in y:
+part := salam_js_call(cut, "call", f.pixels as void*, y * f.stride, y * f.stride + row)
+_s := salam_js_call(data, "set", part, y * row)
+end
+ret salam_js_new(dom.Global("ImageData"), data, f.width, f.height)
+end
+func _os_ask(f: camera.Frame):
+if _web_busy or _web_detector == 0:
+ret
+end
+_web_busy = true
+run := _web_run
+_r := salam_js_call(
+salam_js_call(_web_detector, "detect", _web_copy(f)),
+"then",
+(list: i64): _web_done(run, list) end,
+(_e: i64): _web_failed(run) end
+)
+end
+func _os_answer(r &: Result): bool:
+if not _web_ready:
+ret false
+end
+_web_ready = false
+r = _web_result
+_web_result = Result {}
+ret true
+end
 end
 package screen
 if SALAM_OS_ANDROID and not defined(SALAM_JS):
@@ -167495,7 +167950,7 @@ timestamp = _buf[5]
 end
 end
 package sensor
-if not defined(SALAM_JS) and (not SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS)):
+if not defined(SALAM_JS) and (not SALAM_OS_LINUX and not SALAM_OS_ANDROID and not SALAM_OS_WINDOWS and not defined(SALAM_OS_IOS)):
 func _os_supported(): bool:
 ret false
 end
@@ -168054,6 +168509,596 @@ end
 func _os_read(kind: int): Reading:
 _web_init()
 ret _web_vals.Get(kind)
+end
+end
+package sensor
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import env
+import gui.device
+import math
+import mem
+import str
+import time
+end
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+extern:
+func LoadLibraryW(name: void*): void*
+func GetProcAddress(module: void*, name: str): void*
+func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
+end
+const _WIN_G := 9.80665
+const _WIN_NS := "Windows.Devices.Sensors."
+const _WIN_ASYNC_INFO := "{00000036-0000-0000-C000-000000000046}"
+const _WIN_WAIT_MS := 2000
+mut _win_ready_state := 0
+mut _win_guid_proc := null as void*
+mut _win_factory_proc := null as void*
+mut _win_string_proc := null as void*
+mut _win_delete_proc := null as void*
+mut _win_sleep_proc := null as void*
+mut _win_clock_proc := null as void*
+mut _win_trace := false
+mut _win_objects := Vector {} as Vector<void*>
+mut _win_on := Vector {} as Vector<bool>
+mut _win_fresh := Vector {} as Vector<bool>
+mut _win_every := Vector {} as Vector<int>
+mut _win_stamps := Vector {} as Vector<i64>
+mut _win_vals := Vector {} as Vector<Reading>
+mut _win_counts := Vector {} as Vector<int>
+mut _win_pressure_base := 0.0
+mut _win_step_base := -1.0
+mut _win_watch := 0
+mut _win_interval := 0
+func _win_wide(text: str): void*:
+n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+_w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+ret buf
+end
+func _win_proc(library: str, name: str): void*:
+wide := _win_wide(library)
+module := LoadLibraryW(wide)
+mem.Free(wide)
+ret module == null ? null as void* : GetProcAddress(module, name)
+end
+func _win_cell(): void*:
+ret mem.AllocateZeroed(8 as u64)
+end
+func _win_take(cell: void*): void*:
+v := (cell as usize*)[0] as void*
+mem.Free(cell)
+ret v
+end
+func _win_slot(obj: void*, n: int): void*:
+table := (obj as usize*)[0] as usize*
+ret table[n] as void*
+end
+func _win_release(obj: void*):
+if obj != null:
+f := _win_slot(obj, 2) as extern stdcall func (void*) u32
+_r := f(obj)
+end
+end
+func _win_note(what: str, code: i32):
+if _win_trace:
+println "sensor: " + what + " " + str.FromInt(code as i64)
+end
+end
+func _win_get(obj: void*, slot: int, out: void*): bool:
+f := _win_slot(obj, slot) as extern stdcall func (void*, void*) i32
+ret f(obj, out) >= (0 as i32)
+end
+func _win_object(obj: void*, slot: int): void*:
+cell := _win_cell()
+_ok := _win_get(obj, slot, cell)
+ret _win_take(cell)
+end
+func _win_f64(obj: void*, slot: int, ok &: bool): f64:
+cell := _win_cell()
+if not _win_get(obj, slot, cell):
+ok = false
+end
+v := (cell as f64*)[0]
+mem.Free(cell)
+ret v
+end
+func _win_f32(obj: void*, slot: int, ok &: bool): f64:
+cell := _win_cell()
+if not _win_get(obj, slot, cell):
+ok = false
+end
+v := (cell as f32*)[0] as f64
+mem.Free(cell)
+ret v
+end
+func _win_int(obj: void*, slot: int): int:
+cell := _win_cell()
+_ok := _win_get(obj, slot, cell)
+v := (cell as i32*)[0]
+mem.Free(cell)
+ret v
+end
+func _win_ticks(obj: void*, slot: int): i64:
+cell := _win_cell()
+_ok := _win_get(obj, slot, cell)
+v := (cell as i64*)[0]
+mem.Free(cell)
+ret v
+end
+func _win_guid(text: str): void*:
+out := mem.AllocateZeroed(16 as u64)
+wide := _win_wide(text)
+f := _win_guid_proc as extern stdcall func (void*, void*) i32
+_r := f(wide, out)
+mem.Free(wide)
+ret out
+end
+func _win_query(obj: void*, iid: str): void*:
+if obj == null:
+ret null
+end
+guid := _win_guid(iid)
+cell := _win_cell()
+f := _win_slot(obj, 0) as extern stdcall func (void*, void*, void*) i32
+_r := f(obj, guid, cell)
+mem.Free(guid)
+ret _win_take(cell)
+end
+func _win_ready(): bool:
+if _win_ready_state == 0:
+_win_ready_state = -1
+flag := env.Get("SALAM_SENSOR_TRACE")
+_win_trace = flag.Len() > 0
+_win_guid_proc = _win_proc("ole32.dll", "CLSIDFromString")
+_win_factory_proc = _win_proc("combase.dll", "RoGetActivationFactory")
+_win_string_proc = _win_proc("combase.dll", "WindowsCreateString")
+_win_delete_proc = _win_proc("combase.dll", "WindowsDeleteString")
+_win_sleep_proc = _win_proc("kernel32.dll", "Sleep")
+_win_clock_proc = _win_proc("kernel32.dll", "GetSystemTimeAsFileTime")
+keep := _win_proc("combase.dll", "CoIncrementMTAUsage")
+if _win_guid_proc != null and _win_factory_proc != null and _win_string_proc != null and _win_delete_proc != null and _win_sleep_proc != null and keep != null:
+cookie := _win_cell()
+f := keep as extern stdcall func (void*) i32
+r := f(cookie)
+mem.Free(cookie)
+_win_note("apartment", r)
+if r >= (0 as i32):
+_win_ready_state = 1
+end
+end
+end
+ret _win_ready_state == 1
+end
+func _win_factory(class_name: str, iid: str): void*:
+mut full := _WIN_NS + class_name
+if class_name == "DeviceInformation":
+full = "Windows.Devices.Enumeration.DeviceInformation"
+end
+wide := _win_wide(full)
+name := _win_cell()
+make := _win_string_proc as extern stdcall func (void*, u32, void*) i32
+_s := make(wide, full.Len() as u32, name)
+mem.Free(wide)
+hstring := _win_take(name)
+guid := _win_guid(iid)
+cell := _win_cell()
+f := _win_factory_proc as extern stdcall func (void*, void*, void*) i32
+r := f(hstring, guid, cell)
+_win_note(class_name, r)
+mem.Free(guid)
+_win_drop_hstring(hstring)
+ret _win_take(cell)
+end
+func _win_drop_hstring(value: void*):
+if value != null:
+f := _win_delete_proc as extern stdcall func (void*) i32
+_r := f(value)
+end
+end
+func _win_default(class_name: str, iid: str): void*:
+factory := _win_factory(class_name, iid)
+if factory == null:
+ret null
+end
+cell := _win_cell()
+f := _win_slot(factory, 6) as extern stdcall func (void*, void*) i32
+r := f(factory, cell)
+_win_note("default " + class_name, r)
+_win_release(factory)
+ret _win_take(cell)
+end
+func _win_typed_accelerometer(reading_type: int): void*:
+factory := _win_factory("Accelerometer", "{C4C4842F-D86B-4685-B2D7-3396F798D57B}")
+if factory == null:
+ret null
+end
+cell := _win_cell()
+f := _win_slot(factory, 6) as extern stdcall func (void*, i32, void*) i32
+r := f(factory, reading_type, cell)
+_win_note("default typed", r)
+_win_release(factory)
+ret _win_take(cell)
+end
+func _win_await(operation: void*): void*:
+if operation == null:
+ret null
+end
+info := _win_query(operation, _WIN_ASYNC_INFO)
+mut out := null as void*
+if info != null:
+nap := _win_sleep_proc as extern stdcall func (u32)
+mut waited := 0
+mut status := _win_int(info, 7)
+until status == 0 and waited < _WIN_WAIT_MS:
+nap(5 as u32)
+waited += 5
+status = _win_int(info, 7)
+end
+_win_note("async", status)
+if status == 1:
+out = _win_object(operation, 8)
+else status == 0:
+cancel := _win_slot(info, 9) as extern stdcall func (void*) i32
+_c := cancel(info)
+end
+_win_release(info)
+end
+_win_release(operation)
+ret out
+end
+func _win_pedometer(): void*:
+factory := _win_factory("Pedometer", "{82980A2F-4083-4DFB-B411-938EA0F4B946}")
+if factory == null:
+ret null
+end
+operation := _win_object(factory, 7)
+_win_release(factory)
+ret _win_await(operation)
+end
+func _win_proximity_id(): void*:
+factory_of := _win_factory("ProximitySensor", "{29186649-6269-4E57-A5AD-82BE80813392}")
+finder := _win_factory("DeviceInformation", "{C17F100E-3A46-4A78-8013-769DC9B97390}")
+mut id := null as void*
+if factory_of != null and finder != null:
+selector := _win_object(factory_of, 6)
+cell := _win_cell()
+find := _win_slot(finder, 10) as extern stdcall func (void*, void*, void*) i32
+_r := find(finder, selector, cell)
+list := _win_await(_win_take(cell))
+if list != null and _win_int(list, 7) > 0:
+first := _win_cell()
+at := _win_slot(list, 6) as extern stdcall func (void*, u32, void*) i32
+_a := at(list, 0 as u32, first)
+device_info := _win_take(first)
+if device_info != null:
+id = _win_object(device_info, 6)
+_win_release(device_info)
+end
+end
+_win_release(list)
+_win_drop_hstring(selector)
+end
+_win_release(finder)
+_win_release(factory_of)
+ret id
+end
+func _win_proximity(): void*:
+id := _win_proximity_id()
+if id == null:
+ret null
+end
+mut out := null as void*
+factory_of := _win_factory("ProximitySensor", "{29186649-6269-4E57-A5AD-82BE80813392}")
+if factory_of != null:
+cell := _win_cell()
+open := _win_slot(factory_of, 7) as extern stdcall func (void*, void*, void*) i32
+_r := open(factory_of, id, cell)
+out = _win_take(cell)
+_win_release(factory_of)
+end
+_win_drop_hstring(id)
+ret out
+end
+func _win_open(kind: int): void*:
+ret match kind:
+0: _win_default("Accelerometer", "{A5E28B74-5A87-4A2D-BECC-0F906EA061DD}") end
+1: _win_default("Gyrometer", "{83B6E7C9-E49D-4B39-86E6-CD554BE4C5C1}") end
+2: _win_default("Magnetometer", "{853C64CC-0698-4DDA-A6DF-9CB9CC4AB40A}") end
+3: _win_typed_accelerometer(2) end
+4: _win_typed_accelerometer(1) end
+5: _win_default("OrientationSensor", "{10EF8712-FB4C-428A-898B-2765E409E669}") end
+6: _win_default("Barometer", "{286B270A-02E3-4F86-84FC-FDD892B5940F}") end
+7: _win_default("LightSensor", "{45DB8C84-C3A8-471E-9A53-6457FAD87C0E}") end
+8: _win_proximity() end
+else: _win_pedometer() end
+end
+end
+func _win_init():
+if _win_objects.Len() > 0:
+ret
+end
+repeat 10:
+_win_objects.Push(null as void*)
+_win_on.Push(false)
+_win_fresh.Push(false)
+_win_every.Push(0)
+_win_stamps.Push(0 as i64)
+_win_vals.Push(Reading {})
+_win_counts.Push(0)
+end
+end
+func _win_sensor(kind: int): void*:
+_win_init()
+mut obj := _win_objects.Get(kind)
+if obj == null and _win_ready():
+obj = _win_open(kind)
+_win_objects.Set(kind, obj)
+end
+ret obj
+end
+func _win_set_interval(kind: int, ms: int):
+obj := _win_objects.Get(kind)
+if obj == null or kind == 8:
+ret
+end
+shift := kind == 6 or kind == 9 ? 1 : 0
+mut want := ms
+if want > 0:
+least := _win_int(obj, 7 + shift)
+if want < least:
+want = least
+end
+end
+f := _win_slot(obj, 8 + shift) as extern stdcall func (void*, u32) i32
+_r := f(obj, want as u32)
+end
+func _win_steps(obj: void*, ok &: bool, stamp &: i64): f64:
+second := _win_query(obj, "{E5A406DF-2B81-4ADD-B2FF-77AB6C98BA19}")
+mut total := 0
+mut found := false
+if second != null:
+map := _win_object(second, 6)
+if map != null:
+repeat 3 in step_kind:
+cell := _win_cell()
+look := _win_slot(map, 6) as extern stdcall func (void*, i32, void*) i32
+r := look(map, step_kind, cell)
+one := _win_take(cell)
+if r >= (0 as i32) and one != null:
+total += _win_int(one, 7)
+at := _win_ticks(one, 8)
+if at > stamp:
+stamp = at
+end
+found = true
+_win_release(one)
+end
+end
+_win_release(map)
+end
+_win_release(second)
+end
+ok = found
+ret total as f64
+end
+func _win_accuracy(level: int): int:
+ret level < 2 ? 0 : (level > 3 ? 3 : level)
+end
+func _win_yaw_accuracy(reading: void*): int:
+more := _win_query(reading, "{D1AC9824-3F5A-49A2-BC7B-1180BC38CD2B}")
+if more == null:
+ret 0
+end
+level := _win_int(more, 6)
+_win_release(more)
+ret _win_accuracy(level)
+end
+func _win_time(stamp: i64): f64:
+now := (time.MonoMillis() as f64) / 1000.0
+if stamp <= (0 as i64) or _win_clock_proc == null:
+ret now
+end
+cell := _win_cell()
+read := _win_clock_proc as extern stdcall func (void*)
+read(cell)
+age := ((cell as i64*)[0] - stamp) as f64 / 10000000.0
+mem.Free(cell)
+ret age > 0.0 ? now - age : now
+end
+func _win_distance(reading: void*, near: bool): f64:
+box := _win_object(reading, 8)
+if box == null:
+ret near ? 0.0 : 5.0
+end
+mm := _win_int(box, 6)
+_win_release(box)
+ret (mm as f64) / 10.0
+end
+func _win_fill(kind: int, reading: void*, r &: Reading, ok &: bool):
+if kind == 0 or kind == 3 or kind == 4:
+r.x = -_win_f64(reading, 7, ok) * _WIN_G
+r.y = -_win_f64(reading, 8, ok) * _WIN_G
+r.z = -_win_f64(reading, 9, ok) * _WIN_G
+else kind == 1:
+rad := math.PI / 180.0
+r.x = _win_f64(reading, 7, ok) * rad
+r.y = _win_f64(reading, 8, ok) * rad
+r.z = _win_f64(reading, 9, ok) * rad
+else kind == 2:
+r.x = _win_f32(reading, 7, ok)
+r.y = _win_f32(reading, 8, ok)
+r.z = _win_f32(reading, 9, ok)
+r.accuracy = _win_accuracy(_win_int(reading, 10))
+else kind == 5:
+turn := _win_object(reading, 8)
+if turn == null:
+ok = false
+ret
+end
+r.w = _win_f32(turn, 6, ok)
+r.x = _win_f32(turn, 7, ok)
+r.y = _win_f32(turn, 8, ok)
+r.z = _win_f32(turn, 9, ok)
+_win_release(turn)
+r.accuracy = _win_yaw_accuracy(reading)
+else kind == 6:
+r.x = _win_f64(reading, 7, ok)
+if ok and r.x > 0.0:
+if _win_pressure_base <= 0.0:
+_win_pressure_base = r.x
+end
+r.y = 44330.0 * (1.0 - math.Pow(r.x / _win_pressure_base, 1.0 / 5.255))
+end
+else kind == 7:
+r.x = _win_f32(reading, 7, ok)
+else:
+cell := _win_cell()
+if not _win_get(reading, 7, cell):
+ok = false
+end
+near := (cell as u8*)[0] != (0 as u8)
+mem.Free(cell)
+r.x = _win_distance(reading, near)
+r.y = near ? 1.0 : 0.0
+end
+end
+func _win_keep(kind: int, r: Reading):
+_win_fresh.Set(kind, false)
+_win_vals.Set(kind, r)
+_win_counts.Set(kind, _win_counts.Get(kind) + 1)
+end
+func _win_sample(kind: int): bool:
+obj := _win_objects.Get(kind)
+mut r := Reading { accuracy = 3 }
+mut ok := true
+if kind == 9:
+mut counted := 0 as i64
+total := _win_steps(obj, ok, counted)
+if not ok:
+ret false
+end
+if _win_step_base < 0.0:
+_win_step_base = total
+end
+r.x = total - _win_step_base
+if not _win_fresh.Get(kind) and r.x == _win_vals.Get(kind).x:
+ret false
+end
+r.timestamp = _win_time(counted)
+_win_keep(kind, r)
+ret true
+end
+reading := _win_object(obj, kind == 8 ? 9 : 6)
+if reading == null:
+ret false
+end
+stamp := _win_ticks(reading, 6)
+mut new_one := _win_fresh.Get(kind) or stamp != _win_stamps.Get(kind)
+if new_one:
+_win_fill(kind, reading, r, ok)
+r.timestamp = _win_time(stamp)
+new_one = ok
+end
+_win_release(reading)
+if new_one:
+_win_stamps.Set(kind, stamp)
+_win_keep(kind, r)
+end
+ret new_one
+end
+func _win_baseline(kind: int):
+obj := _win_objects.Get(kind)
+mut ok := true
+if kind == 6:
+_win_pressure_base = 0.0
+reading := _win_object(obj, 6)
+if reading != null:
+value := _win_f64(reading, 7, ok)
+if ok and value > 0.0:
+_win_pressure_base = value
+end
+_win_release(reading)
+end
+else kind == 9:
+mut counted := 0 as i64
+total := _win_steps(obj, ok, counted)
+_win_step_base = ok ? total : -1.0
+end
+end
+func _win_read_all(): bool:
+_win_init()
+mut any := false
+repeat 10 in i:
+if _win_on.Get(i) and _win_sample(i):
+any = true
+end
+end
+ret any
+end
+func _win_pace():
+mut least := 0
+repeat 10 in i:
+if _win_on.Get(i) and (least == 0 or _win_every.Get(i) < least):
+least = _win_every.Get(i)
+end
+end
+if least == _win_interval:
+ret
+end
+if _win_watch != 0:
+device.Unwatch(_win_watch)
+_win_watch = 0
+end
+_win_interval = least
+if least > 0:
+_win_watch = device.Watch(least, (): ret _win_read_all() end)
+end
+end
+func _os_supported(): bool:
+repeat 10 in i:
+if _os_available(i):
+ret true
+end
+end
+ret false
+end
+func _os_available(kind: int): bool:
+ret _win_sensor(kind) != null
+end
+func _os_start(kind: int, hz: int): bool:
+if _win_sensor(kind) == null:
+ret false
+end
+every := 1000 / hz
+_win_every.Set(kind, every < 10 ? 10 : every)
+_win_set_interval(kind, _win_every.Get(kind))
+if not _win_on.Get(kind):
+_win_baseline(kind)
+end
+_win_on.Set(kind, true)
+_win_fresh.Set(kind, true)
+_win_pace()
+ret true
+end
+func _os_stop(kind: int): bool:
+_win_init()
+if _win_on.Get(kind):
+_win_set_interval(kind, 0)
+end
+_win_on.Set(kind, false)
+_win_pace()
+ret true
+end
+func _os_poll():
+_any := _win_read_all()
+end
+func _os_count(kind: int): int:
+_win_init()
+ret _win_counts.Get(kind)
+end
+func _os_read(kind: int): Reading:
+_win_init()
+ret _win_vals.Get(kind)
 end
 end
 package sound
@@ -297483,6 +298528,97 @@ end
 package ui
 import str
 import mem
+if SALAM_OS_ANDROID:
+extern:
+func salam_host_autofill_on(): int
+func salam_host_autofill_update(fields: str)
+func salam_host_autofill_commit()
+end
+mut _af_sent := ""
+mut _af_owned := false
+mut _af_turn := 0
+func _af_forget():
+if _af_owned:
+mem.Free(_af_sent as void*)
+end
+_af_sent = ""
+_af_owned = false
+end
+func _af_sync():
+turn := salam_host_autofill_on()
+if turn != _af_turn:
+_af_turn = turn
+_af_forget()
+end
+if turn == 0:
+ret
+end
+wire := _af_wire()
+if wire == _af_sent:
+mem.Free(wire as void*)
+ret
+end
+_af_forget()
+_af_sent = wire
+_af_owned = true
+salam_host_autofill_update(_af_sent)
+end
+end
+func _af_editable(f: int): bool:
+ret _is_text_input(f) and _live(f) and not _has_attr(_e.dom, f, "readonly") and not _is_disabled(f)
+end
+func _af_wire(): str:
+mut b := str.NewBuilder()
+repeat _e.dom.nodes.Len() in f:
+if not _af_editable(f) or f >= _e.ctl.Len() or _ax_hidden(f):
+continue
+end
+config := _ime_config(f)
+content := (config >> 12) & 15
+if content == 0 or ((content == 2 or content == 3) and (config & 15) != 6):
+continue
+end
+mut a := _AxNode {}
+_ax_bounds(a, f)
+id := str.FromInt(_e.ctl[f].uid as i64)
+str.BufAppend(b, id)
+_sfree(id)
+_ax_int(b, config)
+form := _ancestor_k(f, _K_FORM)
+_ax_int(b, form >= 0 and form < _e.ctl.Len() ? _e.ctl[form].uid : 0)
+_ax_int(b, _ax_px(a.x))
+_ax_int(b, _ax_px(a.y))
+_ax_int(b, _ax_px(a.width))
+_ax_int(b, _ax_px(a.height))
+_ax_field(b, _control_value(f))
+str.BufAppendChar(b, 10)
+end
+r := str.BufStr(b)
+str.BufFree(b)
+ret r
+end
+func _fill_target(config: int): int:
+if _af_editable(_e.focus) and _ime_config(_e.focus) == config:
+ret _e.focus
+end
+repeat _e.dom.nodes.Len() in f:
+if _af_editable(f) and _ime_config(f) == config:
+ret f
+end
+end
+ret -1
+end
+@en "AutofillCommit"
+@fa "ثبت پرکردن خودکار"
+pub func AutofillCommit():
+if SALAM_OS_ANDROID:
+_af_sync()
+salam_host_autofill_commit()
+end
+end
+package ui
+import str
+import mem
 import gui.paint
 import gui.style
 import gui.window
@@ -303898,16 +305034,17 @@ end
 ret str.Clone(_clip_text)
 end
 func _fill(text: str, config: int):
-f := _e.focus
-if f < 0 or not _is_text_input(f) or _has_attr(
-_e.dom, f, "readonly"
-) or _is_disabled(f) or _ime_config(f) != config:
+f := _fill_target(config)
+if f < 0 or f >= _e.ctl.Len():
 ret
 end
+before := _e.focus
+_set_focus(f, false)
 mut c := _e.ctl.Ref(f)
 c.anchor = 0
 c.caret = _control_value(f).Len()
 _ime(text, true)
+_set_focus(before >= 0 and before < _e.dom.nodes.Len() and _live(before) ? before : -1, false)
 end
 func _ime(text: str, commit: bool):
 f := _e.focus
@@ -309939,6 +311076,7 @@ changed := handled or _frames_wanted()
 _frame_update()
 if SALAM_OS_ANDROID:
 _ax_sync()
+_af_sync()
 end
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 _spi_pump(changed)
@@ -312039,6 +313177,38 @@ end
 "imeconfig":
 _step(0)
 println "imeconfig", _e.win.ImeConfig() & 1048575
+break
+end
+"autofill":
+_step(0)
+wire := _af_wire()
+mut rows := str.Split(wire, "\n")
+each row in rows:
+if row.Len() > 0:
+mut cells := str.Split(row, "\t")
+config := cells[1].ToInt()
+println "autofill", (config >> 12) & 15, config & 15, cells[2] != "0" ? "form" : "page", cells[7]
+each cell in cells:
+_sfree(cell)
+end
+cells.Free()
+end
+_sfree(row)
+end
+rows.Free()
+mem.Free(wire as void*)
+break
+end
+"fill":
+_step(0)
+if parts.Len() >= 2:
+n := _selector_node(parts[0])
+if n < 0:
+println "ui script: no element matches", parts[0]
+break
+end
+_fill(parts[1], _ime_config(n))
+end
 break
 end
 "busy":
@@ -348008,7 +349178,7 @@ let ui__wv_asked = false;
 ui__wv_traced27
 let ui__wv_traced = false;
 4
-111914
+112314
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -349359,6 +350529,60 @@ function ui__anims_running() {
         any = true;
     }
     return any;
+}
+15
+ui__af_editable146
+function ui__af_editable(f) {
+    return ui__is_text_input(f) && ui__live(f) && !ui__has_attr(ui__e.dom, f, "readonly") && !ui__is_disabled(f);
+}
+11
+ui__af_wire2204
+function ui__af_wire() {
+    let b = ({ s: "" });
+    for (let f = 0, count = __sal_len(ui__e.dom.nodes); f < count; f++) {
+        if (!ui__af_editable(f) || f >= __sal_len(ui__e.ctl) || ui__ax_hidden(f)) {
+            continue;
+        }
+        let config = ui__ime_config(f);
+        let content = ((((config >> 12) | 0) & 15) | 0);
+        if (content === 0 || (content === 2 || content === 3) && ((config & 15) | 0) !== 6) {
+            continue;
+        }
+        let a = { id: 0, parent: (-1), role: "", name: "", value: "", hint: "", level: 0, checked: (-1), expanded: (-1), focusable: false, focused: false, disabled: false, selected: false, required: false, invalid: false, password: false, editable: false, multiline: false, clickable: false, live: 0, x: 0, y: 0, width: 0, height: 0, low: 0, high: 0 };
+        (() => { const __ref = [a]; const __r = ui__ax_bounds(__ref, f); a = __ref[0]; return __r; })();
+        let id = str_FromInt(BigInt(ui__e.ctl[__sal_vi(ui__e.ctl, f)].uid));
+        b.s += id;
+        ui__sfree(id);
+        (() => { const __ref2 = [b]; const __r2 = ui__ax_int(__ref2, config); b = __ref2[0]; return __r2; })();
+        let form = ui__ancestor_k(f, ui__K_FORM);
+        (() => { const __ref3 = [b]; const __a = form >= 0 && form < __sal_len(ui__e.ctl) ? ui__e.ctl[__sal_vi(ui__e.ctl, form)].uid : 0; const __r3 = ui__ax_int(__ref3, __a); b = __ref3[0]; return __r3; })();
+        (() => { const __ref4 = [b]; const __a2 = ui__ax_px(a.x); const __r4 = ui__ax_int(__ref4, __a2); b = __ref4[0]; return __r4; })();
+        (() => { const __ref5 = [b]; const __a3 = ui__ax_px(a.y); const __r5 = ui__ax_int(__ref5, __a3); b = __ref5[0]; return __r5; })();
+        (() => { const __ref6 = [b]; const __a4 = ui__ax_px(a.width); const __r6 = ui__ax_int(__ref6, __a4); b = __ref6[0]; return __r6; })();
+        (() => { const __ref7 = [b]; const __a5 = ui__ax_px(a.height); const __r7 = ui__ax_int(__ref7, __a5); b = __ref7[0]; return __r7; })();
+        (() => { const __ref8 = [b]; const __a6 = ui__control_value(f); const __r8 = ui__ax_field(__ref8, __a6); b = __ref8[0]; return __r8; })();
+        __sal_bch(b, 10);
+    }
+    let r = b.s;
+    undefined;
+    return r;
+}
+15
+ui__fill_target348
+function ui__fill_target(config) {
+    if (ui__af_editable(ui__e.focus) && ui__ime_config(ui__e.focus) === config) {
+        return ui__e.focus;
+    }
+    for (let f = 0, count = __sal_len(ui__e.dom.nodes); f < count; f++) {
+        if (ui__af_editable(f) && ui__ime_config(f) === config) {
+            return f;
+        }
+    }
+    return (-1);
+}
+17
+ui_AutofillCommit33
+function ui_AutofillCommit() {
 }
 12
 __salz_Patch66
@@ -356327,16 +357551,19 @@ function ui__get_clipboard() {
     return str_Clone(ui__clip_text);
 }
 8
-ui__fill359
+ui__fill452
 function ui__fill(text, config) {
-    let f = ui__e.focus;
-    if (f < 0 || !ui__is_text_input(f) || ui__has_attr(ui__e.dom, f, "readonly") || ui__is_disabled(f) || ui__ime_config(f) !== config) {
+    let f = ui__fill_target(config);
+    if (f < 0 || f >= __sal_len(ui__e.ctl)) {
         return;
     }
+    let before = ui__e.focus;
+    ui__set_focus(f, false);
     let c = ui__e.ctl[f];
     __sal_obj(c).anchor = 0;
     __sal_obj(c).caret = __sal_len(ui__control_value(f));
     ui__ime(text, true);
+    ui__set_focus(before >= 0 && before < __sal_len(ui__e.dom.nodes) && ui__live(before) ? before : (-1), false);
 }
 7
 ui__ime348
@@ -364731,7 +365958,7 @@ function ui__script_arg(line, sp) {
     return r;
 }
 15
-ui__script_line37790
+ui__script_line39517
 function ui__script_line(line0) {
     let line = str_Trim(line0);
     if (__sal_len(line) === 0 || line.startsWith("#") || line.startsWith("//")) {
@@ -364989,6 +366216,40 @@ function ui__script_line(line0) {
             __sal_out(["imeconfig", ((window_Window_ImeConfig(ui__e.win) & 1048575) | 0)].join(" "), true, false);
             break __swend92;
         }
+        if ((__swsubj92 === ("autofill"))) {
+            ui__step(0);
+            let wire = ui__af_wire();
+            let rows = str_Split(wire, "\n");
+            for (let i2 = 0; i2 < __sal_len(rows); i2 = ((i2 + 1) | 0)) {
+                let row = __sal_vget(rows, i2);
+                if (__sal_len(row) > 0) {
+                    let cells = str_Split(row, "\t");
+                    let config = Math.max(-2147483648, Math.min(2147483647, parseInt(String(cells[__sal_vi(cells, 1)]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0));
+                    __sal_out(["autofill", ((((config >> 12) | 0) & 15) | 0), ((config & 15) | 0), cells[__sal_vi(cells, 2)] !== "0" ? "form" : "page", cells[__sal_vi(cells, 7)]].join(" "), true, false);
+                    for (let i3 = 0; i3 < __sal_len(cells); i3 = ((i3 + 1) | 0)) {
+                        let cell = __sal_vget(cells, i3);
+                        ui__sfree(cell);
+                    }
+                    cells, undefined;
+                }
+                ui__sfree(row);
+            }
+            rows, undefined;
+            mem_Free(__sal_bytes(wire));
+            break __swend92;
+        }
+        if ((__swsubj92 === ("fill"))) {
+            ui__step(0);
+            if (__sal_len(parts) >= 2) {
+                let n = ui__selector_node(parts[__sal_vi(parts, 0)]);
+                if (n < 0) {
+                    __sal_out(["ui script: no element matches", parts[__sal_vi(parts, 0)]].join(" "), true, false);
+                    break __swend92;
+                }
+                ui__fill(parts[__sal_vi(parts, 1)], ui__ime_config(n));
+            }
+            break __swend92;
+        }
         if ((__swsubj92 === ("busy"))) {
             ui__step(0);
             __sal_out(["busy", ui__frames_wanted() ? "yes" : "no"].join(" "), true, false);
@@ -365020,8 +366281,8 @@ function ui__script_line(line0) {
             let btw = 0;
             if (ui__sh_valid() && ui__sh_tb && (() => { const __ref7 = [btx]; const __ref8 = [bty]; const __ref9 = [btw]; const __ref10 = [items]; const __r4 = ui__sh_bar(__ref7, __ref8, __ref9, __ref10); btx = __ref7[0]; bty = __ref8[0]; btw = __ref9[0]; items = __ref10[0]; return __r4; })()) {
                 let cx = btx;
-                for (let i2 = 0; i2 < __sal_len(items); i2 = ((i2 + 1) | 0)) {
-                    let id = __sal_vget(items, i2);
+                for (let i4 = 0; i4 < __sal_len(items); i4 = ((i4 + 1) | 0)) {
+                    let id = __sal_vget(items, i4);
                     let w = ui__sh_width(id);
                     if (ui__sh_name(id) === arg) {
                         ui__inject({ kind: 10, window: (-1), x: cx + w / 2, y: bty + 19, width: 0, height: 0, physical__width: 0, physical__height: 0, scale: 0, pointer: 0, pointer__kind: 1, pressure: 0, tilt__x: 0, tilt__y: 0, twist: 0, hover: false, eraser: false, inset__top: 0, inset__right: 0, inset__bottom: 0, inset__left: 0, keyboard: 0, button: 1, clicks: 0, modifiers: 0, delta__x: 0, delta__y: 0, delta__mode: 1, key: 0, code: 0, repeated: false, text: "", cursor: 0, scheme: 0, timer: 0 });
@@ -365094,8 +366355,8 @@ function ui__script_line(line0) {
         }
         if ((__swsubj92 === ("focus"))) {
             if (ui__e.focus >= 0) {
-                let i3 = `${ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, ui__e.focus)].kind}#${ui__attr(ui__e.dom, ui__e.focus, "id")}`;
-                __sal_out(["focus", i3].join(" "), true, false);
+                let i5 = `${ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, ui__e.focus)].kind}#${ui__attr(ui__e.dom, ui__e.focus, "id")}`;
+                __sal_out(["focus", i5].join(" "), true, false);
             } else {
                 __sal_out("focus none", true, false);
             }
@@ -365118,8 +366379,8 @@ function ui__script_line(line0) {
                 }
                 let rest = "";
                 for (let i = 0, count3 = __sal_o32(__sal_len(parts) - 2, 1); i < count3; i++) {
-                    let i4 = i === 0 ? str_Clone(parts[__sal_vi(parts, 2)]) : `${rest} ${parts[__sal_vi(parts, __sal_o32(i + 2))]}`;
-                    rest = i4;
+                    let i6 = i === 0 ? str_Clone(parts[__sal_vi(parts, 2)]) : `${rest} ${parts[__sal_vi(parts, __sal_o32(i + 2))]}`;
+                    rest = i6;
                 }
                 let done = ui__ax_action(ui__e.ctl[__sal_vi(ui__e.ctl, n)].uid, parts[__sal_vi(parts, 1)], rest);
                 __sal_out(["access", parts[__sal_vi(parts, 0)], parts[__sal_vi(parts, 1)], done].join(" "), true, false);
@@ -365136,8 +366397,8 @@ function ui__script_line(line0) {
         }
     }
     ui__step(0);
-    for (let i5 = 0; i5 < __sal_len(parts); i5 = ((i5 + 1) | 0)) {
-        let part = __sal_vget(parts, i5);
+    for (let i7 = 0; i7 < __sal_len(parts); i7 = ((i7 + 1) | 0)) {
+        let part = __sal_vget(parts, i7);
         ui__sfree(part);
     }
     parts, undefined;
@@ -479022,7 +480283,7 @@ let webble__held = [];
 webble__inbox24
 let webble__inbox = [];
 2
-4911
+5311
 webble__api189
 function webble__api() {
     let nav = __sal_hb(globalThis["navigator"]);
@@ -479424,6 +480685,38 @@ function webble__changed(k, obj, view) {
     webble__hear(k, view);
     webble__wake();
 }
+14
+webble__choose504
+function webble__choose(how) {
+    __sal_hn(how)["optionalServices"] = __sal_hn(webble__optional());
+    webble__turn = __sal_o32(webble__turn + 1);
+    let turn = webble__turn;
+    webble__scanning = true;
+    let _p = __sal_hb(__sal_hn(__sal_hb(__sal_hn(webble__api())["requestDevice"](__sal_hn(how))))["then"]((dev) => {
+        if (turn === webble__turn) {
+            webble__remember(dev);
+            webble__scan_over(turn);
+        }
+    }, (_e) => webble__scan_over(turn)));
+    return true;
+}
+13
+webble__digit96
+function webble__digit(c) {
+    return c >= 97 ? __sal_o32(c - 87, 1) : __sal_o32(c - 48, 1);
+}
+14
+webble__prefix444
+function webble__prefix(data) {
+    let list = __sal_hb([]);
+    let raw = __sal_bytes(data);
+    let i = 0;
+    while (__sal_o32(i + 1) < __sal_len(data)) {
+        let _a = __sal_hb(__sal_hn(list)["push"](__sal_o32(__sal_o32(webble__digit(((raw[i]) | 0)) * 16, 2) + webble__digit(((raw[__sal_o32(i + 1)]) | 0)))));
+        i = __sal_o32(i + 2);
+    }
+    return __sal_hb(new (__sal_hn(__sal_hb(globalThis["Uint8Array"])))(__sal_hn(list)));
+}
 13
 webble_OnWake58
 function webble_OnWake(hook) {
@@ -479448,7 +480741,7 @@ function webble_State() {
     return webble__state;
 }
 14
-webble_ScanFor1372
+webble_ScanFor933
 function webble_ScanFor(filter) {
     let state = webble_State();
     if (state === 1 || state === 2 || !webble__gesture()) {
@@ -479473,17 +480766,29 @@ function webble_ScanFor(filter) {
         }
         __sal_hn(how)["filters"] = __sal_hn(filters);
     }
-    __sal_hn(how)["optionalServices"] = __sal_hn(webble__optional());
-    webble__turn = __sal_o32(webble__turn + 1);
-    let turn = webble__turn;
-    webble__scanning = true;
-    let _p = __sal_hb(__sal_hn(__sal_hb(__sal_hn(webble__api())["requestDevice"](__sal_hn(how))))["then"]((dev) => {
-        if (turn === webble__turn) {
-            webble__remember(dev);
-            webble__scan_over(turn);
-        }
-    }, (_e) => webble__scan_over(turn)));
-    return true;
+    return webble__choose(how);
+}
+16
+webble_ScanMaker759
+function webble_ScanMaker(company, data) {
+    let state = webble_State();
+    if (state === 1 || state === 2 || !webble__gesture()) {
+        return false;
+    }
+    let one = __sal_hb({});
+    __sal_hn(one)["companyIdentifier"] = __sal_hn(BigInt(company));
+    if (__sal_len(data) > 0) {
+        __sal_hn(one)["dataPrefix"] = __sal_hn(webble__prefix(data));
+    }
+    let list = __sal_hb([]);
+    let _a = __sal_hb(__sal_hn(list)["push"](__sal_hn(one)));
+    let filter = __sal_hb({});
+    __sal_hn(filter)["manufacturerData"] = __sal_hn(list);
+    let filters = __sal_hb([]);
+    let _b = __sal_hb(__sal_hn(filters)["push"](__sal_hn(filter)));
+    let how = __sal_hb({});
+    __sal_hn(how)["filters"] = __sal_hn(filters);
+    return webble__choose(how);
 }
 15
 webble_StopScan183
@@ -648121,6 +649426,37 @@ end
 _hear(k, view)
 _wake()
 end
+func _choose(how: i64): bool:
+dom.SetProp(how, "optionalServices", _optional())
+_turn++
+turn := _turn
+_scanning = true
+_p := salam_js_call(
+salam_js_call(_api(), "requestDevice", how),
+"then",
+(dev: i64):
+if turn == _turn:
+_remember(dev)
+_scan_over(turn)
+end
+end,
+(_e: i64): _scan_over(turn) end
+)
+ret true
+end
+func _digit(c: int): int:
+ret c >= 97 ? c - 87 : c - 48
+end
+func _prefix(data: str): i64:
+list := salam_js_array0()
+raw := data as u8*
+mut i := 0
+until i + 1 < data.Len():
+_a := salam_js_call(list, "push", _digit(raw[i] as int) * 16 + _digit(raw[i + 1] as int))
+i += 2
+end
+ret salam_js_new(dom.Global("Uint8Array"), list)
+end
 @en "OnWake"
 @fa "هنگام بیدار شدن"
 pub func OnWake(hook: func ()):
@@ -648169,22 +649505,29 @@ end
 end
 dom.SetProp(how, "filters", filters)
 end
-dom.SetProp(how, "optionalServices", _optional())
-_turn++
-turn := _turn
-_scanning = true
-_p := salam_js_call(
-salam_js_call(_api(), "requestDevice", how),
-"then",
-(dev: i64):
-if turn == _turn:
-_remember(dev)
-_scan_over(turn)
+ret _choose(how)
 end
-end,
-(_e: i64): _scan_over(turn) end
-)
-ret true
+@en "ScanMaker"
+@fa "جستجوی شرکت"
+pub func ScanMaker(company: int, data: str): bool:
+state := State()
+if state == 1 or state == 2 or not _gesture():
+ret false
+end
+one := salam_js_obj0()
+dom.SetProp(one, "companyIdentifier", company)
+if data.Len() > 0:
+dom.SetProp(one, "dataPrefix", _prefix(data))
+end
+list := salam_js_array0()
+_a := salam_js_call(list, "push", one)
+filter := salam_js_obj0()
+dom.SetProp(filter, "manufacturerData", list)
+filters := salam_js_array0()
+_b := salam_js_call(filters, "push", filter)
+how := salam_js_obj0()
+dom.SetProp(how, "filters", filters)
+ret _choose(how)
 end
 @en "StopScan"
 @fa "توقف جستجو"

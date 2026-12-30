@@ -207,7 +207,7 @@ class SalamView(context: Context) : SurfaceView(context) {
     private fun send(action: Int, event: MotionEvent, i: Int) {
         val flags = pen(event, i)
         if (flags == 0) {
-            Host.nativePointer(action, event.getPointerId(i), event.getX(i), event.getY(i))
+            Host.nativePointer(action, event.getPointerId(i), event.getX(i), event.getY(i), event.eventTime.toDouble())
             return
         }
         val lean = event.getAxisValue(MotionEvent.AXIS_TILT, i).toDouble()

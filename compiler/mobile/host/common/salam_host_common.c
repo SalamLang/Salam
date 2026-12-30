@@ -172,6 +172,101 @@ void salam_host_wake(void)
     pthread_mutex_unlock(&mu);
 }
 
+#define FRAME_KEEP 6
+#define FRAME_MS (1000.0 / 60.0)
+
+static pthread_mutex_t frame_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t frame_cv = PTHREAD_COND_INITIALIZER;
+static int (*frame_request)(void);
+static int frame_on;
+static int frame_want;
+static unsigned frame_count;
+static unsigned frame_seen;
+static double frame_at;
+static double frame_last;
+
+static double mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
+}
+
+void salam_host_frame_source(int (*request)(void))
+{
+    pthread_mutex_lock(&frame_mu);
+    frame_request = request;
+    pthread_mutex_unlock(&frame_mu);
+}
+
+int salam_host_frame_tick(double ms)
+{
+    pthread_mutex_lock(&frame_mu);
+    frame_at = ms;
+    frame_count++;
+    if (frame_want > 0) {
+        frame_want--;
+    }
+    frame_on = frame_want > 0;
+    int keep = frame_on;
+    pthread_cond_signal(&frame_cv);
+    pthread_mutex_unlock(&frame_mu);
+    return keep;
+}
+
+/* A frame that took too long finds its tick already there and starts at once.
+ * Without ticks frames are a sixtieth of a second apart. */
+double salam_host_frame_wait(void)
+{
+    pthread_mutex_lock(&frame_mu);
+    int (*request)(void) = frame_request;
+    int start = request != NULL && !frame_on;
+    frame_want = FRAME_KEEP;
+    if (start) {
+        frame_on = 1;
+        frame_seen = frame_count;
+    }
+    pthread_mutex_unlock(&frame_mu);
+    if (start && !request()) {
+        pthread_mutex_lock(&frame_mu);
+        frame_request = NULL;
+        frame_on = 0;
+        pthread_mutex_unlock(&frame_mu);
+        request = NULL;
+    }
+    if (request == NULL) {
+        double left = frame_last + FRAME_MS - mono_ms();
+        if (left > 0.0 && left <= FRAME_MS) {
+            struct timespec rel;
+            rel.tv_sec = 0;
+            rel.tv_nsec = (long)(left * 1000000.0);
+            nanosleep(&rel, NULL);
+        }
+        frame_last = mono_ms();
+        return frame_last;
+    }
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 50000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&frame_mu);
+    int late_tick = 0;
+    while (frame_count == frame_seen && !late_tick) {
+        late_tick = pthread_cond_timedwait(&frame_cv, &frame_mu, &until) != 0;
+    }
+    double at = frame_at;
+    if (frame_count == frame_seen) {
+        frame_on = 0;
+        at = mono_ms();
+    }
+    frame_seen = frame_count;
+    pthread_mutex_unlock(&frame_mu);
+    return at;
+}
+
 int salam_host_ready(void)
 {
     return surf_w > 0 && surf_h > 0;

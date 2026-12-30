@@ -88,13 +88,13 @@ It was checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21, x86
 
 The build prints the size of each library and of the APK. `--size` builds for size (`-Oz`, identical code folding, symbols stripped). `--no-strip` keeps the symbols. For the counter page, release build, in bytes:
 
-| arm64-v8a build                    | libsalamapp.so | APK       |
-| ---------------------------------- | -------------- | --------- |
-| `-O2`, symbols kept (`--no-strip`) | 3,071,528      | 1,773,523 |
-| `-O2`, stripped (release default)  | 2,656,688      | 1,683,704 |
-| `--size`                           | 2,443,376      | 1,552,112 |
+| arm64-v8a build                    | libsalamapp.so | APK     |
+| ---------------------------------- | -------------- | ------- |
+| `-O2`, symbols kept (`--no-strip`) | 1,755,744      | 917,572 |
+| `-O2`, stripped (release default)  | 1,504,304      | 859,295 |
+| `--size`                           | 1,324,560      | 770,529 |
 
-`--size` makes this APK about 8 percent smaller. With `--abi all --size`, one APK holds three libraries and is 3,354,466 bytes; with `--split` the three APKs are 1,552,112 (arm64-v8a), 1,558,420 (armeabi-v7a) and 1,553,156 (x86_64). These were measured with the NDK 30.0.16248370 on one example; your app will differ.
+`--size` makes this APK about 10 percent smaller. With `--abi all --size --split` the three APKs are 770,529 (arm64-v8a), 781,030 (armeabi-v7a) and 745,221 (x86_64). These were measured with the NDK 30.0.16248370 on one example; your app will differ. What an app does not use stays out of it: an app that uses the camera, Bluetooth or another device feature gets a larger Java part, and a page with images gets the image decoders.
 
 ## Gradle, when you want it {#gradle}
 

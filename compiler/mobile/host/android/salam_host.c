@@ -7,9 +7,13 @@
 #include <jni.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdio.h>
 #include <unwind.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
@@ -1052,6 +1056,59 @@ static void crash_put(const char *s)
     }
 }
 
+/* Names come from the symbol table of the library file, which a build that keeps symbols has;
+ * dladdr only knows the few exported functions. */
+static const char *crash_symbol(const char *path, uintptr_t pc, uintptr_t *start)
+{
+    static const unsigned char *file;
+    static size_t size;
+    static char name[1100];
+    if (file == NULL || strcmp(name, path) != 0) {
+        struct stat st;
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            return NULL;
+        }
+        void *map = fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof(ElfW(Ehdr)) ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        close(fd);
+        if (map == MAP_FAILED) {
+            return NULL;
+        }
+        if (file != NULL) {
+            munmap((void *)file, size);
+        }
+        file = (const unsigned char *)map;
+        size = (size_t)st.st_size;
+        snprintf(name, sizeof name, "%s", path);
+    }
+    const ElfW(Ehdr) *head = (const ElfW(Ehdr) *)file;
+    if (memcmp(head->e_ident, ELFMAG, SELFMAG) != 0 || head->e_shoff > size || (size - head->e_shoff) / sizeof(ElfW(Shdr)) < head->e_shnum) {
+        return NULL;
+    }
+    const ElfW(Shdr) *sec = (const ElfW(Shdr) *)(file + head->e_shoff);
+    for (int i = 0; i < head->e_shnum; i++) {
+        if (sec[i].sh_type != SHT_SYMTAB || sec[i].sh_link >= head->e_shnum) {
+            continue;
+        }
+        const ElfW(Shdr) *text = &sec[sec[i].sh_link];
+        if (sec[i].sh_offset > size || size - sec[i].sh_offset < sec[i].sh_size || text->sh_offset > size || size - text->sh_offset < text->sh_size) {
+            return NULL;
+        }
+        const ElfW(Sym) *sym = (const ElfW(Sym) *)(file + sec[i].sh_offset);
+        for (size_t k = 0; k < sec[i].sh_size / sizeof *sym; k++) {
+            uintptr_t at = (uintptr_t)sym[k].st_value;
+#ifdef __arm__
+            at &= ~(uintptr_t)1;
+#endif
+            if ((sym[k].st_info & 15) == STT_FUNC && pc >= at && pc - at < sym[k].st_size && sym[k].st_name < text->sh_size) {
+                *start = at;
+                return (const char *)file + text->sh_offset + sym[k].st_name;
+            }
+        }
+    }
+    return NULL;
+}
+
 static _Unwind_Reason_Code crash_frame(struct _Unwind_Context *ctx, void *arg)
 {
     int *n = (int *)arg;
@@ -1065,7 +1122,12 @@ static _Unwind_Reason_Code crash_frame(struct _Unwind_Context *ctx, void *arg)
         uintptr_t base = (uintptr_t)di.dli_fbase;
         const char *slash = strrchr(di.dli_fname, '/');
         const char *lib = slash != NULL ? slash + 1 : di.dli_fname;
-        if (di.dli_sname != NULL) {
+        uintptr_t start = 0;
+        const char *sym = crash_symbol(di.dli_fname, pc - base, &start);
+        if (sym != NULL) {
+            snprintf(line, sizeof line, "  #%02d pc %08lx %s (%s+%lu)", *n, (unsigned long)(pc - base), lib, sym,
+                     (unsigned long)(pc - base - start));
+        } else if (di.dli_sname != NULL) {
             snprintf(line, sizeof line, "  #%02d pc %08lx %s (%s+%lu)", *n, (unsigned long)(pc - base), lib,
                      di.dli_sname, (unsigned long)(pc - (uintptr_t)di.dli_saddr));
         } else {

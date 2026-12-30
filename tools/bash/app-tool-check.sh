@@ -174,4 +174,39 @@ if grep -qF READ_CALENDAR "$manifest"; then
     failed=1
 fi
 
+hello=$WORK/hello
+mkdir -p "$hello"
+printf 'page:\n    paragraph:\n        content = "Hello"\n    end\nend\n' >"$hello/main.salam"
+sh "$ROOT/tools/bash/build-android-app.sh" "$hello/main.salam" --out "$hello/out" --abi x86_64 --release --no-apk >"$WORK/hello.txt" 2>&1 || {
+    cat "$WORK/hello.txt" >&2
+    exit 1
+}
+camera=$WORK/out/project/app/src/main/jniLibs/x86_64/libsalamapp.so
+small=$hello/out/project/app/src/main/jniLibs/x86_64/libsalamapp.so
+if ! grep -qaF ir.salamlang.host.Camera "$camera"; then
+    echo "app-tool-check: the camera app lost the camera code" >&2
+    failed=1
+fi
+rules=$ROOT/compiler/mobile/host/android/project/app/shell-core.pro
+grep -aoE 'ir\.salamlang\.host\.[A-Za-z]+' "$small" | sort -u >"$WORK/classes.txt"
+expect "$WORK/classes.txt" ir.salamlang.host.Host
+while read -r class; do
+    if ! grep -qF -- "-keep class $class " "$rules"; then
+        echo "app-tool-check: a page with one paragraph carries $class, which is not in the small shell" >&2
+        failed=1
+    fi
+done <"$WORK/classes.txt"
+if readelf -SW "$small" | grep -qF .symtab; then
+    echo "app-tool-check: a release library kept its symbol table" >&2
+    failed=1
+fi
+if ! readelf -SW "$small" | grep -qF .dynamic; then
+    echo "app-tool-check: the library has no section headers, so Android would refuse it" >&2
+    failed=1
+fi
+if readelf -W --dyn-syms "$small" | grep -E ' (FUNC|OBJECT) .* [0-9]+ [A-Za-z_]' | grep -vE ' (JNI_On|Java_)'; then
+    echo "app-tool-check: the library exports more than its JNI functions" >&2
+    failed=1
+fi
+
 exit "$failed"

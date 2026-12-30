@@ -7,6 +7,7 @@
 #include <time.h>
 
 int salam_host_network(void);
+int salam_host_network_known(void);
 
 static double system_warned;
 
@@ -80,11 +81,12 @@ const char *salam_host_system_read(void)
         });
         [NSTimeZone resetSystemTimeZone];
         int low = system_warned > 0 && system_uptime() - system_warned < 10;
+        int online = salam_host_network() > 0 || !salam_host_network_known();
         long long boot = (long long)((NSDate.date.timeIntervalSince1970 - system_uptime()) * 1000);
         out = [NSString stringWithFormat:@"p=%@\nt=%d\nd=%@\nk=%d\nm=%d\nn=%d\nl=%@\nz=%@\nc=%lld\n",
                                          system_power(), system_heat(), system_displays(),
                                          UIApplication.sharedApplication.protectedDataAvailable ? 0 : 1, low ? 2 : 1,
-                                         salam_host_network() > 0 ? 1 : 0,
+                                         online,
                                          system_text(NSLocale.preferredLanguages.firstObject),
                                          system_text(NSTimeZone.systemTimeZone.name), boot];
     };

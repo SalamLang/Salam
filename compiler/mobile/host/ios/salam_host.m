@@ -1967,6 +1967,7 @@ const char *salam_host_info(const char *key)
 
 static nw_path_monitor_t g_net_monitor;
 static int g_net_state;
+static int g_net_known;
 
 static int net_state_of(nw_path_t path)
 {
@@ -1997,6 +1998,7 @@ int salam_host_network(void)
         nw_path_monitor_set_update_handler(g_net_monitor, ^(nw_path_t path) {
             pthread_mutex_lock(&g_dev_mu);
             g_net_state = net_state_of(path);
+            g_net_known = 1;
             pthread_mutex_unlock(&g_dev_mu);
             if (!seen) {
                 seen = 1;
@@ -2012,6 +2014,14 @@ int salam_host_network(void)
     int s = g_net_state;
     pthread_mutex_unlock(&g_dev_mu);
     return s;
+}
+
+int salam_host_network_known(void)
+{
+    pthread_mutex_lock(&g_dev_mu);
+    int known = g_net_known;
+    pthread_mutex_unlock(&g_dev_mu);
+    return known;
 }
 
 const char *salam_host_launch_url(void)

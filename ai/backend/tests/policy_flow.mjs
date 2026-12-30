@@ -158,6 +158,35 @@ check("only admins see registrations", regDenied.res.status === 403, regDenied.r
 const regAnon = await api("GET", "/admin/registrations");
 check("registrations need a sign in", regAnon.res.status === 401, regAnon.res.status);
 
+const pwEmail = `password-${Date.now()}@test.ir`;
+const pwToken = await account(pwEmail, "Password User");
+const pwId = (await api("GET", "/me", pwToken)).json.user.id;
+const pwPath = `/admin/users/${pwId}/password`;
+const signIn = (password) => api("POST", "/auth/login", undefined, { email: pwEmail, password });
+const pwDenied = await api("PUT", pwPath, user, { password: "stolen-password" });
+check("a normal user cannot set a password", pwDenied.res.status === 403, pwDenied.res.status);
+const pwAnon = await api("PUT", pwPath, undefined, { password: "stolen-password" });
+check("setting a password needs a sign in", pwAnon.res.status === 401, pwAnon.res.status);
+const pwShort = await api("PUT", pwPath, admin, { password: "short" });
+check("a short password is refused", pwShort.res.status === 400, pwShort.json);
+const pwMissing = await api("PUT", "/admin/users/999999999/password", admin, { password: "brand-new-password" });
+check("an unknown user is not found", pwMissing.res.status === 404, pwMissing.json);
+const kept = await api("PUT", pwPath, admin, { password: "kept-session-password", keep_sessions: true });
+check("an admin sets a password and keeps sessions", kept.res.status === 200 && kept.json.revoked === 0, kept.json);
+check("the kept session still works", (await api("GET", "/me", pwToken)).res.status === 200);
+const changed = await api("PUT", pwPath, admin, { password: "brand-new-password" });
+check("setting a password signs the user out", changed.res.status === 200 && changed.json.revoked >= 1, changed.json);
+check("the old session is gone", (await api("GET", "/me", pwToken)).res.status === 401);
+check("the old password is refused", (await signIn("password-123")).res.status === 401);
+check("the new password signs in", (await signIn("brand-new-password")).res.status === 200);
+const pwProfile = await api("GET", `/admin/users/${pwId}/profile`, admin);
+check("the profile records who set the password", pwProfile.json.has_password === true && pwProfile.json.password_set_by > 0 && pwProfile.json.password_set_at > 0, pwProfile.json);
+const adminId = (await api("GET", "/me", admin)).json.user.id;
+const padded = await api("PUT", `/admin/users/0${pwId}/password`, admin, { password: "padded-id-password" });
+check("a padded id still reaches the same account", padded.res.status === 200 && (await signIn("padded-id-password")).res.status === 200, padded.json);
+const own = await api("PUT", `/admin/users/${adminId}/password`, admin, { password: "password-123" });
+check("an admin changes their own password and stays signed in", own.res.status === 200 && (await api("GET", "/me", admin)).res.status === 200, own.json);
+
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {
   console.log(failures.join("\n"));

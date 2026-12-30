@@ -16,6 +16,8 @@ static int g_bt_scanning;
 static int g_bt_wanted;
 static int g_bt_round;
 static NSArray<CBUUID *> *g_bt_filter;
+/* The company id, little endian, and the first bytes of its data. */
+static NSData *g_bt_maker;
 static void ble_radio_changed(void);
 
 static void bt_end(void)
@@ -33,7 +35,9 @@ static void bt_begin(void)
 {
     int round = ++g_bt_round;
     g_bt_scanning = 1;
-    [g_central scanForPeripheralsWithServices:g_bt_filter options:nil];
+    /* A later packet may be the first one with the data, so ask for repeats. */
+    NSDictionary *options = g_bt_maker != nil ? @{CBCentralManagerScanOptionAllowDuplicatesKey : @YES} : nil;
+    [g_central scanForPeripheralsWithServices:g_bt_filter options:options];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_bt_wanted * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (round == g_bt_round) {
             bt_end();
@@ -69,6 +73,12 @@ static void bt_open(void)
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral advertisementData:(NSDictionary<NSString *, id> *)advertisement RSSI:(NSNumber *)rssi
 {
     NSString *key = peripheral.identifier.UUIDString;
+    if (g_bt_maker != nil && g_bt_records[key] == nil) {
+        NSData *data = advertisement[CBAdvertisementDataManufacturerDataKey];
+        if (data.length < g_bt_maker.length || memcmp(data.bytes, g_bt_maker.bytes, g_bt_maker.length) != 0) {
+            return;
+        }
+    }
     NSString *name = advertisement[CBAdvertisementDataLocalNameKey];
     if (name == nil) {
         name = peripheral.name != nil ? peripheral.name : @"";
@@ -81,7 +91,11 @@ static void bt_open(void)
         [g_bt_ids addObject:key];
     }
     int signal = rssi.intValue == 127 ? 0 : rssi.intValue;
-    g_bt_records[key] = [NSString stringWithFormat:@"%@\x1f%@\x1f%d\x1f" "0", key, name, signal];
+    NSString *record = [NSString stringWithFormat:@"%@\x1f%@\x1f%d\x1f" "0", key, name, signal];
+    if (g_bt_maker != nil && [record isEqualToString:g_bt_records[key]]) {
+        return;
+    }
+    g_bt_records[key] = record;
     salam_host_post(SALAM_EV_DEVICE, 7, 0, 0, 0, 0, NULL);
 }
 
@@ -145,7 +159,7 @@ int salam_host_bt_state(void)
 }
 
 #if SALAM_HOST_BLUETOOTH
-static int bt_start(int seconds, NSArray<CBUUID *> *services)
+static int bt_start(int seconds, NSArray<CBUUID *> *services, NSData *maker)
 {
     __block int r = 0;
     run_main_sync(^{
@@ -159,6 +173,7 @@ static int bt_start(int seconds, NSArray<CBUUID *> *services)
         [g_bt_ids removeAllObjects];
         [g_bt_records removeAllObjects];
         g_bt_filter = services;
+        g_bt_maker = maker;
         g_bt_wanted = seconds;
         if (g_central.state == CBManagerStatePoweredOn) {
             bt_begin();
@@ -176,7 +191,7 @@ static int bt_start(int seconds, NSArray<CBUUID *> *services)
 int salam_host_bt_scan(int seconds)
 {
 #if SALAM_HOST_BLUETOOTH
-    return bt_start(seconds, nil);
+    return bt_start(seconds, nil, nil);
 #else
     (void)seconds;
     return 0;

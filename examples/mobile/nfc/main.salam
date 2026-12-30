@@ -12,10 +12,12 @@
  */
 
 import device.nfc
+import str
 
 mut status := "Hold the top of the phone to a tag after Scan."
 mut lines := Vector {} as Vector<str>
 mut ready := false
+mut raw := false
 
 func describe(r: nfc.Record): str:
     if nfc.IsUri(r):
@@ -26,7 +28,37 @@ func describe(r: nfc.Record): str:
     ret "Other: " + r.kind + ", " + r.payload.Len() + " bytes"
 end
 
+func select_app():
+    select := Vector {} as Vector<u8>
+    each b in [0, 164, 4, 0, 7, 210, 118, 0, 0, 133, 1, 1, 0]:
+        select.Push(b as u8)
+    end
+    if not nfc.Transceive(select):
+        status = "Could not send to this tag."
+    end
+    select.Free()
+end
+
+func answered(data: Vector<u8>, ok: bool):
+    n := data.Len()
+    if not ok or n < 2:
+        status = "The tag did not answer."
+        ret
+    end
+    good := data.Get(n - 2) == 144 and data.Get(n - 1) == 0
+    status = good ? "The tag holds the NDEF application." : "The tag has no NDEF application."
+end
+
 func found(t: nfc.Tag):
+    if raw:
+        if str.Contains(t.technologies, "IsoDep"):
+            status = "Asking the tag..."
+            select_app()
+        else:
+            status = "This tag takes no APDU commands: " + t.technologies
+        end
+        ret
+    end
     lines.Free()
     lines = Vector {} as Vector<str>
     if not t.valid:
@@ -74,16 +106,32 @@ func start():
         ready = true
         nfc.OnTag((t: nfc.Tag): found(t) end)
         nfc.OnChange((): changed() end)
+        nfc.OnResponse((data: Vector<u8>, ok: bool): answered(data, ok) end)
     end
+end
+
+func scan_raw():
+    start()
+    nfc.Stop()
+    raw = true
+    status = nfc.StartRaw("Hold the phone to a card") ? "Scanning..." : missing()
 end
 
 func scan():
     start()
+    if raw:
+        nfc.Stop()
+        raw = false
+    end
     status = nfc.Start("Hold the phone to a tag") ? "Scanning..." : missing()
 end
 
 func write():
     start()
+    if raw:
+        nfc.Stop()
+        raw = false
+    end
     asked := nfc.RequestWrite(nfc.Message([nfc.TextRecord("Hello from Salam")]), "Hold the phone to the tag to write")
     status = asked ? "Hold the phone to the tag to write." : missing()
 end
@@ -119,6 +167,13 @@ page:
             radius = 8
             click = (): write() end
             content = "Write a greeting"
+        end
+        button:
+            id = "raw"
+            padding = 10, 14
+            radius = 8
+            click = (): scan_raw() end
+            content = "Ask a card"
         end
         button:
             id = "stop"

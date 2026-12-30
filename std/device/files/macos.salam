@@ -1,0 +1,392 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package files
+
+if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
+    import fs
+    import gui.device
+    import mem
+    import os
+    import os.dl
+    import str
+
+    link dynamic "objc"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+        func objc_autoreleasePoolPush(): void*
+        func objc_autoreleasePoolPop(pool: void*)
+        func pthread_main_np(): int
+        func CFRelease(value: void*)
+    end
+
+    mut _mac_loaded := false
+    mut _mac_ready := false
+    mut _mac_pick := 0
+    mut _mac_store := 0
+    mut _mac_records := ""
+    mut _mac_token := 0
+    mut _mac_asks := 0
+    mut _mac_saves := 0
+    mut _mac_poll := 0
+
+    func _mac_drop(value: str):
+        if value != "":
+            mem.Free(value as void*)
+        end
+    end
+
+    func _mac_load(): bool:
+        if not _mac_loaded:
+            _mac_loaded = true
+            kit := dl.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+            _u := dl.Open("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers")
+            graphics := dl.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            if kit != null and graphics != null:
+                ask := dl.Sym(graphics, "CGSessionCopyCurrentDictionary")
+                if ask != null:
+                    session := (ask as extern func () void*)()
+                    if session != null:
+                        CFRelease(session)
+                        _mac_ready = objc_getClass("NSOpenPanel") != null
+                    end
+                end
+            end
+        end
+        ret _mac_ready
+    end
+
+    func _mac_get(recv: void*, name: str): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) void*
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _mac_give(recv: void*, name: str, value: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) void*
+        ret f(recv, sel_registerName(name), value)
+    end
+
+    func _mac_flag(recv: void*, name: str, value: bool):
+        f := (&objc_msgSend) as extern func (void*, void*, i8) void*
+        _r := f(recv, sel_registerName(name), value ? 1 as i8 : 0 as i8)
+    end
+
+    func _mac_number(recv: void*, name: str): i64:
+        if recv == null:
+            ret 0
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) i64
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _mac_knows(recv: void*, name: str): bool:
+        if recv == null:
+            ret false
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) u8
+        ret (f(recv, sel_registerName("respondsToSelector:"), sel_registerName(name)) as int) != 0
+    end
+
+    func _mac_string(value: str): void*:
+        f := (&objc_msgSend) as extern func (void*, void*, str) void*
+        ret f(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), value)
+    end
+
+    func _mac_text(value: void*): str:
+        raw := _mac_get(value, "UTF8String")
+        ret raw == null ? "" : str.Clone(raw as str)
+    end
+
+    func _mac_app():
+        app := _mac_get(objc_getClass("NSApplication"), "sharedApplication")
+        if _mac_number(app, "activationPolicy") == (2 as i64):
+            policy := (&objc_msgSend) as extern func (void*, void*, i64) i8
+            _p := policy(app, sel_registerName("setActivationPolicy:"), 1 as i64)
+        end
+        _mac_flag(app, "activateIgnoringOtherApps:", true)
+    end
+
+    func _mac_type(kind: str): void*:
+        family := match kind:
+            "image/*": "public.image" end
+            "video/*": "public.movie" end
+            "audio/*": "public.audio" end
+            "text/*": "public.text" end
+            else: "" end
+        end
+        uttype := objc_getClass("UTType")
+        if family != "":
+            ret _mac_give(uttype, "typeWithIdentifier:", _mac_string(family))
+        end
+        ret kind.EndsWith("/*") ? null as void* : _mac_give(uttype, "typeWithMIMEType:", _mac_string(kind))
+    end
+
+    func _mac_narrow(panel: void*, types: str):
+        if objc_getClass("UTType") == null or not _mac_knows(panel, "setAllowedContentTypes:"):
+            ret
+        end
+        list := _mac_get(objc_getClass("NSMutableArray"), "array")
+        kinds := types.Split(",")
+        defer kinds.FreeAll()
+        each kind in kinds:
+            one := _mac_type(kind)
+            if one == null:
+                ret
+            end
+            _a := _mac_give(list, "addObject:", one)
+        end
+        _s := _mac_give(panel, "setAllowedContentTypes:", list)
+    end
+
+    func _mac_due(): bool:
+        if _mac_poll != 0:
+            device.Unwatch(_mac_poll)
+            _mac_poll = 0
+        end
+        ret true
+    end
+
+    func _mac_tell():
+        if _mac_poll == 0:
+            _mac_poll = device.Watch(10, (): ret _mac_due() end)
+        end
+    end
+
+    func _mac_run(panel: void*): bool:
+        ret _mac_number(panel, "runModal") == (1 as i64)
+    end
+
+    func _mac_path(url: void*): str:
+        ret _mac_text(_mac_get(url, "path"))
+    end
+
+    func _mac_take(panel: void*): bool:
+        urls := _mac_get(panel, "URLs")
+        count := _mac_number(urls, "count") as int
+        mut all := ""
+        repeat count in i:
+            f := (&objc_msgSend) as extern func (void*, void*, usize) void*
+            p := _mac_path(f(urls, sel_registerName("objectAtIndex:"), i as usize))
+            if p == "" or not os.Exists(p) or os.IsDir(p):
+                _mac_drop(p)
+                _mac_drop(all)
+                ret false
+            end
+            length := fs.Size(p)
+            record := p + "\x1f" + p + "\x1f\x1f" + length
+            next := i == 0 ? str.Clone(record) : all + "\x1e" + record
+            _mac_drop(all)
+            mem.Free(record as void*)
+            _mac_drop(p)
+            all = next
+        end
+        _mac_drop(_mac_records)
+        _mac_records = all
+        ret count > 0
+    end
+
+    func _mac_keep(source: str, target: str): bool:
+        if os.Exists(target):
+            here := os.RealPath(source)
+            there := os.RealPath(target)
+            same := here != "" and here == there
+            _mac_drop(here)
+            _mac_drop(there)
+            if same:
+                ret true
+            end
+        end
+        _mac_token++
+        part := target + ".salam-" + os.Pid() + "-" + _mac_token + ".part"
+        defer mem.Free(part as void*)
+        if os.Exists(part) or fs.Copy(source, part) != 0:
+            ret false
+        end
+        ok := os.Move(part, target) == 0
+        if not ok:
+            _r := os.Remove(part)
+        end
+        ret ok
+    end
+
+    func _mac_usable(): bool:
+        ret _mac_load() and pthread_main_np() != 0
+    end
+
+    func _os_supported(): bool:
+        ret _mac_load()
+    end
+
+    func _os_folders(): bool:
+        ret true
+    end
+
+    func _mac_open_panel(files: bool, multiple: bool): void*:
+        _mac_app()
+        panel := _mac_get(objc_getClass("NSOpenPanel"), "openPanel")
+        _mac_flag(panel, "setCanChooseFiles:", files)
+        _mac_flag(panel, "setCanChooseDirectories:", not files)
+        _mac_flag(panel, "setAllowsMultipleSelection:", multiple)
+        _mac_flag(panel, "setCanCreateDirectories:", not files)
+        ret panel
+    end
+
+    func _os_folder(): bool:
+        if not _mac_usable():
+            ret false
+        end
+        _mac_drop(_mac_records)
+        _mac_records = ""
+        _mac_pick = 1
+        _mac_asks++
+        asked := _mac_asks
+        pool := objc_autoreleasePoolPush()
+        panel := _mac_open_panel(false, false)
+        mut path := ""
+        if panel != null and _mac_run(panel):
+            path = _mac_path(_mac_get(panel, "URL"))
+        end
+        if _mac_pick == 1 and asked == _mac_asks:
+            if path != "" and os.IsDir(path):
+                _mac_records = path + "\x1f" + path + "\x1finode/directory\x1f0"
+                _mac_pick = 2
+            else:
+                _mac_pick = panel == null ? 5 : 3
+            end
+            _mac_tell()
+        end
+        _mac_drop(path)
+        objc_autoreleasePoolPop(pool)
+        ret panel != null
+    end
+
+    func _os_gallery(): bool:
+        ret false
+    end
+
+    func _os_replaces(): bool:
+        ret false
+    end
+
+    func _os_readable(path: str): bool:
+        ret os.Exists(path) and not os.IsDir(path)
+    end
+
+    func _os_open(types: str, multiple: bool, _media: bool): bool:
+        if not _mac_usable():
+            ret false
+        end
+        _mac_drop(_mac_records)
+        _mac_records = ""
+        _mac_pick = 1
+        _mac_asks++
+        asked := _mac_asks
+        pool := objc_autoreleasePoolPush()
+        panel := _mac_open_panel(true, multiple)
+        if panel != null:
+            _mac_narrow(panel, types)
+        end
+        ok := panel != null and _mac_run(panel)
+        if _mac_pick == 1 and asked == _mac_asks:
+            if ok:
+                _mac_pick = _mac_take(panel) ? 2 : 5
+            else:
+                _mac_pick = panel == null ? 5 : 3
+            end
+            _mac_tell()
+        end
+        objc_autoreleasePoolPop(pool)
+        ret panel != null
+    end
+
+    func _os_pick_state(): int:
+        ret _mac_pick
+    end
+
+    func _os_web_file(_path: str): i64:
+        ret 0
+    end
+
+    func _os_event_files(): str:
+        ret str.Clone("")
+    end
+
+    func _os_picked(): str:
+        ret str.Clone(_mac_records)
+    end
+
+    func _os_save(path: str, name: str, _kind: str): bool:
+        if not _mac_usable():
+            ret false
+        end
+        _mac_store = 1
+        _mac_saves++
+        saving := _mac_saves
+        source := str.Clone(path)
+        pool := objc_autoreleasePoolPush()
+        _mac_app()
+        panel := _mac_get(objc_getClass("NSSavePanel"), "savePanel")
+        _n := _mac_give(panel, "setNameFieldStringValue:", _mac_string(name))
+        ok := panel != null and _mac_run(panel)
+        if _mac_store == 1 and saving == _mac_saves:
+            if ok:
+                target := _mac_path(_mac_get(panel, "URL"))
+                _mac_store = target != "" and _mac_keep(source, target) ? 2 : 5
+                _mac_drop(target)
+            else:
+                _mac_store = panel == null ? 5 : 3
+            end
+            _mac_tell()
+        end
+        objc_autoreleasePoolPop(pool)
+        mem.Free(source as void*)
+        ret panel != null
+    end
+
+    func _os_store(_path: str, _name: str, _mime: str): bool:
+        ret false
+    end
+
+    func _os_save_state(): int:
+        ret _mac_store
+    end
+
+    func _os_cancel(): bool:
+        if _mac_pick == 1:
+            _mac_pick = 0
+        end
+        if _mac_store == 1:
+            _mac_store = 0
+        end
+        ret true
+    end
+
+    func _os_clear(): bool:
+        if _mac_pick == 1:
+            ret false
+        end
+        _mac_pick = 0
+        _mac_drop(_mac_records)
+        _mac_records = ""
+        ret true
+    end
+end

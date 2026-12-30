@@ -140,6 +140,9 @@ the notice opens `url` when it is on the same site, and the app otherwise.
 `web.pwa` `Subscribe` gives the subscription that `webpush.SubscriptionFrom`
 reads on the server.
 
+`device.transfer` downloads and uploads through this worker with Background
+Fetch, in browsers that have it, so they go on after the tab is closed.
+
 To stop, write `pwa = false` and publish: `sw.js` then removes itself and the
 saved files from each browser that visits. Keep it published for some months.
 When only the key is taken out, browsers that have the app keep the old worker,

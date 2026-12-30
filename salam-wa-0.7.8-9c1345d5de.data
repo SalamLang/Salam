@@ -175573,6 +175573,13 @@ import mem
 import os
 import os.process
 import str
+if SALAM_OS_MAC:
+extern:
+func fopen(path: str, mode: str): void*
+func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+func fclose(stream: void*): int
+end
+end
 func _program(name: str): str:
 sep := SALAM_OS_WINDOWS ? ";" : ":"
 tail := SALAM_OS_WINDOWS ? ".exe" : ""
@@ -175592,10 +175599,16 @@ end
 if found.Len() == 0:
 found = _program("piper")
 end
+if found.Len() == 0 and SALAM_OS_MAC:
+found = _program("say")
+end
 ret found
 end
 func _is_piper(path: str): bool:
 ret path.EndsWith("piper") or path.EndsWith("piper.exe")
+end
+func _is_say(path: str): bool:
+ret SALAM_OS_MAC and path.EndsWith("/say")
 end
 func _tag_stem(language: str): str:
 tag := _tag(language)
@@ -175611,6 +175624,9 @@ ret ""
 end
 if _is_piper(path):
 ret "piper"
+end
+if _is_say(path):
+ret "say"
 end
 ret path.EndsWith("espeak") or path.EndsWith("espeak.exe") ? "espeak" : "espeak-ng"
 end
@@ -175630,6 +175646,106 @@ end
 end
 ret out
 end
+func _say_voices(path: str): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+mut args := Vector {} as Vector<str>
+args.Push("-v")
+args.Push("?")
+r := process.RunTimeout(path, args, "", 60000)
+args.Free()
+if r.started and r.status.Success():
+each line in r.stdout.Split("\n"):
+at := line.Find(" #")
+head := str.Trim(at < 0 ? line : line.Substr(0, at))
+f := str.Fields(head)
+if f.Len() >= 2:
+locale := f.Get(f.Len() - 1)
+name := str.Trim(head.Substr(0, head.Len() - locale.Len()))
+mut language := str.Replace(locale, "_", "-")
+if language.EndsWith("-001"):
+language = language.Substr(0, language.Len() - 4)
+end
+out.Push(Voice { id = name, name = name, language = language })
+end
+end
+end
+r.Free()
+ret out
+end
+func _say_liking(name: str): int:
+at := name.Find(" (")
+base := at < 0 ? name : name.Substr(0, at)
+if base == "Samantha":
+ret 4
+end
+if base == "Daniel":
+ret 3
+end
+novelty := "|Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Fred|Good News|Jester|Junior|Kathy|Organ|Ralph|Superstar|Trinoids|Whisper|Wobble|Zarvox|"
+if novelty.Includes("|" + base + "|"):
+ret 0
+end
+ret at < 0 ? 2 : 1
+end
+func _say_voice(voices: Vector<Voice>, o: Options): str:
+mut best := ""
+mut top := -1
+wanted := _tag_stem(o.language)
+each v in voices:
+mut score := -1
+if o.voice.Len() > 0:
+if v.id == o.voice:
+score = 0
+end
+else MatchesLanguage(v.language, o.language):
+score = 10 + _say_liking(v.name)
+else _tag_stem(v.language) == wanted:
+score = _say_liking(v.name)
+end
+if score > top:
+top = score
+best = v.id
+end
+end
+ret best
+end
+if SALAM_OS_MAC:
+func _has_sound(path: str): bool:
+size := os.FileSize(path)
+if size < 20 as i64:
+ret false
+end
+f := fopen(path, "rb")
+if f == null:
+ret false
+end
+data := mem.Allocate(size as u64) as u8*
+got := fread(data as void*, 1 as u64, size as u64, f) as i64
+_c := fclose(f)
+mut at := 12 as i64
+mut heard := false
+until at + (8 as i64) <= got:
+mut length := 0 as i64
+repeat 4 in i:
+length = length * (256 as i64) + (data[at + (7 - i) as i64] as i64)
+end
+if data[at] == (100 as u8) and data[at + (1 as i64)] == (97 as u8) and data[at + (2 as i64)] == (116 as u8) and data[at + (3 as i64)] == (97 as u8):
+mut n := at + (8 as i64)
+until n < got and n < at + (8 as i64) + length and not heard:
+heard = data[n] != (0 as u8)
+n++
+end
+end
+at += (8 as i64) + length + length % (2 as i64)
+end
+mem.Free(data as void*)
+ret heard
+end
+else:
+func _has_sound(_: str): bool:
+ret false
+end
+end
 func _os_synth_voices(): Vector<Voice>:
 mut out := Vector {} as Vector<Voice>
 path := _engine_path()
@@ -175638,6 +175754,9 @@ ret out
 end
 if _is_piper(path):
 ret _models()
+end
+if _is_say(path):
+ret _say_voices(path)
 end
 mut args := Vector {} as Vector<str>
 args.Push("--voices")
@@ -175685,6 +175804,25 @@ args.Push(path)
 args.Push("--length_scale")
 args.Push(str.FromFloat(1.0 / o.rate))
 feed = text
+else _is_say(engine):
+if o.voice.Len() > 0 or o.language.Len() > 0:
+voice := _say_voice(_say_voices(engine), o)
+if voice.Len() == 0:
+args.Free()
+ret false
+end
+args.Push("-v")
+args.Push(voice)
+end
+args.Push("-r")
+args.Push(str.FromInt((175.0 * o.rate) as int))
+args.Push("-o")
+args.Push(path)
+args.Push("--file-format=WAVE")
+args.Push("--data-format=LEI16@22050")
+args.Push("-f")
+args.Push("-")
+feed = text
 else:
 voice := o.voice.Len() > 0 ? o.voice : _tag_stem(o.language)
 if voice.Len() > 0:
@@ -175704,8 +175842,12 @@ args.Push(text)
 end
 r := process.RunTimeout(engine, args, feed, 120000)
 args.Free()
-ok := r.started and r.status.Success() and os.Exists(path)
+mut ok := r.started and r.status.Success() and os.Exists(path)
 r.Free()
+if ok and _is_say(engine) and not _has_sound(path):
+_empty := os.Remove(path)
+ok = false
+end
 ret ok
 end
 end

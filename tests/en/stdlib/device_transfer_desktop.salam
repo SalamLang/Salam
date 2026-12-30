@@ -31,6 +31,14 @@ mut gate := sync.NewSemaphore(0 as i64)
 mut busy_once := 0
 mut stalls := 0
 mut held := tcp.Conn {}
+mut kept := 0
+mut patches := 0
+mut heads := 0
+mut creates := 0
+mut wrong := false
+mut leaked := false
+mut hold_next := false
+mut holding := sync.NewSemaphore(0 as i64)
 
 func check(label: str, ok: bool):
     println label, ok ? "ok" : "FAIL"
@@ -81,13 +89,82 @@ func send_range(c: tcp.Conn, from: int, asked: int):
     mem.Free(buf)
 end
 
+func answer(c: tcp.Conn, status: str, extra: str):
+    _h := tcp.Write(c, "HTTP/1.1 " + status + "\r\nTus-Resumable: 1.0.0\r\n" + extra +
+        "Content-Length: 0\r\nConnection: close\r\n\r\n")
+end
+
+func tus(c: tcp.Conn, request: str, body: u8*, length: int):
+    other := request.Find("/other") > 0
+    token := request.Find("\r\nX-Token: abc\r\n") > 0
+    if request.Find("\r\nTus-Resumable: 1.0.0\r\n") < 0:
+        wrong = true
+    end
+    if request.Find("POST ") == 0:
+        creates++
+        kept = 0
+        patches = 0
+        if number_after(request, "Upload-Length: ") != SIZE or request.Find("Upload-Metadata: filename dXAuYmlu") < 0:
+            wrong = true
+        end
+        mut place := "/tus/files"
+        if request.Find("POST /tus/other") == 0:
+            place = "http://localhost:" + port + "/tus/other"
+        else request.Find("POST /tus/expire") == 0:
+            place = "/tus/expire/" + creates
+        else request.Find("POST /tus/slow") == 0:
+            place = "/tus/slow"
+            hold_next = true
+        end
+        answer(c, "201 Created", "Location: " + place + "\r\n")
+        ret
+    end
+    if other and token:
+        leaked = true
+    end
+    if not other and not token:
+        wrong = true
+    end
+    if request.Find("HEAD ") == 0:
+        heads++
+        answer(c, "200 OK", "Cache-Control: no-store\r\nUpload-Offset: " + kept + "\r\n")
+        ret
+    end
+    if request.Find("PATCH /tus/expire/2 ") == 0:
+        answer(c, "404 Not Found", "")
+        ret
+    end
+    patches++
+    if number_after(request, "Upload-Offset: ") != kept:
+        answer(c, "409 Conflict", "")
+        ret
+    end
+    broken := request.Find("PATCH /tus/files ") == 0 and patches == 2
+    take := broken ? length / 2 : length
+    repeat take in i:
+        if (body[i] as int) != byte_at(kept + i):
+            wrong = true
+        end
+    end
+    kept += take
+    if broken:
+        ret
+    end
+    if hold_next and patches == 2:
+        hold_next = false
+        sync.Release(holding)
+        sync.Acquire(gate)
+    end
+    answer(c, "204 No Content", "Upload-Offset: " + kept + "\r\n")
+end
+
 func handle(c: tcp.Conn): bool:
-    buf := mem.AllocateZeroed(65536 as u64)
+    buf := mem.AllocateZeroed(2097152 as u64)
     mut have := 0
     mut head_end := -1
     mut length := 0
-    until have < 65535:
-        n := tcp.ReadBytes(c, ((buf as u64) + have as u64) as void*, 65535 - have)
+    until have < 2097151:
+        n := tcp.ReadBytes(c, ((buf as u64) + have as u64) as void*, 2097151 - have)
         if n <= 0:
             break
         end
@@ -123,6 +200,11 @@ func handle(c: tcp.Conn): bool:
         else:
             send_range(c, from, number_after(request, "Range: bytes=" + from + "-"))
         end
+        mem.Free(buf)
+        ret false
+    end
+    if request.Find(" /tus/") > 0 or request.Find(" http://localhost") > 0:
+        tus(c, request, ((buf as u64) + head_end as u64) as u8*, length)
         mem.Free(buf)
         ret false
     end
@@ -274,6 +356,40 @@ func case_upload():
     check("an unfinished one can be forgotten", transfer.Forget(waiting) and transfer.Get(waiting).id.Len() == 0)
 end
 
+func case_resumable():
+    mut bytes := Vector {} as Vector<u8>
+    repeat SIZE in i:
+        bytes.Push(byte_at(i) as u8)
+    end
+    _n := fs.WriteAllBytes(transfer.Transfer { path = "up.bin" }.File(), bytes)
+    options := transfer.Options { headers = "X-Token: abc", resumable = true }
+    one := wait_for(transfer.Upload("up.bin", url("tus/broken"), options), transfer.State.Done)
+    println one.state, one.done_bytes, one.total_bytes, "upload", one.upload
+    check("went on after the break", kept == SIZE and creates == 1 and heads == 1 and not wrong)
+    _a := transfer.Forget(one.id)
+    two := wait_for(transfer.Upload("up.bin", url("tus/expire"), options), transfer.State.Done)
+    println two.state
+    check("an expired upload starts again", kept == SIZE and creates == 3 and not wrong)
+    _b := transfer.Forget(two.id)
+    three := wait_for(transfer.Upload("up.bin", url("tus/other"), options), transfer.State.Done)
+    println three.state
+    check("headers stay with their own server", kept == SIZE and not leaked and not wrong)
+    _c := transfer.Forget(three.id)
+    id := transfer.Upload("up.bin", url("tus/slow"), options)
+    sync.Acquire(holding)
+    check("a resumable upload pauses", transfer.Pause(id) and transfer.Get(id).state == transfer.State.Paused)
+    sync.Release(gate)
+    time.Sleep(300)
+    check("stays paused", transfer.Get(id).state == transfer.State.Paused and kept < SIZE)
+    heads = 0
+    made := creates
+    check("and resumes", transfer.Resume(id))
+    four := wait_for(id, transfer.State.Done)
+    println four.state
+    check("from where it was", kept == SIZE and heads == 1 and creates == made and not wrong)
+    _d := transfer.Forget(id)
+end
+
 func main:
     args := os.Args()
     if args.Len() > 2:
@@ -294,6 +410,7 @@ func main:
     case_pause_and_cancel()
     case_failed()
     case_upload()
+    case_resumable()
     _d := os.RemoveAll(folder)
     ret 0
 end

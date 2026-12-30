@@ -76,6 +76,9 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         pub upload: bool = false
         pub method: str = ""
         pub headers: str = ""
+        pub resumable: bool = false
+        pub location: str = ""
+        pub stamp: str = ""
     end
 
     func _os_listen(): bool:
@@ -141,7 +144,8 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
     func _save(job: _Job): bool:
         path := _record(job.id)
         temp := path + ".new"
-        text := _wire(job) + "\x1f" + job.method + "\x1f" + job.headers
+        text := _wire(job) + "\x1f" + job.method + "\x1f" + job.headers + "\x1f" + (job.resumable ? "1" : "0") +
+            "\x1f" + job.location + "\x1f" + job.stamp
         if fs.WriteText(temp, text) != text.Len():
             ret false
         end
@@ -157,7 +161,8 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             ret job
         end
         fields := fs.ReadText(path).Split("\x1f")
-        if fields.Len() != 10 or fields[0] != id or not _url_ok(fields[1]) or not _path_ok(fields[2]):
+        if (fields.Len() != 10 and fields.Len() != 13) or fields[0] != id or not _url_ok(fields[1]) or
+            not _path_ok(fields[2]):
             ret job
         end
         job.id = str.Clone(id)
@@ -170,6 +175,11 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         job.upload = fields[7] == "1"
         job.method = str.Clone(fields[8])
         job.headers = str.Clone(fields[9])
+        if fields.Len() == 13:
+            job.resumable = fields[10] == "1"
+            job.location = str.Clone(fields[11])
+            job.stamp = str.Clone(fields[12])
+        end
         ret job
     end
 
@@ -364,13 +374,17 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             end
             mem.Free(buf)
         end
+        _sent(job.id, sent, size as i64, why)
+    end
+
+    func _sent(id: str, sent: bool, size: i64, why: str):
         sync.Lock(_mu)
-        mut now := _load(job.id)
+        mut now := _load(id)
         if now.id.Len() > 0:
             if sent:
                 now.state = 5
-                now.done = size as i64
-                now.total = size as i64
+                now.done = size
+                now.total = size
                 now.error = ""
                 _s := _save(now)
             else now.state == 2:
@@ -400,7 +414,9 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             end
             _current = str.Clone(job.id)
             sync.Unlock(_mu)
-            if job.upload:
+            if job.upload and job.resumable:
+                _send_resumable(job)
+            else job.upload:
                 _send(job)
             else:
                 _fetch(job)
@@ -443,7 +459,7 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
         end
     end
 
-    func _add(path: str, url: str, headers: str, method: str, upload: bool): str:
+    func _add(path: str, url: str, headers: str, method: str, upload: bool, resumable: bool): str:
         folder := _folder()
         _made_dir := os.MkdirAll(folder)
         _private := fs.Chmod(folder, 448)
@@ -456,7 +472,8 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
             state = 1,
             upload = upload,
             method = method,
-            headers = headers
+            headers = headers,
+            resumable = resumable
         }
         saved := _save(job)
         sync.Unlock(_mu)
@@ -468,21 +485,33 @@ if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM
     end
 
     func _os_download(url: str, path: str, headers: str, _title: str, _wifi: bool, _charging: bool): str:
-        ret _add(path, url, headers, "GET", false)
+        ret _add(path, url, headers, "GET", false, false)
     end
 
-    func _os_upload(path: str, url: str, headers: str, _title: str, method: str, _wifi: bool, _charging: bool): str:
+    func _os_upload(
+        path: str,
+        url: str,
+        headers: str,
+        _title: str,
+        method: str,
+        _wifi: bool,
+        _charging: bool,
+        resumable: bool
+    ): str:
         source := device.DataDir() + "/" + path
-        if not os.Exists(source) or os.IsDir(source) or os.FileSize(source) > (_upload_limit as i64):
+        if not os.Exists(source) or os.IsDir(source):
             ret str.Clone("")
         end
-        ret _add(path, url, headers, method, true)
+        if not resumable and os.FileSize(source) > (_upload_limit as i64):
+            ret str.Clone("")
+        end
+        ret _add(path, url, headers, method, true, resumable)
     end
 
     func _os_pause(id: str): bool:
         sync.Lock(_mu)
         mut job := _load(id)
-        ok := job.state >= 1 and job.state <= 2 and not (job.upload and job.state == 2)
+        ok := job.state >= 1 and job.state <= 2 and not (job.upload and not job.resumable and job.state == 2)
         if ok:
             job.state = 3
             _s := _save(job)

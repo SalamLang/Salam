@@ -1,0 +1,322 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "mapview"
+@fa "نمای نقشه"
+package mapview
+
+if not defined(SALAM_JS):
+    import compress
+    import conv
+    import crypto
+    import fs
+    import fs.dir
+    import gui.device
+    import gui.ui
+    import mbtiles
+    import net.http.download
+    import os
+    import str
+    import sync
+    import thread
+    import time
+
+    const _TILES_QUEUED := 64
+    const _TILES_KEPT := 1500
+    const _TILE_MAX_AGE := 604800
+    const _TILE_PAUSE_MS := 30000
+
+    mut _lock := sync.NewMutex()
+    mut _worker := thread.Thread {}
+    mut _working := false
+    mut _queue_url := Vector {} as Vector<str>
+    mut _queue_file := Vector {} as Vector<str>
+    mut _failed_url := Vector {} as Vector<str>
+    mut _failed_at := Vector {} as Vector<i64>
+    mut _busy_url := ""
+    mut _arrived := 0
+    mut _watching := 0
+    mut _agent := ""
+    mut _folder := ""
+    mut _fetching := false
+    mut _hooked := false
+    mut _stores := Vector {} as Vector<mbtiles.Tiles>
+    mut _position_watch := 0
+    mut _position_time := 0 as i64
+    mut _position_started := false
+
+    func _cache_folder(): str:
+        if _folder.Len() == 0:
+            _folder = str.Clone(device.CacheDir() + "/maptiles")
+            _made := dir.MkdirAll(_folder)
+        end
+        ret _folder
+    end
+
+    func _hook():
+        if not _hooked:
+            _hooked = true
+            ui.SetMapTileSource(_tile)
+        end
+    end
+
+    func _online(agent: str):
+        _agent = str.Clone(agent.Len() > 0 ? agent : "SalamMapView/1.0")
+        _fetching = true
+        _trim()
+        _hooked = false
+        _hook()
+    end
+
+    // The oldest tiles make room once, when an app asks for online tiles.
+    func _trim():
+        folder := _cache_folder()
+        mut names := dir.List(folder)
+        mut extra := names.Len() - _TILES_KEPT
+        if extra <= 0:
+            ret
+        end
+        cut := time.Now() - _TILE_MAX_AGE as i64
+        repeat names.Len() in i:
+            path := folder + "/" + names[i]
+            if extra > 0 and fs.ModTime(path) < cut:
+                _gone := os.Remove(path)
+                extra--
+            end
+        end
+        repeat names.Len() in j:
+            if extra <= 0:
+                break
+            end
+            path := folder + "/" + names[j]
+            if fs.Exists(path):
+                _removed := os.Remove(path)
+                extra--
+            end
+        end
+    end
+
+    // Called while painting, so it only names a file; anything slow is queued.
+    func _tile(url: str): str:
+        if url.StartsWith("mbtiles:"):
+            ret _stored(url)
+        end
+        if not _fetching:
+            ret ""
+        end
+        path := _cache_folder() + "/" + str.FromInt(crypto.HashStr(url) as i64)
+        have := fs.Exists(path)
+        if not have or time.Now() - fs.ModTime(path) > _TILE_MAX_AGE as i64:
+            _want(url, path)
+        end
+        ret have ? path : ""
+    end
+
+    func _want(url: str, path: str):
+        now := time.MonoMillis()
+        sync.Lock(_lock)
+        mut skip := url == _busy_url
+        repeat _queue_url.Len() in i:
+            skip = skip or _queue_url[i] == url
+        end
+        repeat _failed_url.Len() in j:
+            skip = skip or (_failed_url[j] == url and now - _failed_at[j] < _TILE_PAUSE_MS as i64)
+        end
+        mut start := false
+        if not skip:
+            // The newest wanted tile is fetched first, and the stalest is dropped.
+            if _queue_url.Len() >= _TILES_QUEUED:
+                _queue_url.RemoveAt(0)
+                _queue_file.RemoveAt(0)
+            end
+            _queue_url.Push(str.Clone(url))
+            _queue_file.Push(str.Clone(path))
+            start = not _working
+            _working = true
+        end
+        sync.Unlock(_lock)
+        if start:
+            if thread.Valid(_worker):
+                thread.Join(_worker)
+            end
+            _worker = thread.SpawnStack(_fetch, null, 0 as u64)
+            if not thread.Valid(_worker):
+                sync.Lock(_lock)
+                _working = false
+                sync.Unlock(_lock)
+            end
+        end
+        if _watching == 0:
+            _watching = device.Watch(150, (): ret _arrivals() end)
+        end
+    end
+
+    func _fetch(_arg: void*): void*:
+        until true:
+            sync.Lock(_lock)
+            last := _queue_url.Len() - 1
+            if last < 0:
+                _busy_url = ""
+                _working = false
+                sync.Unlock(_lock)
+                ret null
+            end
+            url := _queue_url[last]
+            path := _queue_file[last]
+            _queue_url.RemoveAt(last)
+            _queue_file.RemoveAt(last)
+            _busy_url = url
+            sync.Unlock(_lock)
+            got := download.Fetch(url, path, download.Options {
+                headers = "User-Agent: " + _agent, retries = 1, timeout_ms = 15000
+            })
+            sync.Lock(_lock)
+            if got.ok:
+                _arrived++
+            else:
+                download.Discard(path)
+                if _failed_url.Len() >= _TILES_QUEUED:
+                    _failed_url.RemoveAt(0)
+                    _failed_at.RemoveAt(0)
+                end
+                _failed_url.Push(url)
+                _failed_at.Push(time.MonoMillis())
+            end
+            sync.Unlock(_lock)
+        end
+    end
+
+    func _arrivals(): bool:
+        sync.Lock(_lock)
+        fresh := _arrived
+        _arrived = 0
+        idle := not _working
+        sync.Unlock(_lock)
+        if idle and _watching != 0:
+            device.Unwatch(_watching)
+            _watching = 0
+        end
+        if fresh > 0:
+            ui.RefreshMaps()
+        end
+        ret fresh > 0
+    end
+
+    // A tile of an MBTiles file, written out once as a picture the page can draw.
+    func _stored(url: str): str:
+        parts := str.Split(url.Substr(8, url.Len() - 8), "/")
+        if parts.Len() != 4:
+            ret ""
+        end
+        at := conv.ParseIntOr(parts[0], -1) as int
+        if at < 0 or at >= _stores.Len():
+            ret ""
+        end
+        path := _cache_folder() + "/m" + str.FromInt(crypto.HashStr(_stores[at].path + url) as i64)
+        stamp := fs.ModTime(_stores[at].path)
+        if fs.Exists(path) and fs.ModTime(path) >= stamp:
+            ret path
+        end
+        mut tile := mbtiles.Tile(
+            _stores[at],
+            conv.ParseIntOr(parts[1], -1) as int,
+            conv.ParseIntOr(parts[2], -1) as int,
+            conv.ParseIntOr(parts[3], -1) as int
+        )
+        if tile.len == 0:
+            ret ""
+        end
+        mut bytes := Vector {} as Vector<u8>
+        repeat tile.len in i:
+            bytes.Push(compress.BufGet(tile, i) as u8)
+        end
+        compress.BufFree(tile)
+        _wrote := fs.WriteAllBytes(path, bytes)
+        bytes.Free()
+        ret path
+    end
+
+    func _offline(path: str): str:
+        mut found := -1
+        repeat _stores.Len() in i:
+            if _stores[i].path == path:
+                found = i
+            end
+        end
+        if found < 0:
+            mut tiles := mbtiles.Tiles {}
+            try:
+                tiles = mbtiles.Open(path)
+            catch _e:
+                ret ""
+            end
+            // Vector tiles are drawing instructions, not pictures.
+            if mbtiles.Metadata(tiles, "format") == "pbf":
+                mbtiles.Close(tiles)
+                ret ""
+            end
+            _stores.Push(tiles)
+            found = _stores.Len() - 1
+        end
+        _hook()
+        ret "mbtiles:" + str.FromInt(found as i64) + "/{z}/{x}/{y}"
+    end
+
+    func _place(at: device.Location):
+        if at.timestamp != _position_time:
+            _position_time = at.timestamp
+            ui.SetMapPosition(at.latitude, at.longitude, at.accuracy)
+        end
+    end
+
+    func _position_poll(): bool:
+        before := _position_time
+        if device.IsWatching():
+            fix := device.WatchedLocation()
+            if fix.timestamp != 0:
+                _place(fix)
+            end
+        else device.LocationStatus() == device.LocationState.Ready:
+            _place(device.LastLocation())
+        end
+        ret _position_time != before
+    end
+
+    func _show_position(): bool:
+        mut asked := false
+        if device.CanWatchLocation():
+            asked = device.WatchLocation(device.LocationAccuracy.High, 0.0, 1000)
+            _position_started = asked
+        end
+        if not asked:
+            asked = device.RequestLocation()
+        end
+        if asked and _position_watch == 0:
+            _position_watch = device.Watch(500, (): ret _position_poll() end)
+        end
+        ret asked
+    end
+
+    func _hide_position():
+        if _position_watch != 0:
+            device.Unwatch(_position_watch)
+            _position_watch = 0
+        end
+        if _position_started:
+            _stopped := device.StopWatch()
+            _position_started = false
+        end
+        _position_time = 0
+        ui.ClearMapPosition()
+    end
+end

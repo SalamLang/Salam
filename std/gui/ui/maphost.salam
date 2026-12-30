@@ -1,0 +1,258 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import str
+import gui.paint
+
+const _MAP_BUTTON := 28.0
+const _MAP_INSET := 8.0
+const _MAP_STEP := 64.0
+const _MAP_IMAGES := 256
+
+mut _mimg_keys := Vector {} as Vector<str>
+mut _mimg_canvas := Vector {} as Vector<paint.Canvas>
+mut _mimg_seen := Vector {} as Vector<int>
+mut _mimg_pass := 0
+
+mut _msource := _no_tiles
+mut _msource_set := false
+mut _mme := false
+mut _mme_lat := 0.0
+mut _mme_lon := 0.0
+mut _mme_range := 0.0
+
+func _no_tiles(_url: str): str: ret "" end
+
+func _map_web(source: str): bool:
+    ret source.StartsWith("http:") or source.StartsWith("https:")
+end
+
+func _map_remote(source: str): bool:
+    ret _map_web(source) or source.StartsWith("mbtiles:")
+end
+
+// Tiles come and go while a map is moved, so they keep their own bounded cache;
+// one drawn in the current pass is never the one dropped for another.
+func _map_image(path: str): int:
+    mut oldest := -1
+    repeat _mimg_keys.Len() in i:
+        if _mimg_keys[i] == path:
+            _mimg_seen[i] = _mimg_pass
+            ret i
+        end
+        if _mimg_seen[i] != _mimg_pass and (oldest < 0 or _mimg_seen[i] < _mimg_seen[oldest]):
+            oldest = i
+        end
+    end
+    mut ok := false
+    cv := _load_image(path, ok)
+    if not ok:
+        ret -1
+    end
+    if _mimg_keys.Len() >= _MAP_IMAGES and oldest >= 0:
+        _mimg_canvas[oldest].Free()
+        _sfree(_mimg_keys[oldest])
+        _mimg_keys[oldest] = str.Clone(path)
+        _mimg_canvas[oldest] = cv
+        _mimg_seen[oldest] = _mimg_pass
+        ret oldest
+    end
+    _mimg_keys.Push(str.Clone(path))
+    _mimg_canvas.Push(cv)
+    _mimg_seen.Push(_mimg_pass)
+    ret _mimg_keys.Len() - 1
+end
+
+// The button's top, left and side in page units; the plus is first.
+func _map_button(map: int, row: int): paint.Rect:
+    b := _e.boxes[map]
+    ret _rect(
+        b.x + _MAP_INSET, b.y + _MAP_INSET + (row as f64) * (_MAP_BUTTON + 4.0), _MAP_BUTTON, _MAP_BUTTON
+    )
+end
+
+func _map_has_buttons(map: int): bool:
+    b := _e.boxes[map]
+    ret b.w >= _MAP_BUTTON + 2.0 * _MAP_INSET and b.h >= 2.0 * _MAP_BUTTON + 4.0 + 2.0 * _MAP_INSET
+end
+
+func _map_button_at(map: int, x: f64, y: f64): int:
+    if not _map_has_buttons(map):
+        ret 0
+    end
+    b := _e.boxes[map]
+    if x < b.x + _MAP_INSET or x > b.x + _MAP_INSET + _MAP_BUTTON:
+        ret 0
+    end
+    top := y - b.y - _MAP_INSET
+    if top >= 0.0 and top <= _MAP_BUTTON:
+        ret 1
+    end
+    if top >= _MAP_BUTTON + 4.0 and top <= 2.0 * _MAP_BUTTON + 4.0:
+        ret -1
+    end
+    ret 0
+end
+
+func _paint_map_buttons(cv &: paint.Canvas, map: int):
+    if not _map_has_buttons(map):
+        ret
+    end
+    k := _e.scale
+    edge := _grey(156)
+    face := paint.Color {
+        r = 255,
+        g = 255,
+        b = 255,
+        a = 255
+    }
+    ink := _grey(17)
+    repeat 2 in row:
+        r := _map_button(map, row)
+        _px_fill_rect(cv, paint.Rect {
+            x = r.x * k,
+            y = r.y * k,
+            width = r.width * k,
+            height = r.height * k
+        }, edge)
+        _px_fill_rect(cv, paint.Rect {
+            x = (r.x + 1.0) * k,
+            y = (r.y + 1.0) * k,
+            width = (r.width - 2.0) * k,
+            height = (r.height - 2.0) * k
+        }, face)
+        _px_fill_rect(cv, paint.Rect {
+            x = (r.x + 8.0) * k,
+            y = (r.y + 13.0) * k,
+            width = 12.0 * k,
+            height = 2.0 * k
+        }, ink)
+        if row == 0:
+            _px_fill_rect(cv, paint.Rect {
+                x = (r.x + 13.0) * k,
+                y = (r.y + 8.0) * k,
+                width = 2.0 * k,
+                height = 12.0 * k
+            }, ink)
+        end
+    end
+end
+
+func _map_disc(cv &: paint.Canvas, x: f64, y: f64, radius: f64, c: paint.Color):
+    mut path := paint.Path {}
+    path.AddEllipse(x, y, radius, radius)
+    _px_fill_path(cv, path, paint.FillRule.NonZero, c)
+    path.Free()
+end
+
+func _map_located(map: int): bool:
+    if not _mme or not _has_attr(_e.dom, map, "data-locate"):
+        ret false
+    end
+    value := _attr(_e.dom, map, "data-locate")
+    ret value != "false" and value != "0"
+end
+
+// The dot for the person, over a circle as wide as the position is uncertain.
+func _paint_map_position(cv &: paint.Canvas, map: int, zoom: int, world: f64):
+    if not _map_located(map):
+        ret
+    end
+    b := _e.boxes[map]
+    k := _e.scale
+    mut mlat := 0.0
+    mut mlon := 0.0
+    mut shown := 0
+    _map_view(map, mlat, mlon, shown)
+    mut dx := _map_x(_mme_lon, world) - _map_x(mlon, world)
+    dx -= math.Round(dx / world) * world
+    x := (b.x + b.w / 2.0 + dx) * k
+    y := (b.y + b.h / 2.0 + _map_y(_mme_lat, world) - _map_y(mlat, world)) * k
+    lat := math.Max(-_MAP_LIMIT, math.Min(_MAP_LIMIT, _mme_lat)) * math.PI / 180.0
+    meters := 156543.03392 * math.Cos(lat) / math.Pow(2.0, zoom as f64)
+    radius := math.Min(2000.0, _mme_range / meters)
+    if radius >= 5.0:
+        _map_disc(cv, x, y, radius * k, paint.Color {
+            r = 37,
+            g = 99,
+            b = 235,
+            a = 38
+        })
+    end
+    _map_disc(cv, x, y, 9.0 * k, paint.Color {
+        r = 255,
+        g = 255,
+        b = 255,
+        a = 255
+    })
+    _map_disc(cv, x, y, 7.0 * k, paint.Color {
+        r = 37,
+        g = 99,
+        b = 235,
+        a = 255
+    })
+end
+
+// The keys of a focused map, the same ones a browser build has.
+func _map_key(map: int, name: str): bool:
+    switch name:
+        "+", "=": _map_zoom_to(map, _map_zoom(map) + 1) break end
+        "-": _map_zoom_to(map, _map_zoom(map) - 1) break end
+        "ArrowLeft": _map_move(map, -_MAP_STEP, 0.0) break end
+        "ArrowRight": _map_move(map, _MAP_STEP, 0.0) break end
+        "ArrowUp": _map_move(map, 0.0, -_MAP_STEP) break end
+        "ArrowDown": _map_move(map, 0.0, _MAP_STEP) break end
+        else:
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "SetMapTileSource"
+@fa "تنظیم منبع کاشی نقشه"
+pub func SetMapTileSource(source: func (str) str):
+    _msource = source
+    _msource_set = true
+    RefreshMaps()
+end
+
+@en "SetMapPosition"
+@fa "تنظیم موقعیت روی نقشه"
+pub func SetMapPosition(latitude: f64, longitude: f64, accuracy: f64 = 0.0):
+    _mme = true
+    _mme_lat = latitude
+    _mme_lon = longitude
+    _mme_range = accuracy
+    RefreshMaps()
+end
+
+@en "ClearMapPosition"
+@fa "پاک کردن موقعیت روی نقشه"
+pub func ClearMapPosition():
+    _mme = false
+    RefreshMaps()
+end
+
+@en "RefreshMaps"
+@fa "تازه کردن نقشه ها"
+pub func RefreshMaps():
+    repeat _e.dom.nodes.Len() in i:
+        if _e.dom.nodes[i].kind == "map view" and i < _e.boxes.Len():
+            _damage_node(i)
+        end
+    end
+end

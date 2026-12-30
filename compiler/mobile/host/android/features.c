@@ -2,6 +2,7 @@
 #include "feature_access.c"
 #include "feature_audio.c"
 #include "feature_authsession.c"
+#include "feature_autofill.c"
 #include "feature_ble.c"
 #include "feature_calendar.c"
 #include "feature_camera.c"

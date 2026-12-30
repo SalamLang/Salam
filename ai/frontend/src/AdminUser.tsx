@@ -3,6 +3,7 @@ import { api, ApiError, type UserProfile } from "./api";
 import { AppsTable, Conversations, Events, KeyPolicies, NoAccess, Payments, RequestsFeed, Sessions, Subscriptions, TelegramSessions, Tile, Uploads, openLink, type Picked } from "./Admin";
 import { fmtCompact, fmtDate, fmtDateTime, fmtNum, fmtRelative } from "./format";
 import { t } from "./i18n";
+import { PasswordDialog } from "./PasswordDialog";
 
 type Tab = "summary" | "account" | "chats" | "purchases" | "api" | "telegram" | "mcp" | "files";
 
@@ -160,12 +161,16 @@ function Summary({ p, go }: { p: UserProfile; go: (tab: Tab) => void }) {
   );
 }
 
-function AccountTab({ p, picked, notify }: { p: UserProfile; picked: Picked; notify: (msg: string, ok?: boolean) => void }) {
+function AccountTab({ p, picked, notify, onChanged }: { p: UserProfile; picked: Picked; notify: (msg: string, ok?: boolean) => void; onChanged: () => void }) {
+  const [editing, setEditing] = useState(false);
   return (
     <>
       <section className="card panel">
         <div className="panel-head">
           <h3>{t("حساب", "Account")}</h3>
+          <button type="button" className="button small" onClick={() => setEditing(true)}>
+            {t("گذرواژه‌ی تازه", "Set a new password")}
+          </button>
         </div>
         <dl className="admin-chat-meta">
           <Row label={t("نام", "Name")}>
@@ -176,6 +181,10 @@ function AccountTab({ p, picked, notify }: { p: UserProfile; picked: Picked; not
           </Row>
           <Row label={t("ثبت‌نام", "Signed up")}>{when(p.created)}</Row>
           <Row label={t("آخرین ورود", "Last sign-in")}>{when(p.counts.last_login)}</Row>
+          <Row label={t("گذرواژه", "Password")}>
+            {p.has_password ? t("دارد", "Set") : t("ندارد", "Not set")}
+            {p.password_set_at > 0 && <span className="muted"> {t(`(تغییر توسط مدیر ${p.password_set_by} در ${fmtDateTime(p.password_set_at)})`, `(changed by admin ${p.password_set_by} on ${fmtDateTime(p.password_set_at)})`)}</span>}
+          </Row>
           {p.identities.map((i) => (
             <Row key={i.provider + i.login} label={t(`ورود با ${i.provider}`, `${i.provider} sign-in`)}>
               <span dir="ltr">{i.login || i.email}</span> <span className="muted">{fmtDate(i.created)}</span>
@@ -188,7 +197,8 @@ function AccountTab({ p, picked, notify }: { p: UserProfile; picked: Picked; not
           ))}
         </dl>
       </section>
-      <Sessions picked={picked} notify={notify} />
+      <Sessions key={p.password_set_at} picked={picked} notify={notify} />
+      {editing && <PasswordDialog user={p} notify={notify} onClose={() => setEditing(false)} onSaved={onChanged} />}
     </>
   );
 }
@@ -198,6 +208,12 @@ export function AdminUser({ id, notify, onNavigate }: { id: number; notify: (msg
   const [error, setError] = useState("");
   const [forbidden, setForbidden] = useState(false);
   const tab = tabFromPath(id);
+  const reload = () => {
+    api
+      .adminUserProfile(id)
+      .then(setP)
+      .catch(() => {});
+  };
 
   useEffect(() => {
     let live = true;
@@ -257,7 +273,7 @@ export function AdminUser({ id, notify, onNavigate }: { id: number; notify: (msg
           </nav>
           <div className="admin-panel" role="tabpanel">
             {tab === "summary" && <Summary p={p} go={go} />}
-            {tab === "account" && <AccountTab p={p} picked={picked} notify={notify} />}
+            {tab === "account" && <AccountTab p={p} picked={picked} notify={notify} onChanged={reload} />}
             {tab === "chats" && <Conversations picked={picked} />}
             {tab === "purchases" && (
               <>

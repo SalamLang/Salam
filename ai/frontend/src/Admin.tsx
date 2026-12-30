@@ -3,6 +3,7 @@ import { api, ApiError, PAGE_SIZE, type AdminApp, type AdminChatRow, type AdminP
 import { EventList } from "./Events";
 import { fmtCompact, fmtCost, fmtDate, fmtDateTime, fmtDay, fmtMonth, fmtNum, fmtRelative, tokenSplit } from "./format";
 import { Select } from "./Select";
+import { PasswordDialog, type PasswordTarget } from "./PasswordDialog";
 import { IconActivity, IconBadgeCheck, IconChart, IconChat, IconClose, IconDownload, IconKey, IconSearch, IconShield, IconSpark, IconUsers } from "./icons";
 import { AdminAssistant } from "./AdminAssistant";
 import { fmtSize } from "./Attach";
@@ -424,7 +425,9 @@ function TopList({ title, items, ltr }: { title: string; items: { name: string; 
   );
 }
 
-function Users({ picked, onNavigate }: { picked: Picked; onNavigate: (path: string) => void }) {
+function Users({ picked, notify, onNavigate }: { picked: Picked; notify: (msg: string, ok?: boolean) => void; onNavigate: (path: string) => void }) {
+  const [target, setTarget] = useState<PasswordTarget | null>(null);
+  const [saved, setSaved] = useState(0);
   const [q, setQ] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
@@ -457,7 +460,7 @@ function Users({ picked, onNavigate }: { picked: Picked; onNavigate: (path: stri
     return () => {
       live = false;
     };
-  }, [query, offset]);
+  }, [query, offset, saved]);
 
   const total = data?.total ?? 0;
   const from = total === 0 ? 0 : offset + 1;
@@ -520,9 +523,14 @@ function Users({ picked, onNavigate }: { picked: Picked; onNavigate: (path: stri
             {data?.users.map((u) => (
               <tr key={u.id} className={picked?.id === u.id ? "selected" : ""}>
                 <td>
-                  <a className="link" href={`/admin/users/${u.id}`} onClick={(e) => openLink(e, `/admin/users/${u.id}`, onNavigate)} title={t("پروفایل کامل این کاربر", "Open the full profile of this user")}>
-                    <bdi>{u.name}</bdi>
-                  </a>
+                  <span className="cell-user">
+                    <a className="link" href={`/admin/users/${u.id}`} onClick={(e) => openLink(e, `/admin/users/${u.id}`, onNavigate)} title={t("پروفایل کامل این کاربر", "Open the full profile of this user")}>
+                      <bdi>{u.name}</bdi>
+                    </a>
+                    <button type="button" className="icon-button" onClick={() => setTarget(u)} title={t("گذرواژه‌ی تازه", "Set a new password")} aria-label={t(`گذرواژه‌ی تازه برای ${u.name}`, `Set a new password for ${u.name}`)}>
+                      <IconKey width={15} height={15} />
+                    </button>
+                  </span>
                 </td>
                 <td dir="ltr" className="cell-ltr">
                   {u.email}
@@ -582,6 +590,7 @@ function Users({ picked, onNavigate }: { picked: Picked; onNavigate: (path: stri
           </button>
         </div>
       </div>
+      {target && <PasswordDialog user={target} notify={notify} onClose={() => setTarget(null)} onSaved={() => setSaved((n) => n + 1)} />}
     </section>
   );
 }
@@ -3609,7 +3618,7 @@ export function Admin({ notify, onNavigate }: { notify: (msg: string, ok?: boole
             {summary && <Overview s={summary} />}
           </>
         )}
-        {section === "users" && sub?.id === "accounts" && <Users picked={picked} onNavigate={onNavigate} />}
+        {section === "users" && sub?.id === "accounts" && <Users picked={picked} notify={notify} onNavigate={onNavigate} />}
         {section === "users" && sub?.id === "registrations" && <Registrations notify={notify} />}
         {section === "users" && sub?.id === "telegram" && <TelegramSessions picked={picked} onPick={setPicked} />}
         {section === "users" && sub?.id === "sessions" && <Sessions picked={picked} notify={notify} />}

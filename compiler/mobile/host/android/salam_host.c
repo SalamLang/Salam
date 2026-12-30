@@ -151,6 +151,7 @@ static int started;
 static JavaVM *vm;
 static jclass host_cls;
 static jmethodID exit_mid;
+static jmethodID frames_mid;
 static jmethodID ime_mid;
 static jmethodID open_mid;
 static jmethodID bars_mid;
@@ -326,6 +327,28 @@ int salam_host_blit(const void *pixels, int bw, int bh, int x, int y, int w, int
         report_bars(bars_top < 0 ? 0 : bars_top, bars_bottom < 0 ? 0 : bars_bottom);
     }
     return ok;
+}
+
+static int request_frames(void)
+{
+    int attached;
+    JNIEnv *env = host_env(&attached);
+    int ok = 0;
+    if (env == NULL || frames_mid == NULL) {
+        return 0;
+    }
+    ok = (*env)->CallStaticBooleanMethod(env, host_cls, frames_mid) ? 1 : 0;
+    if (attached) {
+        (*vm)->DetachCurrentThread(vm);
+    }
+    return ok;
+}
+
+JNIEXPORT jboolean JNICALL Java_ir_salamlang_host_Host_nativeFrame(JNIEnv *env, jclass cls, jdouble ms)
+{
+    (void)env;
+    (void)cls;
+    return salam_host_frame_tick(ms) ? JNI_TRUE : JNI_FALSE;
 }
 
 void salam_host_exit(void)
@@ -1275,6 +1298,8 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeStart(JNIEnv *env, jcla
     host_cls = (jclass)(*env)->NewGlobalRef(env, cls);
     remember_class_loader(env, cls);
     exit_mid = (*env)->GetStaticMethodID(env, cls, "onExit", "()V");
+    frames_mid = (*env)->GetStaticMethodID(env, cls, "startFrames", "()Z");
+    salam_host_frame_source(request_frames);
     ime_mid = (*env)->GetStaticMethodID(env, cls, "showIme", "(Z)V");
     ime_cfg_mid = (*env)->GetStaticMethodID(env, cls, "setImeConfig", "(I)V");
     bars_mid = (*env)->GetStaticMethodID(env, cls, "barsLight", "(II)V");
@@ -1333,11 +1358,11 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeSurface(JNIEnv *env, jc
     }
 }
 
-JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePointer(JNIEnv *env, jclass cls, jint action, jint id, jfloat x, jfloat y)
+JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePointer(JNIEnv *env, jclass cls, jint action, jint id, jfloat x, jfloat y, jdouble ms)
 {
     (void)env;
     (void)cls;
-    salam_host_post(SALAM_EV_POINTER, action, id, x, y, 0, NULL);
+    salam_host_post(SALAM_EV_POINTER, action, id, x, y, ms, NULL);
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePen(JNIEnv *env, jclass cls, jint action, jint id, jfloat x, jfloat y, jint flags, jfloat pressure, jfloat tilt_x, jfloat tilt_y, jfloat twist)

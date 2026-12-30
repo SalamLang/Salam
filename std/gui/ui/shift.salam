@@ -1,0 +1,341 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import gui.paint
+import gui.style
+
+struct _Shift:
+    pub node: int = -1
+    pub dx: int = 0
+    pub dy: int = 0
+    pub x0: int = 0
+    pub y0: int = 0
+    pub x1: int = 0
+    pub y1: int = 0
+end
+
+func _snap(v: f64, top: f64): f64:
+    if v >= top:
+        ret top
+    end
+    ret math.Min(top, math.Round(v * _e.scale) / _e.scale)
+end
+
+func _frac(v: f64): bool:
+    ret math.Abs(v - math.Round(v)) > 0.002
+end
+
+func _edge_up(v: f64): int:
+    ret (_frac(v) ? math.Ceil(v) : math.Round(v)) as int
+end
+
+func _edge_down(v: f64): int:
+    ret (_frac(v) ? math.Floor(v) : math.Round(v)) as int
+end
+
+func _rec_moved(o: _Rec, n: _Rec): bool:
+    ret math.Abs(o.sx - n.sx) > 0.0001 or math.Abs(o.sy - n.sy) > 0.0001
+end
+
+func _is_up(node: int, of: int): bool:
+    mut n := _e.dom.nodes[of].parent
+    until n >= 0:
+        if n == node:
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _hits(s: _Shift, x0: f64, y0: f64, x1: f64, y1: f64): bool:
+    ret x0 < (s.x1 as f64) and x1 > (s.x0 as f64) and y0 < (s.y1 as f64) and y1 > (s.y0 as f64)
+end
+
+func _corner_in(s: _Shift, node: int): bool:
+    b := _e.boxes[node]
+    r := _radii_of(_geo(_e.cs.Ref(node), _e.us[node].font, b.w, b.h), b)
+    if not _has_radius(r):
+        ret false
+    end
+    q := _rect(b.x, b.y, b.w, b.h)
+    x1 := q.x + q.width
+    y1 := q.y + q.height
+    ret _hits(s, q.x, q.y, q.x + r.top_left_x, q.y + r.top_left_y) or _hits(
+        s, x1 - r.top_right_x, q.y, x1, q.y + r.top_right_y
+    ) or _hits(
+        s, x1 - r.bottom_right_x, y1 - r.bottom_right_y, x1, y1
+    ) or _hits(s, q.x, y1 - r.bottom_left_y, q.x + r.bottom_left_x, y1)
+end
+
+func _flat_behind(s: _Shift): bool:
+    mut n := s.node
+    mut covered := false
+    until n >= 0:
+        st := _e.cs.Ref(n)
+        if _xf_has(n) or _tilted(n) or _eff_opacity(n, _e.cs[n]) < 1.0 or
+            st.blend != style.KW_NORMAL or st.clip_path.Len() > 0:
+            ret false
+        end
+        mut chain := _chain_of(_e.cs[n], _e.us[n].font)
+        plain := chain.IsEmpty()
+        chain.Free()
+        if not plain or _corner_in(s, n):
+            ret false
+        end
+        if not covered:
+            each sh in st.shadow:
+                if sh.inset:
+                    ret false
+                end
+            end
+            each p in st.background:
+                if p.kind != style.PAINT_COLOR:
+                    ret false
+                end
+                if _ucol(p.color, _e.us[n].color).a == 255:
+                    covered = true
+                end
+            end
+            b := _e.boxes[n]
+            g := _geo(_e.cs.Ref(n), _e.us[n].font, b.w, b.h)
+            q := _rect(b.x + g.l, b.y + g.t, b.w - g.l - g.r, b.h - g.t - g.b)
+            if q.x > (s.x0 as f64) + 0.01 or q.y > (s.y0 as f64) + 0.01 or q.x +
+                q.width < (s.x1 as f64) - 0.01 or q.y + q.height < (s.y1 as f64) - 0.01:
+                ret false
+            end
+        end
+        if n != s.node:
+            each k in _e.dom.nodes[n].kids:
+                ri := _e.node_run[k]
+                if ri >= 0 and not _e.runs[ri].control:
+                    f := _e.runs[ri]
+                    e := _run_shadow_ext(f) + 4.0
+                    fw := math.Max(f.w, f.lay.width)
+                    fh := math.Max(f.h, f.lay.height)
+                    t := _rect(f.x - e, f.y - e, fw + 2.0 * e, fh + 2.0 * e)
+                    if _hits(s, t.x, t.y, t.x + t.width, t.y + t.height):
+                        ret false
+                    end
+                end
+            end
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret true
+end
+
+func _find_shift(nrecs &: Vector<_Rec>, at &: Vector<int>, old &: HashMap<int, int>): _Shift:
+    none := _Shift {}
+    if _e.full or _px_on or not _e.has_canvas or _e.popup >= 0 or _sh_valid():
+        ret none
+    end
+    mut s := _Shift {}
+    repeat nrecs.Len() in i:
+        n := nrecs[i]
+        if not old.Has(n.uid) or not _rec_moved(_e.recs[old.Get(n.uid)], n):
+            continue
+        end
+        if s.node >= 0:
+            ret none
+        end
+        o := _e.recs[old.Get(n.uid)]
+        fx := (o.sx - n.sx) * _e.scale
+        fy := (o.sy - n.sy) * _e.scale
+        if _frac(fx) or _frac(fy):
+            ret none
+        end
+        s.node = at[i]
+        s.dx = math.Round(fx) as int
+        s.dy = math.Round(fy) as int
+    end
+    if s.node < 0:
+        ret none
+    end
+    top := _top_dialog()
+    if top >= 0 and top != s.node and not _is_up(top, s.node):
+        ret none
+    end
+    c := _kids_clip(s.node, _e.boxes[s.node])
+    s.x0 = math.MaxI(0, _edge_up(c.clip_x0 * _e.scale))
+    s.y0 = math.MaxI(0, _edge_up(c.clip_y0 * _e.scale))
+    s.x1 = math.MinI(_e.canvas.width, _edge_down(c.clip_x1 * _e.scale))
+    s.y1 = math.MinI(_e.canvas.height, _edge_down(c.clip_y1 * _e.scale))
+    w := s.x1 - s.x0
+    h := s.y1 - s.y0
+    if w <= 0 or h <= 0 or math.AbsI(s.dx) * 2 > w or math.AbsI(s.dy) * 2 > h or
+        not _flat_behind(s):
+        ret none
+    end
+    ret s
+end
+
+func _damage_moved(s: _Shift, x0: int, y0: int, x1: int, y1: int):
+    a := math.MaxI(x0, s.x0)
+    b := math.MaxI(y0, s.y0)
+    c := math.MinI(x1, s.x1)
+    d := math.MinI(y1, s.y1)
+    if c > a and d > b:
+        _damage_rect(
+            math.MaxI(a + s.dx, s.x0),
+            math.MaxI(b + s.dy, s.y0),
+            math.MinI(c + s.dx, s.x1),
+            math.MinI(d + s.dy, s.y1)
+        )
+    end
+end
+
+func _shift_pixels(s: _Shift):
+    late := _e.damage
+    repeat late.Count() in i:
+        r := late.At(i)
+        _damage_moved(s, r.x, r.y, r.x + r.width, r.y + r.height)
+    end
+    view := paint.IntRect {
+        x = s.x0,
+        y = s.y0,
+        width = s.x1 - s.x0,
+        height = s.y1 - s.y0
+    }
+    _e.canvas.MovePixels(view, s.dx, s.dy)
+    _e.shown.Add(view)
+    _e.shifts++
+    if s.dy < 0:
+        _damage_rect(s.x0, s.y1 + s.dy, s.x1, s.y1)
+    else s.dy > 0:
+        _damage_rect(s.x0, s.y0, s.x1, s.y0 + s.dy)
+    end
+    if s.dx < 0:
+        _damage_rect(s.x1 + s.dx, s.y0, s.x1, s.y1)
+    else s.dx > 0:
+        _damage_rect(s.x0, s.y0, s.x0 + s.dx, s.y1)
+    end
+    c := _kids_clip(s.node, _e.boxes[s.node])
+    if _frac(c.clip_y0 * _e.scale):
+        _damage_rect(s.x0, s.y0 - 1, s.x1, s.y0)
+    end
+    if _frac(c.clip_y1 * _e.scale):
+        _damage_rect(s.x0, s.y1, s.x1, s.y1 + 1)
+    end
+    if _frac(c.clip_x0 * _e.scale):
+        _damage_rect(s.x0 - 1, s.y0, s.x0, s.y1)
+    end
+    if _frac(c.clip_x1 * _e.scale):
+        _damage_rect(s.x1, s.y0, s.x1 + 1, s.y1)
+    end
+end
+
+func _damage_old(s: _Shift, o: _Rec):
+    _damage_moved(s, o.x0, o.y0, o.x1, o.y1)
+    if o.x0 < s.x0 - 2 or o.y0 < s.y0 - 2 or o.x1 > s.x1 + 2 or o.y1 > s.y1 + 2:
+        _damage_rect(o.x0, o.y0, o.x1, o.y1)
+    end
+end
+
+func _bar_damage(node: int, sx: f64, sy: f64, s: _Shift):
+    repeat 2 in axis:
+        t := _bar_thumb(node, axis == 0, sx, sy)
+        if t.width > 0.0 and t.height > 0.0:
+            q := _rect(t.x - 1.0, t.y - 1.0, t.width + 2.0, t.height + 2.0)
+            x0 := math.Floor(q.x) as int
+            y0 := math.Floor(q.y) as int
+            x1 := math.Ceil(q.x + q.width) as int
+            y1 := math.Ceil(q.y + q.height) as int
+            _damage_rect(x0, y0, x1, y1)
+            if s.node >= 0:
+                _damage_moved(s, x0, y0, x1, y1)
+            end
+        end
+    end
+end
+
+func _keeps_place(node: int): bool:
+    k := _e.dom.nodes[node].k
+    if k == _K_MEDIA or k == _K_FRAME or _e.dom.nodes[node].kind == "map view":
+        ret true
+    end
+    mut back := _backdrop_chain_of(_e.cs[node], _e.us[node].font)
+    out := not back.IsEmpty()
+    back.Free()
+    ret out
+end
+
+func _diff_shifted(s: _Shift, nrecs &: Vector<_Rec>, at &: Vector<int>, old &: HashMap<int, int>):
+    _shift_pixels(s)
+    mut under := Vector {} as Vector<bool>
+    mut seen := Vector {} as Vector<bool>
+    defer under.Free()
+    defer seen.Free()
+    repeat _e.dom.nodes.Len() in n:
+        p := _e.dom.nodes[n].parent
+        under.Push(p >= 0 and (p == s.node or under[p]))
+    end
+    repeat _e.recs.Len():
+        seen.Push(false)
+    end
+    mx := -(s.dx as f64) / _e.scale
+    my := -(s.dy as f64) / _e.scale
+    repeat nrecs.Len() in i:
+        n := nrecs[i]
+        node := at[i]
+        if not old.Has(n.uid):
+            _damage_rect(n.x0, n.y0, n.x1, n.y1)
+            continue
+        end
+        oi := old.Get(n.uid)
+        seen[oi] = true
+        o := _e.recs[oi]
+        if n.hash == (0 as i64) and o.hash == (0 as i64):
+            continue
+        end
+        same := o.hash == n.hash
+        if under[node]:
+            rode := math.Abs(n.ax - o.ax - mx) < 0.001 and math.Abs(n.ay - o.ay - my) < 0.001
+            if not same or not rode or _keeps_place(node):
+                _damage_old(s, o)
+                _damage_rect(n.x0, n.y0, n.x1, n.y1)
+            end
+            continue
+        end
+        if node == s.node or _is_up(node, s.node):
+            if not same:
+                _damage_rect(o.x0, o.y0, o.x1, o.y1)
+                _damage_rect(n.x0, n.y0, n.x1, n.y1)
+            else node == s.node:
+                _bar_damage(node, o.sx, o.sy, s)
+                _bar_damage(node, n.sx, n.sy, _Shift {})
+            end
+            continue
+        end
+        _damage_moved(s, o.x0, o.y0, o.x1, o.y1)
+        if same and o.x0 == n.x0 and o.y0 == n.y0 and o.x1 == n.x1 and o.y1 == n.y1:
+            _damage_rect(
+                math.MaxI(n.x0, s.x0),
+                math.MaxI(n.y0, s.y0),
+                math.MinI(n.x1, s.x1),
+                math.MinI(n.y1, s.y1)
+            )
+        else:
+            _damage_rect(o.x0, o.y0, o.x1, o.y1)
+            _damage_rect(n.x0, n.y0, n.x1, n.y1)
+        end
+    end
+    repeat _e.recs.Len() in i:
+        if not seen[i]:
+            _damage_old(s, _e.recs[i])
+        end
+    end
+end

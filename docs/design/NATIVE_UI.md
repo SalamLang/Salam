@@ -48,6 +48,9 @@ Tests run headless: `SALAM_WINDOW_BACKEND=headless` with `SALAM_UI_SCRIPT`
 naming a file of steps (`click #id`, `type text`, `key Tab`, `dump`,
 `shot out.png`, `quit`). The `ui` section of `tools/bash/run-tests.sh` builds
 each `tests/<lang>/ui/X.salam` with `--ui=native` and runs it with `X.script`.
+`verify NAME` compares the screen with a full repaint, pixel by pixel, and says
+whether the last frame moved pixels or painted them. `scrollbars overlay` turns
+on the phone scrollbar, `scrollbars classic` the desktop one.
 
 ### Files: choosing, dropping and pasting
 

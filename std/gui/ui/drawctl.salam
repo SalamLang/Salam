@@ -18,13 +18,24 @@ import str
 import gui.paint
 import gui.style
 import gui.typeset
+import gui.window
 
 const _SB_AUTO := 10.0
 const _SB_THIN := 6.0
+const _SB_HOLD := 700.0
+const _SB_FADE := 250.0
+
+mut _sb_over := false
+mut _sb_uid := -1
+mut _sb_at := 0.0
+mut _sb_level := 0
 
 func _sb_thickness(s &: style.Style): f64:
     if s.scrollbar == style.KW_NONE:
         ret 0.0
+    end
+    if _sb_over:
+        ret _SB_THIN
     end
     ret s.scrollbar == style.KW_THIN ? _SB_THIN : _SB_AUTO
 end
@@ -56,7 +67,9 @@ end
 
 func _stroke_round(cv &: paint.Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, c: paint.Color):
     sc := _e.scale
-    _px_draw_border(cv, _rect(x, y, w, h), paint.Uniform(r * sc), paint.SolidBorder(math.Max(1.0, sc), c))
+    _px_draw_border(
+        cv, _rect(x, y, w, h), paint.Uniform(r * sc), paint.SolidBorder(math.Max(1.0, sc), c)
+    )
 end
 
 func _attr_f(node: int, name: str, dflt: f64): f64:
@@ -82,13 +95,9 @@ func _paint_checkbox(cv &: paint.Canvas, node: int, c: _Box, s &: style.Style, u
         p.MoveTo((c.x + c.w * 0.22) * sc, (c.y + c.h * 0.52) * sc)
         p.LineTo((c.x + c.w * 0.42) * sc, (c.y + c.h * 0.72) * sc)
         p.LineTo((c.x + c.w * 0.78) * sc, (c.y + c.h * 0.30) * sc)
-        _px_stroke_path(cv,
-            p,
-            paint.Stroke {
-                width = 1.8 * sc, cap = paint.LineCap.Round, join = paint.LineJoin.Round
-            },
-            white
-        )
+        _px_stroke_path(cv, p, paint.Stroke {
+            width = 1.8 * sc, cap = paint.LineCap.Round, join = paint.LineJoin.Round
+        }, white)
         p.Free()
     else:
         _fill_round(cv, c.x, c.y, c.w, c.h, 2.0, white)
@@ -234,8 +243,11 @@ func _paint_image(cv &: paint.Canvas, node: int, b: _Box, g: _Geo, s &: style.St
         pc := _content_box(node)
         if pc.w > 0.0 and pc.h > 0.0:
             _px_fill_rect(cv, _rect(pc.x, pc.y, pc.w, pc.h), _grey(235))
-            _px_draw_border(cv,
-                _rect(pc.x, pc.y, pc.w, pc.h), paint.Radii {}, paint.SolidBorder(1.0, _grey(170))
+            _px_draw_border(
+                cv,
+                _rect(pc.x, pc.y, pc.w, pc.h),
+                paint.Radii {},
+                paint.SolidBorder(1.0, _grey(170))
             )
         end
         ret
@@ -251,7 +263,9 @@ func _paint_picture(cv &: paint.Canvas, node: int, img: paint.Canvas, r: paint.R
     end
 end
 
-func _paint_fitted(cv &: paint.Canvas, node: int, img: paint.Canvas, b: _Box, g: _Geo, s &: style.Style):
+func _paint_fitted(
+    cv &: paint.Canvas, node: int, img: paint.Canvas, b: _Box, g: _Geo, s &: style.Style
+):
     c := _content_box(node)
     if c.w <= 0.0 or c.h <= 0.0:
         ret
@@ -362,52 +376,145 @@ func _scroll_axis_on(ov: int, extent: f64): bool:
     ret ov == style.KW_AUTO and extent > 0.5
 end
 
+func _bar_axis(node: int, down: bool, mx: f64, my: f64): bool:
+    s := _e.cs.Ref(node)
+    way := down ? s.overflow_y : s.overflow_x
+    room := down ? my : mx
+    page := node == 0 and _sb_over and way == style.KW_VISIBLE
+    if way != style.KW_AUTO and way != style.KW_SCROLL and not page:
+        ret false
+    end
+    if node == 0 or _sb_over:
+        ret room > 0.5
+    end
+    ret _scroll_axis_on(way, room)
+end
+
+func _bar_thumb(node: int, down: bool, sx: f64, sy: f64): paint.Rect:
+    none := paint.Rect {}
+    s := _e.cs.Ref(node)
+    th := _sb_thickness(_e.cs[node])
+    if th <= 0.0 or not _is_scroller(node):
+        ret none
+    end
+    mut mx := 0.0
+    mut my := 0.0
+    _scroll_max(node, mx, my)
+    if not _bar_axis(node, down, mx, my):
+        ret none
+    end
+    both := _bar_axis(node, not down, mx, my)
+    b := _e.boxes[node]
+    pb := _pad_box(_geo(_e.cs.Ref(node), _e.us[node].font, b.w, b.h), b)
+    rtl := s.direction == style.KW_RTL
+    room := (down ? pb.h : pb.w) - (both ? th : 0.0)
+    span := down ? pb.h : pb.w
+    top := down ? my : mx
+    at := down ? sy : sx
+    tl := math.Min(room, math.Max(_sb_over ? 36.0 : 16.0, room * span / math.Max(1.0, top + span)))
+    t := top > 0.0 ? (room - tl) * math.Max(0.0, math.Min(1.0, at / top)) : 0.0
+    long := math.Max(0.0, tl - 2.0)
+    if down:
+        ret paint.RectOf((rtl ? pb.x : pb.x + pb.w - th) + 1.0, pb.y + t + 1.0, th - 2.0, long)
+    end
+    ret paint.RectOf(
+        (rtl and both ? pb.x + th : pb.x) + t + 1.0, pb.y + pb.h - th + 1.0, long, th - 2.0
+    )
+end
+
 func _paint_scrollbars(cv &: paint.Canvas, node: int, b: _Box, g: _Geo, s &: style.Style, u: _Used):
     th := _sb_thickness(s)
     if th <= 0.0 or not _is_scroller(node):
         ret
     end
-    mut mx := 0.0
-    mut my := 0.0
-    _scroll_max(node, mx, my)
-    pb := _pad_box(g, b)
-    ax := node == 0 ? true : _scroll_axis_on(s.overflow_x, mx)
-    ay := node == 0 ? true : _scroll_axis_on(s.overflow_y, my)
-    sx := ax and (node != 0 or mx > 0.5) and
-        (s.overflow_x == style.KW_AUTO or s.overflow_x == style.KW_SCROLL)
-    sy := ay and (node != 0 or my > 0.5) and
-        (s.overflow_y == style.KW_AUTO or s.overflow_y == style.KW_SCROLL)
-    if not sx and not sy:
+    if _sb_over and (_sb_level == 0 or _e.ctl[node].uid != _sb_uid):
         ret
     end
-    c := _e.ctl[node]
-    rtl := _is_rtl(s)
+    fid := _e.fid[node]
     track := _ucol(s.scrollbar_track, u.color)
-    thumb := _ucol(s.scrollbar_thumb, u.color)
-    r := th / 2.0
-    if sy:
-        h := pb.h - (sx ? th : 0.0)
-        x := rtl ? pb.x : pb.x + pb.w - th
-        if track.a > 0:
-            _fill_round(cv, x, pb.y, th, h, 0.0, track)
-        end
-        total := my + pb.h
-        tl := math.Max(16.0, h * pb.h / math.Max(1.0, total))
-        ty := my > 0.0 ? (h - tl) * math.Min(1.0, c.scroll_y / my) : 0.0
-        _fill_round(cv, x + 1.0, pb.y + ty + 1.0, th - 2.0, math.Max(0.0, tl - 2.0), r - 1.0, thumb)
+    mut thumb := _ucol(s.scrollbar_thumb, u.color)
+    if _sb_over:
+        thumb.a = thumb.a * _sb_level / 255
     end
-    if sx:
-        w := pb.w - (sy ? th : 0.0)
-        x0 := rtl and sy ? pb.x + th : pb.x
-        y := pb.y + pb.h - th
-        if track.a > 0:
-            _fill_round(cv, x0, y, w, th, 0.0, track)
+    pb := _pad_box(g, b)
+    repeat 2 in axis:
+        down := axis == 0
+        t := _bar_thumb(node, down, _e.tree.ScrollX(fid), _e.tree.ScrollY(fid))
+        if t.width <= 0.0 and t.height <= 0.0:
+            continue
         end
-        total := mx + pb.w
-        tl := math.Max(16.0, w * pb.w / math.Max(1.0, total))
-        tx := mx > 0.0 ? (w - tl) * math.Min(1.0, c.scroll_x / mx) : 0.0
-        _fill_round(cv, x0 + tx + 1.0, y + 1.0, math.Max(0.0, tl - 2.0), th - 2.0, r - 1.0, thumb)
+        if track.a > 0 and not _sb_over:
+            mut mx := 0.0
+            mut my := 0.0
+            _scroll_max(node, mx, my)
+            cut := _bar_axis(node, not down, mx, my) ? th : 0.0
+            if down:
+                _fill_round(cv, t.x - 1.0, pb.y, th, pb.h - cut, 0.0, track)
+            else:
+                _fill_round(
+                    cv, _is_rtl(s) ? pb.x + cut : pb.x, t.y - 1.0, pb.w - cut, th, 0.0, track
+                )
+            end
+        end
+        _fill_round(cv, t.x, t.y, t.width, t.height, th / 2.0 - 1.0, thumb)
     end
+end
+
+func _sb_node(): int:
+    repeat _e.ctl.Len() in n:
+        if _e.ctl[n].uid == _sb_uid:
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _sb_redraw():
+    n := _sb_node()
+    if n >= 0 and n < _e.boxes.Len() and _e.fid[n] >= 0 and _e.boxes[n].shown:
+        id := _e.fid[n]
+        _bar_damage(n, _e.tree.ScrollX(id), _e.tree.ScrollY(id), _Shift {})
+    end
+end
+
+func _sb_touch(node: int):
+    if not _sb_over:
+        ret
+    end
+    uid := _e.ctl[node].uid
+    if uid != _sb_uid:
+        if _sb_level > 0:
+            _sb_redraw()
+        end
+        _sb_uid = uid
+        _sb_level = 0
+    end
+    _sb_at = window.FrameTime()
+end
+
+func _sb_tick():
+    if not _sb_over or _sb_uid < 0:
+        ret
+    end
+    gone := window.FrameTime() - _sb_at - _SB_HOLD
+    mut level := 255
+    if _tid < 0 and gone > 0.0:
+        level = (255.0 * math.Max(0.0, 1.0 - gone / _SB_FADE)) as int
+    end
+    if level != _sb_level:
+        _sb_level = level
+        _sb_redraw()
+    end
+    if level == 0:
+        _sb_uid = -1
+    end
+end
+
+func _sb_wait(): int:
+    if not _sb_over or _sb_uid < 0:
+        ret -1
+    end
+    ret math.Max(0.0, _sb_at + _SB_HOLD + 1.0 - window.FrameTime()) as int
 end
 
 func _pp_geo(x &: f64, y &: f64, w &: f64, ih &: f64, n &: int):
@@ -457,14 +564,15 @@ func _paint_popup(cv &: paint.Canvas):
     _pp_geo(x, y, w, ih, n)
     sc := _e.scale
     hgt := ih * (n as f64)
-    _px_draw_shadow(cv,
+    _px_draw_shadow(
+        cv,
         _rect(x, y, w, hgt),
         paint.Radii {},
         paint.Shadow { offset_y = 2.0 * sc, blur = 6.0 * sc, color = paint.Color { a = 70 } }
     )
     _px_fill_rect(cv, _rect(x, y, w, hgt), _popup_back(node, _e.us[node].color))
-    _px_draw_border(cv,
-        _rect(x, y, w, hgt), paint.Radii {}, paint.SolidBorder(math.Max(1.0, sc), _grey(118))
+    _px_draw_border(
+        cv, _rect(x, y, w, hgt), paint.Radii {}, paint.SolidBorder(math.Max(1.0, sc), _grey(118))
     )
     mut opts := Vector {} as Vector<int>
     _option_nodes(node, opts)

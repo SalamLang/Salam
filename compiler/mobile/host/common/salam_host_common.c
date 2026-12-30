@@ -188,7 +188,11 @@ static double frame_last;
 static double mono_ms(void)
 {
     struct timespec t;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_UPTIME_RAW, &t);
+#else
     clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
 }
 

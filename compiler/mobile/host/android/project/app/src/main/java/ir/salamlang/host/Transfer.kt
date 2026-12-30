@@ -30,7 +30,8 @@ import java.util.concurrent.Executors
 /* Downloads kept by the system DownloadManager, so they go on while the app is in the
  * background or closed. The system writes into the app's external folder; the file is
  * moved to its place inside the app's own folder the next time the app looks.
- * Uploads are JobScheduler jobs (TransferJob) that send the file themselves. */
+ * Uploads are JobScheduler jobs (TransferJob) that send the file themselves. A resumable
+ * upload speaks tus 1.0 (https://tus.io/protocols/resumable-upload). */
 object Transfer {
     private const val CHANGED = 260
     private const val PREFS = "salam.transfer"
@@ -235,7 +236,7 @@ object Transfer {
         val state = r.optInt("state", FAILED)
         if (finished(state)) return r
         if (r.optBoolean("up")) {
-            if (!sending.containsKey(id) && !pending(jobs(c), r.optInt("job"))) {
+            if (state != PAUSED && !sending.containsKey(id) && !pending(jobs(c), r.optInt("job"))) {
                 r.put("state", FAILED)
                 r.put("error", "the system dropped the upload")
                 save(c, id, r)
@@ -438,6 +439,7 @@ object Transfer {
         method: String,
         wifi: Boolean,
         charging: Boolean,
+        resumable: Boolean,
     ): String {
         val c = context() ?: return ""
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return ""
@@ -463,6 +465,7 @@ object Transfer {
                         .put("title", title.ifEmpty { file.name })
                         .put("wifi", wifi)
                         .put("charging", charging)
+                        .put("res", resumable)
                         .put("state", QUEUED)
                         .put("done", 0L)
                         .put("total", file.length())
@@ -512,7 +515,7 @@ object Transfer {
             if (finished(r.optInt("state"))) return
             r.put("state", state)
             r.put("error", error)
-            r.remove("headers")
+            if (state == DONE || !r.optBoolean("res")) r.remove("headers")
             if (state == DONE) r.put("done", r.optLong("total"))
             save(c, id, r)
         }
@@ -527,19 +530,23 @@ object Transfer {
         val c = s.applicationContext
         if (app == null) app = c
         val id = p.extras.getString("id") ?: return false
+        var run = 0
         val r =
             synchronized(lock) {
                 val r = load(c, id) ?: return false
-                if (finished(r.optInt("state"))) return false
+                val state = r.optInt("state")
+                if (finished(state) || state == PAUSED || r.optInt("job") != p.jobId) return false
                 stopped.remove(id)
+                run = r.optInt("run") + 1
+                r.put("run", run)
                 r.put("state", RUNNING)
-                r.put("done", 0L)
+                if (!r.optBoolean("res")) r.put("done", 0L)
                 save(c, id, r)
                 r
             }
         notify(s, p, r)
         post()
-        uploads.execute { send(s, p, id) }
+        uploads.execute { send(s, p, id, run) }
         return true
     }
 
@@ -548,10 +555,11 @@ object Transfer {
         val id = p.extras.getString("id") ?: return false
         val c = app
         synchronized(lock) {
+            val r = if (c != null) load(c, id) else null
+            if (r != null && r.optInt("job") != p.jobId) return false
             stopped.add(id)
             sending[id]?.disconnect()
-            val r = if (c != null) load(c, id) else null
-            if (c != null && r != null && !finished(r.optInt("state"))) {
+            if (c != null && r != null && !finished(r.optInt("state")) && r.optInt("state") != PAUSED) {
                 r.put("state", WAITING_FOR_NETWORK)
                 save(c, id, r)
             }
@@ -560,10 +568,265 @@ object Transfer {
         return true
     }
 
+    /* Call with lock held. The record of an upload that this run may still change. */
+    private fun current(
+        c: Context,
+        id: String,
+        run: Int,
+    ): JSONObject {
+        val r = load(c, id)
+        if (r == null || r.optInt("state") != RUNNING || r.optInt("run") != run) throw IOException("stopped")
+        return r
+    }
+
+    private fun open(
+        c: Context,
+        id: String,
+        run: Int,
+        url: URL,
+    ): HttpURLConnection {
+        val conn = url.openConnection() as HttpURLConnection
+        synchronized(lock) {
+            if (stopped.contains(id)) throw IOException("stopped")
+            current(c, id, run)
+            sending[id] = conn
+        }
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 30_000
+        conn.readTimeout = 60_000
+        return conn
+    }
+
+    /* Adds the headers of the record, except those in skip. Says whether a Content-Type was among them. */
+    private fun headers(
+        conn: HttpURLConnection,
+        r: JSONObject,
+        skip: (String) -> Boolean,
+    ): Boolean {
+        var typed = false
+        for (h in r.optString("headers").split('\n')) {
+            val at = h.indexOf(':')
+            if (at <= 0) continue
+            val name = h.substring(0, at)
+            if (skip(name.lowercase(java.util.Locale.ROOT))) continue
+            if (name.equals("Content-Type", true)) typed = true
+            conn.setRequestProperty(name, h.substring(at + 1).trim())
+        }
+        return typed
+    }
+
+    private fun drain(conn: HttpURLConnection): Int {
+        val code = conn.responseCode
+        runCatching { (if (code >= 400) conn.errorStream else conn.inputStream)?.use { it.skip(1L shl 20) } }
+        return code
+    }
+
+    /* Writes the file from offset to its end as the request body, keeping the progress. */
+    private fun body(
+        s: JobService,
+        p: JobParameters,
+        id: String,
+        run: Int,
+        conn: HttpURLConnection,
+        file: File,
+        offset: Long,
+    ) {
+        val c = s.applicationContext
+        var sent = offset
+        var shown = 0L
+        conn.outputStream.use { out ->
+            file.inputStream().use { input ->
+                input.channel.position(offset)
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    sent += n
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - shown >= 500) {
+                        shown = now
+                        val cur =
+                            synchronized(lock) {
+                                val cur = current(c, id, run)
+                                cur.put("done", sent)
+                                save(c, id, cur)
+                                cur
+                            }
+                        notify(s, p, cur)
+                        post()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun once(
+        s: JobService,
+        p: JobParameters,
+        id: String,
+        run: Int,
+        r: JSONObject,
+        file: File,
+    ) {
+        val c = s.applicationContext
+        val conn = open(c, id, run, URL(r.optString("url")))
+        conn.requestMethod = r.optString("method", "PUT")
+        conn.doOutput = true
+        conn.setFixedLengthStreamingMode(file.length())
+        val typed = headers(conn, r) { it == "content-length" }
+        if (!typed) conn.setRequestProperty("Content-Type", "application/octet-stream")
+        body(s, p, id, run, conn, file, 0)
+        val code = drain(conn)
+        if (code in 200..299) end(c, id, DONE, "") else end(c, id, FAILED, "the server answered $code")
+    }
+
+    private fun tusHeader(name: String): Boolean =
+        name.startsWith("content-") || name == "tus-resumable" || name == "upload-offset" || name == "upload-length"
+
+    private fun port(url: URL): Int = if (url.port < 0) url.defaultPort else url.port
+
+    private fun sameOrigin(
+        a: URL,
+        b: URL,
+    ): Boolean = a.protocol.equals(b.protocol, true) && a.host.equals(b.host, true) && port(a) == port(b)
+
+    /* The upload address a server gave, or null when it cannot be used. */
+    private fun place(
+        base: URL,
+        ref: String?,
+    ): URL? {
+        if (ref.isNullOrEmpty()) return null
+        val url = runCatching { URL(base, ref) }.getOrNull() ?: return null
+        val scheme = url.protocol.lowercase(java.util.Locale.ROOT)
+        if (url.host.isNullOrEmpty() || (scheme != "https" && scheme != "http")) return null
+        if (scheme == "http" && (base.protocol.equals("https", true) || !cleartext(url.host))) return null
+        return url
+    }
+
+    private fun tus(
+        c: Context,
+        id: String,
+        run: Int,
+        url: URL,
+        r: JSONObject,
+        ownHeaders: Boolean,
+    ): HttpURLConnection {
+        val conn = open(c, id, run, url)
+        conn.setRequestProperty("Tus-Resumable", "1.0.0")
+        if (ownHeaders) headers(conn, r, ::tusHeader)
+        return conn
+    }
+
+    private fun passing(code: Int): Boolean = code == 408 || code == 409 || code == 423 || code == 429 || code >= 500
+
+    private fun keep(
+        c: Context,
+        id: String,
+        run: Int,
+        location: String,
+        stamp: String,
+        offset: Long,
+    ) {
+        synchronized(lock) {
+            val cur = current(c, id, run)
+            if (cur.optString("stamp") != stamp || offset > cur.optLong("confirmed")) cur.put("tries", 0)
+            cur.put("location", location)
+            cur.put("stamp", stamp)
+            cur.put("confirmed", offset)
+            cur.put("done", offset)
+            save(c, id, cur)
+        }
+        post()
+    }
+
+    /* Creates the upload or asks how far it got, then sends the rest. A break leaves it to the
+     * next run of the job, which asks again. */
+    private fun resumable(
+        s: JobService,
+        p: JobParameters,
+        id: String,
+        run: Int,
+        r: JSONObject,
+        file: File,
+    ) {
+        val c = s.applicationContext
+        val target = URL(r.optString("url"))
+        val size = file.length()
+        val stamp = "$size:${file.lastModified()}"
+        var location = if (r.optString("stamp") == stamp) r.optString("location") else ""
+        var restarts = 0
+        while (true) {
+            var offset = 0L
+            if (location.isEmpty()) {
+                val conn = tus(c, id, run, target, r, true)
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(0)
+                conn.setRequestProperty("Upload-Length", size.toString())
+                if (conn.getRequestProperty("Upload-Metadata") == null) {
+                    val name = android.util.Base64.encodeToString(file.name.toByteArray(), android.util.Base64.NO_WRAP)
+                    conn.setRequestProperty("Upload-Metadata", "filename $name")
+                }
+                conn.outputStream.close()
+                val code = drain(conn)
+                if (passing(code)) throw IOException("the server answered $code")
+                if (code != 201) return end(c, id, FAILED, "the server answered $code")
+                location = place(target, conn.getHeaderField("Location"))?.toString()
+                    ?: return end(c, id, FAILED, "the server gave no usable upload address")
+                keep(c, id, run, location, stamp, 0)
+            } else {
+                val at = URL(location)
+                val conn = tus(c, id, run, at, r, sameOrigin(target, at))
+                conn.requestMethod = "HEAD"
+                val code = drain(conn)
+                if (passing(code)) throw IOException("the server answered $code")
+                if (code == 403 || code == 404 || code == 410) {
+                    if (++restarts > 3) return end(c, id, FAILED, "the server answered $code")
+                    location = ""
+                    continue
+                }
+                offset = conn.getHeaderField("Upload-Offset")?.toLongOrNull() ?: -1L
+                if ((code != 200 && code != 204) || offset < 0 || offset > size) {
+                    return end(c, id, FAILED, "the server answered $code")
+                }
+                keep(c, id, run, location, stamp, offset)
+            }
+            if (offset >= size) return end(c, id, DONE, "")
+            val at = URL(location)
+            val conn = tus(c, id, run, at, r, sameOrigin(target, at))
+            try {
+                conn.requestMethod = "PATCH"
+            } catch (e: java.net.ProtocolException) {
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("X-HTTP-Method-Override", "PATCH")
+            }
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(size - offset)
+            conn.setRequestProperty("Content-Type", "application/offset+octet-stream")
+            conn.setRequestProperty("Upload-Offset", offset.toString())
+            body(s, p, id, run, conn, file, offset)
+            val code = drain(conn)
+            if (passing(code)) throw IOException("the server answered $code")
+            if (code == 404 || code == 410) {
+                if (++restarts > 3) return end(c, id, FAILED, "the server answered $code")
+                location = ""
+                continue
+            }
+            val now = conn.getHeaderField("Upload-Offset")?.toLongOrNull() ?: -1L
+            if ((code != 200 && code != 204) || now <= offset || now > size) {
+                return end(c, id, FAILED, "the server answered $code")
+            }
+            keep(c, id, run, location, stamp, now)
+            if (now >= size) return end(c, id, DONE, "")
+        }
+    }
+
     private fun send(
         s: JobService,
         p: JobParameters,
         id: String,
+        run: Int,
     ) {
         val c = s.applicationContext
         val r = synchronized(lock) { load(c, id) }
@@ -573,67 +836,17 @@ object Transfer {
             s.jobFinished(p, false)
             return
         }
-        var conn: HttpURLConnection? = null
         try {
-            conn = URL(r.optString("url")).openConnection() as HttpURLConnection
-            synchronized(lock) {
-                if (stopped.contains(id) || load(c, id)?.optInt("state") != RUNNING) throw IOException("stopped")
-                sending[id] = conn
-            }
-            conn.requestMethod = r.optString("method", "PUT")
-            conn.doOutput = true
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 30_000
-            conn.readTimeout = 60_000
-            val size = file.length()
-            conn.setFixedLengthStreamingMode(size)
-            var typed = false
-            for (h in r.optString("headers").split('\n')) {
-                val at = h.indexOf(':')
-                if (at <= 0) continue
-                val name = h.substring(0, at)
-                if (name.equals("Content-Length", true)) continue
-                if (name.equals("Content-Type", true)) typed = true
-                conn.setRequestProperty(name, h.substring(at + 1).trim())
-            }
-            if (!typed) conn.setRequestProperty("Content-Type", "application/octet-stream")
-            var sent = 0L
-            var shown = 0L
-            conn.outputStream.use { out ->
-                file.inputStream().use { input ->
-                    val buf = ByteArray(65536)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        sent += n
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - shown >= 500) {
-                            shown = now
-                            val cur =
-                                synchronized(lock) {
-                                    val cur = load(c, id)
-                                    if (cur == null || cur.optInt("state") != RUNNING) throw IOException("stopped")
-                                    cur.put("done", sent)
-                                    save(c, id, cur)
-                                    cur
-                                }
-                            notify(s, p, cur)
-                            post()
-                        }
-                    }
-                }
-            }
-            val code = conn.responseCode
-            runCatching { (if (code >= 400) conn.errorStream else conn.inputStream)?.use { it.skip(1L shl 20) } }
-            if (code in 200..299) end(c, id, DONE, "") else end(c, id, FAILED, "the server answered $code")
+            if (r.optBoolean("res")) resumable(s, p, id, run, r, file) else once(s, p, id, run, r, file)
             s.jobFinished(p, false)
         } catch (e: Exception) {
             var retry = false
+            var ours = false
             synchronized(lock) {
-                val was = stopped.remove(id)
                 val cur = load(c, id)
-                if (!was && cur != null && cur.optInt("state") == RUNNING) {
+                ours = cur != null && cur.optInt("run") == run && cur.optInt("job") == p.jobId
+                val was = ours && stopped.remove(id)
+                if (!was && ours && cur != null && cur.optInt("state") == RUNNING) {
                     val tries = cur.optInt("tries") + 1
                     cur.put("tries", tries)
                     if (tries < TRIES) {
@@ -643,24 +856,62 @@ object Transfer {
                     } else {
                         cur.put("state", FAILED)
                         cur.put("error", clean("the upload failed: " + (e.message ?: e.javaClass.simpleName)))
-                        cur.remove("headers")
+                        if (!cur.optBoolean("res")) cur.remove("headers")
                     }
                     save(c, id, cur)
                 }
             }
             post()
-            s.jobFinished(p, retry)
+            if (ours) s.jobFinished(p, retry)
         } finally {
-            synchronized(lock) { sending.remove(id) }
-            conn?.disconnect()
+            synchronized(lock) {
+                if (load(c, id)?.optInt("run") == run) sending.remove(id)?.disconnect()
+            }
         }
     }
 
     @JvmStatic
-    fun pause(id: String): Boolean = false
+    fun pause(id: String): Boolean {
+        val c = context() ?: return false
+        synchronized(lock) {
+            val r = load(c, id) ?: return false
+            val state = refresh(c, id, r).optInt("state")
+            if (!r.optBoolean("res") || finished(state) || state == PAUSED) return false
+            r.put("state", PAUSED)
+            r.put("error", "")
+            save(c, id, r)
+            stopUpload(c, r, id)
+        }
+        post()
+        return true
+    }
 
     @JvmStatic
-    fun resume(id: String): Boolean = false
+    fun resume(id: String): Boolean {
+        val c = context() ?: return false
+        synchronized(lock) {
+            val r = load(c, id) ?: return false
+            val state = r.optInt("state")
+            if (!r.optBoolean("res") || (state != PAUSED && state != FAILED)) return false
+            val path = r.optString("path")
+            for ((key, value) in prefs(c).all) {
+                val o = runCatching { JSONObject(value as String) }.getOrNull() ?: continue
+                if (key != id && o.optString("path") == path && !finished(refresh(c, key, o).optInt("state"))) return false
+            }
+            r.put("job", nextJob(c))
+            r.put("state", QUEUED)
+            r.put("error", "")
+            r.put("tries", 0)
+            save(c, id, r)
+            if (!schedule(c, id, r)) {
+                r.put("state", state)
+                save(c, id, r)
+                return false
+            }
+        }
+        post()
+        return true
+    }
 
     /* Call with lock held. */
     private fun stopUpload(

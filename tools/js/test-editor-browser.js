@@ -261,6 +261,12 @@ server.listen(0, "127.0.0.1", async () => {
       (await page.textContent("#output")).indexOf("line 2") >= 0,
       await page.textContent("#output"),
     );
+    const metrics = await page.textContent("#metrics");
+    check(
+      "a run shows parse time, execution time and Wasm memory",
+      /Parse .+ · Execution .+ · Wasm memory \d+ MB/.test(metrics),
+      metrics,
+    );
     await page.click('#mode-seg [data-value="layout"]');
     await page.waitForFunction(
       () => /ok|err/.test(document.querySelector("#status").className),

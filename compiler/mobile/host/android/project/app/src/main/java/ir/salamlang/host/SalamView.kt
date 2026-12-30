@@ -53,11 +53,11 @@ class SalamView(context: Context) : SurfaceView(context) {
     private fun autofillState() {
         if (Build.VERSION.SDK_INT < 26) return
         val on = context.getSystemService(AutofillManager::class.java)?.isEnabled == true
+        Host.nativeAutofillOn(on)
         if (!on) {
             Host.autofill = ""
             autofillFields("")
         }
-        Host.nativeAutofillOn(on)
     }
 
     override fun onDetachedFromWindow() {

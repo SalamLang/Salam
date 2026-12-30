@@ -1,5 +1,8 @@
 /* transfer: background downloads with a background URLSession, so iOS goes on with them while
- * the app is suspended or closed, and wakes the app when they end. See docs/design/DEVICE_APIS.md. */
+ * the app is suspended or closed, and wakes the app when they end. See docs/design/DEVICE_APIS.md.
+ * A resumable upload speaks tus 1.0 (https://tus.io/protocols/resumable-upload). Each of its steps
+ * is a task of the background session: "create" posts an empty body, "ask" is a HEAD for the
+ * offset, "send" uploads the rest of the file. */
 
 #include "salam_host_ios.h"
 
@@ -7,6 +10,7 @@
 
 #define TRANSFER_CHANGED 260
 #define TRANSFER_MAX 100
+#define TRANSFER_TRIES 5
 
 enum {
     TRANSFER_QUEUED = 1,
@@ -111,6 +115,11 @@ static int transfer_closed(int state)
     return state == TRANSFER_DONE || state == TRANSFER_CANCELLED;
 }
 
+static NSString *transfer_slice_file(NSString *tid)
+{
+    return [transfer_store_dir() stringByAppendingPathComponent:[tid stringByAppendingString:@".slice"]];
+}
+
 static void transfer_set(NSMutableDictionary *r, int state, NSString *error)
 {
     r[@"state"] = @(state);
@@ -121,6 +130,7 @@ static void transfer_set(NSMutableDictionary *r, int state, NSString *error)
 }
 
 static NSURLSession *transfer_get_session(void);
+static void transfer_tus_go(NSString *tid, double delay);
 
 /* Only the downloads saved by an earlier launch are checked: a download started now is not in the answer yet. */
 static void transfer_check_tasks(NSArray<NSString *> *earlier)
@@ -133,11 +143,16 @@ static void transfer_check_tasks(NSArray<NSString *> *earlier)
             }
         }
         int changed = 0;
+        NSMutableArray<NSString *> *again = [NSMutableArray array];
         @synchronized(transfer_lock) {
             for (NSString *tid in earlier) {
                 NSMutableDictionary *r = transfer_records[tid];
                 int state = [r[@"state"] intValue];
                 if (r != nil && !transfer_finished(state) && state != TRANSFER_PAUSED && ![alive containsObject:tid]) {
+                    if ([r[@"res"] boolValue]) {
+                        [again addObject:tid];
+                        continue;
+                    }
                     transfer_set(r, TRANSFER_FAILED, @"the system stopped the download");
                     changed = 1;
                 }
@@ -148,6 +163,9 @@ static void transfer_check_tasks(NSArray<NSString *> *earlier)
         }
         if (changed) {
             transfer_post(1);
+        }
+        for (NSString *tid in again) {
+            transfer_tus_go(tid, 0);
         }
     }];
 }
@@ -210,6 +228,255 @@ static NSMutableURLRequest *transfer_request(NSDictionary *r)
         }
     }
     return q;
+}
+
+static NSString *transfer_stamp(NSString *file)
+{
+    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:file error:nil];
+    return [NSString stringWithFormat:@"%llu:%.0f", a.fileSize, a.fileModificationDate.timeIntervalSince1970 * 1000];
+}
+
+static long long transfer_port(NSURL *u)
+{
+    if (u.port != nil) {
+        return u.port.longLongValue;
+    }
+    return [u.scheme.lowercaseString isEqualToString:@"https"] ? 443 : 80;
+}
+
+static BOOL transfer_same_origin(NSURL *a, NSURL *b)
+{
+    return a.scheme != nil && b.host != nil && [a.scheme caseInsensitiveCompare:b.scheme] == NSOrderedSame &&
+           [a.host caseInsensitiveCompare:b.host] == NSOrderedSame && transfer_port(a) == transfer_port(b);
+}
+
+/* The user's headers go to the server they named, not to another one an upload address points at. */
+static NSMutableURLRequest *transfer_tus_request(NSDictionary *r, NSString *method, NSURL *url)
+{
+    NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:url];
+    q.HTTPMethod = method;
+    if (transfer_same_origin([NSURL URLWithString:r[@"url"]], url)) {
+        for (NSString *line in [r[@"headers"] componentsSeparatedByString:@"\n"]) {
+            NSRange at = [line rangeOfString:@":"];
+            if (at.location == NSNotFound || at.location == 0) {
+                continue;
+            }
+            NSString *name = [line substringToIndex:at.location];
+            NSString *low = name.lowercaseString;
+            if ([low hasPrefix:@"content-"] || [low isEqualToString:@"tus-resumable"] ||
+                [low isEqualToString:@"upload-offset"] || [low isEqualToString:@"upload-length"]) {
+                continue;
+            }
+            [q setValue:[[line substringFromIndex:at.location + 1]
+                            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
+                forHTTPHeaderField:name];
+        }
+    }
+    [q setValue:@"1.0.0" forHTTPHeaderField:@"Tus-Resumable"];
+    if ([r[@"wifi"] boolValue]) {
+        q.allowsCellularAccess = NO;
+        if (@available(iOS 13.0, *)) {
+            q.allowsExpensiveNetworkAccess = NO;
+            q.allowsConstrainedNetworkAccess = NO;
+        }
+    }
+    return q;
+}
+
+/* A background upload reads a whole file, so the rest of a broken one is copied out first. */
+static NSURL *transfer_slice(NSString *tid, NSString *file, unsigned long long offset)
+{
+    if (offset == 0) {
+        return [NSURL fileURLWithPath:file];
+    }
+    NSString *slice = transfer_slice_file(tid);
+    FILE *in = fopen(file.fileSystemRepresentation, "rb");
+    FILE *out = fopen(slice.fileSystemRepresentation, "wb");
+    BOOL good = in != NULL && out != NULL && fseeko(in, (off_t)offset, SEEK_SET) == 0;
+    NSMutableData *chunk = [NSMutableData dataWithLength:65536];
+    size_t got = 0;
+    while (good && (got = fread(chunk.mutableBytes, 1, chunk.length, in)) > 0) {
+        good = fwrite(chunk.bytes, 1, got, out) == got;
+    }
+    good = good && !ferror(in);
+    if (in != NULL) {
+        fclose(in);
+    }
+    if (out != NULL && fclose(out) != 0) {
+        good = NO;
+    }
+    return good ? [NSURL fileURLWithPath:slice] : nil;
+}
+
+/* Starts the next step of a resumable upload. r[@"send"] holds the offset when the server has just
+ * named it; without one the step is a question, or a new upload when there is no address. */
+static void transfer_tus_go(NSString *tid, double delay)
+{
+    NSDictionary *seen = nil;
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_finished(state) || state == TRANSFER_PAUSED) {
+            return;
+        }
+        r[@"turn"] = @([r[@"turn"] intValue] + 1);
+        r[@"task"] = @0;
+        seen = [r copy];
+    }
+    NSString *file = transfer_target(seen[@"path"]);
+    BOOL dir = NO;
+    BOOL there = file != nil && [NSFileManager.defaultManager fileExistsAtPath:file isDirectory:&dir] && !dir;
+    NSString *stamp = there ? transfer_stamp(file) : @"";
+    NSString *location = [stamp isEqualToString:seen[@"stamp"]] ? seen[@"location"] : nil;
+    unsigned long long size = there ? [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil] fileSize] : 0;
+    NSNumber *send = location != nil ? seen[@"send"] : nil;
+    NSString *stage = location == nil ? @"create" : (send != nil ? @"send" : @"ask");
+    NSURL *body = nil;
+    if (there && send != nil) {
+        body = transfer_slice(tid, file, send.unsignedLongLongValue);
+    } else if (there && location == nil) {
+        NSString *empty = [transfer_store_dir() stringByAppendingPathComponent:@"empty"];
+        [NSData.data writeToFile:empty atomically:YES];
+        body = [NSURL fileURLWithPath:empty];
+    }
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || ![r[@"turn"] isEqual:seen[@"turn"]] || transfer_finished(state) || state == TRANSFER_PAUSED) {
+            return;
+        }
+        NSURLSessionTask *t = nil;
+        if (there && [stage isEqualToString:@"create"]) {
+            NSMutableURLRequest *q = transfer_tus_request(r, @"POST", [NSURL URLWithString:r[@"url"]]);
+            [q setValue:[NSString stringWithFormat:@"%llu", size] forHTTPHeaderField:@"Upload-Length"];
+            if ([q valueForHTTPHeaderField:@"Upload-Metadata"] == nil) {
+                NSString *name = [[file.lastPathComponent dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+                [q setValue:[@"filename " stringByAppendingString:name] forHTTPHeaderField:@"Upload-Metadata"];
+            }
+            [r removeObjectForKey:@"location"];
+            t = [transfer_session uploadTaskWithRequest:q fromFile:body];
+        } else if (there && [stage isEqualToString:@"ask"]) {
+            t = [transfer_session downloadTaskWithRequest:transfer_tus_request(r, @"HEAD", [NSURL URLWithString:location])];
+        } else if (there && body != nil) {
+            NSMutableURLRequest *q = transfer_tus_request(r, @"PATCH", [NSURL URLWithString:location]);
+            [q setValue:@"application/offset+octet-stream" forHTTPHeaderField:@"Content-Type"];
+            [q setValue:send.stringValue forHTTPHeaderField:@"Upload-Offset"];
+            t = [transfer_session uploadTaskWithRequest:q fromFile:body];
+        }
+        if (t == nil) {
+            transfer_set(r, TRANSFER_FAILED, @"the file to upload could not be read");
+        } else {
+            r[@"stage"] = stage;
+            r[@"stamp"] = stamp;
+            r[@"total"] = @(size);
+            r[@"base"] = send != nil ? send : @0;
+            [r removeObjectForKey:@"send"];
+            t.taskDescription = tid;
+            r[@"task"] = @(t.taskIdentifier);
+            if (delay > 0) {
+                if (@available(iOS 11.0, *)) {
+                    t.earliestBeginDate = [NSDate dateWithTimeIntervalSinceNow:delay];
+                }
+            }
+            [t resume];
+        }
+        transfer_save();
+    }
+    transfer_post(1);
+}
+
+/* Reads the answer to a step and decides what comes next. */
+static void transfer_tus_done(NSString *tid, NSURLSessionTask *task, NSError *error)
+{
+    double delay = 0;
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED ||
+            [r[@"task"] unsignedIntegerValue] != task.taskIdentifier) {
+            return;
+        }
+        r[@"task"] = @0;
+        NSHTTPURLResponse *answer =
+            [task.response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)task.response : nil;
+        NSInteger code = error == nil ? answer.statusCode : 0;
+        NSString *stage = r[@"stage"];
+        long long size = [r[@"total"] longLongValue];
+        NSString *told = nil;
+        NSString *place = nil;
+        for (NSString *name in answer.allHeaderFields) {
+            if ([name caseInsensitiveCompare:@"Upload-Offset"] == NSOrderedSame) {
+                told = answer.allHeaderFields[name];
+            } else if ([name caseInsensitiveCompare:@"Location"] == NSOrderedSame) {
+                place = answer.allHeaderFields[name];
+            }
+        }
+        long long offset = told != nil ? told.longLongValue : -1;
+        BOOL ok = code == 200 || code == 204;
+        BOOL passing = code == 0 || code == 408 || code == 409 || code == 423 || code == 429 || code >= 500;
+        BOOL gone = code == 404 || code == 410 || (code == 403 && [stage isEqualToString:@"ask"]);
+        BOOL done = NO;
+        BOOL failed = NO;
+        NSString *why = error != nil ? error.localizedDescription
+                                     : [NSString stringWithFormat:@"the server answered %ld", (long)code];
+        if ([stage isEqualToString:@"create"] && code == 201) {
+            NSURL *base = [NSURL URLWithString:r[@"url"]];
+            NSURL *url = place != nil ? [NSURL URLWithString:place relativeToURL:base].absoluteURL : nil;
+            NSString *scheme = url.scheme.lowercaseString;
+            BOOL usable = url.host.length > 0 && ([scheme isEqualToString:@"https"] ||
+                          ([scheme isEqualToString:@"http"] && [base.scheme.lowercaseString isEqualToString:@"http"]));
+            if (usable) {
+                r[@"location"] = url.absoluteString;
+                r[@"confirmed"] = @0;
+                r[@"done"] = @0;
+                done = size == 0;
+                if (!done) {
+                    r[@"send"] = @0;
+                }
+            } else {
+                failed = YES;
+                why = @"the server gave no usable upload address";
+            }
+        } else if (![stage isEqualToString:@"create"] && ok && offset >= 0 && offset <= size &&
+                   ([stage isEqualToString:@"ask"] || offset > [r[@"base"] longLongValue])) {
+            if (offset > [r[@"confirmed"] longLongValue]) {
+                r[@"tries"] = @0;
+                r[@"confirmed"] = @(offset);
+            }
+            r[@"done"] = @(offset);
+            done = offset >= size;
+            if (!done) {
+                r[@"send"] = @(offset);
+            }
+        } else if (![stage isEqualToString:@"create"] && gone) {
+            r[@"restarts"] = @([r[@"restarts"] intValue] + 1);
+            failed = [r[@"restarts"] intValue] > 3;
+            [r removeObjectForKey:@"location"];
+        } else if (passing) {
+            r[@"tries"] = @([r[@"tries"] intValue] + 1);
+            failed = [r[@"tries"] intValue] >= TRANSFER_TRIES;
+            delay = 5 * [r[@"tries"] intValue];
+        } else {
+            failed = YES;
+        }
+        if (done) {
+            transfer_set(r, TRANSFER_DONE, nil);
+            r[@"done"] = @(size);
+        } else if (failed) {
+            transfer_set(r, TRANSFER_FAILED, why);
+        }
+        if (done || failed) {
+            [NSFileManager.defaultManager removeItemAtPath:transfer_slice_file(tid) error:nil];
+        }
+        transfer_save();
+        if (done || failed) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                transfer_post(1);
+            });
+            return;
+        }
+    }
+    transfer_tus_go(tid, delay);
 }
 
 /* An upload starts again from the first byte; a download goes on from its resume data when there is some. */
@@ -292,7 +559,7 @@ static NSString *transfer_string(const char *s)
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = task.taskDescription != nil ? transfer_records[task.taskDescription] : nil;
         int state = [r[@"state"] intValue];
-        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
+        if (r == nil || [r[@"up"] boolValue] || transfer_closed(state) || state == TRANSFER_PAUSED) {
             return;
         }
         first = state != TRANSFER_RUNNING;
@@ -319,10 +586,18 @@ static NSString *transfer_string(const char *s)
         if (r == nil || transfer_closed(state)) {
             return;
         }
+        long long base = 0;
+        if ([r[@"res"] boolValue]) {
+            if (![r[@"stage"] isEqualToString:@"send"] || state == TRANSFER_PAUSED ||
+                [r[@"task"] unsignedIntegerValue] != task.taskIdentifier) {
+                return;
+            }
+            base = [r[@"base"] longLongValue];
+        }
         first = state != TRANSFER_RUNNING;
         r[@"state"] = @(TRANSFER_RUNNING);
-        r[@"done"] = @(sent);
-        if (expected > 0) {
+        r[@"done"] = @(base + sent);
+        if (expected > 0 && ![r[@"res"] boolValue]) {
             r[@"total"] = @(expected);
         }
         if (first) {
@@ -355,7 +630,7 @@ static NSString *transfer_string(const char *s)
     NSFileManager *fm = NSFileManager.defaultManager;
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = tid != nil ? transfer_records[tid] : nil;
-        if (r == nil || transfer_closed([r[@"state"] intValue])) {
+        if (r == nil || [r[@"up"] boolValue] || transfer_closed([r[@"state"] intValue])) {
             return;
         }
         NSInteger code = [task.response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)task.response).statusCode
@@ -390,6 +665,14 @@ static NSString *transfer_string(const char *s)
 {
     NSString *tid = task.taskDescription;
     if (tid == nil) {
+        return;
+    }
+    BOOL resumable = NO;
+    @synchronized(transfer_lock) {
+        resumable = [transfer_records[tid][@"res"] boolValue];
+    }
+    if (resumable) {
+        transfer_tus_done(tid, task, error);
         return;
     }
     @synchronized(transfer_lock) {
@@ -513,7 +796,7 @@ const char *salam_host_transfer_download(const char *url, const char *path, cons
 
 /* Sends the file at path, inside the app's own folder, as the body of a PUT or POST. */
 const char *salam_host_transfer_upload(const char *path, const char *url, const char *headers, const char *title,
-                                       const char *method, int wifi, int charging)
+                                       const char *method, int wifi, int charging, int resumable)
 {
     static char *copy;
     (void)title;
@@ -526,7 +809,8 @@ const char *salam_host_transfer_upload(const char *path, const char *url, const 
     NSString *scheme = link.scheme.lowercaseString;
     NSString *file = transfer_target(p);
     if (link == nil || link.host.length == 0 || !([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) ||
-        file == nil || !([m isEqualToString:@"PUT"] || [m isEqualToString:@"POST"])) {
+        file == nil || ![NSFileManager.defaultManager fileExistsAtPath:file] ||
+        !([m isEqualToString:@"PUT"] || [m isEqualToString:@"POST"])) {
         return transfer_keep(@"", &copy);
     }
     long long size = [[NSFileManager.defaultManager attributesOfItemAtPath:file error:nil] fileSize];
@@ -538,6 +822,7 @@ const char *salam_host_transfer_upload(const char *path, const char *url, const 
         @"method" : m,
         @"wifi" : @(wifi != 0),
         @"up" : @YES,
+        @"res" : @(resumable != 0),
         @"state" : @(TRANSFER_QUEUED),
         @"done" : @0,
         @"total" : @(size),
@@ -553,19 +838,22 @@ const char *salam_host_transfer_upload(const char *path, const char *url, const 
                 return transfer_keep(@"", &copy);
             }
         }
-        NSURLSessionTask *t = transfer_task(tid, r);
-        if (t == nil) {
+        NSURLSessionTask *t = resumable != 0 ? nil : transfer_task(tid, r);
+        if (t == nil && resumable == 0) {
             return transfer_keep(@"", &copy);
         }
         transfer_records[tid] = r;
         transfer_save();
         [t resume];
     }
+    if (resumable != 0) {
+        transfer_tus_go(tid, 0);
+    }
     transfer_post(1);
     return transfer_keep(tid, &copy);
 }
 
-/* Only a download can pause: an upload has no resume data. */
+/* A download can pause, and so can a resumable upload. */
 int salam_host_transfer_pause(const char *id)
 {
     transfer_get_session();
@@ -573,9 +861,12 @@ int salam_host_transfer_pause(const char *id)
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = transfer_records[tid];
         int state = [r[@"state"] intValue];
-        if (r == nil || [r[@"up"] boolValue] || transfer_finished(state) || state == TRANSFER_PAUSED) {
+        if (r == nil || ([r[@"up"] boolValue] && ![r[@"res"] boolValue]) || transfer_finished(state) ||
+            state == TRANSFER_PAUSED) {
             return 0;
         }
+        r[@"task"] = @0;
+        [r removeObjectForKey:@"send"];
         transfer_set(r, TRANSFER_PAUSED, nil);
         transfer_save();
     }
@@ -602,19 +893,28 @@ int salam_host_transfer_resume(const char *id)
 {
     transfer_get_session();
     NSString *tid = transfer_string(id);
+    int resumable = 0;
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = transfer_records[tid];
         int state = [r[@"state"] intValue];
         if (r == nil || (state != TRANSFER_PAUSED && state != TRANSFER_FAILED)) {
             return 0;
         }
-        NSURLSessionTask *t = transfer_task(tid, r);
-        if (t == nil) {
+        if ([r[@"res"] boolValue]) {
+            r[@"tries"] = @0;
+            r[@"restarts"] = @0;
+            resumable = 1;
+        }
+        NSURLSessionTask *t = resumable ? nil : transfer_task(tid, r);
+        if (t == nil && !resumable) {
             return 0;
         }
         transfer_set(r, TRANSFER_QUEUED, nil);
         transfer_save();
         [t resume];
+    }
+    if (resumable) {
+        transfer_tus_go(tid, 0);
     }
     transfer_post(1);
     return 1;
@@ -626,6 +926,7 @@ static void transfer_drop(NSString *tid, NSDictionary *r)
         [t cancel];
     });
     [NSFileManager.defaultManager removeItemAtPath:transfer_resume_file(tid) error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:transfer_slice_file(tid) error:nil];
     NSString *file = transfer_target(r[@"path"]);
     if (file != nil) {
         [NSFileManager.defaultManager removeItemAtPath:transfer_staging(file, tid) error:nil];
@@ -723,8 +1024,9 @@ const char *salam_host_transfer_download(const char *url, const char *path, cons
 }
 
 const char *salam_host_transfer_upload(const char *path, const char *url, const char *headers, const char *title,
-                                       const char *method, int wifi, int charging)
+                                       const char *method, int wifi, int charging, int resumable)
 {
+    (void)resumable;
     (void)path;
     (void)url;
     (void)headers;

@@ -9,6 +9,7 @@
 #define BLE_US @"\x1f"
 #define BLE_RS @"\x1e"
 #define BLE_CONNECT_SECONDS 30
+#define BLE_QUEUE_MAX 64
 
 @interface SalamBleLink : NSObject
 @property(nonatomic, strong) CBPeripheral *peripheral;
@@ -16,6 +17,9 @@
 @property(nonatomic) int state;
 @property(nonatomic) int pending;
 @property(nonatomic) int rssi;
+/* Writes waiting for room, each @[ characteristic, data, op, @(response) ]. */
+@property(nonatomic, strong) NSMutableArray<NSArray *> *queue;
+@property(nonatomic) int stalled;
 @end
 
 @implementation SalamBleLink
@@ -169,6 +173,7 @@ static int ble_answered(NSString *op, NSError *error)
 
 static void ble_fail_ops(SalamBleLink *link)
 {
+    [link.queue removeAllObjects];
     NSString *prefix0 = [NSString stringWithFormat:@"0|%@|", link.key];
     NSString *prefix1 = [NSString stringWithFormat:@"1|%@|", link.key];
     for (NSString *k in ble_ops.allKeys) {
@@ -195,6 +200,43 @@ static CBCharacteristic *ble_find(SalamBleLink *link, NSString *svc, NSString *c
         }
     }
     return nil;
+}
+
+static void ble_send(SalamBleLink *link)
+{
+    NSArray *item = link.queue.firstObject;
+    [link.queue removeObjectAtIndex:0];
+    int response = [item[3] intValue];
+    [link.peripheral writeValue:item[1]
+              forCharacteristic:item[0]
+                           type:response ? CBCharacteristicWriteWithResponse : CBCharacteristicWriteWithoutResponse];
+    if (!response) {
+        ble_answered(item[2], nil);
+        ble_post(143);
+    }
+}
+
+/* iOS drops a write without a response that is given while it has no room for it. */
+static void ble_drain(SalamBleLink *link)
+{
+    while (link.state == 2 && link.queue.count > 0) {
+        NSArray *head = link.queue.firstObject;
+        if (![head[3] intValue] && !link.peripheral.canSendWriteWithoutResponse) {
+            if (!link.stalled) {
+                link.stalled = 1;
+                /* Some iOS versions never call back before the first write, so do not wait forever. */
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    link.stalled = 0;
+                    if (link.state == 2 && link.queue.firstObject == head) {
+                        ble_send(link);
+                    }
+                    ble_drain(link);
+                });
+            }
+            return;
+        }
+        ble_send(link);
+    }
 }
 
 static void ble_ready(SalamBleLink *link)
@@ -305,6 +347,14 @@ static void ble_radio_changed(void)
 @end
 
 @implementation SalamBlePeripheral
+
+- (void)peripheralIsReadyToSendWriteWithoutResponse:(CBPeripheral *)peripheral
+{
+    SalamBleLink *link = ble_link_of(peripheral);
+    if (link != nil) {
+        ble_drain(link);
+    }
+}
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error
 {
@@ -419,13 +469,26 @@ int salam_host_ble_supported(void)
 int salam_host_ble_scan(const char *filter, int seconds)
 {
 #if SALAM_HOST_BLUETOOTH
+    /* "#company:hex" asks for manufacturer data, "|uuid|uuid|" for services. */
+    if (filter != NULL && filter[0] == '#') {
+        const char *colon = strchr(filter, ':');
+        NSData *prefix = colon != NULL ? ble_bytes(colon + 1) : nil;
+        if (prefix == nil) {
+            return 0;
+        }
+        int company = atoi(filter + 1);
+        unsigned char id[2] = {(unsigned char)(company & 0xff), (unsigned char)((company >> 8) & 0xff)};
+        NSMutableData *maker = [NSMutableData dataWithBytes:id length:2];
+        [maker appendData:prefix];
+        return bt_start(seconds, nil, maker);
+    }
     NSMutableArray<CBUUID *> *services = [NSMutableArray new];
     for (NSString *part in [ble_str(filter) componentsSeparatedByString:@"|"]) {
         if (part.length > 0) {
             [services addObject:[CBUUID UUIDWithString:part]];
         }
     }
-    return services.count > 0 ? bt_start(seconds, services) : 0;
+    return services.count > 0 ? bt_start(seconds, services, nil) : 0;
 #else
     (void)filter;
     (void)seconds;
@@ -451,6 +514,7 @@ int salam_host_ble_connect(const char *id)
         SalamBleLink *link = [SalamBleLink new];
         link.key = key;
         link.state = 1;
+        link.queue = [NSMutableArray new];
         ble_links[key] = link;
         ble_start(link, 0);
         r = link.state == 1 ? 1 : 0;
@@ -574,19 +638,12 @@ int salam_host_ble_write(const char *id, const char *service, const char *charac
     run_main_sync(^{
         SalamBleLink *link = ble_links[key];
         CBCharacteristic *c = ble_find(link, svc, chr);
-        if (c == nil) {
+        if (c == nil || link.queue.count >= BLE_QUEUE_MAX) {
             return;
         }
-        if (response) {
-            ble_asked(op);
-            [link.peripheral writeValue:data forCharacteristic:c type:CBCharacteristicWriteWithResponse];
-        } else {
-            [link.peripheral writeValue:data forCharacteristic:c type:CBCharacteristicWriteWithoutResponse];
-            if (ble_waiting[op].intValue == 0) {
-                ble_ops[op] = @2;
-            }
-            ble_post(143);
-        }
+        ble_asked(op);
+        [link.queue addObject:@[ c, data, op, @(response ? 1 : 0) ]];
+        ble_drain(link);
         r = 1;
     });
 #else

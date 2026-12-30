@@ -97,7 +97,7 @@ salam build --platform=web main.salam --output=index.html
 | bluetooth     | Scanning opens the browser's device chooser. Needs Web Bluetooth (Chrome, Edge).                                 |
 | nfc           | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore      | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
-| transfer      | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
+| transfer      | Needs an installable build (`pwa = true`) in a Chromium browser; otherwise it says it is not supported.          |
 | login         | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
 | vault         | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts      | Does not build. A page cannot read the contact list.                                                             |

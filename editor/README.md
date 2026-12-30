@@ -110,7 +110,17 @@ and column of the first error, the compiler's message and its fix text. Click
 it to select the failing name in the editor; the line number in the gutter is
 marked red until the next run. The status line ends with the time of the last
 run in milliseconds, measured around the whole call into the compiler (it
-includes the worker round trip, and compile and run are not told apart).
+includes the worker round trip).
+
+The recent runs panel keeps the last 20 run times and draws one bar each,
+taller for slower, in reading order with the newest marked. Failed runs are
+red and striped. Pointing at a bar, tapping it or reaching it with the arrow
+keys shows its time; the minimum, average and maximum sit next to the latest
+one. Under the chart, a line shows the time to lex and parse the open file,
+the time the interpreter spent running the program (console programs only)
+and the current size of the WebAssembly heap, which covers the compiler and
+the program; it usually grows between runs and is reset when it gets too
+large.
 
 ## ↩️ Undo and redo
 
@@ -196,7 +206,7 @@ The **Share** button above the editor makes such a link from the current program
 
 **Program input.** The box under the output feeds the program's `input` calls, one line each; the text is sent to the interpreter before the run (`salam_web_set_stdin`), so it is not a live stream: a program cannot wait for you to type while it runs. An empty box answers every `input` with an empty line. The text is kept in the browser.
 
-**Files.** In app mode the tab bar next to the editor adds files (`util.salam`) beside `main.salam`; `include util "util.salam"` finds them because the files are written into the Wasm file system before each run (`tools/js/test-editor-files.js`). At most 8 files, names of letters, digits, `_`, `-`, `.` ending in `.salam`. An error inside another file opens that tab. Share links with more than one file use `#w=` (`snippet.WorkspaceLink`). Picking an example drops the extra files; switching the interface language translates only the open file.
+**Files.** In app mode the tab bar above the editor adds files (`util.salam`) beside `main.salam` with the + button, renames them with the pencil button and deletes them (asking first when the file has code). The name is typed in the tab itself: `.salam` is added when missing, Enter confirms, Escape cancels, and leaving the box keeps a changed, valid name. `main.salam` keeps its name. `include util "util.salam"` finds an added file because the files are written into the Wasm file system before each run (`tools/js/test-editor-files.js`). At most 8 files, names of letters, digits, `_`, `-`, `.` ending in `.salam`. An error inside another file opens that tab. Share links with more than one file use `#w=` (`snippet.WorkspaceLink`). Picking an example drops the extra files; switching the interface language translates only the open file.
 
 ## Caching the compiler
 

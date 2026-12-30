@@ -25,7 +25,7 @@ awk 'BEGIN {
 }' >"$work/large.salam"
 
 # shellcheck disable=SC3045
-if (ulimit -v 2000000 2>/dev/null; "$salam" check --ui=native "$work/large.salam" --no-color --log-level=error >"$work/check.log" 2>&1); then
+if (ulimit -v 2000000 && "$salam" check --ui=native "$work/large.salam" --no-color --log-level=error >"$work/check.log" 2>&1); then
     echo "large native page: checked"
 else
     echo "large native page: failed"

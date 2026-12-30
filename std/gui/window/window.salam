@@ -52,6 +52,8 @@ mut _queue_head := 0
 mut _timers := Vector {} as Vector<_Timer>
 mut _timer_next := 1
 mut _manual := false
+mut _frame_at := 0.0
+mut _frame_last := 0.0
 mut _manual_now := 0 as i64
 mut _wake_cell := null as i64*
 mut _last_text := ""
@@ -737,6 +739,9 @@ pub struct Event:
     @en "code"
     @fa "کد فیزیکی"
     pub code: int = 0
+    @en "time"
+    @fa "زمان"
+    pub time: f64 = 0.0
     @en "repeated"
     @fa "تکراری"
     pub repeated: bool = false
@@ -1207,7 +1212,8 @@ func _trail_note(e: Event):
     if e.pointer_kind != PointerKind.Pen or not _pointer_kind_event(e.kind):
         ret
     end
-    if e.kind == EventKind.PointerUp or e.kind == EventKind.PointerLeave or e.hover or _points.Len() == 0:
+    if e.kind == EventKind.PointerUp or e.kind == EventKind.PointerLeave or e.hover or
+        _points.Len() == 0:
         _trail_count = 0
         ret
     end
@@ -1447,8 +1453,8 @@ func _pool_points(e: Event): int:
 end
 
 func _pointer_kind_event(kind: EventKind): bool:
-    ret kind == EventKind.PointerDown or kind == EventKind.PointerMove or kind == EventKind.PointerUp or
-        kind == EventKind.PointerEnter or
+    ret kind == EventKind.PointerDown or kind == EventKind.PointerMove or
+        kind == EventKind.PointerUp or kind == EventKind.PointerEnter or
         kind == EventKind.PointerLeave
 end
 
@@ -1472,8 +1478,7 @@ func _palm_forget(list &: Vector<i64>, key: i64): bool:
 end
 
 func _palm_near(): bool:
-    ret _palm_pen_down or _palm_pen_hover or
-        (_palm_pen_seen and _now() - _palm_pen_at < _palm_wait)
+    ret _palm_pen_down or _palm_pen_hover or (_palm_pen_seen and _now() - _palm_pen_at < _palm_wait)
 end
 
 func _palm_lift():
@@ -1919,10 +1924,53 @@ func _clip_rect(r: Rect, width: int, height: int): Rect:
     }
 end
 
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+    func _w_present_direct(id: int, pixels: void*, width: int, height: int, damage: Vector<Rect>): bool:
+        mut w := _wins.Ref(id)
+        mut x0 := width
+        mut y0 := height
+        mut x1 := 0
+        mut y1 := 0
+        if damage.Len() == 0 or w.buf_w != width or w.buf_h != height:
+            x0 = 0
+            y0 = 0
+            x1 = width
+            y1 = height
+        else:
+            each d in damage:
+                c := _clip_rect(d, width, height)
+                if c.width > 0:
+                    x0 = c.x < x0 ? c.x : x0
+                    y0 = c.y < y0 ? c.y : y0
+                    x1 = c.x + c.width > x1 ? c.x + c.width : x1
+                    y1 = c.y + c.height > y1 ? c.y + c.height : y1
+                end
+            end
+        end
+        w.buf_w = width
+        w.buf_h = height
+        w.presents++
+        w.dmg_n = x1 > x0 ? 1 : 0
+        w.dmg_x = x1 > x0 ? x0 : 0
+        w.dmg_y = x1 > x0 ? y0 : 0
+        w.dmg_w = x1 > x0 ? x1 - x0 : 0
+        w.dmg_h = x1 > x0 ? y1 - y0 : 0
+        if x1 > x0:
+            _ := _nat_present(pixels, width, height, x0, y0, x1 - x0, y1 - y0)
+        end
+        ret true
+    end
+end
+
 func _w_present(id: int, pixels: void*, width: int, height: int, stride: int, damage: Vector<Rect>): bool:
     if not _alive(id) or pixels == null or width <= 0 or height <= 0 or stride < width * 4:
         _error = "window is not open or present arguments are invalid"
         ret false
+    end
+    if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+        if not _wins[id].headless and stride == width * 4:
+            ret _w_present_direct(id, pixels, width, height, damage)
+        end
     end
     mut w := _wins[id]
     mut full := false
@@ -2416,6 +2464,43 @@ end
 @fa "ساعت"
 pub func Clock(): i64:
     ret _now()
+end
+
+@en "FrameTime"
+@fa "زمان فریم"
+pub func FrameTime(): f64:
+    if _manual:
+        ret _manual_now as f64
+    end
+    if _frame_at > 0.0:
+        ret _frame_at
+    end
+    ret (time.MonoNanos() as f64) / 1000000.0
+end
+
+@en "WaitFrame"
+@fa "انتظار فریم"
+pub func WaitFrame():
+    _setup()
+    if _manual:
+        ret
+    end
+    if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+        _frame_at = salam_host_frame_wait()
+        ret
+    end
+    now := (time.MonoNanos() as f64) / 1000000.0
+    left := _frame_last + 1000.0 / 60.0 - now
+    if left >= 1.0 and left < 17.0 and _native_ready and _queue_len() == 0:
+        _nat_pump(left as int)
+    end
+    _frame_last = (time.MonoNanos() as f64) / 1000000.0
+end
+
+@en "EndFrames"
+@fa "پایان فریم ها"
+pub func EndFrames():
+    _frame_at = 0.0
 end
 
 @en "Advance"

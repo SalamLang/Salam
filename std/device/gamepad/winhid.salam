@@ -1,0 +1,646 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package gamepad
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    const _WH_JOYSTICKS := 16
+
+    mut _wh_sony := Vector {} as Vector<_WhSony>
+    mut _wh_sticks := Vector {} as Vector<_WhStick>
+    mut _wh_next := 0 as i64
+    mut _wh_count := 0
+
+    struct _WhPointer:
+        pub v: void* = null
+    end
+
+    struct _WhSony:
+        pub path: str = ""
+        pub key: str = ""
+        pub model: int = 0
+        pub product: int = 0
+        pub wireless: bool = false
+        pub handle: void* = null
+        pub in_len: int = 0
+        pub out_len: int = 0
+        pub reading: u8* = null
+        pub writing: u8* = null
+        pub buffer: u8* = null
+        pub last: u8* = null
+        pub values: f64* = null
+        pub pending: bool = false
+        pub quiet: i64 = 0
+    end
+
+    struct _WhStick:
+        pub id: int = 0
+        pub key: str = ""
+        pub name: str = ""
+        pub vendor: int = 0
+        pub product: int = 0
+        pub buttons: int = 0
+        pub axes: int = 0
+        pub caps: int = 0
+        pub low: Vector<i64> = Vector {}
+        pub high: Vector<i64> = Vector {}
+        pub state: u32* = null
+    end
+
+    func _wh_word(): int:
+        ret size(usize) as int
+    end
+
+    func _wh_event_at(): int:
+        ret _wh_word() * 2 + 8
+    end
+
+    func _wh_proc(library: str, name: str): void*:
+        module := LoadLibraryA(library)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _wh_is_xinput(path: str): bool:
+        ret path.Find("IG_") >= 0 or path.Find("ig_") >= 0
+    end
+
+    func _wh_devices(
+        xinput_ids &: Vector<i64>,
+        paths &: Vector<str>,
+        models &: Vector<int>,
+        products &: Vector<int>
+    ):
+        list := _wh_proc("user32.dll", "GetRawInputDeviceList")
+        info := _wh_proc("user32.dll", "GetRawInputDeviceInfoW")
+        narrow := _wh_proc("kernel32.dll", "WideCharToMultiByte")
+        if list == null or info == null or narrow == null:
+            ret
+        end
+        ask := list as extern stdcall func (void*, u32*, u32) u32
+        about := info as extern stdcall func (void*, u32, void*, u32*) u32
+        convert := narrow as extern stdcall func (u32, u32, void*, i32, void*, i32, void*, void*) i32
+        count := mem.MustAllocateZeroed(8 as u64) as u32*
+        stride := _wh_word() * 2
+        _a := ask(null, count, stride as u32)
+        room := count[0] as int
+        if room > 0 and room < 1024:
+            entries := mem.MustAllocateZeroed((room * stride) as u64)
+            got := ask(entries, count, stride as u32) as int
+            wide := mem.MustAllocateZeroed(2048 as u64)
+            text := mem.MustAllocateZeroed(3072 as u64)
+            details := mem.MustAllocateZeroed(32 as u64) as u32*
+            size := mem.MustAllocateZeroed(8 as u64) as u32*
+            repeat got > room ? 0 : got in i:
+                base := (entries as i64) + ((i * stride) as i64)
+                if ((base + (_wh_word() as i64)) as u32*)[0] != (2 as u32):
+                    continue
+                end
+                device := (base as _WhPointer*)[0].v
+                details[0] = 32 as u32
+                size[0] = 32 as u32
+                about_ok := about(device, 0x2000000b as u32, details as void*, size) as int
+                size[0] = 1023 as u32
+                named := about(device, 0x20000007 as u32, wide, size) as int
+                if about_ok <= 0 or named <= 0:
+                    continue
+                end
+                _n := convert(
+                    65001 as u32, 0 as u32, wide, -1 as i32, text, 3071 as i32, null, null
+                )
+                path := str.Clone(text as str)
+                vendor := details[2] as int
+                product := details[3] as int
+                model := _sony_model(vendor, product)
+                if _wh_is_xinput(path):
+                    xinput_ids.Push(((vendor * 65536) + product) as i64)
+                    mem.Free(path as void*)
+                else model != 0:
+                    paths.Push(path)
+                    models.Push(model)
+                    products.Push(product)
+                else:
+                    mem.Free(path as void*)
+                end
+            end
+            mem.Free(entries)
+            mem.Free(wide)
+            mem.Free(text)
+            mem.Free(details as void*)
+            mem.Free(size as void*)
+        end
+        mem.Free(count as void*)
+    end
+
+    func _wh_sizes(handle: void*, in_len &: int, out_len &: int): bool:
+        parsed := _wh_proc("hid.dll", "HidD_GetPreparsedData")
+        free := _wh_proc("hid.dll", "HidD_FreePreparsedData")
+        caps := _wh_proc("hid.dll", "HidP_GetCaps")
+        if parsed == null or free == null or caps == null:
+            ret false
+        end
+        get := parsed as extern stdcall func (void*, void*) u8
+        release := free as extern stdcall func (void*) u8
+        ask := caps as extern stdcall func (void*, void*) i32
+        cell := mem.MustAllocateZeroed(8 as u64) as _WhPointer*
+        if (get(handle, cell as void*) as int) == 0:
+            mem.Free(cell as void*)
+            ret false
+        end
+        data := cell[0].v
+        mem.Free(cell as void*)
+        table := mem.MustAllocateZeroed(128 as u64) as u16*
+        ok := ask(data, table as void*) == (0x00110000 as i32)
+        in_len = table[2] as int
+        out_len = table[3] as int
+        mem.Free(table as void*)
+        _f := release(data)
+        ret ok and in_len > 0
+    end
+
+    func _wh_open(path: str, model: int, product: int):
+        create := _wh_proc("kernel32.dll", "CreateFileW")
+        widen := _wh_proc("kernel32.dll", "MultiByteToWideChar")
+        event := _wh_proc("kernel32.dll", "CreateEventW")
+        if create == null or widen == null or event == null:
+            ret
+        end
+        convert := widen as extern stdcall func (u32, u32, void*, i32, void*, i32) i32
+        make := create as extern stdcall func (void*, u32, u32, void*, u32, u32, void*) void* signal := event as extern stdcall func (void*, i32, i32, void*) void* wide := mem.MustAllocateZeroed(
+            2048 as u64
+        )
+        _n := convert(65001 as u32, 0 as u32, path as void*, -1 as i32, wide, 1023 as i32)
+        handle := make(
+            wide, 0xc0000000 as u32, 3 as u32, null, 3 as u32, 0x40000000 as u32, null
+        )
+        mem.Free(wide)
+        if (handle as i64) == (-1 as i64) or handle == null:
+            ret
+        end
+        mut in_len := 0
+        mut out_len := 0
+        if not _wh_sizes(handle, in_len, out_len):
+            shut := _wh_proc("kernel32.dll", "CloseHandle")
+            if shut != null:
+                close := shut as extern stdcall func (void*) i32
+                _c := close(handle)
+            end
+            ret
+        end
+        reading := mem.MustAllocateZeroed(32 as u64) as u8*
+        writing := mem.MustAllocateZeroed(32 as u64) as u8*
+        (((reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
+            null, 1 as i32, 0 as i32, null
+        )
+        (((writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
+            null, 1 as i32, 0 as i32, null
+        )
+        lower := str.Lower(path)
+        wireless := lower.Find("{00001124") >= 0
+        mem.Free(lower as void*)
+        _wh_count++
+        _wh_sony.Push(_WhSony {
+            path = str.Clone(path),
+            key = "ps" + str.FromInt(_wh_count),
+            model = model,
+            product = product,
+            wireless = wireless,
+            handle = handle,
+            in_len = in_len,
+            out_len = out_len,
+            reading = reading,
+            writing = writing,
+            buffer = mem.MustAllocateZeroed(in_len as u64) as u8*,
+            last = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as u8*,
+            values = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as f64*
+        })
+    end
+
+    func _wh_close(i: int):
+        pad := _wh_sony[i]
+        close := _wh_proc("kernel32.dll", "CloseHandle")
+        cancel := _wh_proc("kernel32.dll", "CancelIo")
+        wait := _wh_proc("kernel32.dll", "GetOverlappedResult")
+        if close != null and cancel != null and wait != null:
+            stop := cancel as extern stdcall func (void*) i32
+            shut := close as extern stdcall func (void*) i32
+            finish := wait as extern stdcall func (void*, void*, u32*, i32) i32
+            _c := stop(pad.handle)
+            if pad.pending:
+                done := mem.MustAllocateZeroed(8 as u64) as u32*
+                _w := finish(pad.handle, pad.reading as void*, done, 1 as i32)
+                mem.Free(done as void*)
+            end
+            _h := shut(pad.handle)
+            _r := shut((((pad.reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
+            _s := shut((((pad.writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
+        end
+        mem.Free(pad.reading as void*)
+        mem.Free(pad.writing as void*)
+        mem.Free(pad.buffer as void*)
+        mem.Free(pad.last as void*)
+        mem.Free(pad.values as void*)
+        mem.Free(pad.path as void*)
+        _wh_sony.RemoveAt(i)
+    end
+
+    func _wh_read(i: int, changed &: bool): bool:
+        read := _wh_proc("kernel32.dll", "ReadFile")
+        result := _wh_proc("kernel32.dll", "GetOverlappedResult")
+        fault := _wh_proc("kernel32.dll", "GetLastError")
+        if read == null or result == null or fault == null:
+            ret false
+        end
+        start := read as extern stdcall func (void*, void*, u32, void*, void*) i32
+        finish := result as extern stdcall func (void*, void*, u32*, i32) i32
+        why := fault as extern stdcall func () u32
+        done := mem.MustAllocateZeroed(8 as u64) as u32*
+        defer mem.Free(done as void*)
+        mut pad := _wh_sony[i]
+        mut left := 64
+        mut alive := true
+        until left > 0:
+            left--
+            if not pad.pending:
+                if start(
+                    pad.handle, pad.buffer as void*, pad.in_len as u32, null, pad.reading as void*
+                ) == (0 as i32) and why() != (997 as u32):
+                    alive = false
+                    break
+                end
+                pad.pending = true
+            end
+            if finish(pad.handle, pad.reading as void*, done, 0 as i32) == (0 as i32):
+                code := why() as int
+                alive = code == 996 or code == 997
+                break
+            end
+            pad.pending = false
+            n := done[0] as int
+            if _shape_sony(pad.model, pad.buffer, n, n >= 64 and not pad.wireless, pad.values):
+                fresh := pad.values as i64*
+                kept := pad.last as i64*
+                repeat _STRIDE in k:
+                    if fresh[k] != kept[k]:
+                        kept[k] = fresh[k]
+                        changed = true
+                    end
+                end
+            end
+        end
+        _wh_sony.Set(i, pad)
+        ret alive
+    end
+
+    func _wh_caps_at(raw: u8*, offset: int): int:
+        ret (((raw as i64) + (offset as i64)) as u32*)[0] as int
+    end
+
+    func _wh_add_stick(id: int, raw: u8*):
+        words := raw as u16*
+        vendor := words[0] as int
+        product := words[1] as int
+        narrow := _wh_proc("kernel32.dll", "WideCharToMultiByte")
+        mut name := str.Clone("Joystick")
+        if narrow != null:
+            convert := narrow as extern stdcall func (u32, u32, void*, i32, void*, i32, void*, void*) i32
+            text := mem.MustAllocateZeroed(256 as u64)
+            _n := convert(
+                65001 as u32,
+                0 as u32,
+                ((raw as i64) + (4 as i64)) as void*,
+                32 as i32,
+                text,
+                255 as i32,
+                null,
+                null
+            )
+            mem.Free(name as void*)
+            name = str.Clone(text as str)
+            mem.Free(text)
+        end
+        flags := _wh_caps_at(raw, 128)
+        mut stick := _WhStick {
+            id = id,
+            key = "js" + str.FromInt(id),
+            name = name,
+            vendor = vendor,
+            product = product,
+            buttons = _wh_caps_at(raw, 92),
+            caps = flags,
+            state = mem.MustAllocateZeroed(52 as u64) as u32*
+        }
+        offsets := [68, 76, 84, 104, 112, 120]
+        needs := [0, 0, 1, 2, 4, 8]
+        each k, at in offsets:
+            if needs[k] == 0 or (flags & needs[k]) != 0:
+                stick.low.Push(_wh_caps_at(raw, at) as i64)
+                stick.high.Push(_wh_caps_at(raw, at + 4) as i64)
+                stick.axes++
+            end
+        end
+        _wh_sticks.Push(stick)
+    end
+
+    func _wh_drop_stick(i: int):
+        stick := _wh_sticks[i]
+        mem.Free(stick.name as void*)
+        mem.Free(stick.state as void*)
+        stick.low.Free()
+        stick.high.Free()
+        _wh_sticks.RemoveAt(i)
+    end
+
+    func _wh_position(id: int, state: u32*): bool:
+        read := _wh_proc("winmm.dll", "joyGetPosEx")
+        if read == null:
+            ret false
+        end
+        state[0] = 52 as u32
+        state[1] = 0xff as u32
+        f := read as extern stdcall func (u32, void*) u32
+        ret f(id as u32, state as void*) == (0 as u32)
+    end
+
+    func _wh_scan_sticks(xinput_ids &: Vector<i64>): bool:
+        caps := _wh_proc("winmm.dll", "joyGetDevCapsW")
+        if caps == null:
+            ret false
+        end
+        f := caps as extern stdcall func (usize, void*, u32) u32
+        raw := mem.MustAllocateZeroed(728 as u64) as u8*
+        state := mem.MustAllocateZeroed(52 as u64) as u32*
+        mut changed := false
+        repeat _WH_JOYSTICKS in id:
+            mut at := -1
+            each k, s in _wh_sticks:
+                if s.id == id:
+                    at = k
+                end
+            end
+            mut there := _wh_position(id, state) and f(
+                id as usize, raw as void*, 728 as u32
+            ) == (0 as u32)
+            if there:
+                words := raw as u16*
+                vendor := words[0] as int
+                product := words[1] as int
+                packed := ((vendor * 65536) + product) as i64
+                there = _sony_model(vendor, product) == 0
+                each known in xinput_ids:
+                    if known == packed:
+                        there = false
+                    end
+                end
+            end
+            if there and at < 0:
+                _wh_add_stick(id, raw)
+                changed = true
+            else not there and at >= 0:
+                _wh_drop_stick(at)
+                changed = true
+            end
+        end
+        mem.Free(raw as void*)
+        mem.Free(state as void*)
+        ret changed
+    end
+
+    func _wh_scan(): bool:
+        mut xinput_ids := Vector {} as Vector<i64>
+        mut paths := Vector {} as Vector<str>
+        mut models := Vector {} as Vector<int>
+        mut products := Vector {} as Vector<int>
+        _wh_devices(
+            xinput_ids, paths, models, products
+        )
+        mut changed := false
+        mut i := _wh_sony.Len() - 1
+        until i >= 0:
+            mut here := false
+            each p in paths:
+                if p == _wh_sony[i].path:
+                    here = true
+                end
+            end
+            if not here:
+                _wh_close(i)
+                changed = true
+            end
+            i--
+        end
+        each k, p in paths:
+            mut known := false
+            each pad in _wh_sony:
+                if pad.path == p:
+                    known = true
+                end
+            end
+            if not known:
+                before := _wh_sony.Len()
+                _wh_open(p, models[k], products[k])
+                changed = changed or _wh_sony.Len() > before
+            end
+        end
+        if _wh_scan_sticks(xinput_ids):
+            changed = true
+        end
+        paths.FreeAll()
+        xinput_ids.Free()
+        models.Free()
+        products.Free()
+        ret changed
+    end
+
+    func _wh_pump(): int:
+        mut flags := 0
+        now := time.MonoMillis()
+        if now >= _wh_next:
+            _wh_next = now + (2000 as i64)
+            if _wh_scan():
+                flags = 3
+            end
+        end
+        mut i := _wh_sony.Len() - 1
+        until i >= 0:
+            mut changed := false
+            if _wh_read(i, changed):
+                if changed:
+                    flags |= 1
+                end
+                pad := _wh_sony[i]
+                if pad.quiet > (0 as i64) and now >= pad.quiet:
+                    _off := _wh_shake(i, 0.0, 0.0, 0)
+                end
+            else:
+                _wh_close(i)
+                _wh_next = now + (2000 as i64)
+                flags = 3
+            end
+            i--
+        end
+        repeat _wh_sticks.Len() in k:
+            stick := _wh_sticks[k]
+            previous := mem.MustAllocateZeroed(52 as u64) as u32*
+            repeat 13 in j:
+                previous[j] = stick.state[j]
+            end
+            if _wh_position(stick.id, stick.state):
+                repeat 2 to 10 in j:
+                    if previous[j] != stick.state[j]:
+                        flags |= 1
+                    end
+                end
+            else:
+                _wh_next = 0 as i64
+            end
+            mem.Free(previous as void*)
+        end
+        ret flags
+    end
+
+    func _wh_start():
+        _wh_next = 0 as i64
+    end
+
+    func _wh_stop():
+        until _wh_sony.Len() > 0:
+            _wh_close(_wh_sony.Len() - 1)
+        end
+        until _wh_sticks.Len() > 0:
+            _wh_drop_stick(_wh_sticks.Len() - 1)
+        end
+    end
+
+    func _wh_list(): str:
+        mut out := ""
+        each pad in _wh_sony:
+            if out.Len() > 0:
+                out += "\x1e"
+            end
+            name := pad.model == _SONY_DS4 ? "DUALSHOCK 4" : "DualSense"
+            shakes := pad.wireless or pad.out_len == 0 ? "0" : "1"
+            out += pad.key + "\x1f" + name + "\x1f" + str.FromInt(_SONY) + "\x1f" +
+                str.FromInt(pad.product) + "\x1f1\x1f" + shakes + "\x1f14\x1f6"
+        end
+        each stick in _wh_sticks:
+            if out.Len() > 0:
+                out += "\x1e"
+            end
+            out += stick.key + "\x1f" + stick.name + "\x1f" + str.FromInt(
+                stick.vendor
+            ) + "\x1f" + str.FromInt(
+                stick.product
+            ) + "\x1f0\x1f0\x1f" + str.FromInt(stick.buttons) + "\x1f" + str.FromInt(stick.axes)
+        end
+        ret out
+    end
+
+    func _wh_read_stick(stick: _WhStick, out: f64*):
+        bits := stick.state[8] as i64
+        count := stick.buttons > 32 ? 32 : stick.buttons
+        repeat count in i:
+            out[_STANDARD + i] = (bits & ((1 as i64) << i)) != (0 as i64) ? 1.0 : 0.0
+        end
+        mut n := 0
+        needs := [0, 0, 1, 2, 4, 8]
+        each k, need in needs:
+            if need != 0 and (stick.caps & need) == 0:
+                continue
+            end
+            size := stick.high[n] - stick.low[n]
+            mut v := 0.0
+            if size > (0 as i64):
+                v = (((stick.state[2 +
+                    k] as i64) - stick.low[n]) as f64) / (size as f64) * 2.0 - 1.0
+            end
+            out[_STANDARD + _RAW_BUTTONS + n] = v
+            if k < 2:
+                out[_BUTTONS + k] = v
+            end
+            n++
+        end
+        angle := stick.state[10] as i64
+        if (stick.caps & 0x10) != 0 and angle < (36000 as i64):
+            out[12] = angle >= (31500 as i64) or angle <= (4500 as i64) ? 1.0 : 0.0
+            out[13] = angle >= (13500 as i64) and angle <= (22500 as i64) ? 1.0 : 0.0
+            out[14] = angle >= (22500 as i64) and angle <= (31500 as i64) ? 1.0 : 0.0
+            out[15] = angle >= (4500 as i64) and angle <= (13500 as i64) ? 1.0 : 0.0
+        end
+    end
+
+    func _wh_values(key: str, out: f64*): bool:
+        each pad in _wh_sony:
+            if pad.key == key:
+                repeat _STRIDE in k:
+                    out[k] = pad.values[k]
+                end
+                ret true
+            end
+        end
+        each stick in _wh_sticks:
+            if stick.key == key:
+                _wh_read_stick(stick, out)
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _wh_shake(i: int, strong: f64, weak: f64, ms: int): bool:
+        write := _wh_proc("kernel32.dll", "WriteFile")
+        result := _wh_proc("kernel32.dll", "GetOverlappedResult")
+        fault := _wh_proc("kernel32.dll", "GetLastError")
+        mut pad := _wh_sony[i]
+        if write == null or result == null or fault == null or pad.wireless:
+            ret false
+        end
+        send := write as extern stdcall func (void*, void*, u32, void*, void*) i32
+        finish := result as extern stdcall func (void*, void*, u32*, i32) i32
+        why := fault as extern stdcall func () u32
+        length := pad.out_len
+        if length < (pad.model == _SONY_DS4 ? 32 : 48):
+            ret false
+        end
+        report := mem.MustAllocateZeroed((length < 64 ? 64 : length) as u64) as u8*
+        done := mem.MustAllocateZeroed(8 as u64) as u32*
+        _sony_rumble_fill(pad.model, strong, weak, report)
+        mut ok := send(
+            pad.handle, report as void*, length as u32, null, pad.writing as void*
+        ) != (0 as i32)
+        if ok or why() == (997 as u32):
+            ok = finish(pad.handle, pad.writing as void*, done, 1 as i32) != (0 as i32)
+        end
+        mem.Free(report as void*)
+        mem.Free(done as void*)
+        wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
+        pad.quiet = wanted ? time.MonoMillis() + (ms as i64) : 0 as i64
+        _wh_sony.Set(i, pad)
+        ret ok
+    end
+
+    func _wh_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+        repeat _wh_sony.Len() in i:
+            if _wh_sony[i].key == key:
+                wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
+                ret _wh_shake(i, wanted ? strong : 0.0, wanted ? weak : 0.0, ms)
+            end
+        end
+        ret false
+    end
+end

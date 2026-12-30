@@ -66,7 +66,6 @@ if SALAM_OS_LINUX:
 end
 
 const SESSION_DAYS := 30
-const PASS_ROUNDS := 120000
 const PATH_INVALID := "مسیر پروژه باید یک مسیر کامل و معتبر باشد، بدون .. و نویسه‌ی کنترلی."
 const PATH_REQUIRED := "مسیر پروژه را نمی‌شود خالی کرد. یک پوشه‌ی موجود انتخاب کنید."
 const MOVE_BUSY := "تا وقتی پاسخ در حال نوشته شدن است، گفت‌وگو را نمی‌شود به پروژه‌ی دیگری برد."
@@ -552,13 +551,6 @@ func token_hash(token: str): str:
     ret aiweb.Hash(token)
 end
 
-func hash_password(pass: str): str:
-    salt := crypto.RandomHex(16)
-    ret "pbkdf2-sha256$" + PASS_ROUNDS + "$" + salt + "$" + crypto.Pbkdf2HmacSha256Hex(
-        pass, salt, PASS_ROUNDS, 32
-    )
-end
-
 func valid_email(email: str): bool:
     at := email.Find("@")
     if email.Len() < 5 or email.Len() > 200 or at <= 0 or email.Find(" ") >= 0:
@@ -576,9 +568,14 @@ func user_json(id: str, name: str, email: str): str:
     ret json.Object(m)
 end
 
-func start_session(ctx: i64, status: int, id: str, name: str, email: str):
+func start_session(ctx: i64, status: int, id: str, name: str, email: str, checked: str):
     token := crypto.RandomToken(32)
     aistore.Lock()
+    if checked.Len() > 0 and aistore.OneText("SELECT pass FROM users WHERE id = ?1", one(id)) != checked:
+        aistore.Unlock()
+        fail(ctx, 401, "credentials", "ایمیل یا گذرواژه درست نیست.")
+        ret
+    end
     ip := clip(aiweb.ClientIp(ctx), 64)
     agent := clip(http.Header(ctx, "User-Agent"), 255)
     mut a := three(token_hash(token), id, i64s(aistore.Now() + SESSION_DAYS * 86400))
@@ -630,7 +627,7 @@ func register_user(ctx: i64):
         fail(ctx, 400, "password", "گذرواژه باید دست‌کم ۸ نویسه باشد.")
         ret
     end
-    hashed := hash_password(pass)
+    hashed := aiweb.HashPassword(pass)
     aistore.Lock()
     exists := aistore.OneText("SELECT id FROM users WHERE email = ?1", one(email))
     mut id := ""
@@ -659,7 +656,7 @@ func register_user(ctx: i64):
         json.Get(body, "term"),
         json.Get(body, "content")
     )
-    start_session(ctx, 201, id, name, email)
+    start_session(ctx, 201, id, name, email, hashed)
 end
 
 func login(ctx: i64):
@@ -696,7 +693,7 @@ func login(ctx: i64):
         fail(ctx, 401, "credentials", "ایمیل یا گذرواژه درست نیست.")
         ret
     end
-    start_session(ctx, 200, id, name, email)
+    start_session(ctx, 200, id, name, email, stored)
 end
 
 func logout(ctx: i64):

@@ -49,6 +49,8 @@ object Host {
 
     @JvmStatic external fun nativeReplace(text: String, config: Int)
 
+    @JvmStatic external fun nativeAutofillOn(on: Boolean)
+
     @JvmStatic external fun nativePreedit(text: String, cursor: Int)
 
     @JvmStatic external fun nativeInsets(top: Float, right: Float, bottom: Float, left: Float, keyboard: Float)
@@ -956,6 +958,29 @@ object Host {
             }
             if (imeShown) (target as? SalamView)?.autofillField(config)
         }
+    }
+
+    @Volatile
+    var autofill = ""
+
+    private fun onSalamView(action: (SalamView) -> Unit) {
+        val a = activity ?: return
+        a.runOnUiThread {
+            val v = a.window.decorView.findViewById<android.view.View>(android.R.id.content) ?: return@runOnUiThread
+            val target = (v as? android.view.ViewGroup)?.getChildAt(0) ?: v
+            (target as? SalamView)?.let(action)
+        }
+    }
+
+    @JvmStatic
+    fun autofillFields(fields: String) {
+        autofill = fields
+        onSalamView { it.autofillFields(fields) }
+    }
+
+    @JvmStatic
+    fun autofillCommit() {
+        onSalamView { it.autofillCommit() }
     }
 
     @JvmStatic

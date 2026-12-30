@@ -32,6 +32,7 @@ mut _next := 0 as i64
 mut _seen := 0 as i64
 mut _gone := 0 as i64
 mut _last := Result {}
+mut _misses := 0
 
 @en "Kind"
 @fa "نوع‌کد"
@@ -122,10 +123,21 @@ func _drop(r: Result):
     end
 end
 
-func _decode(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
-    if f.pixels == null or f.format != camera.PixelFormat.RGBA:
-        ret Result {}
+func _linear(format: barcode.Format, text: str): Result:
+    mut out := Result { found = true, kind = Kind.Barcode, text = text, format = format }
+    if (format == barcode.Format.EAN13 or format == barcode.Format.UPCA) and text.Len() == 13 and (text[0] as int) == 48:
+        out.text = text.Substr(1, 12)
+        out.format = barcode.Format.UPCA
+        mem.Free(text as void*)
     end
+    ret out
+end
+
+func _usable(f: camera.Frame): bool:
+    ret f.pixels != null and f.format == camera.PixelFormat.RGBA
+end
+
+func _own(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
     if qr_codes:
         code := qrcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
         if code.found:
@@ -141,20 +153,25 @@ func _decode(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
     ret Result {}
 end
 
-func _search(f: camera.Frame): bool:
-    from := time.MonoNanos()
-    r := _decode(f, _options.qr_codes, _options.barcodes)
-    cost := (time.MonoNanos() - from) * 2
-    _next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+func _second(f: camera.Frame, r: Result): Result:
+    if r.found:
+        _misses = 0
+        ret r
+    end
+    _misses++
+    ret _misses % 4 == 0 ? _own(f, _options.qr_codes, _options.barcodes) : r
+end
+
+func _accept(r: Result, at: i64): bool:
     if not r.found:
         if _gone == 0:
-            _gone = f.timestamp
+            _gone = at
         end
         ret false
     end
-    stayed := _gone == 0 or f.timestamp - _gone < 2000000000
+    stayed := _gone == 0 or at - _gone < 2000000000
     again := stayed and _last.found and _last.kind == r.kind and _last.text == r.text
-    _seen = f.timestamp
+    _seen = at
     _gone = 0
     if again:
         _drop(r)
@@ -165,11 +182,53 @@ func _search(f: camera.Frame): bool:
     ret true
 end
 
+func _pause(f: camera.Frame, from: i64):
+    cost := (time.MonoNanos() - from) * 2
+    _next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+end
+
+func _search(f: camera.Frame): bool:
+    if not _usable(f):
+        ret false
+    end
+    from := time.MonoNanos()
+    mut r := Result {}
+    if _os_direct():
+        r = _second(f, _os_read(f, _options.qr_codes, _options.barcodes))
+    else:
+        r = _own(f, _options.qr_codes, _options.barcodes)
+    end
+    _pause(f, from)
+    ret _accept(r, f.timestamp)
+end
+
+func _later(f: camera.Frame): bool:
+    if not _usable(f):
+        ret false
+    end
+    mut r := Result {}
+    mut fresh := false
+    if _os_answer(r):
+        fresh = _accept(_second(f, r), f.timestamp)
+    end
+    if not fresh and f.timestamp >= _next:
+        from := time.MonoNanos()
+        _os_ask(f)
+        _pause(f, from)
+    end
+    ret fresh
+end
+
 func _look(f: camera.Frame):
     if not _running:
         ret
     end
-    fresh := f.timestamp >= _next ? _search(f) : false
+    mut fresh := false
+    if _os_deferred():
+        fresh = _later(f)
+    else f.timestamp >= _next:
+        fresh = _search(f)
+    end
     if _options.guide:
         _corners(f, _last.found and f.timestamp - _seen < 600000000)
     end
@@ -207,6 +266,8 @@ pub func Start(canvas: str, hook: func (Result), options: Options = Options {}):
     _next = 0
     _seen = 0
     _gone = 0
+    _misses = 0
+    _os_prepare(options.qr_codes, options.barcodes)
     camera.OnFrame((f: camera.Frame): _look(f) end)
     _running = camera.Open(options.facing, 1280, 720, 30)
     ret _running
@@ -216,6 +277,7 @@ end
 @fa "توقف"
 pub func Stop():
     _running = false
+    _os_cancel()
     camera.Close()
     if _canvas != "":
         ui.ById(_canvas).ClearFrame()
@@ -231,7 +293,17 @@ end
 @en "Read"
 @fa "خواندن"
 pub func Read(frame: camera.Frame): Result:
-    ret _decode(frame, true, true)
+    if not _usable(frame):
+        ret Result {}
+    end
+    r := _os_read(frame, true, true)
+    ret r.found ? r : _own(frame, true, true)
+end
+
+@en "HasPlatformDecoder"
+@fa "خواننده سامانه دارد"
+pub func HasPlatformDecoder(): bool:
+    ret _os_platform()
 end
 
 @en "Free"

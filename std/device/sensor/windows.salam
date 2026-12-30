@@ -1,0 +1,653 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sensor
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import math
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
+    end
+
+    const _WIN_G := 9.80665
+    const _WIN_NS := "Windows.Devices.Sensors."
+    const _WIN_ASYNC_INFO := "{00000036-0000-0000-C000-000000000046}"
+    const _WIN_WAIT_MS := 2000
+
+    mut _win_ready_state := 0
+    mut _win_guid_proc := null as void*
+    mut _win_factory_proc := null as void*
+    mut _win_string_proc := null as void*
+    mut _win_delete_proc := null as void*
+    mut _win_sleep_proc := null as void*
+    mut _win_clock_proc := null as void*
+    mut _win_trace := false
+    mut _win_objects := Vector {} as Vector<void*>
+    mut _win_on := Vector {} as Vector<bool>
+    mut _win_fresh := Vector {} as Vector<bool>
+    mut _win_every := Vector {} as Vector<int>
+    mut _win_stamps := Vector {} as Vector<i64>
+    mut _win_vals := Vector {} as Vector<Reading>
+    mut _win_counts := Vector {} as Vector<int>
+    mut _win_pressure_base := 0.0
+    mut _win_step_base := -1.0
+    mut _win_watch := 0
+    mut _win_interval := 0
+
+    func _win_wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+        ret buf
+    end
+
+    func _win_proc(library: str, name: str): void*:
+        wide := _win_wide(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _win_cell(): void*:
+        ret mem.AllocateZeroed(8 as u64)
+    end
+
+    func _win_take(cell: void*): void*:
+        v := (cell as usize*)[0] as void*
+        mem.Free(cell)
+        ret v
+    end
+
+    func _win_slot(obj: void*, n: int): void*:
+        table := (obj as usize*)[0] as usize*
+        ret table[n] as void*
+    end
+
+    func _win_release(obj: void*):
+        if obj != null:
+            f := _win_slot(obj, 2) as extern stdcall func (void*) u32
+            _r := f(obj)
+        end
+    end
+
+    func _win_note(what: str, code: i32):
+        if _win_trace:
+            println "sensor: " + what + " " + str.FromInt(code as i64)
+        end
+    end
+
+    func _win_get(obj: void*, slot: int, out: void*): bool:
+        f := _win_slot(obj, slot) as extern stdcall func (void*, void*) i32
+        ret f(obj, out) >= (0 as i32)
+    end
+
+    func _win_object(obj: void*, slot: int): void*:
+        cell := _win_cell()
+        _ok := _win_get(obj, slot, cell)
+        ret _win_take(cell)
+    end
+
+    func _win_f64(obj: void*, slot: int, ok &: bool): f64:
+        cell := _win_cell()
+        if not _win_get(obj, slot, cell):
+            ok = false
+        end
+        v := (cell as f64*)[0]
+        mem.Free(cell)
+        ret v
+    end
+
+    func _win_f32(obj: void*, slot: int, ok &: bool): f64:
+        cell := _win_cell()
+        if not _win_get(obj, slot, cell):
+            ok = false
+        end
+        v := (cell as f32*)[0] as f64
+        mem.Free(cell)
+        ret v
+    end
+
+    func _win_int(obj: void*, slot: int): int:
+        cell := _win_cell()
+        _ok := _win_get(obj, slot, cell)
+        v := (cell as i32*)[0]
+        mem.Free(cell)
+        ret v
+    end
+
+    func _win_ticks(obj: void*, slot: int): i64:
+        cell := _win_cell()
+        _ok := _win_get(obj, slot, cell)
+        v := (cell as i64*)[0]
+        mem.Free(cell)
+        ret v
+    end
+
+    func _win_guid(text: str): void*:
+        out := mem.AllocateZeroed(16 as u64)
+        wide := _win_wide(text)
+        f := _win_guid_proc as extern stdcall func (void*, void*) i32
+        _r := f(wide, out)
+        mem.Free(wide)
+        ret out
+    end
+
+    func _win_query(obj: void*, iid: str): void*:
+        if obj == null:
+            ret null
+        end
+        guid := _win_guid(iid)
+        cell := _win_cell()
+        f := _win_slot(obj, 0) as extern stdcall func (void*, void*, void*) i32
+        _r := f(obj, guid, cell)
+        mem.Free(guid)
+        ret _win_take(cell)
+    end
+
+    func _win_ready(): bool:
+        if _win_ready_state == 0:
+            _win_ready_state = -1
+            flag := env.Get("SALAM_SENSOR_TRACE")
+            _win_trace = flag.Len() > 0
+            _win_guid_proc = _win_proc("ole32.dll", "CLSIDFromString")
+            _win_factory_proc = _win_proc("combase.dll", "RoGetActivationFactory")
+            _win_string_proc = _win_proc("combase.dll", "WindowsCreateString")
+            _win_delete_proc = _win_proc("combase.dll", "WindowsDeleteString")
+            _win_sleep_proc = _win_proc("kernel32.dll", "Sleep")
+            _win_clock_proc = _win_proc("kernel32.dll", "GetSystemTimeAsFileTime")
+            keep := _win_proc("combase.dll", "CoIncrementMTAUsage")
+            if _win_guid_proc != null and _win_factory_proc != null and _win_string_proc != null and _win_delete_proc != null and _win_sleep_proc != null and keep != null:
+                cookie := _win_cell()
+                f := keep as extern stdcall func (void*) i32
+                r := f(cookie)
+                mem.Free(cookie)
+                _win_note("apartment", r)
+                if r >= (0 as i32):
+                    _win_ready_state = 1
+                end
+            end
+        end
+        ret _win_ready_state == 1
+    end
+
+    func _win_factory(class_name: str, iid: str): void*:
+        mut full := _WIN_NS + class_name
+        if class_name == "DeviceInformation":
+            full = "Windows.Devices.Enumeration.DeviceInformation"
+        end
+        wide := _win_wide(full)
+        name := _win_cell()
+        make := _win_string_proc as extern stdcall func (void*, u32, void*) i32
+        _s := make(wide, full.Len() as u32, name)
+        mem.Free(wide)
+        hstring := _win_take(name)
+        guid := _win_guid(iid)
+        cell := _win_cell()
+        f := _win_factory_proc as extern stdcall func (void*, void*, void*) i32
+        r := f(hstring, guid, cell)
+        _win_note(class_name, r)
+        mem.Free(guid)
+        _win_drop_hstring(hstring)
+        ret _win_take(cell)
+    end
+
+    func _win_drop_hstring(value: void*):
+        if value != null:
+            f := _win_delete_proc as extern stdcall func (void*) i32
+            _r := f(value)
+        end
+    end
+
+    func _win_default(class_name: str, iid: str): void*:
+        factory := _win_factory(class_name, iid)
+        if factory == null:
+            ret null
+        end
+        cell := _win_cell()
+        f := _win_slot(factory, 6) as extern stdcall func (void*, void*) i32
+        r := f(factory, cell)
+        _win_note("default " + class_name, r)
+        _win_release(factory)
+        ret _win_take(cell)
+    end
+
+    func _win_typed_accelerometer(reading_type: int): void*:
+        factory := _win_factory("Accelerometer", "{C4C4842F-D86B-4685-B2D7-3396F798D57B}")
+        if factory == null:
+            ret null
+        end
+        cell := _win_cell()
+        f := _win_slot(factory, 6) as extern stdcall func (void*, i32, void*) i32
+        r := f(factory, reading_type, cell)
+        _win_note("default typed", r)
+        _win_release(factory)
+        ret _win_take(cell)
+    end
+
+    func _win_await(operation: void*): void*:
+        if operation == null:
+            ret null
+        end
+        info := _win_query(operation, _WIN_ASYNC_INFO)
+        mut out := null as void*
+        if info != null:
+            nap := _win_sleep_proc as extern stdcall func (u32)
+            mut waited := 0
+            mut status := _win_int(info, 7)
+            until status == 0 and waited < _WIN_WAIT_MS:
+                nap(5 as u32)
+                waited += 5
+                status = _win_int(info, 7)
+            end
+            _win_note("async", status)
+            if status == 1:
+                out = _win_object(operation, 8)
+            else status == 0:
+                cancel := _win_slot(info, 9) as extern stdcall func (void*) i32
+                _c := cancel(info)
+            end
+            _win_release(info)
+        end
+        _win_release(operation)
+        ret out
+    end
+
+    func _win_pedometer(): void*:
+        factory := _win_factory("Pedometer", "{82980A2F-4083-4DFB-B411-938EA0F4B946}")
+        if factory == null:
+            ret null
+        end
+        operation := _win_object(factory, 7)
+        _win_release(factory)
+        ret _win_await(operation)
+    end
+
+    func _win_proximity_id(): void*:
+        factory_of := _win_factory("ProximitySensor", "{29186649-6269-4E57-A5AD-82BE80813392}")
+        finder := _win_factory("DeviceInformation", "{C17F100E-3A46-4A78-8013-769DC9B97390}")
+        mut id := null as void*
+        if factory_of != null and finder != null:
+            selector := _win_object(factory_of, 6)
+            cell := _win_cell()
+            find := _win_slot(finder, 10) as extern stdcall func (void*, void*, void*) i32
+            _r := find(finder, selector, cell)
+            list := _win_await(_win_take(cell))
+            if list != null and _win_int(list, 7) > 0:
+                first := _win_cell()
+                at := _win_slot(list, 6) as extern stdcall func (void*, u32, void*) i32
+                _a := at(list, 0 as u32, first)
+                device_info := _win_take(first)
+                if device_info != null:
+                    id = _win_object(device_info, 6)
+                    _win_release(device_info)
+                end
+            end
+            _win_release(list)
+            _win_drop_hstring(selector)
+        end
+        _win_release(finder)
+        _win_release(factory_of)
+        ret id
+    end
+
+    func _win_proximity(): void*:
+        id := _win_proximity_id()
+        if id == null:
+            ret null
+        end
+        mut out := null as void*
+        factory_of := _win_factory("ProximitySensor", "{29186649-6269-4E57-A5AD-82BE80813392}")
+        if factory_of != null:
+            cell := _win_cell()
+            open := _win_slot(factory_of, 7) as extern stdcall func (void*, void*, void*) i32
+            _r := open(factory_of, id, cell)
+            out = _win_take(cell)
+            _win_release(factory_of)
+        end
+        _win_drop_hstring(id)
+        ret out
+    end
+
+    func _win_open(kind: int): void*:
+        ret match kind:
+            0: _win_default("Accelerometer", "{A5E28B74-5A87-4A2D-BECC-0F906EA061DD}") end
+            1: _win_default("Gyrometer", "{83B6E7C9-E49D-4B39-86E6-CD554BE4C5C1}") end
+            2: _win_default("Magnetometer", "{853C64CC-0698-4DDA-A6DF-9CB9CC4AB40A}") end
+            3: _win_typed_accelerometer(2) end
+            4: _win_typed_accelerometer(1) end
+            5: _win_default("OrientationSensor", "{10EF8712-FB4C-428A-898B-2765E409E669}") end
+            6: _win_default("Barometer", "{286B270A-02E3-4F86-84FC-FDD892B5940F}") end
+            7: _win_default("LightSensor", "{45DB8C84-C3A8-471E-9A53-6457FAD87C0E}") end
+            8: _win_proximity() end
+            else: _win_pedometer() end
+        end
+    end
+
+    func _win_init():
+        if _win_objects.Len() > 0:
+            ret
+        end
+        repeat 10:
+            _win_objects.Push(null as void*)
+            _win_on.Push(false)
+            _win_fresh.Push(false)
+            _win_every.Push(0)
+            _win_stamps.Push(0 as i64)
+            _win_vals.Push(Reading {})
+            _win_counts.Push(0)
+        end
+    end
+
+    func _win_sensor(kind: int): void*:
+        _win_init()
+        mut obj := _win_objects.Get(kind)
+        if obj == null and _win_ready():
+            obj = _win_open(kind)
+            _win_objects.Set(kind, obj)
+        end
+        ret obj
+    end
+
+    func _win_set_interval(kind: int, ms: int):
+        obj := _win_objects.Get(kind)
+        if obj == null or kind == 8:
+            ret
+        end
+        shift := kind == 6 or kind == 9 ? 1 : 0
+        mut want := ms
+        if want > 0:
+            least := _win_int(obj, 7 + shift)
+            if want < least:
+                want = least
+            end
+        end
+        f := _win_slot(obj, 8 + shift) as extern stdcall func (void*, u32) i32
+        _r := f(obj, want as u32)
+    end
+
+    func _win_steps(obj: void*, ok &: bool, stamp &: i64): f64:
+        second := _win_query(obj, "{E5A406DF-2B81-4ADD-B2FF-77AB6C98BA19}")
+        mut total := 0
+        mut found := false
+        if second != null:
+            map := _win_object(second, 6)
+            if map != null:
+                repeat 3 in step_kind:
+                    cell := _win_cell()
+                    look := _win_slot(map, 6) as extern stdcall func (void*, i32, void*) i32
+                    r := look(map, step_kind, cell)
+                    one := _win_take(cell)
+                    if r >= (0 as i32) and one != null:
+                        total += _win_int(one, 7)
+                        at := _win_ticks(one, 8)
+                        if at > stamp:
+                            stamp = at
+                        end
+                        found = true
+                        _win_release(one)
+                    end
+                end
+                _win_release(map)
+            end
+            _win_release(second)
+        end
+        ok = found
+        ret total as f64
+    end
+
+    func _win_accuracy(level: int): int:
+        ret level < 2 ? 0 : (level > 3 ? 3 : level)
+    end
+
+    func _win_yaw_accuracy(reading: void*): int:
+        more := _win_query(reading, "{D1AC9824-3F5A-49A2-BC7B-1180BC38CD2B}")
+        if more == null:
+            ret 0
+        end
+        level := _win_int(more, 6)
+        _win_release(more)
+        ret _win_accuracy(level)
+    end
+
+    func _win_time(stamp: i64): f64:
+        now := (time.MonoMillis() as f64) / 1000.0
+        if stamp <= (0 as i64) or _win_clock_proc == null:
+            ret now
+        end
+        cell := _win_cell()
+        read := _win_clock_proc as extern stdcall func (void*)
+        read(cell)
+        age := ((cell as i64*)[0] - stamp) as f64 / 10000000.0
+        mem.Free(cell)
+        ret age > 0.0 ? now - age : now
+    end
+
+    func _win_distance(reading: void*, near: bool): f64:
+        box := _win_object(reading, 8)
+        if box == null:
+            ret near ? 0.0 : 5.0
+        end
+        mm := _win_int(box, 6)
+        _win_release(box)
+        ret (mm as f64) / 10.0
+    end
+
+    func _win_fill(kind: int, reading: void*, r &: Reading, ok &: bool):
+        if kind == 0 or kind == 3 or kind == 4:
+            r.x = -_win_f64(reading, 7, ok) * _WIN_G
+            r.y = -_win_f64(reading, 8, ok) * _WIN_G
+            r.z = -_win_f64(reading, 9, ok) * _WIN_G
+        else kind == 1:
+            rad := math.PI / 180.0
+            r.x = _win_f64(reading, 7, ok) * rad
+            r.y = _win_f64(reading, 8, ok) * rad
+            r.z = _win_f64(reading, 9, ok) * rad
+        else kind == 2:
+            r.x = _win_f32(reading, 7, ok)
+            r.y = _win_f32(reading, 8, ok)
+            r.z = _win_f32(reading, 9, ok)
+            r.accuracy = _win_accuracy(_win_int(reading, 10))
+        else kind == 5:
+            turn := _win_object(reading, 8)
+            if turn == null:
+                ok = false
+                ret
+            end
+            r.w = _win_f32(turn, 6, ok)
+            r.x = _win_f32(turn, 7, ok)
+            r.y = _win_f32(turn, 8, ok)
+            r.z = _win_f32(turn, 9, ok)
+            _win_release(turn)
+            r.accuracy = _win_yaw_accuracy(reading)
+        else kind == 6:
+            r.x = _win_f64(reading, 7, ok)
+            if ok and r.x > 0.0:
+                if _win_pressure_base <= 0.0:
+                    _win_pressure_base = r.x
+                end
+                r.y = 44330.0 * (1.0 - math.Pow(r.x / _win_pressure_base, 1.0 / 5.255))
+            end
+        else kind == 7:
+            r.x = _win_f32(reading, 7, ok)
+        else:
+            cell := _win_cell()
+            if not _win_get(reading, 7, cell):
+                ok = false
+            end
+            near := (cell as u8*)[0] != (0 as u8)
+            mem.Free(cell)
+            r.x = _win_distance(reading, near)
+            r.y = near ? 1.0 : 0.0
+        end
+    end
+
+    func _win_keep(kind: int, r: Reading):
+        _win_fresh.Set(kind, false)
+        _win_vals.Set(kind, r)
+        _win_counts.Set(kind, _win_counts.Get(kind) + 1)
+    end
+
+    func _win_sample(kind: int): bool:
+        obj := _win_objects.Get(kind)
+        mut r := Reading { accuracy = 3 }
+        mut ok := true
+        if kind == 9:
+            mut counted := 0 as i64
+            total := _win_steps(obj, ok, counted)
+            if not ok:
+                ret false
+            end
+            if _win_step_base < 0.0:
+                _win_step_base = total
+            end
+            r.x = total - _win_step_base
+            if not _win_fresh.Get(kind) and r.x == _win_vals.Get(kind).x:
+                ret false
+            end
+            r.timestamp = _win_time(counted)
+            _win_keep(kind, r)
+            ret true
+        end
+        reading := _win_object(obj, kind == 8 ? 9 : 6)
+        if reading == null:
+            ret false
+        end
+        stamp := _win_ticks(reading, 6)
+        mut new_one := _win_fresh.Get(kind) or stamp != _win_stamps.Get(kind)
+        if new_one:
+            _win_fill(kind, reading, r, ok)
+            r.timestamp = _win_time(stamp)
+            new_one = ok
+        end
+        _win_release(reading)
+        if new_one:
+            _win_stamps.Set(kind, stamp)
+            _win_keep(kind, r)
+        end
+        ret new_one
+    end
+
+    func _win_baseline(kind: int):
+        obj := _win_objects.Get(kind)
+        mut ok := true
+        if kind == 6:
+            _win_pressure_base = 0.0
+            reading := _win_object(obj, 6)
+            if reading != null:
+                value := _win_f64(reading, 7, ok)
+                if ok and value > 0.0:
+                    _win_pressure_base = value
+                end
+                _win_release(reading)
+            end
+        else kind == 9:
+            mut counted := 0 as i64
+            total := _win_steps(obj, ok, counted)
+            _win_step_base = ok ? total : -1.0
+        end
+    end
+
+    func _win_read_all(): bool:
+        _win_init()
+        mut any := false
+        repeat 10 in i:
+            if _win_on.Get(i) and _win_sample(i):
+                any = true
+            end
+        end
+        ret any
+    end
+
+    func _win_pace():
+        mut least := 0
+        repeat 10 in i:
+            if _win_on.Get(i) and (least == 0 or _win_every.Get(i) < least):
+                least = _win_every.Get(i)
+            end
+        end
+        if least == _win_interval:
+            ret
+        end
+        if _win_watch != 0:
+            device.Unwatch(_win_watch)
+            _win_watch = 0
+        end
+        _win_interval = least
+        if least > 0:
+            _win_watch = device.Watch(least, (): ret _win_read_all() end)
+        end
+    end
+
+    func _os_supported(): bool:
+        repeat 10 in i:
+            if _os_available(i):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _os_available(kind: int): bool:
+        ret _win_sensor(kind) != null
+    end
+
+    func _os_start(kind: int, hz: int): bool:
+        if _win_sensor(kind) == null:
+            ret false
+        end
+        every := 1000 / hz
+        _win_every.Set(kind, every < 10 ? 10 : every)
+        _win_set_interval(kind, _win_every.Get(kind))
+        if not _win_on.Get(kind):
+            _win_baseline(kind)
+        end
+        _win_on.Set(kind, true)
+        _win_fresh.Set(kind, true)
+        _win_pace()
+        ret true
+    end
+
+    func _os_stop(kind: int): bool:
+        _win_init()
+        if _win_on.Get(kind):
+            _win_set_interval(kind, 0)
+        end
+        _win_on.Set(kind, false)
+        _win_pace()
+        ret true
+    end
+
+    func _os_poll():
+        _any := _win_read_all()
+    end
+
+    func _os_count(kind: int): int:
+        _win_init()
+        ret _win_counts.Get(kind)
+    end
+
+    func _os_read(kind: int): Reading:
+        _win_init()
+        ret _win_vals.Get(kind)
+    end
+end

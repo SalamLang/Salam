@@ -1,22 +1,25 @@
 package ir.salamlang.host
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.CancellationSignal
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
+import android.print.PrintJob
 import android.print.PrintManager
 import android.print.pdf.PrintedPdfDocument
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 // The system print window for a PDF file or a picture. The file is copied before show returns, so the app may
@@ -25,7 +28,11 @@ object Printing {
     private const val PICTURE_SIDE = 4096
 
     @JvmStatic
-    fun supported(): Boolean = Host.activity?.getSystemService(Context.PRINT_SERVICE) != null
+    fun supported(): Boolean {
+        val activity = Host.activity ?: return false
+        return activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PRINTING) &&
+            activity.getSystemService(Context.PRINT_SERVICE) != null
+    }
 
     @JvmStatic
     fun show(path: String, title: String, paper: String, landscape: Boolean, grayscale: Boolean): Boolean {
@@ -49,16 +56,25 @@ object Printing {
             return false
         }
         val name = title.ifEmpty { source.name }
-        Handler(Looper.getMainLooper()).post {
-            val manager = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return@post
-            val adapter = if (pdf) Pages(copy, name) else Picture(activity, copy, name)
+        val state = AtomicInteger(0)
+        val done = CountDownLatch(1)
+        activity.runOnUiThread {
             try {
-                manager.print(name, adapter, attributes(paper, landscape, grayscale))
+                val manager = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                if (manager != null && state.compareAndSet(0, 1)) {
+                    val adapter = if (pdf) Pages(copy, name) else Picture(activity, copy, name)
+                    val job: PrintJob? = manager.print(name, adapter, attributes(paper, landscape, grayscale))
+                    if (job != null) state.set(2)
+                }
             } catch (e: Exception) {
-                copy.delete()
+            } finally {
+                if (state.get() != 2) copy.delete()
+                done.countDown()
             }
         }
-        return true
+        done.await(5, TimeUnit.SECONDS)
+        state.compareAndSet(0, 3)
+        return state.get() == 2
     }
 
     private fun isPdf(file: File): Boolean =
@@ -176,8 +192,8 @@ object Printing {
                     val scale = minOf(room.width() / bitmap.width, room.height() / bitmap.height)
                     val width = bitmap.width * scale
                     val height = bitmap.height * scale
-                    val left = room.left + (room.width() - width) / 2
-                    page.canvas.drawBitmap(bitmap, null, RectF(left, room.top, left + width, room.top + height), null)
+                    val left = (room.width() - width) / 2
+                    page.canvas.drawBitmap(bitmap, null, RectF(left, 0f, left + width, height), null)
                     document.finishPage(page)
                     FileOutputStream(destination.fileDescriptor).use { document.writeTo(it) }
                     bitmap.recycle()

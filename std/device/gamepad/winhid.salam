@@ -20,7 +20,6 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 end
 
 if SALAM_OS_WINDOWS and not defined(SALAM_JS):
-    const _WH_REPORT := 128
     const _WH_JOYSTICKS := 16
 
     mut _wh_sony := Vector {} as Vector<_WhSony>
@@ -39,6 +38,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         pub product: int = 0
         pub wireless: bool = false
         pub handle: void* = null
+        pub in_len: int = 0
+        pub out_len: int = 0
         pub reading: u8* = null
         pub writing: u8* = null
         pub buffer: u8* = null
@@ -60,6 +61,14 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         pub low: Vector<i64> = Vector {}
         pub high: Vector<i64> = Vector {}
         pub state: u32* = null
+    end
+
+    func _wh_word(): int:
+        ret size(usize) as int
+    end
+
+    func _wh_event_at(): int:
+        ret _wh_word() * 2 + 8
     end
 
     func _wh_proc(library: str, name: str): void*:
@@ -87,18 +96,19 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         about := info as extern stdcall func (void*, u32, void*, u32*) u32
         convert := narrow as extern stdcall func (u32, u32, void*, i32, void*, i32, void*, void*) i32
         count := mem.MustAllocateZeroed(8 as u64) as u32*
-        _a := ask(null, count, 16 as u32)
+        stride := _wh_word() * 2
+        _a := ask(null, count, stride as u32)
         room := count[0] as int
         if room > 0 and room < 1024:
-            entries := mem.MustAllocateZeroed((room * 16) as u64)
-            got := ask(entries, count, 16 as u32) as int
+            entries := mem.MustAllocateZeroed((room * stride) as u64)
+            got := ask(entries, count, stride as u32) as int
             wide := mem.MustAllocateZeroed(2048 as u64)
             text := mem.MustAllocateZeroed(3072 as u64)
             details := mem.MustAllocateZeroed(32 as u64) as u32*
             size := mem.MustAllocateZeroed(8 as u64) as u32*
             repeat got > room ? 0 : got in i:
-                base := (entries as i64) + ((i * 16) as i64)
-                if ((base + (8 as i64)) as u32*)[0] != (2 as u32):
+                base := (entries as i64) + ((i * stride) as i64)
+                if ((base + (_wh_word() as i64)) as u32*)[0] != (2 as u32):
                     continue
                 end
                 device := (base as _WhPointer*)[0].v
@@ -137,6 +147,32 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         mem.Free(count as void*)
     end
 
+    func _wh_sizes(handle: void*, in_len &: int, out_len &: int): bool:
+        parsed := _wh_proc("hid.dll", "HidD_GetPreparsedData")
+        free := _wh_proc("hid.dll", "HidD_FreePreparsedData")
+        caps := _wh_proc("hid.dll", "HidP_GetCaps")
+        if parsed == null or free == null or caps == null:
+            ret false
+        end
+        get := parsed as extern stdcall func (void*, void*) u8
+        release := free as extern stdcall func (void*) u8
+        ask := caps as extern stdcall func (void*, void*) i32
+        cell := mem.MustAllocateZeroed(8 as u64) as _WhPointer*
+        if (get(handle, cell as void*) as int) == 0:
+            mem.Free(cell as void*)
+            ret false
+        end
+        data := cell[0].v
+        mem.Free(cell as void*)
+        table := mem.MustAllocateZeroed(128 as u64) as u16*
+        ok := ask(data, table as void*) == (0x00110000 as i32)
+        in_len = table[2] as int
+        out_len = table[3] as int
+        mem.Free(table as void*)
+        _f := release(data)
+        ret ok and in_len > 0
+    end
+
     func _wh_open(path: str, model: int, product: int):
         create := _wh_proc("kernel32.dll", "CreateFileW")
         widen := _wh_proc("kernel32.dll", "MultiByteToWideChar")
@@ -156,12 +192,22 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         if (handle as i64) == (-1 as i64) or handle == null:
             ret
         end
+        mut in_len := 0
+        mut out_len := 0
+        if not _wh_sizes(handle, in_len, out_len):
+            shut := _wh_proc("kernel32.dll", "CloseHandle")
+            if shut != null:
+                close := shut as extern stdcall func (void*) i32
+                _c := close(handle)
+            end
+            ret
+        end
         reading := mem.MustAllocateZeroed(32 as u64) as u8*
         writing := mem.MustAllocateZeroed(32 as u64) as u8*
-        (((reading as i64) + (24 as i64)) as _WhPointer*)[0].v = signal(
+        (((reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
             null, 1 as i32, 0 as i32, null
         )
-        (((writing as i64) + (24 as i64)) as _WhPointer*)[0].v = signal(
+        (((writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
             null, 1 as i32, 0 as i32, null
         )
         lower := str.Lower(path)
@@ -175,9 +221,11 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             product = product,
             wireless = wireless,
             handle = handle,
+            in_len = in_len,
+            out_len = out_len,
             reading = reading,
             writing = writing,
-            buffer = mem.MustAllocateZeroed(_WH_REPORT as u64) as u8*,
+            buffer = mem.MustAllocateZeroed(in_len as u64) as u8*,
             last = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as u8*,
             values = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as f64*
         })
@@ -199,8 +247,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
                 mem.Free(done as void*)
             end
             _h := shut(pad.handle)
-            _r := shut((((pad.reading as i64) + (24 as i64)) as _WhPointer*)[0].v)
-            _s := shut((((pad.writing as i64) + (24 as i64)) as _WhPointer*)[0].v)
+            _r := shut((((pad.reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
+            _s := shut((((pad.writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
         end
         mem.Free(pad.reading as void*)
         mem.Free(pad.writing as void*)
@@ -230,7 +278,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             left--
             if not pad.pending:
                 if start(
-                    pad.handle, pad.buffer as void*, _WH_REPORT as u32, null, pad.reading as void*
+                    pad.handle, pad.buffer as void*, pad.in_len as u32, null, pad.reading as void*
                 ) == (0 as i32) and why() != (997 as u32):
                     alive = false
                     break
@@ -486,7 +534,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
                 out += "\x1e"
             end
             name := pad.model == _SONY_DS4 ? "DUALSHOCK 4" : "DualSense"
-            shakes := pad.wireless ? "0" : "1"
+            shakes := pad.wireless or pad.out_len == 0 ? "0" : "1"
             out += pad.key + "\x1f" + name + "\x1f" + str.FromInt(_SONY) + "\x1f" +
                 str.FromInt(pad.product) + "\x1f1\x1f" + shakes + "\x1f14\x1f6"
         end
@@ -565,12 +613,15 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         send := write as extern stdcall func (void*, void*, u32, void*, void*) i32
         finish := result as extern stdcall func (void*, void*, u32*, i32) i32
         why := fault as extern stdcall func () u32
-        size := _sony_rumble_size(pad.model)
-        report := mem.MustAllocateZeroed(64 as u64) as u8*
+        length := pad.out_len
+        if length < (pad.model == _SONY_DS4 ? 32 : 48):
+            ret false
+        end
+        report := mem.MustAllocateZeroed((length < 64 ? 64 : length) as u64) as u8*
         done := mem.MustAllocateZeroed(8 as u64) as u32*
         _sony_rumble_fill(pad.model, strong, weak, report)
         mut ok := send(
-            pad.handle, report as void*, size as u32, null, pad.writing as void*
+            pad.handle, report as void*, length as u32, null, pad.writing as void*
         ) != (0 as i32)
         if ok or why() == (997 as u32):
             ok = finish(pad.handle, pad.writing as void*, done, 1 as i32) != (0 as i32)

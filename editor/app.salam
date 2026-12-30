@@ -30,6 +30,7 @@ extern:
     func salam_js_set_prop(obj: i64, name: str, value: func ())
     func salam_js_global(name: str): func () i64
     func salam_js_get_prop(obj: i64, name: str): bool
+    func salam_js_is_nullish(value: i64): bool
     func salam_js_new(ctor: func () i64, url: str): i64
 end
 
@@ -161,6 +162,12 @@ mut g_job_force := false
 mut job_timer := 0 as i64
 mut boot_timer := 0 as i64
 mut g_worker_gen := 0
+mut g_live_session := ""
+mut g_live_key := ""
+mut g_live_out := ""
+mut g_live_t0 := 0.0
+mut el_livebox := 0 as i64
+mut el_live_input := 0 as i64
 
 struct Outputs:
     pub run: str = ""
@@ -244,8 +251,28 @@ func T(key: str): str:
             ret "Program input"
         end
         "stdin_hint":
-            if g_lang == "fa": ret "هر خط برای یک بار input" end
-            ret "One line for each input call"
+            if g_lang == "fa": ret "هر خط برای یک بار input؛ بقیه هنگام اجرا پرسیده می‌شود" end
+            ret "One line for each input call; the rest are asked while it runs"
+        end
+        "live_hint":
+            if g_lang == "fa": ret "ورودی را بنویسید و Enter بزنید" end
+            ret "Type the input and press Enter"
+        end
+        "live_waiting":
+            if g_lang == "fa": ret "در انتظار ورودی…" end
+            ret "waiting for input…"
+        end
+        "live_send":
+            if g_lang == "fa": ret "ارسال" end
+            ret "Send"
+        end
+        "live_stop":
+            if g_lang == "fa": ret "توقف" end
+            ret "Stop"
+        end
+        "live_stopped":
+            if g_lang == "fa": ret "اجرا متوقف شد" end
+            ret "run stopped"
         end
         "file_add":
             if g_lang == "fa": ret "فایل تازه" end
@@ -1152,13 +1179,16 @@ func render_line_numbers(src: str):
 end
 
 func highlight_marked(src: str): str:
-    if g_mark_from < 0 or g_err_file != g_active or g_mark_to <= g_mark_from or g_mark_to > src.Len():
+    if g_mark_from < 0 or g_err_file != g_active or g_mark_to <= g_mark_from or
+        g_mark_to > src.Len():
         ret highlight_salam(src)
     end
     head := highlight_salam(src.Substr(0, g_mark_from))
     mid := highlight_salam(src.Substr(g_mark_from, g_mark_to - g_mark_from))
     tail := src.Substr(g_mark_to, src.Len() - g_mark_to)
-    ret head.Substr(0, head.Len() - 1) + "<span class=\"m\">" + mid.Substr(0, mid.Len() - 1) + "</span>" + highlight_salam(tail)
+    ret head.Substr(
+        0, head.Len() - 1
+    ) + "<span class=\"m\">" + mid.Substr(0, mid.Len() - 1) + "</span>" + highlight_salam(tail)
 end
 
 func render_highlight():
@@ -1234,7 +1264,9 @@ func run_value(v: int): str:
 end
 
 func run_readout(i: int): str:
-    mut html := "<span class=\"rk\">" + run_name(i) + "</span> <strong>" + run_value(g_runs_ms.Get(i)) + "</strong>"
+    mut html := "<span class=\"rk\">" + run_name(i) + "</span> <strong>" + run_value(
+        g_runs_ms.Get(i)
+    ) + "</strong>"
     if g_runs_bad.Get(i): html += " <span class=\"rfail\">" + T("runs_failed") + "</span>" end
     ret html
 end
@@ -1254,7 +1286,9 @@ func run_bar(i: int, top: int): str:
     mut cls := "rcol"
     if bad: cls += " bad" end
     if i == n - 1: cls += " last" end
-    ret "<button type=\"button\" class=\"" + cls + "\" data-i=\"" + i + "\" tabindex=\"" + (i == n - 1 ? "0" : "-1") + "\" aria-label=\"" + label + "\"><span class=\"rbar\" style=\"height:" + h + "px\"></span></button>"
+    ret "<button type=\"button\" class=\"" + cls + "\" data-i=\"" + i + "\" tabindex=\"" +
+        (i == n - 1 ? "0" : "-1") + "\" aria-label=\"" + label +
+        "\"><span class=\"rbar\" style=\"height:" + h + "px\"></span></button>"
 end
 
 func run_index(el: i64): int:
@@ -1333,7 +1367,9 @@ func render_runs():
     dom.SetAttr(el_runs_bars, "aria-label", T("runs"))
     mut text := "<span id=\"runs-readout\">" + run_readout(n - 1) + "</span>"
     if n > 1:
-        text += "<span class=\"rstats\">" + run_stat("runs_min", lo) + run_stat("runs_avg", sum / n) + run_stat("runs_max", top) + "</span>"
+        text += "<span class=\"rstats\">" + run_stat("runs_min", lo) + run_stat(
+            "runs_avg", sum / n
+        ) + run_stat("runs_max", top) + "</span>"
     end
     dom.SetHtml(el_runs_text, text)
     dom.SetText(query("#runs-label"), T("runs"))
@@ -1348,7 +1384,8 @@ func record_run(ms: int, failed: bool):
     if ms < 0: ret end
     mut ms_keep := Vector {} as Vector<int>
     mut bad_keep := Vector {} as Vector<bool>
-    mut i := g_runs_ms.Len() >= RUN_KEEP ? g_runs_ms.Len() - RUN_KEEP + 1 : 0
+    mut i := g_runs_ms.Len() >= RUN_KEEP ? g_runs_ms.Len() - RUN_KEEP +
+        1 : 0
     until i < g_runs_ms.Len():
         ms_keep.Push(g_runs_ms.Get(i))
         bad_keep.Push(g_runs_bad.Get(i))
@@ -1549,24 +1586,29 @@ end
 
 func tab_html(which: int, name: str): str:
     cls := g_active == which ? " on" : ""
-    ret "<button type=\"button\" class=\"tab" + cls + "\" dir=\"ltr\" data-tab=\"" + which + "\" title=\"" +
-        esc_html(name) + "\"" + (g_active == which ? " aria-current=\"true\"" : "") + ">" + esc_html(name) + "</button>"
+    ret "<button type=\"button\" class=\"tab" + cls + "\" dir=\"ltr\" data-tab=\"" + which +
+        "\" title=\"" + esc_html(name) + "\"" + (g_active == which ? " aria-current=\"true\"" : "") +
+        ">" + esc_html(name) + "</button>"
 end
 
 func tool_html(cls: str, attr: str, which: int, label: str, mark: str): str:
-    ret "<button type=\"button\" class=\"" + cls + "\" " + attr + "=\"" + which + "\" aria-label=\"" +
-        esc_html(label) + "\" title=\"" + esc_html(label) + "\">" + mark + "</button>"
+    ret "<button type=\"button\" class=\"" + cls + "\" " + attr + "=\"" + which +
+        "\" aria-label=\"" + esc_html(label) + "\" title=\"" + esc_html(label) + "\">" + mark +
+        "</button>"
 end
 
 func icon_svg(path: str): str:
     ret "<svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"" +
-        " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"" + path + "\"></path></svg>"
+        " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"" +
+        path + "\"></path></svg>"
 end
 
 func input_html(value: str): str:
     ret "<input id=\"newfile\" class=\"newfile\" type=\"text\" dir=\"ltr\" autocomplete=\"off\" autocapitalize=\"off\"" +
-        " autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"done\" maxlength=\"60\" size=\"" + input_size(value) +
-        "\" aria-label=\"" + esc_html(T("file_name")) + "\" value=\"" + esc_html(value) + "\">"
+        " autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"done\" maxlength=\"60\" size=\"" +
+        input_size(value) + "\" aria-label=\"" + esc_html(
+            T("file_name")
+        ) + "\" value=\"" + esc_html(value) + "\">"
 end
 
 func input_size(value: str): int:
@@ -1581,16 +1623,25 @@ func render_tabs():
     mut i := 0
     until i < g_names.Len():
         editing := g_edit == i
-        html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + (editing ? " editing" : "") + "\">" +
-            tab_html(i, g_names.Get(i)) + tool_html("tab-ren", "data-ren", i, T("file_rename"), icon_svg("M11 2.5l2.5 2.5L6 12.5 3 13l.5-3z")) +
-            tool_html("tab-x", "data-del", i, T("file_delete"), icon_svg("M4.5 4.5l7 7M11.5 4.5l-7 7")) + (editing ? input_html(typed) : "") + "</span>"
+        html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") +
+            (editing ? " editing" : "") + "\">" + tab_html(
+                i, g_names.Get(i)
+            ) + tool_html(
+                "tab-ren",
+                "data-ren",
+                i,
+                T("file_rename"),
+                icon_svg("M11 2.5l2.5 2.5L6 12.5 3 13l.5-3z")
+            ) + tool_html(
+                "tab-x", "data-del", i, T("file_delete"), icon_svg("M4.5 4.5l7 7M11.5 4.5l-7 7")
+            ) + (editing ? input_html(typed) : "") + "</span>"
         i++
     end
     if g_edit == -1: html += input_html(typed) end
     full := g_names.Len() >= snippet.MaxFiles() - 1
     label := esc_html(T(full ? "file_full" : "file_add"))
-    html += "<button type=\"button\" class=\"tab-add\" id=\"tab-add\" aria-label=\"" + label + "\" title=\"" + label +
-        "\"" + (full ? " disabled" : "") + ">+</button>"
+    html += "<button type=\"button\" class=\"tab-add\" id=\"tab-add\" aria-label=\"" + label +
+        "\" title=\"" + label + "\"" + (full ? " disabled" : "") + ">+</button>"
     dom.SetHtml(el_tabs, html)
     g_rendering = false
     bind_tabs()
@@ -1645,7 +1696,9 @@ end
 func reveal_tab():
     found := dom.QueryAll(g_edit == -2 ? "#tabs > .on" : "#newfile")
     if dom.CountOf(found) == 0: ret end
-    if dom.GetProp(dom.ItemAt(found, 0), "scrollIntoView") == dom.GetProp(dom.ItemAt(found, 0), "salamAbsent"): ret end
+    if dom.GetProp(
+        dom.ItemAt(found, 0), "scrollIntoView"
+    ) == dom.GetProp(dom.ItemAt(found, 0), "salamAbsent"): ret end
     obj_ctor := salam_js_global("Object")
     opts := obj_ctor()
     dom.SetStr(opts, "block", "nearest")
@@ -1961,6 +2014,10 @@ func call_compiler(src: str, lang: str, mode: str): Outputs:
     outputs.parse_us = dom.Call0(g_module, "_salam_web_parse_micros") as int
     outputs.exec_us = dom.Call0(g_module, "_salam_web_exec_micros") as int
     outputs.heap_kb = (dom.Call1(g_module, "_sbrk", 0.0) as int) / 1024
+    if mode == "app" and dom.Call0(g_module, "_salam_web_starved") != (0 as i64) and live_ready():
+        g_job_again = true
+        g_run_force = true
+    end
     ret outputs
 end
 
@@ -2052,7 +2109,8 @@ func load_fix(src: str, line_no: int, col_no: int):
     i = 0
     until i < rows.Len():
         f := str.Split(rows.Get(i), "\t")
-        if f.Len() >= 7 and f.Get(0).ToInt() == line_no and f.Get(1).ToInt() == col_no and f.Get(5) == title:
+        if f.Len() >= 7 and f.Get(0).ToInt() == line_no and f.Get(1).ToInt() == col_no and
+            f.Get(5) == title:
             g_fix_from.Push(f.Get(2).ToInt())
             g_fix_to.Push(f.Get(3).ToInt())
             g_fix_text.Push(unescape_fix(f.Get(6)))
@@ -2218,7 +2276,8 @@ func show_error_bar(show: bool, out: str, src: str):
     g_err_end = stop_tok
     g_err_line = line_no
     if foreign == false and g_err_file == g_active: set_error_mark(at, stop_tok) end
-    mut label := (foreign ? fname + " " : "") + T("err_line") + line_no + T("err_col") + col_no + ": " + head
+    mut label := (foreign ? fname + " " : "") + T("err_line") + line_no + T("err_col") + col_no +
+        ": " + head
     if str.Len(fix) > 0: label = label + " · " + T("err_fix") + fix end
     dom.SetText(el_errbar, label)
     dom.SetAttr(el_errbar, "title", T("err_jump"))
@@ -2296,6 +2355,7 @@ func post_job(src: str, base: str, force: bool):
     dom.SetStr(msg, "mode", g_mode)
     dom.SetStr(msg, "stdin", g_stdin)
     dom.SetProp(msg, "files", files_object())
+    dom.SetStr(msg, "live", live_ready() ? g_live_session : "")
     _p := salam_js_call(g_worker, "postMessage", msg)
     job_timer = dom.SetTimeout((): ret fail_worker("compiler_slow") end, JOB_LIMIT_MS)
 end
@@ -2305,6 +2365,16 @@ func run_now():
     if g_wasm_ready == false: ret end
     src := main_src()
     base := cache_base(src)
+    if g_live_key.Len() > 0:
+        if g_run_force == false and base == g_job_base:
+            g_job_again = false
+            set_status("live_waiting", "busy")
+            ret
+        end
+        g_job_again = true
+        abort_job()
+        ret
+    end
     if g_run_force == false and cache_has(base):
         if g_job_busy: g_job_again = true end
         show_fresh(src, false)
@@ -2347,6 +2417,107 @@ func finish_job(outputs: Outputs):
     end
 end
 
+func live_ready(): bool:
+    navigator := dom.GetProp(dom.Window(), "navigator")
+    service := dom.GetProp(navigator, "serviceWorker")
+    if salam_js_is_nullish(service): ret false end
+    ret salam_js_is_nullish(dom.GetProp(service, "controller")) == false
+end
+
+func job_superseded(): bool:
+    if g_job_again == false: ret false end
+    ret g_run_force or cache_base(main_src()) != g_job_base
+end
+
+func hide_live():
+    g_live_key = ""
+    dom.SetBool(el_livebox, "hidden", true)
+end
+
+func scroll_output():
+    dom.SetNum(el_output, "scrollTop", dom.GetNum(el_output, "scrollHeight"))
+end
+
+func ask_line(key: str, shown: str):
+    dom.ClearTimeout(job_timer)
+    g_live_key = key
+    g_live_out = shown
+    g_live_t0 = dom.Now()
+    if g_view != "run":
+        g_view = "run"
+        apply_view()
+    end
+    anim.Hide()
+    g_shown_key = ""
+    dom.SetText(el_output, shown)
+    dom.SetAttr(el_output, "class", "output")
+    set_output_dir(true)
+    show_error_bar(false, "", "")
+    set_status("live_waiting", "busy")
+    dom.SetValue(el_live_input, "")
+    dom.SetBool(el_livebox, "hidden", false)
+    scroll_output()
+    if dom.GetProp(dom.Document(), "activeElement") != el_code:
+        _f := dom.Call0(el_live_input, "focus")
+    end
+end
+
+func resume_job():
+    hide_live()
+    g_job_t0 += dom.Now() - g_live_t0
+    set_status("running", "busy")
+    job_timer = dom.SetTimeout((): ret fail_worker("compiler_slow") end, JOB_LIMIT_MS)
+end
+
+func send_line():
+    if g_live_key.Len() == 0: ret end
+    line := dom.GetValue(el_live_input)
+    navigator := dom.GetProp(dom.Window(), "navigator")
+    controller := dom.GetProp(dom.GetProp(navigator, "serviceWorker"), "controller")
+    if salam_js_is_nullish(controller):
+        stop_job()
+        ret
+    end
+    obj_ctor := salam_js_global("Object")
+    msg := obj_ctor()
+    dom.SetStr(msg, "type", "salam-stdin")
+    dom.SetStr(msg, "key", g_live_key)
+    dom.SetStr(msg, "line", line)
+    _p := salam_js_call(controller, "postMessage", msg)
+    dom.SetText(el_output, g_live_out + line + "\n")
+    scroll_output()
+    resume_job()
+end
+
+func abort_job():
+    hide_live()
+    dom.ClearTimeout(job_timer)
+    dom.ClearTimeout(boot_timer)
+    _t := dom.Call0(g_worker, "terminate")
+    g_worker_gen++
+    g_job_busy = false
+    start_worker(WORKER_RESTARTING)
+end
+
+func stop_job():
+    if g_live_key.Len() == 0: ret end
+    mut shown := g_live_out
+    g_job_again = false
+    abort_job()
+    if shown.Len() > 0 and str.EndsWith(shown, "\n") == false: shown += "\n" end
+    store_outputs(g_job_base, Outputs { run = shown + T("live_stopped") + "\n" })
+    g_cache_ms = -1
+    show_fresh(g_job_src, true)
+end
+
+func on_live_keydown(ev: i64):
+    if dom.GetBool(ev, "ctrlKey") or dom.GetBool(ev, "metaKey"): ret end
+    if dom.EventKey(ev) == "Enter" and dom.GetBool(ev, "isComposing") == false:
+        _p := dom.Call0(ev, "preventDefault")
+        send_line()
+    end
+end
+
 func start_worker(state: int):
     g_worker_state = state
     ctor := salam_js_global("Worker")
@@ -2364,6 +2535,7 @@ func on_worker_error(gen: int):
 end
 
 func fail_worker(reason: str):
+    hide_live()
     was_ready := g_worker_state == WORKER_READY
     dom.ClearTimeout(job_timer)
     dom.ClearTimeout(boot_timer)
@@ -2388,7 +2560,17 @@ func on_worker_message(gen: int, ev: i64):
         if g_job_busy == false: run_waiting() end
     else kind == "crash":
         fail_worker("compiler_crashed")
+    else g_job_busy and kind == "input" and dom.GetNum(data, "id") == (g_job_id as f64):
+        if job_superseded():
+            abort_job()
+        else:
+            g_job_again = false
+            ask_line(dom.GetStr(data, "key"), dom.GetStr(data, "out"))
+        end
+    else g_job_busy and kind == "input-lost" and dom.GetNum(data, "id") == (g_job_id as f64):
+        if g_live_key.Len() > 0: resume_job() end
     else g_job_busy and dom.GetNum(data, "id") == (g_job_id as f64):
+        hide_live()
         out := dom.GetStr(data, "out")
         mut outputs := outputs_of(out, dom.GetBool(data, "failed"), g_job_mode)
         outputs.parse_us = dom.GetNum(data, "parse") as int
@@ -2530,6 +2712,7 @@ func apply_view():
     dom.SetBool(el_preview, "hidden", show_preview == false)
     dom.SetBool(el_output, "hidden", show_preview)
     dom.SetBool(el_stdinbox, "hidden", g_view != "run" or g_mode != "app")
+    if g_view != "run" or g_mode != "app": dom.SetBool(el_livebox, "hidden", true) end
     render_runs()
 end
 
@@ -2551,6 +2734,10 @@ func apply_mode(next: str):
 end
 
 func localize_ui():
+    dom.SetAttr(el_live_input, "placeholder", T("live_hint"))
+    dom.SetAttr(el_live_input, "aria-label", T("live_hint"))
+    dom.SetText(query("#live-send"), T("live_send"))
+    dom.SetText(query("#live-stop"), T("live_stop"))
     dom.SetText(query("#stdin-label"), T("stdin"))
     dom.SetAttr(el_stdin, "placeholder", T("stdin_hint"))
     dom.SetAttr(el_stdin, "aria-label", T("stdin"))
@@ -3609,6 +3796,12 @@ func Init():
     el_stdin = by_id("stdin")
     el_stdinbox = by_id("stdinbox")
     dom.OnEvent(el_stdin, "input", (): ret on_stdin_input() end)
+    el_livebox = by_id("livebox")
+    el_live_input = by_id("live-input")
+    dom.OnEventE(el_live_input, "keydown", (ev: i64): ret on_live_keydown(ev) end)
+    dom.OnEvent(by_id("live-send"), "click", (): ret send_line() end)
+    dom.OnEvent(by_id("live-stop"), "click", (): ret stop_job() end)
+    g_live_session = str.FromInt(dom.Now() as i64)
     el_runsbox = by_id("runsbox")
     el_runs_bars = by_id("runs-bars")
     dom.OnEventE(el_runs_bars, "pointerover", (ev: i64): ret on_run_point(ev) end)

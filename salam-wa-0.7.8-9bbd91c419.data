@@ -167817,6 +167817,614 @@ end
 end
 end
 package sound
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+import env
+import gui.device
+import mem
+import str
+end
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+link framework "AudioToolbox"
+link framework "CoreAudio"
+link framework "CoreFoundation"
+extern:
+func AudioObjectGetPropertyData(item: u32, address: void*, extra: u32, data: void*, room: void*, out: void*): i32
+func AudioObjectGetPropertyDataSize(item: u32, address: void*, extra: u32, data: void*, out: void*): i32
+func AudioQueueNewInput(format: void*, done: void*, user: void*, loop: void*, mode: void*, flags: u32, out: void*): i32
+func AudioQueueSetProperty(queue: void*, what: u32, data: void*, room: u32): i32
+func AudioQueueNewOutput(format: void*, done: void*, user: void*, loop: void*, mode: void*, flags: u32, out: void*): i32
+func AudioQueueAllocateBuffer(queue: void*, bytes: u32, out: void*): i32
+func AudioQueueEnqueueBuffer(queue: void*, buffer: void*, packets: u32, list: void*): i32
+func AudioQueueStart(queue: void*, at: void*): i32
+func AudioQueueStop(queue: void*, now: u8): i32
+func AudioQueueDispose(queue: void*, now: u8): i32
+func CFStringGetCString(value: void*, out: void*, room: size, encoding: u32): u8
+func CFStringCreateWithCString(allocator: void*, text: str, encoding: u32): void*
+func CFRelease(value: void*)
+func pipe(fds: void*): int
+func fcntl(fd: int, what: int, ...): int
+func read(fd: int, into: void*, count: u64): i64
+func write(fd: int, from: void*, count: u64): i64
+end
+const _SYSTEM := 1
+const _DEVICES := 0x64657623
+const _DEFAULT_INPUT := 0x64496e20
+const _DEFAULT_OUTPUT := 0x644f7574
+const _GLOBAL := 0x676c6f62
+const _INPUT := 0x696e7074
+const _OUTPUT := 0x6f757470
+const _NAME := 0x6c6e616d
+const _UID := 0x75696420
+const _STREAMS := 0x736c6179
+const _LINEAR_PCM := 0x6c70636d
+const _SIGNED_PACKED := 12
+const _UTF8 := 0x08000100
+const _CURRENT_DEVICE := 0x61716364
+const _PLAY_BUFFERS := 8
+const _CAP_BUFFERS := 16
+mut _watch := 0
+mut _changed := false
+mut _cap_name := ""
+mut _play_name := ""
+mut _cap := null as void*
+mut _cap_ch := 1
+mut _cap_state := 0
+mut _cap_lost := 0
+mut _cap_next := -1.0
+mut _cap_read := -1
+mut _cap_write := -1
+mut _cap_buffers := Vector {} as Vector<u8*>
+mut _cap_cells := Vector {} as Vector<i64*>
+mut _cap_ready := Vector {} as Vector<int>
+mut _read := -1
+mut _write := -1
+mut _play := null as void*
+mut _play_buffers := Vector {} as Vector<u8*>
+mut _play_busy := Vector {} as Vector<int>
+mut _play_next := 0
+mut _play_size := 0
+mut _play_ch := 1
+mut _play_state := 0
+mut _play_dry := 0
+mut _play_fed := false
+mut _play_running := false
+mut _queue := Vector {} as Vector<i16>
+mut _queue_head := 0
+mut _queue_count := 0
+struct _Format:
+pub rate: f64 = 0.0
+pub id: u32 = 0 as u32
+pub flags: u32 = 0 as u32
+pub packet_bytes: u32 = 0 as u32
+pub packet_frames: u32 = 1 as u32
+pub frame_bytes: u32 = 0 as u32
+pub channels: u32 = 0 as u32
+pub bits: u32 = 16 as u32
+pub reserved: u32 = 0 as u32
+end
+export:
+func salam_sound_mac_done(user: void*, _queue: void*, buffer: void*):
+_n := write(user as i64 as int, ((buffer as i64) + (24 as i64)) as void*, 1 as u64)
+end
+func salam_sound_mac_filled(user: void*, _queue: void*, buffer: void*, stamp: void*, _packets: u32, _list: void*):
+cell := (buffer as i64*)[3] as void* as i64*
+cell[1] = (stamp as i64*)[0]
+_n := write(user as i64 as int, cell as void*, 1 as u64)
+end
+end
+func _quiet(): bool:
+ret env.Has("SALAM_NO_AUDIO_DEVICE")
+end
+func _address(selector: int, scope: int): u32*:
+a := mem.AllocateZeroed(12 as u64) as u32*
+a[0] = selector as u32
+a[1] = scope as u32
+ret a
+end
+func _property(item: u32, selector: int, scope: int, out: void*, room: int): bool:
+a := _address(selector, scope)
+n := mem.AllocateZeroed(4 as u64) as u32*
+n[0] = room as u32
+r := AudioObjectGetPropertyData(item, a as void*, 0 as u32, null, n as void*, out)
+mem.Free(n as void*)
+mem.Free(a as void*)
+ret r == 0
+end
+func _property_size(item: u32, selector: int, scope: int): int:
+a := _address(selector, scope)
+n := mem.AllocateZeroed(4 as u64) as u32*
+r := AudioObjectGetPropertyDataSize(item, a as void*, 0 as u32, null, n as void*)
+out := r == 0 ? n[0] as int : 0
+mem.Free(n as void*)
+mem.Free(a as void*)
+ret out
+end
+func _default_device(selector: int): u32:
+cell := mem.AllocateZeroed(4 as u64) as u32*
+out := _property(_SYSTEM as u32, selector, _GLOBAL, cell as void*, 4) ? cell[0] : 0 as u32
+mem.Free(cell as void*)
+ret out
+end
+func _text(item: u32, selector: int): str:
+cell := mem.AllocateZeroed(8 as u64) as void**
+mut out := ""
+if _property(item, selector, _GLOBAL, cell as void*, 8) and cell[0] != null:
+text := mem.AllocateZeroed(512 as u64) as u8*
+if (CFStringGetCString(cell[0], text as void*, 511 as size, _UTF8 as u32) as int) != 0:
+out = str.Clone(text as str)
+end
+mem.Free(text as void*)
+CFRelease(cell[0])
+end
+mem.Free(cell as void*)
+ret out
+end
+func _channels_of(item: u32, scope: int): int:
+room := _property_size(item, _STREAMS, scope)
+if room < 8:
+ret 0
+end
+list := mem.AllocateZeroed(room as u64) as u8*
+mut total := 0
+if _property(item, _STREAMS, scope, list as void*, room):
+count := (list as u32*)[0] as int
+repeat count in i:
+if 8 + (i + 1) * 16 <= room:
+total += ((list as i64 + (8 + i * 16) as i64) as u32*)[0] as int
+end
+end
+end
+mem.Free(list as void*)
+ret total
+end
+func _record(item: u32, b &: str.StringBuilder, count &: int):
+inputs := _channels_of(item, _INPUT)
+outputs := _channels_of(item, _OUTPUT)
+if inputs <= 0 and outputs <= 0:
+ret
+end
+id := _text(item, _UID)
+name := _text(item, _NAME)
+if id.Len() > 0:
+if count > 0:
+str.BufAppend(b, "\x1e")
+end
+str.BufAppend(b, id)
+str.BufAppend(b, "\x1f")
+str.BufAppend(b, name.Len() > 0 ? name : id)
+str.BufAppend(b, inputs > 0 ? "\x1f1" : "\x1f0")
+str.BufAppend(b, outputs > 0 ? "\x1f1" : "\x1f0")
+count++
+end
+mem.Free(id as void*)
+mem.Free(name as void*)
+end
+func _os_hotplug(): bool:
+ret not _quiet()
+end
+func _os_devices(): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+mut count := 0
+room := _quiet() ? 0 : _property_size(_SYSTEM as u32, _DEVICES, _GLOBAL)
+if room >= 4:
+ids := mem.AllocateZeroed(room as u64) as u32*
+if _property(_SYSTEM as u32, _DEVICES, _GLOBAL, ids as void*, room):
+repeat room / 4 in i:
+_record(ids[i], b, count)
+end
+end
+mem.Free(ids as void*)
+end
+ret str.BufStr(b)
+end
+func _listed(recording: bool, id: str): bool:
+all := _os_devices()
+records := all.Split("\x1e")
+mem.Free(all as void*)
+defer records.FreeAll()
+mut found := false
+each record in records:
+fields := record.Split("\x1f")
+if fields.Len() == 4 and fields[0] == id and fields[recording ? 2 : 3] == "1":
+found = true
+end
+fields.FreeAll()
+end
+ret found
+end
+func _os_select(recording: bool, id: str): bool:
+if _quiet():
+ret id == ""
+end
+if id != "" and not _listed(recording, id):
+ret false
+end
+copy := id == "" ? "" : str.Clone(id)
+if recording:
+if _cap_name != "":
+mem.Free(_cap_name as void*)
+end
+_cap_name = copy
+else:
+if _play_name != "":
+mem.Free(_play_name as void*)
+end
+_play_name = copy
+end
+ret true
+end
+func _os_supported(): bool:
+if _quiet():
+ret false
+end
+ret _play != null or _cap != null or _default_device(_DEFAULT_OUTPUT) != (0 as u32) or _default_device(_DEFAULT_INPUT) != (0 as u32)
+end
+func _pipe_open(into &: int, from &: int): bool:
+if from >= 0:
+ret true
+end
+cell := mem.AllocateZeroed(8 as u64) as i32*
+ok := pipe(cell as void*) == 0
+if ok:
+from = cell[0]
+into = cell[1]
+_a := fcntl(cell[0], 4, 4)
+_b := fcntl(cell[0], 2, 1)
+_c := fcntl(cell[1], 4, 4)
+_d := fcntl(cell[1], 2, 1)
+end
+mem.Free(cell as void*)
+ret ok
+end
+func _collect():
+if _read < 0:
+ret
+end
+cell := mem.AllocateZeroed(16 as u64) as u8*
+until true:
+n := read(_read, cell as void*, 16 as u64) as int
+if n <= 0:
+break
+end
+repeat n in i:
+at := cell[i] as int
+if at < _play_busy.Len():
+_play_busy[at] = 0
+end
+end
+end
+mem.Free(cell as void*)
+end
+func _follow():
+want := _cap != null or _play != null or _changed
+if want and _watch == 0:
+_watch = device.Watch(10, (): ret _due() end)
+else not want and _watch != 0:
+device.Unwatch(_watch)
+_watch = 0
+end
+end
+func _play_end(state: int):
+if _play != null:
+_s := AudioQueueStop(_play, 1 as u8)
+_d := AudioQueueDispose(_play, 1 as u8)
+_play = null
+end
+_play_buffers.Clear()
+_play_busy.Clear()
+_collect()
+_play_state = state
+_play_fed = false
+_play_running = false
+_queue_head = 0
+_queue_count = 0
+_follow()
+end
+func _in_flight(): int:
+mut n := 0
+each busy in _play_busy:
+if busy > 0:
+n++
+end
+end
+ret n
+end
+func _pump():
+if _play == null:
+ret
+end
+_collect()
+mut flying := _in_flight()
+if _play_fed and flying == 0:
+_play_dry++
+_play_fed = false
+end
+until _queue_count >= _play_ch and _play_busy[_play_next] == 0:
+if _queue_count < _play_size and flying > 1:
+break
+end
+mut n := _queue_count < _play_size ? _queue_count : _play_size
+n -= n % _play_ch
+buffer := _play_buffers[_play_next]
+if flying == 0 and _play_running:
+_s := AudioQueueStop(_play, 1 as u8)
+_play_running = false
+end
+out := (buffer as i64*)[1] as void* as i16*
+repeat n in i:
+out[i] = _queue[(_queue_head + i) % _queue.Len()]
+end
+(buffer as u32*)[4] = (n * 2) as u32
+if AudioQueueEnqueueBuffer(_play, buffer as void*, 0 as u32, null) != 0:
+_changed = true
+_play_end(4)
+ret
+end
+_play_busy[_play_next] = n
+_play_next = (_play_next + 1) % _PLAY_BUFFERS
+_queue_head = (_queue_head + n) % _queue.Len()
+_queue_count -= n
+_play_fed = true
+flying++
+end
+if not _play_running and flying > 0:
+if AudioQueueStart(_play, null) != 0:
+_changed = true
+_play_end(4)
+ret
+end
+_play_running = true
+end
+end
+func _cap_collect():
+if _cap == null:
+ret
+end
+cell := mem.AllocateZeroed(_CAP_BUFFERS as u64) as u8*
+until true:
+n := read(_cap_read, cell as void*, _CAP_BUFFERS as u64) as int
+if n <= 0:
+break
+end
+repeat n in i:
+_cap_ready.Push(cell[i] as int)
+end
+end
+mem.Free(cell as void*)
+end
+func _due(): bool:
+_pump()
+_cap_collect()
+news := _changed
+_changed = false
+_follow()
+ret _cap_ready.Len() > 0 or news
+end
+func _cap_end(state: int):
+if _cap != null:
+_s := AudioQueueStop(_cap, 1 as u8)
+_d := AudioQueueDispose(_cap, 1 as u8)
+_cap = null
+end
+if _cap_read >= 0:
+cell := mem.AllocateZeroed(64 as u64) as void*
+until (read(_cap_read, cell, 64 as u64) as int) > 0:
+continue
+end
+mem.Free(cell)
+end
+each owned in _cap_cells:
+mem.Free(owned as void*)
+end
+_cap_cells.Clear()
+_cap_buffers.Clear()
+_cap_ready.Clear()
+_cap_state = state
+_follow()
+end
+func _cap_fill(bytes: int): bool:
+repeat _CAP_BUFFERS in i:
+cell := mem.AllocateZeroed(8 as u64) as void**
+r := AudioQueueAllocateBuffer(_cap, bytes as u32, cell as void*)
+buffer := cell[0] as u8*
+mem.Free(cell as void*)
+if r != 0:
+ret false
+end
+owned := mem.AllocateZeroed(16 as u64) as i64*
+(owned as u8*)[0] = i as u8
+(buffer as i64*)[3] = owned as i64
+_cap_cells.Push(owned)
+_cap_buffers.Push(buffer)
+if AudioQueueEnqueueBuffer(_cap, buffer as void*, 0 as u32, null) != 0:
+ret false
+end
+end
+ret true
+end
+func _os_capture_start(rate: int, channels: int, voice: bool): bool:
+_cap_end(0)
+_cap_lost = 0
+_cap_next = -1.0
+if _os_supported() and _pipe_open(_cap_write, _cap_read):
+_cap = _queue_open(rate, channels, true)
+end
+if _cap == null or not _cap_fill(rate / (voice ? 100 : 50) * channels * 2) or AudioQueueStart(_cap, null) != 0:
+_cap_end(_os_supported() ? 4 : 0)
+ret false
+end
+_cap_ch = channels
+_cap_state = 2
+_follow()
+ret true
+end
+func _os_capture_stop(): bool:
+_cap_end(0)
+ret true
+end
+func _os_capture_read(out &: Vector<i16>): int:
+out.Clear()
+_cap_collect()
+if _cap == null or _cap_ready.Len() == 0:
+ret 0
+end
+at := _cap_ready[0]
+_cap_ready.RemoveAt(0)
+buffer := _cap_buffers[at]
+samples := (buffer as i64*)[1] as void* as i16*
+count := (buffer as u32*)[4] as int / 2
+repeat count in i:
+out.Push(samples[i])
+end
+began := (((_cap_cells[at] as i64) + (8 as i64)) as f64*)[0]
+if _cap_next >= 0.0 and began > _cap_next:
+_cap_lost += _cap_ch * ((began - _cap_next) as int)
+end
+_cap_next = began + ((count / _cap_ch) as f64)
+if AudioQueueEnqueueBuffer(_cap, buffer as void*, 0 as u32, null) != 0:
+_changed = true
+_cap_end(4)
+end
+ret count
+end
+func _queue_use(queue: void*, id: str): bool:
+if id == "":
+ret true
+end
+cell := mem.AllocateZeroed(8 as u64) as void**
+cell[0] = CFStringCreateWithCString(null, id, _UTF8 as u32)
+ok := cell[0] != null and AudioQueueSetProperty(queue, _CURRENT_DEVICE as u32, cell as void*, 8 as u32) == 0
+if cell[0] != null:
+CFRelease(cell[0])
+end
+mem.Free(cell as void*)
+ret ok
+end
+func _queue_open(rate: int, channels: int, recording: bool): void*:
+format := mem.AllocateZeroed(40 as u64) as _Format*
+format[0].rate = rate as f64
+format[0].id = _LINEAR_PCM as u32
+format[0].flags = _SIGNED_PACKED as u32
+format[0].packet_bytes = (channels * 2) as u32
+format[0].packet_frames = 1 as u32
+format[0].frame_bytes = (channels * 2) as u32
+format[0].channels = channels as u32
+format[0].bits = 16 as u32
+cell := mem.AllocateZeroed(8 as u64) as void**
+mut r := 0 as i32
+if recording:
+r = AudioQueueNewInput(
+format as void*,
+&salam_sound_mac_filled,
+_cap_write as i64 as void*,
+null,
+null,
+0 as u32,
+cell as void*
+)
+else:
+r = AudioQueueNewOutput(
+format as void*,
+&salam_sound_mac_done,
+_write as i64 as void*,
+null,
+null,
+0 as u32,
+cell as void*
+)
+end
+mut handle := r == 0 ? cell[0] : null as void*
+mem.Free(cell as void*)
+mem.Free(format as void*)
+if handle != null and not _queue_use(handle, recording ? _cap_name : _play_name):
+_d := AudioQueueDispose(handle, 1 as u8)
+handle = null
+end
+ret handle
+end
+func _os_play_start(rate: int, channels: int, voice: bool): bool:
+_play_end(0)
+_play_dry = 0
+if _os_supported() and _pipe_open(_write, _read):
+_play = _queue_open(rate, channels, false)
+end
+if _play == null:
+_play_state = _os_supported() ? 4 : 0
+ret false
+end
+_play_ch = channels
+_play_size = rate / (voice ? 100 : 50) * channels
+_play_next = 0
+repeat _PLAY_BUFFERS in i:
+cell := mem.AllocateZeroed(8 as u64) as void**
+r := AudioQueueAllocateBuffer(_play, (_play_size * 2) as u32, cell as void*)
+buffer := cell[0] as u8*
+mem.Free(cell as void*)
+if r != 0:
+_play_end(4)
+ret false
+end
+(buffer as i64*)[3] = i as i64
+_play_buffers.Push(buffer)
+_play_busy.Push(0)
+end
+if AudioQueueStart(_play, null) != 0:
+_play_end(4)
+ret false
+end
+_s := AudioQueueStop(_play, 1 as u8)
+_play_state = 2
+_queue.Clear()
+_queue.Zeros(rate * channels * 10)
+_follow()
+ret true
+end
+func _os_play_write(samples: Vector<i16>): int:
+if _play == null:
+ret 0
+end
+room := _queue.Len() - _queue_count
+took := samples.Len() < room ? samples.Len() : room
+repeat took in i:
+_queue[(_queue_head + _queue_count + i) % _queue.Len()] = samples[i]
+end
+_queue_count += took
+_pump()
+ret took
+end
+func _os_play_stop(): bool:
+_play_end(0)
+ret true
+end
+func _os_route(r: int): bool:
+ret r == 0
+end
+func _os_tick(): bool:
+_pump()
+_cap_collect()
+ret _cap_ready.Len() > 0
+end
+func _play_left(): int:
+_collect()
+mut n := _queue_count
+each busy in _play_busy:
+n += busy
+end
+ret n
+end
+func _os_info(what: int): int:
+ret match what:
+0: _cap_state end
+1: _play_state end
+5: _play_left() end
+6: _cap_lost end
+7: _play_dry end
+else: 0 end
+end
+end
+end
+package sound
 import mem
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 import str
@@ -167909,10 +168517,10 @@ ret salam_host_audio_info(what)
 end
 end
 package sound
-if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not defined(SALAM_JS):
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC and not defined(SALAM_JS):
 import str
 end
-if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not defined(SALAM_JS):
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC and not defined(SALAM_JS):
 func _os_hotplug(): bool:
 ret false
 end

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `ble.ScanManufacturer` works in the browser, and the Bluetooth phone example connects: it shows the beats per minute of a heart rate sensor and talks to an ESP32-C3 running `examples/esp32c3/ble_board.salam`. The MIDI phone example plays the notes of a keyboard. Checked in headless Chromium with stand-in devices, not with real ones. Part of #5656 and #5663.
 - `device.speech` turns speech into text on Windows: `StartListening` uses the speech recognizer of the system (SAPI) with partial and final results, on the machine. It works only for languages with an installed recognizer, and Windows has none for Persian or Arabic. Tried on a Windows runner with a WAV file in place of the microphone, not with a real microphone. Part of #5669.
 - `sound.SetRoute` on Android also moves media playback, not only call audio. Compiled by CI only, not tried on a phone. Part of #5650.
 - `ble.ScanManufacturer` scans by manufacturer data on Android and iOS, and iOS queues writes without a response until the system has room for them. Compiled by CI only, not tried with a Bluetooth device. Part of #5656.

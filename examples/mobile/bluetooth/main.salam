@@ -13,12 +13,23 @@
 
 import device.ble
 import gui.device
+import str
+
+const board_service := "ffe0"
+const board_text := "ffe1"
 
 mut found := Vector {} as Vector<device.BluetoothDevice>
 mut state := ""
 mut scanning := false
 mut note := ""
 mut ready := false
+mut current := ""
+mut link := ""
+mut attached := false
+mut heart := ""
+mut has_board := false
+mut reply := ""
+mut sent := 0
 
 func state_name(): str:
     ret match device.BluetoothStatus():
@@ -36,12 +47,120 @@ func refresh():
     found = device.BluetoothDevices()
 end
 
+func forget():
+    current = ""
+    attached = false
+    heart = ""
+    has_board = false
+    reply = ""
+end
+
+func on_beat(data: Vector<u8>):
+    beat := ble.ParseHeartRate(data)
+    if not beat.contact:
+        heart = "No skin contact"
+    else beat.bpm > 0:
+        heart = beat.bpm + " bpm"
+    end
+    beat.intervals.Free()
+    data.Free()
+end
+
+func on_reply(data: Vector<u8>):
+    mut b := str.NewBuilder()
+    each x in data:
+        str.BufAppendChar(b, x as int)
+    end
+    reply = "The board says " + str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    data.Free()
+end
+
+func attach():
+    attached = true
+    link = "Connected. No heart rate or board service here."
+    services := ble.Services(current)
+    each s in services:
+        each c in s.characteristics:
+            if ble.SameUuid(s.uuid, ble.heart_rate_service) and ble.SameUuid(
+                c.uuid, ble.heart_rate_measurement
+            ):
+                link = "Connected to a heart rate sensor"
+                heart = "Waiting for a beat..."
+                ble.Subscribe(current, s.uuid, c.uuid, (data: Vector<u8>): on_beat(data) end)
+            else ble.SameUuid(s.uuid, board_service) and ble.SameUuid(c.uuid, board_text):
+                link = "Connected to a board"
+                has_board = true
+                ble.Subscribe(current, s.uuid, c.uuid, (data: Vector<u8>): on_reply(data) end)
+            end
+        end
+    end
+end
+
+func follow():
+    if current == "":
+        ret
+    end
+    state := ble.State(current)
+    if state == ble.ConnectionState.Connected:
+        if not attached:
+            attach()
+        end
+    else state == ble.ConnectionState.Connecting:
+        link = "Connecting..."
+    else:
+        link = state == ble.ConnectionState.Failed ? "Could not connect." : "Disconnected."
+        forget()
+    end
+end
+
+func disconnect():
+    if current != "":
+        ble.Disconnect(current)
+        forget()
+        link = "Disconnected."
+    end
+end
+
+func connect(i: int):
+    disconnect()
+    note = ""
+    id := str.Clone(found[i].id)
+    device.StopBluetoothScan()
+    if ble.Connect(id):
+        current = id
+        link = "Connecting..."
+    else:
+        link = "Could not connect."
+    end
+    refresh()
+end
+
+func send():
+    sent++
+    text := "hello " + sent
+    raw := text as u8*
+    mut data := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        data.Push(raw[i])
+    end
+    if not ble.Write(current, board_service, board_text, data, true):
+        reply = "Could not send."
+    end
+    data.Free()
+end
+
+func changed():
+    refresh()
+    follow()
+end
+
 func start():
     if ready:
         ret
     end
     ready = true
-    device.OnChange((): refresh() end)
+    device.OnChange((): changed() end)
     refresh()
 end
 
@@ -173,15 +292,57 @@ page:
             id = "note"
             content = note
         end
+        if link != "":
+            paragraph:
+                id = "link"
+                content = link
+            end
+        end
+        if heart != "":
+            heading:
+                id = "heart-rate"
+                size = 2
+                content = heart
+            end
+        end
+        if has_board:
+            button:
+                id = "send"
+                padding = 10, 14
+                radius = 8
+                click = send
+                content = "Send hello"
+            end
+            paragraph:
+                id = "reply"
+                content = reply
+            end
+        end
+        if current != "":
+            button:
+                id = "disconnect"
+                padding = 10, 14
+                radius = 8
+                click = disconnect
+                content = "Disconnect"
+            end
+        end
         paragraph:
-            content = found.Len() + " devices"
+            content = found.Len() + " devices. Tap one to connect."
         end
         list:
             each i, _ in found:
                 item:
                     key = i
-                    padding = 10, 0
-                    content = describe(i)
+                    padding = 4, 0
+                    button:
+                        id = "device-" + i
+                        width = 100%
+                        padding = 10, 14
+                        radius = 8
+                        click = (): connect(i) end
+                        content = describe(i)
+                    end
                 end
             end
         end

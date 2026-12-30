@@ -12,10 +12,10 @@ single `page:` file next to a `salam.toml`.
 | [permissions](permissions/main.salam)     | asking for permissions, location, notifications, camera                                        | camera, microphone, location, notifications     |
 | [contacts](contacts/main.salam)           | reading and searching the contact list, copy, share                                            | contacts                                        |
 | [calendar](calendar/main.salam)           | events of the next seven days from the system calendar, adding and deleting one                | calendar                                        |
-| [bluetooth](bluetooth/main.salam)         | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
+| [bluetooth](bluetooth/main.salam)         | Low Energy scan, connect, heart rate, a board running `hw.ble`                                 | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)           | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)               | live camera frames: back and front camera, frame size and rate, torch, recording an MP4        | camera                                          |
-| [midi](midi/main.salam)                   | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
+| [midi](midi/main.salam)                   | MIDI devices: ports, notes of a keyboard played with a synth                                   | none                                            |
 | [webview](webview/main.salam)             | a web page inside the app: change its address, loaded and error messages, back button          | none                                            |
 | [player](player/main.salam)               | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
 | [music](music/main.salam)                 | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
@@ -101,14 +101,13 @@ salam build --platform=web main.salam --output=index.html
 | login         | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
 | vault         | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts      | Does not build. A page cannot read the contact list.                                                             |
-| bluetooth     | Does not build. A page cannot scan for Bluetooth devices.                                                        |
 | share         | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
 | telephony     | Opens the dialer and the message app. Everything else needs an Android phone.                                    |
 | pages         | Works with a webcam as on a phone, and the PDF is kept in the page's own storage.                                |
 | cast          | Casting is not available in a browser, and the app says so.                                                      |
 | system_events | Logs what the browser tells: power, heat, displays, network and language.                                        |
 
-`vault`, `contacts` and `bluetooth` stop with error E350, which names the call. To share a program
+`vault` and `contacts` stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.
 
 Things that differ in a browser:
@@ -145,7 +144,12 @@ that step belongs on your server. It has not been run against GitHub.
   the rest of the phone.
 - The gallery shows the photos this app saved, not the whole photo library. The
   system picker and camera app hand over one photo at a time.
-- The Bluetooth app finds devices. It does not connect to them or move data.
+- The Bluetooth app scans; tap a device to connect. A heart rate sensor shows its
+  beats per minute. A board running
+  [ble_board.salam](../esp32c3/ble_board.salam) answers "Send hello" with the same
+  text. Build that program for an ESP32-C3 through ESP-IDF, see
+  [docs/FREESTANDING.md](../../docs/FREESTANDING.md). Neither has been tried with a
+  real device.
 - Android only shows the fingerprint or face prompt on Android 10 and newer.
 - `main.script` and `main.out` next to each app are the headless UI test that CI
   runs.

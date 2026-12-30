@@ -306,6 +306,11 @@ starts, and `idf_radio.c` starts the host lazily at that first call.
 
 ### Building and linking
 
+[examples/esp32c3/ble_board.salam](../examples/esp32c3/ble_board.salam) is a
+ready program: it advertises as `salam-board` and sends back what is written to
+it, which the [Bluetooth phone example](../examples/mobile/bluetooth/main.salam)
+connects to.
+
 1. Build the program as an object. The installed compiler's command is
    `salam obj`; a compiler that knows the board triple also accepts
    `--target=riscv32-esp32c3-none`, and `riscv32-unknown-none` works for an

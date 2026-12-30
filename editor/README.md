@@ -113,7 +113,8 @@ run in milliseconds, measured around the whole call into the compiler (it
 includes the worker round trip). Under the recent runs, a second line shows
 the time to lex and parse the open file, the time the interpreter spent running
 the program (console programs only) and the current size of the WebAssembly
-heap, which covers the compiler and the program and only grows.
+heap, which covers the compiler and the program; it usually grows between runs
+and is reset when it gets too large.
 
 ## ↩️ Undo and redo
 

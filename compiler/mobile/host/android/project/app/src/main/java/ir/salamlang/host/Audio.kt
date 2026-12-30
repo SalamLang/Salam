@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import java.util.concurrent.atomic.AtomicReference
 
 object Audio {
     private const val ROUTE_DEFAULT = 0
@@ -50,7 +51,7 @@ object Audio {
     private var voicePlay = false
     private var routeSet = ROUTE_DEFAULT
 
-    @Volatile private var playTrack: AudioTrack? = null
+    private val playTrack = AtomicReference<AudioTrack?>(null)
     private var listening = false
     private var deviceCallback: Any? = null
     private var focusRequest: Any? = null
@@ -192,7 +193,7 @@ object Audio {
                 return 0
             }
             voicePlay = voice != 0
-            playTrack = track
+            playTrack.set(track)
             updateMode(am)
             listen(am)
             requestFocus(am, attrs)
@@ -219,6 +220,8 @@ object Audio {
                     track.stop()
                 } catch (e: Exception) {
                 }
+                // A newer stream may have taken the place already.
+                playTrack.compareAndSet(track, null)
                 track.release()
             }, "salam-audio-out")
             playThread = t
@@ -229,7 +232,7 @@ object Audio {
 
     private fun stopPlay() {
         playRun++
-        playTrack = null
+        playTrack.set(null)
         playThread?.join(1000)
         playThread = null
         voicePlay = false
@@ -349,7 +352,7 @@ object Audio {
 
     // The playing stream when it is media, which the communication device does
     // not move.
-    private fun mediaTrack(): AudioTrack? = if (voicePlay || Build.VERSION.SDK_INT < 23) null else playTrack
+    private fun mediaTrack(): AudioTrack? = if (voicePlay || Build.VERSION.SDK_INT < 23) null else playTrack.get()
 
     private fun mediaOutput(am: AudioManager, route: Int): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT < 23) return null
@@ -412,9 +415,13 @@ object Audio {
         return try {
             synchronized(lock) {
                 val media = mediaTrack()
-                if (media != null) {
+                if (media != null && voiceCapture) {
+                    // The microphone moves even when media has no such output.
+                    if (!routeCommunication(am, route)) return false
+                    if (!routeMedia(am, media, route)) routeMedia(am, media, ROUTE_DEFAULT)
+                } else if (media != null) {
                     if (!routeMedia(am, media, route)) return false
-                    routeCommunication(am, if (voiceCapture) route else ROUTE_DEFAULT)
+                    routeCommunication(am, ROUTE_DEFAULT)
                 } else if (!routeCommunication(am, route)) {
                     // With nothing open the route is kept for the next stream.
                     if (voiceCapture || voicePlay || mediaOutput(am, route) == null) return false

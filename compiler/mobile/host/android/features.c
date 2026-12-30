@@ -7,6 +7,7 @@
 #include "feature_camera.c"
 #include "feature_files.c"
 #include "feature_gamepad.c"
+#include "feature_geocode.c"
 #include "feature_haptic.c"
 #include "feature_keystore.c"
 #include "feature_launcher.c"

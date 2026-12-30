@@ -28,6 +28,10 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         func MIDIClientDispose(client: u32): i32
         func MIDIInputPortCreate(client: u32, name: void*, hear: void*, user: void*, out: void*): i32
         func MIDIOutputPortCreate(client: u32, name: void*, out: void*): i32
+        func MIDISourceCreate(client: u32, name: void*, out: void*): i32
+        func MIDIDestinationCreate(client: u32, name: void*, hear: void*, user: void*, out: void*): i32
+        func MIDIEndpointDispose(endpoint: u32): i32
+        func MIDIReceived(source: u32, list: void*): i32
         func MIDIGetNumberOfSources(): usize
         func MIDIGetSource(index: usize): u32
         func MIDIGetNumberOfDestinations(): usize
@@ -40,29 +44,33 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         func CFStringCreateWithCString(allocator: void*, text: str, encoding: u32): void*
         func CFStringGetCString(value: void*, out: void*, room: size, encoding: u32): u8
         func CFRelease(value: void*)
+        func CFRunLoopGetCurrent(): void*
+        func CFRunLoopCopyCurrentMode(loop: void*): void*
+        func CFRunLoopRunInMode(mode: void*, seconds: f64, after_one: u8): i32
         func mach_absolute_time(): u64
         func mach_timebase_info(out: void*): int
         func pipe(fds: void*): int
         func fcntl(fd: int, what: int, ...): int
-        func read(fd: int, into: void*, count: usize): size
-        func write(fd: int, from: void*, count: usize): size
+        func read(fd: int, into: void*, count: u64): i64
+        func write(fd: int, from: void*, count: u64): i64
         func close(fd: int): int
     end
 
     const _UTF8 := 0x08000100
     const _PIECE := 240
     const _HEAD := 16
+    const _LANE := 16
 
     mut _cm_client := 0 as u32
     mut _cm_in := 0 as u32
     mut _cm_out := 0 as u32
     mut _cm_read := -1
     mut _cm_write := -1
-    mut _cm_cell := null as u8*
+    mut _cm_lane := null as u8*
+    mut _cm_spare := Vector {} as Vector<i64>
     mut _cm_tick := 0.0
     mut _cm_watch := 0
     mut _cm_flags := 0
-    mut _cm_gap := false
 
     mut _cm_next := 0 as i64
     mut _cm_tags := 0
@@ -75,30 +83,39 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         pub item: u32 = 0 as u32
         pub tag: int = 0
         pub incoming: bool = false
+        pub made: bool = false
+        pub lane: u8* = null
         pub parser: Parser = Parser {}
     end
 
     export:
         func salam_midi_mac_hear(list: void*, _user: void*, source: void*):
-            _cm_hear(list as u8*, source as i64)
+            _cm_hear(list as u8*, source as i64, _cm_lane)
+        end
+
+        func salam_midi_mac_take(list: void*, lane: void*, _source: void*):
+            _cm_hear(list as u8*, (lane as i64*)[0], lane as u8*)
         end
     end
 
-    func _cm_hear(list: u8*, tag: i64):
+    func _cm_hear(list: u8*, tag: i64, lane: u8*):
         mut p := (list as i64) + (4 as i64)
-        head := _cm_cell as i64*
+        gap := lane as i64*
+        cell := ((lane as i64) + (_LANE as i64)) as u8*
+        head := cell as i64*
         repeat (list as u32*)[0] as int:
             packet := p as u8*
             count := (packet[8] as int) | ((packet[9] as int) << 8)
             mut at := 0
             until at < count:
                 n := count - at > _PIECE ? _PIECE : count - at
-                head[0] = (tag << 16) | (n as i64) | (_cm_gap ? 0x8000 as i64 : 0 as i64)
+                head[0] = (tag << 16) | (n as i64) | (gap[1] != (0 as i64) ? 0x8000 as i64 : 0 as i64)
                 head[1] = (packet as i64*)[0]
                 repeat n in k:
-                    _cm_cell[_HEAD + k] = packet[10 + at + k]
+                    cell[_HEAD + k] = packet[10 + at + k]
                 end
-                _cm_gap = (write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize) as int) != _HEAD + n
+                sent := write(_cm_write, cell as void*, (_HEAD + n) as u64) as int
+                gap[1] = (sent != _HEAD + n ? 1 as i64 : 0 as i64)
                 at += n
             end
             p += (10 + count) as i64
@@ -146,6 +163,15 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         ret out
     end
 
+    func _cm_own(item: u32): bool:
+        repeat _cm_files.Len() in i:
+            if _cm_files[i].made and _cm_files[i].item == item:
+                ret true
+            end
+        end
+        ret false
+    end
+
     func _cm_total(incoming: bool): int:
         ret incoming ? MIDIGetNumberOfSources() as int : MIDIGetNumberOfDestinations() as int
     end
@@ -160,10 +186,13 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             incoming := side == 0
             repeat _cm_total(incoming) in i:
                 item := _cm_item(incoming, i)
-                title := _cm_title(item)
-                out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) +
-                    "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
-                mem.Free(title as void*)
+                uid := _cm_uid(item)
+                if uid != 0 and not _cm_own(item):
+                    title := _cm_title(item)
+                    out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(uid) +
+                        "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
+                    mem.Free(title as void*)
+                end
             end
         end
         ret out
@@ -190,7 +219,12 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
     end
 
     func _cm_drop(i: int):
-        if _cm_files[i].incoming:
+        if _cm_files[i].made:
+            _e := MIDIEndpointDispose(_cm_files[i].item)
+            if _cm_files[i].lane != null:
+                _cm_spare.Push(_cm_files[i].lane as i64)
+            end
+        else _cm_files[i].incoming:
             _d := MIDIPortDisconnectSource(_cm_in, _cm_files[i].item)
         end
         _cm_files.RemoveAt(i)
@@ -224,10 +258,10 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
 
     func _cm_drain():
         cell := mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
-        until (read(_cm_read, cell as void*, _HEAD as usize) as int) == _HEAD:
+        until (read(_cm_read, cell as void*, _HEAD as u64) as int) == _HEAD:
             word := (cell as i64*)[0]
             n := (word & (0x7fff as i64)) as int
-            got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as usize) as int
+            got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as u64) as int
             if (word & (0x8000 as i64)) != (0 as i64):
                 _cm_forget_partial()
             end
@@ -238,12 +272,24 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         mem.Free(cell as void*)
     end
 
+    func _cm_turn():
+        running := CFRunLoopCopyCurrentMode(CFRunLoopGetCurrent())
+        if running != null:
+            CFRelease(running)
+            ret
+        end
+        mode := _cm_name("kCFRunLoopDefaultMode")
+        _r := CFRunLoopRunInMode(mode, 0.0, 0 as u8)
+        CFRelease(mode)
+    end
+
     func _cm_rescan():
         now := time.MonoMillis()
         if now < _cm_next:
             ret
         end
         _cm_next = now + (500 as i64)
+        _cm_turn()
         rows := _cm_scan()
         if rows == _cm_rows:
             ret
@@ -252,7 +298,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         _cm_flags |= 2
         mut i := _cm_files.Len() - 1
         until i >= 0:
-            if _cm_look(_cm_files[i].id) == (0 as u32):
+            if not _cm_files[i].made and _cm_look(_cm_files[i].id) == (0 as u32):
                 _cm_drop(i)
             end
             i--
@@ -277,7 +323,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
                 _a := fcntl(fd, 4, 4)
                 _b := fcntl(fd, 2, 1)
             end
-            _cm_cell = mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
+            _cm_lane = mem.AllocateZeroed((_LANE + _HEAD + _PIECE) as u64) as u8*
             base := mem.AllocateZeroed(8 as u64) as u32*
             _t := mach_timebase_info(base as void*)
             _cm_tick = (base[0] as f64) / (base[1] as f64) / 1000000000.0
@@ -316,11 +362,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
     end
 
     func _os_can_virtual(): bool:
-        ret false
-    end
-
-    func _os_open_virtual(_name: str, _receives: bool): str:
-        ret ""
+        ret true
     end
 
     func _os_supported(): bool:
@@ -393,6 +435,47 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         ret true
     end
 
+    func _cm_spare_lane(): u8*:
+        n := _cm_spare.Len()
+        if n > 0:
+            lane := _cm_spare[n - 1] as u8*
+            _cm_spare.RemoveAt(n - 1)
+            ret lane
+        end
+        ret mem.AllocateZeroed((_LANE + _HEAD + _PIECE) as u64) as u8*
+    end
+
+    func _os_open_virtual(name: str, receives: bool): str:
+        title := _cm_name(name)
+        if title == null:
+            ret ""
+        end
+        _cm_tags++
+        cell := mem.AllocateZeroed(8 as u64) as u32*
+        mut lane := null as u8*
+        mut ok := false
+        if receives:
+            lane = _cm_spare_lane()
+            (lane as i64*)[0] = _cm_tags as i64
+            (lane as i64*)[1] = 0 as i64
+            ok = MIDIDestinationCreate(_cm_client, title, &salam_midi_mac_take, lane as void*, cell as void*) == 0
+            if not ok:
+                _cm_spare.Push(lane as i64)
+            end
+        else:
+            ok = MIDISourceCreate(_cm_client, title, cell as void*) == 0
+        end
+        mut id := ""
+        if ok:
+            id = (receives ? "in:" : "out:") + "virtual:" + str.FromInt(_cm_tags)
+            _cm_files.Push(_CmFile { id = str.Clone(id), item = cell[0], tag = _cm_tags, incoming = receives,
+                made = true, lane = lane })
+        end
+        mem.Free(cell as void*)
+        CFRelease(title)
+        ret id
+    end
+
     func _os_close(id: str):
         i := _cm_find(id)
         if i >= 0:
@@ -409,12 +492,16 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         ret out
     end
 
-    func _cm_packet(list: u8*, item: u32, bytes: Vector<u8>, at: int, n: int): bool:
+    func _cm_packet(list: u8*, item: u32, made: bool, bytes: Vector<u8>, at: int, n: int): bool:
         (list as u32*)[0] = 1 as u32
         list[12] = (n & 255) as u8
         list[13] = (n >> 8) as u8
         repeat n in k:
             list[14 + k] = bytes[at + k]
+        end
+        if made:
+            (((list as i64) + (4 as i64)) as u64*)[0] = mach_absolute_time()
+            ret MIDIReceived(item, list as void*) == 0
         end
         ret MIDISend(_cm_out, item, list as void*) == 0
     end
@@ -426,6 +513,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         end
         list := mem.AllocateZeroed(1088 as u64) as u8*
         item := _cm_files[i].item
+        made := _cm_files[i].made
         mut at := 0
         mut ok := true
         until ok and at < bytes.Len():
@@ -433,14 +521,14 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             if (bytes[at] as int) == 0xf0:
                 until ok and at < stop:
                     n := stop - at > 1024 ? 1024 : stop - at
-                    ok = _cm_packet(list, item, bytes, at, n)
+                    ok = _cm_packet(list, item, made, bytes, at, n)
                     at += n
                 end
             else:
                 until stop < bytes.Len() and (bytes[stop] as int) != 0xf0 and _msg_end(bytes, stop) - at <= 1024:
                     stop = _msg_end(bytes, stop)
                 end
-                ok = _cm_packet(list, item, bytes, at, stop - at)
+                ok = _cm_packet(list, item, made, bytes, at, stop - at)
                 at = stop
             end
         end

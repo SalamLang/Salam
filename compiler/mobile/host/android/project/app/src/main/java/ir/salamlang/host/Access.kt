@@ -42,7 +42,7 @@ class AccessItem(
         const val MULTILINE = 256
         const val CLICKABLE = 512
 
-        private fun unescape(s: String): String {
+        fun unescape(s: String): String {
             if (s.indexOf('\\') < 0) return s
             val out = StringBuilder()
             var i = 0

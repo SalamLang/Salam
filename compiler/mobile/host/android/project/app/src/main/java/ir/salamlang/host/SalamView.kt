@@ -1,8 +1,11 @@
 package ir.salamlang.host
 
+import android.annotation.TargetApi
 import android.content.Context
+import android.graphics.Rect
 import android.os.Build
 import android.text.InputType
+import android.util.SparseArray
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceView
@@ -15,9 +18,16 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 
+/* One input of the page, offered to the Autofill service as a virtual view. */
+private class FillField(val id: Int, val cfg: Int, val form: Int, val bounds: IntArray, val value: String)
+
 class SalamView(context: Context) : SurfaceView(context) {
-    /* The IME config of the focused field while it takes part in Autofill, 0 otherwise. */
-    private var fillCfg = 0
+    private var fields = LinkedHashMap<Int, FillField>()
+    private var focusCfg = 0
+    private var entered = View.NO_ID
+
+    /* The form of the last entered field. Only its fields are offered, so a sign-in and a sign-up form on one page stay apart. */
+    private var form: Int? = null
 
     private val access: SalamAccess? = if (Build.VERSION.SDK_INT >= 16) SalamAccess(this) else null
 
@@ -30,6 +40,24 @@ class SalamView(context: Context) : SurfaceView(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         access?.attach()
+        autofillState()
+        autofillFields(Host.autofill)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) autofillState()
+    }
+
+    /* The page sends its inputs and their values only while an Autofill service is on. */
+    private fun autofillState() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val on = context.getSystemService(AutofillManager::class.java)?.isEnabled == true
+        if (!on) {
+            Host.autofill = ""
+            autofillFields("")
+        }
+        Host.nativeAutofillOn(on)
     }
 
     override fun onDetachedFromWindow() {
@@ -65,48 +93,107 @@ class SalamView(context: Context) : SurfaceView(context) {
 
     /* Called on the UI thread when the focused text field changes; cfg is 0 when no text field has focus. */
     fun autofillField(cfg: Int) {
-        if (Build.VERSION.SDK_INT < 26) return
-        val next = if (cfg != 0 && hints(cfg).isNotEmpty()) cfg else 0
-        if (next == fillCfg) return
-        val am = context.getSystemService(AutofillManager::class.java)
-        if (fillCfg != 0 && am != null) {
-            am.notifyViewExited(this)
-            am.cancel()
-        }
-        fillCfg = next
-        importantForAutofill = if (next != 0) View.IMPORTANT_FOR_AUTOFILL_YES else View.IMPORTANT_FOR_AUTOFILL_NO
-        if (next != 0 && am != null && hasFocus()) am.notifyViewEntered(this)
+        focusCfg = cfg
+        if (Build.VERSION.SDK_INT >= 26) enterField()
     }
 
-    override fun getAutofillType(): Int = if (fillCfg != 0) View.AUTOFILL_TYPE_TEXT else View.AUTOFILL_TYPE_NONE
+    /* A new list of the inputs the page offers for Autofill: id, IME config, form, bounds and value per line. */
+    fun autofillFields(list: String) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val next = LinkedHashMap<Int, FillField>()
+        for (line in list.split('\n')) {
+            val f = line.split('\t')
+            if (f.size != 8) continue
+            val n = IntArray(7) { f[it].toIntOrNull() ?: 0 }
+            if (hints(n[1]).isEmpty()) continue
+            next[n[0]] = FillField(n[0], n[1], n[2], intArrayOf(n[3], n[4], n[5], n[6]), AccessItem.unescape(f[7]))
+        }
+        val old = fields
+        fields = next
+        importantForAutofill = if (next.isNotEmpty()) View.IMPORTANT_FOR_AUTOFILL_YES else View.IMPORTANT_FOR_AUTOFILL_NO
+        val am = context.getSystemService(AutofillManager::class.java) ?: return
+        enterField()
+        for (field in next.values) {
+            val before = old[field.id]
+            if (before == null) {
+                if (Build.VERSION.SDK_INT >= 27) am.notifyViewVisibilityChanged(this, field.id, true)
+            } else if (before.value != field.value && field.form == form) {
+                am.notifyValueChanged(this, field.id, AutofillValue.forText(field.value))
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 27) {
+            for (id in old.keys) {
+                if (!next.containsKey(id)) am.notifyViewVisibilityChanged(this, id, false)
+            }
+        }
+    }
 
-    override fun getAutofillHints(): Array<String>? = if (fillCfg != 0) hints(fillCfg) else null
+    fun autofillCommit() {
+        if (Build.VERSION.SDK_INT >= 26) context.getSystemService(AutofillManager::class.java)?.commit()
+    }
 
-    override fun getAutofillValue(): AutofillValue? = null
+    @TargetApi(26)
+    private fun enterField() {
+        val field = fields.values.firstOrNull { it.cfg == focusCfg }
+        val id = field?.id ?: View.NO_ID
+        if (id == entered) return
+        val am = context.getSystemService(AutofillManager::class.java) ?: return
+        if (entered != View.NO_ID) am.notifyViewExited(this, entered)
+        entered = View.NO_ID
+        if (field == null || !hasFocus()) return
+        if (form != null && form != field.form) am.cancel()
+        form = field.form
+        val at = IntArray(2)
+        getLocationOnScreen(at)
+        val box = Rect(at[0] + field.bounds[0], at[1] + field.bounds[1], 0, 0)
+        box.right = box.left + field.bounds[2]
+        box.bottom = box.top + field.bounds[3]
+        am.notifyViewEntered(this, id, box)
+        entered = id
+    }
 
-    override fun onProvideAutofillStructure(
+    @TargetApi(26)
+    override fun onProvideAutofillVirtualStructure(
         structure: ViewStructure,
         flags: Int,
     ) {
-        super.onProvideAutofillStructure(structure, flags)
-        if (fillCfg == 0) return
-        structure.setClassName("android.widget.EditText")
-        structure.setDataIsSensitive(true)
-        if (Build.VERSION.SDK_INT >= 28) {
-            val masked = (fillCfg and 15) == 6
-            structure.setInputType(
-                InputType.TYPE_CLASS_TEXT or if (masked) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_VARIATION_NORMAL,
-            )
+        super.onProvideAutofillVirtualStructure(structure, flags)
+        val offered = fields.values.filter { it.form == (form ?: fields.values.first().form) }
+        if (offered.isEmpty()) return
+        val parent = structure.autofillId ?: return
+        var index = structure.addChildCount(offered.size)
+        for (field in offered) {
+            val child = structure.newChild(index++)
+            child.setAutofillId(parent, field.id)
+            child.setId(field.id, null, null, null)
+            child.setClassName("android.widget.EditText")
+            child.setAutofillType(View.AUTOFILL_TYPE_TEXT)
+            child.setAutofillHints(hints(field.cfg))
+            child.setAutofillValue(AutofillValue.forText(field.value))
+            child.setDimens(field.bounds[0], field.bounds[1], 0, 0, field.bounds[2], field.bounds[3])
+            child.setVisibility(View.VISIBLE)
+            child.setDataIsSensitive(true)
+            if (Build.VERSION.SDK_INT >= 28) {
+                val masked = (field.cfg and 15) == 6
+                child.setInputType(
+                    InputType.TYPE_CLASS_TEXT or if (masked) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_VARIATION_NORMAL,
+                )
+            }
         }
     }
 
-    /* Puts a value from the Autofill service into the focused field, only if it is still the field the service was asked about. */
-    override fun autofill(value: AutofillValue) {
-        if (fillCfg == 0 || !value.isText || Host.imeCfg != fillCfg || !Host.imeShown) return
-        val multi = (fillCfg and 65536) != 0
-        val text = value.textValue.toString().filter { it >= ' ' || (multi && it == '\n') }
-        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size >= 512) return
-        Host.nativeReplace(text, fillCfg)
+    /* Puts the values of one Autofill dataset into their inputs. The page rejects a value whose input has changed. */
+    @TargetApi(26)
+    override fun autofill(values: SparseArray<AutofillValue>) {
+        for (i in 0 until values.size()) {
+            val field = fields[values.keyAt(i)] ?: continue
+            val value = values.valueAt(i)
+            if (!value.isText) continue
+            val multi = (field.cfg and 65536) != 0
+            val text = value.textValue.toString().filter { it >= ' ' || (multi && it == '\n') }
+            if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size >= 512) continue
+            Host.nativeReplace(text, field.cfg)
+        }
     }
 
     private fun pen(event: MotionEvent, i: Int): Int {

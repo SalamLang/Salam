@@ -17,12 +17,22 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     import gui.device
     import mem
     import str
+    import sync
 
     extern:
         func LoadLibraryW(name: void*): void*
         func GetProcAddress(module: void*, name: str): void*
         func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
-        func WideCharToMultiByte(page: u32, flags: u32, text: void*, n: i32, out: void*, size: i32, def: void*, used: void*): i32
+        func WideCharToMultiByte(
+            page: u32,
+            flags: u32,
+            text: void*,
+            n: i32,
+            out: void*,
+            size: i32,
+            def: void*,
+            used: void*
+        ): i32
     end
 
     const _CLSID_VOICE := "{96749377-3391-11D2-9EE3-00C04F797396}"
@@ -30,6 +40,15 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     const _CLSID_TOKENS := "{A910187F-0C7A-45AC-92CC-59EDAFB77B53}"
     const _IID_TOKENS := "{2D3D3845-39AF-4850-BBF9-40B49780011D}"
     const _VOICES_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+    const _CLSID_RECOGNIZER := "{41B89B6B-9399-11D2-9623-00C04F8EE628}"
+    const _IID_RECOGNIZER := "{C2B5F241-DAA0-4507-9E16-5A1EAA2B7A5C}"
+    const _CLSID_MICROPHONE := "{CF3D2E50-53F2-11D2-960C-00C04F8EE628}"
+    const _IID_UNKNOWN := "{00000000-0000-0000-C000-000000000046}"
+    const _RECOGNIZERS_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Recognizers"
+    const _ENDED := 34
+    const _RECOGNIZED := 38
+    const _GUESSED := 39
+    const _STOP_MS := 5000
 
     mut _looked := false
     mut _voice := null as void*
@@ -37,6 +56,22 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     mut _done := 0
     mut _lost := 0
     mut _watch := 0
+    mut _com := false
+    mut _engine := null as void*
+    mut _context := null as void*
+    mut _grammar := null as void*
+    mut _hear_state := 0
+    mut _stop_at := 0 as i64
+    mut _texts := ""
+
+    struct _Event:
+        pub id: u16
+        pub kind: u16
+        pub stream: u32
+        pub offset: u64
+        pub wparam: usize
+        pub lparam: usize
+    end
 
     func _wide(text: str): void*:
         n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
@@ -178,13 +213,13 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret out
     end
 
-    func _tokens(): Vector<void*>:
+    func _tokens(registry: str): Vector<void*>:
         mut out := Vector {} as Vector<void*>
         kinds := _create(_CLSID_TOKENS, _IID_TOKENS)
         if kinds == null:
             ret out
         end
-        wide := _wide(_VOICES_KEY)
+        wide := _wide(registry)
         pick := _slot(kinds, 15) as extern stdcall func (void*, void*, i32) i32
         mut list := null as void*
         if pick(kinds, wide, 0 as i32) >= (0 as i32):
@@ -214,7 +249,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 
     func _choose(o: Options):
         mut best := null as void*
-        tokens := _tokens()
+        tokens := _tokens(_VOICES_KEY)
         if o.voice.Len() > 0 or o.language.Len() > 0:
             each t in tokens:
                 if best == null and o.voice.Len() > 0 and _token_id(t) == o.voice:
@@ -222,7 +257,9 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
                 end
             end
             each t in tokens:
-                if best == null and o.language.Len() > 0 and MatchesLanguage(_token_language(t), o.language):
+                if best == null and o.language.Len() > 0 and MatchesLanguage(
+                    _token_language(t), o.language
+                ):
                     best = t
                 end
             end
@@ -246,7 +283,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     end
 
     func _follow():
-        want := _say_state == 1 or _say_state == 2
+        want := _say_state == 1 or _say_state == 2 or _context != null
         if want and _watch == 0:
             _watch = device.Watch(60, (): ret true end)
         else not want and _watch != 0:
@@ -267,13 +304,23 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret _lost
     end
 
+    func _start_com():
+        if _com:
+            ret
+        end
+        start := _proc("ole32.dll", "CoInitializeEx")
+        if start != null:
+            init := start as extern stdcall func (void*, u32) i32
+            _i := init(null, 2 as u32)
+            _com = true
+        end
+    end
+
     func _os_can_speak(): bool:
         if not _looked:
             _looked = true
-            start := _proc("ole32.dll", "CoInitializeEx")
-            if start != null:
-                init := start as extern stdcall func (void*, u32) i32
-                _i := init(null, 2 as u32)
+            _start_com()
+            if _com:
                 _voice = _create(_CLSID_VOICE, _IID_VOICE)
             end
         end
@@ -315,7 +362,10 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         volume := _slot(_voice, 30) as extern stdcall func (void*, u16) i32
         _v := volume(_voice, (o.volume * 100.0) as u16)
         pitch := _clamp((o.pitch - 1.0) * 10.0, -10.0, 10.0) as int
-        if not _say("<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>", 11):
+        if not _say(
+            "<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>",
+            11
+        ):
             _say_state = 4
             ret false
         end
@@ -347,7 +397,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             ret ""
         end
         mut out := ""
-        each t in _tokens():
+        each t in _tokens(_VOICES_KEY):
             out += _token_id(t) + "\x1f" + _value(t, "") + "\x1f" + _token_language(t) + "\x1e"
             _release(t)
         end
@@ -355,33 +405,218 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
     end
 
     func _os_can_listen(): bool:
-        ret false
+        _start_com()
+        if not _com:
+            ret false
+        end
+        tokens := _tokens(_RECOGNIZERS_KEY)
+        any := tokens.Len() > 0
+        each t in tokens:
+            _release(t)
+        end
+        ret any
     end
 
-    func _os_listen_start(_language: str): bool:
-        ret false
+    func _close_listener():
+        _release(_grammar)
+        _release(_context)
+        if _engine != null:
+            state := _slot(_engine, 17) as extern stdcall func (void*, i32) i32
+            _r := state(_engine, 3 as i32)
+        end
+        _release(_engine)
+        _grammar = null
+        _context = null
+        _engine = null
+        _follow()
+    end
+
+    func _failure(code: i32): int:
+        ret code == (0x80070005 as u32 as i32) ? 3 : 4
+    end
+
+    func _set_recognizer(language: str): i32:
+        mut best := null as void*
+        tokens := _tokens(_RECOGNIZERS_KEY)
+        each t in tokens:
+            if best == null and MatchesLanguage(_token_language(t), language):
+                best = t
+            end
+        end
+        mut code := -1 as i32
+        if best != null:
+            pick := _slot(_engine, 7) as extern stdcall func (void*, void*) i32
+            code = pick(_engine, best)
+        end
+        each t in tokens:
+            _release(t)
+        end
+        ret code
+    end
+
+    func _set_microphone(): i32:
+        microphone := _create(_CLSID_MICROPHONE, _IID_UNKNOWN)
+        if microphone == null:
+            ret -1
+        end
+        attach := _slot(_engine, 9) as extern stdcall func (void*, void*, i32) i32
+        code := attach(_engine, microphone, 1 as i32)
+        _release(microphone)
+        ret code
+    end
+
+    func _open_grammar(): i32:
+        cell := mem.AllocateZeroed(8 as u64)
+        make := _slot(_engine, 12) as extern stdcall func (void*, void*) i32
+        mut code := make(_engine, cell)
+        _context = _take(cell)
+        if code < (0 as i32) or _context == null:
+            ret -1
+        end
+        notify := _slot(_context, 7) as extern stdcall func (void*) i32
+        _n := notify(_context)
+        flags := (1 as u64 << 30) | (1 as u64 << 33)
+        mask := flags | (1 as u64 << _ENDED) | (1 as u64 << _RECOGNIZED) | (1 as u64 << _GUESSED)
+        interest := _slot(_context, 10) as extern stdcall func (void*, u64, u64) i32
+        code = interest(_context, mask, mask)
+        if code < (0 as i32):
+            ret code
+        end
+        place := mem.AllocateZeroed(8 as u64)
+        create := _slot(_context, 14) as extern stdcall func (void*, u64, void*) i32
+        code = create(_context, 1 as u64, place)
+        _grammar = _take(place)
+        if code < (0 as i32) or _grammar == null:
+            ret -1
+        end
+        load := _slot(_grammar, 20) as extern stdcall func (void*, void*, i32) i32
+        code = load(_grammar, null, 0 as i32)
+        if code < (0 as i32):
+            ret code
+        end
+        dictate := _slot(_grammar, 22) as extern stdcall func (void*, i32) i32
+        ret dictate(_grammar, 1 as i32)
+    end
+
+    func _os_listen_start(language: str): bool:
+        _s := _os_listen_cancel()
+        if not _os_can_listen():
+            ret false
+        end
+        _engine = _create(_CLSID_RECOGNIZER, _IID_RECOGNIZER)
+        if _engine == null:
+            _hear_state = 4
+            ret false
+        end
+        if language.Len() > 0 and _set_recognizer(language) < (0 as i32):
+            _close_listener()
+            ret false
+        end
+        mut code := _set_microphone()
+        if code >= (0 as i32):
+            code = _open_grammar()
+        end
+        if code < (0 as i32):
+            _hear_state = _failure(code)
+            _close_listener()
+            ret false
+        end
+        _hear_state = 2
+        _follow()
+        ret true
     end
 
     func _os_listen_stop(): bool:
-        ret false
+        if _context == null or _hear_state != 2:
+            ret false
+        end
+        _hear_state = 6
+        _stop_at = sync.NowMs() + (_STOP_MS as i64)
+        state := _slot(_engine, 17) as extern stdcall func (void*, i32) i32
+        if state(_engine, 0 as i32) < (0 as i32):
+            _hear_state = 0
+            _close_listener()
+        end
+        ret true
     end
 
     func _os_listen_cancel(): bool:
-        ret false
+        live := _context != null
+        _hear_state = 0
+        _texts = ""
+        _close_listener()
+        ret live
     end
 
     func _os_listen_state(): int:
-        ret 0
+        ret _hear_state == 6 ? 1 : _hear_state
     end
 
     func _os_transcripts(): str:
-        ret ""
+        out := _texts
+        _texts = ""
+        ret out
     end
 
-    func _os_tick(): bool:
-        if _say_state != 1 and _say_state != 2:
-            ret false
+    func _result_text(result: void*): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        get := _slot(result, 5) as extern stdcall func (void*, u32, u32, i32, void*, void*) i32
+        _r := get(result, 0xFFFFFFFF as u32, 0xFFFFFFFF as u32, 1 as i32, cell, null)
+        ret _owned_text(cell)
+    end
+
+    func _drop_payload(kind: int, payload: void*):
+        if payload == null:
+            ret
         end
+        if kind == 1 or kind == 2:
+            _release(payload)
+        else kind == 3 or kind == 4:
+            p := _proc("ole32.dll", "CoTaskMemFree")
+            if p != null:
+                f := p as extern stdcall func (void*)
+                f(payload)
+            end
+        end
+    end
+
+    func _hear():
+        wait := _slot(_context, 8) as extern stdcall func (void*, u32) i32
+        _w := wait(_context, 0 as u32)
+        next := _slot(_context, 11) as extern stdcall func (void*, u32, void*, void*) i32
+        raw := mem.AllocateZeroed(64 as u64)
+        fetched := mem.AllocateZeroed(4 as u64)
+        mut ended := false
+        mut code := 0 as i32
+        until true:
+            _r := next(_context, 1 as u32, raw, fetched)
+            if (fetched as u32*)[0] == (0 as u32):
+                break
+            end
+            event := raw as _Event*
+            id := event.id as int
+            payload := event.lparam as void*
+            if (id == _RECOGNIZED or id == _GUESSED) and payload != null:
+                text := _result_text(payload)
+                if text.Len() > 0:
+                    _texts += (id == _RECOGNIZED ? "1" : "0") + text + "\x1e"
+                end
+            else id == _ENDED:
+                ended = true
+                code = event.lparam as i32
+            end
+            _drop_payload(event.kind as int, payload)
+            (fetched as u32*)[0] = 0 as u32
+        end
+        mem.Free(fetched)
+        mem.Free(raw)
+        if ended or (_hear_state == 6 and sync.NowMs() >= _stop_at):
+            _hear_state = ended and code < (0 as i32) ? _failure(code) : 0
+            _close_listener()
+        end
+    end
+
+    func _follow_voice():
         done := _slot(_voice, 32) as extern stdcall func (void*, u32) i32
         if done(_voice, 0 as u32) == (0 as i32):
             _say_state = 0
@@ -390,6 +625,18 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         else:
             _say_state = 2
         end
-        ret true
+    end
+
+    func _os_tick(): bool:
+        mut busy := false
+        if _say_state == 1 or _say_state == 2:
+            _follow_voice()
+            busy = true
+        end
+        if _context != null:
+            _hear()
+            busy = true
+        end
+        ret busy
     end
 end

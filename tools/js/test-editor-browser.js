@@ -654,6 +654,18 @@ server.listen(0, "127.0.0.1", async () => {
       first[1].height > first[2].height && first[2].height > first[0].height,
       JSON.stringify(first.map((b) => b.height)),
     );
+    const sides = await chart.$$eval("#runs-readout, .rstat", (list) =>
+      list.map(
+        (e) =>
+          e.querySelector(".rk").getBoundingClientRect().x -
+          e.querySelector("bdi").getBoundingClientRect().x,
+      ),
+    );
+    check(
+      lang + ": each label comes before its value",
+      sides.length === 4 && sides.every((d) => (lang === "fa" ? d > 0 : d < 0)),
+      JSON.stringify(sides),
+    );
     await chart.hover('#runs-bars .rcol[data-i="1"]');
     const readout = await chart.textContent("#runs-readout");
     check(

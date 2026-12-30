@@ -38,7 +38,7 @@ const JOB_LIMIT_MS := 20000
 const DEBOUNCE_WORKER_MS := 200
 const DEBOUNCE_INLINE_MS := 500
 const RUN_KEEP := 20
-const RUN_SHOWN := 5
+const RUN_CHART_PX := 36
 const WORKER_NONE := 0
 const WORKER_STARTING := 1
 const WORKER_READY := 2
@@ -105,6 +105,7 @@ mut g_names := Vector {} as Vector<str>
 mut g_texts := Vector {} as Vector<str>
 mut g_active := -1
 mut g_main_text := ""
+mut g_renaming := -1
 mut g_err_file := -1
 mut g_fs_written := Vector {} as Vector<str>
 mut el_stdin := 0 as i64
@@ -248,6 +249,10 @@ func T(key: str): str:
             if g_lang == "fa": ret "فایل تازه" end
             ret "New file"
         end
+        "file_rename":
+            if g_lang == "fa": ret "تغییر نام پرونده" end
+            ret "Rename file"
+        end
         "file_delete":
             if g_lang == "fa": ret "پاک کردن فایل" end
             ret "Delete file"
@@ -273,8 +278,8 @@ func T(key: str): str:
             ret "Wasm memory"
         end
         "metric_help":
-            if g_lang == "fa": ret "تجزیه: خواندن واژه‌ای و نحوی همین پرونده، بدون پرونده‌های افزوده. اجرای برنامه: زمان مفسر. حافظه: اندازه‌ی کنونی حافظه‌ی WebAssembly کامپایلر و برنامه، که معمولاً بزرگ می‌شود و اگر خیلی بزرگ شود از نو می‌شود." end
-            ret "Parse: lexing and parsing this file, not the files it includes. Execution: time in the interpreter. Memory: current size of the WebAssembly heap of the compiler and your program; it usually grows between runs and is reset when it gets too large."
+            if g_lang == "fa": ret "تجزیه: خواندن واژه‌ای و نحوی main.salam، بدون پرونده‌های افزوده. اجرای برنامه: زمان مفسر. حافظه: اندازه‌ی کنونی حافظه‌ی WebAssembly کامپایلر و برنامه، که معمولاً بزرگ می‌شود و اگر خیلی بزرگ شود از نو می‌شود." end
+            ret "Parse: lexing and parsing main.salam, not the files it includes. Execution: time in the interpreter. Memory: current size of the WebAssembly heap of the compiler and your program; it usually grows between runs and is reset when it gets too large."
         end
         "runs_clear":
             if g_lang == "fa": ret "پاک کردن" end
@@ -291,6 +296,22 @@ func T(key: str): str:
         "runs_max":
             if g_lang == "fa": ret "بیشینه" end
             ret "max"
+        end
+        "runs_latest":
+            if g_lang == "fa": ret "آخرین اجرا" end
+            ret "Latest run"
+        end
+        "runs_run":
+            if g_lang == "fa": ret "اجرای" end
+            ret "Run"
+        end
+        "runs_of":
+            if g_lang == "fa": ret "از" end
+            ret "of"
+        end
+        "runs_failed":
+            if g_lang == "fa": ret "ناموفق" end
+            ret "failed"
         end
         "ms":
             if g_lang == "fa": ret " میلی‌ثانیه" end
@@ -1172,6 +1193,89 @@ func render_metrics():
     dom.SetAttr(el, "title", T("metric_help"))
 end
 
+func run_name(i: int): str:
+    n := g_runs_ms.Len()
+    if i == n - 1: ret T("runs_latest") end
+    ret T("runs_run") + " " + (i + 1) + " " + T("runs_of") + " " + n
+end
+
+func run_value(v: int): str:
+    ret "<bdi>" + v + T("ms") + "</bdi>"
+end
+
+func run_readout(i: int): str:
+    mut html := "<span class=\"rk\">" + run_name(i) + "</span> <strong>" + run_value(g_runs_ms.Get(i)) + "</strong>"
+    if g_runs_bad.Get(i): html += " <span class=\"rfail\">" + T("runs_failed") + "</span>" end
+    ret html
+end
+
+func run_stat(key: str, v: int): str:
+    ret "<span class=\"rstat\"><span class=\"rk\">" + T(key) + "</span> " + run_value(v) + "</span>"
+end
+
+func run_bar(i: int, top: int): str:
+    n := g_runs_ms.Len()
+    v := g_runs_ms.Get(i)
+    bad := g_runs_bad.Get(i)
+    mut h := (v * RUN_CHART_PX) / top
+    if h < 2: h = 2 end
+    mut label := run_name(i) + ": " + v + T("ms")
+    if bad: label += ", " + T("runs_failed") end
+    mut cls := "rcol"
+    if bad: cls += " bad" end
+    if i == n - 1: cls += " last" end
+    ret "<button type=\"button\" class=\"" + cls + "\" data-i=\"" + i + "\" tabindex=\"" + (i == n - 1 ? "0" : "-1") + "\" aria-label=\"" + label + "\"><span class=\"rbar\" style=\"height:" + h + "px\"></span></button>"
+end
+
+func run_index(el: i64): int:
+    if el == 0: ret -1 end
+    at := dom.GetAttr(el, "data-i")
+    if at == "": ret -1 end
+    i := at.ToInt()
+    if i >= g_runs_ms.Len(): ret -1 end
+    ret i
+end
+
+func show_run(i: int):
+    if i >= 0: dom.SetHtml(query("#runs-readout"), run_readout(i)) end
+end
+
+func on_run_point(ev: i64):
+    show_run(run_index(dom.GetProp(ev, "target")))
+end
+
+func on_run_leave():
+    mut i := run_index(dom.GetProp(dom.Document(), "activeElement"))
+    if i < 0: i = g_runs_ms.Len() - 1 end
+    show_run(i)
+end
+
+func on_run_key(ev: i64):
+    at := run_index(dom.GetProp(ev, "target"))
+    if at < 0: ret end
+    key := dom.GetStr(ev, "key")
+    newer := dir_of(g_lang) == "rtl" ? "ArrowLeft" : "ArrowRight"
+    older := dir_of(g_lang) == "rtl" ? "ArrowRight" : "ArrowLeft"
+    mut next := at
+    if key == newer:
+        next = at + 1
+    else key == older:
+        next = at - 1
+    else key == "Home":
+        next = 0
+    else key == "End":
+        next = g_runs_ms.Len() - 1
+    else:
+        ret
+    end
+    dom.Call0(ev, "preventDefault")
+    if next < 0 or next >= g_runs_ms.Len(): ret end
+    bars := dom.QueryAll("#runs-bars .rcol")
+    dom.SetAttr(dom.ItemAt(bars, at), "tabindex", "-1")
+    dom.SetAttr(dom.ItemAt(bars, next), "tabindex", "0")
+    dom.Call0(dom.ItemAt(bars, next), "focus")
+end
+
 func render_runs():
     n := g_runs_ms.Len()
     dom.SetBool(el_runsbox, "hidden", n == 0 or g_view != "run")
@@ -1179,32 +1283,33 @@ func render_runs():
     mut top := 1
     mut lo := g_runs_ms.Get(0)
     mut sum := 0
+    mut failed := false
     mut i := 0
     until i < n:
         v := g_runs_ms.Get(i)
         if v > top: top = v end
         if v < lo: lo = v end
+        if g_runs_bad.Get(i): failed = true end
         sum += v
         i++
     end
     mut html := ""
     i = 0
     until i < n:
-        v := g_runs_ms.Get(i)
-        h := 2 + (v * 20) / top
-        html += "<span class=\"rbar" + (g_runs_bad.Get(i) ? " bad" : "") + "\" style=\"height:" + h + "px\" title=\"" + v + T("ms") + "\"></span>"
+        html += run_bar(i, top)
         i++
     end
     dom.SetHtml(el_runs_bars, html)
-    mut shown := ""
-    i = n - 1
-    until i >= 0 and i >= n - RUN_SHOWN:
-        if shown != "": shown += ", " end
-        shown += "" + g_runs_ms.Get(i)
-        i--
+    dom.SetAttr(el_runs_bars, "aria-label", T("runs"))
+    mut text := "<span id=\"runs-readout\">" + run_readout(n - 1) + "</span>"
+    if n > 1:
+        text += "<span class=\"rstats\">" + run_stat("runs_min", lo) + run_stat("runs_avg", sum / n) + run_stat("runs_max", top) + "</span>"
     end
-    dom.SetText(el_runs_text, shown + T("ms") + " · " + T("runs_min") + " " + lo + " · " + T("runs_avg") + " " + (sum / n) + " · " + T("runs_max") + " " + top)
+    dom.SetHtml(el_runs_text, text)
     dom.SetText(query("#runs-label"), T("runs"))
+    key := query("#runs-key")
+    dom.SetText(key, T("runs_failed"))
+    dom.SetBool(key, "hidden", failed == false)
     dom.SetText(query("#runs-clear"), T("runs_clear"))
     render_metrics()
 end
@@ -1420,7 +1525,9 @@ func render_tabs():
     until i < g_names.Len():
         html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + "\"><button type=\"button\" class=\"tab" +
             (g_active == i ? " on" : "") + "\" data-tab=\"" + i + "\">" + esc_html(g_names.Get(i)) +
-            "</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
+            "</button><button type=\"button\" class=\"tab-ren\" data-ren=\"" + i + "\" aria-label=\"" +
+            esc_html(T("file_rename")) + "\" title=\"" + esc_html(T("file_rename")) +
+            "\">✎</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
             esc_html(T("file_delete")) + "\">x</button></span>"
         i++
     end
@@ -1443,6 +1550,13 @@ func render_tabs():
         dom.OnEvent(dom.ItemAt(xs, k), "click", (): ret delete_file(which) end)
         k++
     end
+    rens := dom.QueryAll("#tabs .tab-ren")
+    k = 0
+    until k < dom.CountOf(rens):
+        which := dom.GetAttr(dom.ItemAt(rens, k), "data-ren").ToInt()
+        dom.OnEvent(dom.ItemAt(rens, k), "click", (): ret show_rename(which) end)
+        k++
+    end
     add := dom.QueryAll("#tabs .tab-add")
     if dom.CountOf(add) > 0:
         dom.OnEvent(dom.ItemAt(add, 0), "click", (): ret show_new_file() end)
@@ -1451,6 +1565,7 @@ end
 
 func switch_tab(which: int):
     if which == g_active: ret end
+    hide_new_file()
     sync_active()
     g_active = which
     text := which == -1 ? g_main_text : g_texts.Get(which)
@@ -1462,12 +1577,47 @@ func switch_tab(which: int):
 end
 
 func show_new_file():
+    g_renaming = -1
+    dom.RemoveClass(el_newfile, "bad")
     dom.SetBool(el_newfile, "hidden", false)
     dom.SetValue(el_newfile, "")
     dom.Call0(el_newfile, "focus")
 end
 
+func show_rename(which: int):
+    if which < 0 or which >= g_names.Len(): ret end
+    show_new_file()
+    g_renaming = which
+    dom.SetValue(el_newfile, g_names.Get(which))
+    dom.Call0(el_newfile, "select")
+end
+
+func typed_name(typed: str): str:
+    mut name := str.Trim(typed)
+    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    ret name
+end
+
+func rename_file(typed: str):
+    which := g_renaming
+    if which < 0 or which >= g_names.Len(): ret end
+    name := typed_name(typed)
+    if name != g_names.Get(which):
+        if snippet.ValidName(name) == false or file_exists(name):
+            dom.AddClass(el_newfile, "bad")
+            ret
+        end
+        sync_active()
+        g_names.Set(which, name)
+        render_tabs()
+        save_files()
+        schedule_run()
+    end
+    hide_new_file()
+end
+
 func hide_new_file():
+    g_renaming = -1
     dom.SetBool(el_newfile, "hidden", true)
 end
 
@@ -1482,8 +1632,7 @@ func file_exists(name: str): bool:
 end
 
 func add_file(typed: str):
-    mut name := str.Trim(typed)
-    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    name := typed_name(typed)
     if snippet.ValidName(name) == false or file_exists(name) or g_names.Len() >= snippet.MaxFiles() - 1:
         dom.AddClass(el_newfile, "bad")
         ret
@@ -1505,6 +1654,7 @@ end
 
 func delete_file(which: int):
     if which < 0 or which >= g_names.Len(): ret end
+    hide_new_file()
     sync_active()
     if g_active == which: g_active = -1 end
     if g_active > which: g_active-- end
@@ -1520,6 +1670,7 @@ func delete_file(which: int):
 end
 
 func reset_files():
+    hide_new_file()
     g_names.Clear()
     g_texts.Clear()
     g_active = -1
@@ -1532,7 +1683,11 @@ func on_newfile_key(ev: i64):
     key := dom.GetStr(ev, "key")
     if key == "Enter":
         dom.PreventDefault(ev)
-        add_file(dom.GetValue(el_newfile))
+        if g_renaming >= 0:
+            rename_file(dom.GetValue(el_newfile))
+        else:
+            add_file(dom.GetValue(el_newfile))
+        end
     else key == "Escape":
         dom.PreventDefault(ev)
         hide_new_file()
@@ -1899,7 +2054,7 @@ func jump_to_error():
 end
 
 func show_result(view: str, src: str, force: bool):
-    key := view + "|" + cache_base(src)
+    key := view + "|" + g_cache_base
     out := cache_out(view)
     failed := g_cache.failed
     if view == "run" and g_mode == "layout":
@@ -3261,6 +3416,12 @@ func Init():
     dom.OnEvent(el_stdin, "input", (): ret on_stdin_input() end)
     el_runsbox = by_id("runsbox")
     el_runs_bars = by_id("runs-bars")
+    dom.OnEventE(el_runs_bars, "pointerover", (ev: i64): ret on_run_point(ev) end)
+    dom.OnEventE(el_runs_bars, "focusin", (ev: i64): ret on_run_point(ev) end)
+    dom.OnEventE(el_runs_bars, "click", (ev: i64): ret on_run_point(ev) end)
+    dom.OnEventE(el_runs_bars, "keydown", (ev: i64): ret on_run_key(ev) end)
+    dom.OnEvent(el_runs_bars, "pointerleave", (): ret on_run_leave() end)
+    dom.OnEvent(el_runs_bars, "focusout", (): ret on_run_leave() end)
     el_runs_text = by_id("runs-text")
     dom.OnEvent(by_id("runs-clear"), "click", (): ret clear_runs() end)
     load_runs()

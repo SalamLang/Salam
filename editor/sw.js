@@ -7,6 +7,9 @@
 //
 // Everything except those three files is left to the network, so the page and
 // its assets always reflect the deployed release.
+//
+// It also answers __stdin__: the compiler worker asks for the next input line
+// with a synchronous request, which stays open until the page posts the line.
 
 const SW_VERSION = "0.7.8";
 const CACHE_PREFIX = "salam-editor-";
@@ -17,6 +20,51 @@ const ASSETS = [
   `./salam-wa-${SW_VERSION}.wasm`,
   `./salam-wa-${SW_VERSION}.data`,
 ].map((asset) => new URL(asset, self.registration.scope).pathname);
+
+const STDIN_PATH = new URL("./__stdin__", self.registration.scope).pathname;
+const STDIN_WAIT_MS = 20000;
+const lines = new Map();
+const readers = new Map();
+
+self.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || data.type !== "salam-stdin") {
+    return;
+  }
+  const answer = readers.get(data.key);
+  if (answer) {
+    answer(data.line);
+  } else {
+    lines.set(data.key, data.line);
+  }
+});
+
+function nextLine(key) {
+  return new Promise((resolve) => {
+    const done = (line) => {
+      clearTimeout(timer);
+      readers.delete(key);
+      lines.delete(key);
+      resolve(
+        line === null
+          ? new Response(null, { status: 204 })
+          : new Response(line, {
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                "cache-control": "no-store",
+                "x-salam-stdin": "1",
+              },
+            }),
+      );
+    };
+    const timer = setTimeout(() => done(null), STDIN_WAIT_MS);
+    if (lines.has(key)) {
+      done(lines.get(key));
+    } else {
+      readers.set(key, done);
+    }
+  });
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -56,6 +104,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   const url = new URL(request.url);
+  if (url.origin === self.location.origin && url.pathname === STDIN_PATH) {
+    event.respondWith(nextLine(url.searchParams.get("key")));
+    return;
+  }
   if (url.origin !== self.location.origin || !ASSETS.includes(url.pathname)) {
     return;
   }

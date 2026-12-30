@@ -30,6 +30,10 @@ mut _write_last := 0
 mut _seen := 0
 mut _last := Tag {}
 mut _for_write := false
+mut _raw := false
+mut _answered := 0
+mut _answer_hook := (_data: Vector<u8>, _ok: bool): ret end
+mut _answer_set := false
 
 @en "Status"
 @fa "وضعیت‌سخت‌افزار"
@@ -163,6 +167,22 @@ func _tag_of(text: str): Tag:
     ret t
 end
 
+func _take_answer():
+    text := _os_response()
+    fields := text.Split("\x1f")
+    defer fields.FreeAll()
+    if fields.Len() == 3:
+        seq := conv.AtoiOr(fields[0], 0)
+        if seq > 0 and seq != _answered:
+            _answered = seq
+            if _answer_set:
+                _answer_hook(_unhex(fields[2]), fields[1] == "1")
+            end
+        end
+    end
+    mem.Free(text as void*)
+end
+
 func _changed():
     text := _os_tag()
     mark := str.IndexOf(text, "\x1f")
@@ -175,6 +195,7 @@ func _changed():
         end
     end
     mem.Free(text as void*)
+    _take_answer()
     w := _os_write_state()
     if _for_write and w != 1:
         _for_write = false
@@ -199,12 +220,13 @@ func _listen():
     end
 end
 
-func _begin(message: str): bool:
+func _begin(message: str, raw: bool = false): bool:
     if _os_status() != 2:
         ret false
     end
     _listen()
-    ok := _os_start(message)
+    ok := raw ? _os_start_raw(message) : _os_start(message)
+    _raw = ok and raw
     _state_last = ok ? 1 : _os_state()
     _write_last = _os_write_state()
     ret ok
@@ -237,9 +259,38 @@ end
 pub func Start(message: str = ""): bool:
     if _os_state() == 1:
         _for_write = false
-        ret true
+        ret not _raw
     end
     ret _begin(message)
+end
+
+@en "StartRaw"
+@fa "شروع خام"
+pub func StartRaw(message: str = ""): bool:
+    if _os_state() == 1:
+        ret _raw
+    end
+    _for_write = false
+    ret _begin(message, true)
+end
+
+@en "OnResponse"
+@fa "هنگام پاسخ"
+pub func OnResponse(hook: func (Vector<u8>, bool)):
+    _answer_hook = hook
+    _answer_set = true
+    _listen()
+end
+
+@en "Transceive"
+@fa "تبادل داده"
+pub func Transceive(data: Vector<u8>): bool:
+    if data.Len() == 0 or data.Len() > 4096 or not _raw or _os_state() != 1:
+        ret false
+    end
+    text := _hex(data)
+    defer mem.Free(text as void*)
+    ret _os_transceive(text)
 end
 
 @en "Stop"
@@ -294,7 +345,7 @@ end
 @en "RequestWrite"
 @fa "درخواست نوشتن"
 pub func RequestWrite(records: Vector<Record>, message: str = ""): bool:
-    if _os_status() != 2 or _os_write_state() == 1:
+    if _os_status() != 2 or _os_write_state() == 1 or _raw and _os_state() == 1:
         ret false
     end
     mut hex := ""

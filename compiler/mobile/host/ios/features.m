@@ -3,6 +3,7 @@
  * SALAM_HOST_SPLIT=1 each is compiled on its own. */
 #include "feature_audio.m"
 #include "feature_location.m"
+#include "feature_geocode.m"
 #if !SALAM_HOST_SPLIT
 #include "feature_authsession.m"
 #include "feature_bluetooth.m"
@@ -20,5 +21,6 @@
 #include "feature_sensor.m"
 #include "feature_session.m"
 #include "feature_speech.m"
+#include "feature_system.m"
 #include "feature_transfer.m"
 #endif

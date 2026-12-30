@@ -784,12 +784,18 @@ object Host {
         val a = activity ?: return false
         if (android.os.Build.VERSION.SDK_INT < 21) return false
         if (!granted(a, androidPermissions("bluetooth"))) return false
+        // "#company:hex" asks for manufacturer data, "|uuid|uuid|" for services.
+        if (filter.startsWith("#")) {
+            val company = filter.substring(1).substringBefore(':').toIntOrNull() ?: return false
+            val data = filter.substringAfter(':', "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            return scanLe(a, emptyList(), seconds, Pair(company, data))
+        }
         val services = filter.split('|').filter { it.isNotEmpty() }
         return scanLe(a, services, seconds)
     }
 
     @android.annotation.TargetApi(21)
-    private fun scanLe(a: Activity, services: List<String>, seconds: Int): Boolean {
+    private fun scanLe(a: Activity, services: List<String>, seconds: Int, maker: Pair<Int, ByteArray>? = null): Boolean {
         return try {
             val ad = adapter(a) ?: return false
             if (!ad.isEnabled) return false
@@ -798,6 +804,7 @@ object Host {
             synchronized(found) { found.clear() }
             val wanted = services.map { android.os.ParcelUuid(java.util.UUID.fromString(it)) }
             for (d in ad.bondedDevices ?: emptySet()) {
+                if (maker != null) break
                 if (wanted.isEmpty() || d.uuids?.any { it in wanted } == true) remember(d.address, field(d.name), 0, true)
             }
             val callback = object : android.bluetooth.le.ScanCallback() {
@@ -815,10 +822,14 @@ object Host {
                 }
             }
             scanCallback = callback
-            if (wanted.isEmpty()) {
+            if (wanted.isEmpty() && maker == null) {
                 scanner.startScan(callback)
             } else {
-                val filters = wanted.map { android.bluetooth.le.ScanFilter.Builder().setServiceUuid(it).build() }
+                val filters = if (maker != null) {
+                    listOf(android.bluetooth.le.ScanFilter.Builder().setManufacturerData(maker.first, maker.second).build())
+                } else {
+                    wanted.map { android.bluetooth.le.ScanFilter.Builder().setServiceUuid(it).build() }
+                }
                 scanner.startScan(filters, android.bluetooth.le.ScanSettings.Builder().build(), callback)
             }
             val round = ++scanRound

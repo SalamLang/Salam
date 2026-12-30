@@ -321,6 +321,9 @@ export type UserProfile = {
   name: string;
   email: string;
   created: number;
+  has_password: boolean;
+  password_set_at: number;
+  password_set_by: number;
   plan: {
     id: string;
     name: string;
@@ -1773,6 +1776,15 @@ export const api = {
     ),
   adminUpdateKey: (id: number, policy: KeyPolicy) =>
     call<{ key: AdminKey }>("PATCH", `/admin/keys/${id}`, policy),
+  adminSetPassword: (id: number, password: string, keepSessions: boolean) =>
+    call<{ ok: boolean; revoked: number }>(
+      "PUT",
+      `/admin/users/${id}/password`,
+      {
+        password,
+        keep_sessions: keepSessions,
+      },
+    ),
   adminUserProfile: (id: number) =>
     call<UserProfile>("GET", `/admin/users/${id}/profile`),
   adminUserChats: (id: number) =>

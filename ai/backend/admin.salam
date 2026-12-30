@@ -1051,6 +1051,54 @@ func revoke_user_sessions(ctx: i64):
     aiweb.Reply(ctx, 200, `{"revoked": ` + before + "}")
 end
 
+func set_user_password(ctx: i64):
+    admin := aiweb.NeedAdmin(ctx)
+    if admin == 0:
+        ret
+    end
+    uid := http.Param(ctx, "id")
+    body := http.Body(ctx)
+    pass := json.Get(body, "password")
+    keep := json.Get(body, "keep_sessions") == "true"
+    if pass.Len() < 8 or pass.Len() > 200:
+        aiweb.Fail(ctx, 400, "password", "گذرواژه باید دست‌کم ۸ نویسه باشد.")
+        ret
+    end
+    aistore.Lock()
+    email := aistore.OneText("SELECT email FROM users WHERE id = ?1", one(uid))
+    aistore.Unlock()
+    if email.Len() == 0:
+        aiweb.Fail(ctx, 404, "not_found", "کاربر پیدا نشد.")
+        ret
+    end
+    if uid != n(admin) and aiweb.IsAdmin(uid, email):
+        aiweb.Fail(ctx, 403, "admin_target", "گذرواژه‌ی مدیر دیگر را نمی‌توان تغییر داد.")
+        ret
+    end
+    hashed := aiweb.HashPassword(pass)
+    mine := aiweb.Hash(aiweb.Bearer(ctx))
+    mut a := two(hashed, n(admin))
+    a.Push(n(aistore.Now()))
+    a.Push(uid)
+    mut revoked := "0"
+    aistore.Lock()
+    saved := aistore.Run("UPDATE users SET pass = ?1, pass_by = ?2, pass_at = ?3 WHERE id = ?4", a)
+    if saved and not keep:
+        revoked = count(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND token != ?2", two(uid, mine)
+        )
+        _d := aistore.Run(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token != ?2", two(uid, mine)
+        )
+    end
+    aistore.Unlock()
+    if not saved:
+        aiweb.Fail(ctx, 500, "server", "تغییر گذرواژه ناموفق بود. دوباره تلاش کنید.")
+        ret
+    end
+    aiweb.Reply(ctx, 200, `{"ok": true, "revoked": ` + revoked + "}")
+end
+
 func list_guests(ctx: i64):
     if aiweb.NeedAdmin(ctx) == 0:
         ret
@@ -1250,7 +1298,10 @@ func user_profile(ctx: i64):
     both := two(id, now)
     mut m := Vector {} as Vector<str>
     aistore.Lock()
-    mut rows := aistore.Stmt("SELECT id, name, email, created FROM users WHERE id = ?1", one(id))
+    mut rows := aistore.Stmt(
+        "SELECT id, name, email, created, pass LIKE 'pbkdf2%', pass_at, pass_by FROM users WHERE id = ?1",
+        one(id)
+    )
     if not aistore.Next(rows):
         aistore.Finish(rows)
         aistore.Unlock()
@@ -1261,6 +1312,9 @@ func user_profile(ctx: i64):
     m.Push(json.Member("name", aistore.Text(rows, 1)))
     m.Push(json.Member("email", aistore.Text(rows, 2)))
     m.Push(json.MemberRaw("created", aistore.Text(rows, 3)))
+    m.Push(json.MemberBool("has_password", aistore.Text(rows, 4) == "1"))
+    m.Push(json.MemberRaw("password_set_at", aistore.Text(rows, 5)))
+    m.Push(json.MemberRaw("password_set_by", aistore.Text(rows, 6)))
     aistore.Finish(rows)
     mut sub := aistore.Stmt(
         "SELECT s.plan, COALESCE(p.name, s.plan), s.source, s.started, s.expires FROM subscriptions s LEFT JOIN plans p ON p.id = s.plan WHERE s.user_id = ?1 AND s.status = 'active' AND (s.expires = 0 OR s.expires > ?2) ORDER BY s.id DESC LIMIT 1",
@@ -1582,6 +1636,7 @@ pub func Routes(r &: router.Router):
     router.Get(r, "/admin/keys", admin_list_keys)
     router.Patch(r, "/admin/keys/:id", admin_update_key)
     router.Patch(r, "/admin/users/:id/policy", admin_user_policy)
+    router.Put(r, "/admin/users/:id/password", set_user_password)
     router.Get(r, "/admin/telegram", admin_telegram)
     each path in [
         "/admin/summary", "/admin/users", "/admin/users/:id/chats", "/admin/users/:id/profile",
@@ -1590,7 +1645,7 @@ pub func Routes(r &: router.Router):
         "/admin/guests/:id", "/admin/sessions", "/admin/platforms", "/admin/sessions/:id",
         "/admin/users/:id/sessions", "/admin/events", "/admin/apps", "/admin/apps/:id",
         "/admin/requests", "/admin/keys", "/admin/keys/:id", "/admin/users/:id/policy",
-        "/admin/telegram"
+        "/admin/telegram", "/admin/users/:id/password"
     ]:
         router.Options(r, path, aiweb.Preflight)
     end

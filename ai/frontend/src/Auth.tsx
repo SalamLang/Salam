@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState, type FormEvent } from "react";
 import { useEffect } from "react";
-import { api, ApiError, awaitProviderLogin, newPollSecret, rememberOAuth, setToken, type Plan, type User } from "./api";
+import { api, ApiError, awaitProviderLogin, newPollSecret, rememberOAuth, setToken, type Plan, type ProviderSet, type User } from "./api";
 import { getCampaignFields } from "./campaign";
+import { GoogleButton } from "./GoogleButton";
 import { IconCode, IconFigma, IconGithub, IconEye, IconGlobe, IconEyeOff, IconMoon, IconSun, IconSwap, IconBook, IconSpark } from "./icons";
 import { fmtNum } from "./format";
 import type { Theme } from "./theme";
@@ -10,6 +11,7 @@ import { autoDir } from "./dir";
 import { isDesktop, useReturnReset } from "./desktop";
 
 type Mode = "login" | "register";
+type ProviderName = "google" | "github" | "figma";
 
 export const LOGIN_ERRORS: Record<string, string> = {
   unavailable: t("ورود با این سرویس فعال نیست.", "Signing in with this service is not available."),
@@ -20,7 +22,7 @@ export const LOGIN_ERRORS: Record<string, string> = {
   unbound: t("ورود باید در همان مرورگری که شروع کردید تمام شود. دوباره از همان‌جا شروع کنید.", "Sign in has to finish in the browser where you started it. Start again from there."),
   failed: t("سرویس ورود پاسخ درستی نداد. دوباره تلاش کنید.", "The sign in service did not answer correctly. Try again."),
   server: t("خطایی در سرور پیش آمد. دوباره تلاش کنید.", "Something went wrong on the server. Try again."),
-  email_exists: t("با این ایمیل قبلا حساب ساخته شده است. با ایمیل و گذرواژه وارد شوید.", "An account with this email already exists. Sign in with your email and password."),
+  email_exists: t("با این ایمیل قبلا حساب ساخته شده است. به همان روش قبلی وارد شوید. سپس می‌توانید Google را از «اتصال‌ها و برنامه‌ها» وصل کنید.", "An account with this email already exists. Sign in the way you did before. You can then link Google under Connections and apps."),
   no_email: t("این حساب ایمیل تأییدشده‌ای ندارد. در آن سرویس یک ایمیل تأییدشده اضافه کنید یا با ایمیل ثبت‌نام کنید.", "This account has no verified email. Add a verified email there, or sign up with email."),
 };
 
@@ -32,7 +34,7 @@ function nextPath(): string {
 }
 
 function ProviderButtons({ setError }: { setError: (m: string) => void }) {
-  const [on, setOn] = useState<{ github: boolean; figma: boolean } | null>(() => {
+  const [on, setOn] = useState<ProviderSet | null>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("salam-ai-providers") || "null");
       return saved && typeof saved.github === "boolean" && typeof saved.figma === "boolean" ? saved : null;
@@ -40,7 +42,7 @@ function ProviderButtons({ setError }: { setError: (m: string) => void }) {
       return null;
     }
   });
-  const [attempt, setAttempt] = useState<{ provider: "github" | "figma"; phase: "start" | "wait" } | null>(null);
+  const [attempt, setAttempt] = useState<{ provider: ProviderName; phase: "start" | "wait" } | null>(null);
   const seq = useRef(0);
   const cancel = useCallback(() => {
     seq.current += 1;
@@ -67,8 +69,8 @@ function ProviderButtons({ setError }: { setError: (m: string) => void }) {
       history.replaceState(null, "", location.pathname + (rest ? `?${rest}` : ""));
     }
   }, [setError]);
-  if (!on || (!on.github && !on.figma)) return null;
-  const begin = async (provider: "github" | "figma") => {
+  if (!on || (!on.github && !on.figma && !on.google)) return null;
+  const begin = async (provider: ProviderName) => {
     const mine = ++seq.current;
     setAttempt({ provider, phase: "start" });
     setError("");
@@ -105,6 +107,7 @@ function ProviderButtons({ setError }: { setError: (m: string) => void }) {
         <span>{t("یا", "or")}</span>
       </div>
       <div className="auth-providers">
+        {on.google && <GoogleButton busy={attempt?.provider === "google"} disabled={attempt?.provider === "google" && attempt.phase === "start"} onClick={() => begin("google")} />}
         {on.github && (
           <button type="button" className="button ghost wide" disabled={attempt?.provider === "github" && attempt.phase === "start"} onClick={() => begin("github")}>
             {attempt?.provider === "github" ? <span className="spinner" /> : <IconGithub width={18} height={18} />}

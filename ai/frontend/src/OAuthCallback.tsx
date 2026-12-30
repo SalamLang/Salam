@@ -6,7 +6,7 @@ import type { Theme } from "./theme";
 import { t } from "./i18n";
 
 export function providerFromPath(): string {
-  return /^\/auth\/callback\/(github|figma-mcp|figma)\/?$/.exec(location.pathname)?.[1] ?? "";
+  return /^\/auth\/callback\/(google|github|figma-mcp|figma)\/?$/.exec(location.pathname)?.[1] ?? "";
 }
 
 function safe(next: string | undefined): string {
@@ -58,6 +58,10 @@ export function OAuthCallback({ theme, toggleTheme }: { theme: Theme; toggleThem
           setDone(t("ورود انجام شد. به برنامه‌ی سلام برگردید.", "You are signed in. Go back to the Salam app."));
           return;
         }
+        if (r.purpose === "link") {
+          location.replace(`/connections?linked=${r.ok ? "ok" : (r.reason ?? "failed")}`);
+          return;
+        }
         if (r.purpose === "connect") {
           if (mine?.purpose === "connect") {
             location.replace(`/connections?connected=${provider}&result=${r.ok ? "ok" : "failed"}${r.ok || !r.reason ? "" : `&reason=${encodeURIComponent(r.reason)}`}`);
@@ -72,12 +76,13 @@ export function OAuthCallback({ theme, toggleTheme }: { theme: Theme; toggleThem
       .catch((e) => {
         if (e instanceof ApiError && e.status === 0) fail("server", "", false);
         else if (mine?.purpose === "connect") location.replace(`/connections?connected=${provider}&result=failed`);
+        else if (mine?.purpose === "link") location.replace("/connections?linked=failed");
         else fail(e instanceof ApiError ? e.code : "failed", e instanceof ApiError ? e.detail : "", e instanceof ApiError && e.handoff);
       });
   }, []);
 
   const retry = async () => {
-    const provider = providerFromPath() as "github" | "figma" | "";
+    const provider = providerFromPath() as "google" | "github" | "figma" | "";
     if (!provider || !problem) return;
     setAgain(true);
     try {

@@ -1,0 +1,160 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aigoogle
+
+import encoding
+import encoding.json
+import crypto
+import str
+
+include aistore "store.salam"
+include aicloud "cloud.salam"
+
+const AUTH_URL := "https://accounts.google.com/o/oauth2/v2/auth"
+const TOKEN_URL := "https://oauth2.googleapis.com/token"
+const SUBJECT_MAX := 255
+
+mut CLIENT_ID := ""
+mut CLIENT_SECRET := ""
+mut REDIRECT := ""
+mut AUTH := ""
+mut TOKEN := ""
+
+pub struct Profile:
+    pub subject: str = ""
+    pub name: str = ""
+    pub email: str = ""
+    pub verified: bool = false
+    pub authoritative: bool = false
+end
+
+func safe_endpoint(u: str): bool:
+    ret str.StartsWith(u, "https://") or str.StartsWith(
+        u, "http://127.0.0.1:"
+    ) or str.StartsWith(u, "http://localhost:")
+end
+
+func verifier(state: str): str:
+    ret crypto.HmacSha256Hex(CLIENT_SECRET, "google-pkce|" + state)
+end
+
+func nonce(state: str): str:
+    ret crypto.HmacSha256Hex(CLIENT_SECRET, "google-nonce|" + state)
+end
+
+func claims_of(id_token: str): str:
+    parts := str.Split(id_token, ".")
+    if parts.Len() != 3:
+        ret ""
+    end
+    mut b64 := str.Replace(str.Replace(parts.Get(1), "-", "+"), "_", "/")
+    until b64.Len() % 4 != 0:
+        b64 += "="
+    end
+    mut out := ""
+    try:
+        out = encoding.Base64Decode(b64)
+    catch:
+        out = ""
+    end
+    ret out
+end
+
+func read_claims(claims: str, state: str, p &: Profile): bool:
+    iss := json.Get(claims, "iss")
+    if iss != "https://accounts.google.com" and iss != "accounts.google.com":
+        ret false
+    end
+    if json.Get(claims, "aud") != CLIENT_ID:
+        ret false
+    end
+    azp := json.Get(claims, "azp")
+    if azp.Len() > 0 and azp != CLIENT_ID:
+        ret false
+    end
+    if json.Get(claims, "exp").ToInt() <= aistore.Now():
+        ret false
+    end
+    if json.Get(claims, "nonce") != nonce(state):
+        ret false
+    end
+    p.subject = json.Get(claims, "sub")
+    if p.subject.Len() == 0 or p.subject.Len() > SUBJECT_MAX:
+        ret false
+    end
+    p.name = json.Get(claims, "name")
+    p.email = str.Lower(str.Trim(json.Get(claims, "email")))
+    p.verified = p.email.Len() > 0 and json.Get(claims, "email_verified") == "true"
+    p.authoritative = p.verified and (str.EndsWith(
+        p.email, "@gmail.com"
+    ) or json.Get(claims, "hd").Len() > 0)
+    ret true
+end
+
+pub func Configure(
+    client_id: str, secret: str, redirect: str, app_url: str, auth_url: str, token_url: str
+):
+    CLIENT_ID = str.Trim(client_id)
+    CLIENT_SECRET = str.Trim(secret)
+    REDIRECT = str.Trim(redirect)
+    if REDIRECT.Len() == 0:
+        REDIRECT = str.TrimSuffix(app_url, "/") + "/auth/callback/google"
+    end
+    AUTH = auth_url.Len() > 0 ? auth_url : AUTH_URL
+    TOKEN = token_url.Len() > 0 ? token_url : TOKEN_URL
+end
+
+pub func Ready(): bool:
+    ret CLIENT_ID.Len() > 0 and CLIENT_SECRET.Len() > 0 and safe_endpoint(TOKEN)
+end
+
+pub func AuthorizeUrl(state: str): str:
+    ret AUTH + "?client_id=" + encoding.URLEncode(CLIENT_ID) + "&redirect_uri=" +
+        encoding.URLEncode(REDIRECT) + "&response_type=code&scope=openid%20email%20profile&state=" +
+        encoding.URLEncode(state) + "&nonce=" + nonce(state) + "&code_challenge=" +
+        aicloud.Challenge(
+            verifier(state)
+        ) + "&code_challenge_method=S256&prompt=select_account"
+end
+
+pub func Identity(code: str, state: str, p &: Profile): bool:
+    if not Ready():
+        ret false
+    end
+    mut pairs := Vector {} as Vector<str>
+    pairs.Push("grant_type")
+    pairs.Push("authorization_code")
+    pairs.Push("code")
+    pairs.Push(code)
+    pairs.Push("client_id")
+    pairs.Push(CLIENT_ID)
+    pairs.Push("client_secret")
+    pairs.Push(CLIENT_SECRET)
+    pairs.Push("redirect_uri")
+    pairs.Push(REDIRECT)
+    pairs.Push("code_verifier")
+    pairs.Push(verifier(state))
+    mut status := 0
+    body := aicloud.PostForm(TOKEN, pairs, status)
+    if status != 200:
+        println "salam-ai google: the token exchange answered " + status
+        ret false
+    end
+    claims := claims_of(json.Get(body, "id_token"))
+    if claims.Len() == 0 or not read_claims(claims, state, p):
+        println "salam-ai google: the id token was refused"
+        ret false
+    end
+    ret true
+end

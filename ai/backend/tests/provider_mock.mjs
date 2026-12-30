@@ -104,6 +104,23 @@ http
         }
         return send(404, { error: "unknown method" });
       }
+      if (url.pathname === "/google/token") {
+        const form = new URLSearchParams(body);
+        let grant = {};
+        try {
+          grant = JSON.parse(Buffer.from(form.get("code") ?? "", "base64url").toString());
+        } catch {}
+        const challenge = createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url");
+        const ok =
+          form.get("grant_type") === "authorization_code" &&
+          form.get("client_id") === "g-client" &&
+          form.get("client_secret") === "g-secret" &&
+          form.get("redirect_uri") === "http://localhost:3000/auth/callback/google" &&
+          grant.challenge === challenge;
+        if (!ok) return send(400, { error: "invalid_grant" });
+        const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+        return send(200, { access_token: "unused", token_type: "Bearer", expires_in: 3599, id_token: `${part({ alg: "RS256" })}.${part(grant.claims)}.c2ln` });
+      }
       seen.push({ method: req.method, path: url.pathname + url.search, auth: req.headers.authorization ?? req.headers["x-figma-token"] ?? "", body });
       const bearer = (req.headers.authorization ?? "").replace("Bearer ", "");
       const fields = (token, prefix) => (token.startsWith(prefix) ? decodeURIComponent(token.slice(prefix.length)).split("|") : null);

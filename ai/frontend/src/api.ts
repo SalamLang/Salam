@@ -307,6 +307,16 @@ export type AdminSession = {
   current: boolean;
   user: { id: number; name: string; email: string };
 };
+export type ProviderSet = {
+  github: boolean;
+  figma: boolean;
+  google?: boolean;
+};
+export type SignInMethods = {
+  google: boolean;
+  password: boolean;
+  identities: { provider: string; login: string; email: string }[];
+};
 export type PlatformId =
   "windows" | "macos" | "linux" | "other" | "telegram" | "unknown";
 export type AdminPlatforms = {
@@ -966,7 +976,7 @@ const STATE_KEY = "salam-oauth-state";
 export type PendingOAuth = {
   provider: string;
   state: string;
-  purpose: "login" | "connect";
+  purpose: "login" | "connect" | "link";
   next: string;
 };
 
@@ -1448,7 +1458,7 @@ export const api = {
   authProviders: async () => {
     const early = (
       window as unknown as {
-        __salamProviders?: Promise<{ github: boolean; figma: boolean } | null>;
+        __salamProviders?: Promise<ProviderSet | null>;
       }
     ).__salamProviders;
     if (early) {
@@ -1457,7 +1467,7 @@ export const api = {
       const r = await early;
       if (r) return r;
     }
-    return call<{ github: boolean; figma: boolean }>("GET", "/auth/providers");
+    return call<ProviderSet>("GET", "/auth/providers");
   },
   startProvider: (provider: string, next: string, poll = "") =>
     call<{ url: string; state: string }>(
@@ -1474,7 +1484,7 @@ export const api = {
     bound: boolean,
   ) =>
     call<{
-      purpose: "login" | "connect" | "handoff";
+      purpose: "login" | "connect" | "link" | "handoff";
       token?: string;
       next?: string;
       ok?: boolean;
@@ -1492,6 +1502,16 @@ export const api = {
       "/auth/provider-poll",
       { poll },
     ),
+  signInMethods: () => call<SignInMethods>("GET", "/me/identities"),
+  linkGoogle: (password: string) =>
+    call<{ url: string; state: string }>(
+      "POST",
+      "/me/identities/google/start",
+      {
+        password,
+      },
+    ),
+  unlinkGoogle: () => call<{ ok: boolean }>("DELETE", "/me/identities/google"),
   integrations: () => call<Integrations>("GET", "/integrations"),
   saveIntegration: (provider: string, token: string) =>
     call<Integration>("POST", `/integrations/${provider}/token`, { token }),

@@ -95,6 +95,9 @@ or, from the repository root, `docker build -f ai/backend/Dockerfile .`. It is c
 | `AI_GITHUB_APP_CLIENT_ID`, `AI_GITHUB_APP_CLIENT_SECRET`           | a GitHub App (not an OAuth App) used side by side with the OAuth App; both callbacks are `AI_APP_URL/auth/callback/github`                                                                                                                                                                                                                                                                                                                 | empty                                                                 |
 | `AI_GITHUB_APP_FOR`                                                | which flows use the GitHub App: `signin`, `connect` or `signin,connect`; a flow not listed keeps the OAuth App; ignored until the App id and secret are set                                                                                                                                                                                                                                                                                | empty                                                                 |
 | `AI_GITHUB_WEBHOOK_SECRET`                                         | secret of the GitHub App webhook (`/auth/webhook/github`); every delivery is checked against `X-Hub-Signature-256`; unset means the route answers 503                                                                                                                                                                                                                                                                                      | empty                                                                 |
+| `AI_GOOGLE_CLIENT_ID`, `AI_GOOGLE_CLIENT_SECRET`                   | the Google OAuth web client for "Continue with Google"; see [Sign in with Google](#sign-in-with-google)                                                                                                                                                                                                                                                                                                                                    | empty                                                                 |
+| `AI_GOOGLE_REDIRECT_URI`                                           | the redirect URI registered at Google                                                                                                                                                                                                                                                                                                                                                                                                      | `AI_APP_URL/auth/callback/google`                                     |
+| `AI_GOOGLE_AUTH_URL`, `AI_GOOGLE_TOKEN_URL`                        | Google's endpoints, for the test mock; the token URL must be HTTPS unless it is local                                                                                                                                                                                                                                                                                                                                                      | the real services                                                     |
 | `AI_GITHUB_API`, `AI_GITHUB_WEB`, `AI_FIGMA_API`, `AI_FIGMA_WEB`   | where those services live, for the test mock                                                                                                                                                                                                                                                                                                                                                                                               | the real services                                                     |
 | `AI_FIGMA_MCP_URL`                                                 | the remote Figma MCP endpoint, for the test mock; setting it also turns the Figma MCP card on                                                                                                                                                                                                                                                                                                                                              | `https://mcp.figma.com/mcp`                                           |
 | `AI_FIGMA_MCP_ENABLED`                                             | `1` turns the Figma MCP card on once Figma has approved Salam AI's client name for dynamic client registration; before that every registration answers 403                                                                                                                                                                                                                                                                                 | off                                                                   |
@@ -612,6 +615,55 @@ sends the browser back to the web app, not to the API, and the app talks to the 
   the IDs and secrets in the
   server's env file, never in the repository. A GitHub OAuth app allows one callback
   URL, which is why connecting and signing in share this path.
+
+### Sign in with Google
+
+Google sign-in is an OpenID Connect authorization code flow with `state`, `nonce` and
+PKCE, over the same `/auth/provider/google/*` routes as GitHub and Figma. The ID token
+is taken only from Google's token endpoint over verified TLS with the client secret, so
+its claims (`iss`, `aud`, `exp`, `nonce`, `sub`) are checked and its signature is not.
+Without the client id and secret the button is hidden and the routes refuse.
+
+Which account a Google identity reaches:
+
+- A linked identity is found by Google's `sub`, never by email.
+- A new identity with a verified email that no account has creates an account without a
+  password. An admin can set one, as for any account.
+- An account with a password is never joined by email, because sign-up does not verify
+  addresses and somebody else may have registered it. The owner signs in and links
+  Google under **Connections and apps** (the current password is asked again).
+- A passwordless account is joined by email only when GitHub verified that address, it
+  is a Gmail or Google Workspace address, and the account is not an admin.
+- Google can be unlinked only while another way to sign in remains.
+
+#### Setting it up
+
+1. Open <https://console.cloud.google.com/> and create or pick a project.
+2. Open **Google Auth Platform**, then **Branding**: app name `Salam AI`, a support
+   email, the logo, home page `https://ai.salamlang.ir`, links to the privacy policy and
+   terms of service, authorized domain `salamlang.ir`, and a developer contact email.
+3. **Audience**: choose **External**, try it in **Testing**, then press **Publish app**
+   so that anyone can sign in.
+4. **Data Access**: only `openid`, `.../auth/userinfo.email` and
+   `.../auth/userinfo.profile`. These are not sensitive scopes.
+5. **Clients**, **Create client**, type **Web application**. Authorized redirect URI,
+   exactly: `https://ai.salamlang.ir/auth/callback/google`. It is on the web app's
+   domain, not on the API domain. JavaScript origins are not used by this flow. For local work
+   add `http://localhost:3000/auth/callback/google`.
+6. Copy the client id and the client secret (the secret is shown only once).
+7. Put them in the API server's env file, never in the repository, and restart the API:
+
+   ```sh
+   AI_GOOGLE_CLIENT_ID=...
+   AI_GOOGLE_CLIENT_SECRET=...
+   AI_GOOGLE_REDIRECT_URI=https://ai.salamlang.ir/auth/callback/google
+   ```
+
+   The deploy workflow only asks the server to redeploy, so GitHub Actions secrets are
+   not read by the running API.
+
+8. Check that `https://ai-api.salamlang.ir/auth/providers` says `"google": true`, then
+   sign in once with a new Google account and link one to an existing account.
 
 ### Memory
 

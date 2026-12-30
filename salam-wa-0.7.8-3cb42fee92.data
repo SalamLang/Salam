@@ -152153,6 +152153,7 @@ mut _hook_set := false
 mut _listening := false
 mut _pick_last := 0
 mut _save_last := 0
+mut _folder_last := 0
 @en "State"
 @fa "وضعیت‌درخواست"
 pub enum State:
@@ -152200,11 +152201,13 @@ end
 func _changed():
 p := _os_pick_state()
 s := _os_save_state()
-if p == _pick_last and s == _save_last:
+f := _os_folder_state()
+if p == _pick_last and s == _save_last and f == _folder_last:
 ret
 end
 _pick_last = p
 _save_last = s
+_folder_last = f
 if _hook_set:
 _hook()
 end
@@ -152420,6 +152423,22 @@ fields.FreeAll()
 end
 ret out
 end
+func _folder_asks(): bool:
+if _os_folder_state() == 1:
+ret false
+end
+_listen()
+_folder_last = 1
+ret true
+end
+func _folder_asked(ok: bool): bool:
+if ok:
+_changed()
+else:
+_folder_last = _os_folder_state()
+end
+ret ok
+end
 @en "SafeName"
 @fa "نام امن"
 pub func SafeName(name: str): str:
@@ -152525,6 +152544,48 @@ ok := _os_folder()
 _pick_last = ok ? 1 : _os_pick_state()
 ret ok
 end
+@en "RequestList"
+@fa "درخواست فهرست پوشه"
+pub func RequestList(folder: str): bool:
+if folder == "" or not _folder_asks():
+ret false
+end
+ret _folder_asked(_os_list(folder))
+end
+@en "RequestRead"
+@fa "درخواست خواندن"
+pub func RequestRead(entry: str): bool:
+if entry == "" or not _folder_asks():
+ret false
+end
+ret _folder_asked(_os_read(entry))
+end
+@en "RequestSaveInto"
+@fa "درخواست ذخیره در پوشه"
+pub func RequestSaveInto(folder: str, path: str, name: str, mime: str = ""): bool:
+if folder == "" or not _os_readable(path) or not _folder_asks():
+ret false
+end
+safe := SafeName(name)
+kind := _mime_for(safe, mime)
+ok := _folder_asked(_os_save_into(folder, path, safe, kind))
+mem.Free(safe as void*)
+mem.Free(kind as void*)
+ret ok
+end
+@en "FolderState"
+@fa "وضعیت پوشه"
+pub func FolderState(): State:
+ret _state_of(_os_folder_state())
+end
+@en "FolderEntries"
+@fa "محتوای پوشه"
+pub func FolderEntries(): Vector<PickedFile>:
+if _os_folder_state() != 2:
+ret Vector {}
+end
+ret _parse_records(_os_entries())
+end
 @en "PickState"
 @fa "وضعیت انتخاب"
 pub func PickState(): State:
@@ -152589,8 +152650,92 @@ end
 @fa "لغو"
 pub func Cancel():
 _ok := _os_cancel()
+_forgot := _os_folder_cancel()
 _pick_last = _os_pick_state()
 _save_last = _os_save_state()
+_folder_last = _os_folder_state()
+end
+package files
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and (defined(SALAM_OS_IOS) or SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC):
+import os
+import sort
+mut _dir_state := 0
+mut _dir_records := ""
+func _dir_record(path: str, name: str): str:
+dir := os.IsDir(path)
+kind := dir ? "inode/directory" : ""
+size := dir ? 0 as i64 : os.FileSize(path)
+ret path + "\x1f" + name + "\x1f" + kind + "\x1f" + conv.FormatInt(size < 0 ? 0 as i64 : size)
+end
+func _dir_plain(text: str): bool:
+ret not str.Contains(text, "\x1e") and not str.Contains(text, "\x1f")
+end
+func _dir_done(records: str): bool:
+_dir_records = records
+_dir_state = 2
+ret true
+end
+func _dir_failed(): bool:
+_dir_records = ""
+_dir_state = 5
+ret true
+end
+func _dir_join(folder: str, name: str): str:
+ret folder.EndsWith("/") or folder.EndsWith("\\") ? folder + name : folder + "/" + name
+end
+func _os_folder_state(): int:
+ret _dir_state
+end
+func _os_folder_cancel(): bool:
+_dir_state = 0
+_dir_records = ""
+ret true
+end
+func _os_entries(): str:
+ret str.Clone(_dir_records)
+end
+func _os_list(folder: str): bool:
+if not os.IsDir(folder):
+ret _dir_failed()
+end
+names := os.ListDir(folder)
+sort.Sort(names)
+mut out := Vector {} as Vector<str>
+each name in names:
+if name != "." and name != ".." and _dir_plain(name):
+out.Push(_dir_record(_dir_join(folder, name), name))
+end
+end
+ret _dir_done(str.Join(out, "\x1e"))
+end
+func _os_read(entry: str): bool:
+if not os.Exists(entry) or os.IsDir(entry) or not _dir_plain(entry):
+ret _dir_failed()
+end
+ret _dir_done(_dir_record(entry, SafeName(entry)))
+end
+func _dir_free(folder: str, name: str): str:
+dot := str.LastIndex(name, ".")
+stem := dot > 0 ? name.Substr(0, dot) : str.Clone(name)
+ext := dot > 0 ? name.Substr(dot, name.Len() - dot) : ""
+mut dest := _dir_join(folder, name)
+mut n := 1
+until os.Exists(dest) and n < 1000:
+dest = _dir_join(folder, stem + " (" + str.FromInt(n) + ")" + ext)
+n++
+end
+ret os.Exists(dest) ? "" : dest
+end
+func _os_save_into(folder: str, path: str, name: str, _mime: str): bool:
+if not os.IsDir(folder):
+ret _dir_failed()
+end
+dest := _dir_free(folder, name)
+if dest == "" or not _dir_plain(dest) or os.Copy(path, dest) != 0:
+ret _dir_failed()
+end
+ret _dir_done(_dir_record(dest, SafeName(dest)))
+end
 end
 package files
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
@@ -153281,15 +153426,16 @@ func salam_host_files_gallery(path: str, name: str, mime: str): int
 func salam_host_files_save_state(): int
 func salam_host_files_cancel()
 func salam_host_files_clear()
+func salam_host_files_folder(): int
 end
 func _os_supported(): bool:
 ret true
 end
 func _os_folders(): bool:
-ret false
+ret true
 end
 func _os_folder(): bool:
-ret false
+ret salam_host_files_folder() != 0
 end
 func _os_gallery(): bool:
 ret true
@@ -153334,6 +153480,36 @@ ret true
 end
 end
 package files
+if SALAM_OS_ANDROID:
+extern:
+func salam_host_files_folder_state(): int
+func salam_host_files_entries(): str
+func salam_host_files_list(folder: str): int
+func salam_host_files_read(entry: str): int
+func salam_host_files_save_into(folder: str, path: str, name: str, mime: str): int
+func salam_host_files_folder_cancel()
+end
+func _os_folder_state(): int:
+ret salam_host_files_folder_state()
+end
+func _os_folder_cancel(): bool:
+salam_host_files_folder_cancel()
+ret true
+end
+func _os_entries(): str:
+ret str.Clone(salam_host_files_entries())
+end
+func _os_list(folder: str): bool:
+ret salam_host_files_list(folder) != 0
+end
+func _os_read(entry: str): bool:
+ret salam_host_files_read(entry) != 0
+end
+func _os_save_into(folder: str, path: str, name: str, mime: str): bool:
+ret salam_host_files_save_into(folder, path, name, mime) != 0
+end
+end
+package files
 if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC:
 func _os_supported(): bool:
 ret false
@@ -153343,6 +153519,24 @@ ret false
 end
 func _os_folder(): bool:
 ret false
+end
+func _os_folder_state(): int:
+ret 0
+end
+func _os_folder_cancel(): bool:
+ret false
+end
+func _os_list(_folder: str): bool:
+ret false
+end
+func _os_read(_entry: str): bool:
+ret false
+end
+func _os_save_into(_folder: str, _path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_entries(): str:
+ret str.Clone("")
 end
 func _os_gallery(): bool:
 ret false
@@ -153475,12 +153669,6 @@ end
 func _os_supported(): bool:
 ret not salam_js_is_nullish(dom.Global("document")) and not salam_js_is_nullish(dom.Global("URL"))
 end
-func _os_folders(): bool:
-ret false
-end
-func _os_folder(): bool:
-ret false
-end
 func _os_gallery(): bool:
 ret false
 end
@@ -153587,6 +153775,358 @@ _web_revoke(_web_urls[_web_gone])
 _web_files[_web_gone] = 0
 _web_gone++
 end
+ret true
+end
+end
+package files
+if defined(SALAM_JS):
+import dom
+import sort
+extern:
+func salam_js_set_prop(obj: i64, name: str, ...)
+func salam_js_to_bool(value: i64): bool
+end
+mut _dir_state := 0
+mut _dir_records := ""
+mut _dir_gen := 0
+mut _dir_handles := Vector {} as Vector<i64>
+mut _tree_paths := Vector {} as Vector<str>
+mut _tree_files := Vector {} as Vector<i64>
+func _dir_record(path: str, name: str, kind: str, size: str): str:
+ret path + "\x1f" + _web_plain(name) + "\x1f" + _web_plain(kind) + "\x1f" + size
+end
+func _dir_finish(gen: int, state: int, records: str):
+if gen != _dir_gen or _dir_state != 1:
+ret
+end
+_dir_state = state
+_dir_records = records
+_web_wake()
+end
+func _dir_start(): int:
+_dir_gen++
+_dir_state = 1
+_dir_records = ""
+ret _dir_gen
+end
+func _dir_now(records: str, good: bool): bool:
+_dir_start()
+_dir_state = good ? 2 : 5
+_dir_records = records
+ret true
+end
+func _dir_keep(handle: i64): str:
+_dir_handles.Push(handle)
+ret str.FromInt(_dir_handles.Len() - 1)
+end
+func _dir_handle(path: str, scheme: str): i64:
+if not path.StartsWith(scheme):
+ret dom.Global("__salam_no_handle")
+end
+rest := path.Substr(scheme.Len(), path.Len() - scheme.Len())
+at := conv.AtoiOr(rest, -1)
+ret at >= 0 and at < _dir_handles.Len() ? _dir_handles[at] : dom.Global("__salam_no_handle")
+end
+func _dir_picker(): bool:
+ret not salam_js_is_nullish(dom.GetProp(dom.Window(), "showDirectoryPicker"))
+end
+func _os_folders(): bool:
+if not _os_supported():
+ret false
+end
+if _dir_picker():
+ret true
+end
+probe := dom.Create("input")
+ret not salam_js_is_nullish(dom.GetProp(probe, "webkitdirectory"))
+end
+func _dir_picked(gen: int, handle: i64):
+_web_finish(
+gen,
+2,
+_dir_record("folder:" + _dir_keep(handle), dom.GetStr(handle, "name"), "inode/directory", "0")
+)
+end
+func _tree_take(gen: int, box: i64):
+if gen != _web_gen or _web_state != 1:
+ret
+end
+list := dom.GetProp(box, "files")
+count := salam_js_is_nullish(list) ? 0 : dom.GetNum(list, "length") as int
+_tree_paths = Vector {} as Vector<str>
+_tree_files = Vector {} as Vector<i64>
+mut top := ""
+repeat count in i:
+f := dom.Call1(list, "item", i as f64)
+path := str.Clone(dom.GetStr(f, "webkitRelativePath"))
+if top == "":
+slash := path.Find("/")
+top = slash > 0 ? path.Substr(0, slash) : ""
+end
+_tree_paths.Push(path)
+_tree_files.Push(f)
+end
+if top == "":
+_web_finish(gen, 3, "")
+else:
+_web_finish(gen, 2, _dir_record("tree:" + top, top, "inode/directory", "0"))
+end
+end
+func _os_folder(): bool:
+_web_gen++
+_web_state = 1
+_web_records = ""
+gen := _web_gen
+if _dir_picker():
+options := salam_js_obj0()
+dom.SetStr(options, "mode", "readwrite")
+asked := salam_js_call(dom.Window(), "showDirectoryPicker", options)
+_a := salam_js_call(
+asked,
+"then",
+(handle: i64): _dir_picked(gen, handle) end,
+(_e: i64): _web_finish(gen, 3, "") end
+)
+ret true
+end
+box := dom.Create("input")
+dom.SetAttr(box, "type", "file")
+dom.SetAttr(box, "webkitdirectory", "")
+dom.OnEvent(box, "change", (): _tree_take(gen, box) end)
+dom.OnEvent(box, "cancel", (): _web_finish(gen, 3, "") end)
+_r := dom.Call0(box, "click")
+ret true
+end
+func _os_folder_state(): int:
+ret _dir_state
+end
+func _os_entries(): str:
+ret str.Clone(_dir_records)
+end
+func _os_folder_cancel(): bool:
+_dir_gen++
+_dir_state = 0
+_dir_records = ""
+ret true
+end
+func _dir_sorted(gen: int, out: Vector<str>):
+sort.Sort(out)
+mut records := Vector {} as Vector<str>
+each line in out:
+at := line.Find("\x1f")
+records.Push(line.Substr(at + 1, line.Len() - at - 1))
+end
+_dir_finish(gen, 2, str.Join(records, "\x1e"))
+end
+func _dir_step(gen: int, walk: i64, out: Vector<str>):
+next := salam_js_call(walk, "next")
+_a := salam_js_call(
+next,
+"then",
+(result: i64): _dir_entry(gen, walk, result, out) end,
+(_e: i64): _dir_finish(gen, 5, "") end
+)
+end
+func _dir_add(gen: int, walk: i64, out: Vector<str>, name: str, record: str):
+mut kept := out.Copy()
+kept.Push(_web_plain(name) + "\x1f" + record)
+_dir_step(gen, walk, kept)
+end
+func _dir_entry(gen: int, walk: i64, result: i64, out: Vector<str>):
+if gen != _dir_gen:
+ret
+end
+if salam_js_to_bool(dom.GetProp(result, "done")):
+_dir_sorted(gen, out)
+ret
+end
+handle := dom.GetProp(result, "value")
+name := str.Clone(dom.GetStr(handle, "name"))
+if dom.GetStr(handle, "kind") == "directory":
+_dir_add(
+gen,
+walk,
+out,
+name,
+_dir_record("folder:" + _dir_keep(handle), name, "inode/directory", "0")
+)
+ret
+end
+path := "entry:" + _dir_keep(handle)
+got := salam_js_call(handle, "getFile")
+_a := salam_js_call(
+got,
+"then",
+(f: i64):
+size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+_dir_add(gen, walk, out, name, _dir_record(path, name, dom.GetStr(f, "type"), size))
+end,
+(_e: i64): _dir_step(gen, walk, out) end
+)
+end
+func _tree_list(prefix: str): bool:
+head := prefix + "/"
+mut out := Vector {} as Vector<str>
+mut seen := Vector {} as Vector<str>
+mut any := false
+repeat _tree_paths.Len() in i:
+path := _tree_paths[i]
+if not path.StartsWith(head):
+continue
+end
+any = true
+rest := path.Substr(head.Len(), path.Len() - head.Len())
+slash := rest.Find("/")
+name := slash < 0 ? rest : rest.Substr(0, slash)
+if slash >= 0:
+mut known := false
+each other in seen:
+known = known or other == name
+end
+if not known:
+seen.Push(str.Clone(name))
+out.Push(
+_web_plain(name) + "\x1f" + _dir_record("tree:" + head + name, name, "inode/directory", "0")
+)
+end
+continue
+end
+f := _tree_files[i]
+size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+out.Push(_web_plain(name) + "\x1f" + _dir_record("treefile:" + str.FromInt(i), name, dom.GetStr(f, "type"), size))
+end
+gen := _dir_start()
+if any:
+_dir_sorted(gen, out)
+else:
+_dir_finish(gen, 5, "")
+end
+ret true
+end
+func _os_list(folder: str): bool:
+if folder.StartsWith("tree:"):
+ret _tree_list(folder.Substr(5, folder.Len() - 5))
+end
+handle := _dir_handle(folder, "folder:")
+if salam_js_is_nullish(handle):
+ret _dir_now("", false)
+end
+gen := _dir_start()
+_dir_step(gen, salam_js_call(handle, "values"), Vector {} as Vector<str>)
+ret true
+end
+func _dir_give(gen: int, f: i64):
+if gen != _dir_gen or _dir_state != 1:
+ret
+end
+url := salam_js_to_str(salam_js_call(dom.Global("URL"), "createObjectURL", f))
+_web_urls.Push(str.Clone(url))
+_web_files.Push(f)
+size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+_dir_finish(gen, 2, _dir_record(url, dom.GetStr(f, "name"), dom.GetStr(f, "type"), size))
+end
+func _os_read(entry: str): bool:
+if entry.StartsWith("treefile:"):
+at := conv.AtoiOr(entry.Substr(9, entry.Len() - 9), -1)
+if at < 0 or at >= _tree_files.Len():
+ret _dir_now("", false)
+end
+gen := _dir_start()
+_dir_give(gen, _tree_files[at])
+ret true
+end
+handle := _dir_handle(entry, "entry:")
+if salam_js_is_nullish(handle):
+ret _dir_now("", false)
+end
+gen := _dir_start()
+got := salam_js_call(handle, "getFile")
+_a := salam_js_call(got, "then", (f: i64): _dir_give(gen, f) end, (_e: i64): _dir_finish(gen, 5, "") end)
+ret true
+end
+func _dir_numbered(name: str, n: int): str:
+if n == 0:
+ret str.Clone(name)
+end
+dot := str.LastIndex(name, ".")
+stem := dot > 0 ? name.Substr(0, dot) : str.Clone(name)
+ext := dot > 0 ? name.Substr(dot, name.Len() - dot) : ""
+ret stem + " (" + str.FromInt(n) + ")" + ext
+end
+func _dir_failed(gen: int, _e: i64):
+_dir_finish(gen, 5, "")
+end
+func _dir_closed(gen: int, path: str, name: str, mime: str, body: i64):
+size := conv.FormatFloatPrec(dom.GetNum(body, "size"), 0)
+_dir_finish(gen, 2, _dir_record(path, name, mime, size))
+end
+func _dir_write(gen: int, file: i64, name: str, mime: str, body: i64):
+made := salam_js_call(file, "createWritable")
+_a := salam_js_call(
+made,
+"then",
+(sink: i64):
+written := salam_js_call(sink, "write", body)
+_b := salam_js_call(
+written,
+"then",
+(_v: i64):
+closed := salam_js_call(sink, "close")
+_c := salam_js_call(
+closed,
+"then",
+(_w: i64): _dir_closed(gen, "entry:" + _dir_keep(file), name, mime, body) end,
+(e: i64): _dir_failed(gen, e) end
+)
+end,
+(e: i64): _dir_failed(gen, e) end
+)
+end,
+(e: i64): _dir_failed(gen, e) end
+)
+end
+func _dir_create(gen: int, folder: i64, name: str, mime: str, body: i64, n: int):
+if gen != _dir_gen or n >= 1000:
+_dir_finish(gen, 5, "")
+ret
+end
+wanted := _dir_numbered(name, n)
+looked := salam_js_call(folder, "getFileHandle", wanted)
+_a := salam_js_call(
+looked,
+"then",
+(_there: i64): _dir_create(gen, folder, name, mime, body, n + 1) end,
+(e: i64):
+why := dom.GetStr(e, "name")
+if why == "TypeMismatchError":
+_dir_create(gen, folder, name, mime, body, n + 1)
+else why != "NotFoundError":
+_dir_finish(gen, 5, "")
+else:
+options := salam_js_obj0()
+salam_js_set_prop(options, "create", true)
+made := salam_js_call(folder, "getFileHandle", wanted, options)
+_b := salam_js_call(
+made,
+"then",
+(file: i64): _dir_write(gen, file, wanted, mime, body) end,
+(e2: i64): _dir_failed(gen, e2) end
+)
+end
+end
+)
+end
+func _os_save_into(folder: str, path: str, name: str, mime: str): bool:
+handle := _dir_handle(folder, "folder:")
+mut body := _os_web_file(path)
+if salam_js_is_nullish(body) and salam_fs_load(path) >= 0:
+body = _web_blob(path, mime)
+end
+if salam_js_is_nullish(handle) or salam_js_is_nullish(body):
+ret _dir_now("", false)
+end
+gen := _dir_start()
+_dir_create(gen, handle, str.Clone(name), str.Clone(mime), body, 0)
 ret true
 end
 end
@@ -156091,6 +156631,156 @@ ret false
 end
 end
 package gamepad
+import mem
+import str
+const _SONY := 0x054c
+const _SONY_DS4 := 1
+const _SONY_DS5 := 2
+func _sony_model(vendor: int, product: int): int:
+if vendor != _SONY:
+ret 0
+end
+ret match product:
+0x05c4, 0x09cc, 0x0ba0: _SONY_DS4 end
+0x0ce6, 0x0df2: _SONY_DS5 end
+else: 0 end
+end
+end
+func _sony_axis(v: int): f64:
+ret v < 128 ? (v - 128) as f64 / 128.0 : (v - 128) as f64 / 127.0
+end
+func _sony_start(model: int, raw: u8*, n: int): int:
+if n < 1:
+ret -1
+end
+id := raw[0] as int
+mut at := -1
+mut need := 10
+if id == 0x01:
+at = 1
+else model == _SONY_DS4 and id == 0x11:
+at = 3
+need = 12
+else model == _SONY_DS5 and id == 0x31:
+at = 2
+need = 12
+end
+ret n >= need ? at : -1
+end
+func _shape_sony(model: int, raw: u8*, n: int, long_form: bool, out: f64*): bool:
+at := _sony_start(model, raw, n)
+if at < 0:
+ret false
+end
+simple := model == _SONY_DS4 or ((raw[0] as int) == 0x01 and not long_form)
+face := raw[at + (simple ? 4 : 7)] as int
+more := raw[at + (simple ? 5 : 8)] as int
+last := raw[at + (simple ? 6 : 9)] as int
+repeat 17 in i:
+out[i] = 0.0
+end
+out[0] = (face & 0x20) != 0 ? 1.0 : 0.0
+out[1] = (face & 0x40) != 0 ? 1.0 : 0.0
+out[2] = (face & 0x10) != 0 ? 1.0 : 0.0
+out[3] = (face & 0x80) != 0 ? 1.0 : 0.0
+out[4] = (more & 0x01) != 0 ? 1.0 : 0.0
+out[5] = (more & 0x02) != 0 ? 1.0 : 0.0
+out[6] = (raw[at + (simple ? 7 : 4)] as int) as f64 / 255.0
+out[7] = (raw[at + (simple ? 8 : 5)] as int) as f64 / 255.0
+out[8] = (more & 0x10) != 0 ? 1.0 : 0.0
+out[9] = (more & 0x20) != 0 ? 1.0 : 0.0
+out[10] = (more & 0x40) != 0 ? 1.0 : 0.0
+out[11] = (more & 0x80) != 0 ? 1.0 : 0.0
+hat := face & 0x0f
+out[12] = hat == 7 or hat == 0 or hat == 1 ? 1.0 : 0.0
+out[13] = hat >= 3 and hat <= 5 ? 1.0 : 0.0
+out[14] = hat >= 5 and hat <= 7 ? 1.0 : 0.0
+out[15] = hat >= 1 and hat <= 3 ? 1.0 : 0.0
+out[16] = (last & 0x01) != 0 ? 1.0 : 0.0
+repeat 4 in i:
+v := _sony_axis(raw[at + i] as int)
+out[_BUTTONS + i] = v
+out[_STANDARD + _RAW_BUTTONS + i] = v
+end
+repeat 4 in i:
+out[_STANDARD + i] = (face & (0x10 << i)) != 0 ? 1.0 : 0.0
+end
+repeat 8 in i:
+out[_STANDARD + 4 + i] = (more & (1 << i)) != 0 ? 1.0 : 0.0
+end
+out[_STANDARD + 12] = (last & 0x01) != 0 ? 1.0 : 0.0
+out[_STANDARD + 13] = (last & 0x02) != 0 ? 1.0 : 0.0
+out[_STANDARD + _RAW_BUTTONS + 4] = out[6]
+out[_STANDARD + _RAW_BUTTONS + 5] = out[7]
+ret true
+end
+func _sony_rumble_size(model: int): int:
+ret model == _SONY_DS4 ? 32 : 63
+end
+func _sony_rumble_fill(model: int, strong: f64, weak: f64, out: u8*):
+n := _sony_rumble_size(model)
+repeat n in i:
+out[i] = 0 as u8
+end
+light := (weak * 255.0) as int as u8
+heavy := (strong * 255.0) as int as u8
+if model == _SONY_DS4:
+out[0] = 0x05 as u8
+out[1] = 0x01 as u8
+out[4] = light
+out[5] = heavy
+else:
+out[0] = 0x02 as u8
+out[1] = 0x03 as u8
+out[3] = light
+out[4] = heavy
+out[39] = 0x04 as u8
+end
+end
+@en "DecodeSony"
+@fa "خواندن گزارش سونی"
+pub func DecodeSony(product: int, report: Vector<int>): Standard:
+mut out := Standard {}
+model := _sony_model(_SONY, product)
+n := report.Len()
+if model == 0 or n < 1 or n > 128:
+ret out
+end
+raw := mem.MustAllocateZeroed(128 as u64) as u8*
+values := mem.MustAllocateZeroed((_STRIDE * 8) as u64) as f64*
+each i, b in report:
+raw[i] = b as u8
+end
+full := n >= 64 and not (n == 78 and report[0] == 0x01)
+if _shape_sony(model, raw, n, full, values):
+repeat _BUTTONS in i:
+out.buttons.Push(values[i])
+end
+repeat 4 in i:
+out.axes.Push(values[_BUTTONS + i])
+end
+end
+mem.Free(raw as void*)
+mem.Free(values as void*)
+ret out
+end
+@en "SonyRumbleReport"
+@fa "گزارش لرزش سونی"
+pub func SonyRumbleReport(product: int, strong: f64, weak: f64): Vector<int>:
+mut out := Vector {} as Vector<int>
+model := _sony_model(_SONY, product)
+if model == 0:
+ret out
+end
+bytes := mem.MustAllocateZeroed(64 as u64) as u8*
+_sony_rumble_fill(model, _unit(strong, 0.0), _unit(weak, 0.0), bytes)
+repeat _sony_rumble_size(model) in i:
+out.Push(bytes[i] as int)
+end
+mem.Free(bytes as void*)
+ret out
+end
+package gamepad
 if defined(SALAM_JS):
 import dom
 import str
@@ -156362,6 +157052,10 @@ mem.Free(cell as void*)
 ret ok
 end
 func _pump():
+_xi_flags |= _wh_pump()
+if not _xi_ready():
+ret
+end
 now := time.MonoMillis()
 repeat 4 in i:
 if _xi_on[i] or now >= _xi_next[i]:
@@ -156392,15 +157086,18 @@ end
 ret -1
 end
 func _os_supported(): bool:
-ret _xi_ready()
+ret _xi_ready() or _wh_proc("user32.dll", "GetRawInputDeviceList") != null
 end
 func _os_start(): bool:
-if not _xi_ready():
+if not _os_supported():
 ret false
 end
+if _xi_ready():
 repeat 4 in i:
 _xi_next.Set(i, 0 as i64)
 end
+end
+_wh_start()
 _xi_watch = device.Watch(
 8, ():
 _pump()
@@ -156414,10 +157111,13 @@ if _xi_watch != 0:
 device.Unwatch(_xi_watch)
 _xi_watch = 0
 end
+if _xi_ready():
 repeat 4 in i:
 _xi_on.Set(i, false)
 _xi_quiet.Set(i, 0 as i64)
 end
+end
+_wh_stop()
 _xi_flags = 0
 end
 func _os_poll(): int:
@@ -156428,7 +157128,7 @@ ret flags
 end
 func _os_list(): str:
 mut out := ""
-repeat 4 in i:
+repeat _xi_on.Len() in i:
 if _xi_on[i]:
 if out.Len() > 0:
 out += "\x1e"
@@ -156437,11 +157137,21 @@ n := str.FromInt(i)
 out += "xi" + n + "\x1fXInput controller " + str.FromInt(i + 1) + "\x1f0\x1f0\x1f1\x1f1\x1f16\x1f6"
 end
 end
+more := _wh_list()
+if more.Len() > 0:
+if out.Len() > 0:
+out += "\x1e"
+end
+out += more
+end
 ret out
 end
 func _os_read(key: str, out: f64*): bool:
 i := _index(key)
-if i < 0 or not _xi_on[i]:
+if i < 0:
+ret _wh_values(key, out)
+end
+if i >= _xi_on.Len() or not _xi_on[i]:
 ret false
 end
 _shape_xinput(((_xi_state as i64) + ((i * 16) as i64)) as u8*, out)
@@ -156449,12 +157159,617 @@ ret true
 end
 func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
 i := _index(key)
-if i < 0 or not _xi_on[i]:
+if i < 0:
+ret _wh_rumble(key, strong, weak, ms)
+end
+if i >= _xi_on.Len() or not _xi_on[i]:
 ret false
 end
 wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
 _xi_quiet.Set(i, wanted ? time.MonoMillis() + (ms as i64) : 0 as i64)
 ret wanted ? _xi_motors(i, strong, weak) : _xi_motors(i, 0.0, 0.0)
+end
+end
+package gamepad
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import mem
+import str
+import time
+end
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+const _WH_JOYSTICKS := 16
+mut _wh_sony := Vector {} as Vector<_WhSony>
+mut _wh_sticks := Vector {} as Vector<_WhStick>
+mut _wh_next := 0 as i64
+mut _wh_count := 0
+struct _WhPointer:
+pub v: void* = null
+end
+struct _WhSony:
+pub path: str = ""
+pub key: str = ""
+pub model: int = 0
+pub product: int = 0
+pub wireless: bool = false
+pub handle: void* = null
+pub in_len: int = 0
+pub out_len: int = 0
+pub reading: u8* = null
+pub writing: u8* = null
+pub buffer: u8* = null
+pub last: u8* = null
+pub values: f64* = null
+pub pending: bool = false
+pub quiet: i64 = 0
+end
+struct _WhStick:
+pub id: int = 0
+pub key: str = ""
+pub name: str = ""
+pub vendor: int = 0
+pub product: int = 0
+pub buttons: int = 0
+pub axes: int = 0
+pub caps: int = 0
+pub low: Vector<i64> = Vector {}
+pub high: Vector<i64> = Vector {}
+pub state: u32* = null
+end
+func _wh_word(): int:
+ret size(usize) as int
+end
+func _wh_event_at(): int:
+ret _wh_word() * 2 + 8
+end
+func _wh_proc(library: str, name: str): void*:
+module := LoadLibraryA(library)
+ret module == null ? null as void* : GetProcAddress(module, name)
+end
+func _wh_is_xinput(path: str): bool:
+ret path.Find("IG_") >= 0 or path.Find("ig_") >= 0
+end
+func _wh_devices(
+xinput_ids &: Vector<i64>,
+paths &: Vector<str>,
+models &: Vector<int>,
+products &: Vector<int>
+):
+list := _wh_proc("user32.dll", "GetRawInputDeviceList")
+info := _wh_proc("user32.dll", "GetRawInputDeviceInfoW")
+narrow := _wh_proc("kernel32.dll", "WideCharToMultiByte")
+if list == null or info == null or narrow == null:
+ret
+end
+ask := list as extern stdcall func (void*, u32*, u32) u32
+about := info as extern stdcall func (void*, u32, void*, u32*) u32
+convert := narrow as extern stdcall func (u32, u32, void*, i32, void*, i32, void*, void*) i32
+count := mem.MustAllocateZeroed(8 as u64) as u32*
+stride := _wh_word() * 2
+_a := ask(null, count, stride as u32)
+room := count[0] as int
+if room > 0 and room < 1024:
+entries := mem.MustAllocateZeroed((room * stride) as u64)
+got := ask(entries, count, stride as u32) as int
+wide := mem.MustAllocateZeroed(2048 as u64)
+text := mem.MustAllocateZeroed(3072 as u64)
+details := mem.MustAllocateZeroed(32 as u64) as u32*
+size := mem.MustAllocateZeroed(8 as u64) as u32*
+repeat got > room ? 0 : got in i:
+base := (entries as i64) + ((i * stride) as i64)
+if ((base + (_wh_word() as i64)) as u32*)[0] != (2 as u32):
+continue
+end
+device := (base as _WhPointer*)[0].v
+details[0] = 32 as u32
+size[0] = 32 as u32
+about_ok := about(device, 0x2000000b as u32, details as void*, size) as int
+size[0] = 1023 as u32
+named := about(device, 0x20000007 as u32, wide, size) as int
+if about_ok <= 0 or named <= 0:
+continue
+end
+_n := convert(
+65001 as u32, 0 as u32, wide, -1 as i32, text, 3071 as i32, null, null
+)
+path := str.Clone(text as str)
+vendor := details[2] as int
+product := details[3] as int
+model := _sony_model(vendor, product)
+if _wh_is_xinput(path):
+xinput_ids.Push(((vendor * 65536) + product) as i64)
+mem.Free(path as void*)
+else model != 0:
+paths.Push(path)
+models.Push(model)
+products.Push(product)
+else:
+mem.Free(path as void*)
+end
+end
+mem.Free(entries)
+mem.Free(wide)
+mem.Free(text)
+mem.Free(details as void*)
+mem.Free(size as void*)
+end
+mem.Free(count as void*)
+end
+func _wh_sizes(handle: void*, in_len &: int, out_len &: int): bool:
+parsed := _wh_proc("hid.dll", "HidD_GetPreparsedData")
+free := _wh_proc("hid.dll", "HidD_FreePreparsedData")
+caps := _wh_proc("hid.dll", "HidP_GetCaps")
+if parsed == null or free == null or caps == null:
+ret false
+end
+get := parsed as extern stdcall func (void*, void*) u8
+release := free as extern stdcall func (void*) u8
+ask := caps as extern stdcall func (void*, void*) i32
+cell := mem.MustAllocateZeroed(8 as u64) as _WhPointer*
+if (get(handle, cell as void*) as int) == 0:
+mem.Free(cell as void*)
+ret false
+end
+data := cell[0].v
+mem.Free(cell as void*)
+table := mem.MustAllocateZeroed(128 as u64) as u16*
+ok := ask(data, table as void*) == (0x00110000 as i32)
+in_len = table[2] as int
+out_len = table[3] as int
+mem.Free(table as void*)
+_f := release(data)
+ret ok and in_len > 0
+end
+func _wh_open(path: str, model: int, product: int):
+create := _wh_proc("kernel32.dll", "CreateFileW")
+widen := _wh_proc("kernel32.dll", "MultiByteToWideChar")
+event := _wh_proc("kernel32.dll", "CreateEventW")
+if create == null or widen == null or event == null:
+ret
+end
+convert := widen as extern stdcall func (u32, u32, void*, i32, void*, i32) i32
+make := create as extern stdcall func (void*, u32, u32, void*, u32, u32, void*) void* signal := event as extern stdcall func (void*, i32, i32, void*) void* wide := mem.MustAllocateZeroed(
+2048 as u64
+)
+_n := convert(65001 as u32, 0 as u32, path as void*, -1 as i32, wide, 1023 as i32)
+handle := make(
+wide, 0xc0000000 as u32, 3 as u32, null, 3 as u32, 0x40000000 as u32, null
+)
+mem.Free(wide)
+if (handle as i64) == (-1 as i64) or handle == null:
+ret
+end
+mut in_len := 0
+mut out_len := 0
+if not _wh_sizes(handle, in_len, out_len):
+shut := _wh_proc("kernel32.dll", "CloseHandle")
+if shut != null:
+close := shut as extern stdcall func (void*) i32
+_c := close(handle)
+end
+ret
+end
+reading := mem.MustAllocateZeroed(32 as u64) as u8*
+writing := mem.MustAllocateZeroed(32 as u64) as u8*
+(((reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
+null, 1 as i32, 0 as i32, null
+)
+(((writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v = signal(
+null, 1 as i32, 0 as i32, null
+)
+lower := str.Lower(path)
+wireless := lower.Find("{00001124") >= 0
+mem.Free(lower as void*)
+_wh_count++
+_wh_sony.Push(_WhSony {
+path = str.Clone(path),
+key = "ps" + str.FromInt(_wh_count),
+model = model,
+product = product,
+wireless = wireless,
+handle = handle,
+in_len = in_len,
+out_len = out_len,
+reading = reading,
+writing = writing,
+buffer = mem.MustAllocateZeroed(in_len as u64) as u8*,
+last = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as u8*,
+values = mem.MustAllocateZeroed((_STRIDE * 8) as u64) as f64*
+})
+end
+func _wh_close(i: int):
+pad := _wh_sony[i]
+close := _wh_proc("kernel32.dll", "CloseHandle")
+cancel := _wh_proc("kernel32.dll", "CancelIo")
+wait := _wh_proc("kernel32.dll", "GetOverlappedResult")
+if close != null and cancel != null and wait != null:
+stop := cancel as extern stdcall func (void*) i32
+shut := close as extern stdcall func (void*) i32
+finish := wait as extern stdcall func (void*, void*, u32*, i32) i32
+_c := stop(pad.handle)
+if pad.pending:
+done := mem.MustAllocateZeroed(8 as u64) as u32*
+_w := finish(pad.handle, pad.reading as void*, done, 1 as i32)
+mem.Free(done as void*)
+end
+_h := shut(pad.handle)
+_r := shut((((pad.reading as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
+_s := shut((((pad.writing as i64) + (_wh_event_at() as i64)) as _WhPointer*)[0].v)
+end
+mem.Free(pad.reading as void*)
+mem.Free(pad.writing as void*)
+mem.Free(pad.buffer as void*)
+mem.Free(pad.last as void*)
+mem.Free(pad.values as void*)
+mem.Free(pad.path as void*)
+_wh_sony.RemoveAt(i)
+end
+func _wh_read(i: int, changed &: bool): bool:
+read := _wh_proc("kernel32.dll", "ReadFile")
+result := _wh_proc("kernel32.dll", "GetOverlappedResult")
+fault := _wh_proc("kernel32.dll", "GetLastError")
+if read == null or result == null or fault == null:
+ret false
+end
+start := read as extern stdcall func (void*, void*, u32, void*, void*) i32
+finish := result as extern stdcall func (void*, void*, u32*, i32) i32
+why := fault as extern stdcall func () u32
+done := mem.MustAllocateZeroed(8 as u64) as u32*
+defer mem.Free(done as void*)
+mut pad := _wh_sony[i]
+mut left := 64
+mut alive := true
+until left > 0:
+left--
+if not pad.pending:
+if start(
+pad.handle, pad.buffer as void*, pad.in_len as u32, null, pad.reading as void*
+) == (0 as i32) and why() != (997 as u32):
+alive = false
+break
+end
+pad.pending = true
+end
+if finish(pad.handle, pad.reading as void*, done, 0 as i32) == (0 as i32):
+code := why() as int
+alive = code == 996 or code == 997
+break
+end
+pad.pending = false
+n := done[0] as int
+if _shape_sony(pad.model, pad.buffer, n, n >= 64 and not pad.wireless, pad.values):
+fresh := pad.values as i64*
+kept := pad.last as i64*
+repeat _STRIDE in k:
+if fresh[k] != kept[k]:
+kept[k] = fresh[k]
+changed = true
+end
+end
+end
+end
+_wh_sony.Set(i, pad)
+ret alive
+end
+func _wh_caps_at(raw: u8*, offset: int): int:
+ret (((raw as i64) + (offset as i64)) as u32*)[0] as int
+end
+func _wh_add_stick(id: int, raw: u8*):
+words := raw as u16*
+vendor := words[0] as int
+product := words[1] as int
+narrow := _wh_proc("kernel32.dll", "WideCharToMultiByte")
+mut name := str.Clone("Joystick")
+if narrow != null:
+convert := narrow as extern stdcall func (u32, u32, void*, i32, void*, i32, void*, void*) i32
+text := mem.MustAllocateZeroed(256 as u64)
+_n := convert(
+65001 as u32,
+0 as u32,
+((raw as i64) + (4 as i64)) as void*,
+32 as i32,
+text,
+255 as i32,
+null,
+null
+)
+mem.Free(name as void*)
+name = str.Clone(text as str)
+mem.Free(text)
+end
+flags := _wh_caps_at(raw, 128)
+mut stick := _WhStick {
+id = id,
+key = "js" + str.FromInt(id),
+name = name,
+vendor = vendor,
+product = product,
+buttons = _wh_caps_at(raw, 92),
+caps = flags,
+state = mem.MustAllocateZeroed(52 as u64) as u32*
+}
+offsets := [68, 76, 84, 104, 112, 120]
+needs := [0, 0, 1, 2, 4, 8]
+each k, at in offsets:
+if needs[k] == 0 or (flags & needs[k]) != 0:
+stick.low.Push(_wh_caps_at(raw, at) as i64)
+stick.high.Push(_wh_caps_at(raw, at + 4) as i64)
+stick.axes++
+end
+end
+_wh_sticks.Push(stick)
+end
+func _wh_drop_stick(i: int):
+stick := _wh_sticks[i]
+mem.Free(stick.name as void*)
+mem.Free(stick.state as void*)
+stick.low.Free()
+stick.high.Free()
+_wh_sticks.RemoveAt(i)
+end
+func _wh_position(id: int, state: u32*): bool:
+read := _wh_proc("winmm.dll", "joyGetPosEx")
+if read == null:
+ret false
+end
+state[0] = 52 as u32
+state[1] = 0xff as u32
+f := read as extern stdcall func (u32, void*) u32
+ret f(id as u32, state as void*) == (0 as u32)
+end
+func _wh_scan_sticks(xinput_ids &: Vector<i64>): bool:
+caps := _wh_proc("winmm.dll", "joyGetDevCapsW")
+if caps == null:
+ret false
+end
+f := caps as extern stdcall func (usize, void*, u32) u32
+raw := mem.MustAllocateZeroed(728 as u64) as u8*
+state := mem.MustAllocateZeroed(52 as u64) as u32*
+mut changed := false
+repeat _WH_JOYSTICKS in id:
+mut at := -1
+each k, s in _wh_sticks:
+if s.id == id:
+at = k
+end
+end
+mut there := _wh_position(id, state) and f(
+id as usize, raw as void*, 728 as u32
+) == (0 as u32)
+if there:
+words := raw as u16*
+vendor := words[0] as int
+product := words[1] as int
+packed := ((vendor * 65536) + product) as i64
+there = _sony_model(vendor, product) == 0
+each known in xinput_ids:
+if known == packed:
+there = false
+end
+end
+end
+if there and at < 0:
+_wh_add_stick(id, raw)
+changed = true
+else not there and at >= 0:
+_wh_drop_stick(at)
+changed = true
+end
+end
+mem.Free(raw as void*)
+mem.Free(state as void*)
+ret changed
+end
+func _wh_scan(): bool:
+mut xinput_ids := Vector {} as Vector<i64>
+mut paths := Vector {} as Vector<str>
+mut models := Vector {} as Vector<int>
+mut products := Vector {} as Vector<int>
+_wh_devices(
+xinput_ids, paths, models, products
+)
+mut changed := false
+mut i := _wh_sony.Len() - 1
+until i >= 0:
+mut here := false
+each p in paths:
+if p == _wh_sony[i].path:
+here = true
+end
+end
+if not here:
+_wh_close(i)
+changed = true
+end
+i--
+end
+each k, p in paths:
+mut known := false
+each pad in _wh_sony:
+if pad.path == p:
+known = true
+end
+end
+if not known:
+before := _wh_sony.Len()
+_wh_open(p, models[k], products[k])
+changed = changed or _wh_sony.Len() > before
+end
+end
+if _wh_scan_sticks(xinput_ids):
+changed = true
+end
+paths.FreeAll()
+xinput_ids.Free()
+models.Free()
+products.Free()
+ret changed
+end
+func _wh_pump(): int:
+mut flags := 0
+now := time.MonoMillis()
+if now >= _wh_next:
+_wh_next = now + (2000 as i64)
+if _wh_scan():
+flags = 3
+end
+end
+mut i := _wh_sony.Len() - 1
+until i >= 0:
+mut changed := false
+if _wh_read(i, changed):
+if changed:
+flags |= 1
+end
+pad := _wh_sony[i]
+if pad.quiet > (0 as i64) and now >= pad.quiet:
+_off := _wh_shake(i, 0.0, 0.0, 0)
+end
+else:
+_wh_close(i)
+_wh_next = now + (2000 as i64)
+flags = 3
+end
+i--
+end
+repeat _wh_sticks.Len() in k:
+stick := _wh_sticks[k]
+previous := mem.MustAllocateZeroed(52 as u64) as u32*
+repeat 13 in j:
+previous[j] = stick.state[j]
+end
+if _wh_position(stick.id, stick.state):
+repeat 2 to 10 in j:
+if previous[j] != stick.state[j]:
+flags |= 1
+end
+end
+else:
+_wh_next = 0 as i64
+end
+mem.Free(previous as void*)
+end
+ret flags
+end
+func _wh_start():
+_wh_next = 0 as i64
+end
+func _wh_stop():
+until _wh_sony.Len() > 0:
+_wh_close(_wh_sony.Len() - 1)
+end
+until _wh_sticks.Len() > 0:
+_wh_drop_stick(_wh_sticks.Len() - 1)
+end
+end
+func _wh_list(): str:
+mut out := ""
+each pad in _wh_sony:
+if out.Len() > 0:
+out += "\x1e"
+end
+name := pad.model == _SONY_DS4 ? "DUALSHOCK 4" : "DualSense"
+shakes := pad.wireless or pad.out_len == 0 ? "0" : "1"
+out += pad.key + "\x1f" + name + "\x1f" + str.FromInt(_SONY) + "\x1f" + str.FromInt(pad.product) + "\x1f1\x1f" + shakes + "\x1f14\x1f6"
+end
+each stick in _wh_sticks:
+if out.Len() > 0:
+out += "\x1e"
+end
+out += stick.key + "\x1f" + stick.name + "\x1f" + str.FromInt(
+stick.vendor
+) + "\x1f" + str.FromInt(
+stick.product
+) + "\x1f0\x1f0\x1f" + str.FromInt(stick.buttons) + "\x1f" + str.FromInt(stick.axes)
+end
+ret out
+end
+func _wh_read_stick(stick: _WhStick, out: f64*):
+bits := stick.state[8] as i64
+count := stick.buttons > 32 ? 32 : stick.buttons
+repeat count in i:
+out[_STANDARD + i] = (bits & ((1 as i64) << i)) != (0 as i64) ? 1.0 : 0.0
+end
+mut n := 0
+needs := [0, 0, 1, 2, 4, 8]
+each k, need in needs:
+if need != 0 and (stick.caps & need) == 0:
+continue
+end
+size := stick.high[n] - stick.low[n]
+mut v := 0.0
+if size > (0 as i64):
+v = (((stick.state[2 + k] as i64) - stick.low[n]) as f64) / (size as f64) * 2.0 - 1.0
+end
+out[_STANDARD + _RAW_BUTTONS + n] = v
+if k < 2:
+out[_BUTTONS + k] = v
+end
+n++
+end
+angle := stick.state[10] as i64
+if (stick.caps & 0x10) != 0 and angle < (36000 as i64):
+out[12] = angle >= (31500 as i64) or angle <= (4500 as i64) ? 1.0 : 0.0
+out[13] = angle >= (13500 as i64) and angle <= (22500 as i64) ? 1.0 : 0.0
+out[14] = angle >= (22500 as i64) and angle <= (31500 as i64) ? 1.0 : 0.0
+out[15] = angle >= (4500 as i64) and angle <= (13500 as i64) ? 1.0 : 0.0
+end
+end
+func _wh_values(key: str, out: f64*): bool:
+each pad in _wh_sony:
+if pad.key == key:
+repeat _STRIDE in k:
+out[k] = pad.values[k]
+end
+ret true
+end
+end
+each stick in _wh_sticks:
+if stick.key == key:
+_wh_read_stick(stick, out)
+ret true
+end
+end
+ret false
+end
+func _wh_shake(i: int, strong: f64, weak: f64, ms: int): bool:
+write := _wh_proc("kernel32.dll", "WriteFile")
+result := _wh_proc("kernel32.dll", "GetOverlappedResult")
+fault := _wh_proc("kernel32.dll", "GetLastError")
+mut pad := _wh_sony[i]
+if write == null or result == null or fault == null or pad.wireless:
+ret false
+end
+send := write as extern stdcall func (void*, void*, u32, void*, void*) i32
+finish := result as extern stdcall func (void*, void*, u32*, i32) i32
+why := fault as extern stdcall func () u32
+length := pad.out_len
+if length < (pad.model == _SONY_DS4 ? 32 : 48):
+ret false
+end
+report := mem.MustAllocateZeroed((length < 64 ? 64 : length) as u64) as u8*
+done := mem.MustAllocateZeroed(8 as u64) as u32*
+_sony_rumble_fill(pad.model, strong, weak, report)
+mut ok := send(
+pad.handle, report as void*, length as u32, null, pad.writing as void*
+) != (0 as i32)
+if ok or why() == (997 as u32):
+ok = finish(pad.handle, pad.writing as void*, done, 1 as i32) != (0 as i32)
+end
+mem.Free(report as void*)
+mem.Free(done as void*)
+wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
+pad.quiet = wanted ? time.MonoMillis() + (ms as i64) : 0 as i64
+_wh_sony.Set(i, pad)
+ret ok
+end
+func _wh_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+repeat _wh_sony.Len() in i:
+if _wh_sony[i].key == key:
+wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
+ret _wh_shake(i, wanted ? strong : 0.0, wanted ? weak : 0.0, ms)
+end
+end
+ret false
 end
 end
 package hid
@@ -159986,6 +161301,458 @@ func _os_tick(): bool:
 ret _lx_pump()
 end
 end
+package mediasession
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+import gui.device
+import mem
+import os
+import os.dl
+import str
+end
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+link dynamic "objc"
+link framework "CoreFoundation"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func objc_allocateClassPair(superclass: void*, name: str, extra: usize): void*
+func objc_registerClassPair(cls: void*)
+func class_addMethod(cls: void*, selector: void*, imp: void*, types: str): i8
+func objc_retain(value: void*): void*
+func objc_release(value: void*)
+func objc_autoreleasePoolPush(): void*
+func objc_autoreleasePoolPop(pool: void*)
+func CFRunLoopRunInMode(mode: void*, seconds: f64, once: u8): i32
+end
+const _MC_COMMANDS := 9
+mut _mc_tried := false
+mut _mc_lib := null as void*
+mut _mc_target := null as void*
+mut _mc_on := false
+mut _mc_watch := 0
+mut _mc_info := null as void*
+mut _mc_address := null as void*
+mut _mc_image := null as void*
+mut _mc_old_image := null as void*
+mut _mc_block := null as void*
+mut _mc_heard := Vector {} as Vector<void*>
+struct _McSize:
+pub w: f64 = 0.0
+pub h: f64 = 0.0
+end
+func _mc0(recv: void*, name: str): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+end
+func _mc1(recv: void*, name: str, a: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(
+recv, sel_registerName(name), a
+)
+end
+func _mc2(recv: void*, name: str, a: void*, b: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*, void*) void* ret f(
+recv, sel_registerName(name), a, b
+)
+end
+func _mc_long(recv: void*, name: str, a: i64):
+if recv != null:
+f := (&objc_msgSend) as extern func (void*, void*, i64) void* _r := f(
+recv, sel_registerName(name), a
+)
+end
+end
+func _mc_flag(recv: void*, name: str, a: bool):
+if recv != null:
+f := (&objc_msgSend) as extern func (void*, void*, i8) void* _r := f(
+recv, sel_registerName(name), a ? 1 as i8 : 0 as i8
+)
+end
+end
+func _mc_yes(recv: void*, name: str, a: void*): bool:
+if recv == null:
+ret false
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) u8
+ret (f(recv, sel_registerName(name), a) as int) != 0
+end
+func _mc_double(recv: void*, name: str): f64:
+if not _mc_yes(recv, "respondsToSelector:", sel_registerName(name)):
+ret 0.0
+end
+f := (&objc_msgSend) as extern func (void*, void*) f64
+ret f(recv, sel_registerName(name))
+end
+func _mc_text(s: str): void*:
+f := (&objc_msgSend) as extern func (void*, void*, str) void* ret f(
+objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), s
+)
+end
+func _mc_number(v: f64): void*:
+f := (&objc_msgSend) as extern func (void*, void*, f64) void* ret f(
+objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"), v
+)
+end
+func _mc_key(name: str): void*:
+cell := dl.Sym(_mc_lib, name)
+ret cell == null ? null as void* : (cell as void**)[0]
+end
+func _mc_put(key: str, value: void*):
+name := _mc_key(key)
+if _mc_info == null or name == null:
+ret
+end
+if value == null:
+_r := _mc1(_mc_info, "removeObjectForKey:", name)
+else:
+_r := _mc2(_mc_info, "setObject:forKey:", value, name)
+end
+end
+func _mc_center(): void*:
+ret _mc0(objc_getClass("MPNowPlayingInfoCenter"), "defaultCenter")
+end
+func _mc_commander(): void*:
+ret _mc0(objc_getClass("MPRemoteCommandCenter"), "sharedCommandCenter")
+end
+func _mc_command_name(i: int): str:
+names := [
+"playCommand", "pauseCommand", "togglePlayPauseCommand", "stopCommand", "nextTrackCommand",
+"previousTrackCommand", "changePlaybackPositionCommand", "skipForwardCommand",
+"skipBackwardCommand"
+]
+ret names[i]
+end
+func _mc_ready(): bool:
+if not _mc_tried:
+_mc_tried = true
+_app := dl.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+_mc_lib = dl.Open("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer")
+end
+ret _mc_lib != null and objc_getClass("MPNowPlayingInfoCenter") != null
+end
+export:
+func salam_media_mac_command(_this: void*, _cmd: void*, event: void*): i64:
+if not _mc_on:
+ret 200
+end
+command := _mc0(event, "command")
+each i, one in _mc_heard:
+if one == command:
+seconds := i == 6 ? _mc_double(
+event, "positionTime"
+) : _mc_double(event, "interval")
+ret _give((i + 1) as Command, seconds) ? 0 : 200
+end
+end
+ret 200
+end
+func salam_media_mac_load(self: void*, _cmd: void*, address: void*):
+pool := objc_autoreleasePoolPush()
+text := _mc0(address, "UTF8String")
+path := text != null and (text as u8*)[0] == (47 as u8)
+url := path ? _mc1(
+objc_getClass("NSURL"), "fileURLWithPath:", address
+) : _mc1(objc_getClass("NSURL"), "URLWithString:", address)
+data := url == null ? null as void* : _mc1(
+objc_getClass("NSData"), "dataWithContentsOfURL:", url
+)
+mut loaded := false
+if data != null:
+image := _mc1(_mc0(objc_getClass("NSImage"), "alloc"), "initWithData:", data)
+if image != null:
+loaded = true
+pair := _mc2(
+objc_getClass("NSDictionary"),
+"dictionaryWithObject:forKey:",
+image,
+address
+)
+send := (&objc_msgSend) as extern func (void*, void*, void*, void*, i8) void* _r := send(
+self,
+sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+sel_registerName("salamMediaArt:"),
+pair,
+0 as i8
+)
+objc_release(image)
+end
+end
+if not loaded:
+send := (&objc_msgSend) as extern func (void*, void*, void*, void*, i8) void* _r := send(
+self,
+sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+sel_registerName("salamMediaFailed:"),
+address,
+0 as i8
+)
+end
+objc_autoreleasePoolPop(pool)
+end
+func salam_media_mac_failed(_this: void*, _cmd: void*, address: void*):
+if address == _mc_address and _mc_address != null:
+objc_release(_mc_address)
+_mc_address = null
+end
+end
+func salam_media_mac_art(_this: void*, _cmd: void*, pair: void*):
+image := _mc1(pair, "objectForKey:", _mc_address)
+if not _mc_on or _mc_address == null or image == null:
+ret
+end
+if _mc_old_image != null:
+objc_release(_mc_old_image)
+end
+_mc_old_image = _mc_image
+_mc_image = objc_retain(image)
+size := _McSize { w = 600.0, h = 600.0 }
+make := (&objc_msgSend) as extern func (void*, void*, _McSize, void*) void* art := make(
+_mc0(objc_getClass("MPMediaItemArtwork"), "alloc"),
+sel_registerName("initWithBoundsSize:requestHandler:"),
+size,
+_mc_block
+)
+if art != null:
+_mc_put("MPMediaItemPropertyArtwork", art)
+objc_release(art)
+_mc_show()
+end
+end
+func salam_media_mac_picture(_block: void*, _w: f64, _h: f64): void*:
+ret _mc_image
+end
+end
+func _mc_make_block(): void*:
+kind := dl.Sym(dl.Open("/usr/lib/libSystem.B.dylib"), "_NSConcreteGlobalBlock")
+if kind == null:
+ret null
+end
+descriptor := mem.MustAllocateZeroed(16 as u64) as u64*
+descriptor[1] = 32 as u64
+block := mem.MustAllocateZeroed(32 as u64) as void**
+block[0] = kind
+(block as i32*)[2] = (1 << 28) as i32
+block[2] = &salam_media_mac_picture
+block[3] = descriptor as void*
+ret block as void*
+end
+func _mc_make_target(): void*:
+cls := objc_allocateClassPair(objc_getClass("NSObject"), "SalamMediaTarget", 0 as usize)
+if cls == null:
+ret null
+end
+_a := class_addMethod(
+cls, sel_registerName("salamMediaCommand:"), &salam_media_mac_command, "q@:@"
+)
+_b := class_addMethod(
+cls, sel_registerName("salamMediaLoad:"), &salam_media_mac_load, "v@:@"
+)
+_c := class_addMethod(cls, sel_registerName("salamMediaArt:"), &salam_media_mac_art, "v@:@")
+_d := class_addMethod(
+cls, sel_registerName("salamMediaFailed:"), &salam_media_mac_failed, "v@:@"
+)
+objc_registerClassPair(cls)
+ret _mc0(_mc0(cls, "alloc"), "init")
+end
+func _mc_elapsed():
+_mc_put("MPNowPlayingInfoPropertyElapsedPlaybackTime", _mc_number(_now_at()))
+_mc_put(
+"MPNowPlayingInfoPropertyPlaybackRate",
+_mc_number(_state == Playback.Playing ? _rate : 0.0)
+)
+end
+func _mc_show():
+pool := objc_autoreleasePoolPush()
+_mc_elapsed()
+center := _mc_center()
+shown := _state == Playback.Stopped ? null as void* : _mc_info
+_a := _mc1(center, "setNowPlayingInfo:", shown)
+state := match _state:
+Playback.Playing: 1 end
+Playback.Paused: 2 end
+else: 3 end
+end
+_mc_long(center, "setPlaybackState:", state as i64)
+objc_autoreleasePoolPop(pool)
+end
+func _mc_pump():
+mode := dl.Sym(
+dl.Open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"),
+"kCFRunLoopDefaultMode"
+)
+if mode != null:
+pool := objc_autoreleasePoolPush()
+_r := CFRunLoopRunInMode((mode as void**)[0], 0.0, 0 as u8)
+objc_autoreleasePoolPop(pool)
+end
+end
+func _os_supported(): bool:
+ret _mc_ready()
+end
+func _os_start(_name: str): bool:
+if not _mc_ready():
+ret false
+end
+pool := objc_autoreleasePoolPush()
+if _mc_target == null:
+_mc_target = _mc_make_target()
+_mc_block = _mc_make_block()
+end
+commander := _mc_commander()
+if _mc_target == null or commander == null:
+objc_autoreleasePoolPop(pool)
+ret false
+end
+_mc_info = objc_retain(_mc0(objc_getClass("NSMutableDictionary"), "dictionary"))
+action := sel_registerName("salamMediaCommand:")
+repeat _MC_COMMANDS in i:
+one := _mc0(commander, _mc_command_name(i))
+_mc_heard.Push(one)
+_r := _mc2(one, "addTarget:action:", _mc_target, action)
+end
+_mc_on = true
+_c := _os_commands()
+_i := _os_info()
+objc_autoreleasePoolPop(pool)
+_mc_watch = device.Watch(
+100, ():
+_mc_pump()
+ret _queue.Len() > 0
+end
+)
+ret true
+end
+func _os_stop(): bool:
+if not _mc_on:
+ret true
+end
+_mc_on = false
+if _mc_watch != 0:
+device.Unwatch(_mc_watch)
+_mc_watch = 0
+end
+pool := objc_autoreleasePoolPush()
+each one in _mc_heard:
+_r := _mc1(one, "removeTarget:", _mc_target)
+end
+_mc_heard.Clear()
+center := _mc_center()
+_a := _mc1(center, "setNowPlayingInfo:", null)
+_mc_long(center, "setPlaybackState:", 3 as i64)
+objc_release(_mc_info)
+_mc_info = null
+if _mc_address != null:
+objc_release(_mc_address)
+_mc_address = null
+end
+objc_autoreleasePoolPop(pool)
+ret true
+end
+func _os_alive(): bool:
+ret _mc_on
+end
+func _mc_artwork():
+mut address := str.Clone("")
+each scheme in ["/", "https://", "http://", "file://", "data:image/"]:
+if _info.artwork.StartsWith(scheme):
+mem.Free(address as void*)
+address = str.Clone(_info.artwork)
+break
+end
+end
+if address.Len() == 0 and _info.artwork.Len() > 0 and not _info.artwork.Includes(":"):
+mem.Free(address as void*)
+here := os.Cwd()
+address = here + "/" + _info.artwork
+mem.Free(here as void*)
+end
+wanted := address.Len() == 0 ? null as void* : _mc_text(address)
+mem.Free(address as void*)
+if wanted != null and _mc_address != null and _mc_yes(
+_mc_address, "isEqualToString:", wanted
+):
+ret
+end
+if _mc_address != null:
+objc_release(_mc_address)
+_mc_address = null
+end
+_mc_put("MPMediaItemPropertyArtwork", null)
+if wanted != null and _mc_block != null:
+_mc_address = objc_retain(wanted)
+_r := _mc2(
+_mc_target,
+"performSelectorInBackground:withObject:",
+sel_registerName("salamMediaLoad:"),
+_mc_address
+)
+end
+end
+func _os_info(): bool:
+if not _mc_on:
+ret false
+end
+pool := objc_autoreleasePoolPush()
+_mc_put("MPMediaItemPropertyTitle", _mc_text(_info.title))
+_mc_put("MPMediaItemPropertyArtist", _mc_text(_info.artist))
+_mc_put("MPMediaItemPropertyAlbumTitle", _mc_text(_info.album))
+_mc_put(
+"MPMediaItemPropertyPlaybackDuration",
+_info.duration > 0.0 ? _mc_number(_info.duration) : null
+)
+_mc_artwork()
+_mc_show()
+objc_autoreleasePoolPop(pool)
+ret true
+end
+func _os_playback(_jumped: bool): bool:
+if not _mc_on:
+ret false
+end
+_mc_show()
+ret true
+end
+func _os_commands(): bool:
+if not _mc_on:
+ret false
+end
+pool := objc_autoreleasePoolPush()
+either := _accepts(Command.Toggle)
+seeks := _accepts(Command.SeekTo)
+repeat _MC_COMMANDS in i:
+command := (i + 1) as Command
+mut live := _accepts(command)
+if command == Command.Play or command == Command.Pause:
+live = live or either
+end
+if command == Command.Toggle:
+live = either or _accepts(Command.Play) or _accepts(Command.Pause)
+end
+if command == Command.SkipForward or command == Command.SkipBack:
+live = live or seeks
+steps := _mc1(objc_getClass("NSArray"), "arrayWithObject:", _mc_number(_skip))
+_r := _mc1(_mc_heard[i], "setPreferredIntervals:", steps)
+end
+_mc_flag(_mc_heard[i], "setEnabled:", live)
+end
+objc_autoreleasePoolPop(pool)
+ret true
+end
+func _os_devices(): bool:
+ret false
+end
+func _os_tick(): bool:
+_mc_pump()
+ret _queue.Len() > 0
+end
+end
 @en "mediasession"
 @fa "نشست رسانه"
 package mediasession
@@ -160497,7 +162264,7 @@ ret _queue.Len() > 0
 end
 end
 package mediasession
-if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX:
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_MAC and not SALAM_OS_WINDOWS:
 func _os_supported(): bool:
 ret false
 end
@@ -160688,6 +162455,600 @@ ret true
 end
 func _os_tick(): bool:
 ret false
+end
+end
+package mediasession
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import env
+import gui.device
+import mem
+import str
+import time
+end
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+extern:
+func LoadLibraryW(name: void*): void*
+func GetProcAddress(module: void*, name: str): void*
+func MultiByteToWideChar(
+code_page: u32, flags: u32, text: str, length: i32, wide: void*, wide_len: i32
+): i32
+end
+const _MW_QUEUE := 64
+const _MW_BUTTON := 1
+const _MW_SEEK := 2
+const _MW_TICKS := 10000000.0
+mut _mw_tried := false
+mut _mw_ready := false
+mut _mw_window := null as void*
+mut _mw_smtc := null as void*
+mut _mw_smtc2 := null as void*
+mut _mw_updater := null as void*
+mut _mw_watch := 0
+mut _mw_timed := 0 as i64
+mut _mw_art := ""
+mut _mw_button := null as void*
+mut _mw_seek := null as void*
+mut _mw_button_token := 0 as i64
+mut _mw_seek_token := 0 as i64
+mut _mw_lock := null as void*
+mut _mw_value := null as i64*
+mut _mw_codes := null as i64*
+mut _mw_places := null as i64*
+mut _mw_count := null as i64*
+mut _mw_iid_unknown := null as void*
+mut _mw_iid_agile := null as void*
+mut _mw_acquire := null as void*
+mut _mw_release_lock := null as void*
+struct _MwCell:
+pub v: void* = null
+end
+func _mw_wide(text: str): void*:
+n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+buf := mem.MustAllocateZeroed(((n + 1) * 2) as u64)
+_w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+ret buf
+end
+func _mw_proc(library: str, name: str): void*:
+wide := _mw_wide(library)
+module := LoadLibraryW(wide)
+mem.Free(wide)
+ret module == null ? null as void* : GetProcAddress(module, name)
+end
+func _mw_note(what: str, code: i32):
+if env.Has("SALAM_MEDIASESSION_TRACE"):
+println "mediasession: " + what + " " + str.FromInt(code as i64)
+end
+end
+func _mw_cell(): _MwCell*:
+ret mem.MustAllocateZeroed(8 as u64) as _MwCell*
+end
+func _mw_take(cell: _MwCell*): void*:
+v := cell[0].v
+mem.Free(cell as void*)
+ret v
+end
+func _mw_slot(obj: void*, n: int): void*:
+table := (obj as _MwCell*)[0].v
+ret (table as _MwCell*)[n].v
+end
+func _mw_free(obj: void*):
+if obj != null:
+f := _mw_slot(obj, 2) as extern stdcall func (void*) u32
+_r := f(obj)
+end
+end
+func _mw_guid(text: str): void*:
+out := mem.MustAllocateZeroed(16 as u64)
+wide := _mw_wide(text)
+parse := _mw_proc("ole32.dll", "IIDFromString")
+if parse != null:
+f := parse as extern stdcall func (void*, void*) i32
+_r := f(wide, out)
+end
+mem.Free(wide)
+ret out
+end
+func _mw_string(text: str): void*:
+make := _mw_proc("combase.dll", "WindowsCreateString")
+if make == null:
+ret null
+end
+wide := _mw_wide(text)
+mut n := 0
+until (wide as u16*)[n] != (0 as u16):
+n++
+end
+cell := _mw_cell()
+f := make as extern stdcall func (void*, u32, void*) i32
+_r := f(wide, n as u32, cell as void*)
+mem.Free(wide)
+ret _mw_take(cell)
+end
+func _mw_drop(text: void*):
+free := _mw_proc("combase.dll", "WindowsDeleteString")
+if free != null and text != null:
+f := free as extern stdcall func (void*) i32
+_r := f(text)
+end
+end
+func _mw_factory(name: str, iid: str): void*:
+get := _mw_proc("combase.dll", "RoGetActivationFactory")
+if get == null:
+ret null
+end
+text := _mw_string(name)
+id := _mw_guid(iid)
+cell := _mw_cell()
+f := get as extern stdcall func (void*, void*, void*) i32
+code := f(text, id, cell as void*)
+_mw_note("factory " + name, code)
+_mw_drop(text)
+mem.Free(id)
+ret _mw_take(cell)
+end
+func _mw_query(obj: void*, iid: str): void*:
+if obj == null:
+ret null
+end
+id := _mw_guid(iid)
+cell := _mw_cell()
+f := _mw_slot(obj, 0) as extern stdcall func (void*, void*, void*) i32
+_r := f(obj, id, cell as void*)
+mem.Free(id)
+ret _mw_take(cell)
+end
+func _mw_object(obj: void*, slot: int): void*:
+if obj == null:
+ret null
+end
+cell := _mw_cell()
+f := _mw_slot(obj, slot) as extern stdcall func (void*, void*) i32
+_r := f(obj, cell as void*)
+ret _mw_take(cell)
+end
+func _mw_give(obj: void*, slot: int, value: void*): i32:
+if obj == null:
+ret -1
+end
+f := _mw_slot(obj, slot) as extern stdcall func (void*, void*) i32
+ret f(obj, value)
+end
+func _mw_int(obj: void*, slot: int, value: int):
+if obj != null:
+f := _mw_slot(obj, slot) as extern stdcall func (void*, i32) i32
+_r := f(obj, value)
+end
+end
+func _mw_bool(obj: void*, slot: int, value: bool):
+if obj != null:
+f := _mw_slot(obj, slot) as extern stdcall func (void*, u8) i32
+_r := f(obj, value ? 1 as u8 : 0 as u8)
+end
+end
+func _mw_span(obj: void*, slot: int, seconds: f64):
+if obj != null:
+f := _mw_slot(obj, slot) as extern stdcall func (void*, i64) i32
+_r := f(obj, (seconds * _MW_TICKS) as i64)
+end
+end
+func _mw_text(obj: void*, slot: int, value: str):
+if obj != null:
+text := _mw_string(value)
+_r := _mw_give(obj, slot, text)
+_mw_drop(text)
+end
+end
+func _mw_same(a: void*, b: void*): bool:
+x := a as i64*
+y := b as i64*
+ret x[0] == y[0] and x[1] == y[1]
+end
+func _mw_enter():
+f := _mw_acquire as extern stdcall func (void*)
+f(_mw_lock)
+end
+func _mw_leave():
+f := _mw_release_lock as extern stdcall func (void*)
+f(_mw_lock)
+end
+export:
+func salam_media_win_qi(this_: void*, riid: void*, ppv: void*): i32:
+if ppv == null:
+ret -2147467261
+end
+slot := ppv as _MwCell*
+if riid != null and (_mw_same(
+riid, _mw_iid_unknown
+) or _mw_same(riid, _mw_iid_agile) or _mw_same(
+riid, (this_ as _MwCell*)[1].v
+)):
+slot[0].v = this_
+ret 0
+end
+slot[0].v = null
+ret -2147467262
+end
+func salam_media_win_addref(_this: void*): u32:
+ret 2
+end
+func salam_media_win_release(_this: void*): u32:
+ret 1
+end
+func salam_media_win_invoke(this_: void*, _sender: void*, args: void*): i32:
+if args == null:
+ret 0
+end
+kind := ((this_ as _MwCell*)[2].v as i64) as int
+_mw_enter()
+_mw_value[0] = 0 as i64
+get := _mw_slot(args, 6) as extern stdcall func (void*, void*) i32
+if get(args, _mw_value as void*) >= (0 as i32) and _mw_count[0] < (_MW_QUEUE as i64):
+at := _mw_count[0] as int
+_mw_codes[at] = kind as i64
+_mw_places[at] = _mw_value[0]
+_mw_count[0] = (at + 1) as i64
+end
+_mw_leave()
+ret 0
+end
+end
+func _mw_delegate(iid: str, kind: int): void*:
+table := mem.MustAllocateZeroed(32 as u64) as _MwCell*
+table[0].v = &salam_media_win_qi
+table[1].v = &salam_media_win_addref
+table[2].v = &salam_media_win_release
+table[3].v = &salam_media_win_invoke
+obj := mem.MustAllocateZeroed(24 as u64) as _MwCell*
+obj[0].v = table as void*
+obj[1].v = _mw_guid(iid)
+obj[2].v = (kind as i64) as void*
+ret obj as void*
+end
+func _mw_prepare(): bool:
+if not _mw_tried and size(usize) == (8 as usize):
+_mw_tried = true
+start := _mw_proc("combase.dll", "RoInitialize")
+_mw_acquire = _mw_proc("kernel32.dll", "AcquireSRWLockExclusive")
+_mw_release_lock = _mw_proc("kernel32.dll", "ReleaseSRWLockExclusive")
+if start == null or _mw_acquire == null or _mw_release_lock == null:
+ret false
+end
+f := start as extern stdcall func (i32) i32
+_mw_note("initialize", f(0 as i32))
+_mw_lock = mem.MustAllocateZeroed(8 as u64)
+_mw_value = mem.MustAllocateZeroed(8 as u64) as i64*
+_mw_count = mem.MustAllocateZeroed(8 as u64) as i64*
+_mw_codes = mem.MustAllocateZeroed((_MW_QUEUE * 8) as u64) as i64*
+_mw_places = mem.MustAllocateZeroed((_MW_QUEUE * 8) as u64) as i64*
+_mw_iid_unknown = _mw_guid("{00000000-0000-0000-C000-000000000046}")
+_mw_iid_agile = _mw_guid("{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}")
+_mw_button = _mw_delegate("{0557E996-7B23-5BAE-AA81-EA0D671143A4}", _MW_BUTTON)
+_mw_seek = _mw_delegate("{44E34F15-BDC0-50A7-ACE4-39E91FB753F1}", _MW_SEEK)
+factory := _mw_factory(
+"Windows.Media.SystemMediaTransportControls",
+"{DDB0472D-C911-4A1F-86D9-DC3D71A95F5A}"
+)
+_mw_ready = factory != null
+_mw_free(factory)
+end
+ret _mw_ready
+end
+func _mw_make_window(): void*:
+make := _mw_proc("user32.dll", "CreateWindowExW")
+if make == null:
+ret null
+end
+kind := _mw_wide("STATIC")
+title := _mw_wide("salam media session")
+f := make as extern stdcall func (
+u32, void*, void*, u32, i32, i32, i32, i32, void*, void*, void*, void*
+) void* window := f(
+0 as u32,
+kind,
+title,
+0 as u32,
+0 as i32,
+0 as i32,
+0 as i32,
+0 as i32,
+null,
+null,
+null,
+null
+)
+mem.Free(kind)
+mem.Free(title)
+ret window
+end
+func _mw_messages():
+peek := _mw_proc("user32.dll", "PeekMessageW")
+send := _mw_proc("user32.dll", "DispatchMessageW")
+if _mw_window == null or peek == null or send == null:
+ret
+end
+message := mem.MustAllocateZeroed(64 as u64)
+look := peek as extern stdcall func (void*, void*, u32, u32, u32) i32
+dispatch := send as extern stdcall func (void*) i64
+mut left := 32
+until left > 0 and look(message, _mw_window, 0 as u32, 0 as u32, 1 as u32) != (0 as i32):
+_r := dispatch(message)
+left--
+end
+mem.Free(message)
+end
+func _mw_listen(obj: void*, slot: int, delegate: void*, token &: i64):
+if obj == null:
+ret
+end
+cell := mem.MustAllocateZeroed(8 as u64) as i64*
+f := _mw_slot(obj, slot) as extern stdcall func (void*, void*, void*) i32
+_mw_note("listen", f(obj, delegate, cell as void*))
+token = cell[0]
+mem.Free(cell as void*)
+end
+func _mw_unlisten(obj: void*, slot: int, token: i64):
+if obj != null:
+f := _mw_slot(obj, slot) as extern stdcall func (void*, i64) i32
+_r := f(obj, token)
+end
+end
+func _mw_timeline():
+activate := _mw_proc("combase.dll", "RoActivateInstance")
+if activate == null or _mw_smtc2 == null:
+ret
+end
+name := _mw_string("Windows.Media.SystemMediaTransportControlsTimelineProperties")
+cell := _mw_cell()
+f := activate as extern stdcall func (void*, void*) i32
+_r := f(name, cell as void*)
+_mw_drop(name)
+made := _mw_take(cell)
+line := _mw_query(made, "{5125316A-C3A2-475B-8507-93534DC88F15}")
+if line != null:
+_mw_span(line, 7, 0.0)
+_mw_span(line, 9, _info.duration)
+_mw_span(line, 11, 0.0)
+_mw_span(line, 13, _info.duration)
+_mw_span(line, 15, _now_at())
+_u := _mw_give(_mw_smtc2, 12, line)
+end
+_mw_free(line)
+_mw_free(made)
+_mw_timed = time.MonoMillis()
+end
+func _mw_stream(artwork: str): void*:
+source := _mw_factory(
+"Windows.Storage.Streams.RandomAccessStreamReference",
+"{857309DC-3FBF-4E7D-986F-EF3B1A07A964}"
+)
+if source == null:
+ret null
+end
+out := _mw_cell()
+web := artwork.StartsWith("https://") or artwork.StartsWith("http://")
+if web:
+uris := _mw_factory("Windows.Foundation.Uri", "{44A9796F-723E-4FDF-A218-033E75B0C084}")
+if uris != null:
+text := _mw_string(artwork)
+address := _mw_cell()
+make := _mw_slot(uris, 6) as extern stdcall func (void*, void*, void*) i32
+_r := make(uris, text, address as void*)
+_mw_drop(text)
+uri := _mw_take(address)
+if uri != null:
+from := _mw_slot(source, 7) as extern stdcall func (void*, void*, void*) i32
+_f := from(source, uri, out as void*)
+end
+_mw_free(uri)
+_mw_free(uris)
+end
+else:
+open := _mw_proc("shcore.dll", "CreateRandomAccessStreamOnFile")
+full := _mw_proc("kernel32.dll", "GetFullPathNameW")
+if open != null and full != null and not artwork.Includes("://") and not artwork.StartsWith("data:"):
+wide := _mw_wide(artwork)
+path := mem.MustAllocateZeroed(65536 as u64)
+resolve := full as extern stdcall func (void*, u32, void*, void*) u32
+_n := resolve(wide, 32767 as u32, path, null)
+id := _mw_guid("{905A0FE1-BC53-11DF-8C49-001E4FC686DA}")
+stream := _mw_cell()
+f := open as extern stdcall func (void*, u32, void*, void*) i32
+_mw_note("artwork", f(path, 0 as u32, id, stream as void*))
+opened := _mw_take(stream)
+if opened != null:
+from := _mw_slot(source, 8) as extern stdcall func (void*, void*, void*) i32
+_f := from(source, opened, out as void*)
+end
+_mw_free(opened)
+mem.Free(id)
+mem.Free(path)
+mem.Free(wide)
+end
+end
+_mw_free(source)
+ret _mw_take(out)
+end
+func _os_supported(): bool:
+ret _mw_prepare()
+end
+func _os_start(_name: str): bool:
+if not _mw_prepare():
+ret false
+end
+_mw_window = _mw_make_window()
+interop := _mw_factory(
+"Windows.Media.SystemMediaTransportControls", "{DDB0472D-C911-4A1F-86D9-DC3D71A95F5A}"
+)
+if _mw_window != null and interop != null:
+id := _mw_guid("{99FA3FF4-1742-42A6-902E-087D41F965EC}")
+cell := _mw_cell()
+f := _mw_slot(interop, 6) as extern stdcall func (void*, void*, void*, void*) i32
+_mw_note("window", f(interop, _mw_window, id, cell as void*))
+_mw_smtc = _mw_take(cell)
+mem.Free(id)
+end
+_mw_free(interop)
+if _mw_smtc == null:
+_s := _os_stop()
+ret false
+end
+_mw_smtc2 = _mw_query(_mw_smtc, "{EA98D2F6-7F3C-4AF2-A586-72889808EFB1}")
+_mw_updater = _mw_object(_mw_smtc, 8)
+_mw_enter()
+_mw_count[0] = 0 as i64
+_mw_leave()
+_mw_listen(_mw_smtc, 32, _mw_button, _mw_button_token)
+_mw_listen(_mw_smtc2, 13, _mw_seek, _mw_seek_token)
+_mw_bool(_mw_smtc, 11, true)
+_c := _os_commands()
+_i := _os_info()
+_p := _os_playback(true)
+_mw_watch = device.Watch(
+100, ():
+ret _mw_pump()
+end
+)
+ret true
+end
+func _os_stop(): bool:
+if _mw_watch != 0:
+device.Unwatch(_mw_watch)
+_mw_watch = 0
+end
+if _mw_smtc != null:
+_mw_unlisten(_mw_smtc, 33, _mw_button_token)
+_mw_unlisten(_mw_smtc2, 14, _mw_seek_token)
+if _mw_updater != null:
+clear := _mw_slot(_mw_updater, 16) as extern stdcall func (void*) i32
+_r := clear(_mw_updater)
+end
+_mw_bool(_mw_smtc, 11, false)
+end
+_mw_free(_mw_updater)
+_mw_free(_mw_smtc2)
+_mw_free(_mw_smtc)
+_mw_updater = null
+_mw_smtc2 = null
+_mw_smtc = null
+destroy := _mw_proc("user32.dll", "DestroyWindow")
+if destroy != null and _mw_window != null:
+f := destroy as extern stdcall func (void*) i32
+_d := f(_mw_window)
+end
+_mw_window = null
+_forget(_mw_art)
+_mw_art = ""
+ret true
+end
+func _os_alive(): bool:
+ret _mw_smtc != null
+end
+func _os_info(): bool:
+if _mw_updater == null:
+ret false
+end
+_mw_int(_mw_updater, 7, 1)
+music := _mw_object(_mw_updater, 12)
+_mw_text(music, 7, _info.title)
+_mw_text(music, 11, _info.artist)
+more := _mw_query(music, "{00368462-97D3-44B9-B00F-008AFCEFAF18}")
+_mw_text(more, 7, _info.album)
+_mw_free(more)
+_mw_free(music)
+if _info.artwork != _mw_art:
+picture := _info.artwork.Len() > 0 ? _mw_stream(_info.artwork) : null as void*
+code := _mw_give(_mw_updater, 11, picture)
+loaded := code >= (0 as i32) and (picture != null or _info.artwork.Len() == 0)
+_mw_free(picture)
+_forget(_mw_art)
+_mw_art = loaded ? _copy(_info.artwork) : ""
+end
+update := _mw_slot(_mw_updater, 17) as extern stdcall func (void*) i32
+_mw_note("update", update(_mw_updater))
+_mw_timeline()
+ret true
+end
+func _os_playback(_jumped: bool): bool:
+if _mw_smtc == null:
+ret false
+end
+status := match _state:
+Playback.Playing: 3 end
+Playback.Paused: 4 end
+else: 2 end
+end
+_mw_int(_mw_smtc, 7, status)
+if _mw_smtc2 != null:
+f := _mw_slot(_mw_smtc2, 11) as extern stdcall func (void*, f64) i32
+_r := f(_mw_smtc2, _rate)
+end
+_mw_timeline()
+ret true
+end
+func _os_commands(): bool:
+if _mw_smtc == null:
+ret false
+end
+either := _accepts(Command.Toggle)
+seeks := _accepts(Command.SeekTo)
+_mw_bool(_mw_smtc, 13, either or _accepts(Command.Play))
+_mw_bool(_mw_smtc, 15, _accepts(Command.Stop))
+_mw_bool(_mw_smtc, 17, either or _accepts(Command.Pause))
+_mw_bool(_mw_smtc, 21, seeks or _accepts(Command.SkipForward))
+_mw_bool(_mw_smtc, 23, seeks or _accepts(Command.SkipBack))
+_mw_bool(_mw_smtc, 25, _accepts(Command.Previous))
+_mw_bool(_mw_smtc, 27, _accepts(Command.Next))
+ret true
+end
+func _os_devices(): bool:
+ret false
+end
+func _mw_button_command(button: int): Command:
+ret match button:
+0: Command.Play end
+1: Command.Pause end
+2: Command.Stop end
+4: Command.SkipForward end
+5: Command.SkipBack end
+6: Command.Next end
+7: Command.Previous end
+else: Command.None end
+end
+end
+func _mw_pump(): bool:
+_mw_messages()
+mut left := _MW_QUEUE
+until left > 0:
+left--
+mut kind := 0
+mut value := 0 as i64
+_mw_enter()
+count := _mw_count[0] as int
+if count > 0:
+kind = _mw_codes[0] as int
+value = _mw_places[0]
+repeat count - 1 in i:
+_mw_codes[i] = _mw_codes[i + 1]
+_mw_places[i] = _mw_places[i + 1]
+end
+_mw_count[0] = (count - 1) as i64
+end
+_mw_leave()
+if kind == 0:
+left = 0
+else kind == _MW_BUTTON:
+_b := _give(_mw_button_command((value & (0xffffffff as i64)) as int), 0.0)
+else:
+_s := _give(Command.SeekTo, (value as f64) / _MW_TICKS)
+end
+end
+if _state == Playback.Playing and time.MonoMillis() - _mw_timed >= (5000 as i64):
+_mw_timeline()
+end
+ret _queue.Len() > 0
+end
+func _os_tick(): bool:
+ret _mw_pump()
 end
 end
 package midiport
@@ -428518,15 +430879,16 @@ function __salc_mime_2eMultipartWriter_1045548130(o) {
 28
 std/device/files/files.salam0
 1
-719
+819
 std/conv/conv.salam27
 std/gui/device/device.salam17
 std/mem/mem.salam23
 std/net/mime/mime.salam15
 std/os/os.salam17
 std/str/str.salam17
-std/dom/dom.salam2
-1211
+std/dom/dom.salam19
+std/sort/sort.salam2
+1911
 files__hook41
 let files__hook = () => {
     return;
@@ -428543,6 +430905,9 @@ let files__pick_last = 0;
 16
 files__save_last26
 let files__save_last = 0;
+18
+files__folder_last28
+let files__folder_last = 0;
 14
 files__web_gen24
 let files__web_gen = 0;
@@ -428564,22 +430929,42 @@ let files__web_gone = 0;
 21
 files__web_save_state31
 let files__web_save_state = 0;
-2
-6017
+16
+files__dir_state26
+let files__dir_state = 0;
+18
+files__dir_records29
+let files__dir_records = "";
+14
+files__dir_gen24
+let files__dir_gen = 0;
+18
+files__dir_handles29
+let files__dir_handles = [];
+17
+files__tree_paths28
+let files__tree_paths = [];
+17
+files__tree_files28
+let files__tree_files = [];
+3
+10317
 __salz_PickedFile88
 function __salz_PickedFile() {
     return { path: "", name: "", mime: "", size: 0n };
 }
 14
-files__changed292
+files__changed386
 function files__changed() {
     let p = files__os_pick_state();
     let s = files__os_save_state();
-    if (p === files__pick_last && s === files__save_last) {
+    let f = files__os_folder_state();
+    if (p === files__pick_last && s === files__save_last && f === files__folder_last) {
         return;
     }
     files__pick_last = p;
     files__save_last = s;
+    files__folder_last = f;
     if (files__hook_set) {
         files__hook();
     }
@@ -428656,8 +431041,8 @@ function files__types(list) {
     }
     let out = [];
     let parts = list.split(",");
-    for (let j = 0; j < __sal_len(parts); j = ((j + 1) | 0)) {
-        let part = __sal_vget(parts, j);
+    for (let u = 0; u < __sal_len(parts); u = ((u + 1) | 0)) {
+        let part = __sal_vget(parts, u);
         let bare = str_Trim(part);
         let t = str_Lower(bare);
         mem_Free(__sal_bytes(bare));
@@ -428754,9 +431139,9 @@ function files__reserved(name) {
     let up = str_Upper(stem);
     mem_Free(__sal_bytes(stem));
     let hit = false;
-    let j = ["CON", "PRN", "AUX", "NUL"];
-    for (let u = 0; u < __sal_len(j); u = ((u + 1) | 0)) {
-        let word = j[u];
+    let u = ["CON", "PRN", "AUX", "NUL"];
+    for (let i = 0; i < __sal_len(u); i = ((i + 1) | 0)) {
+        let word = u[i];
         hit = hit || up === word;
     }
     if (__sal_len(up) === 4 && (up.startsWith("COM") || up.startsWith("LPT"))) {
@@ -428830,8 +431215,8 @@ function files__parse_records(all) {
     let out = [];
     let records = all.split("\u001e");
     mem_Free(__sal_bytes(all));
-    for (let j = 0; j < __sal_len(records); j = ((j + 1) | 0)) {
-        let record = __sal_vget(records, j);
+    for (let u = 0; u < __sal_len(records); u = ((u + 1) | 0)) {
+        let record = __sal_vget(records, u);
         let fields = record.split("\u001f");
         if (__sal_len(fields) === 4 && __sal_len(fields[__sal_vi(fields, 0)]) > 0) {
             let name = files_SafeName(fields[__sal_vi(fields, 1)]);
@@ -428842,6 +431227,26 @@ function files__parse_records(all) {
     const __retv4 = out;
     records, undefined;
     return __retv4;
+}
+18
+files__folder_asks170
+function files__folder_asks() {
+    if (files__os_folder_state() === 1) {
+        return false;
+    }
+    files__listen();
+    files__folder_last = 1;
+    return true;
+}
+19
+files__folder_asked166
+function files__folder_asked(ok) {
+    if (ok) {
+        files__changed();
+    } else {
+        files__folder_last = files__os_folder_state();
+    }
+    return ok;
 }
 14
 files_SafeName1821
@@ -428955,6 +431360,48 @@ function files_RequestFolder() {
     files__pick_last = ok ? 1 : files__os_pick_state();
     return ok;
 }
+17
+files_RequestList173
+function files_RequestList(folder) {
+    if (folder === "" || !files__folder_asks()) {
+        return false;
+    }
+    return files__folder_asked(files__os_list(folder));
+}
+17
+files_RequestRead170
+function files_RequestRead(entry) {
+    if (entry === "" || !files__folder_asks()) {
+        return false;
+    }
+    return files__folder_asked(files__os_read(entry));
+}
+21
+files_RequestSaveInto411
+function files_RequestSaveInto(folder, path, name, mime) {
+    if (folder === "" || !files__os_readable(path) || !files__folder_asks()) {
+        return false;
+    }
+    let safe = files_SafeName(name);
+    let kind = files__mime_for(safe, mime);
+    let ok = files__folder_asked(files__os_save_into(folder, path, safe, kind));
+    mem_Free(__sal_bytes(safe));
+    mem_Free(__sal_bytes(kind));
+    return ok;
+}
+17
+files_FolderState87
+function files_FolderState() {
+    return files__state_of(files__os_folder_state());
+}
+19
+files_FolderEntries156
+function files_FolderEntries() {
+    if (files__os_folder_state() !== 2) {
+        return [];
+    }
+    return files__parse_records(files__os_entries());
+}
 15
 files_PickState83
 function files_PickState() {
@@ -429016,11 +431463,13 @@ function files_SaveState() {
     return files__state_of(files__os_save_state());
 }
 12
-files_Cancel156
+files_Cancel252
 function files_Cancel() {
     let _ok = files__os_cancel();
+    let _forgot = files__os_folder_cancel();
     files__pick_last = files__os_pick_state();
     files__save_last = files__os_save_state();
+    files__folder_last = files__os_folder_state();
 }
 17
 files__web_finish221
@@ -429076,9 +431525,9 @@ function files__web_take(gen, box) {
 21
 files__web_event_list422
 function files__web_event_list(e) {
-    let j = ["dataTransfer", "clipboardData", "target"];
-    for (let u = 0; u < __sal_len(j); u = ((u + 1) | 0)) {
-        let name = j[u];
+    let u = ["dataTransfer", "clipboardData", "target"];
+    for (let i = 0; i < __sal_len(u); i = ((i + 1) | 0)) {
+        let name = u[i];
         let holder = __sal_hb(__sal_hn(e)[name]);
         if (!(__sal_hn(holder) === null || __sal_hn(holder) === undefined)) {
             return __sal_hb(__sal_hn(holder)["files"]);
@@ -429112,16 +431561,6 @@ function files__os_event_files() {
 files__os_supported270
 function files__os_supported() {
     return !(__sal_hn(__sal_hb(globalThis["document"])) === null || __sal_hn(__sal_hb(globalThis["document"])) === undefined) && !(__sal_hn(__sal_hb(globalThis["URL"])) === null || __sal_hn(__sal_hb(globalThis["URL"])) === undefined);
-}
-17
-files__os_folders51
-function files__os_folders() {
-    return false;
-}
-16
-files__os_folder50
-function files__os_folder() {
-    return false;
 }
 17
 files__os_gallery51
@@ -429258,6 +431697,534 @@ function files__os_clear() {
         files__web_gone = __sal_o32(files__web_gone + 1);
     }
     return true;
+}
+17
+files__dir_record152
+function files__dir_record(path, name, kind, size) {
+    return `${path}\u001f${files__web_plain(name)}\u001f${files__web_plain(kind)}\u001f${size}`;
+}
+17
+files__dir_finish221
+function files__dir_finish(gen, state, records) {
+    if (gen !== files__dir_gen || files__dir_state !== 1) {
+        return;
+    }
+    files__dir_state = state;
+    files__dir_records = records;
+    files__web_wake();
+}
+16
+files__dir_start166
+function files__dir_start() {
+    files__dir_gen = __sal_o32(files__dir_gen + 1);
+    files__dir_state = 1;
+    files__dir_records = "";
+    return files__dir_gen;
+}
+14
+files__dir_now155
+function files__dir_now(records, good) {
+    files__dir_start();
+    files__dir_state = good ? 2 : 5;
+    files__dir_records = records;
+    return true;
+}
+15
+files__dir_keep155
+function files__dir_keep(handle) {
+    files__dir_handles.push(handle);
+    return str_FromInt(BigInt(__sal_o32(__sal_len(files__dir_handles) - 1, 1)));
+}
+17
+files__dir_handle443
+function files__dir_handle(path, scheme) {
+    if (!path.startsWith(scheme)) {
+        return __sal_hb(globalThis["__salam_no_handle"]);
+    }
+    let rest = __sal_bsub(path, __sal_len(scheme), __sal_o32(__sal_len(path) - __sal_len(scheme), 1));
+    let at = conv_AtoiOr(rest, (-1));
+    return at >= 0 && at < __sal_len(files__dir_handles) ? files__dir_handles[__sal_vi(files__dir_handles, at)] : __sal_hb(globalThis["__salam_no_handle"]);
+}
+17
+files__dir_picker214
+function files__dir_picker() {
+    return !(__sal_hn(__sal_hb(__sal_hn(__sal_hb(window))["showDirectoryPicker"])) === null || __sal_hn(__sal_hb(__sal_hn(__sal_hb(window))["showDirectoryPicker"])) === undefined);
+}
+17
+files__os_folders363
+function files__os_folders() {
+    if (!files__os_supported()) {
+        return false;
+    }
+    if (files__dir_picker()) {
+        return true;
+    }
+    let probe = __sal_hb(document.createElement("input"));
+    return !(__sal_hn(__sal_hb(__sal_hn(probe)["webkitdirectory"])) === null || __sal_hn(__sal_hb(__sal_hn(probe)["webkitdirectory"])) === undefined);
+}
+17
+files__dir_picked210
+function files__dir_picked(gen, handle) {
+    let u = `folder:${files__dir_keep(handle)}`;
+    files__web_finish(gen, 2, files__dir_record(u, String(__sal_hn(handle)["name"] || ""), "inode/directory", "0"));
+}
+16
+files__tree_take1071
+function files__tree_take(gen, box) {
+    if (gen !== files__web_gen || files__web_state !== 1) {
+        return;
+    }
+    let list = __sal_hb(__sal_hn(box)["files"]);
+    let count = (__sal_hn(list) === null || __sal_hn(list) === undefined) ? 0 : Math.min(Math.max(Math.trunc(Number(__sal_hn(list)["length"] || 0)) || 0, -2147483648), 2147483647);
+    files__tree_paths = [];
+    files__tree_files = [];
+    let top = "";
+    for (let i = 0; i < count; i++) {
+        let f = __sal_hb(__sal_hn(list)["item"](Number(i)));
+        let path = str_Clone(String(__sal_hn(f)["webkitRelativePath"] || ""));
+        if (top === "") {
+            let slash = __sal_bidx_in(path, path.indexOf("/"));
+            let u = slash > 0 ? __sal_bsub(path, 0, slash) : "" + "";
+            top = u;
+        }
+        files__tree_paths.push(path);
+        files__tree_files.push(f);
+    }
+    if (top === "") {
+        files__web_finish(gen, 3, "");
+    } else {
+        let i = `tree:${top}`;
+        files__web_finish(gen, 2, files__dir_record(i, top, "inode/directory", "0"));
+    }
+}
+16
+files__os_folder936
+function files__os_folder() {
+    files__web_gen = __sal_o32(files__web_gen + 1);
+    files__web_state = 1;
+    files__web_records = "";
+    let gen = files__web_gen;
+    if (files__dir_picker()) {
+        let options = __sal_hb({});
+        __sal_hn(options)["mode"] = "readwrite";
+        let asked = __sal_hb(__sal_hn(__sal_hb(window))["showDirectoryPicker"](__sal_hn(options)));
+        let _a = __sal_hb(__sal_hn(asked)["then"]((handle) => files__dir_picked(gen, handle), (_e) => files__web_finish(gen, 3, "")));
+        return true;
+    }
+    let box = __sal_hb(document.createElement("input"));
+    __sal_hn(box).setAttribute("type", "file");
+    __sal_hn(box).setAttribute("webkitdirectory", "");
+    __sal_hn(box).addEventListener("change", () => files__tree_take(gen, box));
+    __sal_hn(box).addEventListener("cancel", () => files__web_finish(gen, 3, ""));
+    let _r = __sal_hb(__sal_hn(box)["click"]());
+    return true;
+}
+22
+files__os_folder_state67
+function files__os_folder_state() {
+    return files__dir_state;
+}
+17
+files__os_entries75
+function files__os_entries() {
+    return str_Clone(files__dir_records);
+}
+23
+files__os_folder_cancel163
+function files__os_folder_cancel() {
+    files__dir_gen = __sal_o32(files__dir_gen + 1);
+    files__dir_state = 0;
+    files__dir_records = "";
+    return true;
+}
+17
+files__dir_sorted445
+function files__dir_sorted(gen, out) {
+    _Salam_g_Sort__str_Vector__str(out);
+    let records = [];
+    for (let u = 0; u < __sal_len(out); u = ((u + 1) | 0)) {
+        let line = __sal_vget(out, u);
+        let at = __sal_bidx_in(line, line.indexOf("\u001f"));
+        records.push(__sal_bsub(line, __sal_o32(at + 1), __sal_o32(__sal_o32(__sal_len(line) - at, 1) - 1, 1)));
+    }
+    files__dir_finish(gen, 2, str_Join(records, "\u001e"));
+}
+15
+files__dir_step236
+function files__dir_step(gen, walk, out) {
+    let next = __sal_hb(__sal_hn(walk)["next"]());
+    let _a = __sal_hb(__sal_hn(next)["then"]((result) => files__dir_entry(gen, walk, result, out), (_e) => files__dir_finish(gen, 5, "")));
+}
+14
+files__dir_add249
+function files__dir_add(gen, walk, out, name, record) {
+    let kept = _Salam_g___cpyof__Vector__ustr_Vector__str_i32_i32_i32(out, 0, 2147483647, 1);
+    kept.push(`${files__web_plain(name)}\u001f${record}`);
+    files__dir_step(gen, walk, kept);
+}
+16
+files__dir_entry1060
+function files__dir_entry(gen, walk, result, out) {
+    if (gen !== files__dir_gen) {
+        return;
+    }
+    if (!!(__sal_hn(__sal_hb(__sal_hn(result)["done"])))) {
+        files__dir_sorted(gen, out);
+        return;
+    }
+    let handle = __sal_hb(__sal_hn(result)["value"]);
+    let name = str_Clone(String(__sal_hn(handle)["name"] || ""));
+    if (String(__sal_hn(handle)["kind"] || "") === "directory") {
+        let u = `folder:${files__dir_keep(handle)}`;
+        let i = files__dir_record(u, name, "inode/directory", "0");
+        files__dir_add(gen, walk, out, name, i);
+        return;
+    }
+    let path = `entry:${files__dir_keep(handle)}`;
+    let got = __sal_hb(__sal_hn(handle)["getFile"]());
+    const onThen = (f) => {
+        let size = conv_FormatFloatPrec(Number(__sal_hn(f)["size"] || 0), 0);
+        let i2 = files__dir_record(path, name, String(__sal_hn(f)["type"] || ""), size);
+        files__dir_add(gen, walk, out, name, i2);
+    };
+    let _a = __sal_hb(__sal_hn(got)["then"](onThen, (_e) => files__dir_step(gen, walk, out)));
+}
+16
+files__tree_list1554
+function files__tree_list(prefix) {
+    let head = `${prefix}/`;
+    let out = [];
+    let seen = [];
+    let any = false;
+    for (let i = 0, count = __sal_len(files__tree_paths); i < count; i++) {
+        let path = files__tree_paths[__sal_vi(files__tree_paths, i)];
+        if (!path.startsWith(head)) {
+            continue;
+        }
+        any = true;
+        let rest = __sal_bsub(path, __sal_len(head), __sal_o32(__sal_len(path) - __sal_len(head), 1));
+        let slash = __sal_bidx_in(rest, rest.indexOf("/"));
+        let name = slash < 0 ? `${rest}` : __sal_bsub(rest, 0, slash);
+        if (slash >= 0) {
+            let known = false;
+            for (let u = 0; u < __sal_len(seen); u = ((u + 1) | 0)) {
+                let other = __sal_vget(seen, u);
+                known = known || other === name;
+            }
+            if (!known) {
+                seen.push(str_Clone(name));
+                out.push(`${files__web_plain(name)}\u001f${files__dir_record(`tree:${head}${name}`, name, "inode/directory", "0")}`);
+            }
+            continue;
+        }
+        let f = files__tree_files[__sal_vi(files__tree_files, i)];
+        let size = conv_FormatFloatPrec(Number(__sal_hn(f)["size"] || 0), 0);
+        out.push(`${files__web_plain(name)}\u001f${files__dir_record(`treefile:${str_FromInt(BigInt(i))}`, name, String(__sal_hn(f)["type"] || ""), size)}`);
+    }
+    let gen = files__dir_start();
+    if (any) {
+        files__dir_sorted(gen, out);
+    } else {
+        files__dir_finish(gen, 5, "");
+    }
+    return true;
+}
+14
+files__os_list489
+function files__os_list(folder) {
+    if (folder.startsWith("tree:")) {
+        let u = __sal_bsub(folder, 5, __sal_o32(__sal_len(folder) - 5, 1));
+        return files__tree_list(u);
+    }
+    let handle = files__dir_handle(folder, "folder:");
+    if ((__sal_hn(handle) === null || __sal_hn(handle) === undefined)) {
+        return files__dir_now("", false);
+    }
+    let gen = files__dir_start();
+    files__dir_step(gen, __sal_hb(__sal_hn(handle)["values"]()), []);
+    return true;
+}
+15
+files__dir_give509
+function files__dir_give(gen, f) {
+    if (gen !== files__dir_gen || files__dir_state !== 1) {
+        return;
+    }
+    let url = String(__sal_hn(__sal_hb(__sal_hn(__sal_hb(globalThis["URL"]))["createObjectURL"](__sal_hn(f)))));
+    files__web_urls.push(str_Clone(url));
+    files__web_files.push(f);
+    let size = conv_FormatFloatPrec(Number(__sal_hn(f)["size"] || 0), 0);
+    files__dir_finish(gen, 2, files__dir_record(url, String(__sal_hn(f)["name"] || ""), String(__sal_hn(f)["type"] || ""), size));
+}
+14
+files__os_read849
+function files__os_read(entry) {
+    if (entry.startsWith("treefile:")) {
+        let u = __sal_bsub(entry, 9, __sal_o32(__sal_len(entry) - 9, 1));
+        let at = conv_AtoiOr(u, (-1));
+        if (at < 0 || at >= __sal_len(files__tree_files)) {
+            return files__dir_now("", false);
+        }
+        let gen = files__dir_start();
+        files__dir_give(gen, files__tree_files[__sal_vi(files__tree_files, at)]);
+        return true;
+    }
+    let handle = files__dir_handle(entry, "entry:");
+    if ((__sal_hn(handle) === null || __sal_hn(handle) === undefined)) {
+        return files__dir_now("", false);
+    }
+    let gen = files__dir_start();
+    let got = __sal_hb(__sal_hn(handle)["getFile"]());
+    let _a = __sal_hb(__sal_hn(got)["then"]((f) => files__dir_give(gen, f), (_e) => files__dir_finish(gen, 5, "")));
+    return true;
+}
+19
+files__dir_numbered358
+function files__dir_numbered(name, n) {
+    if (n === 0) {
+        return str_Clone(name);
+    }
+    let dot = str_LastIndex(name, ".");
+    let stem = dot > 0 ? __sal_bsub(name, 0, dot) : str_Clone(name);
+    let ext = dot > 0 ? __sal_bsub(name, dot, __sal_o32(__sal_len(name) - dot, 1)) : "" + "";
+    return `${stem} (${str_FromInt(BigInt(n))})${ext}`;
+}
+17
+files__dir_failed75
+function files__dir_failed(gen, _e) {
+    files__dir_finish(gen, 5, "");
+}
+17
+files__dir_closed211
+function files__dir_closed(gen, path, name, mime, body) {
+    let size = conv_FormatFloatPrec(Number(__sal_hn(body)["size"] || 0), 0);
+    files__dir_finish(gen, 2, files__dir_record(path, name, mime, size));
+}
+16
+files__dir_write796
+function files__dir_write(gen, file, name, mime, body) {
+    let made = __sal_hb(__sal_hn(file)["createWritable"]());
+    const onThen = (sink) => {
+        let written = __sal_hb(__sal_hn(sink)["write"](__sal_hn(body)));
+        const onThen2 = (_v) => {
+            let closed = __sal_hb(__sal_hn(sink)["close"]());
+            const onThen3 = (_w) => {
+                let u = `entry:${files__dir_keep(file)}`;
+                files__dir_closed(gen, u, name, mime, body);
+            };
+            let _c = __sal_hb(__sal_hn(closed)["then"](onThen3, (e) => files__dir_failed(gen, e)));
+        };
+        let _b = __sal_hb(__sal_hn(written)["then"](onThen2, (e) => files__dir_failed(gen, e)));
+    };
+    let _a = __sal_hb(__sal_hn(made)["then"](onThen, (e) => files__dir_failed(gen, e)));
+}
+17
+files__dir_create1087
+function files__dir_create(gen, folder, name, mime, body, n) {
+    if (gen !== files__dir_gen || n >= 1000) {
+        files__dir_finish(gen, 5, "");
+        return;
+    }
+    let wanted = files__dir_numbered(name, n);
+    let looked = __sal_hb(__sal_hn(folder)["getFileHandle"](wanted));
+    const onThen = (e) => {
+        let why = String(__sal_hn(e)["name"] || "");
+        if (why === "TypeMismatchError") {
+            files__dir_create(gen, folder, name, mime, body, __sal_o32(n + 1));
+        } else if (why !== "NotFoundError") {
+            files__dir_finish(gen, 5, "");
+        } else {
+            let options = __sal_hb({});
+            __sal_hn(options)["create"] = true;
+            let made = __sal_hb(__sal_hn(folder)["getFileHandle"](wanted, __sal_hn(options)));
+            let _b = __sal_hb(__sal_hn(made)["then"]((file) => files__dir_write(gen, file, wanted, mime, body), (e2) => files__dir_failed(gen, e2)));
+        }
+    };
+    let _a = __sal_hb(__sal_hn(looked)["then"]((_there) => files__dir_create(gen, folder, name, mime, body, __sal_o32(n + 1)), onThen));
+}
+19
+files__os_save_into614
+function files__os_save_into(folder, path, name, mime) {
+    let handle = files__dir_handle(folder, "folder:");
+    let body = files__os_web_file(path);
+    if ((__sal_hn(body) === null || __sal_hn(body) === undefined) && salam_fs_load(path) >= 0) {
+        body = files__web_blob(path, mime);
+    }
+    if ((__sal_hn(handle) === null || __sal_hn(handle) === undefined) || (__sal_hn(body) === null || __sal_hn(body) === undefined)) {
+        return files__dir_now("", false);
+    }
+    let gen = files__dir_start();
+    files__dir_create(gen, handle, str_Clone(name), str_Clone(mime), body, 0);
+    return true;
+}
+30
+_Salam_g_Sort__str_Vector__str91
+function _Salam_g_Sort__str_Vector__str(v) {
+    _Salam_g_IntroSort__str_Vector__str(v);
+}
+54
+_Salam_g___cpyof__Vector__ustr_Vector__str_i32_i32_i32534
+function _Salam_g___cpyof__Vector__ustr_Vector__str_i32_i32_i32(_v, _s, _n, _st) {
+    let _r = [];
+    let _len = __sal_len(_v);
+    let _i = _s;
+    if (_i < 0) {
+        _i = __sal_o32(_i + _len);
+    }
+    if (_st > 0 && _i < 0) {
+        _i = 0;
+    }
+    if (_st < 0 && _i >= _len) {
+        _i = __sal_o32(_len - 1, 1);
+    }
+    let _k = 0;
+    while (_st !== 0 && _k < _n && _i >= 0 && _i < _len) {
+        _r.push(__sal_vget(_v, _i));
+        _i = __sal_o32(_i + _st);
+        _k = __sal_o32(_k + 1);
+    }
+    return _r;
+}
+35
+_Salam_g_IntroSort__str_Vector__str430
+function _Salam_g_IntroSort__str_Vector__str(v) {
+    let n = __sal_len(v);
+    if (n < 2) {
+        return;
+    }
+    let lg = 0;
+    let m = n;
+    while (m > 1) {
+        m = ((Math.trunc(m / 2)) | 0);
+        lg = __sal_o32(lg + 1);
+    }
+    _Salam_g___intro__str_Vector__str_i32_i32_i32(v, 0, __sal_o32(n - 1, 1), __sal_o32(2 * lg, 2));
+    _Salam_g___insertion__range__str_Vector__str_i32_i32(v, 0, __sal_o32(n - 1, 1));
+}
+45
+_Salam_g___intro__str_Vector__str_i32_i32_i32568
+function _Salam_g___intro__str_Vector__str_i32_i32_i32(v, lo_in, hi_in, depth_in) {
+    let lo = lo_in;
+    let hi = hi_in;
+    let depth = depth_in;
+    while (__sal_o32(hi - lo, 1) > 16) {
+        if (depth === 0) {
+            _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi);
+            return;
+        }
+        depth = __sal_o32(depth - 1, 1);
+        let p = _Salam_g___partition__str_Vector__str_i32_i32(v, lo, hi);
+        _Salam_g___intro__str_Vector__str_i32_i32_i32(v, __sal_o32(p + 1), hi, depth);
+        hi = __sal_o32(p - 1, 1);
+    }
+}
+52
+_Salam_g___insertion__range__str_Vector__str_i32_i32665
+function _Salam_g___insertion__range__str_Vector__str_i32_i32(v, lo, hi) {
+    let i = __sal_o32(lo + 1);
+    while (i <= hi) {
+        let key = __sal_vget(v, i);
+        let j = __sal_o32(i - 1, 1);
+        let go = true;
+        while (go) {
+            if (j < lo) {
+                go = false;
+            } else {
+                if (key < __sal_vget(v, j)) {
+                    __sal_vput(v, __sal_o32(j + 1), __sal_vget(v, j));
+                    j = __sal_o32(j - 1, 1);
+                } else {
+                    go = false;
+                }
+            }
+        }
+        __sal_vput(v, __sal_o32(j + 1), key);
+        i = __sal_o32(i + 1);
+    }
+}
+51
+_Salam_g___heapsort__range__str_Vector__str_i32_i32594
+function _Salam_g___heapsort__range__str_Vector__str_i32_i32(v, lo, hi) {
+    let n = __sal_o32(__sal_o32(hi - lo, 1) + 1);
+    if (n < 2) {
+        return;
+    }
+    let i = __sal_o32(((Math.trunc(n / 2)) | 0) - 1, 1);
+    while (i >= 0) {
+        _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, n, i);
+        i = __sal_o32(i - 1, 1);
+    }
+    let e = __sal_o32(n - 1, 1);
+    while (e > 0) {
+        _Salam_g_Swap__str_Vector__str_i32_i32(v, lo, __sal_o32(lo + e));
+        _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, e, 0);
+        e = __sal_o32(e - 1, 1);
+    }
+}
+45
+_Salam_g___partition__str_Vector__str_i32_i32934
+function _Salam_g___partition__str_Vector__str_i32_i32(v, lo, hi) {
+    let mid = __sal_o32(lo + ((Math.trunc(__sal_o32(hi - lo, 1) / 2)) | 0));
+    if (__sal_vget(v, mid) < __sal_vget(v, lo)) {
+        _Salam_g_Swap__str_Vector__str_i32_i32(v, lo, mid);
+    }
+    if (__sal_vget(v, hi) < __sal_vget(v, lo)) {
+        _Salam_g_Swap__str_Vector__str_i32_i32(v, lo, hi);
+    }
+    if (__sal_vget(v, hi) < __sal_vget(v, mid)) {
+        _Salam_g_Swap__str_Vector__str_i32_i32(v, mid, hi);
+    }
+    _Salam_g_Swap__str_Vector__str_i32_i32(v, mid, hi);
+    let pivot = __sal_vget(v, hi);
+    let i = __sal_o32(lo - 1, 1);
+    let j = lo;
+    while (j < hi) {
+        if (__sal_vget(v, j) < pivot) {
+            i = __sal_o32(i + 1);
+            _Salam_g_Swap__str_Vector__str_i32_i32(v, i, j);
+        }
+        j = __sal_o32(j + 1);
+    }
+    _Salam_g_Swap__str_Vector__str_i32_i32(v, __sal_o32(i + 1), hi);
+    return __sal_o32(i + 1);
+}
+50
+_Salam_g___sift__down__str_Vector__str_i32_i32_i32790
+function _Salam_g___sift__down__str_Vector__str_i32_i32_i32(v, lo, n, start) {
+    let i = start;
+    let go = true;
+    while (go) {
+        let c = __sal_o32(__sal_o32(2 * i, 2) + 1);
+        if (c >= n) {
+            go = false;
+        } else {
+            let big = c;
+            if (__sal_o32(c + 1) < n) {
+                if (__sal_vget(v, __sal_o32(lo + c)) < __sal_vget(v, __sal_o32(__sal_o32(lo + c) + 1))) {
+                    big = __sal_o32(c + 1);
+                }
+            }
+            if (__sal_vget(v, __sal_o32(lo + i)) < __sal_vget(v, __sal_o32(lo + big))) {
+                _Salam_g_Swap__str_Vector__str_i32_i32(v, __sal_o32(lo + i), __sal_o32(lo + big));
+                i = big;
+            } else {
+                go = false;
+            }
+        }
+    }
+}
+38
+_Salam_g_Swap__str_Vector__str_i32_i32127
+function _Salam_g_Swap__str_Vector__str_i32_i32(v, i, j) {
+    _Salam_g_Swap__str__collections_Vector__str_i32_i32(v, i, j);
+}
+51
+_Salam_g_Swap__str__collections_Vector__str_i32_i32138
+function _Salam_g_Swap__str__collections_Vector__str_i32_i32(v, i, j) {
+    let d = v;
+    let t = d[i];
+    d[i] = d[j];
+    d[j] = t;
 }
 31
 std/os/internal/tool/tool.salam0
@@ -483142,6 +486109,348 @@ __salc_crypto_2eMd5_595798973131
 function __salc_crypto_2eMd5_595798973(o) {
     return { h: (o.h).slice(), blk: (o.blk).slice(), blen: o.blen, total: o.total };
 }
+19
+std/sort/sort.salam0
+1
+133
+std/collections/collections.salam1
+02
+1115
+sort__bucket_of289
+function sort__bucket_of(x, lo, span, n) {
+    let off = __sal_o64(BigInt(x) - BigInt(lo), 1);
+    let bi = __sal_o64(__sal_o64(off * BigInt(n), 2) / __sal_wnz(span, 0), 4);
+    if ((bi >= BigInt(n))) {
+        return __sal_o32(n - 1, 1);
+    }
+    return Number(BigInt.asIntN(32, bi));
+}
+15
+sort_BucketSort2306
+function sort_BucketSort(v) {
+    let n = __sal_len(v);
+    if (n < 2) {
+        return;
+    }
+    let lo = __sal_vget(v, 0);
+    let hi = lo;
+    let i = 1;
+    while (i < n) {
+        let x = __sal_vget(v, i);
+        if (x < lo) {
+            lo = x;
+        }
+        if (hi < x) {
+            hi = x;
+        }
+        i = __sal_o32(i + 1);
+    }
+    if (lo === hi) {
+        return;
+    }
+    let span = __sal_o64(__sal_o64(BigInt(hi) - BigInt(lo), 1) + 1n);
+    let count = [];
+    let b = 0;
+    while (b <= n) {
+        count.push(0);
+        b = __sal_o32(b + 1);
+    }
+    i = 0;
+    while (i < n) {
+        let bi = sort__bucket_of(__sal_vget(v, i), lo, span, n);
+        __sal_vput(count, bi, __sal_o32(__sal_vget(count, bi) + 1));
+        i = __sal_o32(i + 1);
+    }
+    let s = 1;
+    while (s <= n) {
+        __sal_vput(count, s, __sal_o32(__sal_vget(count, s) + __sal_vget(count, __sal_o32(s - 1, 1))));
+        s = __sal_o32(s + 1);
+    }
+    let starts = [];
+    let k = 0;
+    while (k < n) {
+        if (k === 0) {
+            starts.push(0);
+        } else {
+            starts.push(__sal_vget(count, __sal_o32(k - 1, 1)));
+        }
+        k = __sal_o32(k + 1);
+    }
+    let cursor = [];
+    k = 0;
+    while (k < n) {
+        cursor.push(__sal_vget(starts, k));
+        k = __sal_o32(k + 1);
+    }
+    let out = [];
+    i = 0;
+    while (i < n) {
+        out.push(0);
+        i = __sal_o32(i + 1);
+    }
+    i = 0;
+    while (i < n) {
+        let bi = sort__bucket_of(__sal_vget(v, i), lo, span, n);
+        let pos = __sal_vget(cursor, bi);
+        __sal_vput(out, pos, __sal_vget(v, i));
+        __sal_vput(cursor, bi, __sal_o32(pos + 1));
+        i = __sal_o32(i + 1);
+    }
+    k = 0;
+    while (k < n) {
+        let bstart = __sal_vget(starts, k);
+        let bend = n;
+        if (k < __sal_o32(n - 1, 1)) {
+            bend = __sal_vget(starts, __sal_o32(k + 1));
+        }
+        if (__sal_o32(bend - bstart, 1) > 1) {
+            _Salam_g___insertion__range__i32_Vector__i32_i32_i32(out, bstart, __sal_o32(bend - 1, 1));
+        }
+        k = __sal_o32(k + 1);
+    }
+    i = 0;
+    while (i < n) {
+        __sal_vput(v, i, __sal_vget(out, i));
+        i = __sal_o32(i + 1);
+    }
+    out, undefined;
+    cursor, undefined;
+    starts, undefined;
+    count, undefined;
+}
+17
+sort_CountingSort971
+function sort_CountingSort(v) {
+    let n = __sal_len(v);
+    if (n < 2) {
+        return;
+    }
+    let lo = __sal_vget(v, 0);
+    let hi = lo;
+    let i = 1;
+    while (i < n) {
+        let x = __sal_vget(v, i);
+        if (x < lo) {
+            lo = x;
+        }
+        if (hi < x) {
+            hi = x;
+        }
+        i = __sal_o32(i + 1);
+    }
+    let range = __sal_o32(__sal_o32(hi - lo, 1) + 1);
+    let count = [];
+    for (let j = 0; j < range; j++) {
+        count.push(0);
+    }
+    i = 0;
+    while (i < n) {
+        let idx = __sal_o32(__sal_vget(v, i) - lo, 1);
+        __sal_vput(count, idx, __sal_o32(__sal_vget(count, idx) + 1));
+        i = __sal_o32(i + 1);
+    }
+    let o = 0;
+    for (let k = 0; k < range; k++) {
+        let cnt = __sal_vget(count, k);
+        while (cnt > 0) {
+            __sal_vput(v, o, __sal_o32(lo + k));
+            o = __sal_o32(o + 1);
+            cnt = __sal_o32(cnt - 1, 1);
+        }
+    }
+    count, undefined;
+}
+14
+sort__key_swap154
+function sort__key_swap(idx, i, j) {
+    let t = __sal_vget(idx[0], i);
+    __sal_vput(idx[0], i, __sal_vget(idx[0], j));
+    __sal_vput(idx[0], j, t);
+}
+19
+sort__key_insertion504
+function sort__key_insertion(idx, keys, lo, hi) {
+    let i = __sal_o32(lo + 1);
+    while (i <= hi) {
+        let v = __sal_vget(idx[0], i);
+        let kv = __sal_vget(keys[0], v);
+        let j = __sal_o32(i - 1, 1);
+        while (j >= lo && __sal_vget(keys[0], __sal_vget(idx[0], j)) > kv) {
+            __sal_vput(idx[0], __sal_o32(j + 1), __sal_vget(idx[0], j));
+            j = __sal_o32(j - 1, 1);
+        }
+        __sal_vput(idx[0], __sal_o32(j + 1), v);
+        i = __sal_o32(i + 1);
+    }
+}
+15
+sort__key_pivot595
+function sort__key_pivot(idx, keys, lo, hi) {
+    let mid = __sal_o32(lo + ((Math.trunc(__sal_o32(hi - lo, 1) / 2)) | 0));
+    if (__sal_vget(keys[0], __sal_vget(idx[0], mid)) < __sal_vget(keys[0], __sal_vget(idx[0], lo))) {
+        sort__key_swap(idx, mid, lo);
+    }
+    if (__sal_vget(keys[0], __sal_vget(idx[0], hi)) < __sal_vget(keys[0], __sal_vget(idx[0], lo))) {
+        sort__key_swap(idx, hi, lo);
+    }
+    if (__sal_vget(keys[0], __sal_vget(idx[0], hi)) < __sal_vget(keys[0], __sal_vget(idx[0], mid))) {
+        sort__key_swap(idx, hi, mid);
+    }
+    sort__key_swap(idx, mid, lo);
+}
+15
+sort__key_quick1250
+function sort__key_quick(idx, keys, lo0, hi0) {
+    let lo = lo0;
+    let hi = hi0;
+    while (__sal_o32(hi - lo, 1) > 12) {
+        sort__key_pivot(idx, keys, lo, hi);
+        let pivot = __sal_vget(keys[0], __sal_vget(idx[0], lo));
+        let lt_at = lo;
+        let gt_at = hi;
+        let i = lo;
+        while (i <= gt_at) {
+            let k = __sal_vget(keys[0], __sal_vget(idx[0], i));
+            if (k < pivot) {
+                sort__key_swap(idx, lt_at, i);
+                lt_at = __sal_o32(lt_at + 1);
+                i = __sal_o32(i + 1);
+            } else if (k > pivot) {
+                sort__key_swap(idx, i, gt_at);
+                gt_at = __sal_o32(gt_at - 1, 1);
+            } else {
+                i = __sal_o32(i + 1);
+            }
+        }
+        if (__sal_o32(lt_at - lo, 1) < __sal_o32(hi - gt_at, 1)) {
+            (() => { const __a = __sal_o32(lt_at - 1, 1); const __r4 = sort__key_quick(idx, keys, lo, __a); return __r4; })();
+            lo = __sal_o32(gt_at + 1);
+        } else {
+            (() => { const __a2 = __sal_o32(gt_at + 1); const __r5 = sort__key_quick(idx, keys, __a2, hi); return __r5; })();
+            hi = __sal_o32(lt_at - 1, 1);
+        }
+    }
+    sort__key_insertion(idx, keys, lo, hi);
+}
+14
+sort_SortIndex221
+function sort_SortIndex(idx, keys) {
+    let n = __sal_len(idx[0]);
+    if (n < 2) {
+        return;
+    }
+    (() => { const __a = __sal_o32(n - 1, 1); const __r = sort__key_quick(idx, keys, 0, __a); return __r; })();
+}
+18
+sort_SortIndexDesc397
+function sort_SortIndexDesc(idx, keys) {
+    let n = __sal_len(idx[0]);
+    if (n < 2) {
+        return;
+    }
+    (() => { const __a = __sal_o32(n - 1, 1); const __r = sort__key_quick(idx, keys, 0, __a); return __r; })();
+    let i = 0;
+    let j = __sal_o32(n - 1, 1);
+    while (i < j) {
+        sort__key_swap(idx, i, j);
+        i = __sal_o32(i + 1);
+        j = __sal_o32(j - 1, 1);
+    }
+}
+14
+sort_RadixSort2018
+function sort_RadixSort(v) {
+    let n = __sal_len(v);
+    if (n < 2) {
+        return;
+    }
+    let lo = BigInt(__sal_vget(v, 0));
+    let i = 1;
+    while (i < n) {
+        let x = BigInt(__sal_vget(v, i));
+        if ((x < lo)) {
+            lo = x;
+        }
+        i = __sal_o32(i + 1);
+    }
+    let a = [];
+    let out = [];
+    let maxv = 0n;
+    i = 0;
+    while (i < n) {
+        let d = __sal_o64(BigInt(__sal_vget(v, i)) - lo, 1);
+        a.push(d);
+        out.push(0n);
+        if ((maxv < d)) {
+            maxv = d;
+        }
+        i = __sal_o32(i + 1);
+    }
+    let count = [];
+    for (let j = 0; j < 256; j++) {
+        count.push(0);
+    }
+    let exp_ = 1n;
+    while ((__sal_o64(maxv / __sal_wnz(exp_, 0), 4) > 0n)) {
+        for (let b = 0; b < 256; b++) {
+            __sal_vput(count, b, 0);
+        }
+        i = 0;
+        while (i < n) {
+            let dig = Number(BigInt.asIntN(32, __sal_o64(__sal_vget(a, i) / __sal_wnz(exp_, 0), 4) % 256n));
+            __sal_vput(count, dig, __sal_o32(__sal_vget(count, dig) + 1));
+            i = __sal_o32(i + 1);
+        }
+        for (let s = 1; s <= 255; s++) {
+            __sal_vput(count, s, __sal_o32(__sal_vget(count, s) + __sal_vget(count, __sal_o32(s - 1, 1))));
+        }
+        i = __sal_o32(n - 1, 1);
+        while (i >= 0) {
+            let dig = Number(BigInt.asIntN(32, __sal_o64(__sal_vget(a, i) / __sal_wnz(exp_, 0), 4) % 256n));
+            __sal_vput(count, dig, __sal_o32(__sal_vget(count, dig) - 1, 1));
+            __sal_vput(out, __sal_vget(count, dig), __sal_vget(a, i));
+            i = __sal_o32(i - 1, 1);
+        }
+        i = 0;
+        while (i < n) {
+            __sal_vput(a, i, __sal_vget(out, i));
+            i = __sal_o32(i + 1);
+        }
+        exp_ = __sal_o64(exp_ * 256n, 2);
+    }
+    i = 0;
+    while (i < n) {
+        __sal_vput(v, i, Number(BigInt.asIntN(32, __sal_o64(__sal_vget(a, i) + lo))));
+        i = __sal_o32(i + 1);
+    }
+    count, undefined;
+    out, undefined;
+    a, undefined;
+}
+52
+_Salam_g___insertion__range__i32_Vector__i32_i32_i32665
+function _Salam_g___insertion__range__i32_Vector__i32_i32_i32(v, lo, hi) {
+    let i = __sal_o32(lo + 1);
+    while (i <= hi) {
+        let key = __sal_vget(v, i);
+        let j = __sal_o32(i - 1, 1);
+        let go = true;
+        while (go) {
+            if (j < lo) {
+                go = false;
+            } else {
+                if (key < __sal_vget(v, j)) {
+                    __sal_vput(v, __sal_o32(j + 1), __sal_vget(v, j));
+                    j = __sal_o32(j - 1, 1);
+                } else {
+                    go = false;
+                }
+            }
+        }
+        __sal_vput(v, __sal_o32(j + 1), key);
+        i = __sal_o32(i + 1);
+    }
+}
 28
 std/os/process/process.salam0
 1
@@ -486148,6 +489457,203 @@ __salc_____Throws____Ok__i32_122453248387
 function __salc_____Throws____Ok__i32_1224532483(o) {
     return { value: o.value };
 }
+33
+std/collections/collections.salam0
+1
+117
+std/mem/mem.salam1
+217
+collections__LENT37
+const collections__LENT = 268435456;
+22
+collections__TAG_SHIFT35
+const collections__TAG_SHIFT = 57;
+2
+2517
+__salz_OrderedMap84
+function __salz_OrderedMap() {
+    return { keys: [], vals: [], idx: new Map() };
+}
+30
+collections_OrderedMap_IndexOf114
+function collections_OrderedMap_IndexOf(__self, k) {
+    return __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
+}
+26
+collections_OrderedMap_Len83
+function collections_OrderedMap_Len(__self) {
+    return __sal_len(__self.keys);
+}
+26
+collections_OrderedMap_Has96
+function collections_OrderedMap_Has(__self, k) {
+    return __sal_mget(__self.idx, k, 0) > 0;
+}
+26
+collections_OrderedMap_Get192
+function collections_OrderedMap_Get(__self, k) {
+    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
+    if (i < 0) {
+        return "";
+    }
+    return __sal_vget(__self.vals, i);
+}
+28
+collections_OrderedMap_GetOr200
+function collections_OrderedMap_GetOr(__self, k, def) {
+    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
+    if (i < 0) {
+        return def;
+    }
+    return __sal_vget(__self.vals, i);
+}
+26
+collections_OrderedMap_Set336
+function collections_OrderedMap_Set(__self, k, v) {
+    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
+    if (i >= 0) {
+        __sal_vput(__self.vals, i, v);
+        return i;
+    }
+    let n = __sal_len(__self.keys);
+    __self.keys.push(k);
+    __self.vals.push(v);
+    __self.idx.set(k, __sal_o32(n + 1));
+    return n;
+}
+28
+collections_OrderedMap_KeyAt165
+function collections_OrderedMap_KeyAt(__self, i) {
+    if (i < 0 || i >= __sal_len(__self.keys)) {
+        return "";
+    }
+    return __sal_vget(__self.keys, i);
+}
+28
+collections_OrderedMap_ValAt165
+function collections_OrderedMap_ValAt(__self, i) {
+    if (i < 0 || i >= __sal_len(__self.vals)) {
+        return "";
+    }
+    return __sal_vget(__self.vals, i);
+}
+28
+collections_OrderedMap_SetAt161
+function collections_OrderedMap_SetAt(__self, i, v) {
+    if (i < 0 || i >= __sal_len(__self.vals)) {
+        return;
+    }
+    __sal_vput(__self.vals, i, v);
+}
+29
+collections_OrderedMap_Remove424
+function collections_OrderedMap_Remove(__self, k) {
+    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
+    if (i < 0) {
+        return (-1);
+    }
+    __sal_vdel(__self.keys, i);
+    __sal_vdel(__self.vals, i);
+    __self.idx.delete(k);
+    let j = i;
+    while (j < __sal_len(__self.keys)) {
+        __self.idx.set(__sal_vget(__self.keys, j), __sal_o32(j + 1));
+        j = __sal_o32(j + 1);
+    }
+    return i;
+}
+32
+collections_OrderedMap_CloneKeys111
+function collections_OrderedMap_CloneKeys(__self) {
+    return _Salam_g_Clone__str_Vector__str(__self.keys);
+}
+27
+collections_OrderedMap_Iter163
+function collections_OrderedMap_Iter(__self) {
+    let it = { keys: [], vals: [], pos: 0 };
+    it.keys = __self.keys;
+    it.vals = __self.vals;
+    return it;
+}
+27
+collections_OrderedMap_Free132
+function collections_OrderedMap_Free(__self) {
+    __self.keys, undefined;
+    __self.vals, undefined;
+    __self.idx, undefined;
+}
+21
+__salz_OrderedMapIter80
+function __salz_OrderedMapIter() {
+    return { keys: [], vals: [], pos: 0 };
+}
+34
+collections_OrderedMapIter_HasNext104
+function collections_OrderedMapIter_HasNext(__self) {
+    return __self.pos < __sal_len(__self.keys);
+}
+30
+collections_OrderedMapIter_Key100
+function collections_OrderedMapIter_Key(__self) {
+    return __sal_vget(__self.keys, __self.pos);
+}
+32
+collections_OrderedMapIter_Value102
+function collections_OrderedMapIter_Value(__self) {
+    return __sal_vget(__self.vals, __self.pos);
+}
+31
+collections_OrderedMapIter_Next97
+function collections_OrderedMapIter_Next(__self) {
+    __self.pos = __sal_o32(__self.pos + 1);
+}
+13
+__salz_SlabId65
+function __salz_SlabId() {
+    return { slot: (-1), turn: 0 };
+}
+25
+collections_SlabId_IsNone75
+function collections_SlabId_IsNone(__self) {
+    return __self.slot < 0;
+}
+23
+collections_SlabId_Same180
+function collections_SlabId_Same(__self, other) {
+    other = __salc_collections_2eSlabId_1049123624(other);
+    return __self.slot === other.slot && __self.turn === other.turn;
+}
+21
+collections_bulk_copy328
+function collections_bulk_copy(dst, src, n) {
+    let at = 0n;
+    while ((at < n)) {
+        let k = BigInt.asUintN(64, n - at);
+        if ((k > 65536n)) {
+            k = 65536n;
+        }
+        mem_Copy(__sal_ptradd(dst, __sal_hn(at)), __sal_ptradd(src, __sal_hn(at)), k);
+        at = BigInt.asUintN(64, at + k);
+    }
+}
+31
+_Salam_g_Clone__str_Vector__str228
+function _Salam_g_Clone__str_Vector__str(v) {
+    let n = __sal_len(v);
+    let out = [];
+    if (n <= 0) {
+        return out;
+    }
+    for (let i = 0; i < n; i++) {
+        out.push(__sal_vget(v, i));
+    }
+    return out;
+}
+38
+__salc_collections_2eSlabId_104912362498
+function __salc_collections_2eSlabId_1049123624(o) {
+    return { slot: o.slot, turn: o.turn };
+}
 22
 std/os/temp/temp.salam0
 1
@@ -486646,203 +490152,6 @@ function fdio_Release(b) {
 __salc_fdio_2eBuf_27062513197
 function __salc_fdio_2eBuf_270625131(o) {
     return { data: o.data, len: o.len, cap: o.cap };
-}
-33
-std/collections/collections.salam0
-1
-117
-std/mem/mem.salam1
-217
-collections__LENT37
-const collections__LENT = 268435456;
-22
-collections__TAG_SHIFT35
-const collections__TAG_SHIFT = 57;
-2
-2517
-__salz_OrderedMap84
-function __salz_OrderedMap() {
-    return { keys: [], vals: [], idx: new Map() };
-}
-30
-collections_OrderedMap_IndexOf114
-function collections_OrderedMap_IndexOf(__self, k) {
-    return __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
-}
-26
-collections_OrderedMap_Len83
-function collections_OrderedMap_Len(__self) {
-    return __sal_len(__self.keys);
-}
-26
-collections_OrderedMap_Has96
-function collections_OrderedMap_Has(__self, k) {
-    return __sal_mget(__self.idx, k, 0) > 0;
-}
-26
-collections_OrderedMap_Get192
-function collections_OrderedMap_Get(__self, k) {
-    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
-    if (i < 0) {
-        return "";
-    }
-    return __sal_vget(__self.vals, i);
-}
-28
-collections_OrderedMap_GetOr200
-function collections_OrderedMap_GetOr(__self, k, def) {
-    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
-    if (i < 0) {
-        return def;
-    }
-    return __sal_vget(__self.vals, i);
-}
-26
-collections_OrderedMap_Set336
-function collections_OrderedMap_Set(__self, k, v) {
-    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
-    if (i >= 0) {
-        __sal_vput(__self.vals, i, v);
-        return i;
-    }
-    let n = __sal_len(__self.keys);
-    __self.keys.push(k);
-    __self.vals.push(v);
-    __self.idx.set(k, __sal_o32(n + 1));
-    return n;
-}
-28
-collections_OrderedMap_KeyAt165
-function collections_OrderedMap_KeyAt(__self, i) {
-    if (i < 0 || i >= __sal_len(__self.keys)) {
-        return "";
-    }
-    return __sal_vget(__self.keys, i);
-}
-28
-collections_OrderedMap_ValAt165
-function collections_OrderedMap_ValAt(__self, i) {
-    if (i < 0 || i >= __sal_len(__self.vals)) {
-        return "";
-    }
-    return __sal_vget(__self.vals, i);
-}
-28
-collections_OrderedMap_SetAt161
-function collections_OrderedMap_SetAt(__self, i, v) {
-    if (i < 0 || i >= __sal_len(__self.vals)) {
-        return;
-    }
-    __sal_vput(__self.vals, i, v);
-}
-29
-collections_OrderedMap_Remove424
-function collections_OrderedMap_Remove(__self, k) {
-    let i = __sal_o32(__sal_mget(__self.idx, k, 0) - 1, 1);
-    if (i < 0) {
-        return (-1);
-    }
-    __sal_vdel(__self.keys, i);
-    __sal_vdel(__self.vals, i);
-    __self.idx.delete(k);
-    let j = i;
-    while (j < __sal_len(__self.keys)) {
-        __self.idx.set(__sal_vget(__self.keys, j), __sal_o32(j + 1));
-        j = __sal_o32(j + 1);
-    }
-    return i;
-}
-32
-collections_OrderedMap_CloneKeys111
-function collections_OrderedMap_CloneKeys(__self) {
-    return _Salam_g_Clone__str_Vector__str(__self.keys);
-}
-27
-collections_OrderedMap_Iter163
-function collections_OrderedMap_Iter(__self) {
-    let it = { keys: [], vals: [], pos: 0 };
-    it.keys = __self.keys;
-    it.vals = __self.vals;
-    return it;
-}
-27
-collections_OrderedMap_Free132
-function collections_OrderedMap_Free(__self) {
-    __self.keys, undefined;
-    __self.vals, undefined;
-    __self.idx, undefined;
-}
-21
-__salz_OrderedMapIter80
-function __salz_OrderedMapIter() {
-    return { keys: [], vals: [], pos: 0 };
-}
-34
-collections_OrderedMapIter_HasNext104
-function collections_OrderedMapIter_HasNext(__self) {
-    return __self.pos < __sal_len(__self.keys);
-}
-30
-collections_OrderedMapIter_Key100
-function collections_OrderedMapIter_Key(__self) {
-    return __sal_vget(__self.keys, __self.pos);
-}
-32
-collections_OrderedMapIter_Value102
-function collections_OrderedMapIter_Value(__self) {
-    return __sal_vget(__self.vals, __self.pos);
-}
-31
-collections_OrderedMapIter_Next97
-function collections_OrderedMapIter_Next(__self) {
-    __self.pos = __sal_o32(__self.pos + 1);
-}
-13
-__salz_SlabId65
-function __salz_SlabId() {
-    return { slot: (-1), turn: 0 };
-}
-25
-collections_SlabId_IsNone75
-function collections_SlabId_IsNone(__self) {
-    return __self.slot < 0;
-}
-23
-collections_SlabId_Same180
-function collections_SlabId_Same(__self, other) {
-    other = __salc_collections_2eSlabId_1049123624(other);
-    return __self.slot === other.slot && __self.turn === other.turn;
-}
-21
-collections_bulk_copy328
-function collections_bulk_copy(dst, src, n) {
-    let at = 0n;
-    while ((at < n)) {
-        let k = BigInt.asUintN(64, n - at);
-        if ((k > 65536n)) {
-            k = 65536n;
-        }
-        mem_Copy(__sal_ptradd(dst, __sal_hn(at)), __sal_ptradd(src, __sal_hn(at)), k);
-        at = BigInt.asUintN(64, at + k);
-    }
-}
-31
-_Salam_g_Clone__str_Vector__str228
-function _Salam_g_Clone__str_Vector__str(v) {
-    let n = __sal_len(v);
-    let out = [];
-    if (n <= 0) {
-        return out;
-    }
-    for (let i = 0; i < n; i++) {
-        out.push(__sal_vget(v, i));
-    }
-    return out;
-}
-38
-__salc_collections_2eSlabId_104912362498
-function __salc_collections_2eSlabId_1049123624(o) {
-    return { slot: o.slot, turn: o.turn };
 }
 22
 std/fs/path/path.salam0

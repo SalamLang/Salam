@@ -149472,6 +149472,17 @@ ok := _os_scan_services(filter, seconds > 60 ? 60 : seconds)
 mem.Free(filter as void*)
 ret ok
 end
+@en "ScanManufacturer"
+@fa "جستجوی سازنده"
+pub func ScanManufacturer(company: int, data: Vector<u8>, seconds: int): bool:
+if seconds <= 0 or company < 0 or company > 65535 or data.Len() > 24:
+ret false
+end
+text := _hex(data)
+defer mem.Free(text as void*)
+_listen()
+ret _os_scan_maker(company, text, seconds > 60 ? 60 : seconds)
+end
 @en "Connect"
 @fa "وصل کردن"
 pub func Connect(id: str): bool:
@@ -149698,6 +149709,9 @@ end
 func _os_scan_services(filter: str, seconds: int): bool:
 ret _follow(bluez.ScanFor(filter, seconds))
 end
+func _os_scan_maker(_company: int, _data: str, _seconds: int): bool:
+ret false
+end
 func _os_connect(id: str): bool:
 ret _follow(bluez.Connect(id))
 end
@@ -149742,6 +149756,7 @@ ret bluez.Rssi(id)
 end
 end
 package ble
+import mem
 import str
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 extern:
@@ -149770,6 +149785,18 @@ ret salam_host_ble_supported() != 0
 end
 func _os_scan_services(filter: str, seconds: int): bool:
 ret salam_host_ble_scan(filter, seconds) != 0
+end
+func _os_scan_maker(company: int, data: str, seconds: int): bool:
+mut b := str.NewBuilder()
+str.BufAppend(b, "#")
+str.BufAppendInt(b, company as i64)
+str.BufAppend(b, ":")
+str.BufAppend(b, data)
+filter := str.Clone(str.BufStr(b))
+str.BufFree(b)
+ok := salam_host_ble_scan(filter, seconds) != 0
+mem.Free(filter as void*)
+ret ok
 end
 func _os_connect(id: str): bool:
 ret salam_host_ble_connect(id) != 0
@@ -149820,6 +149847,9 @@ func _os_supported(): bool:
 ret false
 end
 func _os_scan_services(_filter: str, _seconds: int): bool:
+ret false
+end
+func _os_scan_maker(_company: int, _data: str, _seconds: int): bool:
 ret false
 end
 func _os_connect(_id: str): bool:
@@ -149892,6 +149922,9 @@ end
 func _os_scan_services(filter: str, _seconds: int): bool:
 _arm()
 ret webble.ScanFor(filter)
+end
+func _os_scan_maker(_company: int, _data: str, _seconds: int): bool:
+ret false
 end
 func _os_connect(id: str): bool:
 _arm()
@@ -152901,6 +152934,340 @@ ret true
 end
 end
 package files
+if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
+import fs
+import gui.device
+import mem
+import os
+import os.dl
+import str
+link dynamic "objc"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func objc_autoreleasePoolPush(): void*
+func objc_autoreleasePoolPop(pool: void*)
+func pthread_main_np(): int
+func CFRelease(value: void*)
+end
+mut _mac_loaded := false
+mut _mac_ready := false
+mut _mac_pick := 0
+mut _mac_store := 0
+mut _mac_records := ""
+mut _mac_token := 0
+mut _mac_asks := 0
+mut _mac_saves := 0
+mut _mac_poll := 0
+func _mac_drop(value: str):
+if value != "":
+mem.Free(value as void*)
+end
+end
+func _mac_load(): bool:
+if not _mac_loaded:
+_mac_loaded = true
+kit := dl.Open("/System/Library/Frameworks/AppKit.framework/AppKit")
+_u := dl.Open("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers")
+graphics := dl.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+if kit != null and graphics != null:
+ask := dl.Sym(graphics, "CGSessionCopyCurrentDictionary")
+if ask != null:
+session := (ask as extern func () void*)()
+if session != null:
+CFRelease(session)
+_mac_ready = objc_getClass("NSOpenPanel") != null
+end
+end
+end
+end
+ret _mac_ready
+end
+func _mac_get(recv: void*, name: str): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+end
+func _mac_give(recv: void*, name: str, value: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(recv, sel_registerName(name), value)
+end
+func _mac_flag(recv: void*, name: str, value: bool):
+f := (&objc_msgSend) as extern func (void*, void*, i8) void* _r := f(recv, sel_registerName(name), value ? 1 as i8 : 0 as i8)
+end
+func _mac_number(recv: void*, name: str): i64:
+if recv == null:
+ret 0
+end
+f := (&objc_msgSend) as extern func (void*, void*) i64
+ret f(recv, sel_registerName(name))
+end
+func _mac_knows(recv: void*, name: str): bool:
+if recv == null:
+ret false
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) u8
+ret (f(recv, sel_registerName("respondsToSelector:"), sel_registerName(name)) as int) != 0
+end
+func _mac_string(value: str): void*:
+f := (&objc_msgSend) as extern func (void*, void*, str) void* ret f(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), value)
+end
+func _mac_text(value: void*): str:
+raw := _mac_get(value, "UTF8String")
+ret raw == null ? "" : str.Clone(raw as str)
+end
+func _mac_app():
+app := _mac_get(objc_getClass("NSApplication"), "sharedApplication")
+if _mac_number(app, "activationPolicy") == (2 as i64):
+policy := (&objc_msgSend) as extern func (void*, void*, i64) i8
+_p := policy(app, sel_registerName("setActivationPolicy:"), 1 as i64)
+end
+_mac_flag(app, "activateIgnoringOtherApps:", true)
+end
+func _mac_type(kind: str): void*:
+family := match kind:
+"image/*": "public.image" end
+"video/*": "public.movie" end
+"audio/*": "public.audio" end
+"text/*": "public.text" end
+else: "" end
+end
+uttype := objc_getClass("UTType")
+if family != "":
+ret _mac_give(uttype, "typeWithIdentifier:", _mac_string(family))
+end
+ret kind.EndsWith("/*") ? null as void* : _mac_give(uttype, "typeWithMIMEType:", _mac_string(kind))
+end
+func _mac_narrow(panel: void*, types: str):
+if objc_getClass("UTType") == null or not _mac_knows(panel, "setAllowedContentTypes:"):
+ret
+end
+list := _mac_get(objc_getClass("NSMutableArray"), "array")
+kinds := types.Split(",")
+defer kinds.FreeAll()
+each kind in kinds:
+one := _mac_type(kind)
+if one == null:
+ret
+end
+_a := _mac_give(list, "addObject:", one)
+end
+_s := _mac_give(panel, "setAllowedContentTypes:", list)
+end
+func _mac_due(): bool:
+if _mac_poll != 0:
+device.Unwatch(_mac_poll)
+_mac_poll = 0
+end
+ret true
+end
+func _mac_tell():
+if _mac_poll == 0:
+_mac_poll = device.Watch(10, (): ret _mac_due() end)
+end
+end
+func _mac_run(panel: void*): bool:
+ret _mac_number(panel, "runModal") == (1 as i64)
+end
+func _mac_path(url: void*): str:
+ret _mac_text(_mac_get(url, "path"))
+end
+func _mac_take(panel: void*): bool:
+urls := _mac_get(panel, "URLs")
+count := _mac_number(urls, "count") as int
+mut all := ""
+repeat count in i:
+f := (&objc_msgSend) as extern func (void*, void*, usize) void* p := _mac_path(f(urls, sel_registerName("objectAtIndex:"), i as usize))
+if p == "" or not os.Exists(p) or os.IsDir(p):
+_mac_drop(p)
+_mac_drop(all)
+ret false
+end
+length := fs.Size(p)
+record := p + "\x1f" + p + "\x1f\x1f" + length
+next := i == 0 ? str.Clone(record) : all + "\x1e" + record
+_mac_drop(all)
+mem.Free(record as void*)
+_mac_drop(p)
+all = next
+end
+_mac_drop(_mac_records)
+_mac_records = all
+ret count > 0
+end
+func _mac_keep(source: str, target: str): bool:
+if os.Exists(target):
+here := os.RealPath(source)
+there := os.RealPath(target)
+same := here != "" and here == there
+_mac_drop(here)
+_mac_drop(there)
+if same:
+ret true
+end
+end
+_mac_token++
+part := target + ".salam-" + os.Pid() + "-" + _mac_token + ".part"
+defer mem.Free(part as void*)
+if os.Exists(part) or fs.Copy(source, part) != 0:
+ret false
+end
+ok := os.Move(part, target) == 0
+if not ok:
+_r := os.Remove(part)
+end
+ret ok
+end
+func _mac_usable(): bool:
+ret _mac_load() and pthread_main_np() != 0
+end
+func _os_supported(): bool:
+ret _mac_load()
+end
+func _os_folders(): bool:
+ret true
+end
+func _mac_open_panel(files: bool, multiple: bool): void*:
+_mac_app()
+panel := _mac_get(objc_getClass("NSOpenPanel"), "openPanel")
+_mac_flag(panel, "setCanChooseFiles:", files)
+_mac_flag(panel, "setCanChooseDirectories:", not files)
+_mac_flag(panel, "setAllowsMultipleSelection:", multiple)
+_mac_flag(panel, "setCanCreateDirectories:", not files)
+ret panel
+end
+func _os_folder(): bool:
+if not _mac_usable():
+ret false
+end
+_mac_drop(_mac_records)
+_mac_records = ""
+_mac_pick = 1
+_mac_asks++
+asked := _mac_asks
+pool := objc_autoreleasePoolPush()
+panel := _mac_open_panel(false, false)
+mut path := ""
+if panel != null and _mac_run(panel):
+path = _mac_path(_mac_get(panel, "URL"))
+end
+if _mac_pick == 1 and asked == _mac_asks:
+if path != "" and os.IsDir(path):
+_mac_records = path + "\x1f" + path + "\x1finode/directory\x1f0"
+_mac_pick = 2
+else:
+_mac_pick = panel == null ? 5 : 3
+end
+_mac_tell()
+end
+_mac_drop(path)
+objc_autoreleasePoolPop(pool)
+ret panel != null
+end
+func _os_gallery(): bool:
+ret false
+end
+func _os_replaces(): bool:
+ret false
+end
+func _os_readable(path: str): bool:
+ret os.Exists(path) and not os.IsDir(path)
+end
+func _os_open(types: str, multiple: bool, _media: bool): bool:
+if not _mac_usable():
+ret false
+end
+_mac_drop(_mac_records)
+_mac_records = ""
+_mac_pick = 1
+_mac_asks++
+asked := _mac_asks
+pool := objc_autoreleasePoolPush()
+panel := _mac_open_panel(true, multiple)
+if panel != null:
+_mac_narrow(panel, types)
+end
+ok := panel != null and _mac_run(panel)
+if _mac_pick == 1 and asked == _mac_asks:
+if ok:
+_mac_pick = _mac_take(panel) ? 2 : 5
+else:
+_mac_pick = panel == null ? 5 : 3
+end
+_mac_tell()
+end
+objc_autoreleasePoolPop(pool)
+ret panel != null
+end
+func _os_pick_state(): int:
+ret _mac_pick
+end
+func _os_web_file(_path: str): i64:
+ret 0
+end
+func _os_event_files(): str:
+ret str.Clone("")
+end
+func _os_picked(): str:
+ret str.Clone(_mac_records)
+end
+func _os_save(path: str, name: str, _kind: str): bool:
+if not _mac_usable():
+ret false
+end
+_mac_store = 1
+_mac_saves++
+saving := _mac_saves
+source := str.Clone(path)
+pool := objc_autoreleasePoolPush()
+_mac_app()
+panel := _mac_get(objc_getClass("NSSavePanel"), "savePanel")
+_n := _mac_give(panel, "setNameFieldStringValue:", _mac_string(name))
+ok := panel != null and _mac_run(panel)
+if _mac_store == 1 and saving == _mac_saves:
+if ok:
+target := _mac_path(_mac_get(panel, "URL"))
+_mac_store = target != "" and _mac_keep(source, target) ? 2 : 5
+_mac_drop(target)
+else:
+_mac_store = panel == null ? 5 : 3
+end
+_mac_tell()
+end
+objc_autoreleasePoolPop(pool)
+mem.Free(source as void*)
+ret panel != null
+end
+func _os_store(_path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_save_state(): int:
+ret _mac_store
+end
+func _os_cancel(): bool:
+if _mac_pick == 1:
+_mac_pick = 0
+end
+if _mac_store == 1:
+_mac_store = 0
+end
+ret true
+end
+func _os_clear(): bool:
+if _mac_pick == 1:
+ret false
+end
+_mac_pick = 0
+_mac_drop(_mac_records)
+_mac_records = ""
+ret true
+end
+end
+package files
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 extern:
 func salam_host_files_open(types: str, multiple: int, media: int): int
@@ -152964,7 +153331,7 @@ ret true
 end
 end
 package files
-if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS:
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC:
 func _os_supported(): bool:
 ret false
 end
@@ -155033,6 +155400,10 @@ func objc_autoreleasePoolPush(): void*
 func objc_autoreleasePoolPop(pool: void*)
 end
 mut _gc_class := null as void*
+mut _gc_lib := null as void*
+mut _gc_haptic_lib := null as void*
+mut _gc_engines := Vector {} as Vector<void*>
+mut _gc_players := Vector {} as Vector<void*>
 mut _gc_tried := false
 mut _gc_watch := 0
 mut _gc_flags := 0
@@ -155068,6 +155439,8 @@ if not _gc_tried:
 _gc_tried = true
 lib := dl.Open("/System/Library/Frameworks/GameController.framework/GameController")
 if lib != null:
+_gc_lib = lib
+_gc_haptic_lib = dl.Open("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics")
 _gc_class = objc_getClass("GCController")
 end
 end
@@ -155105,7 +155478,111 @@ out[18] = -_amount(_part(left, "yAxis"))
 out[19] = _amount(_part(right, "xAxis"))
 out[20] = -_amount(_part(right, "yAxis"))
 end
+func _gc_constant(lib: void*, name: str): void*:
+cell := dl.Sym(lib, name)
+ret cell == null ? null as void* : (cell as void**)[0]
+end
+func _gc_give(recv: void*, name: str, value: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(recv, sel_registerName(name), value)
+end
+func _gc_alloc(kind: str): void*:
+ret _send(objc_getClass(kind), "alloc")
+end
+func _gc_parameter(id: void*, value: f32): void*:
+one := _gc_alloc("CHHapticEventParameter")
+if one == null or id == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*, f32) void* ret f(one, sel_registerName("initWithParameterID:value:"), id, value)
+end
+func _gc_event(level: f64, sharpness: f32, seconds: f64, list: void*):
+kind := _gc_constant(_gc_haptic_lib, "CHHapticEventTypeHapticContinuous")
+if level <= 0.0 or kind == null:
+ret
+end
+power := _gc_parameter(
+_gc_constant(_gc_haptic_lib, "CHHapticEventParameterIDHapticIntensity"), level as f32
+)
+sharp := _gc_parameter(
+_gc_constant(_gc_haptic_lib, "CHHapticEventParameterIDHapticSharpness"), sharpness
+)
+settings := _send(objc_getClass("NSMutableArray"), "array")
+if power != null and sharp != null:
+one := _gc_alloc("CHHapticEvent")
+_a := _gc_give(settings, "addObject:", power)
+_b := _gc_give(settings, "addObject:", sharp)
+f := (&objc_msgSend) as extern func (void*, void*, void*, void*, f64, f64) void* event := f(one, sel_registerName("initWithEventType:parameters:relativeTime:duration:"), kind, settings, 0.0, seconds)
+if event != null:
+_c := _gc_give(list, "addObject:", event)
+objc_release(event)
+end
+end
+objc_release(power)
+objc_release(sharp)
+end
+func _gc_pattern(strong: f64, weak: f64, ms: int): void*:
+events := _send(objc_getClass("NSMutableArray"), "array")
+seconds := (ms as f64) / 1000.0
+_gc_event(strong, 0.1 as f32, seconds, events)
+_gc_event(weak, 0.8 as f32, seconds, events)
+if _gc_len(events) == 0:
+ret null
+end
+one := _gc_alloc("CHHapticPattern")
+f := (&objc_msgSend) as extern func (void*, void*, void*, void*, void*) void* ret f(one, sel_registerName("initWithEvents:parameters:error:"), events, _send(objc_getClass("NSArray"), "array"), null)
+end
+func _gc_quiet(i: int):
+player := _gc_players[i]
+engine := _gc_engines[i]
+if player != null:
+stop := (&objc_msgSend) as extern func (void*, void*, f64, void*) u8
+_s := stop(player, sel_registerName("stopAtTime:error:"), 0.0, null)
+objc_release(player)
+_gc_players.Set(i, null)
+end
+if engine != null:
+_e := _gc_give(engine, "stopWithCompletionHandler:", null)
+objc_release(engine)
+_gc_engines.Set(i, null)
+end
+end
+func _gc_shake(i: int, strong: f64, weak: f64, ms: int): bool:
+locality := _gc_constant(_gc_lib, "GCHapticsLocalityDefault")
+engine := _gc_give(_part(_gc_pads[i], "haptics"), "createEngineWithLocality:", locality)
+if engine == null:
+ret false
+end
+start := (&objc_msgSend) as extern func (void*, void*, void*) u8
+if (start(engine, sel_registerName("startAndReturnError:"), null) as int) == 0:
+ret false
+end
+_gc_engines.Set(i, objc_retain(engine))
+pattern := _gc_pattern(strong, weak, ms)
+make := (&objc_msgSend) as extern func (void*, void*, void*, void*) void* mut player := null as void*
+if pattern != null:
+player = make(engine, sel_registerName("createPlayerWithPattern:error:"), pattern, null)
+objc_release(pattern)
+end
+mut started := false
+if player != null:
+_gc_players.Set(i, objc_retain(player))
+play := (&objc_msgSend) as extern func (void*, void*, f64, void*) u8
+started = (play(player, sel_registerName("startAtTime:error:"), 0.0, null) as int) != 0
+end
+if not started:
+_gc_quiet(i)
+end
+ret started
+end
 func _gc_drop(i: int):
+pool := objc_autoreleasePoolPush()
+_gc_quiet(i)
+objc_autoreleasePoolPop(pool)
+_gc_engines.RemoveAt(i)
+_gc_players.RemoveAt(i)
 objc_release(_gc_pads[i])
 _gc_pads.RemoveAt(i)
 _gc_keys.RemoveAt(i)
@@ -155140,6 +155617,8 @@ end
 if not known and _send(one, "extendedGamepad") != null:
 _gc_count++
 _gc_pads.Push(objc_retain(one))
+_gc_engines.Push(null)
+_gc_players.Push(null)
 _gc_keys.Push("gc" + str.FromInt(_gc_count))
 repeat _STANDARD:
 _gc_vals.Push(0.0)
@@ -155208,7 +155687,10 @@ repeat _gc_pads.Len() in i:
 if out.Len() > 0:
 out += "\x1e"
 end
-out += _gc_keys[i] + "\x1f" + _gc_name(_gc_pads[i]) + "\x1f0\x1f0\x1f1\x1f0\x1f17\x1f4"
+pool := objc_autoreleasePoolPush()
+shakes := _part(_gc_pads[i], "haptics") != null ? "1" : "0"
+objc_autoreleasePoolPop(pool)
+out += _gc_keys[i] + "\x1f" + _gc_name(_gc_pads[i]) + "\x1f0\x1f0\x1f1\x1f" + shakes + "\x1f17\x1f4"
 end
 ret out
 end
@@ -155225,7 +155707,16 @@ end
 end
 ret false
 end
-func _os_rumble(_key: str, _strong: f64, _weak: f64, _ms: int): bool:
+func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+repeat _gc_keys.Len() in i:
+if _gc_keys[i] == key:
+pool := objc_autoreleasePoolPush()
+_gc_quiet(i)
+ok := ms <= 0 or (strong <= 0.0 and weak <= 0.0) or _gc_shake(i, strong, weak, ms)
+objc_autoreleasePoolPop(pool)
+ret ok
+end
+end
 ret false
 end
 end
@@ -161101,6 +161592,10 @@ func MIDIClientCreate(name: void*, notify: void*, user: void*, out: void*): i32
 func MIDIClientDispose(client: u32): i32
 func MIDIInputPortCreate(client: u32, name: void*, hear: void*, user: void*, out: void*): i32
 func MIDIOutputPortCreate(client: u32, name: void*, out: void*): i32
+func MIDISourceCreate(client: u32, name: void*, out: void*): i32
+func MIDIDestinationCreate(client: u32, name: void*, hear: void*, user: void*, out: void*): i32
+func MIDIEndpointDispose(endpoint: u32): i32
+func MIDIReceived(source: u32, list: void*): i32
 func MIDIGetNumberOfSources(): usize
 func MIDIGetSource(index: usize): u32
 func MIDIGetNumberOfDestinations(): usize
@@ -161113,27 +161608,31 @@ func MIDISend(port: u32, target: u32, list: void*): i32
 func CFStringCreateWithCString(allocator: void*, text: str, encoding: u32): void*
 func CFStringGetCString(value: void*, out: void*, room: size, encoding: u32): u8
 func CFRelease(value: void*)
+func CFRunLoopGetCurrent(): void*
+func CFRunLoopCopyCurrentMode(loop: void*): void*
+func CFRunLoopRunInMode(mode: void*, seconds: f64, after_one: u8): i32
 func mach_absolute_time(): u64
 func mach_timebase_info(out: void*): int
 func pipe(fds: void*): int
 func fcntl(fd: int, what: int, ...): int
-func read(fd: int, into: void*, count: usize): size
-func write(fd: int, from: void*, count: usize): size
+func read(fd: int, into: void*, count: u64): i64
+func write(fd: int, from: void*, count: u64): i64
 func close(fd: int): int
 end
 const _UTF8 := 0x08000100
 const _PIECE := 240
 const _HEAD := 16
+const _LANE := 16
 mut _cm_client := 0 as u32
 mut _cm_in := 0 as u32
 mut _cm_out := 0 as u32
 mut _cm_read := -1
 mut _cm_write := -1
-mut _cm_cell := null as u8*
+mut _cm_lane := null as u8*
+mut _cm_spare := Vector {} as Vector<i64>
 mut _cm_tick := 0.0
 mut _cm_watch := 0
 mut _cm_flags := 0
-mut _cm_gap := false
 mut _cm_next := 0 as i64
 mut _cm_tags := 0
 mut _cm_rows := ""
@@ -161144,28 +161643,36 @@ pub id: str = ""
 pub item: u32 = 0 as u32
 pub tag: int = 0
 pub incoming: bool = false
+pub made: bool = false
+pub lane: u8* = null
 pub parser: Parser = Parser {}
 end
 export:
 func salam_midi_mac_hear(list: void*, _user: void*, source: void*):
-_cm_hear(list as u8*, source as i64)
+_cm_hear(list as u8*, source as i64, _cm_lane)
+end
+func salam_midi_mac_take(list: void*, lane: void*, _source: void*):
+_cm_hear(list as u8*, (lane as i64*)[0], lane as u8*)
 end
 end
-func _cm_hear(list: u8*, tag: i64):
+func _cm_hear(list: u8*, tag: i64, lane: u8*):
 mut p := (list as i64) + (4 as i64)
-head := _cm_cell as i64*
+gap := lane as i64*
+cell := ((lane as i64) + (_LANE as i64)) as u8*
+head := cell as i64*
 repeat (list as u32*)[0] as int:
 packet := p as u8*
 count := (packet[8] as int) | ((packet[9] as int) << 8)
 mut at := 0
 until at < count:
 n := count - at > _PIECE ? _PIECE : count - at
-head[0] = (tag << 16) | (n as i64) | (_cm_gap ? 0x8000 as i64 : 0 as i64)
+head[0] = (tag << 16) | (n as i64) | (gap[1] != (0 as i64) ? 0x8000 as i64 : 0 as i64)
 head[1] = (packet as i64*)[0]
 repeat n in k:
-_cm_cell[_HEAD + k] = packet[10 + at + k]
+cell[_HEAD + k] = packet[10 + at + k]
 end
-_cm_gap = (write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize) as int) != _HEAD + n
+sent := write(_cm_write, cell as void*, (_HEAD + n) as u64) as int
+gap[1] = (sent != _HEAD + n ? 1 as i64 : 0 as i64)
 at += n
 end
 p += (10 + count) as i64
@@ -161209,6 +161716,14 @@ mem.Free(cell as void*)
 CFRelease(key)
 ret out
 end
+func _cm_own(item: u32): bool:
+repeat _cm_files.Len() in i:
+if _cm_files[i].made and _cm_files[i].item == item:
+ret true
+end
+end
+ret false
+end
 func _cm_total(incoming: bool): int:
 ret incoming ? MIDIGetNumberOfSources() as int : MIDIGetNumberOfDestinations() as int
 end
@@ -161221,9 +161736,12 @@ repeat 2 in side:
 incoming := side == 0
 repeat _cm_total(incoming) in i:
 item := _cm_item(incoming, i)
+uid := _cm_uid(item)
+if uid != 0 and not _cm_own(item):
 title := _cm_title(item)
-out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) + "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
+out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(uid) + "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
 mem.Free(title as void*)
+end
 end
 end
 ret out
@@ -161247,7 +161765,12 @@ end
 ret -1
 end
 func _cm_drop(i: int):
-if _cm_files[i].incoming:
+if _cm_files[i].made:
+_e := MIDIEndpointDispose(_cm_files[i].item)
+if _cm_files[i].lane != null:
+_cm_spare.Push(_cm_files[i].lane as i64)
+end
+else _cm_files[i].incoming:
 _d := MIDIPortDisconnectSource(_cm_in, _cm_files[i].item)
 end
 _cm_files.RemoveAt(i)
@@ -161278,10 +161801,10 @@ end
 end
 func _cm_drain():
 cell := mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
-until (read(_cm_read, cell as void*, _HEAD as usize) as int) == _HEAD:
+until (read(_cm_read, cell as void*, _HEAD as u64) as int) == _HEAD:
 word := (cell as i64*)[0]
 n := (word & (0x7fff as i64)) as int
-got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as usize) as int
+got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as u64) as int
 if (word & (0x8000 as i64)) != (0 as i64):
 _cm_forget_partial()
 end
@@ -161291,12 +161814,23 @@ end
 end
 mem.Free(cell as void*)
 end
+func _cm_turn():
+running := CFRunLoopCopyCurrentMode(CFRunLoopGetCurrent())
+if running != null:
+CFRelease(running)
+ret
+end
+mode := _cm_name("kCFRunLoopDefaultMode")
+_r := CFRunLoopRunInMode(mode, 0.0, 0 as u8)
+CFRelease(mode)
+end
 func _cm_rescan():
 now := time.MonoMillis()
 if now < _cm_next:
 ret
 end
 _cm_next = now + (500 as i64)
+_cm_turn()
 rows := _cm_scan()
 if rows == _cm_rows:
 ret
@@ -161305,7 +161839,7 @@ _cm_rows = rows
 _cm_flags |= 2
 mut i := _cm_files.Len() - 1
 until i >= 0:
-if _cm_look(_cm_files[i].id) == (0 as u32):
+if not _cm_files[i].made and _cm_look(_cm_files[i].id) == (0 as u32):
 _cm_drop(i)
 end
 i--
@@ -161328,7 +161862,7 @@ each fd in [_cm_read, _cm_write]:
 _a := fcntl(fd, 4, 4)
 _b := fcntl(fd, 2, 1)
 end
-_cm_cell = mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
+_cm_lane = mem.AllocateZeroed((_LANE + _HEAD + _PIECE) as u64) as u8*
 base := mem.AllocateZeroed(8 as u64) as u32*
 _t := mach_timebase_info(base as void*)
 _cm_tick = (base[0] as f64) / (base[1] as f64) / 1000000000.0
@@ -161365,10 +161899,7 @@ CFRelease(name)
 ret ok
 end
 func _os_can_virtual(): bool:
-ret false
-end
-func _os_open_virtual(_name: str, _receives: bool): str:
-ret ""
+ret true
 end
 func _os_supported(): bool:
 ret true
@@ -161434,6 +161965,44 @@ end
 _cm_files.Push(_CmFile { id = str.Clone(id), item = item, tag = _cm_tags, incoming = incoming })
 ret true
 end
+func _cm_spare_lane(): u8*:
+n := _cm_spare.Len()
+if n > 0:
+lane := _cm_spare[n - 1] as u8*
+_cm_spare.RemoveAt(n - 1)
+ret lane
+end
+ret mem.AllocateZeroed((_LANE + _HEAD + _PIECE) as u64) as u8*
+end
+func _os_open_virtual(name: str, receives: bool): str:
+title := _cm_name(name)
+if title == null:
+ret ""
+end
+_cm_tags++
+cell := mem.AllocateZeroed(8 as u64) as u32*
+mut lane := null as u8*
+mut ok := false
+if receives:
+lane = _cm_spare_lane()
+(lane as i64*)[0] = _cm_tags as i64
+(lane as i64*)[1] = 0 as i64
+ok = MIDIDestinationCreate(_cm_client, title, &salam_midi_mac_take, lane as void*, cell as void*) == 0
+if not ok:
+_cm_spare.Push(lane as i64)
+end
+else:
+ok = MIDISourceCreate(_cm_client, title, cell as void*) == 0
+end
+mut id := ""
+if ok:
+id = (receives ? "in:" : "out:") + "virtual:" + str.FromInt(_cm_tags)
+_cm_files.Push(_CmFile { id = str.Clone(id), item = cell[0], tag = _cm_tags, incoming = receives, made = true, lane = lane })
+end
+mem.Free(cell as void*)
+CFRelease(title)
+ret id
+end
 func _os_close(id: str):
 i := _cm_find(id)
 if i >= 0:
@@ -161448,12 +162017,16 @@ end
 _cm_ready.Clear()
 ret out
 end
-func _cm_packet(list: u8*, item: u32, bytes: Vector<u8>, at: int, n: int): bool:
+func _cm_packet(list: u8*, item: u32, made: bool, bytes: Vector<u8>, at: int, n: int): bool:
 (list as u32*)[0] = 1 as u32
 list[12] = (n & 255) as u8
 list[13] = (n >> 8) as u8
 repeat n in k:
 list[14 + k] = bytes[at + k]
+end
+if made:
+(((list as i64) + (4 as i64)) as u64*)[0] = mach_absolute_time()
+ret MIDIReceived(item, list as void*) == 0
 end
 ret MIDISend(_cm_out, item, list as void*) == 0
 end
@@ -161464,6 +162037,7 @@ ret false
 end
 list := mem.AllocateZeroed(1088 as u64) as u8*
 item := _cm_files[i].item
+made := _cm_files[i].made
 mut at := 0
 mut ok := true
 until ok and at < bytes.Len():
@@ -161471,14 +162045,14 @@ mut stop := _msg_end(bytes, at)
 if (bytes[at] as int) == 0xf0:
 until ok and at < stop:
 n := stop - at > 1024 ? 1024 : stop - at
-ok = _cm_packet(list, item, bytes, at, n)
+ok = _cm_packet(list, item, made, bytes, at, n)
 at += n
 end
 else:
 until stop < bytes.Len() and (bytes[stop] as int) != 0xf0 and _msg_end(bytes, stop) - at <= 1024:
 stop = _msg_end(bytes, stop)
 end
-ok = _cm_packet(list, item, bytes, at, stop - at)
+ok = _cm_packet(list, item, made, bytes, at, stop - at)
 at = stop
 end
 end
@@ -162978,6 +163552,9 @@ func salam_host_nfc_state(): int
 func salam_host_nfc_tag(): str
 func salam_host_nfc_write(message: str): int
 func salam_host_nfc_write_state(): int
+func salam_host_nfc_start_raw(message: str): int
+func salam_host_nfc_transceive(message: str): int
+func salam_host_nfc_response(): str
 end
 func _os_status(): int:
 ret salam_host_nfc_status()
@@ -162987,6 +163564,15 @@ ret salam_host_nfc_settings() != 0
 end
 func _os_start(message: str): bool:
 ret salam_host_nfc_start(message) != 0
+end
+func _os_start_raw(message: str): bool:
+ret salam_host_nfc_start_raw(message) != 0
+end
+func _os_transceive(data: str): bool:
+ret salam_host_nfc_transceive(data) != 0
+end
+func _os_response(): str:
+ret str.Clone(salam_host_nfc_response())
 end
 func _os_stop(): bool:
 ret salam_host_nfc_stop() != 0
@@ -163462,6 +164048,10 @@ mut _write_last := 0
 mut _seen := 0
 mut _last := Tag {}
 mut _for_write := false
+mut _raw := false
+mut _answered := 0
+mut _answer_hook := (_data: Vector<u8>, _ok: bool): ret end
+mut _answer_set := false
 @en "Status"
 @fa "وضعیت‌سخت‌افزار"
 pub enum Status:
@@ -163586,6 +164176,21 @@ t.valid = false
 end
 ret t
 end
+func _take_answer():
+text := _os_response()
+fields := text.Split("\x1f")
+defer fields.FreeAll()
+if fields.Len() == 3:
+seq := conv.AtoiOr(fields[0], 0)
+if seq > 0 and seq != _answered:
+_answered = seq
+if _answer_set:
+_answer_hook(_unhex(fields[2]), fields[1] == "1")
+end
+end
+end
+mem.Free(text as void*)
+end
 func _changed():
 text := _os_tag()
 mark := str.IndexOf(text, "\x1f")
@@ -163598,6 +164203,7 @@ _hook(_last)
 end
 end
 mem.Free(text as void*)
+_take_answer()
 w := _os_write_state()
 if _for_write and w != 1:
 _for_write = false
@@ -163620,12 +164226,13 @@ _listening = true
 device.Listen((): _changed() end)
 end
 end
-func _begin(message: str): bool:
+func _begin(message: str, raw: bool = false): bool:
 if _os_status() != 2:
 ret false
 end
 _listen()
-ok := _os_start(message)
+ok := raw ? _os_start_raw(message) : _os_start(message)
+_raw = ok and raw
 _state_last = ok ? 1 : _os_state()
 _write_last = _os_write_state()
 ret ok
@@ -163654,9 +164261,35 @@ end
 pub func Start(message: str = ""): bool:
 if _os_state() == 1:
 _for_write = false
-ret true
+ret not _raw
 end
 ret _begin(message)
+end
+@en "StartRaw"
+@fa "شروع خام"
+pub func StartRaw(message: str = ""): bool:
+if _os_state() == 1:
+ret _raw
+end
+_for_write = false
+ret _begin(message, true)
+end
+@en "OnResponse"
+@fa "هنگام پاسخ"
+pub func OnResponse(hook: func (Vector<u8>, bool)):
+_answer_hook = hook
+_answer_set = true
+_listen()
+end
+@en "Transceive"
+@fa "تبادل داده"
+pub func Transceive(data: Vector<u8>): bool:
+if data.Len() == 0 or data.Len() > 4096 or not _raw or _os_state() != 1:
+ret false
+end
+text := _hex(data)
+defer mem.Free(text as void*)
+ret _os_transceive(text)
 end
 @en "Stop"
 @fa "توقف"
@@ -163704,7 +164337,7 @@ end
 @en "RequestWrite"
 @fa "درخواست نوشتن"
 pub func RequestWrite(records: Vector<Record>, message: str = ""): bool:
-if _os_status() != 2 or _os_write_state() == 1:
+if _os_status() != 2 or _os_write_state() == 1 or _raw and _os_state() == 1:
 ret false
 end
 mut hex := ""
@@ -163751,6 +164384,15 @@ ret false
 end
 func _os_start(_message: str): bool:
 ret false
+end
+func _os_start_raw(_message: str): bool:
+ret false
+end
+func _os_transceive(_data: str): bool:
+ret false
+end
+func _os_response(): str:
+ret str.Clone("")
 end
 func _os_stop(): bool:
 ret false
@@ -163899,6 +164541,15 @@ dom.SetProp(options, "signal", dom.GetProp(_web_abort, "signal"))
 p := salam_js_call(_web_reader, "scan", options)
 _q := salam_js_call(p, "catch", (e: i64): _web_refused(gen, e) end)
 ret true
+end
+func _os_start_raw(_message: str): bool:
+ret false
+end
+func _os_transceive(_data: str): bool:
+ret false
+end
+func _os_response(): str:
+ret str.Clone("")
 end
 func _os_stop(): bool:
 _web_gen++
@@ -171587,23 +172238,57 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
 import gui.device
 import mem
 import str
+import sync
 extern:
 func LoadLibraryW(name: void*): void*
 func GetProcAddress(module: void*, name: str): void*
 func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
-func WideCharToMultiByte(page: u32, flags: u32, text: void*, n: i32, out: void*, size: i32, def: void*, used: void*): i32
+func WideCharToMultiByte(
+page: u32,
+flags: u32,
+text: void*,
+n: i32,
+out: void*,
+size: i32,
+def: void*,
+used: void*
+): i32
 end
 const _CLSID_VOICE := "{96749377-3391-11D2-9EE3-00C04F797396}"
 const _IID_VOICE := "{6C44DF74-72B9-4992-A1EC-EF996E0422D4}"
 const _CLSID_TOKENS := "{A910187F-0C7A-45AC-92CC-59EDAFB77B53}"
 const _IID_TOKENS := "{2D3D3845-39AF-4850-BBF9-40B49780011D}"
 const _VOICES_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+const _CLSID_RECOGNIZER := "{41B89B6B-9399-11D2-9623-00C04F8EE628}"
+const _IID_RECOGNIZER := "{C2B5F241-DAA0-4507-9E16-5A1EAA2B7A5C}"
+const _CLSID_MICROPHONE := "{CF3D2E50-53F2-11D2-960C-00C04F8EE628}"
+const _IID_UNKNOWN := "{00000000-0000-0000-C000-000000000046}"
+const _RECOGNIZERS_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Recognizers"
+const _ENDED := 34
+const _RECOGNIZED := 38
+const _GUESSED := 39
+const _STOP_MS := 5000
 mut _looked := false
 mut _voice := null as void*
 mut _say_state := 0
 mut _done := 0
 mut _lost := 0
 mut _watch := 0
+mut _com := false
+mut _engine := null as void*
+mut _context := null as void*
+mut _grammar := null as void*
+mut _hear_state := 0
+mut _stop_at := 0 as i64
+mut _texts := ""
+struct _Event:
+pub id: u16
+pub kind: u16
+pub stream: u32
+pub offset: u64
+pub wparam: usize
+pub lparam: usize
+end
 func _wide(text: str): void*:
 n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
 buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
@@ -171732,13 +172417,13 @@ end
 mem.Free(name)
 ret out
 end
-func _tokens(): Vector<void*>:
+func _tokens(registry: str): Vector<void*>:
 mut out := Vector {} as Vector<void*>
 kinds := _create(_CLSID_TOKENS, _IID_TOKENS)
 if kinds == null:
 ret out
 end
-wide := _wide(_VOICES_KEY)
+wide := _wide(registry)
 pick := _slot(kinds, 15) as extern stdcall func (void*, void*, i32) i32
 mut list := null as void*
 if pick(kinds, wide, 0 as i32) >= (0 as i32):
@@ -171767,7 +172452,7 @@ ret out
 end
 func _choose(o: Options):
 mut best := null as void*
-tokens := _tokens()
+tokens := _tokens(_VOICES_KEY)
 if o.voice.Len() > 0 or o.language.Len() > 0:
 each t in tokens:
 if best == null and o.voice.Len() > 0 and _token_id(t) == o.voice:
@@ -171775,7 +172460,9 @@ best = t
 end
 end
 each t in tokens:
-if best == null and o.language.Len() > 0 and MatchesLanguage(_token_language(t), o.language):
+if best == null and o.language.Len() > 0 and MatchesLanguage(
+_token_language(t), o.language
+):
 best = t
 end
 end
@@ -171796,7 +172483,7 @@ n := v < 1.0 ? (v - 1.0) * 20.0 : (v - 1.0) * 5.0
 ret _clamp(n, -10.0, 10.0) as int
 end
 func _follow():
-want := _say_state == 1 or _say_state == 2
+want := _say_state == 1 or _say_state == 2 or _context != null
 if want and _watch == 0:
 _watch = device.Watch(60, (): ret true end)
 else not want and _watch != 0:
@@ -171813,13 +172500,22 @@ end
 func _os_broken(): int:
 ret _lost
 end
-func _os_can_speak(): bool:
-if not _looked:
-_looked = true
+func _start_com():
+if _com:
+ret
+end
 start := _proc("ole32.dll", "CoInitializeEx")
 if start != null:
 init := start as extern stdcall func (void*, u32) i32
 _i := init(null, 2 as u32)
+_com = true
+end
+end
+func _os_can_speak(): bool:
+if not _looked:
+_looked = true
+_start_com()
+if _com:
 _voice = _create(_CLSID_VOICE, _IID_VOICE)
 end
 end
@@ -171857,7 +172553,10 @@ _r := rate(_voice, _rate(o.rate) as i32)
 volume := _slot(_voice, 30) as extern stdcall func (void*, u16) i32
 _v := volume(_voice, (o.volume * 100.0) as u16)
 pitch := _clamp((o.pitch - 1.0) * 10.0, -10.0, 10.0) as int
-if not _say("<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>", 11):
+if not _say(
+"<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>",
+11
+):
 _say_state = 4
 ret false
 end
@@ -171886,34 +172585,219 @@ if not _os_can_speak():
 ret ""
 end
 mut out := ""
-each t in _tokens():
+each t in _tokens(_VOICES_KEY):
 out += _token_id(t) + "\x1f" + _value(t, "") + "\x1f" + _token_language(t) + "\x1e"
 _release(t)
 end
 ret out
 end
 func _os_can_listen(): bool:
+_start_com()
+if not _com:
 ret false
 end
-func _os_listen_start(_language: str): bool:
+tokens := _tokens(_RECOGNIZERS_KEY)
+any := tokens.Len() > 0
+each t in tokens:
+_release(t)
+end
+ret any
+end
+func _close_listener():
+_release(_grammar)
+_release(_context)
+if _engine != null:
+state := _slot(_engine, 17) as extern stdcall func (void*, i32) i32
+_r := state(_engine, 3 as i32)
+end
+_release(_engine)
+_grammar = null
+_context = null
+_engine = null
+_follow()
+end
+func _failure(code: i32): int:
+ret code == (0x80070005 as u32 as i32) ? 3 : 4
+end
+func _set_recognizer(language: str): i32:
+mut best := null as void*
+tokens := _tokens(_RECOGNIZERS_KEY)
+each t in tokens:
+if best == null and MatchesLanguage(_token_language(t), language):
+best = t
+end
+end
+mut code := -1 as i32
+if best != null:
+pick := _slot(_engine, 7) as extern stdcall func (void*, void*) i32
+code = pick(_engine, best)
+end
+each t in tokens:
+_release(t)
+end
+ret code
+end
+func _set_microphone(): i32:
+microphone := _create(_CLSID_MICROPHONE, _IID_UNKNOWN)
+if microphone == null:
+ret -1
+end
+attach := _slot(_engine, 9) as extern stdcall func (void*, void*, i32) i32
+code := attach(_engine, microphone, 1 as i32)
+_release(microphone)
+ret code
+end
+func _open_grammar(): i32:
+cell := mem.AllocateZeroed(8 as u64)
+make := _slot(_engine, 12) as extern stdcall func (void*, void*) i32
+mut code := make(_engine, cell)
+_context = _take(cell)
+if code < (0 as i32) or _context == null:
+ret -1
+end
+notify := _slot(_context, 7) as extern stdcall func (void*) i32
+_n := notify(_context)
+flags := (1 as u64 << 30) | (1 as u64 << 33)
+mask := flags | (1 as u64 << _ENDED) | (1 as u64 << _RECOGNIZED) | (1 as u64 << _GUESSED)
+interest := _slot(_context, 10) as extern stdcall func (void*, u64, u64) i32
+code = interest(_context, mask, mask)
+if code < (0 as i32):
+ret code
+end
+place := mem.AllocateZeroed(8 as u64)
+create := _slot(_context, 14) as extern stdcall func (void*, u64, void*) i32
+code = create(_context, 1 as u64, place)
+_grammar = _take(place)
+if code < (0 as i32) or _grammar == null:
+ret -1
+end
+load := _slot(_grammar, 20) as extern stdcall func (void*, void*, i32) i32
+code = load(_grammar, null, 0 as i32)
+if code < (0 as i32):
+ret code
+end
+dictate := _slot(_grammar, 22) as extern stdcall func (void*, i32) i32
+ret dictate(_grammar, 1 as i32)
+end
+func _os_listen_start(language: str): bool:
+_s := _os_listen_cancel()
+if not _os_can_listen():
 ret false
+end
+_engine = _create(_CLSID_RECOGNIZER, _IID_RECOGNIZER)
+if _engine == null:
+_hear_state = 4
+ret false
+end
+if language.Len() > 0 and _set_recognizer(language) < (0 as i32):
+_close_listener()
+ret false
+end
+mut code := _set_microphone()
+if code >= (0 as i32):
+code = _open_grammar()
+end
+if code < (0 as i32):
+_hear_state = _failure(code)
+_close_listener()
+ret false
+end
+_hear_state = 2
+_follow()
+ret true
 end
 func _os_listen_stop(): bool:
+if _context == null or _hear_state != 2:
 ret false
+end
+_hear_state = 6
+_stop_at = sync.NowMs() + (_STOP_MS as i64)
+state := _slot(_engine, 17) as extern stdcall func (void*, i32) i32
+if state(_engine, 0 as i32) < (0 as i32):
+_hear_state = 0
+_close_listener()
+end
+ret true
 end
 func _os_listen_cancel(): bool:
-ret false
+live := _context != null
+_hear_state = 0
+if _texts.Len() > 0:
+mem.Free(_texts as void*)
+end
+_texts = ""
+_close_listener()
+ret live
 end
 func _os_listen_state(): int:
-ret 0
+ret _hear_state == 6 ? 1 : _hear_state
 end
 func _os_transcripts(): str:
-ret ""
+out := _texts
+_texts = ""
+ret out
 end
-func _os_tick(): bool:
-if _say_state != 1 and _say_state != 2:
-ret false
+func _result_text(result: void*): str:
+cell := mem.AllocateZeroed(8 as u64)
+get := _slot(result, 5) as extern stdcall func (void*, u32, u32, i32, void*, void*) i32
+_r := get(result, 0xFFFFFFFF as u32, 0xFFFFFFFF as u32, 1 as i32, cell, null)
+ret _owned_text(cell)
 end
+func _drop_payload(kind: int, payload: void*):
+if payload == null:
+ret
+end
+if kind == 1 or kind == 2:
+_release(payload)
+else kind == 3 or kind == 4:
+p := _proc("ole32.dll", "CoTaskMemFree")
+if p != null:
+f := p as extern stdcall func (void*)
+f(payload)
+end
+end
+end
+func _hear():
+wait := _slot(_context, 8) as extern stdcall func (void*, u32) i32
+_w := wait(_context, 0 as u32)
+next := _slot(_context, 11) as extern stdcall func (void*, u32, void*, void*) i32
+raw := mem.AllocateZeroed(64 as u64)
+fetched := mem.AllocateZeroed(4 as u64)
+mut ended := false
+mut code := 0 as i32
+until true:
+_r := next(_context, 1 as u32, raw, fetched)
+if (fetched as u32*)[0] == (0 as u32):
+break
+end
+event := raw as _Event*
+id := event.id as int
+payload := event.lparam as void*
+if (id == _RECOGNIZED or id == _GUESSED) and payload != null:
+text := _result_text(payload)
+if text.Len() > 0:
+piece := (id == _RECOGNIZED ? "1" : "0") + text + "\x1e"
+old := _texts
+_texts = old + piece
+if old.Len() > 0:
+mem.Free(old as void*)
+end
+end
+else id == _ENDED:
+ended = true
+code = event.lparam as i32
+end
+_drop_payload(event.kind as int, payload)
+(fetched as u32*)[0] = 0 as u32
+end
+mem.Free(fetched)
+mem.Free(raw)
+if ended or (_hear_state == 6 and sync.NowMs() >= _stop_at):
+_hear_state = ended and code < (0 as i32) ? _failure(code) : 0
+_close_listener()
+end
+end
+func _follow_voice():
 done := _slot(_voice, 32) as extern stdcall func (void*, u32) i32
 if done(_voice, 0 as u32) == (0 as i32):
 _say_state = 0
@@ -171922,169 +172806,18 @@ _follow()
 else:
 _say_state = 2
 end
-ret true
 end
+func _os_tick(): bool:
+mut busy := false
+if _say_state == 1 or _say_state == 2:
+_follow_voice()
+busy = true
 end
-package system
-if SALAM_OS_ANDROID and not defined(SALAM_JS):
-import conv
-import gui.device
-import mem
-import str
-import time
+if _context != null:
+_hear()
+busy = true
 end
-if SALAM_OS_ANDROID and not defined(SALAM_JS):
-extern:
-func salam_host_system_read(): str
-end
-mut _droid_text := ""
-mut _droid_flags := 0
-mut _droid_watch := 0
-mut _droid_next := 0 as i64
-mut _droid_skew := 0 as i64
-mut _droid_timed := false
-func _droid_field(key: str): str:
-lines := _droid_text.Split("\n")
-mut out := ""
-mut found := false
-each line in lines:
-if not found and line.StartsWith(key):
-found = true
-out = line.Substr(2, line.Len() - 2)
-end
-end
-lines.FreeAll()
-ret found ? out : str.Clone("")
-end
-func _droid_number(key: str, fallback: int): int:
-text := _droid_field(key)
-out := conv.AtoiOr(text, fallback)
-mem.Free(text as void*)
-ret out
-end
-func _droid_read():
-fresh := str.Clone(salam_host_system_read())
-if fresh.Len() == 0:
-mem.Free(fresh as void*)
-ret
-end
-_done := _swap(_droid_text, fresh)
-boot := _droid_field("c=")
-skew := conv.ParseIntOr(boot, -1)
-mem.Free(boot as void*)
-if skew < (0 as i64):
-ret
-end
-if _droid_timed and (skew - _droid_skew > 5000 or _droid_skew - skew > 5000):
-_droid_flags |= _CLOCK
-end
-_droid_skew = skew
-_droid_timed = true
-end
-func _droid_pump():
-now := time.MonoMillis()
-if now < _droid_next:
-ret
-end
-_droid_next = now + (2000 as i64)
-_droid_read()
-_droid_flags |= _POWER | _THERMAL | _DISPLAYS | _LOCK | _MEMORY | _NETWORK | _LOCALE | _ZONE
-end
-func _os_supported(): bool:
-ret true
-end
-func _os_reports(topic: Topic): bool:
-ret match topic:
-Topic.Power: _os_power().source != PowerSource.Unknown end
-Topic.Thermal: _os_thermal() != ThermalState.Unknown end
-Topic.Displays: true end
-Topic.Lock: _os_lock() >= 0 end
-Topic.Memory: _os_memory() != MemoryPressure.Unknown end
-Topic.Network: _os_network() >= 0 end
-Topic.Locale: true end
-Topic.TimeZone: true end
-Topic.Clock: _droid_timed end
-else: false end
-end
-end
-func _os_start(): bool:
-_droid_flags = 0
-_droid_timed = false
-_droid_next = time.MonoMillis() + (2000 as i64)
-_droid_read()
-_droid_watch = device.Watch(
-2000, ():
-_droid_pump()
-ret _droid_flags != 0
-end
-)
-ret true
-end
-func _os_stop():
-device.Unwatch(_droid_watch)
-_droid_watch = 0
-end
-func _os_poll(): int:
-_droid_pump()
-flags := _droid_flags
-_droid_flags = 0
-ret flags
-end
-func _os_power(): Power:
-mut p := Power {}
-text := _droid_field("p=")
-f := text.Split(",")
-if f.Len() == 4:
-source := conv.AtoiOr(f[0], 0)
-if source == 1:
-p.source = PowerSource.Mains
-else source == 2:
-p.source = PowerSource.Battery
-end
-p.percent = conv.AtoiOr(f[1], -1)
-p.charging = f[2] == "1"
-p.saver = f[3] == "1"
-end
-f.FreeAll()
-mem.Free(text as void*)
-ret p
-end
-func _os_thermal(): ThermalState:
-level := _droid_number("t=", -1)
-ret match level:
-0: ThermalState.Nominal end
-1, 2: ThermalState.Fair end
-3: ThermalState.Serious end
-else: level > 3 ? ThermalState.Critical : ThermalState.Unknown end
-end
-end
-func _os_displays(): str:
-ret _droid_field("d=")
-end
-func _os_drives(): str:
-ret str.Clone("")
-end
-func _os_lid(): int:
-ret -1
-end
-func _os_lock(): int:
-ret _droid_number("k=", -1)
-end
-func _os_seat(): int:
-ret -1
-end
-func _os_memory(): MemoryPressure:
-level := _droid_number("m=", 0)
-ret level >= 1 and level <= 3 ? level as MemoryPressure : MemoryPressure.Unknown
-end
-func _os_network(): int:
-ret _droid_number("n=", -1)
-end
-func _os_locale(): str:
-ret _droid_field("l=")
-end
-func _os_zone(): str:
-ret _droid_field("z=")
+ret busy
 end
 end
 package system
@@ -172884,10 +173617,172 @@ ret os.RealPath("/etc/localtime")
 end
 end
 package system
-if not defined(SALAM_JS) and not SALAM_OS_ANDROID and (not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC or defined(SALAM_OS_IOS)):
+if (SALAM_OS_ANDROID or defined(SALAM_OS_IOS)) and not defined(SALAM_JS):
+import conv
+import gui.device
+import mem
+import str
+import time
+end
+if (SALAM_OS_ANDROID or defined(SALAM_OS_IOS)) and not defined(SALAM_JS):
+extern:
+func salam_host_system_read(): str
+end
+mut _droid_text := ""
+mut _droid_flags := 0
+mut _droid_watch := 0
+mut _droid_next := 0 as i64
+mut _droid_skew := 0 as i64
+mut _droid_timed := false
+func _droid_field(key: str): str:
+lines := _droid_text.Split("\n")
+mut out := ""
+mut found := false
+each line in lines:
+if not found and line.StartsWith(key):
+found = true
+out = line.Substr(2, line.Len() - 2)
+end
+end
+lines.FreeAll()
+ret found ? out : str.Clone("")
+end
+func _droid_number(key: str, fallback: int): int:
+text := _droid_field(key)
+out := conv.AtoiOr(text, fallback)
+mem.Free(text as void*)
+ret out
+end
+func _droid_read():
+fresh := str.Clone(salam_host_system_read())
+if fresh.Len() == 0:
+mem.Free(fresh as void*)
+ret
+end
+_done := _swap(_droid_text, fresh)
+boot := _droid_field("c=")
+skew := conv.ParseIntOr(boot, -1)
+mem.Free(boot as void*)
+if skew < (0 as i64):
+ret
+end
+if _droid_timed and (skew - _droid_skew > 5000 or _droid_skew - skew > 5000):
+_droid_flags |= _CLOCK
+end
+_droid_skew = skew
+_droid_timed = true
+end
+func _droid_pump():
+now := time.MonoMillis()
+if now < _droid_next:
+ret
+end
+_droid_next = now + (2000 as i64)
+_droid_read()
+_droid_flags |= _POWER | _THERMAL | _DISPLAYS | _LOCK | _MEMORY | _NETWORK | _LOCALE | _ZONE
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_reports(topic: Topic): bool:
+ret match topic:
+Topic.Power: _os_power().source != PowerSource.Unknown end
+Topic.Thermal: _os_thermal() != ThermalState.Unknown end
+Topic.Displays: true end
+Topic.Lock: _os_lock() >= 0 end
+Topic.Memory: _os_memory() != MemoryPressure.Unknown end
+Topic.Network: _os_network() >= 0 end
+Topic.Locale: true end
+Topic.TimeZone: true end
+Topic.Clock: _droid_timed end
+else: false end
+end
+end
+func _os_start(): bool:
+_droid_flags = 0
+_droid_timed = false
+_droid_next = time.MonoMillis() + (2000 as i64)
+_droid_read()
+_droid_watch = device.Watch(
+2000, ():
+_droid_pump()
+ret _droid_flags != 0
+end
+)
+ret true
+end
+func _os_stop():
+device.Unwatch(_droid_watch)
+_droid_watch = 0
+end
+func _os_poll(): int:
+_droid_pump()
+flags := _droid_flags
+_droid_flags = 0
+ret flags
+end
+func _os_power(): Power:
+mut p := Power {}
+text := _droid_field("p=")
+f := text.Split(",")
+if f.Len() == 4:
+source := conv.AtoiOr(f[0], 0)
+if source == 1:
+p.source = PowerSource.Mains
+else source == 2:
+p.source = PowerSource.Battery
+end
+p.percent = conv.AtoiOr(f[1], -1)
+p.charging = f[2] == "1"
+p.saver = f[3] == "1"
+end
+f.FreeAll()
+mem.Free(text as void*)
+ret p
+end
+func _os_thermal(): ThermalState:
+level := _droid_number("t=", -1)
+ret match level:
+0: ThermalState.Nominal end
+1, 2: ThermalState.Fair end
+3: ThermalState.Serious end
+else: level > 3 ? ThermalState.Critical : ThermalState.Unknown end
+end
+end
+func _os_displays(): str:
+ret _droid_field("d=")
+end
+func _os_drives(): str:
+ret str.Clone("")
+end
+func _os_lid(): int:
+ret -1
+end
+func _os_lock(): int:
+ret _droid_number("k=", -1)
+end
+func _os_seat(): int:
+ret -1
+end
+func _os_memory(): MemoryPressure:
+level := _droid_number("m=", 0)
+ret level >= 1 and level <= 3 ? level as MemoryPressure : MemoryPressure.Unknown
+end
+func _os_network(): int:
+ret _droid_number("n=", -1)
+end
+func _os_locale(): str:
+ret _droid_field("l=")
+end
+func _os_zone(): str:
+ret _droid_field("z=")
+end
+end
+package system
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC:
 import str
 end
-if not defined(SALAM_JS) and not SALAM_OS_ANDROID and (not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC or defined(SALAM_OS_IOS)):
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC:
 func _os_supported(): bool:
 ret false
 end
@@ -174630,6 +175525,14 @@ pub upload: bool = false
 pub method: str = ""
 pub headers: str = ""
 end
+func _os_listen(): bool:
+ret false
+end
+func _os_file(path: str): str:
+dir := device.DataDir()
+defer mem.Free(dir as void*)
+ret dir + "/" + path
+end
 func _os_supported(): bool:
 ret true
 end
@@ -175081,6 +175984,14 @@ func salam_host_transfer_forget(id: str): int
 func salam_host_transfer_get(id: str): str
 func salam_host_transfer_list(): str
 end
+func _os_listen(): bool:
+ret false
+end
+func _os_file(path: str): str:
+dir := device.DataDir()
+defer mem.Free(dir as void*)
+ret dir + "/" + path
+end
 func _os_supported(): bool:
 ret salam_host_transfer_supported() != 0
 end
@@ -175113,7 +176024,15 @@ ret str.Clone(salam_host_transfer_list())
 end
 end
 package transfer
-if defined(SALAM_JS) or (not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_WINDOWS)):
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_WINDOWS):
+func _os_listen(): bool:
+ret false
+end
+func _os_file(path: str): str:
+dir := device.DataDir()
+defer mem.Free(dir as void*)
+ret dir + "/" + path
+end
 func _os_supported(): bool:
 ret false
 end
@@ -175251,9 +176170,7 @@ pub func File(): str:
 if this.path.Len() == 0:
 ret str.Clone("")
 end
-dir := device.DataDir()
-defer mem.Free(dir as void*)
-ret dir + "/" + this.path
+ret _os_file(this.path)
 end
 end
 func _state_of(code: int): State:
@@ -175277,6 +176194,7 @@ func _listen():
 if not _listening:
 _listening = true
 device.Listen((): _changed() end)
+_l := _os_listen()
 end
 end
 func _plain(c: int): bool:
@@ -175564,6 +176482,108 @@ pub func OnChange(hook: func ()):
 _change_hook = hook
 _change_set = true
 _listen()
+end
+package transfer
+if defined(SALAM_JS):
+import str
+extern:
+func salam_js_window(): i64
+func salam_js_get_prop(obj: i64, name: str): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_to_str(value: i64): str
+func salam_js_to_bool(value: i64): bool
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+func salam_js_set_prop(obj: i64, name: str, ...)
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_global(name: str): i64
+func salam_fs_load(path: str): int
+func salam_fs_byte(index: int): int
+end
+mut _web_heard := false
+func _web_moves(): i64:
+app := salam_js_get_prop(salam_js_window(), "__salam_pwa")
+if salam_js_is_nullish(app):
+ret app
+end
+ret salam_js_get_prop(app, "transfers")
+end
+func _web_changed():
+_changed()
+win := salam_js_window()
+if not salam_js_is_nullish(salam_js_get_prop(win, "__salam_invalidate")):
+_r := salam_js_call(win, "__salam_invalidate")
+end
+end
+func _os_listen(): bool:
+if not _web_heard:
+_web_heard = true
+_r := salam_js_call(salam_js_window(), "addEventListener", "salam-transfer", (_e: i64): _web_changed() end)
+end
+ret _web_heard
+end
+func _os_supported(): bool:
+ret not salam_js_is_nullish(_web_moves())
+end
+func _os_can_pause(): bool:
+ret false
+end
+func _os_file(path: str): str:
+if not _os_supported():
+ret str.Clone("")
+end
+ret salam_js_to_str(salam_js_call(_web_moves(), "file", path))
+end
+func _os_download(url: str, path: str, headers: str, title: str, wifi: bool, charging: bool): str:
+if wifi or charging:
+ret str.Clone("")
+end
+ret salam_js_to_str(salam_js_call(_web_moves(), "download", url, path, headers, title))
+end
+func _web_body(path: str): i64:
+dir := device.DataDir()
+defer mem.Free(dir as void*)
+n := salam_fs_load(dir + "/" + path)
+if n < 0:
+ret salam_js_global("undefined")
+end
+bytes := salam_js_new(salam_js_global("Uint8Array"), n)
+repeat n in i:
+_r := salam_js_call(bytes, "fill", salam_fs_byte(i), i, i + 1)
+end
+parts := salam_js_array0()
+_p := salam_js_call(parts, "push", bytes)
+ret salam_js_new(salam_js_global("Blob"), parts)
+end
+func _os_upload(path: str, url: str, headers: str, title: str, method: str, wifi: bool, charging: bool): str:
+if wifi or charging:
+ret str.Clone("")
+end
+body := _web_body(path)
+if salam_js_is_nullish(body):
+ret str.Clone("")
+end
+ret salam_js_to_str(salam_js_call(_web_moves(), "upload", url, path, headers, title, method, body))
+end
+func _os_pause(_id: str): bool:
+ret false
+end
+func _os_resume(_id: str): bool:
+ret false
+end
+func _os_cancel(id: str): bool:
+ret salam_js_to_bool(salam_js_call(_web_moves(), "cancel", id))
+end
+func _os_forget(id: str): bool:
+ret salam_js_to_bool(salam_js_call(_web_moves(), "forget", id))
+end
+func _os_get(id: str): str:
+ret salam_js_to_str(salam_js_call(_web_moves(), "get", id))
+end
+func _os_list(): str:
+ret salam_js_to_str(salam_js_call(_web_moves(), "list"))
+end
 end
 package upload
 if not defined(SALAM_JS):
@@ -233188,6 +234208,12 @@ ret str.Clone("")
 end
 ret "&accept-language=" + encoding.URLEncode(server.language)
 end
+func _system_answer(answer: str): Vector<Place> throw:
+if answer.StartsWith("!"):
+throw "geocode: " + answer.Substr(1, answer.Len() - 1)
+end
+ret try ParseSearch(answer)
+end
 @en "SearchURL"
 @fa "نشانی جستجو"
 pub func SearchURL(server: Server, query: str, limit: int): str:
@@ -233248,6 +234274,30 @@ body := try _fetch(server, url)
 defer mem.Free(body as void*)
 ret try ParseReverse(body)
 end
+@en "HasSystemGeocoder"
+@fa "جستجوگر سامانه دارد"
+pub func HasSystemGeocoder(): bool:
+ret _system_available()
+end
+@en "SystemSearch"
+@fa "جستجوی سامانه"
+pub func SystemSearch(query: str, limit: int, language: str = ""): Vector<Place> throw:
+count := limit < 1 ? 1 : (limit > 40 ? 40 : limit)
+answer := _system_search(query, count, language)
+defer mem.Free(answer as void*)
+ret try _system_answer(answer)
+end
+@en "SystemReverse"
+@fa "جستجوی وارون سامانه"
+pub func SystemReverse(latitude: f64, longitude: f64, language: str = ""): Place throw:
+answer := _system_reverse(latitude, longitude, language)
+defer mem.Free(answer as void*)
+places := try _system_answer(answer)
+if places.Len() == 0:
+throw "geocode: there is no place in the answer"
+end
+ret places.Get(0)
+end
 package geocode
 if not defined(SALAM_JS):
 import net.http
@@ -233300,8 +234350,39 @@ ret body
 end
 end
 package geocode
+import str
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_geocode_available(): int
+func salam_host_geocode(query: str, limit: int, language: str): str
+func salam_host_geocode_reverse(latitude: f64, longitude: f64, language: str): str
+end
+func _system_available(): bool:
+ret salam_host_geocode_available() != 0
+end
+func _system_search(query: str, limit: int, language: str): str:
+ret str.Clone(salam_host_geocode(query, limit, language))
+end
+func _system_reverse(latitude: f64, longitude: f64, language: str): str:
+ret str.Clone(salam_host_geocode_reverse(latitude, longitude, language))
+end
+end
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS):
+func _system_available(): bool:
+ret false
+end
+func _system_search(_query: str, _limit: int, _language: str): str:
+ret str.Clone("!this system has no geocoder of its own, use Search")
+end
+func _system_reverse(_latitude: f64, _longitude: f64, _language: str): str:
+ret str.Clone("!this system has no geocoder of its own, use Search")
+end
+end
+package geocode
 if defined(SALAM_JS):
-func _pace(_wait: int): end
+func _pace(_wait: int): bool:
+ret false
+end
 func _fetch(_server: Server, _url: str): str throw:
 throw "geocode: in a web build fetch SearchURL with web.browser and call ParseSearch"
 end

@@ -1249,8 +1249,11 @@ A string literal was never allocated, so freeing it crashes. E378 reports a
 free whose value is certainly a literal: the literal itself, a variable that
 only ever holds literals, a literal passed to a function that always frees that
 parameter, or `FreeAll()` on a local list or map that still holds a literal. A
-`Free()` before it, a `Put()` that may replace the value, or a push in the other
-arm of the same branch keeps it quiet. W378 reports freeing a value that may be
+`Free()` that runs before it, a `Put()` that may replace the value first, or a
+push in an arm that cannot reach it keeps it quiet. A deferred call counts where
+its block exits, a `switch` arm that falls through reaches the next one, and a
+literal pushed late in a loop body is reported when the next round frees it,
+unless the loop is left, the container is reset, or it is declared inside. W378 reports freeing a value that may be
 a literal: the result of a function with a `ret "..."` path (also through an
 immutable local), or a ternary with a literal in one arm, whether it is freed
 directly or by a function that always frees its parameter. An empty literal

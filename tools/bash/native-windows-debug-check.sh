@@ -188,15 +188,15 @@ for triple in x86_64-w64-windows-gnu i686-w64-windows-gnu; do
                 continue
             fi
             if [ -n "$symbolizer" ]; then
-                mkdir -p "$d/nd"
-                llvm-objcopy --strip-debug "$d/dbg.exe" "$d/nd/dbg.exe" && cp "$d/dbg.pdb" "$d/nd/dbg.pdb"
+                mkdir -p "$d/stripped"
+                llvm-objcopy --strip-debug "$d/dbg.exe" "$d/stripped/dbg.exe" && cp "$d/dbg.pdb" "$d/stripped/dbg.pdb"
                 at=$("$pdbutil" dump -symbols "$d/dbg.pdb" | grep -A1 'PROC32 .*`walk`' | sed -n 's/.*addr = 0001:\([0-9]*\).*/\1/p' | head -1)
                 text=$(llvm-readobj --sections "$d/dbg.exe" | grep -A3 'Name: .text ' | sed -n 's/.*VirtualAddress: \(0x[0-9A-F]*\).*/\1/p')
                 if [ -z "$at" ] || [ -z "$text" ]; then
                     bad "$tag (no S_GPROC32/S_LPROC32 for walk in the PDB)"
                     continue
                 fi
-                got=$("$symbolizer" --obj="$d/nd/dbg.exe" --relative-address $((text + at + 1)) 2>/dev/null | tr '\n' ' ')
+                got=$("$symbolizer" --obj="$d/stripped/dbg.exe" --relative-address $((text + at + 1)) 2>/dev/null | tr '\n' ' ')
                 case "$got" in
                 walk*wd.salam:1[2-9]*) ;;
                 *)

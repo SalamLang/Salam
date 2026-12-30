@@ -182,6 +182,8 @@ check("the new password signs in", (await signIn("brand-new-password")).res.stat
 const pwProfile = await api("GET", `/admin/users/${pwId}/profile`, admin);
 check("the profile records who set the password", pwProfile.json.has_password === true && pwProfile.json.password_set_by > 0 && pwProfile.json.password_set_at > 0, pwProfile.json);
 const adminId = (await api("GET", "/me", admin)).json.user.id;
+const padded = await api("PUT", `/admin/users/0${pwId}/password`, admin, { password: "padded-id-password" });
+check("a padded id still reaches the same account", padded.res.status === 200 && (await signIn("padded-id-password")).res.status === 200, padded.json);
 const own = await api("PUT", `/admin/users/${adminId}/password`, admin, { password: "password-123" });
 check("an admin changes their own password and stays signed in", own.res.status === 200 && (await api("GET", "/me", admin)).res.status === 200, own.json);
 

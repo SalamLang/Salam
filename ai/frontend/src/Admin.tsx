@@ -427,6 +427,7 @@ function TopList({ title, items, ltr }: { title: string; items: { name: string; 
 
 function Users({ picked, notify, onNavigate }: { picked: Picked; notify: (msg: string, ok?: boolean) => void; onNavigate: (path: string) => void }) {
   const [target, setTarget] = useState<PasswordTarget | null>(null);
+  const [saved, setSaved] = useState(0);
   const [q, setQ] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
@@ -459,7 +460,7 @@ function Users({ picked, notify, onNavigate }: { picked: Picked; notify: (msg: s
     return () => {
       live = false;
     };
-  }, [query, offset]);
+  }, [query, offset, saved]);
 
   const total = data?.total ?? 0;
   const from = total === 0 ? 0 : offset + 1;
@@ -589,7 +590,7 @@ function Users({ picked, notify, onNavigate }: { picked: Picked; notify: (msg: s
           </button>
         </div>
       </div>
-      {target && <PasswordDialog user={target} notify={notify} onClose={() => setTarget(null)} />}
+      {target && <PasswordDialog user={target} notify={notify} onClose={() => setTarget(null)} onSaved={() => setSaved((n) => n + 1)} />}
     </section>
   );
 }

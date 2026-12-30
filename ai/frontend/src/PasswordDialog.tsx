@@ -119,7 +119,7 @@ export function PasswordDialog({ user, notify, onClose, onSaved }: Props) {
           <label className="field">
             <span>{t("گذرواژه‌ی تازه (دست‌کم ۸ نویسه)", "New password (at least 8 characters)")}</span>
             <div className="password">
-              <input ref={input} type={show ? "text" : "password"} dir="ltr" value={password} maxLength={100} autoComplete="new-password" onChange={(e) => change(e.target.value)} />
+              <input ref={input} type={show ? "text" : "password"} dir="ltr" value={password} maxLength={100} disabled={busy} autoComplete="new-password" onChange={(e) => change(e.target.value)} />
               <button type="button" className="icon-button" onClick={() => setShow((s) => !s)} aria-label={show ? t("پنهان کردن گذرواژه", "Hide password") : t("نمایش گذرواژه", "Show password")}>
                 {show ? <IconEyeOff width={18} height={18} /> : <IconEye width={18} height={18} />}
               </button>
@@ -129,6 +129,7 @@ export function PasswordDialog({ user, notify, onClose, onSaved }: Props) {
             <button
               type="button"
               className="button small"
+              disabled={busy}
               onClick={() => {
                 change(generate());
                 setShow(true);
@@ -136,12 +137,12 @@ export function PasswordDialog({ user, notify, onClose, onSaved }: Props) {
             >
               {t("ساخت گذرواژه‌ی تصادفی", "Generate")}
             </button>
-            <button type="button" className="button small ghost" onClick={copy} disabled={!password}>
+            <button type="button" className="button small ghost" onClick={copy} disabled={busy || !password}>
               {copied ? <IconCheck width={15} height={15} /> : <IconCopy width={15} height={15} />}
               {copied ? t("کپی شد", "Copied") : t("کپی", "Copy")}
             </button>
           </div>
-          <Checkbox checked={signOut} onChange={setSignOut} label={t("خروج از همه‌ی دستگاه‌ها", "Sign out of all devices")} hint={t("کلیدهای API و برنامه‌های متصل دست نمی‌خورند.", "API keys and connected apps are not affected.")} />
+          <Checkbox disabled={busy} checked={signOut} onChange={setSignOut} label={t("خروج از همه‌ی دستگاه‌ها", "Sign out of all devices")} hint={t("کلیدهای API و برنامه‌های متصل دست نمی‌خورند.", "API keys and connected apps are not affected.")} />
         </div>
         <div className="confirm-actions">
           <button type="button" className="button ghost" onClick={onClose} disabled={busy}>

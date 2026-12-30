@@ -405,24 +405,23 @@ end
 
 // The line of a literal that the call 'push' leaves in the container, or 0.
 // A map keeps a key for good, but a later 'Put' can replace its value.
-func ol_kept_line(a &: at.Ast, push: int, pushes &: Vector<int>, is_map: bool): u64:
+func ol_kept_line(
+    a &: at.Ast, push: int, pushes &: Vector<int>, is_map: bool, repl &: Vector<int>
+): u64:
     repeat at.ChildCount(a, push) in i:
         arg := at.Child(a, push, i)
         if not ol_literal(a, arg):
             continue
         end
-        mut replaced := false
         if is_map and i == 1:
             each p in pushes:
-                if p != push and at.ChildCount(a, p) == 2 and at.At(a, p).begin_line >= at.At(a, push).begin_line and
-                    not ol_literal(a, at.Child(a, p, 1)) and not ol_other_key(a, push, p):
-                    replaced = true
+                if p != push and at.ChildCount(a, p) == 2 and not ol_literal(a, at.Child(a, p, 1)) and
+                    not ol_other_key(a, push, p):
+                    repl.Push(p)
                 end
             end
         end
-        if not replaced:
-            ret ol_lit_line(a, ol_strip(a, arg))
-        end
+        ret ol_lit_line(a, ol_strip(a, arg))
     end
     ret 0
 end
@@ -435,6 +434,15 @@ func ol_inside(pm &: SuParents, outer: int, inner: int): bool:
     ret cur != 0
 end
 
+func ol_case_index(a &: at.Ast, pm &: SuParents, sw: int, nid: int): int:
+    repeat at.ChildCount(a, sw) in i:
+        if ol_inside(pm, at.Child(a, sw, i), nid):
+            ret i
+        end
+    end
+    ret -1
+end
+
 // Whether the two calls sit in different arms of one branch.
 func ol_apart(a &: at.Ast, pm &: SuParents, x: int, y: int): bool:
     mut cur := x
@@ -445,30 +453,146 @@ func ol_apart(a &: at.Ast, pm &: SuParents, x: int, y: int): bool:
         ret false
     end
     k := at.KindOf(a, cur)
-    ret k == at.AST_IF or k == at.AST_SWITCH or k == at.AST_MATCH
+    if k != at.AST_SWITCH:
+        ret k == at.AST_IF or k == at.AST_MATCH
+    end
+    mut i := ol_case_index(a, pm, cur, x)
+    j := ol_case_index(a, pm, cur, y)
+    if i < 0 or j < 0:
+        ret false
+    end
+    if i > j:
+        ret true
+    end
+    until i < j:
+        if not at.At(a, at.Child(a, cur, i)).value_bool:
+            ret true
+        end
+        i++
+    end
+    ret false
 end
 
-func ol_reaches(a &: at.Ast, pm &: SuParents, push: int, free: int, resets &: Vector<int>): bool:
-    first := at.At(a, push).begin_line
-    last := at.At(a, free).begin_line
-    mut later := last >= first
-    mut cur := free
-    until cur != 0:
-        if at.KindOf(a, cur) == at.AST_DEFER and ol_inside(pm, su_parent(pm, cur), push):
-            later = true
+func ol_defer_of(a &: at.Ast, pm &: SuParents, nid: int): int:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) != at.AST_DEFER:
+        cur = su_parent(pm, cur)
+    end
+    ret cur
+end
+
+func ol_before(a &: at.Ast, pm &: SuParents, x: int, y: int): bool:
+    dx := ol_defer_of(a, pm, x)
+    dy := ol_defer_of(a, pm, y)
+    if dx == dy:
+        ret at.At(a, x).begin_line <= at.At(a, y).begin_line
+    end
+    if dx == 0:
+        ret ol_inside(pm, su_parent(pm, dy), x) or at.At(a, x).begin_line <= at.At(a, dy).begin_line
+    end
+    blkx := su_parent(pm, dx)
+    if dy == 0:
+        ret not ol_inside(pm, blkx, y) and at.At(a, y).begin_line > at.At(a, dx).begin_line
+    end
+    blky := su_parent(pm, dy)
+    if blkx == blky:
+        ret at.At(a, dx).begin_line >= at.At(a, dy).begin_line
+    end
+    if ol_inside(pm, blky, blkx):
+        ret true
+    end
+    ret not ol_inside(pm, blkx, blky) and at.At(a, dx).begin_line <= at.At(a, dy).begin_line
+end
+
+func ol_is_loop(k: int): bool:
+    ret k == at.AST_UNTIL or k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_EACH
+end
+
+func ol_break_depth(a &: at.Ast, pm &: SuParents, blk: int, lp: int): int:
+    mut cur := blk
+    mut n := 1
+    until cur != 0 and cur != lp:
+        k := at.KindOf(a, cur)
+        if ol_is_loop(k) or k == at.AST_SWITCH:
+            n++
         end
         cur = su_parent(pm, cur)
     end
-    if not later or ol_apart(a, pm, push, free):
-        ret false
+    ret n
+end
+
+func ol_leaves(a &: at.Ast, pm &: SuParents, nid: int, lp: int): bool:
+    mut cur := nid
+    until cur != 0 and cur != lp:
+        blk := su_parent(pm, cur)
+        if blk != 0 and at.KindOf(a, blk) == at.AST_BLOCK:
+            mut after := false
+            repeat at.ChildCount(a, blk) in i:
+                st := at.Child(a, blk, i)
+                if after:
+                    k := at.KindOf(a, st)
+                    if k == at.AST_RETURN or k == at.AST_THROW or
+                        (k == at.AST_BREAK and at.BreakLevels(a, st) >= ol_break_depth(a, pm, blk, lp)):
+                        ret true
+                    end
+                end
+                after = after or st == cur
+            end
+        end
+        cur = blk
     end
-    each r in resets:
-        line := at.At(a, r).begin_line
-        if line >= first and line <= last:
-            ret false
+    ret false
+end
+
+func ol_cleared_around(a &: at.Ast, pm &: SuParents, push: int, free: int, lp: int, ops &: Vector<int>): bool:
+    each r in ops:
+        if r != free and ol_inside(pm, lp, r) and (ol_before(a, pm, push, r) or ol_before(a, pm, r, free)):
+            ret true
         end
     end
-    ret true
+    ret false
+end
+
+func ol_reaches(
+    a &: at.Ast,
+    pm &: SuParents,
+    decl: int,
+    push: int,
+    free: int,
+    resets &: Vector<int>,
+    repl &: Vector<int>,
+    all &: Vector<int>
+): bool:
+    if ol_apart(a, pm, push, free):
+        ret false
+    end
+    if ol_before(a, pm, push, free):
+        each r in resets:
+            if ol_before(a, pm, push, r) and ol_before(a, pm, r, free):
+                ret false
+            end
+        end
+        each p in repl:
+            if ol_before(a, pm, push, p) and ol_before(a, pm, p, free):
+                ret false
+            end
+        end
+        ret true
+    end
+    if ol_defer_of(a, pm, push) != 0:
+        ret false
+    end
+    mut lp := su_parent(pm, free)
+    until lp != 0:
+        if ol_is_loop(at.KindOf(a, lp)) and ol_inside(pm, lp, push) and not ol_inside(pm, lp, decl) and
+            not ol_leaves(a, pm, push, lp) and not ol_cleared_around(a, pm, push, free, lp, resets) and
+            not ol_cleared_around(a, pm, push, free, lp, repl) and
+            not ol_cleared_around(a, pm, push, free, lp, all):
+            ret true
+        end
+        lp = su_parent(pm, lp)
+    end
+    ret false
 end
 
 func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
@@ -518,8 +642,11 @@ func ol_container(s &: Sema, a &: at.Ast, fnid: int, decl: int):
         is_map := ow_is_map(ts)
         each c in all:
             each p in pushes:
-                line := ol_kept_line(a, p, pushes, is_map)
-                if not bad and line != (0 as u64) and ol_reaches(a, pm, p, c, resets):
+                mut repl := Vector {} as Vector<int>
+                line := ol_kept_line(a, p, pushes, is_map, repl)
+                hit := not bad and line != (0 as u64) and ol_reaches(a, pm, decl, p, c, resets, repl, all)
+                repl.Free()
+                if hit:
                     ol_report(s, a, c, OL_LIT, line, "")
                     break
                 end

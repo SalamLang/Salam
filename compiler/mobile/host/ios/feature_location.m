@@ -191,6 +191,25 @@ int salam_host_location_unwatch(void)
     return was;
 }
 
+int salam_host_location_background(int on, const char *notice)
+{
+    (void)notice;
+    /* Without the background mode in Info.plist CoreLocation raises an exception. */
+    NSArray *modes = [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIBackgroundModes"];
+    if (![modes containsObject:@"location"]) {
+        return 0;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CLLocationManager *m = [location_object() lm];
+        m.allowsBackgroundLocationUpdates = on != 0;
+        m.showsBackgroundLocationIndicator = on != 0;
+        if (on && location_status(m) == kCLAuthorizationStatusAuthorizedWhenInUse) {
+            [m requestAlwaysAuthorization];
+        }
+    });
+    return 1;
+}
+
 int salam_host_location_fix_get(double *out)
 {
     pthread_mutex_lock(&location_mu);

@@ -302,13 +302,74 @@ const types = {
   );
   ok((await p.inputValue("#code")) === "first", "file text is kept");
 
+  await p.click("#tab-add");
+  await p.keyboard.type("held");
+  await p.$eval("#newfile", (e) => e.dispatchEvent(new FocusEvent("blur")));
+  ok(
+    (await p.inputValue("#newfile")) === "held.salam" &&
+      (await names()) === "main.salam,one.salam,two.salam",
+    "a blur while the box still has focus keeps it open",
+  );
+  await p.fill("#newfile", "نام_بسیار_بلند_برای_یک_فایل_که_جا_نمی_شود");
+  ok(
+    /a-z/.test(await p.textContent("#tabmsg")),
+    "a long name in other letters is told about the letters",
+  );
+  await p.press("#newfile", "Escape");
+
+  const long = "a_really_long_file_name_for_tests";
+  await p.click("#tab-add");
+  await p.fill("#newfile", long);
+  await p.press("#newfile", "Enter");
+  const box = await p.$eval("#tabs .tab-wrap.on", (w) => {
+    const r = w.getBoundingClientRect();
+    const x = w.querySelector(".tab-x").getBoundingClientRect();
+    const t = w.querySelector(".tab");
+    return {
+      height: r.height,
+      inside: x.left >= r.left && x.right <= r.right,
+      cut: t.scrollWidth > t.clientWidth,
+      display: getComputedStyle(t).display,
+    };
+  });
+  ok(
+    box.height < 46 && box.inside && box.cut && box.display === "block",
+    "a long name is cut short on one line: " + JSON.stringify(box),
+  );
+  await p.click("#tabs .tab-wrap.on .tab-ren");
+  ok(
+    (await p.$eval("#newfile", (e) => e.getBoundingClientRect().width)) > 200,
+    "renaming a long name has room",
+  );
+  await p.press("#newfile", "Escape");
+  for (const n of ["three", "four", "five", "six"]) {
+    await p.click("#tab-add");
+    await p.fill("#newfile", n);
+    await p.press("#newfile", "Enter");
+  }
+  ok(
+    (await p.isDisabled("#tab-add")) &&
+      (await p.getAttribute("#tab-add", "title")) === "At most 8 files",
+    "+ is off at eight files",
+  );
+
+  await p.click("#share-code");
+  await p.waitForTimeout(300);
+  await p.click("#tabs .tab[data-tab='1']");
+  await p.click("#tabs .tab-ren[data-ren='1']");
+  await p.fill("#newfile", "renamed");
+  await p.press("#newfile", "Enter");
+  ok(
+    !(await p.evaluate(() => location.href)).includes("#w="),
+    "a rename drops the old share link",
+  );
+
   p.removeAllListeners("dialog");
   p.once("dialog", (d) => d.dismiss());
+  const kept = await names();
+  await p.click("#tabs .tab[data-tab='0']");
   await p.click("#tabs .tab-x[data-del='0']");
-  ok(
-    (await names()) === "main.salam,one.salam,two.salam",
-    "a refused confirmation keeps the file",
-  );
+  ok((await names()) === kept, "a refused confirmation keeps the file");
 
   await b.close();
   srv.close();

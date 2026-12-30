@@ -33,6 +33,10 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
     end
 
     mut _gc_class := null as void*
+    mut _gc_lib := null as void*
+    mut _gc_haptic_lib := null as void*
+    mut _gc_engines := Vector {} as Vector<void*>
+    mut _gc_players := Vector {} as Vector<void*>
     mut _gc_tried := false
     mut _gc_watch := 0
     mut _gc_flags := 0
@@ -74,6 +78,8 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             _gc_tried = true
             lib := dl.Open("/System/Library/Frameworks/GameController.framework/GameController")
             if lib != null:
+                _gc_lib = lib
+                _gc_haptic_lib = dl.Open("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics")
                 _gc_class = objc_getClass("GCController")
             end
         end
@@ -116,7 +122,124 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         out[20] = -_amount(_part(right, "yAxis"))
     end
 
+    func _gc_constant(lib: void*, name: str): void*:
+        cell := dl.Sym(lib, name)
+        ret cell == null ? null as void* : (cell as void**)[0]
+    end
+
+    func _gc_give(recv: void*, name: str, value: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) void*
+        ret f(recv, sel_registerName(name), value)
+    end
+
+    func _gc_alloc(kind: str): void*:
+        ret _send(objc_getClass(kind), "alloc")
+    end
+
+    func _gc_parameter(id: void*, value: f32): void*:
+        one := _gc_alloc("CHHapticEventParameter")
+        if one == null or id == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*, f32) void*
+        ret f(one, sel_registerName("initWithParameterID:value:"), id, value)
+    end
+
+    func _gc_event(level: f64, sharpness: f32, seconds: f64, list: void*):
+        kind := _gc_constant(_gc_haptic_lib, "CHHapticEventTypeHapticContinuous")
+        if level <= 0.0 or kind == null:
+            ret
+        end
+        power := _gc_parameter(
+            _gc_constant(_gc_haptic_lib, "CHHapticEventParameterIDHapticIntensity"), level as f32)
+        sharp := _gc_parameter(
+            _gc_constant(_gc_haptic_lib, "CHHapticEventParameterIDHapticSharpness"), sharpness)
+        settings := _send(objc_getClass("NSMutableArray"), "array")
+        if power != null and sharp != null:
+            one := _gc_alloc("CHHapticEvent")
+            _a := _gc_give(settings, "addObject:", power)
+            _b := _gc_give(settings, "addObject:", sharp)
+            f := (&objc_msgSend) as extern func (void*, void*, void*, void*, f64, f64) void*
+            event := f(one, sel_registerName("initWithEventType:parameters:relativeTime:duration:"), kind,
+                settings, 0.0, seconds)
+            if event != null:
+                _c := _gc_give(list, "addObject:", event)
+                objc_release(event)
+            end
+        end
+        objc_release(power)
+        objc_release(sharp)
+    end
+
+    func _gc_pattern(strong: f64, weak: f64, ms: int): void*:
+        events := _send(objc_getClass("NSMutableArray"), "array")
+        seconds := (ms as f64) / 1000.0
+        _gc_event(strong, 0.1 as f32, seconds, events)
+        _gc_event(weak, 0.8 as f32, seconds, events)
+        if _gc_len(events) == 0:
+            ret null
+        end
+        one := _gc_alloc("CHHapticPattern")
+        f := (&objc_msgSend) as extern func (void*, void*, void*, void*, void*) void*
+        ret f(one, sel_registerName("initWithEvents:parameters:error:"), events,
+            _send(objc_getClass("NSArray"), "array"), null)
+    end
+
+    func _gc_quiet(i: int):
+        player := _gc_players[i]
+        engine := _gc_engines[i]
+        if player != null:
+            stop := (&objc_msgSend) as extern func (void*, void*, f64, void*) u8
+            _s := stop(player, sel_registerName("stopAtTime:error:"), 0.0, null)
+            objc_release(player)
+            _gc_players.Set(i, null)
+        end
+        if engine != null:
+            _e := _gc_give(engine, "stopWithCompletionHandler:", null)
+            objc_release(engine)
+            _gc_engines.Set(i, null)
+        end
+    end
+
+    func _gc_shake(i: int, strong: f64, weak: f64, ms: int): bool:
+        locality := _gc_constant(_gc_lib, "GCHapticsLocalityDefault")
+        engine := _gc_give(_part(_gc_pads[i], "haptics"), "createEngineWithLocality:", locality)
+        if engine == null:
+            ret false
+        end
+        start := (&objc_msgSend) as extern func (void*, void*, void*) u8
+        if (start(engine, sel_registerName("startAndReturnError:"), null) as int) == 0:
+            ret false
+        end
+        _gc_engines.Set(i, objc_retain(engine))
+        pattern := _gc_pattern(strong, weak, ms)
+        make := (&objc_msgSend) as extern func (void*, void*, void*, void*) void*
+        mut player := null as void*
+        if pattern != null:
+            player = make(engine, sel_registerName("createPlayerWithPattern:error:"), pattern, null)
+            objc_release(pattern)
+        end
+        mut started := false
+        if player != null:
+            _gc_players.Set(i, objc_retain(player))
+            play := (&objc_msgSend) as extern func (void*, void*, f64, void*) u8
+            started = (play(player, sel_registerName("startAtTime:error:"), 0.0, null) as int) != 0
+        end
+        if not started:
+            _gc_quiet(i)
+        end
+        ret started
+    end
+
     func _gc_drop(i: int):
+        pool := objc_autoreleasePoolPush()
+        _gc_quiet(i)
+        objc_autoreleasePoolPop(pool)
+        _gc_engines.RemoveAt(i)
+        _gc_players.RemoveAt(i)
         objc_release(_gc_pads[i])
         _gc_pads.RemoveAt(i)
         _gc_keys.RemoveAt(i)
@@ -152,6 +275,8 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             if not known and _send(one, "extendedGamepad") != null:
                 _gc_count++
                 _gc_pads.Push(objc_retain(one))
+                _gc_engines.Push(null)
+                _gc_players.Push(null)
                 _gc_keys.Push("gc" + str.FromInt(_gc_count))
                 repeat _STANDARD:
                     _gc_vals.Push(0.0)
@@ -225,7 +350,10 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             if out.Len() > 0:
                 out += "\x1e"
             end
-            out += _gc_keys[i] + "\x1f" + _gc_name(_gc_pads[i]) + "\x1f0\x1f0\x1f1\x1f0\x1f17\x1f4"
+            pool := objc_autoreleasePoolPush()
+            shakes := _part(_gc_pads[i], "haptics") != null ? "1" : "0"
+            objc_autoreleasePoolPop(pool)
+            out += _gc_keys[i] + "\x1f" + _gc_name(_gc_pads[i]) + "\x1f0\x1f0\x1f1\x1f" + shakes + "\x1f17\x1f4"
         end
         ret out
     end
@@ -244,7 +372,16 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         ret false
     end
 
-    func _os_rumble(_key: str, _strong: f64, _weak: f64, _ms: int): bool:
+    func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+        repeat _gc_keys.Len() in i:
+            if _gc_keys[i] == key:
+                pool := objc_autoreleasePoolPush()
+                _gc_quiet(i)
+                ok := ms <= 0 or (strong <= 0.0 and weak <= 0.0) or _gc_shake(i, strong, weak, ms)
+                objc_autoreleasePoolPop(pool)
+                ret ok
+            end
+        end
         ret false
     end
 end

@@ -52,6 +52,7 @@ const types = {
   };
   const open = async (url) => {
     const p = await b.newPage();
+    p.on("dialog", (d) => d.accept());
     await p.goto(url);
     await p.waitForSelector("#code");
     await p.waitForFunction(
@@ -220,6 +221,94 @@ const types = {
   await p.fill("#newfile", "../evil");
   await p.press("#newfile", "Enter");
   ok((await p.$$eval("#tabs .tab", (e) => e.length)) === 1, "bad name refused");
+  ok(
+    /a-z/.test(await p.textContent("#tabmsg")),
+    "bad name explains the allowed characters",
+  );
+  await p.press("#newfile", "Escape");
+  ok((await p.$("#newfile")) === null, "Escape closes the name box");
+  ok((await p.textContent("#tabmsg")) === "", "Escape clears the message");
+  const active = () => p.evaluate(() => document.activeElement.id);
+  ok((await active()) === "tab-add", "Escape returns to the + button");
+
+  const names = () =>
+    p.$$eval("#tabs .tab", (e) => e.map((x) => x.textContent).join());
+  await p.focus("#tab-add");
+  await p.keyboard.press("Enter");
+  ok(
+    (await p.inputValue("#newfile")) === "file.salam",
+    "+ suggests a free name",
+  );
+  ok(
+    (await p.$eval("#newfile", (e) =>
+      e.value.slice(e.selectionStart, e.selectionEnd),
+    )) === "file",
+    "the base name is selected",
+  );
+  await p.click("#code");
+  ok(
+    (await names()) === "main.salam",
+    "leaving an untouched name adds nothing",
+  );
+
+  await p.click("#tab-add");
+  await p.keyboard.type("one");
+  await p.keyboard.press("Enter");
+  ok((await names()) === "main.salam,one.salam", "typing replaces the base");
+  ok((await active()) === "code", "Enter moves to the code");
+  const oneLine = await p.$eval("#tabs .tab-wrap", (w) => {
+    const mid = (e) => {
+      const r = e.getBoundingClientRect();
+      return r.top + r.height / 2;
+    };
+    return Math.abs(
+      mid(w.querySelector(".tab")) - mid(w.querySelector(".tab-x")),
+    );
+  });
+  ok(oneLine < 3, "the close button sits on the tab's line");
+  await p.keyboard.type("first");
+  const mainBefore = await p.evaluate(() => {
+    document.querySelector("#tabs .tab[data-tab='-1']").click();
+    return document.getElementById("code").value;
+  });
+  await p.click("#tabs .tab[data-tab='0']");
+  await p.click("#tab-add");
+  await p.keyboard.type("two");
+  await p.click("#tabs .tab[data-tab='-1']");
+  ok(
+    (await names()) === "main.salam,one.salam,two.salam",
+    "leaving a typed name keeps it",
+  );
+  ok(
+    (await p.getAttribute("#tabs .tab[data-tab='-1']", "aria-current")) ===
+      "true",
+    "the clicked tab opens",
+  );
+  ok(
+    (await p.inputValue("#code")) === mainBefore,
+    "adding a file from another file keeps main.salam",
+  );
+
+  await p.click("#tab-add");
+  await p.keyboard.type("one");
+  ok(
+    /already exists/.test(await p.textContent("#tabmsg")),
+    "a taken name is reported while typing",
+  );
+  await p.click("#tabs .tab[data-tab='0']");
+  ok(
+    (await names()) === "main.salam,one.salam,two.salam",
+    "leaving a taken name drops it",
+  );
+  ok((await p.inputValue("#code")) === "first", "file text is kept");
+
+  p.removeAllListeners("dialog");
+  p.once("dialog", (d) => d.dismiss());
+  await p.click("#tabs .tab-x[data-del='0']");
+  ok(
+    (await names()) === "main.salam,one.salam,two.salam",
+    "a refused confirmation keeps the file",
+  );
 
   await b.close();
   srv.close();

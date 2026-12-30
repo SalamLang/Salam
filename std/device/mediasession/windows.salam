@@ -1,0 +1,638 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mediasession
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, text: str, length: i32, wide: void*, wide_len: i32
+        ): i32
+    end
+
+    const _MW_QUEUE := 64
+    const _MW_BUTTON := 1
+    const _MW_SEEK := 2
+    const _MW_TICKS := 10000000.0
+
+    mut _mw_tried := false
+    mut _mw_ready := false
+    mut _mw_window := null as void*
+    mut _mw_smtc := null as void*
+    mut _mw_smtc2 := null as void*
+    mut _mw_updater := null as void*
+    mut _mw_watch := 0
+    mut _mw_timed := 0 as i64
+    mut _mw_art := ""
+    mut _mw_button := null as void*
+    mut _mw_seek := null as void*
+    mut _mw_button_token := 0 as i64
+    mut _mw_seek_token := 0 as i64
+    mut _mw_lock := null as void*
+    mut _mw_value := null as i64*
+    mut _mw_codes := null as i64*
+    mut _mw_places := null as i64*
+    mut _mw_count := null as i64*
+    mut _mw_iid_unknown := null as void*
+    mut _mw_iid_agile := null as void*
+    mut _mw_acquire := null as void*
+    mut _mw_release_lock := null as void*
+
+    struct _MwCell:
+        pub v: void* = null
+    end
+
+    func _mw_wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buf := mem.MustAllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+        ret buf
+    end
+
+    func _mw_proc(library: str, name: str): void*:
+        wide := _mw_wide(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _mw_note(what: str, code: i32):
+        if env.Has("SALAM_MEDIASESSION_TRACE"):
+            println "mediasession: " + what + " " + str.FromInt(code as i64)
+        end
+    end
+
+    func _mw_cell(): _MwCell*:
+        ret mem.MustAllocateZeroed(8 as u64) as _MwCell*
+    end
+
+    func _mw_take(cell: _MwCell*): void*:
+        v := cell[0].v
+        mem.Free(cell as void*)
+        ret v
+    end
+
+    func _mw_slot(obj: void*, n: int): void*:
+        table := (obj as _MwCell*)[0].v
+        ret (table as _MwCell*)[n].v
+    end
+
+    func _mw_free(obj: void*):
+        if obj != null:
+            f := _mw_slot(obj, 2) as extern stdcall func (void*) u32
+            _r := f(obj)
+        end
+    end
+
+    func _mw_guid(text: str): void*:
+        out := mem.MustAllocateZeroed(16 as u64)
+        wide := _mw_wide(text)
+        parse := _mw_proc("ole32.dll", "IIDFromString")
+        if parse != null:
+            f := parse as extern stdcall func (void*, void*) i32
+            _r := f(wide, out)
+        end
+        mem.Free(wide)
+        ret out
+    end
+
+    func _mw_string(text: str): void*:
+        make := _mw_proc("combase.dll", "WindowsCreateString")
+        if make == null:
+            ret null
+        end
+        wide := _mw_wide(text)
+        mut n := 0
+        until (wide as u16*)[n] != (0 as u16):
+            n++
+        end
+        cell := _mw_cell()
+        f := make as extern stdcall func (void*, u32, void*) i32
+        _r := f(wide, n as u32, cell as void*)
+        mem.Free(wide)
+        ret _mw_take(cell)
+    end
+
+    func _mw_drop(text: void*):
+        free := _mw_proc("combase.dll", "WindowsDeleteString")
+        if free != null and text != null:
+            f := free as extern stdcall func (void*) i32
+            _r := f(text)
+        end
+    end
+
+    func _mw_factory(name: str, iid: str): void*:
+        get := _mw_proc("combase.dll", "RoGetActivationFactory")
+        if get == null:
+            ret null
+        end
+        text := _mw_string(name)
+        id := _mw_guid(iid)
+        cell := _mw_cell()
+        f := get as extern stdcall func (void*, void*, void*) i32
+        code := f(text, id, cell as void*)
+        _mw_note("factory " + name, code)
+        _mw_drop(text)
+        mem.Free(id)
+        ret _mw_take(cell)
+    end
+
+    func _mw_query(obj: void*, iid: str): void*:
+        if obj == null:
+            ret null
+        end
+        id := _mw_guid(iid)
+        cell := _mw_cell()
+        f := _mw_slot(obj, 0) as extern stdcall func (void*, void*, void*) i32
+        _r := f(obj, id, cell as void*)
+        mem.Free(id)
+        ret _mw_take(cell)
+    end
+
+    func _mw_object(obj: void*, slot: int): void*:
+        if obj == null:
+            ret null
+        end
+        cell := _mw_cell()
+        f := _mw_slot(obj, slot) as extern stdcall func (void*, void*) i32
+        _r := f(obj, cell as void*)
+        ret _mw_take(cell)
+    end
+
+    func _mw_give(obj: void*, slot: int, value: void*): i32:
+        if obj == null:
+            ret -1
+        end
+        f := _mw_slot(obj, slot) as extern stdcall func (void*, void*) i32
+        ret f(obj, value)
+    end
+
+    func _mw_int(obj: void*, slot: int, value: int):
+        if obj != null:
+            f := _mw_slot(obj, slot) as extern stdcall func (void*, i32) i32
+            _r := f(obj, value)
+        end
+    end
+
+    func _mw_bool(obj: void*, slot: int, value: bool):
+        if obj != null:
+            f := _mw_slot(obj, slot) as extern stdcall func (void*, u8) i32
+            _r := f(obj, value ? 1 as u8 : 0 as u8)
+        end
+    end
+
+    func _mw_span(obj: void*, slot: int, seconds: f64):
+        if obj != null:
+            f := _mw_slot(obj, slot) as extern stdcall func (void*, i64) i32
+            _r := f(obj, (seconds * _MW_TICKS) as i64)
+        end
+    end
+
+    func _mw_text(obj: void*, slot: int, value: str):
+        if obj != null:
+            text := _mw_string(value)
+            _r := _mw_give(obj, slot, text)
+            _mw_drop(text)
+        end
+    end
+
+    func _mw_same(a: void*, b: void*): bool:
+        x := a as i64*
+        y := b as i64*
+        ret x[0] == y[0] and x[1] == y[1]
+    end
+
+    func _mw_enter():
+        f := _mw_acquire as extern stdcall func (void*)
+        f(_mw_lock)
+    end
+
+    func _mw_leave():
+        f := _mw_release_lock as extern stdcall func (void*)
+        f(_mw_lock)
+    end
+
+    export:
+        func salam_media_win_qi(this_: void*, riid: void*, ppv: void*): i32:
+            if ppv == null:
+                ret -2147467261
+            end
+            slot := ppv as _MwCell*
+            if riid != null and (_mw_same(riid, _mw_iid_unknown) or _mw_same(riid, _mw_iid_agile) or _mw_same(
+                riid, (this_ as _MwCell*)[1].v
+            )):
+                slot[0].v = this_
+                ret 0
+            end
+            slot[0].v = null
+            ret -2147467262
+        end
+
+        func salam_media_win_addref(_this: void*): u32:
+            ret 2
+        end
+
+        func salam_media_win_release(_this: void*): u32:
+            ret 1
+        end
+
+        func salam_media_win_invoke(this_: void*, _sender: void*, args: void*): i32:
+            if args == null:
+                ret 0
+            end
+            kind := ((this_ as _MwCell*)[2].v as i64) as int
+            _mw_enter()
+            _mw_value[0] = 0 as i64
+            get := _mw_slot(args, 6) as extern stdcall func (void*, void*) i32
+            if get(args, _mw_value as void*) >= (0 as i32) and _mw_count[0] < (_MW_QUEUE as i64):
+                at := _mw_count[0] as int
+                _mw_codes[at] = kind as i64
+                _mw_places[at] = _mw_value[0]
+                _mw_count[0] = (at + 1) as i64
+            end
+            _mw_leave()
+            ret 0
+        end
+    end
+
+    func _mw_delegate(iid: str, kind: int): void*:
+        table := mem.MustAllocateZeroed(32 as u64) as _MwCell*
+        table[0].v = &salam_media_win_qi
+        table[1].v = &salam_media_win_addref
+        table[2].v = &salam_media_win_release
+        table[3].v = &salam_media_win_invoke
+        obj := mem.MustAllocateZeroed(24 as u64) as _MwCell*
+        obj[0].v = table as void*
+        obj[1].v = _mw_guid(iid)
+        obj[2].v = (kind as i64) as void*
+        ret obj as void*
+    end
+
+    func _mw_prepare(): bool:
+        if not _mw_tried:
+            _mw_tried = true
+            start := _mw_proc("combase.dll", "RoInitialize")
+            _mw_acquire = _mw_proc("kernel32.dll", "AcquireSRWLockExclusive")
+            _mw_release_lock = _mw_proc("kernel32.dll", "ReleaseSRWLockExclusive")
+            if start == null or _mw_acquire == null or _mw_release_lock == null:
+                ret false
+            end
+            f := start as extern stdcall func (i32) i32
+            _mw_note("initialize", f(1 as i32))
+            _mw_lock = mem.MustAllocateZeroed(8 as u64)
+            _mw_value = mem.MustAllocateZeroed(8 as u64) as i64*
+            _mw_count = mem.MustAllocateZeroed(8 as u64) as i64*
+            _mw_codes = mem.MustAllocateZeroed((_MW_QUEUE * 8) as u64) as i64*
+            _mw_places = mem.MustAllocateZeroed((_MW_QUEUE * 8) as u64) as i64*
+            _mw_iid_unknown = _mw_guid("{00000000-0000-0000-C000-000000000046}")
+            _mw_iid_agile = _mw_guid("{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}")
+            _mw_button = _mw_delegate("{0557E996-7B23-5BAE-AA81-EA0D671143A4}", _MW_BUTTON)
+            _mw_seek = _mw_delegate("{44E34F15-BDC0-50A7-ACE4-39E91FB753F1}", _MW_SEEK)
+            factory := _mw_factory(
+                "Windows.Media.SystemMediaTransportControls", "{DDB0472D-C911-4A1F-86D9-DC3D71A95F5A}"
+            )
+            _mw_ready = factory != null
+            _mw_free(factory)
+        end
+        ret _mw_ready
+    end
+
+    func _mw_make_window(): void*:
+        make := _mw_proc("user32.dll", "CreateWindowExW")
+        if make == null:
+            ret null
+        end
+        kind := _mw_wide("STATIC")
+        title := _mw_wide("salam media session")
+        f := make as extern stdcall func (
+            u32, void*, void*, u32, i32, i32, i32, i32, void*, void*, void*, void*
+        ) void*
+        window := f(
+            0 as u32, kind, title, 0 as u32, 0 as i32, 0 as i32, 0 as i32, 0 as i32, null, null, null, null
+        )
+        mem.Free(kind)
+        mem.Free(title)
+        ret window
+    end
+
+    func _mw_messages():
+        peek := _mw_proc("user32.dll", "PeekMessageW")
+        send := _mw_proc("user32.dll", "DispatchMessageW")
+        if _mw_window == null or peek == null or send == null:
+            ret
+        end
+        message := mem.MustAllocateZeroed(64 as u64)
+        look := peek as extern stdcall func (void*, void*, u32, u32, u32) i32
+        dispatch := send as extern stdcall func (void*) i64
+        mut left := 32
+        until left > 0 and look(message, _mw_window, 0 as u32, 0 as u32, 1 as u32) != (0 as i32):
+            _r := dispatch(message)
+            left--
+        end
+        mem.Free(message)
+    end
+
+    func _mw_listen(obj: void*, slot: int, delegate: void*, token &: i64):
+        if obj == null:
+            ret
+        end
+        cell := mem.MustAllocateZeroed(8 as u64) as i64*
+        f := _mw_slot(obj, slot) as extern stdcall func (void*, void*, void*) i32
+        _mw_note("listen", f(obj, delegate, cell as void*))
+        token = cell[0]
+        mem.Free(cell as void*)
+    end
+
+    func _mw_unlisten(obj: void*, slot: int, token: i64):
+        if obj != null:
+            f := _mw_slot(obj, slot) as extern stdcall func (void*, i64) i32
+            _r := f(obj, token)
+        end
+    end
+
+    func _mw_timeline():
+        activate := _mw_proc("combase.dll", "RoActivateInstance")
+        if activate == null or _mw_smtc2 == null:
+            ret
+        end
+        name := _mw_string("Windows.Media.SystemMediaTransportControlsTimelineProperties")
+        cell := _mw_cell()
+        f := activate as extern stdcall func (void*, void*) i32
+        _r := f(name, cell as void*)
+        _mw_drop(name)
+        made := _mw_take(cell)
+        line := _mw_query(made, "{5125316A-C3A2-475B-8507-93534DC88F15}")
+        if line != null:
+            _mw_span(line, 7, 0.0)
+            _mw_span(line, 9, _info.duration)
+            _mw_span(line, 11, 0.0)
+            _mw_span(line, 13, _info.duration)
+            _mw_span(line, 15, _now_at())
+            _u := _mw_give(_mw_smtc2, 12, line)
+        end
+        _mw_free(line)
+        _mw_free(made)
+        _mw_timed = time.MonoMillis()
+    end
+
+    func _mw_stream(artwork: str): void*:
+        source := _mw_factory(
+            "Windows.Storage.Streams.RandomAccessStreamReference", "{857309DC-3FBF-4E7D-986F-EF3B1A07A964}"
+        )
+        if source == null:
+            ret null
+        end
+        out := _mw_cell()
+        web := artwork.StartsWith("https://") or artwork.StartsWith("http://")
+        if web:
+            uris := _mw_factory("Windows.Foundation.Uri", "{44A9796F-723E-4FDF-A218-033E75B0C084}")
+            if uris != null:
+                text := _mw_string(artwork)
+                address := _mw_cell()
+                make := _mw_slot(uris, 6) as extern stdcall func (void*, void*, void*) i32
+                _r := make(uris, text, address as void*)
+                _mw_drop(text)
+                uri := _mw_take(address)
+                if uri != null:
+                    from := _mw_slot(source, 7) as extern stdcall func (void*, void*, void*) i32
+                    _f := from(source, uri, out as void*)
+                end
+                _mw_free(uri)
+                _mw_free(uris)
+            end
+        else:
+            open := _mw_proc("shcore.dll", "CreateRandomAccessStreamOnFile")
+            full := _mw_proc("kernel32.dll", "GetFullPathNameW")
+            if open != null and full != null and not artwork.Includes("://") and not artwork.StartsWith("data:"):
+                wide := _mw_wide(artwork)
+                path := mem.MustAllocateZeroed(65536 as u64)
+                resolve := full as extern stdcall func (void*, u32, void*, void*) u32
+                _n := resolve(wide, 32767 as u32, path, null)
+                id := _mw_guid("{905A0FE1-BC53-11DF-8C49-001E4FC686DA}")
+                stream := _mw_cell()
+                f := open as extern stdcall func (void*, u32, void*, void*) i32
+                _mw_note("artwork", f(path, 0 as u32, id, stream as void*))
+                opened := _mw_take(stream)
+                if opened != null:
+                    from := _mw_slot(source, 8) as extern stdcall func (void*, void*, void*) i32
+                    _f := from(source, opened, out as void*)
+                end
+                _mw_free(opened)
+                mem.Free(id)
+                mem.Free(path)
+                mem.Free(wide)
+            end
+        end
+        _mw_free(source)
+        ret _mw_take(out)
+    end
+
+    func _os_supported(): bool:
+        ret _mw_prepare()
+    end
+
+    func _os_start(_name: str): bool:
+        if not _mw_prepare():
+            ret false
+        end
+        _mw_window = _mw_make_window()
+        interop := _mw_factory(
+            "Windows.Media.SystemMediaTransportControls", "{DDB0472D-C911-4A1F-86D9-DC3D71A95F5A}"
+        )
+        if _mw_window != null and interop != null:
+            id := _mw_guid("{99FA3FF4-1742-42A6-902E-087D41F965EC}")
+            cell := _mw_cell()
+            f := _mw_slot(interop, 6) as extern stdcall func (void*, void*, void*, void*) i32
+            _mw_note("window", f(interop, _mw_window, id, cell as void*))
+            _mw_smtc = _mw_take(cell)
+            mem.Free(id)
+        end
+        _mw_free(interop)
+        if _mw_smtc == null:
+            _s := _os_stop()
+            ret false
+        end
+        _mw_smtc2 = _mw_query(_mw_smtc, "{EA98D2F6-7F3C-4AF2-A586-72889808EFB1}")
+        _mw_updater = _mw_object(_mw_smtc, 8)
+        _mw_enter()
+        _mw_count[0] = 0 as i64
+        _mw_leave()
+        _mw_listen(_mw_smtc, 32, _mw_button, _mw_button_token)
+        _mw_listen(_mw_smtc2, 13, _mw_seek, _mw_seek_token)
+        _mw_bool(_mw_smtc, 11, true)
+        _c := _os_commands()
+        _i := _os_info()
+        _mw_watch = device.Watch(100, ():
+            ret _mw_pump()
+        end)
+        ret true
+    end
+
+    func _os_stop(): bool:
+        if _mw_watch != 0:
+            device.Unwatch(_mw_watch)
+            _mw_watch = 0
+        end
+        if _mw_smtc != null:
+            _mw_unlisten(_mw_smtc, 33, _mw_button_token)
+            _mw_unlisten(_mw_smtc2, 14, _mw_seek_token)
+            if _mw_updater != null:
+                clear := _mw_slot(_mw_updater, 16) as extern stdcall func (void*) i32
+                _r := clear(_mw_updater)
+            end
+            _mw_bool(_mw_smtc, 11, false)
+        end
+        _mw_free(_mw_updater)
+        _mw_free(_mw_smtc2)
+        _mw_free(_mw_smtc)
+        _mw_updater = null
+        _mw_smtc2 = null
+        _mw_smtc = null
+        destroy := _mw_proc("user32.dll", "DestroyWindow")
+        if destroy != null and _mw_window != null:
+            f := destroy as extern stdcall func (void*) i32
+            _d := f(_mw_window)
+        end
+        _mw_window = null
+        _forget(_mw_art)
+        _mw_art = ""
+        ret true
+    end
+
+    func _os_alive(): bool:
+        ret _mw_smtc != null
+    end
+
+    func _os_info(): bool:
+        if _mw_updater == null:
+            ret false
+        end
+        _mw_int(_mw_updater, 7, 1)
+        music := _mw_object(_mw_updater, 12)
+        _mw_text(music, 7, _info.title)
+        _mw_text(music, 11, _info.artist)
+        more := _mw_query(music, "{00368462-97D3-44B9-B00F-008AFCEFAF18}")
+        _mw_text(more, 7, _info.album)
+        _mw_free(more)
+        _mw_free(music)
+        if _info.artwork != _mw_art:
+            _forget(_mw_art)
+            _mw_art = _copy(_info.artwork)
+            picture := _info.artwork.Len() > 0 ? _mw_stream(_info.artwork) : null as void*
+            _r := _mw_give(_mw_updater, 11, picture)
+            _mw_free(picture)
+        end
+        update := _mw_slot(_mw_updater, 17) as extern stdcall func (void*) i32
+        _mw_note("update", update(_mw_updater))
+        _mw_timeline()
+        ret true
+    end
+
+    func _os_playback(_jumped: bool): bool:
+        if _mw_smtc == null:
+            ret false
+        end
+        status := match _state:
+            Playback.Playing: 3 end
+            Playback.Paused: 4 end
+            else: 2 end
+        end
+        _mw_int(_mw_smtc, 7, status)
+        if _mw_smtc2 != null:
+            f := _mw_slot(_mw_smtc2, 11) as extern stdcall func (void*, f64) i32
+            _r := f(_mw_smtc2, _rate)
+        end
+        _mw_timeline()
+        ret true
+    end
+
+    func _os_commands(): bool:
+        if _mw_smtc == null:
+            ret false
+        end
+        either := _accepts(Command.Toggle)
+        seeks := _accepts(Command.SeekTo)
+        _mw_bool(_mw_smtc, 13, either or _accepts(Command.Play))
+        _mw_bool(_mw_smtc, 15, _accepts(Command.Stop))
+        _mw_bool(_mw_smtc, 17, either or _accepts(Command.Pause))
+        _mw_bool(_mw_smtc, 21, seeks or _accepts(Command.SkipForward))
+        _mw_bool(_mw_smtc, 23, seeks or _accepts(Command.SkipBack))
+        _mw_bool(_mw_smtc, 25, _accepts(Command.Previous))
+        _mw_bool(_mw_smtc, 27, _accepts(Command.Next))
+        ret true
+    end
+
+    func _os_devices(): bool:
+        ret false
+    end
+
+    func _mw_button_command(button: int): Command:
+        ret match button:
+            0: Command.Play end
+            1: Command.Pause end
+            2: Command.Stop end
+            4: Command.SkipForward end
+            5: Command.SkipBack end
+            6: Command.Next end
+            7: Command.Previous end
+            else: Command.None end
+        end
+    end
+
+    func _mw_pump(): bool:
+        _mw_messages()
+        mut left := _MW_QUEUE
+        until left > 0:
+            left--
+            mut kind := 0
+            mut value := 0 as i64
+            _mw_enter()
+            count := _mw_count[0] as int
+            if count > 0:
+                kind = _mw_codes[0] as int
+                value = _mw_places[0]
+                repeat count - 1 in i:
+                    _mw_codes[i] = _mw_codes[i + 1]
+                    _mw_places[i] = _mw_places[i + 1]
+                end
+                _mw_count[0] = (count - 1) as i64
+            end
+            _mw_leave()
+            if kind == 0:
+                left = 0
+            else kind == _MW_BUTTON:
+                _b := _give(_mw_button_command((value & (0xffffffff as i64)) as int), 0.0)
+            else:
+                _s := _give(Command.SeekTo, (value as f64) / _MW_TICKS)
+            end
+        end
+        if _state == Playback.Playing and time.MonoMillis() - _mw_timed >= (5000 as i64):
+            _mw_timeline()
+        end
+        ret _queue.Len() > 0
+    end
+
+    func _os_tick(): bool:
+        ret _mw_pump()
+    end
+end

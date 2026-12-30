@@ -100,12 +100,14 @@ mut fn_fixes := (_a: str, _b: str): ret "" end
 mut fn_set_stdin := (_a: str, _b: str): ret "" end
 mut el_errfix := 0 as i64
 mut el_tabs := 0 as i64
-mut el_newfile := 0 as i64
 mut g_names := Vector {} as Vector<str>
 mut g_texts := Vector {} as Vector<str>
 mut g_active := -1
 mut g_main_text := ""
-mut g_renaming := -1
+mut g_edit := -2
+mut g_edit_start := ""
+mut g_rendering := false
+mut el_tabmsg := 0 as i64
 mut g_err_file := -1
 mut g_fs_written := Vector {} as Vector<str>
 mut el_stdin := 0 as i64
@@ -250,12 +252,40 @@ func T(key: str): str:
             ret "New file"
         end
         "file_rename":
-            if g_lang == "fa": ret "تغییر نام پرونده" end
+            if g_lang == "fa": ret "تغییر نام فایل" end
             ret "Rename file"
         end
         "file_delete":
             if g_lang == "fa": ret "پاک کردن فایل" end
             ret "Delete file"
+        end
+        "file_name":
+            if g_lang == "fa": ret "نام فایل" end
+            ret "File name"
+        end
+        "file_full":
+            if g_lang == "fa": ret "حداکثر ۸ فایل" end
+            ret "At most 8 files"
+        end
+        "file_delete_ask":
+            if g_lang == "fa": ret "این فایل پاک شود؟ کد آن از بین می‌رود: " end
+            ret "Delete this file? Its code will be lost: "
+        end
+        "name_empty":
+            if g_lang == "fa": ret "یک نام برای فایل بنویسید." end
+            ret "Type a name for the file."
+        end
+        "name_taken":
+            if g_lang == "fa": ret "فایلی با این نام از پیش هست." end
+            ret "A file with this name already exists."
+        end
+        "name_long":
+            if g_lang == "fa": ret "نام بلند است (با پسوند، حداکثر ۴۰ نویسه)." end
+            ret "The name is too long (40 characters with .salam)."
+        end
+        "name_chars":
+            if g_lang == "fa": ret "تنها حرف انگلیسی، رقم و - _ . (نقطه در آغاز یا دو نقطهٔ پشت سر هم نه)." end
+            ret "Use only A-Z, a-z, 0-9, - _ . (no leading or double dot)."
         end
         "err_jump":
             if g_lang == "fa": ret "رفتن به خط خطا" end
@@ -1517,55 +1547,135 @@ func save_files():
     dom.StoreSetStr("salam_files", snippet.Serialize(flat))
 end
 
+func tab_html(which: int, name: str): str:
+    cls := g_active == which ? " on" : ""
+    ret "<button type=\"button\" class=\"tab" + cls + "\" dir=\"ltr\" data-tab=\"" + which + "\" title=\"" +
+        esc_html(name) + "\"" + (g_active == which ? " aria-current=\"true\"" : "") + ">" + esc_html(name) + "</button>"
+end
+
+func tool_html(cls: str, attr: str, which: int, label: str, mark: str): str:
+    ret "<button type=\"button\" class=\"" + cls + "\" " + attr + "=\"" + which + "\" aria-label=\"" +
+        esc_html(label) + "\" title=\"" + esc_html(label) + "\">" + mark + "</button>"
+end
+
+func icon_svg(path: str): str:
+    ret "<svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"" +
+        " stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"" + path + "\"></path></svg>"
+end
+
+func input_html(value: str): str:
+    ret "<input id=\"newfile\" class=\"newfile\" type=\"text\" dir=\"ltr\" autocomplete=\"off\" autocapitalize=\"off\"" +
+        " autocorrect=\"off\" spellcheck=\"false\" enterkeyhint=\"done\" maxlength=\"60\" size=\"" + input_size(value) +
+        "\" aria-label=\"" + esc_html(T("file_name")) + "\" value=\"" + esc_html(value) + "\">"
+end
+
+func input_size(value: str): int:
+    ret value.Len() < 10 ? 11 : value.Len() + 1
+end
+
 func render_tabs():
+    typed := g_edit == -2 ? "" : edit_value()
+    g_rendering = true
     dom.SetBool(el_tabs, "hidden", g_mode != "app")
-    mut html := "<button type=\"button\" class=\"tab" + (g_active == -1 ? " on" : "") +
-        "\" data-tab=\"-1\">main.salam</button>"
+    mut html := tab_html(-1, "main.salam")
     mut i := 0
     until i < g_names.Len():
-        html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + "\"><button type=\"button\" class=\"tab" +
-            (g_active == i ? " on" : "") + "\" data-tab=\"" + i + "\">" + esc_html(g_names.Get(i)) +
-            "</button><button type=\"button\" class=\"tab-ren\" data-ren=\"" + i + "\" aria-label=\"" +
-            esc_html(T("file_rename")) + "\" title=\"" + esc_html(T("file_rename")) +
-            "\">✎</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
-            esc_html(T("file_delete")) + "\">x</button></span>"
+        editing := g_edit == i
+        html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + (editing ? " editing" : "") + "\">" +
+            tab_html(i, g_names.Get(i)) + tool_html("tab-ren", "data-ren", i, T("file_rename"), icon_svg("M11 2.5l2.5 2.5L6 12.5 3 13l.5-3z")) +
+            tool_html("tab-x", "data-del", i, T("file_delete"), icon_svg("M4.5 4.5l7 7M11.5 4.5l-7 7")) + (editing ? input_html(typed) : "") + "</span>"
         i++
     end
-    if g_names.Len() < snippet.MaxFiles() - 1:
-        html += "<button type=\"button\" class=\"tab-add\" id=\"tab-add\" aria-label=\"" + esc_html(T("file_add")) + "\">+</button>"
-    end
+    if g_edit == -1: html += input_html(typed) end
+    full := g_names.Len() >= snippet.MaxFiles() - 1
+    label := esc_html(T(full ? "file_full" : "file_add"))
+    html += "<button type=\"button\" class=\"tab-add\" id=\"tab-add\" aria-label=\"" + label + "\" title=\"" + label +
+        "\"" + (full ? " disabled" : "") + ">+</button>"
     dom.SetHtml(el_tabs, html)
-    tabs := dom.QueryAll("#tabs .tab")
+    g_rendering = false
+    bind_tabs()
+    reveal_tab()
+end
+
+func edit_value(): str:
+    if dom.CountOf(dom.QueryAll("#newfile")) == 0: ret g_edit_start end
+    ret dom.GetValue(by_id("newfile"))
+end
+
+func bind_tabs():
+    buttons := dom.QueryAll("#tabs button")
     mut k := 0
+    until k < dom.CountOf(buttons):
+        dom.OnEventE(dom.ItemAt(buttons, k), "mousedown", (ev: i64): ret keep_input_focus(ev) end)
+        k++
+    end
+    tabs := dom.QueryAll("#tabs .tab")
+    k = 0
     until k < dom.CountOf(tabs):
         tb := dom.ItemAt(tabs, k)
         which := dom.GetAttr(tb, "data-tab").ToInt()
-        dom.OnEvent(tb, "click", (): ret switch_tab(which) end)
+        dom.OnEvent(tb, "click", (): ret on_tab_click(which) end)
         k++
     end
     xs := dom.QueryAll("#tabs .tab-x")
     k = 0
     until k < dom.CountOf(xs):
         which := dom.GetAttr(dom.ItemAt(xs, k), "data-del").ToInt()
-        dom.OnEvent(dom.ItemAt(xs, k), "click", (): ret delete_file(which) end)
+        dom.OnEvent(dom.ItemAt(xs, k), "click", (): ret on_delete_click(which) end)
         k++
     end
     rens := dom.QueryAll("#tabs .tab-ren")
     k = 0
     until k < dom.CountOf(rens):
         which := dom.GetAttr(dom.ItemAt(rens, k), "data-ren").ToInt()
-        dom.OnEvent(dom.ItemAt(rens, k), "click", (): ret show_rename(which) end)
+        dom.OnEvent(dom.ItemAt(rens, k), "click", (): ret begin_edit(which) end)
         k++
     end
     add := dom.QueryAll("#tabs .tab-add")
     if dom.CountOf(add) > 0:
-        dom.OnEvent(dom.ItemAt(add, 0), "click", (): ret show_new_file() end)
+        dom.OnEvent(dom.ItemAt(add, 0), "click", (): ret begin_edit(-1) end)
     end
+    if g_edit == -2: ret end
+    field := by_id("newfile")
+    dom.OnEventE(field, "keydown", (ev: i64): ret on_newfile_key(ev) end)
+    dom.OnEvent(field, "input", (): ret on_newfile_input() end)
+    dom.OnEvent(field, "blur", (): ret on_newfile_blur() end)
+end
+
+func reveal_tab():
+    found := dom.QueryAll(g_edit == -2 ? "#tabs > .on" : "#newfile")
+    if dom.CountOf(found) == 0: ret end
+    if dom.GetProp(dom.ItemAt(found, 0), "scrollIntoView") == dom.GetProp(dom.ItemAt(found, 0), "salamAbsent"): ret end
+    obj_ctor := salam_js_global("Object")
+    opts := obj_ctor()
+    dom.SetStr(opts, "block", "nearest")
+    dom.SetStr(opts, "inline", "nearest")
+    _r := salam_js_call(dom.ItemAt(found, 0), "scrollIntoView", opts)
+end
+
+func focus_first(sel: str):
+    found := dom.QueryAll(sel)
+    if dom.CountOf(found) > 0: _f := dom.Call0(dom.ItemAt(found, 0), "focus") end
+end
+
+func keep_input_focus(ev: i64):
+    if g_edit != -2: dom.PreventDefault(ev) end
+end
+
+func on_tab_click(which: int):
+    finish_edit()
+    switch_tab(which)
+    focus_first("#tabs .tab[data-tab='" + which + "']")
+end
+
+func on_delete_click(which: int):
+    finish_edit()
+    delete_file(which)
 end
 
 func switch_tab(which: int):
     if which == g_active: ret end
-    hide_new_file()
+    end_edit()
     sync_active()
     g_active = which
     text := which == -1 ? g_main_text : g_texts.Get(which)
@@ -1576,49 +1686,124 @@ func switch_tab(which: int):
     render_tabs()
 end
 
-func show_new_file():
-    g_renaming = -1
-    dom.RemoveClass(el_newfile, "bad")
-    dom.SetBool(el_newfile, "hidden", false)
-    dom.SetValue(el_newfile, "")
-    dom.Call0(el_newfile, "focus")
+func free_name(): str:
+    mut name := "file.salam"
+    mut n := 2
+    until file_exists(name):
+        name = "file" + n + ".salam"
+        n++
+    end
+    ret name
 end
 
-func show_rename(which: int):
-    if which < 0 or which >= g_names.Len(): ret end
-    show_new_file()
-    g_renaming = which
-    dom.SetValue(el_newfile, g_names.Get(which))
-    dom.Call0(el_newfile, "select")
+func begin_edit(which: int):
+    finish_edit()
+    if which >= g_names.Len(): ret end
+    if which < 0 and g_names.Len() >= snippet.MaxFiles() - 1: ret end
+    g_edit_start = which < 0 ? free_name() : g_names.Get(which)
+    g_edit = which
+    render_tabs()
+    field := by_id("newfile")
+    _f := dom.Call0(field, "focus")
+    stem := g_edit_start.Len() - 6
+    _s := dom.Call2(field, "setSelectionRange", 0.0, stem as f64)
+    reveal_tab()
+end
+
+func end_edit():
+    g_edit = -2
+    dom.SetHtml(el_tabmsg, "")
 end
 
 func typed_name(typed: str): str:
     mut name := str.Trim(typed)
-    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    if name.Len() > 0 and name.EndsWith(".salam") == false: name += ".salam" end
     ret name
 end
 
-func rename_file(typed: str):
-    which := g_renaming
-    if which < 0 or which >= g_names.Len(): ret end
-    name := typed_name(typed)
-    if name != g_names.Get(which):
-        if snippet.ValidName(name) == false or file_exists(name):
-            dom.AddClass(el_newfile, "bad")
-            ret
-        end
-        sync_active()
-        g_names.Set(which, name)
-        render_tabs()
-        save_files()
-        schedule_run()
-    end
-    hide_new_file()
+func name_problem(name: str, which: int): str:
+    if name == "" or name == ".salam": ret "name_empty" end
+    if which >= 0 and name == g_names.Get(which): ret "" end
+    if file_exists(name): ret "name_taken" end
+    if not snippet.NameCharsOk(name): ret "name_chars" end
+    if name.Len() > 40: ret "name_long" end
+    if snippet.ValidName(name) == false: ret "name_chars" end
+    ret ""
 end
 
-func hide_new_file():
-    g_renaming = -1
-    dom.SetBool(el_newfile, "hidden", true)
+func show_name_problem(problem: str):
+    field := by_id("newfile")
+    if problem == "":
+        dom.RemoveClass(field, "bad")
+        dom.SetAttr(field, "aria-invalid", "false")
+        dom.SetAttr(field, "aria-describedby", "")
+        dom.SetHtml(el_tabmsg, "")
+        ret
+    end
+    dom.AddClass(field, "bad")
+    dom.SetAttr(field, "aria-invalid", "true")
+    dom.SetAttr(field, "aria-describedby", "tabmsg")
+    dom.SetHtml(el_tabmsg, "<span>" + esc_html(T(problem)) + "</span>")
+end
+
+func on_newfile_input():
+    field := by_id("newfile")
+    value := dom.GetValue(field)
+    dom.SetAttr(field, "size", "" + input_size(value))
+    problem := name_problem(typed_name(value), g_edit)
+    show_name_problem(problem == "name_empty" ? "" : problem)
+    reveal_tab()
+end
+
+func on_newfile_blur():
+    if g_rendering or g_edit == -2: ret end
+    if dom.GetProp(dom.Document(), "activeElement") == by_id("newfile"): ret end
+    finish_edit()
+end
+
+func finish_edit():
+    if g_edit == -2: ret end
+    value := edit_value()
+    if value != g_edit_start and name_problem(typed_name(value), g_edit) == "":
+        _done := commit_edit()
+    else:
+        cancel_edit()
+    end
+end
+
+func cancel_edit():
+    end_edit()
+    render_tabs()
+end
+
+func commit_edit(): bool:
+    which := g_edit
+    name := typed_name(edit_value())
+    problem := name_problem(name, which)
+    if problem != "":
+        show_name_problem(problem)
+        ret false
+    end
+    end_edit()
+    if which < 0:
+        add_file(name)
+    else:
+        rename_file(which, name)
+    end
+    ret true
+end
+
+func rename_file(which: int, name: str):
+    if which >= g_names.Len() or name == g_names.Get(which):
+        render_tabs()
+        ret
+    end
+    sync_active()
+    g_names.Set(which, name)
+    forget_share_hash()
+    render_tabs()
+    save_files()
+    schedule_run()
 end
 
 func file_exists(name: str): bool:
@@ -1631,22 +1816,16 @@ func file_exists(name: str): bool:
     ret false
 end
 
-func add_file(typed: str):
-    name := typed_name(typed)
-    if snippet.ValidName(name) == false or file_exists(name) or g_names.Len() >= snippet.MaxFiles() - 1:
-        dom.AddClass(el_newfile, "bad")
-        ret
-    end
-    dom.RemoveClass(el_newfile, "bad")
-    hide_new_file()
+func add_file(name: str):
+    if g_names.Len() >= snippet.MaxFiles() - 1: ret end
     sync_active()
     g_names.Push(name)
     g_texts.Push("")
+    forget_share_hash()
     if g_example_id != "custom":
         g_example_id = "custom"
         rebuild_dropdown()
     end
-    g_active = -1
     switch_tab(g_names.Len() - 1)
     save_files()
     schedule_run()
@@ -1654,23 +1833,29 @@ end
 
 func delete_file(which: int):
     if which < 0 or which >= g_names.Len(): ret end
-    hide_new_file()
     sync_active()
+    if g_texts.Get(which).Len() > 0:
+        sure := dom.Confirm(T("file_delete_ask") + g_names.Get(which))
+        if not sure: ret end
+    end
+    end_edit()
     if g_active == which: g_active = -1 end
     if g_active > which: g_active-- end
     g_names.RemoveAt(which)
     g_texts.RemoveAt(which)
+    forget_share_hash()
     text := g_active == -1 ? g_main_text : g_texts.Get(g_active)
     dom.SetValue(el_code, text)
     history.Reset(text, 0, 0)
     render_highlight()
     render_tabs()
+    focus_first("#tabs .tab.on")
     save_files()
     schedule_run()
 end
 
 func reset_files():
-    hide_new_file()
+    end_edit()
     g_names.Clear()
     g_texts.Clear()
     g_active = -1
@@ -1680,17 +1865,16 @@ func reset_files():
 end
 
 func on_newfile_key(ev: i64):
+    if dom.GetBool(ev, "isComposing"): ret end
     key := dom.GetStr(ev, "key")
     if key == "Enter":
         dom.PreventDefault(ev)
-        if g_renaming >= 0:
-            rename_file(dom.GetValue(el_newfile))
-        else:
-            add_file(dom.GetValue(el_newfile))
-        end
+        if commit_edit(): _f := dom.Call0(el_code, "focus") end
     else key == "Escape":
         dom.PreventDefault(ev)
-        hide_new_file()
+        which := g_edit
+        cancel_edit()
+        focus_first(which < 0 ? "#tab-add" : "#tabs .tab-ren[data-ren='" + which + "']")
     end
 end
 
@@ -1880,6 +2064,7 @@ func load_fix(src: str, line_no: int, col_no: int):
 end
 
 func load_workspace(ws: Vector<str>):
+    end_edit()
     g_names.Clear()
     g_texts.Clear()
     g_active = -1
@@ -2357,6 +2542,7 @@ func apply_view_change(next: str):
 end
 
 func apply_mode(next: str):
+    finish_edit()
     g_mode = next
     set_active_by_data("#mode-seg .seg-btn", "data-value", g_mode)
     render_tabs()
@@ -2399,7 +2585,9 @@ func apply_lang(next: str):
     d := dir_of(g_lang)
     dom.SetAttr(el_html, "lang", g_lang)
     apply_dir(d)
+    finish_edit()
     localize_ui()
+    render_tabs()
     set_active_by_data("#lang-seg .seg-btn", "data-value", g_lang)
     idx := find_example(g_example_id)
     if g_example_id != "custom" and idx >= 0:
@@ -2941,6 +3129,13 @@ func on_share_click():
     dom.CallS1(loc, "replace", link)
 end
 
+func forget_share_hash():
+    if g_share_hash == "": ret end
+    g_share_hash = ""
+    g_share_code = ""
+    clear_hash()
+end
+
 func drop_share_hash():
     if g_share_hash == "": ret end
     if dom.GetValue(el_code) == g_share_code: ret end
@@ -3409,8 +3604,8 @@ func Init():
     el_errbar = by_id("errbar")
     dom.OnEvent(el_errbar, "click", (): ret jump_to_error() end)
     el_tabs = by_id("tabs")
-    el_newfile = by_id("newfile")
-    dom.OnEventE(el_newfile, "keydown", (ev: i64): ret on_newfile_key(ev) end)
+    el_tabmsg = by_id("tabmsg")
+    dom.SetAttr(el_tabmsg, "role", "alert")
     el_stdin = by_id("stdin")
     el_stdinbox = by_id("stdinbox")
     dom.OnEvent(el_stdin, "input", (): ret on_stdin_input() end)

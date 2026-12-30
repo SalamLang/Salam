@@ -97,6 +97,35 @@ function writeVideo(file) {
 
 const green = (p) => p[0] < 60 && p[1] > 180 && p[2] < 120 && p[3] === 255;
 
+// Stands in for BarcodeDetector, which desktop Linux browsers do not have.
+const detector = (mode) => {
+  window.asks = [];
+  window.busy = 0;
+  window.most = 0;
+  if (mode === "absent") {
+    delete window.BarcodeDetector;
+    return;
+  }
+  window.BarcodeDetector = class {
+    static async getSupportedFormats() {
+      return ["qr_code", "code_128", "code_39", "ean_13", "ean_8", "upc_e"];
+    }
+    constructor({ formats }) {
+      this.formats = formats;
+    }
+    async detect(image) {
+      window.asks.push([image.width, image.height, this.formats.length]);
+      window.most = Math.max(window.most, ++window.busy);
+      await new Promise((r) => setTimeout(r, 40));
+      window.busy--;
+      if (mode === "failing") throw new Error("no detector today");
+      return this.formats.includes("qr_code")
+        ? [{ format: "qr_code", rawValue: "from the platform" }]
+        : [{ format: "ean_13", rawValue: "0036000291452" }];
+    }
+  };
+};
+
 const watch = () => {
   window.streams = [];
   const media = navigator.mediaDevices;
@@ -153,7 +182,7 @@ const slowAndStill = (rows) => {
     ],
   });
   const errors = [];
-  const visit = async (allowed, still) => {
+  const visit = async (allowed, still, platform) => {
     const context = await browser.newContext();
     if (allowed) await context.grantPermissions(["camera"], { origin: home });
     const page = await context.newPage();
@@ -161,6 +190,7 @@ const slowAndStill = (rows) => {
     page.on("pageerror", (e) => errors.push(e.message));
     await page.addInitScript(watch);
     if (still) await page.addInitScript(slowAndStill, QR);
+    if (platform) await page.addInitScript(detector, platform);
     await page.goto(home);
     return page;
   };
@@ -277,6 +307,62 @@ const slowAndStill = (rows) => {
       await text(page, "count"),
     );
     await page.context().close();
+
+    page = await visit(true, false, "working");
+    await page.click("#once");
+    check(
+      "asks the platform reader",
+      await until(page, "text", "from the platform"),
+      await text(page, "text"),
+    );
+    check(
+      "names the platform reader",
+      (await text(page, "platform")) === "platform",
+    );
+    check("then closes too", await until(page, "state", "done"));
+    const ask = await page.evaluate(() => window.asks[0]);
+    check(
+      "hands it the frame",
+      String(ask) === String([width, height, 6]),
+      ask,
+    );
+    await page.click("#bars");
+    check(
+      "reads UPC-A as the own reader does",
+      await until(page, "text", "036000291452"),
+      await text(page, "text"),
+    );
+    await page.click("#keep");
+    check("finds it once", await until(page, "count", "1"));
+    await page.waitForFunction(() => window.asks.length > 4);
+    check(
+      "one question at a time",
+      (await page.evaluate(() => window.most)) === 1,
+    );
+    await page.click("#stop");
+    await page.click("#keep");
+    await page.click("#stop");
+    await page.waitForTimeout(200);
+    check("drops late answers", (await text(page, "count")) === "0");
+    await page.context().close();
+
+    for (const mode of ["absent", "failing"]) {
+      page = await visit(true, false, mode);
+      await page.click("#once");
+      check(`reads by itself when ${mode}`, await until(page, "count", "1"));
+      const read = await text(page, "text");
+      check(
+        `its own reading, ${mode}`,
+        [QR_TEXT, BAR_TEXT].includes(read),
+        read,
+      );
+      check(
+        `says it has no reader, ${mode}`,
+        (await text(page, "platform")) === "own",
+        await text(page, "platform"),
+      );
+      await page.context().close();
+    }
 
     page = await visit(false);
     await page.click("#once");

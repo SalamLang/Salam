@@ -1,0 +1,210 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package scanner
+
+if not defined(SALAM_JS) and SALAM_OS_MAC:
+    import mem
+    import os.dl
+    import str
+
+    link framework "Foundation"
+    link dynamic "objc"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+        func objc_autoreleasePoolPush(): void*
+        func objc_autoreleasePoolPop(pool: void*)
+    end
+
+    const _VISION := "/System/Library/Frameworks/Vision.framework/Vision"
+    const _GRAPHICS := "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+
+    mut _looked := false
+    mut _ready := false
+    mut _space_new := null as void*
+    mut _context_new := null as void*
+    mut _image_new := null as void*
+    mut _context_free := null as void*
+    mut _image_free := null as void*
+    mut _space := null as void*
+
+    func _msg(recv: void*, name: str): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) void*
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _msg1(recv: void*, name: str, arg: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) void*
+        ret f(recv, sel_registerName(name), arg)
+    end
+
+    func _os_platform(): bool:
+        if not _looked:
+            _looked = true
+            graphics := dl.Open(_GRAPHICS)
+            vision := dl.Open(_VISION)
+            if graphics != null and vision != null:
+                _space_new = dl.Sym(graphics, "CGColorSpaceCreateDeviceRGB")
+                _context_new = dl.Sym(graphics, "CGBitmapContextCreate")
+                _image_new = dl.Sym(graphics, "CGBitmapContextCreateImage")
+                _context_free = dl.Sym(graphics, "CGContextRelease")
+                _image_free = dl.Sym(graphics, "CGImageRelease")
+                if _space_new != null and _context_new != null and _image_new != null and _context_free != null and
+                    _image_free != null and objc_getClass("VNDetectBarcodesRequest") != null:
+                    make := _space_new as extern func () void*
+                    _space = make()
+                    _ready = _space != null
+                end
+            end
+        end
+        ret _ready
+    end
+
+    func _os_direct(): bool:
+        ret _os_platform()
+    end
+
+    func _os_deferred(): bool:
+        ret false
+    end
+
+    func _picture(f: camera.Frame): void*:
+        make := _context_new as extern func (void*, usize, usize, usize, usize, void*, u32) void*
+        pen := make(
+            f.pixels as void*, f.width as usize, f.height as usize, 8 as usize, f.stride as usize, _space,
+            5 as u32
+        )
+        if pen == null:
+            ret null
+        end
+        snap := _image_new as extern func (void*) void*
+        image := snap(pen)
+        drop := _context_free as extern func (void*)
+        drop(pen)
+        ret image
+    end
+
+    func _text(value: void*): str:
+        raw := _msg(value, "UTF8String")
+        ret raw == null ? str.Clone("") : str.Clone(raw as str)
+    end
+
+    func _found(one: void*, qr_codes: bool, barcodes: bool): Result:
+        payload := _msg(one, "payloadStringValue")
+        if payload == null:
+            ret Result {}
+        end
+        symbology := _text(_msg(one, "symbology"))
+        defer mem.Free(symbology as void*)
+        name := str.Replace(symbology, "VNBarcodeSymbology", "")
+        defer mem.Free(name as void*)
+        if name == "QR" or name == "MicroQR":
+            ret qr_codes ? Result { found = true, kind = Kind.QRCode, text = _text(payload) } : Result {}
+        end
+        if not barcodes:
+            ret Result {}
+        end
+        if name == "Code128":
+            ret _linear(barcode.Format.Code128, _text(payload))
+        end
+        if str.Contains(name, "Code39"):
+            ret _linear(barcode.Format.Code39, _text(payload))
+        end
+        if name == "EAN13":
+            ret _linear(barcode.Format.EAN13, _text(payload))
+        end
+        if name == "EAN8":
+            ret _linear(barcode.Format.EAN8, _text(payload))
+        end
+        if name == "UPCE":
+            ret _linear(barcode.Format.UPCE, _text(payload))
+        end
+        ret Result {}
+    end
+
+    func _pick(list: void*, qr_codes: bool, barcodes: bool): Result:
+        count := (&objc_msgSend) as extern func (void*, void*) usize
+        at := (&objc_msgSend) as extern func (void*, void*, usize) void*
+        total := list == null ? 0 : count(list, sel_registerName("count")) as int
+        mut best := Result {}
+        repeat total in i:
+            r := _found(at(list, sel_registerName("objectAtIndex:"), i as usize), qr_codes, barcodes)
+            if r.found and (not best.found or (r.kind == Kind.QRCode and best.kind != Kind.QRCode)):
+                _drop(best)
+                best = r
+            else:
+                _drop(r)
+            end
+        end
+        ret best
+    end
+
+    func _os_read(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
+        if not _os_platform() or f.width <= 0 or f.height <= 0 or f.stride < f.width * 4:
+            ret Result {}
+        end
+        pool := objc_autoreleasePoolPush()
+        defer objc_autoreleasePoolPop(pool)
+        image := _picture(f)
+        if image == null:
+            ret Result {}
+        end
+        options := _msg(objc_getClass("NSDictionary"), "dictionary")
+        open := (&objc_msgSend) as extern func (void*, void*, void*, void*) void*
+        handler := open(
+            _msg(objc_getClass("VNImageRequestHandler"), "alloc"), sel_registerName("initWithCGImage:options:"),
+            image, options
+        )
+        request := _msg(_msg(objc_getClass("VNDetectBarcodesRequest"), "alloc"), "init")
+        perform := (&objc_msgSend) as extern func (void*, void*, void*, void*) i8
+        mut out := Result {}
+        if handler != null and request != null:
+            list := _msg1(objc_getClass("NSArray"), "arrayWithObject:", request)
+            if perform(handler, sel_registerName("performRequests:error:"), list, null) != (0 as i8):
+                out = _pick(_msg(request, "results"), qr_codes, barcodes)
+            else:
+                _ready = false
+            end
+        end
+        _r := _msg(request, "release")
+        _h := _msg(handler, "release")
+        free := _image_free as extern func (void*)
+        free(image)
+        ret out
+    end
+
+    func _os_prepare(_qr_codes: bool, _barcodes: bool):
+        _nothing := false
+    end
+
+    func _os_cancel():
+        _nothing := false
+    end
+
+    func _os_ask(_f: camera.Frame):
+        _nothing := false
+    end
+
+    func _os_answer(_r &: Result): bool:
+        ret false
+    end
+end

@@ -116,7 +116,7 @@ design from `design.toml` is not seen either, so set `design` on the page.
 ## Fonts
 
 Tokens `font-sans` and `font-mono` set the families. `font-url` is a space
-separated list of stylesheet URLs (Google Fonts style) and becomes `<link>`
+separated list of style sheet URLs (Google Fonts style) and becomes `<link>`
 tags, with a preconnect for fonts.googleapis.com. `font-face` lists own files
 as `Family url [weight] [italic]`, comma separated (`+` in the family stands
 for a space) and becomes `@font-face` rules. They apply even with
@@ -154,7 +154,7 @@ dark-primary = "oklch(0.7 0.15 260)"
 ```
 
 In `design.toml` the prefix is dropped: `[tokens]`, `[palette.brand]`, root keys.
-A palette table starts from the built in palette named by `base` (default
+A palette table starts from the built-in palette named by `base` (default
 `neutral`); every other key is a token, `dark-` or `light-` in front for one
 side. A page then says `palette = "brand"`. A config `theme` of `light` or
 `dark` sets the page color scheme when the page has no `theme`.
@@ -178,7 +178,7 @@ style written on the element always wins.
 
 Colors are CSS variables written once with `light-dark()`, so one block serves
 light, dark and auto. Put `theme = "dark"` (or the class `dark`, or `data-theme`)
-on any element to theme its subtree. Components never hard code a color: they
+on any element to theme its subtree. Components never hardcode a color: they
 read the variables, so `design tokens` restyles everything at once.
 
 Variants are one word attributes: `variant = "outline"`, `size = "sm"`. Write

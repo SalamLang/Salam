@@ -595,6 +595,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
+- Native pages with a design system draw disabled buttons and inputs at half strength, as on the web. They were dimmed twice.
 - Pressing Enter on a `command item` runs its `click` handler on web pages. Only the mouse did before.
 - Native range inputs can be dragged by touch, and in a right to left page they follow the pointer and the arrow keys in the right direction.
 - `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.

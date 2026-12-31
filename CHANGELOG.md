@@ -592,6 +592,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam translate` spells every style name and value the way the compiler reads it, in both directions: quoted words (`layout = "row"`), words in lists, functions such as `linear(...)`, and names shared with an element, such as `reverse` on a box and `reversed` on an ordered list.
 - `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.

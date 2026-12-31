@@ -1,8 +1,10 @@
 package ir.salamlang.app
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -12,7 +14,9 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -32,14 +36,54 @@ abstract class BaseActivity : Activity() {
         setTheme(if (appliedDark) R.style.Theme_Salam_Dark else R.style.Theme_Salam)
         palette = Palette(appliedDark)
         super.onCreate(savedInstanceState)
-        window.statusBarColor = palette.surface
-        window.navigationBarColor = palette.surface
-        if (Build.VERSION.SDK_INT >= 23 && !appliedDark) {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        }
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        styleSystemBars()
     }
+
+    // Dark bar icons need Android 6 (status bar) and Android 8 (navigation
+    // bar). Older versions always draw white icons, so a light theme gets a
+    // dark bar there.
+    @Suppress("DEPRECATION")
+    private fun styleSystemBars() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        val sdk = Build.VERSION.SDK_INT
+        window.statusBarColor = if (appliedDark || sdk >= 23) palette.surface else Color.BLACK
+        window.navigationBarColor = if (appliedDark || sdk >= 26) palette.surface else Color.BLACK
+        if (sdk >= 29) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (!appliedDark) {
+            var flags = 0
+            if (sdk >= 23) {
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+            if (sdk >= 26) {
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
+            window.decorView.systemUiVisibility = flags
+        }
+    }
+
+    // From Android 15 on the window always reaches under the system bars, the
+    // camera cutout and the keyboard, so the content is kept clear of them
+    // here. Older versions do that themselves.
+    override fun setContentView(view: View) {
+        super.setContentView(if (Build.VERSION.SDK_INT >= 35) insetFrame(view) else view)
+    }
+
+    @SuppressLint("NewApi")
+    private fun insetFrame(view: View): View =
+        FrameLayout(this).apply {
+            setBackgroundColor(palette.surface)
+            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            setOnApplyWindowInsetsListener { v, insets ->
+                val used =
+                    insets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
+                    )
+                v.setPadding(used.left, used.top, used.right, used.bottom)
+                WindowInsets.CONSUMED
+            }
+        }
 
     override fun onResume() {
         super.onResume()

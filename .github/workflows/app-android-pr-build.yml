@@ -17,7 +17,11 @@ jobs:
         compiler/mobile/*
         compiler/mobile_main.salam
         compiler/interp/*
+        compiler/driver/driver_page_source.salam
+        compiler/cli/cli.salam
+        compiler/cli/cli_platform.salam
         tools/bash/build-mobile-engine.sh
+        tools/ci/android-editor-smoke.py
         .github/workflows/_changes.yml
         .github/workflows/app-android-pr-build.yml
   build:
@@ -145,3 +149,69 @@ jobs:
                 body,
               });
             }
+  engine:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Test the engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Salam
+        id: salam
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build the engine for this machine and test it
+        env:
+          SALAM: ${{ steps.salam.outputs.salam }}
+        run: sh compiler/mobile/engine/test/run.sh
+  smoke:
+    needs: build
+    name: Use the app on an emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-application-android-pr${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Make and run a page in the app
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          APK_DIR: ${{ runner.temp }}/apk
+          SMOKE_OUT: ${{ runner.temp }}/editor-smoke
+        with:
+          api-level: 36
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: python3 tools/ci/android-editor-smoke.py "$APK_DIR"/*-x86_64.apk "$SMOKE_OUT"
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-editor-smoke
+          path: ${{ runner.temp }}/editor-smoke
+          if-no-files-found: ignore

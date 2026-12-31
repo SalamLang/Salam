@@ -13,6 +13,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
     private var preferredConsoleHeight: CGFloat = 260
     private var lang = "en"
     private var dirty = false
+    private var runWanted = false
     private var diagIndex = -1
     private var lastInserted = ""
     private var jobs = [Int: (Int32) -> Void]()
@@ -64,8 +65,12 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
 
         console.isHidden = true
         console.onInput = { Engine.shared.input($0) }
-        console.onStop = { Engine.shared.stop() }
+        console.onStop = { [weak self] in
+            self?.setRunWanted(false)
+            Engine.shared.stop()
+        }
         console.onClose = { [weak self] in
+            self?.setRunWanted(false)
             if Engine.shared.isRunning {
                 Engine.shared.stop()
             }
@@ -361,9 +366,41 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
 
     @objc private func toggleRun() {
         if Engine.shared.isRunning {
+            setRunWanted(false)
             Engine.shared.stop()
+        } else if runWanted {
+            setRunWanted(false)
         } else {
-            startJob(["run", file.lastPathComponent, "--backend=vm"], cwd: file.deletingLastPathComponent().path, interactive: true, done: nil)
+            setRunWanted(true)
+            startWantedRun()
+        }
+    }
+
+    // The button is a stop button while the start waits, so it can cancel it.
+    private func setRunWanted(_ wanted: Bool) {
+        if runWanted != wanted {
+            runWanted = wanted
+            setRunIcon(wanted)
+        }
+    }
+
+    // Asks the engine whether the text is a page or a program, then starts it.
+    // Stop, or another job, clears runWanted and so cancels the start. Text
+    // that changed in the meantime is looked at again.
+    private func startWantedRun() {
+        let version = editor.version
+        Engine.shared.isPage(editor.textStorage.string) { [weak self] page in
+            guard let self = self, self.runWanted else { return }
+            guard version == self.editor.version else {
+                self.startWantedRun()
+                return
+            }
+            self.setRunWanted(false)
+            if page {
+                self.previewPage()
+            } else {
+                self.startJob(["run", self.file.lastPathComponent, "--backend=vm"], cwd: self.cwd, interactive: true, done: nil)
+            }
         }
     }
 
@@ -372,6 +409,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
             toast(L("busy"))
             return
         }
+        setRunWanted(false)
         saveNow()
         view.endEditing(true)
         console.isHidden = false
@@ -387,9 +425,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
         if let done = done {
             jobs[token] = done
         }
-        if interactive {
-            setRunIcon(true)
-        }
+        setRunIcon(true)
     }
 
     private func finished(token: Int, rc: Int32, ms: Int) {
@@ -510,13 +546,19 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
     }
 
     private func previewPage() {
+        if Engine.shared.isRunning {
+            toast(L("busy"))
+            return
+        }
         let out = Workspace.cache.appendingPathComponent("preview.html")
         try? FileManager.default.removeItem(at: out)
-        startJob(["layout", "build", file.lastPathComponent, "--inline", "--output=" + out.path], cwd: cwd, interactive: false) { [weak self] rc in
+        let args = ["build", file.lastPathComponent, "--platform=web", "--inline", "--log-level=warn", "--output=" + out.path]
+        startJob(args, cwd: cwd, interactive: false) { [weak self] rc in
             guard let self = self, rc == 0, let html = try? String(contentsOf: out, encoding: .utf8) else { return }
             self.console.isHidden = true
             self.navigationController?.pushViewController(PreviewViewController(html: html), animated: true)
         }
+        console.setStatus(L("building_page"), color: Palette.textDim)
     }
 
     private func openViewer(_ url: URL, title: String) {

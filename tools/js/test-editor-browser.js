@@ -725,6 +725,32 @@ server.listen(0, "127.0.0.1", async () => {
     await chart.close();
   }
 
+  for (const [stored, asked] of [
+    ["en", "fa"],
+    ["fa", "en"],
+  ]) {
+    const context = await browser.newContext();
+    const linked = await context.newPage();
+    await linked.goto(url, { waitUntil: "load" });
+    await linked.evaluate((l) => localStorage.setItem("salam_lang", l), stored);
+    await linked.goto("about:blank");
+    await linked.goto(url + "#lang=" + asked, { waitUntil: "load" });
+    await linked.waitForSelector("#settings-btn[aria-expanded]", {
+      state: "attached",
+    });
+    const got = await linked.evaluate(() => [
+      document.documentElement.lang,
+      localStorage.getItem("salam_lang"),
+      location.hash,
+    ]);
+    check(
+      "a link with #lang=" + asked + " opens the editor in that language",
+      got[0] === asked && got[1] === asked && got[2] === "",
+      JSON.stringify(got),
+    );
+    await context.close();
+  }
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   await setCode(

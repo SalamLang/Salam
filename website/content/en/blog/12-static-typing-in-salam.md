@@ -334,7 +334,7 @@ It is worth being exact about what these checks do not do:
 - **Local inference only.** Function signatures must be written out, unlike languages with whole-program inference such as Haskell or OCaml.
 - **Optionals can be unwrapped unsafely**, as described above.
 
-These are the honest limits of a young, pre-1.0 language. Within them, the compiler catches more before runtime than most mainstream languages do by default. If you want to try it, the [online editor](https://editor.salamlang.ir) compiles and runs Salam in the browser, and the [install page](/install/) has the full toolchain.
+These are the honest limits of a young, pre-1.0 language. Within them, the compiler catches more before runtime than most mainstream languages do by default. If you want to try it, the [online editor](https://editor.salamlang.ir/#lang=en) compiles and runs Salam in the browser, and the [install page](/install/) has the full toolchain.
 
 ## Frequently asked questions {#faq}
 

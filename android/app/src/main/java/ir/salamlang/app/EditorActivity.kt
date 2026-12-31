@@ -455,6 +455,7 @@ class EditorActivity :
     }
 
     override fun onConsoleClose() {
+        runWanted = false
         if (run.isRunning) {
             run.stop()
         }

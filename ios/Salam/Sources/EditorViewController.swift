@@ -65,8 +65,12 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
 
         console.isHidden = true
         console.onInput = { Engine.shared.input($0) }
-        console.onStop = { Engine.shared.stop() }
+        console.onStop = { [weak self] in
+            self?.runWanted = false
+            Engine.shared.stop()
+        }
         console.onClose = { [weak self] in
+            self?.runWanted = false
             if Engine.shared.isRunning {
                 Engine.shared.stop()
             }

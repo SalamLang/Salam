@@ -918,7 +918,7 @@ EOF_LNOTS
             if grep -qE '^// TRANSLATE-PAGE' "$f"; then
                 thtml="$tdir/t.html"
                 got=$("$SALAM_ABS" build "$tdir/$tin" --platform=web --inline --no-minify --output="$thtml" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
-                [ -f "$thtml" ] && got=$(grep -oE 'animation: [^;}]+' "$thtml")
+                [ -f "$thtml" ] && got=$(grep -oE '(animation: [^;}]+|@media [^{]*[^ {])' "$thtml" | grep -v 'no-preference')
             else
                 # shellcheck disable=SC2086
                 got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')

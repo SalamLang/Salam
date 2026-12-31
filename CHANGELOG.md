@@ -595,6 +595,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
 - Native range inputs can be dragged by touch, and in a right to left page they follow the pointer and the arrow keys in the right direction.
+- `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
 - `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
@@ -1046,6 +1047,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Values of the window and the router follow the language of the file, like every other name in a page: `اگر صفحه.width` in a Persian page, and `if page.عرض` in an English one, are now `E302` with the right spelling in the message. They were accepted before.
 - A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.

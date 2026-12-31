@@ -4,6 +4,10 @@ import str
 
 include tok "../token.salam"
 include at "../ast.salam"
+include lp "../langpack.salam"
+
+const ENV_ROUTE_WORDS := "route|مسیر"
+const ENV_ROUTE_FIELDS := "path|نشانی|query|پرسمان|pattern|الگو|Param|پارامتر|Query|مقدار پرسمان|GoTo|برو|Redirect|هدایت|Back|عقب|Forward|جلو"
 
 k_env_en := [
     "dark", "light", "compact", "regular", "wide", "touch", "mouse", "landscape", "portrait",
@@ -91,6 +95,76 @@ func env_member_lookup(words: str): int:
     ret -1
 end
 
+func env_pack_word(en: str, fa: str, words: str, pack: int): str:
+    key := env_loose(words)
+    if pack == lp.LP_FA and str.Equals(env_loose(en), key):
+        ret fa
+    end
+    if pack == lp.LP_EN and str.Equals(env_loose(fa), key):
+        ret en
+    end
+    ret ""
+end
+
+func env_wrong_lang(p &: Ps, t: tok.Token, written: str, repl: str):
+    if str.Len(repl) == 0:
+        ret
+    end
+    msg := p.toks.pack == lp.LP_FA ? "attribute '%s' is English; write '%s' in a Persian page" : "attribute '%s' is Persian; write '%s' in an English page"
+    lg.LogAtHelp(
+        p.lgr,
+        lg.PH_PARSER,
+        lg.LOG_ERROR,
+        p.file,
+        t.begin_line as int,
+        t.begin_col as int,
+        co.Format1(i18.Tr("write '%s'"), co.ArgStr(repl)),
+        "E302: " + co.Format2(i18.Tr(msg), co.ArgStr(written), co.ArgStr(repl))
+    )
+    p.had_error = true
+end
+
+func env_pair_word(table: str, words: str, pack: int): str:
+    list := str.Split(table, "|")
+    mut i := 0
+    until i + 1 < list.Len():
+        repl := env_pack_word(list.Get(i), list.Get(i + 1), words, pack)
+        if str.Len(repl) > 0:
+            ret repl
+        end
+        i += 2
+    end
+    ret ""
+end
+
+func env_check_lang(p &: Ps, from: int):
+    pack := p.toks.pack
+    if pack != lp.LP_FA and pack != lp.LP_EN:
+        ret
+    end
+    mut i := skip_comments_from(p, from)
+    until i < p.pos and i < p.count - 1:
+        t := p.toks.toks.Get(i)
+        d := skip_comments_from(p, i + 1)
+        if t.kind != tok.TK_IDENT or not env_is_page(t.lexeme) or
+            p.toks.toks.Get(d).kind != tok.TK_DOT or
+            (i > 0 and p.toks.toks.Get(i - 1).kind == tok.TK_DOT):
+            i = d
+            continue
+        end
+        env_wrong_lang(p, t, t.lexeme, env_pack_word("page", "صفحه", t.lexeme, pack))
+        m := skip_comments_from(p, d + 1)
+        mt := p.toks.toks.Get(m)
+        env_wrong_lang(p, mt, mt.lexeme, env_pair_word(ENV_ROUTE_WORDS, mt.lexeme, pack))
+        d2 := skip_comments_from(p, m + 1)
+        if env_router_member(mt.lexeme) and p.toks.toks.Get(d2).kind == tok.TK_DOT:
+            ft := p.toks.toks.Get(skip_comments_from(p, d2 + 1))
+            env_wrong_lang(p, ft, ft.lexeme, env_pair_word(ENV_ROUTE_FIELDS, ft.lexeme, pack))
+        end
+        i = d2
+    end
+end
+
 func env_member_words(i: int): int:
     ret str.Fields(k_env_member_en[i]).Len()
 end
@@ -161,6 +235,17 @@ func env_page_member(p &: Ps, i: int): bool:
         p.had_error = true
         ret true
     end
+    env_wrong_lang(p, t, t.lexeme, env_pack_word("page", "صفحه", t.lexeme, p.toks.pack))
+    mut written := p.toks.toks.Get(m1).lexeme
+    if last != m1:
+        written += " " + p.toks.toks.Get(last).lexeme
+    end
+    env_wrong_lang(
+        p,
+        p.toks.toks.Get(m1),
+        written,
+        env_pack_word(k_env_member_en[hit], k_env_member_fa[hit], written, p.toks.pack)
+    )
     mut nt := t
     nt.lexeme = "envx_" + k_env_name[hit]
     p.toks.toks.Set(i, nt)
@@ -260,6 +345,10 @@ func env_rewrite_cond(p &: Ps):
             end
         end
         if hit >= 0:
+            written := next >= 0 ? t.lexeme + " " + p.toks.toks.Get(next).lexeme : t.lexeme
+            env_wrong_lang(
+                p, t, written, env_pack_word(k_env_en[hit], k_env_fa[hit], written, p.toks.pack)
+            )
             mut nt := t
             nt.lexeme = "envx_" + k_env_name[hit]
             p.toks.toks.Set(i, nt)
@@ -353,6 +442,19 @@ func env_note_chain(a &: at.Ast, n: int):
             cur = 0
         end
     end
+end
+
+pub func EnvSpelling(words: str, member: bool, to_fa: bool): str:
+    pack := to_fa ? lp.LP_FA : lp.LP_EN
+    repeat len(k_env_en) in i:
+        en := member ? k_env_member_en[i] : k_env_en[i]
+        fa := member ? k_env_member_fa[i] : k_env_fa[i]
+        repl := env_pack_word(en, fa, words, pack)
+        if str.Len(repl) > 0:
+            ret repl
+        end
+    end
+    ret ""
 end
 
 pub func EnvInProgram(a &: at.Ast, prog: int): bool:

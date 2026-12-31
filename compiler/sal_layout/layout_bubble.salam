@@ -347,17 +347,21 @@ func lo_bub_error(ex &: LoExpand, a &: at.Ast, nid: int, msg: str):
     ex.errors++
 end
 
-// lo_bub_placeholder stands in for an 'emit' that was already reported, so the
-// handler is not also reported as empty.
-func lo_bub_placeholder(a &: at.Ast, from: int, out &: Vector<int>):
+func lo_bub_hold(a &: at.Ast, from: int, value: int): int:
     g_lo_bub_seq++
-    decl := lo_bub_node(a, at.AST_VAR_DECL, from, mk_str(a, "", from), 0)
+    decl := lo_bub_node(a, at.AST_VAR_DECL, from, value, 0)
     mut dn := at.Get(a, decl)
     tmp := "__salam_ev_" + co.U64Toa(g_lo_bub_seq as u64)
     dn.name = tmp.Copy()
     dn.synthetic = true
     at.Put(a, decl, dn)
-    out.Push(decl)
+    ret decl
+end
+
+// lo_bub_placeholder stands in for an 'emit' that was already reported, so the
+// handler is not also reported as empty.
+func lo_bub_placeholder(a &: at.Ast, from: int, out &: Vector<int>):
+    out.Push(lo_bub_hold(a, from, mk_str(a, "", from)))
 end
 
 func lo_bub_expand(ex &: LoExpand, a &: at.Ast, call: int, out &: Vector<int>):
@@ -392,6 +396,11 @@ func lo_bub_expand(ex &: LoExpand, a &: at.Ast, call: int, out &: Vector<int>):
         i--
     end
     if hs.Len() == 0:
+        // The value is still worked out, so what it calls and the names it
+        // uses do not depend on a listener.
+        if value != 0 and at.KindOf(a, value) != at.AST_LITERAL:
+            out.Push(lo_bub_hold(a, call, value))
+        end
         ret
     end
     mut needs := false
@@ -519,7 +528,12 @@ func lo_bub_walk(ex &: LoExpand, a &: at.Ast, nid: int):
             lo_bub_walk(ex, a, sid)
             items.Push(sid)
         end
+        // Nobody listens to the events it sent: not the author's empty function.
+        silent := items.Len() == 0 and n.list.Len() > 0
         lo_bub_set_list(a, nid, items)
+        if silent:
+            lo_mark_synthetic(a, nid)
+        end
         ret
     end
     if lo_bub_word(a, nid, LO_BUB_EMIT):
@@ -578,5 +592,186 @@ func lo_bub_page_handlers(ex &: LoExpand, a &: at.Ast, lb: int):
             g_lo_bub_page.Push(cid)
             lo_bub_push(lo_bub_event(n.name), lo_bub_value(ex, a, n.a))
         end
+    end
+end
+
+// lo_bub_is_event tells a handler for an event the component sends from a
+// parameter whose own name starts with the same word (`هنگام تغییر`).
+func lo_bub_is_event(a &: at.Ast, comp_def: int, name: str): bool:
+    ret lo_bub_is_handler(name) and not comp_has_param(a, comp_def, name)
+end
+
+// lo_param_names gives an argument the exact name of the parameter it is
+// for. Names in code have a space where the source may have a half space.
+func lo_param_names(a &: at.Ast, invocation: int, comp_def: int):
+    repeat at.ChildCount(a, invocation) in i:
+        aid := at.Child(a, invocation, i)
+        an := at.Get(a, aid)
+        if an.kind != at.AST_LAYOUT_ATTR or comp_has_param(a, comp_def, an.name):
+            continue
+        end
+        repeat at.ChildCount(a, comp_def) in pi:
+            p := at.Get(a, at.Child(a, comp_def, pi))
+            if p.kind == at.AST_PARAM and lp.IdentEqual(p.name, an.name):
+                at.SetName(a, aid, p.name)
+                break
+            end
+        end
+    end
+end
+
+func lo_bub_sent(a &: at.Ast, nid: int, sent &: Vector<str>, open &: bool):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if lo_bub_word(a, nid, LO_BUB_EMIT):
+        arg := n.list.Len() > 0 ? at.Get(a, n.list.Get(0)) : at.Node {}
+        if arg.kind == at.AST_LITERAL and arg.value_kind == tok.TV_STRING:
+            sent.Push(arg.value_str)
+        else:
+            open = true
+        end
+    end
+    lo_bub_sent(a, n.a, sent, open)
+    lo_bub_sent(a, n.b, sent, open)
+    lo_bub_sent(a, n.c, sent, open)
+    lo_bub_sent(a, n.d, sent, open)
+    each c in n.list:
+        lo_bub_sent(a, c, sent, open)
+    end
+end
+
+func lo_bub_check_sent(ex &: LoExpand, a &: at.Ast, aid: int, sent &: Vector<str>, file: str):
+    an := at.Get(a, aid)
+    ev := lo_bub_event(an.name)
+    each s in sent:
+        if lp.IdentEqual(s, ev):
+            ret
+        end
+    end
+    lo_diag_source(ex, file)
+    lg.LogAt(
+        ex.log,
+        lg.PH_DRIVER,
+        lg.LOG_WARN,
+        file,
+        an.begin_line as int,
+        an.begin_col as int,
+        co.Format2(
+            i18.Tr("'%s' never runs: no component sends the event '%s'"),
+            co.ArgStr(an.name),
+            co.ArgStr(ev)
+        )
+    )
+end
+
+func lo_use_names(
+    ex &: LoExpand, a &: at.Ast, nid: int, prog: int, sent &: Vector<str>, check: bool, file: str
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ATTR or n.kind == at.AST_LAMBDA:
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        ci := find_comp_from(ex, n.name, prog)
+        if ci >= 0:
+            cdef := ex.comp_def.Get(ci)
+            lo_param_names(a, nid, cdef)
+            repeat at.ChildCount(a, nid) in i:
+                aid := at.Child(a, nid, i)
+                if check and at.KindOf(a, aid) == at.AST_LAYOUT_ATTR and
+                    lo_bub_is_event(a, cdef, at.Get(a, aid).name):
+                    lo_bub_check_sent(ex, a, aid, sent, file)
+                end
+            end
+        end
+    end
+    lo_use_names(ex, a, n.b, prog, sent, check, file)
+    lo_use_names(ex, a, n.c, prog, sent, check, file)
+    each c in n.list:
+        lo_use_names(ex, a, c, prog, sent, check, file)
+    end
+end
+
+func lo_braces_name(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind != tok.TV_STRING:
+            ret false
+        end
+        mut p := str.IndexOf(n.value_str, "{")
+        until p >= 0:
+            close := str.IndexFrom(n.value_str, "}", p)
+            if close < 0:
+                ret false
+            end
+            if lp.IdentEqual(str.Substr(n.value_str, p + 1, close - p - 1), name):
+                ret true
+            end
+            p = str.IndexFrom(n.value_str, "{", p + 1)
+        end
+        ret false
+    end
+    if lo_braces_name(a, n.a, name) or lo_braces_name(a, n.b, name) or
+        lo_braces_name(a, n.c, name) or lo_braces_name(a, n.d, name):
+        ret true
+    end
+    each c in n.list:
+        if lo_braces_name(a, c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+// lo_note_brace_params keeps a parameter that only a string shows, as in
+// "Hello {name}", from being reported as unused.
+func lo_note_brace_params(a &: at.Ast, comp_def: int):
+    body := at.Get(a, comp_def).a
+    repeat at.ChildCount(a, comp_def) in i:
+        pid := at.Child(a, comp_def, i)
+        mut p := at.Get(a, pid)
+        if p.kind == at.AST_PARAM and lo_braces_name(a, body, p.name):
+            p.synthetic = true
+            at.Put(a, pid, p)
+        end
+    end
+end
+
+// lo_names_pass runs before anything reads the uses of the components.
+func lo_names_pass(ex &: LoExpand, a &: at.Ast, program: int, lb: int):
+    mut sent := Vector {} as Vector<str>
+    defer sent.Free()
+    mut open := not g_lo_bub_emit_ok
+    lo_bub_sent(a, program, sent, open)
+    repeat ex.comp_def.Len() in ci:
+        lo_bub_sent(a, at.Get(a, ex.comp_def.Get(ci)).a, sent, open)
+    end
+    check := not open
+    lo_use_names(ex, a, lb, program, sent, check, g_lo_root_file)
+    each iid in g_lo_bub_page:
+        if check:
+            lo_bub_check_sent(ex, a, iid, sent, g_lo_root_file)
+        end
+    end
+    repeat ex.comp_def.Len() in cj:
+        file := ex.comp_file.Get(cj)
+        lo_note_brace_params(a, ex.comp_def.Get(cj))
+        lo_use_names(
+            ex,
+            a,
+            at.Get(a, ex.comp_def.Get(cj)).a,
+            ex.comp_prog.Get(cj),
+            sent,
+            check and not sm.IsStdSource(file),
+            file
+        )
     end
 end

@@ -983,6 +983,12 @@ EOF_LAYOUT_BASE
                 done <<EOF_LAYOUT_NOT
 $(directive "$f" 'EXPECT-NOT|انتظار نه')
 EOF_LAYOUT_NOT
+                while IFS= read -r want_txt; do
+                    [ -n "$want_txt" ] || continue
+                    grep -qF -- "$want_txt" "$buildlog" || lmiss="$want_txt"
+                done <<EOF_LAYOUT_MSG
+$(directive "$f" 'EXPECT-MSG|انتظار پیام')
+EOF_LAYOUT_MSG
             else
                 lmiss="(no html produced)"
             fi

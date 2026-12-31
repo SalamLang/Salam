@@ -284630,7 +284630,7 @@ break
 end
 "progress":
 _dim_em(s.width, 10.0)
-_dim_em(s.height, 1.0)
+_dim_em(s.height, 0.5)
 break
 end
 end
@@ -285810,6 +285810,13 @@ b += ":where(" + _element_selector(key) + "){" + d + "}\n"
 end
 _free_style(s)
 end
+b += ":where(progress){appearance:none;-webkit-appearance:none;border-radius:4px;overflow:hidden;background-color:#e6e6e6}\n"
+b += ":where(progress)::-webkit-progress-bar{background:none}\n"
+b += ":where(progress)::-webkit-progress-value{background:var(--salam-accent);border-radius:4px}\n"
+b += ":where(progress)::-moz-progress-bar{background:var(--salam-accent);border-radius:4px}\n"
+b += ":where(progress:indeterminate){background-image:linear-gradient(var(--salam-accent) 0 0);background-size:30% 100%;background-position:var(--salam-start,left) top;background-repeat:no-repeat}\n"
+b += ":where(progress:indeterminate)::-moz-progress-bar{background:none}\n"
+b += ":where(progress:indeterminate:dir(rtl)){background-position:right top}\n"
 _free_style(page)
 _free_style(box)
 _free_texts(nested)
@@ -293588,6 +293595,20 @@ end
 end
 ret lo
 end
+func _placed_advance(p &: Paragraph, l: TextLayout, gr: GlyphRun, q: int): int:
+c := p.chars.Ref(q)
+if c.cp == 0x09 and p.tab_stops.Len() > 0:
+mut i := gr.glyph_start
+until i < l.glyphs.Len():
+g := l.glyphs.Get(i)
+if g.cluster == c.offset:
+ret _to26(g.advance)
+end
+i++
+end
+end
+ret c.advance - c.edge
+end
 func _line_units(p &: Paragraph, l: TextLayout, li: int, out &: Vector<_Unit>):
 out.Clear()
 if li < 0 or li >= l.lines.Len():
@@ -293616,7 +293637,7 @@ mut w := 0
 if not (trailing and collapse):
 mut q := a
 until q < b:
-w += p.chars.Ref(q).advance - p.chars.Ref(q).edge
+w += _placed_advance(p, l, gr, q)
 if lb.space_extra != 0 and _cf(p, q, _CF_SPACE) and not _cf(p, q, _CF_HIDDEN):
 w += lb.space_extra
 end
@@ -295585,10 +295606,12 @@ ret
 end
 wrap := max26 > 0 and _ws_wraps(p.style.white_space)
 split := p.style.overflow_wrap != OverflowWrap.Normal
+limit := wrap ? max26 : 0
 mut line_s := 0
 mut cur := 0
 mut has := false
 mut piece_s := 0
+_set_tabs(p, 0, limit)
 mut i := 1
 until i <= n:
 b := i == n ? _BRK_MUST : p.chars.Get(i).brk
@@ -295597,10 +295620,12 @@ i++
 continue
 end
 ce := _content_end(p, piece_s, i)
-cw := _width(p, piece_s, ce)
+mut cw := _width(p, piece_s, ce)
 if wrap and has and cur + cw > max26:
 _push_line(lines, line_s, piece_s, false)
 line_s = piece_s
+_set_tabs(p, line_s, limit)
+cw = _width(p, piece_s, ce)
 cur = 0
 has = false
 end
@@ -295610,10 +295635,12 @@ mut acc := 0
 mut k := piece_s
 until k < ce:
 ke := _next_gstart(p, k, ce)
-gw := _width(p, k, ke)
+mut gw := _width(p, k, ke)
 if acc + gw > max26 and k > gs:
 _push_line(lines, gs, k, false)
 gs = k
+_set_tabs(p, k, limit)
+gw = _width(p, k, ke)
 acc = 0
 end
 acc += gw
@@ -295629,6 +295656,7 @@ end
 if b == _BRK_MUST:
 _push_line(lines, line_s, i, _cf(p, i - 1, _CF_HARD))
 line_s = i
+_set_tabs(p, i, limit)
 cur = 0
 has = false
 end
@@ -297658,6 +297686,9 @@ pub strut_descent: f64 = 0.0
 @en "x_height"
 @fa "ارتفاع ایکس"
 pub x_height: f64 = 0.0
+@en "tab_size"
+@fa "اندازه تب"
+pub tab_size: int = 8
 end
 @en "CharInfo"
 @fa "داده نویسه"
@@ -297776,6 +297807,9 @@ pub box_ranges: Vector<_BoxRange> = Vector {}
 @en "object_cp"
 @fa "نویسه شیءها"
 pub object_cp: Vector<int> = Vector {}
+@en "tab_stops"
+@fa "ایست‌های تب"
+pub tab_stops: Vector<int> = Vector {}
 @en "tops"
 @fa "بالای تکه‌ها"
 pub tops: Vector<int> = Vector {}
@@ -298374,6 +298408,94 @@ k = e
 end
 end
 end
+func _tab_stops(p &: Paragraph, fc &: FontCollection):
+if not _ws_mode_pre(p.style.white_space) or p.style.tab_size <= 0:
+ret
+end
+each c in p.chars:
+if c.cp != 0x09:
+continue
+end
+if p.tab_stops.Len() == 0:
+p.tab_stops.Zeros(p.spans.Len())
+end
+if p.tab_stops[c.span] != 0:
+continue
+end
+sp := p.spans.Get(c.span)
+mut f := FaceFont(fc, FaceForCodepoint(fc, sp.families, sp.weight, sp.italic, 0x20))
+if FontValid(f):
+space := _scale26(
+GlyphAdvance(f, _glyph_index(f, 0x20)), _to26(sp.size), f.units_per_em
+) + _to26(sp.letter_spacing) + _to26(sp.word_spacing)
+p.tab_stops.Set(c.span, space * p.style.tab_size)
+end
+end
+end
+func _edge_shift(p &: Paragraph, k: int, from: int): int:
+mut x := 0
+repeat p.boxes.Len() in i:
+r := p.box_ranges.Ref(i)
+if r.s < from or r.first <= r.s:
+continue
+end
+b := p.boxes.Get(i)
+w := _to26(b.margin_start) + _to26(b.edge_start)
+if k == r.s:
+x += w
+end
+if k == r.first:
+x -= w
+end
+end
+ret x
+end
+func _set_tabs(p &: Paragraph, from: int, upto: int):
+if p.tab_stops.Len() == 0:
+ret
+end
+n := p.chars.Len()
+mut x := 0
+mut k := from
+until k < n and (k == from or not _cf(p, k - 1, _CF_HARD)):
+c := p.chars.Ref(k)
+if upto > 0 and x > upto and c.cp != 0x09 and c.cp != 0x20:
+break
+end
+x += _edge_shift(p, k, from)
+stop := c.cp == 0x09 ? p.tab_stops[c.span] : 0
+if stop > 0:
+mut gap := stop - x % stop
+if gap < stop / p.style.tab_size / 2:
+gap += stop
+end
+if c.advance != gap + c.edge:
+c.advance = gap + c.edge
+_tab_glyph(p, k, gap)
+end
+end
+x += c.advance
+k++
+end
+end
+func _tab_glyph(p &: Paragraph, cp: int, gap: int):
+mut left := gap
+each r in p.runs:
+if cp < r.cp_start or cp >= r.cp_end:
+continue
+end
+mut i := r.glyph_start
+until i < r.glyph_end:
+g := p.glyphs.Ref(i)
+if g.cp == cp:
+g.advance = left
+left = 0
+end
+i++
+end
+ret
+end
+end
 func _breaks(p &: Paragraph, shape_cps &: Vector<int>):
 mut brk := Vector {} as Vector<int>
 defer brk.Free()
@@ -298420,6 +298542,7 @@ mut maxw := 0
 mut minw := 0
 mut line_s := 0
 mut piece_s := 0
+_set_tabs(p, 0, 0)
 mut i := 1
 until i <= n:
 b := i == n ? _BRK_MUST : p.chars.Get(i).brk
@@ -298436,6 +298559,7 @@ if lw > maxw:
 maxw = lw
 end
 line_s = i
+_set_tabs(p, i, 0)
 end
 i++
 end
@@ -298477,6 +298601,7 @@ defer scripts.Free()
 _resolve_scripts(shape_cps, scripts)
 _make_runs(p, fc, shape_cps, scripts)
 _shape_runs(p, fc, shape_cps, scripts)
+_tab_stops(p, fc)
 _fold_edges(p)
 _span_line_metrics(p, fc)
 _breaks(p, shape_cps)
@@ -298541,6 +298666,7 @@ p.boxes.Free()
 p.objects.Free()
 p.box_ranges.Free()
 p.object_cp.Free()
+p.tab_stops.Free()
 p.tops.Free()
 p.bottoms.Free()
 mem.Free(p.text as void*)
@@ -298554,6 +298680,7 @@ p.boxes = Vector {} as Vector<InlineBox>
 p.objects = Vector {} as Vector<InlineObject>
 p.box_ranges = Vector {} as Vector<_BoxRange>
 p.object_cp = Vector {} as Vector<int>
+p.tab_stops = Vector {} as Vector<int>
 p.tops = Vector {} as Vector<int>
 p.bottoms = Vector {} as Vector<int>
 end
@@ -305996,6 +306123,7 @@ h = _hmix(h, s.wrap_text ? 1 : 0)
 h = _hmix(h, s.break_words ? 1 : 0)
 h = _hmix(h, s.direction as i64)
 h = _hmix(h, s.white_space as i64)
+h = _hmix(h, s.tab_size as i64)
 h = _hshadows(h, s.text_shadow)
 each f in s.font_features:
 h = _hstr(h, f)
@@ -306086,6 +306214,9 @@ c.direction = p.direction
 end
 if c.white_space == _base_st.white_space:
 c.white_space = p.white_space
+end
+if c.tab_size == _base_st.tab_size:
+c.tab_size = p.tab_size
 end
 if c.text_shadow.Len() == 0:
 c.text_shadow = p.text_shadow
@@ -306433,6 +306564,7 @@ _anim_start(node, oldcs, target)
 mut d := target
 _anim_apply(node, d)
 _finish_used(node, d, u)
+paged := node == 0 and (oldcs.layout_kind != d.layout_kind or oldcs.height.word != d.height.word)
 _e.cs[node] = d
 u.ver = _e.us[node].ver + 1
 _e.us[node] = u
@@ -306440,6 +306572,10 @@ _e.restyled.Push(node)
 if u.ihash != old_i:
 each k in _e.dom.nodes[node].kids:
 _restyle_tree(k)
+end
+else paged:
+each k in _e.dom.nodes[node].kids:
+_e.restyled.Push(k)
 end
 end
 end
@@ -308856,31 +308992,29 @@ cv, tx + 3.0, c.y + (c.h - d) / 2.0 + 3.0, d - 6.0, d - 6.0, (d - 6.0) / 2.0, _g
 end
 func _paint_progress(cv &: paint.Canvas, node: int, c: _Box, s &: style.Style, u: _Used):
 rtl := _is_rtl(s)
-r := math.Min(c.h, 8.0) / 2.0
-ty := c.y + (c.h - r * 2.0) / 2.0
+r := math.Min(c.h / 2.0, 4.0)
 own := _designed(node)
 _fill_round(
-cv, c.x, ty, c.w, r * 2.0, r, own ? _look_color(node, "primary", 0.2) : _grey(230)
+cv, c.x, c.y, c.w, c.h, r, own ? _look_color(node, "primary", 0.2) : _grey(230)
 )
 acc := own ? _look_color(node, "primary", 1.0) : _ctl_accent(node, s, u)
 mx := _attr_f(node, "max", 1.0)
 if not _has_attr(_e.dom, node, "value"):
 w := c.w * 0.3
-_fill_round(cv, rtl ? c.x + c.w - w : c.x, ty, w, r * 2.0, r, acc)
+_fill_round(cv, rtl ? c.x + c.w - w : c.x, c.y, w, c.h, r, acc)
 ret
 end
 v := _attr_f(node, "value", 0.0)
 frac := mx > 0.0 ? math.Max(0.0, math.Min(1.0, v / mx)) : 0.0
 if frac > 0.0:
 w := c.w * frac
-_fill_round(cv, rtl ? c.x + c.w - w : c.x, ty, w, r * 2.0, r, acc)
+_fill_round(cv, rtl ? c.x + c.w - w : c.x, c.y, w, c.h, r, acc)
 end
 end
 func _paint_meter(cv &: paint.Canvas, node: int, c: _Box, s &: style.Style):
 rtl := _is_rtl(s)
-r := math.Min(c.h, 8.0) / 2.0
-ty := c.y + (c.h - r * 2.0) / 2.0
-_fill_round(cv, c.x, ty, c.w, r * 2.0, r, _grey(230))
+r := math.Min(c.h / 2.0, 4.0)
+_fill_round(cv, c.x, c.y, c.w, c.h, r, _grey(230))
 mn := _attr_f(node, "min", 0.0)
 mx := _attr_f(node, "max", 1.0)
 v := _attr_f(node, "value", 0.0)
@@ -308903,7 +309037,7 @@ a = 255
 end
 if frac > 0.0:
 w := c.w * frac
-_fill_round(cv, rtl ? c.x + c.w - w : c.x, ty, w, r * 2.0, r, col)
+_fill_round(cv, rtl ? c.x + c.w - w : c.x, c.y, w, c.h, r, col)
 end
 end
 func _paint_select_arrow(cv &: paint.Canvas, node: int, c: _Box, s &: style.Style, u: _Used):
@@ -312768,7 +312902,7 @@ style.KW_COLUMN_DENSE: f.auto_flow = flow.AUTO_FLOW_COLUMN_DENSE break end
 else: f.auto_flow = flow.AUTO_FLOW_ROW break end
 end
 f.grow = s.grow
-f.shrink = s.shrink
+f.shrink = _keeps_height(node, s) ? 0.0 : s.shrink
 f.basis = _fdim(s.basis, font)
 f.align_self = _falign(s.align_self)
 f.justify_self = _falign(s.justify_self)
@@ -312850,6 +312984,7 @@ _len_sum(f.padding.bottom, f.margin.bottom),
 _len_sum(f.padding.start, f.margin.start)
 )
 f.margin = flow.Edges {}
+_center_page(f, s, font)
 f.width = flow.Px(_e.width - _e.bar_w)
 f.height = flow.Px(_e.height - _e.bar_h)
 f.min_height = flow.Auto()
@@ -312861,6 +312996,52 @@ f.overflow_x = flow.OVERFLOW_AUTO
 end
 end
 ret f
+end
+func _keeps_height(node: int, s: style.Style): bool:
+if _e.dom.nodes[node].parent != 0 or s.height.word != 0 or s.height.len.pct != 0.0:
+ret false
+end
+page := _e.cs.Ref(0)
+ret page.height.word == style.KW_AUTO and page.layout_kind != style.KW_ROW and page.layout_kind != style.KW_GRID and page.layout_kind != style.KW_STACK
+end
+func _center_page(f &: flow.FlowStyle, s: style.Style, font: f64):
+before := s.margin_start.word == style.KW_AUTO
+after := s.margin_end.word == style.KW_AUTO
+if not before and not after:
+ret
+end
+view := _e.width - _e.bar_w
+mut w := view
+if s.width.word == 0:
+w = _abs_len(s.width.len, font, view)
+else s.width.word != style.KW_AUTO and s.width.word != style.KW_FILL:
+ret
+end
+if (s.max_width.word != 0 and s.max_width.word != style.KW_NONE) or (s.min_width.word != 0 and s.min_width.word != style.KW_AUTO):
+ret
+end
+if s.max_width.word == 0:
+w = math.Min(w, _abs_len(s.max_width.len, font, view))
+end
+if s.min_width.word == 0:
+w = math.Max(w, _abs_len(s.min_width.len, font, view))
+end
+w = math.Max(w, _abs_len(s.padding_start, font, view) + _abs_len(s.padding_end, font, view) + _side_w(s.border_start_width, s.border_start_style, font) + _side_w(s.border_end_width, s.border_end_style, font))
+lead := math.Max(_dim_px(s.margin_start, font, view), -_abs_len(s.padding_start, font, view))
+trail := math.Max(_dim_px(s.margin_end, font, view), -_abs_len(s.padding_end, font, view))
+free := view - w - lead - trail
+if free <= 0.0:
+ret
+end
+share := before and after ? free / 2.0 : free
+if before:
+f.padding.start = _len_sum(f.padding.start, flow.Px(share))
+end
+if after:
+f.padding.end = _len_sum(f.padding.end, flow.Px(share))
+end
+f.max_width = flow.NoLimit()
+f.min_width = flow.Auto()
 end
 func _len_sum(a: flow.Len, b: flow.Len): flow.Len:
 if b.kind != flow.LEN_FIXED:
@@ -313773,6 +313954,7 @@ style.KW_JUSTIFY: ps.align = typeset.TextAlign.Justify break end
 else: ps.align = typeset.TextAlign.Start break end
 end
 ps.direction = rtl ? typeset.TextDirRTL : (s.direction == style.KW_LTR ? typeset.TextDirLTR : typeset.TextDirAuto)
+ps.tab_size = s.tab_size
 keep := s.white_space == style.KW_KEEP
 if s.white_space == style.KW_PRE_LINE and s.wrap_text:
 ps.white_space = typeset.WhiteSpace.PreLine
@@ -313837,10 +314019,7 @@ _e.flow_run.Push(-1)
 _e.flow_node.Push(-1)
 end
 end
-func _control_run(node: int):
-mut r := _new_run(node, node)
-r.control = true
-_run_span(r, node, _control_text(node), -1)
+func _control_pstyle(node: int): typeset.ParagraphStyle:
 mut ps := _pstyle_of(node)
 if _e.dom.nodes[node].k == _K_TEXTAREA:
 ps.white_space = typeset.WhiteSpace.PreWrap
@@ -313852,7 +314031,13 @@ end
 if _is_button_input(node):
 ps.align = typeset.TextAlign.Center
 end
-r.pstyle = ps
+ret ps
+end
+func _control_run(node: int):
+mut r := _new_run(node, node)
+r.control = true
+_run_span(r, node, _control_text(node), -1)
+r.pstyle = _control_pstyle(node)
 _e.runs.Push(r)
 _e.node_run[node] = _e.runs.Len() - 1
 end
@@ -314261,10 +314446,7 @@ func _bar_room_set(w: f64, h: f64):
 _e.bar_w = w
 _e.bar_h = h
 id := _e.fid[0]
-mut fs := _e.tree.Style(id)
-fs.width = flow.Px(_e.width - w)
-fs.height = flow.Px(_e.height - h)
-_e.tree.SetStyle(id, fs)
+_e.tree.SetStyle(id, _flow_style(0))
 _e.tree.Layout(_e.width - w, _e.height - h)
 end
 func _bar_room_need(w &: f64, h &: f64):
@@ -314384,6 +314566,7 @@ end
 if r.control:
 ctl := r.owner
 _run_clear(r)
+r.pstyle = _control_pstyle(ctl)
 _run_span(r, ctl, _control_text(ctl), -1)
 _run_drop_cache(ri)
 _e.dirty_layout = true
@@ -363388,7 +363571,7 @@ let ui__wv_asked = false;
 ui__wv_traced27
 let ui__wv_traced = false;
 4
-156514
+156814
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -363429,9 +363612,9 @@ function __salz___Used() {
     return { font: 16, line: 24, color: { r: 0, g: 0, b: 0, a: 255 }, outline__set: false, look: 0, dir__set: false, family: "sans-serif", ver: 0, ihash: 0n, fhash: 0n, phash: 0n };
 }
 12
-__salz___Run1085
+__salz___Run1129
 function __salz___Run() {
-    return { owner: (-1), first: (-1), fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true };
+    return { owner: (-1), first: (-1), fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true };
 }
 12
 __salz___Rec141
@@ -366547,13 +366730,13 @@ function ui__refresh_control(node) {
     ui__e.restyled.push(node);
 }
 16
-ui__scroll_caret1387
+ui__scroll_caret1386
 function ui__scroll_caret(node) {
     let ri = ui__ctl_run(node);
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
         return;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let x = 0;
     let y = 0;
@@ -366595,13 +366778,13 @@ function ui__scroll_caret(node) {
     __sal_obj(cc).text__scroll__y = sy;
 }
 15
-ui__scroll_text821
+ui__scroll_text820
 function ui__scroll_text(node, dx, dy) {
     let ri = ui__ctl_run(node);
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
         return false;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let maxx = ui__wraps(node) ? 0 : math_Max(0, f.lay.width - f.w + 1);
     let maxy = math_Max(0, f.lay.height - f.h);
@@ -366648,13 +366831,13 @@ function ui__line_bounds(node, off, a, b) {
     b[0] = j < __sal_len(v) ? __sal_o32(j + 1) : j;
 }
 13
-ui__line_move1545
+ui__line_move1544
 function ui__line_move(node, off, dir, edge) {
     let ri = ui__ctl_run(node);
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
         return off;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let pos = { offset: ui__display_offset(node, off), upstream: false, line: 0 };
     let r = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(f.para, f.lay, pos));
     if (edge) {
@@ -366752,7 +366935,7 @@ function ui__grapheme_step(node, off, forward, word) {
     let ri = ui__ctl_run(node);
     let plain = ui__input_type(node) !== "password" && __sal_len(v) > 0;
     if (ri >= 0 && plain && ui__e.runs[__sal_vi(ui__e.runs, ri)].has__para && ui__e.runs[__sal_vi(ui__e.runs, ri)].para.text === v) {
-        let p = __salc_typeset_2eParagraph_223072305(ui__e.runs[__sal_vi(ui__e.runs, ri)].para);
+        let p = __salc_typeset_2eParagraph_534296417(ui__e.runs[__sal_vi(ui__e.runs, ri)].para);
         if (word) {
             return forward ? typeset_NextWordEnd(p, off) : typeset_PrevWordStart(p, off);
         }
@@ -366799,13 +366982,13 @@ function ui__selected_text(node) {
     return __sal_bsub(v, a, __sal_o32(b - a, 1));
 }
 20
-ui__caret_from_point739
+ui__caret_from_point738
 function ui__caret_from_point(node, x, y) {
     let ri = ui__ctl_run(node);
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay || ui__control_shows_placeholder(node)) {
         return 0;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let lx = x;
     let ly = y;
     (() => { const __ref = [lx]; const __ref2 = [ly]; const __r = ui__to_local(node, x, y, __ref, __ref2); lx = __ref[0]; ly = __ref2[0]; return __r; })();
@@ -366958,7 +367141,7 @@ function ui__hshadows(h, v) {
     return r;
 }
 9
-ui__ihash1885
+ui__ihash1930
 function ui__ihash(s) {
     let h = 1469598103934665603n;
     h = ui__hmix(h, BigInt(s[0].cursor));
@@ -366987,6 +367170,7 @@ function ui__ihash(s) {
     h = ui__hmix(h, BigInt(s[0].break__words ? 1 : 0));
     h = ui__hmix(h, BigInt(s[0].direction));
     h = ui__hmix(h, BigInt(s[0].white__space));
+    h = ui__hmix(h, BigInt(s[0].tab__size));
     h = ui__hshadows(h, s[0].text__shadow);
     let i3 = s[0].font__features;
     for (let i4 = 0; i4 < __sal_len(i3); i4 = ((i4 + 1) | 0)) {
@@ -367025,7 +367209,7 @@ function ui__zero_len(l) {
     return ui__same_len(l, zero);
 }
 16
-ui__inherit_fast3239
+ui__inherit_fast3338
 function ui__inherit_fast(p, c) {
     if (!ui__base_ok) {
         ui__base_st = __salc_style_2eStyle_2124023063(ui__default_style(""));
@@ -367092,6 +367276,9 @@ function ui__inherit_fast(p, c) {
     }
     if (c[0].white__space === ui__base_st.white__space) {
         c[0].white__space = p[0].white__space;
+    }
+    if (c[0].tab__size === ui__base_st.tab__size) {
+        c[0].tab__size = p[0].tab__size;
     }
     if (__sal_len(c[0].text__shadow) === 0) {
         c[0].text__shadow = p[0].text__shadow;
@@ -367468,7 +367655,7 @@ function ui__style_of(node) {
     return ui__e.cs[__sal_vi(ui__e.cs, node)];
 }
 16
-ui__restyle_tree1545
+ui__restyle_tree1905
 function ui__restyle_tree(node) {
     if (node < 0 || node >= __sal_len(ui__e.cs)) {
         return;
@@ -367481,6 +367668,7 @@ function ui__restyle_tree(node) {
     let d = __salc_style_2eStyle_2124023063(target);
     (() => { const __ref4 = [d]; const __r3 = ui__anim_apply(node, __ref4); d = __ref4[0]; return __r3; })();
     (() => { const __ref5 = [d]; const __ref6 = [u]; const __r4 = ui__finish_used(node, __ref5, __ref6); d = __ref5[0]; u = __ref6[0]; return __r4; })();
+    let paged = node === 0 && (oldcs.layout__kind !== d.layout__kind || oldcs.height.word !== d.height.word);
     ui__e.cs[__sal_vi(ui__e.cs, node, 1)] = d;
     u.ver = __sal_o32(ui__e.us[__sal_vi(ui__e.us, node)].ver + 1);
     ui__e.us[__sal_vi(ui__e.us, node, 1)] = u;
@@ -367490,6 +367678,12 @@ function ui__restyle_tree(node) {
         for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
             let k = __sal_vget(i, i2);
             ui__restyle_tree(k);
+        }
+    } else if (paged) {
+        let i3 = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].kids;
+        for (let i4 = 0; i4 < __sal_len(i3); i4 = ((i4 + 1) | 0)) {
+            let k = __sal_vget(i3, i4);
+            ui__e.restyled.push(k);
         }
     }
 }
@@ -367633,9 +367827,9 @@ function ui__shows_state(node) {
     return ((__sal_obj(n).smask & 18) | 0) !== 0;
 }
 12
-ui__run_hash884
+ui__run_hash883
 function ui__run_hash(seed, ri, ox, oy) {
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let h = ui__hf(ui__hf(seed, f.x + ox), f.y + oy);
     if (__sal_len(f.boxes) > 0 || __sal_len(f.obj__el) > 0) {
         h = ui__pieces_hash(h, __sal_obj(ui__e.runs[ri]).lay);
@@ -367998,9 +368192,9 @@ function ui__union_ink(r, l, t, rr, bt) {
     r[3] = math_Max(r[3], bt);
 }
 18
-ui__run_shadow_ext678
+ui__run_shadow_ext677
 function ui__run_shadow_ext(f) {
-    f = __salc_ui_2e__Run_1774462097(f);
+    f = __salc_ui_2e__Run_340857913(f);
     let ts = math_Max(f.reach, f.lay.overhang);
     let i = f.span__el;
     for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
@@ -368015,7 +368209,7 @@ function ui__run_shadow_ext(f) {
     return ts;
 }
 12
-ui__ink_page2838
+ui__ink_page2837
 function ui__ink_page(node, r) {
     if (!ui__e.boxes[__sal_vi(ui__e.boxes, node)].shown) {
         return false;
@@ -368065,7 +368259,7 @@ function ui__ink_page(node, r) {
         let k = __sal_vget(i3, i4);
         let ri = ui__e.node__run[__sal_vi(ui__e.node__run, k)];
         if (ri >= 0 && !ui__e.runs[__sal_vi(ui__e.runs, ri)].control && ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
-            let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+            let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
             let ts = ui__run_shadow_ext(f) + 2;
             ui__union_ink(r, f.x - ts, f.y - ts, f.x + math_Max(f.w, f.lay.width) + ts, f.y + math_Max(f.h, f.lay.height) + ts);
         }
@@ -369163,7 +369357,7 @@ function ui__layer_rect(node, r) {
     return paint_RectOf(x0, y0, math_Max(0, x1 - x0), math_Max(0, y1 - y0));
 }
 18
-ui__paint_children1234
+ui__paint_children1233
 function ui__paint_children(cv, node) {
     let ord = ui__kid_order(node);
     for (let i = 0; i < __sal_len(ord); i = ((i + 1) | 0)) {
@@ -369177,7 +369371,7 @@ function ui__paint_children(cv, node) {
         }
         let ri = ui__e.node__run[__sal_vi(ui__e.node__run, k)];
         if (ri >= 0 && !ui__e.runs[__sal_vi(ui__e.runs, ri)].control) {
-            let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+            let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
             let ts = ui__run_shadow_ext(f) + 4;
             if (ui__in_damage(node, f.x - ts, f.y - ts, f.x + math_Max(f.w, f.lay.width) + ts, f.y + math_Max(f.h, f.lay.height) + ts) || __sal_len(f.obj__el) > 0 && ui__atoms_show(f)) {
                 ui__paint_run(cv, ri);
@@ -370119,37 +370313,35 @@ function ui__paint_range(cv, node, c, s, u) {
     (() => { const __a34 = tx + 3; const __a35 = c.y + (c.h - d) / 2 + 3; const __a36 = d - 6; const __a37 = d - 6; const __a38 = (d - 6) / 2; const __a39 = ui__grey(255); const __r15 = ui__fill_round(cv, __a34, __a35, __a36, __a37, __a38, __a39); return __r15; })();
 }
 18
-ui__paint_progress1291
+ui__paint_progress1210
 function ui__paint_progress(cv, node, c, s, u) {
     c = __salc_ui_2e__Box_565749729(c);
     u = __salc_ui_2e__Used_1763034721(u);
     let rtl = ui__is_rtl(s);
-    let r = math_Min(c.h, 8) / 2;
-    let ty = c.y + (c.h - r * 2) / 2;
+    let r = math_Min(c.h / 2, 4);
     let own = ui__designed(node);
-    (() => { const __a = c.x; const __a2 = ty; const __a3 = c.w; const __a4 = r * 2; const __a5 = r; const __a6 = own ? ui__look_color(node, "primary", 0.20000000000000001) : ui__grey(230); const __r2 = ui__fill_round(cv, __a, __a2, __a3, __a4, __a5, __a6); return __r2; })();
+    (() => { const __a = c.x; const __a2 = c.y; const __a3 = c.w; const __a4 = c.h; const __a5 = r; const __a6 = own ? ui__look_color(node, "primary", 0.20000000000000001) : ui__grey(230); const __r2 = ui__fill_round(cv, __a, __a2, __a3, __a4, __a5, __a6); return __r2; })();
     let acc = __salc_paint_2eColor_703796795(own ? ui__look_color(node, "primary", 1) : ui__ctl_accent(node, s, u));
     let mx = ui__attr_f(node, "max", 1);
     if (!ui__has_attr(ui__e.dom, node, "value")) {
         let w = c.w * 0.29999999999999999;
-        (() => { const __a7 = rtl ? c.x + c.w - w : c.x; const __a8 = r * 2; const __r4 = ui__fill_round(cv, __a7, ty, w, __a8, r, acc); return __r4; })();
+        (() => { const __a7 = rtl ? c.x + c.w - w : c.x; const __r4 = ui__fill_round(cv, __a7, c.y, w, c.h, r, acc); return __r4; })();
         return;
     }
     let v = ui__attr_f(node, "value", 0);
     let frac = mx > 0 ? math_Max(0, math_Min(1, v / mx)) : 0;
     if (frac > 0) {
         let w = c.w * frac;
-        (() => { const __a9 = rtl ? c.x + c.w - w : c.x; const __a10 = r * 2; const __r5 = ui__fill_round(cv, __a9, ty, w, __a10, r, acc); return __r5; })();
+        (() => { const __a8 = rtl ? c.x + c.w - w : c.x; const __r5 = ui__fill_round(cv, __a8, c.y, w, c.h, r, acc); return __r5; })();
     }
 }
 15
-ui__paint_meter1029
+ui__paint_meter970
 function ui__paint_meter(cv, node, c, s) {
     c = __salc_ui_2e__Box_565749729(c);
     let rtl = ui__is_rtl(s);
-    let r = math_Min(c.h, 8) / 2;
-    let ty = c.y + (c.h - r * 2) / 2;
-    (() => { const __a = c.x; const __a2 = ty; const __a3 = c.w; const __a4 = r * 2; const __a5 = r; const __a6 = ui__grey(230); const __r2 = ui__fill_round(cv, __a, __a2, __a3, __a4, __a5, __a6); return __r2; })();
+    let r = math_Min(c.h / 2, 4);
+    (() => { const __a = c.x; const __a2 = c.y; const __a3 = c.w; const __a4 = c.h; const __a5 = r; const __a6 = ui__grey(230); const __r2 = ui__fill_round(cv, __a, __a2, __a3, __a4, __a5, __a6); return __r2; })();
     let mn = ui__attr_f(node, "min", 0);
     let mx = ui__attr_f(node, "max", 1);
     let v = ui__attr_f(node, "value", 0);
@@ -370162,7 +370354,7 @@ function ui__paint_meter(cv, node, c, s) {
     }
     if (frac > 0) {
         let w = c.w * frac;
-        (() => { const __a7 = rtl ? c.x + c.w - w : c.x; const __a8 = r * 2; const __r3 = ui__fill_round(cv, __a7, ty, w, __a8, r, col); return __r3; })();
+        (() => { const __a7 = rtl ? c.x + c.w - w : c.x; const __r3 = ui__fill_round(cv, __a7, c.y, w, c.h, r, col); return __r3; })();
     }
 }
 22
@@ -370602,7 +370794,7 @@ function ui__popup_back(node, text) {
     return ink > 127 ? ui__grey(32) : ui__grey(255);
 }
 15
-ui__paint_popup3877
+ui__paint_popup3891
 function ui__paint_popup(cv) {
     if (ui__e.popup < 0 || ui__e.popup >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, ui__e.popup)].shown) {
         return;
@@ -370637,7 +370829,7 @@ function ui__paint_popup(cv) {
         let t = ui__text_of(ui__e.dom, opts[__sal_vi(opts, i)]);
         let spans = [];
         spans.push(ui__span_for(node, t));
-        let p = __salc_typeset_2eParagraph_223072305((() => { const __ref8 = [ui__fc]; const __a11 = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r8 = typeset_NewParagraph(__ref8, spans, __a11); ui__fc = __ref8[0]; return __r8; })());
+        let p = __salc_typeset_2eParagraph_534296417((() => { const __ref8 = [ui__fc]; const __a11 = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r8 = typeset_NewParagraph(__ref8, spans, __a11); ui__fc = __ref8[0]; return __r8; })());
         let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref9 = [p]; const __ref10 = [ui__fc]; const __r9 = typeset_LayoutParagraph(__ref9, __ref10, 0); p = __ref9[0]; ui__fc = __ref10[0]; return __r9; })());
         let tx = rtl ? x + w - 4 - l.width : x + 4;
         (() => { const __a12 = l; const __a13 = tx; const __a14 = oy + (ih - l.height) / 2; const __a15 = lit ? ui__grey(255) : u.color; const __r10 = ui__draw_layout(cv, __a12, __a13, __a14, __a15); return __r10; })();
@@ -370649,7 +370841,7 @@ function ui__paint_popup(cv) {
     opts, undefined;
 }
 16
-ui__paint_marker3001
+ui__paint_marker3015
 function ui__paint_marker(cv, node, b, s, u) {
     b = __salc_ui_2e__Box_565749729(b);
     u = __salc_ui_2e__Used_1763034721(u);
@@ -370692,8 +370884,8 @@ function ui__paint_marker(cv, node, b, s, u) {
     let spans = [];
     let label = `${str_FromInt(BigInt(idx))}.`;
     spans.push(ui__span_for(node, label));
-    let ps = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 };
-    let p = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __r3 = typeset_NewParagraph(__ref, spans, ps); ui__fc = __ref[0]; return __r3; })());
+    let ps = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 };
+    let p = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __r3 = typeset_NewParagraph(__ref, spans, ps); ui__fc = __ref[0]; return __r3; })());
     let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref2 = [p]; const __ref3 = [ui__fc]; const __r4 = typeset_LayoutParagraph(__ref2, __ref3, 0); p = __ref2[0]; ui__fc = __ref3[0]; return __r4; })());
     let x = rtl ? b.x + b.w + u.font * 0.40000000000000002 : b.x - u.font * 0.40000000000000002 - l.width;
     let bl = __sal_len(l.lines) > 0 ? l.lines[__sal_vi(l.lines, 0)].baseline : 0;
@@ -370884,9 +371076,9 @@ function ui__paint_decoration(cv, owner, el, gr, line, ox, oy) {
     }
 }
 19
-ui__paint_selection1721
+ui__paint_selection1720
 function ui__paint_selection(cv, node, f, ox, oy) {
-    f = __salc_ui_2e__Run_1774462097(f);
+    f = __salc_ui_2e__Run_340857913(f);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (!c.focused || c.caret === c.anchor || ui__control_shows_placeholder(node) || !ui__is_text_input(node) || !f.has__para) {
         return;
@@ -370911,9 +371103,9 @@ function ui__paint_selection(cv, node, f, ox, oy) {
     rs, undefined;
 }
 15
-ui__paint_caret1528
+ui__paint_caret1527
 function ui__paint_caret(cv, node, f, ox, oy) {
-    f = __salc_ui_2e__Run_1774462097(f);
+    f = __salc_ui_2e__Run_340857913(f);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     if (!c.focused || !ui__is_text_input(node) || !f.has__para) {
         return;
@@ -370975,9 +371167,9 @@ function ui__paint_run_text(cv, f, group, ox, oy, tint, tint_color) {
     }
 }
 13
-ui__paint_run1716
+ui__paint_run1715
 function ui__paint_run(cv, ri) {
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     if (!f.has__lay) {
         return;
     }
@@ -373509,7 +373701,7 @@ function ui__edit_key(f, k, ctrl, shift) {
     }
 }
 15
-ui__visual_step732
+ui__visual_step731
 function ui__visual_step(f, caret, right, logical) {
     let ri = ui__ctl_run(f);
     let v = ui__control_value(f);
@@ -373517,7 +373709,7 @@ function ui__visual_step(f, caret, right, logical) {
     if (ri < 0 || !plain || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay || ui__e.runs[__sal_vi(ui__e.runs, ri)].para.text !== v) {
         return ui__grapheme_step(f, caret, logical, false);
     }
-    let fc = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let fc = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let np = __salc_typeset_2eTextPosition_1026156564(typeset_MoveVisual(fc.para, fc.lay, { offset: caret, upstream: false, line: 0 }, right));
     if (np.offset === caret) {
         return ui__grapheme_step(f, caret, logical, false);
@@ -373695,7 +373887,7 @@ if ((__msubj62 === "username")) {
     return ((((((((((((kb | ((enter << 4) | 0)) | 0) | ((caps << 8) | 0)) | 0) | ((fix << 10) | 0)) | 0) | ((content << 12) | 0)) | 0) | (multi ? 65536 : 0)) | 0) | ((((f % 2048) | 0) << 20) | 0)) | 0);
 }
 14
-ui__update_ime1125
+ui__update_ime1124
 function ui__update_ime() {
     if (!ui__e.has__win) {
         return;
@@ -373719,7 +373911,7 @@ function ui__update_ime() {
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
         return;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, ui__e.focus)]);
     let r = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(f.para, f.lay, { offset: ui__display_offset(ui__e.focus, c.caret), upstream: false, line: 0 }));
     window_Window_SetImeRect(ui__e.win, f.x + r.x - c.text__scroll, f.y + r.y - c.text__scroll__y, 1, r.height);
@@ -374428,7 +374620,7 @@ function ui__ftracks(v, font) {
     return out;
 }
 14
-ui__flow_style10583
+ui__flow_style10733
 function ui__flow_style(node) {
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, node)]);
     let font = ui__e.us[__sal_vi(ui__e.us, node)].font;
@@ -374497,7 +374689,7 @@ function ui__flow_style(node) {
         }
     }
     f.grow = s.grow;
-    f.shrink = s.shrink;
+    f.shrink = ui__keeps_height(node, s) ? 0 : s.shrink;
     f.basis = __salc_flow_2eLen_2028400516(ui__fdim(s.basis, font));
     f.align__self = ui__falign(s.align__self);
     f.justify__self = ui__falign(s.justify__self);
@@ -374601,6 +374793,7 @@ function ui__flow_style(node) {
     if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent < 0) {
         f.padding = __salc_flow_2eEdges_738271112(flow_Sides(ui__len_sum(f.padding.top, f.margin.top), ui__len_sum(f.padding.end, f.margin.end), ui__len_sum(f.padding.bottom, f.margin.bottom), ui__len_sum(f.padding.start, f.margin.start)));
         f.margin = { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } };
+        (() => { const __ref3 = [f]; const __r2 = ui__center_page(__ref3, s, font); f = __ref3[0]; return __r2; })();
         f.width = __salc_flow_2eLen_2028400516(flow_Px(ui__e.width - ui__e.bar__w));
         f.height = __salc_flow_2eLen_2028400516(flow_Px(ui__e.height - ui__e.bar__h));
         f.min__height = __salc_flow_2eLen_2028400516(flow_Auto());
@@ -374612,6 +374805,58 @@ function ui__flow_style(node) {
         }
     }
     return f;
+}
+16
+ui__keeps_height469
+function ui__keeps_height(node, s) {
+    s = __salc_style_2eStyle_2124023063(s);
+    if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].parent !== 0 || s.height.word !== 0 || s.height.len.pct !== 0) {
+        return false;
+    }
+    let page = ui__e.cs[0];
+    return __sal_obj(page).height.word === style_KW_AUTO && __sal_obj(page).layout__kind !== style_KW_ROW && __sal_obj(page).layout__kind !== style_KW_GRID && __sal_obj(page).layout__kind !== style_KW_STACK;
+}
+15
+ui__center_page1852
+function ui__center_page(f, s, font) {
+    s = __salc_style_2eStyle_2124023063(s);
+    let before = s.margin__start.word === style_KW_AUTO;
+    let after = s.margin__end.word === style_KW_AUTO;
+    if (!before && !after) {
+        return;
+    }
+    let view = ui__e.width - ui__e.bar__w;
+    let w = view;
+    if (s.width.word === 0) {
+        w = ui__abs_len(s.width.len, font, view);
+    } else if (s.width.word !== style_KW_AUTO && s.width.word !== style_KW_FILL) {
+        return;
+    }
+    if (s.max__width.word !== 0 && s.max__width.word !== style_KW_NONE || s.min__width.word !== 0 && s.min__width.word !== style_KW_AUTO) {
+        return;
+    }
+    if (s.max__width.word === 0) {
+        w = math_Min(w, ui__abs_len(s.max__width.len, font, view));
+    }
+    if (s.min__width.word === 0) {
+        w = math_Max(w, ui__abs_len(s.min__width.len, font, view));
+    }
+    w = math_Max(w, ui__abs_len(s.padding__start, font, view) + ui__abs_len(s.padding__end, font, view) + ui__side_w(s.border__start__width, s.border__start__style, font) + ui__side_w(s.border__end__width, s.border__end__style, font));
+    let lead = math_Max(ui__dim_px(s.margin__start, font, view), -ui__abs_len(s.padding__start, font, view));
+    let trail = math_Max(ui__dim_px(s.margin__end, font, view), -ui__abs_len(s.padding__end, font, view));
+    let free = view - w - lead - trail;
+    if (free <= 0) {
+        return;
+    }
+    let share = before && after ? free / 2 : free;
+    if (before) {
+        f[0].padding.start = __salc_flow_2eLen_2028400516(ui__len_sum(f[0].padding.start, flow_Px(share)));
+    }
+    if (after) {
+        f[0].padding.end = __salc_flow_2eLen_2028400516(ui__len_sum(f[0].padding.end, flow_Px(share)));
+    }
+    f[0].max__width = __salc_flow_2eLen_2028400516(flow_NoLimit());
+    f[0].min__width = __salc_flow_2eLen_2028400516(flow_Auto());
 }
 11
 ui__len_sum251
@@ -374852,9 +375097,9 @@ function ui__object_align(node) {
     return 0;
 }
 11
-ui__new_run1331
+ui__new_run1375
 function ui__new_run(owner, first) {
-    let r = { owner: owner, first: first, fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true };
+    let r = { owner: owner, first: first, fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true };
     r.nodes = [];
     r.spans = [];
     r.span__el = [];
@@ -374991,7 +375236,7 @@ function ui__run_fill(r, ri, host) {
     }
 }
 14
-ui__inline_run5032
+ui__inline_run5075
 function ui__inline_run(owner, pfid, nodes) {
     let first = nodes[0][0];
     for (let i = 0; i < __sal_len(nodes[0]); i = ((i + 1) | 0)) {
@@ -375001,9 +375246,9 @@ function ui__inline_run(owner, pfid, nodes) {
             break;
         }
     }
-    let r = __salc_ui_2e__Run_1774462097(ui__new_run(owner, first));
+    let r = __salc_ui_2e__Run_340857913(ui__new_run(owner, first));
     let ri = __sal_len(ui__e.runs);
-    ui__e.runs.push({ owner: owner, first: first, fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true });
+    ui__e.runs.push({ owner: owner, first: first, fid: (-1), nodes: [], spans: [], span__el: [], span__box: [], boxes: [], box__el: [], box__up: [], obj__el: [], grouped: false, breaks: false, pct: false, basis: 0, reach: 0, sig: 0n, pstyle: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, para: { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 }, has__para: false, lay: { lines: [], runs: [], glyphs: [], pieces: [], objects: [], width: 0, height: 0, max__width: 0, truncated: false, overhang: 0 }, lay__w: -9, has__lay: false, alt__lay: [], lay__sig: 0n, alt__w: [], alt__sig: [], control: false, x: 0, y: 0, w: 0, h: 0, ver: 0, synced: 0, alive: true });
     let fs = { layout: flow_LAYOUT_COLUMN, row__gap: { px: 0, pct: 0, kind: 0 }, column__gap: { px: 0, pct: 0, kind: 0 }, align: flow_ALIGN_STRETCH, justify: flow_ALIGN_START, align__content: flow_ALIGN_START, wrap: false, reverse: false, columns: [], rows: [], auto__columns: { min: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max: { px: 0, pct: 0, kind: flow_LEN_AUTO }, fr: 0, fit: false, count: 0, tracks: [] }, auto__rows: { min: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max: { px: 0, pct: 0, kind: flow_LEN_AUTO }, fr: 0, fit: false, count: 0, tracks: [] }, auto__flow: flow_AUTO_FLOW_ROW, grow: 0, shrink: 1, basis: { px: 0, pct: 0, kind: flow_LEN_AUTO }, align__self: flow_ALIGN_AUTO, justify__self: flow_ALIGN_AUTO, column: 0, row: 0, column__span: 1, row__span: 1, order: 0, position: flow_POS_NORMAL, inset: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, layer: 0, width: { px: 0, pct: 0, kind: flow_LEN_AUTO }, height: { px: 0, pct: 0, kind: flow_LEN_AUTO }, min__width: { px: 0, pct: 0, kind: flow_LEN_AUTO }, min__height: { px: 0, pct: 0, kind: flow_LEN_AUTO }, max__width: { px: 0, pct: 0, kind: flow_LEN_NONE }, max__height: { px: 0, pct: 0, kind: flow_LEN_NONE }, aspect__ratio: 0, padding: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, margin: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, border: { top: { px: 0, pct: 0, kind: flow_LEN_NONE }, end: { px: 0, pct: 0, kind: flow_LEN_NONE }, bottom: { px: 0, pct: 0, kind: flow_LEN_NONE }, start: { px: 0, pct: 0, kind: flow_LEN_NONE }, left: { px: 0, pct: 0, kind: flow_LEN_NONE }, right: { px: 0, pct: 0, kind: flow_LEN_NONE } }, overflow__x: flow_OVERFLOW_VISIBLE, overflow__y: flow_OVERFLOW_VISIBLE, visible: true, direction: flow_DIR_INHERIT, text__align: flow_TEXT_START };
     fs.text__align = flow_TEXT_START;
     let id = flow_Tree_Add(ui__e.tree, pfid, fs);
@@ -375018,7 +375263,7 @@ function ui__inline_run(owner, pfid, nodes) {
     (() => { const __ref = [r]; const __r = ui__run_fill(__ref, ri, id); r = __ref[0]; return __r; })();
     {
         const __val = (() => { const __ref2 = [r]; const __r2 = ui__run_pstyle(__ref2, owner); r = __ref2[0]; return __r2; })();
-        r.pstyle = __salc_typeset_2eParagraphStyle_1231765913(__val);
+        r.pstyle = __salc_typeset_2eParagraphStyle_1054557817(__val);
     }
     ui__e.node__run[__sal_vi(ui__e.node__run, first, 1)] = ri;
     if (__sal_len(r.obj__el) > 0) {
@@ -375231,9 +375476,9 @@ function ui__pieces_hash(h, l) {
     return r;
 }
 14
-ui__atoms_show287
+ui__atoms_show286
 function ui__atoms_show(f) {
-    f = __salc_ui_2e__Run_1774462097(f);
+    f = __salc_ui_2e__Run_340857913(f);
     let i = f.obj__el;
     for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
         let el = __sal_vget(i, i2);
@@ -375354,9 +375599,9 @@ function ui__group_at(f, box) {
     return (-1);
 }
 15
-ui__paint_group1764
+ui__paint_group1763
 function ui__paint_group(cv, ri, box, ox, oy) {
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let el = f.box__el[__sal_vi(f.box__el, box)];
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, el)]);
     let u = __salc_ui_2e__Used_1763034721(ui__e.us[__sal_vi(ui__e.us, el)]);
@@ -375389,9 +375634,9 @@ function ui__paint_group(cv, ri, box, ox, oy) {
     paint_FilterChain_Free(chain);
 }
 18
-ui__paint_run_part1679
+ui__paint_run_part1678
 function ui__paint_run_part(cv, ri, group, ox, oy) {
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     for (let i = 0, count = __sal_len(f.lay.pieces); i < count; i++) {
         if (!f.grouped || (() => { const __ref = [f]; const __r = ui__group_at(__ref, f.lay.pieces[__sal_vi(f.lay.pieces, i)].box); f = __ref[0]; return __r; })() === group) {
             (() => { const __ref2 = [f]; const __r2 = ui__paint_piece(cv, __ref2, i, ox, oy); f = __ref2[0]; return __r2; })();
@@ -375434,7 +375679,7 @@ function ui__kb_editing() {
     return ui__e.focus >= 0 && ui__e.focus < __sal_len(ui__e.ctl) && ui__is_text_input(ui__e.focus);
 }
 16
-ui__reveal_caret882
+ui__reveal_caret881
 function ui__reveal_caret(f) {
     if (f < 0 || f >= __sal_len(ui__e.boxes) || !ui__e.boxes[__sal_vi(ui__e.boxes, f)].shown) {
         return;
@@ -375442,7 +375687,7 @@ function ui__reveal_caret(f) {
     let b = __salc_ui_2e__Box_565749729(ui__e.boxes[__sal_vi(ui__e.boxes, f)]);
     let ri = ui__ctl_run(f);
     if (ui__is_textarea(f) && ri >= 0 && ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay && !ui__control_shows_placeholder(f)) {
-        let r = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+        let r = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
         let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, f)]);
         let cr = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(r.para, r.lay, { offset: ui__display_offset(f, c.caret), upstream: false, line: 0 }));
         b.x = r.x + cr.x - c.text__scroll;
@@ -375592,10 +375837,10 @@ function ui__span_for(el, text) {
     return sp;
 }
 13
-ui__pstyle_of1808
+ui__pstyle_of1854
 function ui__pstyle_of(owner) {
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, owner)]);
-    let ps = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 };
+    let ps = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 };
     let rtl = s.direction === style_KW_RTL;
     __swend77: {
         let __swsubj77 = s.text__align;
@@ -375625,6 +375870,7 @@ function ui__pstyle_of(owner) {
         }
     }
     ps.direction = rtl ? typeset_TextDirRTL : s.direction === style_KW_LTR ? typeset_TextDirLTR : typeset_TextDirAuto;
+    ps.tab__size = s.tab__size;
     let keep = s.white__space === style_KW_KEEP;
     if (s.white__space === style_KW_PRE_LINE && s.wrap__text) {
         ps.white__space = 4;
@@ -375659,7 +375905,7 @@ function ui__no_letters(t) {
 14
 ui__run_pstyle561
 function ui__run_pstyle(r, owner) {
-    let ps = __salc_typeset_2eParagraphStyle_1231765913(ui__pstyle_of(owner));
+    let ps = __salc_typeset_2eParagraphStyle_1054557817(ui__pstyle_of(owner));
     if (ui__e.us[__sal_vi(ui__e.us, owner)].dir__set) {
         return ps;
     }
@@ -375701,13 +375947,10 @@ function ui__grow_ids(id) {
         ui__e.flow__node.push((-1));
     }
 }
-15
-ui__control_run836
-function ui__control_run(node) {
-    let r = __salc_ui_2e__Run_1774462097(ui__new_run(node, node));
-    r.control = true;
-    (() => { const __ref = [r]; const __a = node; const __a2 = ui__control_text(node); const __r = ui__run_span(__ref, __a, __a2, (-1)); r = __ref[0]; return __r; })();
-    let ps = __salc_typeset_2eParagraphStyle_1231765913(ui__pstyle_of(node));
+18
+ui__control_pstyle410
+function ui__control_pstyle(node) {
+    let ps = __salc_typeset_2eParagraphStyle_1054557817(ui__pstyle_of(node));
     if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].k === ui__K_TEXTAREA) {
         ps.white__space = 3;
     } else {
@@ -375718,7 +375961,15 @@ function ui__control_run(node) {
     if (ui__is_button_input(node)) {
         ps.align = 4;
     }
-    r.pstyle = __salc_typeset_2eParagraphStyle_1231765913(ps);
+    return ps;
+}
+15
+ui__control_run500
+function ui__control_run(node) {
+    let r = __salc_ui_2e__Run_340857913(ui__new_run(node, node));
+    r.control = true;
+    (() => { const __ref = [r]; const __a = node; const __a2 = ui__control_text(node); const __r = ui__run_span(__ref, __a, __a2, (-1)); r = __ref[0]; return __r; })();
+    r.pstyle = __salc_typeset_2eParagraphStyle_1054557817(ui__control_pstyle(node));
     ui__e.runs.push(r);
     ui__e.node__run[__sal_vi(ui__e.node__run, node, 1)] = __sal_o32(__sal_len(ui__e.runs) - 1, 1);
 }
@@ -375870,10 +376121,10 @@ function ui__run_para(ri) {
         __sal_obj(r).spans[0] = sp;
     }
     if (__sal_len(__sal_obj(r).boxes) === 0 && __sal_len(__sal_obj(r).obj__el) === 0) {
-        __sal_obj(r).para = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __r = typeset_NewParagraph(__ref, __sal_obj(r).spans, __sal_obj(r).pstyle); ui__fc = __ref[0]; return __r; })());
+        __sal_obj(r).para = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __r = typeset_NewParagraph(__ref, __sal_obj(r).spans, __sal_obj(r).pstyle); ui__fc = __ref[0]; return __r; })());
     } else {
         let strut = __salc_typeset_2eSpanMetrics_462065409((() => { const __ref2 = [ui__fc]; const __a = ui__span_for(__sal_obj(r).owner, ""); const __r2 = typeset_MeasureSpan(__ref2, __a); ui__fc = __ref2[0]; return __r2; })());
-        let ps = __salc_typeset_2eParagraphStyle_1231765913(__sal_obj(r).pstyle);
+        let ps = __salc_typeset_2eParagraphStyle_1054557817(__sal_obj(r).pstyle);
         ps.strut__ascent = strut.line__ascent;
         ps.strut__descent = strut.line__descent;
         ps.x__height = strut.x__height;
@@ -375881,16 +376132,16 @@ function ui__run_para(ri) {
         for (let i = 0, count = __sal_len(__sal_obj(r).obj__el); i < count; i++) {
             objects.push({ width: 0, ascent: 0, descent: 0, align: 0 });
         }
-        __sal_obj(r).para = __salc_typeset_2eParagraph_223072305((() => { const __ref3 = [ui__fc]; const __r3 = typeset_NewInlineParagraph(__ref3, __sal_obj(r).spans, __sal_obj(r).boxes, objects, ps); ui__fc = __ref3[0]; return __r3; })());
+        __sal_obj(r).para = __salc_typeset_2eParagraph_534296417((() => { const __ref3 = [ui__fc]; const __r3 = typeset_NewInlineParagraph(__ref3, __sal_obj(r).spans, __sal_obj(r).boxes, objects, ps); ui__fc = __ref3[0]; return __r3; })());
         objects, undefined;
     }
     __sal_obj(r).has__para = true;
 }
 14
-ui__run_layout2193
+ui__run_layout2192
 function ui__run_layout(ri, width) {
     ui__run_para(ri);
-    let r0 = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let r0 = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let sig = r0.sig;
     if (r0.has__lay && r0.lay__w === width && (__sal_av(r0.lay__sig) === __sal_av(sig))) {
         return;
@@ -375954,9 +376205,9 @@ function ui__run_drop_cache(ri) {
     __sal_obj(r).ver = __sal_o32(__sal_obj(r).ver + 1);
 }
 14
-ui__wrap_width445
+ui__wrap_width444
 function ui__wrap_width(ri, cw) {
-    let r = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let r = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let ws = r.pstyle.white__space;
     if (ws === 2 || ws === 1) {
         if (r.pstyle.ellipsis && cw > 0) {
@@ -375973,10 +376224,10 @@ function ui__wrap_width(ri, cw) {
     return cw + 0.01;
 }
 15
-ui__measure_run663
+ui__measure_run662
 function ui__measure_run(ri, cw) {
     let ww = ui__fit_run(ri, cw);
-    let r = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let r = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let l = __salc_typeset_2eTextLayout_1969028093(r.lay);
     let w = l.width;
     if (__sal_len(l.lines) > 1 && cw > 0 && ww > 0) {
@@ -376034,7 +376285,7 @@ function ui__natural(node, w, h) {
     return true;
 }
 19
-ui__measure_control3126
+ui__measure_control3125
 function ui__measure_control(node, cw, ch) {
     let cur_node = __salc_ui_2e__Node_826628005(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)]);
     let s = __salc_style_2eStyle_2124023063(ui__e.cs[__sal_vi(ui__e.cs, node)]);
@@ -376075,7 +376326,7 @@ function ui__measure_control(node, cw, ch) {
             lw = cw + 0.01;
         }
         ui__run_layout(ri, lw);
-        let r = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+        let r = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
         let w = r.lay.width;
         if (cur_node.k === ui__K_SELECT) {
             let longest = 0;
@@ -376108,11 +376359,11 @@ function ui__measure_control(node, cw, ch) {
     return { w: 0, h: 0, baseline: -1, last__baseline: -1 };
 }
 14
-ui__text_width625
+ui__text_width639
 function ui__text_width(node, t) {
     let spans = [];
     spans.push(ui__span_for(node, t));
-    let p = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let p = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
     let w = typeset_MaxContentWidth(p);
     (() => { const __ref2 = [p]; const __r2 = typeset_FreeParagraph(__ref2); p = __ref2[0]; return __r2; })();
     spans, undefined;
@@ -376151,15 +376402,12 @@ function ui__apply_scrolls() {
     }
 }
 16
-ui__bar_room_set465
+ui__bar_room_set288
 function ui__bar_room_set(w, h) {
     ui__e.bar__w = w;
     ui__e.bar__h = h;
     let id = ui__e.fid[__sal_vi(ui__e.fid, 0)];
-    let fs = __salc_flow_2eFlowStyle_24092188(flow_Tree_Style(ui__e.tree, id));
-    fs.width = __salc_flow_2eLen_2028400516(flow_Px(ui__e.width - w));
-    fs.height = __salc_flow_2eLen_2028400516(flow_Px(ui__e.height - h));
-    flow_Tree_SetStyle(ui__e.tree, id, fs);
+    ((__at, __at2) => flow_Tree_SetStyle(ui__e.tree, __at, __at2))(id, ui__flow_style(0));
     flow_Tree_Layout(ui__e.tree, ui__e.width - w, ui__e.height - h);
 }
 17
@@ -376293,7 +376541,7 @@ function ui__sync_restyled() {
     __sal_vclear(ui__e.restyled);
 }
 14
-ui__retext_run1231
+ui__retext_run1330
 function ui__retext_run(ri) {
     let r = ui__e.runs[ri];
     if (ui__e.syncing) {
@@ -376305,6 +376553,7 @@ function ui__retext_run(ri) {
     if (__sal_obj(r).control) {
         let ctl = __sal_obj(r).owner;
         ui__run_clear([__sal_obj(r)]);
+        __sal_obj(r).pstyle = __salc_typeset_2eParagraphStyle_1054557817(ui__control_pstyle(ctl));
         (() => { const __a = [__sal_obj(r)]; const __a2 = ctl; const __a3 = ui__control_text(ctl); const __r2 = ui__run_span(__a, __a2, __a3, (-1)); return __r2; })();
         ui__run_drop_cache(ri);
         ui__e.dirty__layout = true;
@@ -376318,7 +376567,7 @@ function ui__retext_run(ri) {
     ui__run_clear([__sal_obj(r)]);
     let owner = __sal_obj(r).owner;
     ui__run_fill([__sal_obj(r)], ri, (-1));
-    __sal_obj(r).pstyle = __salc_typeset_2eParagraphStyle_1231765913(ui__run_pstyle([__sal_obj(r)], owner));
+    __sal_obj(r).pstyle = __salc_typeset_2eParagraphStyle_1054557817(ui__run_pstyle([__sal_obj(r)], owner));
     ui__run_drop_cache(ri);
     if (__sal_obj(r).fid >= 0) {
         flow_Tree_MarkDirty(ui__e.tree, __sal_obj(r).fid);
@@ -377020,7 +377269,7 @@ function ui__map_pinch(node, scale) {
     ui__map_zoom_to(map, __sal_o32(ui__mpinch + Math.min(Math.max(Math.trunc(math_Round(log(scale) / log(2))) || 0, -2147483648), 2147483647)));
 }
 21
-ui__paint_attribution1696
+ui__paint_attribution1710
 function ui__paint_attribution(cv, map) {
     let text = ui__attr(ui__e.dom, map, "data-attribution");
     if (__sal_len(text) === 0) {
@@ -377032,7 +377281,7 @@ function ui__paint_attribution(cv, map) {
     let span = __salc_typeset_2eTextSpan_1020842215(ui__span_for(map, text));
     span.size = 11 * k;
     spans.push(span);
-    let p = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let p = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
     let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref2 = [p]; const __ref3 = [ui__fc]; const __r2 = typeset_LayoutParagraph(__ref2, __ref3, 0); p = __ref2[0]; ui__fc = __ref3[0]; return __r2; })());
     let w = l.width + 12 * k;
     let h = l.height + 2 * k;
@@ -379276,7 +379525,7 @@ function ui__chart_nice(x) {
     return share <= 5 ? 5 * unit : 10 * unit;
 }
 14
-ui__chart_text1513
+ui__chart_text1527
 function ui__chart_text(cv, p, text, x, base, way, size, weight, c) {
     p = __salc_ui_2e__Plot_1822103552(p);
     c = __salc_paint_2eColor_703796795(c);
@@ -379286,7 +379535,7 @@ function ui__chart_text(cv, p, text, x, base, way, size, weight, c) {
     span.weight = weight;
     span.line__height = size * 1.3332999999999999;
     spans.push(span);
-    let para = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let para = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
     let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref2 = [para]; const __ref3 = [ui__fc]; const __r2 = typeset_LayoutParagraph(__ref2, __ref3, 0); para = __ref2[0]; ui__fc = __ref3[0]; return __r2; })());
     let w = l.width;
     let line = __sal_len(l.lines) > 0 ? l.lines[__sal_vi(l.lines, 0)].baseline : 0;
@@ -388642,13 +388891,13 @@ function ui__sh_check() {
     }
 }
 12
-ui__sh_point763
+ui__sh_point762
 function ui__sh_point(node, off, x, y, h) {
     let ri = ui__ctl_run(node);
     if (ri < 0 || !ui__e.runs[__sal_vi(ui__e.runs, ri)].has__lay) {
         return false;
     }
-    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
     let c = __salc_ui_2e__Ctl_2085503660(ui__e.ctl[__sal_vi(ui__e.ctl, node)]);
     let r = __salc_typeset_2eTextRect_330055285(typeset_CaretRect(f.para, f.lay, { offset: ui__display_offset(node, off), upstream: false, line: 0 }));
     x[0] = f.x + r.x - c.text__scroll;
@@ -388755,12 +389004,12 @@ function ui__sh_items(out) {
     }
 }
 12
-ui__sh_width966
+ui__sh_width980
 function ui__sh_width(id) {
     let t = ui__sh_label(id);
     let spans = [];
     spans.push(ui__span_for(ui__sh_node, t));
-    let p = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let p = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
     let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref2 = [p]; const __ref3 = [ui__fc]; const __r2 = typeset_LayoutParagraph(__ref2, __ref3, 0); p = __ref2[0]; ui__fc = __ref3[0]; return __r2; })());
     let w = l.width + 28;
     (() => { const __ref4 = [l]; const __r3 = typeset_FreeLayout(__ref4); l = __ref4[0]; return __r3; })();
@@ -388930,7 +389179,7 @@ function ui__sh_drag_start(which) {
     ui__e.full = true;
 }
 15
-ui__paint_selui3378
+ui__paint_selui3392
 function ui__paint_selui(cv) {
     if (!ui__sh_valid()) {
         return;
@@ -388967,7 +389216,7 @@ function ui__paint_selui(cv) {
         let t = ui__sh_label(id);
         let spans = [];
         spans.push(ui__span_for(ui__sh_node, t));
-        let p = __salc_typeset_2eParagraph_223072305((() => { const __ref7 = [ui__fc]; const __a14 = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r7 = typeset_NewParagraph(__ref7, spans, __a14); ui__fc = __ref7[0]; return __r7; })());
+        let p = __salc_typeset_2eParagraph_534296417((() => { const __ref7 = [ui__fc]; const __a14 = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r7 = typeset_NewParagraph(__ref7, spans, __a14); ui__fc = __ref7[0]; return __r7; })());
         let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref8 = [p]; const __ref9 = [ui__fc]; const __r8 = typeset_LayoutParagraph(__ref8, __ref9, 0); p = __ref8[0]; ui__fc = __ref9[0]; return __r8; })());
         (() => { const __a15 = l; const __a16 = cx + ui__SH_PAD; const __a17 = bty + (ui__SH_BAR - l.height) / 2; const __a18 = ui__grey(255); const __r9 = ui__draw_layout(cv, __a15, __a16, __a17, __a18); return __r9; })();
         (() => { const __ref10 = [l]; const __r10 = typeset_FreeLayout(__ref10); l = __ref10[0]; return __r10; })();
@@ -389628,7 +389877,7 @@ function ui__corner_in(s, node) {
     return ui__hits(s, q.x, q.y, q.x + r.top__left__x, q.y + r.top__left__y) || ui__hits(s, x1 - r.top__right__x, q.y, x1, q.y + r.top__right__y) || ui__hits(s, x1 - r.bottom__right__x, y1 - r.bottom__right__y, x1, y1) || ui__hits(s, q.x, y1 - r.bottom__left__y, q.x + r.bottom__left__x, y1);
 }
 15
-ui__flat_behind3378
+ui__flat_behind3377
 function ui__flat_behind(s) {
     s = __salc_ui_2e__Shift_879513773(s);
     let n = s.node;
@@ -389675,7 +389924,7 @@ function ui__flat_behind(s) {
                 let k = __sal_vget(i5, i6);
                 let ri = ui__e.node__run[__sal_vi(ui__e.node__run, k)];
                 if (ri >= 0 && !ui__e.runs[__sal_vi(ui__e.runs, ri)].control) {
-                    let f = __salc_ui_2e__Run_1774462097(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
+                    let f = __salc_ui_2e__Run_340857913(ui__e.runs[__sal_vi(ui__e.runs, ri)]);
                     let e = ui__run_shadow_ext(f) + 4;
                     let fw = math_Max(f.w, f.lay.width);
                     let fh = math_Max(f.h, f.lay.height);
@@ -392016,12 +392265,12 @@ function ui__wv_key(node) {
     return at < 0 ? 0n : BigInt(ui__e.frames__web[__sal_vi(ui__e.frames__web, at)].state);
 }
 11
-ui__wv_line1189
+ui__wv_line1203
 function ui__wv_line(cv, node, text, x, y, w, col) {
     col = __salc_paint_2eColor_703796795(col);
     let spans = [];
     spans.push(ui__span_for(node, text));
-    let p = __salc_typeset_2eParagraph_223072305((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
+    let p = __salc_typeset_2eParagraph_534296417((() => { const __ref = [ui__fc]; const __a = { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }; const __r = typeset_NewParagraph(__ref, spans, __a); ui__fc = __ref[0]; return __r; })());
     let l = __salc_typeset_2eTextLayout_1969028093((() => { const __ref2 = [p]; const __ref3 = [ui__fc]; const __r2 = typeset_LayoutParagraph(__ref2, __ref3, w); p = __ref2[0]; ui__fc = __ref3[0]; return __r2; })());
     (() => { const __a2 = l; const __a3 = x + math_Max(0, (w - l.width) / 2); const __a4 = y; const __a5 = col; const __r3 = ui__draw_layout(cv, __a2, __a3, __a4, __a5); return __r3; })();
     let h = l.height;
@@ -392739,19 +392988,19 @@ function __salc_ui_2ePaintOp_1367254364(o) {
     return { kind: o.kind, x: o.x, y: o.y, w: o.w, h: o.h, color: __salc_paint_2eColor_703796795(o.color), radii: __salc_paint_2eRadii_1778477670(o.radii), rounded: o.rounded, border: __salc_paint_2eBorder_639739942(o.border), width: o.width, offset: o.offset, style: o.style, opacity: o.opacity, transform: __salc_paint_2eTransform_953667061(o.transform), font: __salc_typeset_2eFont_2133871925(o.font), size: o.size, ids: o.ids, xs: o.xs, ys: o.ys, texts: o.texts, verbs: o.verbs, points: o.points, fill: o.fill, even__odd: o.even__odd, stroke: __salc_paint_2eStroke_1369579053(o.stroke), image: __salc_paint_2eCanvas_132772276(o.image), gradient: __salc_paint_2eGradient_2142849317(o.gradient), shadow: __salc_paint_2eShadow_1856622424(o.shadow), tile__x: o.tile__x, tile__y: o.tile__y, tile__w: o.tile__w, tile__h: o.tile__h, text: o.text };
 }
 42
-__salc_typeset_2eParagraphStyle_1231765913330
-function __salc_typeset_2eParagraphStyle_1231765913(o) {
-    return { align: o.align, direction: o.direction, white__space: o.white__space, overflow__wrap: o.overflow__wrap, max__lines: o.max__lines, ellipsis: o.ellipsis, lang: o.lang, strut__ascent: o.strut__ascent, strut__descent: o.strut__descent, x__height: o.x__height };
+__salc_typeset_2eParagraphStyle_1054557817354
+function __salc_typeset_2eParagraphStyle_1054557817(o) {
+    return { align: o.align, direction: o.direction, white__space: o.white__space, overflow__wrap: o.overflow__wrap, max__lines: o.max__lines, ellipsis: o.ellipsis, lang: o.lang, strut__ascent: o.strut__ascent, strut__descent: o.strut__descent, x__height: o.x__height, tab__size: o.tab__size };
 }
 36
-__salc_typeset_2eParagraph_223072305420
-function __salc_typeset_2eParagraph_223072305(o) {
-    return { text: o.text, style: __salc_typeset_2eParagraphStyle_1231765913(o.style), spans: o.spans, span__starts: o.span__starts, chars: o.chars, runs: o.runs, glyphs: o.glyphs, boxes: o.boxes, objects: o.objects, box__ranges: o.box__ranges, object__cp: o.object__cp, tops: o.tops, bottoms: o.bottoms, min__content: o.min__content, max__content: o.max__content };
+__salc_typeset_2eParagraph_534296417446
+function __salc_typeset_2eParagraph_534296417(o) {
+    return { text: o.text, style: __salc_typeset_2eParagraphStyle_1054557817(o.style), spans: o.spans, span__starts: o.span__starts, chars: o.chars, runs: o.runs, glyphs: o.glyphs, boxes: o.boxes, objects: o.objects, box__ranges: o.box__ranges, object__cp: o.object__cp, tab__stops: o.tab__stops, tops: o.tops, bottoms: o.bottoms, min__content: o.min__content, max__content: o.max__content };
 }
-28
-__salc_ui_2e__Run_1774462097764
-function __salc_ui_2e__Run_1774462097(o) {
-    return { owner: o.owner, first: o.first, fid: o.fid, nodes: o.nodes, spans: o.spans, span__el: o.span__el, span__box: o.span__box, boxes: o.boxes, box__el: o.box__el, box__up: o.box__up, obj__el: o.obj__el, grouped: o.grouped, breaks: o.breaks, pct: o.pct, basis: o.basis, reach: o.reach, sig: o.sig, pstyle: __salc_typeset_2eParagraphStyle_1231765913(o.pstyle), para: __salc_typeset_2eParagraph_223072305(o.para), has__para: o.has__para, lay: __salc_typeset_2eTextLayout_1969028093(o.lay), lay__w: o.lay__w, has__lay: o.has__lay, alt__lay: o.alt__lay, lay__sig: o.lay__sig, alt__w: o.alt__w, alt__sig: o.alt__sig, control: o.control, x: o.x, y: o.y, w: o.w, h: o.h, ver: o.ver, synced: o.synced, alive: o.alive };
+27
+__salc_ui_2e__Run_340857913763
+function __salc_ui_2e__Run_340857913(o) {
+    return { owner: o.owner, first: o.first, fid: o.fid, nodes: o.nodes, spans: o.spans, span__el: o.span__el, span__box: o.span__box, boxes: o.boxes, box__el: o.box__el, box__up: o.box__up, obj__el: o.obj__el, grouped: o.grouped, breaks: o.breaks, pct: o.pct, basis: o.basis, reach: o.reach, sig: o.sig, pstyle: __salc_typeset_2eParagraphStyle_1054557817(o.pstyle), para: __salc_typeset_2eParagraph_534296417(o.para), has__para: o.has__para, lay: __salc_typeset_2eTextLayout_1969028093(o.lay), lay__w: o.lay__w, has__lay: o.has__lay, alt__lay: o.alt__lay, lay__sig: o.lay__sig, alt__w: o.alt__w, alt__sig: o.alt__sig, control: o.control, x: o.x, y: o.y, w: o.w, h: o.h, ver: o.ver, synced: o.synced, alive: o.alive };
 }
 35
 __salc_typeset_2eTextRect_330055285117
@@ -406576,7 +406825,7 @@ function style_Inherit(parent, child) {
     }
 }
 13
-style_Default14242
+style_Default14244
 function style_Default(element) {
     let s = __salc_style_2eStyle_2124023063(style__blank_style());
     let key = style__element_key(element);
@@ -406791,7 +407040,7 @@ function style_Default(element) {
         }
         if ((__swsubj14 === ("progress"))) {
             (() => { const __ref59 = [s.width]; const __r59 = style__dim_em(__ref59, 10); s.width = __ref59[0]; return __r59; })();
-            (() => { const __ref60 = [s.height]; const __r60 = style__dim_em(__ref60, 1); s.height = __ref60[0]; return __r60; })();
+            (() => { const __ref60 = [s.height]; const __r60 = style__dim_em(__ref60, 0.5); s.height = __ref60[0]; return __r60; })();
             break __swend14;
         }
     }
@@ -408474,7 +408723,7 @@ function style_Css(prop, v) {
     return style__ccss(prop, v);
 }
 13
-style_BaseCss13016
+style_BaseCss13793
 function style_BaseCss() {
     let box = { layout__kind: style_KW_COLUMN, gap__row: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, gap__column: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, align: style_KW_STRETCH, justify: style_KW_START, align__content: style_KW_START, wrap: false, reverse: false, columns: [], rows: [], auto__columns: [], auto__rows: [], auto__flow: style_KW_ROW, grow: 0, shrink: 1, basis: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, align__self: style_KW_AUTO, justify__self: style_KW_AUTO, column: 0, row: 0, column__span: 1, row__span: 1, order: 0, position: style_KW_NORMAL, inset__top: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, inset__end: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, inset__bottom: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, inset__start: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, layer: 0, width: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, height: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, min__width: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, min__height: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, max__width: { word: style_KW_NONE, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, max__height: { word: style_KW_NONE, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, aspect__ratio: 0, padding__top: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, padding__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, padding__bottom: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, padding__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, margin__top: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, margin__end: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, margin__bottom: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, margin__start: { word: 0, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, overflow__x: style_KW_VISIBLE, overflow__y: style_KW_VISIBLE, visible: true, clip: false, background: [], background__size__x: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, background__size__y: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, background__x: { word: style_KW_START, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, background__y: { word: style_KW_TOP, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, background__repeat: style_KW_FALSE, border__top__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, border__top__style: style_KW_SOLID, border__top__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__end__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, border__end__style: style_KW_SOLID, border__end__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__bottom__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, border__bottom__style: style_KW_SOLID, border__bottom__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, border__start__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, border__start__style: style_KW_SOLID, border__start__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, radius__top__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, radius__top__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, radius__bottom__end: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, radius__bottom__start: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, outline__width: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, outline__style: style_KW_SOLID, outline__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, outline__offset: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, shadow: [], opacity: 1, blur: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, brightness: 1, contrast: 1, grayscale: 0, saturate: 1, sepia: 0, invert: 0, hue__rotate: 0, backdrop__blur: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, backdrop__brightness: 1, backdrop__contrast: 1, backdrop__grayscale: 0, backdrop__saturate: 1, backdrop__sepia: 0, backdrop__invert: 0, backdrop__hue__rotate: 0, blend: style_KW_NORMAL, translate__x: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, translate__y: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, rotate: 0, scale__x: 1, scale__y: 1, skew__x: 0, skew__y: 0, tilt__x: 0, tilt__y: 0, tilt__distance: 800, origin__x: { word: style_KW_CENTER, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, origin__y: { word: style_KW_CENTER, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, cursor: style_KW_AUTO, interactive: true, selectable: true, image__fit: style_KW_FILL, accent: { r: 0.10196078431372549, g: 0.45098039215686275, b: 0.90980392156862744, a: 1, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, caret: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, scrollbar: style_KW_AUTO, scrollbar__thumb: { r: 0, g: 0, b: 0, a: 0.40000000000000002, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, scrollbar__track: { r: 0, g: 0, b: 0, a: 0, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, color: { r: 0, g: 0, b: 0, a: 1, current: false, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, font: [], font__size: { px: 16, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, font__weight: 400, italic: false, line__height: 1.5, line__height__len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, letter__spacing: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, word__spacing: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 }, text__align: style_KW_START, decoration: style_KW_NONE, decoration__color: { r: 0, g: 0, b: 0, a: 1, current: true, has__dark: false, dark__r: 0, dark__g: 0, dark__b: 0, dark__a: 1, dark__current: false }, decoration__style: style_KW_SOLID, decoration__thickness: { word: style_KW_AUTO, len: { px: 0, pct: 0, em: 0, rem: 0, vw: 0, vh: 0, vmin: 0, vmax: 0, fr: 0, viewport: 0 } }, transform__text: style_KW_NONE, wrap__text: true, break__words: false, max__lines: 0, ellipsis: false, direction: style_KW_AUTO, white__space: style_KW_NORMAL, text__shadow: [], font__features: [], clip__path: [], font__palette: [], list__style: [], transition: [], transition__props: [], tab__size: 8, touch__action: style_KW_AUTO, clip__text: false, drop__shadow: [], mask__image: [] };
     let page = __salc_style_2eStyle_2124023063(style_Default("page"));
@@ -408530,6 +408779,13 @@ function style_BaseCss() {
         }
         (() => { const __ref7 = [s]; const __r7 = style__free_style(__ref7); s = __ref7[0]; return __r7; })();
     }
+    b += `:where(progress){appearance:none;-webkit-appearance:none;border-radius:4px;overflow:hidden;background-color:#e6e6e6}\n`;
+    b += `:where(progress)::-webkit-progress-bar{background:none}\n`;
+    b += `:where(progress)::-webkit-progress-value{background:var(--salam-accent);border-radius:4px}\n`;
+    b += `:where(progress)::-moz-progress-bar{background:var(--salam-accent);border-radius:4px}\n`;
+    b += `:where(progress:indeterminate){background-image:linear-gradient(var(--salam-accent) 0 0);background-size:30% 100%;background-position:var(--salam-start,left) top;background-repeat:no-repeat}\n`;
+    b += `:where(progress:indeterminate)::-moz-progress-bar{background:none}\n`;
+    b += `:where(progress:indeterminate:dir(rtl)){background-position:right top}\n`;
     (() => { const __ref8 = [page]; const __r8 = style__free_style(__ref8); page = __ref8[0]; return __r8; })();
     (() => { const __ref9 = [box]; const __r9 = style__free_style(__ref9); box = __ref9[0]; return __r9; })();
     (() => { const __ref10 = [nested]; const __r10 = style__free_texts(__ref10); nested = __ref10[0]; return __r10; })();
@@ -414514,7 +414770,7 @@ const typeset__TTF_MAX_DEPTH = 5;
 typeset__TTF_MAX_WORK36
 const typeset__TTF_MAX_WORK = 1024;
 3
-42825
+43325
 typeset__arabic_form_base5734
 function typeset__arabic_form_base(cp, count) {
     count[0] = 0;
@@ -415753,8 +416009,26 @@ function typeset__cp_at_offset(p, off) {
     }
     return lo;
 }
+23
+typeset__placed_advance639
+function typeset__placed_advance(p, l, gr, q) {
+    l = __salc_typeset_2eTextLayout_1969028093(l);
+    gr = __salc_typeset_2eGlyphRun_453762581(gr);
+    let c = p[0].chars[q];
+    if (__sal_obj(c).cp === 9 && __sal_len(p[0].tab__stops) > 0) {
+        let i = gr.glyph__start;
+        while (i < __sal_len(l.glyphs)) {
+            let g = __salc_typeset_2ePlacedGlyph_1429131032(__sal_vget(l.glyphs, i));
+            if (g.cluster === __sal_obj(c).offset) {
+                return typeset__to26(g.advance);
+            }
+            i = __sal_o32(i + 1);
+        }
+    }
+    return __sal_o32(__sal_obj(c).advance - __sal_obj(c).edge, 1);
+}
 19
-typeset__line_units2467
+typeset__line_units2425
 function typeset__line_units(p, l, li, out) {
     l = __salc_typeset_2eTextLayout_1969028093(l);
     __sal_vclear(out[0]);
@@ -415783,7 +416057,7 @@ function typeset__line_units(p, l, li, out) {
             if (!(trailing && collapse)) {
                 let q = a;
                 while (q < b) {
-                    w = __sal_o32(w + __sal_o32(__sal_obj(p[0].chars[q]).advance - __sal_obj(p[0].chars[q]).edge, 1));
+                    w = __sal_o32(w + typeset__placed_advance(p, l, gr, q));
                     if (lb.space__extra !== 0 && typeset__cf(p, q, typeset__CF_SPACE) && !typeset__cf(p, q, typeset__CF_HIDDEN)) {
                         w = __sal_o32(w + lb.space__extra);
                     }
@@ -415898,9 +416172,9 @@ function typeset__caret_x(p, l, li, off, upstream) {
 15
 typeset_HitTest2219
 function typeset_HitTest(p0, l, x, y) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
     l = __salc_typeset_2eTextLayout_1969028093(l);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let pos = { offset: 0, upstream: false, line: 0 };
     let n = __sal_len(l.lines);
     if (n === 0) {
@@ -415955,10 +416229,10 @@ function typeset_HitTest(p0, l, x, y) {
 17
 typeset_CaretRect715
 function typeset_CaretRect(p0, l, pos) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
     l = __salc_typeset_2eTextLayout_1969028093(l);
     pos = __salc_typeset_2eTextPosition_1026156564(pos);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let r = { x: 0, y: 0, width: 0, height: 0 };
     if (__sal_len(l.lines) === 0) {
         return r;
@@ -415973,9 +416247,9 @@ function typeset_CaretRect(p0, l, pos) {
 22
 typeset_SelectionRects2104
 function typeset_SelectionRects(p0, l, from, to_offset) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
     l = __salc_typeset_2eTextLayout_1969028093(l);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let out = [];
     let a = from;
     let b = to_offset;
@@ -416032,8 +416306,8 @@ function typeset_SelectionRects(p0, l, from, to_offset) {
 20
 typeset_NextGrapheme699
 function typeset_NextGrapheme(p0, offset) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let n = __sal_len(p.chars);
     let k = (() => { const __ref = [p]; const __r = typeset__cp_at_offset(__ref, offset); p = __ref[0]; return __r; })();
     if (k < n && __sal_vget(p.chars, k).offset === offset) {
@@ -416047,8 +416321,8 @@ function typeset_NextGrapheme(p0, offset) {
 20
 typeset_PrevGrapheme632
 function typeset_PrevGrapheme(p0, offset) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let k = __sal_o32((() => { const __ref = [p]; const __r = typeset__cp_at_offset(__ref, offset); p = __ref[0]; return __r; })() - 1, 1);
     while (k > 0 && !(() => { const __ref2 = [p]; const __r2 = typeset__cf(__ref2, k, typeset__CF_GSTART); p = __ref2[0]; return __r2; })()) {
         k = __sal_o32(k - 1, 1);
@@ -416061,8 +416335,8 @@ function typeset_PrevGrapheme(p0, offset) {
 19
 typeset_NextWordEnd775
 function typeset_NextWordEnd(p0, offset) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let n = __sal_len(p.chars);
     let k = (() => { const __ref = [p]; const __r = typeset__cp_at_offset(__ref, offset); p = __ref[0]; return __r; })();
     while (k < n && !(() => { const __ref2 = [p]; const __r2 = typeset__cf(__ref2, k, typeset__CF_WORD); p = __ref2[0]; return __r2; })()) {
@@ -416076,8 +416350,8 @@ function typeset_NextWordEnd(p0, offset) {
 21
 typeset_PrevWordStart823
 function typeset_PrevWordStart(p0, offset) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let k = (() => { const __ref = [p]; const __r = typeset__cp_at_offset(__ref, offset); p = __ref[0]; return __r; })();
     while (k > 0 && !(() => { const __ref2 = [p]; const __a = __sal_o32(k - 1, 1); const __r2 = typeset__cf(__ref2, __a, typeset__CF_WORD); p = __ref2[0]; return __r2; })()) {
         k = __sal_o32(k - 1, 1);
@@ -416090,10 +416364,10 @@ function typeset_PrevWordStart(p0, offset) {
 18
 typeset_MoveVisual2793
 function typeset_MoveVisual(p0, l, pos, right) {
-    p0 = __salc_typeset_2eParagraph_223072305(p0);
+    p0 = __salc_typeset_2eParagraph_534296417(p0);
     l = __salc_typeset_2eTextLayout_1969028093(l);
     pos = __salc_typeset_2eTextPosition_1026156564(pos);
-    let p = __salc_typeset_2eParagraph_223072305(p0);
+    let p = __salc_typeset_2eParagraph_534296417(p0);
     let out = __salc_typeset_2eTextPosition_1026156564(pos);
     let n = __sal_len(l.lines);
     if (n === 0) {
@@ -417567,7 +417841,7 @@ function typeset__push_line(lines, s, e, hard) {
     lines[0].push(l);
 }
 20
-typeset__break_lines2302
+typeset__break_lines2617
 function typeset__break_lines(p, max26, lines) {
     let n = __sal_len(p[0].chars);
     if (n === 0) {
@@ -417576,10 +417850,12 @@ function typeset__break_lines(p, max26, lines) {
     }
     let wrap = max26 > 0 && typeset__ws_wraps(p[0].style.white__space);
     let split = p[0].style.overflow__wrap !== 0;
+    let limit = wrap ? max26 : 0;
     let line_s = 0;
     let cur = 0;
     let has = false;
     let piece_s = 0;
+    typeset__set_tabs(p, 0, limit);
     let i = 1;
     while (i <= n) {
         let b = i === n ? typeset__BRK_MUST : __sal_vget(p[0].chars, i).brk;
@@ -417592,6 +417868,8 @@ function typeset__break_lines(p, max26, lines) {
         if (wrap && has && __sal_o32(cur + cw) > max26) {
             typeset__push_line(lines, line_s, piece_s, false);
             line_s = piece_s;
+            typeset__set_tabs(p, line_s, limit);
+            cw = typeset__width(p, piece_s, ce);
             cur = 0;
             has = false;
         }
@@ -417605,6 +417883,8 @@ function typeset__break_lines(p, max26, lines) {
                 if (__sal_o32(acc + gw) > max26 && k > gs) {
                     typeset__push_line(lines, gs, k, false);
                     gs = k;
+                    typeset__set_tabs(p, k, limit);
+                    gw = typeset__width(p, k, ke);
                     acc = 0;
                 }
                 acc = __sal_o32(acc + gw);
@@ -417618,15 +417898,16 @@ function typeset__break_lines(p, max26, lines) {
             has = true;
         }
         if (b === typeset__BRK_MUST) {
-            (() => { const __a = line_s; const __a2 = i; const __a3 = (() => { const __a4 = __sal_o32(i - 1, 1); const __r11 = typeset__cf(p, __a4, typeset__CF_HARD); return __r11; })(); const __r10 = typeset__push_line(lines, __a, __a2, __a3); return __r10; })();
+            (() => { const __a = line_s; const __a2 = i; const __a3 = (() => { const __a4 = __sal_o32(i - 1, 1); const __r16 = typeset__cf(p, __a4, typeset__CF_HARD); return __r16; })(); const __r15 = typeset__push_line(lines, __a, __a2, __a3); return __r15; })();
             line_s = i;
+            typeset__set_tabs(p, i, limit);
             cur = 0;
             has = false;
         }
         piece_s = i;
         i = __sal_o32(i + 1);
     }
-    if ((() => { const __a5 = __sal_o32(n - 1, 1); const __r12 = typeset__cf(p, __a5, typeset__CF_HARD); return __r12; })()) {
+    if ((() => { const __a5 = __sal_o32(n - 1, 1); const __r18 = typeset__cf(p, __a5, typeset__CF_HARD); return __r18; })()) {
         typeset__push_line(lines, n, n, false);
     }
 }
@@ -419813,9 +420094,9 @@ function __salz_TextSpan() {
     return { text: "", families: "sans-serif", size: 16, weight: 400, italic: false, letter__spacing: 0, word__spacing: 0, line__height: 0, line__height__scale: 0, tag: 0, lang: "", object: (-1) };
 }
 21
-__salz_ParagraphStyle205
+__salz_ParagraphStyle219
 function __salz_ParagraphStyle() {
-    return { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 };
+    return { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 };
 }
 15
 __salz_CharInfo143
@@ -419833,9 +420114,9 @@ function __salz_ParagraphGlyph() {
     return { id: 0, cp: 0, advance: 0, x__offset: 0, y__offset: 0 };
 }
 16
-__salz_Paragraph397
+__salz_Paragraph427
 function __salz_Paragraph() {
-    return { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
+    return { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
 }
 13
 typeset__to26123
@@ -420507,6 +420788,104 @@ function typeset__shape_runs(p, fc, shape_cps, scripts) {
     skip, undefined;
     forms, undefined;
 }
+18
+typeset__tab_stops1304
+function typeset__tab_stops(p, fc) {
+    if (!typeset__ws_mode_pre(p[0].style.white__space) || p[0].style.tab__size <= 0) {
+        return;
+    }
+    let i = p[0].chars;
+    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+        let c = __salc_typeset_2eCharInfo_1833714343(__sal_vget(i, i2));
+        if (c.cp !== 9) {
+            continue;
+        }
+        if (__sal_len(p[0].tab__stops) === 0) {
+            __sal_vzeros(p[0].tab__stops, __sal_len(p[0].spans));
+        }
+        if (p[0].tab__stops[c.span] !== 0) {
+            continue;
+        }
+        let sp = __salc_typeset_2eTextSpan_1020842215(__sal_vget(p[0].spans, c.span));
+        let f = __salc_typeset_2eFont_2133871925((() => { const __a = typeset_FaceForCodepoint(fc, sp.families, sp.weight, sp.italic, 32); const __r = typeset_FaceFont(fc, __a); return __r; })());
+        if (typeset_FontValid(f)) {
+            let space = __sal_o32(__sal_o32(typeset__scale26(typeset_GlyphAdvance(f, (() => { const __ref = [f]; const __r3 = typeset__glyph_index(__ref, 32); f = __ref[0]; return __r3; })()), typeset__to26(sp.size), f.units__per__em) + typeset__to26(sp.letter__spacing)) + typeset__to26(sp.word__spacing));
+            __sal_vput(p[0].tab__stops, c.span, __sal_o32(space * p[0].style.tab__size, 2));
+        }
+    }
+}
+19
+typeset__edge_shift634
+function typeset__edge_shift(p, k, from) {
+    let x = 0;
+    for (let i = 0, count = __sal_len(p[0].boxes); i < count; i++) {
+        let r = p[0].box__ranges[i];
+        if (__sal_obj(r).s < from || __sal_obj(r).first <= __sal_obj(r).s) {
+            continue;
+        }
+        let b = __salc_typeset_2eInlineBox_1599750704(__sal_vget(p[0].boxes, i));
+        let w = __sal_o32(typeset__to26(b.margin__start) + typeset__to26(b.edge__start));
+        if (k === __sal_obj(r).s) {
+            x = __sal_o32(x + w);
+        }
+        if (k === __sal_obj(r).first) {
+            x = __sal_o32(x - w, 1);
+        }
+    }
+    return x;
+}
+17
+typeset__set_tabs1219
+function typeset__set_tabs(p, from, upto) {
+    if (__sal_len(p[0].tab__stops) === 0) {
+        return;
+    }
+    let n = __sal_len(p[0].chars);
+    let x = 0;
+    let k = from;
+    while (k < n && (k === from || !(() => { const __a = __sal_o32(k - 1, 1); const __r = typeset__cf(p, __a, typeset__CF_HARD); return __r; })())) {
+        let c = p[0].chars[k];
+        if (upto > 0 && x > upto && __sal_obj(c).cp !== 9 && __sal_obj(c).cp !== 32) {
+            break;
+        }
+        x = __sal_o32(x + typeset__edge_shift(p, k, from));
+        let stop = __sal_obj(c).cp === 9 ? p[0].tab__stops[__sal_obj(c).span] : 0;
+        if (stop > 0) {
+            let gap = __sal_o32(stop - __sal_omod(x, __sal_nz(stop, 1), -2147483648), 1);
+            if (gap < ((Math.trunc(__sal_o32(Math.trunc(stop / __sal_nz(p[0].style.tab__size, 0)), 4) / 2)) | 0)) {
+                gap = __sal_o32(gap + stop);
+            }
+            if (__sal_obj(c).advance !== __sal_o32(gap + __sal_obj(c).edge)) {
+                __sal_obj(c).advance = __sal_o32(gap + __sal_obj(c).edge);
+                typeset__tab_glyph(p, k, gap);
+            }
+        }
+        x = __sal_o32(x + __sal_obj(c).advance);
+        k = __sal_o32(k + 1);
+    }
+}
+18
+typeset__tab_glyph608
+function typeset__tab_glyph(p, cp, gap) {
+    let left = gap;
+    let i = p[0].runs;
+    for (let i2 = 0; i2 < __sal_len(i); i2 = ((i2 + 1) | 0)) {
+        let r = __salc_typeset_2eShapedRun_1541061190(__sal_vget(i, i2));
+        if (cp < r.cp__start || cp >= r.cp__end) {
+            continue;
+        }
+        let i3 = r.glyph__start;
+        while (i3 < r.glyph__end) {
+            let g = p[0].glyphs[i3];
+            if (__sal_obj(g).cp === cp) {
+                __sal_obj(g).advance = left;
+                left = 0;
+            }
+            i3 = __sal_o32(i3 + 1);
+        }
+        return;
+    }
+}
 15
 typeset__breaks947
 function typeset__breaks(p, shape_cps) {
@@ -420553,7 +420932,7 @@ function typeset__width(p, s, e) {
     return w;
 }
 18
-typeset__intrinsic1528
+typeset__intrinsic1602
 function typeset__intrinsic(p) {
     let n = __sal_len(p[0].chars);
     let anywhere = p[0].style.overflow__wrap === 1;
@@ -420561,22 +420940,24 @@ function typeset__intrinsic(p) {
     let minw = 0;
     let line_s = 0;
     let piece_s = 0;
+    typeset__set_tabs(p, 0, 0);
     let i = 1;
     while (i <= n) {
         let b = i === n ? typeset__BRK_MUST : __sal_vget(p[0].chars, i).brk;
         if (b !== typeset__BRK_NONE) {
-            let cw = (() => { const __a = piece_s; const __a2 = typeset__content_end(p, piece_s, i); const __r = typeset__width(p, __a, __a2); return __r; })();
+            let cw = (() => { const __a = piece_s; const __a2 = typeset__content_end(p, piece_s, i); const __r2 = typeset__width(p, __a, __a2); return __r2; })();
             if (cw > minw && !anywhere) {
                 minw = cw;
             }
             piece_s = i;
         }
         if (b === typeset__BRK_MUST) {
-            let lw = (() => { const __a3 = line_s; const __a4 = typeset__content_end(p, line_s, i); const __r3 = typeset__width(p, __a3, __a4); return __r3; })();
+            let lw = (() => { const __a3 = line_s; const __a4 = typeset__content_end(p, line_s, i); const __r4 = typeset__width(p, __a3, __a4); return __r4; })();
             if (lw > maxw) {
                 maxw = lw;
             }
             line_s = i;
+            typeset__set_tabs(p, i, 0);
         }
         i = __sal_o32(i + 1);
     }
@@ -420601,7 +420982,7 @@ function typeset__intrinsic(p) {
     p[0].max__content = maxw;
 }
 24
-typeset__build_paragraph1671
+typeset__build_paragraph1702
 function typeset__build_paragraph(p, fc, spans) {
     for (let i = 0; i < __sal_len(spans); i = ((i + 1) | 0)) {
         let sp = __salc_typeset_2eTextSpan_1020842215(__sal_vget(spans, i));
@@ -420619,28 +421000,29 @@ function typeset__build_paragraph(p, fc, spans) {
     (() => { const __ref3 = [shape_cps]; const __ref4 = [scripts]; const __r5 = typeset__resolve_scripts(__ref3, __ref4); shape_cps = __ref3[0]; scripts = __ref4[0]; return __r5; })();
     (() => { const __ref5 = [shape_cps]; const __ref6 = [scripts]; const __r6 = typeset__make_runs(p, fc, __ref5, __ref6); shape_cps = __ref5[0]; scripts = __ref6[0]; return __r6; })();
     (() => { const __ref7 = [shape_cps]; const __ref8 = [scripts]; const __r7 = typeset__shape_runs(p, fc, __ref7, __ref8); shape_cps = __ref7[0]; scripts = __ref8[0]; return __r7; })();
+    typeset__tab_stops(p, fc);
     typeset__fold_edges(p);
     typeset__span_line_metrics(p, fc);
-    (() => { const __ref9 = [shape_cps]; const __r10 = typeset__breaks(p, __ref9); shape_cps = __ref9[0]; return __r10; })();
+    (() => { const __ref9 = [shape_cps]; const __r11 = typeset__breaks(p, __ref9); shape_cps = __ref9[0]; return __r11; })();
     typeset__intrinsic(p);
     scripts, undefined;
     shape_cps, undefined;
 }
 20
-typeset_NewParagraph680
+typeset_NewParagraph710
 function typeset_NewParagraph(fc, spans, style) {
-    style = __salc_typeset_2eParagraphStyle_1231765913(style);
-    let p = { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
-    p.style = __salc_typeset_2eParagraphStyle_1231765913(style);
+    style = __salc_typeset_2eParagraphStyle_1054557817(style);
+    let p = { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
+    p.style = __salc_typeset_2eParagraphStyle_1054557817(style);
     (() => { const __ref = [p]; const __r = typeset__build_paragraph(__ref, fc, spans); p = __ref[0]; return __r; })();
     return p;
 }
 26
-typeset_NewInlineParagraph1058
+typeset_NewInlineParagraph1088
 function typeset_NewInlineParagraph(fc, spans, boxes, objects, style) {
-    style = __salc_typeset_2eParagraphStyle_1231765913(style);
-    let p = { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
-    p.style = __salc_typeset_2eParagraphStyle_1231765913(style);
+    style = __salc_typeset_2eParagraphStyle_1054557817(style);
+    let p = { text: "", style: { align: 0, direction: 0, white__space: 0, overflow__wrap: 0, max__lines: 0, ellipsis: false, lang: "", strut__ascent: 0, strut__descent: 0, x__height: 0, tab__size: 8 }, spans: [], span__starts: [], chars: [], runs: [], glyphs: [], boxes: [], objects: [], box__ranges: [], object__cp: [], tab__stops: [], tops: [], bottoms: [], min__content: 0, max__content: 0 };
+    p.style = __salc_typeset_2eParagraphStyle_1054557817(style);
     for (let i = 0; i < __sal_len(boxes); i = ((i + 1) | 0)) {
         let b = __salc_typeset_2eInlineBox_1599750704(__sal_vget(boxes, i));
         p.boxes.push(b);
@@ -420655,19 +421037,19 @@ function typeset_NewInlineParagraph(fc, spans, boxes, objects, style) {
 23
 typeset_MinContentWidth133
 function typeset_MinContentWidth(p) {
-    p = __salc_typeset_2eParagraph_223072305(p);
+    p = __salc_typeset_2eParagraph_534296417(p);
     return typeset__from26(p.min__content);
 }
 23
 typeset_MaxContentWidth133
 function typeset_MaxContentWidth(p) {
-    p = __salc_typeset_2eParagraph_223072305(p);
+    p = __salc_typeset_2eParagraph_534296417(p);
     return typeset__from26(p.max__content);
 }
 14
 typeset_SpanAt260
 function typeset_SpanAt(p, offset) {
-    p = __salc_typeset_2eParagraph_223072305(p);
+    p = __salc_typeset_2eParagraph_534296417(p);
     let i = __sal_o32(__sal_len(p.span__starts) - 1, 1);
     while (i > 0 && __sal_vget(p.span__starts, i) > offset) {
         i = __sal_o32(i - 1, 1);
@@ -420675,7 +421057,7 @@ function typeset_SpanAt(p, offset) {
     return i;
 }
 21
-typeset_FreeParagraph666
+typeset_FreeParagraph724
 function typeset_FreeParagraph(p) {
     p[0].spans, undefined;
     p[0].span__starts, undefined;
@@ -420686,6 +421068,7 @@ function typeset_FreeParagraph(p) {
     p[0].objects, undefined;
     p[0].box__ranges, undefined;
     p[0].object__cp, undefined;
+    p[0].tab__stops, undefined;
     p[0].tops, undefined;
     p[0].bottoms, undefined;
     mem_Free(__sal_bytes(p[0].text));
@@ -420699,6 +421082,7 @@ function typeset_FreeParagraph(p) {
     p[0].objects = [];
     p[0].box__ranges = [];
     p[0].object__cp = [];
+    p[0].tab__stops = [];
     p[0].tops = [];
     p[0].bottoms = [];
 }
@@ -423746,15 +424130,20 @@ __salc_typeset_2eTextLayout_1969028093262
 function __salc_typeset_2eTextLayout_1969028093(o) {
     return { lines: o.lines, runs: o.runs, glyphs: o.glyphs, pieces: o.pieces, objects: o.objects, width: o.width, height: o.height, max__width: o.max__width, truncated: o.truncated, overhang: o.overhang };
 }
-34
-__salc_typeset_2eLineBox_559492254404
-function __salc_typeset_2eLineBox_559492254(o) {
-    return { start: o.start, end: o.end, cp__start: o.cp__start, cp__end: o.cp__end, trailing__cp: o.trailing__cp, top: o.top, baseline: o.baseline, height: o.height, ascent: o.ascent, descent: o.descent, x: o.x, width: o.width, run__start: o.run__start, run__count: o.run__count, hard__break: o.hard__break, rtl: o.rtl, space__extra: o.space__extra };
-}
 35
 __salc_typeset_2eGlyphRun_453762581343
 function __salc_typeset_2eGlyphRun_453762581(o) {
     return { face: o.face, size: o.size, x: o.x, width: o.width, start: o.start, end: o.end, cp__start: o.cp__start, cp__end: o.cp__end, rtl: o.rtl, level: o.level, tag: o.tag, span: o.span, glyph__start: o.glyph__start, glyph__count: o.glyph__count, ellipsis: o.ellipsis, slant: o.slant };
+}
+39
+__salc_typeset_2ePlacedGlyph_1429131032137
+function __salc_typeset_2ePlacedGlyph_1429131032(o) {
+    return { id: o.id, x: o.x, y: o.y, cluster: o.cluster, advance: o.advance };
+}
+34
+__salc_typeset_2eLineBox_559492254404
+function __salc_typeset_2eLineBox_559492254(o) {
+    return { start: o.start, end: o.end, cp__start: o.cp__start, cp__end: o.cp__end, trailing__cp: o.trailing__cp, top: o.top, baseline: o.baseline, height: o.height, ascent: o.ascent, descent: o.descent, x: o.x, width: o.width, run__start: o.run__start, run__count: o.run__count, hard__break: o.hard__break, rtl: o.rtl, space__extra: o.space__extra };
 }
 34
 __salc_typeset_2e__Unit_1607498301124
@@ -423762,14 +424151,14 @@ function __salc_typeset_2e__Unit_1607498301(o) {
     return { s: o.s, e: o.e, left: o.left, right: o.right, rtl: o.rtl };
 }
 42
-__salc_typeset_2eParagraphStyle_1231765913330
-function __salc_typeset_2eParagraphStyle_1231765913(o) {
-    return { align: o.align, direction: o.direction, white__space: o.white__space, overflow__wrap: o.overflow__wrap, max__lines: o.max__lines, ellipsis: o.ellipsis, lang: o.lang, strut__ascent: o.strut__ascent, strut__descent: o.strut__descent, x__height: o.x__height };
+__salc_typeset_2eParagraphStyle_1054557817354
+function __salc_typeset_2eParagraphStyle_1054557817(o) {
+    return { align: o.align, direction: o.direction, white__space: o.white__space, overflow__wrap: o.overflow__wrap, max__lines: o.max__lines, ellipsis: o.ellipsis, lang: o.lang, strut__ascent: o.strut__ascent, strut__descent: o.strut__descent, x__height: o.x__height, tab__size: o.tab__size };
 }
 36
-__salc_typeset_2eParagraph_223072305420
-function __salc_typeset_2eParagraph_223072305(o) {
-    return { text: o.text, style: __salc_typeset_2eParagraphStyle_1231765913(o.style), spans: o.spans, span__starts: o.span__starts, chars: o.chars, runs: o.runs, glyphs: o.glyphs, boxes: o.boxes, objects: o.objects, box__ranges: o.box__ranges, object__cp: o.object__cp, tops: o.tops, bottoms: o.bottoms, min__content: o.min__content, max__content: o.max__content };
+__salc_typeset_2eParagraph_534296417446
+function __salc_typeset_2eParagraph_534296417(o) {
+    return { text: o.text, style: __salc_typeset_2eParagraphStyle_1054557817(o.style), spans: o.spans, span__starts: o.span__starts, chars: o.chars, runs: o.runs, glyphs: o.glyphs, boxes: o.boxes, objects: o.objects, box__ranges: o.box__ranges, object__cp: o.object__cp, tab__stops: o.tab__stops, tops: o.tops, bottoms: o.bottoms, min__content: o.min__content, max__content: o.max__content };
 }
 40
 __salc_typeset_2eTextPosition_1026156564126
@@ -423850,11 +424239,6 @@ function __salc_typeset_2eParagraphGlyph_71744466(o) {
 __salc_typeset_2eInlinePiece_178467873150
 function __salc_typeset_2eInlinePiece_178467873(o) {
     return { box: o.box, line: o.line, x: o.x, width: o.width, left: o.left, right: o.right };
-}
-39
-__salc_typeset_2ePlacedGlyph_1429131032137
-function __salc_typeset_2ePlacedGlyph_1429131032(o) {
-    return { id: o.id, x: o.x, y: o.y, cluster: o.cluster, advance: o.advance };
 }
 36
 __salc_typeset_2eCharInfo_1833714343216

@@ -1,0 +1,837 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import gui.style
+import gui.window
+
+const _TOAST_OUT := 220.0
+
+mut _toasts := Vector {} as Vector<_Toast>
+mut _toast_ids := 0
+mut _pull := -1
+mut _pull_from := 0.0
+mut _pull_a := 0.0
+
+struct _Toast:
+    pub id: int = 0
+    pub title: str = ""
+    pub about: str = ""
+    pub variant: str = ""
+    pub left: f64 = 0.0
+    pub since: f64 = 0.0
+    pub held: bool = false
+    pub timed: bool = false
+    pub gone: f64 = 0.0
+    pub shown: bool = false
+    pub dx: f64 = 0.0
+end
+
+
+func _upright(root: int): bool:
+    ret _attr(_e.dom, root, "data-orientation") == "vertical"
+end
+
+func _kids_of(node: int, kind: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    each k in _e.dom.nodes[node].kids:
+        if _e.dom.nodes[k].kind == kind:
+            out.Push(k)
+        end
+    end
+    ret out
+end
+
+func _panel_size(panel: int): f64:
+    if _e.ctl[panel].has_value:
+        ret _e.ctl[panel].value.ToFloat()
+    end
+    own := _attr_f(panel, "data-size", 0.0)
+    if own > 0.0:
+        ret own
+    end
+    mut all := _kids_of(_e.dom.nodes[panel].parent, "resizable panel")
+    defer all.Free()
+    mut sum := 0.0
+    mut free := 0
+    each p in all:
+        v := _attr_f(p, "data-size", 0.0)
+        sum += v
+        free += v > 0.0 ? 0 : 1
+    end
+    ret math.Max(0.0, 100.0 - sum) / math.Max(1.0, free as f64)
+end
+
+func _panels_by(handle: int, a &: int, b &: int): bool:
+    a = -1
+    b = -1
+    mut past := false
+    each k in _e.dom.nodes[_e.dom.nodes[handle].parent].kids:
+        if k == handle:
+            past = true
+        else _e.dom.nodes[k].kind == "resizable panel":
+            if not past:
+                a = k
+            else b < 0:
+                b = k
+            end
+        end
+    end
+    ret a >= 0 and b >= 0
+end
+
+func _panel_put(panel: int, size: f64):
+    v := str.FromFloat(size)
+    _set_value(panel, v)
+    _sfree(v)
+    _restyle(panel)
+end
+
+func _panels_move(handle: int, goal: f64):
+    mut a := -1
+    mut b := -1
+    if not _panels_by(handle, a, b):
+        ret
+    end
+    mut all := _kids_of(_e.dom.nodes[handle].parent, "resizable panel")
+    each p in all:
+        if not _e.ctl[p].has_value:
+            v := str.FromFloat(_panel_size(p))
+            _set_value(p, v)
+            _sfree(v)
+        end
+    end
+    all.Free()
+    was := _panel_size(a)
+    total := was + _panel_size(b)
+    lo := math.Max(_attr_f(a, "data-min-size", 0.0), total - _attr_f(b, "data-max-size", 100.0))
+    hi := math.Min(_attr_f(a, "data-max-size", 100.0), total - _attr_f(b, "data-min-size", 0.0))
+    now := math.Max(lo, math.Min(hi, goal))
+    if math.Abs(now - was) < 0.0001:
+        ret
+    end
+    _panel_put(a, now)
+    _panel_put(b, total - now)
+    _e.dirty_layout = true
+    _fire(handle, "ds-resize", true)
+end
+
+func _slider_bounds(root: int, mn &: f64, mx &: f64, step &: f64):
+    mn = _attr_f(root, "data-min", 0.0)
+    mx = _attr_f(root, "data-max", 100.0)
+    step = _attr_f(root, "data-step", 1.0)
+end
+
+func _slider_end(root: int, high: bool): f64:
+    mut mn := 0.0
+    mut mx := 0.0
+    mut step := 0.0
+    _slider_bounds(root, mn, mx, step)
+    mut thumbs := _kids_of(root, "slider thumb")
+    defer thumbs.Free()
+    at := high ? 1 : 0
+    if at < thumbs.Len() and thumbs[at] < _e.ctl.Len() and _e.ctl[thumbs[at]].has_value:
+        ret _e.ctl[thumbs[at]].value.ToFloat()
+    end
+    ret _attr_f(root, high ? "data-high" : "data-low", high ? mx : mn)
+end
+
+func _slider_share(root: int, high: bool): f64:
+    mut mn := 0.0
+    mut mx := 0.0
+    mut step := 0.0
+    _slider_bounds(root, mn, mx, step)
+    if mx <= mn:
+        ret 0.0
+    end
+    ret math.Max(0.0, math.Min(1.0, (_slider_end(root, high) - mn) / (mx - mn)))
+end
+
+func _slider_put(thumb: int, v0: f64):
+    root := _up_kind(thumb, "range slider")
+    if root < 0 or _is_disabled(root):
+        ret
+    end
+    mut mn := 0.0
+    mut mx := 0.0
+    mut step := 0.0
+    _slider_bounds(root, mn, mx, step)
+    mut thumbs := _kids_of(root, "slider thumb")
+    defer thumbs.Free()
+    high := thumbs.Len() > 1 and thumbs[1] == thumb
+    mut v := v0
+    if step > 0.0:
+        v = mn + math.Round((v - mn) / step) * step
+    end
+    v = math.Max(high ? _slider_end(root, false) : mn, math.Min(high ? mx : _slider_end(root, true), v))
+    if v == _slider_end(root, high):
+        ret
+    end
+    text := str.FromFloat(v)
+    _set_value(thumb, text)
+    _sfree(text)
+    low_text := str.FromFloat(_slider_end(root, false))
+    high_text := str.FromFloat(_slider_end(root, true))
+    both := low_text + "," + high_text
+    _set_value(root, both)
+    _sfree(low_text)
+    _sfree(high_text)
+    _sfree(both)
+    mut inner := Vector {} as Vector<int>
+    _gather_kind(root, "slider fill", "", inner)
+    each f in inner:
+        _restyle(f)
+    end
+    inner.Free()
+    _restyle(thumb)
+    _e.dirty_layout = true
+    _fire(thumb, "input", true)
+    _fire(thumb, "change", true)
+    _fire(root, "ds-change", true)
+end
+
+func _slider_at(root: int, x0: f64, y0: f64): f64:
+    mut x := x0
+    mut y := y0
+    _to_local(root, x0, y0, x, y)
+    c := _content_box(root)
+    mut mn := 0.0
+    mut mx := 0.0
+    mut step := 0.0
+    _slider_bounds(root, mn, mx, step)
+    mut share := 0.0
+    if _upright(root):
+        share = 1.0 - (y - c.y - 8.0) / math.Max(1.0, c.h - 16.0)
+    else:
+        share = (x - c.x - 8.0) / math.Max(1.0, c.w - 16.0)
+        if _is_rtl(_e.cs[root]):
+            share = 1.0 - share
+        end
+    end
+    ret mn + (mx - mn) * math.Max(0.0, math.Min(1.0, share))
+end
+
+func _widget_down(t: int, x: f64, y: f64):
+    handle := _up_kind(t, "resizable handle")
+    if handle >= 0:
+        mut a := -1
+        mut b := -1
+        if not _panels_by(handle, a, b):
+            ret
+        end
+        _pull = _e.ctl[handle].uid
+        _pull_from = _upright(_e.dom.nodes[handle].parent) ? y : x
+        _pull_a = _panel_size(a)
+        ret
+    end
+    toast := _up_kind(t, "toast")
+    if toast >= 0 and _up_kind(t, "toast close") < 0:
+        _pull = _e.ctl[toast].uid
+        _pull_from = x
+        ret
+    end
+    if _e.dom.nodes[t].kind == "otp slot":
+        mut c := _e.ctl.Ref(t)
+        c.anchor = 0
+        c.caret = _control_value(t).Len()
+        _e.drag_sel = false
+        ret
+    end
+    root := _up_kind(t, "range slider")
+    if root >= 0 and not _is_disabled(root):
+        mut thumbs := _kids_of(root, "slider thumb")
+        defer thumbs.Free()
+        if thumbs.Len() < 2:
+            ret
+        end
+        v := _slider_at(root, x, y)
+        lo := _slider_end(root, false)
+        hi := _slider_end(root, true)
+        mut pick := math.Abs(v - lo) <= math.Abs(v - hi) ? 0 : 1
+        if t == thumbs[0] or t == thumbs[1]:
+            pick = t == thumbs[1] ? 1 : 0
+        end
+        if lo == hi:
+            pick = v > hi or hi <= _attr_f(root, "data-min", 0.0) ? 1 : 0
+        end
+        _pull = _e.ctl[thumbs[pick]].uid
+        _set_focus(thumbs[pick], false)
+        if t != thumbs[pick]:
+            _slider_put(thumbs[pick], v)
+        end
+        ret
+    end
+end
+
+func _widget_move(x: f64, y: f64): bool:
+    if _pull < 0:
+        ret false
+    end
+    n := _uid_node(_pull)
+    if n < 0:
+        _pull = -1
+        ret false
+    end
+    if _e.dom.nodes[n].kind == "slider thumb":
+        root := _up_kind(n, "range slider")
+        _slider_put(n, _slider_at(root, x, y))
+        ret true
+    end
+    if _e.dom.nodes[n].kind == "toast":
+        _toast_drag(n, x - _pull_from)
+        ret true
+    end
+    group := _e.dom.nodes[n].parent
+    down := _upright(group)
+    c := _content_box(group)
+    mut moved := (down ? y : x) - _pull_from
+    if not down and _is_rtl(_e.cs[group]):
+        moved = -moved
+    end
+    _panels_move(n, _pull_a + moved / math.Max(1.0, down ? c.h : c.w) * 100.0)
+    ret true
+end
+
+func _toast_drag(node: int, dx: f64):
+    i := _toast_find(_attr_f(node, "data-id", -1.0) as int)
+    if i < 0 or _toasts[i].dx == dx:
+        ret
+    end
+    mut t := _toasts.Ref(i)
+    t.dx = dx
+    _restyle(node)
+end
+
+func _widget_up():
+    n := _uid_node(_pull)
+    _pull = -1
+    if n < 0 or _e.dom.nodes[n].kind != "toast":
+        ret
+    end
+    i := _toast_find(_attr_f(n, "data-id", -1.0) as int)
+    if i < 0 or _toasts[i].dx == 0.0:
+        ret
+    end
+    if math.Abs(_toasts[i].dx) > 60.0:
+        _toast_close(i)
+    else:
+        _toast_drag(n, 0.0)
+    end
+end
+
+func _widget_key(f: int, k: window.Key): bool:
+    kind := _e.dom.nodes[f].kind
+    if kind != "resizable handle" and kind != "slider thumb":
+        ret false
+    end
+    root := kind == "slider thumb" ? _up_kind(f, "range slider") : _e.dom.nodes[f].parent
+    down := _upright(root)
+    rtl := _is_rtl(_e.cs[root])
+    mut way := 0.0
+    if k == window.Key.Right:
+        way = rtl ? -1.0 : 1.0
+    else k == window.Key.Left:
+        way = rtl ? 1.0 : -1.0
+    else k == window.Key.Down:
+        way = kind == "slider thumb" ? -1.0 : 1.0
+    else k == window.Key.Up:
+        way = kind == "slider thumb" ? 1.0 : -1.0
+    end
+    side := k == window.Key.Home ? -1.0e6 : (k == window.Key.End ? 1.0e6 : 0.0)
+    if kind == "resizable handle":
+        across := k == window.Key.Down or k == window.Key.Up
+        if side == 0.0 and (way == 0.0 or across != down):
+            ret false
+        end
+        mut a := -1
+        mut b := -1
+        if _panels_by(f, a, b):
+            _panels_move(f, _panel_size(a) + (side != 0.0 ? side : way * 5.0))
+        end
+        ret true
+    end
+    if way == 0.0 and side == 0.0:
+        ret false
+    end
+    mut thumbs := _kids_of(root, "slider thumb")
+    high := thumbs.Len() > 1 and thumbs[1] == f
+    thumbs.Free()
+    _slider_put(
+        f, side != 0.0 ? side : _slider_end(root, high) + way * _attr_f(root, "data-step", 1.0)
+    )
+    ret true
+end
+
+func _mix_len(px: f64, share: f64): style.Dim:
+    ret style.Dim { len = style.Len { px = px, pct = share * 100.0 } }
+end
+
+func _widget_style(node: int, s &: style.Style):
+    n := _e.dom.nodes[node]
+    switch n.kind:
+        "toast":
+            i := _toast_find(_attr_f(node, "data-id", -1.0) as int)
+            if i >= 0 and _toasts[i].dx != 0.0:
+                s.translate_x = style.Len { px = _toasts[i].dx }
+                s.translate_y = style.Len {}
+                s.opacity = _toasts[i].gone > 0.0 ? 0.0 : math.Max(0.0, 1.0 - math.Abs(_toasts[i].dx) / 200.0)
+                s.transition = Vector {} as Vector<style.Transition>
+            end
+            break
+        end
+        "resizable panel":
+            s.grow = _panel_size(node)
+            s.shrink = 1.0
+            s.basis = style.Dim {}
+            s.overflow_x = style.KW_HIDDEN
+            s.overflow_y = style.KW_HIDDEN
+            break
+        end
+        "slider thumb", "slider fill":
+            root := _up_kind(node, "range slider")
+            if root < 0:
+                break
+            end
+            lo := _slider_share(root, false)
+            hi := _slider_share(root, true)
+            down := _upright(root)
+            if n.kind == "slider fill":
+                a := _mix_len(8.0 - 16.0 * lo, lo)
+                b := _mix_len(16.0 * hi - 8.0, 1.0 - hi)
+                if down:
+                    s.inset_bottom = a
+                    s.inset_top = b
+                else:
+                    s.inset_start = a
+                    s.inset_end = b
+                end
+                break
+            end
+            high := _attr(_e.dom, node, "data-thumb") == "high"
+            at := high ? hi : lo
+            if down:
+                s.inset_bottom = _mix_len(-16.0 * at, at)
+            else:
+                s.inset_start = _mix_len(-16.0 * at, at)
+            end
+            break
+        end
+        else: break end
+    end
+end
+
+func _otp_slots(node: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    root := _up_kind(node, "input otp")
+    if root >= 0:
+        _gather_kind(root, "otp slot", "", out)
+    end
+    ret out
+end
+
+func _otp_put(slot: int, v: str):
+    _set_value(slot, v)
+    mut c := _e.ctl.Ref(slot)
+    c.anchor = 0
+    c.caret = v.Len()
+    _refresh_control(slot)
+end
+
+func _otp_sync(slot: int):
+    root := _up_kind(slot, "input otp")
+    mut slots := _otp_slots(slot)
+    mut b := str.NewBuilder()
+    each s in slots:
+        str.BufAppend(b, _control_value(s))
+    end
+    all := str.BufStr(b)
+    str.BufFree(b)
+    _set_value(root, all)
+    _e.states_dirty = true
+    _fire(root, "change", true)
+    if all.Len() == slots.Len():
+        _fire(root, "complete", true)
+    end
+    slots.Free()
+    _sfree(all)
+end
+
+func _otp_digit(cp: int): int:
+    if cp >= 48 and cp <= 57:
+        ret cp - 48
+    end
+    if cp >= 0x06F0 and cp <= 0x06F9:
+        ret cp - 0x06F0
+    end
+    if cp >= 0x0660 and cp <= 0x0669:
+        ret cp - 0x0660
+    end
+    ret -1
+end
+
+func _otp_type(slot: int, text: str):
+    mut slots := _otp_slots(slot)
+    defer slots.Free()
+    mut at := 0
+    repeat slots.Len() in i:
+        if slots[i] == slot:
+            at = i
+        end
+    end
+    mut typed := false
+    mut cps := str.CodePoints(text)
+    each cp in cps:
+        d := _otp_digit(cp)
+        if d >= 0 and at < slots.Len():
+            v := str.FromInt(d)
+            _otp_put(slots[at], v)
+            _sfree(v)
+            at++
+            typed = true
+        end
+    end
+    cps.Free()
+    if typed:
+        _otp_go(slots[math.MinI(at, slots.Len() - 1)])
+        _otp_sync(slot)
+    end
+end
+
+func _otp_go(slot: int):
+    _set_focus(slot, true)
+    mut c := _e.ctl.Ref(slot)
+    c.anchor = 0
+    c.caret = _control_value(slot).Len()
+end
+
+func _otp_key(slot: int, k: window.Key): bool:
+    mut slots := _otp_slots(slot)
+    defer slots.Free()
+    mut at := 0
+    repeat slots.Len() in i:
+        if slots[i] == slot:
+            at = i
+        end
+    end
+    rtl := _is_rtl(_e.cs[slot])
+    if k == window.Key.Backspace or k == window.Key.Delete:
+        mut goal := at
+        if _control_value(slot).Len() == 0 and k == window.Key.Backspace and at > 0:
+            goal = at - 1
+        end
+        if _control_value(slots[goal]).Len() > 0:
+            _otp_put(slots[goal], "")
+            _otp_sync(slot)
+        end
+        _otp_go(slots[goal])
+        ret true
+    end
+    mut step := 0
+    if k == window.Key.Left:
+        step = rtl ? 1 : -1
+    else k == window.Key.Right:
+        step = rtl ? -1 : 1
+    else k == window.Key.Home:
+        step = -at
+    else k == window.Key.End:
+        step = slots.Len() - 1 - at
+    else:
+        ret false
+    end
+    _otp_go(slots[math.MaxI(0, math.MinI(slots.Len() - 1, at + step))])
+    ret true
+end
+
+func _toast_find(id: int): int:
+    repeat _toasts.Len() in i:
+        if _toasts[i].id == id:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _toaster(): int:
+    repeat _e.dom.nodes.Len() in n:
+        if _e.dom.nodes[n].part and _e.dom.nodes[n].kind == "toaster" and _live(n):
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _toast_node(id: int): int:
+    host := _toaster()
+    if host < 0:
+        ret -1
+    end
+    each k in _e.dom.nodes[host].kids:
+        if _attr_f(k, "data-id", -1.0) as int == id:
+            ret k
+        end
+    end
+    ret -1
+end
+
+func _toast_look(i: int, state: str):
+    node := _toast_node(_toasts[i].id)
+    if node >= 0:
+        _set_attr(_e.dom, node, "data-state", state)
+        _restyle(node)
+    end
+end
+
+func _toast_redo():
+    _sc_invalid = true
+    _e.dirty_view = true
+end
+
+func _toaster_add(d &: _Dom):
+    if _toasts.Len() == 0:
+        ret
+    end
+    each n in d.nodes:
+        if n.part and n.kind == "toaster":
+            ret
+        end
+    end
+    _toast_build(d, _synth(d, 0, "toaster", ""))
+end
+
+func _toast_close(i: int):
+    if _toasts[i].gone > 0.0:
+        ret
+    end
+    mut t := _toasts.Ref(i)
+    t.gone = window.FrameTime() + (_e.reduced ? 0.0 : _TOAST_OUT)
+    _toast_look(i, "closed")
+end
+
+func _toast_show(title: str, about: str, variant: str):
+    host := _toaster()
+    limit := host >= 0 ? _attr_f(host, "data-limit", 3.0) as int : 3
+    ms := host >= 0 ? _attr_f(host, "data-duration", 4000.0) : 4000.0
+    mut live := 0
+    repeat _toasts.Len() in q:
+        i := _toasts.Len() - 1 - q
+        if _toasts[i].gone == 0.0:
+            live++
+            if live >= limit:
+                _toast_close(i)
+            end
+        end
+    end
+    _toast_ids++
+    _toasts.Push(_Toast {
+        id = _toast_ids,
+        title = str.Clone(title),
+        about = str.Clone(about),
+        variant = str.Clone(variant),
+        left = ms,
+        since = window.FrameTime(),
+        timed = ms > 0.0
+    })
+    _toast_redo()
+end
+
+func _toast_press(node: int): bool:
+    mut n := node
+    until n >= 0:
+        if _e.dom.nodes[n].kind == "toast close":
+            i := _toast_find(_attr_f(_e.dom.nodes[n].parent, "data-id", -1.0) as int)
+            if i >= 0:
+                _toast_close(i)
+            end
+            ret true
+        end
+        if _has_attr(_e.dom, n, "data-toast"):
+            _toast_show(
+                _attr(_e.dom, n, "data-toast"),
+                _attr(_e.dom, n, "data-toast-description"),
+                _attr(_e.dom, n, "data-toast-variant")
+            )
+            ret true
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret false
+end
+
+func _toast_hold(t: int):
+    if _toasts.Len() == 0:
+        ret
+    end
+    over := _up_kind(t, "toast")
+    own := over >= 0 ? _attr_f(over, "data-id", -1.0) as int : -1
+    now := window.FrameTime()
+    repeat _toasts.Len() in i:
+        mut c := _toasts.Ref(i)
+        if c.id == own and not c.held:
+            c.held = true
+            c.left -= now - c.since
+        else c.id != own and c.held:
+            c.held = false
+            c.since = now
+        end
+    end
+end
+
+func _toast_tick():
+    now := window.FrameTime()
+    mut i := 0
+    until i < _toasts.Len():
+        t := _toasts[i]
+        if t.gone > 0.0 and t.gone <= now:
+            _sfree(t.title)
+            _sfree(t.about)
+            _sfree(t.variant)
+            _toasts.RemoveAt(i)
+            _toast_redo()
+            continue
+        end
+        if not t.shown and _toast_node(t.id) >= 0:
+            mut c := _toasts.Ref(i)
+            c.shown = true
+            _toast_look(i, "open")
+        end
+        if t.gone == 0.0 and t.timed and not t.held and t.since + t.left <= now:
+            _toast_close(i)
+        end
+        i++
+    end
+end
+
+func _toast_wait(): int:
+    mut wait := -1
+    now := window.FrameTime()
+    each t in _toasts:
+        if not t.shown:
+            ret 0
+        end
+        if t.gone == 0.0 and (t.held or not t.timed):
+            continue
+        end
+        at := t.gone > 0.0 ? t.gone : t.since + t.left
+        ms := math.Max(0.0, math.Ceil(at - now)) as int
+        if wait < 0 or ms < wait:
+            wait = ms
+        end
+    end
+    ret wait
+end
+
+func _toast_icon(variant: str): str:
+    switch variant:
+        "success": ret "circle-check" end
+        "error": ret "circle-x" end
+        "warning": ret "triangle-alert" end
+        "info": ret "info" end
+        else: ret "" end
+    end
+    ret ""
+end
+
+func _toast_build(d &: _Dom, host: int):
+    up := _attr(d, host, "data-placement").StartsWith("top")
+    repeat _toasts.Len() in q:
+        i := up ? q : _toasts.Len() - 1 - q
+        t := _toasts[i]
+        node := _synth(d, host, "toast", "")
+        id := str.FromInt(t.id)
+        name := "toast" + id
+        _set_attr(d, node, "key", name)
+        _set_attr(d, node, "data-id", id)
+        _set_attr(d, node, "data-variant", t.variant)
+        _set_attr(d, node, "data-state", t.shown and t.gone == 0.0 ? "open" : "closed")
+        _set_attr(d, node, "role", t.variant == "error" ? "alert" : "status")
+        _sfree(id)
+        _sfree(name)
+        icon := _toast_icon(t.variant)
+        if icon.Len() > 0:
+            _x := _synth(d, node, "part icon", icon)
+        end
+        body := _synth(d, node, "toast body", "")
+        _add_text(d, _synth(d, body, "toast title", ""), t.title)
+        if t.about.Len() > 0:
+            _add_text(d, _synth(d, body, "toast description", ""), t.about)
+        end
+        if _has_attr(d, host, "data-closable") and _attr(d, host, "data-closable") != "false":
+            x := _synth(d, node, "toast close", "")
+            _set_attr(d, x, "aria-label", _part_word(d, "بستن", "Close"))
+            _x := _synth(d, x, "part icon", "x")
+        end
+    end
+end
+
+func _otp_build(d &: _Dom, node: int):
+    length := math.MaxI(1, _dom_int(d, node, "data-length", 6))
+    group := _dom_int(d, node, "data-group", 0)
+    mut box := -1
+    repeat length in i:
+        if group > 0 and i > 0 and i % group == 0:
+            line := _synth(d, node, "otp separator", "")
+            _x := _synth(d, line, "part icon", "minus")
+            box = -1
+        end
+        if box < 0:
+            box = _synth(d, node, "otp group", "")
+        end
+        slot := _synth(d, box, "otp slot", "")
+        _set_attr(d, slot, "type", "text")
+        _set_attr(d, slot, "inputmode", "numeric")
+        if i == 0:
+            _set_attr(d, slot, "autocomplete", "one-time-code")
+        end
+        label := str.FromInt(i + 1)
+        _set_attr(d, slot, "aria-label", label)
+        _sfree(label)
+        if _has_attr(d, node, "data-disabled") and _attr(d, node, "data-disabled") != "false":
+            _set_attr(d, slot, "disabled", "")
+        end
+    end
+end
+
+func _dom_int(d: _Dom, node: int, name: str, dflt: int): int:
+    ret _has_attr(d, node, name) ? _attr(d, node, name).ToFloat() as int : dflt
+end
+
+func _widget_build(d &: _Dom, node: int):
+    switch d.nodes[node].kind:
+        "resizable handle":
+            way := _attr(d, d.nodes[node].parent, "data-orientation")
+            _set_attr(d, node, "data-orientation", way == "vertical" ? "vertical" : "horizontal")
+            _x := _synth(d, node, "resizable grab", "")
+            if _has_attr(d, node, "data-grip") and _attr(d, node, "data-grip") != "false":
+                grip := _synth(d, node, "resizable grip", "")
+                _x := _synth(d, grip, "part icon", "grip")
+            end
+            break
+        end
+        "range slider":
+            track := _synth(d, node, "slider track", "")
+            _x := _synth(d, track, "slider fill", "")
+            repeat 2 in i:
+                thumb := _synth(d, node, "slider thumb", "")
+                _set_attr(d, thumb, "data-thumb", i == 0 ? "low" : "high")
+                _set_attr(d, thumb, "data-at", _attr(d, node, i == 0 ? "data-low" : "data-high"))
+            end
+            break
+        end
+        "input otp": _otp_build(d, node) break end
+        "toaster": _toast_build(d, node) break end
+        else: break end
+    end
+end

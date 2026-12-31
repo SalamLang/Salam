@@ -75,8 +75,19 @@ func th_add(l &: Nl, s: int, r: int, kind: int, add: i64):
     end
 end
 
+func th_target(l &: Nl, ty: int, os: int): i64:
+    sv := sym_addr(l, os)
+    if l.dynamic and l.mach == EM_ARM and (ty == 10 or ty == 30):
+        g := shared_g(l, os)
+        if g >= 0 and not l.cp_of.Has(g):
+            ret (sv - (4 as i64)) | (1 as i64)
+        end
+    end
+    ret sv
+end
+
 func th_plan(l &: Nl): bool:
-    if l.mach != EM_AARCH64 and l.mach != EM_ARM:
+    if l.mach != EM_ARM and (l.mach != EM_AARCH64 or l.dynamic):
         ret false
     end
     before := l.th_sec.Len()
@@ -94,7 +105,7 @@ func th_plan(l &: Nl): bool:
                 continue
             end
             pc := l.s_addr[s] + l.r_off[r]
-            if th_needed(kind, ty, pc, l.r_add[r], sym_addr(l, l.r_sym[r])):
+            if th_needed(kind, ty, pc, l.r_add[r], th_target(l, ty, l.r_sym[r])):
                 th_add(l, s, r, kind, l.r_add[r])
             end
         end
@@ -120,12 +131,25 @@ end
 func th_write(l &: Nl, buf: u8*):
     repeat l.th_sec.Len() in id:
         at := l.s_fpos[l.th_sec[id]] + l.th_at[id]
+        va := l.s_addr[l.th_sec[id]] + l.th_at[id]
         kind := l.th_kind[id]
         mut t := sym_addr(l, l.th_os[id]) + l.th_add[id]
         if kind == TH_A64:
             wr32(buf, at, 0x58000050 as i64)
             wr32(buf, at + (4 as i64), 0xD61F0200 as i64)
             wr64(buf, at + (8 as i64), t)
+        else l.dynamic and kind == TH_ARM:
+            t += (8 as i64)
+            wr32(buf, at, 0xE59FC004 as i64)
+            wr32(buf, at + (4 as i64), 0xE08FC00C as i64)
+            wr32(buf, at + (8 as i64), 0xE12FFF1C as i64)
+            wr32(buf, at + (12 as i64), t - (va + (12 as i64)))
+        else l.dynamic:
+            t += (4 as i64)
+            wr32(buf, at, 0x46C04778 as i64)
+            wr32(buf, at + (4 as i64), 0xE59FC000 as i64)
+            wr32(buf, at + (8 as i64), 0xE08FF00C as i64)
+            wr32(buf, at + (12 as i64), t - (va + (16 as i64)))
         else kind == TH_ARM:
             t += (8 as i64)
             wr32(buf, at, 0xE51FF004 as i64)
@@ -154,6 +178,14 @@ func th_exidx_secs(l &: Nl): Vector<int>:
         end
     end
     ret v
+end
+
+func th_exidx_place(l &: Nl, fpos &: i64):
+    if l.oc_size[OC_EXIDX] > (0 as i64):
+        extra := (8 * th_exidx_secs(l).Len()) as i64
+        fpos += extra
+        l.oc_size[OC_EXIDX] += extra
+    end
 end
 
 func th_exidx_write(l &: Nl, buf: u8*):

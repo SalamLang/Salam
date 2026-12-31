@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Design systems work in native windows, on Android and on iOS: `design = "shadcn"` with `theme` and `palette` styles cards, badges, alerts, tables, tabs, accordions, switches, the sidebar and the other parts as on the web, and menus, select boxes, popovers, tooltips, dialogs and sheets open, close and answer the keyboard. The parts also work with no design. The new `gui.palette` package holds the colours for both sides. Not done yet natively: calendar, date picker, combo box, command palette, chart, toast, one-time code input, resizable panels and the slider with two thumbs. Checked headless on Linux against Chrome, not on a phone.
+- The page scrollbar of a native desktop window has its own column, so it no longer covers the page edge. On touch devices it still floats over the page and takes no room.
 - `speech.Synthesize` writes WAV files on a macOS with no speech engine installed, through the built-in `say`. It ignores the pitch and the volume, and returns false when no voice fits the language. Part of #5669.
 - Native `map view`: zoom buttons, keyboard zoom and panning, a current position dot (`show location`), and the new `gui.mapview` package with opt-in online tiles kept in a disk cache, and `gui.mapfile` for offline tiles from MBTiles files. Apps that use `db.sqlite` now link SQLite on iOS. Checked headless on macOS. Part of #5677.
 - On Android 8 and newer every input with an `autocomplete` value takes part in Autofill at once, as virtual views, so a password manager can fill a username and a password together. `ui.AutofillCommit()` (`ثبت پرکردن خودکار`) says a sign-in succeeded, so Android may offer to save it. Built by CI only, not tried with a password manager or on a phone. Part of #5697.
@@ -535,6 +537,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Android apps are smaller. A hello world page for arm64 went from 2,295,617 to 934,969 bytes in a debug build and is 810,619 bytes as a release (with the NDK), and from 1,901,977 to 1,166,205 bytes in a debug build with the built-in linker (889,256 as a release). The Java side is shrunk with R8, and an app that uses no optional device feature gets a smaller one; the library exports only its JNI functions, so device code the page does not call is left out, and so are the image decoders of a page that shows no image. A release library is now stripped without the NDK too. Crash reports on Android name private functions in debug builds; a stripped release prints addresses only, and `--keep` leaves the library with symbols in `out/work`. Tried on Android emulators (4.0, 5.0 and a current one), not on a phone.
 - The compiler reads its syntax tree nodes with less work. Measured with a compiler built by the C backend at `-O2` on x86-64 Linux: a hello world build runs about 10% fewer instructions, and `salam check compiler/main.salam` used about 14% less CPU time (one run each). Built programs and C output were the same. Part of #5160.
 - A minified web build that is not server rendered or prerendered no longer ships the code that reads server state and checks server rendered markup, about 1.1 to 1.3 KB of `index.js` (300 to 450 bytes gzipped). `--ssr`, `--prerender`, `--inline` and `--spa-dist` builds keep it. Part of #4796.
 - `graph.Matrix` is now another name for `matrix.Matrix`, so a matrix from `graph.AdjacencyMatrix` can be passed to any `matrix` function, and `graph.Determinant` uses `matrix.Det`. `matrix.Matrix` gains the `Trace` and `RowSum` methods.
@@ -587,6 +590,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
+- Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
+- `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
+- `style.Parse` frees the inner text of a quoted value for properties that take no text, such as `tilt = "10, -5"`.
+- A page whose only pictures are the poster of a `video` or the tiles of a `map view` keeps its image decoders. A release build with the LLVM backend left them out, so the pictures did not show.
+- The built-in linker links an `armeabi-v7a` Android library again when a Thumb function jumps to an ARM one, as the start files of NDK 30 do. It stopped with `Thumb branch out of range`, so without the NDK an app for 32-bit phones did not build for API 24. A stripped shared library (`--protect`) now keeps the section headers Android needs to load it.
 - `transfer.Upload` returned no id on Android 14 and later unless the app also used `device.network`: the app tool now declares `ACCESS_NETWORK_STATE`, which a job that waits for a network needs.
 - The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `os.FileSize` (and `fs.Size`) reports files of 2 GiB and more correctly on 64-bit systems and Windows, where the size was cut to 32 bits. `upload.Send` returns false for a file with a negative size.

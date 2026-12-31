@@ -1,0 +1,909 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import gui.style
+import gui.window
+
+mut _laters := Vector {} as Vector<_Later>
+mut _focus_into := -1
+mut _type_text := ""
+mut _type_at := 0.0
+
+struct _Later:
+    pub uid: int = 0
+    pub open: bool = false
+    pub at: f64 = 0.0
+end
+
+func _uid_node(uid: int): int:
+    if uid < 0:
+        ret -1
+    end
+    repeat _e.ctl.Len() in n:
+        if _e.ctl[n].uid == uid and n < _e.dom.nodes.Len() and _live(n):
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _part_changed():
+    _e.states_dirty = true
+    _e.dirty_dom = true
+    _e.full = true
+end
+
+func _later_drop(uid: int):
+    mut i := 0
+    until i < _laters.Len():
+        if _laters[i].uid == uid:
+            _laters.RemoveAt(i)
+        else:
+            i++
+        end
+    end
+end
+
+func _later(root: int, open: bool, ms: f64):
+    uid := _e.ctl[root].uid
+    _later_drop(uid)
+    if _e.ctl[root].has_open and _e.ctl[root].open == open or not _e.ctl[root].has_open and
+        not open:
+        ret
+    end
+    if ms <= 0.0:
+        _float_set(root, open)
+        ret
+    end
+    _laters.Push(_Later { uid = uid, open = open, at = window.FrameTime() + ms })
+end
+
+func _later_tick():
+    if _laters.Len() == 0:
+        ret
+    end
+    now := window.FrameTime()
+    mut i := 0
+    until i < _laters.Len():
+        l := _laters[i]
+        if l.at > now:
+            i++
+            continue
+        end
+        _laters.RemoveAt(i)
+        root := _uid_node(l.uid)
+        if root >= 0:
+            _float_set(root, l.open)
+        end
+        i = 0
+    end
+end
+
+func _later_wait(): int:
+    mut wait := -1
+    now := window.FrameTime()
+    each l in _laters:
+        ms := math.Max(0.0, math.Ceil(l.at - now)) as int
+        if wait < 0 or ms < wait:
+            wait = ms
+        end
+    end
+    ret wait
+end
+
+func _open_floats(): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat _e.ctl.Len() in n:
+        if _e.ctl[n].has_open and _e.ctl[n].open and n < _e.dom.nodes.Len() and
+            _float_root(n) > 0 and _live(n):
+            out.Push(n)
+        end
+    end
+    ret out
+end
+
+func _top_float(menus: bool): int:
+    mut open := _open_floats()
+    defer open.Free()
+    mut top := -1
+    each r in open:
+        if not menus or _float_menu(r):
+            top = r
+        end
+    end
+    ret top
+end
+
+func _float_set(root: int, open: bool):
+    was := _e.ctl[root].has_open and _e.ctl[root].open
+    if was == open:
+        ret
+    end
+    _later_drop(_e.ctl[root].uid)
+    if open:
+        t := _float_piece(root, false)
+        if t >= 0 and _is_disabled(t):
+            ret
+        end
+    end
+    mut c := _e.ctl.Ref(root)
+    c.open = open
+    c.has_open = true
+    if not open:
+        mut inner := _open_floats()
+        each r in inner:
+            if r != root and _is_ancestor(root, r):
+                _float_set(r, false)
+            end
+        end
+        inner.Free()
+        content := _float_piece(root, true)
+        if content >= 0 and _e.focus >= 0 and _is_ancestor(content, _e.focus):
+            back := _trigger_focus(root)
+            _set_focus(back, false)
+        end
+    end
+    _part_changed()
+    _fire(root, open ? "ds-open" : "ds-close", true)
+end
+
+func _trigger_focus(root: int): int:
+    mut t := _float_piece(root, false)
+    until t >= 0 and not _focusable(t):
+        t = _first_element(t)
+    end
+    ret t
+end
+
+func _floats_close(but: int):
+    mut open := _open_floats()
+    repeat open.Len() in i:
+        r := open[open.Len() - 1 - i]
+        if but >= 0 and (r == but or _is_ancestor(r, but) or _is_ancestor(but, r)):
+            continue
+        end
+        _float_set(r, false)
+    end
+    open.Free()
+end
+
+func _floats_press(t: int):
+    mut open := _open_floats()
+    repeat open.Len() in i:
+        r := open[open.Len() - 1 - i]
+        content := _float_piece(r, true)
+        trigger := _float_piece(r, false)
+        if (content >= 0 and _is_ancestor(content, t)) or
+            (trigger >= 0 and _is_ancestor(trigger, t) and _float_root(r) != _FL_CONTEXT and
+                _float_root(r) != _FL_TOOLTIP):
+            continue
+        end
+        _float_set(r, false)
+    end
+    open.Free()
+end
+
+func _menu_items(root: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    content := _float_piece(root, true)
+    if content >= 0:
+        _menu_gather(content, out)
+    end
+    ret out
+end
+
+func _is_menu_item(node: int): bool:
+    if not _e.dom.nodes[node].part:
+        ret false
+    end
+    switch _e.dom.nodes[node].kind:
+        "menu item", "menu checkbox item", "menu radio item", "menu sub trigger", "select item": ret true end
+        else: ret false end
+    end
+    ret false
+end
+
+func _menu_gather(node: int, out &: Vector<int>):
+    each k in _e.dom.nodes[node].kids:
+        if _is_menu_item(k) and not _is_disabled(k):
+            out.Push(k)
+        end
+        if not _is_float(k):
+            _menu_gather(k, out)
+        end
+    end
+end
+
+func _menu_focus(root: int, at: int):
+    mut items := _menu_items(root)
+    n := items.Len()
+    if n > 0:
+        i := ((at % n) + n) % n
+        _set_focus(items[i], false)
+        _reveal(items[i])
+    end
+    items.Free()
+end
+
+func _float_open(root: int, first: bool):
+    kind := _float_root(root)
+    if kind != _FL_SUB:
+        _floats_close(root)
+    end
+    _float_set(root, true)
+    if first or kind == _FL_SELECT:
+        _focus_into = _e.ctl[root].uid
+    end
+end
+
+func _late_focus():
+    if _focus_into < 0:
+        ret
+    end
+    n := _uid_node(_focus_into)
+    _focus_into = -1
+    if n < 0:
+        ret
+    end
+    if _float_root(n) > 0:
+        mut items := _menu_items(n)
+        mut at := 0
+        repeat items.Len() in i:
+            if _e.dom.nodes[items[i]].kind == "select item" and _is_checked(items[i]):
+                at = i
+            end
+        end
+        items.Free()
+        _menu_focus(n, at)
+    else:
+        mut order := _tab_order()
+        mut goal := -1
+        each f in order:
+            if not _is_ancestor(n, f):
+                continue
+            end
+            if goal < 0 or _e.dom.nodes[f].kind == "alert dialog cancel":
+                goal = f
+            end
+        end
+        order.Free()
+        if goal >= 0:
+            _set_focus(goal, false)
+        end
+    end
+    if _e.states_dirty:
+        _apply_states()
+    end
+end
+
+func _dialog_open(node: int, from: int):
+    mut c := _e.ctl.Ref(node)
+    if _is_open(node):
+        ret
+    end
+    c.open = true
+    c.has_open = true
+    c.opener = from >= 0 ? _e.ctl[from].uid : -1
+    _floats_close(-1)
+    _focus_into = _e.ctl[node].uid
+    _part_changed()
+    _fire(node, "ds-open", true)
+end
+
+func _dialog_closed(node: int):
+    back := _uid_node(_e.ctl[node].opener)
+    mut c := _e.ctl.Ref(node)
+    c.opener = -1
+    if back >= 0 and _focusable(back):
+        _set_focus(back, false)
+    else _e.focus >= 0 and _is_ancestor(node, _e.focus):
+        _set_focus(-1, false)
+    end
+end
+
+func _tabs_select(root: int, tab: int):
+    v := _attr(_e.dom, tab, "data-value")
+    if _tab_active(root) == v:
+        ret
+    end
+    _set_value(root, v)
+    _part_changed()
+    _fire(root, "ds-change", true)
+end
+
+func _open_set(node: int, open: bool):
+    mut c := _e.ctl.Ref(node)
+    c.open = open
+    c.has_open = true
+    _part_changed()
+end
+
+func _accordion_press(item: int):
+    root := _up_kind(item, "accordion")
+    open := _part_open(item)
+    if root < 0 or _attr(_e.dom, root, "data-type") == "multiple":
+        _open_set(item, not open)
+    else open:
+        if not _flag(root, "data-collapsible"):
+            ret
+        end
+        _open_set(item, false)
+    else:
+        mut items := Vector {} as Vector<int>
+        _gather_kind(
+            root, "accordion item", "accordion", items
+        )
+        each i in items:
+            if i != item and _part_open(i):
+                _open_set(i, false)
+            end
+        end
+        items.Free()
+        _open_set(item, true)
+    end
+    if root >= 0:
+        _fire(root, "ds-change", true)
+    end
+end
+
+func _part_check(node: int, active: bool):
+    mut c := _e.ctl.Ref(node)
+    c.checked = active
+    c.has_checked = true
+    _e.states_dirty = true
+    _fire(node, "change", true)
+end
+
+func _toggle_press(node: int):
+    active := not _part_checked(node)
+    group := _up_kind(node, "toggle group")
+    if active and group >= 0 and _attr(_e.dom, group, "data-type") != "multiple":
+        mut all := Vector {} as Vector<int>
+        _gather_kind(group, "toggle", "toggle group", all)
+        each t in all:
+            if t != node and _part_checked(t):
+                _part_check(t, false)
+            end
+        end
+        all.Free()
+    end
+    _part_check(node, active)
+end
+
+func _menu_top(node: int): int:
+    mut root := _float_of(node)
+    until root >= 0:
+        up := _float_of(_e.dom.nodes[root].parent)
+        if up < 0 or not _float_menu(up):
+            break
+        end
+        root = up
+    end
+    ret root
+end
+
+func _menu_pick(node: int):
+    switch _e.dom.nodes[node].kind:
+        "menu checkbox item":
+            _part_check(node, not _part_checked(node))
+            break
+        end
+        "menu radio item":
+            group := _up_kind(node, "menu radio group")
+            if group >= 0:
+                _set_value(group, _attr(_e.dom, node, "data-value"))
+            end
+            _part_check(node, true)
+            break
+        end
+        else: break end
+    end
+    _fire(node, "ds-select", true)
+    root := _menu_top(node)
+    if root >= 0:
+        _float_set(root, false)
+    end
+end
+
+func _select_pick(node: int):
+    root := _up_kind(node, "select box")
+    if root < 0:
+        ret
+    end
+    v := _attr(_e.dom, node, "data-value")
+    moved := _select_value(root) != v
+    _set_value(root, v)
+    _float_set(root, false)
+    _part_changed()
+    if moved:
+        _fire(root, "change", true)
+        _fire(root, "ds-change", true)
+    end
+end
+
+func _sidebar_toggle(node: int):
+    root := _up_kind(node, "sidebar provider")
+    if root < 0:
+        ret
+    end
+    _open_set(root, _folded(root))
+    _fire(root, "ds-change", true)
+end
+
+func _carousel_move(node: int, dir: int):
+    root := _up_kind(node, "carousel")
+    if root < 0:
+        ret
+    end
+    mut found := Vector {} as Vector<int>
+    _gather_kind(root, "carousel content", "carousel", found)
+    if found.Len() > 0:
+        c := found[0]
+        b := _padding_box(c)
+        down := _attr(_e.dom, root, "data-orientation") == "vertical"
+        side := _is_rtl(_e.cs[c]) and not down ? -dir : dir
+        gap := _abs_len(down ? _e.cs[c].gap_row : _e.cs[c].gap_column, _e.us[c].font, b.w)
+        step := ((down ? b.h : b.w) + gap) * (side as f64)
+        if _set_scroll(
+            c, _e.ctl[c].scroll_x + (down ? 0.0 : step), _e.ctl[c].scroll_y + (down ? step : 0.0)
+        ):
+            _fire(c, "scroll", false)
+        end
+    end
+    found.Free()
+end
+
+func _theme_press():
+    _e.theme = _e.dark ? 1 : 2
+    _part_changed()
+end
+
+func _part_press(n: int): bool:
+    kind := _e.dom.nodes[n].kind
+    switch kind:
+        "tab trigger":
+            root := _up_kind(n, "tabs")
+            if root >= 0:
+                _tabs_select(root, n)
+            end
+            ret true
+        end
+        "accordion trigger":
+            item := _up_kind(n, "accordion item")
+            if item >= 0:
+                _accordion_press(item)
+            end
+            ret true
+        end
+        "collapsible trigger":
+            root := _up_kind(n, "collapsible")
+            if root >= 0:
+                _open_set(root, not _part_open(root))
+                _fire(root, "ds-change", true)
+            end
+            ret true
+        end
+        "switch": _part_check(n, not _part_checked(n)) ret true end
+        "toggle": _toggle_press(n) ret true end
+        "theme toggle": _theme_press() ret true end
+        "menu item", "menu checkbox item", "menu radio item": _menu_pick(n) ret true end
+        "select item": _select_pick(n) ret true end
+        "menu sub trigger":
+            _float_open(_float_of(n), true)
+            ret true
+        end
+        "popover trigger", "menu trigger", "menubar trigger", "navigation menu trigger", "select trigger":
+            root := _float_of(n)
+            if root < 0:
+                ret true
+            end
+            if _part_open(root):
+                _float_set(root, false)
+            else:
+                _float_open(root, false)
+            end
+            ret true
+        end
+        "sidebar trigger", "sidebar rail": _sidebar_toggle(n) ret true end
+        "sidebar menu button":
+            item := _e.dom.nodes[n].parent
+            if item >= 0 and _has_kid(_e.dom, item, "sidebar menu sub") >= 0:
+                _open_set(item, not _part_open(item))
+                ret true
+            end
+            ret false
+        end
+        "carousel previous": _carousel_move(n, -1) ret true end
+        "carousel next": _carousel_move(n, 1) ret true end
+        "tooltip trigger", "hover card trigger": ret _first_element(n) < 0 end
+        else: ret false end
+    end
+    ret false
+end
+
+func _part_click(node: int): bool:
+    mut n := node
+    until n >= 0:
+        cur := _e.dom.nodes[n]
+        if cur.k != _K_TEXT and _is_disabled(n):
+            ret cur.part
+        end
+        if _has_attr(_e.dom, n, "data-opens"):
+            d := _find_id(_attr(_e.dom, n, "data-opens"))
+            if d >= 0:
+                f := _focus_target(node)
+                _dialog_open(d, f)
+                ret true
+            end
+        end
+        if cur.kind == "dialog x" or cur.kind == "dialog close" or
+            cur.kind == "alert dialog action" or cur.kind == "alert dialog cancel" or _flag(
+                n, "data-dialog-close"
+            ):
+            d := _ancestor_k(n, _K_DIALOG)
+            if d >= 0:
+                _close_dialog(d)
+                ret true
+            end
+        end
+        if cur.part:
+            href := _attr(_e.dom, n, "href")
+            if href.Len() > 0:
+                _navigate(href)
+                ret true
+            end
+            if _part_press(n):
+                ret true
+            end
+            wraps := cur.kind == "tooltip trigger" or cur.kind == "hover card trigger"
+            if not wraps and (cur.k == _K_BUTTON or _is_float(n)):
+                ret cur.k == _K_BUTTON
+            end
+        end
+        n = cur.parent
+    end
+    ret false
+end
+
+func _bar_step(root: int, dir: int, open: bool):
+    bar := _up_kind(root, "menubar")
+    if bar < 0:
+        ret
+    end
+    mut all := Vector {} as Vector<int>
+    _gather_kind(bar, "menubar trigger", "", all)
+    n := all.Len()
+    own := _float_piece(root, false)
+    repeat n in i:
+        if all[i] == own:
+            next := all[(i + dir + n) % n]
+            _floats_close(-1)
+            _set_focus(next, false)
+            if open:
+                _float_open(_float_of(next), true)
+            end
+            break
+        end
+    end
+    all.Free()
+end
+
+func _menu_type(root: int, text: str): bool:
+    now := window.FrameTime()
+    if now - _type_at > 600.0:
+        _sfree(_type_text)
+        _type_text = ""
+    end
+    _type_at = now
+    low := str.Lower(text)
+    old := _type_text
+    _type_text = old + low
+    _sfree(old)
+    _sfree(low)
+    mut items := _menu_items(root)
+    defer items.Free()
+    n := items.Len()
+    mut at := -1
+    repeat n in i:
+        if items[i] == _e.focus:
+            at = i
+        end
+    end
+    from := str.CharCount(_type_text) == 1 ? at + 1 : math.MaxI(0, at)
+    repeat n in q:
+        k := items[(from + q) % n]
+        raw := _text_of(_e.dom, k)
+        trimmed := str.Trim(raw)
+        name := str.Lower(trimmed)
+        hit := name.StartsWith(_type_text)
+        _sfree(raw)
+        _sfree(trimmed)
+        _sfree(name)
+        if hit:
+            _set_focus(k, false)
+            _reveal(k)
+            ret true
+        end
+    end
+    ret true
+end
+
+func _menu_key(root: int, k: window.Key, mods: int, text: str): bool:
+    mut items := _menu_items(root)
+    defer items.Free()
+    mut at := -1
+    repeat items.Len() in i:
+        if items[i] == _e.focus:
+            at = i
+        end
+    end
+    rtl := _is_rtl(_e.cs[root])
+    kind := _float_root(root)
+    into := k == (rtl ? window.Key.Left : window.Key.Right)
+    out := k == (rtl ? window.Key.Right : window.Key.Left)
+    if k == window.Key.Down:
+        _menu_focus(root, at + 1)
+    else k == window.Key.Up:
+        _menu_focus(root, at < 0 ? -1 : at - 1)
+    else k == window.Key.Home:
+        _menu_focus(root, 0)
+    else k == window.Key.End:
+        _menu_focus(root, -1)
+    else k == window.Key.Enter or k == window.Key.Space:
+        if at >= 0:
+            _click(items[at], mods, 1)
+        end
+    else k == window.Key.Tab:
+        top := _menu_top(root)
+        _float_set(top >= 0 ? top : root, false)
+    else into:
+        if at >= 0 and _e.dom.nodes[items[at]].kind == "menu sub trigger":
+            _float_open(_float_of(items[at]), true)
+        else:
+            top := _menu_top(root)
+            if top >= 0 and _float_root(top) == _FL_BAR:
+                _bar_step(top, 1, true)
+            end
+        end
+    else out:
+        if kind == _FL_SUB:
+            back := _float_piece(root, false)
+            _float_set(root, false)
+            _set_focus(back, false)
+        else kind == _FL_BAR:
+            _bar_step(root, -1, true)
+        end
+    else text.Len() > 0 and (mods & (window.mod_control | window.mod_alt | window.mod_super)) == 0:
+        ret _menu_type(root, text)
+    else:
+        ret false
+    end
+    ret true
+end
+
+func _roving(node: int, kind: str, root: str, k: window.Key, press: bool): bool:
+    top := _up_kind(node, root)
+    if top < 0:
+        ret false
+    end
+    mut all := Vector {} as Vector<int>
+    defer all.Free()
+    mut active := Vector {} as Vector<int>
+    defer active.Free()
+    _gather_kind(top, kind, root, all)
+    each a in all:
+        if not _is_disabled(a):
+            active.Push(a)
+        end
+    end
+    n := active.Len()
+    mut at := 0
+    repeat n in i:
+        if active[i] == node:
+            at = i
+        end
+    end
+    rtl := _is_rtl(_e.cs[top])
+    column := kind == "accordion trigger" or _attr(_e.dom, top, "data-orientation") == "vertical"
+    mut goal := -1
+    if k == window.Key.Home:
+        goal = 0
+    else k == window.Key.End:
+        goal = n - 1
+    else k == window.Key.Down and (column or kind == "toggle"):
+        goal = at + 1
+    else k == window.Key.Up and (column or kind == "toggle"):
+        goal = at - 1 + n
+    else k == window.Key.Right and not column:
+        goal = rtl ? at - 1 + n : at + 1
+    else k == window.Key.Left and not column:
+        goal = rtl ? at + 1 : at - 1 + n
+    end
+    if goal < 0 or n == 0:
+        ret false
+    end
+    next := active[goal % n]
+    _set_focus(next, true)
+    _reveal(next)
+    if press:
+        _tabs_select(top, next)
+    end
+    ret true
+end
+
+func _part_key_down(k: window.Key, mods: int, text: str): bool:
+    if k == window.Key.Escape:
+        top := _top_float(false)
+        if top >= 0:
+            _float_set(top, false)
+            ret true
+        end
+        ret false
+    end
+    menu := _top_float(true)
+    if menu >= 0:
+        ret _menu_key(menu, k, mods, text)
+    end
+    f := _e.focus
+    if f < 0 or not _e.dom.nodes[f].part:
+        ret false
+    end
+    switch _e.dom.nodes[f].kind:
+        "tab trigger": ret _roving(f, "tab trigger", "tabs", k, true) end
+        "accordion trigger": ret _roving(f, "accordion trigger", "accordion", k, false) end
+        "toggle": ret _roving(f, "toggle", "toggle group", k, false) end
+        "menu trigger", "menubar trigger", "select trigger":
+            root := _float_of(f)
+            if root >= 0 and
+                (k == window.Key.Down or k == window.Key.Enter or k == window.Key.Space):
+                _float_open(root, true)
+                ret true
+            end
+            if _float_root(root) == _FL_BAR and (k == window.Key.Left or k == window.Key.Right):
+                fwd := (k == window.Key.Right) != _is_rtl(_e.cs[f])
+                _bar_step(root, fwd ? 1 : -1, false)
+                ret true
+            end
+            ret false
+        end
+        else: ret false end
+    end
+    ret false
+end
+
+func _part_hover(t: int, old: int):
+    if _sh_touch:
+        ret
+    end
+    mut item := t
+    until item >= 0 and not _is_menu_item(item):
+        item = _e.dom.nodes[item].parent
+    end
+    if item >= 0 and not _is_disabled(item):
+        _set_focus(item, false)
+        own := _float_of(item)
+        mut open := _open_floats()
+        each r in open:
+            if _float_root(r) == _FL_SUB and r != own and not _is_ancestor(r, item) and
+                _is_ancestor(
+                    _menu_top(item), r
+                ):
+                _later(r, false, 150.0)
+            end
+        end
+        open.Free()
+        if _e.dom.nodes[item].kind == "menu sub trigger":
+            _later(own, true, 100.0)
+        end
+    end
+    now := _hover_root(t)
+    was := old >= 0 and old < _e.dom.nodes.Len() ? _hover_root(old) : -1
+    if now == was and now < 0:
+        ret
+    end
+    if was >= 0 and was != now:
+        kind := _float_root(was)
+        if kind == _FL_TOOLTIP:
+            _later(was, false, 0.0)
+        else kind == _FL_HOVER:
+            _later(was, false, 300.0)
+        else kind == _FL_NAV:
+            _later(was, false, 150.0)
+        end
+    end
+    if now < 0:
+        ret
+    end
+    kind := _float_root(now)
+    if _e.ctl[now].has_open and _e.ctl[now].open:
+        _later_drop(_e.ctl[now].uid)
+        ret
+    end
+    if now == was:
+        ret
+    end
+    if kind == _FL_TOOLTIP:
+        _later(now, true, _attr_f(now, "data-delay", 0.0))
+    else kind == _FL_HOVER:
+        _later(now, true, _attr_f(now, "data-delay", 700.0))
+    else kind == _FL_NAV:
+        _later(now, true, 100.0)
+    else kind == _FL_BAR:
+        bar := _up_kind(now, "menubar")
+        top := _top_float(true)
+        if top >= 0 and bar >= 0 and _is_ancestor(bar, top) and not _is_ancestor(now, top):
+            _float_open(now, false)
+        end
+    end
+end
+
+func _hover_root(t: int): int:
+    mut n := t
+    until n >= 0:
+        if _is_float_trigger(n) or _is_float(n):
+            ret _float_of(n)
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret -1
+end
+
+func _part_context(t: int, x: f64, y: f64): bool:
+    trigger := _up_kind(t, "context menu trigger")
+    root := trigger >= 0 ? _float_of(trigger) : -1
+    if root < 0:
+        ret false
+    end
+    _floats_close(-1)
+    mut c := _e.ctl.Ref(root)
+    c.map_lat = x
+    c.map_lon = y
+    _float_open(root, false)
+    ret true
+end
+
+func _part_focus(node: int, visible: bool):
+    if not visible:
+        ret
+    end
+    mut n := node
+    until n >= 0:
+        if _is_float_trigger(n):
+            root := _float_of(n)
+            kind := root >= 0 ? _float_root(root) : 0
+            if kind == _FL_TOOLTIP or kind == _FL_HOVER:
+                _float_set(root, true)
+            end
+            ret
+        end
+        n = _e.dom.nodes[n].parent
+    end
+end
+
+func _part_blur(node: int):
+    mut n := node
+    until n >= 0:
+        if _is_float_trigger(n):
+            root := _float_of(n)
+            if root >= 0 and _float_root(root) == _FL_TOOLTIP:
+                _float_set(root, false)
+            end
+            ret
+        end
+        n = _e.dom.nodes[n].parent
+    end
+end

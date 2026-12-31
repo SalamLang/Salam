@@ -52,11 +52,76 @@ enum Workspace {
         return url
     }
 
-    static func template(_ lang: String) -> String {
-        lang == "fa"
+    static func template(_ lang: String, page: Bool) -> String {
+        if page {
+            return lang == "fa" ? pageFa : pageEn
+        }
+        return lang == "fa"
             ? "تابع ریشه:\n    سرچاپ «سلام دنیا!»\nپایان\n"
             : "func main:\n    println \"Hello, Salam!\"\nend\n"
     }
+
+    private static let pageEn = """
+    mut count := 0
+
+    func add():
+        count++
+    end
+
+    page:
+        design = "shadcn"
+        title = "My page"
+        box:
+            layout = "column"
+            gap = 16
+            padding = 24
+            heading:
+                size = 1
+                content = "Hello, Salam!"
+            end
+            paragraph:
+                content = "Taps: " + count
+            end
+            button:
+                click = add
+                content = "Tap me"
+            end
+        end
+    end
+
+    """
+
+    private static let pageFa = """
+    ناپایا شمار := 0
+
+    تابع بیفزا():
+        شمار++
+    پایان
+
+    صفحه:
+        طراحی = "شد سی ان"
+        عنوان = "صفحه من"
+        زبان = "فارسی"
+        جهت = "راست به چپ"
+        جعبه:
+            چیدمان = "ستون"
+            شکاف = 16
+            فاصله داخلی = 24
+            سرتیتر:
+                اندازه = 1
+                محتوا = "سلام دنیا!"
+            پایان
+            پاراگراف:
+                محتوا = "شمار فشردن: " + شمار
+            پایان
+            دکمه:
+                کلیک = بیفزا
+                محتوا = "مرا بفشار"
+            پایان
+        پایان
+    پایان
+
+    """
 
     struct Example {
         let id: String

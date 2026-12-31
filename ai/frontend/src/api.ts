@@ -217,6 +217,7 @@ export type Registration = {
   role: "student" | "teacher";
   first_name: string;
   last_name: string;
+  heard_from: string;
   province: string;
   city: string;
   mobile: string;
@@ -260,6 +261,8 @@ export type Registration = {
 export type RegistrationFilters = {
   role?: string;
   province?: string;
+  heard?: string;
+  group?: string;
   q?: string;
 };
 export type RegistrationList = {
@@ -267,6 +270,7 @@ export type RegistrationList = {
   total: number;
   stats: { all: number; students: number; teachers: number; week: number };
   provinces: { name: string; count: number }[];
+  groups: { key: string; students: number; teachers: number; total: number }[];
 };
 export type GuestMessage = {
   id: number;
@@ -1651,7 +1655,7 @@ export const api = {
   adminRegistrations: (f: RegistrationFilters, offset: number, all = false) =>
     call<RegistrationList>(
       "GET",
-      `/admin/registrations?${new URLSearchParams({ ...(f.role ? { role: f.role } : {}), ...(f.province ? { province: f.province } : {}), ...(f.q ? { q: f.q } : {}), ...(all ? { all: "1" } : {}), offset: String(offset) })}`,
+      `/admin/registrations?${new URLSearchParams({ ...(f.role ? { role: f.role } : {}), ...(f.province ? { province: f.province } : {}), ...(f.q ? { q: f.q } : {}), ...(f.heard ? { heard: f.heard } : {}), ...(f.group ? { group: f.group } : {}), ...(all ? { all: "1" } : {}), offset: String(offset) })}`,
     ),
   adminGuests: (offset: number) =>
     call<{ guests: AdminGuest[]; total: number }>(

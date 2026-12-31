@@ -23,6 +23,7 @@ class EditorActivity :
     CodeEditor.Listener,
     RunClient.Listener,
     ConsoleView.Listener {
+    private lateinit var root: LinearLayout
     private lateinit var file: File
     private lateinit var editor: CodeEditor
     private lateinit var console: ConsoleView
@@ -40,6 +41,7 @@ class EditorActivity :
     private val handler = Handler(Looper.getMainLooper())
     private var lang = "en"
     private var dirty = false
+    private var runWanted = false
     private var diagIndex = -1
     private var consoleHeight = 0
     private val jobs = HashMap<Int, (Int) -> Unit>()
@@ -76,7 +78,7 @@ class EditorActivity :
     }
 
     private fun buildUi() {
-        val root =
+        root =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(palette.background)
@@ -358,9 +360,43 @@ class EditorActivity :
 
     private fun toggleRun() {
         if (run.isRunning) {
+            setRunWanted(false)
             run.stop()
+        } else if (runWanted) {
+            setRunWanted(false)
         } else {
-            startJob(listOf("run", file.name, "--backend=vm"), file.parentFile ?: filesDir, true, null)
+            setRunWanted(true)
+            startWantedRun()
+        }
+    }
+
+    // The button is a stop button while the start waits, so it can cancel it.
+    private fun setRunWanted(wanted: Boolean) {
+        if (runWanted != wanted) {
+            runWanted = wanted
+            setRunIcon(wanted)
+        }
+    }
+
+    // Asks the engine whether the text is a page or a program, then starts it.
+    // Stop, or another job, clears runWanted and so cancels the start. Text
+    // that changed in the meantime is looked at again.
+    private fun startWantedRun() {
+        val version = editor.version
+        Analyzer.isPage(this, editor.text.toString()) { page ->
+            if (isFinishing || isDestroyed || !runWanted) {
+                return@isPage
+            }
+            if (version != editor.version) {
+                startWantedRun()
+                return@isPage
+            }
+            setRunWanted(false)
+            if (page) {
+                previewPage()
+            } else {
+                startJob(listOf("run", file.name, "--backend=vm"), file.parentFile ?: filesDir, true, null)
+            }
         }
     }
 
@@ -374,6 +410,7 @@ class EditorActivity :
             toast(R.string.busy)
             return
         }
+        setRunWanted(false)
         save()
         hideKeyboard()
         console.visibility = View.VISIBLE
@@ -383,9 +420,7 @@ class EditorActivity :
         if (done != null) {
             jobs[token] = done
         }
-        if (interactive) {
-            setRunIcon(true)
-        }
+        setRunIcon(true)
     }
 
     private fun setRunIcon(running: Boolean) {
@@ -423,10 +458,12 @@ class EditorActivity :
     }
 
     override fun onConsoleStop() {
+        setRunWanted(false)
         run.stop()
     }
 
     override fun onConsoleClose() {
+        setRunWanted(false)
         if (run.isRunning) {
             run.stop()
         }
@@ -434,9 +471,9 @@ class EditorActivity :
     }
 
     override fun onConsoleResize(dy: Float) {
-        val limit = (findViewById<View>(android.R.id.content).height * 0.8f).toInt().coerceAtLeast(dp(120))
+        val limit = (root.height * 0.8f).toInt().coerceAtLeast(dp(120))
         consoleHeight = (consoleHeight + dy.toInt()).coerceIn(dp(90), limit)
-        fitConsole(findViewById<View>(android.R.id.content).height)
+        fitConsole(root.height)
     }
 
     private fun showMenu(anchor: View) {
@@ -629,10 +666,21 @@ class EditorActivity :
     }
 
     private fun previewPage() {
+        if (run.isRunning) {
+            toast(R.string.busy)
+            return
+        }
         val out = File(Workspace.cache(this), "preview.html")
         out.delete()
         startJob(
-            listOf("layout", "build", file.name, "--inline", "--output=" + out.absolutePath),
+            listOf(
+                "build",
+                file.name,
+                "--platform=web",
+                "--inline",
+                "--log-level=warn",
+                "--output=" + out.absolutePath,
+            ),
             file.parentFile ?: filesDir,
             false,
         ) { rc ->
@@ -641,6 +689,7 @@ class EditorActivity :
                 startActivity(Intent(this, PreviewActivity::class.java).putExtra(EXTRA_PATH, out.absolutePath))
             }
         }
+        console.setStatus(getString(R.string.building_page), palette.textDim)
     }
 
     private fun openViewer(

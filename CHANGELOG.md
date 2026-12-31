@@ -599,6 +599,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.
 - `progress` follows `accent` on web pages, where it was always green, and is a rounded bar as high as the element on web and native pages. Its height is half an `em` by default, it was one `em`.
+- A component parameter may have a name of several Persian words. A callback whose name starts with `هنگام`, such as `هنگام تغییر`, was taken for an event handler and the click did nothing, and an argument written with a half space (`گروه‌ها`) was reported as unknown.
+- A component parameter that is only shown inside a string, as in `"Hello {name}"`, is no longer reported as unused (E062).
+- A handler for an event that no component sends, such as `on pickd` for `picked`, gets a warning. It was dropped without a word.
+- A component that sends an event works when nobody listens to it: `click = (): emit("picked", name) end` was reported as an empty function (E061). The value given to `emit` is always worked out.
+- A component named like an element, such as `Row`, works in a file that also has a `main`. `salam build` and `salam run` took it for the element (E004).
+- A component from an included file, used inside another component, no longer gets the warning that it is an unknown element (W002).
+- A Persian name of several words may be shown in a string with a half space, as in `"{شمار‌کل}"`, for the parameters and the variables of a component.
+- Two messages of `salam add` and `salam remove` for npm packages have a Persian text.
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
 - Native pages with a design system draw disabled buttons and inputs at half strength, as on the web. They were dimmed twice.
 - Pressing Enter on a `command item` runs its `click` handler on web pages. Only the mouse did before.

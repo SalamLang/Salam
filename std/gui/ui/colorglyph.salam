@@ -1,0 +1,389 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import image
+import math
+import mem
+import gui.paint
+import gui.typeset
+
+const _GLYPH_COLOR := 1
+const _GLYPH_FLAT := 2
+const _COLOR_CACHE := 16 * 1024 * 1024
+const _BIG_GLYPH := 1048576
+const _BIG_LAYERS := 256.0
+
+mut _strike_keys := Vector {} as Vector<i64>
+mut _strike_canvas := Vector {} as Vector<paint.Canvas>
+
+func _glyph_canvas(
+    m: typeset.GlyphMask
+): paint.Canvas:
+    ret paint.WrapCanvas(m.data, m.width, m.height, m.stride)
+end
+
+func _mask_from(cv &: paint.Canvas): typeset.GlyphMask:
+    m := typeset.GlyphMask {
+        data = cv.pixels,
+        width = cv.width,
+        height = cv.height,
+        stride = cv.stride,
+        color = true
+    }
+    cv.owned = false
+    cv.Free()
+    ret m
+end
+
+func _strike_image(font: typeset.Font, st: typeset.ColorStrike): paint.Canvas:
+    mut ok := false
+    at := ((font.data as usize) + (st.offset as usize)) as void*
+    mut img := image.DecodePNG(at, st.size, ok)
+    if not ok:
+        image.Free(img)
+        ret paint.Canvas {}
+    end
+    out := paint.FromImage(img)
+    image.Free(img)
+    ret out
+end
+
+func _strike_glyph(font: typeset.Font, gid: int, size: f64): typeset.GlyphMask:
+    st := typeset.GlyphStrike(font, gid, size)
+    if not st.ok:
+        ret typeset.GlyphMask {}
+    end
+    mut cv := _strike_image(font, st)
+    if cv.pixels == null:
+        ret typeset.GlyphMask {}
+    end
+    k := size / (st.ppem as f64)
+    w := math.MaxI(1, math.Round((cv.width as f64) * k) as int)
+    h := math.MaxI(1, math.Round((cv.height as f64) * k) as int)
+    grown := k > 1.0 and (w as f64) * (h as f64) * 4.0 > (_BIG_GLYPH as f64)
+    r := grown ? 1.0 : k
+    if not grown and (w != cv.width or h != cv.height):
+        scaled := paint.ScaleImage(cv, w, h)
+        cv.Free()
+        cv = scaled
+    end
+    top := st.top * r
+    mut lead := 0.0
+    if font.slant:
+        lead = math.Floor((top - (cv.height as f64)) * 0.25)
+        mut wide := paint.NewCanvas(
+            cv.width + ((math.Ceil(top * 0.25) - lead) as int), cv.height
+        )
+        wide.PushTransform(paint.Transform { c = -0.25, e = top * 0.25 - lead })
+        wide.DrawImage(cv, paint.RectOf(0.0, 0.0, cv.width as f64, cv.height as f64), 1.0)
+        wide.PopTransform()
+        cv.Free()
+        cv = wide
+    end
+    mut m := _mask_from(cv)
+    m.scale = k / r
+    m.left = math.Round((st.left * r + lead) * m.scale) as int
+    m.top = math.Round(st.top * k) as int
+    ret m
+end
+
+func _layer_color(l: typeset.ColorLayer, col: paint.Color): paint.Color:
+    if l.text_color:
+        ret paint.Color {
+            r = col.r,
+            g = col.g,
+            b = col.b,
+            a = 255
+        }
+    end
+    ret paint.Color {
+        r = l.red,
+        g = l.green,
+        b = l.blue,
+        a = l.alpha
+    }
+end
+
+func _paint_mask_of(g: typeset.GlyphMask): paint.Mask:
+    ret paint.Mask {
+        data = g.data,
+        width = g.width,
+        height = g.height,
+        stride = g.stride
+    }
+end
+
+func _layer_glyph(font: typeset.Font, gid: int, size: f64, gx: f64, col: paint.Color): typeset.GlyphMask:
+    mut layers := typeset.GlyphLayers(font, gid)
+    defer layers.Free()
+    mut parts := Vector {} as Vector<typeset.GlyphMask>
+    defer parts.Free()
+    mut x0 := 1 << 30
+    mut top := -(1 << 30)
+    mut x1 := -(1 << 30)
+    mut low := 1 << 30
+    mut tint := -1
+    each l in layers:
+        g := typeset.RasterizeGlyph(font, l.glyph, size, typeset.SubpixelOf(gx))
+        parts.Push(g)
+        if l.text_color:
+            tint = (col.r << 16) | (col.g << 8) | col.b
+        end
+        if g.width > 0:
+            x0 = math.MinI(x0, g.left)
+            x1 = math.MaxI(x1, g.left + g.width)
+            top = math.MaxI(top, g.top)
+            low = math.MinI(low, g.top - g.height)
+        end
+    end
+    mut m := typeset.GlyphMask {}
+    if x1 > x0:
+        mut cv := paint.NewCanvas(x1 - x0, top - low)
+        repeat parts.Len() in i:
+            g := parts[i]
+            if g.width > 0:
+                cv.DrawMask(
+                    _paint_mask_of(g), g.left - x0, top - g.top, _layer_color(layers[i], col)
+                )
+            end
+        end
+        m = _mask_from(cv)
+        m.left = x0
+        m.top = top
+    end
+    m.tint = tint
+    each p in parts:
+        mut g := p
+        typeset.FreeGlyphMask(g)
+    end
+    ret m
+end
+
+func _flat_glyph(src: typeset.GlyphMask): typeset.GlyphMask:
+    mut m := typeset.GlyphMask {
+        width = src.width,
+        height = src.height,
+        stride = src.width,
+        left = src.left,
+        top = src.top,
+        scale = src.scale
+    }
+    if src.data == null:
+        ret m
+    end
+    m.data = mem.Allocate((m.stride * m.height) as u64)
+    from := src.data as u32*
+    to_bytes := m.data as u8*
+    repeat m.stride * m.height in i:
+        to_bytes[i] = (from[i] >> 24) as u8
+    end
+    ret m
+end
+
+func _color_glyph(
+    font: typeset.Font, gid: int, size: f64, gx: f64, col: paint.Color, form: int
+): typeset.GlyphMask:
+    mut m := typeset.GlyphMask {}
+    if typeset.FindGlyph(
+        _gcache, font, gid, size, gx, form, m
+    ) and (m.tint < 0 or m.tint == ((col.r << 16) | (col.g << 8) | col.b)):
+        ret m
+    end
+    if form == _GLYPH_FLAT:
+        m = _flat_glyph(_color_glyph(font, gid, size, gx, col, _GLYPH_COLOR))
+    else font.colr != 0:
+        m = _layer_glyph(font, gid, size, gx, col)
+    else:
+        m = _strike_glyph(font, gid, size)
+    end
+    _gcache.capacity = math.MaxI(_gcache.capacity, _COLOR_CACHE)
+    typeset.KeepGlyph(_gcache, font, gid, size, gx, form, m)
+    ret m
+end
+
+func _plain_glyph(
+    cv &: paint.Canvas, font: typeset.Font, gid: int, size: f64, x: f64, y: f64, col: paint.Color
+):
+    g := typeset.CachedGlyph(_gcache, font, gid, size, x)
+    if g.width > 0 and g.height > 0:
+        cv.DrawMask(
+            _paint_mask_of(g), typeset.GlyphOriginX(x, g), typeset.GlyphOriginY(y, g), col
+        )
+    end
+end
+
+func _big_layers(
+    cv &: paint.Canvas,
+    font: typeset.Font,
+    gid: int,
+    size: f64,
+    x: f64,
+    y: f64,
+    col: paint.Color,
+    flat: bool
+): bool:
+    mut layers := typeset.GlyphLayers(font, gid)
+    defer layers.Free()
+    each l in layers:
+        mut c := _layer_color(l, col)
+        c.a = c.a * col.a / 255
+        _plain_glyph(cv, font, l.glyph, size, x, y, flat ? col : c)
+    end
+    ret layers.Len() > 0
+end
+
+func _color_one(
+    cv &: paint.Canvas,
+    font: typeset.Font,
+    gid: int,
+    size: f64,
+    x: f64,
+    y: f64,
+    col: paint.Color,
+    flat: bool
+):
+    layered := font.colr != 0
+    if layered and size > _BIG_LAYERS:
+        if not _big_layers(cv, font, gid, size, x, y, col, flat):
+            _plain_glyph(cv, font, gid, size, x, y, col)
+        end
+        ret
+    end
+    gx := layered ? x : math.Round(x)
+    m := _color_glyph(font, gid, size, gx, col, flat ? _GLYPH_FLAT : _GLYPH_COLOR)
+    if m.data == null:
+        _plain_glyph(cv, font, gid, size, x, y, col)
+        ret
+    end
+    left := typeset.GlyphOriginX(gx, m)
+    top := typeset.GlyphOriginY(y, m)
+    if flat and m.scale == 1.0:
+        cv.DrawMask(_paint_mask_of(m), left, top, col)
+        ret
+    end
+    if not m.color:
+        ret
+    end
+    cv.DrawImage(
+        _glyph_canvas(m),
+        paint.RectOf(
+            left as f64, top as f64, (m.width as f64) * m.scale, (m.height as f64) * m.scale
+        ),
+        (col.a as f64) / 255.0
+    )
+end
+
+func _draw_color_run(
+    cv &: paint.Canvas,
+    l: typeset.TextLayout,
+    gr: typeset.GlyphRun,
+    font: typeset.Font,
+    ox: f64,
+    oy: f64,
+    col: paint.Color,
+    flat: bool
+):
+    if col.a <= 0:
+        ret
+    end
+    sc := _e.scale
+    mut q := gr.glyph_start
+    until q < gr.glyph_start + gr.glyph_count:
+        g := l.glyphs[q]
+        _color_one(cv, font, g.id, gr.size * sc, (ox + g.x) * sc, (oy + g.y) * sc, col, flat)
+        q++
+    end
+end
+
+func _strike_at(key: i64): int:
+    repeat _strike_keys.Len() in i:
+        if _strike_keys[i] == key:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _px_strike(font: typeset.Font, gid: int, size: f64, x: f64, y: f64, opacity: f64): bool:
+    st := typeset.GlyphStrike(font, gid, 4096.0)
+    if not st.ok:
+        ret false
+    end
+    m := _color_glyph(font, gid, st.ppem as f64, 0.0, paint.Color {}, _GLYPH_COLOR)
+    if m.data == null:
+        ret false
+    end
+    key := ((font.id * 2 + (font.slant ? 1 : 0)) as i64) * (65536 as i64) + (gid as i64)
+    mut at := _strike_at(key)
+    if at < 0:
+        copy := paint.NewCanvas(m.width, m.height)
+        mem.Copy(copy.pixels, m.data, (m.stride * m.height) as u64)
+        at = _strike_keys.Len()
+        _strike_keys.Push(key)
+        _strike_canvas.Push(copy)
+    end
+    k := size / (st.ppem as f64)
+    mut op := PaintOp {
+        kind = OpImage,
+        x = x + (m.left as f64) * k,
+        y = y - (m.top as f64) * k,
+        w = (m.width as f64) * k,
+        h = (m.height as f64) * k,
+        opacity = opacity
+    }
+    op.image = _strike_canvas[at]
+    _px_add(op)
+    ret true
+end
+
+func _px_glyph_op(font: typeset.Font, size: f64, col: paint.Color): PaintOp:
+    mut op := PaintOp {
+        kind = OpGlyphs,
+        color = col,
+        font = font,
+        size = size
+    }
+    op.ids = Vector {} as Vector<int>
+    op.xs = Vector {} as Vector<f64>
+    op.ys = Vector {} as Vector<f64>
+    op.texts = Vector {} as Vector<str>
+    ret op
+end
+
+func _px_color(op: PaintOp):
+    repeat op.ids.Len() in i:
+        gid := op.ids[i]
+        x := op.xs[i]
+        y := op.ys[i]
+        mut layers := typeset.GlyphLayers(op.font, gid)
+        if layers.Len() == 0:
+            layers.Push(typeset.ColorLayer { glyph = gid, text_color = true })
+            if _px_strike(op.font, gid, op.size, x, y, (op.color.a as f64) / 255.0):
+                layers.Clear()
+            end
+        end
+        repeat layers.Len() in k:
+            mut c := _layer_color(layers[k], op.color)
+            c.a = c.a * op.color.a / 255
+            mut one := _px_glyph_op(op.font, op.size, c)
+            one.ids.Push(layers[k].glyph)
+            one.xs.Push(x)
+            one.ys.Push(y)
+            one.texts.Push(k == 0 ? op.texts[i] : "")
+            _px_add(one)
+        end
+        layers.Free()
+    end
+end

@@ -16,6 +16,9 @@ package typeset
 import mem
 import compress
 import archive
+import os.mmap
+
+const _FONT_MAP_MIN := 1048576
 
 const _TTF_TAG_HEAD := (0x68 << 24) | (0x65 << 16) | (0x61 << 8) | 0x64
 const _TTF_TAG_MAXP := (0x6D << 24) | (0x61 << 16) | (0x78 << 8) | 0x70
@@ -130,6 +133,20 @@ pub struct Font:
     @en "kern_len"
     @fa "طول جدول فاصله جفت‌ها"
     pub kern_len: int = 0
+    @en "slant"
+    @fa "کجی ساختگی"
+    pub slant: bool = false
+    @en "color"
+    @fa "نوع رنگ"
+    pub color: int = 0
+    pub _cblc: int = 0
+    pub _cbdt: int = 0
+    pub _sbix: int = 0
+    @en "colr"
+    @fa "جدول لایه‌های رنگی"
+    pub colr: int = 0
+    pub _cpal: int = 0
+    pub _mapped: bool = false
 end
 
 func _ttf_u8(p: void*, n: int, off: int): int:
@@ -198,13 +215,18 @@ func _ttf_init(f &: Font, dir_off: int): bool:
     f.gsub = _ttf_find_table(f.data, f.size, dir_off, _TTF_TAG_GSUB, tlen)
     f.gpos = _ttf_find_table(f.data, f.size, dir_off, _TTF_TAG_GPOS, tlen)
     f.gdef = _ttf_find_table(f.data, f.size, dir_off, _TTF_TAG_GDEF, tlen)
-    if f.glyf == 0 or f.loca == 0:
-        ret false
+    bare := f.glyf == 0 or f.loca == 0
+    if bare:
+        f.glyf = 0
     end
     f.units_per_em = _ttf_u16(f.data, f.size, head + 18)
     f.loca_long = _ttf_i16(f.data, f.size, head + 50) != 0
     f.num_glyphs = _ttf_u16(f.data, f.size, maxp + 4)
     if f.units_per_em <= 0 or f.num_glyphs <= 0:
+        ret false
+    end
+    _color_init(f, dir_off)
+    if bare and f.color != _COLOR_CBDT and f.color != _COLOR_SBIX:
         ret false
     end
     if hhea != 0:
@@ -218,6 +240,29 @@ func _ttf_init(f &: Font, dir_off: int): bool:
         f.descent = -(f.units_per_em / 5)
     end
     _ttf_pick_cmap(f, _ttf_find_table(f.data, f.size, dir_off, _TTF_TAG_CMAP, tlen))
+    ret true
+end
+
+func _font_open(f &: Font, index: int): bool:
+    mut dir := 0
+    if _ttf_u32(f.data, f.size, 0) == _TTF_SFNT_TTCF:
+        if index < 0 or index >= _ttf_u32(f.data, f.size, 8):
+            FreeFont(f)
+            ret false
+        end
+        dir = _ttf_u32(f.data, f.size, 12 + index * 4)
+    else index != 0:
+        FreeFont(f)
+        ret false
+    end
+    if not _ttf_init(f, dir):
+        FreeFont(f)
+        ret false
+    end
+    f.ok = true
+    f.index = index
+    f.id = _ttf_next_id
+    _ttf_next_id++
     ret true
 end
 
@@ -235,29 +280,7 @@ pub func ParseFontIndex(p: void*, n: int, index: int, ok &: bool): Font:
     end
     mem.Copy(f.data, p, n as u64)
     f.size = n
-    mut dir := 0
-    if _ttf_u32(f.data, f.size, 0) == _TTF_SFNT_TTCF:
-        count := _ttf_u32(f.data, f.size, 8)
-        if index < 0 or index >= count:
-            FreeFont(f)
-            ret f
-        end
-        dir = _ttf_u32(f.data, f.size, 12 + index * 4)
-    else:
-        if index != 0:
-            FreeFont(f)
-            ret f
-        end
-    end
-    if not _ttf_init(f, dir):
-        FreeFont(f)
-        ret f
-    end
-    f.ok = true
-    f.index = index
-    f.id = _ttf_next_id
-    _ttf_next_id++
-    ok = true
+    ok = _font_open(f, index)
     ret f
 end
 
@@ -277,6 +300,13 @@ end
 @fa "بارگذاری قلم با اندیس"
 pub func LoadFontIndex(path: str, index: int, ok &: bool): Font:
     ok = false
+    mut f := Font {}
+    f.data = mmap.MapFile(path, _FONT_MAP_MIN, f.size)
+    if f.data != null:
+        f._mapped = true
+        ok = _font_open(f, index)
+        ret f
+    end
     mut read_ok := false
     mut buf := archive.ReadBinaryFile(path, read_ok)
     if not read_ok:
@@ -291,9 +321,12 @@ end
 @en "FreeFont"
 @fa "آزادسازی قلم"
 pub func FreeFont(f &: Font):
-    if f.data != null:
+    if f._mapped:
+        mmap.Free(f.data, f.size)
+    else f.data != null:
         mem.Free(f.data)
     end
+    f._mapped = false
     f.data = null
     f.size = 0
     f.ok = false

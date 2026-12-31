@@ -53,8 +53,10 @@ final class TextViewerViewController: UIViewController {
     }
 }
 
-final class PreviewViewController: UIViewController {
+final class PreviewViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    private static let base = "https://preview.salamlang.ir/"
     private let html: String
+    private var web: WKWebView?
 
     init(html: String) {
         self.html = html
@@ -70,7 +72,22 @@ final class PreviewViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         navigationItem.largeTitleDisplayMode = .never
+        view.backgroundColor = Palette.background
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "arrow.clockwise"),
+            style: .plain,
+            target: self,
+            action: #selector(reload)
+        )
+        navigationItem.rightBarButtonItem?.accessibilityLabel = L("reload")
+        reload()
+    }
+
+    @objc private func reload() {
+        self.web?.removeFromSuperview()
         let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        web.navigationDelegate = self
+        web.uiDelegate = self
         view.addSubview(web)
         web.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -79,6 +96,55 @@ final class PreviewViewController: UIViewController {
             web.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             web.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        web.loadHTMLString(html, baseURL: URL(string: "https://preview.salamlang.ir/"))
+        self.web = web
+        web.loadHTMLString(html, baseURL: URL(string: Self.base))
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let name = webView.title, !name.isEmpty {
+            title = name
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor action: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard action.navigationType == .linkActivated, let url = action.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if url.absoluteString.hasPrefix(Self.base) {
+            decisionHandler(url.fragment == nil ? .cancel : .allow)
+            return
+        }
+        decisionHandler(.cancel)
+        if ["http", "https", "mailto", "tel"].contains(url.scheme ?? "") {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L("ok"), style: .default) { _ in completionHandler() })
+        present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L("cancel"), style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: L("ok"), style: .default) { _ in completionHandler(true) })
+        present(alert, animated: true)
     }
 }

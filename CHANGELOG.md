@@ -593,6 +593,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The Android editor app keeps its toolbar and its symbol keys clear of the status bar, the navigation bar and the keyboard on Android 15 and newer, where they could not be tapped, and the navigation buttons are visible in the light theme.
+- The page preview of the Android and iOS editor apps works again (it called a command that no longer exists), and Run on a `page:` file opens the preview instead of waiting for a browser. The preview has a reload button, and on Android the messages and errors of the page. New files can start as a web page.
+- The web editor and the Android and iOS editor apps have twelve more web page examples, in English and in Persian: a counter, cards, a task list, a launch page, a price table, a dashboard, a profile card, a responsive test, a gallery, the weather, a music player and a sign up form.
+- A `font` list that starts with a quoted keyword, such as `font = "system", "sans"`, is a list of fonts again; the page got one font with the name of the whole list.
+- Persian function names in a style value that is only known while the page runs work: a gradient constant such as `"خطی(135، #f97316، #facc15)"` held in state gave no background.
 - `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.

@@ -230,7 +230,7 @@ A few design decisions explain most of the structure:
 - **Two languages, one tree.** The language pack is chosen at the very start. After lexing, English and Persian programs share one tree and one set of checks; the pack only decides which spellings of names are accepted and which language the messages use.
 - **Everything is inspectable.** Tokens, the AST, the symbol table, the generated C, the LLVM IR (`salam llvm`) and the native assembly (`--emit-asm`) can all be printed. For students, this makes the Salam compiler a working, open textbook.
 
-If you want to watch it happen on your own code, install the compiler from the [install page](/install/), or use the [online editor](https://editor.salamlang.ir/#lang=en), which runs the same compiler in the browser.
+If you want to watch it happen on your own code, install the compiler from the [install page](/install/), or use the [online editor](https://editor.salamlang.ir/?lang=en), which runs the same compiler in the browser.
 
 ## Frequently asked questions {#faq}
 

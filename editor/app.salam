@@ -26,6 +26,7 @@ extern:
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[2]): func (str, str) str
     func salam_js_call(obj: i64, method: str, a: str, b: str, c: str[3]): func (str, str, str) str
     func salam_js_call(obj: i64, method: str, a: i64): bool
+    func salam_js_call(obj: i64, method: str, state: i64, title: str, url: str): i64
     func salam_js_call(obj: i64, method: str, a: func ()): i64
     func salam_js_set_prop(obj: i64, name: str, value: func ())
     func salam_js_global(name: str): func () i64
@@ -2736,6 +2737,7 @@ func apply_mode(next: str):
     render_tabs()
     apply_view()
     dom.StoreSetStr("salam_mode", g_mode)
+    write_url(true)
 end
 
 func localize_ui():
@@ -2813,6 +2815,7 @@ func apply_lang(next: str):
     apply_theme()
     rebuild_dropdown()
     dom.StoreSetStr("salam_lang", g_lang)
+    write_url(true)
     if g_wasm_ready:
         set_status("ready", "ok")
     else g_wasm_error != "":
@@ -2822,6 +2825,15 @@ func apply_lang(next: str):
     end
     save_code_state()
     schedule_run()
+end
+
+func example_for_mode(id: str, mode: str): str:
+    idx := find_example(id)
+    if idx < 0 or examples_data.EXAMPLES[idx].mode == mode: ret id end
+    repeat ex_count() in i:
+        if examples_data.EXAMPLES[i].mode == mode: ret examples_data.EXAMPLES[i].id end
+    end
+    ret id
 end
 
 func select_example(id: str):
@@ -3353,7 +3365,8 @@ func on_share_click():
     flash_copied(el_share_code, lbl)
     g_share_code = dom.GetValue(el_code)
     g_share_hash = snippet.Body(link.Substr(base.Len(), link.Len() - base.Len()))
-    dom.CallS1(loc, "replace", link)
+    here := dom.GetStr(loc, "pathname") + dom.GetStr(loc, "search")
+    dom.CallS1(loc, "replace", here + "#" + g_share_hash)
 end
 
 func forget_share_hash():
@@ -3786,10 +3799,30 @@ func read_hash(): str:
     ret snippet.Body(dom.GetStr(loc, "hash"))
 end
 
-func clear_hash():
+func url_query(): str:
     loc := dom.GetProp(dom.Window(), "location")
-    dom.SetStr(loc, "hash", "")
+    search := dom.GetStr(loc, "search")
+    if search.Len() == 0: ret "" end
+    ret search.Substr(1, search.Len() - 1)
 end
+
+func write_url(keep_hash: bool):
+    loc := dom.GetProp(dom.Window(), "location")
+    mut url := dom.GetStr(loc, "pathname") + "?lang=" + g_lang + "&mode=" + snippet.ModeName(g_mode)
+    query_text := url_query()
+    if query_text.Len() > 0:
+        parts := str.Split(query_text, "&")
+        repeat parts.Len() in i:
+            part := parts.Get(i)
+            if not part.StartsWith("lang=") and not part.StartsWith("mode="): url += "&" + part end
+        end
+    end
+    if keep_hash: url += dom.GetStr(loc, "hash") end
+    past := dom.GetProp(dom.Window(), "history")
+    _r := salam_js_call(past, "replaceState", 0 as i64, "", url)
+end
+
+func clear_hash(): write_url(false) end
 
 func on_hash_change():
     h := read_hash()
@@ -3802,8 +3835,8 @@ func on_hash_change():
     l := snippet.Param(h, "lang")
     if snippet.ValidLang(l) and l != g_lang: apply_lang(l) end
     g_example_id = "custom"
-    m := snippet.Param(h, "mode")
-    if snippet.ValidMode(m) and m != g_mode: apply_mode(m) end
+    m := snippet.ModeFrom(snippet.Param(h, "mode"))
+    if m != "" and m != g_mode: apply_mode(m) end
     if g_view != "run":
         g_view = "run"
         apply_view()
@@ -3898,21 +3931,26 @@ func Init():
     mut saved_code := dom.StoreGetStr("salam_code")
     frag := read_hash()
     shared := snippet.Fits(frag) ? snippet.Code(frag) : ""
-    shared_lang := snippet.Param(frag, "lang")
+    mut shared_lang := snippet.Param(frag, "lang")
+    if not snippet.ValidLang(shared_lang): shared_lang = snippet.Param(url_query(), "lang") end
+    mut asked_mode := snippet.ModeFrom(snippet.Param(frag, "mode"))
+    if asked_mode == "": asked_mode = snippet.ModeFrom(snippet.Param(url_query(), "mode")) end
     shown_lang := str.Clone(g_lang)
     if snippet.ValidLang(shared_lang): g_lang = shared_lang end
     if str.Len(shared) == 0 and snippet.ValidLang(shared_lang):
         if shown_lang != shared_lang: g_pending_translate = str.Clone(shared_lang) end
         dom.StoreSetStr("salam_lang", g_lang)
-        clear_hash()
+    end
+    if str.Len(shared) == 0 and asked_mode != "":
+        g_mode = str.Clone(asked_mode)
+        g_example_id = example_for_mode(g_example_id, asked_mode)
     end
     if str.Len(shared) > 0:
         saved_code = shared
         g_example_id = "custom"
         g_view = "run"
         g_force_run = true
-        shared_mode := snippet.Param(frag, "mode")
-        if snippet.ValidMode(shared_mode): g_mode = shared_mode end
+        if asked_mode != "": g_mode = str.Clone(asked_mode) end
         clear_hash()
         ws := snippet.Workspace(frag)
         if ws.Len() >= 4: load_workspace(ws) end

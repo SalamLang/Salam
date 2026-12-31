@@ -177,7 +177,7 @@ Salam also has a page language: a `page:` block describes HTML elements, CSS sty
 
 ## The online editor: the compiler in a browser tab {#editor}
 
-The [online editor](https://editor.salamlang.ir/#lang=en) runs Salam with no server and no installation, and it is a good example of these targets working together:
+The [online editor](https://editor.salamlang.ir/?lang=en) runs Salam with no server and no installation, and it is a good example of these targets working together:
 
 - The Salam compiler (lexer, parser, semantic analysis, the interpreter and the layout engine) is emitted as C with `--backend=c --emit-c --target=wasm32-unknown-emscripten` and compiled to WebAssembly with Emscripten, together with a minified copy of the standard library.
 - The editor's own interface is written in Salam: `page.salam` holds the structure and styles and is built with `salam build --platform=web`, and `app.salam`, which handles state, syntax highlighting, keyboard shortcuts and the WebAssembly boot, is compiled with `salam build --platform=js`.

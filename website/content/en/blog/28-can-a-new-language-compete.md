@@ -79,7 +79,7 @@ The [standard library tour](/blog/salam-standard-library-tour/) goes through the
 
 **Third-party packages.** This is the weakest part. `salam add` fetches packages from GitHub, pins them in a lockfile and verifies checksums, and `salam search` reads a public registry. The registry exists and is open to pull requests, but it is still essentially empty. Every package a Salam program uses today comes from the standard library, from the project itself or from C.
 
-**Tools.** One executable builds, runs, tests, formats, type-checks, translates between English and Persian, builds web pages, launches a debugger and checks memory. A language server gives editors errors and completion, and there are plugins for Visual Studio Code and ten other editors, plus an [online editor](https://editor.salamlang.ir/#lang=en) that runs the compiler in the browser.
+**Tools.** One executable builds, runs, tests, formats, type-checks, translates between English and Persian, builds web pages, launches a debugger and checks memory. A language server gives editors errors and completion, and there are plugins for Visual Studio Code and ten other editors, plus an [online editor](https://editor.salamlang.ir/?lang=en) that runs the compiler in the browser.
 
 **Knowledge.** A free [47-lesson course](/learn/) in English and Persian with complete programs and real output, the library reference, and this magazine. The site also publishes an `llms.txt` file and a detailed language reference for coding assistants, which matters more each year (see [programming languages in the AI era](/blog/programming-languages-in-the-ai-era/)).
 

@@ -273,6 +273,17 @@ final class Engine {
         }
     }
 
+    func isPage(_ source: String, done: @escaping (Bool) -> Void) {
+        analysis.async { [weak self] in
+            guard let self = self else { return }
+            self.boot()
+            self.lock.lock()
+            let page = salam_engine_is_page(source) == 1
+            self.lock.unlock()
+            DispatchQueue.main.async { done(page) }
+        }
+    }
+
     func version(done: @escaping (String) -> Void) {
         analysis.async { [weak self] in
             guard let self = self else { return }

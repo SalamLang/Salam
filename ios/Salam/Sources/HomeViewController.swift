@@ -181,12 +181,14 @@ final class HomeViewController: UITableViewController, UIDocumentPickerDelegate 
     private func askNewFile() {
         let alert = UIAlertController(title: L("new_file"), message: nil, preferredStyle: .alert)
         alert.addTextField { $0.placeholder = L("file_name_hint") }
-        for (code, label) in [("fa", "lang_fa"), ("en", "lang_en")] {
-            alert.addAction(UIAlertAction(title: L(label), style: .default) { [weak self, weak alert] _ in
+        let kinds = [("fa", "lang_fa", false), ("fa", "lang_fa", true), ("en", "lang_en", false), ("en", "lang_en", true)]
+        for (code, label, page) in kinds {
+            let title = L(page ? "kind_page" : "kind_program") + " · " + L(label)
+            alert.addAction(UIAlertAction(title: title, style: .default) { [weak self, weak alert] _ in
                 let name = alert?.textFields?.first?.text ?? ""
                 Prefs.newFileLang = code
                 let url = Workspace.unique(name.isEmpty ? "main" : name)
-                try? Workspace.template(code).write(to: url, atomically: true, encoding: .utf8)
+                try? Workspace.template(code, page: page).write(to: url, atomically: true, encoding: .utf8)
                 self?.open(url)
             })
         }

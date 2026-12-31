@@ -1,0 +1,501 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package typeset
+
+import bidi
+
+const _CP_OBJECT := 0xFFFC
+const _CP_ANCHOR := 0x2060
+
+@en "ObjectAlign"
+@fa "چینش شیء"
+pub enum ObjectAlign:
+    @en "Baseline"
+    @fa "خط پایه"
+    Baseline
+    @en "Top"
+    @fa "بالا"
+    Top
+    @en "Middle"
+    @fa "میانه"
+    Middle
+    @en "Bottom"
+    @fa "پایین"
+    Bottom
+end
+
+@en "InlineBox"
+@fa "جعبه درون‌خطی"
+pub struct InlineBox:
+    @en "first"
+    @fa "نخستین تکه"
+    pub first: int = 0
+    @en "count"
+    @fa "شمار تکه"
+    pub count: int = 0
+    @en "direction"
+    @fa "جهت"
+    pub direction: int = 0
+    @en "rtl"
+    @fa "راست به چپ"
+    pub rtl: bool = false
+    @en "margin_start"
+    @fa "حاشیه آغاز"
+    pub margin_start: f64 = 0.0
+    @en "margin_end"
+    @fa "حاشیه انتها"
+    pub margin_end: f64 = 0.0
+    @en "edge_start"
+    @fa "لبه آغاز"
+    pub edge_start: f64 = 0.0
+    @en "edge_end"
+    @fa "لبه انتها"
+    pub edge_end: f64 = 0.0
+    @en "metrics"
+    @fa "اندازه‌ها"
+    pub metrics: SpanMetrics = SpanMetrics {}
+end
+
+@en "InlineObject"
+@fa "شیء درون‌خطی"
+pub struct InlineObject:
+    @en "width"
+    @fa "پهنا"
+    pub width: f64 = 0.0
+    @en "ascent"
+    @fa "صعود"
+    pub ascent: f64 = 0.0
+    @en "descent"
+    @fa "نزول"
+    pub descent: f64 = 0.0
+    @en "align"
+    @fa "چینش"
+    pub align: ObjectAlign = ObjectAlign.Baseline
+end
+
+@en "InlinePiece"
+@fa "پاره جعبه"
+pub struct InlinePiece:
+    @en "box"
+    @fa "جعبه"
+    pub box: int = 0
+    @en "line"
+    @fa "خط"
+    pub line: int = 0
+    @en "x"
+    @fa "ایکس"
+    pub x: f64 = 0.0
+    @en "width"
+    @fa "پهنا"
+    pub width: f64 = 0.0
+    @en "left"
+    @fa "لبه چپ"
+    pub left: bool = false
+    @en "right"
+    @fa "لبه راست"
+    pub right: bool = false
+end
+
+@en "PlacedObject"
+@fa "شیء جایگذاری‌شده"
+pub struct PlacedObject:
+    @en "object"
+    @fa "شیء"
+    pub object: int = 0
+    @en "line"
+    @fa "خط"
+    pub line: int = 0
+    @en "x"
+    @fa "ایکس"
+    pub x: f64 = 0.0
+    @en "y"
+    @fa "ایگرگ"
+    pub y: f64 = 0.0
+end
+
+@en "SpanMetrics"
+@fa "اندازه‌های تکه"
+pub struct SpanMetrics:
+    @en "ascent"
+    @fa "صعود"
+    pub ascent: f64 = 0.0
+    @en "descent"
+    @fa "نزول"
+    pub descent: f64 = 0.0
+    @en "line_ascent"
+    @fa "صعود خط"
+    pub line_ascent: f64 = 0.0
+    @en "line_descent"
+    @fa "نزول خط"
+    pub line_descent: f64 = 0.0
+    @en "x_height"
+    @fa "ارتفاع ایکس"
+    pub x_height: f64 = 0.0
+end
+
+struct _BoxRange:
+    pub s: int = 0
+    pub e: int = 0
+    pub first: int = -1
+    pub last: int = -1
+    pub outer: int = 0
+end
+
+struct _LineBoxes:
+    pub pre: Vector<int> = Vector {}
+    pub post: Vector<int> = Vector {}
+    pub from: Vector<int> = Vector {}
+    pub till: Vector<int> = Vector {}
+    pub left: Vector<int> = Vector {}
+    pub right: Vector<int> = Vector {}
+    pub pieces: Vector<InlinePiece> = Vector {}
+end
+
+func _span_line_metrics(p &: Paragraph, fc &: FontCollection):
+    mut face := -1
+    repeat p.spans.Len() in i:
+        sp := p.spans.Get(i)
+        if sp.line_height <= 0.0 and sp.line_height_scale <= 0.0:
+            p.tops.Push(-1)
+            p.bottoms.Push(0)
+            continue
+        end
+        same := i > 0 and face >= 0 and p.spans.Ref(i - 1).families == sp.families and
+            p.spans.Ref(i - 1).weight == sp.weight and p.spans.Ref(i - 1).italic == sp.italic
+        if not same:
+            face = _span_family_face(fc, sp)
+        end
+        mut top := -1
+        mut bottom := 0
+        if face >= 0:
+            _face_vmetrics(fc, face, sp, top, bottom)
+            top = top < 0 ? 0 : top
+        end
+        p.tops.Push(top)
+        p.bottoms.Push(bottom)
+    end
+end
+
+func _box_ranges(p &: Paragraph):
+    if p.boxes.Len() == 0 and p.objects.Len() == 0:
+        ret
+    end
+    n := p.chars.Len()
+    mut at := Vector {} as Vector<int>
+    defer at.Free()
+    mut k := 0
+    repeat p.spans.Len() in si:
+        until k < n and p.chars.Ref(k).span < si:
+            k++
+        end
+        at.Push(k)
+    end
+    at.Push(n)
+    repeat p.objects.Len():
+        p.object_cp.Push(-1)
+    end
+    repeat p.spans.Len() in si:
+        o := p.spans.Ref(si).object
+        if o >= 0 and o < p.objects.Len() and at[si] < n:
+            p.object_cp.Set(o, at[si])
+        end
+    end
+    each b in p.boxes:
+        mut r := _BoxRange {}
+        r.s = at[b.first]
+        r.e = at[b.first + b.count]
+        p.box_ranges.Push(r)
+    end
+end
+
+func _box_core(p &: Paragraph, r &: _BoxRange, skip: int):
+    mut a := r.s
+    until a < r.e and (p.chars.Ref(a).flags & skip) != 0:
+        a++
+    end
+    if a >= r.e:
+        ret
+    end
+    mut z := r.e - 1
+    until z > a and (p.chars.Ref(z).flags & skip) != 0:
+        z--
+    end
+    r.first = a
+    r.last = z
+end
+
+func _add_edge(p &: Paragraph, k: int, w: int):
+    if w != 0:
+        c := p.chars.Ref(k)
+        c.advance += w
+        c.edge += w
+    end
+end
+
+func _fold_edges(p &: Paragraph):
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Ref(i)
+        _box_core(p, r, _CF_HIDDEN | _CF_SPACE)
+        if r.first < 0:
+            _box_core(p, r, _CF_HIDDEN)
+        end
+        if r.first >= 0:
+            b := p.boxes.Get(i)
+            _add_edge(p, r.first, _to26(b.margin_start) + _to26(b.edge_start))
+            _add_edge(p, r.last, _to26(b.margin_end) + _to26(b.edge_end))
+        end
+    end
+end
+
+func _isolate_cp(dir: int): int:
+    if dir == bidi.DirRTL:
+        ret 0x2067
+    end
+    if dir == bidi.DirLTR:
+        ret 0x2066
+    end
+    ret 0x2068
+end
+
+func _mark_isolate(p &: Paragraph, box: int, at: int):
+    r := p.box_ranges.Ref(box)
+    r.outer = at
+end
+
+func _outer_levels(p &: Paragraph, s: int, e: int, levels &: Vector<int>):
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Ref(i)
+        if r.s < e and r.e > s:
+            r.outer = levels.Get(r.outer)
+        end
+    end
+end
+
+func _isolate_gaps(p &: Paragraph, segs &: Vector<_Seg>):
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Ref(i)
+        repeat segs.Len() in k:
+            sg := segs.Ref(k)
+            if (sg.cs == r.s or sg.cs == r.e) and r.outer < sg.gap:
+                sg.gap = r.outer
+            end
+        end
+    end
+end
+
+func _isolated_cps(
+    p &: Paragraph, cps &: Vector<int>, s: int, e: int, out &: Vector<int>, at &: Vector<int>
+):
+    mut open := Vector {} as Vector<int>
+    defer open.Free()
+    mut bi := 0
+    until bi < p.boxes.Len() and p.box_ranges.Ref(bi).s < s:
+        if p.box_ranges.Ref(bi).e > s:
+            open.Push(p.box_ranges.Ref(bi).e)
+            _mark_isolate(p, bi, out.Len())
+            out.Push(_isolate_cp(p.boxes.Ref(bi).direction))
+        end
+        bi++
+    end
+    mut k := s
+    until k < e:
+        until open.Len() > 0 and open[open.Len() - 1] <= k:
+            _done := open.Pop()
+            out.Push(0x2069)
+        end
+        until bi < p.boxes.Len() and p.box_ranges.Ref(bi).s <= k:
+            if p.box_ranges.Ref(bi).e > k:
+                open.Push(p.box_ranges.Ref(bi).e)
+                _mark_isolate(p, bi, out.Len())
+                out.Push(_isolate_cp(p.boxes.Ref(bi).direction))
+            end
+            bi++
+        end
+        at.Push(out.Len())
+        out.Push(cps.Get(k))
+        k++
+    end
+end
+
+func _line_boxes(
+    p &: Paragraph, segs &: Vector<_Seg>, s: int, ce: int, line: int, out &: _LineBoxes
+):
+    repeat segs.Len():
+        out.pre.Push(0)
+        out.post.Push(0)
+    end
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Get(i)
+        if r.first < 0 or r.s >= ce or r.e <= s:
+            continue
+        end
+        mut a := -1
+        mut z := -1
+        repeat segs.Len() in k:
+            sg := segs.Ref(k)
+            if sg.run >= 0 and sg.cs >= r.s and sg.ce <= r.e and sg.cs < ce:
+                a = a < 0 ? k : a
+                z = k
+            end
+        end
+        if a < 0:
+            continue
+        end
+        b := p.boxes.Get(i)
+        opens := r.first >= s and r.first < ce
+        closes := r.last >= s and r.last < ce
+        mut pc := InlinePiece { box = i, line = line }
+        pc.left = b.rtl ? closes : opens
+        pc.right = b.rtl ? opens : closes
+        out.pieces.Push(pc)
+        out.from.Push(a)
+        out.till.Push(z)
+        out.left.Push(0)
+        out.right.Push(0)
+    end
+    repeat out.pieces.Len() in i:
+        pc := out.pieces.Ref(i)
+        if pc.left:
+            b := p.boxes.Ref(pc.box)
+            a := out.from[i]
+            at := out.pre[a] + _to26(b.rtl ? b.margin_end : b.margin_start)
+            out.left[i] = at
+            out.pre[a] = at + _to26(b.rtl ? b.edge_end : b.edge_start)
+        else:
+            out.left[i] = out.pre[out.from[i]]
+        end
+    end
+    mut i := out.pieces.Len() - 1
+    until i >= 0:
+        pc := out.pieces.Ref(i)
+        z := out.till[i]
+        if pc.right:
+            b := p.boxes.Ref(pc.box)
+            at := out.post[z] + _to26(b.rtl ? b.edge_start : b.edge_end)
+            out.right[i] = at
+            out.post[z] = at + _to26(b.rtl ? b.margin_start : b.margin_end)
+        else:
+            out.right[i] = out.post[z]
+        end
+        i--
+    end
+end
+
+func _open_pieces(b &: _LineBoxes, seg: int, pen: int):
+    repeat b.pieces.Len() in i:
+        if b.from[i] == seg:
+            pc := b.pieces.Ref(i)
+            pc.x = _from26(pen + b.left[i])
+        end
+    end
+end
+
+func _close_pieces(b &: _LineBoxes, seg: int, pen: int):
+    repeat b.pieces.Len() in i:
+        if b.till[i] == seg:
+            pc := b.pieces.Ref(i)
+            pc.width = _from26(pen + b.right[i]) - pc.x
+        end
+    end
+end
+
+func _free_line_boxes(b &: _LineBoxes):
+    b.pre.Free()
+    b.post.Free()
+    b.from.Free()
+    b.till.Free()
+    b.left.Free()
+    b.right.Free()
+    b.pieces.Free()
+end
+
+func _object_extent(
+    p &: Paragraph, o: int, asc &: int, desc &: int, tall_top &: int, tall_bottom &: int
+):
+    ob := p.objects.Get(o)
+    up := _to26(ob.ascent)
+    down := _to26(ob.descent)
+    if ob.align == ObjectAlign.Baseline:
+        asc = up > asc ? up : asc
+        desc = down > desc ? down : desc
+    else ob.align == ObjectAlign.Middle:
+        half := (up + down) / 2
+        mid := _to26(p.style.x_height) / 2
+        asc = half + mid > asc ? half + mid : asc
+        desc = half - mid > desc ? half - mid : desc
+    else ob.align == ObjectAlign.Top:
+        tall_top = up + down > tall_top ? up + down : tall_top
+    else up + down > tall_bottom:
+        tall_bottom = up + down
+    end
+end
+
+func _object_top(p &: Paragraph, o: int, asc: int, desc: int): int:
+    ob := p.objects.Get(o)
+    up := _to26(ob.ascent)
+    down := _to26(ob.descent)
+    ret match ob.align:
+        ObjectAlign.Baseline: asc - up end
+        ObjectAlign.Middle: asc - _to26(p.style.x_height) / 2 - (up + down) / 2 end
+        ObjectAlign.Bottom: asc + desc - up - down end
+        else: 0 end
+    end
+end
+
+@en "MeasureSpan"
+@fa "سنجش تکه"
+pub func MeasureSpan(fc &: FontCollection, sp: TextSpan): SpanMetrics:
+    face := _span_family_face(fc, sp)
+    mut top := 0
+    mut bottom := 0
+    _face_vmetrics(fc, face, sp, top, bottom)
+    mut out := SpanMetrics {
+        ascent = sp.size * 0.8,
+        descent = sp.size * 0.2,
+        line_ascent = _from26(top),
+        line_descent = _from26(bottom),
+        x_height = sp.size * 0.5
+    }
+    f := FaceFont(fc, face)
+    if FontValid(f):
+        m := Metrics(f)
+        k := sp.size / (m.units_per_em as f64)
+        out.ascent = (m.ascent as f64) * k
+        out.descent = (m.descent as f64) * k
+        if m.x_height > 0:
+            out.x_height = (m.x_height as f64) * k
+        end
+    end
+    ret out
+end
+
+@en "SetObject"
+@fa "تنظیم شیء"
+pub func SetObject(p &: Paragraph, index: int, o: InlineObject):
+    if index < 0 or index >= p.objects.Len():
+        ret
+    end
+    p.objects.Set(index, o)
+    k := p.object_cp.Get(index)
+    if k >= 0:
+        c := p.chars.Ref(k)
+        c.advance = _to26(o.width) + c.edge
+    end
+end
+
+@en "UpdateContentWidths"
+@fa "به‌روزرسانی پهنای محتوا"
+pub func UpdateContentWidths(p &: Paragraph):
+    _intrinsic(p)
+end

@@ -391,15 +391,15 @@
     const raw = latinDigits(mobile.value).replace(/[\s()-]/g, "");
     if ("+98".startsWith(raw) || "0098".startsWith(raw)) {
       if (raw.startsWith("+") || raw.startsWith("00")) {
+        mobile.value = shown(latinDigits(mobile.value));
+        mobile.setSelectionRange(caret, caret);
         return;
       }
     }
-    mobile.value = cleanMobile(mobile.value);
+    const digits = cleanMobile(mobile.value);
+    mobile.value = shown(digits);
     mobile.setSelectionRange(before, before);
-    setError(
-      "mobile",
-      wrongPrefix(mobile.value) ? message("mobile-prefix") : "",
-    );
+    setError("mobile", wrongPrefix(digits) ? message("mobile-prefix") : "");
   });
 
   const intro = form.elements.intro;
@@ -428,6 +428,7 @@
       calendar: jalali ? "jalali" : "gregorian",
       birth_year: year.value,
       coding_experience: form.elements.coding_experience.value,
+      heard_from: form.elements.heard_from.value,
       lang,
       website: form.elements.website.value,
     };

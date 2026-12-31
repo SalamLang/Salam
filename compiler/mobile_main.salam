@@ -29,6 +29,7 @@ include lx "lexer/lexer.salam"
 include ip "interp/interp.salam"
 include lo "sal_layout/sal_layout.salam"
 include dg "diag.salam"
+include dr "driver/driver.salam"
 include cl "cli/cli.salam"
 
 const HL_KEYWORD := 1
@@ -125,6 +126,17 @@ func ensure_schema():
     end
 end
 
+func expand_page(
+    lgr: lg.Logger, pack: lp.Langpack, table: cc.Table, a &: at.Ast, prog: int, path: str
+):
+    lo.SetRootFile(path)
+    lo.ResetEventNames()
+    _eerr := lo.ExpandPage(lgr, pack, table, a, prog, "")
+    mut events := lo.HoistEventHandlers(a, prog)
+    events.Free()
+    _ws := lo.PrepareWebState(lgr, pack, a, prog, path)
+end
+
 export:
     func salam_m_init(std_root: str):
         g_m_std = str.Clone(std_root)
@@ -154,6 +166,10 @@ export:
 
     func salam_m_detect(source: str): str:
         ret Detect(source)
+    end
+
+    func salam_m_is_page(source: str): int:
+        ret dr.PageOnly(source, Detect(source), cc.JS_TARGET) ? 1 : 0
     end
 
     func salam_m_version(): str:
@@ -247,15 +263,31 @@ pub func Check(source: str, path: str, lang: str): str:
     pok := ps.Run(lgr, toks, a, prog)
     tok.StreamFree(toks)
 
+    page := lok and pok and dr.PageOnly(source, lp.Code(pack), cc.JS_TARGET)
     mut s := sm.New(lgr, sf.path, lp.Code(pack))
     if lok and pok:
-        mut table := cc.TableBuild("", Vector {} as Vector<str>)
+        mut table := cc.TableBuild(page ? cc.JS_TARGET : "", Vector {} as Vector<str>)
         cc.TableSetPack(table, pack)
         if cc.PruneProgram(a, lgr, sf.path, table, prog):
-            _eerr := lo.Expand(lgr, pack, table, a, prog, "")
+            if page:
+                expand_page(lgr, pack, table, a, prog, sf.path)
+            else:
+                lo.SetRootFile("")
+                sm.ClearHandlerNotes()
+                _eerr := lo.Expand(lgr, pack, table, a, prog, "")
+            end
             _vw := lo.PrepareViews(lgr, pack, table, a, prog, sf.path)
             sm.SetCc(s, table)
+            if page:
+                each wid in lo.WebStateIds():
+                    s.layout_ids.Push(wid)
+                end
+                sm.SetServerPrerender(false)
+                sm.SetServerStatic(lo.PageServerSetting(a, prog) ? 1 : 0)
+            end
+            sm.SetServerMode(page ? 1 : 0)
             _sok := sm.Run(s, a, prog)
+            sm.SetServerMode(0)
         end
     end
     lg.SetCapture(false)

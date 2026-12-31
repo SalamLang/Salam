@@ -79,7 +79,7 @@ class ConsoleView(
                 setPadding(act.dp(12), 0, act.dp(4), 0)
             }
         header.addView(act.label(act.getString(R.string.console), 14f, p.text, true))
-        status = act.label("", 13f, p.textDim).apply { setPadding(act.dp(10), 0, 0, 0) }
+        status = act.label("", 13f, p.textDim).apply { setPaddingRelative(act.dp(10), 0, 0, 0) }
         header.addView(act.weight(status))
         stopButton =
             act.iconButton(R.drawable.ic_stop, R.string.stop, p.error) { listener?.onConsoleStop() }.apply {

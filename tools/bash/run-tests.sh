@@ -918,7 +918,10 @@ EOF_LNOTS
             if grep -qE '^// TRANSLATE-PAGE' "$f"; then
                 thtml="$tdir/t.html"
                 got=$("$SALAM_ABS" build "$tdir/$tin" --platform=web --inline --no-minify --output="$thtml" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
-                [ -f "$thtml" ] && got=$(grep -oE '(animation: [^;}]+|@media [^{]*[^ {]|border:2px[^;}]+|(cursor:not|justify-content:space|text-align:just|text-transform:upper|margin-inline-start:9|width:max)[^;}]*|(linear|radial)-gradient\([^)]*\)|<ol[^>]*>|<td[^>]*>)' "$thtml" | grep -v 'no-preference')
+                tpat='animation: [^;}]+|@media [^{]*[^ {]|border:2px[^;}]+'
+                tpat="$tpat|"'(cursor:not|justify-content:space|text-align:just|text-transform:upper|margin-inline-start:9|width:max)[^;}]*'
+                tpat="$tpat|"'(linear|radial)-gradient\([^)]*\)|<ol[^>]*>|<td[^>]*>'
+                [ -f "$thtml" ] && got=$(grep -oE "($tpat)" "$thtml" | grep -v 'no-preference')
             else
                 # shellcheck disable=SC2086
                 got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')

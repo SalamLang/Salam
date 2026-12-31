@@ -600,6 +600,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A handler for an event that no component sends, such as `on pickd` for `picked`, gets a warning. It was dropped without a word.
 - A component that sends an event works when nobody listens to it: `click = (): emit("picked", name) end` was reported as an empty function (E061). The value given to `emit` is always worked out.
 - A component named like an element, such as `Row`, works in a file that also has a `main`. `salam build` and `salam run` took it for the element (E004).
+- A component from an included file, used inside another component, no longer gets the warning that it is an unknown element (W002).
+- A Persian name of several words may be shown in a string with a half space, as in `"{شمار‌کل}"`, for the parameters and the variables of a component.
 - Two messages of `salam add` and `salam remove` for npm packages have a Persian text.
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
 - Native pages with a design system draw disabled buttons and inputs at half strength, as on the web. They were dimmed twice.

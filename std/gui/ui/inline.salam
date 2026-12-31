@@ -1,0 +1,731 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import gui.flow
+import gui.paint
+import gui.style
+import gui.typeset
+
+const _ROLE_TEXT := 1
+const _ROLE_INLINE := 2
+const _ROLE_ATOM := 3
+const _ROLE_HIDDEN := 4
+const _ROLE_OUT := 5
+
+const _FAR := 1.0e5
+
+func _moved(s &: style.Style): bool:
+    ret s.rotate != 0.0 or s.scale_x != 1.0 or s.scale_y != 1.0 or s.skew_x != 0.0 or
+        s.skew_y != 0.0 or s.tilt_x != 0.0 or s.tilt_y != 0.0 or not _zero_len(
+            s.translate_x
+        ) or not _zero_len(s.translate_y)
+end
+
+func _role_of(node: int): int:
+    n := _e.dom.nodes.Ref(node)
+    if n.k == _K_TEXT or n.k == _K_BR:
+        ret _ROLE_TEXT
+    end
+    s := _e.cs.Ref(node)
+    if not s.visible or not _shown_by_parent(node):
+        ret _ROLE_HIDDEN
+    end
+    if s.position == style.KW_ABSOLUTE or s.position == style.KW_FIXED:
+        ret _ROLE_OUT
+    end
+    if not n.inl or s.layout_kind != style.KW_FLOW or s.position != style.KW_NORMAL or _moved(s):
+        ret _ROLE_ATOM
+    end
+    each k in n.kids:
+        if _role_of(k) == _ROLE_OUT:
+            ret _ROLE_ATOM
+        end
+    end
+    ret _ROLE_INLINE
+end
+
+func _role_changed(node: int): bool:
+    old := _e.role[node]
+    if old == 0:
+        ret false
+    end
+    now := _role_of(node)
+    ret now != old and not (old == _ROLE_ATOM and now == _ROLE_INLINE)
+end
+
+func _pinned(node: int): bool:
+    s := _e.cs.Ref(node)
+    ret (s.inset_top.word != style.KW_AUTO or s.inset_bottom.word != style.KW_AUTO) and
+        (s.inset_start.word != style.KW_AUTO or s.inset_end.word != style.KW_AUTO)
+end
+
+func _has_words(node: int, keep: bool): bool:
+    n := _e.dom.nodes.Ref(node)
+    if n.k == _K_TEXT:
+        if keep:
+            ret n.text.Len() > 0
+        end
+        p := (n.text as void*) as u8*
+        repeat n.text.Len() in i:
+            if not _is_ws(_hb(p, i)):
+                ret true
+            end
+        end
+        ret false
+    end
+    if n.k == _K_BR or _role_of(node) != _ROLE_INLINE:
+        ret false
+    end
+    each k in n.kids:
+        if _has_words(k, keep):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _has_atoms(node: int): bool:
+    role := _role_of(node)
+    if role == _ROLE_ATOM:
+        ret true
+    end
+    if role != _ROLE_INLINE:
+        ret false
+    end
+    each k in _e.dom.nodes[node].kids:
+        if _has_atoms(k):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _dim_px(d: style.Dim, font: f64, basis: f64): f64:
+    ret d.word == 0 ? _abs_len(d.len, font, basis) : 0.0
+end
+
+func _dim_pct(d: style.Dim): bool:
+    ret d.word == 0 and d.len.pct != 0.0
+end
+
+func _inline_deco(s &: style.Style): bool:
+    ret s.background.Len() > 0 or s.shadow.Len() > 0 or s.border_top_style != style.KW_NONE or
+        s.border_bottom_style != style.KW_NONE or s.border_start_style != style.KW_NONE or
+        s.border_end_style != style.KW_NONE or s.outline_style != style.KW_NONE
+end
+
+func _inline_group(s &: style.Style, font: f64): bool:
+    ret s.opacity < 1.0 or s.blend != style.KW_NORMAL or _vp_len(
+        s.blur, font
+    ) > 0.0 or s.brightness != 1.0 or s.contrast != 1.0 or s.grayscale != 0.0 or
+        s.saturate != 1.0 or s.sepia != 0.0 or s.invert != 0.0 or s.hue_rotate != 0.0
+end
+
+func _inline_box(el: int, basis: f64): typeset.InlineBox:
+    s := _e.cs.Ref(el)
+    font := _e.us[el].font
+    rtl := _is_rtl(s)
+    mut dir := typeset.TextDirAuto
+    if _e.us[el].dir_set:
+        dir = rtl ? typeset.TextDirRTL : typeset.TextDirLTR
+    end
+    ret typeset.InlineBox {
+        direction = dir,
+        rtl = rtl,
+        margin_start = _dim_px(s.margin_start, font, basis),
+        margin_end = _dim_px(s.margin_end, font, basis),
+        edge_start = _side_w(
+            s.border_start_width, s.border_start_style, font
+        ) + math.Max(0.0, _abs_len(s.padding_start, font, basis)),
+        edge_end = _side_w(
+            s.border_end_width, s.border_end_style, font
+        ) + math.Max(0.0, _abs_len(s.padding_end, font, basis)),
+        metrics = typeset.MeasureSpan(_fc, _span_for(el, ""))
+    }
+end
+
+func _object_align(node: int): typeset.ObjectAlign:
+    switch _e.cs.Ref(node).align_self:
+        style.KW_START: ret typeset.ObjectAlign.Top end
+        style.KW_CENTER: ret typeset.ObjectAlign.Middle end
+        style.KW_END: ret typeset.ObjectAlign.Bottom end
+    end
+    ret typeset.ObjectAlign.Baseline
+end
+
+func _new_run(owner: int, first: int): _Run:
+    mut r := _Run { owner = owner, first = first }
+    r.nodes = Vector {} as Vector<int>
+    r.spans = Vector {} as Vector<typeset.TextSpan>
+    r.span_el = Vector {} as Vector<int>
+    r.span_box = Vector {} as Vector<int>
+    r.boxes = Vector {} as Vector<typeset.InlineBox>
+    r.box_el = Vector {} as Vector<int>
+    r.box_up = Vector {} as Vector<int>
+    r.obj_el = Vector {} as Vector<int>
+    r.alt_lay = Vector {} as Vector<typeset.TextLayout>
+    r.alt_w = Vector {} as Vector<f64>
+    r.alt_sig = Vector {} as Vector<i64>
+    ret r
+end
+
+func _run_clear(r &: _Run):
+    each sp in r.spans:
+        _sfree(sp.text)
+    end
+    r.spans.Clear()
+    r.span_el.Clear()
+    r.span_box.Clear()
+    r.boxes.Clear()
+    r.box_el.Clear()
+    r.box_up.Clear()
+    r.obj_el.Clear()
+    r.grouped = false
+    r.breaks = false
+    r.pct = false
+end
+
+func _run_span(r &: _Run, el: int, text: str, box: int):
+    r.spans.Push(_span_for(el, text))
+    r.span_el.Push(el)
+    r.span_box.Push(box)
+end
+
+func _run_atom(r &: _Run, node: int, box: int):
+    mut sp := _span_for(node, str.Clone("￼"))
+    sp.object = r.obj_el.Len()
+    r.spans.Push(sp)
+    r.span_el.Push(node)
+    r.span_box.Push(box)
+    r.obj_el.Push(node)
+end
+
+func _run_open(r &: _Run, node: int, box: int): int:
+    s := _e.cs.Ref(node)
+    mut b := _inline_box(node, r.basis)
+    b.first = r.spans.Len()
+    r.boxes.Push(b)
+    r.box_el.Push(node)
+    r.box_up.Push(box)
+    if _inline_group(s, _e.us[node].font):
+        r.grouped = true
+    end
+    if s.padding_start.pct != 0.0 or s.padding_end.pct != 0.0 or _dim_pct(
+        s.margin_start
+    ) or _dim_pct(s.margin_end):
+        r.pct = true
+    end
+    ret r.boxes.Len() - 1
+end
+
+func _run_close(r &: _Run, node: int, me: int):
+    mut b := r.boxes[me]
+    b.count = r.spans.Len() - b.first
+    if b.count == 0 and b.margin_start + b.margin_end + b.edge_start + b.edge_end != 0.0:
+        _run_span(r, node, str.Clone("⁠"), me)
+        b.count = 1
+    end
+    if b.count > 0:
+        r.boxes[me] = b
+        ret
+    end
+    r.boxes.RemoveAt(me)
+    r.box_el.RemoveAt(me)
+    r.box_up.RemoveAt(me)
+end
+
+func _run_add(r &: _Run, node: int, ri: int, host: int, box: int):
+    cur_node := _e.dom.nodes[node]
+    _e.in_run[node] = ri
+    if cur_node.k == _K_TEXT:
+        p := cur_node.parent
+        _run_span(r, p, _transform_text(_e.cs[p], cur_node.text), box)
+        ret
+    end
+    if cur_node.k == _K_BR:
+        r.breaks = true
+        _run_span(r, node, str.Clone(cur_node.kind == "break" ? " " : "​"), box)
+        ret
+    end
+    role := _role_of(node)
+    _e.role[node] = role
+    if role == _ROLE_HIDDEN:
+        ret
+    end
+    if role == _ROLE_ATOM and host >= 0:
+        _build_node(node, host)
+    end
+    if _e.fid[node] >= 0:
+        _e.role[node] = _ROLE_ATOM
+        _run_atom(r, node, box)
+        ret
+    end
+    me := _run_open(r, node, box)
+    each k in cur_node.kids:
+        _run_add(r, k, ri, host, me)
+    end
+    _run_close(r, node, me)
+end
+
+func _run_fill(r &: _Run, ri: int, host: int):
+    each n in r.nodes:
+        _run_add(r, n, ri, host, -1)
+    end
+    last := r.spans.Len() - 1
+    if last > 0 and r.span_box[last] < 0 and _e.dom.nodes[r.span_el[last]].kind == "break":
+        sp := r.spans.Pop()
+        _sfree(sp.text)
+        _el := r.span_el.Pop()
+        _bx := r.span_box.Pop()
+    end
+end
+
+func _inline_run(owner: int, pfid: int, nodes &: Vector<int>):
+    mut first := nodes[0]
+    each n in nodes:
+        if _role_of(n) != _ROLE_ATOM:
+            first = n
+            break
+        end
+    end
+    mut r := _new_run(owner, first)
+    ri := _e.runs.Len()
+    _e.runs.Push(_Run { owner = owner, first = first })
+    mut fs := flow.FlowStyle {}
+    fs.text_align = flow.TEXT_START
+    id := _e.tree.Add(pfid, fs)
+    r.fid = id
+    _grow_ids(id)
+    _e.flow_run[id] = ri
+    _e.flow_node[id] = -1
+    each n in nodes:
+        r.nodes.Push(n)
+    end
+    _run_fill(r, ri, id)
+    r.pstyle = _run_pstyle(r, owner)
+    _e.node_run[first] = ri
+    if r.obj_el.Len() > 0:
+        _e.tree.SetInline(
+            id,
+            (fid: int, w: f64, h: f64): ret _measure_flow(fid, w, h) end,
+            (fid: int, w: f64): _arrange_run(fid, w) end
+        )
+    else:
+        _e.tree.SetMeasure(id, (fid: int, w: f64, h: f64): ret _measure_flow(fid, w, h) end)
+    end
+    _e.runs[ri] = r
+    nodes.Clear()
+end
+
+func _split_run(owner: int, pfid: int, nodes &: Vector<int>):
+    mut part := Vector {} as Vector<int>
+    defer part.Free()
+    each n in nodes:
+        if not _has_atoms(n):
+            part.Push(n)
+            continue
+        end
+        _flush_run(owner, pfid, part)
+        _build_node(n, pfid)
+    end
+    nodes.Clear()
+    _flush_run(owner, pfid, part)
+end
+
+func _flush_run(owner: int, pfid: int, nodes &: Vector<int>):
+    if nodes.Len() == 0:
+        ret
+    end
+    keep := _e.cs[owner].white_space == style.KW_KEEP or
+        _e.cs[owner].white_space == style.KW_PRE_LINE
+    if not keep and _ws_only(nodes):
+        nodes.Clear()
+        ret
+    end
+    mut atoms := false
+    mut words := false
+    each n in nodes:
+        atoms = atoms or _has_atoms(n)
+        words = words or _has_words(n, keep)
+    end
+    if atoms and not words:
+        _split_run(owner, pfid, nodes)
+        ret
+    end
+    _inline_run(owner, pfid, nodes)
+end
+
+func _size_objects(r &: _Run, cw: f64):
+    mut sig := 1469598103934665603 as i64
+    repeat r.obj_el.Len() in i:
+        el := r.obj_el[i]
+        sz := _e.tree.InlineSize(_e.fid[el], cw)
+        al := _object_align(el)
+        typeset.SetObject(
+            r.para,
+            i,
+            typeset.InlineObject {
+                width = sz.w,
+                ascent = sz.baseline,
+                descent = sz.h - sz.baseline,
+                align = al
+            }
+        )
+        sig = _hmix(_hf(_hf(_hf(sig, sz.w), sz.h), sz.baseline), _e.cs.Ref(el).align_self as i64)
+    end
+    r.sig = sig
+    if cw == 0.0:
+        typeset.UpdateContentWidths(r.para)
+    end
+end
+
+func _run_basis(ri: int, cw: f64):
+    r := _e.runs.Ref(ri)
+    if not r.pct or cw <= 0.0 or r.basis == cw:
+        ret
+    end
+    r.basis = cw
+    repeat r.boxes.Len() in i:
+        mut b := _inline_box(r.box_el[i], cw)
+        b.first = r.boxes[i].first
+        b.count = r.boxes[i].count
+        r.boxes[i] = b
+    end
+    _run_drop_cache(ri)
+end
+
+func _fit_run(ri: int, cw: f64): f64:
+    _run_basis(ri, cw)
+    _run_para(ri)
+    r := _e.runs.Ref(ri)
+    if r.obj_el.Len() > 0:
+        _size_objects(r, cw)
+    end
+    ww := _wrap_width(ri, cw)
+    _run_layout(ri, ww)
+    ret ww
+end
+
+func _arrange_run(fid: int, w: f64):
+    ri := _e.flow_run[fid]
+    if ri < 0:
+        ret
+    end
+    _ := _fit_run(ri, w)
+    r := _e.runs.Ref(ri)
+    each o in r.lay.objects:
+        _e.tree.PlaceInline(_e.fid[r.obj_el[o.object]], o.x, o.y)
+    end
+end
+
+func _piece_box(r &: _Run, pc: typeset.InlinePiece): _Box:
+    el := r.box_el[pc.box]
+    s := _e.cs.Ref(el)
+    font := _e.us[el].font
+    m := r.boxes.Ref(pc.box).metrics
+    up := _side_w(
+        s.border_top_width, s.border_top_style, font
+    ) + math.Max(0.0, _abs_len(s.padding_top, font, r.basis))
+    down := _side_w(
+        s.border_bottom_width, s.border_bottom_style, font
+    ) + math.Max(0.0, _abs_len(s.padding_bottom, font, r.basis))
+    base := r.y + r.lay.lines[pc.line].baseline
+    ret _Box {
+        x = r.x + pc.x,
+        y = base - m.ascent - up,
+        w = pc.width,
+        h = m.ascent + m.descent + up + down,
+        shown = true
+    }
+end
+
+func _deco_reach(el: int): f64:
+    s := _e.cs.Ref(el)
+    font := _e.us[el].font
+    mut e := _filter_extent(s, font)
+    each sh in s.shadow:
+        if not sh.inset:
+            e = math.Max(
+                e,
+                math.Max(
+                    0.0, _vp_len(sh.blur, font)
+                ) * 2.0 + math.Abs(_vp_len(sh.spread, font)) + 2.0 + math.Max(
+                    math.Abs(_vp_len(sh.x, font)), math.Abs(_vp_len(sh.y, font))
+                )
+            )
+        end
+    end
+    if s.outline_style != style.KW_NONE:
+        e = math.Max(
+            e, math.Max(0.0, _vp_len(s.outline_offset, font)) + _vp_len(s.outline_width, font) + 1.0
+        )
+    end
+    ret math.Max(e, 5.0)
+end
+
+func _place_pieces(r &: _Run, clip: _Box):
+    right := r.x + math.Max(r.w, r.lay.width)
+    bottom := r.y + math.Max(r.h, r.lay.height)
+    each pc in r.lay.pieces:
+        el := r.box_el[pc.box]
+        b := _piece_box(r, pc)
+        _grow_box(el, b.x, b.y, b.w, b.h, clip)
+        over := math.Max(
+            math.Max(r.x - b.x, b.x + b.w - right), math.Max(r.y - b.y, b.y + b.h - bottom)
+        )
+        r.reach = math.Max(r.reach, math.Max(0.0, over) + _deco_reach(el))
+    end
+end
+
+func _place_atoms(ri: int, clip: _Box):
+    x := _e.runs[ri].x
+    y := _e.runs[ri].y
+    repeat _e.runs[ri].lay.objects.Len() in i:
+        o := _e.runs[ri].lay.objects[i].object
+        _place(_e.runs[ri].obj_el[o], x, y, clip)
+    end
+end
+
+func _piece_hit(node: int, x: f64, y: f64): bool:
+    ri := _e.in_run[node]
+    if ri < 0 or _e.fid[node] >= 0:
+        ret true
+    end
+    r := _e.runs.Ref(ri)
+    if not r.has_lay:
+        ret true
+    end
+    mut own := false
+    each pc in r.lay.pieces:
+        if r.box_el[pc.box] == node:
+            own = true
+            b := _piece_box(r, pc)
+            if x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h:
+                ret true
+            end
+        end
+    end
+    ret not own
+end
+
+func _pieces_hash(h: i64, l: typeset.TextLayout): i64:
+    mut r := h
+    each pc in l.pieces:
+        r = _hf(_hf(_hmix(r, pc.line as i64), pc.x), pc.width)
+    end
+    each o in l.objects:
+        r = _hf(_hf(r, o.x), o.y)
+    end
+    ret r
+end
+
+func _atoms_show(f: _Run): bool:
+    each el in f.obj_el:
+        if not _sink_skip(el):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _snap_box(b: _Box): _Box:
+    sc := _e.scale
+    x0 := math.Round(b.x * sc) / sc
+    y0 := math.Round(b.y * sc) / sc
+    x1 := math.Round((b.x + b.w) * sc) / sc
+    y1 := math.Round((b.y + b.h) * sc) / sc
+    ret _Box {
+        x = x0,
+        y = y0,
+        w = x1 - x0,
+        h = y1 - y0,
+        shown = true
+    }
+end
+
+func _joined_box(f &: _Run, at: int, b: _Box, rtl: bool): _Box:
+    me := f.lay.pieces[at].box
+    mut before := 0.0
+    mut total := 0.0
+    repeat f.lay.pieces.Len() in i:
+        pc := f.lay.pieces[i]
+        if pc.box == me:
+            if i < at:
+                before += pc.width
+            end
+            total += pc.width
+        end
+    end
+    ret _Box {
+        x = rtl ? b.x + b.w + before - total : b.x - before,
+        y = b.y,
+        w = total,
+        h = b.h,
+        shown = true
+    }
+end
+
+func _plain_paints(s &: style.Style): bool:
+    each p in s.background:
+        if p.kind != style.PAINT_COLOR:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _paint_piece(cv &: paint.Canvas, f &: _Run, at: int, ox: f64, oy: f64):
+    pc := f.lay.pieces[at]
+    el := f.box_el[pc.box]
+    mut s := _e.cs[el]
+    u := _e.us[el]
+    ring := _focus_ring(el, u)
+    if not ring and not _inline_deco(s):
+        ret
+    end
+    raw := _piece_box(f, pc)
+    b := _snap_box(_Box {
+        x = raw.x + ox - f.x,
+        y = raw.y + oy - f.y,
+        w = raw.w,
+        h = raw.h
+    })
+    mut g := _geo(s, u.font, b.w, b.h)
+    if not pc.left:
+        g.l = 0.0
+        g.tl_x = 0.0
+        g.tl_y = 0.0
+        g.bl_x = 0.0
+        g.bl_y = 0.0
+    end
+    if not pc.right:
+        g.r = 0.0
+        g.tr_x = 0.0
+        g.tr_y = 0.0
+        g.br_x = 0.0
+        g.br_y = 0.0
+    end
+    radii := _radii_of(g, b)
+    whole := pc.left and pc.right
+    if s.shadow.Len() > 0:
+        if not whole:
+            x0 := pc.left ? b.x - _FAR : b.x
+            x1 := pc.right ? b.x + b.w + _FAR : b.x + b.w
+            _px_push_clip(cv, _rect(x0, b.y - _FAR, x1 - x0, b.h + 2.0 * _FAR))
+        end
+        _paint_outer_shadows(cv, b, s, u, radii)
+        if not whole:
+            _px_pop_clip(cv)
+        end
+    end
+    if whole or _plain_paints(s):
+        _paint_background(cv, b, g, s, u, radii)
+    else:
+        _px_push_rounded_clip(cv, _rect(b.x, b.y, b.w, b.h), radii)
+        j := _joined_box(f, at, b, _is_rtl(s))
+        jg := _geo(s, u.font, j.w, j.h)
+        _paint_background(cv, j, jg, s, u, paint.Radii {})
+        _px_pop_clip(cv)
+    end
+    _paint_inset_shadows(cv, b, g, s, u)
+    _paint_border(cv, b, g, s, u, radii)
+    if ring or s.outline_style != style.KW_NONE:
+        _paint_outline(cv, el, b, g, s, u)
+    end
+end
+
+func _group_at(f &: _Run, box: int): int:
+    mut n := box
+    until n >= 0:
+        el := f.box_el[n]
+        if _inline_group(_e.cs.Ref(el), _e.us[el].font):
+            ret n
+        end
+        n = f.box_up[n]
+    end
+    ret -1
+end
+
+func _paint_group(cv &: paint.Canvas, ri: int, box: int, ox: f64, oy: f64):
+    f := _e.runs[ri]
+    el := f.box_el[box]
+    mut s := _e.cs[el]
+    u := _e.us[el]
+    op := _eff_opacity(el, s)
+    b := _e.boxes[el]
+    if op <= 0.0 or not b.shown:
+        ret
+    end
+    mut chain := _chain_of(s, u.font)
+    defer chain.Free()
+    filtered := not chain.IsEmpty()
+    mut r := [b.x, b.y, b.x + b.w, b.y + b.h]
+    e := _run_shadow_ext(f) + u.font + 2.0
+    _union_ink(r, r[0] - e, r[1] - e, r[2] + e, r[3] + e)
+    _kids_ink(el, r)
+    rect := _rect(r[0], r[1], r[2] - r[0], r[3] - r[1])
+    _px_layer_open_if(true, op)
+    if filtered:
+        _px_begin_filter_layer(cv, rect, chain)
+    else:
+        _px_begin_layer(cv, _layer_rect(el, rect))
+    end
+    _paint_run_part(cv, ri, box, ox, oy)
+    if s.blend != style.KW_NORMAL:
+        _px_end_layer_blend(cv, chain, op, _blend_of(s.blend))
+    else filtered:
+        _px_end_layer_filtered(cv, chain, op)
+    else:
+        _px_end_layer(cv, op)
+    end
+end
+
+func _paint_run_part(cv &: paint.Canvas, ri: int, group: int, ox: f64, oy: f64):
+    mut f := _e.runs[ri]
+    repeat f.lay.pieces.Len() in i:
+        if not f.grouped or _group_at(f, f.lay.pieces[i].box) == group:
+            _paint_piece(cv, f, i, ox, oy)
+        end
+    end
+    _paint_run_text(cv, f, group, ox, oy, false, paint.Color {})
+    each o in f.lay.objects:
+        el := f.obj_el[o.object]
+        if _e.layered and _e.cs.Ref(el).layer != 0:
+            continue
+        end
+        if not f.grouped or _object_group(f, o.object) == group:
+            _paint_node(cv, el)
+        end
+    end
+    if not f.grouped:
+        ret
+    end
+    repeat f.box_el.Len() in i:
+        if _group_at(f, i) == i and _group_at(f, f.box_up[i]) == group:
+            _paint_group(cv, ri, i, ox, oy)
+        end
+    end
+end
+
+func _object_group(f &: _Run, object: int): int:
+    repeat f.spans.Len() in i:
+        if f.spans.Ref(i).object == object:
+            ret _group_at(f, f.span_box[i])
+        end
+    end
+    ret -1
+end

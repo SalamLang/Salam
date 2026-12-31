@@ -360,11 +360,21 @@ class EditorActivity :
 
     private fun toggleRun() {
         if (run.isRunning) {
-            runWanted = false
+            setRunWanted(false)
             run.stop()
-        } else if (!runWanted) {
-            runWanted = true
+        } else if (runWanted) {
+            setRunWanted(false)
+        } else {
+            setRunWanted(true)
             startWantedRun()
+        }
+    }
+
+    // The button is a stop button while the start waits, so it can cancel it.
+    private fun setRunWanted(wanted: Boolean) {
+        if (runWanted != wanted) {
+            runWanted = wanted
+            setRunIcon(wanted)
         }
     }
 
@@ -381,7 +391,7 @@ class EditorActivity :
                 startWantedRun()
                 return@isPage
             }
-            runWanted = false
+            setRunWanted(false)
             if (page) {
                 previewPage()
             } else {
@@ -400,7 +410,7 @@ class EditorActivity :
             toast(R.string.busy)
             return
         }
-        runWanted = false
+        setRunWanted(false)
         save()
         hideKeyboard()
         console.visibility = View.VISIBLE
@@ -450,12 +460,12 @@ class EditorActivity :
     }
 
     override fun onConsoleStop() {
-        runWanted = false
+        setRunWanted(false)
         run.stop()
     }
 
     override fun onConsoleClose() {
-        runWanted = false
+        setRunWanted(false)
         if (run.isRunning) {
             run.stop()
         }

@@ -143,11 +143,14 @@ int main(int argc, char **argv)
     salam_engine_free(salam_engine_check(page, own_path, "auto"));
     memset(own_path, 'x', 31);
     free(own_path);
-    char *c5 = salam_engine_check("page:\n    title = \"M\"\nend\n\n"
+    salam_engine_free(salam_engine_check(
+        "page:\n    button: click = missing content = \"M\" end\nend\n", "/tmp/a.salam",
+        "auto"));
+    char *c5 = salam_engine_check("page:\n    button: click = \"go()\" content = \"M\" end\nend\n\n"
                                   "func main:\n    println 1\nend\n",
                                   "/tmp/b.salam", "auto");
     printf("     check after a page: %s\n", c5);
-    expect(c5 && strstr(c5, "xxxx") == NULL, "check: a program after a page");
+    expect(c5 && strstr(c5, "xxxx") == NULL && !strstr(c5, "E137"), "check: a program after a page");
     salam_engine_free(c5);
 
     char page_path[512], html_path[512], args[2048];

@@ -66,11 +66,11 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
         console.isHidden = true
         console.onInput = { Engine.shared.input($0) }
         console.onStop = { [weak self] in
-            self?.runWanted = false
+            self?.setRunWanted(false)
             Engine.shared.stop()
         }
         console.onClose = { [weak self] in
-            self?.runWanted = false
+            self?.setRunWanted(false)
             if Engine.shared.isRunning {
                 Engine.shared.stop()
             }
@@ -366,11 +366,21 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
 
     @objc private func toggleRun() {
         if Engine.shared.isRunning {
-            runWanted = false
+            setRunWanted(false)
             Engine.shared.stop()
-        } else if !runWanted {
-            runWanted = true
+        } else if runWanted {
+            setRunWanted(false)
+        } else {
+            setRunWanted(true)
             startWantedRun()
+        }
+    }
+
+    // The button is a stop button while the start waits, so it can cancel it.
+    private func setRunWanted(_ wanted: Bool) {
+        if runWanted != wanted {
+            runWanted = wanted
+            setRunIcon(wanted)
         }
     }
 
@@ -385,7 +395,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
                 self.startWantedRun()
                 return
             }
-            self.runWanted = false
+            self.setRunWanted(false)
             if page {
                 self.previewPage()
             } else {
@@ -399,7 +409,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
             toast(L("busy"))
             return
         }
-        runWanted = false
+        setRunWanted(false)
         saveNow()
         view.endEditing(true)
         console.isHidden = false

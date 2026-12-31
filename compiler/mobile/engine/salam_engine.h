@@ -12,6 +12,7 @@ void salam_engine_clear_stop(void);
 char *salam_engine_tokens(const char *source, const char *lang);
 char *salam_engine_check(const char *source, const char *path, const char *lang);
 char *salam_engine_detect(const char *source);
+int salam_engine_is_page(const char *source);
 char *salam_engine_version(void);
 void salam_engine_free(char *p);
 

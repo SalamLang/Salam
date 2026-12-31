@@ -33,6 +33,8 @@ object Engine {
 
     @JvmStatic external fun nativeDetect(source: String): String
 
+    @JvmStatic external fun nativeIsPage(source: String): Boolean
+
     @JvmStatic external fun nativeVersion(): String
 
     @JvmStatic external fun nativeRedirect(): IntArray?

@@ -144,7 +144,7 @@ If you are deciding whether a new language deserves your time, a few questions c
 4. **Can it interoperate?** A new language that cannot call C or speak common protocols forces a rewrite. Salam calls C directly through `extern` blocks.
 5. **Is it developed in the open?** Salam is GPL-3.0 and developed on [GitHub](https://github.com/SalamLang/Salam).
 
-For a full introduction, start with [what is the Salam programming language](/blog/what-is-salam-programming-language/), then [install it](/install/) or try it in the [online editor](https://editor.salamlang.ir).
+For a full introduction, start with [what is the Salam programming language](/blog/what-is-salam-programming-language/), then [install it](/install/) or try it in the [online editor](https://editor.salamlang.ir/?lang=en).
 
 ## Frequently asked questions {#faq}
 

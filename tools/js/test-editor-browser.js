@@ -725,6 +725,50 @@ server.listen(0, "127.0.0.1", async () => {
     await chart.close();
   }
 
+  for (const [stored, asked, mode] of [
+    ["en", "fa", "layout"],
+    ["fa", "en", "code"],
+    ["en", "en", "app"],
+  ]) {
+    const context = await browser.newContext();
+    const linked = await context.newPage();
+    await linked.goto(url, { waitUntil: "load" });
+    await linked.evaluate((l) => localStorage.setItem("salam_lang", l), stored);
+    await linked.goto(url + "?lang=" + asked + "&mode=" + mode, {
+      waitUntil: "load",
+    });
+    await linked.waitForSelector("#settings-btn[aria-expanded]", {
+      state: "attached",
+    });
+    const state = () =>
+      linked.evaluate(() => ({
+        lang: document.documentElement.lang,
+        mode: localStorage.getItem("salam_mode"),
+        query: location.search,
+        hash: location.hash,
+      }));
+    let got = await state();
+    check(
+      "a link with ?lang=" + asked + "&mode=" + mode + " opens that way",
+      got.lang === asked &&
+        got.mode === (mode === "layout" ? "layout" : "app") &&
+        got.query.endsWith("mode=" + (mode === "layout" ? "layout" : "code")) &&
+        got.hash === "",
+      JSON.stringify(got),
+    );
+    const other = mode === "layout" ? "app" : "layout";
+    await linked.click('#lang-seg .seg-btn[data-value="' + stored + '"]');
+    await linked.click('#mode-seg .seg-btn[data-value="' + other + '"]');
+    got = await state();
+    check(
+      "switching the language and mode updates the address",
+      got.query ===
+        "?lang=" + stored + "&mode=" + (other === "layout" ? "layout" : "code"),
+      JSON.stringify(got),
+    );
+    await context.close();
+  }
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   await setCode(

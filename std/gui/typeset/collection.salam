@@ -53,6 +53,9 @@ pub struct FontFace:
     @en "failed"
     @fa "ناموفق"
     pub failed: bool = false
+    @en "color"
+    @fa "رنگی"
+    pub color: bool = false
     @en "font"
     @fa "قلم بارشده"
     pub font: Font = Font {}
@@ -115,7 +118,8 @@ func _fc_meta(fp: void*, dir_off: int, face &: FontFace): bool:
     mut head_off := 0
     mut head_len := 0
     mut glyf := false
-    mut color_bitmap := false
+    mut bitmaps := false
+    mut colr_off := 0
     mut i := 0
     until i < nt:
         tag := _ttf_u32(dir, dn, i * 16)
@@ -136,14 +140,30 @@ func _fc_meta(fp: void*, dir_off: int, face &: FontFace): bool:
         if tag == _TTF_TAG_GLYF:
             glyf = true
         end
-        if tag == 0x43424454 or tag == 0x73626978 or tag == 0x434F4C52:
-            color_bitmap = true
+        if tag == _TTF_TAG_CBDT or tag == _TTF_TAG_SBIX:
+            bitmaps = true
+        end
+        if tag == _TTF_TAG_COLR:
+            colr_off = o
         end
         i++
     end
     mem.Free(dir)
-    if not glyf or color_bitmap or name_len <= 0:
+    if (not glyf and not bitmaps) or name_len <= 0:
         ret false
+    end
+    face.color = bitmaps
+    if colr_off > 0 and not bitmaps:
+        colr := _fc_read(fp, colr_off, 4)
+        if colr == null:
+            ret false
+        end
+        layered := _ttf_u16(colr, 4, 2) > 0
+        mem.Free(colr)
+        if not layered:
+            ret false
+        end
+        face.color = true
     end
     total := 4 + name_len + os2_len + head_len
     buf := mem.AllocateZeroed(total as u64)
@@ -451,6 +471,52 @@ func _fc_match(fc &: FontCollection, family: str, weight: int, italic: bool, cp:
     ret best
 end
 
+func _fc_emoji_covers(fc &: FontCollection, i: int, cp: int): bool:
+    ret fc.faces.Ref(i).color and _fc_covers(fc, i, cp) and
+        fc.faces.Ref(i).font.color != _COLOR_NONE
+end
+
+func _fc_emoji_any(fc &: FontCollection, cp: int): int:
+    each family in ["Noto Color Emoji", "Segoe UI Emoji", "Apple Color Emoji"]:
+        r := _fc_match(fc, family, 400, false, -1)
+        if r >= 0 and _fc_emoji_covers(fc, r, cp):
+            ret r
+        end
+    end
+    repeat fc.faces.Len() in i:
+        if _fc_emoji_covers(fc, i, cp):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _fc_emoji_face(fc &: FontCollection, families: str, cp: int): int:
+    key := _fc_memo_key(families, -1, false, cp)
+    if fc.memo.Has(key):
+        r := fc.memo.Get(key)
+        mem.Free(key as void*)
+        ret r
+    end
+    mut found := -1
+    mut expanded := Vector {} as Vector<str>
+    defer _fc_free_names(expanded)
+    _fc_expand(families, expanded)
+    each n in expanded:
+        if found < 0:
+            r := _fc_match(fc, n, 400, false, -1)
+            if r >= 0 and _fc_emoji_covers(fc, r, cp):
+                found = r
+            end
+        end
+    end
+    if found < 0:
+        found = _fc_emoji_any(fc, cp)
+    end
+    fc.memo.Put(key, found)
+    ret found
+end
+
 func _fc_face_for_cp(fc &: FontCollection, families: str, weight: int, italic: bool, cp: int): int:
     mut expanded := Vector {} as Vector<str>
     defer _fc_free_names(expanded)
@@ -476,10 +542,13 @@ func _fc_face_for_cp(fc &: FontCollection, families: str, weight: int, italic: b
     end
     mut i := 0
     until found < 0 and i < fc.faces.Len():
-        if _fc_covers(fc, i, cp):
+        if not fc.faces.Ref(i).color and _fc_covers(fc, i, cp):
             found = i
         end
         i++
+    end
+    if found < 0 and _emoji_able(cp):
+        found = _fc_emoji_any(fc, cp)
     end
     fc.fallback.Put(key, found)
     ret found
@@ -503,6 +572,7 @@ pub func AddFont(fc &: FontCollection, f: Font): int:
     face.weight = Weight(f)
     face.italic = IsItalic(f)
     face.index = f.index
+    face.color = f.color != _COLOR_NONE
     face.font = f
     face.loaded = true
     fc.faces.Push(face)

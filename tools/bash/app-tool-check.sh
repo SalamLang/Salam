@@ -2,7 +2,9 @@
 # Checks how the app build tool reads its options and salam.toml, and the
 # manifest it writes. Needs the Android NDK or a staged android-sysroot folder.
 #
-# Usage: SALAM=<compiler> tools/bash/app-tool-check.sh WORKDIR
+# Usage: SALAM=<compiler> [APP_TOOL_CHECK_BRANCH=1] tools/bash/app-tool-check.sh WORKDIR
+# APP_TOOL_CHECK_BRANCH=1 says the compiler is built from this checkout, so it
+# is also checked for what the last release cannot do yet.
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -214,7 +216,11 @@ mkdir -p "$images/plain" "$images/video" "$images/map"
 cp "$hello/main.salam" "$images/plain/main.salam"
 printf 'page:\n    video:\n        source = "a.mp4"\n        poster = "a.png"\n    end\nend\n' >"$images/video/main.salam"
 printf 'page:\n    map view:\n        latitude = "35.7"\n        longitude = "51.4"\n        zoom level = "3"\n        tile url = "tiles/{z}/{x}/{y}.png"\n    end\nend\n' >"$images/map/main.salam"
-for page in plain video map; do
+pages='video map'
+if [ "${APP_TOOL_CHECK_BRANCH:-0}" = 1 ]; then
+    pages="plain $pages"
+fi
+for page in $pages; do
     (cd "$images/$page" && "$SALAM" build main.salam --ui=native --backend=c --emit-c --release --target=x86_64-linux-android24 --output=app --log-level=warn) >"$images/$page.txt" 2>&1 || {
         cat "$images/$page.txt" >&2
         failed=1

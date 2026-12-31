@@ -97,7 +97,8 @@ subtree, set a custom property on the element with the `style` attribute
 
 Limits: the button group joins (`div[data-slot="button-group"]` rules) are not
 scoped, and a selector with two `:where()` parts is gated on its first part
-only. 
+only.
+
 ## Native UI
 
 Native windows, Android and iOS read the same `design`, `theme` and `palette`.

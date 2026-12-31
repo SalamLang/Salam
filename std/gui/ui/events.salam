@@ -200,6 +200,9 @@ func _hit(x0: f64, y0: f64): int:
         if not _inside(b, lx, ly):
             continue
         end
+        if not _piece_hit(n, lx, ly):
+            continue
+        end
         if best >= 0 and not _paint_before(best, n):
             continue
         end
@@ -231,7 +234,9 @@ func _focusable(node: int): bool:
     if cur_node.part and _has_attr(_e.dom, node, "href"):
         ret true
     end
-    if _has_attr(_e.dom, node, "tabindex") or cur_node.kind == "map view":
+    if _has_attr(_e.dom, node, "tabindex") or cur_node.kind == "map view" or
+        cur_node.kind == "resizable handle" or
+        (cur_node.kind == "slider thumb" and not _is_disabled(_up_kind(node, "range slider"))):
         ret true
     end
     switch cur_node.k:
@@ -318,7 +323,7 @@ func _remember_committed(node: int):
 end
 
 func _maybe_change(node: int):
-    if not _is_text_input(node):
+    if not _is_text_input(node) or _e.dom.nodes[node].kind == "command field":
         ret
     end
     v := _control_value(node)
@@ -385,7 +390,8 @@ func _tab_order(): Vector<int>:
         if top >= 0 and not _is_ancestor(top, n):
             continue
         end
-        if _is_menu_item(n) or (_e.dom.nodes[n].kind == "tab trigger" and not _is_checked(n)):
+        if _is_menu_item(n) or (_e.dom.nodes[n].kind == "tab trigger" and not _is_checked(n)) or
+            (_e.dom.nodes[n].kind == "calendar day" and not _cal_stop(n)):
             continue
         end
         if _focusable(n) and _live(n):
@@ -691,6 +697,9 @@ func _navigate(url: str):
 end
 
 func _activate(node: int):
+    if _toast_press(node):
+        ret
+    end
     if _part_click(node):
         ret
     end
@@ -1011,7 +1020,7 @@ end
 func _pointer_move(x: f64, y: f64):
     _e.mx = x
     _e.my = y
-    if _bar_drag(x, y) or _dd_drag(x, y) or _map_drag(x, y):
+    if _bar_drag(x, y) or _dd_drag(x, y) or _map_drag(x, y) or _widget_move(x, y):
         ret
     end
     if _e.capture >= 0 and _e.drag_sel and _is_text_input(_e.capture):
@@ -1023,7 +1032,7 @@ func _pointer_move(x: f64, y: f64):
     end
     if _e.capture >= 0 and _e.dom.nodes[_e.capture].k == _K_INPUT and
         _input_type(_e.capture) == "range":
-        _range_set(_e.capture, x)
+        _range_set(_e.capture, x, y)
         ret
     end
     if _e.popup >= 0:
@@ -1035,6 +1044,7 @@ func _pointer_move(x: f64, y: f64):
         end
     end
     t := _hit(x, y)
+    _chart_move(t, x, y)
     if t != _e.hover:
         old := _e.hover
         if old >= 0:
@@ -1075,18 +1085,34 @@ func _range_bounds(node: int, mn &: f64, mx &: f64, step &: f64):
     end
 end
 
-func _range_set(node: int, x0: f64):
+func _range_set(node: int, x0: f64, y0: f64):
     mut x := x0
-    mut _y := 0.0
-    _to_local(node, x0, 0.0, x, _y)
+    mut y := y0
+    _to_local(node, x0, y0, x, y)
     c := _content_box(node)
     mut frac := (x - c.x - 8.0) / math.Max(1.0, c.w - 16.0)
-    frac = math.Max(0.0, math.Min(1.0, frac))
+    if _range_upright(node):
+        frac = 1.0 - (y - c.y - 8.0) / math.Max(1.0, c.h - 16.0)
+    else _is_rtl(_e.cs[node]):
+        frac = 1.0 - frac
+    end
     mut mn := 0.0
     mut mx := 100.0
     mut step := 1.0
     _range_bounds(node, mn, mx, step)
-    mut v := mn + (mx - mn) * frac
+    _range_put(node, mn + (mx - mn) * math.Max(0.0, math.Min(1.0, frac)))
+end
+
+func _range_upright(node: int): bool:
+    ret _upright(node) and _designed(node)
+end
+
+func _range_put(node: int, goal: f64):
+    mut mn := 0.0
+    mut mx := 100.0
+    mut step := 1.0
+    _range_bounds(node, mn, mx, step)
+    mut v := math.Max(mn, math.Min(mx, goal))
     if step > 0.0:
         v = mn + math.Round((v - mn) / step) * step
     end
@@ -1191,8 +1217,9 @@ func _pointer_down(x: f64, y: f64, button: int, clicks: int, mods: int):
     end
     if ft >= 0 and _e.dom.nodes[ft].k == _K_INPUT and _input_type(ft) == "range":
         _e.capture = ft
-        _range_set(ft, x)
+        _range_set(ft, x, y)
     end
+    _widget_down(t, x, y)
 end
 
 func _pointer_up(x: f64, y: f64, button: int, clicks: int, mods: int):
@@ -1205,6 +1232,9 @@ func _pointer_up(x: f64, y: f64, button: int, clicks: int, mods: int):
     end
     if button == 0 and _dd_release(x, y):
         ret
+    end
+    if button == 0:
+        _widget_up()
     end
     panned := button == 0 and _map_release()
     down := panned ? -2 : _e.capture
@@ -1412,6 +1442,9 @@ func _key_down(k: window.Key, mods: int, text: str):
             ret
         end
     end
+    if ctrl and _pick_hotkey(name):
+        ret
+    end
     if not ctrl and _part_key_down(k, mods, text):
         ret
     end
@@ -1464,15 +1497,13 @@ func _key_down(k: window.Key, mods: int, text: str):
     if fk == _K_INPUT and _input_type(f) == "range":
         if k == window.Key.Left or k == window.Key.Right or k == window.Key.Up or
             k == window.Key.Down:
-            c := _content_box(f)
             mut mn := 0.0
             mut mx := 100.0
             mut step := 1.0
             _range_bounds(f, mn, mx, step)
-            up := k == window.Key.Right or k == window.Key.Up
-            v := mn + _range_frac(f) * (mx - mn) + (up ? step : -step)
-            frac := (math.Max(mn, math.Min(mx, v)) - mn) / math.Max(0.000001, mx - mn)
-            _range_set(f, c.x + 8.0 + frac * (c.w - 16.0))
+            ahead := _is_rtl(_e.cs[f]) ? window.Key.Left : window.Key.Right
+            up := k == ahead or k == window.Key.Up
+            _range_put(f, mn + _range_frac(f) * (mx - mn) + (up ? step : -step))
         end
         ret
     end
@@ -1541,6 +1572,10 @@ func _number_chars(text: str): str:
 end
 
 func _type_into(f: int, clean: str):
+    if _e.dom.nodes[f].kind == "otp slot":
+        _otp_type(f, clean)
+        ret
+    end
     _push_undo(f)
     mut c := _e.ctl.Ref(f)
     old_pre := c.preedit
@@ -1553,9 +1588,13 @@ func _type_into(f: int, clean: str):
     mut ev := _make_event("input", f)
     ev.text = clean
     _fire_ev(f, ev, true)
+    _pick_input(f)
 end
 
 func _edit_key(f: int, k: window.Key, ctrl: bool, shift: bool):
+    if not ctrl and _e.dom.nodes[f].kind == "otp slot" and _otp_key(f, k):
+        ret
+    end
     v := _control_value(f)
     c := _e.ctl[f]
     readonly := _has_attr(_e.dom, f, "readonly") or _is_disabled(f)
@@ -1709,6 +1748,7 @@ func _edit_key(f: int, k: window.Key, ctrl: bool, shift: bool):
         _e.states_dirty = true
         ev := _make_event("input", f)
         _fire_ev(f, ev, true)
+        _pick_input(f)
     end
 end
 

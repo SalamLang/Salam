@@ -8,9 +8,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Native pages lay out inline boxes as browsers do: padding, border, margin, radius and shadow of a `span`, `link`, `code` and other inline elements take room in the line and wrap with the text, also in right to left and mixed text, and buttons, inputs, select boxes, images, badges and boxes sit in the line on its baseline. A given `line height` is no longer stretched by a fallback font, and `letter spacing` keeps Persian and Arabic letters joined. In `gui.typeset`, `NewInlineParagraph` builds such a paragraph from `InlineBox` and `InlineObject`, and in `gui.flow` a line can hold its children with `SetInline`. Checked headless on Linux against Chrome.
 - Italic text in native windows, on Android and on iOS is slanted when the font has no italic face, also for Persian and Arabic and in exported PDF pages. A real italic face still comes first. There is no artificial bold: a missing bold face is still drawn with the face at hand. Looked at next to Chrome on Linux; not looked at on Windows, macOS or a phone.
 - Native windows draw colour emoji: skin tones, flags, keycaps and joined families are one glyph and one caret step, and the `fe0e` and `fe0f` marks choose text or colour. Read are the CBDT, sbix and COLR version 0 tables; COLR version 1 (gradients) and the `emjc` pictures of iOS are not. With the Apple font, flags, skin tones and families stay in separate parts. In PDF pages emoji with bitmaps are pictures, so they cannot be selected. Checked with Noto Color Emoji on Linux and with small test fonts; not with the Windows, Apple or Android system fonts.
-- Design systems work in native windows, on Android and on iOS: `design = "shadcn"` with `theme` and `palette` styles cards, badges, alerts, tables, tabs, accordions, switches, the sidebar and the other parts as on the web, and menus, select boxes, popovers, tooltips, dialogs and sheets open, close and answer the keyboard. The parts also work with no design. The new `gui.palette` package holds the colours for both sides. Not done yet natively: calendar, date picker, combo box, command palette, chart, toast, one-time code input, resizable panels and the slider with two thumbs. Checked headless on Linux against Chrome, not on a phone.
+- Design systems work in native windows, on Android and on iOS: `design = "shadcn"` with `theme` and `palette` styles cards, badges, alerts, tables, tabs, accordions, switches, the sidebar and the other parts as on the web, and menus, select boxes, popovers, tooltips, dialogs and sheets open, close and answer the keyboard. The parts also work with no design. The new `gui.palette` package holds the colours for both sides. Not done yet natively: calendar, date picker, combo box, command palette and chart. Checked headless on Linux against Chrome, not on a phone.
+- Native pages have working resizable panels, sliders with two thumbs, vertical sliders, one-time code inputs and toasts, with mouse, touch and keyboard.
+- Native pages have a working command palette (also as a dialog with a hotkey), combo box, calendar (Gregorian and Jalali; one day, a range or several days), date picker and charts (bar, line, area, pie and donut, with legend and tooltip).
 - The page scrollbar of a native desktop window has its own column, so it no longer covers the page edge. On touch devices it still floats over the page and takes no room.
 - `speech.Synthesize` writes WAV files on a macOS with no speech engine installed, through the built-in `say`. It ignores the pitch and the volume, and returns false when no voice fits the language. Part of #5669.
 - Native `map view`: zoom buttons, keyboard zoom and panning, a current position dot (`show location`), and the new `gui.mapview` package with opt-in online tiles kept in a disk cache, and `gui.mapfile` for offline tiles from MBTiles files. Apps that use `db.sqlite` now link SQLite on iOS. Checked headless on macOS. Part of #5677.
@@ -592,6 +595,26 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A component parameter may have a name of several Persian words. A callback whose name starts with `هنگام`, such as `هنگام تغییر`, was taken for an event handler and the click did nothing, and an argument written with a half space (`گروه‌ها`) was reported as unknown.
+- A component parameter that is only shown inside a string, as in `"Hello {name}"`, is no longer reported as unused (E062).
+- A handler for an event that no component sends, such as `on pickd` for `picked`, gets a warning. It was dropped without a word.
+- A component that sends an event works when nobody listens to it: `click = (): emit("picked", name) end` was reported as an empty function (E061). The value given to `emit` is always worked out.
+- A component named like an element, such as `Row`, works in a file that also has a `main`. `salam build` and `salam run` took it for the element (E004).
+- A component from an included file, used inside another component, no longer gets the warning that it is an unknown element (W002).
+- A Persian name of several words may be shown in a string with a half space, as in `"{شمار‌کل}"`, for the parameters and the variables of a component.
+- Two messages of `salam add` and `salam remove` for npm packages have a Persian text.
+- Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
+- Native pages with a design system draw disabled buttons and inputs at half strength, as on the web. They were dimmed twice.
+- Pressing Enter on a `command item` runs its `click` handler on web pages. Only the mouse did before.
+- Native range inputs can be dragged by touch, and in a right to left page they follow the pointer and the arrow keys in the right direction.
+- The size of an image, a video or an SVG written as plain numbers (`width = 40`, `height = 30`) works on web pages. The page reset cancelled it, so the image filled the width of its container.
+- `salam translate` spells every style name and value the way the compiler reads it, in both directions: quoted words (`layout = "row"`), words in lists, functions such as `linear(...)`, and names shared with an element, such as `reverse` on a box and `reversed` on an ordered list.
+- The Android editor app keeps its toolbar and its symbol keys clear of the status bar, the navigation bar and the keyboard on Android 15 and newer, where they could not be tapped, and the navigation buttons are visible in the light theme.
+- The page preview of the Android and iOS editor apps works again (it called a command that no longer exists), and Run on a `page:` file opens the preview instead of waiting for a browser. The preview has a reload button, and on Android the messages and errors of the page. New files can start as a web page.
+- The web editor and the Android and iOS editor apps have twelve more web page examples, in English and in Persian: a counter, cards, a task list, a launch page, a price table, a dashboard, a profile card, a responsive test, a gallery, the weather, a music player and a sign up form.
+- A `font` list that starts with a quoted keyword, such as `font = "system", "sans"`, is a list of fonts again; the page got one font with the name of the whole list.
+- Persian function names in a style value that is only known while the page runs work: a gradient constant such as `"خطی(135، #f97316، #facc15)"` held in state gave no background.
+- `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
 - `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
@@ -1043,6 +1066,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Values of the window and the router follow the language of the file, like every other name in a page: `اگر صفحه.width` in a Persian page, and `if page.عرض` in an English one, are now `E302` with the right spelling in the message. They were accepted before.
 - A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.

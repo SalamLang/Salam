@@ -42,6 +42,7 @@ const student = {
   birth_month: "12",
   birth_day: "29",
   coding_experience: "none",
+  heard_from: "kashan_park",
   lang: "fa",
 };
 
@@ -119,6 +120,7 @@ const rejected = [
   ["email", { ...teacher, email: "sara@example" }],
   ["teaching_experience", { ...teacher, teaching_experience: "lots" }],
   ["intro", { ...teacher, intro: "x".repeat(1501) }],
+  ["heard_from", { ...student, heard_from: "tv" }],
 ];
 for (const [field, body] of rejected) {
   r = await send(body);

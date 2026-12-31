@@ -27,6 +27,8 @@ const _FL_CONTEXT := 6
 const _FL_SUB := 7
 const _FL_NAV := 8
 const _FL_SELECT := 9
+const _FL_COMBO := 10
+const _FL_DATE := 11
 
 mut _part_table := HashMap {} as HashMap<str, str>
 mut _icon_table := HashMap {} as HashMap<str, str>
@@ -61,14 +63,14 @@ end
 
 func _part_class(n: str): int:
     switch n:
-        "accordion trigger", "collapsible trigger", "tab trigger", "switch", "toggle", "menu item", "menu checkbox item", "menu radio item", "menu sub trigger", "menubar trigger", "navigation menu trigger", "navigation menu link", "popover trigger", "tooltip trigger", "hover card trigger", "menu trigger", "select trigger", "select item", "dialog close", "alert dialog action", "alert dialog cancel", "theme toggle", "sidebar trigger", "sidebar rail", "sidebar menu button", "sidebar menu sub button", "pagination link", "pagination previous", "pagination next", "carousel previous", "carousel next", "dialog x":
+        "accordion trigger", "collapsible trigger", "tab trigger", "switch", "toggle", "menu item", "menu checkbox item", "menu radio item", "menu sub trigger", "menubar trigger", "navigation menu trigger", "navigation menu link", "popover trigger", "tooltip trigger", "hover card trigger", "menu trigger", "select trigger", "select item", "dialog close", "alert dialog action", "alert dialog cancel", "theme toggle", "sidebar trigger", "sidebar rail", "sidebar menu button", "sidebar menu sub button", "pagination link", "pagination previous", "pagination next", "carousel previous", "carousel next", "dialog x", "toast close", "combobox trigger", "combobox clear", "calendar nav", "calendar day", "date picker trigger":
             ret _K_BUTTON
         end
-        "alert dialog", "sheet", "drawer": ret _K_DIALOG end
+        "alert dialog", "sheet", "drawer", "command dialog": ret _K_DIALOG end
         "avatar image": ret _K_IMAGE end
         "field label": ret _K_LABEL end
         "part icon", "spinner": ret _K_ICON end
-        "command input": ret _K_INPUT end
+        "command field", "otp slot": ret _K_INPUT end
     end
     ret _K_BOX
 end
@@ -172,6 +174,8 @@ func _float_root(node: int): int:
         "menu sub": ret _FL_SUB end
         "navigation menu item": ret _FL_NAV end
         "select box": ret _FL_SELECT end
+        "combobox": ret _FL_COMBO end
+        "date picker": ret _FL_DATE end
         else: ret 0 end
     end
     ret 0
@@ -182,7 +186,7 @@ func _is_float(node: int): bool:
         ret false
     end
     switch _e.dom.nodes[node].kind:
-        "popover content", "tooltip content", "hover card content", "menu content", "context menu content", "menu sub content", "navigation menu content", "select content":
+        "popover content", "tooltip content", "hover card content", "menu content", "context menu content", "menu sub content", "navigation menu content", "select content", "combobox content", "date picker content":
             ret true
         end
         else: ret false end
@@ -195,7 +199,7 @@ func _is_float_trigger(node: int): bool:
         ret false
     end
     switch _e.dom.nodes[node].kind:
-        "popover trigger", "tooltip trigger", "hover card trigger", "menu trigger", "menubar trigger", "context menu trigger", "menu sub trigger", "navigation menu trigger", "select trigger":
+        "popover trigger", "tooltip trigger", "hover card trigger", "menu trigger", "menubar trigger", "context menu trigger", "menu sub trigger", "navigation menu trigger", "select trigger", "combobox trigger", "date picker trigger":
             ret true
         end
         else: ret false end
@@ -282,7 +286,10 @@ func _select_value(root: int): str:
 end
 
 func _picked_item(node: int): int:
-    root := _up_kind(node, "select box")
+    mut root := _up_kind(node, "select box")
+    if root < 0:
+        root = _up_kind(node, "combobox")
+    end
     if root < 0:
         ret -1
     end
@@ -292,8 +299,18 @@ func _picked_item(node: int): int:
     end
     mut items := Vector {} as Vector<int>
     defer items.Free()
-    _gather_kind(root, "select item", "select box", items)
+    combo := _e.dom.nodes[root].kind == "combobox"
+    _gather_kind(root, combo ? "combobox item" : "select item", "select box", items)
     each i in items:
+        if combo:
+            own := _pick_value(i)
+            hit := own == v
+            _sfree(own)
+            if hit:
+                ret i
+            end
+            continue
+        end
         if _attr(_e.dom, i, "data-value") == v:
             ret i
         end
@@ -303,15 +320,16 @@ end
 
 func _shown_text(node: int): str:
     p := _e.dom.nodes[node].parent
-    if p >= 0 and _e.dom.nodes[p].part and _e.dom.nodes[p].kind == "select value" and
-        p < _e.ctl.Len():
+    if p >= 0 and _e.dom.nodes[p].part and p < _e.ctl.Len() and
+        (_e.dom.nodes[p].kind == "select value" or _e.dom.nodes[p].kind == "combobox value"):
         item := _picked_item(p)
         if item >= 0:
-            t := _text_of(_e.dom, item)
-            r := str.Trim(t)
-            _sfree(t)
+            r := _pick_label(item)
             ret _intern(r)
         end
+    end
+    if p >= 0 and _e.dom.nodes[p].part and p < _e.ctl.Len() and _is_cal_text(p):
+        ret _cal_text(p, _e.dom.nodes[node].text)
     end
     ret _e.dom.nodes[node].text
 end
@@ -335,6 +353,9 @@ func _part_checked(node: int): bool:
             root := _up_kind(node, "select box")
             v := root >= 0 ? _select_value(root) : ""
             ret v.Len() > 0 and _attr(_e.dom, node, "data-value") == v
+        end
+        "combobox item":
+            ret _picked_item(node) == node
         end
         "menu radio item":
             group := _up_kind(node, "menu radio group")
@@ -422,6 +443,15 @@ func _part_shown(node: int): bool:
             item := _up_kind(node, "sidebar menu item")
             ret item < 0 or _part_open(item)
         end
+        "command item", "command group", "command heading", "command separator", "command empty", "combobox item", "combobox empty", "combobox clear":
+            ret _pick_shown(node)
+        end
+        "chart series", "chart point": ret false end
+        "chart legend": ret _e.dom.nodes[node].kids.Len() > 0 end
+        "calendar week":
+            root := _up_kind(node, "calendar")
+            ret root < 0 or _attr_f(node, "data-row", 0.0) < (_cal_of(root).rows as f64)
+        end
         else: ret true end
     end
     ret true
@@ -440,6 +470,15 @@ func _part_carry(od: _Dom, o: int, node: _Dom, n: int, c &: _Ctl):
     if _attr_moved(
         od, o, node, n, "data-default-value"
     ) or (node.nodes[n].kind != "tab trigger" and _attr_moved(od, o, node, n, "data-value")):
+        c.has_value = false
+        c.cal_view = 0
+        c.cal_day = 0
+    end
+    if _attr_moved(od, o, node, n, "data-at") or _attr_moved(od, o, node, n, "data-low") or
+        _attr_moved(od, o, node, n, "data-high"):
+        c.has_value = false
+    end
+    if node.nodes[n].kind == "resizable panel" and _attr_moved(od, o, node, n, "data-size"):
         c.has_value = false
     end
 end
@@ -487,6 +526,9 @@ func _part_begin(d &: _Dom, node: int):
             _sfree(spin)
             break
         end
+        "command input", "command group", "command dialog", "combobox": _pick_begin(d, node) break end
+        "calendar", "date picker": _cal_begin(d, node) break end
+        "chart": _chart_begin(d, node) break end
         else: break end
     end
 end
@@ -590,6 +632,10 @@ func _part_end(d &: _Dom, node: int):
             end
             break
         end
+        "resizable handle", "range slider", "input otp", "toaster": _widget_build(d, node) break end
+        "command input", "command group", "combobox", "combobox item": _pick_end(d, node) break end
+        "calendar", "date picker": _cal_end(d, node) break end
+        "chart": _chart_end(d, node) break end
         else: break end
     end
 end

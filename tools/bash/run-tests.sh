@@ -918,7 +918,10 @@ EOF_LNOTS
             if grep -qE '^// TRANSLATE-PAGE' "$f"; then
                 thtml="$tdir/t.html"
                 got=$("$SALAM_ABS" build "$tdir/$tin" --platform=web --inline --no-minify --output="$thtml" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
-                [ -f "$thtml" ] && got=$(grep -oE 'animation: [^;}]+' "$thtml")
+                tpat='animation: [^;}]+|@media [^{]*[^ {]|border:2px[^;}]+'
+                tpat="$tpat|"'(cursor:not|justify-content:space|text-align:just|text-transform:upper|margin-inline-start:9|width:max)[^;}]*'
+                tpat="$tpat|"'(linear|radial)-gradient\([^)]*\)|<ol[^>]*>|<td[^>]*>'
+                [ -f "$thtml" ] && got=$(grep -oE "($tpat)" "$thtml" | grep -v 'no-preference')
             else
                 # shellcheck disable=SC2086
                 got=$("$SALAM_ABS" run "$tdir/$tin" "$(interp_flag)" $tflags --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
@@ -980,6 +983,18 @@ EOF_LAYOUT_BASE
                 done <<EOF_LAYOUT_NOT
 $(directive "$f" 'EXPECT-NOT|انتظار نه')
 EOF_LAYOUT_NOT
+                while IFS= read -r want_txt; do
+                    [ -n "$want_txt" ] || continue
+                    grep -qF -- "$want_txt" "$buildlog" || lmiss="$want_txt"
+                done <<EOF_LAYOUT_MSG
+$(directive "$f" 'EXPECT-MSG|انتظار پیام')
+EOF_LAYOUT_MSG
+                while IFS= read -r bad_txt; do
+                    [ -n "$bad_txt" ] || continue
+                    grep -qF -- "$bad_txt" "$buildlog" && lbad="$bad_txt"
+                done <<EOF_LAYOUT_MSG_NOT
+$(directive "$f" 'EXPECT-MSG-NOT|انتظار پیام نه')
+EOF_LAYOUT_MSG_NOT
             else
                 lmiss="(no html produced)"
             fi

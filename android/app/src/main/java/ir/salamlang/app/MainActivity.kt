@@ -63,7 +63,7 @@ class MainActivity : BaseActivity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(14), dp(6), dp(6))
+                setPaddingRelative(dp(16), dp(14), dp(6), dp(6))
             }
         val logo =
             ImageView(this).apply {
@@ -74,7 +74,7 @@ class MainActivity : BaseActivity() {
         val titles =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, dp(8), 0)
+                setPaddingRelative(dp(12), 0, dp(8), 0)
             }
         titles.addView(label(getString(R.string.app_name), 22f, palette.text, true))
         version = label(getString(R.string.tagline), 13f, palette.textDim)
@@ -190,7 +190,7 @@ class MainActivity : BaseActivity() {
             val texts =
                 LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(14), 0, 0, 0)
+                    setPaddingRelative(dp(14), 0, 0, 0)
                 }
             texts.addView(label("", 15f, palette.text, true).apply { tag = "name" }.startAligned())
             texts.addView(label("", 12f, palette.textDim).apply { tag = "meta" }.startAligned())
@@ -231,10 +231,25 @@ class MainActivity : BaseActivity() {
             }
         group.addView(fa)
         group.addView(en)
+        val kinds = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val program =
+            RadioButton(this).apply {
+                id = View.generateViewId()
+                text = getString(R.string.kind_program)
+            }
+        val page =
+            RadioButton(this).apply {
+                id = View.generateViewId()
+                text = getString(R.string.kind_page)
+            }
+        kinds.addView(program)
+        kinds.addView(page)
+        kinds.check(program.id)
         val last = Prefs.newFileLang(this).ifEmpty { Prefs.effectiveUiLang(this) }
         group.check(if (last == "fa") fa.id else en.id)
         if (content == null) {
             box.addView(group)
+            box.addView(kinds)
         }
         AlertDialog
             .Builder(this)
@@ -244,7 +259,7 @@ class MainActivity : BaseActivity() {
                 val lang = if (group.checkedRadioButtonId == fa.id) "fa" else "en"
                 Prefs.setNewFileLang(this, lang)
                 val f = Workspace.unique(this, name.text.toString().ifBlank { "main" })
-                f.writeText(content ?: Workspace.template(lang))
+                f.writeText(content ?: Workspace.template(lang, kinds.checkedRadioButtonId == page.id))
                 EditorActivity.open(this, f)
             }.setNegativeButton(R.string.cancel, null)
             .show()

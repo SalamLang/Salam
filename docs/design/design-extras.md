@@ -17,7 +17,7 @@ JS: `salamToast(title, {description, variant, duration, action: {label, onClick}
 | `command input` | `placeholder` | search field |
 | `command list` | | listbox, scrolls |
 | `command group` | `heading` | |
-| `command item` | `value`, `keywords`, `disabled` | Enter or click activates, fires `ds-select` with `detail.value` |
+| `command item` | `value`, `keywords`, `disabled` | Enter or a click activates it: both run the `click` handlers and fire `ds-select` with `detail.value` |
 | `command empty` | | shown when nothing matches |
 | `command shortcut` | | right aligned hint |
 | `command separator` | | |

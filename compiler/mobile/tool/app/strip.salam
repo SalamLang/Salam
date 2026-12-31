@@ -1,0 +1,131 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import fs
+
+struct Elf:
+    pub bytes: Vector<u8> = Vector {}
+    pub wide: bool = false
+end
+
+func elf_get(e: Elf, at: i64, size: int): i64:
+    mut out := 0 as i64
+    repeat size in i:
+        out |= ((e.bytes.Get((at as int) + i) as i64) << (8 * i))
+    end
+    ret out
+end
+
+func elf_put(bytes &: Vector<u8>, value: i64, size: int):
+    repeat size in i:
+        bytes.Push(((value >> (8 * i)) & (255 as i64)) as u8)
+    end
+end
+
+func elf_set(bytes &: Vector<u8>, at: int, value: i64, size: int):
+    repeat size in i:
+        bytes.Set(at + i, ((value >> (8 * i)) & (255 as i64)) as u8)
+    end
+end
+
+func StripLibrary(path: str):
+    mut e := Elf { bytes = fs.ReadAllBytes(path) }
+    total := e.bytes.Len()
+    if total < 64 or elf_get(e, 0 as i64, 4) != (0x464c457f as i64):
+        Stop(1, path + " is not an ELF library")
+    end
+    e.wide = e.bytes.Get(4) as int == 2
+    word := e.wide ? 8 : 4
+    head := e.wide ? 64 : 40
+    table := elf_get(e, (e.wide ? 40 : 32) as i64, word)
+    tail := e.wide ? 58 : 46
+    count := elf_get(e, (tail + 2) as i64, 2) as int
+    names := elf_get(e, (tail + 4) as i64, 2) as int
+    if count == 0 or table + ((count * head) as i64) > (total as i64):
+        ret
+    end
+
+    flags_at := 8 as i64
+    offset_at := (e.wide ? 24 : 16) as i64
+    size_at := offset_at + (word as i64)
+    link_at := size_at + (word as i64)
+    mut moved := Vector {} as Vector<int>
+    mut kept := 0
+    mut end_at := (e.wide ? 64 : 52) as i64
+    repeat count in i:
+        at := table + ((i * head) as i64)
+        loaded := (elf_get(e, at + flags_at, word) & (2 as i64)) != (0 as i64)
+        if i != 0 and i != names and not loaded:
+            moved.Push(0)
+            continue
+        end
+        moved.Push(kept)
+        kept++
+        if loaded and elf_get(e, at + (4 as i64), 4) != (8 as i64):
+            stop := elf_get(e, at + offset_at, word) + elf_get(e, at + size_at, word)
+            end_at = stop > end_at ? stop : end_at
+        end
+    end
+
+    segments := elf_get(e, (e.wide ? 32 : 28) as i64, word)
+    step := e.wide ? 56 : 32
+    repeat elf_get(e, (tail - 2) as i64, 2) as int in i:
+        at := segments + ((i * step) as i64)
+        if elf_get(e, at, 4) == (1 as i64):
+            stop := elf_get(e, at + ((e.wide ? 8 : 4) as i64), word) + elf_get(
+                e, at + ((e.wide ? 32 : 16) as i64), word
+            )
+            end_at = stop > end_at ? stop : end_at
+        end
+    end
+
+    mut out := Vector {} as Vector<u8>
+    repeat end_at as int in i:
+        out.Push(e.bytes.Get(i))
+    end
+    labels := table + ((names * head) as i64)
+    label_from := elf_get(e, labels + offset_at, word)
+    label_size := elf_get(e, labels + size_at, word)
+    repeat label_size as int in i:
+        out.Push(e.bytes.Get((label_from as int) + i))
+    end
+    until out.Len() % 8 != 0:
+        out.Push(0 as u8)
+    end
+    new_table := out.Len()
+    repeat count in i:
+        if i != 0 and moved.Get(i) == 0:
+            continue
+        end
+        at := table + ((i * head) as i64)
+        start := out.Len()
+        repeat head in k:
+            out.Push(e.bytes.Get((at as int) + k))
+        end
+        if i == names:
+            elf_set(out, start + (offset_at as int), end_at, word)
+        end
+        link := elf_get(e, at + link_at, 4) as int
+        if link > 0 and link < count:
+            elf_set(out, start + (link_at as int), moved.Get(link) as i64, 4)
+        end
+    end
+    elf_set(out, e.wide ? 40 : 32, new_table as i64, word)
+    elf_set(out, tail + 2, kept as i64, 2)
+    elf_set(out, tail + 4, moved.Get(names) as i64, 2)
+    if fs.WriteAllBytes(path, out) < 0:
+        Stop(1, "cannot write " + path)
+    end
+end

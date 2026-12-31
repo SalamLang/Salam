@@ -250,7 +250,58 @@ func _measure(t &: Eng, id: int, cw: f64, ch: f64): Size:
 end
 
 func _leaf(n &: Node): bool:
-    ret n.kids.Len() == 0 and n.has_measure
+    ret (n.host or n.kids.Len() == 0) and n.has_measure
+end
+
+func _inline_base(n &: Node, o: Out, below: f64): f64:
+    if n.ovx != OVERFLOW_VISIBLE or n.ovy != OVERFLOW_VISIBLE or
+        (n.kids.Len() == 0 and not n.has_measure):
+        ret o.h + below
+    end
+    if n.kids.Len() == 0 or n.st.layout == LAYOUT_FLOW:
+        ret o.last >= 0.0 ? o.last : o.h + below
+    end
+    ret o.base
+end
+
+func _inline_size(t &: Eng, id: int, width: f64): Size:
+    n := t.nodes.Ref(id)
+    if not _in_flow(n):
+        ret Size {}
+    end
+    _resolve_dir(t, id)
+    bx := _box(t, id, _max(0.0, width))
+    mut avail := _AV_MAX
+    mut pw := _UNK
+    if width > 0.0:
+        avail = _max(0.0, width - bx.ml - bx.mr)
+        pw = width
+    else width == 0.0:
+        avail = _AV_MIN
+    end
+    w := _compute(t, id, _UNK, _UNK, avail, pw, _UNK, false).w
+    o := _compute(t, id, w, _UNK, w, pw, _UNK, false)
+    ret Size {
+        w = w + bx.ml + bx.mr,
+        h = o.h + bx.mt + bx.mb,
+        baseline = bx.mt + _inline_base(t.nodes.Ref(id), o, bx.mb)
+    }
+end
+
+func _arrange_inline(t &: Eng, id: int, width: f64):
+    n := t.nodes.Ref(id)
+    n.fw = width
+    each k in n.kids:
+        if not _in_flow(t.nodes.Ref(k)):
+            continue
+        end
+        bx := _box(t, k, width)
+        w := _compute(t, k, _UNK, _UNK, _max(0.0, width - bx.ml - bx.mr), width, _UNK, false).w
+        h := _compute(t, k, w, _UNK, w, width, _UNK, false).h
+        _ := _compute(t, k, w, h, w, width, _UNK, true)
+    end
+    f := t.nodes.Ref(id).arrange
+    f(id, width)
 end
 
 func _contrib(t &: Eng, kid: int, minmode: bool): f64:
@@ -283,7 +334,7 @@ func _intrinsic(t &: Eng, id: int, minmode: bool, pw0: f64): f64:
     end
     bx := _box(t, id, pw)
     mut v := 0.0
-    if n.kids.Len() == 0:
+    if n.host or n.kids.Len() == 0:
         if n.has_measure:
             mut cw := -1.0
             if minmode:
@@ -545,7 +596,7 @@ end
 
 func _run(t &: Eng, id: int, kw: f64, kh: f64, minh: f64, maxh: f64, bx: Box, final: bool): Out:
     n := t.nodes.Ref(id)
-    if n.kids.Len() == 0:
+    if n.host or n.kids.Len() == 0:
         if n.has_measure:
             pbx := bx.pl + bx.pr
             pby := bx.pt + bx.pb
@@ -565,6 +616,9 @@ func _run(t &: Eng, id: int, kw: f64, kh: f64, minh: f64, maxh: f64, bx: Box, fi
                 }
             else:
                 s = _measure(t, id, cw, ch)
+            end
+            if final and n.host:
+                _arrange_inline(t, id, cw)
             end
             mut h := kh
             if h < 0.0:

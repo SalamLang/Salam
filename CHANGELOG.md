@@ -592,6 +592,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam translate` spells every style name and value the way the compiler reads it, in both directions: quoted words (`layout = "row"`), words in lists, functions such as `linear(...)`, and names shared with an element, such as `reverse` on a box and `reversed` on an ordered list.
 - The Android editor app keeps its toolbar and its symbol keys clear of the status bar, the navigation bar and the keyboard on Android 15 and newer, where they could not be tapped, and the navigation buttons are visible in the light theme.
 - The page preview of the Android and iOS editor apps works again (it called a command that no longer exists), and Run on a `page:` file opens the preview instead of waiting for a browser. The preview has a reload button, and on Android the messages and errors of the page. New files can start as a web page.
 - The web editor and the Android and iOS editor apps have twelve more web page examples, in English and in Persian: a counter, cards, a task list, a launch page, a price table, a dashboard, a profile card, a responsive test, a gallery, the weather, a music player and a sign up form.

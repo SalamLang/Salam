@@ -125,12 +125,15 @@ gen invalid_utf8 'func main:\n    x := 1\377\376\n    println x\303\nend\n'
 gen nul_byte 'func main:\n    x := 1\n\000    println x\nend\n'
 gen unclosed_triple_quote 'func main:\n    s := """never closed\n    println s\nend\n'
 gen unclosed_backtick 'func main:\n    s := `never closed\n    println s\nend\n'
+gen text_block_no_indent_at_end 'func main:\n    s := ```\nend\n        ```\nx'
 gen unclosed_paren 'func main:\n    println (1\n    x := 2\n    println x\nend\n\nfunc other():\n    ret 1\nend\n'
 gen unclosed_bracket 'func main:\n    v := [1, 2\n    println v\nend\n'
 gen missing_end 'func main:\n    if true:\n        println 1\nend\n'
 gen layout_stray_quote_decl 'page:\n    \342\200\235 n := 0\nend\n'
 gen layout_stray_quote_in_decl_name 'page:\n    x \342\200\235 := 0\nend\n'
 gen component_stray_quote_decl 'component Other:\n  \342\200\235  n := 0\n    p   paragraph:\n        id = "other"\n    end\nend\n\npage:\n    title = "x"\nend\n'
+back=$(for i in 1 2 3 4 5 6 7 8 9; do printf '    pub r%s: A\\n' "$i"; done)
+gen mutually_recursive_structs "struct A:\n    pub front: B\nend\nstruct B:\n${back}end\nstruct C:\n    pub b: B\nend\nfunc main:\nend\n"
 gen zero_of_recursive_struct 'struct P:\n    pub inner: P\nend\n\nstruct Box<V>:\n    pub x: int = 0\n    pub func zero(): V:\n        ret V {}\n    end\nend\n\nfunc main:\n    println (Box {} as Box<P>).zero()\nend\n'
 gen zero_of_recursive_generic_struct 'struct G<T>:\n    pub inner: G<T>\nend\n\nstruct Box<V>:\n    pub x: int = 0\n    pub func zero(): V:\n        ret V {}\n    end\nend\n\nfunc main:\n    println (Box {} as Box<G<int>>).zero()\nend\n'
 

@@ -112,7 +112,9 @@ marked red until the next run. The status line ends with the time of the last
 run in milliseconds, measured around the whole call into the compiler (it
 includes the worker round trip).
 
-The recent runs panel keeps the last 20 run times and draws one bar each,
+The recent runs panel is off by default: turn it on with **Settings → Recent
+runs** (remembered in the browser). While it is off, run times are not kept.
+The panel keeps the last 20 run times and draws one bar each,
 taller for slower, in reading order with the newest marked. Failed runs are
 red and striped. Pointing at a bar, tapping it or reaching it with the arrow
 keys shows its time; the minimum, average and maximum sit next to the latest

@@ -234,7 +234,7 @@ arm)
     run_case armfar armv7a-linux-gnueabihf 44 pie
     run_case thfar armv7a-linux-gnueabihf 46 pie
     shnum=0
-    if clang --target=armv7a-linux-gnueabihf -c t2a.s -o t2aso.o && ./link so t2a.so t2aso.o; then
+    if clang --target=armv7a-linux-gnueabihf -c t2a.s -o shared.o && ./link so t2a.so shared.o; then
         shnum=$(od -An -tu2 -j48 -N2 t2a.so | tr -d ' ')
     fi
     if [ "$shnum" -gt 0 ] && grep -q '\.dynamic' t2a.so && ! grep -q '\.symtab' t2a.so; then

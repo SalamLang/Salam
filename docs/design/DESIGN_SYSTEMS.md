@@ -97,8 +97,20 @@ subtree, set a custom property on the element with the `style` attribute
 
 Limits: the button group joins (`div[data-slot="button-group"]` rules) are not
 scoped, and a selector with two `:where()` parts is gated on its first part
-only. The native UI (`--ui=native`, Android, iOS) has no design system, so
-`design` and `theme` are accepted there and change nothing.
+only. 
+## Native UI
+
+Native windows, Android and iOS read the same `design`, `theme` and `palette`.
+The rules live in `std/gui/ui/partsheet.salam`: a short sheet with the looks of
+every part, matched by `std/gui/ui/design.salam` and written to follow the CSS
+of `std/layoutgen`. The behaviour of the parts (menus, tabs, dialogs, focus) is
+in `std/gui/ui/partevents.salam`. The colours come from `gui.palette`, which
+the web side uses too. When a part changes on one side, change the other.
+
+Not done natively yet: calendar, date picker, combo box, command palette,
+chart, toast, one-time code input, dragging a resizable panel and the slider
+with two thumbs. They show as plain boxes, and the toaster is hidden. A default
+design from `design.toml` is not seen either, so set `design` on the page.
 
 ## Fonts
 

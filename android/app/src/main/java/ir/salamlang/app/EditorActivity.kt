@@ -41,6 +41,7 @@ class EditorActivity :
     private val handler = Handler(Looper.getMainLooper())
     private var lang = "en"
     private var dirty = false
+    private var runWanted = false
     private var diagIndex = -1
     private var consoleHeight = 0
     private val jobs = HashMap<Int, (Int) -> Unit>()
@@ -359,17 +360,32 @@ class EditorActivity :
 
     private fun toggleRun() {
         if (run.isRunning) {
+            runWanted = false
             run.stop()
-        } else {
-            Analyzer.isPage(this, editor.text.toString()) { page ->
-                if (isFinishing || isDestroyed) {
-                    return@isPage
-                }
-                if (page) {
-                    previewPage()
-                } else {
-                    startJob(listOf("run", file.name, "--backend=vm"), file.parentFile ?: filesDir, true, null)
-                }
+        } else if (!runWanted) {
+            runWanted = true
+            startWantedRun()
+        }
+    }
+
+    // Asks the engine whether the text is a page or a program, then starts it.
+    // Stop, or another job, clears runWanted and so cancels the start. Text
+    // that changed in the meantime is looked at again.
+    private fun startWantedRun() {
+        val version = editor.version
+        Analyzer.isPage(this, editor.text.toString()) { page ->
+            if (isFinishing || isDestroyed || !runWanted) {
+                return@isPage
+            }
+            if (version != editor.version) {
+                startWantedRun()
+                return@isPage
+            }
+            runWanted = false
+            if (page) {
+                previewPage()
+            } else {
+                startJob(listOf("run", file.name, "--backend=vm"), file.parentFile ?: filesDir, true, null)
             }
         }
     }
@@ -384,6 +400,7 @@ class EditorActivity :
             toast(R.string.busy)
             return
         }
+        runWanted = false
         save()
         hideKeyboard()
         console.visibility = View.VISIBLE
@@ -433,6 +450,7 @@ class EditorActivity :
     }
 
     override fun onConsoleStop() {
+        runWanted = false
         run.stop()
     }
 
@@ -639,6 +657,10 @@ class EditorActivity :
     }
 
     private fun previewPage() {
+        if (run.isRunning) {
+            toast(R.string.busy)
+            return
+        }
         val out = File(Workspace.cache(this), "preview.html")
         out.delete()
         startJob(
@@ -658,9 +680,7 @@ class EditorActivity :
                 startActivity(Intent(this, PreviewActivity::class.java).putExtra(EXTRA_PATH, out.absolutePath))
             }
         }
-        if (run.isRunning) {
-            console.setStatus(getString(R.string.building_page), palette.textDim)
-        }
+        console.setStatus(getString(R.string.building_page), palette.textDim)
     }
 
     private fun openViewer(

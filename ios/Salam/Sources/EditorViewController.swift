@@ -13,6 +13,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
     private var preferredConsoleHeight: CGFloat = 260
     private var lang = "en"
     private var dirty = false
+    private var runWanted = false
     private var diagIndex = -1
     private var lastInserted = ""
     private var jobs = [Int: (Int32) -> Void]()
@@ -361,15 +362,30 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
 
     @objc private func toggleRun() {
         if Engine.shared.isRunning {
+            runWanted = false
             Engine.shared.stop()
-        } else {
-            Engine.shared.isPage(editor.textStorage.string) { [weak self] page in
-                guard let self = self else { return }
-                if page {
-                    self.previewPage()
-                } else {
-                    self.startJob(["run", self.file.lastPathComponent, "--backend=vm"], cwd: self.cwd, interactive: true, done: nil)
-                }
+        } else if !runWanted {
+            runWanted = true
+            startWantedRun()
+        }
+    }
+
+    // Asks the engine whether the text is a page or a program, then starts it.
+    // Stop, or another job, clears runWanted and so cancels the start. Text
+    // that changed in the meantime is looked at again.
+    private func startWantedRun() {
+        let version = editor.version
+        Engine.shared.isPage(editor.textStorage.string) { [weak self] page in
+            guard let self = self, self.runWanted else { return }
+            guard version == self.editor.version else {
+                self.startWantedRun()
+                return
+            }
+            self.runWanted = false
+            if page {
+                self.previewPage()
+            } else {
+                self.startJob(["run", self.file.lastPathComponent, "--backend=vm"], cwd: self.cwd, interactive: true, done: nil)
             }
         }
     }
@@ -379,6 +395,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
             toast(L("busy"))
             return
         }
+        runWanted = false
         saveNow()
         view.endEditing(true)
         console.isHidden = false
@@ -517,6 +534,10 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
     }
 
     private func previewPage() {
+        if Engine.shared.isRunning {
+            toast(L("busy"))
+            return
+        }
         let out = Workspace.cache.appendingPathComponent("preview.html")
         try? FileManager.default.removeItem(at: out)
         let args = ["build", file.lastPathComponent, "--platform=web", "--inline", "--log-level=warn", "--output=" + out.path]
@@ -525,9 +546,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
             self.console.isHidden = true
             self.navigationController?.pushViewController(PreviewViewController(html: html), animated: true)
         }
-        if Engine.shared.isRunning {
-            console.setStatus(L("building_page"), color: Palette.textDim)
-        }
+        console.setStatus(L("building_page"), color: Palette.textDim)
     }
 
     private func openViewer(_ url: URL, title: String) {

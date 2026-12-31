@@ -112,7 +112,9 @@ marked red until the next run. The status line ends with the time of the last
 run in milliseconds, measured around the whole call into the compiler (it
 includes the worker round trip).
 
-The recent runs panel keeps the last 20 run times and draws one bar each,
+The recent runs panel is off by default: turn it on with **Settings → Recent
+runs** (remembered in the browser). While it is off, run times are not kept.
+The panel keeps the last 20 run times and draws one bar each,
 taller for slower, in reading order with the newest marked. Failed runs are
 red and striped. Pointing at a bar, tapping it or reaching it with the arrow
 keys shows its time; the minimum, average and maximum sit next to the latest
@@ -184,7 +186,7 @@ A link can load a program into the editor and run it. The program travels in
 the fragment of the address, so it never reaches a server:
 
 ```
-https://editor.salamlang.ir/#code=<base64url of the UTF-8 source>&lang=fa&mode=app
+https://editor.salamlang.ir/#code=<base64url of the UTF-8 source>&lang=fa&mode=code
 ```
 
 | Key    | Value                                                                                                                                        |
@@ -200,6 +202,11 @@ and keeps the current program. If the editor is already open, following another
 link replaces the program in the same way. The site puts a "Try it" button
 on every code block that is a whole program or page; The decoder is `snippet.salam`, and `tests/*/features/editor_snippet_hash.salam`
 and `tools/js/test-editor-page.js` cover it.
+
+The address also carries the language and the mode, as in
+`https://editor.salamlang.ir/?lang=fa&mode=layout` (`mode=code` for console
+programs, `mode=layout` for pages and graphic apps). Switching either one
+updates it, and opening such a link starts the editor that way.
 
 The **Share** button above the editor makes such a link from the current program, language and mode, copies it and shows it in the address bar until the code is edited (`snippet.Pack`, `snippet.Encode`, `snippet.Link`). The code is stored compressed (`#z=`) when that is shorter than plain base64url (`#code=`); both forms open. A program whose link would be longer than 32768 characters is not shared and the button says so; a fragment longer than 200000 characters in an opened link is ignored. `tools/js/test-editor-share.js` runs the button and the link in a browser.
 

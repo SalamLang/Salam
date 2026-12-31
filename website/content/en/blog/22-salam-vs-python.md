@@ -189,7 +189,7 @@ For parallel CPU work, CPython's default build has a global interpreter lock, so
 
 ## Workflow: scripts, REPLs and notebooks {#workflow}
 
-Python's edit-and-run loop is immediate, and notebooks make exploratory work interactive. Salam keeps part of that feel. `salam run file.salam` compiles and runs in one step without leaving files behind, `salam run --backend=vm` runs a program with the built-in interpreter when no C toolchain is available, and `salam cli` starts a REPL. The [online editor](https://editor.salamlang.ir) runs programs in a browser tab. There is no notebook environment comparable to Jupyter, and compiling adds a short delay before each run. The article [salam run vs salam build](/blog/salam-run-vs-salam-build/) explains the options.
+Python's edit-and-run loop is immediate, and notebooks make exploratory work interactive. Salam keeps part of that feel. `salam run file.salam` compiles and runs in one step without leaving files behind, `salam run --backend=vm` runs a program with the built-in interpreter when no C toolchain is available, and `salam cli` starts a REPL. The [online editor](https://editor.salamlang.ir/?lang=en) runs programs in a browser tab. There is no notebook environment comparable to Jupyter, and compiling adds a short delay before each run. The article [salam run vs salam build](/blog/salam-run-vs-salam-build/) explains the options.
 
 At the other end, deployment favors Salam: `salam build` produces one native executable that needs no interpreter, no virtual environment and no dependency installation on the target machine.
 

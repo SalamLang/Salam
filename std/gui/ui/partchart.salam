@@ -1,0 +1,842 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import gui.color
+import gui.paint
+import gui.typeset
+
+const _CH_TOP := 12.0
+const _CH_SIDE := 12.0
+const _CH_FOOT := 30.0
+const _CH_BANDS := 32
+const _CH_STEPS := 12
+
+mut _ch_uid := -1
+mut _ch_x := 0.0
+mut _ch_y := 0.0
+
+struct _Dot:
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+end
+
+struct _Plot:
+    pub node: int = -1
+    pub root: int = -1
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub kind: str = "bar"
+    pub stacked: bool = false
+    pub count: int = 0
+    pub top: f64 = 1.0
+    pub hover: int = -1
+end
+
+func _chart_kind(root: int): str:
+    kind := _attr(_e.dom, root, "data-type")
+    ret kind.Len() > 0 ? kind : "bar"
+end
+
+func _chart_round(root: int): bool:
+    kind := _chart_kind(root)
+    ret kind == "pie" or kind == "donut"
+end
+
+func _chart_series(root: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    _gather_kind(root, "chart series", "", out)
+    ret out
+end
+
+func _chart_points(series: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    _gather_kind(series, "chart point", "", out)
+    ret out
+end
+
+func _chart_items(root: int): Vector<int>:
+    mut series := _chart_series(root)
+    if not _chart_round(root):
+        ret series
+    end
+    mut out := Vector {} as Vector<int>
+    if series.Len() > 0:
+        out = _chart_points(series[0])
+    end
+    series.Free()
+    ret out
+end
+
+func _chart_name(item: int, at: int): str:
+    own := _attr(_e.dom, item, "data-label")
+    if own.Len() > 0 or _e.dom.nodes[item].kind == "chart point":
+        ret own
+    end
+    n := _local_digits(str.FromInt(at + 1))
+    r := (_fa_page() ? "سری " : "Series ") + n
+    _sfree(n)
+    ret _intern(r)
+end
+
+func _chart_plain(node: int, name: str): paint.Color:
+    if _designed(node):
+        ret _look_color(node, name, 1.0)
+    end
+    base := _e.us[node].color
+    switch name:
+        "chart-1": ret paint.Color { r = 231, g = 111, b = 81, a = 255 } end
+        "chart-2": ret paint.Color { r = 42, g = 157, b = 143, a = 255 } end
+        "chart-3": ret paint.Color { r = 69, g = 123, b = 157, a = 255 } end
+        "chart-4": ret paint.Color { r = 233, g = 196, b = 106, a = 255 } end
+        "chart-5": ret paint.Color { r = 244, g = 162, b = 97, a = 255 } end
+        "background": ret _e.dark ? _grey(24) : _grey(255) end
+        "border": ret _calpha(base, 0.2) end
+        "muted": ret _calpha(base, 0.1) end
+        "muted-foreground": ret _calpha(base, 0.65) end
+        else: ret base end
+    end
+    ret base
+end
+
+func _chart_color(node: int, item: int, at: int): paint.Color:
+    own := _attr(_e.dom, item, "data-color")
+    if own.StartsWith("var(--") and own.EndsWith(")"):
+        name := own.Substr(6, own.Len() - 7)
+        c := _chart_plain(node, name)
+        _sfree(name)
+        ret c
+    end
+    mut c := color.Color {}
+    if own.Len() > 0 and color.Parse(own, c):
+        ret _ucol(c, _e.us[node].color)
+    end
+    n := str.FromInt(at % 5 + 1)
+    name := "chart-" + n
+    r := _chart_plain(node, name)
+    _sfree(n)
+    _sfree(name)
+    ret r
+end
+
+func _chart_value(point: int): f64:
+    ret _attr_f(point, "data-value", 0.0)
+end
+
+func _chart_number(v: f64): str:
+    whole := math.Floor(math.Abs(v)) as i64
+    plain := str.FromInt(whole)
+    mut b := str.NewBuilder()
+    if v < 0.0:
+        str.BufAppend(b, "-")
+    end
+    p := (plain as void*) as u8*
+    n := plain.Len()
+    repeat n in i:
+        if i > 0 and (n - i) % 3 == 0:
+            str.BufAppend(b, _fa_page() ? "٬" : ",")
+        end
+        str.BufAppendChar(b, _hb(p, i))
+    end
+    _sfree(plain)
+    part := math.Round((math.Abs(v) - (whole as f64)) * 1000.0) as int
+    if part > 0 and part < 1000:
+        mut digits := str.FromInt(part + 1000)
+        until digits.EndsWith("0"):
+            shorter := digits.Substr(0, digits.Len() - 1)
+            _sfree(digits)
+            digits = shorter
+        end
+        tail := digits.Substr(1, digits.Len() - 1)
+        str.BufAppend(b, _fa_page() ? "٫" : ".")
+        str.BufAppend(b, tail)
+        _sfree(tail)
+        _sfree(digits)
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret _local_digits(r)
+end
+
+func _chart_nice(x: f64): f64:
+    if x <= 0.0:
+        ret 1.0
+    end
+    mut unit := 1.0
+    until unit * 10.0 <= x:
+        unit *= 10.0
+    end
+    until unit > x:
+        unit /= 10.0
+    end
+    share := x / unit
+    if share <= 1.0:
+        ret unit
+    end
+    if share <= 2.0:
+        ret 2.0 * unit
+    end
+    if share <= 2.5:
+        ret 2.5 * unit
+    end
+    ret share <= 5.0 ? 5.0 * unit : 10.0 * unit
+end
+
+func _chart_text(
+    cv &: paint.Canvas,
+    p: _Plot,
+    text: str,
+    x: f64,
+    base: f64,
+    way: int,
+    size: f64,
+    weight: int,
+    c: paint.Color
+): f64:
+    mut spans := Vector {} as Vector<typeset.TextSpan>
+    mut span := _span_for(p.node, text)
+    span.size = size
+    span.weight = weight
+    span.line_height = size * 1.3333
+    spans.Push(span)
+    mut para := typeset.NewParagraph(_fc, spans, typeset.ParagraphStyle {})
+    mut l := typeset.LayoutParagraph(para, _fc, 0.0)
+    w := l.width
+    line := l.lines.Len() > 0 ? l.lines[0].baseline : 0.0
+    if way > -2:
+        _draw_layout(
+            cv, l, way == 0 ? x - w / 2.0 : (way > 0 ? x - w : x), base - line, c
+        )
+    end
+    typeset.FreeLayout(l)
+    typeset.FreeParagraph(para)
+    spans.Free()
+    ret w
+end
+
+func _chart_plot(node: int): _Plot:
+    root := _up_kind(node, "chart")
+    b := _content_box(node)
+    mut p := _Plot {
+        node = node,
+        root = root,
+        x = b.x,
+        y = b.y,
+        w = b.w,
+        h = b.h
+    }
+    p.kind = _chart_kind(root)
+    p.stacked = _flag(
+        root, "data-stacked"
+    ) and (p.kind == "bar" or p.kind == "area" or p.kind == "line")
+    if _chart_round(root):
+        ret p
+    end
+    mut series := _chart_series(root)
+    mut sums := Vector {} as Vector<f64>
+    mut most := 0.0
+    each s in series:
+        mut points := _chart_points(s)
+        repeat points.Len() in i:
+            v := _chart_value(points[i])
+            if i >= sums.Len():
+                sums.Push(0.0)
+            end
+            sums[i] += v
+            most = math.Max(most, p.stacked ? sums[i] : v)
+        end
+        points.Free()
+    end
+    p.count = sums.Len()
+    p.top = _chart_nice(most)
+    if _ch_uid >= 0 and _ch_uid == _e.ctl[node].uid and p.count > 0:
+        at := math.Floor((_ch_x - p.x - _CH_SIDE) / _chart_band(p)) as int
+        p.hover = _ch_x >= p.x + _CH_SIDE and at < p.count ? at : -1
+    end
+    sums.Free()
+    series.Free()
+    ret p
+end
+
+func _chart_band(p: _Plot): f64:
+    ret math.Max(1.0, p.w - _CH_SIDE * 2.0) / math.Max(1.0, p.count as f64)
+end
+
+func _chart_cx(p: _Plot, i: int): f64:
+    ret p.x + _CH_SIDE + _chart_band(p) * ((i as f64) + 0.5)
+end
+
+func _chart_cy(p: _Plot, v: f64): f64:
+    tall := math.Max(1.0, p.h - _CH_TOP - _CH_FOOT)
+    ret p.y + _CH_TOP + tall * (1.0 - v / p.top)
+end
+
+func _chart_line(cv &: paint.Canvas, dots: Vector<_Dot>, wide: f64, dash: f64, c: paint.Color):
+    sc := _e.scale
+    mut path := paint.NewPath()
+    repeat dots.Len() in i:
+        if i == 0:
+            path.MoveTo(dots[i].x * sc, dots[i].y * sc)
+        else:
+            path.LineTo(dots[i].x * sc, dots[i].y * sc)
+        end
+    end
+    pen := paint.Stroke {
+        width = wide * sc,
+        cap = dash > 0.0 ? paint.LineCap.Butt : paint.LineCap.Round,
+        join = paint.LineJoin.Round,
+        dash = dash * sc,
+        gap = dash * sc
+    }
+    _px_stroke_path(cv, path, pen, c)
+    path.Free()
+end
+
+func _chart_shape(cv &: paint.Canvas, dots: Vector<_Dot>, c: paint.Color):
+    sc := _e.scale
+    mut path := paint.NewPath()
+    repeat dots.Len() in i:
+        if i == 0:
+            path.MoveTo(dots[i].x * sc, dots[i].y * sc)
+        else:
+            path.LineTo(dots[i].x * sc, dots[i].y * sc)
+        end
+    end
+    path.Close()
+    _px_fill_path(cv, path, paint.FillRule.NonZero, c)
+    path.Free()
+end
+
+func _chart_curve(raw: Vector<_Dot>): Vector<_Dot>:
+    mut out := Vector {} as Vector<_Dot>
+    n := raw.Len()
+    if n > 0:
+        out.Push(raw[0])
+    end
+    repeat math.MaxI(0, n - 1) in i:
+        a := raw[math.MaxI(0, i - 1)]
+        b := raw[i]
+        c := raw[i + 1]
+        d := raw[math.MinI(n - 1, i + 2)]
+        repeat _CH_STEPS in q:
+            t := ((q + 1) as f64) / (_CH_STEPS as f64)
+            u := 1.0 - t
+            k0 := u * u * u
+            k1 := 3.0 * u * u * t
+            k2 := 3.0 * u * t * t
+            k3 := t * t * t
+            out.Push(_Dot {
+                x = k0 * b.x + k1 * (b.x + (c.x - a.x) / 6.0) + k2 * (c.x - (d.x - b.x) / 6.0) +
+                    k3 * c.x,
+                y = k0 * b.y + k1 * (b.y + (c.y - a.y) / 6.0) + k2 * (c.y - (d.y - b.y) / 6.0) +
+                    k3 * c.y
+            })
+        end
+    end
+    ret out
+end
+
+func _chart_area(cv &: paint.Canvas, top: Vector<_Dot>, low: Vector<_Dot>, c: paint.Color):
+    if top.Len() < 2 or low.Len() != top.Len():
+        ret
+    end
+    mut from := top[0].y
+    mut till := low[0].y
+    repeat top.Len() in i:
+        from = math.Min(from, math.Min(top[i].y, low[i].y))
+        till = math.Max(till, math.Max(top[i].y, low[i].y))
+    end
+    tall := till - from
+    if tall <= 0.0:
+        ret
+    end
+    sc := _e.scale
+    mut edge := from
+    repeat _CH_BANDS in q:
+        share := ((q + 1) as f64) / (_CH_BANDS as f64)
+        next := q == _CH_BANDS - 1 ? till : math.Round((from + tall * share) * sc) / sc
+        if next <= edge:
+            continue
+        end
+        mut dots := Vector {} as Vector<_Dot>
+        repeat top.Len() in i:
+            dots.Push(_Dot { x = top[i].x, y = math.Max(edge, math.Min(next, top[i].y)) })
+        end
+        repeat low.Len() in j:
+            d := low[low.Len() - 1 - j]
+            dots.Push(_Dot { x = d.x, y = math.Max(edge, math.Min(next, d.y)) })
+        end
+        at := math.Max(0.0, math.Min(1.0, ((edge + next) / 2.0 - from) / tall / 0.9 - 0.0555))
+        _chart_shape(cv, dots, _calpha(c, 0.8 - 0.7 * at))
+        dots.Free()
+        edge = next
+    end
+end
+
+func _chart_grid(cv &: paint.Canvas, p: _Plot):
+    if _attr(_e.dom, p.root, "data-grid") == "false":
+        ret
+    end
+    c := _chart_plain(p.node, "border")
+    repeat 5 in g:
+        y := _chart_cy(p, p.top * (g as f64) / 4.0)
+        mut dots := Vector {} as Vector<_Dot>
+        dots.Push(_Dot { x = p.x + _CH_SIDE, y = y })
+        dots.Push(_Dot { x = p.x + p.w - _CH_SIDE, y = y })
+        _chart_line(cv, dots, 1.0, g > 0 ? 3.0 : 0.0, g > 0 ? _calpha(c, 0.8) : c)
+        dots.Free()
+    end
+end
+
+func _chart_bars(
+    cv &: paint.Canvas, p: _Plot, points: Vector<int>, at: int, all: int, base &: Vector<f64>
+):
+    band := _chart_band(p)
+    many := all as f64
+    group := p.stacked ? math.Min(48.0, band * 0.6) : math.Min(36.0 * many, band * 0.8)
+    wide := p.stacked ? group : (group - (many - 1.0) * 4.0) / many
+    foot := _chart_cy(p, 0.0)
+    series := _e.dom.nodes[points[0]].parent
+    repeat points.Len() in i:
+        v := _chart_value(points[i])
+        left := _chart_cx(p, i) - group / 2.0 + (p.stacked ? 0.0 : (at as f64) * (wide + 4.0))
+        y := _chart_cy(p, base[i] + v)
+        tall := foot - _chart_cy(p, v)
+        own := _attr(_e.dom, points[i], "data-color").Len() > 0
+        c := _chart_color(p.node, own ? points[i] : series, at)
+        if tall > 0.0 and wide > 0.0:
+            r := math.Min(4.0, math.Min(wide, tall) / 2.0) * _e.scale
+            _px_fill_rounded_rect(cv, _rect(left, y, wide, tall), paint.Uniform(r), c)
+        end
+        if p.stacked:
+            base[i] += v
+        end
+    end
+end
+
+func _chart_flow(
+    cv &: paint.Canvas, p: _Plot, points: Vector<int>, c: paint.Color, base &: Vector<f64>
+):
+    mut top := Vector {} as Vector<_Dot>
+    mut low := Vector {} as Vector<_Dot>
+    repeat points.Len() in i:
+        v := _chart_value(points[i])
+        top.Push(_Dot { x = _chart_cx(p, i), y = _chart_cy(p, base[i] + v) })
+        low.Push(_Dot { x = _chart_cx(p, i), y = _chart_cy(p, base[i]) })
+        if p.stacked:
+            base[i] += v
+        end
+    end
+    mut line := _chart_curve(top)
+    if p.kind == "area":
+        mut under := _chart_curve(low)
+        _chart_area(cv, line, under, c)
+        under.Free()
+    end
+    _chart_line(cv, line, 2.0, 0.0, c)
+    if p.kind == "line":
+        sc := _e.scale
+        each d in top:
+            mut path := paint.NewPath()
+            path.AddEllipse(d.x * sc, d.y * sc, 4.0 * sc, 4.0 * sc)
+            _px_fill_path(cv, path, paint.FillRule.NonZero, c)
+            path.Free()
+        end
+    end
+    line.Free()
+    top.Free()
+    low.Free()
+end
+
+func _chart_labels(p: _Plot): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    repeat p.count:
+        out.Push("")
+    end
+    mut series := _chart_series(p.root)
+    each s in series:
+        mut points := _chart_points(s)
+        repeat points.Len() in i:
+            if out[i].Len() == 0:
+                out[i] = _attr(_e.dom, points[i], "data-label")
+            end
+        end
+        points.Free()
+    end
+    series.Free()
+    ret out
+end
+
+func _chart_cartesian(cv &: paint.Canvas, p: _Plot):
+    if p.count == 0:
+        ret
+    end
+    _chart_grid(cv, p)
+    if p.hover >= 0 and p.kind == "bar":
+        band := _chart_band(p)
+        _px_fill_rounded_rect(
+            cv,
+            _rect(
+                _chart_cx(p, p.hover) - band / 2.0, p.y + _CH_TOP, band, p.h - _CH_TOP - _CH_FOOT
+            ),
+            paint.Uniform(4.0 * _e.scale),
+            _calpha(_chart_plain(p.node, "muted"), 0.5)
+        )
+    end
+    mut base := Vector {} as Vector<f64>
+    repeat p.count:
+        base.Push(0.0)
+    end
+    mut series := _chart_series(p.root)
+    repeat series.Len() in at:
+        mut points := _chart_points(series[at])
+        if points.Len() > 0:
+            if p.kind == "bar":
+                _chart_bars(cv, p, points, at, series.Len(), base)
+            else:
+                _chart_flow(cv, p, points, _chart_color(p.node, series[at], at), base)
+            end
+        end
+        points.Free()
+    end
+    base.Free()
+    mut names := _chart_labels(p)
+    skip := math.MaxI(1, math.Ceil(44.0 / _chart_band(p)) as int)
+    repeat names.Len() in i:
+        if i % skip == 0 and names[i].Len() > 0:
+            _w := _chart_text(
+                cv,
+                p,
+                names[i],
+                _chart_cx(p, i),
+                p.y + p.h - 9.0,
+                0,
+                12.0,
+                400,
+                _chart_plain(p.node, "muted-foreground")
+            )
+        end
+    end
+    if p.hover >= 0:
+        mut rows := Vector {} as Vector<int>
+        repeat series.Len() in at:
+            mut points := _chart_points(series[at])
+            rows.Push(p.hover < points.Len() ? points[p.hover] : -1)
+            points.Free()
+        end
+        _chart_tip(cv, p, names[p.hover], series, rows, "")
+        rows.Free()
+    end
+    names.Free()
+    series.Free()
+end
+
+func _chart_pie(cv &: paint.Canvas, p: _Plot):
+    mut points := _chart_items(p.root)
+    defer points.Free()
+    mut total := 0.0
+    each q in points:
+        total += math.Max(0.0, _chart_value(q))
+    end
+    cx := p.x + p.w / 2.0
+    cy := p.y + p.h / 2.0
+    far := math.Max(1.0, math.Min(p.w, p.h) / 2.0 - 8.0)
+    near := p.kind == "donut" ? far * 0.6 : 0.0
+    hot := _ch_uid >= 0 and _ch_uid == _e.ctl[p.node].uid
+    mut spot := hot ? math.Atan2(_ch_y - cy, _ch_x - cx) + math.PI / 2.0 : -1.0
+    if hot and spot < 0.0:
+        spot += math.PI * 2.0
+    end
+    away := math.Sqrt((_ch_x - cx) * (_ch_x - cx) + (_ch_y - cy) * (_ch_y - cy))
+    mut from := 0.0
+    mut over := -1
+    repeat points.Len() in i:
+        v := math.Max(0.0, _chart_value(points[i]))
+        turn := total > 0.0 ? v / total * math.PI * 2.0 : 0.0
+        if turn <= 0.0:
+            continue
+        end
+        mut dx := 0.0
+        mut dy := 0.0
+        if hot and away <= far and away >= near and spot >= from and spot < from + turn:
+            over = i
+            mid := from + turn / 2.0 - math.PI / 2.0
+            dx = math.Cos(mid) * 4.0
+            dy = math.Sin(mid) * 4.0
+        end
+        steps := math.MaxI(2, math.Ceil(turn / 0.03) as int)
+        mut dots := Vector {} as Vector<_Dot>
+        repeat steps + 1 in q:
+            a := from + turn * (q as f64) / (steps as f64) - math.PI / 2.0
+            dots.Push(_Dot { x = cx + dx + math.Cos(a) * far, y = cy + dy + math.Sin(a) * far })
+        end
+        if near > 0.0:
+            repeat steps + 1 in q:
+                a := from + turn * ((steps - q) as f64) / (steps as f64) - math.PI / 2.0
+                dots.Push(
+                    _Dot { x = cx + dx + math.Cos(a) * near, y = cy + dy + math.Sin(a) * near }
+                )
+            end
+        else:
+            dots.Push(_Dot { x = cx + dx, y = cy + dy })
+        end
+        _chart_shape(cv, dots, _chart_color(p.node, points[i], i))
+        dots.Push(dots[0])
+        _chart_line(cv, dots, 2.0, 0.0, _chart_plain(p.node, "background"))
+        dots.Free()
+        from += turn
+    end
+    if p.kind == "donut":
+        note := _attr(_e.dom, p.root, "data-center")
+        sum := _chart_number(total)
+        _w := _chart_text(
+            cv,
+            p,
+            sum,
+            cx,
+            note.Len() > 0 ? cy - 2.0 : cy + 10.0,
+            0,
+            28.0,
+            700,
+            _chart_plain(p.node, "foreground")
+        )
+        _sfree(sum)
+        if note.Len() > 0:
+            _n := _chart_text(
+                cv, p, note, cx, cy + 20.0, 0, 12.0, 400, _chart_plain(p.node, "muted-foreground")
+            )
+        end
+    end
+    if over >= 0:
+        mut one := Vector {} as Vector<int>
+        one.Push(points[over])
+        part := _chart_number(
+            math.Round(_chart_value(points[over]) / total * 1000.0) / 10.0
+        )
+        share := part + (_fa_page() ? "٪" : "%")
+        _sfree(part)
+        _chart_tip(cv, p, "", one, one, share)
+        _sfree(share)
+        one.Free()
+    end
+end
+
+func _chart_tip(
+    cv &: paint.Canvas, p: _Plot, title: str, heads: Vector<int>, rows: Vector<int>, foot: str
+):
+    mut wide := 128.0 - 22.0
+    mut lines := title.Len() > 0 ? 1 : 0
+    wide = math.Max(wide, _chart_text(cv, p, title, 0.0, 0.0, -2, 12.0, 500, _e.us[p.node].color))
+    repeat rows.Len() in i:
+        if rows[i] < 0:
+            continue
+        end
+        lines++
+        value := _chart_number(_chart_value(rows[i]))
+        name := _chart_name(heads[i], i)
+        a := _chart_text(cv, p, name, 0.0, 0.0, -2, 12.0, 400, _e.us[p.node].color)
+        b := _chart_text(cv, p, value, 0.0, 0.0, -2, 12.0, 500, _e.us[p.node].color)
+        wide = math.Max(wide, a + b + 24.0)
+        _sfree(value)
+    end
+    lines += foot.Len() > 0 ? 1 : 0
+    w := wide + 22.0
+    h := (lines as f64) * 22.0 - 6.0 + 14.0
+    mut left := _ch_x + 14.0
+    if left + w > p.x + p.w:
+        left = _ch_x - w - 14.0
+    end
+    left = math.Max(p.x, left)
+    mut top := _ch_y - h - 8.0
+    if top < p.y:
+        top = math.Min(_ch_y + 14.0, p.y + p.h - h)
+    end
+    top = math.Max(p.y, top)
+    round := paint.Uniform(8.0 * _e.scale)
+    _px_fill_rounded_rect(cv, _rect(left, top, w, h), round, _chart_plain(p.node, "border"))
+    _px_fill_rounded_rect(
+        cv,
+        _rect(left + 1.0, top + 1.0, w - 2.0, h - 2.0),
+        paint.Uniform(7.0 * _e.scale),
+        _chart_plain(p.node, "background")
+    )
+    ink := _chart_plain(p.node, "foreground")
+    soft := _chart_plain(p.node, "muted-foreground")
+    mut y := top + 7.0
+    if title.Len() > 0:
+        _w := _chart_text(cv, p, title, left + 11.0, y + 12.0, -1, 12.0, 500, ink)
+        y += 22.0
+    end
+    round_one := _chart_round(p.root)
+    repeat rows.Len() in i:
+        if rows[i] < 0:
+            continue
+        end
+        mut at := i
+        if round_one:
+            at = _chart_at(p.root, rows[i])
+        end
+        _px_fill_rounded_rect(
+            cv,
+            _rect(left + 11.0, y + 4.0, 8.0, 8.0),
+            paint.Uniform(2.0 * _e.scale),
+            _chart_color(p.node, heads[i], at)
+        )
+        value := _chart_number(_chart_value(rows[i]))
+        _a := _chart_text(
+            cv, p, _chart_name(heads[i], i), left + 27.0, y + 12.0, -1, 12.0, 400, soft
+        )
+        _b := _chart_text(cv, p, value, left + w - 11.0, y + 12.0, 1, 12.0, 500, ink)
+        _sfree(value)
+        y += 22.0
+    end
+    if foot.Len() > 0:
+        _w := _chart_text(cv, p, foot, left + 11.0, y + 12.0, -1, 12.0, 400, soft)
+    end
+end
+
+func _chart_at(root: int, item: int): int:
+    mut items := _chart_items(root)
+    defer items.Free()
+    repeat items.Len() in i:
+        if items[i] == item:
+            ret i
+        end
+    end
+    ret 0
+end
+
+func _chart_item(holder: int): int:
+    root := _up_kind(holder, "chart")
+    if root < 0:
+        ret -1
+    end
+    mut items := _chart_items(root)
+    defer items.Free()
+    at := _attr_f(holder, "data-cell", 0.0) as int
+    ret at < items.Len() ? items[at] : -1
+end
+
+func _paint_chart(cv &: paint.Canvas, node: int):
+    if _e.dom.nodes[node].kind == "chart dot":
+        item := _chart_item(node)
+        if item >= 0:
+            b := _e.boxes[node]
+            _px_fill_rounded_rect(
+                cv,
+                _rect(b.x, b.y, b.w, b.h),
+                paint.Uniform(2.0 * _e.scale),
+                _chart_color(node, item, _attr_f(node, "data-cell", 0.0) as int)
+            )
+        end
+        ret
+    end
+    p := _chart_plot(node)
+    if p.w <= 0.0 or p.h <= 0.0:
+        ret
+    end
+    if _chart_round(p.root):
+        _chart_pie(cv, p)
+    else:
+        _chart_cartesian(cv, p)
+    end
+end
+
+func _chart_text_of(holder: int): str:
+    item := _chart_item(holder)
+    ret item < 0 ? "" : _chart_name(item, _attr_f(holder, "data-cell", 0.0) as int)
+end
+
+func _chart_key(node: int, h0: i64): i64:
+    root := _up_kind(node, "chart")
+    if root < 0:
+        ret h0
+    end
+    mut h := h0
+    mut parts := _chart_series(root)
+    parts.Push(root)
+    _gather_kind(root, "chart point", "", parts)
+    each k in parts:
+        cur_node := _e.dom.nodes[k]
+        repeat cur_node.names.Len() in i:
+            h = _hstr(_hstr(h, cur_node.names[i]), cur_node.values[i])
+        end
+    end
+    parts.Free()
+    if _ch_uid >= 0 and _ch_uid == _e.ctl[node].uid:
+        h = _hf(_hf(h, _ch_x), _ch_y)
+    end
+    ret h
+end
+
+func _chart_move(t: int, x: f64, y: f64):
+    plot := t >= 0 ? _up_kind(t, "chart plot") : -1
+    if plot < 0 and _ch_uid < 0:
+        ret
+    end
+    old := _uid_node(_ch_uid)
+    if old >= 0 and old != plot:
+        _damage_node(old)
+    end
+    _ch_uid = plot >= 0 ? _e.ctl[plot].uid : -1
+    _ch_x = x
+    _ch_y = y
+    if plot >= 0:
+        _damage_node(plot)
+    end
+end
+
+func _chart_begin(d &: _Dom, node: int):
+    _ := _synth(d, node, "chart plot", "")
+    _ := _synth(d, node, "chart legend", "")
+end
+
+func _chart_end(d &: _Dom, node: int):
+    plot := _has_kid(d, node, "chart plot")
+    label := _attr(d, node, "data-label")
+    _set_attr(d, plot, "aria-label", label.Len() > 0 ? label : _part_word(d, "نمودار", "Chart"))
+    if not _has_attr(d, node, "data-legend") or _attr(d, node, "data-legend") == "false":
+        ret
+    end
+    kind := _attr(d, node, "data-type")
+    slices := kind == "pie" or kind == "donut"
+    legend := _has_kid(d, node, "chart legend")
+    mut n := 0
+    each k in d.nodes[node].kids:
+        if d.nodes[k].kind != "chart series":
+            continue
+        end
+        if not slices:
+            n++
+        else n == 0:
+            each q in d.nodes[k].kids:
+                n += d.nodes[q].kind == "chart point" ? 1 : 0
+            end
+        end
+    end
+    repeat n in i:
+        at := str.FromInt(i)
+        item := _synth(d, legend, "chart legend item", "")
+        dot := _synth(d, item, "chart dot", "")
+        _set_attr(d, dot, "data-cell", at)
+        name := _synth(d, item, "chart name", "")
+        _set_attr(d, name, "data-cell", at)
+        _ := _new_node(d, "#text", name)
+        _sfree(at)
+    end
+end

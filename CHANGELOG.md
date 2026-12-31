@@ -593,6 +593,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The size of an image, a video or an SVG written as plain numbers (`width = 40`, `height = 30`) works on web pages. The page reset cancelled it, so the image filled the width of its container.
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
 - Native range inputs can be dragged by touch, and in a right to left page they follow the pointer and the arrow keys in the right direction.
 - `salam translate` spells every style name and value the way the compiler reads it, in both directions: quoted words (`layout = "row"`), words in lists, functions such as `linear(...)`, and names shared with an element, such as `reverse` on a box and `reversed` on an ordered list.

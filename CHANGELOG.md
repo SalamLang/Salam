@@ -9,6 +9,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - Native pages lay out inline boxes as browsers do: padding, border, margin, radius and shadow of a `span`, `link`, `code` and other inline elements take room in the line and wrap with the text, also in right to left and mixed text, and buttons, inputs, select boxes, images, badges and boxes sit in the line on its baseline. A given `line height` is no longer stretched by a fallback font, and `letter spacing` keeps Persian and Arabic letters joined. In `gui.typeset`, `NewInlineParagraph` builds such a paragraph from `InlineBox` and `InlineObject`, and in `gui.flow` a line can hold its children with `SetInline`. Checked headless on Linux against Chrome.
+- Italic text in native windows, on Android and on iOS is slanted when the font has no italic face, also for Persian and Arabic and in exported PDF pages. A real italic face still comes first. There is no artificial bold: a missing bold face is still drawn with the face at hand. Looked at next to Chrome on Linux; not looked at on Windows, macOS or a phone.
+- Native windows draw colour emoji: skin tones, flags, keycaps and joined families are one glyph and one caret step, and the `fe0e` and `fe0f` marks choose text or colour. Read are the CBDT, sbix and COLR version 0 tables; COLR version 1 (gradients) and the `emjc` pictures of iOS are not. With the Apple font, flags, skin tones and families stay in separate parts. In PDF pages emoji with bitmaps are pictures, so they cannot be selected. Checked with Noto Color Emoji on Linux and with small test fonts; not with the Windows, Apple or Android system fonts.
 - Design systems work in native windows, on Android and on iOS: `design = "shadcn"` with `theme` and `palette` styles cards, badges, alerts, tables, tabs, accordions, switches, the sidebar and the other parts as on the web, and menus, select boxes, popovers, tooltips, dialogs and sheets open, close and answer the keyboard. The parts also work with no design. The new `gui.palette` package holds the colours for both sides. Not done yet natively: calendar, date picker, combo box, command palette, chart, toast, one-time code input, resizable panels and the slider with two thumbs. Checked headless on Linux against Chrome, not on a phone.
 - The page scrollbar of a native desktop window has its own column, so it no longer covers the page edge. On touch devices it still floats over the page and takes no room.
 - `speech.Synthesize` writes WAV files on a macOS with no speech engine installed, through the built-in `say`. It ignores the pitch and the volume, and returns false when no voice fits the language. Part of #5669.
@@ -591,6 +593,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam translate` translates window values in the conditions of a page (`page.width`, `page.reduced motion`, `dark`, `screen height`) in both directions. It left them in the source language or spelled them out letter by letter.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
 - `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
@@ -1042,6 +1045,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Values of the window and the router follow the language of the file, like every other name in a page: `اگر صفحه.width` in a Persian page, and `if page.عرض` in an English one, are now `E302` with the right spelling in the message. They were accepted before.
 - A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).
 - The Persian name of the state field of `tensor.Rng` is now `حالت` instead of `حالت داخلی`, because the type is an alias of `rand.Rng` (#6982). Persian code that reads or sets that field must use the new name.

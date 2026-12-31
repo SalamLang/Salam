@@ -619,6 +619,46 @@ server.listen(0, "127.0.0.1", async () => {
   }
 
   for (const lang of ["en", "fa"]) {
+    const prefs = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    await prefs.addInitScript((l) => {
+      try {
+        localStorage.setItem("salam_lang", l);
+        localStorage.setItem("salam_runs", "100,400,200");
+        localStorage.setItem("salam_autorun", "0");
+      } catch (error) {}
+    }, lang);
+    await prefs.goto(url, { waitUntil: "load" });
+    if (wantWasm)
+      await prefs.waitForSelector("#run:not([disabled])", { timeout: 120000 });
+    await prefs.waitForSelector("#settings-btn[aria-expanded]");
+    check(
+      lang + ": recent runs are hidden by default",
+      await prefs.isHidden("#runsbox"),
+      "",
+    );
+    await prefs.click("#settings-btn");
+    await prefs.click("#show-runs");
+    check(
+      lang + ": the setting shows recent runs",
+      await prefs.isVisible("#runsbox"),
+      "",
+    );
+    await prefs.click("#show-runs");
+    check(
+      lang + ": the setting hides recent runs again",
+      await prefs.isHidden("#runsbox"),
+      "",
+    );
+    await prefs.keyboard.press("Escape");
+    check(
+      lang + ": Escape closes the settings",
+      await prefs.isHidden("#settings-panel"),
+      "",
+    );
+    await prefs.close();
+
     const chart = await browser.newPage({
       viewport: { width: 1280, height: 800 },
     });
@@ -626,6 +666,7 @@ server.listen(0, "127.0.0.1", async () => {
       try {
         localStorage.setItem("salam_lang", l);
         localStorage.setItem("salam_runs", "100,400x,200");
+        localStorage.setItem("salam_show_runs", "1");
         localStorage.setItem("salam_autorun", "0");
       } catch (error) {}
     }, lang);
@@ -682,6 +723,50 @@ server.listen(0, "127.0.0.1", async () => {
       older,
     );
     await chart.close();
+  }
+
+  for (const [stored, asked, mode] of [
+    ["en", "fa", "layout"],
+    ["fa", "en", "code"],
+    ["en", "en", "app"],
+  ]) {
+    const context = await browser.newContext();
+    const linked = await context.newPage();
+    await linked.goto(url, { waitUntil: "load" });
+    await linked.evaluate((l) => localStorage.setItem("salam_lang", l), stored);
+    await linked.goto(url + "?lang=" + asked + "&mode=" + mode, {
+      waitUntil: "load",
+    });
+    await linked.waitForSelector("#settings-btn[aria-expanded]", {
+      state: "attached",
+    });
+    const state = () =>
+      linked.evaluate(() => ({
+        lang: document.documentElement.lang,
+        mode: localStorage.getItem("salam_mode"),
+        query: location.search,
+        hash: location.hash,
+      }));
+    let got = await state();
+    check(
+      "a link with ?lang=" + asked + "&mode=" + mode + " opens that way",
+      got.lang === asked &&
+        got.mode === (mode === "layout" ? "layout" : "app") &&
+        got.query.endsWith("mode=" + (mode === "layout" ? "layout" : "code")) &&
+        got.hash === "",
+      JSON.stringify(got),
+    );
+    const other = mode === "layout" ? "app" : "layout";
+    await linked.click('#lang-seg .seg-btn[data-value="' + stored + '"]');
+    await linked.click('#mode-seg .seg-btn[data-value="' + other + '"]');
+    got = await state();
+    check(
+      "switching the language and mode updates the address",
+      got.query ===
+        "?lang=" + stored + "&mode=" + (other === "layout" ? "layout" : "code"),
+      JSON.stringify(got),
+    );
+    await context.close();
   }
 
   await page.setViewportSize({ width: 390, height: 844 });

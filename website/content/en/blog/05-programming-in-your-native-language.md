@@ -53,7 +53,7 @@ Salam is a general-purpose compiled language with two complete spellings, Englis
 
 - Everything the language defines has a Persian name: keywords, types, built-in functions and methods, every standard library package and its functions, and all of the compiler's messages.
 - The compiler reports errors in Persian for Persian files, with Persian digits in the error code and fixes that name the Persian spelling. An English file can get Persian diagnostics too, with `--error-lang=fa`.
-- The [online editor](https://editor.salamlang.ir) runs in the browser, switches to a full right-to-left layout for Persian, and needs no installation.
+- The [online editor](https://editor.salamlang.ir/?lang=en) runs in the browser, switches to a full right-to-left layout for Persian, and needs no installation.
 - It is not a teaching subset. The same Persian spelling is used for web servers, databases and the rest of the standard library.
 
 Here is the kind of program a student writes in the first week, in Persian:

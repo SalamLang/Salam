@@ -595,6 +595,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
+- Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.
+- `progress` follows `accent` on web pages, where it was always green, and is a rounded bar as high as the element on web and native pages. Its height is half an `em` by default, it was one `em`.
 - Native pages: a `margin` on the page makes the content narrower, as on the web. It pushed the content past the right and bottom edge, and parts of a focus ring stayed on the screen.
 - Native pages with a design system draw disabled buttons and inputs at half strength, as on the web. They were dimmed twice.
 - Pressing Enter on a `command item` runs its `click` handler on web pages. Only the mouse did before.

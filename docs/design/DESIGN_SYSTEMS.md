@@ -116,9 +116,13 @@ on it. Not the same as on the web: the names of a code input or a two-thumb
 slider do not add form fields, the value of `ds-change` is text such as `20,70`,
 and there is no `salamToast()` function, only `toast` attributes.
 
-Not done natively yet: calendar, date picker, combo box, command palette and
-chart. They show as plain boxes. A default design from `design.toml` is not seen
-either, so set `design` on the page.
+The command palette, combo box, calendar, date picker and chart work natively
+too. A native chart keeps its tooltip inside the plot, where the web page lets
+it stick out. Month names and dates are written in Persian on Persian pages and
+in English on all others.
+
+A default design from `design.toml` is not seen natively yet, so set `design` on
+the page.
 
 ## Fonts
 

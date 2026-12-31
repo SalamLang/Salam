@@ -163,16 +163,22 @@ measured with the NDK 30.0.16248370, sizes in bytes:
 
 | arm64-v8a build | libsalamapp.so | APK |
 | --- | --- | --- |
-| `-O2`, symbols kept (`--no-strip`) | 3,071,528 | 1,773,523 |
-| `-O2`, stripped (release default) | 2,656,688 | 1,683,704 |
-| `--size` (`-Oz`, `--icf=all`, stripped) | 2,443,376 | 1,552,112 |
+| `-O2`, symbols kept (`--no-strip`) | 1,595,000 | 866,980 |
+| `-O2`, stripped (release default) | 1,364,136 | 812,604 |
+| `--size` (`-Oz`, `--icf=all`, stripped) | 1,010,376 | 654,016 |
 
-`--size` makes this APK about 8 percent smaller than the default. With `--abi all`
-and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
-`--split` the APKs are 1,552,112 (arm64-v8a), 1,558,420 (armeabi-v7a) and
-1,553,156 (x86_64) bytes. Build with `--keep`
+`--size` makes this APK about 20 percent smaller than the default. With `--abi all`,
+`--size` and `--split` the APKs are 654,016 (arm64-v8a), 665,482 (armeabi-v7a) and
+635,493 (x86_64) bytes. Build with `--keep`
 to see what a library was built for:
 `file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
+
+What an app does not use stays out of it. The library exports only its JNI
+functions, so the linker drops device code the program never calls. The Java side
+comes in two sizes, `classes.dex` and the smaller `core/classes.dex`; the build
+takes the small one when the library names no class of an optional device feature
+(camera, Bluetooth, NFC, sensors and so on). A one-file page with no image also
+leaves out the image decoders.
 
 ## Version, identity and salam.toml
 
@@ -565,8 +571,15 @@ A panic or a fatal signal (SIGSEGV, SIGABRT and the like) writes the panic
 message, the signal and a backtrace of the crashing thread to logcat (tag
 `salam`) or NSLog, and to `crash.txt` in the app files folder (`Documents` on
 iOS). The next launch shows the text in a dialog, logs it and moves the file to
-`crash.last.txt`. Frames show the nearest exported symbol, so a private
-function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
+`crash.last.txt`. On iOS a frame shows the nearest exported symbol, so a private
+function appears under a neighbour, and SIGTERM flushes the output and exits.
+
+On Android a debug build without `--size`, or any build with `--no-strip`, names
+every function. A stripped build prints addresses only. Build it with `--keep`
+and the library with its symbols stays in `out/work/<abi>/libsalamapp.so`; look
+an address up with the NDK's
+`llvm-symbolizer --obj=out/work/arm64-v8a/libsalamapp.so 0x1234`. Keep that file
+for every version you publish: another build has other addresses.
 
 ## What works
 

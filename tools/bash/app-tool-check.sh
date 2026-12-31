@@ -2,7 +2,9 @@
 # Checks how the app build tool reads its options and salam.toml, and the
 # manifest it writes. Needs the Android NDK or a staged android-sysroot folder.
 #
-# Usage: SALAM=<compiler> tools/bash/app-tool-check.sh WORKDIR
+# Usage: SALAM=<compiler> [APP_TOOL_CHECK_BRANCH=1] tools/bash/app-tool-check.sh WORKDIR
+# APP_TOOL_CHECK_BRANCH=1 says the compiler is built from this checkout, so it
+# is also checked for what the last release cannot do yet.
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -173,5 +175,68 @@ if grep -qF READ_CALENDAR "$manifest"; then
     echo "app-tool-check: an app without device.agenda asks for the calendar" >&2
     failed=1
 fi
+
+hello=$WORK/hello
+mkdir -p "$hello"
+printf 'page:\n    paragraph:\n        content = "Hello"\n    end\nend\n' >"$hello/main.salam"
+sh "$ROOT/tools/bash/build-android-app.sh" "$hello/main.salam" --out "$hello/out" --abi x86_64 --release --no-apk >"$WORK/hello.txt" 2>&1 || {
+    cat "$WORK/hello.txt" >&2
+    exit 1
+}
+camera=$WORK/out/project/app/src/main/jniLibs/x86_64/libsalamapp.so
+small=$hello/out/project/app/src/main/jniLibs/x86_64/libsalamapp.so
+if ! grep -qaF ir.salamlang.host.Camera "$camera"; then
+    echo "app-tool-check: the camera app lost the camera code" >&2
+    failed=1
+fi
+rules=$ROOT/compiler/mobile/host/android/project/app/shell-core.pro
+grep -aoE 'ir\.salamlang\.host\.[A-Za-z]+' "$small" | sort -u >"$WORK/classes.txt"
+expect "$WORK/classes.txt" ir.salamlang.host.Host
+while read -r class; do
+    if ! grep -qF -- "-keep class $class " "$rules"; then
+        echo "app-tool-check: a page with one paragraph carries $class, which is not in the small shell" >&2
+        failed=1
+    fi
+done <"$WORK/classes.txt"
+if readelf -SW "$small" | grep -qF .symtab; then
+    echo "app-tool-check: a release library kept its symbol table" >&2
+    failed=1
+fi
+if ! readelf -SW "$small" | grep -qF .dynamic; then
+    echo "app-tool-check: the library has no section headers, so Android would refuse it" >&2
+    failed=1
+fi
+if readelf -W --dyn-syms "$small" | grep -E ' (FUNC|OBJECT) .* [0-9]+ [A-Za-z_]' | grep -vE ' (JNI_On|Java_)'; then
+    echo "app-tool-check: the library exports more than its JNI functions" >&2
+    failed=1
+fi
+
+images=$WORK/images
+mkdir -p "$images/plain" "$images/video" "$images/map"
+cp "$hello/main.salam" "$images/plain/main.salam"
+printf 'page:\n    video:\n        source = "a.mp4"\n        poster = "a.png"\n    end\nend\n' >"$images/video/main.salam"
+printf 'page:\n    map view:\n        latitude = "35.7"\n        longitude = "51.4"\n        zoom level = "3"\n        tile url = "tiles/{z}/{x}/{y}.png"\n    end\nend\n' >"$images/map/main.salam"
+pages='video map'
+if [ "${APP_TOOL_CHECK_BRANCH:-0}" = 1 ]; then
+    pages="plain $pages"
+fi
+for page in $pages; do
+    (cd "$images/$page" && "$SALAM" build main.salam --ui=native --backend=c --emit-c --release --target=x86_64-linux-android24 --output=app --log-level=warn) >"$images/$page.txt" 2>&1 || {
+        cat "$images/$page.txt" >&2
+        failed=1
+    }
+    left=no
+    if grep -rqF 'left out of this build' "$images/$page"; then
+        left=yes
+    fi
+    want=no
+    if [ "$page" = plain ]; then
+        want=yes
+    fi
+    if [ "$left" != "$want" ]; then
+        echo "app-tool-check: the $page page: image decoders left out: $left, expected $want" >&2
+        failed=1
+    fi
+done
 
 exit "$failed"

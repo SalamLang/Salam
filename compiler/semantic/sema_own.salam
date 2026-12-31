@@ -88,6 +88,10 @@ pub struct Ow:
     pub body: int = 0
     pub pm: SuParents = SuParents {}
     pub pm_ready: bool = false
+    pub decls: HashMap<str, int> = HashMap {}
+    pub decls_ready: bool = false
+    pub tags: Vector<int> = Vector {}
+    pub tag: int = 0
     pub lesc: HashMap<int, int> = HashMap {}
     pub cbl: HashMap<int, int> = HashMap {}
     pub cbe: HashMap<str, int> = HashMap {}
@@ -277,6 +281,32 @@ func ow_root_name(o &: Ow, key: int): str:
         r = o.kpar.Get(r)
     end
     ret o.kname.Get(r)
+end
+
+func ow_tag_new(o &: Ow):
+    o.tag++
+end
+
+func ow_tagged(o &: Ow, t: int): bool:
+    ret t >= 0 and t < o.tags.Len() and o.tags.Get(t) == o.tag
+end
+
+func ow_tag(o &: Ow, t: int): bool:
+    if ow_tagged(o, t):
+        ret false
+    end
+    until o.tags.Len() <= t:
+        o.tags.Push(0)
+    end
+    o.tags.Set(t, o.tag)
+    ret true
+end
+
+func ow_tag_all(o &: Ow, v: Vector<int>):
+    ow_tag_new(o)
+    repeat v.Len() in i:
+        _m := ow_tag(o, v.Get(i))
+    end
 end
 
 func ow_str_in(v: Vector<str>, x: str): bool:
@@ -608,20 +638,20 @@ func ow_reach(o &: Ow, st &: OwSt, t: int): bool:
 end
 
 func ow_gc(o &: Ow, st &: OwSt):
-    mut roots := Vector {} as Vector<int>
+    ow_tag_new(o)
     repeat st.pt.Len() in i:
-        _r := ow_add(roots, ow_tok_root(o, st.pt.Get(i)))
+        _r := ow_tag(o, ow_tok_root(o, st.pt.Get(i)))
     end
     repeat st.rt.Len() in j:
-        _r2 := ow_add(roots, ow_tok_root(o, st.rt.Get(j)))
+        _r2 := ow_tag(o, ow_tok_root(o, st.rt.Get(j)))
     end
     mut k := 0
     until k < st.fr.Len():
         t := st.fr.Get(k)
         r := ow_tok_root(o, t)
         rk := o.tkind.Get(r)
-        mut dead := (rk == OW_TK_FRESH or rk == OW_TK_OLD) and not ow_has(roots, r)
-        if rk == OW_TK_INIT and not ow_has(roots, r) and ow_key_explicit(st, o.targ.Get(r)):
+        mut dead := (rk == OW_TK_FRESH or rk == OW_TK_OLD) and not ow_tagged(o, r)
+        if rk == OW_TK_INIT and not ow_tagged(o, r) and ow_key_explicit(st, o.targ.Get(r)):
             dead = true
         end
         if not dead and not ow_reach(o, st, t):
@@ -634,7 +664,42 @@ func ow_gc(o &: Ow, st &: OwSt):
             k++
         end
     end
-    roots.Free()
+end
+
+func ow_pairs_merge(dst &: OwSt, src &: OwSt): bool:
+    mut changed := false
+    mut from := 0
+    repeat src.pk.Len() in i:
+        k := src.pk.Get(i)
+        t := src.pt.Get(i)
+        f := src.pf.Get(i)
+        until from < dst.pk.Len() and dst.pk.Get(from) < k:
+            from++
+        end
+        mut pos := from
+        mut known := false
+        until pos < dst.pk.Len() and dst.pk.Get(pos) == k:
+            if dst.pt.Get(pos) == t and dst.pf.Get(pos) == f:
+                known = true
+                break
+            end
+            pos++
+        end
+        if known:
+            continue
+        end
+        if pos >= dst.pk.Len():
+            dst.pk.Push(k)
+            dst.pt.Push(t)
+            dst.pf.Push(f)
+        else:
+            dst.pk.Insert(pos, k)
+            dst.pt.Insert(pos, t)
+            dst.pf.Insert(pos, f)
+        end
+        changed = true
+    end
+    ret changed
 end
 
 func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
@@ -678,7 +743,7 @@ func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
         if dk != lastd:
             lastd = dk
             if not ow_key_explicit(src, dk):
-                _od := ow_add(only_dst, dk)
+                only_dst.Push(dk)
             end
         end
     end
@@ -707,32 +772,36 @@ func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
         ts.Free()
     end
     only_dst.Free()
-    repeat src.pk.Len() in i:
-        if ow_pair_add(dst, src.pk.Get(i), src.pt.Get(i), src.pf.Get(i)):
-            changed = true
-        end
+    if ow_pairs_merge(dst, src):
+        changed = true
     end
+    ow_tag_all(o, dst.fr)
     repeat src.fr.Len() in j:
-        if ow_add(dst.fr, src.fr.Get(j)):
+        if ow_tag(o, src.fr.Get(j)):
+            dst.fr.Push(src.fr.Get(j))
             changed = true
         end
     end
+    ow_tag_all(o, src.fm)
     mut m := 0
     until m < dst.fm.Len():
-        if not ow_has(src.fm, dst.fm.Get(m)):
+        if not ow_tagged(o, dst.fm.Get(m)):
             _gone := dst.fm.RemoveAt(m)
             changed = true
         else:
             m++
         end
     end
+    ow_tag_all(o, dst.rt)
     repeat src.rt.Len() in r:
-        if ow_add(dst.rt, src.rt.Get(r)):
+        if ow_tag(o, src.rt.Get(r)):
+            dst.rt.Push(src.rt.Get(r))
             changed = true
         end
     end
+    ow_tag_all(o, dst.sl)
     repeat src.sl.Len() in q2:
-        if not ow_has(dst.sl, src.sl.Get(q2)):
+        if ow_tag(o, src.sl.Get(q2)):
             dst.sl.Push(src.sl.Get(q2))
             dst.sn.Push(src.sn.Get(q2))
             dst.sq.Push(src.sq.Get(q2))
@@ -1654,11 +1723,11 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
     mut base := Vector {} as Vector<int>
     ow_toks(o, st, key, base)
     mut hit := Vector {} as Vector<int>
-    mut weak := Vector {} as Vector<bool>
+    ow_tag_new(o)
     repeat st.pt.Len() in i:
         t := st.pt.Get(i)
         pk := st.pk.Get(i)
-        if o.tkind.Get(t) == OW_TK_NULL or ow_has(hit, t):
+        if o.tkind.Get(t) == OW_TK_NULL or ow_tagged(o, t):
             continue
         end
         if not self_too and (pk == key or ow_under(o, pk, key)):
@@ -1666,15 +1735,15 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
         end
         if ow_tok_within(o, t, base):
             hit.Push(t)
-            weak.Push(base.Len() > 1 or ow_tok_summary(o, base.Get(0)))
+            _m := ow_tag(o, t)
         end
     end
-    repeat hit.Len() in k:
-        t2 := hit.Get(k)
-        f2 := weak.Get(k) ? OW_WEAK : OW_MOVED
+    if hit.Len() > 0:
+        f2 := base.Len() > 1 or ow_tok_summary(o, base.Get(0)) ? OW_WEAK : OW_MOVED
         repeat st.pk.Len() in m:
             mk := st.pk.Get(m)
-            if st.pt.Get(m) == t2 and (self_too or (mk != key and not ow_under(o, mk, key))):
+            if ow_tagged(o, st.pt.Get(m)) and
+                (self_too or (mk != key and not ow_under(o, mk, key))):
                 cur := st.pf.Get(m)
                 if cur == 0 or cur == OW_WEAK:
                     st.pf.Set(m, f2)
@@ -1682,7 +1751,9 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
             end
         end
         if f2 == OW_MOVED:
-            ow_site_set(o, st, t2, nid, OW_MOVED)
+            repeat hit.Len() in k:
+                ow_site_set(o, st, hit.Get(k), nid, OW_MOVED)
+            end
         end
     end
     if not self_too:
@@ -1699,7 +1770,6 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
         end
     end
     hit.Free()
-    weak.Free()
     base.Free()
 end
 
@@ -3685,6 +3755,8 @@ func ow_free_ctx(o &: Ow):
     o.rel.Free()
     o.mvrep.Free()
     o.pm.Free()
+    o.decls.Free()
+    o.tags.Free()
     o.lesc.Free()
     o.cbl.Free()
     o.cbe.Free()

@@ -23,7 +23,13 @@ func _make_event(kind: str, node: int): Event:
     mut ev := Event { kind = kind }
     if node >= 0 and node < _e.dom.nodes.Len():
         ev.target = _attr(_e.dom, node, "id")
-        if _is_control(node):
+        if _e.dom.nodes[node].part:
+            ev.checked = _is_checked(node)
+            ev.value = _attr(_e.dom, node, "data-value")
+            if _e.ctl[node].has_value:
+                ev.value = _e.ctl[node].value
+            end
+        else _is_control(node):
             ev.value = _control_value(node)
             ev.checked = _is_checked(node)
         end
@@ -182,7 +188,7 @@ func _hit(x0: f64, y0: f64): int:
         if not b.shown or _e.dom.nodes[n].k == _K_TEXT:
             continue
         end
-        s := _e.cs[n]
+        s := _e.cs.Ref(n)
         if not s.interactive or not s.visible:
             continue
         end
@@ -221,6 +227,12 @@ func _focusable(node: int): bool:
     cur_node := _e.dom.nodes[node]
     if cur_node.k == _K_TEXT or cur_node.k == _K_PAGE:
         ret false
+    end
+    if cur_node.part and (_wraps_element(node) or cur_node.kind == "sidebar rail"):
+        ret false
+    end
+    if cur_node.part and _has_attr(_e.dom, node, "href"):
+        ret true
     end
     if _has_attr(_e.dom, node, "tabindex") or cur_node.kind == "map view":
         ret true
@@ -336,6 +348,7 @@ func _set_focus(node: int, visible: bool):
         _rv_pending = true
     end
     if old >= 0 and old < _e.ctl.Len():
+        _part_blur(old)
         mut c := _e.ctl.Ref(old)
         c.focused = false
         c.focus_visible = false
@@ -362,6 +375,7 @@ func _set_focus(node: int, visible: bool):
         end
         _fire(node, "focus", false)
         _fire(node, "focusin", true)
+        _part_focus(node, visible)
     end
     _e.states_dirty = true
 end
@@ -369,7 +383,14 @@ end
 func _tab_order(): Vector<int>:
     mut pos := Vector {} as Vector<int>
     mut zero := Vector {} as Vector<int>
+    top := _top_dialog()
     repeat _e.dom.nodes.Len() in n:
+        if top >= 0 and not _is_ancestor(top, n):
+            continue
+        end
+        if _is_menu_item(n) or (_e.dom.nodes[n].kind == "tab trigger" and not _is_checked(n)):
+            continue
+        end
         if _focusable(n) and _live(n):
             ti := _attr(_e.dom, n, "tabindex")
             v := ti.Len() > 0 ? ti.ToInt() : 0
@@ -673,6 +694,9 @@ func _navigate(url: str):
 end
 
 func _activate(node: int):
+    if _part_click(node):
+        ret
+    end
     k := _e.dom.nodes[node].k
     a := _ancestor_k(node, _K_LINK)
     if a >= 0 and _has_attr(_e.dom, a, "href"):
@@ -880,7 +904,11 @@ func _close_dialog(top: int):
     _e.states_dirty = true
     _e.dirty_dom = true
     _e.full = true
+    _dialog_closed(top)
     _fire(top, "close", false)
+    if _e.dom.nodes[top].part or _designed(top):
+        _fire(top, "ds-close", true)
+    end
 end
 
 func _close_top_dialog(): bool:
@@ -1021,6 +1049,7 @@ func _pointer_move(x: f64, y: f64):
         _fire(t, "mouseover", true)
         _fire(t, "pointerover", true)
         _fire_enter(t, old)
+        _part_hover(t, old)
     end
     _fire(t, "mousemove", true)
     _fire(t, "pointermove", true)
@@ -1097,9 +1126,12 @@ func _pointer_down(x: f64, y: f64, button: int, clicks: int, mods: int):
         end
     end
     t := _hit(x, y)
+    _floats_press(t)
     top := _top_dialog()
     if top >= 0 and _ancestor_k(t, _K_DIALOG) != top:
-        if _attr(_e.dom, top, "closedby") != "none":
+        if _attr(_e.dom, top, "closedby") != "none" and _attr(
+            _e.dom, top, "data-close-outside"
+        ) != "false" and _e.dom.nodes[top].kind != "alert dialog":
             _close_dialog(top)
         end
         _e.capture = -2
@@ -1207,6 +1239,7 @@ func _pointer_up(x: f64, y: f64, button: int, clicks: int, mods: int):
         if button == 2:
             ev.kind = "contextmenu"
             _fire_ev(t, ev, true)
+            _ := _part_context(t, x, y)
         else button == 1:
             ev.kind = "auxclick"
             _fire_ev(t, ev, true)
@@ -1381,6 +1414,9 @@ func _key_down(k: window.Key, mods: int, text: str):
             _close_popup()
             ret
         end
+    end
+    if not ctrl and _part_key_down(k, mods, text):
+        ret
     end
     if k == window.Key.Escape and _close_top_dialog():
         ret

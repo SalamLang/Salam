@@ -1,0 +1,722 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import gui.color
+import gui.paint
+import gui.palette
+import gui.style
+
+const _AT_FIRST := 1
+const _AT_LAST := 2
+const _AT_LATER := 4
+const _AT_EMPTY := 8
+const _AT_RTL := 16
+const _AT_FOLDED := 32
+const _AT_THEMED := 64
+
+mut _sheet_ready := false
+mut _sheet_rules := Vector {} as Vector<_SheetRule>
+mut _sheet_first := HashMap {} as HashMap<str, int>
+mut _sheet_last := HashMap {} as HashMap<str, int>
+mut _sheet_ups := HashMap {} as HashMap<str, bool>
+mut _sheet_bodies := Vector {} as Vector<str>
+mut _sheet_decls := Vector {} as Vector<_Decl>
+mut _looks := Vector {} as Vector<_Look>
+
+struct _Comp:
+    pub kind: str = ""
+    pub need: int = 0
+    pub at: int = 0
+    pub names: Vector<str> = Vector {}
+    pub vals: Vector<str> = Vector {}
+    pub kid: str = ""
+end
+
+struct _SheetRule:
+    pub comps: Vector<_Comp> = Vector {}
+    pub body: int = 0
+    pub base: bool = false
+    pub next: int = -1
+end
+
+struct _Decl:
+    pub props: Vector<int> = Vector {}
+    pub vals: Vector<style.Value> = Vector {}
+end
+
+struct _Look:
+    pub active: bool = false
+    pub key: str = ""
+    pub palette: str = ""
+    pub tokens: str = ""
+    pub scheme: int = 0
+    pub radius: f64 = 10.0
+    pub names: HashMap<str, int> = HashMap {}
+    pub colors: Vector<color.Color> = Vector {}
+    pub done: Vector<int> = Vector {}
+end
+
+func _cut(s: str, a: int, b: int): str:
+    sub := s.Substr(a, b - a)
+    out := str.Trim(sub)
+    _sfree(sub)
+    ret out
+end
+
+func _state_bit(name: str, at &: int): int:
+    switch name:
+        "hover": ret 1 << STATE_HOVER end
+        "focus": ret 1 << STATE_FOCUS end
+        "focus_visible": ret 1 << STATE_FOCUS_VISIBLE end
+        "focus_within": ret 1 << STATE_FOCUS_WITHIN end
+        "active": ret 1 << STATE_ACTIVE end
+        "disabled": ret 1 << STATE_DISABLED end
+        "checked": ret 1 << STATE_CHECKED end
+        "open": ret 1 << STATE_OPEN end
+        "first": at |= _AT_FIRST ret 0 end
+        "last": at |= _AT_LAST ret 0 end
+        "later": at |= _AT_LATER ret 0 end
+        "empty": at |= _AT_EMPTY ret 0 end
+        "rtl": at |= _AT_RTL ret 0 end
+        "folded": at |= _AT_FOLDED ret 0 end
+    end
+    println "ui: design sheet: unknown state " + name
+    ret 0
+end
+
+func _name_end(s: str, from: int): int:
+    p := (s as void*) as u8*
+    mut i := from
+    until i < s.Len():
+        c := _hb(p, i)
+        if c == 91 or c == 40 or c == 58:
+            break
+        end
+        i++
+    end
+    ret i
+end
+
+func _spaced(s: str): str:
+    out := str.Replace(s, "_", " ")
+    _sfree(s)
+    ret out
+end
+
+func _parse_comp(s: str): _Comp:
+    mut c := _Comp {}
+    c.names = Vector {} as Vector<str>
+    c.vals = Vector {} as Vector<str>
+    p := (s as void*) as u8*
+    mut i := _name_end(s, 0)
+    c.kind = _spaced(s.Substr(0, i))
+    if c.kind == "@themed":
+        c.at |= _AT_THEMED
+    end
+    until i < s.Len():
+        ch := _hb(p, i)
+        if ch == 58:
+            j := _name_end(s, i + 1)
+            word := s.Substr(i + 1, j - i - 1)
+            mut at := c.at
+            c.need |= _state_bit(word, at)
+            c.at = at
+            _sfree(word)
+            i = j
+        else ch == 40:
+            mut j := i
+            until j < s.Len() and _hb(p, j) != 41:
+                j++
+            end
+            c.kid = _spaced(s.Substr(i + 1, j - i - 1))
+            i = j + 1
+        else:
+            mut j := i
+            until j < s.Len() and _hb(p, j) != 93:
+                j++
+            end
+            mut from := i + 1
+            plain := _hb(p, from) == 61
+            if plain:
+                from++
+            end
+            mut sep := from
+            until sep < j and _hb(p, sep) != 61:
+                sep++
+            end
+            word := s.Substr(from, sep - from)
+            if plain:
+                c.names.Push(word)
+            else:
+                c.names.Push("data-" + word)
+                _sfree(word)
+            end
+            c.vals.Push(sep < j ? s.Substr(sep + 1, j - sep - 1) : "")
+            i = j + 1
+        end
+    end
+    ret c
+end
+
+func _sheet_add(sel: str, body: int, base: bool):
+    mut rule := _SheetRule { body = body, base = base }
+    rule.comps = Vector {} as Vector<_Comp>
+    mut words := str.Split(sel, " ")
+    each w in words:
+        if w.Len() > 0:
+            rule.comps.Push(_parse_comp(w))
+        end
+        _sfree(w)
+    end
+    words.Free()
+    id := _sheet_rules.Len()
+    n := rule.comps.Len()
+    repeat n - 1 in i:
+        _sheet_ups.Put(rule.comps[i].kind, true)
+    end
+    key := rule.comps[n - 1].kind
+    _sheet_rules.Push(rule)
+    if _sheet_last.Has(key):
+        mut before := _sheet_rules.Ref(_sheet_last.Get(key))
+        before.next = id
+    else:
+        _sheet_first.Put(key, id)
+    end
+    _sheet_last.Put(key, id)
+end
+
+func _sheet_load(text: str, base: bool):
+    mut lines := str.Split(text, "\n")
+    each line in lines:
+        open := line.Find("{")
+        if open > 0:
+            body := _sheet_bodies.Len()
+            _sheet_bodies.Push(_cut(line, open + 1, line.Len() - 1))
+            head := _cut(line, 0, open)
+            mut sels := str.Split(head, ",")
+            each sel in sels:
+                one := str.Trim(sel)
+                _sheet_add(one, body, base)
+                _sfree(one)
+                _sfree(sel)
+            end
+            sels.Free()
+            _sfree(head)
+        end
+        _sfree(line)
+    end
+    lines.Free()
+end
+
+func _sheets():
+    if _sheet_ready:
+        ret
+    end
+    _sheet_ready = true
+    _sheet_load(_PART_BASE, true)
+    _sheet_load(_DS_SHEET, false)
+    _looks.Push(_new_look())
+end
+
+func _new_look(): _Look:
+    mut l := _Look {}
+    l.names = HashMap {} as HashMap<str, int>
+    l.colors = Vector {} as Vector<color.Color>
+    l.done = Vector {} as Vector<int>
+    repeat _sheet_bodies.Len():
+        l.done.Push(-1)
+    end
+    ret l
+end
+
+func _token_of(tokens: str, side: str, name: str): str:
+    mut plain := ""
+    mut own := ""
+    want := side + " " + name
+    mut items := str.Split(tokens, ";")
+    each item in items:
+        at := item.Find(":")
+        if at > 0:
+            key := _cut(item, 0, at)
+            if key == want:
+                _sfree(own)
+                own = _cut(item, at + 1, item.Len())
+            else key == name:
+                _sfree(plain)
+                plain = _cut(item, at + 1, item.Len())
+            end
+            _sfree(key)
+        end
+        _sfree(item)
+    end
+    items.Free()
+    _sfree(want)
+    if own.Len() > 0:
+        _sfree(plain)
+        ret own
+    end
+    ret plain
+end
+
+func _faded(c: color.Color, share: f64): color.Color:
+    mut out := c
+    out.a = c.a * share
+    out.dark_a = c.dark_a * share
+    ret out
+end
+
+func _look_ref(l &: _Look, text: str, dark: bool): color.Color:
+    mut name := text
+    mut share := 1.0
+    slash := text.Find("/")
+    if slash > 0 and text.StartsWith("$"):
+        part := text.Substr(slash + 1, text.Len() - slash - 1)
+        share = part.ToFloat() / 100.0
+        _sfree(part)
+        name = text.Substr(0, slash)
+    end
+    mut c := color.Color { a = 0.0 }
+    if name.StartsWith("$"):
+        key := name.Substr(1, name.Len() - 1)
+        if l.names.Has(key):
+            whole := l.colors[l.names.Get(key)]
+            c = dark ? color.Dark(whole) : color.Light(whole)
+        end
+        _sfree(key)
+    else name != "transparent" and not color.Parse(name, c):
+        c = color.Color { a = 0.0 }
+    end
+    if slash > 0 and text.StartsWith("$"):
+        _sfree(name)
+    end
+    ret _faded(c, share)
+end
+
+func _look_put(l &: _Look, name: str, light: color.Color, dark: color.Color):
+    mut c := color.LightDark(light, dark)
+    if l.scheme == 1:
+        c = light
+    else l.scheme == 2:
+        c = dark
+    end
+    l.names.Put(str.Clone(name), l.colors.Len())
+    l.colors.Push(c)
+end
+
+func _rem_px(text: str): f64:
+    ret text.EndsWith("rem") or text.EndsWith("em") ? text.ToFloat() * 16.0 : text.ToFloat()
+end
+
+func _look_colors(l &: _Look, text: str, own: bool):
+    mut lines := str.Split(text, "\n")
+    each line in lines:
+        mut cols := str.Split(line, "|")
+        if cols.Len() >= 3:
+            mut light := own ? _token_of(l.tokens, "light", cols[0]) : ""
+            mut dark := own ? _token_of(l.tokens, "dark", cols[0]) : ""
+            if light.Len() == 0:
+                light = str.Clone(cols[1])
+            end
+            if dark.Len() == 0:
+                dark = str.Clone(cols[2])
+            end
+            if cols[0] == "radius":
+                l.radius = _rem_px(light)
+            else:
+                a := _look_ref(l, light, false)
+                b := _look_ref(l, dark, true)
+                _look_put(l, cols[0], a, b)
+            end
+            _sfree(light)
+            _sfree(dark)
+        end
+        each c in cols:
+            _sfree(c)
+        end
+        cols.Free()
+        _sfree(line)
+    end
+    lines.Free()
+end
+
+func _look_make(active: bool, named: str, scheme: int, tokens: str): int:
+    _sheets()
+    key := (active ? "on" : "off") + "|" + named + "|" + scheme + "|" + tokens
+    repeat _looks.Len() in i:
+        if i > 0 and _looks[i].key == key:
+            _sfree(key)
+            ret i
+        end
+    end
+    mut l := _new_look()
+    l.active = active
+    l.key = key
+    l.palette = str.Clone(named)
+    l.tokens = str.Clone(tokens)
+    l.scheme = 0
+    text := palette.Text(named)
+    _look_colors(l, text.Len() > 0 ? text : palette.Text("neutral"), true)
+    _look_colors(l, _DS_EXTRAS, false)
+    if scheme > 0:
+        repeat l.colors.Len() in i:
+            c := l.colors[i]
+            l.colors[i] = scheme == 2 ? color.Dark(c) : color.Light(c)
+        end
+    end
+    l.scheme = scheme
+    _looks.Push(l)
+    ret _looks.Len() - 1
+end
+
+func _scheme_id(name: str): int:
+    if name == "dark" or name == "تیره":
+        ret 2
+    end
+    ret name == "light" or name == "روشن" ? 1 : 0
+end
+
+func _look_for(node: int, up: int): int:
+    names := _e.dom.nodes[node].names
+    mut own := false
+    each n in names:
+        if n.StartsWith("data-") and
+            (n == "data-design" or n == "data-theme" or n == "data-palette" or n == "data-tokens"):
+            own = true
+        end
+    end
+    if not own and (node > 0 or _e.theme == 0):
+        ret up
+    end
+    mut active := up > 0 and _looks[up].active
+    if _has_attr(_e.dom, node, "data-design"):
+        active = _attr(_e.dom, node, "data-design") == "shadcn"
+    end
+    mut named := up > 0 ? _looks[up].palette : "neutral"
+    if _has_attr(_e.dom, node, "data-palette"):
+        named = _attr(_e.dom, node, "data-palette")
+    end
+    mut scheme := up > 0 ? _looks[up].scheme : 0
+    if _has_attr(_e.dom, node, "data-theme"):
+        scheme = _scheme_id(_attr(_e.dom, node, "data-theme"))
+    end
+    if node == 0 and _e.theme > 0:
+        scheme = _e.theme
+    end
+    mut tokens := up > 0 ? _looks[up].tokens : ""
+    if _has_attr(_e.dom, node, "data-tokens"):
+        tokens = _attr(_e.dom, node, "data-tokens")
+    end
+    ret _look_make(active, named, scheme, tokens)
+end
+
+func _designed(node: int): bool:
+    l := _e.us[node].look
+    ret l > 0 and _looks[l].active
+end
+
+func _look_color(node: int, name: str, share: f64): paint.Color:
+    l := _looks[_e.us[node].look]
+    if not l.names.Has(name):
+        ret _e.us[node].color
+    end
+    ret _ucol(_faded(l.colors[l.names.Get(name)], share), _e.us[node].color)
+end
+
+func _shadow_text(name: str): str:
+    switch name:
+        "shadow-xs": ret "0, 1, 2, 0, rgba(0,0,0,0.05)" end
+        "shadow-sm": ret "[0, 1, 3, 0, rgba(0,0,0,0.1)], [0, 1, 2, -1, rgba(0,0,0,0.1)]" end
+        "shadow-md": ret "[0, 4, 6, -1, rgba(0,0,0,0.1)], [0, 2, 4, -2, rgba(0,0,0,0.1)]" end
+        "shadow-lg": ret "[0, 10, 15, -3, rgba(0,0,0,0.1)], [0, 4, 6, -4, rgba(0,0,0,0.1)]" end
+    end
+    ret ""
+end
+
+func _look_text(l &: _Look, name: str): str:
+    shadow := _shadow_text(name)
+    if shadow.Len() > 0:
+        ret str.Clone(shadow)
+    end
+    if name.StartsWith("radius"):
+        mut r := l.radius
+        switch name:
+            "radius-sm": r -= 4.0 break end
+            "radius-md": r -= 2.0 break end
+            "radius-xl": r += 4.0 break end
+            else: break end
+        end
+        ret _num(r < 0.0 ? 0.0 : r)
+    end
+    slash := name.Find("/")
+    key := slash > 0 ? name.Substr(0, slash) : str.Clone(name)
+    mut out := ""
+    if l.names.Has(key):
+        mut c := l.colors[l.names.Get(key)]
+        if slash > 0:
+            part := name.Substr(slash + 1, name.Len() - slash - 1)
+            c = _faded(c, part.ToFloat() / 100.0)
+            _sfree(part)
+        end
+        out = color.Css(c)
+    else:
+        println "ui: design sheet: unknown token " + name
+        out = str.Clone("transparent")
+    end
+    _sfree(key)
+    ret out
+end
+
+func _sheet_value(l &: _Look, text: str): str:
+    if text.Find("$") < 0:
+        ret str.Clone(text)
+    end
+    mut b := str.NewBuilder()
+    p := (text as void*) as u8*
+    mut i := 0
+    until i < text.Len():
+        mut j := i
+        if _hb(p, i) != 36:
+            until j < text.Len() and _hb(p, j) != 36:
+                j++
+            end
+            piece := text.Substr(i, j - i)
+            str.BufAppend(b, piece)
+            _sfree(piece)
+        else:
+            j++
+            until j < text.Len():
+                c := _hb(p, j)
+                if c == 32 or c == 44:
+                    break
+                end
+                j++
+            end
+            name := text.Substr(i + 1, j - i - 1)
+            value := _look_text(l, name)
+            str.BufAppend(b, value)
+            _sfree(value)
+            _sfree(name)
+        end
+        i = j
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _sheet_decl(look: int, body: int): int:
+    known := _looks[look].done[body]
+    if known >= 0:
+        ret known
+    end
+    mut d := _Decl {}
+    d.props = Vector {} as Vector<int>
+    d.vals = Vector {} as Vector<style.Value>
+    mut items := str.Split(
+        _sheet_bodies[body], ";"
+    )
+    each item in items:
+        at := item.Find(":")
+        if at > 0:
+            name := _cut(item, 0, at)
+            raw := _cut(item, at + 1, item.Len())
+            value := _sheet_value(_looks.Ref(look), raw)
+            prop := style.PropByName(name)
+            mut v := style.Value {}
+            if prop >= 0 and style.Parse(prop, value, v):
+                d.props.Push(prop)
+                d.vals.Push(v)
+            else:
+                println "ui: design sheet: " + name + ": " + value
+            end
+            _sfree(value)
+            _sfree(raw)
+            _sfree(name)
+        end
+        _sfree(item)
+    end
+    items.Free()
+    _sheet_decls.Push(d)
+    mut l := _looks.Ref(look)
+    l.done[body] = _sheet_decls.Len() - 1
+    ret _sheet_decls.Len() - 1
+end
+
+func _sheet_kind(node: int): str:
+    n := _e.dom.nodes[node]
+    if n.k == _K_TEXTAREA:
+        ret "text area"
+    end
+    if n.k == _K_INPUT:
+        t := _input_type(node)
+        if t == "checkbox" or t == "radio" or t == "range":
+            ret t
+        end
+        ret _is_button_input(node) ? "button" : "input"
+    end
+    ret n.kind
+end
+
+func _nth_element(node: int, last: bool): bool:
+    p := _e.dom.nodes[node].parent
+    if p < 0:
+        ret true
+    end
+    kids := _e.dom.nodes[p].kids
+    repeat kids.Len() in i:
+        k := kids[last ? kids.Len() - 1 - i : i]
+        if _e.dom.nodes[k].k != _K_TEXT:
+            ret k == node
+        end
+    end
+    ret false
+end
+
+func _holds_kind(node: int, kind: str): bool:
+    each k in _e.dom.nodes[node].kids:
+        if _e.dom.nodes[k].k != _K_TEXT and (_sheet_kind(k) == kind or _holds_kind(k, kind)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _comp_fits(c &: _Comp, node: int, key: str, rtl: bool): bool:
+    if c.kind != key and (c.at & _AT_THEMED) == 0:
+        ret false
+    end
+    repeat c.names.Len() in i:
+        name := c.names[i]
+        want := c.vals[i]
+        if want.Len() == 0:
+            if not _flag(node, name):
+                ret false
+            end
+        else _part_attr(node, name) != want:
+            ret false
+        end
+    end
+    if c.need != 0 and (_states_of(node) & c.need) != c.need:
+        ret false
+    end
+    if c.kid.Len() > 0:
+        if not _holds_kind(node, c.kid):
+            ret false
+        end
+    end
+    if c.at == 0:
+        ret true
+    end
+    if (c.at & _AT_FIRST) != 0 and not _nth_element(node, false):
+        ret false
+    end
+    if (c.at & _AT_LATER) != 0 and _nth_element(node, false):
+        ret false
+    end
+    if (c.at & _AT_LAST) != 0 and not _nth_element(node, true):
+        ret false
+    end
+    if (c.at & _AT_RTL) != 0 and not rtl:
+        ret false
+    end
+    if (c.at & _AT_EMPTY) != 0 and _picked_item(node) >= 0:
+        ret false
+    end
+    if (c.at & _AT_FOLDED) != 0 and not _folded(node):
+        ret false
+    end
+    ret true
+end
+
+func _rule_fits(r: _SheetRule, node: int, key: str, rtl: bool): bool:
+    mut i := r.comps.Len() - 1
+    if not _comp_fits(r.comps.Ref(i), node, key, rtl):
+        ret false
+    end
+    mut up := _e.dom.nodes[node].parent
+    i--
+    until i >= 0:
+        if up < 0:
+            ret false
+        end
+        if _comp_fits(r.comps.Ref(i), up, _sheet_kind(up), rtl):
+            i--
+        end
+        up = _e.dom.nodes[up].parent
+    end
+    ret true
+end
+
+func _sheet_apply(node: int, s &: style.Style, u &: _Used, key: str, base: bool):
+    if not _sheet_first.Has(key):
+        ret
+    end
+    rtl := s.direction == style.KW_RTL
+    mut at := _sheet_first.Get(key)
+    until at >= 0:
+        r := _sheet_rules[at]
+        if r.base == base and _rule_fits(r, node, key, rtl):
+            d := _sheet_decls[_sheet_decl(base ? 0 : u.look, r.body)]
+            repeat d.props.Len() in i:
+                _set_style(s, d.props[i], d.vals[i])
+                if d.props[i] == style.P_OUTLINE:
+                    u.outline_set = true
+                end
+            end
+        end
+        at = r.next
+    end
+end
+
+func _design_style(node: int, s &: style.Style, u &: _Used):
+    p := _e.dom.nodes[node].parent
+    u.look = _look_for(node, p >= 0 ? _e.us[p].look : 0)
+    n := _e.dom.nodes[node]
+    if n.k == _K_TEXT:
+        ret
+    end
+    key := _sheet_kind(node)
+    if n.part:
+        _sheets()
+        _sheet_apply(node, s, u, key, true)
+    end
+    if u.look == 0 or not _looks[u.look].active:
+        ret
+    end
+    if node > 0 and _has_attr(_e.dom, node, "data-theme"):
+        _sheet_apply(node, s, u, "@themed", false)
+    end
+    if n.part and _button_look(node):
+        _sheet_apply(node, s, u, "button", false)
+    end
+    _sheet_apply(node, s, u, key, false)
+end
+
+func _design_mark(node: int, states: int): i64:
+    n := _e.dom.nodes[node]
+    if not _sheet_ready or not _sheet_ups.Has(n.kind):
+        ret 0
+    end
+    keep := (1 << STATE_CHECKED) | (1 << STATE_OPEN) | (1 << STATE_DISABLED) | (1 << STATE_FOCUS_WITHIN)
+    mut h := _hmix(1469598103934665603 as i64, (states & keep) as i64)
+    h = _hmix(h, n.part and _folded(node) ? 1 : 0)
+    repeat n.names.Len() in i:
+        if n.names[i].StartsWith("data-"):
+            h = _hstr(_hstr(h, n.names[i]), n.values[i])
+        end
+    end
+    ret h
+end

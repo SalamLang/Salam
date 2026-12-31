@@ -63,7 +63,9 @@ def classify(rc, out, timed_out):
         return "BADEXIT"
     lines = [ln for ln in out.lower().split(b"\n") if not SNIPPET.match(ln)]
     low = b"\n".join(lines)
-    for word in (b"internal error", b"panic:", b"segmentation fault", b"assertion failed", b"stack overflow"):
+    if any(ln.startswith((b"panic:", b"salam panic:")) for ln in lines):
+        return "ICE"
+    for word in (b"internal error", b"internal compiler error", b"segmentation fault", b"assertion failed", b"stack overflow"):
         if word in low:
             return "ICE"
     return ""

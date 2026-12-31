@@ -53,6 +53,9 @@ func _shown_by_parent(node: int): bool:
     if cur_node.k == _K_DIALOG and not _is_open(node):
         ret false
     end
+    if cur_node.part and not _part_shown(node):
+        ret false
+    end
     p := cur_node.parent
     if p >= 0 and _e.dom.nodes[p].k == _K_DETAILS and cur_node.k != _K_SUMMARY and
         not _details_open(p):
@@ -64,7 +67,7 @@ end
 func _is_leaf_kind(node: int): bool:
     k := _e.dom.nodes[node].k
     ret k == _K_INPUT or k == _K_TEXTAREA or k == _K_SELECT or k == _K_IMAGE or k == _K_MEDIA or
-        k == _K_PROGRESS or k == _K_METER or k == _K_QR or k == _K_FRAME
+        k == _K_PROGRESS or k == _K_METER or k == _K_QR or k == _K_FRAME or k == _K_ICON
 end
 
 func _transform_text(s &: style.Style, t: str): str:
@@ -169,8 +172,9 @@ func _ws_only(nodes: Vector<int>): bool:
         if cur_node.k != _K_TEXT:
             ret false
         end
-        p := (cur_node.text as void*) as u8*
-        repeat cur_node.text.Len() in i:
+        text := _shown_text(n)
+        p := (text as void*) as u8*
+        repeat text.Len() in i:
             if not _is_ws(_hb(p, i)):
                 ret false
             end
@@ -223,8 +227,26 @@ func _build_node(node: int, pfid: int):
     is_flow := fs.layout == flow.LAYOUT_FLOW
     mut run := Vector {} as Vector<int>
     defer run.Free()
+    _build_kids(node, id, is_flow, run)
+    _flush_run(node, id, run)
+end
+
+func _build_kids(node: int, id: int, is_flow: bool, run &: Vector<int>):
+    cur_node := _e.dom.nodes[node]
     each k in cur_node.kids:
         kn := _e.dom.nodes[k]
+        if _is_contents(k):
+            if not is_flow:
+                _flush_run(node, id, run)
+            end
+            if _shown_by_parent(k):
+                _build_kids(k, id, is_flow, run)
+                if not is_flow:
+                    _flush_run(k, id, run)
+                end
+            end
+            continue
+        end
         if kn.k == _K_TEXT or kn.k == _K_BR:
             run.Push(k)
             continue
@@ -235,7 +257,7 @@ func _build_node(node: int, pfid: int):
             run.Push(k)
             continue
         end
-        if role != _ROLE_HIDDEN and not (role == _ROLE_OUT and _pinned(k)):
+        if role != _ROLE_HIDDEN and not (role == _ROLE_OUT and (_is_float(k) or _pinned(k))):
             _flush_run(node, id, run)
         end
         if kn.k == _K_OPTION or kn.k == _K_OPTGROUP:
@@ -245,7 +267,6 @@ func _build_node(node: int, pfid: int):
         end
         _build_node(k, id)
     end
-    _flush_run(node, id, run)
 end
 
 func _free_run(r &: _Run):
@@ -606,13 +627,61 @@ func _apply_scrolls():
     end
 end
 
+func _bar_room_set(w: f64, h: f64):
+    _e.bar_w = w
+    _e.bar_h = h
+    id := _e.fid[0]
+    mut fs := _e.tree.Style(id)
+    fs.width = flow.Px(_e.width - w)
+    fs.height = flow.Px(_e.height - h)
+    _e.tree.SetStyle(id, fs)
+    _e.tree.Layout(_e.width - w, _e.height - h)
+end
+
+func _bar_room_need(w &: f64, h &: f64):
+    id := _e.fid[0]
+    s := _e.cs.Ref(0)
+    th := _sb_over ? 0.0 : _sb_thickness(_e.cs[0])
+    g := _geo(s, _e.us[0].font, _e.tree.W(id), _e.tree.H(id))
+    mx := _e.tree.ContentW(id) - (_e.tree.W(id) - g.l - g.r)
+    my := _e.tree.ContentH(id) - (_e.tree.H(id) - g.t - g.b)
+    w = _bar_axis(0, true, mx, my) ? th : 0.0
+    h = _bar_axis(0, false, mx, my) ? th : 0.0
+end
+
+func _layout_page():
+    _e.tree.Layout(_e.width - _e.bar_w, _e.height - _e.bar_h)
+    if _e.fid.Len() == 0 or _e.fid[0] < 0:
+        ret
+    end
+    was_w := _e.bar_w
+    was_h := _e.bar_h
+    mut w := 0.0
+    mut h := 0.0
+    _bar_room_need(w, h)
+    if w < _e.bar_w or h < _e.bar_h:
+        _bar_room_set(w, h)
+        _bar_room_need(w, h)
+    end
+    repeat 2:
+        if w <= _e.bar_w and h <= _e.bar_h:
+            break
+        end
+        _bar_room_set(math.Max(w, _e.bar_w), math.Max(h, _e.bar_h))
+        _bar_room_need(w, h)
+    end
+    if was_w != _e.bar_w or was_h != _e.bar_h:
+        _e.full = true
+    end
+end
+
 func _layout():
     t0 := time.MonoNanos()
     if not _e.has_tree:
         _build_tree()
     end
     _e.tree.ResetCounters()
-    _e.tree.Layout(_e.width, _e.height)
+    _layout_page()
     _e.last_layout_calls = _e.tree.LayoutCalls()
     _apply_scrolls()
     _place_all()
@@ -633,6 +702,15 @@ func _sync_flow(node: int):
         ret
     end
     id := _e.fid[node]
+    if id < 0 and _is_contents(node):
+        each k in _e.dom.nodes[node].kids:
+            own := _e.node_run[k]
+            if own >= 0 and _e.runs[own].owner == node:
+                _retext_run(own)
+            end
+        end
+        ret
+    end
     if id < 0:
         ri := _e.in_run[node]
         if ri >= 0:
@@ -755,15 +833,20 @@ func _kids_clip(node: int, clip: _Box): _Box:
     ret kc
 end
 
-func _place(node: int, px: f64, py: f64, clip: _Box):
+func _place(node: int, px: f64, py: f64, clip0: _Box):
     id := _e.fid[node]
     if not _e.tree.Visible(id):
         ret
     end
-    x := px + _e.tree.X(id)
-    y := py + _e.tree.Y(id)
+    mut x := px + _e.tree.X(id)
+    mut y := py + _e.tree.Y(id)
     w := _e.tree.W(id)
     h := _e.tree.H(id)
+    mut clip := clip0
+    if _is_float(node):
+        _float_place(node, w, h, x, y)
+        clip = _Box {}
+    end
     _e.boxes[node] = _Box {
         x = x,
         y = y,
@@ -780,7 +863,15 @@ func _place(node: int, px: f64, py: f64, clip: _Box):
     if cri >= 0 and _e.runs[cri].control:
         _place_control_run(node, cri)
     end
+    _place_kids(node, x, y, kc)
+end
+
+func _place_kids(node: int, x: f64, y: f64, kc: _Box):
     each k in _e.dom.nodes[node].kids:
+        if _e.fid[k] < 0 and _is_contents(k):
+            _place_kids(k, x, y, kc)
+            continue
+        end
         ri := _e.node_run[k]
         if ri >= 0 and not _e.runs[ri].control:
             _place_run(ri, x, y, kc)

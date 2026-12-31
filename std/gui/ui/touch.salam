@@ -3,10 +3,16 @@ package ui
 import math
 import gui.window
 
-const _T_SLOP := 10.0
+const _T_SLOP := 8.0
 const _T_LONG_MS := 500
-const _T_TAU := 325.0
-const _T_STOP := 0.02
+const _T_MIN := 0.08
+const _T_MAX := 8.0
+const _T_RECENT := 60.0
+const _T_STILL := 50.0
+const _T_SAMPLES := 8
+
+const _T_AXIS_X := 1
+const _T_AXIS_Y := 2
 
 mut _tid := -1
 mut _tx0 := 0.0
@@ -14,13 +20,20 @@ mut _ty0 := 0.0
 mut _tx := 0.0
 mut _ty := 0.0
 mut _tt0 := 0 as i64
-mut _ttm := 0 as i64
 mut _tdrag := false
 mut _tlong := false
-mut _tvx := 0.0
-mut _tvy := 0.0
+mut _taxis := 0
+mut _tgt := -1
+mut _tst := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+mut _tsx := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+mut _tsy := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+mut _tsn := 0
 mut _tfling := false
-mut _tft := 0 as i64
+mut _tft := 0.0
+mut _tfms := 0.0
+mut _tfx := 0.0
+mut _tfy := 0.0
+mut _tfdone := 0.0
 mut _tid2 := -1
 mut _t2x := 0.0
 mut _t2y := 0.0
@@ -33,8 +46,9 @@ func _touch_reset():
     _tid = -1
     _tdrag = false
     _tlong = false
-    _tvx = 0.0
-    _tvy = 0.0
+    _taxis = 0
+    _tgt = -1
+    _tsn = 0
     _tfling = false
     _tid2 = -1
     _tpinch = false
@@ -44,6 +58,72 @@ func _touch_reset():
     _sh_btn = -1
     _sh_drag = 0
     _mpan = false
+end
+
+func _touch_sample(at: f64, x: f64, y: f64):
+    k := _tsn % _T_SAMPLES
+    _tst[k] = at
+    _tsx[k] = x
+    _tsy[k] = y
+    _tsn++
+end
+
+func _touch_speed(at: f64, vx &: f64, vy &: f64):
+    vx = 0.0
+    vy = 0.0
+    if _tsn < 2:
+        ret
+    end
+    last := (_tsn - 1) % _T_SAMPLES
+    if at - _tst[last] > _T_STILL:
+        ret
+    end
+    mut first := last
+    repeat math.MinI(_tsn, _T_SAMPLES) in i:
+        k := (_tsn - 1 - i) % _T_SAMPLES
+        if _tst[last] - _tst[k] <= _T_RECENT:
+            first = k
+        end
+    end
+    dt := math.Max(1.0, _tst[last] - _tst[first])
+    vx = math.Max(-_T_MAX, math.Min(_T_MAX, (_tsx[last] - _tsx[first]) / dt))
+    vy = math.Max(-_T_MAX, math.Min(_T_MAX, (_tsy[last] - _tsy[first]) / dt))
+end
+
+func _fling_start(vx: f64, vy: f64):
+    v := math.Sqrt(vx * vx + vy * vy)
+    drag := 0.015 * 9.80665 * 39.37 * 160.0 * 0.84
+    l := math.Log(350.0 * v / drag)
+    far := drag * math.Exp(1.7363770 * l)
+    _tfms = 1000.0 * math.Exp(0.7363770 * l)
+    _tfx = far * vx / v
+    _tfy = far * vy / v
+    _tfdone = 0.0
+    _tft = window.FrameTime()
+    _tfling = true
+end
+
+func _fling_curve(t: f64): f64:
+    if t >= 1.0:
+        ret 1.0
+    end
+    mut lo := 0.0
+    mut hi := 1.0
+    mut a := 0.5
+    repeat 20:
+        a = (lo + hi) / 2.0
+        x := 3.0 * a * (1.0 - a) * ((1.0 - a) * 0.175 + a * 0.35) + a * a * a
+        if x > t:
+            hi = a
+        else:
+            lo = a
+        end
+    end
+    ret 3.0 * a * (1.0 - a) * ((1.0 - a) * 0.5 + a) + a * a * a
+end
+
+func _touching(): bool:
+    ret _tdrag or _tfling or _tpinch
 end
 
 func _pinch_dist(): f64:
@@ -67,8 +147,7 @@ func _pinch_start(ev: window.Event):
     _tpinch = true
     _tdrag = false
     _tlong = true
-    _tvx = 0.0
-    _tvy = 0.0
+    _tsn = 0
     _pd0 = _pinch_dist()
     _pscale = 1.0
     _e.capture = -2
@@ -105,26 +184,50 @@ func _pinch_end():
     _touch_reset()
 end
 
-func _touch_scroll(dx: f64, dy: f64): bool:
+func _touch_scroll_node(n: int, dx: f64, dy: f64): bool:
+    if _is_textarea(n) and _scroll_text(n, dx, dy):
+        ret true
+    end
+    if not _is_scroller(n):
+        ret false
+    end
+    c := _e.ctl[n]
+    if not _set_scroll(n, c.scroll_x + dx, c.scroll_y + dy):
+        ret false
+    end
+    _fire(n, "scroll", false)
+    ret true
+end
+
+func _touch_node(uid: int): int:
+    repeat _e.ctl.Len() in n:
+        if _e.ctl[n].uid == uid:
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _touch_scroll(dx0: f64, dy0: f64): bool:
     if _e.popup >= 0 and _popup_hit(_tx0, _ty0) >= 0:
-        ret _popup_scroll(dy)
+        ret _popup_scroll(dy0)
+    end
+    dx := _taxis == _T_AXIS_Y ? 0.0 : dx0
+    dy := _taxis == _T_AXIS_X ? 0.0 : dy0
+    if _tgt >= 0:
+        t := _touch_node(_tgt)
+        ret t >= 0 and t < _e.fid.Len() and _touch_scroll_node(t, dx, dy)
     end
     mut n := _hit(_tx0, _ty0)
     map := _map_drag_target(n)
     if map >= 0:
-        _map_move(map, dx, dy)
+        _map_move(map, dx0, dy0)
         ret true
     end
     until n >= 0:
-        if _is_textarea(n) and _scroll_text(n, dx, dy):
+        if _touch_scroll_node(n, dx, dy):
+            _tgt = _e.ctl[n].uid
             ret true
-        end
-        if _is_scroller(n):
-            c := _e.ctl[n]
-            if _set_scroll(n, c.scroll_x + dx, c.scroll_y + dy):
-                _fire(n, "scroll", false)
-                ret true
-            end
         end
         n = _e.dom.nodes[n].parent
     end
@@ -159,7 +262,7 @@ func _touch_cancel(pointer: int):
 end
 
 func _touch_event(ev: window.Event):
-    now := window.Clock()
+    now := ev.time > 0.0 ? ev.time : window.Clock() as f64
     switch ev.kind:
         window.EventKind.PointerLeave:
             _touch_cancel(ev.pointer)
@@ -172,14 +275,20 @@ func _touch_event(ev: window.Event):
                 end
                 break
             end
+            caught := _tfling
             _touch_reset()
             _tid = ev.pointer
             _tx0 = ev.x
             _ty0 = ev.y
             _tx = ev.x
             _ty = ev.y
-            _tt0 = now
-            _ttm = now
+            _tt0 = window.Clock()
+            _touch_sample(now, ev.x, ev.y)
+            if caught:
+                _tdrag = true
+                _e.capture = -2
+                break
+            end
             if _sh_valid():
                 hh := _sh_handle_hit(ev.x, ev.y)
                 bb := _sh_bar_hit(ev.x, ev.y)
@@ -227,10 +336,7 @@ func _touch_event(ev: window.Event):
             end
             dx := ev.x - _tx
             dy := ev.y - _ty
-            mut dt := (now - _ttm) as f64
-            if dt < 1.0:
-                dt = 1.0
-            end
+            _touch_sample(now, ev.x, ev.y)
             if not _tdrag and not _tlong:
                 mx := ev.x - _tx0
                 my := ev.y - _ty0
@@ -242,13 +348,17 @@ func _touch_event(ev: window.Event):
                 end
             end
             if _tdrag:
-                _touch_scroll(-dx, -dy)
-                _tvx = 0.6 * (-(dx / dt)) + 0.4 * _tvx
-                _tvy = 0.6 * (-(dy / dt)) + 0.4 * _tvy
+                if _taxis == 0:
+                    fx := math.Abs(ev.x - _tx0)
+                    fy := math.Abs(ev.y - _ty0)
+                    if fx + fy > 1.0:
+                        _taxis = fy >= fx ? _T_AXIS_Y : _T_AXIS_X
+                    end
+                end
+                _ := _touch_scroll(-dx, -dy)
             end
             _tx = ev.x
             _ty = ev.y
-            _ttm = now
             break
         end
         window.EventKind.PointerUp:
@@ -281,14 +391,15 @@ func _touch_event(ev: window.Event):
             wasdrag := _tdrag
             if wasdrag:
                 _pointer_up(ev.x, ev.y, 0, ev.clicks, ev.modifiers)
-                if now - _ttm > 100:
-                    _tvx = 0.0
-                    _tvy = 0.0
-                end
-                if math.Abs(_tvx) > 0.1 or math.Abs(_tvy) > 0.1:
+                mut vx := 0.0
+                mut vy := 0.0
+                _touch_speed(now, vx, vy)
+                map := _tgt < 0 and _map_drag_target(_hit(_tx0, _ty0)) >= 0
+                vx = _taxis == _T_AXIS_Y and not map ? 0.0 : -vx
+                vy = _taxis == _T_AXIS_X and not map ? 0.0 : -vy
+                if math.Abs(vx) > _T_MIN or math.Abs(vy) > _T_MIN:
                     _tid = -1
-                    _tfling = true
-                    _tft = now
+                    _fling_start(vx, vy)
                     _touch_release_hover()
                     break
                 end
@@ -307,6 +418,20 @@ func _touch_event(ev: window.Event):
             break
         end
     end
+end
+
+func _fling_at_edge(): bool:
+    n := _tgt < 0 ? -1 : _touch_node(_tgt)
+    if n < 0 or n >= _e.fid.Len() or not _is_scroller(n) or _is_textarea(n):
+        ret false
+    end
+    mut mx := 0.0
+    mut my := 0.0
+    _scroll_max(n, mx, my)
+    c := _e.ctl[n]
+    x_done := _tfx == 0.0 or (_tfx < 0.0 ? c.scroll_x <= 0.0 : c.scroll_x >= mx)
+    y_done := _tfy == 0.0 or (_tfy < 0.0 ? c.scroll_y <= 0.0 : c.scroll_y >= my)
+    ret x_done and y_done
 end
 
 func _touch_tick():
@@ -331,18 +456,14 @@ func _touch_tick():
         end
     end
     if _tfling:
-        now := window.Clock()
-        dt := (now - _tft) as f64
-        if dt <= 0.0:
+        gone := (window.FrameTime() - _tft) / math.Max(1.0, _tfms)
+        at := _fling_curve(gone)
+        if at <= _tfdone and gone < 1.0:
             ret
         end
-        k := math.Exp(-(dt / _T_TAU))
-        f := _T_TAU * (1.0 - k)
-        moved := _touch_scroll(_tvx * f, _tvy * f)
-        _tvx *= k
-        _tvy *= k
-        _tft = now
-        if not moved or (math.Abs(_tvx) < _T_STOP and math.Abs(_tvy) < _T_STOP):
+        step := at - _tfdone
+        _tfdone = at
+        if not _touch_scroll(_tfx * step, _tfy * step) or gone >= 1.0 or _fling_at_edge():
             _touch_reset()
         end
     end

@@ -80,7 +80,7 @@ func _ink(node: int, x0 &: int, y0 &: int, x1 &: int, y1 &: int): bool:
     t -= ae
     rr += ae
     bt += ae
-    if _e.xf_any:
+    if _in_xf(node):
         _screen_bbox(node, l, t, rr, bt)
         l--
         t--
@@ -100,35 +100,42 @@ func _ink(node: int, x0 &: int, y0 &: int, x1 &: int, y1 &: int): bool:
     ret x1 > x0 and y1 > y0
 end
 
-func _run_hash(seed: i64, ri: int): i64:
+func _shows_state(node: int): bool:
+    n := _e.dom.nodes.Ref(node)
+    if n.k == _K_BUTTON or n.k == _K_INPUT or n.k == _K_SELECT or n.k == _K_TEXTAREA:
+        ret true
+    end
+    ret (n.smask & ((1 << STATE_HOVER) | (1 << STATE_ACTIVE))) != 0
+end
+
+func _run_hash(seed: i64, ri: int, ox: f64, oy: f64): i64:
     f := _e.runs[ri]
-    mut h := _hf(_hf(seed, f.x), f.y)
+    mut h := _hf(_hf(seed, f.x + ox), f.y + oy)
     repeat f.spans.Len() in k:
         h = _hstr(h, f.spans[k].text)
         el := f.span_el[k]
         if el >= 0 and el < _e.ctl.Len():
-            h = _hmix(h, _e.ctl[el].hovered ? 3 : 5)
+            h = _hmix(h, _shows_state(el) and _e.ctl[el].hovered ? 3 : 5)
             h = _hmix(_hmix(h, _e.us[el].ihash), _e.us[el].phash)
         end
     end
     ret h
 end
 
-func _node_key(node: int, ups: i64): i64:
+func _node_key(node: int, ups: i64, ox: f64, oy: f64): i64:
     mut h := 1469598103934665603 as i64
     b := _e.boxes[node]
-    h = _hf(_hf(_hf(_hf(h, b.x), b.y), b.w), b.h)
-    h = _hf(_hf(_hf(_hf(h, b.clip_x0), b.clip_y0), b.clip_x1), b.clip_y1)
+    h = _hf(_hf(_hf(_hf(h, b.x + ox), b.y + oy), b.w), b.h)
     h = _hmix(h, _e.us[node].ihash)
     h = _hmix(h, _e.us[node].phash)
     h = _hmix(h, ups)
     c := _e.ctl[node]
+    live := _shows_state(node)
     h = _hmix(
         h,
-        (c.hovered ? 1 : 0) + (c.focused ? 2 : 0) + (c.pressed ? 4 : 0) + (c.focus_visible ? 8 : 0) +
-            (_is_open(node) ? 16 : 0) + (_is_checked(node) ? 32 : 0)
+        (live and c.hovered ? 1 : 0) + (c.focused ? 2 : 0) + (live and c.pressed ? 4 : 0) +
+            (c.focus_visible ? 8 : 0) + (_is_open(node) ? 16 : 0) + (_is_checked(node) ? 32 : 0)
     )
-    h = _hf(_hf(h, c.scroll_x), c.scroll_y)
     h = _hmix(_hmix(_hmix(h, c.caret as i64), c.anchor as i64), c.selected as i64)
     h = _hf(_hf(h, c.text_scroll), c.text_scroll_y)
     if c.has_value:
@@ -156,12 +163,15 @@ func _node_key(node: int, ups: i64): i64:
     end
     ri := node < _e.node_run.Len() ? _e.node_run[node] : -1
     if ri >= 0:
-        h = _run_hash(h, ri)
+        h = _run_hash(h, ri, ox, oy)
     end
+    fid := _e.fid[node]
+    kx := fid >= 0 ? ox + _e.tree.ScrollX(fid) : ox
+    ky := fid >= 0 ? oy + _e.tree.ScrollY(fid) : oy
     each k in cur_node.kids:
         kr := k < _e.node_run.Len() ? _e.node_run[k] : -1
         if kr >= 0 and not _e.runs[kr].control:
-            h = _run_hash(h, kr)
+            h = _run_hash(h, kr, kx, ky)
         end
     end
     if node == _e.popup:
@@ -197,18 +207,55 @@ func _damage_hits(x0: int, y0: int, x1: int, y1: int): bool:
     ret false
 end
 
+func _diff_plain(nrecs &: Vector<_Rec>, old &: HashMap<int, int>):
+    mut seen := Vector {} as Vector<bool>
+    defer seen.Free()
+    repeat _e.recs.Len():
+        seen.Push(false)
+    end
+    repeat nrecs.Len() in i:
+        n := nrecs[i]
+        if not old.Has(n.uid):
+            _damage_rect(n.x0, n.y0, n.x1, n.y1)
+            continue
+        end
+        oi := old.Get(n.uid)
+        seen[oi] = true
+        o := _e.recs[oi]
+        if n.hash == (0 as i64) and o.hash == (0 as i64):
+            continue
+        end
+        if o.hash != n.hash or o.ax != n.ax or o.ay != n.ay or o.x0 != n.x0 or o.y0 != n.y0 or
+            o.x1 != n.x1 or o.y1 != n.y1 or _rec_moved(o, n):
+            _damage_rect(o.x0, o.y0, o.x1, o.y1)
+            _damage_rect(n.x0, n.y0, n.x1, n.y1)
+        end
+    end
+    repeat _e.recs.Len() in i:
+        if not seen[i]:
+            o := _e.recs[i]
+            _damage_rect(o.x0, o.y0, o.x1, o.y1)
+        end
+    end
+end
+
+func _rec_off(r &: _Rec, cw: int, ch: int): bool:
+    ret r.x1 <= 0 or r.y1 <= 0 or r.x0 >= cw or r.y0 >= ch
+end
+
 func _diff_records():
     mut old := HashMap {} as HashMap<int, int>
     defer old.Free()
     repeat _e.recs.Len() in i:
         old.Put(_e.recs[i].uid, i)
     end
-    mut seen := Vector {} as Vector<bool>
-    defer seen.Free()
-    repeat _e.recs.Len():
-        seen.Push(false)
-    end
     mut nrecs := Vector {} as Vector<_Rec>
+    mut at := Vector {} as Vector<int>
+    mut acc := Vector {} as Vector<f64>
+    mut ups := Vector {} as Vector<i64>
+    defer at.Free()
+    defer acc.Free()
+    defer ups.Free()
     _ext_fill()
     _e.sink.Clear()
     repeat _e.dom.nodes.Len():
@@ -219,75 +266,54 @@ func _diff_records():
     end
     cw := math.Ceil(_e.width * _e.scale) as int
     ch := math.Ceil(_e.height * _e.scale) as int
-    mut ups := Vector {} as Vector<i64>
-    defer ups.Free()
     repeat _e.dom.nodes.Len() in node:
         pa := _e.dom.nodes[node].parent
         mut ah := 0 as i64
+        mut ax := 0.0
+        mut ay := 0.0
         if pa >= 0:
             ah = _hmix(_hmix(ups[pa], _e.us[pa].fhash), _xf_hash(pa, 0 as i64))
+            ax = acc[pa * 2]
+            ay = acc[pa * 2 + 1]
+            pf := _e.fid[pa]
+            if pf >= 0:
+                ps := _e.cs.Ref(pa)
+                if (ps.overflow_x == style.KW_VISIBLE) != (ps.overflow_y == style.KW_VISIBLE):
+                    pb := _e.boxes[pa]
+                    ah = _hf(_hf(_hf(_hf(ah, pb.x + ax), pb.y + ay), pb.w), pb.h)
+                end
+                ax += _e.tree.ScrollX(pf)
+                ay += _e.tree.ScrollY(pf)
+            end
         end
         ups.Push(ah)
-        mut x0 := 0
-        mut y0 := 0
-        mut x1 := 0
-        mut y1 := 0
-        if not _ink(node, x0, y0, x1, y1):
+        acc.Push(ax)
+        acc.Push(ay)
+        mut r := _Rec { uid = _e.ctl[node].uid, ax = ax, ay = ay }
+        if not _ink(node, r.x0, r.y0, r.x1, r.y1):
             continue
         end
-        _e.sink[node * 4] = x0
-        _e.sink[node * 4 + 1] = y0
-        _e.sink[node * 4 + 2] = x1
-        _e.sink[node * 4 + 3] = y1
-        uid := _e.ctl[node].uid
-        if x1 <= 0 or y1 <= 0 or x0 >= cw or y0 >= ch:
-            mut was_off := true
-            if old.Has(uid):
-                oi := old.Get(uid)
-                o := _e.recs[oi]
-                was_off = o.x1 <= 0 or o.y1 <= 0 or o.x0 >= cw or o.y0 >= ch
-                if was_off:
-                    seen[oi] = true
-                end
-            end
-            if was_off:
-                nrecs.Push(_Rec {
-                    uid = uid,
-                    hash = 0,
-                    x0 = x0,
-                    y0 = y0,
-                    x1 = x1,
-                    y1 = y1
-                })
-                continue
-            end
+        _e.sink[node * 4] = r.x0
+        _e.sink[node * 4 + 1] = r.y0
+        _e.sink[node * 4 + 2] = r.x1
+        _e.sink[node * 4 + 3] = r.y1
+        fid := _e.fid[node]
+        if fid >= 0:
+            r.sx = _e.tree.ScrollX(fid)
+            r.sy = _e.tree.ScrollY(fid)
         end
-        key := _node_key(node, ah)
-        nrecs.Push(_Rec {
-            uid = uid,
-            hash = key,
-            x0 = x0,
-            y0 = y0,
-            x1 = x1,
-            y1 = y1
-        })
-        if old.Has(uid):
-            oi := old.Get(uid)
-            seen[oi] = true
-            o := _e.recs[oi]
-            if o.hash != key or o.x0 != x0 or o.y0 != y0 or o.x1 != x1 or o.y1 != y1:
-                _damage_rect(o.x0, o.y0, o.x1, o.y1)
-                _damage_rect(x0, y0, x1, y1)
-            end
-        else:
-            _damage_rect(x0, y0, x1, y1)
+        off := _rec_off(r, cw, ch)
+        if not off or old.Has(r.uid) and not _rec_off(_e.recs.Ref(old.Get(r.uid)), cw, ch):
+            r.hash = _node_key(node, ah, ax, ay)
         end
+        nrecs.Push(r)
+        at.Push(node)
     end
-    repeat _e.recs.Len() in i:
-        if not seen[i]:
-            o := _e.recs[i]
-            _damage_rect(o.x0, o.y0, o.x1, o.y1)
-        end
+    s := _find_shift(nrecs, at, old)
+    if s.node >= 0:
+        _diff_shifted(s, nrecs, at, old)
+    else:
+        _diff_plain(nrecs, old)
     end
     _e.recs.Free()
     _e.recs = nrecs

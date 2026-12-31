@@ -24,6 +24,12 @@ int salam_host_poll(double *out);
 const char *salam_host_text(void);
 void salam_host_wait(int ms);
 void salam_host_wake(void);
+/* The screen refresh. request asks for ticks and returns 0 when there are
+ * none to have; each tick passes the frame time in monotonic milliseconds and
+ * returns 0 when no more are wanted. */
+void salam_host_frame_source(int (*request)(void));
+int salam_host_frame_tick(double ms);
+double salam_host_frame_wait(void);
 int salam_host_ready(void);
 void salam_host_script_set(const char *script);
 void salam_host_script_frame(void);

@@ -43,6 +43,7 @@ func _free_engine():
     _e.plays.Free()
     _e.xf.Free()
     _e.xf_on.Free()
+    _e.xf_in.Free()
     if _e.has_canvas:
         _e.canvas.Free()
         _e.has_canvas = false
@@ -94,6 +95,9 @@ func _start_dom(cur_node: _Dom, o: Options): bool:
     end
     if not _open_window(o):
         ret false
+    end
+    if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+        _sb_over = true
     end
     _env()
     if o.title.Len() > 0:
@@ -167,6 +171,7 @@ end
 func _frame_update():
     reactive.SetTime(_e.has_win ? window.Clock() : _now())
     _touch_tick()
+    _sb_tick()
     if _e.states_dirty:
         _apply_states()
     end
@@ -243,17 +248,16 @@ func _paint_frame(): bool:
     if _ensure_canvas():
         _e.full = true
     end
-    if not _e.full and _e.damage.IsEmpty():
+    if not _e.full and _e.damage.IsEmpty() and _e.shown.IsEmpty():
         ret false
     end
     _paint_all(_e.canvas)
     if _e.has_win:
-        if _e.full:
-            _e.win.PresentAll(_e.canvas.pixels, _e.canvas.width, _e.canvas.height, _e.canvas.stride)
-        else:
-            mut dmg := Vector {} as Vector<window.Rect>
-            repeat _e.damage.Count() in i:
-                r := _e.damage.At(i)
+        mut dmg := Vector {} as Vector<window.Rect>
+        if not _e.full:
+            _e.shown.Union(_e.damage)
+            repeat _e.shown.Count() in i:
+                r := _e.shown.At(i)
                 dmg.Push(window.Rect {
                     x = r.x,
                     y = r.y,
@@ -261,15 +265,16 @@ func _paint_frame(): bool:
                     height = r.height
                 })
             end
-            _e.win.Present(
-                _e.canvas.pixels, _e.canvas.width, _e.canvas.height, _e.canvas.stride, dmg
-            )
-            dmg.Free()
         end
+        _e.win.PresentDirect(
+            _e.canvas.pixels, _e.canvas.width, _e.canvas.height, _e.canvas.stride, dmg
+        )
+        dmg.Free()
     end
     _e.frames++
     _e.full = false
     _e.damage.Clear()
+    _e.shown.Clear()
     ret true
 end
 
@@ -356,8 +361,7 @@ func _handle(ev: window.Event):
     end
     if ev.pointer_kind == window.PointerKind.Touch and
         (ev.kind == window.EventKind.PointerDown or ev.kind == window.EventKind.PointerMove or
-            ev.kind == window.EventKind.PointerUp or
-            ev.kind == window.EventKind.PointerLeave):
+            ev.kind == window.EventKind.PointerUp or ev.kind == window.EventKind.PointerLeave):
         _touch_event(ev)
         ret
     end
@@ -393,8 +397,7 @@ func _handle(ev: window.Event):
             _pointer_move(ev.x, ev.y)
             break
         end
-        window.EventKind.DragEnter, window.EventKind.DragMove, window.EventKind.DragLeave,
-            window.EventKind.FileDrop:
+        window.EventKind.DragEnter, window.EventKind.DragMove, window.EventKind.DragLeave, window.EventKind.FileDrop:
             _dd_window(ev.kind, ev.x, ev.y, ev.text)
             break
         end
@@ -511,8 +514,10 @@ func _step(timeout: int): bool:
     changed := handled or _frames_wanted()
     _frame_update()
     if SALAM_OS_ANDROID:
-        _ax_sync()
-        _af_sync()
+        if not _touching():
+            _ax_sync()
+            _af_sync()
+        end
     end
     if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _spi_pump(changed)
@@ -528,6 +533,9 @@ func _frames_wanted(): bool:
     if _tid >= 0 or _tfling:
         ret true
     end
+    if _sb_level > 0 and _sb_wait() == 0:
+        ret true
+    end
     ret _e.dirty_view or _e.dirty_style or _e.dirty_layout or _e.dirty_dom or _e.dirty_place
 end
 
@@ -536,6 +544,10 @@ func _idle_wait(): int:
     mut wait := _sf_wait(ms > 0 ? ms : -1)
     if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         wait = _spi_wait(wait)
+    end
+    bar := _sb_wait()
+    if bar >= 0 and (wait < 0 or bar < wait):
+        wait = bar
     end
     ret wait
 end
@@ -549,7 +561,13 @@ func _run_loop():
     end
     mut go := true
     until go:
-        go = _step(_frames_wanted() ? 16 : _idle_wait())
+        if _frames_wanted():
+            window.WaitFrame()
+            go = _step(0)
+        else:
+            window.EndFrames()
+            go = _step(_idle_wait())
+        end
     end
     _shutdown()
 end

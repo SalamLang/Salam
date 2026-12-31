@@ -27,7 +27,17 @@ object Host {
 
     @JvmStatic external fun nativeSurface(surface: Surface?, w: Int, h: Int, density: Float)
 
-    @JvmStatic external fun nativePointer(action: Int, id: Int, x: Float, y: Float)
+    @JvmStatic external fun nativePointer(action: Int, id: Int, x: Float, y: Float, ms: Double)
+
+    @JvmStatic external fun nativeFrame(ms: Double): Boolean
+
+    /* Sends the refresh of the screen to the page while it moves. Returns false before Android 4.1, which has none. */
+    @JvmStatic
+    fun startFrames(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 16) return false
+        android.os.Handler(android.os.Looper.getMainLooper()).post { Frames.start() }
+        return true
+    }
 
     @JvmStatic external fun nativePen(
         action: Int,

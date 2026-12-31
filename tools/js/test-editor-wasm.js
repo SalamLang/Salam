@@ -198,6 +198,56 @@ global.Module.onRuntimeInitialized = () => {
       rebuilt && grown < 8388608 && peak < 536870912,
       grown + " bytes of growth over 30 builds, peak " + peak,
     );
+    const stdin = Module.cwrap("salam_web_set_stdin", "string", [
+      "string",
+      "string",
+    ]);
+    const counter = (step) =>
+      'component App:\n    count := 0\n    button:\n        content = "Go"\n        click = (): count += ' +
+      step +
+      ' end\n    end\n    paragraph: content = "Clicked " + count + " times" end\nend\npage:\n    App: end\nend\n';
+    const plain = 'page:\n    paragraph: content = "hi" end\nend\n';
+    const echo =
+      'import io\n\nfunc main:\n    println "got", io.Input()\nend\n';
+    const bad = "func main:\n    println missing\nend\n";
+    const runs = [
+      [lay, counter(1), "a page with state"],
+      [lay, counter(2), "the same page after an edit"],
+      [lay, plain, "a plain page"],
+      [run, echo, "a program that reads input"],
+      [run, bad, "a program with an error"],
+    ];
+    stdin("first", "\n");
+    const alone = runs.map(([call, src]) => [
+      call(src, "en"),
+      Module._salam_web_last_failed(),
+    ]);
+    lay(counter(1), "en");
+    check("std is loaded ahead after a page", Module.salamLoadStd() === true);
+    run(echo, "en");
+    check("std is loaded ahead after a run", Module.salamLoadStd() === true);
+    for (let round = 1; round <= 2; round++) {
+      runs.forEach(([call, src, name], i) => {
+        const out = call(src, "en");
+        check(
+          name + " gives the same with std loaded ahead, round " + round,
+          out === alone[i][0] &&
+            Module._salam_web_last_failed() === alone[i][1],
+          out,
+        );
+        Module.salamLoadStd();
+      });
+    }
+    lay(counter(1), "en");
+    check(
+      "nothing is loaded again when a build found all of it",
+      Module.salamLoadStd() === false,
+    );
+    stdin("second", "\n");
+    check(
+      "new input reaches a program with std loaded ahead",
+      run(echo, "en").trim() === "got second",
+    );
     const cards =
       'page:\n    title = "Cards"\n    design = "shadcn"\n    card:\n        card header:\n            card title: content = "Title" end\n        end\n    end\nend\n';
     const first = lay(cards, "en");

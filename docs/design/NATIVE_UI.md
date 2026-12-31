@@ -52,6 +52,9 @@ each `tests/<lang>/ui/X.salam` with `--ui=native` and runs it with `X.script`.
 whether the last frame moved pixels or painted them. `scrollbars overlay` turns
 on the phone scrollbar, `scrollbars classic` the desktop one.
 
+On desktop a page or box that scrolls has a bar whose thumb can be dragged, and a
+click on its track moves by nine tenths of the view (`bars.salam`).
+
 ### Files: choosing, dropping and pasting
 
 One program handles files the same way everywhere: a `change` handler of an

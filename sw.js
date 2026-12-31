@@ -11,7 +11,7 @@
 // It also answers __stdin__: the compiler worker asks for the next input line
 // with a synchronous request, which stays open until the page posts the line.
 
-const SW_VERSION = "0.7.8-844aa79d14";
+const SW_VERSION = "0.7.8-08d064823d";
 const CACHE_PREFIX = "salam-editor-";
 const CACHE = `${CACHE_PREFIX}${SW_VERSION}`;
 

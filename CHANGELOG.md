@@ -596,6 +596,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
+- Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
+- Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.
+- `progress` follows `accent` on web pages, where it was always green, and is a rounded bar as high as the element on web and native pages. Its height is half an `em` by default, it was one `em`.
 - A component parameter may have a name of several Persian words. A callback whose name starts with `هنگام`, such as `هنگام تغییر`, was taken for an event handler and the click did nothing, and an argument written with a half space (`گروه‌ها`) was reported as unknown.
 - A component parameter that is only shown inside a string, as in `"Hello {name}"`, is no longer reported as unused (E062).
 - A handler for an event that no component sends, such as `on pickd` for `picked`, gets a warning. It was dropped without a word.

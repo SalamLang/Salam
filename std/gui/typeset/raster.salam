@@ -41,6 +41,15 @@ pub struct GlyphMask:
     @en "top"
     @fa "بالا"
     pub top: int = 0
+    @en "color"
+    @fa "رنگی"
+    pub color: bool = false
+    @en "tint"
+    @fa "رنگ متن"
+    pub tint: int = -1
+    @en "scale"
+    @fa "بزرگنمایی"
+    pub scale: f64 = 1.0
 end
 
 @en "CacheSlot"
@@ -397,6 +406,22 @@ func _free_iedges(e &: _IEdges):
     e.dir.Free()
 end
 
+func _cache_key(f: Font, glyph: int, size: f64, x: f64, form: int): i64:
+    face := (f.id * 8 + (f.slant ? 4 : 0) + form) as i64
+    ret (((face * (1048576 as i64) + ((_to26(size) & 0xFFFFF) as i64)) * (65536 as i64) +
+        ((glyph & 0xFFFF) as i64)) * (4 as i64)) +
+            (SubpixelOf(x) as i64)
+end
+
+func _cache_drop(c &: GlyphCache, at: int):
+    mut victim := c.slots.Get(at)
+    c.bytes -= victim.mask.stride * victim.mask.height + 64
+    c.index.Remove(victim.key)
+    FreeGlyphMask(victim.mask)
+    victim.used = false
+    c.slots.Set(at, victim)
+end
+
 @en "RasterizeGlyph"
 @fa "شطرنجی کردن گلیف"
 pub func RasterizeGlyph(f0: Font, glyph: int, size: f64, subpixel: int): GlyphMask:
@@ -596,32 +621,40 @@ pub func NewGlyphCache(capacity_bytes: int): GlyphCache:
     ret c
 end
 
-@en "CachedGlyph"
-@fa "گلیف نهان"
-pub func CachedGlyph(c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64): GlyphMask:
-    sub := SubpixelOf(x)
-    key := (((((f.id * 2 + (f.slant ? 1 : 0)) as i64) * (1048576 as i64) +
-        ((_to26(size) & 0xFFFFF) as i64)) * (65536 as i64) +
-        ((glyph & 0xFFFF) as i64)) * (4 as i64)) +
-            (sub as i64)
+@en "FindGlyph"
+@fa "یافتن گلیف نهان"
+pub func FindGlyph(
+    c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64, form: int, mask &: GlyphMask
+): bool:
+    key := _cache_key(f, glyph, size, x, form)
     c.clock++
-    if c.index.Has(key):
-        si := c.index.Get(key)
-        mut slot := c.slots.Get(si)
-        slot.stamp = c.clock
-        c.slots.Set(si, slot)
-        c.hits++
-        ret slot.mask
+    if not c.index.Has(key):
+        c.misses++
+        ret false
     end
-    c.misses++
-    m := RasterizeGlyph(f, glyph, size, sub)
-    cost := m.stride * m.height + 64
+    slot := c.slots.Ref(c.index.Get(key))
+    slot.stamp = c.clock
+    c.hits++
+    mask = slot.mask
+    ret true
+end
+
+@en "KeepGlyph"
+@fa "نهان کردن گلیف"
+pub func KeepGlyph(
+    c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64, form: int, mask: GlyphMask
+):
+    key := _cache_key(f, glyph, size, x, form)
+    if c.index.Has(key):
+        _cache_drop(c, c.index.Get(key))
+    end
+    cost := mask.stride * mask.height + 64
     until c.bytes + cost > c.capacity and c.index.Size() > 0:
         mut oldest := -1
         mut old_stamp := c.clock
         mut i := 0
         until i < c.slots.Len():
-            sl := c.slots.Get(i)
+            sl := c.slots.Ref(i)
             if sl.used and sl.stamp <= old_stamp:
                 oldest = i
                 old_stamp = sl.stamp
@@ -631,22 +664,17 @@ pub func CachedGlyph(c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64): G
         if oldest < 0:
             break
         end
-        mut victim := c.slots.Get(oldest)
-        c.bytes -= victim.mask.stride * victim.mask.height + 64
-        c.index.Remove(victim.key)
-        FreeGlyphMask(victim.mask)
-        victim.used = false
-        c.slots.Set(oldest, victim)
+        _cache_drop(c, oldest)
     end
     mut slot := CacheSlot {}
     slot.key = key
-    slot.mask = m
+    slot.mask = mask
     slot.stamp = c.clock
     slot.used = true
     mut at := -1
     mut i := 0
     until i < c.slots.Len() and at < 0:
-        if not c.slots.Get(i).used:
+        if not c.slots.Ref(i).used:
             at = i
         end
         i++
@@ -659,6 +687,16 @@ pub func CachedGlyph(c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64): G
     end
     c.index.Put(key, at)
     c.bytes += cost
+end
+
+@en "CachedGlyph"
+@fa "گلیف نهان"
+pub func CachedGlyph(c &: GlyphCache, f: Font, glyph: int, size: f64, x: f64): GlyphMask:
+    mut m := GlyphMask {}
+    if not FindGlyph(c, f, glyph, size, x, 0, m):
+        m = RasterizeGlyph(f, glyph, size, SubpixelOf(x))
+        KeepGlyph(c, f, glyph, size, x, 0, m)
+    end
     ret m
 end
 

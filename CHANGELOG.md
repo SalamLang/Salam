@@ -587,6 +587,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
+- `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
+- `style.Parse` frees the inner text of a quoted value for properties that take no text, such as `tilt = "10, -5"`.
 - `transfer.Upload` returned no id on Android 14 and later unless the app also used `device.network`: the app tool now declares `ACCESS_NETWORK_STATE`, which a job that waits for a network needs.
 - The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `os.FileSize` (and `fs.Size`) reports files of 2 GiB and more correctly on 64-bit systems and Windows, where the size was cut to 32 bits. `upload.Send` returns false for a file with a negative size.

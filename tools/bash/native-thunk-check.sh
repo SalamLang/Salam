@@ -3,7 +3,9 @@
 # Thumb B.W to an ARM function, and ARM, Thumb and AArch64 branches past their
 # reach. Each case is a small assembly file, linked by compiler/nativelink and
 # run under the emulator; it exits with a known status only if every branch
-# landed; on ARM the thunk area must also get its own .ARM.exidx entry. An
+# landed. The ARM cases run as position-independent images too, the form a
+# shared library needs, the thunk area must get its own .ARM.exidx entry, and
+# a stripped shared library must keep its section headers. An
 # ARM64 PE branch past 128 MB is linked too (it cannot run here),
 # and so is an arm64 Mach-O image with a far call and a far stub; for that
 # one each bl is followed through its thunk and must reach its target.
@@ -35,6 +37,11 @@ func main:
     mut l := nl.New()
     if str.Equals(a.Get(1), "pe"):
         nl.SetWindows(l)
+    else str.Equals(a.Get(1), "pie"):
+        nl.SetStaticPie(l)
+    else str.Equals(a.Get(1), "so"):
+        nl.SetShared(l, "libthunk.so")
+        l.strip = true
     end
     nl.AddInput(l, a.Get(3))
     if not nl.Link(l, a.Get(2)):
@@ -194,13 +201,14 @@ run_case() {
     name=$1
     target=$2
     want=$3
+    mode=${4:-elf}
     if ! clang --target="$target" -c "$name.s" -o "$name.o" 2>"$name.err"; then
         echo "FAIL $name: does not assemble: $(head -c 200 "$name.err")"
         bad=$((bad + 1))
         return
     fi
-    if ! ./link elf "$name.out" "$name.o" >"$name.err" 2>&1; then
-        echo "FAIL $name: $(head -c 200 "$name.err")"
+    if ! ./link "$mode" "$name.out" "$name.o" >"$name.err" 2>&1; then
+        echo "FAIL $name ($mode): $(head -c 200 "$name.err")"
         bad=$((bad + 1))
         return
     fi
@@ -209,7 +217,7 @@ run_case() {
     if [ "$got" = "$want" ]; then
         ok=$((ok + 1))
     else
-        echo "FAIL $name: exit status $got, expected $want"
+        echo "FAIL $name ($mode): exit status $got, expected $want"
         bad=$((bad + 1))
     fi
     rm -f "$name.out" "$name.o"
@@ -221,6 +229,20 @@ arm)
     run_case t2a armv7a-linux-gnueabihf 43
     run_case armfar armv7a-linux-gnueabihf 44
     run_case thfar armv7a-linux-gnueabihf 46
+    run_case a2t armv7a-linux-gnueabihf 42 pie
+    run_case t2a armv7a-linux-gnueabihf 43 pie
+    run_case armfar armv7a-linux-gnueabihf 44 pie
+    run_case thfar armv7a-linux-gnueabihf 46 pie
+    shnum=0
+    if clang --target=armv7a-linux-gnueabihf -c t2a.s -o t2aso.o && ./link so t2a.so t2aso.o; then
+        shnum=$(od -An -tu2 -j48 -N2 t2a.so | tr -d ' ')
+    fi
+    if [ "$shnum" -gt 0 ] && grep -q '\.dynamic' t2a.so && ! grep -q '\.symtab' t2a.so; then
+        ok=$((ok + 1))
+    else
+        echo "FAIL so: a stripped shared library must keep its section headers and drop .symtab"
+        bad=$((bad + 1))
+    fi
     got=none
     if clang --target=armv7a-linux-gnueabihf -c exfar.s -o exfar.o && ./link elf exfar.out exfar.o; then
         "$RUNNER" ./exfar.out

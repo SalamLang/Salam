@@ -588,6 +588,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The built-in linker links an `armeabi-v7a` Android library again when a Thumb function jumps to an ARM one, as the start files of NDK 30 do. It stopped with `Thumb branch out of range`, so without the NDK an app for 32-bit phones did not build for API 24. A stripped shared library (`--protect`) now keeps the section headers Android needs to load it.
 - `transfer.Upload` returned no id on Android 14 and later unless the app also used `device.network`: the app tool now declares `ACCESS_NETWORK_STATE`, which a job that waits for a network needs.
 - The range checks no longer treat an unsigned value as possibly negative. An index such as `x % 14` with a `u64` changed in a loop, or a `u8` widened with `as int`, is not reported by `W147`, while a `u64` cast to a signed type still can be negative (#7065).
 - `os.FileSize` (and `fs.Size`) reports files of 2 GiB and more correctly on 64-bit systems and Windows, where the size was cut to 32 bits. `upload.Send` returns false for a file with a negative size.

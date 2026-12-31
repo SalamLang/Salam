@@ -425,9 +425,7 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
         if let done = done {
             jobs[token] = done
         }
-        if interactive {
-            setRunIcon(true)
-        }
+        setRunIcon(true)
     }
 
     private func finished(token: Int, rc: Int32, ms: Int) {

@@ -420,9 +420,7 @@ class EditorActivity :
         if (done != null) {
             jobs[token] = done
         }
-        if (interactive) {
-            setRunIcon(true)
-        }
+        setRunIcon(true)
     }
 
     private fun setRunIcon(running: Boolean) {

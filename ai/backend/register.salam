@@ -42,9 +42,11 @@ const CLIENT_VALUE_MAX := 200
 const CLIENT_KEYS := "screen|viewport|pixel_ratio|language|languages|timezone|platform|cores|memory|touch_points|referrer"
 const PAGE_ROWS := 50
 const EXPORT_ROWS := 20000
-const COLUMNS := "id, role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info"
+const COLUMNS := "id, role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info, heard_from"
 const PROVINCES := "|تهران|اصفهان|آذربایجان شرقی|آذربایجان غربی|اردبیل|البرز|ایلام|بوشهر|چهارمحال و بختیاری|خراسان جنوبی|خراسان رضوی|خراسان شمالی|خوزستان|زنجان|سمنان|سیستان و بلوچستان|فارس|قزوین|قم|کردستان|کرمان|کرمانشاه|کهگیلویه و بویراحمد|گلستان|گیلان|لرستان|مازندران|مرکزی|هرمزگان|همدان|یزد|"
 const LEVELS := "|none|under1|1to3|3to5|over5|"
+const SOURCES := "|friend|internet|social|kashan_park|"
+const GROUPS := "|heard_from|province|city|coding_experience|teaching_experience|lang|"
 
 mut ORIGINS := ","
 mut PER_IP := 20
@@ -70,6 +72,7 @@ struct Entry:
     pub hints: str = ""
     pub device: str = ""
     pub client: str = ""
+    pub heard: str = ""
 end
 
 func one(v: str): Vector<str>:
@@ -220,6 +223,10 @@ func read_entry(body: str, e &: Entry): str:
     if not in_set(LEVELS, e.coding):
         ret "coding_experience"
     end
+    e.heard = json.Get(body, "heard_from")
+    if e.heard.Len() > 0 and not in_set(SOURCES, e.heard):
+        ret "heard_from"
+    end
     e.lang = json.Get(body, "lang") == "en" ? "en" : "fa"
     if e.role == "student":
         e.month = number_of(json.Get(body, "birth_month"))
@@ -333,6 +340,7 @@ func save(e: Entry, ip: str): int:
     row.Push(e.hints)
     row.Push(e.device)
     row.Push(e.client)
+    row.Push(e.heard)
     aistore.Lock()
     defer aistore.Unlock()
     recent := aistore.OneText(
@@ -349,7 +357,7 @@ func save(e: Entry, ip: str): int:
         ret 409
     end
     ok := aistore.Run(
-        "INSERT INTO registrations (role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        "INSERT INTO registrations (role, first_name, last_name, province, city, mobile, calendar, birth_year, birth_month, birth_day, birth_year_gregorian, email, teaching_experience, coding_experience, intro, lang, ip, created, agent, accept_language, hints, device, client_info, heard_from) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         row
     )
     ret ok ? 201 : 500
@@ -412,6 +420,7 @@ func row_json(rows: mysql.Result): str:
     m.Push(json.Member("arch", info.arch))
     client := aistore.Text(rows, 23)
     m.Push(json.MemberRaw("client", str.StartsWith(client, "{") ? client : "{}"))
+    m.Push(json.Member("heard_from", aistore.Text(rows, 24)))
     ret json.Object(m)
 end
 
@@ -437,6 +446,25 @@ func provinces_json(): str:
     ret json.Array(items)
 end
 
+func groups_json(column: str, where: str, args: Vector<str>): str:
+    mut items := Vector {} as Vector<str>
+    mut rows := aistore.Stmt(
+        "SELECT " + column + ", SUM(role = 'student'), SUM(role = 'teacher'), COUNT(*) FROM registrations WHERE " +
+            where + " GROUP BY " + column + " ORDER BY COUNT(*) DESC, " + column,
+        args
+    )
+    until aistore.Next(rows):
+        mut m := Vector {} as Vector<str>
+        m.Push(json.Member("key", aistore.Text(rows, 0)))
+        m.Push(json.MemberRaw("students", number(aistore.Text(rows, 1))))
+        m.Push(json.MemberRaw("teachers", number(aistore.Text(rows, 2))))
+        m.Push(json.MemberRaw("total", number(aistore.Text(rows, 3))))
+        items.Push(json.Object(m))
+    end
+    aistore.Finish(rows)
+    ret json.Array(items)
+end
+
 func list_registrations(ctx: i64):
     if aiweb.NeedAdmin(ctx) == 0:
         ret
@@ -449,9 +477,14 @@ func list_registrations(ctx: i64):
     role := http.Query(ctx, "role")
     province := http.Query(ctx, "province")
     search := str.CharSubstr(ascii_digits(one_line(http.Query(ctx, "q"))), 0, NAME_MAX)
+    heard := http.Query(ctx, "heard")
+    asked_group := http.Query(ctx, "group")
+    group := in_set(GROUPS, asked_group) ? asked_group : "heard_from"
     mut where := "1 = 1"
-    if role == "student" or role == "teacher":
-        where += " AND role = ?1"
+    if heard == "none":
+        where += " AND heard_from = ''"
+    else in_set(SOURCES, heard):
+        where += " AND heard_from = ?5"
     end
     if province.Len() > 0:
         where += " AND province = ?2"
@@ -459,10 +492,15 @@ func list_registrations(ctx: i64):
     if search.Len() > 0:
         where += " AND (CONCAT(first_name, ' ', last_name) LIKE ?3 OR mobile LIKE ?3 OR email LIKE ?3 OR city LIKE ?3)"
     end
+    any_role := str.Clone(where)
+    if role == "student" or role == "teacher":
+        where += " AND role = ?1"
+    end
     mut args := one(role)
     args.Push(province)
     args.Push(escape_like(search))
     args.Push(str.FromInt((aistore.Now() - 604800) as int))
+    args.Push(heard)
     limit := all ? " LIMIT " + str.FromInt(EXPORT_ROWS) : " LIMIT " + str.FromInt(PAGE_ROWS) +
         " OFFSET " + str.FromInt(offset)
     empty := Vector {} as Vector<str>
@@ -502,6 +540,7 @@ func list_registrations(ctx: i64):
         )
     )
     provinces := provinces_json()
+    groups := groups_json(group, any_role, args)
     mut rows := aistore.Stmt(
         "SELECT " + COLUMNS + " FROM registrations WHERE " + where + " ORDER BY id DESC" + limit,
         args
@@ -516,6 +555,7 @@ func list_registrations(ctx: i64):
     out.Push(json.MemberRaw("total", total))
     out.Push(json.MemberRaw("stats", json.Object(stats)))
     out.Push(json.MemberRaw("provinces", provinces))
+    out.Push(json.MemberRaw("groups", groups))
     aiweb.Reply(ctx, 200, json.Object(out))
 end
 

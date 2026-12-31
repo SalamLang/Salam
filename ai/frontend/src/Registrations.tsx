@@ -24,6 +24,24 @@ function levelName(level: string): string {
   return level || "-";
 }
 
+const SOURCES = ["friend", "internet", "social", "kashan_park"];
+
+function sourceName(source: string): string {
+  if (source === "friend") return t("دوست", "A friend");
+  if (source === "internet") return t("اینترنت", "Internet");
+  if (source === "social") return t("شبکه‌های اجتماعی", "Social media");
+  if (source === "kashan_park") return t("پارک علم و فناوری دانشگاه کاشان", "University of Kashan Science and Technology Park");
+  return source || t("پاسخ داده نشده", "Not answered");
+}
+
+function groupName(group: string, key: string): string {
+  if (group === "heard_from") return sourceName(key);
+  if (group === "coding_experience") return levelName(key);
+  if (group === "teaching_experience") return key ? levelName(key) : t("دانش‌آموزان (بدون پاسخ)", "Students (not asked)");
+  if (group === "lang") return key === "en" ? "English" : "فارسی";
+  return key || "-";
+}
+
 function deviceKind(kind: string): string {
   if (kind === "mobile" || kind === "phone") return t("گوشی", "Phone");
   if (kind === "tablet") return t("تبلت", "Tablet");
@@ -65,6 +83,7 @@ const CSV_COLUMNS: { title: () => string; value: (r: Registration) => string }[]
   { title: () => t("تجربه‌ی برنامه‌نویسی", "Coding experience"), value: (r) => levelName(r.coding_experience) },
   { title: () => t("تجربه‌ی تدریس", "Teaching experience"), value: (r) => (r.teaching_experience ? levelName(r.teaching_experience) : "") },
   { title: () => t("معرفی", "Introduction"), value: (r) => r.intro },
+  { title: () => t("معرف", "Heard from"), value: (r) => (r.heard_from ? sourceName(r.heard_from) : "") },
   { title: () => t("زبان فرم", "Form language"), value: (r) => r.lang },
   { title: () => t("نوع دستگاه", "Device type"), value: (r) => deviceKind(r.device_kind) },
   { title: () => t("مدل دستگاه", "Device model"), value: (r) => r.device_model },
@@ -127,6 +146,7 @@ function Details({ r }: { r: Registration }) {
         <Fact label={t("ایمیل", "Email")} value={r.email} ltr />
         <Fact label={t("تجربه‌ی برنامه‌نویسی", "Coding experience")} value={levelName(r.coding_experience)} />
         <Fact label={t("تجربه‌ی تدریس", "Teaching experience")} value={r.teaching_experience ? levelName(r.teaching_experience) : ""} />
+        <Fact label={t("معرف", "Heard from")} value={r.heard_from ? sourceName(r.heard_from) : ""} />
         <Fact label={t("زبان فرم", "Form language")} value={r.lang === "en" ? "English" : "فارسی"} />
         <Fact label={t("زمان ثبت‌نام", "Registered at")} value={fmtDateTime(r.created)} />
         <Fact label={t("معرفی", "Introduction")} value={r.intro} wide />
@@ -159,6 +179,8 @@ function Details({ r }: { r: Registration }) {
 export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) => void }) {
   const [role, setRole] = useState("");
   const [province, setProvince] = useState("");
+  const [heard, setHeard] = useState("");
+  const [group, setGroup] = useState("heard_from");
   const [q, setQ] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
@@ -168,7 +190,7 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState("");
   const [round, setRound] = useState(0);
-  const filters: RegistrationFilters = { role, province, q: query };
+  const filters: RegistrationFilters = { role, province, heard, group, q: query };
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -183,14 +205,14 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
     setLoading(true);
     setError("");
     api
-      .adminRegistrations({ role, province, q: query }, offset)
+      .adminRegistrations({ role, province, heard, group, q: query }, offset)
       .then((r) => live && setData(r))
       .catch((e) => live && setError(errText(e, t("بارگذاری ثبت‌نام‌ها ناموفق بود.", "Could not load the sign-ups."))))
       .finally(() => live && setLoading(false));
     return () => {
       live = false;
     };
-  }, [role, province, query, offset, round]);
+  }, [role, province, heard, group, query, offset, round]);
 
   const exportCsv = async () => {
     setExporting(true);
@@ -214,6 +236,19 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
   ];
   const provinces = [{ value: "", label: t("همه‌ی استان‌ها", "All provinces") }, ...(data?.provinces ?? []).map((p) => ({ value: p.name, label: `${p.name} (${fmtNum(p.count)})` }))];
 
+  const sources = [{ value: "", label: t("همه‌ی معرف‌ها", "All sources") }, ...SOURCES.map((s) => ({ value: s, label: sourceName(s) })), { value: "none", label: sourceName("") }];
+  const groupOptions = [
+    { value: "heard_from", label: t("معرف", "Source") },
+    { value: "province", label: t("استان", "Province") },
+    { value: "city", label: t("شهر", "City") },
+    { value: "coding_experience", label: t("تجربه‌ی برنامه‌نویسی", "Coding experience") },
+    { value: "teaching_experience", label: t("تجربه‌ی تدریس", "Teaching experience") },
+    { value: "lang", label: t("زبان فرم", "Form language") },
+  ];
+  const groups = data?.groups ?? [];
+  const sum = groups.reduce((a, g) => ({ students: a.students + g.students, teachers: a.teachers + g.teachers, total: a.total + g.total }), { students: 0, teachers: 0, total: 0 });
+  const pickGroup = group === "heard_from" ? (key: string) => setHeard(key || "none") : group === "province" ? (key: string) => setProvince(key) : null;
+
   return (
     <>
       {data && (
@@ -223,6 +258,75 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
           <Tile label={t("مدرس‌ها", "Teachers")} value={data.stats.teachers} />
           <Tile label={t("۷ روز اخیر", "Last 7 days")} value={data.stats.week} />
         </div>
+      )}
+      {data && (
+        <section className="card panel">
+          <div className="panel-head">
+            <h3>{t("تعداد در هر گروه", "Counts by group")}</h3>
+            <div className="reg-tools">
+              <Select value={group} options={groupOptions} ariaLabel={t("گروه‌بندی بر اساس", "Group by")} onChange={setGroup} />
+            </div>
+          </div>
+          <div className={`table-wrap ${loading ? "busy" : ""}`}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">{groupOptions.find((o) => o.value === group)?.label}</th>
+                  <th scope="col">{t("دانش‌آموز", "Students")}</th>
+                  <th scope="col">{t("مدرس", "Teachers")}</th>
+                  <th scope="col">{t("جمع", "Total")}</th>
+                  <th scope="col">{t("سهم", "Share")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {groups.map((g) => (
+                  <tr key={g.key}>
+                    <td>
+                      {pickGroup ? (
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => {
+                            pickGroup(g.key);
+                            setOffset(0);
+                          }}
+                        >
+                          <bdi>{groupName(group, g.key)}</bdi>
+                        </button>
+                      ) : (
+                        <bdi>{groupName(group, g.key)}</bdi>
+                      )}
+                    </td>
+                    <td>{fmtNum(g.students)}</td>
+                    <td>{fmtNum(g.teachers)}</td>
+                    <td>{fmtNum(g.total)}</td>
+                    <td>
+                      {fmtNum(Math.round((g.total * 100) / Math.max(1, sum.total)))}
+                      {t("٪", "%")}
+                    </td>
+                  </tr>
+                ))}
+                {groups.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="empty-cell">
+                      {t("ثبت‌نامی با این فیلتر پیدا نشد.", "No sign-up matches these filters.")}
+                    </td>
+                  </tr>
+                ) : (
+                  <tr>
+                    <td>
+                      <strong>{t("جمع کل", "All groups")}</strong>
+                    </td>
+                    <td>{fmtNum(sum.students)}</td>
+                    <td>{fmtNum(sum.teachers)}</td>
+                    <td>{fmtNum(sum.total)}</td>
+                    <td />
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
       <section className="card panel">
         <div className="panel-head">
@@ -245,6 +349,15 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
             ariaLabel={t("نقش", "Role")}
             onChange={(v) => {
               setRole(v);
+              setOffset(0);
+            }}
+          />
+          <Select
+            value={heard}
+            options={sources}
+            ariaLabel={t("معرف", "Heard from")}
+            onChange={(v) => {
+              setHeard(v);
               setOffset(0);
             }}
           />
@@ -324,7 +437,7 @@ export function Registrations({ notify }: { notify: (msg: string, ok?: boolean) 
                   {rows.length === 0 && !loading && (
                     <tr>
                       <td colSpan={8} className="empty-cell">
-                        {role || province || query ? t("ثبت‌نامی با این فیلتر پیدا نشد.", "No sign-up matches these filters.") : t("هنوز کسی ثبت‌نام نکرده است.", "Nobody has signed up yet.")}
+                        {role || province || heard || query ? t("ثبت‌نامی با این فیلتر پیدا نشد.", "No sign-up matches these filters.") : t("هنوز کسی ثبت‌نام نکرده است.", "Nobody has signed up yet.")}
                       </td>
                     </tr>
                   )}

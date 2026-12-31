@@ -62,7 +62,7 @@ int main(int argc, char **argv)
         "import os\nfunc leave(code: int):\n    os.Exit(code)\nend\nfunc main:\n    println \"bye\"\n    leave(3)\n    println \"never\"\nend\n");
     write_file(
         loop_path,
-        "func main:\n    mut i := 0\n    until true:\n        i += 1\n    end\nend\n");
+        "func main:\n    mut i := 0\n    until i >= 0:\n        i = (i + 2) % 100\n    end\nend\n");
     write_file(fa_path, "تابع ریشه:\n    سرچاپ «سلام دنیا»\nپایان\n");
 
     salam_engine_boot(argv[1]);
@@ -123,6 +123,34 @@ int main(int argc, char **argv)
     expect(run("run", fa_path) == 0, "run: persian program");
     expect(run("run", exit_path) == 3, "run: second run after a stop");
     expect(run("check", ok_path) == 0, "cli: check");
+
+    const char *page = "mut count := 0\n\nfunc add():\n    count++\nend\n\n"
+                       "page:\n    title = \"T\"\n    button: click = add content = count end\nend\n";
+    expect(salam_engine_is_page(page) == 1, "is_page: a page file");
+    expect(salam_engine_is_page("صفحه:\n    عنوان = \"ص\"\nپایان\n") == 1,
+           "is_page: a persian page file");
+    expect(salam_engine_is_page(src) == 0, "is_page: a program");
+    expect(salam_engine_is_page("page:\n    x = (\n") == 0, "is_page: broken source");
+    char *c4 = salam_engine_check(page, "/tmp/a.salam", "auto");
+    expect(c4 && strlen(c4) == 0, "check: a page has no diagnostics");
+    salam_engine_free(c4);
+
+    char page_path[512], html_path[512], args[2048];
+    snprintf(page_path, sizeof page_path, "%s/page.salam", dir);
+    snprintf(html_path, sizeof html_path, "%s/preview.html", dir);
+    write_file(page_path, page);
+    snprintf(args, sizeof args,
+             "build\n%s\n--platform=web\n--inline\n--log-level=warn\n--output=%s",
+             page_path, html_path);
+    expect(salam_engine_cli(args) == 0, "build: a page for the preview");
+    char html[200000] = "";
+    FILE *hf = fopen(html_path, "r");
+    if (hf) {
+        html[fread(html, 1, sizeof html - 1, hf)] = 0;
+        fclose(hf);
+    }
+    expect(strstr(html, "<button") && strstr(html, "<script>"),
+           "build: the preview is one html file with its script");
 
     printf("%d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;

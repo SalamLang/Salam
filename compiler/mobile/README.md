@@ -30,6 +30,10 @@ android/ (Kotlin, framework Views)      ios/ (Swift, UIKit)
 - Programs run in the interpreter. Neither platform lets an app run a
   freshly built native binary, so `salam build` stays a desktop command;
   everything else the CLI does works on the phone.
+- Run shows a file that is a `page:` in a web view: `salam build
+--platform=web --inline` makes one HTML file with its script, so buttons,
+  state and components work offline. `salam_m_is_page` tells the two kinds of
+  file apart.
 - When embedded, `exit()` and `abort()` in a program end the run instead
   of the app, and Stop sets a flag the interpreter checks every few
   thousand steps. On Android runs happen in a separate `:engine` process,
@@ -73,4 +77,4 @@ compiler/mobile/engine/test/run.sh
 ```
 
 builds the engine for the host and checks tokens, diagnostics, stdin, exit
-codes and Stop through the same C API the apps use.
+codes, page builds and Stop through the same C API the apps use.

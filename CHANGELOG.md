@@ -590,6 +590,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The Android editor app keeps its toolbar and its symbol keys clear of the status bar, the navigation bar and the keyboard on Android 15 and newer, where they could not be tapped, and the navigation buttons are visible in the light theme.
+- The page preview of the Android and iOS editor apps works again (it called a command that no longer exists), and Run on a `page:` file opens the preview instead of waiting for a browser. The preview has a reload button, and on Android the messages and errors of the page. New files can start as a web page, and there are three more page examples: a counter, cards and a task list.
 - The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
 - Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
 - `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.

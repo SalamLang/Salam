@@ -92,6 +92,19 @@ object Analyzer {
         }
     }
 
+    fun isPage(
+        ctx: Context,
+        source: String,
+        done: (Boolean) -> Unit,
+    ) {
+        val app = ctx.applicationContext
+        worker.post {
+            bootNow(app)
+            val page = Engine.nativeIsPage(source)
+            main.post { done(page) }
+        }
+    }
+
     fun version(
         ctx: Context,
         done: (String) -> Unit,

@@ -197,6 +197,17 @@ JNIEXPORT jstring JNICALL Java_ir_salamlang_app_Engine_nativeDetect(JNIEnv *env,
     return r;
 }
 
+JNIEXPORT jboolean JNICALL Java_ir_salamlang_app_Engine_nativeIsPage(JNIEnv *env,
+                                                                     jclass cls,
+                                                                     jstring source)
+{
+    (void)cls;
+    char *s = utf8_from_jstring(env, source);
+    jboolean r = salam_engine_is_page(s) ? JNI_TRUE : JNI_FALSE;
+    free(s);
+    return r;
+}
+
 JNIEXPORT jstring JNICALL Java_ir_salamlang_app_Engine_nativeVersion(JNIEnv *env,
                                                                      jclass cls)
 {

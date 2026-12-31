@@ -363,7 +363,14 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
         if Engine.shared.isRunning {
             Engine.shared.stop()
         } else {
-            startJob(["run", file.lastPathComponent, "--backend=vm"], cwd: file.deletingLastPathComponent().path, interactive: true, done: nil)
+            Engine.shared.isPage(editor.textStorage.string) { [weak self] page in
+                guard let self = self else { return }
+                if page {
+                    self.previewPage()
+                } else {
+                    self.startJob(["run", self.file.lastPathComponent, "--backend=vm"], cwd: self.cwd, interactive: true, done: nil)
+                }
+            }
         }
     }
 
@@ -512,10 +519,14 @@ final class EditorViewController: UIViewController, UITextViewDelegate {
     private func previewPage() {
         let out = Workspace.cache.appendingPathComponent("preview.html")
         try? FileManager.default.removeItem(at: out)
-        startJob(["layout", "build", file.lastPathComponent, "--inline", "--output=" + out.path], cwd: cwd, interactive: false) { [weak self] rc in
+        let args = ["build", file.lastPathComponent, "--platform=web", "--inline", "--log-level=warn", "--output=" + out.path]
+        startJob(args, cwd: cwd, interactive: false) { [weak self] rc in
             guard let self = self, rc == 0, let html = try? String(contentsOf: out, encoding: .utf8) else { return }
             self.console.isHidden = true
             self.navigationController?.pushViewController(PreviewViewController(html: html), animated: true)
+        }
+        if Engine.shared.isRunning {
+            console.setStatus(L("building_page"), color: Palette.textDim)
         }
     }
 

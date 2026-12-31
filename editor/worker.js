@@ -1,10 +1,12 @@
 (() => {
   const version = new URL(self.location.href).searchParams.get("v");
+  const IDLE_MS = 50;
   const compile = {};
   let written = [];
   let live = false;
   let job = 0;
   let asked = 0;
+  let idle = 0;
   const tag = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   self.salamReadLine = () => {
@@ -56,21 +58,37 @@
     onAbort: () => self.postMessage({ type: "crash" }),
   };
 
+  function build({ src, lang, mode, stdin, files }) {
+    if (mode === "app") {
+      compile.stdin(stdin || "", "\n");
+      sync(files);
+    }
+    return compile[mode](src, lang);
+  }
+
+  function loadStd() {
+    try {
+      Module.salamLoadStd();
+    } catch (error) {
+      self.postMessage({ type: "crash", out: String(error) });
+    }
+  }
+
   self.addEventListener("message", (event) => {
-    const { id, src, lang, mode, stdin, files } = event.data;
+    const { id, prime } = event.data;
+    clearTimeout(idle);
     job = id;
     live = event.data.live;
     try {
-      if (mode === "app") {
-        compile.stdin(stdin || "", "\n");
-        sync(files);
+      const out = build(event.data);
+      if (!prime) {
+        const failed = Module._salam_web_last_failed() === 1;
+        const parse = Module._salam_web_parse_micros();
+        const exec = Module._salam_web_exec_micros();
+        const heap = Math.round((Module._sbrk(0) >>> 0) / 1024);
+        self.postMessage({ type: "done", id, out, failed, parse, exec, heap });
       }
-      const out = compile[mode](src, lang);
-      const failed = Module._salam_web_last_failed() === 1;
-      const parse = Module._salam_web_parse_micros();
-      const exec = Module._salam_web_exec_micros();
-      const heap = Math.round((Module._sbrk(0) >>> 0) / 1024);
-      self.postMessage({ type: "done", id, out, failed, parse, exec, heap });
+      idle = setTimeout(loadStd, prime ? 0 : IDLE_MS);
     } catch (error) {
       self.postMessage({ type: "crash", id, out: String(error) });
     }

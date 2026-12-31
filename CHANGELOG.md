@@ -590,6 +590,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler no longer crashes on a text block line without indentation when nothing but text without spaces follows it in the file; it reports the indentation error.
+- Structs with many fields that contain each other by value are reported at once; the check took exponential time and looked like a hang.
+- `salam check` and builds of large programs are faster: the ownership check looked through the whole function again for every call, and its state merges took quadratic time.
+- `style.Parse` frees the inner text of a quoted value for properties that take no text, such as `tilt = "10, -5"`.
 - A page whose only pictures are the poster of a `video` or the tiles of a `map view` keeps its image decoders. A release build with the LLVM backend left them out, so the pictures did not show.
 - The built-in linker links an `armeabi-v7a` Android library again when a Thumb function jumps to an ARM one, as the start files of NDK 30 do. It stopped with `Thumb branch out of range`, so without the NDK an app for 32-bit phones did not build for API 24. A stripped shared library (`--protect`) now keeps the section headers Android needs to load it.
 - `transfer.Upload` returned no id on Android 14 and later unless the app also used `device.network`: the app tool now declares `ACCESS_NETWORK_STATE`, which a job that waits for a network needs.

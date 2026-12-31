@@ -1,0 +1,634 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import math
+import time
+import calendar
+import gui.window
+
+const _GREG_FA := [
+    "ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن"
+    "ژوئیه", "اوت", "سپتامبر", "اکتبر", "نوامبر", "دسامبر"
+]
+
+const _WEEK_EN := ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+
+const _WEEK_JALALI_EN := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+const _WEEK_FA := ["یک", "دو", "سه", "چه", "پن", "جم", "شن"]
+
+const _WEEK_JALALI_FA := ["ی", "د", "س", "چ", "پ", "ج", "ش"]
+
+mut _cal_memo := _Cal {}
+mut _cal_ring := false
+
+struct _Cal:
+    pub root: int = -1
+    pub jalali: bool = false
+    pub week: int = 0
+    pub mode: str = "single"
+    pub year: int = 0
+    pub month: int = 0
+    pub first: int = 0
+    pub len: int = 30
+    pub lead: int = 0
+    pub rows: int = 5
+    pub today: int = 0
+    pub focus: int = 0
+    pub sel: Vector<int> = Vector {}
+end
+
+func _cal_forget():
+    _cal_memo.root = -1
+end
+
+func _day_parse(s: str): int:
+    if s.Len() != 10 or s.Find("-") != 4:
+        ret 0
+    end
+    ys := s.Substr(0, 4)
+    ms := s.Substr(5, 2)
+    ds := s.Substr(8, 2)
+    y := ys.ToInt()
+    m := ms.ToInt()
+    d := ds.ToInt()
+    _sfree(ys)
+    _sfree(ms)
+    _sfree(ds)
+    if not calendar.IsValidGregorianDate(y, m, d):
+        ret 0
+    end
+    ret calendar.GregorianToJDN(calendar.GregorianDate { year = y, month = m, day = d }) as int
+end
+
+func _day_iso(day: int): str:
+    ret calendar.FormatGregorian(calendar.JDNToGregorian(day as i64))
+end
+
+func _day_today(): int:
+    now := time.Now()
+    local := now + (time.LocalOffsetMinutesAt(now) as i64) * (60 as i64)
+    ret calendar.GregorianToJDN(calendar.EpochToGregorian(local)) as int
+end
+
+func _day_week(day: int): int:
+    ret (day + 1) % 7
+end
+
+func _days_of(text: str, cut: str): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut words := str.Split(text, cut)
+    each w in words:
+        d := _day_parse(w)
+        if d > 0:
+            out.Push(d)
+        end
+        _sfree(w)
+    end
+    words.Free()
+    ret out
+end
+
+func _month_first(jalali: bool, year: int, month: int): int:
+    if jalali:
+        ret calendar.JalaliToJDN(calendar.JalaliDate { year = year, month = month, day = 1 }) as int
+    end
+    ret calendar.GregorianToJDN(
+        calendar.GregorianDate { year = year, month = month, day = 1 }
+    ) as int
+end
+
+func _month_len(jalali: bool, year: int, month: int): int:
+    ret jalali ? calendar.DaysInJalaliMonth(year, month) : calendar.DaysInGregorianMonth(year, month)
+end
+
+func _day_parts(jalali: bool, day: int, year &: int, month &: int, date &: int):
+    if jalali:
+        j := calendar.JDNToJalali(day as i64)
+        year = j.year
+        month = j.month
+        date = j.day
+    else:
+        g := calendar.JDNToGregorian(day as i64)
+        year = g.year
+        month = g.month
+        date = g.day
+    end
+end
+
+func _cal_value(root: int): str:
+    c := _e.ctl[root]
+    ret c.has_value ? c.value : _attr(_e.dom, root, "data-value")
+end
+
+func _cal_of(root: int): _Cal:
+    if _cal_memo.root == root:
+        ret _cal_memo
+    end
+    _cal_memo.sel.Free()
+    mut c := _Cal { root = root }
+    c.jalali = _attr(_e.dom, root, "data-calendar") == "jalali"
+    c.week = ((_attr_f(root, "data-week-start", c.jalali ? 6.0 : 0.0) as int) % 7 + 7) % 7
+    mode := _attr(_e.dom, root, "data-mode")
+    c.mode = mode == "range" or mode == "multiple" ? mode : "single"
+    c.sel = _days_of(_cal_value(root), c.mode == "multiple" ? "," : "/")
+    c.today = _day_today()
+    start := c.sel.Len() > 0 ? c.sel[0] : c.today
+    mut date := 0
+    view := _e.ctl[root].cal_view
+    if view > 0:
+        c.year = view / 12
+        c.month = view % 12 + 1
+    else:
+        mut y := 0
+        mut m := 0
+        _day_parts(c.jalali, start, y, m, date)
+        c.year = y
+        c.month = m
+    end
+    c.first = _month_first(c.jalali, c.year, c.month)
+    c.len = _month_len(c.jalali, c.year, c.month)
+    c.lead = (_day_week(c.first) - c.week + 7) % 7
+    c.rows = (c.lead + c.len + 6) / 7
+    own := _e.ctl[root].cal_day
+    c.focus = own > 0 ? own : start
+    if c.focus < c.first or c.focus >= c.first + c.len:
+        c.focus = c.first
+    end
+    _cal_memo = c
+    ret c
+end
+
+func _cal_day(node: int): int:
+    root := _up_kind(node, "calendar")
+    if root < 0:
+        ret 0
+    end
+    c := _cal_of(root)
+    ret c.first - c.lead + (_attr_f(node, "data-cell", 0.0) as int)
+end
+
+func _cal_off(node: int): bool:
+    root := _up_kind(node, "calendar")
+    if root < 0:
+        ret false
+    end
+    ret _day_off(root, _cal_day(node))
+end
+
+func _day_off(root: int, day: int): bool:
+    lo := _day_parse(_attr(_e.dom, root, "data-min"))
+    hi := _day_parse(_attr(_e.dom, root, "data-max"))
+    if (lo > 0 and day < lo) or (hi > 0 and day > hi):
+        ret true
+    end
+    mut hit := false
+    days := _attr(_e.dom, root, "data-disabled-days")
+    if days.Len() > 0:
+        mut words := str.Split(days, ",")
+        each w in words:
+            t := str.Trim(w)
+            if t.Len() > 0 and t.ToInt() == _day_week(day):
+                hit = true
+            end
+            _sfree(t)
+            _sfree(w)
+        end
+        words.Free()
+    end
+    dates := _attr(_e.dom, root, "data-disabled-dates")
+    if not hit and dates.Len() > 0:
+        mut list := _days_of(dates, ",")
+        each d in list:
+            if d == day:
+                hit = true
+            end
+        end
+        list.Free()
+    end
+    ret hit
+end
+
+func _cal_flag(node: int, name: str): bool:
+    root := _up_kind(node, "calendar")
+    if root < 0:
+        ret false
+    end
+    c := _cal_of(root)
+    day := _cal_day(node)
+    range := c.mode == "range"
+    n := c.sel.Len()
+    switch name:
+        "data-outside": ret day < c.first or day >= c.first + c.len end
+        "data-today": ret day == c.today end
+        "data-selected":
+            each s in c.sel:
+                if s == day:
+                    ret true
+                end
+            end
+            ret false
+        end
+        "data-range-middle": ret range and n > 1 and day > c.sel[0] and day < c.sel[1] end
+        "data-range-start": ret range and n > 1 and c.sel[0] != c.sel[1] and day == c.sel[0] end
+        "data-range-end": ret range and n > 1 and c.sel[0] != c.sel[1] and day == c.sel[1] end
+        else: ret _flag(node, name) end
+    end
+    ret false
+end
+
+func _fa_page(): bool:
+    ret _lang_is_fa(_e.dom.lang)
+end
+
+func _day_number(n: int): str:
+    ret _local_digits(str.FromInt(n))
+end
+
+func _local_digits(plain: str): str:
+    if not _fa_page():
+        ret plain
+    end
+    mut b := str.NewBuilder()
+    p := (plain as void*) as u8*
+    repeat plain.Len() in i:
+        c := _hb(p, i)
+        if c >= 48 and c <= 57:
+            str.BufAppendChar(b, 0xDB)
+            str.BufAppendChar(b, 0xB0 + c - 48)
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    _sfree(plain)
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _month_name(jalali: bool, month: int): str:
+    fa := _fa_page()
+    if jalali:
+        ret fa ? calendar.JalaliMonthNameFa(month) : calendar.JalaliMonthNameEn(month)
+    end
+    ret fa ? _GREG_FA[month - 1] : calendar.GregorianMonthNameEn(month)
+end
+
+func _month_title(jalali: bool, year: int, month: int): str:
+    y := _day_number(year)
+    r := _month_name(jalali, month) + " " + y
+    _sfree(y)
+    ret r
+end
+
+func _day_title(jalali: bool, day: int): str:
+    mut y := 0
+    mut m := 0
+    mut d := 0
+    _day_parts(jalali, day, y, m, d)
+    date := _day_number(d)
+    year := _day_number(y)
+    mut r := ""
+    if jalali or _fa_page():
+        r = date + " " + _month_name(jalali, m) + " " + year
+    else:
+        r = _month_name(jalali, m) + " " + date + ", " + year
+    end
+    _sfree(date)
+    _sfree(year)
+    ret r
+end
+
+func _date_text(root: int): str:
+    v := _cal_value(root)
+    jalali := _attr(_e.dom, root, "data-calendar") == "jalali"
+    many := _attr(_e.dom, root, "data-mode") == "multiple"
+    mut days := _days_of(v, many ? "," : "/")
+    defer days.Free()
+    n := days.Len()
+    if n == 0:
+        ret ""
+    end
+    a := _day_title(jalali, days[0])
+    if n == 1:
+        ret a
+    end
+    if many:
+        _sfree(a)
+        count := _day_number(n)
+        r := count + (_fa_page() ? " تاریخ انتخاب شد" : " dates selected")
+        _sfree(count)
+        ret r
+    end
+    b := _day_title(jalali, days[1])
+    r := a + " - " + b
+    _sfree(a)
+    _sfree(b)
+    ret r
+end
+
+func _cal_text(holder: int, plain: str): str:
+    kind := _e.dom.nodes[holder].kind
+    if kind == "date picker value":
+        root := _up_kind(holder, "date picker")
+        r := _date_text(root)
+        if r.Len() == 0:
+            ret plain
+        end
+        ret _intern(r)
+    end
+    if kind == "chart name":
+        ret _chart_text_of(holder)
+    end
+    root := _up_kind(holder, "calendar")
+    if root < 0:
+        ret plain
+    end
+    c := _cal_of(root)
+    if kind == "calendar label":
+        ret _intern(_month_title(c.jalali, c.year, c.month))
+    end
+    if kind == "calendar weekday":
+        at := (c.week + (_attr_f(holder, "data-cell", 0.0) as int)) % 7
+        if _fa_page():
+            ret c.jalali ? _WEEK_JALALI_FA[at] : _WEEK_FA[at]
+        end
+        ret c.jalali ? _WEEK_JALALI_EN[at] : _WEEK_EN[at]
+    end
+    mut y := 0
+    mut m := 0
+    mut d := 0
+    _day_parts(c.jalali, _cal_day(holder), y, m, d)
+    ret _intern(_day_number(d))
+end
+
+func _is_cal_text(holder: int): bool:
+    switch _e.dom.nodes[holder].kind:
+        "calendar label", "calendar weekday", "calendar day", "date picker value", "chart name": ret true end
+        else: ret false end
+    end
+    ret false
+end
+
+func _cal_redo(root: int):
+    _cal_forget()
+    _restyle_tree(root)
+    _part_changed()
+end
+
+func _cal_view_set(root: int, year0: int, month0: int):
+    at := year0 * 12 + month0 - 1
+    mut c := _e.ctl.Ref(root)
+    c.cal_view = at
+end
+
+func _cal_shift(root: int, months: int):
+    c := _cal_of(root)
+    at := c.year * 12 + c.month - 1 + months
+    mut k := _e.ctl.Ref(root)
+    k.cal_view = at
+    k.cal_day = 0
+    _cal_redo(root)
+end
+
+func _cal_go(root: int, day: int):
+    jalali := _cal_of(root).jalali
+    mut y := 0
+    mut m := 0
+    mut d := 0
+    _day_parts(jalali, day, y, m, d)
+    _cal_view_set(root, y, m)
+    mut k := _e.ctl.Ref(root)
+    k.cal_day = day
+    _cal_redo(root)
+    c := _cal_of(root)
+    at := day - c.first + c.lead
+    mut cells := Vector {} as Vector<int>
+    _gather_kind(root, "calendar day", "", cells)
+    if at >= 0 and at < cells.Len():
+        _focus_into = _e.ctl[cells[at]].uid
+    end
+    cells.Free()
+end
+
+func _cal_write(c: _Cal, days: Vector<int>): str:
+    mut b := str.NewBuilder()
+    repeat days.Len() in i:
+        if i > 0:
+            str.BufAppend(b, c.mode == "multiple" ? "," : "/")
+        end
+        iso := _day_iso(days[i])
+        str.BufAppend(b, iso)
+        _sfree(iso)
+    end
+    if c.mode == "range" and days.Len() == 1:
+        str.BufAppend(b, "/")
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _cal_pick(node: int):
+    root := _up_kind(node, "calendar")
+    if root < 0 or _is_disabled(node):
+        ret
+    end
+    day := _cal_day(node)
+    c := _cal_of(root)
+    mut days := Vector {} as Vector<int>
+    if c.mode == "range" and c.sel.Len() == 1:
+        days.Push(math.MinI(day, c.sel[0]))
+        days.Push(math.MaxI(day, c.sel[0]))
+    else c.mode == "multiple":
+        mut placed := false
+        each s in c.sel:
+            if s == day:
+                placed = true
+                continue
+            end
+            if s > day and not placed:
+                days.Push(day)
+                placed = true
+            end
+            days.Push(s)
+        end
+        if not placed:
+            days.Push(day)
+        end
+    else:
+        days.Push(day)
+    end
+    done := c.mode == "single" or (c.mode == "range" and days.Len() == 2)
+    v := _cal_write(c, days)
+    days.Free()
+    _set_value(root, v)
+    _cal_ring = false
+    _cal_go(root, day)
+    picker := _up_kind(root, "date picker")
+    if picker >= 0:
+        _set_value(picker, v)
+        if done:
+            _focus_into = -1
+            _float_set(picker, false)
+            _set_focus(_trigger_focus(picker), false)
+        end
+    end
+    _sfree(v)
+    _fire(root, "change", true)
+    _fire(root, "ds-change", true)
+end
+
+func _cal_key(node: int, k: window.Key, mods: int): bool:
+    root := _up_kind(node, "calendar")
+    if root < 0:
+        ret false
+    end
+    c := _cal_of(root)
+    day := _cal_day(node)
+    ahead := _is_rtl(_e.cs[root]) ? -1 : 1
+    from := (_day_week(day) - c.week + 7) % 7
+    mut goal := 0
+    if k == window.Key.Right:
+        goal = day + ahead
+    else k == window.Key.Left:
+        goal = day - ahead
+    else k == window.Key.Down:
+        goal = day + 7
+    else k == window.Key.Up:
+        goal = day - 7
+    else k == window.Key.Home:
+        goal = day - from
+    else k == window.Key.End:
+        goal = day + 6 - from
+    else k == window.Key.PageDown or k == window.Key.PageUp:
+        mut y := 0
+        mut m := 0
+        mut d := 0
+        _day_parts(c.jalali, day, y, m, d)
+        far := (mods & window.mod_shift) != 0 ? 12 : 1
+        at := y * 12 + m - 1 + (k == window.Key.PageUp ? -far : far)
+        len := _month_len(c.jalali, at / 12, at % 12 + 1)
+        goal = _month_first(c.jalali, at / 12, at % 12 + 1) + math.MinI(d, len) - 1
+    else:
+        ret false
+    end
+    way := goal < day ? -1 : 1
+    mut tries := 0
+    until tries < 62 and _day_off(root, goal + way * tries):
+        tries++
+    end
+    if tries < 62:
+        _cal_ring = true
+        _cal_go(root, goal + way * tries)
+    end
+    ret true
+end
+
+func _cal_enter(picker: int):
+    mut cells := Vector {} as Vector<int>
+    _gather_kind(picker, "calendar day", "", cells)
+    each n in cells:
+        if _cal_stop(n):
+            _set_focus(n, false)
+        end
+    end
+    cells.Free()
+end
+
+func _cal_stop(node: int): bool:
+    root := _up_kind(node, "calendar")
+    ret root >= 0 and _cal_day(node) == _cal_of(root).focus
+end
+
+func _cal_begin(d &: _Dom, node: int):
+    if d.nodes[node].kind == "date picker":
+        t := _synth(d, node, "date picker trigger", "")
+        _ := _synth(d, t, "part icon", "calendar")
+        _ := _new_node(d, "#text", _synth(d, t, "date picker value", ""))
+        box := _synth(d, node, "date picker content", "")
+        _cal_fill(d, _synth(d, box, "calendar", ""))
+        ret
+    end
+    _cal_fill(d, node)
+end
+
+func _cal_nav(d &: _Dom, head: int, way: str, icon: str, fa: str, en: str):
+    b := _synth(d, head, "calendar nav", "")
+    _set_attr(d, b, "data-dir", way)
+    _set_attr(d, b, "aria-label", _part_word(d, fa, en))
+    _ := _synth(d, b, "part icon", icon)
+end
+
+func _cal_cell(d &: _Dom, row: int, kind: str, at: int):
+    cell := _synth(d, row, kind, "")
+    n := str.FromInt(at)
+    _set_attr(d, cell, "data-cell", n)
+    _sfree(n)
+    _ := _new_node(d, "#text", cell)
+end
+
+func _cal_fill(d &: _Dom, node: int):
+    head := _synth(d, node, "calendar head", "")
+    _cal_nav(d, head, "-1", "chevron-left", "ماه قبل", "Previous month")
+    label := _synth(d, head, "calendar label", "")
+    _set_attr(d, label, "aria-live", "polite")
+    _ := _new_node(d, "#text", label)
+    _cal_nav(d, head, "1", "chevron-right", "ماه بعد", "Next month")
+    grid := _synth(d, node, "calendar grid", "")
+    names := _synth(d, grid, "calendar weekdays", "")
+    repeat 7 in i:
+        _cal_cell(d, names, "calendar weekday", i)
+    end
+    repeat 6 in r:
+        row := _synth(d, grid, "calendar week", "")
+        n := str.FromInt(r)
+        _set_attr(d, row, "data-row", n)
+        _sfree(n)
+        repeat 7 in c:
+            _cal_cell(d, row, "calendar day", r * 7 + c)
+        end
+    end
+end
+
+func _cal_dir(d &: _Dom, node: int):
+    if _lang_is_fa(d.lang) and _attr(
+        d, node, "data-calendar"
+    ) == "jalali" and not _has_attr(d, node, "dir"):
+        _set_attr(d, node, "dir", "rtl")
+    end
+end
+
+func _cal_end(d &: _Dom, node: int):
+    if d.nodes[node].kind == "calendar":
+        _cal_dir(d, node)
+        ret
+    end
+    inner := _has_kid(d, _has_kid(d, node, "date picker content"), "calendar")
+    names := [
+        "data-calendar", "data-mode", "data-week-start", "data-min", "data-max",
+        "data-disabled-days", "data-disabled-dates", "data-value"
+    ]
+    repeat 8 in i:
+        if _has_attr(d, node, names[i]):
+            _set_attr(d, inner, names[i], _attr(d, node, names[i]))
+        end
+    end
+    _cal_dir(d, inner)
+    v := _has_kid(d, _has_kid(d, node, "date picker trigger"), "date picker value")
+    mut text := d.nodes.Ref(d.nodes[v].kids[0])
+    text.text = str.Clone(_pick_words(d, node, "data-placeholder", "انتخاب تاریخ", "Pick a date"))
+end

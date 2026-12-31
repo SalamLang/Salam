@@ -1,0 +1,479 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import gui.window
+
+mut _pk_root := -1
+mut _pk_node := -1
+
+func _pick_root(node: int): int:
+    mut n := node
+    until n >= 0:
+        if _e.dom.nodes[n].part:
+            switch _e.dom.nodes[n].kind:
+                "command", "combobox": ret n end
+                else: break end
+            end
+        end
+        n = _e.dom.nodes[n].parent
+    end
+    ret -1
+end
+
+func _is_pick_item(node: int): bool:
+    if node < 0 or not _e.dom.nodes[node].part:
+        ret false
+    end
+    kind := _e.dom.nodes[node].kind
+    ret kind == "command item" or kind == "combobox item"
+end
+
+func _pick_all(root: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    _gather_kind(root, _pick_kind(root), "", out)
+    ret out
+end
+
+func _pick_kind(root: int): str:
+    ret _e.dom.nodes[root].kind == "command" ? "command item" : "combobox item"
+end
+
+func _pick_field(root: int): int:
+    mut found := Vector {} as Vector<int>
+    defer found.Free()
+    _gather_kind(root, "command field", "", found)
+    ret found.Len() > 0 ? found[0] : -1
+end
+
+func _pick_query(root: int): str:
+    f := _pick_field(root)
+    if f < 0 or f >= _e.ctl.Len():
+        ret ""
+    end
+    trimmed := str.Trim(_control_value(f))
+    low := str.Lower(trimmed)
+    _sfree(trimmed)
+    ret low
+end
+
+func _pick_label(node: int): str:
+    own := _attr(_e.dom, node, "data-label")
+    if own.Len() > 0:
+        ret str.Clone(own)
+    end
+    raw := _text_of(_e.dom, node)
+    r := str.Trim(raw)
+    _sfree(raw)
+    ret r
+end
+
+func _pick_value(node: int): str:
+    v := _attr(_e.dom, node, "data-value")
+    if v.Len() > 0:
+        ret str.Clone(v)
+    end
+    ret _pick_label(node)
+end
+
+func _pick_match(node: int, query: str): bool:
+    if query.Len() == 0:
+        ret true
+    end
+    label := _pick_label(node)
+    whole := label + " " + _attr(_e.dom, node, "data-value") + " " + _attr(
+        _e.dom, node, "data-keywords"
+    )
+    hay := str.Lower(whole)
+    _sfree(label)
+    _sfree(whole)
+    mut words := str.Split(query, " ")
+    mut hit := true
+    each w in words:
+        if w.Len() > 0 and hay.Find(w) < 0:
+            hit = false
+        end
+        _sfree(w)
+    end
+    words.Free()
+    _sfree(hay)
+    ret hit
+end
+
+func _pick_any(root: int, under: int): bool:
+    query := _pick_query(root)
+    defer _sfree(query)
+    mut items := Vector {} as Vector<int>
+    defer items.Free()
+    _gather_kind(under, _pick_kind(root), "", items)
+    each i in items:
+        if _pick_match(i, query):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _pick_shown(node: int): bool:
+    root := _pick_root(node)
+    if root < 0:
+        ret true
+    end
+    switch _e.dom.nodes[node].kind:
+        "command item", "combobox item":
+            query := _pick_query(root)
+            hit := _pick_match(node, query)
+            _sfree(query)
+            ret hit
+        end
+        "command heading":
+            ret _attr(_e.dom, _e.dom.nodes[node].parent, "data-heading").Len() > 0
+        end
+        "command group": ret _pick_any(root, node) end
+        "command separator":
+            query := _pick_query(root)
+            bare := query.Len() == 0
+            _sfree(query)
+            ret bare
+        end
+        "command empty", "combobox empty": ret not _pick_any(root, root) end
+        "combobox clear": ret _flag(root, "data-clearable") and _picked_item(root) >= 0 end
+        else: ret true end
+    end
+    ret true
+end
+
+func _pick_live(root: int): Vector<int>:
+    query := _pick_query(root)
+    mut out := Vector {} as Vector<int>
+    mut items := _pick_all(root)
+    each i in items:
+        if not _is_disabled(i) and _pick_match(i, query):
+            out.Push(i)
+        end
+    end
+    items.Free()
+    _sfree(query)
+    ret out
+end
+
+func _pick_forget():
+    _cal_forget()
+    _pk_root = -1
+end
+
+func _pick_current(root: int): int:
+    if _pk_root == root:
+        ret _pk_node
+    end
+    mut items := _pick_live(root)
+    mut now := items.Len() > 0 ? items[0] : -1
+    mark := _e.ctl[root].opener
+    mut kept := false
+    each i in items:
+        if mark >= 0 and _e.ctl[i].uid == mark:
+            now = i
+            kept = true
+        end
+    end
+    if not kept and _e.dom.nodes[root].kind == "combobox":
+        query := _pick_query(root)
+        picked := _picked_item(root)
+        if query.Len() == 0 and picked >= 0 and not _is_disabled(picked):
+            now = picked
+        end
+        _sfree(query)
+    end
+    items.Free()
+    _pk_root = root
+    _pk_node = now
+    ret now
+end
+
+func _pick_marked(node: int): bool:
+    if not _is_pick_item(node):
+        ret false
+    end
+    root := _pick_root(node)
+    ret root >= 0 and _pick_current(root) == node
+end
+
+func _pick_mark(root: int, node: int, show: bool):
+    mut c := _e.ctl.Ref(root)
+    c.opener = node >= 0 ? _e.ctl[node].uid : -1
+    _pick_forget()
+    _e.states_dirty = true
+    if show and node >= 0:
+        _reveal(node)
+    end
+end
+
+func _pick_input(field: int):
+    if field >= _e.dom.nodes.Len() or _e.dom.nodes[field].kind != "command field":
+        ret
+    end
+    root := _pick_root(field)
+    if root >= 0:
+        _pick_mark(root, -1, false)
+        _part_changed()
+    end
+end
+
+func _pick_reset(root: int):
+    f := _pick_field(root)
+    if f >= 0 and _control_value(f).Len() > 0:
+        _set_value(f, "")
+        mut c := _e.ctl.Ref(f)
+        c.caret = 0
+        c.anchor = 0
+        _refresh_control(f)
+    end
+    _pick_mark(root, -1, false)
+end
+
+func _pick_enter(root: int):
+    _pick_reset(root)
+    f := _pick_field(root)
+    if f >= 0:
+        _set_focus(f, false)
+    end
+    now := _pick_current(root)
+    if now >= 0:
+        _reveal(now)
+    end
+end
+
+func _combo_set(root: int, v: str):
+    _set_value(root, v)
+    _pick_mark(root, -1, false)
+    _part_changed()
+    _fire(root, "change", true)
+    _fire(root, "ds-change", true)
+end
+
+func _pick_run(node: int):
+    root := _pick_root(node)
+    if root < 0 or _is_disabled(node):
+        ret
+    end
+    if _e.dom.nodes[root].kind == "combobox":
+        v := _pick_value(node)
+        same := v == _select_value(root)
+        _float_set(root, false)
+        _set_focus(_trigger_focus(root), false)
+        _combo_set(root, same ? "" : v)
+        _sfree(v)
+        ret
+    end
+    _fire(node, "ds-select", true)
+    d := _ancestor_k(root, _K_DIALOG)
+    if d >= 0 and _e.dom.nodes[d].kind == "command dialog":
+        _close_dialog(d)
+    end
+    href := _attr(_e.dom, node, "data-href")
+    if href.Len() > 0:
+        _navigate(href)
+    end
+end
+
+func _pick_key(field: int, k: window.Key): bool:
+    root := _pick_root(field)
+    if root < 0:
+        ret false
+    end
+    combo := _e.dom.nodes[root].kind == "combobox"
+    if k == window.Key.Tab:
+        if combo:
+            _float_set(root, false)
+        end
+        ret false
+    end
+    if k == window.Key.Enter:
+        now := _pick_current(root)
+        if now >= 0:
+            uid := _e.ctl[now].uid
+            _fire(now, "click", true)
+            if _uid_node(uid) == now:
+                _pick_run(now)
+            end
+        end
+        ret true
+    end
+    mut items := _pick_live(root)
+    defer items.Free()
+    n := items.Len()
+    now := _pick_current(root)
+    mut at := -1
+    repeat n in i:
+        if items[i] == now:
+            at = i
+        end
+    end
+    mut goal := -1
+    if k == window.Key.Down:
+        goal = at + 1
+    else k == window.Key.Up:
+        goal = at < 0 ? n - 1 : at - 1 + n
+    else k == window.Key.Home and not combo:
+        goal = 0
+    else k == window.Key.End and not combo:
+        goal = n - 1
+    else:
+        ret false
+    end
+    if n > 0:
+        _pick_mark(root, items[goal % n], true)
+    end
+    ret true
+end
+
+func _pick_hover(t: int):
+    mut n := t
+    until n >= 0 and not _is_pick_item(n):
+        n = _e.dom.nodes[n].parent
+    end
+    if n < 0 or _is_disabled(n):
+        ret
+    end
+    root := _pick_root(n)
+    if root >= 0 and _pick_current(root) != n:
+        _pick_mark(root, n, false)
+    end
+end
+
+func _pick_hotkey(name: str): bool:
+    if name.Len() == 0:
+        ret false
+    end
+    low := str.Lower(name)
+    defer _sfree(low)
+    repeat _e.dom.nodes.Len() in n:
+        if not _e.dom.nodes[n].part or _e.dom.nodes[n].kind != "command dialog":
+            continue
+        end
+        want := str.Lower(_attr(_e.dom, n, "data-hotkey"))
+        hit := want.Len() > 0 and want == low
+        _sfree(want)
+        if hit:
+            if _is_open(n):
+                _close_dialog(n)
+            else:
+                _dialog_open(n, _e.focus)
+            end
+            ret true
+        end
+    end
+    ret false
+end
+
+func _pick_begin(d &: _Dom, node: int):
+    switch d.nodes[node].kind:
+        "command dialog": _x := _synth(d, node, "command", "") break end
+        "command group":
+            _ := _new_node(d, "#text", _synth(d, node, "command heading", ""))
+            break
+        end
+        "command input":
+            _ := _synth(d, node, "part icon", "search")
+            _pick_field_add(d, node)
+            break
+        end
+        "combobox":
+            t := _synth(d, node, "combobox trigger", "")
+            v := _synth(d, t, "combobox value", "")
+            _ := _new_node(d, "#text", v)
+            _ := _synth(d, t, "part icon", "chevron-down")
+            clear := _synth(d, node, "combobox clear", "")
+            _set_attr(d, clear, "aria-label", _part_word(d, "پاک کردن", "Clear"))
+            _ := _synth(d, clear, "part icon", "x")
+            box := _synth(d, node, "combobox content", "")
+            find := _synth(d, box, "combobox search", "")
+            _ := _synth(d, find, "part icon", "search")
+            _pick_field_add(d, find)
+            _ := _synth(d, box, "combobox list", "")
+            _ := _synth(d, box, "combobox empty", "")
+            break
+        end
+        else: break end
+    end
+end
+
+func _pick_field_add(d &: _Dom, node: int):
+    f := _synth(d, node, "command field", "")
+    _set_attr(d, f, "type", "text")
+    _set_attr(d, f, "autocomplete", "off")
+    _set_attr(d, f, "spellcheck", "false")
+    _set_attr(d, f, "autocapitalize", "off")
+end
+
+func _pick_words(d: _Dom, node: int, name: str, fa: str, en: str): str:
+    own := _attr(d, node, name)
+    ret own.Len() > 0 ? own : _part_word(d, fa, en)
+end
+
+func _pick_end(d &: _Dom, node: int):
+    switch d.nodes[node].kind:
+        "command group":
+            h := _has_kid(d, node, "command heading")
+            mut text := d.nodes.Ref(d.nodes[h].kids[0])
+            text.text = str.Clone(_attr(d, node, "data-heading"))
+            if not _has_attr(d, node, "aria-label"):
+                _set_attr(d, node, "aria-label", _attr(d, node, "data-heading"))
+            end
+            break
+        end
+        "command input":
+            f := _has_kid(d, node, "command field")
+            _set_attr(d, f, "placeholder", _attr(d, node, "data-placeholder"))
+            break
+        end
+        "combobox item": _x := _synth(d, node, "part icon", "check") break end
+        "combobox":
+            t := _has_kid(d, node, "combobox trigger")
+            v := _has_kid(d, t, "combobox value")
+            mut text := d.nodes.Ref(d.nodes[v].kids[0])
+            text.text = str.Clone(
+                _pick_words(d, node, "data-placeholder", "انتخاب کنید...", "Select...")
+            )
+            box := _has_kid(d, node, "combobox content")
+            find := _has_kid(d, box, "combobox search")
+            _set_attr(
+                d,
+                _has_kid(d, find, "command field"),
+                "placeholder",
+                _pick_words(d, node, "data-search-placeholder", "جستجو...", "Search...")
+            )
+            _add_text(
+                d,
+                _has_kid(d, box, "combobox empty"),
+                _pick_words(d, node, "data-empty", "نتیجه‌ای پیدا نشد.", "No results found.")
+            )
+            break
+        end
+        else: break end
+    end
+end
+
+func _pick_inner(d: _Dom, node: int): int:
+    if not d.nodes[node].part:
+        ret -1
+    end
+    switch d.nodes[node].kind:
+        "command dialog": ret _has_kid(d, node, "command") end
+        "combobox": ret _has_kid(d, _has_kid(d, node, "combobox content"), "combobox list") end
+        else: ret -1 end
+    end
+    ret -1
+end

@@ -8,6 +8,12 @@ val appVersion = project.findProperty("appVersion")?.toString() ?: "1.0"
 val appVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 1
 val minSdkVersion = project.findProperty("minSdkVersion")?.toString()?.toIntOrNull() ?: 24
 val targetSdkVersion = project.findProperty("targetSdkVersion")?.toString()?.toIntOrNull() ?: 35
+val shrinkRules =
+    when (project.findProperty("shrink")?.toString()) {
+        "true" -> "shell.pro"
+        "core" -> "shell-core.pro"
+        else -> ""
+    }
 
 android {
     namespace = "ir.salamlang.host"
@@ -42,7 +48,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = shrinkRules.isNotEmpty()
+            if (shrinkRules.isNotEmpty()) {
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), shrinkRules)
+            }
             signingConfig =
                 if (storeFilePath.isNullOrBlank()) {
                     signingConfigs.getByName("debug")

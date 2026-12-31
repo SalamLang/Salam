@@ -177,7 +177,9 @@ The ELF header (`ET_EXEC`, entry at `_start`), the program headers, then the
 segment contents with file padding. A minimal section header table
 (`.text`, `.rodata`, `.data`, `.bss`, `.symtab`, `.strtab`, `.shstrtab`) is
 written so that `objdump`, `gdb` and `perf` can name functions. It can be
-stripped with `--strip`.
+stripped with `--strip`. A shared library keeps its section headers even
+then, without `.symtab` and `.strtab`: Android's loader refuses a library
+that has none.
 
 ### Debug sections
 
@@ -193,7 +195,8 @@ section resolves to its offset inside that output section, which is what the
 `.debug_line` need (the `ABS32`/`ABS64` types of i386, ARM, AArch64 and
 RISC-V are applied the same way). A relocation against code that garbage collection
 removed is written as 0, the usual tombstone. `--strip` drops them along
-with the section headers. The DWARF 5 that `-g` writes adds `.debug_addr`,
+with the section headers (a shared library keeps those of its loaded
+sections). The DWARF 5 that `-g` writes adds `.debug_addr`,
 `.debug_rnglists` and `.debug_loclists`; `DW_AT_addr_base` and the list
 offsets are relocations like the rest, and the list entries are offsets
 from the unit's base address, so each object's sections are concatenated
@@ -947,9 +950,15 @@ target.
 - ARM: `ldr pc, [pc, #-4]` and the target, Thumb bit included, so the load
   switches mode when it has to.
 - Thumb: `ldr.w pc, [pc]` and the target.
+- ARM in a position-independent image: `ldr ip, [pc, #4]; add ip, pc, ip;
+  bx ip` and the distance to the target, so it needs no text relocation.
+- Thumb in a position-independent image: `bx pc; nop`, then in ARM mode
+  `ldr ip, [pc]; add pc, pc, ip` and the distance.
 
-`x16` is the AAPCS64 register reserved for this, and an ARM thunk clobbers
-nothing. A conditional or test branch on AArch64 that does not reach is
+A dynamic AArch64 link gets no thunks: a branch out of reach is an error.
+`x16` is the AAPCS64 register reserved for this. An ARM thunk clobbers
+nothing in a fixed image and `ip`, which the AAPCS reserves for it, in a
+position-independent one. A conditional or test branch on AArch64 that does not reach is
 reported as an error rather than patched with a wrong offset.
 
 ### ARM unwind tables

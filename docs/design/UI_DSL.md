@@ -622,7 +622,7 @@ pub func FromArgb(v: u32): Color
 pub func Argb(c: Color): u32                     straight (not premultiplied), clamped to sRGB
 pub func Css(c: Color): str                      shortest CSS that every current browser renders the same
 pub func Mix(a: Color, b: Color, amount: f64): Color      in oklab
-pub func Lerp(a: Color, b: Color, t: f64): Color          for transitions, in oklab, premultiplied alpha
+pub func Lerp(a: Color, b: Color, t: f64): Color          in oklab, premultiplied alpha; transitions of styles use sRGB as browsers do
 ```
 
 `light dark(a, b)` parses to a colour with both variants kept (the exact

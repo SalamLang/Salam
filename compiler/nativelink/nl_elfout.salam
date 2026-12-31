@@ -280,6 +280,88 @@ func dyn_shdrs(l &: Nl, sh &: Vector<u8>, sh_names &: Vector<u8>, n &: int):
     n = n + 8 + ni
 end
 
+func tail_symbols(
+    l &: Nl,
+    tail &: Vector<u8>,
+    sh &: Vector<u8>,
+    sh_names &: Vector<u8>,
+    idx: Vector<int>,
+    n &: int
+):
+    base := l.file_size
+    psz := l.elf32 ? 4 : 8
+    mut syms := Vector {} as Vector<u8>
+    mut strs := Vector {} as Vector<u8>
+    strs.Push(0 as u8)
+    repeat (l.elf32 ? 16 : 24):
+        syms.Push(0 as u8)
+    end
+    mut nlocal := 1
+    repeat 2 in pass:
+        repeat l.os_sec.Len() in os:
+            if not sym_entry(l, os):
+                continue
+            end
+            bind := l.os_type[os] >> 4
+            if (pass == 0) != (bind == 0):
+                continue
+            end
+            s := l.os_sec[os]
+            tb_le(syms, tb_name(l, strs, l.os_name[os]), 4)
+            if l.elf32:
+                tb_le(syms, sym_addr(l, os), 4)
+                tb_le(syms, l.os_size[os], 4)
+                syms.Push(l.os_type[os] as u8)
+                syms.Push(0 as u8)
+                tb_le(syms, idx[l.s_oc[s]] as i64, 2)
+            else:
+                syms.Push(l.os_type[os] as u8)
+                syms.Push(0 as u8)
+                tb_le(syms, idx[l.s_oc[s]] as i64, 2)
+                tb_le(syms, sym_addr(l, os), 8)
+                tb_le(syms, l.os_size[os], 8)
+            end
+            if pass == 0:
+                nlocal++
+            end
+        end
+    end
+    tb_pad(tail, base, 8)
+    symoff := base + (tail.Len() as i64)
+    vb_add(tail, syms)
+    stroff := base + (tail.Len() as i64)
+    vb_add(tail, strs)
+    shdr(
+        sh,
+        tb_cstr(sh_names, ".symtab"),
+        2,
+        0,
+        0 as i64,
+        symoff,
+        syms.Len() as i64,
+        n + 1,
+        nlocal,
+        psz as i64,
+        (l.elf32 ? 16 : 24) as i64
+    )
+    shdr(
+        sh,
+        tb_cstr(sh_names, ".strtab"),
+        3,
+        0,
+        0 as i64,
+        stroff,
+        strs.Len() as i64,
+        0,
+        0,
+        1 as i64,
+        0 as i64
+    )
+    n += 2
+    syms.Free()
+    strs.Free()
+end
+
 func build_tail(l &: Nl, tail &: Vector<u8>, shoff &: i64, shnum &: int, shstr &: int):
     g_nl32 = l.elf32
     psz := l.elf32 ? 4 : 8
@@ -355,73 +437,9 @@ func build_tail(l &: Nl, tail &: Vector<u8>, shoff &: i64, shnum &: int, shstr &
         )
         n++
     end
-    mut syms := Vector {} as Vector<u8>
-    mut strs := Vector {} as Vector<u8>
-    strs.Push(0 as u8)
-    repeat (l.elf32 ? 16 : 24):
-        syms.Push(0 as u8)
+    if not l.strip:
+        tail_symbols(l, tail, sh, sh_names, idx, n)
     end
-    mut nlocal := 1
-    repeat 2 in pass:
-        repeat l.os_sec.Len() in os:
-            if not sym_entry(l, os):
-                continue
-            end
-            bind := l.os_type[os] >> 4
-            if (pass == 0) != (bind == 0):
-                continue
-            end
-            s := l.os_sec[os]
-            tb_le(syms, tb_name(l, strs, l.os_name[os]), 4)
-            if l.elf32:
-                tb_le(syms, sym_addr(l, os), 4)
-                tb_le(syms, l.os_size[os], 4)
-                syms.Push(l.os_type[os] as u8)
-                syms.Push(0 as u8)
-                tb_le(syms, idx[l.s_oc[s]] as i64, 2)
-            else:
-                syms.Push(l.os_type[os] as u8)
-                syms.Push(0 as u8)
-                tb_le(syms, idx[l.s_oc[s]] as i64, 2)
-                tb_le(syms, sym_addr(l, os), 8)
-                tb_le(syms, l.os_size[os], 8)
-            end
-            if pass == 0:
-                nlocal++
-            end
-        end
-    end
-    tb_pad(tail, base, 8)
-    symoff := base + (tail.Len() as i64)
-    vb_add(tail, syms)
-    stroff := base + (tail.Len() as i64)
-    vb_add(tail, strs)
-    shdr(
-        sh,
-        tb_cstr(sh_names, ".symtab"),
-        2,
-        0,
-        0 as i64,
-        symoff,
-        syms.Len() as i64,
-        n + 1,
-        nlocal,
-        psz as i64,
-        (l.elf32 ? 16 : 24) as i64
-    )
-    shdr(
-        sh,
-        tb_cstr(sh_names, ".strtab"),
-        3,
-        0,
-        0 as i64,
-        stroff,
-        strs.Len() as i64,
-        0,
-        0,
-        1 as i64,
-        0 as i64
-    )
     shstr_nm := tb_cstr(sh_names, ".shstrtab")
     shsoff := base + (tail.Len() as i64)
     vb_add(tail, sh_names)
@@ -429,13 +447,11 @@ func build_tail(l &: Nl, tail &: Vector<u8>, shoff &: i64, shnum &: int, shstr &
     tb_pad(tail, base, 8)
     shoff = base + (tail.Len() as i64)
     vb_add(tail, sh)
-    shnum = n + 3
-    shstr = n + 2
+    shnum = n + 1
+    shstr = n
     idx.Free()
     sh.Free()
     sh_names.Free()
-    syms.Free()
-    strs.Free()
 end
 
 func write_exe(l &: Nl, out: str):
@@ -455,7 +471,7 @@ func write_exe(l &: Nl, out: str):
     mut shoff := 0 as i64
     mut shnum := 0
     mut shstr := 0
-    if not l.strip:
+    if not l.strip or l.shared:
         build_tail(l, tail, shoff, shnum, shstr)
     end
     ehs := l.elf32 ? 52 : 64

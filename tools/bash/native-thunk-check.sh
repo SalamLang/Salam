@@ -38,6 +38,7 @@ func main:
     if str.Equals(a.Get(1), "pe"):
         nl.SetWindows(l)
     else str.Equals(a.Get(1), "pie"):
+        nl.SetPie(l)
         nl.SetStaticPie(l)
     else str.Equals(a.Get(1), "so"):
         nl.SetShared(l, "libthunk.so")
@@ -209,6 +210,11 @@ run_case() {
     fi
     if ! ./link "$mode" "$name.out" "$name.o" >"$name.err" 2>&1; then
         echo "FAIL $name ($mode): $(head -c 200 "$name.err")"
+        bad=$((bad + 1))
+        return
+    fi
+    if [ "$mode" = pie ] && [ "$(od -An -tu2 -j16 -N2 "$name.out" | tr -d ' ')" != 3 ]; then
+        echo "FAIL $name ($mode): not a position-independent image"
         bad=$((bad + 1))
         return
     fi

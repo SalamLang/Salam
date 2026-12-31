@@ -90,11 +90,11 @@ The build prints the size of each library and of the APK. `--size` builds for si
 
 | arm64-v8a build                    | libsalamapp.so | APK     |
 | ---------------------------------- | -------------- | ------- |
-| `-O2`, symbols kept (`--no-strip`) | 1,755,744      | 917,572 |
-| `-O2`, stripped (release default)  | 1,504,304      | 859,295 |
-| `--size`                           | 1,324,560      | 770,529 |
+| `-O2`, symbols kept (`--no-strip`) | 1,595,000      | 866,980 |
+| `-O2`, stripped (release default)  | 1,364,136      | 812,604 |
+| `--size`                           | 1,010,376      | 654,016 |
 
-`--size` makes this APK about 10 percent smaller. With `--abi all --size --split` the three APKs are 770,529 (arm64-v8a), 781,030 (armeabi-v7a) and 745,221 (x86_64). These were measured with the NDK 30.0.16248370 on one example; your app will differ. What an app does not use stays out of it: an app that uses the camera, Bluetooth or another device feature gets a larger Java part, and a page with images gets the image decoders.
+`--size` makes this APK about 20 percent smaller. With `--abi all --size --split` the three APKs are 654,016 (arm64-v8a), 665,482 (armeabi-v7a) and 635,493 (x86_64). These were measured with the NDK 30.0.16248370 on one example; your app will differ. What an app does not use stays out of it: an app that uses the camera, Bluetooth or another device feature gets a larger Java part, and a page with images gets the image decoders.
 
 ## Gradle, when you want it {#gradle}
 

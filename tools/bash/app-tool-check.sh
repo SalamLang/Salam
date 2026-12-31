@@ -209,4 +209,28 @@ if readelf -W --dyn-syms "$small" | grep -E ' (FUNC|OBJECT) .* [0-9]+ [A-Za-z_]'
     failed=1
 fi
 
+images=$WORK/images
+mkdir -p "$images/plain" "$images/video" "$images/map"
+cp "$hello/main.salam" "$images/plain/main.salam"
+printf 'page:\n    video:\n        source = "a.mp4"\n        poster = "a.png"\n    end\nend\n' >"$images/video/main.salam"
+printf 'page:\n    map view:\n        latitude = "35.7"\n        longitude = "51.4"\n        zoom level = "3"\n        tile url = "tiles/{z}/{x}/{y}.png"\n    end\nend\n' >"$images/map/main.salam"
+for page in plain video map; do
+    (cd "$images/$page" && "$SALAM" build main.salam --ui=native --backend=c --emit-c --release --target=x86_64-linux-android24 --output=app --log-level=warn) >"$images/$page.txt" 2>&1 || {
+        cat "$images/$page.txt" >&2
+        failed=1
+    }
+    left=no
+    if grep -rqF 'left out of this build' "$images/$page"; then
+        left=yes
+    fi
+    want=no
+    if [ "$page" = plain ]; then
+        want=yes
+    fi
+    if [ "$left" != "$want" ]; then
+        echo "app-tool-check: the $page page: image decoders left out: $left, expected $want" >&2
+        failed=1
+    fi
+done
+
 exit "$failed"

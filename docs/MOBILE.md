@@ -163,13 +163,13 @@ measured with the NDK 30.0.16248370, sizes in bytes:
 
 | arm64-v8a build | libsalamapp.so | APK |
 | --- | --- | --- |
-| `-O2`, symbols kept (`--no-strip`) | 1,755,744 | 917,572 |
-| `-O2`, stripped (release default) | 1,504,304 | 859,295 |
-| `--size` (`-Oz`, `--icf=all`, stripped) | 1,324,560 | 770,529 |
+| `-O2`, symbols kept (`--no-strip`) | 1,595,000 | 866,980 |
+| `-O2`, stripped (release default) | 1,364,136 | 812,604 |
+| `--size` (`-Oz`, `--icf=all`, stripped) | 1,010,376 | 654,016 |
 
-`--size` makes this APK about 10 percent smaller than the default. With `--abi all`,
-`--size` and `--split` the APKs are 770,529 (arm64-v8a), 781,030 (armeabi-v7a) and
-745,221 (x86_64) bytes. Build with `--keep`
+`--size` makes this APK about 20 percent smaller than the default. With `--abi all`,
+`--size` and `--split` the APKs are 654,016 (arm64-v8a), 665,482 (armeabi-v7a) and
+635,493 (x86_64) bytes. Build with `--keep`
 to see what a library was built for:
 `file out/project/app/src/main/jniLibs/x86_64/libsalamapp.so`.
 
@@ -574,8 +574,8 @@ iOS). The next launch shows the text in a dialog, logs it and moves the file to
 `crash.last.txt`. On iOS a frame shows the nearest exported symbol, so a private
 function appears under a neighbour, and SIGTERM flushes the output and exits.
 
-On Android a debug build, or a release build with `--no-strip`, names every
-function. A stripped release build prints addresses only. Build it with `--keep`
+On Android a debug build without `--size`, or any build with `--no-strip`, names
+every function. A stripped build prints addresses only. Build it with `--keep`
 and the library with its symbols stays in `out/work/<abi>/libsalamapp.so`; look
 an address up with the NDK's
 `llvm-symbolizer --obj=out/work/arm64-v8a/libsalamapp.so 0x1234`. Keep that file

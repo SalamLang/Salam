@@ -428,6 +428,7 @@
       calendar: jalali ? "jalali" : "gregorian",
       birth_year: year.value,
       coding_experience: form.elements.coding_experience.value,
+      heard_from: form.elements.heard_from.value,
       lang,
       website: form.elements.website.value,
     };

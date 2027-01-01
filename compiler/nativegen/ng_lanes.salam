@@ -1,0 +1,291 @@
+package nativegen
+
+import str
+
+const VOP_PALIGNR := 0x3A0F
+const VOP_SHAMSG1 := 0x48CC
+const VOP_SHAMSG2 := 0x48CD
+
+const VX_OP := 1 << 16
+const VX_IMM := 2 << 16
+const VX_SHIFT := 3 << 16
+const VX_ORDER := 4 << 16
+const VX_MASK := 5 << 16
+const VX_ROUNDS := 6 << 16
+const VX_SUM := 7 << 16
+const VX_LOW := 8 << 16
+const VX_HIGH := 9 << 16
+const VX_JOIN := 10 << 16
+
+func vop_bare(cc: int): bool:
+    ret cc == VOP_SHAMSG1 or cc == VOP_SHAMSG2
+end
+
+func vop_has_imm(cc: int): bool:
+    ret cc == VOP_PALIGNR
+end
+
+func vx_guarded(x: int): bool:
+    ret x == VX_ROUNDS or (x & 65535) > 0x3000
+end
+
+func vx_code(nm: str): int:
+    switch nm:
+        "Add8": ret VX_OP | 0xFC end
+        "Sub8": ret VX_OP | 0xF8 end
+        "SubSat8": ret VX_OP | 0xD8 end
+        "Min8": ret VX_OP | 0xDA end
+        "Eq8": ret VX_OP | 0x74 end
+        "Gt8": ret VX_OP | 0x64 end
+        "Add32": ret VX_OP | 0xFE end
+        "Add64": ret VX_OP | 0xD4 end
+        "ZipLow8": ret VX_OP | 0x60 end
+        "ZipHigh8": ret VX_OP | 0x68 end
+        "ZipLow32": ret VX_OP | 0x62 end
+        "ZipHigh32": ret VX_OP | 0x6A end
+        "ZipLow64": ret VX_OP | 0x6C end
+        "ZipHigh64": ret VX_OP | 0x6D end
+        "Narrow16": ret VX_OP | 0x67 end
+        "Shuffle8": ret VX_OP | VOP_PSHUFB end
+        "Sha256Near": ret VX_OP | VOP_SHAMSG1 end
+        "Sha256Far": ret VX_OP | VOP_SHAMSG2 end
+        "Align8": ret VX_IMM | VOP_PALIGNR end
+        "Shl16": ret VX_SHIFT | 0x716 end
+        "Shr16": ret VX_SHIFT | 0x712 end
+        "Shl32": ret VX_SHIFT | 0x726 end
+        "Shr32": ret VX_SHIFT | 0x722 end
+        "Shuffle32": ret VX_ORDER end
+        "Mask8": ret VX_MASK end
+        "SumBytes": ret VX_SUM end
+        "Sha256Rounds": ret VX_ROUNDS end
+        "Join": ret VX_JOIN end
+    end
+    ret -1
+end
+
+func vx_call(g &: Ng, rt: int, callee: int, ps: int, na: int): int:
+    nm := tab_str(g.syms, g.v_def[callee])
+    if nm == "llvm.salam.cpuid":
+        c := emit_ins(g, OP_CPUID, T_I32, g.pool[ps], g.pool[ps + 3], -1)
+        g.i_x[c] = g.v_i[g.pool[ps + 6]] as int
+        ret c
+    end
+    x := vx_code(str.Substr(nm, 16, str.Len(nm) - 16))
+    if x < 0:
+        fail(g, "native backend: unknown lane operation " + nm)
+        ret -1
+    end
+    kind := x & ~65535
+    i := emit_ins(g, OP_VX, rt == T_I128 ? T_V2I64 : rt, g.pool[ps], -1, -1)
+    g.i_x[i] = x
+    if kind == VX_SHIFT or kind == VX_ORDER:
+        g.i_d[i] = g.v_i[g.pool[ps + 3]]
+    else na > 1:
+        g.i_b[i] = g.pool[ps + 3]
+    end
+    if kind == VX_ROUNDS: g.i_c[i] = g.pool[ps + 6] end
+    if kind == VX_IMM: g.i_d[i] = g.v_i[g.pool[ps + 6]] end
+    g.vx_seen = true
+    ret i
+end
+
+func vx_new(g &: Ng, at: int, x: int, ty: int, a: int, b: int): int:
+    r := lg_ins(g, at, OP_VX, ty, a, b)
+    g.i_x[g.v_def[r]] = x
+    ret r
+end
+
+func wx_halves(g &: Ng, v: int, lo &: int, hi &: int):
+    mut at := g.i_next[g.v_def[v]]
+    until g.i_op[at] == OP_PHI: at = g.i_next[at] end
+    lo = vx_new(g, at, VX_LOW, T_I64, v, -1)
+    hi = vx_new(g, at, VX_HIGH, T_I64, v, -1)
+end
+
+func wx_vec(g &: Ng, l &: Lg, at: int, v: int): int:
+    if v < 0 or g.v_ty[v] != T_I128: ret v end
+    mut lo := 0
+    mut hi := 0
+    wl_pair(g, l, v, lo, hi)
+    ret vx_new(g, at, VX_JOIN, T_V2I64, lo, hi)
+end
+
+func wx_type(g &: Ng, i: int):
+    g.i_ty[i] = T_V2I64
+    if g.i_res[i] >= 0: g.v_ty[g.i_res[i]] = T_V2I64 end
+end
+
+func wx_one(g &: Ng, l &: Lg, i: int): bool:
+    op := g.i_op[i]
+    if op == OP_ALLOCA:
+        if g.i_x[i] == T_I128 and g.i_d[i] <= 1: g.i_x[i] = T_V2I64 end
+        ret false
+    end
+    if op == OP_VX:
+        g.i_a[i] = wx_vec(g, l, i, g.i_a[i])
+        g.i_b[i] = wx_vec(g, l, i, g.i_b[i])
+        g.i_c[i] = wx_vec(g, l, i, g.i_c[i])
+        ret true
+    end
+    if op == OP_STORE and is_w128(g, g.i_a[i]):
+        g.i_a[i] = wx_vec(g, l, i, g.i_a[i])
+        ret true
+    end
+    if g.i_ty[i] != T_I128: ret false end
+    if op == OP_LOAD or op == OP_PHI:
+        wx_type(g, i)
+        ret true
+    end
+    if op == OP_AND or op == OP_OR or op == OP_XOR:
+        g.i_a[i] = wx_vec(g, l, i, g.i_a[i])
+        g.i_b[i] = wx_vec(g, l, i, g.i_b[i])
+        g.i_x[i] = VX_OP | (op == OP_AND ? 0xDB : (op == OP_OR ? 0xEB : 0xEF))
+        g.i_op[i] = OP_VX
+        wx_type(g, i)
+        ret true
+    end
+    ret false
+end
+
+func wx_phis(g &: Ng, l &: Lg):
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0 and g.i_op[i] == OP_PHI:
+            if g.i_ty[i] == T_V2I64:
+                repeat g.i_pcount[i] in k:
+                    p := g.i_ps[i] + 2 * k
+                    g.pool[p] = wx_vec(g, l, g.b_last[g.pool[p + 1]], resolve(g, g.pool[p]))
+                end
+            end
+            i = g.i_next[i]
+        end
+    end
+end
+
+func vx_def(g &: Ng, v: int, x: int): int:
+    if v < 0 or g.v_kind[v] != VK_INS: ret -1 end
+    d := g.v_def[v]
+    ret g.i_op[d] == OP_VX and g.i_x[d] == x ? d : -1
+end
+
+func vx_fold(g &: Ng, i: int): bool:
+    x := g.i_x[i]
+    if x == VX_JOIN:
+        lo := vx_def(g, g.i_a[i], VX_LOW)
+        hi := vx_def(g, g.i_b[i], VX_HIGH)
+        if lo < 0 or hi < 0 or g.i_a[lo] != g.i_a[hi]: ret false end
+        replace_res(g, i, g.i_a[lo])
+        ret true
+    end
+    if x == VX_LOW or x == VX_HIGH:
+        d := vx_def(g, g.i_a[i], VX_JOIN)
+        if d < 0: ret false end
+        replace_res(g, i, x == VX_LOW ? g.i_a[d] : g.i_b[d])
+        ret true
+    end
+    ret false
+end
+
+func isel_vx_join(g &: Ng, i: int):
+    a := g.i_a[i]
+    b := g.i_b[i]
+    a0 := is_cint(g, a)
+    b0 := is_cint(g, b)
+    r := wide_reg(g)
+    if a0 and b0:
+        if g.v_i[a] == 0 and g.v_i[b] == 0:
+            _z := e_rr(g, M_XORPS, 16, r, r)
+        else:
+            _l := e_rm(g, M_VLD, 16, r, vec_const(g, g.v_i[a], g.v_i[b]))
+        end
+        set_res(g, i, r)
+        ret
+    end
+    _m := e_rr(g, M_MOVQ_XG, 8, r, use_reg(g, a))
+    if not (b0 and g.v_i[b] == 0):
+        if a == b:
+            vop(g, 0x6C, r, r)
+        else:
+            h := wide_reg(g)
+            _n := e_rr(g, M_MOVQ_XG, 8, h, use_reg(g, b))
+            vop(g, 0x6C, r, h)
+        end
+    end
+    set_res(g, i, r)
+end
+
+func isel_vx(g &: Ng, i: int):
+    x := g.i_x[i]
+    cc := x & 65535
+    kind := x - cc
+    if kind == VX_JOIN:
+        isel_vx_join(g, i)
+        ret
+    end
+    a := use_reg(g, g.i_a[i])
+    switch kind:
+        VX_LOW, VX_HIGH:
+            mut s := a
+            if kind == VX_HIGH:
+                s = wide_reg(g)
+                h := e_rr(g, M_PSHUFD, 16, s, a)
+                g.mc.imm[h] = 0xEE
+            end
+            r := gpr(g)
+            _m := e_rr(g, M_MOVQ_GX, 8, r, s)
+            set_res(g, i, r)
+            ret
+        end
+        VX_MASK:
+            k := gpr(g)
+            _v := e_rr(g, M_VMSK, 4, k, a)
+            set_res(g, i, k)
+            ret
+        end
+        VX_ORDER:
+            o := wide_reg(g)
+            p := e_rr(g, M_PSHUFD, 16, o, a)
+            g.mc.imm[p] = g.i_d[i] & 255
+            set_res(g, i, o)
+            ret
+        end
+    end
+    b := kind == VX_SHIFT or kind == VX_SUM ? -1 : use_reg(g, g.i_b[i])
+    w := kind == VX_ROUNDS ? use_reg(g, g.i_c[i]) : -1
+    d := rcopy(g, a)
+    switch kind:
+        VX_SHIFT:
+            vshi(g, d, cc >> 4, cc & 15, g.i_d[i])
+            break
+        end
+        VX_SUM:
+            z := wide_reg(g)
+            _z := e_rr(g, M_XORPS, 16, z, z)
+            vop(g, 0xF6, d, z)
+            break
+        end
+        VX_ROUNDS:
+            g.mc.vhint[w] = XMM0
+            _c := e_copy(g, XMM0, w)
+            _s := e_rr(g, M_SHAR, 16, d, b)
+            break
+        end
+        else:
+            vop(g, cc, d, b)
+            if kind == VX_IMM: g.mc.imm[g.mc.op.Len() - 1] = g.i_d[i] end
+            break
+        end
+    end
+    set_res(g, i, d)
+end
+
+func isel_cpuid(g &: Ng, i: int):
+    leaf := use_reg(g, g.i_a[i])
+    sub := use_reg(g, g.i_b[i])
+    _c := e_copy(g, RCX, sub)
+    _a := e_copy(g, RAX, leaf)
+    _q := mi_new(g, M_CPUID, 4)
+    r := gpr(g)
+    _m := e_copy(g, r, [RAX, R8, RCX, RDX][g.i_x[i] & 3])
+    set_res(g, i, r)
+end

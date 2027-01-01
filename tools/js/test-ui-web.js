@@ -58,7 +58,16 @@ function browserPath() {
     else if (cmd === "type") await page.keyboard.type(arg);
     else if (cmd === "key") await page.keyboard.press(arg);
     else if (cmd === "wait") await page.waitForTimeout(Number(arg));
-    else if (cmd === "resize") {
+    else if (cmd === "drag") {
+      const [x0, y0, x1, y1] = arg.split(" ").map(Number);
+      await page.mouse.move(x0, y0);
+      await page.mouse.down();
+      await page.mouse.move(x1, y1);
+      await page.mouse.up();
+    } else if (cmd === "dragto") {
+      const [from, to] = arg.split(" ");
+      await page.dragAndDrop(from, to);
+    } else if (cmd === "resize") {
       const [width, height] = arg.split(" ").map(Number);
       await page.setViewportSize({ width, height });
       await settle();

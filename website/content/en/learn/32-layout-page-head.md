@@ -28,7 +28,7 @@ Some elements describe the page and are never drawn. You can write them anywhere
 
 `base` changes the address that all relative addresses start from. It can help a page that lives deep in a site, but it changes every relative link and file after it, so most pages leave it out.
 
-The example below puts a `description` and a `canonical` link in its head, and a button reads them back with `dom.Query`, which finds an element by a CSS selector, and `dom.GetAttr`, which reads one of its attributes.
+The example below puts a title, a `description` and a `canonical` link in its head. None of them is drawn, so the page also shows the same texts in the way a search result would. Each text is written once, as a constant, and used in both places, so the head and the page cannot drift apart. To see the tags themselves, open the page and look at its source in the browser.
 
 {{example.web-head-inspect}}
 
@@ -59,9 +59,9 @@ Here `shadowrootmode = "open"` lets scripts reach the tree through `element.shad
 
 A few attributes work on any element, whatever its name. You already know `content`, the text of the element. These are the ones to learn first.
 
-`id` names one element, uniquely in the page. Links, labels and scripts find the element by it, and the compiler checks the IDs that you write in the same page, so a wrong name in `dom.ById` is an error at build time and not a silent bug. `class` is a group name. Salam makes its own classes for your style properties and shares one class between elements with identical styles, so you rarely write one yourself. When you do, remember the rule: two elements with the same class and different style properties are an error (E136), because they would fight over the class. `title` is a tooltip, and it does not show on touchscreens, so it is only a hint. `hidden` hides an element. With `until-found` the element is hidden but the browser can still find its text in a search and open it.
+`id` names one element, uniquely in the page. Links, labels and scripts find the element by it, and the compiler checks the IDs that you write in the same page, so a wrong name in `for` or `aria controls` is an error at build time and not a silent bug. `class` is a group name. Salam makes its own classes for your style properties and shares one class between elements with identical styles, so you rarely write one yourself. When you do, remember the rule: two elements with the same class and different style properties are an error (E136), because they would fight over the class. `title` is a tooltip, and it does not show on touchscreens, so it is only a hint. `hidden` hides an element. With `until-found` the element is hidden but the browser can still find its text in a search and open it.
 
-The next group is about how a visitor works with the element. `tabindex = 0` puts an element in the Tab order, and `-1` lets only a script focus it. `accesskey` gives it a shortcut key. `contenteditable` lets the visitor edit its content. `draggable` lets them drag it. `inert` turns an element and everything in it off. `autofocus` moves the cursor into an element when the page opens. The example below makes a note editable, reads it on every keystroke with an `input` handler, and shows it in a second paragraph.
+The next group is about how a visitor works with the element. `tabindex = 0` puts an element in the Tab order, and `-1` lets only a script focus it. `accesskey` gives it a shortcut key. `contenteditable` lets the visitor edit its content. `draggable` lets them drag it. `inert` turns an element and everything in it off. `autofocus` moves the cursor into an element when the page opens. The example below makes a note editable and shows its text in a second paragraph. An editable box is not a form field, so it has no `value` and no `bind`. Its `input` handler runs on every keystroke and reads the text with `ui.ById("note").Text()`. For ordinary text entry, an `input` with `bind` is simpler.
 
 {{example.web-head-editable}}
 
@@ -84,16 +84,16 @@ Three are used all the time. `aria label` gives a name to an element without vis
 
 {{example.web-head-aria}}
 
-The handler flips a variable, sets `aria-expanded` to the new value with `dom.SetAttr`, changes the button text, and shows or hides the list with `dom.SetBool` on its `hidden` property. Any other ARIA attribute is written the same way: `aria`, a space, then the name, such as `aria live` or `aria describedby`.
+The handler only flips a variable. `aria expanded = shown` writes `aria-expanded` again each time the variable changes, and the button text and the `hidden` of the list follow the same variable, so the three can never disagree. Any other ARIA attribute is written the same way: `aria`, a space, then the name, such as `aria live` or `aria describedby`.
 
 > [!NOTE]
 > A wrong ARIA attribute is worse than none: a `role = "button"` on a box tells the reader that it is a button, but does not make it focusable or answer to the Enter key. When a native `button` can do the job, use it.
 
 ## Data attributes {#data}
 
-Sometimes an element needs to carry a small fact for your own code: the id of a record, a price, a mode. For that, write `data`, a space and a name. `data price = "12"` becomes `data-price` in the HTML, and several words are joined with hyphens. Values are always strings. The attribute is invisible, CSS can match it with a selector like `[data-mode='dark']`, and a handler can read it with `dom.GetAttr`.
+Sometimes an element needs to carry a small fact that others can read from the page: the id of a record, a price, a mode. For that, write `data`, a space and a name. `data price = "12"` becomes `data-price` in the HTML, and several words are joined with hyphens. Values are always strings. The attribute is invisible. A style sheet can match it with a selector like `[data-mode='dark']`, and a statistics script or an automatic test can find the element by it.
 
-In the example all three buttons share one handler. It receives the event, asks `dom.EventTarget` which button was clicked, and reads that button's data. This is a good way to avoid writing one function for each button.
+Your own handlers do not need it, because they can use the variables of the page. In the example the component `Choice` makes one button from a name and a price. Its handler uses these two values directly, and the data attributes give the same facts to anyone who reads the HTML. The button is written once and used three times.
 
 {{example.web-head-data}}
 
@@ -508,7 +508,7 @@ base: target = "new" end
 
 ### `script` _(Persian: `اسکریپت سفارشی`; HTML: `<script>`)_ {#el-script}
 
-A piece of JavaScript, either written in `content` or loaded from a file with `url`. It stays where you write it, so put it after the elements it changes. Most Salam pages do not need it, because event attributes and the `dom` package cover the usual work, but it is the way to use a JavaScript library.
+A piece of JavaScript, either written in `content` or loaded from a file with `url`. It stays where you write it, so put it after the elements it changes. Most Salam pages do not need it, because variables and event attributes cover the usual work, but it is the way to use a JavaScript library.
 
 ```salam
 script: content = "document.title = 'Hello'" end
@@ -765,7 +765,7 @@ alt: شناسه
 accepts: [token]
 ```
 
-A name for one element, unique in the page. It is what links, labels, `aria controls`, scripts (`dom.ById`) and the address fragment (`page.html#intro`) refer to. The compiler checks IDs written in the same page, so a typo in `dom.ById` is a build error.
+A name for one element, unique in the page. It is what links, labels, `aria controls`, scripts and the address fragment (`page.html#intro`) refer to. The compiler checks IDs written in the same page, so a typo in `for` is a build error.
 
 ```salam
 paragraph: id = "intro" content = "The first paragraph." end
@@ -902,7 +902,7 @@ alt: ویرایش‌پذیر
 accepts: [enum: content_editable]
 ```
 
-Lets the visitor edit the element's content directly, like a small text editor. Values: `true`, `false` and `plaintext-only` (no bold or pasted formatting). Read what they typed with `dom.GetText` from an `input` handler.
+Lets the visitor edit the element's content directly, like a small text editor. Values: `true`, `false` and `plaintext-only` (no bold or pasted formatting). Read what they typed with `ui.ById("note").Text()` from an `input` handler.
 
 ```salam
 box: contenteditable = "plaintext-only" content = "Edit this text" end
@@ -1451,7 +1451,7 @@ alt: داده
 accepts: [string]
 ```
 
-The general pattern: the word `data`, a space, then any name. Several words become one name with hyphens, so `data user id` is written `data-user-id`. In a handler, read it with `dom.GetAttr(el, "data-user-id")`. In CSS it can be matched with `[data-user-id='7']`. Write the name in English letters if a script has to read it.
+The general pattern: the word `data`, a space, then any name. Several words become one name with hyphens, so `data user id` is written `data-user-id`. The value can be a variable. In CSS it can be matched with `[data-user-id='7']`. Write the name in English letters if a script has to read it.
 
 ```salam
 box: data user id = "7" data role = "admin" content = "Ali" end
@@ -1459,7 +1459,7 @@ box: data user id = "7" data role = "admin" content = "Ali" end
 
 ## Try it yourself {#practice}
 
-- Add a `description` and an Open Graph `og:title` to one of your pages, then read them back with `dom.Query` and `dom.GetAttr` as in the head example.
+- Add a `description` and an Open Graph `og:title` to one of your pages, then open the page and find both tags in its source.
 - Change the aria example so that the button also toggles `aria pressed`. What does a screen reader announce, and which of the two attributes fits a menu button better?
 - Make a component `Card` with a title and a `content: end` slot, use it three times with `repeat` and then move it to its own file with `include`.
 - Put a second element with the class `card` and a different colour on the page, and read the error. Then fix it in two ways.

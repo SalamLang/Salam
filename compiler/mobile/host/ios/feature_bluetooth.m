@@ -1,5 +1,6 @@
 /* bluetooth: the radio, its permission and the scan. device.ble in feature_ble.m
- * uses the same central manager, so the two are always built together.
+ * uses the same central manager and device.bleserver in feature_bleserver.m its
+ * helpers, so they are always built together.
  * CoreBluetooth is linked only when the app uses it (SALAM_HOST_BLUETOOTH). */
 
 #include "salam_host_ios.h"
@@ -258,3 +259,4 @@ int salam_ios_bluetooth_perm(int ask)
 }
 
 #include "feature_ble.m"
+#include "feature_bleserver.m"

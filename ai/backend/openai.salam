@@ -49,6 +49,8 @@ const WRITE_PAUSE_MS := 50
 const DROPPED := "[Earlier messages were left out because the conversation is too long.]"
 const TOOL_NS := "salam_"
 const MAX_IMAGES := 20
+const LEFT_FOR_SIZE := "[an earlier image was left out for size]"
+const LEFT_UNUSABLE := "[an earlier image was left out because it cannot be used]"
 const IMAGE_URL_HINT := "Send images as base64 data URLs (data:image/png;base64,...). Remote image URLs are not fetched."
 
 mut ANSWER_LIMIT := 3600 as i64
@@ -72,6 +74,9 @@ struct Media:
     pub files: Vector<aifiles.Upload> = Vector {}
     pub total: int = 0
     pub here: int = 0
+    pub newest: int = 0
+    pub fresh: bool = true
+    pub fresh_files: Vector<int> = Vector {}
     pub problem: str = ""
 end
 
@@ -271,6 +276,28 @@ func refuse(media &: Media, why: str):
     end
 end
 
+func unusable(media &: Media, why: str): str:
+    if not media.fresh:
+        ret str.Clone(LEFT_UNUSABLE)
+    end
+    refuse(media, why)
+    ret ""
+end
+
+func newest_turn(messages: value.Value): int:
+    if not value.IsArray(messages):
+        ret 0
+    end
+    mut i := value.ArrayLen(messages) - 1
+    until i >= 0 and text_field(value.ArrayGet(messages, i), "role") == "assistant":
+        i--
+    end
+    until i >= 0 and text_field(value.ArrayGet(messages, i), "role") != "assistant":
+        i--
+    end
+    ret i + 1
+end
+
 func image_suffix(kind: str): str:
     switch kind:
         "image/jpeg", "image/jpg":
@@ -291,26 +318,38 @@ func add_image(kind: str, data: str, media &: Media): str:
         ret ""
     end
     if not str.StartsWith(kind, "image/"):
-        refuse(media, "Only PNG, JPEG, GIF and WebP images are accepted.")
-        ret ""
+        ret unusable(media, "Only PNG, JPEG, GIF and WebP images are accepted.")
     end
-    media.here++
-    if media.here > aifiles.MaxFiles():
-        refuse(media, "A message may carry at most " + aifiles.MaxFiles() + " images.")
-        ret ""
-    end
-    if media.files.Len() >= MAX_IMAGES:
-        refuse(media, "A request may carry at most " + MAX_IMAGES + " images.")
-        ret ""
+    if media.fresh:
+        media.here++
+        if media.here > aifiles.MaxFiles():
+            ret unusable(media, "A message may carry at most " + aifiles.MaxFiles() + " images.")
+        end
+        if media.newest >= MAX_IMAGES:
+            ret unusable(
+                media,
+                "The newest turn may carry at most " + MAX_IMAGES + " images."
+            )
+        end
     end
     mut image_ok := false
     mut pdf_ok := false
     aiengine.Accepts(image_ok, pdf_ok)
     name := "image-" + (media.files.Len() + 1) + image_suffix(kind)
     mut problem := ""
-    if not aifiles.AddImage(name, data, image_ok, media.total, media.files, problem):
-        refuse(media, problem)
-        ret ""
+    mut alone := 0
+    mut added := false
+    if media.fresh:
+        added = aifiles.AddImage(name, data, image_ok, media.total, media.files, problem)
+    else:
+        added = aifiles.AddImage(name, data, image_ok, alone, media.files, problem)
+    end
+    media.fresh_files.Push(media.fresh ? 1 : 0)
+    if not added:
+        ret unusable(media, problem)
+    end
+    if media.fresh:
+        media.newest++
     end
     ret "[attached " + name + "]"
 end
@@ -318,14 +357,12 @@ end
 func data_url_image(url: str, media &: Media): str:
     comma := url.Find(",")
     if not str.StartsWith(url, "data:") or comma < 0:
-        refuse(media, IMAGE_URL_HINT)
-        ret ""
+        ret unusable(media, IMAGE_URL_HINT)
     end
     head := url.Substr(5, comma - 5)
     semi := head.Find(";")
     if semi < 0 or not str.EndsWith(head, ";base64"):
-        refuse(media, IMAGE_URL_HINT)
-        ret ""
+        ret unusable(media, IMAGE_URL_HINT)
     end
     data := url.Substr(comma + 1, url.Len() - comma - 1)
     marker := add_image(str.Lower(head.Substr(0, semi)), data, media)
@@ -502,10 +539,12 @@ func flatten(
     mut turns := Vector {} as Vector<str>
     mut last_user := ""
     mut count := 0
+    from := newest_turn(messages)
     mut i := 0
     until i < value.ArrayLen(messages):
         m := value.ArrayGet(messages, i)
         role := text_field(m, "role")
+        media.fresh = i >= from or role == "system" or role == "developer"
         mut text := guarded(str.Trim(content_text(field(m, "content"), media)), forward)
         if role == "assistant":
             asked := call_history(m)
@@ -564,7 +603,10 @@ func block_piece(p: value.Value, media &: Media, out &: Vector<str>):
         end
         "image":
             if from != "base64":
-                refuse(media, "Send images as base64 sources. Remote image URLs and file references are not supported.")
+                left := unusable(media, "Send images as base64 sources. Remote image URLs and file references are not supported.")
+                if left.Len() > 0:
+                    out.Push(left)
+                end
                 break
             end
             marker := add_image(
@@ -706,8 +748,10 @@ func anth_chat(req: value.Value, media &: Media): str:
     mut names := HashMap {} as HashMap<str, str>
     messages := field(req, "messages")
     if value.IsArray(messages):
+        from := newest_turn(messages)
         mut i := 0
         until i < value.ArrayLen(messages):
+            media.fresh = i >= from
             anth_turn(value.ArrayGet(messages, i), names, msgs, media)
             i++
         end
@@ -731,6 +775,37 @@ func anth_chat(req: value.Value, media &: Media): str:
         end
     end
     ret `{"messages": ` + json.Array(msgs) + `, "tools": ` + json.Array(tools) + "}"
+end
+
+func fit_images(media: Media, raw: str, apart &: str): str:
+    mut count := media.newest
+    mut bytes := media.total
+    mut full := false
+    mut out := str.Clone(raw)
+    mut i := media.files.Len() - 1
+    until i >= 0:
+        u := media.files.Get(i)
+        if media.fresh_files.Get(i) == 0 and u.kind == "image":
+            full = full or count >= MAX_IMAGES or bytes + u.size > aifiles.MaxTotal()
+            if full:
+                marker := "[attached " + u.name + "]"
+                if out.Find(marker) >= 0:
+                    next := str.Replace(out, marker, LEFT_FOR_SIZE)
+                    mem.Free(out as void*)
+                    out = next
+                end
+                if apart.Find(marker) >= 0:
+                    apart = str.Replace(apart, marker, LEFT_FOR_SIZE)
+                end
+                mem.Free(marker as void*)
+            else:
+                count++
+                bytes += u.size
+            end
+        end
+        i--
+    end
+    ret out
 end
 
 func image_parts(media: Media, prompt: str, apart: str): str:
@@ -1526,7 +1601,9 @@ func answer(
         tools = field(conv, "tools")
     end
     mut apart := ""
-    prompt := flatten(messages, tools, policy.salam, policy.forward, apart, media)
+    raw := flatten(messages, tools, policy.salam, policy.forward, apart, media)
+    prompt := fit_images(media, raw, apart)
+    mem.Free(raw as void*)
     defer mem.Free(prompt as void*)
     chars := prompt.Len() + apart.Len()
     if media.problem.Len() > 0:

@@ -680,7 +680,7 @@ is not parsed again, and rows are found and moved by key.
 
 A style that picks between written values, such as
 `background = on ? "red" : "green"`, becomes one class per value in the
-stylesheet, and the script only names the class. The style reader is sent only
+style sheet, and the script only names the class. The style reader is sent only
 when a page builds a value while it runs, such as `width = 100% - pad`.
 
 A component with written variables inside `each` has no comments of its own:

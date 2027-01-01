@@ -1429,6 +1429,7 @@ if want tools; then
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"
     case "$(uname -s 2>/dev/null)" in Linux | Darwin) add_job script "tools/en/cc-option" "tools/bash/test-cc-option.sh" "en" "tests/en/tools/cc_option.out" ;; esac
     add_job script "tools/en/std-folder" "tools/bash/test-std-folder.sh" "en" "tests/en/tools/std_folder.out"
+    add_job script "tools/en/relative-compiler" "tools/bash/test-relative-compiler.sh" "en" "tests/en/tools/relative_compiler.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/build-busy" "tools/bash/test-build-busy.sh" "en" "tests/en/tools/build_busy.out"
     [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/fa/build-busy" "tools/bash/test-build-busy.sh" "fa" "tests/fa/tools/build_busy.out"
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"

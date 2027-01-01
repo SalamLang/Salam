@@ -599,6 +599,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows this also holds for paths with a backslash.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.

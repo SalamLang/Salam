@@ -38,6 +38,10 @@ processor by itself; `--os` (`linux`, `mac`, `freebsd`, `openbsd`, `netbsd`, `dr
 pick another build, and `--platform` names the exact release file. Run it with `--help` for
 the full list.
 
+The installers and `salam upgrade` download the `.tar.xz` release, which is
+about 40% smaller than the `.zip`, whenever `tar`, Python or the installed
+`salam` can unpack it. Otherwise, and for releases up to 0.7.8, they use the `.zip`.
+
 **Downloads from Iran and other restricted networks.** Where github.com or
 release-assets.githubusercontent.com time out, nothing needs to be configured:
 the installers, `salam upgrade` and `salam upgrade-std` try the mirror at

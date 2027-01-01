@@ -216,11 +216,21 @@ shadows is not followed.
 
 A captured struct that holds a `Vector` or `HashMap` is followed through its
 fields: `holder.items.Push(n)` in the lambda counts as growth of
-`holder.items`. This needs the lambda to use the struct only through fields,
-without assigning them, passing them by reference, taking their address or
-calling a method of a struct; otherwise the struct is not followed. A field
-reached through a pointer is shared with the outer name, so growing it is not
-a problem.
+`holder.items`. Calls are followed too: a method of the struct
+(`holder.Add(n)`), a function that takes it by reference or by value, and the
+functions those call, each one read once. Setting another field, such as
+`holder.count = n`, changes nothing. These are not reported:
+
+- a field that the lambda or a called function assigns, because the growth may
+  then belong to the new container;
+- a field that is stored somewhere else, as in `grid.Set(0, holder.items)`,
+  because the grown container is handed back.
+
+The struct is not followed when the lambda assigns it as a whole, copies it to
+another name, takes its address, uses it in a nested lambda, or passes it to a
+function that keeps it or whose body is not known (a function value, `dyn` or
+C). A field reached through a pointer is shared with the outer name, so growing
+it is not a problem.
 
 A callback parameter is followed when the program shows every value it can get
 (`sema_ownpass.salam`): the function is private, not generic, not a method and

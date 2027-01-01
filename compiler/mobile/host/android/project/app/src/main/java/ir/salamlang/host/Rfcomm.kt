@@ -433,9 +433,19 @@ object Rfcomm {
             val dev = ad.getRemoteDevice(address)
             val s = if (secure) dev.createRfcommSocketToServiceRecord(svc) else dev.createInsecureRfcommSocketToServiceRecord(svc)
             val link = Link(address)
-            synchronized(lock) {
-                link.socket = s
-                links[address] = link
+            val taken =
+                synchronized(lock) {
+                    // The other phone or a second call may have opened a link meanwhile.
+                    val busy = links[address]?.socket != null
+                    if (!busy) {
+                        link.socket = s
+                        links[address] = link
+                    }
+                    busy
+                }
+            if (taken) {
+                shut(s)
+                return true
             }
             move(link, 1)
             Thread({ call(link, s) }, "salam-bt-call").start()

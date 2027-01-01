@@ -452,12 +452,14 @@ int salam_host_bleserver_notify(const char *id, const char *service, const char 
 
 const char *salam_host_bleserver_clients(void)
 {
-    static char *copy;
+    static _Thread_local char *copy;
     free(copy);
     copy = NULL;
 #if SALAM_HOST_BLUETOOTH
+    /* The block runs on the main thread, which has a copy of its own. */
+    char **mine = &copy;
     run_main_sync(^{
-        bleserver_keep(bleserver_ids, &copy);
+        bleserver_keep(bleserver_ids, mine);
     });
 #endif
     return copy != NULL ? copy : "";
@@ -465,11 +467,12 @@ const char *salam_host_bleserver_clients(void)
 
 const char *salam_host_bleserver_subscribers(const char *service, const char *characteristic)
 {
-    static char *copy;
+    static _Thread_local char *copy;
     free(copy);
     copy = NULL;
 #if SALAM_HOST_BLUETOOTH
     NSString *key = [NSString stringWithFormat:@"%@|%@", ble_str(service), ble_str(characteristic)];
+    char **mine = &copy;
     run_main_sync(^{
         NSMutableArray<NSString *> *list = [NSMutableArray new];
         for (NSString *k in bleserver_ids) {
@@ -477,7 +480,7 @@ const char *salam_host_bleserver_subscribers(const char *service, const char *ch
                 [list addObject:k];
             }
         }
-        bleserver_keep(list, &copy);
+        bleserver_keep(list, mine);
     });
 #else
     (void)service;
@@ -510,14 +513,15 @@ int salam_host_bleserver_disconnect(const char *id)
 
 const char *salam_host_bleserver_take(void)
 {
-    static char *copy;
+    static _Thread_local char *copy;
     free(copy);
     copy = NULL;
 #if SALAM_HOST_BLUETOOTH
+    char **mine = &copy;
     run_main_sync(^{
         bleserver_posted = 0;
         if (bleserver_inbox.count > 0) {
-            bleserver_keep(bleserver_inbox, &copy);
+            bleserver_keep(bleserver_inbox, mine);
             [bleserver_inbox removeAllObjects];
         }
     });

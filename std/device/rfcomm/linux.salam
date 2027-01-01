@@ -177,6 +177,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
     end
 
+    func _lx_free_near(near: _LxNear):
+        mem.Free(near.id as void*)
+        mem.Free(near.name as void*)
+    end
+
     func _lx_close_by(path: str, props: dbus.Value):
         if _lx_scan_until == 0 or not props.Has("RSSI"):
             ret
@@ -186,14 +191,18 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             mem.Free(id as void*)
             ret
         end
-        mut near := _LxNear { id = id, paired = bluezkit.Flag(props, "Paired") }
-        if props.Has("Alias"):
-            near.name = bluezkit.Text(props, "Alias")
-        end
+        near := _LxNear {
+            id = id,
+            name = bluezkit.Text(props, "Alias"),
+            paired = bluezkit.Flag(props, "Paired")
+        }
         each i, known in _lx_near:
             if known.id == near.id:
                 if near.name.Len() > 0:
                     _lx_near.Set(i, near)
+                    _lx_free_near(known)
+                else:
+                    _lx_free_near(near)
                 end
                 ret
             end
@@ -338,6 +347,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             )
         catch e:
             e.Release()
+            _lx_bus.Close()
             ret false
         end
         if _lx_watch == 0:
@@ -440,6 +450,24 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         str.BufAppend(b, paired ? "\x1f1" : "\x1f0")
     end
 
+    func _lx_describe(b &: str.StringBuilder, all: dbus.Value, id: str, name: str, paired: bool):
+        each entry in all.items:
+            mut d := dbus.Value {}
+            if bluezkit.Face(entry, bluezkit.device_iface, d):
+                address := bluezkit.Text(d, "Address")
+                same := str.EqualFold(address, id)
+                mem.Free(address as void*)
+                if same:
+                    alias := bluezkit.Text(d, "Alias")
+                    _lx_record(b, id, alias, bluezkit.Flag(d, "Paired"))
+                    mem.Free(alias as void*)
+                    ret
+                end
+            end
+        end
+        _lx_record(b, id, name, paired)
+    end
+
     func _os_found(): str:
         if not _lx_open():
             ret ""
@@ -447,20 +475,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         mut all := bluezkit.Objects(_lx_bus)
         mut b := str.NewBuilder()
         each near in _lx_near:
-            mut name := near.name
-            mut paired := near.paired
-            each entry in all.items:
-                mut d := dbus.Value {}
-                if bluezkit.Face(entry, bluezkit.device_iface, d):
-                    id := bluezkit.Text(d, "Address")
-                    if id == near.id:
-                        name = bluezkit.Text(d, "Alias")
-                        paired = bluezkit.Flag(d, "Paired")
-                    end
-                    mem.Free(id as void*)
-                end
-            end
-            _lx_record(b, near.id, name, paired)
+            _lx_describe(b, all, near.id, near.name, near.paired)
         end
         dbus.FreeValue(all)
         out := str.BufStr(b)
@@ -477,6 +492,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if path.Len() == 0:
             mem.Free(path as void*)
             ret false
+        end
+        each near in _lx_near:
+            _lx_free_near(near)
         end
         _lx_near.Clear()
         mut filter := dbus.Dict("s", "v")
@@ -663,21 +681,17 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_peers(): str:
-        known := _lx_devices()
+        if not _lx_open():
+            ret ""
+        end
+        mut all := bluezkit.Objects(_lx_bus)
         mut b := str.NewBuilder()
         each link in _lx_links:
             if link.state == 2:
-                if str.BufLen(b) > 0:
-                    str.BufAppend(b, "\x1e")
-                end
-                str.BufAppend(b, link.id)
-                str.BufAppend(b, "\x1f")
-                str.BufAppend(b, known.Includes(link.id) ? "\x1f1" : "\x1f0")
+                _lx_describe(b, all, link.id, "", false)
             end
         end
-        if known.Len() > 0:
-            mem.Free(known as void*)
-        end
+        dbus.FreeValue(all)
         out := str.BufStr(b)
         str.BufFree(b)
         ret out

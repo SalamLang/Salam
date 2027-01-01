@@ -159,6 +159,16 @@ object Audio {
         }
     }
 
+    @android.annotation.TargetApi(26)
+    private fun quickTrack(attrs: AudioAttributes, fmt: AudioFormat, size: Int): AudioTrack =
+        AudioTrack.Builder()
+            .setAudioAttributes(attrs)
+            .setAudioFormat(fmt)
+            .setBufferSizeInBytes(size)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+
     @JvmStatic
     fun playStart(rate: Int, channels: Int, voice: Int): Int {
         synchronized(lock) {
@@ -169,8 +179,20 @@ object Audio {
             val min = AudioTrack.getMinBufferSize(rate, channelOut(channels), format)
             if (min <= 0) return 0
             val frame = rate / 100 * channels
-            val usage = if (voice != 0) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
-            val content = if (voice != 0) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_MUSIC
+            // 1 is a call, 2 the short sounds of a game: quick, and together with the music of other apps.
+            val quick = voice == 2
+            val usage =
+                when (voice) {
+                    1 -> AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    2 -> AudioAttributes.USAGE_GAME
+                    else -> AudioAttributes.USAGE_MEDIA
+                }
+            val content =
+                when (voice) {
+                    1 -> AudioAttributes.CONTENT_TYPE_SPEECH
+                    2 -> AudioAttributes.CONTENT_TYPE_SONIFICATION
+                    else -> AudioAttributes.CONTENT_TYPE_MUSIC
+                }
             val attrs = AudioAttributes.Builder().setUsage(usage).setContentType(content).build()
             val fmt = AudioFormat.Builder()
                 .setSampleRate(rate)
@@ -178,7 +200,11 @@ object Audio {
                 .setChannelMask(channelOut(channels))
                 .build()
             val track = try {
-                AudioTrack(attrs, fmt, maxOf(min, frame * 2 * 2), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE)
+                if (quick && Build.VERSION.SDK_INT >= 26) {
+                    quickTrack(attrs, fmt, min)
+                } else {
+                    AudioTrack(attrs, fmt, maxOf(min, frame * 2 * 2), AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE)
+                }
             } catch (e: Exception) {
                 return 0
             }
@@ -192,11 +218,11 @@ object Audio {
                 track.release()
                 return 0
             }
-            voicePlay = voice != 0
+            voicePlay = voice == 1
             playTrack.set(track)
             updateMode(am)
             listen(am)
-            requestFocus(am, attrs)
+            if (!quick) requestFocus(am, attrs)
             reapplyRoute(am)
             if (Build.VERSION.SDK_INT >= 24) {
                 track.addOnRoutingChangedListener(

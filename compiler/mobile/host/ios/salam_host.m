@@ -664,7 +664,7 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
             double ty = 0;
             pen_tilt(t.altitudeAngle, [t azimuthAngleInView:self], &tx, &ty);
             double force = t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0.5;
-            force = action == 1 ? 0 : (force < 0 ? 0 : (force > 1 ? 1 : force));
+            force = action == 1 || action == 4 ? 0 : (force < 0 ? 0 : (force > 1 ? 1 : force));
             double roll = pen_number(t, @"rollAngle", 0) * 180.0 / M_PI;
             double twist = fmod(fmod(roll, 360.0) + 360.0, 360.0);
             g_pen_hover = 0;
@@ -672,7 +672,7 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
         } else {
             salam_host_post(SALAM_EV_POINTER, action, slot, p.x * s, p.y * s, 0, NULL);
         }
-        if (action == 1) {
+        if (action == 1 || action == 4) {
             g_touch_refs[slot] = nil;
         }
     }
@@ -695,7 +695,7 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
 {
-    [self sendTouches:touches action:1];
+    [self sendTouches:touches action:4];
 }
 
 - (void)reportInsets

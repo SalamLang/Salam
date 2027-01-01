@@ -377,11 +377,14 @@ object BleServer {
                 synchronized(lock) {
                     if (mine != round) return
                     val parts = client(device).parts
-                    if (execute) {
+                    var code = BluetoothGatt.GATT_SUCCESS
+                    if (execute && parts.isNotEmpty() && inbox.size + parts.size > MAX_INBOX) {
+                        code = BluetoothGatt.GATT_FAILURE
+                    } else if (execute) {
                         for ((k, all) in parts) wake = tell("w", device.address, k, hex(all.toByteArray())) || wake
                     }
                     parts.clear()
-                    answer(device, request, BluetoothGatt.GATT_SUCCESS, 0, null)
+                    answer(device, request, code, 0, null)
                 }
                 if (wake) post(EV_DATA)
             }

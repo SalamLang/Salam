@@ -82,7 +82,6 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 | `debug`       | stable         | 4 test programs, page, in the tree since 2026-08-06                          |
 | `decimal`     | experimental   | 2 test programs import it                                                    |
 | `dependency`  | experimental   | added 2026-11-05                                                             |
-| `dom`         | stable         | 45 test programs, page, in the tree since 2026-07-27                         |
 | `encoding`    | per subpackage | see the subpackage table below                                               |
 | `env`         | stable         | 26 test programs, page, in the tree since 2026-08-06                         |
 | `error`       | experimental   | 2 test programs import it                                                    |

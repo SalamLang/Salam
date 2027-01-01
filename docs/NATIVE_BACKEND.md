@@ -537,6 +537,7 @@ All of it lives in `compiler/nativegen/`:
 | `ng_gdce.salam`                                                    | Removes functions and data nothing references                                                                                                                                       |
 | `ng_fastx.salam`                                                   | The early-return path tested before the prologue                                                                                                                                    |
 | `ng_scale.salam`                                                   | Shares one multiply between addresses that scale the same index by a size x86 cannot encode                                                                                         |
+| `ng_aggst.salam`                                                   | Stores a struct built field by field straight to its destination                                                                                                                    |
 | `ng_asm.salam`                                                     | The `--emit-asm` listing                                                                                                                                                            |
 | `ng_dump.salam`                                                    | `SALAM_NG_DUMP=<function>` prints a function's optimized IR to stderr                                                                                                               |
 
@@ -1745,7 +1746,7 @@ ret end` at the top of a recursive AST walk) tests that parameter before
 - `SALAM_NG_DUMP=main salam build app.salam --backend=native` prints the
   optimized IR of `main`. Function names are the mangled ones you see in the
   listing, and a comma-separated list dumps several functions.
-- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,sloan,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fsqrt,fmadd,coldloan,growout`
+- `SALAM_NG_OFF=gvn,ifc,slp,thread,inline,sroa,sloan,tailrec,selfinl,unroll,licm,unswitch,lle,dbits,idiom,rvec,iss,runroll,widen,sink,lhoist,mlp,ipcp,belady,aload,lsr,lcse,range,split,mmchain,inl1,afwd,lpro,lsf,scse,lpre,dtest,fch,p2div,aggbonus,rot,bitsimp,xsplit,lreas,swtab,allocep,dse,sxadd,rmw,mtie,usim,inlunr,chain,selhoist,mpre,dloop,lvec,vnarrow,shoist,asplit,pst,sfld,isite,chst,fastx,sscale,ccse,kstr,nowr,crng,jload,mxun,gbase,bcmp,mreas,dcse,aggres,tiny,kbr,paddr,izero,istore,stfwd,seltie,cpref,llphi,memaddr,vshv,lvhoist,vcount,viv,loopinl,cpelim,tord,vrev,cdown,tfold,mexit,sqself,vsign,redinv,ordfred,ldcmp,phix,selinc,wweb,wwdep,wwtr,tdup,padjmp,fnalign,dtst,zins,ndiv,niv,cmp64,adc64,rvc,avx2,rasp,hotpath,inlnest,spromo,ypack,ysum,winv,zxcmp,cpspill,scdead,yzext,uswsel,vex3,vabs,vdemor,lvnsw,vblend,xfree,lvunr,vtail,vkpool,remat,sse41,shbudg,chot,strlate,contmark,bigleaf,mirror,copyfwd,needleaf,glbnull,aggphi,spfold,uifz,mulp2,lhloc,runfdiv,eqrng,lpeel,divh,lvfi,andbr,nswinf,karr,bigmul,fpneg,dvrdx,dvsel,x86idx,x86adc,x86mul,x86tst,x86inv,x86shd,x86bor,x86lf,x86mem,llmul,heapa,fminm,fpsat,bfreq,hivec,baseq,lftr,ivminus,vslot,argcap,latchfirst,nkeep,hotreg,ordunr,divjoin,vdivk,rvwide,brmerge,wwuse,dupcmp,jcopy,shmask,kfirst,kcache,shrng,lowmask,selnot,cmpb,vmulk,jmiss,phdup,shidx,ctie,movzz,fxarg,armout,pibulk,rlpath,spdead,revsub,sxsub,kcold,shlmul,lshl,subnar,negmul,fpun,hilo,loadk,iptra,kbimm,logtst,sfcmp,onebig,brdiam,subinv,sgearly,setzr,sccuse,kblate,zeroarg,immarg,amtadd,sgbit,loop32,vpidx,vtwin,kduo,fduo,kmul,kscmp,tcall,subip,zxld,livecnt,pitch,vcomm,dstep,vdown,cfbit,fxwide,cmpsel,lvbase,lvflt,vf3,fcsel,fabsop,fsqrt,fmadd,aggst,coldloan,growout`
   turns optimizer passes off, which is the quickest way to find the pass
   behind a wrong result. `lcse` is the load part of value numbering and
   `split` the loop live-range splitting in the allocator and `rasp` the
@@ -2116,6 +2117,25 @@ slower than before. LLVM makes the same choice.
 Inside a loop, a jump to a block of at most three simple instructions that ends
 in another jump is replaced by a copy of that block (`SALAM_NG_OFF=jcopy`),
 which saves one taken jump each time around, as in `38_game_of_life`.
+
+## Struct stores field by field
+
+`cells[i] = Cell { a = x, b = y }` used to build the struct in a stack slot,
+one 8 byte store per field, and copy it to its place with 16 byte loads. The
+processor cannot forward two small stores to one wide load, so every such
+copy waited for the stores to reach the cache. `ng_aggst` writes the fields to
+the destination instead. It does so when the whole chain of field inserts is
+in one block with no call in it, its result is only stored, the destination
+is not a local or a by-reference parameter (instruction selection already
+writes into those), and at most eight stores are needed, two of them zeros.
+A struct that is mostly zero keeps the wide clear. Fields that the literal
+leaves out are still cleared, and a struct field inside the struct is taken
+apart the same way.
+
+A loop that reads four `i64` fields, updates them and writes the struct back
+(`particles` in `benchmark/bvr`) takes about half the time; filling 20000 arena
+cells takes about a sixth less. `SALAM_NG_OFF=aggst` turns it off. Only the
+64-bit targets use it.
 
 ## Bit tricks on 64-bit words
 
@@ -2596,6 +2616,23 @@ Callgrind instruction counts, native `--release` (LLVM -O3 in brackets):
 `31_binary_search_stress` 1365M to 1320M. The other benchmarks move by under
 2%, and all outputs are identical. Native over LLVM -O3 instruction count
 geometric mean over 44 programs: 1.028 before, 0.956 after.
+
+## Vector operations written by hand
+
+The functions of `std/cpu/lanes` reach the backend as calls to
+`@llvm.salam.lane.<Name>` and `@llvm.salam.cpuid`, and `ng_lanes.salam` turns
+each one into an `OP_VX` or `OP_CPUID` value. A 128-bit integer is two registers
+in most functions; in a function with lane operations, `legalize128` keeps the
+ones that feed or come from a lane operation in a vector register instead.
+
+- `OP_VX` has no side effect, so value numbering and dead code removal treat it
+  as arithmetic. The ones behind a CPU test (`Shuffle8`, `Align8` and the
+  SHA-256 ones) stay where they are in loop-invariant motion, and if-conversion
+  takes no lane operation at all, because they would then run before the test.
+- `sha256rnds2` reads its third operand from `xmm0`, so that operand is copied
+  there right before it. `cpuid` writes `rbx`, which is saved around it.
+- A count that is not a constant calls the Salam body, as the instruction takes
+  it as an immediate.
 
 ## Measured and left alone
 

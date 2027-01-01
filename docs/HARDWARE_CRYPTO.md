@@ -73,6 +73,24 @@ then 4, then 1. GHASH multiplies 8 blocks per reduction with precomputed powers
 of H, using four `pclmulqdq` per block and one reduction for the group. The file
 is generated: the 8, 4 and 1 wide bodies are the same template unrolled.
 
+## SHA-256 and `cpu.lanes`
+
+`std/cpu/lanes` is the same idea for 16 bytes of ordinary data: `Load`, `Store`,
+byte and word adds, compares, shifts, shuffles and the three SHA-256
+instructions, all on `u128` and all with an exact Salam body. Two backends lower
+it on x86-64, in debug and in release builds: the LLVM backend in
+`compiler/llvmgen/llvm_lanes.salam` and the native backend in
+`compiler/nativegen/ng_lanes.salam`. `Lowered()` is true there and false
+everywhere else.
+
+Most of the functions are SSE2 and need no test. `Shuffle8` and `Align8` need
+`HasShuffle()`, `Sha256Rounds`, `Sha256Near` and `Sha256Far` need `HasSha()`.
+Both read `cpuid` once and keep the answer.
+
+`std/crypto/sha2.salam` uses the SHA-256 instructions when `HasSha()` is true
+and the scalar core when it is not. Neither path has a branch or a memory
+address that depends on the data.
+
 ## Seed compiler note
 
 `std/tls` is compiled by the compiler itself, and now uses `u128` and the `cpu`

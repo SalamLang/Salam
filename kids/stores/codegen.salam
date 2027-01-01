@@ -1,0 +1,216 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+mut out := ""
+
+declared := Vector {} as Vector<str>
+
+func countWrites(headId: int, name: str): int:
+    mut n := 0
+    mut cur := headId
+    until cur != -1:
+        b := blocks[cur]
+        if b.kind == KIND_ASK and b.textB == name: n++ end
+        if b.kind == KIND_MAKE_BOX or b.kind == KIND_ADD_TO_BOX or b.kind == KIND_SUBTRACT_FROM_BOX:
+            if b.textA == name: n++ end
+        end
+        n += countWrites(b.child, name)
+        cur = b.next
+    end
+    ret n
+end
+
+func mentions(headId: int, name: str): bool:
+    mut cur := headId
+    until cur != -1:
+        b := blocks[cur]
+        usesA := b.kind != KIND_SAY and b.kind != KIND_ASK
+        if (usesA and b.textA == name) or
+            ((b.kind == KIND_SAY or b.kind == KIND_ASK) and b.textB == name):
+            ret true
+        end
+        if mentions(b.child, name): ret true end
+        cur = b.next
+    end
+    ret false
+end
+
+func startsAtTop(name: str): bool:
+    mut cur := blocks[startId].next
+    until cur != -1:
+        b := blocks[cur]
+        if (b.kind == KIND_MAKE_BOX and b.textA == name) or
+            (b.kind == KIND_ASK and b.textB == name):
+            ret true
+        end
+        if b.textA == name or b.textB == name or mentions(b.child, name): ret false end
+        cur = b.next
+    end
+    ret false
+end
+
+func isRead(headId: int, name: str): bool:
+    mut cur := headId
+    until cur != -1:
+        b := blocks[cur]
+        if b.kind == KIND_SAY and b.textB == name: ret true end
+        if b.kind != KIND_SAY and b.kind != KIND_ASK and b.kind != KIND_MAKE_BOX:
+            if b.textA == name: ret true end
+        end
+        if isRead(b.child, name): ret true end
+        cur = b.next
+    end
+    ret false
+end
+
+func declareLater(name: str):
+    if name == "" or hasName(declared, name) or startsAtTop(name): ret end
+    declared.Push(name)
+    word := countWrites(startId, name) > 0 ? "mut " : ""
+    emit(1, word + codeName(name) + " := \"\"")
+end
+
+func declareEarly(headId: int):
+    mut cur := headId
+    until cur != -1:
+        b := blocks[cur]
+        if b.kind == KIND_SAY or b.kind == KIND_ASK:
+            declareLater(b.textB)
+        else b.kind != KIND_START and b.kind != KIND_END:
+            declareLater(b.textA)
+        end
+        declareEarly(b.child)
+        cur = b.next
+    end
+end
+
+func assign(name: str, value: str, depth: int):
+    if hasName(declared, name):
+        emit(depth, codeName(name) + " = " + value)
+        ret
+    end
+    declared.Push(name)
+    word := countWrites(startId, name) > 1 ? "mut " : ""
+    emit(depth, word + codeName(name) + " := " + value)
+end
+
+func codeName(name: str): str:
+    mut clean := ""
+    repeat name.Len() in i:
+        c := name.Substr(i, 1)
+        plain := (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or isDigitChar(c) or c > "~"
+        clean += (plain ? c : "_")
+    end
+    ret (isRead(startId, name) ? "my_" : "_my_") + clean
+end
+
+func quotedCode(text: str): str:
+    mut r := str.Replace(text, "\\", "\\\\")
+    r = str.Replace(r, "\"", "\\\"")
+    ret "\"" + str.Replace(r, "\n", " ") + "\""
+end
+
+func indent(depth: int): str:
+    mut s := ""
+    mut i := 0
+    until i < depth:
+        s = s.Concat("    ")
+        i++
+    end
+    ret s
+end
+
+func emit(depth: int, line: str):
+    out = out.Concat(indent(depth)).Concat(line).Concat("\n")
+end
+
+func number(text: str): str: ret formatNumber(parseNumber(text)) end
+
+func condExpr(b: Block): str:
+    name := codeName(b.textA)
+    if b.op == OP_EQ: ret name + " == " + quotedCode(b.textB) end
+    ret "str.ToFloat(" + name + (b.op == OP_GT ? ") > " : ") < ") + number(b.textB)
+end
+
+func emitList(headId: int, depth: int):
+    mut cur := headId
+    until cur != -1:
+        emitBlock(cur, depth)
+        cur = blocks[cur].next
+    end
+end
+
+func emitInside(id: int, header: str, depth: int):
+    emit(depth, header)
+    emitList(blocks[id].child, depth + 1)
+    emit(depth, "end")
+end
+
+func emitMath(b: Block, sign: str, depth: int):
+    name := codeName(b.textA)
+    emit(
+        depth,
+        name + " = str.FromFloat(str.ToFloat(" + name + ") " + sign + " " + number(b.textB) + ")"
+    )
+end
+
+func emitBlock(id: int, depth: int):
+    b := blocks[id]
+    kind := b.kind
+    if kind == KIND_SAY:
+        emit(
+            depth,
+            "println " + quotedCode(b.textA) + (b.textB == "" ? "" : " + " + codeName(b.textB))
+        )
+    else kind == KIND_ASK:
+        emit(depth, "println " + quotedCode(b.textA))
+        assign(b.textB, "io.Input()", depth)
+    else kind == KIND_MAKE_BOX:
+        assign(b.textA, quotedCode(b.textB), depth)
+    else kind == KIND_ADD_TO_BOX:
+        if isNumeric(b.textB):
+            emitMath(b, "+", depth)
+        else:
+            name := codeName(b.textA)
+            emit(depth, name + " = " + name + " + " + quotedCode(b.textB))
+        end
+    else kind == KIND_SUBTRACT_FROM_BOX:
+        emitMath(b, "-", depth)
+    else kind == KIND_IF:
+        emitInside(id, "if " + condExpr(b) + ":", depth)
+    else kind == KIND_REPEAT_N:
+        emitInside(id, "repeat " + formatInt(b.numA as i64) + ":", depth)
+    else kind == KIND_REPEAT_UNTIL:
+        emitInside(id, "until not (" + condExpr(b) + "):", depth)
+    else kind == KIND_MOVE:
+        emit(depth, "turtle.Forward(" + formatNumber(b.numA) + ")")
+    else kind == KIND_TURN:
+        emit(depth, "turtle.Turn(" + formatNumber(b.numA) + ")")
+    else kind == KIND_PEN_UP:
+        emit(depth, "turtle.Lift()")
+    else kind == KIND_PEN_DOWN:
+        emit(depth, "turtle.Lower()")
+    end
+end
+
+pub func generateCode(): str:
+    out = ""
+    declared.Clear()
+    declareEarly(startId)
+    emitList(blocks[startId].next, 1)
+    mut top := ""
+    if out.Includes("io.Input()"): top += "import io\n" end
+    if out.Includes("str.ToFloat("): top += "import str\n" end
+    if mode == MODE_DRAW: top += (top == "" ? "" : "\n") + "include \"turtle.salam\"\n" end
+    ret (top == "" ? "" : top + "\n") + "func main:\n" + out + "end\n"
+end

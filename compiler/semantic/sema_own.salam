@@ -91,6 +91,9 @@ pub struct Ow:
     pub decls: HashMap<str, int> = HashMap {}
     pub decls_ready: bool = false
     pub tags: Vector<int> = Vector {}
+    pub held: Vector<int> = Vector {}
+    pub tkid: Vector<int> = Vector {}
+    pub tnext: Vector<int> = Vector {}
     pub tag: int = 0
     pub lesc: HashMap<int, int> = HashMap {}
     pub cbl: HashMap<int, int> = HashMap {}
@@ -222,6 +225,29 @@ func ow_pair_add(st &: OwSt, k: int, t: int, f: int): bool:
         st.pf.Insert(pos, f)
     end
     ret true
+end
+
+func ow_pairs_drop(o &: Ow, st &: OwSt, key: int, self_too: bool):
+    n := st.pk.Len()
+    mut i := ow_lb(st, key)
+    mut w := i
+    until i < n:
+        k := st.pk.Get(i)
+        if not ((self_too and k == key) or ow_under(o, k, key)):
+            if w != i:
+                st.pk.Set(w, k)
+                st.pt.Set(w, st.pt.Get(i))
+                st.pf.Set(w, st.pf.Get(i))
+            end
+            w++
+        end
+        i++
+    end
+    until st.pk.Len() > w:
+        _a := st.pk.Pop()
+        _b := st.pt.Pop()
+        _c := st.pf.Pop()
+    end
 end
 
 func ow_key_explicit(st &: OwSt, k: int): bool:
@@ -375,7 +401,15 @@ func ow_tok(o &: Ow, kind: int, arg: int, name: str): int:
     o.tsk.Push(0)
     o.tsumm.Push(false)
     o.tstrong.Push(false)
-    ret o.tkind.Len() - 1
+    made := o.tkind.Len() - 1
+    o.tkid.Push(-1)
+    if kind == OW_TK_FIELD:
+        o.tnext.Push(o.tkid.Get(arg))
+        o.tkid.Set(arg, made)
+    else:
+        o.tnext.Push(-1)
+    end
+    ret made
 end
 
 func ow_tok_under(o &: Ow, t: int, base: int): bool:
@@ -389,15 +423,15 @@ func ow_tok_under(o &: Ow, t: int, base: int): bool:
     ret false
 end
 
-func ow_tok_within(o &: Ow, t: int, bases: Vector<int>): bool:
-    mut p := t
-    until not ow_has(bases, p):
-        if o.tkind.Get(p) != OW_TK_FIELD:
-            ret false
-        end
-        p = o.targ.Get(p)
+func ow_tag_within(o &: Ow, t: int):
+    if o.tkind.Get(t) != OW_TK_NULL:
+        _m := ow_tag(o, t)
     end
-    ret true
+    mut c := o.tkid.Get(t)
+    until c >= 0:
+        ow_tag_within(o, c)
+        c = o.tnext.Get(c)
+    end
 end
 
 func ow_tok_summary(o &: Ow, t: int): bool:
@@ -616,14 +650,10 @@ func ow_tok_root(o &: Ow, t: int): int:
     ret p
 end
 
-func ow_held(st &: OwSt, t: int): bool:
-    ret ow_has(st.pt, t) or ow_has(st.rt, t)
-end
-
 func ow_reach(o &: Ow, st &: OwSt, t: int): bool:
     mut p := t
     until true:
-        if ow_held(st, p):
+        if o.held.Get(p) == o.tag:
             ret true
         end
         k := o.tkind.Get(p)
@@ -638,11 +668,19 @@ func ow_reach(o &: Ow, st &: OwSt, t: int): bool:
 end
 
 func ow_gc(o &: Ow, st &: OwSt):
+    if st.fr.Len() == 0:
+        ret
+    end
     ow_tag_new(o)
+    until o.held.Len() < o.tkind.Len():
+        o.held.Push(0)
+    end
     repeat st.pt.Len() in i:
+        o.held.Set(st.pt.Get(i), o.tag)
         _r := ow_tag(o, ow_tok_root(o, st.pt.Get(i)))
     end
     repeat st.rt.Len() in j:
+        o.held.Set(st.rt.Get(j), o.tag)
         _r2 := ow_tag(o, ow_tok_root(o, st.rt.Get(j)))
     end
     mut k := 0
@@ -669,10 +707,16 @@ end
 func ow_pairs_merge(dst &: OwSt, src &: OwSt): bool:
     mut changed := false
     mut from := 0
+    mut next := 0
     repeat src.pk.Len() in i:
         k := src.pk.Get(i)
         t := src.pt.Get(i)
         f := src.pf.Get(i)
+        if next < dst.pk.Len() and dst.pk.Get(next) == k and dst.pt.Get(next) == t and
+            dst.pf.Get(next) == f:
+            next++
+            continue
+        end
         until from < dst.pk.Len() and dst.pk.Get(from) < k:
             from++
         end
@@ -685,6 +729,7 @@ func ow_pairs_merge(dst &: OwSt, src &: OwSt): bool:
             end
             pos++
         end
+        next = pos + 1
         if known:
             continue
         end
@@ -815,17 +860,7 @@ func ow_write(o &: Ow, st &: OwSt, key: int, toks: Vector<int>):
     if not ow_rel(o, key):
         ret
     end
-    mut i := 0
-    until i < st.pk.Len():
-        k := st.pk.Get(i)
-        if k == key or ow_under(o, k, key):
-            _ka := st.pk.RemoveAt(i)
-            _ta := st.pt.RemoveAt(i)
-            _fa := st.pf.RemoveAt(i)
-        else:
-            i++
-        end
-    end
+    ow_pairs_drop(o, st, key, true)
     repeat toks.Len() in j:
         _w := ow_pair_add(st, key, toks.Get(j), ow_tflag(o, st, toks.Get(j)))
     end
@@ -1724,18 +1759,15 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
     ow_toks(o, st, key, base)
     mut hit := Vector {} as Vector<int>
     ow_tag_new(o)
+    repeat base.Len() in b:
+        ow_tag_within(o, base.Get(b))
+    end
     repeat st.pt.Len() in i:
-        t := st.pt.Get(i)
-        pk := st.pk.Get(i)
-        if o.tkind.Get(t) == OW_TK_NULL or ow_tagged(o, t):
-            continue
-        end
-        if not self_too and (pk == key or ow_under(o, pk, key)):
-            continue
-        end
-        if ow_tok_within(o, t, base):
-            hit.Push(t)
-            _m := ow_tag(o, t)
+        if ow_tagged(o, st.pt.Get(i)):
+            pk := st.pk.Get(i)
+            if self_too or (pk != key and not ow_under(o, pk, key)):
+                _h := ow_add(hit, st.pt.Get(i))
+            end
         end
     end
     if hit.Len() > 0:
@@ -1757,17 +1789,7 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
         end
     end
     if not self_too:
-        mut q := 0
-        until q < st.pk.Len():
-            qk := st.pk.Get(q)
-            if ow_under(o, qk, key):
-                _a := st.pk.RemoveAt(q)
-                _b := st.pt.RemoveAt(q)
-                _c := st.pf.RemoveAt(q)
-            else:
-                q++
-            end
-        end
+        ow_pairs_drop(o, st, key, false)
     end
     hit.Free()
     base.Free()
@@ -3757,6 +3779,9 @@ func ow_free_ctx(o &: Ow):
     o.pm.Free()
     o.decls.Free()
     o.tags.Free()
+    o.held.Free()
+    o.tkid.Free()
+    o.tnext.Free()
     o.lesc.Free()
     o.cbl.Free()
     o.cbe.Free()

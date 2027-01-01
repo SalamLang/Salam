@@ -20,6 +20,11 @@ import encoding.json
 import str
 import conv
 import time
+import compress
+import mem
+import fs
+import filepath
+import net.mime
 
 mut _api_base := "https://api.telegram.org"
 
@@ -256,26 +261,82 @@ func _api_url(bot: Bot, method: str): str:
     ret _api_base.Concat("/bot").Concat(bot.token).Concat("/").Concat(method)
 end
 
-func _call(bot: Bot, method: str, params: HashMap<str, str>): ApiResponse:
-    url := http.WithQuery(_api_url(bot, method), params)
-    defer params.Free()
-    r := http.Get(url)
+func _free_text(s: str):
+    if s.Len() > 0: mem.Free(s as void*) end
+end
+
+func _redact(bot: Bot, text: str): str:
+    if bot.token.Len() == 0: ret str.Clone(text) end
+    ret str.Replace(text, bot.token, "<token>")
+end
+
+func _token_safe(token: str): bool:
+    bp := token as u8*
+    repeat token.Len() in i:
+        c := bp[i] as int
+        if c <= 32 or c >= 127 or c == 35 or c == 37 or c == 63: ret false end
+    end
+    ret true
+end
+
+func _failed(description: str): ApiResponse:
+    mut resp := ApiResponse {}
+    resp.description = description
+    ret resp
+end
+
+func _post(bot: Bot, method: str, content_type: str, body: str, n: int, idle_ms: int): ApiResponse:
+    if not _token_safe(bot.token): ret _failed("the bot token contains a character that a token cannot have") end
+    address := _api_url(bot, method)
+    header := "Content-Type: " + content_type + "\r\n"
+    mut client := http.Client {}
+    defer client.Free()
+    client.options.body_len = n
+    client.options.idle_ms = idle_ms
+    mut r := client.RequestRaw("POST", address, header, body)
     mut resp := ApiResponse {}
     resp.http_status = r.status
-    resp.http_err = r.err
     if r.err.Len() > 0:
-        resp.description = r.err
-        ret resp
+        resp.http_err = _redact(bot, r.err)
+        resp.description = str.Clone(resp.http_err)
+    else:
+        resp.ok = json.Get(r.body, "ok") == "true"
+        resp.result = json.Get(r.body, "result")
+        description := json.Get(r.body, "description")
+        resp.description = _redact(bot, description)
+        _free_text(description)
+        resp.error_code = conv.ParseIntOr(json.Get(r.body, "error_code"), 0)
+        if not resp.ok and resp.description.Len() == 0:
+            echoed := _redact(bot, r.body)
+            resp.description = "no 'description' field in response (HTTP " + str.FromInt(r.status) +
+                "): " + echoed
+            _free_text(echoed)
+        end
     end
-    resp.ok = json.Get(r.body, "ok") == "true"
-    resp.result = json.Get(r.body, "result")
-    resp.description = json.Get(r.body, "description")
-    resp.error_code = conv.ParseIntOr(json.Get(r.body, "error_code"), 0)
-    if not resp.ok and resp.description.Len() == 0:
-        resp.description = "no 'description' field in response (HTTP " + str.FromInt(r.status) +
-            "): " + r.body
-    end
+    http.FreeResponse(r)
+    http.FreeResponseText(r)
+    _free_text(header)
+    _free_text(address)
     ret resp
+end
+
+func _call_waiting(bot: Bot, method: str, params: HashMap<str, str>, idle_ms: int): ApiResponse:
+    defer params.Free()
+    form := http.EncodeForm(params)
+    resp := _post(bot, method, "application/x-www-form-urlencoded", form, form.Len(), idle_ms)
+    _free_text(form)
+    ret resp
+end
+
+func _call(bot: Bot, method: str, params: HashMap<str, str>): ApiResponse:
+    ret _call_waiting(bot, method, params, 10000)
+end
+
+func _long_poll_ms(timeout: i64): int:
+    mut seconds := timeout
+    if seconds < 0: seconds = 0 end
+    if seconds > 3600: seconds = 3600 end
+    ret (seconds as int) * 1000 + 10000
 end
 
 func _send_media(bot: Bot, chat_id: i64, method: str, field: str, media: str, caption: str): ApiResponse:
@@ -284,6 +345,49 @@ func _send_media(bot: Bot, chat_id: i64, method: str, field: str, media: str, ca
     params.Put(field, media)
     if caption.Len() > 0: params.Put("caption", caption) end
     ret _call(bot, method, params)
+end
+
+func _safe_filename(name: str): str:
+    if name.Len() == 0: ret str.Clone("file") end
+    quoted := str.Replace(name, "\"", "%22")
+    returned := str.Replace(quoted, "\r", "%0D")
+    out := str.Replace(returned, "\n", "%0A")
+    _free_text(quoted)
+    _free_text(returned)
+    ret out
+end
+
+func _upload(
+    bot: Bot, chat_id: i64, method: str, field: str, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    if data == null or n <= 0: ret _failed("there is no data to upload") end
+    mut form := mime.NewMultipartWriter()
+    chat := str.FromInt(chat_id)
+    mime.WriteField(form, "chat_id", chat)
+    _free_text(chat)
+    if caption.Len() > 0: mime.WriteField(form, "caption", caption) end
+    filename := _safe_filename(name)
+    mime.WriteFileBytes(form, field, filename, "", data, n)
+    _free_text(filename)
+    mut body := mime.CloseWriter(form)
+    content_type := mime.ContentTypeHeader(form)
+    resp := _post(bot, method, content_type, body.data as str, body.len, 60000)
+    compress.BufFree(body)
+    _free_text(content_type)
+    _free_text(form.boundary)
+    ret resp
+end
+
+func _upload_file(
+    bot: Bot, chat_id: i64, method: str, field: str, path: str, caption: str
+): ApiResponse:
+    data := fs.ReadAllBytes(path)
+    defer data.Free()
+    if data.Len() == 0: ret _failed("cannot read the file, or it is empty: " + path) end
+    name := filepath.Base(path)
+    resp := _upload(bot, chat_id, method, field, name, data.data as void*, data.Len(), caption)
+    _free_text(name)
+    ret resp
 end
 
 func _bp(s: str): i8*: ret (s as void*) as i8* end
@@ -495,7 +599,7 @@ pub func GetUpdates(bot: Bot, offset: i64, limit: i64, timeout: i64): ApiRespons
     if offset != 0: params.Put("offset", str.FromInt(offset)) end
     if limit > 0: params.Put("limit", str.FromInt(limit)) end
     if timeout > 0: params.Put("timeout", str.FromInt(timeout)) end
-    ret _call(bot, "getUpdates", params)
+    ret _call_waiting(bot, "getUpdates", params, _long_poll_ms(timeout))
 end
 
 @en "SendMessage"
@@ -535,10 +639,38 @@ pub func SendPhoto(bot: Bot, chat_id: i64, photo: str, caption: str): ApiRespons
     ret _send_media(bot, chat_id, "sendPhoto", "photo", photo, caption)
 end
 
+@en "SendPhotoFile"
+@fa "ارسال عکس از پرونده"
+pub func SendPhotoFile(bot: Bot, chat_id: i64, path: str, caption: str): ApiResponse:
+    ret _upload_file(bot, chat_id, "sendPhoto", "photo", path, caption)
+end
+
+@en "SendPhotoBytes"
+@fa "ارسال عکس از بایت ها"
+pub func SendPhotoBytes(
+    bot: Bot, chat_id: i64, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    ret _upload(bot, chat_id, "sendPhoto", "photo", name, data, n, caption)
+end
+
 @en "SendDocument"
 @fa "ارسال سند"
 pub func SendDocument(bot: Bot, chat_id: i64, document: str, caption: str): ApiResponse:
     ret _send_media(bot, chat_id, "sendDocument", "document", document, caption)
+end
+
+@en "SendDocumentFile"
+@fa "ارسال سند از پرونده"
+pub func SendDocumentFile(bot: Bot, chat_id: i64, path: str, caption: str): ApiResponse:
+    ret _upload_file(bot, chat_id, "sendDocument", "document", path, caption)
+end
+
+@en "SendDocumentBytes"
+@fa "ارسال سند از بایت ها"
+pub func SendDocumentBytes(
+    bot: Bot, chat_id: i64, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    ret _upload(bot, chat_id, "sendDocument", "document", name, data, n, caption)
 end
 
 @en "SendVideo"
@@ -547,16 +679,58 @@ pub func SendVideo(bot: Bot, chat_id: i64, video: str, caption: str): ApiRespons
     ret _send_media(bot, chat_id, "sendVideo", "video", video, caption)
 end
 
+@en "SendVideoFile"
+@fa "ارسال ویدیو از پرونده"
+pub func SendVideoFile(bot: Bot, chat_id: i64, path: str, caption: str): ApiResponse:
+    ret _upload_file(bot, chat_id, "sendVideo", "video", path, caption)
+end
+
+@en "SendVideoBytes"
+@fa "ارسال ویدیو از بایت ها"
+pub func SendVideoBytes(
+    bot: Bot, chat_id: i64, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    ret _upload(bot, chat_id, "sendVideo", "video", name, data, n, caption)
+end
+
 @en "SendAudio"
 @fa "ارسال صدا"
 pub func SendAudio(bot: Bot, chat_id: i64, audio: str, caption: str): ApiResponse:
     ret _send_media(bot, chat_id, "sendAudio", "audio", audio, caption)
 end
 
+@en "SendAudioFile"
+@fa "ارسال صدا از پرونده"
+pub func SendAudioFile(bot: Bot, chat_id: i64, path: str, caption: str): ApiResponse:
+    ret _upload_file(bot, chat_id, "sendAudio", "audio", path, caption)
+end
+
+@en "SendAudioBytes"
+@fa "ارسال صدا از بایت ها"
+pub func SendAudioBytes(
+    bot: Bot, chat_id: i64, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    ret _upload(bot, chat_id, "sendAudio", "audio", name, data, n, caption)
+end
+
 @en "SendVoice"
 @fa "ارسال پیام صوتی"
 pub func SendVoice(bot: Bot, chat_id: i64, voice: str, caption: str): ApiResponse:
     ret _send_media(bot, chat_id, "sendVoice", "voice", voice, caption)
+end
+
+@en "SendVoiceFile"
+@fa "ارسال پیام صوتی از پرونده"
+pub func SendVoiceFile(bot: Bot, chat_id: i64, path: str, caption: str): ApiResponse:
+    ret _upload_file(bot, chat_id, "sendVoice", "voice", path, caption)
+end
+
+@en "SendVoiceBytes"
+@fa "ارسال پیام صوتی از بایت ها"
+pub func SendVoiceBytes(
+    bot: Bot, chat_id: i64, name: str, data: void*, n: int, caption: str
+): ApiResponse:
+    ret _upload(bot, chat_id, "sendVoice", "voice", name, data, n, caption)
 end
 
 @en "SendSticker"

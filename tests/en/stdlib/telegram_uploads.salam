@@ -1,0 +1,143 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import telegram.bot
+import net.http
+import net.router
+import net.mime
+import net.tcp
+import fs
+import mem
+import os
+import str
+
+mut PORT := 0
+mut seen := ""
+mut body_size := 0
+
+func pattern_ok(p: void*, n: int): bool:
+    bytes := p as u8*
+    repeat n in i:
+        if (bytes[i] as int) != (i % 256): ret false end
+    end
+    ret true
+end
+
+func handle(h: i64):
+    ctx := http.Ctx(h)
+    path := http.Path(ctx)
+    body_size = http.BodyLen(ctx)
+    if path.EndsWith("/echo"):
+        http.Text(ctx, "nothing at " + path)
+        ret
+    end
+    mut line := http.Method(ctx) + " " + path + " query " + str.FromInt(http.RawQuery(ctx).Len())
+    mut parts := http.Multipart(ctx)
+    each part in parts.items:
+        if part.filename.Len() == 0:
+            line = line + "; " + part.name + "=" + mime.PartValue(parts, part.name)
+        else:
+            mut intact := "no"
+            if pattern_ok(part.body.data, part.body.len): intact = "yes" end
+            line = line + "; " + part.name + " file " + part.filename + " " + part.content_type +
+                " " + str.FromInt(part.size) + " intact " + intact
+        end
+    end
+    mime.FreeMultipart(parts)
+    seen = line.Substr(0, line.Len())
+    http.Json(ctx, `{"ok":true,"result":"done"}`)
+end
+
+func show(name: str, r: bot.ApiResponse):
+    println name, bot.Ok(r), r.http_status
+    println "  " + seen
+    seen = ""
+end
+
+func main:
+    mut r := router.NewRouter()
+    router.Post(r, "/*", handle)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    PORT = http.RunBackgroundPort(s)
+
+    token := "123:SECRETTOKEN"
+    robot := bot.NewBot(token)
+    bot.SetAPIBase("http://127.0.0.1:" + PORT)
+    chat := 42 as i64
+
+    n := 70000
+    data := mem.Allocate(n as u64)
+    defer mem.Free(data)
+    bytes := data as u8*
+    repeat n in i:
+        bytes[i] = (i % 256) as u8
+    end
+
+    show("SendPhotoBytes", bot.SendPhotoBytes(robot, chat, "a.png", data, n, "cap one"))
+    show("SendDocumentBytes", bot.SendDocumentBytes(robot, chat, "a b.bin", data, n, ""))
+    show("SendVideoBytes", bot.SendVideoBytes(robot, chat, "c.mp4", data, n, ""))
+    show("SendAudioBytes", bot.SendAudioBytes(robot, chat, "d.mp3", data, n, ""))
+    show("SendVoiceBytes", bot.SendVoiceBytes(robot, chat, "e.ogg", data, n, ""))
+    show("quoted name", bot.SendDocumentBytes(robot, chat, "x\"\r\ny.bin", data, 256, ""))
+
+    dir := os.TempDir() + "/salam-telegram-" + str.FromInt(os.Pid() as i64)
+    os.Mkdir(dir)
+    mut content := Vector {} as Vector<u8>
+    repeat n in i:
+        content.Push((i % 256) as u8)
+    end
+    path := dir + "/small.png"
+    fs.WriteAllBytes(path, content)
+    content.Free()
+
+    show("SendPhotoFile", bot.SendPhotoFile(robot, chat, path, "caption"))
+    show("SendDocumentFile", bot.SendDocumentFile(robot, chat, path, ""))
+    show("SendVideoFile", bot.SendVideoFile(robot, chat, path, ""))
+    show("SendAudioFile", bot.SendAudioFile(robot, chat, path, ""))
+    show("SendVoiceFile", bot.SendVoiceFile(robot, chat, path, ""))
+    os.Remove(path)
+
+    missing := bot.SendPhotoFile(robot, chat, dir + "/nothing.png", "")
+    println missing.ok, missing.http_status, missing.description.StartsWith("cannot read the file")
+    nothing := bot.SendPhotoBytes(robot, chat, "a.png", data, 0, "")
+    println nothing.ok, nothing.description
+    println "no request", seen.Len() == 0
+    os.Rmdir(dir)
+
+    long_text := "سلام ".Repeat(800)
+    sent := bot.SendMessage(robot, chat, long_text)
+    println sent.ok, body_size > long_text.Len()
+    println "  " + seen
+
+    echoed := bot.Call(robot, "echo", http.NewHeaders())
+    println echoed.ok,
+        echoed.description.Includes("<token>"),
+        echoed.description.Includes("SECRETTOKEN")
+
+    broken := bot.GetMe(bot.NewBot("123:SECRET TOKEN\n"))
+    println broken.ok, broken.description
+
+    bot.SetAPIBase("http://127.0.0.1:" + tcp.FreePort())
+    down := bot.SendPhotoBytes(robot, chat, "a.png", data, n, "")
+    println down.ok,
+        down.http_err.Len() > 0,
+        down.description.Includes("SECRETTOKEN"),
+        down.http_err.Includes("SECRETTOKEN")
+
+    bot.SetAPIBase("bad://%zz")
+    odd := bot.GetMe(robot)
+    println odd.ok, odd.description.Len() > 0, odd.description.Includes("SECRETTOKEN")
+end

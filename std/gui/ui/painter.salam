@@ -38,6 +38,7 @@ if defined(SALAM_JS):
         func salam_js_line_to(c: i64, x: f64, y: f64)
         func salam_js_arc(c: i64, x: f64, y: f64, r: f64, a: f64, b: f64)
         func salam_js_path_fill(c: i64)
+        func salam_js_invoke(fn: i64, ...): i64
         func salam_js_path_stroke(c: i64)
         func salam_js_fill_text(c: i64, t: str, x: f64, y: f64)
         func salam_js_ctx_save(c: i64)
@@ -55,6 +56,7 @@ const _BRUSH_FONT := 10.0
 
 if defined(SALAM_JS):
     mut _web_due := false
+    mut _web_painter := Painter {}
     mut _web_sized := false
     mut _web_pictures := HashMap {} as HashMap<str, i64>
     mut _web_eye := 0 as i64
@@ -85,6 +87,7 @@ struct _Drawn:
     pub wide: f64 = -1.0
     pub high: f64 = -1.0
     pub unit: f64 = 0.0
+    pub bound: i64 = 0
 end
 
 @en "Painter"
@@ -235,6 +238,7 @@ pub struct Painter:
             salam_js_line_to(this.pen, x, y)
         else:
             q := _brush_point(x, y)
+            _brush_reopen()
             _brush_path.LineTo(q.x, q.y)
         end
     end
@@ -247,6 +251,7 @@ pub struct Painter:
         else:
             c := _brush_point(cx, cy)
             q := _brush_point(x, y)
+            _brush_reopen()
             _brush_path.QuadTo(c.x, c.y, q.x, q.y)
         end
     end
@@ -260,6 +265,7 @@ pub struct Painter:
             a := _brush_point(ax, ay)
             b := _brush_point(bx, by_y)
             q := _brush_point(x, y)
+            _brush_reopen()
             _brush_path.CubicTo(a.x, a.y, b.x, b.y, q.x, q.y)
         end
     end
@@ -446,6 +452,24 @@ func _brush_add(p: paint.Path):
     end
 end
 
+// After ClosePath the next line starts where the closed part started, as in a
+// browser.
+func _brush_reopen():
+    n := _brush_path.verbs.Len()
+    if n == 0 or _brush_path.verbs[n - 1] != 4:
+        ret
+    end
+    mut at := 0
+    mut from := paint.Point {}
+    each v in _brush_path.verbs:
+        if v == 0:
+            from = paint.Point { x = _brush_path.points[at], y = _brush_path.points[at + 1] }
+        end
+        at += v == 4 ? 0 : (v < 2 ? 2 : v * 2)
+    end
+    _brush_path.MoveTo(from.x, from.y)
+end
+
 func _brush_arc(x: f64, y: f64, r: f64, a: f64, b: f64):
     full := math.PI * 2.0
     mut sweep := b - a
@@ -456,8 +480,8 @@ func _brush_arc(x: f64, y: f64, r: f64, a: f64, b: f64):
     end
     mut p := paint.NewPath()
     p.Arc(x, y, r, r, a * 180.0 / math.PI, sweep * 180.0 / math.PI)
-    if _brush_path.verbs.Len() > 0 and p.verbs.Len() > 0 and
-        _brush_path.verbs[_brush_path.verbs.Len() - 1] != 4:
+    _brush_reopen()
+    if _brush_path.verbs.Len() > 0 and p.verbs.Len() > 0:
         p.verbs.Set(0, 1)
     end
     _brush_add(p)
@@ -498,6 +522,7 @@ func _brush_clear(x: f64, y: f64, w: f64, h: f64):
     if x1 > x0 and y1 > y0:
         mut part := _brush_cv.Sub(paint.IntRectOf(x0, y0, x1 - x0, y1 - y0))
         part.Clear(paint.Color { a = 0 })
+        part.Free()
     end
 end
 
@@ -543,10 +568,10 @@ func _brush_align(text: str):
     end
 end
 
-func _brush_run(at: int, node: int):
+func _brush_run(at: int, node: int): bool:
     mut cv := _dr_start(node)
     if cv.pixels == null:
-        ret
+        ret false
     end
     base := cv.CurrentTransform()
     cv.Clear(paint.Color { a = 0 })
@@ -559,6 +584,7 @@ func _brush_run(at: int, node: int):
     hook(Painter { width = c.w, height = c.h })
     _ok := _dr_finish(node, _brush_cv, paint.Rect {}, true)
     _brush_cv = paint.Canvas {}
+    ret true
 end
 
 func _brush_node(serial: int): int:
@@ -592,7 +618,11 @@ func _brush_check():
                 d.wide = c.w
                 d.high = c.h
                 d.unit = _e.scale
-                _brush_run(i, node)
+                // With no memory for it now, the next frame tries again.
+                if not _brush_run(i, node) and c.w > 0.0 and c.h > 0.0:
+                    mut again := _brush_list.Ref(i)
+                    again.el = -1
+                end
             end
         end
         i--
@@ -674,7 +704,13 @@ if defined(SALAM_JS):
         hook := _brush_list[at].hook
         depth := _brush_count
         _brush_count = 0
-        hook(Painter { width = wide, height = high, pen = pen })
+        bound := _brush_list[at].bound
+        if bound == 0:
+            hook(Painter { width = wide, height = high, pen = pen })
+        else:
+            _web_painter = Painter { width = wide, height = high, pen = pen }
+            salam_js_call(bound, "call")
+        end
         until _brush_count > 0:
             salam_js_ctx_restore(pen)
             _brush_count--
@@ -682,6 +718,13 @@ if defined(SALAM_JS):
         _brush_count = depth
         salam_js_ctx_restore(pen)
         _web_drawn = true
+    end
+
+    // The state of a component in a list is found through the row that is drawn
+    // now. The drawing runs later, so it keeps the row it was made in.
+    func _web_bound(hook: func (Painter)): i64:
+        binder := salam_js_global("__salam_bind")
+        ret salam_js_is_nullish(binder) ? 0 : salam_js_invoke(binder, (): hook(_web_painter) end)
     end
 
     func _web_paint_new():
@@ -752,6 +795,8 @@ pub func Drawing(hook: func (Painter)): str:
     _brush_serial++
     _brush_list.Push(_Drawn { serial = _brush_serial, hook = hook })
     if defined(SALAM_JS):
+        mut d := _brush_list.Ref(_brush_list.Len() - 1)
+        d.bound = _web_bound(hook)
         if not _web_due:
             _web_due = true
             salam_js_raf((_at: f64): _web_paint_new() end)

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Releases also come as `.tar.xz`, about 40% smaller than the `.zip`, and the installers and `salam upgrade` use it whenever `tar`, Python or the installed `salam` can unpack it. Otherwise, and for older releases, they still take the `.zip`.
 - A compiler run on a file or folder inside a Salam source checkout uses that checkout's `std/`, so `salam build compiler/` no longer fails against the older standard library of the installed release. `--stdlib-path` and `SALAM_STD` still win.
 - Two phones can talk over Bluetooth without internet. `device.bleserver` (`دستگاه.سرویس دهنده بلوتوث`) makes a phone a Bluetooth Low Energy server on Android, iOS and Linux: it advertises its own services, answers reads, receives writes, notifies subscribers and tells when a client is gone. `device.rfcomm` (`دستگاه.بلوتوث کلاسیک`) opens Classic Bluetooth serial links on Android and Linux: paired devices, search, discoverable mode, listen, connect, send and receive. Apps that use them get the advertising permission of Android 12 and newer. Checked on Linux against a stand-in BlueZ; the phone code is compiled only and was not tried with real Bluetooth.
 - New `device.soundfx` package (`جلوه صدا`): the short sounds of a game. Sounds are loaded once and up to 32 play at the same time with their own volume, side, speed and repeat, on Android, iOS, Linux, Windows, macOS and the web. `sound.SetLowLatency` (`تنظیم تاخیر کم`) asks for the playback stream with the shortest delay. Mixing is tested; the sound was not listened to on a phone.
@@ -601,6 +602,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.
 - `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
 - `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
 - A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.

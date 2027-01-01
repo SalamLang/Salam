@@ -1,7 +1,9 @@
 #!/bin/sh
 # Tests a compiler that is started by a relative path, as in ../salam/salam,
 # and finds std next to itself: a page with a server, whose build changes the
-# folder halfway, and the phone app tool, which works in folders of its own.
+# folder halfway, and the phone app tool, which works in folders of its own. The
+# tool also has to come from the release when the app is in a source checkout,
+# which has a std of its own.
 
 set -u
 
@@ -40,3 +42,12 @@ func main:
 end
 EOF
 XDG_CACHE_HOME="$work/cache" "../release/$name" build main.salam --platform=ios -o phone --no-color --log-level=error 2>&1
+
+checkout=$work/checkout
+mkdir -p "$checkout/compiler/mobile/tool" "$checkout/app"
+cp -R "$root/std" "$checkout/std"
+echo 'package main' >"$checkout/compiler/main.salam"
+printf 'func main:\n    println "the tool of the checkout"\nend\n' >"$checkout/compiler/mobile/tool/main.salam"
+cp main.salam "$checkout/app/main.salam"
+cd "$checkout/app" || exit 1
+XDG_CACHE_HOME="$work/cache" "../../release/$name" build main.salam --platform=ios -o phone --no-color --log-level=error 2>&1

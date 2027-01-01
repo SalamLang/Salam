@@ -60,6 +60,12 @@ output was a data format) can skip step 1, and it then has to be called out as
 described below. Experimental packages and tier 2 backends can skip the
 window.
 
+One exception was made on purpose. 0.7.9 removes the `dom` and `web.canvas`
+packages in a patch release, without a release that only warns, although `dom`
+was marked stable. They worked only in a browser and led programs away from the
+page language that runs everywhere. Importing one is an error (E008) that says
+what to write instead.
+
 ## How a change is announced
 
 Every change that can make existing code or scripts fail goes into

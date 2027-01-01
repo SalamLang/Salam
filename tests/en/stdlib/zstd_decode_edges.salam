@@ -1,0 +1,119 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import mem
+
+func mix(x: int): u64:
+    mut z := (x as u64) * (0x9e3779b97f4a7c15 as u64)
+    z = (z ^ (z >> 30)) * (0xbf58476d1ce4e5b9 as u64)
+    ret z ^ (z >> 31)
+end
+
+func sample(kind: int, n: int): compress.ByteBuf:
+    mut b := compress.NewByteBufCap(n + 1)
+    mut i := 0
+    until i < n:
+        h := mix(kind * 1000003 + i)
+        if kind == 0:
+            compress.BufPush(b, ((h & 15) * (h >> 60)) as int)
+        else kind == 1:
+            compress.BufPush(b, (h & 255) as int)
+        else kind == 2:
+            word := mix((h % 50) as int)
+            repeat 1 + (word >> 61) as int in k: compress.BufPush(b, 97 + ((word >> (k * 4) as u64) & 15) as int) end
+        else kind == 3:
+            compress.BufPush(b, 7)
+        else:
+            compress.BufPush(b, i % 97 == 0 ? (h & 255) as int : (i % (kind * kind - 15)) * 5)
+        end
+        i++
+    end
+    b.len = b.len > n ? n : b.len
+    ret b
+end
+
+func same(a: compress.ByteBuf, b: compress.ByteBuf): bool:
+    if a.len != b.len: ret false end
+    left := a.data as u8*
+    right := b.data as u8*
+    repeat a.len in i:
+        if left[i] != right[i]: ret false end
+    end
+    ret true
+end
+
+func decode(p: void*, n: int, max: int, status &: int): compress.ByteBuf:
+    exact := mem.MustAllocate((n > 0 ? n : 1) as u64)
+    if n > 0: mem.Copy(exact, p, n as u64) end
+    out := compress.ZstdDecompressEx(exact, n, max, null, 0, status)
+    mem.Free(exact)
+    ret out
+end
+
+func round(kind: int, n: int, level: int): bool:
+    mut plain := sample(kind, n)
+    defer compress.BufFree(plain)
+    mut pack := compress.ZstdCompressOpts(plain.data, plain.len, level, true)
+    defer compress.BufFree(pack)
+    mut status := 0
+    mut back := decode(pack.data, pack.len, n + 1, status)
+    mut ok := status == compress.ZstdOk and same(plain, back)
+    compress.BufFree(back)
+    back = decode(pack.data, pack.len, n, status)
+    if status != compress.ZstdOk or not same(plain, back): ok = false end
+    compress.BufFree(back)
+    if n > 1:
+        back = decode(pack.data, pack.len, n - 1, status)
+        if status != compress.ZstdErrTooBig or back.len > n - 1: ok = false end
+        compress.BufFree(back)
+    end
+    step := pack.len < 40 ? 1 : pack.len / 12
+    mut cut := 0
+    until cut < pack.len:
+        back = decode(pack.data, cut, n + 1, status)
+        if status == compress.ZstdOk: ok = false end
+        compress.BufFree(back)
+        cut += step
+    end
+    bytes := pack.data as u8*
+    repeat 16 in i:
+        at := (mix(i + n) % (pack.len as u64)) as int
+        kept := bytes[at]
+        bytes[at] = (kept as int ^ (1 << (i % 8))) as u8
+        back = decode(pack.data, pack.len, n + 1, status)
+        if status == compress.ZstdOk and not same(plain, back): ok = false end
+        compress.BufFree(back)
+        bytes[at] = kept
+    end
+    ret ok
+end
+
+func main:
+    repeat 10 in kind:
+        mut wrong := 0
+        each n in [1, 2, 15, 16, 17, 31, 33, 64, 130, 300, 1000, 5000]:
+            each level in [1, 5, 9]:
+                if n > 400 and level != kind % 3 * 4 + 1: continue end
+                if not round(kind, n, level):
+                    wrong++
+                    println "wrong", kind, n, level
+                end
+            end
+        end
+        println "kind", kind, wrong
+    end
+    println "large", round(2, 140000, 3)
+end

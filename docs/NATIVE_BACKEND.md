@@ -760,7 +760,10 @@ then goes through:
 7. If-conversion of small branches (up to four instructions per arm) into
    `cmov`, except where the result flows into a later address, since a `cmov`
    there would serialize the following load (a binary search keeps its branch
-   for this reason). A division may move ahead of the branch when the same
+   for this reason). The branch goes anyway when its condition is computed
+   without reading memory, as in `v[a < b ? a : b]` with `a` and `b` from
+   arithmetic: nothing is then serialized, and such a branch is hard to
+   predict. A division may move ahead of the branch when the same
    division already ran unconditionally, as in `if n % j == 0: s += n / j`.
    A branch whose arm only tests a second condition before reaching the same
    join (`if pa <= pb and pa <= pc`) first becomes one branch on the `and`

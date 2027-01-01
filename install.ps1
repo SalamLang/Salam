@@ -95,6 +95,7 @@ if ($null -ne $env:SALAM_CDN_TIMEOUT -and "$env:SALAM_CDN_TIMEOUT" -match "^[1-9
 $script:MirrorMode = $false
 $script:MirrorWhy = ""
 $script:VerifiedArchive = ""
+$script:XzTool = ""
 
 # Download methods, best first. A method that fails on transport (rather
 # than on a missing file) gets dropped for the rest of the run, so the
@@ -996,7 +997,7 @@ function Save-Resumable {
                 }
 
                 if ($result -eq "ok" -or $result -eq "complete") {
-                    if (Test-ZipFile $part) {
+                    if (Test-ArchiveFile $part) {
                         if (!$fromMirror) {
                             return "ok"
                         }
@@ -1018,7 +1019,7 @@ function Save-Resumable {
                         Write-Warn "the mirror copy does not match its checksum; trying GitHub"
                     }
                     else {
-                        Write-Warn "that is not a zip archive; starting this download again"
+                        Write-Warn "that is not a release archive; starting this download again"
                     }
 
                     Remove-Item $part -Force -ErrorAction SilentlyContinue
@@ -1339,7 +1340,7 @@ function Get-CandidateTagList {
     return $result
 }
 
-function Test-ZipFile {
+function Test-ArchiveFile {
     param([string]$Path)
 
     try {
@@ -1349,13 +1350,16 @@ function Test-ZipFile {
             [System.IO.FileAccess]::Read,
             [System.IO.FileShare]::Read)
 
-        $head = New-Object byte[] 2
-        $read = $stream.Read($head, 0, 2)
+        $head = New-Object byte[] 4
+        $read = $stream.Read($head, 0, 4)
         $stream.Close()
 
-        # "PK". An HTML error page saved under a .zip name fails here
-        # instead of turning into a baffling extraction error later.
-        return ($read -eq 2 -and $head[0] -eq 80 -and $head[1] -eq 75)
+        # "PK" for a zip, 0xFD "7zX" for a tar.xz. An HTML error page saved
+        # under either name fails here instead of turning into a baffling
+        # extraction error later.
+        $magic = [BitConverter]::ToString($head)
+
+        return ($read -eq 4 -and ($magic.StartsWith("50-4B") -or $magic -eq "FD-37-7A-58"))
     }
     catch {
         return $false
@@ -1656,6 +1660,124 @@ function Install-Staged {
     Remove-Item $Marker -Force
     Remove-Item $StageDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Invoke-XzTool {
+    param([string]$Tool, [string]$Archive, [string]$Destination)
+
+    try {
+        $ErrorActionPreference = "Continue"
+
+        if ($Tool -like "*salam.exe") {
+            $null = (& $Tool unpack $Archive $Destination 2>&1 | Out-String)
+        }
+        else {
+            $null = (& $Tool -xf $Archive -C $Destination 2>&1 | Out-String)
+        }
+
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+}
+
+# The .tar.xz release is about 40% smaller than the .zip, but only newer
+# Windows builds have a tar.exe that reads xz. The salam.exe being upgraded
+# can do it too. Each one has to unpack a tiny sample made the same way as
+# the releases before it is trusted; with neither, the .zip is used.
+function Get-XzTool {
+    param([string]$InstallDir)
+
+    $tools = @((Join-Path $InstallDir "salam.exe"))
+
+    if ($env:SystemRoot) {
+        $tools += Join-Path $env:SystemRoot "System32\tar.exe"
+    }
+
+    $sample = Join-Path $script:WorkDir "sample.tar.xz"
+    $target = Join-Path $script:WorkDir "sample"
+
+    [IO.File]::WriteAllBytes($sample, [Convert]::FromBase64String(
+            "/Td6WFoAAAFpIt42BMBCgBAhARwAAAAAAAAAAO/9d1LgB/8AOl0AN5q8G6CiUTevwRVrH0Z8RejAaQ1GVuK0+K" +
+            "sRya3efQt0UufEvAhZ3F9OOb/sY6YVq2NZazWSM7AAAAAAABMfa3cAAVqAEAAAAEEYv48+MA2LAgAAAAABWVo="))
+
+    foreach ($tool in $tools) {
+        if (!(Test-Path $tool)) {
+            continue
+        }
+
+        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType Directory -Path $target -Force
+
+        if ((Invoke-XzTool -Tool $tool -Archive $sample -Destination $target) -and
+            (Test-Path (Join-Path $target "ok"))) {
+            return $tool
+        }
+    }
+
+    return ""
+}
+
+function Test-Published {
+    param([string]$Url, [bool]$FromMirror)
+
+    $temp = Join-Path $script:WorkDir "published.txt"
+    Remove-Item $temp -Force -ErrorAction SilentlyContinue
+
+    $script:MirrorMode = $FromMirror
+
+    try {
+        return (Invoke-NetDownload -Url ($Url + ".sha256") -Destination $temp `
+                -ShowProgress $false -Resume $false)
+    }
+    finally {
+        $script:MirrorMode = $false
+    }
+}
+
+# Picks "tar.xz" or "zip" for one release by asking for the small .sha256 file
+# beside it. The mirror is asked for both before GitHub: where GitHub is
+# blocked, a .zip from the mirror beats waiting for a .tar.xz.
+function Select-ArchiveFormat {
+    param([string]$BaseUrl)
+
+    if ($script:XzTool -eq "" -or @($script:Methods) -notcontains "net") {
+        return "zip"
+    }
+
+    $mirror = Get-MirrorUrl ($BaseUrl + ".tar.xz")
+
+    if ($mirror -ne "") {
+        $answer = Test-Published -Url $mirror -FromMirror $true
+
+        if ($answer -eq "ok") {
+            return "tar.xz"
+        }
+
+        if ($answer -eq "notfound" -and
+            (Test-Published -Url (Get-MirrorUrl ($BaseUrl + ".zip")) -FromMirror $true) -eq "ok") {
+            return "zip"
+        }
+    }
+
+    if ((Test-Published -Url ($BaseUrl + ".tar.xz") -FromMirror $false) -eq "ok") {
+        return "tar.xz"
+    }
+
+    return "zip"
+}
+
+function Expand-TarXz {
+    param([string]$Archive, [string]$Destination)
+
+    Write-Info "using $($script:XzTool)"
+
+    $null = New-Item -ItemType Directory -Path $Destination -Force
+
+    if (!(Invoke-XzTool -Tool $script:XzTool -Archive $Archive -Destination $Destination)) {
+        Fail "could not extract the archive; nothing was changed, run the installer again"
+    }
 }
 
 function Expand-ZipArchive {
@@ -2200,6 +2322,7 @@ try {
 
     Write-Step "Choosing the release to install"
 
+    $script:XzTool = Get-XzTool -InstallDir $InstallDir
     $downloaded = $false
     $asset = ""
     $url = ""
@@ -2223,8 +2346,10 @@ try {
         Write-Step "Downloading the release archive"
 
         foreach ($name in $platformNames) {
-            $asset = "salam-$Version-$name.zip"
-            $url = "https://github.com/$Repo/releases/download/v$Version/$asset"
+            $base = "https://github.com/$Repo/releases/download/v$Version/"
+            $asset = "salam-$Version-$name"
+            $asset = $asset + "." + (Select-ArchiveFormat -BaseUrl ($base + $asset))
+            $url = $base + $asset
             $archive = Join-Path $cacheDir $asset
 
             if (Save-Release -Url $url -Destination $archive) {
@@ -2275,8 +2400,10 @@ try {
             }
 
             foreach ($name in $platformNames) {
-                $asset = "salam-$candidate-$name.zip"
-                $url = "https://github.com/$Repo/releases/download/$tag/$asset"
+                $base = "https://github.com/$Repo/releases/download/$tag/"
+                $asset = "salam-$candidate-$name"
+                $asset = $asset + "." + (Select-ArchiveFormat -BaseUrl ($base + $asset))
+                $url = $base + $asset
                 $archive = Join-Path $cacheDir $asset
 
                 if (Save-Release -Url $url -Destination $archive) {
@@ -2307,9 +2434,9 @@ try {
 
     $size = (Get-Item $archive).Length
 
-    if ($size -lt 1024 -or !(Test-ZipFile $archive)) {
+    if ($size -lt 1024 -or !(Test-ArchiveFile $archive)) {
         Remove-Item $archive -Force -ErrorAction SilentlyContinue
-        Fail "the downloaded file is not a zip archive - try again"
+        Fail "the downloaded file is not a release archive - try again"
     }
 
     Confirm-ArchiveChecksum -Path $archive -Url $url -Name $asset
@@ -2317,7 +2444,12 @@ try {
     Write-Step "Extracting $asset"
     Write-Info ("archive size: " + (Format-Size $size))
 
-    Expand-ZipArchive -Archive $archive -Destination $extractDir
+    if ($asset.EndsWith(".tar.xz")) {
+        Expand-TarXz -Archive $archive -Destination $extractDir
+    }
+    else {
+        Expand-ZipArchive -Archive $archive -Destination $extractDir
+    }
 
     Write-Info "extracted"
 

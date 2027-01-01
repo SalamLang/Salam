@@ -244,7 +244,7 @@ needs none. See "Deploying a Linux program" in [LIBC.md](LIBC.md).
 | `build-linux-armhf`   | `ubuntu-24.04`, cross-compiled with a musl GCC toolchain | `linux-armhf` archives, `salam-linux-armhf`       | Embedded static LLVM + LLD and sysroots; statically linked, JIT sees only the C and GCC libraries  |
 | `build-linux-aarch64` | `ubuntu-24.04-arm`                                       | `linux-aarch64` archives, `salam-linux-aarch64`   | Embedded LLVM + LLD                                                                                |
 
-"Archives" means `salam-<version>-<name>.zip` and `.tar.gz`, each with
+"Archives" means `salam-<version>-<name>.zip`, `.tar.gz` and (after 0.7.8) `.tar.xz`, each with
 `std/` next to the binary. Only `build-windows-2025-vs2026` publishes the
 Windows x86-64 files; the other two Windows runners test. The Intel macOS
 compiler is built on an Intel runner, from a seed cross-compiled on Linux

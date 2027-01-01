@@ -958,7 +958,55 @@ candidate_tags() {
 }
 
 asset_url() {
-    printf '%s/download/v%s/salam-%s-%s.zip' "$RELEASES_URL" "$1" "$1" "$2"
+    printf '%s/download/v%s/salam-%s-%s.%s' "$RELEASES_URL" "$1" "$1" "$2" "$3"
+}
+
+# unpack_xz TOOL ARCHIVE DIR
+unpack_xz() {
+    case "$1" in
+    tar | bsdtar) "$1" -xf "$2" -C "$3" ;;
+    xz) xz -dc "$2" | tar -xf - -C "$3" ;;
+    salam) "$INSTALL_DIR/salam" unpack "$2" "$3" ;;
+    *) "$1" -c 'import sys,tarfile; tarfile.open(sys.argv[1], "r:xz").extractall(sys.argv[2])' "$2" "$3" ;;
+    esac
+}
+
+# The .tar.xz release is about 40% smaller than the .zip, but tar often
+# comes without xz. Each tool has to unpack a 128 byte sample made the same way
+# as the releases (x86 filter, 64 MiB dictionary) before it is trusted.
+pick_xz_tool() {
+    XZ_TOOL=""
+    _sample="$WORKDIR/sample.tar.xz"
+
+    {
+        printf '\375\067\172\130\132\000\000\001\151\042\336\066\004\301\102\200'
+        printf '\020\004\000\041\001\034\000\000\000\000\000\000\015\277\057\100'
+        printf '\340\007\377\000\072\135\000\067\232\274\033\240\242\121\067\257'
+        printf '\301\025\153\037\106\174\105\350\300\151\015\106\126\342\264\370'
+        printf '\253\021\311\255\336\175\013\164\122\347\304\274\010\131\334\137'
+        printf '\116\071\277\354\143\246\025\253\143\131\153\065\222\063\260\000'
+        printf '\000\000\000\000\023\037\153\167\000\001\132\200\020\000\000\000'
+        printf '\101\030\277\217\076\060\015\213\002\000\000\000\000\001\131\132'
+    } >"$_sample"
+
+    for _tool in tar bsdtar xz salam python3 python; do
+        if [ "$_tool" = "salam" ]; then
+            [ -x "$INSTALL_DIR/salam" ] || continue
+        elif ! command -v "$_tool" >/dev/null 2>&1; then
+            continue
+        fi
+
+        rm -rf "$WORKDIR/sample"
+        mkdir -p "$WORKDIR/sample"
+
+        if unpack_xz "$_tool" "$_sample" "$WORKDIR/sample" >/dev/null 2>&1 &&
+            [ "$(cat "$WORKDIR/sample/ok" 2>/dev/null || true)" = "ok" ]; then
+            XZ_TOOL="$_tool"
+            break
+        fi
+    done
+
+    rm -rf "$WORKDIR/sample" "$_sample"
 }
 
 sha256_of() {
@@ -975,9 +1023,13 @@ sha256_of() {
     fi
 }
 
-is_zip() {
-    [ "$(file_size "$1")" -ge 1024 ] &&
-        [ "$(dd if="$1" bs=1 count=2 2>/dev/null || true)" = "PK" ]
+is_archive() {
+    [ "$(file_size "$1")" -ge 1024 ] || return 1
+
+    case "$ASSET" in
+    *.tar.xz) [ "$(dd if="$1" bs=1 skip=1 count=4 2>/dev/null || true)" = "7zXZ" ] ;;
+    *) [ "$(dd if="$1" bs=1 count=2 2>/dev/null || true)" = "PK" ] ;;
+    esac
 }
 
 published_checksum() {
@@ -1491,37 +1543,60 @@ URL=""
 TOTAL=0
 PROBE_BLOCKED=0
 
+pick_xz_tool
+
+FORMATS="zip"
+
+if [ -n "$XZ_TOOL" ]; then
+    FORMATS="tar.xz zip"
+fi
+
 try_platforms() {
     for _plat in $PLATFORMS; do
-        _try=$(asset_url "$1" "$_plat")
-        _mtry=$(mirror_url "$_try")
+        # Both formats are asked of the mirror before GitHub: where GitHub is
+        # blocked, a .zip from the mirror beats waiting for a .tar.xz.
+        for _ext in $FORMATS; do
+            _try=$(asset_url "$1" "$_plat" "$_ext")
+            _mtry=$(mirror_url "$_try")
 
-        if [ -n "$_mtry" ]; then
+            if [ -z "$_mtry" ]; then
+                break
+            fi
+
             MIRROR_MODE=1
 
             if probe_url "$_mtry"; then
                 MIRROR_MODE=0
                 PLATFORM="$_plat"
-                ASSET="salam-$1-$_plat.zip"
+                ASSET="salam-$1-$_plat.$_ext"
                 URL="$_try"
                 TOTAL=$PROBE_SIZE
                 return 0
+            else
+                _probe=$?
             fi
 
             MIRROR_MODE=0
-        fi
 
-        if probe_url "$_try"; then
-            PLATFORM="$_plat"
-            ASSET="salam-$1-$_plat.zip"
-            URL="$_try"
-            TOTAL=$PROBE_SIZE
-            return 0
-        else
-            if [ "$?" = 2 ]; then
-                PROBE_BLOCKED=1
+            if [ "$_probe" = 2 ]; then
+                break
             fi
-        fi
+        done
+
+        for _ext in $FORMATS; do
+            _try=$(asset_url "$1" "$_plat" "$_ext")
+
+            if probe_url "$_try"; then
+                PLATFORM="$_plat"
+                ASSET="salam-$1-$_plat.$_ext"
+                URL="$_try"
+                TOTAL=$PROBE_SIZE
+                return 0
+            elif [ "$?" = 2 ]; then
+                PROBE_BLOCKED=1
+                break
+            fi
+        done
     done
 
     return 1
@@ -1533,7 +1608,7 @@ if [ -n "$VERSION" ]; then
     if ! try_platforms "$VERSION"; then
         PLATFORM=$(printf '%s' "$PLATFORMS" | cut -d' ' -f1)
         ASSET="salam-$VERSION-$PLATFORM.zip"
-        URL=$(asset_url "$VERSION" "$PLATFORM")
+        URL=$(asset_url "$VERSION" "$PLATFORM" zip)
         TOTAL=0
     fi
 
@@ -1630,7 +1705,7 @@ else
         VERSION="${TAG#v}"
         PLATFORM=$(printf '%s' "$PLATFORMS" | cut -d' ' -f1)
         ASSET="salam-$VERSION-$PLATFORM.zip"
-        URL=$(asset_url "$VERSION" "$PLATFORM")
+        URL=$(asset_url "$VERSION" "$PLATFORM" zip)
         TOTAL=0
 
         if [ "$PROBE_BLOCKED" = 1 ]; then
@@ -1668,8 +1743,8 @@ if [ -n "$MIRROR_URL" ]; then
     if download_file "$MIRROR_URL" "$ARCHIVE" "$TOTAL"; then
         MIRROR_MODE=0
 
-        if ! is_zip "$ARCHIVE"; then
-            warn "the mirror did not send a zip archive; trying GitHub instead"
+        if ! is_archive "$ARCHIVE"; then
+            warn "the mirror did not send a release archive; trying GitHub instead"
             rm -f "$ARCHIVE"
         elif mirror_archive_ok "$MIRROR_URL"; then
             ARCHIVE_FROM="mirror"
@@ -1739,9 +1814,9 @@ fi
 
 SIZE=$(file_size "$ARCHIVE")
 
-if ! is_zip "$ARCHIVE"; then
+if ! is_archive "$ARCHIVE"; then
     rm -f "$ARCHIVE"
-    die "the downloaded file is not a zip archive" \
+    die "the downloaded file is not a release archive" \
         "something between here and GitHub replaced it - usually a proxy or a captive portal" \
         "download it by hand from $RELEASES_URL"
 fi
@@ -1761,8 +1836,16 @@ info "archive size: $(fmt_size "$SIZE")"
 mkdir -p "$EXTRACT_DIR"
 
 UNPACK=""
+ZIP_TOOLS="unzip bsdtar tar python3 python"
 
-for _tool in unzip bsdtar tar python3 python; do
+case "$ASSET" in
+*.tar.xz)
+    UNPACK="$XZ_TOOL"
+    ZIP_TOOLS=""
+    ;;
+esac
+
+for _tool in $ZIP_TOOLS; do
     if command -v "$_tool" >/dev/null 2>&1; then
         if [ "$_tool" = "tar" ]; then
             case "$(tar --version 2>&1 | head -n 1 || true)" in
@@ -1788,6 +1871,13 @@ fi
 info "using $UNPACK"
 
 extract_archive() {
+    case "$ASSET" in
+    *.tar.xz)
+        unpack_xz "$UNPACK" "$ARCHIVE" "$EXTRACT_DIR"
+        return
+        ;;
+    esac
+
     case "$UNPACK" in
     unzip) unzip -q -o "$ARCHIVE" -d "$EXTRACT_DIR" ;;
     bsdtar | tar) "$UNPACK" -xf "$ARCHIVE" -C "$EXTRACT_DIR" ;;

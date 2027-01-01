@@ -72,6 +72,20 @@ mkrelease() {
     printf '%s  %s\n' "$sum" "$asset" >"$dir/$sub/v$version/$asset.sha256"
 }
 
+# mkxz FILE MARK packs the way the release job does; FILE.sha256 goes beside it.
+mkxz() {
+    mkdir -p "$(dirname "$1")" stage/salam-linux
+    {
+        printf '#!/bin/sh\n'
+        printf 'echo %s\n' "$2"
+        head -c 3000 /dev/urandom | od -An -tx1 | sed 's/^/#/'
+    } >stage/salam-linux/salam
+    chmod +x stage/salam-linux/salam
+    tar -cf - -C stage salam-linux | xz --x86 --lzma2=preset=9e,dict=64MiB >"$1"
+    sum=$(sha256sum "$1" | cut -d' ' -f1)
+    printf '%s  %s\n' "$sum" "$(basename "$1")" >"$1.sha256"
+}
+
 start() {
     name=$1
     dir=$2
@@ -190,6 +204,44 @@ run "$CDN" "$GH" SALAM_CDN=
 echo "exit $rc"
 installed
 echo "mirror requests: $(grep -c . cdn.log)"
+
+xzasset="salam-$version-linux.tar.xz"
+
+echo "== the smaller tar.xz is taken when it is published"
+mkxz "cdn/releases/v$version/$xzasset" cdn-xz
+run "$CDN" "$DEAD"
+echo "exit $rc"
+installed
+echo "zip downloads: $(grep -c "GET .*zip " cdn.log)"
+
+echo "== a zip on the mirror beats a tar.xz on GitHub"
+rm -f "cdn/releases/v$version/$xzasset" "cdn/releases/v$version/$xzasset.sha256"
+mkxz "gh/releases/download/v$version/$xzasset" gh-xz
+run "$CDN" "$GH"
+echo "exit $rc"
+installed
+echo "github requests: $(grep -c . gh.log)"
+
+echo "== tar.xz from GitHub"
+run "$DEAD" "$GH"
+echo "exit $rc"
+installed
+
+echo "== no tool for xz means the zip"
+mkdir noxz
+for tool in tar bsdtar xz python3 python; do
+    case "$tool" in
+    python*) printf '#!/bin/sh\ncase "$2" in *r:xz*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v python3)" ;;
+    *) printf '#!/bin/sh\nexit 1\n' ;;
+    esac >"noxz/$tool"
+    chmod +x "noxz/$tool"
+done
+realpath_=$PATH
+PATH="$work/noxz:$PATH"
+run "$DEAD" "$GH"
+PATH=$realpath_
+echo "exit $rc"
+installed
 
 echo "== both fail"
 run "$DEAD" "$DEAD"

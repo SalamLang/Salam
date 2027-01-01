@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New `os.uia` package (`سیستم عامل.خودکارسازی رابط`): read and use the buttons and fields of other programs with Windows UI Automation, with limits on depth, count and time, and never the value of a password field. Run as a Windows build under wine against a stand-in UI Automation server, not on real Windows. Fixes #7199.
 - New `os.desktop.windows` package (`سیستم عامل.میزکار.پنجره های دیگر`): list the windows of other programs, find the active one, focus, minimize, maximize, restore, move, resize and close them on Windows and Linux X11. `screen.CaptureWindow` takes a picture of one window on Windows. Run on Linux with Openbox in a private X server and on Windows builds under wine, not on real Windows. `screen.Capture` now links on 32-bit Windows. Part of #7198.
 - New `os.inputsim` package (`سیستم عامل.ورود ساختگی`): move the mouse, click, drag, scroll, press shortcuts and type Unicode text into other programs. Run on Linux in a private X server and on Windows builds under wine, not on real Windows; the macOS part is compiled only. Wayland is not supported. #7197.
 - `telegram.bot` uploads local files and bytes in memory as `multipart/form-data`: `SendPhotoFile` and `SendPhotoBytes`, and the same pair for document, video, audio and voice. Tested against a local server, not against Telegram. Fixes #7196 (#7207).

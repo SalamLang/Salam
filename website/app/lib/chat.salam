@@ -15,12 +15,13 @@ package chat
 
 import mem
 import str
+import store
 import sync
 import encoding.json
+import gui.ui
 import web.browser
 
 include kit "kit.salam"
-include client "client.salam"
 include content "content.salam"
 include highlight "highlight.salam"
 
@@ -254,7 +255,9 @@ func strong_side(text: str): str:
 end
 
 func code_segment(key: int, lang: str, code: str, table: str): Segment:
-    shell := str.Contains(" sh bash zsh fish shell console terminal powershell pwsh ps1 cmd bat ", " " + lang + " ") and lang.Len() > 0
+    shell := str.Contains(
+        " sh bash zsh fish shell console terminal powershell pwsh ps1 cmd bat ", " " + lang + " "
+    ) and lang.Len() > 0
     mut part := Segment { key = key, code = true, text = code }
     if not shell:
         part.side = strong_side(code)
@@ -315,28 +318,28 @@ func answered(status: int, text: str): Update:
 end
 
 func follow(address: str, tries: int, bad: int, update: func (Update)):
-    client.After(
-        WAIT,
+    ui.SetTimeout(
         ():
-        browser.Get(
-            address,
-            TIMEOUT,
-            (status: int, reply: str):
-            next := answered(status, reply)
-            failures := status == 200 ? 0 : bad + 1
-            if tries <= 0 or failures >= 8:
-            update(Update { finished = true, failed = status == 0 ? "offline" : "error" })
-            else:
-            if status == 200:
-            update(next)
-            end
-            if not next.finished:
-            follow(address, tries - 1, failures, update)
-            end
-            end
-            end
-        )
-        end
+            browser.Get(
+                address,
+                TIMEOUT,
+                (status: int, reply: str):
+                    next := answered(status, reply)
+                    failures := status == 200 ? 0 : bad + 1
+                    if tries <= 0 or failures >= 8:
+                        update(Update { finished = true, failed = status == 0 ? "offline" : "error" })
+                    else:
+                        if status == 200:
+                            update(next)
+                        end
+                        if not next.finished:
+                            follow(address, tries - 1, failures, update)
+                        end
+                    end
+                end
+            )
+        end,
+        WAIT
     )
 end
 
@@ -348,25 +351,25 @@ func listen(stream: str, poll: str, update: func (Update)):
         stream,
         QUIET,
         (name: str, data: str):
-        piece := parsed(data)
-        if name == "delta":
-        held.Set(0, held.Get(0) + piece.t)
-        update(Update { text = held.Get(0), phase = "writing" })
-        else name == "reset":
-        held.Set(0, piece.t)
-        update(Update { text = held.Get(0), phase = "writing" })
-        else name == "phase":
-        update(Update { text = held.Get(0), phase = piece.phase })
-        else name == "done" and held.Get(1) == "":
-        held.Set(1, "done")
-        update(Update { text = piece.body == "" ? held.Get(0) : piece.body, finished = true })
-        end
+            piece := parsed(data)
+            if name == "delta":
+                held.Set(0, held.Get(0) + piece.t)
+                update(Update { text = held.Get(0), phase = "writing" })
+            else name == "reset":
+                held.Set(0, piece.t)
+                update(Update { text = held.Get(0), phase = "writing" })
+            else name == "phase":
+                update(Update { text = held.Get(0), phase = piece.phase })
+            else name == "done" and held.Get(1) == "":
+                held.Set(1, "done")
+                update(Update { text = piece.body == "" ? held.Get(0) : piece.body, finished = true })
+            end
         end,
         (status: int):
-        if held.Get(1) == "":
-        held.Set(1, status == 200 ? "cut" : "refused")
-        follow(poll, TRIES, 0, update)
-        end
+            if held.Get(1) == "":
+                held.Set(1, status == 200 ? "cut" : "refused")
+                follow(poll, TRIES, 0, update)
+            end
         end
     )
 end
@@ -380,22 +383,24 @@ pub func Ask(api: str, lang: str, guest: str, text: str, update: func (Update)):
         json.Object(body),
         TIMEOUT,
         (status: int, answer: str):
-        reply := parsed(answer)
-        kept := reply.guest == "" ? guest : reply.guest
-        if reply.error == "guest_limit":
-        update(Update { guest = kept, text = reply.message, finished = true, blocked = true })
-        else status == 201:
-        update(Update { guest = kept, used = reply.used, limit = reply.limit, phase = "thinking" })
-        address := api + "/guest/messages/" + str.FromInt(reply.id as i64)
-        asked := "?guest=" + kept + "&lang=" + lang
-        listen(address + "/stream" + asked, address + asked, update)
-        else:
-        update(
-            Update {
-                text = reply.message, finished = true, failed = status == 0 ? "offline" : "error"
-            }
-        )
-        end
+            reply := parsed(answer)
+            kept := reply.guest == "" ? guest : reply.guest
+            if reply.error == "guest_limit":
+                update(Update { guest = kept, text = reply.message, finished = true, blocked = true })
+            else status == 201:
+                update(Update { guest = kept, used = reply.used, limit = reply.limit, phase = "thinking" })
+                address := api + "/guest/messages/" + str.FromInt(reply.id as i64)
+                asked := "?guest=" + kept + "&lang=" + lang
+                listen(address + "/stream" + asked, address + asked, update)
+            else:
+                update(
+                    Update {
+                        text = reply.message,
+                        finished = true,
+                        failed = status == 0 ? "offline" : "error"
+                    }
+                )
+            end
         end
     )
 end
@@ -511,7 +516,7 @@ end
 
 pub func Restore(): Session:
     mut session := Session {}
-    saved := client.Stored(STORE)
+    saved := store.Get(STORE)
     if saved.Len() > 0:
         try:
             json.UnmarshalLenient(saved, session)
@@ -547,7 +552,7 @@ pub func Save(guest: str, used: int, limit: int, blocked: bool, messages: Vector
             session.messages.Push(messages.Get(i))
         end
     end
-    client.Store(STORE, json.Marshal(session))
+    store.Set(STORE, json.Marshal(session))
 end
 
 pub func Load(lang: str): Widget:

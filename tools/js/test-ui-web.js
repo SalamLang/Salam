@@ -57,6 +57,7 @@ function browserPath() {
     if (cmd === "click") await page.click(arg);
     else if (cmd === "type") await page.keyboard.type(arg);
     else if (cmd === "key") await page.keyboard.press(arg);
+    else if (cmd === "wait") await page.waitForTimeout(Number(arg));
     else throw new Error(`unsupported script step: ${step}`);
     await settle();
   }

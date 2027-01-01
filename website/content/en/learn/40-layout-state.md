@@ -32,6 +32,14 @@ When the field should simply show a variable and write it back, say so once with
 
 {{example.dsl-input}}
 
+## Focus, view and playing as state {#element-state}
+
+Some facts belong to an element: it has the focus, it is on the screen, it is playing. Give such a fact a variable and it works both ways, so you never look up the element. `focused = editing` puts the focus in the field when `editing` becomes true, and `editing` becomes false when the visitor leaves the field. `in view = total` scrolls the element into view, and follows what the visitor scrolls. On a `video` or `audio`, `paused = stopped` plays and pauses, and turns true by itself at the end.
+
+A condition works too and goes one way only: `focused = current == i` moves the focus to the chosen row of a list. To run code when an element comes on the screen or leaves it, use the events `view enter` and `view leave`. The same lines work in a web page and in native apps.
+
+{{example.dsl-element-state}}
+
 ## Pointer, selection and scrolling {#pointer}
 
 `cursor` picks the pointer (`pointer`, `text`, `move`, `not allowed`), `interactive = false` makes an element ignore the pointer, `selectable` controls text selection, and `scrollbar` is `auto`, `thin` or `none`. `accent` colours checkboxes, radios and sliders.

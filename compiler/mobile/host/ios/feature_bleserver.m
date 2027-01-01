@@ -229,7 +229,8 @@ static void bleserver_pump(void)
     [manager respondToRequest:request withResult:CBATTErrorSuccess];
 }
 
-/* A long write comes in parts, one request each; the first one is answered for all. */
+/* A long write comes in parts, one request each, and a part that starts at 0 begins a new write. The
+ * first request is answered for all, and nothing is delivered when one of them is wrong. */
 - (void)peripheralManager:(CBPeripheralManager *)manager didReceiveWriteRequests:(NSArray<CBATTRequest *> *)requests
 {
     CBATTRequest *first = requests.firstObject;
@@ -241,27 +242,32 @@ static void bleserver_pump(void)
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray new];
-    NSMutableDictionary<NSString *, NSMutableData *> *parts = [NSMutableDictionary new];
+    NSMutableArray<NSMutableData *> *parts = [NSMutableArray new];
     for (CBATTRequest *r in requests) {
         NSString *key = bleserver_key(r.characteristic);
         NSData *data = r.value != nil ? r.value : [NSData data];
-        if (parts[key] != nil && r.offset == parts[key].length) {
-            [parts[key] appendData:data];
-        } else if (parts[key] == nil && r.offset == 0) {
-            parts[key] = [data mutableCopy];
+        NSInteger at = (NSInteger)keys.count - 1;
+        while (at >= 0 && ![keys[(NSUInteger)at] isEqualToString:key]) {
+            at--;
+        }
+        if (r.offset == 0) {
+            [parts addObject:[data mutableCopy]];
             [keys addObject:key];
+            at = (NSInteger)keys.count - 1;
+        } else if (at >= 0 && r.offset == parts[(NSUInteger)at].length) {
+            [parts[(NSUInteger)at] appendData:data];
         } else {
             [manager respondToRequest:first withResult:CBATTErrorInvalidOffset];
             return;
         }
-        if (parts[key].length > 512) {
+        if (parts[(NSUInteger)at].length > 512) {
             [manager respondToRequest:first withResult:CBATTErrorInvalidAttributeValueLength];
             return;
         }
     }
     bleserver_meet(first.central);
-    for (NSString *key in keys) {
-        bleserver_tell(@"w", first.central.identifier.UUIDString, key, ble_hex(parts[key]));
+    for (NSUInteger i = 0; i < keys.count; i++) {
+        bleserver_tell(@"w", first.central.identifier.UUIDString, keys[i], ble_hex(parts[i]));
     }
     [manager respondToRequest:first withResult:CBATTErrorSuccess];
 }

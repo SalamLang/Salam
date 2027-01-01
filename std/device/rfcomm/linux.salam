@@ -27,12 +27,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         func recv(fd: int, buf: void*, n: usize, flags: int): int
         func send(fd: int, buf: void*, n: usize, flags: int): int
         func close(fd: int): int
+        func shutdown(fd: int, how: int): int
     end
 
     const _LX_PROFILES := "org.bluez.ProfileManager1"
     const _LX_PROFILE := "org.bluez.Profile1"
     const _LX_SERVER := "/ir/salamlang/rfcomm/server"
     const _LX_CLIENT := "/ir/salamlang/rfcomm/client"
+    const _LX_OBJECTS := "org.freedesktop.DBus.ObjectManager"
     const _LX_MS := 10
     const _LX_CHUNK := 4096
     const _LX_QUEUE := 262144
@@ -50,12 +52,20 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _lx_scan_path := ""
     mut _lx_links := Vector {} as Vector<_LxLink>
     mut _lx_inbox := Vector {} as Vector<str>
+    mut _lx_near := Vector {} as Vector<_LxNear>
+
+    struct _LxNear:
+        pub id: str = ""
+        pub name: str = ""
+        pub paired: bool = false
+    end
 
     struct _LxLink:
         pub id: str = ""
         pub path: str = ""
         pub fd: int = -1
         pub state: int = 0
+        pub turn: int = 0
         pub out: Vector<u8> = Vector {}
     end
 
@@ -66,7 +76,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         str.BufAppend(b, id)
         str.BufAppend(b, "\x1f")
         str.BufAppend(b, data)
-        _lx_inbox.Push(str.Clone(str.BufStr(b)))
+        _lx_inbox.Push(str.BufStr(b))
         str.BufFree(b)
     end
 
@@ -85,6 +95,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             ret
         end
         if state != 2 and link.fd >= 0:
+            _s := shutdown(link.fd, 2)
             _c := close(link.fd)
             link.fd = -1
             link.out.Clear()
@@ -107,7 +118,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret i
     end
 
-    func _lx_arrived(m: dbus.Message): dbus.Reply:
+    func _lx_arrived(m: dbus.Message, called: bool): dbus.Reply:
         mut call := m
         if m.body.Len() < 2 or m.body.Get(1).sig != "h":
             ret dbus.Fail("org.bluez.Error.Rejected", "no socket")
@@ -121,9 +132,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             ret dbus.Fail("org.bluez.Error.Rejected", "no socket")
         end
         mut link := _lx_links.Get(i)
-        if link.fd >= 0:
+        if link.fd >= 0 or (called and link.state != 1):
             _c := close(fd)
-            ret dbus.Fail("org.bluez.Error.Rejected", "already connected")
+            ret dbus.Fail(
+                "org.bluez.Error.Rejected", link.fd >= 0 ? "already connected" : "not wanted"
+            )
         end
         link.fd = fd
         link.state = 1
@@ -139,6 +152,70 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
         end
         ret bluezkit.Done()
+    end
+
+    func _lx_released(m: dbus.Message): dbus.Reply:
+        if m.path == _LX_SERVER:
+            _lx_listen = _lx_listen == 1 ? 2 : _lx_listen
+        else:
+            _lx_ready = false
+        end
+        ret bluezkit.Done()
+    end
+
+    func _lx_owner(m: dbus.Message):
+        if m.body.Len() < 3 or m.body.Get(0).s != bluezkit.service or m.body.Get(2).s != "":
+            ret
+        end
+        _lx_ready = false
+        _lx_listen = _lx_listen == 1 ? 2 : _lx_listen
+        _lx_scan_until = 0 as i64
+        each i, link in _lx_links:
+            if link.state == 1:
+                _lx_state(i, 3)
+            end
+        end
+    end
+
+    func _lx_close_by(path: str, props: dbus.Value):
+        if _lx_scan_until == 0 or not props.Has("RSSI"):
+            ret
+        end
+        id := bluezkit.AddressOf(path)
+        if id.Len() == 0:
+            mem.Free(id as void*)
+            ret
+        end
+        mut near := _LxNear { id = id, paired = bluezkit.Flag(props, "Paired") }
+        if props.Has("Alias"):
+            near.name = bluezkit.Text(props, "Alias")
+        end
+        each i, known in _lx_near:
+            if known.id == near.id:
+                if near.name.Len() > 0:
+                    _lx_near.Set(i, near)
+                end
+                ret
+            end
+        end
+        _lx_near.Push(near)
+    end
+
+    func _lx_heard(m: dbus.Message):
+        if m.body.Len() >= 2 and m.body.Get(0).s == bluezkit.device_iface:
+            _lx_close_by(m.path, m.body.Get(1))
+        end
+    end
+
+    func _lx_added(m: dbus.Message):
+        if m.body.Len() < 2:
+            ret
+        end
+        each face in m.body.Get(1).items:
+            if face.items.Get(0).s == bluezkit.device_iface:
+                _lx_close_by(m.body.Get(0).s, face.items.Get(1))
+            end
+        end
     end
 
     func _lx_ready_fd(fd: int, want: int): bool:
@@ -241,11 +318,24 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         try:
             _lx_bus = try dbus.SystemBusFds()
             _lx_bus.timeout_ms = 2000
+            try _lx_bus.Export(_LX_SERVER, _LX_PROFILE, "NewConnection", (m: dbus.Message): ret _lx_arrived(m, false) end)
+            try _lx_bus.Export(_LX_CLIENT, _LX_PROFILE, "NewConnection", (m: dbus.Message): ret _lx_arrived(m, true) end)
             each path in [_LX_SERVER, _LX_CLIENT]:
-                try _lx_bus.Export(path, _LX_PROFILE, "NewConnection", (m: dbus.Message): ret _lx_arrived(m) end)
                 try _lx_bus.Export(path, _LX_PROFILE, "RequestDisconnection", (m: dbus.Message): ret _lx_leave(m) end)
-                try _lx_bus.Export(path, _LX_PROFILE, "Release", (_m: dbus.Message): ret bluezkit.Done() end)
+                try _lx_bus.Export(path, _LX_PROFILE, "Release", (m: dbus.Message): ret _lx_released(m) end)
             end
+            _lx_bus.OnSignal("org.freedesktop.DBus", "NameOwnerChanged", (m: dbus.Message): _lx_owner(m) end)
+            _lx_bus.OnSignal(dbus.properties_interface, "PropertiesChanged", (m: dbus.Message): _lx_heard(m) end)
+            _lx_bus.OnSignal(_LX_OBJECTS, "InterfacesAdded", (m: dbus.Message): _lx_added(m) end)
+            try _lx_bus.AddMatch(
+                "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'"
+            )
+            try _lx_bus.AddMatch(
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',arg0='org.bluez.Device1'"
+            )
+            try _lx_bus.AddMatch(
+                "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
+            )
         catch e:
             e.Release()
             ret false
@@ -257,6 +347,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _lx_call(path: str, iface: str, member: str, args: Vector<dbus.Value>): bool:
+        defer dbus.FreeValues(args)
         try:
             out := try _lx_bus.Call(bluezkit.service, path, iface, member, args)
             dbus.FreeValues(out)
@@ -295,7 +386,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret path
     end
 
-    func _lx_devices(found: bool): str:
+    func _lx_devices(): str:
         if not _lx_open():
             ret ""
         end
@@ -303,27 +394,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         mut b := str.NewBuilder()
         each entry in all.items:
             mut d := dbus.Value {}
-            if bluezkit.Face(
-                entry, bluezkit.device_iface, d
-            ) and (found ? d.Has("RSSI") : bluezkit.Flag(d, "Paired")):
+            if bluezkit.Face(entry, bluezkit.device_iface, d) and bluezkit.Flag(d, "Paired"):
                 name := bluezkit.Text(d, "Alias")
                 id := bluezkit.Text(d, "Address")
-                if str.BufLen(b) > 0:
-                    str.BufAppend(b, "\x1e")
-                end
-                str.BufAppend(b, id)
-                str.BufAppend(b, "\x1f")
-                repeat name.Len() in i:
-                    c := name[i] as int
-                    str.BufAppendChar(b, c == 30 or c == 31 ? 32 : c)
-                end
-                str.BufAppend(b, bluezkit.Flag(d, "Paired") ? "\x1f1" : "\x1f0")
+                _lx_record(b, id, name, true)
                 mem.Free(name as void*)
                 mem.Free(id as void*)
             end
         end
         dbus.FreeValue(all)
-        out := str.Clone(str.BufStr(b))
+        out := str.BufStr(b)
         str.BufFree(b)
         ret out
     end
@@ -344,11 +424,48 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_paired(): str:
-        ret _lx_devices(false)
+        ret _lx_devices()
+    end
+
+    func _lx_record(b &: str.StringBuilder, id: str, name: str, paired: bool):
+        if str.BufLen(b) > 0:
+            str.BufAppend(b, "\x1e")
+        end
+        str.BufAppend(b, id)
+        str.BufAppend(b, "\x1f")
+        repeat name.Len() in i:
+            c := name[i] as int
+            str.BufAppendChar(b, c == 30 or c == 31 ? 32 : c)
+        end
+        str.BufAppend(b, paired ? "\x1f1" : "\x1f0")
     end
 
     func _os_found(): str:
-        ret _lx_devices(true)
+        if not _lx_open():
+            ret ""
+        end
+        mut all := bluezkit.Objects(_lx_bus)
+        mut b := str.NewBuilder()
+        each near in _lx_near:
+            mut name := near.name
+            mut paired := near.paired
+            each entry in all.items:
+                mut d := dbus.Value {}
+                if bluezkit.Face(entry, bluezkit.device_iface, d):
+                    id := bluezkit.Text(d, "Address")
+                    if id == near.id:
+                        name = bluezkit.Text(d, "Alias")
+                        paired = bluezkit.Flag(d, "Paired")
+                    end
+                    mem.Free(id as void*)
+                end
+            end
+            _lx_record(b, near.id, name, paired)
+        end
+        dbus.FreeValue(all)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
     end
 
     func _os_discover(seconds: int): bool:
@@ -361,17 +478,19 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             mem.Free(path as void*)
             ret false
         end
+        _lx_near.Clear()
         mut filter := dbus.Dict("s", "v")
         bluezkit.Put(filter, "Transport", dbus.String("bredr"))
         mut args := bluezkit.None()
         args.Push(filter)
         _ok := _lx_call(path, bluezkit.adapter_iface, "SetDiscoveryFilter", args)
+        _lx_scan_until = time.MonoMillis() + ((seconds * 1000) as i64)
         if not _lx_call(path, bluezkit.adapter_iface, "StartDiscovery", bluezkit.None()):
+            _lx_scan_until = 0 as i64
             mem.Free(path as void*)
             ret false
         end
         _lx_scan_path = path
-        _lx_scan_until = time.MonoMillis() + ((seconds * 1000) as i64)
         ret true
     end
 
@@ -456,18 +575,23 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret _lx_listen
     end
 
-    func _lx_joined(id: str, ok: bool):
+    func _lx_joined(id: str, turn: int, ok: bool):
         i := _lx_at(id)
-        if not ok and i >= 0 and _lx_links.Get(i).state == 1:
+        if not ok and i >= 0 and _lx_links.Get(i).state == 1 and _lx_links.Get(i).turn == turn:
             _lx_state(i, 3)
         end
     end
 
-    func _lx_join(id: str, service: str) throw:
-        path := _lx_links.Get(_lx_at(id)).path
-        key := _lx_links.Get(_lx_at(id)).id
+    func _lx_join(i: int, service: str) throw:
+        mut link := _lx_links.Get(i)
+        link.turn++
+        _lx_links.Set(i, link)
+        path := link.path
+        key := link.id
+        turn := link.turn
         mut args := bluezkit.None()
         args.Push(dbus.String(service))
+        defer dbus.FreeValues(args)
         _n := try _lx_bus.CallLater(
             bluezkit.service,
             path,
@@ -475,12 +599,26 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             "ConnectProfile",
             args,
             30000,
-            (a: dbus.Answer): _lx_joined(key, a.ok) end
+            (a: dbus.Answer): _lx_joined(key, turn, a.ok) end
         )
     end
 
+    func _lx_address(id: str): bool:
+        if id.Len() != 17:
+            ret false
+        end
+        repeat 17 in i:
+            c := id[i]
+            hex := (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+            if (i % 3 == 2) ? c != ':' : not hex:
+                ret false
+            end
+        end
+        ret true
+    end
+
     func _os_connect(id: str, service: str, secure: bool): bool:
-        if not _lx_open():
+        if not _lx_address(id) or not _lx_open():
             ret false
         end
         if _os_state(id) == 1 or _os_state(id) == 2:
@@ -510,7 +648,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         _lx_state(i, 1)
         try:
-            try _lx_join(id, service)
+            try _lx_join(i, service)
         catch e:
             e.Release()
             _lx_state(i, 3)
@@ -525,7 +663,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_peers(): str:
-        known := _lx_devices(false)
+        known := _lx_devices()
         mut b := str.NewBuilder()
         each link in _lx_links:
             if link.state == 2:
@@ -540,7 +678,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if known.Len() > 0:
             mem.Free(known as void*)
         end
-        out := str.Clone(str.BufStr(b))
+        out := str.BufStr(b)
         str.BufFree(b)
         ret out
     end

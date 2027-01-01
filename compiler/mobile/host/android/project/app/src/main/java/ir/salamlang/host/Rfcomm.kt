@@ -108,10 +108,11 @@ object Rfcomm {
         return true
     }
 
-    private fun move(link: Link, state: Int) {
+    /** Changes the state of a link; with a socket only while the link still uses it. */
+    private fun move(link: Link, state: Int, of: BluetoothSocket? = null): Boolean {
         val wake: Boolean
         synchronized(lock) {
-            if (link.state == state || links[link.id] !== link) return
+            if (link.state == state || links[link.id] !== link || (of != null && link.socket !== of)) return false
             link.state = state
             if (state != 1 && state != 2) {
                 shut(link.socket)
@@ -124,6 +125,7 @@ object Rfcomm {
             wake = tell("s\u001f" + link.id + "\u001f" + state)
         }
         if (wake) post(EV_LINK)
+        return true
     }
 
     private fun reader(link: Link, s: BluetoothSocket) {
@@ -167,8 +169,7 @@ object Rfcomm {
     }
 
     private fun end(link: Link, s: BluetoothSocket) {
-        val mine = synchronized(lock) { link.socket === s }
-        if (mine) move(link, 0) else shut(s)
+        if (!move(link, 0, s)) shut(s)
     }
 
     private fun run(link: Link, s: BluetoothSocket) {
@@ -191,8 +192,7 @@ object Rfcomm {
             link.socket = s
             links[id] = link
         }
-        move(link, 2)
-        run(link, s)
+        if (move(link, 2, s)) run(link, s) else shut(s)
     }
 
     private fun welcome(server: BluetoothServerSocket) {
@@ -410,17 +410,11 @@ object Rfcomm {
             } catch (e: RuntimeException) {
                 false
             }
-        val mine = synchronized(lock) { links[link.id] === link && link.socket === s }
-        if (!mine) {
+        if (!move(link, if (ok) 2 else 3, s)) {
             shut(s)
             return
         }
-        if (!ok) {
-            move(link, 3)
-            return
-        }
-        move(link, 2)
-        run(link, s)
+        if (ok) run(link, s)
     }
 
     @JvmStatic

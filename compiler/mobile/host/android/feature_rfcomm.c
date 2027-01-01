@@ -122,7 +122,7 @@ int salam_host_rfcomm_supported(void)
 const char *salam_host_rfcomm_paired(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return rfcomm_text("paired", "()" RFCOMM_STR, &mid, NULL, 0, &copy);
 }
 
@@ -147,7 +147,7 @@ int salam_host_rfcomm_discovering(void)
 const char *salam_host_rfcomm_found(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return rfcomm_text("found", "()" RFCOMM_STR, &mid, NULL, 0, &copy);
 }
 
@@ -199,7 +199,7 @@ int salam_host_rfcomm_state(const char *id)
 const char *salam_host_rfcomm_peers(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return rfcomm_text("peers", "()" RFCOMM_STR, &mid, NULL, 0, &copy);
 }
 
@@ -220,7 +220,7 @@ int salam_host_rfcomm_close(const char *id)
 const char *salam_host_rfcomm_take(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return rfcomm_text("take", "()" RFCOMM_STR, &mid, NULL, 0, &copy);
 }
 

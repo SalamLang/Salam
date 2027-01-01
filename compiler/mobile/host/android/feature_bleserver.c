@@ -162,7 +162,7 @@ int salam_host_bleserver_notify(const char *id, const char *service,
 const char *salam_host_bleserver_clients(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return bleserver_text("clients", "()" BLESERVER_STR, &mid, NULL, 0, &copy);
 }
 
@@ -170,7 +170,7 @@ const char *salam_host_bleserver_subscribers(const char *service,
                                              const char *characteristic)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     const char *in[] = {service, characteristic};
     return bleserver_text("subscribers",
                           "(" BLESERVER_STR BLESERVER_STR ")" BLESERVER_STR, &mid, in, 2,
@@ -194,7 +194,7 @@ int salam_host_bleserver_disconnect(const char *id)
 const char *salam_host_bleserver_take(void)
 {
     static jmethodID mid;
-    static char *copy;
+    static _Thread_local char *copy;
     return bleserver_text("take", "()" BLESERVER_STR, &mid, NULL, 0, &copy);
 }
 

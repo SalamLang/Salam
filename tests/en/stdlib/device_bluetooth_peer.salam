@@ -34,6 +34,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         func read(fd: int, buf: void*, n: u64): i64
         func write(fd: int, buf: void*, n: u64): i64
         func close(fd: int): int
+        func poll(fds: void*, nfds: usize, timeout: int): int
     end
 
     const ADAPTER := "/org/bluez/hci0"
@@ -57,6 +58,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut visible := false
     mut log := ""
     mut drained := false
+    mut hold := false
 end
 
 func check(name: str, got: str, want: str):
@@ -206,7 +208,25 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _c := close(pair[1])
     end
 
+    func search(): dbus.Reply:
+        mut d := dbus.Dict("s", "v")
+        put(d, "RSSI", dbus.Int16(-41 as i16))
+        mut args := none()
+        args.Push(dbus.String("org.bluez.Device1"))
+        args.Push(d)
+        args.Push(dbus.Array("s", none()))
+        try:
+            try radio.Emit(PHONE_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", args)
+        catch e:
+            println "FAIL search", e.message
+        end
+        ret done()
+    end
+
     func join_profile(): dbus.Reply:
+        if hold:
+            ret done()
+        end
         try:
             try hand_over("/ir/salamlang/rfcomm/client")
         catch e:
@@ -311,6 +331,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 break
             end
             "call in": try hand_over("/ir/salamlang/rfcomm/server") break end
+            "too late": try hand_over("/ir/salamlang/rfcomm/client") break end
         end
     end
 
@@ -461,14 +482,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         check("follow", command("follow"), "follow=\n")
         check("followed", yes(wrote("follow board;")), "yes")
         _f := take_log()
-        check(
-            "subscribers",
-            "" + bleserver.Subscribers(GAME, BOARD).Len() +
-                bleserver.Subscribers(GAME, MOVES).Len(),
-            "10"
-        )
+        check("subscribers", str.Join(bleserver.Subscribers(GAME, BOARD), ","), "?")
+        check("no subscribers", "" + bleserver.Subscribers(GAME, MOVES).Len(), "0")
         check("clients", str.Join(bleserver.Clients(), ","), PHONE)
         check("mtu", "" + bleserver.Mtu(PHONE) + " " + bleserver.Mtu("x"), "185 0")
+        check("too long", yes(bleserver.Notify(GAME, BOARD, bytes("x".Repeat(183)))), "no")
         check("notify", yes(bleserver.Notify(GAME, BOARD, bytes("go"))), "yes")
         check("told", yes(settle((): ret pending() > 0 end)), "yes")
         check("heard", told(), "heard={'Value': <[byte 0x67, byte 0x6f]>}\n")
@@ -495,13 +513,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _n := write(wire, text as void*, text.Len() as u64)
     end
 
+    func audible(): bool:
+        pfd := mem.MustAllocateZeroed(8 as u64) as i32*
+        defer mem.Free(pfd as void*)
+        pfd[0] = wire
+        (pfd as i16*)[2] = 1 as i16
+        ret poll(pfd as void*, 1 as usize, 10000) > 0
+    end
+
     func hear(n: int): str:
         mut b := str.NewBuilder()
         buf := mem.MustAllocateZeroed(1 as u64) as u8*
         repeat n:
-            if read(wire, buf as void*, 1 as u64) == 1:
-                str.BufAppendChar(b, buf[0] as int)
+            if not audible() or read(wire, buf as void*, 1 as u64) != 1:
+                break
             end
+            str.BufAppendChar(b, buf[0] as int)
         end
         mem.Free(buf as void*)
         out := str.Clone(str.BufStr(b))
@@ -537,7 +564,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             "1" + PHONE + "Sara  1yes"
         )
         check("discover", yes(rfcomm.Discover(1) and rfcomm.IsDiscovering()), "yes")
-        check("found", "" + rfcomm.Found().Len(), "1")
+        check("found", yes(settle((): ret rfcomm.Found().Len() == 1 end)), "yes")
+        check("found name", rfcomm.Found()[0].id + rfcomm.Found()[0].name, PHONE + "Sara  1")
         check("ends", yes(settle((): ret not rfcomm.IsDiscovering() end)), "yes")
         rfcomm.StopDiscover()
         check("hidden", yes(rfcomm.IsDiscoverable()), "no")
@@ -573,6 +601,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         check("close", yes(rfcomm.Disconnect(PHONE)), "yes")
         check("closed twice", yes(rfcomm.Disconnect(PHONE)), "no")
         check("closed", yes(wrote("gone;")), "yes")
+        _f := take_log()
+        hold = true
+        check("bad address", yes(rfcomm.Connect("AA:BB:CC:DD:EE:0G", GAME, false)), "no")
+        check("call", yes(rfcomm.Connect(PHONE, GAME, false)), "yes")
+        check("hang up", yes(rfcomm.Disconnect(PHONE)), "yes")
+        _w := close(wire)
+        sync.Lock(guard)
+        wire = -1
+        sync.Unlock(guard)
+        send_order("too late")
+        check("late socket", yes(settle((): ret wire >= 0 end)), "yes")
+        quiet := time.MonoMillis() + 200
+        _q := settle((): ret time.MonoMillis() > quiet end)
+        check("late end", hear(1), "")
+        check("still apart", state_word(rfcomm.State(PHONE)), "gone")
+        check("late log", take_log(), "connecting;gone;")
         check("profiles", profiles, "+s -s +c ")
     end
 
@@ -607,7 +651,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         try radio.Export("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", (_m: dbus.Message): ret objects() end)
         try radio.Export(ADAPTER, "org.bluez.GattManager1", "RegisterApplication", (m: dbus.Message): ret registered(m) end)
         try radio.Export(ADAPTER, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement", (m: dbus.Message): ret advertise(m) end)
-        each member in ["SetDiscoveryFilter", "StartDiscovery", "StopDiscovery"]:
+        try radio.Export(ADAPTER, "org.bluez.Adapter1", "StartDiscovery", (_m: dbus.Message): ret search() end)
+        each member in ["SetDiscoveryFilter", "StopDiscovery"]:
             try radio.Export(ADAPTER, "org.bluez.Adapter1", member, (_m: dbus.Message): ret done() end)
         end
         try radio.Export(ADAPTER, props, "Get", (_m: dbus.Message): ret lamp_get() end)

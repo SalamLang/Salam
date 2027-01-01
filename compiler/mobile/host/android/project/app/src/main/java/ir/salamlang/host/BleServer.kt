@@ -38,6 +38,8 @@ object BleServer {
 
     private const val MAX_INBOX = 4096
     private const val MAX_QUEUE = 256
+    private const val MAX_TRIES = 6
+    private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private const val MAX_VALUE = 512
 
     private val cccd: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -45,11 +47,14 @@ object BleServer {
     private class Client(val device: BluetoothDevice) {
         var mtu = 23
         var known = false
-        val follows = HashSet<String>()
+        // What the client asked for: 1 notifications, 2 indications, which it confirms.
+        val follows = HashMap<String, Int>()
         val parts = HashMap<String, java.io.ByteArrayOutputStream>()
     }
 
-    private class Note(val device: BluetoothDevice, val key: String, val data: ByteArray)
+    private class Note(val device: BluetoothDevice, val key: String, val data: ByteArray) {
+        var tries = 0
+    }
 
     private val lock = Any()
     private var server: BluetoothGattServer? = null
@@ -59,7 +64,8 @@ object BleServer {
     private var round = 0
     private var watching = false
     private var posted = false
-    private var sending = false
+    // The client whose notification is on its way.
+    private var sending: String? = null
     private val waiting = java.util.LinkedList<BluetoothGattService>()
     private val characteristics = LinkedHashMap<String, BluetoothGattCharacteristic>()
     private val values = HashMap<String, ByteArray>()
@@ -149,7 +155,7 @@ object BleServer {
         advertising = null
         advertiser = null
         server = null
-        sending = false
+        sending = null
         waiting.clear()
         characteristics.clear()
         for (id in clients.keys.toList()) leave(id)
@@ -252,24 +258,41 @@ object BleServer {
 
     // Called with the lock held. One notification is on its way at a time.
     private fun pump() {
-        while (!sending) {
-            val n = notes.poll() ?: return
+        while (sending == null) {
             val s = server ?: return
+            val n = notes.poll() ?: return
             val c = characteristics[n.key] ?: continue
-            val confirm = (c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
-            sending =
+            val mode = clients[n.device.address]?.follows?.get(n.key) ?: continue
+            val sent =
                 try {
-                    if (Build.VERSION.SDK_INT >= 33) sendNew(s, n, c, confirm) else sendOld(s, n, c, confirm)
+                    if (Build.VERSION.SDK_INT >= 33) sendNew(s, n, c, mode == 2) else sendOld(s, n, c, mode == 2)
                 } catch (e: RuntimeException) {
                     false
                 }
+            if (sent) {
+                sending = n.device.address
+            } else if (++n.tries < MAX_TRIES) {
+                // The radio is busy for a moment.
+                notes.addFirst(n)
+                main.postDelayed({ synchronized(lock) { pump() } }, 30L * n.tries)
+                return
+            }
         }
     }
 
-    private val callback =
+    // Called with the lock held.
+    private fun sent(id: String) {
+        if (sending != id) return
+        sending = null
+        pump()
+    }
+
+    /** A stopped server may still call back; only the one of this round counts. */
+    private fun callback(mine: Int) =
         object : BluetoothGattServerCallback() {
             override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
                 synchronized(lock) {
+                    if (mine != round) return
                     if (state != 1) return
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         next()
@@ -283,16 +306,16 @@ object BleServer {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, now: Int) {
                 val wake: Boolean
                 synchronized(lock) {
+                    if (mine != round) return
                     if (now != BluetoothProfile.STATE_DISCONNECTED) return
                     wake = leave(device.address)
-                    sending = false
-                    pump()
+                    sent(device.address)
                 }
                 if (wake) post(EV_DATA)
             }
 
             override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-                synchronized(lock) { client(device).mtu = mtu }
+                synchronized(lock) { if (mine == round) client(device).mtu = mtu }
             }
 
             override fun onCharacteristicReadRequest(
@@ -303,6 +326,7 @@ object BleServer {
             ) {
                 val wake: Boolean
                 synchronized(lock) {
+                    if (mine != round) return
                     wake = meet(device)
                     val value = values[key(c)] ?: ByteArray(0)
                     if (offset > value.size) {
@@ -325,6 +349,7 @@ object BleServer {
             ) {
                 var wake: Boolean
                 synchronized(lock) {
+                    if (mine != round) return
                     wake = meet(device)
                     val data = value ?: ByteArray(0)
                     var code = BluetoothGatt.GATT_SUCCESS
@@ -350,6 +375,7 @@ object BleServer {
             override fun onExecuteWrite(device: BluetoothDevice, request: Int, execute: Boolean) {
                 var wake = false
                 synchronized(lock) {
+                    if (mine != round) return
                     val parts = client(device).parts
                     if (execute) {
                         for ((k, all) in parts) wake = tell("w", device.address, k, hex(all.toByteArray())) || wake
@@ -362,8 +388,13 @@ object BleServer {
 
             override fun onDescriptorReadRequest(device: BluetoothDevice, request: Int, offset: Int, d: BluetoothGattDescriptor) {
                 synchronized(lock) {
-                    val follows = client(device).follows.contains(key(d.characteristic))
-                    val value = if (follows) follow(d.characteristic) else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                    if (mine != round) return
+                    val value =
+                        when (client(device).follows[key(d.characteristic)]) {
+                            1 -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            2 -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                            else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                        }
                     answer(device, request, BluetoothGatt.GATT_SUCCESS, offset, value)
                 }
             }
@@ -379,13 +410,15 @@ object BleServer {
             ) {
                 var wake: Boolean
                 synchronized(lock) {
+                    if (mine != round) return
                     wake = meet(device)
                     if (d.uuid == cccd) {
                         val k = key(d.characteristic)
-                        val want = value != null && value.isNotEmpty() && value[0].toInt() != 0
+                        val mode = mode(d.characteristic, if (value == null || value.isEmpty()) 0 else value[0].toInt())
                         val follows = client(device).follows
-                        if (if (want) follows.add(k) else follows.remove(k)) {
-                            wake = tell(if (want) "s" else "u", device.address, k, "") || wake
+                        val before = if (mode == 0) follows.remove(k) else follows.put(k, mode)
+                        if ((before == null) != (mode == 0)) {
+                            wake = tell(if (mode != 0) "s" else "u", device.address, k, "") || wake
                         }
                     }
                     if (reply) answer(device, request, BluetoothGatt.GATT_SUCCESS, offset, value)
@@ -395,17 +428,18 @@ object BleServer {
 
             override fun onNotificationSent(device: BluetoothDevice, status: Int) {
                 synchronized(lock) {
-                    sending = false
-                    pump()
+                    if (mine != round) return
+                    sent(device.address)
                 }
             }
         }
 
-    private fun follow(c: BluetoothGattCharacteristic): ByteArray =
-        if ((c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        } else {
-            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+    /** The wish of a client, as far as the characteristic offers it. */
+    private fun mode(c: BluetoothGattCharacteristic, bits: Int): Int =
+        when {
+            (bits and 1) != 0 && (c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 -> 1
+            (bits and 2) != 0 && (c.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 -> 2
+            else -> 0
         }
 
     private fun parse(plan: String) {
@@ -470,7 +504,7 @@ object BleServer {
                     return false
                 }
                 parse(plan)
-                server = m.openGattServer(a.applicationContext, callback)
+                server = m.openGattServer(a.applicationContext, callback(round))
                 if (server == null) {
                     close(4)
                     return false
@@ -514,7 +548,7 @@ object BleServer {
         val k = "$svc|$chr"
         synchronized(lock) {
             if (state != 2) return false
-            val to = clients.values.filter { (id.isEmpty() || it.device.address == id) && it.follows.contains(k) }
+            val to = clients.values.filter { (id.isEmpty() || it.device.address == id) && it.follows.containsKey(k) }
             if (to.isEmpty() || notes.size + to.size > MAX_QUEUE) return false
             val data = bytes(hex)
             // A notification is cut to the packet size, so a longer one is refused.
@@ -530,7 +564,7 @@ object BleServer {
 
     @JvmStatic
     fun subscribers(svc: String, chr: String): String =
-        synchronized(lock) { clients.values.filter { it.follows.contains("$svc|$chr") }.joinToString("\u001e") { it.device.address } }
+        synchronized(lock) { clients.values.filter { it.follows.containsKey("$svc|$chr") }.joinToString("\u001e") { it.device.address } }
 
     @JvmStatic
     fun mtu(id: String): Int = synchronized(lock) { clients[id]?.mtu ?: 0 }

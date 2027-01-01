@@ -94,6 +94,12 @@ if (process.env.SPEECH_OFF_ONLY) {
   const off = await transcribe(offSession, clip());
   check("the route answers cleanly when off", off.status === 503 && off.json?.error === "speech_off", off.text);
   check("signed out still gets 401 when off", (await transcribe(undefined, clip())).status === 401);
+  const offKey = (await api("POST", "/keys", offSession, { name: "off" })).json.secret;
+  const offForm = new FormData();
+  offForm.append("file", new Blob([clip()]), "voice.ogg");
+  const offApi = await fetch(`${API}/audio/transcriptions`, { method: "POST", headers: { Authorization: `Bearer ${offKey}` }, body: offForm });
+  const offApiJson = await offApi.json();
+  check("the key route says 503 when speech is off", offApi.status === 503 && offApiJson.error?.code === "speech_unavailable", offApiJson);
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(failures.length ? 1 : 0);
 }
@@ -871,6 +877,72 @@ check("memory can be turned off", (await api("PATCH", "/memory", memSession, { e
 const off = await memChat("what do you remember");
 check("with memory off nothing is recalled", off.answer.body === "Memory: false chats=0", off.answer);
 check("clearing memory removes every summary", (await api("DELETE", "/memory", memSession)).res.status === 200 && (await api("GET", "/memory", memSession)).json.chats.length === 0);
+
+console.log("speech to text with an API key");
+{
+  const SPEECH = (process.env.SPEECH_CONTROL ?? "http://127.0.0.1:18088").replace(/\/$/, "");
+  const SPEECH_HOURLY = Number(process.env.SPEECH_HOURLY ?? 8);
+  const SPEECH_MAX_BYTES = Number(process.env.SPEECH_MAX_BYTES ?? 1048576);
+  const speechMode = async (mode) => (await fetch(`${SPEECH}/mode?mode=${mode}`)).json();
+  await speechMode("ok");
+  const owner = await account("voice-key@test.ir", "Voice Key");
+  const secret = (await api("POST", "/keys", owner, { name: "voice-bot" })).json.secret;
+  const ogg = (n = 4096) => Buffer.concat([Buffer.from("OggS"), Buffer.alloc(32), crypto.randomBytes(n)]);
+  const send = async (data, fields = {}, { token = secret, path = "/audio/transcriptions" } = {}) => {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) form.append(k, v);
+    if (data) form.append("file", new Blob([data], { type: "audio/ogg" }), "voice.ogg");
+    const res = await fetch(API + path, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: form });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, json, text, res };
+  };
+  const recording = ogg();
+  const said = await send(recording, { model: "salam", language: "fa" });
+  check("a key turns a recording into text", said.status === 200 && typeof said.json?.text === "string" && said.json.text.length > 0 && Object.keys(said.json).join() === "text", said.text);
+  const seen = (await (await fetch(`${SPEECH}/mode`)).json()).last;
+  check("the recording reaches the service byte for byte", seen.sha === crypto.createHash("sha256").update(recording).digest("hex") && seen.size === recording.length && seen.language === "fa", seen);
+  check("any origin may call the route", said.res.headers.get("access-control-allow-origin") === "*");
+  const english = await send(ogg(), { language: "en" });
+  check("the language field is passed on", english.status === 200 && english.json.text.startsWith("hello"), english.text);
+  const unsaid = await send(ogg(), { response_format: "text" });
+  check("response_format text and a missing language work", unsaid.status === 200 && unsaid.res.headers.get("content-type").startsWith("text/plain") && unsaid.text.trim().length > 0, unsaid.text);
+  const prefixed = await send(ogg(), {}, { path: "/v1/audio/transcriptions" });
+  check("the /v1 path is served too", prefixed.status === 200, prefixed.text);
+
+  const bad = async (name, r, status, code) => check(name, r.status === status && r.json?.error?.code === code && typeof r.json.error.message === "string" && typeof r.json.error.type === "string" && !r.text.includes("SecretModelName"), r.text);
+  await bad("a wrong key is 401", await send(ogg(), {}, { token: "sk-salam-wrong" }), 401, "invalid_api_key");
+  await bad("no key is 401", await send(ogg(), {}, { token: "" }), 401, "invalid_api_key");
+  await bad("a session token is not an API key", await send(ogg(), {}, { token: owner }), 401, "invalid_api_key");
+  await bad("another language is 400", await send(ogg(), { language: "de" }), 400, "unsupported_language");
+  await bad("another response format is 400", await send(ogg(), { response_format: "srt" }), 400, "unsupported_response_format");
+  await bad("a missing file is 400", await send(null, { language: "fa" }), 400, "missing_file");
+  await bad("a file that is not audio is 400", await send(Buffer.from("just some text, not audio"), {}), 400, "invalid_audio");
+  await bad("a large file is 413", await send(ogg(SPEECH_MAX_BYTES), {}), 413, "audio_too_large");
+  await bad("a very large body is 413", await send(ogg(SPEECH_MAX_BYTES * 2), {}), 413, "audio_too_large");
+  await speechMode("busy");
+  await bad("a busy service is 503", await send(ogg(), {}), 503, "speech_busy");
+  await speechMode("too_long");
+  await bad("a long recording is 413", await send(ogg(), {}), 413, "audio_too_long");
+  await speechMode("ok");
+
+  let used = 5;
+  const fromWeb = await transcribe(owner, clip());
+  check("the web app uses the same hourly allowance", fromWeb.status === 200, fromWeb.text);
+  used += 1;
+  while (used < SPEECH_HOURLY) {
+    await send(ogg(), {});
+    used += 1;
+  }
+  await bad("the hourly limit is 429", await send(ogg(), {}), 429, "rate_limit_exceeded");
+  const webOver = await transcribe(owner, clip());
+  check("and the web app is over it too", webOver.status === 429 && webOver.json?.error === "speech_limit", webOver.text);
+  const logged = (await api("GET", "/keys/requests", owner)).json.requests;
+  check("no transcript is written to the request log", Array.isArray(logged) && logged.length === 0, logged);
+}
 
 console.log("voice input");
 {

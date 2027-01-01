@@ -258,6 +258,40 @@ The Docker build takes the runtime's packages as a build argument, `STT_PIP_PACK
 real-time factor, peak memory and, with references, word and character error rates.
 `python -m unittest test_service` tests the service without a model.
 
+### Speech to text with an API key
+
+`POST /audio/transcriptions` is the OpenAI transcription call, so an OpenAI client
+works by changing its base URL:
+
+```sh
+curl https://ai-api.salamlang.ir/audio/transcriptions \
+  -H "Authorization: Bearer $SALAM_API_KEY" \
+  -F model=salam \
+  -F language=fa \
+  -F file=@voice.ogg
+```
+
+```json
+{ "text": "..." }
+```
+
+- The body is `multipart/form-data` with the recording in `file`: Ogg (Opus or
+  Vorbis), WebM, MP4, MP3, FLAC or WAV, told apart by content. `model` is not read.
+- `language` is `fa` or `en`. Without it Persian is used, since the speech service
+  does not detect the language. `response_format` is `json` (default) or `text`.
+- The size and length limits and the hourly allowance are those of voice input,
+  counted on the key's owner and shared with the web app.
+- Errors use the OpenAI format: 400 (no file, not audio, language, format), 401
+  (bad key), 413 (too large or too long), 429 (allowance used, or a conversion
+  still running), 503 (speech off, busy or unreachable) and 504 (timed out).
+- Recordings are not stored or logged, and the transcript is not written to the
+  request log.
+- The route is served by the main listener (`AI_PORT`), under the `/v1`, `/openai`,
+  `/openai/v1` and `/api/v1` prefixes too. A proxy that sends those prefixes to the
+  streaming listener has to send `.../audio/transcriptions` to the main one, and it
+  needs a body limit above `AI_STT_MAX_BYTES` (`client_max_body_size 6m` for the
+  default 4 MB) and a read timeout above `AI_STT_TIMEOUT_SECONDS`.
+
 ### Answer style and effort levels
 
 Every chat turn (site, Salam Agent, Telegram and the site guest chat) gets an
@@ -882,6 +916,7 @@ reply = client.chat.completions.create(
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `GET /models`                                 | lists `salam`                                                                                      |
 | `POST /chat/completions`                      | `messages`, optional `stream` (with `stream_options.include_usage`), `user` and `metadata.project` |
+| `POST /audio/transcriptions`                  | speech to text with an API key, see Speech to text with an API key below                           |
 | `GET /keys`, `POST /keys`, `DELETE /keys/:id` | the signed-in user's API keys; the secret is returned once at creation                             |
 | `GET /keys/requests`, `GET /admin/requests`   | the request log, the user's own or (for admins) everyone's                                         |
 

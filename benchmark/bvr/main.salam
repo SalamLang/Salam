@@ -1,0 +1,329 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import compress
+import io
+import mem
+import os
+import os.process
+import sort
+import str
+import time
+
+include "ast.salam"
+include "codec.salam"
+include "common.salam"
+include "language.salam"
+include "maps.salam"
+include "numbers.salam"
+include "texts.salam"
+
+const SAMPLES := 5
+const VEC := 4000000
+const ROWS := [
+    "vec_sum_i64", "bytes_eq", "str_split_lines", "u64_to_str", "str_to_u64", "hex_encode",
+    "hex_decode", "json_parse", "blake3_16mb", "arena_alloc_20k", "interner_100k", "bitset_and",
+    "map_u64_lookup", "map_str_insert", "diff_10k", "str_push", "map_count_words", "vec_sort_str",
+    "str_join", "vec_sort_u64", "bytes_push", "map_insert_u64", "vec_index_write", "vec_push_pop",
+    "vec_push", "heapsort", "nbody", "particles", "hashmap", "ast_enum_fold", "closure_hof_chain",
+    "fails_propagate", "service_dispatch", "alloc_churn_mixed", "nested_map_vec_mut",
+    "bytes_find_any", "utf8_validate_16mb", "f64_parse_and_fmt", "wire_varint_codec",
+    "zstd_decompress", "sha256_16mb"
+]
+
+func peak_rss(): i64:
+    if not SALAM_OS_LINUX:
+        ret 0
+    else:
+        status := io.ReadFile("/proc/self/status")
+        defer mem.Free(status as void*)
+        at := str.IndexOf(status, "VmHWM:")
+        if at < 0: ret 0 end
+        p := (status as void*) as u8*
+        mut kib := 0 as i64
+        mut i := at + 6
+        until p[i] != 10 and p[i] != 0:
+            if p[i] >= 48 and p[i] <= 57: kib = kib * 10 + (p[i] as i64 - 48) end
+            i++
+        end
+        ret kib * 1024
+    end
+end
+
+func is_golden(name: str, sum: u64): bool:
+    path := os.Env("BVR_SUMS")
+    if path == "" or not os.Exists(path): ret false end
+    want := name + "\t" + sum
+    each line in io.ReadFile(path).Split("\n"):
+        if line == want: ret true end
+    end
+    ret false
+end
+
+func measure(name: str, row: func () u64): bool:
+    mut sums := Vector {} as Vector<u64>
+    defer sums.Free()
+    mut times := Vector {} as Vector<i64>
+    defer times.Free()
+    sums.Reserve(SAMPLES)
+    times.Reserve(SAMPLES)
+    repeat SAMPLES:
+        start := time.MonoNanos()
+        sum := row()
+        times.Push(time.MonoNanos() - start)
+        sums.Push(sum)
+    end
+    each sum in sums:
+        if sum != sums.Get(0):
+            printerrln "bvr: row", name, "returned different checksums"
+            ret false
+        end
+    end
+    sort.Sort(times)
+    println "ROW", name, sums.Get(0), times.Get(SAMPLES / 2), times.Get(0), peak_rss()
+    if not is_golden(name, sums.Get(0)):
+        printerrln "bvr: row", name, "does not match the checksum in BVR_SUMS"
+        ret false
+    end
+    ret true
+end
+
+func known(name: str): bool:
+    each row in ROWS:
+        if row == name: ret true end
+    end
+    ret false
+end
+
+func run_numbers(name: str): bool:
+    switch name:
+        "vec_sum_i64":
+            mut words := common.GenWords(VEC)
+            defer words.Free()
+            ret measure(name, (): ret numbers.VecSum(words) end)
+        end
+        "bytes_eq":
+            mut a := common.GenBytes(8388608)
+            defer a.Free()
+            mut b := common.GenBytes(8388608)
+            defer b.Free()
+            ret measure(name, (): ret numbers.BytesEq(a, b) end)
+        end
+        "u64_to_str":
+            mut words := common.GenWords(VEC)
+            defer words.Free()
+            ret measure(name, (): ret numbers.UintToStr(words) end)
+        end
+        "str_to_u64":
+            mut decimals := numbers.GenDecimals(200000)
+            defer decimals.FreeAll()
+            ret measure(name, (): ret numbers.StrToUint(decimals) end)
+        end
+        "bitset_and":
+            mut a := numbers.GenBits(156250, 10000000, 0)
+            defer a.Free()
+            mut b := numbers.GenBits(156250, 10000000, 999)
+            defer b.Free()
+            ret measure(name, (): ret numbers.BitsetAnd(a, b) end)
+        end
+        "vec_sort_u64": ret measure(name, (): ret numbers.SortUint(262144) end) end
+        "bytes_push": ret measure(name, (): ret numbers.BytesPush(4000000) end) end
+        "vec_index_write": ret measure(name, (): ret numbers.IndexWrite(4000000) end) end
+        "vec_push_pop": ret measure(name, (): ret numbers.PushPop(4000000) end) end
+        "vec_push": ret measure(name, (): ret numbers.Push(4000000) end) end
+        "heapsort": ret measure(name, (): ret numbers.HeapSort(1048576) end) end
+        "nbody": ret measure(name, (): ret numbers.NBody(2000000) end) end
+        "particles": ret measure(name, (): ret numbers.Particles(4096, 20000) end) end
+        "hashmap": ret measure(name, (): ret numbers.OpenTable(262144) end) end
+        "f64_parse_and_fmt":
+            mut vals := numbers.GenFloats(100000)
+            defer vals.Free()
+            ret measure(name, (): ret numbers.FloatRoundTrip(vals) end)
+        end
+        else: ret false end
+    end
+    ret false
+end
+
+func run_text(name: str): bool:
+    switch name:
+        "str_split_lines":
+            mut src := texts.GenText(4194304)
+            defer src.Free()
+            ret measure(name, (): ret texts.SplitLines(src) end)
+        end
+        "hex_encode":
+            mut raw := common.GenBytes(2097152)
+            defer raw.Free()
+            ret measure(name, (): ret texts.HexEncode(raw) end)
+        end
+        "hex_decode":
+            hex := texts.HexText(2097152)
+            defer mem.Free(hex as void*)
+            ret measure(name, (): ret texts.HexDecode(hex) end)
+        end
+        "json_parse":
+            doc := texts.GenJson(20000)
+            defer mem.Free(doc as void*)
+            ret measure(name, (): ret texts.JsonParse(doc) end)
+        end
+        "diff_10k":
+            mut before := texts.GenDiff(10000, false)
+            defer before.Free()
+            mut after := texts.GenDiff(10000, true)
+            defer after.Free()
+            ret measure(name, (): ret texts.Diff(before, after) end)
+        end
+        "str_push": ret measure(name, (): ret texts.StrPush(1000000) end) end
+        "vec_sort_str": ret measure(name, (): ret texts.SortTexts(51200) end) end
+        "str_join": ret measure(name, (): ret texts.JoinTexts(200000) end) end
+        "bytes_find_any":
+            src := texts.GenSource(8388608)
+            defer mem.Free(src as void*)
+            ret measure(name, (): ret texts.FindAny(src) end)
+        end
+        "utf8_validate_16mb":
+            mut buf := texts.GenUtf8(16777216)
+            defer buf.Free()
+            mut probes := texts.GenBadProbes()
+            ok := measure(name, (): ret texts.ValidateUtf8(buf, probes) end)
+            repeat probes.Len() in i: probes.Ref(i)[0].Free() end
+            probes.Free()
+            ret ok
+        end
+        else: ret false end
+    end
+    ret false
+end
+
+func run_maps(name: str): bool:
+    switch name:
+        "interner_100k", "map_str_insert":
+            mut keys := common.GenKeys(100000)
+            defer keys.FreeAll()
+            if name == "interner_100k": ret measure(name, (): ret maps.Intern(keys) end) end
+            ret measure(name, (): ret maps.InsertTexts(keys) end)
+        end
+        "map_u64_lookup":
+            mut m := maps.GenMap(200000)
+            defer m.Free()
+            ret measure(name, (): ret maps.Lookup(m, 200000) end)
+        end
+        "map_count_words": ret measure(name, (): ret maps.CountWords(2000000) end) end
+        "map_insert_u64": ret measure(name, (): ret maps.InsertUints(4194304) end) end
+        "nested_map_vec_mut":
+            mut keys := maps.GenSymbols(2000)
+            defer keys.FreeAll()
+            ret measure(name, (): ret maps.GroupValues(keys, 200000) end)
+        end
+        else: ret false end
+    end
+    ret false
+end
+
+func run_codec(name: str): bool:
+    switch name:
+        "blake3_16mb", "sha256_16mb":
+            mut raw := common.GenBytes(16777216)
+            defer raw.Free()
+            if name == "blake3_16mb": ret measure(name, (): ret codec.Blake3(raw) end) end
+            ret measure(name, (): ret codec.Sha256(raw) end)
+        end
+        "wire_varint_codec":
+            mut batch := codec.GenBatch(250000)
+            defer codec.FreeBatch(batch)
+            ret measure(name, (): ret codec.VarintCodec(batch) end)
+        end
+        "zstd_decompress":
+            try:
+                mut frame := codec.LoadFrame()
+                defer compress.BufFree(frame)
+                ret measure(name, (): ret codec.ZstdDecompress(frame, 4194304 + 1024) end)
+            catch e:
+                printerrln "bvr:", e.message
+                ret false
+            end
+        end
+        else: ret false end
+    end
+    ret false
+end
+
+func run_language(name: str): bool:
+    switch name:
+        "arena_alloc_20k": ret measure(name, (): ret language.ArenaAlloc(20000) end) end
+        "ast_enum_fold":
+            mut forest := ast.GenForest(1000, 100)
+            defer ast.FreeForest(forest)
+            ret measure(name, (): ret ast.FoldForest(forest, 4) end)
+        end
+        "closure_hof_chain":
+            mut xs := language.GenInputs(500000)
+            defer xs.Free()
+            ret measure(name, (): ret language.ClosureChain(xs) end)
+        end
+        "fails_propagate": ret measure(name, (): ret language.FailsPropagate(200000) end) end
+        "service_dispatch": ret measure(name, (): ret language.ServiceDispatch(2000000) end) end
+        "alloc_churn_mixed": ret measure(name, (): ret language.AllocChurn(200000) end) end
+        else: ret false end
+    end
+    ret false
+end
+
+func run_row(name: str): int:
+    mut ok := false
+    switch name:
+        "str_split_lines", "hex_encode", "hex_decode", "json_parse", "diff_10k", "str_push", "vec_sort_str", "str_join", "bytes_find_any", "utf8_validate_16mb": ok = run_text(name) break end
+        "interner_100k", "map_u64_lookup", "map_str_insert", "map_count_words", "map_insert_u64", "nested_map_vec_mut": ok = run_maps(name) break end
+        "blake3_16mb", "wire_varint_codec", "zstd_decompress", "sha256_16mb": ok = run_codec(name) break end
+        "arena_alloc_20k", "ast_enum_fold", "closure_hof_chain", "fails_propagate", "service_dispatch", "alloc_churn_mixed": ok = run_language(name) break end
+        else:
+            if not known(name):
+                printerrln "bvr: unknown row", name
+                ret 2
+            end
+            ok = run_numbers(name)
+            break
+        end
+    end
+    ret ok ? 0 : 1
+end
+
+func run_all(self: str): int:
+    each name in ROWS:
+        mut args := Vector {} as Vector<str>
+        args.Push("--only")
+        args.Push(name)
+        mut child := process.Start(self, args)
+        code := process.Wait(child)
+        args.Free()
+        if code != 0:
+            printerrln "bvr: row", name, "failed"
+            ret 1
+        end
+    end
+    ret 0
+end
+
+func main:
+    args := os.Args()
+    defer args.Free()
+    if args.Len() == 1: ret run_all(args.Get(0)) end
+    if args.Len() == 2 and args.Get(1) == "--list":
+        each name in ROWS: println name end
+        ret 0
+    end
+    if args.Len() == 3 and args.Get(1) == "--only": ret run_row(args.Get(2)) end
+    printerrln "usage: bvr [--list | --only <row>]"
+    ret 2
+end

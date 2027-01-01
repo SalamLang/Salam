@@ -44,6 +44,10 @@ tar -cf "$OUT/iossim.app.tar" -C "$OUT/work iossim" App.app
 build iosphone برنامه.salam --ipa --min-ios 16.0
 test -s "$OUT/work iosphone/App.app/AppIcon60x60@2x.png"
 cp "$OUT/work iosphone/App.ipa" "$OUT/iosphone.ipa"
+cd "$(dirname "$SALAM")"
+PATH=$TOOLS "./$(basename "$SALAM")" build --platform=ios "$DIR/برنامه.salam" -o "$OUT/work relative" -- --ipa
+test -s "$OUT/work relative/App.ipa"
+cd "$DIR"
 if [ -n "${IDENTITY:-}" ]; then
     cp "$IDENTITY/key.pem" "$DIR/کلید.pem"
     build iossigned برنامه.salam --ipa --key کلید.pem --cert "$IDENTITY/cert.cer" \

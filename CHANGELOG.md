@@ -601,6 +601,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
+- `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
+- A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.
 - Native pages follow the web in right to left text: text of only digits and signs, such as a phone number, runs left to right (`+98 21 1234` was drawn as `1234 21 98+`), and the value of an input takes its direction from what is typed, while a placeholder follows the page.
 - Native scroll boxes on the desktop keep room for their scrollbar instead of drawing it over the content. Phones keep the bars that fade out over the content.
 - Native range inputs stretch like other blocks and look like those of Chrome, and a page with a `width` or `max width` keeps it without automatic margins.

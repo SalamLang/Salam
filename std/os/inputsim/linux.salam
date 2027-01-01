@@ -1,0 +1,365 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package inputsim
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import os
+    import os.dl
+    import time
+
+    const _SETTLE_MS := 40
+    const _RESTORE_MS := 150
+
+    func _x(name: str): void*:
+        ret dl.Sym(dl.Open("libX11.so.6"), name)
+    end
+
+    func _xtest(name: str): void*:
+        ret dl.Sym(dl.Open("libXtst.so.6"), name)
+    end
+
+    func _wayland(): bool:
+        ret os.Env("WAYLAND_DISPLAY").Len() > 0 or os.Env("XDG_SESSION_TYPE") == "wayland"
+    end
+
+    func _cell(cells: int*, index: int): int*:
+        ret ((cells as usize) + ((index * 4) as usize)) as int*
+    end
+
+    func _open(): void*:
+        if _wayland() or _x("XOpenDisplay") == null or _xtest("XTestFakeKeyEvent") == null:
+            _error = "NotSupportedError"
+            ret null
+        end
+        open := _x("XOpenDisplay") as extern func (void*) void*
+        display := open(null)
+        if display == null:
+            _error = "NotFoundError"
+            ret null
+        end
+        query := _xtest("XTestQueryExtension") as extern func (void*, int*, int*, int*, int*) int
+        cells := mem.AllocateZeroed(16 as u64) as int*
+        found := query(display, cells, _cell(cells, 1), _cell(cells, 2), _cell(cells, 3))
+        mem.Free(cells as void*)
+        if found == 0:
+            _close(display)
+            _error = "NotSupportedError"
+            ret null
+        end
+        ret display
+    end
+
+    func _sync(display: void*):
+        sync := _x("XSync") as extern func (void*, int) int
+        _r := sync(display, 0)
+    end
+
+    func _close(display: void*):
+        close := _x("XCloseDisplay") as extern func (void*) int
+        _r := close(display)
+    end
+
+    func _finish(display: void*, ok: bool): bool:
+        _sync(display)
+        _close(display)
+        ret ok ? _done() : _fail("OperationError")
+    end
+
+    func _fake_key(display: void*, code: int, down: bool): bool:
+        f := _xtest("XTestFakeKeyEvent") as extern func (void*, u32, int, usize) int
+        ret f(display, code as u32, down ? 1 : 0, 0 as usize) != 0
+    end
+
+    func _fake_button(display: void*, button: int, down: bool): bool:
+        f := _xtest("XTestFakeButtonEvent") as extern func (void*, u32, int, usize) int
+        ret f(display, button as u32, down ? 1 : 0, 0 as usize) != 0
+    end
+
+    func _code_of(display: void*, sym: int): int:
+        f := _x("XKeysymToKeycode") as extern func (void*, usize) u8
+        ret f(display, sym as usize) as int
+    end
+
+    func _mapping(display: void*, first: int, count: int, per &: int): usize*:
+        f := _x(
+            "XGetKeyboardMapping"
+        ) as extern func (void*, u8, int, int*) usize*
+        cell := mem.AllocateZeroed(4 as u64) as int*
+        out := f(display, first as u8, count, cell)
+        per = cell[0]
+        mem.Free(cell as void*)
+        ret out
+    end
+
+    func _free_x(data: void*):
+        f := _x("XFree") as extern func (void*) int
+        _r := f(data)
+    end
+
+    func _bind(display: void*, code: int, sym: int):
+        f := _x("XChangeKeyboardMapping") as extern func (void*, int, int, usize*, int) int
+        syms := mem.AllocateZeroed((2 * 8) as u64) as usize*
+        syms[0] = sym as usize
+        syms[1] = sym as usize
+        _r := f(display, code, 2, syms, 1)
+        mem.Free(syms as void*)
+    end
+
+    func _spares(display: void*): Vector<int>:
+        mut out := Vector {} as Vector<int>
+        range := _x(
+            "XDisplayKeycodes"
+        ) as extern func (void*, int*, int*) int
+        cells := mem.AllocateZeroed(8 as u64) as int*
+        _r := range(display, cells, _cell(cells, 1))
+        low := cells[0]
+        high := cells[1]
+        mem.Free(cells as void*)
+        mut per := 0
+        map := _mapping(display, low, high - low + 1, per)
+        if map == null:
+            ret out
+        end
+        repeat high - low + 1 in i:
+            mut empty := true
+            repeat per in k:
+                if map[i * per + k] != (0 as usize):
+                    empty = false
+                end
+            end
+            if empty:
+                out.Push(low + i)
+            end
+        end
+        _free_x(map as void*)
+        ret out
+    end
+
+    func _wait_ms(ms: int):
+        time.Sleep(ms)
+    end
+
+    func _sym_of_point(point: int): int:
+        if point == 10:
+            ret 0xFF0D
+        end
+        if point == 9:
+            ret 0xFF09
+        end
+        if (point >= 0x20 and point <= 0x7E) or (point >= 0xA0 and point <= 0xFF):
+            ret point
+        end
+        ret 0x01000000 | point
+    end
+
+    func _sym(key: int): int:
+        if key < 26:
+            ret 0x61 + key
+        end
+        if key < 36:
+            ret 0x30 + key - 26
+        end
+        if key < 48:
+            ret 0xFFBE + key - 36
+        end
+        syms := [
+            0x20, 0xFF0D, 0xFF1B, 0xFF09, 0xFF08, 0xFFFF, 0xFF63, 0xFF50, 0xFF57, 0xFF55, 0xFF56,
+            0xFF51, 0xFF52, 0xFF53, 0xFF54, 0x2D, 0x3D, 0x5B, 0x5D, 0x5C, 0x3B, 0x27, 0x2C, 0x2E,
+            0x2F, 0x60, 0x2B
+        ]
+        ret syms[key - 48]
+    end
+
+    func _os_supported(): bool:
+        before := _error
+        display := _open()
+        _error = before
+        if display == null:
+            ret false
+        end
+        _close(display)
+        ret true
+    end
+
+    func _os_move(x: int, y: int): bool:
+        display := _open()
+        if display == null:
+            ret false
+        end
+        screen_of := _x("XDefaultScreen") as extern func (void*) int
+        width_of := _x("XDisplayWidth") as extern func (void*, int) int
+        height_of := _x("XDisplayHeight") as extern func (void*, int) int
+        screen := screen_of(display)
+        if x < 0 or y < 0 or x >= width_of(display, screen) or y >= height_of(display, screen):
+            _close(display)
+            ret _fail("RangeError")
+        end
+        move := _xtest("XTestFakeMotionEvent") as extern func (void*, int, int, int, usize) int
+        ret _finish(display, move(display, screen, x, y, 0 as usize) != 0)
+    end
+
+    func _os_button(button: Button, down: bool, up: bool): bool:
+        display := _open()
+        if display == null:
+            ret false
+        end
+        number := button == Button.Left ? 1 : (button == Button.Middle ? 2 : 3)
+        mut ok := true
+        if down:
+            ok = _fake_button(display, number, true)
+        end
+        if up:
+            ok = _fake_button(display, number, false) and ok
+        end
+        ret _finish(display, ok)
+    end
+
+    func _notches(display: void*, button: int, count: int): bool:
+        mut ok := true
+        repeat count:
+            ok = _fake_button(display, button, true) and ok
+            ok = _fake_button(display, button, false) and ok
+        end
+        ret ok
+    end
+
+    func _os_scroll(dx: int, dy: int): bool:
+        display := _open()
+        if display == null:
+            ret false
+        end
+        mut ok := _notches(display, dy < 0 ? 4 : 5, dy < 0 ? -dy : dy)
+        ok = _notches(display, dx < 0 ? 6 : 7, dx < 0 ? -dx : dx) and ok
+        ret _finish(display, ok)
+    end
+
+    func _type_batch(display: void*, syms: Vector<int>, spares: Vector<int>, from: int, last: int): bool:
+        mut bound := HashMap {} as HashMap<int, int>
+        mut used := 0
+        repeat last - from in i:
+            sym := syms.Get(from + i)
+            if not bound.Has(sym):
+                code := spares.Get(used)
+                used++
+                bound.Put(sym, code)
+                _bind(display, code, sym)
+            end
+        end
+        _sync(display)
+        _wait_ms(_SETTLE_MS)
+        mut ok := true
+        repeat last - from in i:
+            code := bound.Get(syms.Get(from + i))
+            ok = _fake_key(display, code, true) and ok
+            ok = _fake_key(display, code, false) and ok
+        end
+        _sync(display)
+        _wait_ms(_RESTORE_MS)
+        bound.Free()
+        ret ok
+    end
+
+    func _batch_end(syms: Vector<int>, from: int, room: int): int:
+        mut seen := HashMap {} as HashMap<int, bool>
+        mut last := from
+        until last < syms.Len() and (seen.Has(syms.Get(last)) or seen.Size() < room):
+            seen.Put(syms.Get(last), true)
+            last++
+        end
+        seen.Free()
+        ret last
+    end
+
+    func _os_type(points: Vector<int>): bool:
+        display := _open()
+        if display == null:
+            ret false
+        end
+        spares := _spares(display)
+        if spares.Len() == 0:
+            _close(display)
+            ret _fail("NotSupportedError")
+        end
+        mut syms := Vector {} as Vector<int>
+        each point in points:
+            syms.Push(_sym_of_point(point))
+        end
+        mut ok := true
+        mut from := 0
+        until ok and from < syms.Len():
+            last := _batch_end(syms, from, spares.Len())
+            ok = _type_batch(display, syms, spares, from, last)
+            from = last
+        end
+        each code in spares:
+            _bind(display, code, 0)
+        end
+        ret _finish(display, ok)
+    end
+
+    func _os_press(chord: _Chord): bool:
+        display := _open()
+        if display == null:
+            ret false
+        end
+        sym := _sym(chord.key)
+        mut code := _code_of(display, sym)
+        mut borrowed := 0
+        mut shifted := false
+        if code == 0:
+            spares := _spares(display)
+            if spares.Len() == 0:
+                _close(display)
+                ret _fail("NotSupportedError")
+            end
+            borrowed = spares.Get(0)
+            code = borrowed
+            _bind(display, code, sym)
+            _sync(display)
+            _wait_ms(_SETTLE_MS)
+        else chord.key >= 48:
+            mut per := 0
+            map := _mapping(display, code, 1, per)
+            if map != null:
+                shifted = per > 1 and map[0] != (sym as usize) and map[1] == (sym as usize)
+                _free_x(map as void*)
+            end
+        end
+        mut keys := Vector {} as Vector<int>
+        if chord.ctrl: keys.Push(_code_of(display, 0xFFE3)) end
+        if chord.alt: keys.Push(_code_of(display, 0xFFE9)) end
+        if chord.shift or shifted: keys.Push(_code_of(display, 0xFFE1)) end
+        if chord.meta: keys.Push(_code_of(display, 0xFFEB)) end
+        keys.Push(code)
+        mut held := 0
+        mut ok := true
+        until ok and held < keys.Len():
+            ok = keys.Get(held) != 0 and _fake_key(display, keys.Get(held), true)
+            if ok:
+                held++
+            end
+        end
+        until held > 0:
+            held--
+            ok = _fake_key(display, keys.Get(held), false) and ok
+        end
+        if borrowed != 0:
+            _sync(display)
+            _wait_ms(_RESTORE_MS)
+            _bind(display, borrowed, 0)
+        end
+        ret _finish(display, ok)
+    end
+end

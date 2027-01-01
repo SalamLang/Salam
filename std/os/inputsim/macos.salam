@@ -1,0 +1,286 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package inputsim
+
+if SALAM_OS_MAC and not defined(SALAM_JS):
+    import mem
+    import os.dl
+
+    struct _Point:
+        pub x: f64 = 0.0
+        pub y: f64 = 0.0
+    end
+
+    func _mac(name: str): void*:
+        ret dl.Sym(
+            dl.Open("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"),
+            name
+        )
+    end
+
+    func _mac_release(object: void*):
+        f := _mac("CFRelease") as extern func (void*)
+        f(object)
+    end
+
+    func _trusted(): bool:
+        f := _mac("AXIsProcessTrusted") as extern func () u8
+        ret f() != (0 as u8)
+    end
+
+    func _ready(): bool:
+        if _mac("CGEventPost") == null or _mac("AXIsProcessTrusted") == null:
+            ret _fail("NotSupportedError")
+        end
+        if not _trusted():
+            ret _fail("NotAllowedError")
+        end
+        ret true
+    end
+
+    func _post(event: void*): bool:
+        if event == null:
+            ret false
+        end
+        f := _mac("CGEventPost") as extern func (u32, void*)
+        f(0 as u32, event)
+        _mac_release(event)
+        ret true
+    end
+
+    func _cursor(): _Point:
+        make := _mac("CGEventCreate") as extern func (void*) void*
+        event := make(null)
+        if event == null:
+            ret _Point {}
+        end
+        at := _mac("CGEventGetLocation") as extern func (void*) _Point
+        out := at(event)
+        _mac_release(event)
+        ret out
+    end
+
+    func _held(button: int): bool:
+        f := _mac("CGEventSourceButtonState") as extern func (i32, u32) u8
+        ret f(0 as i32, button as u32) != (0 as u8)
+    end
+
+    func _mouse_event(kind: int, at: _Point, button: int): bool:
+        f := _mac(
+            "CGEventCreateMouseEvent"
+        ) as extern func (void*, u32, _Point, u32) void*
+        ret _post(
+            f(null, kind as u32, at, button as u32)
+        )
+    end
+
+    func _key_event(code: int, down: bool, flags: u64): bool:
+        make := _mac(
+            "CGEventCreateKeyboardEvent"
+        ) as extern func (void*, u16, u8) void*
+        event := make(
+            null, code as u16, (down ? 1 : 0) as u8
+        )
+        if event == null:
+            ret false
+        end
+        set := _mac("CGEventSetFlags") as extern func (void*, u64)
+        set(event, flags)
+        ret _post(event)
+    end
+
+    func _text_event(units: u16*, count: int, down: bool): bool:
+        make := _mac(
+            "CGEventCreateKeyboardEvent"
+        ) as extern func (void*, u16, u8) void*
+        event := make(
+            null, 0 as u16, (down ? 1 : 0) as u8
+        )
+        if event == null:
+            ret false
+        end
+        set_flags := _mac("CGEventSetFlags") as extern func (void*, u64)
+        set_flags(event, 0 as u64)
+        set := _mac("CGEventKeyboardSetUnicodeString") as extern func (void*, usize, u16*)
+        set(event, count as usize, units)
+        ret _post(event)
+    end
+
+    func _os_supported(): bool:
+        ret _mac("CGEventPost") != null
+    end
+
+    func _os_move(x: int, y: int): bool:
+        if not _ready():
+            ret false
+        end
+        mut kind := 5
+        mut button := 0
+        if _held(0):
+            kind = 6
+        else _held(1):
+            kind = 7
+            button = 1
+        else _held(2):
+            kind = 27
+            button = 2
+        end
+        if not _mouse_event(kind, _Point { x = x as f64, y = y as f64 }, button):
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_button(button: Button, down: bool, up: bool): bool:
+        if not _ready():
+            ret false
+        end
+        number := button == Button.Left ? 0 : (button == Button.Right ? 1 : 2)
+        kind := button == Button.Left ? 1 : (button == Button.Right ? 3 : 25)
+        at := _cursor()
+        mut ok := true
+        if down:
+            ok = _mouse_event(kind, at, number)
+        end
+        if up:
+            ok = _mouse_event(kind + 1, at, number) and ok
+        end
+        if not ok:
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_scroll(dx: int, dy: int): bool:
+        if not _ready():
+            ret false
+        end
+        found := _mac("CGEventCreateScrollWheelEvent2")
+        if found == null:
+            ret _fail("NotSupportedError")
+        end
+        f := found as extern func (void*, u32, u32, i32, i32, i32) void*
+        if not _post(
+            f(null, 1 as u32, 2 as u32, -dy, -dx, 0 as i32)
+        ):
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_type(points: Vector<int>): bool:
+        if not _ready():
+            ret false
+        end
+        units := mem.AllocateZeroed(4 as u64) as u16*
+        mut ok := true
+        each point in points:
+            if not ok:
+                break
+            end
+            if point == 10 or point == 9:
+                code := point == 10 ? 36 : 48
+                ok = _key_event(code, true, 0 as u64)
+                ok = _key_event(code, false, 0 as u64) and ok
+            else:
+                mut count := 1
+                if point > 0xFFFF:
+                    rest := point - 0x10000
+                    units[0] = (0xD800 + (rest >> 10)) as u16
+                    units[1] = (0xDC00 + (rest & 0x3FF)) as u16
+                    count = 2
+                else:
+                    units[0] = point as u16
+                end
+                ok = _text_event(units, count, true)
+                ok = _text_event(units, count, false) and ok
+            end
+        end
+        mem.Free(units as void*)
+        if not ok:
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _mac_code(key: int): int:
+        letters := [
+            0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7,
+            16, 6
+        ]
+        digits := [29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
+        functions := [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+        named := [
+            49, 36, 53, 48, 51, 117, 114, 115, 119, 116, 121, 123, 126, 124, 125, 27, 24, 33, 30,
+            42, 41, 39, 43, 47, 44, 50, 24
+        ]
+        if key < 26:
+            ret letters[key]
+        end
+        if key < 36:
+            ret digits[key - 26]
+        end
+        if key < 48:
+            ret functions[key - 36]
+        end
+        ret named[key - 48]
+    end
+
+    func _os_press(chord: _Chord): bool:
+        if not _ready():
+            ret false
+        end
+        mut codes := Vector {} as Vector<int>
+        mut bits := Vector {} as Vector<int>
+        if chord.ctrl:
+            codes.Push(59)
+            bits.Push(0x40000)
+        end
+        if chord.alt:
+            codes.Push(58)
+            bits.Push(0x80000)
+        end
+        if chord.shift or chord.key == 74:
+            codes.Push(56)
+            bits.Push(0x20000)
+        end
+        if chord.meta:
+            codes.Push(55)
+            bits.Push(0x100000)
+        end
+        mut flags := 0 as u64
+        mut held := 0
+        mut ok := true
+        until ok and held < codes.Len():
+            flags |= bits.Get(held) as u64
+            ok = _key_event(codes.Get(held), true, flags)
+            if ok:
+                held++
+            end
+        end
+        if ok:
+            ok = _key_event(_mac_code(chord.key), true, flags)
+            ok = _key_event(_mac_code(chord.key), false, flags) and ok
+        end
+        until held > 0:
+            held--
+            flags &= (0x1F0000 as u64) ^ (bits.Get(held) as u64)
+            ok = _key_event(codes.Get(held), false, flags) and ok
+        end
+        if not ok:
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+end

@@ -602,6 +602,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.
+- `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
+- `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
+- A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.
+- Native pages follow the web in right to left text: text of only digits and signs, such as a phone number, runs left to right (`+98 21 1234` was drawn as `1234 21 98+`), and the value of an input takes its direction from what is typed, while a placeholder follows the page.
+- Native scroll boxes on the desktop keep room for their scrollbar instead of drawing it over the content. Phones keep the bars that fade out over the content.
+- Native range inputs stretch like other blocks and look like those of Chrome, and a page with a `width` or `max width` keeps it without automatic margins.
+- Native programs use the default design, palettes and tokens of `design.toml` and `salam.toml`.
+- A native page whose own `background`, `dir`, `title`, `theme`, `palette` or `design tokens` depends on state changes with it. They kept their first value until the whole page was drawn again.
 - On the js backend, a variable passed by reference is read after the arguments that follow it, and an index into it is fixed before they run, as on the native backends. A later argument that changed the variable or the index had its change lost or the write went to another element.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
@@ -1078,6 +1086,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Disabled buttons, inputs, select boxes and text areas of a web page are drawn at half opacity, as in native windows. Before, a disabled button with its own colours looked like a working one. A control with its own `disabled:` style or an `opacity` keeps its look; a `disabled:` style that is computed at runtime does not count, so give `opacity` there.
+- A web page with automatic side margins fills the window up to its `max width`, as in plain CSS. It used to shrink to its content.
 - Values of the window and the router follow the language of the file, like every other name in a page: `اگر صفحه.width` in a Persian page, and `if page.عرض` in an English one, are now `E302` with the right spelling in the message. They were accepted before.
 - A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.
 - JavaScript builds: a pointer sum that reaches a struct pointer cast through a parameter, a field, a result or a `mut` variable is a build error instead of failing when it runs. A variable that ever held such a sum counts, even if it is assigned again before the cast (#6911, #7026).

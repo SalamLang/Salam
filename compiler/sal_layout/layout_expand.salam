@@ -2206,10 +2206,10 @@ func expand_component(
     if web and not recursive and li_has_storage(a, body):
         lo_count_use(ex, a, ci)
     end
-    if lo_has_hook(a, body) and not web and not g_lo_analysis:
+    if lo_has_hook(a, body) and not web and not g_lo_native_scopes and not g_lo_analysis:
         lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr(
-                    "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which runs only in pages built with 'salam build --platform=web' for now"
+                    "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which works only in pages built with 'salam build --platform=web' or --ui=native"
                 ),
                 co.ArgStr(comp_name)
             ))
@@ -2359,6 +2359,8 @@ func expand_component(
     end
     if web:
         lo_hook_record(ex, a, body, fr, wi)
+    else g_lo_native_scopes:
+        lo_hook_keep(ex, a, body, fr, kids)
     end
     expand_comp_body(ex, a, kids, body, fr, ci, depth + 1)
     mut bn := at.Get(a, blk)
@@ -2628,15 +2630,7 @@ end
 // its watched values: `(): salamHookSee("" + a + "\x1f" + b) end`, with the
 // names substituted for this instance.
 func lo_hook_watch(a &: at.Ast, hid: int, fr &: LoFrame): int:
-    h := at.Get(a, hid)
-    mut key := mk_str(a, "", hid)
-    repeat h.list.Len() in i:
-        w := h.list.Get(i)
-        if i > 0:
-            key = lo_hook_plus(a, key, mk_str(a, "\x1f", w))
-        end
-        key = lo_hook_plus(a, key, subst_value(a, w, fr))
-    end
+    key := lo_hook_key(a, hid, fr)
     call := at.NewNode(a, at.AST_CALL)
     copy_span(a, call, hid)
     mut cn := at.Get(a, call)
@@ -2657,6 +2651,19 @@ func lo_hook_watch(a &: at.Ast, hid: int, fr &: LoFrame): int:
     ln.a = blk
     at.Put(a, lam, ln)
     ret lam
+end
+
+func lo_hook_key(a &: at.Ast, hid: int, fr &: LoFrame): int:
+    h := at.Get(a, hid)
+    mut key := mk_str(a, "", hid)
+    repeat h.list.Len() in i:
+        w := h.list.Get(i)
+        if i > 0:
+            key = lo_hook_plus(a, key, mk_str(a, "\x1f", w))
+        end
+        key = lo_hook_plus(a, key, subst_value(a, w, fr))
+    end
+    ret key
 end
 
 func lo_hook_plus(a &: at.Ast, l: int, r: int): int:
@@ -2701,6 +2708,34 @@ func lo_hook_record(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, wi: i
         // shared with the component, which layout checks read after that.
         g_lo_hk_run.Push(at.Clone(a, lo_bub_value(ex, a, subst_value(a, h.a, fr))))
         g_lo_hk_watch.Push(ev == 2 and h.list.Len() > 0 ? lo_hook_watch(a, hid, fr) : 0)
+    end
+end
+
+// lo_hook_keep puts the hooks of a component instance, with their bodies
+// substituted for it, beside its state in a page for a native window. The
+// name is the kind, the body is a lambda and b is the text of the values an
+// 'on change' hook watches; ln_hooks writes the calls that register them.
+func lo_hook_keep(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, kids &: Vector<int>):
+    repeat at.ChildCount(a, body) in i:
+        hid := at.Child(a, body, i)
+        if at.KindOf(a, hid) != at.AST_LAYOUT_HOOK:
+            continue
+        end
+        h := at.Get(a, hid)
+        if h.a == 0:
+            continue
+        end
+        run := at.Clone(a, lo_bub_value(ex, a, subst_value(a, h.a, fr)))
+        lo_hook_rets(a, at.Get(a, run).a)
+        kept := at.NewNode(a, at.AST_LAYOUT_HOOK)
+        copy_span(a, kept, hid)
+        mut kn := at.Get(a, kept)
+        kn.name = h.name
+        kn.a = run
+        kn.b = str.Equals(h.name, "change") and h.list.Len() > 0 ? lo_hook_key(a, hid, fr) : 0
+        kn.synthetic = true
+        at.Put(a, kept, kn)
+        kids.Push(kept)
     end
 end
 

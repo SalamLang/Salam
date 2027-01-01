@@ -48,6 +48,12 @@ On a text field, `selection start` and `selection end` hold the chosen part of t
 
 {{example.dsl-element-numbers}}
 
+## Open and closed as state {#element-open}
+
+A `dialog`, `alert dialog`, `sheet`, `drawer` or `details` is open or closed, and that is state too: `open = asking`. Setting `asking` to `true` shows the question, and to `false` closes it. The Esc key, a click on the summary or any other way the visitor closes it makes the variable `false`. `open = count > 1` goes one way only, like any condition, and a fixed `open = true` only sets how it starts.
+
+{{example.dsl-element-open}}
+
 ## Pointer, selection and scrolling {#pointer}
 
 `cursor` picks the pointer (`pointer`, `text`, `move`, `not allowed`), `interactive = false` makes an element ignore the pointer, `selectable` controls text selection, and `scrollbar` is `auto`, `thin` or `none`. `accent` colours checkboxes, radios and sliders.

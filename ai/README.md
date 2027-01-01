@@ -192,11 +192,19 @@ Both formats take images, in normal and in forwarding mode:
   request log keeps in place of the picture. An image whose turn was left out to
   fit the 1 MB limit is left out too.
 - The checks are those of chat attachments: PNG, JPEG, GIF or WebP by content,
-  5 MB each and 12 MB in one request, at most 6 in a message. A request may
-  carry at most 20, counting the whole history.
+  5 MB each. The newest turn (everything after the last assistant message, tool
+  results included) is refused with a 400 when it has more than 12 MB of images,
+  more than 20, or more than 6 in one message.
+- A long conversation is never refused for the images it already carries. The
+  request as a whole sends at most 20 images and 12 MB: the newest are kept and
+  the older ones are replaced, oldest first, by `[an earlier image was left out
+for size]`. An earlier image that cannot be used (bad data, a remote URL, a
+  model that takes no images) becomes `[an earlier image was left out because it
+cannot be used]`.
 - Remote `http(s)` URLs are not fetched.
-- Nothing is dropped silently: a model that takes no images, bad data, a URL, a
-  PDF or an audio or file part is a 400 that says so.
+- Nothing is dropped silently: in the newest turn, a model that takes no images,
+  bad data or a URL is a 400 that says so, as is a PDF or an audio or file part
+  anywhere in the request.
 - The proxy in front of `/chat/completions` and `/v1/messages` needs a body
   limit of 20 MB (`client_max_body_size 20m` in nginx).
 

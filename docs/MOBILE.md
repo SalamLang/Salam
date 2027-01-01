@@ -189,7 +189,7 @@ leaves out the image decoders.
 | `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--tv` (`tv = true` under `[android]`) | Android TV launcher entry, no touchscreen needed, the icon as banner | |
-| `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
+| `--orientation portrait\|landscape\|auto` | `screenOrientation` (landscape turns to either side) | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
 
 ### TV remotes
@@ -581,6 +581,17 @@ an address up with the NDK's
 `llvm-symbolizer --obj=out/work/arm64-v8a/libsalamapp.so 0x1234`. Keep that file
 for every version you publish: another build has other addresses.
 
+## Memory, processor and frames
+
+The usual Android tools see a Salam app like any other native app. The library of the app is
+`libsalamapp.so`, and `ID` is the package name given with `--id`.
+
+- Memory: `adb shell dumpsys meminfo ID`. Canvases, images and Salam values are under `Native Heap`.
+- Processor: a debug build (without `--release`) can be sampled with `simpleperf` from the NDK,
+  for example `simpleperf record --app ID -g --duration 10`.
+- Time of a frame: read `time.MonoMillis()` at the start and the end of your drawing function. At
+  60 frames per second a frame has about 16 ms.
+
 ## What works
 
 - Layout, text (Persian included, system fonts), colors, scrolling with fling,
@@ -658,7 +669,8 @@ for every version you publish: another build has other addresses.
 
 - Back goes to the page router first and closes the app at the root.
 - Pause, resume and low memory hooks (`ui.OnPause` and friends), rotation, dark
-  mode.
+  mode. In the browser `OnPause` and `OnResume` follow the visible state of the
+  tab.
 - Standard library: files, threads, timers, sqlite, DNS, http and https,
   clipboard and opening links.
 - Device features through `gui.device` (same calls on every platform, false

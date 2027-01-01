@@ -1,7 +1,8 @@
 // Compiles a page that imports the UI packages with a freshly linked playground
 // compiler and saves the std modules it produced, so the bundle can ship them
 // and a first build in the browser does not compile them again. The page schema
-// is saved next to them as schema.cache.
+// and the names of the std packages are saved next to them as schema.cache and
+// names.cache.
 //
 // Usage: node tools/js/editor-std-cache.js <bundle.js> <output file>
 
@@ -62,12 +63,16 @@ global.Module.onRuntimeInitialized = () => {
     }
     const schema = Buffer.from(Module.FS.readFile(made + ".schema"));
     fs.writeFileSync(target, out);
+    const names = Buffer.from(Module.FS.readFile(made + ".names"));
     fs.writeFileSync(path.join(path.dirname(target), "schema.cache"), schema);
+    fs.writeFileSync(path.join(path.dirname(target), "names.cache"), names);
     console.log(
       "std cache: " +
         out.length +
         " bytes, schema: " +
         schema.length +
+        " bytes, names: " +
+        names.length +
         " bytes",
     );
     process.exit(0);

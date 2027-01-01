@@ -47,7 +47,7 @@ Already built and kept as they are:
 - The bound variable: `post := Article(slug)` in a component is fetched again
   when an argument or the address changes, and after a server func was called
   from a handler or a timer (that call may have changed the data).
-- `on mount`, `on unmount`, `on change` (`component_hooks.salam`).
+- `mount`, `unmount`, `change` (`component_hooks.salam`).
 
 ## 1. Project layout
 
@@ -272,7 +272,7 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
   and `spa`; to move it to `ssr`, set `router = "history"` too. `salam check`
   on a hash project notes this once (W328) instead of failing.
 - W320: a call into `dom`, `web.canvas` or `web.browser` runs while a
-  component renders, outside `on mount`, a handler or a lambda. `dom` and
+  component renders, outside `mount`, a handler or a lambda. `dom` and
   `web.canvas` fail during a server render; `web.browser` gives an empty
   answer there (`QueryParam` is `""`), so the server and the browser draw
   different pages.
@@ -310,7 +310,7 @@ do not change them. A limit can be raised in `salam.toml`, not turned off.
 | W310 | warning | `helper component '%s' of a route belongs in components/`                           |
 | W311 | warning | `shared state '%s' belongs in stores/`                                              |
 | W319 | warning | `'%s' calls the server while the view renders`                                      |
-| W320 | warning | `'%s' needs a browser; call it in 'on mount' or a handler`                          |
+| W320 | warning | `'%s' needs a browser; call it in 'mount' or a handler`                             |
 | W321 | warning | `'%s' has %d elements, more than %d`                                                |
 | W322 | warning | `'%s' nests elements deeper than %d`                                                |
 | W323 | warning | `these elements repeat the ones at line %d`                                         |

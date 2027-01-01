@@ -212,7 +212,7 @@ page:
 end
 ```
 
-The second is an **event that bubbles**, for when the news should travel further than one level. The child writes `emit("added", price)`, and the place where the component is used handles it with `on added = (p: int): ... end`. The event goes to the nearest handler, then to every level above it, up to an `on added` line at the top of the page block. A handler that calls `stop()` keeps it from going further. Here every shelf counts what was added to it and the page adds up the price, while the free sample stops at its shelf:
+The second is an **event that bubbles**, for when the news should travel further than one level. The child writes `emit("added", price)`, and the place where the component is used handles it with `added = (p: int): ... end`. The event goes to the nearest handler, then to every level above it, up to an `added` line at the top of the page block. A handler that calls `stop()` keeps it from going further. Here every shelf counts what was added to it and the page adds up the price, while the free sample stops at its shelf:
 
 {{example.web-dom-events}}
 

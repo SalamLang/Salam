@@ -2157,7 +2157,7 @@ KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   MessagePack-RPC: `Register NewServer HandleText Call DialClient`).
 - Browser/JS targets: **`dom`** (`ById Query QueryAll SetText SetHtml SetStyle OnEvent OffEvent SetTimeout EveryFrame Store*`; a missing element
   is JS null, not 0, so test `Exists(id)`; never `SetHtml` user text),
-  **`web.canvas`** (`Of Get FillRect BeginPath MoveTo LineTo Arc Fill FillText DrawImage`; paths pile up until `BeginPath`), **`web.keys`**
+  **`web.canvas`** (`Of Get FillRect BeginPath MoveTo LineTo Arc Fill FillText DrawImage`; paths pile up until `BeginPath`; web only, prefer `draw = (p: ui.Painter): ... end` on a `canvas`, which has the same commands, redraws when the state it reads changes and also works in native apps), **`web.keys`**
   (`Init Track Down Pressed`), **`node`** (Node.js interop: `Require GetProp CallS1 ...`; handles are `i64`, every number is f64). **`web`** itself
   holds the `Color Length Url` value types the layout DSL uses (§9); it is
   not a server.

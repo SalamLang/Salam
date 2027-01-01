@@ -604,6 +604,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `--ownership=strict` also checks the first value of a global: `mut g_buf := mem.Allocate(16 as u64) as int*` is E490, like the same code in a function. `null as int*` stays allowed there. Names that start with `salamWs`, `__salam_ws_` or `__salam_ro_` are E426 in source files in strict mode, because the ownership checks trust them as code the compiler wrote for pages.
 - Web pages with a global named `i`, `j`, `k`, `t` or `u` no longer stop with "Cannot access 't' before initialization": a name made by the compiler could hide the global in the same function.
 - Four more ways to grow a copy of a `Vector` or `HashMap` are E258, where the program used to read freed storage: an element placed in a struct literal (`H { items = grid.Get(0) }`, then `h.items.Push`), a lambda that copies its parameter or a captured container to a local and grows that, a callback that a function both calls and passes on, and a callback handed on through more than four functions. The check runs at compile time only, generated code is unchanged. Part of #5391.
 - A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.

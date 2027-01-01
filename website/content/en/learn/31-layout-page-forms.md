@@ -12,13 +12,13 @@ lead: A form is how a page listens. This lesson covers every form element and ev
 
 A `form` holds controls and knows where to send them. `action` is the address that receives the data and `method` is how it travels: `get` puts the data into the address and suits searches, `post` puts it into the body of the request and is the right choice for everything that changes something or is private. When the form has a file input, add `enctype = "multipart/form-data"`. The other form attributes are in the reference below: `autocomplete`, `novalidate`, `target`, `rel`, `accept charset` and `name`.
 
-A real send would leave the page, and the previews in this lesson must stay on it. So most examples here listen to the button and decide for themselves what happens. The `click` attribute of a submit button is a function that runs when the button is pressed. It receives the event, and `dom.PreventDefault` stops the default action, which is sending the form. That also skips the browser's checks, so the function asks for them: `reportValidity` checks every field and shows the browser's message at the first bad one, and `as bool` turns its answer into true or false. After that you read each field with `dom.GetValue(dom.ById("id"))` and use the text as you like. The event is the plain `i64` parameter of the function.
+A real send would leave the page, and the previews in this lesson must stay on it. So the example gives the form a `submit` handler, a function that runs when the form is about to be sent. The browser runs its checks first. If a field does not pass, it shows its message at the first bad one and your function is not called. When all of them pass, the function receives the event as `e: ui.Event` from the package `gui.ui`, and `e.Prevent()` stops the default action, which is sending the form.
 
-On a page of your own you can give the same function to the `submit` attribute of the `form`. The browser then runs its checks first and calls your function only when they pass, so `reportValidity` is not needed.
+You do not have to fetch the values. `bind = name` ties a field to a variable in both directions: the variable always holds what is in the box, and giving the variable a new text changes the box. By the time the form is sent, `name` and `mail` are already filled in.
 
 {{example.web-forms-signup}}
 
-Leave the fields empty and press Join: the browser shows its message and nothing else happens, because `reportValidity` answered no. Write something that is not an address in the Email field and it refuses again. Only a complete form gets past the `if`, which is why you can trust the values inside it, at least as far as the browser checks go.
+Leave the fields empty and press Join: the browser shows its message and nothing else happens, because the handler was not called. Write something that is not an address in the Email field and it refuses again. Only a complete form reaches the handler, which is why you can trust the values inside it, at least as far as the browser checks go.
 
 > [!NOTE]
 > Browser checks are for the visitor's comfort, not for security. Anyone can send a request without your page. Whatever your server receives has to be checked on the server again.
@@ -66,38 +66,38 @@ The form above is a grid with two columns, set with `layout = "grid"` and `colum
 
 Most of the checking comes from attributes on the control. `required` forbids an empty value. `minlength` and `maxlength` bound the number of characters, and `pattern` takes a regular expression that the whole value must match. For numbers and dates, `min`, `max` and `step` set the range and the grid of allowed values. `size` only changes how wide a text box looks, and does not check anything. `readonly` keeps a value from being edited but still sends it, while `disabled` also keeps it from being sent. `autofocus` puts the cursor in a field when the page opens, `multiple` allows several files or addresses, and `autocomplete` tells the browser what the field holds so that it can offer the saved value.
 
-Besides the message that the browser shows, your code can ask each control about its `validity`. The example reads it on every keystroke with the `input` event. `dom.GetProp(field, "validity")` gives an object whose properties are true or false: `valueMissing` when a required field is empty, `tooShort` when it is shorter than `minlength`, `patternMismatch` when it does not match the pattern, and `rangeUnderflow` and `rangeOverflow` when a number is outside `min` and `max`. `dom.EventTarget(e)` tells the shared handler which field it was called for.
+Besides the message that the browser shows, you can write your own while the visitor is still typing. An `input` handler runs on every keystroke, and when it has one text parameter, as in `(v: str)`, it receives what is in the field now. In the example it passes that text to a function that returns the message: first for an empty value, then for a name that is too short or has other characters, and for an age outside the range. The result goes into the variable that the paragraph under the field shows.
 
 {{example.web-forms-validate}}
 
-The two border colours come from a CSS rule written with the page wide `style` element: `input:user-invalid` and `input:user-valid`. These match only after the visitor has touched the field and left it, so a form that is still empty does not show red from the first second. The older `:invalid` matches at once and looks angry on a fresh form.
+The red border is `invalid border`. A style property with `invalid` in front of it applies as long as the value does not pass the browser's checks. That starts when the page opens, so an empty required field is red before the visitor has done anything. For a calmer form, set a variable to true in the `blur` handler of the field and choose the `border color` from that variable.
 
 > [!NOTE]
-> One handler can serve many fields. `dom.EventTarget(e)` is the control that fired the event, and `dom.GetStr(field, "id")` is its id, so the message for the field named `user` goes into the element with the id `user-note`.
+> The attributes and your own function are two separate checks. The attributes decide whether the form may be sent, and the function only chooses the text. Keep the same limits in both, or the visitor reads "Looks good" on a field that the browser refuses.
 
 ## Longer text {#text}
 
 For text that may take several lines use an `input` with `type = "textarea"`. It has `rows` and `cols` for its starting size, `maxlength` and `minlength` for the length, and `wrap`: with `soft` long lines only wrap on the screen, with `hard` the line breaks are also put into the text that is sent, which needs `cols`. The text between the tags in HTML is the starting text, and in Salam it is `content`. The old `text area` element still works for one more release and reports a warning that tells you to write the `input` instead.
 
-A counter that tells the visitor how many characters are left is a small kindness when you set a limit. The example reads `textLength` from the box, which counts characters, not bytes, so it is right for Persian text as well.
+A counter that tells the visitor how many characters are left is a small kindness when you set a limit. In the example `bind` keeps the text in a variable, and the line under the box is calculated from it, so it follows every keystroke. `str.CodePoints(bio).Len()` counts characters. `bio.Len()` counts bytes, which is the same for English letters but not for Persian text, where a letter takes two.
 
 {{example.web-forms-textarea}}
 
 ## Checkboxes, radio buttons and groups {#choices}
 
-A `checkbox` is a yes or no. Several checkboxes with the same `name` are sent as a list of the ticked ones. A `radio` is one choice out of a set: all radio buttons that share a `name` belong together and the browser keeps one of them ticked. `value` is the text that is sent when the control is chosen, and `checked` chooses it from the start. To read a choice in code, use `dom.GetBool(control, "checked")`.
+A `checkbox` is a yes or no. Several checkboxes with the same `name` are sent as a list of the ticked ones. A `radio` is one choice out of a set: all radio buttons that share a `name` belong together and the browser keeps one of them ticked. `value` is the text that is sent when the control is chosen, and `checked` chooses it from the start. In code, `bind` on a checkbox takes a variable that is true or false. For radio buttons keep the chosen value in one variable: each button has `checked = size == "large"` with its own value, and a `change` handler that stores the value it receives.
 
-Wrap a related set in a `field set` with a `legend`. A sighted visitor sees a box with a title. A screen reader announces the legend as the question when the visitor enters the group, and then reads each option, which a bare row of radio buttons cannot do. The form in the example reacts to the `change` event, which fires on the form for every change of any control inside it.
+Wrap a related set in a `field set` with a `legend`. A sighted visitor sees a box with a title. A screen reader announces the legend as the question when the visitor enters the group, and then reads each option, which a bare row of radio buttons cannot do. In the example the line under the form is made from three variables, so it changes with every click.
 
 {{example.web-forms-choices}}
 
-A `field set` can also be switched off in one go: `disabled` on the set disables every control inside. The next example reads a checkbox and sets `disabled` with `dom.SetBool`.
+A `field set` can also be switched off in one go: `disabled` on the set disables every control inside. In the next example the checkbox is bound to the variable `same`, and the second group has `disabled = same`. What was typed in it stays there.
 
 {{example.web-forms-fieldset}}
 
 ## Choosing from a list {#lists}
 
-`select` is a drop-down list, and `option` is each line of it. The visitor sees the text of the option, and the form sends its `value`, so give a short code that your server understands. `selected` picks the starting option and `disabled` greys one out: a first line that is disabled and selected makes a good prompt, such as Choose a city. `option group` puts a heading over several options and needs a `label`. `multiple` turns the list into a box where several lines can be chosen, and `size` says how many lines are visible.
+`select` is a drop-down list, and `option` is each line of it. The visitor sees the text of the option, and the form sends its `value`, so give a short code that your server understands. `selected` picks the starting option and `disabled` greys one out: a first line that is disabled and selected makes a good prompt, such as Choose a city. `option group` puts a heading over several options and needs a `label`. `multiple` turns the list into a box where several lines can be chosen, and `size` says how many lines are visible. The `change` handler receives the `value` of the chosen option.
 
 {{example.web-forms-select}}
 
@@ -109,7 +109,7 @@ When the visitor should also be allowed to type something that is not in your li
 
 A `button` has a `type`. A `submit` button sends the form, a `reset` button puts all fields back, and a `button` button does nothing until a script gives it something to do. Inside a form a button without a type is a submit button, which is how many forms get sent by accident: always write the type.
 
-A submit button with a `name` and a `value` tells you which one was pressed, so one form can have Save and Delete. The buttons can also override the form for one press: `form action`, `form method`, `form enctype`, `form target` and `form novalidate` replace the form's own attribute. A Save draft button with `form novalidate` sends a half filled form. With `form = "id"` a button may stand outside the form it belongs to. In a `submit` handler on a real page, `dom.GetProp(e, "submitter")` is the button that was used. In the example each button has its own `click` handler instead, which reads the button's `value` with `dom.GetStr(dom.EventTarget(e), "value")`. The reset button below the form belongs to it through `form = "note"`.
+A submit button with a `name` and a `value` tells you which one was pressed, so one form can have Save and Delete. The buttons can also override the form for one press: `form action`, `form method`, `form enctype`, `form target` and `form novalidate` replace the form's own attribute. A Save draft button with `form novalidate` sends a half filled form. With `form = "id"` a button may stand outside the form it belongs to. In the example three buttons share one `click` handler, and `e.value` is the `value` of the button that was pressed. The `click` of a button runs before the `submit` of its form, so in a form with a `submit` handler you can store the value in a variable on the click and read it there. The reset button below the form belongs to it through `form = "note"`.
 
 {{example.web-forms-buttons}}
 
@@ -121,22 +121,22 @@ Three elements show values instead of asking for them. `output` holds a result, 
 
 {{example.web-forms-gauges}}
 
-Drag the slider and all three change. `progress` and `meter` look alike and mean different things. A task that is going to finish is a progress. A reading that goes up and down, such as battery charge, is a meter.
+Drag the slider and all three change, because all of them show the same variable `level`. The `input` handler of the slider receives a text, and `v.ToInt()` turns it into a number. `progress` and `meter` look alike and mean different things. A task that is going to finish is a progress. A reading that goes up and down, such as battery charge, is a meter.
 
 ## Files {#files}
 
-A `file` input opens the file chooser. `accept` filters what it offers, with MIME types such as `image/png`, wildcards such as `image/*` and extensions such as `.pdf`. It is a convenience: a visitor can still pick another file, so check the type on the server. `multiple` allows several files. A form that sends files must be a `post` form with `enctype = "multipart/form-data"`. In code, `dom.GetProp(input, "files")` is the list of chosen files, `dom.CountOf` counts them and `dom.ItemAt` picks one.
+A `file` input opens the file chooser. `accept` filters what it offers, with MIME types such as `image/png`, wildcards such as `image/*` and extensions such as `.pdf`. It is a convenience: a visitor can still pick another file, so check the type on the server. `multiple` allows several files. A form that sends files must be a `post` form with `enctype = "multipart/form-data"`. In the `change` handler, `files.EventFiles()` from the package `device.files` is the list of chosen files, and each one has a `name`, a `mime` type and a `size` in bytes.
 
 {{example.web-forms-file}}
 
 ## The Jalali date {#jalali}
 
-Salam has an input type of its own for Persian dates, `jalali date` (in Persian files `تاریخ شمسی`). It is a text box that types Persian digits whatever keyboard the visitor has, adds the slashes, and tells the browser the date is invalid when the month or the day does not exist, which also respects leap years. Latin and Arabic digits that the visitor pastes are converted. The box shows the digits `۱۴۰۵/۰۸/۰۴`, and the same date with Latin digits, `1405/08/04`, is kept in the `data-value` attribute for your code to read with `dom.GetAttr`.
+Salam has an input type of its own for Persian dates, `jalali date` (in Persian files `تاریخ شمسی`). It is a text box that types Persian digits whatever keyboard the visitor has, adds the slashes, and tells the browser the date is invalid when the month or the day does not exist, which also respects leap years. Latin and Arabic digits that the visitor pastes are converted. The box shows the digits `۱۴۰۵/۰۸/۰۴`, and the `change` handler receives the same text. In the example `str.ToEnglishDigits` turns it into `1405/08/04`, which is easier to store and compare.
 
 {{example.web-forms-jalali}}
 
 > [!NOTE]
-> The value that a real form send puts on the wire is the text as the box shows it, with Persian digits. Convert on the server, or read `data-value` in a submit handler.
+> The value that a real form send puts on the wire is the text as the box shows it, with Persian digits. Convert it on the server with `str.ToEnglishDigits`, as the example does in the page.
 
 ## Reference: every form element {#reference}
 
@@ -144,7 +144,7 @@ Each element is shown with an example, and the attributes that belong only to th
 
 ### `form` _(Persian: `فرم`; HTML: `<form>`)_ {#el-form}
 
-A form collects what the visitor types or picks and sends it to an address. Inputs, buttons and the other form controls go inside it. A form can also run code instead of sending: write a `submit` handler that calls `dom.PreventDefault` and reads the fields yourself, as the examples in this lesson do. Forms cannot be nested.
+A form collects what the visitor types or picks and sends it to an address. Inputs, buttons and the other form controls go inside it. A form can also run code instead of sending: write a `submit` handler that calls `e.Prevent()` and uses the variables bound to the fields, as the sign up example does. Forms cannot be nested.
 
 ```salam
 form: action = "/search" method = "get"
@@ -402,7 +402,7 @@ alt: تیک خورده
 accepts: [bool]
 ```
 
-A boolean for checkboxes and radio buttons: whether the control starts checked. Reading it later in code is done with `dom.GetBool(el, "checked")`.
+A boolean for checkboxes and radio buttons: whether the control starts checked. To follow it later in code, use `bind` on a checkbox and a `change` handler on a radio button.
 
 ```salam
 input: type = "checkbox" name = "news" checked = true end
@@ -1046,7 +1046,7 @@ alt: مقدار
 accepts: [string]
 ```
 
-The value sent under the button's `name` when the button is pressed. In a script, `dom.GetStr(button, "value")` reads it.
+The value sent under the button's `name` when the button is pressed. In a `click` handler, `e.value` is this text.
 
 ```salam
 button: type = "submit" name = "action" value = "delete" content = "Delete" end
@@ -1552,7 +1552,7 @@ alt: غیرفعال
 accepts: [bool]
 ```
 
-A boolean. Every control inside is disabled at once, apart from those in the `legend`. Switch it in a script with `dom.SetBool(el, "disabled", true)`, as the lesson example does.
+A boolean. Every control inside is disabled at once, apart from those in the `legend`. Give it a variable to switch the group while the page is open, as the lesson example does.
 
 ```salam
 field set: disabled = true
@@ -1576,7 +1576,7 @@ Only inside: `field set`
 
 ### `output` _(Persian: `خروجی`; HTML: `<output>`)_ {#el-output}
 
-The result of a calculation or of the visitor's action, such as the value next to a slider. Screen readers announce changes in it politely. Set its text from a script with `dom.SetText`.
+The result of a calculation or of the visitor's action, such as the value next to a slider. Screen readers announce changes in it politely. Put a variable in `content` and the text follows it.
 
 ```salam
 input: id = "a" type = "number" value = 2 end
@@ -1750,6 +1750,6 @@ meter: value = 90 max = 100 low = 30 high = 80 optimum = 0 end
 ## Try it yourself {#practice}
 
 - Make a contact form with a name, an email, a topic in a `select` and a message in an `input` of type `textarea` with a character counter. Show the collected values in a paragraph when it is sent.
-- In the validation example, add a Repeat password field and report an error until the two passwords are the same. Read both with `dom.GetValue`.
+- In the validation example, add a Repeat password field and report an error until the two passwords are the same. Bind each field to its own variable and compare the two.
 - Build a small order form with a number of items (`min = 1`), a delivery choice in radio buttons and a total shown in an `output`.
 - Give the Jalali date field a `required` and see what the browser does when it is empty and when the date is 1405/13/40.

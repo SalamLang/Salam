@@ -66,9 +66,10 @@ Measured by running `salam llvm` over all 802 files in `tests/en`:
 | baseline        | 512 | 162          | 127                  |
 | after this work | 675 | **0**        | 127                  |
 
-The 2 remaining are `tests/en/games/pacman/src/{ui,game}.salam`, which are
-_library modules_ of a web app - `ui.salam` has no `main` at all. Compiling
-them standalone fails identically on the C backend ("no entry point"), and
+The 2 remaining were `tests/en/games/pacman/src/{ui,game}.salam` (since
+replaced by the packages in that folder), which were _library modules_ of a web
+app - `ui.salam` had no `main` at all. Compiling
+them standalone failed identically on the C backend ("no entry point"), and
 the real entry point (`index.salam`) builds fine via `salam build --platform=web`. So they are
 not a backend gap: **the LLVM backend now compiles everything the C backend
 compiles.**

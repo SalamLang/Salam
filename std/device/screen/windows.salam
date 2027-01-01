@@ -73,6 +73,28 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret GetSystemMetrics(78) > 0 and GetSystemMetrics(79) > 0
     end
 
+    func _read_bits(dc: void*, bitmap: void*, width: int, height: int, pixels: void*): bool:
+        info := mem.AllocateZeroed(44 as u64)
+        head := info as i32*
+        head[0] = 40 as i32
+        head[1] = width
+        head[2] = -height
+        head[3] = (1 + (32 << 16)) as i32
+        good := GetDIBits(dc, bitmap, 0 as u32, height as u32, pixels, info, 0 as u32) == height
+        if good:
+            px := pixels as u8*
+            repeat width * height in i:
+                o := i * 4
+                blue := px[o]
+                px[o] = px[o + 2]
+                px[o + 2] = blue
+                px[o + 3] = 255 as u8
+            end
+        end
+        mem.Free(info)
+        ret good
+    end
+
     func _read_screen(ok &: bool): image.Image:
         left := GetSystemMetrics(76)
         top := GetSystemMetrics(77)
@@ -89,24 +111,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             before := SelectObject(canvas, bitmap)
             copied := BitBlt(canvas, 0, 0, width, height, screen, left, top, 0x40CC0020 as u32) != 0
             SelectObject(canvas, before)
-            info := mem.AllocateZeroed(44 as u64)
-            head := info as i32*
-            head[0] = 40 as i32
-            head[1] = width
-            head[2] = -height
-            head[3] = (1 + (32 << 16)) as i32
-            if copied and GetDIBits(screen, bitmap, 0 as u32, height as u32, out.pixels, info, 0 as u32) == height:
-                px := out.pixels as u8*
-                repeat width * height in i:
-                    o := i * 4
-                    blue := px[o]
-                    px[o] = px[o + 2]
-                    px[o + 2] = blue
-                    px[o + 3] = 255 as u8
-                end
-                ok = true
-            end
-            mem.Free(info)
+            ok = copied and _read_bits(screen, bitmap, width, height, out.pixels)
         end
         if bitmap != null:
             DeleteObject(bitmap)
@@ -122,6 +127,122 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ok = false
         previous := _dpi_context(-4 as i64 as void*)
         out := _read_screen(ok)
+        if previous != null:
+            _restored := _dpi_context(previous)
+        end
+        _error = ok ? "" : "NotReadableError"
+        ret out
+    end
+
+    func _user(name: str): void*:
+        module := LoadLibraryA("user32.dll")
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _window_is(name: str, window: void*): bool:
+        f := _user(name) as extern stdcall func (void*) i32
+        ret f(window) != (0 as i32)
+    end
+
+    func _window_rect(window: void*, rect: i32*): bool:
+        f := _user("GetWindowRect") as extern stdcall func (void*, void*) i32
+        ret f(window, rect as void*) != (0 as i32)
+    end
+
+    func _frame_rect(window: void*, rect: i32*): bool:
+        module := LoadLibraryA("dwmapi.dll")
+        proc := module == null ? null : GetProcAddress(module, "DwmGetWindowAttribute")
+        if proc == null:
+            ret false
+        end
+        f := proc as extern stdcall func (void*, u32, void*, u32) i32
+        ret f(window, 9 as u32, rect as void*, 16 as u32) == (0 as i32)
+    end
+
+    func _print_window(window: void*, width: int, height: int, ok &: bool): image.Image:
+        screen := GetDC(null)
+        canvas := CreateCompatibleDC(screen)
+        bitmap := CreateCompatibleBitmap(screen, width, height)
+        out := image.New(width, height)
+        if canvas != null and bitmap != null and out.pixels != null:
+            before := SelectObject(canvas, bitmap)
+            paint := _user("PrintWindow") as extern stdcall func (void*, void*, u32) i32
+            painted := paint(window, canvas, 2 as u32) != (0 as i32)
+            SelectObject(canvas, before)
+            ok = painted and _read_bits(screen, bitmap, width, height, out.pixels)
+        end
+        if bitmap != null:
+            DeleteObject(bitmap)
+        end
+        if canvas != null:
+            DeleteDC(canvas)
+        end
+        ReleaseDC(null, screen)
+        ret out
+    end
+
+    func _trimmed(whole: image.Image, left: int, top: int, width: int, height: int): image.Image:
+        out := image.New(width, height)
+        if out.pixels != null:
+            from := whole.pixels as u8*
+            into := out.pixels as u8*
+            repeat height in row:
+                start := ((top + row) * whole.width + left) * 4
+                repeat width * 4 in i:
+                    into[row * width * 4 + i] = from[start + i]
+                end
+            end
+        end
+        ret out
+    end
+
+    func _same_rect(a: i32*, b: i32*): bool:
+        ret a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+    end
+
+    func _read_window(window: void*, ok &: bool): image.Image:
+        outer := mem.AllocateZeroed(16 as u64) as i32*
+        inner := mem.AllocateZeroed(16 as u64) as i32*
+        after := mem.AllocateZeroed(16 as u64) as i32*
+        mut out := image.New(0, 0)
+        if _window_rect(window, outer) and outer[2] > outer[0] and outer[3] > outer[1]:
+            width := outer[2] - outer[0]
+            height := outer[3] - outer[1]
+            mut whole := _print_window(window, width, height, ok)
+            left := _frame_rect(window, inner) ? inner[0] - outer[0] : 0
+            ok = ok and _window_rect(window, after) and _same_rect(outer, after)
+            top := left >= 0 and inner[2] > inner[0] ? inner[1] - outer[1] : 0
+            wide := inner[2] - inner[0]
+            high := inner[3] - inner[1]
+            if ok and left >= 0 and top >= 0 and wide > 0 and high > 0 and left + wide <= width and
+                top + high <= height and (wide < width or high < height):
+                out = _trimmed(whole, left, top, wide, high)
+                ok = out.pixels != null
+                image.Free(whole)
+            else:
+                out = whole
+            end
+        end
+        mem.Free(after as void*)
+        mem.Free(inner as void*)
+        mem.Free(outer as void*)
+        ret out
+    end
+
+    func _os_capture_window(id: i64, ok &: bool): image.Image:
+        ok = false
+        window := id as void*
+        if id == (0 as i64) or not _window_is("IsWindow", window):
+            _error = "NotFoundError"
+            ret image.New(0, 0)
+        end
+        if not _window_is("IsWindowVisible", window) or _window_is("IsIconic", window) or
+            _window_is("IsHungAppWindow", window):
+            _error = "NotReadableError"
+            ret image.New(0, 0)
+        end
+        previous := _dpi_context(-4 as i64 as void*)
+        out := _read_window(window, ok)
         if previous != null:
             _restored := _dpi_context(previous)
         end

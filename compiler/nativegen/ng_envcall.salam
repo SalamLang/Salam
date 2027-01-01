@@ -1,0 +1,103 @@
+package nativegen
+
+import str
+
+const ENVCALL_ROUNDS := 3
+
+func env_global_fn(g &: Ng, sy: int): int:
+    mut hit := -1
+    if sy < 0 or g.sy_sec[sy] < 0 or g.sy_sec[sy] == SEC_BSS or not str.EndsWith(tab_str(g.syms, sy), ".env"):
+        ret -1
+    end
+    repeat g.r_sec.Len() in k:
+        if g.r_sec[k] == g.sy_sec[sy] and g.r_off[k] == g.sy_off[sy] and g.r_add[k] == (0 as i64):
+            hit = g.r_sym[k]
+        end
+    end
+    ret hit >= 0 and g.sy_kind[hit] == SY_FUNC ? hit : -1
+end
+
+func env_slot_fn(g &: Ng, ix &: UseIdx, p: int, call: int, fs &: int): bool:
+    mut e := p < ix.uh.Len() ? ix.uh[p] : -1
+    until e >= 0:
+        i := ix.ui[e]
+        e = ix.un[e]
+        if g.i_op[i] == OP_ADDR and g.i_a[i] == p and g.i_b[i] < 0 and g.i_d[i] == (0 as i64):
+            if g.i_res[i] >= 0 and not env_slot_fn(g, ix, g.i_res[i], call, fs): ret false end
+        else g.i_op[i] == OP_STORE and g.i_b[i] == p:
+            v := g.i_a[i]
+            if g.v_kind[v] != VK_GLB or g.v_i[v] != (0 as i64) or g.sy_kind[g.v_def[v]] != SY_FUNC or
+                (fs >= 0 and fs != g.v_def[v]) or not dominates(g, g.i_blk[i], g.i_blk[call]):
+                ret false
+            end
+            fs = g.v_def[v]
+        end
+    end
+    ret true
+end
+
+func env_call_load(g &: Ng, i: int): int:
+    fv := g.i_a[i]
+    if (g.i_f[i] & (IF_CCC | IF_STDCALL | IF_VARARG)) != 0 or g.i_pcount[i] < 1 or g.v_kind[fv] != VK_INS:
+        ret -1
+    end
+    d := g.v_def[fv]
+    if g.i_op[d] != OP_LOAD or g.i_a[d] != g.pool[g.i_ps[i]] or
+        (g.i_f[d] & (IF_VOLATILE | IF_ATOMIC)) != 0:
+        ret -1
+    end
+    ret d
+end
+
+func known_env_calls(g &: Ng): bool:
+    if g.off_envcall: ret false end
+    mut calls := Vector {} as Vector<int>
+    each b in g.b_rpo:
+        mut i := g.b_first[b]
+        until i >= 0:
+            if g.i_op[i] == OP_CALL and env_call_load(g, i) >= 0: calls.Push(i) end
+            i = g.i_next[i]
+        end
+    end
+    mut changed := false
+    if calls.Len() > 0:
+        mut ix := UseIdx {}
+        use_index(g, ix)
+        build_dom(g)
+        each c in calls:
+            p := g.pool[g.i_ps[c]]
+            mut fs := -1
+            if g.v_kind[p] == VK_GLB:
+                if g.v_i[p] == (0 as i64): fs = env_global_fn(g, g.v_def[p]) end
+            else g.v_kind[p] == VK_INS and not env_slot_fn(g, ix, p, c, fs):
+                fs = -1
+            end
+            if fs >= 0:
+                nf := new_val(g, VK_GLB, T_PTR, 0 as i64)
+                g.v_def[nf] = fs
+                g.sy_used[fs] = true
+                g.i_a[c] = nf
+                changed = true
+            end
+        end
+        ix.uh.Free()
+        ix.ui.Free()
+        ix.un.Free()
+    end
+    calls.Free()
+    ret changed
+end
+
+func inline_round(g &: Ng): bool:
+    if g.off_inline or not inline_calls(g): ret false end
+    ensure_terms(g)
+    build_cfg(g)
+    remap_all(g)
+    simplify_phis(g)
+    if not g.off_sroa:
+        _s := sroa(g)
+    end
+    mem2reg(g)
+    simplify_phis(g)
+    ret true
+end

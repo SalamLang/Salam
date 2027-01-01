@@ -193,8 +193,8 @@ happens inside a function that only passes the container on. If every one of
 them only reads the argument, a by-value container is not moved by the call.
 Only growth and this read-only case use the join. What the compiler frees by
 itself does not: a string passed to a `dyn` method is still treated as kept.
-Types converted to `dyn` after a package was analyzed are not seen inside that
-package, so a growth there can be missed.
+The check runs once, after every file and package of the program is loaded, so
+it does not matter in which file the conversion is.
 
 A local callback has one known callee: a name bound once, without `mut`, to a
 lambda, and only ever called in the same function. Its calls use what the

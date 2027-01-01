@@ -239,8 +239,9 @@ absolute deadline to `FUTEX_WAIT_BITSET`.
 
 The `atexit` list has a lock of its own. The allocator, the stream list and each `FILE` take their locks only once a
 second thread has been started, so single-threaded programs pay a load and
-a branch. Before that, `malloc` of up to 1 KB takes the first block of its
-size class without calling the general allocator. `fork` holds the allocator lock across the `clone` and clears
+a branch. Before that, `malloc` and `calloc` of up to 1 KB take the first free
+block of their size class, and `free` puts it back, without calling the general
+allocator. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.
 
 Thread-specific data has 128 keys (`PTHREAD_KEYS_MAX` in musl is 128 too;
@@ -384,6 +385,12 @@ development build of a program does not pay for checks inside `strlen`.
   more `rep stosq`. Unlike `rep movsb`, these are fast on every x86_64 CPU,
   also where the hypervisor hides the `ERMS` flag, and also when source and
   destination overlap by a few bytes, as in `memmove` for `Vector.RemoveAt`.
+- A block of up to 1 KB has no header: a 16 byte block takes 16 bytes. Arenas
+  are 4 MiB, aligned to 4 MiB and cut into 64 KiB spans, each for one size
+  class, and the first 64 bytes of an arena hold the class of every span, so
+  `free` finds the class from the address. Blocks up to 256 KiB keep a 16 byte
+  header. Bigger ones have a mapping of their own and start 16 bytes into a
+  page, an offset the allocator never gives to any other block.
 - `calloc` does not clear memory that comes fresh from `mmap`, which is
   already zero.
 - `realloc` of a block bigger than 256 KiB moves its pages with `mremap`

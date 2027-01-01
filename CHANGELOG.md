@@ -21,6 +21,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `page.width`, `page.height`, `page.dark` and the other facts of the window (`صفحه.عرض`, ...) are values everywhere in a page or component, not only in an `if`: in text, attributes, component parameters and handlers. What shows them is drawn again on resize. The same on the web and in native apps.
 - Opening is state too, both ways: `open = asking` (`باز`) on a `dialog`, `alert dialog`, `sheet`, `drawer` or `details` opens and closes it, and the variable follows when the visitor closes it. Breaking: on the web a `dialog` whose `open` is a variable or a condition is now a modal, as it already was in native apps; a fixed `open = true` is unchanged.
 - Fixed: `bind`, `focused` and the other state attributes inside a component now accept one of its parameters on the web; the build used to stop with E013.
+- Fixed: on the web an `each` or `if` written directly in the page works with a list that never changes, so a fixed list can be filtered by what the visitor types. The build stopped with E133; native builds already worked.
 - `bind` and the state attributes work on an element of a vector inside `each` on the web, as in `bind = names[i]`; the build stopped with an unknown identifier.
 - A text field in a native app keeps its selection when it loses the focus, as in a browser.
 - `focus in` and `focus out` also run in browsers that do not know them as attributes.

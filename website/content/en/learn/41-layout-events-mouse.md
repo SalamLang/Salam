@@ -41,7 +41,7 @@ The second example keeps its state in a variable, `lit`. The click flips it, and
 
 {{example.web-mouse-buttons}}
 
-The example reads the button number with `e.button`. The log holds the last seven events, and `white space = "keep"` keeps each `\n` in the text into a new line. `selectable = false` stops a double click from selecting the words of the box.
+The example reads the button number with `e.button`. The log holds the last seven events, and `white space = "keep"` keeps each `\n` in the text into a new line. `selectable = false` stops a double-click from selecting the words of the box.
 
 That is enough to build your own menu. On `context menu` the handler prevents the default, notes where the pointer is and sets `menu_open`. The menu is a box with `visible = menu_open`. Any click on the area closes it again, and each item closes it as well.
 
@@ -64,7 +64,7 @@ The next example draws. The state is a variable that says whether the button is 
 
 {{example.web-mouse-draw}}
 
-This draws dots, so a fast stroke leaves gaps. For a smooth line use a canvas, and see [web.canvas](/std/web/canvas/). The pattern of down, move and up is the same for dragging an element by hand, and the next lessons build on it.
+This draws dots, so a fast stroke leaves gaps. For a smooth line use a `canvas` with `draw`, and see [gui.ui](/std/gui/ui/). The pattern of down, move and up is the same for dragging an element by hand, and the next lessons build on it.
 
 ## Enter and leave, over and out {#enter}
 

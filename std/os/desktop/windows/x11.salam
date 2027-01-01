@@ -33,6 +33,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         pub display: void* = null
         pub root: usize = 0
         pub screen: int = 0
+        pub previous: void* = null
     end
 
     struct _Frame:
@@ -191,6 +192,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _close_display(x: _X):
         _sync(x)
+        handler := _x("XSetErrorHandler") as extern func (void*) void*
+        _ours := handler(x.previous)
         close := _x("XCloseDisplay") as extern func (void*) int
         _r := close(x.display)
     end
@@ -220,11 +223,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         handler := _x(
             "XSetErrorHandler"
         ) as extern func (void*) void*
-        _previous := handler(&_on_error)
+        previous := handler(&_on_error)
         screen_of := _x("XDefaultScreen") as extern func (void*) int
         root_of := _x("XRootWindow") as extern func (void*, int) usize
         screen := screen_of(display)
-        x = _X { display = display, root = root_of(display, screen), screen = screen }
+        x = _X {
+            display = display,
+            root = root_of(display, screen),
+            screen = screen,
+            previous = previous
+        }
         if _number(
             x, x.root, "_NET_SUPPORTING_WM_CHECK", 0 as i64
         ) == (0 as i64) or not _supports(x, "_NET_CLIENT_LIST"):
@@ -253,6 +261,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret _has_state(
             x, window, "_NET_WM_STATE_MAXIMIZED_VERT"
         ) and _has_state(x, window, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    end
+
+    func _partly_maximized(x: _X, window: usize): bool:
+        ret _has_state(
+            x, window, "_NET_WM_STATE_MAXIMIZED_VERT"
+        ) or _has_state(x, window, "_NET_WM_STATE_MAXIMIZED_HORZ")
     end
 
     func _listed(x: _X, window: usize): bool:
@@ -442,8 +456,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         repeat _SETTLE_STEPS:
             if _has_state(
                 x, window, "_NET_WM_STATE_HIDDEN"
-            ) == minimized and (any_size or _maximized(x, window) == maximized):
-                ret true
+            ) == minimized:
+                if any_size:
+                    ret true
+                end
+                if maximized and _maximized(x, window):
+                    ret true
+                end
+                if not maximized and not _partly_maximized(x, window):
+                    ret true
+                end
             end
             time.Sleep(_STEP_MS)
         end
@@ -533,9 +555,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if _has_state(x, window, "_NET_WM_STATE_HIDDEN"):
             _shown := _activate(x, window)
         end
-        if _maximized(x, window):
+        if _partly_maximized(x, window):
             _set_maximized(x, window, false)
-            _ready := _wait_state(x, window, false, false, false)
+            if not _wait_state(x, window, false, false, false):
+                ret _finish(x, false)
+            end
             time.Sleep(_SETTLE_STEPS)
         end
         frame := _frame(x, window)

@@ -4,7 +4,11 @@
   // is copied. The next build of that kind starts from the copy.
   const LIMIT = 536870912;
   const COPY_LIMIT = 201326592;
-  const KINDS = { salam_web_build_layout: "page", salam_web_run_app: "app" };
+  const KINDS = {
+    salam_web_build_layout: "page",
+    salam_web_run_app: "app",
+    salam_web_prepare: "app",
+  };
   const wrap = Module.cwrap;
   const copies = {};
   const refused = new Set();
@@ -16,6 +20,8 @@
     const used = _sbrk(0) >>> 0;
     HEAPU8.set(copy);
     if (used > copy.length) HEAPU8.fill(0, copy.length, used);
+    // This buffer was in the memory that is gone now.
+    _emscripten_run_script_string.buffer = 0;
   }
 
   function recycle() {

@@ -51,6 +51,7 @@
         const args = ["string", "string"];
         compile.app = Module.cwrap("salam_web_run_app", "string", args);
         compile.layout = Module.cwrap("salam_web_build_layout", "string", args);
+        compile.prepare = Module.cwrap("salam_web_prepare", "number", args);
         compile.stdin = Module.cwrap("salam_web_set_stdin", "string", args);
         self.postMessage({ type: "ready" });
       }, 0);
@@ -58,12 +59,12 @@
     onAbort: () => self.postMessage({ type: "crash" }),
   };
 
-  function build({ src, lang, mode, stdin, files }) {
+  function build({ src, lang, mode, stdin, files, prime }) {
     if (mode === "app") {
       compile.stdin(stdin || "", "\n");
       sync(files);
     }
-    return compile[mode](src, lang);
+    return compile[mode === "app" && prime ? "prepare" : mode](src, lang);
   }
 
   function loadStd() {

@@ -248,6 +248,44 @@ global.Module.onRuntimeInitialized = () => {
       "new input reaches a program with std loaded ahead",
       run(echo, "en").trim() === "got second",
     );
+    let typed = [];
+    let asked = 0;
+    globalThis.salamReadLine = () => {
+      asked++;
+      return typed.length ? "+" + typed.shift() : "";
+    };
+    stdin("", "\n");
+    const talk =
+      'func main:\n    a := input ""\n    b := input ""\n    println a + "," + b\nend\n';
+    for (const pair of [
+      ["Sara", "7"],
+      ["علی", "40"],
+      ["Mina", "a line that is longer than every line before it"],
+    ]) {
+      typed = [...pair];
+      const out = run(talk, "en");
+      check("typed lines reach each run", out.includes(pair.join(",")), out);
+      Module.salamLoadStd();
+    }
+    asked = 0;
+    const prepare = Module.cwrap("salam_web_prepare", "number", [
+      "string",
+      "string",
+    ]);
+    check(
+      "getting ready checks a program and does not run it",
+      prepare(talk, "en") === 1 && asked === 0,
+      asked,
+    );
+    const where =
+      '@caller_line "line"\n@caller_file "file"\nfunc where(line: int = 0, file: str = ""):\n    println line, "[" + file + "]"\nend\n\nfunc main:\n    where()\nend\n';
+    const place = run(where, "en");
+    Module.salamLoadStd();
+    check(
+      "the place of a call is the same with std loaded ahead",
+      place.trim() === "8 []" && run(where, "en") === place,
+      place,
+    );
     const cards =
       'page:\n    title = "Cards"\n    design = "shadcn"\n    card:\n        card header:\n            card title: content = "Title" end\n        end\n    end\nend\n';
     const first = lay(cards, "en");

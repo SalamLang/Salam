@@ -142,7 +142,7 @@ These are the same lessons that template engines such as Go's `html/template` or
 A server-rendered page with forms is already a complete application, and for many internal tools and content sites it is the right design. When the page needs to react before a round trip, the handlers are written in Salam too. This page checks the note before the form is sent, using a helper function that lives in the same file:
 
 ```salam
-import dom
+import gui.ui
 
 func title_problem(title: str): str:
     if title.Len() == 0:
@@ -154,28 +154,25 @@ func title_problem(title: str): str:
     ret ""
 end
 
-func check(e: i64):
-    problem := title_problem(dom.GetValue(dom.ById("text")))
-    dom.SetText(dom.ById("hint"), problem)
-    if problem != "":
-        dom.PreventDefault(e)
-    end
-end
-
 page:
     title = "Notes"
+    text := ""
+    hint := ""
     form:
         method = "post"
         action = "/notes"
-        submit = check
-        input: id = "text" name = "text" end
+        submit = (e: ui.Event):
+            hint = title_problem(text)
+            if hint != "": e.Prevent() end
+        end
+        input: name = "text" bind = text end
         button: type = "submit" content = "Add" end
     end
-    paragraph: id = "hint" color = "#b91c1c" end
+    paragraph: color = "#b91c1c" content = hint end
 end
 ```
 
-`salam build notes.salam --platform=web` compiles `check` and `title_problem` with Salam's JavaScript backend into the page's script. The check in the browser is a convenience for the visitor; the server still validates, because anything that runs in the browser can be changed by the person using it. The lesson on [state, the DOM and timers](/learn/layout/events/dom/) ends with the same warning.
+`salam build notes.salam --platform=web` compiles the handler and `title_problem` with Salam's JavaScript backend into the page's script. The check in the browser is a convenience for the visitor; the server still validates, because anything that runs in the browser can be changed by the person using it. The lesson on [state, timers and saved data](/learn/layout/events/dom/) ends with the same warning.
 
 Beyond single handlers there are three tools for the client-side:
 
@@ -191,8 +188,7 @@ The real promise of one language is writing a rule once. In Salam, a helper file
 notes/
   rules/rules.salam     # package rules: TitleProblem and friends
   main.salam            # the server: include rules "rules/rules.salam"
-  client.salam          # browser code: include rules "rules/rules.salam"
-  index.salam           # page: ... script: src = "client.salam" end
+  index.salam           # the page: include rules "rules/rules.salam"
 ```
 
 The shared file is plain Salam:
@@ -211,14 +207,14 @@ pub func TitleProblem(title: str): str:
 end
 ```
 
-The server includes it with `include rules "rules/rules.salam"` and calls `rules.TitleProblem` in its handler; `client.salam` does the same and wires the function to the form with `dom.OnEventE`. Then:
+The server includes it with `include rules "rules/rules.salam"` and calls `rules.TitleProblem` in its handler; the page does the same in the `submit` handler of its form. Then:
 
 ```bash
 salam build main.salam --output=notes-server
 salam build index.salam --platform=web --output=public/index.html
 ```
 
-When we tried this layout, both builds compiled the same function: the server binary natively, the browser copy into the page's script. One caveat from that test: a helper pulled into a plain `page:` file with `include` was not carried into its generated script, so put browser code that uses shared packages in a separate `script: src` program built by `salam build --platform=web`, as above.
+When we tried this layout, both builds compiled the same function: the server binary natively, the browser copy into the page's script.
 
 Sharing also has a subtle benefit in Salam. Both the native build and the JavaScript build count a string's length in UTF-8 bytes, so a length rule gives the same answer on both sides. That is not true of every "isomorphic" setup; JavaScript itself counts UTF-16 code units.
 
@@ -236,8 +232,8 @@ And because the whole stack is one language, the same programs can be type-check
 
 An honest comparison with a JavaScript or TypeScript full stack has to list what Salam does not have yet:
 
-- **No client-side data fetching helper.** The `dom` package wraps the DOM, timers and storage but not `fetch`. Rich single-page applications that load JSON in the background are not the natural shape of a Salam app today; server-rendered pages with forms are.
-- **No component ecosystem** like npm's. You write your components, or bridge to existing JavaScript through untyped `dom.Call` functions.
+- **No data layer in the browser.** [web.browser](/std/web/browser/) sends requests and reads the answers, but keeping answers, asking again when they are old and merging them with the page is your own code. Server-rendered pages with forms need none of it and are the natural shape of a Salam app today.
+- **No component ecosystem** like npm's. You write your components yourself.
 - **A young toolchain.** The page language, the JavaScript backend and the native UI runtime change between releases. Some language features behave differently on the JavaScript backend; strings counting bytes is one of them.
 - **Small community and few production deployments.** Answers to unusual problems are less likely to exist already.
 

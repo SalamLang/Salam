@@ -94,6 +94,28 @@ if (process.env.SPEECH_OFF_ONLY) {
   const off = await transcribe(offSession, clip());
   check("the route answers cleanly when off", off.status === 503 && off.json?.error === "speech_off", off.text);
   check("signed out still gets 401 when off", (await transcribe(undefined, clip())).status === 401);
+  const offKey = (await api("POST", "/keys", offSession, { name: "off" })).json.secret;
+  const offForm = new FormData();
+  offForm.append("file", new Blob([clip()]), "voice.ogg");
+  const offApi = await fetch(`${API}/audio/transcriptions`, { method: "POST", headers: { Authorization: `Bearer ${offKey}` }, body: offForm });
+  const offApiJson = await offApi.json();
+  check("the key route says 503 when speech is off", offApi.status === 503 && offApiJson.error?.code === "speech_unavailable", offApiJson);
+  console.log(`\n${passed} passed, ${failures.length} failed`);
+  process.exit(failures.length ? 1 : 0);
+}
+
+if (process.env.NO_IMAGE_ONLY) {
+  console.log("a model without image support");
+  const blind = await account("blind@test.ir", "Blind");
+  const blindKey = (await api("POST", "/keys", blind, { name: "blind" })).json.secret;
+  const url = `data:image/png;base64,${Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(64, 1)]).toString("base64")}`;
+  const r = await chat(blindKey, { model: "salam", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }] });
+  const j = await r.json();
+  check("an image is refused when the model takes none", r.status === 400 && j.error?.message.includes("does not accept images"), j);
+  const t = await chat(blindKey, { model: "salam", messages: [{ role: "user", content: "text still works" }] });
+  check("text still works on that model", t.status === 200, await t.text());
+  const h = await chat(blindKey, { model: "salam", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }, { role: "assistant", content: "x" }, { role: "user", content: "carry on" }] });
+  check("an earlier image does not block that model", h.status === 200, await h.text());
   console.log(`\n${passed} passed, ${failures.length} failed`);
   process.exit(failures.length ? 1 : 0);
 }
@@ -856,6 +878,72 @@ const off = await memChat("what do you remember");
 check("with memory off nothing is recalled", off.answer.body === "Memory: false chats=0", off.answer);
 check("clearing memory removes every summary", (await api("DELETE", "/memory", memSession)).res.status === 200 && (await api("GET", "/memory", memSession)).json.chats.length === 0);
 
+console.log("speech to text with an API key");
+{
+  const SPEECH = (process.env.SPEECH_CONTROL ?? "http://127.0.0.1:18088").replace(/\/$/, "");
+  const SPEECH_HOURLY = Number(process.env.SPEECH_HOURLY ?? 8);
+  const SPEECH_MAX_BYTES = Number(process.env.SPEECH_MAX_BYTES ?? 1048576);
+  const speechMode = async (mode) => (await fetch(`${SPEECH}/mode?mode=${mode}`)).json();
+  await speechMode("ok");
+  const owner = await account("voice-key@test.ir", "Voice Key");
+  const secret = (await api("POST", "/keys", owner, { name: "voice-bot" })).json.secret;
+  const ogg = (n = 4096) => Buffer.concat([Buffer.from("OggS"), Buffer.alloc(32), crypto.randomBytes(n)]);
+  const send = async (data, fields = {}, { token = secret, path = "/audio/transcriptions" } = {}) => {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) form.append(k, v);
+    if (data) form.append("file", new Blob([data], { type: "audio/ogg" }), "voice.ogg");
+    const res = await fetch(API + path, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {}, body: form });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, json, text, res };
+  };
+  const recording = ogg();
+  const said = await send(recording, { model: "salam", language: "fa" });
+  check("a key turns a recording into text", said.status === 200 && typeof said.json?.text === "string" && said.json.text.length > 0 && Object.keys(said.json).join() === "text", said.text);
+  const seen = (await (await fetch(`${SPEECH}/mode`)).json()).last;
+  check("the recording reaches the service byte for byte", seen.sha === crypto.createHash("sha256").update(recording).digest("hex") && seen.size === recording.length && seen.language === "fa", seen);
+  check("any origin may call the route", said.res.headers.get("access-control-allow-origin") === "*");
+  const english = await send(ogg(), { language: "en" });
+  check("the language field is passed on", english.status === 200 && english.json.text.startsWith("hello"), english.text);
+  const unsaid = await send(ogg(), { response_format: "text" });
+  check("response_format text and a missing language work", unsaid.status === 200 && unsaid.res.headers.get("content-type").startsWith("text/plain") && unsaid.text.trim().length > 0, unsaid.text);
+  const prefixed = await send(ogg(), {}, { path: "/v1/audio/transcriptions" });
+  check("the /v1 path is served too", prefixed.status === 200, prefixed.text);
+
+  const bad = async (name, r, status, code) => check(name, r.status === status && r.json?.error?.code === code && typeof r.json.error.message === "string" && typeof r.json.error.type === "string" && !r.text.includes("SecretModelName"), r.text);
+  await bad("a wrong key is 401", await send(ogg(), {}, { token: "sk-salam-wrong" }), 401, "invalid_api_key");
+  await bad("no key is 401", await send(ogg(), {}, { token: "" }), 401, "invalid_api_key");
+  await bad("a session token is not an API key", await send(ogg(), {}, { token: owner }), 401, "invalid_api_key");
+  await bad("another language is 400", await send(ogg(), { language: "de" }), 400, "unsupported_language");
+  await bad("another response format is 400", await send(ogg(), { response_format: "srt" }), 400, "unsupported_response_format");
+  await bad("a missing file is 400", await send(null, { language: "fa" }), 400, "missing_file");
+  await bad("a file that is not audio is 400", await send(Buffer.from("just some text, not audio"), {}), 400, "invalid_audio");
+  await bad("a large file is 413", await send(ogg(SPEECH_MAX_BYTES), {}), 413, "audio_too_large");
+  await bad("a very large body is 413", await send(ogg(SPEECH_MAX_BYTES * 2), {}), 413, "audio_too_large");
+  await speechMode("busy");
+  await bad("a busy service is 503", await send(ogg(), {}), 503, "speech_busy");
+  await speechMode("too_long");
+  await bad("a long recording is 413", await send(ogg(), {}), 413, "audio_too_long");
+  await speechMode("ok");
+
+  let used = 5;
+  const fromWeb = await transcribe(owner, clip());
+  check("the web app uses the same hourly allowance", fromWeb.status === 200, fromWeb.text);
+  used += 1;
+  while (used < SPEECH_HOURLY) {
+    await send(ogg(), {});
+    used += 1;
+  }
+  await bad("the hourly limit is 429", await send(ogg(), {}), 429, "rate_limit_exceeded");
+  const webOver = await transcribe(owner, clip());
+  check("and the web app is over it too", webOver.status === 429 && webOver.json?.error === "speech_limit", webOver.text);
+  const logged = (await api("GET", "/keys/requests", owner)).json.requests;
+  check("no transcript is written to the request log", Array.isArray(logged) && logged.length === 0, logged);
+}
+
 console.log("voice input");
 {
   const SPEECH = (process.env.SPEECH_CONTROL ?? "http://127.0.0.1:18088").replace(/\/$/, "");
@@ -986,6 +1074,205 @@ console.log("voice input");
     const leftovers = walk(process.env.UPLOAD_DIR).filter((f) => fs.statSync(f).mtimeMs > hangAt - 60000 && /webm|ogg|mp4|audio/.test(f));
     check("voice input stores no audio", leftovers.length === 0, leftovers);
   }
+}
+
+console.log("images through the API");
+{
+const seesSession = await account("sees@test.ir", "Sees");
+await api("POST", "/admin/subscriptions", session, { email: "sees@test.ir", plan: "unlimited", note: "image test" });
+const seesMade = (await api("POST", "/keys", seesSession, { name: "eyes" })).json;
+const seesKey = seesMade.secret;
+const pixel = (extra = 64, fill = 3) => Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(extra, fill)]).toString("base64");
+const jpeg = Buffer.concat([Buffer.from([255, 216, 255, 224]), Buffer.alloc(64, 5)]).toString("base64");
+const dataUrl = (data, mime = "image/png") => `data:${mime};base64,${data}`;
+const picPart = (url) => ({ type: "image_url", image_url: { url } });
+const say = (text) => ({ type: "text", text });
+const see = async (content, extra = {}) => {
+  const res = await chat(seesKey, { model: "salam", messages: [{ role: "user", content }], ...extra });
+  const json = await res.json();
+  return { status: res.status, json, text: json.choices?.[0]?.message?.content ?? "", error: json.error };
+};
+const one = await see([say("What is written in this image?"), picPart(dataUrl(pixel()))]);
+check("an image in a message reaches the model", one.status === 200 && one.text === "Saw images [image-1.png image/png] and text []", one.json);
+const seenLog = (await api("GET", "/keys/requests", seesSession)).json.requests[0];
+check("the request log keeps a marker and not the image", seenLog.prompt.includes("What is written in this image?\n[attached image-1.png]") && !seenLog.prompt.includes("iVBOR"), seenLog.prompt.slice(-200));
+const alone = await see([picPart(dataUrl(jpeg, "image/jpeg"))]);
+check("a message with only an image is accepted", alone.status === 200 && alone.text.includes("image-1.jpg image/jpeg"), alone.json);
+const bare = await see([{ type: "image_url", image_url: dataUrl(pixel()) }]);
+check("image_url given as a plain string works too", bare.status === 200 && bare.text.includes("image-1.png image/png"), bare.json);
+const history = await (await chat(seesKey, { model: "salam", messages: [
+  { role: "user", content: [say("Remember this one"), picPart(dataUrl(pixel()))] },
+  { role: "assistant", content: "Noted." },
+  { role: "user", content: [say("and this one"), picPart(dataUrl(jpeg, "image/jpeg"))] },
+  { role: "assistant", content: "Noted too." },
+  { role: "user", content: "What was in the first image?" },
+] })).json();
+check("images from earlier turns are sent with the conversation", history.choices?.[0]?.message?.content === "Saw images [image-1.png image/png, image-2.jpg image/jpeg] and text []", history);
+const streamedImage = sse(await (await chat(seesKey, { model: "salam", stream: true, messages: [{ role: "user", content: [say("look"), picPart(dataUrl(pixel()))] }] })).text());
+check("a streamed request carries the image", streamedImage.ended && streamedImage.text.includes("image-1.png image/png"), streamedImage.events.slice(-3));
+const withTool = await see([say("look"), picPart(dataUrl(pixel()))], { tools: [{ type: "function", function: { name: "run_commands", parameters: { type: "object", properties: {} } } }] });
+check("a request with tools carries the image", withTool.status === 200 && withTool.text.includes("image-1.png image/png"), withTool.json);
+const retried = await see([say("rate limited, please"), picPart(dataUrl(pixel()))]);
+check("a retry on another model keeps the image", retried.status === 200 && retried.text.includes("image-1.png image/png"), retried.json);
+const efforted = await see([say("look"), picPart(dataUrl(pixel()))], { reasoning_effort: "high" });
+check("an effort level keeps the image", efforted.status === 200 && efforted.text.includes("image-1.png image/png"), efforted.json);
+
+const anthImage = (data, mime = "image/png") => ({ type: "image", source: { type: "base64", media_type: mime, data } });
+const see2 = async (messagesList, path = "/v1/messages") => {
+  const res = await messages(seesKey, { model: "salam", max_tokens: 100, messages: messagesList }, { path });
+  const json = await res.json();
+  return { status: res.status, json, text: json.content?.find((b) => b.type === "text")?.text ?? "", error: json.error };
+};
+const mOne = await see2([{ role: "user", content: [say("What is this?"), anthImage(pixel())] }]);
+check("messages format: an image block reaches the model", mOne.status === 200 && mOne.text === "Saw images [image-1.png image/png] and text []", mOne.json);
+const mTool = await see2([
+  { role: "user", content: "take a screenshot" },
+  { role: "assistant", content: [{ type: "thinking", thinking: "x", signature: "y" }, { type: "tool_use", id: "toolu_1", name: "screenshot", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [say("the screen"), anthImage(pixel()), { type: "tool_reference", tool_name: "x" }] }] },
+]);
+check("messages format: an image in a tool result reaches the model", mTool.status === 200 && mTool.text.includes("image-1.png image/png"), mTool.json);
+const mHistory = await see2([
+  { role: "user", content: [anthImage(jpeg, "image/jpeg")] },
+  { role: "assistant", content: "Noted." },
+  { role: "user", content: "What was that?" },
+]);
+check("messages format: an image in an earlier turn is kept", mHistory.status === 200 && mHistory.text.includes("image-1.jpg image/jpeg"), mHistory.json);
+const mCount = await see2([{ role: "user", content: [say("hi"), anthImage(pixel(100000))] }], "/v1/messages/count_tokens");
+check("messages format: count_tokens does not count the base64", mCount.status === 200 && mCount.json.input_tokens < 100, mCount.json);
+
+const refused = async (name, content, expected) => {
+  let r = await see(content);
+  for (let i = 0; i < 20 && r.status === 429; i += 1) {
+    await new Promise((ok) => setTimeout(ok, 100));
+    r = await see(content);
+  }
+  check(`refused: ${name}`, r.status === 400 && r.error?.type === "invalid_request_error" && r.error.message.includes(expected), r.json);
+};
+await refused("a remote image URL", [say("x"), picPart("https://example.com/a.png")], "base64 data URLs");
+await refused("a data URL that is not base64", [picPart("data:image/png,abc")], "base64 data URLs");
+await refused("broken base64", [picPart(dataUrl("iVBORw0KGgo!!!!!!!!!!!!!!!!!"))], "not a valid image");
+await refused("text posing as an image", [picPart(dataUrl(Buffer.from("this is plain text, not a picture at all").toString("base64")))], "not a valid image");
+await refused("another media type", [picPart(dataUrl(pixel(), "application/pdf"))], "Only PNG, JPEG, GIF and WebP");
+await refused("an image over 5 MB", [picPart(dataUrl(pixel(5300000)))], "larger than 5 MB");
+await refused("more than 12 MB together", [picPart(dataUrl(pixel(4500000))), picPart(dataUrl(pixel(4500000))), picPart(dataUrl(pixel(4500000)))], "larger than 12 MB");
+await refused("seven images in one message", Array.from({ length: 7 }, () => picPart(dataUrl(pixel()))), "at most 6 images");
+await refused("an audio part", [say("x"), { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }], "Unsupported content part type");
+await refused("a file part", [{ type: "file", file: { file_id: "f1" } }], "Unsupported content part type");
+const turns = async (list) => {
+  const send = () => chat(seesKey, { model: "salam", messages: list });
+  let res = await send();
+  for (let i = 0; i < 20 && res.status === 429; i += 1) {
+    await res.text();
+    await new Promise((ok) => setTimeout(ok, 100));
+    res = await send();
+  }
+  const json = await res.json();
+  return { status: res.status, json, text: json.choices?.[0]?.message?.content ?? "", error: json.error };
+};
+const lastPrompt = async () => (await api("GET", "/keys/requests", seesSession)).json.requests[0].prompt;
+const times = (text, what) => text.split(what).length - 1;
+const LEFT = "[an earlier image was left out for size]";
+const UNUSABLE = "[an earlier image was left out because it cannot be used]";
+const shots = (n, data = pixel()) => Array.from({ length: n }, () => [
+  { role: "user", content: [picPart(dataUrl(data))] },
+  { role: "assistant", content: "seen" },
+]).flat();
+const many = await turns([...shots(25), { role: "user", content: "and now?" }]);
+const manyPrompt = await lastPrompt();
+check("older images beyond 20 are left out, not refused", many.status === 200 && many.text.startsWith("Saw images [image-6.png image/png, ") && many.text.includes("image-25.png") && times(many.text, "image/png") === 20, many.json);
+check("each left out image is replaced by a note, oldest first", times(manyPrompt, LEFT) === 5 && !manyPrompt.includes("[attached image-5.png]") && manyPrompt.indexOf(LEFT) < manyPrompt.indexOf("[attached image-6.png]"), manyPrompt.slice(0, 600));
+const heavy = await turns([...shots(3, pixel(4500000)), { role: "user", content: [say("new one"), picPart(dataUrl(pixel()))] }]);
+check("older images beyond 12 MB are left out", heavy.status === 200 && heavy.text === "Saw images [image-2.png image/png, image-3.png image/png, image-4.png image/png] and text []", heavy.json);
+const mixedTurn = await turns([...shots(20), { role: "user", content: [picPart(dataUrl(pixel())), picPart(dataUrl(pixel()))] }]);
+check("the newest turn's images are kept before older ones", mixedTurn.status === 200 && mixedTurn.text.includes("image-21.png") && mixedTurn.text.includes("image-22.png") && !mixedTurn.text.includes("image-2.png") && times(mixedTurn.text, "image/png") === 20, mixedTurn.json);
+const broken = await turns([
+  { role: "user", content: [picPart("https://example.com/a.png")] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [picPart(dataUrl("iVBORw0KGgo!!!!!!!!!!!!!!!!!"))] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [picPart(dataUrl(pixel(5300000)))] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: Array.from({ length: 7 }, () => picPart(dataUrl(pixel()))) },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+const brokenPrompt = await lastPrompt();
+check("unusable images in earlier turns become a note", broken.status === 200 && times(brokenPrompt, UNUSABLE) === 3 && times(broken.text, "image/png") === 7, { json: broken.json, prompt: brokenPrompt.slice(0, 600) });
+const newestTwenty = await turns([...shots(2), ...Array.from({ length: 4 }, () => ({ role: "tool", name: "shot", content: Array.from({ length: 6 }, () => picPart(dataUrl(pixel()))) }))]);
+check("refused: more than 20 images in the newest turn", newestTwenty.status === 400 && newestTwenty.error?.message?.includes("at most 20 images"), newestTwenty.json);
+const newestHeavy = await turns([...shots(1), ...Array.from({ length: 3 }, () => ({ role: "tool", name: "shot", content: [picPart(dataUrl(pixel(4500000)))] }))]);
+check("refused: more than 12 MB across the newest tool results", newestHeavy.status === 400 && newestHeavy.error?.message?.includes("larger than 12 MB"), newestHeavy.json);
+const newestBad = await turns([...shots(25), { role: "user", content: [picPart("https://example.com/a.png")] }]);
+check("refused: a bad image in the newest turn after a long history", newestBad.status === 400 && newestBad.error?.message?.includes("base64"), newestBad.json);
+const prefilled = await turns([{ role: "user", content: [picPart("https://example.com/a.png")] }, { role: "assistant", content: "Sure," }]);
+check("refused: a trailing assistant message does not hide the newest turn", prefilled.status === 400, prefilled.json);
+const mLong = await see2([
+  ...Array.from({ length: 22 }, (_, i) => [
+    { role: "assistant", content: [{ type: "tool_use", id: `toolu_${i}`, name: "screenshot", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${i}`, content: [anthImage(pixel())] }] },
+  ]).flat(),
+]);
+check("messages format: a long agent session keeps working", mLong.status === 200 && times(mLong.text, "image/png") === 20 && mLong.text.includes("image-22.png"), mLong.json);
+const mHistoryBad = await see2([
+  { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+check("messages format: a URL source in an earlier turn becomes a note", mHistoryBad.status === 200 && (await lastPrompt()).includes(UNUSABLE), mHistoryBad.json);
+const LEFT_PART = "[an earlier attachment was left out because it cannot be used]";
+const oldParts = await turns([
+  { role: "user", content: [say("listen"), { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: [{ type: "file", file: { file_id: "f1" } }] },
+  { role: "assistant", content: "x" },
+  { role: "user", content: "carry on" },
+]);
+const oldPartsPrompt = await lastPrompt();
+check("audio and file parts in earlier turns become a note", oldParts.status === 200 && times(oldPartsPrompt, LEFT_PART) === 2 && oldPartsPrompt.includes("listen") && !oldPartsPrompt.includes("AAAA"), { json: oldParts.json, prompt: oldPartsPrompt.slice(0, 600) });
+const pdfBlock = { type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } };
+const mOldPdf = await see2([
+  { role: "user", content: [say("read this"), pdfBlock, { type: "container_upload", file_id: "f1" }] },
+  { role: "assistant", content: [{ type: "tool_use", id: "toolu_pdf", name: "read", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_pdf", content: [pdfBlock] }] },
+  { role: "assistant", content: "read" },
+  { role: "user", content: "carry on" },
+]);
+const mOldPdfPrompt = await lastPrompt();
+check("messages format: PDFs and other blocks in earlier turns become a note", mOldPdf.status === 200 && times(mOldPdfPrompt, LEFT_PART) === 3 && !mOldPdfPrompt.includes("JVBERi0x"), { json: mOldPdf.json, prompt: mOldPdfPrompt.slice(0, 900) });
+const mNewPdf = await see2([
+  { role: "user", content: "read it" },
+  { role: "assistant", content: [{ type: "tool_use", id: "toolu_pdf2", name: "read", input: {} }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_pdf2", content: [pdfBlock] }] },
+]);
+check("refused: a PDF in the newest tool result", mNewPdf.status === 400 && mNewPdf.error?.message.includes("Only text documents"), mNewPdf.json);
+const mRemote = await see2([{ role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] }]);
+check("messages format: a URL source is refused", mRemote.status === 400 && mRemote.error?.type === "invalid_request_error" && mRemote.error.message.includes("base64"), mRemote.json);
+const mPdf = await see2([{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }]);
+check("messages format: a PDF document is refused", mPdf.status === 400 && mPdf.error?.message.includes("Only text documents"), mPdf.json);
+const streamRefused = await chat(seesKey, { model: "salam", stream: true, messages: [{ role: "user", content: [picPart("https://example.com/a.png")] }] });
+check("a streamed request is refused before the stream starts", streamRefused.status === 400 && streamRefused.headers.get("content-type").startsWith("application/json"), streamRefused.status);
+await streamRefused.text();
+
+const eyesId = (await api("GET", "/keys", seesSession)).json.keys.find((k) => k.name === "eyes").id;
+const eyesForward = await api("PATCH", `/admin/keys/${eyesId}`, session, { forward: true });
+check("the image key becomes a forwarding key", eyesForward.res.status === 200 && eyesForward.json.key.forward === true, eyesForward.json);
+const fwd = await see([say("look"), picPart(dataUrl(pixel()))]);
+check("a forwarding key sends the image too", fwd.status === 200 && fwd.text === "Saw images [image-1.png image/png] and text []", fwd.json);
+const fwdRetried = await see([say("rate limited, please"), picPart(dataUrl(pixel()))]);
+check("a forwarding retry keeps the image", fwdRetried.status === 200 && fwdRetried.text.includes("image-1.png image/png"), fwdRetried.json);
+const fwdMessages = await see2([{ role: "user", content: [anthImage(pixel())] }]);
+check("messages format: a forwarding key sends the image", fwdMessages.status === 200 && fwdMessages.text.includes("image-1.png image/png"), fwdMessages.json);
+
+const apiRss = async () => (await api("GET", "/admin/summary", session)).json.memory.rss_mb;
+const bigPicture = dataUrl(pixel(1500000, 7));
+const sendBig = async () => (await see([say("look"), picPart(bigPicture)])).status;
+for (let i = 0; i < 4; i += 1) await sendBig();
+const apiBefore = await apiRss();
+const apiStatuses = [];
+for (let i = 0; i < 12; i += 1) apiStatuses.push(await sendBig());
+const apiAfter = await apiRss();
+console.log(`  (rss ${apiBefore} -> ${apiAfter} MB)`);
+check("API requests with pictures do not pile up in memory", apiStatuses.every((s) => s === 200) && apiAfter - apiBefore < 20, { apiBefore, apiAfter, apiStatuses });
 }
 
 console.log("memory");

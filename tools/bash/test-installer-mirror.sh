@@ -81,7 +81,7 @@ mkxz() {
         head -c 3000 /dev/urandom | od -An -tx1 | sed 's/^/#/'
     } >stage/salam-linux/salam
     chmod +x stage/salam-linux/salam
-    tar -cf - -C stage salam-linux | xz --x86 --lzma2=preset=9e,dict=64MiB >"$1"
+    tar -cf - -C stage salam-linux | xz -9e >"$1"
     sum=$(sha256sum "$1" | cut -d' ' -f1)
     printf '%s  %s\n' "$sum" "$(basename "$1")" >"$1.sha256"
 }
@@ -236,10 +236,10 @@ for tool in tar bsdtar xz python3 python; do
     esac >"noxz/$tool"
     chmod +x "noxz/$tool"
 done
-realpath_=$PATH
+saved_path=$PATH
 PATH="$work/noxz:$PATH"
 run "$DEAD" "$GH"
-PATH=$realpath_
+PATH=$saved_path
 echo "exit $rc"
 installed
 

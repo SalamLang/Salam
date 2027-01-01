@@ -972,15 +972,15 @@ unpack_xz() {
 }
 
 # The .tar.xz release is about 40% smaller than the .zip, but tar often
-# comes without xz. Each tool has to unpack a 128 byte sample made the same way
-# as the releases (x86 filter, 64 MiB dictionary) before it is trusted.
+# comes without xz. Each tool has to unpack a tiny sample made the same way as
+# the releases (xz -9e) before it is trusted.
 pick_xz_tool() {
     XZ_TOOL=""
     _sample="$WORKDIR/sample.tar.xz"
 
     {
-        printf '\375\067\172\130\132\000\000\001\151\042\336\066\004\301\102\200'
-        printf '\020\004\000\041\001\034\000\000\000\000\000\000\015\277\057\100'
+        printf '\375\067\172\130\132\000\000\001\151\042\336\066\004\300\102\200'
+        printf '\020\041\001\034\000\000\000\000\000\000\000\000\357\375\167\122'
         printf '\340\007\377\000\072\135\000\067\232\274\033\240\242\121\067\257'
         printf '\301\025\153\037\106\174\105\350\300\151\015\106\126\342\264\370'
         printf '\253\021\311\255\336\175\013\164\122\347\304\274\010\131\334\137'

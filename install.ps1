@@ -1684,7 +1684,7 @@ function Invoke-XzTool {
 
 # The .tar.xz release is about 40% smaller than the .zip, but only newer
 # Windows builds have a tar.exe that reads xz. The salam.exe being upgraded
-# can do it too. Each one has to unpack a 128 byte sample made the same way as
+# can do it too. Each one has to unpack a tiny sample made the same way as
 # the releases before it is trusted; with neither, the .zip is used.
 function Get-XzTool {
     param([string]$InstallDir)
@@ -1699,7 +1699,7 @@ function Get-XzTool {
     $target = Join-Path $script:WorkDir "sample"
 
     [IO.File]::WriteAllBytes($sample, [Convert]::FromBase64String(
-            "/Td6WFoAAAFpIt42BMFCgBAEACEBHAAAAAAAAA2/L0DgB/8AOl0AN5q8G6CiUTevwRVrH0Z8RejAaQ1GVuK0+K" +
+            "/Td6WFoAAAFpIt42BMBCgBAhARwAAAAAAAAAAO/9d1LgB/8AOl0AN5q8G6CiUTevwRVrH0Z8RejAaQ1GVuK0+K" +
             "sRya3efQt0UufEvAhZ3F9OOb/sY6YVq2NZazWSM7AAAAAAABMfa3cAAVqAEAAAAEEYv48+MA2LAgAAAAABWVo="))
 
     foreach ($tool in $tools) {

@@ -1079,7 +1079,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
-- Disabled buttons, inputs, select boxes and text areas of a web page are drawn at half opacity, as in native windows. Before, a disabled button with its own colours looked like a working one. A control with its own `disabled:` style or an `opacity` keeps its look; a `disabled:` style that is computed at run time does not count, so give `opacity` there.
+- Disabled buttons, inputs, select boxes and text areas of a web page are drawn at half opacity, as in native windows. Before, a disabled button with its own colours looked like a working one. A control with its own `disabled:` style or an `opacity` keeps its look; a `disabled:` style that is computed at runtime does not count, so give `opacity` there.
 - A web page with automatic side margins fills the window up to its `max width`, as in plain CSS. It used to shrink to its content.
 - Values of the window and the router follow the language of the file, like every other name in a page: `اگر صفحه.width` in a Persian page, and `if page.عرض` in an English one, are now `E302` with the right spelling in the message. They were accepted before.
 - A variable that is only changed (`=`, `+=`, `++`, `x = x + 1`) and never read is now `E059`, and so is a private global of the program that no function reads (globals of imported packages are not checked). A compound write through a field, an index or a method call still counts as a use. Remove the variable and its updates.

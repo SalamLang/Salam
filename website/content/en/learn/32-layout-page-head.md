@@ -61,7 +61,7 @@ A few attributes work on any element, whatever its name. You already know `conte
 
 `id` names one element, uniquely in the page. Links, labels and scripts find the element by it, and the compiler checks the IDs that you write in the same page, so a wrong name in `for` or `aria controls` is an error at build time and not a silent bug. `class` is a group name. Salam makes its own classes for your style properties and shares one class between elements with identical styles, so you rarely write one yourself. When you do, remember the rule: two elements with the same class and different style properties are an error (E136), because they would fight over the class. `title` is a tooltip, and it does not show on touchscreens, so it is only a hint. `hidden` hides an element. With `until-found` the element is hidden but the browser can still find its text in a search and open it.
 
-The next group is about how a visitor works with the element. `tabindex = 0` puts an element in the Tab order, and `-1` lets only a script focus it. `accesskey` gives it a shortcut key. `contenteditable` lets the visitor edit its content. `draggable` lets them drag it. `inert` turns an element and everything in it off. `autofocus` moves the cursor into an element when the page opens. The example below makes a note editable and shows its text in a second paragraph. An editable box is not a form field, so it has no `value` and no `bind`. Its `input` handler runs on every keystroke and reads the text with `ui.ById("note").Text()`. For ordinary text entry, an `input` with `bind` is simpler.
+The next group is about how a visitor works with the element. `tabindex = 0` puts an element in the Tab order, and `-1` lets only a script focus it. `accesskey` gives it a shortcut key. `contenteditable` lets the visitor edit its content. `draggable` lets them drag it. `inert` turns an element and everything in it off. `autofocus` moves the cursor into an element when the page opens. The example below makes a note editable and shows its text in a second paragraph. An editable box is not a form field, so it has no `value` and no `bind`. Its `input` handler runs on every keystroke and reads the text from `e.value`. For ordinary text entry, an `input` with `bind` is simpler.
 
 {{example.web-head-editable}}
 
@@ -902,7 +902,7 @@ alt: ویرایش‌پذیر
 accepts: [enum: content_editable]
 ```
 
-Lets the visitor edit the element's content directly, like a small text editor. Values: `true`, `false` and `plaintext-only` (no bold or pasted formatting). Read what they typed with `ui.ById("note").Text()` from an `input` handler.
+Lets the visitor edit the element's content directly, like a small text editor. Values: `true`, `false` and `plaintext-only` (no bold or pasted formatting). An `input` handler gets what they typed in `e.value`.
 
 ```salam
 box: contenteditable = "plaintext-only" content = "Edit this text" end

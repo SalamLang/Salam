@@ -217,7 +217,7 @@ The pattern for every page in this lesson is the same. Decide what the page must
 
 - **Open the browser console** (F12, then Console). An error in a handler appears there with its line, and nothing appears on the page.
 - **Print what you want to know.** `println "count is", count` in a handler writes to the console. It is the simplest way to see whether a handler runs at all and what the state is.
-- **Nothing happens on click.** Check that there is no `main` in the file. A call written with parentheses, `click = more()`, is not a silent failure: the compiler rejects it with error E137, because the attribute wants the function itself.
+- **Nothing happens on click.** Check that there is no `main` in the file. The name of a function that does not exist, such as `click = less`, is not a silent failure: the compiler stops with error E137.
 - **The page changes, then changes back.** A form was sent. Call `e.Prevent()` in its `submit` handler.
 - **Something on the page is out of date.** Look for a value that is kept twice. A count beside a list, or a label beside a flag, should be worked out from the one variable that knows.
 - **Persian text is counted wrong.** `Len()` counts bytes. For what the reader sees use `str.CharCount` as above.

@@ -48,7 +48,7 @@ The button only turns `stopped` around. `paused = stopped` starts or pauses the 
 
 ## Captions and cue change {#captions}
 
-A `track` element inside an audio or video element holds captions in the WebVTT format, a plain text file with time ranges. Its `cue change` event fires whenever a caption begins or ends. The text of the current one is in `track.activeCues`: the example reads the list with `dom.GetProp`, checks its `length`, and shows the first cue's `text` in a heading. The track needs `default = true` (or a script that sets its mode) or no cues become active. The page language accepts only ordinary addresses for the file, so the example gives the track a placeholder name and sets the real `src`, a `data:` address, from code when Play is pressed. The function `clip` builds the sound of this example, a WAV file written as text.
+A `track` element inside an audio or video element holds captions in the WebVTT format, a plain text file with time ranges. Its `cue change` event fires whenever a caption begins or ends. The text on screen now is in `e.text`, and it is empty between two captions. The example shows it in a heading. The track needs `default = true` (or a script that sets its mode) or no cues become active. The sound and the captions of the example are written inside the page as `data:` addresses, so it needs no files; on your own site, give `source` the address of a `.vtt` file.
 
 {{example.web-mediaev-cues}}
 
@@ -62,9 +62,9 @@ The end handler sets `rolling` back to false, which lets the button start the an
 
 ## Transition events {#transition}
 
-A transition is the smooth change of a property after it was set, and it has four events. `transition run` fires when the transition is created, before its delay. `transition start` fires when the delay is over and the value begins to move. `transition end` fires when it arrives. `transition cancel` fires when something interrupts it. All four carry `propertyName`, so a transition of two properties fires each event twice. The style grammar has no delay part, so the example has none: run and start arrive one after the other with nothing between them, and the second button flips the variable twice in quick succession to cut the transition off.
+A transition is the smooth change of a property after it was set, and it has four events. `transition run` fires when the transition is created, before its delay. `transition start` fires when the delay is over and the value begins to move. `transition end` fires when it arrives. `transition cancel` fires when something interrupts it. A transition of two properties fires each event twice. The style grammar has no delay part, so the example has none: run and start arrive one after the other with nothing between them, and the second button flips the variable twice in quick succession to cut the transition off.
 
-There is one trap that is not in your code. In our tests Chromium, the engine of Chrome and Edge, read `transition end` from an HTML attribute but not `transition run`, `transition start` or `transition cancel`; Firefox reads all four. Writing them as attributes compiles and works in Firefox, and silently does nothing in Chrome. The reliable way is `dom.OnEventE(element, "transitionrun", ...)`, which the example uses for those three, and it also shows the plain attribute for `transition end`. The attributes of all four also work in Chrome in a project whose `salam.toml` has `csp = "strict"`, because the handlers are then attached by a script (see [server rendering](/learn/layout/server-rendering/)).
+Some browsers do not read the first, second and fourth of these from an HTML attribute. Salam attaches them for you, so all four are written the same way.
 
 {{example.web-mediaev-transition}}
 
@@ -76,7 +76,7 @@ A `template` with `shadow root mode = "open"` turns its parent into a shadow hos
 
 ## Security policy violations {#policy}
 
-A Content Security Policy is a list of things a page promises not to do, set by a `meta` element with `http equiv = "Content-Security-Policy"` or by a header. When the page breaks its own promise the browser blocks the act and fires `security policy violation`, with the blocked address in `blockedURI` and the rule in `violatedDirective`. The example forbids style attributes. Setting one with `dom.SetAttr(el, "style", ...)` is blocked and reported on the element itself, while `dom.SetStyle` works because it changes the style object, not the attribute. Some violations, such as a blocked image, are reported on the document and not on the element.
+A Content Security Policy is a list of things a page promises not to do, set by a `meta` element with `http equiv = "Content-Security-Policy"` or by a header. When the page breaks its own promise the browser blocks the act and fires `security policy violation`. The blocked address is in `e.value` and the broken rule in `e.text`. Write the handler on the page itself, as in the example: a blocked picture or script is reported for the whole page and not for one element. The example promises to show no pictures, and then tries to show one.
 
 {{example.web-mediaev-policy}}
 

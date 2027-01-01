@@ -29,6 +29,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A text field in a native app keeps its selection when it loses the focus, as in a browser.
 - `focus in`, `focus out`, `transition run`, `transition start` and `transition cancel` also run in browsers that do not know them as attributes.
 - `ui.Event.value` is the text of a box with `content editable`.
+- In `cue change` `ui.Event.text` is the caption on screen, and a `track` takes a `data:text/vtt` address. In `security policy violation` `value` is the blocked address and `text` the broken rule, and on `page:` the event also runs for a blocked picture or script.
+- `browser.Upload` and `browser.SubmitForm` take the `id` of the file input or form: `browser.Upload(url, "file", "picker", 5000, done)`.
 - Fixed: an `audio` or `video` whose `source` is a variable accepts a `data:audio/...` or `data:video/...` address; it became `#`. A `dialog` on a page without a design no longer gets an unstyled close button, as in native apps. A constant used as an address no longer warns (W131).
 - Releases also come as `.tar.xz`, about 40% smaller than the `.zip`, and the installers and `salam upgrade` use it whenever `tar`, Python or the installed `salam` can unpack it. Otherwise, and for older releases, they still take the `.zip`.
 - A compiler run on a file or folder inside a Salam source checkout uses that checkout's `std/`, so `salam build compiler/` no longer fails against the older standard library of the installed release. `--stdlib-path` and `SALAM_STD` still win.

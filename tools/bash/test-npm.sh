@@ -54,7 +54,9 @@ fi
 printf '%s\n' 'extern:' '    func salam_js_now(): f64' 'end' '' 'func main:' '    println salam_js_now()' 'end' >raw.salam
 for f in alone raw; do
     "$salam" check "$f.salam" --no-color --lang=en >"$f.txt" 2>&1 && echo "$f.salam was accepted"
-    [ "$(grep -c '^error\|^خطا' "$f.txt")" = 1 ] && grep -q 'npm:name' "$f.txt" || cat "$f.txt"
+    if [ "$(grep -c '^error\|^خطا' "$f.txt")" != 1 ] || ! grep -q 'npm:name' "$f.txt"; then
+        cat "$f.txt"
+    fi
 done
 
 if command -v esbuild >/dev/null 2>&1 || command -v bun >/dev/null 2>&1; then

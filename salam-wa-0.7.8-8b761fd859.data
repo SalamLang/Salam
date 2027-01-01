@@ -259309,6 +259309,7 @@ import filepath
 import mem
 import os
 import os.desktop.paths
+import os.internal.appname
 import os.process
 import os.secret
 import str
@@ -259316,7 +259317,6 @@ import sync
 mut _dk_lock := sync.Mutex {}
 mut _dk_jobs := HashMap {} as HashMap<int, i64>
 mut _dk_info_cache := HashMap {} as HashMap<str, str>
-mut _dk_app := ""
 mut _dk_url_taken := false
 mut _dk_url_watch := 0
 struct _DkJob:
@@ -259328,34 +259328,7 @@ pub title: str = ""
 pub body: str = ""
 end
 func _dk_app_id(): str:
-if _dk_app.Len() > 0:
-ret _dk_app
-end
-args := os.Args()
-_dk_app = str.Clone("salam-app")
-if args.Len() > 0 and args.Get(0).Len() > 0:
-base := filepath.Base(args.Get(0))
-low := str.Lower(base)
-mut n := base.Len()
-if n > 4 and str.EndsWith(low, ".exe"):
-n -= 4
-end
-if n > 0:
-mem.Free(_dk_app as void*)
-_dk_app = base.Substr(0, n)
-end
-if _dk_app.StartsWith("salam-run-"):
-mem.Free(_dk_app as void*)
-_dk_app = str.Clone("salam-run")
-end
-mem.Free(low as void*)
-mem.Free(base as void*)
-end
-each a in args:
-mem.Free(a as void*)
-end
-args.Free()
-ret _dk_app
+ret appname.Name()
 end
 func _dk_free_all(list: Vector<str>):
 each s in list:
@@ -307135,6 +307108,9 @@ end
 if not _lv_on and (name == "data-focused" or name == "data-paused" or name == "data-in-view"):
 _lv_on = true
 end
+if not _lv_nums_on and _lv_what(name) >= 0:
+_lv_nums_on = true
+end
 _set_attr(_bd, _b_top(), name, value)
 end
 @en "BoolAttr"
@@ -313642,6 +313618,7 @@ _ev_no = outer_no
 ret any
 end
 func _fire(node: int, kind: str, bubbles: bool): bool:
+_lv_before(node, kind)
 ret _fire_ev(node, _make_event(kind, node), bubbles)
 end
 func _has_handler(node: int, kind: str): bool:
@@ -313858,7 +313835,9 @@ _part_blur(old)
 mut c := _e.ctl.Ref(old)
 c.focused = false
 c.focus_visible = false
+if not _is_text_input(old):
 c.anchor = c.caret
+end
 _fire(old, "blur", false)
 _fire(old, "focusout", true)
 if _e.dom.nodes[old].k != _K_SELECT or _e.popup != old:
@@ -318523,6 +318502,211 @@ c.live_pause = now == "1" ? "1" : "0"
 if _md_player(n).playing != (now == "0"):
 _md_play(n, now == "0")
 end
+end
+end
+package ui
+import math
+import str
+const _LV_NEAR := 0.0005
+_lv_names := [
+"data-scroll-top", "data-scroll-start", "data-selection-start", "data-selection-end",
+"data-play-position", "data-volume"
+]
+mut _lv_nums_on := false
+mut _lv_kept := Vector {} as Vector<_LvNum>
+struct _LvNum:
+pub uid: int = 0
+pub what: int = 0
+pub kept: f64 = 0.0
+pub live: bool = true
+end
+func _lv_what(name: str): int:
+if not name.StartsWith("data-"):
+ret -1
+end
+each i, known in _lv_names:
+if name == known:
+ret i
+end
+end
+ret -1
+end
+func _lv_event(what: int): str:
+ret [
+"livescrolltop", "livescrollstart", "liveselectionstart", "liveselectionend", "liveplayposition",
+"livevolume"
+][what]
+end
+func _lv_entry(uid: int, what: int): int:
+each i, k in _lv_kept:
+if k.uid == uid and k.what == what:
+ret i
+end
+end
+ret -1
+end
+func _lv_box(node: int): int:
+ret _has_attr(_e.dom, node, "data-whole") ? 0 : node
+end
+func _lv_ready(inner: int, what: int): bool:
+node := _lv_box(inner)
+if what < 2:
+ret _is_textarea(node) or _is_scroller(node)
+end
+if what < 4:
+ret _is_text_input(node)
+end
+at := _md_find(node)
+ret at >= 0 and (what == 5 or _e.players[at].state == _MD_READY)
+end
+func _lv_now(inner: int, what: int): f64:
+node := _lv_box(inner)
+c := _e.ctl[node]
+text := what < 2 and _is_textarea(node)
+if what == 0:
+ret math.Round(text ? c.text_scroll_y : c.scroll_y)
+end
+if what == 1:
+ret math.Abs(math.Round(text ? c.text_scroll : c.scroll_x))
+end
+if what == 2:
+ret math.MinI(c.caret, c.anchor) as f64
+end
+if what == 3:
+ret math.MaxI(c.caret, c.anchor) as f64
+end
+if what == 4:
+ret math.Round(_md_player(node).time * 1000.0) / 1000.0
+end
+ret math.Round(_md_player(node).volume * 1000.0) / 1000.0
+end
+func _lv_select(node: int, what: int, v: f64):
+text := _control_value(node)
+p := (text as void*) as u8*
+mut at := math.MinI(math.MaxI(v as int, 0), text.Len())
+until at > 0 and at < text.Len() and (_hb(p, at) & 192) == 128:
+at--
+end
+mut c := _e.ctl.Ref(node)
+low := math.MinI(c.caret, c.anchor)
+high := math.MaxI(c.caret, c.anchor)
+c.anchor = what == 2 ? at : math.MinI(low, at)
+c.caret = what == 2 ? math.MaxI(high, at) : at
+_scroll_caret(node)
+_damage_node(node)
+end
+func _lv_set(inner: int, what: int, v: f64): bool:
+node := _lv_box(inner)
+c := _e.ctl[node]
+if what < 2:
+if _is_textarea(node):
+_scrolled := _scroll_text(
+node, what == 1 ? v - c.text_scroll : 0.0, what == 0 ? v - c.text_scroll_y : 0.0
+)
+else:
+side := _is_rtl(_e.cs[node]) ? -v : v
+ret _set_scroll(node, what == 1 ? side : c.scroll_x, what == 0 ? v : c.scroll_y)
+end
+else what < 4:
+_lv_select(node, what, v)
+else what == 4:
+at := math.Max(0.0, v)
+_md_seek(node, at)
+mut p := _e.players.Ref(_md_find(node))
+p.time = at
+else:
+_md_volume(node, math.Max(0.0, math.Min(1.0, v)))
+end
+ret false
+end
+func _lv_tell(node: int, what: int, entry: int):
+now := _lv_now(node, what)
+gap := math.Abs(now - _lv_kept[entry].kept)
+if gap < _LV_NEAR or (what == 4 and gap < 0.25 and _md_player(node).playing):
+ret
+end
+mut k := _lv_kept.Ref(entry)
+k.kept = now
+mut ev := _make_event(_lv_event(what), node)
+ev.value = what < 4 ? str.FromInt(now as int) : str.FromFloat(now)
+_fire_ev(node, ev, false)
+end
+func _lv_tell_all(node: int):
+repeat 6 in what:
+if node < _e.ctl.Len() and _has_attr(_e.dom, node, _lv_names[what]):
+entry := _lv_entry(_e.ctl[node].uid, what)
+if entry >= 0:
+_lv_tell(node, what, entry)
+end
+end
+end
+end
+func _lv_before(node: int, kind: str):
+if not _lv_nums_on or (kind != "scroll" and kind != "input" and kind != "timeupdate" and kind != "volumechange" and kind != "pause"):
+ret
+end
+_lv_tell_all(node)
+if node == 0 and kind == "scroll":
+mut n := 1
+until n < math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()):
+if _has_attr(_e.dom, n, "data-whole"):
+_lv_tell_all(n)
+end
+n++
+end
+end
+end
+func _lv_numbers_of(node: int):
+names := _e.dom.nodes[node].names
+uid := _e.ctl[node].uid
+mut moved := false
+each i, name in names:
+what := _lv_what(name)
+if what < 0 or not _lv_ready(node, what):
+continue
+end
+v := _e.dom.nodes[node].values[i].ToFloat()
+mut entry := _lv_entry(uid, what)
+fresh := entry < 0
+if fresh:
+entry = _lv_kept.Len()
+_lv_kept.Push(_LvNum { uid = uid, what = what, kept = v })
+end
+mut k := _lv_kept.Ref(entry)
+k.live = true
+if fresh or math.Abs(v - k.kept) >= _LV_NEAR:
+k.kept = v
+if math.Abs(v - _lv_now(node, what)) >= _LV_NEAR:
+moved = _lv_set(node, what, v) or moved
+end
+end
+end
+_lv_tell_all(node)
+if moved and node < _e.ctl.Len():
+_fire(_lv_box(node), "scroll", false)
+end
+end
+func _lv_numbers():
+if not _lv_nums_on:
+ret
+end
+repeat _lv_kept.Len() in i:
+mut k := _lv_kept.Ref(i)
+k.live = false
+end
+mut n := 0
+until n < math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()):
+if _e.dom.nodes[n].k != _K_TEXT and _e.dom.nodes[n].names.Len() > 0 and _live(n):
+_lv_numbers_of(n)
+end
+n++
+end
+mut i := _lv_kept.Len() - 1
+until i >= 0:
+if not _lv_kept[i].live:
+_lv_kept.RemoveAt(i)
+end
+i--
 end
 end
 package ui
@@ -328737,6 +328921,7 @@ _loose_sweep()
 _sf_sweep()
 _md_sync()
 _lv_media()
+_lv_numbers()
 _wv_sync()
 _update_ime()
 _sh_check()
@@ -367591,7 +367776,7 @@ std/fs/fs.salam27
 std/calendar/calendar.salam15
 std/io/io.salam29
 std/os/internal/jsi/jsi.salam3
-44913
+45313
 ui_STATE_BASE26
 const ui_STATE_BASE = 0; 
 14
@@ -368146,6 +368331,18 @@ let ui__rv_pending = false;
 9
 ui__lv_on24
 let ui__lv_on = false; 
+11
+ui__LV_NEAR45
+const ui__LV_NEAR = 0.00050000000000000001; 
+12
+ui__lv_names145
+let ui__lv_names = ["data-scroll-top", "data-scroll-start", "data-selection-start", "data-selection-end", "data-play-position", "data-volume"]; 
+14
+ui__lv_nums_on29
+let ui__lv_nums_on = false; 
+11
+ui__lv_kept23
+let ui__lv_kept = []; 
 14
 ui__MAP_BUTTON28
 const ui__MAP_BUTTON = 28; 
@@ -368939,7 +369136,7 @@ let ui__wv_asked = false;
 ui__wv_traced28
 let ui__wv_traced = false; 
 4
-173414
+174914
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -369186,8 +369383,8 @@ ui_Builder_Id199
 function ui_Builder_Id(__self, s) { (() => { const __a = ui__b_top(); const __a2 = s; const __ref = [ui__bd]; const __r = ui__set_attr(__ref, __a, "id", __a2); ui__bd = __ref[0]; return __r; })(); } 14
 ui_Builder_Key201
 function ui_Builder_Key(__self, s) { (() => { const __a = ui__b_top(); const __a2 = s; const __ref = [ui__bd]; const __r = ui__set_attr(__ref, __a, "key", __a2); ui__bd = __ref[0]; return __r; })(); } 15
-ui_Builder_Attr535
-function ui_Builder_Attr(__self, name, value) { let st = ui__play_attr_state(name); if (st > 0) { let node = ((__at) => ui__bd.nodes[__at])(ui__b_top()); __sal_obj(node).smask = ((__sal_obj(node).smask | ((1 << st) | 0)) | 0); } if (!ui__lv_on && (name === "data-focused" || name === "data-paused" || name === "data-in-view")) { ui__lv_on = true; } (() => { const __a = ui__b_top(); const __a2 = name; const __a3 = value; const __ref = [ui__bd]; const __r = ui__set_attr(__ref, __a, __a2, __a3); ui__bd = __ref[0]; return __r; })(); } 19
+ui_Builder_Attr609
+function ui_Builder_Attr(__self, name, value) { let st = ui__play_attr_state(name); if (st > 0) { let node = ((__at) => ui__bd.nodes[__at])(ui__b_top()); __sal_obj(node).smask = ((__sal_obj(node).smask | ((1 << st) | 0)) | 0); } if (!ui__lv_on && (name === "data-focused" || name === "data-paused" || name === "data-in-view")) { ui__lv_on = true; } if (!ui__lv_nums_on && ui__lv_what(name) >= 0) { ui__lv_nums_on = true; } (() => { const __a = ui__b_top(); const __a2 = name; const __a3 = value; const __ref = [ui__bd]; const __r = ui__set_attr(__ref, __a, __a2, __a3); ui__bd = __ref[0]; return __r; })(); } 19
 ui_Builder_BoolAttr231
 function ui_Builder_BoolAttr(__self, name, value) { if (value) { (() => { const __a = ui__b_top(); const __a2 = name; const __ref = [ui__bd]; const __r = ui__set_attr(__ref, __a, __a2, ""); ui__bd = __ref[0]; return __r; })(); } } 15
 ui_Builder_Text516
@@ -369975,8 +370172,8 @@ ui__ev_release177
 function ui__ev_release() { for (let i = 0; i < __sal_len(ui__ev_owned); i = ((i + 1) | 0)) { let s = __sal_vget(ui__ev_owned, i); ui__sfree(s); } __sal_vclear(ui__ev_owned); } 11
 ui__fire_ev1230
 function ui__fire_ev(node, ev, bubbles) { ev = __salc_ui_2eEvent_1367507216(ev); let n = node; let any = false; let sent = __salc_ui_2eEvent_1367507216(ev); let outer_stop = ui__ev_stop; let outer_no = ui__ev_no; ui__ev_stop = false; ui__ev_no = false; while (n >= 0) { if (n < __sal_len(ui__e.dom.nodes) && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].k !== ui__K_TEXT) { for (let k = 0, count = __sal_len(ui__e.dom.ev__node); k < count; k++) { if (ui__e.dom.ev__node[__sal_vi(ui__e.dom.ev__node, k)] === n && ui__e.dom.ev__kind[__sal_vi(ui__e.dom.ev__kind, k)] === ev.kind) { let f = ui__e.dom.ev__fn[__sal_vi(ui__e.dom.ev__fn, k)]; if (!any) { if (ui__ev_depth === 0) { ui__ev_release(); } sent = __salc_ui_2eEvent_1367507216(ui__own_event(ev)); } ui__event = __salc_ui_2eEvent_1367507216(sent); ui__ev_depth = __sal_o32(ui__ev_depth + 1); f(); ui__ev_depth = __sal_o32(ui__ev_depth - 1, 1); ui__e.handlers__run = __sal_o32(ui__e.handlers__run + 1); any = true; ui__e.dirty__view = true; } } } if (!bubbles || ui__ev_stop) { break; } n = n < __sal_len(ui__e.dom.nodes) ? ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].parent : (-1); } ui__ev_prevented = ui__ev_no; ui__ev_stop = outer_stop; ui__ev_no = outer_no; return any; } 8
-ui__fire106
-function ui__fire(node, kind, bubbles) { return ui__fire_ev(node, ui__make_event(kind, node), bubbles); } 15
+ui__fire133
+function ui__fire(node, kind, bubbles) { ui__lv_before(node, kind); return ui__fire_ev(node, ui__make_event(kind, node), bubbles); } 15
 ui__has_handler277
 function ui__has_handler(node, kind) { for (let k = 0, count = __sal_len(ui__e.dom.ev__node); k < count; k++) { if (ui__e.dom.ev__node[__sal_vi(ui__e.dom.ev__node, k)] === node && ui__e.dom.ev__kind[__sal_vi(ui__e.dom.ev__kind, k)] === kind) { return true; } } return false; } 9
 ui__depth214
@@ -370001,8 +370198,8 @@ ui__remember_committed276
 function ui__remember_committed(node) { let v = ui__control_value(node); let c = ui__e.ctl[node]; let old_pre = __sal_obj(c).preedit; __sal_obj(c).preedit = ""; ui__sfree(old_pre); let old = __sal_obj(c).value__attr; __sal_obj(c).value__attr = str_Clone(v); ui__sfree(old); } 16
 ui__maybe_change284
 function ui__maybe_change(node) { if (!ui__is_text_input(node) || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].kind === "command field") { return; } let v = ui__control_value(node); if (v !== ui__e.ctl[__sal_vi(ui__e.ctl, node)].value__attr) { ui__fire(node, "change", true); } } 13
-ui__set_focus1257
-function ui__set_focus(node, visible) { let old = ui__e.focus; if (old === node) { if (node >= 0) { let c = ui__e.ctl[node]; let shows = visible || ui__is_text_input(node); if (__sal_obj(c).focus__visible !== shows) { __sal_obj(c).focus__visible = shows; ui__e.states__dirty = true; } } return; } ui__e.focus = node; if (node >= 0 && ui__is_text_input(node)) { ui__rv_pending = true; } if (old >= 0 && old < __sal_len(ui__e.ctl)) { ui__part_blur(old); let c = ui__e.ctl[old]; __sal_obj(c).focused = false; __sal_obj(c).focus__visible = false; __sal_obj(c).anchor = __sal_obj(c).caret; ui__fire(old, "blur", false); ui__fire(old, "focusout", true); if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, old)].k !== ui__K_SELECT || ui__e.popup !== old) { ui__close_popup(); } ui__maybe_change(old); } if (node >= 0) { let c = ui__e.ctl[node]; __sal_obj(c).focused = true; __sal_obj(c).focus__visible = visible || ui__is_text_input(node); if (ui__is_text_input(node)) { let v = ui__control_value(node); let c2 = ui__e.ctl[node]; if (visible) { __sal_obj(c2).anchor = 0; __sal_obj(c2).caret = __sal_len(v); } ui__remember_committed(node); } ui__fire(node, "focus", false); ui__fire(node, "focusin", true); ui__part_focus(node, visible); } ui__e.states__dirty = true; } 13
+ui__set_focus1290
+function ui__set_focus(node, visible) { let old = ui__e.focus; if (old === node) { if (node >= 0) { let c = ui__e.ctl[node]; let shows = visible || ui__is_text_input(node); if (__sal_obj(c).focus__visible !== shows) { __sal_obj(c).focus__visible = shows; ui__e.states__dirty = true; } } return; } ui__e.focus = node; if (node >= 0 && ui__is_text_input(node)) { ui__rv_pending = true; } if (old >= 0 && old < __sal_len(ui__e.ctl)) { ui__part_blur(old); let c = ui__e.ctl[old]; __sal_obj(c).focused = false; __sal_obj(c).focus__visible = false; if (!ui__is_text_input(old)) { __sal_obj(c).anchor = __sal_obj(c).caret; } ui__fire(old, "blur", false); ui__fire(old, "focusout", true); if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, old)].k !== ui__K_SELECT || ui__e.popup !== old) { ui__close_popup(); } ui__maybe_change(old); } if (node >= 0) { let c = ui__e.ctl[node]; __sal_obj(c).focused = true; __sal_obj(c).focus__visible = visible || ui__is_text_input(node); if (ui__is_text_input(node)) { let v = ui__control_value(node); let c2 = ui__e.ctl[node]; if (visible) { __sal_obj(c2).anchor = 0; __sal_obj(c2).caret = __sal_len(v); } ui__remember_committed(node); } ui__fire(node, "focus", false); ui__fire(node, "focusin", true); ui__part_focus(node, visible); } ui__e.states__dirty = true; } 13
 ui__tab_order1675
 function ui__tab_order() { let pos = []; let zero = []; let top = ui__top_dialog(); for (let n = 0, count = __sal_len(ui__e.dom.nodes); n < count; n++) { if (top >= 0 && !ui__is_ancestor(top, n)) { continue; } if (ui__is_menu_item(n) || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].kind === "tab trigger" && !ui__is_checked(n) || ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].kind === "calendar day" && !ui__cal_stop(n)) { continue; } if (ui__focusable(n) && ui__live(n)) { let ti = ui__attr(ui__e.dom, n, "tabindex"); let v = __sal_len(ti) > 0 ? Math.max(-2147483648, Math.min(2147483647, parseInt(String(ti).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)) : 0; if (v > 0) { pos.push(n); } else if (v === 0) {
 zero.push(n); } } } for (let i = 0, count2 = __sal_len(pos); i < count2; i++) { let j = i; while (j > 0 && Math.max(-2147483648, Math.min(2147483647, parseInt(String(ui__attr(ui__e.dom, pos[__sal_vi(pos, __sal_o32(j - 1, 1))], "tabindex")).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0)) > Math.max(-2147483648, Math.min(2147483647, parseInt(String(ui__attr(ui__e.dom, pos[__sal_vi(pos, j)], "tabindex")).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), 10) || 0))) { let t = pos[__sal_vi(pos, __sal_o32(j - 1, 1))]; pos[__sal_vi(pos, __sal_o32(j - 1, 1), 1)] = pos[__sal_vi(pos, j)]; pos[__sal_vi(pos, j, 1)] = t; j = __sal_o32(j - 1, 1); } } for (let i = 0; i < __sal_len(zero); i = ((i + 1) | 0)) { let z = __sal_vget(zero, i); pos.push(z); } zero, undefined; return pos; } 7
@@ -370554,7 +370751,39 @@ ui__lv_check1097
 function ui__lv_check() { if (!ui__lv_on) { return; } let n = (-1); while (__sal_o32(n + 1) < math_MinI(__sal_len(ui__e.dom.nodes), __sal_len(ui__e.ctl))) { n = __sal_o32(n + 1); if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].k === ui__K_TEXT) { continue; } let focus = ui__attr(ui__e.dom, n, "data-focused"); if (ui__lv_new(ui__e.ctl[__sal_vi(ui__e.ctl, n)].live__focus, focus) && ui__live(n)) { let c = ui__e.ctl[n]; let first = __sal_len(__sal_obj(c).live__focus) === 0; __sal_obj(c).live__focus = focus === "1" ? "1" : "0"; if (focus === "1" && ui__e.focus !== n) { ui__set_focus(n, false); ui__reveal(n); } else if (focus === "0" && ui__e.focus === n && !first) {
 ui__set_focus((-1), false); } } if (n < __sal_len(ui__e.boxes) && ui__lv_eyes(n) && ui__live(n)) { ui__lv_look(n); let view = ui__attr(ui__e.dom, n, "data-in-view"); if (n < __sal_len(ui__e.ctl) && ui__lv_new(ui__e.ctl[__sal_vi(ui__e.ctl, n)].live__view, view)) { let c = ui__e.ctl[n]; __sal_obj(c).live__view = view === "1" ? "1" : "0"; if (view === "1" && !__sal_obj(c).in__view) { ui__reveal(n); ui__lv_look(n); } } } } } 12
 ui__lv_media509
-function ui__lv_media() { if (!ui__lv_on) { return; } let n = (-1); while (__sal_o32(n + 1) < math_MinI(__sal_len(ui__e.dom.nodes), __sal_len(ui__e.ctl))) { n = __sal_o32(n + 1); let now = ui__attr(ui__e.dom, n, "data-paused"); if (!ui__md_is(n) || !ui__lv_new(ui__e.ctl[__sal_vi(ui__e.ctl, n)].live__pause, now) || ui__md_find(n) < 0) { continue; } let c = ui__e.ctl[n]; __sal_obj(c).live__pause = now === "1" ? "1" : "0"; if (ui__md_player(n).playing !== (now === "0")) { ui__md_play(n, now === "0"); } } } 11
+function ui__lv_media() { if (!ui__lv_on) { return; } let n = (-1); while (__sal_o32(n + 1) < math_MinI(__sal_len(ui__e.dom.nodes), __sal_len(ui__e.ctl))) { n = __sal_o32(n + 1); let now = ui__attr(ui__e.dom, n, "data-paused"); if (!ui__md_is(n) || !ui__lv_new(ui__e.ctl[__sal_vi(ui__e.ctl, n)].live__pause, now) || ui__md_find(n) < 0) { continue; } let c = ui__e.ctl[n]; __sal_obj(c).live__pause = now === "1" ? "1" : "0"; if (ui__md_player(n).playing !== (now === "0")) { ui__md_play(n, now === "0"); } } } 14
+__salz___LvNum83
+function __salz___LvNum() {
+    return { uid: 0, what: 0, kept: 0, live: true };
+}
+11
+ui__lv_what236
+function ui__lv_what(name) { if (!name.startsWith("data-")) { return (-1); } for (let i = 0; i < __sal_len(ui__lv_names); i = ((i + 1) | 0)) { let i2 = i; let known = ui__lv_names[i]; if (name === known) { return i2; } } return (-1); } 12
+ui__lv_event159
+function ui__lv_event(what) { return ["livescrolltop", "livescrollstart", "liveselectionstart", "liveselectionend", "liveplayposition", "livevolume"][what]; } 12
+ui__lv_entry249
+function ui__lv_entry(uid, what) { for (let i = 0; i < __sal_len(ui__lv_kept); i = ((i + 1) | 0)) { let i2 = i; let k = __salc_ui_2e__LvNum_870901849(__sal_vget(ui__lv_kept, i)); if (k.uid === uid && k.what === what) { return i2; } } return (-1); } 10
+ui__lv_box93
+function ui__lv_box(node) { return ui__has_attr(ui__e.dom, node, "data-whole") ? 0 : node; } 12
+ui__lv_ready321
+function ui__lv_ready(inner, what) { let node = ui__lv_box(inner); if (what < 2) { return ui__is_textarea(node) || ui__is_scroller(node); } if (what < 4) { return ui__is_text_input(node); } let at = ui__md_find(node); return at >= 0 && (what === 5 || ui__e.players[__sal_vi(ui__e.players, at)].state === ui__MD_READY); } 10
+ui__lv_now619
+function ui__lv_now(inner, what) { let node = ui__lv_box(inner); let c = __salc_ui_2e__Ctl_721558253(ui__e.ctl[__sal_vi(ui__e.ctl, node)]); let text = what < 2 && ui__is_textarea(node); if (what === 0) { return math_Round(text ? c.text__scroll__y : c.scroll__y); } if (what === 1) { return fabs(math_Round(text ? c.text__scroll : c.scroll__x)); } if (what === 2) { return Number(math_MinI(c.caret, c.anchor)); } if (what === 3) { return Number(math_MaxI(c.caret, c.anchor)); } if (what === 4) { return math_Round(ui__md_player(node).time * 1000) / 1000; } return math_Round(ui__md_player(node).volume * 1000) / 1000; } 13
+ui__lv_select647
+function ui__lv_select(node, what, v) { let text = ui__control_value(node); let p = __sal_bytes(text); let at = math_MinI(math_MaxI(Math.min(Math.max(Math.trunc(v) || 0, -2147483648), 2147483647), 0), __sal_len(text)); while (at > 0 && at < __sal_len(text) && ((ui__hb(p, at) & 192) | 0) === 128) { at = __sal_o32(at - 1, 1); } let c = ui__e.ctl[node]; let low = math_MinI(__sal_obj(c).caret, __sal_obj(c).anchor); let high = math_MaxI(__sal_obj(c).caret, __sal_obj(c).anchor); __sal_obj(c).anchor = what === 2 ? at : math_MinI(low, at); __sal_obj(c).caret = what === 2 ? math_MaxI(high, at) : at; ui__scroll_caret(node); ui__damage_node(node); } 10
+ui__lv_set875
+function ui__lv_set(inner, what, v) { let node = ui__lv_box(inner); let c = __salc_ui_2e__Ctl_721558253(ui__e.ctl[__sal_vi(ui__e.ctl, node)]); if (what < 2) { if (ui__is_textarea(node)) { let _scrolled = ui__scroll_text(node, what === 1 ? v - c.text__scroll : 0, what === 0 ? v - c.text__scroll__y : 0); } else { let side = (() => { const __ref = [ui__e.cs[__sal_vi(ui__e.cs, node)]]; const __r = ui__is_rtl(__ref); ui__e.cs[__sal_vi(ui__e.cs, node)] = __ref[0]; return __r; })() ? -v : v; return ui__set_scroll(node, what === 1 ? side : c.scroll__x, what === 0 ? v : c.scroll__y); } } else if (what < 4) {
+ui__lv_select(node, what, v); } else { if (what === 4) { let at = math_Max(0, v); ui__md_seek(node, at); let p = ((__at) => ui__e.players[__at])(ui__md_find(node)); __sal_obj(p).time = at; } else { ui__md_volume(node, math_Max(0, math_Min(1, v))); } } return false; } 11
+ui__lv_tell537
+function ui__lv_tell(node, what, entry) { let now = ui__lv_now(node, what); let gap = fabs(now - ui__lv_kept[__sal_vi(ui__lv_kept, entry)].kept); if (gap < ui__LV_NEAR || what === 4 && gap < 0.25 && ui__md_player(node).playing) { return; } let k = ui__lv_kept[entry]; __sal_obj(k).kept = now; let ev = __salc_ui_2eEvent_1367507216(ui__make_event(ui__lv_event(what), node)); ev.value = what < 4 ? str_FromInt(BigInt(Math.min(Math.max(Math.trunc(now) || 0, -2147483648), 2147483647))) : str_FromFloat(now); ui__fire_ev(node, ev, false); } 15
+ui__lv_tell_all292
+function ui__lv_tell_all(node) { for (let what = 0; what < 6; what++) { if (node < __sal_len(ui__e.ctl) && ui__has_attr(ui__e.dom, node, ui__lv_names[what])) { let entry = ui__lv_entry(ui__e.ctl[__sal_vi(ui__e.ctl, node)].uid, what); if (entry >= 0) { ui__lv_tell(node, what, entry); } } } } 13
+ui__lv_before428
+function ui__lv_before(node, kind) { if (!ui__lv_nums_on || kind !== "scroll" && kind !== "input" && kind !== "timeupdate" && kind !== "volumechange" && kind !== "pause") { return; } ui__lv_tell_all(node); if (node === 0 && kind === "scroll") { let n = 1; while (n < math_MinI(__sal_len(ui__e.dom.nodes), __sal_len(ui__e.ctl))) { if (ui__has_attr(ui__e.dom, n, "data-whole")) { ui__lv_tell_all(n); } n = __sal_o32(n + 1); } } } 17
+ui__lv_numbers_of1093
+function ui__lv_numbers_of(node) { let names = ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].names; let uid = ui__e.ctl[__sal_vi(ui__e.ctl, node)].uid; let moved = false; for (let i = 0; i < __sal_len(names); i = ((i + 1) | 0)) { let i2 = i; let name = __sal_vget(names, i); let what = ui__lv_what(name); if (what < 0 || !ui__lv_ready(node, what)) { continue; } let v = __sal_strtod(String(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].values[i2]).replace(/[\u06F0-\u06F9\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) & 15)).replace(/\u066B/g, "."), true); let entry = ui__lv_entry(uid, what); let fresh = entry < 0; if (fresh) { entry = __sal_len(ui__lv_kept); ui__lv_kept.push({ uid: uid, what: what, kept: v, live: true }); } let k = ui__lv_kept[entry]; __sal_obj(k).live = true; if (fresh || fabs(v - __sal_obj(k).kept) >= ui__LV_NEAR) { __sal_obj(k).kept = v; if (fabs(v - ui__lv_now(node, what)) >= ui__LV_NEAR) { moved = ui__lv_set(node, what, v) || moved; } } } ui__lv_tell_all(node); if (moved && node < __sal_len(ui__e.ctl)) { ui__fire(ui__lv_box(node), "scroll", false); } } 14
+ui__lv_numbers645
+function ui__lv_numbers() { if (!ui__lv_nums_on) { return; } for (let i = 0, count = __sal_len(ui__lv_kept); i < count; i++) { let k = ui__lv_kept[i]; __sal_obj(k).live = false; } let n = 0; while (n < math_MinI(__sal_len(ui__e.dom.nodes), __sal_len(ui__e.ctl))) { if (ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].k !== ui__K_TEXT && __sal_len(ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, n)].names) > 0 && ui__live(n)) { ui__lv_numbers_of(n); } n = __sal_o32(n + 1); } let i = __sal_o32(__sal_len(ui__lv_kept) - 1, 1); while (i >= 0) { if (!ui__lv_kept[__sal_vi(ui__lv_kept, i)].live) { __sal_vdel(ui__lv_kept, i); } i = __sal_o32(i - 1, 1); } } 11
 ui__map_web99
 function ui__map_web(source) { return source.startsWith("http:") || source.startsWith("https:"); } 14
 ui__map_remote97
@@ -371734,8 +371963,8 @@ ui__anim_tick632
 function ui__anim_tick() { ui__play_tick(); if (__sal_len(ui__e.anims) === 0) { return; } let seen = []; for (let i = 0, count = __sal_len(ui__e.anims); i < count; i++) { let a = __salc_ui_2e__Anim_391457129(ui__e.anims[__sal_vi(ui__e.anims, i)]); if (a.done || a.node < 0 || a.node >= __sal_len(ui__e.cs)) { continue; } let dup = false; for (let i2 = 0; i2 < __sal_len(seen); i2 = ((i2 + 1) | 0)) { let s = __sal_vget(seen, i2); if (s === a.node) { dup = true; } } if (!dup) { seen.push(a.node); } } for (let i = 0; i < __sal_len(seen); i = ((i + 1) | 0)) { let n = __sal_vget(seen, i); ui__anim_recompute(n); } seen, undefined; } 10
 ui__settle844
 function ui__settle() { let guard = 0; while ((ui__e.dirty__view || ui__e.dirty__style || ui__e.dirty__layout || ui__e.dirty__dom) && guard < 4) { guard = __sal_o32(guard + 1); ui__brush_due = ui__brush_due || ui__e.dirty__view; if (ui__e.dirty__view && ui__after_update_set) { ui__after_update(); } if (ui__e.dirty__view && ui__sc_active()) { ui__e.dirty__view = false; ui__sc_update(); continue; } if (ui__e.dirty__view) { ui__e.dirty__view = false; ui__e.dirty__style = false; ui__e.dirty__layout = false; ui__e.dirty__dom = false; ui__rerun_view(); continue; } if (ui__e.dirty__dom) { ui__e.dirty__dom = false; ui__e.dirty__style = false; ui__e.dirty__layout = false; ui__style_all(); ui__relayout_all(); continue; } let need = ui__e.dirty__layout; ui__e.dirty__style = false; ui__e.dirty__layout = false; if (need) { ui__relayout(); } } } 16
-ui__frame_update902
-function ui__frame_update() { reactive_SetTime(ui__e.has__win ? window_Clock() : ui__now()); ui__touch_tick(); ui__fr_tick(); ui__sb_tick(); ui__later_tick(); ui__toast_tick(); if (ui__e.states__dirty) { ui__apply_states(); } ui__settle(); let rounds = 0; while (rounds < 4 && ui__hk_tick()) { rounds = __sal_o32(rounds + 1); ui__e.dirty__view = true; ui__settle(); } ui__late_focus(); ui__anim_tick(); if (ui__e.dirty__layout) { ui__e.dirty__layout = false; ui__relayout(); } if (ui__e.dirty__place) { ui__e.dirty__place = false; ui__place_all(); } if (__sal_len(ui__rs_list) > 0) { ui__rs_check(); if (ui__e.dirty__layout) { ui__e.dirty__layout = false; ui__relayout(); } } ui__lv_check(); ui__brush_check(); ui__xf_update(); ui__anims_running(); ui__loose_sweep(); ui__sf_sweep(); ui__md_sync(); ui__lv_media(); ui__wv_sync(); ui__update_ime(); ui__sh_check(); ui__kb_frame(); ui__diff_records(); } 17
+ui__frame_update920
+function ui__frame_update() { reactive_SetTime(ui__e.has__win ? window_Clock() : ui__now()); ui__touch_tick(); ui__fr_tick(); ui__sb_tick(); ui__later_tick(); ui__toast_tick(); if (ui__e.states__dirty) { ui__apply_states(); } ui__settle(); let rounds = 0; while (rounds < 4 && ui__hk_tick()) { rounds = __sal_o32(rounds + 1); ui__e.dirty__view = true; ui__settle(); } ui__late_focus(); ui__anim_tick(); if (ui__e.dirty__layout) { ui__e.dirty__layout = false; ui__relayout(); } if (ui__e.dirty__place) { ui__e.dirty__place = false; ui__place_all(); } if (__sal_len(ui__rs_list) > 0) { ui__rs_check(); if (ui__e.dirty__layout) { ui__e.dirty__layout = false; ui__relayout(); } } ui__lv_check(); ui__brush_check(); ui__xf_update(); ui__anims_running(); ui__loose_sweep(); ui__sf_sweep(); ui__md_sync(); ui__lv_media(); ui__lv_numbers(); ui__wv_sync(); ui__update_ime(); ui__sh_check(); ui__kb_frame(); ui__diff_records(); } 17
 ui__ensure_canvas539
 function ui__ensure_canvas() { let pw = Math.min(Math.max(Math.trunc(ceil(ui__e.width * ui__e.scale)) || 0, -2147483648), 2147483647); let ph = Math.min(Math.max(Math.trunc(ceil(ui__e.height * ui__e.scale)) || 0, -2147483648), 2147483647); if (ui__e.has__canvas && ui__e.canvas.width === pw && ui__e.canvas.height === ph) { return false; } if (ui__e.has__canvas) { paint_Canvas_Free(ui__e.canvas); } { const __val = paint_NewCanvas(pw, ph); ui__e.canvas = __salc_paint_2eCanvas_576445936(__val); } ui__e.has__canvas = true; return true; } 15
 ui__paint_frame914
@@ -372637,7 +372866,9 @@ function __salc_typeset_2ePlacedObject_1652371465(o){return{object:o.object,line
 __salc_typeset_2eInlinePiece_1345245089129
 function __salc_typeset_2eInlinePiece_1345245089(o){return{box:o.box,line:o.line,x:o.x,width:o.width,left:o.left,right:o.right};}38
 __salc_typeset_2eGlyphCache_1795764940164
-function __salc_typeset_2eGlyphCache_1795764940(o){return{capacity:o.capacity,bytes:o.bytes,hits:o.hits,misses:o.misses,clock:o.clock,slots:o.slots,index:o.index};}31
+function __salc_typeset_2eGlyphCache_1795764940(o){return{capacity:o.capacity,bytes:o.bytes,hits:o.hits,misses:o.misses,clock:o.clock,slots:o.slots,index:o.index};}29
+__salc_ui_2e__LvNum_87090184997
+function __salc_ui_2e__LvNum_870901849(o){return{uid:o.uid,what:o.what,kept:o.kept,live:o.live};}31
 __salc_ui_2e__Player_1378746664273
 function __salc_ui_2e__Player_1378746664(o){return{uid:o.uid,number:o.number,src:o.src,state:o.state,told:o.told,playing:o.playing,ends:o.ends,seeks:o.seeks,volume:o.volume,muted:o.muted,loop:o.loop,duration:o.duration,time:o.time,seq:o.seq,width:o.width,height:o.height};}30
 __salc_core_2eError_2133232742336
@@ -399399,6 +399630,86 @@ pub const live_paused := LayoutAttribute {
 generated_name = "data-paused"
 value_type = "bool"
 elements = ["video", "audio"]
+}
+@en "scroll top"
+@fa "جای پیمایش"
+pub const live_scroll_top := LayoutAttribute {
+generated_name = "data-scroll-top"
+value_type = "string"
+}
+@en "scroll start"
+@fa "جای پیمایش افقی"
+pub const live_scroll_start := LayoutAttribute {
+generated_name = "data-scroll-start"
+value_type = "string"
+}
+@en "selection start"
+@fa "ابتدای گزینش"
+pub const live_selection_start := LayoutAttribute {
+generated_name = "data-selection-start"
+value_type = "string"
+elements = [
+"input", "textarea input"
+]
+}
+@en "selection end"
+@fa "انتهای گزینش"
+pub const live_selection_end := LayoutAttribute {
+generated_name = "data-selection-end"
+value_type = "string"
+elements = [
+"input", "textarea input"
+]
+}
+@en "play position"
+@fa "جای پخش"
+pub const live_play_position := LayoutAttribute {
+generated_name = "data-play-position"
+value_type = "string"
+elements = ["video", "audio"]
+}
+@en "volume"
+@fa "بلندی صدا"
+pub const live_volume := LayoutAttribute {
+generated_name = "data-volume"
+value_type = "string"
+elements = ["video", "audio"]
+}
+@en "live scroll top"
+@fa "رخداد جای پیمایش"
+pub const on_live_scroll_top := LayoutAttribute {
+generated_name = "onlivescrolltop"
+value_type = "code"
+}
+@en "live scroll start"
+@fa "رخداد جای پیمایش افقی"
+pub const on_live_scroll_start := LayoutAttribute {
+generated_name = "onlivescrollstart"
+value_type = "code"
+}
+@en "live selection start"
+@fa "رخداد ابتدای گزینش"
+pub const on_live_selection_start := LayoutAttribute {
+generated_name = "onliveselectionstart"
+value_type = "code"
+}
+@en "live selection end"
+@fa "رخداد انتهای گزینش"
+pub const on_live_selection_end := LayoutAttribute {
+generated_name = "onliveselectionend"
+value_type = "code"
+}
+@en "live play position"
+@fa "رخداد جای پخش"
+pub const on_live_play_position := LayoutAttribute {
+generated_name = "onliveplayposition"
+value_type = "code"
+}
+@en "live volume"
+@fa "رخداد بلندی صدا"
+pub const on_live_volume := LayoutAttribute {
+generated_name = "onlivevolume"
+value_type = "code"
 }
 package layout
 @en "selector"
@@ -443576,7 +443887,13 @@ pub external_id: str = ""
 end
 salam-names-1
 3
-7442
+7502
+en2
+fa2
+en2
+fa2
+en2
+fa2
 en2
 fa2
 en2
@@ -444321,7 +444638,7 @@ en2
 fa2
 en2
 fa3
-7442
+7502
 ai19
 هوش مصنوعی8
 autograd30
@@ -444915,7 +445232,11 @@ dl33
 os/dpapi24
 دی پی ای پی آی5
 error6
-خطا17
+خطا8
+inputsim21
+ورود ساختگی19
+os/internal/appname30
+نام برنامه کنونی17
 os/internal/bluez25
 بلوتوث لینوکس20
 os/internal/bluezkit36
@@ -444991,7 +445312,9 @@ sshd23
 ssl14
 اس اس ال5
 stats8
-آمار8
+آمار5
+store10
+ذخیره8
 رشته3
 str4
 sync19
@@ -445066,7 +445389,7 @@ webhook11
 وب هوک7
 webpush15
 اعلان وب3
-7442
+7502
 ai2
 ai8
 autograd8
@@ -445660,7 +445983,11 @@ dl5
 dpapi5
 dpapi5
 error5
-error5
+error8
+inputsim8
+inputsim7
+appname7
+appname5
 bluez5
 bluez8
 bluezkit8
@@ -445736,7 +446063,9 @@ sshd3
 ssl3
 ssl5
 stats5
-stats3
+stats5
+store5
+store3
 str3
 str4
 sync4
@@ -553588,6 +553917,1182 @@ text := Format(_here())
 _release()
 ret text
 end
+@en "inputsim"
+@fa "ورود ساختگی"
+package inputsim
+import gui.shortcut
+import mem
+import str
+mut _error := ""
+@en "Button"
+@fa "دکمه"
+pub enum Button:
+@en "Left"
+@fa "چپ"
+Left
+@en "Middle"
+@fa "میانی"
+Middle
+@en "Right"
+@fa "راست"
+Right
+end
+struct _Chord:
+pub ctrl: bool = false
+pub alt: bool = false
+pub shift: bool = false
+pub meta: bool = false
+pub key: int = -1
+end
+func _fail(name: str): bool:
+_error = name
+ret false
+end
+func _done(): bool:
+_error = ""
+ret true
+end
+func _code_points(text: str, ok &: bool): Vector<int>:
+mut out := Vector {} as Vector<int>
+n := text.Len()
+mut i := 0
+ok = false
+until i < n:
+lead := (text[i] as int) & 255
+mut more := 0
+mut cp := lead
+mut low := 0
+if lead >= 0xF0 and lead <= 0xF4:
+more = 3
+cp = lead & 7
+low = 0x10000
+else lead >= 0xE0 and lead <= 0xEF:
+more = 2
+cp = lead & 15
+low = 0x800
+else lead >= 0xC2 and lead <= 0xDF:
+more = 1
+cp = lead & 31
+low = 0x80
+else lead >= 0x80:
+ret out
+end
+if i + more >= n:
+ret out
+end
+repeat more in k:
+next := (text[i + k + 1] as int) & 255
+if next < 0x80 or next > 0xBF:
+ret out
+end
+cp = (cp << 6) | (next & 63)
+end
+if cp < low or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+ret out
+end
+if cp != 13 or i + 1 >= n or text[i + 1] != '\n':
+out.Push(cp == 13 ? 10 : cp)
+end
+i += more + 1
+end
+ok = true
+ret out
+end
+func _key_index(name: str): int:
+if name.Len() == 1:
+c := name[0] as int
+if c >= 65 and c <= 90:
+ret c - 65
+end
+if c >= 97 and c <= 122:
+ret c - 97
+end
+if c >= 48 and c <= 57:
+ret 26 + c - 48
+end
+end
+repeat 12 in i:
+label := "F" + str.FromInt((i + 1) as i64)
+if name == label:
+ret 36 + i
+end
+end
+names := [
+"SPACE", "ENTER", "ESCAPE", "TAB", "BACKSPACE", "DELETE", "INSERT", "HOME", "END", "PAGEUP",
+"PAGEDOWN", "LEFT", "UP", "RIGHT", "DOWN", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`",
+"+"
+]
+mut wanted := name
+if name == "DEL":
+wanted = "DELETE"
+end
+if name == "INS":
+wanted = "INSERT"
+end
+if name == "PRIOR":
+wanted = "PAGEUP"
+end
+if name == "NEXT":
+wanted = "PAGEDOWN"
+end
+repeat len(names) in i:
+if names[i] == wanted:
+ret 48 + i
+end
+end
+ret -1
+end
+func _read_chord(accelerator: str, out &: _Chord): bool:
+a := shortcut.Parse(accelerator)
+mut wanted := 1
+if a.ctrl: wanted++ end
+if a.alt: wanted++ end
+if a.shift: wanted++ end
+if a.meta: wanted++ end
+mut parts := 1
+repeat accelerator.Len() in i:
+if accelerator[i] == '+':
+parts++
+end
+end
+valid := a.valid and parts == wanted
+key := valid ? _key_index(a.key) : -1
+mem.Free(a.normalized as void*)
+if not valid:
+ret _fail("SyntaxError")
+end
+if key < 0:
+ret _fail("NotSupportedError")
+end
+out = _Chord {
+ctrl = a.ctrl,
+alt = a.alt,
+shift = a.shift,
+meta = a.meta,
+key = key
+}
+ret true
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+ret _error
+end
+@en "MoveTo"
+@fa "بردن موشواره"
+pub func MoveTo(x: int, y: int): bool:
+ret _os_move(x, y)
+end
+@en "Click"
+@fa "کلیک"
+pub func Click(button: Button = Button.Left): bool:
+ret _os_button(button, true, true)
+end
+@en "ButtonDown"
+@fa "فشردن دکمه"
+pub func ButtonDown(button: Button = Button.Left): bool:
+ret _os_button(button, true, false)
+end
+@en "ButtonUp"
+@fa "رها کردن دکمه"
+pub func ButtonUp(button: Button = Button.Left): bool:
+ret _os_button(button, false, true)
+end
+@en "Scroll"
+@fa "پیمایش"
+pub func Scroll(dx: int, dy: int): bool:
+if dx < -100 or dx > 100 or dy < -100 or dy > 100:
+ret _fail("RangeError")
+end
+ret _os_scroll(dx, dy)
+end
+@en "TypeText"
+@fa "نوشتن متن"
+pub func TypeText(text: str): bool:
+mut ok := false
+points := _code_points(text, ok)
+if not ok:
+ret _fail("EncodingError")
+end
+ret _os_type(points)
+end
+@en "Press"
+@fa "زدن کلید"
+pub func Press(accelerator: str): bool:
+mut chord := _Chord {}
+if not _read_chord(accelerator, chord):
+ret false
+end
+ret _os_press(chord)
+end
+package inputsim
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import mem
+import os
+import os.dl
+import time
+const _SETTLE_MS := 40
+const _RESTORE_MS := 150
+func _x(name: str): void*:
+ret dl.Sym(dl.Open("libX11.so.6"), name)
+end
+func _xtest(name: str): void*:
+ret dl.Sym(dl.Open("libXtst.so.6"), name)
+end
+func _wayland(): bool:
+ret os.Env("WAYLAND_DISPLAY").Len() > 0 or os.Env("XDG_SESSION_TYPE") == "wayland"
+end
+func _cell(cells: int*, index: int): int*:
+ret ((cells as usize) + ((index * 4) as usize)) as int*
+end
+func _open(): void*:
+if _wayland() or _x("XOpenDisplay") == null or _xtest("XTestFakeKeyEvent") == null:
+_error = "NotSupportedError"
+ret null
+end
+open := _x("XOpenDisplay") as extern func (void*) void* display := open(null)
+if display == null:
+_error = "NotFoundError"
+ret null
+end
+query := _xtest("XTestQueryExtension") as extern func (void*, int*, int*, int*, int*) int
+cells := mem.AllocateZeroed(16 as u64) as int*
+found := query(display, cells, _cell(cells, 1), _cell(cells, 2), _cell(cells, 3))
+mem.Free(cells as void*)
+if found == 0:
+_close(display)
+_error = "NotSupportedError"
+ret null
+end
+ret display
+end
+func _sync(display: void*):
+sync := _x("XSync") as extern func (void*, int) int
+_r := sync(display, 0)
+end
+func _close(display: void*):
+close := _x("XCloseDisplay") as extern func (void*) int
+_r := close(display)
+end
+func _finish(display: void*, ok: bool): bool:
+_sync(display)
+_close(display)
+ret ok ? _done() : _fail("OperationError")
+end
+func _fake_key(display: void*, code: int, down: bool): bool:
+f := _xtest("XTestFakeKeyEvent") as extern func (void*, u32, int, usize) int
+ret f(display, code as u32, down ? 1 : 0, 0 as usize) != 0
+end
+func _fake_button(display: void*, button: int, down: bool): bool:
+f := _xtest("XTestFakeButtonEvent") as extern func (void*, u32, int, usize) int
+ret f(display, button as u32, down ? 1 : 0, 0 as usize) != 0
+end
+func _code_of(display: void*, sym: int): int:
+f := _x("XKeysymToKeycode") as extern func (void*, usize) u8
+ret f(display, sym as usize) as int
+end
+func _mapping(display: void*, first: int, count: int, per &: int): usize*:
+f := _x(
+"XGetKeyboardMapping"
+) as extern func (void*, u8, int, int*) usize* cell := mem.AllocateZeroed(4 as u64) as int*
+out := f(display, first as u8, count, cell)
+per = cell[0]
+mem.Free(cell as void*)
+ret out
+end
+func _free_x(data: void*):
+f := _x("XFree") as extern func (void*) int
+_r := f(data)
+end
+func _bind(display: void*, code: int, sym: int):
+f := _x("XChangeKeyboardMapping") as extern func (void*, int, int, usize*, int) int
+syms := mem.AllocateZeroed((2 * 8) as u64) as usize*
+syms[0] = sym as usize
+syms[1] = sym as usize
+_r := f(display, code, 2, syms, 1)
+mem.Free(syms as void*)
+end
+func _spares(display: void*): Vector<int>:
+mut out := Vector {} as Vector<int>
+range := _x(
+"XDisplayKeycodes"
+) as extern func (void*, int*, int*) int
+cells := mem.AllocateZeroed(8 as u64) as int*
+_r := range(display, cells, _cell(cells, 1))
+low := cells[0]
+high := cells[1]
+mem.Free(cells as void*)
+mut per := 0
+map := _mapping(display, low, high - low + 1, per)
+if map == null:
+ret out
+end
+repeat high - low + 1 in i:
+mut empty := true
+repeat per in k:
+if map[i * per + k] != (0 as usize):
+empty = false
+end
+end
+if empty:
+out.Push(low + i)
+end
+end
+_free_x(map as void*)
+ret out
+end
+func _wait_ms(ms: int):
+time.Sleep(ms)
+end
+func _sym_of_point(point: int): int:
+if point == 10:
+ret 0xFF0D
+end
+if point == 9:
+ret 0xFF09
+end
+if (point >= 0x20 and point <= 0x7E) or (point >= 0xA0 and point <= 0xFF):
+ret point
+end
+ret 0x01000000 | point
+end
+func _sym(key: int): int:
+if key < 26:
+ret 0x61 + key
+end
+if key < 36:
+ret 0x30 + key - 26
+end
+if key < 48:
+ret 0xFFBE + key - 36
+end
+syms := [
+0x20, 0xFF0D, 0xFF1B, 0xFF09, 0xFF08, 0xFFFF, 0xFF63, 0xFF50, 0xFF57, 0xFF55, 0xFF56, 0xFF51,
+0xFF52, 0xFF53, 0xFF54, 0x2D, 0x3D, 0x5B, 0x5D, 0x5C, 0x3B, 0x27, 0x2C, 0x2E, 0x2F, 0x60, 0x2B
+]
+ret syms[key - 48]
+end
+func _os_supported(): bool:
+before := _error
+display := _open()
+_error = before
+if display == null:
+ret false
+end
+_close(display)
+ret true
+end
+func _os_move(x: int, y: int): bool:
+display := _open()
+if display == null:
+ret false
+end
+screen_of := _x("XDefaultScreen") as extern func (void*) int
+width_of := _x("XDisplayWidth") as extern func (void*, int) int
+height_of := _x("XDisplayHeight") as extern func (void*, int) int
+screen := screen_of(display)
+if x < 0 or y < 0 or x >= width_of(display, screen) or y >= height_of(display, screen):
+_close(display)
+ret _fail("RangeError")
+end
+move := _xtest("XTestFakeMotionEvent") as extern func (void*, int, int, int, usize) int
+ret _finish(display, move(display, screen, x, y, 0 as usize) != 0)
+end
+func _os_button(button: Button, down: bool, up: bool): bool:
+display := _open()
+if display == null:
+ret false
+end
+number := button == Button.Left ? 1 : (button == Button.Middle ? 2 : 3)
+mut ok := true
+if down:
+ok = _fake_button(display, number, true)
+end
+if up:
+ok = _fake_button(display, number, false) and ok
+end
+ret _finish(display, ok)
+end
+func _notches(display: void*, button: int, count: int): bool:
+mut ok := true
+repeat count:
+ok = _fake_button(display, button, true) and ok
+ok = _fake_button(display, button, false) and ok
+end
+ret ok
+end
+func _os_scroll(dx: int, dy: int): bool:
+display := _open()
+if display == null:
+ret false
+end
+mut ok := _notches(display, dy < 0 ? 4 : 5, dy < 0 ? -dy : dy)
+ok = _notches(display, dx < 0 ? 6 : 7, dx < 0 ? -dx : dx) and ok
+ret _finish(display, ok)
+end
+func _type_batch(display: void*, syms: Vector<int>, spares: Vector<int>, from: int, last: int): bool:
+mut bound := HashMap {} as HashMap<int, int>
+mut used := 0
+repeat last - from in i:
+sym := syms.Get(from + i)
+if not bound.Has(sym):
+code := spares.Get(used)
+used++
+bound.Put(sym, code)
+_bind(display, code, sym)
+end
+end
+_sync(display)
+_wait_ms(_SETTLE_MS)
+mut ok := true
+repeat last - from in i:
+code := bound.Get(syms.Get(from + i))
+ok = _fake_key(display, code, true) and ok
+ok = _fake_key(display, code, false) and ok
+end
+_sync(display)
+_wait_ms(_RESTORE_MS)
+bound.Free()
+ret ok
+end
+func _batch_end(syms: Vector<int>, from: int, room: int): int:
+mut seen := HashMap {} as HashMap<int, bool>
+mut last := from
+until last < syms.Len() and (seen.Has(syms.Get(last)) or seen.Size() < room):
+seen.Put(syms.Get(last), true)
+last++
+end
+seen.Free()
+ret last
+end
+func _os_type(points: Vector<int>): bool:
+display := _open()
+if display == null:
+ret false
+end
+spares := _spares(display)
+if spares.Len() == 0:
+_close(display)
+ret _fail("NotSupportedError")
+end
+mut syms := Vector {} as Vector<int>
+each point in points:
+syms.Push(_sym_of_point(point))
+end
+mut ok := true
+mut from := 0
+until ok and from < syms.Len():
+last := _batch_end(syms, from, spares.Len())
+ok = _type_batch(display, syms, spares, from, last)
+from = last
+end
+each code in spares:
+_bind(display, code, 0)
+end
+ret _finish(display, ok)
+end
+func _os_press(chord: _Chord): bool:
+display := _open()
+if display == null:
+ret false
+end
+sym := _sym(chord.key)
+mut code := _code_of(display, sym)
+mut borrowed := 0
+mut shifted := false
+if code == 0:
+spares := _spares(display)
+if spares.Len() == 0:
+_close(display)
+ret _fail("NotSupportedError")
+end
+borrowed = spares.Get(0)
+code = borrowed
+_bind(display, code, sym)
+_sync(display)
+_wait_ms(_SETTLE_MS)
+else chord.key >= 48:
+mut per := 0
+map := _mapping(display, code, 1, per)
+if map != null:
+shifted = per > 1 and map[0] != (sym as usize) and map[1] == (sym as usize)
+_free_x(map as void*)
+end
+end
+mut keys := Vector {} as Vector<int>
+if chord.ctrl: keys.Push(_code_of(display, 0xFFE3)) end
+if chord.alt: keys.Push(_code_of(display, 0xFFE9)) end
+if chord.shift or shifted: keys.Push(_code_of(display, 0xFFE1)) end
+if chord.meta: keys.Push(_code_of(display, 0xFFEB)) end
+keys.Push(code)
+mut held := 0
+mut ok := true
+until ok and held < keys.Len():
+ok = keys.Get(held) != 0 and _fake_key(display, keys.Get(held), true)
+if ok:
+held++
+end
+end
+until held > 0:
+held--
+ok = _fake_key(display, keys.Get(held), false) and ok
+end
+if borrowed != 0:
+_sync(display)
+_wait_ms(_RESTORE_MS)
+_bind(display, borrowed, 0)
+end
+ret _finish(display, ok)
+end
+end
+package inputsim
+if SALAM_OS_MAC and not defined(SALAM_JS):
+import mem
+import os.dl
+struct _Point:
+pub x: f64 = 0.0
+pub y: f64 = 0.0
+end
+func _mac(name: str): void*:
+ret dl.Sym(
+dl.Open("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"),
+name
+)
+end
+func _mac_release(object: void*):
+f := _mac("CFRelease") as extern func (void*)
+f(object)
+end
+func _trusted(): bool:
+f := _mac("AXIsProcessTrusted") as extern func () u8
+ret f() != (0 as u8)
+end
+func _ready(): bool:
+if _mac("CGEventPost") == null or _mac("AXIsProcessTrusted") == null:
+ret _fail("NotSupportedError")
+end
+if not _trusted():
+ret _fail("NotAllowedError")
+end
+ret true
+end
+func _post(event: void*): bool:
+if event == null:
+ret false
+end
+f := _mac("CGEventPost") as extern func (u32, void*)
+f(0 as u32, event)
+_mac_release(event)
+ret true
+end
+func _cursor(): _Point:
+make := _mac("CGEventCreate") as extern func (void*) void* event := make(null)
+if event == null:
+ret _Point {}
+end
+at := _mac("CGEventGetLocation") as extern func (void*) _Point
+out := at(event)
+_mac_release(event)
+ret out
+end
+func _held(button: int): bool:
+f := _mac("CGEventSourceButtonState") as extern func (i32, u32) u8
+ret f(0 as i32, button as u32) != (0 as u8)
+end
+func _mouse_event(kind: int, at: _Point, button: int): bool:
+f := _mac(
+"CGEventCreateMouseEvent"
+) as extern func (void*, u32, _Point, u32) void* ret _post(
+f(null, kind as u32, at, button as u32)
+)
+end
+func _key_event(code: int, down: bool, flags: u64): bool:
+make := _mac(
+"CGEventCreateKeyboardEvent"
+) as extern func (void*, u16, u8) void* event := make(
+null, code as u16, (down ? 1 : 0) as u8
+)
+if event == null:
+ret false
+end
+set := _mac("CGEventSetFlags") as extern func (void*, u64)
+set(event, flags)
+ret _post(event)
+end
+func _text_event(units: u16*, count: int, down: bool): bool:
+make := _mac(
+"CGEventCreateKeyboardEvent"
+) as extern func (void*, u16, u8) void* event := make(
+null, 0 as u16, (down ? 1 : 0) as u8
+)
+if event == null:
+ret false
+end
+set_flags := _mac("CGEventSetFlags") as extern func (void*, u64)
+set_flags(event, 0 as u64)
+set := _mac("CGEventKeyboardSetUnicodeString") as extern func (void*, usize, u16*)
+set(event, count as usize, units)
+ret _post(event)
+end
+func _os_supported(): bool:
+ret _mac("CGEventPost") != null
+end
+func _os_move(x: int, y: int): bool:
+if not _ready():
+ret false
+end
+mut kind := 5
+mut button := 0
+if _held(0):
+kind = 6
+else _held(1):
+kind = 7
+button = 1
+else _held(2):
+kind = 27
+button = 2
+end
+if not _mouse_event(kind, _Point { x = x as f64, y = y as f64 }, button):
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_button(button: Button, down: bool, up: bool): bool:
+if not _ready():
+ret false
+end
+number := button == Button.Left ? 0 : (button == Button.Right ? 1 : 2)
+kind := button == Button.Left ? 1 : (button == Button.Right ? 3 : 25)
+at := _cursor()
+mut ok := true
+if down:
+ok = _mouse_event(kind, at, number)
+end
+if up:
+ok = _mouse_event(kind + 1, at, number) and ok
+end
+if not ok:
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_scroll(dx: int, dy: int): bool:
+if not _ready():
+ret false
+end
+found := _mac("CGEventCreateScrollWheelEvent2")
+if found == null:
+ret _fail("NotSupportedError")
+end
+f := found as extern func (void*, u32, u32, i32, i32, i32) void* if not _post(
+f(null, 1 as u32, 2 as u32, -dy, -dx, 0 as i32)
+):
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_type(points: Vector<int>): bool:
+if not _ready():
+ret false
+end
+units := mem.AllocateZeroed(4 as u64) as u16*
+mut ok := true
+each point in points:
+if not ok:
+break
+end
+if point == 10 or point == 9:
+code := point == 10 ? 36 : 48
+ok = _key_event(code, true, 0 as u64)
+ok = _key_event(code, false, 0 as u64) and ok
+else:
+mut count := 1
+if point > 0xFFFF:
+rest := point - 0x10000
+units[0] = (0xD800 + (rest >> 10)) as u16
+units[1] = (0xDC00 + (rest & 0x3FF)) as u16
+count = 2
+else:
+units[0] = point as u16
+end
+ok = _text_event(units, count, true)
+ok = _text_event(units, count, false) and ok
+end
+end
+mem.Free(units as void*)
+if not ok:
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _mac_code(key: int): int:
+letters := [
+0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
+]
+digits := [29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
+functions := [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+named := [
+49, 36, 53, 48, 51, 117, 114, 115, 119, 116, 121, 123, 126, 124, 125, 27, 24, 33, 30, 42, 41, 39,
+43, 47, 44, 50, 24
+]
+if key < 26:
+ret letters[key]
+end
+if key < 36:
+ret digits[key - 26]
+end
+if key < 48:
+ret functions[key - 36]
+end
+ret named[key - 48]
+end
+func _os_press(chord: _Chord): bool:
+if not _ready():
+ret false
+end
+mut codes := Vector {} as Vector<int>
+mut bits := Vector {} as Vector<int>
+if chord.ctrl:
+codes.Push(59)
+bits.Push(0x40000)
+end
+if chord.alt:
+codes.Push(58)
+bits.Push(0x80000)
+end
+if chord.shift or chord.key == 74:
+codes.Push(56)
+bits.Push(0x20000)
+end
+if chord.meta:
+codes.Push(55)
+bits.Push(0x100000)
+end
+mut flags := 0 as u64
+mut held := 0
+mut ok := true
+until ok and held < codes.Len():
+flags |= bits.Get(held) as u64
+ok = _key_event(codes.Get(held), true, flags)
+if ok:
+held++
+end
+end
+if ok:
+ok = _key_event(_mac_code(chord.key), true, flags)
+ok = _key_event(_mac_code(chord.key), false, flags) and ok
+end
+until held > 0:
+held--
+flags &= (0x1F0000 as u64) ^ (bits.Get(held) as u64)
+ok = _key_event(codes.Get(held), false, flags) and ok
+end
+if not ok:
+ret _fail("OperationError")
+end
+ret _done()
+end
+end
+package inputsim
+if defined(SALAM_JS) or (not SALAM_OS_WINDOWS and not SALAM_OS_MAC and (not SALAM_OS_LINUX or SALAM_OS_ANDROID)):
+func _os_supported(): bool:
+ret false
+end
+func _os_move(_x: int, _y: int): bool:
+ret _fail("NotSupportedError")
+end
+func _os_button(_button: Button, _down: bool, _up: bool): bool:
+ret _fail("NotSupportedError")
+end
+func _os_scroll(_dx: int, _dy: int): bool:
+ret _fail("NotSupportedError")
+end
+func _os_type(_points: Vector<int>): bool:
+ret _fail("NotSupportedError")
+end
+func _os_press(_chord: _Chord): bool:
+ret _fail("NotSupportedError")
+end
+end
+package inputsim
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import mem
+extern:
+func LoadLibraryA(name: str): void*
+func GetProcAddress(module: void*, name: str): void*
+end
+if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+const _UNION := 4
+const _SIZE := 28
+else:
+const _UNION := 8
+const _SIZE := 40
+end
+struct _In:
+pub mouse: bool = false
+pub x: int = 0
+pub y: int = 0
+pub data: int = 0
+pub vk: int = 0
+pub scan: int = 0
+pub flags: int = 0
+end
+func _proc(library: str, name: str): void*:
+module := LoadLibraryA(library)
+ret module == null ? null as void* : GetProcAddress(module, name)
+end
+func _metric(index: int): int:
+f := _proc("user32.dll", "GetSystemMetrics") as extern stdcall func (i32) i32
+ret f(index)
+end
+func _dpi_context(context: void*): void*:
+proc := _proc("user32.dll", "SetThreadDpiAwarenessContext")
+if proc == null:
+ret null
+end
+set := proc as extern stdcall func (void*) void* ret set(context)
+end
+func _aware(): void*:
+ret _dpi_context(-4 as i64 as void*)
+end
+func _restore(previous: void*):
+if previous != null:
+_old := _dpi_context(previous)
+end
+end
+func _close(handle: void*):
+f := _proc("kernel32.dll", "CloseHandle") as extern stdcall func (void*) i32
+_r := f(handle)
+end
+func _integrity(process: void*): int:
+open := _proc(
+"advapi32.dll", "OpenProcessToken"
+) as extern stdcall func (void*, u32, void*) i32
+last_error := _proc("kernel32.dll", "GetLastError") as extern stdcall func () u32
+cell := mem.AllocateZeroed(8 as u64)
+opened := open(process, 8 as u32, cell)
+code := last_error()
+token := (cell as usize*)[0] as void*
+mem.Free(cell)
+if opened == (0 as i32):
+ret code == (5 as u32) ? 0x7FFFFFFF : -1
+end
+query := _proc(
+"advapi32.dll", "GetTokenInformation"
+) as extern stdcall func (void*, i32, void*, u32, u32*) i32
+count := _proc(
+"advapi32.dll", "GetSidSubAuthorityCount"
+) as extern stdcall func (void*) u8* part := _proc(
+"advapi32.dll", "GetSidSubAuthority"
+) as extern stdcall func (void*, u32) u32* label := mem.AllocateZeroed(128 as u64)
+size := mem.AllocateZeroed(4 as u64) as u32*
+mut level := -1
+if query(token, 25 as i32, label, 128 as u32, size) != (0 as i32):
+sid := (label as usize*)[0] as void*
+n := count(sid)[0] as int
+if n > 0:
+level = part(sid, (n - 1) as u32)[0] as int
+end
+end
+mem.Free(size as void*)
+mem.Free(label)
+_close(token)
+ret level
+end
+func _blocked(window: void*): bool:
+if window == null:
+ret false
+end
+owner := _proc(
+"user32.dll", "GetWindowThreadProcessId"
+) as extern stdcall func (void*, u32*) u32
+cell := mem.AllocateZeroed(4 as u64) as u32*
+_thread := owner(window, cell)
+pid := cell[0]
+mem.Free(cell as void*)
+open := _proc(
+"kernel32.dll", "OpenProcess"
+) as extern stdcall func (u32, i32, u32) void* process := open(0x1000 as u32, 0 as i32, pid)
+if process == null:
+ret false
+end
+theirs := _integrity(process)
+_close(process)
+current := _proc(
+"kernel32.dll", "GetCurrentProcess"
+) as extern stdcall func () void* mine := _integrity(current())
+ret mine >= 0 and theirs > mine
+end
+func _focused_blocked(): bool:
+f := _proc(
+"user32.dll", "GetForegroundWindow"
+) as extern stdcall func () void* ret _blocked(f())
+end
+func _pointed_blocked(): bool:
+at := mem.AllocateZeroed(8 as u64)
+cursor := _proc("user32.dll", "GetCursorPos") as extern stdcall func (void*) i32
+mut window := null as void*
+if cursor(at) != (0 as i32):
+under := _proc(
+"user32.dll", "WindowFromPoint"
+) as extern stdcall func (i64) void* window = under((at as i64*)[0])
+end
+mem.Free(at)
+ret _blocked(window)
+end
+func _put(at: u8*, offset: int, value: int):
+(((at as i64) + (offset as i64)) as i32*)[0] = value
+end
+func _send(events: Vector<_In>): int:
+n := events.Len()
+if n == 0:
+ret 0
+end
+buffer := mem.AllocateZeroed((n * _SIZE) as u64) as u8*
+scan_of := _proc("user32.dll", "MapVirtualKeyW") as extern stdcall func (u32, u32) u32
+repeat n in i:
+e := events.Get(i)
+at := ((buffer as i64) + ((i * _SIZE) as i64)) as u8*
+if e.mouse:
+_put(at, _UNION, e.x)
+_put(at, _UNION + 4, e.y)
+_put(at, _UNION + 8, e.data)
+_put(at, _UNION + 12, e.flags)
+else:
+_put(at, 0, 1)
+mut scan := e.scan
+if e.vk != 0:
+scan = scan_of(e.vk as u32, 0 as u32) as int
+end
+_put(at, _UNION, e.vk | (scan << 16))
+_put(at, _UNION + 4, e.flags)
+end
+end
+f := _proc("user32.dll", "SendInput") as extern stdcall func (u32, void*, i32) u32
+sent := f(n as u32, buffer as void*, _SIZE) as int
+mem.Free(buffer as void*)
+ret sent
+end
+func _mouse(flags: int, data: int): _In:
+ret _In { mouse = true, flags = flags, data = data }
+end
+func _key(vk: int, up: bool): _In:
+extended := (vk >= 0x21 and vk <= 0x28) or vk == 0x2D or vk == 0x2E or vk == 0x5B
+mut flags := extended ? 1 : 0
+if up:
+flags |= 2
+end
+ret _In { vk = vk, flags = flags }
+end
+func _unit(code: int, up: bool): _In:
+ret _In { scan = code, flags = up ? 6 : 4 }
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_move(x: int, y: int): bool:
+previous := _aware()
+width := _metric(78)
+height := _metric(79)
+if x < 0 or y < 0 or x >= width or y >= height:
+_restore(previous)
+ret _fail("RangeError")
+end
+across := (((x as i64) * (65536 as i64) + ((width - 1) as i64)) / (width as i64)) as int
+down := (((y as i64) * (65536 as i64) + ((height - 1) as i64)) / (height as i64)) as int
+mut events := Vector {} as Vector<_In>
+events.Push(_In {
+mouse = true,
+x = across,
+y = down,
+flags = 0xC001
+})
+sent := _send(events)
+_restore(previous)
+if sent != 1:
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_button(button: Button, down: bool, up: bool): bool:
+previous := _aware()
+blocked := _pointed_blocked()
+_restore(previous)
+if blocked:
+ret _fail("NotAllowedError")
+end
+press := button == Button.Left ? 0x0002 : (button == Button.Middle ? 0x0020 : 0x0008)
+mut events := Vector {} as Vector<_In>
+if down:
+events.Push(_mouse(press, 0))
+end
+if up:
+events.Push(_mouse(press << 1, 0))
+end
+sent := _send(events)
+if sent != events.Len():
+if sent == 1 and down and up:
+mut release := Vector {} as Vector<_In>
+release.Push(_mouse(press << 1, 0))
+_again := _send(release)
+end
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_scroll(dx: int, dy: int): bool:
+previous := _aware()
+blocked := _pointed_blocked()
+_restore(previous)
+if blocked:
+ret _fail("NotAllowedError")
+end
+mut events := Vector {} as Vector<_In>
+if dy != 0:
+events.Push(_mouse(0x0800, -dy * 120))
+end
+if dx != 0:
+events.Push(_mouse(0x1000, dx * 120))
+end
+if _send(events) != events.Len():
+ret _fail("OperationError")
+end
+ret _done()
+end
+func _os_type(points: Vector<int>): bool:
+if _focused_blocked():
+ret _fail("NotAllowedError")
+end
+each point in points:
+mut events := Vector {} as Vector<_In>
+if point == 10 or point == 9:
+vk := point == 10 ? 0x0D : 0x09
+events.Push(_key(vk, false))
+events.Push(_key(vk, true))
+else point > 0xFFFF:
+rest := point - 0x10000
+high := 0xD800 + (rest >> 10)
+low := 0xDC00 + (rest & 0x3FF)
+events.Push(_unit(high, false))
+events.Push(_unit(low, false))
+events.Push(_unit(high, true))
+events.Push(_unit(low, true))
+else:
+events.Push(_unit(point, false))
+events.Push(_unit(point, true))
+end
+sent := _send(events)
+if sent != events.Len():
+_release(events, sent)
+ret _fail("OperationError")
+end
+end
+ret _done()
+end
+func _release(events: Vector<_In>, sent: int):
+half := events.Len() / 2
+mut ups := Vector {} as Vector<_In>
+repeat half in i:
+up := half + i
+if sent > i and sent <= up:
+ups.Push(events.Get(up))
+end
+end
+_again := _send(ups)
+end
+func _vk(key: int): int:
+if key < 26:
+ret 0x41 + key
+end
+if key < 36:
+ret 0x30 + key - 26
+end
+if key < 48:
+ret 0x70 + key - 36
+end
+codes := [
+0x20, 0x0D, 0x1B, 0x09, 0x08, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0xBD,
+0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF, 0xC0, 0xBB
+]
+ret codes[key - 48]
+end
+func _os_press(chord: _Chord): bool:
+if _focused_blocked():
+ret _fail("NotAllowedError")
+end
+mut keys := Vector {} as Vector<int>
+if chord.ctrl: keys.Push(0x11) end
+if chord.alt: keys.Push(0x12) end
+if chord.shift: keys.Push(0x10) end
+if chord.meta: keys.Push(0x5B) end
+keys.Push(_vk(chord.key))
+n := keys.Len()
+mut events := Vector {} as Vector<_In>
+repeat n in i:
+events.Push(_key(keys.Get(i), false))
+end
+repeat n in i:
+events.Push(_key(keys.Get(n - 1 - i), true))
+end
+sent := _send(events)
+if sent != 2 * n:
+mut held := sent < n ? sent : 2 * n - sent
+mut ups := Vector {} as Vector<_In>
+until held > 0:
+held--
+ups.Push(_key(keys.Get(held), true))
+end
+_again := _send(ups)
+ret _fail("OperationError")
+end
+ret _done()
+end
+end
+@en "os/internal/appname"
+@fa "نام برنامه کنونی"
+package appname
+import filepath
+import mem
+import os
+import str
+mut _name := ""
+@en "Name"
+@fa "نام"
+pub func Name(): str:
+if _name.Len() > 0:
+ret _name
+end
+args := os.Args()
+_name = str.Clone("salam-app")
+if args.Len() > 0 and args.Get(0).Len() > 0:
+base := filepath.Base(args.Get(0))
+low := str.Lower(base)
+mut n := base.Len()
+if n > 4 and str.EndsWith(low, ".exe"):
+n -= 4
+end
+if n > 0:
+mem.Free(_name as void*)
+_name = base.Substr(0, n)
+end
+if _name.StartsWith("salam-run-"):
+mem.Free(_name as void*)
+_name = str.Clone("salam-run")
+end
+mem.Free(low as void*)
+mem.Free(base as void*)
+end
+each a in args:
+mem.Free(a as void*)
+end
+args.Free()
+ret _name
+end
 @en "os/internal/bluez"
 @fa "بلوتوث لینوکس"
 package bluez
@@ -579490,7 +580995,7 @@ flow,phrasing0
 01
 01
 14
-101310
+102510
 aria label10
 aria-label0
 0
@@ -585799,6 +587304,150 @@ video,audio0
 مکث شده1
 21
 31
+01
+01
+01
+010
+scroll top15
+data-scroll-top0
+0
+0
+19
+جای پیمایش1
+21
+01
+01
+01
+01
+012
+scroll start17
+data-scroll-start0
+0
+0
+28
+جای پیمایش افقی1
+21
+01
+01
+01
+01
+015
+selection start20
+data-selection-start0
+20
+input,textarea input0
+23
+ابتدای گزینش1
+21
+01
+01
+01
+01
+013
+selection end18
+data-selection-end0
+20
+input,textarea input0
+23
+انتهای گزینش1
+21
+01
+01
+01
+01
+013
+play position18
+data-play-position0
+11
+video,audio0
+13
+جای پخش1
+21
+01
+01
+01
+01
+06
+volume11
+data-volume0
+11
+video,audio0
+17
+بلندی صدا1
+21
+01
+01
+01
+01
+015
+live scroll top15
+onlivescrolltop0
+0
+0
+30
+رخداد جای پیمایش1
+22
+261
+01
+01
+01
+017
+live scroll start17
+onlivescrollstart0
+0
+0
+39
+رخداد جای پیمایش افقی1
+22
+261
+01
+01
+01
+020
+live selection start20
+onliveselectionstart0
+0
+0
+34
+رخداد ابتدای گزینش1
+22
+261
+01
+01
+01
+018
+live selection end18
+onliveselectionend0
+0
+0
+34
+رخداد انتهای گزینش1
+22
+261
+01
+01
+01
+018
+live play position18
+onliveplayposition0
+0
+0
+24
+رخداد جای پخش1
+22
+261
+01
+01
+01
+011
+live volume12
+onlivevolume0
+0
+0
+28
+رخداد بلندی صدا1
+22
+261
 01
 01
 01
@@ -594469,7 +596118,7 @@ wbr17
 11
 11
 24
-18319
+18559
 arialabel32
 برچسبدسترسیپذیری10
 ariahidden36
@@ -595285,7 +596934,31 @@ focused20
 inview10
 دردید6
 paused12
-مکثشده8
+مکثشده9
+scrolltop18
+جایپیمایش11
+scrollstart26
+جایپیمایشافقی14
+selectionstart22
+ابتدایگزینش12
+selectionend22
+انتهایگزینش12
+playposition12
+جایپخش6
+volume16
+بلندیصدا13
+livescrolltop28
+رخدادجایپیمایش15
+livescrollstart36
+رخدادجایپیمایشافقی18
+liveselectionstart32
+رخدادابتدایگزینش16
+liveselectionend32
+رخدادانتهایگزینش16
+liveplayposition22
+رخدادجایپخش10
+livevolume26
+رخدادبلندیصدا8
 selector14
 گزینشگر9
 condition6
@@ -596301,7 +597974,7 @@ zindex18
 ترتیبلایه4
 zoom18
 بزرگنمایی4
-183110
+185510
 aria label10
 aria label11
 aria hidden11
@@ -597117,7 +598790,31 @@ focused7
 in view7
 in view6
 paused6
-paused8
+paused10
+scroll top10
+scroll top12
+scroll start12
+scroll start15
+selection start15
+selection start13
+selection end13
+selection end13
+play position13
+play position6
+volume6
+volume15
+live scroll top15
+live scroll top17
+live scroll start17
+live scroll start20
+live selection start20
+live selection start18
+live selection end18
+live selection end18
+live play position18
+live play position11
+live volume11
+live volume8
 selector8
 selector9
 condition9
@@ -598133,7 +599830,7 @@ z index7
 z index4
 zoom4
 zoom4
-18311
+18551
 11
 21
 11
@@ -598675,6 +600372,30 @@ zoom4
 21
 21
 21
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
+21
+11
 21
 11
 21
@@ -658461,6 +660182,214 @@ if hi >= n: hi = n - 1 end
 frac := pos - (lo as f64)
 out := c.Get(lo) + (c.Get(hi) - c.Get(lo)) * frac
 ret out
+end
+package store
+if not defined(SALAM_JS) and not defined(SALAM_SERVER):
+import filepath
+import fs
+import mem
+import os
+import str
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_path(kind: int): str
+end
+else:
+import os.desktop.paths
+import os.internal.appname
+end
+mut _read := false
+mut _file := ""
+mut _keys := Vector {} as Vector<str>
+mut _values := Vector {} as Vector<str>
+func _folder(): str:
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+ret str.Clone(salam_host_path(0))
+else:
+ret paths.AppDataDir(appname.Name())
+end
+end
+func _path(): str:
+if _file.Len() == 0:
+folder := _folder()
+if folder.Len() > 0:
+_file = filepath.Join(folder, "store.txt")
+end
+mem.Free(folder as void*)
+end
+ret _file
+end
+func _pack(text: str): str:
+mut out := str.Clone(text)
+each i, from in ["\\", "\n", "\r", "\t"]:
+next := str.Replace(out, from, ["\\\\", "\\n", "\\r", "\\t"][i])
+mem.Free(out as void*)
+out = next
+end
+ret out
+end
+func _unpack(text: str): str:
+if text.Find("\\") < 0:
+ret str.Clone(text)
+end
+mut out := ""
+mut from := 0
+mut i := 0
+until i + 1 < text.Len():
+if text.Substr(i, 1) != "\\":
+i++
+continue
+end
+out += text.Substr(from, i - from)
+mark := text.Substr(i + 1, 1)
+out += mark == "n" ? "\n" : (mark == "r" ? "\r" : (mark == "t" ? "\t" : mark))
+i += 2
+from = i
+end
+ret out + text.Substr(from, text.Len() - from)
+end
+func _place(key: str): int:
+each i, k in _keys:
+if k == key:
+ret i
+end
+end
+ret -1
+end
+func _load():
+if _read:
+ret
+end
+_read = true
+path := _path()
+if not os.Exists(path):
+ret
+end
+each line in str.Split(fs.ReadText(path), "\n"):
+cut := line.Find("\t")
+if cut > 0:
+_keys.Push(_unpack(line.Substr(0, cut)))
+_values.Push(_unpack(line.Substr(cut + 1, line.Len() - cut - 1)))
+end
+end
+end
+func _save(): bool:
+path := _path()
+if path.Len() == 0:
+ret false
+end
+folder := filepath.Dir(path)
+ready := os.Exists(folder) or os.MkdirAll(folder) == 0
+mem.Free(folder as void*)
+if not ready:
+ret false
+end
+mut lines := Vector {} as Vector<str>
+each i, k in _keys:
+if _values[i].Len() > 0:
+lines.Push(_pack(k))
+lines.Push("\t")
+lines.Push(_pack(_values[i]))
+lines.Push("\n")
+end
+end
+text := str.Join(lines, "")
+each i, part in lines:
+if i % 2 == 0:
+mem.Free(part as void*)
+end
+end
+lines.Free()
+defer mem.Free(text as void*)
+if text.Len() == 0:
+ret not os.Exists(path) or os.Remove(path) == 0
+end
+ret fs.AtomicWrite(path, text) == 0
+end
+func _os_get(key: str): str:
+_load()
+at := _place(key)
+ret str.Clone(at < 0 ? "" : _values[at])
+end
+func _os_set(key: str, value: str): bool:
+_load()
+at := _place(key)
+if at < 0:
+if value.Len() == 0:
+ret true
+end
+_keys.Push(str.Clone(key))
+_values.Push(str.Clone(value))
+else _values[at] == value:
+ret true
+else:
+mem.Free(_values[at] as void*)
+_values[at] = str.Clone(value)
+end
+ret _save()
+end
+end
+package store
+if defined(SALAM_SERVER):
+import str
+func _os_get(_key: str): str:
+ret str.Clone("")
+end
+func _os_set(_key: str, _value: str): bool:
+ret false
+end
+end
+@en "store"
+@fa "ذخیره"
+package store
+import mem
+import str
+@en "Get"
+@fa "خواندن"
+pub func Get(key: str, fallback: str = ""): str:
+value := _os_get(key)
+if value.Len() > 0:
+ret value
+end
+mem.Free(value as void*)
+ret str.Clone(fallback)
+end
+@en "GetInt"
+@fa "خواندن عدد"
+pub func GetInt(key: str, fallback: int = 0): int:
+value := _os_get(key)
+defer mem.Free(value as void*)
+n := value.ToInt()
+ret n == 0 and value != "0" ? fallback : n
+end
+@en "Set"
+@fa "نوشتن"
+pub func Set(key: str, value: str): bool:
+if key.Len() == 0:
+ret false
+end
+ret _os_set(key, value)
+end
+@en "SetInt"
+@fa "نوشتن عدد"
+pub func SetInt(key: str, value: int): bool:
+text := str.FromInt(value)
+defer mem.Free(text as void*)
+ret Set(key, text)
+end
+package store
+if defined(SALAM_JS):
+extern:
+func salam_js_lsget_s(key: str): str
+func salam_js_lsset_s(key: str, value: str)
+end
+func _os_get(key: str): str:
+ret salam_js_lsget_s(key)
+end
+func _os_set(key: str, value: str): bool:
+salam_js_lsset_s(key, value)
+ret salam_js_lsget_s(key) == value
+end
 end
 package str
 @en "Len"

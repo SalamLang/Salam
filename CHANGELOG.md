@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A compiler run on a file or folder inside a Salam source checkout uses that checkout's `std/`, so `salam build compiler/` no longer fails against the older standard library of the installed release. `--stdlib-path` and `SALAM_STD` still win.
 - Two phones can talk over Bluetooth without internet. `device.bleserver` (`دستگاه.سرویس دهنده بلوتوث`) makes a phone a Bluetooth Low Energy server on Android, iOS and Linux: it advertises its own services, answers reads, receives writes, notifies subscribers and tells when a client is gone. `device.rfcomm` (`دستگاه.بلوتوث کلاسیک`) opens Classic Bluetooth serial links on Android and Linux: paired devices, search, discoverable mode, listen, connect, send and receive. Apps that use them get the advertising permission of Android 12 and newer. Checked on Linux against a stand-in BlueZ; the phone code is compiled only and was not tried with real Bluetooth.
 - New `device.soundfx` package (`جلوه صدا`): the short sounds of a game. Sounds are loaded once and up to 32 play at the same time with their own volume, side, speed and repeat, on Android, iOS, Linux, Windows, macOS and the web. `sound.SetLowLatency` (`تنظیم تاخیر کم`) asks for the playback stream with the shortest delay. Mixing is tested; the sound was not listened to on a phone.
 - A `canvas` element can be drawn on by the program, the same way on the web, on desktop, on Android and on iOS: `StartDrawing` gives a `gui.paint` canvas in the units of the page, `FinishDrawing` and `FinishDrawingPart` show it, and `DrawText` and `MeasureText` write shaped text on it, also turned and scaled. `OnFrame` runs code once per screen frame, `FrameReport` tells the frame rate and the slowest frame, and `Post` hands work from another thread to the page. An element with `touch action = "none"` gets every finger by itself as `pointerdown`, `pointermove`, `pointerup` and `pointercancel`, with the finger number and the position inside the element, and a touch taken away by Android or iOS now arrives as `pointercancel`. Drawing is done by the CPU. Checked headless on Linux and in headless Chromium, not on a phone.
@@ -600,6 +601,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On the js backend, a variable passed by reference is read after the arguments that follow it, and an index into it is fixed before they run, as on the native backends. A later argument that changed the variable or the index had its change lost or the write went to another element.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.

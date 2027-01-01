@@ -3070,6 +3070,41 @@ func lo_place_content(
     fb.Free()
 end
 
+// The name gui.ui has in the file being expanded, or "". The files of a project
+// also see the imports of its main file.
+func lo_ui_name(ex &: LoExpand, a &: at.Ast): str:
+    each prog in [ex.cur_prog, ex.root_prog]:
+        if prog == 0:
+            continue
+        end
+        repeat at.ChildCount(a, prog) in i:
+            d := at.Get(a, at.Child(a, prog, i))
+            if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
+                (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
+                ret lo_port_tail(d.name)
+            end
+        end
+    end
+    ret ""
+end
+
+// The function a handler names: one of this file, or else of the main file.
+func lo_named_func(ex &: LoExpand, a &: at.Ast, name: str): int:
+    each prog in [ex.cur_prog, ex.root_prog]:
+        if prog == 0:
+            continue
+        end
+        repeat at.ChildCount(a, prog) in i:
+            id := at.Child(a, prog, i)
+            d := at.Get(a, id)
+            if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+                ret id
+            end
+        end
+    end
+    ret 0
+end
+
 // lo_event_type gives the name gui.ui has in this file when a parameter is its
 // Event, and "" for any other type.
 func lo_event_type(ex &: LoExpand, a &: at.Ast, params: Vector<int>): str:
@@ -3081,15 +3116,9 @@ func lo_event_type(ex &: LoExpand, a &: at.Ast, params: Vector<int>): str:
         ret ""
     end
     name := at.Get(a, ty).name
-    repeat at.ChildCount(a, ex.cur_prog) in i:
-        d := at.Get(a, at.Child(a, ex.cur_prog, i))
-        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
-            (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
-            pkg := lo_port_tail(d.name)
-            if str.Equals(name, pkg + ".Event") or str.Equals(name, pkg + ".رخداد"):
-                ret pkg
-            end
-        end
+    pkg := lo_ui_name(ex, a)
+    if pkg.Len() > 0 and (str.Equals(name, pkg + ".Event") or str.Equals(name, pkg + ".رخداد")):
+        ret pkg
     end
     ret ""
 end
@@ -3118,37 +3147,34 @@ func lo_event_value(ex &: LoExpand, a &: at.Ast, vid: int): int:
     end
     v := at.Get(a, vid)
     if v.kind == at.AST_IDENTIFIER:
-        repeat at.ChildCount(a, ex.cur_prog) in i:
-            d := at.Get(a, at.Child(a, ex.cur_prog, i))
-            if d.kind != at.AST_FUNC_DEF or not str.Equals(d.name, v.name):
-                continue
-            end
-            pkg := lo_event_type(ex, a, d.list)
-            if pkg.Len() == 0:
-                ret vid
-            end
-            call := at.NewNode(a, at.AST_CALL)
-            copy_span(a, call, vid)
-            mut cn := at.Get(a, call)
-            cn.a = at.Clone(a, vid)
-            at.Put(a, call, cn)
-            at.AddChild(a, call, lo_event_read(a, pkg, vid))
-            stm := at.NewNode(a, at.AST_EXPR_STMT)
-            copy_span(a, stm, vid)
-            mut sn := at.Get(a, stm)
-            sn.a = call
-            at.Put(a, stm, sn)
-            blk := at.NewNode(a, at.AST_BLOCK)
-            copy_span(a, blk, vid)
-            at.AddChild(a, blk, stm)
-            lam := at.NewNode(a, at.AST_LAMBDA)
-            copy_span(a, lam, vid)
-            mut ln := at.Get(a, lam)
-            ln.a = blk
-            at.Put(a, lam, ln)
-            ret lam
+        fid := lo_named_func(ex, a, v.name)
+        if fid == 0:
+            ret vid
         end
-        ret vid
+        pkg := lo_event_type(ex, a, at.Get(a, fid).list)
+        if pkg.Len() == 0:
+            ret vid
+        end
+        call := at.NewNode(a, at.AST_CALL)
+        copy_span(a, call, vid)
+        mut cn := at.Get(a, call)
+        cn.a = at.Clone(a, vid)
+        at.Put(a, call, cn)
+        at.AddChild(a, call, lo_event_read(a, pkg, vid))
+        stm := at.NewNode(a, at.AST_EXPR_STMT)
+        copy_span(a, stm, vid)
+        mut sn := at.Get(a, stm)
+        sn.a = call
+        at.Put(a, stm, sn)
+        blk := at.NewNode(a, at.AST_BLOCK)
+        copy_span(a, blk, vid)
+        at.AddChild(a, blk, stm)
+        lam := at.NewNode(a, at.AST_LAMBDA)
+        copy_span(a, lam, vid)
+        mut ln := at.Get(a, lam)
+        ln.a = blk
+        at.Put(a, lam, ln)
+        ret lam
     end
     if v.kind != at.AST_LAMBDA or v.a == 0:
         ret vid
@@ -3704,14 +3730,7 @@ func lo_draw_expand(
         ex.errors++
         ret
     end
-    mut pkg := ""
-    repeat at.ChildCount(a, ex.cur_prog) in i:
-        d := at.Get(a, at.Child(a, ex.cur_prog, i))
-        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
-            (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
-            pkg = lo_port_tail(d.name)
-        end
-    end
+    pkg := lo_ui_name(ex, a)
     if pkg.Len() == 0:
         lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
                 "'draw' needs the package that has the painter; write 'import gui.ui' at the top of this file"

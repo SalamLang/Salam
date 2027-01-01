@@ -601,7 +601,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
-- A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows this also holds for paths with a backslash.
+- `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
+- A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.

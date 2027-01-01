@@ -114,6 +114,10 @@ func _fire_ev(node: int, ev: Event, bubbles: bool): bool:
     mut n := node
     mut any := false
     mut sent := ev
+    outer_stop := _ev_stop
+    outer_no := _ev_no
+    _ev_stop = false
+    _ev_no = false
     until n >= 0:
         if n < _e.dom.nodes.Len() and _e.dom.nodes[n].k != _K_TEXT:
             repeat _e.dom.ev_node.Len() in k:
@@ -135,11 +139,14 @@ func _fire_ev(node: int, ev: Event, bubbles: bool): bool:
                 end
             end
         end
-        if not bubbles:
+        if not bubbles or _ev_stop:
             break
         end
         n = n < _e.dom.nodes.Len() ? _e.dom.nodes[n].parent : -1
     end
+    _ev_prevented = _ev_no
+    _ev_stop = outer_stop
+    _ev_no = outer_no
     ret any
 end
 
@@ -626,11 +633,20 @@ func _first_control(node: int): int:
 end
 
 func _toggle_check(node: int):
+    mut before := -1
+    if _flip_check(node, before):
+        _fire(node, "input", true)
+        _fire(node, "change", true)
+    end
+end
+
+// 'before' gets the radio button that was on, for _unflip_check.
+func _flip_check(node: int, before &: int): bool:
     t := _input_type(node)
     is_on := _is_checked(node)
     if t == "radio":
         if is_on:
-            ret
+            ret false
         end
         name := _attr(_e.dom, node, "name")
         if name.Len() > 0:
@@ -640,6 +656,9 @@ func _toggle_check(node: int):
                     _attr(
                         _e.dom, n, "name"
                     ) == name and _ancestor_k(n, _K_FORM) == form:
+                    if _is_checked(n):
+                        before = n
+                    end
                     mut c := _e.ctl.Ref(n)
                     c.has_checked = true
                     c.checked = false
@@ -651,8 +670,17 @@ func _toggle_check(node: int):
     c.has_checked = true
     c.checked = t == "radio" ? true : not is_on
     _e.states_dirty = true
-    _fire(node, "input", true)
-    _fire(node, "change", true)
+    ret true
+end
+
+func _unflip_check(node: int, before: int):
+    mut c := _e.ctl.Ref(node)
+    c.checked = not c.checked
+    if before >= 0 and before < _e.ctl.Len():
+        mut b := _e.ctl.Ref(before)
+        b.checked = true
+    end
+    _e.states_dirty = true
 end
 
 func _submit(form: int):
@@ -1197,9 +1225,10 @@ func _pointer_down(x: f64, y: f64, button: int, clicks: int, mods: int):
     ev.button = button
     ev.modifiers = mods
     _fire_ev(t, ev, true)
+    kept := _ev_prevented
     ev.kind = "pointerdown"
     _fire_ev(t, ev, true)
-    if button != 0:
+    if button != 0 or kept:
         ret
     end
     ft := _focus_target(t)
@@ -1290,7 +1319,9 @@ func _pointer_up(x: f64, y: f64, button: int, clicks: int, mods: int):
         if button == 2:
             ev.kind = "contextmenu"
             _fire_ev(t, ev, true)
-            _ := _part_context(t, x, y)
+            if not _ev_prevented:
+                _ := _part_context(t, x, y)
+            end
         else button == 1:
             ev.kind = "auxclick"
             _fire_ev(t, ev, true)
@@ -1304,16 +1335,25 @@ func _click(t: int, mods: int, clicks: int):
     if _is_disabled(t):
         ret
     end
-    if _e.dom.nodes[t].k == _K_INPUT and
-        (_input_type(t) == "checkbox" or _input_type(t) == "radio") and not _is_disabled(t):
-        _toggle_check(t)
-    end
+    mut before := -1
+    flipped := _e.dom.nodes[t].k == _K_INPUT and
+        (_input_type(t) == "checkbox" or _input_type(t) == "radio") and _flip_check(t, before)
     mut ev := _make_event("click", t)
     ev.modifiers = mods
     _fire_ev(t, ev, true)
+    kept := _ev_prevented
+    if flipped and kept:
+        _unflip_check(t, before)
+    else flipped:
+        _fire(t, "input", true)
+        _fire(t, "change", true)
+    end
     if clicks == 2:
         ev.kind = "dblclick"
         _fire_ev(t, ev, true)
+    end
+    if kept:
+        ret
     end
     _activate(t)
 end
@@ -1329,7 +1369,13 @@ func _wheel(dx0: f64, dy0: f64, line: bool):
         ret
     end
     t := _hit(_e.mx, _e.my)
-    _fire_ev(t, _make_event("wheel", t), true)
+    mut ev := _make_event("wheel", t)
+    ev.delta_x = dx
+    ev.delta_y = dy
+    _fire_ev(t, ev, true)
+    if _ev_prevented:
+        ret
+    end
     if _map_wheel(t, dy):
         ret
     end
@@ -1419,6 +1465,11 @@ func _key_down(k: window.Key, mods: int, text: str):
     ev.key = name
     ev.modifiers = mods
     _fire_ev(target, ev, true)
+    // The text of a key comes as its own event after it.
+    _ev_typed = _ev_prevented
+    if _ev_prevented:
+        ret
+    end
     ctrl := (mods & window.mod_control) != 0 or (mods & window.mod_super) != 0
     shift := (mods & window.mod_shift) != 0
     editing := _e.focus >= 0 and (_is_text_input(_e.focus) or _is_textarea(_e.focus))
@@ -1550,6 +1601,7 @@ func _key_down(k: window.Key, mods: int, text: str):
 end
 
 func _key_up(k: window.Key, mods: int):
+    _ev_typed = false
     target := _e.focus >= 0 ? _e.focus : 0
     mut ev := _make_event("keyup", target)
     ev.key = _key_name(k, "")
@@ -1559,6 +1611,10 @@ end
 
 func _text_input(text: str):
     _sh_hide()
+    if _ev_typed:
+        _ev_typed = false
+        ret
+    end
     f := _e.focus
     if f < 0 or not _is_text_input(f) or _has_attr(_e.dom, f, "readonly") or _is_disabled(f):
         ret

@@ -3070,6 +3070,114 @@ func lo_place_content(
     fb.Free()
 end
 
+// lo_event_type gives the name gui.ui has in this file when a parameter is its
+// Event, and "" for any other type.
+func lo_event_type(ex &: LoExpand, a &: at.Ast, params: Vector<int>): str:
+    if params.Len() != 1 or at.KindOf(a, params.Get(0)) != at.AST_PARAM:
+        ret ""
+    end
+    ty := at.Get(a, params.Get(0)).ty
+    if ty == 0:
+        ret ""
+    end
+    name := at.Get(a, ty).name
+    repeat at.ChildCount(a, ex.cur_prog) in i:
+        d := at.Get(a, at.Child(a, ex.cur_prog, i))
+        if d.kind == at.AST_IMPORT and d.value_str.Len() == 0 and
+            (str.Equals(d.name, "gui.ui") or str.Equals(d.name, "رابط گرافیکی.رابط کاربری")):
+            pkg := lo_port_tail(d.name)
+            if str.Equals(name, pkg + ".Event") or str.Equals(name, pkg + ".رخداد"):
+                ret pkg
+            end
+        end
+    end
+    ret ""
+end
+
+func lo_event_read(a &: at.Ast, pkg: str, from: int): int:
+    fn := at.NewNode(a, at.AST_MEMBER)
+    copy_span(a, fn, from)
+    at.SetName(a, fn, str.Equals(pkg, "ui") ? "CurrentEvent" : "رخداد کنونی")
+    mut fnn := at.Get(a, fn)
+    fnn.a = lo_ident(a, pkg, from)
+    at.Put(a, fn, fnn)
+    call := at.NewNode(a, at.AST_CALL)
+    copy_span(a, call, from)
+    mut cn := at.Get(a, call)
+    cn.a = fn
+    at.Put(a, call, cn)
+    ret call
+end
+
+// A handler '(e: ui.Event): ... end' takes the event the same way on web and
+// native: it becomes a handler with no parameter that starts with
+// 'e := ui.CurrentEvent()'. A function that takes the event gets it as well.
+func lo_event_value(ex &: LoExpand, a &: at.Ast, vid: int): int:
+    if vid == 0:
+        ret vid
+    end
+    v := at.Get(a, vid)
+    if v.kind == at.AST_IDENTIFIER:
+        repeat at.ChildCount(a, ex.cur_prog) in i:
+            d := at.Get(a, at.Child(a, ex.cur_prog, i))
+            if d.kind != at.AST_FUNC_DEF or not str.Equals(d.name, v.name):
+                continue
+            end
+            pkg := lo_event_type(ex, a, d.list)
+            if pkg.Len() == 0:
+                ret vid
+            end
+            call := at.NewNode(a, at.AST_CALL)
+            copy_span(a, call, vid)
+            mut cn := at.Get(a, call)
+            cn.a = at.Clone(a, vid)
+            at.Put(a, call, cn)
+            at.AddChild(a, call, lo_event_read(a, pkg, vid))
+            stm := at.NewNode(a, at.AST_EXPR_STMT)
+            copy_span(a, stm, vid)
+            mut sn := at.Get(a, stm)
+            sn.a = call
+            at.Put(a, stm, sn)
+            blk := at.NewNode(a, at.AST_BLOCK)
+            copy_span(a, blk, vid)
+            at.AddChild(a, blk, stm)
+            lam := at.NewNode(a, at.AST_LAMBDA)
+            copy_span(a, lam, vid)
+            mut ln := at.Get(a, lam)
+            ln.a = blk
+            at.Put(a, lam, ln)
+            ret lam
+        end
+        ret vid
+    end
+    if v.kind != at.AST_LAMBDA or v.a == 0:
+        ret vid
+    end
+    pkg := lo_event_type(ex, a, v.list)
+    if pkg.Len() == 0:
+        ret vid
+    end
+    param := v.list.Get(0)
+    decl := at.NewNode(a, at.AST_VAR_DECL)
+    copy_span(a, decl, param)
+    mut dn := at.Get(a, decl)
+    dn.name = at.Get(a, param).name
+    dn.a = lo_event_read(a, pkg, param)
+    at.Put(a, decl, dn)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, v.a)
+    at.AddChild(a, blk, decl)
+    repeat at.ChildCount(a, v.a) in k:
+        at.AddChild(a, blk, at.Child(a, v.a, k))
+    end
+    lam := at.NewNode(a, at.AST_LAMBDA)
+    copy_span(a, lam, vid)
+    mut ln := at.Get(a, lam)
+    ln.a = blk
+    at.Put(a, lam, ln)
+    ret lam
+end
+
 func expand_item(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, fr &: LoFrame, dir: str, depth: int
 ):
@@ -3148,7 +3256,7 @@ func expand_item(
         attr := at.Clone(a, iid)
         sub := lo_bub_value(ex, a, subst_value(a, item.a, fr))
         mut an := at.Get(a, attr)
-        an.a = sub
+        an.a = lo_event_value(ex, a, sub)
         at.Put(a, attr, an)
         out.Push(attr)
         ret

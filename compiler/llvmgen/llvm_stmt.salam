@@ -8,12 +8,10 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include irb "../irb/irb.salam"
 
-func lv_number_text(v &: Lv, s &: sm.Sema, a &: at.Ast, call: int, used &: str): str:
+func lv_number_call(
+    v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, ts: str, pooled: bool, used &: str
+): str:
     if v.mem_tracked or v.in_derive:
-        ret ""
-    end
-    ts := sm.SfNumberText(s, a, call)
-    if str.Len(ts) == 0:
         ret ""
     end
     name := "salam_fmt_" + ts + "_into"
@@ -24,18 +22,28 @@ func lv_number_text(v &: Lv, s &: sm.Sema, a &: at.Ast, call: int, used &: str):
     end
     touch_pkg_named(v, s, a, sm.SymAt(s, pk).pkgname)
     ensure_fn(v, s, a, sm.SigAt(s, sig).decl, 0, sm.SymAt(s, pk).members)
-    val := conv(v, s, a, lv_expr(v, s, a, at.Child(a, call, 0)), ts)
-    buf := new_tmp(v)
-    irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
-    n := new_tmp(v)
+    val := conv(v, s, a, lv_expr(v, s, a, n), ts)
+    mut buf := ""
+    if pooled:
+        buf = "%num." + v.num_top
+        v.num_top++
+        if v.num_top > v.num_bufs:
+            v.num_bufs = v.num_top
+            irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
+        end
+    else:
+        buf = new_tmp(v)
+        irb.Alloca(v.ib, buf, "[32 x i8]", ", align 8")
+    end
+    got := new_tmp(v)
     irb.Call(
         v.ib,
-        n,
+        got,
         "i32",
         gsym(name),
         irb.Args2(str.Equals(ts, "f64") ? "double" : "i64", val, "ptr", buf)
     )
-    used = n
+    used = got
     ret buf
 end
 
@@ -50,7 +58,11 @@ func lv_vardecl(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int):
     debug_declare(v, s, a, node.name, slot, ts, node.begin_line as int, 0)
     if node.stack_env and node.a != 0 and str.Equals(ts, "str"):
         mut used := ""
-        text := lv_number_text(v, s, a, node.a, used)
+        kind := sm.SfNumberText(s, a, node.a)
+        mut text := ""
+        if str.Len(kind) > 0:
+            text = lv_number_call(v, s, a, at.Child(a, node.a, 0), kind, false, used)
+        end
         if str.Len(text) > 0:
             irb.Store(v.ib, "ptr", text, slot, "")
             mut lvv := v.locals.Get(at_local)

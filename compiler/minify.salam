@@ -500,8 +500,25 @@ func rn_has(t: str, i: int, j: int, prefix: str): bool:
     ret true
 end
 
+func rn_hex(c: int): bool:
+    ret is_digit(c) or (c >= 97 and c <= 102)
+end
+
+// rn_escaped tells if the word starts with a letter of a non Latin name, which
+// the JavaScript generator writes as its bytes: _d8_b4.
+func rn_escaped(t: str, i: int, j: int): bool:
+    ret j - i >= 6 and byte_at(t, i) == 95 and byte_at(t, i + 3) == 95 and
+        byte_at(t, i + 1) >= 97 and rn_hex(
+            byte_at(t, i + 1)
+        ) and rn_hex(byte_at(t, i + 2)) and rn_hex(byte_at(t, i + 4)) and rn_hex(byte_at(t, i + 5))
+end
+
 func rn_prefixed(t: str, i: int, j: int): bool:
-    ret rn_has(t, i, j, "__salam_") or rn_has(t, i, j, "__sal_") or rn_has(t, i, j, "__salc_")
+    ret rn_has(
+        t, i, j, "__salam_"
+    ) or rn_has(t, i, j, "__sal_") or rn_has(
+        t, i, j, "__salc_"
+    ) or rn_has(t, i, j, "salamWs") or rn_escaped(t, i, j)
 end
 
 func rn_is_one(t: str, i: int, j: int, word: str): bool:
@@ -588,6 +605,44 @@ func rn_token(out &: str.StringBuilder, src: str, i: int, j: int, n: int):
     g_rn_tname.Push(at)
 end
 
+// rn_template copies a template string. Its text is kept as it is, the code in
+// each ${...} is scanned like the rest of the script.
+func rn_template(out &: str.StringBuilder, src: str, i0: int, n: int): int:
+    mut i := i0 + 1
+    mut from := sb_len(out)
+    co.SbPutc(out, 96)
+    until i < n:
+        c := byte_at(src, i)
+        if c == 92 and i + 1 < n:
+            co.SbPutc(out, c)
+            co.SbPutc(out, byte_at(src, i + 1))
+            i += 2
+            continue
+        end
+        if c == 36 and i + 1 < n and byte_at(src, i + 1) == 123:
+            mut skipped := co.SbNew()
+            stop := js_copy_expr_hole(skipped, src, i, n)
+            co.SbFree(skipped)
+            co.SbPuts(out, "${")
+            rn_note_span(out, from)
+            code := rn_slice(src, i + 2, stop - 1)
+            js_scan(out, code, true)
+            mem.Free(code as void*)
+            from = sb_len(out)
+            co.SbPutc(out, 125)
+            i = stop
+            continue
+        end
+        co.SbPutc(out, c)
+        i++
+        if c == 96:
+            break
+        end
+    end
+    rn_note_span(out, from)
+    ret i
+end
+
 func js_scan(out &: str.StringBuilder, src: str, rec: bool):
     n := src.Len()
     mut i := 0
@@ -613,11 +668,7 @@ func js_scan(out &: str.StringBuilder, src: str, rec: bool):
             continue
         end
         if c == 96:
-            from := sb_len(out)
-            i = js_copy_template(out, src, i, n)
-            if rec:
-                rn_note_span(out, from)
-            end
+            i = rec ? rn_template(out, src, i, n) : js_copy_template(out, src, i, n)
             continue
         end
         if c == 47 and js_regex_allowed(out):

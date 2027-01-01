@@ -22,8 +22,16 @@ include co "../sal_core.salam"
 include jg "../jsgen/jsgen.salam"
 include mn "../minify.salam"
 
+// The parts of the page runtime that only some pages need, each with the words
+// that ask for it in the page script.
+k_dr_js_gates := ["calls", "loads", "bind", "server", "open", "select"]
+k_dr_js_gate_words := [
+    "__salam_call_", "__salam_load_take", "__salam_bind", "__salam_server_ salamWsStale",
+    "<details <dialog <canvas", "<select"
+]
 mut g_dr_js_sema := sm.Sema {}
 mut g_dr_js_kept := false
+mut g_dr_page_scripts := false
 mut g_dr_js_small := HashMap {} as HashMap<str, str>
 
 struct JsMods:
@@ -752,6 +760,7 @@ end
 func js_report_unsupported(lgr &: lg.Logger, text: str): bool:
     parts := str.Split(text, `__salam_unsupported("`)
     defer parts.Free()
+    defer free_all(parts)
     mut seen := Vector {} as Vector<str>
     defer seen.Free()
     mut ok := true
@@ -1048,10 +1057,23 @@ func js_shake_runtime(runtime: str, page: str, served: bool): str:
         page, "salamWsRowOut"
     )
     gated := js_runtime_gate(hydrated, "rows", rows)
-    called := js_runtime_gate(gated, "calls", str.Contains(page, "__salam_call_"))
-    mem.Free(gated as void*)
-    text := js_runtime_gate(called, "loads", str.Contains(page, "__salam_load_take"))
-    mem.Free(called as void*)
+    any_tag := str.Contains(page, "<${")
+    mut text := gated
+    repeat 6 in gi:
+        mark := k_dr_js_gates[gi]
+        mut keep := any_tag and (str.Equals(mark, "open") or str.Equals(mark, "select"))
+        words := str.Split(k_dr_js_gate_words[gi], " ")
+        each word in words:
+            if str.Contains(page, word):
+                keep = true
+            end
+        end
+        free_all(words)
+        words.Free()
+        before := text
+        text = js_runtime_gate(before, mark, keep)
+        mem.Free(before as void*)
+    end
     defer mem.Free(text as void*)
     lines := str.Split(text, "\n")
     defer lines.Free()
@@ -1180,6 +1202,7 @@ func js_npm_names(text: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     parts := str.Split(text, `require("`)
     defer parts.Free()
+    defer free_all(parts)
     repeat parts.Len() - 1 in i:
         before := parts.Get(i)
         if not before.EndsWith("=>") and not before.EndsWith("=> "):
@@ -1391,9 +1414,11 @@ func collect_event_js(
         str.BufAppendChar(runtime, 10)
     end
     wcount := lo.WebStateCount()
+    mut wviews := Vector {} as Vector<str>
+    defer wviews.Free()
+    mut winits := Vector {} as Vector<str>
+    defer winits.Free()
     if wcount > 0:
-        mut wviews := Vector {} as Vector<str>
-        mut winits := Vector {} as Vector<str>
         repeat wcount in wi:
             wk := lo.WebStateKind(wi)
             wviews.Push(wk == 1 ? "null" : jg.Ident("__salam_view_" + co.U64Toa(wi as u64)))
@@ -1412,8 +1437,6 @@ func collect_event_js(
         str.BufAppend(runtime, wrt)
         mem.Free(wrt as void*)
         str.BufAppendChar(runtime, 10)
-        wviews.Free()
-        winits.Free()
         whooks.Free()
     end
     expose := js_expose_text(handlers, minify_ws)
@@ -1562,7 +1585,16 @@ func collect_event_js(
             if split:
                 page_text += g_dr_split_loader
             end
-            served := opt.ssr or opt.prerender or opt.inline_mode or opt.spa_dist
+            served := opt.ssr or opt.spa_dist or
+                ((opt.prerender or opt.inline_mode) and lo.RoutesActive())
+            if not split and not served and lo.SmallRuntimeFits(page_text):
+                mem.Free(rt as void*)
+                rt = lo.SmallRuntime(
+                    wviews, winits,
+                    g_dr_page_scripts or str.Contains(page_text, "__salam_invalidate"),
+                    lo.SmallRuntimeFields(page_text)
+                )
+            end
             shaken := js_shake_runtime(rt, page_text, served)
             mem.Free(rt as void*)
             rt = shaken

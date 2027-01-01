@@ -8,6 +8,18 @@ pub struct Sroa:
     pub la: Vector<int> = Vector {}
     pub uses: Vector<int> = Vector {}
     pub uoff: Vector<int> = Vector {}
+    pub calls: Vector<int> = Vector {}
+    pub cptr: Vector<int> = Vector {}
+end
+
+func sroa_free(s &: Sroa):
+    s.lo.Free()
+    s.ltyp.Free()
+    s.la.Free()
+    s.uses.Free()
+    s.uoff.Free()
+    s.calls.Free()
+    s.cptr.Free()
 end
 
 func flatten(g &: Ng, t: int, base: int, s &: Sroa): bool:
@@ -85,6 +97,108 @@ func leaf_range_ok(g &: Ng, s &: Sroa, off: int, t: int): bool:
     ret ok
 end
 
+func lends_struct(g &: Ng, i: int, v: int): bool:
+    if g.off_sloan or call_is_mem_intrinsic(g, i) or sp_call_keeps(g, i, v):
+        ret false
+    end
+    repeat g.i_pcount[i] in k:
+        p := g.i_ps[i] + 3 * k
+        if g.pool[p] == v and (g.pool[p + 1] & (IF_BYVAL | IF_SRET)) != 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lend_pays(g &: Ng, s &: Sroa, loops &: Vector<int>): bool:
+    if loops.Len() == 0:
+        innermost_loops(g, loops)
+    end
+    repeat s.calls.Len() in c:
+        home := loops[g.i_blk[s.calls[c]]]
+        mut close := 0
+        mut cost := 0
+        repeat s.uses.Len() in u:
+            if loops[g.i_blk[s.uses[u]]] == home: close++ end
+        end
+        repeat s.calls.Len() in o:
+            if loops[g.i_blk[s.calls[o]]] == home: cost += 2 * s.lo.Len() end
+        end
+        if close <= cost: ret false end
+    end
+    ret true
+end
+
+func innermost_loops(g &: Ng, loops &: Vector<int>):
+    build_dom(g)
+    mut l := Lp {}
+    repeat g.b_first.Len():
+        l.inl.Push(0)
+    end
+    lp_find(g, l)
+    repeat l.head.Len() in k:
+        h := l.head[l.head.Len() - 1 - k]
+        _n := lp_body(g, l, h, k + 1)
+    end
+    each m in l.inl:
+        loops.Push(m)
+    end
+    l.head.Free()
+    l.size.Free()
+    l.inl.Free()
+    l.wl.Free()
+    l.succ.Free()
+end
+
+func lend_addr(g &: Ng, base: int, off: int, at_i: int): int:
+    ad := ins_new(g, OP_ADDR, T_PTR)
+    g.i_a[ad] = base
+    g.i_b[ad] = -1
+    g.i_x[ad] = 1
+    g.i_d[ad] = off as i64
+    av := new_res(g, ad)
+    ins_before(g, at_i, ad)
+    ret av
+end
+
+func lend_copy(g &: Ng, s &: Sroa, tv: int, at_i: int, out: bool):
+    repeat s.lo.Len() in k:
+        av := lend_addr(g, tv, s.lo[k], at_i)
+        ld := ins_new(g, OP_LOAD, s.ltyp[k])
+        g.i_a[ld] = out ? s.la[k] : av
+        lv := new_res(g, ld)
+        ins_before(g, at_i, ld)
+        st := ins_new(g, OP_STORE, T_VOID)
+        g.i_a[st] = lv
+        g.i_b[st] = out ? av : s.la[k]
+        g.i_x[st] = s.ltyp[k]
+        ins_before(g, at_i, st)
+    end
+end
+
+func lend_calls(g &: Ng, s &: Sroa, t: int, entry_at: int):
+    if s.calls.Len() == 0: ret end
+    ta := ins_new(g, OP_ALLOCA, T_PTR)
+    g.i_x[ta] = t
+    tv := new_res(g, ta)
+    ins_before(g, entry_at, ta)
+    repeat s.calls.Len() in c:
+        i := s.calls[c]
+        mut first := true
+        repeat c in q:
+            if s.calls[q] == i: first = false end
+        end
+        if first:
+            lend_copy(g, s, tv, i, true)
+            lend_copy(g, s, tv, g.i_next[i], false)
+        end
+        repeat g.i_pcount[i] in k:
+            p := g.i_ps[i] + 3 * k
+            if g.pool[p] == s.cptr[c]: g.pool[p] = tv end
+        end
+    end
+end
+
 func sroa_collect(g &: Ng, v: int, off: int, s &: Sroa, ix &: UseIdx): bool:
     mut e := v < ix.uh.Len() ? ix.uh[v] : -1
     until e >= 0:
@@ -129,6 +243,15 @@ func sroa_collect(g &: Ng, v: int, off: int, s &: Sroa, ix &: UseIdx): bool:
             if not sroa_collect(g, g.i_res[i], off + (g.i_d[i] as int), s, ix):
                 ret false
             end
+        else op == OP_CALL and off == 0 and lends_struct(g, i, v):
+            mut again := false
+            repeat s.calls.Len() in q:
+                if s.calls[q] == i and s.cptr[q] == v: again = true end
+            end
+            if not again:
+                s.calls.Push(i)
+                s.cptr.Push(v)
+            end
         else op != OP_ALLOCA and uses_val(g, i, v):
             ret false
         end
@@ -136,7 +259,7 @@ func sroa_collect(g &: Ng, v: int, off: int, s &: Sroa, ix &: UseIdx): bool:
     ret true
 end
 
-func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx):
+func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx, loops &: Vector<int>):
     v := g.i_res[ai]
     t := g.i_x[ai]
     if v < 0 or g.i_d[ai] > (1 as i64):
@@ -144,15 +267,11 @@ func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx):
     end
     mut s := Sroa {}
     if not flatten(g, t, 0, s) or s.lo.Len() == 0:
-        s.lo.Free()
-        s.ltyp.Free()
+        sroa_free(s)
         ret
     end
-    if not sroa_collect(g, v, 0, s, ix):
-        s.lo.Free()
-        s.ltyp.Free()
-        s.uses.Free()
-        s.uoff.Free()
+    if not sroa_collect(g, v, 0, s, ix) or (s.calls.Len() > 0 and not lend_pays(g, s, loops)):
+        sroa_free(s)
         ret
     end
     repeat s.lo.Len() in k:
@@ -166,6 +285,7 @@ func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx):
     repeat s.uses.Len() in u0:
         dv_sroa_entry(g, v, t, s.uses[u0], s.uoff[u0])
     end
+    lend_calls(g, s, t, entry_at)
     repeat s.uses.Len() in u:
         i := s.uses[u]
         off := s.uoff[u]
@@ -185,11 +305,7 @@ func sroa_one(g &: Ng, ai: int, entry_at: int, ix &: UseIdx):
             end
         end
     end
-    s.lo.Free()
-    s.ltyp.Free()
-    s.la.Free()
-    s.uses.Free()
-    s.uoff.Free()
+    sroa_free(s)
 end
 
 func sroa_split_store(g &: Ng, i: int, off: int, s &: Sroa):
@@ -279,11 +395,13 @@ func sroa(g &: Ng): bool:
     n0 := g.i_op.Len()
     mut ix := UseIdx {}
     use_index(g, ix)
+    mut loops := Vector {} as Vector<int>
     each c in cands:
         if g.i_blk[c] >= 0:
-            sroa_one(g, c, entry_at, ix)
+            sroa_one(g, c, entry_at, ix, loops)
         end
     end
+    loops.Free()
     ix.uh.Free()
     ix.ui.Free()
     ix.un.Free()

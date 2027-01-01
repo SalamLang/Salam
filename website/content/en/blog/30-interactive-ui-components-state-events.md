@@ -182,7 +182,7 @@ A child component often has to tell its parent that something happened. Salam of
 
 The first is a **callback**: the parent passes a function as a parameter and the child calls it from a handler. The lambda is written in the parent, so it changes the parent's state. A child whose parent passed nothing simply skips the call.
 
-The second is an **event that bubbles**. The child writes `emit("added", price)`; the place where the component is used handles it with `on added = (p: int): ... end`. The event goes to the nearest handler and then to every level above it, up to an `on added` line at the top of the page block, until a handler calls `stop()`.
+The second is an **event that bubbles**. The child writes `emit("added", price)`; the place where the component is used handles it with `added = (p: int): ... end`. The event goes to the nearest handler and then to every level above it, up to an `added` line at the top of the page block, until a handler calls `stop()`.
 
 ```salam
 mut total := 0
@@ -210,7 +210,7 @@ end
 
 page:
     title = "Basket"
-    on added = (p: int): total += p end
+    added = (p: int): total += p end
     heading: size = 2 content = "Basket: " + total + " coins" end
     Product: name = "Tea" price = 3 end
     Product: name = "Cake" price = 5 end

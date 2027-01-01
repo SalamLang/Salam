@@ -610,7 +610,7 @@ func layout_body_loop(p &: Ps, a &: at.Ast, parent: int, stop_else: bool):
         else p_at(p, tok.TK_LAYOUT_ATTR_NAME):
             at.AddChild(a, parent, layout_attribute(p, a))
         else p_at(p, tok.TK_KW_ON):
-            at.AddChild(a, parent, layout_hook(p, a))
+            layout_old_hook(p, a)
         else p_at(p, tok.TK_KW_MUT) or layout_decl_ahead(p):
             vd := parse_var_decl(p, a)
             env_reserved_node(p, a, vd)
@@ -631,32 +631,109 @@ func layout_body_loop(p &: Ps, a &: at.Ast, parent: int, stop_else: bool):
     end
 end
 
-// layout_hook reads a component hook: the event in name ("mount",
-// "unmount" or "change"), the names a change hook watches as identifiers in
-// list, and the body as a lambda without parameters in a.
-func layout_hook(p &: Ps, a &: at.Ast): int:
-    n := p_mk(p, a, at.AST_LAYOUT_HOOK)
-    at.SetName(a, n, tok.HookEvent(p_peek(p).lexeme))
-    p_advance(p)
+// layout_old_hook reads a hook in the old form, `on mount:`, and reports it.
+func layout_old_hook(p &: Ps, a &: at.Ast):
+    p_foreign_error(
+        p,
+        "write 'mount = (): ... end', 'unmount = (): ... end' or 'change = (a, b): ... end'",
+        "E294: a component hook is written without 'on'"
+    )
     until not p_at(p, tok.TK_COLON) and not p_at_eof(p) and not p_at(p, tok.TK_STMT_END):
-        id := p_mk(p, a, at.AST_IDENTIFIER)
-        nm := p_munch_name(p)
-        if nm.Len() == 0:
-            break
-        end
-        at.SetName(a, id, nm)
-        p_fin(p, a, id)
-        at.AddChild(a, n, id)
-        if not p_match(p, tok.TK_COMMA):
-            break
-        end
+        p_advance(p)
     end
-    lam := p_mk(p, a, at.AST_LAMBDA)
-    ps_set_a(a, lam, parse_block(p, a))
-    p_fin(p, a, lam)
+    _body := parse_block(p, a)
+end
+
+func hook_error(p &: Ps, a &: at.Ast, nid: int, msg: str):
+    n := at.Get(a, nid)
+    lg.LogAt(
+        p.lgr,
+        lg.PH_PARSER,
+        lg.LOG_ERROR,
+        p.file,
+        n.begin_line as int,
+        n.begin_col as int,
+        msg
+    )
+    p.had_error = true
+end
+
+// hook_node builds the hook of an attribute such as `mount = (): ... end`:
+// the event in name, the values a change hook watches, which are the
+// parameters of its function, as identifiers in list, and the body as a
+// lambda without parameters in a. The name of a function becomes a call.
+func hook_node(p &: Ps, a &: at.Ast, attr: int, event: str): int:
+    an := at.Get(a, attr)
+    n := mk_from_node(a, at.AST_LAYOUT_HOOK, attr)
+    at.SetName(a, n, event)
+    vk := an.a != 0 ? at.KindOf(a, an.a) : 0
+    lam := mk_from_node(a, at.AST_LAMBDA, attr)
+    if vk == at.AST_LAMBDA:
+        v := at.Get(a, an.a)
+        each pid in v.list:
+            pn := at.Get(a, pid)
+            if pn.ty != 0:
+                hook_error(
+                    p, a, pid, i18.Tr("E294: a value that 'change' watches is only named, without a type")
+                )
+            end
+            id := mk_from_node(a, at.AST_IDENTIFIER, pid)
+            at.SetName(a, id, pn.name)
+            at.AddChild(a, n, id)
+        end
+        ps_set_a(a, lam, v.a)
+    else vk == at.AST_IDENTIFIER or vk == at.AST_MEMBER:
+        call := mk_from_node(a, at.AST_CALL, an.a)
+        ps_set_a(a, call, an.a)
+        st := mk_from_node(a, at.AST_EXPR_STMT, an.a)
+        ps_set_a(a, st, call)
+        body := mk_from_node(a, at.AST_BLOCK, an.a)
+        at.AddChild(a, body, st)
+        ps_set_a(a, lam, body)
+    else:
+        hook_error(
+            p,
+            a,
+            attr,
+            co.Format2(
+                i18.Tr(
+                    "E294: the hook '%s' takes a function and stands directly in the component's body, as in '%s = (): ... end'"
+                ),
+                co.ArgStr(an.name),
+                co.ArgStr(an.name)
+            )
+        )
+        ps_set_a(a, lam, mk_from_node(a, at.AST_BLOCK, attr))
+    end
     ps_set_a(a, n, lam)
-    p_fin(p, a, n)
     ret n
+end
+
+// hooks_lower turns the hook attributes written directly in the body of a
+// component into hooks. In a page `change` is the event of the browser, and
+// the other two are kept as hooks for the error that they need a component.
+func hooks_lower(p &: Ps, a &: at.Ast, parent: int, page: bool):
+    mut pn := at.Get(a, parent)
+    mut kept := Vector {} as Vector<int>
+    mut found := false
+    each cid in pn.list:
+        event := at.KindOf(a, cid) == at.AST_LAYOUT_ATTR ? tok.HookEvent(at.Get(a, cid).name) : ""
+        if event.Len() == 0 or (page and str.Equals(event, "change")):
+            kept.Push(cid)
+            continue
+        end
+        found = true
+        kept.Push(hook_node(p, a, cid, event))
+    end
+    if not found:
+        kept.Free()
+        ret
+    end
+    pn = at.Get(a, parent)
+    mut old := pn.list
+    pn.list = kept
+    at.Put(a, parent, pn)
+    old.Free()
 end
 
 func layout_if_tail(p &: Ps, a &: at.Ast, n: int):
@@ -797,7 +874,7 @@ func layout_attribute(p &: Ps, a &: at.Ast): int:
         p_expect(p, tok.TK_ASSIGN, "'=' after layout attribute name")
     end
     layout_value_words(p)
-    first := parse_expr(p, a)
+    first := parse_expr_lam(p, a)
     if p_at(p, tok.TK_COMMA):
         lst := mk_from_node(a, at.AST_TUPLE, first)
         at.AddChild(a, lst, first)
@@ -834,6 +911,7 @@ func parse_layout_block(p &: Ps, a &: at.Ast): int:
     p_expect(p, tok.TK_COLON, "':' after 'page'")
     p_skip_terminators(p)
     layout_body(p, a, n)
+    hooks_lower(p, a, n, true)
     p_expect(p, tok.TK_KW_END, "'end' to close page block")
     env_check_lang(p, from)
     p_fin(p, a, n)
@@ -908,6 +986,7 @@ func parse_component(p &: Ps, a &: at.Ast): int:
     p_skip_terminators(p)
     body := p_mk(p, a, at.AST_BLOCK)
     layout_body(p, a, body)
+    hooks_lower(p, a, body, false)
     p_expect(p, tok.TK_KW_END, "'end' to close component")
     env_check_lang(p, from)
     p_fin(p, a, body)

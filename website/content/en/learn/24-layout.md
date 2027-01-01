@@ -59,7 +59,7 @@ A layout/page can take parameters (e.g. `layout Card(name: str, score: int):`) a
 
 Every row that an `each` renders needs a key: `key = i` or `key = item.id` (`کلید`), on the row element or on the component use, in every `if`/`else` branch, and in a nested loop for its own variable. A constant, `id` or `data-key` does not count; a missing key is error E292, and `salam check --fix` adds one.
 
-A component can run code when it comes and goes. `on mount:` runs once, after the component is on the page and has its size: load data or start a timer there. `on unmount:` runs when it leaves, for example when an `if` turns false. `on change query, page:` runs at the start and again whenever one of the values it names is different. A hook may return a function with `ret`; it runs before the component leaves, or before the same `on change` runs again, and is the place to stop what the hook started. Hooks work in web pages and in native apps, on phones too, but not in static pages.
+A component can run code when it comes and goes. `mount = (): ... end` runs once, after the component is on the page and has its size: load data or start a timer there. `unmount = (): ... end` runs when it leaves, for example when an `if` turns false. `change = (query, page): ... end` runs at the start and again whenever one of the values it names is different. They are written directly in the body of the component, and `mount = start` with the name of a function works too. A hook may return a function with `ret`; it runs before the component leaves, or before the same `change` runs again, and is the place to stop what the hook started. Hooks work in web pages and in native apps, on phones too, but not in static pages.
 
 {{example.layout-runtime}}
 

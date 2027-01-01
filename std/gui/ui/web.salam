@@ -14,6 +14,8 @@
 package ui
 
 if SALAM_JS:
+    import math
+    import mem
     import str
     import gui.paint
     import gui.window
@@ -39,13 +41,27 @@ if SALAM_JS:
         func salam_js_new(ctor: i64, ...): i64
         func salam_js_create(tag: str): i64
         func salam_js_get_context(canvas: i64, kind: str): i64
+        func salam_js_raf(handler: func (f64))
+        func salam_js_set_timeout(handler: func (), ms: i64): i64
         func salam_js_on(el: i64, event: str, handler: func ())
     end
 
+    mut _web_boards := Vector {} as Vector<_WebBoard>
+
     mut _web_spare := 0 as i64
     mut _web_ruled := false
+    mut _web_looping := false
+    mut _web_drawn := false
+    mut _web_seen := 0
     mut _life_followed := false
     mut _life_seen := true
+
+    struct _WebBoard:
+        pub el: i64 = 0
+        pub unit: f64 = 1.0
+        pub fresh: bool = true
+        pub canvas: paint.Canvas = paint.Canvas {}
+    end
 
     func _web_live(): bool:
         if _e.ready:
@@ -373,7 +389,9 @@ if SALAM_JS:
             _web_nv12(f, stride, (view as void*) as u8*)
             ret picture
         end
-        cut := salam_js_get_prop(salam_js_get_prop(salam_js_global("Uint8Array"), "prototype"), "subarray")
+        cut := salam_js_get_prop(
+            salam_js_get_prop(salam_js_global("Uint8Array"), "prototype"), "subarray"
+        )
         row := f.width * 4
         rows := stride == row ? 1 : f.height
         n := stride == row ? row * f.height : row
@@ -387,7 +405,9 @@ if SALAM_JS:
     func _web_pin(el: i64, side: str):
         was := salam_js_get_attr(el, side)
         if was.Len() > 0 and salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
-            salam_js_call(salam_js_get_prop(el, "style"), "setProperty", "--salam-frame-" + side, was + "px")
+            salam_js_call(
+                salam_js_get_prop(el, "style"), "setProperty", "--salam-frame-" + side, was + "px"
+            )
         end
     end
 
@@ -398,7 +418,8 @@ if SALAM_JS:
         _web_ruled = true
         sheet := salam_js_create("style")
         salam_js_set_prop(
-            sheet, "textContent",
+            sheet,
+            "textContent",
             ":where(canvas){width:var(--salam-frame-width,auto);height:var(--salam-frame-height,auto);overflow:clip}"
         )
         salam_js_call(salam_js_get_prop(salam_js_global("document"), "head"), "appendChild", sheet)
@@ -463,6 +484,281 @@ if SALAM_JS:
         ret true
     end
 
+    func _web_board(el: i64): int:
+        repeat _web_boards.Len() in i:
+            if _web_boards[i].el == el:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _web_unit(): f64:
+        ratio := salam_js_get_num(salam_js_window(), "devicePixelRatio")
+        ret ratio > 0.0 ? ratio : 1.0
+    end
+
+    func _web_sweep():
+        mut i := _web_boards.Len() - 1
+        until i >= 0:
+            if not salam_js_get_bool(_web_boards[i].el, "isConnected"):
+                mut gone := _web_boards[i].canvas
+                gone.Free()
+                _web_boards.RemoveAt(i)
+            end
+            i--
+        end
+    end
+
+    func _web_look(el: i64): i64:
+        ret salam_js_call(salam_js_window(), "getComputedStyle", el)
+    end
+
+    func _web_pad(look: i64, side: str): f64:
+        ret salam_js_get_str(look, "padding" + side).ToFloat()
+    end
+
+    func _web_draw_start(id: str, key: str): paint.Canvas:
+        el := _web_el(id, key)
+        if salam_js_is_nullish(el) or _web_name(el) != "canvas":
+            ret paint.Canvas {}
+        end
+        unit := _web_unit()
+        look := _web_look(el)
+        wide := salam_js_get_num(
+            el, "clientWidth"
+        ) - _web_pad(look, "Left") - _web_pad(look, "Right")
+        high := salam_js_get_num(
+            el, "clientHeight"
+        ) - _web_pad(look, "Top") - _web_pad(look, "Bottom")
+        w := _dr_pixels(wide > 0.0 ? wide : _DR_WIDE, unit)
+        h := _dr_pixels(high > 0.0 ? high : _DR_HIGH, unit)
+        _web_sweep()
+        mut at := _web_board(el)
+        if at < 0:
+            _web_boards.Push(_WebBoard { el = el })
+            at = _web_boards.Len() - 1
+        end
+        mut b := _web_boards.Ref(at)
+        b.unit = unit
+        if b.canvas.width != w or b.canvas.height != h:
+            sized := paint.NewCanvas(w, h)
+            if sized.pixels == null:
+                ret paint.Canvas {}
+            end
+            b.canvas.Free()
+            b.canvas = sized
+            b.fresh = true
+        end
+        mut cv := _web_boards[at].canvas
+        _dr_reset(cv)
+        cv.PushTransform(paint.Scaling(unit, unit))
+        ret cv
+    end
+
+    func _web_hold(el: i64):
+        if not salam_js_is_nullish(salam_js_get_prop(el, "__salam_drawn")):
+            ret
+        end
+        salam_js_set_prop(el, "__salam_drawn", true)
+        _web_rules()
+        look := _web_look(el)
+        wide := salam_js_get_str(look, "width")
+        high := salam_js_get_str(look, "height")
+        own := salam_js_get_prop(el, "style")
+        salam_js_call(own, "setProperty", "--salam-frame-width", wide)
+        salam_js_call(own, "setProperty", "--salam-frame-height", high)
+    end
+
+    func _web_draw_finish(
+        id: str, key: str, canvas: paint.Canvas, changed: paint.Rect, whole: bool
+    ): bool:
+        el := _web_el(id, key)
+        at := salam_js_is_nullish(el) ? -1 : _web_board(el)
+        if at < 0 or canvas.pixels == null or canvas.pixels != _web_boards[at].canvas.pixels:
+            ret false
+        end
+        pen := salam_js_get_context(el, "2d")
+        if salam_js_is_nullish(pen):
+            ret false
+        end
+        mut cv := canvas
+        _dr_reset(cv)
+        mut b := _web_boards.Ref(at)
+        b.canvas = cv
+        _web_hold(el)
+        all := whole or b.fresh or salam_js_get_num(el, "width") != cv.width as f64 or
+            salam_js_get_num(
+                el, "height"
+            ) != cv.height as f64
+        b.fresh = false
+        _web_fit(el, cv.width, cv.height)
+        x0 := all ? 0 : math.MaxI(0, (math.Floor(changed.x * b.unit) as int) - 1)
+        y0 := all ? 0 : math.MaxI(0, (math.Floor(changed.y * b.unit) as int) - 1)
+        x1 := all ? cv.width : math.MinI(
+            cv.width, (math.Ceil((changed.x + changed.width) * b.unit) as int) + 1
+        )
+        y1 := all ? cv.height : math.MinI(
+            cv.height, (math.Ceil((changed.y + changed.height) * b.unit) as int) + 1
+        )
+        if x1 <= x0 or y1 <= y0:
+            ret true
+        end
+        picture := salam_js_call(pen, "createImageData", x1 - x0, y1 - y0)
+        data := salam_js_get_prop(picture, "data")
+        view := salam_js_new(salam_js_global("Uint8Array"), salam_js_get_prop(data, "buffer"))
+        _web_pixels(cv, (view as void*) as u8*, x0, y0, x1, y1)
+        salam_js_call(pen, "putImageData", picture, x0, y0)
+        _web_drawn = true
+        ret true
+    end
+
+    func _web_pixels(cv: paint.Canvas, out: u8*, x0: int, y0: int, x1: int, y1: int):
+        from := cv.pixels as u32*
+        mut o := 0
+        repeat y1 - y0 in row:
+            mut i := (y0 + row) * cv.width + x0
+            repeat x1 - x0:
+                p := from[i]
+                a := (p >> 24) as int
+                if a == 255:
+                    out[o] = ((p >> 16) & 255) as u8
+                    out[o + 1] = ((p >> 8) & 255) as u8
+                    out[o + 2] = (p & 255) as u8
+                    out[o + 3] = 255
+                else a > 0:
+                    out[o] = (((((p >> 16) & 255) as int) * 255 + a / 2) / a) as u8
+                    out[o + 1] = (((((p >> 8) & 255) as int) * 255 + a / 2) / a) as u8
+                    out[o + 2] = ((((p & 255) as int) * 255 + a / 2) / a) as u8
+                    out[o + 3] = a as u8
+                end
+                o += 4
+                i++
+            end
+        end
+    end
+
+    func _web_font(look: TextLook, size: f64): str:
+        ret (look.italic ? "italic " : "") + look.weight + " " + size + "px " + look.families
+    end
+
+    func _web_side(): i64:
+        if _web_spare == 0:
+            _web_spare = salam_js_create("canvas")
+        end
+        ret salam_js_get_context(_web_spare, "2d")
+    end
+
+    func _web_text_size(text: str, look: TextLook): paint.Rect:
+        pen := _web_side()
+        salam_js_set_prop(pen, "font", _web_font(look, look.size))
+        m := salam_js_call(pen, "measureText", text)
+        up := salam_js_get_num(m, "fontBoundingBoxAscent")
+        high := up + salam_js_get_num(m, "fontBoundingBoxDescent")
+        wide := salam_js_get_num(m, "width")
+        mut dx := 0.0
+        mut dy := 0.0
+        mut line := look
+        line.max_width = 0.0
+        _dr_shift(line, wide, high, up, dx, dy)
+        ret paint.Rect {
+            x = dx,
+            y = dy,
+            width = wide,
+            height = high
+        }
+    end
+
+    func _web_draw_text(
+        cv &: paint.Canvas, text: str, x: f64, y: f64, look: TextLook, t: paint.Transform, k: f64
+    ):
+        box := _web_text_size(text, look)
+        pad := math.Ceil(look.size * k / 2.0) as int
+        w := (math.Ceil(box.width * k) as int) + pad * 2
+        h := (math.Ceil(box.height * k) as int) + pad * 2
+        pen := _web_side()
+        salam_js_set_prop(_web_spare, "width", w)
+        salam_js_set_prop(_web_spare, "height", h)
+        salam_js_set_prop(pen, "font", _web_font(look, look.size * k))
+        salam_js_set_prop(pen, "textBaseline", "alphabetic")
+        salam_js_set_prop(pen, "textAlign", "left")
+        m := salam_js_call(pen, "measureText", text)
+        salam_js_call(
+            pen,
+            "fillText",
+            text,
+            pad,
+            pad + (math.Round(salam_js_get_num(m, "fontBoundingBoxAscent")) as int)
+        )
+        data := salam_js_get_prop(salam_js_call(pen, "getImageData", 0, 0, w, h), "data")
+        from := (salam_js_new(
+            salam_js_global("Uint8Array"), salam_js_get_prop(data, "buffer")
+        ) as void*) as u8*
+        cover := mem.AllocateZeroed((w * h) as u64) as u8*
+        repeat w * h in i:
+            cover[i] = from[i * 4 + 3]
+        end
+        cv.ReplaceTransform(paint.Transform {
+            a = t.a / k,
+            b = t.b / k,
+            c = t.c / k,
+            d = t.d / k,
+            e = t.e,
+            f = t.f
+        })
+        cv.DrawMask(
+            paint.Mask {
+                data = cover as void*,
+                width = w,
+                height = h,
+                stride = w
+            },
+            (math.Round((x + box.x) * k) as int) - pad,
+            (math.Round((y + box.y) * k) as int) - pad,
+            look.color
+        )
+        cv.PopTransform()
+        mem.Free(cover as void*)
+    end
+
+    func _web_capture(id: str, key: str):
+        el := _web_el(id, key)
+        e := salam_js_global("event")
+        if not salam_js_is_nullish(el) and not salam_js_is_nullish(e) and not salam_js_is_nullish(
+            salam_js_get_prop(e, "pointerId")
+        ):
+            salam_js_call(el, "setPointerCapture", salam_js_get_num(e, "pointerId"))
+        end
+    end
+
+    func _web_frame(now: f64):
+        if not _fr_on:
+            _web_looping = false
+            ret
+        end
+        gone := _fr_last >= 0.0 ? now - _fr_last : 0.0
+        _fr_last = now
+        began := window.PreciseClock()
+        hook := _fr_hook
+        hook(gone > _FR_GAP ? _FR_GAP : gone)
+        runs := _web_runs()
+        _fr_note(began, _web_drawn or runs != _web_seen)
+        _web_drawn = false
+        _web_seen = runs
+        salam_js_raf((at: f64): _web_frame(at) end)
+    end
+
+    func _web_frames():
+        if not _web_looping:
+            _web_looping = true
+            salam_js_raf((at: f64): _web_frame(at) end)
+        end
+    end
+
+    func _web_post(task: func ()):
+        _id := salam_js_set_timeout(task, 0 as i64)
+    end
+
     func _web_clear_frame(id: str, key: str):
         el := _web_el(id, key)
         if salam_js_is_nullish(el) or salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
@@ -483,6 +779,31 @@ if SALAM_JS:
         ret (salam_js_get_num(win, "__salam_runs") - salam_js_get_num(win, "__salam_base")) as int
     end
 
+    func _web_local(ev &: Event, e: i64, el: i64):
+        if salam_js_is_nullish(el) or salam_js_is_nullish(salam_js_get_prop(el, "clientLeft")):
+            ret
+        end
+        side := salam_js_get_num(el, "clientLeft")
+        top := salam_js_get_num(el, "clientTop")
+        if salam_js_get_prop(e, "target") == el:
+            ev.local_x = salam_js_get_num(e, "offsetX") + side
+            ev.local_y = salam_js_get_num(e, "offsetY") + top
+        else:
+            r := salam_js_call(el, "getBoundingClientRect")
+            w := salam_js_get_num(r, "width")
+            h := salam_js_get_num(r, "height")
+            kx := w > 0.0 ? salam_js_get_num(el, "offsetWidth") / w : 1.0
+            ky := h > 0.0 ? salam_js_get_num(el, "offsetHeight") / h : 1.0
+            ev.local_x = (ev.x - salam_js_get_num(r, "left")) * kx
+            ev.local_y = (ev.y - salam_js_get_num(r, "top")) * ky
+        end
+        if _web_name(el) == "canvas":
+            look := _web_look(el)
+            ev.local_x -= side + _web_pad(look, "Left")
+            ev.local_y -= top + _web_pad(look, "Top")
+        end
+    end
+
     func _web_event(): Event:
         e := salam_js_global("event")
         if salam_js_is_nullish(e):
@@ -500,6 +821,8 @@ if SALAM_JS:
         end
         ev.x = salam_js_get_num(e, "clientX")
         ev.y = salam_js_get_num(e, "clientY")
+        _web_local(ev, e, el)
+        ev.pointer = salam_js_get_num(e, "pointerId") as int
         ev.button = salam_js_get_num(e, "button") as int
         ev.key = salam_js_get_str(e, "key")
         ev.text = salam_js_get_str(e, "data")
@@ -683,6 +1006,44 @@ else:
     end
 
     func _web_clear_frame(_id: str, _key: str):
+        _n := 0
+    end
+
+    func _web_draw_start(_id: str, _key: str): paint.Canvas:
+        ret paint.Canvas {}
+    end
+
+    func _web_draw_finish(
+        _id: str, _key: str, _canvas: paint.Canvas, _changed: paint.Rect, _whole: bool
+    ): bool:
+        ret false
+    end
+
+    func _web_text_size(_text: str, _look: TextLook): paint.Rect:
+        ret paint.Rect {}
+    end
+
+    func _web_draw_text(
+        _cv &: paint.Canvas,
+        _text: str,
+        _x: f64,
+        _y: f64,
+        _look: TextLook,
+        _t: paint.Transform,
+        _k: f64
+    ):
+        _n := 0
+    end
+
+    func _web_capture(_id: str, _key: str):
+        _n := 0
+    end
+
+    func _web_frames():
+        _n := 0
+    end
+
+    func _web_post(_task: func ()):
         _n := 0
     end
 

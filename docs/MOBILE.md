@@ -260,6 +260,13 @@ adb shell "am start -n app.example.app/ir.salamlang.host.SalamActivity --es sala
 ```
 
 Quote the whole script for the device shell, since `;` ends a command there.
+
+A touch the system takes away (a back gesture, a call, a system dialog) arrives
+as `pointercancel`. An element with `touch action = "none"` gets every finger as
+`pointerdown`, `pointermove`, `pointerup` and `pointercancel` instead of a
+scroll, with the finger number in `ui.CurrentEvent().pointer` and the position
+inside the element in `local_x` and `local_y`. Drop what was being dragged on
+`pointercancel`, as no `pointerup` follows it.
 Without the extra the host reads the system property `debug.salam.script`
 (`adb shell setprop debug.salam.script 'tap 100,200'`, 91 characters at most)
 and then the file `files/salam-script` in the app directory
@@ -677,7 +684,8 @@ The usual Android tools see a Salam app like any other native app. The library o
   or empty where a system has no such feature): `device.Share(text, url)`
   opens the share sheet, `device.Haptic(kind)` and `device.Vibrate(ms)` give
   feedback (the build adds the `VIBRATE` permission only when you call
-  `Vibrate`). `device.CheckPermission` and `device.RequestPermission` handle
+  `Vibrate`). The `device.soundfx` package plays the short sounds of a game,
+  up to 32 at once with little delay. `device.CheckPermission` and `device.RequestPermission` handle
   runtime permissions; declare them with `--permission camera` (also
   `microphone`, `location`, `notifications`, `contacts`, `bluetooth`, or any Android
   name such as `android.permission.NFC`) when you build, and call
@@ -728,6 +736,9 @@ The usual Android tools see a Salam app like any other native app. The library o
   `device.Contacts` reads names, phone numbers and email addresses, and
   `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
   find Bluetooth Low Energy devices nearby; `device.ble` connects to them.
+  `device.bleserver` turns the phone itself into a device others connect to, so
+  two phones can talk without internet, and `device.rfcomm` opens Classic
+  Bluetooth links on Android.
   The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build

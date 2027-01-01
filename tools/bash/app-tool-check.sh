@@ -198,6 +198,15 @@ while read -r class; do
         failed=1
     fi
 done <"$WORK/classes.txt"
+for set in "${rules%/*}"/shell-*.pro; do
+    sed -n 's/^-keep class ir\.salamlang\.host\.\([A-Za-z]*\) .*/\1/p' "$set" >"$WORK/set.txt"
+    while read -r class; do
+        if [ ! -f "${rules%/*}/src/main/java/ir/salamlang/host/$class.kt" ]; then
+            echo "app-tool-check: ${set##*/} keeps $class, which is not in the Android shell" >&2
+            failed=1
+        fi
+    done <"$WORK/set.txt"
+done
 if readelf -SW "$small" | grep -qF .symtab; then
     echo "app-tool-check: a release library kept its symbol table" >&2
     failed=1

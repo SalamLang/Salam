@@ -3,9 +3,10 @@
 # The shell is the same for every app, so a release builds it once and users
 # need no JDK or Gradle. Needs a JDK 21 and the Android SDK.
 #
-# It is built twice: with every device feature, and in core/ with only the
-# classes every page needs, named in core/classes.txt. An app gets the small one
-# when its library names no other class.
+# It is built four times: with every device feature, in core/ with only the
+# classes every page needs, and in play/ and phone/ with the features that games
+# and everyday apps use. The classes of a small one are named in its classes.txt,
+# and an app gets the smallest one that has every class its library names.
 #
 # Usage: tools/bash/build-android-dex.sh [OUTDIR]
 #        (default: compiler/mobile/host/android/dex, where build-android-app.sh looks)
@@ -22,8 +23,8 @@ mkdir -p "$work/gradle/wrapper"
 cp "$ROOT/android/gradle/wrapper/gradle-wrapper.jar" "$ROOT/android/gradle/wrapper/gradle-wrapper.properties" "$work/gradle/wrapper/"
 cp "$ROOT/android/gradlew" "$work/gradlew"
 chmod +x "$work/gradlew"
-rules=$ROOT/compiler/mobile/host/android/project/app/shell-core.pro
-for shell in true core; do
+rules=$ROOT/compiler/mobile/host/android/project/app
+for shell in true core play phone; do
     (
         cd "$work"
         ./gradlew --no-daemon -q assembleRelease -PminSdkVersion=14 -Pshrink="$shell"
@@ -34,10 +35,11 @@ for shell in true core; do
         exit 1
     }
     dest=$OUT
-    [ "$shell" != core ] || dest=$OUT/core
+    [ "$shell" = true ] || dest=$OUT/$shell
     mkdir -p "$dest"
     rm -f "$dest"/classes*.dex
     unzip -q -o -j "$apk" 'classes*.dex' -d "$dest"
+    [ "$shell" = true ] || cat "$rules/shell-core.pro" "$rules/shell-$shell.pro" |
+        sed -n 's/^-keep class ir\.salamlang\.host\.\([A-Za-z]*\) .*/\1/p' | sort -u >"$dest/classes.txt"
 done
-sed -n 's/^-keep class ir\.salamlang\.host\.\([A-Za-z]*\) .*/\1/p' "$rules" >"$OUT/core/classes.txt"
 echo "dex: $OUT"

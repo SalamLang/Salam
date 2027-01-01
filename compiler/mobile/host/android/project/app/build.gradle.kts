@@ -8,11 +8,13 @@ val appVersion = project.findProperty("appVersion")?.toString() ?: "1.0"
 val appVersionCode = project.findProperty("appVersionCode")?.toString()?.toIntOrNull() ?: 1
 val minSdkVersion = project.findProperty("minSdkVersion")?.toString()?.toIntOrNull() ?: 24
 val targetSdkVersion = project.findProperty("targetSdkVersion")?.toString()?.toIntOrNull() ?: 35
+val shell = project.findProperty("shrink")?.toString() ?: ""
 val shrinkRules =
-    when (project.findProperty("shrink")?.toString()) {
-        "true" -> "shell.pro"
-        "core" -> "shell-core.pro"
-        else -> ""
+    when (shell) {
+        "" -> emptyList()
+        "true" -> listOf("shell.pro")
+        "core" -> listOf("shell-core.pro")
+        else -> listOf("shell-core.pro", "shell-$shell.pro")
     }
 
 android {
@@ -50,7 +52,7 @@ android {
         release {
             isMinifyEnabled = shrinkRules.isNotEmpty()
             if (shrinkRules.isNotEmpty()) {
-                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), shrinkRules)
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), *shrinkRules.toTypedArray())
             }
             signingConfig =
                 if (storeFilePath.isNullOrBlank()) {

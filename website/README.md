@@ -192,7 +192,7 @@ element with `class="snip"` (`<code class="snip">` in a table cell,
 them in both languages, so a renamed attribute or a changed Persian name fails
 the build instead of shipping a wrong example. A snippet is an element
 expression such as `link: url = "/" content = "Home" end`; the checker wraps it
-in `page: ... end` and adds `import dom` when it calls `dom.`. A snippet that
+in `page: ... end` and adds `import gui.ui` when it names `ui.Event`. A snippet that
 contains its own `page:` line is built as it stands.
 
 `SALAM="$PWD/salam" ./salam run tools/salam/check-snippets.salam [lesson.txt ...]` runs the

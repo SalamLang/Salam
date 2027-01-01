@@ -1,0 +1,175 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package codec
+
+import compress
+import crypto
+import encoding.protobuf
+import io
+import mem
+import net.shadowsocks
+import os
+import str
+
+include "common.salam"
+
+pub struct Record:
+    pub tag: u8 = 0
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub c: u64 = 0
+    pub offset: u32 = 0
+    pub size: u8 = 0
+end
+
+pub struct Batch:
+    pub records: Vector<Record> = Vector {} as Vector<Record>
+    pub payload: Vector<u8> = Vector {} as Vector<u8>
+end
+
+func skewed(h: u64): u64:
+    p := h % 100
+    if p < 50: ret h & 0x7f end
+    if p < 75: ret 0x80 + ((h >> 8) & 0x3f7f) end
+    if p < 90: ret 0x4000 + ((h >> 8) & 0x0fffffff) end
+    ret h & 0x00ffffffffffffff
+end
+
+func encode(batch &: Batch): compress.ByteBuf:
+    n := batch.records.Len()
+    mut wire := compress.NewByteBufCap(n * 20)
+    repeat n in i:
+        rec := batch.records.Get(i)
+        compress.BufPush(wire, rec.tag as int)
+        protobuf.WriteVarint(wire, rec.a)
+        protobuf.WriteVarint(wire, rec.b)
+        protobuf.WriteVarint(wire, rec.c)
+        protobuf.WriteVarint(wire, rec.size as u64)
+        compress.BufPushBytes(
+            wire, common.Offset(batch.payload.data, rec.offset as int), rec.size as int
+        )
+    end
+    ret wire
+end
+
+func decode(wire &: compress.ByteBuf, n: int): u64 throw:
+    mut r := compress.ReaderFromBuf(wire)
+    bytes := wire.data as u8*
+    mut acc := common.Fold(0xcbf29ce484222325, wire.len as u64)
+    repeat n:
+        tag := compress.RdByte(r) as u64
+        a := try protobuf.ReadVarint(r)
+        b := try protobuf.ReadVarint(r)
+        c := try protobuf.ReadVarint(r)
+        size := try protobuf.ReadVarint(r)
+        mut edge := 0 as u64
+        if size > 0:
+            if size > compress.RdLeft(r) as u64:
+                throw Error.New(ErrorKind.UnexpectedEnd, "payload is cut short")
+            end
+            edge = bytes[r.pos] as u64 ^ (bytes[r.pos + size as int - 1] as u64 << 8)
+        end
+        r.pos += size as int
+        acc = common.Fold(acc, tag ^ a ^ b ^ c ^ (size << 16) ^ edge)
+    end
+    ret common.Fold(acc, r.pos as u64)
+end
+
+pub func GenBatch(n: int): Batch:
+    mut batch := Batch {}
+    batch.records.Reserve(n)
+    batch.payload.Reserve(n * 8)
+    repeat n in i:
+        at := (i as u64) * 3
+        h0 := common.Mix(at)
+        h1 := common.Mix(at + 1)
+        h2 := common.Mix(at + 2)
+        size := ((h0 >> 56) & 15) as int
+        offset := batch.payload.Len() as u32
+        repeat size in k:
+            batch.payload.Push(((h2 >> ((k & 7) * 8) as u64) ^ k as u64) as u8)
+        end
+        batch.records.Push(
+            Record {
+                tag = (h0 & 31) as u8,
+                a = skewed(h0),
+                b = skewed(h1),
+                c = skewed(h2),
+                offset = offset,
+                size = size as u8
+            }
+        )
+    end
+    ret batch
+end
+
+pub func FreeBatch(batch &: Batch):
+    batch.records.Free()
+    batch.payload.Free()
+end
+
+pub func LoadFrame(): compress.ByteBuf throw:
+    path := os.Env("BVR_ZSTD_FRAME")
+    if path == "" or not os.Exists(path):
+        throw Error.New(ErrorKind.NotFound, "BVR_ZSTD_FRAME does not name a file")
+    end
+    size := os.FileSize(path) as int
+    data := io.ReadFile(path)
+    defer mem.Free(data as void*)
+    mut frame := compress.NewByteBufCap(size)
+    compress.BufPushBytes(frame, data as void*, size)
+    ret frame
+end
+
+pub noinline func VarintCodec(batch &: Batch): u64:
+    mut wire := encode(batch)
+    defer compress.BufFree(wire)
+    ret try decode(wire, batch.records.Len()) catch 0
+end
+
+pub noinline func ZstdDecompress(frame &: compress.ByteBuf, limit: int): u64:
+    mut ok := false
+    mut out := compress.ZstdDecompressMax(frame.data, frame.len, limit, ok)
+    defer compress.BufFree(out)
+    if not ok or out.len == 0: ret 0 end
+    p := out.data as u8*
+    mut acc := common.Fold(0xcbf29ce484222325, out.len as u64)
+    mut at := 0
+    until at + 8 <= out.len:
+        acc = common.Fold(acc, common.LoadU64(p, at))
+        at += 8
+    end
+    until at < out.len:
+        acc = common.Fold(acc, p[at] as u64)
+        at++
+    end
+    ret acc
+end
+
+pub noinline func Blake3(raw: Vector<u8>): u64:
+    digest := mem.MustAllocate(32) as u8*
+    defer mem.Free(digest as void*)
+    shadowsocks.Blake3Hash(raw.data as void*, raw.Len(), digest as void*, 32)
+    mut sum := 0 as u64
+    repeat 32 in i: sum = sum * 257 + digest[i] as u64 end
+    ret sum
+end
+
+pub noinline func Sha256(raw: Vector<u8>): u64:
+    digest := [0 as u64, 0 as u64, 0 as u64, 0 as u64]
+    crypto.Sha256Bytes(raw.data as void*, raw.Len(), digest as void*)
+    mut acc := 0xcbf29ce484222325 as u64
+    repeat 4 in i: acc = common.Fold(acc, digest[i]) end
+    ret acc
+end

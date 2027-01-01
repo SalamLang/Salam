@@ -82,7 +82,11 @@ one element onto another.
 ## `gui.ui` in a web build
 
 A web build has no native engine: the browser holds the elements and the web
-runtime renders the page. These calls work there against the DOM:
+runtime renders the page. A production page leaves the engine out of its script
+(`compiler/driver/driver_js_web.salam`), unless it can open one itself, like with
+`ui.RenderPage`. So a function with a browser half must test `_web_live()` or
+`_web_native_only()` at the top level of its body, and return or use `else`.
+These calls work there against the DOM:
 
 - `ById`, `ByKey` and the element methods `Exists`, `Tag`, `Text`, `SetText`,
   `Value`, `SetValue`, `Checked`, `SetChecked`, `Focus`, `ScrollIntoView`,
@@ -663,6 +667,22 @@ keeps its DOM and state when the outer one re-renders; when it appears again
 Styles of the instance's elements are compiled once into the page's style
 sheet with an `sI-` class prefix.
 
+A minified build, and every page the playground shows, carries only the part
+of this runtime that the page uses. When each region stands alone in the
+document and no view holds rows inside rows, a `select`, `details`, `dialog` or an
+instance of a repeated component, and the page has no routes, hooks or
+served state, the page gets a small runtime instead
+(`compiler/sal_layout/layout_webstate_small.salam`): draw a view, compare it
+with the last one, and move the changes into the nodes that are there.
+A row of `each` keeps the text it was drawn from, so a row that did not change
+is not parsed again, and rows are found and moved by key.
+`tools/js/test-page-small.js` checks that both runtimes give the same page.
+
+A style that picks between written values, such as
+`background = on ? "red" : "green"`, becomes one class per value in the
+style sheet, and the script only names the class. The style reader is sent only
+when a page builds a value while it runs, such as `width = 100% - pad`.
+
 A component with written variables inside `each` has no comments of its own:
 its elements are drawn inline by the instance (or page part, below) that
 holds the `each`, and each such variable is one Vector (`__salam_ws_N`) indexed by a slot.
@@ -692,8 +712,7 @@ through a function of the program) becomes a page part: a pair of comments
 and a render function, like an instance without state. The compiler records
 which globals every instance and page part reads, and before every statement
 of the program that may write one of them (the write analysis of the native
-target) it adds `salamWsTouch` for each of them. Static IDs inside instances
-and page parts still count for `dom.ById` checks (E138).
+target) it adds `salamWsTouch` for each of them.
 
 `ui.ScopeRuns()` counts scope re-runs (a full re-run counts one), for tests.
 
@@ -742,9 +761,9 @@ did not pass does nothing (`Counter: name = "solo" end`).
 
 **Events that bubble.** A child sends a named event with an optional value,
 `emit("saved", value)` (Persian `برانگیز("ذخیره"، مقدار)`). Where a component
-is used, `on saved = (v: T): ... end` (Persian `هنگام ذخیره = ...`) handles
+is used, `saved = (v: T): ... end` (Persian `ذخیره = ...`) handles
 it. The event goes to the nearest use site that has a handler for the name,
-then on to every level above it up to the page, where an `on saved` line at
+then on to every level above it up to the page, where a `saved` line at
 the top of the page block is the last handler. A handler that calls `stop()`
 (Persian `بایست()`) ends the trip. Handlers take the value as their one typed
 parameter, or no parameter when they do not need it, and they change the
@@ -758,10 +777,10 @@ end
 component Toolbar:
     picked := "none"
     box:
-        Button: name = "save" on pressed = (n: str): picked = n end end
+        Button: name = "save" pressed = (n: str): picked = n end end
         Button:
             name = "quit"
-            on pressed = (n: str):
+            pressed = (n: str):
                 picked = n
                 stop()
             end
@@ -771,11 +790,11 @@ end
 
 component Panel:
     count := 0
-    Toolbar: on pressed = (): count++ end end
+    Toolbar: pressed = (): count++ end end
 end
 
 page:
-    on pressed = (n: str): println "page got " + n end
+    pressed = (n: str): println "page got " + n end
     Panel: end
 end
 ```
@@ -805,7 +824,7 @@ attribute). The tests are `tests/{en,fa}/ui/events_*.salam` and
 
 A handler written at a use site sends its own `emit` from the level where it
 is written, so a parent can turn a child's event into one of its own:
-`on pressed = (n: str): emit("changed", n) end`. `emit` only works in the page
+`pressed = (n: str): emit("changed", n) end`. `emit` only works in the page
 block and in components; a function of the program that calls it is an error
 (E012), because there is no instance to start from.
 

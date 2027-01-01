@@ -181,13 +181,48 @@ func flt_carried(g &: Ng, p: int, v: int): bool:
     ret false
 end
 
-func phis_selectable(g &: Ng, j: int): bool:
+func waits_on_memory(g &: Ng, c: int): bool:
+    if c < 0: ret true end
+    mut seen: int[24]
+    seen[0] = c
+    mut n := 1
+    mut at := 0
+    until at < n:
+        v := seen[at]
+        at++
+        if g.v_kind[v] != VK_INS: continue end
+        d := g.v_def[v]
+        op := g.i_op[d]
+        phi := op == OP_PHI
+        if not phi and op != OP_ICMP and op != OP_SREM and op != OP_UREM and not addr_flow_op(op) and
+            op != OP_XOR:
+            ret true
+        end
+        cast := op == OP_SEXT or op == OP_ZEXT or op == OP_TRUNC
+        last := phi ? g.i_pcount[d] : cast ? 1 : op == OP_SELECT ? 3 : 2
+        repeat last in k:
+            x := phi ? g.pool[g.i_ps[d] + 2 * k] : k == 0 ? g.i_a[d] : k == 1 ? g.i_b[d] : g.i_c[d]
+            mut known := x < 0
+            repeat n in q:
+                if seen[q] == x: known = true end
+            end
+            if known: continue end
+            if n == 24: ret true end
+            seen[n] = x
+            n++
+        end
+    end
+    ret false
+end
+
+func phis_selectable(g &: Ng, j: int, c: int): bool:
+    branchy := waits_on_memory(g, c)
     mut i := g.b_first[j]
     mut any := false
     until i >= 0 and g.i_op[i] == OP_PHI:
         t := g.i_ty[i]
-        if is_agg(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64 and g.off_fcsel) or
-            feeds_address(g, g.i_res[i]):
+        if is_agg(g, t) or is_vec(g, t) or (is_flt(g, t) and g.arch != NG_ARCH_X64 and g.off_fcsel) or
+            (branchy and feeds_address(g, g.i_res[i])):
             ret false
         end
         if is_flt(g, t) and g.arch == NG_ARCH_A64:
@@ -274,7 +309,7 @@ func if_convert_block(g &: Ng, b: int): bool:
             end
         end
     end
-    if j < 0 or j == b or not phis_selectable(g, j) or
+    if j < 0 or j == b or not phis_selectable(g, j, c) or
         not flt_phis_minmax(g, j, c, tside >= 0 ? tside : b, fside >= 0 ? fside : b):
         ret false
     end
@@ -417,7 +452,7 @@ func chain_fold(g &: Ng, b: int): bool:
         else g.b_npred[x] == 1 and arm_to(g, x, j):
             ok = pure_small(g, f, 4)
         end
-        if not ok or j == b or not phis_selectable(g, j):
+        if not ok or j == b or not phis_selectable(g, j, -1):
             continue
         end
         mut i := g.b_first[t]

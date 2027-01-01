@@ -110,7 +110,9 @@ The same values are also members of the reserved name `page` (`صفحه`):
 work in style `if` blocks and in element `if` blocks, because they cannot
 collide with a declared name: inside a page or a component `page` cannot be
 declared as a variable, parameter or loop name (E253), and an unknown member
-is E254. The router members (`page.route.GoTo`, `page.route` and the rest, see the router
+is E254. They are also read-only values in content, attributes, component
+parameters and handlers (`content = "w " + page.width`), and a reader is drawn
+again when the window changes. The router members (`page.route.GoTo`, `page.route` and the rest, see the router
 design) are not window values and are never E254. Outside pages and
 components `page` is an ordinary name.
 
@@ -310,6 +312,7 @@ planned; `group` takes only `true` or `false` today.
 | E172 | reserved | not emitted: a declared name of the same spelling wins over the environment word |
 | E253 | error | `'page' is reserved inside pages and components, it reads the window (page.width, page.height, page.dark, ...); choose another name` |
 | E254 | error | `'page' has no property '<name>'; use width, height, dark, ...` |
+| E497 | error | `a value of 'page' follows the window, so it cannot be changed` |
 | E173 | error | `a style 'if' condition must be a bool or an environment condition, found <type>` |
 | E174 | error | `'container' condition used outside an element marked container` |
 | E175 | error | `an 'if' cannot hold style attributes together with elements; split it into two 'if' blocks` |

@@ -160,6 +160,21 @@ func lv_part_owned(s &: sm.Sema, a &: at.Ast, n: int): bool:
     ret lv_dv_owned(s, a, n)
 end
 
+func lv_number_part(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, used &: str): str:
+    ts := at.Get(a, n).type_str
+    if is_str(s, ts):
+        kind := sm.SfNumberText(s, a, n)
+        ret str.Len(kind) == 0 ? "" : lv_number_call(v, s, a, at.Child(a, n, 0), kind, true, used)
+    end
+    if str.Equals(ts, "f64"):
+        ret lv_number_call(v, s, a, n, ts, true, used)
+    end
+    if not is_int_ts(ts) or is_bool(ts) or is_wide_ts(ts) or str.Equals(ts, "char"):
+        ret ""
+    end
+    ret lv_number_call(v, s, a, n, is_signed_ts(ts) ? "i64" : "u64", true, used)
+end
+
 func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     node := at.Get(a, n)
     mut parts := Vector {} as Vector<int>
@@ -184,7 +199,24 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     mut refs := Vector {} as Vector<str>
     mut texts := Vector {} as Vector<str>
     mut lens := Vector {} as Vector<str>
+    mut owned := Vector {} as Vector<bool>
+    frames := v.num_top
     repeat parts.Len() in j:
+        mut used := ""
+        slot := lv_number_part(v, s, a, parts.Get(j), used)
+        owned.Push(str.Len(slot) == 0 and lv_part_owned(s, a, parts.Get(j)))
+        if str.Len(slot) > 0:
+            refs.Push(slot)
+            texts.Push(slot)
+            if str.Equals(u, "i32"):
+                lens.Push(used)
+            else:
+                wide := new_tmp(v)
+                irb.Cast(v.ib, wide, "zext", "i32", used, u)
+                lens.Push(wide)
+            end
+            continue
+        end
         pr := str_operand(v, s, a, parts.Get(j))
         refs.Push(pr)
         text := lv_text(v, pr)
@@ -227,13 +259,15 @@ func lv_concat_chain(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int): str:
     irb.Gep(v.ib, endp, "i8", buf, u + " " + off)
     irb.Store(v.ib, "i8", "0", endp, "")
     repeat parts.Len() in f:
-        if lv_part_owned(s, a, parts.Get(f)):
+        if owned.Get(f):
             lv_free_part(v, s, a, parts.Get(f), refs.Get(f))
         end
     end
+    v.num_top = frames
     parts.Free()
     refs.Free()
     lens.Free()
+    owned.Free()
     ret buf
 end
 
@@ -1164,6 +1198,18 @@ func print_batch_bound(segs &: Vector<cg.PfSeg>, lens &: Vector<str>): int:
     ret bound <= 4096 ? bound : -1
 end
 
+func lower_print_lit(v &: Lv, text: str, n: int):
+    mut ref := ""
+    mut name := "@salam_out_write"
+    if n == 3 or (n > 4 and n < 8):
+        ref = strconst(v, text + str.Repeat(" ", 8 - n))
+        name = "@salam_out_write_in8"
+    else:
+        ref = strconst(v, text)
+    end
+    irb.Call(v.ib, "", "void", name, irb.Args2("ptr", ref, "i64", co.I64Toa(n as i64)))
+end
+
 func lower_print_batch(
     v &: Lv,
     segs &: Vector<cg.PfSeg>,
@@ -1303,15 +1349,7 @@ func lower_print_buf(
             r := refs.Get(j)
             if sg.kind == cg.PF_LIT:
                 tn := str.Len(sg.text)
-                if tn > 0:
-                    irb.Call(
-                        v.ib,
-                        "",
-                        "void",
-                        "@salam_out_write",
-                        irb.Args2("ptr", strconst(v, sg.text), "i64", co.I64Toa(tn as i64))
-                    )
-                end
+                if tn > 0: lower_print_lit(v, sg.text, tn) end
             else str.Len(lens.Get(j)) > 0:
                 irb.Call(
                     v.ib, "", "void", "@salam_out_write", irb.Args2("ptr", r, "i64", lens.Get(j))
@@ -1386,21 +1424,14 @@ func lv_lower_print(
                 co.SbPuts(raw, segs.Get(j).text)
             end
             rawlen := co.SbLen(raw)
-            lit := strconst(v, co.SbCstr(raw))
-            co.SbFree(raw)
             if rawlen > (0 as i64):
                 need(v, LV_H_OUTBUF)
                 irb.Call(v.ib, "", "void", "@salam_out_lock", irb.NewArgs())
-                irb.Call(
-                    v.ib,
-                    "",
-                    "void",
-                    "@salam_out_write",
-                    irb.Args2("ptr", lit, "i64", co.I64Toa(rawlen))
-                )
+                lower_print_lit(v, co.SbCstr(raw), rawlen as int)
                 irb.Call(v.ib, "", "void", "@salam_out_end1", irb.NewArgs())
                 irb.Call(v.ib, "", "void", "@salam_out_unlock", irb.NewArgs())
             end
+            co.SbFree(raw)
             ret
         end
     end

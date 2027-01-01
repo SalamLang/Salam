@@ -1,0 +1,324 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package rules
+
+import math
+import rand
+import store
+
+include sounds "sounds.salam"
+include board "board.salam"
+
+pub const step_x := [1, 0, -1, 0]
+pub const step_y := [0, 1, 0, -1]
+
+const best_key := "salam_pacman_high"
+const help := "Move with arrows or swipe. Pause with P or the pad. Eat every dot; grab a corner pellet to hunt the ghosts!"
+const fright_time := 6000.0
+
+pub enum Phase:
+    Playing, Cleared, Lost, Paused
+end
+
+pub struct Mover:
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub way: int = 2
+
+    pub func CellX(): int: ret (this.x / board.tile) as int end
+
+    pub func CellY(): int: ret (this.y / board.tile) as int end
+
+    pub func Near(reach: f64): bool:
+        ret math.Abs(
+            this.x - board.Center(this.CellX())
+        ) < reach and math.Abs(this.y - board.Center(this.CellY())) < reach
+    end
+
+    pub func Snap():
+        this.x = board.Center(this.CellX())
+        this.y = board.Center(this.CellY())
+    end
+
+    pub func Move(b: board.Board, by_px: f64):
+        mid_x := board.Center(this.CellX())
+        mid_y := board.Center(this.CellY())
+        dx := step_x[this.way] as f64
+        dy := step_y[this.way] as f64
+        blocked := not b.Open(this.CellX() + step_x[this.way], this.CellY() + step_y[this.way])
+        if dy == 0.0: this.y = mid_y else:
+            this.x = mid_x
+        end
+        this.x += dx * by_px
+        this.y += dy * by_px
+        if blocked and (this.x - mid_x) * dx + (this.y - mid_y) * dy > 0.0:
+            this.x = mid_x
+            this.y = mid_y
+        end
+        if this.x < 0.0: this.x += board.width end
+        if this.x >= board.width: this.x -= board.width end
+    end
+end
+
+pub struct Ghost:
+    pub body: Mover = Mover {}
+    pub home: bool = false
+    pub wait: f64 = 0.0
+    pub last_x: int = -1
+    pub last_y: int = -1
+end
+
+pub struct Game:
+    pub maze: board.Board = board.Board {}
+    pub pac: Mover = Mover {}
+    pub ghosts: Vector<Ghost> = Vector {}
+    pub score: int = 0
+    pub best: int = 0
+    pub lives: int = 3
+    pub level: int = 1
+    pub phase: Phase = Phase.Playing
+    pub tick: int = 0
+    pub fright: f64 = 0.0
+    pub note: str = help
+    want: int = 2
+    freeze: f64 = 0.0
+    combo: int = 200
+
+    func speed(base: f64, ms: f64): f64:
+        ret base * (1.0 + 0.07 * ((this.level - 1) as f64)) * ms / 1000.0
+    end
+
+    func add_score(points: int):
+        this.score += points
+        if this.score > this.best:
+            this.best = this.score
+            _ok := store.SetInt(best_key, this.best)
+        end
+    end
+
+    func place():
+        this.pac = Mover { x = board.start_x, y = board.start_y }
+        this.want = 2
+        this.ghosts.Clear()
+        repeat 4 in i:
+            this.ghosts.Push(
+                Ghost {
+                    body = Mover { x = board.den_x, y = board.den_y, way = i % 2 == 0 ? 0 : 2 },
+                    wait = (i as f64) * 1500.0
+                }
+            )
+        end
+        this.fright = 0.0
+        this.combo = 200
+        this.freeze = 900.0
+    end
+
+    func open_level():
+        this.maze.Load()
+        this.place()
+        this.phase = Phase.Playing
+    end
+
+    func move_pac(ms: f64):
+        if this.want != this.pac.way:
+            turn_x := this.pac.CellX() + step_x[this.want]
+            turn_y := this.pac.CellY() + step_y[this.want]
+            if (this.want + 2) % 4 == this.pac.way:
+                this.pac.way = this.want
+            else this.pac.Near(6.0) and this.maze.Open(turn_x, turn_y):
+                this.pac.Snap()
+                this.pac.way = this.want
+            end
+        end
+        this.pac.Move(this.maze, this.speed(100.0, ms))
+    end
+
+    func scare():
+        this.fright = fright_time
+        this.combo = 200
+        repeat this.ghosts.Len() in i:
+            mut g := this.ghosts[i]
+            if g.wait <= 0.0:
+                g.body.way = (g.body.way + 2) % 4
+                g.last_x = -1
+                g.last_y = -1
+                this.ghosts.Set(i, g)
+            end
+        end
+    end
+
+    func eat():
+        kind := this.maze.Take(this.pac.CellX(), this.pac.CellY())
+        if kind == board.dot:
+            this.add_score(10)
+            sounds.Dot()
+        else kind == board.pellet:
+            this.add_score(50)
+            this.scare()
+            sounds.Pellet()
+        else:
+            ret
+        end
+        if this.maze.left == 0:
+            this.phase = Phase.Cleared
+            this.note = "Level clear! Press Enter for level " + (this.level + 1)
+            sounds.LevelClear()
+        end
+    end
+
+    func pick_way(i: int, body: Mover): int:
+        back := (body.way + 2) % 4
+        x := body.CellX()
+        y := body.CellY()
+        mut goal_x := this.pac.CellX()
+        mut goal_y := this.pac.CellY()
+        if i == 1:
+            goal_x += step_x[this.pac.way] * 4
+            goal_y += step_y[this.pac.way] * 4
+        else i == 2 and math.AbsI(goal_x - x) + math.AbsI(goal_y - y) < 6:
+            goal_x = 1
+            goal_y = 13
+        end
+        wander := this.fright > 0.0 or i == 3 or rand.Int32Range(0, 9) == 0
+        mut best := back
+        mut best_far := 1000000
+        mut seen := 0
+        repeat 4 in way:
+            to_x := x + step_x[way]
+            to_y := y + step_y[way]
+            if way == back or not this.maze.Open(to_x, to_y): continue end
+            far := math.AbsI(to_x - goal_x) + math.AbsI(to_y - goal_y)
+            if wander:
+                if rand.Int32Range(0, seen) == 0: best = way end
+                seen++
+            else far < best_far:
+                best_far = far
+                best = way
+            end
+        end
+        ret best
+    end
+
+    func move_ghost(i: int, ms: f64):
+        mut g := this.ghosts[i]
+        if g.wait > 0.0:
+            g.wait -= ms
+            if g.wait <= 0.0: g.home = false end
+        else:
+            x := g.body.CellX()
+            y := g.body.CellY()
+            if g.body.Near(2.0) and (x != g.last_x or y != g.last_y):
+                g.body.Snap()
+                g.body.way = this.pick_way(i, g.body)
+                g.last_x = x
+                g.last_y = y
+            end
+            base := this.fright > 0.0 ? 48.0 : 66.0 + (i as f64) * 5.0
+            g.body.Move(this.maze, this.speed(base, ms))
+        end
+        this.ghosts.Set(i, g)
+    end
+
+    func lose_life():
+        this.lives--
+        sounds.Death()
+        if this.lives <= 0:
+            this.phase = Phase.Lost
+            this.note = "Game over! Press Enter for a new game."
+        else:
+            this.place()
+            this.note = "Caught! Lives left: " + this.lives
+        end
+    end
+
+    func check_catch():
+        repeat this.ghosts.Len() in i:
+            mut g := this.ghosts[i]
+            dx := this.pac.x - g.body.x
+            dy := this.pac.y - g.body.y
+            if g.wait > 0.0 or dx * dx + dy * dy >= 190.0: continue end
+            if this.fright <= 0.0:
+                this.lose_life()
+                ret
+            end
+            this.add_score(this.combo)
+            this.combo *= 2
+            g.home = true
+            g.wait = 2500.0
+            g.body.x = board.den_x
+            g.body.y = board.den_y
+            this.ghosts.Set(i, g)
+            sounds.GhostDown()
+        end
+    end
+
+    pub func Start():
+        this.best = store.GetInt(best_key)
+        this.score = 0
+        this.lives = 3
+        this.level = 1
+        this.note = help
+        this.open_level()
+    end
+
+    pub func Turn(way: int):
+        this.want = way
+    end
+
+    pub func TogglePause():
+        if this.phase == Phase.Playing:
+            this.phase = Phase.Paused
+            this.note = "Paused. Press P or the pause pad to resume."
+        else this.phase == Phase.Paused:
+            this.phase = Phase.Playing
+            this.note = help
+        end
+    end
+
+    pub func Continue():
+        if this.phase == Phase.Cleared:
+            this.level++
+            this.open_level()
+            this.note = "Level " + this.level + "! Faster now."
+        else this.phase == Phase.Lost:
+            this.Start()
+        else this.phase == Phase.Paused:
+            this.TogglePause()
+        end
+    end
+
+    pub func Hearts(): str:
+        mut hearts := ""
+        repeat this.lives:
+            hearts += "♥"
+        end
+        ret hearts
+    end
+
+    pub func Advance(ms: f64):
+        this.tick++
+        if this.phase != Phase.Playing: ret end
+        this.fright = math.Max(0.0, this.fright - ms)
+        if this.freeze > 0.0:
+            this.freeze -= ms
+            ret
+        end
+        this.move_pac(ms)
+        this.eat()
+        repeat this.ghosts.Len() in i:
+            this.move_ghost(i, ms)
+        end
+        if this.phase == Phase.Playing: this.check_catch() end
+    end
+end

@@ -32,6 +32,28 @@ When the field should simply show a variable and write it back, say so once with
 
 {{example.dsl-input}}
 
+## Focus, view and playing as state {#element-state}
+
+Some facts belong to an element: it has the focus, it is on the screen, it is playing. Give such a fact a variable and it works both ways, so you never look up the element. `focused = editing` puts the focus in the field when `editing` becomes true, and `editing` becomes false when the visitor leaves the field. `in view = total` scrolls the element into view, and follows what the visitor scrolls. On a `video` or `audio`, `paused = stopped` plays and pauses, and turns true by itself at the end.
+
+A condition works too and goes one way only: `focused = current == i` moves the focus to the chosen row of a list. To run code when an element comes on the screen or leaves it, use the events `view enter` and `view leave`. The same lines work in a web page and in native apps.
+
+{{example.dsl-element-state}}
+
+## Scroll, selection and volume as state {#element-numbers}
+
+Numbers of an element work the same way. `scroll top = place` holds how far a box is scrolled, in pixels; written on `page:` it is the scroll of the whole page. `scroll start` is the same sideways, counted from the side where the text starts. A number past the end stops at the end, and the variable then holds the real place, so `place = 100000` is a short way to say "go to the bottom".
+
+On a text field, `selection start` and `selection end` hold the chosen part of the text, counted in bytes like `Len` and `Substr`, so `text.Substr(from, upto - from)` is the chosen text. When nothing is chosen both are the place of the caret. On a `video` or `audio`, `play position` holds the seconds and `volume` a number from 0 to 1; both need a variable with a decimal point, such as `volume_now := 1.0`.
+
+{{example.dsl-element-numbers}}
+
+## Open and closed as state {#element-open}
+
+A `dialog`, `alert dialog`, `sheet`, `drawer` or `details` is open or closed, and that is state too: `open = asking`. Setting `asking` to `true` shows the question, and to `false` closes it. The Esc key, a click on the summary or any other way the visitor closes it makes the variable `false`. `open = count > 1` goes one way only, like any condition, and a fixed `open = true` only sets how it starts.
+
+{{example.dsl-element-open}}
+
 ## Pointer, selection and scrolling {#pointer}
 
 `cursor` picks the pointer (`pointer`, `text`, `move`, `not allowed`), `interactive = false` makes an element ignore the pointer, `selectable` controls text selection, and `scrollbar` is `auto`, `thin` or `none`. `accent` colours checkboxes, radios and sliders.

@@ -46,6 +46,8 @@ const TR_DECL_METHOD := 16
 const TR_DECL_PKG := 32
 const TR_DECL_FFI := 64
 const TR_STATE_WORDS := "hover|اشاره|focus within|تمرکز درون|focus visible|تمرکز آشکار|focus|تمرکز|active|فشردن|disabled|غیرفعال|checked|تیک\xE2\x80\x8Cخورده|invalid|نامعتبر|placeholder|جای\xE2\x80\x8Cنوشته|selection|گزینش|open|باز"
+const TR_EVENT_CALLS := "emit|برانگیز|stop|بایست"
+const TR_HOOK_NAMES := "mount|ورود|unmount|خروج|change|تغییر"
 const TR_PROTOCOL_NAMES := "iter|پیمایش|has_next|داردبعدی"
 const TR_JS_NAMES := "js|جاوااسکریپت|Value|مقدار|Get|دریافت|SetAt|تنظیم خانه|Show|نمایش|At|خانه|Set|تنظیم|Call0|فراخوانی ساده|CallWith|فراخوانی با|TryCall|فراخوانی امن|Invoke0|اجرای ساده|InvokeWith|اجرا با|New0|ساخت ساده|NewWith|ساخت با|Await|منتظر ماندن|TryAwait|انتظار امن|Str|به رشته|Float|عدد اعشاری|Int|عدد صحیح|I64|عدد بزرگ|Bool|مقدار منطقی|IsNull|تهی است|IsUndefined|تعریف نشده است|IsNullish|خالی است|IsFunction|تابع است|TypeOf|نوع مقدار|Len|طول|Items|اعضا|Keys|کلیدها|Json|جیسون|Release|آزادسازی|Require|واردکردن|Global|سراسری|Undefined|تعریف نشده|Null|تهی|Object|شیء|Array|آرایه|EmptyArray|آرایه تهی|Parse|تجزیه|Of|از|Fn0|تابع بی ورودی|Fn1|تابع یک ورودی|Fn2|تابع دو ورودی|Fn3|تابع سه ورودی|Pr0|روال بی ورودی|Pr1|روال یک ورودی|Pr2|روال دو ورودی|Pr3|روال سه ورودی|Func|تابع جاوااسکریپت|Sleep|خواب|Run|اجرا|Stop|توقف|Fn4|تابع چهار ورودی|Fn5|تابع پنج ورودی|Fn6|تابع شش ورودی|Pr4|روال چهار ورودی|Pr5|روال پنج ورودی|Pr6|روال شش ورودی|Then|سپس|Adopt|پذیرفتن"
 const TR_PAGE_API := "route|مسیر"
@@ -1838,19 +1840,28 @@ func tr_anim_string(attr: str, lexeme: str, fa: bool): str:
     ret fa ? "«" + word + "»" : `"` + word + `"`
 end
 
-// tr_hook_header spells the header of a component hook with the given event:
-// `on mount` or `هنگام ورود`, and so on.
-func tr_hook_header(event: str, fa: bool): str:
-    if str.Equals(event, "mount"):
-        ret fa ? "هنگام ورود" : "on mount"
+// tr_sent_event tells that the file sends an event of this name with
+// `emit("name")`. The text of an event is not translated, so the attribute
+// that handles it keeps its name too.
+func tr_sent_event(toks: tok.TokenStream, n: int, name: str): bool:
+    repeat n - 2 in i:
+        t := tok.StreamAt(toks, i)
+        if t.kind != tok.TK_IDENT or not (str.Equals(t.lexeme, "emit") or str.Equals(
+            t.lexeme, "برانگیز"
+        )) or tok.StreamAt(toks, i + 1).kind != tok.TK_LPAREN:
+            continue
+        end
+        v := tok.StreamAt(toks, i + 2)
+        if v.kind != tok.TK_STRING:
+            continue
+        end
+        q := str.StartsWith(v.lexeme, "«") ? str.Len("«") : 1
+        if str.Len(v.lexeme) > q * 2 and
+            lp.IdentEqual(str.Substr(v.lexeme, q, str.Len(v.lexeme) - q * 2), name):
+            ret true
+        end
     end
-    if str.Equals(event, "unmount"):
-        ret fa ? "هنگام خروج" : "on unmount"
-    end
-    if str.Equals(event, "change"):
-        ret fa ? "هنگام تغییر" : "on change"
-    end
-    ret ""
+    ret false
 end
 
 func tr_extract_tag(line: str, tag_prefix: str): str:
@@ -4345,6 +4356,7 @@ pub func translate_source(
     comp_names := tr_component_names(toks, n)
     mut el_comp := Vector {} as Vector<bool>
     defer el_comp.Free()
+    mut in_component := false
     mut el_names := Vector {} as Vector<str>
     defer el_names.Free()
     mut lam_depth := 0
@@ -4662,6 +4674,11 @@ pub func translate_source(
             lexeme = decl_spelled
             ei = tok.StreamAt(toks, decl_end).end_index as int
             i = decl_end
+        else t.kind == tok.TK_IDENT and t.layout_mode and prev_kind != tok.TK_DOT and
+            tr_next_kind(toks, i, n) == tok.TK_LPAREN and not tr_has(names, t.lexeme) and str.Len(
+                tr_pair_list(t.lexeme, TR_EVENT_CALLS, targetpack == lp.LP_FA)
+            ) > 0:
+            lexeme = tr_pair_list(t.lexeme, TR_EVENT_CALLS, targetpack == lp.LP_FA)
         else t.kind == tok.TK_IDENT and t.layout_mode and prev_kind == tok.TK_ASSIGN and str.Len(
             tr_anim_value(css_list_attr, t.lexeme, targetpack == lp.LP_FA)
         ) > 0:
@@ -4866,7 +4883,13 @@ pub func translate_source(
             is_user := t.kind == tok.TK_LAYOUT_ELEMENT ? tr_has_ident(
                 comp_names, t.lexeme
             ) : (el_top and tr_has_ident(comp_names, t.lexeme))
-            mut mapped := is_user ? tr_safe_name(
+            hook := t.kind == tok.TK_LAYOUT_ATTR_NAME and in_component and el_names.Len() == 0 ? tr_pair_list(
+                t.lexeme, TR_HOOK_NAMES, want_fa
+            ) : ""
+            own_event := t.kind == tok.TK_LAYOUT_ATTR_NAME and not is_user and
+                (el_top or (el_names.Len() == 0 and not in_component)) and
+                tr_sent_event(toks, n, t.lexeme)
+            mut mapped := own_event ? t.lexeme : str.Len(hook) > 0 ? hook : is_user ? tr_safe_name(
                 targetpack, t.lexeme
             ) : (t.kind == tok.TK_LAYOUT_ELEMENT ? sm.LayoutElemSpelling(
                 t.lexeme, want_fa
@@ -4995,8 +5018,6 @@ pub func translate_source(
             lexeme = t.lexeme
         else t.kind == tok.TK_KW_COMPONENT and tok.IsAnimationWord(t.lexeme):
             lexeme = targetpack == lp.LP_FA ? "پویانمایی" : "animation"
-        else t.kind == tok.TK_KW_ON and str.Len(tok.HookEvent(t.lexeme)) > 0:
-            lexeme = tr_hook_header(tok.HookEvent(t.lexeme), targetpack == lp.LP_FA)
         else tok.IsKeyword(t.kind) or t.kind == tok.TK_AND or t.kind == tok.TK_OR or
             t.kind == tok.TK_NOT:
             spelled := tr_keyword_spelling(targetpack, t.kind)
@@ -5177,6 +5198,11 @@ pub func translate_source(
             css_list_paren++
         else t.kind == tok.TK_RPAREN and css_list_paren > 0:
             css_list_paren--
+        end
+        if t.kind == tok.TK_KW_COMPONENT:
+            in_component = true
+        else t.kind == tok.TK_KW_LAYOUT:
+            in_component = false
         end
         if t.kind == tok.TK_LAYOUT_ELEMENT:
             el_comp.Push(tr_has_ident(comp_names, t.lexeme))

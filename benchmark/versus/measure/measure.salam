@@ -1,0 +1,128 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import conv
+import fmt
+import io
+import mem
+import os
+import stats
+import str
+import time
+
+extern:
+    environ: void*
+    func fork(): int
+    func execve(path: str, argv: void*, envp: void*): int
+    func wait4(pid: int, status: void*, options: int, usage: void*): int
+    func sched_setaffinity(pid: int, size: u64, mask: void*): int
+    func open(path: str, flags: int, mode: int): int
+    func dup2(from: int, target: int): int
+    noret func _exit(code: int)
+end
+
+struct Row:
+    pub name: str = ""
+    pub wall: Vector<f64> = Vector {}
+    pub cpu: Vector<f64> = Vector {}
+    pub rss: i64 = 0
+end
+
+func pin(cpu: int):
+    mask := mem.AllocateZeroed(16 * 8) as u64*
+    mask[cpu / 64] = (1 as u64) << ((cpu % 64) as u64)
+    if sched_setaffinity(0, 128, mask as void*) != 0:
+        io.EPrintln("measure: cannot pin to cpu ".Concat(conv.FormatInt(cpu as i64)))
+        os.Exit(1)
+    end
+    mem.Free(mask as void*)
+end
+
+func run_once(row &: Row, keep: bool):
+    argv := mem.AllocateZeroed(16 * 8) as i64*
+    status := mem.AllocateZeroed(1 * 8) as int*
+    usage := mem.AllocateZeroed(32 * 8) as i64*
+    direct := row.name.StartsWith("/")
+    line := "exec ".Concat(row.name)
+    words := row.name.Split(" ")
+    defer words.FreeAll()
+    path := if direct: words.Get(0) else: "/bin/sh" end
+    argv[0] = path as void* as i64
+    if direct:
+        mut i := 1
+        until i < words.Len() and i < 15:
+            argv[i] = words.Get(i) as void* as i64
+            i++
+        end
+    else:
+        argv[1] = "-c" as void* as i64
+        argv[2] = line as void* as i64
+    end
+    t0 := time.NowNanos()
+    pid := fork()
+    if pid == 0:
+        dup2(open("/dev/null", 1, 0), 1)
+        execve(path, argv as void*, environ)
+        _exit(127)
+    end
+    wait4(pid, status as void*, 0, usage as void*)
+    t1 := time.NowNanos()
+    if status[0] != 0:
+        io.EPrintln("measure: failed: ".Concat(row.name))
+        os.Exit(1)
+    end
+    if keep:
+        micros := (usage[0] + usage[2]) * (1000000 as i64) + usage[1] + usage[3]
+        row.wall.Push((t1 - t0) as f64 / 1000000.0)
+        row.cpu.Push(micros as f64 / 1000.0)
+    end
+    if usage[4] > row.rss: row.rss = usage[4] end
+    mem.Free(argv as void*)
+    mem.Free(status as void*)
+    mem.Free(usage as void*)
+end
+
+func main:
+    args := os.Args()
+    if args.Len() < 4:
+        io.EPrintln("usage: measure CPU RUNS PROGRAM...")
+        ret 2
+    end
+    runs := conv.AtoiOr(args.Get(2), 0)
+    mut rows := Vector {} as Vector<Row>
+    mut i := 3
+    until i < args.Len():
+        rows.Push(Row { name = str.Clone(args.Get(i)) })
+        i++
+    end
+    pin(conv.AtoiOr(args.Get(1), 0))
+    n := rows.Len()
+    mut round := 0
+    until round <= runs:
+        mut k := 0
+        until k < n:
+            at := if round % 2 == 1: n - 1 - k else: k end
+            run_once(rows.data[at], round > 0)
+            k++
+        end
+        round++
+    end
+    println "program\tmin_ms\tmedian_ms\tcpu_min_ms\tcpu_median_ms\tpeak_kb\tsize_bytes"
+    i = 0
+    until i < n:
+        r := rows.Get(i)
+        println "${{ r.name }}\t${{ fmt.FloatPrec(stats.Min(r.wall), 3) }}\t${{ fmt.FloatPrec(stats.Median(r.wall), 3) }}\t${{ fmt.FloatPrec(stats.Min(r.cpu), 3) }}\t${{ fmt.FloatPrec(stats.Median(r.cpu), 3) }}\t${{ r.rss }}\t${{ os.FileSize(r.name) }}"
+        i++
+    end
+    ret 0
+end

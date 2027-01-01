@@ -1,11 +1,11 @@
 ---
 title: Layout on the web
 part: Layout language
-summary: Building web output from the layout DSL: salam build --platform=web, HTML/CSS/JS, browser events/DOM, parameterized rendering, and serving pages
+summary: Building web output from the layout DSL: salam build --platform=web, HTML/CSS/JS, browser events, parameterized rendering, and serving pages
 seo_title: Salam layout on the web: build and serve | Salam course
-description: Using Salam layout DSL for the web: compile pages to HTML/CSS/JS with salam build --platform=web, inline and multi-page builds, browser events and DOM, parameterized/runtime HTML rendering, and serving with Salam/net.http.
+description: Using Salam layout DSL for the web: compile pages to HTML/CSS/JS with salam build --platform=web, inline and multi-page builds, browser events, parameterized/runtime HTML rendering, and serving with Salam/net.http.
 keywords:
-lead: When targeting the web, Salam's layout DSL compiles to HTML, CSS, and (when needed) JavaScript. This lesson focuses on web-specific output and runtime behavior: building, browser/DOM interactivity, and serving pages.
+lead: When targeting the web, Salam's layout DSL compiles to HTML, CSS, and (when needed) JavaScript. This lesson focuses on web-specific output and runtime behavior: building, interactivity in the browser, and serving pages.
 ---
 
 ## Building web output {#build}
@@ -14,11 +14,11 @@ lead: When targeting the web, Salam's layout DSL compiles to HTML, CSS, and (whe
 
 Styles are extracted into generated classes/rules in the style sheet so HTML stays compact and reusable.
 
-## Browser events and DOM {#events}
+## Browser events {#events}
 
-Event attributes such as `click`, `submit`, `input`, `change`, etc. become interactive behavior in the browser. Salam handlers attached to events are compiled into the page script for web builds. In handlers you can work with the DOM (e.g. `dom.ById`/`dom.Query`) as covered in the events lessons.
+Event attributes such as `click`, `submit`, `input`, `change`, etc. become interactive behavior in the browser. Salam handlers attached to events are compiled into the page script for web builds. A handler changes the variables of the page, and the elements that read them are redrawn.
 
-See [Mouse events](/learn/layout/events/mouse/) through [State, the DOM and timers](/learn/layout/events/dom/) for the full browser event/DOM model.
+See [Mouse events](/learn/layout/events/mouse/) through [State, timers and saved data](/learn/layout/events/dom/) for the whole picture.
 
 ## Parameterized layouts and runtime rendering {#runtime}
 

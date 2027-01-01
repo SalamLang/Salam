@@ -18,51 +18,31 @@ A Salam page is a `page:` block. Elements open with a colon and close with `end`
 
 Interactivity enters through attributes named after browser events. `click`, `submit`, `input`, `change`, `key down` and the rest take a function instead of a value. A plain function name, or an inline function written in place, is compiled by Salam's JavaScript backend and placed in the page's own script. You never write JavaScript by hand, and the handler is type-checked like any other Salam code.
 
-There are two ways to make a page change after an event, and Salam supports both:
+A page changes in one way: a handler changes a variable. The compiler knows which parts of the page read that variable and redraws exactly those parts. There is no element to look up and no text to write into it, so the page cannot fall out of step with its data. The same model works in the browser and in a native window.
 
-- **The direct way.** A handler finds an element with the `dom` package and changes its text, class, style or attributes. This is the familiar DOM style, and the lessons on [mouse events](/learn/layout/events/mouse/), [keyboard and forms](/learn/layout/events/keys-forms/), [drag and touch](/learn/layout/events/drag-touch/) and [media events](/learn/layout/events/media-more/) use it to cover each event family.
-- **The reactive way.** A handler only changes variables. The compiler knows which parts of the page read those variables and redraws exactly those parts. This is how components with state work, and it is the only style that also runs in a native window.
+The lessons on [mouse events](/learn/layout/events/mouse/), [keyboard and forms](/learn/layout/events/keys-forms/), [drag and touch](/learn/layout/events/drag-touch/) and [media events](/learn/layout/events/media-more/) cover each event family.
 
-The rest of the article starts with the first and moves to the second.
+## Event handling: a handler changes state {#events}
 
-## Event handling with the DOM package {#events}
-
-Here is the smallest useful interactive page: a number and two buttons. The state is one `mut` variable above the page. Each handler changes it and calls `show`, the one function that writes to the page.
+Here is the smallest useful interactive page: a number and two buttons. The state is one variable at the top of the page, and the heading reads it.
 
 ```salam
-import dom
-
-mut count := 0
-
-func show:
-    dom.SetText(dom.ById("value"), "" + count)
-end
-
-func more:
-    count++
-    show()
-end
-
-func start_over:
-    count = 0
-    show()
-end
-
 page:
     title = "Counter"
+    count := 0
     box:
-        heading: size = 1 id = "value" content = "0" end
-        button: click = more content = "+1" end
-        button: click = start_over content = "Reset" end
+        heading: size = 1 content = "" + count end
+        button: click = (): count++ end content = "+1" end
+        button: click = (): count = 0 end content = "Reset" end
     end
 end
 ```
 
-Three details matter. First, `click = more` names the function; it does not call it. Writing `click = more()` is rejected, because the attribute wants the function itself (error E137; when the function writes page state, as `more` does here, the compiler reports the same mistake as E132). Second, `dom.ById("value")` is checked against the IDs that really exist in the same file, so a wrong id such as `dom.ById("count")` stops the build with E138 before the page ever reaches a browser. Third, the page has no `main`. A page program is driven entirely by its handlers, and adding a `main` makes the compiler report the handlers as unused functions.
+Two details matter. First, `count` needs no mark of any kind: the compiler sees that a handler changes it and that the heading reads it, and makes it state. Second, the page has no `main`. A page program is driven entirely by its handlers, and adding a `main` makes the compiler report the handlers as unused functions.
 
-The `dom` package covers what a handler normally needs: finding elements (`ById`, `Query`, `QueryAll`), reading and writing text and values, classes and styles, creating and removing elements, timers (`SetTimeout`, `SetInterval`, `RequestFrame`), the event itself (`EventTarget`, `EventKey`, `PreventDefault`), and browser storage (`StoreSetStr`, `StoreGetStr`). The full list is on the [dom package page](/std/dom/), and the lesson on [state, the DOM and timers](/learn/layout/events/dom/) builds a todo list, tabs, a stopwatch and a quiz with it.
+A handler that needs to know more takes an event, `(e: ui.Event)`, after `import gui.ui`. It carries the pointer position, the key, the text of a field and the modifier keys, and `e.Prevent()` stops what the browser would do by itself. The same package has timers and frames (`ui.SetTimeout`, `ui.SetInterval`, `ui.OnFrame`), and [`store`](/std/store/) keeps small values after the page is closed. The lesson on [state, timers and saved data](/learn/layout/events/dom/) builds a todo list, tabs, a stopwatch and a quiz with them.
 
-The direct style works well for small pages. Its weakness is the one every jQuery-era developer remembers: as soon as two handlers change the same element, you have to keep the variables and the page in step by hand. Salam's lesson recommends a discipline for that (state in variables, one drawing function), and the reactive model below removes the need for it.
+Coming from jQuery, the difference is that no code says how to update the page. When two handlers change the same variable, both are right without knowing about each other.
 
 ## Components: reusable pieces of page {#components}
 
@@ -182,7 +162,7 @@ A child component often has to tell its parent that something happened. Salam of
 
 The first is a **callback**: the parent passes a function as a parameter and the child calls it from a handler. The lambda is written in the parent, so it changes the parent's state. A child whose parent passed nothing simply skips the call.
 
-The second is an **event that bubbles**. The child writes `emit("added", price)`; the place where the component is used handles it with `on added = (p: int): ... end`. The event goes to the nearest handler and then to every level above it, up to an `on added` line at the top of the page block, until a handler calls `stop()`.
+The second is an **event that bubbles**. The child writes `emit("added", price)`; the place where the component is used handles it with `added = (p: int): ... end`. The event goes to the nearest handler and then to every level above it, up to an `added` line at the top of the page block, until a handler calls `stop()`.
 
 ```salam
 mut total := 0
@@ -210,7 +190,7 @@ end
 
 page:
     title = "Basket"
-    on added = (p: int): total += p end
+    added = (p: int): total += p end
     heading: size = 2 content = "Basket: " + total + " coins" end
     Product: name = "Tea" price = 3 end
     Product: name = "Cake" price = 5 end
@@ -222,32 +202,31 @@ Because the compiler works out the route of every event while it builds the page
 
 ## Checked at compile time {#checks}
 
-A UI that is wrong in the browser is usually wrong silently: a misspelled id returns `null`, a handler is never attached, a style is ignored. Salam moves as many of those mistakes as it can to the build. A few of the checks that apply to interactive pages:
+A UI that is wrong in the browser is usually wrong silently: an attribute is misspelled, a handler is never attached, a style is ignored. Salam moves as many of those mistakes as it can to the build. A few of the checks that apply to interactive pages:
 
-| Code        | What it catches                                                               |
-| ----------- | ----------------------------------------------------------------------------- |
-| E137        | an event attribute given an expression such as `more()` instead of a function |
-| E138        | `dom.ById("x")` where no element in the file has the id `x`                   |
-| E111 / E112 | an unknown element or attribute, with a "did you mean" suggestion             |
-| E133        | `if` or `each` in a static layout, where no runtime value exists              |
-| E134        | a fixed `id` inside `each`, which would repeat                                |
-| E136        | one class given different styles on two elements                              |
-| E018        | a CSS value of the wrong type, such as a color where a length belongs         |
+| Code        | What it catches                                                       |
+| ----------- | --------------------------------------------------------------------- |
+| E137        | an event attribute that names a function that does not exist          |
+| E111 / E112 | an unknown element or attribute, with a "did you mean" suggestion     |
+| E133        | `if` or `each` in a static layout, where no runtime value exists      |
+| E134        | a fixed `id` inside `each`, which would repeat                        |
+| E136        | one class given different styles on two elements                      |
+| E018        | a CSS value of the wrong type, such as a color where a length belongs |
 
-Here is what the first two look like on a page that calls its handler by mistake and looks up an id that does not exist:
+Here is what the first two look like on a page that names a handler nobody wrote and uses an attribute that does not exist:
 
 ```bash
 $ salam build counter.salam --platform=web
-E137: event attribute 'click' must be a function name, an inline function, or a JS string, not an expression (counter.salam:9:21)
-E138: no element with id 'counter' in this file's layout (counter.salam:4:26)
+E137: event attribute 'click' calls the unknown function 'less' (counter.salam:8:13)
+E113: attribute 'tooltip' is not allowed on 'button' (counter.salam:9:13)
 page build failed with 2 errors; no output written
 ```
 
-The id check has a limit worth knowing: it only sees IDs written as plain text. `dom.ById("votes-" + name)` is built at runtime and cannot be checked, so a typo there still shows up in the browser console. Handlers themselves are Salam code, so a wrong type, an unknown function or a missing argument is an ordinary compile error, exactly as in a server program.
+Handlers themselves are Salam code, so a wrong type, an unknown function or a missing argument is an ordinary compile error, exactly as in a server program.
 
 ## One page, two targets: the web and a native window {#native}
 
-The reactive model has a second payoff. A page whose handlers only change state does not depend on the browser, so Salam can run it in a native window:
+This model has a second payoff. A page whose handlers only change state does not depend on the browser, so Salam can run it in a native window:
 
 ```bash
 salam build tasks.salam --platform=web              # tasks.html, tasks.css, tasks.js
@@ -258,7 +237,7 @@ salam check tasks.salam --ui=native       # report what a window cannot show
 
 The native runtime is the `gui.ui` package, built on Salam's own CSS engine, box layout, text shaping and painter, so no browser engine is shipped or required. After every handler it runs the view again and reconciles the result with what is on screen, so hover, focus, scroll positions and typed text survive. The project's design notes compare the approach to Svelte and Solid: the compiler finds what each part of the page reads, marks every write, and only the parts whose state changed run again.
 
-Not every element makes sense in a window. `salam check --ui=native` reports E165 for things that need a browser, such as `script`, `iframe` and `svg`, and warning W166 for web metadata a window ignores. Wrapping those parts in `if SALAM_UI_WEB:` keeps one source file for both targets. The direct `dom` style from the first example is browser-only by nature. The article on [desktop and GUI applications](/blog/desktop-gui-apps-with-salam/) goes further into windows, WebView apps and installers.
+Not every element makes sense in a window. `salam check --ui=native` reports E165 for things that need a browser, such as `script`, `iframe` and `svg`, and warning W166 for web metadata a window ignores. Wrapping those parts in `if SALAM_UI_WEB:` keeps one source file for both targets. The article on [desktop and GUI applications](/blog/desktop-gui-apps-with-salam/) goes further into windows, WebView apps and installers.
 
 ## How it compares, and the honest limits {#limits}
 
@@ -266,10 +245,10 @@ If you know React, Vue or Svelte, the concepts map closely: components with para
 
 The limits are real, and you should weigh them:
 
-- **No component ecosystem.** There is nothing like npm's thousands of ready-made date pickers, data grids and chart libraries. You build components yourself or wrap existing JavaScript through `dom.Global` and `dom.Call...`, which is untyped.
+- **No component ecosystem.** There is nothing like npm's thousands of ready-made date pickers, data grids and chart libraries. You build components yourself.
 - **Stateful parts need JavaScript on the web.** Component copies and parts that read `mut` variables are drawn by the page script, so they appear only with JavaScript enabled. Static parts are plain HTML.
 - **Strings count bytes in the browser.** A Salam `str` compiled to JavaScript counts UTF-8 bytes, so the Persian word `سلام` has a length of 8. For what a reader sees, read the browser's own properties such as `textLength`.
-- **No built-in fetch helper.** The `dom` package does not wrap `fetch`, so a page talks to a server through forms and server-rendered pages rather than client-side API calls; see [full-stack development with Salam](/blog/full-stack-development-with-salam/).
+- **Requests are text.** [web.browser](/std/web/browser/) sends requests from a handler, uploads files and reads live updates, and gives the answer as text or JSON for your code to read. There is no cache or query layer like the ones of the JavaScript world; see [full-stack development with Salam](/blog/full-stack-development-with-salam/) for pages drawn by the server.
 - **A young language.** The page language and the native runtime are recent and still changing between releases.
 
 For a learning project, an internal tool, a landing page with a few interactive pieces or a small app that should also run as a native window, the model is pleasant and the compile-time checks catch real mistakes. For a large client-heavy single-page application that depends on a rich component library, a mainstream JavaScript framework is still the practical choice today.
@@ -286,7 +265,7 @@ Use top-level `mut` variables above the `page:` block, or variables declared at 
 
 ### Can I use Salam components with an existing JavaScript app?
 
-A Salam page compiles to ordinary HTML, CSS and JavaScript, so it can sit next to other scripts. Calling into existing JavaScript from a handler goes through `dom.Global` and the `dom.Call` functions, or a plain string handler such as `click = "alert(42)"`.
+A Salam page compiles to ordinary HTML, CSS and JavaScript, so it can sit next to other scripts. A handler can also be a plain string of JavaScript, such as `click = "alert(42)"`, which calls what those scripts offer.
 
 ### Where can I learn the page language step by step?
 

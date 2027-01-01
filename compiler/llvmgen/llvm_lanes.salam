@@ -1,0 +1,243 @@
+package llvmgen
+
+import str
+
+include at "../ast.salam"
+include co "../sal_core.salam"
+include irb "../irb/irb.salam"
+include sm "../semantic/semantic.salam"
+include tok "../token.salam"
+
+const LN_V2 := "<2 x i64>"
+const LN_V4 := "<4 x i32>"
+const LN_V8 := "<8 x i16>"
+const LN_V16 := "<16 x i8>"
+
+func lane_scope(v &: Lv, s &: sm.Sema): int:
+    if v.lane_scope < 0:
+        v.lane_scope = 0
+        repeat sm.PackageCount(s) in i:
+            pk := sm.PackageAt(s, i)
+            if pk != 0 and sm.IsStdSource(sm.PackagePathAt(s, i)) and sm.SymAt(s, pk).pkgname == "lanes":
+                v.lane_scope = sm.SymAt(s, pk).members
+            end
+        end
+    end
+    ret v.lane_scope
+end
+
+func lane_arch(v &: Lv): bool:
+    ea := ex_arch(v)
+    ret v.ptr_bits == 64 and (ea == EXA_SYSV or ea == EXA_WIN64)
+end
+
+func lane_shape(nm: str): str:
+    switch nm:
+        "Add8", "Sub8", "SubSat8", "Min8", "Eq8", "Gt8", "Add32", "Add64": ret "vv" end
+        "ZipLow8", "ZipHigh8", "ZipLow32", "ZipHigh32", "ZipLow64", "ZipHigh64": ret "vv" end
+        "Narrow16", "Shuffle8", "Sha256Near", "Sha256Far": ret "vv" end
+        "Shl16", "Shr16", "Shl32", "Shr32", "Shuffle32": ret "vi" end
+        "SumBytes", "Mask8": ret "v" end
+        "Align8": ret "vvi" end
+        "Sha256Rounds": ret "vvv" end
+        "Join": ret "ll" end
+    end
+    ret ""
+end
+
+func lane_literal(a &: at.Ast, n: int, max: int): int:
+    x := at.Get(a, n)
+    if x.kind != at.AST_LITERAL or x.op != tok.TK_INT or x.value_int > max as u64:
+        ret -1
+    end
+    ret x.value_int as int
+end
+
+func lane_do(v &: Lv, text: str): str:
+    t := new_tmp(v)
+    irb.Raw(v.ib, t + " = " + text)
+    ret t
+end
+
+func lane_in(v &: Lv, x: str, ty: str): str:
+    ret lane_do(v, "bitcast i128 " + x + " to " + ty)
+end
+
+func lane_out(v &: Lv, x: str, ty: str): str:
+    ret ty == "i32" ? x : lane_do(v, "bitcast " + ty + " " + x + " to i128")
+end
+
+func lane_same(ty: str, k: int): str:
+    n := ty == LN_V8 ? 8 : 4
+    mut r := "<"
+    repeat n in i: r += (i > 0 ? ", " : "") + (ty == LN_V8 ? "i16 " : "i32 ") + k end
+    ret r + ">"
+end
+
+func lane_order(v &: Lv, ty: str, x: str, y: str, at_: func (int) int): str:
+    n := ty == LN_V16 ? 16 : (ty == LN_V4 ? 4 : 2)
+    mut m := "<"
+    repeat n in i: m += (i > 0 ? ", i32 " : "i32 ") + at_(i) end
+    ret lane_do(
+        v, "shufflevector " + ty + " " + x + ", " + ty + " " + y + ", <" + n + " x i32> " + m + ">"
+    )
+end
+
+func lane_fn(v &: Lv, rt: str, nm: str, ty: str, args: Vector<str>): str:
+    mut types := ""
+    mut vals := ""
+    each i, x in args:
+        types += (i > 0 ? ", " : "") + ty
+        vals += (i > 0 ? ", " : "") + ty + " " + x
+    end
+    if not str.Contains(v.lane_decl, nm + ";"):
+        v.lane_decl += nm + ";"
+        irb.Declare(v.ib, "declare " + rt + " @" + nm + "(" + types + ") nounwind\n")
+    end
+    ret lane_do(v, "call " + rt + " @" + nm + "(" + vals + ")")
+end
+
+func lane_type(nm: str): str:
+    if nm == "Add32" or nm == "Shl32" or nm == "Shr32" or nm == "ZipLow32" or nm == "ZipHigh32" or
+        nm == "Shuffle32" or str.StartsWith(nm, "Sha256"):
+        ret LN_V4
+    end
+    if nm == "Add64" or nm == "ZipLow64" or nm == "ZipHigh64": ret LN_V2 end
+    ret nm == "Shl16" or nm == "Shr16" or nm == "Narrow16" ? LN_V8 : LN_V16
+end
+
+func lane_llvm(v &: Lv, nm: str, x: Vector<str>, k: int): str:
+    ty := lane_type(nm)
+    mut p := Vector {} as Vector<str>
+    each y in x: p.Push(lane_in(v, y, ty)) end
+    mut r := ""
+    mut rt := ty
+    if nm == "Shuffle8" or nm == "Align8" or ty == LN_V4 and str.StartsWith(nm, "Sha"): v.lane_used = true end
+    switch nm:
+        "Add8", "Add32", "Add64": r = lane_do(v, "add " + ty + " " + p[0] + ", " + p[1]) break end
+        "Sub8": r = lane_do(v, "sub " + ty + " " + p[0] + ", " + p[1]) break end
+        "SubSat8": r = lane_fn(v, ty, "llvm.usub.sat.v16i8", ty, p) break end
+        "Min8": r = lane_fn(v, ty, "llvm.umin.v16i8", ty, p) break end
+        "Eq8", "Gt8":
+            c := lane_do(v, "icmp " + (nm == "Eq8" ? "eq " : "sgt ") + ty + " " + p[0] + ", " + p[1])
+            r = lane_do(v, "sext <16 x i1> " + c + " to " + ty)
+            break
+        end
+        "Shl16", "Shl32": r = lane_do(v, "shl " + ty + " " + p[0] + ", " + lane_same(ty, k)) break end
+        "Shr16", "Shr32": r = lane_do(v, "lshr " + ty + " " + p[0] + ", " + lane_same(ty, k)) break end
+        "ZipLow8": r = lane_order(v, ty, p[0], p[1], (i: int): ret i / 2 + (i % 2) * 16 end) break end
+        "ZipHigh8": r = lane_order(v, ty, p[0], p[1], (i: int): ret 8 + i / 2 + (i % 2) * 16 end) break end
+        "ZipLow32": r = lane_order(v, ty, p[0], p[1], (i: int): ret i / 2 + (i % 2) * 4 end) break end
+        "ZipHigh32": r = lane_order(v, ty, p[0], p[1], (i: int): ret 2 + i / 2 + (i % 2) * 4 end) break end
+        "ZipLow64": r = lane_order(v, ty, p[0], p[1], (i: int): ret i * 2 end) break end
+        "ZipHigh64": r = lane_order(v, ty, p[0], p[1], (i: int): ret i * 2 + 1 end) break end
+        "Shuffle32": r = lane_order(v, ty, p[0], p[0], (i: int): ret (k >> (i * 2)) & 3 end) break end
+        "Align8": r = lane_order(v, ty, p[1], p[0], (i: int): ret i + k end) break end
+        "Narrow16":
+            r = lane_fn(v, LN_V16, "llvm.x86.sse2.packuswb.128", ty, p)
+            rt = LN_V16
+            break
+        end
+        "Shuffle8": r = lane_fn(v, ty, "llvm.x86.ssse3.pshuf.b.128", ty, p) break end
+        "SumBytes":
+            p.Push("zeroinitializer")
+            r = lane_fn(v, LN_V2, "llvm.x86.sse2.psad.bw", ty, p)
+            rt = LN_V2
+            break
+        end
+        "Mask8":
+            r = lane_fn(v, "i32", "llvm.x86.sse2.pmovmskb.128", ty, p)
+            rt = "i32"
+            break
+        end
+        "Sha256Rounds": r = lane_fn(v, ty, "llvm.x86.sha256rnds2", ty, p) break end
+        "Sha256Near": r = lane_fn(v, ty, "llvm.x86.sha256msg1", ty, p) break end
+        "Sha256Far": r = lane_fn(v, ty, "llvm.x86.sha256msg2", ty, p) break end
+    end
+    ret lane_out(v, r, rt)
+end
+
+func lane_cpuid(v &: Lv, leaf: str, sub: str, reg: int): str:
+    if not v.hw_on:
+        ret lane_do(
+            v, "call i32 @llvm.salam.cpuid(i32 " + leaf + ", i32 " + sub + ", i32 " + reg + ")"
+        )
+    end
+    all := lane_do(
+        v,
+        "call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}\"(i32 " +
+            leaf + ", i32 " + sub + ")"
+    )
+    ret lane_do(v, "extractvalue { i32, i32, i32, i32 } " + all + ", " + reg)
+end
+
+func lane_arg(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, ty: str): str:
+    x := lv_expr(v, s, a, n)
+    ret conv(v, s, a, x, ty)
+end
+
+func lane_ptr(v &: Lv, s &: sm.Sema, a &: at.Ast, p: int, off: int): str:
+    b := lv_expr(v, s, a, p).ref
+    k := lane_arg(v, s, a, off, "i64")
+    ret k == "0" ? b : lane_do(v, "getelementptr i8, ptr " + b + ", i64 " + k)
+end
+
+func lane_call(v &: Lv, s &: sm.Sema, a &: at.Ast, n: int, nm: str, out &: Llv): bool:
+    if not lane_arch(v): ret false end
+    nl := at.Get(a, n).list
+    na := nl.Len()
+    if nm == "Lowered" and na == 0:
+        out = make_llv("true", "bool")
+        ret true
+    end
+    if nm == "CpuId" and na == 3:
+        reg := lane_literal(a, nl[2], 3)
+        if reg < 0: ret false end
+        leaf := lane_arg(v, s, a, nl[0], "u32")
+        sub := lane_arg(v, s, a, nl[1], "u32")
+        out = make_llv(lane_cpuid(v, leaf, sub, reg), "u32")
+        ret true
+    end
+    if nm == "Load" and na == 2:
+        p := lane_ptr(v, s, a, nl[0], nl[1])
+        out = make_llv(lane_do(v, "load i128, ptr " + p + ", align 1"), "u128")
+        ret true
+    end
+    if nm == "Store" and na == 3:
+        q := lane_ptr(v, s, a, nl[0], nl[1])
+        x := lane_arg(v, s, a, nl[2], "u128")
+        irb.Store(v.ib, "i128", x, q, ", align 1")
+        out = make_llv("0", "void")
+        ret true
+    end
+    shape := lane_shape(nm)
+    if str.Len(shape) == 0 or str.Len(shape) != na: ret false end
+    mut k := -1
+    if str.EndsWith(shape, "i"):
+        k = lane_literal(a, nl[na - 1], nm == "Shuffle32" ? 255 : (str.EndsWith(nm, "32") ? 31 : 15))
+        if k < 0: ret false end
+    end
+    mut x := Vector {} as Vector<str>
+    repeat na in i:
+        if shape[i] != 'i': x.Push(lane_arg(v, s, a, nl[i], shape[i] == 'l' ? "u64" : "u128")) end
+    end
+    mask := nm == "Mask8"
+    if v.hw_on:
+        if nm == "Join":
+            lo := lane_do(v, "insertelement <2 x i64> poison, i64 " + x[0] + ", i32 0")
+            hi := lane_do(v, "insertelement <2 x i64> " + lo + ", i64 " + x[1] + ", i32 1")
+            out = make_llv(lane_out(v, hi, LN_V2), "u128")
+            ret true
+        end
+        out = make_llv(lane_llvm(v, nm, x, k), mask ? "i32" : "u128")
+        ret true
+    end
+    mut args := ""
+    each i, y in x: args += (i > 0 ? ", " : "") + (nm == "Join" ? "i64 " : "i128 ") + y end
+    if k >= 0: args += ", i32 " + k end
+    out = make_llv(
+        lane_do(v, "call " + (mask ? "i32" : "i128") + " @llvm.salam.lane." + nm + "(" + args + ")"),
+        mask ? "i32" : "u128"
+    )
+    ret true
+end

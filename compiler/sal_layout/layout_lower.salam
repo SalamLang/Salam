@@ -30,6 +30,7 @@ const SL_STD := 10
 const SL_URL_TEXT := 11
 const SL_JSON := 12
 const SL_SVG := 13
+const SL_CLASS := 14
 
 const LO_HIDDEN := "display:none!important"
 
@@ -576,6 +577,57 @@ func lo_std_text(lw &: LoLower, a &: at.Ast, nid: int, from: int, lengths: bool)
     ret mk_str(a, sm.LayoutListText(a, lw.prog, nid, ""), from)
 end
 
+func lo_fold_class(prop: int, state: int, text: str, ok &: bool): str:
+    if str.Len(text) == 0:
+        ret ""
+    end
+    mut v := style.Value {}
+    defer v.items.Free()
+    defer v.starts.Free()
+    css := style.Parse(prop, text, v) ? style.Css(prop, v) : ""
+    if str.Len(css) == 0:
+        ok = false
+        ret ""
+    end
+    key := co.I64Toa(prop as i64) + "/" + co.I64Toa(state as i64) + "/" + text
+    name := "s" + lo_lazy_hash(key)
+    each used in g_lo_ws_fold:
+        if str.Equals(used, name):
+            ret name
+        end
+    end
+    g_lo_ws_fold.Push(name)
+    g_lo_ws_fold_css += "." + name + lo_state_suffix(state) + "{" + str.Replace(css, "</", "<\\/") + "}"
+    ret name
+end
+
+func lo_fold_style(a &: at.Ast, nid: int, prop: int, state: int, ok &: bool): int:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TERNARY:
+        t := at.NewNode(a, at.AST_TERNARY)
+        copy_span(a, t, nid)
+        mut tm := at.Get(a, t)
+        tm.a = n.a
+        tm.b = lo_fold_style(a, n.b, prop, state, ok)
+        tm.c = lo_fold_style(a, n.c, prop, state, ok)
+        at.Put(a, t, tm)
+        ret t
+    end
+    if n.kind != at.AST_LITERAL or n.value_kind != tok.TV_STRING:
+        ok = false
+        ret nid
+    end
+    ret mk_str(a, lo_fold_class(prop, state, n.value_str, ok), nid)
+end
+
+func lo_fold_ready(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TERNARY:
+        ret lo_fold_ready(a, n.b) and lo_fold_ready(a, n.c)
+    end
+    ret n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING
+end
+
 func lo_std_slot(lw &: LoLower, a &: at.Ast, attr: int, el: int, vid: int): bool:
     if sm.LayoutNativeTarget() or el == 0:
         ret false
@@ -584,9 +636,19 @@ func lo_std_slot(lw &: LoLower, a &: at.Ast, attr: int, el: int, vid: int): bool
     if not sa.ok or sa.rel != 0:
         ret false
     end
+    mut kind := SL_STD
+    mut text := lo_std_text(lw, a, vid, vid, lo_takes_lengths(sa.prop))
+    if g_lo_fold and lw.live and lo_fold_ready(a, text):
+        mut ok := true
+        folded := lo_fold_style(a, text, sa.prop, sa.state, ok)
+        if ok:
+            kind = SL_CLASS
+            text = folded
+        end
+    end
     mark := lo_add_slot(lw, a, vid, LoSlot {
-        kind = SL_STD,
-        expr = lo_std_text(lw, a, vid, vid, lo_takes_lengths(sa.prop)),
+        kind = kind,
+        expr = text,
         prop = sa.prop,
         state = sa.state
     })
@@ -1620,7 +1682,7 @@ end
 func lo_draws_alone(a &: at.Ast, cid: int): bool:
     c := at.Get(a, cid)
     ret lo_typed_count(a, cid) > 0 and not lo_has_decls(a, c.a) and not lo_has_lambda(a, c.a) and
-        not lo_has_func_param(a, cid)
+        not lo_state_any(a, c.a) and not lo_has_func_param(a, cid)
 end
 
 func lo_has_func_param(a &: at.Ast, cid: int): bool:

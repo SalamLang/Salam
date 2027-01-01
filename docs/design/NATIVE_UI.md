@@ -665,11 +665,13 @@ sheet with an `sI-` class prefix.
 
 A minified build, and every page the playground shows, carries only the part
 of this runtime that the page uses. When each region stands alone in the
-document and no view holds rows, a `select`, `details`, `dialog` or an
+document and no view holds rows inside rows, a `select`, `details`, `dialog` or an
 instance of a repeated component, and the page has no routes, hooks or
 served state, the page gets a small runtime instead
 (`compiler/sal_layout/layout_webstate_small.salam`): draw a view, compare it
 with the last one, and move the changes into the nodes that are there.
+A row of `each` keeps the text it was drawn from, so a row that did not change
+is not parsed again, and rows are found and moved by key.
 `tools/js/test-page-small.js` checks that both runtimes give the same page.
 
 A style that picks between written values, such as

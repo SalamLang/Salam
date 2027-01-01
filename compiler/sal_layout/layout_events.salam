@@ -125,6 +125,8 @@ mut g_lo_ev_seq := 0
 mut g_lo_csp_texts := Vector {} as Vector<str>
 mut g_lo_csp_types := Vector {} as Vector<str>
 mut g_lo_takes_drops := false
+mut g_lo_live_used := false
+mut g_lo_live_types := Vector {} as Vector<str>
 
 func lo_csp_note(
     out: str, text: str
@@ -337,6 +339,17 @@ end
 func lo_ev_is_drop(ei: int, name: str): bool:
     ai := lo_ev_attr_id(ei, name)
     ret ai >= 0 and str.Equals(sm.LayoutAttrOut(ai), "ondrop")
+end
+
+// The events no browser, or not every browser, runs from an attribute.
+func lo_ev_note_live(ei: int, name: str):
+    ai := lo_ev_attr_id(ei, name)
+    out := ai < 0 ? "" : sm.LayoutAttrOut(ai)
+    each t in ["focusin", "focusout", "viewenter", "viewleave"]:
+        if str.Equals(out, "on" + t) and lo_bind_name_index(g_lo_live_types, t) < 0:
+            g_lo_live_types.Push(t)
+        end
+    end
 end
 
 func lo_ev_prog_func_params(a &: at.Ast, prog: int, name: str): int:
@@ -555,6 +568,7 @@ func lo_ev_rewrite_attr(
     if lo_ev_is_drop(ei, an.name):
         g_lo_takes_drops = true
     end
+    lo_ev_note_live(ei, an.name)
     if lo_ev_is_submit(ei, an.name):
         attr_text = K_LO_EV_NO_RELOAD + attr_text
     end
@@ -759,6 +773,97 @@ pub func DropScript(): str:
     ret s
 end
 
+// LiveScript acts on the data attributes of 'focused', 'paused' and 'in view'
+// when they appear or change, tells when an element comes into view and leaves
+// it, and runs handlers that the browser does not know as attributes.
+pub func LiveScript(): str:
+    if not g_lo_live_used and g_lo_live_types.Len() == 0:
+        ret ""
+    end
+    views := lo_bind_name_index(g_lo_live_types, "viewenter") >= 0 or
+        lo_bind_name_index(g_lo_live_types, "viewleave") >= 0
+    mut s := ""
+    if g_lo_live_types.Len() > 0 and not CspStrict():
+        mut types := ""
+        each i, t in g_lo_live_types:
+            types += (i > 0 ? "," : "") + `"` + t + `"`
+        end
+        s += "[" + types + `].forEach(function (t) {
+    var p = document.createElement("p");
+    p.setAttribute("on" + t, "this.ran=1");
+    p.dispatchEvent(new Event(t));
+    if (p.ran) { return; }
+    document.addEventListener(t, function (e) {
+        for (var el = e.target; el && el.getAttribute; el = e.bubbles ? el.parentElement : null) {
+            var code = el.getAttribute("on" + t);
+            if (code) {
+                p.setAttribute("onclick", code);
+                p.onclick.call(el, e);
+                if (e.cancelBubble) { return; }
+            }
+        }
+    }, true);
+});
+`
+    end
+    s += `(function () {
+    var d = document;
+    var names = ["focused", "paused", "in-view"];
+    var any = "[data-focused],[data-paused],[data-in-view]";
+`
+    if views:
+        s += `    any += ",[onviewenter],[onviewleave],[` + K_LO_CSP_ATTR + `viewenter],[` + K_LO_CSP_ATTR + `viewleave]";
+    var eye = new IntersectionObserver(function (list) {
+        list.forEach(function (x) {
+            var el = x.target, was = !!el.__salam_seen;
+            el.__salam_seen = x.isIntersecting;
+            if (was !== x.isIntersecting) {
+                el.dispatchEvent(new CustomEvent(was ? "viewleave" : "viewenter"));
+            }
+        });
+    });
+`
+    end
+    s += `    function look(el) {
+`
+    if views:
+        s += `        if (!el.__salam_eye) { el.__salam_eye = true; eye.observe(el); }
+`
+    end
+    s += `        names.forEach(function (k) {
+            var v = el.getAttribute("data-" + k), old = el["__salam_" + k], on = v === "1";
+            if (v === null || v === old) { return; }
+            el["__salam_" + k] = v;
+            if (k === "focused") {
+                var has = d.activeElement === el;
+                if (on && !has) { el.focus(); }
+                if (!on && has && old && d.hasFocus()) { el.blur(); }
+            } else if (k === "in-view") {
+                if (on && !el.__salam_seen) { el.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+            } else if (on) {
+                if (!el.paused) { el.pause(); }
+            } else if (el.paused) {
+                var r = el.play();
+                if (r) { r.catch(function () { if (el.paused) { el.dispatchEvent(new Event("pause")); } }); }
+            }
+        });
+    }
+    function all(n) {
+        if (n.nodeType !== 1) { return; }
+        if (n.matches(any)) { look(n); }
+        n.querySelectorAll(any).forEach(look);
+    }
+    new MutationObserver(function (list) {
+        list.forEach(function (m) {
+            if (m.type === "attributes") { look(m.target); } else { m.addedNodes.forEach(all); }
+        });
+    }).observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-focused", "data-paused", "data-in-view"] });
+    all(d.documentElement);
+})();
+`
+    ret s
+end
+
 pub func CspScript(): str:
     if g_lo_csp_texts.Len() == 0:
         ret ""
@@ -780,7 +885,7 @@ pub func CspScript(): str:
         s += "\"" + g_lo_csp_types.Get(j) + "\""
     end
     s += "];\n"
-    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize\";\n"
+    s += "var __salam_csp_nb = \"abort blur error focus load mouseenter mouseleave pointerenter pointerleave scroll toggle unload loadstart loadeddata loadedmetadata canplay canplaythrough play playing pause ended emptied stalled suspend waiting seeked seeking timeupdate volumechange ratechange durationchange progress resize viewenter viewleave\";\n"
     s += "__salam_csp_t.forEach(function (t) {\n"
     s += "    var attr = \"" + K_LO_CSP_ATTR + "\" + t;\n"
     s += "    var cap = (\" \" + __salam_csp_nb + \" \").indexOf(\" \" + t + \" \") >= 0;\n"

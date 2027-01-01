@@ -20,11 +20,13 @@ include co "../sal_core.salam"
 
 g_lo_small_names := [
     "salamWsTouch", "salamWsHtml", "salamWsUrl", "salamWsCss", "salamWsJson", "salamWsSvg",
-    "salamWsStyle", "__salam_bind", "__salam_invalidate"
+    "salamWsStyle", "salamWsRowIn", "salamWsRowOut", "salamWsHit", "salamWsGot", "salamWsPut",
+    "salamWsMk", "salamWsMemo", "salamWsSame", "salamWsSave", "salamWsArgS", "salamWsArgB",
+    "salamWsSlot", "salamWsCur", "salamWsAt", "__salam_bind", "__salam_invalidate"
 ]
 
 g_lo_small_markup := [
-    "<select", "<option", "<details", "<dialog", "<canvas", "--salam:", " data-key=", " key="
+    "<select", "<option", "<details", "<dialog", "<canvas", "--salam:"
 ]
 
 func sm_view_name(word: str): bool:
@@ -97,8 +99,8 @@ func sm_lines(text: str, name: str, keep: bool): str:
 end
 
 // SmallRuntimeFits tells if the page can run on the small runtime: every view
-// stands alone in the document and none of them holds rows, lists of options,
-// instances or saved values. 'page' is the page script without a runtime.
+// stands alone in the document and none of them holds rows inside rows, lists of
+// options, instances with their own state or saved values. 'page' is the page script without a runtime.
 pub func SmallRuntimeFits(page: str): bool:
     if g_lo_wi_kind.Len() == 0 or RoutesActive() or LazyActive() or HookCount() > 0:
         ret false
@@ -110,10 +112,8 @@ pub func SmallRuntimeFits(page: str): bool:
     ) > 0:
         ret false
     end
-    each kind in g_lo_wi_kind:
-        if kind == WS_MULTI:
-            ret false
-        end
+    if g_lo_ws_nested:
+        ret false
     end
     each part in g_lo_small_markup:
         if str.Contains(page, part):
@@ -128,10 +128,20 @@ pub func SmallRuntimeFields(page: str): bool:
     ret str.Contains(page, "<input") or str.Contains(page, "<textarea")
 end
 
+// SmallRuntimeRows tells if a page draws rows with 'each'.
+pub func SmallRuntimeRows(page: str): bool:
+    ret str.Contains(page, "salamWsRowOut(") or str.Contains(page, "salamWsSlot(") or str.Contains(
+        page, "salamWsMemo("
+    )
+end
+
 // SmallRuntime draws each view between its two markers and, on a change, moves
 // the new markup into the nodes that are already there. Nodes pair up in order
-// by name and id. 'fields' adds the lines that set what a field shows.
-pub func SmallRuntime(views: Vector<str>, inits: Vector<str>, outside: bool, fields: bool): str:
+// by name and id. 'fields' adds the lines that set what a field shows, 'rows' the
+// ones that find, move and draw rows by key.
+pub func SmallRuntime(
+    views: Vector<str>, inits: Vector<str>, outside: bool, fields: bool, rows: bool
+): str:
     mut list := ""
     mut starts := ""
     each i, view in views:
@@ -157,7 +167,7 @@ var __salam_again = 0;
     if g_lo_ws_std:
         s += StyleRuntimeJsFor()
     end
-    s += sm_lines(`function salamWsTouch() {
+    s += sm_lines(sm_lines(`function salamWsTouch() {
     if (!__salam_dirty.length) {
         Promise.resolve().then(__salam_flush);
     }
@@ -170,7 +180,18 @@ var __salam_again = 0;
 function __salam_flush() {
     var list = __salam_dirty;
     __salam_dirty = [];
+//<rows
+    var at = document.activeElement, from = at && at.selectionStart, to = at && at.selectionEnd;
+//>rows
     list.forEach(__salam_render);
+//<rows
+    if (at && at !== document.activeElement && at.isConnected) {
+        at.focus({ preventScroll: true });
+        if (typeof from === "number") {
+            at.setSelectionRange(from, to);
+        }
+    }
+//>rows
     __salam_again = __salam_dirty.length ? __salam_again + 1 : 0;
     if (__salam_again > 100) {
         console.warn("salam: the page state kept changing while rendering, further renders are skipped");
@@ -181,14 +202,32 @@ function __salam_kids(p, o, e, n) {
     var x, next;
     while (n) {
         next = n.nextSibling;
+//<rows
+        if (n.nodeType === 8) {
+            o = __salam_list(p, o, e, +n.data);
+            n = next;
+            continue;
+        }
+//>rows
         x = o;
-        while (x && x !== e && (x.nodeName !== n.nodeName || x.id !== n.id)) {
+        while (x && x !== e && (x.nodeName !== n.nodeName || x.id !== n.id)
+//<rows
+            && x.__h === undefined
+//>rows
+        ) {
             x = x.nextSibling;
         }
-        if (x && x !== e) {
+        if (x && x !== e
+//<rows
+            && x.__h === undefined
+//>rows
+        ) {
             o = __salam_clear(p, o, x).nextSibling;
             __salam_patch(x, n);
         } else {
+//<rows
+            __salam_fill(n);
+//>rows
             p.insertBefore(n, o);
         }
         n = next;
@@ -252,20 +291,236 @@ function __salam_patch(o, n) {
     }
 //>fields
 }
+//<rows
+var __salam_cur = {};
+var __salam_places = {};
+var __salam_buf = [];
+var __salam_at = 0;
+var __salam_gen = 0;
+var __salam_keys = null;
+window.salamWsAt = function (i, s) {
+    __salam_cur[i] = s;
+};
+function salamWsCur(i) {
+    return __salam_cur[i];
+}
+function salamWsSlot(i, k) {
+    var t = __salam_places[i] || (__salam_places[i] = { m: new Map(), u: new Set(), f: [], n: 0 }), s;
+    while (t.u.has(k)) {
+        k += "#";
+    }
+    t.u.add(k);
+    s = t.m.get(k);
+    if (s === undefined) {
+        s = t.f.length ? t.f.pop() : t.n++;
+        t.m.set(k, s);
+    }
+    __salam_cur[i] = s;
+}
+function salamWsMemo(i, k) {
+    salamWsSlot(i, k);
+}
+function __salam_sweep() {
+    Object.values(__salam_places).forEach(function (t) {
+        if (t.u.size && t.u.size < t.m.size) {
+            t.m.forEach(function (s, k) {
+                if (!t.u.has(k)) {
+                    t.m.delete(k);
+                    t.f.push(s);
+                }
+            });
+        }
+        t.u.clear();
+    });
+}
+function salamWsRowIn() {
+}
+function salamWsRowOut(h) {
+    __salam_buf.push(h);
+    return "\u0003";
+}
+function salamWsHit() {
+    return false;
+}
+function salamWsSame() {
+    return false;
+}
+function salamWsGot() {
+    return "";
+}
+function salamWsPut() {
+}
+function salamWsSave() {
+}
+function salamWsArgS() {
+}
+function salamWsArgB() {
+}
+function salamWsMk() {
+    return "";
+}
+function __salam_key(h) {
+    var out = [], q = h.indexOf(' data-key="'), a;
+    while (q >= 0) {
+        a = h.lastIndexOf("<", q);
+        out.push(h.slice(a, h.indexOf(" ", a)) + h.slice(q, h.indexOf("\"", q + 11)));
+        q = h.indexOf(' data-key="', q + 11);
+    }
+    return out;
+}
+var __salam_tpl = document.createElement("template");
+function __salam_parse(h) {
+    __salam_tpl.innerHTML = h;
+    return __salam_tpl.content;
+}
+function __salam_fill(n) {
+    var w = document.createTreeWalker(n, 128), all = [], c;
+    while ((c = w.nextNode())) {
+        all.push(c);
+    }
+    all.forEach(function (c) {
+        __salam_list(c.parentNode, c.nextSibling, c.nextSibling, +c.data);
+        c.remove();
+    });
+}
+function __salam_mine(x, n, k) {
+    if (x.nodeName !== n.nodeName || x.__g === __salam_gen) {
+        return false;
+    }
+    return x.__h === undefined ? x.getAttribute("data-key") === n.getAttribute("data-key") : x.__k === k;
+}
+function __salam_dead(x) {
+    if (x.__h === undefined || x.__g === __salam_gen) {
+        return false;
+    }
+    if (!__salam_keys) {
+        __salam_keys = new Set(__salam_buf.flatMap(__salam_key));
+    }
+    return !__salam_keys.has(x.__k);
+}
+function __salam_list(p, o, e, count) {
+    var map = null, h, k, x, n, m, next, one, rows, keys;
+    for (; count > 0; count--) {
+        h = __salam_buf[__salam_at++];
+        if (o !== e && o.__h === h) {
+            o.__g = __salam_gen;
+            o = o.nextSibling;
+            continue;
+        }
+        x = o;
+        while (!map && x !== e && x.__h === undefined && !(x.nodeType === 1 && x.hasAttribute("data-key"))) {
+            x = x.nextSibling;
+        }
+        if (!map && x === e && count > 1) {
+            rows = __salam_buf.slice(__salam_at - 1, __salam_at - 1 + count);
+            m = __salam_parse(rows.join(""));
+            if (m.childNodes.length === count && rows.every(function (r) {
+                return r[0] === "<";
+            })) {
+                for (n = m.firstChild, x = 0; n; n = n.nextSibling) {
+                    n.__h = rows[x];
+                    n.__k = __salam_key(rows[x++])[0];
+                    n.__g = __salam_gen;
+                }
+                p.insertBefore(m, o);
+                __salam_at += count - 1;
+                return o;
+            }
+        }
+        m = __salam_parse(h);
+        n = m.firstChild;
+        one = n && !n.nextSibling;
+        keys = __salam_key(h);
+        for (; n; n = next) {
+            next = n.nextSibling;
+            k = keys.shift();
+            while (o !== e && __salam_dead(o)) {
+                x = o.nextSibling;
+                p.removeChild(o);
+                o = x;
+            }
+            x = o !== e && __salam_mine(o, n, k) ? o : null;
+            if (!x) {
+                if (!map) {
+                    map = new Map();
+                    for (x = o; x !== e; x = x.nextSibling) {
+                        if (x.__k && !map.has(x.__k)) {
+                            map.set(x.__k, x);
+                        }
+                    }
+                }
+                x = map.get(k);
+                if (x && !__salam_mine(x, n, k)) {
+                    x = null;
+                }
+            }
+            if (x) {
+                while (o !== x && o !== e && o.__h === undefined) {
+                    m = o.nextSibling;
+                    p.removeChild(o);
+                    o = m;
+                }
+                if (o !== x && o !== e && o.nextSibling === x) {
+                    p.insertBefore(o, e);
+                    o = x;
+                }
+                if (o === x) {
+                    o = o.nextSibling;
+                } else {
+                    p.insertBefore(x, o);
+                }
+                if (x.__h !== h) {
+                    __salam_patch(x, n);
+                }
+            } else {
+                p.insertBefore(n, o);
+                x = n;
+            }
+            x.__h = one ? h : 0;
+            x.__k = k;
+            x.__g = __salam_gen;
+        }
+    }
+    while (o !== e && __salam_dead(o)) {
+        x = o.nextSibling;
+        p.removeChild(o);
+        o = x;
+    }
+    return o;
+}
+//>rows
 function __salam_render(i) {
     var s = __salam_marks["salam:" + i], e = __salam_marks["/salam:" + i], t, h = "";
     if (!s || !e) {
         return;
     }
+//<rows
+    __salam_buf = [];
+    __salam_at = 0;
+    __salam_keys = null;
+    __salam_gen++;
+//>rows
     try {
         h = __salam_views[i]();
     } catch (x) {
         console.error(x);
     }
-    if (h === __salam_last[i]) {
+//<rows
+    __salam_sweep();
+//>rows
+    if (h === __salam_last[i]
+//<rows
+        && !__salam_buf.length
+//>rows
+    ) {
         return;
     }
     __salam_last[i] = h;
+//<rows
+    h = h.replace(/\u0003+/g, function (m) {
+        return "<!--" + m.length + "-->";
+    });
+//>rows
     t = document.createElement("template");
     t.innerHTML = h;
     __salam_kids(s.parentNode, s.nextSibling, e, t.content.firstChild);
@@ -276,7 +531,7 @@ function __salam_render(i) {
         __salam_marks[c.data] = c;
     }
 })();
-`, "fields", fields)
+`, "fields", fields), "rows", rows)
     if any:
         s += `__salam_views.forEach(function (_view, i) {
     try {

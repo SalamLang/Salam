@@ -30,7 +30,10 @@ function check(name, ok, detail) {
   );
 }
 
-const classes = (html) => html.replace(/ class="[^"]*"/g, " class");
+const classes = (html) =>
+  html
+    .replace(/ class="[^"]*"/g, " class")
+    .replace(/salamWsAt\((\d+),\d+\)/g, "salamWsAt($1)");
 
 async function play(browser, file) {
   const page = await browser.newPage();
@@ -74,6 +77,21 @@ async function play(browser, file) {
     await type("#extra", "e" + i);
     if (i % 3 === 0 && (await page.$("#agree"))) await page.click("#agree");
     await type("#name", "ab");
+    const fields = await page.$$eval('input[id^="in"]', (l) =>
+      l.map((e) => e.id),
+    );
+    if (fields.length) await type("#" + fields[i % fields.length], "r" + i);
+    const picks = await page.$$('button[id^="pick"]');
+    if (picks.length) {
+      await picks[i % picks.length].click();
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      steps.push(await look());
+      if (fields.length) await page.focus("#" + fields[fields.length - 1]);
+      await page.evaluate(() => document.getElementById("go").click());
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      steps.push(await look());
+      continue;
+    }
     const inner = i % 2 && (await page.$("#in:not([disabled])"));
     await page.click(inner ? "#in" : "#go");
     await page.evaluate(() => new Promise(requestAnimationFrame));

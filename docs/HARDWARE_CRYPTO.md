@@ -86,6 +86,9 @@ everywhere else.
 Most of the functions are SSE2 and need no test. `Shuffle8` and `Align8` need
 `HasShuffle()`, `Sha256Rounds`, `Sha256Near` and `Sha256Far` need `HasSha()`.
 Both read `cpuid` once and keep the answer.
+The LLVM backend writes these five as inline assembly. An intrinsic would need
+the feature switched on for the whole function, and LLVM would then use such
+instructions in front of the test as well.
 
 `std/crypto/sha2.salam` uses the SHA-256 instructions when `HasSha()` is true
 and the scalar core when it is not. Neither path has a branch or a memory

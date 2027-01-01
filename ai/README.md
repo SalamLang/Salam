@@ -171,6 +171,45 @@ The `/register/` page of both sites posts to `POST /registrations`, which needs 
 SELECT * FROM registrations WHERE role = 'teacher' ORDER BY id DESC;
 ```
 
+### Images in the API
+
+Both formats take images, in normal and in forwarding mode:
+
+```json
+{ "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } }
+```
+
+```json
+{
+  "type": "image",
+  "source": { "type": "base64", "media_type": "image/png", "data": "..." }
+}
+```
+
+- The conversation is sent as one turn, so the images of earlier turns, and the
+  images inside a `tool_result`, are attached to it. Each one is marked in the
+  text where it stood, as `[attached image-1.png]`, which is also what the
+  request log keeps in place of the picture. An image whose turn was left out to
+  fit the 1 MB limit is left out too.
+- The checks are those of chat attachments: PNG, JPEG, GIF or WebP by content,
+  5 MB each. The newest turn (everything after the last assistant message, tool
+  results included) is refused with a 400 when it has more than 12 MB of images,
+  more than 20, or more than 6 in one message.
+- A long conversation is never refused for the images it already carries. The
+  request as a whole sends at most 20 images and 12 MB: the newest are kept and
+  the older ones are replaced, oldest first, by `[an earlier image was left out
+for size]`. An earlier image that cannot be used (bad data, a remote URL, a
+  model that takes no images) becomes `[an earlier image was left out because it
+cannot be used]`.
+- Remote `http(s)` URLs are not fetched.
+- Nothing is dropped silently: in the newest turn, a model that takes no images,
+  bad data, a URL, a PDF or an audio or file part is a 400 that says so. In an
+  earlier turn the same part is replaced by a note, `[an earlier attachment was
+left out because it cannot be used]`, so one such part does not block the rest
+  of the conversation.
+- The proxy in front of `/chat/completions` and `/v1/messages` needs a body
+  limit of 20 MB (`client_max_body_size 20m` in nginx).
+
 ### Voice input
 
 The composer can record from the microphone, turn the speech into text and put that
@@ -854,8 +893,10 @@ reply = client.chat.completions.create(
   key's name.
 - The whole conversation, system messages included, is sent to the assistant
   as one turn in a fresh engine session that is deleted afterwards. Token
-  counts in `usage` are estimates (4 characters per token). Images are not
-  supported.
+  counts in `usage` are estimates (4 characters per token), and images are not
+  counted in them.
+- Images go in the request as `image_url` parts with a base64 data URL, see
+  Images below.
 - `tools` works, so agent clients such as Cline and opencode can use native
   function calling. The tools a request offers go to the assistant with their
   descriptions and schemas, and when it decides to use one the answer comes
@@ -871,7 +912,7 @@ reply = client.chat.completions.create(
 - The flattened conversation may be up to 1 MB. Past that the oldest turns
   are dropped, the prompt says so in one line, and the system block and the
   newest turns are kept; only a single message larger than 1 MB is refused.
-  The request body itself may be up to 8 MB.
+  The request body itself may be up to 20 MB.
 - A streaming answer always ends: a chunk carrying `finish_reason` (`stop`,
   or `length` when the turn was cut off) and then `data: [DONE]`. When the
   assistant fails before writing anything, an `error` frame goes out first,
@@ -927,7 +968,8 @@ ANTHROPIC_BASE_URL=https://ai-api.salamlang.ir ANTHROPIC_AUTH_TOKEN=sk-salam-...
 - A request runs through the same path as `/chat/completions`: the same
   limits, logging, policy, tool handling and engine loop. `system` (a string
   or text blocks), `tool_use`, `tool_result` (with `is_error`) and text
-  `document` blocks are flattened into one turn; images, thinking blocks and
+  `document` blocks are flattened into one turn, and `image` blocks with a
+  base64 source go with it (see Images below); thinking blocks and
   `cache_control` are ignored. Typed server tools such as `web_search` are not
   offered to the assistant; custom tools with an `input_schema` are.
 - When the assistant calls a caller tool the answer has `tool_use` blocks

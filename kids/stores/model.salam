@@ -11,59 +11,7 @@
  *
  */
 
-package model
-
-import str
-
-pub const MAX_BLOCKS := 300
-
-pub const MAX_VARS := 40
-
-pub const MAX_STACK := 32
-
-pub const KIND_START := 0
-
-pub const KIND_END := 1
-
-pub const KIND_SAY := 2
-
-pub const KIND_ASK := 3
-
-pub const KIND_IF := 4
-
-pub const KIND_REPEAT_N := 5
-
-pub const KIND_REPEAT_UNTIL := 6
-
-pub const KIND_MOVE := 7
-
-pub const KIND_TURN := 8
-
-pub const KIND_PEN_UP := 9
-
-pub const KIND_PEN_DOWN := 10
-
-pub const KIND_MAKE_BOX := 11
-
-pub const KIND_ADD_TO_BOX := 12
-
-pub const KIND_SUBTRACT_FROM_BOX := 13
-
-pub const KIND_COUNT := 14
-
-pub const OP_EQ := 0
-
-pub const OP_GT := 1
-
-pub const OP_LT := 2
-
-pub const MODE_TALK := 0
-
-pub const MODE_DRAW := 1
-
-pub const DIGITS := ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-
-pub blocks: Block[MAX_BLOCKS]
+pub mut blocks: Block[MAX_BLOCKS]
 
 pub mut blockCount := 0
 
@@ -71,31 +19,26 @@ pub mut startId := -1
 
 pub mut endId := -1
 
-pub vars: Var[MAX_VARS]
+pub mut vars: Var[MAX_VARS]
 
 pub mut varCount := 0
 
-pub mut mode := 0
+pub mut mode := MODE_TALK
 
-pub declaredNames: str[64]
-
-pub mut declaredCount := 0
+pub boxNames := Vector {} as Vector<str>
 
 pub struct Block:
     pub kind: int = -1
     pub used: bool = false
     pub next: int = -1
     pub child: int = -1
-    pub child2: int = -1
-    pub parent: int = -1
     pub x: f64 = 0.0
     pub y: f64 = 0.0
-    pub depth: int = 0
     pub textA: str = ""
     pub textB: str = ""
     pub numA: f64 = 0.0
     pub op: int = OP_EQ
-    pub el: i64 = 0
+    pub span: f64 = 0.0
 end
 
 pub struct Var:
@@ -106,17 +49,9 @@ pub struct Var:
     pub strVal: str = ""
 end
 
-func rememberDeclaredName(name: str):
-    if name == "": ret end
-    mut i := 0
-    until i < declaredCount:
-        if declaredNames[i] == name: ret end
-        i++
-    end
-    if declaredCount < 64:
-        declaredNames[declaredCount] = name
-        declaredCount++
-    end
+func rememberBoxName(name: str):
+    if name == "" or hasName(boxNames, name): ret end
+    boxNames.Push(name)
 end
 
 func scanNamesInList(headId: int):
@@ -124,23 +59,65 @@ func scanNamesInList(headId: int):
     until cur != -1:
         k := blocks[cur].kind
         if k == KIND_MAKE_BOX or k == KIND_ADD_TO_BOX or k == KIND_SUBTRACT_FROM_BOX:
-            rememberDeclaredName(blocks[cur].textA)
+            rememberBoxName(blocks[cur].textA)
         else k == KIND_ASK:
-            rememberDeclaredName(blocks[cur].textB)
+            rememberBoxName(blocks[cur].textB)
         end
-        if isContainer(k) and blocks[cur].child != -1:
+        if isContainer(k):
             scanNamesInList(blocks[cur].child)
         end
         cur = blocks[cur].next
     end
 end
 
-pub func isContainer(kind: int): bool:
-    ret kind == KIND_IF or kind == KIND_REPEAT_N or kind == KIND_REPEAT_UNTIL
+func freeSlot(): int:
+    repeat blockCount in i:
+        if not blocks[i].used: ret i end
+    end
+    if blockCount >= MAX_BLOCKS: ret -1 end
+    blockCount++
+    ret blockCount - 1
 end
 
-pub func isPenToggle(kind: int): bool:
-    ret kind == KIND_PEN_UP or kind == KIND_PEN_DOWN
+func releaseChain(headId: int):
+    mut cur := headId
+    until cur != -1:
+        nxt := blocks[cur].next
+        releaseChain(blocks[cur].child)
+        blocks[cur] = Block {}
+        cur = nxt
+    end
+end
+
+func unlink(id: int):
+    repeat blockCount in i:
+        if blocks[i].used:
+            if blocks[i].next == id: blocks[i].next = blocks[id].next end
+            if blocks[i].child == id: blocks[i].child = blocks[id].next end
+        end
+    end
+    blocks[id].next = -1
+end
+
+func link(id: int, owner: int, inside: bool):
+    if inside:
+        blocks[id].next = blocks[owner].child
+        blocks[owner].child = id
+    else:
+        blocks[id].next = blocks[owner].next
+        blocks[owner].next = id
+    end
+end
+
+pub func hasName(names: Vector<str>, name: str): bool:
+    each n in names:
+        if n == name: ret true end
+    end
+    ret false
+end
+
+pub func isContainer(kind: int): bool:
+    ret kind == KIND_IF or kind == KIND_REPEAT_N or kind == KIND_REPEAT_UNTIL
 end
 
 pub func resetProgram:
@@ -156,26 +133,80 @@ pub func resetProgram:
     end
     blockCount = 0
     varCount = 0
-    startId = newBlock(KIND_START, -1)
-    endId = newBlock(KIND_END, -1)
+    startId = newBlock(KIND_START)
+    endId = newBlock(KIND_END)
     blocks[startId].next = endId
 end
 
-pub func newBlock(kind: int, parent: int): int:
-    id := blockCount
-    blockCount++
-    blocks[id].kind = kind
-    blocks[id].used = true
-    blocks[id].next = -1
-    blocks[id].child = -1
-    blocks[id].child2 = -1
-    blocks[id].parent = parent
-    blocks[id].textA = ""
-    blocks[id].textB = ""
-    blocks[id].numA = 0.0
-    blocks[id].op = OP_EQ
-    blocks[id].el = 0
+pub func newBlock(kind: int): int:
+    id := freeSlot()
+    if id == -1: ret -1 end
+    blocks[id] = Block { kind = kind, used = true }
+    applyDefaults(id)
     ret id
+end
+
+pub func applyDefaults(id: int):
+    kind := blocks[id].kind
+    if kind == KIND_SAY:
+        blocks[id].textA = DEFAULT_SAY
+    else kind == KIND_ASK:
+        blocks[id].textA = DEFAULT_ASK
+        blocks[id].textB = DEFAULT_BOX
+    else kind == KIND_MAKE_BOX or kind == KIND_IF or kind == KIND_REPEAT_UNTIL:
+        blocks[id].textA = DEFAULT_BOX
+        blocks[id].textB = DEFAULT_VALUE
+    else kind == KIND_ADD_TO_BOX or kind == KIND_SUBTRACT_FROM_BOX:
+        blocks[id].textA = DEFAULT_BOX
+        blocks[id].textB = DEFAULT_AMOUNT
+    else kind == KIND_REPEAT_N:
+        blocks[id].numA = 3.0
+    else kind == KIND_MOVE:
+        blocks[id].numA = 50.0
+    else kind == KIND_TURN:
+        blocks[id].numA = 90.0
+    end
+end
+
+pub func insertBlock(id: int, owner: int, inside: bool): link(id, owner, inside) end
+
+pub func moveBlock(id: int, owner: int, inside: bool):
+    unlink(id)
+    link(id, owner, inside)
+end
+
+pub func removeBlock(id: int):
+    unlink(id)
+    releaseChain(id)
+end
+
+pub func lastBlock(): int:
+    mut cur := startId
+    until blocks[cur].next != endId:
+        cur = blocks[cur].next
+    end
+    ret cur
+end
+
+pub func isInside(id: int, rootId: int): bool:
+    if id == rootId: ret true end
+    mut cur := blocks[rootId].child
+    until cur != -1:
+        if isInside(id, cur): ret true end
+        cur = blocks[cur].next
+    end
+    ret false
+end
+
+pub func hasEmptySlot(headId: int): bool:
+    mut cur := headId
+    until cur != -1:
+        if isContainer(blocks[cur].kind):
+            if blocks[cur].child == -1 or hasEmptySlot(blocks[cur].child): ret true end
+        end
+        cur = blocks[cur].next
+    end
+    ret false
 end
 
 pub func findVar(name: str): int:
@@ -190,6 +221,7 @@ end
 pub func ensureVar(name: str): int:
     id := findVar(name)
     if id >= 0: ret id end
+    if varCount >= MAX_VARS: ret MAX_VARS - 1 end
     id2 := varCount
     varCount++
     vars[id2] = Var {}
@@ -198,8 +230,8 @@ pub func ensureVar(name: str): int:
     ret id2
 end
 
-pub func rescanDeclaredNames():
-    declaredCount = 0
+pub func rescanBoxNames():
+    boxNames.Clear()
     scanNamesInList(startId)
 end
 
@@ -241,6 +273,12 @@ pub func subtractFromVar(name: str, amount: str):
     end
     vars[id].isNum = true
     vars[id].numVal = base - parseNumber(amount)
+end
+
+pub func boxValue(name: str): str:
+    id := findVar(name)
+    if id < 0: ret "-" end
+    ret varDisplay(id)
 end
 
 pub func varDisplay(id: int): str:

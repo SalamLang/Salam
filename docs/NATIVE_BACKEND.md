@@ -2590,6 +2590,23 @@ Callgrind instruction counts, native `--release` (LLVM -O3 in brackets):
 2%, and all outputs are identical. Native over LLVM -O3 instruction count
 geometric mean over 44 programs: 1.028 before, 0.956 after.
 
+## Vector operations written by hand
+
+The functions of `std/cpu/lanes` reach the backend as calls to
+`@llvm.salam.lane.<Name>` and `@llvm.salam.cpuid`, and `ng_lanes.salam` turns
+each one into an `OP_VX` or `OP_CPUID` value. A 128-bit integer is two registers
+in most functions; in a function with lane operations, `legalize128` keeps the
+ones that feed or come from a lane operation in a vector register instead.
+
+- `OP_VX` has no side effect, so value numbering and dead code removal treat it
+  as arithmetic. The ones behind a CPU test (`Shuffle8`, `Align8` and the
+  SHA-256 ones) stay where they are in loop-invariant motion, and if-conversion
+  takes no lane operation at all, because they would then run before the test.
+- `sha256rnds2` reads its third operand from `xmm0`, so that operand is copied
+  there right before it. `cpuid` writes `rbx`, which is saved around it.
+- A count that is not a constant calls the Salam body, as the instruction takes
+  it as an immediate.
+
 ## Measured and left alone
 
 - `27_edit_distance` reads 1.28 of LLVM only because the copy loop

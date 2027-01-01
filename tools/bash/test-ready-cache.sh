@@ -21,6 +21,8 @@ trap 'rm -rf "$work"' EXIT INT TERM
 mkdir "$work/made"
 cp -R "$root/std" "$work/made/std"
 rm -rf "$work/made/std/.ready"
+# A page inside a source checkout uses the std of that checkout, so build a copy.
+cp -R "$root/tests/$lang/ssr/jscache" "$work/page"
 unset SALAM_NO_JS_CACHE SALAM_PKG_CACHE SALAM_DESIGN SALAM_READY_CACHE_OUT
 cd "$work" || exit 1
 
@@ -34,7 +36,7 @@ build() {
         run=$salam
     fi
     SALAM_CACHE="$work/$3" "$run" build \
-        "$root/tests/$lang/ssr/jscache/page.salam" --platform=web --inline -o "$1.html" \
+        "$work/page/page.salam" --platform=web --inline -o "$1.html" \
         --no-color --log-level=info >"$1.log" 2>&1 || tail -20 "$1.log"
     found=$(sed -n 's/.*js cache: \([0-9]*\) std modules reused, \([0-9]*\) compiled.*/\1 \2/p' "$1.log" | tail -1)
     case "$found" in

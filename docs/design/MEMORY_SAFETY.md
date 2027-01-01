@@ -457,8 +457,8 @@ Not checked yet, so a program that strict mode accepts can still have these:
   `compress.BitWriter`, `archive.Archive` and the archive file types;
 - `std/`, which is trusted, and the frees that the compiler inserts itself;
 - the code generated for pages, which is recognised by the names `salamWs*`,
-  `__salam_ws_*` and `__salam_ro_*`. Source files cannot use those names
-  (E426), so no other code gets this trust.
+  `__salam_ws_*` and `__salam_ro_*`. Strict mode refuses those names in
+  source files (E426), so no other code gets this trust.
 
 ## Phases
 

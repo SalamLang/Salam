@@ -229,7 +229,7 @@ class SalamView(context: Context) : SurfaceView(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(1, event, event.actionIndex)
             MotionEvent.ACTION_CANCEL -> {
                 for (i in 0 until event.pointerCount) {
-                    send(1, event, i)
+                    send(4, event, i)
                 }
             }
             MotionEvent.ACTION_MOVE -> {

@@ -1,0 +1,176 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import sync
+import gui.window
+
+const _FR_GAP := 100.0
+const _FR_KEEP := 120
+
+mut _fr_on := false
+mut _fr_paused := false
+mut _fr_last := -1.0
+mut _fr_hook := (_ms: f64): _fr_last = -1.0 end
+mut _fr_work := Vector {} as Vector<f64>
+mut _fr_every := Vector {} as Vector<f64>
+mut _fr_at := 0
+mut _fr_shown := -1.0
+mut _post_mu := sync.NewMutex()
+mut _posted := Vector {} as Vector<func ()>
+
+@en "FrameStats"
+@fa "آمار‌قاب"
+pub struct FrameStats:
+    @en "frames"
+    @fa "شمار قاب"
+    pub frames: int = 0
+    @en "per_second"
+    @fa "قاب در ثانیه"
+    pub per_second: f64 = 0.0
+    @en "average_ms"
+    @fa "میانگین میلی ثانیه"
+    pub average_ms: f64 = 0.0
+    @en "worst_ms"
+    @fa "بدترین میلی ثانیه"
+    pub worst_ms: f64 = 0.0
+end
+
+func _fr_wanted(): bool:
+    ret _fr_on and not _fr_paused
+end
+
+func _fr_tick():
+    if not _fr_wanted():
+        ret
+    end
+    now := window.FrameTime()
+    if now == _fr_last:
+        ret
+    end
+    gone := _fr_last >= 0.0 and now > _fr_last ? now - _fr_last : 0.0
+    _fr_last = now
+    hook := _fr_hook
+    hook(gone > _FR_GAP ? _FR_GAP : gone)
+    if _sc_active():
+        _e.dirty_view = true
+    end
+end
+
+func _fr_note(start: f64, painted: bool):
+    if not _fr_on or not painted:
+        _fr_shown = -1.0
+        ret
+    end
+    now := window.PreciseClock()
+    if _fr_work.Len() < _FR_KEEP:
+        _fr_work.Push(0.0)
+        _fr_every.Push(0.0)
+    end
+    k := _fr_at % _FR_KEEP
+    _fr_work.Set(k, now - start)
+    _fr_every.Set(k, _fr_shown >= 0.0 and now > _fr_shown ? now - _fr_shown : 0.0)
+    _fr_shown = now
+    _fr_at++
+end
+
+func _fr_pause(paused: bool):
+    _fr_paused = paused
+    _fr_last = -1.0
+    _fr_shown = -1.0
+end
+
+func _post_run(): bool:
+    _l := sync.Lock(_post_mu)
+    todo := _posted
+    _posted = Vector {} as Vector<func ()>
+    _u := sync.Unlock(_post_mu)
+    each task in todo:
+        task()
+    end
+    if todo.Len() == 0:
+        ret false
+    end
+    _e.dirty_view = true
+    ret true
+end
+
+@en "OnFrame"
+@fa "هنگام قاب"
+pub func OnFrame(hook: func (f64)):
+    _fr_hook = hook
+    _fr_last = -1.0
+    _fr_work.Clear()
+    _fr_every.Clear()
+    _fr_at = 0
+    if _web_live():
+        _web_frames()
+    end
+    _fr_on = true
+    window.Wake()
+end
+
+@en "StopFrames"
+@fa "توقف قاب ها"
+pub func StopFrames():
+    _fr_on = false
+    _fr_last = -1.0
+end
+
+@en "FramesRunning"
+@fa "قاب ها در جریان اند"
+pub func FramesRunning(): bool:
+    ret _fr_on
+end
+
+@en "FrameReport"
+@fa "گزارش قاب ها"
+pub func FrameReport(): FrameStats:
+    n := _fr_work.Len()
+    mut out := FrameStats { frames = _fr_at }
+    if n == 0:
+        ret out
+    end
+    mut spent := 0.0
+    mut span := 0.0
+    mut spans := 0
+    repeat n in i:
+        spent += _fr_work[i]
+        if _fr_work[i] > out.worst_ms:
+            out.worst_ms = _fr_work[i]
+        end
+        if _fr_every[i] > 0.0:
+            span += _fr_every[i]
+            spans++
+        end
+    end
+    out.average_ms = spent / (n as f64)
+    if span > 0.0:
+        out.per_second = 1000.0 * (spans as f64) / span
+    end
+    ret out
+end
+
+@en "Post"
+@fa "سپردن به رابط"
+pub func Post(task: func ()):
+    if _web_live():
+        _web_post(task)
+        ret
+    end
+    _l := sync.Lock(_post_mu)
+    _posted.Push(task)
+    _u := sync.Unlock(_post_mu)
+    window.Wake()
+end

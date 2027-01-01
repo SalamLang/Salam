@@ -260,6 +260,13 @@ adb shell "am start -n app.example.app/ir.salamlang.host.SalamActivity --es sala
 ```
 
 Quote the whole script for the device shell, since `;` ends a command there.
+
+A touch the system takes away (a back gesture, a call, a system dialog) arrives
+as `pointercancel`. An element with `touch action = "none"` gets every finger as
+`pointerdown`, `pointermove`, `pointerup` and `pointercancel` instead of a
+scroll, with the finger number in `ui.CurrentEvent().pointer` and the position
+inside the element in `local_x` and `local_y`. Drop what was being dragged on
+`pointercancel`, as no `pointerup` follows it.
 Without the extra the host reads the system property `debug.salam.script`
 (`adb shell setprop debug.salam.script 'tap 100,200'`, 91 characters at most)
 and then the file `files/salam-script` in the app directory

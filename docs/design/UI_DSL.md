@@ -453,7 +453,7 @@ unless it writes state.
 ```salam
 component Clock:
     now := 0
-    on mount:
+    mount = ():
         id := every(1000, (): now++ end)
         ret (): stop_timer(id) end
     end
@@ -581,15 +581,16 @@ because inference cannot express them; none is implemented until decided.
    `select`, `checkbox`: it expands to `value = name` plus an input handler
    that writes `name`. Without it, R4's callback form works and is the
    fallback. Decided: `bind` is accepted (`UI_BEHAVIOUR.md`, section 8).
-2. **Lifecycle and effects.** `on mount:` and `on unmount:` blocks in a
-   component, and `on change name, other:` for an effect that names its
-   inputs, written like the existing `on saved` event handlers. Cleanup is
-   the returned lambda of the block. The alternative is attributes
-   (`mount = ...`) on the first element. Decided: the blocks, with the
-   Persian `هنگام ورود:`, `هنگام خروج:` and `هنگام تغییر الف، ب:`. They run
+2. **Lifecycle and effects.** `mount = (): ... end` and `unmount = ...` in
+   a component, and `change = (name, other): ... end` for an effect that names
+   its inputs, written like every other handler (`click = ...`). Cleanup is
+   the returned lambda of the block. Decided: attributes written directly in the component's body, with the
+   Persian `ورود = ...`, `خروج = ...` and `تغییر = (الف، ب): ...`. The first
+   form, `on mount:`, is an error that names the new one. They run
    in web builds (`ws_hook_js` in the runtime) and in native pages
    (`gui/ui/hooks.salam`, for desktop, Android and iOS), once the page has
-   been laid out; static pages report E294 and SSR leaves them out. A change hook compares the text of its values, so it watches
+   been laid out. In an SSR app the server leaves them out of the HTML and the
+   browser runs them once it has taken over the page. Static pages report E294. A change hook compares the text of its values, so it watches
    scalars.
 3. **Async values.** `load(func)` returning a value with `.loading`, `.error`,
    `.ready`, `.value`, and `every(ms, func)` / `after(ms, func)` timers owned

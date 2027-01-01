@@ -1,0 +1,237 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+mut _hk := Vector {} as Vector<_Hooked>
+mut _hk_gone := Vector {} as Vector<int>
+mut _hk_slot_c := Vector {} as Vector<int>
+mut _hk_slot_s := Vector {} as Vector<int>
+mut _hk_at := -1
+mut _hk_nth := -1
+mut _hk_live := 0
+mut _hk_new := false
+
+struct _Hook:
+    pub kind: str = ""
+    pub fn: func () = (): _nothing := false end
+    pub key: str = ""
+    pub seen: str = ""
+    pub ran: bool = false
+    pub offs: Vector<func ()> = Vector {}
+end
+
+struct _Hooked:
+    pub hooks: Vector<_Hook> = Vector {}
+    pub up: bool = false
+    pub live: bool = false
+    pub gone: bool = false
+end
+
+func _hk_record(): int:
+    mut r := _Hooked { live = true }
+    r.hooks = Vector {} as Vector<_Hook>
+    _hk_live++
+    _hk_new = true
+    repeat _hk.Len() in i:
+        if not _hk[i].live:
+            _hk[i] = r
+            ret i
+        end
+    end
+    _hk.Push(r)
+    ret _hk.Len() - 1
+end
+
+func _hk_note(nth: int, kind: str, key: str, fn: func ()):
+    if _sc_cur < 0:
+        ret
+    end
+    mut s := _sc.Ref(_sc_cur)
+    if s.hooks < 0:
+        s.hooks = _hk_record()
+    end
+    mut r := _hk.Ref(s.hooks)
+    until r.hooks.Len() <= nth:
+        mut h := _Hook {}
+        h.offs = Vector {} as Vector<func ()>
+        r.hooks.Push(h)
+    end
+    mut h := r.hooks.Ref(nth)
+    h.kind = kind
+    h.fn = fn
+    if h.key.Len() > 0:
+        _sfree(h.key)
+    end
+    h.key = key.Len() > 0 ? str.Clone(key) : ""
+end
+
+func _hk_offs(at: int, nth: int):
+    until at < _hk.Len() and _hk[at].hooks[nth].offs.Len() > 0:
+        mut h := _hk[at].hooks.Ref(nth)
+        off := h.offs.Pop()
+        off()
+    end
+end
+
+func _hk_run(at: int, nth: int):
+    was_at := _hk_at
+    was_nth := _hk_nth
+    _hk_at = at
+    _hk_nth = nth
+    fn := _hk[at].hooks[nth].fn
+    fn()
+    _hk_at = was_at
+    _hk_nth = was_nth
+end
+
+func _hk_see(at: int, nth: int):
+    mut h := _hk[at].hooks.Ref(nth)
+    if h.seen.Len() > 0:
+        _sfree(h.seen)
+    end
+    h.seen = h.key.Len() > 0 ? str.Clone(h.key) : ""
+    h.ran = true
+end
+
+func _hk_leave(at: int):
+    if _hk[at].up:
+        repeat _hk[at].hooks.Len() in i:
+            if _hk[at].hooks[i].kind == "unmount":
+                _hk_run(at, i)
+            end
+        end
+        n := _hk[at].hooks.Len()
+        repeat n in i:
+            _hk_offs(at, n - 1 - i)
+        end
+    end
+    mut r := _hk.Ref(at)
+    repeat r.hooks.Len() in i:
+        mut h := r.hooks.Ref(i)
+        if h.key.Len() > 0:
+            _sfree(h.key)
+        end
+        if h.seen.Len() > 0:
+            _sfree(h.seen)
+        end
+        h.offs.Free()
+    end
+    r.hooks.Free()
+    r.hooks = Vector {} as Vector<_Hook>
+    r.live = false
+    _hk_live--
+end
+
+func _hk_enter(at: int):
+    mut r := _hk.Ref(at)
+    r.up = true
+    repeat _hk[at].hooks.Len() in i:
+        if _hk[at].hooks[i].kind == "mount":
+            _hk_run(at, i)
+        end
+    end
+end
+
+func _hk_changes(at: int): bool:
+    mut ran := false
+    repeat _hk[at].hooks.Len() in i:
+        h := _hk[at].hooks[i]
+        if h.kind == "change" and (not h.ran or h.key != h.seen):
+            _hk_see(at, i)
+            _hk_offs(at, i)
+            _hk_run(at, i)
+            ran = true
+        end
+    end
+    ret ran
+end
+
+func _hk_scope_gone(at: int):
+    mut r := _hk.Ref(at)
+    r.gone = true
+    _hk_gone.Push(at)
+end
+
+func _hk_keep_slot(comp: int, slot: int): bool:
+    if _hk_live == 0:
+        ret false
+    end
+    _hk_slot_c.Push(comp)
+    _hk_slot_s.Push(slot)
+    ret true
+end
+
+func _hk_tick(): bool:
+    if _hk_live == 0 and _hk_slot_c.Len() == 0:
+        ret false
+    end
+    mut ran := false
+    if _hk_gone.Len() > 0:
+        gone := _hk_gone
+        _hk_gone = Vector {} as Vector<int>
+        each at in gone:
+            ran = ran or _hk[at].up
+            _hk_leave(at)
+        end
+        gone.Free()
+    end
+    repeat _hk_slot_c.Len() in i:
+        _sc_slot_free_c.Push(_hk_slot_c[i])
+        _sc_slot_free_s.Push(_hk_slot_s[i])
+    end
+    _hk_slot_c.Clear()
+    _hk_slot_s.Clear()
+    fresh := _hk_new
+    _hk_new = false
+    repeat _hk.Len() in i:
+        if not _hk[i].live or _hk[i].gone:
+            continue
+        end
+        if not _hk[i].up:
+            if fresh:
+                _hk_enter(i)
+                ran = true
+            end
+        else _hk_changes(i):
+            ran = true
+        end
+    end
+    ret ran
+end
+
+func _hk_reset():
+    _hk_gone.Clear()
+    _hk_slot_c.Clear()
+    _hk_slot_s.Clear()
+    repeat _hk.Len() in i:
+        if _hk[i].live:
+            _hk_leave(i)
+        end
+    end
+    _hk.Clear()
+    _hk_live = 0
+    _hk_new = false
+    _hk_at = -1
+    _hk_nth = -1
+end
+
+@en "HookCleanup"
+@fa "پاک سازی قلاب"
+pub func HookCleanup(off: func ()):
+    if _hk_at < 0:
+        ret
+    end
+    mut h := _hk[_hk_at].hooks.Ref(_hk_nth)
+    h.offs.Push(off)
+end

@@ -1,0 +1,278 @@
+@en "rfcomm"
+@fa "بلوتوث کلاسیک"
+package rfcomm
+
+import device.ble
+import gui.device
+import mem
+import str
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "serial_port"
+@fa "درگاه‌سریال"
+pub const serial_port := "00001101-0000-1000-8000-00805f9b34fb"
+
+@en "max_send"
+@fa "بیشینه‌ارسال"
+pub const max_send := 65536
+
+mut _hooked := false
+mut _on_data := (_id: str, _d: Vector<u8>): _hooked = true end
+mut _on_link := (_id: str, _s: ble.ConnectionState): _hooked = true end
+
+@en "ListenState"
+@fa "حالت‌پذیرش"
+pub enum ListenState:
+    @en "Stopped"
+    @fa "متوقف"
+    Stopped, @en "Listening"
+    @fa "منتظر اتصال"
+    Listening, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Peer"
+@fa "دستگاه‌دیگر"
+pub struct Peer:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "paired"
+    @fa "جفت شده"
+    pub paired: bool = false
+end
+
+func _nibble(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    ret c >= 97 and c <= 102 ? c - 87 : -1
+end
+
+func _hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    each x in data:
+        v := x as int
+        str.BufAppendChar(b, digits[v >> 4] as int)
+        str.BufAppendChar(b, digits[v & 15] as int)
+    end
+    out := str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    ret out
+end
+
+func _unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() / 2 in i:
+        hi := _nibble(text[i * 2] as int)
+        lo := _nibble(text[i * 2 + 1] as int)
+        if hi < 0 or lo < 0:
+            ret out
+        end
+        out.Push(((hi << 4) | lo) as u8)
+    end
+    ret out
+end
+
+func _link_state(code: int): ble.ConnectionState:
+    ret match code:
+        1: ble.ConnectionState.Connecting end
+        2: ble.ConnectionState.Connected end
+        3: ble.ConnectionState.Failed end
+        else: ble.ConnectionState.Disconnected end
+    end
+end
+
+func _peers(text: str): Vector<Peer>:
+    mut out := Vector {} as Vector<Peer>
+    if text.Len() == 0:
+        ret out
+    end
+    records := text.Split("\x1e")
+    mem.Free(text as void*)
+    defer records.FreeAll()
+    each record in records:
+        f := record.Split("\x1f")
+        if f.Len() == 3:
+            out.Push(Peer { id = str.Clone(f[0]), name = str.Clone(f[1]), paired = f[2] == "1" })
+        end
+        f.FreeAll()
+    end
+    ret out
+end
+
+func _drain():
+    all := _os_take()
+    if all.Len() == 0:
+        ret
+    end
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        f := record.Split("\x1f")
+        if f.Len() == 3 and f[0] == "m":
+            hook := _on_data
+            hook(f[1], _unhex(f[2]))
+        else f.Len() == 3 and f[0] == "s":
+            hook := _on_link
+            hook(f[1], _link_state(_nibble(f[2][0] as int)))
+        end
+        f.FreeAll()
+    end
+end
+
+func _listen():
+    if not _hooked:
+        _hooked = true
+        device.Listen((): _drain() end)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Paired"
+@fa "جفت شده ها"
+pub func Paired(): Vector<Peer>:
+    ret _peers(_os_paired())
+end
+
+@en "Discover"
+@fa "جستجو"
+pub func Discover(seconds: int): bool:
+    _listen()
+    ret seconds > 0 and _os_discover(seconds > 60 ? 60 : seconds)
+end
+
+@en "StopDiscover"
+@fa "توقف جستجو"
+pub func StopDiscover():
+    _os_stop_discover()
+end
+
+@en "IsDiscovering"
+@fa "در حال جستجو"
+pub func IsDiscovering(): bool:
+    ret _os_discovering()
+end
+
+@en "Found"
+@fa "یافته ها"
+pub func Found(): Vector<Peer>:
+    ret _peers(_os_found())
+end
+
+@en "RequestDiscoverable"
+@fa "درخواست دیده شدن"
+pub func RequestDiscoverable(seconds: int): bool:
+    _listen()
+    ret seconds > 0 and _os_discoverable(seconds > 300 ? 300 : seconds)
+end
+
+@en "IsDiscoverable"
+@fa "دیده می شود"
+pub func IsDiscoverable(): bool:
+    ret _os_is_discoverable()
+end
+
+@en "StartListening"
+@fa "آغاز پذیرش"
+pub func StartListening(name: str, service: str, secure: bool): bool:
+    full := ble.FullUuid(service)
+    if full.Len() == 0:
+        ret false
+    end
+    defer mem.Free(full as void*)
+    _listen()
+    ret _os_listen(name.Len() > 0 ? name : "salam", full, secure)
+end
+
+@en "StopListening"
+@fa "توقف پذیرش"
+pub func StopListening():
+    _os_stop_listen()
+end
+
+@en "ListenStatus"
+@fa "وضعیت پذیرش"
+pub func ListenStatus(): ListenState:
+    ret match _os_listening():
+        1: ListenState.Listening end
+        2: ListenState.Failed end
+        else: ListenState.Stopped end
+    end
+end
+
+@en "Connect"
+@fa "وصل کردن"
+pub func Connect(id: str, service: str, secure: bool): bool:
+    full := ble.FullUuid(service)
+    if full.Len() == 0:
+        ret false
+    end
+    defer mem.Free(full as void*)
+    _listen()
+    ret id.Len() > 0 and _os_connect(id, full, secure)
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(id: str): ble.ConnectionState:
+    ret _link_state(_os_state(id))
+end
+
+@en "Connected"
+@fa "وصل شده ها"
+pub func Connected(): Vector<Peer>:
+    ret _peers(_os_peers())
+end
+
+@en "Send"
+@fa "ارسال"
+pub func Send(id: str, data: Vector<u8>): bool:
+    if data.Len() == 0 or data.Len() > max_send:
+        ret false
+    end
+    text := _hex(data)
+    defer mem.Free(text as void*)
+    ret _os_send(id, text)
+end
+
+@en "Disconnect"
+@fa "قطع کردن"
+pub func Disconnect(id: str): bool:
+    ret _os_close(id)
+end
+
+@en "OnData"
+@fa "هنگام داده"
+pub func OnData(hook: func (str, Vector<u8>)):
+    _on_data = hook
+end
+
+@en "OnLink"
+@fa "هنگام تغییر اتصال"
+pub func OnLink(hook: func (str, ble.ConnectionState)):
+    _on_link = hook
+end

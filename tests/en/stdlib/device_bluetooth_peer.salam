@@ -1,0 +1,657 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import device.ble
+import device.bleserver
+import device.rfcomm
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import os
+    import os.dbus
+    import os.process
+    import str
+    import sync
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socketpair(domain: int, kind: int, protocol: int, fds: void*): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+        func close(fd: int): int
+    end
+
+    const ADAPTER := "/org/bluez/hci0"
+    const PHONE := "AA:BB:CC:DD:EE:01"
+    const PHONE_PATH := "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"
+    const CHR := "org.bluez.GattCharacteristic1"
+    const MOVES := "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+    const BOARD := "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+    const GAME := "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+
+    mut radio := dbus.Bus {}
+    mut guard := sync.NewMutex()
+    mut stopping := false
+    mut orders := Vector {} as Vector<str>
+    mut answers := ""
+    mut app := ""
+    mut seen := ""
+    mut wire := -1
+    mut profiles := ""
+    mut refuse_ads := false
+    mut visible := false
+    mut log := ""
+    mut drained := false
+end
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "FAIL", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func chess(bits: int): ble.Service:
+    mut s := ble.Service { uuid = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E" }
+    s.characteristics.Push(
+        ble.Characteristic {
+            uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e", properties = ble.prop_write
+        }
+    )
+    s.characteristics.Push(
+        ble.Characteristic { uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e", properties = bits }
+    )
+    ret s
+end
+
+func bytes(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        out.Push(text[i] as u8)
+    end
+    ret out
+end
+
+func rules():
+    check("no plan", yes(bleserver.Start("x")), "no")
+    check("empty service", yes(bleserver.AddService(ble.Service { uuid = "180d" })), "no")
+    check("bad uuid", yes(bleserver.AddService(ble.Service { uuid = "zz" })), "no")
+    check("bad bits", yes(bleserver.AddService(chess(ble.prop_signed_write))), "no")
+    check("no bits", yes(bleserver.AddService(chess(0))), "no")
+    check("added", yes(bleserver.AddService(chess(ble.prop_read | ble.prop_notify))), "yes")
+    check("twice", yes(bleserver.AddService(chess(ble.prop_read))), "no")
+    check("cleared", yes(bleserver.ClearServices()), "yes")
+    check("added again", yes(bleserver.AddService(chess(ble.prop_read | ble.prop_notify))), "yes")
+    check("stopped", yes(bleserver.State() == bleserver.ServerState.Stopped), "yes")
+    check("running", yes(bleserver.IsRunning()), "no")
+    check("unknown value", yes(bleserver.SetValue("180d", "2a37", bytes("x"))), "no")
+    check(
+        "not for notes",
+        yes(
+            bleserver.Notify(
+                "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+                "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+                bytes("x")
+            )
+        ),
+        "no"
+    )
+    check("nobody", yes(bleserver.NotifyOne("", "180d", "2a37", bytes("x"))), "no")
+    check("no client", yes(bleserver.DisconnectClient("")), "no")
+    check("services", "" + bleserver.max_services, "16")
+    check("serial", yes(ble.ValidUuid(rfcomm.serial_port)), "yes")
+    check("largest", "" + rfcomm.max_send, "65536")
+    check("empty send", yes(rfcomm.Send("x", bytes(""))), "no")
+    check("bad service", yes(rfcomm.Connect("AA:BB:CC:DD:EE:01", "nope", true)), "no")
+    check("no time", yes(rfcomm.Discover(0) or rfcomm.RequestDiscoverable(0)), "no")
+    check("bad listen", yes(rfcomm.StartListening("x", "nope", true)), "no")
+    check("silent", yes(rfcomm.ListenStatus() == rfcomm.ListenState.Stopped), "yes")
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func done(): dbus.Reply:
+        ret dbus.ReturnOwned(none())
+    end
+
+    func put(d &: dbus.Value, name: str, v: dbus.Value):
+        d.Put(dbus.String(name), dbus.Variant(v))
+    end
+
+    func objects(): dbus.Reply:
+        mut lamp := dbus.Dict("s", "v")
+        put(lamp, "Powered", dbus.Bool(true))
+        mut faces := dbus.Dict("s", "a{sv}")
+        faces.Put(dbus.String("org.bluez.Adapter1"), lamp)
+        faces.Put(dbus.String("org.bluez.GattManager1"), dbus.Dict("s", "v"))
+        mut phone := dbus.Dict("s", "v")
+        put(phone, "Address", dbus.String(PHONE))
+        put(phone, "Alias", dbus.String("Sara\x1f 1"))
+        put(phone, "Paired", dbus.Bool(true))
+        put(phone, "RSSI", dbus.Int16(-50 as i16))
+        mut sides := dbus.Dict("s", "a{sv}")
+        sides.Put(dbus.String("org.bluez.Device1"), phone)
+        mut all := dbus.Dict("o", "a{sa{sv}}")
+        all.Put(dbus.ObjectPath(ADAPTER), faces)
+        all.Put(dbus.ObjectPath(PHONE_PATH), sides)
+        mut out := none()
+        out.Push(all)
+        ret dbus.ReturnOwned(out)
+    end
+
+    func keep(target &: str, text: str):
+        sync.Lock(guard)
+        target += text
+        sync.Unlock(guard)
+    end
+
+    func registered(m: dbus.Message): dbus.Reply:
+        sync.Lock(guard)
+        app = str.Clone(m.sender)
+        sync.Unlock(guard)
+        ret done()
+    end
+
+    func advertise(m: dbus.Message): dbus.Reply:
+        if refuse_ads:
+            ret dbus.Fail("org.bluez.Error.NotPermitted", "full")
+        end
+        keep(seen, m.body.Get(0).s)
+        ret done()
+    end
+
+    func profile(m: dbus.Message, adding: bool): dbus.Reply:
+        sync.Lock(guard)
+        app = str.Clone(m.sender)
+        profiles += (adding ? "+" : "-") + m.body.Get(0).s[21] + " "
+        sync.Unlock(guard)
+        ret done()
+    end
+
+    func hand_over(path: str) throw:
+        pair := mem.MustAllocateZeroed(8 as u64) as i32*
+        defer mem.Free(pair as void*)
+        check("pair", "" + socketpair(1, 1, 0, pair as void*), "0")
+        sync.Lock(guard)
+        wire = pair[0]
+        sync.Unlock(guard)
+        mut m := dbus.NewMethodCall(app, path, "org.bluez.Profile1", "NewConnection")
+        m.body.Push(dbus.ObjectPath(PHONE_PATH))
+        m.body.Push(try m.AddFd(pair[1]))
+        m.body.Push(dbus.Dict("s", "v"))
+        _n := try radio.Send(m)
+        _c := close(pair[1])
+    end
+
+    func join_profile(): dbus.Reply:
+        try:
+            try hand_over("/ir/salamlang/rfcomm/client")
+        catch e:
+            println "FAIL hand over", e.message
+        end
+        ret done()
+    end
+
+    func lamp_get(): dbus.Reply:
+        mut out := none()
+        out.Push(dbus.Variant(dbus.Bool(visible)))
+        ret dbus.ReturnOwned(out)
+    end
+
+    func lamp_set(m: dbus.Message): dbus.Reply:
+        if m.body.Get(1).s == "Discoverable":
+            visible = true
+        end
+        ret done()
+    end
+
+    func answered(name: str, a: dbus.Answer):
+        mut text := name + "="
+        if a.ok:
+            each v in a.values:
+                text += v.Text()
+            end
+        else:
+            text += a.error_name
+        end
+        keep(answers, text + "\n")
+    end
+
+    func ask(name: str, path: str, iface: str, member: str, args: Vector<dbus.Value>) throw:
+        label := str.Clone(name)
+        _n := try radio.CallLater(app, path, iface, member, args, 5000, (a: dbus.Answer): answered(label, a) end)
+    end
+
+    func options(offset: int): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        put(d, "device", dbus.ObjectPath(PHONE_PATH))
+        put(d, "mtu", dbus.Uint16(185 as u16))
+        if offset > 0:
+            put(d, "offset", dbus.Uint16(offset as u16))
+        end
+        ret d
+    end
+
+    func obey(order: str) throw:
+        board := "/ir/salamlang/ble/service1/char1"
+        moves := "/ir/salamlang/ble/service1/char0"
+        mut args := none()
+        switch order:
+            "tree":
+                try ask(
+                    "tree",
+                    "/ir/salamlang/ble",
+                    "org.freedesktop.DBus.ObjectManager",
+                    "GetManagedObjects",
+                    args
+                )
+                break
+            end
+            "ad":
+                args.Push(dbus.String("org.bluez.LEAdvertisement1"))
+                try ask(
+                    "ad",
+                    "/ir/salamlang/ble/advertisement",
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    args
+                )
+                break
+            end
+            "read", "read late", "read past":
+                args.Push(options(order == "read" ? 0 : (order == "read late" ? 2 : 9)))
+                try ask(order, board, CHR, "ReadValue", args)
+                break
+            end
+            "write", "write board":
+                args.Push(
+                    dbus.Array(
+                        "y",
+                        dbus.Values([dbus.Byte(51 as u8), dbus.Byte(45 as u8), dbus.Byte(52 as u8)])
+                    )
+                )
+                args.Push(options(0))
+                try ask(order, order == "write" ? moves : board, CHR, "WriteValue", args)
+                break
+            end
+            "follow": try ask(order, board, CHR, "StartNotify", args) break end
+            "unfollow": try ask(order, board, CHR, "StopNotify", args) break end
+            "leave":
+                mut d := dbus.Dict("s", "v")
+                put(d, "Connected", dbus.Bool(false))
+                args.Push(dbus.String("org.bluez.Device1"))
+                args.Push(d)
+                args.Push(dbus.Array("s", none()))
+                try radio.Emit(
+                    PHONE_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", args
+                )
+                break
+            end
+            "call in": try hand_over("/ir/salamlang/rfcomm/server") break end
+        end
+    end
+
+    func heard(m: dbus.Message):
+        if m.path == "/ir/salamlang/ble/service1/char1":
+            keep(answers, "heard=" + m.body.Get(1).Text() + "\n")
+        end
+    end
+
+    func serve():
+        until not stopping:
+            try:
+                _n := try radio.Dispatch(5)
+                sync.Lock(guard)
+                todo := orders
+                orders = Vector {} as Vector<str>
+                sync.Unlock(guard)
+                each order in todo:
+                    try obey(order)
+                end
+            catch e:
+                println "FAIL serve", e.message
+                ret
+            end
+        end
+    end
+
+    func settle(ready: func () bool): bool:
+        limit := time.MonoMillis() + 10000
+        until time.MonoMillis() < limit:
+            if device.WatchReady():
+                device.Notify()
+            end
+            if ready():
+                ret true
+            end
+            time.Sleep(2)
+        end
+        ret false
+    end
+
+    func told(): str:
+        sync.Lock(guard)
+        out := str.Clone(answers)
+        answers = ""
+        sync.Unlock(guard)
+        ret out
+    end
+
+    func pending(): int:
+        sync.Lock(guard)
+        n := answers.Len()
+        sync.Unlock(guard)
+        ret n
+    end
+
+    func command(name: str): str:
+        sync.Lock(guard)
+        orders.Push(str.Clone(name))
+        sync.Unlock(guard)
+        check("answers " + name, yes(settle((): ret pending() > 0 end)), "yes")
+        ret told()
+    end
+
+    func send_order(name: str):
+        sync.Lock(guard)
+        orders.Push(str.Clone(name))
+        sync.Unlock(guard)
+    end
+
+    func text_of(data: Vector<u8>): str:
+        mut b := str.NewBuilder()
+        each x in data:
+            str.BufAppendChar(b, x as int)
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func wrote(text: str): bool:
+        ret settle((): ret log == text end)
+    end
+
+    func take_log(): str:
+        out := log
+        log = ""
+        ret out
+    end
+
+    func short(uuid: str): str:
+        ret uuid == MOVES ? "moves" : (uuid == BOARD ? "board" : uuid)
+    end
+
+    func serve_game():
+        bleserver.OnWrite((id: str, _s: str, c: str, data: Vector<u8>): log += "write " + id + " " + short(c) + " " + text_of(data) + ";" end)
+        bleserver.OnClient((id: str, here: bool): log += (here ? "in " : "out ") + id + ";" end)
+        bleserver.OnSubscribe((_id: str, _s: str, c: str, wanted: bool): log += (wanted ? "follow " : "unfollow ") + short(c) + ";" end)
+        check("supported", yes(bleserver.IsSupported()), "yes")
+        check(
+            "early value",
+            yes(
+                bleserver.SetValue(GAME, BOARD, bytes("z")) and bleserver.SetValue(
+                    GAME, BOARD, bytes("ab")
+                )
+            ),
+            "yes"
+        )
+        check("start", yes(bleserver.Start("Board")), "yes")
+        check("starting", yes(bleserver.State() == bleserver.ServerState.Starting), "yes")
+        check(
+            "no change",
+            yes(
+                bleserver.ClearServices() or bleserver.AddService(chess(2)) or bleserver.Start("x")
+            ),
+            "no"
+        )
+        check("runs", yes(settle((): ret bleserver.IsRunning() end)), "yes")
+        check("advert", seen, "/ir/salamlang/ble/advertisement")
+        tree := command("tree")
+        check(
+            "tree service",
+            yes(tree.Includes("/ir/salamlang/ble/service1") and tree.Includes(GAME)),
+            "yes"
+        )
+        check(
+            "tree flags",
+            yes(tree.Includes("['write']") and tree.Includes("['read', 'notify']")),
+            "yes"
+        )
+        ad := command("ad")
+        check(
+            "ad",
+            yes(ad.Includes(GAME) and ad.Includes("'Board'") and ad.Includes("'peripheral'")),
+            "yes"
+        )
+        check("kept value", command("read"), "read=[byte 0x61, byte 0x62]\n")
+        check("came", take_log(), "in " + PHONE + ";")
+        check("set", yes(bleserver.SetValue(GAME, BOARD, bytes("abcd"))), "yes")
+        check("value", command("read"), "read=[byte 0x61, byte 0x62, byte 0x63, byte 0x64]\n")
+        check("late", command("read late"), "read late=[byte 0x63, byte 0x64]\n")
+        check("past", command("read past"), "read past=org.bluez.Error.InvalidOffset\n")
+        check("write", command("write"), "write=\n")
+        check("written", yes(wrote("write " + PHONE + " moves 3-4;")), "yes")
+        check("write log", take_log(), "write " + PHONE + " moves 3-4;")
+        check("not writable", command("write board"), "write board=org.bluez.Error.NotPermitted\n")
+        check("quiet", yes(bleserver.Notify(GAME, BOARD, bytes("z"))), "no")
+        check("follow", command("follow"), "follow=\n")
+        check("followed", yes(wrote("follow board;")), "yes")
+        _f := take_log()
+        check(
+            "subscribers",
+            "" + bleserver.Subscribers(GAME, BOARD).Len() +
+                bleserver.Subscribers(GAME, MOVES).Len(),
+            "10"
+        )
+        check("clients", str.Join(bleserver.Clients(), ","), PHONE)
+        check("mtu", "" + bleserver.Mtu(PHONE) + " " + bleserver.Mtu("x"), "185 0")
+        check("notify", yes(bleserver.Notify(GAME, BOARD, bytes("go"))), "yes")
+        check("told", yes(settle((): ret pending() > 0 end)), "yes")
+        check("heard", told(), "heard={'Value': <[byte 0x67, byte 0x6f]>}\n")
+        check("one", yes(bleserver.NotifyOne(PHONE, GAME, BOARD, bytes("go"))), "no")
+        check("unfollow", command("unfollow"), "unfollow=\n")
+        check("unfollowed", yes(wrote("unfollow board;")), "yes")
+        _u := take_log()
+        send_order("leave")
+        check("left", yes(wrote("out " + PHONE + ";")), "yes")
+        check("empty", "" + bleserver.Clients().Len(), "0")
+        _g := take_log()
+        bleserver.Stop()
+        check("stop", yes(bleserver.State() == bleserver.ServerState.Stopped), "yes")
+        refuse_ads = true
+        check("start again", yes(bleserver.Start("Board")), "yes")
+        check("refused", yes(settle((): ret bleserver.State() == bleserver.ServerState.Failed end)), "yes")
+        refuse_ads = false
+        check("third start", yes(bleserver.Start("")), "yes")
+        check("runs again", yes(settle((): ret bleserver.IsRunning() end)), "yes")
+        bleserver.Stop()
+    end
+
+    func say(text: str):
+        _n := write(wire, text as void*, text.Len() as u64)
+    end
+
+    func hear(n: int): str:
+        mut b := str.NewBuilder()
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        repeat n:
+            if read(wire, buf as void*, 1 as u64) == 1:
+                str.BufAppendChar(b, buf[0] as int)
+            end
+        end
+        mem.Free(buf as void*)
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func drain_wire():
+        text := hear(196608)
+        check("big text", yes(text.Len() == 196608 and text.EndsWith("0123456789abcdef")), "yes")
+        sync.Lock(guard)
+        drained = true
+        sync.Unlock(guard)
+    end
+
+    func state_word(s: ble.ConnectionState): str:
+        ret match s:
+            ble.ConnectionState.Connecting: "connecting" end
+            ble.ConnectionState.Connected: "connected" end
+            ble.ConnectionState.Failed: "failed" end
+            else: "gone" end
+        end
+    end
+
+    func stream():
+        rfcomm.OnData((_id: str, data: Vector<u8>): log += text_of(data) end)
+        rfcomm.OnLink((_id: str, s: ble.ConnectionState): log += state_word(s) + ";" end)
+        check("rf supported", yes(rfcomm.IsSupported()), "yes")
+        paired := rfcomm.Paired()
+        check(
+            "paired",
+            "" + paired.Len() + paired[0].id + paired[0].name + yes(paired[0].paired),
+            "1" + PHONE + "Sara  1yes"
+        )
+        check("discover", yes(rfcomm.Discover(1) and rfcomm.IsDiscovering()), "yes")
+        check("found", "" + rfcomm.Found().Len(), "1")
+        check("ends", yes(settle((): ret not rfcomm.IsDiscovering() end)), "yes")
+        rfcomm.StopDiscover()
+        check("hidden", yes(rfcomm.IsDiscoverable()), "no")
+        check("visible", yes(rfcomm.RequestDiscoverable(60) and rfcomm.IsDiscoverable()), "yes")
+        check("listen", yes(rfcomm.StartListening("Board", GAME, false)), "yes")
+        check("listening", yes(rfcomm.ListenStatus() == rfcomm.ListenState.Listening), "yes")
+        send_order("call in")
+        check("called", yes(wrote("connected;")), "yes")
+        _a := take_log()
+        say("hello")
+        check("data", yes(wrote("hello")), "yes")
+        _b := take_log()
+        check("send", yes(rfcomm.Send("aa:bb:cc:dd:ee:01", bytes("move 3-4"))), "yes")
+        check("sent", hear(8), "move 3-4")
+        check("connected", rfcomm.Connected()[0].id, PHONE)
+        check("already", yes(rfcomm.Connect(PHONE, GAME, false)), "yes")
+        _c := close(wire)
+        check("lost", yes(wrote("gone;")), "yes")
+        check("state", state_word(rfcomm.State(PHONE)), "gone")
+        check("no send", yes(rfcomm.Send(PHONE, bytes("x"))), "no")
+        _d := take_log()
+        rfcomm.StopListening()
+        check("stopped", yes(rfcomm.ListenStatus() == rfcomm.ListenState.Stopped), "yes")
+        check("connect", yes(rfcomm.Connect(PHONE, GAME, false)), "yes")
+        check("joined", yes(wrote("connecting;connected;")), "yes")
+        _e := take_log()
+        big := bytes("0123456789abcdef".Repeat(4096))
+        check("big", yes(rfcomm.Send(PHONE, big)), "yes")
+        check("more", yes(rfcomm.Send(PHONE, big) and rfcomm.Send(PHONE, big)), "yes")
+        reader := thread.New(spawn(drain_wire))
+        check("big done", yes(settle((): ret drained end)), "yes")
+        thread.Join(reader)
+        check("close", yes(rfcomm.Disconnect(PHONE)), "yes")
+        check("closed twice", yes(rfcomm.Disconnect(PHONE)), "no")
+        check("closed", yes(wrote("gone;")), "yes")
+        check("profiles", profiles, "+s -s +c ")
+    end
+
+    func start_bus(folder: str): process.Process:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--session"))
+        args.Push(str.Clone("--nofork"))
+        args.Push("--address=unix:path=" + folder + "/bus")
+        bus := process.Start("dbus-daemon", args)
+        args.FreeAll()
+        mut turns := 0
+        until turns < 250 and not os.Exists(folder + "/bus"):
+            time.Sleep(20)
+            turns++
+        end
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=" + folder + "/bus")
+        ret bus
+    end
+
+    func have_bus(): bool:
+        mut args := Vector {} as Vector<str>
+        args.Push(str.Clone("--version"))
+        mut p := process.StartCaptured("dbus-daemon", args)
+        args.FreeAll()
+        found := p.pid > 0 and process.Wait(p) == 0
+        process.Cleanup(p)
+        ret found
+    end
+
+    func export_radio() throw:
+        props := "org.freedesktop.DBus.Properties"
+        try radio.Export("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", (_m: dbus.Message): ret objects() end)
+        try radio.Export(ADAPTER, "org.bluez.GattManager1", "RegisterApplication", (m: dbus.Message): ret registered(m) end)
+        try radio.Export(ADAPTER, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement", (m: dbus.Message): ret advertise(m) end)
+        each member in ["SetDiscoveryFilter", "StartDiscovery", "StopDiscovery"]:
+            try radio.Export(ADAPTER, "org.bluez.Adapter1", member, (_m: dbus.Message): ret done() end)
+        end
+        try radio.Export(ADAPTER, props, "Get", (_m: dbus.Message): ret lamp_get() end)
+        try radio.Export(ADAPTER, props, "Set", (m: dbus.Message): ret lamp_set(m) end)
+        try radio.Export("/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile", (m: dbus.Message): ret profile(m, true) end)
+        try radio.Export("/org/bluez", "org.bluez.ProfileManager1", "UnregisterProfile", (m: dbus.Message): ret profile(m, false) end)
+        try radio.Export(PHONE_PATH, "org.bluez.Device1", "ConnectProfile", (_m: dbus.Message): ret join_profile() end)
+        radio.OnSignal(props, "PropertiesChanged", (m: dbus.Message): heard(m) end)
+        try radio.AddMatch("type='signal',interface='org.freedesktop.DBus.Properties'")
+        _code := try radio.RequestName("org.bluez", dbus.name_do_not_queue)
+    end
+
+    func run():
+        folder := "/tmp/salam-btpeer-" + os.Pid()
+        _d := os.MkdirAll(folder)
+        mut daemon := start_bus(folder)
+        try:
+            radio = try dbus.SystemBusFds()
+            try export_radio()
+        catch e:
+            println "FAIL radio", e.message
+        end
+        worker := thread.New(spawn(serve))
+        serve_game()
+        stream()
+        stopping = true
+        thread.Join(worker)
+        radio.Close()
+        process.Kill(daemon)
+        _b := process.Wait(daemon)
+        process.Cleanup(daemon)
+        _r := os.RemoveAll(folder)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        _bus := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/salam-system-bus")
+    end
+    rules()
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        if have_bus():
+            run()
+        end
+    end
+    println "bluetooth peer checked"
+end

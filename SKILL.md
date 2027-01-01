@@ -2887,7 +2887,11 @@ element are state too, both ways: `focused = editing`, `in view = seen`, and
 `paused = stopped` on `video`/`audio` (a condition such as `focused = cur == i`
 goes one way); events `view enter`/`view leave`. Numbers too: `scroll top`/`scroll
 start` (box or `page:`), `selection start`/`selection end` (bytes, text field),
-`play position`/`volume` (f64, media). Prefer them to `ui.ById`. A written
+`play position`/`volume` (f64, media). `open = asking` on `dialog`, `alert dialog`,
+`sheet`, `drawer`, `details` opens, closes and follows (a question before an
+action). The window is read with `page.width`, `page.height`, `page.compact`,
+`page.dark`, ... anywhere in a page (read-only, redrawn on resize). Prefer them
+to `ui.ById`. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders
@@ -3323,8 +3327,8 @@ Persian, are in `docs/LAYOUT_ELEMENTS.md`):
 - Overlay: `tabs` (`tab list`, `tab trigger`, `tab content`), `accordion`,
   `collapsible`, `dialog`, `alert dialog`, `sheet`, `drawer`, `popover`,
   `tooltip`, `hover card`, `dropdown menu`, `context menu`, `menubar`,
-  `navigation menu`. Open a dialog with `button: opens = "dlg" end` and close it
-  with `closes = true`.
+  `navigation menu`. Open a dialog with `open = state`, or with
+  `button: opens = "dlg" end` and `closes = true`.
 - Extras: `toaster` (`button: toast = "Saved"`), `command`, `calendar`,
   `date picker`, `carousel`, `resizable`, `sidebar provider` and the sidebar
   parts, `chart`, `theme toggle`.

@@ -1,0 +1,623 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package windows
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import io
+    import mem
+    import os
+    import os.dl
+    import str
+    import time
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        const _WORD := 4
+    else:
+        const _WORD := 8
+    end
+
+    mut _broken := false
+
+    struct _X:
+        pub display: void* = null
+        pub root: usize = 0
+        pub screen: int = 0
+        pub previous: void* = null
+    end
+
+    struct _Frame:
+        pub left: int = 0
+        pub right: int = 0
+        pub top: int = 0
+        pub bottom: int = 0
+    end
+
+    func _x(name: str): void*:
+        ret dl.Sym(dl.Open("libX11.so.6"), name)
+    end
+
+    func _on_error(_display: void*, _event: void*): int:
+        _broken = true
+        ret 0
+    end
+
+    func _atom(x: _X, name: str): usize:
+        f := _x("XInternAtom") as extern func (void*, str, int) usize
+        ret f(x.display, name, 0)
+    end
+
+    func _free_x(data: void*):
+        f := _x("XFree") as extern func (void*) int
+        _r := f(data)
+    end
+
+    func _sync(x: _X):
+        f := _x("XSync") as extern func (void*, int) int
+        _r := f(x.display, 0)
+    end
+
+    func _property(x: _X, window: usize, name: str, count &: int, format &: int, type_of &: usize): void*:
+        get := _x(
+            "XGetWindowProperty"
+        ) as extern func (
+            void*, usize, usize, usize, usize, int, usize, usize*, int*, usize*, usize*, void**
+        ) int
+        cells := mem.AllocateZeroed((5 * 8) as u64) as i64
+        kind := cells as usize*
+        bits := (cells + (8 as i64)) as int*
+        items := (cells + (16 as i64)) as usize*
+        rest := (cells + (24 as i64)) as usize*
+        data := (cells + (32 as i64)) as void**
+        status := get(
+            x.display,
+            window,
+            _atom(x, name),
+            0 as usize,
+            65536 as usize,
+            0,
+            0 as usize,
+            kind,
+            bits,
+            items,
+            rest,
+            data
+        )
+        mut out := null as void*
+        count = 0
+        format = 0
+        type_of = 0 as usize
+        if status == 0 and data[0] != null:
+            if items[0] > (0 as usize):
+                out = data[0]
+                count = items[0] as int
+                format = bits[0]
+                type_of = kind[0]
+            else:
+                _free_x(data[0])
+            end
+        end
+        mem.Free(cells as void*)
+        ret out
+    end
+
+    func _numbers(x: _X, window: usize, name: str): Vector<i64>:
+        mut out := Vector {} as Vector<i64>
+        mut count := 0
+        mut format := 0
+        mut type_of := 0 as usize
+        data := _property(x, window, name, count, format, type_of)
+        if data == null:
+            ret out
+        end
+        if format == 32:
+            values := data as usize*
+            repeat count in i:
+                out.Push((values[i] as i64) & (0xFFFFFFFF as i64))
+            end
+        end
+        _free_x(data)
+        ret out
+    end
+
+    func _number(x: _X, window: usize, name: str, fallback: i64): i64:
+        values := _numbers(x, window, name)
+        ret values.Len() > 0 ? values.Get(0) : fallback
+    end
+
+    func _decode(raw: u8*, n: int, utf8: bool): str:
+        buffer := mem.AllocateZeroed((2 * n + 1) as u64) as u8*
+        mut unicode := utf8
+        mut used := 0
+        mut i := 0
+        until i < n:
+            c := raw[i] as int
+            if c == 27 and i + 2 < n and raw[i + 1] == (45 as u8) and raw[i + 2] == (65 as u8):
+                unicode = false
+                i += 3
+                continue
+            end
+            if c == 27 and i + 2 < n and raw[i + 1] == (37 as u8) and
+                (raw[i + 2] == (71 as u8) or raw[i + 2] == (64 as u8)):
+                unicode = raw[i + 2] == (71 as u8)
+                i += 3
+                continue
+            end
+            if unicode or c < 128:
+                buffer[used] = c as u8
+                used++
+            else:
+                buffer[used] = (0xC0 | (c >> 6)) as u8
+                buffer[used + 1] = (0x80 | (c & 63)) as u8
+                used += 2
+            end
+            i++
+        end
+        out := str.Clone((buffer as void*) as str)
+        mem.Free(buffer as void*)
+        ret out
+    end
+
+    func _text(x: _X, window: usize, name: str): str:
+        mut count := 0
+        mut format := 0
+        mut type_of := 0 as usize
+        data := _property(x, window, name, count, format, type_of)
+        if data == null:
+            ret str.Clone("")
+        end
+        mut out := ""
+        if format == 8:
+            utf8 := type_of == _atom(x, "UTF8_STRING")
+            out = _decode(data as u8*, count, utf8)
+        else:
+            out = str.Clone("")
+        end
+        _free_x(data)
+        ret out
+    end
+
+    func _title(x: _X, window: usize): str:
+        named := _text(x, window, "_NET_WM_NAME")
+        if named.Len() > 0:
+            ret named
+        end
+        ret _text(x, window, "WM_NAME")
+    end
+
+    func _close_display(x: _X):
+        _sync(x)
+        handler := _x("XSetErrorHandler") as extern func (void*) void*
+        _ours := handler(x.previous)
+        close := _x("XCloseDisplay") as extern func (void*) int
+        _r := close(x.display)
+    end
+
+    func _supports(x: _X, atom: str): bool:
+        values := _numbers(x, x.root, "_NET_SUPPORTED")
+        wanted := _atom(x, atom) as i64
+        each value in values:
+            if value == wanted:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _open(x &: _X): bool:
+        if os.Env("WAYLAND_DISPLAY").Len() > 0 or os.Env(
+            "XDG_SESSION_TYPE"
+        ) == "wayland" or _x("XOpenDisplay") == null:
+            ret _fail("NotSupportedError")
+        end
+        open := _x("XOpenDisplay") as extern func (void*) void*
+        display := open(null)
+        if display == null:
+            ret _fail("NotFoundError")
+        end
+        handler := _x(
+            "XSetErrorHandler"
+        ) as extern func (void*) void*
+        previous := handler(&_on_error)
+        screen_of := _x("XDefaultScreen") as extern func (void*) int
+        root_of := _x("XRootWindow") as extern func (void*, int) usize
+        screen := screen_of(display)
+        x = _X {
+            display = display,
+            root = root_of(display, screen),
+            screen = screen,
+            previous = previous
+        }
+        if _number(
+            x, x.root, "_NET_SUPPORTING_WM_CHECK", 0 as i64
+        ) == (0 as i64) or not _supports(x, "_NET_CLIENT_LIST"):
+            _close_display(x)
+            ret _fail("NotSupportedError")
+        end
+        ret true
+    end
+
+    func _clients(x: _X): Vector<i64>:
+        ret _numbers(x, x.root, "_NET_CLIENT_LIST")
+    end
+
+    func _has_state(x: _X, window: usize, state: str): bool:
+        values := _numbers(x, window, "_NET_WM_STATE")
+        wanted := _atom(x, state) as i64
+        each value in values:
+            if value == wanted:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _maximized(x: _X, window: usize): bool:
+        ret _has_state(
+            x, window, "_NET_WM_STATE_MAXIMIZED_VERT"
+        ) and _has_state(x, window, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    end
+
+    func _partly_maximized(x: _X, window: usize): bool:
+        ret _has_state(
+            x, window, "_NET_WM_STATE_MAXIMIZED_VERT"
+        ) or _has_state(x, window, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    end
+
+    func _listed(x: _X, window: usize): bool:
+        if _has_state(x, window, "_NET_WM_STATE_SKIP_TASKBAR"):
+            ret false
+        end
+        kinds := _numbers(x, window, "_NET_WM_WINDOW_TYPE")
+        dock := _atom(x, "_NET_WM_WINDOW_TYPE_DOCK") as i64
+        desktop := _atom(x, "_NET_WM_WINDOW_TYPE_DESKTOP") as i64
+        each kind in kinds:
+            if kind == dock or kind == desktop:
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _frame(x: _X, window: usize): _Frame:
+        outer := _numbers(x, window, "_NET_FRAME_EXTENTS")
+        shadow := _numbers(x, window, "_GTK_FRAME_EXTENTS")
+        mut out := _Frame {}
+        if outer.Len() == 4:
+            out = _Frame {
+                left = outer.Get(0) as int,
+                right = outer.Get(1) as int,
+                top = outer.Get(2) as int,
+                bottom = outer.Get(3) as int
+            }
+        end
+        if shadow.Len() == 4:
+            out.left -= shadow.Get(0) as int
+            out.right -= shadow.Get(1) as int
+            out.top -= shadow.Get(2) as int
+            out.bottom -= shadow.Get(3) as int
+        end
+        ret out
+    end
+
+    func _bounds(x: _X, window: usize): Bounds:
+        geometry := _x(
+            "XGetGeometry"
+        ) as extern func (void*, usize, usize*, int*, int*, u32*, u32*, u32*, u32*) int
+        translate := _x(
+            "XTranslateCoordinates"
+        ) as extern func (void*, usize, usize, int, int, int*, int*, usize*) int
+        cells := mem.AllocateZeroed((10 * 8) as u64) as i64
+        root := cells as usize*
+        left := (cells + (8 as i64)) as int*
+        top := (cells + (16 as i64)) as int*
+        width := (cells + (24 as i64)) as u32*
+        height := (cells + (32 as i64)) as u32*
+        border := (cells + (40 as i64)) as u32*
+        depth := (cells + (48 as i64)) as u32*
+        child := (cells + (56 as i64)) as usize*
+        mut out := Bounds {}
+        if geometry(
+            x.display, window, root, left, top, width, height, border, depth
+        ) != 0 and translate(x.display, window, x.root, 0, 0, left, top, child) != 0:
+            frame := _frame(x, window)
+            out = Bounds {
+                x = left[0] - frame.left,
+                y = top[0] - frame.top,
+                width = (width[0] as int) + frame.left + frame.right,
+                height = (height[0] as int) + frame.top + frame.bottom
+            }
+        end
+        mem.Free(cells as void*)
+        ret out
+    end
+
+    func _describe(x: _X, id: i64): Window:
+        window := id as usize
+        pid := _number(x, window, "_NET_WM_PID", 0 as i64) as int
+        mut process := ""
+        if pid > 0:
+            process = str.Trim(io.ReadFile("/proc/" + str.FromInt(pid as i64) + "/comm"))
+        end
+        minimized := _has_state(x, window, "_NET_WM_STATE_HIDDEN")
+        desktop := _number(x, window, "_NET_WM_DESKTOP", 0 as i64)
+        here := desktop == (0xFFFFFFFF as i64) or desktop == _number(
+            x, x.root, "_NET_CURRENT_DESKTOP", 0 as i64
+        )
+        ret Window {
+            id = id,
+            title = _title(x, window),
+            process = process,
+            pid = pid,
+            bounds = minimized ? Bounds {} : _bounds(x, window),
+            visible = here and not minimized,
+            minimized = minimized
+        }
+    end
+
+    func _os_supported(): bool:
+        before := _error
+        mut x := _X {}
+        opened := _open(x)
+        _error = before
+        if opened:
+            _close_display(x)
+        end
+        ret opened
+    end
+
+    func _os_list(): Vector<Window>:
+        mut out := Vector {} as Vector<Window>
+        mut x := _X {}
+        if not _open(x):
+            ret out
+        end
+        each id in _clients(x):
+            if _listed(x, id as usize):
+                _broken = false
+                found := _describe(x, id)
+                _sync(x)
+                if not _broken:
+                    out.Push(found)
+                end
+            end
+        end
+        _close_display(x)
+        _error = ""
+        ret out
+    end
+
+    func _os_active(): Window:
+        mut x := _X {}
+        if not _open(x):
+            ret Window {}
+        end
+        id := _number(x, x.root, "_NET_ACTIVE_WINDOW", 0 as i64)
+        mut out := Window {}
+        _broken = false
+        if id != (0 as i64):
+            out = _describe(x, id)
+            _sync(x)
+        end
+        if id == (0 as i64) or _broken:
+            out = Window {}
+            _error = "NotFoundError"
+        else:
+            _error = ""
+        end
+        _close_display(x)
+        ret out
+    end
+
+    func _target(x &: _X, id: i64): bool:
+        if not _open(x):
+            ret false
+        end
+        each known in _clients(x):
+            if known == id:
+                ret true
+            end
+        end
+        _close_display(x)
+        ret _fail("NotFoundError")
+    end
+
+    func _message(x: _X, window: usize, kind: str, a: i64, b: i64, c: i64, d: i64, e: i64): bool:
+        event := mem.AllocateZeroed((24 * _WORD) as u64)
+        base := event as i64
+        (event as int*)[0] = 33
+        ((base + ((4 * _WORD) as i64)) as usize*)[0] = window
+        ((base + ((5 * _WORD) as i64)) as usize*)[0] = _atom(x, kind)
+        ((base + ((6 * _WORD) as i64)) as int*)[0] = 32
+        data := (base + ((7 * _WORD) as i64)) as usize*
+        data[0] = a as usize
+        data[1] = b as usize
+        data[2] = c as usize
+        data[3] = d as usize
+        data[4] = e as usize
+        send := _x("XSendEvent") as extern func (void*, usize, int, usize, void*) int
+        sent := send(x.display, x.root, 0, 0x180000 as usize, event) != 0
+        mem.Free(event)
+        _sync(x)
+        ret sent
+    end
+
+    func _finish(x: _X, ok: bool): bool:
+        _close_display(x)
+        ret ok ? _done() : _fail("OperationError")
+    end
+
+    func _wait_state(x: _X, window: usize, minimized: bool, maximized: bool, any_size: bool): bool:
+        repeat _SETTLE_STEPS:
+            _broken = false
+            hidden := _has_state(x, window, "_NET_WM_STATE_HIDDEN")
+            mut sized := any_size
+            if not any_size:
+                sized = maximized ? _maximized(x, window) : not _partly_maximized(x, window)
+            end
+            if _broken:
+                ret false
+            end
+            if hidden == minimized and sized:
+                ret true
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret false
+    end
+
+    func _activate(x: _X, window: usize): bool:
+        _sent := _message(
+            x, window, "_NET_ACTIVE_WINDOW", 2 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64
+        )
+        repeat _SETTLE_STEPS:
+            if _number(x, x.root, "_NET_ACTIVE_WINDOW", 0 as i64) == (window as i64):
+                ret true
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret false
+    end
+
+    func _set_maximized(x: _X, window: usize, wanted: bool):
+        _sent := _message(
+            x,
+            window,
+            "_NET_WM_STATE",
+            (wanted ? 1 : 0) as i64,
+            _atom(x, "_NET_WM_STATE_MAXIMIZED_VERT") as i64,
+            _atom(x, "_NET_WM_STATE_MAXIMIZED_HORZ") as i64,
+            2 as i64,
+            0 as i64
+        )
+    end
+
+    func _os_focus(id: i64): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        ok := _activate(x, id as usize)
+        _close_display(x)
+        ret ok ? _done() : _fail("NotAllowedError")
+    end
+
+    func _os_minimize(id: i64): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        iconify := _x("XIconifyWindow") as extern func (void*, usize, int) int
+        _asked := iconify(x.display, id as usize, x.screen)
+        _sync(x)
+        ret _finish(x, _wait_state(x, id as usize, true, false, true))
+    end
+
+    func _os_maximize(id: i64): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        window := id as usize
+        if _has_state(x, window, "_NET_WM_STATE_HIDDEN"):
+            _shown := _activate(x, window)
+        end
+        _set_maximized(x, window, true)
+        ret _finish(x, _wait_state(x, window, false, true, false))
+    end
+
+    func _os_restore(id: i64): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        window := id as usize
+        if _has_state(x, window, "_NET_WM_STATE_HIDDEN"):
+            _shown := _activate(x, window)
+            ret _finish(x, _wait_state(x, window, false, false, true))
+        end
+        _set_maximized(x, window, false)
+        ret _finish(x, _wait_state(x, window, false, false, false))
+    end
+
+    func _os_move(id: i64, left: int, top: int, width: int, height: int): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        window := id as usize
+        if _has_state(x, window, "_NET_WM_STATE_HIDDEN"):
+            _shown := _activate(x, window)
+        end
+        if _partly_maximized(x, window):
+            _set_maximized(x, window, false)
+            if not _wait_state(x, window, false, false, false):
+                ret _finish(x, false)
+            end
+            time.Sleep(_SETTLE_STEPS)
+        end
+        frame := _frame(x, window)
+        shadow := _numbers(x, window, "_GTK_FRAME_EXTENTS")
+        mut px := left
+        mut py := top
+        if shadow.Len() == 4:
+            px -= shadow.Get(0) as int
+            py -= shadow.Get(2) as int
+        end
+        wide := width - frame.left - frame.right
+        high := height - frame.top - frame.bottom
+        if wide <= 0 or high <= 0:
+            _close_display(x)
+            ret _fail("RangeError")
+        end
+        mut ok := false
+        if _supports(x, "_NET_MOVERESIZE_WINDOW"):
+            ok = _message(
+                x,
+                window,
+                "_NET_MOVERESIZE_WINDOW",
+                0x2F01 as i64,
+                px as i64,
+                py as i64,
+                wide as i64,
+                high as i64
+            )
+        else:
+            place := _x(
+                "XMoveResizeWindow"
+            ) as extern func (void*, usize, int, int, u32, u32) int
+            ok = place(x.display, window, px, py, wide as u32, high as u32) != 0
+        end
+        ret _finish(x, ok)
+    end
+
+    func _os_close(id: i64): bool:
+        mut x := _X {}
+        if not _target(x, id):
+            ret false
+        end
+        ret _finish(
+            x,
+            _message(
+                x,
+                id as usize,
+                "_NET_CLOSE_WINDOW",
+                0 as i64,
+                2 as i64,
+                0 as i64,
+                0 as i64,
+                0 as i64
+            )
+        )
+    end
+end

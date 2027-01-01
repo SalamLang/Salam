@@ -2883,7 +2883,9 @@ that needs its event takes `(e: ui.Event)` (`e.key`, `e.value`, `e.checked`,
 `e.local_x`, `e.Prevent()`, `e.Stop()`), the same on web and native. Facts of an
 element are state too, both ways: `focused = editing`, `in view = seen`, and
 `paused = stopped` on `video`/`audio` (a condition such as `focused = cur == i`
-goes one way); events `view enter`/`view leave`. Prefer them to `ui.ById`. A written
+goes one way); events `view enter`/`view leave`. Numbers too: `scroll top`/`scroll
+start` (box or `page:`), `selection start`/`selection end` (bytes, text field),
+`play position`/`volume` (f64, media). Prefer them to `ui.ById`. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders

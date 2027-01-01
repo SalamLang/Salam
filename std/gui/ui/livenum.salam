@@ -1,0 +1,244 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import str
+
+const _LV_NEAR := 0.0005
+
+_lv_names := [
+    "data-scroll-top", "data-scroll-start", "data-selection-start", "data-selection-end",
+    "data-play-position", "data-volume"
+]
+mut _lv_nums_on := false
+mut _lv_kept := Vector {} as Vector<_LvNum>
+
+// Scroll places, the selection of a text, the place and the volume of a player:
+// numbers the page holds as state. The page writes them as data attributes; a
+// new number acts on the element, and a move of the element writes it back.
+
+struct _LvNum:
+    pub uid: int = 0
+    pub what: int = 0
+    pub kept: f64 = 0.0
+    pub live: bool = true
+end
+
+func _lv_what(name: str): int:
+    if not name.StartsWith("data-"):
+        ret -1
+    end
+    each i, known in _lv_names:
+        if name == known:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _lv_event(what: int): str:
+    ret [
+        "livescrolltop", "livescrollstart", "liveselectionstart", "liveselectionend",
+        "liveplayposition", "livevolume"
+    ][what]
+end
+
+func _lv_entry(uid: int, what: int): int:
+    each i, k in _lv_kept:
+        if k.uid == uid and k.what == what:
+            ret i
+        end
+    end
+    ret -1
+end
+
+// A hidden element holds the scroll place of the page itself.
+func _lv_box(node: int): int:
+    ret _has_attr(_e.dom, node, "data-whole") ? 0 : node
+end
+
+func _lv_ready(inner: int, what: int): bool:
+    node := _lv_box(inner)
+    if what < 2:
+        ret _is_textarea(node) or _is_scroller(node)
+    end
+    if what < 4:
+        ret _is_text_input(node)
+    end
+    at := _md_find(node)
+    ret at >= 0 and (what == 5 or _e.players[at].state == _MD_READY)
+end
+
+func _lv_now(inner: int, what: int): f64:
+    node := _lv_box(inner)
+    c := _e.ctl[node]
+    text := what < 2 and _is_textarea(node)
+    if what == 0:
+        ret math.Round(text ? c.text_scroll_y : c.scroll_y)
+    end
+    if what == 1:
+        ret math.Abs(math.Round(text ? c.text_scroll : c.scroll_x))
+    end
+    if what == 2:
+        ret math.MinI(c.caret, c.anchor) as f64
+    end
+    if what == 3:
+        ret math.MaxI(c.caret, c.anchor) as f64
+    end
+    if what == 4:
+        ret math.Round(_md_player(node).time * 1000.0) / 1000.0
+    end
+    ret math.Round(_md_player(node).volume * 1000.0) / 1000.0
+end
+
+func _lv_select(node: int, what: int, v: f64):
+    text := _control_value(node)
+    p := (text as void*) as u8*
+    mut at := math.MinI(math.MaxI(v as int, 0), text.Len())
+    until at > 0 and at < text.Len() and (_hb(p, at) & 192) == 128:
+        at--
+    end
+    mut c := _e.ctl.Ref(node)
+    low := math.MinI(c.caret, c.anchor)
+    high := math.MaxI(c.caret, c.anchor)
+    c.anchor = what == 2 ? at : math.MinI(low, at)
+    c.caret = what == 2 ? math.MaxI(high, at) : at
+    _scroll_caret(node)
+    _damage_node(node)
+end
+
+// Tells whether the element scrolled.
+func _lv_set(inner: int, what: int, v: f64): bool:
+    node := _lv_box(inner)
+    c := _e.ctl[node]
+    if what < 2:
+        if _is_textarea(node):
+            _scrolled := _scroll_text(
+                node, what == 1 ? v - c.text_scroll : 0.0, what == 0 ? v - c.text_scroll_y : 0.0
+            )
+        else:
+            side := _is_rtl(_e.cs[node]) ? -v : v
+            ret _set_scroll(node, what == 1 ? side : c.scroll_x, what == 0 ? v : c.scroll_y)
+        end
+    else what < 4:
+        _lv_select(node, what, v)
+    else what == 4:
+        at := math.Max(0.0, v)
+        _md_seek(node, at)
+        mut p := _e.players.Ref(_md_find(node))
+        p.time = at
+    else:
+        _md_volume(node, math.Max(0.0, math.Min(1.0, v)))
+    end
+    ret false
+end
+
+func _lv_tell(node: int, what: int, entry: int):
+    now := _lv_now(node, what)
+    gap := math.Abs(now - _lv_kept[entry].kept)
+    if gap < _LV_NEAR or (what == 4 and gap < 0.25 and _md_player(node).playing):
+        ret
+    end
+    mut k := _lv_kept.Ref(entry)
+    k.kept = now
+    mut ev := _make_event(_lv_event(what), node)
+    ev.value = what < 4 ? str.FromInt(now as int) : str.FromFloat(now)
+    _fire_ev(node, ev, false)
+end
+
+func _lv_tell_all(node: int):
+    repeat 6 in what:
+        if node < _e.ctl.Len() and _has_attr(_e.dom, node, _lv_names[what]):
+            entry := _lv_entry(_e.ctl[node].uid, what)
+            if entry >= 0:
+                _lv_tell(node, what, entry)
+            end
+        end
+    end
+end
+
+// The state is written before the page's own handler of such an event runs.
+func _lv_before(node: int, kind: str):
+    if not _lv_nums_on or
+        (kind != "scroll" and kind != "input" and kind != "timeupdate" and
+            kind != "volumechange" and kind != "pause"):
+        ret
+    end
+    _lv_tell_all(node)
+    if node == 0 and kind == "scroll":
+        mut n := 1
+        until n < math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()):
+            if _has_attr(_e.dom, n, "data-whole"):
+                _lv_tell_all(n)
+            end
+            n++
+        end
+    end
+end
+
+func _lv_numbers_of(node: int):
+    names := _e.dom.nodes[node].names
+    uid := _e.ctl[node].uid
+    mut moved := false
+    each i, name in names:
+        what := _lv_what(name)
+        if what < 0 or not _lv_ready(node, what):
+            continue
+        end
+        v := _e.dom.nodes[node].values[i].ToFloat()
+        mut entry := _lv_entry(uid, what)
+        fresh := entry < 0
+        if fresh:
+            entry = _lv_kept.Len()
+            _lv_kept.Push(_LvNum { uid = uid, what = what, kept = v })
+        end
+        mut k := _lv_kept.Ref(entry)
+        k.live = true
+        if fresh or math.Abs(v - k.kept) >= _LV_NEAR:
+            k.kept = v
+            if math.Abs(v - _lv_now(node, what)) >= _LV_NEAR:
+                moved = _lv_set(node, what, v) or moved
+            end
+        end
+    end
+    _lv_tell_all(node)
+    if moved and node < _e.ctl.Len():
+        _fire(_lv_box(node), "scroll", false)
+    end
+end
+
+func _lv_numbers():
+    if not _lv_nums_on:
+        ret
+    end
+    repeat _lv_kept.Len() in i:
+        mut k := _lv_kept.Ref(i)
+        k.live = false
+    end
+    mut n := 0
+    until n < math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()):
+        if _e.dom.nodes[n].k != _K_TEXT and _e.dom.nodes[n].names.Len() > 0 and _live(n):
+            _lv_numbers_of(n)
+        end
+        n++
+    end
+    mut i := _lv_kept.Len() - 1
+    until i >= 0:
+        if not _lv_kept[i].live:
+            _lv_kept.RemoveAt(i)
+        end
+        i--
+    end
+end

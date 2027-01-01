@@ -31,8 +31,10 @@ include sm "../semantic/semantic.salam"
 const K_LO_PROJECT_HOPS := 12
 
 mut g_lo_focus := ""
+mut g_lo_focus_only := false
 mut g_lo_focus_seen := false
 mut g_lo_focus_server := false
+mut g_lo_focus_params := false
 mut g_lo_focus_seq := 0
 
 func lo_focus_key(path: str): str:
@@ -222,6 +224,9 @@ func lo_focus_use(ex &: LoExpand, a &: at.Ast, program: int, ci: int): int:
     repeat at.ChildCount(a, cdef) in i:
         pid := at.Child(a, cdef, i)
         p := at.Get(a, pid)
+        if p.kind == at.AST_PARAM:
+            g_lo_focus_params = true
+        end
         if p.kind != at.AST_PARAM or p.a != 0 or p.ty == 0 or is_content_word(p.name):
             continue
         end
@@ -256,14 +261,133 @@ func lo_focus_use(ex &: LoExpand, a &: at.Ast, program: int, ci: int): int:
     ret ex.comp_name.Len() - 1
 end
 
+func lo_focus_fa(): bool:
+    mut sf := src.New()
+    ret src.Load(g_lo_focus, sf) and str.Equals(lp.Code(lx.Detect(sf, lp.Load("en"))), "fa")
+end
+
+func lo_focus_alone(): bool:
+    ret g_lo_focus_only and g_lo_focus.Len() > 0 and not lo_focus_is(g_lo_root_file)
+end
+
+func lo_focus_draws(ex &: LoExpand, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LAYOUT_ELEMENT:
+        each name in ex.comp_name:
+            if lo_comp_eq(name, n.name):
+                ret true
+            end
+        end
+    end
+    if lo_focus_draws(ex, a, n.a) or lo_focus_draws(ex, a, n.b) or lo_focus_draws(ex, a, n.c):
+        ret true
+    end
+    each c in n.list:
+        if lo_focus_draws(ex, a, c):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_focus_trim(ex &: LoExpand, a &: at.Ast, lb: int):
+    if not lo_focus_alone() or at.Get(a, lb).name.Len() > 0:
+        ret
+    end
+    mut kept := Vector {} as Vector<int>
+    each c in at.Get(a, lb).list:
+        kind := at.KindOf(a, c)
+        if kind == at.AST_LAYOUT_ATTR or kind == at.AST_VAR_DECL or not lo_focus_draws(ex, a, c):
+            kept.Push(c)
+        end
+    end
+    if lo_focus_routed():
+        kept.Push(lo_focus_node(a, at.AST_LAYOUT_ELEMENT, "__salam_outlet", lb))
+    end
+    mut n := at.Get(a, lb)
+    n.list = kept
+    at.Put(a, lb, n)
+end
+
+func lo_focus_hollow(a &: at.Ast, comp: int):
+    lo_focus_give(a, comp, lo_focus_node(a, at.AST_BLOCK, "", comp))
+end
+
+func lo_focus_routed(): bool:
+    if not lo_focus_alone():
+        ret false
+    end
+    each path in g_lo_pg_path:
+        if lo_focus_is(path):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_focus_routes(routes: Vector<LoRoute>): Vector<LoRoute>:
+    if not lo_focus_alone():
+        ret routes
+    end
+    mut out := Vector {} as Vector<LoRoute>
+    each r in routes:
+        if lo_focus_is(r.file):
+            mut own := r
+            own.lay = ""
+            own.gs = Vector {} as Vector<int>
+            if r.own >= 0:
+                own.gs.Push(r.own)
+            end
+            out.Push(own)
+            ret out
+        end
+    end
+    repeat g_lo_pg_lay_comp.Len() in i:
+        if not lo_focus_is(g_lo_pg_path.Get(i)):
+            continue
+        end
+        name := g_lo_pg_lay_comp.Get(i)
+        each r in routes:
+            if not lo_rt_has(str.Split(r.lay, "\n"), name):
+                continue
+            end
+            mut around := r
+            around.comp = "box"
+            around.lay = name
+            around.gs = Vector {} as Vector<int>
+            around.own = -1
+            around.title = -1
+            if g_lo_pg_lay_gi.Get(i) >= 0:
+                around.gs.Push(g_lo_pg_lay_gi.Get(i))
+            end
+            out.Push(around)
+            ret out
+        end
+    end
+    ret out
+end
+
 func lo_focus_wrap(ex &: LoExpand, a &: at.Ast, program: int, lb: int, made &: Vector<int>):
     if g_lo_focus.Len() == 0 or at.Get(a, lb).name.Len() > 0:
         ret
     end
+    sm.ForgetFocusComponents()
+    lo_focus_trim(ex, a, lb)
     mut reached := Vector {} as Vector<int>
     defer reached.Free()
     repeat ex.comp_name.Len() in _:
         reached.Push(0)
+    end
+    if lo_focus_alone():
+        fa := lo_focus_fa()
+        repeat ex.comp_name.Len() in i:
+            if lo_focus_is(ex.comp_file.Get(i)):
+                sm.FocusComponent(a, at.Clone(a, ex.comp_def.Get(i)), fa)
+            end
+        end
     end
     repeat at.ChildCount(a, program) in i:
         did := at.Child(a, program, i)
@@ -279,6 +403,13 @@ func lo_focus_wrap(ex &: LoExpand, a &: at.Ast, program: int, lb: int, made &: V
         reached.Set(ci, 1)
         lo_focus_reach(ex, a, at.Get(a, ex.comp_def.Get(ci)).a, reached)
         made.Push(lo_focus_use(ex, a, program, ci))
+    end
+    if lo_focus_alone():
+        repeat reached.Len() in i:
+            if reached.Get(i) == 0:
+                lo_focus_hollow(a, ex.comp_def.Get(i))
+            end
+        end
     end
 end
 
@@ -424,6 +555,13 @@ pub func SetFocusFile(file: str):
     g_lo_focus = file.Len() > 0 ? str.Clone(lo_focus_key(file)) : ""
     g_lo_focus_seen = false
     g_lo_focus_server = false
+    if file.Len() > 0:
+        g_lo_focus_params = false
+    end
+end
+
+pub func SetFocusOnly(only: bool):
+    g_lo_focus_only = only
 end
 
 pub func FocusSeen(): bool:
@@ -432,4 +570,12 @@ end
 
 pub func FocusHasServer(): bool:
     ret g_lo_focus_server
+end
+
+pub func FocusIs(path: str): bool:
+    ret lo_focus_is(path)
+end
+
+pub func FocusHasParams(): bool:
+    ret g_lo_focus_params
 end

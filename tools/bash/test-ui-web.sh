@@ -25,7 +25,7 @@ status=0
 for name in bind canvas_keep canvas_size component_pub_file dir_attr dir_component draw element_keep \
     each_row_handlers element_names element_open element_page event_each_param event_object events_bubble \
     events_callback events_rows grid_table input_clear_bound input_push_reset \
-    input_value lang_attr list live_state loop_key_use null_attr reactive_chain row_param_state \
+    input_value lang_attr list live_numbers live_state loop_key_use null_attr reactive_chain row_param_state \
     scope_components scope_counter scope_invalidate scope_keyed scope_list \
     scope_state scope_state_ops; do
     src="$ROOT/tests/$LANG_CODE/ui/$name.salam"

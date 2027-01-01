@@ -2,6 +2,11 @@
 
 Status: the Android half is built, both calls and events. The iOS half is not.
 
+Calling a Java class that Android already has needs no package: `device.android`
+does it by reflection (`JavaApi.kt` in the app shell), and such an app is built
+without Gradle. A package with its own Java or Kotlin is for a service, a
+receiver, a subclass or a Maven library.
+
 ## A package
 
 ```text

@@ -604,6 +604,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Native scroll boxes on the desktop keep room for their scrollbar instead of drawing it over the content. Phones keep the bars that fade out over the content.
 - Native range inputs stretch like other blocks and look like those of Chrome, and a page with a `width` or `max width` keeps it without automatic margins.
 - Native programs use the default design, palettes and tokens of `design.toml` and `salam.toml`.
+- A native page whose own `background`, `dir`, `title`, `theme`, `palette` or `design tokens` depends on state changes with it. They kept their first value until the whole page was drawn again.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.

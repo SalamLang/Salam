@@ -1,0 +1,380 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package inputsim
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import mem
+
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        const _UNION := 4
+        const _SIZE := 28
+    else:
+        const _UNION := 8
+        const _SIZE := 40
+    end
+
+    struct _In:
+        pub mouse: bool = false
+        pub x: int = 0
+        pub y: int = 0
+        pub data: int = 0
+        pub vk: int = 0
+        pub scan: int = 0
+        pub flags: int = 0
+    end
+
+    func _proc(library: str, name: str): void*:
+        module := LoadLibraryA(library)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _metric(index: int): int:
+        f := _proc("user32.dll", "GetSystemMetrics") as extern stdcall func (i32) i32
+        ret f(index)
+    end
+
+    func _dpi_context(context: void*): void*:
+        proc := _proc("user32.dll", "SetThreadDpiAwarenessContext")
+        if proc == null:
+            ret null
+        end
+        set := proc as extern stdcall func (void*) void*
+        ret set(context)
+    end
+
+    func _aware(): void*:
+        ret _dpi_context(-4 as i64 as void*)
+    end
+
+    func _restore(previous: void*):
+        if previous != null:
+            _old := _dpi_context(previous)
+        end
+    end
+
+    func _close(handle: void*):
+        f := _proc("kernel32.dll", "CloseHandle") as extern stdcall func (void*) i32
+        _r := f(handle)
+    end
+
+    func _integrity(process: void*): int:
+        open := _proc(
+            "advapi32.dll", "OpenProcessToken"
+        ) as extern stdcall func (void*, u32, void*) i32
+        cell := mem.AllocateZeroed(8 as u64)
+        opened := open(process, 8 as u32, cell)
+        token := (cell as usize*)[0] as void*
+        mem.Free(cell)
+        if opened == (0 as i32):
+            failed := _proc("kernel32.dll", "GetLastError") as extern stdcall func () u32
+            ret failed() == (5 as u32) ? 0x7FFFFFFF : -1
+        end
+        query := _proc(
+            "advapi32.dll", "GetTokenInformation"
+        ) as extern stdcall func (void*, i32, void*, u32, u32*) i32
+        count := _proc(
+            "advapi32.dll", "GetSidSubAuthorityCount"
+        ) as extern stdcall func (void*) u8*
+        part := _proc(
+            "advapi32.dll", "GetSidSubAuthority"
+        ) as extern stdcall func (void*, u32) u32*
+        label := mem.AllocateZeroed(128 as u64)
+        size := mem.AllocateZeroed(4 as u64) as u32*
+        mut level := -1
+        if query(token, 25 as i32, label, 128 as u32, size) != (0 as i32):
+            sid := (label as usize*)[0] as void*
+            n := count(sid)[0] as int
+            if n > 0:
+                level = part(sid, (n - 1) as u32)[0] as int
+            end
+        end
+        mem.Free(size as void*)
+        mem.Free(label)
+        _close(token)
+        ret level
+    end
+
+    func _blocked(window: void*): bool:
+        if window == null:
+            ret false
+        end
+        owner := _proc(
+            "user32.dll", "GetWindowThreadProcessId"
+        ) as extern stdcall func (void*, u32*) u32
+        cell := mem.AllocateZeroed(4 as u64) as u32*
+        _thread := owner(window, cell)
+        pid := cell[0]
+        mem.Free(cell as void*)
+        open := _proc(
+            "kernel32.dll", "OpenProcess"
+        ) as extern stdcall func (u32, i32, u32) void*
+        process := open(0x1000 as u32, 0 as i32, pid)
+        if process == null:
+            ret false
+        end
+        theirs := _integrity(process)
+        _close(process)
+        current := _proc(
+            "kernel32.dll", "GetCurrentProcess"
+        ) as extern stdcall func () void*
+        mine := _integrity(current())
+        ret mine >= 0 and theirs > mine
+    end
+
+    func _focused_blocked(): bool:
+        f := _proc(
+            "user32.dll", "GetForegroundWindow"
+        ) as extern stdcall func () void*
+        ret _blocked(f())
+    end
+
+    func _pointed_blocked(): bool:
+        at := mem.AllocateZeroed(8 as u64)
+        cursor := _proc("user32.dll", "GetCursorPos") as extern stdcall func (void*) i32
+        mut window := null as void*
+        if cursor(at) != (0 as i32):
+            under := _proc(
+                "user32.dll", "WindowFromPoint"
+            ) as extern stdcall func (i64) void*
+            window = under((at as i64*)[0])
+        end
+        mem.Free(at)
+        ret _blocked(window)
+    end
+
+    func _put(at: u8*, offset: int, value: int):
+        (((at as i64) + (offset as i64)) as i32*)[0] = value
+    end
+
+    func _send(events: Vector<_In>): int:
+        n := events.Len()
+        if n == 0:
+            ret 0
+        end
+        buffer := mem.AllocateZeroed((n * _SIZE) as u64) as u8*
+        scan_of := _proc("user32.dll", "MapVirtualKeyW") as extern stdcall func (u32, u32) u32
+        repeat n in i:
+            e := events.Get(i)
+            at := ((buffer as i64) + ((i * _SIZE) as i64)) as u8*
+            if e.mouse:
+                _put(at, _UNION, e.x)
+                _put(at, _UNION + 4, e.y)
+                _put(at, _UNION + 8, e.data)
+                _put(at, _UNION + 12, e.flags)
+            else:
+                _put(at, 0, 1)
+                mut scan := e.scan
+                if e.vk != 0:
+                    scan = scan_of(e.vk as u32, 0 as u32) as int
+                end
+                _put(at, _UNION, e.vk | (scan << 16))
+                _put(at, _UNION + 4, e.flags)
+            end
+        end
+        f := _proc("user32.dll", "SendInput") as extern stdcall func (u32, void*, i32) u32
+        sent := f(n as u32, buffer as void*, _SIZE) as int
+        mem.Free(buffer as void*)
+        ret sent
+    end
+
+    func _mouse(flags: int, data: int): _In:
+        ret _In { mouse = true, flags = flags, data = data }
+    end
+
+    func _key(vk: int, up: bool): _In:
+        extended := (vk >= 0x21 and vk <= 0x28) or vk == 0x2D or vk == 0x2E or vk == 0x5B
+        mut flags := extended ? 1 : 0
+        if up:
+            flags |= 2
+        end
+        ret _In { vk = vk, flags = flags }
+    end
+
+    func _unit(code: int, up: bool): _In:
+        ret _In { scan = code, flags = up ? 6 : 4 }
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_move(x: int, y: int): bool:
+        previous := _aware()
+        width := _metric(78)
+        height := _metric(79)
+        if x < 0 or y < 0 or x >= width or y >= height:
+            _restore(previous)
+            ret _fail("RangeError")
+        end
+        across := (((x as i64) * (65536 as i64) + ((width - 1) as i64)) / (width as i64)) as int
+        down := (((y as i64) * (65536 as i64) + ((height - 1) as i64)) / (height as i64)) as int
+        mut events := Vector {} as Vector<_In>
+        events.Push(_In {
+            mouse = true,
+            x = across,
+            y = down,
+            flags = 0xC001
+        })
+        sent := _send(events)
+        _restore(previous)
+        if sent != 1:
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_button(button: Button, down: bool, up: bool): bool:
+        previous := _aware()
+        blocked := _pointed_blocked()
+        _restore(previous)
+        if blocked:
+            ret _fail("NotAllowedError")
+        end
+        press := button == Button.Left ? 0x0002 : (button == Button.Middle ? 0x0020 : 0x0008)
+        mut events := Vector {} as Vector<_In>
+        if down:
+            events.Push(_mouse(press, 0))
+        end
+        if up:
+            events.Push(_mouse(press << 1, 0))
+        end
+        sent := _send(events)
+        if sent != events.Len():
+            if sent == 1 and down and up:
+                mut release := Vector {} as Vector<_In>
+                release.Push(_mouse(press << 1, 0))
+                _again := _send(release)
+            end
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_scroll(dx: int, dy: int): bool:
+        previous := _aware()
+        blocked := _pointed_blocked()
+        _restore(previous)
+        if blocked:
+            ret _fail("NotAllowedError")
+        end
+        mut events := Vector {} as Vector<_In>
+        if dy != 0:
+            events.Push(_mouse(0x0800, -dy * 120))
+        end
+        if dx != 0:
+            events.Push(_mouse(0x1000, dx * 120))
+        end
+        if _send(events) != events.Len():
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+
+    func _os_type(points: Vector<int>): bool:
+        if _focused_blocked():
+            ret _fail("NotAllowedError")
+        end
+        each point in points:
+            mut events := Vector {} as Vector<_In>
+            if point == 10 or point == 9:
+                vk := point == 10 ? 0x0D : 0x09
+                events.Push(_key(vk, false))
+                events.Push(_key(vk, true))
+            else point > 0xFFFF:
+                rest := point - 0x10000
+                high := 0xD800 + (rest >> 10)
+                low := 0xDC00 + (rest & 0x3FF)
+                events.Push(_unit(high, false))
+                events.Push(_unit(low, false))
+                events.Push(_unit(high, true))
+                events.Push(_unit(low, true))
+            else:
+                events.Push(_unit(point, false))
+                events.Push(_unit(point, true))
+            end
+            sent := _send(events)
+            if sent != events.Len():
+                _release(events, sent)
+                ret _fail("OperationError")
+            end
+        end
+        ret _done()
+    end
+
+    func _release(events: Vector<_In>, sent: int):
+        half := events.Len() / 2
+        mut ups := Vector {} as Vector<_In>
+        repeat half in i:
+            up := half + i
+            if sent > i and sent <= up:
+                ups.Push(events.Get(up))
+            end
+        end
+        _again := _send(ups)
+    end
+
+    func _vk(key: int): int:
+        if key < 26:
+            ret 0x41 + key
+        end
+        if key < 36:
+            ret 0x30 + key - 26
+        end
+        if key < 48:
+            ret 0x70 + key - 36
+        end
+        codes := [
+            0x20, 0x0D, 0x1B, 0x09, 0x08, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27,
+            0x28, 0xBD, 0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF, 0xC0, 0xBB
+        ]
+        ret codes[key - 48]
+    end
+
+    func _os_press(chord: _Chord): bool:
+        if _focused_blocked():
+            ret _fail("NotAllowedError")
+        end
+        mut keys := Vector {} as Vector<int>
+        if chord.ctrl: keys.Push(0x11) end
+        if chord.alt: keys.Push(0x12) end
+        if chord.shift: keys.Push(0x10) end
+        if chord.meta: keys.Push(0x5B) end
+        keys.Push(_vk(chord.key))
+        n := keys.Len()
+        mut events := Vector {} as Vector<_In>
+        repeat n in i:
+            events.Push(_key(keys.Get(i), false))
+        end
+        repeat n in i:
+            events.Push(_key(keys.Get(n - 1 - i), true))
+        end
+        sent := _send(events)
+        if sent != 2 * n:
+            mut held := sent < n ? sent : 2 * n - sent
+            mut ups := Vector {} as Vector<_In>
+            until held > 0:
+                held--
+                ups.Push(_key(keys.Get(held), true))
+            end
+            _again := _send(ups)
+            ret _fail("OperationError")
+        end
+        ret _done()
+    end
+end

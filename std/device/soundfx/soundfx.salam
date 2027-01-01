@@ -36,6 +36,7 @@ pub const max_clips := 256
 pub const max_voices := 32
 
 const _TICK := 480
+const _TAIL := 9600
 
 mut _mu := sync.NewMutex()
 mut _clips := Vector {} as Vector<audio.Clip>
@@ -44,6 +45,15 @@ mut _next := 0
 mut _volume := 1.0
 mut _open := false
 mut _paused := false
+mut _written := 0 as i64
+mut _tail := Vector {} as Vector<i16>
+mut _pending := Vector {} as Vector<i16>
+mut _ends := Vector {} as Vector<_End>
+
+struct _End:
+    pub id: int = 0
+    pub at: i64 = 0
+end
 
 struct _Voice:
     pub id: int = 0
@@ -91,7 +101,7 @@ func _add_voice(v &: _Voice, out: f32*, frames: int): bool:
     ret v.at < size or v.repeats
 end
 
-func _mix(frames: int): Vector<i16>:
+func _mix(frames: int, heard: bool): Vector<i16>:
     buf := mem.MustAllocateZeroed((frames * 8) as u64) as f32*
     defer mem.Free(buf as void*)
     mut left := Vector {} as Vector<_Voice>
@@ -99,6 +109,8 @@ func _mix(frames: int): Vector<i16>:
         mut v := v0
         if _add_voice(v, buf, frames):
             left.Push(v)
+        else heard:
+            _ends.Push(_End { id = v.id, at = _written + (frames * 2) as i64 })
         end
     end
     _voices.Free()
@@ -110,15 +122,53 @@ func _mix(frames: int): Vector<i16>:
     ret out
 end
 
+func _mixing(): bool:
+    _l := sync.Lock(_mu)
+    defer sync.Unlock(_mu)
+    ret _voices.Len() > 0 or _pending.Len() > 0
+end
+
+func _unheard(): int:
+    ret _open and not _paused ? sound.Buffered() : 0
+end
+
+func _forget_heard():
+    heard := _written - _unheard() as i64
+    until _ends.Len() > 0 and _ends[0].at <= heard:
+        _ends.RemoveAt(0)
+    end
+end
+
+func _write(piece: Vector<i16>): int:
+    took := sound.Write(piece)
+    _written += took as i64
+    repeat took in i:
+        _tail.Push(piece[i])
+    end
+    if _tail.Len() > _TAIL * 2:
+        mut short := Vector {} as Vector<i16>
+        repeat _TAIL in i:
+            short.Push(_tail[_tail.Len() - _TAIL + i])
+        end
+        _tail.Free()
+        _tail = short
+    end
+    ret took
+end
+
 func _fill(target: int): bool:
     _l := sync.Lock(_mu)
     defer sync.Unlock(_mu)
     if not _open or _paused:
         ret false
     end
+    if _pending.Len() > 0:
+        _took := _write(_pending)
+        _pending.Clear()
+    end
     until _voices.Len() > 0 and sound.Buffered() < target * 2:
-        piece := _mix(_TICK)
-        took := sound.Write(piece)
+        piece := _mix(_TICK, true)
+        took := _write(piece)
         piece.Free()
         if took < _TICK * 2:
             ret false
@@ -127,12 +177,28 @@ func _fill(target: int): bool:
     ret _voices.Len() > 0
 end
 
+func _hold():
+    keep := math.MinI(sound.Buffered(), _tail.Len())
+    _written -= keep as i64
+    _pending.Clear()
+    repeat keep in i:
+        _pending.Push(_tail[_tail.Len() - keep + i])
+    end
+    _tail.Clear()
+end
+
+func _silent():
+    _voices.Clear()
+    _pending.Clear()
+    _ends.Clear()
+end
+
 @en "Mix"
 @fa "آمیختن"
 pub func Mix(frames: int): Vector<i16>:
     _l := sync.Lock(_mu)
     defer sync.Unlock(_mu)
-    ret _mix(frames > 0 ? frames : 0)
+    ret _mix(frames > 0 ? frames : 0, false)
 end
 
 @en "Start"
@@ -145,7 +211,7 @@ pub func Start(): bool:
     sound.SetLowLatency(true)
     _open = sound.StartPlayback(rate, 2)
     sound.SetLowLatency(before)
-    if _open and _voices.Len() > 0:
+    if _open and _mixing():
         _os_wake()
     end
     ret _open
@@ -162,6 +228,7 @@ pub func Stop():
         _os_rest()
         sound.StopPlayback()
     end
+    _paused = false
 end
 
 @en "Pause"
@@ -169,6 +236,9 @@ end
 pub func Pause():
     _l := sync.Lock(_mu)
     was := _open and not _paused
+    if was:
+        _hold()
+    end
     _paused = true
     _u := sync.Unlock(_mu)
     if was:
@@ -243,7 +313,7 @@ end
 pub func Play(
     clip: int, volume: f64 = 1.0, pan: f64 = 0.0, speed: f64 = 1.0, repeats: bool = false
 ): int:
-    if clip < 0 or clip >= _clips.Len() or speed < 0.1 or speed > 10.0:
+    if clip < 0 or clip >= _clips.Len() or not (speed >= 0.1 and speed <= 10.0):
         ret 0
     end
     side := _clamp(pan, -1.0, 1.0)
@@ -288,7 +358,7 @@ end
 @fa "توقف همه"
 pub func StopAll():
     _l := sync.Lock(_mu)
-    _voices.Clear()
+    _silent()
     _u := sync.Unlock(_mu)
 end
 
@@ -297,7 +367,16 @@ end
 pub func IsPlaying(voice: int): bool:
     _l := sync.Lock(_mu)
     defer sync.Unlock(_mu)
-    ret _find(voice) >= 0
+    if _find(voice) >= 0:
+        ret true
+    end
+    _forget_heard()
+    each e in _ends:
+        if e.id == voice:
+            ret true
+        end
+    end
+    ret false
 end
 
 @en "Playing"
@@ -305,7 +384,8 @@ end
 pub func Playing(): int:
     _l := sync.Lock(_mu)
     defer sync.Unlock(_mu)
-    ret _voices.Len()
+    _forget_heard()
+    ret _voices.Len() + _ends.Len()
 end
 
 @en "SetVolume"

@@ -84,6 +84,9 @@ static BOOL audio_session_setup(void)
         AVAudioSessionCategoryOptions opts = AVAudioSessionCategoryOptionAllowBluetooth;
         if (!voice) {
             opts |= AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+            if (audio_quick && audio_play_on) {
+                opts |= AVAudioSessionCategoryOptionMixWithOthers;
+            }
         }
         ok = [s setCategory:AVAudioSessionCategoryPlayAndRecord
                        mode:(voice ? AVAudioSessionModeVoiceChat : AVAudioSessionModeDefault)

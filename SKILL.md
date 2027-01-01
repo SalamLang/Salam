@@ -3014,7 +3014,7 @@ arrives; ssr sends the answer in the page. The argument must be one direct
 call of a server func (E308) that returns a value and does not throw (E309).
 Handlers still call server funcs directly to change data, and every `load`
 fetches again after that. Calls into `dom`, `web.canvas` or `web.browser`
-belong in `on mount` or a handler, never in the render body of a component
+belong in `mount` or a handler, never in the render body of a component
 (W320): a server render has no browser. `salam check` notes W328 for
 `router = "hash"` (it rules out `ssr`).
 
@@ -3053,8 +3053,8 @@ used as `Counter: change = (v: int): sum += v end end` (or `change = fn_name`).
 A callback the parent did not pass is skipped. For news that should travel
 further, the child writes `emit("saved", value)` (Persian
 `برانگیز("ذخیره"، مقدار)`) and a use site handles it with
-`on saved = (v: T): ... end` (Persian `هنگام ذخیره = ...`); the event goes to
-the nearest handler, then to every level above up to an `on saved` line at the
+`saved = (v: T): ... end` (Persian `ذخیره = ...`); the event goes to
+the nearest handler, then to every level above up to a `saved` line at the
 top of the page block, until a handler calls `stop()` (Persian `بایست()`).
 Handlers take one typed parameter or none. Both are resolved at compile time
 and work natively and on the web; the writes in a handler mark the instance

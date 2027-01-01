@@ -1656,6 +1656,23 @@ func comp_has_param(a &: at.Ast, comp_def: int, name: str): bool:
     ret false
 end
 
+// lo_no_param_text is the error for an attribute a component does not have. A
+// function there may have been meant for an event.
+func lo_no_param_text(a &: at.Ast, comp: str, attr: at.Node): str:
+    if attr.a != 0 and at.KindOf(a, attr.a) == at.AST_LAMBDA:
+        ret co.Format2(
+            i18.Tr(
+                "E294: component '%s' has no parameter '%s', and no component sends an event of that name"
+            ),
+            co.ArgStr(comp),
+            co.ArgStr(attr.name)
+        )
+    end
+    ret co.Format2(
+        i18.Tr("component '%s' has no parameter '%s'"), co.ArgStr(comp), co.ArgStr(attr.name)
+    )
+end
+
 func lit_value_category(a &: at.Ast, nid: int): int:
     if nid == 0:
         ret 0
@@ -1867,7 +1884,7 @@ func expand_component(
         an := at.Get(a, aid)
         if an.kind == at.AST_LAYOUT_ATTR:
             if lo_bub_is_event(a, comp_def, an.name):
-                ev := lo_bub_event(an.name)
+                ev := an.name
                 mut dup_ev := false
                 repeat ev_names.Len() in ei:
                     if lp.IdentEqual(ev_names.Get(ei), ev):
@@ -1948,11 +1965,9 @@ func expand_component(
                         row_key = lo_row_key_attr(a, aid, sub_val)
                     end
                     if not own and not row:
-                        lo_err_at(ex, a, invocation, ex.cur_file, co.Format2(
-                                i18.Tr("component '%s' has no parameter '%s'"),
-                                co.ArgStr(comp_name),
-                                co.ArgStr(an.name)
-                            ))
+                        lo_err_at(
+                            ex, a, invocation, ex.cur_file, lo_no_param_text(a, comp_name, an)
+                        )
                         ex.errors++
                     else own:
                         check_component_arg_type(ex, a, comp_def, comp_name, an.name, sub_val)
@@ -2209,7 +2224,7 @@ func expand_component(
     if lo_has_hook(a, body) and not web and not g_lo_native_scopes and not g_lo_analysis:
         lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr(
-                    "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which works only in pages built with 'salam build --platform=web' or --ui=native"
+                    "E294: component '%s' has a hook ('mount', 'unmount' or 'change'), which works only in pages built with 'salam build --platform=web' or --ui=native"
                 ),
                 co.ArgStr(comp_name)
             ))
@@ -2626,7 +2641,7 @@ func lo_has_hook(a &: at.Ast, body: int): bool:
     ret false
 end
 
-// lo_hook_watch builds the lambda of an `on change a, b:` hook that reports
+// lo_hook_watch builds the lambda of a `change = (a, b): ...` hook that reports
 // its watched values: `(): salamHookSee("" + a + "\x1f" + b) end`, with the
 // names substituted for this instance.
 func lo_hook_watch(a &: at.Ast, hid: int, fr &: LoFrame): int:
@@ -2714,7 +2729,7 @@ end
 // lo_hook_keep puts the hooks of a component instance, with their bodies
 // substituted for it, beside its state in a page for a native window. The
 // name is the kind, the body is a lambda and b is the text of the values an
-// 'on change' hook watches; ln_hooks writes the calls that register them.
+// 'change' hook watches; ln_hooks writes the calls that register them.
 func lo_hook_keep(ex &: LoExpand, a &: at.Ast, body: int, fr &: LoFrame, kids &: Vector<int>):
     repeat at.ChildCount(a, body) in i:
         hid := at.Child(a, body, i)
@@ -3170,7 +3185,7 @@ func expand_item(
     if item.kind == at.AST_LAYOUT_HOOK:
         if not fr.present or fr.page:
             lo_err_at(ex, a, iid, ex.cur_file, i18.Tr(
-                    "E294: a hook ('on mount:', 'on unmount:', 'on change ...:') belongs to a component; write it directly in a component's body"
+                    "E294: a hook ('mount' or 'unmount') belongs to a component; write it directly in a component's body"
                 ))
             ex.errors++
         end
@@ -3195,11 +3210,15 @@ func expand_item(
             end
             path := sm.ResolveImport(dir, spec)
             mut l := find_loaded(ex, path)
-            if l < 0:
+            late := l < 0
+            if late:
                 l = load_include(ex, a, path)
             end
             if l >= 0 and ex.loaded_prog.Get(l) != 0:
                 lprog := ex.loaded_prog.Get(l)
+                if late:
+                    lo_bub_sent(a, lprog, g_lo_bub_sent)
+                end
                 lb := find_layout_block(a, lprog)
                 if lb != 0:
                     mut none := LoFrame {}
@@ -3227,16 +3246,11 @@ func expand_item(
             ret
         end
 
+        if lo_bub_is_page_attr(iid):
+            ret
+        end
         if lo_bub_is_handler(item.name):
-            if not lo_bub_is_page_attr(iid):
-                lo_err_at(ex, a, iid, ex.cur_file, co.Format1(
-                        i18.Tr(
-                            "'%s' handles an event that a component sends; write it where the component is used, or at the top of the page block"
-                        ),
-                        co.ArgStr(item.name)
-                    ))
-                ex.errors++
-            end
+            lo_bub_old_name(ex, a, iid, ex.cur_file)
             ret
         end
         attr := at.Clone(a, iid)

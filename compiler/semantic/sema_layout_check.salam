@@ -1644,6 +1644,13 @@ func lay_check_play(s &: Sema, a &: at.Ast, aid: int, decls &: Vector<str>):
 end
 
 func lay_report_unknown_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: str, key: str):
+    hook := tok.HookEvent(name)
+    if str.Equals(hook, "mount") or str.Equals(hook, "unmount"):
+        serr(s, 294, span_of(a, aid), i18.Tr(
+                "a component hook ('mount', 'unmount' or 'change') goes directly in the component's body, not inside an element, 'if' or 'each'"
+            ))
+        ret
+    end
     mut cands := lay_attr_names_for(ei)
     mut hint := lay_suggest_from(key, cands)
     cands.Free()
@@ -1884,18 +1891,8 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
         if lay_null_attr(s, a, aid, ei, name):
             continue
         end
-        if not lay_is_handler(name) and not StyleAttrIsEvent(a, aid):
+        if not StyleAttrIsEvent(a, aid):
             lay_bare_value_walk(s, a, at.Get(a, aid).a)
-        end
-        if lay_is_handler(name) and str.Len(
-            str.Trim(
-                str.Substr(
-                    name, lay_handler_prefix_len(name), str.Len(name) - lay_handler_prefix_len(name)
-                )
-            )
-        ) == 0:
-            serr(s, 18, span_of(a, aid), i18.Tr("event handler name is missing the event"))
-            continue
         end
         sa := ResolveStyleAttr(name)
         if sa.ok and not StyleAttrIsEvent(a, aid) and not StyleAttrIsIntrinsicSize(
@@ -2263,28 +2260,6 @@ func lay_is_component(ck: LayCheck, name: str): bool:
         end
     end
     ret false
-end
-
-func lay_handler_prefix_len(name: str): int:
-    if str.StartsWith(name, "on ") and str.Len(name) > 3:
-        ret 3
-    end
-    fa := "هنگام"
-    n := str.Len(fa)
-    if str.StartsWith(name, fa) and str.Len(name) > n + 1:
-        if byte_at(name, n) == 32:
-            ret n + 1
-        end
-        if str.Len(name) > n + 3 and byte_at(name, n) == 226 and byte_at(name, n + 1) == 128 and
-            byte_at(name, n + 2) == 140:
-            ret n + 3
-        end
-    end
-    ret 0
-end
-
-func lay_is_handler(name: str): bool:
-    ret lay_handler_prefix_len(name) > 0
 end
 
 func lay_state_name(name: str): bool:
@@ -2726,21 +2701,8 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
                 pdecls.Free()
                 continue
             end
-            if not lay_is_handler(name) and not StyleAttrIsEvent(a, cid) and str.Len(name) > 0:
+            if not StyleAttrIsEvent(a, cid) and str.Len(name) > 0:
                 lay_bare_value_walk(s, a, at.Get(a, cid).a)
-            end
-            if lay_is_handler(name):
-                if str.Len(
-                    str.Trim(
-                        str.Substr(
-                            name,
-                            lay_handler_prefix_len(name),
-                            str.Len(name) - lay_handler_prefix_len(name)
-                        )
-                    )
-                ) == 0:
-                    serr(s, 18, span_of(a, cid), i18.Tr("event handler name is missing the event"))
-                end
             end
             continue
         end
@@ -2998,30 +2960,6 @@ func lay_comp_check_items(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
                 lay_report_unknown(s, a, cid, cn.name)
             end
         end
-        repeat at.ChildCount(a, cid) in j:
-            aid := at.Child(a, cid, j)
-            if at.KindOf(a, aid) == at.AST_LAYOUT_ATTR:
-                aname := at.Get(a, aid).name
-                if lay_is_handler(aname):
-                    if str.Len(
-                        str.Trim(
-                            str.Substr(
-                                aname,
-                                lay_handler_prefix_len(aname),
-                                str.Len(aname) - lay_handler_prefix_len(aname)
-                            )
-                        )
-                    ) == 0:
-                        serr(
-                            s,
-                            18,
-                            span_of(a, aid),
-                            i18.Tr("event handler name is missing the event")
-                        )
-                    end
-                end
-            end
-        end
         lay_comp_check_items(s, a, cid, ck)
     end
 end
@@ -3088,7 +3026,7 @@ func lay_loose_attrs(a &: at.Ast, nid: int, settings: bool, out &: Vector<int>):
         else c.kind == at.AST_EACH:
             lay_loose_attrs(a, c.b, settings, out)
         else c.kind == at.AST_LAYOUT_ATTR and str.Len(c.name) > 0 and not c.synthetic:
-            if lay_is_handler(c.name) or str.Equals(c.name, "include") or str.Equals(
+            if str.Equals(c.name, "include") or str.Equals(
                 lay_attr_key(c.name), "include"
             ):
                 continue
@@ -3217,7 +3155,7 @@ func lay_check_body_attrs(s &: Sema, a &: at.Ast, el: int, ei: int):
         end
         written := at.Get(a, aid).name
         if str.Len(written) == 0 or lay_body_lowered_attr(written) or lay_is_play(written) or
-            lay_is_handler(written) or StyleAttrIsEvent(a, aid):
+            StyleAttrIsEvent(a, aid):
             continue
         end
         if str.Equals(g_lay_elems.Get(ei).key, "link") and (str.Equals(written, "to") or str.Equals(
@@ -3345,8 +3283,7 @@ func lay_hook_returns(a &: at.Ast, nid: int): bool:
     ret false
 end
 
-// lay_check_hook checks an `on mount:`, `on unmount:` or `on change ...:`
-// hook: it is written directly in the component's body, only `change` names
+// lay_check_hook checks a `mount`, `unmount` or `change` hook: it is written directly in the component's body, only `change` names
 // values, and an unmount hook returns no cleanup.
 func lay_check_hook(s &: Sema, a &: at.Ast, nid: int, top: bool):
     saved_file := sema_use_decl_file(s, a, nid)
@@ -3363,7 +3300,7 @@ func lay_check_hook_in(s &: Sema, a &: at.Ast, nid: int, top: bool):
             294,
             sp,
             i18.Tr(
-                "a component hook ('on mount:', 'on unmount:', 'on change ...:') goes directly in the component's body, not inside an element, 'if' or 'each'"
+                "a component hook ('mount', 'unmount' or 'change') goes directly in the component's body, not inside an element, 'if' or 'each'"
             )
         )
         ret
@@ -3374,7 +3311,7 @@ func lay_check_hook_in(s &: Sema, a &: at.Ast, nid: int, top: bool):
                 s,
                 294,
                 sp,
-                i18.Tr("'on change' needs the values it watches, as in 'on change query, page:'")
+                i18.Tr("'change' needs the values it watches, as in 'change = (query, page): ... end'")
             )
         end
     else n.list.Len() > 0:
@@ -3382,7 +3319,7 @@ func lay_check_hook_in(s &: Sema, a &: at.Ast, nid: int, top: bool):
             s,
             294,
             sp,
-            i18.Tr("only 'on change' names values; write 'on mount:' or 'on unmount:' alone")
+            i18.Tr("only 'change' names values; write 'mount = (): ... end' or 'unmount = (): ... end'")
         )
     end
     if str.Equals(n.name, "unmount") and n.a != 0 and lay_hook_returns(a, at.Get(a, n.a).a):
@@ -3391,7 +3328,7 @@ func lay_check_hook_in(s &: Sema, a &: at.Ast, nid: int, top: bool):
             294,
             sp,
             i18.Tr(
-                "an 'on unmount' hook cannot return a cleanup; stop the work in the hook itself"
+                "an 'unmount' hook cannot return a cleanup; stop the work in the hook itself"
             )
         )
     end

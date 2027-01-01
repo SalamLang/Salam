@@ -51,7 +51,8 @@ goes through three steps whenever the old form can still be recognised:
 1. The release that adds the replacement keeps the old form and prints a
    warning that names the replacement.
 2. The next minor release can turn the warning into an error. The error says
-   what to write instead.
+   what to write instead. The same release limits the experimental package `js` to
+files that import an npm package.
 3. After that the old form may be removed from the compiler entirely.
 
 Not everything can follow all three steps. A change that cannot keep the old

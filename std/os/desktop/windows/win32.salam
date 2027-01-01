@@ -1,0 +1,398 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package windows
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import mem
+    import str
+    import time
+
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func WideCharToMultiByte(
+            page: u32,
+            flags: u32,
+            text: void*,
+            n: i32,
+            out: void*,
+            size: i32,
+            def: void*,
+            used: void*
+        ): i32
+    end
+
+    func _proc(library: str, name: str): void*:
+        module := LoadLibraryA(library)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _user(name: str): void*:
+        ret _proc("user32.dll", name)
+    end
+
+    func _kernel(name: str): void*:
+        ret _proc("kernel32.dll", name)
+    end
+
+    func _metric(index: int): int:
+        f := _user("GetSystemMetrics") as extern stdcall func (i32) i32
+        ret f(index)
+    end
+
+    func _dpi_context(context: void*): void*:
+        proc := _user("SetThreadDpiAwarenessContext")
+        if proc == null:
+            ret null
+        end
+        set := proc as extern stdcall func (void*) void*
+        ret set(context)
+    end
+
+    func _aware(): void*:
+        ret _dpi_context(-4 as i64 as void*)
+    end
+
+    func _restore_dpi(previous: void*):
+        if previous != null:
+            _old := _dpi_context(previous)
+        end
+    end
+
+    func _test(name: str, window: void*): bool:
+        f := _user(name) as extern stdcall func (void*) i32
+        ret f(window) != (0 as i32)
+    end
+
+    func _wide_text(data: void*, count: int): str:
+        if count <= 0:
+            ret str.Clone("")
+        end
+        size := WideCharToMultiByte(
+            65001 as u32, 0 as u32, data, count, null, 0 as i32, null, null
+        )
+        buffer := mem.AllocateZeroed((size + 1) as u64)
+        _w := WideCharToMultiByte(65001 as u32, 0 as u32, data, count, buffer, size, null, null)
+        out := str.Clone(buffer as str)
+        mem.Free(buffer)
+        ret out
+    end
+
+    func _title(window: void*): str:
+        length := _user("GetWindowTextLengthW") as extern stdcall func (void*) i32
+        read := _user("GetWindowTextW") as extern stdcall func (void*, void*, i32) i32
+        n := length(window)
+        if n <= 0:
+            ret str.Clone("")
+        end
+        buffer := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        got := read(window, buffer, n + 1)
+        out := _wide_text(buffer, got)
+        mem.Free(buffer)
+        ret out
+    end
+
+    func _pid(window: void*): int:
+        f := _user("GetWindowThreadProcessId") as extern stdcall func (void*, u32*) u32
+        cell := mem.AllocateZeroed(4 as u64) as u32*
+        _thread := f(window, cell)
+        out := cell[0] as int
+        mem.Free(cell as void*)
+        ret out
+    end
+
+    func _process_name(pid: int): str:
+        open := _kernel("OpenProcess") as extern stdcall func (u32, i32, u32) void*
+        process := open(
+            0x1000 as u32, 0 as i32, pid as u32
+        )
+        if process == null:
+            ret str.Clone("")
+        end
+        query := _kernel(
+            "QueryFullProcessImageNameW"
+        ) as extern stdcall func (void*, u32, void*, u32*) i32
+        buffer := mem.AllocateZeroed(2048 as u64)
+        size := mem.AllocateZeroed(4 as u64) as u32*
+        size[0] = 1024 as u32
+        mut out := ""
+        if query(process, 0 as u32, buffer, size) != (0 as i32):
+            units := buffer as u16*
+            n := size[0] as int
+            mut start := 0
+            repeat n in i:
+                if units[i] == (92 as u16):
+                    start = i + 1
+                end
+            end
+            out = _wide_text(((buffer as i64) + ((start * 2) as i64)) as void*, n - start)
+        else:
+            out = str.Clone("")
+        end
+        mem.Free(size as void*)
+        mem.Free(buffer)
+        close := _kernel("CloseHandle") as extern stdcall func (void*) i32
+        _r := close(process)
+        ret out
+    end
+
+    func _dwm(window: void*, attribute: int, out: void*, size: int): bool:
+        proc := _proc("dwmapi.dll", "DwmGetWindowAttribute")
+        if proc == null:
+            ret false
+        end
+        f := proc as extern stdcall func (void*, u32, void*, u32) i32
+        ret f(window, attribute as u32, out, size as u32) == (0 as i32)
+    end
+
+    func _cloaked(window: void*): bool:
+        cell := mem.AllocateZeroed(4 as u64) as u32*
+        out := _dwm(window, 14, cell as void*, 4) and cell[0] != (0 as u32)
+        mem.Free(cell as void*)
+        ret out
+    end
+
+    func _window_rect(window: void*, rect: i32*): bool:
+        f := _user("GetWindowRect") as extern stdcall func (void*, void*) i32
+        ret f(window, rect as void*) != (0 as i32)
+    end
+
+    func _frame_rect(window: void*, rect: i32*): bool:
+        if _dwm(window, 9, rect as void*, 16) and rect[2] > rect[0]:
+            ret true
+        end
+        ret _window_rect(window, rect)
+    end
+
+    func _bounds(window: void*): Bounds:
+        mut out := Bounds {}
+        rect := mem.AllocateZeroed(16 as u64) as i32*
+        if not _test("IsIconic", window) and _frame_rect(window, rect):
+            out = Bounds {
+                x = rect[0] - _metric(76),
+                y = rect[1] - _metric(77),
+                width = rect[2] - rect[0],
+                height = rect[3] - rect[1]
+            }
+        end
+        mem.Free(rect as void*)
+        ret out
+    end
+
+    func _listed(window: void*): bool:
+        if not _test("IsWindowVisible", window) or _cloaked(window):
+            ret false
+        end
+        length := _user("GetWindowTextLengthW") as extern stdcall func (void*) i32
+        if length(window) <= 0:
+            ret false
+        end
+        long_of := _user("GetWindowLongW") as extern stdcall func (void*, i32) i32
+        style := long_of(window, -20 as i32)
+        if (style & 0x40000) != 0:
+            ret true
+        end
+        owner := _user(
+            "GetWindow"
+        ) as extern stdcall func (void*, u32) void*
+        ret (style & 0x80) == 0 and
+            owner(
+                window, 4 as u32
+            ) == null
+    end
+
+    func _describe(window: void*): Window:
+        pid := _pid(window)
+        minimized := _test("IsIconic", window)
+        ret Window {
+            id = window as i64,
+            title = _title(window),
+            process = _process_name(pid),
+            pid = pid,
+            bounds = _bounds(window),
+            visible = _test("IsWindowVisible", window) and not minimized and not _cloaked(window),
+            minimized = minimized
+        }
+    end
+
+    func _handle(id: i64): void*:
+        window := id as void*
+        if id == (0 as i64) or not _test("IsWindow", window):
+            _error = "NotFoundError"
+            ret null
+        end
+        ret window
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_list(): Vector<Window>:
+        mut out := Vector {} as Vector<Window>
+        next := _user(
+            "FindWindowExW"
+        ) as extern stdcall func (void*, void*, void*, void*) void*
+        previous := _aware()
+        mut window := next(null, null, null, null)
+        until window != null:
+            if _listed(window):
+                out.Push(_describe(window))
+            end
+            window = next(null, window, null, null)
+        end
+        _restore_dpi(previous)
+        _error = ""
+        ret out
+    end
+
+    func _foreground(): void*:
+        f := _user("GetForegroundWindow") as extern stdcall func () void*
+        ret f()
+    end
+
+    func _os_active(): Window:
+        window := _foreground()
+        if window == null:
+            _error = "NotFoundError"
+            ret Window {}
+        end
+        previous := _aware()
+        out := _describe(window)
+        _restore_dpi(previous)
+        _error = ""
+        ret out
+    end
+
+    func _show(window: void*, command: int): bool:
+        f := _user("ShowWindowAsync") as extern stdcall func (void*, i32) i32
+        ret f(window, command) != (0 as i32)
+    end
+
+    func _os_focus(id: i64): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        if _test("IsIconic", window):
+            _shown := _show(window, 9)
+        end
+        front := _user("SetForegroundWindow") as extern stdcall func (void*) i32
+        _asked := front(window)
+        repeat _SETTLE_STEPS:
+            if _foreground() == window:
+                ret _done()
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret _fail("NotAllowedError")
+    end
+
+    func _os_minimize(id: i64): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        _asked := _show(window, 6)
+        repeat _SETTLE_STEPS:
+            if _test("IsIconic", window):
+                ret _done()
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret _fail("OperationError")
+    end
+
+    func _os_maximize(id: i64): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        _asked := _show(window, 3)
+        repeat _SETTLE_STEPS:
+            if _test("IsZoomed", window) and not _test("IsIconic", window):
+                ret _done()
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret _fail("OperationError")
+    end
+
+    func _os_restore(id: i64): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        minimized := _test("IsIconic", window)
+        if not minimized and not _test("IsZoomed", window):
+            ret _done()
+        end
+        _asked := _show(window, 9)
+        repeat _SETTLE_STEPS:
+            if not _test("IsIconic", window) and (minimized or not _test("IsZoomed", window)):
+                ret _done()
+            end
+            time.Sleep(_STEP_MS)
+        end
+        ret _fail("OperationError")
+    end
+
+    func _os_move(id: i64, x: int, y: int, width: int, height: int): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        if _test("IsIconic", window) or _test("IsZoomed", window):
+            if not _os_restore(id):
+                ret false
+            end
+            if _test("IsZoomed", window) and not _os_restore(id):
+                ret false
+            end
+        end
+        previous := _aware()
+        outer := mem.AllocateZeroed(16 as u64) as i32*
+        inner := mem.AllocateZeroed(16 as u64) as i32*
+        mut left := x + _metric(76)
+        mut top := y + _metric(77)
+        mut wide := width
+        mut high := height
+        if _window_rect(window, outer) and _frame_rect(window, inner):
+            left -= inner[0] - outer[0]
+            top -= inner[1] - outer[1]
+            wide += (outer[2] - outer[0]) - (inner[2] - inner[0])
+            high += (outer[3] - outer[1]) - (inner[3] - inner[1])
+        end
+        mem.Free(inner as void*)
+        mem.Free(outer as void*)
+        place := _user(
+            "SetWindowPos"
+        ) as extern stdcall func (void*, void*, i32, i32, i32, i32, u32) i32
+        placed := place(window, null, left, top, wide, high, 0x4014 as u32) != (0 as i32)
+        _restore_dpi(previous)
+        ret placed ? _done() : _fail("NotAllowedError")
+    end
+
+    func _os_close(id: i64): bool:
+        window := _handle(id)
+        if window == null:
+            ret false
+        end
+        post := _user("PostMessageW") as extern stdcall func (void*, u32, usize, usize) i32
+        if post(window, 0x10 as u32, 0 as usize, 0 as usize) == (0 as i32):
+            ret _fail("NotAllowedError")
+        end
+        ret _done()
+    end
+end

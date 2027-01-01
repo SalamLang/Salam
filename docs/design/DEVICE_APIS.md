@@ -127,10 +127,10 @@ compiler/mobile/host/ios/feature_<name>.m
 
 ## Web
 
-- Write `web.salam` in Salam with `std/dom` (`dom.Global`, `dom.GetProp`,
-  `dom.Call...`, `dom.OnWindowE`, `dom.OnEvent`), so the web backend needs no
-  compiler change.
-- Only when `std/dom` cannot express it (for example a promise), add
+- Write `web.salam` in Salam with the internal package `os.internal.jsi`
+  (`jsi.Global`, `jsi.GetProp`, `jsi.Call...`, `jsi.OnWindowE`, `jsi.OnEvent`),
+  so the web backend needs no compiler change.
+- Only when `jsi` cannot express it (for example a promise), add
   `salam_web_<name>_*` functions to `compiler/driver/driver_js_browser.salam`
   and their names to the extern list in `compiler/jsgen/jsgen.salam`. That
   needs a compiler build to test, so keep such additions small and few.

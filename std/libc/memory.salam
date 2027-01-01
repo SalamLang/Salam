@@ -14,8 +14,12 @@
 package libc
 
 const HDR := 16
+const CLASSES := 96
 const BIG_CLASS := 127
 const ARENA := 4194304
+const SPAN := 65536
+const SPAN_MID := 255
+const MID_CHUNK := 262144
 const SMALL_MAX := 1024
 const CLASS_MAX := 262144
 const COPY_BULK := 512
@@ -58,23 +62,77 @@ func _class_size(c: int): i64:
     ret (base >> 1) + (base >> 3) * (((rel % 4) + 1) as i64)
 end
 
-func _carve(need: i64): i64:
-    mut cur := _get(ST_HEAP_CUR)
-    if cur == 0 or cur + need > _get(ST_HEAP_END):
-        mut size := ARENA as i64
-        until size < need:
-            size <<= 1
-        end
-        m := _map(size)
-        if m == 0:
-            ret 0
-        end
-        cur = m
-        _set(ST_HEAP_END, m + size)
+func _arena(): i64:
+    next := _get(ST_HEAP_END) - (ARENA as i64) * 2
+    if next > 0:
+        near := _sys6(SYS_MMAP, next, ARENA, 3, 34, -1, 0)
+        if not _fail(near) and (near & (ARENA as i64 - 1)) == 0: ret near end
+        if not _fail(near): _sys(SYS_MUNMAP, near, ARENA, 0) end
     end
-    _set(ST_HEAP_CUR, cur + need)
+    got := _map((ARENA as i64) * 2)
+    if got == 0: ret 0 end
+    base := (got + ARENA - 1) & -(ARENA as i64)
+    if base > got: _sys(SYS_MUNMAP, got, base - got, 0) end
+    rest := got + ARENA - base
+    if rest > 0: _sys(SYS_MUNMAP, base + ARENA, rest, 0) end
+    ret base
+end
+
+func _spans(len: i64, kind: int): i64:
+    mut cur := _get(ST_HEAP_CUR)
+    if cur == 0 or cur + len > _get(ST_HEAP_END):
+        cur = _arena()
+        if cur == 0: ret 0 end
+        _set(ST_HEAP_END, cur + ARENA)
+    end
+    kinds := (cur & -(ARENA as i64)) as u8*
+    first := (cur & (ARENA as i64 - 1)) / SPAN
+    repeat len / SPAN in i: kinds[first + i] = kind as u8 end
+    _set(ST_HEAP_CUR, cur + len)
+    ret first == 0 ? cur + 64 : cur
+end
+
+func _carve_small(c: int): i64:
+    run := _st + ST_RUNS + c * 8
+    size := _class_size(c)
+    mut at := _peek(run)
+    if (at & 4095) == 16: at += 16 end
+    off := at & (SPAN - 1)
+    if off == 0 or off + size > SPAN:
+        at = _spans(SPAN, c)
+        if at == 0: ret 0 end
+    end
+    _poke(run, at + size)
+    ret at
+end
+
+func _carve_mid(need: i64): i64:
+    mut cur := _get(ST_MID_CUR)
+    if (cur & 4095) == 0: cur += 16 end
+    if cur + need > _get(ST_MID_END):
+        least := (need + 80 + SPAN - 1) & -(SPAN as i64)
+        mut len := least < MID_CHUNK ? MID_CHUNK : least
+        cur = _spans(len, SPAN_MID)
+        if cur == 0 and len > least:
+            len = least
+            cur = _spans(len, SPAN_MID)
+        end
+        if cur == 0: ret 0 end
+        _set(ST_MID_END, (cur & -(SPAN as i64)) + len)
+        if (cur & 4095) == 0: cur += 16 end
+    end
+    _set(ST_MID_CUR, cur + need)
     ret cur
 end
+
+func _class_at(p: i64): i64:
+    if (p & 4095) == 16: ret BIG_CLASS end
+    kinds := (p & -(ARENA as i64)) as u8*
+    kind := kinds[(p & (ARENA as i64 - 1)) >> 16] as i64
+    ret kind == SPAN_MID ? _peek(p - 8) : kind
+end
+
+func _room_at(p: i64, c: i64): i64: ret c < 64 ? (c + 1) * 16 : _peek(p - HDR) end
 
 func _take_spare(total: i64): i64:
     m := _get(ST_BIG_SPARE)
@@ -124,44 +182,46 @@ noinline func _unmap_big(p: i64):
     _sys(SYS_MUNMAP, m, len, 0)
 end
 
+noinline func _own_pages(n: i64): i64:
+    total := (n + HDR + PAGE - 1) & -(PAGE as i64)
+    spare := _take_spare(total)
+    if spare != 0:
+        ret spare
+    end
+    mut m := _map(total)
+    if m == 0 and _drop_spare() != 0:
+        m = _map(total)
+    end
+    if m == 0:
+        _errno(ENOMEM)
+        ret 0
+    end
+    _poke(m, total - HDR)
+    _poke(m + 8, BIG_CLASS)
+    ret m + HDR
+end
+
 noinline func _alloc_u(n: i64): i64:
     _set(ST_FRESH, 1)
     if n < 0 or n > (1 as i64) << 47:
         _errno(ENOMEM)
         ret 0
     end
-    if n > CLASS_MAX:
-        total := (n + HDR + PAGE - 1) & -(PAGE as i64)
-        spare := _take_spare(total)
-        if spare != 0:
-            ret spare
-        end
-        mut m := _map(total)
-        if m == 0 and _drop_spare() != 0:
-            m = _map(total)
-        end
-        if m == 0:
-            _errno(ENOMEM)
-            ret 0
-        end
-        _poke(m, total - HDR)
-        _poke(m + 8, BIG_CLASS)
-        ret m + HDR
-    end
+    if n > CLASS_MAX: ret _own_pages(n) end
     c := _class_of(n)
-    bin := _st + ST_BINS + c * 8
-    head := _peek(bin)
+    head := _bins[c]
     if head != 0:
-        _poke(bin, _peek(head))
+        _bins[c] = _peek(head)
         _set(ST_FRESH, 0)
         ret head
     end
-    size := _class_size(c)
-    blk := _carve(size + HDR)
-    if blk == 0:
-        _errno(ENOMEM)
-        ret 0
+    if c < 64:
+        small := _carve_small(c)
+        ret small != 0 ? small : _own_pages(n)
     end
+    size := _class_size(c)
+    blk := _carve_mid(size + HDR)
+    if blk == 0: ret _own_pages(n) end
     _poke(blk, size)
     _poke(blk + 8, c as i64)
     ret blk + HDR
@@ -174,24 +234,98 @@ noinline func _alloc_locked(n: i64): i64:
     ret p
 end
 
-func _alloc(n: i64): i64:
-    st := _st
-    if _peek(st + ST_THREADED) != 0:
+noinline func _alloc_more(n: i64): i64:
+    if _threaded:
         ret _alloc_locked(n)
     end
     from := (n - 1) as u64
     if from < SMALL_MAX as u64:
-        bin := st + ST_BINS + ((from >> 4) << 3) as i64
-        head := _peek(bin)
-        if head != 0:
-            _poke(bin, _peek(head))
-            ret head
+        run := _st + ST_RUNS + ((from >> 4) << 3) as i64
+        at := _peek(run)
+        size := ((from >> 4) as i64 + 1) * 16
+        off := at & (SPAN - 1)
+        if off != 0 and off + size <= SPAN and (at & 4095) != 16:
+            _poke(run, at + size)
+            ret at
         end
     end
     ret _alloc_u(n)
 end
 
-noinline func _release_locked(p: i64):
+func _alloc(n: i64): i64:
+    from := (n - 1) as u64
+    if not _threaded and from < SMALL_MAX as u64:
+        c := (from >> 4) as i64
+        head := _bins[c]
+        if head != 0:
+            _bins[c] = _peek(head)
+            ret head
+        end
+    end
+    ret _alloc_more(n)
+end
+
+func _wipe(p: i64, n: i64):
+    if (n & 16) != 0:
+        _poke(p + n - 16, 0)
+        _poke(p + n - 8, 0)
+    end
+    stop := p + (n & -32)
+    mut at := p
+    until at != stop:
+        _poke(at, 0)
+        _poke(at + 8, 0)
+        _poke(at + 16, 0)
+        _poke(at + 24, 0)
+        at += 32
+    end
+end
+
+noinline func _zeroed_more(n: i64): i64:
+    threaded := _threaded
+    if threaded:
+        _mlock(_st + ST_HEAP_LOCK)
+    end
+    p := _alloc_u(n)
+    fresh := _get(ST_FRESH) != 0
+    if threaded:
+        _munlock(_st + ST_HEAP_LOCK)
+    end
+    if p != 0 and not fresh:
+        _fill(p, 0, n)
+    end
+    ret p
+end
+
+func _zeroed(n: i64): i64:
+    from := (n - 1) as u64
+    if not _threaded and from < SMALL_MAX as u64:
+        c := (from >> 4) as i64
+        head := _bins[c]
+        if head != 0:
+            _bins[c] = _peek(head)
+            _wipe(head, (c + 1) * 16)
+            ret head
+        end
+    end
+    ret _zeroed_more(n)
+end
+
+func _release_u(p: i64):
+    c := _class_at(p)
+    if c == BIG_CLASS:
+        _unmap_big(p)
+        ret
+    end
+    _poke(p, _bins[c])
+    _bins[c] = p
+end
+
+noinline func _release_more(p: i64):
+    if not _threaded:
+        _release_u(p)
+        ret
+    end
     _mlock(_st + ST_HEAP_LOCK)
     _release_u(p)
     _munlock(_st + ST_HEAP_LOCK)
@@ -201,42 +335,25 @@ func _release(p: i64):
     if p == 0:
         ret
     end
-    st := _st
-    if _peek(st + ST_THREADED) != 0:
-        _release_locked(p)
-        ret
+    if not _threaded and (p & 4095) != 16:
+        kinds := (p & -(ARENA as i64)) as u8*
+        kind := kinds[(p & (ARENA as i64 - 1)) >> 16] as i64
+        if kind != SPAN_MID:
+            _poke(p, _bins[kind])
+            _bins[kind] = p
+            ret
+        end
     end
-    c := _peek(p - 8)
-    if c == BIG_CLASS:
-        _unmap_big(p)
-        ret
-    end
-    bin := st + ST_BINS + c * 8
-    _poke(p, _peek(bin))
-    _poke(bin, p)
-end
-
-func _release_u(p: i64):
-    if p == 0:
-        ret
-    end
-    c := _peek(p - 8)
-    if c == BIG_CLASS:
-        _unmap_big(p)
-        ret
-    end
-    bin := _st + ST_BINS + c * 8
-    _poke(p, _peek(bin))
-    _poke(bin, p)
+    _release_more(p)
 end
 
 func _trim_u(): i64:
     mut freed := _drop_spare()
     mut c := 0
-    until c < BIG_CLASS:
+    until c < CLASSES:
         size := _class_size(c)
         if size >= (PAGE * 2) as i64:
-            mut p := _peek(_st + ST_BINS + c * 8)
+            mut p := _bins[c]
             until p != 0:
                 lo := (p + 8 + PAGE - 1) & -(PAGE as i64)
                 hi := (p + size) & -(PAGE as i64)
@@ -506,20 +623,7 @@ export:
             _errno(ENOMEM)
             ret null
         end
-        n := (count * size) as i64
-        threaded := _get(ST_THREADED) != 0
-        if threaded:
-            _mlock(_st + ST_HEAP_LOCK)
-        end
-        p := _alloc_u(n)
-        fresh := _get(ST_FRESH) != 0
-        if threaded:
-            _munlock(_st + ST_HEAP_LOCK)
-        end
-        if p != 0 and not fresh:
-            _fill(p, 0, n)
-        end
-        ret p as void*
+        ret _zeroed((count * size) as i64) as void*
     end
 
     func realloc(old: void*, n: u64): void*:
@@ -527,15 +631,16 @@ export:
         if o == 0:
             ret _alloc(n as i64) as void*
         end
-        have := _peek(o - HDR)
+        c := _class_at(o)
+        have := _room_at(o, c)
         if (n as i64) <= have and
-            (_peek(o - 8) == BIG_CLASS or (n as i64) * 2 > have or have <= 16):
+            (c == BIG_CLASS or (n as i64) * 2 > have or have <= 16):
             ret old
         end
         want := n as i64
-        if _peek(o - 8) == BIG_CLASS and want > CLASS_MAX and want <= (1 as i64) << 47:
+        if c == BIG_CLASS and want > CLASS_MAX and want <= (1 as i64) << 47:
             total := (want + HDR + PAGE - 1) & -(PAGE as i64)
-            threaded := _get(ST_THREADED) != 0
+            threaded := _threaded
             if threaded:
                 _mlock(_st + ST_HEAP_LOCK)
             end
@@ -564,7 +669,7 @@ export:
     end
 
     func malloc_trim(_pad: u64): int:
-        if _get(ST_THREADED) == 0:
+        if not _threaded:
             ret _trim_u() > 0 ? 1 : 0
         end
         _mlock(_st + ST_HEAP_LOCK)
@@ -577,7 +682,7 @@ export:
         if p == null:
             ret 0
         end
-        ret _peek((p as i64) - HDR) as u64
+        ret _room_at(p as i64, _class_at(p as i64)) as u64
     end
 
     func memcpy(dst: void*, src: void*, n: u64): void*:

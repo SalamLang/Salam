@@ -631,12 +631,50 @@ func _w128_div_small(lo: u64, hi: u64, d: u64, ql &: u64, qh &: u64, r &: u64):
     r = c0 % d
 end
 
+func _hash_word(w: u64): u64:
+    ret (w & 255) * 14218562807570617051 +
+        ((w >> 8) & 255) * 15895002104753931833 +
+        ((w >> 16) & 255) * 913917546033277539 +
+        ((w >> 24) & 255) * 11527715348014283921 +
+        ((w >> 32) & 255) * 624165263380053675 +
+        ((w >> 40) & 255) * 956575116354345 +
+        ((w >> 48) & 255) * 1099511628211 +
+        (w >> 56)
+end
+
+func _hash_len(marks: u64): u64:
+    low := marks & (~marks + 1)
+    ret ((low >> 7) * 0x0001020304050607) >> 56
+end
+
+func _hash_pow(n: u64): u64:
+    a := (n & 1) != 0 ? 1099511628211 as u64 : 1 as u64
+    b := (n & 2) != 0 ? 956575116354345 as u64 : 1 as u64
+    c := (n & 4) != 0 ? 11527715348014283921 as u64 : 1 as u64
+    ret a * b * c
+end
+
 export:
     func salam_str_hash(s: str): u64:
         bp := (s as void*) as i8*
         mut h := 14695981039346656037 as u64
         if bp == null: ret h end
         mut j := 0
+        if not SALAM_ASAN and not defined(SALAM_JS) and (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+            mut a := (s as void*) as u64
+            until (a & 4095) <= 4088:
+                w := (a as u64*)[0]
+                marks := (w - 0x0101010101010101) & ~w & (0x8080808080808080 as u64)
+                if marks != 0:
+                    n := _hash_len(marks)
+                    if n == 0: ret h end
+                    ret h * _hash_pow(n) + _hash_word(w << ((8 - n) * 8))
+                end
+                h = h * 2232315406967589409 + _hash_word(w)
+                a += 8
+            end
+            j = (a - ((s as void*) as u64)) as int
+        end
         until bp[j] != 0:
             mut c := bp[j] as int
             if c < 0: c += 256 end
@@ -645,6 +683,39 @@ export:
             j++
         end
         ret h
+    end
+    func salam_str_key(s: str): u64:
+        if not SALAM_ASAN and not defined(SALAM_JS) and (SALAM_ARCH_X64 or SALAM_ARCH_ARM64):
+            mut a := (s as void*) as u64
+            mut h := 14695981039346656037 as u64
+            if a == 0: ret h * 11400714819323198485 end
+            until (a & 4095) <= 4088:
+                w := (a as u64*)[0]
+                marks := (w - 0x0101010101010101) & ~w & (0x8080808080808080 as u64)
+                if marks != 0:
+                    low := marks & (~marks + 1)
+                    ret (h ^ (w & ((low >> 7) - 1))) * 11400714819323198485
+                end
+                h = (h ^ w) * 11400714819323198485
+                h ^= h >> 32
+                a += 8
+            end
+            mut edge := 0 as u64
+            mut at := 0 as u64
+            p := a as u8*
+            until p[at] != 0:
+                edge |= (p[at] as u64) << ((at & 7) * 8)
+                at++
+                if (at & 7) == 0:
+                    h = (h ^ edge) * 11400714819323198485
+                    h ^= h >> 32
+                    edge = 0
+                end
+            end
+            ret (h ^ edge) * 11400714819323198485
+        else:
+            ret salam_str_hash(s)
+        end
     end
     func salam_hash_int(x: u64): u64:
         mut h := x + 14695981039346656037

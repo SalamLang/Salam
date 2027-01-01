@@ -1,0 +1,473 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "docx"
+@fa "ورد"
+package docx
+
+import archive
+import compress
+import encoding.xml
+import mem
+import str
+
+const _WNS := "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+const _WNS_STRICT := "http://purl.oclc.org/ooxml/wordprocessingml/main"
+const _CONTENT_TYPES := "[Content_Types].xml"
+
+@en "block_paragraph"
+@fa "بلوک بند"
+pub const block_paragraph := 0
+@en "block_heading"
+@fa "بلوک سرتیتر"
+pub const block_heading := 1
+@en "block_list_item"
+@fa "بلوک مورد فهرست"
+pub const block_list_item := 2
+@en "block_table"
+@fa "بلوک جدول"
+pub const block_table := 3
+
+struct _Part:
+    pub name: str = ""
+    pub data: compress.ByteBuf = compress.ByteBuf {}
+    pub dom: xml.Document = xml.Document {}
+    pub parsed: bool = false
+    pub dirty: bool = false
+end
+
+@en "Limits"
+@fa "محدودیت‌ها"
+pub struct Limits:
+    @en "max_part_size"
+    @fa "بیشترین اندازه بخش"
+    pub max_part_size: int = 33554432
+    @en "max_total_size"
+    @fa "بیشترین اندازه کل"
+    pub max_total_size: int = 134217728
+    @en "max_entries"
+    @fa "بیشترین شمار بخش‌ها"
+    pub max_entries: int = 4096
+    @en "max_elements"
+    @fa "بیشترین شمار عنصرها"
+    pub max_elements: int = 1000000
+end
+
+@en "Row"
+@fa "سطر"
+pub struct Row:
+    @en "cells"
+    @fa "خانه‌ها"
+    pub cells: Vector<str> = Vector {}
+end
+
+@en "Block"
+@fa "بلوک"
+pub struct Block:
+    @en "kind"
+    @fa "نوع"
+    pub kind: int = 0
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "level"
+    @fa "سطح"
+    pub level: int = 0
+    @en "ordered"
+    @fa "شماره‌دار"
+    pub ordered: bool = false
+    @en "rows"
+    @fa "سطرها"
+    pub rows: Vector<Row> = Vector {}
+end
+
+@en "TextStyle"
+@fa "سبک متن"
+pub struct TextStyle:
+    @en "bold"
+    @fa "پررنگ"
+    pub bold: bool = false
+    @en "italic"
+    @fa "کج"
+    pub italic: bool = false
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "font"
+    @fa "قلم"
+    pub font: str = ""
+end
+
+@en "Document"
+@fa "سند"
+pub struct Document:
+    @en "direction"
+    @fa "جهت"
+    pub direction: int = 0
+    pub _parts: Vector<_Part> = Vector {}
+    pub _main: int = -1
+    pub _owned: Vector<str> = Vector {}
+    pub _prefix: str = ""
+    pub _left: int = 0
+    pub _styles: int = -1
+    pub _numbering: int = -1
+end
+
+func _fail(kind: ErrorKind, code: str, message: str): Error:
+    ret Error.New(kind, message).WithCode(code).Wrap("docx")
+end
+
+func _own(d &: Document, text: str): str:
+    if text.Len() == 0:
+        mem.Free(text as void*)
+        ret ""
+    end
+    d._owned.Push(text)
+    ret text
+end
+
+func _keep(d &: Document, text: str): str:
+    ret _own(d, str.Clone(text))
+end
+
+func _find_part(d &: Document, name: str): int:
+    repeat d._parts.Len() in i:
+        if str.EqualFold(d._parts.Get(i).name, name): ret i end
+    end
+    ret -1
+end
+
+func _add_part(d &: Document, name: str, content: str): int:
+    mut data := compress.NewByteBuf()
+    compress.BufPushBytes(data, content as void*, content.Len())
+    d._parts.Push(_Part { name = str.Clone(name), data = data })
+    ret d._parts.Len() - 1
+end
+
+func _bytes_text(data: compress.ByteBuf, limit &: int): str throw:
+    p := data.data as u8*
+    n := data.len
+    mut from := 0
+    if n >= 3 and p[0] as int == 239 and p[1] as int == 187 and p[2] as int == 191: from = 3 end
+    mut i := from
+    until i < n:
+        c := p[i] as int
+        if c == 0:
+            throw _fail(ErrorKind.Syntax, "docx.encoding", "a part is not UTF-8 text")
+        end
+        if c == 60:
+            if i + 2 < n and p[i + 1] as int == 33 and p[i + 2] as int == 68:
+                throw _fail(ErrorKind.Syntax, "docx.doctype", "a part has a DOCTYPE")
+            end
+            if i + 1 < n and p[i + 1] as int != 47: limit-- end
+            if limit < 0:
+                throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the XML has too many elements")
+            end
+        end
+        i++
+    end
+    out := mem.MustAllocateZeroed((n - from + 1) as u64)
+    if n > from: mem.Copy(out, ((data.data as i64) + (from as i64)) as void*, (n - from) as u64) end
+    ret out as str
+end
+
+func _parse_part(d &: Document, index: int) throw:
+    if d._parts.Get(index).parsed: ret end
+    text := try _bytes_text(d._parts.Get(index).data, d._left)
+    defer mem.Free(text as void*)
+    mut opts := xml.DefaultOptions()
+    opts.preserve_whitespace = true
+    part := d._parts.Ref(index)
+    try:
+        part.dom = try xml.ParseWith(text, opts)
+    catch e:
+        e.Release()
+        throw _fail(ErrorKind.Syntax, "docx.xml", "a part is not well formed XML")
+    end
+    part.parsed = true
+end
+
+func _serialize(part &: _Part):
+    mut opts := xml.DefaultWriteOptions()
+    opts.declaration = true
+    opts.escape_newlines_in_attributes = true
+    text := xml.WriteWith(part.dom, opts)
+    compress.BufFree(part.data)
+    part.data = compress.NewByteBuf()
+    compress.BufPushBytes(part.data, text as void*, text.Len())
+    mem.Free(text as void*)
+    part.dirty = false
+end
+
+func _dir_of(name: str): str:
+    slash := str.LastIndex(name, "/")
+    if slash < 0: ret str.Clone("") end
+    ret str.Substr(name, 0, slash + 1)
+end
+
+func _base_of(name: str): str:
+    slash := str.LastIndex(name, "/")
+    ret str.Substr(name, slash + 1, name.Len() - slash - 1)
+end
+
+func _rels_name(source: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    dir := _dir_of(source)
+    base := _base_of(source)
+    str.BufAppend(sb, dir)
+    str.BufAppend(sb, "_rels/")
+    str.BufAppend(sb, base)
+    str.BufAppend(sb, ".rels")
+    mem.Free(dir as void*)
+    mem.Free(base as void*)
+    ret str.BufStr(sb)
+end
+
+func _resolve(source: str, target: str): str:
+    mut joined := ""
+    if str.StartsWith(target, "/"):
+        joined = str.Substr(target, 1, target.Len() - 1)
+    else:
+        dir := _dir_of(source)
+        joined = dir + target
+        mem.Free(dir as void*)
+    end
+    pieces := str.Split(joined, "/")
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    repeat pieces.Len() in i:
+        piece := pieces.Get(i)
+        if piece == "..":
+            if kept.Len() > 0: kept.RemoveAt(kept.Len() - 1) end
+        else piece != "." and piece != "":
+            kept.Push(piece)
+        end
+    end
+    out := str.Join(kept, "/")
+    repeat pieces.Len() in i: mem.Free(pieces.Get(i) as void*) end
+    mem.Free(joined as void*)
+    ret out
+end
+
+func _related(d &: Document, source: int, kind: str): Vector<int> throw:
+    mut out := Vector {} as Vector<int>
+    source_name := source < 0 ? "" : d._parts.Get(source).name
+    rels_name := _rels_name(source_name)
+    at := _find_part(d, rels_name)
+    mem.Free(rels_name as void*)
+    if at < 0: ret out end
+    try _parse_part(d, at)
+    part := d._parts.Ref(at)
+    root := xml.Root(part.dom)
+    repeat xml.ChildCount(part.dom, root) in i:
+        rel := xml.ChildAt(part.dom, root, i)
+        if not str.EndsWith(xml.AttributeValue(part.dom, rel, "Type"), kind): continue end
+        if xml.AttributeValue(part.dom, rel, "TargetMode") == "External": continue end
+        name := _resolve(source_name, xml.AttributeValue(part.dom, rel, "Target"))
+        target := _find_part(d, name)
+        mem.Free(name as void*)
+        if target >= 0: out.Push(target) end
+    end
+    ret out
+end
+
+func _load(d &: Document, limits: Limits) throw:
+    d._left = limits.max_elements
+    mut roots := try _related(d, -1, "/officeDocument")
+    defer roots.Free()
+    if roots.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "docx.no_main", "not a Word document: no main part")
+    end
+    d._main = roots.Get(0)
+    try _parse_part(d, d._main)
+    main := d._parts.Ref(d._main)
+    root := xml.Root(main.dom)
+    uri := xml.NamespaceURI(main.dom, root)
+    if xml.LocalName(main.dom, root) != "document" or (uri != _WNS and uri != _WNS_STRICT):
+        throw _fail(ErrorKind.Syntax, "docx.not_word", "not a Word document")
+    end
+    d._prefix = _keep(d, xml.Prefix(main.dom, root))
+    if _body(d) < 0:
+        throw _fail(ErrorKind.Syntax, "docx.no_body", "the document has no body")
+    end
+    kinds := ["/header", "/footer", "/footnotes", "/endnotes", "/styles", "/numbering"]
+    repeat len(kinds) in k:
+        mut found := try _related(d, d._main, kinds[k])
+        defer found.Free()
+        repeat found.Len() in i:
+            try _parse_part(d, found.Get(i))
+        end
+        if found.Len() > 0:
+            if kinds[k] == "/styles": d._styles = found.Get(0) end
+            if kinds[k] == "/numbering": d._numbering = found.Get(0) end
+        end
+    end
+end
+
+func _unpack(d &: Document, raw: compress.ByteBuf, limits: Limits) throw:
+    if raw.len > limits.max_total_size:
+        throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file is larger than the limit")
+    end
+    mut entries := archive.ZipList(raw.data, raw.len)
+    defer archive.FreeEntries(entries)
+    if entries.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "docx.not_zip", "not a Word document: not a zip file")
+    end
+    if entries.Len() > limits.max_entries:
+        throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file has too many parts")
+    end
+    mut status := 0
+    mut probe := archive.ZipExtractVerified(raw.data, raw.len, "\\", 1, status)
+    compress.BufFree(probe)
+    if status != archive.ZIP_NOT_FOUND:
+        throw _fail(ErrorKind.Syntax, "docx.corrupt", "the zip directory is damaged")
+    end
+    mut total := 0
+    repeat entries.Len() in i:
+        entry := entries.Get(i)
+        if _find_part(d, entry.name) >= 0:
+            throw _fail(ErrorKind.Syntax, "docx.duplicate", "a part appears twice")
+        end
+        left := limits.max_total_size - total
+        cap := left < limits.max_part_size ? left : limits.max_part_size
+        if entry.size > (cap as i64):
+            throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+        end
+        mut data := compress.NewByteBuf()
+        if not entry.is_dir:
+            compress.BufFree(data)
+            data = archive.ZipExtractVerified(
+                raw.data, raw.len, entry.name, cap > 0 ? cap : 1, status
+            )
+            if status != archive.ZIP_OK:
+                compress.BufFree(data)
+                if status == archive.ZIP_TOO_BIG:
+                    throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+                end
+                throw _fail(ErrorKind.Syntax, "docx.corrupt", "a part of the zip file is damaged")
+            end
+        end
+        total += data.len
+        d._parts.Push(_Part { name = str.Clone(entry.name), data = data })
+        if total > limits.max_total_size:
+            throw _fail(ErrorKind.OutOfRange, "docx.too_big", "unpacked size is over the limit")
+        end
+    end
+end
+
+func _order(d &: Document): Vector<int>:
+    mut order := Vector {} as Vector<int>
+    first := _find_part(d, _CONTENT_TYPES)
+    if first >= 0: order.Push(first) end
+    repeat d._parts.Len() in i:
+        if i != first: order.Push(i) end
+    end
+    ret order
+end
+
+@en "Free"
+@fa "آزادکردن"
+pub func Free(d &: Document):
+    repeat d._parts.Len() in i:
+        part := d._parts.Ref(i)
+        if part.parsed: xml.Free(part.dom) end
+        compress.BufFree(part.data)
+        mem.Free(part.name as void*)
+    end
+    repeat d._owned.Len() in i:
+        mem.Free(d._owned.Get(i) as void*)
+    end
+    d._parts.Free()
+    d._owned.Free()
+    d._parts = Vector {} as Vector<_Part>
+    d._owned = Vector {} as Vector<str>
+    d._main = -1
+    d._styles = -1
+    d._numbering = -1
+end
+
+@en "OpenBytes"
+@fa "بازکردن بایتی"
+pub func OpenBytes(data: compress.ByteBuf, limits: Limits): Document throw:
+    mut d := Document {}
+    try:
+        try _unpack(d, data, limits)
+        try _load(d, limits)
+    catch _e:
+        Free(d)
+        throw _e
+    end
+    ret d
+end
+
+@en "OpenWith"
+@fa "بازکردن با محدودیت"
+pub func OpenWith(path: str, limits: Limits): Document throw:
+    mut found := false
+    fp := compress.FileOpenRead(path)
+    if fp == null:
+        throw _fail(ErrorKind.NotFound, "docx.open", "cannot open the file").WithPath(path)
+    end
+    size := compress.FileSize(fp)
+    compress.FileClose(fp)
+    if size > (limits.max_total_size as i64):
+        throw _fail(ErrorKind.OutOfRange, "docx.too_big", "the file is larger than the limit")
+    end
+    mut raw := archive.ReadBinaryFile(path, found)
+    defer compress.BufFree(raw)
+    if not found:
+        throw _fail(ErrorKind.Io, "docx.open", "cannot read the file").WithPath(path)
+    end
+    ret try OpenBytes(raw, limits)
+end
+
+@en "Open"
+@fa "بازکردن"
+pub func Open(path: str): Document throw:
+    ret try OpenWith(path, Limits {})
+end
+
+@en "SaveBytes"
+@fa "بایت‌های سند"
+pub func SaveBytes(d &: Document): compress.ByteBuf throw:
+    if d._main < 0:
+        throw _fail(ErrorKind.Other, "docx.closed", "the document is not open")
+    end
+    mut files := Vector {} as Vector<archive.ZipFileInput>
+    defer files.Free()
+    mut order := _order(d)
+    defer order.Free()
+    repeat order.Len() in i:
+        part := d._parts.Ref(order.Get(i))
+        if part.dirty: _serialize(part) end
+        method := part.data.len > 0 ? archive.ZipMethodDeflate : archive.ZipMethodStore
+        files.Push(archive.MakeZipFileInput(part.name, part.data.data, part.data.len, method))
+    end
+    mut out := archive.ZipCreate(files)
+    if out.len == 0:
+        compress.BufFree(out)
+        throw _fail(ErrorKind.Other, "docx.zip", "cannot build the zip file")
+    end
+    ret out
+end
+
+@en "Save"
+@fa "ذخیره"
+pub func Save(d &: Document, path: str) throw:
+    mut out := try SaveBytes(d)
+    defer compress.BufFree(out)
+    if not archive.WriteBinaryFileBuf(path, out):
+        throw _fail(ErrorKind.Io, "docx.write", "cannot write the file").WithPath(path)
+    end
+end

@@ -196,7 +196,7 @@ Components keep the generated CSS small, because two uses with identical styles 
 
 ## Making pages interactive {#interactive}
 
-An attribute named after a browser event, such as `click`, `input`, `submit` or `key down`, takes a Salam function or an inline lambda instead of a value. The handler is compiled through Salam's JavaScript backend into the page's script, so the behavior is written in Salam, not in hand-written JavaScript. The `dom` package gives handlers access to the page (`dom.ById`, `dom.SetText`, `dom.SetStyle` and many more), and IDs written as plain text in `dom.ById("...")` are checked against the IDs in the same page at compile time.
+An attribute named after a browser event, such as `click`, `input`, `submit` or `key down`, takes a Salam function or an inline lambda instead of a value. The handler is compiled through Salam's JavaScript backend into the page's script, so the behavior is written in Salam, not in hand-written JavaScript. A handler changes variables, and the page redraws the parts that read them. When it needs to know more, such as the key or the text in a field, it takes a [`ui.Event`](/std/gui/ui/).
 
 Components can also hold state. A variable declared at the top of a component body belongs to each instance; when a handler changes it, the compiler re-renders only the instances that read it:
 
@@ -316,7 +316,7 @@ The free course on this site teaches the page language in twenty-one lessons aft
 1. [The layout language](/learn/layout/): the tour, from a first page to server rendering.
 2. [Pages and text](/learn/layout/page/text/), [page structure](/learn/layout/page/structure/), [media](/learn/layout/page/media/), [tables](/learn/layout/page/tables/), [forms](/learn/layout/page/forms/) and [the head](/learn/layout/page/head/): every element.
 3. [Styles and the box model](/learn/layout/style/) through [transitions](/learn/layout/style/motion/): every style property, then [state and components](/learn/layout/state/).
-4. [Mouse events](/learn/layout/events/mouse/) through [state, the DOM and timers](/learn/layout/events/dom/): interactivity.
+4. [Mouse events](/learn/layout/events/mouse/) through [state, timers and saved data](/learn/layout/events/dom/): interactivity.
 5. [Six whole web projects](/learn/layout/projects/): a landing page, a blog post, a sign-up form, a dashboard, a task list and a gallery.
 
 ## Frequently asked questions {#faq}

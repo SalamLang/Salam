@@ -30,6 +30,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `focus in`, `focus out`, `transition run`, `transition start` and `transition cancel` also run in browsers that do not know them as attributes.
 - `ui.Event.value` is the text of a box with `content editable`.
 - In `cue change` `ui.Event.text` is the caption on screen, and a `track` takes a `data:text/vtt` address. In `security policy violation` `value` is the blocked address and `text` the broken rule, and on `page:` the event also runs for a blocked picture or script.
+- Fixed: in a project with several files, a handler with `(e: ui.Event)` in a file that does not import `gui.ui` itself, or one that names a function of `main.salam`, got the raw event of the browser. `value`, `ctrl`, `x` and other fields were wrong, with no error.
+- Fixed: `salam build .` in a Persian project turned `نوع = "ناحیه متن"` into a one-line input. Messages for a Persian project folder are now in Persian, as for a single file.
 - `browser.Upload` and `browser.SubmitForm` take the `id` of the file input or form: `browser.Upload(url, "file", "picker", 5000, done)`.
 - Fixed: an `audio` or `video` whose `source` is a variable accepts a `data:audio/...` or `data:video/...` address; it became `#`. A `dialog` on a page without a design no longer gets an unstyled close button, as in native apps. A constant used as an address no longer warns (W131).
 - Releases also come as `.tar.xz`, about 40% smaller than the `.zip`, and the installers and `salam upgrade` use it whenever `tar`, Python or the installed `salam` can unpack it. Otherwise, and for older releases, they still take the `.zip`.

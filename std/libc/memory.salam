@@ -487,12 +487,14 @@ end
 
 func _follows(at: i64, n: u8*): bool:
     h := at as u8*
-    mut j := 1 as i64
+    mut j := 0 as i64
     until n[j] != 0 and h[j] == n[j]:
         j++
     end
     ret n[j] == 0
 end
+
+func _spread(c: int): i64: ret ((c & 255) as i64) * 0x0101010101010101 end
 
 export:
     func malloc(n: u64): void*:
@@ -637,14 +639,21 @@ export:
     end
 
     func memchr(s: void*, c: int, n: u64): void*:
-        sp := s as u8*
-        want := (c & 255) as u8
-        mut i := 0 as u64
-        until i < n:
-            if sp[i] == want:
-                ret ((s as i64) + (i as i64)) as void*
+        from := s as i64
+        most := (1 as u64) << 62
+        len := (n < most ? n : most) as i64
+        if len == 0: ret null end
+        want := _spread(c)
+        mut p := from & -8
+        mut live := (-1 as i64) << ((from & 7) * 8)
+        until p - from < len:
+            m := _zero_marks((_peek(p) ^ want) | ~live)
+            if m != 0:
+                at := p + _bytes_below(m)
+                ret at - from < len ? at as void* : null
             end
-            i++
+            p += 8
+            live = -1
         end
         ret null
     end
@@ -720,18 +729,19 @@ export:
     end
 
     func strchr(s: u8*, c: int): u8*:
-        want := (c & 255) as u8
-        mut i := 0 as i64
-        until s[i] != 0:
-            if s[i] == want:
-                ret ((s as i64) + i) as u8*
-            end
-            i++
+        from := s as i64
+        want := _spread(c)
+        mut p := from & -8
+        live := (-1 as i64) << ((from & 7) * 8)
+        mut w := _peek(p)
+        mut m := _zero_marks(w | ~live) | _zero_marks((w ^ want) | ~live)
+        until m == 0:
+            p += 8
+            w = _peek(p)
+            m = _zero_marks(w) | _zero_marks(w ^ want)
         end
-        if want == 0:
-            ret ((s as i64) + i) as u8*
-        end
-        ret null
+        at := (p + _bytes_below(m)) as u8*
+        ret at[0] == (c & 255) as u8 ? at : null
     end
 
     func strrchr(s: u8*, c: int): u8*:
@@ -751,33 +761,32 @@ export:
     end
 
     func strstr(h: u8*, n: u8*): u8*:
-        first := n[0]
-        if first == 0:
-            ret h
-        end
-        marks := (first as i64) * 0x0101010101010101
+        if n[0] == 0: ret h end
+        if n[1] == 0: ret strchr(h, n[0] as int) end
+        first := _spread(n[0] as int)
+        second := _spread(n[1] as int)
         from := h as i64
-        mut p := from - (from & 7)
-        mut live := -(1 as i64) << ((from & 7) * 8)
-        go := true
-        until go:
+        mut p := from & -8
+        mut live := (-1 as i64) << ((from & 7) * 8)
+        mut carry := 0 as i64
+        until true:
             w := _peek(p)
-            mut m := (_zero_marks(w) | _zero_marks(w ^ marks)) & live
-            until m != 0:
-                at := p + _bytes_below(m)
-                c := (at as u8*)[0]
-                if c == 0:
-                    ret null
+            ends := _zero_marks(w | ~live)
+            heads := _zero_marks((w ^ first) | ~live)
+            mut m := ((heads << 8) | carry) & _zero_marks(w ^ second)
+            if (m | ends) != 0:
+                if ends != 0: m &= (ends & -ends) - 1 end
+                until m != 0:
+                    at := p + _bytes_below(m) - 1
+                    if _follows(at, n): ret at as u8* end
+                    m &= m - 1
                 end
-                if c == first and _follows(at, n):
-                    ret at as u8*
-                end
-                m &= m - 1
+                if ends != 0: ret null end
             end
-            p += 8
+            carry = ((heads as u64) >> 56) as i64
             live = -1
+            p += 8
         end
-        ret null
     end
 
     func strdup(s: u8*): u8*:

@@ -32,6 +32,9 @@ mut g_lo_bub_fn := Vector {} as Vector<int>
 
 mut g_lo_bub_page := Vector {} as Vector<int>
 
+// The names of the events that components send with `emit`.
+mut g_lo_bub_sent := Vector {} as Vector<str>
+
 mut g_lo_bub_prog := 0
 
 mut g_lo_bub_seq := 0
@@ -40,6 +43,8 @@ mut g_lo_bub_emit_ok := true
 
 mut g_lo_bub_stop_ok := true
 
+// lo_bub_prefix_len is the length of an old `on ` (Persian `هنگام `) before
+// the name of an event, which is an error now.
 func lo_bub_prefix_len(name: str): int:
     if str.StartsWith(name, "on ") and str.Len(name) > 3:
         ret 3
@@ -113,6 +118,7 @@ func lo_bub_reset(a &: at.Ast, prog: int):
     g_lo_bub_name.Clear()
     g_lo_bub_fn.Clear()
     g_lo_bub_page.Clear()
+    g_lo_bub_sent.Clear()
     g_lo_bub_prog = prog
     g_lo_bub_emit_ok = prog == 0 or not (lo_bub_prog_has(a, prog, "emit") or lo_bub_prog_has(
         a, prog, "برانگیز"
@@ -584,21 +590,91 @@ func lo_bub_is_page_attr(iid: int): bool:
     ret false
 end
 
+func lo_bub_is_sent(name: str): bool:
+    each s in g_lo_bub_sent:
+        if lp.IdentEqual(s, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+// lo_bub_page_owns tells that the page has an attribute of this name, a
+// setting or an event of the browser.
+func lo_bub_page_owns(name: str): bool:
+    ei := sm.LayoutElemLookup("page")
+    mut key := sm.LayoutAttrKeyFor(ei, name)
+    if str.Len(key) == 0:
+        key = name
+    end
+    ret sm.LayoutAttrFor(ei, key) >= 0 or sm.ResolveStyleAttr(name).ok
+end
+
+// lo_bub_page_handlers finds the attributes at the top of the page that
+// handle an event of a component. An attribute the page has itself stays one.
 func lo_bub_page_handlers(ex &: LoExpand, a &: at.Ast, lb: int):
     repeat at.ChildCount(a, lb) in i:
         cid := at.Child(a, lb, i)
-        n := at.Get(a, cid)
-        if n.kind == at.AST_LAYOUT_ATTR and lo_bub_is_handler(n.name) and n.a != 0:
-            g_lo_bub_page.Push(cid)
-            lo_bub_push(lo_bub_event(n.name), lo_bub_value(ex, a, n.a))
+        if at.KindOf(a, cid) != at.AST_LAYOUT_ATTR:
+            continue
         end
+        lo_bub_old_name(ex, a, cid, g_lo_root_file)
+        n := at.Get(a, cid)
+        if n.a == 0 or not lo_bub_is_sent(n.name):
+            continue
+        end
+        if lo_bub_page_owns(n.name):
+            lo_diag_source(ex, g_lo_root_file)
+            lg.LogAt(
+                ex.log,
+                lg.PH_DRIVER,
+                lg.LOG_WARN,
+                g_lo_root_file,
+                n.begin_line as int,
+                n.begin_col as int,
+                co.Format2(
+                    i18.Tr(
+                        "'%s' at the top of a page belongs to the page itself and does not handle the event '%s' that a component sends; give that event another name"
+                    ),
+                    co.ArgStr(n.name),
+                    co.ArgStr(n.name)
+                )
+            )
+            continue
+        end
+        g_lo_bub_page.Push(cid)
+        lo_bub_push(n.name, lo_bub_value(ex, a, n.a))
     end
 end
 
-// lo_bub_is_event tells a handler for an event the component sends from a
-// parameter whose own name starts with the same word (`هنگام تغییر`).
+// lo_bub_is_event tells an attribute of a component use that handles an event:
+// not a parameter of the component, and a name some component sends.
 func lo_bub_is_event(a &: at.Ast, comp_def: int, name: str): bool:
-    ret lo_bub_is_handler(name) and not comp_has_param(a, comp_def, name)
+    ret lo_bub_is_sent(name) and not comp_has_param(a, comp_def, name) and
+        not is_content_word(name) and not lo_row_key_name(name)
+end
+
+// lo_bub_old_name reports a handler written with `on ` and takes the prefix
+// off, so that the rest of the build reports nothing more about it.
+func lo_bub_old_name(ex &: LoExpand, a &: at.Ast, aid: int, file: str):
+    name := at.Get(a, aid).name
+    if not lo_bub_is_handler(name):
+        ret
+    end
+    event := lo_bub_event(name)
+    lo_err_at(
+        ex,
+        a,
+        aid,
+        file,
+        co.Format2(
+            i18.Tr("E294: '%s' is written without the first word: '%s = ...'"),
+            co.ArgStr(name),
+            co.ArgStr(event)
+        )
+    )
+    ex.errors++
+    at.SetName(a, aid, event)
 end
 
 // lo_param_names gives an argument the exact name of the parameter it is
@@ -620,7 +696,7 @@ func lo_param_names(a &: at.Ast, invocation: int, comp_def: int):
     end
 end
 
-func lo_bub_sent(a &: at.Ast, nid: int, sent &: Vector<str>, open &: bool):
+func lo_bub_sent(a &: at.Ast, nid: int, sent &: Vector<str>):
     if nid == 0:
         ret
     end
@@ -629,46 +705,18 @@ func lo_bub_sent(a &: at.Ast, nid: int, sent &: Vector<str>, open &: bool):
         arg := n.list.Len() > 0 ? at.Get(a, n.list.Get(0)) : at.Node {}
         if arg.kind == at.AST_LITERAL and arg.value_kind == tok.TV_STRING:
             sent.Push(arg.value_str)
-        else:
-            open = true
         end
     end
-    lo_bub_sent(a, n.a, sent, open)
-    lo_bub_sent(a, n.b, sent, open)
-    lo_bub_sent(a, n.c, sent, open)
-    lo_bub_sent(a, n.d, sent, open)
+    lo_bub_sent(a, n.a, sent)
+    lo_bub_sent(a, n.b, sent)
+    lo_bub_sent(a, n.c, sent)
+    lo_bub_sent(a, n.d, sent)
     each c in n.list:
-        lo_bub_sent(a, c, sent, open)
+        lo_bub_sent(a, c, sent)
     end
 end
 
-func lo_bub_check_sent(ex &: LoExpand, a &: at.Ast, aid: int, sent &: Vector<str>, file: str):
-    an := at.Get(a, aid)
-    ev := lo_bub_event(an.name)
-    each s in sent:
-        if lp.IdentEqual(s, ev):
-            ret
-        end
-    end
-    lo_diag_source(ex, file)
-    lg.LogAt(
-        ex.log,
-        lg.PH_DRIVER,
-        lg.LOG_WARN,
-        file,
-        an.begin_line as int,
-        an.begin_col as int,
-        co.Format2(
-            i18.Tr("'%s' never runs: no component sends the event '%s'"),
-            co.ArgStr(an.name),
-            co.ArgStr(ev)
-        )
-    )
-end
-
-func lo_use_names(
-    ex &: LoExpand, a &: at.Ast, nid: int, prog: int, sent &: Vector<str>, check: bool, file: str
-):
+func lo_use_names(ex &: LoExpand, a &: at.Ast, nid: int, prog: int, file: str):
     if nid == 0:
         ret
     end
@@ -683,17 +731,17 @@ func lo_use_names(
             lo_param_names(a, nid, cdef)
             repeat at.ChildCount(a, nid) in i:
                 aid := at.Child(a, nid, i)
-                if check and at.KindOf(a, aid) == at.AST_LAYOUT_ATTR and
-                    lo_bub_is_event(a, cdef, at.Get(a, aid).name):
-                    lo_bub_check_sent(ex, a, aid, sent, file)
+                if at.KindOf(a, aid) == at.AST_LAYOUT_ATTR and
+                    not comp_has_param(a, cdef, at.Get(a, aid).name):
+                    lo_bub_old_name(ex, a, aid, file)
                 end
             end
         end
     end
-    lo_use_names(ex, a, n.b, prog, sent, check, file)
-    lo_use_names(ex, a, n.c, prog, sent, check, file)
+    lo_use_names(ex, a, n.b, prog, file)
+    lo_use_names(ex, a, n.c, prog, file)
     each c in n.list:
-        lo_use_names(ex, a, c, prog, sent, check, file)
+        lo_use_names(ex, a, c, prog, file)
     end
 end
 
@@ -756,34 +804,19 @@ func lo_names_pass(ex &: LoExpand, a &: at.Ast, program: int, lb: int):
         end
     end
     sm.LayoutSetIncludedComponents(included)
-    mut sent := Vector {} as Vector<str>
-    defer sent.Free()
-    mut open := not g_lo_bub_emit_ok
-    lo_bub_sent(a, program, sent, open)
+    lo_bub_sent(a, program, g_lo_bub_sent)
     repeat ex.comp_def.Len() in ci:
-        lo_bub_sent(a, ex.comp_def.Get(ci), sent, open)
+        lo_bub_sent(a, ex.comp_def.Get(ci), g_lo_bub_sent)
     end
     each loaded in ex.loaded_prog:
-        lo_bub_sent(a, loaded, sent, open)
+        lo_bub_sent(a, loaded, g_lo_bub_sent)
     end
-    check := not open
-    lo_use_names(ex, a, lb, program, sent, check, g_lo_root_file)
-    each iid in g_lo_bub_page:
-        if check:
-            lo_bub_check_sent(ex, a, iid, sent, g_lo_root_file)
-        end
-    end
+    lo_bub_page_handlers(ex, a, lb)
+    lo_use_names(ex, a, lb, program, g_lo_root_file)
     repeat ex.comp_def.Len() in cj:
-        file := ex.comp_file.Get(cj)
         lo_note_brace_params(a, ex.comp_def.Get(cj))
         lo_use_names(
-            ex,
-            a,
-            at.Get(a, ex.comp_def.Get(cj)).a,
-            ex.comp_prog.Get(cj),
-            sent,
-            check and not sm.IsStdSource(file),
-            file
+            ex, a, at.Get(a, ex.comp_def.Get(cj)).a, ex.comp_prog.Get(cj), ex.comp_file.Get(cj)
         )
     end
 end

@@ -2187,7 +2187,9 @@ Loops over float arrays use NEON in more cases, with the same results as the
 scalar loop, NaN and signed zero included:
 
 - `lvflt`: comparisons, selects, negation, absolute value, square root and
-  stores of a value that does not change in the loop have vector forms;
+  stores of a value that does not change in the loop have vector forms. On
+  x86-64 the same switch covers comparisons (`cmpps`), selects (`maxps` and
+  `minps` when the select is a maximum or minimum), negation and those stores;
 - `lvbase`: `p[base + i]`, where `base` does not change in the loop, counts as
   an indexed access;
 - `fcsel`: a branch that only picks one of two floats becomes `fcsel`, so the

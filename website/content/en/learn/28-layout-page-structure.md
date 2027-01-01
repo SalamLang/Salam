@@ -49,11 +49,11 @@ In the example the first two blocks share the name `faq`, and the third has no n
 
 ## Dialog {#dialog}
 
-`dialog` is a box that floats above the page, for a message or a question. It has two ways of appearing. With `open = true` it is shown at once, with no dimming of the page behind it. To show it as a _modal_, a dialog that dims the page, traps the keyboard focus and closes on the Esc key, you have to ask the browser from a script. In Salam that is one call from a click handler: `dom.Call0(dom.ById("saved"), "showModal")`, and `"close"` in the same way to close it. The attribute `closedby` says what else may close it: `closerequest` (the Esc key and the device's close gesture), `any` (Esc or a click outside) or `none` (only your own code).
+`dialog` is a box that floats above the page, for a message or a question. It has two ways of appearing. With `open = true` it is shown at once, with no dimming of the page behind it. With a variable, `open = asking`, it is a _modal_: it dims the page, keeps the keyboard focus inside and closes on the Esc key. Set the variable to `true` to open it and to `false` to close it. When the reader closes it, the variable becomes `false` by itself. The attribute `closedby` says what else may close it: `closerequest` (the Esc key and the device's close gesture), `any` (Esc or a click outside) or `none` (only your own code).
 
 {{example.web-structure-dialog}}
 
-The page starts with `import dom`, which is needed for the calls. `dom.ById` finds the element by its id, and the compiler checks that an element with that id exists in the same page. `dom.SetText` changes the text of the paragraph. Events and the `dom` package get their own lessons later.
+The variable `saved` belongs to the page, and the text of the paragraph is another one. No element has to be looked up: the button changes a variable and the page follows. A later lesson is about state, and the same lines also work in native apps.
 
 ## Figures and addresses {#figures}
 
@@ -412,7 +412,7 @@ alt: باز
 accepts: [bool]
 ```
 
-A boolean. With `true` the block is open when the page loads. The reader can still close it.
+A boolean. With `true` the block is open when the page loads. The reader can still close it. With a variable, the two follow each other.
 
 ```salam
 details: open = true
@@ -436,7 +436,7 @@ Only inside: `details`
 
 ### `dialog` _(Persian: `پنجره گفتگو`; HTML: `<dialog>`)_ {#el-dialog}
 
-A box that floats above the page, for a message or a question. With `open = true` it is shown at once. To show it as a modal call `showModal` on it from a click handler, and `close` to hide it.
+A box that floats above the page, for a message or a question. With `open = true` it is shown at once. To show it as a modal give it a variable, `open = asking`, and set the variable.
 
 ```salam
 dialog: open = true padding = 16 radius = 8
@@ -451,7 +451,7 @@ alt: باز
 accepts: [bool]
 ```
 
-A boolean. With `true` the dialog is visible when the page loads, as a normal, non-modal box with no dimmed backdrop.
+A boolean. With `true` the dialog is visible when the page loads, as a normal, non-modal box with no dimmed backdrop. With a variable it is a modal that opens and closes with the variable, and closing it makes the variable false.
 
 ```salam
 dialog: open = true

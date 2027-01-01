@@ -54,6 +54,11 @@ mut g_capture_buf := ""
 mut g_record_on := false
 mut g_only_file := ""
 
+mut g_hold_on := false
+mut g_hold_records := 0
+mut g_hold_fixes := 0
+mut g_held := Vector {} as Vector<Held>
+
 mut g_records := Vector {} as Vector<Record>
 mut g_error_total := 0
 mut g_shown_keys := Vector {} as Vector<str>
@@ -74,6 +79,19 @@ pub struct Record:
     pub length: int = 0
     pub help: str = ""
     pub msg: str = ""
+end
+
+pub struct Held:
+    pub phase: int = 0
+    pub level: int = 0
+    pub file: str = ""
+    pub line: int = 0
+    pub col: int = 0
+    pub length: int = 0
+    pub help: str = ""
+    pub msg: str = ""
+    pub text: str = ""
+    pub capped: bool = false
 end
 
 pub struct Fix:
@@ -185,14 +203,7 @@ func staged_fixes(): str:
 end
 
 func render_rich(
-    lgr: Logger,
-    level: int,
-    file: str,
-    line: int,
-    col: int,
-    length: int,
-    help: str,
-    msg: str
+    lgr: Logger, level: int, file: str, line: int, col: int, length: int, help: str, msg: str
 ): str:
     mut is_error := level == LOG_ERROR
     mut code := 0
@@ -416,6 +427,40 @@ func over_cap(lgr: Logger, level: int, file: str): bool:
     ret true
 end
 
+func at_text(
+    lgr: Logger,
+    phase: int,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
+): str:
+    if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
+        (level == LOG_ERROR or level == LOG_WARN):
+        ret with_fixes(lgr, file, render_rich(lgr, level, file, line, col, length, help, msg))
+    end
+    mut out := FormatPlain(lgr, phase, level, file, line, col, msg) + "\n"
+    if str.Len(help) > 0:
+        out += FormatPlainHelp(help) + "\n"
+    end
+    ret out
+end
+
+func plain_text(lgr: Logger, phase: int, level: int, msg: str): str:
+    if (lgr.diag_format == 1 or lgr.diag_format == 2) and (level == LOG_ERROR or level == LOG_WARN):
+        is_error := level == LOG_ERROR
+        lvl := is_error ? "error" : "warning"
+        if lgr.diag_format == 1:
+            ret dr.RenderJson(lvl, 0, is_error, "", 0, 0, 0, msg, "")
+        end
+        ret dr.RenderXml(lvl, 0, is_error, "", 0, 0, 0, msg, "")
+    end
+    ret FormatPlain(lgr, phase, level, "", 0, 0, msg) + "\n"
+end
+
 func emit_at(
     lgr: Logger,
     phase: int,
@@ -433,29 +478,48 @@ func emit_at(
     if over_cap(lgr, level, file):
         ret
     end
+    text := at_text(lgr, phase, level, file, line, col, length, help, msg)
     if g_capture_on:
-        if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
-            (level == LOG_ERROR or level == LOG_WARN):
-            g_capture_buf += with_fixes(
-                lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)
-            )
+        g_capture_buf += text
+        ret
+    end
+    io.EPrint(text)
+end
+
+func held(
+    lgr: Logger,
+    phase: int,
+    level: int,
+    file: str,
+    line: int,
+    col: int,
+    length: int,
+    help: str,
+    msg: str
+): bool:
+    if not g_hold_on or (level != LOG_ERROR and level != LOG_WARN):
+        ret false
+    end
+    mut h := Held {
+        phase = phase,
+        level = level,
+        file = file,
+        line = line,
+        col = col,
+        length = length,
+        help = help,
+        msg = msg,
+        capped = lgr.diag_format == 0
+    }
+    if Enabled(lgr, level):
+        if str.Len(file) == 0:
+            h.text = plain_text(lgr, phase, level, msg)
         else:
-            g_capture_buf += FormatPlain(lgr, phase, level, file, line, col, msg) + "\n"
-            if str.Len(help) > 0:
-                g_capture_buf += FormatPlainHelp(help) + "\n"
-            end
+            h.text = at_text(lgr, phase, level, file, line, col, length, help, msg)
         end
-        ret
     end
-    if lgr.diag_rich and str.Len(file) > 0 and line > 0 and
-        (level == LOG_ERROR or level == LOG_WARN):
-        io.EPrint(with_fixes(lgr, file, render_rich(lgr, level, file, line, col, length, help, msg)))
-        ret
-    end
-    io.EPrintln(FormatPlain(lgr, phase, level, file, line, col, msg))
-    if str.Len(help) > 0:
-        io.EPrintln(FormatPlainHelp(help))
-    end
+    g_held.Push(h)
+    ret true
 end
 
 func note_error(lgr: Logger, level: int):
@@ -807,6 +871,51 @@ pub func ResetErrorTotal():
     g_shown_n.Clear()
 end
 
+pub func HoldStart():
+    g_held.Clear()
+    g_hold_on = true
+    g_hold_records = g_records.Len()
+    g_hold_fixes = g_fixes.Len()
+end
+
+pub func HoldStop(): Vector<Held>:
+    g_hold_on = false
+    ret g_held
+end
+
+pub func HoldForget():
+    g_hold_on = false
+    g_held.Clear()
+    until g_records.Len() > g_hold_records:
+        _r := g_records.Pop()
+    end
+    until g_fixes.Len() > g_hold_fixes:
+        _f := g_fixes.Pop()
+    end
+end
+
+pub func CodeOf(msg: str): int:
+    mut is_error := false
+    mut code := 0
+    _body := split_code_prefix(msg, is_error, code)
+    ret is_error ? code : 0
+end
+
+pub func ShowHeld(h: Held):
+    if str.Len(h.text) == 0:
+        ret
+    end
+    counted := New(LOG_WARN, false)
+    if h.capped and str.Len(h.file) > 0 and over_cap(counted, h.level, h.file):
+        ret
+    end
+    io.EPrint(h.text)
+end
+
+pub func SameFile(a: str, b: str): bool:
+    ret str.Equals(file_key(a), file_key(b))
+end
+
 pub func SetOnlyFile(path: str):
     g_only_file = str.Len(path) > 0 ? str.Clone(file_key(path)) : ""
 end
@@ -819,31 +928,20 @@ pub func Log(lgr: Logger, phase: int, level: int, raw: str):
     msg := source_names(raw)
     note_error(lgr, level)
     record(level, "", 0, 0, -1, 0, "", msg)
+    if held(lgr, phase, level, "", 0, 0, 0, "", msg):
+        clear_staged()
+        ret
+    end
     clear_staged()
     if not Enabled(lgr, level):
         ret
     end
-    if (lgr.diag_format == 1 or lgr.diag_format == 2) and (level == LOG_ERROR or level == LOG_WARN):
-        is_error := level == LOG_ERROR
-        lvl := is_error ? "error" : "warning"
-        mut text := ""
-        if lgr.diag_format == 1:
-            text = dr.RenderJson(lvl, 0, is_error, "", 0, 0, 0, msg, "")
-        else:
-            text = dr.RenderXml(lvl, 0, is_error, "", 0, 0, 0, msg, "")
-        end
-        if g_capture_on:
-            g_capture_buf += text
-            ret
-        end
-        io.EPrint(text)
-        ret
-    end
+    text := plain_text(lgr, phase, level, msg)
     if g_capture_on:
-        g_capture_buf += FormatPlain(lgr, phase, level, "", 0, 0, msg) + "\n"
+        g_capture_buf += text
         ret
     end
-    io.EPrintln(FormatPlain(lgr, phase, level, "", 0, 0, msg))
+    io.EPrint(text)
 end
 
 pub func LogAt(lgr: Logger, phase: int, level: int, file: str, line: int, col: int, msg: str):
@@ -861,7 +959,9 @@ pub func LogAtHelp(
     msg := source_names(raw)
     note_error(lgr, level)
     record(level, file, line, col, -1, 0, help, msg)
-    emit_at(lgr, phase, level, file, line, col, 0, help, msg)
+    if not held(lgr, phase, level, file, line, col, 0, help, msg):
+        emit_at(lgr, phase, level, file, line, col, 0, help, msg)
+    end
     clear_staged()
 end
 
@@ -885,6 +985,8 @@ pub func LogSpanHelp(
     msg := source_names(raw)
     note_error(lgr, level)
     record(level, file, line, col, index, length, help, msg)
-    emit_at(lgr, phase, level, file, line, col, length, help, msg)
+    if not held(lgr, phase, level, file, line, col, length, help, msg):
+        emit_at(lgr, phase, level, file, line, col, length, help, msg)
+    end
     clear_staged()
 end

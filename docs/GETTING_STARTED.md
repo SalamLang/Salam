@@ -296,6 +296,24 @@ runs, and finding them would cost a full build:
 - `SALAM_CC_*` is only defined when you pass `--cc`, since no C compiler is
   chosen otherwise
 
+In a page project (a `main.salam` with a page), name the file you are working
+on and the check looks at that file and at what it uses:
+
+```sh
+salam check components/card.salam      # one component, page, store or server file
+salam check main.salam                 # the whole project, as the build sees it
+```
+
+The project settings, stores, constants, server funcs, `lib/` code and other
+components the file uses are read, so its names and types are judged as in the
+build. The routes that show it and the other components are left out. Errors in
+those files, and errors that come only from how another file uses this one, show
+when you check `main.salam`, so check that before you commit. When the check
+cannot be sure without the rest of the project (an error in another file, where
+an element may stand, a value that must be constant), it checks the whole
+project by itself and takes as long as that takes. `SALAM_CHECK_WHOLE=1` always
+checks the whole project.
+
 One difference is deliberate. A library has no entry function, and `salam check`
 accepts one: a file whose package is not `main`, a `*_test.salam` file, a page
 file, `--lib`, or a project with `kind = "lib"`. `salam build` on such a file

@@ -51,6 +51,7 @@ mut g_mode := "app"
 mut g_theme_pref := "auto"
 mut g_autorun := true
 mut g_show_runs := false
+mut g_all_errors := false
 mut settings_open := false
 mut g_view := "run"
 mut g_example_id := "hello"
@@ -75,6 +76,7 @@ mut el_settings := 0 as i64
 mut el_settings_btn := 0 as i64
 mut el_settings_panel := 0 as i64
 mut el_show_runs_btn := 0 as i64
+mut el_all_errors_btn := 0 as i64
 mut el_theme_btn := 0 as i64
 mut el_dd_label := 0 as i64
 mut el_dd_list := 0 as i64
@@ -329,6 +331,14 @@ func T(key: str): str:
             if g_lang == "fa": ret "اجراهای اخیر" end
             ret "Recent runs"
         end
+        "all_errors":
+            if g_lang == "fa": ret "نمایش همه‌ی خطاها" end
+            ret "Show all errors"
+        end
+        "more_errors":
+            if g_lang == "fa": ret " خطای دیگر هم هست. نخست همین را درست کنید. برای دیدن همه، در تنظیمات «نمایش همه‌ی خطاها» را روشن کنید." end
+            ret " more to fix after this one. To see them all, turn on \"Show all errors\" in Settings."
+        end
         "metric_parse":
             if g_lang == "fa": ret "تجزیه" end
             ret "Parse"
@@ -416,6 +426,18 @@ func T(key: str): str:
         "mode_layout":
             if g_lang == "fa": ret "صفحه" end
             ret "Layout"
+        end
+        "theme":
+            if g_lang == "fa": ret "پوسته" end
+            ret "Theme"
+        end
+        "on":
+            if g_lang == "fa": ret "روشن" end
+            ret "on"
+        end
+        "off":
+            if g_lang == "fa": ret "خاموش" end
+            ret "off"
         end
         "theme_auto":
             if g_lang == "fa": ret "خودکار" end
@@ -530,12 +552,6 @@ func apply_dir(d: str):
     dom.SetAttr(el_html, "dir", d)
     dom.SetAttr(el_code, "dir", d)
     dom.SetAttr(el_hl, "dir", d)
-end
-
-func theme_icon(pref: str): str:
-    if pref == "light": ret "☀" end
-    if pref == "dark": ret "☾" end
-    ret "◐"
 end
 
 func end_keyword(): str:
@@ -1433,10 +1449,12 @@ end
 
 func apply_theme():
     dom.SetAttr(el_html, "data-theme", effective_theme())
-    icon_el := query("#theme .theme-ico")
-    label_el := query("#theme .theme-lbl")
-    dom.SetText(icon_el, theme_icon(g_theme_pref))
-    dom.SetText(label_el, T("theme_" + g_theme_pref))
+    name := T("theme_" + g_theme_pref)
+    hint := T("theme") + ": " + name
+    dom.SetText(query("#theme .theme-lbl"), name)
+    dom.SetAttr(el_theme_btn, "data-pref", g_theme_pref)
+    dom.SetAttr(el_theme_btn, "title", hint)
+    dom.SetAttr(el_theme_btn, "aria-label", hint)
     if g_wasm_ready: render_highlight() end
 end
 
@@ -2194,6 +2212,36 @@ func apply_fix():
     if g_wasm_ready: run_force() end
 end
 
+func is_problem_head(out: str, at: int): bool:
+    stop := line_end_of(out, at)
+    ret stop + 6 <= out.Len() and out.Substr(stop, 6) == "\n --> "
+end
+
+func is_error_head(out: str, at: int): bool:
+    line := out.Substr(at, line_end_of(out, at) - at)
+    ret line.Find("error") == 0 or line.Find("خطا") == 0
+end
+
+func first_error(out: str): str:
+    mut from := -1
+    mut stop := -1
+    mut more := 0
+    mut at := 0
+    until at < out.Len():
+        if is_problem_head(out, at):
+            if from >= 0 and stop < 0: stop = at end
+            if is_error_head(out, at):
+                if from < 0: from = at else: more++ end
+            end
+        end
+        at = line_end_of(out, at) + 1
+    end
+    if from < 0 or stop < 0: ret out end
+    block := out.Substr(from, stop - from)
+    if more == 0: ret block end
+    ret block + "\n" + more + T("more_errors") + "\n"
+end
+
 func show_error_bar(show: bool, out: str, src: str):
     hide_fix()
     clear_error_marks()
@@ -2241,7 +2289,7 @@ func show_error_bar(show: bool, out: str, src: str):
         ce := digits_at(out, le + 1)
         if ce > le + 1: col_no = out.Substr(le + 1, ce - le - 1).ToInt() end
     end
-    hs := line_start_of(out, arrow)
+    hs := line_start_of(out, arrow > 0 ? arrow - 1 : 0)
     he := line_end_of(out, hs)
     mut head := out.Substr(hs, he - hs)
     colon2 := head.Find(": ")
@@ -2272,7 +2320,12 @@ func show_error_bar(show: bool, out: str, src: str):
         k++
     end
     le_pos := line_end_of(etext, ls)
-    mut at := ls + col_no - 1
+    mut at := ls
+    mut col := 1
+    until col < col_no and at < le_pos:
+        at += u8_step(etext, at)
+        col++
+    end
     if at >= le_pos: at = ls end
     mut stop_tok := at
     until stop_tok < le_pos and is_word_byte(cc(etext, stop_tok)):
@@ -2305,8 +2358,9 @@ end
 
 func show_result(view: str, src: str, force: bool):
     key := view + "|" + g_cache_base
-    out := cache_out(view)
     failed := g_cache.failed
+    mut out := cache_out(view)
+    if failed and g_all_errors == false and g_cache.exec_us < 0: out = first_error(out) end
     if view == "run" and g_mode == "layout":
         anim.Hide()
         if failed:
@@ -2773,10 +2827,13 @@ func localize_ui():
     dom.SetText(query("#mode-seg .seg-btn[data-value=\"layout\"]"), T("mode_layout"))
     dom.SetText(query("#run span[data-view=\"run\"]"), T("run"))
     dom.SetText(query("#autorun span[data-view=\"autorun\"]"), T("autorun"))
+    hint_autorun()
     dom.SetText(query("#settings-btn span[data-view=\"settings\"]"), T("settings"))
     dom.SetAttr(el_settings_btn, "title", T("settings"))
     dom.SetText(query("#show-runs span[data-view=\"show-runs\"]"), T("runs"))
     dom.SetAttr(el_show_runs_btn, "title", T("runs"))
+    dom.SetText(query("#all-errors span[data-view=\"all-errors\"]"), T("all_errors"))
+    dom.SetAttr(el_all_errors_btn, "title", T("all_errors"))
     dom.SetText(query(".editor-pane span[data-view=\"editor\"]"), T("editor"))
     dom.SetText(query("#copy-code .icon-btn-lbl"), T("copy"))
     dom.SetText(query("#share-code .icon-btn-lbl"), T("share"))
@@ -3072,6 +3129,10 @@ func set_menu(open: bool):
     end
 end
 
+func hint_autorun():
+    dom.SetAttr(el_autorun_btn, "title", T("autorun") + ": " + T(g_autorun ? "on" : "off"))
+end
+
 func set_autorun(enabled: bool):
     g_autorun = enabled
     if enabled:
@@ -3080,8 +3141,20 @@ func set_autorun(enabled: bool):
         dom.RemoveClass(el_autorun_btn, "on")
     end
     dom.SetAttr(el_autorun_btn, "aria-pressed", enabled ? "true" : "false")
+    hint_autorun()
     dom.StoreSetStr("salam_autorun", enabled ? "1" : "0")
     if enabled and g_wasm_ready: run() end
+end
+
+func set_all_errors(enabled: bool):
+    g_all_errors = enabled
+    if enabled:
+        dom.AddClass(el_all_errors_btn, "on")
+    else:
+        dom.RemoveClass(el_all_errors_btn, "on")
+    end
+    dom.SetAttr(el_all_errors_btn, "aria-pressed", enabled ? "true" : "false")
+    dom.StoreSetStr("salam_all_errors", enabled ? "1" : "0")
 end
 
 func set_show_runs(enabled: bool):
@@ -3348,6 +3421,10 @@ func on_theme_click(): cycle_theme() end
 func on_autorun_click(): set_autorun(g_autorun == false) end
 func on_settings_click(): set_settings(settings_open == false) end
 func on_show_runs_click(): set_show_runs(g_show_runs == false) end
+func on_all_errors_click():
+    set_all_errors(g_all_errors == false)
+    if g_cache_ready and g_cache.failed: show_result(g_view, main_src(), true) end
+end
 
 func on_run_click():
     if g_view != "run":
@@ -3750,6 +3827,7 @@ func wire_events():
     dom.OnEvent(el_autorun_btn, "click", (): ret on_autorun_click() end)
     dom.OnEvent(el_settings_btn, "click", (): ret on_settings_click() end)
     dom.OnEvent(el_show_runs_btn, "click", (): ret on_show_runs_click() end)
+    dom.OnEvent(el_all_errors_btn, "click", (): ret on_all_errors_click() end)
     dom.OnEvent(el_run_btn, "click", (): ret on_run_click() end)
     dom.OnEvent(el_copy_code, "click", (): ret on_copy_code_click() end)
     dom.OnEvent(el_copy_out, "click", (): ret on_copy_out_click() end)
@@ -3907,6 +3985,7 @@ func Init():
     el_settings_btn = by_id("settings-btn")
     el_settings_panel = by_id("settings-panel")
     el_show_runs_btn = by_id("show-runs")
+    el_all_errors_btn = by_id("all-errors")
     dom.SetAttr(el_settings_btn, "aria-controls", "settings-panel")
     dom.SetAttr(el_settings_btn, "aria-expanded", "false")
     el_theme_btn = by_id("theme")
@@ -3934,6 +4013,7 @@ func Init():
     saved_autorun := dom.StoreGetStr("salam_autorun")
     if saved_autorun == "0": g_autorun = false end
     g_show_runs = dom.StoreGetStr("salam_show_runs") == "1"
+    g_all_errors = dom.StoreGetStr("salam_all_errors") == "1"
     saved_mode := dom.StoreGetStr("salam_mode")
     if saved_mode != "": g_mode = saved_mode end
     saved_view := dom.StoreGetStr("salam_view")
@@ -4003,6 +4083,7 @@ func Init():
     apply_mode(g_mode)
     set_autorun(g_autorun)
     set_show_runs(g_show_runs)
+    set_all_errors(g_all_errors)
     render_highlight()
     rebuild_dropdown()
     wire_events()

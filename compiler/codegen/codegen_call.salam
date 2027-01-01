@@ -1855,7 +1855,62 @@ func cg_call_late(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     ret cg_release_args(g, pre, held, body)
 end
 
+func cg_call_first(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): int:
+    callee := at.Get(a, n).a
+    if callee == 0 or at.Get(a, n).list.Len() == 0:
+        ret 0
+    end
+    mut first := callee
+    is_value := str.StartsWith(at.Get(a, callee).type_str, "func(")
+    if not is_value:
+        if at.KindOf(a, callee) != at.AST_MEMBER:
+            ret 0
+        end
+        first = at.Get(a, callee).a
+    end
+    if first == 0 or g.arg_ovr.Has(first):
+        ret 0
+    end
+    effect := arg_has_effect(s, a, first, 0)
+    if not effect and not (is_value and arg_reads_state(a, first, 0)):
+        ret 0
+    end
+    each arg in at.Get(a, n).list:
+        if arg_has_effect(s, a, arg, 0) or (effect and arg_reads_state(a, arg, 0)):
+            ret first
+        end
+    end
+    ret 0
+end
+
+func cg_call_after_first(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int, first: int): str:
+    mut held := Vector {} as Vector<int>
+    defer held.Free()
+    mut pre := ""
+    if str.StartsWith(at.Get(a, first).type_str, "func("):
+        g.tmpn++
+        tmp := "__o" + g.tmpn
+        pre = "void* " + tmp + " = (void*)(" + cg_expr(g, s, a, first) + "); "
+        g.arg_ovr.Put(first, tmp)
+        held.Push(first)
+    else cg_addressable(s, a, first):
+        pre = cg_hold_place(g, s, a, first, n, held)
+    else cg_can_hold_arg(a, first):
+        pre = cg_hold_arg(g, s, a, first, held)
+    end
+    body := cg_call_operands(g, s, a, n)
+    ret cg_release_args(g, pre, held, body)
+end
+
 func cg_call(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
+    first := cg_call_first(g, s, a, n)
+    if first != 0:
+        ret cg_call_after_first(g, s, a, n, first)
+    end
+    ret cg_call_operands(g, s, a, n)
+end
+
+func cg_call_operands(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     late := cg_call_late(g, s, a, n)
     if str.Len(late) > 0:
         ret cg_vec_here(g, a, n, late)

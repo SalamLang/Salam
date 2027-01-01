@@ -602,6 +602,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On the C backend, the receiver of a method call and the function value of a call run before the arguments, as on the other backends. In `make().Two(a(), b())` the call to `make()` ran after `a()` and `b()`.
 - Four more ways to grow a copy of a `Vector` or `HashMap` are E258, where the program used to read freed storage: an element placed in a struct literal (`H { items = grid.Get(0) }`, then `h.items.Push`), a lambda that copies its parameter or a captured container to a local and grows that, a callback that a function both calls and passes on, and a callback handed on through more than four functions. The check runs at compile time only, generated code is unchanged. Part of #5391.
 - A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.
 - `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.

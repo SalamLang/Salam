@@ -2878,7 +2878,9 @@ changes nothing costs no re-render. Every `each` in a page or component needs a
 key (see below), and with it each component instance keeps its variables when
 rows are inserted, removed or reordered. Writes it cannot see (inside another
 package, through a pointer or a second name for a Vector) need
-`ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A written
+`ui.Invalidate()`; `ui.ScopeRuns()` counts re-runs for tests. A handler
+that needs its event takes `(e: ui.Event)` (`e.key`, `e.value`, `e.checked`,
+`e.local_x`, `e.Prevent()`, `e.Stop()`), the same on web and native. A written
 variable needs a visible type: a literal, a typed parameter or
 `value as Type` (`items := Vector {} as Vector<str>`). It works on the web
 too, in the page block built by `salam build --platform=web`: each instance renders

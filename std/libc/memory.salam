@@ -13,6 +13,8 @@
 
 package libc
 
+import cpu.lanes
+
 const HDR := 16
 const CLASSES := 96
 const BIG_CLASS := 127
@@ -571,6 +573,76 @@ func _bytes_below(marks: i64): i64:
     ret (((low >> 7) * (0x0001020304050607 as u64)) >> 56) as i64
 end
 
+func _follows(at: i64, n: u8*): bool:
+    h := at as u8*
+    mut j := 0 as i64
+    until n[j] != 0 and h[j] == n[j]:
+        j++
+    end
+    ret n[j] == 0
+end
+
+if SALAM_ARCH_X64:
+    inline func _sixteen(c: int): u128:
+        w := (c & 255) as u64 * (0x0101010101010101 as u64)
+        ret lanes.Join(w, w)
+    end
+
+    inline func _first_bit(m: int): i64:
+        at := ((m & -m) * 0x09AF >> 12) & 15
+        ret (((0xcd7ea84fb6935210 as u64) >> ((at * 4) as u64)) & 15) as i64
+    end
+
+    func _find_byte(from: i64, c: int, len: i64): i64:
+        want := _sixteen(c)
+        mut p := from & -16
+        mut m := lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), want)) & (-1 << ((from & 15) as int))
+        until m == 0:
+            p += 16
+            if p - from >= len: ret 0 end
+            m = lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), want))
+        end
+        at := p + _first_bit(m)
+        ret at - from < len ? at : 0
+    end
+
+    func _find_end(a: i64): u64:
+        mut p := a & -16
+        mut m := lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), 0)) & (-1 << ((a & 15) as int))
+        until m == 0:
+            p += 16
+            m = lanes.Mask8(lanes.Eq8(lanes.Load(p as void*, 0), 0))
+        end
+        ret (p + _first_bit(m) - a) as u64
+    end
+
+    func _find_text(h: i64, n: u8*): i64:
+        first := _sixteen(n[0] as int)
+        second := _sixteen(n[1] as int)
+        mut p := h & -16
+        mut live := -1 << ((h & 15) as int)
+        mut carry := 0
+        until true:
+            x := lanes.Load(p as void*, 0)
+            heads := lanes.Mask8(lanes.Eq8(x, first)) & live
+            ends := lanes.Mask8(lanes.Eq8(x, 0)) & live
+            mut m := ((heads << 1) | carry) & lanes.Mask8(lanes.Eq8(x, second))
+            if (m | ends) != 0:
+                if ends != 0: m &= (ends & -ends) - 1 end
+                until m != 0:
+                    at := p + _first_bit(m) - 1
+                    if _follows(at, n): ret at end
+                    m &= m - 1
+                end
+                if ends != 0: ret 0 end
+            end
+            carry = heads >> 15
+            live = -1
+            p += 16
+        end
+    end
+end
+
 noinline func _strlen_blocks(a: i64, from: i64): u64:
     mut p := from
     mut w := _peek(p)
@@ -589,6 +661,13 @@ noinline func _strlen_blocks(a: i64, from: i64): u64:
     ret (p - a + _bytes_below(m)) as u64
 end
 
+noinline func _long_end(a: i64): u64:
+    if SALAM_ARCH_X64:
+        if lanes.Lowered(): ret (_find_end((a + 16) & -16) as i64 + ((a + 16) & -16) - a) as u64 end
+    end
+    ret _strlen_blocks(a, (a + 16) & -16)
+end
+
 noinline func _strlen_head(a: i64): u64:
     mut p := a & -8
     mut m := _zero_marks(_peek(p) | (((1 as i64) << ((a & 7) * 8)) - 1))
@@ -600,15 +679,6 @@ noinline func _strlen_head(a: i64): u64:
         p += 8
     end
     ret _strlen_blocks(a, p)
-end
-
-func _follows(at: i64, n: u8*): bool:
-    h := at as u8*
-    mut j := 0 as i64
-    until n[j] != 0 and h[j] == n[j]:
-        j++
-    end
-    ret n[j] == 0
 end
 
 func _spread(c: int): i64: ret ((c & 255) as i64) * 0x0101010101010101 end
@@ -748,6 +818,9 @@ export:
         most := (1 as u64) << 62
         len := (n < most ? n : most) as i64
         if len == 0: ret null end
+        if SALAM_ARCH_X64:
+            if lanes.Lowered(): ret _find_byte(from, c, len) as void* end
+        end
         want := _spread(c)
         mut p := from & -8
         mut live := (-1 as i64) << ((from & 7) * 8)
@@ -772,7 +845,7 @@ export:
                 if m == 0:
                     skip = 8
                     m = _zero_marks(_peek(a + 8))
-                    if m == 0: ret _strlen_blocks(a, (a + 16) & -16) end
+                    if m == 0: ret _long_end(a) end
                 end
                 ret (skip + _bytes_below(m)) as u64
             end
@@ -868,6 +941,9 @@ export:
     func strstr(h: u8*, n: u8*): u8*:
         if n[0] == 0: ret h end
         if n[1] == 0: ret strchr(h, n[0] as int) end
+        if SALAM_ARCH_X64:
+            if lanes.Lowered(): ret _find_text(h as i64, n) as u8* end
+        end
         first := _spread(n[0] as int)
         second := _spread(n[1] as int)
         from := h as i64

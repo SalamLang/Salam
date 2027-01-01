@@ -24,7 +24,7 @@ const OCB_READ := 0
 const OCB_GROW := 1
 const OCB_UNKNOWN := 2
 const OCB_GROW_KEEP := 3
-const OCB_HOPS := 4
+const OCB_HOPS := 8
 
 func ocb_named(a &: at.Ast, nid: int, name: str): bool:
     if nid == 0:
@@ -208,6 +208,65 @@ func ocb_lambda_args(s &: Sema, o &: Ow, a &: at.Ast, call: int): int:
     ret found
 end
 
+func ocb_alias(
+    s &: Sema, a &: at.Ast, pm &: SuParents, lb: int, r: int, depth: int
+): int:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and at.KindOf(a, p) == at.AST_CAST:
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if depth <= 0 or p == 0 or at.KindOf(a, p) != at.AST_VAR_DECL or at.At(a, p).a != cur:
+        ret OCB_UNKNOWN
+    end
+    name := at.At(a, p).name
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, lb, name, decls)
+    found := decls.Len()
+    decls.Free()
+    if found != 1:
+        ret OCB_UNKNOWN
+    end
+    ret ocb_name_effect(s, a, pm, lb, name, p, depth - 1)
+end
+
+func ocb_name_effect(
+    s &: Sema, a &: at.Ast, pm &: SuParents, lb: int, name: str, decl: int, depth: int
+): int:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, lb, name, refs)
+    mut grows := false
+    mut reads := true
+    mut reset := false
+    each r in refs:
+        p := su_parent(pm, r)
+        if su_in_lambda(a, pm, r) or (decl != 0 and not su_in_scope(a, pm, decl, r)) or
+            (p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r):
+            reset = true
+            continue
+        end
+        c := su_classify(s, a, pm, r)
+        if c == SU_GROW:
+            if su_ref_adds(s, a, pm, r):
+                grows = true
+            end
+        else c != SU_READ:
+            alias := ocb_alias(s, a, pm, lb, r, depth)
+            grows = grows or ocb_grows(alias)
+            reads = reads and alias == OCB_GROW
+        end
+    end
+    refs.Free()
+    if reset:
+        ret OCB_UNKNOWN
+    end
+    if grows:
+        ret reads ? OCB_GROW : OCB_GROW_KEEP
+    end
+    ret reads ? OCB_READ : OCB_UNKNOWN
+end
+
 func ocb_effect(s &: Sema, o &: Ow, a &: at.Ast, lam: int, name: str): int:
     key := lam + ":" + name
     if o.cbe.Has(key):
@@ -220,37 +279,8 @@ func ocb_effect(s &: Sema, o &: Ow, a &: at.Ast, lam: int, name: str): int:
     end
     mut pm := SuParents {}
     su_par_build(a, lb, 0, pm)
-    mut refs := Vector {} as Vector<int>
-    su_collect_refs(a, lb, name, refs)
-    mut grows := false
-    mut reads := true
-    mut reset := false
-    each r in refs:
-        p := su_parent(pm, r)
-        if su_in_lambda(a, pm, r) or
-            (p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r):
-            reset = true
-            continue
-        end
-        c := su_classify(s, a, pm, r)
-        if c == SU_GROW:
-            if su_ref_adds(s, a, pm, r):
-                grows = true
-            end
-        else c != SU_READ:
-            reads = false
-        end
-    end
-    refs.Free()
+    eff := ocb_name_effect(s, a, pm, lb, name, 0, OCB_HOPS)
     pm.Free()
-    mut eff := OCB_READ
-    if reset:
-        eff = OCB_UNKNOWN
-    else grows:
-        eff = reads ? OCB_GROW : OCB_GROW_KEEP
-    else not reads:
-        eff = OCB_UNKNOWN
-    end
     o.cbe.Put(co.Share(key), eff)
     ret eff
 end

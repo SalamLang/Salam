@@ -1002,8 +1002,14 @@ SRC
     cat >"$mixed/components/badge.salam" <<'SRC'
 // زبان: فارسی
 همگانی بخش نشان(متن):
+    برگه:
+        نوشته = متن
+    پایان
+پایان
+
+بخش برگه(نوشته):
     paragraph:
-        محتوا = متن
+        محتوا = نوشته
         رنگگ = "red"
     پایان
 پایان
@@ -1019,8 +1025,14 @@ end
 SRC
     cat >"$mixed/components/badge.salam" <<'SRC'
 pub component Badge(label):
+    Slip:
+        words = label
+    end
+end
+
+component Slip(words):
     پاراگراف:
-        content = label
+        content = words
         colr = "red"
     end
 end

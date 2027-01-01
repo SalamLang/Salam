@@ -2149,7 +2149,9 @@ KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   `S3ListPrefix` returns one page of 1000), **`google`** (service account
   `ParseServiceAccount AccessToken Authorization`), **`telegram.bot`**
   (`NewBot SendMessage SendPhoto Poll SetWebhook InlineKeyboardMarkup ...`;
-  every call is a GET, so no local file upload, and `Poll` never returns),
+  every call is a POST; `SendPhoto` and friends take a URL or `file_id`,
+  `SendPhotoFile`/`SendPhotoBytes` and the document, video, audio and voice
+  pairs upload; `Poll` never returns),
   **`webpush`** (`GenerateKeys KeysFrom Send`; new keys break every
   subscription), **`webhook`** (`VerifyHex VerifyBase64 CheckStripe CheckSlack`; check the raw body before parsing, `CheckStripe` takes `now` and a tolerance and returns a `Verdict`; it cannot spot a repeated event, keep the event id), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
   your loads), **`grpc`** (`Dial UnaryCall NewServer RegisterMethod Serve`;

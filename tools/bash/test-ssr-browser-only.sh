@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds tests/$SALAM_TEST_LANG/ssr/browser_only (en by default) with --ssr.
-# The page reads browser storage in a global that the server runs, so the
+# The page reads the browser window in a global that the server runs, so the
 # build must stop with an error at that call, not with a linker message.
 # ssr/browser_unreached has browser calls in a method, a lambda and a generic
 # that the server never runs, and must build.
@@ -20,7 +20,7 @@ export SALAM_STD="$root/std"
 cd "$work" || exit 1
 
 cp -R "$root/tests/$lang/ssr/browser_only" site
-line=$(grep -n 'StoreGetStr\|دریافت متن ذخیره' site/main.salam | head -1 | cut -d: -f1)
+line=$(grep -n 'GetStr\|دریافت خاصیت رشته ای' site/main.salam | head -1 | cut -d: -f1)
 if "$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error --lang="$lang" >build.log 2>&1; then
     echo "the build did not fail"
     exit 1

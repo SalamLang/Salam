@@ -1,0 +1,291 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package docx
+
+import conv
+import encoding.xml
+import mem
+import str
+
+struct _Style:
+    pub heading: int = 0
+    pub num: int = -1
+    pub list_level: int = 0
+end
+
+func _on(x &: xml.Document, id: int): bool:
+    if id < 0: ret false end
+    val := _attr(x, id, "val")
+    ret val != "0" and val != "false" and val != "none" and val != "off"
+end
+
+func _para_text(x &: xml.Document, id: int, prefix: str, sb &: str.StringBuilder, nested &: Vector<int>):
+    mut ids := _element_ids(x, id)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        child := ids.Get(i)
+        branch := _alternate(x, child)
+        if branch >= 0:
+            _para_text(x, branch, prefix, sb, nested)
+            continue
+        end
+        if _is_w(x, child, "p", prefix):
+            nested.Push(child)
+        else _is_w(x, child, "t", prefix):
+            text := xml.Text(x, child)
+            str.BufAppend(sb, text)
+            mem.Free(text as void*)
+        else _is_w(x, child, "tab", prefix):
+            str.BufAppend(sb, "\t")
+        else _is_w(x, child, "br", prefix) or _is_w(x, child, "cr", prefix):
+            if _attr(x, child, "type") != "page": str.BufAppend(sb, "\n") end
+        else _is_w(x, child, "noBreakHyphen", prefix):
+            str.BufAppend(sb, "-")
+        else _is_w(x, child, "pPr", prefix) or _is_w(x, child, "rPr", prefix):
+            continue
+        else _is_w(x, child, "del", prefix) or _is_w(x, child, "moveFrom", prefix):
+            continue
+        else:
+            _para_text(x, child, prefix, sb, nested)
+        end
+    end
+end
+
+func _plain(x &: xml.Document, id: int, prefix: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut nested := Vector {} as Vector<int>
+    defer nested.Free()
+    _para_text(x, id, prefix, sb, nested)
+    ret str.BufStr(sb)
+end
+
+func _style_by_id(x &: xml.Document, prefix: str, id: str): int:
+    root := xml.Root(x)
+    repeat xml.ChildCount(x, root) in i:
+        style := xml.ChildAt(x, root, i)
+        if _is_w(x, style, "style", prefix) and _attr(x, style, "styleId") == id: ret style end
+    end
+    ret -1
+end
+
+func _heading_of_name(name: str): int:
+    lower := str.Lower(name)
+    defer mem.Free(lower as void*)
+    if lower.Len() != 9 or not str.StartsWith(lower, "heading "): ret 0 end
+    p := lower as void* as u8*
+    digit := p[8] as int - 48
+    ret digit >= 1 and digit <= 9 ? digit : 0
+end
+
+func _outline(x &: xml.Document, ppr: int, prefix: str): int:
+    if ppr < 0: ret -1 end
+    node := _child(x, ppr, "outlineLvl", prefix)
+    if node < 0: ret -1 end
+    ret conv.ParseIntOr(_attr(x, node, "val"), -1) as int
+end
+
+func _numbering_of(x &: xml.Document, ppr: int, prefix: str, style &: _Style):
+    if ppr < 0: ret end
+    num := _child(x, ppr, "numPr", prefix)
+    if num < 0: ret end
+    level := _child(x, num, "ilvl", prefix)
+    id := _child(x, num, "numId", prefix)
+    if level >= 0: style.list_level = conv.ParseIntOr(_attr(x, level, "val"), 0) as int end
+    if id >= 0: style.num = conv.ParseIntOr(_attr(x, id, "val"), -1) as int end
+end
+
+func _paragraph_style(d &: Document, paragraph: int): _Style:
+    mut out := _Style {}
+    main := d._parts.Ref(d._main)
+    ppr := _child(main.dom, paragraph, "pPr", d._prefix)
+    if ppr < 0: ret out end
+    mut outline := _outline(main.dom, ppr, d._prefix)
+    _numbering_of(main.dom, ppr, d._prefix, out)
+    ref := _child(main.dom, ppr, "pStyle", d._prefix)
+    if ref >= 0 and d._styles >= 0:
+        styles := d._parts.Ref(d._styles)
+        mut id := _attr(main.dom, ref, "val")
+        mut depth := 0
+        until id != "" and depth < 16:
+            style := _style_by_id(styles.dom, d._prefix, id)
+            if style < 0: break end
+            style_ppr := _child(styles.dom, style, "pPr", d._prefix)
+            if outline < 0: outline = _outline(styles.dom, style_ppr, d._prefix) end
+            if outline < 0:
+                name := _child(styles.dom, style, "name", d._prefix)
+                level := _heading_of_name(_attr(styles.dom, name, "val"))
+                if level > 0: outline = level - 1 end
+            end
+            if out.num < 0: _numbering_of(styles.dom, style_ppr, d._prefix, out) end
+            base := _child(styles.dom, style, "basedOn", d._prefix)
+            id = _attr(styles.dom, base, "val")
+            depth++
+        end
+    end
+    if outline >= 0 and outline <= 8: out.heading = outline + 1 end
+    ret out
+end
+
+func _ordered(d &: Document, num: int, level: int): bool:
+    if d._numbering < 0: ret false end
+    part := d._parts.Ref(d._numbering)
+    root := xml.Root(part.dom)
+    mut abstract_id := ""
+    repeat xml.ChildCount(part.dom, root) in i:
+        node := xml.ChildAt(part.dom, root, i)
+        if not _is_w(part.dom, node, "num", d._prefix): continue end
+        if conv.ParseIntOr(_attr(part.dom, node, "numId"), -1) as int != num: continue end
+        ref := _child(part.dom, node, "abstractNumId", d._prefix)
+        abstract_id = _attr(part.dom, ref, "val")
+    end
+    repeat xml.ChildCount(part.dom, root) in i:
+        node := xml.ChildAt(part.dom, root, i)
+        if not _is_w(part.dom, node, "abstractNum", d._prefix): continue end
+        if _attr(part.dom, node, "abstractNumId") != abstract_id: continue end
+        repeat xml.ChildCount(part.dom, node) in k:
+            lvl := xml.ChildAt(part.dom, node, k)
+            if not _is_w(part.dom, lvl, "lvl", d._prefix): continue end
+            if conv.ParseIntOr(_attr(part.dom, lvl, "ilvl"), -1) as int != level: continue end
+            fmt := _attr(part.dom, _child(part.dom, lvl, "numFmt", d._prefix), "val")
+            ret fmt != "" and fmt != "bullet" and fmt != "none"
+        end
+    end
+    ret false
+end
+
+func _cell_text(d &: Document, id: int, sb &: str.StringBuilder, first &: bool):
+    main := d._parts.Ref(d._main)
+    mut ids := _kids(main.dom, id, d._prefix)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        child := ids.Get(i)
+        if _is_w(main.dom, child, "p", d._prefix):
+            if not first: str.BufAppend(sb, "\n") end
+            first = false
+            text := _plain(main.dom, child, d._prefix)
+            str.BufAppend(sb, text)
+            mem.Free(text as void*)
+        else _is_w(main.dom, child, "tbl", d._prefix) or _is_w(main.dom, child, "tr", d._prefix) or
+            _is_w(main.dom, child, "tc", d._prefix):
+            _cell_text(d, child, sb, first)
+        end
+    end
+end
+
+func _table(d &: Document, id: int): Block:
+    mut block := Block { kind = block_table }
+    main := d._parts.Ref(d._main)
+    mut rows := _kids(main.dom, id, d._prefix)
+    defer rows.Free()
+    repeat rows.Len() in i:
+        if not _is_w(main.dom, rows.Get(i), "tr", d._prefix): continue end
+        mut cells := _kids(main.dom, rows.Get(i), d._prefix)
+        defer cells.Free()
+        mut row := Row {}
+        repeat cells.Len() in k:
+            if not _is_w(main.dom, cells.Get(k), "tc", d._prefix): continue end
+            mut sb := str.NewBuilder()
+            mut first := true
+            _cell_text(d, cells.Get(k), sb, first)
+            row.cells.Push(str.BufStr(sb))
+            str.BufFree(sb)
+        end
+        block.rows.Push(row)
+    end
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat block.rows.Len() in i:
+        if i > 0: str.BufAppend(sb, "\n") end
+        row := block.rows.Get(i)
+        repeat row.cells.Len() in k:
+            if k > 0: str.BufAppend(sb, "\t") end
+            str.BufAppend(sb, row.cells.Get(k))
+        end
+    end
+    block.text = str.BufStr(sb)
+    ret block
+end
+
+func _paragraph_blocks(d &: Document, id: int, out &: Vector<Block>):
+    main := d._parts.Ref(d._main)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    mut nested := Vector {} as Vector<int>
+    defer nested.Free()
+    _para_text(main.dom, id, d._prefix, sb, nested)
+    mut block := Block { kind = block_paragraph, text = str.BufStr(sb) }
+    style := _paragraph_style(d, id)
+    if style.heading > 0:
+        block.kind = block_heading
+        block.level = style.heading
+    else style.num > 0:
+        block.kind = block_list_item
+        block.level = style.list_level
+        block.ordered = _ordered(d, style.num, style.list_level)
+    end
+    out.Push(block)
+    repeat nested.Len() in i: _paragraph_blocks(d, nested.Get(i), out) end
+end
+
+@en "Blocks"
+@fa "بلوک‌های سند"
+pub func Blocks(d &: Document): Vector<Block>:
+    mut out := Vector {} as Vector<Block>
+    if d._main < 0: ret out end
+    main := d._parts.Ref(d._main)
+    mut ids := _kids(main.dom, _body(d), d._prefix)
+    defer ids.Free()
+    repeat ids.Len() in i:
+        child := ids.Get(i)
+        if _is_w(main.dom, child, "p", d._prefix):
+            _paragraph_blocks(d, child, out)
+        else _is_w(main.dom, child, "tbl", d._prefix):
+            out.Push(_table(d, child))
+        end
+    end
+    ret out
+end
+
+@en "FreeBlocks"
+@fa "آزادکردن بلوک‌ها"
+pub func FreeBlocks(blocks &: Vector<Block>):
+    repeat blocks.Len() in i:
+        block := blocks.Get(i)
+        mem.Free(block.text as void*)
+        repeat block.rows.Len() in r:
+            mut cells := block.rows.Get(r).cells
+            repeat cells.Len() in k: mem.Free(cells.Get(k) as void*) end
+            cells.Free()
+        end
+        mut rows := block.rows
+        rows.Free()
+    end
+    blocks.Free()
+    blocks = Vector {} as Vector<Block>
+end
+
+@en "Text"
+@fa "متن سند"
+pub func Text(d &: Document): str:
+    mut blocks := Blocks(d)
+    defer FreeBlocks(blocks)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat blocks.Len() in i:
+        if i > 0: str.BufAppend(sb, "\n") end
+        str.BufAppend(sb, blocks.Get(i).text)
+    end
+    ret str.BufStr(sb)
+end

@@ -2151,7 +2151,8 @@ On x86-64:
   where a multiply counts as 4, a call as 11 and a divide as 21) and the other
   has at most four instructions, the large arm moves behind the function. The
   short path then runs without a taken jump. Smaller arms stay, because moving
-  them made some loops slower;
+  them made some loops slower, except an arm that writes out the full print
+  buffer: it runs once per 64 KB of text and always moves;
 - `pibulk`: partial inlining also splits a function without calls when the part
   that stays behind costs 120 to 320, such as the code for many digits in the
   number printer. The one digit case is then done in the loop;

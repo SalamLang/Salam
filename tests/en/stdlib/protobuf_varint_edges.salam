@@ -1,0 +1,141 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import encoding.protobuf
+import mem
+
+const GUARD := 16
+
+func mix(x: int): u64:
+    mut z := (x as u64) * (0x9e3779b97f4a7c15 as u64)
+    z = (z ^ (z >> 30)) * (0xbf58476d1ce4e5b9 as u64)
+    ret z ^ (z >> 31)
+end
+
+func plain(bytes: u8*, size: int, at: int, value &: u64, stop &: int): str:
+    mut result := 0 as u64
+    repeat 10 in i:
+        stop = at + i
+        if at + i >= size: ret "protobuf.truncated" end
+        b := bytes[at + i] as u64
+        if i == 9 and b > 1:
+            stop = at
+            ret "protobuf.varint_overflow"
+        end
+        result |= (b & 127) << ((i * 7) as u64)
+        if b < 128:
+            value = result
+            stop = at + i + 1
+            ret ""
+        end
+    end
+    ret "unreachable"
+end
+
+func same(bytes: u8*, size: int, at: int): bool:
+    mut want := 0 as u64
+    mut stop := 0
+    code := plain(bytes, size, at, want, stop)
+    mut r := compress.ByteReader { data = bytes as void*, len = size, pos = at }
+    try:
+        got := try protobuf.ReadVarint(r)
+        ret code == "" and got == want and r.pos == stop and not r.bad
+    catch e:
+        ret e.code == code and e.offset == stop
+    end
+end
+
+func read_round(seed: int): int:
+    size := (mix(seed) % 24) as int
+    block := mem.MustAllocate((size + 1) as u64) as u8*
+    defer mem.Free(block as void*)
+    heavy := seed % 4
+    repeat size in i:
+        h := mix(seed * 64 + i)
+        mut b := (h & 255) as int
+        if heavy == 1: b |= 128 end
+        if heavy == 2 and h % 11 != 0: b = 128 + (h >> 60) as int end
+        if heavy == 3: b = h % 9 == 0 ? (h >> 62) as int : 255 end
+        block[i] = b as u8
+    end
+    mut wrong := 0
+    repeat size + 1 in at:
+        if not same(block, size, at): wrong++ end
+    end
+    ret wrong
+end
+
+func write_round(n: u64, room: int): bool:
+    block := mem.MustAllocate((room + GUARD) as u64) as u8*
+    repeat room + GUARD in i: block[i] = 0xa5 end
+    mut b := compress.ByteBuf { data = block as void*, len = room - 10, cap = room }
+    protobuf.WriteVarint(b, n)
+    bytes := b.data as u8*
+    mut left := n
+    mut at := room - 10
+    mut ok := true
+    until left > 127:
+        if bytes[at] as u64 != ((left & 127) | 128): ok = false end
+        left >>= 7
+        at++
+    end
+    if bytes[at] as u64 != left or b.len != at + 1: ok = false end
+    repeat room - 10 in i:
+        if bytes[i] != 0xa5: ok = false end
+    end
+    repeat GUARD in i:
+        if bytes[room + i] != 0xa5: ok = false end
+    end
+    mut r := compress.ReaderFromBuf(b)
+    r.pos = room - 10
+    try:
+        if try protobuf.ReadVarint(r) != n or r.pos != b.len: ok = false end
+    catch _:
+        ok = false
+    end
+    mem.Free(b.data)
+    ret ok
+end
+
+func main:
+    mut wrong := 0
+    repeat 20000 in seed: wrong += read_round(seed) end
+    println "read", wrong
+    wrong = 0
+    repeat 64 in k:
+        edge := (1 as u64) << (k as u64)
+        each room in [10, 11, 37]:
+            if not write_round(edge, room): wrong++ end
+            if not write_round(edge - 1, room): wrong++ end
+            if not write_round(edge | (mix(k) % edge), room): wrong++ end
+        end
+    end
+    if not write_round(~(0 as u64), 10): wrong++ end
+    println "write", wrong
+    mut small := compress.NewByteBufCap(1)
+    defer compress.BufFree(small)
+    repeat 300 in i: protobuf.WriteVarint(small, mix(i) >> ((i % 64) as u64)) end
+    mut r := compress.ReaderFromBuf(small)
+    mut bad := 0
+    try:
+        repeat 300 in i:
+            if try protobuf.ReadVarint(r) != mix(i) >> ((i % 64) as u64): bad++ end
+        end
+    catch e:
+        println e.code, e.offset
+    end
+    println "grow", bad, r.pos == small.len
+end

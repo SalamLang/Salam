@@ -1,0 +1,228 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ast
+
+include "common.salam"
+
+pub enum Node:
+    LitInt(v: i64)
+    LitBool(b: bool)
+    LitByte(b: u8)
+    Var(id: u32)
+    Neg(a: u32)
+    Not(a: u32)
+    BitNot(a: u32)
+    Abs(a: u32)
+    Add(a: u32, b: u32)
+    Sub(a: u32, b: u32)
+    Mul(a: u32, b: u32)
+    Xor(a: u32, b: u32)
+    And(a: u32, b: u32)
+    Or(a: u32, b: u32)
+    Shl(a: u32, shift: u8)
+    Shr(a: u32, shift: u8)
+    CmpEq(a: u32, b: u32)
+    CmpLt(a: u32, b: u32)
+    IfElse(cond: u32, t: u32, e: u32)
+    LetBind(id: u32, init: u32, body: u32, is_mut: bool)
+end
+
+pub struct Forest:
+    pub nodes: Vector<Node> = Vector {} as Vector<Node>
+    pub roots: Vector<u32> = Vector {} as Vector<u32>
+end
+
+func leaf(r: u64): Node:
+    ret match (r & 3) as int:
+        0: Node.LitInt((((r as i64) - 1073741824) & 65535) - 32768) end
+        1: Node.LitBool(((r >> 2) & 1) != 0) end
+        2: Node.LitByte(((r >> 3) & 255) as u8) end
+        else: Node.Var(((r >> 4) & 63) as u32) end
+    end
+end
+
+func unary(kind: int, a: u32, shift: u8): Node:
+    ret match kind:
+        0: Node.Neg(a) end
+        1: Node.Not(a) end
+        2: Node.BitNot(a) end
+        3: Node.Abs(a) end
+        4: Node.Shl(a, shift) end
+        else: Node.Shr(a, shift) end
+    end
+end
+
+func binary(kind: int, a: u32, b: u32): Node:
+    ret match kind:
+        0: Node.Add(a, b) end
+        1: Node.Sub(a, b) end
+        2: Node.Mul(a, b) end
+        3: Node.Xor(a, b) end
+        4: Node.And(a, b) end
+        5: Node.Or(a, b) end
+        6: Node.CmpEq(a, b) end
+        else: Node.CmpLt(a, b) end
+    end
+end
+
+func split(rng &: u64, room: u64): u64:
+    rng = common.Lcg(rng)
+    ret 1 + (rng >> 32) % room
+end
+
+func build(nodes &: Vector<Node>, rng &: u64, budget: u64): u32:
+    rng = common.Lcg(rng)
+    r := rng >> 32
+    mut node := Node.LitInt(0)
+    if budget <= 1: node = leaf(r)
+    else budget == 2:
+        node = unary((r % 6) as int, build(nodes, rng, 1), ((r >> 4) & 7) as u8)
+    else budget == 3:
+        a := build(nodes, rng, 1)
+        b := build(nodes, rng, 1)
+        node = binary((r & 7) as int, a, b)
+    else:
+        rest := budget - 1
+        kind := (r % 16) as int
+        if kind < 6:
+            node = unary(kind, build(nodes, rng, rest), ((r >> 5) & 7) as u8)
+        else kind < 14:
+            left := split(rng, rest - 1)
+            a := build(nodes, rng, left)
+            b := build(nodes, rng, rest - left)
+            node = binary(kind - 6, a, b)
+        else:
+            s1 := split(rng, rest - 2)
+            s2 := split(rng, rest - s1 - 1)
+            a := build(nodes, rng, s1)
+            b := build(nodes, rng, s2)
+            c := build(nodes, rng, rest - s1 - s2)
+            if kind == 14: node = Node.IfElse(a, b, c)
+            else:
+                node = Node.LetBind(((r >> 6) & 63) as u32, a, b, ((r >> 12) & 1) != 0)
+            end
+        end
+    end
+    nodes.Push(node)
+    ret (nodes.Len() - 1) as u32
+end
+
+func eval(nodes: Node*, at: u32, env: u64): u64:
+    match nodes[at]:
+        LitInt(v): ret v as u64 end
+        LitBool(b): ret b ? 1 : 0 end
+        LitByte(b): ret b end
+        Var(id): ret (env ^ ((id as u64) * 0x9e3779b97f4a7c15)) & 0xffffffff end
+        Neg(a): ret -eval(nodes, a, env) end
+        Not(a): ret eval(nodes, a, env) == 0 ? 1 : 0 end
+        BitNot(a): ret ~eval(nodes, a, env) end
+        Abs(a):
+            v := eval(nodes, a, env) as i64
+            ret (v < 0 ? -v : v) as u64
+        end
+        Add(a, b): ret eval(nodes, a, env) + eval(nodes, b, env) end
+        Sub(a, b): ret eval(nodes, a, env) - eval(nodes, b, env) end
+        Mul(a, b): ret eval(nodes, a, env) * (eval(nodes, b, env) | 1) end
+        Xor(a, b): ret eval(nodes, a, env) ^ eval(nodes, b, env) end
+        And(a, b): ret eval(nodes, a, env) & eval(nodes, b, env) end
+        Or(a, b): ret eval(nodes, a, env) | eval(nodes, b, env) end
+        Shl(a, shift): ret eval(nodes, a, env) << ((shift & 31) as u64) end
+        Shr(a, shift): ret eval(nodes, a, env) >> ((shift & 31) as u64) end
+        CmpEq(a, b): ret eval(nodes, a, env) == eval(nodes, b, env) ? 1 : 0 end
+        CmpLt(a, b):
+            left := eval(nodes, a, env) as i64
+            right := eval(nodes, b, env) as i64
+            ret left < right ? 1 : 0
+        end
+        IfElse(cond, t, e):
+            if (eval(nodes, cond, env) & 1) != 0: ret eval(nodes, t, env) end
+            ret eval(nodes, e, env)
+        end
+        LetBind(id, init, body, is_mut):
+            bound := eval(nodes, init, env)
+            salt := is_mut ? 17 as u64 : 3 as u64
+            ret eval(nodes, body, env ^ (bound + id as u64 + salt))
+        end
+    end
+end
+
+func fold_pair(nodes: Node*, a: u32, b: u32, kind: u64): u64:
+    match nodes[a]:
+        LitInt(x):
+            match nodes[b]:
+                LitInt(y):
+                    both := kind == 1 ? x + y : kind == 2 ? x - y : x * y
+                    ret both as u64 ^ kind
+                end
+                else: ret 0 end
+            end
+        end
+        else: ret 0 end
+    end
+end
+
+func fold_negation(nodes: Node*, a: u32): u64:
+    ret match nodes[a]:
+        LitInt(v): (-v) as u64 ^ 4 end
+        else: 0 as u64 end
+    end
+end
+
+func fold_choice(nodes: Node*, a: u32, yes: u64, no: u64): u64:
+    ret match nodes[a]:
+        LitBool(b): b ? yes : no end
+        else: 0 as u64 end
+    end
+end
+
+func fold_node(nodes: Node*, at: int): u64:
+    ret match nodes[at]:
+        Add(a, b): fold_pair(nodes, a, b, 1) end
+        Sub(a, b): fold_pair(nodes, a, b, 2) end
+        Mul(a, b): fold_pair(nodes, a, b, 3) end
+        Neg(a): fold_negation(nodes, a) end
+        IfElse(cond, t, e): fold_choice(nodes, cond, t as u64 + 5, e as u64 + 6) end
+        Not(a): fold_choice(nodes, a, 7, 8) end
+        else: 0 as u64 end
+    end
+end
+
+pub func GenForest(trees: int, size: int): Forest:
+    mut forest := Forest {}
+    forest.nodes.Reserve(trees * size)
+    forest.roots.Reserve(trees)
+    mut rng := 0x123456789abcdef0 as u64
+    repeat trees: forest.roots.Push(build(forest.nodes, rng, size as u64)) end
+    ret forest
+end
+
+pub func FreeForest(forest &: Forest):
+    forest.nodes.Free()
+    forest.roots.Free()
+end
+
+pub noinline func FoldForest(forest &: Forest, rounds: int): u64:
+    nodes := forest.nodes.data
+    base := common.Opaque(1)
+    mut acc := 0xcbf29ce484222325 as u64
+    repeat rounds in r:
+        env := common.Mix(r as u64 + base)
+        repeat forest.roots.Len() in i:
+            acc = common.Fold(acc, eval(nodes, forest.roots.Get(i), env))
+        end
+    end
+    mut hits := 0 as u64
+    repeat forest.nodes.Len() in i: hits += fold_node(nodes, i) end
+    ret common.Fold(acc, hits)
+end

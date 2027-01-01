@@ -3779,6 +3779,21 @@ func lo_live_written(a &: at.Ast, container: int, name: str): int:
     ret 0
 end
 
+// The place of a state attribute in the table, or -1 when it is a plain one here.
+func lo_live_of(a &: at.Ast, container: int, attr: at.Node): int:
+    i := lp.LiveAttr(attr.name)
+    if i < 0 or attr.a == 0:
+        ret -1
+    end
+    only := lp.LiveAt(i).only
+    if only.Len() > 0 and (at.KindOf(a, attr.a) == at.AST_LITERAL or
+        only.Find("|" + at.Get(a, container).name + "|") < 0 or
+        lo_live_written(a, container, lp.LiveAt(i).data) != 0):
+        ret -1
+    end
+    ret i
+end
+
 func lo_live_done(done: Vector<int>, id: int): bool:
     each d in done:
         if d == id:
@@ -3910,7 +3925,8 @@ func lo_live_expand(
     out &: Vector<int>,
     iid: int,
     container: int,
-    done &: Vector<int>
+    done &: Vector<int>,
+    fr &: LoFrame
 ):
     item := at.Get(a, iid)
     live := lp.LiveAt(lp.LiveAttr(item.name))
@@ -3948,7 +3964,8 @@ func lo_live_expand(
         ex.errors++
         ret
     end
-    tk := at.KindOf(a, item.a)
+    // A component may be given a fixed value or a condition, which cannot be written.
+    tk := at.KindOf(a, subst_value(a, item.a, fr))
     two_way := tk == at.AST_IDENTIFIER or tk == at.AST_MEMBER or tk == at.AST_INDEX
     if live.num.Len() > 0:
         lo_live_note_number(live.data)
@@ -3999,15 +4016,25 @@ func lo_state_items(ex &: LoExpand, a &: at.Ast, container: int, fr &: LoFrame):
     repeat at.ChildCount(a, container) in i:
         cid := at.Child(a, container, i)
         ci := at.Get(a, cid)
-        if ci.kind == at.AST_LAYOUT_ATTR and lp.LiveAttr(ci.name) >= 0 and ci.a != 0:
-            lo_live_expand(ex, a, items, cid, container, done)
+        if ci.kind == at.AST_LAYOUT_ATTR and lo_live_of(a, container, ci) >= 0:
+            lo_live_expand(ex, a, items, cid, container, done, fr)
         end
     end
     repeat at.ChildCount(a, container) in i:
         cid := at.Child(a, container, i)
         ci := at.Get(a, cid)
         if ci.kind == at.AST_LAYOUT_ATTR and ci.a != 0:
-            if lp.LiveAttr(ci.name) >= 0 or lo_live_done(done, cid):
+            if lo_live_of(a, container, ci) >= 0:
+                // 'details' keeps 'open' too, so its first HTML is right without a script.
+                if ci.name == "open" or ci.name == "باز":
+                    el := at.Get(a, container).name
+                    if el == "details" or el == "جزئیات":
+                        items.Push(cid)
+                    end
+                end
+                continue
+            end
+            if lo_live_done(done, cid):
                 continue
             end
             if is_bind_attr(ci.name):
@@ -4026,7 +4053,8 @@ func lo_state_any(a &: at.Ast, nid: int): bool:
     end
     n := at.Get(a, nid)
     if n.kind == at.AST_LAYOUT_ATTR:
-        ret is_bind_attr(n.name) or lp.LiveAttr(n.name) >= 0
+        ret is_bind_attr(n.name) or lp.LiveAlways(n.name) or
+            (lp.LiveAttr(n.name) >= 0 and at.KindOf(a, n.a) != at.AST_LITERAL)
     end
     if n.kind == at.AST_LAMBDA:
         ret false

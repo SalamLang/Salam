@@ -1,0 +1,505 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package numbers
+
+import conv
+import conv.numfmt
+import math
+import mem
+import sort
+
+include "common.salam"
+
+extern:
+    func memcmp(a: void*, b: void*, n: usize): int
+end
+
+const DT := 0.01
+const SOLAR := 4.0 * 3.141592653589793 * 3.141592653589793
+const DAYS := 365.24
+const PARTICLE_W := 1048576 as i64
+const TABLE_SIZE := 1048576
+
+struct Body:
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub mass: f64 = 0.0
+end
+
+struct Particle:
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub vx: i64 = 0
+    pub vy: i64 = 0
+end
+
+func pow10(d: int): u64:
+    mut p := 1 as u64
+    repeat d: p *= 10 end
+    ret p
+end
+
+inline func popcount(bits: u64): u64:
+    mut x := bits
+    x -= (x >> 1) & 0x5555555555555555
+    x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0f
+    ret (x * 0x0101010101010101) >> 56
+end
+
+func parse_u64(text: str): u64 throw:
+    p := (text as void*) as u8*
+    mut i := 0
+    mut value := 0 as u64
+    mut digit := p[0] as u64 - 48
+    until digit <= 9 and i < 19:
+        value = value * 10 + digit
+        i++
+        digit = p[i] as u64 - 48
+    end
+    if digit <= 9:
+        if value > 1844674407370955161 or (value == 1844674407370955161 and digit > 5):
+            throw Error.New(ErrorKind.OutOfRange, "number does not fit in 64 bits")
+        end
+        value = value * 10 + digit
+        i++
+    end
+    if i == 0 or p[i] != 0: throw Error.New(ErrorKind.Syntax, "invalid number") end
+    ret value
+end
+
+inline func next31(rng &: u64): u64:
+    rng = common.Lcg(rng)
+    ret rng >> 33
+end
+
+func sift_down(a: Vector<i64>, start: int, limit: int):
+    mut root := start
+    until true:
+        left := 2 * root + 1
+        if left >= limit: ret end
+        child := (left + 1 < limit and a.Get(left) < a.Get(left + 1)) ? left + 1 : left
+        above := a.Get(root)
+        below := a.Get(child)
+        if above >= below: ret end
+        a.Set(root, below)
+        a.Set(child, above)
+        root = child
+    end
+end
+
+func heap_sort(a: Vector<i64>):
+    n := a.Len()
+    mut i := n / 2
+    until i > 0:
+        i--
+        sift_down(a, i, n)
+    end
+    mut limit := n
+    until limit > 1:
+        limit--
+        top := a.Get(0)
+        a.Set(0, a.Get(limit))
+        a.Set(limit, top)
+        sift_down(a, 0, limit)
+    end
+end
+
+func new_bodies(): Body[5]:
+    mut b := [
+        Body { mass = SOLAR }
+        Body {
+            x = 4.841431442464721,
+            y = -1.1603200440274284,
+            z = -0.10362204447112311,
+            vx = 0.001660076642744037 * DAYS,
+            vy = 0.007699011184197404 * DAYS,
+            vz = -6.90460016972063e-5 * DAYS,
+            mass = 0.0009547919384243266 * SOLAR
+        }
+        Body {
+            x = 8.34336671824458,
+            y = 4.124798564124305,
+            z = -0.4035234171143214,
+            vx = -0.002767425107268624 * DAYS,
+            vy = 0.004998528012349172 * DAYS,
+            vz = 2.3041729757376393e-5 * DAYS,
+            mass = 0.0002858859806661308 * SOLAR
+        }
+        Body {
+            x = 12.894369562139131,
+            y = -15.111151401698631,
+            z = -0.22330757889265573,
+            vx = 0.002964601375647616 * DAYS,
+            vy = 0.0023784717395948095 * DAYS,
+            vz = -2.9658956854023756e-5 * DAYS,
+            mass = 4.366244043351563e-5 * SOLAR
+        }
+        Body {
+            x = 15.379697114850917,
+            y = -25.919314609987964,
+            z = 0.17925877295037118,
+            vx = 0.0026806777249038932 * DAYS,
+            vy = 0.001628241700382423 * DAYS,
+            vz = -9.515922545197159e-5 * DAYS,
+            mass = 5.1513890204661145e-5 * SOLAR
+        }
+    ]
+    mut px := 0.0
+    mut py := 0.0
+    mut pz := 0.0
+    repeat 5 in i:
+        px += b[i].vx * b[i].mass
+        py += b[i].vy * b[i].mass
+        pz += b[i].vz * b[i].mass
+    end
+    b[0].vx = -px / SOLAR
+    b[0].vy = -py / SOLAR
+    b[0].vz = -pz / SOLAR
+    ret b
+end
+
+func energy(b &: Body[5]): f64:
+    mut e := 0.0
+    repeat 5 in i:
+        e += 0.5 * b[i].mass * (b[i].vx * b[i].vx + b[i].vy * b[i].vy + b[i].vz * b[i].vz)
+        mut j := i + 1
+        until j < 5:
+            dx := b[i].x - b[j].x
+            dy := b[i].y - b[j].y
+            dz := b[i].z - b[j].z
+            e -= b[i].mass * b[j].mass / math.Sqrt(dx * dx + dy * dy + dz * dz)
+            j++
+        end
+    end
+    ret e
+end
+
+func advance(b &: Body[5]):
+    repeat 5 in i:
+        mut j := i + 1
+        until j < 5:
+            dx := b[i].x - b[j].x
+            dy := b[i].y - b[j].y
+            dz := b[i].z - b[j].z
+            d2 := dx * dx + dy * dy + dz * dz
+            mag := DT / (d2 * math.Sqrt(d2))
+            mi := b[i].mass
+            mj := b[j].mass
+            b[i].vx -= dx * mj * mag
+            b[i].vy -= dy * mj * mag
+            b[i].vz -= dz * mj * mag
+            b[j].vx += dx * mi * mag
+            b[j].vy += dy * mi * mag
+            b[j].vz += dz * mi * mag
+            j++
+        end
+    end
+    repeat 5 in k:
+        b[k].x += DT * b[k].vx
+        b[k].y += DT * b[k].vy
+        b[k].z += DT * b[k].vz
+    end
+end
+
+func particles_step(ps: Vector<Particle>):
+    repeat ps.Len() in i:
+        mut p := ps.Get(i)
+        p.vy++
+        p.x += p.vx
+        p.y += p.vy
+        if p.x < 0:
+            p.x = -p.x
+            p.vx = -p.vx
+        end
+        if p.x >= PARTICLE_W:
+            p.x = 2 * (PARTICLE_W - 1) - p.x
+            p.vx = -p.vx
+        end
+        if p.y < 0:
+            p.y = -p.y
+            p.vy = -p.vy
+        end
+        if p.y >= PARTICLE_W:
+            p.y = 2 * (PARTICLE_W - 1) - p.y
+            p.vy = -p.vy
+        end
+        ps.Set(i, p)
+    end
+end
+
+inline func blend(h: u64, v: i64): u64: ret h * 1000003 + (v as u64) end
+
+inline func table_slot(key: u64, mask: int): int:
+    ret ((key * 11400714819323198485) >> 44) as int & mask
+end
+
+func table_insert(keys: Vector<u64>, vals: Vector<u64>, key: u64, value: u64):
+    mask := keys.Len() - 1
+    mut i := table_slot(key, mask)
+    until true:
+        found := keys.Get(i)
+        if found == 0:
+            keys.Set(i, key)
+            vals.Set(i, value)
+            ret
+        end
+        if found == key:
+            vals.Set(i, value)
+            ret
+        end
+        i = (i + 1) & mask
+    end
+end
+
+func table_lookup(keys: Vector<u64>, vals: Vector<u64>, key: u64): u64:
+    mask := keys.Len() - 1
+    mut i := table_slot(key, mask)
+    until true:
+        found := keys.Get(i)
+        if found == 0: ret 0 end
+        if found == key: ret vals.Get(i) + 1 end
+        i = (i + 1) & mask
+    end
+end
+
+pub func GenDecimals(n: int): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    repeat n in i:
+        d := 1 + (common.Mix((i as u64) ^ 0x9e3779b97f4a7c15) % 19) as int
+        lo := pow10(d - 1)
+        span := pow10(d) - lo
+        out.Push(conv.FormatUint(lo + common.Mix(i as u64) % span))
+    end
+    ret out
+end
+
+pub func GenBits(words: int, count: int, shift: u64): Vector<u64>:
+    mut out := Vector {} as Vector<u64>
+    out.Zeros(words)
+    repeat count in i:
+        if (common.Mix(i as u64 + shift) & 1) == 0:
+            out.Set(i / 64, out.Get(i / 64) | (1 as u64 << ((i % 64) as u64)))
+        end
+    end
+    ret out
+end
+
+pub func GenFloats(n: int): Vector<f64>:
+    mut out := Vector {} as Vector<f64>
+    out.Reserve(n)
+    scales := [10.0, 100.0, 1000.0, 10000.0]
+    repeat n in i:
+        h := common.Mix(i as u64 + 0x9e3779b97f4a7c15)
+        kind := i & 3
+        sign := (h >> 63) << 63
+        if kind < 2:
+            whole := (h % (kind == 0 ? 1000001 : 100000000) as u64) as f64
+            mag := kind == 0 ? whole : whole / scales[((h >> 28) & 3) as int]
+            out.Push(sign != 0 ? -mag : mag)
+        else:
+            exp := kind == 2 ? 980 + (h >> 52) % 41 : 1040 + (h >> 52) % 51
+            out.Push(common.F64FromBits(sign | (exp << 52) | (h & 0xfffffffffffff)))
+        end
+    end
+    ret out
+end
+
+pub noinline func VecSum(data: Vector<u64>): u64:
+    mut sum := 0 as u64
+    repeat data.Len() in i: sum += data.Get(i) end
+    ret sum
+end
+
+pub noinline func BytesEq(a: Vector<u8>, b: Vector<u8>): u64:
+    if a.Len() != b.Len(): ret 0 end
+    if memcmp(a.data as void*, b.data as void*, a.Len() as usize) != 0: ret 0 end
+    ret common.Fold(1, a.Len() as u64)
+end
+
+pub noinline func UintToStr(vals: Vector<u64>): u64:
+    mut acc := 0 as u64
+    repeat vals.Len() in i:
+        text := conv.FormatUint(vals.Get(i))
+        n := text.Len()
+        acc = common.Fold(acc, n as u64)
+        if n > 0:
+            p := (text as void*) as u8*
+            acc = common.Fold(acc, (p[0] as u64) + (p[n - 1] as u64))
+        end
+        mem.Free(text as void*)
+    end
+    ret acc
+end
+
+pub noinline func StrToUint(texts: Vector<str>): u64:
+    mut sum := 0 as u64
+    repeat texts.Len() in i:
+        sum += try parse_u64(texts.Get(i)) catch 0
+    end
+    ret sum
+end
+
+pub noinline func BitsetAnd(a: Vector<u64>, b: Vector<u64>): u64:
+    n := a.Len() < b.Len() ? a.Len() : b.Len()
+    mut c := Vector {} as Vector<u64>
+    defer c.Free()
+    c.Zeros(n)
+    repeat n in i: c.Set(i, a.Get(i) & b.Get(i)) end
+    mut ones := 0 as u64
+    repeat n in i: ones += popcount(c.Get(i)) end
+    ret ones
+end
+
+pub noinline func SortUint(n: int): u64:
+    mut sum := 0 as u64
+    repeat n / 4096 in p:
+        mut v := Vector {} as Vector<u64>
+        v.Reserve(4096)
+        repeat 4096 in i: v.Push(common.Mix((p as u64 << 12) | (i as u64))) end
+        sort.Sort(v)
+        mut word := 0 as u64
+        repeat 4095 in i:
+            word = word * 31 + v.Get(i)
+            if v.Get(i) > v.Get(i + 1): word += (i + 1) as u64 end
+        end
+        sum += word * 31 + v.Get(4095)
+        v.Free()
+    end
+    ret sum
+end
+
+pub noinline func BytesPush(n: int): u64:
+    mut b := Vector {} as Vector<u8>
+    defer b.Free()
+    repeat n in i: b.Push((i & 255) as u8) end
+    middle := n > 0 ? b.Get(n / 2) as u64 : 0 as u64
+    ret (b.Len() as u64) ^ middle
+end
+
+pub noinline func IndexWrite(n: int): u64:
+    mut v := Vector {} as Vector<u64>
+    defer v.Free()
+    v.Zeros(4096)
+    repeat n in i: v.Set((i * 7) & 4095, i as u64) end
+    ret v.Get(0) ^ v.Get(4095)
+end
+
+pub noinline func PushPop(n: int): u64:
+    mut v := Vector {} as Vector<u64>
+    defer v.Free()
+    repeat n in i: v.Push(i as u64) end
+    mut sum := 0 as u64
+    repeat n:
+        if not v.IsEmpty(): sum += v.Pop() end
+    end
+    ret sum
+end
+
+pub noinline func Push(n: int): u64:
+    mut v := Vector {} as Vector<u64>
+    defer v.Free()
+    repeat n in i: v.Push(i as u64) end
+    last := v.IsEmpty() ? 7 as u64 : v.Last()
+    ret (v.Len() as u64) ^ last
+end
+
+pub noinline func HeapSort(n: int): u64:
+    mut a := Vector {} as Vector<i64>
+    defer a.Free()
+    a.Zeros(common.Opaque(n as u64) as int)
+    mut rng := 2 as u64
+    repeat a.Len() in i: a.Set(i, next31(rng) as i64 - 1073741824) end
+    heap_sort(a)
+    mut h := 0 as u64
+    repeat a.Len() in i: h += (a.Get(i) as u64) * ((i + 1) as u64) end
+    ret common.Opaque(h)
+end
+
+pub noinline func NBody(steps: int): u64:
+    count := common.Opaque(steps as u64) as int
+    mut b := new_bodies()
+    before := energy(b)
+    repeat count: advance(b) end
+    after := energy(b)
+    ret common.Opaque(common.Fold(common.F64Bits(before), common.F64Bits(after)))
+end
+
+pub noinline func Particles(n: int, steps: int): u64:
+    count := common.Opaque(steps as u64) as int
+    mut ps := Vector {} as Vector<Particle>
+    defer ps.Free()
+    ps.Zeros(common.Opaque(n as u64) as int)
+    mut rng := 1 as u64
+    repeat ps.Len() in i:
+        x := (next31(rng) % (PARTICLE_W as u64)) as i64
+        y := (next31(rng) % (PARTICLE_W as u64)) as i64
+        vx := (next31(rng) % 2001) as i64 - 1000
+        vy := (next31(rng) % 2001) as i64 - 1000
+        ps.Set(i, Particle {
+            x = x,
+            y = y,
+            vx = vx,
+            vy = vy
+        })
+    end
+    repeat count: particles_step(ps) end
+    mut h := 0 as u64
+    repeat ps.Len() in i:
+        p := ps.Get(i)
+        h = blend(blend(blend(blend(h, p.x), p.y), p.vx), p.vy)
+    end
+    ret common.Opaque(h)
+end
+
+pub noinline func OpenTable(n: int): u64:
+    mut inputs := Vector {} as Vector<u64>
+    defer inputs.Free()
+    inputs.Zeros(common.Opaque(n as u64) as int)
+    mut rng := 3 as u64
+    repeat inputs.Len() in i:
+        rng = common.Lcg(rng)
+        inputs.Set(i, rng | 1)
+    end
+    mut keys := Vector {} as Vector<u64>
+    defer keys.Free()
+    keys.Zeros(TABLE_SIZE)
+    mut vals := Vector {} as Vector<u64>
+    defer vals.Free()
+    vals.Zeros(TABLE_SIZE)
+    repeat inputs.Len() in i: table_insert(keys, vals, inputs.Get(i), i as u64) end
+    mut h := 14695981039346656037 as u64
+    repeat 2 * inputs.Len() in j:
+        flip := j % 2 == 1 ? 2 as u64 : 0 as u64
+        key := inputs.Get((j * 7) % inputs.Len()) ^ flip
+        h = (h ^ table_lookup(keys, vals, key)) * 1099511628211
+    end
+    ret common.Opaque(h)
+end
+
+pub noinline func FloatRoundTrip(vals: Vector<f64>): u64:
+    buf := mem.MustAllocate(64)
+    defer mem.Free(buf)
+    mut acc := 0xcbf29ce484222325 as u64
+    repeat vals.Len() in i:
+        numfmt.FormatFloatInto(vals.Get(i), buf)
+        parsed := conv.ParseFloatOr(buf as str, 0.0)
+        acc = common.Fold(acc, common.F64Bits(parsed))
+    end
+    ret acc
+end

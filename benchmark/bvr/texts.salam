@@ -1,0 +1,585 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package texts
+
+import encoding.json
+import encoding.value
+import mem
+import sort
+import net.shadowsocks
+import str
+
+include "common.salam"
+
+extern:
+    func memcmp(a: void*, b: void*, n: usize): int
+    func memchr(s: void*, c: int, n: usize): void*
+end
+
+const ONES := 0x0101010101010101 as u64
+const TOPS := 0x8080808080808080 as u64
+const NEEDLES := [
+    "struct", "enum", "trait", "service", "layer", "impl", "const", "namespace", "match", "while",
+    "return", "break", "continue", "fails", "needs", "provide"
+]
+
+struct Lines:
+    pub starts: Vector<int> = Vector {} as Vector<int>
+    pub ends: Vector<int> = Vector {} as Vector<int>
+end
+
+struct Marks:
+    pub deleted: Vector<bool> = Vector {} as Vector<bool>
+    pub inserted: Vector<bool> = Vector {} as Vector<bool>
+end
+
+func free_lines(lines &: Lines):
+    lines.starts.Free()
+    lines.ends.Free()
+end
+
+func free_marks(marks &: Marks):
+    marks.deleted.Free()
+    marks.inserted.Free()
+end
+
+inline func first_marked_byte(tops: u64): int:
+    low := tops & (~tops + 1)
+    ret ((((low - 1) & ONES) * ONES) >> 56) as int - 1
+end
+
+func next_line(p: u8*, n: int, at &: int): int:
+    hit := memchr(common.Offset(p, at), 10, (n - at) as usize)
+    stop := hit == null ? n : (hit as u64 - (p as void*) as u64) as int
+    at = stop + 1
+    ret stop
+end
+
+func digits(v: i64): u64:
+    mut n := 1 as u64
+    mut rest := v
+    until rest >= 10:
+        rest /= 10
+        n++
+    end
+    ret n
+end
+
+func json_fold(start: u64, v &: value.Value): u64:
+    mut acc := start
+    switch v.kind:
+        value.KindNull: ret common.Fold(acc, 0x11) end
+        value.KindBool: ret common.Fold(acc, v.b ? 0x22 as u64 : 0x33 as u64) end
+        value.KindInt: ret common.Fold(acc, 0x44 + digits(v.i)) end
+        value.KindString: ret common.Fold(acc, 0x55 + v.s.Len() as u64) end
+        value.KindArray:
+            n := v.arr.Len()
+            acc = common.Fold(acc, 0x66 + n as u64)
+            repeat n in i: acc = json_fold(acc, v.arr.Ref(i)[0]) end
+            ret acc
+        end
+        value.KindObject:
+            mut keys := value.ObjectKeys(v)
+            acc = common.Fold(acc, 0x77 + keys.Len() as u64)
+            each key in keys:
+                acc = common.Fold(acc, 0x88 + key.Len() as u64)
+                mut child := value.ObjectGet(v, key)
+                acc = json_fold(acc, child)
+            end
+            keys.Free()
+            ret acc
+        end
+        else: ret acc end
+    end
+end
+
+func free_texts(v &: value.Value):
+    switch v.kind:
+        value.KindString: mem.Free(v.s as void*) break end
+        value.KindArray:
+            repeat v.arr.Len() in i: free_texts(v.arr.Ref(i)[0]) end
+            break
+        end
+        value.KindObject:
+            each key, item in v.obj:
+                mut child := item
+                free_texts(child)
+                mem.Free(key as void*)
+            end
+            break
+        end
+        else: break end
+    end
+end
+
+func split_lines(src: Vector<u8>): Lines:
+    mut lines := Lines {}
+    mut at := 0
+    until at < src.Len():
+        start := at
+        stop := next_line(src.data, src.Len(), at)
+        lines.starts.Push(start)
+        lines.ends.Push(stop)
+    end
+    ret lines
+end
+
+inline func line_eq(a: u8*, la &: Lines, i: int, b: u8*, lb &: Lines, j: int): bool:
+    from := la.starts.Get(i)
+    other := lb.starts.Get(j)
+    n := la.ends.Get(i) - from
+    if n != lb.ends.Get(j) - other: ret false end
+    ret memcmp(common.Offset(a, from), common.Offset(b, other), n as usize) == 0
+end
+
+func search(a: u8*, la &: Lines, b: u8*, lb &: Lines): Vector<Vector<i32>>:
+    n := la.starts.Len()
+    m := lb.starts.Len()
+    off := n + m + 1
+    mut v := Vector {} as Vector<i32>
+    defer v.Free()
+    v.Zeros(2 * (n + m) + 3)
+    mut windows := Vector {} as Vector<Vector<i32>>
+    mut found := false
+    mut d := 0
+    until not found:
+        mut w := Vector {} as Vector<i32>
+        w.Reserve(2 * d + 3)
+        repeat 2 * d + 3 in i: w.Push(v.Get(off - d - 1 + i)) end
+        windows.Push(w)
+        mut k := -d
+        until k <= d and not found:
+            down := k == -d or (k != d and v.Get(off + k - 1) < v.Get(off + k + 1))
+            mut x := down ? v.Get(off + k + 1) : v.Get(off + k - 1) + 1
+            mut y := x - k
+            until x < n and y < m and line_eq(a, la, x, b, lb, y):
+                x++
+                y++
+            end
+            v.Set(off + k, x)
+            if x >= n and y >= m: found = true end
+            k += 2
+        end
+        d++
+    end
+    ret windows
+end
+
+func myers(a: Vector<u8>, la &: Lines, b: Vector<u8>, lb &: Lines): Marks:
+    mut windows := search(a.data, la, b.data, lb)
+    mut marks := Marks {}
+    marks.deleted.Zeros(la.starts.Len())
+    marks.inserted.Zeros(lb.starts.Len())
+    mut x := la.starts.Len()
+    mut y := lb.starts.Len()
+    mut d := windows.Len() - 1
+    until d >= 0:
+        mut w := windows.Get(d)
+        base := d + 1
+        k := x - y
+        down := k == -d or (k != d and w.Get(base + k - 1) < w.Get(base + k + 1))
+        prev_k := down ? k + 1 : k - 1
+        prev_x := w.Get(base + prev_k)
+        prev_y := prev_x - prev_k
+        until x > prev_x and y > prev_y:
+            x--
+            y--
+        end
+        if d > 0:
+            if x == prev_x:
+                y--
+                marks.inserted.Set(y, true)
+            else:
+                x--
+                marks.deleted.Set(x, true)
+            end
+        end
+        w.Free()
+        d--
+    end
+    windows.Free()
+    ret marks
+end
+
+func scan_needle(text: str, n: int, needle: str, id: u64): (u64, u64):
+    m := needle.Len()
+    mut at := 0
+    mut count := 0 as u64
+    mut sum := 0 as u64
+    until at + m <= n:
+        rest := common.Offset((text as void*) as u8*, at) as str
+        hit := rest.Find(needle)
+        if hit < 0: break end
+        pos := at + hit
+        count++
+        sum += common.Mix((pos as u64 << 8) | id)
+        at = pos + m
+    end
+    ret count, sum
+end
+
+inline func continuation(c: u8): bool: ret (c & 0xC0) == 0x80 end
+
+inline func sequence_length(p: u8*, left: int): int:
+    a := p[0]
+    if a < 0xC2 or left < 2: ret 0 end
+    b := p[1]
+    if a < 0xE0: ret continuation(b) ? 2 : 0 end
+    if left < 3 or not continuation(b) or not continuation(p[2]): ret 0 end
+    if a < 0xF0:
+        if (a == 0xE0 and b < 0xA0) or (a == 0xED and b > 0x9F): ret 0 end
+        ret 3
+    end
+    if left < 4 or not continuation(p[3]): ret 0 end
+    if a > 0xF4 or (a == 0xF0 and b < 0x90) or (a == 0xF4 and b > 0x8F): ret 0 end
+    ret 4
+end
+
+func valid_utf8(p: u8*, n: int): bool:
+    mut i := 0
+    until i < n:
+        if i + 8 <= n:
+            high := common.LoadU64(p, i) & TOPS
+            if high == 0:
+                i += 8
+                continue
+            end
+            i += first_marked_byte(high)
+        else p[i] < 0x80:
+            i++
+            continue
+        end
+        step := sequence_length(common.Offset(p, i) as u8*, n - i)
+        if step == 0: ret false end
+        i += step
+    end
+    ret true
+end
+
+func bad_probe(tail: Vector<u8>): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    common.AppendText(out, "ok_prefix_")
+    each b in tail: out.Push(b) end
+    ret out
+end
+
+func probe(a: int, b: int = -1, c: int = -1, d: int = -1): Vector<u8>:
+    mut tail := Vector {} as Vector<u8>
+    defer tail.Free()
+    bytes := [a, b, c, d]
+    repeat 4 in i:
+        if bytes[i] >= 0: tail.Push(bytes[i] as u8) end
+    end
+    ret bad_probe(tail)
+end
+
+pub func HexText(n: int): str:
+    mut raw := common.GenBytes(n)
+    defer raw.Free()
+    ret shadowsocks.HexOf(raw.data as void*, n)
+end
+
+pub func GenText(n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(n)
+    mut x := 12345 as u64
+    mut line := 0 as u64
+    repeat n:
+        x = common.Lcg(x)
+        if line == 0:
+            out.Push(10)
+            line = 20 + (x >> 58)
+        else:
+            out.Push((97 + (x >> 60)) as u8)
+            line--
+        end
+    end
+    ret out
+end
+
+pub func GenJson(n: int): str:
+    mut t := Vector {} as Vector<u8>
+    defer t.Free()
+    common.AppendText(t, "[")
+    repeat n in i:
+        at := i as u64
+        if i > 0: common.AppendText(t, ",") end
+        common.AppendText(t, `{"id":`)
+        common.AppendUint(t, common.Mix(at) % 1000000)
+        common.AppendText(t, `,"name":"user`)
+        common.AppendUint(t, common.Mix(at + 1) % 10000)
+        common.AppendText(t, `","ok":`)
+        common.AppendText(t, (common.Mix(at + 2) & 1) == 0 ? "true" : "false")
+        common.AppendText(t, `,"v":`)
+        common.AppendUint(t, common.Mix(at + 3) % 100000000)
+        common.AppendText(t, "}")
+    end
+    common.AppendText(t, "]")
+    t.Push(0)
+    ret str.Clone((t.data as void*) as str)
+end
+
+pub func GenDiff(n: int, changed: bool): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat n in i:
+        common.AppendText(out, "line ")
+        common.AppendUint(out, i as u64)
+        if changed and i % 20 == 0: common.AppendText(out, " changed") end
+        out.Push(10)
+    end
+    if changed: common.AppendText(out, "extra tail\n") end
+    ret out
+end
+
+pub func GenSource(n: int): str:
+    mut out := Vector {} as Vector<u8>
+    defer out.Free()
+    out.Reserve(n + 64)
+    mut rng := 0xfeedfacecafebeef as u64
+    mut column := 0
+    until out.Len() < n:
+        rng = common.Lcg(rng)
+        r := rng >> 32
+        pick := (r % 128) as int
+        if pick < 16: common.AppendText(out, NEEDLES[pick])
+        else pick < 40:
+            common.AppendText(out, "alpha_")
+            out.Push((48 + (r & 7)) as u8)
+        else pick < 64:
+            common.AppendText(out, "value_x")
+            out.Push((97 + ((r >> 3) & 7)) as u8)
+        else pick < 88: common.AppendText(out, "node_id")
+        else pick < 104: common.AppendText(out, "compute_hash")
+        else pick < 116: common.AppendText(out, "u64")
+        else:
+            common.AppendText(out, "0x1a2b")
+        end
+        column++
+        common.AppendText(out, column == 10 ? "\n" : " ")
+        if column == 10: column = 0 end
+    end
+    until out.Len() > n: out.Pop() end
+    out.Push(0)
+    ret str.Clone((out.data as void*) as str)
+end
+
+pub func GenUtf8(n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(n + 32)
+    mut rng := 0x3141592653589793 as u64
+    until out.Len() + 16 <= n:
+        rng = common.Lcg(rng)
+        r := rng >> 32
+        repeat 12 in k: out.Push((97 + (r + (k as u64) * 5) % 26) as u8) end
+        low := (r & 0x1f) as u8
+        switch (r % 3) as int:
+            0:
+                out.Push(0xC3)
+                out.Push(0xA0 + low)
+                out.Push(0xC3)
+                out.Push(0xA0 + ((r >> 5) & 0x1f) as u8)
+                break
+            end
+            1:
+                out.Push(0xE4)
+                out.Push(0xB8)
+                out.Push(0x80 + low)
+                out.Push(32)
+                break
+            end
+            else:
+                out.Push(0xF0)
+                out.Push(0x9F)
+                out.Push(0x98)
+                out.Push(0x80 + low)
+                break
+            end
+        end
+    end
+    until out.Len() < n: out.Push(32) end
+    ret out
+end
+
+pub func GenBadProbes(): Vector<Vector<u8>>:
+    mut out := Vector {} as Vector<Vector<u8>>
+    out.Push(probe(0x80))
+    out.Push(probe(0xC0, 0xAF))
+    out.Push(probe(0xE0, 0x80, 0xAF))
+    out.Push(probe(0xED, 0xA0, 0x80))
+    out.Push(probe(0xF4, 0x90, 0x80, 0x80))
+    out.Push(probe(0xC3))
+    out.Push(probe(0xF0, 0x9F, 0x98))
+    out.Push(probe(0xFF))
+    ret out
+end
+
+pub noinline func SplitLines(src: Vector<u8>): u64:
+    mut lens := Vector {} as Vector<u64>
+    defer lens.Free()
+    n := src.Len()
+    mut at := 0
+    until at < n:
+        start := at
+        stop := next_line(src.data, n, at)
+        lens.Push((stop - start) as u64)
+    end
+    mut acc := lens.Len() as u64
+    repeat lens.Len() in i: acc = common.Fold(acc, lens.Get(i)) end
+    ret acc
+end
+
+pub noinline func HexEncode(raw: Vector<u8>): u64:
+    text := shadowsocks.HexOf(raw.data as void*, raw.Len())
+    defer mem.Free(text as void*)
+    p := (text as void*) as u8*
+    n := text.Len()
+    mut acc := n as u64
+    mut i := 0
+    until i < n:
+        acc = common.Fold(acc, p[i] as u64)
+        i += 97
+    end
+    ret acc
+end
+
+pub noinline func HexDecode(text: str): u64:
+    mut out := shadowsocks.BufFromHex(text)
+    defer shadowsocks.BufFree(out)
+    if out.bad: ret 0 end
+    p := out.p as u8*
+    mut sum := out.len as u64
+    repeat out.len in i: sum += p[i] as u64 end
+    ret sum
+end
+
+pub noinline func JsonParse(doc: str): u64:
+    try:
+        mut v := json.Decode(doc)
+        sum := json_fold(0, v)
+        free_texts(v)
+        value.ValueFree(v)
+        ret sum
+    catch:
+        ret common.Fold(0, 0x11)
+    end
+end
+
+pub noinline func Diff(before: Vector<u8>, after: Vector<u8>): u64:
+    mut la := split_lines(before)
+    mut lb := split_lines(after)
+    mut marks := myers(before, la, after, lb)
+    mut adds := 0 as u64
+    mut dels := 0 as u64
+    mut added := 0 as u64
+    mut removed := 0 as u64
+    repeat la.starts.Len() in i:
+        if marks.deleted.Get(i):
+            dels++
+            removed += (la.ends.Get(i) - la.starts.Get(i) + 1) as u64
+        end
+    end
+    repeat lb.starts.Len() in j:
+        if marks.inserted.Get(j):
+            adds++
+            added += (lb.ends.Get(j) - lb.starts.Get(j) + 1) as u64
+        end
+    end
+    free_marks(marks)
+    free_lines(la)
+    free_lines(lb)
+    ret common.Fold(common.Fold(common.Fold(adds, dels), added), removed)
+end
+
+pub noinline func StrPush(n: int): u64:
+    mut s := str.NewBuilder()
+    defer str.BufFree(s)
+    mut sum := 0 as u64
+    repeat n in i:
+        str.BufAppend(s, "abcdefgh")
+        if s.len == 4096:
+            p := s.data as u8*
+            sum += p[i & 4095] as u64
+            str.BufReset(s)
+        end
+    end
+    ret sum ^ (s.len as u64)
+end
+
+pub noinline func SortTexts(n: int): u64:
+    mut base := Vector {} as Vector<str>
+    repeat 256 in i:
+        base.Push("key_" + ((i as u64) * 2654435761 % 1000003 + 1000000))
+    end
+    mut sum := 0 as u64
+    repeat n / 256:
+        mut v := base.DeepCopy()
+        sort.SortBy(v, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+        mut word := 0 as u64
+        repeat 256 in i:
+            text := v.Get(i)
+            p := (text as void*) as u8*
+            repeat text.Len() in at: word = word * 31 + p[at] as u64 end
+            if i < 255 and text > v.Get(i + 1): word += (i + 1) as u64 end
+        end
+        sum += word
+        v.FreeAll()
+    end
+    base.FreeAll()
+    ret sum
+end
+
+pub noinline func JoinTexts(n: int): u64:
+    mut parts := Vector {} as Vector<str>
+    repeat 8 in i: parts.Push("part" + i) end
+    mut seps := Vector {} as Vector<str>
+    repeat 64 in k: seps.Push("," + k) end
+    mut h := 0xcbf29ce484222325 as u64
+    repeat n in i:
+        joined := str.Join(parts, seps.Get(i & 63))
+        p := (joined as void*) as u8*
+        size := joined.Len()
+        h = common.Fold(h, size as u64 ^ i as u64)
+        repeat size in at: h = common.Fold(h, p[at] as u64) end
+        mem.Free(joined as void*)
+    end
+    parts.FreeAll()
+    seps.FreeAll()
+    ret h
+end
+
+pub noinline func FindAny(text: str): u64:
+    n := text.Len()
+    mut h := 0xcbf29ce484222325 as u64
+    each limit in [8, 16]:
+        mut count := 0 as u64
+        mut sum := 0 as u64
+        repeat limit in i:
+            c, s := scan_needle(text, n, NEEDLES[i], i as u64)
+            count += c
+            sum += s
+        end
+        h = common.Fold(common.Fold(h, count), sum)
+    end
+    ret h
+end
+
+pub noinline func ValidateUtf8(buf: Vector<u8>, probes: Vector<Vector<u8>>): u64:
+    size := valid_utf8(buf.data, buf.Len()) ? buf.Len() : 0
+    mut mask := 0 as u64
+    repeat probes.Len() in i:
+        bytes := probes.Get(i)
+        if not valid_utf8(bytes.data, bytes.Len()): mask |= 1 as u64 << (i as u64) end
+    end
+    ret common.Fold(common.Fold(0xcbf29ce484222325, size as u64), mask)
+end

@@ -172,59 +172,75 @@ func web_skip(text: str, n: int, at: int, returns &: bool): int:
     ret -1
 end
 
+// WebHalves holds the functions that js_web_only changed: their places, the texts
+// they had, and the new texts, to free once the page is written.
+struct WebHalves:
+    pub at: Vector<int> = Vector {}
+    pub old: Vector<str> = Vector {}
+    pub made: Vector<str> = Vector {}
+end
+
 // js_web_only drops the native window engine of gui.ui from a page. A page that
 // never opens a native window always takes the browser's half of each function,
-// so the other half, and all it needs, is left out. The texts stay as they were
-// when the page can open one, like with ui.RenderPage. 'made' holds the new
-// texts, to free once the page is written.
-func js_web_only(
-    mods &: JsMods,
-    roots: str,
-    names: Vector<str>,
-    texts &: Vector<str>,
-    first: int,
-    made &: Vector<str>
-):
+// so the other half, and all it needs, is left out.
+func js_web_only(names: Vector<str>, texts &: Vector<str>, first: int, halves &: WebHalves):
     mut live := -1
-    mut all_names := Vector {} as Vector<str>
-    defer all_names.Free()
-    mut all_texts := Vector {} as Vector<str>
-    defer all_texts.Free()
-    mut used := Vector {} as Vector<int>
-    defer used.Free()
-    repeat names.Len() in i:
-        all_names.Push(names.Get(i))
-        all_texts.Push(texts.Get(i))
-        used.Push(0)
-        if i >= first and str.Equals(names.Get(i), K_WEB_LIVE):
-            live = i
+    repeat names.Len() - first in k:
+        if str.Equals(names.Get(first + k), K_WEB_LIVE):
+            live = first + k
         end
     end
     if live < 0:
         ret
     end
-    repeat names.Len() in i:
-        if i >= first and i != live and str.StartsWith(names.Get(i), "ui_"):
-            half := web_cut(texts.Get(i))
-            if str.Len(half) > 0:
-                all_texts.Set(i, half)
-                made.Push(half)
-            end
+    repeat names.Len() - first in k:
+        i := first + k
+        if i == live or not str.StartsWith(names.Get(i), "ui_"):
+            continue
+        end
+        half := web_cut(texts.Get(i))
+        if str.Len(half) > 0:
+            halves.at.Push(i)
+            halves.old.Push(texts.Get(i))
+            halves.made.Push(half)
+            texts.Set(i, half)
         end
     end
-    all_texts.Set(live, "function ui__web_live(){return true;}")
-    repeat mods.global_names.Len() in k:
-        all_names.Push(mods.global_names.Get(k))
-        all_texts.Push(mods.global_texts.Get(k))
-        used.Push(0)
+    halves.at.Push(live)
+    halves.old.Push(texts.Get(live))
+    texts.Set(live, "function ui__web_live(){return true;}")
+end
+
+// js_web_undo puts the native halves back when the page can open the engine, like
+// with ui.RenderPage. Then it tells to mark the used functions again.
+func js_web_undo(texts &: Vector<str>, used &: Vector<int>, halves &: WebHalves): bool:
+    if halves.at.Len() == 0:
+        ret false
     end
-    js_mark_used(roots, all_names, all_texts, used, first)
-    repeat names.Len() in i:
-        if used.Get(i) != 0 and str.Contains(all_texts.Get(i), K_WEB_READY):
-            ret
+    mut opens := false
+    repeat texts.Len() in i:
+        if used.Get(i) != 0 and str.Contains(texts.Get(i), K_WEB_READY):
+            opens = true
+            break
         end
     end
-    repeat names.Len() in i:
-        texts.Set(i, all_texts.Get(i))
+    if not opens:
+        ret false
     end
+    repeat halves.at.Len() in k:
+        texts.Set(halves.at.Get(k), halves.old.Get(k))
+    end
+    halves.at.Clear()
+    halves.old.Clear()
+    repeat used.Len() in i:
+        used.Set(i, 0)
+    end
+    ret true
+end
+
+func js_web_free(halves &: WebHalves):
+    free_all(halves.made)
+    halves.at.Free()
+    halves.old.Free()
+    halves.made.Free()
 end

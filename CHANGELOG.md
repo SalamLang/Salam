@@ -602,6 +602,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A release build with the native backend read the wrong elements when a 32-bit index such as `p[j + 2]` or `p[j as int]` passed the end of its type inside a loop that runs several elements at a time. Results now match the C and LLVM backends.
 - `salam check` and `salam build` are much faster for a function with thousands of string variables. A function with 12,000 of them took 55 seconds to check and takes 4 seconds now, measured on one Linux x64 machine.
 - `salam check` reports the errors of a function with 120,000 variables in 1 second. It took 15 seconds on the same machine.
 - A compiler started by a relative path, as in `../salam/salam`, builds iPhone apps (it did not find `UIKit.tbd`) and pages with `--ssr` (it did not find the standard library). On Windows a relative path with a backslash works for phone apps too.

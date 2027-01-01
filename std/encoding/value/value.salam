@@ -33,6 +33,12 @@ pub const KindBytes := 7
 @fa "نوع داده افزونه"
 pub const KindExt := 8
 
+if SALAM_JS:
+    @en "Fields"
+    @fa "عضوها"
+    pub type Fields = HashMap<str, Value>
+end
+
 @en "Value"
 @fa "مقدار"
 pub struct Value:
@@ -56,10 +62,7 @@ pub struct Value:
     pub arr: Vector<Value> = Vector {}
     @en "obj"
     @fa "عضوهای شیء"
-    pub obj: HashMap<str, Value> = HashMap {} as HashMap<str, Value>
-    @en "order"
-    @fa "ترتیب کلیدها"
-    pub order: i64 = 0
+    pub obj: Fields = Fields {}
     @en "bin"
     @fa "بایت‌ها"
     pub bin: Vector<u8> = Vector {} as Vector<u8>
@@ -179,64 +182,6 @@ func _kind_text(kind: int): str:
     ret "an object"
 end
 
-if SALAM_JS:
-    func _ord_new(): i64: ret 0 end
-else:
-    func _ord_new(): i64:
-        h := mem.AllocateZeroed(24 as u64) as i64 *
-        h[1] = 4 as i64
-        h[2] = mem.Allocate(32 as u64) as i64
-        ret h as i64
-    end
-end
-
-func _ord_len(o: i64): int:
-    if o == (0 as i64): ret 0 end
-    ret (o as i64 *)[0] as int
-end
-
-func _ord_at(o: i64, i: int): str:
-    h := o as i64 *
-    ret (((h[2] + (i as i64) * (8 as i64)) as i64 *)[0] as void *) as str
-end
-
-func _ord_push(o: i64, key: str):
-    if o == (0 as i64): ret end
-    h := o as i64 *
-    if h[0] == h[1]:
-        h[1] *= (2 as i64)
-        h[2] = mem.Reallocate(h[2] as void *, (h[1] * (8 as i64)) as u64) as i64
-    end
-    slot := (h[2] + h[0] * (8 as i64)) as i64 *
-    slot[0] = (key as void *) as i64
-    h[0]++
-end
-
-func _ord_remove(o: i64, key: str):
-    n := _ord_len(o)
-    h := o as i64 *
-    repeat n in i:
-        if _ord_at(o, i) == key:
-            mut j := i
-            until j + 1 < n:
-                dst := (h[2] + (j as i64) * (8 as i64)) as i64 *
-                src := (h[2] + ((j + 1) as i64) * (8 as i64)) as i64 *
-                dst[0] = src[0]
-                j++
-            end
-            h[0]--
-            ret
-        end
-    end
-end
-
-func _ord_free(o: i64):
-    if o == (0 as i64): ret end
-    h := o as i64 *
-    mem.Free(h[2] as void *)
-    mem.Free(o as void *)
-end
-
 func _fill_bin(p: void*, n: int): Vector<u8>:
     mut out := Vector {} as Vector<u8>
     bp := p as u8*
@@ -311,14 +256,7 @@ end
 @en "ValueObject"
 @fa "مقدار شیء"
 pub func ValueObject(fields: HashMap<str, Value>): Value:
-    mut v := Value { kind = KindObject, order = _ord_new() }
-    v.obj = fields
-    mut it := fields.Iter()
-    until it.HasNext():
-        _ord_push(v.order, it.Key())
-        it.Next()
-    end
-    ret v
+    ret Value { kind = KindObject, obj = _adopt_fields(fields) }
 end
 
 @en "NewValueArray"
@@ -330,12 +268,7 @@ end
 @en "NewValueObject"
 @fa "شیء جدید"
 pub func NewValueObject(): Value:
-    ret Value {
-        kind = KindObject,
-        obj = HashMap {} as HashMap<str,
-        Value>,
-        order = _ord_new()
-    }
+    ret Value { kind = KindObject }
 end
 
 @en "IsNull"
@@ -476,8 +409,11 @@ pub func ObjectHas(v: Value, key: str): bool: ret v.obj.Has(key) end
 @en "ObjectGet"
 @fa "مقدار کلید"
 pub func ObjectGet(v: Value, key: str): Value:
-    if v.obj.Has(key): ret v.obj.Get(key) end
-    ret ValueNull()
+    if defined(SALAM_JS):
+        ret v.obj.GetOr(key, ValueNull())
+    else:
+        ret v.obj.Get(key)
+    end
 end
 
 @en "ObjectGetOk"
@@ -491,41 +427,25 @@ end
 @en "ObjectSet"
 @fa "تنظیم کلید"
 pub func ObjectSet(v &: Value, key: str, item: Value):
-    if not v.obj.Has(key): _ord_push(v.order, key) end
     v.obj.Put(key, item)
 end
 
 @en "ObjectDelete"
 @fa "حذف کلید"
 pub func ObjectDelete(v &: Value, key: str): bool:
-    if not v.obj.Remove(key): ret false end
-    _ord_remove(v.order, key)
-    ret true
+    ret v.obj.Remove(key)
 end
 
 @en "ObjectKeys"
 @fa "کلیدهای شیء"
 pub func ObjectKeys(v: Value): Vector<str>:
     mut out := Vector {} as Vector<str>
-    mut seen := HashMap {} as HashMap<str, bool>
-    repeat _ord_len(
-        v.order
-    ) in i:
-        k := _ord_at(v.order, i)
-        if v.obj.Has(k) and not seen.Has(k):
-            out.Push(k)
-            seen.Put(k, true)
-        end
-    end
+    out.Reserve(v.obj.Size())
     mut it := v.obj.Iter()
     until it.HasNext():
-        k := it.Key()
-        if not seen.Has(k):
-            out.Push(k)
-        end
+        out.Push(it.Key())
         it.Next()
     end
-    seen.Free()
     ret out
 end
 
@@ -553,10 +473,10 @@ pub func ValueClone(v: Value): Value:
     end
     if v.kind == KindObject:
         mut out := NewValueObject()
-        keys := ObjectKeys(v)
-        repeat keys.Len() in i:
-            k := keys.Get(i)
-            ObjectSet(out, k, ValueClone(v.obj.Get(k)))
+        mut it := v.obj.Iter()
+        until it.HasNext():
+            ObjectSet(out, it.Key(), ValueClone(it.Value()))
+            it.Next()
         end
         ret out
     end
@@ -571,22 +491,11 @@ pub func ValueFree(v &: Value):
         ret
     end
     if v.kind == KindArray:
-        mut i := 0
-        until i < v.arr.Len():
-            mut child := v.arr.Get(i)
-            ValueFree(child)
-            i++
+        repeat v.arr.Len() in i:
+            if v.arr.Ref(i)[0].kind >= KindArray: ValueFree(v.arr.Ref(i)[0]) end
         end
         v.arr.Free()
     else v.kind == KindObject:
-        mut it := v.obj.Iter()
-        until it.HasNext():
-            mut child := it.Value()
-            ValueFree(child)
-            it.Next()
-        end
-        v.obj.Free()
-        _ord_free(v.order)
-        v.order = 0 as i64
+        _free_fields(v.obj)
     end
 end

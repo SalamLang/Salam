@@ -1,0 +1,296 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package value
+
+import mem
+
+if SALAM_JS:
+    func _free_fields(f &: Fields):
+        each _, item in f:
+            mut child := item
+            ValueFree(child)
+        end
+        f.Free()
+    end
+
+    pub func _add_field(v &: Value, key: str, item: Value): bool:
+        if v.obj.Has(key): ret false end
+        v.obj.Put(key, item)
+        ret true
+    end
+
+    pub func _adopt_fields(fields: HashMap<str, Value>): Fields: ret fields end
+else:
+    const SCAN_MAX := 16
+
+    struct Slot:
+        pub key: str = ""
+        pub item: Value = Value {}
+    end
+
+    struct Side:
+        pub index: HashMap<str, int> = HashMap {} as HashMap<str, int>
+        pub adopted: HashMap<str, Value> = HashMap {} as HashMap<str, Value>
+    end
+
+    struct Body:
+        pub slots: Slot* = null
+        pub side: Side* = null
+        pub used: int = 0
+        pub room: int = 0
+        pub live: int = 0
+        pub indexed: bool = false
+    end
+
+    @en "FieldIter"
+    @fa "پیمایشگر عضوها"
+    pub struct FieldIter:
+        body: Body* = null
+        pos: int = 0
+
+        @en "HasNext"
+        @fa "بعدی دارد"
+        pub func HasNext(): bool:
+            b := this.body
+            if b == null: ret false end
+            until this.pos < b[0].used:
+                if (b[0].slots[this.pos].key as void*) != null: ret true end
+                this.pos++
+            end
+            ret false
+        end
+
+        @en "Key"
+        @fa "کلید"
+        pub func Key(): str: ret this.body[0].slots[this.pos].key end
+
+        @en "Value"
+        @fa "مقدار"
+        pub func Value(): Value: ret this.body[0].slots[this.pos].item end
+
+        @en "Next"
+        @fa "بعدی"
+        pub func Next(): this.pos++ end
+    end
+
+    @en "Fields"
+    @fa "عضوها"
+    pub struct Fields:
+        body: Body* = null
+
+        func _at(key: str): int:
+            b := this.body
+            if b == null: ret -1 end
+            if b[0].indexed: ret b[0].side[0].index.GetOr(key, -1) end
+            slots := b[0].slots
+            want := (key as void*) as u8*
+            if want == null: ret this._at("") end
+            first := want[0]
+            repeat b[0].used in i:
+                have := (slots[i].key as void*) as u8*
+                if have != null and have[0] == first and slots[i].key == key: ret i end
+            end
+            ret -1
+        end
+
+        pub func _append(key: str, item: Value):
+            if this.body == null:
+                this.body = mem.MustAllocate(size(Body)) as Body*
+                this.body[0] = Body {}
+            end
+            b := this.body
+            if b[0].used == b[0].room: _make_room(b) end
+            at := b[0].used
+            b[0].slots[at].key = (key as void*) == null ? "" : key
+            b[0].slots[at].item = item
+            b[0].used = at + 1
+            b[0].live++
+            if b[0].indexed:
+                b[0].side[0].index.Put(b[0].slots[at].key, at)
+            else at == SCAN_MAX:
+                _reindex(b)
+            end
+        end
+
+        pub func _adopt(fields: HashMap<str, Value>):
+            each key, item in fields: this._append(key, item) end
+            if this.body == null:
+                this.body = mem.MustAllocate(size(Body)) as Body*
+                this.body[0] = Body {}
+            end
+            s := _side(this.body)
+            s[0].adopted = fields
+        end
+
+        pub func _free_items():
+            b := this.body
+            if b == null: ret end
+            repeat b[0].used in i:
+                if b[0].slots[i].item.kind >= KindArray: ValueFree(b[0].slots[i].item) end
+            end
+        end
+
+        @en "Put"
+        @fa "قراردادن"
+        pub func Put(key: str, item: Value):
+            at := this._at(key)
+            if at >= 0:
+                this.body[0].slots[at].item = item
+            else:
+                this._append(key, item)
+            end
+        end
+
+        @en "Insert"
+        @fa "درج"
+        pub func Insert(key: str, item: Value): this.Put(key, item) end
+
+        @en "Has"
+        @fa "دارد"
+        pub func Has(key: str): bool: ret this._at(key) >= 0 end
+
+        @en "GetOr"
+        @fa "دریافت با پیش فرض"
+        pub func GetOr(key: str, def: Value): Value:
+            at := this._at(key)
+            if at < 0: ret def end
+            ret this.body[0].slots[at].item
+        end
+
+        @en "Get"
+        @fa "دریافت"
+        pub func Get(key: str): Value:
+            at := this._at(key)
+            if at < 0: ret Value {} end
+            ret this.body[0].slots[at].item
+        end
+
+        @en "Remove"
+        @fa "حذف"
+        pub func Remove(key: str): bool:
+            at := this._at(key)
+            if at < 0: ret false end
+            b := this.body
+            if b[0].indexed: b[0].side[0].index.Remove(key) end
+            b[0].slots[at] = Slot {}
+            b[0].slots[at].key = (null as void*) as str
+            b[0].live--
+            ret true
+        end
+
+        @en "Size"
+        @fa "اندازه"
+        pub func Size(): int: ret this.body == null ? 0 : this.body[0].live end
+
+        @en "IsEmpty"
+        @fa "خالی است"
+        pub func IsEmpty(): bool: ret this.Size() == 0 end
+
+        @en "Iter"
+        @fa "پیمایشگر"
+        pub func Iter(): FieldIter: ret FieldIter { body = this.body } end
+
+        pub func copy(): Fields:
+            mut out := Fields {}
+            mut it := this.Iter()
+            until it.HasNext():
+                out._append(it.Key(), it.Value())
+                it.Next()
+            end
+            ret out
+        end
+
+        pub func deep_copy(): Fields:
+            mut out := Fields {}
+            mut it := this.Iter()
+            until it.HasNext():
+                out._append(it.Key().DeepCopy(), it.Value().DeepCopy())
+                it.Next()
+            end
+            ret out
+        end
+
+        @en "Free"
+        @fa "آزادسازی"
+        pub func Free():
+            b := this.body
+            if b == null: ret end
+            if b[0].side != null:
+                b[0].side[0].index.Free()
+                b[0].side[0].adopted.Free()
+                mem.Free(b[0].side as void*)
+            end
+            mem.Free(b[0].slots as void*)
+            mem.Free(b as void*)
+            this.body = null
+        end
+    end
+
+    func _side(b: Body*): Side*:
+        if b[0].side == null:
+            b[0].side = mem.MustAllocateZeroed(size(Side)) as Side*
+            b[0].side[0] = Side {}
+        end
+        ret b[0].side
+    end
+
+    func _reindex(b: Body*):
+        s := _side(b)
+        s[0].index.Free()
+        repeat b[0].used in i:
+            key := b[0].slots[i].key
+            if (key as void*) != null: s[0].index.Put(key, i) end
+        end
+        b[0].indexed = true
+    end
+
+    func _squeeze(b: Body*):
+        mut at := 0
+        repeat b[0].used in i:
+            if (b[0].slots[i].key as void*) != null:
+                if at != i: b[0].slots[at] = b[0].slots[i] end
+                at++
+            end
+        end
+        b[0].used = at
+        if b[0].indexed: _reindex(b) end
+    end
+
+    noinline func _make_room(b: Body*):
+        if b[0].used >= 8 and b[0].live <= b[0].used / 2:
+            _squeeze(b)
+            ret
+        end
+        room := b[0].room == 0 ? 4 : b[0].room * 2
+        b[0].slots = mem.MustReallocate(b[0].slots as void*, (room as u64) * size(Slot)) as Slot*
+        b[0].room = room
+    end
+
+    func _free_fields(f &: Fields):
+        f._free_items()
+        f.Free()
+    end
+
+    pub func _adopt_fields(fields: HashMap<str, Value>): Fields:
+        mut out := Fields {}
+        out._adopt(fields)
+        ret out
+    end
+
+    pub func _add_field(v &: Value, key: str, item: Value): bool:
+        if v.obj.Has(key): ret false end
+        v.obj._append(key, item)
+        ret true
+    end
+end

@@ -601,6 +601,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On the js backend, a variable passed by reference is read after the arguments that follow it, and an index into it is fixed before they run, as on the native backends. A later argument that changed the variable or the index had its change lost or the write went to another element.
 - Native pages: boxes with a fixed `height` keep it on a page that is taller than its window, and the page scrolls, as on the web. They were squeezed until everything fitted.
 - Native pages: a page with `max width` and `margin = 0, "auto"` is centered, as on the web. It stayed on the left.
 - Native pages: a tab in text with `white space = "keep"` goes to the next tab stop and follows `tab size`. It was as wide as one space.

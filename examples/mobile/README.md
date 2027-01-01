@@ -1,7 +1,7 @@
 # Phone example apps
 
 Small apps written in Salam that run on Android and iOS. Each one is a
-single `page:` file next to a `salam.toml`.
+single `page:` file next to a `salam.toml`; [backgammon](backgammon) has a few more.
 
 | App                                       | What it shows                                                                                  | Permissions asked on Android                    |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------- |
@@ -36,6 +36,7 @@ single `page:` file next to a `salam.toml`.
 | [track](track/main.salam)                 | live track on a map with speed, heading and distance                                           | location                                        |
 | [map](map/main.salam)                     | a map with markers and a route, online tiles kept on the device, your position                 | location                                        |
 | [system_events](system_events/main.salam) | log of sleep, power, heat, memory, display, drive, network and locale events                   | none                                            |
+| [backgammon](backgammon/main.salam)       | a whole game: drawing, dragging, animation, a bot, sound, saving, two phones over Bluetooth    | Bluetooth, and location on Android 11 and older |
 
 [plugin](plugin/app/main.salam) is different: a package with its own Java code
 ([plugin/battery](plugin/battery/battery.salam)) and an app that imports it, as a

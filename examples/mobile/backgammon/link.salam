@@ -1,0 +1,201 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package link
+
+import device.ble
+import device.bleserver
+import gui.device
+
+const game := "9c0b1d52-6c1f-4a0e-9f3e-5a1f7c2b0e01"
+
+const moves := "9c0b1d52-6c1f-4a0e-9f3e-5a1f7c2b0e02"
+
+const news := "9c0b1d52-6c1f-4a0e-9f3e-5a1f7c2b0e03"
+
+const heard_for := 15
+
+mut role := Role.Alone
+
+mut peer := ""
+
+mut joined := false
+
+mut waiting := false
+
+mut on_data := (data: Vector<u8>): data.Free() end
+
+mut on_join := (): end
+
+pub enum Role:
+    Alone, Host, Guest
+end
+
+func meet(here: bool):
+    if here == joined:
+        ret
+    end
+    joined = here
+    on_join()
+end
+
+func open_table():
+    waiting = false
+    mut s := ble.Service { uuid = game }
+    s.characteristics.Push(ble.Characteristic { uuid = moves, properties = ble.prop_write })
+    s.characteristics.Push(ble.Characteristic { uuid = news, properties = ble.prop_notify })
+    bleserver.ClearServices()
+    bleserver.AddService(s)
+    bleserver.OnWrite((id: str, _s: str, _c: str, data: Vector<u8>): on_written(id, data) end)
+    bleserver.OnSubscribe((id: str, _s: str, _c: str, wanted: bool): on_follow(id, wanted) end)
+    bleserver.OnClient((id: str, here: bool): on_client(id, here) end)
+    bleserver.Start("Backgammon")
+end
+
+func on_written(id: str, data: Vector<u8>):
+    if peer == "" or id == peer:
+        on_data(data)
+    end
+end
+
+func on_follow(id: str, wanted: bool):
+    if wanted and (peer == "" or not joined):
+        peer = id.Copy()
+        meet(true)
+    else not wanted and id == peer:
+        meet(false)
+    end
+end
+
+func on_client(id: str, here: bool):
+    if not here and (id == peer or peer == ""):
+        meet(false)
+        peer = ""
+    end
+end
+
+func search():
+    waiting = false
+    mut wanted := Vector {} as Vector<str>
+    wanted.Push(game)
+    ble.ScanServices(wanted, heard_for)
+    wanted.Free()
+end
+
+func follow_host():
+    if peer == "":
+        each found in device.BluetoothDevices():
+            if ble.Connect(found.id):
+                peer = found.id.Copy()
+                device.StopBluetoothScan()
+                break
+            end
+        end
+        if peer == "" and not device.IsScanningBluetooth():
+            search()
+        end
+        ret
+    end
+    state := ble.State(peer)
+    if state == ble.ConnectionState.Connected and not joined:
+        if ble.Subscribe(peer, game, news, (data: Vector<u8>): on_data(data) end):
+            meet(true)
+        end
+    else state == ble.ConnectionState.Disconnected or state == ble.ConnectionState.Failed:
+        peer = ""
+        meet(false)
+        search()
+    end
+end
+
+pub func Changed():
+    if role == Role.Alone:
+        ret
+    end
+    if waiting:
+        if device.CheckPermission(device.Permission.Bluetooth) != device.PermissionState.Granted:
+            ret
+        end
+        if role == Role.Host:
+            open_table()
+        else:
+            search()
+        end
+    end
+    if role == Role.Guest:
+        follow_host()
+    end
+end
+
+pub func Leave():
+    if role == Role.Host:
+        bleserver.Stop()
+    else role == Role.Guest:
+        device.StopBluetoothScan()
+        if peer != "":
+            ble.Disconnect(peer)
+        end
+    end
+    role = Role.Alone
+    peer = ""
+    joined = false
+    waiting = false
+end
+
+pub func Begin(as_host: bool, data: func (Vector<u8>), join: func ()): bool:
+    Leave()
+    if not (as_host ? bleserver.IsSupported() : ble.IsSupported()):
+        ret false
+    end
+    on_data = data
+    on_join = join
+    role = as_host ? Role.Host : Role.Guest
+    waiting = true
+    device.RequestPermission(device.Permission.Bluetooth)
+    Changed()
+    ret true
+end
+
+pub func Joined(): bool:
+    ret joined
+end
+
+pub func Send(data: Vector<u8>): bool:
+    if not joined:
+        ret false
+    end
+    if role == Role.Host:
+        ret bleserver.Notify(game, news, data)
+    end
+    ret ble.Write(peer, game, moves, data, true)
+end
+
+pub func Status(): str:
+    if role == Role.Alone:
+        ret ""
+    end
+    if joined:
+        ret "Connected"
+    end
+    if waiting:
+        ret "Allow Bluetooth to play"
+    end
+    if role == Role.Host:
+        ret match bleserver.State():
+            bleserver.ServerState.Running: "Waiting for the other phone" end
+            bleserver.ServerState.Starting: "Opening the table" end
+            else: "Switch Bluetooth on" end
+        end
+    end
+    ret peer == "" ? "Looking for a table" : "Connecting"
+end

@@ -19,13 +19,15 @@ import mem
 import sync
 import thread
 
-if SALAM_OS_WINDOWS:
-    extern:
-        func GetSystemInfo(info: void*)
-    end
-else:
-    extern:
-        func sysconf(name: int): size
+if not SALAM_JS:
+    if SALAM_OS_WINDOWS:
+        extern:
+            func GetSystemInfo(info: void*)
+        end
+    else:
+        extern:
+            func sysconf(name: int): size
+        end
     end
 end
 
@@ -136,23 +138,27 @@ func range_worker(rp: Range*):
     end
 end
 
-if SALAM_OS_WINDOWS:
-    func cpu_count_os(): i64:
-        buf := mem.AllocateZeroed(96 as u64)
-        GetSystemInfo(buf)
-        p := ((buf as i64) + 8 + 3 * (size(usize) as i64)) as i32*
-        n := p[0] as i64
-        mem.Free(buf)
-        ret n
-    end
+if SALAM_JS:
+    func cpu_count_os(): i64: ret 1 end
 else:
-    if SALAM_OS_BSD:
-        func cpu_count_os(): i64: ret sysconf(58) end
+    if SALAM_OS_WINDOWS:
+        func cpu_count_os(): i64:
+            buf := mem.AllocateZeroed(96 as u64)
+            GetSystemInfo(buf)
+            p := ((buf as i64) + 8 + 3 * (size(usize) as i64)) as i32*
+            n := p[0] as i64
+            mem.Free(buf)
+            ret n
+        end
     else:
-        if SALAM_OS_ANDROID:
-            func cpu_count_os(): i64: ret sysconf(97) end
+        if SALAM_OS_BSD:
+            func cpu_count_os(): i64: ret sysconf(58) end
         else:
-            func cpu_count_os(): i64: ret sysconf(84) end
+            if SALAM_OS_ANDROID:
+                func cpu_count_os(): i64: ret sysconf(97) end
+            else:
+                func cpu_count_os(): i64: ret sysconf(84) end
+            end
         end
     end
 end
@@ -192,6 +198,19 @@ func pool_worker(sp: State*):
     end
 end
 
+if SALAM_JS:
+    func start_worker(_sp: State*): i64: ret 0 end
+    func start_range(_rp: Range*): i64: ret 0 end
+    func run_here(task: func ()): bool:
+        task()
+        ret true
+    end
+else:
+    func start_worker(sp: State*): i64: ret spawn(pool_worker, sp) end
+    func start_range(rp: Range*): i64: ret spawn(range_worker, rp) end
+    func run_here(_task: func ()): bool: ret false end
+end
+
 func enqueue(sp: State*, task: func ()): bool:
     s := sp[0]
     c := s.c
@@ -206,7 +225,7 @@ func enqueue(sp: State*, task: func ()): bool:
     c[C_TAIL] = np as i64
     c[C_COUNT]++
     if c[C_COUNT] > c[C_IDLE] and c[C_LIVE] < c[C_MAX]:
-        h := spawn(pool_worker, sp)
+        h := start_worker(sp)
         if h != 0:
             s.handles[c[C_LIVE]] = h
             c[C_LIVE]++
@@ -222,7 +241,7 @@ func has_worker(sp: State*): bool:
     if c[C_LIVE] > 0:
         ret true
     end
-    h := spawn(pool_worker, sp)
+    h := start_worker(sp)
     if h == 0:
         ret false
     end
@@ -381,7 +400,7 @@ pub func ParallelFor(n: i64, workers: i64, body: func (i64)):
     mut ts := Vector {} as Vector<thread.Thread>
     mut k := 1 as i64
     until k < w:
-        h := spawn(range_worker, rp)
+        h := start_range(rp)
         if h == 0: break end
         ts = thread.Collect(ts, h)
         k++
@@ -431,7 +450,7 @@ pub func NewElastic(min: i64, max: i64, queue: i64): Pool:
     }
     sync.Lock(sp[0].mu)
     until c[C_LIVE] < lo:
-        h := spawn(pool_worker, sp)
+        h := start_worker(sp)
         if h == 0: break end
         hs[c[C_LIVE]] = h
         c[C_LIVE]++
@@ -450,8 +469,9 @@ end
 @en "Submit"
 @fa "ارسال"
 pub func Submit(p: Pool, task: func ()): bool:
-    mut _stranded := false
-    ret offer(p, task, _stranded)
+    mut stranded := false
+    queued := offer(p, task, stranded)
+    ret queued or (stranded and run_here(task))
 end
 
 @en "TrySubmit"
@@ -461,9 +481,13 @@ pub func TrySubmit(p: Pool, task: func ()): bool:
     s := sp[0]
     c := s.c
     sync.Lock(s.mu)
-    if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP] or not has_worker(sp):
+    if c[C_STOP] != 0 or c[C_COUNT] >= c[C_CAP]:
         sync.Unlock(s.mu)
         ret false
+    end
+    if not has_worker(sp):
+        sync.Unlock(s.mu)
+        ret run_here(task)
     end
     enqueue(sp, task)
     sync.Unlock(s.mu)

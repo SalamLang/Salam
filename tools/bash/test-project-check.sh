@@ -777,3 +777,329 @@ SRC
 fi
 broken "lib call a browser cannot make, in a lib two libs include" . app/components/pair.salam "$nobrowser" 'lib/shade.salam:'
 rm "$app/lib/shade.salam" "$app/lib/left.salam" "$app/lib/right.salam" "$app/components/pair.salam"
+
+part="$work/part"
+mkdir -p "$part/pages" "$part/components" "$part/server" "$part/stores"
+if [ "$lang" = fa ]; then
+    cat >"$part/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    عنوان = "آزمون"
+    نمای مسیر: پایان
+پایان
+SRC
+    cat >"$part/stores/words.salam" <<'SRC'
+// زبان: فارسی
+همگانی ثابت درود := "سلام"
+
+همگانی تابع بلند(متن: رشته): رشته:
+    برگشت متن + "!"
+پایان
+SRC
+    cat >"$part/server/ask.salam" <<'SRC'
+// زبان: فارسی
+سرور تابع پرسش(متن: رشته): رشته:
+    برگشت بلند(متن)
+پایان
+SRC
+    cat >"$part/components/field.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش میدان(قالب میدان: رشته):
+    ورودی:
+        نوع = قالب میدان
+        عنوان = درود
+    پایان
+پایان
+SRC
+    cat >"$part/components/loose.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش رها(متن: رشته):
+    پاراگراف:
+        محتوا = بلند(متن)
+    پایان
+پایان
+SRC
+    cat >"$part/components/outer.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش بیرونی:
+    شکسته: پایان
+پایان
+SRC
+    cat >"$part/components/broken.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش شکسته:
+    پاراگراف:
+        محتوا = بلند(نامعلوم)
+    پایان
+پایان
+SRC
+    cat >"$part/pages/index.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش خانه:
+    میدان:
+        قالب میدان = "text"
+    پایان
+    رها:
+        متن = "آ"
+    پایان
+پایان
+SRC
+    cat >"$part/pages/other.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش دیگر:
+    شکسته: پایان
+پایان
+SRC
+    nowhere=نامعلوم
+else
+    cat >"$part/main.salam" <<'SRC'
+page:
+    title = "test"
+    Outlet: end
+end
+SRC
+    cat >"$part/stores/words.salam" <<'SRC'
+pub const GREETING := "hello"
+
+pub func loud(s: str): str:
+    ret s + "!"
+end
+SRC
+    cat >"$part/server/ask.salam" <<'SRC'
+server func Ask(text: str): str:
+    ret loud(text)
+end
+SRC
+    cat >"$part/components/field.salam" <<'SRC'
+pub component Field(kind: str):
+    input:
+        type = kind
+        title = GREETING
+    end
+end
+SRC
+    cat >"$part/components/loose.salam" <<'SRC'
+pub component Loose(text: str):
+    paragraph:
+        content = loud(text)
+    end
+end
+SRC
+    cat >"$part/components/outer.salam" <<'SRC'
+pub component Outer:
+    Broken: end
+end
+SRC
+    cat >"$part/components/broken.salam" <<'SRC'
+pub component Broken:
+    paragraph:
+        content = loud(nowhere)
+    end
+end
+SRC
+    cat >"$part/pages/index.salam" <<'SRC'
+pub component Home:
+    Field:
+        kind = "text"
+    end
+    Loose:
+        text = "a"
+    end
+end
+SRC
+    cat >"$part/pages/other.salam" <<'SRC'
+pub component Other:
+    Broken: end
+end
+SRC
+    nowhere=nowhere
+fi
+
+# whole tells whether a check had to look at the whole project.
+whole() {
+    (cd "$work/part" && "$salam" check "$1" --no-color --log-level=debug </dev/null) 2>&1 |
+        grep -q 'checking the whole project'
+}
+
+alone() {
+    if whole "$2"; then
+        echo "$1: looked at the whole project"
+    else
+        clean "$1" part "$2"
+    fi
+}
+
+broken "a project with a broken component" part main.salam "$nowhere" 'components/broken.salam:'
+alone "component beside a broken one" components/loose.salam
+alone "page beside a broken one" pages/index.salam
+alone "store beside a broken component" stores/words.salam
+alone "server func beside a broken component" server/ask.salam
+broken "component that draws a broken one" part components/outer.salam 'components/broken.salam:'
+rm "$part/components/broken.salam" "$part/components/outer.salam" "$part/pages/other.salam"
+clean "component whose parameter must be constant" part components/field.salam
+
+mkdir -p "$part/lib"
+if [ "$lang" = fa ]; then
+    cat >"$part/lib/sums.salam" <<'SRC'
+// زبان: فارسی
+بسته شمار
+
+همگانی تابع بعدی(ن: صحیح): صحیح:
+    برگشت ن + نامعلوم
+پایان
+SRC
+    cat >"$part/pages/other.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی شمار "@/lib/sums"
+
+همگانی بخش دیگر:
+    پاراگراف:
+        محتوا = "" + شمار.بعدی(۱)
+    پایان
+پایان
+SRC
+else
+    cat >"$part/lib/sums.salam" <<'SRC'
+package sums
+
+pub func next(n: int): int:
+    ret n + nowhere
+end
+SRC
+    cat >"$part/pages/other.salam" <<'SRC'
+include sums "@/lib/sums"
+
+pub component Other:
+    paragraph:
+        content = "" + sums.next(1)
+    end
+end
+SRC
+fi
+alone "component beside a broken lib file" components/loose.salam
+broken "page that includes a broken lib file" part pages/other.salam "$nowhere" 'lib/sums.salam:'
+rm "$part/lib/sums.salam" "$part/pages/other.salam"
+
+sed 's/loud(text)/loud(text, 1)/;s/بلند(متن)/بلند(متن، ۱)/' "$part/components/loose.salam" >"$work/loose.salam"
+cp "$work/loose.salam" "$part/components/loose.salam"
+if whole components/loose.salam; then
+    echo "error in the checked file: looked at the whole project"
+else
+    broken "error in the checked file" part components/loose.salam 'components/loose.salam:'
+fi
+
+mixed="$work/mixed"
+mkdir -p "$mixed/components"
+if [ "$lang" = fa ]; then
+    cat >"$mixed/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    نشان:
+        متن = "آ"
+    پایان
+پایان
+SRC
+    cat >"$mixed/components/badge.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش نشان(متن):
+    برگه:
+        نوشته = متن
+    پایان
+پایان
+
+بخش برگه(نوشته):
+    paragraph:
+        محتوا = نوشته
+        رنگگ = "red"
+    پایان
+پایان
+SRC
+    broken "names of two languages beside another error" mixed components/badge.salam 'خطا۳۰۱' 'خطا۱۱۲'
+else
+    cat >"$mixed/main.salam" <<'SRC'
+page:
+    Badge:
+        label = "a"
+    end
+end
+SRC
+    cat >"$mixed/components/badge.salam" <<'SRC'
+pub component Badge(label):
+    Slip:
+        words = label
+    end
+end
+
+component Slip(words):
+    پاراگراف:
+        content = words
+        colr = "red"
+    end
+end
+SRC
+    broken "names of two languages beside another error" mixed components/badge.salam E301 E112
+fi
+
+drawn=$work/drawn
+mkdir -p "$drawn/pages" "$drawn/lib"
+if [ "$lang" = fa ]; then
+    cat >"$drawn/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    عنوان = "آزمون"
+    نمای مسیر: پایان
+پایان
+SRC
+    cat >"$drawn/lib/util.salam" <<'SRC'
+// زبان: فارسی
+همگانی تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * گمشده
+پایان
+SRC
+    cat >"$drawn/pages/index.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی ابزار "../lib/util.salam"
+
+همگانی بخش خانه:
+    پاراگراف:
+        محتوا = ابزار.دوبرابر(2)
+    پایان
+پایان
+SRC
+    cat >"$drawn/pages/_layout.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش پوسته:
+    خانه: پایان
+    نمای مسیر: پایان
+پایان
+SRC
+    broken "layout that draws the page component" drawn pages/_layout.salam 'lib/util.salam:' 'گمشده'
+else
+    cat >"$drawn/main.salam" <<'SRC'
+page:
+    title = "t"
+    Outlet: end
+end
+SRC
+    cat >"$drawn/lib/util.salam" <<'SRC'
+pub func Twice(n: int): int:
+    ret n * missing
+end
+SRC
+    cat >"$drawn/pages/index.salam" <<'SRC'
+include util "../lib/util.salam"
+
+pub component Home:
+    paragraph:
+        content = util.Twice(2)
+    end
+end
+SRC
+    cat >"$drawn/pages/_layout.salam" <<'SRC'
+pub component Shell:
+    Home: end
+    Outlet: end
+end
+SRC
+    broken "layout that draws the page component" drawn pages/_layout.salam 'lib/util.salam:' missing
+fi

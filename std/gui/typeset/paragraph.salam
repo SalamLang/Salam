@@ -156,6 +156,9 @@ pub struct ParagraphStyle:
     @en "x_height"
     @fa "ارتفاع ایکس"
     pub x_height: f64 = 0.0
+    @en "tab_size"
+    @fa "اندازه تب"
+    pub tab_size: int = 8
 end
 
 @en "CharInfo"
@@ -278,6 +281,9 @@ pub struct Paragraph:
     @en "object_cp"
     @fa "نویسه شیءها"
     pub object_cp: Vector<int> = Vector {}
+    @en "tab_stops"
+    @fa "ایست‌های تب"
+    pub tab_stops: Vector<int> = Vector {}
     @en "tops"
     @fa "بالای تکه‌ها"
     pub tops: Vector<int> = Vector {}
@@ -908,6 +914,98 @@ func _shape_runs(
     end
 end
 
+func _tab_stops(p &: Paragraph, fc &: FontCollection):
+    if not _ws_mode_pre(p.style.white_space) or p.style.tab_size <= 0:
+        ret
+    end
+    each c in p.chars:
+        if c.cp != 0x09:
+            continue
+        end
+        if p.tab_stops.Len() == 0:
+            p.tab_stops.Zeros(p.spans.Len())
+        end
+        if p.tab_stops[c.span] != 0:
+            continue
+        end
+        sp := p.spans.Get(c.span)
+        mut f := FaceFont(fc, FaceForCodepoint(fc, sp.families, sp.weight, sp.italic, 0x20))
+        if FontValid(f):
+            space := _scale26(
+                GlyphAdvance(f, _glyph_index(f, 0x20)), _to26(sp.size), f.units_per_em
+            ) + _to26(sp.letter_spacing) + _to26(sp.word_spacing)
+            p.tab_stops.Set(c.span, space * p.style.tab_size)
+        end
+    end
+end
+
+func _edge_shift(p &: Paragraph, k: int, from: int): int:
+    mut x := 0
+    repeat p.boxes.Len() in i:
+        r := p.box_ranges.Ref(i)
+        if r.s < from or r.first <= r.s:
+            continue
+        end
+        b := p.boxes.Get(i)
+        w := _to26(b.margin_start) + _to26(b.edge_start)
+        if k == r.s:
+            x += w
+        end
+        if k == r.first:
+            x -= w
+        end
+    end
+    ret x
+end
+
+func _set_tabs(p &: Paragraph, from: int, upto: int):
+    if p.tab_stops.Len() == 0:
+        ret
+    end
+    n := p.chars.Len()
+    mut x := 0
+    mut k := from
+    until k < n and (k == from or not _cf(p, k - 1, _CF_HARD)):
+        c := p.chars.Ref(k)
+        if upto > 0 and x > upto and c.brk != _BRK_NONE:
+            break
+        end
+        x += _edge_shift(p, k, from)
+        stop := c.cp == 0x09 ? p.tab_stops[c.span] : 0
+        if stop > 0:
+            mut gap := stop - x % stop
+            if gap < stop / p.style.tab_size / 2:
+                gap += stop
+            end
+            if c.advance != gap + c.edge:
+                c.advance = gap + c.edge
+                _tab_glyph(p, k, gap)
+            end
+        end
+        x += c.advance
+        k++
+    end
+end
+
+func _tab_glyph(p &: Paragraph, cp: int, gap: int):
+    mut left := gap
+    each r in p.runs:
+        if cp < r.cp_start or cp >= r.cp_end:
+            continue
+        end
+        mut i := r.glyph_start
+        until i < r.glyph_end:
+            g := p.glyphs.Ref(i)
+            if g.cp == cp:
+                g.advance = left
+                left = 0
+            end
+            i++
+        end
+        ret
+    end
+end
+
 func _breaks(p &: Paragraph, shape_cps &: Vector<int>):
     mut brk := Vector {} as Vector<int>
     defer brk.Free()
@@ -957,6 +1055,7 @@ func _intrinsic(p &: Paragraph):
     mut minw := 0
     mut line_s := 0
     mut piece_s := 0
+    _set_tabs(p, 0, 0)
     mut i := 1
     until i <= n:
         b := i == n ? _BRK_MUST : p.chars.Get(i).brk
@@ -973,6 +1072,7 @@ func _intrinsic(p &: Paragraph):
                 maxw = lw
             end
             line_s = i
+            _set_tabs(p, i, 0)
         end
         i++
     end
@@ -1015,6 +1115,7 @@ func _build_paragraph(p &: Paragraph, fc &: FontCollection, spans: Vector<TextSp
     _resolve_scripts(shape_cps, scripts)
     _make_runs(p, fc, shape_cps, scripts)
     _shape_runs(p, fc, shape_cps, scripts)
+    _tab_stops(p, fc)
     _fold_edges(p)
     _span_line_metrics(p, fc)
     _breaks(p, shape_cps)
@@ -1085,6 +1186,7 @@ pub func FreeParagraph(p &: Paragraph):
     p.objects.Free()
     p.box_ranges.Free()
     p.object_cp.Free()
+    p.tab_stops.Free()
     p.tops.Free()
     p.bottoms.Free()
     mem.Free(p.text as void*)
@@ -1098,6 +1200,7 @@ pub func FreeParagraph(p &: Paragraph):
     p.objects = Vector {} as Vector<InlineObject>
     p.box_ranges = Vector {} as Vector<_BoxRange>
     p.object_cp = Vector {} as Vector<int>
+    p.tab_stops = Vector {} as Vector<int>
     p.tops = Vector {} as Vector<int>
     p.bottoms = Vector {} as Vector<int>
 end

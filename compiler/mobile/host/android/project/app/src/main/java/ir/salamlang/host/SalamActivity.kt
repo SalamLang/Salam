@@ -107,7 +107,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
             1 -> {
                 requestedOrientation = when (value) {
                     1 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    2 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    2 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }

@@ -403,7 +403,7 @@ server.listen(0, "127.0.0.1", async () => {
     );
     await setCode(
       page,
-      "func main:\n    mut n := 0\n    until true:\n        n++\n    end\n    println n\nend\n",
+      "func main:\n    mut n := 0\n    repeat 30000000 in i:\n        n = (n + i) % 1000003\n    end\n    println n\nend\n",
     );
     await page.waitForFunction(
       () => /busy/.test(document.querySelector("#status").className),

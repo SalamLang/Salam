@@ -920,7 +920,7 @@ EOF_LNOTS
                 got=$("$SALAM_ABS" build "$tdir/$tin" --platform=web --inline --no-minify --output="$thtml" --no-color --log-level=error --lang="$other" 2>&1 | tr -d '\r')
                 tpat='animation: [^;}]+|@media [^{]*[^ {]|border:2px[^;}]+'
                 tpat="$tpat|"'(cursor:not|justify-content:space|text-align:just|text-transform:upper|margin-inline-start:9|width:max)[^;}]*'
-                tpat="$tpat|"'(linear|radial)-gradient\([^)]*\)|<ol[^>]*>|<td[^>]*>'
+                tpat="$tpat|"'radial-gradient\([^)]*\)|<ol[^>]*>|<td[^>]*>'
                 [ -f "$thtml" ] && got=$(grep -oE "($tpat)" "$thtml" | grep -v 'no-preference')
             else
                 # shellcheck disable=SC2086

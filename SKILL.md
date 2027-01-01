@@ -2486,7 +2486,9 @@ convert with `.Int()`, `.Float()`, `.Bool()`, `.Str()`, `.Json()`; await with
 `.Await()` or `try v.TryAwait()`; catch exceptions with
 `try pkg.TryCall("name", [js.Of(1)])`. Native builds need Node.js at runtime;
 `--platform=js` calls `require` directly; `page:` builds bundle with esbuild
-or bun. Details: `docs/PACKAGES.md`.
+or bun. `import js` without an `npm:` import in the same file is an error
+(E008), and so is an `extern` of a `salam_js_*` function. Details:
+`docs/PACKAGES.md`.
 
 **FFI (call C directly):**
 

@@ -199,6 +199,12 @@ server or timer program alive until `js.Stop()` or until nothing is left to
 run. In `--platform=js` builds Node's own event loop does this and
 `js.Stop()` has no effect.
 
+`js` only comes with an npm package: a file that imports `js` without an
+`import "npm:..."` is an error (E008). The modules of Node.js count, as in
+`import "npm:path"`. The std and the programs in the Salam repository are
+exempt. A page needs no JavaScript: it changes through its variables and takes
+events as `ui.Event`.
+
 In Persian source the package is `واردسازی جاوااسکریپت` and the methods have
 Persian names (`منتظر ماندن`, `عدد صحیح`, `به رشته`, `جدید`). Names that
 belong to the npm package keep their JavaScript spelling.
